@@ -1170,4 +1170,61 @@ describe("useRuntimeStateStream", () => {
 			unsubscribe();
 		}
 	});
+
+	it("peer_unread_handoff_tasks_updated 与首帧快照维护独立的远端未读交棒红点通道且绝不污染 notificationLogByWorkspaceId", async () => {
+		const captured: { current: UseRuntimeStateStreamResult | null } = { current: null };
+		await act(async () => {
+			root.render(
+				<RuntimeStateStreamHarness
+					requestedWorkspaceId="project-a"
+					onSnapshot={(snapshot) => {
+						captured.current = snapshot;
+					}}
+				/>,
+			);
+		});
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("Expected runtime stream socket.");
+		act(() => socket.triggerOpen());
+
+		await act(async () => {
+			socket.triggerMessage({
+				type: "snapshot",
+				currentProjectId: "project-a",
+				projects: [],
+				workspaceState: emptyWorkspaceState("project-a"),
+				workspaceMetadata: null,
+				notificationLog: [],
+				peerUnreadHandoffTaskIdsByWorkspaceId: {
+					"aaaaaaaaaaaa~repo-remote": ["t1"],
+				},
+			});
+		});
+		expect(captured.current?.peerUnreadHandoffTaskIdsByWorkspaceId).toEqual({
+			"aaaaaaaaaaaa~repo-remote": ["t1"],
+		});
+		expect(captured.current?.notificationLogByWorkspaceId).toEqual({});
+
+		await act(async () => {
+			socket.triggerMessage({
+				type: "peer_unread_handoff_tasks_updated",
+				peerUnreadHandoffTaskIdsByWorkspaceId: {
+					"aaaaaaaaaaaa~repo-remote": ["t1", "t2"],
+				},
+			});
+		});
+		expect(captured.current?.peerUnreadHandoffTaskIdsByWorkspaceId).toEqual({
+			"aaaaaaaaaaaa~repo-remote": ["t1", "t2"],
+		});
+		expect(captured.current?.notificationLogByWorkspaceId).toEqual({});
+
+		await act(async () => {
+			socket.triggerMessage({
+				type: "peer_unread_handoff_tasks_updated",
+				peerUnreadHandoffTaskIdsByWorkspaceId: {},
+			});
+		});
+		expect(captured.current?.peerUnreadHandoffTaskIdsByWorkspaceId).toEqual({});
+		expect(captured.current?.notificationLogByWorkspaceId).toEqual({});
+	});
 });

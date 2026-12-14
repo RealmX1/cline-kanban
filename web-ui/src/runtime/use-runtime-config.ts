@@ -6,6 +6,7 @@ import type {
 	RuntimeAgentSessionTransport,
 	RuntimeAgentWorkspaceTrustPolicy,
 	RuntimeConfigResponse,
+	RuntimeIdleContextCompactionConfig,
 	RuntimeProjectShortcut,
 } from "@/runtime/types";
 import { useTrpcQuery } from "@/runtime/use-trpc-query";
@@ -22,6 +23,7 @@ export interface UseRuntimeConfigResult {
 		agentSessionPtyHostEnablementPreference?: "enabled" | "disabled";
 		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
+		idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 		shortcuts?: RuntimeProjectShortcut[];

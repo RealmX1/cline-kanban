@@ -3229,10 +3229,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			return await ctx.runtimeApi.requestRuntimeStopTerminatingHostedAgentSessions();
 		}),
 	// 通知中心 mutation：跨 repo，用 input.workspaceId（非连接 scope）。procedureRejectingUnknownWebUiPageLoadRequestOriginNonce 不强制 workspace scope。
+	// 来访实例经转发层调用时强制核对 input.workspaceId === ctx.workspaceScope.workspaceId，防止越界修改其他项目的已读状态。
 	markTaskNotificationsVisited: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(runtimeNotificationMarkVisitedRequestSchema)
 		.output(runtimeNotificationMutationResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			if (
+				ctx.peerKanbanInstanceAccessorPrincipal &&
+				(!ctx.workspaceScope || input.workspaceId !== ctx.workspaceScope.workspaceId)
+			) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: "来访实例只能将当前作用域项目内的任务通知标记为已读。",
+				});
+			}
 			return await ctx.runtimeApi.markTaskNotificationsVisited(ctx.workspaceScope, input);
 		}),
 	clearNotificationLog: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce

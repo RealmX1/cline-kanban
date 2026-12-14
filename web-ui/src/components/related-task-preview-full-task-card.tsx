@@ -178,7 +178,10 @@ export function RelatedTaskPreviewFullTaskCard({
 								) ?? {},
 							onActivateCard: onOpen,
 							workspacePath: workspaceRepositoryPath,
-							defaultAgentId: host?.defaultAgentId ?? null,
+							defaultAgentId:
+								project?.owningPeerKanbanInstance != null || workspaceId.includes("~")
+									? (project?.owningPeerKanbanInstance?.defaultAgentId ?? null)
+									: (host?.defaultAgentId ?? null),
 						})}
 						onClick={onOpen}
 						renderRole="task_card_copy_in_related_task_preview"

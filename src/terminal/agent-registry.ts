@@ -124,6 +124,7 @@ export function buildRuntimeConfigResponse(runtimeConfig: RuntimeConfigState): R
 		antigravityAutoCompactOverrideAmbientEnvValue: runtimeConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 			? null
 			: readAmbientAntigravityAutoCompactOverrideEnvValue(),
+		idleContextCompaction: runtimeConfig.idleContextCompaction,
 		newTaskStartInPlanModeByDefault: runtimeConfig.newTaskStartInPlanModeByDefault,
 		ompAgentSessionTransportForNewTasks: runtimeConfig.ompAgentSessionTransportForNewTasks,
 		debugModeEnabled: isRuntimeDebugModeEnabled(),

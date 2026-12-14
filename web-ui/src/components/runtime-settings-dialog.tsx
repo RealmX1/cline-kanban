@@ -7,11 +7,17 @@ import * as RadixSelect from "@radix-ui/react-select";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
 import {
+	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+	DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
+	DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
+	DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
 	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	normalizeAntigravityAutoCompactOverride,
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
 	runtimeAntigravityAutoCompactOverrideSchema,
+	runtimeIdleContextCompactionConfigSchema,
 } from "@runtime-contract";
 import { areRuntimeProjectShortcutsEqual } from "@runtime-shortcuts";
 import {
@@ -69,6 +75,9 @@ import type {
 	RuntimeAgentSessionTransport,
 	RuntimeAgentWorkspaceTrustPolicy,
 	RuntimeConfigResponse,
+	RuntimeIdleContextCompactionAwaitingUserReplyGuardMode,
+	RuntimeIdleContextCompactionConfig,
+	RuntimeIdleContextCompactionMode,
 	RuntimeProjectShortcut,
 } from "@/runtime/types";
 import { useRuntimeConfig } from "@/runtime/use-runtime-config";
@@ -451,6 +460,26 @@ function RuntimeSettingsDialogForm({
 		DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
 	);
 	const [pinAntigravityAutoCompactOverrideToConfig, setPinAntigravityAutoCompactOverrideToConfig] = useState(false);
+	const [idleCompactionMode, setIdleCompactionMode] = useState<RuntimeIdleContextCompactionMode>(
+		DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
+	);
+	const [idleCompactionMinTokensDraft, setIdleCompactionMinTokensDraft] = useState<string>(
+		String(DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS),
+	);
+	const [idleCompactionLeadMinutesDraft, setIdleCompactionLeadMinutesDraft] = useState<string>(
+		String(DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES),
+	);
+	const [idleCompactionAwaitingReplyGuardMode, setIdleCompactionAwaitingReplyGuardMode] =
+		useState<RuntimeIdleContextCompactionAwaitingUserReplyGuardMode>(
+			DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+		);
+	const [idleCompactionAntigravityEnabled, setIdleCompactionAntigravityEnabled] = useState<boolean>(true);
+	const [idleCompactionAntigravityMinTokensDraft, setIdleCompactionAntigravityMinTokensDraft] = useState<string>("");
+	const [idleCompactionAntigravityIdleMinutesDraft, setIdleCompactionAntigravityIdleMinutesDraft] =
+		useState<string>("");
+	const [idleCompactionCodexEnabled, setIdleCompactionCodexEnabled] = useState<boolean>(true);
+	const [idleCompactionCodexMinTokensDraft, setIdleCompactionCodexMinTokensDraft] = useState<string>("");
+	const [idleCompactionCodexIdleMinutesDraft, setIdleCompactionCodexIdleMinutesDraft] = useState<string>("");
 	const agentSessionPtyHostDiagnostics = useAgentSessionPtyHostDiagnostics(open, workspaceId);
 	const [newTaskStartInPlanModeByDefault, setNewTaskStartInPlanModeByDefault] = useState(true);
 	// omp 新任务的默认通话通道。严格是「新任务默认值」：建卡时固化到卡上，改它不追溯已有卡片。
@@ -569,6 +598,38 @@ function RuntimeSettingsDialogForm({
 	const shouldPersistAntigravityAutoCompactOverride =
 		isAntigravityAutoCompactOverrideDirty ||
 		(Boolean(ambientAntigravityAutoCompactOverrideEnvValue) && pinAntigravityAutoCompactOverrideToConfig);
+	const initialIdleCompactionConfig: RuntimeIdleContextCompactionConfig =
+		config?.idleContextCompaction ?? createDefaultRuntimeIdleContextCompactionConfig();
+	const initialIdleCompactionAntigravityEnabled =
+		initialIdleCompactionConfig.harnessOverrides.antigravity?.enabled ?? true;
+	const initialIdleCompactionAntigravityMinTokensDraft =
+		initialIdleCompactionConfig.harnessOverrides.antigravity?.minContextTokens !== undefined
+			? String(initialIdleCompactionConfig.harnessOverrides.antigravity.minContextTokens)
+			: "";
+	const initialIdleCompactionAntigravityIdleMinutesDraft =
+		initialIdleCompactionConfig.harnessOverrides.antigravity?.idleMinutesOverride != null
+			? String(initialIdleCompactionConfig.harnessOverrides.antigravity.idleMinutesOverride)
+			: "";
+	const initialIdleCompactionCodexEnabled = initialIdleCompactionConfig.harnessOverrides.codex?.enabled ?? true;
+	const initialIdleCompactionCodexMinTokensDraft =
+		initialIdleCompactionConfig.harnessOverrides.codex?.minContextTokens !== undefined
+			? String(initialIdleCompactionConfig.harnessOverrides.codex.minContextTokens)
+			: "";
+	const initialIdleCompactionCodexIdleMinutesDraft =
+		initialIdleCompactionConfig.harnessOverrides.codex?.idleMinutesOverride != null
+			? String(initialIdleCompactionConfig.harnessOverrides.codex.idleMinutesOverride)
+			: "";
+	const isIdleCompactionDirty =
+		idleCompactionMode !== initialIdleCompactionConfig.mode ||
+		idleCompactionMinTokensDraft.trim() !== String(initialIdleCompactionConfig.defaultMinContextTokens) ||
+		idleCompactionLeadMinutesDraft.trim() !== String(initialIdleCompactionConfig.leadTimeBeforeExpiryMinutes) ||
+		idleCompactionAwaitingReplyGuardMode !== initialIdleCompactionConfig.awaitingUserReplyGuardMode ||
+		idleCompactionAntigravityEnabled !== initialIdleCompactionAntigravityEnabled ||
+		idleCompactionAntigravityMinTokensDraft.trim() !== initialIdleCompactionAntigravityMinTokensDraft ||
+		idleCompactionAntigravityIdleMinutesDraft.trim() !== initialIdleCompactionAntigravityIdleMinutesDraft ||
+		idleCompactionCodexEnabled !== initialIdleCompactionCodexEnabled ||
+		idleCompactionCodexMinTokensDraft.trim() !== initialIdleCompactionCodexMinTokensDraft ||
+		idleCompactionCodexIdleMinutesDraft.trim() !== initialIdleCompactionCodexIdleMinutesDraft;
 	const initialNewTaskStartInPlanModeByDefault = config?.newTaskStartInPlanModeByDefault ?? true;
 	const initialOmpAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport =
 		config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal";
@@ -602,6 +663,9 @@ function RuntimeSettingsDialogForm({
 			return true;
 		}
 		if (shouldPersistAntigravityAutoCompactOverride) {
+			return true;
+		}
+		if (isIdleCompactionDirty) {
 			return true;
 		}
 		if (agentAutonomousModeEnabled !== initialAgentAutonomousModeEnabled) {
@@ -657,6 +721,7 @@ function RuntimeSettingsDialogForm({
 		agentWorkspaceTrustPolicy,
 		initialAgentWorkspaceTrustPolicy,
 		shouldPersistAntigravityAutoCompactOverride,
+		isIdleCompactionDirty,
 		agentSessionPtyHostEnablementPreferenceEnabled,
 		initialAgentSessionPtyHostEnablementPreferenceEnabled,
 		agentAutonomousModeEnabled,
@@ -706,6 +771,33 @@ function RuntimeSettingsDialogForm({
 					: (config?.antigravityAutoCompactOverride ?? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE)),
 		);
 		setPinAntigravityAutoCompactOverrideToConfig(false);
+		const loadedIdleCompaction = config?.idleContextCompaction ?? createDefaultRuntimeIdleContextCompactionConfig();
+		setIdleCompactionMode(loadedIdleCompaction.mode);
+		setIdleCompactionMinTokensDraft(String(loadedIdleCompaction.defaultMinContextTokens));
+		setIdleCompactionLeadMinutesDraft(String(loadedIdleCompaction.leadTimeBeforeExpiryMinutes));
+		setIdleCompactionAwaitingReplyGuardMode(loadedIdleCompaction.awaitingUserReplyGuardMode);
+		setIdleCompactionAntigravityEnabled(loadedIdleCompaction.harnessOverrides.antigravity?.enabled ?? true);
+		setIdleCompactionAntigravityMinTokensDraft(
+			loadedIdleCompaction.harnessOverrides.antigravity?.minContextTokens !== undefined
+				? String(loadedIdleCompaction.harnessOverrides.antigravity.minContextTokens)
+				: "",
+		);
+		setIdleCompactionAntigravityIdleMinutesDraft(
+			loadedIdleCompaction.harnessOverrides.antigravity?.idleMinutesOverride != null
+				? String(loadedIdleCompaction.harnessOverrides.antigravity.idleMinutesOverride)
+				: "",
+		);
+		setIdleCompactionCodexEnabled(loadedIdleCompaction.harnessOverrides.codex?.enabled ?? true);
+		setIdleCompactionCodexMinTokensDraft(
+			loadedIdleCompaction.harnessOverrides.codex?.minContextTokens !== undefined
+				? String(loadedIdleCompaction.harnessOverrides.codex.minContextTokens)
+				: "",
+		);
+		setIdleCompactionCodexIdleMinutesDraft(
+			loadedIdleCompaction.harnessOverrides.codex?.idleMinutesOverride != null
+				? String(loadedIdleCompaction.harnessOverrides.codex.idleMinutesOverride)
+				: "",
+		);
 		setAgentSessionPtyHostEnablementPreferenceEnabled(config?.agentSessionPtyHostEnablementPreference !== "disabled");
 		setNewTaskStartInPlanModeByDefault(config?.newTaskStartInPlanModeByDefault ?? true);
 		setOmpAgentSessionTransportForNewTasks(config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal");
@@ -728,6 +820,7 @@ function RuntimeSettingsDialogForm({
 		config?.agentWorkspaceTrustPolicy,
 		config?.antigravityAutoCompactOverride,
 		config?.antigravityAutoCompactOverrideAmbientEnvValue,
+		config?.idleContextCompaction,
 		config?.autoContinueOnConnectionDropEnabled,
 		config?.codexModelCapacityErrorAutoContinuationEnabled,
 		config?.programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled,
@@ -909,6 +1002,47 @@ function RuntimeSettingsDialogForm({
 			setSaveError("Selected agent is not installed. Install it first or choose an installed agent.");
 			return;
 		}
+		let parsedIdleContextCompaction: RuntimeIdleContextCompactionConfig | undefined;
+		if (isIdleCompactionDirty) {
+			const minTokensNumeric = Number(idleCompactionMinTokensDraft.trim());
+			const leadMinutesNumeric = Number(idleCompactionLeadMinutesDraft.trim());
+			const parseOptionalPositiveInt = (raw: string): number | undefined => {
+				const trimmed = raw.trim();
+				if (!trimmed) return undefined;
+				return Number(trimmed);
+			};
+			const antigravityMinTokens = parseOptionalPositiveInt(idleCompactionAntigravityMinTokensDraft);
+			const antigravityIdleMinutes = parseOptionalPositiveInt(idleCompactionAntigravityIdleMinutesDraft);
+			const codexMinTokens = parseOptionalPositiveInt(idleCompactionCodexMinTokensDraft);
+			const codexIdleMinutes = parseOptionalPositiveInt(idleCompactionCodexIdleMinutesDraft);
+			const nextHarnessOverrides: RuntimeIdleContextCompactionConfig["harnessOverrides"] = {
+				...initialIdleCompactionConfig.harnessOverrides,
+				antigravity: {
+					enabled: idleCompactionAntigravityEnabled,
+					...(antigravityMinTokens !== undefined ? { minContextTokens: antigravityMinTokens } : {}),
+					idleMinutesOverride: antigravityIdleMinutes ?? null,
+				},
+				codex: {
+					enabled: idleCompactionCodexEnabled,
+					...(codexMinTokens !== undefined ? { minContextTokens: codexMinTokens } : {}),
+					idleMinutesOverride: codexIdleMinutes ?? null,
+				},
+			};
+			const parsedIdle = runtimeIdleContextCompactionConfigSchema.safeParse({
+				mode: idleCompactionMode,
+				defaultMinContextTokens: minTokensNumeric,
+				leadTimeBeforeExpiryMinutes: leadMinutesNumeric,
+				awaitingUserReplyGuardMode: idleCompactionAwaitingReplyGuardMode,
+				harnessOverrides: nextHarnessOverrides,
+			});
+			if (!parsedIdle.success) {
+				setSaveError(
+					"Idle auto-compaction: min context tokens must be 10,000–2,000,000, lead time 1–60 minutes, and per-harness idle override 1–720 minutes.",
+				);
+				return;
+			}
+			parsedIdleContextCompaction = parsedIdle.data;
+		}
 		const shouldRequestNotificationPermission =
 			!initialReadyForReviewNotificationsEnabled &&
 			readyForReviewNotificationsEnabled &&
@@ -940,6 +1074,11 @@ function RuntimeSettingsDialogForm({
 			...(shouldPersistAntigravityAutoCompactOverride
 				? {
 						antigravityAutoCompactOverride: parsedAntigravityAutoCompactOverride,
+					}
+				: {}),
+			...(parsedIdleContextCompaction !== undefined
+				? {
+						idleContextCompaction: parsedIdleContextCompaction,
 					}
 				: {}),
 			selectedAgentId,
@@ -1246,17 +1385,209 @@ function RuntimeSettingsDialogForm({
 								className="text-text-secondary text-[13px] mt-1.5 mb-0"
 							>
 								Sets <code className="font-mono text-xs">AGY_CLI_AUTO_COMPACT_OVERRIDE</code> for Kanban-managed
-								Antigravity sessions (default{" "}
+								Antigravity sessions on this host (default{" "}
 								<code className="font-mono text-xs">{DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE}</code>). Accepts
 								a token count (<code className="font-mono text-xs">600000</code>),{" "}
 								<code className="font-mono text-xs">K</code>/<code className="font-mono text-xs">M</code>{" "}
 								shorthand (<code className="font-mono text-xs">600K</code>,{" "}
 								<code className="font-mono text-xs">0.5M</code>), or percentage (
 								<code className="font-mono text-xs">80%</code>). Leave blank to use Antigravity&apos;s built-in
-								model default. Applies to the next started or restarted Antigravity session (ignored by{" "}
-								<code className="font-mono text-xs">agy</code> if larger than the active model&apos;s context
-								window).
+								model default. Applies to newly started or restarted sessions; peer instances manage their own
+								local config, and third-party status lines such as{" "}
+								<code className="font-mono text-xs">agy-powerline</code> may inflate token counts unless paired
+								with the self-healing wrapper.
 							</p>
+						</div>
+						<div className="mt-4 pt-3 border-t border-border/60">
+							<div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+								<span className="text-[13px] font-medium text-text-primary">
+									Idle auto-compaction (before prompt cache expires)
+								</span>
+								<NativeSelect
+									id="idle-context-compaction-mode-select"
+									aria-label="Idle auto-compaction mode"
+									value={idleCompactionMode}
+									disabled={controlsDisabled}
+									onChange={(event) =>
+										setIdleCompactionMode(event.target.value as RuntimeIdleContextCompactionMode)
+									}
+									className="w-44"
+								>
+									<option value="off">Off (default)</option>
+									<option value="dry_run">Dry run (no compaction; runs AI guard if enabled)</option>
+									<option value="enabled">Enabled</option>
+								</NativeSelect>
+							</div>
+							<p className="text-text-secondary text-[13px] mt-0 mb-2.5">
+								Silently compacts high-context idle sessions shortly before prompt cache expiry or idle process
+								reclamation. Never compacts sessions waiting for user reply, in Plan Mode, or with already cold
+								caches. Antigravity requires a confirmed empty composer; Codex compacts via app-server RPC while
+								preserving TUI drafts. Claude Code is always skipped because it manages Idle Compaction
+								natively.
+							</p>
+							<div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mb-2.5">
+								<label className="flex flex-col gap-1 text-[12px] text-text-secondary">
+									Min context tokens
+									<input
+										id="idle-context-compaction-min-tokens-input"
+										type="number"
+										min={10_000}
+										max={2_000_000}
+										step={10_000}
+										aria-label="Idle auto-compaction minimum context tokens"
+										value={idleCompactionMinTokensDraft}
+										disabled={controlsDisabled || idleCompactionMode === "off"}
+										onChange={(event) => setIdleCompactionMinTokensDraft(event.target.value)}
+										className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+									/>
+								</label>
+								<label className="flex flex-col gap-1 text-[12px] text-text-secondary">
+									Lead time before expiry (minutes)
+									<input
+										id="idle-context-compaction-lead-minutes-input"
+										type="number"
+										min={1}
+										max={60}
+										step={1}
+										aria-label="Idle auto-compaction lead time minutes"
+										value={idleCompactionLeadMinutesDraft}
+										disabled={controlsDisabled || idleCompactionMode === "off"}
+										onChange={(event) => setIdleCompactionLeadMinutesDraft(event.target.value)}
+										className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+									/>
+								</label>
+							</div>
+							<div className="mb-2.5">
+								<label
+									htmlFor="idle-context-compaction-awaiting-reply-guard-select"
+									className="flex flex-col gap-1 text-[12px] text-text-secondary"
+								>
+									Awaiting-user-reply guard
+								</label>
+								<NativeSelect
+									id="idle-context-compaction-awaiting-reply-guard-select"
+									aria-label="Idle auto-compaction awaiting user reply guard"
+									value={idleCompactionAwaitingReplyGuardMode}
+									disabled={controlsDisabled || idleCompactionMode === "off"}
+									onChange={(event) =>
+										setIdleCompactionAwaitingReplyGuardMode(
+											event.target.value as RuntimeIdleContextCompactionAwaitingUserReplyGuardMode,
+										)
+									}
+									className="mt-1 w-full"
+								>
+									<option value="deterministic_and_lightweight_classifier">
+										Deterministic + lightweight AI classifier (fail-closed)
+									</option>
+									<option value="deterministic_only">Deterministic rules only</option>
+								</NativeSelect>
+							</div>
+							<div className="rounded-md border border-border/60 bg-surface-1 px-3 py-2 text-[12px] space-y-2">
+								<div className="space-y-1.5">
+									<div className="flex items-center justify-between gap-2">
+										<label className="flex items-center gap-2 text-text-primary cursor-pointer">
+											<input
+												type="checkbox"
+												checked={idleCompactionAntigravityEnabled}
+												disabled={controlsDisabled || idleCompactionMode === "off"}
+												onChange={(event) => setIdleCompactionAntigravityEnabled(event.target.checked)}
+											/>
+											<span>Antigravity CLI</span>
+										</label>
+										<span className="text-text-secondary">
+											Tier 1 · silent /compact (empty composer only)
+										</span>
+									</div>
+									<div className="grid grid-cols-2 gap-2 pl-5">
+										<input
+											type="number"
+											min={10_000}
+											max={2_000_000}
+											step={10_000}
+											aria-label="Antigravity idle auto-compaction minimum context tokens"
+											placeholder={`Default (${idleCompactionMinTokensDraft || DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS})`}
+											value={idleCompactionAntigravityMinTokensDraft}
+											disabled={
+												controlsDisabled ||
+												idleCompactionMode === "off" ||
+												!idleCompactionAntigravityEnabled
+											}
+											onChange={(event) => setIdleCompactionAntigravityMinTokensDraft(event.target.value)}
+											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
+										/>
+										<input
+											type="number"
+											min={1}
+											max={720}
+											step={1}
+											aria-label="Antigravity idle auto-compaction idle minutes override"
+											placeholder="Idle min (auto)"
+											value={idleCompactionAntigravityIdleMinutesDraft}
+											disabled={
+												controlsDisabled ||
+												idleCompactionMode === "off" ||
+												!idleCompactionAntigravityEnabled
+											}
+											onChange={(event) => setIdleCompactionAntigravityIdleMinutesDraft(event.target.value)}
+											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
+										/>
+									</div>
+								</div>
+								<div className="space-y-1.5 pt-1 border-t border-border/40">
+									<div className="flex items-center justify-between gap-2">
+										<label className="flex items-center gap-2 text-text-primary cursor-pointer">
+											<input
+												type="checkbox"
+												checked={idleCompactionCodexEnabled}
+												disabled={controlsDisabled || idleCompactionMode === "off"}
+												onChange={(event) => setIdleCompactionCodexEnabled(event.target.checked)}
+											/>
+											<span>Codex CLI</span>
+										</label>
+										<span className="text-text-secondary">
+											Tier 1 · thread/compact/start (preserves draft)
+										</span>
+									</div>
+									<div className="grid grid-cols-2 gap-2 pl-5">
+										<input
+											type="number"
+											min={10_000}
+											max={2_000_000}
+											step={10_000}
+											aria-label="Codex idle auto-compaction minimum context tokens"
+											placeholder={`Default (${idleCompactionMinTokensDraft || DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS})`}
+											value={idleCompactionCodexMinTokensDraft}
+											disabled={
+												controlsDisabled || idleCompactionMode === "off" || !idleCompactionCodexEnabled
+											}
+											onChange={(event) => setIdleCompactionCodexMinTokensDraft(event.target.value)}
+											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
+										/>
+										<input
+											type="number"
+											min={1}
+											max={720}
+											step={1}
+											aria-label="Codex idle auto-compaction idle minutes override"
+											placeholder="Idle min (auto)"
+											value={idleCompactionCodexIdleMinutesDraft}
+											disabled={
+												controlsDisabled || idleCompactionMode === "off" || !idleCompactionCodexEnabled
+											}
+											onChange={(event) => setIdleCompactionCodexIdleMinutesDraft(event.target.value)}
+											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
+										/>
+									</div>
+								</div>
+								<div className="flex items-center justify-between gap-2 pt-1 border-t border-border/40 text-text-secondary">
+									<span>Claude Code</span>
+									<span>Native Idle Compaction (skipped by Kanban)</span>
+								</div>
+								<div className="flex items-center justify-between gap-2 text-text-secondary">
+									<span>Kimi / OMP</span>
+									<span>Reserved (Tier 2)</span>
+								</div>
+							</div>
 						</div>
 					</div>
 

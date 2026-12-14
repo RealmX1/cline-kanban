@@ -17,6 +17,7 @@ import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
+import { IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES } from "../core/agent-idle-context-compaction-policy";
 import type {
 	RuntimeAgentSessionCountsAffectedByRuntimeExit,
 	RuntimeCommandRunResponse,
@@ -73,11 +74,13 @@ import {
 	projectConversationSessionMetadataForMainSessionBinding,
 	resolveMainTaskConversationSessionId,
 } from "../core/task-main-conversation-session-binding";
+import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/task-main-session-handover-contract";
 import {
 	findTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
 	readTaskMessageInjectionLedger,
 } from "../core/task-message-injection-ledger";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { createDailyWorkProgressStatisticsCollector } from "../daily-work-progress-statistics/daily-work-progress-statistics-collector";
 import { createDailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
@@ -104,6 +107,7 @@ import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
+import { buildInterWorkUnitRelationWorkUnitKey } from "../inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
 import {
 	activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture,
 	appendCommittedEventsIntoLedgerOfActiveKanbanRuntimeLiveCaptureAndWaitForCommit,
@@ -122,6 +126,7 @@ import {
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
 import {
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
@@ -145,13 +150,23 @@ import {
 	validateSession,
 } from "../security/passcode-manager";
 import { observePendingUserDecisionAnswerDeliveryStateChanges } from "../state/agent-raised-pending-user-decision-store";
+import {
+	isLiveAgentSessionReclamationState,
+	readAgentSessionReclamationDeadlineRecords,
+} from "../state/agent-session-reclamation-deadline-store";
 import { initiativeStore } from "../state/initiative-store";
 import { observeManagedTaskPromptDeliveryChanges } from "../state/managed-task-prompt-delivery-coordinator";
-import { recordProgrammaticReviewExplicitUserStopObservations } from "../state/programmatic-review-explicit-user-stop-observations";
+import {
+	hasExplicitUserStopObservationForSession,
+	recordProgrammaticReviewExplicitUserStopObservations,
+} from "../state/programmatic-review-explicit-user-stop-observations";
 import { readWorkspacePromptLibrarySnapshot } from "../state/prompt-library-store";
 import {
 	computeQueuedTaskPromptDeliveryTextSha256,
+	getTaskEntries,
+	isNonTerminalQueuedTaskPromptDeliveryState,
 	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+	readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus,
 } from "../state/queued-task-prompt-delivery-store";
 import { RecoverableHookReviewLifecycleEventDeliveries } from "../state/recoverable-hook-review-lifecycle-event-deliveries";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
@@ -160,6 +175,7 @@ import {
 	readRuntimeProcessInstanceLiveness,
 	startRuntimeProcessInstanceHeartbeat,
 } from "../state/runtime-process-instance-heartbeat-registry";
+import { hasSessionOwnedBackgroundAgentExecutionRequiringRetention } from "../state/session-owned-background-agent-executions";
 import { registerWorkspaceBoardSaveStatePostDeployVerificationDoneEntryGuard } from "../state/workspace-board-save-state-post-deploy-verification-done-entry-guard-port";
 import {
 	getTaskWorktreesHomePath,
@@ -201,6 +217,8 @@ import { createTaskLookupConversationService } from "../task-indexing-support/ta
 import { buildTaskLookupCurrentContextMetadata } from "../task-indexing-support/task-lookup-progressive-context";
 import { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import { handleTaskVisualizationContentHttpRequest } from "../task-visualization-artifacts/task-visualization-content-http-handler";
+import { executeCodexSilentIdleCompaction } from "../terminal/codex-native-thread-compaction";
+import { executeAntigravityPtySilentIdleCompaction } from "../terminal/pty-idle-compaction-executor";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import { createTerminalWebSocketBridge } from "../terminal/ws-server";
 import { type RuntimeTrpcContext, type RuntimeTrpcWorkspaceScope, runtimeAppRouter } from "../trpc/app-router";
@@ -228,6 +246,7 @@ import {
 	stopActiveTerminalAndAcpRuntimeSessionsForWorkspace,
 } from "./active-runtime-session-shutdown";
 import { reconcilePendingUserDecisionAnswerDeliveriesForWorkspace } from "./agent-raised-pending-user-decision-answer-delivery-reconciliation";
+import { createAgentSessionIdleCompactionScheduler } from "./agent-session-idle-compaction-scheduler";
 import { createAgentSessionInactivityReclamationScheduler } from "./agent-session-inactivity-reclamation-scheduler";
 import { getRuntimeAssetCacheControl, getWebUiDir, normalizeRequestPath, readAsset } from "./assets";
 import { plannedHandoverInterruptionDecision } from "./authorized-unretainable-session-handover";
@@ -691,8 +710,301 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// 运行时，worktree / 未提交改动 / 提交 / 消息历史一律不动。
 	const findRuntimeSessionSummary = (workspaceId: string, taskId: string): RuntimeTaskSessionSummary | null =>
 		listProjectRuntimeSessionSummaries(workspaceId).find((summary) => summary.taskId === taskId) ?? null;
+	const latestIdleCompactionCandidateContextByKey = new Map<
+		string,
+		{
+			taskTitle: string | null;
+			cardContext: {
+				column: string | null;
+				isShelved: boolean;
+				isStopped: boolean;
+				isPeerTransferBlocked: boolean;
+				hasActiveMainSessionHandover: boolean;
+				hasQueuedPromptDelivery: boolean;
+				hasBackgroundAgentExecutionRequiringRetention: boolean;
+			};
+			reclamationEligibleAtEpochMs: number | null;
+		}
+	>();
+	const idleCompactionConversationSessionStopStore = createTaskConversationSessionOperationStore();
+	const buildFreshIdleCompactionCandidateForSession = async (
+		workspaceId: string,
+		summary: RuntimeTaskSessionSummary,
+		preloaded?: {
+			board?: Awaited<ReturnType<typeof loadWorkspaceBoardById>> | null;
+			queuedSnapshotRead?: Awaited<
+				ReturnType<typeof readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus>
+			> | null;
+			explicitStopSessionIds?: ReadonlySet<string> | null;
+			liveReclamationEligibleAtByTaskId?: Map<string, number>;
+		},
+	) => {
+		const board =
+			preloaded?.board !== undefined ? preloaded.board : await loadWorkspaceBoardById(workspaceId).catch(() => null);
+		const queuedSnapshotRead =
+			preloaded?.queuedSnapshotRead !== undefined
+				? preloaded.queuedSnapshotRead
+				: await readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus(workspaceId).catch(() => null);
+		let explicitStopSessionIds: ReadonlySet<string> | null = preloaded?.explicitStopSessionIds ?? null;
+		if (preloaded?.explicitStopSessionIds === undefined) {
+			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
+			explicitStopSessionIds = workspacePath
+				? await idleCompactionConversationSessionStopStore
+						.read({ workspaceId, workspacePath })
+						.then((doc) => new Set(doc.explicitlyStoppedSessionIds))
+						.catch(() => null)
+				: null;
+		}
+		let reclamationEligibleAtEpochMs: number | null = null;
+		if (preloaded?.liveReclamationEligibleAtByTaskId) {
+			reclamationEligibleAtEpochMs = preloaded.liveReclamationEligibleAtByTaskId.get(summary.taskId) ?? null;
+		} else {
+			const reclamationRecords = await readAgentSessionReclamationDeadlineRecords(workspaceId).catch(() => []);
+			for (const record of reclamationRecords) {
+				if (
+					record.taskId === summary.taskId &&
+					record.retentionAnchorKind === "agent_response_generation_stopped" &&
+					isLiveAgentSessionReclamationState(record.reclamationState) &&
+					record.reclamationEligibleAt !== null
+				) {
+					reclamationEligibleAtEpochMs = record.reclamationEligibleAt;
+					break;
+				}
+			}
+		}
+		let hostColumnId: string | null = null;
+		let card: NonNullable<typeof board>["columns"][number]["cards"][number] | null = null;
+		if (board) {
+			for (const column of board.columns) {
+				const matched = column.cards.find(
+					(candidateCard) => (candidateCard.mainTaskConversationSessionId ?? candidateCard.id) === summary.taskId,
+				);
+				if (matched) {
+					hostColumnId = column.id;
+					card = matched;
+					break;
+				}
+			}
+		}
+		// 严格 fail-closed：队列文件损坏/不可读、显式 Stop（正式标记或程序化观察）或后台工作读取失败时一律阻拦。
+		const hasQueuedPromptDelivery =
+			queuedSnapshotRead === null || queuedSnapshotRead.filePresentButUnreadable
+				? true
+				: getTaskEntries(queuedSnapshotRead.snapshot, summary.taskId).some((entry) =>
+						isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
+					);
+		const hasFormalExplicitStop =
+			explicitStopSessionIds === null
+				? true
+				: explicitStopSessionIds.has(summary.taskId) || (card !== null && explicitStopSessionIds.has(card.id));
+		const isStopped =
+			hasFormalExplicitStop ||
+			(await hasExplicitUserStopObservationForSession({
+				workspaceId,
+				summary,
+			}).catch(() => true));
+		const hasBackgroundAgentExecutionRequiringRetention =
+			await hasSessionOwnedBackgroundAgentExecutionRequiringRetention({
+				workspaceId,
+				taskId: summary.taskId,
+			}).catch(() => true);
+		const cardContext = {
+			column: hostColumnId,
+			isShelved: card ? isTaskCardShelved(card) : false,
+			isStopped,
+			isPeerTransferBlocked: card
+				? resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card) !== null
+				: false,
+			hasActiveMainSessionHandover: card ? isTaskMainSessionHandoverSuspendingAutomaticActions(card) : false,
+			hasQueuedPromptDelivery,
+			hasBackgroundAgentExecutionRequiringRetention,
+		};
+		const taskTitle = card?.title?.trim() || null;
+		latestIdleCompactionCandidateContextByKey.set(`${workspaceId}:${summary.taskId}`, {
+			taskTitle,
+			cardContext,
+			reclamationEligibleAtEpochMs,
+		});
+		return {
+			workspaceId,
+			taskId: summary.taskId,
+			taskTitle,
+			summary,
+			cardContext,
+			reclamationEligibleAtEpochMs,
+		};
+	};
+	const agentSessionIdleCompactionScheduler = createAgentSessionIdleCompactionScheduler({
+		listCandidateSessions: async () => {
+			const candidates = [];
+			for (const { workspaceId } of deps.workspaceRegistry.listManagedWorkspaces()) {
+				// 先按内存轻量条件过滤（仅活体、支持 harness、主会话、review 用户回合），避免每分钟对历史会话触发 N×M 磁盘读取。
+				const eligibleSummaries = listProjectRuntimeSessionSummaries(workspaceId).filter((summary) => {
+					if (!summary.agentId || !IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES[summary.agentId].supported) {
+						return false;
+					}
+					if ((summary.taskConversationSessionMetadata?.taskConversationSessionRole ?? "main") !== "main") {
+						return false;
+					}
+					const facets = resolveSessionFacets(summary);
+					return facets.liveness === "live" && facets.turnOwner === "user" && facets.userTurnKind === "review";
+				});
+				if (eligibleSummaries.length === 0) continue;
+				const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
+				const [board, queuedSnapshotRead, reclamationRecords, explicitStopSessionIds] = await Promise.all([
+					loadWorkspaceBoardById(workspaceId).catch(() => null),
+					readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus(workspaceId).catch(() => null),
+					readAgentSessionReclamationDeadlineRecords(workspaceId).catch(() => []),
+					workspacePath
+						? idleCompactionConversationSessionStopStore
+								.read({ workspaceId, workspacePath })
+								.then((doc) => new Set(doc.explicitlyStoppedSessionIds))
+								.catch(() => null)
+						: Promise.resolve(null),
+				]);
+				const liveReclamationEligibleAtByTaskId = new Map<string, number>();
+				for (const record of reclamationRecords) {
+					if (
+						record.retentionAnchorKind === "agent_response_generation_stopped" &&
+						isLiveAgentSessionReclamationState(record.reclamationState) &&
+						record.reclamationEligibleAt !== null
+					) {
+						liveReclamationEligibleAtByTaskId.set(record.taskId, record.reclamationEligibleAt);
+					}
+				}
+				for (const summary of eligibleSummaries) {
+					candidates.push(
+						await buildFreshIdleCompactionCandidateForSession(workspaceId, summary, {
+							board,
+							queuedSnapshotRead,
+							explicitStopSessionIds,
+							liveReclamationEligibleAtByTaskId,
+						}),
+					);
+				}
+			}
+			return candidates;
+		},
+		refreshCandidateBeforeAction: async (workspaceId, taskId) => {
+			const summary = findRuntimeSessionSummary(workspaceId, taskId);
+			if (!summary) return null;
+			return await buildFreshIdleCompactionCandidateForSession(workspaceId, summary);
+		},
+		preflightExecutionBeforeAction: async ({ workspaceId, taskId, executionChannel, summary }) => {
+			if (executionChannel === "pty_slash_compact") {
+				const terminalManager = deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId);
+				if (!terminalManager) {
+					return {
+						eligible: false,
+						reason: "session_not_live",
+						detail: `Terminal manager unavailable for workspace ${workspaceId}.`,
+					};
+				}
+				return await terminalManager
+					.createPtyMaintenanceCompactionHost()
+					.isSessionEligibleAndComposerEmptyForSilentCompaction(taskId);
+			}
+			if (executionChannel === "codex_app_server_thread_compact_start") {
+				const endpoint = summary.codexNativeSessionControlEndpoint;
+				const identity = summary.agentNativeConversationSessionIdentity;
+				if (
+					summary.agentId !== "codex" ||
+					identity?.sourceAgentId !== "codex" ||
+					!identity.nativeSessionId ||
+					!endpoint ||
+					endpoint.workspaceId !== workspaceId ||
+					endpoint.conversationSessionId !== summary.taskId ||
+					endpoint.runtimeSessionIncarnationId !== summary.runtimeSessionIncarnationId
+				) {
+					return {
+						eligible: false,
+						reason: "session_not_live",
+						detail: "Codex native control socket endpoint or thread identity is unavailable.",
+					};
+				}
+			}
+			return { eligible: true };
+		},
+		getLiveCandidateSynchronously: (workspaceId, taskId) => {
+			const summary = findRuntimeSessionSummary(workspaceId, taskId);
+			const cached = latestIdleCompactionCandidateContextByKey.get(`${workspaceId}:${taskId}`);
+			if (!summary || !cached) return null;
+			return {
+				workspaceId,
+				taskId,
+				taskTitle: cached.taskTitle,
+				summary,
+				cardContext: cached.cardContext,
+				reclamationEligibleAtEpochMs: cached.reclamationEligibleAtEpochMs,
+			};
+		},
+		inspectNativeExecutionBeforeIdleCompaction: async (workspaceId, taskId) => {
+			const decision = await deps.workspaceRegistry
+				.getTerminalManagerForWorkspace(workspaceId)
+				?.inspectNativeExecutionBeforeReviewSessionReclamation(taskId);
+			return decision === "defer_reclamation" ? "defer_compaction" : "allow_compaction";
+		},
+		executeSilentCompaction: async (request) => {
+			const terminalManager = deps.workspaceRegistry.getTerminalManagerForWorkspace(request.workspaceId);
+			if (!terminalManager) {
+				return {
+					status: "failed",
+					reason: "terminal_manager_unavailable",
+					detail: `Terminal manager unavailable for workspace ${request.workspaceId}.`,
+				};
+			}
+			if (request.executionChannel === "codex_app_server_thread_compact_start") {
+				const expectedIncarnationId = request.summary.runtimeSessionIncarnationId;
+				const expectedThreadId = request.summary.agentNativeConversationSessionIdentity?.nativeSessionId ?? null;
+				terminalManager.setMaintenanceIdleCompactionInFlight(request.taskId, true);
+				try {
+					return await executeCodexSilentIdleCompaction({
+						workspaceId: request.workspaceId,
+						summary: request.summary,
+						contextSnapshot: request.contextSnapshot,
+						timeoutMs: request.timeoutMs,
+						signal: request.signal,
+						getLatestSummary: () => findRuntimeSessionSummary(request.workspaceId, request.taskId),
+						onCompactionCompleted: (contextTokensAfter) => {
+							const latest = findRuntimeSessionSummary(request.workspaceId, request.taskId);
+							if (
+								!latest ||
+								latest.runtimeSessionIncarnationId !== expectedIncarnationId ||
+								(expectedThreadId &&
+									latest.agentNativeConversationSessionIdentity?.nativeSessionId !== expectedThreadId)
+							) {
+								return;
+							}
+							terminalManager
+								.createPtyMaintenanceCompactionHost()
+								.recordSilentIdleCompactionCompleted(request.taskId, contextTokensAfter, Date.now());
+						},
+					});
+				} finally {
+					terminalManager.setMaintenanceIdleCompactionInFlight(request.taskId, false);
+				}
+			}
+			if (request.executionChannel === "pty_slash_compact") {
+				return await executeAntigravityPtySilentIdleCompaction({
+					taskId: request.taskId,
+					summary: request.summary,
+					contextSnapshot: request.contextSnapshot,
+					timeoutMs: request.timeoutMs,
+					signal: request.signal,
+					host: terminalManager.createPtyMaintenanceCompactionHost(),
+				});
+			}
+			return {
+				status: "failed",
+				reason: "unsupported_execution_channel",
+				detail: `Unsupported idle compaction channel: ${request.executionChannel}`,
+			};
+		},
+	});
 	const agentSessionInactivityReclamationScheduler = createAgentSessionInactivityReclamationScheduler({
 		getTaskSessionSummary: findRuntimeSessionSummary,
+		isIdleContextCompactionInFlight: (workspaceId, taskId) =>
+			agentSessionIdleCompactionScheduler.isIdleContextCompactionInFlight(workspaceId, taskId),
 		inspectNativeTurnExecutionBeforeReviewReclamation: async (workspaceId, taskId) => {
 			const terminalEligibility =
 				(await deps.workspaceRegistry
@@ -724,6 +1036,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		reclaimAgentSession: createTransportAwareAgentSessionReclamationExecutor({
 			getTerminalManager: (workspaceId) => deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId),
 			getAcpTaskSessionService: (workspaceId) => acpTaskSessionServiceByWorkspaceId.get(workspaceId) ?? null,
+			isIdleContextCompactionInFlight: (workspaceId, taskId) =>
+				agentSessionIdleCompactionScheduler.isIdleContextCompactionInFlight(workspaceId, taskId),
 		}),
 		// 审计结果写回 summary sidecar，供卡片 / Focus View 显示「会话已被回收」。
 		// 用户重进任务时必须看到明确说明（worktree、未提交改动、提交、消息历史均保留），
@@ -1284,6 +1598,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		listRegisteredWorkspacePathsById: async () =>
 			new Map((await listWorkspaceIndexEntries()).map((entry) => [entry.workspaceId, entry.repoPath])),
 		loadWorkspaceBoardById,
+	});
+	// 跨实例统一看板 Worktree / Git 遥测扇出：仅服务本机请求（对端入口进来的请求只查本机 cache，绝不二次转发）。
+	const crossProjectTaskWorktreeGitMetadataFanout = createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout({
+		readLocalMetadata:
+			crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
+		isPeerKnownUnavailable: (peerId) => deps.runtimeStateHub.isPeerKanbanInstanceKnownUnavailable?.(peerId) ?? false,
+		getPeerConnectionGeneration: (peerId) =>
+			deps.runtimeStateHub.getPeerKanbanInstanceConnectionGeneration?.(peerId) ?? 0,
 	});
 
 	const hookReviewSnapshotReadinessProbesByWorkspaceId = new Map<
@@ -2364,8 +2686,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				getAllProjectsTaskGroupQuerySnapshot: deps.workspaceRegistry.getAllProjectsTaskGroupQuerySnapshot,
 				listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon:
 					deps.workspaceRegistry.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon,
-				readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries:
-					crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
+				readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries: peerKanbanInstanceAccessorPrincipal
+					? crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries
+					: crossProjectTaskWorktreeGitMetadataFanout.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
 				onTaskOpenedByUser: (workspaceId, taskId, openedAtMs) => {
 					// 主会话发生交接后，仅给当前权威主会话续期，不给降级为协作会话的原卡 ID 续期。
 					const authoritativeMainSessionIds = new Set<string>();
@@ -2801,6 +3124,86 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 							readLocalPersistentKanbanInstanceId: async () =>
 								(await readKanbanInstanceIdentitiesForRelationPresentation()).localKanbanInstance
 									?.persistentKanbanInstanceId ?? null,
+							resolveLocalKanbanBoardCardPreviewMetadataBatch: async (cardRefs, options) => {
+								const result = new Map<
+									string,
+									{
+										currentWorkspaceId: string;
+										title: string | null;
+										workspaceRepositoryPath: string | null;
+										lastKnownBoardColumnId: string | null;
+										permanentlyRemovedFromBoardAt: number | null;
+										identityKnownToLedger: boolean;
+									}
+								>();
+								await readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture(
+									async (reader) => {
+										const identities = reader.projectionState.kanbanBoardCardIdentityProjectionState;
+										const uniqueRefs = new Map<string, (typeof cardRefs)[number]>();
+										for (const cardRef of cardRefs) {
+											const rawKey = `${cardRef.workspaceId}\0${cardRef.taskId}\0${cardRef.taskIncarnationCreatedAtEpochMs}`;
+											if (!uniqueRefs.has(rawKey)) uniqueRefs.set(rawKey, cardRef);
+										}
+										const identityByRawKey = new Map<
+											string,
+											ReturnType<typeof identities.projectionsByKanbanBoardCardWorkUnitKey.get>
+										>();
+										const titleHashes: string[] = [];
+										for (const [rawKey, cardRef] of uniqueRefs) {
+											const identity = identities.projectionsByKanbanBoardCardWorkUnitKey.get(
+												buildInterWorkUnitRelationWorkUnitKey(cardRef),
+											);
+											identityByRawKey.set(rawKey, identity);
+											const titleHash = identity?.currentFieldValueSha256ByFieldName.title;
+											if (options.includeDisplayFields && titleHash) titleHashes.push(titleHash);
+										}
+										const [titleValues, registeredWorkspaces] = options.includeDisplayFields
+											? await Promise.all([
+													titleHashes.length > 0
+														? reader.readRetainedTaskCardFieldValuesBySha256([...new Set(titleHashes)])
+														: Promise.resolve(new Map<string, unknown>()),
+													listWorkspaceIndexEntries().catch(() => []),
+												])
+											: [new Map<string, unknown>(), []];
+										const registeredPathByWorkspaceId = new Map(
+											registeredWorkspaces.map((entry) => [entry.workspaceId, entry.repoPath]),
+										);
+										for (const [rawKey, cardRef] of uniqueRefs) {
+											const identity = identityByRawKey.get(rawKey);
+											if (!identity) {
+												result.set(rawKey, {
+													currentWorkspaceId: cardRef.workspaceId,
+													title: null,
+													workspaceRepositoryPath: null,
+													lastKnownBoardColumnId: null,
+													permanentlyRemovedFromBoardAt: null,
+													identityKnownToLedger: false,
+												});
+												continue;
+											}
+											const currentWorkspaceId = identity.currentWorkspaceId ?? cardRef.workspaceId;
+											const titleHash = identity.currentFieldValueSha256ByFieldName.title;
+											const titleValue =
+												options.includeDisplayFields && titleHash ? titleValues.get(titleHash) : null;
+											result.set(rawKey, {
+												currentWorkspaceId,
+												title: typeof titleValue === "string" ? titleValue : null,
+												workspaceRepositoryPath: options.includeDisplayFields
+													? (registeredPathByWorkspaceId.get(currentWorkspaceId) ??
+														identities.workspaceRepositoryPathByWorkspaceIdObservedAtBaseline.get(
+															currentWorkspaceId,
+														) ??
+														null)
+													: null,
+												lastKnownBoardColumnId: identity.lastKnownBoardColumnId,
+												permanentlyRemovedFromBoardAt: identity.permanentlyRemovedFromBoardAt,
+												identityKnownToLedger: true,
+											});
+										}
+									},
+								).catch(() => undefined);
+								return result;
+							},
 							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
 							taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 						},
@@ -2987,6 +3390,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		clearInterval(conversationSessionRecoveryTimer);
 		stalePendingTaskMessageInjectionSweepsForRuntimeLifetime.stop();
 		stopObservingPendingUserDecisionAnswerDeliveryChanges();
+		agentSessionIdleCompactionScheduler.stop();
 		agentSessionInactivityReclamationScheduler.stop();
 		// 计划内 handover 先停止新认领，给已进入写链的投递保留同一个有界排空窗口。
 		// 窗口结束后必须硬停，防止尚在 await 身份复核的操作在 detach 后写入。
@@ -3117,6 +3521,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	taskClosureRecoveryMonitor.start();
 	taskEditorCreationSubmissionApi.start();
 	backlogTaskStartReadinessRecovery.start();
+	agentSessionIdleCompactionScheduler.start();
 	agentSessionInactivityReclamationScheduler.start();
 	taskLookupConversationApi.start();
 	queuedTaskPromptDeliveryDispatcher.start();

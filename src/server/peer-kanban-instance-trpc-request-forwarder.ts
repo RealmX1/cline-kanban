@@ -9,6 +9,7 @@ import {
 	runtimeTaskConversationHistoryPageRequestSchema,
 	runtimeTaskConversationHistoryPageResponseSchema,
 } from "../core/api-contract";
+import type { KanbanBoardCardWorkUnitQualifiedReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import {
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 	webUiBoardMutationInitiatorSchema,
@@ -35,6 +36,10 @@ import {
 	relocateTaskCreationOriginFromSourceKanbanInstanceIntoLocalKanbanInstanceNamespace,
 	taskCreationOriginSchema,
 } from "../core/task-creation-origin-contract";
+import {
+	type DirectlyRelatedTaskPreviewEntry,
+	getDirectlyRelatedTaskPreviewPageResponseSchema,
+} from "../core/work-unit-relation-read-api-contract";
 import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { ORIGIN_ACTOR_CONVERSATION_SESSION_CONTEXT_KEY } from "../inter-work-unit-relation-ledger/other-kanban-instance-declared-work-unit-reading";
@@ -205,6 +210,7 @@ function recordForwardedWorkspaceStateReads(
 const PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH = "workspace.createBacklogTaskCardForPeerInstance";
 const PEER_BACKLOG_TASK_CREATION_STATUS_PROCEDURE_PATH = "workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus";
 const TASK_CREATION_ORIGIN_PROCEDURE_PATH = "workUnit.getTaskCreationOrigin";
+const DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH = "workUnit.getDirectlyRelatedTaskPreviewPage";
 
 function readObjectField(value: unknown, fieldName: string): unknown {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -442,6 +448,192 @@ function rewriteTaskCreationOriginResultsRelativeToLocalKanbanInstance(input: {
 	);
 }
 
+// 直接关联任务预览：把所属实例眼里「另一台设备上的关联」中指向本机实例的条目重定位为本机可读表达：
+// - 若内层是本机任务卡（kanban_board_card），从 otherKanbanInstanceWorkUnits 移出并提升进 entries（首页追加、翻页仅计数防重），
+//   优先经由本机关系账本投影解析当前所在项目、标题、所在列与永久删除状态（防止迁移后的过期项目 ID 或已永久删除卡误标可打开）；
+// - 若内层是本机独立会话，移出 otherKanbanInstanceWorkUnits 并计入 standaloneSessionCount，与本机关联预览口径保持一致。
+async function rewriteDirectlyRelatedTaskPreviewPageResultsRelativeToLocalKanbanInstance(input: {
+	procedurePaths: string[];
+	isBatch: boolean;
+	parsedQueryInput: unknown;
+	qualifiedResponse: unknown;
+	localPersistentKanbanInstanceId: string;
+	resolveLocalKanbanBoardCardPreviewMetadata?: PeerKanbanInstanceTrpcRequestForwardingDependencies["resolveLocalKanbanBoardCardPreviewMetadata"];
+	resolveLocalKanbanBoardCardPreviewMetadataBatch?: PeerKanbanInstanceTrpcRequestForwardingDependencies["resolveLocalKanbanBoardCardPreviewMetadataBatch"];
+}): Promise<unknown> {
+	const mergeRelationsDeduplicated = (
+		left: DirectlyRelatedTaskPreviewEntry["relations"],
+		right: DirectlyRelatedTaskPreviewEntry["relations"],
+	): DirectlyRelatedTaskPreviewEntry["relations"] => {
+		const seenIds = new Set(left.map((relation) => relation.relationId));
+		const merged = [...left];
+		for (const relation of right) {
+			if (seenIds.has(relation.relationId)) continue;
+			seenIds.add(relation.relationId);
+			merged.push(relation);
+		}
+		return merged;
+	};
+	const rewriteEnvelope = async (envelope: unknown, index: number): Promise<unknown> => {
+		const data = readSuccessfulResultData(envelope);
+		if (typeof data !== "object" || data === null) return envelope;
+		const parsed = getDirectlyRelatedTaskPreviewPageResponseSchema.safeParse(data);
+		if (!parsed.success || !parsed.data.otherKanbanInstanceWorkUnits?.length) return envelope;
+		const procedureInput = readProcedureInputAt(input.parsedQueryInput, input.isBatch, index);
+		const hasCursor = typeof readObjectField(procedureInput, "cursor") === "string";
+		const mergedEntries: DirectlyRelatedTaskPreviewEntry[] = [...parsed.data.entries];
+		const entryIndexByKey = new Map<string, number>();
+		mergedEntries.forEach((entry, idx) => {
+			entryIndexByKey.set(
+				`${entry.task.workspaceId}\0${entry.task.taskId}\0${entry.task.taskIncarnationCreatedAtEpochMs}`,
+				idx,
+			);
+		});
+		const localCardItems = parsed.data.otherKanbanInstanceWorkUnits.flatMap((item) =>
+			item.workUnit.owningPersistentKanbanInstanceId === input.localPersistentKanbanInstanceId &&
+			item.workUnit.workUnitInOwningKanbanInstanceNamespace.workUnitType === "kanban_board_card"
+				? [item.workUnit.workUnitInOwningKanbanInstanceNamespace]
+				: [],
+		);
+		const resolvedMetadataByCardKey = new Map<
+			string,
+			Awaited<ReturnType<NonNullable<typeof input.resolveLocalKanbanBoardCardPreviewMetadata>>>
+		>();
+		if (localCardItems.length > 0) {
+			if (input.resolveLocalKanbanBoardCardPreviewMetadataBatch) {
+				const batchResult = await input
+					.resolveLocalKanbanBoardCardPreviewMetadataBatch(localCardItems, { includeDisplayFields: !hasCursor })
+					.catch(() => null);
+				if (batchResult) {
+					for (const [key, value] of batchResult) {
+						resolvedMetadataByCardKey.set(key, value);
+					}
+				}
+			} else if (input.resolveLocalKanbanBoardCardPreviewMetadata) {
+				for (const cardRef of localCardItems) {
+					const rawKey = `${cardRef.workspaceId}\0${cardRef.taskId}\0${cardRef.taskIncarnationCreatedAtEpochMs}`;
+					if (resolvedMetadataByCardKey.has(rawKey)) continue;
+					const resolved = await input.resolveLocalKanbanBoardCardPreviewMetadata(cardRef).catch(() => null);
+					resolvedMetadataByCardKey.set(rawKey, resolved);
+				}
+			}
+		}
+		const seenPromotedKeysWithoutEntries = new Map<string, DirectlyRelatedTaskPreviewEntry["relations"]>();
+		let promotedCount = 0;
+		let mutedOnlyCountDelta = 0;
+		let promotedStandaloneSessionCount = 0;
+		const remainingOtherKanbanInstanceWorkUnits: NonNullable<typeof parsed.data.otherKanbanInstanceWorkUnits> = [];
+		let changed = false;
+		const hasResolver = Boolean(
+			input.resolveLocalKanbanBoardCardPreviewMetadataBatch || input.resolveLocalKanbanBoardCardPreviewMetadata,
+		);
+		for (const item of parsed.data.otherKanbanInstanceWorkUnits) {
+			if (item.workUnit.owningPersistentKanbanInstanceId !== input.localPersistentKanbanInstanceId) {
+				remainingOtherKanbanInstanceWorkUnits.push(item);
+				continue;
+			}
+			const innerWorkUnit = item.workUnit.workUnitInOwningKanbanInstanceNamespace;
+			if (innerWorkUnit.workUnitType === "kanban_board_card") {
+				changed = true;
+				const rawKey = `${innerWorkUnit.workspaceId}\0${innerWorkUnit.taskId}\0${innerWorkUnit.taskIncarnationCreatedAtEpochMs}`;
+				const resolvedLocalCard = resolvedMetadataByCardKey.get(rawKey) ?? null;
+				const relocatedTask: KanbanBoardCardWorkUnitQualifiedReference = resolvedLocalCard
+					? { ...innerWorkUnit, workspaceId: resolvedLocalCard.currentWorkspaceId }
+					: innerWorkUnit;
+				const entryKey = `${relocatedTask.workspaceId}\0${relocatedTask.taskId}\0${relocatedTask.taskIncarnationCreatedAtEpochMs}`;
+				const existingIdx = entryIndexByKey.get(entryKey);
+				if (existingIdx !== undefined) {
+					const existing = mergedEntries[existingIdx];
+					if (existing) {
+						const mergedRelations = mergeRelationsDeduplicated(existing.relations, item.relations);
+						const nextMutedOnly =
+							mergedRelations.length > 0 && mergedRelations.every((relation) => relation.mutedInPresentation);
+						if (existing.mutedOnly !== nextMutedOnly) {
+							mutedOnlyCountDelta += nextMutedOnly ? 1 : -1;
+						}
+						mergedEntries[existingIdx] = {
+							...existing,
+							relations: mergedRelations,
+							mutedOnly: nextMutedOnly,
+						};
+					}
+					continue;
+				}
+				if (hasCursor) {
+					const previousRelations = seenPromotedKeysWithoutEntries.get(entryKey);
+					if (previousRelations) {
+						const previousMutedOnly =
+							previousRelations.length > 0 &&
+							previousRelations.every((relation) => relation.mutedInPresentation);
+						const mergedRelations = mergeRelationsDeduplicated(previousRelations, item.relations);
+						const nextMutedOnly =
+							mergedRelations.length > 0 && mergedRelations.every((relation) => relation.mutedInPresentation);
+						if (previousMutedOnly !== nextMutedOnly) {
+							mutedOnlyCountDelta += nextMutedOnly ? 1 : -1;
+						}
+						seenPromotedKeysWithoutEntries.set(entryKey, mergedRelations);
+					} else {
+						const mutedOnly =
+							item.relations.length > 0 && item.relations.every((relation) => relation.mutedInPresentation);
+						seenPromotedKeysWithoutEntries.set(entryKey, item.relations);
+						promotedCount += 1;
+						if (mutedOnly) mutedOnlyCountDelta += 1;
+					}
+					continue;
+				}
+				const mutedOnly =
+					item.relations.length > 0 && item.relations.every((relation) => relation.mutedInPresentation);
+				entryIndexByKey.set(entryKey, mergedEntries.length);
+				mergedEntries.push({
+					task: relocatedTask,
+					title: resolvedLocalCard?.title ?? null,
+					workspaceRepositoryPath: resolvedLocalCard?.workspaceRepositoryPath ?? null,
+					lastKnownBoardColumnId: resolvedLocalCard?.lastKnownBoardColumnId ?? null,
+					permanentlyRemovedFromBoardAt: resolvedLocalCard?.permanentlyRemovedFromBoardAt ?? null,
+					identityKnownToLedger: resolvedLocalCard ? resolvedLocalCard.identityKnownToLedger : !hasResolver,
+					mutedOnly,
+					relations: item.relations,
+				});
+				promotedCount += 1;
+				if (mutedOnly) mutedOnlyCountDelta += 1;
+				continue;
+			}
+			// 本机独立会话不留在「另一台设备上的关联」下，按本机预览统一口径并入 standaloneSessionCount。
+			changed = true;
+			promotedStandaloneSessionCount += 1;
+		}
+		if (!changed) return envelope;
+		const result = readObjectField(envelope, "result") as Record<string, unknown>;
+		return {
+			...(envelope as Record<string, unknown>),
+			result: {
+				...result,
+				data: {
+					...parsed.data,
+					entries: mergedEntries,
+					otherKanbanInstanceWorkUnits: remainingOtherKanbanInstanceWorkUnits,
+					totalTaskCount: parsed.data.totalTaskCount + promotedCount,
+					mutedOnlyTaskCount: Math.max(0, parsed.data.mutedOnlyTaskCount + mutedOnlyCountDelta),
+					standaloneSessionCount: parsed.data.standaloneSessionCount + promotedStandaloneSessionCount,
+				},
+			},
+		};
+	};
+	if (!input.isBatch) {
+		return input.procedurePaths[0] === DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH
+			? await rewriteEnvelope(input.qualifiedResponse, 0)
+			: input.qualifiedResponse;
+	}
+	if (!Array.isArray(input.qualifiedResponse)) return input.qualifiedResponse;
+	return await Promise.all(
+		input.qualifiedResponse.map((envelope, index) =>
+			input.procedurePaths[index] === DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH
+				? rewriteEnvelope(envelope, index)
+				: Promise.resolve(envelope),
+		),
+	);
+}
+
 type ForwardingRejectionCode = keyof typeof TRPC_ERROR_CODES_BY_KEY;
 
 class ForwardingRejection extends Error {
@@ -514,6 +706,32 @@ export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
 	) => void;
 	// 10d58：本机持久实例 ID（读不到为 null）；用来把任务创始来源的「读取方」改成本机。
 	readLocalPersistentKanbanInstanceId?: () => Promise<string | null>;
+	// 2dfb8：重定位远端关联预览中指向本机实例的任务卡时，按本机账本投影解析最新项目、标题与永久删除态。
+	resolveLocalKanbanBoardCardPreviewMetadata?: (card: KanbanBoardCardWorkUnitQualifiedReference) => Promise<{
+		currentWorkspaceId: string;
+		title: string | null;
+		workspaceRepositoryPath: string | null;
+		lastKnownBoardColumnId: string | null;
+		permanentlyRemovedFromBoardAt: number | null;
+		identityKnownToLedger: boolean;
+	} | null>;
+	// 批处理版本：单次读取本机账本投影与项目索引，非首页时可跳过标题/路径读取避免 N×P 重复 I/O。
+	resolveLocalKanbanBoardCardPreviewMetadataBatch?: (
+		cards: readonly KanbanBoardCardWorkUnitQualifiedReference[],
+		options: { includeDisplayFields: boolean },
+	) => Promise<
+		Map<
+			string,
+			{
+				currentWorkspaceId: string;
+				title: string | null;
+				workspaceRepositoryPath: string | null;
+				lastKnownBoardColumnId: string | null;
+				permanentlyRemovedFromBoardAt: number | null;
+				identityKnownToLedger: boolean;
+			}
+		>
+	>;
 	// 测试注入：默认用全局 fetch。
 	fetchFromOwningInstance?: typeof fetch;
 	findPairedPeer?: (
@@ -897,20 +1115,35 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 			}
 		}
 		if (
-			procedurePaths.includes(TASK_CREATION_ORIGIN_PROCEDURE_PATH) &&
+			(procedurePaths.includes(TASK_CREATION_ORIGIN_PROCEDURE_PATH) ||
+				procedurePaths.includes(DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH)) &&
 			dependencies.readLocalPersistentKanbanInstanceId
 		) {
 			const localPersistentKanbanInstanceId = await dependencies
 				.readLocalPersistentKanbanInstanceId()
 				.catch(() => null);
 			if (localPersistentKanbanInstanceId) {
-				qualifiedResponse = rewriteTaskCreationOriginResultsRelativeToLocalKanbanInstance({
-					procedurePaths,
-					isBatch,
-					qualifiedResponse,
-					owningPersistentKanbanInstanceId: target.persistentKanbanInstanceId,
-					localPersistentKanbanInstanceId,
-				});
+				if (procedurePaths.includes(TASK_CREATION_ORIGIN_PROCEDURE_PATH)) {
+					qualifiedResponse = rewriteTaskCreationOriginResultsRelativeToLocalKanbanInstance({
+						procedurePaths,
+						isBatch,
+						qualifiedResponse,
+						owningPersistentKanbanInstanceId: target.persistentKanbanInstanceId,
+						localPersistentKanbanInstanceId,
+					});
+				}
+				if (procedurePaths.includes(DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH)) {
+					qualifiedResponse = await rewriteDirectlyRelatedTaskPreviewPageResultsRelativeToLocalKanbanInstance({
+						procedurePaths,
+						isBatch,
+						parsedQueryInput,
+						qualifiedResponse,
+						localPersistentKanbanInstanceId,
+						resolveLocalKanbanBoardCardPreviewMetadata: dependencies.resolveLocalKanbanBoardCardPreviewMetadata,
+						resolveLocalKanbanBoardCardPreviewMetadataBatch:
+							dependencies.resolveLocalKanbanBoardCardPreviewMetadataBatch,
+					});
+				}
 			}
 		}
 		// 请求在途期间若另一并发请求收到 401 撤权或配对被移除，拒绝把撤权前的过期响应交回浏览器，避免复活已清缓存与页面。

@@ -10,6 +10,7 @@ import type { MobileFocusViewIdleCollapseController } from "@/hooks/use-mobile-f
 /** 当前任务的折叠状态独立于页签；外部以 workspace/task 联合 key 隔离不同任务。 */
 export function MobileFocusedTaskCardHeader({
 	cardBusinessProps,
+	taskCardWorkspaceIdForCrossProjectGitMetadataPolling = null,
 	stageDisplayName,
 	idleCollapseController,
 	onBackToBoard,
@@ -27,6 +28,7 @@ export function MobileFocusedTaskCardHeader({
 	// 10d58：「创始来源」一组。展开卡头才挂载（随之读一次），与桌面详情浮层是同一个组件。
 	taskCreationOriginContent?: ReactNode;
 	cardBusinessProps: TaskCardBusinessProps;
+	taskCardWorkspaceIdForCrossProjectGitMetadataPolling?: string | null;
 	stageDisplayName: string;
 	idleCollapseController: MobileFocusViewIdleCollapseController;
 	onBackToBoard?: () => void;
@@ -127,7 +129,13 @@ export function MobileFocusedTaskCardHeader({
 					) : null}
 					{currentWorkPhaseGoalContent}
 					{taskCreationOriginContent ? <div className="pb-2 text-xs">{taskCreationOriginContent}</div> : null}
-					<TaskCardBody {...cardBusinessProps} renderRole="focused_task_card_copy_in_mobile_detail_header" />
+					<TaskCardBody
+						{...cardBusinessProps}
+						taskCardWorkspaceIdForCrossProjectGitMetadataPolling={
+							taskCardWorkspaceIdForCrossProjectGitMetadataPolling
+						}
+						renderRole="focused_task_card_copy_in_mobile_detail_header"
+					/>
 				</div>
 			) : null}
 		</section>

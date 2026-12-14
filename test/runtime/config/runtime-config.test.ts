@@ -10,6 +10,7 @@ import {
 	pickBestInstalledAgentIdFromDetected,
 	readAgentWorkspaceTrustPolicy,
 	readAntigravityAutoCompactOverrideSetting,
+	readIdleContextCompactionConfig,
 	saveRuntimeConfig,
 	updateGlobalRuntimeConfig,
 	updateRuntimeConfig,
@@ -1237,6 +1238,50 @@ describe.sequential("跨 Harness 统一 Workspace Trust 策略的全局配置", 
 					"worktrees_and_registered_projects",
 				);
 				expect(await readAgentWorkspaceTrustPolicy()).toBe("worktrees_and_registered_projects");
+			});
+		} finally {
+			isolatedHome.cleanup();
+		}
+	});
+
+	it("空闲自动压缩配置默认 off / 250K / 6m，支持持久化并拒绝已退役 cline", async () => {
+		expect(
+			runtimeConfigSaveRequestSchema.safeParse({
+				idleContextCompaction: {
+					mode: "enabled",
+					defaultMinContextTokens: 250_000,
+					leadTimeBeforeExpiryMinutes: 6,
+					awaitingUserReplyGuardMode: "deterministic_and_lightweight_classifier",
+					harnessOverrides: { cline: { enabled: true } },
+				},
+			}).success,
+		).toBe(false);
+
+		const isolatedHome = createTempDir("kanban-idle-compaction-config-home-");
+		try {
+			await withTemporaryEnv({ home: isolatedHome.path }, async () => {
+				const initial = await readIdleContextCompactionConfig();
+				expect(initial.mode).toBe("off");
+				expect(initial.defaultMinContextTokens).toBe(250_000);
+				expect(initial.leadTimeBeforeExpiryMinutes).toBe(6);
+
+				const updated = await updateRuntimeConfig(join(isolatedHome.path, "project-beta"), {
+					idleContextCompaction: {
+						mode: "dry_run",
+						defaultMinContextTokens: 300_000,
+						leadTimeBeforeExpiryMinutes: 8,
+						awaitingUserReplyGuardMode: "deterministic_only",
+						harnessOverrides: { antigravity: { enabled: true }, codex: { enabled: false } },
+					},
+				});
+				expect(updated.idleContextCompaction).toMatchObject({
+					mode: "dry_run",
+					defaultMinContextTokens: 300_000,
+					leadTimeBeforeExpiryMinutes: 8,
+					awaitingUserReplyGuardMode: "deterministic_only",
+					harnessOverrides: { antigravity: { enabled: true }, codex: { enabled: false } },
+				});
+				expect(await readIdleContextCompactionConfig()).toEqual(updated.idleContextCompaction);
 			});
 		} finally {
 			isolatedHome.cleanup();

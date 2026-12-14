@@ -1467,4 +1467,48 @@ describe("RuntimeSettingsDialog", () => {
 			expect(row?.querySelector("svg.lucide-bot")).toBeNull();
 		}
 	});
+
+	it("Idle Auto-Compaction 默认 off / 250K / 6m，修改后在保存载荷中持久化并标注 Claude Code 为原生托管", async () => {
+		await renderSettings();
+		expect(document.body.textContent).toContain("Native Idle Compaction (skipped by Kanban)");
+
+		const modeSelect = document.querySelector<HTMLSelectElement>('select[aria-label="Idle auto-compaction mode"]');
+		expect(modeSelect?.value).toBe("off");
+		const minTokensInput = document.querySelector<HTMLInputElement>(
+			'input[aria-label="Idle auto-compaction minimum context tokens"]',
+		);
+		expect(minTokensInput?.value).toBe("250000");
+
+		await selectValue("Idle auto-compaction mode", "dry_run");
+		await changeInput("Min context tokens", "280000");
+		const agyMinTokensInput = document.querySelector<HTMLInputElement>(
+			'input[aria-label="Antigravity idle auto-compaction minimum context tokens"]',
+		);
+		expect(agyMinTokensInput).not.toBeNull();
+		await act(async () => {
+			if (!agyMinTokensInput) return;
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(agyMinTokensInput, "320000");
+			agyMinTokensInput.dispatchEvent(new Event("input", { bubbles: true }));
+			agyMinTokensInput.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
+
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				idleContextCompaction: expect.objectContaining({
+					mode: "dry_run",
+					defaultMinContextTokens: 280_000,
+					leadTimeBeforeExpiryMinutes: 6,
+					harnessOverrides: expect.objectContaining({
+						antigravity: expect.objectContaining({
+							enabled: true,
+							minContextTokens: 320_000,
+							idleMinutesOverride: null,
+						}),
+					}),
+				}),
+			}),
+		);
+	});
 });

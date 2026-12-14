@@ -346,4 +346,17 @@ describe("卡片便签浮层控制", () => {
 		expect(readCard).not.toHaveBeenCalled();
 		expect(mutateSticker).not.toHaveBeenCalled();
 	});
+
+	it("编辑便签中途临时断连切为 readOnly 再恢复可写时保留未保存草稿", async () => {
+		await act(async () => root.render(<Harness readOnly={false} />));
+		await act(async () => controller.startNew());
+		act(() => controller.setDraftText("临时断连期间不能丢失的草稿"));
+		expect(controller.editor?.stickerText).toBe("临时断连期间不能丢失的草稿");
+
+		await act(async () => root.render(<Harness readOnly={true} />));
+		expect(controller.editor?.stickerText).toBe("临时断连期间不能丢失的草稿");
+
+		await act(async () => root.render(<Harness readOnly={false} />));
+		expect(controller.editor?.stickerText).toBe("临时断连期间不能丢失的草稿");
+	});
 });
