@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { mainlineTestTrainPolicyFileSchema } from "../src/mainline-test-train/base-branch-sync-validation-planner";
+import {
+	type IdleDispatchPolicy,
+	mainlineTestTrainPolicyFileSchema,
+	resolveIdleDispatchPolicy,
+} from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import {
 	resolveCanonicalMainRepositoryRoot,
 	runDebouncedMainlineTestTrainTrigger,
@@ -28,10 +32,11 @@ interface TriggerCliArgs {
 	detached: boolean;
 	dryRun: boolean;
 	forceRerunFailed: boolean;
+	ignoreIdleGate: boolean;
 }
 
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--force-rerun-failed]\n";
+	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--force-rerun-failed] [--ignore-idle-gate]\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const rawNext = argv[index + 1];
@@ -66,6 +71,7 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 		detached: false,
 		dryRun: false,
 		forceRerunFailed: false,
+		ignoreIdleGate: false,
 	};
 
 	for (let index = 0; index < argv.length; index++) {
@@ -129,6 +135,8 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 			parsed.dryRun = true;
 		} else if (token === "--force-rerun-failed") {
 			parsed.forceRerunFailed = true;
+		} else if (token === "--ignore-idle-gate") {
+			parsed.ignoreIdleGate = true;
 		} else {
 			throw new Error(`未知或不支持的参数：${token}（如需查看用法请传 --help）`);
 		}
@@ -136,21 +144,27 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 	return parsed;
 }
 
-function readPolicyDebounceDefaults(repoRoot: string): {
+function readPolicyTriggerDefaults(repoRoot: string): {
 	debounceSeconds?: number;
 	maxDebounceSeconds?: number;
+	idleDispatchPolicy: IdleDispatchPolicy;
 } {
 	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
-	if (!existsSync(policyPath)) return {};
+	if (!existsSync(policyPath)) {
+		return { idleDispatchPolicy: resolveIdleDispatchPolicy(null) };
+	}
 	try {
 		const parsed = mainlineTestTrainPolicyFileSchema.safeParse(JSON.parse(readFileSync(policyPath, "utf8")));
-		if (!parsed.success) return {};
+		if (!parsed.success) {
+			return { idleDispatchPolicy: resolveIdleDispatchPolicy(null) };
+		}
 		return {
 			debounceSeconds: parsed.data.trainDebounceSeconds,
 			maxDebounceSeconds: parsed.data.trainMaxDebounceSeconds,
+			idleDispatchPolicy: resolveIdleDispatchPolicy(parsed.data),
 		};
 	} catch {
-		return {};
+		return { idleDispatchPolicy: resolveIdleDispatchPolicy(null) };
 	}
 }
 
@@ -228,7 +242,7 @@ async function main(): Promise<void> {
 		process.exit(2);
 	}
 
-	const policyDefaults = readPolicyDebounceDefaults(canonicalRepoRoot);
+	const policyDefaults = readPolicyTriggerDefaults(canonicalRepoRoot);
 	const effectiveDebounceSeconds = args.debounceSeconds ?? policyDefaults.debounceSeconds;
 	const effectiveMaxDebounceSeconds = args.maxDebounceSeconds ?? policyDefaults.maxDebounceSeconds;
 
@@ -275,6 +289,8 @@ async function main(): Promise<void> {
 		reason: args.reason,
 		dryRun: args.dryRun,
 		forceRerunFailed: args.forceRerunFailed,
+		ignoreIdleGate: args.ignoreIdleGate,
+		idleDispatchPolicy: policyDefaults.idleDispatchPolicy,
 		env: buildEnvWithPreferredNodeBin(process.execPath),
 	});
 	process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

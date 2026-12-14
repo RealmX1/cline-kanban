@@ -18,9 +18,13 @@ vi.mock("@/components/task-agent-session-initialization-control", () => ({
 	TaskAgentSessionInitializationControl: ({
 		value,
 		onChange,
+		onIncompleteSessionInitializationReasonChange,
 	}: {
 		value: RuntimeTaskAgentSessionInitialization | undefined;
 		onChange: (value: RuntimeTaskAgentSessionInitialization | undefined) => void;
+		onIncompleteSessionInitializationReasonChange?: (
+			reason: "pending_reuse_mode" | "invalid_session_id" | null,
+		) => void;
 	}) => (
 		<div>
 			<span data-testid="adoption-candidate-currently-selected-in-picker">
@@ -28,6 +32,12 @@ vi.mock("@/components/task-agent-session-initialization-control", () => ({
 			</span>
 			<button type="button" onClick={() => onChange(conversationFromTaskAChosenForAdoption)}>
 				在选择器里选中一段对话
+			</button>
+			<button type="button" onClick={() => onIncompleteSessionInitializationReasonChange?.("invalid_session_id")}>
+				模拟输入框改成无效UUID
+			</button>
+			<button type="button" onClick={() => onIncompleteSessionInitializationReasonChange?.(null)}>
+				模拟恢复有效UUID
 			</button>
 		</div>
 	),
@@ -157,5 +167,31 @@ describe("AgentNativeConversationPersistenceRecoveryNotice", () => {
 			findButtonInDocumentByLabel("迁入并续跑")?.click();
 		});
 		expect(adoptExistingAgentConversationAndResume).toHaveBeenCalledWith(conversationFromTaskAChosenForAdoption);
+	});
+
+	it("选中既有对话后若输入框被改成无效 UUID，禁用「迁入并续跑」且不会误提交旧会话", () => {
+		renderRecoveryNoticeForSummary(createSummaryWithConversationNeverEstablishedInAgentNativeStore("task-a"));
+		act(() => {
+			findButtonInDocumentByLabel("从既有 Cursor 对话迁入…")?.click();
+		});
+		act(() => {
+			findButtonInDocumentByLabel("在选择器里选中一段对话")?.click();
+		});
+		expect(findButtonInDocumentByLabel("迁入并续跑")?.disabled).toBe(false);
+
+		act(() => {
+			findButtonInDocumentByLabel("模拟输入框改成无效UUID")?.click();
+		});
+		const adoptButton = findButtonInDocumentByLabel("迁入并续跑");
+		expect(adoptButton?.disabled).toBe(true);
+		act(() => {
+			adoptButton?.click();
+		});
+		expect(adoptExistingAgentConversationAndResume).not.toHaveBeenCalled();
+
+		act(() => {
+			findButtonInDocumentByLabel("模拟恢复有效UUID")?.click();
+		});
+		expect(findButtonInDocumentByLabel("迁入并续跑")?.disabled).toBe(false);
 	});
 });

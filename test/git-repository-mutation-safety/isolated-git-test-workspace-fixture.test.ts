@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../../src/core/quota-blind-environment-scrubbing";
 import { createIsolatedGitTestWorkspaceFixture } from "./isolated-git-test-workspace-fixture";
 
 interface GitRepositoryMutationCanarySnapshot {
@@ -293,5 +294,29 @@ describe("isolated Git test workspace fixture", () => {
 		rmSync(originalFixtureRootDirectoryPath, { recursive: true });
 		renameSync(movedOriginalFixtureRootDirectoryPath, originalFixtureRootDirectoryPath);
 		fixture.cleanup();
+	});
+
+	it("隔离测试子环境默认关闭订阅配额自动后台轮询，批量清理 KANBAN_* 不会误开，仅显式选项可开启", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const defaultEnv = fixture.createIsolatedChildProcessEnvironment(
+			{},
+			{ independentPtyHostLaunchIsExcluded: true },
+		);
+		expect(defaultEnv[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]).toBe("1");
+
+		const sweptKanbanEnv = fixture.createIsolatedChildProcessEnvironment(
+			{ [KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]: undefined },
+			{ independentPtyHostLaunchIsExcluded: true },
+		);
+		expect(sweptKanbanEnv[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]).toBe("1");
+
+		const optedInEnv = fixture.createIsolatedChildProcessEnvironment(
+			{},
+			{
+				independentPtyHostLaunchIsExcluded: true,
+				allowAutomaticSubscriptionQuotaBackgroundPolling: true,
+			},
+		);
+		expect(optedInEnv[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]).toBeUndefined();
 	});
 });

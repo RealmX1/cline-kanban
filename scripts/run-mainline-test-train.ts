@@ -1,18 +1,36 @@
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import {
 	readPersistedProvenanceSnapshotStrict,
 	triageAndAttributeMainlineFailure,
 } from "../src/mainline-test-train/mainline-failure-triage-and-attribution";
 import {
+	type DebouncedTriggerState,
+	defaultVerifyWebReceiptEnvironmentMatches,
+	isSnapshotAlreadyRecordedFailed,
+	isWatermarkAlreadyGreenForSnapshot,
 	type MainlineTrainAlertRecord,
 	readMainlineTrainAlertRecord,
+	readTriggerState,
+	resolveCanonicalMainRepositoryRoot,
 	resolveDebouncedTriggerPaths,
 } from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
+import {
+	evaluateMainlineTrainDispatchEligibility,
+	type HostSystemIdleSnapshot,
+	type LocalKanbanRunningTasksObservation,
+	type MainlineTrainDispatchEligibilityResult,
+	observeLocalKanbanRunningTasks,
+	sampleHostSystemIdleSnapshot,
+} from "../src/mainline-test-train/mainline-test-train-dispatch-gate";
 import { prepareIsolatedTrainWorktree } from "../src/mainline-test-train/mainline-test-train-runner";
 import {
 	acquireMainlineTestTrainLock,
+	type MainlineTrainRunRecord,
+	type PlatformGreenWatermark,
 	readMainlineTrainRunRecord,
 	readMainlineTrainWatermarks,
 	reapOrphanTrainStageProcessGroupIfAlive,
@@ -34,6 +52,7 @@ import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
 } from "../src/validation-cache/shared-validation-receipt-store";
+import { tryRunGit } from "../src/validation-cache/validation-cache-io";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
 
 interface TrainCliArgs {
@@ -103,6 +122,168 @@ export interface TrainStatusLatestAlertSummary {
 	resolvedByRunId: string | null;
 }
 
+export interface TrainStatusDispatchReadiness {
+	available: boolean;
+	baseRefCommitSha: string | null;
+	alreadyGreenForBaseRef: boolean;
+	alreadyFailedForBaseRef: boolean;
+	wouldDispatchNow: boolean;
+	eligible: boolean;
+	mode: MainlineTrainDispatchEligibilityResult["mode"];
+	deferReason:
+		| MainlineTrainDispatchEligibilityResult["deferReason"]
+		| "already_green"
+		| "already_failed_recorded"
+		| "base_ref_unresolvable";
+	triggerDeferOutcome: MainlineTrainDispatchEligibilityResult["triggerDeferOutcome"];
+	deltaEvaluationReason: MainlineTrainDispatchEligibilityResult["deltaEvaluationReason"];
+	urgentBacklogQualified: boolean;
+	blockingReasons: string[];
+	runningTasks: LocalKanbanRunningTasksObservation | null;
+	hostIdle: HostSystemIdleSnapshot | null;
+	delta: MainlineTrainDispatchEligibilityResult["delta"];
+	appliedPolicy: MainlineTrainDispatchEligibilityResult["appliedPolicy"] | null;
+}
+
+export async function buildTrainStatusDispatchReadiness(input: {
+	repositoryPath: string;
+	baseRef: string;
+	environmentKeySha256: string;
+	watermark: PlatformGreenWatermark | null;
+	latestRun: MainlineTrainRunRecord | null;
+	latestAlert?: MainlineTrainAlertRecord | null;
+	persistedTriggerState?: DebouncedTriggerState | null;
+	env?: NodeJS.ProcessEnv;
+	deps?: {
+		readBaseSnapshot?: () => { commitSha: string; treeOid: string } | null;
+		readWebEnvironmentKeySha256?: () => string | null;
+		evaluateDispatchEligibility?: typeof evaluateMainlineTrainDispatchEligibility;
+	};
+}): Promise<TrainStatusDispatchReadiness> {
+	const policy = readMainlineTestTrainPolicyFromRepo(input.repositoryPath);
+	const resolvedSnapshot = input.deps?.readBaseSnapshot
+		? input.deps.readBaseSnapshot()
+		: (() => {
+				const commitSha = tryRunGit(input.repositoryPath, ["rev-parse", "--verify", `${input.baseRef}^{commit}`]);
+				const treeOid = commitSha
+					? tryRunGit(input.repositoryPath, ["rev-parse", "--verify", `${input.baseRef}^{tree}`])
+					: null;
+				return commitSha && treeOid ? { commitSha, treeOid } : null;
+			})();
+	if (!resolvedSnapshot) {
+		const runningTasks = await observeLocalKanbanRunningTasks({ env: input.env });
+		const hostIdle = await sampleHostSystemIdleSnapshot({
+			sampleDurationMs: policy?.idleDispatchPolicy?.cpuSampleDurationMs ?? 1500,
+			env: input.env,
+		});
+		return {
+			available: false,
+			baseRefCommitSha: null,
+			alreadyGreenForBaseRef: false,
+			alreadyFailedForBaseRef: false,
+			wouldDispatchNow: false,
+			eligible: false,
+			mode: null,
+			deferReason: "base_ref_unresolvable",
+			triggerDeferOutcome: null,
+			deltaEvaluationReason: null,
+			urgentBacklogQualified: false,
+			blockingReasons: ["base_ref_unresolvable"],
+			runningTasks,
+			hostIdle,
+			delta: null,
+			appliedPolicy: null,
+		};
+	}
+
+	const { commitSha, treeOid } = resolvedSnapshot;
+	const webEnvironmentKeySha256 = input.deps?.readWebEnvironmentKeySha256
+		? input.deps.readWebEnvironmentKeySha256()
+		: existsSync(join(input.repositoryPath, "web-ui", "package.json"))
+			? computeValidationRuntimeEnvironment(input.repositoryPath, { dependencyScope: "web" }).environmentKeySha256
+			: null;
+	const snapshot = { commitSha, treeOid };
+	const alreadyGreenForBaseRef = Boolean(
+		input.watermark &&
+			isWatermarkAlreadyGreenForSnapshot({
+				watermark: input.watermark,
+				snapshot,
+				environmentKeySha256: input.environmentKeySha256,
+				webEnvironmentKeySha256,
+				verifyWebReceipt: defaultVerifyWebReceiptEnvironmentMatches,
+			}) &&
+			input.latestRun?.status !== "failed",
+	);
+	const persistedState = input.persistedTriggerState ?? null;
+	const hasUnconsumedPendingTrigger =
+		persistedState !== null && persistedState.lastConsumedGeneration < persistedState.requestGeneration;
+	const persistedUnconsumedIgnoreIdleGate =
+		hasUnconsumedPendingTrigger && Boolean(persistedState?.ignoreIdleGateRequested);
+	const persistedUnconsumedForceRerun = hasUnconsumedPendingTrigger && Boolean(persistedState?.forceRerunRequested);
+	const alreadyFailedMatch =
+		alreadyGreenForBaseRef || persistedUnconsumedForceRerun
+			? { matched: false, runId: null }
+			: isSnapshotAlreadyRecordedFailed({
+					snapshot,
+					environmentKeySha256: input.environmentKeySha256,
+					webEnvironmentKeySha256,
+					alert: input.latestAlert ?? null,
+					latestRun: input.latestRun,
+				});
+	const alreadyFailedForBaseRef = alreadyFailedMatch.matched;
+	const environmentChangedSinceWatermark = Boolean(
+		input.watermark &&
+			(input.watermark.environmentKeySha256 !== input.environmentKeySha256 ||
+				(Boolean(webEnvironmentKeySha256) &&
+					!defaultVerifyWebReceiptEnvironmentMatches(input.watermark, webEnvironmentKeySha256 ?? ""))),
+	);
+	const recoveryFromFailedLatestRun = Boolean(
+		(input.latestRun?.status === "failed" || persistedUnconsumedForceRerun) &&
+			input.watermark &&
+			(input.watermark.lastGreenCommitSha === commitSha || input.watermark.lastGreenTreeOid === treeOid),
+	);
+	const evaluateEligibility = input.deps?.evaluateDispatchEligibility ?? evaluateMainlineTrainDispatchEligibility;
+	const eligibility = await evaluateEligibility({
+		repositoryPath: input.repositoryPath,
+		targetCommitSha: commitSha,
+		watermark: input.watermark,
+		latestRun: input.latestRun,
+		policy,
+		ignoreIdleGate: persistedUnconsumedIgnoreIdleGate,
+		environmentChangedSinceWatermark,
+		recoveryFromFailedLatestRun,
+		sampleHostEvenIfDeltaDeferred: true,
+		includeTelemetryWhenBypassed: true,
+		env: input.env,
+	});
+
+	const shortCircuitedByAlreadyGreenOrFailed = alreadyGreenForBaseRef || alreadyFailedForBaseRef;
+	const effectiveDeferReason = alreadyGreenForBaseRef
+		? "already_green"
+		: alreadyFailedForBaseRef
+			? "already_failed_recorded"
+			: eligibility.deferReason;
+
+	return {
+		available: true,
+		baseRefCommitSha: commitSha,
+		alreadyGreenForBaseRef,
+		alreadyFailedForBaseRef,
+		wouldDispatchNow: !shortCircuitedByAlreadyGreenOrFailed && eligibility.eligible,
+		eligible: eligibility.eligible,
+		mode: shortCircuitedByAlreadyGreenOrFailed ? null : eligibility.mode,
+		deferReason: effectiveDeferReason,
+		triggerDeferOutcome: shortCircuitedByAlreadyGreenOrFailed ? null : eligibility.triggerDeferOutcome,
+		deltaEvaluationReason: eligibility.deltaEvaluationReason,
+		urgentBacklogQualified: eligibility.urgentBacklogQualified,
+		blockingReasons: shortCircuitedByAlreadyGreenOrFailed ? [] : eligibility.blockingReasons,
+		runningTasks: eligibility.runningTasks,
+		hostIdle: eligibility.hostIdle,
+		delta: eligibility.delta,
+		appliedPolicy: eligibility.appliedPolicy,
+	};
+}
+
 export function buildTrainStatusLatestAlertSummary(
 	alert: MainlineTrainAlertRecord | null,
 	alertFilePath: string,
@@ -141,7 +322,9 @@ async function main(): Promise<void> {
 
 	const repoRoot = resolve(process.cwd());
 	const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
-	const runtimeEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: "root" });
+	// 与 trigger-mainline-test-train-debounced 一致，状态查询统一归口规范主仓库根，避免在任务 worktree 内读错锁文件或策略阈值
+	const canonicalRepoRoot = resolveCanonicalMainRepositoryRoot(repoRoot, gitCommonDirectory);
+	const runtimeEnv = computeValidationRuntimeEnvironment(canonicalRepoRoot, { dependencyScope: "root" });
 
 	if (args.subcommand === "status") {
 		const watermarks = await readMainlineTrainWatermarks({
@@ -159,6 +342,18 @@ async function main(): Promise<void> {
 		});
 		const latestAlertRecord = await readMainlineTrainAlertRecord(triggerPaths.alertFilePath);
 		const latestAlert = buildTrainStatusLatestAlertSummary(latestAlertRecord, triggerPaths.alertFilePath);
+		const persistedTriggerState = await readTriggerState(triggerPaths.stateFilePath);
+		const currentPlatformWatermark = watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null;
+		const dispatchReadiness = await buildTrainStatusDispatchReadiness({
+			repositoryPath: canonicalRepoRoot,
+			baseRef: args.baseRef,
+			environmentKeySha256: runtimeEnv.environmentKeySha256,
+			watermark: currentPlatformWatermark,
+			latestRun,
+			latestAlert: latestAlertRecord,
+			persistedTriggerState,
+			env: process.env,
+		});
 		const otherPlatformKeys = Object.keys(watermarks?.watermarksByPlatform ?? {}).filter(
 			(key) => key !== runtimeEnv.platformKey,
 		);
@@ -168,15 +363,16 @@ async function main(): Promise<void> {
 					platformKey: runtimeEnv.platformKey,
 					baseRef: args.baseRef,
 					runtimeCompatibility: abiProbe,
-					watermark: watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null,
+					watermark: currentPlatformWatermark,
 					allPlatformWatermarks: watermarks?.watermarksByPlatform ?? {},
-					...(otherPlatformKeys.length > 0 && !watermarks?.watermarksByPlatform[runtimeEnv.platformKey]
+					...(otherPlatformKeys.length > 0 && !currentPlatformWatermark
 						? {
 								platformHint: `当前解释器平台桶 ${runtimeEnv.platformKey} 尚无水位，但已存在其他平台水位：${otherPlatformKeys.join(", ")}。`,
 							}
 						: {}),
 					latestRun,
 					latestAlert,
+					dispatchReadiness,
 				},
 				null,
 				2,

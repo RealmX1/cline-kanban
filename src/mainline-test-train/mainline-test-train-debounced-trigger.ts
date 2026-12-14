@@ -18,12 +18,20 @@ import {
 	type AlertRemediationDispatchPolicyInput,
 	alertRemediationDispatchPolicySchema,
 	FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY,
+	type IdleDispatchPolicyInput,
+	type MainlineTestTrainPolicyFile,
 	readAlertRemediationDispatchPolicyFromRepo,
+	readMainlineTestTrainPolicyFromRepo,
 } from "./base-branch-sync-validation-planner";
 import {
 	monitorAiTriageAndAttributionReportSchema,
 	type TaskOwnershipExecutionContext,
 } from "./mainline-failure-triage-and-attribution";
+import {
+	type EvaluateMainlineTrainDispatchEligibilityOptions,
+	evaluateMainlineTrainDispatchEligibility,
+	type MainlineTrainDispatchEligibilityResult,
+} from "./mainline-test-train-dispatch-gate";
 import {
 	type MainlineTrainRunRecord,
 	type PlatformGreenWatermark,
@@ -75,6 +83,7 @@ export const debouncedTriggerStateSchema = z.strictObject({
 	triggerReason: z.string().min(1),
 	requestedByPid: z.number().int().positive(),
 	forceRerunRequested: z.boolean().optional(),
+	ignoreIdleGateRequested: z.boolean().optional(),
 });
 export type DebouncedTriggerState = z.infer<typeof debouncedTriggerStateSchema>;
 
@@ -135,10 +144,12 @@ export interface DebouncedTrainTriggerOptions {
 	maxAlreadyRunningWaitMs?: number;
 	maxConsecutiveRuns?: number;
 	forceRerunFailed?: boolean;
+	ignoreIdleGate?: boolean;
 	reason?: string;
 	workspaceId?: string | null;
 	dryRun?: boolean;
 	alertRemediationDispatchPolicy?: AlertRemediationDispatchPolicyInput;
+	idleDispatchPolicy?: IdleDispatchPolicyInput;
 	stateRootDirectory?: string;
 	receiptStoreRootDirectory?: string;
 	env?: NodeJS.ProcessEnv;
@@ -156,6 +167,10 @@ export interface DebouncedTrainTriggerOptions {
 		acquireCoordinatorLock?: (lockDatabasePath: string) => Promise<DebouncedTriggerLockAcquisition>;
 		acquireAlertDispatchLock?: (lockDatabasePath: string) => Promise<DebouncedTriggerLockAcquisition>;
 		readAlertRemediationPolicy?: () => AlertRemediationDispatchPolicy;
+		readPolicy?: () => MainlineTestTrainPolicyFile | null;
+		evaluateDispatchEligibility?: (
+			options: EvaluateMainlineTrainDispatchEligibilityOptions,
+		) => Promise<MainlineTrainDispatchEligibilityResult>;
 		resolveLocalTaskContext?: (taskId: string) => Promise<TaskOwnershipExecutionContext | null>;
 		writeAlertRecord?: (alertFilePath: string, record: MainlineTrainAlertRecord) => Promise<void>;
 		dispatchAlertRemediation?: (
@@ -179,6 +194,9 @@ export interface DebouncedTrainTriggerResult {
 		| "already_green"
 		| "already_failed_recorded"
 		| "dry_run_would_schedule"
+		| "deferred_minimal_delta"
+		| "deferred_host_busy"
+		| "deferred_running_tasks_unavailable"
 		| "coalesced_into_active_coordinator"
 		| "completed_passed"
 		| "completed_already_green"
@@ -194,7 +212,16 @@ export interface DebouncedTrainTriggerResult {
 	alertPath: string | null;
 	triage: AutoTriageSummary | null;
 	remediationDispatch?: MainlineTrainAlertRemediationDispatch | null;
+	dispatchEligibility?: MainlineTrainDispatchEligibilityResult | null;
 	stateFilePath: string;
+}
+
+function isDeferredDispatchOutcome(outcome: DebouncedTrainTriggerResult["outcome"]): boolean {
+	return (
+		outcome === "deferred_minimal_delta" ||
+		outcome === "deferred_host_busy" ||
+		outcome === "deferred_running_tasks_unavailable"
+	);
 }
 
 export function resolveCanonicalMainRepositoryRoot(repoRoot: string, gitCommonDirectory: string): string {
@@ -406,7 +433,7 @@ function readBaseRefCommitSnapshotDefault(
 	return { commitSha, treeOid };
 }
 
-async function readTriggerState(stateFilePath: string): Promise<DebouncedTriggerState | null> {
+export async function readTriggerState(stateFilePath: string): Promise<DebouncedTriggerState | null> {
 	if (!existsSync(stateFilePath)) return null;
 	try {
 		const parsed = debouncedTriggerStateSchema.safeParse(JSON.parse(await readFile(stateFilePath, "utf8")));
@@ -572,7 +599,7 @@ async function readValidatedTriageSummaryForRun(runRecord: MainlineTrainRunRecor
 	return { remediationAction: null, remediationReason: null };
 }
 
-function defaultVerifyWebReceiptEnvironmentMatches(
+export function defaultVerifyWebReceiptEnvironmentMatches(
 	watermark: PlatformGreenWatermark,
 	expectedWebEnvKeySha256: string,
 ): boolean {
@@ -589,7 +616,7 @@ function defaultVerifyWebReceiptEnvironmentMatches(
 	}
 }
 
-function isWatermarkAlreadyGreenForSnapshot(options: {
+export function isWatermarkAlreadyGreenForSnapshot(options: {
 	watermark: PlatformGreenWatermark | null;
 	snapshot: BaseRefCommitSnapshot;
 	environmentKeySha256: string;
@@ -611,7 +638,7 @@ function isWatermarkAlreadyGreenForSnapshot(options: {
 	return true;
 }
 
-function isSnapshotAlreadyRecordedFailed(options: {
+export function isSnapshotAlreadyRecordedFailed(options: {
 	snapshot: BaseRefCommitSnapshot;
 	environmentKeySha256: string;
 	webEnvironmentKeySha256: string | null | undefined;
@@ -701,13 +728,20 @@ async function advanceConsumedGenerationAfterVerifiedNoop(options: {
 			options.clearForceRerun && current.requestGeneration <= options.targetGeneration
 				? false
 				: current.forceRerunRequested;
-		if (nextConsumed === current.lastConsumedGeneration && nextForceRerunRequested === current.forceRerunRequested) {
+		const nextIgnoreIdleGateRequested =
+			current.requestGeneration <= options.targetGeneration ? false : current.ignoreIdleGateRequested;
+		if (
+			nextConsumed === current.lastConsumedGeneration &&
+			nextForceRerunRequested === current.forceRerunRequested &&
+			nextIgnoreIdleGateRequested === current.ignoreIdleGateRequested
+		) {
 			return null;
 		}
 		return {
 			...current,
 			lastConsumedGeneration: nextConsumed,
 			...(nextForceRerunRequested !== undefined ? { forceRerunRequested: nextForceRerunRequested } : {}),
+			...(nextIgnoreIdleGateRequested !== undefined ? { ignoreIdleGateRequested: nextIgnoreIdleGateRequested } : {}),
 		};
 	});
 }
@@ -1443,7 +1477,64 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	);
 	const maxConsecutiveRuns = Math.max(1, options.maxConsecutiveRuns ?? DEFAULT_MAX_CONSECUTIVE_RUNS);
 	const forceRerunFailed = Boolean(options.forceRerunFailed);
+	const ignoreIdleGate = Boolean(options.ignoreIdleGate);
 	const triggerReason = options.reason?.trim() || "manual-trigger";
+
+	const readPolicyForDispatchGate = (): MainlineTestTrainPolicyFile | null =>
+		options.deps?.readPolicy ? options.deps.readPolicy() : readMainlineTestTrainPolicyFromRepo(canonicalRepoRoot);
+
+	const evaluateDispatchGate = async (params: {
+		snapshot: BaseRefCommitSnapshot;
+		runtimeEnv: DebouncedTriggerRuntimeEnvironment;
+		watermark: PlatformGreenWatermark | null;
+		latestRun: MainlineTrainRunRecord | null;
+		effectiveIgnoreIdleGate: boolean;
+		effectiveForceRerun: boolean;
+		sampleHostEvenIfDeltaDeferred?: boolean;
+		includeTelemetryWhenBypassed?: boolean;
+	}): Promise<MainlineTrainDispatchEligibilityResult> => {
+		const repoPolicy = readPolicyForDispatchGate();
+		// 无论当前提交是否等于上次绿灯 SHA，只要根环境或 Web 收据相对绿灯水位发生漂移，均需豁免微增量／纯文档抑制
+		const environmentChangedSinceWatermark =
+			params.watermark !== null &&
+			(params.watermark.environmentKeySha256 !== params.runtimeEnv.environmentKeySha256 ||
+				(Boolean(params.runtimeEnv.webEnvironmentKeySha256) &&
+					!verifyWebReceipt(params.watermark, params.runtimeEnv.webEnvironmentKeySha256 ?? "")));
+		// 主线回退至历史绿灯或显式 --force-rerun-failed 时，最近运行记录仍为 failed，需要解除红灯死锁
+		const recoveryFromFailedLatestRun = Boolean(
+			(params.latestRun?.status === "failed" || params.effectiveForceRerun) &&
+				params.watermark !== null &&
+				(params.watermark.lastGreenCommitSha === params.snapshot.commitSha ||
+					params.watermark.lastGreenTreeOid === params.snapshot.treeOid),
+		);
+		const evalOptions: EvaluateMainlineTrainDispatchEligibilityOptions = {
+			repositoryPath: canonicalRepoRoot,
+			targetCommitSha: params.snapshot.commitSha,
+			watermark: params.watermark,
+			latestRun: params.latestRun,
+			policy: repoPolicy,
+			idlePolicy: options.idleDispatchPolicy ?? repoPolicy?.idleDispatchPolicy,
+			ignoreIdleGate: params.effectiveIgnoreIdleGate,
+			environmentChangedSinceWatermark,
+			recoveryFromFailedLatestRun,
+			sampleHostEvenIfDeltaDeferred: params.sampleHostEvenIfDeltaDeferred,
+			includeTelemetryWhenBypassed: params.includeTelemetryWhenBypassed,
+			env,
+			nowMs: now(),
+		};
+		if (options.deps?.evaluateDispatchEligibility) {
+			return options.deps.evaluateDispatchEligibility(evalOptions);
+		}
+		return evaluateMainlineTrainDispatchEligibility(evalOptions);
+	};
+
+	const hasUnconsumedPersistedIgnoreIdleGate = (state: DebouncedTriggerState | null): boolean =>
+		state !== null &&
+		state.lastConsumedGeneration < state.requestGeneration &&
+		Boolean(state.ignoreIdleGateRequested);
+
+	const hasUnconsumedPersistedForceRerun = (state: DebouncedTriggerState | null): boolean =>
+		state !== null && state.lastConsumedGeneration < state.requestGeneration && Boolean(state.forceRerunRequested);
 
 	// 1. 入口 <50ms 快速短路：校验已绿（root+web 环境）与同提交已失败（防红灯期无限重跑风暴）
 	const initialSnapshot = readBaseSnapshot();
@@ -1464,6 +1555,10 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	const initialWatermark = await readWatermark(initialRuntimeEnv.platformKey);
 	const initialLatestRun = await readLatestRun(initialRuntimeEnv.platformKey);
 	const initialAlert = await readMainlineTrainAlertRecord(paths.alertFilePath);
+	// 在入口失败短路与准入预检前读取未消费的持久化人工请求，防止早先登记的 --force-rerun-failed 或 --ignore-idle-gate 在延后后被搁置
+	const existingStateAtEntry = await readTriggerState(paths.stateFilePath);
+	const effectiveEntryForceRerun = forceRerunFailed || hasUnconsumedPersistedForceRerun(existingStateAtEntry);
+	const effectiveEntryIgnoreIdleGate = ignoreIdleGate || hasUnconsumedPersistedIgnoreIdleGate(existingStateAtEntry);
 
 	if (
 		initialWatermark &&
@@ -1480,6 +1575,18 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			commitSha: initialWatermark.lastGreenCommitSha,
 			verifiedAtIso: initialWatermark.verifiedAtIso,
 		});
+		const dryRunEligibility = options.dryRun
+			? await evaluateDispatchGate({
+					snapshot: initialSnapshot,
+					runtimeEnv: initialRuntimeEnv,
+					watermark: initialWatermark,
+					latestRun: initialLatestRun,
+					effectiveIgnoreIdleGate: effectiveEntryIgnoreIdleGate,
+					effectiveForceRerun: effectiveEntryForceRerun,
+					sampleHostEvenIfDeltaDeferred: true,
+					includeTelemetryWhenBypassed: true,
+				})
+			: undefined;
 		return {
 			outcome: "already_green",
 			baseRef: options.baseRef,
@@ -1490,11 +1597,12 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			alertPath: resolvedStaleAlert ? paths.alertFilePath : null,
 			triage: null,
 			remediationDispatch: null,
+			...(dryRunEligibility !== undefined ? { dispatchEligibility: dryRunEligibility } : {}),
 			stateFilePath: paths.stateFilePath,
 		};
 	}
 
-	if (!forceRerunFailed) {
+	if (!effectiveEntryForceRerun) {
 		const failedMatch = isSnapshotAlreadyRecordedFailed({
 			snapshot: initialSnapshot,
 			environmentKeySha256: initialRuntimeEnv.environmentKeySha256,
@@ -1511,6 +1619,18 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				runtimeEnv: initialRuntimeEnv,
 				isFreshFailureRecord: false,
 			});
+			const dryRunEligibility = options.dryRun
+				? await evaluateDispatchGate({
+						snapshot: initialSnapshot,
+						runtimeEnv: initialRuntimeEnv,
+						watermark: initialWatermark,
+						latestRun: initialLatestRun,
+						effectiveIgnoreIdleGate: effectiveEntryIgnoreIdleGate,
+						effectiveForceRerun: effectiveEntryForceRerun,
+						sampleHostEvenIfDeltaDeferred: true,
+						includeTelemetryWhenBypassed: true,
+					})
+				: undefined;
 			return {
 				outcome: "already_failed_recorded",
 				baseRef: options.baseRef,
@@ -1521,9 +1641,36 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				alertPath: remediationOutcome.alertPath ?? (initialAlert ? paths.alertFilePath : null),
 				triage: null,
 				remediationDispatch: remediationOutcome.dispatch,
+				...(dryRunEligibility !== undefined ? { dispatchEligibility: dryRunEligibility } : {}),
 				stateFilePath: paths.stateFilePath,
 			};
 		}
+	}
+
+	// 1.5 三元准入预检（先增量后活跃任务与宿主空闲度）：延后时不写 trigger-state、不推进消费代数、不写告警、不进 90s 等待
+	const entryEligibility = await evaluateDispatchGate({
+		snapshot: initialSnapshot,
+		runtimeEnv: initialRuntimeEnv,
+		watermark: initialWatermark,
+		latestRun: initialLatestRun,
+		effectiveIgnoreIdleGate: effectiveEntryIgnoreIdleGate,
+		effectiveForceRerun: effectiveEntryForceRerun,
+		sampleHostEvenIfDeltaDeferred: Boolean(options.dryRun),
+		includeTelemetryWhenBypassed: Boolean(options.dryRun),
+	});
+	if (!entryEligibility.eligible) {
+		return {
+			outcome: entryEligibility.triggerDeferOutcome ?? "deferred_host_busy",
+			baseRef: options.baseRef,
+			platformKey: initialRuntimeEnv.platformKey,
+			observedBaseSha: initialSnapshot.commitSha,
+			runsExecuted: 0,
+			lastRunId: null,
+			alertPath: null,
+			triage: null,
+			dispatchEligibility: entryEligibility,
+			stateFilePath: paths.stateFilePath,
+		};
 	}
 
 	if (options.dryRun) {
@@ -1536,6 +1683,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			lastRunId: null,
 			alertPath: null,
 			triage: null,
+			dispatchEligibility: entryEligibility,
 			stateFilePath: paths.stateFilePath,
 		};
 	}
@@ -1563,6 +1711,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				triggerReason,
 				requestedByPid: process.pid,
 				forceRerunRequested: Boolean(existingState?.forceRerunRequested) || forceRerunFailed,
+				...(Boolean(existingState?.ignoreIdleGateRequested) || ignoreIdleGate
+					? { ignoreIdleGateRequested: true }
+					: {}),
 			};
 		},
 	);
@@ -1575,6 +1726,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	let lastOutcome: DebouncedTrainTriggerResult["outcome"] = "completed_already_green";
 	let lastTriage: AutoTriageSummary | null = null;
 	let lastAlertPath: string | null = null;
+	let lastDispatchEligibility: MainlineTrainDispatchEligibilityResult | null = entryEligibility;
 	let latestObservedBaseSha = initialSnapshot.commitSha;
 
 	const finalizeAfterCoordinatorExit = async (): Promise<MainlineTrainAlertRemediationDispatch | null> => {
@@ -1622,6 +1774,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		}
 
 		let deferFollowupBecauseCapReached = false;
+		let lastPreRunUsedIgnoreIdleGate = false;
 		try {
 			await writeJsonAtomically(paths.ownerSidecarPath, {
 				pid: process.pid,
@@ -1657,6 +1810,8 @@ export async function runDebouncedMainlineTestTrainTrigger(
 
 				// 4. 执行列车（带 already_running 有界退避跟进，且仅在确认结果后才推进 lastConsumedGeneration）
 				let alreadyRunningWaitedMs = 0;
+				let postSampleBaseMoveRetries = 0;
+				let iterationAbortOutcome: DebouncedTrainTriggerResult["outcome"] | null = null;
 				let trainOutput: RunMainlineTestTrainWithAutoTriageOutput | null = null;
 				let verifiedWithoutRun = false;
 				let verifiedAlreadyGreen = false;
@@ -1665,6 +1820,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				for (;;) {
 					const latestPreCheckSnapshot = readBaseSnapshot();
 					if (!latestPreCheckSnapshot) {
+						iterationAbortOutcome = "base_ref_unresolvable";
 						lastOutcome = "base_ref_unresolvable";
 						break;
 					}
@@ -1727,6 +1883,56 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						}
 					}
 
+					const effectiveIgnoreIdleGate = ignoreIdleGate || Boolean(currentTriggerState?.ignoreIdleGateRequested);
+					lastPreRunUsedIgnoreIdleGate = effectiveIgnoreIdleGate;
+					const preRunEligibility = await evaluateDispatchGate({
+						snapshot: latestPreCheckSnapshot,
+						runtimeEnv: currentRuntimeEnv,
+						watermark: currentWatermark,
+						latestRun: currentLatestRun,
+						effectiveIgnoreIdleGate,
+						effectiveForceRerun,
+					});
+					lastDispatchEligibility = preRunEligibility;
+					if (!preRunEligibility.eligible) {
+						// 1.5s 采样期间若并发到达新的 --ignore-idle-gate 请求，立即重走本轮按人工豁免执行，绝不静默丢弃
+						const stateAfterSample = await readTriggerState(paths.stateFilePath);
+						if (!effectiveIgnoreIdleGate && hasUnconsumedPersistedIgnoreIdleGate(stateAfterSample)) {
+							continue;
+						}
+						trainOutput = null;
+						const deferOutcome = preRunEligibility.triggerDeferOutcome ?? "deferred_host_busy";
+						iterationAbortOutcome = deferOutcome;
+						lastOutcome = deferOutcome;
+						break;
+					}
+
+					// 采样结束后发车前复核 baseRef：若 1.5s 采样期间主线发生移动，重新针对最新提交执行快检与准入判定；
+					// 若连续移动超过重试上限，按 fail-closed 延后而非对未经准入评估的新提交直接发车。
+					const postSampleSnapshot = readBaseSnapshot();
+					if (!postSampleSnapshot) {
+						trainOutput = null;
+						iterationAbortOutcome = "base_ref_unresolvable";
+						lastOutcome = "base_ref_unresolvable";
+						break;
+					}
+					if (
+						postSampleSnapshot.commitSha !== latestPreCheckSnapshot.commitSha ||
+						postSampleSnapshot.treeOid !== latestPreCheckSnapshot.treeOid
+					) {
+						if (postSampleBaseMoveRetries < 5) {
+							postSampleBaseMoveRetries += 1;
+							continue;
+						}
+						// 分支持续高速前移超出有界复核上限：以 deferred_pending_followup 退出本轮（不误报宿主繁忙、不反复抢锁），交由后续巡检跟进
+						trainOutput = null;
+						lastDispatchEligibility = null;
+						iterationAbortOutcome = "deferred_pending_followup";
+						lastOutcome = "deferred_pending_followup";
+						deferFollowupBecauseCapReached = true;
+						break;
+					}
+
 					executedRuntimeEnv = currentRuntimeEnv;
 					const output = await executeTrain({
 						repositoryPath: canonicalRepoRoot,
@@ -1742,6 +1948,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					}
 					if (alreadyRunningWaitedMs >= maxAlreadyRunningWaitMs) {
 						trainOutput = null;
+						iterationAbortOutcome = "already_running_wait_exhausted";
 						lastOutcome = "already_running_wait_exhausted";
 						break;
 					}
@@ -1749,8 +1956,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					alreadyRunningWaitedMs += alreadyRunningBackoffMs;
 				}
 
-				if (lastOutcome === "base_ref_unresolvable" || lastOutcome === "already_running_wait_exhausted") {
-					// 未实际完成验证时绝不提前推进 lastConsumedGeneration，保留未消费待办
+				if (iterationAbortOutcome !== null) {
+					// 本轮未实际完成验证或因闲时/微增量门控延后时绝不提前推进 lastConsumedGeneration，保留未消费待办且不写告警；
+					// 使用本轮局部中止标志而非跨外层循环残留的 lastOutcome，防止释锁重抢锁后吞掉新执行的 trainOutput。
 					break;
 				}
 
@@ -1853,9 +2061,12 @@ export async function runDebouncedMainlineTestTrainTrigger(
 							shouldClearForceRerun && current.requestGeneration <= consumedGeneration
 								? false
 								: current.forceRerunRequested;
+						const nextIgnoreIdleGateRequested =
+							current.requestGeneration <= consumedGeneration ? false : current.ignoreIdleGateRequested;
 						if (
 							updatedConsumed === current.lastConsumedGeneration &&
-							nextForceRerunRequested === current.forceRerunRequested
+							nextForceRerunRequested === current.forceRerunRequested &&
+							nextIgnoreIdleGateRequested === current.ignoreIdleGateRequested
 						) {
 							return null;
 						}
@@ -1863,6 +2074,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 							...current,
 							lastConsumedGeneration: updatedConsumed,
 							...(nextForceRerunRequested !== undefined ? { forceRerunRequested: nextForceRerunRequested } : {}),
+							...(nextIgnoreIdleGateRequested !== undefined
+								? { ignoreIdleGateRequested: nextIgnoreIdleGateRequested }
+								: {}),
 						};
 					});
 				}
@@ -1955,7 +2169,8 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			await lockResult.release();
 		}
 
-		// 6. 释锁后双重复检（消除释放内核锁关闭窗口的 TOCTOU 丢触发；遇终端异常态立即退出防空转）
+		// 6. 释锁后双重复检（消除释放内核锁关闭窗口的 TOCTOU 丢触发；遇终端异常态立即退出防空转；
+		//    若因闲时延后但释放锁前并发到达了未消费的 --ignore-idle-gate 请求，须重新抢锁将其消费，其余延后立即退出）
 		if (
 			deferFollowupBecauseCapReached ||
 			lastOutcome === "already_running_wait_exhausted" ||
@@ -1964,6 +2179,12 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			break;
 		}
 		const stateAfterUnlock = await readTriggerState(paths.stateFilePath);
+		if (
+			isDeferredDispatchOutcome(lastOutcome) &&
+			(lastPreRunUsedIgnoreIdleGate || !hasUnconsumedPersistedIgnoreIdleGate(stateAfterUnlock))
+		) {
+			break;
+		}
 		const snapshotAfterUnlock = readBaseSnapshot();
 		if (!snapshotAfterUnlock) {
 			break;
@@ -2063,6 +2284,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		alertPath: lastAlertPath,
 		triage: lastTriage,
 		remediationDispatch: finalRemediationDispatch,
+		dispatchEligibility: lastDispatchEligibility,
 		stateFilePath: paths.stateFilePath,
 	};
 }

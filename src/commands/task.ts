@@ -31,7 +31,6 @@ import {
 	POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX,
 	runtimeAgentIdSchema,
 	runtimeTaskAgentPermissionModeSchema,
-	runtimeTaskAgentSessionInitializationReuseModeSchema,
 	runtimeTaskWorktreeModeSchema,
 } from "../core/api-contract";
 import {
@@ -59,7 +58,12 @@ import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "
 import { resolveSessionFacets, resolveTaskSessionExecutionDisposition } from "../core/session-activity";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "../core/task-agent-permission-mode";
 import { doesTaskCardAllowEmptyPrompt, resolveTaskDescriptionLastUpdatedAt } from "../core/task-board-mutations";
-import { buildTaskAgentSessionInitialization } from "../core/task-card-field-patch-resolution";
+import {
+	buildTaskAgentSessionInitialization,
+	formatMissingAgentSessionInitializationModeError,
+	parseAgentSessionInitializationIdCliOption,
+	parseAgentSessionInitializationModeCliOption,
+} from "../core/task-card-field-patch-resolution";
 import {
 	resolveTaskClosureOutcomeForBoardColumn,
 	TASK_CLOSURE_OUTCOME_LABELS,
@@ -1385,6 +1389,12 @@ async function updateTaskCommand(input: {
 		input.prepFilePath === undefined
 	) {
 		throw new Error("task update requires at least one field to change.");
+	}
+	if (
+		typeof input.taskAgentSessionInitializationId === "string" &&
+		input.taskAgentSessionInitializationMode === undefined
+	) {
+		throw new Error(formatMissingAgentSessionInitializationModeError(input.agentId));
 	}
 
 	const {
@@ -3364,11 +3374,11 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		.option("--agent-id <id>", "Agent override, for example claude, codex, antigravity, or default.")
 		.option(
 			"--agent-session-initialization-id <uuid>",
-			"Existing Claude, Codex, Cursor, or Antigravity session UUID.",
+			"Existing Claude, Codex, Cursor, or Antigravity session UUID. Requires explicitly passing --agent-session-initialization-mode.",
 		)
 		.option(
 			"--agent-session-initialization-mode <mode>",
-			"Session reuse mode: resume_existing_session | fork_existing_session.",
+			"Required when --agent-session-initialization-id is set: resume_existing_session (alias: resume, bring an external session into Kanban; writes source session on Claude/Codex/Antigravity, copies local chat store on new Cursor worktrees) | fork_existing_session (alias: fork, branch context into a new independent session leaving source untouched; unsupported on Cursor).",
 		)
 		.option("--parent-session-id <uuid>", "Codex parent session id; agent launcher will run `codex fork <uuid>`.")
 		.option("--worktree-mode <mode>", `Worktree mode: ${VALID_WORKTREE_MODES.join(" | ")}. Defaults to branch.`)
@@ -3414,12 +3424,12 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 					const taskAgentSessionInitialization =
 						buildTaskAgentSessionInitialization({
 							agentId: parseAgentId(options.agentId),
-							sourceSessionId: options.agentSessionInitializationId?.trim() || undefined,
-							sourceSessionReuseMode: options.agentSessionInitializationMode
-								? runtimeTaskAgentSessionInitializationReuseModeSchema.parse(
-										options.agentSessionInitializationMode,
-									)
-								: undefined,
+							sourceSessionId: parseAgentSessionInitializationIdCliOption(options.agentSessionInitializationId, {
+								allowInherit: false,
+							}),
+							sourceSessionReuseMode: parseAgentSessionInitializationModeCliOption(
+								options.agentSessionInitializationMode,
+							),
 						}) ?? undefined;
 					const parentSessionId = options.parentSessionId?.trim() || undefined;
 					const prompt = options.prompt ?? "";
@@ -3501,11 +3511,11 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		.option("--agent-id <id>", 'Agent override, for example claude, codex, or antigravity. Use "default" to clear.')
 		.option(
 			"--agent-session-initialization-id <uuid>",
-			'Existing Claude, Codex, Cursor, or Antigravity session UUID. Use "inherit" to clear.',
+			'Existing Claude, Codex, Cursor, or Antigravity session UUID (requires explicitly passing --agent-session-initialization-mode). Use "inherit" to clear.',
 		)
 		.option(
 			"--agent-session-initialization-mode <mode>",
-			"Session reuse mode: resume_existing_session | fork_existing_session.",
+			"Required when --agent-session-initialization-id is set (or alone to switch existing mode): resume_existing_session (alias: resume, bring an external session into Kanban / continue source session; copies local chat store on new Cursor worktrees) | fork_existing_session (alias: fork, branch context into a new independent session leaving source untouched; unsupported on Cursor).",
 		)
 		.option(
 			"--parent-session-id <uuid>",
@@ -3552,14 +3562,13 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 							autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
 							autoReviewMode: options.autoReviewMode,
 							agentId: parseAgentId(options.agentId),
-							taskAgentSessionInitializationId: parseOptionalStringOrInherit(
+							taskAgentSessionInitializationId: parseAgentSessionInitializationIdCliOption(
 								options.agentSessionInitializationId,
+								{ allowInherit: true },
 							),
-							taskAgentSessionInitializationMode: options.agentSessionInitializationMode
-								? runtimeTaskAgentSessionInitializationReuseModeSchema.parse(
-										options.agentSessionInitializationMode,
-									)
-								: undefined,
+							taskAgentSessionInitializationMode: parseAgentSessionInitializationModeCliOption(
+								options.agentSessionInitializationMode,
+							),
 							parentSessionId: parseOptionalStringOrInherit(options.parentSessionId),
 							worktreeMode: parseOptionalWorktreeModeOrInherit(options.worktreeMode),
 							prepFilePath: parseOptionalStringOrInherit(options.prepFilePath),

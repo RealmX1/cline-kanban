@@ -36,6 +36,7 @@ import { NonModalFloatingFormWindow } from "@/components/non-modal-floating-form
 import type { PostDeployVerificationFollowUpTaskCreationDraftSeed } from "@/components/post-deploy-verification/post-deploy-verification-follow-up-task-creation-draft";
 import { taskEditorProjectAssignmentAutomaticAnalysisSwitchAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import type { TaskTerminalAgentModelOverrideSettingsChangeOptions } from "@/components/task-agent-model-picker";
+import type { TaskAgentSessionInitializationIncompleteReason } from "@/components/task-agent-session-initialization-control";
 import { TaskConversationModeControl } from "@/components/task-conversation-mode-control";
 import { useTaskCreationTargetLiveAvailability } from "@/components/task-creation-target-live-availability";
 import {
@@ -529,6 +530,10 @@ export function TaskEditorDialogForm({
 		onCreateStartAndOpen || primaryStartAction === "start" ? primaryStartAction : DEFAULT_PRIMARY_START_ACTION;
 	const secondaryStartAction = effectivePrimaryStartAction === "start" ? "start_and_open" : "start";
 
+	const [sessionInitializationIncompleteReason, setSessionInitializationIncompleteReason] =
+		useState<TaskAgentSessionInitializationIncompleteReason>(null);
+	const [sessionInitializationControlResetKey, setSessionInitializationControlResetKey] = useState(0);
+
 	// Reset state when dialog closes
 	useEffect(() => {
 		if (!open) {
@@ -538,6 +543,8 @@ export function TaskEditorDialogForm({
 			setComposerResetKey(0);
 			setTaskPrompts([]);
 			setIsDiscardConfirmOpen(false);
+			setSessionInitializationIncompleteReason(null);
+			setSessionInitializationControlResetKey((current) => current + 1);
 			inputRefs.current = [];
 			nextFocusIndexRef.current = null;
 		}
@@ -556,6 +563,8 @@ export function TaskEditorDialogForm({
 
 	const handleSplitIntoTasks = useCallback(() => {
 		onTaskAgentSessionInitializationChange?.(undefined);
+		setSessionInitializationIncompleteReason(null);
+		setSessionInitializationControlResetKey((current) => current + 1);
 		setTaskPrompts(detectedItems);
 		setMode("multi");
 		nextFocusIndexRef.current = 0;
@@ -615,6 +624,9 @@ export function TaskEditorDialogForm({
 		onBacklogTaskStartReadinessConditionsTextChange?.("");
 		onImagesChange([]);
 		onCodexReasoningEffortOverrideChange?.(undefined);
+		onTaskAgentSessionInitializationChange?.(undefined);
+		setSessionInitializationIncompleteReason(null);
+		setSessionInitializationControlResetKey((current) => current + 1);
 		setMode("single");
 		setTaskPrompts([]);
 		inputRefs.current = [];
@@ -626,6 +638,7 @@ export function TaskEditorDialogForm({
 		onBacklogTaskStartReadinessConditionsTextChange,
 		propagatePromptDraft,
 		onCodexReasoningEffortOverrideChange,
+		onTaskAgentSessionInitializationChange,
 	]);
 
 	const [temporarilyRevealedSettingKeys, setTemporarilyRevealedSettingKeys] = useState<ReadonlySet<string>>(new Set());
@@ -771,6 +784,25 @@ export function TaskEditorDialogForm({
 		active: open && mode === "single",
 	});
 	const [hasUnstagedRelationForm, setHasUnstagedRelationForm] = useState(false);
+	const activeSessionInitializationIncompleteReason: TaskAgentSessionInitializationIncompleteReason =
+		mode === "single" ? sessionInitializationIncompleteReason : null;
+	const isSessionInitializationBlocked = activeSessionInitializationIncompleteReason !== null;
+	const revealAndFocusSessionInitialization = useCallback(() => {
+		setTemporarilyRevealedSettingKeys((previous) =>
+			previous.has("session_initialization") ? previous : new Set([...previous, "session_initialization"]),
+		);
+		requestAnimationFrame(() => {
+			const section = editorSurfaceRef.current?.querySelector<HTMLElement>(
+				'[data-task-editor-setting="session_initialization"]',
+			);
+			section?.scrollIntoView({ block: "nearest" });
+			const focusTarget =
+				section?.querySelector<HTMLElement>('button[role="radio"]') ??
+				section?.querySelector<HTMLElement>("input") ??
+				section?.querySelector<HTMLElement>("button");
+			focusTarget?.focus({ preventScroll: true });
+		});
+	}, []);
 	const latestSubmissionInputRef = useRef("");
 	latestSubmissionInputRef.current = JSON.stringify({
 		open,
@@ -793,6 +825,9 @@ export function TaskEditorDialogForm({
 		agentId,
 		terminalAgentModelOverrideSettings,
 		taskAgentSessionInitialization,
+		...(activeSessionInitializationIncompleteReason !== null
+			? { sessionInitializationIncompleteReason: activeSessionInitializationIncompleteReason }
+			: {}),
 		mode,
 		taskPrompts,
 		referenceRelationDrafts: relationModeling.draft.referenceRelationDrafts,
@@ -2050,6 +2085,7 @@ export function TaskEditorDialogForm({
 		!branchRef ||
 		(mode === "multi" ? validTaskCount === 0 : !hasPromptDraftContent && !allowsEmptyPrompt) ||
 		Boolean(codexReasoningEffortValidationError) ||
+		isSessionInitializationBlocked ||
 		isTaskCreationWaitingForRelationDraftHydration ||
 		isRelationAwareCreationInFlight;
 	const handlePrimaryActionKeyDown = useFormPrimaryActionSubmitKeyboardShortcut({
@@ -2116,13 +2152,20 @@ export function TaskEditorDialogForm({
 		if (isRelationAwareCreationInFlight) return;
 		const baseline = baselineFormSnapshotRef.current;
 		const hasEdits = baseline ? hasTaskCreateFormEdits(latestFormSnapshotRef.current, baseline) : false;
-		if (hasEdits || relationModeling.hasChanges || relationModeling.draft.createdTaskId || hasUnstagedRelationForm) {
+		if (
+			hasEdits ||
+			isSessionInitializationBlocked ||
+			relationModeling.hasChanges ||
+			relationModeling.draft.createdTaskId ||
+			hasUnstagedRelationForm
+		) {
 			setIsDiscardConfirmOpen(true);
 			return;
 		}
 		onOpenChange(false);
 	}, [
 		onOpenChange,
+		isSessionInitializationBlocked,
 		relationModeling.hasChanges,
 		relationModeling.draft.createdTaskId,
 		hasUnstagedRelationForm,
@@ -2273,10 +2316,21 @@ export function TaskEditorDialogForm({
 		{
 			key: "session_initialization",
 			label: "会话上下文",
+			summary:
+				activeSessionInitializationIncompleteReason === "invalid_session_id"
+					? "Session ID 不完整"
+					: activeSessionInitializationIncompleteReason === "pending_reuse_mode"
+						? "待选择复用方式"
+						: taskAgentSessionInitialization
+							? taskAgentSessionInitialization.sourceSessionReuseMode === "fork_existing_session"
+								? "Fork 既有会话"
+								: "Resume 既有会话"
+							: "全新会话",
 			content: (
 				<>
 					{mode === "single" && onTaskAgentSessionInitializationChange && onAgentIdChange ? (
 						<CreationWorkbenchContextControl
+							key={sessionInitializationControlResetKey}
 							nativeSessionInitialization={{
 								agentId,
 								defaultAgentId: effectiveDefaultAgentIdForStartupSettings,
@@ -2284,6 +2338,7 @@ export function TaskEditorDialogForm({
 								value: taskAgentSessionInitialization,
 								onChange: onTaskAgentSessionInitializationChange,
 								onAgentIdChange,
+								onIncompleteSessionInitializationReasonChange: setSessionInitializationIncompleteReason,
 							}}
 						/>
 					) : null}
@@ -2422,6 +2477,13 @@ export function TaskEditorDialogForm({
 		},
 	];
 
+	const effectiveTemporarilyRevealedSettingKeys = useMemo(() => {
+		if (!isSessionInitializationBlocked || temporarilyRevealedSettingKeys.has("session_initialization")) {
+			return temporarilyRevealedSettingKeys;
+		}
+		return new Set([...temporarilyRevealedSettingKeys, "session_initialization"]);
+	}, [isSessionInitializationBlocked, temporarilyRevealedSettingKeys]);
+
 	return (
 		<>
 			<NonModalFloatingFormWindow
@@ -2453,7 +2515,7 @@ export function TaskEditorDialogForm({
 			>
 				<div ref={editorSurfaceRef} className="contents">
 					<TaskEditorSettingPresentationProvider
-						temporarilyRevealedKeys={temporarilyRevealedSettingKeys}
+						temporarilyRevealedKeys={effectiveTemporarilyRevealedSettingKeys}
 						onUserPresentationChange={(key) =>
 							setTemporarilyRevealedSettingKeys((previous) => {
 								const next = new Set(previous);
@@ -2519,10 +2581,16 @@ export function TaskEditorDialogForm({
 														taskAgentSessionInitialization,
 													} satisfies TaskEditDraftComparableValues
 												}
-												onRevertToSavedTaskContent={() => onRevertEditTaskFormToSavedTaskContent?.()}
-												onSupersededCopyPromotedToCurrentDraft={(promotedDraft) =>
-													onAdoptPromotedTaskEditDraft?.(promotedDraft)
-												}
+												onRevertToSavedTaskContent={() => {
+													setSessionInitializationIncompleteReason(null);
+													setSessionInitializationControlResetKey((current) => current + 1);
+													onRevertEditTaskFormToSavedTaskContent?.();
+												}}
+												onSupersededCopyPromotedToCurrentDraft={(promotedDraft) => {
+													setSessionInitializationIncompleteReason(null);
+													setSessionInitializationControlResetKey((current) => current + 1);
+													onAdoptPromotedTaskEditDraft?.(promotedDraft);
+												}}
 											/>
 										) : null}
 										<label className="mb-4 block space-y-1 text-xs text-text-secondary">
@@ -2774,6 +2842,26 @@ export function TaskEditorDialogForm({
 							>
 								不能提交：{selectedTaskCreationTargetUnavailableReason}改选「所属项目」即可。
 							</p>
+						) : null}
+						{isSessionInitializationBlocked ? (
+							<div
+								role="alert"
+								data-testid="task-session-initialization-reuse-mode-pending-footer-reason"
+								className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs text-status-orange"
+							>
+								<span>
+									{activeSessionInitializationIncompleteReason === "invalid_session_id"
+										? "「会话上下文」中的 Session ID 不是完整 UUID，请补全或清空后再提交。"
+										: "请先在「会话上下文」中为已填 Session ID 选择 Resume 或 Fork，或清空 Session ID。"}
+								</span>
+								<button
+									type="button"
+									onClick={revealAndFocusSessionInitialization}
+									className="shrink-0 underline underline-offset-2 hover:text-text-primary"
+								>
+									定位到会话上下文
+								</button>
+							</div>
 						) : null}
 						<DialogFooter className="flex-wrap gap-y-2 [&>label]:max-sm:basis-full">
 							{taskEditorMode === "create" ? (

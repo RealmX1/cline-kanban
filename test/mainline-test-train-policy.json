@@ -14,6 +14,23 @@
 		"maxRetryAttempts": 3,
 		"retryCooldownMinutes": 15
 	},
+	"idleDispatchPolicy": {
+		"enabled": true,
+		"maxRunningTasks": 2,
+		"maxNormalizedLoad1m": 0.35,
+		"maxNormalizedLoad5m": 0.4,
+		"minCpuIdlePercent": 65,
+		"cpuSampleDurationMs": 1500,
+		"requireHostTestGateIdle": true,
+		"skipDocsOnlyDelta": true,
+		"minFirstParentCommitsForNormalDispatch": 2,
+		"minCodeChangedFilesForNormalDispatch": 3,
+		"minCodeChangedLinesForNormalDispatch": 40,
+		"nonCodePathGlobs": ["docs/**", "*.md", "**/*.md", "LICENSE", "LICENSE*", "CHANGELOG*", ".plan/**", "man/**"],
+		"urgentBacklogMinCommits": 8,
+		"urgentBacklogMaxNormalizedLoad1m": 0.85,
+		"launchdStartIntervalSeconds": 300
+	},
 	"tier1Command": "npm run check:task",
 	"tier1MaxAffectedPrecommitFiles": 60,
 	"fullValidationCommand": "npm run check:full",
