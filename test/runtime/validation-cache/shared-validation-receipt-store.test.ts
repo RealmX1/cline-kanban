@@ -461,6 +461,7 @@ describe("shared-validation-receipt-store", () => {
 				KANBAN_TEST_RESOURCE_PRIORITY: "high",
 				KANBAN_TEST_RESOURCE_GATE: "on",
 				KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: "exec-1",
+				KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS: "1",
 				[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "on",
 			}),
 		).toEqual([]);

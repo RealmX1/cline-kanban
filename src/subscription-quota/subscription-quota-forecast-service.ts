@@ -93,6 +93,7 @@ export interface CreateSubscriptionQuotaForecastServiceOptions {
 	probes?: Partial<SubscriptionQuotaProviderProbes>;
 	pollIntervalMs?: number;
 	initialPollDelayMs?: number;
+	disableAutomaticBackgroundPolling?: boolean;
 	now?: () => number;
 	fetchImpl?: typeof fetch;
 	// F02：只广播无数值失效序号（绝不在共享 WebSocket 传配额详情）！
@@ -109,6 +110,7 @@ export class SubscriptionQuotaForecastService {
 	private readonly probes: SubscriptionQuotaProviderProbes;
 	private readonly pollIntervalMs: number;
 	private readonly initialPollDelayMs: number;
+	private readonly disableAutomaticBackgroundPolling: boolean;
 	private readonly now: () => number;
 	private readonly fetchImpl?: typeof fetch;
 	private readonly onGatedForecastRevisionUpdated?: (revision: number) => void;
@@ -136,6 +138,7 @@ export class SubscriptionQuotaForecastService {
 			options.capabilityTokenManager ?? new QuotaObserverCapabilityTokenManager(this.storage);
 		this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 		this.initialPollDelayMs = options.initialPollDelayMs ?? DEFAULT_INITIAL_POLL_DELAY_MS;
+		this.disableAutomaticBackgroundPolling = options.disableAutomaticBackgroundPolling ?? false;
 		this.now = options.now ?? Date.now;
 		this.fetchImpl = options.fetchImpl;
 		this.onGatedForecastRevisionUpdated = options.onGatedForecastRevisionUpdated;
@@ -180,6 +183,10 @@ export class SubscriptionQuotaForecastService {
 		this.stopAbortController = new AbortController();
 		this.capabilityTokenManager.initializeForRuntimeBoot();
 		this.emitForecastRevisionInvalidation();
+
+		if (this.disableAutomaticBackgroundPolling) {
+			return;
+		}
 
 		if (this.settings.enabled) {
 			this.initialPollTimer = setTimeout(() => {

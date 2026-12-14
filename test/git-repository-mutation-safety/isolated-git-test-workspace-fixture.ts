@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { onTestFinished } from "vitest";
+import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../../src/core/quota-blind-environment-scrubbing";
 import {
 	bindTestPtyLifetimeToChildEnvironment,
 	createIsolatedTestOwnedPtyHostLifetime,
@@ -60,6 +61,7 @@ export interface IsolatedGitTestWorkspaceFixture {
 		observations?: {
 			gitTrace2EventOutputFileName?: string;
 			independentPtyHostLaunchIsExcluded?: true;
+			allowAutomaticSubscriptionQuotaBackgroundPolling?: true;
 		},
 	): NodeJS.ProcessEnv;
 	createNonBareRepository(options: {
@@ -198,6 +200,8 @@ export function createIsolatedGitTestWorkspaceFixture(
 		GIT_CONFIG_COUNT: "1",
 		GIT_CONFIG_KEY_0: "core.hooksPath",
 		GIT_CONFIG_VALUE_0: disabledGitHooksDirectoryPath,
+		// 隔离测试运行时不触发真实宿主机 agy/codex/Keychain/外网订阅配额后台轮询，防止孤儿探针写隔离 HOME 或泄露真实凭据。
+		[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]: "1",
 	});
 
 	const registeredRepositoryPaths = new Set<string>();
@@ -459,6 +463,17 @@ export function createIsolatedGitTestWorkspaceFixture(
 				}
 				if (value === undefined) delete environment[name];
 				else environment[name] = value;
+			}
+			// 防止调用方批量清扫环境中的 KANBAN_* 变量（置为 undefined）时意外重新打开真实宿主配额后台轮询；
+			// 只有显式声明 allowAutomaticSubscriptionQuotaBackgroundPolling: true 的用例才会放开。
+			if (observations.allowAutomaticSubscriptionQuotaBackgroundPolling) {
+				if (
+					environmentVariableOverrides[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME] === undefined
+				) {
+					delete environment[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME];
+				}
+			} else {
+				environment[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME] = "1";
 			}
 			if (observations.gitTrace2EventOutputFileName) {
 				assertSimpleDirectoryName(observations.gitTrace2EventOutputFileName, "Git Trace2 输出文件名");
