@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -13,10 +13,12 @@ import {
 	evaluateFullTestSuiteExecutionGuard,
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR,
+	HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
 	HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR,
+	inspectHostTestResourceGateActivity,
 	isVitestWatchMode,
 	resolveExplicitHostTestResourcePoolOverride,
 	resolveHostTestResourcePoolLimit,
@@ -952,5 +954,244 @@ describe("host-test-resource-concurrency-gate", () => {
 		s3.release();
 
 		expect(acquiredOrder).toEqual(["high-1", "high-2", "normal", "high-3"]);
+	});
+
+	it("inspectHostTestResourceGateActivity 纯只读扫描四池活槽与活排队，剔除僵尸/死 PID/签名漂移并绝不创建锁目录", () => {
+		const missingGateRoot = join(createIsolatedGateRoot(), "not-created-yet");
+		const emptySnap = inspectHostTestResourceGateActivity({
+			[HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]: missingGateRoot,
+		});
+		expect(emptySnap.busy).toBe(false);
+		expect(emptySnap.totalActiveSlots).toBe(0);
+		expect(emptySnap.totalQueuedWaiters).toBe(0);
+		expect(existsSync(missingGateRoot)).toBe(false);
+
+		const gateRoot = createIsolatedGateRoot();
+		// heavy-test: 1 个活槽（包装死但子进程活）+ 1 个死槽 + 1 个签名漂移槽 + 1 个损坏 JSON 槽
+		mkdirSync(join(gateRoot, "heavy-test", "slots", "slot-0"), { recursive: true });
+		mkdirSync(join(gateRoot, "heavy-test", "slots", "slot-1"), { recursive: true });
+		mkdirSync(join(gateRoot, "heavy-test", "slots", "slot-2"), { recursive: true });
+		mkdirSync(join(gateRoot, "heavy-test", "slots", "slot-3"), { recursive: true });
+		mkdirSync(join(gateRoot, "heavy-test", "queue"), { recursive: true });
+		writeFileSync(
+			join(gateRoot, "heavy-test", "slots", "slot-0", "lease.json"),
+			JSON.stringify({
+				leaseToken: "tok-0",
+				pid: 50001,
+				processStartedAt: "Mon Dec 14 08:00:00 2026",
+				childPid: 50002,
+				childProcessStartedAt: "Mon Dec 14 08:00:01 2026",
+				worktreePath: "/tmp/wt",
+				pool: "heavy-test",
+				commandLabel: "root-full-vitest",
+				acquiredAtIso: "2026-12-14T00:00:00.000Z",
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(gateRoot, "heavy-test", "slots", "slot-1", "lease.json"),
+			JSON.stringify({
+				leaseToken: "tok-dead",
+				pid: 50003,
+				processStartedAt: "Mon Dec 14 08:00:00 2026",
+				childPid: null,
+				childProcessStartedAt: null,
+				worktreePath: "/tmp/wt",
+				pool: "heavy-test",
+				commandLabel: "stale-dead",
+				acquiredAtIso: "2026-12-14T00:00:00.000Z",
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(gateRoot, "heavy-test", "slots", "slot-2", "lease.json"),
+			JSON.stringify({
+				leaseToken: "tok-reused",
+				pid: 50004,
+				processStartedAt: "Mon Dec 14 07:00:00 2026",
+				childPid: null,
+				childProcessStartedAt: null,
+				worktreePath: "/tmp/wt",
+				pool: "heavy-test",
+				commandLabel: "stale-reused",
+				acquiredAtIso: "2026-12-14T00:00:00.000Z",
+			}),
+			"utf8",
+		);
+		writeFileSync(join(gateRoot, "heavy-test", "slots", "slot-3", "lease.json"), "{broken", "utf8");
+		// 队列中：50002 与活槽 childPid 重叠（瞬态获槽未删票，应去重）；50005 真实排队；50006 已退出死排队
+		writeFileSync(
+			join(gateRoot, "heavy-test", "queue", "0001-50002.json"),
+			JSON.stringify({
+				pid: 50002,
+				processStartedAt: "Mon Dec 14 08:00:01 2026",
+				worktreePath: "/tmp/wt",
+				commandLabel: "overlap-ticket",
+				enqueuedAtIso: "2026-12-14T00:00:02.000Z",
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(gateRoot, "heavy-test", "queue", "0002-50005.json"),
+			JSON.stringify({
+				pid: 50005,
+				processStartedAt: "Mon Dec 14 08:01:00 2026",
+				worktreePath: "/tmp/wt",
+				commandLabel: "waiting-train",
+				enqueuedAtIso: "2026-12-14T00:01:00.000Z",
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(gateRoot, "heavy-test", "queue", "0003-50006.json"),
+			JSON.stringify({
+				pid: 50006,
+				processStartedAt: "Mon Dec 14 08:01:00 2026",
+				worktreePath: "/tmp/wt",
+				commandLabel: "dead-waiter",
+				enqueuedAtIso: "2026-12-14T00:01:00.000Z",
+			}),
+			"utf8",
+		);
+
+		// typecheck 池有 1 个活槽
+		mkdirSync(join(gateRoot, "typecheck", "slots", "slot-0"), { recursive: true });
+		writeFileSync(
+			join(gateRoot, "typecheck", "slots", "slot-0", "lease.json"),
+			JSON.stringify({
+				leaseToken: "tok-tsc",
+				pid: 50007,
+				processStartedAt: "Mon Dec 14 08:02:00 2026",
+				childPid: null,
+				childProcessStartedAt: null,
+				worktreePath: "/tmp/wt",
+				pool: "typecheck",
+				commandLabel: "tsc-check",
+				acquiredAtIso: "2026-12-14T00:02:00.000Z",
+			}),
+			"utf8",
+		);
+
+		const snap = inspectHostTestResourceGateActivity(
+			{ [HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]: gateRoot },
+			{
+				isProcessAlive: (pid) => pid === 50002 || pid === 50004 || pid === 50005 || pid === 50007,
+				readProcessStartedAtSignature: (pid) => {
+					if (pid === 50002) return "Mon Dec 14 08:00:01 2026";
+					if (pid === 50004) return "Mon Dec 14 08:30:00 2026"; // 与 lease 不一致（PID 复用）
+					if (pid === 50005) return "Mon Dec 14 08:01:00 2026";
+					if (pid === 50007) return "Mon Dec 14 08:02:00 2026";
+					return null;
+				},
+			},
+		);
+
+		expect(snap.busy).toBe(true);
+		expect(snap.totalActiveSlots).toBe(2);
+		expect(snap.totalQueuedWaiters).toBe(1);
+		expect(snap.pools["heavy-test"].activeSlots).toBe(1);
+		expect(snap.pools["heavy-test"].activeCommands).toEqual(["root-full-vitest"]);
+		expect(snap.pools["heavy-test"].queuedWaiters).toBe(1);
+		expect(snap.pools["heavy-test"].queuedCommands).toEqual(["waiting-train"]);
+		expect(snap.pools.typecheck.activeSlots).toBe(1);
+		expect(snap.pools["medium-test"].activeSlots).toBe(0);
+		expect(snap.pools["light-test"].activeSlots).toBe(0);
+		// 绝不创建 .gate-mutex
+		expect(existsSync(join(gateRoot, "heavy-test", ".gate-mutex"))).toBe(false);
+		expect(existsSync(join(gateRoot, "typecheck", ".gate-mutex"))).toBe(false);
+		expect(snap.unreadablePools).toEqual([]);
+	});
+
+	it("inspectHostTestResourceGateActivity 排除 Ctrl-Z 挂起排队者，且目录不可读时 fail-closed 判忙", () => {
+		const gateRoot = createIsolatedGateRoot();
+		const queueDir = join(gateRoot, "heavy-test", "queue");
+		const slotsDir = join(gateRoot, "heavy-test", "slots");
+		mkdirSync(queueDir, { recursive: true });
+		mkdirSync(slotsDir, { recursive: true });
+
+		// 1) 挂起（SIGSTOP / stopped=true）排队者不阻止发车
+		writeFileSync(
+			join(queueDir, "0001-60001.json"),
+			JSON.stringify({
+				pid: 60001,
+				processStartedAt: "Mon Dec 14 08:00:00 2026",
+				worktreePath: "/tmp/wt",
+				commandLabel: "stopped-waiter",
+				enqueuedAtIso: "2026-12-14T00:00:00.000Z",
+			}),
+			"utf8",
+		);
+		const stoppedSnap = inspectHostTestResourceGateActivity(
+			{ [HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]: gateRoot },
+			{
+				observeProcesses: () =>
+					new Map([[60001, { alive: true, stopped: true, startedAt: "Mon Dec 14 08:00:00 2026" }]]),
+			},
+		);
+		expect(stoppedSnap.busy).toBe(false);
+		expect(stoppedSnap.totalQueuedWaiters).toBe(0);
+
+		// 2) slots 目录无读权限，以及单 lease.json / queue/*.json 文件自身无读权限时均 fail-closed 判 busy=true
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			chmodSync(slotsDir, 0o000);
+			try {
+				const unreadableSnap = inspectHostTestResourceGateActivity(
+					{ [HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]: gateRoot },
+					{ observeProcesses: () => new Map() },
+				);
+				expect(unreadableSnap.busy).toBe(true);
+				expect(unreadableSnap.unreadablePools).toEqual(["heavy-test"]);
+				expect(unreadableSnap.inspectErrors.length).toBeGreaterThan(0);
+			} finally {
+				chmodSync(slotsDir, 0o755);
+			}
+
+			// 单 lease.json 无读权限
+			const slot0Dir = join(slotsDir, "slot-0");
+			mkdirSync(slot0Dir, { recursive: true });
+			const leasePath = join(slot0Dir, "lease.json");
+			writeFileSync(
+				leasePath,
+				JSON.stringify({
+					leaseToken: "tok-unreadable",
+					pid: 60002,
+					processStartedAt: "Mon Dec 14 08:00:00 2026",
+					childPid: null,
+					childProcessStartedAt: null,
+					worktreePath: "/tmp/wt",
+					pool: "heavy-test",
+					commandLabel: "unreadable-lease",
+					acquiredAtIso: "2026-12-14T00:00:00.000Z",
+				}),
+				"utf8",
+			);
+			chmodSync(leasePath, 0o000);
+			try {
+				const unreadableLeaseSnap = inspectHostTestResourceGateActivity(
+					{ [HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]: gateRoot },
+					{ observeProcesses: () => new Map() },
+				);
+				expect(unreadableLeaseSnap.busy).toBe(true);
+				expect(unreadableLeaseSnap.unreadablePools).toEqual(["heavy-test"]);
+				expect(unreadableLeaseSnap.inspectErrors.some((msg) => msg.includes("lease.json"))).toBe(true);
+			} finally {
+				chmodSync(leasePath, 0o644);
+			}
+
+			// 单 queue/*.json 无读权限
+			const queueTicketPath = join(queueDir, "0001-60001.json");
+			chmodSync(queueTicketPath, 0o000);
+			try {
+				const unreadableTicketSnap = inspectHostTestResourceGateActivity(
+					{ [HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR]: gateRoot },
+					{ observeProcesses: () => new Map() },
+				);
+				expect(unreadableTicketSnap.busy).toBe(true);
+				expect(unreadableTicketSnap.unreadablePools).toEqual(["heavy-test"]);
+				expect(unreadableTicketSnap.inspectErrors.some((msg) => msg.includes("0001-60001.json"))).toBe(true);
+			} finally {
+				chmodSync(queueTicketPath, 0o644);
+			}
+		}
 	});
 });
