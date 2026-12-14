@@ -589,13 +589,21 @@ export class RecoverableHookReviewLifecycleEventDeliveries {
 			const currentReceipt = currentSummary?.lastAppliedHookReviewLifecycleEventDelivery;
 			const hasUncommittedApplicationReceipt =
 				currentReceipt?.deliveryIdempotencyKey === delivery.deliveryIdempotencyKey;
+			const currentFacets = currentSummary ? resolveSessionFacets(currentSummary) : null;
+			const isColdReconstructedInterruptedFromActiveAgent =
+				currentFacets !== null &&
+				currentFacets.turnOwner === "user" &&
+				currentFacets.liveness === "interrupted" &&
+				currentFacets.userTurnKind === "interrupted" &&
+				Boolean(target.persistedSummary && resolveSessionFacets(target.persistedSummary).turnOwner === "agent");
 			const canRecordHistoricalAgentTurnCompletion =
 				Boolean(currentSummary) &&
 				isRecovery &&
 				delivery.agentTurnSequence > 0 &&
 				currentSummary?.pid === null &&
-				resolveSessionFacets(currentSummary).turnOwner === null &&
-				["none", "exited"].includes(resolveSessionFacets(currentSummary).liveness);
+				currentFacets !== null &&
+				((currentFacets.turnOwner === null && ["none", "exited"].includes(currentFacets.liveness)) ||
+					isColdReconstructedInterruptedFromActiveAgent);
 			if (
 				!hasPersistedApplicationReceipt &&
 				!hasUncommittedApplicationReceipt &&

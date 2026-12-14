@@ -185,6 +185,7 @@ describe("原生自动续跑入口", () => {
 			"authentication failed",
 			"insufficient_quota",
 			"context window exceeded",
+			"unexpected status 429: usage limit reached",
 			"HTTP 503: Selected model is at capacity. Please try a different model. authentication failed",
 			"overloaded_error: Selected model is at capacity. Please try a different model. insufficient_quota",
 			"HTTP 503: Selected model is at capacity. Please try a different model. context window exceeded",
@@ -207,6 +208,7 @@ describe("原生自动续跑入口", () => {
 			["Selected model is at capacity. Please try a different model.", "model_capacity"],
 			["stream disconnected: connection reset", "connection"],
 			["HTTP 503: service unavailable", "connection"],
+			["unexpected status 429 Too Many Requests", "connection"],
 			["overloaded_error", "connection"],
 		]) {
 			isolatedState.readExecution.mockResolvedValue({

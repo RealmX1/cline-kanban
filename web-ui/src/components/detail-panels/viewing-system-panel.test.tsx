@@ -2792,7 +2792,8 @@ describe("ViewingSystemPanel", () => {
 		};
 
 		beforeEach(() => {
-			window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingMode, groupingMode);
+			window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects, groupingMode);
+			window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingModeSingleProject, groupingMode);
 		});
 
 		it("分区按分组声明的顺序渲染；Pinned 是副本、Shelved 与已迁出独占且按声明默认收起", () => {
@@ -3131,6 +3132,129 @@ describe("ViewingSystemPanel", () => {
 				);
 			});
 		});
+	});
+
+	it("Focus View 顶栏展示真实运行数胶囊并支持一键聚焦 Running；安静运行、合法后台等待与中途打断分层呈现", () => {
+		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects, "action_grouping");
+		const host = makeHost({
+			projects: [
+				makeProject("project-a", [
+					makeEntry("active-run", {
+						columnId: "in_progress",
+						turnOwner: "agent",
+						liveness: "live",
+						lastConversationProgressObservation: {
+							observedAtMs: NOW_MS - 30_000,
+							evidenceKind: "agent_lifecycle_hook_event",
+						},
+					}),
+					makeEntry("bg-waiting", {
+						columnId: "in_progress",
+						turnOwner: "agent",
+						liveness: "live",
+						agentProcessStartedAt: NOW_MS - 30 * 60_000,
+						lastConversationProgressObservation: {
+							observedAtMs: NOW_MS - 25 * 60_000,
+							evidenceKind: "agent_lifecycle_hook_event",
+						},
+						activeBackgroundWork: {
+							runningTaskCount: 1,
+							runningSubagentCount: 0,
+							pendingInputCount: 0,
+							inFlightToolCallCount: 0,
+							hasLiveShellToolProcess: false,
+						},
+					}),
+					makeEntry("quiet-run", {
+						columnId: "validation",
+						turnOwner: "agent",
+						liveness: "live",
+						agentProcessStartedAt: NOW_MS - 30 * 60_000,
+						lastConversationProgressObservation: {
+							observedAtMs: NOW_MS - 25 * 60_000,
+							evidenceKind: "agent_lifecycle_hook_event",
+						},
+					}),
+					makeEntry("mid-interrupted", {
+						columnId: "in_progress",
+						turnOwner: "user",
+						liveness: "interrupted",
+						userTurnKind: "interrupted",
+						lastMainAgentConversationModelRequestDispatchObservation: {
+							observedAtMs: NOW_MS - 60_000,
+							evidenceKind: "post_tool_use_hook_event",
+						},
+					}),
+				]),
+			],
+		});
+		act(() => root.render(<ViewingSystemPanel host={host} />));
+
+		// Focus View 工具栏的实时运行数胶囊：3 live（无障碍标签含 2 活跃 / 1 静默；bg-waiting 受合法后台等待豁免，不计为静默）。
+		const livePill = container.querySelector<HTMLButtonElement>(
+			'[data-testid="viewing-system-panel-live-running-pill"]',
+		);
+		expect(livePill).not.toBeNull();
+		expect(livePill?.textContent).toContain("3 live");
+		expect(livePill?.getAttribute("aria-label")).toContain("2 活跃");
+		expect(livePill?.getAttribute("aria-label")).toContain("1 静默");
+		// Running 在 Focus View 默认收起；点击 live 胶囊应直接展开并定位。
+		expect(container.querySelector('[data-cross-project-task-switcher-task-id="bg-waiting"]')).toBeNull();
+		act(() => livePill?.click());
+
+		// Running 分区先排活跃与后台等待，再排安静运行；安静运行带静默提示，后台等待带后台提示而不标静默。
+		const runningSections = container.querySelectorAll<HTMLElement>(
+			'[data-testid="cross-project-task-switcher-section-running"]',
+		);
+		expect(runningSections.length).toBeGreaterThan(0);
+		expect(runningSections[0]?.textContent).toContain("3 · 2 活跃 · 1 静默");
+		const bgRow = container.querySelector('[data-cross-project-task-switcher-task-id="bg-waiting"]');
+		expect(bgRow?.textContent).toContain("后台任务运行中 (1)");
+		expect(bgRow?.textContent).not.toContain("静默");
+		const quietRow = container.querySelector('[data-cross-project-task-switcher-task-id="quiet-run"]');
+		expect(quietRow?.textContent).toContain("静默 25m");
+
+		// 中途打断独立落入 Interrupted 分区，绝不进缓存仍热分区。
+		const interruptedSection = container.querySelector<HTMLElement>(
+			'[data-testid="cross-project-task-switcher-section-interrupted"]',
+		);
+		expect(interruptedSection).not.toBeNull();
+		expect(interruptedSection?.textContent).toContain("工作中途被打断");
+		expect(rowTaskIds(section("prompt-cache-warm"))).toEqual([]);
+	});
+
+	it("Stage 分组头在行内与顶轨孪生同步显示 live 与 interrupted 分解计数", () => {
+		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingModeSingleProject, "task_stage_grouping");
+		stickyLayout.edge = "pinTop";
+		const host = makeHost({
+			isBoardScopeAllProjectsSelected: false,
+			focusedTaskInProject: { workspaceId: "project-a", taskId: "in-prog-live" },
+			projects: [
+				makeProject("project-a", [
+					makeEntry("in-prog-live", {
+						columnId: "in_progress",
+						turnOwner: "agent",
+						liveness: "live",
+						lastConversationProgressObservation: {
+							observedAtMs: NOW_MS - 30_000,
+							evidenceKind: "agent_lifecycle_hook_event",
+						},
+					}),
+					makeEntry("in-prog-interrupted", {
+						columnId: "in_progress",
+						turnOwner: "user",
+						liveness: "interrupted",
+						userTurnKind: "interrupted",
+					}),
+				]),
+			],
+		});
+		act(() => root.render(<ViewingSystemPanel host={host} />));
+		const inProgressHeader = container.querySelector<HTMLElement>(
+			'[data-testid="cross-project-task-switcher-section-in-progress"]',
+		);
+		expect(inProgressHeader?.textContent).toContain("· 1 live");
+		expect(inProgressHeader?.textContent).toContain("· 1 中断");
 	});
 });
 

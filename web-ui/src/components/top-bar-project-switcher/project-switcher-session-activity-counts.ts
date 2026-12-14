@@ -1,23 +1,25 @@
+import { isCrossProjectTaskSwitcherEntryCountedAsLiveRunning } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { isAutomaticAgentFailureContinuationWaiting } from "@runtime-session-activity";
 import type { RuntimeProjectSummary } from "@/runtime/types";
 
 /**
- * 「有 live main agent 的任务数」——顶栏 trigger 与表格 Live 列共用的唯一来源。
+ * 「有 live main agent 的任务数」——顶栏 trigger、项目表格 Live 列与统一视图共用全站同一运行中判据。
  *
- * `turnOwner === "agent"` 是仓库 canonical 的「agent 正持有回合」判据（同 hook-event-task-transition-gate.ts、
- * session-manager.ts、workspace-api.ts），且 api-contract.ts 的 legal-combo `superRefine` 已保证它蕴含
- * `liveness ∈ {starting, live, retrying}`，所以这里不需要再叠时间窗口，也不需要本地 tick 重算。
- *
- * `inProgressTaskDetails` 只覆盖 in_progress 列（见 src/core/in-progress-task-detail-projection.ts），
- * 这对「live agent」正是要的取景。未被本运行时连接过的项目读 0 —— agent 子进程只能由本运行时 spawn，
- * 所以 0 是语义正确的答案，不是缺数据。
+ * 优先读全列投影 `crossProjectTaskSwitcherEntries`（覆盖 In Progress / Review / Validation 等非 Done 列，
+ * 并自动排除 Shelved、已迁出、等待自动恢复与所属后台工作等待，纳入正在启动）；仅在旧测试/旧远端未提供
+ * `crossProjectTaskSwitcherEntries` 时回退到 `inProgressTaskDetails`。
  */
-export function deriveLiveAgentTaskCount(project: RuntimeProjectSummary): number {
-	return project.inProgressTaskDetails.filter(
-		(taskDetail) =>
-			taskDetail.turnOwner === "agent" &&
-			taskDetail.liveness !== "retrying" &&
-			!isAutomaticAgentFailureContinuationWaiting(taskDetail.automaticAgentFailureContinuation),
+export function deriveLiveAgentTaskCount(project: RuntimeProjectSummary, nowMs = Date.now()): number {
+	if (project.crossProjectTaskSwitcherEntries.length === 0 && project.inProgressTaskDetails.length > 0) {
+		return project.inProgressTaskDetails.filter(
+			(taskDetail) =>
+				taskDetail.turnOwner === "agent" &&
+				taskDetail.liveness !== "retrying" &&
+				!isAutomaticAgentFailureContinuationWaiting(taskDetail.automaticAgentFailureContinuation),
+		).length;
+	}
+	return project.crossProjectTaskSwitcherEntries.filter((entry) =>
+		isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(entry, nowMs, project.id),
 	).length;
 }
 

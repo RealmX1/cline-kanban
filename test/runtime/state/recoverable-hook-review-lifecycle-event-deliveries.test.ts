@@ -646,4 +646,57 @@ describe("生命周期事件的持久受理与恢复对账", () => {
 		await service.ingest(request("stored-0"), application);
 		expect(application).toHaveBeenCalledTimes(3);
 	});
+
+	it("冷重启把丢失活进程的 agent 回合标为 interrupted 后，重启前已受理的真实 Stop 仍可恢复确认；手动 Stop 持久化为 interrupted 则跳过", async () => {
+		const originalApplication = application.getMockImplementation();
+		if (!originalApplication || !target.summary) throw new Error("缺少应用夹具。");
+		application.mockRejectedValue(Object.assign(new Error("重启前写盘中断"), { code: "EIO" }));
+		await createService().ingest(request("cold-stop"), application);
+		expect(application).toHaveBeenCalledTimes(3);
+
+		// 模拟冷重启：persistedSummary 是重启前落盘的 agent/live，hydrate 重建后的内存 summary 为 user/interrupted/interrupted 且 pid=null。
+		const persistedBeforeRestart = structuredClone(target.summary);
+		target.persistedSummary = persistedBeforeRestart;
+		target.summary = {
+			...target.summary,
+			state: "interrupted",
+			turnOwner: "user",
+			liveness: "interrupted",
+			userTurnKind: "interrupted",
+			reviewReason: "interrupted",
+			pid: null,
+		};
+		target.isTaskExecutionAllowed = true;
+		target.recoveryEvidenceFingerprint = "after-cold-restart-interrupted";
+		application.mockImplementation(originalApplication);
+		now += 15_000;
+		const restarted = createService({ runtimeProcessInstanceId: randomUUID() });
+		await restarted.reconcileWorkspace("project", application);
+		expect(application).toHaveBeenCalledTimes(4);
+		expect((await restarted.list("project"))[0]?.status).toBe("application_confirmed");
+
+		// 反向边界：若重启前本身已被用户手动 Stop（persistedSummary 也是 interrupted），恢复扫描判为 superseded。
+		application.mockRejectedValue(Object.assign(new Error("重启前写盘中断"), { code: "EIO" }));
+		target.summary = structuredClone(persistedBeforeRestart);
+		await createService().ingest(request("explicit-stop"), application);
+		const explicitlyInterrupted = {
+			...persistedBeforeRestart,
+			state: "interrupted" as const,
+			turnOwner: "user" as const,
+			liveness: "interrupted" as const,
+			userTurnKind: "interrupted" as const,
+			reviewReason: "interrupted" as const,
+			pid: null,
+		};
+		target.persistedSummary = explicitlyInterrupted;
+		target.summary = structuredClone(explicitlyInterrupted);
+		target.recoveryEvidenceFingerprint = "after-explicit-stop";
+		application.mockImplementation(originalApplication);
+		now += 15_000;
+		await createService({ runtimeProcessInstanceId: randomUUID() }).reconcileWorkspace("project", application);
+		const deliveries = await createService().list("project");
+		expect(deliveries.find((entry) => entry.deliveryIdempotencyKey === "explicit-stop")?.status).toBe(
+			"superseded_by_newer_session_state",
+		);
+	});
 });

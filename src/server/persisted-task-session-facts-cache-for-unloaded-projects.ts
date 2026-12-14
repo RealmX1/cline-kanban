@@ -76,7 +76,13 @@ function demoteUnclaimableAgentTurnForProjectWithoutLiveRuntime(
 	if (sessionFacts.turnOwner !== "agent") {
 		return sessionFacts;
 	}
-	return { ...sessionFacts, turnOwner: null, liveness: "none", userTurnKind: null };
+	return {
+		...sessionFacts,
+		turnOwner: "user",
+		liveness: "interrupted",
+		userTurnKind: "interrupted",
+		activeBackgroundWork: null,
+	};
 }
 
 export function createPersistedTaskSessionFactsCacheForUnloadedProjects(

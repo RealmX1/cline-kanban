@@ -189,6 +189,117 @@ export function isValidAntigravityTranscriptRecordShape(record: Record<string, u
 	);
 }
 
+export interface AntigravityPendingAskQuestionStep {
+	stepIndex: number;
+	expectedAnswerStepIndex: number;
+	lastToolStepIndex: number;
+	observedAtMs: number;
+}
+
+export interface AntigravityTranscriptTailStepObservation {
+	highestStepIndex: number;
+	highestTurnProgressionStepIndex: number | null;
+	observedStepIndices: number[];
+	pendingAskQuestion: AntigravityPendingAskQuestionStep | null;
+}
+
+export interface AntigravityTranscriptTailStepTracker {
+	observe(record: Record<string, unknown>): void;
+	finalize(): AntigravityTranscriptTailStepObservation | null;
+}
+
+const ANTIGRAVITY_ASK_QUESTION_TOOL_NAME = "ask_question";
+const MAX_OBSERVED_ANTIGRAVITY_TAIL_STEP_INDICES = 64;
+
+function findAntigravityAskQuestionToolCallIndex(toolCalls: unknown): number {
+	if (!Array.isArray(toolCalls)) return -1;
+	for (let index = 0; index < toolCalls.length; index += 1) {
+		const call = toolCalls[index];
+		if (
+			typeof call === "object" &&
+			call !== null &&
+			"name" in call &&
+			call.name === ANTIGRAVITY_ASK_QUESTION_TOOL_NAME
+		) {
+			return index;
+		}
+	}
+	return -1;
+}
+
+export interface AntigravityTranscriptTailStepTrackerInitialState {
+	highestStepIndex: number;
+	highestTurnProgressionStepIndex: number | null;
+	observedStepIndices: readonly number[];
+}
+
+// 追踪 Antigravity transcript 尾部步骤，识别未闭合的 ask_question 工具调用（agy CLI 在用户作答前
+// 标题常滞留在 tool_use/working，转录末尾停在含 ask_question 的 PLANNER_RESPONSE(DONE)）。
+// 支持接收上一次增量游标已观测的步骤状态，避免跨批乱序或重复补写重新打开已作答的问题。
+export function createAntigravityTranscriptTailStepTracker(
+	initialState?: AntigravityTranscriptTailStepTrackerInitialState | null,
+): AntigravityTranscriptTailStepTracker {
+	let highestStepIndex = initialState?.highestStepIndex ?? -1;
+	let highestTurnProgressionStepIndex: number | null = initialState?.highestTurnProgressionStepIndex ?? null;
+	const observedStepIndices = new Set<number>(initialState?.observedStepIndices ?? []);
+	let latestAskQuestion: AntigravityPendingAskQuestionStep | null = null;
+
+	return {
+		observe(record: Record<string, unknown>): void {
+			if (!isValidAntigravityTranscriptRecordShape(record) || record.isSidechain === true) return;
+			const stepIndex = record.step_index as number;
+			observedStepIndices.add(stepIndex);
+			if (stepIndex > highestStepIndex) highestStepIndex = stepIndex;
+			if (record.type === "USER_INPUT" || record.type === "PLANNER_RESPONSE" || record.type === "ERROR_MESSAGE") {
+				if (highestTurnProgressionStepIndex === null || stepIndex > highestTurnProgressionStepIndex) {
+					highestTurnProgressionStepIndex = stepIndex;
+				}
+			}
+			if (
+				record.source === "MODEL" &&
+				record.type === "PLANNER_RESPONSE" &&
+				record.status === "DONE" &&
+				Array.isArray(record.tool_calls)
+			) {
+				const askQuestionToolIndex = findAntigravityAskQuestionToolCallIndex(record.tool_calls);
+				if (askQuestionToolIndex >= 0) {
+					const observedAtMs = parseAntigravityTranscriptRecordTimestampMs(record);
+					if (
+						Number.isFinite(observedAtMs) &&
+						observedAtMs > 0 &&
+						(!latestAskQuestion || stepIndex >= latestAskQuestion.stepIndex)
+					) {
+						latestAskQuestion = {
+							stepIndex,
+							expectedAnswerStepIndex: stepIndex + 1 + askQuestionToolIndex,
+							lastToolStepIndex: stepIndex + record.tool_calls.length,
+							observedAtMs,
+						};
+					}
+				}
+			}
+		},
+		finalize(): AntigravityTranscriptTailStepObservation | null {
+			if (highestStepIndex < 0) return null;
+			const isStillPending =
+				latestAskQuestion !== null &&
+				!observedStepIndices.has(latestAskQuestion.expectedAnswerStepIndex) &&
+				highestStepIndex <= latestAskQuestion.lastToolStepIndex &&
+				(highestTurnProgressionStepIndex === null ||
+					highestTurnProgressionStepIndex <= latestAskQuestion.stepIndex);
+			const sortedStepIndices = Array.from(observedStepIndices)
+				.sort((left, right) => left - right)
+				.slice(-MAX_OBSERVED_ANTIGRAVITY_TAIL_STEP_INDICES);
+			return {
+				highestStepIndex,
+				highestTurnProgressionStepIndex,
+				observedStepIndices: sortedStepIndices,
+				pendingAskQuestion: isStillPending ? latestAskQuestion : null,
+			};
+		},
+	};
+}
+
 export function readAntigravityNativePromptCacheReference(
 	record: Record<string, unknown>,
 	nativeSessionId: string,
@@ -250,9 +361,10 @@ export async function readAntigravityPromptCacheRecordFromRange(
 			streamJson.parser({ packValues: false, packKeys: true }),
 			new Filter({
 				filter: (stack) =>
-					stack.length === 1 &&
-					typeof stack[0] === "string" &&
-					ANTIGRAVITY_CACHE_REFERENCE_RECORD_FIELDS.has(stack[0]),
+					(stack.length === 1 &&
+						typeof stack[0] === "string" &&
+						ANTIGRAVITY_CACHE_REFERENCE_RECORD_FIELDS.has(stack[0])) ||
+					(stack.length === 3 && stack[0] === "tool_calls" && typeof stack[1] === "number" && stack[2] === "name"),
 			}),
 			new Stringer(),
 			new Writable({

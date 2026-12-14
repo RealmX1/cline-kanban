@@ -796,6 +796,16 @@ function buildHookIngestRequest(
 // spool 里相邻的同类条目可合并为最后一条：只有不带任何决策 / 提交载荷的 activity。它推进的「对话上次推进」
 // 与 Cache warm 起点都是单调量，中间值没有信息；生命周期事件与带载荷的事件一律逐条保留。
 export function isHookEventCoalescibleInAgentSessionPtyHostSpool(args: HooksIngestArgs): boolean {
+	const hookEventName = args.metadata?.hookEventName?.trim().toLowerCase() ?? "";
+	if (
+		hookEventName === "subagentstart" ||
+		hookEventName === "subagentstop" ||
+		hookEventName === "pretooluse" ||
+		hookEventName === "posttooluse" ||
+		hookEventName === "posttoolusefailure"
+	) {
+		return false;
+	}
 	return (
 		args.event === "activity" &&
 		args.agentRaisedUserQuestion === undefined &&

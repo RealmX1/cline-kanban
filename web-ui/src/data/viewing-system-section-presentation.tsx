@@ -1,9 +1,22 @@
 import {
 	type CrossProjectTaskSwitcherEntryInProject,
+	isCrossProjectTaskSwitcherEntryCountedAsLiveRunning,
+	isCrossProjectTaskSwitcherEntryInterruptedMidWork,
 	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
+	resolveRunningTaskEntryQuietState,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
-import { Activity, Archive, ArrowUpRight, Flame, History, Hourglass, Pin, TimerReset } from "lucide-react";
+import {
+	Activity,
+	AlertTriangle,
+	Archive,
+	ArrowUpRight,
+	Flame,
+	History,
+	Hourglass,
+	Pin,
+	TimerReset,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { ColumnIndicator } from "@/components/ui/column-indicator";
 
@@ -38,23 +51,106 @@ export interface ViewingSystemSectionPresentation {
 	describeCount?: (
 		entries: readonly CrossProjectTaskSwitcherEntryInProject[],
 		presentation: "stacked" | "home_page_column",
+		nowMs?: number,
 	) => ReactNode;
 }
 
 function describeRunningSectionCount(
 	entries: readonly CrossProjectTaskSwitcherEntryInProject[],
 	presentation: "stacked" | "home_page_column",
+	nowMs = Date.now(),
 ): ReactNode {
-	const startupCount = entries.filter(({ entry }) =>
-		isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry),
-	).length;
+	let startupCount = 0;
+	let quietCount = 0;
+	for (const { workspaceId, entry } of entries) {
+		if (isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry, workspaceId)) {
+			startupCount += 1;
+		} else if (resolveRunningTaskEntryQuietState(entry, nowMs).isQuiet) {
+			quietCount += 1;
+		}
+	}
+	const activeCount = entries.length - startupCount - quietCount;
 	if (presentation === "home_page_column") {
+		if (quietCount > 0) {
+			return (
+				<span
+					title={`${activeCount} 活跃运行，${quietCount} 静默（超过 15 分钟无有效对话推进），${startupCount} 正在启动`}
+				>
+					{`${activeCount} 活跃 · ${quietCount} 静默${startupCount > 0 ? ` · ${startupCount} 启动中` : ""}`}
+				</span>
+			);
+		}
 		return `${entries.length - startupCount} 运行中${startupCount > 0 ? ` · ${startupCount} 正在启动` : ""}`;
+	}
+	if (quietCount > 0) {
+		return (
+			<span
+				title={`${activeCount} 活跃运行，${quietCount} 静默（超过 15 分钟无有效对话推进），${startupCount} 正在启动`}
+			>
+				{entries.length}
+				{` · ${activeCount} 活跃`}
+				{` · ${quietCount} 静默`}
+				{startupCount > 0 ? ` · 启动 ${startupCount}` : ""}
+			</span>
+		);
 	}
 	return (
 		<span title={`${entries.length - startupCount} 运行中，${startupCount} 正在启动`}>
 			{entries.length}
 			{startupCount > 0 ? ` · 启动 ${startupCount}` : ""}
+		</span>
+	);
+}
+
+function describeStageSectionCountWithRuntimeBreakdown(
+	entries: readonly CrossProjectTaskSwitcherEntryInProject[],
+	_presentation: "stacked" | "home_page_column",
+	nowMs = Date.now(),
+): ReactNode {
+	let runningCount = 0;
+	let quietCount = 0;
+	let startingCount = 0;
+	let interruptedCount = 0;
+	for (const { workspaceId, entry } of entries) {
+		if (isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(entry, nowMs, workspaceId)) {
+			runningCount += 1;
+			if (isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry, workspaceId)) {
+				startingCount += 1;
+			} else if (resolveRunningTaskEntryQuietState(entry, nowMs).isQuiet) {
+				quietCount += 1;
+			}
+		} else if (isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry)) {
+			interruptedCount += 1;
+		}
+	}
+	if (runningCount === 0 && interruptedCount === 0) {
+		return entries.length;
+	}
+	const activeRunningCount = runningCount - quietCount - startingCount;
+	const tooltipParts = [`共 ${entries.length} 个任务`];
+	if (runningCount > 0) {
+		tooltipParts.push(
+			quietCount > 0 || startingCount > 0
+				? `${runningCount} 个运行中（${activeRunningCount} 活跃 / ${quietCount} 静默${startingCount > 0 ? ` / ${startingCount} 启动中` : ""}）`
+				: `${runningCount} 个运行中`,
+		);
+	}
+	if (interruptedCount > 0) {
+		tooltipParts.push(`${interruptedCount} 个工作中途被打断`);
+	}
+	return (
+		<span className="inline-flex items-center gap-1" title={tooltipParts.join("，")}>
+			<span>{entries.length}</span>
+			{runningCount > 0 ? (
+				<span className="text-status-blue" data-stage-section-running-count={runningCount}>
+					{`· ${runningCount} live`}
+				</span>
+			) : null}
+			{interruptedCount > 0 ? (
+				<span className="text-status-red" data-stage-section-interrupted-count={interruptedCount}>
+					{`· ${interruptedCount} 中断`}
+				</span>
+			) : null}
 		</span>
 	);
 }
@@ -130,6 +226,18 @@ export const VIEWING_SYSTEM_SECTION_PRESENTATION: Record<ViewingSystemSectionId,
 		rowsAreCopiesOfMainRows: false,
 		hasRecentFilterControls: false,
 	},
+	interrupted: {
+		title: "Interrupted",
+		icon: <AlertTriangle size={13} className="text-status-red" />,
+		defaultExpanded: true,
+		isCollapsible: true,
+		alwaysListsRowsInHomePageColumn: true,
+		hiddenWhenEmpty: true,
+		emptyText: "",
+		rowsShowStageLabel: true,
+		rowsAreCopiesOfMainRows: false,
+		hasRecentFilterControls: false,
+	},
 	prompt_cache_warm: {
 		title: "Cache warm · your turn",
 		icon: <Flame size={13} className="text-status-orange" />,
@@ -155,9 +263,15 @@ export const VIEWING_SYSTEM_SECTION_PRESENTATION: Record<ViewingSystemSectionId,
 		hasRecentFilterControls: true,
 	},
 	backlog: stageSectionPresentation("Backlog", "backlog"),
-	in_progress: stageSectionPresentation("In Progress", "in_progress"),
-	review: stageSectionPresentation("Review", "review"),
-	validation: stageSectionPresentation("Validation", "validation"),
+	in_progress: stageSectionPresentation("In Progress", "in_progress", {
+		describeCount: describeStageSectionCountWithRuntimeBreakdown,
+	}),
+	review: stageSectionPresentation("Review", "review", {
+		describeCount: describeStageSectionCountWithRuntimeBreakdown,
+	}),
+	validation: stageSectionPresentation("Validation", "validation", {
+		describeCount: describeStageSectionCountWithRuntimeBreakdown,
+	}),
 	trash: stageSectionPresentation("Done", "trash", { defaultExpanded: false }),
 	shelved: {
 		title: "Shelved",

@@ -15,7 +15,9 @@ import {
 	isCodexAwaitingInputNativeReconciliationCandidate,
 } from "../core/codex-native-direct-input-readiness";
 import {
+	type AntigravityTranscriptTailStepObservation,
 	alignEpochMsFloorToAntigravitySecondPrecision,
+	createAntigravityTranscriptTailStepTracker,
 	readAntigravityNativePromptCacheReference,
 	readAntigravityPromptCacheRecordFromRange,
 	resolveVerifiedAntigravityNativeTranscriptPath,
@@ -79,6 +81,11 @@ export type NativeAgentConversationActivityReadCursor =
 			nextByteOffset: number;
 			baselineAtMs: number;
 			seenEventIds: string[];
+			antigravityTailStepState?: {
+				highestStepIndex: number;
+				highestTurnProgressionStepIndex: number | null;
+				observedStepIndices: number[];
+			};
 	  }
 	| {
 			transport: "codex_control";
@@ -94,6 +101,8 @@ export interface NativeAgentConversationActivityReadResult {
 	cursor: NativeAgentConversationActivityReadCursor | null;
 	// 基线和增量都读请求参考。基线只作缓存补证，不重放历史活动或接受边沿。
 	antigravityPromptCacheReferenceObservation?: RuntimeLastAgentConversationPromptCacheReferenceObservation;
+	// 基线与增量共享尾部步骤观测：用于在 agy 标题卡在 tool_use/working 时识别未闭合 ask_question 及其解除。
+	antigravityTranscriptTailStepObservation?: AntigravityTranscriptTailStepObservation;
 	moreAppendedTranscriptBytesRemain?: boolean;
 	promptSubmissionAcceptanceReconciliation?: CodexPromptSubmissionAcceptanceReconciliation | null;
 	codexNativeDirectInputReadiness?: CodexNativeDirectInputReadinessObservation;
@@ -153,6 +162,13 @@ export async function readExactNativeTranscriptActivity(
 	const fileIdentity = `${metadata.dev}:${metadata.ino}`;
 	const cursor = input.cursor?.transport === "transcript" ? input.cursor : null;
 	let cacheReference: RuntimeLastAgentConversationPromptCacheReferenceObservation | null = null;
+	const isIncrementalRead = Boolean(
+		cursor && cursor.fileIdentity === fileIdentity && metadata.size >= cursor.nextByteOffset,
+	);
+	const antigravityTailStepTracker =
+		identity.sourceAgentId === "antigravity"
+			? createAntigravityTranscriptTailStepTracker(isIncrementalRead ? cursor?.antigravityTailStepState : null)
+			: null;
 	const observeAntigravityCacheReference = (record: Record<string, unknown>) => {
 		if (identity.sourceAgentId !== "antigravity") return;
 		const incoming = readAntigravityNativePromptCacheReference(record, identity.nativeSessionId);
@@ -182,7 +198,10 @@ export async function readExactNativeTranscriptActivity(
 			const record = parseTranscriptJsonRecord(line);
 			if (!record) continue;
 			if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
-			if (index >= contiguousTailStart) observeAntigravityCacheReference(record);
+			if (index >= contiguousTailStart) {
+				observeAntigravityCacheReference(record);
+				antigravityTailStepTracker?.observe(record);
+			}
 			const rawRecordTimestamp = record.timestamp ?? record.createdAt ?? record.created_at;
 			const recordTimestampMs =
 				typeof rawRecordTimestamp === "number"
@@ -237,11 +256,16 @@ export async function readExactNativeTranscriptActivity(
 				if (!record) continue;
 				if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
 				observeAntigravityCacheReference(record);
+				antigravityTailStepTracker?.observe(record);
 			}
 		}
+		const antigravityTailStepObservation = antigravityTailStepTracker?.finalize() ?? null;
 		return {
 			events: [],
 			...(cacheReference ? { antigravityPromptCacheReferenceObservation: cacheReference } : {}),
+			...(antigravityTailStepObservation
+				? { antigravityTranscriptTailStepObservation: antigravityTailStepObservation }
+				: {}),
 			cursor:
 				baseline.nextCompleteLineByteOffset === null
 					? null
@@ -251,6 +275,16 @@ export async function readExactNativeTranscriptActivity(
 							nextByteOffset: baseline.nextCompleteLineByteOffset ?? metadata.size,
 							baselineAtMs: input.observedAtMs,
 							seenEventIds: rememberEventIds(seenEventIds),
+							...(antigravityTailStepObservation
+								? {
+										antigravityTailStepState: {
+											highestStepIndex: antigravityTailStepObservation.highestStepIndex,
+											highestTurnProgressionStepIndex:
+												antigravityTailStepObservation.highestTurnProgressionStepIndex,
+											observedStepIndices: antigravityTailStepObservation.observedStepIndices,
+										},
+									}
+								: {}),
 						},
 			...(acceptedUserInputsSinceIncarnationStarted.length > 0
 				? {
@@ -286,6 +320,7 @@ export async function readExactNativeTranscriptActivity(
 		if (!record) continue;
 		if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
 		observeAntigravityCacheReference(record);
+		antigravityTailStepTracker?.observe(record);
 		if (identity.sourceAgentId === "claude" && isClaudeCodeUserInterruptionMarkerRecord(record)) {
 			const markerEventId =
 				typeof record.uuid === "string" ? `claude:${identity.nativeSessionId}:${record.uuid}` : null;
@@ -308,10 +343,27 @@ export async function readExactNativeTranscriptActivity(
 		if (event.activityKind === "accepted_user_input" && event.observedAtMs < effectiveBaselineAtMs) continue;
 		events.push(event);
 	}
+	const antigravityTailStepObservation = antigravityTailStepTracker?.finalize() ?? null;
 	return {
 		events,
 		...(cacheReference ? { antigravityPromptCacheReferenceObservation: cacheReference } : {}),
-		cursor: { ...cursor, nextByteOffset: appended.nextByteOffset, seenEventIds: rememberEventIds(seen) },
+		...(antigravityTailStepObservation
+			? { antigravityTranscriptTailStepObservation: antigravityTailStepObservation }
+			: {}),
+		cursor: {
+			...cursor,
+			nextByteOffset: appended.nextByteOffset,
+			seenEventIds: rememberEventIds(seen),
+			...(antigravityTailStepObservation
+				? {
+						antigravityTailStepState: {
+							highestStepIndex: antigravityTailStepObservation.highestStepIndex,
+							highestTurnProgressionStepIndex: antigravityTailStepObservation.highestTurnProgressionStepIndex,
+							observedStepIndices: antigravityTailStepObservation.observedStepIndices,
+						},
+					}
+				: {}),
+		},
 		moreAppendedTranscriptBytesRemain: appended.appendedBytesRemainBeyondIncrementalReadBudget,
 		...(claudeCodeUserInterruptionMarkers.length > 0 ? { claudeCodeUserInterruptionMarkers } : {}),
 	};

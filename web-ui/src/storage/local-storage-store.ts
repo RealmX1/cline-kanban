@@ -97,6 +97,8 @@ export enum LocalStorageKey {
 	// 与 SelectedBoardOrSingleProjectScope 同一持久化方式：sessionStorage 每个标签页一份，这里只是新标签页默认值
 	// （见 use-per-browser-tab-persisted-preference）。都是「看的方式」，不进布局重置。
 	ViewingSystemGroupingMode = "kanban.viewing-system-grouping-mode.v1",
+	ViewingSystemGroupingModeAllProjects = "kanban.viewing-system-grouping-mode.all-projects.v1",
+	ViewingSystemGroupingModeSingleProject = "kanban.viewing-system-grouping-mode.single-project.v1",
 	ViewingSystemActivityWindow = "kanban.viewing-system-activity-window.v1",
 	ViewingSystemTimeOrderedSectionOrderingMode = "kanban.viewing-system-time-ordered-section-ordering-mode.v1",
 	ViewingSystemExcludedWorkspaceIds = "kanban.viewing-system-excluded-workspace-ids.v1",

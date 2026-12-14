@@ -84,9 +84,50 @@ describe("全项目分组查询", () => {
 		const input = snapshot([entry("same", { turnOwner: "agent", liveness: "live", pinnedToTaskPinboardAt: 1 })]);
 		input.projects.push({ ...input.projects[0], workspaceId: "project-b", projectPath: "/project-b" });
 		const result = buildAllProjectsTaskGroupQueryResult(input, {});
-		expect(result.groups.map((group) => group.tasks.length)).toEqual([2, 2, 0, 0, 0, 0, 0]);
+		expect(result.groups.map((group) => group.tasks.length)).toEqual([2, 2, 0, 0, 0, 0, 0, 0]);
 		expect(result.count).toBe(2);
 		expect(result.groups[1].tasks.map((row) => row.workspaceId)).toEqual(["project-a", "project-b"]);
+	});
+
+	it("支持 --group interrupted 独立查询中途打断与运行失败任务，排除于 cache_warm_awaiting_user", () => {
+		const input = snapshot([
+			entry("mid-interrupted", {
+				columnId: "in_progress",
+				turnOwner: "user",
+				liveness: "interrupted",
+				userTurnKind: "interrupted",
+				lastMainAgentConversationModelRequestDispatchObservation: {
+					observedAtMs: observedAtMs - 1_000,
+					evidenceKind: "post_tool_use_hook_event",
+				},
+			}),
+			entry("mid-error", {
+				columnId: "in_progress",
+				turnOwner: "user",
+				liveness: "failed",
+				userTurnKind: "error",
+			}),
+			entry("ready-review", {
+				columnId: "review",
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "review",
+				lastMainAgentConversationModelRequestDispatchObservation: {
+					observedAtMs: observedAtMs - 1_000,
+					evidenceKind: "post_tool_use_hook_event",
+				},
+			}),
+		]);
+		expect(
+			buildAllProjectsTaskGroupQueryResult(input, { group: "interrupted" })
+				.groups[0].tasks.map((row) => row.taskId)
+				.sort(),
+		).toEqual(["mid-error", "mid-interrupted"]);
+		expect(
+			buildAllProjectsTaskGroupQueryResult(input, { group: "cache_warm_awaiting_user" }).groups[0].tasks.map(
+				(row) => row.taskId,
+			),
+		).toEqual(["ready-review"]);
 	});
 
 	it("按 ID 与标题做字面匹配；Recent 含 Done，7/30 天范围与共享排序一致", () => {

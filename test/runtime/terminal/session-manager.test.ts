@@ -250,7 +250,7 @@ describe("TerminalSessionManager", () => {
 		expect(manager.applyAgentNativeConversationSessionIdentity("missing-task", identity)).toBeNull();
 	});
 
-	it("resets stale running sessions without active processes", () => {
+	it("marks hydrated stale running sessions without active processes as interrupted and preserves that state across recoverStaleSession", () => {
 		const manager = new TerminalSessionManager();
 		manager.hydrateFromRecord({
 			"task-1": createSummary({ state: "running" }),
@@ -258,11 +258,11 @@ describe("TerminalSessionManager", () => {
 
 		const recovered = manager.recoverStaleSession("task-1");
 
-		expect(recovered?.state).toBe("idle");
+		expect(recovered?.state).toBe("interrupted");
 		expect(recovered?.pid).toBeNull();
 		expect(recovered?.agentId).toBe("claude");
-		expect(recovered?.workspacePath).toBeNull();
-		expect(recovered?.reviewReason).toBeNull();
+		expect(recovered?.workspacePath).toBe("/tmp/worktree");
+		expect(recovered?.reviewReason).toBe("interrupted");
 	});
 
 	it("tracks only the latest two turn checkpoints", () => {

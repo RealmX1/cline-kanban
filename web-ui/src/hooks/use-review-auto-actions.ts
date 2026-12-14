@@ -1,9 +1,12 @@
 import type { WebUiBoardMutationInitiator } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
 import {
+	isSessionInterruptedMidWork,
+	isSessionReadyForUserOrOrchestratorReview,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
 	resolveMainTaskConversationSessionSummary,
+	resolveSessionFacets,
 } from "@runtime-session-activity";
 import { useCallback, useEffect, useRef } from "react";
 import type { TaskGitAction } from "@/git-actions/build-task-git-action-prompt";
@@ -15,7 +18,11 @@ import { resolveTaskAutoReviewMode } from "@/types";
 
 const AUTO_REVIEW_ACTION_DELAY_MS = 500;
 
-function isTaskAutoReviewEnabled(task: BoardCard, sessions?: Record<string, RuntimeTaskSessionSummary>): boolean {
+// 配置与非致命状态层面是否仍保留自动审核资格（为 false 时立即撤销在途结案跟踪）。
+function isTaskAutoReviewConfigurationAllowed(
+	task: BoardCard,
+	sessions?: Record<string, RuntimeTaskSessionSummary>,
+): boolean {
 	const summary = sessions ? resolveMainTaskConversationSessionSummary(task, sessions) : null;
 	if (
 		task.taskShelvingState &&
@@ -27,11 +34,30 @@ function isTaskAutoReviewEnabled(task: BoardCard, sessions?: Record<string, Runt
 		) <= task.taskShelvingState.lastChangedAt
 	)
 		return false;
+	if (summary && isSessionInterruptedMidWork(resolveSessionFacets(summary))) {
+		return false;
+	}
 	return (
 		!task.taskShelvingState?.isShelved &&
 		task.autoReviewEnabled === true &&
 		!isTaskMainSessionHandoverSuspendingAutomaticActions(task)
 	);
+}
+
+// 当前时刻主会话是否已交棒待审（当提供 sessions 时强制要求正向待审证据，防止缺失会话、idle 或
+// 仍在执行 Git 动作的 agent 回合提前派发新动作或过早结案；agent 执行期间不撤销既有等待结案跟踪）。
+function isTaskSessionReadyForAutoReviewAction(
+	task: BoardCard,
+	sessions?: Record<string, RuntimeTaskSessionSummary>,
+): boolean {
+	if (sessions === undefined) {
+		return true;
+	}
+	const summary = resolveMainTaskConversationSessionSummary(task, sessions);
+	if (!summary) {
+		return false;
+	}
+	return isSessionReadyForUserOrOrchestratorReview(resolveSessionFacets(summary));
 }
 
 interface TaskGitActionLoadingStateLike {
@@ -182,9 +208,14 @@ export function useReviewAutoActions({
 			}
 
 			for (const reviewTask of reviewCardsForAutomation) {
-				const autoReviewEnabled = isTaskAutoReviewEnabled(reviewTask, sessionsRef.current);
-				if (!autoReviewEnabled) {
+				if (!isTaskAutoReviewConfigurationAllowed(reviewTask, sessionsRef.current)) {
 					delete awaitingCleanActionByTaskIdRef.current[reviewTask.id];
+					clearAutoReviewTimer(reviewTask.id);
+					continue;
+				}
+				if (!isTaskSessionReadyForAutoReviewAction(reviewTask, sessionsRef.current)) {
+					// 例如自动 commit/PR 已发出、主会话正在执行 agent 回合：暂不派新动作或结案，
+					// 但必须保留 awaitingCleanActionByTaskIdRef 以便执行完成交棒后自动进入 Done。
 					clearAutoReviewTimer(reviewTask.id);
 					continue;
 				}
@@ -215,7 +246,10 @@ export function useReviewAutoActions({
 							if (!latestSelection || latestSelection.column.id !== "review") {
 								return;
 							}
-							if (!isTaskAutoReviewEnabled(latestSelection.card, sessionsRef.current)) {
+							if (
+								!isTaskAutoReviewConfigurationAllowed(latestSelection.card, sessionsRef.current) ||
+								!isTaskSessionReadyForAutoReviewAction(latestSelection.card, sessionsRef.current)
+							) {
 								return;
 							}
 							const latestMode = resolveTaskAutoReviewMode(latestSelection.card.autoReviewMode);
@@ -253,7 +287,10 @@ export function useReviewAutoActions({
 					if (!latestSelection || latestSelection.column.id !== "review") {
 						return;
 					}
-					if (!isTaskAutoReviewEnabled(latestSelection.card, sessionsRef.current)) {
+					if (
+						!isTaskAutoReviewConfigurationAllowed(latestSelection.card, sessionsRef.current) ||
+						!isTaskSessionReadyForAutoReviewAction(latestSelection.card, sessionsRef.current)
+					) {
 						return;
 					}
 					const latestMode = resolveTaskAutoReviewMode(latestSelection.card.autoReviewMode);
