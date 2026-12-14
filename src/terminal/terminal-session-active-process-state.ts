@@ -62,8 +62,12 @@ export interface ActiveProcessState {
 	pendingOutputAnalysisText: string;
 	// 上述攒批窗口的一次性 flush 定时器（同一时刻至多一个待触发）。
 	outputAnalysisFlushTimer: NodeJS.Timeout | null;
-	// 最近一次用户手动输入时刻，用于抑制自动注入打断用户。
+	// 最近一次用户手动输入时刻，用于抑制自动注入打断用户及保护活跃终端不被空闲回收。
 	lastUserInputAt: number | null;
+	// 最近一次人类打开任务、切回可见终端或键入时刻，用于延展空闲待命保留窗口及同步 TOCTOU 复查。
+	lastUserPresenceAt: number | null;
+	// 输入侧字节跟踪最近一次标为有未提交内容时所处的 agent 回合序号；换回合后用于排除旧回合单键模态确认的残留闩。
+	lastUncommittedInputTurnSequence: number | null;
 	// 实质输出新鲜度记忆：把 TUI 周期性重绘（spinner / footer / 帮助提示）从「实质产出」剔除，
 	// 只有带来「最近未见过的新词内容」的 chunk 才推进 summary.lastSubstantiveOutputAt
 	// （Validation 列自动打回判据 isAgentActivelyProducingOutput 读它）。见 agent-output-substance.ts。

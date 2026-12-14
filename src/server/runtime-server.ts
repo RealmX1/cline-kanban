@@ -691,14 +691,34 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		listProjectRuntimeSessionSummaries(workspaceId).find((summary) => summary.taskId === taskId) ?? null;
 	const agentSessionInactivityReclamationScheduler = createAgentSessionInactivityReclamationScheduler({
 		getTaskSessionSummary: findRuntimeSessionSummary,
-		inspectNativeTurnExecutionBeforeReviewReclamation: async (workspaceId, taskId) =>
-			(await deps.workspaceRegistry
-				.getTerminalManagerForWorkspace(workspaceId)
-				?.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)) ?? "allow_reclamation",
-		isSessionStillEligibleForScheduledReclamationSynchronously: (workspaceId, record) =>
-			deps.workspaceRegistry
-				.getTerminalManagerForWorkspace(workspaceId)
-				?.isSessionStillEligibleForScheduledReclamationSynchronously(record) ?? true,
+		inspectNativeTurnExecutionBeforeReviewReclamation: async (workspaceId, taskId) => {
+			const terminalEligibility =
+				(await deps.workspaceRegistry
+					.getTerminalManagerForWorkspace(workspaceId)
+					?.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)) ?? "allow_reclamation";
+			if (terminalEligibility === "defer_reclamation") {
+				return "defer_reclamation";
+			}
+			return (
+				acpTaskSessionServiceByWorkspaceId
+					.get(workspaceId)
+					?.inspectUserActivityBeforeReviewSessionReclamation(taskId) ?? "allow_reclamation"
+			);
+		},
+		isSessionStillEligibleForScheduledReclamationSynchronously: (workspaceId, record) => {
+			if (record.sessionTransport === "acp_stdio_subprocess") {
+				return (
+					acpTaskSessionServiceByWorkspaceId
+						.get(workspaceId)
+						?.isSessionStillEligibleForScheduledReclamationSynchronously(record) ?? true
+				);
+			}
+			return (
+				deps.workspaceRegistry
+					.getTerminalManagerForWorkspace(workspaceId)
+					?.isSessionStillEligibleForScheduledReclamationSynchronously(record) ?? true
+			);
+		},
 		reclaimAgentSession: createTransportAwareAgentSessionReclamationExecutor({
 			getTerminalManager: (workspaceId) => deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId),
 			getAcpTaskSessionService: (workspaceId) => acpTaskSessionServiceByWorkspaceId.get(workspaceId) ?? null,
@@ -2324,6 +2344,26 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					deps.workspaceRegistry.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon,
 				readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries:
 					crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
+				onTaskOpenedByUser: (workspaceId, taskId, openedAtMs) => {
+					// 主会话发生交接后，仅给当前权威主会话续期，不给降级为协作会话的原卡 ID 续期。
+					const authoritativeMainSessionIds = new Set<string>();
+					for (const summary of listProjectRuntimeSessionSummaries(workspaceId)) {
+						if (
+							summary.taskConversationSessionMetadata?.workspaceTaskId === taskId &&
+							summary.taskConversationSessionMetadata.taskConversationSessionRole === "main"
+						) {
+							authoritativeMainSessionIds.add(summary.taskId);
+						}
+					}
+					const sessionIds =
+						authoritativeMainSessionIds.size > 0 ? authoritativeMainSessionIds : new Set<string>([taskId]);
+					const terminalManager = deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId);
+					const acpTaskSessionService = acpTaskSessionServiceByWorkspaceId.get(workspaceId);
+					for (const sessionId of sessionIds) {
+						terminalManager?.noteUserActivityForIdleRetention(sessionId, "task_opened", openedAtMs);
+						acpTaskSessionService?.noteUserActivityForIdleRetention(sessionId, openedAtMs);
+					}
+				},
 				pickDirectoryPathFromSystemDialog: deps.pickDirectoryPathFromSystemDialog,
 				serverCwd: process.cwd(),
 			}),

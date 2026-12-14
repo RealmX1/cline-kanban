@@ -63,7 +63,10 @@ export async function readCodexCurrentNativeTurnToolActivity(input: {
 		(input.summary.reviewReason === "hook" || retention?.latestCodexStopHookBoundary) &&
 		isCodexReviewMisclassificationNativeReconciliationCandidate(input.summary) &&
 		retention
-			? Math.max(retention.stoppedAt, retention.latestCodexStopHookBoundary?.observedAtMs ?? 0)
+			? Math.max(
+					retention.initialStoppedAt ?? retention.stoppedAt,
+					retention.latestCodexStopHookBoundary?.observedAtMs ?? 0,
+				)
 			: null;
 	const reviewStopRecoveryBoundaryIdentity =
 		recoveryStoppedAtMs === null

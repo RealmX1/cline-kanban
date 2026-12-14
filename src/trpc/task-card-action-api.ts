@@ -309,7 +309,7 @@ export async function moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassif
 			const taskId = current.taskConversationSessionMetadata?.workspaceTaskId ?? current.taskId;
 			const found = findTaskCardWithBoardColumn(state.board, taskId);
 			const retention = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(current);
-			const stoppedAt = retention?.stoppedAt ?? 0;
+			const stoppedAt = retention?.initialStoppedAt ?? retention?.stoppedAt ?? 0;
 			const latestEvidenceAt =
 				current.reviewReason === "hook" || retention?.latestCodexStopHookBoundary
 					? (input.observation.latestSameNativeTurnPersistedToolActivityObservation?.observedAtMs ??
