@@ -1,3 +1,4 @@
+import type { AntigravityPendingAskQuestionStep } from "../agent-session-history/antigravity-native-transcript";
 import type { NativeAgentConversationActivityReadCursor } from "../agent-session-history/native-agent-conversation-activity-reader";
 import type {
 	CodexNativePromptDeliveryEvidence,
@@ -158,6 +159,26 @@ export interface ActiveProcessState {
 	// (running tasks, running subagents, pending queued inputs). Drives idle_stall gating and
 	// pre-reclamation / handover-orphan deferral without forging activity or handoff timestamps.
 	antigravityNativeBackgroundWorkObservation?: AntigravityNativeBackgroundWorkObservation | null;
+	// Antigravity 转录尾部观测到的未闭合 ask_question 锚点：用于在 agy 标题滞留 tool_use/working 期间
+	// 抑制标题回调把 user/question 弹回 running，直到转录写入对应作答步骤或显式离开该回合。
+	antigravityPendingAskQuestionAnchor?: AntigravityPendingAskQuestionStep | null;
+	// Antigravity 已观测到的最大步骤与尾部步骤集（防止跨批乱序或重复补写把已作答的 ask_question 重新打开）。
+	antigravityHighestObservedStepIndex?: number;
+	antigravityHighestTurnProgressionStepIndex?: number | null;
+	antigravityObservedTailStepIndices?: number[];
+	// 在程序化消息投递在途期间读到的未闭合 ask_question 暂存，待投递结束/取消/超时后立即补判，防止游标推进后永久漏认。
+	deferredAntigravityPendingAskQuestion?: {
+		nativeSessionId: string;
+		step: AntigravityPendingAskQuestionStep;
+	} | null;
+	// Hook 采集到的本回合在途主工具调用数（PreToolUse 排除用户决策弹窗后 +1，PostToolUse/Failure -1）。
+	inFlightHookToolCallCount: number;
+	// Hook 采集到的本会话活跃副代理数（Claude SubagentStart +1 / SubagentStop -1）。
+	activeHookSubagentCount: number;
+	// 最近一次对主会话后代独立 pgid shell 工具命令进程表的探活结果（免误判为静默/假死）。
+	hasLiveShellToolProcess: boolean;
+	// 上次执行 shell 工具子进程探活的时间戳（用于按 60s 节流）。
+	lastShellToolProcessProbeAtMs: number | null;
 	antigravityStartupContext?: {
 		workspaceId?: string;
 		homeDirectory: string;

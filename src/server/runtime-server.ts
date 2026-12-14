@@ -1304,6 +1304,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			const persistedSummary = (
 				await loadPersistedWorkspaceSessionsById(request.workspaceId, { requireCompleteRead: true })
 			)[request.taskId];
+			const isColdReconstructedLostProcessInterrupted =
+				summary?.pid === null &&
+				summary.liveness === "interrupted" &&
+				Boolean(persistedSummary && resolveSessionFacets(persistedSummary).turnOwner === "agent");
 			return {
 				taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
 				isTaskExecutionAllowed: Boolean(
@@ -1314,7 +1318,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						(card.mainTaskConversationSessionId
 							? card.mainTaskConversationSessionId === request.taskId
 							: request.taskId === card.id) &&
-						summary?.liveness !== "interrupted" &&
+						(summary?.liveness !== "interrupted" || isColdReconstructedLostProcessInterrupted) &&
 						summary?.liveness !== "failed",
 				),
 				summary,

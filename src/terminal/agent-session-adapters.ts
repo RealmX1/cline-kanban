@@ -1520,6 +1520,9 @@ const claudeAdapter: AgentSessionAdapter = {
 						},
 					],
 					Stop: [{ hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }] }],
+					SubagentStart: [
+						{ hooks: [{ type: "command", command: buildHookCommand("activity", { source: "claude" }) }] },
+					],
 					SubagentStop: [
 						{ hooks: [{ type: "command", command: buildHookCommand("activity", { source: "claude" }) }] },
 					],

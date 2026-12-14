@@ -705,7 +705,11 @@ describe("TerminalSessionManager planned handover restart", () => {
 		["by_the_way", "interrupt"],
 	] as const)("接管 %s 后保留真实身份与启动快照，%s 按会话去向处理 Codex cleanup", async (role, disposition) => {
 		const taskId = `task-codex-${role}-${disposition}`;
-		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 9595, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
+			taskId,
+			pid: 9595,
+			prompt: "执行协作任务",
+		});
 		const parsedRecord = parseTerminalSessionAdoptionRecord(previousRuntime.readLatestPublishedAdoptionRecord());
 		if (parsedRecord.kind !== "usable_adoption_record") throw new Error("测试接管记录不可用");
 		const runtimeSessionIncarnationId = parsedRecord.adoptionRecord.summary.runtimeSessionIncarnationId;
@@ -1254,7 +1258,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 			binary: "claude",
 			args: [],
 			cwd: "/tmp/task-in-process",
-			prompt: "",
+			prompt: "继续执行任务",
 		});
 
 		const detachResult = await manager.detachHostedPtySessionsForRuntimeHandover({
@@ -1266,6 +1270,32 @@ describe("TerminalSessionManager planned handover restart", () => {
 			"task-in-process",
 		]);
 		expect(inProcessHandle.stop).toHaveBeenCalledWith({ interrupted: true });
+	});
+
+	it("关停已有待审用户回合的进程内 PTY 时不覆盖为 interrupted，而是干净降级为 exited", async () => {
+		const inProcessHandle = createFakeHostedTerminalPtyProcessHandle(9495);
+		const {
+			detachFromRuntimeForHandoverRestartWithoutSignallingProcess: _detachIsHostedOnly,
+			...inProcessPtyHandle
+		} = inProcessHandle;
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: { spawnHostedTerminalPtyProcess: async () => inProcessPtyHandle },
+		});
+		await manager.startTaskSession({
+			taskId: "task-in-process-review",
+			agentId: "claude",
+			binary: "claude",
+			args: [],
+			cwd: "/tmp/task-in-process-review",
+			prompt: "执行完毕等审",
+		});
+		manager.transitionToReview("task-in-process-review", "hook");
+
+		await manager.detachHostedPtySessionsForRuntimeHandover({
+			readHostedSessionOrphanReclamationEligibleAtEpochMs: () => null,
+		});
+
+		expect(inProcessHandle.stop).toHaveBeenCalledWith(undefined);
 	});
 });
 

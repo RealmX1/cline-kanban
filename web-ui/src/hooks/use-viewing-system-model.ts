@@ -3,7 +3,10 @@ import {
 	CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherRecentTaskStageFilter,
+	isCrossProjectTaskSwitcherEntryCountedAsLiveRunning,
+	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
 	isTaskCardWithinCrossProjectTaskSwitcherActivityScope,
+	resolveRunningTaskEntryQuietState,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	groupViewingSystemEntries,
@@ -18,6 +21,7 @@ import {
 	type ViewingSystemTimeOrderedSectionOrderingMode,
 } from "@runtime-viewing-system-task-section-grouping";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { deriveLiveAgentTaskCount } from "@/components/top-bar-project-switcher/project-switcher-session-activity-counts";
 import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
 import { useRecentTaskWorktreeChangesFilter } from "@/hooks/use-recent-task-worktree-changes-filter";
 import type { SameRepositoryMemberBoardReadStatus } from "@/hooks/use-same-repository-member-boards-read-from-runtime";
@@ -79,6 +83,43 @@ export interface ViewingSystemProjectDeviceFilterOption {
 	showsOwningDevices: boolean;
 }
 
+export interface ViewingSystemLiveRunningTaskSummary {
+	totalCount: number;
+	activeCount: number;
+	quietCount: number;
+	startingCount: number;
+}
+
+export function summarizeLiveRunningTasksInViewingSystemSections(
+	sections: readonly ViewingSystemSection[],
+	nowMs: number,
+	legacyOnlyFallbackLiveCount = 0,
+): ViewingSystemLiveRunningTaskSummary {
+	let totalCount = legacyOnlyFallbackLiveCount;
+	let quietCount = 0;
+	let startingCount = 0;
+	for (const section of sections) {
+		if (section.membership !== "main_exclusive" || section.id === "peer_moved_out" || section.id === "shelved") {
+			continue;
+		}
+		for (const { workspaceId, entry } of section.entries) {
+			if (!isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(entry, nowMs, workspaceId)) continue;
+			totalCount += 1;
+			if (isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry, workspaceId)) {
+				startingCount += 1;
+			} else if (resolveRunningTaskEntryQuietState(entry, nowMs).isQuiet) {
+				quietCount += 1;
+			}
+		}
+	}
+	return {
+		totalCount,
+		activeCount: totalCount - quietCount - startingCount,
+		quietCount,
+		startingCount,
+	};
+}
+
 export interface ViewingSystemModel {
 	selectedScope: SelectedBoardOrSingleProjectScope;
 	// 范围内的项目（已排除不可用的）：所有项目 = 全部已登记项目；单项目 = 当前项目所在的同源组。
@@ -105,6 +146,8 @@ export interface ViewingSystemModel {
 	memberBoardReadStatusByWorkspaceId: ReadonlyMap<string, SameRepositoryMemberBoardReadStatus>;
 	sections: readonly ViewingSystemSection[];
 	sectionsBeforeRecentWorktreeChangesFilter: readonly ViewingSystemSection[];
+	// 当前生效范围（已应用项目/设备排除与跨实例去重）内的运行中统计，与分组模式正交。
+	liveRunningTaskSummary: ViewingSystemLiveRunningTaskSummary;
 	nowMs: number;
 	unreadHandoffEntryKeys: ReadonlySet<string>;
 	isSectionExpanded: (sectionId: ViewingSystemSectionId) => boolean;
@@ -390,7 +433,7 @@ export function useViewingSystemModel({
 	entriesOverridingProjectSummaryByWorkspaceId?: ReadonlyMap<string, readonly RuntimeCrossProjectTaskSwitcherEntry[]>;
 	memberBoardReadStatusByWorkspaceId?: ReadonlyMap<string, SameRepositoryMemberBoardReadStatus>;
 }): ViewingSystemModel {
-	const { groupingMode, setGroupingMode } = useViewingSystemGroupingMode();
+	const { groupingMode, setGroupingMode } = useViewingSystemGroupingMode(selectedScope);
 	const { activityWindow, setActivityWindow } = useViewingSystemActivityWindow();
 	const { timeOrderedSectionOrderingMode, setTimeOrderedSectionOrderingMode } =
 		useViewingSystemTimeOrderedSectionOrderingMode();
@@ -728,6 +771,36 @@ export function useViewingSystemModel({
 		}
 	}, [captureDisplayOrderLock, displayOrderLock, displayOrderConfigurationKey, sections]);
 
+	const legacyOnlyFallbackLiveCount = useMemo(() => {
+		const scopeWorkspaceIdSet = new Set(scopeWorkspaceIds);
+		let count = 0;
+		for (const project of projects) {
+			if (!scopeWorkspaceIdSet.has(project.id) || effectiveExcludedWorkspaceIds.has(project.id)) continue;
+			// 已有完整看板覆盖条目时，分区已直接使用最新条目，不再叠算可能过时的目录 inProgressTaskDetails。
+			if (entriesOverridingProjectSummaryByWorkspaceId?.has(project.id)) continue;
+			if (project.crossProjectTaskSwitcherEntries.length === 0 && project.inProgressTaskDetails.length > 0) {
+				count += deriveLiveAgentTaskCount(project, nowMs);
+			}
+		}
+		return count;
+	}, [
+		effectiveExcludedWorkspaceIds,
+		entriesOverridingProjectSummaryByWorkspaceId,
+		nowMs,
+		projects,
+		scopeWorkspaceIds,
+	]);
+
+	const liveRunningTaskSummary = useMemo(
+		() =>
+			summarizeLiveRunningTasksInViewingSystemSections(
+				sectionsBeforeRecentWorktreeChangesFilter,
+				nowMs,
+				legacyOnlyFallbackLiveCount,
+			),
+		[legacyOnlyFallbackLiveCount, sectionsBeforeRecentWorktreeChangesFilter, nowMs],
+	);
+
 	return {
 		selectedScope,
 		scopeWorkspaceIds,
@@ -747,6 +820,7 @@ export function useViewingSystemModel({
 		memberBoardReadStatusByWorkspaceId,
 		sections,
 		sectionsBeforeRecentWorktreeChangesFilter,
+		liveRunningTaskSummary,
 		nowMs,
 		unreadHandoffEntryKeys,
 		isSectionExpanded,

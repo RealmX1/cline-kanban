@@ -1752,10 +1752,12 @@ export default function App(): ReactElement {
 			onClearNumericSlotGroupNumber: clearNumericSlotGroupNumber,
 			selectedBoardOrSingleProjectScope,
 			onSelectBoardScopeAllProjects: selectBoardScopeAllProjects,
+			viewingSystemLiveRunningTaskCount: viewingSystemModel.liveRunningTaskSummary.totalCount,
 		}),
 		[
 			selectBoardScopeAllProjects,
 			selectedBoardOrSingleProjectScope,
+			viewingSystemModel.liveRunningTaskSummary.totalCount,
 			assignProjectToNumericSlotGroupNumber,
 			clearNumericSlotGroupNumber,
 			currentProjectId,

@@ -36,6 +36,7 @@ import {
 	isPriorAgentConversationResumptionRequested,
 	type ReclaimedTaskSessionDeliveryWakeCause,
 } from "../core/prior-agent-conversation-resumption";
+import { resolveSessionFacets } from "../core/session-activity";
 import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 	type TaskPeerInstanceOwnershipTransferExecutionBlock,
@@ -964,6 +965,14 @@ export class AcpTaskSessionService {
 			await connection.cancel().catch(() => null);
 		} finally {
 			releaseCancellationNotification();
+			if (this.registry.getEntry(taskId) === entry && entry.summary.runtimeSessionIncarnationId === incarnationId) {
+				if (entry.inFlightToolCallIds.size > 0 || entry.summary.activeBackgroundWork !== null) {
+					entry.inFlightToolCallIds.clear();
+					if (entry.summary.activeBackgroundWork) {
+						this.emitSummary(updateAcpSummary(entry, { activeBackgroundWork: null }));
+					}
+				}
+			}
 		}
 		if (
 			this.registry.getEntry(taskId) !== entry ||
@@ -994,6 +1003,14 @@ export class AcpTaskSessionService {
 			await connection.cancel().catch(() => null);
 		} finally {
 			releaseCancellationNotification();
+			if (this.registry.getEntry(taskId) === entry && entry.summary.runtimeSessionIncarnationId === incarnationId) {
+				if (entry.inFlightToolCallIds.size > 0 || entry.summary.activeBackgroundWork !== null) {
+					entry.inFlightToolCallIds.clear();
+					if (entry.summary.activeBackgroundWork) {
+						this.emitSummary(updateAcpSummary(entry, { activeBackgroundWork: null }));
+					}
+				}
+			}
 		}
 		if (
 			this.registry.getEntry(taskId) !== entry ||
@@ -1063,14 +1080,35 @@ export class AcpTaskSessionService {
 				this.registry.getEntry(taskId) === entry &&
 				entry.summary.runtimeSessionIncarnationId === incarnationId
 			) {
-				this.emitSummary(
-					updateAcpSummary(entry, {
-						...deriveAcpFacetPatch("interrupted", null, { pid: null, agentId: entry.summary.agentId ?? "omp" }),
-						...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
-						pid: null,
-						reviewReason: null,
-					}),
-				);
+				const facetsBeforeReclaim = resolveSessionFacets(entry.summary);
+				if (facetsBeforeReclaim.turnOwner === "user") {
+					const preservedLiveness =
+						facetsBeforeReclaim.liveness === "interrupted" || facetsBeforeReclaim.liveness === "failed"
+							? facetsBeforeReclaim.liveness
+							: "exited";
+					this.emitSummary(
+						updateAcpSummary(entry, {
+							turnOwner: "user",
+							liveness: preservedLiveness,
+							userTurnKind: facetsBeforeReclaim.userTurnKind,
+							...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
+							pid: null,
+							reviewReason: entry.summary.reviewReason,
+						}),
+					);
+				} else {
+					this.emitSummary(
+						updateAcpSummary(entry, {
+							...deriveAcpFacetPatch("interrupted", "interrupted", {
+								pid: null,
+								agentId: entry.summary.agentId ?? "omp",
+							}),
+							...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
+							pid: null,
+							reviewReason: "interrupted",
+						}),
+					);
+				}
 			}
 			return exitConfirmation;
 		} finally {
@@ -1365,15 +1403,48 @@ export class AcpTaskSessionService {
 						? [{ ...firstBlock, text: `${startupGuidance}\n\n${firstBlock.text}` }, ...remainingBlocks]
 						: [{ type: "text", text: startupGuidance }, ...promptBlocks];
 			}
+			// 开启新一轮 prompt 前清理上一轮残留的已取消工具 ID，避免误带入新回合的 activeBackgroundWork。
+			if (entry.inFlightToolCallIds.size > 0) {
+				entry.inFlightToolCallIds.clear();
+			}
 			pending.protocolRequestStarted = true;
 			const response = await connection.prompt(blocksForProtocolRequest);
-			if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) return;
+			if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) {
+				// 仅在仍属当前同一连接与代次的显式取消请求收尾时清理工具 ID；旧连接的迟到响应绝不抹掉新连接在途工具。
+				if (
+					pending.cancellationRequested &&
+					this.registry.getEntry(taskId) === entry &&
+					entry.summary.runtimeSessionIncarnationId === pending.runtimeSessionIncarnationId &&
+					this.connectionRuntime.getConnection(taskId) === pending.connection &&
+					(entry.inFlightToolCallIds.size > 0 || entry.summary.activeBackgroundWork !== null)
+				) {
+					entry.inFlightToolCallIds.clear();
+					if (entry.summary.activeBackgroundWork) {
+						this.emitSummary(updateAcpSummary(entry, { activeBackgroundWork: null }));
+					}
+				}
+				return;
+			}
 			this.confirmPromptAcceptedFromProtocolEvidence(taskId);
 			if (!this.isPromptTurnStillCurrent(taskId, pending)) return;
 			const context = this.buildUpdateContextForStillLiveConnection(taskId, connection);
 			if (context) this.emitSummary(applyAcpPromptTurnCompletion(context, response.stopReason));
 		} catch (error) {
-			if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) return;
+			if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) {
+				if (
+					pending.cancellationRequested &&
+					this.registry.getEntry(taskId) === entry &&
+					entry.summary.runtimeSessionIncarnationId === pending.runtimeSessionIncarnationId &&
+					this.connectionRuntime.getConnection(taskId) === pending.connection &&
+					(entry.inFlightToolCallIds.size > 0 || entry.summary.activeBackgroundWork !== null)
+				) {
+					entry.inFlightToolCallIds.clear();
+					if (entry.summary.activeBackgroundWork) {
+						this.emitSummary(updateAcpSummary(entry, { activeBackgroundWork: null }));
+					}
+				}
+				return;
+			}
 			if (!pending.accepted)
 				this.emitSummary(
 					updateAcpSummary(entry, {

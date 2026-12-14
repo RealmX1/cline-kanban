@@ -75,6 +75,7 @@ export const VIEWING_SYSTEM_ACTION_MAIN_SECTION_IDS = [
 	"running",
 	"waiting_automatic_recovery",
 	"waiting_owned_background_work",
+	"interrupted",
 	"prompt_cache_warm",
 	"remaining",
 ] as const;
@@ -215,6 +216,7 @@ function groupEntriesByAction(input: GroupViewingSystemEntriesInput): ViewingSys
 			membership: "main_exclusive",
 			entries: sections.ownedBackgroundWorkWaitingEntries,
 		},
+		{ id: "interrupted", membership: "main_exclusive", entries: sections.interruptedEntries },
 		{ id: "prompt_cache_warm", membership: "main_exclusive", entries: sections.promptCacheWarmAwaitingUserEntries },
 		{ id: "remaining", membership: "main_exclusive", entries: sections.remainingSection.entries },
 		{ id: "shelved", membership: "main_exclusive", entries: sections.shelvedEntries },

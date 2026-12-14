@@ -520,6 +520,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					reference,
 				);
 		},
+		onAntigravityTranscriptTailStep: (observation, tailStep) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.reconcileAntigravityTranscriptTailStep?.(observation.conversationSessionId, {
+					runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+					nativeSessionId: observation.nativeSessionId,
+					tailStep,
+				});
+		},
 		onClaudeCodeUserInterruptionObserved: (observation, marker) => {
 			terminalManagersByWorkspaceId
 				.get(observation.workspaceId)
