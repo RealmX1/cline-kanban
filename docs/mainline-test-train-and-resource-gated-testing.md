@@ -106,4 +106,18 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 4. **单飞防抖基线测试列车触发器与 `launchd` 运维（`npm run train:trigger` / `npm run train:launchd`）**：
    - `src/mainline-test-train/run-mainline-test-train-with-auto-triage.ts` 抽离共享执行入口，供 CLI 与防抖触发器共用（完整保留 `onFailureInsideLock` 2/2 排抖、provenance 与 fail-closed Stop 核验）。
    - `src/mainline-test-train/mainline-test-train-debounced-trigger.ts` 复用 `acquireSqliteKernelLock`（`.lock.sqlite` OS 内核锁 + 只读 `.owner.json` 侧车）、入口 `<50ms` 含 `environmentKeySha256` 的 `already_green` 短路、90s 静默 / 300s 封顶防抖、`already_running` 有界退避跟进、`requestGeneration` + 释锁后双重复检防关闭窗口 TOCTOU、以及按 `<baseRefHash>-<platformKey>` 隔离的 `latest-alert` 持久化（含向下兼容的可选 `remediationDispatch` 派单回执）。列车失败写入 `open` 告警并在释锁后以独立 `alert-dispatch` 单飞锁执行一次选项 A 幂等自动处置并将回执原子写回 `latest-alert`（失败不影响列车状态落盘）；后续 `launchd` 巡检命中 `already_failed_recorded` 时，对已终态（`dispatched`/`reused_existing`/`escalated`/`skipped_disabled`）告警零锁 `<50ms` 短路，仅对上次 `failed`（如 Kanban 运行时临时离线）且满足 `attemptCount < maxRetryAttempts` 并超过 `retryCooldownMinutes` 冷却期的告警执行一次轻量补派（不重跑昂贵列车），由 `test/mainline-test-train-policy.json` 的 `alertRemediationDispatch` 统一控制；`npm run train:status` 同步输出只读 `latestAlert` 字段便于运维秒级观测。
-   - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、Node 22 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与 `StartInterval=600` 周期对账的 LaunchAgent plist。
+   - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、Node 22 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与默认 `StartInterval=300`（每 5 分钟轻量巡检捕获空闲窗，可经策略 `idleDispatchPolicy.launchdStartIntervalSeconds` 或 `--start-interval` 覆盖）的 LaunchAgent plist。
+
+## 5. Phase 2.2：系统空闲、活跃任务与距上次发车新增量三元准入调度
+
+为避免在多任务高负载期强行发车引发超时假红与资源抢占，同时在系统明显空闲时主动刷新绿灯水位并抑制纯文档或极微小改动无谓发车，防抖触发链路统一接入三元准入评估（`src/mainline-test-train/mainline-test-train-dispatch-gate.ts`）：
+
+1. **策略契约（`test/mainline-test-train-policy.json` -> `idleDispatchPolicy`）**：
+   - 可选嵌套配置块（缺省或损坏时 fail-closed 回落安全默认并保持闲时门控开启，100% 兼容旧策略文件）。
+   - 12 核默认基线：`maxRunningTasks = 2`、`maxNormalizedLoad1m = 0.35`、`maxNormalizedLoad5m = 0.40`、`minCpuIdlePercent = 65`（1.5s 原生 `os.cpus()` 双点采样）、`requireHostTestGateIdle = true`；微增量抑制：`skipDocsOnlyDelta = true`，未触及 `highBlastRadiusPathGlobs` / `contractFastGatePathGlobs` / `platformSpecificPathGlobs` 且同时满足 `firstParentCommitCount < 2 && codeChangedFileCount < 3 && codeChangedLines < 40` 时暂不发车；紧急代码积压保底：`urgentBacklogMinCommits = 8` 或距上次绿灯超 `maxStaleTrainAgeHours`（24h）且 `normalizedLoad1m <= 0.85` 且测试闸门空闲（纯文档改动不触发保底）。
+2. **零写盘只读探针与短路次序**：
+   - **先算新增量**：优先以当前平台绿灯水位 `watermark.lastGreenCommitSha` 为基准（确保多轮微改动累积终将达标发车），无水位回退 `latestRun.targetCommitSha` 并标记首次冷启动；rebase/reset 导致祖先断裂或同 SHA 环境漂移保守放行；微增量与纯文档改动直接返回 `deferred_minimal_delta`，跳过 1.5s CPU 采样，且不推进 `lastConsumedGeneration`、不写 `latest-alert`、不进 90s 等待。
+   - **再统计全项目真实活跃代理会话**：只读遍历 `~/.cline/kanban/workspaces/index.json`（缺失=0，损坏 fail-closed 返回 `deferred_running_tasks_unavailable`），经 `readRegisteredWorkspaceBoardAndSessionsReadOnly`（零锁零写盘且识别未投影快照日志）与 `resolveSessionFacets` 统计 `turnOwner === "agent" && liveness === "live"`，排除 `trash` 结案卡、详情/首页用户终端与已退出/僵尸/复用 PID 残留，计入活跃主/侧/主页代理会话。
+   - **最后核验宿主空闲度与四池测试闸门**：`inspectHostTestResourceGateActivity` 零 `.gate-mutex` 扫描四池活槽与活排队并剔除僵尸记录；放行模式区分 `idle_opportunistic`、`backlog_override` 与人工逃生口 `manual_bypass`（`npm run train:trigger -- --ignore-idle-gate`）。防抖等待结束后进入执行前会再次复核准入，防等待期间宿主转忙。
+3. **可观测性**：
+   - `npm run train:status` 增补只读 `dispatchReadiness` 字段，`npm run train:trigger -- --dry-run` 完整输出活跃任务数、宿主 load/CPU 空闲率、测试闸门状态、距上次发车增量与实时准入判定。
