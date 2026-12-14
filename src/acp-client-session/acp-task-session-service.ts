@@ -7,6 +7,7 @@ import type {
 	StructuredAgentConversationConnectionRuntime,
 } from "../agent-conversation/structured-agent-conversation-connection-runtime";
 import { submittedPromptSha256 } from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
+import { resolveCurrentAgentProcessUserTurnIdleRetentionStarted } from "../core/agent-conversation-activity-observation";
 import {
 	describeRefusedAmbiguousExecutionWorkingDirectoryResumeAddressing,
 	resolveAgentConversationSessionResumeAddressing,
@@ -37,6 +38,11 @@ import {
 	type ReclaimedTaskSessionDeliveryWakeCause,
 } from "../core/prior-agent-conversation-resumption";
 import {
+	deriveAgentResponseGenerationStopSignalConfidence,
+	isParkedAwaitingDispatchedBackgroundWork,
+	isReclamationDeadlineStillCurrentForSession,
+} from "../core/session-activity";
+import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 	type TaskPeerInstanceOwnershipTransferExecutionBlock,
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
@@ -59,6 +65,8 @@ import {
 	resolveTaskSessionAppendSystemPrompt,
 } from "../prompts/append-system-prompt";
 import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
+import { isAgentSessionRetentionDeadlineBearing } from "../server/agent-session-response-generation-stop-observer";
+import type { PersistedAgentSessionReclamationDeadlineRecord } from "../state/agent-session-reclamation-deadline-store";
 import {
 	beginManagedTaskPromptDelivery,
 	settleManagedTaskPromptDeliveryWithoutBlocking,
@@ -148,7 +156,7 @@ export interface StartAcpTaskSessionRequest {
 export interface AcpUserDecisionBroker {
 	requestToolPermission(taskId: string, request: AcpRequestPermissionRequest): Promise<AcpRequestPermissionResponse>;
 	requestElicitation(taskId: string, request: AcpCreateElicitationRequest): Promise<AcpCreateElicitationResponse>;
-	cancelPendingDecisions(taskId: string): void;
+	cancelPendingDecisions(taskId: string): number;
 }
 
 const DENY_ALL_USER_DECISION_BROKER: AcpUserDecisionBroker = {
@@ -159,11 +167,12 @@ const DENY_ALL_USER_DECISION_BROKER: AcpUserDecisionBroker = {
 		return { action: "cancel" };
 	},
 	cancelPendingDecisions() {
-		// no-op
+		return 0;
 	},
 };
 
 const ACP_PROMPT_ACCEPTANCE_CONFIRMATION_TIMEOUT_MS = 15_000;
+const ACP_USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS = 60_000;
 interface AcpPromptTurnAwaitingProtocolEvidence {
 	connection: AcpTaskConnection;
 	entry: AcpTaskSessionEntry;
@@ -216,6 +225,7 @@ export class AcpTaskSessionService {
 		if (fence) throw new TaskExecutionBlockedByPeerInstanceOwnershipTransferError(fence);
 	}
 	private readonly registry = new AcpTaskSessionRegistry();
+	private readonly lastUserPresenceAtByTaskId = new Map<string, number>();
 	private readonly connectionRuntime: StructuredAgentConversationConnectionRuntime;
 	// 决策以聊天消息承载：presentDecision 落一条带 meta.userDecision 的消息，
 	// settleDecision 回写同一条，使前端把按钮换成「已选 X」。
@@ -709,6 +719,7 @@ export class AcpTaskSessionService {
 					resolvedSystemPromptContext.commitRelations?.();
 			}
 
+			this.lastUserPresenceAtByTaskId.delete(request.taskId);
 			this.emitSummary(
 				updateAcpSummary(entry, {
 					...deriveAcpFacetPatch("awaiting_review", "hook", { pid: connection.pid, agentId: request.agentId }),
@@ -1036,15 +1047,117 @@ export class AcpTaskSessionService {
 	//   ③ 返回退出确认，供回收审计结果如实填写。
 	// 「发出 cancel 后必须把 pending 的 requestPermission 用 cancelled 回掉」是 ACP 规范的硬要求，
 	// 漏掉会让 agent 侧永远挂着等回复——故 cancelPendingDecisions 放在最前面。
+	noteUserActivityForIdleRetention(taskId: string, observedAtMs = now()): void {
+		const entry = this.registry.getEntry(taskId);
+		if (!entry || !this.connectionRuntime.getConnection(taskId)) return;
+		const nextPresenceAt = Math.max(this.lastUserPresenceAtByTaskId.get(taskId) ?? 0, observedAtMs);
+		this.lastUserPresenceAtByTaskId.set(taskId, nextPresenceAt);
+		this.reanchorCurrentProcessIdleRetentionForUserActivity(entry, nextPresenceAt);
+	}
+
+	private reanchorCurrentProcessIdleRetentionForUserActivity(
+		entry: AcpTaskSessionEntry,
+		observedAtMs: number,
+		options?: { force?: boolean },
+	): boolean {
+		if (
+			!this.connectionRuntime.getConnection(entry.summary.taskId) ||
+			!isAgentSessionRetentionDeadlineBearing(entry.summary) ||
+			isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+		) {
+			return false;
+		}
+		const currentStarted = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(entry.summary) ?? null;
+		if (currentStarted !== null && observedAtMs <= currentStarted.stoppedAt) {
+			return false;
+		}
+		if (
+			!options?.force &&
+			currentStarted !== null &&
+			observedAtMs - currentStarted.stoppedAt < ACP_USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS
+		) {
+			return false;
+		}
+		this.emitSummary(
+			updateAcpSummary(entry, {
+				currentAgentProcessUserTurnIdleRetentionStarted: {
+					...(currentStarted ?? {}),
+					stoppedAt: observedAtMs,
+					...(currentStarted
+						? { initialStoppedAt: currentStarted.initialStoppedAt ?? currentStarted.stoppedAt }
+						: {}),
+					signalConfidence:
+						currentStarted?.signalConfidence ?? deriveAgentResponseGenerationStopSignalConfidence(entry.summary),
+					turnSequence: entry.summary.agentResponseGenerationTurnSequence ?? 0,
+				},
+			}),
+		);
+		return true;
+	}
+
+	inspectUserActivityBeforeReviewSessionReclamation(taskId: string): "allow_reclamation" | "defer_reclamation" {
+		const entry = this.registry.getEntry(taskId);
+		if (!entry || !this.connectionRuntime.getConnection(taskId)) return "allow_reclamation";
+		if (isParkedAwaitingDispatchedBackgroundWork(entry.summary)) return "allow_reclamation";
+		const lastPresenceAt = this.lastUserPresenceAtByTaskId.get(taskId) ?? null;
+		const currentStarted = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(entry.summary) ?? null;
+		if (lastPresenceAt !== null && (currentStarted === null || lastPresenceAt > currentStarted.stoppedAt)) {
+			if (this.reanchorCurrentProcessIdleRetentionForUserActivity(entry, lastPresenceAt, { force: true })) {
+				return "defer_reclamation";
+			}
+		}
+		return "allow_reclamation";
+	}
+
+	isSessionStillEligibleForScheduledReclamationSynchronously(
+		record: Pick<
+			PersistedAgentSessionReclamationDeadlineRecord,
+			| "taskId"
+			| "runtimeSessionIncarnationId"
+			| "agentResponseGenerationTurnSequence"
+			| "retentionAnchorKind"
+			| "retentionAnchorAt"
+		>,
+	): boolean {
+		const entry = this.registry.getEntry(record.taskId);
+		if (!entry) return true;
+		if (!isReclamationDeadlineStillCurrentForSession(record, entry.summary)) return false;
+		if (!isAgentSessionRetentionDeadlineBearing(entry.summary)) return false;
+		if (record.retentionAnchorKind === "agent_response_generation_stopped") {
+			const lastPresenceAt = this.lastUserPresenceAtByTaskId.get(record.taskId) ?? null;
+			if (lastPresenceAt !== null && lastPresenceAt > record.retentionAnchorAt) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	async stopTaskSessionForReclamation(
 		taskId: string,
-		options: { gracefulTimeoutMs?: number; forcefulTimeoutMs?: number } = {},
-	): Promise<{ rootPid: number | null; rootProcessExitConfirmed: boolean; usedForcefulEscalation: boolean }> {
+		options: {
+			gracefulTimeoutMs?: number;
+			forcefulTimeoutMs?: number;
+			recheckEligibilityBeforeProcessTermination?: () => boolean;
+		} = {},
+	): Promise<{
+		rootPid: number | null;
+		rootProcessExitConfirmed: boolean;
+		usedForcefulEscalation: boolean;
+		abortedBeforeTermination?: boolean;
+	}> {
 		this.finishTrackingPromptTurn(taskId);
 		const entry = this.registry.getEntry(taskId);
 		const incarnationId = entry?.summary.runtimeSessionIncarnationId;
 		const connection = this.connectionRuntime.getConnection(taskId);
-		this.userDecisionBroker.cancelPendingDecisions(taskId);
+		if (options.recheckEligibilityBeforeProcessTermination?.() === false) {
+			return {
+				rootPid: connection?.pid ?? null,
+				rootProcessExitConfirmed: false,
+				usedForcefulEscalation: false,
+				abortedBeforeTermination: true,
+			};
+		}
+		const cancelledDecisionCount = this.userDecisionBroker.cancelPendingDecisions(taskId);
 		const releaseCancellationNotification = connection
 			? this.trackPromptCancellationNotificationInFlight(connection)
 			: () => {};
@@ -1057,12 +1170,23 @@ export class AcpTaskSessionService {
 			) {
 				return { rootPid: connection?.pid ?? null, rootProcessExitConfirmed: false, usedForcefulEscalation: false };
 			}
+			// cancel 通知跨越 await 期间用户可能已打开会话或延展待命起点：
+			// 仅在尚未取消任何待答审批时才中止终止，避免留下「进程活着但原审批已被结算为 cancelled」的残缺会话。
+			if (cancelledDecisionCount === 0 && options.recheckEligibilityBeforeProcessTermination?.() === false) {
+				return {
+					rootPid: connection?.pid ?? null,
+					rootProcessExitConfirmed: false,
+					usedForcefulEscalation: false,
+					abortedBeforeTermination: true,
+				};
+			}
 			const exitConfirmation = await this.connectionRuntime.stopTaskConnectionAndConfirmExit(taskId, options);
 			if (
 				entry &&
 				this.registry.getEntry(taskId) === entry &&
 				entry.summary.runtimeSessionIncarnationId === incarnationId
 			) {
+				this.lastUserPresenceAtByTaskId.delete(taskId);
 				this.emitSummary(
 					updateAcpSummary(entry, {
 						...deriveAcpFacetPatch("interrupted", null, { pid: null, agentId: entry.summary.agentId ?? "omp" }),
@@ -1105,6 +1229,7 @@ export class AcpTaskSessionService {
 		// 会话被清空 ⇒ 旧启动参数连同旧对话一起作废，绝不能被后续的「恢复投递」拿去复活。
 		this.activePreLaunchTokenByTaskId.delete(taskId);
 		this.latestStartRequestByTaskId.delete(taskId);
+		this.lastUserPresenceAtByTaskId.delete(taskId);
 		this.registry.deleteEntry(taskId);
 		// 重建一条空 entry：`/clear` 只是清空对话，这**仍然是一条 ACP 会话**，下一条消息还得走 ACP。
 		// 不重建的话 getSummary 变 null，聊天端点会回落到 Cline，给一个 omp 任务起 Cline 会话。
@@ -1128,6 +1253,7 @@ export class AcpTaskSessionService {
 		this.connectionRuntime.disposeTaskConnection(taskId);
 		this.activePreLaunchTokenByTaskId.delete(taskId);
 		this.latestStartRequestByTaskId.delete(taskId);
+		this.lastUserPresenceAtByTaskId.delete(taskId);
 		this.registry.deleteEntry(taskId);
 	}
 

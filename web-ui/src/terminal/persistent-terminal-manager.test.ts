@@ -2775,3 +2775,143 @@ describe("persistent-terminal-manager", () => {
 		}
 	});
 });
+
+describe("PersistentTerminal 可见观看者活动信号与空闲回收退出文案", () => {
+	const workspaceId = "workspace-viewer-activity";
+	const appearance = {
+		theme: { background: "#000000", foreground: "#ffffff" },
+		cursorColor: "#ffffff",
+		terminalBackgroundColor: "#000000",
+		fontFamily: "monospace",
+		fontSize: 13,
+	};
+
+	function readSentViewerActivityMessages(socket: { sentMessages: string[] }): unknown[] {
+		return socket.sentMessages
+			.map((raw) => {
+				try {
+					return JSON.parse(raw) as { type?: string };
+				} catch {
+					return null;
+				}
+			})
+			.filter((msg) => msg?.type === "declare_viewer_activity");
+	}
+
+	function emitControlMessage(socket: (typeof webSocketInstances)[number], payload: Record<string, unknown>): void {
+		const event = new MessageEvent("message", { data: JSON.stringify(payload) });
+		socket.onmessage?.(event);
+		for (const listener of socket.messageListeners) listener(event);
+	}
+
+	function findControlSocketForTask(taskId: string) {
+		const matches = webSocketInstances.filter(
+			(socket) => socket.url.includes("/api/terminal/control") && socket.url.includes(`taskId=${taskId}`),
+		);
+		const newest = matches[matches.length - 1];
+		if (!newest) throw new Error(`Missing control socket for ${taskId}`);
+		return newest;
+	}
+
+	it("仅在可见挂载、标签页切回可见与焦点进入时发送 declare_viewer_activity，泊车/预热与旧版服务端均不发送", () => {
+		const originalVisibilityState = Object.getOwnPropertyDescriptor(document, "visibilityState");
+		let currentVisibilityState: DocumentVisibilityState = "visible";
+		Object.defineProperty(document, "visibilityState", {
+			configurable: true,
+			get: () => currentVisibilityState,
+		});
+		const container = document.createElement("div");
+		document.body.appendChild(container);
+		try {
+			// 1. 预热（未挂载）：即使服务端声明支持 viewerActivityProtocolVersion=1 也不发送。
+			const prewarmed = ensurePersistentTerminal({ ...appearance, taskId: "task-prewarmed", workspaceId });
+			const prewarmControl = findControlSocketForTask("task-prewarmed");
+			prewarmControl.readyState = WebSocket.OPEN;
+			prewarmControl.onopen?.(new Event("open"));
+			emitControlMessage(prewarmControl, {
+				type: "restore",
+				outputDemandProtocolVersion: 1,
+				viewerActivityProtocolVersion: 1,
+				snapshot: "",
+			});
+			expect(readSentViewerActivityMessages(prewarmControl)).toHaveLength(0);
+
+			// 2. 从泊车/预热变为可见挂载：立即发送一次 declare_viewer_activity。
+			prewarmed.mount(container, appearance, { isVisible: true });
+			expect(readSentViewerActivityMessages(prewarmControl)).toEqual([
+				{ type: "declare_viewer_activity", activity: "visible" },
+			]);
+
+			// 3. 同一可见容器重复 mount（如主题更新）：不重复刷屏。
+			prewarmed.mount(container, appearance, { isVisible: true });
+			expect(readSentViewerActivityMessages(prewarmControl)).toHaveLength(1);
+
+			// 4. 标签页隐藏再切回可见：再发送一次；若已 unmount 泊车则不发送。
+			currentVisibilityState = "hidden";
+			document.dispatchEvent(new Event("visibilitychange"));
+			currentVisibilityState = "visible";
+			document.dispatchEvent(new Event("visibilitychange"));
+			expect(readSentViewerActivityMessages(prewarmControl)).toHaveLength(2);
+
+			prewarmed.unmount(container);
+			currentVisibilityState = "hidden";
+			document.dispatchEvent(new Event("visibilitychange"));
+			currentVisibilityState = "visible";
+			document.dispatchEvent(new Event("visibilitychange"));
+			expect(readSentViewerActivityMessages(prewarmControl)).toHaveLength(2);
+
+			// 5. 旧版服务端未声明 viewerActivityProtocolVersion：即便可见挂载也不发送，保持向后兼容。
+			const legacy = ensurePersistentTerminal({ ...appearance, taskId: "task-legacy", workspaceId });
+			legacy.mount(container, appearance, { isVisible: true });
+			const legacyControl = findControlSocketForTask("task-legacy");
+			legacyControl.readyState = WebSocket.OPEN;
+			legacyControl.onopen?.(new Event("open"));
+			emitControlMessage(legacyControl, {
+				type: "restore",
+				outputDemandProtocolVersion: 1,
+				snapshot: "",
+			});
+			expect(readSentViewerActivityMessages(legacyControl)).toHaveLength(0);
+		} finally {
+			container.remove();
+			disposeAllPersistentTerminalsForWorkspace(workspaceId);
+			if (originalVisibilityState) {
+				Object.defineProperty(document, "visibilityState", originalVisibilityState);
+			} else {
+				delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+			}
+		}
+	});
+
+	it("收到 reason=inactivity_reclamation 的 exit 消息时渲染明确的空闲回收提示而非裸 code 0", async () => {
+		const written: string[] = [];
+		terminalWriteSideEffect.current = (data) => {
+			written.push(typeof data === "string" ? data : new TextDecoder().decode(data));
+		};
+		try {
+			ensurePersistentTerminal({ ...appearance, taskId: "task-reclaimed-exit", workspaceId });
+			const control = findControlSocketForTask("task-reclaimed-exit");
+			control.readyState = WebSocket.OPEN;
+			control.onopen?.(new Event("open"));
+			emitControlMessage(control, {
+				type: "exit",
+				code: 0,
+				reason: "inactivity_reclamation",
+			});
+			await vi.waitFor(() => {
+				expect(written.join("")).toContain("[kanban] session reclaimed after sitting idle (code 0)");
+			});
+
+			emitControlMessage(control, {
+				type: "exit",
+				code: 0,
+			});
+			await vi.waitFor(() => {
+				expect(written.join("")).toContain("[kanban] session exited with code 0");
+			});
+		} finally {
+			terminalWriteSideEffect.current = null;
+			disposeAllPersistentTerminalsForWorkspace(workspaceId);
+		}
+	});
+});

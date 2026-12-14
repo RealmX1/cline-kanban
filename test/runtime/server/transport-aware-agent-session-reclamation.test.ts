@@ -125,7 +125,7 @@ describe("pty_terminal", () => {
 			alivePids: new Set(),
 		})(makeRequest());
 
-		expect(forceStop).toHaveBeenCalledWith("task-a", 2_000);
+		expect(forceStop).toHaveBeenCalledWith("task-a", 2_000, false, { exitReason: "inactivity_reclamation" });
 		expect(outcome.sessionTransport).toBe("pty_terminal");
 		expect(outcome.rootProcessExitConfirmed).toBe(true);
 		expect(outcome.descendantProcessesExitConfirmed).toBe(true);
@@ -177,7 +177,11 @@ describe("acp_stdio_subprocess", () => {
 			alivePids: new Set(),
 		})(makeRequest({ agentId: "omp", sessionTransport: "acp_stdio_subprocess" }));
 
-		expect(stopForReclamation).toHaveBeenCalledWith("task-a", { gracefulTimeoutMs: 2_000, forcefulTimeoutMs: 500 });
+		expect(stopForReclamation).toHaveBeenCalledWith("task-a", {
+			gracefulTimeoutMs: 2_000,
+			forcefulTimeoutMs: 500,
+			recheckEligibilityBeforeProcessTermination: expect.any(Function),
+		});
 		expect(outcome.sessionTransport).toBe("acp_stdio_subprocess");
 		expect(outcome.usedForcefulEscalation).toBe(true);
 		expect(outcome.releasedResources).toEqual(["acp_connection", "acp_agent_subprocess"]);

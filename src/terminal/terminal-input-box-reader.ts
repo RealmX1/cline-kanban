@@ -371,3 +371,45 @@ export function readTerminalInputBox(
 		softWrapJoinCount,
 	};
 }
+
+// 检查已定位输入框内部是否包含至少一个非 dim 的可见字符，用于把 Claude 的 dim 占位提示与
+// 方向键历史召回 / 外部编辑器 / tmux 直敲 / 热重启遗留的真实草稿区分开。
+export function hasNonDimmedTerminalInputBoxContent(
+	snapshot: TerminalScreenSnapshot,
+	reading: TerminalInputBoxReading,
+	grammar: TerminalInputBoxGrammar,
+): boolean {
+	if (reading.text.trim().length === 0) return false;
+	const continuationIndent = " ".repeat(grammar.continuationIndentWidth);
+	for (
+		let index = reading.location.topBoundaryLineIndex + 1;
+		index < reading.location.bottomBoundaryLineIndex;
+		index += 1
+	) {
+		const line = snapshot.lines[index];
+		if (!line) continue;
+		let startCharIndex = 0;
+		let startColumn = 0;
+		if (index === reading.location.topBoundaryLineIndex + 1) {
+			const promptMatch = line.text.match(grammar.promptPrefixPattern);
+			if (promptMatch) {
+				startCharIndex = promptMatch[0].length;
+				startColumn = measureTerminalDisplayColumnWidth(promptMatch[0]);
+			}
+		} else if (line.text.startsWith(continuationIndent)) {
+			startCharIndex = grammar.continuationIndentWidth;
+			startColumn = grammar.continuationIndentWidth;
+		}
+		let column = startColumn;
+		for (const character of line.text.slice(startCharIndex)) {
+			if (
+				character.trim().length > 0 &&
+				!line.dimmedTextColumnRanges?.some(([rangeStart, rangeEnd]) => column >= rangeStart && column < rangeEnd)
+			) {
+				return true;
+			}
+			column += measureTerminalDisplayColumnWidth(character);
+		}
+	}
+	return false;
+}

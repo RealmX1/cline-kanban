@@ -46,6 +46,8 @@ export const ACTIVE_PROCESS_STATE_FIELD_DISPOSITION_ACROSS_RUNTIME_RESTART = {
 	pendingOutputAnalysisText: "reset_on_adoption",
 	outputAnalysisFlushTimer: "reset_on_adoption",
 	lastUserInputAt: "carried_in_adoption_record",
+	lastUserPresenceAt: "carried_in_adoption_record",
+	lastUncommittedInputTurnSequence: "carried_in_adoption_record",
 	// 接管时用追赶后的屏幕内容预热：否则 resize 触发的整屏重绘会被当成「新的实质输出」，
 	// 违反 lastSubstantiveOutputAt「默认不推进」。
 	agentOutputSubstanceMemory: "rederived_on_adoption",
@@ -131,6 +133,8 @@ export function captureActiveProcessStateFieldsCarriedInAdoptionRecord(
 			: {}),
 		startupReadinessDeadlineAt: active.startupReadinessDeadlineAt,
 		lastUserInputAt: active.lastUserInputAt,
+		lastUserPresenceAt: active.lastUserPresenceAt,
+		lastUncommittedInputTurnSequence: active.lastUncommittedInputTurnSequence,
 		suppressSubstantiveOutputUntilContinues: active.suppressSubstantiveOutputUntilContinues,
 		interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds:
 			active.interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds,

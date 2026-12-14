@@ -424,9 +424,14 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		 */
 		additionalSubmissionEscapeSequences?: readonly string[];
 	},
-): { submissionCarriageReturnObserved: boolean; externalEditorShortcutObserved?: boolean } {
+): {
+	submissionCarriageReturnObserved: boolean;
+	externalEditorShortcutObserved?: boolean;
+	contentInputObserved: boolean;
+} {
 	let submissionCarriageReturnObserved = false;
 	let externalEditorShortcutObserved = false;
+	let contentInputObserved = false;
 	// 上一 chunk 结转过来的那截未解析尾巴总是以 ESC 开头（它就是「疑似被切断的转义序列 / 粘贴标记」），
 	// 且总是坐在拼接后文本的最前面。记下它的长度，就能认出「哪个 ESC 跨过了 chunk 边界」。
 	const carriedOverUnparsedTextLength = state.pendingUnparsedText.length;
@@ -453,11 +458,15 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 				// 结束标记可能正被 chunk 边界切开，尾部那截真前缀必须留到下一 chunk 再判，
 				// 否则它会被当成粘贴正文吃进载荷。
 				const carryStartIndex = locateTrailingPartialMarkerStartIndex(text, index, BRACKETED_PASTE_END_MARKER);
-				appendToOpenBracketedPastePayload(state, text.slice(index, carryStartIndex));
+				const pasteSegment = text.slice(index, carryStartIndex);
+				if (pasteSegment.length > 0) contentInputObserved = true;
+				appendToOpenBracketedPastePayload(state, pasteSegment);
 				index = carryStartIndex;
 				break;
 			}
-			appendToOpenBracketedPastePayload(state, text.slice(index, endMarkerIndex));
+			const pasteSegment = text.slice(index, endMarkerIndex);
+			if (pasteSegment.length > 0) contentInputObserved = true;
+			appendToOpenBracketedPastePayload(state, pasteSegment);
 			closeOpenBracketedPaste(state);
 			index = endMarkerIndex + BRACKETED_PASTE_END_MARKER.length;
 			continue;
@@ -506,6 +515,7 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		}
 		if (character === LINE_FEED_INSERTS_NEWLINE_WITHOUT_SUBMITTING) {
 			state.hasUncommittedInputFromInputSideByteTracking = true;
+			contentInputObserved = true;
 			index += 1;
 			continue;
 		}
@@ -515,6 +525,7 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 		// 它们可能把框删空，但「删到空了没有」无法从字节流单独判定，只能保守留在「有内容」。
 		if (codeUnit >= 0x20 && codeUnit !== 0x7f) {
 			state.hasUncommittedInputFromInputSideByteTracking = true;
+			contentInputObserved = true;
 			// 「非空白」这条判据必须与**读屏侧的归一化**同口径：reader 用 `\s+$` 剥行尾空白，
 			// 所以这里也用 `\s` 判空白。口径不同就会在两侧之间留下一条缝——对账正是在这条缝上出事的。
 			if (!/^\s$/u.test(character)) {
@@ -527,6 +538,7 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 	return {
 		submissionCarriageReturnObserved,
 		...(externalEditorShortcutObserved ? { externalEditorShortcutObserved } : {}),
+		contentInputObserved,
 	};
 }
 
@@ -546,6 +558,9 @@ export interface TerminalInputBoxOccupancy {
 	// 有预算，耗尽即转 `delivery_failed{human_terminal_contention_timeout}`，调用方可择机重投。
 	// 两路结论分开暴露，就是为了让争用策略能按场景决定要不要采信这一路，而不是被并死。
 	screenReadingSaysNonEmpty: boolean | null;
+	// 仅在读屏同时采集了 dim 区间时填充：true 表示输入框内存在非 dim 的可见字符，
+	// 可将 Claude 的 dim 占位提示与真实未发草稿区分开。
+	screenReadingHasNonDimmedContent?: boolean | null;
 	// 本次组合里还原不了正文的粘贴条数（见 unrecoverablePasteCount）。
 	unrecoverablePasteCount: number;
 }
@@ -611,6 +626,9 @@ export function reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReadi
 		screenReadingSaysInputBoxIsEmpty: boolean;
 		// 距上次向**这个终端**手敲是否已超过「人还在不在」的判据窗。
 		humanIsAbsentFromThisTerminal: boolean;
+		// Codex / Antigravity 判空校验精确光标列（cursorColumn === 2），可区分纯空格与真正空框；
+		// 仅此类读屏允许对纯空白组合执行 3 拍自愈，Claude 等去尾空白读屏保持保守。
+		screenReadingDistinguishesWhitespaceFromEmpty?: boolean;
 	},
 ): boolean {
 	if (!state.hasUncommittedInputFromInputSideByteTracking) {
@@ -618,7 +636,10 @@ export function reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReadi
 		state.consecutiveConfirmedEmptyScreenReadingsWhileInputSideLatchSaysNonEmpty = 0;
 		return false;
 	}
-	if (!state.compositionHasEverContainedNonWhitespaceCharacterFromInputSideByteTracking) {
+	if (
+		!state.compositionHasEverContainedNonWhitespaceCharacterFromInputSideByteTracking &&
+		!screenReadingAndHumanPresenceObservation.screenReadingDistinguishesWhitespaceFromEmpty
+	) {
 		// 纯空白组合：闩是对的，读屏读回空只是它剥掉了空白。永不复位，也不攒连拍数。
 		state.consecutiveConfirmedEmptyScreenReadingsWhileInputSideLatchSaysNonEmpty = 0;
 		return false;
