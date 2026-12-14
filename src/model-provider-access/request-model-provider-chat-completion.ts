@@ -10,6 +10,7 @@
 
 import { z } from "zod";
 import type { RuntimeTaskImage } from "../core/api-contract";
+import type { ModelProviderTransportErrorCode } from "../core/task-assistance-model-provider-routing-contract";
 import { resolveKanbanChatCredential } from "./kanban-model-provider-settings";
 import {
 	type ModelProviderCredential,
@@ -93,6 +94,7 @@ export interface ModelProviderRequestOptions {
 		elapsedMs: number;
 		resolvedModelId?: string;
 		httpStatusCode?: number;
+		transportErrorCode?: ModelProviderTransportErrorCode;
 		promptTokenCount?: number;
 		completionTokenCount?: number;
 		cacheReadTokenCount?: number;
@@ -132,6 +134,7 @@ interface ChatCompletionAttemptOutcome {
 	cacheWriteTokenCount?: number;
 	result: ModelProviderTextResult;
 	httpStatusCode?: number;
+	transportErrorCode?: ModelProviderTransportErrorCode;
 	promptTokenCount?: number;
 	completionTokenCount?: number;
 	totalTokenCount?: number;
@@ -146,12 +149,120 @@ function unavailable(
 		: { status: "unavailable", unavailableReason };
 }
 
-function toFailureDetail(error: unknown): string {
+interface ClassifiedModelProviderFailure {
+	detail: string;
+	transportErrorCode?: ModelProviderTransportErrorCode;
+}
+
+const SOCKET_CLOSED_ERROR_CODES: ReadonlySet<string> = new Set([
+	"UND_ERR_SOCKET",
+	"ECONNRESET",
+	"EPIPE",
+	"ECONNABORTED",
+	"ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
+]);
+
+const DNS_ERROR_CODES: ReadonlySet<string> = new Set(["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME"]);
+
+const NETWORK_UNREACHABLE_ERROR_CODES: ReadonlySet<string> = new Set(["ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH"]);
+
+const TLS_ERROR_CODES: ReadonlySet<string> = new Set([
+	"DEPTH_ZERO_SELF_SIGNED_CERT",
+	"UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+	"SELF_SIGNED_CERT_IN_CHAIN",
+	"UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+	"HOSTNAME_MISMATCH",
+]);
+
+function classifyTransportErrorCode(code: string): ClassifiedModelProviderFailure | null {
+	if (code === "UND_ERR_CONNECT_TIMEOUT") {
+		return { detail: "连接模型服务超时（TCP/TLS 握手超时）。", transportErrorCode: "connect_timeout" };
+	}
+	if (code === "UND_ERR_HEADERS_TIMEOUT") {
+		return { detail: "等待模型服务响应头超时。", transportErrorCode: "headers_timeout" };
+	}
+	if (code === "UND_ERR_BODY_TIMEOUT") {
+		return { detail: "读取模型服务响应正文超时。", transportErrorCode: "body_timeout" };
+	}
+	if (SOCKET_CLOSED_ERROR_CODES.has(code)) {
+		return { detail: "与模型服务的网络连接中途断开。", transportErrorCode: "socket_closed" };
+	}
+	if (DNS_ERROR_CODES.has(code)) {
+		return { detail: "无法解析模型服务域名（DNS 查询失败）。", transportErrorCode: "dns_resolution_failed" };
+	}
+	if (code === "ECONNREFUSED") {
+		return { detail: "模型服务拒绝连接。", transportErrorCode: "connection_refused" };
+	}
+	if (NETWORK_UNREACHABLE_ERROR_CODES.has(code)) {
+		return { detail: "无法连接到模型服务（网络超时或不可达）。", transportErrorCode: "network_unreachable" };
+	}
+	if (
+		code.startsWith("ERR_TLS_") ||
+		code.startsWith("ERR_SSL_") ||
+		code.startsWith("CERT_") ||
+		TLS_ERROR_CODES.has(code)
+	) {
+		return { detail: "与模型服务的 TLS 握手或证书校验失败。", transportErrorCode: "tls_handshake_failed" };
+	}
+	return null;
+}
+
+function collectErrorChainNodes(root: unknown): unknown[] {
+	const visited = new Set<unknown>();
+	const nodes: unknown[] = [];
+	const queue: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }];
+	while (queue.length > 0 && nodes.length < 10) {
+		const current = queue.shift();
+		if (!current || current.value === null || typeof current.value !== "object" || visited.has(current.value)) {
+			continue;
+		}
+		visited.add(current.value);
+		nodes.push(current.value);
+		if (current.depth >= 5) continue;
+		const record = current.value as { cause?: unknown; errors?: unknown };
+		if (record.cause !== undefined) {
+			queue.push({ value: record.cause, depth: current.depth + 1 });
+		}
+		if (Array.isArray(record.errors)) {
+			for (const nested of record.errors.slice(0, 3)) {
+				queue.push({ value: nested, depth: current.depth + 1 });
+			}
+		}
+	}
+	return nodes;
+}
+
+function classifyModelProviderFailure(error: unknown): ClassifiedModelProviderFailure {
 	// response.json()、网络适配器和结果解读器的异常都可能回显正文、URL 或凭据。
-	// 在观察回调、路由 attempts 与持久化之前只输出可信分类，不能保留任何异常消息片段。
-	if (error instanceof Error && error.name === "TimeoutError") return "Request timed out.";
-	if (error instanceof SyntaxError) return "模型服务返回了无法解析的 JSON 响应。";
-	return "模型服务请求或结果处理失败；已省略上游错误详情。";
+	// 在观察回调、路由 attempts 与持久化之前只输出封闭白名单分类，绝不保留任何动态异常消息片段。
+	const nodes = collectErrorChainNodes(error);
+	for (const node of nodes) {
+		if (node instanceof Error && node.name === "TimeoutError") {
+			return { detail: "Request timed out.", transportErrorCode: "timeout" };
+		}
+	}
+	for (const node of nodes) {
+		const code = (node as { code?: unknown }).code;
+		if (typeof code === "string") {
+			const classified = classifyTransportErrorCode(code);
+			if (classified) return classified;
+		}
+	}
+	for (const node of nodes) {
+		if (node instanceof Error && node.message === "unexpected redirect") {
+			return { detail: "模型服务返回了非预期的重定向。", transportErrorCode: "unexpected_redirect" };
+		}
+	}
+	for (const node of nodes) {
+		if (node instanceof SyntaxError) {
+			return { detail: "模型服务返回了无法解析的 JSON 响应。", transportErrorCode: "invalid_json_response" };
+		}
+	}
+	return { detail: "模型服务请求或结果处理失败；已省略上游错误详情。" };
+}
+
+function toFailureDetail(error: unknown): string {
+	return classifyModelProviderFailure(error).detail;
 }
 
 /**
@@ -235,8 +346,22 @@ async function attemptChatCompletion(
 			fetchImplementation,
 			signal,
 		);
+		const classifiedError =
+			!request.abortSignal?.aborted &&
+			!timeoutSignal.aborted &&
+			!messageContent?.trim() &&
+			!failureDetail &&
+			error &&
+			!(metadata.httpStatusCode && metadata.httpStatusCode >= 400)
+				? classifyModelProviderFailure(error)
+				: undefined;
 		return {
 			...metadata,
+			...(timeoutSignal.aborted && !request.abortSignal?.aborted
+				? { transportErrorCode: "timeout" as const }
+				: classifiedError?.transportErrorCode
+					? { transportErrorCode: classifiedError.transportErrorCode }
+					: {}),
 			result: request.abortSignal?.aborted
 				? unavailable("execution_cancelled", "分析已取消。")
 				: messageContent?.trim()
@@ -247,12 +372,12 @@ async function attemptChatCompletion(
 								? "Request timed out."
 								: error && metadata.httpStatusCode && metadata.httpStatusCode >= 400
 									? `Model provider returned HTTP ${metadata.httpStatusCode}.`
-									: (failureDetail ??
-										(error ? toFailureDetail(error) : "Model provider returned an empty answer.")),
+									: (failureDetail ?? classifiedError?.detail ?? "Model provider returned an empty answer."),
 						),
 		};
 	}
 	const url = `${credential.baseUrl}/chat/completions`;
+	let httpStatusCode: number | undefined;
 	try {
 		const response = await fetchImplementation(url, {
 			method: "POST",
@@ -263,6 +388,7 @@ async function attemptChatCompletion(
 			body: buildChatCompletionRequestBody(credential, request, responseFormat),
 			signal,
 		});
+		httpStatusCode = response.status;
 		if (!response.ok) {
 			return {
 				result: unavailable("request_failed", `Model provider returned HTTP ${response.status}.`),
@@ -306,10 +432,22 @@ async function attemptChatCompletion(
 		}
 		return { result: { status: "completed", messageContent }, httpStatusCode: response.status, ...tokenCounts };
 	} catch (error) {
+		const statusField = httpStatusCode === undefined ? {} : { httpStatusCode };
+		if (request.abortSignal?.aborted) {
+			return { ...statusField, result: unavailable("execution_cancelled", "分析已取消。") };
+		}
+		if (timeoutSignal.aborted) {
+			return {
+				...statusField,
+				transportErrorCode: "timeout",
+				result: unavailable("request_failed", "Request timed out."),
+			};
+		}
+		const classified = classifyModelProviderFailure(error);
 		return {
-			result: request.abortSignal?.aborted
-				? unavailable("execution_cancelled", "分析已取消。")
-				: unavailable("request_failed", toFailureDetail(error)),
+			...statusField,
+			...(classified.transportErrorCode ? { transportErrorCode: classified.transportErrorCode } : {}),
+			result: unavailable("request_failed", classified.detail),
 		};
 	}
 }
@@ -402,7 +540,15 @@ async function requestChatCompletionAnswerInterpretedByCaller<TInterpretedAnswer
 		cacheReadTokenCount: attemptOutcome.cacheReadTokenCount,
 		cacheWriteTokenCount: attemptOutcome.cacheWriteTokenCount,
 		outcome: interpretedAnswer.status === "completed" ? "completed" : "unavailable",
-		...(interpretedAnswer.status === "completed" ? {} : { unavailableReason: interpretedAnswer.unavailableReason }),
+		...(interpretedAnswer.status === "completed"
+			? {}
+			: {
+					unavailableReason: interpretedAnswer.unavailableReason,
+					...(interpretedAnswer.unavailableDetail
+						? { unavailableDetail: interpretedAnswer.unavailableDetail }
+						: {}),
+				}),
+		...(attemptOutcome.transportErrorCode ? { transportErrorCode: attemptOutcome.transportErrorCode } : {}),
 		...(attemptOutcome.httpStatusCode === undefined ? {} : { httpStatusCode: attemptOutcome.httpStatusCode }),
 		elapsedMs,
 		promptCharacterCount: request.systemPrompt.length + request.userPrompt.length,
