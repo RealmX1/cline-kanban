@@ -37,11 +37,11 @@ import {
 	isPriorAgentConversationResumptionRequested,
 	type ReclaimedTaskSessionDeliveryWakeCause,
 } from "../core/prior-agent-conversation-resumption";
-import { resolveSessionFacets } from "../core/session-activity";
 import {
 	deriveAgentResponseGenerationStopSignalConfidence,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isReclamationDeadlineStillCurrentForSession,
+	resolveSessionFacets,
 } from "../core/session-activity";
 import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
