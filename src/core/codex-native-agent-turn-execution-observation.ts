@@ -132,15 +132,17 @@ export function canCorrectCodexReviewMisclassificationForSameNativeTurn(
 		return false;
 	const retention = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(summary);
 	const turnSequence = summary.agentResponseGenerationTurnSequence;
+	const originalStoppedAt = retention?.initialStoppedAt ?? retention?.stoppedAt;
 	if (
 		!retention ||
+		originalStoppedAt === undefined ||
 		retention.signalConfidence !==
 			(summary.reviewReason === "hook" ? "harness_turn_complete" : "prompt_ready_fallback") ||
 		retention.turnSequence !== turnSequence ||
 		observation.nativeTurnStartedAtMs === null ||
 		!Number.isFinite(observation.nativeTurnStartedAtMs) ||
-		observation.nativeTurnStartedAtMs > retention.stoppedAt ||
-		observation.observedAtMs < retention.stoppedAt
+		observation.nativeTurnStartedAtMs > originalStoppedAt ||
+		observation.observedAtMs < originalStoppedAt
 	)
 		return false;
 	const eventPrefix = `codex:${observation.nativeSessionId}:${observation.nativeTurnId}:`;
@@ -155,7 +157,7 @@ export function canCorrectCodexReviewMisclassificationForSameNativeTurn(
 				stopBoundary.runtimeSessionIncarnationId !== observation.runtimeSessionIncarnationId)
 		)
 			return false;
-		const stoppedAtMs = Math.max(retention.stoppedAt, stopBoundary?.observedAtMs ?? 0);
+		const stoppedAtMs = Math.max(originalStoppedAt, stopBoundary?.observedAtMs ?? 0);
 		return (
 			activity?.activityKind === "tool_activity" &&
 			activity.evidenceKind === "persisted_agent_transcript" &&

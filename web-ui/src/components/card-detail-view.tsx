@@ -2054,6 +2054,12 @@ export function CardDetailView({
 			shortcutInputFocusHandleRef={terminalShortcutInputFocusHandleRef}
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}
+			isVisible={
+				!taskLookupWorkbenchContent &&
+				(isMobile
+					? visibleMobileTab === "chat"
+					: !gitHistoryPanel && (!isDiffExpanded || isFocusViewWorkbenchSidebarHidden))
+			}
 			disableTerminalInput={isTaskExecutionWriteDisabled}
 			isMouseWheelScrollInteractionEnabled={!taskLookupWorkbenchContent && (!isMobile || mobileTab === "chat")}
 			isRestartHotkeyEnabled={isAgentTerminalRestartHotkeyEnabled}

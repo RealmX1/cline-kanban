@@ -1457,6 +1457,9 @@ export type RuntimeLastAgentConversationUserHandoffObservation = z.infer<
 // 当前进程的待命期限锚点沿用旧停止事件形状；它与用户看到的历史交棒完全独立。
 export const runtimeCurrentAgentProcessUserTurnIdleRetentionStartedSchema =
 	runtimeAgentResponseGenerationStoppedSchema.extend({
+		// 首次进入本回合待命态的原始停止边界。人类活动或后台完成推进 stoppedAt 时保留该字段，
+		// 供 Codex 原生回合纠偏与搁置边界继续以原始 Stop 时刻为准，不被重锚干扰。
+		initialStoppedAt: z.number().optional(),
 		// 独立于待命起点与显示元数据：相同正文的新 Stop 也必须推进纠偏边界，晚送达保留捕获时刻。
 		latestCodexStopHookBoundary: z
 			.object({
@@ -4911,6 +4914,68 @@ export const DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY = "worktrees_and_regis
 export const runtimeAgentWorkspaceTrustPolicySchema = z.enum(["worktrees_and_registered_projects", "allow_all"]);
 export type RuntimeAgentWorkspaceTrustPolicy = z.infer<typeof runtimeAgentWorkspaceTrustPolicySchema>;
 
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_MODE = "off" as const;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS = 250_000;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES = 6;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE =
+	"deterministic_and_lightweight_classifier" as const;
+
+export const runtimeIdleContextCompactionModeSchema = z.enum(["off", "dry_run", "enabled"]);
+export type RuntimeIdleContextCompactionMode = z.infer<typeof runtimeIdleContextCompactionModeSchema>;
+
+export const runtimeIdleContextCompactionAwaitingUserReplyGuardModeSchema = z.enum([
+	"deterministic_and_lightweight_classifier",
+	"deterministic_only",
+]);
+export type RuntimeIdleContextCompactionAwaitingUserReplyGuardMode = z.infer<
+	typeof runtimeIdleContextCompactionAwaitingUserReplyGuardModeSchema
+>;
+
+export const runtimeIdleContextCompactionHarnessOverrideSchema = z.object({
+	enabled: z.boolean().optional(),
+	minContextTokens: z.number().int().min(10_000).max(2_000_000).optional(),
+	idleMinutesOverride: z.number().int().min(1).max(720).nullable().optional(),
+});
+export type RuntimeIdleContextCompactionHarnessOverride = z.infer<
+	typeof runtimeIdleContextCompactionHarnessOverrideSchema
+>;
+
+export const runtimeIdleContextCompactionConfigSchema = z.object({
+	mode: runtimeIdleContextCompactionModeSchema.default(DEFAULT_IDLE_CONTEXT_COMPACTION_MODE),
+	defaultMinContextTokens: z
+		.number()
+		.int()
+		.min(10_000)
+		.max(2_000_000)
+		.default(DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS),
+	leadTimeBeforeExpiryMinutes: z
+		.number()
+		.int()
+		.min(1)
+		.max(60)
+		.default(DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES),
+	awaitingUserReplyGuardMode: runtimeIdleContextCompactionAwaitingUserReplyGuardModeSchema.default(
+		DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+	),
+	harnessOverrides: z
+		.partialRecord(runtimeAgentIdSchema, runtimeIdleContextCompactionHarnessOverrideSchema)
+		.refine((overrides) => !Object.hasOwn(overrides, "cline"), {
+			message: "Retired agent 'cline' cannot be configured for idle context compaction.",
+		})
+		.default({}),
+});
+export type RuntimeIdleContextCompactionConfig = z.infer<typeof runtimeIdleContextCompactionConfigSchema>;
+
+export function createDefaultRuntimeIdleContextCompactionConfig(): RuntimeIdleContextCompactionConfig {
+	return {
+		mode: DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
+		defaultMinContextTokens: DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
+		leadTimeBeforeExpiryMinutes: DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
+		awaitingUserReplyGuardMode: DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+		harnessOverrides: {},
+	};
+}
+
 export const runtimeConfigResponseSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
@@ -4920,6 +4985,7 @@ export const runtimeConfigResponseSchema = z.object({
 	// 当全局 config.json 尚未显式配置该键、且宿主进程环境里存在非空 AGY_CLI_AUTO_COMPACT_OVERRIDE 时暴露给界面，
 	// 让设置页展示真实生效值并允许用户直接显式保存以覆盖宿主变量。
 	antigravityAutoCompactOverrideAmbientEnvValue: z.string().nullable().optional(),
+	idleContextCompaction: runtimeIdleContextCompactionConfigSchema.optional(),
 	selectedAgentId: runtimeAgentIdSchema,
 	selectedShortcutLabel: z.string().nullable(),
 	agentAutonomousModeEnabled: z.boolean(),
@@ -4956,6 +5022,7 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
 	agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
 	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
+	idleContextCompaction: runtimeIdleContextCompactionConfigSchema.optional(),
 	selectedAgentId: runtimeAgentIdSchema.optional(),
 	selectedShortcutLabel: z.string().nullable().optional(),
 	agentAutonomousModeEnabled: z.boolean().optional(),
@@ -6662,6 +6729,14 @@ export const runtimeTerminalWsRequestRestoreMessageSchema = z.object({
 });
 export type RuntimeTerminalWsRequestRestoreMessage = z.infer<typeof runtimeTerminalWsRequestRestoreMessageSchema>;
 
+export const runtimeTerminalWsDeclareViewerActivityMessageSchema = z.object({
+	type: z.literal("declare_viewer_activity"),
+	activity: z.literal("visible"),
+});
+export type RuntimeTerminalWsDeclareViewerActivityMessage = z.infer<
+	typeof runtimeTerminalWsDeclareViewerActivityMessageSchema
+>;
+
 export const runtimeTerminalWsClientMessageSchema = z.discriminatedUnion("type", [
 	z.object({
 		type: z.literal("restore_progress"),
@@ -6678,6 +6753,7 @@ export const runtimeTerminalWsClientMessageSchema = z.discriminatedUnion("type",
 		knownOutputVersion: z.number().int().optional(),
 		knownStreamGenerationId: z.string().uuid().optional(),
 	}),
+	runtimeTerminalWsDeclareViewerActivityMessageSchema,
 	runtimeTerminalWsResizeMessageSchema,
 	runtimeTerminalWsStopMessageSchema,
 	runtimeTerminalWsOutputAckMessageSchema,
@@ -6698,15 +6774,20 @@ export const runtimeTerminalWsErrorMessageSchema = z.object({
 });
 export type RuntimeTerminalWsErrorMessage = z.infer<typeof runtimeTerminalWsErrorMessageSchema>;
 
+export const runtimeTerminalWsExitReasonSchema = z.enum(["inactivity_reclamation"]);
+export type RuntimeTerminalWsExitReason = z.infer<typeof runtimeTerminalWsExitReasonSchema>;
+
 export const runtimeTerminalWsExitMessageSchema = z.object({
 	type: z.literal("exit"),
 	code: z.number().nullable(),
+	reason: runtimeTerminalWsExitReasonSchema.optional(),
 });
 export type RuntimeTerminalWsExitMessage = z.infer<typeof runtimeTerminalWsExitMessageSchema>;
 
 export const runtimeTerminalWsRestoreMessageSchema = z.object({
 	type: z.literal("restore"),
 	outputDemandProtocolVersion: z.literal(1).optional(),
+	viewerActivityProtocolVersion: z.literal(1).optional(),
 	outputVersion: z.number().int().nonnegative().optional(),
 	streamGenerationId: z.string().uuid().optional(),
 	restoreRequestSequenceNumber: z.number().int().nonnegative().optional(),
@@ -6725,6 +6806,7 @@ const runtimeTerminalWsChunkedRestoreIdentitySchema = z.object({
 export const runtimeTerminalWsRestoreBeginMessageSchema = runtimeTerminalWsChunkedRestoreIdentitySchema.extend({
 	type: z.literal("restore_begin"),
 	outputDemandProtocolVersion: z.literal(1),
+	viewerActivityProtocolVersion: z.literal(1).optional(),
 	snapshotByteLength: z
 		.number()
 		.int()

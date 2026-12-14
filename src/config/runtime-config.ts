@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentLaunchSupported } from "../core/agent-catalog";
 import {
+	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
 	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
@@ -13,6 +14,7 @@ import {
 	type RuntimeAgentSessionPtyHostEnablementPreference,
 	type RuntimeAgentSessionTransport,
 	type RuntimeAgentWorkspaceTrustPolicy,
+	type RuntimeIdleContextCompactionConfig,
 	type RuntimeProjectShortcut,
 	type RuntimeUserInterfacePreferenceDictionaryEntriesMigratedFromBrowserLocalStorage,
 	type RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins,
@@ -22,6 +24,7 @@ import {
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
 	runtimeAgentWorkspaceTrustPolicySchema,
 	runtimeAntigravityAutoCompactOverrideSchema,
+	runtimeIdleContextCompactionConfigSchema,
 } from "../core/api-contract";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import { detectInstalledCommands } from "../terminal/agent-registry";
@@ -43,6 +46,7 @@ interface RuntimeGlobalConfigFileShape {
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
+	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled?: boolean;
@@ -76,6 +80,7 @@ export interface RuntimeConfigState {
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
+	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault: boolean;
 	ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled: boolean;
@@ -100,6 +105,7 @@ export interface RuntimeConfigUpdateInput {
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
+	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled?: boolean;
@@ -360,6 +366,59 @@ function parseAntigravityAutoCompactOverride(value: unknown): string | null {
 	return runtimeAntigravityAutoCompactOverrideSchema.nullable().parse(value);
 }
 
+function normalizeIdleContextCompactionConfig(value: unknown): RuntimeIdleContextCompactionConfig {
+	if (value === undefined || value === null) {
+		return createDefaultRuntimeIdleContextCompactionConfig();
+	}
+	return runtimeIdleContextCompactionConfigSchema.parse(value);
+}
+
+function areIdleContextCompactionConfigsEqual(
+	left: RuntimeIdleContextCompactionConfig | undefined,
+	right: RuntimeIdleContextCompactionConfig | undefined,
+): boolean {
+	const normalizedLeft = normalizeIdleContextCompactionConfig(left);
+	const normalizedRight = normalizeIdleContextCompactionConfig(right);
+	if (
+		normalizedLeft.mode !== normalizedRight.mode ||
+		normalizedLeft.defaultMinContextTokens !== normalizedRight.defaultMinContextTokens ||
+		normalizedLeft.leadTimeBeforeExpiryMinutes !== normalizedRight.leadTimeBeforeExpiryMinutes ||
+		normalizedLeft.awaitingUserReplyGuardMode !== normalizedRight.awaitingUserReplyGuardMode
+	) {
+		return false;
+	}
+	const leftKeys = Object.keys(normalizedLeft.harnessOverrides).sort();
+	const rightKeys = Object.keys(normalizedRight.harnessOverrides).sort();
+	if (leftKeys.length !== rightKeys.length) {
+		return false;
+	}
+	for (let index = 0; index < leftKeys.length; index += 1) {
+		const key = leftKeys[index] as RuntimeAgentId;
+		if (key !== rightKeys[index]) {
+			return false;
+		}
+		const leftOverride = normalizedLeft.harnessOverrides[key];
+		const rightOverride = normalizedRight.harnessOverrides[key];
+		if (
+			leftOverride?.enabled !== rightOverride?.enabled ||
+			leftOverride?.minContextTokens !== rightOverride?.minContextTokens ||
+			(leftOverride?.idleMinutesOverride ?? null) !== (rightOverride?.idleMinutesOverride ?? null)
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function isDefaultIdleContextCompactionConfig(config: RuntimeIdleContextCompactionConfig): boolean {
+	return areIdleContextCompactionConfigsEqual(config, createDefaultRuntimeIdleContextCompactionConfig());
+}
+
+export async function readIdleContextCompactionConfig(): Promise<RuntimeIdleContextCompactionConfig> {
+	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	return normalizeIdleContextCompactionConfig(config?.idleContextCompaction);
+}
+
 export async function readAntigravityAutoCompactOverrideSetting(): Promise<ResolvedAntigravityAutoCompactOverrideSetting> {
 	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
 	const explicitlyConfigured = hasOwnKey(config, "antigravityAutoCompactOverride");
@@ -457,6 +516,7 @@ function toRuntimeConfigState({
 		agentWorkspaceTrustPolicy: normalizeAgentWorkspaceTrustPolicy(globalConfig?.agentWorkspaceTrustPolicy),
 		antigravityAutoCompactOverride,
 		antigravityAutoCompactOverrideExplicitlyConfigured,
+		idleContextCompaction: normalizeIdleContextCompactionConfig(globalConfig?.idleContextCompaction),
 		selectedAgentId: normalizeAgentId(globalConfig?.selectedAgentId),
 		selectedShortcutLabel: normalizeShortcutLabel(globalConfig?.selectedShortcutLabel),
 		agentAutonomousModeEnabled: normalizeBoolean(
@@ -529,6 +589,9 @@ async function readRuntimeConfigFile<T>(configPath: string, scope: "global" | "p
 			if ("antigravityAutoCompactOverride" in parsed) {
 				parseAntigravityAutoCompactOverride(parsed.antigravityAutoCompactOverride);
 			}
+			if ("idleContextCompaction" in parsed) {
+				normalizeIdleContextCompactionConfig(parsed.idleContextCompaction);
+			}
 		}
 		return parsed as T;
 	} catch (error) {
@@ -550,6 +613,7 @@ async function writeRuntimeGlobalConfigFile(
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
 		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
+		idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 		readyForReviewNotificationsEnabled?: boolean;
@@ -665,6 +729,12 @@ async function writeRuntimeGlobalConfigFile(
 		payload.antigravityAutoCompactOverride = parseAntigravityAutoCompactOverride(
 			existing?.antigravityAutoCompactOverride,
 		);
+	}
+	const idleContextCompaction = normalizeIdleContextCompactionConfig(
+		config.idleContextCompaction ?? existing?.idleContextCompaction,
+	);
+	if (hasOwnKey(existing, "idleContextCompaction") || !isDefaultIdleContextCompactionConfig(idleContextCompaction)) {
+		payload.idleContextCompaction = idleContextCompaction;
 	}
 	if (selectedAgentId !== undefined) {
 		payload.selectedAgentId = selectedAgentId;
@@ -833,6 +903,7 @@ function createRuntimeConfigStateFromValues(input: {
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
+	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault: boolean;
 	ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled: boolean;
@@ -860,6 +931,7 @@ function createRuntimeConfigStateFromValues(input: {
 		antigravityAutoCompactOverrideExplicitlyConfigured: Boolean(
 			input.antigravityAutoCompactOverrideExplicitlyConfigured,
 		),
+		idleContextCompaction: normalizeIdleContextCompactionConfig(input.idleContextCompaction),
 		globalConfigPath: input.globalConfigPath,
 		projectConfigPath: input.projectConfigPath,
 		selectedAgentId: normalizeAgentId(input.selectedAgentId),
@@ -921,6 +993,7 @@ export function toGlobalRuntimeConfigState(current: RuntimeConfigState): Runtime
 		agentWorkspaceTrustPolicy: current.agentWorkspaceTrustPolicy,
 		antigravityAutoCompactOverride: current.antigravityAutoCompactOverride,
 		antigravityAutoCompactOverrideExplicitlyConfigured: current.antigravityAutoCompactOverrideExplicitlyConfigured,
+		idleContextCompaction: current.idleContextCompaction,
 		newTaskStartInPlanModeByDefault: current.newTaskStartInPlanModeByDefault,
 		ompAgentSessionTransportForNewTasks: current.ompAgentSessionTransportForNewTasks,
 		readyForReviewNotificationsEnabled: current.readyForReviewNotificationsEnabled,
@@ -970,6 +1043,7 @@ export async function saveRuntimeConfig(
 		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
 		antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
+		idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 		newTaskStartInPlanModeByDefault: boolean;
 		ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
 		readyForReviewNotificationsEnabled: boolean;
@@ -998,6 +1072,9 @@ export async function saveRuntimeConfig(
 			existingGlobalConfig?.agentSessionPtyHostEnablementPreference;
 		const agentWorkspaceTrustPolicy = normalizeAgentWorkspaceTrustPolicy(
 			config.agentWorkspaceTrustPolicy ?? existingGlobalConfig?.agentWorkspaceTrustPolicy,
+		);
+		const idleContextCompaction = normalizeIdleContextCompactionConfig(
+			config.idleContextCompaction ?? existingGlobalConfig?.idleContextCompaction,
 		);
 		// 若调用方将未显式配置的 loadRuntimeConfig() 快照原样回传（value 仍为默认 600K 且 explicitlyConfigured=false），
 		// 不得顺手把默认值固化到磁盘并压制宿主环境变量；若调用方改了值或显式传入，则正常落盘。
@@ -1029,6 +1106,7 @@ export async function saveRuntimeConfig(
 			agentSessionPtyHostEnablementPreference,
 			agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
+			idleContextCompaction,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: config.readyForReviewNotificationsEnabled,
@@ -1054,6 +1132,7 @@ export async function saveRuntimeConfig(
 			agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
 			antigravityAutoCompactOverrideExplicitlyConfigured,
+			idleContextCompaction,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: config.readyForReviewNotificationsEnabled,
@@ -1106,6 +1185,9 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			),
 			antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
 			antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
+			idleContextCompaction: normalizeIdleContextCompactionConfig(
+				updates.idleContextCompaction ?? current.idleContextCompaction,
+			),
 			newTaskStartInPlanModeByDefault:
 				updates.newTaskStartInPlanModeByDefault ?? current.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks:
@@ -1146,6 +1228,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
 			nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
 				Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
+			!areIdleContextCompactionConfigsEqual(nextConfig.idleContextCompaction, current.idleContextCompaction) ||
 			nextConfig.newTaskStartInPlanModeByDefault !== current.newTaskStartInPlanModeByDefault ||
 			nextConfig.ompAgentSessionTransportForNewTasks !== current.ompAgentSessionTransportForNewTasks ||
 			nextConfig.readyForReviewNotificationsEnabled !== current.readyForReviewNotificationsEnabled ||
@@ -1179,6 +1262,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 				? nextConfig.antigravityAutoCompactOverride
 				: undefined,
+			idleContextCompaction: nextConfig.idleContextCompaction,
 			newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
@@ -1209,6 +1293,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
 			antigravityAutoCompactOverrideExplicitlyConfigured:
 				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,
+			idleContextCompaction: nextConfig.idleContextCompaction,
 			newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
@@ -1292,6 +1377,9 @@ export async function updateGlobalRuntimeConfig(
 				),
 				antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
 				antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
+				idleContextCompaction: normalizeIdleContextCompactionConfig(
+					updates.idleContextCompaction ?? current.idleContextCompaction,
+				),
 				newTaskStartInPlanModeByDefault:
 					updates.newTaskStartInPlanModeByDefault ?? current.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks:
@@ -1332,6 +1420,7 @@ export async function updateGlobalRuntimeConfig(
 				nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
 				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
 					Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
+				!areIdleContextCompactionConfigsEqual(nextConfig.idleContextCompaction, current.idleContextCompaction) ||
 				nextConfig.newTaskStartInPlanModeByDefault !== current.newTaskStartInPlanModeByDefault ||
 				nextConfig.ompAgentSessionTransportForNewTasks !== current.ompAgentSessionTransportForNewTasks ||
 				nextConfig.readyForReviewNotificationsEnabled !== current.readyForReviewNotificationsEnabled ||
@@ -1365,6 +1454,7 @@ export async function updateGlobalRuntimeConfig(
 				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 					? nextConfig.antigravityAutoCompactOverride
 					: undefined,
+				idleContextCompaction: nextConfig.idleContextCompaction,
 				newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 				readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
@@ -1393,6 +1483,7 @@ export async function updateGlobalRuntimeConfig(
 				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
 				antigravityAutoCompactOverrideExplicitlyConfigured:
 					nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,
+				idleContextCompaction: nextConfig.idleContextCompaction,
 				newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 				readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,

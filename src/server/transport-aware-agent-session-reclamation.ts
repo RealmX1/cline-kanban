@@ -73,6 +73,7 @@ export function createDryRunAgentSessionReclamationExecutor(options: { now?: () 
 export interface TransportAwareAgentSessionReclamationDependencies {
 	getTerminalManager: (workspaceId: string) => TerminalSessionManager | null;
 	getAcpTaskSessionService: (workspaceId: string) => AcpTaskSessionService | null;
+	isIdleContextCompactionInFlight?: (workspaceId: string, taskId: string) => boolean;
 	now?: () => number;
 	gracefulTimeoutMs?: number;
 	forcefulTimeoutMs?: number;
@@ -112,13 +113,18 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 
 		// 同步最后一道防线：与下方 forceStopTaskSession 位于同一事件循环 tick（中间无 await），
 		// 拦截在异步枚举后代期间刚恢复执行或新上报原生后台任务的 TOCTOU 竞态。
-		if (terminalManager.isSessionStillEligibleForScheduledReclamationSynchronously?.(request.record) === false) {
+		if (
+			dependencies.isIdleContextCompactionInFlight?.(request.workspaceId, request.record.taskId) === true ||
+			terminalManager.isSessionStillEligibleForScheduledReclamationSynchronously?.(request.record) === false
+		) {
 			throw new AgentSessionReclamationAbortedBeforeTerminationError();
 		}
 
 		// forceStopTaskSession 已有 SIGTERM →（graceful 窗口）→ SIGKILL → 轮询的升级逻辑，
 		// 且 PTY 侧的信号本来就发给整个进程组（pty-session.ts 的 terminatePtyProcess）。
-		await terminalManager.forceStopTaskSession(request.record.taskId, gracefulTimeoutMs);
+		await terminalManager.forceStopTaskSession(request.record.taskId, gracefulTimeoutMs, false, {
+			exitReason: "inactivity_reclamation",
+		});
 
 		const rootProcessExitConfirmed = rootPid === null ? true : !probeAlive(rootPid);
 		const survivingDescendantPids = filterSurviving(descendantPidsBeforeKill, { isProcessAlive: probeAlive });
@@ -154,10 +160,18 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 		}
 		const rootPid = request.summary.pid;
 		const descendantPidsBeforeKill = rootPid !== null ? await inspectDescendants(rootPid) : [];
+		if (service.isSessionStillEligibleForScheduledReclamationSynchronously?.(request.record) === false) {
+			throw new AgentSessionReclamationAbortedBeforeTerminationError();
+		}
 		const exitConfirmation = await service.stopTaskSessionForReclamation(request.record.taskId, {
 			gracefulTimeoutMs,
 			forcefulTimeoutMs,
+			recheckEligibilityBeforeProcessTermination: () =>
+				service.isSessionStillEligibleForScheduledReclamationSynchronously?.(request.record) !== false,
 		});
+		if (exitConfirmation.abortedBeforeTermination) {
+			throw new AgentSessionReclamationAbortedBeforeTerminationError();
+		}
 		const survivingDescendantPids = filterSurviving(descendantPidsBeforeKill, { isProcessAlive: probeAlive });
 		const failureReason = exitConfirmation.rootProcessExitConfirmed
 			? survivingDescendantPids.length > 0
