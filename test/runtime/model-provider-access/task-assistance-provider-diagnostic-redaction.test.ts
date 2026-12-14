@@ -183,3 +183,42 @@ it.each([
 		directory.cleanup();
 	}
 });
+
+it("带底层传输错误码的异常只透传封闭分类，不泄漏消息正文或凭据", async () => {
+	const directory = createTempDir("task-assistance-diagnostic-transport-code-redaction-");
+	vi.stubEnv(DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR, join(directory.path, "diagnostic-event-journals"));
+	try {
+		const cause = Object.assign(new Error(`Bearer ${fixtureCredential} ${responseOnlyTaskMaterial}`), {
+			code: "UND_ERR_SOCKET",
+		});
+		const failure = new TypeError(`fetch failed ${fixtureCredential}`, { cause });
+		const result = await requestTaskAssistanceJsonObject(request, z.object({ accepted: z.boolean() }), {
+			routingSettings: { preferredModelProviderId: "deepseek", fallbackModelProviderId: null },
+			environmentVariables: { KANBAN_MODEL_PROVIDER_DEEPSEEK_API_KEY: fixtureCredential },
+			storageDirectoryPath: directory.path,
+			fetchImplementation: vi.fn().mockRejectedValue(failure),
+		});
+		await waitForPendingDiagnosticEventJournalWrites();
+		expect(result).toMatchObject({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "与模型服务的网络连接中途断开。",
+			attempts: [
+				expect.objectContaining({
+					outcome: "unavailable",
+					failureReason: "与模型服务的网络连接中途断开。",
+					transportErrorCode: "socket_closed",
+				}),
+			],
+		});
+		const recoveryText = await readFile(join(directory.path, "provider-recovery-state.json"), "utf8");
+		const routingJournalText = await readFile(
+			getDiagnosticEventJournalActiveFilePath("task-assistance-routing"),
+			"utf8",
+		);
+		for (const value of [result, recoveryText, routingJournalText]) expectNoUpstreamEcho(value);
+	} finally {
+		await waitForPendingDiagnosticEventJournalWrites();
+		directory.cleanup();
+	}
+});

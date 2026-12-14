@@ -378,3 +378,401 @@ it.each([
 	);
 	expect(result).toMatchObject(expected);
 });
+
+it("OpenAI Responses 适配器走 SSE 流式保活，准确解析 JSON、缓存用量、未完成/流内失败与建流后断连且不重试", async () => {
+	const requests: Array<{ path?: string; body: Record<string, unknown> }> = [];
+	let mode:
+		| "ok"
+		| "ok_multiline_sse"
+		| "incomplete"
+		| "incomplete_null_details"
+		| "failed_before_delta"
+		| "failed_after_delta"
+		| "bad_json"
+		| "http_503"
+		| "mid_stream_reset" = "ok";
+	let releaseMidStreamReset: (() => void) | undefined;
+	let midStreamResetGate = new Promise<void>((resolve) => {
+		releaseMidStreamReset = resolve;
+	});
+	const ssePayload = (events: Array<Record<string, unknown>>) =>
+		events.map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	const server = createServer(async (request, response) => {
+		const buffers: Buffer[] = [];
+		for await (const chunk of request) buffers.push(Buffer.from(chunk));
+		requests.push({
+			path: request.url,
+			body: JSON.parse(Buffer.concat(buffers).toString("utf8")) as Record<string, unknown>,
+		});
+		if (mode === "http_503") {
+			response.writeHead(503, { "Content-Type": "application/json" });
+			response.end('{"error":"overloaded"}');
+			return;
+		}
+		if (mode === "mid_stream_reset") {
+			response.writeHead(200, { "Content-Type": "text/event-stream" });
+			response.flushHeaders();
+			response.write(
+				ssePayload([
+					{ type: "response.created", response: { id: "resp_reset", model: "gpt-6.2-sol-2026", created_at: 1 } },
+				]),
+			);
+			await midStreamResetGate;
+			response.socket?.destroy();
+			return;
+		}
+		response.writeHead(200, { "Content-Type": "text/event-stream" });
+		if (mode === "ok") {
+			response.end(
+				ssePayload([
+					{ type: "response.created", response: { id: "resp_ok", model: "gpt-6.2-sol-2026", created_at: 1 } },
+					{
+						type: "response.output_item.added",
+						output_index: 0,
+						item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+					},
+					{
+						type: "response.output_text.delta",
+						item_id: "msg_1",
+						output_index: 0,
+						content_index: 0,
+						delta: '{"ok":',
+					},
+					{
+						type: "response.output_text.delta",
+						item_id: "msg_1",
+						output_index: 0,
+						content_index: 0,
+						delta: "true}",
+					},
+					{
+						type: "response.completed",
+						response: {
+							id: "resp_ok",
+							model: "gpt-6.2-sol-2026",
+							status: "completed",
+							usage: {
+								input_tokens: 120,
+								output_tokens: 15,
+								total_tokens: 135,
+								input_tokens_details: { cached_tokens: 96 },
+							},
+						},
+					},
+				]),
+			);
+			return;
+		}
+		if (mode === "ok_multiline_sse") {
+			const completedJsonLines = JSON.stringify(
+				{
+					type: "response.completed",
+					response: {
+						id: "resp_multi",
+						model: "gpt-6.2-sol-2026",
+						status: "completed",
+						usage: { input_tokens: 30, output_tokens: 5, total_tokens: 35 },
+					},
+				},
+				null,
+				2,
+			)
+				.split("\n")
+				.map((line) => `data: ${line}`)
+				.join("\n");
+			response.end(
+				`${ssePayload([
+					{ type: "response.created", response: { id: "resp_multi", model: "gpt-6.2-sol-2026", created_at: 1 } },
+					{
+						type: "response.output_item.added",
+						output_index: 0,
+						item: { type: "message", id: "msg_multi", role: "assistant", status: "in_progress", content: [] },
+					},
+					{
+						type: "response.output_text.delta",
+						item_id: "msg_multi",
+						output_index: 0,
+						content_index: 0,
+						delta: '{"ok":true}',
+					},
+				])}event: response.completed\n${completedJsonLines}\n\n`,
+			);
+			return;
+		}
+		if (mode === "incomplete") {
+			response.end(
+				ssePayload([
+					{ type: "response.created", response: { id: "resp_inc", model: "gpt-6.2-sol-2026", created_at: 1 } },
+					{
+						type: "response.output_item.added",
+						output_index: 0,
+						item: { type: "message", id: "msg_inc", role: "assistant", status: "in_progress", content: [] },
+					},
+					{
+						type: "response.output_text.delta",
+						item_id: "msg_inc",
+						output_index: 0,
+						content_index: 0,
+						delta: '{"ok":',
+					},
+					{
+						type: "response.incomplete",
+						response: {
+							id: "resp_inc",
+							model: "gpt-6.2-sol-2026",
+							status: "incomplete",
+							incomplete_details: { reason: "max_output_tokens" },
+							usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+						},
+					},
+				]),
+			);
+			return;
+		}
+		if (mode === "incomplete_null_details") {
+			response.end(
+				ssePayload([
+					{
+						type: "response.created",
+						response: { id: "resp_inc_null", model: "gpt-6.2-sol-2026", created_at: 1 },
+					},
+					{
+						type: "response.output_item.added",
+						output_index: 0,
+						item: { type: "message", id: "msg_inc_null", role: "assistant", status: "in_progress", content: [] },
+					},
+					{
+						type: "response.output_text.delta",
+						item_id: "msg_inc_null",
+						output_index: 0,
+						content_index: 0,
+						delta: '{"ok":true}',
+					},
+					{
+						type: "response.incomplete",
+						response: {
+							id: "resp_inc_null",
+							model: "gpt-6.2-sol-2026",
+							status: "incomplete",
+							incomplete_details: null,
+							usage: { input_tokens: 12, output_tokens: 6, total_tokens: 18 },
+						},
+					},
+				]),
+			);
+			return;
+		}
+		if (mode === "failed_before_delta") {
+			response.end(
+				ssePayload([
+					{
+						type: "response.created",
+						response: { id: "resp_fail_pre", model: "gpt-6.2-sol-2026", created_at: 1 },
+					},
+					{
+						type: "response.failed",
+						sequence_number: 2,
+						response: {
+							id: "resp_fail_pre",
+							model: "gpt-6.2-sol-2026",
+							status: "failed",
+							error: { code: "rate_limit_exceeded", message: "sk-SHOULD_NOT_LEAK" },
+							usage: { input_tokens: 20, output_tokens: 0, total_tokens: 20 },
+						},
+					},
+				]),
+			);
+			return;
+		}
+		if (mode === "failed_after_delta") {
+			response.end(
+				ssePayload([
+					{
+						type: "response.created",
+						response: { id: "resp_fail_post", model: "gpt-6.2-sol-2026", created_at: 1 },
+					},
+					{
+						type: "response.output_item.added",
+						output_index: 0,
+						item: { type: "message", id: "msg_fail_post", role: "assistant", status: "in_progress", content: [] },
+					},
+					{
+						type: "response.output_text.delta",
+						item_id: "msg_fail_post",
+						output_index: 0,
+						content_index: 0,
+						delta: '{"ok":',
+					},
+					{
+						type: "response.failed",
+						sequence_number: 4,
+						response: {
+							id: "resp_fail_post",
+							model: "gpt-6.2-sol-2026",
+							status: "failed",
+							error: { code: "server_error", message: "sk-SHOULD_NOT_LEAK" },
+							usage: { input_tokens: 25, output_tokens: 4, total_tokens: 29 },
+						},
+					},
+				]),
+			);
+			return;
+		}
+		response.end(
+			ssePayload([
+				{ type: "response.created", response: { id: "resp_bad", model: "gpt-6.2-sol-2026", created_at: 1 } },
+				{
+					type: "response.output_item.added",
+					output_index: 0,
+					item: { type: "message", id: "msg_bad", role: "assistant", status: "in_progress", content: [] },
+				},
+				{
+					type: "response.output_text.delta",
+					item_id: "msg_bad",
+					output_index: 0,
+					content_index: 0,
+					delta: "not valid json",
+				},
+				{
+					type: "response.completed",
+					response: {
+						id: "resp_bad",
+						model: "gpt-6.2-sol-2026",
+						status: "completed",
+						usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 },
+					},
+				},
+			]),
+		);
+	});
+	try {
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address = server.address();
+		if (!address || typeof address === "string") throw new Error("OpenAI HTTP fixture has no port");
+		const credential = {
+			modelProviderId: "openai",
+			adapterId: "openai" as const,
+			apiKey: "sk-openai-fixture",
+			baseUrl: `http://127.0.0.1:${address.port}/v1`,
+			modelId: "gpt-6.2-sol",
+		};
+		const baseRequest = {
+			modelUsagePurpose: "backlog_task_start_readiness_assessment" as const,
+			systemPrompt: "Return JSON",
+			userPrompt: "assess",
+		};
+		const schema = z.object({ ok: z.boolean() });
+		const observeAttempt = vi.fn();
+
+		const okResult = await requestModelProviderJsonObject(baseRequest, schema, { credential, observeAttempt });
+		expect(okResult).toEqual({ status: "completed", parsedJsonObject: { ok: true } });
+		expect(requests[0]).toMatchObject({ path: "/v1/responses", body: { stream: true, store: false } });
+		expect(observeAttempt).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				httpStatusCode: 200,
+				resolvedModelId: "gpt-6.2-sol-2026",
+				promptTokenCount: 120,
+				completionTokenCount: 15,
+				cacheReadTokenCount: 96,
+			}),
+		);
+
+		mode = "ok_multiline_sse";
+		expect(await requestModelProviderJsonObject(baseRequest, schema, { credential, observeAttempt })).toEqual({
+			status: "completed",
+			parsedJsonObject: { ok: true },
+		});
+
+		mode = "incomplete";
+		expect(await requestModelProviderJsonObject(baseRequest, schema, { credential })).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "模型回复达到输出长度限制，正文被截断。",
+		});
+
+		mode = "incomplete_null_details";
+		expect(await requestModelProviderJsonObject(baseRequest, schema, { credential })).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "模型回复未完整结束，结果不可用。",
+		});
+
+		mode = "failed_before_delta";
+		const failedBefore = await requestModelProviderJsonObject(baseRequest, schema, { credential, observeAttempt });
+		expect(failedBefore).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "模型服务报告生成失败。",
+		});
+		expect(JSON.stringify(failedBefore)).not.toContain("sk-SHOULD_NOT_LEAK");
+		expect(observeAttempt).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				httpStatusCode: 200,
+				resolvedModelId: "gpt-6.2-sol-2026",
+				promptTokenCount: 20,
+			}),
+		);
+
+		mode = "failed_after_delta";
+		const failedAfter = await requestModelProviderJsonObject(baseRequest, schema, { credential, observeAttempt });
+		expect(failedAfter).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "模型服务报告生成失败。",
+		});
+		expect(JSON.stringify(failedAfter)).not.toContain("sk-SHOULD_NOT_LEAK");
+		expect(observeAttempt).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				httpStatusCode: 200,
+				resolvedModelId: "gpt-6.2-sol-2026",
+				promptTokenCount: 25,
+				completionTokenCount: 4,
+			}),
+		);
+
+		mode = "bad_json";
+		expect(await requestModelProviderJsonObject(baseRequest, schema, { credential })).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "模型服务未返回可解析的 JSON 正文。",
+		});
+
+		mode = "http_503";
+		expect(await requestModelProviderJsonObject(baseRequest, schema, { credential, observeAttempt })).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "Model provider returned HTTP 503.",
+		});
+		expect(observeAttempt).toHaveBeenLastCalledWith(expect.objectContaining({ httpStatusCode: 503 }));
+
+		mode = "mid_stream_reset";
+		midStreamResetGate = new Promise<void>((resolve) => {
+			releaseMidStreamReset = resolve;
+		});
+		const resetResult = await requestModelProviderJsonObject(baseRequest, schema, {
+			credential,
+			observeAttempt,
+			fetchImplementation: async (input, init) => {
+				const response = await globalThis.fetch(input, init);
+				expect(response.status).toBe(200);
+				releaseMidStreamReset?.();
+				return response;
+			},
+		});
+		expect(resetResult).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "与模型服务的网络连接中途断开。",
+		});
+		expect(observeAttempt).toHaveBeenLastCalledWith(
+			expect.objectContaining({ httpStatusCode: 200, transportErrorCode: "socket_closed" }),
+		);
+		// 严格验证 9 个场景共计 9 次请求，maxRetries: 0 未发生隐式重试。
+		expect(requests).toHaveLength(9);
+	} finally {
+		releaseMidStreamReset?.();
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+});

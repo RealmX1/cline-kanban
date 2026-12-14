@@ -3,10 +3,139 @@ import {
 	type BacklogTaskStartReadinessDecision,
 	backlogTaskStartReadinessDecisionSchema,
 } from "../core/backlog-task-start-readiness-contract";
+import type { TaskAssistanceModelProviderAttempt } from "../core/task-assistance-model-provider-routing-contract";
 import { auxiliaryAiSystemPromptDefaults } from "../model-provider-access/auxiliary-ai-system-prompts";
-import { requestTaskAssistanceJsonObject } from "../model-provider-access/task-assistance-model-provider-routing";
+import {
+	requestTaskAssistanceJsonObject,
+	type TaskAssistanceModelResult,
+} from "../model-provider-access/task-assistance-model-provider-routing";
 
 export const BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS = 24 * 60 * 60 * 1000;
+export const BACKLOG_TASK_START_READINESS_REQUEST_TIMEOUT_MS = 60_000;
+
+function stripTrailingSentencePunctuation(text: string): string {
+	return text.trim().replace(/[。．.]+$/u, "");
+}
+
+function formatReadinessAttemptTarget(attempt: TaskAssistanceModelProviderAttempt): string {
+	return attempt.requestedModelId
+		? `${attempt.modelProviderId} / ${attempt.requestedModelId}`
+		: attempt.modelProviderId;
+}
+
+function formatReadinessFailureReason(reason: string | undefined): string {
+	if (!reason) return "调用失败";
+	const trimmed = reason.trim();
+	if (trimmed === "Request timed out.") return "请求超时";
+	if (trimmed === "Model provider returned an empty answer.") return "返回空回复";
+	if (trimmed === "Model provider did not return parsable JSON.") return "未返回可解析的 JSON";
+	if (trimmed === "Model provider returned JSON in an unexpected shape.") return "返回的 JSON 结构不符合预期";
+	const httpMatch = trimmed.match(/^Model provider returned HTTP (\d+)\.?$/u);
+	if (httpMatch?.[1]) return `HTTP ${httpMatch[1]}`;
+	return stripTrailingSentencePunctuation(trimmed) || "调用失败";
+}
+
+export interface BacklogTaskReadinessSummaryContext {
+	startRequested?: boolean;
+	willAutoRetry?: boolean;
+}
+
+function formatReadinessRetrySuffix(context: BacklogTaskReadinessSummaryContext): string {
+	if (context.startRequested === false) {
+		return "；本次为独立复核，未保存启动意图，请稍后重试。";
+	}
+	if (context.willAutoRetry === false) {
+		return "；已保存启动意图，同一证据自动重试已达上限，等待仓库、相关任务或辅助 AI 配置／可用性变化后恢复。";
+	}
+	return "；已保存启动意图，将自动重试。";
+}
+
+export function formatBacklogTaskReadinessModelUnavailableSummary(
+	result: Extract<TaskAssistanceModelResult<BacklogTaskStartReadinessDecision>, { status: "unavailable" }>,
+	context: BacklogTaskReadinessSummaryContext = {},
+): string {
+	const retrySuffix = formatReadinessRetrySuffix(context);
+	if (result.unavailableReason === "execution_cancelled") {
+		return context.startRequested === false ? "启动前复核已取消。" : "启动前复核已取消，保存启动意图并等待重新触发。";
+	}
+	const attempts = result.attempts;
+	if (
+		result.unavailableReason === "model_provider_not_configured" &&
+		attempts.length === 0 &&
+		result.unavailableDetail
+	) {
+		return `${stripTrailingSentencePunctuation(result.unavailableDetail)}${retrySuffix}`;
+	}
+	const calledFailures = attempts.filter((attempt) => attempt.outcome === "unavailable");
+	const skippedAttempts = attempts.filter((attempt) => attempt.outcome === "skipped");
+	if (calledFailures.length === 1 && calledFailures[0]) {
+		const failedAttempt = calledFailures[0];
+		const failedIndex = attempts.indexOf(failedAttempt);
+		const target = formatReadinessAttemptTarget(failedAttempt);
+		const reason = formatReadinessFailureReason(failedAttempt.failureReason ?? result.unavailableDetail);
+		if (failedIndex > 0) {
+			const priorSkipped = attempts.slice(0, failedIndex).filter((attempt) => attempt.outcome === "skipped");
+			if (priorSkipped.some((attempt) => attempt.failureReason === "preferred_provider_cooling_down")) {
+				return `首选辅助 AI 冷却中，备用（${target}）本次调用失败（${reason}）${retrySuffix}`;
+			}
+			if (priorSkipped.some((attempt) => attempt.failureReason === "credential_store_unreadable")) {
+				return `首选辅助 AI 凭据暂不可读，备用（${target}）本次调用失败（${reason}）${retrySuffix}`;
+			}
+			if (priorSkipped.some((attempt) => attempt.failureReason === "image_input_not_supported")) {
+				return `首选辅助 AI 不支持当前任务图片，备用（${target}）本次调用失败（${reason}）${retrySuffix}`;
+			}
+			if (priorSkipped.some((attempt) => attempt.failureReason === "model_provider_not_configured")) {
+				return `首选辅助 AI 未配置，备用（${target}）本次调用失败（${reason}）${retrySuffix}`;
+			}
+			return `备用辅助 AI（${target}）本次调用失败（${reason}）${retrySuffix}`;
+		}
+		const trailingSkipped = attempts.slice(failedIndex + 1).filter((attempt) => attempt.outcome === "skipped");
+		if (trailingSkipped.some((attempt) => attempt.failureReason === "credential_store_unreadable")) {
+			return `辅助 AI（${target}）本次调用失败（${reason}），备用凭据暂不可读${retrySuffix}`;
+		}
+		if (trailingSkipped.some((attempt) => attempt.failureReason === "image_input_not_supported")) {
+			return `辅助 AI（${target}）本次调用失败（${reason}），备用不支持当前任务图片${retrySuffix}`;
+		}
+		if (
+			trailingSkipped.length === 0 ||
+			trailingSkipped.every((attempt) => attempt.failureReason === "model_provider_not_configured")
+		) {
+			return `辅助 AI（${target}）本次调用失败（${reason}），当前无其他可用备用 Provider${retrySuffix}`;
+		}
+		return `辅助 AI（${target}）本次调用失败（${reason}）${retrySuffix}`;
+	}
+	if (calledFailures.length >= 2 && calledFailures[0] && calledFailures[1]) {
+		const primaryTarget = formatReadinessAttemptTarget(calledFailures[0]);
+		const primaryReason = formatReadinessFailureReason(calledFailures[0].failureReason);
+		const fallbackTarget = formatReadinessAttemptTarget(calledFailures[1]);
+		const fallbackReason = formatReadinessFailureReason(calledFailures[1].failureReason);
+		return `辅助 AI 主备均调用失败（主 ${primaryTarget}：${primaryReason}；备 ${fallbackTarget}：${fallbackReason}）${retrySuffix}`;
+	}
+	if (skippedAttempts.some((attempt) => attempt.failureReason === "credential_store_unreadable")) {
+		return `辅助 AI 凭据暂不可读（系统钥匙串可能已锁定或不可访问）${retrySuffix}`;
+	}
+	if (
+		attempts.length === 0 ||
+		attempts.every(
+			(attempt) => attempt.outcome === "skipped" && attempt.failureReason === "model_provider_not_configured",
+		)
+	) {
+		return context.startRequested === false
+			? "尚未配置可用的辅助 AI Provider；本次为独立复核，未保存启动意图，请完成配置后重试。"
+			: "尚未配置可用的辅助 AI Provider，已保存启动意图并等待完成配置后恢复。";
+	}
+	if (skippedAttempts.some((attempt) => attempt.failureReason === "image_input_not_supported")) {
+		return context.startRequested === false
+			? "已配置的辅助 AI 模型不支持当前任务附带的图片，请配置支持图片输入的 Provider；本次为独立复核，未保存启动意图。"
+			: "已配置的辅助 AI 模型不支持当前任务附带的图片，请配置支持图片输入的 Provider；已保存启动意图。";
+	}
+	if (result.unavailableDetail) {
+		return `${stripTrailingSentencePunctuation(result.unavailableDetail)}${retrySuffix}`;
+	}
+	return context.startRequested === false
+		? "辅助 AI 暂不可用；本次为独立复核，未保存启动意图，请稍后重试。"
+		: "辅助 AI 暂不可用，已保存启动意图并等待证据或模型恢复。";
+}
 
 interface AssessmentEvidence {
 	historyCoverage: string;
@@ -40,7 +169,13 @@ export async function assessBacklogTaskStartReadiness(
 	evidence: AssessmentEvidence,
 	dependencies: {
 		operationId?: string;
+		startRequested?: boolean;
+		willAutoRetry?: boolean;
 		requestDecision?: (input: unknown) => Promise<BacklogTaskStartReadinessDecision | null>;
+		requestAssistanceResult?: (
+			input: unknown,
+			stage: string,
+		) => Promise<TaskAssistanceModelResult<BacklogTaskStartReadinessDecision>>;
 		readEvidence?: (
 			request: BacklogTaskStartReadinessDecision["readOnlyEvidenceRequests"][number],
 		) => Promise<unknown>;
@@ -84,25 +219,44 @@ export async function assessBacklogTaskStartReadiness(
 			readOnlyEvidenceRequests: [],
 		};
 	const additionalEvidence: unknown[] = [...(dependencies.previousReadOnlyEvidence ?? [])];
-	const requestDecision =
-		dependencies.requestDecision ??
-		(async (input) => {
-			const result = await requestTaskAssistanceJsonObject(
-				{
-					modelUsagePurpose: "backlog_task_start_readiness_assessment",
-					operationId: dependencies.operationId ?? card.id,
-					stage: `readiness_assessment_round_${additionalEvidence.length}`,
-					requestTimeoutMs: 30000,
-					systemPrompt: auxiliaryAiSystemPromptDefaults.backlog_task_start_readiness_assessment,
-					userPrompt: JSON.stringify(input),
-					questionImages: card.images,
-				},
-				backlogTaskStartReadinessDecisionSchema,
-			);
-			return result.status === "completed" ? result.parsedJsonObject : null;
-		});
+	const requestDecisionWithReason = async (
+		input: unknown,
+	): Promise<
+		{ status: "completed"; decision: BacklogTaskStartReadinessDecision } | { status: "unavailable"; summary: string }
+	> => {
+		if (dependencies.requestDecision) {
+			const decision = await dependencies.requestDecision(input);
+			return decision
+				? { status: "completed", decision }
+				: { status: "unavailable", summary: "辅助 AI 暂不可用，保存启动意图并等待证据或模型恢复。" };
+		}
+		const stage = `readiness_assessment_round_${additionalEvidence.length}`;
+		const result = dependencies.requestAssistanceResult
+			? await dependencies.requestAssistanceResult(input, stage)
+			: await requestTaskAssistanceJsonObject(
+					{
+						modelUsagePurpose: "backlog_task_start_readiness_assessment",
+						operationId: dependencies.operationId ?? card.id,
+						stage,
+						requestTimeoutMs: BACKLOG_TASK_START_READINESS_REQUEST_TIMEOUT_MS,
+						systemPrompt: auxiliaryAiSystemPromptDefaults.backlog_task_start_readiness_assessment,
+						userPrompt: JSON.stringify(input),
+						questionImages: card.images,
+					},
+					backlogTaskStartReadinessDecisionSchema,
+				);
+		return result.status === "completed"
+			? { status: "completed", decision: result.parsedJsonObject }
+			: {
+					status: "unavailable",
+					summary: formatBacklogTaskReadinessModelUnavailableSummary(result, {
+						startRequested: dependencies.startRequested,
+						willAutoRetry: dependencies.willAutoRetry,
+					}),
+				};
+	};
 	for (let round = dependencies.completedReadOnlyRoundCount ?? 0; round <= 3; round++) {
-		let decision = await requestDecision({
+		const decisionOutcome = await requestDecisionWithReason({
 			task: {
 				id: card.id,
 				title: card.title,
@@ -118,8 +272,10 @@ export async function assessBacklogTaskStartReadiness(
 			additionalEvidence,
 			remainingReadOnlyRounds: 3 - round,
 		});
-		if (!decision)
-			return waitingForBacklogTaskReadinessEvidence("辅助 AI 主备暂不可用，保存启动意图并等待证据或模型恢复。");
+		if (decisionOutcome.status !== "completed") {
+			return waitingForBacklogTaskReadinessEvidence(decisionOutcome.summary);
+		}
+		let decision = decisionOutcome.decision;
 		if (decision.conclusion === "conditions_not_met" && !hasExplicitStartConditions)
 			decision = {
 				...waitingForBacklogTaskReadinessEvidence("任务未声明开启条件，等待核验需求漂移及其依据。"),
