@@ -446,7 +446,9 @@ async function resolveTaskHasOwnedBackgroundWorkWaitingForCli(input: {
 	skipRemoteLookup?: boolean;
 	sharedExecutionCache?: Map<string, Promise<OwnedBackgroundWorkWaitingProjectionExecution | null>>;
 }): Promise<boolean> {
-	if (input.skipRemoteLookup || input.columnId === "trash" || !input.session) return false;
+	if (input.skipRemoteLookup || input.columnId === "trash" || !input.session || !resolveSessionFacets(input.session)) {
+		return false;
+	}
 	const facts = extractTaskSessionFactsForCrossProjectTaskViews(input.session);
 	const executionIds = facts.stoppedMainTurnOwnedCommandExecutionIds ?? [];
 	if (executionIds.length === 0) return false;

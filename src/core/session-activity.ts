@@ -902,6 +902,7 @@ export function resolveTaskSessionExecutionDisposition(
 ): TaskSessionExecutionDisposition {
 	if (!summary) return "idle";
 	const facets = resolveSessionFacets(summary);
+	if (!facets) return "idle";
 	if (
 		facets.liveness === "retrying" ||
 		isAutomaticAgentFailureContinuationWaiting(summary.automaticAgentFailureContinuation)

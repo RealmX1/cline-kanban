@@ -13578,9 +13578,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				// Skip raw shell sessions; the stall probe is scoped to agent TUIs.
 				continue;
 			}
-			// 针对处于 agent 回合且对话静默接近 Running 静默分层阈值（10 分钟起）的会话，按 60 秒节流探查
+			// 针对处于 agent 回合且对话静默接近 Running 静默分层阈值的非 Codex 会话，按 60 秒节流探查
 			// 独立 pgid 的 shell 工具命令子进程（排除 MCP/harness 常驻辅助进程），避免长跑脚本/测试被误标为静默。
-			if (resolveSessionFacets(entry.summary).turnOwner === "agent") {
+			// Codex 已有更精确的原生后台终端执行读数（readCurrentCodexNativeTurnExecution），跳过通用 ps 探测以免干扰单飞扫描与原生完工判定。
+			if (resolveSessionFacets(entry.summary).turnOwner === "agent" && entry.summary.agentId !== "codex") {
 				const capturedActive = entry.active;
 				const effBaseline =
 					resolveLastEffectiveAgentConversationActivityObservation(entry.summary)?.observedAtMs ??
