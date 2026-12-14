@@ -95,6 +95,7 @@ class FakeTerminalManager implements TerminalSessionService {
 	}));
 	recoverStaleSession = vi.fn(() => createSummary());
 	writeInput = vi.fn<TerminalSessionService["writeInput"]>(() => createSummary());
+	noteUserActivityForIdleRetention = vi.fn<NonNullable<TerminalSessionService["noteUserActivityForIdleRetention"]>>();
 	resize = vi.fn<TerminalSessionService["resize"]>(() => true);
 	pauseOutput = vi.fn(() => true);
 	resumeOutput = vi.fn(() => true);
@@ -103,6 +104,12 @@ class FakeTerminalManager implements TerminalSessionService {
 	emitOutput(taskId: string, data: string): void {
 		for (const listener of this.listenersByTaskId.get(taskId) ?? []) {
 			listener.onOutput?.(Buffer.from(data, "utf8"));
+		}
+	}
+
+	emitExit(taskId: string, code: number | null, details?: { reason?: "inactivity_reclamation" }): void {
+		for (const listener of this.listenersByTaskId.get(taskId) ?? []) {
+			listener.onExit?.(code, details);
 		}
 	}
 }
@@ -1542,6 +1549,33 @@ describe("createTerminalWebSocketBridge", { timeout: TEST_TIMEOUT_MS_COVERING_NI
 
 			await closeSocket(ioSocket.socket);
 			await closeSocket(controlSocketAfterReconnect.socket);
+		});
+
+		it("restore 声明 viewerActivityProtocolVersion=1，接收 declare_viewer_activity 并透传回收退出 reason", async () => {
+			const controlSocket = await openQueuedWebSocket(buildControlUrl("client-viewer-activity"));
+			const restoreMessage = await waitForControlMessage(controlSocket, (message) => message.type === "restore");
+			expect(restoreMessage.type).toBe("restore");
+			if (restoreMessage.type === "restore") {
+				expect(restoreMessage.viewerActivityProtocolVersion).toBe(1);
+			}
+
+			controlSocket.socket.send(JSON.stringify({ type: "declare_viewer_activity", activity: "visible" }));
+			await waitForAssertion(() => {
+				expect(terminalManager.noteUserActivityForIdleRetention).toHaveBeenCalledWith(
+					TASK_ID,
+					"terminal_viewer_visible",
+				);
+			});
+
+			terminalManager.emitExit(TASK_ID, 0, { reason: "inactivity_reclamation" });
+			const exitMessage = await waitForControlMessage(controlSocket, (message) => message.type === "exit");
+			expect(exitMessage).toEqual({
+				type: "exit",
+				code: 0,
+				reason: "inactivity_reclamation",
+			});
+
+			await closeSocket(controlSocket.socket);
 		});
 	});
 });

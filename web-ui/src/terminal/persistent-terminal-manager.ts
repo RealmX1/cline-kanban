@@ -398,6 +398,8 @@ class PersistentTerminal {
 	private renderingSuspended: boolean;
 	private needsSnapshotResync = false;
 	private outputDemandSupported = false;
+	private viewerActivityProtocolSupported = false;
+	private pendingVisibleViewerActivityNotification = false;
 	private outputDemandFallbackToContinuous = false;
 	private suppressAutomaticResumeForOutputDemandRecovery = false;
 	private outputDemandPaused = false;
@@ -724,8 +726,43 @@ class PersistentTerminal {
 	};
 
 	private readonly handleTerminalFocusIn = (): void => {
+		this.recordDiscreteVisibleViewerActivity();
 		this.staleAgentTerminalSessionAutomaticResumeScheduler.evaluateOnUserOpenSignal();
 	};
+
+	private isTerminalCurrentlyVisiblyMounted(): boolean {
+		return this.visibleContainer !== null && this.isMountedContainerVisible && this.documentVisible;
+	}
+
+	private recordDiscreteVisibleViewerActivity(): void {
+		if (!this.isTerminalCurrentlyVisiblyMounted()) {
+			return;
+		}
+		if (
+			this.viewerActivityProtocolSupported &&
+			this.sendControlMessage({ type: "declare_viewer_activity", activity: "visible" })
+		) {
+			this.pendingVisibleViewerActivityNotification = false;
+			return;
+		}
+		this.pendingVisibleViewerActivityNotification = true;
+	}
+
+	private flushPendingVisibleViewerActivityIfSupported(): void {
+		if (!this.pendingVisibleViewerActivityNotification) {
+			return;
+		}
+		if (!this.isTerminalCurrentlyVisiblyMounted()) {
+			this.pendingVisibleViewerActivityNotification = false;
+			return;
+		}
+		if (
+			this.viewerActivityProtocolSupported &&
+			this.sendControlMessage({ type: "declare_viewer_activity", activity: "visible" })
+		) {
+			this.pendingVisibleViewerActivityNotification = false;
+		}
+	}
 
 	// 只有用户此刻真的看着这个终端时才评估自动续跑：可见挂载、标签页可见、已有一份落屏的 restore
 	// （快照空不空是资格判据之一），且没有被预热延迟或进行中的「重新同步画面」抑制。
@@ -763,7 +800,12 @@ class PersistentTerminal {
 		}
 		this.documentVisible = visible;
 		this.renderingSuspended = !visible;
-		if (visible) this.resumeTerminalRestoreAfterRecoverySignal();
+		if (visible) {
+			this.recordDiscreteVisibleViewerActivity();
+			this.resumeTerminalRestoreAfterRecoverySignal();
+		} else {
+			this.pendingVisibleViewerActivityNotification = false;
+		}
 		const resumedUsingOutputDemand = this.updateOutputDemandForVisibility();
 		if (visible && this.needsSnapshotResync && !resumedUsingOutputDemand) {
 			this.needsSnapshotResync = false;
@@ -1617,6 +1659,7 @@ class PersistentTerminal {
 		}
 		const controlSocket = new WebSocket(getTerminalControlWebSocketUrl(this.taskId, this.workspaceId, this.clientId));
 		this.controlSocket = controlSocket;
+		this.viewerActivityProtocolSupported = false;
 		// 建连握手阶段只武装门控不启动快照超时计时，待 controlSocket.onopen 后再开始计算快照等待时间，
 		// 避免跨机握手耗时提前触发 5s 快照恢复超时。
 		if (!this.awaitingRestoreSnapshot) this.beginAwaitingRestoreSnapshotGate({ startTimeoutTimer: false });
@@ -1686,6 +1729,8 @@ class PersistentTerminal {
 				this.beginAwaitingRestoreSnapshotGate();
 				this.chunkedRestoreActive = true;
 				this.outputDemandSupported = true;
+				this.viewerActivityProtocolSupported = begin.viewerActivityProtocolVersion === 1;
+				this.flushPendingVisibleViewerActivityIfSupported();
 				this.outputDemandStreamGenerationId = begin.streamGenerationId;
 				this.outputDemandOutputVersion = -1;
 				this.restoreSnapshotOutputVersion = begin.outputVersion;
@@ -1745,6 +1790,8 @@ class PersistentTerminal {
 				this.browserRestoreParseMs = null;
 				this.cancelPendingOutputAcknowledgement();
 				this.outputDemandSupported = payload.outputDemandProtocolVersion === 1;
+				this.viewerActivityProtocolSupported = payload.viewerActivityProtocolVersion === 1;
+				this.flushPendingVisibleViewerActivityIfSupported();
 				this.outputDemandOutputVersion = payload.outputVersion ?? -1;
 				this.restoreSnapshotOutputVersion = payload.outputVersion ?? 0;
 				this.outputDemandStreamGenerationId = payload.streamGenerationId;
@@ -1819,7 +1866,14 @@ class PersistentTerminal {
 				return;
 			}
 			if (payload.type === "exit") {
-				const label = payload.code == null ? "session exited" : `session exited with code ${payload.code}`;
+				const label =
+					payload.reason === "inactivity_reclamation"
+						? payload.code == null
+							? "session reclaimed after sitting idle"
+							: `session reclaimed after sitting idle (code ${payload.code})`
+						: payload.code == null
+							? "session exited"
+							: `session exited with code ${payload.code}`;
 				void this.enqueueTerminalWrite(`\r\n[kanban] ${label}\r\n`);
 				return;
 			}
@@ -1953,6 +2007,7 @@ class PersistentTerminal {
 		if (this.disposed) {
 			return;
 		}
+		const wasVisiblyMounted = this.isTerminalCurrentlyVisiblyMounted();
 		this.ensureConnected();
 		this.updateAppearance(appearance);
 		this.isMountedContainerVisible = options.isVisible !== false;
@@ -1962,6 +2017,11 @@ class PersistentTerminal {
 		if (this.visibleContainer !== container) {
 			this.visibleContainer = container;
 			container.appendChild(this.hostElement);
+		}
+		if (!wasVisiblyMounted && this.isTerminalCurrentlyVisiblyMounted()) {
+			this.recordDiscreteVisibleViewerActivity();
+		} else if (!this.isTerminalCurrentlyVisiblyMounted()) {
+			this.pendingVisibleViewerActivityNotification = false;
 		}
 		const resumedUsingOutputDemand = this.updateOutputDemandForVisibility();
 		if (this.resizeObserver) {
@@ -2023,6 +2083,7 @@ class PersistentTerminal {
 			return;
 		}
 		this.visibleContainer = null;
+		this.pendingVisibleViewerActivityNotification = false;
 		this.updateOutputDemandForVisibility();
 		this.isMountedContainerVisible = false;
 		// 用户已经离开这个任务：还在等停留时长的自动续跑作废（快速翻卡时沿途的卡都走这里）。

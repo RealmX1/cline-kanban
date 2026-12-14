@@ -180,10 +180,34 @@ export function createAgentSessionResponseGenerationStopObserver(
 	const previousSummaryByObservationKey = new Map<string, RuntimeTaskSessionSummary>();
 	const pendingPersistOperations = new Set<Promise<unknown>>();
 
-	const trackPersistOperation = (operation: Promise<unknown>, context: { workspaceId: string; taskId: string }) => {
+	const trackPersistOperation = (
+		operation: Promise<unknown>,
+		context: {
+			workspaceId: string;
+			taskId: string;
+			observationKey: string;
+			previousSummary: RuntimeTaskSessionSummary | null;
+			observedSummary: RuntimeTaskSessionSummary;
+		},
+	) => {
 		const tracked = operation.catch((error: unknown) => {
+			// 落库失败时按保留身份回滚观察基线（即使期间有普通字段刷新替换了 summary 对象引用），
+			// 保证下一次观测重试落盘，不让内存基线永久领先于磁盘账本。
+			const currentRecorded = previousSummaryByObservationKey.get(context.observationKey);
+			if (
+				currentRecorded !== undefined &&
+				isAgentSessionRetentionDeadlineBearing(currentRecorded) ===
+					isAgentSessionRetentionDeadlineBearing(context.observedSummary) &&
+				isSameRetentionIdentity(currentRecorded, context.observedSummary)
+			) {
+				if (context.previousSummary === null) {
+					previousSummaryByObservationKey.delete(context.observationKey);
+				} else {
+					previousSummaryByObservationKey.set(context.observationKey, context.previousSummary);
+				}
+			}
 			// 落库失败绝不能掀翻 summary 广播链路：记下来，下一次边沿会再试。
-			options.onPersistError?.(error, context);
+			options.onPersistError?.(error, { workspaceId: context.workspaceId, taskId: context.taskId });
 		});
 		pendingPersistOperations.add(tracked);
 		void tracked.finally(() => {
@@ -205,7 +229,13 @@ export function createAgentSessionResponseGenerationStopObserver(
 			if (transition.kind === "none") {
 				return;
 			}
-			const context = { workspaceId, taskId: summary.taskId };
+			const context = {
+				workspaceId,
+				taskId: summary.taskId,
+				observationKey,
+				previousSummary,
+				observedSummary: summary,
+			};
 			if (transition.kind === "supersede_retention_deadlines") {
 				trackPersistOperation(supersedeRetentionDeadlines(workspaceId, summary.taskId, nowMs), context);
 				return;
