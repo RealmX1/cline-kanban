@@ -16,7 +16,8 @@ import { computeX509CertificateRawSha256Fingerprint } from "./peer-kanban-instan
 // - 挂起的 TLS 握手受握手超时与请求级 AbortSignal 双重约束，避免本地隧道黑洞导致 socket 永久泄漏；
 // - 自动遵守 RFC 6066：当目标主机为裸 IP（如 127.0.0.1 / 100.96.53.77）时不发送 IP 字面量作为 TLS SNI。
 
-const DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS = 10_000;
+// 跨洋 / DERP 转发链路冷 TLS 1.3 握手实测可达 8.75s，给足余量避免抖动即反复断连。
+const DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS = 15_000;
 
 export class PeerKanbanInstanceTlsCertificateMismatchError extends Error {
 	constructor(

@@ -4155,6 +4155,13 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 		.input(relationModelingEditorDraftReadRequestSchema)
 		.output(referenceRelationModelingEditorDraftSchema.nullable())
 		.query(async ({ ctx, input }) => {
+			if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message:
+						"这个功能暂不支持其他设备上的项目（workUnit.readRelationModelingEditorDraft）；请在项目所属的设备上操作。",
+				});
+			}
 			const draft = await ctx.workUnitRelationReadApi.readRelationModelingEditorDraft(input);
 			if (!draft?.createdTaskId || !ctx.taskEditorCreationSubmissionApi) return draft;
 			const migrated = await ctx.taskEditorCreationSubmissionApi.migrateLegacyDraft(input.workspaceId, draft);
@@ -4164,7 +4171,16 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 	saveRelationModelingEditorDraft: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(relationModelingEditorDraftSaveRequestSchema)
 		.output(z.object({ saved: z.boolean() }))
-		.mutation(({ ctx, input }) => ctx.workUnitRelationReadApi.saveRelationModelingEditorDraft(input)),
+		.mutation(({ ctx, input }) => {
+			if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message:
+						"这个功能暂不支持其他设备上的项目（workUnit.saveRelationModelingEditorDraft）；请在项目所属的设备上操作。",
+				});
+			}
+			return ctx.workUnitRelationReadApi.saveRelationModelingEditorDraft(input);
+		}),
 	getRelationModelingPreview: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(relationModelingPreviewRequestSchema)
 		.output(relationModelingPreviewResponseSchema)

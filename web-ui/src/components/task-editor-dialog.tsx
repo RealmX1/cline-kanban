@@ -756,8 +756,15 @@ export function TaskEditorDialogForm({
 	const submissionOperationTokenRef = useRef<symbol | null>(null);
 	const [isTaskEditorPersisting, setIsTaskEditorPersisting] = useState(false);
 
+	// 关系建模只在本机项目生效：若窗口从远端项目打开后用户改选了本机项目，必须切到本机 targetWorkspaceId；
+	// 若当前目标本身是远端项目，同样传入远端 targetWorkspaceId 让 hook 直接就绪并跳过全部本机草稿/预览查询。
+	const relationModelingWorkspaceId = targetIsProjectOfAnotherKanbanInstance
+		? targetWorkspaceId
+		: editorSessionWorkspaceId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(editorSessionWorkspaceId)
+			? targetWorkspaceId
+			: editorSessionWorkspaceId;
 	const relationModeling = useReferenceRelationModelingEditor({
-		workspaceId: editorSessionWorkspaceId,
+		workspaceId: relationModelingWorkspaceId,
 		taskId: taskEditorMode === "edit" ? editingTaskId : null,
 		draftTaskTitle: taskName || "待创建任务",
 		draftTaskPrompt: promptDraft,
@@ -2712,11 +2719,11 @@ export function TaskEditorDialogForm({
 												label: "关系建模",
 												content: (
 													<ReferenceRelationModelingEditor
-														key={workspaceId}
+														key={relationModelingWorkspaceId ?? workspaceId}
 														controller={relationModeling}
 														presentation="task_editor"
 														clipboardSelectionRequest={clipboardTaskReference.selectionRequest}
-														workspaceId={workspaceId}
+														workspaceId={relationModelingWorkspaceId ?? workspaceId}
 														targetWorkspaceId={targetWorkspaceId}
 														taskId={taskEditorMode === "edit" ? editingTaskId : null}
 														rootTitle={taskName || "待创建任务"}

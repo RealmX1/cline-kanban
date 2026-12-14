@@ -1,3 +1,4 @@
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRecoverableForegroundRead } from "@/expanded-foreground-view/use-recoverable-foreground-read";
 import { fetchTaskVisualizationArtifacts } from "@/runtime/task-visualization-query";
@@ -30,7 +31,10 @@ export function useTaskVisualizationArtifacts({
 	onAutomaticPreview?: () => void;
 	isAutomaticPreviewForegroundEligible?: boolean;
 }) {
-	const identity = JSON.stringify([workspaceId, taskId]);
+	// 可视化产物接口目前仅支持本机项目（对端不转发），远端项目直接停用查询与浏览器上下文声明。
+	const localWorkspaceId =
+		workspaceId !== null && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId) ? workspaceId : null;
+	const identity = JSON.stringify([localWorkspaceId, taskId]);
 	const activeIdentity = useRef(identity);
 	activeIdentity.current = identity;
 	const readArtifacts = useCallback(
@@ -40,7 +44,7 @@ export function useTaskVisualizationArtifacts({
 			return new Promise<Awaited<ReturnType<typeof fetchTaskVisualizationArtifacts>>>((resolve, reject) => {
 				const cancelRead = () => reject(new DOMException("清单读取已取消或超时，请重试。", "AbortError"));
 				signal.addEventListener("abort", cancelRead, { once: true });
-				fetchTaskVisualizationArtifacts(workspaceId ?? "", taskId, signal).then(
+				fetchTaskVisualizationArtifacts(localWorkspaceId ?? "", taskId, signal).then(
 					(value) => {
 						signal.removeEventListener("abort", cancelRead);
 						resolve(value);
@@ -52,7 +56,7 @@ export function useTaskVisualizationArtifacts({
 				);
 			});
 		},
-		[workspaceId, taskId],
+		[localWorkspaceId, taskId],
 	);
 	const {
 		value: artifactList,
@@ -62,7 +66,7 @@ export function useTaskVisualizationArtifacts({
 	} = useRecoverableForegroundRead({
 		identity,
 		read: readArtifacts,
-		enabled: Boolean(workspaceId),
+		enabled: Boolean(localWorkspaceId),
 	});
 	const [selectionState, setSelection] = useState<{ identity: string; selection: TaskVisualizationSelection | null }>({
 		identity,
@@ -108,15 +112,15 @@ export function useTaskVisualizationArtifacts({
 	const onAutomaticPreviewRef = useRef(onAutomaticPreview);
 	onAutomaticPreviewRef.current = onAutomaticPreview;
 	useEffect(() => {
-		if (!workspaceId || !observeBrowser) return;
+		if (!localWorkspaceId || !observeBrowser) return;
 		declareTaskVisualizationBrowserContext(
-			workspaceId,
+			localWorkspaceId,
 			taskId,
 			isAutomaticPreviewForegroundEligible && document.visibilityState === "visible" && document.hasFocus(),
 		);
 		if (!isAutomaticPreviewForegroundEligible && automaticPreview.current)
 			failAutomaticPreview(undefined, "已切换到其他前台视图，自动预览已取消。");
-	}, [workspaceId, taskId, observeBrowser, isAutomaticPreviewForegroundEligible, failAutomaticPreview]);
+	}, [localWorkspaceId, taskId, observeBrowser, isAutomaticPreviewForegroundEligible, failAutomaticPreview]);
 	const refreshArtifacts = useCallback(() => {
 		if (activeIdentity.current !== identity) return;
 		refresh();
@@ -149,7 +153,7 @@ export function useTaskVisualizationArtifacts({
 	}, [identity]);
 	useEffect(() => {
 		const unsubscribe = subscribeToTaskVisualizationBrowserEvents((message) => {
-			if (message.workspaceId !== workspaceId) return;
+			if (!localWorkspaceId || message.workspaceId !== localWorkspaceId) return;
 			if (message.type === "stream_disconnected") {
 				failAutomaticPreview(undefined, "连接中断，已取消自动预览，请手动重试。");
 				return;
@@ -230,13 +234,13 @@ export function useTaskVisualizationArtifacts({
 			void refreshArtifacts();
 			onAutomaticPreviewRef.current?.();
 		});
-		if (!workspaceId || !observeBrowser)
+		if (!localWorkspaceId || !observeBrowser)
 			return () => {
 				unsubscribe();
 			};
 		const declare = (hasInteraction = false) =>
 			declareTaskVisualizationBrowserContext(
-				workspaceId,
+				localWorkspaceId,
 				taskId,
 				automaticPreviewForegroundEligibleRef.current &&
 					document.visibilityState === "visible" &&
@@ -272,12 +276,16 @@ export function useTaskVisualizationArtifacts({
 			document.removeEventListener("visibilitychange", onVisibility);
 			window.removeEventListener("focus", onInteraction);
 			window.removeEventListener("blur", onVisibility);
-			declareTaskVisualizationBrowserContext(workspaceId, null, false);
+			declareTaskVisualizationBrowserContext(localWorkspaceId, null, false);
 		};
-	}, [workspaceId, taskId, identity, observeBrowser, refreshArtifacts, failAutomaticPreview]);
+	}, [localWorkspaceId, taskId, identity, observeBrowser, refreshArtifacts, failAutomaticPreview]);
 	const selectArtifact = useCallback(
 		(artifact: TaskVisualizationArtifact) => {
-			if (activeIdentity.current !== identity || artifact.workspaceId !== workspaceId || artifact.taskId !== taskId)
+			if (
+				activeIdentity.current !== identity ||
+				artifact.workspaceId !== localWorkspaceId ||
+				artifact.taskId !== taskId
+			)
 				return;
 			if (automaticPreview.current) acknowledgeTaskVisualizationPreview(automaticPreview.current, "dismissed");
 			automaticPreview.current = null;
@@ -292,7 +300,7 @@ export function useTaskVisualizationArtifacts({
 				},
 			});
 		},
-		[identity, workspaceId, taskId],
+		[identity, localWorkspaceId, taskId],
 	);
 	const ensureDefaultSelection = useCallback(() => {
 		if (

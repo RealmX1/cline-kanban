@@ -51,9 +51,9 @@ describe("useDeferredRestorationHarnessNotifications 的切任务隔离", () => 
 	let previousActEnvironment: boolean | undefined;
 	let latestHookResult: HookResult | null;
 
-	function HookHarness({ taskId }: { taskId: string }): null {
+	function HookHarness({ workspaceId = WORKSPACE_ID, taskId }: { workspaceId?: string | null; taskId: string }): null {
 		latestHookResult = useDeferredRestorationHarnessNotifications({
-			workspaceId: WORKSPACE_ID,
+			workspaceId,
 			taskId,
 			isEnabled: true,
 		});
@@ -190,5 +190,22 @@ describe("useDeferredRestorationHarnessNotifications 的切任务隔离", () => 
 
 		expect(releaseDeferredRestorationHarnessNotificationsMock).toHaveBeenCalledTimes(1);
 		expect(releaseDeferredRestorationHarnessNotificationsMock).toHaveBeenCalledWith(WORKSPACE_ID, NEXT_TASK_ID);
+	});
+
+	it("远端限定项目 ID 跳过拉取、轮询与放行请求", async () => {
+		await act(async () => {
+			root?.render(
+				createElement(HookHarness, {
+					workspaceId: "kimqcvgglqm5~lease-your-mac",
+					taskId: PREVIOUS_TASK_ID,
+				}),
+			);
+		});
+		await act(async () => {
+			requireHookResult().releaseDeferredNotifications();
+		});
+		expect(fetchDeferredRestorationHarnessNotificationsMock).not.toHaveBeenCalled();
+		expect(releaseDeferredRestorationHarnessNotificationsMock).not.toHaveBeenCalled();
+		expect(requireHookResult().deferredNotifications).toEqual([]);
 	});
 });

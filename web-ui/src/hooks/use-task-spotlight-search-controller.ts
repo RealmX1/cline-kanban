@@ -120,6 +120,8 @@ export interface UseTaskSpotlightSearchControllerInput {
 	board: BoardData;
 	currentProjectId: string | null;
 	currentProjectName: string | null;
+	/** 本地 board 与 sessions 是否已经水合为 currentProjectId 的真实数据；未水合时禁止将旧 board 冠名给新项目。 */
+	isCurrentProjectBoardHydrated?: boolean;
 	/** 当前项目的默认 agent（runtime config 的 selectedAgentId）；用于补全没有 per-task 覆盖的行。 */
 	currentProjectDefaultAgentId: RuntimeAgentId | null;
 	/** 当前 workspace 的会话摘要（taskId → summary）。**只对当前项目可得**，跨项目行结构性没有。 */
@@ -328,6 +330,7 @@ export function useTaskSpotlightSearchController({
 	board,
 	currentProjectId,
 	currentProjectName,
+	isCurrentProjectBoardHydrated = true,
 	currentProjectDefaultAgentId,
 	taskSessionSummariesByTaskId,
 	canOpen,
@@ -431,7 +434,7 @@ export function useTaskSpotlightSearchController({
 
 	const stableDocumentsCacheRef = useRef<StableDocumentsCache>({ signature: "", documents: [] });
 	const currentProjectDocuments = useMemo(() => {
-		if (!isOpen || !currentProjectId) {
+		if (!isOpen || !currentProjectId || !isCurrentProjectBoardHydrated) {
 			return EMPTY_DOCUMENTS;
 		}
 		const nextDocuments = buildTaskBoardSearchDocuments(board, {
@@ -445,7 +448,14 @@ export function useTaskSpotlightSearchController({
 		}
 		stableDocumentsCacheRef.current = { signature: nextSignature, documents: nextDocuments };
 		return nextDocuments;
-	}, [isOpen, board, currentProjectId, currentProjectName, taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance]);
+	}, [
+		isOpen,
+		board,
+		currentProjectId,
+		currentProjectName,
+		isCurrentProjectBoardHydrated,
+		taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance,
+	]);
 
 	// 跨项目索引可能是在迁出之前读到的（弹层开着时不刷新）：同样按「已有接续卡的来源卡」过滤。
 	const crossProjectDocuments = useMemo(() => {
@@ -476,7 +486,7 @@ export function useTaskSpotlightSearchController({
 		overlayByTaskId: EMPTY_TASK_SESSION_OVERLAY,
 	});
 	const taskSessionOverlayByTaskId = useMemo(() => {
-		if (!isOpen) {
+		if (!isOpen || !isCurrentProjectBoardHydrated) {
 			return EMPTY_TASK_SESSION_OVERLAY;
 		}
 		const nextOverlay = buildTaskSessionOverlay(board, taskSessionSummariesByTaskId);
@@ -486,7 +496,7 @@ export function useTaskSpotlightSearchController({
 		}
 		stableTaskSessionOverlayCacheRef.current = { signature: nextSignature, overlayByTaskId: nextOverlay };
 		return nextOverlay;
-	}, [isOpen, board, taskSessionSummariesByTaskId]);
+	}, [isOpen, isCurrentProjectBoardHydrated, board, taskSessionSummariesByTaskId]);
 
 	/**
 	 * 取一篇文档对应的会话叠加项。**先比 projectId 再取 taskId**：taskId 只在单个 board 内唯一，
@@ -494,12 +504,12 @@ export function useTaskSpotlightSearchController({
 	 */
 	const resolveTaskSessionOverlayEntry = useCallback(
 		(document: TaskBoardSearchDocument): TaskSessionOverlayEntry | null => {
-			if (document.projectId !== currentProjectId) {
+			if (!isCurrentProjectBoardHydrated || document.projectId !== currentProjectId) {
 				return null;
 			}
 			return taskSessionOverlayByTaskId.get(document.taskId) ?? null;
 		},
-		[currentProjectId, taskSessionOverlayByTaskId],
+		[currentProjectId, isCurrentProjectBoardHydrated, taskSessionOverlayByTaskId],
 	);
 
 	/**
@@ -508,12 +518,12 @@ export function useTaskSpotlightSearchController({
 	 */
 	const resolveAgentConversationProgressAtEpochMs = useCallback(
 		(document: TaskBoardSearchDocument): number | null => {
-			if (document.projectId !== currentProjectId) {
+			if (!isCurrentProjectBoardHydrated || document.projectId !== currentProjectId) {
 				return document.crossProjectAgentConversationProgressAtEpochMs;
 			}
 			return resolveTaskSessionOverlayEntry(document)?.agentConversationProgressAtEpochMs ?? null;
 		},
-		[currentProjectId, resolveTaskSessionOverlayEntry],
+		[currentProjectId, isCurrentProjectBoardHydrated, resolveTaskSessionOverlayEntry],
 	);
 
 	/**
@@ -579,7 +589,7 @@ export function useTaskSpotlightSearchController({
 					agentId: resolveEffectiveAgentId(result.document),
 					taskLastModifiedAtEpochMs: result.document.taskLastModifiedAtEpochMs,
 					sessionActivityCategory:
-						result.document.projectId === currentProjectId
+						isCurrentProjectBoardHydrated && result.document.projectId === currentProjectId
 							? (resolveTaskSessionOverlayEntry(result.document)?.sessionActivityCategory ?? "no_live_session")
 							: null,
 				}),
@@ -588,6 +598,7 @@ export function useTaskSpotlightSearchController({
 			currentProjectId,
 			filterEvaluationNowEpochMs,
 			filterSelection,
+			isCurrentProjectBoardHydrated,
 			orderedResults,
 			resolveEffectiveAgentId,
 			resolveTaskSessionOverlayEntry,
