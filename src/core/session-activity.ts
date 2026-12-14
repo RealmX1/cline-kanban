@@ -523,12 +523,16 @@ function mergeAgentConversationActivityProjections(
 		if (incomingCacheReference.antigravityNativeResponse) {
 			if (incomingCacheReference.antigravityNativeResponse.nativeSessionId === currentAntigravityNativeSessionId)
 				cacheReference = selectLatestAntigravityNativePromptCacheReference(cacheReference, incomingCacheReference);
-		} else if (merged.agentId !== "antigravity") {
+		} else if (
+			merged.agentId !== "antigravity" ||
+			incomingCacheReference.evidenceKind ===
+				"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+		) {
 			const normalized =
 				incomingCacheReference.observedAtMs > merged.updatedAt
 					? { ...incomingCacheReference, observedAtMs: merged.updatedAt }
 					: incomingCacheReference;
-			if (!cacheReference || normalized.observedAtMs > cacheReference.observedAtMs) cacheReference = normalized;
+			if (!cacheReference || normalized.observedAtMs >= cacheReference.observedAtMs) cacheReference = normalized;
 		}
 	}
 	if (

@@ -176,6 +176,13 @@ export function selectLatestAntigravityNativePromptCacheReference(
 	const incomingResponse = incoming.antigravityNativeResponse;
 	if (!incomingResponse) return previous;
 	if (
+		!previousResponse &&
+		previous?.evidenceKind ===
+			"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+	) {
+		return incoming.observedAtMs > previous.observedAtMs ? incoming : previous;
+	}
+	if (
 		!previousResponse ||
 		previousResponse.nativeSessionId !== incomingResponse.nativeSessionId ||
 		incomingResponse.stepIndex > previousResponse.stepIndex

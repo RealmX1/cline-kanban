@@ -374,6 +374,7 @@ import {
 	PreLaunchGateRejectedError,
 	PtyAgentProcessConfirmedNotSpawnedError,
 } from "./pty-agent-process-confirmed-not-spawned-error";
+import type { PtyMaintenanceCompactionHost } from "./pty-idle-compaction-executor";
 import { type PtyExitEvent, PtySession } from "./pty-session";
 import { reduceSessionTransition, type SessionTransitionEvent } from "./session-state-machine";
 import type { StashTaskTerminalInputBoxIntoPromptLibraryRequest } from "./stash-task-terminal-input-box-into-prompt-library";
@@ -1689,6 +1690,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	private readonly activeProcessesToldAboutTaskExecutionFence = new WeakSet<ActiveProcessState>();
+	private readonly maintenanceIdleCompactionInFlightByActiveProcess = new WeakSet<ActiveProcessState>();
 
 	// 会话所属的看板任务：协作会话取元数据里的宿主卡，卡片详情 shell 取前缀后的卡片 ID，其余就是会话 ID 本身。
 	private resolveTaskExecutionFenceOfSession(
@@ -8441,6 +8443,20 @@ export class TerminalSessionManager implements TerminalSessionService {
 				active.antigravityPendingAskQuestionAnchor !== null &&
 				status.event.type === "hook.to_in_progress" &&
 				resolveSessionFacets(entry.summary).userTurnKind === "question";
+			const isBenignMaintenanceStatus =
+				status.terminalState === "working" ||
+				status.terminalState === "tool_use" ||
+				status.terminalState === "initializing" ||
+				(status.terminalState === "idle" &&
+					status.event.type === "agent.terminal-status-user-turn" &&
+					status.event.reviewReason === "hook");
+			const maintenanceInFlight = this.maintenanceIdleCompactionInFlightByActiveProcess.has(active);
+			if (maintenanceInFlight && !isBenignMaintenanceStatus) {
+				// 压缩期间若出现真实的权限确认、提问、认证或错误态，立即解除静默抑制，避免吞掉需用户介入的事件。
+				this.maintenanceIdleCompactionInFlightByActiveProcess.delete(active);
+			}
+			const suppressStateTransitionDuringMaintenanceIdleCompaction =
+				maintenanceInFlight && isBenignMaintenanceStatus;
 			if (
 				startup?.composerReady &&
 				startup.awaitingInitialConversation &&
@@ -8448,7 +8464,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			) {
 				// A fresh empty composer (or newly opened seeded session) is a launch signal while the initial prompt is on its way.
 				this.applySessionEvent(entry, { type: "hook.to_in_progress" });
-			} else if (!suppressManualReviewBounceFromPassiveIdleBackgroundWork && !suppressAskQuestionBounceToRunning) {
+			} else if (
+				!suppressManualReviewBounceFromPassiveIdleBackgroundWork &&
+				!suppressAskQuestionBounceToRunning &&
+				!suppressStateTransitionDuringMaintenanceIdleCompaction
+			) {
 				this.applySessionEvent(entry, status.event, undefined, fromCatchUp);
 			}
 			if (startupPromptWaitingForAuthentication !== null)
@@ -8468,7 +8488,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			backgroundWorkClearedAtMs !== null &&
 			wasUserTurnBeforeStatus &&
 			resolveSessionFacets(entry.summary).turnOwner === "user" &&
-			!isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+			!isParkedAwaitingDispatchedBackgroundWork(entry.summary) &&
+			!this.maintenanceIdleCompactionInFlightByActiveProcess.has(active)
 		) {
 			const previousIdleRetentionStarted = entry.summary.currentAgentProcessUserTurnIdleRetentionStarted ?? null;
 			updateSummary(entry, {
@@ -9219,6 +9240,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.retainTerminalInputDuringCodexDraftStash(taskId, data);
 			return cloneSummary(entry.summary);
 		}
+		this.maintenanceIdleCompactionInFlightByActiveProcess.delete(entry.active);
 		this.cancelRequestedTaskSessionResumeWaitingForNativeConversationIdentity(entry);
 		if (
 			entry.summary.agentId === "antigravity" &&
@@ -10675,6 +10697,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!isAgentSessionRetentionDeadlineBearing(entry.summary)) return false;
 		const active = entry.active;
 		if (!active) return true;
+		// 静默维护型空闲压缩正在执行时，禁止回收执行器在最后一道同步闸门强杀进程。
+		if (this.maintenanceIdleCompactionInFlightByActiveProcess.has(active)) {
+			return false;
+		}
 		if (record.retentionAnchorKind === "agent_response_generation_stopped") {
 			const latestHumanActivityAt = this.resolveLatestHumanActivityAt(active);
 			if (latestHumanActivityAt !== null && latestHumanActivityAt > record.retentionAnchorAt) {
@@ -11621,6 +11647,118 @@ export class TerminalSessionManager implements TerminalSessionService {
 	// 记一次「主对话向模型发出请求」（Cache warm 倒计时起点）。判定由 hooks-api 经
 	// classifyHookEventAsMainAgentConversationModelRequestDispatch 做完，本方法只如实落值；单调性由
 	// mergeSummaryWithFacets 里的 reducer 保证。值没变（同一毫秒重复投递）就不广播。
+	isMaintenanceIdleCompactionInFlight(taskId: string): boolean {
+		const active = this.entries.get(taskId)?.active;
+		return Boolean(active && this.maintenanceIdleCompactionInFlightByActiveProcess.has(active));
+	}
+
+	setMaintenanceIdleCompactionInFlight(taskId: string, inFlight: boolean): void {
+		const active = this.entries.get(taskId)?.active;
+		if (!active) return;
+		if (inFlight) {
+			this.maintenanceIdleCompactionInFlightByActiveProcess.add(active);
+		} else {
+			this.maintenanceIdleCompactionInFlightByActiveProcess.delete(active);
+		}
+	}
+
+	createPtyMaintenanceCompactionHost(): PtyMaintenanceCompactionHost {
+		return {
+			isSessionEligibleAndComposerEmptyForSilentCompaction: async (taskId) => {
+				const entry = this.entries.get(taskId);
+				const active = entry?.active;
+				if (!entry || !active) {
+					return { eligible: false, reason: "session_not_live", detail: "Active PTY session is not present." };
+				}
+				const facets = resolveSessionFacets(entry.summary);
+				if (facets.liveness !== "live" || facets.turnOwner !== "user" || facets.userTurnKind !== "review") {
+					return {
+						eligible: false,
+						reason: "native_execution_still_active",
+						detail: "Session is no longer in live review user turn.",
+					};
+				}
+				if (entry.summary.agentId === "antigravity") {
+					if (
+						active.antigravityLastTerminalState !== "idle" ||
+						hasActiveAntigravityNativeBackgroundWork(active.antigravityNativeBackgroundWorkObservation)
+					) {
+						return {
+							eligible: false,
+							reason: "native_execution_still_active",
+							detail: `Antigravity terminal state is ${active.antigravityLastTerminalState ?? "unknown"}.`,
+						};
+					}
+				}
+				if (
+					active.lastUserInputAt !== null &&
+					now() - active.lastUserInputAt < HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS
+				) {
+					return {
+						eligible: false,
+						reason: "composer_occupied",
+						detail: "Human recently typed in terminal; skipping silent idle compaction.",
+					};
+				}
+				const occupancy = await this.resolveTaskTerminalInputBoxOccupancy(taskId);
+				// 严格 fail-closed：必须明确确认输入框为空（读屏确证空框，或输入侧跟踪具备已知空框基线且无未提交输入）。
+				// Antigravity 尚无独立读屏语法，若重启接管导致输入侧基线未知，绝不盲注 `/compact` 以免误发人类草稿。
+				const composerConfirmedEmpty =
+					occupancy !== null &&
+					!occupancy.hasUncommittedInput &&
+					occupancy.screenReadingSaysNonEmpty !== true &&
+					(occupancy.screenReadingSaysNonEmpty === false ||
+						occupancy.inputSideByteTrackingHasKnownEmptyBaselineForCurrentComposition === true);
+				if (!composerConfirmedEmpty) {
+					return {
+						eligible: false,
+						reason: "composer_occupied",
+						detail:
+							"Terminal composer is non-empty or empty baseline is unknown; refusing to disturb potential human draft.",
+					};
+				}
+				return { eligible: true };
+			},
+			setMaintenanceIdleCompactionInFlight: (taskId, inFlight) => {
+				this.setMaintenanceIdleCompactionInFlight(taskId, inFlight);
+			},
+			isMaintenanceIdleCompactionStillInFlight: (taskId) => this.isMaintenanceIdleCompactionInFlight(taskId),
+			markComposerUnknownAfterInterruptedMaintenancePaste: (taskId) => {
+				const active = this.entries.get(taskId)?.active;
+				if (!active) return;
+				active.inputBoxOccupancyTracker.inputSideByteTrackingHasKnownEmptyBaselineForCurrentComposition = false;
+			},
+			writeRawMaintenanceTerminalBytes: (taskId, bytes) => {
+				const active = this.entries.get(taskId)?.active;
+				if (!active) return false;
+				return this.writeAdmittedTaskTerminalBytes(taskId, active, "new_task_input", bytes);
+			},
+			isAntigravityTerminalIdleWithNoBackgroundWork: (taskId) => {
+				const active = this.entries.get(taskId)?.active;
+				if (!active) return false;
+				return (
+					active.antigravityLastTerminalState === "idle" &&
+					!hasActiveAntigravityNativeBackgroundWork(active.antigravityNativeBackgroundWorkObservation)
+				);
+			},
+			recordSilentIdleCompactionCompleted: (taskId, contextTokensAfter, observedAtMs) => {
+				this.recordMainAgentConversationModelRequestDispatch(
+					taskId,
+					"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request",
+					contextTokensAfter ?? undefined,
+					observedAtMs,
+				);
+				this.recordEffectiveAgentConversationActivity(taskId, {
+					observedAtMs,
+					evidenceKind: "agent_lifecycle_hook_event",
+					activityKind: "context_compaction",
+					eventId: `idle-compaction:${taskId}:${observedAtMs}`,
+				});
+			},
+		};
+	}
+
+	// 压缩完成（PostCompact）的观测入口
 	recordMainAgentConversationModelRequestDispatch(
 		taskId: string,
 		evidenceKind: RuntimeMainAgentConversationModelRequestDispatchEvidenceKind,

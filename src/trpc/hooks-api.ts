@@ -880,7 +880,19 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 				manager.completeRestorationHarnessGeneratedTaskNotificationInterceptionAfterExplicitUserTurn?.(taskId);
 			}
 
+			// 若后台静默空闲压缩期间收到真实的模态待答（提问/权限/计划审批）或错误事件，
+			// 在常规状态转换门之前立即解除静默并允许进入对应待答态，避免因会话仍停在 user/review 被转换门吞掉。
+			const realModalOrErrorArrivedDuringMaintenanceCompaction =
+				manager.isMaintenanceIdleCompactionInFlight?.(taskId) === true &&
+				(Boolean(body.agentRaisedUserQuestion) ||
+					Boolean(body.agentRaisedToolPermission) ||
+					(event === "to_review" && userTurnKindOverride !== null));
+			if (realModalOrErrorArrivedDuringMaintenanceCompaction) {
+				manager.setMaintenanceIdleCompactionInFlight?.(taskId, false);
+			}
+
 			if (
+				!realModalOrErrorArrivedDuringMaintenanceCompaction &&
 				!canTransitionTaskForHookEvent(summaryForHookTransition, event, userTurnKindOverride, body.metadata) &&
 				!completedCurrentUnacceptedPromptSubmission
 			) {
@@ -957,6 +969,24 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 						error: "生命周期事件应用前会话归属已变化。",
 					};
 				}
+			}
+			// 仅在后台静默空闲压缩期间抑制无模态待答/无错误的常规回合边界事件；
+			// 若压缩期间出现真实提问、权限确认、计划审批或错误，则解除静默标记并按正常路径持久化与展示。
+			if (manager.isMaintenanceIdleCompactionInFlight?.(taskId)) {
+				const isBenignMaintenanceHookTransition =
+					(event === "to_in_progress" || (event === "to_review" && userTurnKindOverride === null)) &&
+					!body.agentRaisedUserQuestion &&
+					!body.agentRaisedToolPermission;
+				if (isBenignMaintenanceHookTransition) {
+					await recordNotificationSignalDecision(
+						notificationCandidateId,
+						"suppressed_during_maintenance_idle_compaction",
+						{},
+						true,
+					);
+					return respondAfterRememberingAppliedHookDelivery(identityPersistenceResponse);
+				}
+				manager.setMaintenanceIdleCompactionInFlight?.(taskId, false);
 			}
 			let transitionedSummary =
 				event === "to_review"

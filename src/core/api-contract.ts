@@ -4915,6 +4915,68 @@ export const DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY = "worktrees_and_regis
 export const runtimeAgentWorkspaceTrustPolicySchema = z.enum(["worktrees_and_registered_projects", "allow_all"]);
 export type RuntimeAgentWorkspaceTrustPolicy = z.infer<typeof runtimeAgentWorkspaceTrustPolicySchema>;
 
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_MODE = "off" as const;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS = 250_000;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES = 6;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE =
+	"deterministic_and_lightweight_classifier" as const;
+
+export const runtimeIdleContextCompactionModeSchema = z.enum(["off", "dry_run", "enabled"]);
+export type RuntimeIdleContextCompactionMode = z.infer<typeof runtimeIdleContextCompactionModeSchema>;
+
+export const runtimeIdleContextCompactionAwaitingUserReplyGuardModeSchema = z.enum([
+	"deterministic_and_lightweight_classifier",
+	"deterministic_only",
+]);
+export type RuntimeIdleContextCompactionAwaitingUserReplyGuardMode = z.infer<
+	typeof runtimeIdleContextCompactionAwaitingUserReplyGuardModeSchema
+>;
+
+export const runtimeIdleContextCompactionHarnessOverrideSchema = z.object({
+	enabled: z.boolean().optional(),
+	minContextTokens: z.number().int().min(10_000).max(2_000_000).optional(),
+	idleMinutesOverride: z.number().int().min(1).max(720).nullable().optional(),
+});
+export type RuntimeIdleContextCompactionHarnessOverride = z.infer<
+	typeof runtimeIdleContextCompactionHarnessOverrideSchema
+>;
+
+export const runtimeIdleContextCompactionConfigSchema = z.object({
+	mode: runtimeIdleContextCompactionModeSchema.default(DEFAULT_IDLE_CONTEXT_COMPACTION_MODE),
+	defaultMinContextTokens: z
+		.number()
+		.int()
+		.min(10_000)
+		.max(2_000_000)
+		.default(DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS),
+	leadTimeBeforeExpiryMinutes: z
+		.number()
+		.int()
+		.min(1)
+		.max(60)
+		.default(DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES),
+	awaitingUserReplyGuardMode: runtimeIdleContextCompactionAwaitingUserReplyGuardModeSchema.default(
+		DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+	),
+	harnessOverrides: z
+		.partialRecord(runtimeAgentIdSchema, runtimeIdleContextCompactionHarnessOverrideSchema)
+		.refine((overrides) => !Object.hasOwn(overrides, "cline"), {
+			message: "Retired agent 'cline' cannot be configured for idle context compaction.",
+		})
+		.default({}),
+});
+export type RuntimeIdleContextCompactionConfig = z.infer<typeof runtimeIdleContextCompactionConfigSchema>;
+
+export function createDefaultRuntimeIdleContextCompactionConfig(): RuntimeIdleContextCompactionConfig {
+	return {
+		mode: DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
+		defaultMinContextTokens: DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
+		leadTimeBeforeExpiryMinutes: DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
+		awaitingUserReplyGuardMode: DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+		harnessOverrides: {},
+	};
+}
+
 export const runtimeConfigResponseSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
@@ -4924,6 +4986,7 @@ export const runtimeConfigResponseSchema = z.object({
 	// 当全局 config.json 尚未显式配置该键、且宿主进程环境里存在非空 AGY_CLI_AUTO_COMPACT_OVERRIDE 时暴露给界面，
 	// 让设置页展示真实生效值并允许用户直接显式保存以覆盖宿主变量。
 	antigravityAutoCompactOverrideAmbientEnvValue: z.string().nullable().optional(),
+	idleContextCompaction: runtimeIdleContextCompactionConfigSchema.optional(),
 	selectedAgentId: runtimeAgentIdSchema,
 	selectedShortcutLabel: z.string().nullable(),
 	agentAutonomousModeEnabled: z.boolean(),
@@ -4960,6 +5023,7 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
 	agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
 	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
+	idleContextCompaction: runtimeIdleContextCompactionConfigSchema.optional(),
 	selectedAgentId: runtimeAgentIdSchema.optional(),
 	selectedShortcutLabel: z.string().nullable().optional(),
 	agentAutonomousModeEnabled: z.boolean().optional(),
