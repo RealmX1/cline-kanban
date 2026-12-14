@@ -247,6 +247,181 @@ describe("requestModelProviderText", () => {
 			unavailableReason: "request_failed",
 			unavailableDetail: "Request timed out.",
 		});
+		const [usageRecord] = await readUsageJournalRecords();
+		expect(usageRecord).toMatchObject({
+			outcome: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "Request timed out.",
+			transportErrorCode: "timeout",
+		});
+	});
+
+	it.each([
+		{
+			code: "UND_ERR_CONNECT_TIMEOUT",
+			expectedCode: "connect_timeout",
+			expectedDetail: "连接模型服务超时（TCP/TLS 握手超时）。",
+		},
+		{
+			code: "UND_ERR_HEADERS_TIMEOUT",
+			expectedCode: "headers_timeout",
+			expectedDetail: "等待模型服务响应头超时。",
+		},
+		{
+			code: "UND_ERR_BODY_TIMEOUT",
+			expectedCode: "body_timeout",
+			expectedDetail: "读取模型服务响应正文超时。",
+		},
+		{
+			code: "UND_ERR_SOCKET",
+			expectedCode: "socket_closed",
+			expectedDetail: "与模型服务的网络连接中途断开。",
+		},
+		{
+			code: "ECONNRESET",
+			expectedCode: "socket_closed",
+			expectedDetail: "与模型服务的网络连接中途断开。",
+		},
+		{
+			code: "ERR_SSL_UNEXPECTED_EOF_WHILE_READING",
+			expectedCode: "socket_closed",
+			expectedDetail: "与模型服务的网络连接中途断开。",
+		},
+		{
+			code: "ENOTFOUND",
+			expectedCode: "dns_resolution_failed",
+			expectedDetail: "无法解析模型服务域名（DNS 查询失败）。",
+		},
+		{
+			code: "ECONNREFUSED",
+			expectedCode: "connection_refused",
+			expectedDetail: "模型服务拒绝连接。",
+		},
+		{
+			code: "ETIMEDOUT",
+			expectedCode: "network_unreachable",
+			expectedDetail: "无法连接到模型服务（网络超时或不可达）。",
+		},
+		{
+			code: "ERR_TLS_CERT_ALTNAME_INVALID",
+			expectedCode: "tls_handshake_failed",
+			expectedDetail: "与模型服务的 TLS 握手或证书校验失败。",
+		},
+	])(
+		"classifies transport error $code safely without leaking dynamic error messages",
+		async ({ code, expectedCode, expectedDetail }) => {
+			const secretToken = "sk-SHOULD_NEVER_APPEAR_IN_DETAIL";
+			const innerError = Object.assign(new Error(`secret=${secretToken} https://private.invalid/secret`), { code });
+			const fetchError = new TypeError("fetch failed", { cause: innerError });
+			const fetchImplementation = vi.fn().mockRejectedValue(fetchError);
+			const result = await requestModelProviderText(
+				{ modelUsagePurpose: "task_name_suggestion", systemPrompt: "s", userPrompt: "u" },
+				{ environmentVariables: ENVIRONMENT_WITH_DEEPSEEK_ONLY, fetchImplementation },
+			);
+			expect(result).toEqual({
+				status: "unavailable",
+				unavailableReason: "request_failed",
+				unavailableDetail: expectedDetail,
+			});
+			expect(JSON.stringify(result)).not.toContain(secretToken);
+
+			const [usageRecord] = await readUsageJournalRecords();
+			expect(usageRecord).toMatchObject({
+				outcome: "unavailable",
+				unavailableReason: "request_failed",
+				unavailableDetail: expectedDetail,
+				transportErrorCode: expectedCode,
+			});
+			expect(JSON.stringify(usageRecord)).not.toContain(secretToken);
+		},
+	);
+
+	it("classifies AggregateError nested cause and unexpected redirect safely", async () => {
+		const aggregateCause = new AggregateError(
+			[Object.assign(new Error("connect ETIMEDOUT 1.2.3.4:443"), { code: "ETIMEDOUT" })],
+			"aggregate connect failure",
+		);
+		const fetchError = new TypeError("fetch failed", { cause: aggregateCause });
+		const result = await requestModelProviderText(
+			{ modelUsagePurpose: "task_name_suggestion", systemPrompt: "s", userPrompt: "u" },
+			{
+				environmentVariables: ENVIRONMENT_WITH_DEEPSEEK_ONLY,
+				fetchImplementation: vi.fn().mockRejectedValue(fetchError),
+			},
+		);
+		expect(result).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "无法连接到模型服务（网络超时或不可达）。",
+		});
+
+		const redirectError = new TypeError("fetch failed", { cause: new Error("unexpected redirect") });
+		const redirectResult = await requestModelProviderText(
+			{ modelUsagePurpose: "task_name_suggestion", systemPrompt: "s", userPrompt: "u" },
+			{
+				environmentVariables: ENVIRONMENT_WITH_DEEPSEEK_ONLY,
+				fetchImplementation: vi.fn().mockRejectedValue(redirectError),
+			},
+		);
+		expect(redirectResult).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "模型服务返回了非预期的重定向。",
+		});
+		const usageRecords = await readUsageJournalRecords();
+		expect(usageRecords.map((record) => record.transportErrorCode)).toEqual([
+			"network_unreachable",
+			"unexpected_redirect",
+		]);
+	});
+
+	it("retains httpStatusCode when a 200 response fails during JSON parsing or body read", async () => {
+		const observeAttempt = vi.fn();
+		const invalidJsonResult = await requestModelProviderText(
+			{ modelUsagePurpose: "task_name_suggestion", systemPrompt: "s", userPrompt: "u" },
+			{
+				environmentVariables: ENVIRONMENT_WITH_DEEPSEEK_ONLY,
+				fetchImplementation: vi.fn().mockResolvedValue(new Response("not-json", { status: 200 })),
+				observeAttempt,
+			},
+		);
+		expect(invalidJsonResult).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "模型服务返回了无法解析的 JSON 响应。",
+		});
+		expect(observeAttempt).toHaveBeenLastCalledWith(
+			expect.objectContaining({ httpStatusCode: 200, transportErrorCode: "invalid_json_response" }),
+		);
+
+		const bodyResetResponse = {
+			ok: true,
+			status: 200,
+			json: async () => {
+				throw Object.assign(new Error("socket closed"), { code: "ECONNRESET" });
+			},
+		} as unknown as Response;
+		const bodyResetResult = await requestModelProviderText(
+			{ modelUsagePurpose: "task_name_suggestion", systemPrompt: "s", userPrompt: "u" },
+			{
+				environmentVariables: ENVIRONMENT_WITH_DEEPSEEK_ONLY,
+				fetchImplementation: vi.fn().mockResolvedValue(bodyResetResponse),
+				observeAttempt,
+			},
+		);
+		expect(bodyResetResult).toEqual({
+			status: "unavailable",
+			unavailableReason: "request_failed",
+			unavailableDetail: "与模型服务的网络连接中途断开。",
+		});
+		expect(observeAttempt).toHaveBeenLastCalledWith(
+			expect.objectContaining({ httpStatusCode: 200, transportErrorCode: "socket_closed" }),
+		);
+		const usageRecords = await readUsageJournalRecords();
+		expect(usageRecords).toMatchObject([
+			{ httpStatusCode: 200, transportErrorCode: "invalid_json_response" },
+			{ httpStatusCode: 200, transportErrorCode: "socket_closed" },
+		]);
 	});
 });
 

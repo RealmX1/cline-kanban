@@ -10,6 +10,7 @@
 // 落盘复用既有的轮转 JSONL journal：自带大小上限、保留策略、永不抛错，以及测试隔离的根目录覆写。
 // 别再造第二套文件格式。
 
+import type { ModelProviderTransportErrorCode } from "../core/task-assistance-model-provider-routing-contract";
 import { appendDiagnosticEventToRotatingJsonlJournal } from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
 
 /**
@@ -44,6 +45,10 @@ export interface ModelProviderUsageRecord {
 	outcome: ModelProviderCallOutcome;
 	/** outcome=unavailable 时才有。 */
 	unavailableReason?: string;
+	/** 安全脱敏后的失败说明（封闭分类或状态码，不含上游原文/URL/凭据）。 */
+	unavailableDetail?: string;
+	/** 封闭枚举传输或响应解析错误分类，用于区分建连超时、静默断连、TLS、DNS 等无 HTTP 响应失败。 */
+	transportErrorCode?: ModelProviderTransportErrorCode;
 	/** 上游 HTTP 状态码，拿得到才有。 */
 	httpStatusCode?: number;
 	/** 从发起到拿到结果的墙钟耗时；没发出请求（没配 provider）时为 0。 */
