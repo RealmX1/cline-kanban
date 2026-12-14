@@ -40,7 +40,7 @@ import { type RuntimeTrpcContext, runtimeAppRouter } from "../../src/trpc/app-ro
 import { createRuntimeApi } from "../../src/trpc/runtime-api";
 import { createTaskCardActionApi } from "../../src/trpc/task-card-action-api";
 import { createTaskCardActionPerTaskCommandSerializer } from "../../src/trpc/task-card-action-per-task-command-serializer";
-import { getTaskWorkspacePathInfo } from "../../src/workspace/task-worktree";
+import { ensureTaskWorktreeIfDoesntExist, getTaskWorkspacePathInfo } from "../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 
@@ -113,6 +113,7 @@ async function createHarness() {
 		}));
 	};
 	let ensuredTaskWorktreePath = context.repoPath;
+	let onEnsureWorktree: (() => void | Promise<void>) | undefined;
 	let loseLaunchResponse = false;
 	let rejectNextSpawn = false;
 	let delayInitialPromptAcceptance = false;
@@ -164,12 +165,15 @@ async function createHarness() {
 			transitionTaskToReview: async () => ({ ok: true, summary: null }),
 		},
 		workspaceApi: {
-			ensureWorktree: async () => ({
-				ok: true,
-				path: ensuredTaskWorktreePath,
-				baseRef: "main",
-				baseCommit: "a".repeat(40),
-			}),
+			ensureWorktree: async () => {
+				await onEnsureWorktree?.();
+				return {
+					ok: true,
+					path: ensuredTaskWorktreePath,
+					baseRef: "main",
+					baseCommit: "a".repeat(40),
+				};
+			},
 			deleteWorktree: async () => ({ ok: true, removed: false }),
 		},
 		broadcastRuntimeProjectsUpdated: vi.fn(),
@@ -227,6 +231,9 @@ async function createHarness() {
 		add,
 		setEnsuredTaskWorktreePath: (path: string) => {
 			ensuredTaskWorktreePath = path;
+		},
+		setOnEnsureWorktree: (handler: (() => void | Promise<void>) | undefined) => {
+			onEnsureWorktree = handler;
 		},
 		loseNextLaunchResponse: () => {
 			loseLaunchResponse = true;
@@ -2242,5 +2249,118 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect(updatedRecord?.review.phase).toBe("conditions_not_met");
 		expect(updatedRecord?.review.operationId).not.toBe(oldOperationId);
 		expect(updatedRecord?.acceptedStartRequest.overrideUnmetBacklogTaskStartConditions).toBeUndefined();
+	});
+
+	it("主仓库含未跟踪与未提交文件时，branch 模式首次复核按目标基线树采集，建完干净工作树一次通过不重复复核", async () => {
+		const h = await createHarness();
+		const oldCreatedAt = Date.now() - BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS - 3_600_000;
+		const card = await h.add("在干净工作树中实现功能", undefined, "branch", oldCreatedAt);
+		// 模拟主仓库存在未跟踪 sqlite 文件和未提交修改（复核前任务工作树尚未创建）。
+		writeFileSync(join(h.repository.repositoryPath, ".software-factory-task-workflow-adoptions.sqlite3"), "sqlite");
+		writeFileSync(join(h.repository.repositoryPath, "feature.ts"), "export const feature = 999;\n");
+
+		const { path: taskWorktreePath } = await getTaskWorkspacePathInfo({
+			cwd: h.scope.workspacePath,
+			taskId: card.id,
+			baseRef: card.baseRef,
+			worktreeMode: card.worktreeMode,
+		});
+		h.setEnsuredTaskWorktreePath(taskWorktreePath);
+		h.setOnEnsureWorktree(async () => {
+			const ensured = await ensureTaskWorktreeIfDoesntExist({
+				cwd: h.scope.workspacePath,
+				taskId: card.id,
+				baseRef: card.baseRef,
+				worktreeMode: card.worktreeMode,
+			});
+			expect(ensured.ok).toBe(true);
+		});
+
+		model.respond
+			.mockResolvedValueOnce({
+				conclusion: "waiting_for_evidence",
+				summary: "核对目标基线文件内容。",
+				evidenceReferences: [],
+				remainingWorkRevision: null,
+				readOnlyEvidenceRequests: [
+					{ kind: "read_repository_file", reference: "feature.ts" },
+					{ kind: "search_repository", reference: "feature" },
+				],
+			})
+			.mockResolvedValueOnce({
+				conclusion: "ready",
+				summary: "目标基线树代码状态明确，可直接启动。",
+				evidenceReferences: ["file:feature.ts", "search:feature"],
+				remainingWorkRevision: null,
+				readOnlyEvidenceRequests: [],
+			});
+
+		const started = await h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({
+			taskId: card.id,
+		});
+		expect(started.agentSessionStartOutcome).toBe("agent_session_started");
+		expect(h.launches).toHaveLength(1);
+		expect(model.respond).toHaveBeenCalledTimes(2);
+		// 第二轮模型看到的只读文件证据应来自目标 baseCommit 树（feature = 1），而非主仓库脏改动（feature = 999）。
+		const secondCallInput = model.respond.mock.calls[1]?.[0] as {
+			additionalEvidence?: Array<{ result?: { reference?: string; content?: string } }>;
+		};
+		expect(secondCallInput.additionalEvidence).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					result: { reference: "file:feature.ts", content: "export const feature = 1;\n" },
+				}),
+			]),
+		);
+
+		// 反向安全边界：若新建出来的任务工作树本身被写入未提交改动，启动前二次核验仍必须拦截。
+		const dirtyCard = await h.add("工作树被弄脏时应拒绝启动", undefined, "branch", oldCreatedAt);
+		const { path: dirtyWorktreePath } = await getTaskWorkspacePathInfo({
+			cwd: h.scope.workspacePath,
+			taskId: dirtyCard.id,
+			baseRef: dirtyCard.baseRef,
+			worktreeMode: dirtyCard.worktreeMode,
+		});
+		h.setEnsuredTaskWorktreePath(dirtyWorktreePath);
+		h.setOnEnsureWorktree(async () => {
+			const ensured = await ensureTaskWorktreeIfDoesntExist({
+				cwd: h.scope.workspacePath,
+				taskId: dirtyCard.id,
+				baseRef: dirtyCard.baseRef,
+				worktreeMode: dirtyCard.worktreeMode,
+			});
+			expect(ensured.ok).toBe(true);
+			writeFileSync(join(dirtyWorktreePath, "feature.ts"), "export const feature = 2;\n");
+		});
+		model.respond.mockResolvedValueOnce(ready());
+		await expect(
+			h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({
+				taskId: dirtyCard.id,
+			}),
+		).rejects.toThrow("实际任务工作树的状态未纳入当前复核");
+		expect(h.launches).toHaveLength(1);
+
+		// 反向安全边界：存在非干净 baseRef 物化来源（例如来源工作树快照）时，不假定未来工作树等价于干净 baseRef。
+		const inheritedCard = await h.add("带来源工作树快照的任务", undefined, "branch", oldCreatedAt);
+		const inheritedEvidence = await collectBacklogTaskStartReadinessEvidence({
+			workspaceId: h.scope.workspaceId,
+			repositoryPath: h.scope.workspacePath,
+			card: {
+				...inheritedCard,
+				independentTaskCreationProvenance: {
+					creationRequestId: globalThis.crypto.randomUUID(),
+					sourceWorkspaceId: h.scope.workspaceId,
+					sourceTaskId: "src-1",
+					sourceTaskConversationSessionId: "src-1",
+					sourceNativeSessionId: null,
+					sourceContextCapturedAt: oldCreatedAt,
+					contextInheritance: "fresh_conversation",
+					contextArtifactDirectory: "/tmp/snapshot-fixture",
+					worktreeSource: "copy_source_git_working_state_immediately",
+				},
+			},
+			board: (await loadPersistedWorkspaceStateById(h.scope.workspaceId)).board,
+		});
+		expect(inheritedEvidence.plannedExecutionWorktree).toBeNull();
 	});
 });

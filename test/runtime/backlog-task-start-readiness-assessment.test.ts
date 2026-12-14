@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { assessBacklogTaskStartReadiness } from "../../src/backlog-task-start-readiness/backlog-task-start-readiness-assessment";
+import {
+	assessBacklogTaskStartReadiness,
+	BACKLOG_TASK_START_READINESS_REQUEST_TIMEOUT_MS,
+	formatBacklogTaskReadinessModelUnavailableSummary,
+} from "../../src/backlog-task-start-readiness/backlog-task-start-readiness-assessment";
 
 const evidence = {
 	historyCoverage: "complete",
@@ -108,4 +112,180 @@ describe("Backlog 按证据分层复核", () => {
 			expect(result.conclusion).toBe("waiting_for_evidence");
 		},
 	);
+
+	it("按真实辅助 AI 尝试结果生成诚实失败摘要并保持 60s 默认超时预算", async () => {
+		expect(BACKLOG_TASK_START_READINESS_REQUEST_TIMEOUT_MS).toBe(60_000);
+		const attemptBase = {
+			operationId: "op-1",
+			stage: "readiness_assessment_round_0",
+			modelUsagePurpose: "backlog_task_start_readiness_assessment",
+			resolvedModelId: null,
+			elapsedMs: 3000,
+			stablePromptPrefixSha256: "abc",
+		};
+		const singleProviderFailed = await assessBacklogTaskStartReadiness(
+			task,
+			{ ...evidence, taskAgeMs: 48 * 60 * 60 * 1000 },
+			{
+				requestAssistanceResult: vi.fn().mockResolvedValue({
+					status: "unavailable",
+					unavailableReason: "request_failed",
+					unavailableDetail: "与模型服务的网络连接中途断开。",
+					attempts: [
+						{
+							...attemptBase,
+							modelProviderId: "openai",
+							requestedModelId: "gpt-6.2-sol",
+							outcome: "unavailable",
+							failureReason: "与模型服务的网络连接中途断开。",
+							transportErrorCode: "socket_closed",
+						},
+						{
+							...attemptBase,
+							modelProviderId: "deepseek",
+							requestedModelId: null,
+							elapsedMs: 0,
+							outcome: "skipped",
+							failureReason: "model_provider_not_configured",
+						},
+					],
+				}),
+			},
+		);
+		expect(singleProviderFailed.conclusion).toBe("waiting_for_evidence");
+		expect(singleProviderFailed.summary).toBe(
+			"辅助 AI（openai / gpt-6.2-sol）本次调用失败（与模型服务的网络连接中途断开），当前无其他可用备用 Provider；已保存启动意图，将自动重试。",
+		);
+
+		expect(
+			formatBacklogTaskReadinessModelUnavailableSummary({
+				status: "unavailable",
+				unavailableReason: "model_provider_not_configured",
+				attempts: [
+					{
+						...attemptBase,
+						modelProviderId: "minimax",
+						requestedModelId: null,
+						elapsedMs: 0,
+						outcome: "skipped",
+						failureReason: "model_provider_not_configured",
+					},
+				],
+			}),
+		).toBe("尚未配置可用的辅助 AI Provider，已保存启动意图并等待完成配置后恢复。");
+
+		expect(
+			formatBacklogTaskReadinessModelUnavailableSummary({
+				status: "unavailable",
+				unavailableReason: "request_failed",
+				unavailableDetail: "Model provider returned HTTP 503.",
+				attempts: [
+					{
+						...attemptBase,
+						modelProviderId: "openai",
+						requestedModelId: "gpt-6.2-sol",
+						outcome: "unavailable",
+						failureReason: "Request timed out.",
+					},
+					{
+						...attemptBase,
+						modelProviderId: "deepseek",
+						requestedModelId: "deepseek-v4-flash",
+						outcome: "unavailable",
+						failureReason: "Model provider returned HTTP 503.",
+					},
+				],
+			}),
+		).toBe(
+			"辅助 AI 主备均调用失败（主 openai / gpt-6.2-sol：请求超时；备 deepseek / deepseek-v4-flash：HTTP 503）；已保存启动意图，将自动重试。",
+		);
+
+		expect(
+			formatBacklogTaskReadinessModelUnavailableSummary({
+				status: "unavailable",
+				unavailableReason: "request_failed",
+				unavailableDetail: "已配置的模型不支持查卡图片；请配置兼容图片的 provider。图片已保留。",
+				attempts: [
+					{
+						...attemptBase,
+						modelProviderId: "deepseek",
+						requestedModelId: "deepseek-v4-flash",
+						elapsedMs: 0,
+						outcome: "skipped",
+						failureReason: "image_input_not_supported",
+					},
+				],
+			}),
+		).toBe("已配置的辅助 AI 模型不支持当前任务附带的图片，请配置支持图片输入的 Provider；已保存启动意图。");
+
+		expect(
+			formatBacklogTaskReadinessModelUnavailableSummary({
+				status: "unavailable",
+				unavailableReason: "request_failed",
+				unavailableDetail: "Model provider returned HTTP 503.",
+				attempts: [
+					{
+						...attemptBase,
+						modelProviderId: "minimax",
+						requestedModelId: null,
+						elapsedMs: 0,
+						outcome: "skipped",
+						failureReason: "model_provider_not_configured",
+					},
+					{
+						...attemptBase,
+						modelProviderId: "deepseek",
+						requestedModelId: "deepseek-v4-flash",
+						outcome: "unavailable",
+						failureReason: "Model provider returned HTTP 503.",
+					},
+				],
+			}),
+		).toBe(
+			"首选辅助 AI 未配置，备用（deepseek / deepseek-v4-flash）本次调用失败（HTTP 503）；已保存启动意图，将自动重试。",
+		);
+
+		expect(
+			formatBacklogTaskReadinessModelUnavailableSummary(
+				{
+					status: "unavailable",
+					unavailableReason: "request_failed",
+					unavailableDetail: "辅助 AI 凭据暂不可读（系统钥匙串可能已锁定或不可访问）。",
+					attempts: [
+						{
+							...attemptBase,
+							modelProviderId: "openai",
+							requestedModelId: "gpt-6.2-sol",
+							elapsedMs: 0,
+							outcome: "skipped",
+							failureReason: "credential_store_unreadable",
+						},
+					],
+				},
+				{ startRequested: false },
+			),
+		).toBe("辅助 AI 凭据暂不可读（系统钥匙串可能已锁定或不可访问）；本次为独立复核，未保存启动意图，请稍后重试。");
+
+		expect(
+			formatBacklogTaskReadinessModelUnavailableSummary(
+				{
+					status: "unavailable",
+					unavailableReason: "request_failed",
+					unavailableDetail: "Request timed out.",
+					attempts: [
+						{
+							...attemptBase,
+							modelProviderId: "openai",
+							requestedModelId: "gpt-6.2-sol",
+							outcome: "unavailable",
+							failureReason: "Request timed out.",
+						},
+					],
+				},
+				{ startRequested: true, willAutoRetry: false },
+			),
+		).toBe(
+			"辅助 AI（openai / gpt-6.2-sol）本次调用失败（请求超时），当前无其他可用备用 Provider；已保存启动意图，同一证据自动重试已达上限，等待仓库、相关任务或辅助 AI 配置／可用性变化后恢复。",
+		);
+	});
 });
