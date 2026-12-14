@@ -20,6 +20,7 @@ import { runtimeAutomaticAgentFailureContinuationActionRequestSchema } from "../
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
 import { buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch } from "../core/task-card-field-patch-resolution";
 import {
+	isExtractedTaskConversationSessionContext,
 	isForkedTaskConversationSessionContext,
 	resolveObservedTaskConversationSessionContextSourceIdentity,
 	resolveRecordedTaskConversationSessionContextSource,
@@ -47,6 +48,7 @@ import {
 	assertTaskSessionIsNotPendingProjectConsolidation,
 	isTaskSessionPendingProjectConsolidation,
 } from "../state/duplicate-project-consolidation-status";
+import { resolveValidatedExtractedContextBundleDirectoryPath } from "../state/extracted-context-bundle-path-guard";
 import { requestSessionOwnedBackgroundAgentExecutionCancellation } from "../state/session-owned-background-agent-executions";
 import { readTaskExecutionFenceOfSession } from "../state/workspace-task-execution-fence-registries";
 import { computeAssistantMessageProvenanceSha256 } from "../task-conversation-sessions/explicit-session-report";
@@ -2343,12 +2345,45 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					(!isRuntimeAgentLaunchSupported(effectiveAgentId) ||
 						(taskConversationSessionMetadata?.taskConversationSessionContextSource === "started_from_scratch"
 							? taskConversationSessionMetadata.parentTaskConversationSessionId !== null
-							: !isForkedTaskConversationSessionContext(taskConversationSessionMetadata)))
+							: !isForkedTaskConversationSessionContext(taskConversationSessionMetadata) &&
+								!isExtractedTaskConversationSessionContext(taskConversationSessionMetadata)))
 				) {
-					throw new Error("协作会话需要可启动的 Agent，以及合法的全新或复刻上下文。");
+					throw new Error("协作会话需要可启动的 Agent，以及合法的全新、提取或复刻上下文。");
 				}
-				if (isByTheWaySession && !byTheWaySessionSupportedAgentIds.has(effectiveAgentId)) {
-					throw new Error(`Agent "${effectiveAgentId}" does not support By the way sessions.`);
+				if (isByTheWaySession) {
+					if (!byTheWaySessionSupportedAgentIds.has(effectiveAgentId)) {
+						throw new Error(`Agent "${effectiveAgentId}" does not support By the way sessions.`);
+					}
+					if (
+						taskConversationSessionMetadata?.taskConversationSessionContextSource === "started_from_scratch"
+							? taskConversationSessionMetadata.parentTaskConversationSessionId !== null
+							: !isForkedTaskConversationSessionContext(taskConversationSessionMetadata) &&
+								!isExtractedTaskConversationSessionContext(taskConversationSessionMetadata)
+					) {
+						throw new Error("By the way 会话需要合法的全新、提取或复刻上下文。");
+					}
+				}
+				const isExtractedContextSession = isExtractedTaskConversationSessionContext(
+					taskConversationSessionMetadata,
+				);
+				if (isExtractedContextSession || taskConversationSessionMetadata?.extractedContextBundleDirectoryPath) {
+					if (!isExtractedContextSession) {
+						throw new Error("仅提取上下文模式的侧会话允许指定 extractedContextBundleDirectoryPath。");
+					}
+					if (!taskConversationSessionMetadata?.extractedContextBundleDirectoryPath?.trim()) {
+						throw new Error("提取上下文模式的侧会话必须提供已落盘的 extractedContextBundleDirectoryPath。");
+					}
+					const validatedBundlePath = await resolveValidatedExtractedContextBundleDirectoryPath(
+						taskConversationSessionMetadata.extractedContextBundleDirectoryPath,
+						{
+							expectedWorkspaceId: workspaceScope.workspaceId,
+							expectedTaskId: workspaceTaskId,
+						},
+					);
+					if (!validatedBundlePath) {
+						throw new Error("extractedContextBundleDirectoryPath 无效、不属于当前任务或超出受控上下文包根目录。");
+					}
+					taskConversationSessionMetadata.extractedContextBundleDirectoryPath = validatedBundlePath;
 				}
 				if (
 					(isByTheWaySession || isTaskCollaborator) &&

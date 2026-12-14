@@ -1,9 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, open, readFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
 import type { AcpTaskSessionService } from "../acp-client-session/acp-task-session-service";
+import { toSessionContextCoreHarnessKind } from "../agent-session-history/session-context-core-transcript-bridge";
+import {
+	materializeSessionProgressiveContextBundleFromJsonl,
+	readCanonicalSessionTranscriptJsonlFromPaths,
+} from "../agent-session-history/session-progressive-context-bundle";
 import {
 	collectTaskMainSessionHandoverMaterial,
 	type TaskMainSessionHandoverUserIntentContextProvider,
@@ -587,10 +592,82 @@ async function persistHandoverMaterial(
 		await copyDurableSnapshot(plan.absolutePath, path);
 		snapshots.push(`- 计划快照：${path}（原位置：${plan.absolutePath}；批准状态：${plan.approvalStatus}）`);
 	}
+	const copiedTranscriptSnapshotPaths: string[] = [];
 	for (const [index, transcriptPath] of filteredMaterial.transcriptReferences.entries()) {
 		const path = join(directory, `source-agent-transcript-${index + 1}.jsonl`);
 		await copyDurableSnapshot(transcriptPath, path);
+		copiedTranscriptSnapshotPaths.push(path);
 		snapshots.push(`- transcript 快照：${path}（原位置：${transcriptPath}）`);
+	}
+	let materializedBundleSummary: {
+		condensedPath: string;
+		intentEvidencePath: string;
+		groupCount: number;
+		itemCount: number;
+		truncated: boolean;
+		omittedPrefixBytes: number;
+	} | null = null;
+	if (copiedTranscriptSnapshotPaths.length > 0 && toSessionContextCoreHarnessKind(filteredMaterial.sourceAgentId)) {
+		try {
+			const transcript = await readCanonicalSessionTranscriptJsonlFromPaths({
+				transcriptPaths: copiedTranscriptSnapshotPaths,
+				originalPaths: filteredMaterial.transcriptReferences,
+				agentId: filteredMaterial.sourceAgentId,
+				nativeSessionId: filteredMaterial.sourceNativeConversationSessionId,
+			});
+			if (transcript) {
+				const bundle = await materializeSessionProgressiveContextBundleFromJsonl({
+					jsonlText: transcript.jsonlText,
+					agentId: transcript.agentId,
+					sourceFile: copiedTranscriptSnapshotPaths[0],
+					outputDirectoryPath: directory,
+					makeReadOnly: false,
+					truncated: transcript.truncated,
+					omittedPrefixBytes: transcript.omittedPrefixBytes,
+				});
+				if (!selection.includeUserIntentContext) {
+					// 用户取消勾选「意图材料来源」时，删除落盘的意图证据文件并清除 manifest 引用，避免未勾选内容落盘。
+					await rm(bundle.intentEvidenceFilePath, { force: true }).catch(() => undefined);
+					const manifestPath = join(directory, "manifest.json");
+					const rawManifest = await readFile(manifestPath, "utf8").catch(() => null);
+					if (rawManifest) {
+						try {
+							const parsedManifest = JSON.parse(rawManifest) as Record<string, unknown>;
+							if (typeof parsedManifest.files === "object" && parsedManifest.files !== null) {
+								(parsedManifest.files as Record<string, unknown>).intentEvidencePath = null;
+							}
+							await writeFile(manifestPath, `${JSON.stringify(parsedManifest, null, 2)}\n`, "utf8");
+						} catch {
+							// ignore manifest cleanup errors
+						}
+					}
+				}
+				materializedBundleSummary = {
+					condensedPath: bundle.condensedContextFilePath,
+					intentEvidencePath: bundle.intentEvidenceFilePath,
+					groupCount: bundle.manifest.groupIndex.length,
+					itemCount: bundle.manifest.itemIndex.length,
+					truncated: bundle.truncated,
+					omittedPrefixBytes: bundle.omittedPrefixBytes,
+				};
+				if (bundle.truncated && selection.includeMissingMaterialDescriptions) {
+					filteredMaterial.missingMaterialDescriptions.push(
+						`分层上下文包超过单次读取上限，已保留尾部最新记录并省略较早前约 ${bundle.omittedPrefixBytes} 字节。`,
+					);
+				}
+				if (selection.includeMissingMaterialDescriptions) {
+					for (const notice of transcript.missingHistoryNotices) {
+						filteredMaterial.missingMaterialDescriptions.push(notice);
+					}
+				}
+			}
+		} catch (error) {
+			if (selection.includeMissingMaterialDescriptions) {
+				filteredMaterial.missingMaterialDescriptions.push(
+					`分层上下文包落盘跳过：${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
 	}
 	await lockedFileSystem.writeJsonFileAtomic(join(directory, "handover-material.json"), filteredMaterial, {
 		durable: true,
@@ -636,6 +713,24 @@ async function persistHandoverMaterial(
 			`提供方：${filteredMaterial.userIntentContext?.providerName ?? "原始材料（旧版本）"}；材料时间：${filteredMaterial.userIntentContext?.asOf ?? "未知"}`,
 			filteredMaterial.userIntentContext?.userIntentContextText ?? "工作单元意图卷宗不可用，以上是未分类原始材料。",
 			...(filteredMaterial.userIntentContext?.sourceReferences ?? []).map((reference) => `- 来源：${reference}`),
+		);
+	}
+	if (materializedBundleSummary) {
+		markdownLines.push(
+			"",
+			"## 分层上下文包（3 级只读下探）",
+			`同目录已落盘脱敏 3 级分层上下文包（共 ${materializedBundleSummary.groupCount} 组过程、${materializedBundleSummary.itemCount} 项 L2 原文），可直接用 Read / Grep 按需下探：`,
+			`- Level 0 缩略总览：${materializedBundleSummary.condensedPath}`,
+			...(selection.includeUserIntentContext
+				? [`- 11 通道意图证据：${materializedBundleSummary.intentEvidencePath}`]
+				: []),
+			`- Level 1 过程组目录：${join(directory, "groups")}（如 \`ag-001.md\`）`,
+			`- Level 2 重负载原文目录：${join(directory, "items")}（如 \`item-001.txt\`）`,
+			...(materializedBundleSummary.truncated
+				? [
+						`- 注意：来源转录超出单次读取预算，本分层包仅保留尾部最新记录，已省略较早前约 ${materializedBundleSummary.omittedPrefixBytes} 字节。`,
+					]
+				: []),
 		);
 	}
 	if (selection.includeLastAgentMessage) {
