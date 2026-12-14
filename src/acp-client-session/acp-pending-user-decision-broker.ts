@@ -104,7 +104,8 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 
 	// ACP 规范硬性要求：发出 session/cancel 后必须把所有 pending 的授权请求以 cancelled 回掉，
 	// 否则 agent 侧会一直挂着。连接断开时同理——不回的话 promise 永远悬着。
-	cancelPendingDecisions(taskId: string): void {
+	cancelPendingDecisions(taskId: string): number {
+		let cancelledCount = 0;
 		for (const [decisionId, pending] of [...this.pendingByDecisionId.entries()]) {
 			if (pending.taskId !== taskId) {
 				continue;
@@ -113,7 +114,9 @@ export class AcpPendingUserDecisionBroker implements AcpUserDecisionBroker {
 			const resolution: AcpUserDecisionResolution = { outcome: "cancelled", optionId: null };
 			this.handlers.settleDecision(taskId, decisionId, resolution);
 			pending.resolve(resolution);
+			cancelledCount += 1;
 		}
+		return cancelledCount;
 	}
 
 	private awaitUserResolution(input: {

@@ -1787,7 +1787,7 @@ function RuntimeSettingsDialogForm({
 							className="text-text-secondary text-[13px] mt-2 mb-0"
 						>
 							默认为 60 分钟，适用于所有项目。会话等待你回复超过此时间后释放进程，再次打开时恢复原对话。
-							保存后一分钟内按原待命起点更新期限，正在执行和等待后台工作的会话继续受到保护。
+							保存后一分钟内按原待命起点更新期限；打开会话、切回终端、正在输入、保留未发送草稿，以及正在执行或等待后台工作的会话会延展或继续受到保护。
 						</p>
 					</div>
 					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">

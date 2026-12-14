@@ -24,12 +24,24 @@ export function useRecordTaskOpenedByUserOnRuntime({
 			return;
 		}
 		const taskOpenedByUserKey = `${workspaceId}:${openedTaskId}`;
-		if (lastRecordedTaskOpenedByUserKeyRef.current === taskOpenedByUserKey) {
-			return;
+		if (lastRecordedTaskOpenedByUserKeyRef.current !== taskOpenedByUserKey) {
+			lastRecordedTaskOpenedByUserKeyRef.current = taskOpenedByUserKey;
+			void recordTaskOpenedByUserOnRuntime(workspaceId, openedTaskId).catch(() => {
+				// 只损失一个排序信号；下次打开再记。
+			});
 		}
-		lastRecordedTaskOpenedByUserKeyRef.current = taskOpenedByUserKey;
-		void recordTaskOpenedByUserOnRuntime(workspaceId, openedTaskId).catch(() => {
-			// 只损失一个排序信号；下次打开再记。
-		});
+		// 浏览器标签页重新可见时再次上报离散打开信号，确保停留在同一任务卡的 ACP/聊天会话也能续期。
+		const handleVisibilityChange = () => {
+			if (document.visibilityState !== "visible") {
+				return;
+			}
+			void recordTaskOpenedByUserOnRuntime(workspaceId, openedTaskId).catch(() => {
+				// 尽力续期；失败时静默忽略。
+			});
+		};
+		document.addEventListener("visibilitychange", handleVisibilityChange);
+		return () => {
+			document.removeEventListener("visibilitychange", handleVisibilityChange);
+		};
 	}, [isCurrentProjectBoardSettled, openedTaskId, workspaceId]);
 }
