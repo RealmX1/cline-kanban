@@ -39,6 +39,18 @@ const acpClientConnectionRuntimeTestDouble = vi.hoisted(() => {
 			return this.taskIdsReplayingPersistedConversationHistory.has(taskId);
 		}
 
+		async stopTaskConnectionAndConfirmExit(
+			taskId: string,
+		): Promise<{ rootPid: number | null; rootProcessExitConfirmed: boolean; usedForcefulEscalation: boolean }> {
+			const existing = this.connectionsByTaskId.get(taskId) as { pid?: number | null } | undefined;
+			this.connectionsByTaskId.delete(taskId);
+			return {
+				rootPid: existing?.pid ?? null,
+				rootProcessExitConfirmed: true,
+				usedForcefulEscalation: false,
+			};
+		}
+
 		async startTaskConnection(input: { taskId: string; agentId: string }): Promise<unknown> {
 			const connection = {
 				taskId: input.taskId,
@@ -70,6 +82,7 @@ vi.mock("../../../src/acp-client-session/acp-client-connection-runtime", () => (
 }));
 
 import { AcpTaskSessionService } from "../../../src/acp-client-session/acp-task-session-service";
+import { resolveSessionFacets } from "../../../src/core/session-activity";
 
 function notifyAgentThoughtChunk(text: string): AcpSessionNotification {
 	return {
@@ -131,5 +144,26 @@ describe("AcpTaskSessionService 续跑重开的回合边界收尾", () => {
 
 		const reasoningMessages = service.listMessages(TASK_ID).filter((message) => message.role === "reasoning");
 		expect(reasoningMessages.map((message) => message.content)).toEqual(["重播回来的历史思考", "续跑后新产出的思考"]);
+	});
+
+	it("闲置回收 ACP 会话时：user/live/review 降级为 user/exited/review，不覆写为 interrupted", async () => {
+		const { service } = await startResumedTaskSession();
+		const before = service.getSummary(TASK_ID);
+		expect(before && resolveSessionFacets(before)).toEqual({
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "review",
+		});
+
+		const outcome = await service.stopTaskSessionForReclamation(TASK_ID);
+		expect(outcome.rootProcessExitConfirmed).toBe(true);
+		const after = service.getSummary(TASK_ID);
+		expect(after && resolveSessionFacets(after)).toEqual({
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+		});
+		expect(after?.reviewReason).toBe("hook");
+		expect(after?.pid).toBeNull();
 	});
 });

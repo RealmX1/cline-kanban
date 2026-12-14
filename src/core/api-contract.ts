@@ -1296,6 +1296,19 @@ export type RuntimeTaskAwaitingDispatchedBackgroundWork = z.infer<
 	typeof runtimeTaskAwaitingDispatchedBackgroundWorkSchema
 >;
 
+// 活会话的合法在途后台工作摘要（仅内存态、无易变时间戳，防广播抖动）：
+// 汇总 Antigravity bg=<tasks,subagents,pendingInputs>、Claude/ACP 在途工具与子代理计数、
+// 以及静默超窗按需探测到的存活独立 pgid shell 工具子进程。任一项活跃均表明任务正在合法等待
+// 运行中脚本/子代理/外部工作，保持正常活跃 Running，不得被误标为静默或被打断。
+export const runtimeActiveBackgroundWorkSummarySchema = z.object({
+	runningTaskCount: z.number().int().nonnegative(),
+	runningSubagentCount: z.number().int().nonnegative(),
+	pendingInputCount: z.number().int().nonnegative(),
+	inFlightToolCallCount: z.number().int().nonnegative(),
+	hasLiveShellToolProcess: z.boolean(),
+});
+export type RuntimeActiveBackgroundWorkSummary = z.infer<typeof runtimeActiveBackgroundWorkSummarySchema>;
+
 const runtimeCodexNativeTurnVerificationPendingSchema = z.object({
 	reason: z.enum(["native_execution_unavailable", "native_failure_reason_unavailable"]),
 	runtimeSessionIncarnationId: z.string(),
@@ -1721,6 +1734,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// present = parked；判据 / 时序见 runtimeTaskAwaitingDispatchedBackgroundWorkSchema 与 session-activity.ts
 	// 的 isParkedAwaitingDispatchedBackgroundWork。不参与 facet / superRefine（与 connectionRetry-only 写同形）。
 	awaitingDispatchedBackgroundWork: runtimeTaskAwaitingDispatchedBackgroundWorkSchema.nullable().optional(),
+	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
 	codexNativeTurnVerificationPending: runtimeCodexNativeTurnVerificationPendingSchema.nullable().optional(),
 	parkedMainAgentTurnCompletion: z
 		.object({
@@ -2679,6 +2693,7 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
+	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
 	ownedBackgroundWorkWaitingStatus: runtimeOwnedBackgroundWorkWaitingStatusSchema.optional(),
 	codexNativeTurnVerificationPending: runtimeCodexNativeTurnVerificationPendingSchema.optional(),
 	// Description 最后一次内容变化的时刻（老卡回落 updatedAt，同 Backlog 排序）。

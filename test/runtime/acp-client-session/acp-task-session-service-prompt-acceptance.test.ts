@@ -371,6 +371,25 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 		expect(service.getSummary(TASK_ID)?.agentConversationPromptSubmissionAcceptance?.eventId).toBe("first-input");
 		service.disposeAllTaskSessions();
 	});
+	it("F12: cancelTaskTurn 清空在途 ACP 工具 ID 与 activeBackgroundWork，不泄漏到下一回合", async () => {
+		const { service, connection, turn } = await startAwaitingUserSession();
+		await service.sendTaskSessionInput(TASK_ID, "执行长命令", undefined, undefined, "cancel-tool-input");
+		notify({ sessionUpdate: "tool_call", toolCallId: "canceled-tool-1", title: "bash", status: "in_progress" });
+		expect(service.getSummary(TASK_ID)?.activeBackgroundWork).toMatchObject({ inFlightToolCallCount: 1 });
+
+		await service.cancelTaskTurn(TASK_ID);
+		turn.reject(new Error("cancelled"));
+		await vi.waitFor(() => expect(service.getTaskSessionInputSubmissionReadiness(TASK_ID).isBusy).toBe(false));
+		expect(service.getSummary(TASK_ID)?.activeBackgroundWork).toBeNull();
+
+		const nextTurn = deferredPrompt();
+		vi.mocked(connection.prompt).mockReturnValueOnce(nextTurn.promise);
+		await service.sendTaskSessionInput(TASK_ID, "下一轮消息", undefined, undefined, "next-turn-input");
+		notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "新一轮回复" } });
+		expect(service.getSummary(TASK_ID)?.activeBackgroundWork).toBeNull();
+		nextTurn.resolve({ stopReason: "end_turn" });
+		service.disposeAllTaskSessions();
+	});
 	it.each([false, true])(
 		"空创建 Plan=%s 不发请求，随后首个真实请求包含指导且原文只显示一次",
 		async (startInPlanMode) => {

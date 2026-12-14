@@ -4,21 +4,26 @@ import { useSessionActivityDotBreathingOpacityOnSharedFineClock } from "@/hooks/
 /** 角标不参与文本流，两项独立显示；宿主需提供 relative 定位。 */
 export function TaskCardCornerStatusIndicators({
 	isAgentRunning,
+	isAgentQuiet = false,
 	hasUnreadHandoffNotification,
 }: {
 	isAgentRunning: boolean;
+	isAgentQuiet?: boolean;
 	hasUnreadHandoffNotification: boolean;
 }) {
-	const runningDotOpacity = useSessionActivityDotBreathingOpacityOnSharedFineClock(isAgentRunning);
+	const runningDotOpacity = useSessionActivityDotBreathingOpacityOnSharedFineClock(isAgentRunning && !isAgentQuiet);
 	return (
 		<>
 			{isAgentRunning ? (
 				<span
-					data-task-card-corner-status-indicator="running"
+					data-task-card-corner-status-indicator={isAgentQuiet ? "running_quiet" : "running"}
 					className="pointer-events-none absolute -left-[3px] -top-[3px] z-20 size-1.5 rounded-full"
-					style={{ backgroundColor: SESSION_ACTIVITY_COLOR.thinking, opacity: runningDotOpacity }}
+					style={{
+						backgroundColor: isAgentQuiet ? "var(--color-status-orange)" : SESSION_ACTIVITY_COLOR.thinking,
+						opacity: isAgentQuiet ? 0.85 : runningDotOpacity,
+					}}
 					role="img"
-					aria-label="Agent 正在工作"
+					aria-label={isAgentQuiet ? "Agent 静默超过 15 分钟" : "Agent 正在工作"}
 				/>
 			) : null}
 			{hasUnreadHandoffNotification ? (

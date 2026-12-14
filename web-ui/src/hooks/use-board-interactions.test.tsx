@@ -2183,6 +2183,49 @@ describe("useBoardInteractions", () => {
 			expect(readColumnPlacementInitiator("task-interrupted")).toBeUndefined();
 		});
 
+		it("does not autoflow error or failed mid-work sessions from in_progress into review", async () => {
+			const harness = await renderTrackingBoard(
+				createBoardWithReviewTaskIds([], {
+					in_progress: [
+						createTask("task-ready-review", "Ready", 1),
+						createTask("task-failed", "Failed", 2),
+						createTask("task-exited-error", "Exited error", 3),
+						createTask("task-live-error", "Live error", 4),
+					],
+				}),
+				{
+					initialSessions: {
+						"task-ready-review": createRunningSession("task-ready-review", {
+							state: "awaiting_review",
+							reviewReason: "hook",
+						}),
+						"task-failed": createRunningSession("task-failed", {
+							state: "failed",
+							reviewReason: "error",
+							pid: null,
+						}),
+						"task-exited-error": createRunningSession("task-exited-error", {
+							state: "awaiting_review",
+							reviewReason: "error",
+							pid: null,
+						}),
+						"task-live-error": createRunningSession("task-live-error", {
+							state: "awaiting_review",
+							reviewReason: "error",
+							pid: 4321,
+						}),
+					},
+				},
+			);
+
+			expect(cardIdsIn(harness.readBoard(), "review")).toEqual(["task-ready-review"]);
+			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual([
+				"task-failed",
+				"task-exited-error",
+				"task-live-error",
+			]);
+		});
+
 		it("tags the Post-Deploy Verification completion move into Done with the panel-completion initiator", async () => {
 			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-pdv", "validation"));
 

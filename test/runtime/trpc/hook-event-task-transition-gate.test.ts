@@ -19,16 +19,16 @@ import { canTransitionTaskForHookEvent } from "../../../src/trpc/hook-event-task
 
 const ALL_EVENTS: readonly RuntimeHookEvent[] = ["to_review", "to_in_progress", "activity"];
 const ALL_STATES: readonly RuntimeTaskSessionState[] = ["idle", "running", "awaiting_review", "failed", "interrupted"];
-// 故意不含 "manual_review"：它是 legacy `state` 时代之后才引入的 reviewReason（cd472d0），无对应
-// 的 legacy state 行为可等价，且解锁后其 to_in_progress 放行是**有意的 post-legacy 漂移**
-// （production=true vs legacyCanTransition=false）。把它加进本表会让下方「全表逐项等价旧 legacy 判据」
-// 的扫描在 manual_review 行误判失败。manual_review 的放行由下方专门用例单独锁定。
+// 故意不含 "manual_review" 与 "interrupted"：
+// - "manual_review" 是 legacy `state` 时代之后引入的 reviewReason（cd472d0）；
+// - "interrupted" 在 5f2b9 中有意纳入 to_in_progress 放行集，使仍存活但原生回合被中断的会话（如 Codex
+//   `{user,live,interrupted}`）在用户继续追问时能顺畅翻回 running / in_progress。
+// 二者的放行均由下方专门用例单独锁定，避免在旧 legacy 等价基线扫描中误判。
 const ALL_REVIEW_REASONS: readonly RuntimeTaskSessionReviewReason[] = [
 	null,
 	"attention",
 	"exit",
 	"error",
-	"interrupted",
 	"hook",
 	"completion",
 ];
@@ -81,14 +81,40 @@ describe("canTransitionTaskForHookEvent (legacy state → facet 行为保持)", 
 		}
 	});
 
-	it("to_in_progress 仅在 awaiting_review + reviewReason∈{attention,hook,error,manual_review} 时放行", () => {
-		// manual_review（「移至 Review」手动钉住）现也放行——活跃 agent 的下一笔 to_in_progress 即可解锁回 In Progress。
-		for (const reviewReason of ["attention", "hook", "error", "manual_review"] as const) {
+	it("to_in_progress 仅在活跃用户回合 + reviewReason∈{attention,hook,error,interrupted,manual_review} 时放行", () => {
+		// manual_review（「移至 Review」手动钉住）与 interrupted（如 Codex 原生回合中断后仍存活的会话）
+		// 均允许在活跃用户回合收到 to_in_progress hook 时解锁回 In Progress。
+		for (const reviewReason of ["attention", "hook", "error", "interrupted", "manual_review"] as const) {
 			expect(
 				canTransitionTaskForHookEvent(makeSummary({ state: "awaiting_review", reviewReason }), "to_in_progress"),
 			).toBe(true);
 		}
-		for (const reviewReason of [null, "exit", "interrupted", "completion"] as const) {
+		// 仍存活的原生中断态 {user,live,interrupted} 放行；进程已断的 {user,interrupted,interrupted} 不放行。
+		expect(
+			canTransitionTaskForHookEvent(
+				makeSummary({
+					state: "interrupted",
+					turnOwner: "user",
+					liveness: "live",
+					userTurnKind: "interrupted",
+					reviewReason: "interrupted",
+				}),
+				"to_in_progress",
+			),
+		).toBe(true);
+		expect(
+			canTransitionTaskForHookEvent(
+				makeSummary({
+					state: "interrupted",
+					turnOwner: "user",
+					liveness: "interrupted",
+					userTurnKind: "interrupted",
+					reviewReason: "interrupted",
+				}),
+				"to_in_progress",
+			),
+		).toBe(false);
+		for (const reviewReason of [null, "exit", "completion"] as const) {
 			expect(
 				canTransitionTaskForHookEvent(makeSummary({ state: "awaiting_review", reviewReason }), "to_in_progress"),
 			).toBe(false);

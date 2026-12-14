@@ -30,6 +30,7 @@ import type { RuntimeProjectSummary } from "@/runtime/types";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { useInterval, useJsonLocalStorageValue, useRawLocalStorageValue } from "@/utils/react-use";
+import { groupProjectsBySameRepositoryAcrossKanbanInstances } from "@/utils/same-repository-projects-across-kanban-instances";
 
 /** 项目多到扫视成本高于打字成本时才出现过滤框；少量项目下它只是多一次焦点跳转。 */
 const PROJECT_COUNT_THRESHOLD_FOR_FILTER_INPUT = 8;
@@ -57,6 +58,8 @@ export interface TopBarProjectSwitcherState {
 	// 选具体项目行由 onSelectProject 负责切回单项目范围。
 	selectedBoardOrSingleProjectScope: SelectedBoardOrSingleProjectScope;
 	onSelectBoardScopeAllProjects: () => void;
+	// 若宿主已算出当前生效范围（含项目/设备排除与跨实例接续去重）的统一运行数，直接复用保证顶栏与首页/Focus 完全一致。
+	viewingSystemLiveRunningTaskCount?: number;
 }
 
 const BOARD_SCOPE_ALL_PROJECTS_PSEUDO_ROW_LABEL = "all projects";
@@ -75,6 +78,7 @@ export function TopBarProjectSwitcher({
 	onClearNumericSlotGroupNumber,
 	selectedBoardOrSingleProjectScope,
 	onSelectBoardScopeAllProjects,
+	viewingSystemLiveRunningTaskCount,
 }: TopBarProjectSwitcherState): React.ReactElement | null {
 	const isMobile = useIsMobile();
 	const [isOpen, setIsOpen] = useState(false);
@@ -137,6 +141,35 @@ export function TopBarProjectSwitcher({
 		projects.find((project) => project.id === navigationCurrentProjectId) ??
 		projects.find((project) => project.id === currentProjectId) ??
 		null;
+
+	// 顶栏运行中徽章与当前所选范围一致：优先复用统一任务视图已去重/应用排除集的计数；
+	// 独立渲染未传入时回落到当前范围（All projects 合计全部可用项目，单项目合计所属同源组）。
+	const triggerLiveAgentTaskCount = useMemo(() => {
+		if (viewingSystemLiveRunningTaskCount !== undefined) {
+			return viewingSystemLiveRunningTaskCount;
+		}
+		const availableProjects = projects.filter((project) => project.availability.status !== "unavailable");
+		if (isBoardScopeAllProjectsSelected) {
+			return availableProjects.reduce((total, project) => total + deriveLiveAgentTaskCount(project, nowEpochMs), 0);
+		}
+		if (!navigationCurrentProject) return 0;
+		const matchingGroup = groupProjectsBySameRepositoryAcrossKanbanInstances(availableProjects, {
+			preferredPrimaryProjectId: navigationCurrentProject.id,
+		}).find((group) => group.members.some((member) => member.id === navigationCurrentProject.id));
+		if (matchingGroup) {
+			return matchingGroup.members.reduce(
+				(total, member) => total + deriveLiveAgentTaskCount(member, nowEpochMs),
+				0,
+			);
+		}
+		return deriveLiveAgentTaskCount(navigationCurrentProject, nowEpochMs);
+	}, [
+		isBoardScopeAllProjectsSelected,
+		navigationCurrentProject,
+		nowEpochMs,
+		projects,
+		viewingSystemLiveRunningTaskCount,
+	]);
 
 	const handleOpenChange = useCallback((nextOpen: boolean) => {
 		setIsOpen(nextOpen);
@@ -296,7 +329,7 @@ export function TopBarProjectSwitcher({
 						isBoardScopeAllProjectsSelected={isBoardScopeAllProjectsSelected}
 						projectName={navigationCurrentProject?.name ?? null}
 						project={navigationCurrentProject}
-						liveAgentTaskCount={navigationCurrentProject ? deriveLiveAgentTaskCount(navigationCurrentProject) : 0}
+						liveAgentTaskCount={triggerLiveAgentTaskCount}
 						isProjectUnavailable={navigationCurrentProject?.availability.status === "unavailable"}
 						isProjectSwitching={isProjectSwitching}
 						isMobile={isMobile}

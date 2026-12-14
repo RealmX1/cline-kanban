@@ -132,8 +132,8 @@ describe("useViewingSystemModel", () => {
 		vi.unstubAllGlobals();
 	});
 
-	it("切换项目范围不改分组；分组切换不改范围", async () => {
-		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingMode, "task_stage_grouping");
+	it("所有项目与单项目各自记忆分组偏好；在单项目切分组不改范围也不污染所有项目", async () => {
+		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects, "task_stage_grouping");
 		await render();
 		expect(model.groupingMode).toBe("task_stage_grouping");
 		expect(model.scopeWorkspaceIds).toEqual(["project-a", "project-b"]);
@@ -146,7 +146,67 @@ describe("useViewingSystemModel", () => {
 		expect(model.selectedScope).toBe("single_project_scope");
 		selectedScope = "board_scope_all_projects";
 		await render();
-		expect(model.groupingMode).toBe("action_grouping");
+		// 切回所有项目时恢复所有项目自己记住的分组。
+		expect(model.groupingMode).toBe("task_stage_grouping");
+	});
+
+	it("liveRunningTaskSummary 汇总当前范围的真实运行数、安静运行数与中途打断数", async () => {
+		const nowMs = Date.now();
+		projects = [
+			project("project-a", [
+				entry("active-run", {
+					columnId: "in_progress",
+					turnOwner: "agent",
+					liveness: "live",
+					lastConversationProgressObservation: {
+						observedAtMs: nowMs - 60_000,
+						evidenceKind: "agent_lifecycle_hook_event",
+					},
+				}),
+				entry("quiet-run", {
+					columnId: "validation",
+					turnOwner: "agent",
+					liveness: "live",
+					agentProcessStartedAt: nowMs - 30 * 60_000,
+					lastConversationProgressObservation: {
+						observedAtMs: nowMs - 25 * 60_000,
+						evidenceKind: "agent_lifecycle_hook_event",
+					},
+				}),
+				entry("interrupted-task", {
+					columnId: "in_progress",
+					turnOwner: "user",
+					liveness: "interrupted",
+					userTurnKind: "interrupted",
+				}),
+			]),
+			project("project-b", [
+				entry("peer-active", {
+					columnId: "review",
+					turnOwner: "agent",
+					liveness: "live",
+					lastConversationProgressObservation: {
+						observedAtMs: nowMs - 30_000,
+						evidenceKind: "agent_lifecycle_hook_event",
+					},
+				}),
+			]),
+		];
+		await render();
+		expect(model.liveRunningTaskSummary).toEqual({
+			totalCount: 3,
+			activeCount: 2,
+			quietCount: 1,
+			startingCount: 0,
+		});
+		selectedScope = "single_project_scope";
+		await render();
+		expect(model.liveRunningTaskSummary).toEqual({
+			totalCount: 2,
+			activeCount: 1,
+			quietCount: 1,
+			startingCount: 0,
+		});
 	});
 
 	it("单项目范围 = 当前项目所在的同源组（含其他设备上的成员），行上写项目名", async () => {

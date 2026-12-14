@@ -466,7 +466,7 @@ export function ViewingSystemSectionBlock({
 	if (section.entries.length === 0 && sectionPresentation.hiddenWhenEmpty) return null;
 
 	const count =
-		sectionPresentation.describeCount?.(section.entries, isStacked ? "stacked" : "home_page_column") ??
+		sectionPresentation.describeCount?.(section.entries, isStacked ? "stacked" : "home_page_column", model.nowMs) ??
 		section.entries.length;
 	const toggleExpanded =
 		headerNavigation?.onToggleExpanded ?? (() => model.setSectionExpanded(section.id, !isExpanded));

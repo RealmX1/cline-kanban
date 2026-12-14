@@ -4,7 +4,7 @@ import type {
 	RuntimeProjectTaskCounts,
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
-import { isAwaitingUserReviewTurn, resolveSessionFacets } from "../core/session-activity";
+import { isSessionReadyForUserOrOrchestratorReview, resolveSessionFacets } from "../core/session-activity";
 import { resolveMainTaskConversationSessionSummary } from "../core/task-main-conversation-session-binding";
 
 // 待审会话可把 in_progress 计数叠加到 review；会话中断保留原列计数。
@@ -31,8 +31,8 @@ export function applyLiveSessionStateToProjectTaskCounts(
 			continue;
 		}
 		const facets = resolveSessionFacets(summary);
-		// 待审（user 回合、未落 failed/interrupted）且仍停在 in_progress → 计入 review。
-		if (isAwaitingUserReviewTurn(facets) && columnId === "in_progress") {
+		// 真正待审/待答（排除 error / interrupted / failed 等半途打断）且仍停在 in_progress → 计入 review。
+		if (isSessionReadyForUserOrOrchestratorReview(facets) && columnId === "in_progress") {
 			next.in_progress = Math.max(0, next.in_progress - 1);
 			next.review += 1;
 		}

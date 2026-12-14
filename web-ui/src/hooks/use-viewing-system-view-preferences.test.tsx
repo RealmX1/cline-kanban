@@ -177,16 +177,55 @@ describe("统一任务视图的视图偏好", () => {
 			expect(orderingMode).toBe("most_recent_conversation_progress_only");
 		});
 
-		it("新标签页按 localStorage 的默认范围推出分组，之后改分组不受范围影响", () => {
-			window.localStorage.setItem(LocalStorageKey.SelectedBoardOrSingleProjectScope, "board_scope_all_projects");
-			let model: ReturnType<typeof useViewingSystemGroupingMode> | null = null;
+		it("分组偏好按项目范围分别记忆：所有项目默认 Action、单项目默认 Stage，各自独立持久化", () => {
+			let allModel: ReturnType<typeof useViewingSystemGroupingMode> | null = null;
+			let singleModel: ReturnType<typeof useViewingSystemGroupingMode> | null = null;
 			renderProbe(() => {
-				model = useViewingSystemGroupingMode();
+				allModel = useViewingSystemGroupingMode("board_scope_all_projects");
+				singleModel = useViewingSystemGroupingMode("single_project_scope");
 			});
-			expect(model!.groupingMode).toBe("action_grouping");
-			act(() => model!.setGroupingMode("task_stage_grouping"));
+			expect(allModel!.groupingMode).toBe("action_grouping");
+			expect(singleModel!.groupingMode).toBe("task_stage_grouping");
+
+			act(() => allModel!.setGroupingMode("task_stage_grouping"));
+			expect(allModel!.groupingMode).toBe("task_stage_grouping");
+			expect(singleModel!.groupingMode).toBe("task_stage_grouping");
+			expect(window.sessionStorage.getItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects)).toBe(
+				"task_stage_grouping",
+			);
+			expect(window.localStorage.getItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects)).toBe(
+				"task_stage_grouping",
+			);
+
+			act(() => singleModel!.setGroupingMode("action_grouping"));
+			expect(singleModel!.groupingMode).toBe("action_grouping");
+			expect(allModel!.groupingMode).toBe("task_stage_grouping");
+			expect(window.sessionStorage.getItem(LocalStorageKey.ViewingSystemGroupingModeSingleProject)).toBe(
+				"action_grouping",
+			);
+		});
+
+		it("旧共享键只为当前初始范围迁移一次，不把所有项目与单项目的默认混同", () => {
+			window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingMode, "task_stage_grouping");
+			let scope: "board_scope_all_projects" | "single_project_scope" = "board_scope_all_projects";
+			let model: ReturnType<typeof useViewingSystemGroupingMode> | null = null;
+			const render = () =>
+				renderProbe(() => {
+					model = useViewingSystemGroupingMode(scope);
+				});
+			render();
 			expect(model!.groupingMode).toBe("task_stage_grouping");
-			expect(window.sessionStorage.getItem(LocalStorageKey.ViewingSystemGroupingMode)).toBe("task_stage_grouping");
+
+			window.sessionStorage.clear();
+			window.localStorage.clear();
+			window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingMode, "action_grouping");
+			scope = "board_scope_all_projects";
+			render();
+			expect(model!.groupingMode).toBe("action_grouping");
+			// 切去单项目时仍回落单项目自己的默认 Stage，不受所有项目旧键污染。
+			scope = "single_project_scope";
+			render();
+			expect(model!.groupingMode).toBe("task_stage_grouping");
 		});
 
 		it("排除集去重、排序后存储，空集为 []", () => {

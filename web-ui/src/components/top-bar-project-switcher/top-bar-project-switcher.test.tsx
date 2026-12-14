@@ -564,4 +564,97 @@ describe("TopBarProjectSwitcher", () => {
 		);
 		expect(document.body.querySelector('[data-testid="project-switcher-filter-input"]')).not.toBeNull();
 	});
+
+	it("所有项目范围下顶栏运行数汇总全部可用项目；单项目范围汇总同仓库跨设备成员", async () => {
+		const m2 = {
+			persistentKanbanInstanceId: "m2m2m2m2m2m2",
+			displayName: "M2",
+			reachabilityStatus: "reachable" as const,
+			lastSuccessfulReadAtEpochMs: 1,
+		};
+		const liveEntry = (taskId: string, columnId: "in_progress" | "review" | "validation" = "in_progress") => ({
+			taskId,
+			title: taskId,
+			agentId: "claude" as const,
+			createdAt: 1,
+			lastOutputAt: 2,
+			lastSubstantiveOutputAt: 2,
+			turnOwner: "agent" as const,
+			liveness: "live" as const,
+			userTurnKind: null,
+			columnId,
+			isParkedAwaitingDispatchedBackgroundWork: false,
+			taskDescriptionLastUpdatedAt: 1,
+			lastOpenedByUserAt: null,
+			pinnedToTaskPinboardAt: null,
+			taskPinboardPinReason: null,
+		});
+		const projects = [
+			createProject({
+				id: "local-shared",
+				gitRemoteOriginUrl: "https://github.com/org/shared",
+				crossProjectTaskSwitcherEntries: [
+					liveEntry("local-in-progress", "in_progress"),
+					liveEntry("local-validation", "validation"),
+				],
+			}),
+			createProject({
+				id: "m2m2m2m2m2m2~shared",
+				name: "shared",
+				gitRemoteOriginUrl: "git@github.com:org/shared.git",
+				owningPeerKanbanInstance: m2,
+				crossProjectTaskSwitcherEntries: [liveEntry("peer-review", "review")],
+			}),
+			createProject({
+				id: "other-project",
+				gitRemoteOriginUrl: "https://github.com/org/other",
+				crossProjectTaskSwitcherEntries: [liveEntry("other-live", "in_progress")],
+			}),
+			createProject({
+				id: "unavailable-project",
+				availability: { status: "unavailable", reason: "project_path_missing" },
+				crossProjectTaskSwitcherEntries: [liveEntry("ignored-live", "in_progress")],
+			}),
+		];
+
+		// 单项目范围：local-shared (2) + 同源 peer (1) = 3，不含 other-project 与不可用项目。
+		await renderSwitcher(
+			createSwitcherState({
+				projects,
+				currentProjectId: "local-shared",
+				navigationCurrentProjectId: "local-shared",
+				selectedBoardOrSingleProjectScope: "single_project_scope",
+			}),
+		);
+		expect(
+			document.body.querySelector('[data-testid="top-bar-project-switcher-live-agent-task-count"]')?.textContent,
+		).toBe("3");
+
+		// 所有项目范围：全部可用项目 2 + 1 + 1 = 4，不含不可用项目。
+		await renderSwitcher(
+			createSwitcherState({
+				projects,
+				currentProjectId: "local-shared",
+				navigationCurrentProjectId: "local-shared",
+				selectedBoardOrSingleProjectScope: "board_scope_all_projects",
+			}),
+		);
+		expect(
+			document.body.querySelector('[data-testid="top-bar-project-switcher-live-agent-task-count"]')?.textContent,
+		).toBe("4");
+
+		// 宿主传入 viewingSystemLiveRunningTaskCount（已应用排除集与跨实例接续去重）时，顶栏直接复用该值。
+		await renderSwitcher(
+			createSwitcherState({
+				projects,
+				currentProjectId: "local-shared",
+				navigationCurrentProjectId: "local-shared",
+				selectedBoardOrSingleProjectScope: "board_scope_all_projects",
+				viewingSystemLiveRunningTaskCount: 1,
+			}),
+		);
+		expect(
+			document.body.querySelector('[data-testid="top-bar-project-switcher-live-agent-task-count"]')?.textContent,
+		).toBe("1");
+	});
 });

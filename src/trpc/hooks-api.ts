@@ -255,10 +255,10 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 				);
 				return { ok: true } satisfies RuntimeHookIngestResponse;
 			}
-			if (
-				body.hookEventFiredInsideSubagentContext === true ||
-				body.metadata?.hookEventName?.trim().toLowerCase() === "subagentstop"
-			)
+			const subagentLifecycleHookEventName = body.metadata?.hookEventName?.trim().toLowerCase() ?? "";
+			const isSubagentLifecycleHookEvent =
+				subagentLifecycleHookEventName === "subagentstart" || subagentLifecycleHookEventName === "subagentstop";
+			if (body.hookEventFiredInsideSubagentContext === true && !isSubagentLifecycleHookEvent)
 				return { ok: true } satisfies RuntimeHookIngestResponse;
 
 			hookIngestResourceUsageJournalContext = { body, summary: null };
@@ -365,6 +365,21 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 					? { domainEventObservedAtEpochMs: hookEventObservedAtEpochMs, hookEventDeliveryIdempotencyKey }
 					: undefined;
 
+			if (isSubagentLifecycleHookEvent) {
+				if (
+					body.hookRuntimeSessionIncarnationId &&
+					summary.runtimeSessionIncarnationId &&
+					body.hookRuntimeSessionIncarnationId !== summary.runtimeSessionIncarnationId
+				) {
+					return respondAfterRememberingAppliedHookDelivery({ ok: true });
+				}
+				manager.recordHookSubagentLifecycle?.(
+					taskId,
+					subagentLifecycleHookEventName === "subagentstart" ? "started" : "stopped",
+					body.hookRuntimeSessionIncarnationId ?? null,
+				);
+				return respondAfterRememberingAppliedHookDelivery({ ok: true });
+			}
 			const isCompactionPhaseEvent =
 				event === "main_agent_conversation_context_compaction_started" ||
 				event === "main_agent_conversation_context_compaction_completed";

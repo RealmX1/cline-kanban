@@ -3,6 +3,7 @@ import { type FSWatcher, type Stats, unwatchFile, watch, watchFile } from "node:
 import { stat } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import {
+	type AntigravityTranscriptTailStepObservation,
 	buildAntigravityNativeTranscriptPath,
 	getAntigravityUserHomeDirectoryPath,
 } from "../agent-session-history/antigravity-native-transcript";
@@ -58,6 +59,10 @@ export interface CreateNativeAgentConversationActivityObserverOptions {
 	onAntigravityPromptCacheReference?: (
 		context: NativeAgentConversationActivityObservationContext,
 		reference: RuntimeLastAgentConversationPromptCacheReferenceObservation,
+	) => void;
+	onAntigravityTranscriptTailStep?: (
+		context: NativeAgentConversationActivityObservationContext,
+		observation: AntigravityTranscriptTailStepObservation,
 	) => void;
 	// 首次建立转录基线时已在其中的本代真人输入：只作历史补证，不是接受边沿（见读取器同名字段）。
 	onAcceptedUserInputsAlreadyPresentWhenActivityBaselineWasEstablished?: (
@@ -741,6 +746,12 @@ export function createNativeAgentConversationActivityObserver(
 								nativeSessionId: interruptionNativeSessionId,
 							},
 							latestClaudeCodeUserInterruptionMarker,
+						);
+					// Antigravity 尾部步骤观测同样放在本批事件之后：同批既有新用户消息又有 ask_question 时先落接受态。
+					if (result.antigravityTranscriptTailStepObservation !== undefined && isReadStillCurrent())
+						options.onAntigravityTranscriptTailStep?.(
+							context(state),
+							result.antigravityTranscriptTailStepObservation,
 						);
 					// 实时事件仍按自身事实处理；旧有损候选只通过已完成唯一性核验的历史出口确认。
 					if (

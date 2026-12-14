@@ -41,6 +41,11 @@ import {
 } from "../core/cli-process-guards";
 import { assertCreationPlanModeWasExplicitlySelected } from "../core/creation-startup-settings";
 import {
+	type OwnedBackgroundWorkWaitingProjectionExecution,
+	resolveOwnedBackgroundWorkWaitingStatus,
+} from "../core/cross-project-task-switcher-entry-projection";
+import { extractTaskSessionFactsForCrossProjectTaskViews } from "../core/in-progress-task-detail-projection";
+import {
 	collectKanbanCliInvocationEnvironmentActorClaims,
 	encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
@@ -50,7 +55,7 @@ import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-ka
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
-import { resolveSessionFacets } from "../core/session-activity";
+import { resolveSessionFacets, resolveTaskSessionExecutionDisposition } from "../core/session-activity";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "../core/task-agent-permission-mode";
 import { doesTaskCardAllowEmptyPrompt, resolveTaskDescriptionLastUpdatedAt } from "../core/task-board-mutations";
 import {
@@ -433,17 +438,56 @@ function findTaskRecord(
 	return null;
 }
 
+async function resolveTaskHasOwnedBackgroundWorkWaitingForCli(input: {
+	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>;
+	task: RuntimeBoardCard;
+	columnId: RuntimeBoardColumnId;
+	session: RuntimeTaskSessionSummary | null;
+	skipRemoteLookup?: boolean;
+	sharedExecutionCache?: Map<string, Promise<OwnedBackgroundWorkWaitingProjectionExecution | null>>;
+}): Promise<boolean> {
+	if (input.skipRemoteLookup || input.columnId === "trash" || !input.session || !resolveSessionFacets(input.session)) {
+		return false;
+	}
+	const facts = extractTaskSessionFactsForCrossProjectTaskViews(input.session);
+	const executionIds = facts.stoppedMainTurnOwnedCommandExecutionIds ?? [];
+	if (executionIds.length === 0) return false;
+	const executionsById = new Map<string, OwnedBackgroundWorkWaitingProjectionExecution>();
+	const inspected = await Promise.all(
+		executionIds.map(async (executionId) => {
+			const cacheKey = `${input.task.id}:${executionId}`;
+			let request = input.sharedExecutionCache?.get(cacheKey);
+			if (!request) {
+				request = input.runtimeClient.taskCommandExecution.inspect
+					.query({ taskId: input.task.id, executionId })
+					.then((response) => response.execution)
+					.catch(() => null);
+				input.sharedExecutionCache?.set(cacheKey, request);
+			}
+			return [executionId, await request] as const;
+		}),
+	);
+	for (const [executionId, execution] of inspected) {
+		if (execution) executionsById.set(executionId, execution);
+	}
+	return (
+		resolveOwnedBackgroundWorkWaitingStatus(input.task, input.session.taskId, facts, executionsById) !== undefined
+	);
+}
+
 function formatTaskRecord(
 	state: RuntimeWorkspaceStateResponse,
 	task: RuntimeBoardCard,
 	columnId: RuntimeBoardColumnId,
 	workspaceGitStatus: RuntimeTaskWorkspaceGitStatus | null = null,
+	hasOwnedBackgroundWorkWaiting = false,
 ): JsonRecord {
 	return formatTaskRecordWithSessionSummary(
 		task,
 		columnId,
 		resolveMainTaskConversationSessionSummary(task, state.sessions),
 		workspaceGitStatus,
+		hasOwnedBackgroundWorkWaiting,
 	);
 }
 
@@ -453,6 +497,7 @@ function formatTaskRecordWithSessionSummary(
 	columnId: RuntimeBoardColumnId,
 	session: RuntimeTaskSessionSummary | null,
 	workspaceGitStatus: RuntimeTaskWorkspaceGitStatus | null = null,
+	hasOwnedBackgroundWorkWaiting = false,
 ): JsonRecord {
 	const sessionFacets = session ? resolveSessionFacets(session) : null;
 	return {
@@ -492,6 +537,9 @@ function formatTaskRecordWithSessionSummary(
 						// Stage 4：`state` 是 projectLegacyState(facets) 派生投影（向后兼容保留）；additively 补三 facet
 						// （双轴真相源，经 resolveSessionFacets 解析，旧盘无 facet 时即时派生，恒自洽）。
 						state: session.state,
+						executionDisposition: resolveTaskSessionExecutionDisposition(session, {
+							hasOwnedBackgroundWorkWaiting,
+						}),
 						turnOwner: sessionFacets.turnOwner,
 						liveness: sessionFacets.liveness,
 						userTurnKind: sessionFacets.userTurnKind,
@@ -632,12 +680,29 @@ async function listTasks(input: {
 					taskWorkspaceGitStatusesUnavailableReason = toErrorMessage(error);
 					return { taskWorkspaceGitStatuses: {} as Record<string, never> };
 				});
+	const ownedBackgroundWorkWaitingByTaskId = new Map<string, boolean>();
+	const sharedExecutionCache = new Map<string, Promise<OwnedBackgroundWorkWaitingProjectionExecution | null>>();
+	await Promise.all(
+		selectedTasks.map(async ({ task, columnId }) => {
+			const hasOwnedWaiting = await resolveTaskHasOwnedBackgroundWorkWaitingForCli({
+				runtimeClient,
+				task,
+				columnId,
+				session: resolveMainTaskConversationSessionSummary(task, state.sessions),
+				// taskCommandExecution.inspect 不在跨实例来访白名单内，对端目标跳过以免误打本机工作区。
+				skipRemoteLookup: Boolean(lastReadBoardFallback || workspace.peerInstanceTarget),
+				sharedExecutionCache,
+			});
+			if (hasOwnedWaiting) ownedBackgroundWorkWaitingByTaskId.set(task.id, true);
+		}),
+	);
 	const tasks = selectedTasks.map(({ task, columnId }) =>
 		formatTaskRecord(
 			state,
 			task,
 			columnId,
 			taskWorkspaceGitStatusesResponse.taskWorkspaceGitStatuses[task.id] ?? null,
+			ownedBackgroundWorkWaitingByTaskId.get(task.id) ?? false,
 		),
 	);
 
@@ -843,9 +908,16 @@ async function getTaskFromRuntimeWorkspace(
 				owningKanbanInstance: null,
 				readerPersistentKanbanInstanceId: null,
 			}));
-	const [workUnitRelationNeighborhood, taskCreationOriginResponse] = await Promise.all([
+	const [workUnitRelationNeighborhood, taskCreationOriginResponse, hasOwnedBackgroundWorkWaiting] = await Promise.all([
 		workUnitRelationNeighborhoodRead,
 		taskCreationOriginRead,
+		resolveTaskHasOwnedBackgroundWorkWaitingForCli({
+			runtimeClient,
+			task: found.task,
+			columnId: found.columnId,
+			session: resolveMainTaskConversationSessionSummary(found.task, state.sessions),
+			skipRemoteLookup: Boolean(lastReadBoardFallback || workspace.peerInstanceTarget),
+		}),
 	]);
 
 	return {
@@ -853,7 +925,7 @@ async function getTaskFromRuntimeWorkspace(
 		workspacePath: workspace.repoPath,
 		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget ?? null),
 		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
-		task: formatTaskRecord(state, found.task, found.columnId),
+		task: formatTaskRecord(state, found.task, found.columnId, null, hasOwnedBackgroundWorkWaiting),
 		taskWorkspace: taskWorkspaceInfo,
 		initialPromptStructure: readTaskInitialPromptStructure(found.task.prompt),
 		...(found.task.independentTaskCreationProvenance
