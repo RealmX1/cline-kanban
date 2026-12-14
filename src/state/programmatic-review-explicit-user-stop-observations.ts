@@ -52,3 +52,32 @@ export async function recordProgrammaticReviewExplicitUserStopObservations(input
 		await lockedFileSystem.writeJsonFileAtomic(path, [...next.values()], { lock: null, durable: true });
 	});
 }
+
+// 查询某会话是否已登记显式 Stop 观测（fail-closed：文件损坏或无法读取时抛出异常由调用方按阻止处理）。
+export async function hasExplicitUserStopObservationForSession(input: {
+	workspaceId: string;
+	summary: RuntimeTaskSessionSummary;
+}): Promise<boolean> {
+	const path = join(
+		getWorkspaceDirectoryPath(input.workspaceId),
+		"programmatic-review-explicit-user-stop-observations.json",
+	);
+	const text = await readFile(path, "utf8").catch((error: unknown) => {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return "[]";
+		throw error;
+	});
+	const observations = observationsSchema.parse(JSON.parse(text));
+	const identity = input.summary.agentNativeConversationSessionIdentity;
+	const startedAt = input.summary.startedAt ?? 0;
+	return observations.some((entry) => {
+		if (entry.observedAtEpochMs < startedAt) return false;
+		if (
+			identity &&
+			entry.sourceAgentId === identity.sourceAgentId &&
+			entry.nativeSessionId === identity.nativeSessionId
+		) {
+			return true;
+		}
+		return entry.conversationSessionId === input.summary.taskId;
+	});
+}

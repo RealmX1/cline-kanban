@@ -211,6 +211,14 @@ export async function readWorkspaceQueuedTaskPromptDeliverySnapshot(
 	return (await readWorkspaceQueuedTaskPromptDeliveryFile(workspaceId)).snapshot;
 }
 
+// 供需要 fail-closed 的后台守卫（如空闲自动压缩）区分「文件不存在/确实为空」与「文件损坏/不可读」。
+export async function readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus(workspaceId: string): Promise<{
+	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot;
+	filePresentButUnreadable: boolean;
+}> {
+	return await readWorkspaceQueuedTaskPromptDeliveryFile(workspaceId);
+}
+
 // ── 纯变换层：以下全部是纯函数，并发正确性来自调用方持锁重读 ────────────────────────────────
 
 export function withTaskEntries(

@@ -465,6 +465,23 @@ function resolveMainAgentConversationPromptCacheWarmthAnchor(
 	measuredLowerBound: CodingAgentPromptCacheRetentionMeasuredLowerBound,
 ): Omit<CrossProjectTaskSwitcherPromptCacheWarmthEstimate, "promptCacheExpectedExpiryAt"> | null {
 	const cacheReferenceObservation = resolveLastAgentConversationPromptCacheReferenceObservation(entry);
+	if (
+		cacheReferenceObservation?.evidenceKind ===
+		"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+	) {
+		// 手动/空闲静默压缩完成（2026-10-05 用户拍板 B′）：任务留在 Cache warm 区，改显示「已压缩，回复需重写」。
+		return {
+			promptCacheWarmthAnchorAt: cacheReferenceObservation.observedAtMs,
+			promptCacheWarmthAnchorSource: "manual_compaction_replaced_main_conversation_without_follow_up_request",
+			...(cacheReferenceObservation.mainAgentConversationContextTokenCountAfterCompactionReportedByHarness !==
+			undefined
+				? {
+						mainAgentConversationContextTokenCountAfterCompactionReportedByHarness:
+							cacheReferenceObservation.mainAgentConversationContextTokenCountAfterCompactionReportedByHarness,
+					}
+				: {}),
+		};
+	}
 	if (measuredLowerBound.promptCacheWarmthAnchorSignal === "completed_antigravity_native_planner_response") {
 		const modelId = cacheReferenceObservation?.antigravityNativeResponse?.modelId;
 		if (!modelId || !/^gemini-4-neon(?:-(?:low|medium|high|xhigh|max))?$/u.test(modelId)) return null;
