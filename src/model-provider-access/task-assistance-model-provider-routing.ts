@@ -231,17 +231,21 @@ export async function requestTaskAssistanceJsonObject<T>(
 		options.onAttempt?.(attempt);
 	};
 	const candidates = await Promise.all(
-		candidateBindings(route).map(async (binding) => ({
-			binding,
-			access: await resolveProviderCredential(binding, options.environmentVariables).catch(() => null),
-		})),
+		candidateBindings(route).map(async (binding) => {
+			try {
+				const access = await resolveProviderCredential(binding, options.environmentVariables);
+				return { binding, access, credentialUnreadable: false };
+			} catch {
+				return { binding, access: null, credentialUnreadable: true };
+			}
+		}),
 	);
 	const requiresImages = Boolean(request.questionImages?.length);
 	const hasFallback = candidates.some(
 		({ binding, access }) =>
 			binding === route.fallback && access !== null && (!requiresImages || access.supportsImages),
 	);
-	for (const { binding, access } of candidates) {
+	for (const { binding, access, credentialUnreadable } of candidates) {
 		const providerId = binding.modelProviderId;
 		if (request.abortSignal?.aborted) return cancelled();
 		const baseAttempt = {
@@ -263,6 +267,17 @@ export async function requestTaskAssistanceJsonObject<T>(
 			});
 			fallbackReason = `${providerId}:${reason}`;
 		};
+		if (credentialUnreadable) {
+			skip("credential_store_unreadable", binding.modelId ?? null);
+			if (lastResult.status === "unavailable" && lastResult.unavailableReason === "model_provider_not_configured") {
+				lastResult = {
+					status: "unavailable",
+					unavailableReason: "request_failed",
+					unavailableDetail: "辅助 AI 凭据暂不可读（系统钥匙串可能已锁定或不可访问）。",
+				};
+			}
+			continue;
+		}
 		if (!access) {
 			skip("model_provider_not_configured", null);
 			continue;
@@ -334,6 +349,7 @@ export async function requestTaskAssistanceJsonObject<T>(
 							observation.result.status === "unavailable"
 								? (observation.result.unavailableDetail ?? observation.result.unavailableReason)
 								: undefined,
+						transportErrorCode: observation.transportErrorCode,
 					});
 					await options.observeAttempt?.(observation);
 				},

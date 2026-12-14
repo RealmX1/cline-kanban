@@ -11,7 +11,9 @@ import {
 	type LanguageModelUsage,
 	type ModelMessage,
 	NoObjectGeneratedError,
+	NoOutputGeneratedError,
 	Output,
+	streamText,
 } from "ai";
 import { z } from "zod";
 import type { AuxiliaryAiAdapter } from "../core/auxiliary-ai-settings-contract";
@@ -107,6 +109,125 @@ function completionUsage(adapter: AuxiliaryAiAdapter, usage: LanguageModelUsage 
 	};
 }
 
+const openAiResponsesSseEventMetadataSchema = z.object({
+	type: z.string(),
+	response: z
+		.object({
+			model: z.string().nullish(),
+			incomplete_details: z.object({ reason: z.string().nullish() }).nullish(),
+			usage: z
+				.object({
+					input_tokens: z.number().nullish(),
+					output_tokens: z.number().nullish(),
+					total_tokens: z.number().nullish(),
+					input_tokens_details: z.object({ cached_tokens: z.number().nullish() }).nullish(),
+				})
+				.nullish(),
+		})
+		.nullish(),
+});
+
+interface OpenAiResponsesSseObservation {
+	isSseStream: boolean;
+	sawCompleted: boolean;
+	sawIncomplete: boolean;
+	incompleteReason?: string;
+	sawFailed: boolean;
+	modelId?: string;
+	usage?: {
+		promptTokenCount?: number;
+		completionTokenCount?: number;
+		totalTokenCount?: number;
+		cacheReadTokenCount?: number;
+	};
+}
+
+function observeOpenAiResponsesSseEventPayload(payload: string, observation: OpenAiResponsesSseObservation) {
+	const trimmed = payload.trim();
+	if (!trimmed || trimmed === "[DONE]") return;
+	let parsedJson: unknown;
+	try {
+		parsedJson = JSON.parse(trimmed);
+	} catch {
+		return;
+	}
+	const parsed = openAiResponsesSseEventMetadataSchema.safeParse(parsedJson);
+	if (!parsed.success) return;
+	const { type, response } = parsed.data;
+	if (response?.model) observation.modelId = response.model;
+	if (response?.usage) {
+		observation.usage = {
+			promptTokenCount: response.usage.input_tokens ?? undefined,
+			completionTokenCount: response.usage.output_tokens ?? undefined,
+			totalTokenCount: response.usage.total_tokens ?? undefined,
+			cacheReadTokenCount: response.usage.input_tokens_details?.cached_tokens ?? undefined,
+		};
+	}
+	if (type === "response.completed") {
+		observation.sawCompleted = true;
+	} else if (type === "response.incomplete") {
+		observation.sawIncomplete = true;
+		if (response?.incomplete_details?.reason) {
+			observation.incompleteReason = response.incomplete_details.reason;
+		}
+	} else if (type === "response.failed" || type === "error") {
+		observation.sawFailed = true;
+	}
+}
+
+function wrapOpenAiResponsesSseResponse(response: Response, observation: OpenAiResponsesSseObservation): Response {
+	const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+	if (!response.ok || !response.body || !contentType.includes("text/event-stream")) {
+		return response;
+	}
+	observation.isSseStream = true;
+	const decoder = new TextDecoder();
+	let lineBuffer = "";
+	let eventDataLines: string[] = [];
+	const flushEvent = () => {
+		if (eventDataLines.length === 0) return;
+		const payload = eventDataLines.join("\n");
+		eventDataLines = [];
+		observeOpenAiResponsesSseEventPayload(payload, observation);
+	};
+	const processLine = (rawLine: string) => {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (line === "") {
+			flushEvent();
+			return;
+		}
+		if (line.startsWith("data:")) {
+			const rest = line.slice(5);
+			eventDataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
+		}
+	};
+	const tap = new TransformStream<Uint8Array, Uint8Array>({
+		transform(chunk, controller) {
+			controller.enqueue(chunk);
+			lineBuffer += decoder.decode(chunk, { stream: true });
+			const lines = lineBuffer.split("\n");
+			lineBuffer = lines.pop() ?? "";
+			for (const line of lines) processLine(line);
+		},
+		flush() {
+			lineBuffer += decoder.decode();
+			if (lineBuffer) processLine(lineBuffer);
+			flushEvent();
+		},
+	});
+	return new Response(response.body.pipeThrough(tap), {
+		status: response.status,
+		statusText: response.statusText,
+		headers: response.headers,
+	});
+}
+
+function incompleteOpenAiResponseDetail(reason: string | undefined): string {
+	if (reason === "max_output_tokens") return "模型回复达到输出长度限制，正文被截断。";
+	if (reason === "content_filter") return "模型回复被服务商内容过滤拦截。";
+	return "模型回复未完整结束，结果不可用。";
+}
+
 function interruptedCompletionDetail(finishReason: NoObjectGeneratedError["finishReason"]) {
 	switch (finishReason) {
 		case "length":
@@ -139,6 +260,12 @@ export async function requestAuxiliaryAiSdkCompletion(
 > {
 	let httpStatusCode: number | undefined;
 	let miniMaxUsageBody: Promise<unknown> | undefined;
+	const openAiSseObservation: OpenAiResponsesSseObservation = {
+		isSseStream: false,
+		sawCompleted: false,
+		sawIncomplete: false,
+		sawFailed: false,
+	};
 	const fetchWithStatus: typeof globalThis.fetch = async (input, init) => {
 		const response = await fetchImplementation(input, { ...init, redirect: "error" });
 		httpStatusCode = response.status;
@@ -147,6 +274,9 @@ export async function requestAuxiliaryAiSdkCompletion(
 				.clone()
 				.json()
 				.catch(() => undefined);
+		if (adapter === "openai") {
+			return wrapOpenAiResponsesSseResponse(response, openAiSseObservation);
+		}
 		return response;
 	};
 	const messages: ModelMessage[] = [
@@ -165,7 +295,7 @@ export async function requestAuxiliaryAiSdkCompletion(
 		},
 	];
 	try {
-		const result = await generateText({
+		const commonOptions = {
 			model: modelForProvider(adapter, credential, fetchWithStatus),
 			system: request.systemPrompt,
 			messages,
@@ -175,20 +305,105 @@ export async function requestAuxiliaryAiSdkCompletion(
 			...reasoningSettings(adapter, credential, request),
 			// MiniMax 的输出协议沿用提示词约束与 Kanban 的 JSON 校验。
 			output: jsonMode && adapter !== "minimax" ? Output.json() : undefined,
-		});
+		};
+		let resultText: string;
+		let resultUsage: LanguageModelUsage;
+		let resultFinishReason: NoObjectGeneratedError["finishReason"];
+		let resultRawFinishReason: string | undefined;
+		let resultToolCallCount: number;
+		let resultResponseModelId: string | undefined;
+		let resultResponseBody: unknown;
+		if (adapter === "openai") {
+			// OpenAI Responses 在重推理期间可能静默数十秒；走 SSE 流式保活可在 ~1s 内建流，避免中间链路踢断静默 TCP，
+			// 同时保持 maxRetries: 0（遵守每阶段每家最多一次请求的路由契约）。
+			let streamError: unknown;
+			const streamed = streamText({
+				...commonOptions,
+				onError: ({ error }) => {
+					streamError ??= error;
+				},
+			});
+			await streamed.consumeStream();
+			if (openAiSseObservation.sawFailed) {
+				const [sdkUsage, sdkResponse] = await Promise.all([
+					Promise.resolve(streamed.usage).catch(() => undefined),
+					Promise.resolve(streamed.response).catch(() => undefined),
+				]);
+				const usageFromSdk = completionUsage(adapter, sdkUsage, sdkResponse?.body);
+				return {
+					httpStatusCode,
+					resolvedModelId: sdkResponse?.modelId ?? openAiSseObservation.modelId,
+					promptTokenCount: usageFromSdk.promptTokenCount ?? openAiSseObservation.usage?.promptTokenCount,
+					completionTokenCount:
+						usageFromSdk.completionTokenCount ?? openAiSseObservation.usage?.completionTokenCount,
+					totalTokenCount: usageFromSdk.totalTokenCount ?? openAiSseObservation.usage?.totalTokenCount,
+					cacheReadTokenCount: usageFromSdk.cacheReadTokenCount ?? openAiSseObservation.usage?.cacheReadTokenCount,
+					cacheWriteTokenCount: usageFromSdk.cacheWriteTokenCount,
+					failureDetail: "模型服务报告生成失败。",
+				};
+			}
+			if (streamError !== undefined) throw streamError;
+			const [text, usage, finishReason, rawFinishReason, toolCalls, response] = await Promise.all([
+				streamed.text,
+				streamed.usage,
+				streamed.finishReason,
+				streamed.rawFinishReason,
+				streamed.toolCalls,
+				streamed.response,
+			]);
+			resultText = text;
+			resultUsage = usage;
+			resultFinishReason = finishReason;
+			resultRawFinishReason = rawFinishReason;
+			resultToolCallCount = toolCalls.length;
+			resultResponseModelId = response.modelId ?? openAiSseObservation.modelId;
+			resultResponseBody = response.body;
+			if (openAiSseObservation.sawIncomplete) {
+				return {
+					httpStatusCode,
+					resolvedModelId: resultResponseModelId,
+					...completionUsage(adapter, resultUsage, resultResponseBody),
+					failureDetail:
+						interruptedCompletionDetail(resultFinishReason) ??
+						incompleteOpenAiResponseDetail(openAiSseObservation.incompleteReason),
+				};
+			}
+			if (openAiSseObservation.isSseStream && !openAiSseObservation.sawCompleted) {
+				return {
+					httpStatusCode,
+					resolvedModelId: resultResponseModelId,
+					...completionUsage(adapter, resultUsage, resultResponseBody),
+					failureDetail: "模型流式响应在完成前提前结束。",
+				};
+			}
+			const streamComplete = resultFinishReason === "stop" && resultToolCallCount === 0;
+			if (streamComplete && jsonMode) {
+				// 触发与 generateText 一致的 Output.json() 校验语义，非法 JSON 时抛出 NoObjectGeneratedError。
+				await streamed.output;
+			}
+		} else {
+			const result = await generateText(commonOptions);
+			resultText = result.text;
+			resultUsage = result.usage;
+			resultFinishReason = result.finishReason;
+			resultRawFinishReason = result.rawFinishReason;
+			resultToolCallCount = result.toolCalls.length;
+			resultResponseModelId = result.response.modelId;
+			resultResponseBody = result.response.body;
+		}
 		const finishReasonOmitted =
-			adapter === "openai_compatible" && result.finishReason === "other" && !result.rawFinishReason;
-		const complete = (result.finishReason === "stop" || finishReasonOmitted) && !result.toolCalls.length;
+			adapter === "openai_compatible" && resultFinishReason === "other" && !resultRawFinishReason;
+		const complete = (resultFinishReason === "stop" || finishReasonOmitted) && resultToolCallCount === 0;
 		const messageContent =
-			adapter === "minimax" ? result.text.replace(/^\s*(?:<think>[\s\S]*?<\/think>\s*)+/u, "") : result.text;
+			adapter === "minimax" ? resultText.replace(/^\s*(?:<think>[\s\S]*?<\/think>\s*)+/u, "") : resultText;
 		return {
 			httpStatusCode,
-			resolvedModelId: result.response.modelId,
-			...completionUsage(adapter, result.usage, miniMaxUsageBody ? await miniMaxUsageBody : result.response.body),
+			resolvedModelId: resultResponseModelId,
+			...completionUsage(adapter, resultUsage, miniMaxUsageBody ? await miniMaxUsageBody : resultResponseBody),
 			messageContent: complete ? messageContent : undefined,
 			failureDetail: complete
 				? undefined
-				: (interruptedCompletionDetail(result.finishReason) ?? "模型返回了工具调用或不完整结果。"),
+				: (interruptedCompletionDetail(resultFinishReason) ?? "模型返回了工具调用或不完整结果。"),
 		};
 	} catch (error) {
 		if (NoObjectGeneratedError.isInstance(error))
@@ -200,8 +415,14 @@ export async function requestAuxiliaryAiSdkCompletion(
 					interruptedCompletionDetail(error.finishReason) ??
 					(error.text?.trim() ? "模型服务未返回可解析的 JSON 正文。" : undefined),
 			};
+		if (NoOutputGeneratedError.isInstance(error) && !abortSignal.aborted)
+			return {
+				httpStatusCode,
+				failureDetail: "Model provider returned an empty answer.",
+			};
 		return {
-			httpStatusCode: APICallError.isInstance(error) ? (error.statusCode ?? httpStatusCode) : httpStatusCode,
+			// 优先保留实际 fetch 观测到的 HTTP 状态码，避免 SDK 对流内错误合成的 statusCode 覆盖真实的 HTTP 200。
+			httpStatusCode: httpStatusCode ?? (APICallError.isInstance(error) ? error.statusCode : undefined),
 			error,
 		};
 	}
