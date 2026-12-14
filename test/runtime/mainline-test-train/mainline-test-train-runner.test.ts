@@ -49,7 +49,8 @@ const PREPARER_SCRIPT_PATH = resolve(
 	".codex/skills/cline-kanban-local-deploy/scripts/prepare-source-validation-with-evidence-reuse.mjs",
 );
 
-describe("mainline-test-train-runner & local-redeployment receipt reuse", () => {
+// 单用例包含多组真实 Git 仓库/worktree 初始化与子进程分段验证，在负载下会超过默认 15s，按实测留出 60s 预算。
+describe("mainline-test-train-runner & local-redeployment receipt reuse", { timeout: 60_000 }, () => {
 	const activeFixtures: IsolatedGitTestWorkspaceFixture[] = [];
 
 	afterEach(() => {

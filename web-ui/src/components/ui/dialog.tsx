@@ -24,8 +24,10 @@ export function Dialog({
 	onKeyDownCapture,
 	onKeyDown,
 	onOpenAutoFocus,
+	onCloseAutoFocus,
 }: {
 	onOpenAutoFocus?: ComponentPropsWithoutRef<typeof RadixDialog.Content>["onOpenAutoFocus"];
+	onCloseAutoFocus?: ComponentPropsWithoutRef<typeof RadixDialog.Content>["onCloseAutoFocus"];
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	children: ReactNode;
@@ -47,6 +49,7 @@ export function Dialog({
 				/>
 				<RadixDialog.Content
 					onOpenAutoFocus={onOpenAutoFocus}
+					onCloseAutoFocus={onCloseAutoFocus}
 					onClickCapture={onClickCapture}
 					onKeyDownCapture={onKeyDownCapture}
 					onKeyDown={onKeyDown}

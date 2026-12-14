@@ -45,9 +45,26 @@ const SIGKILLED_CHILD_PROCESS_EXIT_CONFIRMATION_TIMEOUT_MS = 5_000;
 
 const RUNTIME_SERVER_STARTUP_BANNER_PATTERN = /Cline Kanban running at (https?:\/\/127\.0\.0\.1:\d+(?:\/[^\s]*)?)/;
 
+const spawnErrorsByChildProcess = new WeakMap<ChildProcess, Error>();
+
+function recordIfSpawnFailureError(child: ChildProcess, error: Error): boolean {
+	// Node.js 子进程启动失败（如 ENOENT / EACCES）时 pid 为 undefined 且永远不会触发 exit；
+	// 已成功启动的子进程（pid 已分配）在运行期因 IPC 通道关闭等触发 error 时进程仍可能存活，绝不能记作已终结。
+	if (child.pid !== undefined) {
+		return false;
+	}
+	spawnErrorsByChildProcess.set(child, error);
+	return true;
+}
+
 // 被信号结束的子进程 exitCode 为 null、signalCode 有值；runtime 优雅关停后会 reraise SIGINT，只看 exitCode 会白等到超时。
+// 若 spawn 本身失败（pid 为 undefined 且已观测到 error，如 ENOENT），Node 不会触发 exit，同样视为已终结。
 export function hasChildProcessExited(child: ChildProcess): boolean {
-	return child.exitCode !== null || child.signalCode !== null;
+	return (
+		child.exitCode !== null ||
+		child.signalCode !== null ||
+		(child.pid === undefined && spawnErrorsByChildProcess.has(child))
+	);
 }
 
 export async function waitForChildProcessExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -56,38 +73,89 @@ export async function waitForChildProcessExit(child: ChildProcess, timeoutMs: nu
 	}
 
 	return await new Promise<boolean>((resolveExit) => {
-		const handleExit = () => {
+		const cleanup = () => {
 			clearTimeout(timeoutId);
+			child.removeListener("exit", handleExit);
+			if (handleError) {
+				child.removeListener("error", handleError);
+			}
+		};
+		const handleExit = () => {
+			cleanup();
 			resolveExit(true);
 		};
+		const handleError =
+			child.pid === undefined
+				? (error: Error) => {
+						if (!recordIfSpawnFailureError(child, error)) {
+							return;
+						}
+						cleanup();
+						resolveExit(true);
+					}
+				: null;
 		const timeoutId = setTimeout(() => {
-			child.removeListener("exit", handleExit);
+			cleanup();
 			resolveExit(false);
 		}, timeoutMs);
 		child.once("exit", handleExit);
+		if (handleError) {
+			child.once("error", handleError);
+		}
 	});
 }
 
 // 两档等待子进程退出：超过软档只写 annotation；超过硬档时先 SIGKILL 并确认退出，再抛错（不留孤儿）。
+// 同时监听 spawn 失败（pid 为 undefined 的 error，如 ENOENT），立即以受控 reject 抛出，避免触发未捕获异常或拖满硬档/afterEach 超时。
 export async function waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline(
 	testContext: LoadSensitiveDeadlineAnnotatingTestContext,
 	child: ChildProcess,
 	deadline: LoadSensitiveWallClockTwoTierDeadline,
 	options: { describeChildProcessOutputForFailureMessage?: () => string } = {},
 ): Promise<LoadSensitiveTwoTierDeadlineJudgement> {
+	const existingSpawnError = spawnErrorsByChildProcess.get(child);
+	if (existingSpawnError) {
+		throw existingSpawnError;
+	}
+	let observedSpawnError: Error | null = null;
+	const handleError =
+		child.pid === undefined
+			? (error: Error) => {
+					if (!recordIfSpawnFailureError(child, error)) {
+						return;
+					}
+					observedSpawnError = error;
+				}
+			: null;
+	if (handleError) {
+		child.once("error", handleError);
+	}
 	try {
-		return await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+		const judgement = await waitForConditionWithinLoadSensitiveTwoTierDeadline(
 			testContext,
 			deadline,
 			() => hasChildProcessExited(child),
 			{ describeLastObservedStateForFailureMessage: options.describeChildProcessOutputForFailureMessage },
 		);
+		const recordedSpawnError = observedSpawnError ?? spawnErrorsByChildProcess.get(child);
+		if (recordedSpawnError) {
+			throw recordedSpawnError;
+		}
+		return judgement;
 	} catch (deadlineFailure) {
+		const recordedSpawnError = observedSpawnError ?? spawnErrorsByChildProcess.get(child);
+		if (recordedSpawnError && deadlineFailure === recordedSpawnError) {
+			throw recordedSpawnError;
+		}
 		const didExitAfterSigkill = await sigkillChildProcessAndWaitForExit(child);
 		if (!didExitAfterSigkill && deadlineFailure instanceof Error) {
 			deadlineFailure.message += `\nSIGKILL 后 ${SIGKILLED_CHILD_PROCESS_EXIT_CONFIRMATION_TIMEOUT_MS}ms 内仍未确认子进程退出 (pid=${String(child.pid)})。`;
 		}
 		throw deadlineFailure;
+	} finally {
+		if (handleError) {
+			child.removeListener("error", handleError);
+		}
 	}
 }
 
@@ -98,7 +166,9 @@ export async function sigkillChildProcessAndWaitForExit(
 	if (hasChildProcessExited(child)) {
 		return true;
 	}
-	child.kill("SIGKILL");
+	if (child.pid !== undefined) {
+		child.kill("SIGKILL");
+	}
 	return await waitForChildProcessExit(child, timeoutMs);
 }
 
@@ -112,6 +182,11 @@ export async function waitForRuntimeServerStartupBannerOrSigkillChild(
 	if (!childStdout || !childStderr) {
 		await sigkillChildProcessAndWaitForExit(child);
 		throw new Error("Expected child process stdout/stderr pipes to be available.");
+	}
+
+	const existingSpawnError = spawnErrorsByChildProcess.get(child);
+	if (existingSpawnError) {
+		throw new Error(`Server process failed to spawn before startup: ${existingSpawnError.message}`);
 	}
 
 	return await new Promise((resolveStart, rejectStart) => {
@@ -128,6 +203,7 @@ export async function waitForRuntimeServerStartupBannerOrSigkillChild(
 			childStdout.removeListener("data", handleStdoutData);
 			childStderr.removeListener("data", handleStderrData);
 			child.removeListener("exit", handleExitBeforeStartup);
+			child.removeListener("error", handleSpawnErrorBeforeStartup);
 			void sigkillChildProcessAndWaitForExit(child).then((didExitAfterSigkill) => {
 				if (didExitAfterSigkill) {
 					rejectStart(startupFailure);
@@ -157,6 +233,7 @@ export async function waitForRuntimeServerStartupBannerOrSigkillChild(
 			settled = true;
 			clearTimeout(timeoutId);
 			child.removeListener("exit", handleExitBeforeStartup);
+			child.removeListener("error", handleSpawnErrorBeforeStartup);
 			resolveStart({ runtimeUrl });
 		};
 		const handleStdoutData = (chunk: Buffer) => {
@@ -172,6 +249,14 @@ export async function waitForRuntimeServerStartupBannerOrSigkillChild(
 				),
 			);
 		};
+		const handleSpawnErrorBeforeStartup = (error: Error) => {
+			recordIfSpawnFailureError(child, error);
+			failStartupAfterSigkillingChild(
+				new Error(
+					`Server process failed to spawn before startup: ${error.message}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+				),
+			);
+		};
 		const timeoutId = setTimeout(() => {
 			failStartupAfterSigkillingChild(
 				new Error(
@@ -183,6 +268,7 @@ export async function waitForRuntimeServerStartupBannerOrSigkillChild(
 		childStdout.on("data", handleStdoutData);
 		childStderr.on("data", handleStderrData);
 		child.once("exit", handleExitBeforeStartup);
+		child.once("error", handleSpawnErrorBeforeStartup);
 	});
 }
 
@@ -200,8 +286,24 @@ export function createSpawnedChildProcessRegistrySigkilledAfterEachTest(): Spawn
 				return child;
 			}
 			stillRunningSpawnedChildProcesses.add(child);
+			// 仅对尚未拿到 pid（spawn 失败会在 nextTick 抛 ENOENT/EACCES）的子进程安装 error 监听，
+			// 覆盖登记后直接轮询 HTTP 就绪的路径，同时绝不吞掉已启动子进程的运行期 IPC error 诊断。
+			const handleSpawnError =
+				child.pid === undefined
+					? (error: Error) => {
+							if (recordIfSpawnFailureError(child, error)) {
+								stillRunningSpawnedChildProcesses.delete(child);
+							}
+						}
+					: null;
+			if (handleSpawnError) {
+				child.once("error", handleSpawnError);
+			}
 			child.once("exit", () => {
 				stillRunningSpawnedChildProcesses.delete(child);
+				if (handleSpawnError) {
+					child.removeListener("error", handleSpawnError);
+				}
 			});
 			return child;
 		},

@@ -147,6 +147,84 @@ describe("buildTaskAgentSessionInitialization for task update", () => {
 			"Changing the session reuse mode while switching agents also requires --agent-session-initialization-id.",
 		);
 	});
+
+	it("fails closed when creating with an explicit session ID but omitting the reuse mode", () => {
+		expect(() =>
+			buildTaskAgentSessionInitialization({
+				agentId: "antigravity",
+				sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				sourceSessionReuseMode: undefined,
+			}),
+		).toThrow(/--agent-session-initialization-mode/);
+	});
+
+	it("fails closed for Cursor with a Cursor-specific hint when session ID is given without reuse mode", () => {
+		expect(() =>
+			buildTaskAgentSessionInitialization({
+				agentId: "cursor",
+				sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				sourceSessionReuseMode: undefined,
+			}),
+		).toThrow(/Cursor only supports resume_existing_session/);
+	});
+
+	it("fails closed when updating with an explicit session ID but omitting the reuse mode even when existing config is present", () => {
+		expect(() =>
+			buildTaskAgentSessionInitialization({
+				agentId: undefined,
+				sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				sourceSessionReuseMode: undefined,
+				existingTaskAgentId: "claude",
+				existing: CLAUDE_SESSION_INITIALIZATION,
+			}),
+		).toThrow(/--agent-session-initialization-mode/);
+	});
+
+	it("does not carry old session working directory metadata when switching to a different session ID", () => {
+		expect(
+			buildTaskAgentSessionInitialization({
+				agentId: "codex",
+				sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				sourceSessionReuseMode: "fork_existing_session",
+				existingTaskAgentId: "codex",
+				existing: {
+					sourceAgentId: "codex",
+					sourceSessionId: "11111111-2222-4333-8444-555555555555",
+					sourceSessionReuseMode: "resume_existing_session",
+					sourceSessionWorkingDirectoryPath: "/tmp/old-worktree",
+					codexConversationStorageHomeDirectoryPath: "/tmp/old-codex-home",
+				},
+			}),
+		).toEqual({
+			sourceAgentId: "codex",
+			sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+			sourceSessionReuseMode: "fork_existing_session",
+		});
+	});
+
+	it("preserves working directory metadata when updating only the reuse mode of the same session", () => {
+		expect(
+			buildTaskAgentSessionInitialization({
+				agentId: undefined,
+				sourceSessionId: undefined,
+				sourceSessionReuseMode: "fork_existing_session",
+				existingTaskAgentId: "codex",
+				existing: {
+					sourceAgentId: "codex",
+					sourceSessionId: "11111111-2222-4333-8444-555555555555",
+					sourceSessionReuseMode: "resume_existing_session",
+					sourceSessionWorkingDirectoryPath: "/tmp/kept-worktree",
+					codexConversationStorageHomeDirectoryPath: "/tmp/kept-codex-home",
+				},
+			}),
+		).toEqual({
+			sourceAgentId: "codex",
+			sourceSessionId: "11111111-2222-4333-8444-555555555555",
+			sourceSessionReuseMode: "fork_existing_session",
+			sourceSessionWorkingDirectoryPath: "/tmp/kept-worktree",
+			codexConversationStorageHomeDirectoryPath: "/tmp/kept-codex-home",
+		});
+	});
 });
 
 // 「把卡片上持久化的会话初始化带进启动请求」的断言迁到了

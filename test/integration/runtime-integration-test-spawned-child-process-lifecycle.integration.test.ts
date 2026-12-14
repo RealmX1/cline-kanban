@@ -207,4 +207,73 @@ describe("runtime integration test spawned child process lifecycle", () => {
 		expect(readCollectedStdout()).toContain("sigint-observed-1");
 		expect(readCollectedStdout()).not.toContain("sigint-observed-2");
 	});
+
+	it("spawn 触发 ENOENT 时两档等待以受控 reject 收口且不触发未捕获异常，登记表清理立即完成", async (testContext) => {
+		const registryUnderTest = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
+		const missingExecutableChild = registryUnderTest.register(
+			spawn("/nonexistent-cline-kanban-test-binary-enoent", [], {
+				env: LIGHTWEIGHT_NODE_CHILD_PROCESS_ENVIRONMENT_WITHOUT_PARENT_INHERITANCE,
+				stdio: ["ignore", "pipe", "pipe"],
+			}),
+		);
+
+		await expect(
+			waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline(testContext, missingExecutableChild, {
+				waitedForDescription: "不存在可执行文件的子进程",
+				softDeadlineMsExpectedOnUncontendedHost: 5_000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			}),
+		).rejects.toMatchObject({ code: "ENOENT" });
+
+		expect(hasChildProcessExited(missingExecutableChild)).toBe(true);
+		await registryUnderTest.sigkillEveryStillRunningChildProcessAndWaitForExit();
+	});
+
+	it("仅通过 register 登记的 ENOENT 子进程不触发未捕获异常，且登记表清理正常收口", async () => {
+		const registryUnderTest = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
+		const missingExecutableChild = registryUnderTest.register(
+			spawn("/nonexistent-cline-kanban-test-binary-register-only-enoent", [], {
+				env: LIGHTWEIGHT_NODE_CHILD_PROCESS_ENVIRONMENT_WITHOUT_PARENT_INHERITANCE,
+				stdio: "ignore",
+			}),
+		);
+
+		await expect.poll(() => hasChildProcessExited(missingExecutableChild), { timeout: 5_000 }).toBe(true);
+		await registryUnderTest.sigkillEveryStillRunningChildProcessAndWaitForExit();
+	});
+
+	it("已启动子进程运行期触发 IPC error 时仍判定存活、不吞错误监听，且登记表清理会真正 SIGKILL 并确认退出", async () => {
+		const registryUnderTest = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
+		const liveIpcChild = spawnedChildProcessRegistrySigkilledAfterEachTest.register(
+			registryUnderTest.register(
+				spawn(
+					process.execPath,
+					["-e", `console.log("ipc-child-ready"); ${KEEP_CHILD_PROCESS_ALIVE_SCRIPT_STATEMENT}`],
+					{
+						env: LIGHTWEIGHT_NODE_CHILD_PROCESS_ENVIRONMENT_WITHOUT_PARENT_INHERITANCE,
+						stdio: ["ignore", "pipe", "pipe", "ipc"],
+					},
+				),
+			),
+		);
+		// 已成功分配 PID 的子进程不应被登记表额外挂 error 监听，避免吞掉调用方的运行期 IPC 错误诊断。
+		expect(liveIpcChild.pid).toBeDefined();
+		expect(liveIpcChild.listenerCount("error")).toBe(0);
+
+		const readStdout = collectChildProcessStdout(liveIpcChild);
+		await expect.poll(readStdout, { timeout: 10_000 }).toContain("ipc-child-ready");
+
+		const observedRuntimeError = new Promise<Error>((resolveError) => {
+			liveIpcChild.once("error", resolveError);
+		});
+		liveIpcChild.disconnect();
+		liveIpcChild.send("message-after-disconnect");
+		await expect(observedRuntimeError).resolves.toMatchObject({ code: "ERR_IPC_CHANNEL_CLOSED" });
+
+		// 运行期 error 不代表子进程已退出，必须继续判定为存活并由清理逻辑真正 SIGKILL。
+		expect(hasChildProcessExited(liveIpcChild)).toBe(false);
+		await registryUnderTest.sigkillEveryStillRunningChildProcessAndWaitForExit();
+		expect(hasChildProcessExited(liveIpcChild)).toBe(true);
+		expect(liveIpcChild.signalCode).toBe("SIGKILL");
+	});
 });
