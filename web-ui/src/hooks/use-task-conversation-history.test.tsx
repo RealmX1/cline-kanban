@@ -33,6 +33,7 @@ function Harness({
 	detailLevel,
 	offlineOnly = false,
 	bindingKey,
+	enabled = true,
 }: {
 	workspaceId: string;
 	sessionId?: string;
@@ -40,6 +41,7 @@ function Harness({
 	detailLevel?: "full" | "skeleton";
 	offlineOnly?: boolean;
 	bindingKey?: string;
+	enabled?: boolean;
 }) {
 	captured = useTaskConversationHistory({
 		workspaceId,
@@ -49,6 +51,7 @@ function Harness({
 		...(detailLevel ? { detailLevel } : {}),
 		offlineOnly,
 		nativeTranscriptBindingKey: bindingKey,
+		enabled,
 	});
 	return <div>{captured.page?.messages.map((message) => message.content).join("|")}</div>;
 }
@@ -711,5 +714,18 @@ describe("只读历史分页、SWR 缓存与离线按需加载", () => {
 		expect(fetchPage).toHaveBeenCalledTimes(1);
 		expect(captured.isLoading).toBe(false);
 		expect(captured.error).toBe("外部请求中止");
+	});
+
+	it("enabled=false 时零请求零 L2 缓存读取，切换为 enabled=true 后才激活拉取", async () => {
+		fetchPage.mockResolvedValueOnce(page("懒激活首帧"));
+		await act(async () => root.render(<Harness workspaceId="project" stable enabled={false} />));
+		expect(fetchPage).not.toHaveBeenCalled();
+		expect(readCached).not.toHaveBeenCalled();
+		expect(captured.isLoading).toBe(false);
+		expect(captured.page).toBeNull();
+
+		await act(async () => root.render(<Harness workspaceId="project" stable enabled />));
+		expect(fetchPage).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toContain("懒激活首帧");
 	});
 });

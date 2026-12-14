@@ -2930,6 +2930,7 @@ describe("CardDetailView", () => {
 	});
 
 	it("passes isRestartHotkeyEnabled to AgentTerminalPanel and disables it when taskLookupWorkbenchContent or mobile non-chat tab covers the terminal", async () => {
+		const selection = createSelection();
 		const mainSummary = createSessionSummary("task-1", { agentId: "codex" });
 		const renderDetail = async ({
 			isMobile = false,
@@ -2942,7 +2943,7 @@ describe("CardDetailView", () => {
 			await act(async () => {
 				root.render(
 					<CardDetailView
-						selection={createSelection()}
+						selection={selection}
 						currentProjectId="workspace-1"
 						isTaskChangesSidebarOpen
 						selectedAgentId="codex"
@@ -2968,6 +2969,11 @@ describe("CardDetailView", () => {
 			expect(getLastMockFirstArg<AgentTerminalPanelProps>(mockAgentTerminalPanel)).toMatchObject({
 				taskId: "task-1",
 				isRestartHotkeyEnabled: true,
+				taskOverview: {
+					title: selection.card.title,
+					initialPrompt: selection.card.prompt,
+					isSideSession: false,
+				},
 			});
 
 			await renderDetail({ showTaskLookup: true });
@@ -2980,6 +2986,11 @@ describe("CardDetailView", () => {
 			expect(getLastMockFirstArg<AgentTerminalPanelProps>(mockAgentTerminalPanel)).toMatchObject({
 				taskId: "task-1",
 				isRestartHotkeyEnabled: true,
+				taskOverview: {
+					title: selection.card.title,
+					initialPrompt: selection.card.prompt,
+					isSideSession: false,
+				},
 			});
 		} finally {
 			mockUseIsMobile.mockReturnValue(false);
