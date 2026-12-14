@@ -2982,6 +2982,9 @@ export const runtimeStateStreamSnapshotMessageSchema = z.object({
 	workspaceMetadata: runtimeWorkspaceMetadataSchema.nullable(),
 	// 跨全部 workspace 聚合的通知 feed（铃铛/日志用），随首帧快照下发；空时为 []。
 	notificationLog: z.array(runtimeNotificationFeedEntrySchema),
+	// 跨实例对端未读交棒红点映射（<peerId>~<workspaceId> -> taskId[]）：仅驱动卡片右上角未读红点，
+	// 严格独立于 notificationLog，不污染本机通知铃铛与 OS 弹窗/语音。
+	peerUnreadHandoffTaskIdsByWorkspaceId: z.record(z.string().min(1), z.array(z.string().min(1))).optional(),
 });
 export type RuntimeStateStreamSnapshotMessage = z.infer<typeof runtimeStateStreamSnapshotMessageSchema>;
 
@@ -3071,6 +3074,16 @@ export const runtimeStateStreamNotificationLogUpdatedMessageSchema = z.object({
 });
 export type RuntimeStateStreamNotificationLogUpdatedMessage = z.infer<
 	typeof runtimeStateStreamNotificationLogUpdatedMessageSchema
+>;
+
+// 跨实例未读交棒红点独立广播通道：按 <peerId>~<workspaceId> -> unread taskId[] 整份替换，
+// 不混入 notification_log_updated（避免本机铃铛/OS 通知受到影响）。
+export const runtimeStateStreamPeerUnreadHandoffTasksUpdatedMessageSchema = z.object({
+	type: z.literal("peer_unread_handoff_tasks_updated"),
+	peerUnreadHandoffTaskIdsByWorkspaceId: z.record(z.string().min(1), z.array(z.string().min(1))),
+});
+export type RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage = z.infer<
+	typeof runtimeStateStreamPeerUnreadHandoffTasksUpdatedMessageSchema
 >;
 
 // ---- Exploratory findings canonical schema（蓝图 §D.1）----
@@ -4103,6 +4116,7 @@ export const runtimeStateStreamMessageSchema = z.discriminatedUnion("type", [
 	runtimeStateStreamTaskChatMessageSchema,
 	runtimeStateStreamTaskChatClearedMessageSchema,
 	runtimeStateStreamNotificationLogUpdatedMessageSchema,
+	runtimeStateStreamPeerUnreadHandoffTasksUpdatedMessageSchema,
 	runtimeStateStreamExploratoryFindingsUpdatedMessageSchema,
 	runtimeStateStreamExplorationThreadGraphUpdatedMessageSchema,
 	runtimeStateStreamQueuedTaskPromptDeliveriesUpdatedMessageSchema,

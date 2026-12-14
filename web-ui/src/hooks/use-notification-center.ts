@@ -248,7 +248,7 @@ export function useNotificationCenter(input: UseNotificationCenterInput): UseNot
 	// 但当该 task 又来新通知（latestTriggeredAt 变化）时允许再次自动标记。
 	const lastAutoMarkedRef = useRef<string | null>(null);
 	useEffect(() => {
-		if (!selectedTaskId) {
+		if (!selectedTaskId || input.selectedWorkspaceId?.includes("~")) {
 			return;
 		}
 		if (input.permanentArchiveEnabled && input.selectedWorkspaceId) {

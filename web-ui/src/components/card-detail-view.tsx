@@ -78,6 +78,10 @@ import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conver
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
 import { useAgentRaisedPendingUserDecision } from "@/hooks/use-agent-raised-pending-user-decision";
 import { useConversationSessionTurnProjection } from "@/hooks/use-conversation-session-turn-projection";
+import {
+	type TaskWorktreeGitMetadataPollCandidateInProject,
+	useCrossProjectTaskWorktreeGitMetadataPolling,
+} from "@/hooks/use-cross-project-task-worktree-git-metadata-polling";
 import type { ExplorationThreadGraphData } from "@/hooks/use-exploration-thread-graph";
 import { useFocusViewDesktopPanelArrangement } from "@/hooks/use-focus-view-desktop-panel-arrangement";
 import { useIsMobile } from "@/hooks/use-is-mobile";
@@ -970,6 +974,26 @@ export function CardDetailView({
 	const desktopArrangement = useFocusViewDesktopPanelArrangement();
 	const isWorkbenchBelowAgent = desktopArrangement.arrangement === "agent_above_workbench_below";
 	const mobileFocusedTaskIdentity = JSON.stringify([currentProjectId, selection.card.id]);
+	// 移动端详情页会卸载左栏 ViewingSystemPanel，远端项目又不走本机 workspaceMetadata 推流；
+	// 针对当前聚焦的远端非 Backlog 任务保留单条目轻量轮询，保证移动端卡头展示完整 Git 摘要。
+	const mobilePeerFocusedTaskGitMetadataPollEntries = useMemo<
+		readonly TaskWorktreeGitMetadataPollCandidateInProject[]
+	>(
+		() =>
+			isMobile && owningPeerKanbanInstance !== null && currentProjectId !== null && selection.column.id !== "backlog"
+				? [
+						{
+							workspaceId: currentProjectId,
+							entry: { taskId: selection.card.id, columnId: selection.column.id },
+						},
+					]
+				: [],
+		[isMobile, owningPeerKanbanInstance, currentProjectId, selection.card.id, selection.column.id],
+	);
+	useCrossProjectTaskWorktreeGitMetadataPolling({
+		entriesInProjects: mobilePeerFocusedTaskGitMetadataPollEntries,
+		currentProjectId,
+	});
 	const localMobileFocusViewControls = useMobileFocusViewCollapsibleControls({
 		enabled: mobileFocusViewControls === undefined && isMobile,
 		focusedTaskIdentity: mobileFocusedTaskIdentity,
@@ -2289,6 +2313,7 @@ export function CardDetailView({
 								key={mobileFocusedTaskIdentity}
 								stageDisplayName={selection.column.title}
 								idleCollapseController={mobileFocusViewIdleCollapseController}
+								taskCardWorkspaceIdForCrossProjectGitMetadataPolling={currentProjectId}
 								cardBusinessProps={buildTaskCardBusinessProps({
 									card: selection.card,
 									taskSessions,

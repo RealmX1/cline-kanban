@@ -187,8 +187,9 @@ kanban task create --instance ws-b --project cline-kanban \
 - 新建任务见下文「界面建卡」。
 - 文件附件不可用（文件会存在本机，所属设备上的 agent 读不到）；编辑已有卡时卡片编辑器里的内联图片可以用，新建（见「界面建卡」）、侧会话首条消息与待答问题答复里的图片不可用。
 - 发送失败后重发同一条消息会沿用原投递请求标识，所属实例按它去重，不会变成两条。
-- 通知只显示本机的；关系、PDV、可视化面板、findings、文件浏览与下载、跨项目搜索、拆出独立任务、撤销或更正结案、删除工作树、自动续跑与连接重试、终端暂存（Ctrl+S）都只在所属实例上可用。在远端项目里触发它们会得到「这个功能暂不支持其他设备上的项目」的明确拒绝。
-- 远端 ACP 会话的聊天面板不实时更新（PTY 终端不受影响）；Queue 随远端看板的每次变化重拉。
+- 通知铃铛、历史归档与 OS 弹窗/语音只显示本机的；统一看板里非本设备任务卡的右上角**未读交棒红点**经 `/api/peer-state/ws` 独立通道实时同步（严格不进入本机铃铛与 OS 提醒），在具 `operate` 及以上权限且在线时打开远端任务自动回写所属实例同步熄灭红点（`read` 档不发远端写请求，仅本浏览器会话临时遮罩）。
+- 关联预览弹窗（`workUnit.getDirectlyRelatedTaskPreviewPage`）在 `read` 档开放跨实例转发，并将指向本机的跨设备条目重定位为本机可读卡片表达；PDV 入口在远端卡上自动隐藏，只读/断连/协议不兼容时贴纸以只读方式展示。完整关系图、PDV 执行、可视化面板、findings、文件浏览与下载、跨项目搜索、拆出独立任务、撤销或更正结案、删除工作树、自动续跑与连接重试、终端暂存（Ctrl+S）仍只在所属实例上可用。
+- 远端 ACP 会话的聊天面板不实时更新（PTY 终端不受影响）；当前打开远端项目的资源占用药丸（RSS/CPU/孤儿进程/Token）与排队 Prompt 数量（`N queued`）随 `/api/peer-state/ws` 实时推送与首帧补发。
 
 ## 机制
 
@@ -238,11 +239,11 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 
 远端项目的目录与看板由本机的状态流 hub 下发，浏览器仍然只连本机：
 
-- **对端状态流 WebSocket（`/api/peer-state/ws`）**：有浏览器连接时，来访实例向每个已配对实例建立一条长连接状态流（`src/server/peer-kanban-instance-state-stream-client.ts`），沿用协议 `v1`。所属实例以只读方式实时推送本机项目目录（`peer_projects_updated`）、已订阅项目的看板基线与增量（`peer_workspace_snapshot` / `peer_workspace_delta`）以及会话摘要更新（`peer_task_sessions_updated`），绝不改变所属实例的 `activeWorkspace`，也不转推第三台实例的项目。所有对外消息同样经过浏览器投影、过滤合成会话（`__` 开头）与出口脱敏。grant 被撤销或档位变化时，所属实例立即断开该状态流。
+- **对端状态流 WebSocket（`/api/peer-state/ws`）**：有浏览器连接时，来访实例向每个已配对实例建立一条长连接状态流（`src/server/peer-kanban-instance-state-stream-client.ts`），沿用协议 `v1`。所属实例以只读方式实时推送本机项目目录（`peer_projects_updated`）、实例级未读交棒红点快照与增量（`peer_unread_handoff_tasks_snapshot` / `peer_unread_handoff_tasks_updated`）、已订阅项目的看板基线与增量（`peer_workspace_snapshot` / `peer_workspace_delta`）、会话摘要更新（`peer_task_sessions_updated`）以及资源占用快照与排队 Prompt 投影（`peer_task_resource_usage_snapshots_updated` / `peer_queued_task_prompt_deliveries_updated`，首帧后立即补发最新缓存），绝不改变所属实例的 `activeWorkspace`，也不转推第三台实例的项目。所有对外消息同样经过浏览器投影、过滤合成会话（`__` 开头）与出口脱敏。grant 被撤销或档位变化时，所属实例立即断开该状态流。
 - **向后兼容回退**：若所属实例尚未升级、对 `/api/peer-state/ws` 返回 `404`，来访实例自动静默回退到 HTTP 轮询（启用 gzip 压缩、`projects.list` 使用 30 秒可用性 TTL 缓存、探测超时 10 秒、看板读取超时 15 秒）。
 - **滞回判离线与前端原地保活**：`401` 撤权仍首次即刻生效、清缓存并退出远端界面；临时网络抖动或大看板读取超时不会立刻把整台对端标为离线——`workspace.getState` 超时先发 3 秒轻量 `handshake` 复核，对端在线时不翻为 `unreachable`；连续 3 次临时失败（或状态流断开超过 8 秒快速重连宽限期）后才标记 `unreachable`，同时保留内存项目列表。正在被查看的已水合远端项目遇到临时断连时，前端原地保留看板、`selectedTaskId`、URL `?task=` 与 Focus View 不闪退，顶部显示非破坏性重连横幅与「立即重试」按钮（经 `recheck_peer_project_availability` 穿透退避立即重检）。
 
-远端项目的 git 元数据在所属机器上，本机监视器不探测；`workspaceMetadata` 对远端项目为 `null`。
+远端项目的本地 `workspaceMetadata` 监视器不探测（`workspaceMetadata` 为 `null`）；跨项目与远端卡片的 Worktree / Git 摘要遥测由本机 `projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries` 按 `peerId` 并行扇出至各在线对端（单对端 6 秒超时、老版 403/404 内存冷却、仅 401 走撤权观察），复用对端 `fs-stat` 缓存，并在移动端卸载左栏时为当前聚焦远端任务保留单条目轻量轮询。
 
 ### 终端与只读默认文档阅读模式
 
@@ -286,12 +287,12 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 - 界面建卡时同时记录任务关系、AI 起名回填，以及带图片建卡。
 - 远端 ACP 聊天的实时更新、文件浏览与下载、跨项目搜索的汇总（见「界面」一节的完整列表）。
 - 改了显示名或换了发起方后用同一个键重发消息，会因来源行不同被判为幂等冲突（安全拒绝，不会重复投递）。
-- 跨实例通知：通知只显示本机的。
+- 统一通知铃铛跨端聚合（L2）与跨设备 OS 弹窗/语音主控协同（L3）：当前仅通过独立状态流通道同步卡片未读交棒红点与已读熄灭（L1），通知铃铛与 OS 提醒仍只显示本机的。
 - 远端看板的整板保存（列内重排与移列已改走所属实例的卡片动作命令）。
 - 同源组其他成员的整板改由 hub 推送（给状态流加「附加观看的 workspace」），现在是浏览器侧轮询；这些成员的浏览器端列自动流转只在打开那台设备的项目时运行（卡上的状态点仍按实际会话显示）。
 - 其他设备的卡的动作不叠乐观 overlay，行要等下一次读取才换分区。
 - 跨实例的交互轴关系（来访实例给所属实例的卡发消息、移列、改需求）不投影：仍只在所属实例的来访记录与账本里。跨实例建卡的来源关系（10d58）已投影。
-- 远端任务的关系面板、徽标、PDV、可视化面板。进 Done 仍走所属实例的门禁。
+- 远端任务的完整关系图视图、PDV 执行与可视化面板（直接关联任务预览弹窗已支持跨实例只读转发；进 Done 仍走所属实例的门禁）。
 - `task message-cancel`、`trash` 等其余 CLI 子命令的 `--instance`。
 - 任务执行权移交：由后续的「跨实例认领」承担，见 `docs/peer-kanban-instance-task-claim.md`（统一看板本身仍不移交执行权）。
 - 版本不一致时的细粒度降级：协议号不同时只放行握手与项目目录，不按 procedure 逐个兼容。

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import type { TaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import type {
+	RuntimeLiveTaskResourceUsageSnapshot,
 	RuntimeProjectSummary,
 	RuntimeProjectUnavailableReason,
+	RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
 	RuntimeTaskSessionSummary,
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
@@ -105,6 +107,23 @@ export interface PeerKanbanInstanceRuntimeStateSource {
 	setTaskSessionSummariesUpdatedListener?: (
 		listener: ((qualifiedWorkspaceId: string, summaries: RuntimeTaskSessionSummary[]) => void) | null,
 	) => void;
+	setTaskResourceUsageSnapshotsUpdatedListener?: (
+		listener: ((qualifiedWorkspaceId: string, snapshots: RuntimeLiveTaskResourceUsageSnapshot[]) => void) | null,
+	) => void;
+	setQueuedTaskPromptDeliveriesUpdatedListener?: (
+		listener:
+			| ((
+					qualifiedWorkspaceId: string,
+					projectedEntriesByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
+			  ) => void)
+			| null,
+	) => void;
+	setPeerUnreadHandoffTasksUpdatedListener?: (
+		listener: ((peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>) => void) | null,
+	) => void;
+	getPeerUnreadHandoffTaskIdsByWorkspaceId?: () => Record<string, string[]>;
+	isPeerKnownUnavailable?: (persistentKanbanInstanceId: string) => boolean;
+	getPeerConnectionGeneration?: (persistentKanbanInstanceId: string) => number;
 	setActiveStreamConsumption?: (active: boolean) => void;
 	setWatchedPeerWorkspaceIds?: (workspaceIds: ReadonlySet<string>) => void;
 	isWorkspaceSyncedByPeerStateStream?: (qualifiedWorkspaceId: string) => boolean;
@@ -308,6 +327,52 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 	let taskSessionSummariesUpdatedListener:
 		| ((qualifiedWorkspaceId: string, summaries: RuntimeTaskSessionSummary[]) => void)
 		| null = null;
+	let taskResourceUsageSnapshotsUpdatedListener:
+		| ((qualifiedWorkspaceId: string, snapshots: RuntimeLiveTaskResourceUsageSnapshot[]) => void)
+		| null = null;
+	let queuedTaskPromptDeliveriesUpdatedListener:
+		| ((
+				qualifiedWorkspaceId: string,
+				projectedEntriesByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
+		  ) => void)
+		| null = null;
+	let peerUnreadHandoffTasksUpdatedListener:
+		| ((peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>) => void)
+		| null = null;
+	const unreadHandoffTaskIdsByPeerId = new Map<string, Map<string, string[]>>();
+	const peerConnectionGenerationByPeerId = new Map<string, number>();
+	let lastPeerUnreadHandoffFingerprint = "{}";
+
+	const bumpPeerConnectionGeneration = (peerId: string): void => {
+		peerConnectionGenerationByPeerId.set(peerId, (peerConnectionGenerationByPeerId.get(peerId) ?? 0) + 1);
+	};
+
+	const buildAggregatedPeerUnreadHandoffTaskIdsByWorkspaceId = (): Record<string, string[]> => {
+		const entries: Array<[string, string[]]> = [];
+		for (const workspaceMap of unreadHandoffTaskIdsByPeerId.values()) {
+			for (const [qualifiedWorkspaceId, taskIds] of workspaceMap) {
+				if (taskIds.length > 0) {
+					entries.push([qualifiedWorkspaceId, [...taskIds]]);
+				}
+			}
+		}
+		entries.sort(([left], [right]) => left.localeCompare(right, "en"));
+		return Object.fromEntries(entries);
+	};
+
+	const emitPeerUnreadHandoffTasksUpdatedIfChanged = (): void => {
+		const aggregated = buildAggregatedPeerUnreadHandoffTaskIdsByWorkspaceId();
+		const nextFingerprint = JSON.stringify(aggregated);
+		if (nextFingerprint === lastPeerUnreadHandoffFingerprint) return;
+		lastPeerUnreadHandoffFingerprint = nextFingerprint;
+		peerUnreadHandoffTasksUpdatedListener?.(aggregated);
+	};
+
+	const clearUnreadHandoffTasksOfPeer = (peerId: string): void => {
+		if (unreadHandoffTaskIdsByPeerId.delete(peerId)) {
+			emitPeerUnreadHandoffTasksUpdatedIfChanged();
+		}
+	};
 	let streamConsumptionActive = false;
 	let closed = false;
 
@@ -381,6 +446,24 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 	};
 
 	const recomputeAndNotifyIfChanged = (): boolean => {
+		// 单一不变式：无论通过状态流、HTTP 目录探测还是停用重连判定，凡是不再配对、不可达或协议不兼容的对端，
+		// 均立刻清除其内存未读交棒红点集合，杜绝离线/撤权后的旧红点残留。
+		let clearedStaleUnread = false;
+		for (const peerId of [...unreadHandoffTaskIdsByPeerId.keys()]) {
+			const catalog = catalogByPeerId.get(peerId);
+			if (
+				!pairedPeerRecordByPeerId.has(peerId) ||
+				!catalog ||
+				catalog.reachability.status !== "reachable" ||
+				catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible === false
+			) {
+				unreadHandoffTaskIdsByPeerId.delete(peerId);
+				clearedStaleUnread = true;
+			}
+		}
+		if (clearedStaleUnread) {
+			emitPeerUnreadHandoffTasksUpdatedIfChanged();
+		}
 		projectSummaries = pairedPeerIdsInOrder.flatMap((peerId) => {
 			const catalog = catalogByPeerId.get(peerId);
 			if (!catalog) return [];
@@ -622,6 +705,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		},
 	): boolean => {
 		clearStreamDisconnectGraceTimer(peerId);
+		clearUnreadHandoffTasksOfPeer(peerId);
 		if (failure.kind === "access_denied") {
 			bumpCatalogMutationGeneration(peerId);
 			forgetLastReadBoardsAfterAccessDenied(peerId);
@@ -724,6 +808,9 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		catalogRetryByPeerId.delete(peerId);
 		bumpCatalogMutationGeneration(peerId);
 		ensurePrimaryEndpointRecoveryProbeRunning(peerId);
+		if (catalogByPeerId.get(peerId)?.reachability.status !== "reachable") {
+			bumpPeerConnectionGeneration(peerId);
+		}
 		const capturedAtEpochMs = Date.now();
 		catalogByPeerId.set(peerId, {
 			peer: summarizePairedPeerRecord(record),
@@ -757,6 +844,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 	const streamClientManager: PeerKanbanInstanceStateStreamClientManager | null = enablePeerStateStreamWebSocket
 		? createPeerKanbanInstanceStateStreamClientManager({
 				onConnected: (peerId, advertisedAccess) => {
+					bumpPeerConnectionGeneration(peerId);
 					clearStreamDisconnectGraceTimer(peerId);
 					latestStreamDisconnectDiagnosisByPeerId.delete(peerId);
 					consecutiveTransientFailureCountByPeerId.delete(peerId);
@@ -798,6 +886,41 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 				},
 				onTaskSessionSummariesUpdated: (_peerId, qualifiedWorkspaceId, summaries) => {
 					taskSessionSummariesUpdatedListener?.(qualifiedWorkspaceId, summaries);
+				},
+				onTaskResourceUsageSnapshotsUpdated: (_peerId, qualifiedWorkspaceId, snapshots) => {
+					taskResourceUsageSnapshotsUpdatedListener?.(qualifiedWorkspaceId, snapshots);
+				},
+				onQueuedTaskPromptDeliveriesUpdated: (_peerId, qualifiedWorkspaceId, projectedEntriesByTaskId) => {
+					queuedTaskPromptDeliveriesUpdatedListener?.(qualifiedWorkspaceId, projectedEntriesByTaskId);
+				},
+				onUnreadHandoffTasksSnapshot: (peerId, qualifiedUnreadTaskIdsByWorkspaceId) => {
+					const nextWorkspaceMap = new Map<string, string[]>();
+					for (const [qualifiedWorkspaceId, taskIds] of Object.entries(qualifiedUnreadTaskIdsByWorkspaceId)) {
+						const normalized = [...new Set(taskIds)].sort();
+						if (normalized.length > 0) {
+							nextWorkspaceMap.set(qualifiedWorkspaceId, normalized);
+						}
+					}
+					if (nextWorkspaceMap.size > 0) {
+						unreadHandoffTaskIdsByPeerId.set(peerId, nextWorkspaceMap);
+					} else {
+						unreadHandoffTaskIdsByPeerId.delete(peerId);
+					}
+					emitPeerUnreadHandoffTasksUpdatedIfChanged();
+				},
+				onUnreadHandoffTasksUpdated: (peerId, qualifiedWorkspaceId, unreadTaskIds) => {
+					const normalized = [...new Set(unreadTaskIds)].sort();
+					const workspaceMap = unreadHandoffTaskIdsByPeerId.get(peerId) ?? new Map<string, string[]>();
+					if (normalized.length > 0) {
+						workspaceMap.set(qualifiedWorkspaceId, normalized);
+						unreadHandoffTaskIdsByPeerId.set(peerId, workspaceMap);
+					} else {
+						workspaceMap.delete(qualifiedWorkspaceId);
+						if (workspaceMap.size === 0) {
+							unreadHandoffTaskIdsByPeerId.delete(peerId);
+						}
+					}
+					emitPeerUnreadHandoffTasksUpdatedIfChanged();
 				},
 				onWorkspaceUnavailable: () => {
 					// 单项目不可用由所属实例的 peer_projects_updated 同步其 availability；不拖累整台对端的可达性。
@@ -973,6 +1096,9 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 					return false;
 				}
 				if (catalog.reachability.status === "reachable") {
+					if (catalogByPeerId.get(peerId)?.reachability.status !== "reachable") {
+						bumpPeerConnectionGeneration(peerId);
+					}
 					clearStreamDisconnectGraceTimer(peerId);
 					latestStreamDisconnectDiagnosisByPeerId.delete(peerId);
 					consecutiveTransientFailureCountByPeerId.delete(peerId);
@@ -1160,6 +1286,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 			consecutiveTransientFailureCountByPeerId.delete(peerId);
 			lastPersistedProjectLevelSnapshotJsonByPeerId.delete(peerId);
 			lastObservedLatencyMsByPeerId.delete(peerId);
+			clearUnreadHandoffTasksOfPeer(peerId);
 		}
 		streamClientManager?.syncPairedPeers(records);
 		return records;
@@ -1433,6 +1560,23 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		setTaskSessionSummariesUpdatedListener: (listener) => {
 			taskSessionSummariesUpdatedListener = listener;
 		},
+		setTaskResourceUsageSnapshotsUpdatedListener: (listener) => {
+			taskResourceUsageSnapshotsUpdatedListener = listener;
+		},
+		setQueuedTaskPromptDeliveriesUpdatedListener: (listener) => {
+			queuedTaskPromptDeliveriesUpdatedListener = listener;
+		},
+		setPeerUnreadHandoffTasksUpdatedListener: (listener) => {
+			peerUnreadHandoffTasksUpdatedListener = listener;
+		},
+		getPeerUnreadHandoffTaskIdsByWorkspaceId: () => buildAggregatedPeerUnreadHandoffTaskIdsByWorkspaceId(),
+		isPeerKnownUnavailable: (peerId) => {
+			const catalog = catalogByPeerId.get(peerId);
+			if (!catalog) return false;
+			if (catalog.reachability.status !== "reachable") return true;
+			return catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible === false;
+		},
+		getPeerConnectionGeneration: (peerId) => peerConnectionGenerationByPeerId.get(peerId) ?? 0,
 		setActiveStreamConsumption: (nextActive) => {
 			if (streamConsumptionActive === nextActive) return;
 			streamConsumptionActive = nextActive;

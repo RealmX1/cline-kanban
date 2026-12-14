@@ -123,15 +123,23 @@ export interface ViewingSystemModel {
 	retryExtendedActivityHorizonFetch: () => void;
 }
 
-// 未读交接 = 通知中心里该 (workspaceId, taskId) 还有 visitedAt 为空的条目（与铃铛同源）。
+// 未读交接 = 本机通知中心里该 (workspaceId, taskId) 还有 visitedAt 为空的条目，或远端实例独立通道推送的未读交棒任务。
 export function collectUnreadHandoffEntryKeysFromNotificationLog(
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>,
+	peerUnreadHandoffTaskIdsByWorkspaceId?: Record<string, string[]>,
 ): Set<string> {
 	const unreadHandoffEntryKeys = new Set<string>();
 	for (const entries of Object.values(notificationLogByWorkspaceId)) {
 		for (const entry of entries) {
 			if (entry.visitedAt === null) {
 				unreadHandoffEntryKeys.add(buildCrossProjectTaskSwitcherEntryKey(entry.workspaceId, entry.taskId));
+			}
+		}
+	}
+	if (peerUnreadHandoffTaskIdsByWorkspaceId) {
+		for (const [workspaceId, taskIds] of Object.entries(peerUnreadHandoffTaskIdsByWorkspaceId)) {
+			for (const taskId of taskIds) {
+				unreadHandoffEntryKeys.add(buildCrossProjectTaskSwitcherEntryKey(workspaceId, taskId));
 			}
 		}
 	}
@@ -374,6 +382,7 @@ export function useViewingSystemModel({
 	selectedScope,
 	projects,
 	notificationLogByWorkspaceId,
+	peerUnreadHandoffTaskIdsByWorkspaceId,
 	currentProjectId,
 	localPersistentKanbanInstanceId = null,
 	entriesOverridingProjectSummaryByWorkspaceId,
@@ -384,6 +393,7 @@ export function useViewingSystemModel({
 	selectedScope: SelectedBoardOrSingleProjectScope;
 	projects: readonly RuntimeProjectSummary[];
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	peerUnreadHandoffTaskIdsByWorkspaceId?: Record<string, string[]>;
 	currentProjectId: string | null;
 	// 本机的持久实例 ID（还没读到时为 null）：认出来源就是本机项目的跨实例认领接续关系。
 	localPersistentKanbanInstanceId?: string | null;
@@ -533,8 +543,12 @@ export function useViewingSystemModel({
 					: "loading";
 
 	const unreadHandoffEntryKeys = useMemo(
-		() => collectUnreadHandoffEntryKeysFromNotificationLog(notificationLogByWorkspaceId),
-		[notificationLogByWorkspaceId],
+		() =>
+			collectUnreadHandoffEntryKeysFromNotificationLog(
+				notificationLogByWorkspaceId,
+				peerUnreadHandoffTaskIdsByWorkspaceId,
+			),
+		[notificationLogByWorkspaceId, peerUnreadHandoffTaskIdsByWorkspaceId],
 	);
 	// 广播取景范围按合并这一刻判（而非 tick 的 nowMs）：tick 最多落后 30 秒，比它新的广播已把刚滑出 7 天窗的
 	// 任务剔掉，按 tick 判会把它们误当「范围内失效」藏起来。广播与快照每次更新都会重算这里。
