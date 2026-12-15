@@ -60,4 +60,22 @@ describe("关联预览的共享有界缓存", () => {
 		await Promise.all([cache.read("0", load, true), cache.read("0", load, true)]);
 		expect(load).toHaveBeenCalledOnce();
 	});
+	it("按前缀精准失效分页缓存与在途读取，不影响其他任务键", async () => {
+		const cache = createTaskRelatedPreviewReadCache();
+		await cache.read("relations:task-a:first", async () => "A-1");
+		await cache.read("relations:task-a:cursor-2", async () => "A-2");
+		await cache.read("relations:task-b:first", async () => "B-1");
+
+		cache.invalidateByPrefix("relations:task-a:");
+
+		const reloadA1 = vi.fn(async () => "A-1-fresh");
+		const reloadA2 = vi.fn(async () => "A-2-fresh");
+		const readB1 = vi.fn(async () => "B-1-unexpected");
+		expect(await cache.read("relations:task-a:first", reloadA1)).toBe("A-1-fresh");
+		expect(await cache.read("relations:task-a:cursor-2", reloadA2)).toBe("A-2-fresh");
+		expect(await cache.read("relations:task-b:first", readB1)).toBe("B-1");
+		expect(reloadA1).toHaveBeenCalledOnce();
+		expect(reloadA2).toHaveBeenCalledOnce();
+		expect(readB1).not.toHaveBeenCalled();
+	});
 });

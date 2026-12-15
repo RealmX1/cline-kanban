@@ -48,12 +48,40 @@ const entry = {
 };
 let root: Root;
 let container: HTMLDivElement;
-const render = (count = 1) =>
+const render = (
+	count = 1,
+	options?: {
+		workspaceId?: string;
+		onRequestCreateRelatedTask?: (task: {
+			workUnitType: "kanban_board_card";
+			workspaceId: string;
+			taskId: string;
+			taskIncarnationCreatedAtEpochMs: number;
+		}) => boolean | undefined;
+		sourceProjectUnavailable?: boolean;
+		omitSourceProjectFromDirectory?: boolean;
+	},
+) =>
 	act(() =>
 		root.render(
 			<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
 				value={{
 					projects: [
+						...(options?.omitSourceProjectFromDirectory
+							? []
+							: [
+									{
+										id: "project-a",
+										name: "来源项目",
+										path: "/repo-a",
+										availability: options?.sourceProjectUnavailable
+											? ({ status: "unavailable", reason: "project_path_missing" } as const)
+											: ({ status: "available" } as const),
+										taskCounts: { backlog: 0, in_progress: 1, review: 0, validation: 0, trash: 0 },
+										inProgressTaskDetails: [],
+										crossProjectTaskSwitcherEntries: [],
+									},
+								]),
 						{
 							id: "project-b",
 							name: "另一个项目",
@@ -69,6 +97,7 @@ const render = (count = 1) =>
 					isBoardScopeAllProjectsSelected: false,
 					focusedTaskInProject: null,
 					onOpenTaskInProject: openTask,
+					onRequestCreateRelatedTask: options?.onRequestCreateRelatedTask,
 					onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
 					onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
 					onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
@@ -77,7 +106,7 @@ const render = (count = 1) =>
 				{Array.from({ length: count }, (_, index) => (
 					<TaskRelatedTasksPreviewButton
 						key={index}
-						workspaceId="project-a"
+						workspaceId={options?.workspaceId ?? "project-a"}
 						taskId={`subject-${index}`}
 						taskIncarnationCreatedAtEpochMs={1}
 					/>
@@ -157,5 +186,91 @@ describe("关联入口与可操作预览浮层", () => {
 		expect(document.body.textContent).toContain("已永久删除");
 		await click('[data-related-task-open="related"]');
 		expect(openTask).not.toHaveBeenCalled();
+	});
+	it("零关联或有关联时均可在浮层顶栏点击新建关联任务，传出完整一世身份并关闭浮层", async () => {
+		readPage.mockResolvedValue({
+			subjectTask: relatedTask,
+			entries: [],
+			totalTaskCount: 0,
+			mutedOnlyTaskCount: 0,
+			standaloneSessionCount: 0,
+			neighborhoodRevision: "revision-empty",
+			nextCursor: null,
+		});
+		const onRequestCreateRelatedTask = vi.fn();
+		render(1, { onRequestCreateRelatedTask });
+		await click("[data-related-tasks-preview-trigger]");
+		expect(document.body.textContent).toContain("尚无直接关联任务");
+		const createButton = document.querySelector<HTMLButtonElement>(
+			"[data-related-tasks-preview-create-related-task]",
+		);
+		expect(createButton).not.toBeNull();
+		expect(createButton?.disabled).toBe(false);
+		await click("[data-related-tasks-preview-create-related-task]");
+		expect(onRequestCreateRelatedTask).toHaveBeenCalledExactlyOnceWith({
+			workUnitType: "kanban_board_card",
+			workspaceId: "project-a",
+			taskId: "subject-0",
+			taskIncarnationCreatedAtEpochMs: 1,
+		});
+		expect(document.querySelector("[data-related-tasks-preview-dialog]")).toBeNull();
+	});
+	it("未提供回调或跨设备卡片隐藏新建关联任务按钮，不可用本机项目禁用按钮", async () => {
+		render(1);
+		await click("[data-related-tasks-preview-trigger]");
+		expect(document.querySelector("[data-related-tasks-preview-create-related-task]")).toBeNull();
+
+		const onRequestCreateRelatedTask = vi.fn();
+		render(1, { workspaceId: "peer-remote~project-a", onRequestCreateRelatedTask });
+		await click("[data-related-tasks-preview-trigger]");
+		expect(document.querySelector("[data-related-tasks-preview-create-related-task]")).toBeNull();
+
+		render(1, { onRequestCreateRelatedTask, sourceProjectUnavailable: true });
+		await click("[data-related-tasks-preview-trigger]");
+		const disabledButton = document.querySelector<HTMLButtonElement>(
+			"[data-related-tasks-preview-create-related-task]",
+		);
+		expect(disabledButton?.disabled).toBe(true);
+		await click("[data-related-tasks-preview-create-related-task]");
+		expect(onRequestCreateRelatedTask).not.toHaveBeenCalled();
+
+		render(1, { onRequestCreateRelatedTask, omitSourceProjectFromDirectory: true });
+		await click("[data-related-tasks-preview-trigger]");
+		const missingProjectButton = document.querySelector<HTMLButtonElement>(
+			"[data-related-tasks-preview-create-related-task]",
+		);
+		expect(missingProjectButton?.disabled).toBe(true);
+		expect(missingProjectButton?.title).toContain("未注册或已移除");
+	});
+	it("发起新建关联任务被拦截返回 false 时关闭浮层并将键盘焦点归还给关联触发按钮", async () => {
+		const onRequestCreateRelatedTask = vi.fn(() => false);
+		render(1, { onRequestCreateRelatedTask });
+		await click("[data-related-tasks-preview-trigger]");
+		const trigger = document.querySelector<HTMLButtonElement>("[data-related-tasks-preview-trigger]");
+		const createButton = document.querySelector<HTMLButtonElement>(
+			"[data-related-tasks-preview-create-related-task]",
+		);
+		createButton?.focus();
+		await click("[data-related-tasks-preview-create-related-task]");
+		expect(onRequestCreateRelatedTask).toHaveBeenCalledTimes(1);
+		expect(document.querySelector("[data-related-tasks-preview-dialog]")).toBeNull();
+		expect(document.activeElement).toBe(trigger);
+	});
+	it("成功发起新建关联任务时也会在关闭浮层前归还触发按钮焦点，便于浮窗宿主记录关闭后的焦点回退锚点", async () => {
+		let activeElementWhenRequested: Element | null = null;
+		const onRequestCreateRelatedTask = vi.fn(() => {
+			activeElementWhenRequested = document.activeElement;
+			return true;
+		});
+		render(1, { onRequestCreateRelatedTask });
+		await click("[data-related-tasks-preview-trigger]");
+		const trigger = document.querySelector<HTMLButtonElement>("[data-related-tasks-preview-trigger]");
+		const createButton = document.querySelector<HTMLButtonElement>(
+			"[data-related-tasks-preview-create-related-task]",
+		);
+		createButton?.focus();
+		await click("[data-related-tasks-preview-create-related-task]");
+		expect(activeElementWhenRequested).toBe(trigger);
+		expect(document.querySelector("[data-related-tasks-preview-dialog]")).toBeNull();
 	});
 });
