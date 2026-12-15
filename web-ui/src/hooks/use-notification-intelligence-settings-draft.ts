@@ -5,16 +5,18 @@ import {
 	listAuxiliaryAiBoundProviderIds,
 	listNewlyIntroducedNotificationIntelligencePurposeBindingProblems,
 } from "@runtime-notification-intelligence-purpose-binding-problems";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
 	type AuxiliaryAiLegacyDefaultRoutes,
 	type AuxiliaryAiProviderPreset,
 	type AuxiliaryAiSettings,
 	type AuxiliaryAiSystemPrompts,
 	type NotificationIntelligenceSettings,
+	type NotificationProviderConnectionTestResult,
 	type NotificationProviderProfile,
 	notificationIntelligenceClient,
 } from "@/runtime/notification-intelligence-query";
+import { detectApiKeyProviderMismatch, maskApiKeyTail } from "@/utils/api-key-provider-mismatch";
 
 const emptyProvider: NotificationProviderProfile = {
 	modelProviderId: "deepinfra",
@@ -24,22 +26,124 @@ const emptyProvider: NotificationProviderProfile = {
 	alibabaRegion: "beijing",
 	credentialConfigured: false,
 	credentialStatusMessage: null,
+	credentialTail: null,
+	credentialStored: false,
+	credentialUpdatedAt: null,
+	credentialEnvironmentVariableName: null,
 };
 const browserVoiceStorageKey = "kanban-notification-browser-voice-uri";
+/** 单个 Provider 档案的就地保存/测试状态机；整窗 Save 不经过它。 */
+export type ProviderRunState =
+	| { status: "idle" }
+	| { status: "confirming_overwrite" }
+	| { status: "saving" }
+	| { status: "save_failed"; message: string }
+	| { status: "saved"; savedAt: string; notice?: string }
+	| { status: "testing" }
+	| { status: "test_success"; result: NotificationProviderConnectionTestResult }
+	| { status: "test_failed"; message: string; result?: NotificationProviderConnectionTestResult }
+	| { status: "stale" };
 type ProviderDraft = {
+	/** 稳定的草稿标识：异步回包按它找回档案，而不是按可能变化的下标或 ID。 */
+	draftKey: string;
 	profile: NotificationProviderProfile;
 	savedProfile?: NotificationProviderProfile;
 	apiKey: string;
 	deleteSavedCredential: boolean;
 	changed: boolean;
+	isReplacingKey: boolean;
+	runState: ProviderRunState;
+	/** 最近一次发起或失效的请求序号；回包序号对不上即为迟到回包，丢弃。 */
+	requestSeq: number;
+	/** savedProfile 来自哪次请求的回包；较旧的回包不得覆盖较新的已保存状态。 */
+	savedProfileSeq: number;
 };
-const providerDraft = (profile: NotificationProviderProfile, saved = true): ProviderDraft => ({
+/** 覆写已存 key 前给用户核对的信息：只含脱敏尾号，不含明文。 */
+export type ProviderCredentialOverwriteTarget = {
+	draftKey: string;
+	displayName: string;
+	modelProviderId: string;
+	baseUrl?: string;
+	previousTail: string | null;
+	/** previousTail 为 null 的原因：钥匙串锁定/不可读，或切到环境变量来源后钥匙串里仍保留旧 key。 */
+	previousTailUnavailableReason: "keychain_unreadable" | "retained_after_source_switch" | null;
+	nextTail: string;
+	mismatchMessage: string | null;
+};
+let providerDraftKeyCounter = 0;
+let providerRequestSeqCounter = 0;
+const nextProviderRequestSeq = () => ++providerRequestSeqCounter;
+const providerDraft = (profile: NotificationProviderProfile, saved = true, draftKey?: string): ProviderDraft => ({
+	draftKey: draftKey ?? `provider-draft-${++providerDraftKeyCounter}`,
 	profile,
 	savedProfile: saved ? profile : undefined,
 	apiKey: "",
 	deleteSavedCredential: false,
 	changed: false,
+	isReplacingKey: false,
+	runState: { status: "idle" },
+	requestSeq: 0,
+	savedProfileSeq: saved ? nextProviderRequestSeq() : 0,
 });
+function invalidatedRunState(runState: ProviderRunState): ProviderRunState {
+	return runState.status === "test_success" ||
+		runState.status === "test_failed" ||
+		runState.status === "testing" ||
+		runState.status === "stale"
+		? { status: "stale" }
+		: { status: "idle" };
+}
+function overwriteTargetFor(draft: ProviderDraft): ProviderCredentialOverwriteTarget | null {
+	const apiKey = draft.apiKey.trim();
+	const savedProfile = draft.savedProfile;
+	if (!apiKey || draft.profile.credentialSource !== "system_credential_store" || !savedProfile) return null;
+	const savedInKeychain = savedProfile.credentialSource === "system_credential_store";
+	// 钥匙串里只要还留着引用就算「已存」：切到环境变量来源不会删除它，切回写新 key 时会覆写并删除。
+	if (!(savedProfile.credentialStored || (savedInKeychain && savedProfile.credentialConfigured))) return null;
+	const previousTail = savedInKeychain ? savedProfile.credentialTail : null;
+	return {
+		draftKey: draft.draftKey,
+		displayName: draft.profile.displayName,
+		modelProviderId: draft.profile.modelProviderId,
+		baseUrl: draft.profile.baseUrl || undefined,
+		previousTail,
+		previousTailUnavailableReason: previousTail
+			? null
+			: savedInKeychain
+				? "keychain_unreadable"
+				: "retained_after_source_switch",
+		nextTail: maskApiKeyTail(apiKey),
+		mismatchMessage: detectApiKeyProviderMismatch(apiKey.slice(0, 12), draft.profile.baseUrl)?.message ?? null,
+	};
+}
+const providerSaveRequest = (draft: ProviderDraft) => ({
+	profile: { ...draft.profile, baseUrl: draft.profile.baseUrl || undefined },
+	apiKey: draft.apiKey.trim() || undefined,
+	deleteSavedCredential: draft.deleteSavedCredential || undefined,
+});
+/**
+ * 保存后是否自动探活：只有「本次刚输入新钥匙串 key」（用户主动为这个端点提供了 key），或「落盘后的端点、来源都与上次
+ * 已可测的保存一致」时才自动测。其余情况（首次可测、来源变更、端点变更）一律跳过，避免把已有凭据自动发往未经确认的端点。
+ * 端点比较用回包里实际落盘的 baseUrl（后端可能回填预设默认值）。返回跳过原因文案；可自动测时返回 null。
+ */
+function describeAutoTestSkipReason(
+	requestDraft: ProviderDraft,
+	savedProvider: NotificationProviderProfile,
+): string | null {
+	if (requestDraft.apiKey.trim() && savedProvider.credentialSource === "system_credential_store") return null;
+	const previous = requestDraft.savedProfile;
+	const suffix = "未自动测试；确认端点可信后请手动点「测试连接」";
+	if (!previous) return `首次保存，${suffix}`;
+	if (previous.credentialSource !== savedProvider.credentialSource) return `凭据来源已变更，${suffix}`;
+	if ((previous.baseUrl ?? "") !== (savedProvider.baseUrl ?? "")) return `端点已变更，${suffix}`;
+	if (!isConnectionTestableProfile(previous)) return `首次保存为可测试的配置，${suffix}`;
+	return null;
+}
+const isConnectionTestableProfile = (profile: NotificationProviderProfile) =>
+	profile.providerProtocol === "openai_compatible" &&
+	Boolean(profile.baseUrl) &&
+	Boolean(profile.defaultModelId) &&
+	profile.credentialConfigured;
 
 export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 	const [settings, setSettings] = useState<NotificationIntelligenceSettings | null>(null);
@@ -50,6 +154,33 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 	const [defaultSystemPrompts, setDefaultSystemPrompts] = useState<AuxiliaryAiSystemPrompts | null>(null);
 	const [savedSettings, setSavedSettings] = useState<NotificationIntelligenceSettings | null>(null);
 	const [providerDrafts, setProviderDrafts] = useState<ProviderDraft[]>([]);
+	// 草稿的同步真相：异步保存/测试回来后要立刻读到最新草稿（含序号），不能等下一次渲染。
+	const providerDraftsRef = useRef<ProviderDraft[]>([]);
+	const commitProviderDrafts = (update: (current: ProviderDraft[]) => ProviderDraft[]) => {
+		providerDraftsRef.current = update(providerDraftsRef.current);
+		setProviderDrafts(providerDraftsRef.current);
+	};
+	const patchProviderDraft = (draftKey: string, patch: (draft: ProviderDraft) => ProviderDraft) =>
+		commitProviderDrafts((current) => current.map((draft) => (draft.draftKey === draftKey ? patch(draft) : draft)));
+	const findProviderDraft = (draftKey: string) =>
+		providerDraftsRef.current.find((draft) => draft.draftKey === draftKey);
+	const [overwriteConfirmation, setOverwriteConfirmation] = useState<{
+		targets: ProviderCredentialOverwriteTarget[];
+	} | null>(null);
+	const overwriteConfirmationResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
+	function requestOverwriteConfirmation(targets: ProviderCredentialOverwriteTarget[]): Promise<boolean> {
+		overwriteConfirmationResolverRef.current?.(false);
+		return new Promise<boolean>((resolve) => {
+			overwriteConfirmationResolverRef.current = resolve;
+			setOverwriteConfirmation({ targets });
+		});
+	}
+	function resolveOverwriteConfirmation(confirmed: boolean) {
+		const resolve = overwriteConfirmationResolverRef.current;
+		overwriteConfirmationResolverRef.current = null;
+		setOverwriteConfirmation(null);
+		resolve?.(confirmed);
+	}
 	const [browserVoiceUri, setBrowserVoiceUri] = useState("");
 	const [savedBrowserVoiceUri, setSavedBrowserVoiceUri] = useState("");
 	const [loadError, setLoadError] = useState("");
@@ -61,8 +192,11 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		setLegacyDefaultAiRoutes({});
 		setProviderPresets([]);
 		setDefaultSystemPrompts(null);
-		setProviderDrafts([]);
+		commitProviderDrafts(() => []);
 		setLoadError("");
+		overwriteConfirmationResolverRef.current?.(false);
+		overwriteConfirmationResolverRef.current = null;
+		setOverwriteConfirmation(null);
 		if (!open) return;
 		let cancelled = false;
 		const voice = localStorage.getItem(browserVoiceStorageKey) ?? "";
@@ -79,7 +213,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				setLegacyDefaultAiRoutes(result.legacyDefaultAiRoutes ?? {});
 				setProviderPresets(result.providerPresets ?? []);
 				setDefaultSystemPrompts(result.defaultSystemPrompts ?? null);
-				setProviderDrafts(result.providers.map((profile) => providerDraft(profile)));
+				commitProviderDrafts(() => result.providers.map((profile) => providerDraft(profile)));
 			})
 			.catch(() => {
 				if (!cancelled) setLoadError("无法读取 AI 与语音设置，请关闭设置后重试");
@@ -89,8 +223,19 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		};
 	}, [open]);
 	function updateProvider(providerIndex: number, value: Partial<ProviderDraft>) {
-		setProviderDrafts((current) =>
-			current.map((draft, index) => (index === providerIndex ? { ...draft, ...value, changed: true } : draft)),
+		// 任何编辑都让在途请求的回包作废，并把已有测试结果降为 stale，防止拿旧配置的绿灯误导。
+		commitProviderDrafts((current) =>
+			current.map((draft, index) =>
+				index === providerIndex
+					? {
+							...draft,
+							...value,
+							changed: true,
+							requestSeq: nextProviderRequestSeq(),
+							runState: invalidatedRunState(draft.runState),
+						}
+					: draft,
+			),
 		);
 	}
 	const hasUnsavedChanges =
@@ -109,8 +254,163 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				providerDrafts.map((draft) => draft.profile),
 			)
 		: [];
-	async function save() {
-		if (!hasUnsavedChanges) return;
+	// 单档案保存前的校验：与整窗 Save 同一套重复 ID 与绑定问题规则，但只看这一个档案对已落盘设置的影响。
+	function validateSingleProviderDraft(providerIndex: number) {
+		const draft = providerDrafts[providerIndex];
+		if (!draft) throw new Error("找不到要保存的 Provider");
+		const providerId = draft.profile.modelProviderId;
+		if (
+			providerDrafts.some(
+				(candidate, index) =>
+					index !== providerIndex &&
+					(candidate.changed || candidate.savedProfile) &&
+					candidate.profile.modelProviderId === providerId,
+			)
+		)
+			throw new Error("Provider ID 重复，请使用不同的 ID");
+		const savedProfiles = providerDrafts.flatMap((candidate) =>
+			candidate.savedProfile ? [candidate.savedProfile] : [],
+		);
+		if (savedSettings) {
+			const profilesAfterSave = [
+				...savedProfiles.filter(
+					(profile) =>
+						profile.modelProviderId !== providerId &&
+						profile.modelProviderId !== draft.savedProfile?.modelProviderId,
+				),
+				draft.profile,
+			];
+			const newlyIntroduced = listNewlyIntroducedNotificationIntelligencePurposeBindingProblems(
+				findNotificationIntelligencePurposeBindingProblems(activeBindings(savedSettings), savedProfiles),
+				findNotificationIntelligencePurposeBindingProblems(activeBindings(savedSettings), profilesAfterSave),
+			);
+			if (newlyIntroduced.length > 0)
+				throw new Error(newlyIntroduced.map(describeNotificationIntelligencePurposeBindingProblem).join("；"));
+		}
+		const savedActiveAiProviderIds = savedAuxiliaryAi
+			? listAuxiliaryAiBoundProviderIds(savedAuxiliaryAi, legacyDefaultAiRoutes)
+			: new Set<string>();
+		if (draft.savedProfile && savedActiveAiProviderIds.has(providerId)) {
+			const problem = describeAuxiliaryAiProviderProblem(providerId, draft.profile);
+			if (problem && !describeAuxiliaryAiProviderProblem(providerId, draft.savedProfile))
+				throw new Error(`${problem}，请先解除用途绑定`);
+		}
+	}
+	async function testProviderByDraftKey(draftKey: string) {
+		const draft = findProviderDraft(draftKey);
+		if (!draft) return;
+		if (draft.changed || !draft.savedProfile) {
+			patchProviderDraft(draftKey, (current) => ({
+				...current,
+				runState: { status: "test_failed", message: "当前档案有未保存改动，请先点击「保存此 Provider」后再测试" },
+			}));
+			return;
+		}
+		if (draft.savedProfile.providerProtocol !== "openai_compatible") {
+			patchProviderDraft(draftKey, (current) => ({
+				...current,
+				runState: { status: "test_failed", message: "语音合成档案不支持文本探活，请用「试听」验证" },
+			}));
+			return;
+		}
+		const requestSeq = nextProviderRequestSeq();
+		patchProviderDraft(draftKey, (current) => ({ ...current, requestSeq, runState: { status: "testing" } }));
+		let runState: ProviderRunState;
+		try {
+			const result = await notificationIntelligenceClient().testProvider.mutate({
+				modelProviderId: draft.savedProfile.modelProviderId,
+			});
+			runState = result.ok
+				? { status: "test_success", result }
+				: { status: "test_failed", message: result.message, result };
+		} catch {
+			runState = { status: "test_failed", message: "测试请求未完成，请稍后重试" };
+		}
+		if (findProviderDraft(draftKey)?.requestSeq !== requestSeq) return;
+		patchProviderDraft(draftKey, (current) => ({ ...current, runState }));
+	}
+	async function testSingleProvider(providerIndex: number) {
+		const draft = providerDraftsRef.current[providerIndex];
+		if (draft) await testProviderByDraftKey(draft.draftKey);
+	}
+	async function saveSingleProvider(providerIndex: number) {
+		const draft = providerDraftsRef.current[providerIndex];
+		if (!draft) return;
+		const { draftKey } = draft;
+		try {
+			validateSingleProviderDraft(providerIndex);
+		} catch (error) {
+			patchProviderDraft(draftKey, (current) => ({
+				...current,
+				runState: { status: "save_failed", message: error instanceof Error ? error.message : "保存失败" },
+			}));
+			return;
+		}
+		const overwriteTarget = overwriteTargetFor(draft);
+		if (overwriteTarget) {
+			const runStateBeforeConfirmation = draft.runState;
+			patchProviderDraft(draftKey, (current) => ({ ...current, runState: { status: "confirming_overwrite" } }));
+			const confirmed = await requestOverwriteConfirmation([overwriteTarget]);
+			if (!confirmed) {
+				// 取消确认回到确认前的状态（例如仍是 stale），而不是一律 idle。
+				patchProviderDraft(draftKey, (current) => ({ ...current, runState: runStateBeforeConfirmation }));
+				return;
+			}
+		}
+		const requestDraft = findProviderDraft(draftKey);
+		if (!requestDraft) return;
+		const requestSeq = nextProviderRequestSeq();
+		patchProviderDraft(draftKey, (current) => ({ ...current, requestSeq, runState: { status: "saving" } }));
+		let savedProvider: NotificationProviderProfile;
+		try {
+			savedProvider = (await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(requestDraft)))
+				.provider;
+		} catch (error) {
+			if (findProviderDraft(draftKey)?.requestSeq !== requestSeq) return;
+			patchProviderDraft(draftKey, (current) => ({
+				...current,
+				runState: { status: "save_failed", message: error instanceof Error ? error.message : "保存失败" },
+			}));
+			return;
+		}
+		if (findProviderDraft(draftKey)?.requestSeq !== requestSeq) {
+			// 保存期间又改了这个档案（正常交互已锁定输入，这里是兜底）：只在回包比现有已保存状态新、且仍是同一 ID 时
+			// 更新 savedProfile；已落盘的 key 从草稿里清掉，避免下次再拿同一把 key 自我覆写。
+			const sentApiKey = requestDraft.apiKey.trim();
+			patchProviderDraft(draftKey, (current) => {
+				if (
+					requestSeq <= current.savedProfileSeq ||
+					savedProvider.modelProviderId !==
+						(current.savedProfile?.modelProviderId ?? current.profile.modelProviderId)
+				)
+					return current;
+				const keyPersisted = Boolean(sentApiKey) && current.apiKey.trim() === sentApiKey;
+				return {
+					...current,
+					savedProfile: savedProvider,
+					savedProfileSeq: requestSeq,
+					...(keyPersisted ? { apiKey: "", isReplacingKey: false } : {}),
+				};
+			});
+			return;
+		}
+		const skipAutoTestNotice = describeAutoTestSkipReason(requestDraft, savedProvider);
+		const skipAutoTest = skipAutoTestNotice !== null;
+		// 只用回包刷新这一个档案，其他草稿与用途/通知设置原样保留。
+		patchProviderDraft(draftKey, () => ({
+			...providerDraft(savedProvider, true, draftKey),
+			requestSeq,
+			savedProfileSeq: requestSeq,
+			runState: {
+				status: "saved",
+				savedAt: new Date().toISOString(),
+				...(skipAutoTestNotice && isConnectionTestableProfile(savedProvider) ? { notice: skipAutoTestNotice } : {}),
+			},
+		}));
+		if (!skipAutoTest && isConnectionTestableProfile(savedProvider)) await testProviderByDraftKey(draftKey);
+	}
+	async function save(): Promise<"saved" | "cancelled" | "unchanged"> {
+		if (!hasUnsavedChanges) return "unchanged";
 		if (!settings) throw new Error(loadError || "AI 与语音设置仍在加载");
 		// 写入前校验草稿的最终状态：只拦本次新引入的绑定问题，否则会先写 provider、再被 settings 校验拒绝而半保存。
 		const newlyIntroducedPurposeBindingProblems = listNewlyIntroducedNotificationIntelligencePurposeBindingProblems(
@@ -164,13 +464,18 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			.filter((draft) => draft.changed || draft.savedProfile)
 			.map((draft) => draft.profile.modelProviderId);
 		if (new Set(providerIds).size !== providerIds.length) throw new Error("Provider ID 重复，请使用不同的 ID");
+		// 整窗 Save 同样要拦覆写：用户可能输完新 key 直接点底部 Save。取消则一个请求都不发。
+		const overwriteTargets = changedProviders.flatMap((draft) => overwriteTargetFor(draft) ?? []);
+		if (overwriteTargets.length > 0 && !(await requestOverwriteConfirmation(overwriteTargets))) return "cancelled";
 		// 先保存凭据，再保存引用它的用途绑定；失败保留草稿，允许重试。
 		for (const draft of changedProviders) {
-			await notificationIntelligenceClient().saveProvider.mutate({
-				profile: { ...draft.profile, baseUrl: draft.profile.baseUrl || undefined },
-				apiKey: draft.apiKey.trim() || undefined,
-				deleteSavedCredential: draft.deleteSavedCredential || undefined,
-			});
+			const { provider } = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(draft));
+			// 每写成功一个档案立即用回包刷新它：后续步骤失败时，重试看到的是已落盘的尾号，覆写确认不会被绕过。
+			commitProviderDrafts((current) =>
+				current.map((candidate) =>
+					candidate.draftKey === draft.draftKey ? providerDraft(provider, true, candidate.draftKey) : candidate,
+				),
+			);
 		}
 		if (
 			JSON.stringify(settings) !== JSON.stringify(savedSettings) ||
@@ -186,12 +491,12 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		}
 		if (browserVoiceUri !== savedBrowserVoiceUri) localStorage.setItem(browserVoiceStorageKey, browserVoiceUri);
 		const refreshed = await notificationIntelligenceClient().getSettings.query();
-		setProviderDrafts((current) =>
+		commitProviderDrafts((current) =>
 			current.map((draft) => {
 				const saved = refreshed.providers.find(
 					(profile) => profile.modelProviderId === draft.profile.modelProviderId,
 				);
-				return saved ? providerDraft(saved) : draft;
+				return saved ? providerDraft(saved, true, draft.draftKey) : draft;
 			}),
 		);
 		setSavedSettings(refreshed.settings);
@@ -200,6 +505,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		setSavedAuxiliaryAi(refreshed.auxiliaryAi ?? null);
 		setLegacyDefaultAiRoutes(refreshed.legacyDefaultAiRoutes ?? {});
 		setSavedBrowserVoiceUri(browserVoiceUri);
+		return "saved";
 	}
 	return {
 		settings,
@@ -210,10 +516,19 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		providerPresets,
 		defaultSystemPrompts,
 		savedSettings,
+		savedAuxiliaryAi,
+		savedProviders: providerDrafts.flatMap((draft) => (draft.savedProfile ? [draft.savedProfile] : [])),
+		isAnyProviderSaving: providerDrafts.some(
+			(draft) => draft.runState.status === "saving" || draft.runState.status === "confirming_overwrite",
+		),
 		loadError,
 		hasUnsavedChanges,
 		purposeBindingProblems,
 		save,
+		saveSingleProvider,
+		testSingleProvider,
+		overwriteConfirmation,
+		resolveOverwriteConfirmation,
 		providers: providerDrafts.map((draft) => draft.profile),
 		getProviderEditor: (providerIndex: number) => {
 			const selectedProviderDraft = providerDrafts[providerIndex];
@@ -223,6 +538,29 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				savedProfile: selectedProviderDraft.savedProfile,
 				apiKey: selectedProviderDraft.apiKey,
 				deleteSavedCredential: selectedProviderDraft.deleteSavedCredential,
+				draftKey: selectedProviderDraft.draftKey,
+				changed: selectedProviderDraft.changed,
+				isReplacingKey: selectedProviderDraft.isReplacingKey,
+				runState: selectedProviderDraft.runState,
+				startReplacingKey: () =>
+					patchProviderDraft(selectedProviderDraft.draftKey, (current) => ({ ...current, isReplacingKey: true })),
+				cancelReplacingKey: () =>
+					patchProviderDraft(selectedProviderDraft.draftKey, (current) => {
+						const changed = current.savedProfile
+							? current.deleteSavedCredential ||
+								JSON.stringify(current.profile) !== JSON.stringify(current.savedProfile)
+							: current.changed;
+						return {
+							...current,
+							apiKey: "",
+							isReplacingKey: false,
+							changed,
+							// 改动全部撤回时，「测试结果已失效」不再成立。
+							runState: !changed && current.runState.status === "stale" ? { status: "idle" } : current.runState,
+						};
+					}),
+				saveSingle: () => saveSingleProvider(providerIndex),
+				testSingle: () => testSingleProvider(providerIndex),
 				setProfile: (profile: NotificationProviderProfile) => {
 					const previousId = selectedProviderDraft.profile.modelProviderId;
 					if (previousId !== profile.modelProviderId) {
@@ -273,10 +611,29 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 					}
 					updateProvider(providerIndex, { profile });
 				},
-				setApiKey: (apiKey: string) => updateProvider(providerIndex, { apiKey, deleteSavedCredential: false }),
+				setApiKey: (apiKey: string) => {
+					if (apiKey.trim()) {
+						updateProvider(providerIndex, { apiKey, deleteSavedCredential: false });
+						return;
+					}
+					// 只有空白不算改动：按其余字段重算 changed，测试结果也不因此失效。
+					patchProviderDraft(selectedProviderDraft.draftKey, (current) => {
+						const changed = current.savedProfile
+							? JSON.stringify(current.profile) !== JSON.stringify(current.savedProfile)
+							: current.changed;
+						return {
+							...current,
+							apiKey,
+							deleteSavedCredential: false,
+							changed,
+							runState: !changed && current.runState.status === "stale" ? { status: "idle" } : current.runState,
+						};
+					});
+				},
 				toggleCredentialDeletion: () =>
 					updateProvider(providerIndex, {
 						apiKey: "",
+						isReplacingKey: false,
 						deleteSavedCredential: !selectedProviderDraft.deleteSavedCredential,
 					}),
 			};
@@ -309,7 +666,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			const idPrefix = preset?.id ?? "provider";
 			while (occupiedProviderIds.has(`${idPrefix}-${suffix}`)) suffix++;
 			const modelProviderId = preset && !occupiedProviderIds.has(preset.id) ? preset.id : `${idPrefix}-${suffix}`;
-			setProviderDrafts((current) => [
+			commitProviderDrafts((current) => [
 				...current,
 				{
 					...providerDraft(

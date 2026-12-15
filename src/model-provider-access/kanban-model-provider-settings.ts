@@ -21,6 +21,7 @@ import {
 } from "../core/notification-intelligence-purpose-binding-problems";
 import {
 	type KanbanModelProviderProfile,
+	type KanbanModelProviderProfileStatus,
 	kanbanModelProviderProfileSchema,
 	type NotificationIntelligenceSettings,
 	notificationIntelligenceSettingsSchema,
@@ -51,6 +52,12 @@ import {
 } from "./model-provider-credentials-from-environment";
 import type { ModelUsagePurpose } from "./model-provider-usage-record";
 
+// 档案落盘形状：只多存钥匙串引用与凭据写入时间，明文永不进 JSON。
+const persistedProfileSchema = kanbanModelProviderProfileSchema.extend({
+	credentialReference: z.string().optional(),
+	credentialUpdatedAt: z.string().optional(),
+});
+type PersistedKanbanModelProviderProfile = z.infer<typeof persistedProfileSchema>;
 const persistedSchema = z.object({
 	auxiliaryAi: auxiliaryAiSettingsSchema.optional(),
 	sharedAiRouteChosen: z.boolean().optional(),
@@ -58,9 +65,7 @@ const persistedSchema = z.object({
 		taskAssistanceModelProviderRoutingSettingsSchema.parse({}),
 	),
 	settings: notificationIntelligenceSettingsSchema.default(() => notificationIntelligenceSettingsSchema.parse({})),
-	profiles: z
-		.array(kanbanModelProviderProfileSchema.extend({ credentialReference: z.string().optional() }))
-		.default([]),
+	profiles: z.array(persistedProfileSchema).default([]),
 });
 function settingsPath() {
 	return join(
@@ -210,7 +215,7 @@ export async function saveNotificationIntelligenceSettings(
 }
 export async function saveKanbanModelProviderProfile(
 	input: z.input<typeof saveKanbanModelProviderProfileRequestSchema>,
-): Promise<void> {
+): Promise<KanbanModelProviderProfileStatus> {
 	const parsed = saveKanbanModelProviderProfileRequestSchema.parse(input);
 	if (parsed.profile.adapterId && parsed.profile.providerProtocol !== "openai_compatible")
 		throw new Error("语言模型适配器需绑定文本 Provider 档案");
@@ -228,7 +233,7 @@ export async function saveKanbanModelProviderProfile(
 		)
 			throw new Error("Provider 地址必须为 HTTPS 或本机 HTTP，且不能包含凭据、查询或片段");
 	}
-	await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
+	const storedProfile = await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
 		const persisted = await readPersistedSettings();
 		const previous = persisted.profiles.find((profile) => profile.modelProviderId === parsed.profile.modelProviderId);
 		const previousProfile =
@@ -256,6 +261,17 @@ export async function saveKanbanModelProviderProfile(
 			await credentialEntry(newReference).setPassword(parsed.apiKey);
 			reference = newReference;
 		}
+		// 写入新 key 记录时间；删除 key 清空；只改元数据时沿用旧时间。
+		const credentialUpdatedAt = newReference
+			? new Date().toISOString()
+			: reference
+				? previous?.credentialUpdatedAt
+				: undefined;
+		const nextProfile: PersistedKanbanModelProviderProfile = {
+			...parsed.profile,
+			credentialReference: reference,
+			credentialUpdatedAt,
+		};
 		try {
 			await lockedFileSystem.writeJsonFileAtomic(
 				settingsPath(),
@@ -263,7 +279,7 @@ export async function saveKanbanModelProviderProfile(
 					...persisted,
 					profiles: [
 						...persisted.profiles.filter((profile) => profile.modelProviderId !== parsed.profile.modelProviderId),
-						{ ...parsed.profile, credentialReference: reference },
+						nextProfile,
 					],
 				},
 				{ lock: null },
@@ -274,7 +290,80 @@ export async function saveKanbanModelProviderProfile(
 		}
 		if ((newReference || parsed.deleteSavedCredential) && previous?.credentialReference)
 			await credentialEntry(previous.credentialReference).deletePassword();
+		return nextProfile;
 	});
+	return describeKanbanModelProviderProfileStatus(storedProfile);
+}
+/** 设置页可见的档案（已落盘或仅由环境变量配置），不含凭据引用；找不到返回 undefined。 */
+export async function readSelectableKanbanModelProviderProfile(
+	modelProviderId: string,
+): Promise<KanbanModelProviderProfile | undefined> {
+	const persisted = await readPersistedSettings();
+	const profile =
+		persisted.profiles.find((candidate) => candidate.modelProviderId === modelProviderId) ??
+		listEnvironmentConfiguredProviderProfilesMissingFromPersisted(persisted.profiles).find(
+			(candidate) => candidate.modelProviderId === modelProviderId,
+		);
+	return profile ? kanbanModelProviderProfileSchema.parse(profile) : undefined;
+}
+/** 凭据脱敏尾号：只露最后 4 位；长度不足 8 时一位都不露。 */
+export function maskModelProviderCredentialTail(apiKey: string): string {
+	const trimmed = apiKey.trim();
+	return trimmed.length < 8 ? "••••" : `…${trimmed.slice(-4)}`;
+}
+// 设置页与单档案保存回包共用：就地读出凭据算尾号后立即丢弃明文，只返回脱敏状态。
+async function describeKanbanModelProviderProfileStatus(
+	profile: KanbanModelProviderProfile | PersistedKanbanModelProviderProfile,
+): Promise<KanbanModelProviderProfileStatus> {
+	const publicProfile = {
+		...kanbanModelProviderProfileSchema.parse(profile),
+		adapterId:
+			profile.providerProtocol === "openai_compatible" ? resolveAuxiliaryAiProfileAdapter(profile) : undefined,
+	};
+	const credentialEnvironmentVariableName =
+		profile.credentialSource === "environment"
+			? getModelProviderApiKeyEnvironmentVariableName(profile.modelProviderId)
+			: null;
+	// 只看钥匙串引用是否还在，与当前来源和能否读出都无关：切到环境变量来源时旧 key 仍留在钥匙串里。
+	const credentialStored = "credentialReference" in profile && Boolean(profile.credentialReference);
+	// 只影响状态描述，不改 resolveKanbanProviderAccess 的运行时语义。
+	const missingTextEndpointOrModel =
+		profile.providerProtocol === "openai_compatible" && (!profile.baseUrl || !profile.defaultModelId);
+	const persistedCredentialUpdatedAt =
+		profile.credentialSource === "system_credential_store" && "credentialUpdatedAt" in profile
+			? (profile.credentialUpdatedAt ?? null)
+			: null;
+	try {
+		const access = await resolveKanbanProviderAccess(profile.modelProviderId);
+		const credentialTail = access ? maskModelProviderCredentialTail(access.apiKey) : null;
+		return {
+			...publicProfile,
+			credentialConfigured: Boolean(access),
+			credentialStatusMessage: access
+				? missingTextEndpointOrModel
+					? `已加载 ${credentialTail}，但缺少 Base URL 或默认模型`
+					: null
+				: credentialEnvironmentVariableName
+					? process.env[credentialEnvironmentVariableName]?.trim()
+						? `已设置环境变量 ${credentialEnvironmentVariableName}，但缺少 Base URL 或默认模型`
+						: `未设置环境变量 ${credentialEnvironmentVariableName}`
+					: "当前来源未配置可用凭据",
+			credentialTail,
+			credentialStored,
+			credentialUpdatedAt: access ? persistedCredentialUpdatedAt : null,
+			credentialEnvironmentVariableName,
+		};
+	} catch {
+		return {
+			...publicProfile,
+			credentialConfigured: false,
+			credentialStatusMessage: "系统凭据库不可用或已锁定；可切换到环境变量",
+			credentialTail: null,
+			credentialStored,
+			credentialUpdatedAt: persistedCredentialUpdatedAt,
+			credentialEnvironmentVariableName,
+		};
+	}
 }
 export async function resolveKanbanProviderAccess(
 	modelProviderId: string,
@@ -337,36 +426,11 @@ export async function resolveKanbanChatCredential(
 }
 export async function getNotificationIntelligenceSettings() {
 	const persisted = await readPersistedSettings();
-	const profiles: KanbanModelProviderProfile[] = [
+	const profiles: Array<KanbanModelProviderProfile | PersistedKanbanModelProviderProfile> = [
 		...persisted.profiles,
 		...listEnvironmentConfiguredProviderProfilesMissingFromPersisted(persisted.profiles),
 	];
-	const providers = await Promise.all(
-		profiles.map(async (profile) => {
-			try {
-				const access = await resolveKanbanProviderAccess(profile.modelProviderId);
-				return {
-					...kanbanModelProviderProfileSchema.parse(profile),
-					adapterId:
-						profile.providerProtocol === "openai_compatible"
-							? resolveAuxiliaryAiProfileAdapter(profile)
-							: undefined,
-					credentialConfigured: Boolean(access),
-					credentialStatusMessage: access ? null : "当前来源未配置可用凭据",
-				};
-			} catch {
-				return {
-					...kanbanModelProviderProfileSchema.parse(profile),
-					adapterId:
-						profile.providerProtocol === "openai_compatible"
-							? resolveAuxiliaryAiProfileAdapter(profile)
-							: undefined,
-					credentialConfigured: false,
-					credentialStatusMessage: "系统凭据库不可用或已锁定；可切换到环境变量",
-				};
-			}
-		}),
-	);
+	const providers = await Promise.all(profiles.map(describeKanbanModelProviderProfileStatus));
 	return {
 		settings: persisted.settings,
 		providers,

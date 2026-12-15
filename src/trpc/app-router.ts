@@ -600,7 +600,10 @@ import {
 import {
 	notificationIntelligenceSettingsResponseSchema,
 	saveKanbanModelProviderProfileRequestSchema,
+	saveKanbanModelProviderProfileResponseSchema,
 	saveNotificationIntelligenceSettingsRequestSchema,
+	testKanbanModelProviderConnectionRequestSchema,
+	testKanbanModelProviderConnectionResponseSchema,
 } from "../core/notification-intelligence-settings-contract";
 import {
 	notificationArchiveListRequestSchema,
@@ -879,6 +882,7 @@ import { resolveKanbanActorFromRequestOriginEvidence } from "../inter-work-unit-
 import { createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { issueKanbanWebUiPageLoadRequestOriginNonce } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work-unit-relation-ledger/web-ui-board-mutation-initiator-annotation-pairing-with-board-diff-occurrences";
+import { testKanbanModelProviderConnection } from "../model-provider-access/kanban-model-provider-connectivity-test";
 import {
 	getNotificationIntelligenceSettings,
 	saveKanbanModelProviderProfile,
@@ -2361,10 +2365,13 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 		}),
 	saveProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(saveKanbanModelProviderProfileRequestSchema)
-		.mutation(async ({ input }) => {
-			await saveKanbanModelProviderProfile(input);
-			return { ok: true };
-		}),
+		.output(saveKanbanModelProviderProfileResponseSchema)
+		.mutation(async ({ input }) => ({ ok: true as const, provider: await saveKanbanModelProviderProfile(input) })),
+	// 只按已保存档案 ID 探活；不进对端实例入口白名单（跨实例默认拒绝）。
+	testProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(testKanbanModelProviderConnectionRequestSchema)
+		.output(testKanbanModelProviderConnectionResponseSchema)
+		.mutation(({ input }) => testKanbanModelProviderConnection(input)),
 	taskNamingAvailability: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(z.enum(["available", "unconfigured", "unknown"]))
 		.query(async () => (await readAuxiliaryAiPurposeAvailability("task_name_suggestion")).status),

@@ -1311,7 +1311,8 @@ function RuntimeSettingsDialogForm({
 			const nextPermission = await requestBrowserNotificationPermission();
 			setNotificationPermission(nextPermission);
 		}
-		await notificationSettings.save();
+		// 覆写已存 key 时由 AI 与播报区弹窗确认；用户取消则一个请求都不发，窗口保持打开。
+		if ((await notificationSettings.save()) === "cancelled") return;
 		const saved = await save({
 			...(agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft !==
 			initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft
@@ -1383,7 +1384,7 @@ function RuntimeSettingsDialogForm({
 	};
 
 	const handleSave = async () => {
-		if (isSavingAllSettings) return;
+		if (isSavingAllSettings || notificationSettings.isAnyProviderSaving) return;
 		setIsSavingAllSettings(true);
 		try {
 			await persistAllSettings();
@@ -1445,7 +1446,12 @@ function RuntimeSettingsDialogForm({
 		[draftThemeId, onOpenChange, isSavingAllSettings],
 	);
 
-	const primaryActionDisabled = controlsDisabled || isPreparingGitPromptImages || (!hasUnsavedChanges && !saveError);
+	// 单个 Provider 正在保存或等待覆写确认时，整窗 Save（含快捷键）一律禁用，避免同一档案并发写入。
+	const primaryActionDisabled =
+		controlsDisabled ||
+		isPreparingGitPromptImages ||
+		notificationSettings.isAnyProviderSaving ||
+		(!hasUnsavedChanges && !saveError);
 	const handlePrimaryActionKeyDown = useFormPrimaryActionSubmitKeyboardShortcut({
 		onSubmit: handleSave,
 		disabled: primaryActionDisabled,
