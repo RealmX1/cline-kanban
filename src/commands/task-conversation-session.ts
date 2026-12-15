@@ -25,6 +25,11 @@ import {
 } from "../core/api-contract";
 import { assertCreationPlanModeWasExplicitlySelected } from "../core/creation-startup-settings";
 import type { RuntimeAppRouter } from "../trpc/app-router";
+import {
+	addTaskEstimatedCostCliOptions,
+	resolveTaskEstimatedCostCliRequest,
+	type TaskEstimatedCostCliFlagOptions,
+} from "./task-estimated-cost-cli-options";
 
 interface TaskConversationSessionCommandDependencies {
 	resolveWorkspace(projectPath: string | undefined): Promise<string>;
@@ -32,7 +37,7 @@ interface TaskConversationSessionCommandDependencies {
 	run(handler: () => Promise<Record<string, unknown>>): Promise<void>;
 }
 
-interface TaskConversationSessionCommandOptions {
+interface TaskConversationSessionCommandOptions extends TaskEstimatedCostCliFlagOptions {
 	taskId?: string;
 	projectPath?: string;
 	sessionId?: string;
@@ -721,36 +726,81 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				deps.run(() => performConversationSessionLifecycle(operation, options, deps)),
 			);
 	}
-	scoped(sessions.command("list").description("查询会话及持久创建进度，不启动 Agent。")).action(
-		(options: TaskConversationSessionCommandOptions) =>
-			deps.run(async () => {
-				if (!options.taskId) throw new Error("需要 --task-id 或 KANBAN_TASK_ID。");
-				return {
-					ok: true,
-					...(await deps
-						.createClient(await deps.resolveWorkspace(options.projectPath))
-						.runtime.listTaskConversationSessions.query({ taskId: options.taskId })),
-				};
-			}),
+	addTaskEstimatedCostCliOptions(
+		scoped(sessions.command("list").description("查询会话及持久创建进度，不启动 Agent。")),
+	).action((options: TaskConversationSessionCommandOptions) =>
+		deps.run(async () => {
+			if (!options.taskId) throw new Error("需要 --task-id 或 KANBAN_TASK_ID。");
+			const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
+			const workspaceId = await deps.resolveWorkspace(options.projectPath);
+			const client = deps.createClient(workspaceId);
+			const listResult = await client.runtime.listTaskConversationSessions.query({ taskId: options.taskId });
+			if (!estimatedCostRequest.includeEstimatedCost) {
+				return { ok: true, ...listResult };
+			}
+			const costResponse = await client.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
+				.query({
+					workspaceId,
+					taskId: options.taskId,
+					recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+				})
+				.catch((error: unknown) => ({
+					status: "unavailable" as const,
+					unavailableReason: error instanceof Error ? error.message : String(error),
+					summary: null,
+				}));
+			return {
+				ok: true,
+				...listResult,
+				estimatedCost: costResponse.summary,
+				...(costResponse.status !== "ready" && costResponse.unavailableReason
+					? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+					: {}),
+			};
+		}),
 	);
-	scoped(sessions.command("get").description("查询精确会话状态、创建进度与一页历史。"))
-		.requiredOption("--session-id <id>", "同一任务内的精确会话 ID。")
-		.option("--cursor <cursor>", "上一页返回的 nextCursor。")
-		.action((options: TaskConversationSessionCommandOptions) =>
-			deps.run(async () => {
-				if (!options.taskId || !options.sessionId) throw new Error("需要任务与会话 ID。");
-				return {
-					ok: true,
-					...(await deps
-						.createClient(await deps.resolveWorkspace(options.projectPath))
-						.runtime.getTaskConversationSession.query({
-							taskId: options.taskId,
-							taskConversationSessionId: options.sessionId,
-							cursor: options.cursor,
-						})),
-				};
-			}),
-		);
+	addTaskEstimatedCostCliOptions(
+		scoped(sessions.command("get").description("查询精确会话状态、创建进度与一页历史。"))
+			.requiredOption("--session-id <id>", "同一任务内的精确会话 ID。")
+			.option("--cursor <cursor>", "上一页返回的 nextCursor。"),
+	).action((options: TaskConversationSessionCommandOptions) =>
+		deps.run(async () => {
+			if (!options.taskId || !options.sessionId) throw new Error("需要任务与会话 ID。");
+			const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
+			const workspaceId = await deps.resolveWorkspace(options.projectPath);
+			const client = deps.createClient(workspaceId);
+			const sessionResult = await client.runtime.getTaskConversationSession.query({
+				taskId: options.taskId,
+				taskConversationSessionId: options.sessionId,
+				cursor: options.cursor,
+			});
+			if (!estimatedCostRequest.includeEstimatedCost) {
+				return { ok: true, ...sessionResult };
+			}
+			const costResponse = await client.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
+				.query({
+					workspaceId,
+					taskId: options.taskId,
+					recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+				})
+				.catch((error: unknown) => ({
+					status: "unavailable" as const,
+					unavailableReason: error instanceof Error ? error.message : String(error),
+					summary: null,
+				}));
+			const matchingSessionCost =
+				costResponse.summary?.sessions?.find((entry) => entry.conversationSessionId === options.sessionId) ?? null;
+			return {
+				ok: true,
+				...sessionResult,
+				sessionEstimatedCost: matchingSessionCost,
+				estimatedCost: costResponse.summary,
+				...(costResponse.status !== "ready" && costResponse.unavailableReason
+					? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+					: {}),
+			};
+		}),
+	);
 	scoped(
 		sessions
 			.command("inspect-history")

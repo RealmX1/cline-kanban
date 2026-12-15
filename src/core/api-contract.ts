@@ -2219,9 +2219,125 @@ export const runtimeTaskCardActionTransferBacklogTaskToProjectResponseSchema = z
 
 // --- readTaskCardWithBoardColumn（query，只读）---
 // 供浏览器在**非当前项目**上打开编辑器、看原始 prompt、展开跨项目行。
+export const TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES = 60;
+export const TASK_ESTIMATED_COST_MINIMUM_WINDOW_MINUTES = 5;
+export const TASK_ESTIMATED_COST_MAXIMUM_WINDOW_MINUTES = 48 * 60;
+
+const estimatedCostNonNegativeIntSchema = z.number().int().nonnegative();
+const estimatedCostWindowMinutesSchema = z
+	.number()
+	.int()
+	.min(TASK_ESTIMATED_COST_MINIMUM_WINDOW_MINUTES)
+	.max(TASK_ESTIMATED_COST_MAXIMUM_WINDOW_MINUTES);
+
+export const runtimeTaskEstimatedCostBoundKindSchema = z.enum([
+	"exact_catalog_estimate",
+	"lower_bound_with_unpriced_usage",
+	"unavailable",
+]);
+export type RuntimeTaskEstimatedCostBoundKind = z.infer<typeof runtimeTaskEstimatedCostBoundKindSchema>;
+
+export const runtimeTaskEstimatedCostSessionRoleSchema = z.enum([
+	"main",
+	"former_main",
+	"task_collaborator",
+	"by_the_way",
+	"unknown",
+]);
+export type RuntimeTaskEstimatedCostSessionRole = z.infer<typeof runtimeTaskEstimatedCostSessionRoleSchema>;
+
+export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
+	conversationSessionId: z.string(),
+	role: runtimeTaskEstimatedCostSessionRoleSchema,
+	agentId: z.string(),
+	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
+	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
+	totalTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowTokens: estimatedCostNonNegativeIntSchema,
+	unpricedTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowUnpricedTokens: estimatedCostNonNegativeIntSchema,
+	totalRequestCount: estimatedCostNonNegativeIntSchema,
+	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
+	lastUsageObservedAtEpochMs: z.number().nullable(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	unpricedModelIds: z.array(z.string()),
+});
+export type RuntimeTaskEstimatedCostSessionBreakdown = z.infer<typeof runtimeTaskEstimatedCostSessionBreakdownSchema>;
+
+export const runtimeTaskEstimatedCostCoverageSchema = z.object({
+	directManagedSessionCount: estimatedCostNonNegativeIntSchema,
+	coveredSessionCount: estimatedCostNonNegativeIntSchema,
+	totalTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowTokens: estimatedCostNonNegativeIntSchema,
+	unpricedTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowUnpricedTokens: estimatedCostNonNegativeIntSchema,
+	unpricedModelIds: z.array(z.string()),
+	unsupportedAgentIds: z.array(z.string()),
+	missingTranscriptSessionCount: estimatedCostNonNegativeIntSchema,
+	unreadableTranscriptSessionCount: estimatedCostNonNegativeIntSchema,
+	oversizedLinesSkipped: estimatedCostNonNegativeIntSchema,
+	isBackfillPending: z.boolean(),
+});
+export type RuntimeTaskEstimatedCostCoverage = z.infer<typeof runtimeTaskEstimatedCostCoverageSchema>;
+
+export const runtimeTaskEstimatedCostSummarySchema = z.object({
+	workspaceId: z.string(),
+	taskId: z.string(),
+	taskIncarnationCreatedAtEpochMs: z.number(),
+	scope: z.literal("direct_managed_sessions"),
+	pricingSnapshotAsOfDate: z.string(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema,
+	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
+	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
+	totalRequestCount: estimatedCostNonNegativeIntSchema,
+	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
+	lastUsageObservedAtEpochMs: z.number().nullable(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	coverage: runtimeTaskEstimatedCostCoverageSchema,
+	sessions: z.array(runtimeTaskEstimatedCostSessionBreakdownSchema).optional(),
+});
+export type RuntimeTaskEstimatedCostSummary = z.infer<typeof runtimeTaskEstimatedCostSummarySchema>;
+
+export const runtimeTaskEstimatedCostBatchRequestSchema = z.object({
+	workspaceIds: z.array(z.string().min(1)).max(200).optional(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema.default(TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES),
+});
+export type RuntimeTaskEstimatedCostBatchRequest = z.infer<typeof runtimeTaskEstimatedCostBatchRequestSchema>;
+
+export const runtimeTaskEstimatedCostBatchResponseSchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: z.number().int(),
+	pricingSnapshotAsOfDate: z.string(),
+	items: z.array(runtimeTaskEstimatedCostSummarySchema),
+});
+export type RuntimeTaskEstimatedCostBatchResponse = z.infer<typeof runtimeTaskEstimatedCostBatchResponseSchema>;
+
+export const runtimeTaskEstimatedCostDetailRequestSchema = z.object({
+	workspaceId: z.string().min(1),
+	taskId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().optional(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema.default(TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES),
+});
+export type RuntimeTaskEstimatedCostDetailRequest = z.infer<typeof runtimeTaskEstimatedCostDetailRequestSchema>;
+
+export const runtimeTaskEstimatedCostDetailResponseSchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: z.number().int(),
+	pricingSnapshotAsOfDate: z.string(),
+	summary: runtimeTaskEstimatedCostSummarySchema.nullable(),
+});
+export type RuntimeTaskEstimatedCostDetailResponse = z.infer<typeof runtimeTaskEstimatedCostDetailResponseSchema>;
+
 export const runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
 });
 export type RuntimeTaskCardActionReadTaskCardWithBoardColumnRequest = z.infer<
 	typeof runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema
@@ -2232,6 +2348,8 @@ export const runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema = z.
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_found_on_workspace_board"),
 			taskCardSnapshot: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
+			estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
+			estimatedCostUnavailableReason: z.string().optional(),
 		}),
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_not_found_on_workspace_board"),
@@ -2723,6 +2841,8 @@ export type RuntimeCrossProjectTaskSwitcherEntry = z.infer<typeof runtimeCrossPr
 
 export const runtimeAllProjectsTaskGroupQueryRequestSchema = z.object({
 	recentDays: z.union([z.literal(7), z.literal(30)]).default(7),
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
 });
 export type RuntimeAllProjectsTaskGroupQueryRequest = z.infer<typeof runtimeAllProjectsTaskGroupQueryRequestSchema>;
 
@@ -2749,6 +2869,7 @@ export const runtimeAllProjectsTaskGroupQuerySnapshotSchema = z.object({
 			}),
 		]),
 	),
+	taskEstimatedCostBatch: runtimeTaskEstimatedCostBatchResponseSchema.optional(),
 });
 export type RuntimeAllProjectsTaskGroupQuerySnapshot = z.infer<typeof runtimeAllProjectsTaskGroupQuerySnapshotSchema>;
 
@@ -4627,6 +4748,19 @@ export const runtimeTaskWorkspaceInfoResponseSchema = z.object({
 	headCommit: z.string().nullable(),
 });
 export type RuntimeTaskWorkspaceInfoResponse = z.infer<typeof runtimeTaskWorkspaceInfoResponseSchema>;
+
+export const runtimeTaskContextQueryRequestSchema = runtimeTaskWorkspaceInfoRequestSchema.extend({
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
+	taskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+});
+export type RuntimeTaskContextQueryRequest = z.infer<typeof runtimeTaskContextQueryRequestSchema>;
+
+export const runtimeTaskContextQueryResponseSchema = runtimeTaskWorkspaceInfoResponseSchema.extend({
+	estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
+	estimatedCostUnavailableReason: z.string().optional(),
+});
+export type RuntimeTaskContextQueryResponse = z.infer<typeof runtimeTaskContextQueryResponseSchema>;
 
 export const runtimeProjectShortcutSchema = z.object({
 	label: z.string(),
@@ -8671,6 +8805,7 @@ export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
 	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
 });
 export type RuntimeDailyWorkProgressTokenUsageSummary = z.infer<typeof runtimeDailyWorkProgressTokenUsageSummarySchema>;
+
 export const runtimeClaimDailyWorkProgressCelebrationsRequestSchema = runtimeDailyWorkProgressRequestSchema.extend({
 	achievementIds: z.array(z.string().max(1024)).max(100),
 });

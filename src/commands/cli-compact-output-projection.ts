@@ -146,6 +146,8 @@ function projectCompactTaskRecord(task: JsonRecord, options?: { summary?: boolea
 	const cleaned: JsonRecord = {};
 	let projectedSession: JsonRecord | undefined;
 	let preservedWorkspaceGitStatus: unknown;
+	let hasPreservedEstimatedCost = false;
+	let preservedEstimatedCost: unknown;
 	for (const [key, value] of Object.entries(task)) {
 		if (COMPACT_TASK_OMIT_KEYS.has(key)) continue;
 		if (options?.summary && key === "prompt") continue;
@@ -154,6 +156,12 @@ function projectCompactTaskRecord(task: JsonRecord, options?: { summary?: boolea
 			if (value !== null && value !== undefined) {
 				preservedWorkspaceGitStatus = value;
 			}
+			continue;
+		}
+		if (key === "estimatedCost") {
+			// 仅当调用方显式 --include-estimated-cost 才存在；保留内部 null（不可估算/无请求时刻）与零值语义。
+			hasPreservedEstimatedCost = true;
+			preservedEstimatedCost = value;
 			continue;
 		}
 		if (key === "session" && isPlainObject(value)) {
@@ -186,6 +194,9 @@ function projectCompactTaskRecord(task: JsonRecord, options?: { summary?: boolea
 	});
 	if (preservedWorkspaceGitStatus !== undefined) {
 		projectedTask.workspaceGitStatus = preservedWorkspaceGitStatus;
+	}
+	if (hasPreservedEstimatedCost) {
+		projectedTask.estimatedCost = preservedEstimatedCost;
 	}
 	if (projectedSession) {
 		projectedTask.session = projectedSession;
@@ -236,6 +247,15 @@ export function projectCompactTaskGetOutput(
 			projected.sourceRequest = value;
 			continue;
 		}
+		if (key === "estimatedCost") {
+			// 仅当显式 --include-estimated-cost 时存在，原样保留 null 语义字段。
+			projected.estimatedCost = value;
+			continue;
+		}
+		if (key === "estimatedCostUnavailableReason") {
+			projected.estimatedCostUnavailableReason = value;
+			continue;
+		}
 		if (key === "permanentlyRemovedTaskIdentityTombstones") {
 			projected.permanentlyRemovedTaskIdentityTombstones = value;
 			continue;
@@ -264,6 +284,10 @@ export function projectCompactTaskListOutput(
 		}
 		if (key === "column") {
 			projected.column = value;
+			continue;
+		}
+		if (key === "estimatedCostMetadata") {
+			projected.estimatedCostMetadata = value;
 			continue;
 		}
 		if (value === null || value === undefined) continue;

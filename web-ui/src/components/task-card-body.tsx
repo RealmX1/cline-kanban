@@ -64,6 +64,7 @@ import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { useTaskCardBodyVisualDensity } from "@/components/task-card-body-visual-density-context";
 import { TaskCardCornerStatusIndicatorsFromRuntimeState } from "@/components/task-card-corner-status-indicators-from-runtime-state";
+import { TaskCardEstimatedCostPill } from "@/components/task-card-estimated-cost-pill";
 import { TaskCardResourceUsagePill } from "@/components/task-card-resource-usage-pill";
 import { TaskCardSideAttachments } from "@/components/task-card-side-attachments";
 import { TaskCardStickers } from "@/components/task-card-stickers";
@@ -800,6 +801,17 @@ export const TaskCardBody = memo(function TaskCardBody(
 			showLeadingSeparator={!crossProjectTaskSwitcherRowElements?.summaryMetadata}
 		/>
 	);
+	const estimatedCostPill =
+		isOwnedByAnotherKanbanInstance || historicalSnapshot != null ? null : (
+			<TaskCardEstimatedCostPill
+				workspaceId={owningWorkspaceIdOfTaskCard}
+				taskCardId={card.id}
+				taskCreatedAtEpochMs={card.createdAt}
+				isTrashCard={isTrashCard}
+				revealHoverActionTooltip={(label) => label ?? undefined}
+				showLeadingSeparator={!crossProjectTaskSwitcherRowElements?.summaryMetadata}
+			/>
+		);
 	const pinnedMarkerOrTaskPinboardStageLabel = (
 		<>
 			{card.taskShelvingState?.isShelved ? (
@@ -1097,6 +1109,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 								<>
 									{crossProjectTaskSwitcherRowElements?.promptCacheWarmthPill}
 									{elapsedTimePills}
+									{estimatedCostPill}
 									{resourceUsagePill}
 									{pinnedMarkerOrTaskPinboardStageLabel}
 								</>
