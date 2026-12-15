@@ -15,6 +15,8 @@ const webUiBaseUrl = `http://127.0.0.1:${webUiPort}`;
 
 export default defineConfig({
 	testDir: "./tests",
+	// 生产包真实服务冒烟只能由 playwright.packaged.config.ts 经隔离服务入口触发，防止日常 dev E2E 误扫。
+	testIgnore: ["packaged-runtime-live-smoke.spec.ts"],
 	timeout: 30_000,
 	use: {
 		baseURL: webUiBaseUrl,

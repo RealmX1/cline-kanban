@@ -3,11 +3,153 @@ import { expect, type Page, test, type WebSocketRoute } from "@playwright/test";
 const projectId = "snapshot-recovery-project";
 const taskId = "t1234";
 const taskTitle = "Task from the first usable snapshot";
+const updatedTaskTitleAfterReload = "Task updated in real time after reload";
+const runtimeGenerationId = "00000000-0000-4000-8000-000000000001";
 const scopePreferenceKey = "kanban.selected-board-or-single-project-scope.v1";
 // 统一任务视图里任务的主行（Pinned 副本不带行锚点），两种范围、两种分组同一个锚点。
 const taskCard = `[data-verification-anchor="cross-project-task-switcher-section-row:${projectId}:${taskId}"]`;
 const viewingSystemSection = "[data-viewing-system-section-id]";
 const taskDetail = `[data-verification-anchor="task-detail:${taskId}"]`;
+const errorBoundaryAnchor = '[data-verification-anchor="app-error-boundary-fallback"]';
+const errorBoundaryHeadingText = "Cline hit an unexpected UI error.";
+
+const FATAL_CONSOLE_ERROR_PATTERNS = [
+	/Minified React error/iu,
+	/Maximum update depth exceeded/iu,
+	/The above error occurred in/iu,
+	/Uncaught\b/iu,
+	/ChunkLoadError/iu,
+	/Loading chunk .* failed/iu,
+];
+
+interface BrowserHealthMonitor {
+	pageErrors: string[];
+	fatalConsoleErrors: string[];
+	assetFailures: string[];
+	assertHealthy: () => Promise<void>;
+}
+
+function attachBrowserHealthMonitor(page: Page): BrowserHealthMonitor {
+	const pageErrors: string[] = [];
+	const fatalConsoleErrors: string[] = [];
+	const assetFailures: string[] = [];
+
+	page.on("pageerror", (error) => {
+		pageErrors.push(error instanceof Error ? error.message : String(error));
+	});
+	page.on("console", (message) => {
+		if (message.type() !== "error") return;
+		const text = message.text();
+		if (FATAL_CONSOLE_ERROR_PATTERNS.some((pattern) => pattern.test(text))) {
+			fatalConsoleErrors.push(text);
+		}
+	});
+	page.on("response", (response) => {
+		const url = response.url();
+		if (url.includes("/assets/") && response.status() >= 400) {
+			assetFailures.push(`${response.status()} ${url}`);
+		}
+	});
+
+	return {
+		pageErrors,
+		fatalConsoleErrors,
+		assetFailures,
+		async assertHealthy() {
+			expect(assetFailures, "静态生产资产不得 4xx/5xx").toEqual([]);
+			expect(pageErrors, "不得出现未捕获的 pageerror").toEqual([]);
+			expect(fatalConsoleErrors, "不得出现 React 或致命控制台错误").toEqual([]);
+			expect(await page.locator(errorBoundaryAnchor).count(), "不得触发 AppErrorBoundary 锚点").toBe(0);
+			expect(
+				await page.getByText(errorBoundaryHeadingText, { exact: false }).count(),
+				"不得渲染 AppErrorBoundary 错误文案",
+			).toBe(0);
+			expect(
+				await page.getByText("Minified React error", { exact: false }).count(),
+				"页面不得呈现压缩 React 错误码",
+			).toBe(0);
+		},
+	};
+}
+
+function buildUpdatedTaskDeltaFrames(nextTitle: string): [string, string] {
+	const workspaceDelta = JSON.stringify({
+		type: "state_delta_v2",
+		runtimeGenerationId,
+		workspaceId: projectId,
+		previousSequenceNumber: 1,
+		sequenceNumber: 2,
+		update: {
+			type: "workspace_patch",
+			workspaceId: projectId,
+			workspace: {
+				repoPath: `/isolated/${projectId}`,
+				statePath: `/isolated/${projectId}/state.json`,
+				revision: 2,
+				git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+			},
+			cards: {
+				upserts: [
+					{
+						id: taskId,
+						title: nextTitle,
+						prompt: nextTitle,
+						baseRef: "main",
+						startInPlanMode: false,
+						autoReviewEnabled: false,
+						autoReviewMode: "commit",
+						createdAt: 1,
+						updatedAt: 2,
+					},
+				],
+				removedKeys: [],
+			},
+			columns: { upserts: [], removedKeys: [] },
+			sessions: { upserts: [], removedKeys: [] },
+		},
+	});
+	const projectsDelta = JSON.stringify({
+		type: "state_delta_v2",
+		runtimeGenerationId,
+		workspaceId: projectId,
+		previousSequenceNumber: 2,
+		sequenceNumber: 3,
+		update: {
+			type: "projects_patch",
+			currentProjectId: projectId,
+			projects: { upserts: [], removedKeys: [] },
+			projectDetails: [
+				{
+					projectId,
+					inProgressTaskDetails: { upserts: [], removedKeys: [] },
+					crossProjectTaskSwitcherEntries: {
+						upserts: [
+							{
+								taskId,
+								title: nextTitle,
+								createdAt: 1,
+								agentId: "codex",
+								columnId: "review",
+								turnOwner: "user",
+								liveness: "none",
+								userTurnKind: null,
+								lastOutputAt: null,
+								lastSubstantiveOutputAt: null,
+								isParkedAwaitingDispatchedBackgroundWork: false,
+								taskDescriptionLastUpdatedAt: 2,
+								lastOpenedByUserAt: null,
+								pinnedToTaskPinboardAt: 1,
+								taskPinboardPinReason: null,
+							},
+						],
+						removedKeys: [],
+					},
+				},
+			],
+		},
+	});
+	return [workspaceDelta, projectsDelta];
+}
 
 function initialSnapshot(view: "task" | "empty-board" | "no-projects" | "unavailable" = "task") {
 	const hasTask = view === "task";
@@ -15,7 +157,7 @@ function initialSnapshot(view: "task" | "empty-board" | "no-projects" | "unavail
 	const unavailable = view === "unavailable";
 	return JSON.stringify({
 		type: "state_snapshot_v2",
-		runtimeGenerationId: "00000000-0000-4000-8000-000000000001",
+		runtimeGenerationId,
 		sequenceNumber: 1,
 		workspaceId: hasProject ? projectId : null,
 		snapshot: {
@@ -94,7 +236,8 @@ function initialSnapshot(view: "task" | "empty-board" | "no-projects" | "unavail
 	});
 }
 
-async function isolateBrowser(page: Page, allProjects = false) {
+async function isolateBrowser(page: Page, allProjects = false): Promise<BrowserHealthMonitor> {
+	const health = attachBrowserHealthMonitor(page);
 	await page.clock.install();
 	await page.addInitScript(
 		({ key, allProjects }) => {
@@ -104,17 +247,45 @@ async function isolateBrowser(page: Page, allProjects = false) {
 		{ key: scopePreferenceKey, allProjects },
 	);
 	await page.route("**/api/**", (route) => {
-		if (new URL(route.request().url()).pathname === "/api/passcode/status") {
+		const url = new URL(route.request().url());
+		const pathname = url.pathname;
+		if (pathname === "/api/passcode/status") {
 			return route.fulfill({ json: { enabled: false, authenticated: true } });
+		}
+		if (pathname.startsWith("/api/trpc/")) {
+			const procedures = pathname.slice("/api/trpc/".length).split(",");
+			const isBatch = url.searchParams.get("batch") === "1";
+			const estimatedCostData = {
+				status: "ready",
+				unavailableReason: null,
+				generatedAtEpochMs: 1,
+				recentWindowMinutes: 60,
+				pricingSnapshotAsOfDate: "2026-12-15",
+				items: [],
+			};
+			if (procedures.includes("dailyWorkProgressStatistics.getTaskEstimatedCostBatch")) {
+				if (isBatch) {
+					const batchPayload = procedures.map((proc) =>
+						proc === "dailyWorkProgressStatistics.getTaskEstimatedCostBatch"
+							? { result: { data: estimatedCostData } }
+							: { error: { message: "Isolated from the runtime", code: -32603, data: { httpStatus: 503 } } },
+					);
+					return route.fulfill({ status: 200, json: batchPayload });
+				}
+				return route.fulfill({ status: 200, json: { result: { data: estimatedCostData } } });
+			}
 		}
 		return route.fulfill({ status: 503, body: "Isolated from the runtime" });
 	});
+	return health;
 }
 
-test("静默缺首帧时，项目看板和 All projects 都能自动出卡", async ({ page }) => {
-	await isolateBrowser(page, true);
+test("静默缺首帧时，项目看板和 All projects 都能自动出卡，且刷新后可接收实时增量更新", async ({ page }) => {
+	const health = await isolateBrowser(page, true);
 	let snapshotRequests = 0;
+	const sockets: WebSocketRoute[] = [];
 	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
+		sockets.push(socket);
 		socket.onMessage((message) => {
 			if (JSON.parse(String(message)).type !== "request_state_snapshot_v2") return;
 			snapshotRequests++;
@@ -125,24 +296,36 @@ test("静默缺首帧时，项目看板和 All projects 都能自动出卡", asy
 	// 这里只关心首帧恢复后两种范围都出卡，所以认任务的任意一行。
 	const taskRow = page.locator(`[data-cross-project-task-switcher-task-id="${taskId}"]`).first();
 	await page.goto(`/${projectId}`);
+	await health.assertHealthy();
 	await expect(page.getByText("正在加载任务", { exact: true })).toBeVisible();
 	await expect(page.getByText("No projects yet")).toHaveCount(0);
 	await expect(page.locator(viewingSystemSection)).toHaveCount(0);
 	await page.clock.fastForward(5000);
 	await expect(taskRow).toBeVisible();
 	expect(snapshotRequests).toBe(1);
+	await health.assertHealthy();
 
 	await page.getByRole("button", { name: "Show only the current project" }).click();
 	await expect(taskRow).toBeVisible();
 	await page.reload();
+	await health.assertHealthy();
 	await expect(page.getByText("正在加载任务", { exact: true })).toBeVisible();
 	await page.clock.fastForward(5000);
 	await expect(taskRow).toBeVisible();
 	expect(snapshotRequests).toBe(2);
+
+	// 刷新恢复后继续推送 state_delta_v2，确认界面能无刷新实时呈现最新标题且无错误边界。
+	const activeSocket = sockets.at(-1);
+	expect(activeSocket, "刷新后应已建立新的 WebSocket 连接").toBeDefined();
+	for (const frame of buildUpdatedTaskDeltaFrames(updatedTaskTitleAfterReload)) {
+		activeSocket?.send(frame);
+	}
+	await expect(page.getByText(updatedTaskTitleAfterReload, { exact: true }).first()).toBeVisible();
+	await health.assertHealthy();
 });
 
 test("首帧持续失败时保留任务链接，点击重试后打开 Focus View", async ({ page }) => {
-	await isolateBrowser(page);
+	const health = await isolateBrowser(page);
 	const workspaceRequests: Array<string | null> = [];
 	let snapshotRequests = 0;
 	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
@@ -161,6 +344,7 @@ test("首帧持续失败时保留任务链接，点击重试后打开 Focus View
 	});
 	const url = `/${projectId}?task=${taskId}&source=restore#board`;
 	await page.goto(url);
+	await health.assertHealthy();
 	await expect.poll(() => snapshotRequests).toBe(1);
 	await expect(page.getByText("正在加载任务", { exact: true })).toBeVisible();
 	await expect(page.locator(taskDetail)).toHaveCount(0);
@@ -184,10 +368,11 @@ test("首帧持续失败时保留任务链接，点击重试后打开 Focus View
 	await expect(page).toHaveURL(new RegExp(`${projectId}\\?task=${taskId}&source=restore#board$`));
 	expect(workspaceRequests).toEqual([projectId, projectId]);
 	expect(navigations).toEqual([]);
+	await health.assertHealthy();
 });
 
 test("真实的空看板和无项目状态在成功收到快照后显示", async ({ page }) => {
-	await isolateBrowser(page);
+	const health = await isolateBrowser(page);
 	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
 		socket.onMessage((message) => {
 			if (JSON.parse(String(message)).type !== "request_state_snapshot_v2") return;
@@ -196,6 +381,7 @@ test("真实的空看板和无项目状态在成功收到快照后显示", async
 		});
 	});
 	await page.goto(`/${projectId}`);
+	await health.assertHealthy();
 	await expect(page.getByText("正在加载任务", { exact: true })).toBeVisible();
 	await expect(page.locator(viewingSystemSection)).toHaveCount(0);
 	await page.clock.fastForward(5000);
@@ -207,10 +393,11 @@ test("真实的空看板和无项目状态在成功收到快照后显示", async
 	await expect(page.getByText("No projects yet")).toHaveCount(0);
 	await page.clock.fastForward(5000);
 	await expect(page.getByText("No projects yet")).toBeVisible();
+	await health.assertHealthy();
 });
 
 test("同一项目重连仍保留卡片，补证耗尽后可从看板上重试", async ({ page }) => {
-	await isolateBrowser(page);
+	const health = await isolateBrowser(page);
 	const connections: WebSocketRoute[] = [];
 	let snapshotRequests = 0;
 	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
@@ -223,6 +410,7 @@ test("同一项目重连仍保留卡片，补证耗尽后可从看板上重试",
 		}
 	});
 	await page.goto(`/${projectId}`);
+	await health.assertHealthy();
 	await expect(page.locator(taskCard)).toBeVisible();
 	await connections[0]?.close();
 	await expect.poll(() => connections.length).toBe(2);
@@ -240,16 +428,18 @@ test("同一项目重连仍保留卡片，补证耗尽后可从看板上重试",
 	await expect(page.getByRole("button", { name: "重试", exact: true })).toHaveCount(0);
 	await expect(page.locator(taskCard)).toBeVisible();
 	expect(connections).toHaveLength(3);
+	await health.assertHealthy();
 });
 
 test("项目暂时不可用时保留任务链接，重新检查成功后恢复详情", async ({ page }) => {
-	await isolateBrowser(page);
+	const health = await isolateBrowser(page);
 	const connections: WebSocketRoute[] = [];
 	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
 		connections.push(socket);
 		if (connections.length === 1) socket.send(initialSnapshot("unavailable"));
 	});
 	await page.goto(`/${projectId}?task=${taskId}`);
+	await health.assertHealthy();
 	await expect(page.getByText("Project unavailable", { exact: true })).toBeVisible();
 	await expect(page).toHaveURL(new RegExp(`task=${taskId}$`));
 	await page.getByRole("button", { name: "Recheck", exact: true }).click();
@@ -258,4 +448,5 @@ test("项目暂时不可用时保留任务链接，重新检查成功后恢复�
 	await expect(page).toHaveURL(new RegExp(`task=${taskId}$`));
 	await connections[1]?.send(initialSnapshot());
 	await expect(page.locator(taskDetail)).toBeVisible();
+	await health.assertHealthy();
 });

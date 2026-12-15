@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { constants, existsSync } from "node:fs";
 import { copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { getPriority, setPriority } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import packageJson from "../../package.json";
@@ -11,6 +11,10 @@ import {
 	encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
 } from "../core/kanban-cli-invocation-environment-actor-claims";
+import {
+	type PackagedBrowserAcceptanceSourceIdentity,
+	verifyPackagedBrowserAcceptanceReceiptIntegrity,
+} from "../core/packaged-browser-acceptance-receipt-contract";
 import { getRuntimeFetch } from "../core/runtime-endpoint";
 import {
 	taskCommandExecutionResponseSchema,
@@ -18,6 +22,12 @@ import {
 } from "../core/task-command-execution-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { readTaskCommandExecutions } from "../task-command-execution/task-command-execution-store";
+import {
+	computePackagedBrowserSpecFingerprintSha256,
+	discoverAndEvaluatePackagedBrowserAcceptanceReuse,
+	fingerprintPackagedDistributionForBrowserAcceptance,
+	resolveCleanGitSourceIdentity,
+} from "../validation-cache/packaged-browser-acceptance-receipt-store";
 import { fingerprintLocalDeploymentDistribution } from "./local-deployment-distribution-manifest";
 import { readLocalDeploymentNativeProcessIdentity } from "./local-deployment-process-identity";
 import { type LocalDeploymentRelease, probeLocalDeploymentRuntimeDependencies } from "./local-deployment-release";
@@ -29,6 +39,7 @@ import {
 	type FrozenLocalRedeploymentRequest,
 	LocalRedeploymentIdentityMismatch,
 	LocalRedeploymentOwnerInactive,
+	LocalRedeploymentQualityFailure,
 	localRedeploymentSha256,
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
@@ -36,6 +47,12 @@ import {
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import { cleanupLocalRedeploymentPostSuccessCandidateNodeModules } from "./local-redeployment-storage-governance";
+import {
+	buildIsolatedPackagedRuntimeEnvironment,
+	type RunPackagedBrowserAcceptanceOptions,
+	type RunPackagedBrowserAcceptanceResult,
+	runOrReusePackagedBrowserAcceptance,
+} from "./packaged-browser-acceptance-runner";
 
 const hourMs = 3_600_000;
 const fullRuntimeValidationDirectoryName = "full-runtime-validation";
@@ -779,10 +796,30 @@ type PackagedSmokeTarget = Pick<
 		| { sourceCommit: string; installedDependencyMetadataSha256: string }
 	);
 
+export interface LocalRedeploymentBrowserAcceptanceGateOptions {
+	repoRootPath: string;
+	/** 当 `repoRootPath` 回退到宿主验收套件仓库时，指定候选自身的源码与依赖根。 */
+	candidateRuntimeRootPath?: string;
+	/** 显式绑定候选干净源码身份（使 versionedRelease 等仓外密封 dist 目录与列车/CI 回执和重入校验 100% 同构）。 */
+	sourceIdentityOverride?: PackagedBrowserAcceptanceSourceIdentity | null;
+	producerRunId?: string | null;
+	trustedReceiptFilePaths?: readonly string[];
+	allowHeadlessProtocolFallbackWhenLayerAReused?: boolean;
+	receiptStoreDirectory?: string;
+	/** 仅供单测注入隔离验收实现，真实部署路径不传。 */
+	runner?: (options: RunPackagedBrowserAcceptanceOptions) => Promise<RunPackagedBrowserAcceptanceResult>;
+}
+
 export async function smokeLocalRedeploymentStagedCandidate(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 	candidateDistributionSha256: string,
+	options: {
+		requireBackgroundValidationSupport?: boolean;
+		includeBrowserAcceptance?: boolean;
+		harnessRepoRootPath?: string;
+		browserAcceptanceRunner?: LocalRedeploymentBrowserAcceptanceGateOptions["runner"];
+	} = {},
 ) {
 	const candidate = join(directory, "candidate-source-checkout");
 	const distributionDirectoryPath = join(candidate, "dist");
@@ -792,6 +829,11 @@ export async function smokeLocalRedeploymentStagedCandidate(
 			candidateDistributionSha256
 	)
 		throw new LocalRedeploymentIdentityMismatch("隔离冒烟的旧入口构建产物与候选摘要不符");
+	const harnessRepoRootPath =
+		options.harnessRepoRootPath ??
+		(existsSync(join(candidate, "web-ui", "playwright.packaged.config.ts"))
+			? candidate
+			: frozen.request.sourceCheckoutPath);
 	await smokeLocalRedeploymentPackagedRelease(
 		directory,
 		{
@@ -805,7 +847,23 @@ export async function smokeLocalRedeploymentStagedCandidate(
 				await readFile(join(candidate, "node_modules", ".package-lock.json")),
 			),
 		},
-		{ requireBackgroundValidationSupport: true },
+		{
+			requireBackgroundValidationSupport: options.requireBackgroundValidationSupport === true,
+			browserAcceptance:
+				options.includeBrowserAcceptance === false
+					? undefined
+					: {
+							repoRootPath: harnessRepoRootPath,
+							candidateRuntimeRootPath: candidate,
+							sourceIdentityOverride: resolveCleanGitSourceIdentity(candidate),
+							producerRunId: frozen.request.executionId,
+							trustedReceiptFilePaths: frozen.request.packagedBrowserAcceptanceEvidenceFilePaths,
+							allowHeadlessProtocolFallbackWhenLayerAReused:
+								frozen.request.packagedBrowserAcceptancePolicy
+									?.allowHeadlessProtocolFallbackWhenLayerAReused === true,
+							runner: options.browserAcceptanceRunner,
+						},
+		},
 	);
 }
 
@@ -872,7 +930,13 @@ export async function verifyLocalRedeploymentLegacyRuntimeDependencies(
 export async function smokeLocalRedeploymentPackagedRelease(
 	directory: string,
 	release: PackagedSmokeTarget,
-	{ requireBackgroundValidationSupport = false } = {},
+	{
+		requireBackgroundValidationSupport = false,
+		browserAcceptance,
+	}: {
+		requireBackgroundValidationSupport?: boolean;
+		browserAcceptance?: LocalRedeploymentBrowserAcceptanceGateOptions;
+	} = {},
 ) {
 	const receiptPath = join(directory, smokeReceiptFilename);
 	const identity = {
@@ -887,31 +951,91 @@ export async function smokeLocalRedeploymentPackagedRelease(
 		nodeBinarySha256: release.nodeBinarySha256,
 	};
 	await lockedFileSystem.withLock({ path: join(directory, "packaged-release-smoke") }, async () => {
+		const resolvedBrowserSourceIdentity = browserAcceptance
+			? browserAcceptance.sourceIdentityOverride !== undefined
+				? browserAcceptance.sourceIdentityOverride
+				: resolveCleanGitSourceIdentity(
+						browserAcceptance.candidateRuntimeRootPath ?? browserAcceptance.repoRootPath,
+					)
+			: null;
 		const receipt = (await readLocalRedeploymentJson(receiptPath)) as
-			| (typeof identity & { supportsBackgroundTaskCommandPresentation?: unknown })
+			| (typeof identity & {
+					supportsBackgroundTaskCommandPresentation?: unknown;
+					browserAcceptanceStatus?: unknown;
+					browserAcceptanceReceiptPath?: unknown;
+			  })
 			| null;
 		if (receipt !== null) {
 			if (!Object.entries(identity).every(([name, value]) => receipt[name as keyof typeof identity] === value))
 				throw new LocalRedeploymentIdentityMismatch("部署冒烟回执已绑定其他发布单元");
-			if (!requireBackgroundValidationSupport || receipt.supportsBackgroundTaskCommandPresentation === true) return;
+			const backgroundSatisfied =
+				!requireBackgroundValidationSupport || receipt.supportsBackgroundTaskCommandPresentation === true;
+			let browserSatisfied = !browserAcceptance;
+			if (
+				browserAcceptance &&
+				receipt.browserAcceptanceStatus === "passed" &&
+				typeof receipt.browserAcceptanceReceiptPath === "string" &&
+				existsSync(receipt.browserAcceptanceReceiptPath)
+			) {
+				try {
+					const rawBrowserReceipt = JSON.parse(
+						await readFile(receipt.browserAcceptanceReceiptPath, "utf8"),
+					) as unknown;
+					const integrity = verifyPackagedBrowserAcceptanceReceiptIntegrity(rawBrowserReceipt);
+					if (
+						integrity.ok &&
+						integrity.receipt.overallStatus === "passed" &&
+						integrity.receipt.artifactIdentity.distributionSha256 === release.distributionSha256 &&
+						integrity.receipt.artifactIdentity.cliEntrypointSha256 === release.entrypointSha256
+					) {
+						const expectedSpec = browserAcceptance.runner
+							? integrity.receipt.checks.mockPackagedE2e.specFingerprintSha256
+							: await computePackagedBrowserSpecFingerprintSha256(browserAcceptance.repoRootPath);
+						const targetArtifactIdentity = browserAcceptance.runner
+							? integrity.receipt.artifactIdentity
+							: await fingerprintPackagedDistributionForBrowserAcceptance(
+									release.distributionDirectoryPath,
+									integrity.receipt.artifactIdentity.appVersion,
+								);
+						const reuseCheck = await discoverAndEvaluatePackagedBrowserAcceptanceReuse({
+							artifactIdentity: targetArtifactIdentity,
+							sourceIdentity: resolvedBrowserSourceIdentity,
+							expectedSpecFingerprintSha256: expectedSpec,
+							additionalReceiptFilePaths: [
+								receipt.browserAcceptanceReceiptPath,
+								...(browserAcceptance.trustedReceiptFilePaths ?? []),
+							],
+							storeDirectory: browserAcceptance.receiptStoreDirectory,
+						});
+						const specMatches =
+							integrity.receipt.checks.mockPackagedE2e.specFingerprintSha256 === expectedSpec &&
+							integrity.receipt.checks.isolatedRealRuntimeSmoke.specFingerprintSha256 === expectedSpec;
+						const allowFallbackReuse =
+							browserAcceptance.allowHeadlessProtocolFallbackWhenLayerAReused === true &&
+							integrity.receipt.checks.isolatedRealRuntimeSmoke.status === "headless_protocol_fallback" &&
+							reuseCheck.reusableLayerA !== null;
+						browserSatisfied =
+							specMatches &&
+							!reuseCheck.blockedLayerAByNewerFailure &&
+							!reuseCheck.blockedLayerBByNewerFailure &&
+							!reuseCheck.hasUnresolvedBrowserFailureForArtifact &&
+							((reuseCheck.reusableLayerA !== null && reuseCheck.reusableLayerB !== null) || allowFallbackReuse);
+					}
+				} catch {
+					browserSatisfied = false;
+				}
+			}
+			if (backgroundSatisfied && browserSatisfied) return;
 		}
 		const startedAtEpochMs = Date.now();
 		const smokeRoot = await mkdtemp(join(directory, "packaged-release-smoke-"));
 		const scratch = join(smokeRoot, "home");
 		const temporary = join(smokeRoot, "tmp");
 		await Promise.all([scratch, temporary].map((path) => mkdir(path, { mode: 0o700 })));
-		const environment = {
-			PATH: `${dirname(release.nodeBinaryPath)}:/usr/bin:/bin:/usr/sbin:/sbin`,
-			HOME: scratch,
-			USERPROFILE: scratch,
-			XDG_CONFIG_HOME: join(scratch, ".config"),
-			XDG_DATA_HOME: join(scratch, ".local", "share"),
-			TMPDIR: temporary,
-			CODEX_HOME: join(scratch, ".codex"),
-			KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(scratch, "relation-ledger"),
-			KANBAN_NO_AUTO_UPDATE: "1",
-			NO_COLOR: "1",
-		};
+		const environment = buildIsolatedPackagedRuntimeEnvironment({
+			scratchRootDirectory: smokeRoot,
+			nodeBinaryPath: release.nodeBinaryPath,
+		});
 		const options = { cwd: smokeRoot, env: environment, timeout: 10_000 };
 		await executeLocalRedeploymentFile(
 			release.nodeBinaryPath,
@@ -1017,12 +1141,72 @@ export async function smokeLocalRedeploymentPackagedRelease(
 			]);
 		}
 		if (!childExited) throw new Error("隔离冒烟子进程退出尚未核实");
+
+		let browserAcceptanceReceiptPath: string | null = null;
+		let browserAcceptanceStatus: string | null = null;
+		let browserAcceptanceRuntimeSmokeStatus: string | null = null;
+		if (browserAcceptance) {
+			const runner = browserAcceptance.runner ?? runOrReusePackagedBrowserAcceptance;
+			const explicitBrowserReceiptPath = join(directory, "packaged-browser-acceptance-receipt.json");
+			let browserResult: RunPackagedBrowserAcceptanceResult;
+			try {
+				browserResult = await runner({
+					distributionDirectoryPath: release.distributionDirectoryPath,
+					repoRootPath: browserAcceptance.repoRootPath,
+					candidateRuntimeRootPath: browserAcceptance.candidateRuntimeRootPath ?? browserAcceptance.repoRootPath,
+					sourceIdentityOverride: resolvedBrowserSourceIdentity,
+					nodeBinaryPath: release.nodeBinaryPath,
+					producerKind: "local-redeployment",
+					producerRunId: browserAcceptance.producerRunId ?? null,
+					trustedReceiptFilePaths: browserAcceptance.trustedReceiptFilePaths,
+					receiptStoreDirectory: browserAcceptance.receiptStoreDirectory,
+					explicitReceiptOutputPath: explicitBrowserReceiptPath,
+					allowReuse: true,
+					allowHeadlessProtocolFallbackWhenLayerAReused:
+						browserAcceptance.allowHeadlessProtocolFallbackWhenLayerAReused === true,
+					diagnosticsRootDirectory: directory,
+				});
+			} catch (error) {
+				if (
+					error instanceof LocalRedeploymentIdentityMismatch ||
+					error instanceof LocalRedeploymentQualityFailure
+				) {
+					throw error;
+				}
+				throw new LocalRedeploymentQualityFailure(
+					`生产包真实浏览器验收准备或执行失败，已阻断发布切换：${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			browserAcceptanceReceiptPath = browserResult.explicitOutputPath ?? browserResult.storeReceiptPath;
+			browserAcceptanceStatus = browserResult.receipt.overallStatus;
+			browserAcceptanceRuntimeSmokeStatus = browserResult.receipt.checks.isolatedRealRuntimeSmoke.status;
+			if (browserResult.receipt.artifactIdentity.distributionSha256 !== release.distributionSha256) {
+				throw new LocalRedeploymentIdentityMismatch("生产包浏览器验收回执绑定的产物摘要与待发布单元不一致");
+			}
+			if (browserResult.receipt.overallStatus !== "passed") {
+				const diagnostic =
+					browserResult.receipt.checks.mockPackagedE2e.diagnosticCode ??
+					browserResult.receipt.checks.isolatedRealRuntimeSmoke.diagnosticCode ??
+					"unknown_failure";
+				throw new LocalRedeploymentQualityFailure(
+					`生产包真实浏览器验收未通过（status=${browserResult.receipt.overallStatus}, diagnostic=${diagnostic}），已阻断发布切换：${browserResult.receipt.failureSummary ?? "见浏览器验收回执"}`,
+				);
+			}
+		}
+
 		await writeLocalRedeploymentJson(receiptPath, {
 			...identity,
 			startedAtEpochMs,
 			completedAtEpochMs: Date.now(),
 			observedRuntimePid,
 			...(observedBackgroundValidationSupport ? { supportsBackgroundTaskCommandPresentation: true } : {}),
+			...(browserAcceptanceStatus
+				? {
+						browserAcceptanceStatus,
+						browserAcceptanceRuntimeSmokeStatus,
+						browserAcceptanceReceiptPath,
+					}
+				: {}),
 			originalOutputDirectoryPath: smokeRoot,
 		});
 	});
