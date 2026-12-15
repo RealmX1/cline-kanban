@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type * as OperatingSystemModule from "node:os";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET } from "../../../src/config/user-interface-preferences-shared-across-browser-origins";
 
@@ -213,6 +216,120 @@ describe("buildRuntimeConfigResponse", () => {
 		} finally {
 			if (prev === undefined) delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
 			else process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = prev;
+		}
+	});
+
+	it("未显式落盘时如实透传宿主 Codex config.toml 与 Claude settings.json/env，已显式落盘后返回 null", () => {
+		const tempRoot = mkdtempSync(join(tmpdir(), "agent-registry-ambient-compact-"));
+		const prevCodexHome = process.env.CODEX_HOME;
+		const prevClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
+		const prevClaudeEnv = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+		try {
+			writeFileSync(
+				join(tempRoot, "config.toml"),
+				"model_context_window = 500000\nmodel_auto_compact_token_limit = 450000\n",
+				"utf8",
+			);
+			process.env.CODEX_HOME = tempRoot;
+			process.env.CLAUDE_CONFIG_DIR = tempRoot;
+			delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+
+			// 仅存在模型级 Claude 覆写时，报告 settings_json_model 及对应 modelKey
+			writeFileSync(
+				join(tempRoot, "settings.json"),
+				JSON.stringify({ modelSettings: { "claude-opus-5-5": { autoCompactWindow: 400_000 } } }),
+				"utf8",
+			);
+			const unconfigured = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					codexModelContextWindow: 872_000,
+					codexModelContextWindowExplicitlyConfigured: false,
+					codexAutoCompactTokenLimit: 600_000,
+					codexAutoCompactTokenLimitExplicitlyConfigured: false,
+					claudeAutoCompactWindow: 600_000,
+					claudeAutoCompactWindowExplicitlyConfigured: false,
+				}),
+			);
+			expect(unconfigured.codexModelContextWindow).toBe(872_000);
+			expect(unconfigured.codexModelContextWindowExplicitlyConfigured).toBe(false);
+			expect(unconfigured.codexModelContextWindowAmbientConfigValue).toBe(500_000);
+			expect(unconfigured.codexAutoCompactTokenLimit).toBe(600_000);
+			expect(unconfigured.codexAutoCompactTokenLimitExplicitlyConfigured).toBe(false);
+			expect(unconfigured.codexAutoCompactTokenLimitAmbientConfigValue).toBe(450_000);
+			expect(unconfigured.claudeAutoCompactWindow).toBe(600_000);
+			expect(unconfigured.claudeAutoCompactWindowExplicitlyConfigured).toBe(false);
+			expect(unconfigured.claudeAutoCompactWindowAmbientOverride).toEqual({
+				value: "400000",
+				source: "settings_json_model",
+				modelKey: "claude-opus-5-5",
+			});
+
+			// 写入顶层 settings.json 后识别为 settings_json；再设 env 后 env 优胜
+			writeFileSync(join(tempRoot, "settings.json"), JSON.stringify({ autoCompactWindow: 600_000 }), "utf8");
+			const fromSettings = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					claudeAutoCompactWindowExplicitlyConfigured: false,
+				}),
+			);
+			expect(fromSettings.claudeAutoCompactWindowAmbientOverride).toEqual({
+				value: "600000",
+				source: "settings_json",
+			});
+
+			process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = "750k";
+			const fromEnv = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					claudeAutoCompactWindowExplicitlyConfigured: false,
+				}),
+			);
+			expect(fromEnv.claudeAutoCompactWindowAmbientOverride).toEqual({
+				value: "750k",
+				source: "env",
+			});
+
+			// 显式落盘非空数值后不再暴露 ambient 值
+			const configured = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					codexModelContextWindow: 872_000,
+					codexModelContextWindowExplicitlyConfigured: true,
+					codexAutoCompactTokenLimit: 600_000,
+					codexAutoCompactTokenLimitExplicitlyConfigured: true,
+					claudeAutoCompactWindow: 600_000,
+					claudeAutoCompactWindowExplicitlyConfigured: true,
+				}),
+			);
+			expect(configured.codexModelContextWindowExplicitlyConfigured).toBe(true);
+			expect(configured.codexAutoCompactTokenLimitExplicitlyConfigured).toBe(true);
+			expect(configured.claudeAutoCompactWindowExplicitlyConfigured).toBe(true);
+			expect(configured.codexModelContextWindowAmbientConfigValue).toBeNull();
+			expect(configured.codexAutoCompactTokenLimitAmbientConfigValue).toBeNull();
+			expect(configured.claudeAutoCompactWindowAmbientOverride).toBeNull();
+
+			// 显式置 null（交回宿主配置）时，仍如实展示生效中的 config.toml 与 settings.json（不展示被清除的 env）
+			const deferred = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					codexModelContextWindow: null,
+					codexModelContextWindowExplicitlyConfigured: true,
+					codexAutoCompactTokenLimit: null,
+					codexAutoCompactTokenLimitExplicitlyConfigured: true,
+					claudeAutoCompactWindow: null,
+					claudeAutoCompactWindowExplicitlyConfigured: true,
+				}),
+			);
+			expect(deferred.codexModelContextWindowAmbientConfigValue).toBe(500_000);
+			expect(deferred.codexAutoCompactTokenLimitAmbientConfigValue).toBe(450_000);
+			expect(deferred.claudeAutoCompactWindowAmbientOverride).toEqual({
+				value: "600000",
+				source: "settings_json",
+			});
+		} finally {
+			if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+			else process.env.CODEX_HOME = prevCodexHome;
+			if (prevClaudeConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+			else process.env.CLAUDE_CONFIG_DIR = prevClaudeConfigDir;
+			if (prevClaudeEnv === undefined) delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+			else process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = prevClaudeEnv;
+			rmSync(tempRoot, { recursive: true, force: true });
 		}
 	});
 });

@@ -243,6 +243,8 @@ import {
 	type AgentAdapterLaunchInput,
 	type AntigravityAutoCompactOverridePolicy,
 	BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN,
+	type ClaudeAutoCompactWindowPolicy,
+	type CodexContextWindowAutoCompactPolicy,
 	type PreparedAgentLaunch,
 	prepareAgentLaunch,
 	resolveAgentOutputTransitionDetectionForAgentId,
@@ -1543,6 +1545,8 @@ export interface TerminalSessionManagerOptions {
 		capacityEnabled: boolean;
 	}>;
 	readAntigravityAutoCompactOverridePolicy?: () => Promise<AntigravityAutoCompactOverridePolicy>;
+	readCodexContextWindowAutoCompactPolicy?: () => Promise<CodexContextWindowAutoCompactPolicy>;
+	readClaudeAutoCompactWindowPolicy?: () => Promise<ClaudeAutoCompactWindowPolicy>;
 	readAgentWorkspaceTrustPolicy?: () => Promise<RuntimeAgentWorkspaceTrustPolicy>;
 	listRegisteredProjectPaths?: () => Promise<readonly string[]>;
 
@@ -6787,6 +6791,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			registeredProjectPaths: readonly string[];
 			decision: KanbanWorkspaceTrustDecision;
 		},
+		preflightCodexContextWindowAutoCompactPolicy?: CodexContextWindowAutoCompactPolicy,
+		preflightClaudeAutoCompactWindowPolicy?: ClaudeAutoCompactWindowPolicy,
 	): Promise<RuntimeTaskSessionSummary> {
 		const { taskSessionStartRequestId, taskSessionStartRequestStartedAtIso } = arrival;
 		this.admitTaskProcessLaunch(
@@ -6888,12 +6894,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 
 		const stoppedPriorActiveProcess = Boolean(entry.active);
-		// Antigravity 的自动压缩阈值策略与跨 Harness 工作区信任策略属于只读全局配置，须在停掉旧 PTY 之前完成读取：
-		// 若全局 config.json 损坏，重启应原样失败而不误杀仍在运行的旧会话。
+		// Antigravity / Codex / Claude 的上下文窗口与自动压缩策略以及跨 Harness 工作区信任策略属于只读全局配置，
+		// 须在停掉旧 PTY 之前完成读取：若全局 config.json 损坏，重启应原样失败而不误杀仍在运行的旧会话。
 		const antigravityAutoCompactOverridePolicy =
 			request.agentId === "antigravity"
 				? (preflightAntigravityAutoCompactOverridePolicy ??
 					(await this.terminalSessionManagerOptions.readAntigravityAutoCompactOverridePolicy?.()))
+				: undefined;
+		const codexContextWindowAutoCompactPolicy =
+			request.agentId === "codex"
+				? (preflightCodexContextWindowAutoCompactPolicy ??
+					(await this.terminalSessionManagerOptions.readCodexContextWindowAutoCompactPolicy?.()))
+				: undefined;
+		const claudeAutoCompactWindowPolicy =
+			request.agentId === "claude"
+				? (preflightClaudeAutoCompactWindowPolicy ??
+					(await this.terminalSessionManagerOptions.readClaudeAutoCompactWindowPolicy?.()))
 				: undefined;
 		if (isTaskSessionStartCancelled()) return cloneSummary(entry.summary);
 		const workspaceTrustResolution =
@@ -7048,6 +7064,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 				taskConversationMode: request.taskConversationMode,
 				env: request.env,
 				antigravityAutoCompactOverridePolicy,
+				codexContextWindowAutoCompactPolicy,
+				claudeAutoCompactWindowPolicy,
 				shouldAutoTrustWorkspaceDirectory: workspaceTrustResolution.decision.trusted,
 				resolveShouldAutoTrustWorkspaceDirectory: (effectiveDirectoryPath) =>
 					evaluateWorkspaceTrustForDirectory(effectiveDirectoryPath).trusted,
@@ -12714,6 +12732,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 				(request.additionalAgentStartupArgumentsForThisRestart?.length ?? 0) === 0,
 		);
 		let preflightAntigravityAutoCompactOverridePolicy: AntigravityAutoCompactOverridePolicy | undefined;
+		let preflightCodexContextWindowAutoCompactPolicy: CodexContextWindowAutoCompactPolicy | undefined;
+		let preflightClaudeAutoCompactWindowPolicy: ClaudeAutoCompactWindowPolicy | undefined;
 		let preflightWorkspaceTrustResolution:
 			| {
 					policy: RuntimeAgentWorkspaceTrustPolicy;
@@ -12772,6 +12792,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 				preflightAntigravityAutoCompactOverridePolicy =
 					await this.terminalSessionManagerOptions.readAntigravityAutoCompactOverridePolicy?.();
 				if (recoveryWasCancelled()) return cloneSummary(entryBeforeDestructiveRestart.summary);
+			} else if (request.agentId === "codex") {
+				preflightCodexContextWindowAutoCompactPolicy =
+					await this.terminalSessionManagerOptions.readCodexContextWindowAutoCompactPolicy?.();
+				if (recoveryWasCancelled()) return cloneSummary(entryBeforeDestructiveRestart.summary);
+			} else if (request.agentId === "claude") {
+				preflightClaudeAutoCompactWindowPolicy =
+					await this.terminalSessionManagerOptions.readClaudeAutoCompactWindowPolicy?.();
+				if (recoveryWasCancelled()) return cloneSummary(entryBeforeDestructiveRestart.summary);
 			}
 			preflightWorkspaceTrustResolution = await this.resolveWorkspaceTrustPreflightForStartRequest(request);
 			if (recoveryWasCancelled()) return cloneSummary(entryBeforeDestructiveRestart.summary);
@@ -12791,6 +12819,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			isTaskSessionRefreshStillRequested,
 			preflightAntigravityAutoCompactOverridePolicy,
 			preflightWorkspaceTrustResolution,
+			preflightCodexContextWindowAutoCompactPolicy,
+			preflightClaudeAutoCompactWindowPolicy,
 		);
 		// startTaskSession disposes the old terminal state mirror and creates a fresh one,
 		// so the banner must be written AFTER the new mirror exists. Otherwise late-attach

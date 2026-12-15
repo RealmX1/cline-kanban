@@ -593,6 +593,314 @@ describe("RuntimeSettingsDialog", () => {
 			| undefined;
 		expect(unrelatedPayload?.agentSessionUserTurnIdleProcessRetentionDurationMinutes).toBe(95);
 		expect(Object.hasOwn(unrelatedPayload ?? {}, "antigravityAutoCompactOverride")).toBe(false);
+		expect(Object.hasOwn(unrelatedPayload ?? {}, "codexModelContextWindow")).toBe(false);
+		expect(Object.hasOwn(unrelatedPayload ?? {}, "codexAutoCompactTokenLimit")).toBe(false);
+		expect(Object.hasOwn(unrelatedPayload ?? {}, "claudeAutoCompactWindow")).toBe(false);
+	});
+
+	it("Codex 与 Claude 上下文窗口及自动压缩配置支持简写解析、宿主来源展示、Pin/Reset、置空与跨字段校验", async () => {
+		await renderSettings();
+		expect(document.querySelector<HTMLInputElement>('input[aria-label="Codex context window"]')?.value).toBe("872K");
+		expect(document.querySelector<HTMLInputElement>('input[aria-label="Codex auto-compact threshold"]')?.value).toBe(
+			"600K",
+		);
+		expect(document.querySelector<HTMLInputElement>('input[aria-label="Claude auto-compact window"]')?.value).toBe(
+			"600K",
+		);
+
+		// 修改三项（含 K 简写）后保存，转换为精确整数 token
+		await changeInput("Codex context window", "500k");
+		await changeInput("Codex auto-compact threshold", "450k");
+		await changeInput("Claude auto-compact window", "700k");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				codexModelContextWindow: 500_000,
+				codexAutoCompactTokenLimit: 450_000,
+				claudeAutoCompactWindow: 700_000,
+			}),
+		);
+
+		// 跨字段校验：Codex 压缩阈值高于窗口时阻断保存并提示错误
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig }}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Codex context window", "500K");
+		await changeInput("Codex auto-compact threshold", "550K");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("Codex auto-compact threshold cannot exceed Codex context window.");
+
+		// Claude 小于 100K 时阻断保存
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig }}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Claude auto-compact window", "50K");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("Claude auto-compact window: enter at least 100K tokens");
+
+		// 留空保存为 null（交回宿主 config.toml / settings.json）
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig }}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Codex context window", " ");
+		await changeInput("Codex auto-compact threshold", " ");
+		await changeInput("Claude auto-compact window", " ");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				codexModelContextWindow: null,
+				codexAutoCompactTokenLimit: null,
+				claudeAutoCompactWindow: null,
+			}),
+		);
+
+		// 宿主来源（~/.codex/config.toml 与 ~/.claude/settings.json）展示与 Pin in config
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						codexModelContextWindow: 872_000,
+						codexModelContextWindowExplicitlyConfigured: false,
+						codexModelContextWindowAmbientConfigValue: 872_000,
+						codexAutoCompactTokenLimit: 600_000,
+						codexAutoCompactTokenLimitExplicitlyConfigured: false,
+						codexAutoCompactTokenLimitAmbientConfigValue: 600_000,
+						claudeAutoCompactWindow: 600_000,
+						claudeAutoCompactWindowExplicitlyConfigured: false,
+						claudeAutoCompactWindowAmbientOverride: {
+							value: "600000",
+							source: "settings_json",
+						},
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		expect(document.body.textContent).toContain("model_context_window=872000");
+		expect(document.body.textContent).toContain("autoCompactWindow=600000");
+		const pinWindowBtn = document.querySelector<HTMLButtonElement>(
+			'button[aria-label="Pin Codex context window in config"]',
+		);
+		const pinClaudeBtn = document.querySelector<HTMLButtonElement>(
+			'button[aria-label="Pin Claude auto-compact window in config"]',
+		);
+		expect(pinWindowBtn).toBeTruthy();
+		expect(pinClaudeBtn).toBeTruthy();
+		await act(async () => pinWindowBtn?.click());
+		await act(async () => pinClaudeBtn?.click());
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				codexModelContextWindow: 872_000,
+				claudeAutoCompactWindow: 600_000,
+			}),
+		);
+		const pinnedPayload = (useRuntimeConfigSaveMock.mock.calls as unknown[][])[0]?.[0] as
+			| Record<string, unknown>
+			| undefined;
+		expect(Object.hasOwn(pinnedPayload ?? {}, "codexAutoCompactTokenLimit")).toBe(false);
+
+		// 回归：Codex 窗口显式设为 500K 且未配置阈值时，界面不得误显示 600K；显式固定 600K 阈值后再缩窗口须被前端拦截
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						codexModelContextWindow: 500_000,
+						codexModelContextWindowExplicitlyConfigured: true,
+						codexModelContextWindowAmbientConfigValue: null,
+						codexAutoCompactTokenLimit: 600_000,
+						codexAutoCompactTokenLimitExplicitlyConfigured: false,
+						codexAutoCompactTokenLimitAmbientConfigValue: null,
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		expect(document.querySelector<HTMLInputElement>('input[aria-label="Codex auto-compact threshold"]')?.value).toBe(
+			"",
+		);
+
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						codexModelContextWindow: 872_000,
+						codexModelContextWindowExplicitlyConfigured: true,
+						codexAutoCompactTokenLimit: 600_000,
+						codexAutoCompactTokenLimitExplicitlyConfigured: true,
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Codex context window", "500K");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("Codex auto-compact threshold cannot exceed Codex context window.");
+
+		// 回归：宿主 config.toml 已有 600K 阈值时，仅缩小窗口到 500K 亦须被前端拦截
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						codexModelContextWindow: 872_000,
+						codexModelContextWindowExplicitlyConfigured: false,
+						codexModelContextWindowAmbientConfigValue: 872_000,
+						codexAutoCompactTokenLimit: 600_000,
+						codexAutoCompactTokenLimitExplicitlyConfigured: false,
+						codexAutoCompactTokenLimitAmbientConfigValue: 600_000,
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Codex context window", "500K");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("Codex auto-compact threshold cannot exceed Codex context window.");
+
+		// 回归：Claude 宿主为 "auto" 时不得提供误导性 Pin 按钮；显式置 null 交回宿主时仍展示生效中的宿主值
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						codexModelContextWindow: null,
+						codexModelContextWindowExplicitlyConfigured: true,
+						codexModelContextWindowAmbientConfigValue: 450_000,
+						claudeAutoCompactWindow: 600_000,
+						claudeAutoCompactWindowExplicitlyConfigured: false,
+						claudeAutoCompactWindowAmbientOverride: {
+							value: "auto",
+							source: "env",
+						},
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		expect(document.querySelector('button[aria-label="Pin Claude auto-compact window in config"]')).toBeNull();
+		expect(document.body.textContent).toContain("Deferring to host");
+		expect(document.body.textContent).toContain("model_context_window=450000");
+
+		// 回归：Claude 宿主环境变量为 "auto" 时，提供一键 Clear env 按钮直接落盘 null；单模型覆写不误填/误 Pin
+		const clearEnvBtn = document.querySelector<HTMLButtonElement>(
+			'button[aria-label="Clear Claude ambient env override"]',
+		);
+		expect(clearEnvBtn).toBeTruthy();
+		await act(async () => clearEnvBtn?.click());
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				claudeAutoCompactWindow: null,
+			}),
+		);
+
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(<RuntimeSettingsDialog open={false} workspaceId="workspace-1" onOpenChange={() => {}} />),
+		);
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						codexModelContextWindow: null,
+						codexModelContextWindowExplicitlyConfigured: true,
+						codexModelContextWindowAmbientConfigValue: 872_000,
+						codexAutoCompactTokenLimit: 600_000,
+						codexAutoCompactTokenLimitExplicitlyConfigured: false,
+						codexAutoCompactTokenLimitAmbientConfigValue: 450_000,
+						claudeAutoCompactWindow: 600_000,
+						claudeAutoCompactWindowExplicitlyConfigured: false,
+						claudeAutoCompactWindowAmbientOverride: {
+							value: "150000",
+							source: "settings_json_model",
+							modelKey: "claude-haiku-4-5",
+						},
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		expect(document.querySelector<HTMLInputElement>('input[aria-label="Claude auto-compact window"]')?.value).toBe(
+			"600K",
+		);
+		expect(document.querySelector('button[aria-label="Pin Claude auto-compact window in config"]')).toBeNull();
+		expect(document.body.textContent).toContain("Deferring to host");
+		expect(document.body.textContent).toContain("Inherited from host");
+		const pinThresholdBtn = document.querySelector<HTMLButtonElement>(
+			'button[aria-label="Pin Codex auto-compact threshold in config"]',
+		);
+		await act(async () => pinThresholdBtn?.click());
+		expect(document.body.textContent).toContain("(not saved in Kanban config yet). Ready to pin in Kanban config");
 	});
 
 	it("Workspace trust policy 默认显示 Worktrees & registered projects，未改动时不写入保存载荷，切换后持久化", async () => {

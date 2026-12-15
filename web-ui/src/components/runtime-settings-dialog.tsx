@@ -9,14 +9,23 @@ import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } fr
 import {
 	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW,
+	DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT,
+	DEFAULT_CODEX_MODEL_CONTEXT_WINDOW,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
 	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
+	formatTokenCountCompact,
+	MIN_CLAUDE_AUTO_COMPACT_WINDOW,
 	normalizeAntigravityAutoCompactOverride,
+	parsePositiveTokenCountInput,
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
 	runtimeAntigravityAutoCompactOverrideSchema,
+	runtimeClaudeAutoCompactWindowSchema,
+	runtimeCodexAutoCompactTokenLimitSchema,
+	runtimeCodexModelContextWindowSchema,
 	runtimeIdleContextCompactionConfigSchema,
 } from "@runtime-contract";
 import { areRuntimeProjectShortcutsEqual } from "@runtime-shortcuts";
@@ -460,6 +469,19 @@ function RuntimeSettingsDialogForm({
 		DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
 	);
 	const [pinAntigravityAutoCompactOverrideToConfig, setPinAntigravityAutoCompactOverrideToConfig] = useState(false);
+	const [codexModelContextWindowDraft, setCodexModelContextWindowDraft] = useState<string>(
+		formatTokenCountCompact(DEFAULT_CODEX_MODEL_CONTEXT_WINDOW),
+	);
+	const [pinCodexModelContextWindowToConfig, setPinCodexModelContextWindowToConfig] = useState(false);
+	const [codexAutoCompactTokenLimitDraft, setCodexAutoCompactTokenLimitDraft] = useState<string>(
+		formatTokenCountCompact(DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT),
+	);
+	const [pinCodexAutoCompactTokenLimitToConfig, setPinCodexAutoCompactTokenLimitToConfig] = useState(false);
+	const [claudeAutoCompactWindowDraft, setClaudeAutoCompactWindowDraft] = useState<string>(
+		formatTokenCountCompact(DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW),
+	);
+	const [pinClaudeAutoCompactWindowToConfig, setPinClaudeAutoCompactWindowToConfig] = useState(false);
+	const [clearClaudeAmbientEnvToNull, setClearClaudeAmbientEnvToNull] = useState(false);
 	const [idleCompactionMode, setIdleCompactionMode] = useState<RuntimeIdleContextCompactionMode>(
 		DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
 	);
@@ -598,6 +620,136 @@ function RuntimeSettingsDialogForm({
 	const shouldPersistAntigravityAutoCompactOverride =
 		isAntigravityAutoCompactOverrideDirty ||
 		(Boolean(ambientAntigravityAutoCompactOverrideEnvValue) && pinAntigravityAutoCompactOverrideToConfig);
+
+	const defaultCodexModelContextWindowLabel = formatTokenCountCompact(DEFAULT_CODEX_MODEL_CONTEXT_WINDOW);
+	const defaultCodexAutoCompactTokenLimitLabel = formatTokenCountCompact(DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT);
+	const defaultClaudeAutoCompactWindowLabel = formatTokenCountCompact(DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW);
+	const canonicalizeTokenCountDraft = (raw: string, minTokens = 1): string => {
+		const trimmed = raw.trim();
+		if (!trimmed) return "";
+		const parsed = parsePositiveTokenCountInput(trimmed, { minTokens });
+		return parsed !== null ? formatTokenCountCompact(parsed) : trimmed;
+	};
+	const canonicalizeClaudeAutoCompactDraft = (raw: string): string => {
+		const trimmed = raw.trim();
+		if (!trimmed) return "";
+		return canonicalizeTokenCountDraft(trimmed, MIN_CLAUDE_AUTO_COMPACT_WINDOW);
+	};
+
+	const isCodexModelContextWindowExplicitlyConfigured = Boolean(
+		config?.codexModelContextWindowExplicitlyConfigured ??
+			(config?.codexModelContextWindow !== undefined &&
+				config.codexModelContextWindow !== DEFAULT_CODEX_MODEL_CONTEXT_WINDOW),
+	);
+	const ambientCodexModelContextWindowConfigValue = config?.codexModelContextWindowAmbientConfigValue ?? null;
+	const isCodexWindowDeferringToHost =
+		isCodexModelContextWindowExplicitlyConfigured && config?.codexModelContextWindow === null;
+	const initialCodexModelContextWindowDraft = isCodexWindowDeferringToHost
+		? ""
+		: !isCodexModelContextWindowExplicitlyConfigured && ambientCodexModelContextWindowConfigValue !== null
+			? formatTokenCountCompact(ambientCodexModelContextWindowConfigValue)
+			: formatTokenCountCompact(config?.codexModelContextWindow ?? DEFAULT_CODEX_MODEL_CONTEXT_WINDOW);
+	const effectiveInitialCodexModelContextWindow: number | null = isCodexWindowDeferringToHost
+		? ambientCodexModelContextWindowConfigValue
+		: isCodexModelContextWindowExplicitlyConfigured
+			? (config?.codexModelContextWindow ?? null)
+			: (ambientCodexModelContextWindowConfigValue ??
+				config?.codexModelContextWindow ??
+				DEFAULT_CODEX_MODEL_CONTEXT_WINDOW);
+	const isCodexModelContextWindowDirty =
+		canonicalizeTokenCountDraft(codexModelContextWindowDraft) !==
+		canonicalizeTokenCountDraft(initialCodexModelContextWindowDraft);
+	const canPinAmbientCodexModelContextWindow =
+		!isCodexModelContextWindowExplicitlyConfigured && ambientCodexModelContextWindowConfigValue !== null;
+	const shouldPersistCodexModelContextWindow =
+		isCodexModelContextWindowDirty || (canPinAmbientCodexModelContextWindow && pinCodexModelContextWindowToConfig);
+
+	const isCodexAutoCompactTokenLimitExplicitlyConfigured = Boolean(
+		config?.codexAutoCompactTokenLimitExplicitlyConfigured ??
+			(config?.codexAutoCompactTokenLimit !== undefined &&
+				config.codexAutoCompactTokenLimit !== DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT),
+	);
+	const ambientCodexAutoCompactTokenLimitConfigValue = config?.codexAutoCompactTokenLimitAmbientConfigValue ?? null;
+	const isCodexLimitDeferringToHost =
+		isCodexAutoCompactTokenLimitExplicitlyConfigured && config?.codexAutoCompactTokenLimit === null;
+	const isCodexDefaultAutoCompactSuppressedByWindow =
+		!isCodexAutoCompactTokenLimitExplicitlyConfigured &&
+		ambientCodexAutoCompactTokenLimitConfigValue === null &&
+		(effectiveInitialCodexModelContextWindow === null ||
+			effectiveInitialCodexModelContextWindow < DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT);
+	const initialCodexAutoCompactTokenLimitDraft = isCodexLimitDeferringToHost
+		? ""
+		: !isCodexAutoCompactTokenLimitExplicitlyConfigured && ambientCodexAutoCompactTokenLimitConfigValue !== null
+			? formatTokenCountCompact(ambientCodexAutoCompactTokenLimitConfigValue)
+			: isCodexDefaultAutoCompactSuppressedByWindow
+				? ""
+				: formatTokenCountCompact(config?.codexAutoCompactTokenLimit ?? DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT);
+	const isCodexAutoCompactTokenLimitDirty =
+		canonicalizeTokenCountDraft(codexAutoCompactTokenLimitDraft) !==
+		canonicalizeTokenCountDraft(initialCodexAutoCompactTokenLimitDraft);
+	const draftCodexModelContextWindowNumber: number | null =
+		codexModelContextWindowDraft.trim() === ""
+			? ambientCodexModelContextWindowConfigValue
+			: parsePositiveTokenCountInput(codexModelContextWindowDraft);
+	const isCodexDefaultAutoCompactSuppressedByDraftWindow =
+		!isCodexAutoCompactTokenLimitExplicitlyConfigured &&
+		ambientCodexAutoCompactTokenLimitConfigValue === null &&
+		!isCodexAutoCompactTokenLimitDirty &&
+		(draftCodexModelContextWindowNumber === null ||
+			draftCodexModelContextWindowNumber < DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT);
+	const willReenableCodexDefaultAutoCompactOnSave =
+		isCodexDefaultAutoCompactSuppressedByWindow &&
+		!isCodexAutoCompactTokenLimitDirty &&
+		isCodexModelContextWindowDirty &&
+		draftCodexModelContextWindowNumber !== null &&
+		draftCodexModelContextWindowNumber >= DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT;
+	const canPinAmbientCodexAutoCompactTokenLimit =
+		!isCodexAutoCompactTokenLimitExplicitlyConfigured && ambientCodexAutoCompactTokenLimitConfigValue !== null;
+	const shouldPersistCodexAutoCompactTokenLimit =
+		isCodexAutoCompactTokenLimitDirty ||
+		(canPinAmbientCodexAutoCompactTokenLimit && pinCodexAutoCompactTokenLimitToConfig);
+
+	const isClaudeAutoCompactWindowExplicitlyConfigured = Boolean(
+		config?.claudeAutoCompactWindowExplicitlyConfigured ??
+			(config?.claudeAutoCompactWindow !== undefined &&
+				config.claudeAutoCompactWindow !== DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW),
+	);
+	const ambientClaudeAutoCompactWindowOverride = config?.claudeAutoCompactWindowAmbientOverride ?? null;
+	const isClaudeWindowDeferringToHost =
+		isClaudeAutoCompactWindowExplicitlyConfigured && config?.claudeAutoCompactWindow === null;
+	const isAmbientClaudePerModelOnly = ambientClaudeAutoCompactWindowOverride?.source === "settings_json_model";
+	const parsedAmbientClaudeAutoCompactTokens =
+		ambientClaudeAutoCompactWindowOverride && !isAmbientClaudePerModelOnly
+			? parsePositiveTokenCountInput(ambientClaudeAutoCompactWindowOverride.value, {
+					minTokens: MIN_CLAUDE_AUTO_COMPACT_WINDOW,
+				})
+			: null;
+	const canPinAmbientClaudeAutoCompactWindow =
+		!isClaudeAutoCompactWindowExplicitlyConfigured && parsedAmbientClaudeAutoCompactTokens !== null;
+	const canClearAmbientClaudeEnvToNull =
+		!isClaudeAutoCompactWindowExplicitlyConfigured &&
+		ambientClaudeAutoCompactWindowOverride?.source === "env" &&
+		parsedAmbientClaudeAutoCompactTokens === null;
+	const formatAmbientClaudeDraft = (raw: string): string => {
+		const trimmed = raw.trim();
+		if (!trimmed || trimmed.toLowerCase() === "auto") return "";
+		const parsed = parsePositiveTokenCountInput(trimmed, { minTokens: MIN_CLAUDE_AUTO_COMPACT_WINDOW });
+		return parsed !== null ? formatTokenCountCompact(parsed) : trimmed;
+	};
+	const initialClaudeAutoCompactWindowDraft = isClaudeWindowDeferringToHost
+		? ""
+		: !isClaudeAutoCompactWindowExplicitlyConfigured &&
+				ambientClaudeAutoCompactWindowOverride &&
+				!isAmbientClaudePerModelOnly
+			? formatAmbientClaudeDraft(ambientClaudeAutoCompactWindowOverride.value)
+			: formatTokenCountCompact(config?.claudeAutoCompactWindow ?? DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW);
+	const isClaudeAutoCompactWindowDirty =
+		canonicalizeClaudeAutoCompactDraft(claudeAutoCompactWindowDraft) !==
+		canonicalizeClaudeAutoCompactDraft(initialClaudeAutoCompactWindowDraft);
+	const shouldPersistClaudeAutoCompactWindow =
+		isClaudeAutoCompactWindowDirty ||
+		(canPinAmbientClaudeAutoCompactWindow && pinClaudeAutoCompactWindowToConfig) ||
+		(canClearAmbientClaudeEnvToNull && clearClaudeAmbientEnvToNull);
 	const initialIdleCompactionConfig: RuntimeIdleContextCompactionConfig =
 		config?.idleContextCompaction ?? createDefaultRuntimeIdleContextCompactionConfig();
 	const initialIdleCompactionAntigravityEnabled =
@@ -662,7 +814,12 @@ function RuntimeSettingsDialogForm({
 		if (agentWorkspaceTrustPolicy !== initialAgentWorkspaceTrustPolicy) {
 			return true;
 		}
-		if (shouldPersistAntigravityAutoCompactOverride) {
+		if (
+			shouldPersistAntigravityAutoCompactOverride ||
+			shouldPersistCodexModelContextWindow ||
+			shouldPersistCodexAutoCompactTokenLimit ||
+			shouldPersistClaudeAutoCompactWindow
+		) {
 			return true;
 		}
 		if (isIdleCompactionDirty) {
@@ -721,6 +878,9 @@ function RuntimeSettingsDialogForm({
 		agentWorkspaceTrustPolicy,
 		initialAgentWorkspaceTrustPolicy,
 		shouldPersistAntigravityAutoCompactOverride,
+		shouldPersistCodexModelContextWindow,
+		shouldPersistCodexAutoCompactTokenLimit,
+		shouldPersistClaudeAutoCompactWindow,
 		isIdleCompactionDirty,
 		agentSessionPtyHostEnablementPreferenceEnabled,
 		initialAgentSessionPtyHostEnablementPreferenceEnabled,
@@ -771,6 +931,13 @@ function RuntimeSettingsDialogForm({
 					: (config?.antigravityAutoCompactOverride ?? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE)),
 		);
 		setPinAntigravityAutoCompactOverrideToConfig(false);
+		setCodexModelContextWindowDraft(initialCodexModelContextWindowDraft);
+		setPinCodexModelContextWindowToConfig(false);
+		setCodexAutoCompactTokenLimitDraft(initialCodexAutoCompactTokenLimitDraft);
+		setPinCodexAutoCompactTokenLimitToConfig(false);
+		setClaudeAutoCompactWindowDraft(initialClaudeAutoCompactWindowDraft);
+		setPinClaudeAutoCompactWindowToConfig(false);
+		setClearClaudeAmbientEnvToNull(false);
 		const loadedIdleCompaction = config?.idleContextCompaction ?? createDefaultRuntimeIdleContextCompactionConfig();
 		setIdleCompactionMode(loadedIdleCompaction.mode);
 		setIdleCompactionMinTokensDraft(String(loadedIdleCompaction.defaultMinContextTokens));
@@ -820,6 +987,9 @@ function RuntimeSettingsDialogForm({
 		config?.agentWorkspaceTrustPolicy,
 		config?.antigravityAutoCompactOverride,
 		config?.antigravityAutoCompactOverrideAmbientEnvValue,
+		initialCodexModelContextWindowDraft,
+		initialCodexAutoCompactTokenLimitDraft,
+		initialClaudeAutoCompactWindowDraft,
 		config?.idleContextCompaction,
 		config?.autoContinueOnConnectionDropEnabled,
 		config?.codexModelCapacityErrorAutoContinuationEnabled,
@@ -997,6 +1167,96 @@ function RuntimeSettingsDialogForm({
 				parsedAntigravityAutoCompactOverride = parsedOverride.data;
 			}
 		}
+		let parsedCodexModelContextWindow: number | null = null;
+		if (shouldPersistCodexModelContextWindow) {
+			const trimmedWindow = codexModelContextWindowDraft.trim();
+			if (trimmedWindow.length > 0) {
+				const parsedTokens = parsePositiveTokenCountInput(trimmedWindow);
+				const parsedSchema =
+					parsedTokens !== null ? runtimeCodexModelContextWindowSchema.safeParse(parsedTokens) : null;
+				if (!parsedSchema?.success) {
+					setSaveError(
+						"Codex context window: enter a positive token count (e.g. 872000 or 872K), or leave blank to defer to ~/.codex/config.toml / Codex default.",
+					);
+					return;
+				}
+				parsedCodexModelContextWindow = parsedSchema.data;
+			}
+		}
+		let parsedCodexAutoCompactTokenLimit: number | null = null;
+		if (shouldPersistCodexAutoCompactTokenLimit) {
+			const trimmedLimit = codexAutoCompactTokenLimitDraft.trim();
+			if (trimmedLimit.length > 0) {
+				const parsedTokens = parsePositiveTokenCountInput(trimmedLimit);
+				const parsedSchema =
+					parsedTokens !== null ? runtimeCodexAutoCompactTokenLimitSchema.safeParse(parsedTokens) : null;
+				if (!parsedSchema?.success) {
+					setSaveError(
+						"Codex auto-compact threshold: enter a positive token count (e.g. 600000 or 600K), or leave blank to defer to ~/.codex/config.toml / Codex default.",
+					);
+					return;
+				}
+				parsedCodexAutoCompactTokenLimit = parsedSchema.data;
+			}
+		}
+		const effectiveCodexWindowForPairCheck = shouldPersistCodexModelContextWindow
+			? (parsedCodexModelContextWindow ?? ambientCodexModelContextWindowConfigValue)
+			: effectiveInitialCodexModelContextWindow;
+		const effectiveCodexLimitForPairCheck = shouldPersistCodexAutoCompactTokenLimit
+			? (parsedCodexAutoCompactTokenLimit ?? ambientCodexAutoCompactTokenLimitConfigValue)
+			: isCodexLimitDeferringToHost
+				? ambientCodexAutoCompactTokenLimitConfigValue
+				: isCodexAutoCompactTokenLimitExplicitlyConfigured
+					? (config.codexAutoCompactTokenLimit ?? null)
+					: ambientCodexAutoCompactTokenLimitConfigValue;
+		if (
+			shouldPersistCodexModelContextWindow &&
+			shouldPersistCodexAutoCompactTokenLimit &&
+			typeof parsedCodexModelContextWindow === "number" &&
+			typeof parsedCodexAutoCompactTokenLimit === "number" &&
+			parsedCodexAutoCompactTokenLimit > parsedCodexModelContextWindow
+		) {
+			setSaveError("Codex auto-compact threshold cannot exceed Codex context window.");
+			return;
+		}
+		if (
+			!shouldPersistCodexModelContextWindow &&
+			shouldPersistCodexAutoCompactTokenLimit &&
+			typeof effectiveCodexWindowForPairCheck === "number" &&
+			typeof parsedCodexAutoCompactTokenLimit === "number" &&
+			parsedCodexAutoCompactTokenLimit > effectiveCodexWindowForPairCheck
+		) {
+			setSaveError("Codex auto-compact threshold cannot exceed Codex context window.");
+			return;
+		}
+		if (
+			shouldPersistCodexModelContextWindow &&
+			!shouldPersistCodexAutoCompactTokenLimit &&
+			typeof parsedCodexModelContextWindow === "number" &&
+			typeof effectiveCodexLimitForPairCheck === "number" &&
+			effectiveCodexLimitForPairCheck > parsedCodexModelContextWindow
+		) {
+			setSaveError("Codex auto-compact threshold cannot exceed Codex context window.");
+			return;
+		}
+		let parsedClaudeAutoCompactWindow: number | null = null;
+		if (shouldPersistClaudeAutoCompactWindow) {
+			const trimmedClaudeWindow = claudeAutoCompactWindowDraft.trim();
+			if (trimmedClaudeWindow.length > 0) {
+				const parsedTokens = parsePositiveTokenCountInput(trimmedClaudeWindow, {
+					minTokens: MIN_CLAUDE_AUTO_COMPACT_WINDOW,
+				});
+				const parsedSchema =
+					parsedTokens !== null ? runtimeClaudeAutoCompactWindowSchema.safeParse(parsedTokens) : null;
+				if (!parsedSchema?.success) {
+					setSaveError(
+						"Claude auto-compact window: enter at least 100K tokens (e.g. 600000 or 600K), or leave blank for ~/.claude/settings.json / model auto.",
+					);
+					return;
+				}
+				parsedClaudeAutoCompactWindow = parsedSchema.data;
+			}
+		}
 		const selectedAgent = displayedAgents.find((agent) => agent.id === selectedAgentId);
 		if (!selectedAgent || selectedAgent.installed !== true) {
 			setSaveError("Selected agent is not installed. Install it first or choose an installed agent.");
@@ -1074,6 +1334,21 @@ function RuntimeSettingsDialogForm({
 			...(shouldPersistAntigravityAutoCompactOverride
 				? {
 						antigravityAutoCompactOverride: parsedAntigravityAutoCompactOverride,
+					}
+				: {}),
+			...(shouldPersistCodexModelContextWindow
+				? {
+						codexModelContextWindow: parsedCodexModelContextWindow,
+					}
+				: {}),
+			...(shouldPersistCodexAutoCompactTokenLimit
+				? {
+						codexAutoCompactTokenLimit: parsedCodexAutoCompactTokenLimit,
+					}
+				: {}),
+			...(shouldPersistClaudeAutoCompactWindow
+				? {
+						claudeAutoCompactWindow: parsedClaudeAutoCompactWindow,
 					}
 				: {}),
 			...(parsedIdleContextCompaction !== undefined
@@ -1326,77 +1601,355 @@ function RuntimeSettingsDialogForm({
 								project directories (including subdirectories). Applies to newly started or restarted sessions.
 							</p>
 						</div>
-						<div className="mt-4 pt-3 border-t border-border/60">
-							<div className="flex flex-wrap items-center gap-2">
-								<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
-									Antigravity auto-compact threshold
-									<input
-										id="antigravity-auto-compact-override-input"
-										type="text"
-										aria-label="Antigravity auto-compact threshold"
-										aria-describedby="antigravity-auto-compact-override-description"
-										placeholder={`e.g. ${DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE} (blank = agy default)`}
-										value={antigravityAutoCompactOverrideDraft}
-										disabled={controlsDisabled}
-										onChange={(event) => setAntigravityAutoCompactOverrideDraft(event.target.value)}
-										className="w-40 rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
-									/>
-								</label>
-								{ambientAntigravityAutoCompactOverrideEnvValue &&
-								!shouldPersistAntigravityAutoCompactOverride ? (
-									<Button
-										size="sm"
-										variant="ghost"
-										disabled={controlsDisabled}
-										onClick={() => setPinAntigravityAutoCompactOverrideToConfig(true)}
-									>
-										Pin in config
-									</Button>
-								) : null}
-								{canonicalizeAntigravityAutoCompactDraft(antigravityAutoCompactOverrideDraft) !==
-								DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE ? (
-									<Button
-										size="sm"
-										variant="ghost"
-										disabled={controlsDisabled}
-										onClick={() => {
-											setAntigravityAutoCompactOverrideDraft(DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE);
-											setPinAntigravityAutoCompactOverrideToConfig(false);
-										}}
-									>
-										Reset ({DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE})
-									</Button>
-								) : null}
-							</div>
-							{ambientAntigravityAutoCompactOverrideEnvValue ? (
-								<p className="text-text-secondary text-[12px] mt-1.5 mb-0">
-									Currently inherited from host environment{" "}
-									<code className="font-mono text-xs">
-										AGY_CLI_AUTO_COMPACT_OVERRIDE={ambientAntigravityAutoCompactOverrideEnvValue}
-									</code>{" "}
-									(not saved in Kanban config yet).{" "}
-									{pinAntigravityAutoCompactOverrideToConfig
-										? "Ready to pin in Kanban config — click Save to persist."
-										: "Click Pin in config, edit, or reset and save to manage this override in Kanban config."}
+						<div className="mt-4 pt-3 border-t border-border/60 space-y-3">
+							<div>
+								<span className="text-[13px] font-medium text-text-primary">
+									Context window &amp; auto-compaction
+								</span>
+								<p className="text-text-secondary text-[12px] mt-1 mb-0">
+									Unified in-turn context window and auto-compaction thresholds for Kanban-managed sessions on
+									this host (default <code className="font-mono text-xs">600K</code> auto-compact across
+									Antigravity, Codex, and Claude Code, with Codex expanded to{" "}
+									<code className="font-mono text-xs">{defaultCodexModelContextWindowLabel}</code>). Never
+									modifies host agent config files; applies to newly started or restarted sessions.
 								</p>
-							) : null}
-							<p
-								id="antigravity-auto-compact-override-description"
-								className="text-text-secondary text-[13px] mt-1.5 mb-0"
-							>
-								Sets <code className="font-mono text-xs">AGY_CLI_AUTO_COMPACT_OVERRIDE</code> for Kanban-managed
-								Antigravity sessions on this host (default{" "}
-								<code className="font-mono text-xs">{DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE}</code>). Accepts
-								a token count (<code className="font-mono text-xs">600000</code>),{" "}
-								<code className="font-mono text-xs">K</code>/<code className="font-mono text-xs">M</code>{" "}
-								shorthand (<code className="font-mono text-xs">600K</code>,{" "}
-								<code className="font-mono text-xs">0.5M</code>), or percentage (
-								<code className="font-mono text-xs">80%</code>). Leave blank to use Antigravity&apos;s built-in
-								model default. Applies to newly started or restarted sessions; peer instances manage their own
-								local config, and third-party status lines such as{" "}
-								<code className="font-mono text-xs">agy-powerline</code> may inflate token counts unless paired
-								with the self-healing wrapper.
-							</p>
+							</div>
+							<div className="rounded-md border border-border/60 bg-surface-1/40 p-2.5">
+								<div className="flex flex-wrap items-center gap-2">
+									<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
+										Antigravity auto-compact threshold
+										<input
+											id="antigravity-auto-compact-override-input"
+											type="text"
+											aria-label="Antigravity auto-compact threshold"
+											aria-describedby="antigravity-auto-compact-override-description"
+											placeholder={`e.g. ${DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE} (blank = agy default)`}
+											value={antigravityAutoCompactOverrideDraft}
+											disabled={controlsDisabled}
+											onChange={(event) => setAntigravityAutoCompactOverrideDraft(event.target.value)}
+											className="w-40 rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+										/>
+									</label>
+									{ambientAntigravityAutoCompactOverrideEnvValue &&
+									!shouldPersistAntigravityAutoCompactOverride ? (
+										<Button
+											size="sm"
+											variant="ghost"
+											disabled={controlsDisabled}
+											onClick={() => setPinAntigravityAutoCompactOverrideToConfig(true)}
+										>
+											Pin in config
+										</Button>
+									) : null}
+									{canonicalizeAntigravityAutoCompactDraft(antigravityAutoCompactOverrideDraft) !==
+									DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE ? (
+										<Button
+											size="sm"
+											variant="ghost"
+											disabled={controlsDisabled}
+											onClick={() => {
+												setAntigravityAutoCompactOverrideDraft(DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE);
+												setPinAntigravityAutoCompactOverrideToConfig(false);
+											}}
+										>
+											Reset ({DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE})
+										</Button>
+									) : null}
+								</div>
+								{ambientAntigravityAutoCompactOverrideEnvValue ? (
+									<p className="text-text-secondary text-[12px] mt-1.5 mb-0">
+										Currently inherited from host environment{" "}
+										<code className="font-mono text-xs">
+											AGY_CLI_AUTO_COMPACT_OVERRIDE={ambientAntigravityAutoCompactOverrideEnvValue}
+										</code>{" "}
+										(not saved in Kanban config yet).{" "}
+										{pinAntigravityAutoCompactOverrideToConfig
+											? "Ready to pin in Kanban config — click Save to persist."
+											: "Click Pin in config, edit, or reset and save to manage this override in Kanban config."}
+									</p>
+								) : null}
+								<p
+									id="antigravity-auto-compact-override-description"
+									className="text-text-secondary text-[12px] mt-1.5 mb-0"
+								>
+									Sets <code className="font-mono text-xs">AGY_CLI_AUTO_COMPACT_OVERRIDE</code> (default{" "}
+									<code className="font-mono text-xs">{DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE}</code>).
+									Accepts a token count (<code className="font-mono text-xs">600000</code>),{" "}
+									<code className="font-mono text-xs">K</code>/<code className="font-mono text-xs">M</code>{" "}
+									shorthand (<code className="font-mono text-xs">600K</code>,{" "}
+									<code className="font-mono text-xs">0.5M</code>), or percentage (
+									<code className="font-mono text-xs">80%</code>). Leave blank for Antigravity&apos;s built-in
+									default.
+								</p>
+							</div>
+							<div className="rounded-md border border-border/60 bg-surface-1/40 p-2.5 space-y-2">
+								<div className="flex flex-wrap items-center gap-3">
+									<div className="flex flex-wrap items-center gap-2">
+										<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
+											Codex context window
+											<input
+												id="codex-model-context-window-input"
+												type="text"
+												aria-label="Codex context window"
+												aria-describedby="codex-context-window-auto-compact-description"
+												placeholder={`e.g. ${defaultCodexModelContextWindowLabel} (blank = config.toml)`}
+												value={codexModelContextWindowDraft}
+												disabled={controlsDisabled}
+												onChange={(event) => setCodexModelContextWindowDraft(event.target.value)}
+												className="w-36 rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+											/>
+										</label>
+										{canPinAmbientCodexModelContextWindow && !shouldPersistCodexModelContextWindow ? (
+											<Button
+												size="sm"
+												variant="ghost"
+												aria-label="Pin Codex context window in config"
+												disabled={controlsDisabled}
+												onClick={() => setPinCodexModelContextWindowToConfig(true)}
+											>
+												Pin window
+											</Button>
+										) : null}
+										{canonicalizeTokenCountDraft(codexModelContextWindowDraft) !==
+										defaultCodexModelContextWindowLabel ? (
+											<Button
+												size="sm"
+												variant="ghost"
+												aria-label={`Reset Codex context window (${defaultCodexModelContextWindowLabel})`}
+												disabled={controlsDisabled}
+												onClick={() => {
+													setCodexModelContextWindowDraft(defaultCodexModelContextWindowLabel);
+													setPinCodexModelContextWindowToConfig(false);
+												}}
+											>
+												Reset ({defaultCodexModelContextWindowLabel})
+											</Button>
+										) : null}
+									</div>
+									<div className="flex flex-wrap items-center gap-2">
+										<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
+											Codex auto-compact threshold
+											<input
+												id="codex-auto-compact-token-limit-input"
+												type="text"
+												aria-label="Codex auto-compact threshold"
+												aria-describedby="codex-context-window-auto-compact-description"
+												placeholder={`e.g. ${defaultCodexAutoCompactTokenLimitLabel} (blank = config.toml)`}
+												value={codexAutoCompactTokenLimitDraft}
+												disabled={controlsDisabled}
+												onChange={(event) => setCodexAutoCompactTokenLimitDraft(event.target.value)}
+												className="w-36 rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+											/>
+										</label>
+										{canPinAmbientCodexAutoCompactTokenLimit && !shouldPersistCodexAutoCompactTokenLimit ? (
+											<Button
+												size="sm"
+												variant="ghost"
+												aria-label="Pin Codex auto-compact threshold in config"
+												disabled={controlsDisabled}
+												onClick={() => setPinCodexAutoCompactTokenLimitToConfig(true)}
+											>
+												Pin threshold
+											</Button>
+										) : null}
+										{canonicalizeTokenCountDraft(codexAutoCompactTokenLimitDraft) !==
+										defaultCodexAutoCompactTokenLimitLabel ? (
+											<Button
+												size="sm"
+												variant="ghost"
+												aria-label={`Reset Codex auto-compact threshold (${defaultCodexAutoCompactTokenLimitLabel})`}
+												disabled={controlsDisabled}
+												onClick={() => {
+													setCodexAutoCompactTokenLimitDraft(defaultCodexAutoCompactTokenLimitLabel);
+													setPinCodexAutoCompactTokenLimitToConfig(false);
+												}}
+											>
+												Reset ({defaultCodexAutoCompactTokenLimitLabel})
+											</Button>
+										) : null}
+									</div>
+								</div>
+								{(() => {
+									const deferredEntries: string[] = [];
+									const inheritedEntries: string[] = [];
+									if (ambientCodexModelContextWindowConfigValue !== null) {
+										const item = `model_context_window=${ambientCodexModelContextWindowConfigValue}`;
+										if (isCodexWindowDeferringToHost) deferredEntries.push(item);
+										else inheritedEntries.push(item);
+									}
+									if (ambientCodexAutoCompactTokenLimitConfigValue !== null) {
+										const item = `model_auto_compact_token_limit=${ambientCodexAutoCompactTokenLimitConfigValue}`;
+										if (isCodexLimitDeferringToHost) deferredEntries.push(item);
+										else inheritedEntries.push(item);
+									}
+									if (deferredEntries.length === 0 && inheritedEntries.length === 0) {
+										return null;
+									}
+									return (
+										<div className="space-y-1">
+											{deferredEntries.length > 0 ? (
+												<p className="text-text-secondary text-[12px] m-0">
+													Deferring to host <code className="font-mono text-xs">~/.codex/config.toml</code>
+													:{" "}
+													{deferredEntries.map((entry, idx) => (
+														<span key={entry}>
+															{idx > 0 ? ", " : null}
+															<code className="font-mono text-xs">{entry}</code>
+														</span>
+													))}
+													.
+												</p>
+											) : null}
+											{inheritedEntries.length > 0 ? (
+												<p className="text-text-secondary text-[12px] m-0">
+													Inherited from host{" "}
+													<code className="font-mono text-xs">~/.codex/config.toml</code>:{" "}
+													{inheritedEntries.map((entry, idx) => (
+														<span key={entry}>
+															{idx > 0 ? ", " : null}
+															<code className="font-mono text-xs">{entry}</code>
+														</span>
+													))}{" "}
+													(not saved in Kanban config yet).
+													{pinCodexModelContextWindowToConfig || pinCodexAutoCompactTokenLimitToConfig
+														? " Ready to pin in Kanban config — click Save to persist."
+														: null}
+												</p>
+											) : null}
+										</div>
+									);
+								})()}
+								{isCodexDefaultAutoCompactSuppressedByDraftWindow ? (
+									<p className="text-text-secondary text-[12px] m-0">
+										Default{" "}
+										<code className="font-mono text-xs">{defaultCodexAutoCompactTokenLimitLabel}</code>{" "}
+										threshold is omitted while effective Codex context window is below{" "}
+										<code className="font-mono text-xs">{defaultCodexAutoCompactTokenLimitLabel}</code> or
+										using Codex model default; Codex uses its built-in threshold.
+									</p>
+								) : willReenableCodexDefaultAutoCompactOnSave ? (
+									<p className="text-text-secondary text-[12px] m-0">
+										Threshold is unpinned — saving a window ≥{" "}
+										<code className="font-mono text-xs">{defaultCodexAutoCompactTokenLimitLabel}</code> will
+										apply Kanban&apos;s default{" "}
+										<code className="font-mono text-xs">{defaultCodexAutoCompactTokenLimitLabel}</code>{" "}
+										auto-compact threshold unless you enter a custom value.
+									</p>
+								) : null}
+								<p
+									id="codex-context-window-auto-compact-description"
+									className="text-text-secondary text-[12px] m-0"
+								>
+									Passes <code className="font-mono text-xs">-c model_context_window</code> and{" "}
+									<code className="font-mono text-xs">-c model_auto_compact_token_limit</code> (defaults{" "}
+									<code className="font-mono text-xs">{defaultCodexModelContextWindowLabel}</code> /{" "}
+									<code className="font-mono text-xs">{defaultCodexAutoCompactTokenLimitLabel}</code>). Leave
+									blank to defer to <code className="font-mono text-xs">~/.codex/config.toml</code> or Codex
+									model default.
+								</p>
+							</div>
+							<div className="rounded-md border border-border/60 bg-surface-1/40 p-2.5">
+								<div className="flex flex-wrap items-center gap-2">
+									<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
+										Claude auto-compact window
+										<input
+											id="claude-auto-compact-window-input"
+											type="text"
+											aria-label="Claude auto-compact window"
+											aria-describedby="claude-auto-compact-window-description"
+											placeholder={`e.g. ${defaultClaudeAutoCompactWindowLabel} (blank = settings/auto)`}
+											value={claudeAutoCompactWindowDraft}
+											disabled={controlsDisabled}
+											onChange={(event) => setClaudeAutoCompactWindowDraft(event.target.value)}
+											className="w-40 rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+										/>
+									</label>
+									{canPinAmbientClaudeAutoCompactWindow && !shouldPersistClaudeAutoCompactWindow ? (
+										<Button
+											size="sm"
+											variant="ghost"
+											aria-label="Pin Claude auto-compact window in config"
+											disabled={controlsDisabled}
+											onClick={() => setPinClaudeAutoCompactWindowToConfig(true)}
+										>
+											Pin Claude in config
+										</Button>
+									) : null}
+									{canClearAmbientClaudeEnvToNull && !shouldPersistClaudeAutoCompactWindow ? (
+										<Button
+											size="sm"
+											variant="ghost"
+											aria-label="Clear Claude ambient env override"
+											disabled={controlsDisabled}
+											onClick={() => setClearClaudeAmbientEnvToNull(true)}
+										>
+											Clear env (defer to settings)
+										</Button>
+									) : null}
+									{canonicalizeClaudeAutoCompactDraft(claudeAutoCompactWindowDraft) !==
+									defaultClaudeAutoCompactWindowLabel ? (
+										<Button
+											size="sm"
+											variant="ghost"
+											aria-label={`Reset Claude auto-compact window (${defaultClaudeAutoCompactWindowLabel})`}
+											disabled={controlsDisabled}
+											onClick={() => {
+												setClaudeAutoCompactWindowDraft(defaultClaudeAutoCompactWindowLabel);
+												setPinClaudeAutoCompactWindowToConfig(false);
+											}}
+										>
+											Reset ({defaultClaudeAutoCompactWindowLabel})
+										</Button>
+									) : null}
+								</div>
+								{ambientClaudeAutoCompactWindowOverride ? (
+									<p className="text-text-secondary text-[12px] mt-1.5 mb-0">
+										{isClaudeWindowDeferringToHost ? "Deferring to " : "Currently inherited from "}
+										{ambientClaudeAutoCompactWindowOverride.source === "env" ? (
+											<code className="font-mono text-xs">
+												CLAUDE_CODE_AUTO_COMPACT_WINDOW={ambientClaudeAutoCompactWindowOverride.value}
+											</code>
+										) : ambientClaudeAutoCompactWindowOverride.source === "settings_json_model" ? (
+											<>
+												host <code className="font-mono text-xs">~/.claude/settings.json</code> (
+												<code className="font-mono text-xs">
+													modelSettings[&quot;{ambientClaudeAutoCompactWindowOverride.modelKey}&quot;]
+													.autoCompactWindow={ambientClaudeAutoCompactWindowOverride.value}
+												</code>
+												)
+											</>
+										) : (
+											<>
+												host <code className="font-mono text-xs">~/.claude/settings.json</code> (
+												<code className="font-mono text-xs">
+													autoCompactWindow={ambientClaudeAutoCompactWindowOverride.value}
+												</code>
+												)
+											</>
+										)}
+										{isClaudeWindowDeferringToHost
+											? "."
+											: canPinAmbientClaudeAutoCompactWindow
+												? pinClaudeAutoCompactWindowToConfig
+													? " (not saved in Kanban config yet). Ready to pin in Kanban config — click Save to persist."
+													: " (not saved in Kanban config yet). Click Pin Claude in config, edit, or reset and save to manage this override in Kanban config."
+												: clearClaudeAmbientEnvToNull
+													? " (not saved in Kanban config yet). Ready to clear host env and defer to settings — click Save to persist."
+													: " (not saved in Kanban config yet). Enter a token count, clear env, or reset and save to manage this override in Kanban config."}
+									</p>
+								) : null}
+								<p
+									id="claude-auto-compact-window-description"
+									className="text-text-secondary text-[12px] mt-1.5 mb-0"
+								>
+									Sets <code className="font-mono text-xs">CLAUDE_CODE_AUTO_COMPACT_WINDOW</code> (default{" "}
+									<code className="font-mono text-xs">{defaultClaudeAutoCompactWindowLabel}</code>, minimum{" "}
+									<code className="font-mono text-xs">100K</code>; automatically clamped to smaller model
+									limits). Leave blank to defer to{" "}
+									<code className="font-mono text-xs">~/.claude/settings.json</code> or model{" "}
+									<code className="font-mono text-xs">auto</code>.
+								</p>
+							</div>
 						</div>
 						<div className="mt-4 pt-3 border-t border-border/60">
 							<div className="flex flex-wrap items-center justify-between gap-2 mb-2">

@@ -3,6 +3,9 @@ import type { RuntimeConfigState } from "../config/runtime-config";
 import { getRuntimeLaunchSupportedAgentCatalog, RUNTIME_AGENT_CATALOG } from "../core/agent-catalog";
 import {
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW,
+	DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT,
+	DEFAULT_CODEX_MODEL_CONTEXT_WINDOW,
 	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	type RuntimeAgentDefinition,
 	type RuntimeAgentId,
@@ -10,6 +13,8 @@ import {
 	type RuntimeHostRemoteEditorAccessIdentity,
 } from "../core/api-contract";
 import { readAmbientAntigravityAutoCompactOverrideEnvValue } from "./antigravity-auto-compact-override-env";
+import { readAmbientClaudeAutoCompactWindowOverrideSync } from "./claude-auto-compact-window-env";
+import { readAmbientCodexContextWindowAutoCompactConfigSync } from "./codex-context-window-auto-compact-config";
 import { isBinaryAvailableOnPath } from "./command-discovery";
 
 export interface ResolvedAgentCommand {
@@ -107,6 +112,40 @@ export function buildRuntimeConfigResponse(runtimeConfig: RuntimeConfigState): R
 	const agents = getCuratedDefinitions(runtimeConfig, detectedCommands);
 	const resolved = resolveAgentCommand(runtimeConfig);
 	const effectiveCommand = resolved ? joinCommand(resolved.binary, resolved.args) : null;
+	const codexModelContextWindowExplicitlyConfigured = Boolean(
+		runtimeConfig.codexModelContextWindowExplicitlyConfigured,
+	);
+	const codexModelContextWindow =
+		runtimeConfig.codexModelContextWindow === undefined
+			? DEFAULT_CODEX_MODEL_CONTEXT_WINDOW
+			: runtimeConfig.codexModelContextWindow;
+	const codexAutoCompactTokenLimitExplicitlyConfigured = Boolean(
+		runtimeConfig.codexAutoCompactTokenLimitExplicitlyConfigured,
+	);
+	const codexAutoCompactTokenLimit =
+		runtimeConfig.codexAutoCompactTokenLimit === undefined
+			? DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT
+			: runtimeConfig.codexAutoCompactTokenLimit;
+	const claudeAutoCompactWindowExplicitlyConfigured = Boolean(
+		runtimeConfig.claudeAutoCompactWindowExplicitlyConfigured,
+	);
+	const claudeAutoCompactWindow =
+		runtimeConfig.claudeAutoCompactWindow === undefined
+			? DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+			: runtimeConfig.claudeAutoCompactWindow;
+	const shouldReadAmbientCodexConfig =
+		!codexModelContextWindowExplicitlyConfigured ||
+		codexModelContextWindow === null ||
+		!codexAutoCompactTokenLimitExplicitlyConfigured ||
+		codexAutoCompactTokenLimit === null;
+	const ambientCodexContextWindowAutoCompactConfig = shouldReadAmbientCodexConfig
+		? readAmbientCodexContextWindowAutoCompactConfigSync()
+		: null;
+	const claudeAutoCompactWindowAmbientOverride = !claudeAutoCompactWindowExplicitlyConfigured
+		? readAmbientClaudeAutoCompactWindowOverrideSync()
+		: claudeAutoCompactWindow === null
+			? readAmbientClaudeAutoCompactWindowOverrideSync({ includeProcessEnv: false })
+			: null;
 
 	return {
 		selectedAgentId: runtimeConfig.selectedAgentId,
@@ -124,6 +163,21 @@ export function buildRuntimeConfigResponse(runtimeConfig: RuntimeConfigState): R
 		antigravityAutoCompactOverrideAmbientEnvValue: runtimeConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 			? null
 			: readAmbientAntigravityAutoCompactOverrideEnvValue(),
+		codexModelContextWindow,
+		codexModelContextWindowExplicitlyConfigured,
+		codexModelContextWindowAmbientConfigValue:
+			!codexModelContextWindowExplicitlyConfigured || codexModelContextWindow === null
+				? (ambientCodexContextWindowAutoCompactConfig?.modelContextWindow ?? null)
+				: null,
+		codexAutoCompactTokenLimit,
+		codexAutoCompactTokenLimitExplicitlyConfigured,
+		codexAutoCompactTokenLimitAmbientConfigValue:
+			!codexAutoCompactTokenLimitExplicitlyConfigured || codexAutoCompactTokenLimit === null
+				? (ambientCodexContextWindowAutoCompactConfig?.autoCompactTokenLimit ?? null)
+				: null,
+		claudeAutoCompactWindow,
+		claudeAutoCompactWindowExplicitlyConfigured,
+		claudeAutoCompactWindowAmbientOverride,
 		idleContextCompaction: runtimeConfig.idleContextCompaction,
 		newTaskStartInPlanModeByDefault: runtimeConfig.newTaskStartInPlanModeByDefault,
 		ompAgentSessionTransportForNewTasks: runtimeConfig.ompAgentSessionTransportForNewTasks,

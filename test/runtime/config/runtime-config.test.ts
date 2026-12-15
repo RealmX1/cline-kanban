@@ -10,6 +10,8 @@ import {
 	pickBestInstalledAgentIdFromDetected,
 	readAgentWorkspaceTrustPolicy,
 	readAntigravityAutoCompactOverrideSetting,
+	readClaudeAutoCompactWindowSetting,
+	readCodexContextWindowAutoCompactSetting,
 	readIdleContextCompactionConfig,
 	saveRuntimeConfig,
 	updateGlobalRuntimeConfig,
@@ -17,6 +19,11 @@ import {
 } from "../../../src/config/runtime-config";
 import {
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW,
+	DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT,
+	DEFAULT_CODEX_MODEL_CONTEXT_WINDOW,
+	formatTokenCountCompact,
+	parsePositiveTokenCountInput,
 	runtimeConfigSaveRequestSchema,
 } from "../../../src/core/api-contract";
 import { createTempDir } from "../../utilities/temp-dir";
@@ -1281,6 +1288,120 @@ describe.sequential("跨 Harness 统一 Workspace Trust 策略的全局配置", 
 					harnessOverrides: { antigravity: { enabled: true }, codex: { enabled: false } },
 				});
 				expect(await readIdleContextCompactionConfig()).toEqual(updated.idleContextCompaction);
+			});
+		} finally {
+			isolatedHome.cleanup();
+		}
+	});
+
+	it("Codex 与 Claude 上下文窗口和自动压缩配置遵守三态非钉死语义、跨字段校验与默认值", async () => {
+		expect(parsePositiveTokenCountInput("872K")).toBe(872_000);
+		expect(parsePositiveTokenCountInput("0.6m")).toBe(600_000);
+		expect(parsePositiveTokenCountInput("600000")).toBe(600_000);
+		expect(parsePositiveTokenCountInput("50K", { minTokens: 100_000 })).toBeNull();
+		expect(formatTokenCountCompact(872_000)).toBe("872K");
+		expect(formatTokenCountCompact(1_000_000)).toBe("1M");
+		expect(formatTokenCountCompact(258_400)).toBe("258400");
+
+		// 契约校验：Codex 压缩阈值不得大于上下文窗口；Claude 下限 100K
+		expect(
+			runtimeConfigSaveRequestSchema.safeParse({
+				codexModelContextWindow: 500_000,
+				codexAutoCompactTokenLimit: 600_000,
+			}).success,
+		).toBe(false);
+		expect(
+			runtimeConfigSaveRequestSchema.safeParse({
+				codexModelContextWindow: 872_000,
+				codexAutoCompactTokenLimit: 600_000,
+				claudeAutoCompactWindow: 600_000,
+			}).success,
+		).toBe(true);
+		expect(
+			runtimeConfigSaveRequestSchema.safeParse({
+				claudeAutoCompactWindow: 99_999,
+			}).success,
+		).toBe(false);
+
+		const isolatedHome = createTempDir("kanban-unified-compact-config-home-");
+		try {
+			await withTemporaryEnv({ home: isolatedHome.path }, async () => {
+				const projectPath = join(isolatedHome.path, "project-gamma");
+				const loaded = await loadRuntimeConfig(projectPath);
+				expect(loaded.codexModelContextWindow).toBe(DEFAULT_CODEX_MODEL_CONTEXT_WINDOW);
+				expect(loaded.codexModelContextWindowExplicitlyConfigured).toBe(false);
+				expect(loaded.codexAutoCompactTokenLimit).toBe(DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT);
+				expect(loaded.codexAutoCompactTokenLimitExplicitlyConfigured).toBe(false);
+				expect(loaded.claudeAutoCompactWindow).toBe(DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW);
+				expect(loaded.claudeAutoCompactWindowExplicitlyConfigured).toBe(false);
+
+				// 原样回传未显式落盘的快照不得把默认键固化到 config.json
+				await saveRuntimeConfig(projectPath, loaded);
+				const diskAfterUnchangedSave = JSON.parse(readFileSync(loaded.globalConfigPath, "utf8")) as Record<
+					string,
+					unknown
+				>;
+				expect(Object.hasOwn(diskAfterUnchangedSave, "codexModelContextWindow")).toBe(false);
+				expect(Object.hasOwn(diskAfterUnchangedSave, "codexAutoCompactTokenLimit")).toBe(false);
+				expect(Object.hasOwn(diskAfterUnchangedSave, "claudeAutoCompactWindow")).toBe(false);
+
+				// 窗口未显式落盘（走默认 872K）时，单边保存超过 872K 的压缩阈值应被服务端拒绝
+				await expect(
+					updateRuntimeConfig(projectPath, {
+						codexAutoCompactTokenLimit: 950_000,
+					}),
+				).rejects.toThrow("Codex auto-compact token limit cannot exceed Codex context window.");
+
+				// 仅缩小 Codex 窗口（不钉死压缩阈值）应允许保存，且仅写入被显式修改的键
+				const narrowed = await updateRuntimeConfig(projectPath, {
+					codexModelContextWindow: 500_000,
+				});
+				expect(narrowed.codexModelContextWindow).toBe(500_000);
+				expect(narrowed.codexModelContextWindowExplicitlyConfigured).toBe(true);
+				expect(narrowed.codexAutoCompactTokenLimitExplicitlyConfigured).toBe(false);
+
+				// 已钉死窗口为 500K 后，再显式保存 600K 压缩阈值应被拒绝
+				await expect(
+					updateRuntimeConfig(projectPath, {
+						codexAutoCompactTokenLimit: 600_000,
+					}),
+				).rejects.toThrow("Codex auto-compact token limit cannot exceed Codex context window.");
+
+				// 同时更新为合法值及 Claude 700K
+				const expanded = await updateGlobalRuntimeConfig(narrowed, {
+					codexModelContextWindow: 872_000,
+					codexAutoCompactTokenLimit: 650_000,
+					claudeAutoCompactWindow: 700_000,
+				});
+				expect(expanded.codexModelContextWindow).toBe(872_000);
+				expect(expanded.codexAutoCompactTokenLimit).toBe(650_000);
+				expect(expanded.claudeAutoCompactWindow).toBe(700_000);
+				expect(await readCodexContextWindowAutoCompactSetting()).toEqual({
+					modelContextWindow: { value: 872_000, explicitlyConfigured: true },
+					autoCompactTokenLimit: { value: 650_000, explicitlyConfigured: true },
+				});
+				expect(await readClaudeAutoCompactWindowSetting()).toEqual({
+					value: 700_000,
+					explicitlyConfigured: true,
+				});
+
+				// 显式置 null 应落盘并保留 explicitlyConfigured=true
+				const cleared = await updateRuntimeConfig(projectPath, {
+					codexModelContextWindow: null,
+					codexAutoCompactTokenLimit: null,
+					claudeAutoCompactWindow: null,
+				});
+				expect(cleared.codexModelContextWindow).toBeNull();
+				expect(cleared.codexAutoCompactTokenLimit).toBeNull();
+				expect(cleared.claudeAutoCompactWindow).toBeNull();
+				expect(await readCodexContextWindowAutoCompactSetting()).toEqual({
+					modelContextWindow: { value: null, explicitlyConfigured: true },
+					autoCompactTokenLimit: { value: null, explicitlyConfigured: true },
+				});
+				expect(await readClaudeAutoCompactWindowSetting()).toEqual({
+					value: null,
+					explicitlyConfigured: true,
+				});
 			});
 		} finally {
 			isolatedHome.cleanup();

@@ -1,9 +1,10 @@
 import { join } from "node:path";
-import { ClaudeCodeForkedSessionWorkBranchExecutor } from "agent-conversation-exploration-thread-graph/harness-claude-code";
 import { z } from "zod";
+import { readClaudeAutoCompactWindowSetting } from "../config/runtime-config";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { recordModelProviderUsage } from "../model-provider-access/model-provider-usage-record";
 import { createSessionOwnedBackgroundAgentExecutor } from "../state/session-owned-background-agent-executions";
+import { KanbanClaudeCodeForkedSessionWorkBranchExecutor } from "../terminal/claude-forked-work-branch-executor";
 import type { PersistedIndependentTaskCreationDraft } from "./persisted-creation-draft";
 
 export const generatedIndependentTaskDefinitionSchema = z.object({
@@ -40,12 +41,16 @@ export async function generateIndependentTaskDraftWithSourceAgentFork(input: {
 	if (unavailable || !seed || !replay || !seed.sourceSessionWorkingDirectoryPath)
 		throw new Error(unavailable ?? "来源分身参数缺失。");
 	const startedAt = Date.now();
+	const claudeAutoCompactWindowPolicy = await readClaudeAutoCompactWindowSetting();
 	const executor = createSessionOwnedBackgroundAgentExecutor({
 		workspaceId: input.workspaceId,
 		taskId: input.record.draft.sourceTaskConversationSessionId,
 		runtimeSessionIncarnationId: input.record.sourceSummary?.runtimeSessionIncarnationId ?? null,
 		purpose: "source_agent_draft_generation",
-		executor: new ClaudeCodeForkedSessionWorkBranchExecutor(),
+		executor: new KanbanClaudeCodeForkedSessionWorkBranchExecutor({
+			claudeAutoCompactWindowPolicy,
+			modelId: replay.modelArgumentLiteral,
+		}),
 	});
 	const result = await executor.start({
 		parentSession: {

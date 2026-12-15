@@ -65,12 +65,25 @@ import {
 import { forkAntigravityNativeConversationSession } from "./antigravity-native-session-fork";
 import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
 import { resolveAntigravityTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
+import {
+	CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV_KEY,
+	type ClaudeAutoCompactWindowPolicy,
+	readAmbientClaudeAutoCompactWindowOverrideSync,
+	resolveClaudeAutoCompactWindowEnv,
+} from "./claude-auto-compact-window-env";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
 	hasExplicitCodexConversationSelectionForRestart,
 	mergeCodexAdditionalStartupArgumentsForRestart,
 	readExplicitCodexConversationSelection,
 } from "./codex-additional-startup-arguments-for-restart";
+import {
+	CODEX_AUTO_COMPACT_TOKEN_LIMIT_CONFIG_KEY,
+	CODEX_MODEL_CONTEXT_WINDOW_CONFIG_KEY,
+	type CodexContextWindowAutoCompactPolicy,
+	readAmbientCodexContextWindowAutoCompactConfigSync,
+	resolveCodexContextWindowAutoCompactCliArguments,
+} from "./codex-context-window-auto-compact-config";
 import {
 	CODEX_CLI_OPTIONS_WITH_VALUES,
 	configureCodexHooks,
@@ -106,8 +119,17 @@ import { resolveCursorLaunchDefaultModelId } from "./terminal-agent-model-select
 export {
 	ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY,
 	type AntigravityAutoCompactOverridePolicy,
+	CLAUDE_CODE_AUTO_COMPACT_WINDOW_ENV_KEY,
+	type ClaudeAutoCompactWindowPolicy,
+	CODEX_AUTO_COMPACT_TOKEN_LIMIT_CONFIG_KEY,
+	CODEX_MODEL_CONTEXT_WINDOW_CONFIG_KEY,
+	type CodexContextWindowAutoCompactPolicy,
 	readAmbientAntigravityAutoCompactOverrideEnvValue,
+	readAmbientClaudeAutoCompactWindowOverrideSync,
+	readAmbientCodexContextWindowAutoCompactConfigSync,
 	resolveAntigravityAutoCompactOverrideEnv,
+	resolveClaudeAutoCompactWindowEnv,
+	resolveCodexContextWindowAutoCompactCliArguments,
 };
 
 export interface AgentAdapterLaunchInput {
@@ -181,6 +203,8 @@ export interface AgentAdapterLaunchInput {
 		startInPlanMode: boolean;
 	};
 	antigravityAutoCompactOverridePolicy?: AntigravityAutoCompactOverridePolicy;
+	codexContextWindowAutoCompactPolicy?: CodexContextWindowAutoCompactPolicy;
+	claudeAutoCompactWindowPolicy?: ClaudeAutoCompactWindowPolicy;
 	// 统一 Workspace Trust 策略判定结果（由 session-manager 在启动前计算）；缺省时回退为仅受管 worktree，
 	// 保持对直接调用 prepareAgentLaunch 的既有单测兼容。
 	shouldAutoTrustWorkspaceDirectory?: boolean;
@@ -1397,9 +1421,29 @@ const claudeAdapter: AgentSessionAdapter = {
 				? removeCliOptionsWithValues(input.args, ["--model", "-m"])
 				: input.args;
 		const args = explicitModelId ? setModelCliOption(modelBaseArgs, explicitModelId) : [...modelBaseArgs];
+		let requestedClaudeModelId: string | undefined = explicitModelId ?? undefined;
+		if (!requestedClaudeModelId) {
+			for (let index = 0; index < args.length; index += 1) {
+				const arg = args[index];
+				if (arg === "--") break;
+				if (arg === "--model" || arg === "-m") {
+					const next = args[index + 1];
+					if (next) requestedClaudeModelId = next;
+					index += 1;
+				} else if (arg?.startsWith("--model=")) {
+					requestedClaudeModelId = arg.slice("--model=".length);
+				}
+			}
+		}
 		const env: Record<string, string | undefined> = {
 			...resolveClaudeCodeTerminalRenderingModeEnv(),
 			FORCE_HYPERLINK: "1",
+			...resolveClaudeAutoCompactWindowEnv({
+				requestEnv: input.env,
+				policy: input.claudeAutoCompactWindowPolicy,
+				claudeConfigDir: input.env?.CLAUDE_CONFIG_DIR,
+				modelId: requestedClaudeModelId,
+			}),
 		};
 		const observedNativeSessionResumeAddressing =
 			resolveObservedAgentNativeConversationSessionResumeAddressing(input);
@@ -1735,6 +1779,17 @@ const codexAdapter: AgentSessionAdapter = {
 
 		if (!hasCodexConfigOverride(codexArgs, "check_for_update_on_startup")) {
 			codexArgs.push("-c", "check_for_update_on_startup=false");
+		}
+		const codexContextWindowAutoCompactArgs = resolveCodexContextWindowAutoCompactCliArguments({
+			existingArgs: codexArgs,
+			additionalRestartArgs: input.additionalAgentStartupArgumentsForThisRestart,
+			policy: input.codexContextWindowAutoCompactPolicy,
+			codexHome: input.codexConversationStorageHomeDirectoryPath ?? input.env?.CODEX_HOME,
+			processEnv: codexEnvironment,
+		});
+		if (codexContextWindowAutoCompactArgs.length > 0) {
+			// 与 codex-hook-config 一致前置插入，确保落在 `--`、子命令与未知选项后缀之前，并可被后续重启参数合并器覆盖。
+			codexArgs.unshift(...codexContextWindowAutoCompactArgs);
 		}
 
 		// 原生新版本不再支持 untrusted。只读沙箱外的操作须经 on-request 询问。
