@@ -5,10 +5,11 @@
 //   snapshot --worktree <dir> --round-dir <dir> --label <review|fix|…> --from <commit>
 //   launch   --seat <codex|agy|claude> --worktree <dir> --round-dir <dir> --prompt-file <file>
 //            [--seat-name <name>] [--profile <default|backup>] [--model <model>] [--effort <effort>]
-//            [--claude-permission-mode <mode>] [--recheck-justification <text>] [--force-recheck-seat] [--dry-run]
+//            [--exclude-model <model>] [--claude-permission-mode <mode>] [--recheck-justification <text>]
+//            [--force-recheck-seat] [--dry-run]
 //   resume   --seat-dir <dir> [--message-file <file>] [--dry-run]
 //   summary  --round-dir <dir> [--min-delivered <n>] [--json]
-//   seats    [--json]
+//   seats    [--exclude-model <model>] [--force-recheck-seat] [--json]
 //
 // launch 和 resume 前台等待审核者自然结束，不设执行时限。主 agent 把各席放到后台并行运行，并等待完成通知。
 
@@ -39,9 +40,15 @@ import { fileURLToPath } from "node:url";
 
 const META_SCHEMA_VERSION = 1;
 const SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION = 1;
+const MODEL_DISCOVERY_CACHE_SCHEMA_VERSION = 2;
 const DEFAULT_SEAT_UNAVAILABLE_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_MODEL_DISCOVERY_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS = 20_000;
 const SEAT_AVAILABILITY_CACHE_PATH_ENV_VAR = "KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH";
 const SEAT_UNAVAILABLE_TTL_MS_ENV_VAR = "KANBAN_RVF_SEAT_UNAVAILABLE_TTL_MS";
+const MODEL_DISCOVERY_CACHE_PATH_ENV_VAR = "KANBAN_RVF_MODEL_DISCOVERY_CACHE_PATH";
+const MODEL_DISCOVERY_TTL_MS_ENV_VAR = "KANBAN_RVF_MODEL_DISCOVERY_TTL_MS";
+const MODEL_DISCOVERY_TIMEOUT_MS_ENV_VAR = "KANBAN_RVF_MODEL_DISCOVERY_TIMEOUT_MS";
 const REVIEWER_PREFERENCES_PATH_ENV_VAR = "KANBAN_RVF_REVIEWER_PREFERENCES_PATH";
 const SEAT_AVAILABILITY_LOCK_STALE_MS = 5_000;
 const SEAT_PROFILE_ENVIRONMENT_KEYS = {
@@ -63,9 +70,9 @@ export const SEAT_PROFILES = {
 	claude: { harness: "Claude Code", model: "claude-opus-5-5", effort: "high" },
 };
 
-// 可用提供方不足、不得不由同提供方补位时使用的异构模型配置。
+// 可用提供方不足、不得不由同提供方补位时使用的当代异家族兜底配置（绝不回退到上一代模型）。
 export const BACKUP_SEAT_PROFILES = {
-	codex: { harness: "Codex", model: "gpt-6.2-astra", effort: "high" },
+	agy: { harness: "Antigravity", model: "gemini-4-carbon-high", effort: "high" },
 };
 
 function parseCodexCliSemver(versionStdout) {
@@ -152,22 +159,859 @@ export function resolvePreferredCodexCommand(environment) {
 	return "codex";
 }
 
-const ANTIGRAVITY_MODEL_EFFORT_SUFFIX_PATTERN = /-(none|low|medium|high|xhigh|max)$/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI CSI color escape sequences from CLI output
+const ANSI_ESCAPE_SEQUENCE_PATTERN = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANTIGRAVITY_MODEL_EFFORT_SUFFIX_PATTERN = /-(none|low|medium|high|xhigh|max)$/i;
+const ANTIGRAVITY_GEMINI_MODEL_PATTERN =
+	/^gemini-(\d+)(?:[.-](\d+))?-([a-z][a-z0-9]*)-(none|low|medium|high|xhigh|max)$/i;
+const ANTIGRAVITY_GEMINI_FAMILY_MODEL_PATTERN =
+	/^gemini-(\d+)(?:[.-](\d+))?-([a-z][a-z0-9]*)(?:-(none|low|medium|high|xhigh|max))?$/i;
+const CODEX_GPT_MODEL_PATTERN = /^(gpt|codex)-(\d+)(?:\.(\d+))?(?:-([a-z0-9][a-z0-9-]*))?$/i;
+const CODEX_O_SERIES_MODEL_PATTERN = /^o(\d+)(?:-([a-z0-9][a-z0-9-]*))?$/i;
+const CLAUDE_VERSIONED_MODEL_PATTERN =
+	/^claude-([a-z]+)-(\d+)(?:[.-](\d+))?(?:(?:-\d{8}|@\d{8}|-latest))?(?:-(none|low|medium|high|xhigh|max))?$/i;
+const CLAUDE_SHORT_ALIAS_FAMILY_MAP = {
+	opus: "opus",
+	opusplan: "opus",
+	sonnet: "sonnet",
+	haiku: "haiku",
+	fable: "fable",
+};
 
-export function resolveSeatProfileSelection(seat, { profile = "default", model, effort } = {}) {
+const ANTIGRAVITY_EFFORT_RANK = {
+	none: 0,
+	low: 1,
+	medium: 2,
+	high: 3,
+	xhigh: 4,
+	max: 5,
+};
+const ANTIGRAVITY_DEFAULT_FAMILY_ORDER = ["neon", "carbon", "hydrogen"];
+const ANTIGRAVITY_BACKUP_FAMILY_ORDER = ["carbon", "neon", "hydrogen"];
+const CODEX_PREFERRED_BACKUP_EFFORTS = ["xhigh", "high", "medium", "low"];
+
+function compareVersionTuples(left, right) {
+	const maxLength = Math.max(left.length, right.length);
+	for (let index = 0; index < maxLength; index += 1) {
+		const diff = (left[index] ?? 0) - (right[index] ?? 0);
+		if (diff !== 0) return diff;
+	}
+	return 0;
+}
+
+function formatGenerationTuple(tuple) {
+	if (!Array.isArray(tuple) || tuple.length === 0) return null;
+	return tuple[1] > 0 ? `${tuple[0]}.${tuple[1]}` : String(tuple[0]);
+}
+
+function rankFamilyPreference(family, order) {
+	const index = order.indexOf(family);
+	return index >= 0 ? index : order.length;
+}
+
+/**
+ * 解析任意模型标识的 provider、代际版本与家族信息，用于 --exclude-model 同家族识别与版本比较。
+ * 兼容 Claude 短别名（opus / opus[1m] / sonnet / opusplan）、上下文后缀（[1m]）与日期后缀（-20261101）。
+ */
+export function parseModelIdentity(modelId) {
+	if (typeof modelId !== "string") return null;
+	const raw = modelId.trim();
+	if (!raw) return null;
+	const lowered = raw.toLowerCase();
+	// 剥离命名空间前缀（如 anthropic/claude-opus-5-5、openai/gpt-6.3-astra）与上下文窗后缀（如 [1m]）。
+	const slashIndex = lowered.lastIndexOf("/");
+	const withoutNamespace = slashIndex >= 0 ? lowered.slice(slashIndex + 1) : lowered;
+	const withoutContextBracket = withoutNamespace.replace(/\[[^\]]+\]$/g, "");
+
+	const geminiMatch = ANTIGRAVITY_GEMINI_FAMILY_MODEL_PATTERN.exec(withoutContextBracket);
+	if (geminiMatch) {
+		const generation = [Number(geminiMatch[1]), Number(geminiMatch[2] ?? 0)];
+		const family = geminiMatch[3];
+		const effort = geminiMatch[4] ?? null;
+		return { seat: "agy", prefix: "gemini", generation, family, effort, raw, normalized: withoutContextBracket };
+	}
+
+	if (Object.hasOwn(CLAUDE_SHORT_ALIAS_FAMILY_MAP, withoutContextBracket)) {
+		return {
+			seat: "claude",
+			prefix: "claude",
+			generation: null,
+			family: CLAUDE_SHORT_ALIAS_FAMILY_MAP[withoutContextBracket],
+			effort: null,
+			raw,
+			normalized: withoutContextBracket,
+		};
+	}
+
+	const claudeMatch = CLAUDE_VERSIONED_MODEL_PATTERN.exec(withoutContextBracket);
+	if (claudeMatch) {
+		const family = claudeMatch[1];
+		const generation = [Number(claudeMatch[2]), Number(claudeMatch[3] ?? 0)];
+		const effort = claudeMatch[4] ?? null;
+		return { seat: "claude", prefix: "claude", generation, family, effort, raw, normalized: withoutContextBracket };
+	}
+
+	const codexGptMatch = CODEX_GPT_MODEL_PATTERN.exec(withoutContextBracket);
+	if (codexGptMatch) {
+		const prefix = codexGptMatch[1];
+		const generation = [Number(codexGptMatch[2]), Number(codexGptMatch[3] ?? 0)];
+		const suffix = codexGptMatch[4] ?? "";
+		const family = suffix ? suffix.split("-")[0] : prefix;
+		return { seat: "codex", prefix, generation, family, effort: null, raw, normalized: withoutContextBracket };
+	}
+
+	const codexOMatch = CODEX_O_SERIES_MODEL_PATTERN.exec(withoutContextBracket);
+	if (codexOMatch) {
+		const generation = [Number(codexOMatch[1]), 0];
+		const suffix = codexOMatch[2] ?? "";
+		const family = suffix ? `o-${suffix.split("-")[0]}` : `o${codexOMatch[1]}`;
+		return { seat: "codex", prefix: "o", generation, family, effort: null, raw, normalized: withoutContextBracket };
+	}
+
+	return {
+		seat: null,
+		prefix: null,
+		generation: null,
+		family: null,
+		effort: null,
+		raw,
+		normalized: withoutContextBracket,
+	};
+}
+
+function doesModelMatchExclusion(candidateSeat, candidateModel, excludedIdentity) {
+	if (!excludedIdentity) return false;
+	// 若候选席位实际默认模型未知（例如离线且无 config.toml/models_cache.json），且属于同一 provider，
+	// 无法证明与主 Agent 异家族，保守按自审排除，避免把未知默认席误计为独立审核。
+	if (!candidateModel) {
+		return Boolean(excludedIdentity.seat && candidateSeat === excludedIdentity.seat);
+	}
+	const candidateIdentity = parseModelIdentity(candidateModel);
+	if (!candidateIdentity) return false;
+	if (candidateIdentity.normalized === excludedIdentity.normalized) return true;
+	if (
+		excludedIdentity.seat &&
+		candidateIdentity.seat === excludedIdentity.seat &&
+		candidateSeat === excludedIdentity.seat &&
+		excludedIdentity.family &&
+		candidateIdentity.family === excludedIdentity.family
+	) {
+		return true;
+	}
+	return false;
+}
+
+/**
+ * 解析 `agy models` 标准输出：
+ * 1. 先剥离 ANSI 控制码，仅纳入带版本号的原生 Gemini 模型（排除 orchestrator 与代理的 claude 模型）；
+ * 2. 按数值代际严格过滤到最新当代；
+ * 3. 同家族按 effort 从高到低保留全部档位（max > xhigh > high > medium > low > none），默认取最高档；
+ * 4. 默认首选家族（neon 优先），补位选同代异家族（carbon 优先）。
+ */
+export function parseAntigravityModelsOutput(stdoutText) {
+	if (typeof stdoutText !== "string" || !stdoutText.trim()) return null;
+	const parsedEntries = [];
+	for (const rawLine of stdoutText.split(/\r?\n/)) {
+		const line = rawLine.replace(ANSI_ESCAPE_SEQUENCE_PATTERN, "").trim();
+		if (!line) continue;
+		const token = line.split(/\s+/)[0];
+		if (!token) continue;
+		const match = ANTIGRAVITY_GEMINI_MODEL_PATTERN.exec(token);
+		if (!match) continue;
+		const generation = [Number(match[1]), Number(match[2] ?? 0)];
+		const family = match[3].toLowerCase();
+		const effort = match[4].toLowerCase();
+		const effortRank = ANTIGRAVITY_EFFORT_RANK[effort] ?? -1;
+		if (effortRank < 0) continue;
+		parsedEntries.push({ model: token, generation, family, effort, effortRank });
+	}
+	if (parsedEntries.length === 0) return null;
+
+	let maxGeneration = parsedEntries[0].generation;
+	for (const entry of parsedEntries.slice(1)) {
+		if (compareVersionTuples(entry.generation, maxGeneration) > 0) {
+			maxGeneration = entry.generation;
+		}
+	}
+
+	const variantsByFamily = new Map();
+	for (const entry of parsedEntries) {
+		if (compareVersionTuples(entry.generation, maxGeneration) !== 0) continue;
+		let familyVariants = variantsByFamily.get(entry.family);
+		if (!familyVariants) {
+			familyVariants = new Map();
+			variantsByFamily.set(entry.family, familyVariants);
+		}
+		if (!familyVariants.has(entry.model)) {
+			familyVariants.set(entry.model, entry);
+		}
+	}
+	if (variantsByFamily.size === 0) return null;
+
+	const sortedFamilies = [...variantsByFamily.entries()]
+		.map(([family, variantMap]) => {
+			const variants = [...variantMap.values()].sort(
+				(left, right) => right.effortRank - left.effortRank || left.model.localeCompare(right.model),
+			);
+			const top = variants[0];
+			return {
+				family,
+				model: top.model,
+				effort: top.effort,
+				variants: variants.map((variant) => ({ model: variant.model, effort: variant.effort })),
+			};
+		})
+		.sort((left, right) => {
+			const rankDiff =
+				rankFamilyPreference(left.family, ANTIGRAVITY_DEFAULT_FAMILY_ORDER) -
+				rankFamilyPreference(right.family, ANTIGRAVITY_DEFAULT_FAMILY_ORDER);
+			if (rankDiff !== 0) return rankDiff;
+			return left.family.localeCompare(right.family);
+		});
+	const defaultCandidate = sortedFamilies[0];
+	const backupCandidates = sortedFamilies
+		.filter((entry) => entry.family !== defaultCandidate.family)
+		.sort((left, right) => {
+			const rankDiff =
+				rankFamilyPreference(left.family, ANTIGRAVITY_BACKUP_FAMILY_ORDER) -
+				rankFamilyPreference(right.family, ANTIGRAVITY_BACKUP_FAMILY_ORDER);
+			if (rankDiff !== 0) return rankDiff;
+			return left.family.localeCompare(right.family);
+		});
+	const backupCandidate = backupCandidates[0] ?? null;
+
+	return {
+		latestGeneration: formatGenerationTuple(maxGeneration),
+		latestGenerationTuple: maxGeneration,
+		families: sortedFamilies,
+		defaultProfile: {
+			harness: SEAT_PROFILES.agy.harness,
+			model: defaultCandidate.model,
+			effort: defaultCandidate.effort,
+		},
+		backupProfile: backupCandidate
+			? {
+					harness: SEAT_PROFILES.agy.harness,
+					model: backupCandidate.model,
+					effort: backupCandidate.effort,
+				}
+			: null,
+	};
+}
+
+function resolveCodexHomePath(environment) {
+	const explicitCodexHome = environment?.CODEX_HOME?.trim();
+	if (explicitCodexHome) return resolve(explicitCodexHome);
+	return join(resolve(environment?.HOME?.trim() || homedir()), ".codex");
+}
+
+export function readCodexConfiguredDefaultModel(environment) {
+	const configPath = join(resolveCodexHomePath(environment), "config.toml");
+	if (!existsSync(configPath)) return null;
+	try {
+		const content = readFileSync(configPath, "utf8");
+		for (const rawLine of content.split(/\r?\n/)) {
+			const trimmed = rawLine.trim();
+			if (!trimmed || trimmed.startsWith("#")) continue;
+			if (trimmed.startsWith("[")) break;
+			const match = /^model\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(trimmed);
+			if (match) {
+				const value = (match[1] ?? match[2] ?? "").trim();
+				return value || null;
+			}
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+function selectCodexBackupEffort(modelEntry) {
+	const supported = Array.isArray(modelEntry?.supported_reasoning_levels)
+		? modelEntry.supported_reasoning_levels
+				.map((item) => (typeof item === "string" ? item : item?.effort))
+				.filter((value) => typeof value === "string")
+				.map((value) => value.toLowerCase())
+		: [];
+	for (const preferred of CODEX_PREFERRED_BACKUP_EFFORTS) {
+		if (supported.includes(preferred)) return preferred;
+	}
+	if (typeof modelEntry?.default_reasoning_level === "string" && modelEntry.default_reasoning_level.trim()) {
+		return modelEntry.default_reasoning_level.trim().toLowerCase();
+	}
+	return "high";
+}
+
+/**
+ * 解析 `~/.codex/models_cache.json`：
+ * 1. 仅纳入选择器可见模型（visibility === "list"，或极简夹具省略 visibility）；
+ * 2. 结合缓存最高版本、config.toml 与 excludeModel 计算有效最高代际 [major, minor]，
+ *    严格拒绝一切低于该代际的上一代模型（即使缓存本身滞后也不回退到 gpt-6.2-*）；
+ * 3. 原生默认与 Codex CLI 对齐（全目录 visibility=list 按 priority 升序首项），若低于最高当代标出滞后；
+ * 4. 仅当最高当代存在 >=2 个异家族模型时才返回 backupProfile，否则返回 null。
+ */
+export function parseCodexModelsCacheDocument(
+	cacheDocument,
+	{ configuredModel = null, excludeModel = null, minGenerationHint = null } = {},
+) {
+	if (!cacheDocument || typeof cacheDocument !== "object" || !Array.isArray(cacheDocument.models)) return null;
+	const visibleAll = [];
+	const visibleVersioned = [];
+	for (let index = 0; index < cacheDocument.models.length; index += 1) {
+		const entry = cacheDocument.models[index];
+		if (!entry || typeof entry !== "object" || typeof entry.slug !== "string") continue;
+		const slug = entry.slug.trim();
+		if (!slug) continue;
+		const hasVisibility = typeof entry.visibility === "string" && entry.visibility.trim().length > 0;
+		const visibility = hasVisibility ? entry.visibility.trim().toLowerCase() : null;
+		if (hasVisibility && visibility !== "list") continue;
+		const priority =
+			typeof entry.priority === "number" && Number.isFinite(entry.priority) ? entry.priority : index + 1000;
+		visibleAll.push({ slug, priority, entry });
+		const identity = parseModelIdentity(slug);
+		if (!identity || identity.seat !== "codex" || !identity.generation || !identity.family) continue;
+		visibleVersioned.push({ slug, identity, priority, entry });
+	}
+	if (visibleVersioned.length === 0) return null;
+
+	visibleAll.sort((left, right) => left.priority - right.priority || left.slug.localeCompare(right.slug));
+	const nativeCatalogDefault = visibleAll[0]?.slug ?? null;
+
+	let cacheMaxGeneration = visibleVersioned[0].identity.generation;
+	for (const item of visibleVersioned.slice(1)) {
+		if (compareVersionTuples(item.identity.generation, cacheMaxGeneration) > 0) {
+			cacheMaxGeneration = item.identity.generation;
+		}
+	}
+
+	const configuredIdentity = parseModelIdentity(configuredModel);
+	const excludedIdentity = parseModelIdentity(excludeModel);
+	let effectiveMaxGeneration = cacheMaxGeneration;
+	if (
+		configuredIdentity?.seat === "codex" &&
+		configuredIdentity.prefix === "gpt" &&
+		configuredIdentity.generation &&
+		compareVersionTuples(configuredIdentity.generation, effectiveMaxGeneration) > 0
+	) {
+		effectiveMaxGeneration = configuredIdentity.generation;
+	}
+	if (
+		excludedIdentity?.seat === "codex" &&
+		excludedIdentity.prefix === "gpt" &&
+		excludedIdentity.generation &&
+		compareVersionTuples(excludedIdentity.generation, effectiveMaxGeneration) > 0
+	) {
+		effectiveMaxGeneration = excludedIdentity.generation;
+	}
+	if (
+		Array.isArray(minGenerationHint) &&
+		minGenerationHint.length > 0 &&
+		compareVersionTuples(minGenerationHint, effectiveMaxGeneration) > 0
+	) {
+		effectiveMaxGeneration = minGenerationHint;
+	}
+
+	const contemporary = visibleVersioned
+		.filter((item) => compareVersionTuples(item.identity.generation, effectiveMaxGeneration) === 0)
+		.sort((left, right) => left.priority - right.priority || left.slug.localeCompare(right.slug));
+
+	const primaryContemporary = contemporary[0] ?? null;
+	const inferredDefaultModel = configuredModel || nativeCatalogDefault || null;
+	const inferredDefaultIdentity = parseModelIdentity(inferredDefaultModel);
+
+	let defaultIsStaleGeneration = false;
+	const warningParts = [];
+	if (compareVersionTuples(cacheMaxGeneration, effectiveMaxGeneration) < 0) {
+		warningParts.push(
+			`Codex models_cache.json 最高代际 ${formatGenerationTuple(cacheMaxGeneration)} 低于当前已知代际 ${formatGenerationTuple(effectiveMaxGeneration)}，已跳过旧代缓存补位`,
+		);
+	}
+	if (
+		inferredDefaultModel &&
+		inferredDefaultIdentity?.seat === "codex" &&
+		inferredDefaultIdentity.generation &&
+		compareVersionTuples(inferredDefaultIdentity.generation, effectiveMaxGeneration) < 0
+	) {
+		defaultIsStaleGeneration = true;
+		const sourceLabel = configuredModel ? "配置模型" : "CLI 目录默认模型";
+		warningParts.push(
+			`Codex ${sourceLabel} ${inferredDefaultModel} 低于缓存最高当代 ${formatGenerationTuple(effectiveMaxGeneration)}${primaryContemporary ? `（如 ${primaryContemporary.slug}）` : ""}，建议升级 ~/.codex/config.toml`,
+		);
+	}
+	const staleConfigWarning = warningParts.length > 0 ? warningParts.join("；") : null;
+
+	// 同代异家族补位：必须处于有效最高当代且该代际至少有两个不同家族；
+	// 若默认模型本身滞后，参考主家族取最高当代首推家族（避免单家族当代目录误开放 backup）。
+	const seenFamilies = new Set();
+	const contemporaryFamilies = [];
+	for (const item of contemporary) {
+		if (seenFamilies.has(item.identity.family)) continue;
+		seenFamilies.add(item.identity.family);
+		contemporaryFamilies.push({
+			family: item.identity.family,
+			model: item.slug,
+			effort: selectCodexBackupEffort(item.entry),
+		});
+	}
+
+	const contemporaryReferenceFamily =
+		!defaultIsStaleGeneration && inferredDefaultIdentity?.seat === "codex" && inferredDefaultIdentity.family
+			? inferredDefaultIdentity.family
+			: (primaryContemporary?.identity.family ?? null);
+
+	const backupCandidate =
+		contemporaryFamilies.length >= 2
+			? (contemporaryFamilies.find((candidate) => {
+					if (contemporaryReferenceFamily && candidate.family === contemporaryReferenceFamily) {
+						return false;
+					}
+					if (excludedIdentity && doesModelMatchExclusion("codex", candidate.model, excludedIdentity)) {
+						return false;
+					}
+					return true;
+				}) ?? null)
+			: null;
+
+	return {
+		latestGeneration: formatGenerationTuple(effectiveMaxGeneration),
+		latestGenerationTuple: effectiveMaxGeneration,
+		inferredDefaultModel,
+		defaultIsStaleGeneration,
+		contemporaryModels: contemporary.map((item) => item.slug),
+		families: contemporaryFamilies,
+		backupProfile: backupCandidate
+			? {
+					harness: SEAT_PROFILES.codex.harness,
+					model: backupCandidate.model,
+					effort: backupCandidate.effort,
+				}
+			: null,
+		staleConfigWarning,
+	};
+}
+
+export function resolveModelDiscoveryCachePath(environment) {
+	const explicitPath = environment?.[MODEL_DISCOVERY_CACHE_PATH_ENV_VAR]?.trim();
+	if (explicitPath) return explicitPath;
+	return join(environment?.HOME || homedir(), ".cline", "kanban-test-ephemeral", "rvf-model-discovery-cache.json");
+}
+
+export function resolveModelDiscoveryTtlMs(environment) {
+	const raw = environment?.[MODEL_DISCOVERY_TTL_MS_ENV_VAR]?.trim();
+	if (!raw) return DEFAULT_MODEL_DISCOVERY_TTL_MS;
+	const parsed = Number.parseInt(raw, 10);
+	if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_MODEL_DISCOVERY_TTL_MS;
+	return parsed;
+}
+
+function resolveModelDiscoveryTimeoutMs(environment) {
+	const raw = environment?.[MODEL_DISCOVERY_TIMEOUT_MS_ENV_VAR]?.trim();
+	if (!raw) return DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS;
+	const parsed = Number.parseInt(raw, 10);
+	if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS;
+	return parsed;
+}
+
+function readModelDiscoveryCacheDocument(cachePath) {
+	if (!existsSync(cachePath)) {
+		return { schemaVersion: MODEL_DISCOVERY_CACHE_SCHEMA_VERSION, entries: {} };
+	}
+	try {
+		const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+		if (
+			parsed &&
+			typeof parsed === "object" &&
+			parsed.schemaVersion === MODEL_DISCOVERY_CACHE_SCHEMA_VERSION &&
+			parsed.entries &&
+			typeof parsed.entries === "object" &&
+			!Array.isArray(parsed.entries)
+		) {
+			return { schemaVersion: MODEL_DISCOVERY_CACHE_SCHEMA_VERSION, entries: { ...parsed.entries } };
+		}
+	} catch {
+		// 缓存损坏或版本不匹配时按空处理，不阻塞探测。
+	}
+	return { schemaVersion: MODEL_DISCOVERY_CACHE_SCHEMA_VERSION, entries: {} };
+}
+
+function isValidCachedAntigravityProbe(parsed) {
+	if (!parsed || typeof parsed !== "object") return false;
+	if (!Array.isArray(parsed.families) || parsed.families.length === 0) return false;
+	for (const familyEntry of parsed.families) {
+		if (
+			!familyEntry ||
+			typeof familyEntry !== "object" ||
+			typeof familyEntry.family !== "string" ||
+			!familyEntry.family ||
+			typeof familyEntry.model !== "string" ||
+			!familyEntry.model ||
+			typeof familyEntry.effort !== "string" ||
+			!familyEntry.effort
+		) {
+			return false;
+		}
+		if (!Array.isArray(familyEntry.variants) || familyEntry.variants.length === 0) return false;
+		for (const variant of familyEntry.variants) {
+			if (
+				!variant ||
+				typeof variant !== "object" ||
+				typeof variant.model !== "string" ||
+				!variant.model ||
+				typeof variant.effort !== "string" ||
+				!variant.effort
+			) {
+				return false;
+			}
+		}
+	}
+	if (
+		!parsed.defaultProfile ||
+		typeof parsed.defaultProfile !== "object" ||
+		typeof parsed.defaultProfile.harness !== "string" ||
+		typeof parsed.defaultProfile.model !== "string" ||
+		typeof parsed.defaultProfile.effort !== "string"
+	) {
+		return false;
+	}
+	if (
+		parsed.backupProfile !== null &&
+		parsed.backupProfile !== undefined &&
+		(typeof parsed.backupProfile !== "object" ||
+			typeof parsed.backupProfile.harness !== "string" ||
+			typeof parsed.backupProfile.model !== "string" ||
+			typeof parsed.backupProfile.effort !== "string")
+	) {
+		return false;
+	}
+	return true;
+}
+
+function resolveAntigravityDiscoveryCacheKey(executablePath, environment) {
+	const hash = createHash("sha256");
+	hash.update(`bin=${executablePath}\0`);
+	try {
+		const stats = statSync(executablePath);
+		hash.update(`mtime=${stats.mtimeMs}\0size=${stats.size}\0`);
+	} catch {
+		// 无法 stat 时仅按路径与环境键计算。
+	}
+	for (const key of SEAT_PROFILE_ENVIRONMENT_KEYS.agy) {
+		hash.update(`${key}=${environment?.[key] ?? ""}\0`);
+	}
+	return `agy:${hash.digest("hex").slice(0, 16)}`;
+}
+
+export function probeAntigravityModels(environment, { nowMs = Date.now(), forceRefresh = false } = {}) {
+	const agyExecutable = findCommandOnPath("agy", environment);
+	if (!agyExecutable) return null;
+	const ttlMs = resolveModelDiscoveryTtlMs(environment);
+	const cachePath = resolveModelDiscoveryCachePath(environment);
+	const cacheKey = resolveAntigravityDiscoveryCacheKey(agyExecutable, environment);
+
+	if (!forceRefresh && ttlMs > 0) {
+		const document = readModelDiscoveryCacheDocument(cachePath);
+		const cached = document.entries[cacheKey];
+		if (cached && typeof cached.expiresAtIso === "string" && isValidCachedAntigravityProbe(cached.parsed)) {
+			const expiresAtMs = Date.parse(cached.expiresAtIso);
+			if (Number.isFinite(expiresAtMs) && expiresAtMs > nowMs) {
+				return { ...cached.parsed, source: "dynamic", cacheHit: true };
+			}
+		}
+	}
+
+	let parsed = null;
+	try {
+		const completed = spawnSync(agyExecutable, ["models"], {
+			env: environment,
+			encoding: "utf8",
+			timeout: resolveModelDiscoveryTimeoutMs(environment),
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (completed.status === 0) {
+			parsed = parseAntigravityModelsOutput(completed.stdout);
+		}
+	} catch {
+		parsed = null;
+	}
+	if (!parsed) return null;
+
+	if (ttlMs > 0) {
+		withSeatAvailabilityCacheLock(cachePath, () => {
+			const document = readModelDiscoveryCacheDocument(cachePath);
+			document.entries[cacheKey] = {
+				recordedAtIso: new Date(nowMs).toISOString(),
+				expiresAtIso: new Date(nowMs + ttlMs).toISOString(),
+				parsed,
+			};
+			writeSeatAvailabilityCacheDocument(cachePath, document);
+		});
+	}
+	return { ...parsed, source: "dynamic", cacheHit: false };
+}
+
+export function probeCodexModels(environment, { excludeModel = null, minGenerationHint = null } = {}) {
+	const configuredModel = readCodexConfiguredDefaultModel(environment);
+	const cachePath = join(resolveCodexHomePath(environment), "models_cache.json");
+	if (!existsSync(cachePath)) {
+		return {
+			source: "fallback",
+			latestGeneration: null,
+			inferredDefaultModel: configuredModel,
+			defaultIsStaleGeneration: false,
+			contemporaryModels: [],
+			families: [],
+			backupProfile: null,
+			staleConfigWarning: null,
+		};
+	}
+	try {
+		const raw = JSON.parse(readFileSync(cachePath, "utf8"));
+		const parsed = parseCodexModelsCacheDocument(raw, { configuredModel, excludeModel, minGenerationHint });
+		if (parsed) return { ...parsed, source: "dynamic" };
+	} catch {
+		// models_cache.json 不可读或损坏时安全回退。
+	}
+	return {
+		source: "fallback",
+		latestGeneration: null,
+		inferredDefaultModel: configuredModel,
+		defaultIsStaleGeneration: false,
+		contemporaryModels: [],
+		families: [],
+		backupProfile: null,
+		staleConfigWarning: null,
+	};
+}
+
+function buildFallbackAntigravityFamilies() {
+	return [
+		{
+			family: "neon",
+			model: SEAT_PROFILES.agy.model,
+			effort: SEAT_PROFILES.agy.effort,
+			variants: [{ model: SEAT_PROFILES.agy.model, effort: SEAT_PROFILES.agy.effort }],
+		},
+		{
+			family: "carbon",
+			model: BACKUP_SEAT_PROFILES.agy.model,
+			effort: BACKUP_SEAT_PROFILES.agy.effort,
+			variants: [{ model: BACKUP_SEAT_PROFILES.agy.model, effort: BACKUP_SEAT_PROFILES.agy.effort }],
+		},
+	];
+}
+
+function selectAntigravityBackupProfile(families, defaultModel, excludeModel) {
+	// 单家族代际不存在同代异家族补位。
+	if (!Array.isArray(families) || families.length < 2) return null;
+	const excludedIdentity = parseModelIdentity(excludeModel);
+	const defaultIdentity = parseModelIdentity(defaultModel);
+	const ordered = [...families].sort((left, right) => {
+		const rankDiff =
+			rankFamilyPreference(left.family, ANTIGRAVITY_BACKUP_FAMILY_ORDER) -
+			rankFamilyPreference(right.family, ANTIGRAVITY_BACKUP_FAMILY_ORDER);
+		if (rankDiff !== 0) return rankDiff;
+		return left.family.localeCompare(right.family);
+	});
+	const nominalBackup = ordered.find((entry) => entry.family !== defaultIdentity?.family) ?? null;
+	if (excludedIdentity?.seat === "agy" && excludedIdentity.family) {
+		// 若主模型正是名义补位家族（如主模型为 Carbon），对调选择默认家族（如 Neon）作为对照。
+		if (nominalBackup && excludedIdentity.family === nominalBackup.family) {
+			const swapped =
+				ordered.find((entry) => entry.family === defaultIdentity?.family) ??
+				ordered.find((entry) => entry.family !== excludedIdentity.family);
+			return swapped ? { harness: SEAT_PROFILES.agy.harness, model: swapped.model, effort: swapped.effort } : null;
+		}
+		// 否则同时避开默认家族与被排除家族（避免与默认席撞车）。
+		const distinct = ordered.find(
+			(entry) => entry.family !== defaultIdentity?.family && entry.family !== excludedIdentity.family,
+		);
+		return distinct ? { harness: SEAT_PROFILES.agy.harness, model: distinct.model, effort: distinct.effort } : null;
+	}
+	return nominalBackup
+		? { harness: SEAT_PROFILES.agy.harness, model: nominalBackup.model, effort: nominalBackup.effort }
+		: null;
+}
+
+export function resolveDynamicSeatCatalog(
+	environment,
+	{
+		nowMs = Date.now(),
+		excludeModel = null,
+		agyMinGenerationHint = null,
+		forceRefresh = false,
+		probeAgy = true,
+		probeCodex = true,
+	} = {},
+) {
+	const excludedIdentity = parseModelIdentity(excludeModel);
+	const agyRequiredGeneration =
+		Array.isArray(agyMinGenerationHint) && agyMinGenerationHint.length > 0
+			? agyMinGenerationHint
+			: excludedIdentity?.seat === "agy" && excludedIdentity.generation
+				? excludedIdentity.generation
+				: null;
+
+	let agyProbed = probeAgy && environment ? probeAntigravityModels(environment, { nowMs, forceRefresh }) : null;
+	// 若命中了旧 TTL 缓存且缓存代际低于已知当代（如主 Agent 已升至 gemini-5-*），强制复探一次。
+	if (
+		agyProbed?.cacheHit &&
+		agyRequiredGeneration &&
+		agyProbed.latestGenerationTuple &&
+		compareVersionTuples(agyProbed.latestGenerationTuple, agyRequiredGeneration) < 0 &&
+		environment
+	) {
+		agyProbed = probeAntigravityModels(environment, { nowMs, forceRefresh: true }) ?? agyProbed;
+	}
+
+	let agyFamilies = agyProbed?.families ?? buildFallbackAntigravityFamilies();
+	const agyDefault = agyProbed?.defaultProfile ?? { ...SEAT_PROFILES.agy };
+	const agyDetectedGeneration =
+		agyProbed?.latestGenerationTuple ?? parseModelIdentity(agyDefault.model)?.generation ?? null;
+	let agyDefaultIsStaleGeneration = false;
+	let agyStaleConfigWarning = null;
+	let agyBackup;
+	if (
+		agyRequiredGeneration &&
+		agyDetectedGeneration &&
+		compareVersionTuples(agyDetectedGeneration, agyRequiredGeneration) < 0
+	) {
+		// 离线回退或旧缓存低于已知当代（如 gemini-4-* < gemini-5-*）：严禁回退上一代模型。
+		agyDefaultIsStaleGeneration = true;
+		agyFamilies = [];
+		agyBackup = null;
+		agyStaleConfigWarning = `Antigravity 可用目录代际 ${formatGenerationTuple(agyDetectedGeneration)} 低于当前已知代际 ${formatGenerationTuple(agyRequiredGeneration)}，已拒绝回退上一代 Gemini 模型`;
+	} else {
+		agyBackup = selectAntigravityBackupProfile(agyFamilies, agyDefault.model, excludeModel);
+	}
+
+	const codexProbed =
+		probeCodex && environment
+			? probeCodexModels(environment, { excludeModel })
+			: {
+					source: "fallback",
+					latestGeneration: null,
+					inferredDefaultModel: null,
+					defaultIsStaleGeneration: false,
+					contemporaryModels: [],
+					families: [],
+					backupProfile: null,
+					staleConfigWarning: null,
+				};
+
+	return {
+		codex: {
+			defaultProfile: { ...SEAT_PROFILES.codex },
+			backupProfile: codexProbed.backupProfile,
+			inferredDefaultModel: codexProbed.inferredDefaultModel,
+			defaultIsStaleGeneration: codexProbed.defaultIsStaleGeneration,
+			families: codexProbed.families,
+			latestGeneration: codexProbed.latestGeneration,
+			modelSource: codexProbed.source,
+			staleConfigWarning: codexProbed.staleConfigWarning,
+		},
+		agy: {
+			defaultProfile: agyDefault,
+			backupProfile: agyBackup,
+			inferredDefaultModel: agyDefault.model,
+			defaultIsStaleGeneration: agyDefaultIsStaleGeneration,
+			families: agyFamilies,
+			latestGeneration: agyRequiredGeneration && agyDefaultIsStaleGeneration
+				? formatGenerationTuple(agyRequiredGeneration)
+				: (agyProbed?.latestGeneration ?? formatGenerationTuple(agyDetectedGeneration)),
+			modelSource: agyProbed ? "dynamic" : "fallback",
+			staleConfigWarning: agyStaleConfigWarning,
+		},
+		claude: {
+			defaultProfile: { ...SEAT_PROFILES.claude },
+			backupProfile: null,
+			inferredDefaultModel: SEAT_PROFILES.claude.model,
+			defaultIsStaleGeneration: false,
+			families: [{ family: "opus", model: SEAT_PROFILES.claude.model, effort: SEAT_PROFILES.claude.effort }],
+			latestGeneration: formatGenerationTuple(parseModelIdentity(SEAT_PROFILES.claude.model)?.generation),
+			modelSource: "fallback",
+			staleConfigWarning: null,
+		},
+	};
+}
+
+export function resolveSeatProfileSelection(
+	seat,
+	{ profile = "default", model, effort, excludeModel, environment, nowMs, forceRefresh = false, dynamicCatalog } = {},
+) {
 	if (!Object.hasOwn(SEAT_PROFILES, seat)) throw new Error(`--seat 只能是 ${Object.keys(SEAT_PROFILES).join("、")}`);
 	if (profile !== "default" && profile !== "backup") throw new Error("--profile 只能是 default、backup");
-	const base =
-		profile === "backup" ? (Object.hasOwn(BACKUP_SEAT_PROFILES, seat) ? BACKUP_SEAT_PROFILES[seat] : null) : SEAT_PROFILES[seat];
-	if (!base) throw new Error(`${seat} 席未定义 backup profile`);
 	const trimmedModel = model === undefined ? undefined : model.trim();
 	if (trimmedModel !== undefined && trimmedModel.length === 0) throw new Error("--model 不能为空");
 	const trimmedEffort = effort === undefined ? undefined : effort.trim();
 	if (trimmedEffort !== undefined && trimmedEffort.length === 0) throw new Error("--effort 不能为空");
+	const trimmedExcludeModel = excludeModel === undefined || excludeModel === null ? undefined : excludeModel.trim();
+	if (trimmedExcludeModel !== undefined && trimmedExcludeModel.length === 0) {
+		throw new Error("--exclude-model 不能为空");
+	}
+	const excludedIdentity = trimmedExcludeModel ? parseModelIdentity(trimmedExcludeModel) : null;
+
+	let base;
+	let modelSource = trimmedModel !== undefined ? "explicit" : "fallback";
+	let effectiveDefaultModel = SEAT_PROFILES[seat].model;
+	if (trimmedModel !== undefined) {
+		// 显式传 --model 时，无论 --profile default 还是 --profile backup 均以显式模型为准，不再被空 backupProfile 误拦。
+		base = SEAT_PROFILES[seat];
+		effectiveDefaultModel = trimmedModel;
+	} else {
+		const catalog =
+			dynamicCatalog ??
+			resolveDynamicSeatCatalog(environment, {
+				nowMs,
+				excludeModel: trimmedExcludeModel ?? null,
+				forceRefresh,
+				probeAgy: seat === "agy",
+				probeCodex: seat === "codex" && (profile === "backup" || Boolean(trimmedExcludeModel)),
+			});
+		const seatCatalog = catalog[seat];
+		base = profile === "backup" ? seatCatalog.backupProfile : seatCatalog.defaultProfile;
+		effectiveDefaultModel = profile === "backup" ? (seatCatalog.backupProfile?.model ?? null) : seatCatalog.inferredDefaultModel;
+		modelSource = seatCatalog.modelSource;
+	}
+
+	if (!base) {
+		if (seat === "codex" && profile === "backup") {
+			throw new Error(
+				"codex 席当前无同代异家族 backup 模型（已禁止回退上一代模型）；请改用其他可用 provider 的当代异模型补位（如 --seat agy --profile backup）",
+			);
+		}
+		if (seat === "agy" && profile === "backup") {
+			throw new Error("agy 席当前无同代异家族 backup 模型（已禁止回退上一代模型）");
+		}
+		throw new Error(`${seat} 席未定义 backup profile`);
+	}
+
 	const resolvedModel = trimmedModel ?? base.model;
+	const modelToValidateForExclusion = resolvedModel ?? effectiveDefaultModel;
+	if (excludedIdentity && doesModelMatchExclusion(seat, modelToValidateForExclusion, excludedIdentity)) {
+		throw new Error(
+			`--exclude-model ${trimmedExcludeModel} 与 ${seat}（${modelToValidateForExclusion ?? "未知默认模型"}）属于同一模型家族，拒绝自审；请改用 --profile backup 或其他可用席位`,
+		);
+	}
+	if (
+		seat === "agy" &&
+		trimmedModel === undefined &&
+		excludedIdentity?.seat === "agy" &&
+		excludedIdentity.generation
+	) {
+		const resolvedIdentity = parseModelIdentity(resolvedModel);
+		if (
+			resolvedIdentity?.generation &&
+			compareVersionTuples(resolvedIdentity.generation, excludedIdentity.generation) < 0
+		) {
+			throw new Error(
+				`agy 解析模型 ${resolvedModel} 低于 --exclude-model ${trimmedExcludeModel} 所属当代，已拒绝回退上一代模型`,
+			);
+		}
+	}
+
 	let resolvedEffort = trimmedEffort;
 	if (seat === "agy") {
-		const modelEffortSuffix = ANTIGRAVITY_MODEL_EFFORT_SUFFIX_PATTERN.exec(resolvedModel)?.[1];
+		const modelEffortSuffix = ANTIGRAVITY_MODEL_EFFORT_SUFFIX_PATTERN.exec(resolvedModel)?.[1]?.toLowerCase();
 		if (resolvedEffort !== undefined && modelEffortSuffix && resolvedEffort !== modelEffortSuffix) {
 			throw new Error(
 				`agy 模型 ${resolvedModel} 已含 effort=${modelEffortSuffix}，与 --effort ${resolvedEffort} 冲突；请调整 --model 或省略 --effort`,
@@ -177,7 +1021,7 @@ export function resolveSeatProfileSelection(seat, { profile = "default", model, 
 	} else if (resolvedEffort === undefined) {
 		resolvedEffort = base.effort;
 	}
-	return { harness: base.harness, profile, model: resolvedModel, effort: resolvedEffort };
+	return { harness: base.harness, profile, model: resolvedModel, effort: resolvedEffort, modelSource };
 }
 
 // Codex 默认只加载 AGENTS.md 的前 32 KiB，本仓库的 AGENTS.md 超出这个预算。
@@ -381,8 +1225,7 @@ export function buildSeatInvocation({
 		const shared = [
 			"--model",
 			resolvedModel,
-			"--effort",
-			resolvedEffort,
+			...(resolvedEffort ? ["--effort", resolvedEffort] : []),
 			"--mode",
 			"plan",
 			"--settings",
@@ -1037,6 +1880,16 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 	try {
 		if (classified.status === "delivered") {
 			clearSeatUnavailableCacheEntry(meta.seat, environment, meta.requestedModel);
+			if (meta.seat === "codex") {
+				const inferredDefault = probeCodexModels(environment).inferredDefaultModel;
+				if (inferredDefault) {
+					if (meta.requestedModel === null) {
+						clearSeatUnavailableCacheEntry("codex", environment, inferredDefault);
+					} else if (meta.requestedModel.trim().toLowerCase() === inferredDefault.trim().toLowerCase()) {
+						clearSeatUnavailableCacheEntry("codex", environment, null);
+					}
+				}
+			}
 		} else if (classified.status === "unavailable") {
 			recordSeatUnavailableCacheEntry(meta.seat, classified.reason, environment, Date.now(), meta.requestedModel);
 		}
@@ -1103,11 +1956,14 @@ export function findPriorDeliveredFixReviewRounds(roundDirectoryPath) {
 
 async function runLaunch(options) {
 	const seat = requireOption(options, "seat");
-	const selectedProfile = resolveSeatProfileSelection(seat, {
-		profile: options.profile ?? "default",
-		model: options.model,
-		effort: options.effort,
-	});
+	const profile = options.profile ?? "default";
+	if (!Object.hasOwn(SEAT_PROFILES, seat)) throw new Error(`--seat 只能是 ${Object.keys(SEAT_PROFILES).join("、")}`);
+	if (profile !== "default" && profile !== "backup") throw new Error("--profile 只能是 default、backup");
+	if (options.model !== undefined && options.model.trim().length === 0) throw new Error("--model 不能为空");
+	if (options.effort !== undefined && options.effort.trim().length === 0) throw new Error("--effort 不能为空");
+	if (options["exclude-model"] !== undefined && options["exclude-model"].trim().length === 0) {
+		throw new Error("--exclude-model 不能为空");
+	}
 	const worktreePath = realpathSync(resolve(requireOption(options, "worktree")));
 	const roundDirectoryPath = resolve(requireOption(options, "round-dir"));
 	const recheckJustification =
@@ -1131,6 +1987,80 @@ async function runLaunch(options) {
 		throw new Error(`${seatDirectoryPath} 已有记录：续接用 resume，另派一席换 --seat-name`);
 	}
 	const { environment, removedKeys } = buildReviewerEnvironment(process.env);
+	const preferences = !options["dry-run"] && !options["force-recheck-seat"] ? readReviewerPreferences(environment) : null;
+	const isDisabled = preferences ? Object.hasOwn(preferences.disabledSeats, seat) : false;
+	const cliReachable = isDisabled
+		? true
+		: seat === "codex"
+			? Boolean(resolvePreferredCodexCommand(environment))
+			: isCommandAvailableOnPath(seat, environment);
+	// 非 dry-run 下若席位已本机禁用或 PATH 缺少 CLI，先完成静态参数与自审校验，再按 unavailable 落盘；
+	// 仅对依赖动态缓存的 codex --profile backup（未显式传 --model）跳过动态查询，避免遗漏席位记录。
+	if (!options["dry-run"] && (isDisabled || !cliReachable)) {
+		const isDynamicCodexBackupOnly = seat === "codex" && profile === "backup" && options.model === undefined;
+		const validatedProfile = isDynamicCodexBackupOnly
+			? {
+					harness: SEAT_PROFILES.codex.harness,
+					profile,
+					model: null,
+					effort: options.effort?.trim() ?? null,
+					modelSource: "fallback",
+				}
+			: resolveSeatProfileSelection(seat, {
+					profile,
+					model: options.model,
+					effort: options.effort,
+					excludeModel: options["exclude-model"],
+					environment: undefined,
+				});
+		const meta = {
+			schemaVersion: META_SCHEMA_VERSION,
+			seatName,
+			seat,
+			harness: validatedProfile.harness,
+			requestedProfile: validatedProfile.profile,
+			requestedModel: validatedProfile.model,
+			requestedEffort: validatedProfile.effort,
+			requestedModelSource: validatedProfile.modelSource,
+			observedModels: null,
+			nativeSessionId: null,
+			usageIsCumulativeAcrossInvocations: seat === "agy",
+			worktree: worktreePath,
+			claudePermissionMode,
+			...(recheckJustification ? { recheckJustification } : {}),
+			removedEnvironmentKeys: removedKeys,
+			status: "unavailable",
+			statusReason: null,
+			worktreeChangedDuringRun: false,
+			invocations: [],
+		};
+		mkdirSync(seatDirectoryPath, { recursive: true });
+		writeFileSync(join(seatDirectoryPath, "prompt.md"), promptText);
+		if (isDisabled && preferences) {
+			const disabledReason = preferences.disabledSeats[seat];
+			meta.statusReason = `本机配置已禁用 ${seat} 席${disabledReason ? `：${disabledReason}` : ""}（可用 --force-recheck-seat 复探）`;
+			meta.disabledByPreferences = { path: preferences.path, reason: disabledReason };
+			writeMeta(seatDirectoryPath, meta);
+			process.stdout.write(
+				`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: null, worktreeChangedDuringRun: false, disabledByPreferences: true }, null, "\t")}\n`,
+			);
+			return 1;
+		}
+		meta.statusReason = `PATH 中未找到 ${seat} 命令`;
+		writeMeta(seatDirectoryPath, meta);
+		process.stdout.write(
+			`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: null, worktreeChangedDuringRun: false, missingCli: true }, null, "\t")}\n`,
+		);
+		return 1;
+	}
+	const selectedProfile = resolveSeatProfileSelection(seat, {
+		profile,
+		model: options.model,
+		effort: options.effort,
+		excludeModel: options["exclude-model"],
+		environment: cliReachable ? environment : undefined,
+		forceRefresh: Boolean(options["force-recheck-seat"]),
+	});
 	const meta = {
 		schemaVersion: META_SCHEMA_VERSION,
 		seatName,
@@ -1139,6 +2069,7 @@ async function runLaunch(options) {
 		requestedProfile: selectedProfile.profile,
 		requestedModel: selectedProfile.model,
 		requestedEffort: selectedProfile.effort,
+		requestedModelSource: selectedProfile.modelSource,
 		observedModels: null,
 		nativeSessionId: seat === "claude" ? randomUUID() : null,
 		// agy 续接后 result.usage 累计了同一会话的前序调用，汇总时取最后一次，不再相加。
@@ -1167,41 +2098,18 @@ async function runLaunch(options) {
 			codexCommand: seat === "codex" ? (resolvePreferredCodexCommand(environment) ?? "codex") : undefined,
 		});
 		process.stdout.write(
-			`${JSON.stringify({ command, args, cwd: worktreePath, removedEnvironmentKeys: removedKeys, ...(recheckJustification ? { recheckJustification } : {}) }, null, "\t")}\n`,
+			`${JSON.stringify({ command, args, cwd: worktreePath, modelSource: selectedProfile.modelSource, removedEnvironmentKeys: removedKeys, ...(recheckJustification ? { recheckJustification } : {}) }, null, "\t")}\n`,
 		);
 		return 0;
 	}
 	mkdirSync(seatDirectoryPath, { recursive: true });
 	writeFileSync(join(seatDirectoryPath, "prompt.md"), promptText);
 	if (!options["force-recheck-seat"]) {
-		const preferences = readReviewerPreferences(environment);
-		if (Object.hasOwn(preferences.disabledSeats, seat)) {
-			const disabledReason = preferences.disabledSeats[seat];
-			meta.nativeSessionId = null;
-			meta.status = "unavailable";
-			meta.statusReason = `本机配置已禁用 ${seat} 席${disabledReason ? `：${disabledReason}` : ""}（可用 --force-recheck-seat 复探）`;
-			meta.disabledByPreferences = { path: preferences.path, reason: disabledReason };
-			writeMeta(seatDirectoryPath, meta);
-			process.stdout.write(
-				`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: null, worktreeChangedDuringRun: false, disabledByPreferences: true }, null, "\t")}\n`,
-			);
-			return 1;
-		}
-	}
-	const cliReachable =
-		seat === "codex" ? Boolean(resolvePreferredCodexCommand(environment)) : isCommandAvailableOnPath(seat, environment);
-	if (!cliReachable) {
-		meta.nativeSessionId = null;
-		meta.status = "unavailable";
-		meta.statusReason = `PATH 中未找到 ${seat} 命令`;
-		writeMeta(seatDirectoryPath, meta);
-		process.stdout.write(
-			`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: null, worktreeChangedDuringRun: false, missingCli: true }, null, "\t")}\n`,
-		);
-		return 1;
-	}
-	if (!options["force-recheck-seat"]) {
-		const cachedUnavailable = readActiveSeatUnavailableCacheEntry(seat, environment, Date.now(), meta.requestedModel);
+		const codexInferredDefault = seat === "codex" ? probeCodexModels(environment).inferredDefaultModel : null;
+		const cachedUnavailable = readActiveSeatUnavailableCacheForRequestedModel(seat, environment, Date.now(), {
+			requestedModel: meta.requestedModel,
+			inferredDefaultModel: codexInferredDefault,
+		});
 		if (cachedUnavailable) {
 			// 未实际启动子进程时清空预生成的原生会话 ID，避免 summary 显示虚构 ID 或被 resume 误用。
 			meta.nativeSessionId = null;
@@ -1414,11 +2322,247 @@ function isCommandAvailableOnPath(command, environment) {
 	return false;
 }
 
-export function summarizeSeats(environment, { nowMs = Date.now() } = {}) {
+function readActiveSeatUnavailableCacheForRequestedModel(
+	seat,
+	environment,
+	nowMs,
+	{ requestedModel, inferredDefaultModel = null },
+) {
+	const direct = readActiveSeatUnavailableCacheEntry(seat, environment, nowMs, requestedModel);
+	if (direct) return direct;
+	if (seat !== "codex" || !inferredDefaultModel) return null;
+	// Codex 默认席（model: null）与显式指定同一默认模型（--model <inferredDefaultModel>）共享双向不可用缓存视图。
+	if (requestedModel === null) {
+		return readActiveSeatUnavailableCacheEntry("codex", environment, nowMs, inferredDefaultModel);
+	}
+	if (requestedModel.trim().toLowerCase() === inferredDefaultModel.trim().toLowerCase()) {
+		return readActiveSeatUnavailableCacheEntry("codex", environment, nowMs, null);
+	}
+	return null;
+}
+
+function pickBestAvailableVariantForFamily(
+	seatName,
+	familyEntry,
+	environment,
+	nowMs,
+	{ cachedUnavailableDefaultModel = null } = {},
+) {
+	const variants =
+		Array.isArray(familyEntry.variants) && familyEntry.variants.length > 0
+			? familyEntry.variants
+			: [{ model: familyEntry.model, effort: familyEntry.effort }];
+	const normalizedUnavailableDefault = cachedUnavailableDefaultModel?.trim().toLowerCase() ?? null;
+	for (const variant of variants) {
+		// 仅按精确模型 ID 匹配默认席不可用缓存，避免旧代同家族（如 gpt-6.2-astra）失败误封当代（gpt-6.3-astra）。
+		if (
+			seatName === "codex" &&
+			normalizedUnavailableDefault &&
+			variant.model.trim().toLowerCase() === normalizedUnavailableDefault
+		) {
+			continue;
+		}
+		if (readActiveSeatUnavailableCacheEntry(seatName, environment, nowMs, variant.model)) {
+			continue;
+		}
+		return variant;
+	}
+	return null;
+}
+
+function buildRecommendedSeats(seats, catalog, environment, nowMs, excludeModel) {
+	const excludedIdentity = parseModelIdentity(excludeModel);
+	const recommended = [];
+	const selectedFamilyKeys = new Set();
+	const selectedProviders = new Set();
+
+	const familyKey = (seatName, modelId) => {
+		const parsed = parseModelIdentity(modelId);
+		return `${seatName}:${parsed?.family ?? (modelId ? modelId.toLowerCase() : "default")}`;
+	};
+
+	const recordSeat = (entry, effectiveModel) => {
+		selectedFamilyKeys.add(familyKey(entry.seat, effectiveModel));
+		selectedProviders.add(entry.seat);
+		recommended.push(entry);
+	};
+
+	// 第一阶段：收集全部非自审（排除同家族）的跨 provider 默认席；
+	// 若默认席因配置滞后指向旧代模型，或 agy 最高 effort 命中不可用缓存，自动在同家族/同代挑选可用替代档位。
+	for (const seat of seats) {
+		if (seat.availability === "disabled" || seat.availability === "missing_cli") continue;
+		const effectiveModel = seat.defaultModel ?? seat.inferredDefaultModel;
+
+		if (seat.availability === "available" && !seat.defaultIsStaleGeneration) {
+			if (doesModelMatchExclusion(seat.seat, effectiveModel, excludedIdentity)) continue;
+			recordSeat(
+				{
+					seat: seat.seat,
+					profile: "default",
+					seatName: seat.seat,
+					model: seat.defaultModel,
+					inferredModel: effectiveModel,
+					effort: seat.defaultEffort,
+					modelSource: seat.modelSource,
+					selectionKind: "cross_provider_default",
+				},
+				effectiveModel,
+			);
+			continue;
+		}
+
+		// Codex 默认模型指向旧代（如 config.toml 或 CLI 目录默认仍是 gpt-6.2-*）时，
+		// 严禁推荐裸默认席；改为从最高当代家族中选择非自审且未命中不可用缓存的模型显式启动。
+		if (seat.defaultIsStaleGeneration) {
+			const families = catalog[seat.seat]?.families ?? [];
+			const cachedUnavailableDefaultModel =
+				seat.seat === "codex" && seat.availability === "cached_unavailable" ? seat.inferredDefaultModel : null;
+			for (const candidate of families) {
+				if (doesModelMatchExclusion(seat.seat, candidate.model, excludedIdentity)) continue;
+				const variant = pickBestAvailableVariantForFamily(seat.seat, candidate, environment, nowMs, {
+					cachedUnavailableDefaultModel,
+				});
+				if (!variant) continue;
+				recordSeat(
+					{
+						seat: seat.seat,
+						profile: "explicit_model",
+						seatName: seat.seat,
+						model: variant.model,
+						inferredModel: variant.model,
+						effort: variant.effort,
+						modelSource: seat.modelSource,
+						selectionKind: "cross_provider_contemporary_upgrade",
+					},
+					variant.model,
+				);
+				break;
+			}
+			continue;
+		}
+
+		// Antigravity 默认席最高 effort（如 xhigh）临时不可用时，保留同家族最高可用档位（如 high）。
+		if (seat.availability === "cached_unavailable" && seat.seat === "agy") {
+			const defaultFamilyName = parseModelIdentity(seat.defaultModel)?.family;
+			const defaultFamily = (catalog.agy?.families ?? []).find((entry) => entry.family === defaultFamilyName);
+			if (defaultFamily && !doesModelMatchExclusion("agy", defaultFamily.model, excludedIdentity)) {
+				const variant = pickBestAvailableVariantForFamily("agy", defaultFamily, environment, nowMs);
+				if (variant) {
+					recordSeat(
+						{
+							seat: "agy",
+							profile: "explicit_model",
+							seatName: "agy",
+							model: variant.model,
+							inferredModel: variant.model,
+							effort: variant.effort,
+							modelSource: seat.modelSource,
+							selectionKind: "cross_provider_lower_effort_fallback",
+						},
+						variant.model,
+					);
+				}
+			}
+		}
+	}
+
+	const prioritizeUnselectedProviders = () => [
+		...seats.filter((seat) => !selectedProviders.has(seat.seat)),
+		...seats.filter((seat) => selectedProviders.has(seat.seat)),
+	];
+
+	// 第二阶段：跨 provider 不足 2 席时，优先从尚未入选的可用 provider 选取当代异家族补位，再考虑已入选 provider。
+	if (recommended.length < 2) {
+		for (const seat of prioritizeUnselectedProviders()) {
+			if (recommended.length >= 2) break;
+			if (!seat.backupModel || seat.availability === "disabled" || seat.availability === "missing_cli") continue;
+			if (doesModelMatchExclusion(seat.seat, seat.backupModel, excludedIdentity)) continue;
+			const key = familyKey(seat.seat, seat.backupModel);
+			if (selectedFamilyKeys.has(key)) continue;
+			const backupFamilyName = parseModelIdentity(seat.backupModel)?.family;
+			if (seat.backupAvailability === "available") {
+				recordSeat(
+					{
+						seat: seat.seat,
+						profile: "backup",
+						seatName: backupFamilyName ? `${seat.seat}-${backupFamilyName}` : `${seat.seat}-backup`,
+						model: seat.backupModel,
+						inferredModel: seat.backupModel,
+						effort: seat.backupEffort,
+						modelSource: seat.modelSource,
+						selectionKind: "same_generation_different_family_backup",
+					},
+					seat.backupModel,
+				);
+			} else if (seat.backupAvailability === "cached_unavailable" && seat.seat === "agy" && backupFamilyName) {
+				const backupFamily = (catalog.agy?.families ?? []).find((entry) => entry.family === backupFamilyName);
+				const variant = backupFamily ? pickBestAvailableVariantForFamily("agy", backupFamily, environment, nowMs) : null;
+				if (variant) {
+					recordSeat(
+						{
+							seat: "agy",
+							profile: "explicit_model",
+							seatName: `agy-${backupFamilyName}`,
+							model: variant.model,
+							inferredModel: variant.model,
+							effort: variant.effort,
+							modelSource: seat.modelSource,
+							selectionKind: "same_generation_backup_lower_effort_fallback",
+						},
+						variant.model,
+					);
+				}
+			}
+		}
+	}
+
+	// 第三阶段：若仍不足 2 席，按未入选 provider 优先顺序补充同代其他可用异家族（并尊重 Codex 默认席不可用缓存）。
+	if (recommended.length < 2) {
+		for (const seat of prioritizeUnselectedProviders()) {
+			if (recommended.length >= 2) break;
+			if (seat.availability === "disabled" || seat.availability === "missing_cli") continue;
+			const cachedUnavailableDefaultModel =
+				seat.seat === "codex" && seat.availability === "cached_unavailable" ? seat.inferredDefaultModel : null;
+			const families = catalog[seat.seat]?.families ?? [];
+			for (const candidate of families) {
+				if (recommended.length >= 2) break;
+				if (doesModelMatchExclusion(seat.seat, candidate.model, excludedIdentity)) continue;
+				const key = familyKey(seat.seat, candidate.model);
+				if (selectedFamilyKeys.has(key)) continue;
+				const variant = pickBestAvailableVariantForFamily(seat.seat, candidate, environment, nowMs, {
+					cachedUnavailableDefaultModel,
+				});
+				if (!variant) continue;
+				recordSeat(
+					{
+						seat: seat.seat,
+						profile: "explicit_model",
+						seatName: `${seat.seat}-${candidate.family}`,
+						model: variant.model,
+						inferredModel: variant.model,
+						effort: variant.effort,
+						modelSource: seat.modelSource,
+						selectionKind: "same_generation_additional_family",
+					},
+					variant.model,
+				);
+			}
+		}
+	}
+
+	return recommended;
+}
+
+export function summarizeSeats(environment, { nowMs = Date.now(), excludeModel = null, forceRefresh = false } = {}) {
+	const trimmedExcludeModel = excludeModel === null || excludeModel === undefined ? null : excludeModel.trim();
+	if (excludeModel !== null && excludeModel !== undefined && !trimmedExcludeModel) {
+		throw new Error("--exclude-model 不能为空");
+	}
 	const preferences = readReviewerPreferences(environment);
 	const cachePath = resolveSeatAvailabilityCachePath(environment);
-	const seats = Object.entries(SEAT_PROFILES).map(([seat, profile]) => {
-		const backup = Object.hasOwn(BACKUP_SEAT_PROFILES, seat) ? BACKUP_SEAT_PROFILES[seat] : null;
+	const modelDiscoveryCachePath = resolveModelDiscoveryCachePath(environment);
+
+	const seatStates = Object.keys(SEAT_PROFILES).map((seat) => {
 		const isDisabled = Object.hasOwn(preferences.disabledSeats, seat);
 		const disabledReason = isDisabled ? preferences.disabledSeats[seat] : null;
 		const cliAvailable = isDisabled
@@ -1426,14 +2570,63 @@ export function summarizeSeats(environment, { nowMs = Date.now() } = {}) {
 			: seat === "codex"
 				? Boolean(resolvePreferredCodexCommand(environment))
 				: isCommandAvailableOnPath(seat, environment);
+		return { seat, isDisabled, disabledReason, cliAvailable };
+	});
+
+	const agyState = seatStates.find((entry) => entry.seat === "agy");
+	const codexState = seatStates.find((entry) => entry.seat === "codex");
+	const excludedIdentity = trimmedExcludeModel ? parseModelIdentity(trimmedExcludeModel) : null;
+	const agyMinGenerationHint =
+		excludedIdentity?.seat === "agy" && excludedIdentity.generation ? excludedIdentity.generation : null;
+	const catalog = resolveDynamicSeatCatalog(environment, {
+		nowMs,
+		// 席位表自身保留规范默认/补位对（如 Neon / Carbon），仅传递代际下限参考用于校验缓存/回退是否滞后，
+		// 排除与推荐由 recommendedSeats 精确计算。
+		excludeModel: null,
+		agyMinGenerationHint,
+		forceRefresh,
+		probeAgy: Boolean(agyState && !agyState.isDisabled && agyState.cliAvailable),
+		probeCodex: Boolean(codexState && !codexState.isDisabled && codexState.cliAvailable),
+	});
+	// 若传入了更高代的 Codex（gpt 产品线）--exclude-model，仅将其代际下限用于校验 Codex 缓存是否滞后，
+	// 保持席位表名义 backupProfile 与裸 `--profile backup` 启动语义一致（被排除时由第三阶段显式给出 --model/--effort）。
+	if (trimmedExcludeModel && codexState && !codexState.isDisabled && codexState.cliAvailable) {
+		if (excludedIdentity?.seat === "codex" && excludedIdentity.prefix === "gpt" && excludedIdentity.generation) {
+			const checkedCodex = probeCodexModels(environment, {
+				excludeModel: null,
+				minGenerationHint: excludedIdentity.generation,
+			});
+			catalog.codex = {
+				...catalog.codex,
+				backupProfile: checkedCodex.backupProfile,
+				inferredDefaultModel: checkedCodex.inferredDefaultModel,
+				defaultIsStaleGeneration: checkedCodex.defaultIsStaleGeneration,
+				families: checkedCodex.families,
+				latestGeneration: checkedCodex.latestGeneration,
+				modelSource: checkedCodex.source,
+				staleConfigWarning: checkedCodex.staleConfigWarning,
+			};
+		}
+	}
+
+	const seats = seatStates.map(({ seat, isDisabled, disabledReason, cliAvailable }) => {
+		const seatCatalog = catalog[seat];
+		const profile = seatCatalog.defaultProfile;
+		const backup = seatCatalog.backupProfile;
 		const cachedUnavailable =
 			isDisabled || !cliAvailable
 				? null
-				: readActiveSeatUnavailableCacheEntry(seat, environment, nowMs, profile.model);
+				: readActiveSeatUnavailableCacheForRequestedModel(seat, environment, nowMs, {
+						requestedModel: profile.model,
+						inferredDefaultModel: seatCatalog.inferredDefaultModel,
+					});
 		const backupCachedUnavailable =
 			!backup || isDisabled || !cliAvailable
 				? null
-				: readActiveSeatUnavailableCacheEntry(seat, environment, nowMs, backup.model);
+				: readActiveSeatUnavailableCacheForRequestedModel(seat, environment, nowMs, {
+						requestedModel: backup.model,
+						inferredDefaultModel: seatCatalog.inferredDefaultModel,
+					});
 		const availability = isDisabled
 			? "disabled"
 			: !cliAvailable
@@ -1467,8 +2660,13 @@ export function summarizeSeats(environment, { nowMs = Date.now() } = {}) {
 			harness: profile.harness,
 			defaultModel: profile.model,
 			defaultEffort: profile.effort,
+			inferredDefaultModel: seatCatalog.inferredDefaultModel,
+			defaultIsStaleGeneration: seatCatalog.defaultIsStaleGeneration === true,
 			backupModel: backup?.model ?? null,
 			backupEffort: backup?.effort ?? null,
+			modelSource: seatCatalog.modelSource,
+			latestGeneration: seatCatalog.latestGeneration,
+			staleConfigWarning: seatCatalog.staleConfigWarning,
 			availability,
 			backupAvailability,
 			reason,
@@ -1477,13 +2675,30 @@ export function summarizeSeats(environment, { nowMs = Date.now() } = {}) {
 			backupCacheExpiresAtIso: backupCachedUnavailable?.expiresAtIso ?? null,
 		};
 	});
-	return { preferencesPath: preferences.path, cachePath, seats };
+
+	const recommendedSeats = trimmedExcludeModel
+		? buildRecommendedSeats(seats, catalog, environment, nowMs, trimmedExcludeModel)
+		: null;
+
+	return {
+		preferencesPath: preferences.path,
+		cachePath,
+		modelDiscoveryCachePath,
+		...(trimmedExcludeModel
+			? {
+					excludedModel: trimmedExcludeModel,
+					recommendedSeats,
+					recommendedDegraded: recommendedSeats.length < 2,
+				}
+			: {}),
+		seats,
+	};
 }
 
 export function renderSeatsMarkdown(report) {
 	const lines = [
-		"| 席位 | harness | 默认模型 · effort | 补位模型 · effort | 状态 | 说明 |",
-		"| --- | --- | --- | --- | --- | --- |",
+		"| 席位 | harness | 默认模型 · effort | 补位模型 · effort | 模型来源 | 状态 | 说明 |",
+		"| --- | --- | --- | --- | --- | --- | --- |",
 	];
 	for (const seat of report.seats) {
 		const backupBase = seat.backupModel ? `${seat.backupModel} · ${seat.backupEffort}` : "—";
@@ -1509,24 +2724,52 @@ export function renderSeatsMarkdown(report) {
 		if (seat.backupAvailability === "cached_unavailable" && seat.backupReason) {
 			reasonParts.push(`补位：${seat.backupReason}`);
 		}
+		if (seat.staleConfigWarning) reasonParts.push(seat.staleConfigWarning);
 		const reason =
 			reasonParts.length > 0 ? reasonParts.join("；").replaceAll("\n", " ").replaceAll("|", "\\|") : "—";
 		const defaultSpec =
 			seat.defaultModel || seat.defaultEffort
 				? `${seat.defaultModel ?? "default"} · ${seat.defaultEffort ?? "default"}`
-				: "default（跟随 CLI 配置）";
-		lines.push(`| ${seat.seat} | ${seat.harness} | ${defaultSpec} | ${backup} | ${statusLabel} | ${reason} |`);
+				: seat.inferredDefaultModel
+					? `default（CLI 配置：${seat.inferredDefaultModel}）`
+					: "default（跟随 CLI 配置）";
+		lines.push(
+			`| ${seat.seat} | ${seat.harness} | ${defaultSpec} | ${backup} | ${seat.modelSource ?? "fallback"} | ${statusLabel} | ${reason} |`,
+		);
 	}
 	const availableSeats = report.seats
 		.filter((seat) => seat.availability === "available" || seat.backupAvailability === "available")
 		.map((seat) => (seat.availability === "available" ? seat.seat : `${seat.seat}（仅补位）`));
 	lines.push("", `当前可用提供方：${availableSeats.length > 0 ? availableSeats.join("、") : "无"}（${availableSeats.length} 家）。`);
+	if (report.excludedModel && Array.isArray(report.recommendedSeats)) {
+		if (report.recommendedSeats.length === 0) {
+			lines.push(`推荐异模型组合（排除 ${report.excludedModel}）：无可用审核席位（降级）。`);
+		} else {
+			const rendered = report.recommendedSeats.map((item) => {
+				const modelLabel = item.model ?? `default（${item.inferredModel ?? "CLI 配置"}）`;
+				const explicitEffortFlag = item.effort && item.seat !== "agy" ? ` --effort ${item.effort}` : "";
+				const profileFlag =
+					item.profile === "backup"
+						? `--seat ${item.seat} --profile backup --seat-name ${item.seatName}`
+						: item.profile === "explicit_model"
+							? `--seat ${item.seat} --model ${item.model}${explicitEffortFlag} --seat-name ${item.seatName}`
+							: `--seat ${item.seat}`;
+				return `${item.seatName}（${modelLabel}${item.effort ? ` · ${item.effort}` : ""}；\`${profileFlag}\`）`;
+			});
+			lines.push(
+				`推荐异模型组合（排除 ${report.excludedModel}）：${rendered.join(" + ")}${report.recommendedDegraded ? "（不足 2 席，降级）" : ""}。`,
+			);
+		}
+	}
 	return `${lines.join("\n")}\n`;
 }
 
 function runSeats(options) {
 	const { environment } = buildReviewerEnvironment(process.env);
-	const report = summarizeSeats(environment);
+	const report = summarizeSeats(environment, {
+		excludeModel: options["exclude-model"] ?? null,
+		forceRefresh: Boolean(options["force-recheck-seat"]),
+	});
 	process.stdout.write(options.json ? `${JSON.stringify(report, null, "\t")}\n` : renderSeatsMarkdown(report));
 	return 0;
 }
@@ -1549,6 +2792,7 @@ const SUBCOMMAND_OPTIONS = {
 			"profile",
 			"model",
 			"effort",
+			"exclude-model",
 			"claude-permission-mode",
 			"recheck-justification",
 		],
@@ -1556,7 +2800,7 @@ const SUBCOMMAND_OPTIONS = {
 	},
 	resume: { values: ["seat-dir", "message-file"], flags: ["dry-run"] },
 	summary: { values: ["round-dir", "min-delivered"], flags: ["json"] },
-	seats: { values: [], flags: ["json"] },
+	seats: { values: ["exclude-model"], flags: ["json", "force-recheck-seat"] },
 };
 
 export function parseArguments(argv) {

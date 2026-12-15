@@ -14,19 +14,22 @@
 - 额度、登录、认证失败记为 `unavailable`，只对 CLI 自己报的错误与 stderr 判断；报告正文与 agy 被拒命令的文字里出现额度、401 等词都不算。
 - 席位表的耗时是各次调用运行时长之和，不含中断到续接之间的空闲。用量或费用缺了某次调用时显示「≥」，全部未知显示 unknown，不记作 0。
 - 启动器在子进程结束前退出时，`resume` 从已落盘的输出补回会话 ID，以当前工作树补算那次调用的结束指纹，并把它记为中断。
-- `node "$L" seats [--json]` 只读列出各席默认/补位模型、本机禁用、PATH 可达性与按席位+模型隔离的临时不可用缓存状态。本机长期不用的席位可写入 `~/.local/share/cline-kanban/rvf-reviewer-preferences.json`（可用 `KANBAN_RVF_REVIEWER_PREFERENCES_PATH` 覆盖）的 `disabledSeats`（对象或字符串数组）；命中禁用时 `launch` 直接落盘 `unavailable` 且不写临时缓存，传 `--force-recheck-seat` 可临时复探。
+- `node "$L" seats [--exclude-model <model>] [--force-recheck-seat] [--json]` 只读列出各席动态解析的默认/补位模型、模型来源（`dynamic` / `fallback`）、配置滞后提示、本机禁用、PATH 可达性与按席位+模型隔离的临时不可用缓存状态；传入 `--exclude-model` 时按模型家族排除主 Agent 自审，并自动推荐 ≥2 席异模型组合（跨 provider 优先，不足时优先从未入席可用 provider 补入当代不同模型家族）。动态模型探测缓存默认 10 分钟（`~/.cline/kanban-test-ephemeral/rvf-model-discovery-cache.json`，可用 `KANBAN_RVF_MODEL_DISCOVERY_CACHE_PATH`、`KANBAN_RVF_MODEL_DISCOVERY_TTL_MS`、`KANBAN_RVF_MODEL_DISCOVERY_TIMEOUT_MS` 覆盖），离线或探测失败自动回退到当代基线常量。本机长期不用的席位可写入 `~/.local/share/cline-kanban/rvf-reviewer-preferences.json`（可用 `KANBAN_RVF_REVIEWER_PREFERENCES_PATH` 覆盖）的 `disabledSeats`（对象或字符串数组）；命中禁用时 `launch` 直接落盘 `unavailable` 且不写临时缓存，传 `--force-recheck-seat` 可临时复探并跳过模型缓存。
 
 ## Codex · 默认模型（跟随 CLI / `~/.codex/config.toml` 配置）
 
-- 启动：`codex exec -c project_doc_max_bytes=65536 --json -o <last-message> -s workspace-write -C <工作树> <prompt>`。默认不写死 `-m` 与 `model_reasoning_effort`，直接沿用本机 Codex 默认配置（例如 `~/.codex/config.toml` 中的 `gpt-6.3-astra`），并优先选用版本高于 `PATH` 的受管二进制 `~/.codex/packages/app-server-daemon/current/bin/codex`。传 `--profile backup` 时切换为异构补位模型 `gpt-6.2-astra · high`；也可传 `--model` / `--effort` 显式覆盖，`resume` 会沿用 `meta.json` 记录的实配模型与 effort。
+- 启动：`codex exec -c project_doc_max_bytes=65536 --json -o <last-message> -s workspace-write -C <工作树> <prompt>`。默认不写死 `-m` 与 `model_reasoning_effort`，直接沿用本机 Codex 默认配置（例如 `~/.codex/config.toml` 中的 `gpt-6.3-astra`），并优先选用版本高于 `PATH` 的受管二进制 `~/.codex/packages/app-server-daemon/current/bin/codex`。脚本只读解析 `$CODEX_HOME/models_cache.json` 计算最高当代版本（按 `[major, minor]` 严格过滤）：**已彻底移除上一代 `gpt-6.2-astra`/`gpt-6.2-sol` 补位硬编码**，仅当缓存中存在同代不同模型家族（如未来同属最高当代的另一家族）时 `--profile backup` 才提供 Codex 补位，否则直接报错并引导改用其他可用 provider 的当代异家族补位（如 `agy --profile backup`）。若 `config.toml` 固定了低于缓存最高当代的旧模型，`seats` 会输出配置滞后提示。也可传 `--model` / `--effort` 显式覆盖，`resume` 会沿用 `meta.json` 记录的实配模型与 effort。
 - 本仓库的 AGENTS.md 超过 Codex 默认的 32 KiB 项目说明预算，不加 `project_doc_max_bytes` 会被截断（事件流里出现一条 `type: "error"` 的 item，只是警告）。
 - `--json` 事件：`thread.started.thread_id` 是会话 ID，`turn.completed.usage` 给 token（`input_tokens` 含缓存），`-o` 文件是最后一条消息。顶层 `type: "error"`（例如流式重连）只记为警告，`turn.failed` 才算失败。事件里没有模型，实测模型与 effort 读该会话 rollout（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`）的 `turn_context`。
 - 续接：`codex exec resume -m … -c … -c sandbox_mode="workspace-write" --json -o <file> <id> <消息>`。`resume` 不接受 `-s`。
 - workspace-write 沙箱无网络且在 macOS Seatbelt 下阻断 Chromium / WebKit 所需的 Mach 端口与 LaunchServices 注册（`MachPortRendezvousServer`、`HIServices._RegisterApplication`），写仓库外目录、SQLite 锁与本地端口监听可能报 EPERM，启动 Chrome / Playwright / `chrome-headless-shell` 会在启动或退出阶段触发 `SIGABRT`/`SIGTRAP`（即便加 `--single-process` 绕过部分启动失败，退出仍会 `SIGTRAP`）并在宿主机弹出「意外退出」窗口。脚本在 codex 席的 prompt 与续接消息末尾附一段运行环境说明，明确禁止在沙箱内启动真实浏览器（含 `npm --prefix web-ui run e2e`、`playwright test`、`chromium.launch` / `webkit.launch` 及拉起真实浏览器的 `test/integration/` 用例；不涉及审核内容）；审核者据此报的 EPERM 等沙箱失败或记入「未检查部分」的真浏览器核验项，由主 agent 在沙箱外复现与补跑。
 
-## Antigravity · Gemini 4 Neon · xhigh
+## Antigravity · 动态当代 Gemini（当前基线：4 Neon · xhigh / 补位 4 Carbon · high）
 
-- 启动：`agy --model gemini-4-neon-xhigh --effort xhigh --mode plan --settings <会话设置> --output-format stream-json -p <prompt>`。模型名已含 effort，传别的 `--effort` 会直接报错；通过 `--model` 覆写且省略 `--effort` 时自动对齐尾部 effort，若显式 `--effort` 与模型尾缀冲突则在启动前拒绝。
+- 启动：`agy --model <动态解析模型> --effort <effort> --mode plan --settings <会话设置> --output-format stream-json -p <prompt>`。启动器通过只读运行 `agy models`（带 10 分钟 TTL 本地缓存，探测失败或离线时安全回退到 `gemini-4-neon-xhigh` / `gemini-4-carbon-high`）解析原生带版本号 Gemini 模型（排除 orchestrator 与代理 Claude 模型），按数值代际自动跟进最新当代，并在同家族内选择最高可用 effort（`max > xhigh > high > medium > low`）：
+  - 默认席（`--profile default`）：当代首选家族最高档（`neon` 优先，当前为 `gemini-4-neon-xhigh`）。
+  - 补位席（`--profile backup`）：同代异家族最高档（默认 `carbon` 对照 `neon`，当前为 `gemini-4-carbon-high`；若传入 `--exclude-model <carbon 模型>` 则自动对调选 `neon` 最高档）。
+- 模型名已含 effort，传别的 `--effort` 会直接报错；通过 `--model` 覆写且省略 `--effort` 时自动对齐尾部 effort，若显式 `--effort` 与模型尾缀冲突则在启动前拒绝。
 - 无头模式不能弹授权：未放行的读文件或命令会被自动拒绝，回合随即以空回复结束，`result.status` 仍是 `SUCCESS`，`result.denied_actions` 列出被拒的权限。过去 Neon 首发几乎必败，主要就是这个原因。脚本把被拒的具体命令写进中断原因；有被拒记录时，已有的半段回复不算交付。
 - 会话设置（`--settings`，只对本次会话生效、不落盘）：`trustedWorkspaces` 为用户设置里的列表加上本工作树；`permissions.allow` 放读文件、列目录、搜索类工具（各带 `(*)`、`(**)` 形式）和一组命令。命令规则写成 `command(<程序与子命令>)`，按词前缀匹配，不支持 `*` 通配；`&&` 与管道里每一段都放行时整条命令可以运行。
 - 这组命令只表达只读意图，**不是强制边界**：`git diff/log/show --output=<file>` 仍能写文件，`permissions.deny` 不生效，`--sandbox` 会因 `(**)` 规则报错。控制手段是 plan 模式、prompt 约束和工作树指纹。会执行任意程序或会挂起的命令（`rg --pre`、`git grep -O`、`tail -f`、`sed`、`find`）不放行；测试命令会执行候选工作树里的代码，也不放行，agy 席只做静态审核。
