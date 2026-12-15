@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { describeDailyWorkProgressTokenUsageProvider } from "@/components/daily-work-progress-token-usage";
+import {
+	calculateDailyWorkProgressProviderShares,
+	describeDailyWorkProgressTokenUsageProvider,
+	formatDailyWorkProgressCacheHitRate,
+} from "@/components/daily-work-progress-token-usage";
 import { summarizeDailyWorkProgressTokenUsageWindow } from "@/hooks/use-daily-work-progress-token-usage";
 import type { RuntimeDailyWorkProgressTokenUsageSummary } from "@/runtime/types";
 
@@ -120,5 +124,39 @@ describe("token 滚动窗口", () => {
 			"Kimi 自定义",
 			"oh-my-pi",
 		]);
+	});
+});
+
+describe("token 缓存命中率与 Provider 占比", () => {
+	it("按全部输入计算缓存命中率并处理边界值", () => {
+		expect(formatDailyWorkProgressCacheHitRate(0, 0)).toBeNull();
+		expect(formatDailyWorkProgressCacheHitRate(1000, 0)).toBe("0%");
+		expect(formatDailyWorkProgressCacheHitRate(0, 1000)).toBe("100%");
+		expect(formatDailyWorkProgressCacheHitRate(10_000, 10)).toBe("<1%");
+		expect(formatDailyWorkProgressCacheHitRate(10, 10_000)).toBe(">99%");
+		expect(formatDailyWorkProgressCacheHitRate(1_200_000, 46_000_000)).toBe("97%");
+	});
+	it("全部已定价时按等效费用计算占比，存在未定价用量或总费用为 0 时回退按 token 总量", () => {
+		expect(
+			calculateDailyWorkProgressProviderShares([
+				{ estimatedCostUsd: 30, totalTokens: 100, unpricedTokens: 0 },
+				{ estimatedCostUsd: 10, totalTokens: 900, unpricedTokens: 0 },
+			]),
+		).toEqual({ basis: "cost", shares: [75, 25] });
+		expect(
+			calculateDailyWorkProgressProviderShares([
+				{ estimatedCostUsd: 0.1, totalTokens: 100, unpricedTokens: 0 },
+				{ estimatedCostUsd: 0, totalTokens: 900, unpricedTokens: 900 },
+			]),
+		).toEqual({ basis: "tokens", shares: [10, 90] });
+		expect(
+			calculateDailyWorkProgressProviderShares([
+				{ estimatedCostUsd: 0, totalTokens: 300, unpricedTokens: 300 },
+				{ estimatedCostUsd: 0, totalTokens: 100, unpricedTokens: 100 },
+			]),
+		).toEqual({ basis: "tokens", shares: [75, 25] });
+		expect(
+			calculateDailyWorkProgressProviderShares([{ estimatedCostUsd: 0, totalTokens: 0, unpricedTokens: 0 }]),
+		).toEqual({ basis: "tokens", shares: [0] });
 	});
 });
