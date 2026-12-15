@@ -9,6 +9,7 @@ import type { RuntimeBoardData, RuntimeHookIngestRequest } from "../../src/core/
 import { setTaskCardShelvingState } from "../../src/core/task-shelving-state";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	sigkillChildProcessAndWaitForExit,
@@ -36,7 +37,7 @@ describe.skipIf(!cliPath)("完成事件在真实运行时强杀后的自动对�
 		await mkdir(binaries);
 		await writeFile(
 			join(binaries, "claude"),
-			`#!${process.execPath}\nif(process.argv.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');else{process.stdout.write('Claude Code\\n❯ ');process.stdin.resume();setInterval(()=>{},1000)}\n`,
+			`${nodeScriptHeader()}\nif(process.argv.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');else{process.stdout.write('Claude Code\\n❯ ');process.stdin.resume();setInterval(()=>{},1000)}\n`,
 			{ mode: 0o755 },
 		);
 		const faultMarker = join(fixture.fixtureRootDirectoryPath, "snapshot-write-fault-enabled");

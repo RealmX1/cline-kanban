@@ -20,6 +20,7 @@ import {
 	forkAntigravityNativeConversationSession,
 } from "../../../src/terminal/antigravity-native-session-fork";
 import { NonRetryableAgentSessionLaunchPreparationError } from "../../../src/terminal/non-retryable-agent-session-launch-preparation-error";
+import { nodeScriptHeader } from "../../utilities/node-script-header";
 
 const PARENT_UUID = "11111111-2222-4333-8444-555555555555";
 const CHILD_UUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -60,7 +61,7 @@ function createFakeAgyHarness(options: FakeAgyHarnessOptions) {
 	const grandchildPidPath = join(root, "grandchild.pid");
 	const fakeBinaryPath = join(root, "fake-agy");
 	const childId = options.childId ?? CHILD_UUID;
-	const script = `#!${process.execPath}
+	const script = `${nodeScriptHeader()}
 const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");

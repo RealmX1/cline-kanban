@@ -5,6 +5,7 @@ import { buildAllProjectsTaskGroupQueryResult } from "../../src/core/all-project
 import { lockedFileSystem } from "../../src/fs/locked-file-system";
 import { loadWorkspaceContext } from "../../src/state/workspace-state";
 import type { Browser } from "../../web-ui/node_modules/playwright-core";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -47,7 +48,7 @@ it.skipIf(!packagedCliPath)(
 		mkdirSync(isolatedAgentExecutableDirectory, { recursive: true });
 		writeFileSync(
 			join(isolatedAgentExecutableDirectory, "claude"),
-			`#!${process.execPath}\nif(process.argv.includes('--version'))process.stdout.write('2.1.0 (Claude Code)\\n');else if(process.argv.includes('--help'))process.stdout.write('--settings --session-id --model');else{process.stdout.write('Claude Code v2.1.0\\n> ');process.stdin.resume();setInterval(()=>{},1000);}\n`,
+			`${nodeScriptHeader()}\nif(process.argv.includes('--version'))process.stdout.write('2.1.0 (Claude Code)\\n');else if(process.argv.includes('--help'))process.stdout.write('--settings --session-id --model');else{process.stdout.write('Claude Code v2.1.0\\n> ');process.stdin.resume();setInterval(()=>{},1000);}\n`,
 			{ mode: 0o700 },
 		);
 		browserFixture.environment.PATH = `${isolatedAgentExecutableDirectory}:/usr/bin:/bin:/usr/sbin:/sbin`;

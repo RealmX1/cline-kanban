@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadWorkspaceContext } from "../../src/state/workspace-state";
 import type { Browser } from "../../web-ui/node_modules/playwright-core";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -88,7 +89,7 @@ it.skipIf(!packagedCliPath)(
 		writeFileSync(launchLog, "");
 		writeFileSync(
 			join(fakeAgentDirectory, "claude"),
-			`#!${process.execPath}\nconst fs=require('node:fs');if(process.argv.includes('--version'))process.stdout.write('2.1.0 (Claude Code)\\n');else if(process.argv.includes('--help'))process.stdout.write('--settings --session-id --model');else{fs.appendFileSync(${JSON.stringify(launchLog)},'launch\\n');fs.appendFileSync(${JSON.stringify(deliveredInputLog)},JSON.stringify(process.argv)+'\\n');process.stdin.on('data',(chunk)=>fs.appendFileSync(${JSON.stringify(deliveredInputLog)},chunk));process.stdout.write('Claude Code v2.1.0\\n> ');process.stdin.resume();setInterval(()=>{},1000);}\n`,
+			`${nodeScriptHeader()}\nconst fs=require('node:fs');if(process.argv.includes('--version'))process.stdout.write('2.1.0 (Claude Code)\\n');else if(process.argv.includes('--help'))process.stdout.write('--settings --session-id --model');else{fs.appendFileSync(${JSON.stringify(launchLog)},'launch\\n');fs.appendFileSync(${JSON.stringify(deliveredInputLog)},JSON.stringify(process.argv)+'\\n');process.stdin.on('data',(chunk)=>fs.appendFileSync(${JSON.stringify(deliveredInputLog)},chunk));process.stdout.write('Claude Code v2.1.0\\n> ');process.stdin.resume();setInterval(()=>{},1000);}\n`,
 			{ mode: 0o700 },
 		);
 		h.environment.PATH = `${fakeAgentDirectory}:/usr/bin:/bin:/usr/sbin:/sbin`;

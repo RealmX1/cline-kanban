@@ -26,6 +26,7 @@ import {
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	computeValidationRuntimeEnvironment,
+	findActiveOptInRootTestEnvironmentVariables,
 	recordSharedValidationReceipt,
 	resolveGitCommonDirectory,
 } from "../../../src/validation-cache/shared-validation-receipt-store";
@@ -95,6 +96,14 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		};
 	}
 
+	// 部署进程会注入服务路径等变量，真实列车对未知开关拒签根测试收据。
+	// 仅为模拟默认列车的临时仓库隔离这些开关，专项用例再显式注入。
+	function defaultTrainEnv(fixture: IsolatedGitTestWorkspaceFixture) {
+		const env = fixture.createIsolatedChildProcessEnvironment({}, { independentPtyHostLaunchIsExcluded: true });
+		for (const key of findActiveOptInRootTestEnvironmentVariables(env)) delete env[key];
+		return env;
+	}
+
 	function runPreparerInspect(
 		fixture: IsolatedGitTestWorkspaceFixture,
 		root: string,
@@ -121,7 +130,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 				"--inspect-only",
 				...evidencePaths.flatMap((p) => ["--source-validation-evidence-file-path", p]),
 			],
-			{ env: fixture.createIsolatedChildProcessEnvironment() },
+			{ env: defaultTrainEnv(fixture) },
 		);
 		const report = JSON.parse(
 			readFileSync(join(outputDir, "source-validation-evidence-reuse-report.json"), "utf8"),
@@ -132,10 +141,12 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 	}
 
 	it("多提交合批推进水位、同提交 0 秒短路、纯后端新提交 0 秒复用 web:test 且失败时不推进水位", async () => {
-		const { repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const env = defaultTrainEnv(fixture);
 		const executedStages: string[] = [];
 
 		const run1 = await runMainlineTestTrain({
+			env,
 			repositoryPath: root,
 			baseRef: "main",
 			stateRootDirectory: stateRoot,
@@ -153,6 +164,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		// 同提交再次运行 → already_green
 		executedStages.length = 0;
 		const run2 = await runMainlineTestTrain({
+			env,
 			repositoryPath: root,
 			baseRef: "main",
 			stateRootDirectory: stateRoot,
@@ -177,6 +189,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 			authorAndCommitterIsoDate: "2026-12-10T01:10:00Z",
 		});
 		const run3 = await runMainlineTestTrain({
+			env,
 			repositoryPath: root,
 			baseRef: "main",
 			stateRootDirectory: stateRoot,
@@ -196,6 +209,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 4;\n");
 		repo.commitAllRepositoryFilesAtDate({ message: "broken 4", authorAndCommitterIsoDate: "2026-12-10T01:15:00Z" });
 		const run4 = await runMainlineTestTrain({
+			env,
 			repositoryPath: root,
 			baseRef: "main",
 			stateRootDirectory: stateRoot,
@@ -237,6 +251,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		expect(
 			(
 				await runMainlineTestTrain({
+					env: defaultTrainEnv(fixture),
 					repositoryPath: root,
 					baseRef: "main",
 					stateRootDirectory: stateRoot,
@@ -247,6 +262,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		if (heldLock.acquired) await heldLock.release();
 
 		const trainRun = await runMainlineTestTrain({
+			env: defaultTrainEnv(fixture),
 			repositoryPath: root,
 			baseRef: "main",
 			stateRootDirectory: stateRoot,
@@ -432,6 +448,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		expect(
 			(
 				await runMainlineTestTrain({
+					env: defaultTrainEnv(fixture),
 					repositoryPath: root,
 					baseRef: "main",
 					stages: ["lint"],
@@ -449,6 +466,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		// 2. onFailureInsideLock 持有单飞锁
 		let lockHeld = false;
 		const failedRun = await runMainlineTestTrain({
+			env: defaultTrainEnv(fixture),
 			repositoryPath: root,
 			baseRef: "main",
 			stateRootDirectory: stateRoot,
@@ -551,6 +569,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		const bounceState = join(fixture.fixtureRootDirectoryPath, "bounce-state");
 		let tcCalls = 0;
 		const bounceRun = await runMainlineTestTrain({
+			env: defaultTrainEnv(fixture),
 			repositoryPath: root,
 			baseRef: "main",
 			stateRootDirectory: bounceState,
@@ -667,6 +686,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 			authorAndCommitterIsoDate: "2026-12-10T02:10:00Z",
 		});
 		const fbRun = await runMainlineTestTrain({
+			env: defaultTrainEnv(fb.fixture),
 			repositoryPath: fb.root,
 			baseRef: "main",
 			stateRootDirectory: fb.stateRoot,
@@ -700,7 +720,10 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 			stages: ["root-tests"],
 			stateRootDirectory: optInFixture.stateRoot,
 			receiptStoreRootDirectory: optInFixture.receiptRoot,
-			env: { ...process.env, KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY: "/usr/local/bin/codex" },
+			env: {
+				...defaultTrainEnv(optInFixture.fixture),
+				KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY: "/usr/local/bin/codex",
+			},
 			stageExecutor: async () => {
 				optInRootExecuted += 1;
 				return { exitCode: 0, stdout: "ran-opt-in\n", stderr: "", durationMs: 5 };
@@ -741,6 +764,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		});
 		let webExecutedAfterFullFail = 0;
 		const webCrossScopeRun = await runMainlineTestTrain({
+			env: defaultTrainEnv(optInFixture.fixture),
 			repositoryPath: optInFixture.root,
 			baseRef: "main",
 			stages: ["web:test"],
@@ -841,7 +865,7 @@ process.exit(exitCode);
 		writeFileSync(join(fakeBinDir, "npm.cmd"), `@"${process.execPath}" "${mockScriptPath}" %*\r\n`);
 
 		const fakeEnv: NodeJS.ProcessEnv = {
-			...process.env,
+			...defaultTrainEnv(fixture),
 			PATH: `${fakeBinDir}${delimiter}${process.env.PATH ?? ""}`,
 			[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR]: "high",
 		};

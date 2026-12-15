@@ -18,6 +18,7 @@ import {
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { Browser, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -99,7 +100,7 @@ it.skipIf(!packagedCliPath).each([
 		mkdirSync(evidenceDirectory, { recursive: true });
 		const fakeAgentBinaryDirectory = join(fixture.fixtureRootDirectoryPath, "isolated-agent-binaries");
 		mkdirSync(fakeAgentBinaryDirectory);
-		const fakeAgentProgram = String.raw`#!${process.execPath}
+		const fakeAgentProgram = String.raw`${nodeScriptHeader()}
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');

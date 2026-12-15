@@ -11,6 +11,7 @@ import { loadWorkspaceContext, loadWorkspaceState, saveWorkspaceState } from "..
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import { type BrowserContext, chromium } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -100,7 +101,7 @@ describe.skipIf(!baselineCliPath || !candidateCliPath || !evidenceDirectory)(
 			await mkdir(binaries);
 			await writeFile(
 				join(binaries, "claude"),
-				`#!${process.execPath}
+				`${nodeScriptHeader()}
 const fs=require('node:fs'),crypto=require('node:crypto');const args=process.argv.slice(2);
 if(args.includes('--version'))process.stdout.write('2.1.23 (Claude Code)\\n');else{
  const position=args.indexOf('--session-id');const id=position>=0?args[position+1]:crypto.randomUUID();let parent=crypto.randomUUID();

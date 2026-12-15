@@ -26,6 +26,7 @@ import {
 	compressedCodexTranscriptFixtureBytes,
 	compressedCodexTranscriptFixtureNativeSessionId,
 } from "../../utilities/codex-native-resume-compressed-transcript-fixtures";
+import { nodeScriptHeader } from "../../utilities/node-script-header";
 
 const prepareLaunch = vi.hoisted(() => vi.fn());
 const readOwnedIdentity = vi.hoisted(() => vi.fn());
@@ -952,7 +953,7 @@ describe("任务会话的原生身份补证恢复", () => {
 			const isolatedCodexNativeIdentityRecoveryExecutable = join(isolatedHome, "codex-native-identity-recovery");
 			await writeFile(
 				isolatedCodexNativeIdentityRecoveryExecutable,
-				`#!${process.execPath}\nif (process.argv[2] === '--version') process.stdout.write('codex-cli identity-recovery-fixture'); else process.exitCode = 1;\n`,
+				`${nodeScriptHeader()}\nif (process.argv[2] === '--version') process.stdout.write('codex-cli identity-recovery-fixture'); else process.exitCode = 1;\n`,
 				{ mode: 0o700 },
 			);
 

@@ -10,6 +10,7 @@ import {
 	type IsolatedGitTestRepository,
 	type IsolatedGitTestWorkspaceFixture,
 } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 
 const launcherScriptPath = fileURLToPath(
 	new URL(
@@ -178,7 +179,7 @@ function createLauncherHarness(fixture: IsolatedGitTestWorkspaceFixture): Launch
 	}
 	for (const harnessName of ["codex", "agy", "claude"]) {
 		const executablePath = join(binDirectoryPath, harnessName);
-		writeFileSync(executablePath, `#!${process.execPath}\n${FAKE_HARNESS_SOURCE}`);
+		writeFileSync(executablePath, `${nodeScriptHeader()}\n${FAKE_HARNESS_SOURCE}`);
 		chmodSync(executablePath, 0o755);
 	}
 	const antigravitySettingsDirectoryPath = join(fixture.isolatedHomeDirectoryPath, ".gemini", "antigravity-cli");

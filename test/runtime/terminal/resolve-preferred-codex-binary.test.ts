@@ -22,6 +22,7 @@ import { readCodexCliVersionForPeerTaskClaimPreview } from "../../../src/peer-ka
 import { clearCachedAgentCliCapabilityProbeOutcomes } from "../../../src/terminal/agent-cli-capability-probe-runner";
 import { prepareAgentLaunch } from "../../../src/terminal/agent-session-adapters";
 import { getTerminalAgentModelSelectionOptions } from "../../../src/terminal/terminal-agent-model-selection";
+import { nodeScriptHeader } from "../../utilities/node-script-header";
 
 const tempRoots: string[] = [];
 const preparedControlHostLaunches: PreparedCodexNativeSessionControlHostLaunch[] = [];
@@ -560,7 +561,7 @@ describe.skipIf(process.platform === "win32")("受管 CODEX_HOME 与版本漂移
 		await isolateLockedFileSystemInsideRoot(fixture.root);
 		vi.stubEnv("HOME", fixture.homeDir);
 
-		const standaloneScript = `#!${process.execPath}
+		const standaloneScript = `${nodeScriptHeader()}
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
   process.stdout.write("codex-cli 0.172.0\\n");
@@ -588,7 +589,7 @@ if (args.includes("app-server") && args.includes("--stdio")) {
 }
 `;
 		const daemonVersionProbeLogPath = join(fixture.root, "daemon-version-probe.log");
-		const daemon0177Script = `#!${process.execPath}
+		const daemon0177Script = `${nodeScriptHeader()}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args[0] === "--version") {

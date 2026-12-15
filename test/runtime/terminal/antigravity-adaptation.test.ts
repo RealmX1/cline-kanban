@@ -68,6 +68,7 @@ import {
 	type IsolatedGitTestWorkspaceFixture,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import { nodeScriptHeader } from "../../utilities/node-script-header";
 
 vi.mock("../../../src/diagnostics/task-session-start-diagnostics-logger", async (importOriginal) => ({
 	...(await importOriginal<typeof TaskSessionStartDiagnosticsModule>()),
@@ -1842,7 +1843,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		];
 		writeFileSync(
 			fakeAgyPath,
-			`#!${process.execPath}
+			`${nodeScriptHeader()}
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
@@ -2498,7 +2499,7 @@ rl.on("close", () => process.exit(0));
 		const fakeAgyPath = join(home, "fake-agy-task-init-fork");
 		writeFileSync(
 			fakeAgyPath,
-			`#!${process.execPath}
+			`${nodeScriptHeader()}
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");

@@ -9,6 +9,7 @@ import { applyQueuedTaskPromptDeliveryMutation } from "../../src/state/queued-ta
 import { getWorkspaceDirectoryPath, loadWorkspaceContext, saveWorkspaceState } from "../../src/state/workspace-state";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
@@ -174,7 +175,7 @@ it.skipIf(!process.env.KANBAN_RETIRED_RVF_HISTORY_PACKAGED_RUNTIME_CLI_PATH)(
 		await mkdir(agentExecutablesDirectory);
 		await writeFile(
 			join(agentExecutablesDirectory, "codex"),
-			`#!${process.execPath}\nconst {appendFileSync}=require('node:fs'); if(process.argv.some(value=>['app-server','resume','fork'].includes(value))) appendFileSync(${JSON.stringify(unexpectedAgentAttemptsPath)}, JSON.stringify(process.argv.slice(2))+'\\n'); process.stdout.write('codex-cli 0.0.0\\n');\n`,
+			`${nodeScriptHeader()}\nconst {appendFileSync}=require('node:fs'); if(process.argv.some(value=>['app-server','resume','fork'].includes(value))) appendFileSync(${JSON.stringify(unexpectedAgentAttemptsPath)}, JSON.stringify(process.argv.slice(2))+'\\n'); process.stdout.write('codex-cli 0.0.0\\n');\n`,
 			{ mode: 0o700 },
 		);
 		const refsBefore = repository.runGit(["show-ref"]).stdout;

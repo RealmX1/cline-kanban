@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
 import { freezeIndependentTaskConversationSeed } from "../../../src/independent-task-creation/native-conversation-seed";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../../utilities/node-script-header";
 
 const mocked = vi.hoisted(() => ({
 	request: vi.fn(),
@@ -175,7 +176,7 @@ describe("固定独立任务的原生历史", () => {
 		const fakeAgyPath = join(home, "fake-agy-seed");
 		writeFileSync(
 			fakeAgyPath,
-			`#!${process.execPath}
+			`${nodeScriptHeader()}
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
