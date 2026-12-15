@@ -9,6 +9,9 @@ import {
 	createDefaultRuntimeIdleContextCompactionConfig,
 	DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW,
+	DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT,
+	DEFAULT_CODEX_MODEL_CONTEXT_WINDOW,
 	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	type RuntimeAgentId,
 	type RuntimeAgentSessionPtyHostEnablementPreference,
@@ -24,10 +27,14 @@ import {
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
 	runtimeAgentWorkspaceTrustPolicySchema,
 	runtimeAntigravityAutoCompactOverrideSchema,
+	runtimeClaudeAutoCompactWindowSchema,
+	runtimeCodexAutoCompactTokenLimitSchema,
+	runtimeCodexModelContextWindowSchema,
 	runtimeIdleContextCompactionConfigSchema,
 } from "../core/api-contract";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import { detectInstalledCommands } from "../terminal/agent-registry";
+import { readAmbientCodexContextWindowAutoCompactConfigSync } from "../terminal/codex-context-window-auto-compact-config";
 import { areRuntimeProjectShortcutsEqual } from "./shortcut-utils";
 import {
 	areUserInterfacePreferencesSharedAcrossBrowserOriginsEqual,
@@ -46,6 +53,9 @@ interface RuntimeGlobalConfigFileShape {
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
+	codexModelContextWindow?: number | null;
+	codexAutoCompactTokenLimit?: number | null;
+	claudeAutoCompactWindow?: number | null;
 	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -80,6 +90,12 @@ export interface RuntimeConfigState {
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
+	codexModelContextWindow?: number | null;
+	codexModelContextWindowExplicitlyConfigured?: boolean;
+	codexAutoCompactTokenLimit?: number | null;
+	codexAutoCompactTokenLimitExplicitlyConfigured?: boolean;
+	claudeAutoCompactWindow?: number | null;
+	claudeAutoCompactWindowExplicitlyConfigured?: boolean;
 	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault: boolean;
 	ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
@@ -105,6 +121,9 @@ export interface RuntimeConfigUpdateInput {
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
+	codexModelContextWindow?: number | null;
+	codexAutoCompactTokenLimit?: number | null;
+	claudeAutoCompactWindow?: number | null;
 	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -362,8 +381,53 @@ export interface ResolvedAntigravityAutoCompactOverrideSetting {
 	explicitlyConfigured: boolean;
 }
 
+export interface ResolvedCodexContextWindowAutoCompactSetting {
+	modelContextWindow: {
+		value: number | null;
+		explicitlyConfigured: boolean;
+	};
+	autoCompactTokenLimit: {
+		value: number | null;
+		explicitlyConfigured: boolean;
+	};
+}
+
+export interface ResolvedClaudeAutoCompactWindowSetting {
+	value: number | null;
+	explicitlyConfigured: boolean;
+}
+
 function parseAntigravityAutoCompactOverride(value: unknown): string | null {
 	return runtimeAntigravityAutoCompactOverrideSchema.nullable().parse(value);
+}
+
+function parseCodexModelContextWindow(value: unknown): number | null {
+	return runtimeCodexModelContextWindowSchema.nullable().parse(value);
+}
+
+function parseCodexAutoCompactTokenLimit(value: unknown): number | null {
+	return runtimeCodexAutoCompactTokenLimitSchema.nullable().parse(value);
+}
+
+function parseClaudeAutoCompactWindow(value: unknown): number | null {
+	return runtimeClaudeAutoCompactWindowSchema.nullable().parse(value);
+}
+
+function assertValidExplicitCodexContextWindowAndAutoCompactLimit(input: {
+	modelContextWindow: number | null;
+	modelContextWindowExplicitlyConfigured: boolean;
+	autoCompactTokenLimit: number | null;
+	autoCompactTokenLimitExplicitlyConfigured: boolean;
+}): void {
+	if (!input.autoCompactTokenLimitExplicitlyConfigured || typeof input.autoCompactTokenLimit !== "number") {
+		return;
+	}
+	const effectiveModelContextWindow = input.modelContextWindowExplicitlyConfigured
+		? input.modelContextWindow
+		: (readAmbientCodexContextWindowAutoCompactConfigSync().modelContextWindow ?? DEFAULT_CODEX_MODEL_CONTEXT_WINDOW);
+	if (typeof effectiveModelContextWindow === "number" && input.autoCompactTokenLimit > effectiveModelContextWindow) {
+		throw new Error("Codex auto-compact token limit cannot exceed Codex context window.");
+	}
 }
 
 function normalizeIdleContextCompactionConfig(value: unknown): RuntimeIdleContextCompactionConfig {
@@ -426,6 +490,37 @@ export async function readAntigravityAutoCompactOverrideSetting(): Promise<Resol
 		value: explicitlyConfigured
 			? parseAntigravityAutoCompactOverride(config?.antigravityAutoCompactOverride)
 			: DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+		explicitlyConfigured,
+	};
+}
+
+export async function readCodexContextWindowAutoCompactSetting(): Promise<ResolvedCodexContextWindowAutoCompactSetting> {
+	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	const modelContextWindowExplicitlyConfigured = hasOwnKey(config, "codexModelContextWindow");
+	const autoCompactTokenLimitExplicitlyConfigured = hasOwnKey(config, "codexAutoCompactTokenLimit");
+	return {
+		modelContextWindow: {
+			value: modelContextWindowExplicitlyConfigured
+				? parseCodexModelContextWindow(config?.codexModelContextWindow)
+				: DEFAULT_CODEX_MODEL_CONTEXT_WINDOW,
+			explicitlyConfigured: modelContextWindowExplicitlyConfigured,
+		},
+		autoCompactTokenLimit: {
+			value: autoCompactTokenLimitExplicitlyConfigured
+				? parseCodexAutoCompactTokenLimit(config?.codexAutoCompactTokenLimit)
+				: DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT,
+			explicitlyConfigured: autoCompactTokenLimitExplicitlyConfigured,
+		},
+	};
+}
+
+export async function readClaudeAutoCompactWindowSetting(): Promise<ResolvedClaudeAutoCompactWindowSetting> {
+	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	const explicitlyConfigured = hasOwnKey(config, "claudeAutoCompactWindow");
+	return {
+		value: explicitlyConfigured
+			? parseClaudeAutoCompactWindow(config?.claudeAutoCompactWindow)
+			: DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW,
 		explicitlyConfigured,
 	};
 }
@@ -505,6 +600,18 @@ function toRuntimeConfigState({
 	const antigravityAutoCompactOverride = antigravityAutoCompactOverrideExplicitlyConfigured
 		? parseAntigravityAutoCompactOverride(globalConfig?.antigravityAutoCompactOverride)
 		: DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE;
+	const codexModelContextWindowExplicitlyConfigured = hasOwnKey(globalConfig, "codexModelContextWindow");
+	const codexModelContextWindow = codexModelContextWindowExplicitlyConfigured
+		? parseCodexModelContextWindow(globalConfig?.codexModelContextWindow)
+		: DEFAULT_CODEX_MODEL_CONTEXT_WINDOW;
+	const codexAutoCompactTokenLimitExplicitlyConfigured = hasOwnKey(globalConfig, "codexAutoCompactTokenLimit");
+	const codexAutoCompactTokenLimit = codexAutoCompactTokenLimitExplicitlyConfigured
+		? parseCodexAutoCompactTokenLimit(globalConfig?.codexAutoCompactTokenLimit)
+		: DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT;
+	const claudeAutoCompactWindowExplicitlyConfigured = hasOwnKey(globalConfig, "claudeAutoCompactWindow");
+	const claudeAutoCompactWindow = claudeAutoCompactWindowExplicitlyConfigured
+		? parseClaudeAutoCompactWindow(globalConfig?.claudeAutoCompactWindow)
+		: DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW;
 	return {
 		globalConfigPath,
 		projectConfigPath,
@@ -516,6 +623,12 @@ function toRuntimeConfigState({
 		agentWorkspaceTrustPolicy: normalizeAgentWorkspaceTrustPolicy(globalConfig?.agentWorkspaceTrustPolicy),
 		antigravityAutoCompactOverride,
 		antigravityAutoCompactOverrideExplicitlyConfigured,
+		codexModelContextWindow,
+		codexModelContextWindowExplicitlyConfigured,
+		codexAutoCompactTokenLimit,
+		codexAutoCompactTokenLimitExplicitlyConfigured,
+		claudeAutoCompactWindow,
+		claudeAutoCompactWindowExplicitlyConfigured,
 		idleContextCompaction: normalizeIdleContextCompactionConfig(globalConfig?.idleContextCompaction),
 		selectedAgentId: normalizeAgentId(globalConfig?.selectedAgentId),
 		selectedShortcutLabel: normalizeShortcutLabel(globalConfig?.selectedShortcutLabel),
@@ -589,6 +702,21 @@ async function readRuntimeConfigFile<T>(configPath: string, scope: "global" | "p
 			if ("antigravityAutoCompactOverride" in parsed) {
 				parseAntigravityAutoCompactOverride(parsed.antigravityAutoCompactOverride);
 			}
+			const parsedCodexModelContextWindow =
+				"codexModelContextWindow" in parsed ? parseCodexModelContextWindow(parsed.codexModelContextWindow) : null;
+			const parsedCodexAutoCompactTokenLimit =
+				"codexAutoCompactTokenLimit" in parsed
+					? parseCodexAutoCompactTokenLimit(parsed.codexAutoCompactTokenLimit)
+					: null;
+			assertValidExplicitCodexContextWindowAndAutoCompactLimit({
+				modelContextWindow: parsedCodexModelContextWindow,
+				modelContextWindowExplicitlyConfigured: "codexModelContextWindow" in parsed,
+				autoCompactTokenLimit: parsedCodexAutoCompactTokenLimit,
+				autoCompactTokenLimitExplicitlyConfigured: "codexAutoCompactTokenLimit" in parsed,
+			});
+			if ("claudeAutoCompactWindow" in parsed) {
+				parseClaudeAutoCompactWindow(parsed.claudeAutoCompactWindow);
+			}
 			if ("idleContextCompaction" in parsed) {
 				normalizeIdleContextCompactionConfig(parsed.idleContextCompaction);
 			}
@@ -613,6 +741,9 @@ async function writeRuntimeGlobalConfigFile(
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
 		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
+		codexModelContextWindow?: number | null;
+		codexAutoCompactTokenLimit?: number | null;
+		claudeAutoCompactWindow?: number | null;
 		idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -729,6 +860,39 @@ async function writeRuntimeGlobalConfigFile(
 		payload.antigravityAutoCompactOverride = parseAntigravityAutoCompactOverride(
 			existing?.antigravityAutoCompactOverride,
 		);
+	}
+	const persistedCodexModelContextWindowExplicit =
+		config.codexModelContextWindow !== undefined || hasOwnKey(existing, "codexModelContextWindow");
+	const persistedCodexModelContextWindow =
+		config.codexModelContextWindow !== undefined
+			? parseCodexModelContextWindow(config.codexModelContextWindow)
+			: hasOwnKey(existing, "codexModelContextWindow")
+				? parseCodexModelContextWindow(existing?.codexModelContextWindow)
+				: null;
+	if (persistedCodexModelContextWindowExplicit) {
+		payload.codexModelContextWindow = persistedCodexModelContextWindow;
+	}
+	const persistedCodexAutoCompactTokenLimitExplicit =
+		config.codexAutoCompactTokenLimit !== undefined || hasOwnKey(existing, "codexAutoCompactTokenLimit");
+	const persistedCodexAutoCompactTokenLimit =
+		config.codexAutoCompactTokenLimit !== undefined
+			? parseCodexAutoCompactTokenLimit(config.codexAutoCompactTokenLimit)
+			: hasOwnKey(existing, "codexAutoCompactTokenLimit")
+				? parseCodexAutoCompactTokenLimit(existing?.codexAutoCompactTokenLimit)
+				: null;
+	if (persistedCodexAutoCompactTokenLimitExplicit) {
+		payload.codexAutoCompactTokenLimit = persistedCodexAutoCompactTokenLimit;
+	}
+	assertValidExplicitCodexContextWindowAndAutoCompactLimit({
+		modelContextWindow: persistedCodexModelContextWindow,
+		modelContextWindowExplicitlyConfigured: persistedCodexModelContextWindowExplicit,
+		autoCompactTokenLimit: persistedCodexAutoCompactTokenLimit,
+		autoCompactTokenLimitExplicitlyConfigured: persistedCodexAutoCompactTokenLimitExplicit,
+	});
+	if (config.claudeAutoCompactWindow !== undefined) {
+		payload.claudeAutoCompactWindow = parseClaudeAutoCompactWindow(config.claudeAutoCompactWindow);
+	} else if (hasOwnKey(existing, "claudeAutoCompactWindow")) {
+		payload.claudeAutoCompactWindow = parseClaudeAutoCompactWindow(existing?.claudeAutoCompactWindow);
 	}
 	const idleContextCompaction = normalizeIdleContextCompactionConfig(
 		config.idleContextCompaction ?? existing?.idleContextCompaction,
@@ -903,6 +1067,12 @@ function createRuntimeConfigStateFromValues(input: {
 	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
+	codexModelContextWindow?: number | null;
+	codexModelContextWindowExplicitlyConfigured?: boolean;
+	codexAutoCompactTokenLimit?: number | null;
+	codexAutoCompactTokenLimitExplicitlyConfigured?: boolean;
+	claudeAutoCompactWindow?: number | null;
+	claudeAutoCompactWindowExplicitlyConfigured?: boolean;
 	idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 	newTaskStartInPlanModeByDefault: boolean;
 	ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
@@ -931,6 +1101,21 @@ function createRuntimeConfigStateFromValues(input: {
 		antigravityAutoCompactOverrideExplicitlyConfigured: Boolean(
 			input.antigravityAutoCompactOverrideExplicitlyConfigured,
 		),
+		codexModelContextWindow:
+			input.codexModelContextWindow === undefined
+				? DEFAULT_CODEX_MODEL_CONTEXT_WINDOW
+				: parseCodexModelContextWindow(input.codexModelContextWindow),
+		codexModelContextWindowExplicitlyConfigured: Boolean(input.codexModelContextWindowExplicitlyConfigured),
+		codexAutoCompactTokenLimit:
+			input.codexAutoCompactTokenLimit === undefined
+				? DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT
+				: parseCodexAutoCompactTokenLimit(input.codexAutoCompactTokenLimit),
+		codexAutoCompactTokenLimitExplicitlyConfigured: Boolean(input.codexAutoCompactTokenLimitExplicitlyConfigured),
+		claudeAutoCompactWindow:
+			input.claudeAutoCompactWindow === undefined
+				? DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+				: parseClaudeAutoCompactWindow(input.claudeAutoCompactWindow),
+		claudeAutoCompactWindowExplicitlyConfigured: Boolean(input.claudeAutoCompactWindowExplicitlyConfigured),
 		idleContextCompaction: normalizeIdleContextCompactionConfig(input.idleContextCompaction),
 		globalConfigPath: input.globalConfigPath,
 		projectConfigPath: input.projectConfigPath,
@@ -993,6 +1178,12 @@ export function toGlobalRuntimeConfigState(current: RuntimeConfigState): Runtime
 		agentWorkspaceTrustPolicy: current.agentWorkspaceTrustPolicy,
 		antigravityAutoCompactOverride: current.antigravityAutoCompactOverride,
 		antigravityAutoCompactOverrideExplicitlyConfigured: current.antigravityAutoCompactOverrideExplicitlyConfigured,
+		codexModelContextWindow: current.codexModelContextWindow,
+		codexModelContextWindowExplicitlyConfigured: current.codexModelContextWindowExplicitlyConfigured,
+		codexAutoCompactTokenLimit: current.codexAutoCompactTokenLimit,
+		codexAutoCompactTokenLimitExplicitlyConfigured: current.codexAutoCompactTokenLimitExplicitlyConfigured,
+		claudeAutoCompactWindow: current.claudeAutoCompactWindow,
+		claudeAutoCompactWindowExplicitlyConfigured: current.claudeAutoCompactWindowExplicitlyConfigured,
 		idleContextCompaction: current.idleContextCompaction,
 		newTaskStartInPlanModeByDefault: current.newTaskStartInPlanModeByDefault,
 		ompAgentSessionTransportForNewTasks: current.ompAgentSessionTransportForNewTasks,
@@ -1043,6 +1234,12 @@ export async function saveRuntimeConfig(
 		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
 		antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
+		codexModelContextWindow?: number | null;
+		codexModelContextWindowExplicitlyConfigured?: boolean;
+		codexAutoCompactTokenLimit?: number | null;
+		codexAutoCompactTokenLimitExplicitlyConfigured?: boolean;
+		claudeAutoCompactWindow?: number | null;
+		claudeAutoCompactWindowExplicitlyConfigured?: boolean;
 		idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 		newTaskStartInPlanModeByDefault: boolean;
 		ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
@@ -1076,8 +1273,8 @@ export async function saveRuntimeConfig(
 		const idleContextCompaction = normalizeIdleContextCompactionConfig(
 			config.idleContextCompaction ?? existingGlobalConfig?.idleContextCompaction,
 		);
-		// 若调用方将未显式配置的 loadRuntimeConfig() 快照原样回传（value 仍为默认 600K 且 explicitlyConfigured=false），
-		// 不得顺手把默认值固化到磁盘并压制宿主环境变量；若调用方改了值或显式传入，则正常落盘。
+		// 若调用方将未显式配置的 loadRuntimeConfig() 快照原样回传（value 仍为默认且 explicitlyConfigured=false），
+		// 不得顺手把默认值固化到磁盘并压制宿主环境变量或宿主配置文件；若调用方改了值或显式传入，则正常落盘。
 		const callerExplicitlySuppliedAntigravityAutoCompactOverride =
 			config.antigravityAutoCompactOverride !== undefined &&
 			!(
@@ -1091,6 +1288,52 @@ export async function saveRuntimeConfig(
 			? parseAntigravityAutoCompactOverride(config.antigravityAutoCompactOverride)
 			: hasOwnKey(existingGlobalConfig, "antigravityAutoCompactOverride")
 				? parseAntigravityAutoCompactOverride(existingGlobalConfig?.antigravityAutoCompactOverride)
+				: undefined;
+		const callerExplicitlySuppliedCodexModelContextWindow =
+			config.codexModelContextWindow !== undefined &&
+			!(
+				config.codexModelContextWindowExplicitlyConfigured === false &&
+				config.codexModelContextWindow === DEFAULT_CODEX_MODEL_CONTEXT_WINDOW
+			);
+		const codexModelContextWindowExplicitlyConfigured =
+			callerExplicitlySuppliedCodexModelContextWindow || hasOwnKey(existingGlobalConfig, "codexModelContextWindow");
+		const codexModelContextWindowToPersist = callerExplicitlySuppliedCodexModelContextWindow
+			? parseCodexModelContextWindow(config.codexModelContextWindow)
+			: hasOwnKey(existingGlobalConfig, "codexModelContextWindow")
+				? parseCodexModelContextWindow(existingGlobalConfig?.codexModelContextWindow)
+				: undefined;
+		const callerExplicitlySuppliedCodexAutoCompactTokenLimit =
+			config.codexAutoCompactTokenLimit !== undefined &&
+			!(
+				config.codexAutoCompactTokenLimitExplicitlyConfigured === false &&
+				config.codexAutoCompactTokenLimit === DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT
+			);
+		const codexAutoCompactTokenLimitExplicitlyConfigured =
+			callerExplicitlySuppliedCodexAutoCompactTokenLimit ||
+			hasOwnKey(existingGlobalConfig, "codexAutoCompactTokenLimit");
+		const codexAutoCompactTokenLimitToPersist = callerExplicitlySuppliedCodexAutoCompactTokenLimit
+			? parseCodexAutoCompactTokenLimit(config.codexAutoCompactTokenLimit)
+			: hasOwnKey(existingGlobalConfig, "codexAutoCompactTokenLimit")
+				? parseCodexAutoCompactTokenLimit(existingGlobalConfig?.codexAutoCompactTokenLimit)
+				: undefined;
+		assertValidExplicitCodexContextWindowAndAutoCompactLimit({
+			modelContextWindow: codexModelContextWindowToPersist ?? null,
+			modelContextWindowExplicitlyConfigured: codexModelContextWindowExplicitlyConfigured,
+			autoCompactTokenLimit: codexAutoCompactTokenLimitToPersist ?? null,
+			autoCompactTokenLimitExplicitlyConfigured: codexAutoCompactTokenLimitExplicitlyConfigured,
+		});
+		const callerExplicitlySuppliedClaudeAutoCompactWindow =
+			config.claudeAutoCompactWindow !== undefined &&
+			!(
+				config.claudeAutoCompactWindowExplicitlyConfigured === false &&
+				config.claudeAutoCompactWindow === DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+			);
+		const claudeAutoCompactWindowExplicitlyConfigured =
+			callerExplicitlySuppliedClaudeAutoCompactWindow || hasOwnKey(existingGlobalConfig, "claudeAutoCompactWindow");
+		const claudeAutoCompactWindowToPersist = callerExplicitlySuppliedClaudeAutoCompactWindow
+			? parseClaudeAutoCompactWindow(config.claudeAutoCompactWindow)
+			: hasOwnKey(existingGlobalConfig, "claudeAutoCompactWindow")
+				? parseClaudeAutoCompactWindow(existingGlobalConfig?.claudeAutoCompactWindow)
 				: undefined;
 		const userInterfacePreferencesSharedAcrossBrowserOrigins =
 			config.userInterfacePreferencesSharedAcrossBrowserOrigins ??
@@ -1106,6 +1349,9 @@ export async function saveRuntimeConfig(
 			agentSessionPtyHostEnablementPreference,
 			agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
+			codexModelContextWindow: codexModelContextWindowToPersist,
+			codexAutoCompactTokenLimit: codexAutoCompactTokenLimitToPersist,
+			claudeAutoCompactWindow: claudeAutoCompactWindowToPersist,
 			idleContextCompaction,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
@@ -1132,6 +1378,12 @@ export async function saveRuntimeConfig(
 			agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
 			antigravityAutoCompactOverrideExplicitlyConfigured,
+			codexModelContextWindow: codexModelContextWindowToPersist,
+			codexModelContextWindowExplicitlyConfigured,
+			codexAutoCompactTokenLimit: codexAutoCompactTokenLimitToPersist,
+			codexAutoCompactTokenLimitExplicitlyConfigured,
+			claudeAutoCompactWindow: claudeAutoCompactWindowToPersist,
+			claudeAutoCompactWindowExplicitlyConfigured,
 			idleContextCompaction,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
@@ -1168,6 +1420,43 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 		const nextAntigravityAutoCompactOverrideExplicitlyConfigured =
 			updates.antigravityAutoCompactOverride !== undefined ||
 			Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured);
+		const currentCodexModelContextWindow =
+			current.codexModelContextWindow === undefined
+				? DEFAULT_CODEX_MODEL_CONTEXT_WINDOW
+				: current.codexModelContextWindow;
+		const nextCodexModelContextWindow =
+			updates.codexModelContextWindow === undefined
+				? currentCodexModelContextWindow
+				: parseCodexModelContextWindow(updates.codexModelContextWindow);
+		const nextCodexModelContextWindowExplicitlyConfigured =
+			updates.codexModelContextWindow !== undefined || Boolean(current.codexModelContextWindowExplicitlyConfigured);
+		const currentCodexAutoCompactTokenLimit =
+			current.codexAutoCompactTokenLimit === undefined
+				? DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT
+				: current.codexAutoCompactTokenLimit;
+		const nextCodexAutoCompactTokenLimit =
+			updates.codexAutoCompactTokenLimit === undefined
+				? currentCodexAutoCompactTokenLimit
+				: parseCodexAutoCompactTokenLimit(updates.codexAutoCompactTokenLimit);
+		const nextCodexAutoCompactTokenLimitExplicitlyConfigured =
+			updates.codexAutoCompactTokenLimit !== undefined ||
+			Boolean(current.codexAutoCompactTokenLimitExplicitlyConfigured);
+		assertValidExplicitCodexContextWindowAndAutoCompactLimit({
+			modelContextWindow: nextCodexModelContextWindow,
+			modelContextWindowExplicitlyConfigured: nextCodexModelContextWindowExplicitlyConfigured,
+			autoCompactTokenLimit: nextCodexAutoCompactTokenLimit,
+			autoCompactTokenLimitExplicitlyConfigured: nextCodexAutoCompactTokenLimitExplicitlyConfigured,
+		});
+		const currentClaudeAutoCompactWindow =
+			current.claudeAutoCompactWindow === undefined
+				? DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+				: current.claudeAutoCompactWindow;
+		const nextClaudeAutoCompactWindow =
+			updates.claudeAutoCompactWindow === undefined
+				? currentClaudeAutoCompactWindow
+				: parseClaudeAutoCompactWindow(updates.claudeAutoCompactWindow);
+		const nextClaudeAutoCompactWindowExplicitlyConfigured =
+			updates.claudeAutoCompactWindow !== undefined || Boolean(current.claudeAutoCompactWindowExplicitlyConfigured);
 		const nextConfig = {
 			selectedAgentId: updates.selectedAgentId ?? current.selectedAgentId,
 			selectedShortcutLabel:
@@ -1185,6 +1474,12 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			),
 			antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
 			antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
+			codexModelContextWindow: nextCodexModelContextWindow,
+			codexModelContextWindowExplicitlyConfigured: nextCodexModelContextWindowExplicitlyConfigured,
+			codexAutoCompactTokenLimit: nextCodexAutoCompactTokenLimit,
+			codexAutoCompactTokenLimitExplicitlyConfigured: nextCodexAutoCompactTokenLimitExplicitlyConfigured,
+			claudeAutoCompactWindow: nextClaudeAutoCompactWindow,
+			claudeAutoCompactWindowExplicitlyConfigured: nextClaudeAutoCompactWindowExplicitlyConfigured,
 			idleContextCompaction: normalizeIdleContextCompactionConfig(
 				updates.idleContextCompaction ?? current.idleContextCompaction,
 			),
@@ -1228,6 +1523,15 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
 			nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
 				Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
+			nextConfig.codexModelContextWindow !== currentCodexModelContextWindow ||
+			nextConfig.codexModelContextWindowExplicitlyConfigured !==
+				Boolean(current.codexModelContextWindowExplicitlyConfigured) ||
+			nextConfig.codexAutoCompactTokenLimit !== currentCodexAutoCompactTokenLimit ||
+			nextConfig.codexAutoCompactTokenLimitExplicitlyConfigured !==
+				Boolean(current.codexAutoCompactTokenLimitExplicitlyConfigured) ||
+			nextConfig.claudeAutoCompactWindow !== currentClaudeAutoCompactWindow ||
+			nextConfig.claudeAutoCompactWindowExplicitlyConfigured !==
+				Boolean(current.claudeAutoCompactWindowExplicitlyConfigured) ||
 			!areIdleContextCompactionConfigsEqual(nextConfig.idleContextCompaction, current.idleContextCompaction) ||
 			nextConfig.newTaskStartInPlanModeByDefault !== current.newTaskStartInPlanModeByDefault ||
 			nextConfig.ompAgentSessionTransportForNewTasks !== current.ompAgentSessionTransportForNewTasks ||
@@ -1262,6 +1566,15 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 				? nextConfig.antigravityAutoCompactOverride
 				: undefined,
+			codexModelContextWindow: nextConfig.codexModelContextWindowExplicitlyConfigured
+				? nextConfig.codexModelContextWindow
+				: undefined,
+			codexAutoCompactTokenLimit: nextConfig.codexAutoCompactTokenLimitExplicitlyConfigured
+				? nextConfig.codexAutoCompactTokenLimit
+				: undefined,
+			claudeAutoCompactWindow: nextConfig.claudeAutoCompactWindowExplicitlyConfigured
+				? nextConfig.claudeAutoCompactWindow
+				: undefined,
 			idleContextCompaction: nextConfig.idleContextCompaction,
 			newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
@@ -1293,6 +1606,12 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
 			antigravityAutoCompactOverrideExplicitlyConfigured:
 				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,
+			codexModelContextWindow: nextConfig.codexModelContextWindow,
+			codexModelContextWindowExplicitlyConfigured: nextConfig.codexModelContextWindowExplicitlyConfigured,
+			codexAutoCompactTokenLimit: nextConfig.codexAutoCompactTokenLimit,
+			codexAutoCompactTokenLimitExplicitlyConfigured: nextConfig.codexAutoCompactTokenLimitExplicitlyConfigured,
+			claudeAutoCompactWindow: nextConfig.claudeAutoCompactWindow,
+			claudeAutoCompactWindowExplicitlyConfigured: nextConfig.claudeAutoCompactWindowExplicitlyConfigured,
 			idleContextCompaction: nextConfig.idleContextCompaction,
 			newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
@@ -1358,6 +1677,45 @@ export async function updateGlobalRuntimeConfig(
 			const nextAntigravityAutoCompactOverrideExplicitlyConfigured =
 				updates.antigravityAutoCompactOverride !== undefined ||
 				Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured);
+			const currentCodexModelContextWindow =
+				current.codexModelContextWindow === undefined
+					? DEFAULT_CODEX_MODEL_CONTEXT_WINDOW
+					: current.codexModelContextWindow;
+			const nextCodexModelContextWindow =
+				updates.codexModelContextWindow === undefined
+					? currentCodexModelContextWindow
+					: parseCodexModelContextWindow(updates.codexModelContextWindow);
+			const nextCodexModelContextWindowExplicitlyConfigured =
+				updates.codexModelContextWindow !== undefined ||
+				Boolean(current.codexModelContextWindowExplicitlyConfigured);
+			const currentCodexAutoCompactTokenLimit =
+				current.codexAutoCompactTokenLimit === undefined
+					? DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT
+					: current.codexAutoCompactTokenLimit;
+			const nextCodexAutoCompactTokenLimit =
+				updates.codexAutoCompactTokenLimit === undefined
+					? currentCodexAutoCompactTokenLimit
+					: parseCodexAutoCompactTokenLimit(updates.codexAutoCompactTokenLimit);
+			const nextCodexAutoCompactTokenLimitExplicitlyConfigured =
+				updates.codexAutoCompactTokenLimit !== undefined ||
+				Boolean(current.codexAutoCompactTokenLimitExplicitlyConfigured);
+			assertValidExplicitCodexContextWindowAndAutoCompactLimit({
+				modelContextWindow: nextCodexModelContextWindow,
+				modelContextWindowExplicitlyConfigured: nextCodexModelContextWindowExplicitlyConfigured,
+				autoCompactTokenLimit: nextCodexAutoCompactTokenLimit,
+				autoCompactTokenLimitExplicitlyConfigured: nextCodexAutoCompactTokenLimitExplicitlyConfigured,
+			});
+			const currentClaudeAutoCompactWindow =
+				current.claudeAutoCompactWindow === undefined
+					? DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW
+					: current.claudeAutoCompactWindow;
+			const nextClaudeAutoCompactWindow =
+				updates.claudeAutoCompactWindow === undefined
+					? currentClaudeAutoCompactWindow
+					: parseClaudeAutoCompactWindow(updates.claudeAutoCompactWindow);
+			const nextClaudeAutoCompactWindowExplicitlyConfigured =
+				updates.claudeAutoCompactWindow !== undefined ||
+				Boolean(current.claudeAutoCompactWindowExplicitlyConfigured);
 			const nextConfig = {
 				selectedAgentId: updates.selectedAgentId ?? current.selectedAgentId,
 				selectedShortcutLabel:
@@ -1377,6 +1735,12 @@ export async function updateGlobalRuntimeConfig(
 				),
 				antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
 				antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
+				codexModelContextWindow: nextCodexModelContextWindow,
+				codexModelContextWindowExplicitlyConfigured: nextCodexModelContextWindowExplicitlyConfigured,
+				codexAutoCompactTokenLimit: nextCodexAutoCompactTokenLimit,
+				codexAutoCompactTokenLimitExplicitlyConfigured: nextCodexAutoCompactTokenLimitExplicitlyConfigured,
+				claudeAutoCompactWindow: nextClaudeAutoCompactWindow,
+				claudeAutoCompactWindowExplicitlyConfigured: nextClaudeAutoCompactWindowExplicitlyConfigured,
 				idleContextCompaction: normalizeIdleContextCompactionConfig(
 					updates.idleContextCompaction ?? current.idleContextCompaction,
 				),
@@ -1420,6 +1784,15 @@ export async function updateGlobalRuntimeConfig(
 				nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
 				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
 					Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
+				nextConfig.codexModelContextWindow !== currentCodexModelContextWindow ||
+				nextConfig.codexModelContextWindowExplicitlyConfigured !==
+					Boolean(current.codexModelContextWindowExplicitlyConfigured) ||
+				nextConfig.codexAutoCompactTokenLimit !== currentCodexAutoCompactTokenLimit ||
+				nextConfig.codexAutoCompactTokenLimitExplicitlyConfigured !==
+					Boolean(current.codexAutoCompactTokenLimitExplicitlyConfigured) ||
+				nextConfig.claudeAutoCompactWindow !== currentClaudeAutoCompactWindow ||
+				nextConfig.claudeAutoCompactWindowExplicitlyConfigured !==
+					Boolean(current.claudeAutoCompactWindowExplicitlyConfigured) ||
 				!areIdleContextCompactionConfigsEqual(nextConfig.idleContextCompaction, current.idleContextCompaction) ||
 				nextConfig.newTaskStartInPlanModeByDefault !== current.newTaskStartInPlanModeByDefault ||
 				nextConfig.ompAgentSessionTransportForNewTasks !== current.ompAgentSessionTransportForNewTasks ||
@@ -1454,6 +1827,15 @@ export async function updateGlobalRuntimeConfig(
 				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 					? nextConfig.antigravityAutoCompactOverride
 					: undefined,
+				codexModelContextWindow: nextConfig.codexModelContextWindowExplicitlyConfigured
+					? nextConfig.codexModelContextWindow
+					: undefined,
+				codexAutoCompactTokenLimit: nextConfig.codexAutoCompactTokenLimitExplicitlyConfigured
+					? nextConfig.codexAutoCompactTokenLimit
+					: undefined,
+				claudeAutoCompactWindow: nextConfig.claudeAutoCompactWindowExplicitlyConfigured
+					? nextConfig.claudeAutoCompactWindow
+					: undefined,
 				idleContextCompaction: nextConfig.idleContextCompaction,
 				newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
@@ -1483,6 +1865,12 @@ export async function updateGlobalRuntimeConfig(
 				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
 				antigravityAutoCompactOverrideExplicitlyConfigured:
 					nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,
+				codexModelContextWindow: nextConfig.codexModelContextWindow,
+				codexModelContextWindowExplicitlyConfigured: nextConfig.codexModelContextWindowExplicitlyConfigured,
+				codexAutoCompactTokenLimit: nextConfig.codexAutoCompactTokenLimit,
+				codexAutoCompactTokenLimitExplicitlyConfigured: nextConfig.codexAutoCompactTokenLimitExplicitlyConfigured,
+				claudeAutoCompactWindow: nextConfig.claudeAutoCompactWindow,
+				claudeAutoCompactWindowExplicitlyConfigured: nextConfig.claudeAutoCompactWindowExplicitlyConfigured,
 				idleContextCompaction: nextConfig.idleContextCompaction,
 				newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,

@@ -6,6 +6,8 @@ import {
 	type RuntimeConfigState,
 	readAgentWorkspaceTrustPolicy,
 	readAntigravityAutoCompactOverrideSetting,
+	readClaudeAutoCompactWindowSetting,
+	readCodexContextWindowAutoCompactSetting,
 	toGlobalRuntimeConfigState,
 } from "../config/runtime-config";
 import type {
@@ -492,6 +494,8 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					};
 				},
 				readAntigravityAutoCompactOverridePolicy: async () => await readAntigravityAutoCompactOverrideSetting(),
+				readCodexContextWindowAutoCompactPolicy: async () => await readCodexContextWindowAutoCompactSetting(),
+				readClaudeAutoCompactWindowPolicy: async () => await readClaudeAutoCompactWindowSetting(),
 				readAgentWorkspaceTrustPolicy: async () => await readAgentWorkspaceTrustPolicy(),
 				listRegisteredProjectPaths: async () => (await listWorkspaceIndexEntries()).map((entry) => entry.repoPath),
 				enableManagedCodexConversationStorageForNewSessions: true,

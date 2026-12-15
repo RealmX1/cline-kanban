@@ -27,12 +27,11 @@ import type {
 	RunExplorationThreadGraphMaintenanceJobResult,
 } from "agent-conversation-exploration-thread-graph/core";
 import { runExplorationThreadGraphMaintenanceJob } from "agent-conversation-exploration-thread-graph/core";
-import {
-	ClaudeCodeForkedSessionWorkBranchExecutor,
-	ClaudeCodeTranscriptCompletedTurnSource,
-} from "agent-conversation-exploration-thread-graph/harness-claude-code";
+import { ClaudeCodeTranscriptCompletedTurnSource } from "agent-conversation-exploration-thread-graph/harness-claude-code";
+import { readClaudeAutoCompactWindowSetting } from "../config/runtime-config";
 import type { RuntimeIngestExploratoryFindingCandidateRequest, RuntimeTaskSessionSummary } from "../core/api-contract";
 import { runSessionOwnedBackgroundAgentOperation } from "../state/session-owned-background-agent-executions";
+import { KanbanClaudeCodeForkedSessionWorkBranchExecutor } from "../terminal/claude-forked-work-branch-executor";
 import { collectExplorationThreadGraphFindingCandidateRequests } from "./exploration-thread-graph-finding-candidate-relay";
 import { decideExplorationThreadGraphMaintenanceThrottle } from "./exploration-thread-graph-maintenance-throttle";
 import { loadExplorationThreadGraphProjection } from "./exploration-thread-graph-projection-loader";
@@ -137,8 +136,13 @@ export function createExplorationThreadGraphMaintenanceTrigger(
 	// 手动触发：agent 可能正在生成，末 turn 保持「进行中」不参与判定。
 	const inProgressSafeTurnSource =
 		deps.createInProgressSafeTurnSource?.() ?? new ClaudeCodeTranscriptCompletedTurnSource();
-	const createForkedWorkBranchExecutor =
-		deps.createForkedWorkBranchExecutor ?? (() => new ClaudeCodeForkedSessionWorkBranchExecutor());
+	const createDefaultForkedWorkBranchExecutor = async (modelId?: string | null): Promise<ForkedWorkBranchExecutor> => {
+		const claudeAutoCompactWindowPolicy = await readClaudeAutoCompactWindowSetting();
+		return new KanbanClaudeCodeForkedSessionWorkBranchExecutor({
+			claudeAutoCompactWindowPolicy,
+			modelId,
+		});
+	};
 
 	const pendingDebounceByExplorationKey = new Map<string, { cancel: () => void }>();
 	const inFlightExplorationKeys = new Set<string>();
@@ -204,6 +208,11 @@ export function createExplorationThreadGraphMaintenanceTrigger(
 			// 所以增量语义下的 mode 就是 incremental。
 			const maintenanceJobMode = throttleDecision.shouldRun ? throttleDecision.mode : "incremental";
 
+			const primaryModelId =
+				primarySession.harnessKind === "claude_code" ? primarySession.launchArgvTemplate.model : null;
+			const executorInstance = deps.createForkedWorkBranchExecutor
+				? deps.createForkedWorkBranchExecutor()
+				: await createDefaultForkedWorkBranchExecutor(primaryModelId);
 			const result = await runSessionOwnedBackgroundAgentOperation(
 				{
 					workspaceId: input.workspaceId,
@@ -213,7 +222,7 @@ export function createExplorationThreadGraphMaintenanceTrigger(
 							?.runtimeSessionIncarnationId ?? null,
 					parentNativeSessionId: primarySession.nativeSessionId,
 					purpose: "exploration_thread_graph_maintenance",
-					executor: createForkedWorkBranchExecutor(),
+					executor: executorInstance,
 				},
 				async ({ executor, signal, refreshCancellation, acquireCommitPermission }) => {
 					let forkReturned = false;
