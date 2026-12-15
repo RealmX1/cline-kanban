@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	buildSignedPackagedBrowserAcceptanceReceipt,
 	type PackagedBrowserAcceptanceReceipt,
+	type PackagedBrowserAcceptanceSourceIdentity,
 } from "../../../src/core/packaged-browser-acceptance-receipt-contract";
 import { fingerprintLocalDeploymentDistribution } from "../../../src/deployment/local-deployment-distribution-manifest";
 import {
@@ -84,6 +85,7 @@ function makeBrowserReceipt(
 	entrypointSha256: string,
 	overallStatus: "passed" | "failed" | "environment_blocked",
 	diagnosticCode: "react_runtime_error" | "browser_binary_missing" | null,
+	sourceIdentity: PackagedBrowserAcceptanceSourceIdentity | null = null,
 ): PackagedBrowserAcceptanceReceipt {
 	const ok = overallStatus === "passed";
 	const specFp = "1".repeat(64);
@@ -91,7 +93,7 @@ function makeBrowserReceipt(
 		kind: "cline-kanban-packaged-browser-acceptance-receipt",
 		schemaVersion: 1,
 		receiptId: `pba-gate-${overallStatus}`,
-		sourceIdentity: null,
+		sourceIdentity,
 		artifactIdentity: {
 			distributionSha256,
 			runtimeDistributionSha256: "9".repeat(64),
@@ -209,7 +211,12 @@ describe("local-redeployment packaged browser acceptance gate", () => {
 
 		await expect(
 			smokeLocalRedeploymentPackagedRelease(root, target, {
-				browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-fail", runner },
+				browserAcceptance: {
+					repoRootPath: process.cwd(),
+					producerRunId: "exec-fail",
+					receiptStoreDirectory: join(root, "receipt-store"),
+					runner,
+				},
 			}),
 		).rejects.toThrow(LocalRedeploymentQualityFailure);
 
@@ -233,7 +240,12 @@ describe("local-redeployment packaged browser acceptance gate", () => {
 
 		await expect(
 			smokeLocalRedeploymentPackagedRelease(root, target, {
-				browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-blocked", runner },
+				browserAcceptance: {
+					repoRootPath: process.cwd(),
+					producerRunId: "exec-blocked",
+					receiptStoreDirectory: join(root, "receipt-store"),
+					runner,
+				},
 			}),
 		).rejects.toThrow(/browser_binary_missing/u);
 	});
@@ -250,7 +262,12 @@ describe("local-redeployment packaged browser acceptance gate", () => {
 
 		await expect(
 			smokeLocalRedeploymentPackagedRelease(root, target, {
-				browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-mismatch", runner },
+				browserAcceptance: {
+					repoRootPath: process.cwd(),
+					producerRunId: "exec-mismatch",
+					receiptStoreDirectory: join(root, "receipt-store"),
+					runner,
+				},
 			}),
 		).rejects.toThrow(LocalRedeploymentIdentityMismatch);
 	});
@@ -258,8 +275,15 @@ describe("local-redeployment packaged browser acceptance gate", () => {
 	it("浏览器验收通过时写入回执并加固 Keychain 隔离，二次重入须核验浏览器回执真实存在且完整，被删后自动重跑", async () => {
 		const { root, target } = await createFakePackagedDistribution();
 		const explicitBrowserReceiptPath = join(root, "packaged-browser-acceptance-receipt.json");
-		const runner = vi.fn(async () => {
-			const browserReceipt = makeBrowserReceipt(target.distributionSha256, target.entrypointSha256, "passed", null);
+		const receiptStoreDirectory = join(root, "receipt-store");
+		const runner = vi.fn(async (options) => {
+			const browserReceipt = makeBrowserReceipt(
+				target.distributionSha256,
+				target.entrypointSha256,
+				"passed",
+				null,
+				options.sourceIdentityOverride ?? null,
+			);
 			await writeFile(explicitBrowserReceiptPath, JSON.stringify(browserReceipt, null, 2));
 			return {
 				receipt: browserReceipt,
@@ -271,7 +295,7 @@ describe("local-redeployment packaged browser acceptance gate", () => {
 		});
 
 		await smokeLocalRedeploymentPackagedRelease(root, target, {
-			browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-pass", runner },
+			browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-pass", receiptStoreDirectory, runner },
 		});
 		expect(runner).toHaveBeenCalledTimes(1);
 
@@ -294,14 +318,14 @@ describe("local-redeployment packaged browser acceptance gate", () => {
 
 		// 浏览器回执完整存在时，二次进入 0s 复用不再重复调用 runner。
 		await smokeLocalRedeploymentPackagedRelease(root, target, {
-			browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-pass", runner },
+			browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-pass", receiptStoreDirectory, runner },
 		});
 		expect(runner).toHaveBeenCalledTimes(1);
 
 		// 若指向的浏览器回执文件丢失或损坏，重入必须拒绝盲信旧冒烟回执并重新执行验收！
 		await rm(explicitBrowserReceiptPath, { force: true });
 		await smokeLocalRedeploymentPackagedRelease(root, target, {
-			browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-pass", runner },
+			browserAcceptance: { repoRootPath: process.cwd(), producerRunId: "exec-pass", receiptStoreDirectory, runner },
 		});
 		expect(runner).toHaveBeenCalledTimes(2);
 	});
