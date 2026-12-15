@@ -216,8 +216,11 @@ export function registerAllProjectsTaskGroupQueryCommands(
 					return attachEstimatedCostToAllProjectsQueryResult(result, null, "当前命令上下文未接入估算成本查询接口");
 				}
 				try {
+					const snapshotWorkspaceIds = [
+						...new Set(snapshot.projects.map((project) => project.workspaceId).filter(Boolean)),
+					].slice(0, 200);
 					const batchResponse = await dependencies.queryEstimatedCostBatch(
-						{ recentWindowMinutes: estimatedCostRequest.recentWindowMinutes },
+						{ workspaceIds: snapshotWorkspaceIds, recentWindowMinutes: estimatedCostRequest.recentWindowMinutes },
 						signal,
 					);
 					return attachEstimatedCostToAllProjectsQueryResult(result, batchResponse);
@@ -243,7 +246,7 @@ export function registerAllProjectsTaskGroupQueryCommands(
 					querySnapshot: (signal) => readCompatibleSnapshot(dependencies, options.recentDays ?? 7, signal),
 					...(estimatedCostRequest.includeEstimatedCost
 						? {
-								enrichResult: async (result, signal) => {
+								enrichResult: async (result, signal, snapshot) => {
 									if (!dependencies.queryEstimatedCostBatch) {
 										return attachEstimatedCostToAllProjectsQueryResult(
 											result,
@@ -252,8 +255,14 @@ export function registerAllProjectsTaskGroupQueryCommands(
 										) as typeof result & Record<string, unknown>;
 									}
 									try {
+										const snapshotWorkspaceIds = [
+											...new Set(snapshot.projects.map((project) => project.workspaceId).filter(Boolean)),
+										].slice(0, 200);
 										const batchResponse = await dependencies.queryEstimatedCostBatch(
-											{ recentWindowMinutes: estimatedCostRequest.recentWindowMinutes },
+											{
+												workspaceIds: snapshotWorkspaceIds,
+												recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+											},
 											signal,
 										);
 										return attachEstimatedCostToAllProjectsQueryResult(

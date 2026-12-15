@@ -31,6 +31,10 @@ export class LocalRedeploymentOwnerInactive extends LocalRedeploymentIdentityMis
 	override name = "LocalRedeploymentOwnerInactive";
 }
 
+export class LocalRedeploymentQualityFailure extends Error {
+	override name = "LocalRedeploymentQualityFailure";
+}
+
 export const executeLocalRedeploymentFile = promisify(execFile);
 export const localRedeploymentSha256 = (value: string | Buffer): string =>
 	createHash("sha256").update(value).digest("hex");
@@ -81,6 +85,14 @@ export const localRedeploymentRequestSchema = z.strictObject({
 		})
 		.optional(),
 	sourceValidationEvidenceFilePaths: z.array(absolutePath.refine((path) => !path.includes("\0"))).optional(),
+	/** 可选的外部生产包浏览器验收回执文件（供多机发布 dd5b7 或异机列车 4f4f3 传入可信证据）。 */
+	packagedBrowserAcceptanceEvidenceFilePaths: z.array(absolutePath.refine((path) => !path.includes("\0"))).optional(),
+	/** 可选的无浏览器目标机显式降级策略；默认关闭（严格 fail-closed 要求真实浏览器通过）。 */
+	packagedBrowserAcceptancePolicy: z
+		.strictObject({
+			allowHeadlessProtocolFallbackWhenLayerAReused: z.boolean().optional(),
+		})
+		.optional(),
 	deploymentNodeBinaryPath: absolutePath,
 	distributionDirectoryPath: absolutePath,
 	runtimeIdentity: z.strictObject({

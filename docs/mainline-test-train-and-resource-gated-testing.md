@@ -122,7 +122,21 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 3. **可观测性**：
    - `npm run train:status` 增补只读 `dispatchReadiness` 字段，`npm run train:trigger -- --dry-run` 完整输出活跃任务数、宿主 load/CPU 空闲率、测试闸门状态、距上次发车增量与实时准入判定。
 
-## 七、红灯恢复优先级、四维健康视图与增量账本精确失活（73fbe Phase 0–2）
+## 6. 生产包真实浏览器验收与共享回执契约（Task 22928）
+
+为阻止仅在真实生产构建挂载阶段触发的界面崩溃（如 `bfc8e769a` 的 React #185）穿透源码单测与 HTTP 200 冒烟，引入独立编排入口 `npm run verify:packaged-browser`（`src/deployment/packaged-browser-acceptance-runner.ts`、`scripts/run-packaged-browser-acceptance.ts`）与路径无关的纯数据契约 `PackagedBrowserAcceptanceReceipt v1`（`src/core/packaged-browser-acceptance-receipt-contract.ts`）：
+
+1. **双层互补覆盖（10–15s）**：
+   - **Layer A（模拟网络生产包 E2E）**：经轻量静态 SPA 服务（`web-ui/scripts/serve-packaged-web-ui.mjs`）托管真实 `dist/web-ui`，复用强化后的 `web-ui/tests/initial-board-snapshot-recovery.spec.ts`（含错误边界锚点/旧文案检测、`pageerror`/致命 `console.error` 拦截、正常费用摘要 JSON 响应与 `reload()` 后 `state_delta_v2` 实时增量校验）。纯前端资产行为，按 `webUiRuntimeAssetsSha256`（排除 `*.map`）+ 源码树 + 用例指纹跨平台/跨 Node 复用。
+   - **Layer B（单条隔离真实服务浏览器冒烟）**：以白名单全量隔离环境（含 `KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS=1` 阻断空 `HOME` 回退读 macOS Keychain、独立配额与全部 Agent 凭据目录）和独立动态端口启动真实 `dist/cli.js`，在临时空 git 仓库夹具上端到端验证首屏挂载、无刷新真实 WS 增量更新及 `page.reload()` 刷新后再次实时更新（`web-ui/tests/packaged-runtime-live-smoke.spec.ts`）。同平台同 Node ABI 且 `distributionSha256` / `cliEntrypointSha256` 一致时 0 秒复用。
+2. **一处验证、多方复用、绝不虚报**：
+   - 普通任务卡 `check:task` 不跑生产包构建与浏览器验收。
+   - **GitHub Actions（`.github/workflows/test.yml`）**：Ubuntu 与 macOS 双矩阵在 `npm run build` 后缓存并安装 Chromium 执行一次，上传结构化回执 artifact。
+   - **主线测试列车（`train:run`）**：在既有 5 阶段源码测试全绿后运行第 6 阶段 `packaged-browser-acceptance`，使用 `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY` 与 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 在工作树外隔离构建生产包（绝不污染工作树或触发 `root-tests` 的无 `dist/cli.js` 禁令），验收完毕立即清理临时构建目录，通过后才推进平台水位并写入 `receiptPaths["packaged-browser-acceptance"]`。
+   - **缺浏览器或沙箱阻断 fail-closed**：返回结构化 `environment_blocked` 与原因码（`sandbox_blocked` / `playwright_package_missing` / `browser_binary_missing` / `browser_launch_unsupported`）并以非零码退出，绝不把跳过记为通过；同键存在更新的 `failed` 回执时阻断复用旧 `passed`。
+   - 本机回执池位于 `~/.cline/kanban-test-ephemeral/packaged-browser-acceptance-receipts/<webUiRuntimeAssetsSha256>/<receiptId>.json`（`KANBAN_PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_STORE_DIR` 可覆盖），契约预留 `machineId` 与 `issuerAttestation` 槽位供异机列车（4f4f3）与多机发布（dd5b7）直接复用。
+
+## 7. 红灯恢复优先级、四维健康视图与增量账本精确失活（73fbe Phase 0–2）
 
 1. **严格向后兼容与损坏 fail-closed**
    - 冻结全部既有 v1 `z.strictObject` 状态文件（`runs/*.json`、`watermarks-*/*.json`、`trigger-state-*.json`、`latest-alert-*.json`），确保并行存量任务工作树零破坏兼容；
@@ -138,4 +152,3 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - `scripts/run-incremental-full-check.ts` 对 `runtime-integration-serial`（10 文件/批）与大批次 `runtime-integration-parallel`（24 文件/批）切分确定性子批次，显式锁死 `heavy-test` + `normal` 优先级并执行完整结构化 mutation canary 校验；`SIGTERM` 中止保留已完成子批次且不污染 `priorityFailedFiles`；历史轮次自动归档至 `.archive.jsonl`；
    - 规划器在 `dim1=train_red` 时使用截断前的未截断安全影响集合输出只读 `redPeriodShadowAssessment`（影子模式，不改变真实放行路由）。
    - 宿主闸门在 `<gateRootDirectory>/telemetry/wait-events.jsonl` 持久化结构化排队与持槽时长（零新增 `KANBAN_*` 环境变量，不破坏共享收据复用）。
-

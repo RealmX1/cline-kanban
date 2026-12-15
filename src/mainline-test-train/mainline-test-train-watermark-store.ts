@@ -14,7 +14,14 @@ export const MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR = "KANBAN_MAINLINE_TEST_TRAIN
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 const GIT_OBJECT_ID_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
 
-export const mainlineTrainStageNameSchema = z.enum(["typecheck", "web:typecheck", "lint", "web:test", "root-tests"]);
+export const mainlineTrainStageNameSchema = z.enum([
+	"typecheck",
+	"web:typecheck",
+	"lint",
+	"web:test",
+	"root-tests",
+	"packaged-browser-acceptance",
+]);
 export type MainlineTrainStageName = z.infer<typeof mainlineTrainStageNameSchema>;
 
 export const platformGreenWatermarkSchema = z.strictObject({
