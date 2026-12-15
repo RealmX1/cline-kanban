@@ -19,6 +19,7 @@ import {
 } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
 import {
 	flushPeerKanbanInstanceIngressAccessLog,
+	readRecentPeerKanbanInstanceIngressAccessLogEntries,
 	recordPeerKanbanInstanceIngressAccess,
 } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import {
@@ -40,6 +41,21 @@ const netServers: NetServer[] = [];
 const ingressManagers: PeerKanbanInstanceIngressServerManager[] = [];
 const sockets: Socket[] = [];
 const trackedPeerIds: string[] = [];
+const tempDirs: Array<{ cleanup: () => void }> = [];
+
+function registerTempHomeDir(prefix: string) {
+	const dir = createTempDir(prefix);
+	tempDirs.push(dir);
+	return dir;
+}
+
+async function destroySocketAndAwaitClose(socket: Socket): Promise<void> {
+	if (socket.closed) return;
+	await new Promise<void>((resolveClose) => {
+		socket.once("close", () => resolveClose());
+		socket.destroy();
+	});
+}
 
 function createLocalAdminContext(): RuntimeTrpcContext {
 	return {
@@ -63,7 +79,9 @@ async function findFreePort(): Promise<number> {
 }
 
 afterEach(async () => {
-	for (const socket of sockets.splice(0)) socket.destroy();
+	// 严格按序回收：先销毁客户端 socket 并等待关闭 → 关闭入口服务器（内部同步等待服务端 socket close 触发审计入队）
+	// → 关闭其他测试服务器 → flush 全部异步来访日志写入 → 最后才清理临时 HOME 目录并恢复环境变量，彻底消除 ENOTEMPTY 竞态。
+	await Promise.all(sockets.splice(0).map((socket) => destroySocketAndAwaitClose(socket)));
 	for (const manager of ingressManagers.splice(0)) await manager.close();
 	await Promise.all(
 		httpServers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
@@ -71,6 +89,8 @@ afterEach(async () => {
 	await Promise.all(
 		netServers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
 	);
+	await flushPeerKanbanInstanceIngressAccessLog();
+	for (const dir of tempDirs.splice(0)) dir.cleanup();
 	for (const peerId of trackedPeerIds.splice(0)) clearRuntimePeerKanbanInstanceTracking(peerId);
 	registerPairedPeerConfigurationChangedNotifier(null);
 	registerPeerKanbanInstanceForceRecheckHandler(null);
@@ -281,7 +301,7 @@ describe("83e8f 跨实例 Web UI 本机控制面后端增强（B1–B4）", () =
 	});
 
 	it("B4: 记录端口冲突监听失败诊断并在恢复后清空，同时准确统计状态流/终端/6b908 材料流活跃数", async () => {
-		const home = createTempDir("kanban-peer-b4-diagnostics-");
+		const home = registerTempHomeDir("kanban-peer-b4-diagnostics-");
 		vi.stubEnv("HOME", home.path);
 		vi.stubEnv("USERPROFILE", home.path);
 
@@ -436,7 +456,90 @@ describe("83e8f 跨实例 Web UI 本机控制面后端增强（B1–B4）", () =
 		const materialResponse = await materialStreamResponsePromise;
 		expect(materialResponse.status).toBe(200);
 		await materialResponse.arrayBuffer();
+		// 显式按序停机后再清理，确保与异步来访审计日志写入零竞态（afterEach 亦会兜底）
+		await Promise.all(sockets.splice(0).map((socket) => destroySocketAndAwaitClose(socket)));
+		for (const activeManager of ingressManagers.splice(0)) await activeManager.close();
+		await flushPeerKanbanInstanceIngressAccessLog();
 		home.cleanup();
+		const idx = tempDirs.indexOf(home);
+		if (idx >= 0) tempDirs.splice(idx, 1);
+	});
+
+	it("B4-teardown 回归：终端升级连接关闭与异步来访日志写入落盘前不提前删除 HOME（零 ENOTEMPTY）", async () => {
+		const home = registerTempHomeDir("kanban-peer-b4-teardown-race-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+
+		const port = await findFreePort();
+		await updatePeerKanbanInstanceAccessLocalSettings({
+			ingressListener: { host: "127.0.0.1", port, tls: { mode: "none" } },
+		});
+		const manager = createPeerKanbanInstanceIngressServerManager({
+			acceptAuthenticatedPeerStateStreamWebSocketUpgrade: (_req, socket) => {
+				socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+			},
+			acceptAuthenticatedTerminalWebSocketUpgrade: (_req, socket) => {
+				socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+			},
+			createTrpcContextForPeerKanbanInstanceAccessor: async () => ({}) as unknown as RuntimeTrpcContext,
+			warn: () => {},
+			timing: { listenRetryInitialDelayMs: 60_000 },
+		});
+		ingressManagers.push(manager);
+		await manager.reconcileWithPersistedSettings();
+
+		const { grant, accessToken } = await issuePeerKanbanInstanceAccessGrant({
+			accessorDisplayName: "Race-Check-Peer",
+			permissionLevel: "act_as_user",
+		});
+		await bindPeerKanbanInstanceAccessGrantToAccessorInstance({
+			grantId: grant.grantId,
+			accessorPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+			accessorDisplayName: "Race-Check-Peer",
+		});
+
+		// 并发建立多条终端升级连接以放大 terminal_connected / terminal_disconnected 审计追加写入窗口，并严格断言返回 HTTP 101
+		for (let i = 0; i < 4; i += 1) {
+			const socket = connect({ host: "127.0.0.1", port });
+			sockets.push(socket);
+			await new Promise<void>((resolve, reject) => {
+				socket.once("connect", resolve);
+				socket.once("error", reject);
+			});
+			socket.write(
+				[
+					`GET /api/terminal/io?workspaceId=ws-race&taskId=task-${i} HTTP/1.1`,
+					`Host: 127.0.0.1:${port}`,
+					"Upgrade: websocket",
+					"Connection: Upgrade",
+					"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+					"Sec-WebSocket-Version: 13",
+					`Authorization: Bearer ${accessToken}`,
+					"x-kanban-peer-instance-access-protocol-version: 1",
+					"",
+					"",
+				].join("\r\n"),
+			);
+			const responseText = await new Promise<string>((resolve) => {
+				socket.once("data", (chunk) => resolve(chunk.toString("utf8")));
+			});
+			expect(responseText).toMatch(/^HTTP\/1\.1 101 Switching Protocols/u);
+		}
+
+		// 故意直接关闭 manager（服务端主动销毁已升级连接并触发 terminal_disconnected 审计写入）
+		await manager.close();
+		ingressManagers.splice(ingressManagers.indexOf(manager), 1);
+		await Promise.all(sockets.splice(0).map((socket) => destroySocketAndAwaitClose(socket)));
+		await flushPeerKanbanInstanceIngressAccessLog();
+
+		const logged = await readRecentPeerKanbanInstanceIngressAccessLogEntries({ limit: 20, grantId: grant.grantId });
+		expect(logged.filter((e) => e.event === "terminal_connected")).toHaveLength(4);
+		expect(logged.filter((e) => e.event === "terminal_disconnected")).toHaveLength(4);
+
+		// 若存在未排空的异步审计写盘，此处同步 rmSync 会触发 ENOTEMPTY
+		expect(() => home.cleanup()).not.toThrow();
+		const idx = tempDirs.indexOf(home);
+		if (idx >= 0) tempDirs.splice(idx, 1);
 	});
 
 	it("F4: 失败态（active=null）下停用对端入口立即清空失败诊断，启动配置读取失败时也会记录诊断", async () => {

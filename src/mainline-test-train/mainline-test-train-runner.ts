@@ -38,6 +38,13 @@ import {
 } from "../validation-cache/shared-validation-receipt-store";
 import { runGit, tryRunGit } from "../validation-cache/validation-cache-io";
 import {
+	inspectLaunchdRuntimeMetadata,
+	MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
+	type MainlineTrainRunTelemetrySidecar,
+	summarizeHostGateWaitEventsForWindow,
+	writeMainlineTrainRunTelemetrySidecar,
+} from "./mainline-test-train-telemetry-sidecar";
+import {
 	acquireMainlineTestTrainLock,
 	clearActiveTrainStageProcessGroupSync,
 	MAINLINE_TEST_TRAIN_SCHEMA_VERSION,
@@ -91,7 +98,7 @@ export type MainlineTrainStageExecutor = (
 ) => Promise<MainlineTrainStageExecutionOutput>;
 
 export type RunMainlineTestTrainResult =
-	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null }
+	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null; preconditionAborted?: boolean }
 	| {
 			outcome: "already_green" | "passed" | "failed";
 			runRecord: MainlineTrainRunRecord;
@@ -421,7 +428,10 @@ async function executeStagedRootTestsStage(
 				[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR]: "heavy-test",
 				[CANARY_OUTCOME_FILE_ENV_VAR]: segmentOutcomePath,
 			};
-			delete segmentEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+			// 仅受控透传 train_recovery 优先级（用于主线红灯恢复复验），其余一律清除防外部意外提权
+			if (input.env[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR] !== "train_recovery") {
+				delete segmentEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+			}
 			if (!baselineHasPackagedArtifact && baselineSnapshot && canaryExpectedHostEnvKey) {
 				segmentEnv[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR] =
 					formatCleanTreeBaselineFingerprint(baselineSnapshot);
@@ -703,6 +713,14 @@ export async function runMainlineTestTrain(options: {
 	stages?: readonly MainlineTrainStageName[];
 	stageExecutor?: MainlineTrainStageExecutor;
 	stopOnFirstFailure?: boolean;
+	resourcePriority?: "normal" | "train_recovery";
+	onLockAcquiredTargetResolved?: (context: {
+		runId: string;
+		targetCommitSha: string;
+		targetTreeOid: string;
+		rootEnvironmentKeySha256: string;
+		webEnvironmentKeySha256: string;
+	}) => Promise<{ proceed?: boolean } | undefined> | { proceed?: boolean } | undefined;
 	onFailureInsideLock?: (context: {
 		runRecord: MainlineTrainRunRecord;
 		isolatedWorktreePath: string;
@@ -736,7 +754,9 @@ export async function runMainlineTestTrain(options: {
 	});
 
 	try {
-		const startedAtIso = new Date().toISOString();
+		const startedAtMs = Date.now();
+		const startedAtIso = new Date(startedAtMs).toISOString();
+		const launchdRuntime = inspectLaunchdRuntimeMetadata({ env });
 		const targetRef = options.targetCommitRef ?? `refs/heads/${baseRef}`;
 		const targetCommitSha = runGit(repositoryPath, ["rev-parse", "--verify", `${targetRef}^{commit}`], env).trim();
 		const targetTreeOid = runGit(repositoryPath, ["rev-parse", "--verify", `${targetCommitSha}^{tree}`], env).trim();
@@ -779,6 +799,18 @@ export async function runMainlineTestTrain(options: {
 			web: computeIsolatedEnv("web"),
 			desktop: computeIsolatedEnv("desktop"),
 		};
+		if (options.onLockAcquiredTargetResolved) {
+			const lockGateResult = await options.onLockAcquiredTargetResolved({
+				runId,
+				targetCommitSha,
+				targetTreeOid,
+				rootEnvironmentKeySha256: baselineEnvByScope.root.environmentKeySha256,
+				webEnvironmentKeySha256: baselineEnvByScope.web.environmentKeySha256,
+			});
+			if (lockGateResult?.proceed === false) {
+				return { outcome: "already_running", holder: null, preconditionAborted: true };
+			}
+		}
 		let anyStageEnvDiverged = false;
 		const candidateSnapshot = captureCleanCandidateTreeSnapshot(isolatedWorktreePath, targetCommitSha, env);
 		const requiredStages = DEFAULT_TRAIN_STAGES.filter(
@@ -802,6 +834,11 @@ export async function runMainlineTestTrain(options: {
 			[HOST_TEST_LOW_PRIORITY_ENV_VAR]: "1",
 			[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 		};
+		if (options.resourcePriority === "train_recovery") {
+			childEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR] = "train_recovery";
+		} else {
+			delete childEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+		}
 
 		for (const def of activeStages) {
 			const stageScope = resolveDependencyScopeForSuite(def.suiteScope);
@@ -1029,7 +1066,8 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 
-		const concludedAtIso = new Date().toISOString();
+		const stagesEndedAtMs = Date.now();
+		const concludedAtIso = new Date(stagesEndedAtMs).toISOString();
 		const alreadyGreen =
 			!anyFailed &&
 			coversAllRequiredStages &&
@@ -1068,19 +1106,6 @@ export async function runMainlineTestTrain(options: {
 			env,
 		});
 
-		if (anyFailed && options.onFailureInsideLock) {
-			const triageReportPath = await options.onFailureInsideLock({ runRecord, isolatedWorktreePath });
-			if (triageReportPath) {
-				runRecord = { ...runRecord, triageReportPath };
-				runRecordPath = await writeMainlineTrainRunRecord({
-					gitCommonDirectory,
-					record: runRecord,
-					stateRootDirectory: options.stateRootDirectory,
-					env,
-				});
-			}
-		}
-
 		const nextWatermark =
 			!anyFailed && coversAllRequiredStages
 				? {
@@ -1098,6 +1123,48 @@ export async function runMainlineTestTrain(options: {
 					}
 				: existingPlatformWatermark;
 
+		let hostGateWaitSummary: MainlineTrainRunTelemetrySidecar["hostGateWaitSummary"];
+		try {
+			hostGateWaitSummary = summarizeHostGateWaitEventsForWindow({
+				sinceEpochMs: startedAtMs,
+				untilEpochMs: stagesEndedAtMs,
+				worktreePath: isolatedWorktreePath,
+				env,
+			});
+		} catch {
+			hostGateWaitSummary = { totalWaitedMs: 0, eventCount: 0, byPool: {} };
+		}
+
+		const willRunTriage = anyFailed && Boolean(options.onFailureInsideLock);
+		const failurePublishedAtIso = anyFailed ? new Date().toISOString() : null;
+
+		// 先落盘 telemetry sidecar（含 triageStatus=pending），再更新平台槽位指向本趟失败 runId，
+		// 彻底消除并发巡检在两次写盘间隙读到无 telemetry 的失败运行而提前写入终态 escalated 告警的竞态窗口。
+		let telemetrySidecar: MainlineTrainRunTelemetrySidecar = {
+			schemaVersion: MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
+			runId,
+			baseRef,
+			platformKey,
+			targetCommitSha,
+			targetTreeOid,
+			triageStatus: !anyFailed ? "not_needed" : willRunTriage ? "pending" : "skipped",
+			trainStartedAtIso: startedAtIso,
+			trainStagesEndedAtIso: concludedAtIso,
+			failurePublishedAtIso,
+			triageStartedAtIso: null,
+			triageEndedAtIso: null,
+			launchdRuntime,
+			hostGateWaitSummary,
+			updatedAtIso: new Date().toISOString(),
+		};
+		await writeMainlineTrainRunTelemetrySidecar({
+			gitCommonDirectory,
+			sidecar: telemetrySidecar,
+			stateRootDirectory: options.stateRootDirectory,
+			env,
+		}).catch(() => {});
+
+		// 失败事实立即对外公布（v1 平台槽位指向本趟失败 runId），同时保持全部 v1 strict JSON 零字段变更。
 		const watermarksPath = await writePlatformMainlineTrainWatermark({
 			gitCommonDirectory,
 			baseRef,
@@ -1108,6 +1175,63 @@ export async function runMainlineTestTrain(options: {
 			stateRootDirectory: options.stateRootDirectory,
 			env,
 		});
+
+		if (anyFailed && options.onFailureInsideLock) {
+			const triageStartedAtIso = new Date().toISOString();
+			telemetrySidecar = {
+				...telemetrySidecar,
+				triageStartedAtIso,
+				updatedAtIso: triageStartedAtIso,
+			};
+			await writeMainlineTrainRunTelemetrySidecar({
+				gitCommonDirectory,
+				sidecar: telemetrySidecar,
+				stateRootDirectory: options.stateRootDirectory,
+				env,
+			}).catch(() => {});
+
+			try {
+				const triageReportPath = await options.onFailureInsideLock({ runRecord, isolatedWorktreePath });
+				const triageEndedAtIso = new Date().toISOString();
+				if (triageReportPath) {
+					runRecord = { ...runRecord, triageReportPath };
+					runRecordPath = await writeMainlineTrainRunRecord({
+						gitCommonDirectory,
+						record: runRecord,
+						stateRootDirectory: options.stateRootDirectory,
+						env,
+					});
+				}
+				telemetrySidecar = {
+					...telemetrySidecar,
+					triageStatus: "completed",
+					triageEndedAtIso,
+					updatedAtIso: triageEndedAtIso,
+				};
+				await writeMainlineTrainRunTelemetrySidecar({
+					gitCommonDirectory,
+					sidecar: telemetrySidecar,
+					stateRootDirectory: options.stateRootDirectory,
+					env,
+				}).catch(() => {});
+			} catch (triageError) {
+				const triageEndedAtIso = new Date().toISOString();
+				telemetrySidecar = {
+					...telemetrySidecar,
+					triageStatus: "failed",
+					triageEndedAtIso,
+					updatedAtIso: triageEndedAtIso,
+				};
+				await writeMainlineTrainRunTelemetrySidecar({
+					gitCommonDirectory,
+					sidecar: telemetrySidecar,
+					stateRootDirectory: options.stateRootDirectory,
+					env,
+				}).catch(() => {});
+				throw triageError;
+			}
+		}
+
 		const aggregatedWatermarks = (await readMainlineTrainWatermarks({
 			gitCommonDirectory,
 			baseRef,

@@ -121,3 +121,21 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - **最后核验宿主空闲度与四池测试闸门**：`inspectHostTestResourceGateActivity` 零 `.gate-mutex` 扫描四池活槽与活排队并剔除僵尸记录；放行模式区分 `idle_opportunistic`、`backlog_override` 与人工逃生口 `manual_bypass`（`npm run train:trigger -- --ignore-idle-gate`）。防抖等待结束后进入执行前会再次复核准入，防等待期间宿主转忙。
 3. **可观测性**：
    - `npm run train:status` 增补只读 `dispatchReadiness` 字段，`npm run train:trigger -- --dry-run` 完整输出活跃任务数、宿主 load/CPU 空闲率、测试闸门状态、距上次发车增量与实时准入判定。
+
+## 七、红灯恢复优先级、四维健康视图与增量账本精确失活（73fbe Phase 0–2）
+
+1. **严格向后兼容与损坏 fail-closed**
+   - 冻结全部既有 v1 `z.strictObject` 状态文件（`runs/*.json`、`watermarks-*/*.json`、`trigger-state-*.json`、`latest-alert-*.json`），确保并行存量任务工作树零破坏兼容；
+   - 扩展可观测性与复验预算全部写入独立 sidecar：`runs/<runId>.telemetry.json`（记录 `triageStatus`、失败发布/归因起止时间、launchd `ProcessType`/`LowPriorityIO`/`Nice`/plist sha256 与宿主闸门等待摘要）与 `reverify-budget-<baseRefHash>-<platformKey>.json`；
+   - `readPlatformMainlineTrainStateDetailed` 区分 `missing` 与 `corrupted`（含 `latestRunId` 悬挂引用），规划器遇损坏一律 fail-closed 返回 `dim1:state_corrupted` 并回落内联全量，绝不滑入冷启动。
+2. **失败立即发布、四维纯函数健康视图与单飞复验解锁**
+   - 列车阶段一失败立即写入平台槽位 `latestRunId` 并在 telemetry sidecar 标记 `triageStatus=pending`，不再等待 37–85 分钟锁内归因结束才对外暴露红灯；
+   - `deriveMainlineHealthAssessment` 作为规划器、发车器与 `train:status` 共用的单一纯函数四维派生器（最新失败事实、确定性回归范围、严格 `0/2` 完整性校验、以及直接由 Git `rev-list --first-parent <lastGreen>..HEAD` 派生的待验提交债务，拆出 `lastGreenAgeHours` / `redDurationHours` / `sinceFixLandedHours`）；
+   - 强修复信号（失败测试文件及其 AST 正向被测源码闭包、测试/环境基建或 launchd plist 变更、显式 `reverify-for-run:` trailer）与经严格校验的同树 `0/2` 单次受限复验（冷却 + Write-Ahead 预算状态机 `eligible→reserved→started→passed|failed|interrupted`）均受控透传 `train_recovery` 优先级至 `heavy-test` 与 `medium-test`（与 `high` 合并计入防饿死计数，序为 `high > train_recovery > normal`）；
+   - `c04e3` 闲时门槛默认完整保留；`redRecoveryPolicy.allowBusyRecoveryOverride` 为显式独立的默认关闭开关。
+3. **单一显式非导入依赖映射、安全子批次与红灯影子评估**
+   - `src/validation-cache/non-import-root-test-dependencies.ts` 统一维护非 TS 资产的根测试消费者（修复 `AGENTS.md` / `docs/agent-guidance/**` 旧 `.md` 漏测，映射 `.agents/.claude/.codex` 已登记路径，并对 `web-ui/src/**` 与 `web-ui/vite.config.ts` 执行 ~25 个浏览器集成子集精确失活以保留 ~800+ 纯后端根测试结转；`web-ui/package*.json`、`biome.json`、`serial-files.ts`、`affected-integration-test-mapping.ts` 保持 L1 全局失活）；
+   - `scripts/run-incremental-full-check.ts` 对 `runtime-integration-serial`（10 文件/批）与大批次 `runtime-integration-parallel`（24 文件/批）切分确定性子批次，显式锁死 `heavy-test` + `normal` 优先级并执行完整结构化 mutation canary 校验；`SIGTERM` 中止保留已完成子批次且不污染 `priorityFailedFiles`；历史轮次自动归档至 `.archive.jsonl`；
+   - 规划器在 `dim1=train_red` 时使用截断前的未截断安全影响集合输出只读 `redPeriodShadowAssessment`（影子模式，不改变真实放行路由）。
+   - 宿主闸门在 `<gateRootDirectory>/telemetry/wait-events.jsonl` 持久化结构化排队与持槽时长（零新增 `KANBAN_*` 环境变量，不破坏共享收据复用）。
+
