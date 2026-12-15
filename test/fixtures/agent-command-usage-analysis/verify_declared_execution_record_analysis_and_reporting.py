@@ -17,6 +17,14 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 ANALYZER = REPOSITORY / 'scripts/agent-command-and-inline-script-usage-analysis/analyze_declared_execution_records_and_generate_usage_report.py'
 
 
+def setUpModule():
+    if sys.version_info < (3, 11):
+        raise RuntimeError(
+            f'命令用量分析测试需要 Python 3.11+，当前为 {sys.version.split()[0]} ({sys.executable})。'
+            '请检查隔离 HOME 下测试进程的 PATH 和实际解释器。'
+        )
+
+
 def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
     return path
@@ -929,6 +937,23 @@ class AgentInteractionSummaryAndBatchTests(AnalysisFixture):
 
 
 class DiscoveryAndBoundaryTests(AnalysisFixture):
+    def test_old_interpreter_fails_before_running_analysis(self):
+        class Probe(AnalysisFixture):
+            def runTest(self):
+                self.fail('旧版本不应开始执行分析')
+
+        result = unittest.TestResult()
+        with patch.object(sys, 'version_info', (3, 10, 0)), patch.object(sys, 'version', '3.10.0'), \
+                patch.object(AnalysisFixture, 'setUp') as setup:
+            unittest.TestSuite([Probe()]).run(result)
+        setup.assert_not_called()
+        self.assertEqual(result.testsRun, 0)
+        self.assertEqual(len(result.errors), 1)
+        message = result.errors[0][1]
+        self.assertIn('Python 3.11+', message)
+        self.assertIn('3.10.0', message)
+        self.assertIn(sys.executable, message)
+
     def test_nested_module_changes_invalidate_cached_observation(self):
         copied_source_directory = self.root / 'isolated-analyzer-source-copy'
         shutil.copytree(ANALYZER.parent, copied_source_directory, ignore=shutil.ignore_patterns('__pycache__'))

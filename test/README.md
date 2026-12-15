@@ -2,6 +2,21 @@
 
 测试文件继续留在对应业务领域目录中。文件后缀只区分执行形态，不再为 Git、文件系统和进程能力分别建立命名体系。
 
+命令用量分析集成测试通过 `PATH` 调用 `python3`，分析器要求 Python 3.11 及以上。测试使用独立的临时 HOME，依赖用户目录或版本管理器变量的 shim 可能选错版本。保留目标 Node 及 npm 的优先级，将含真实 `python3` 的 Python 专用 bin 目录放在系统旧版本和 shim 之前。仅调整本次测试或部署的环境。
+
+启动前核对三条命令的路径，并用空的 HOME 和精简环境检查 Python 返回的版本与退出码（POSIX shell）。
+
+```sh
+command -v node npm python3
+node -p 'process.execPath'
+(
+  probe=$(mktemp -d) || exit 1
+  trap 'rmdir "$probe"' EXIT
+  env -i PATH="$PATH" HOME="$probe" USERPROFILE="$probe" PYTHONUTF8=1 \
+    python3 -B -c 'import sys; print(sys.executable, sys.version); sys.exit(int(sys.version_info < (3, 11)))'
+)
+```
+
 | 文件后缀 | Vitest project | 执行约定 |
 | --- | --- | --- |
 | `*.test.ts` | `precommit-safe` | 普通测试；允许在每个测试独占的临时目录中读写，也允许通过统一 fixture 使用真实 Git。独占 `heavy-test` 槽位且 ≥ 8 核时最多 4 workers，否则 2 workers。 |
