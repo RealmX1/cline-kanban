@@ -44,7 +44,7 @@ Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column�
 
 ## Token 用量与等效 API 价格
 
-展开区的 token 区块显示总量及三项分解：Input（未缓存输入加 cache write）、Cache read、Output（含 reasoning）。可在「今日 / 近 24 小时 / 近 6 小时 / 近 1 小时」之间切换，滚动窗口只作用于 token 区块。今日下方给出近 7 个完整工作日的日均作参照，不做里程碑或庆祝。顶栏在宽屏追加今日 token 总量，title 给出等效费用。
+展开区按面板实际可用宽度（`@container`）在宽容器下采用统一两行双栏布局、窄容器或展开宽侧栏时同步退回单列上下：第一大行左侧显示 Token 用量总量、等效 API 价格、三项分解（Input 为未缓存输入加 cache write、Cache read 附缓存命中率、Output 含 reasoning）、今日近 7 个工作日日均与带占比细条的 Provider 拆分，右侧显示本工作日的任务流转（进入 Validation、结案）与人工 prompt 及里程碑进度条；第二大行左侧显示近一年 53 周热力图，右侧显示最近任务成果；底部统一收口价目口径与覆盖说明。Token 区块可在「今日 / 近 24 小时 / 近 6 小时 / 近 1 小时」之间切换，滚动窗口只作用于 Token 区块。顶栏宽屏将今日 Token 总量（超宽屏附等效费用，含未定价时带「起」）前置在任务计数之前，与展开区首行阅读顺序一致。
 
 **范围**：只统计已进入来源清单的看板任务会话，即主会话与侧会话，并纳入 Claude Code、Antigravity 与 Kimi 的子代理转录。Kanban 后台维护作业（如探索作业）不计入。
 

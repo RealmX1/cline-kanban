@@ -32,6 +32,13 @@ function fixture(): RuntimeDailyWorkProgressSummary {
 				metric: "entered_done",
 				occurredAtEpochMs: Date.now(),
 			},
+			{
+				workspaceId: "project-b",
+				taskId: "def34",
+				taskTitle: "进入验证阶段的布局优化任务",
+				metric: "entered_validation",
+				occurredAtEpochMs: Date.now() - 60_000,
+			},
 		],
 		coverage: { status: "complete", warnings: [] },
 	};
@@ -248,16 +255,49 @@ for (const viewport of [
 		);
 		await expect(region).toHaveCount(0);
 		await trigger.click();
-		// token 区块与格子图：在覆盖层内，手机上格子图自己横向滚动，整页不出现横向溢出。
+		// token 区块与格子图：桌面双栏左 Token 右任务指标、左热力图右最近成果；手机自动单列且格子图自己横向滚动。
 		const tokenUsage = region.getByRole("region", { name: "token 用量" });
+		const taskMetrics = region.getByRole("region", { name: "任务流转与 Prompt" });
+		const recentAccomplishments = region.getByRole("region", { name: "最近任务成果" });
 		await expect(tokenUsage).toContainText("48.1M");
 		await expect(tokenUsage).toContainText("$31.42");
+		await expect(tokenUsage).toContainText("97%");
 		await expect(tokenUsage).toContainText("OpenAI（Codex · pro 套餐）");
 		await expect(tokenUsage).toContainText("近 7 个工作日日均 39M");
+		await expect(taskMetrics).toContainText("本工作日");
+		await expect(taskMetrics).toContainText("完整记录自 2026-10-01");
 		await expect(page.getByRole("button", { name: "今日进展，全部项目" })).toBeVisible();
 		const heatmap = region.locator('[data-verification-anchor="daily-work-progress-token-usage-heatmap"]');
 		await expect(heatmap.locator("[data-date-key]")).toHaveCount(53 * 7);
 		await expect(heatmap.locator('[data-date-key="2026-10-23"]')).toHaveAttribute("data-level", /[1-4]/);
+		const tokenUsageBox = await tokenUsage.boundingBox();
+		const taskMetricsBox = await taskMetrics.boundingBox();
+		const heatmapBox = await heatmap.boundingBox();
+		const accomplishmentsBox = await recentAccomplishments.boundingBox();
+		if (viewport.name === "桌面") {
+			const summaryTokenBox = await trigger.locator('[data-summary-part="token-usage"]').boundingBox();
+			const summaryValidationBox = await trigger.locator('[data-summary-part="entered_validation"]').boundingBox();
+			expect((summaryTokenBox?.x ?? 0) + (summaryTokenBox?.width ?? 0)).toBeLessThanOrEqual(
+				(summaryValidationBox?.x ?? 0) + 1,
+			);
+			expect((tokenUsageBox?.x ?? 0) + (tokenUsageBox?.width ?? 0)).toBeLessThanOrEqual(
+				(taskMetricsBox?.x ?? 0) + 2,
+			);
+			expect(Math.abs((tokenUsageBox?.y ?? 0) - (taskMetricsBox?.y ?? 0))).toBeLessThan(4);
+			expect((heatmapBox?.x ?? 0) + (heatmapBox?.width ?? 0)).toBeLessThanOrEqual((accomplishmentsBox?.x ?? 0) + 2);
+			expect(Math.abs((heatmapBox?.y ?? 0) - (accomplishmentsBox?.y ?? 0))).toBeLessThan(4);
+		} else {
+			expect(taskMetricsBox?.y ?? 0).toBeGreaterThan((tokenUsageBox?.y ?? 0) + (tokenUsageBox?.height ?? 0) - 2);
+			expect(accomplishmentsBox?.y ?? 0).toBeGreaterThan((heatmapBox?.y ?? 0) + (heatmapBox?.height ?? 0) - 2);
+		}
+		// 最近成果按指标渲染不同图标（entered_done vs entered_validation）。
+		const doneIconHtml = await recentAccomplishments
+			.locator('[data-accomplishment-metric="entered_done"]')
+			.evaluate((element) => element.innerHTML);
+		const validationIconHtml = await recentAccomplishments
+			.locator('[data-accomplishment-metric="entered_validation"]')
+			.evaluate((element) => element.innerHTML);
+		expect(doneIconHtml).not.toBe(validationIconHtml);
 		// 默认停在最近几周；先断言滚动位置，再做会把目标滚进视野的 hover。
 		const heatmapScroller = heatmap.locator(".overflow-x-auto");
 		const scroll = await heatmapScroller.evaluate((element) => ({
@@ -289,6 +329,7 @@ for (const viewport of [
 		).toBe(true);
 		await tokenUsage.getByRole("radio", { name: "近 1 小时" }).click();
 		await expect(tokenUsage).toContainText("48.1M");
+		await expect(taskMetrics).toContainText("固定本工作日");
 		expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 		await screenshot(page, viewport.name === "桌面" ? "desktop-token-usage.png" : "mobile-token-usage.png");
 		await region.getByRole("combobox", { name: "工作日日界线" }).selectOption("120");
@@ -318,7 +359,7 @@ test("打包实例：真实 App、HTTP 统计与顶栏展开入口贯通", async
 	const region = page.getByRole("region", { name: "今日进展详情" });
 	await expect(region).toBeVisible();
 	await expect(region.getByText("进入 Validation", { exact: true })).toBeVisible();
-	await expect(region.getByText("进入 Done", { exact: true })).toBeVisible();
+	await expect(region.getByText("结案", { exact: true })).toBeVisible();
 	await expect(region.getByText("人工 prompt", { exact: true })).toBeVisible();
 	await expect(region).not.toContainText("暂时无法读取");
 	await screenshot(page, "packaged-real-app-expanded.png");
@@ -357,4 +398,119 @@ test.describe("DST 时区下的工作日", () => {
 		await page.clock.fastForward(31 * 60_000);
 		await expect.poll(() => requestedDateKeys.at(-1)).toBe("2026-11-01");
 	});
+});
+
+test("边界布局与展示：宽侧栏自动单列、12 月末列热力图不滚动、未定价顶栏标「起」、长项目名不挤掉标题", async ({
+	page,
+}) => {
+	await page.setViewportSize({ width: 1600, height: 900 });
+	await page.clock.install({ time: new Date("2026-12-01T12:00:00Z") });
+	const longProjectName = "very-long-monorepo-workspace-directory-name-for-layout-stress-check";
+	await page.route("**/api/trpc/**", async (route) => {
+		const url = new URL(route.request().url());
+		const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
+		const inputs = JSON.parse(route.request().postData() ?? url.searchParams.get("input") ?? "{}");
+		const responses = procedures.map((procedure, index) => {
+			const input = inputs[String(index)] ?? {};
+			if (procedure === "dailyWorkProgressStatistics.getSummary") {
+				const base = fixture();
+				return {
+					result: {
+						data: {
+							...base,
+							dateKey: "2026-12-01",
+							workspaceId: input.workspaceId,
+							projects: [{ workspaceId: "project-a", projectName: longProjectName }],
+							metrics: base.metrics.map((metric) =>
+								metric.metric === "human_prompt"
+									? { ...metric, value: 199, nextMilestoneValue: 200, historyStartDate: null }
+									: metric,
+							),
+							recentAccomplishments: [
+								{
+									workspaceId: "project-a",
+									taskId: "abc12",
+									taskTitle: "保持最近成果任务标题可读不被超长项目名挤没",
+									metric: "entered_done",
+									occurredAtEpochMs: Date.parse("2026-12-01T11:55:00Z"),
+								},
+							],
+						},
+					},
+				};
+			}
+			if (procedure === "dailyWorkProgressStatistics.getTokenUsageSummary") {
+				const baseToken = tokenUsageFixture("2026-12-01", Date.parse("2026-12-01T12:00:00Z"));
+				const unpricedToday = {
+					...emptyTokenBreakdown,
+					inputTokens: 1_000,
+					outputTokens: 20_000,
+					totalTokens: 21_000,
+					requestCount: 3,
+					estimatedCostUsd: 0,
+					unpricedTokens: 21_000,
+				};
+				return {
+					result: {
+						data: {
+							...baseToken,
+							workspaceId: input.workspaceId,
+							today: unpricedToday,
+							todayByProvider: [
+								{
+									...unpricedToday,
+									providerId: "kimi-custom:demo",
+									providerDisplayName: "demo",
+									planLabel: "",
+								},
+							],
+						},
+					},
+				};
+			}
+			return { result: { data: {} } };
+		});
+		await route.fulfill({
+			contentType: "application/json",
+			body: JSON.stringify(url.searchParams.has("batch") ? responses : responses[0]),
+		});
+	});
+	await openHarness(page);
+	const trigger = page.getByRole("button", { name: "今日进展，全部项目" });
+	await expect(trigger.locator('[data-summary-part="token-usage"]')).toContainText("$0.00 起");
+	await trigger.click();
+	const region = page.getByRole("region", { name: "今日进展详情" });
+	const tokenUsage = region.getByRole("region", { name: "token 用量" });
+	const taskMetrics = region.getByRole("region", { name: "任务流转与 Prompt" });
+	const recentAccomplishments = region.getByRole("region", { name: "最近任务成果" });
+	const heatmap = region.locator('[data-verification-anchor="daily-work-progress-token-usage-heatmap"]');
+	// 12 月 1 日落第 53 列时，桌面双栏左栏仍应容纳完整热力图且不横向滚动。
+	const scrollable = await heatmap
+		.locator(".overflow-x-auto")
+		.evaluate((element) => element.scrollWidth > element.clientWidth);
+	expect(scrollable).toBe(false);
+	// 未定价 Provider 行同步标注「起」，占比与排序一致按 token 总量计算。
+	await expect(tokenUsage.getByRole("list", { name: "按 Coding Plan Provider 拆分" })).toContainText("$0.00起");
+	// Prompt 缺历史起点时显式区分；199/200 进度条封顶 99%。
+	await expect(taskMetrics).toContainText("完整记录自 Validation · 已结案 2026-10-01（Prompt 等待完整记录）");
+	await expect(taskMetrics.locator('[data-milestone-progress-percent="99"]')).toHaveCount(1);
+	// 超长项目名不应挤掉任务标题。
+	const titleBox = await recentAccomplishments.getByText("保持最近成果任务标题可读不被超长项目名挤没").boundingBox();
+	expect(titleBox?.width ?? 0).toBeGreaterThan(120);
+	// 模拟 1280px 视口 + 600px 宽侧栏（主工作区剩余 680px）：两行均应自动退回单列，右栏不被挤至零宽。
+	await page.setViewportSize({ width: 1280, height: 800 });
+	await page.locator("main").evaluate((element) => {
+		element.style.width = "680px";
+	});
+	const narrowTokenBox = await tokenUsage.boundingBox();
+	const narrowTaskBox = await taskMetrics.boundingBox();
+	const narrowHeatmapBox = await heatmap.boundingBox();
+	const narrowAccomplishmentsBox = await recentAccomplishments.boundingBox();
+	expect(narrowTaskBox?.width ?? 0).toBeGreaterThan(500);
+	expect(narrowTaskBox?.y ?? 0).toBeGreaterThan((narrowTokenBox?.y ?? 0) + (narrowTokenBox?.height ?? 0) - 2);
+	expect(narrowAccomplishmentsBox?.width ?? 0).toBeGreaterThan(500);
+	expect(narrowAccomplishmentsBox?.y ?? 0).toBeGreaterThan(
+		(narrowHeatmapBox?.y ?? 0) + (narrowHeatmapBox?.height ?? 0) - 2,
+	);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
