@@ -142,6 +142,7 @@ function readClaudeRequest(record: Record<string, unknown>): DailyWorkProgressTo
 		cacheReadInputTokens: usage.cacheReadInputTokens,
 		outputTokens: usage.outputTokens,
 		reasoningOutputTokens: Math.min(usage.outputThinkingTokens ?? 0, usage.outputTokens),
+		...(record.isSidechain === true ? { isSubagentRequest: true } : {}),
 	};
 	return hasTokens(request) ? request : null;
 }
@@ -343,6 +344,7 @@ function readKimiRequest(record: Record<string, unknown>): DailyWorkProgressToke
 		cacheReadInputTokens,
 		outputTokens,
 		reasoningOutputTokens: 0,
+		...(agentId !== "main" ? { isSubagentRequest: true } : {}),
 	};
 	return hasTokens(request) ? request : null;
 }

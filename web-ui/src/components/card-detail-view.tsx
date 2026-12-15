@@ -51,6 +51,7 @@ import { TaskConversationSessionsPanel } from "@/components/detail-panels/task-c
 import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/detail-panels/task-conversation-transcript-document-reader-panel";
 import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
+import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
@@ -2125,11 +2126,17 @@ export function CardDetailView({
 			mobileHeaderToolbarElement={mobileHeaderToolbarElement}
 			headerInformationContent={sessionInformationActions}
 			narrowMobileInformationContent={
-				<TaskResourceUsageDetailPanel
+				<div
 					key={JSON.stringify([currentProjectId, selection.card.id, selectedTaskConversationSessionId])}
-					taskCardId={selection.card.id}
-					presentation="toolbar_popover"
-				/>
+					className="flex flex-col gap-1"
+				>
+					<TaskEstimatedCostDetailPanel
+						workspaceId={currentProjectId}
+						taskCardId={selection.card.id}
+						taskCreatedAtEpochMs={selection.card.createdAt}
+					/>
+					<TaskResourceUsageDetailPanel taskCardId={selection.card.id} presentation="toolbar_popover" />
+				</div>
 			}
 			autoFocus={!taskLookupWorkbenchContent}
 			showMoveToTrash={

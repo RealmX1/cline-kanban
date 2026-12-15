@@ -463,6 +463,8 @@ import {
 	runtimeTaskChatMessagesResponseSchema,
 	runtimeTaskChatSendRequestSchema,
 	runtimeTaskChatSendResponseSchema,
+	runtimeTaskContextQueryRequestSchema,
+	runtimeTaskContextQueryResponseSchema,
 	runtimeTaskConversationHistoryCacheClearSessionRequestSchema,
 	runtimeTaskConversationHistoryCacheClearSessionResponseSchema,
 	runtimeTaskConversationHistoryCacheListForWorkspaceRequestSchema,
@@ -490,6 +492,10 @@ import {
 	runtimeTaskEditDraftsMutateRequestSchema,
 	runtimeTaskEditDraftsReadRequestSchema,
 	runtimeTaskEditDraftsResponseSchema,
+	runtimeTaskEstimatedCostBatchRequestSchema,
+	runtimeTaskEstimatedCostBatchResponseSchema,
+	runtimeTaskEstimatedCostDetailRequestSchema,
+	runtimeTaskEstimatedCostDetailResponseSchema,
 	runtimeTaskFileIdentityRequestSchema,
 	runtimeTaskImageSchema,
 	runtimeTaskIncidentHistoryRequestSchema,
@@ -523,7 +529,6 @@ import {
 	runtimeTaskWorkspaceGitStatusesRequestSchema,
 	runtimeTaskWorkspaceGitStatusesResponseSchema,
 	runtimeTaskWorkspaceInfoRequestSchema,
-	runtimeTaskWorkspaceInfoResponseSchema,
 	runtimeTerminalAgentModelSelectionOptionsRequestSchema,
 	runtimeTerminalAgentModelSelectionOptionsResponseSchema,
 	runtimeTerminalInputBoxStashRequestSchema,
@@ -542,6 +547,7 @@ import {
 	runtimeWorktreeDeleteResponseSchema,
 	runtimeWorktreeEnsureRequestSchema,
 	runtimeWorktreeEnsureResponseSchema,
+	TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
 } from "../core/api-contract";
 import {
 	backlogTaskStartReadinessAssessmentRequestSchema,
@@ -989,7 +995,12 @@ export interface RuntimeTrpcContext {
 	taskCommandExecutionApi?: TaskCommandExecutionService;
 	dailyWorkProgressStatisticsApi?: Pick<
 		DailyWorkProgressStatisticsService,
-		"getSummary" | "getTokenUsageSummary" | "claimCelebrations" | "setWorkDayStart"
+		| "getSummary"
+		| "getTokenUsageSummary"
+		| "getTaskEstimatedCostBatch"
+		| "getTaskEstimatedCostDetail"
+		| "claimCelebrations"
+		| "setWorkDayStart"
 	>;
 	claudeAccountUsageMonitorApi?: Pick<
 		ClaudeAccountUsageMonitorService,
@@ -2238,6 +2249,22 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.getTokenUsageSummary(input);
 		}),
+	getTaskEstimatedCostBatch: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeTaskEstimatedCostBatchRequestSchema)
+		.output(runtimeTaskEstimatedCostBatchResponseSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch(input);
+		}),
+	getTaskEstimatedCostDetail: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeTaskEstimatedCostDetailRequestSchema)
+		.output(runtimeTaskEstimatedCostDetailResponseSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail(input);
+		}),
 	claimCelebrations: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(runtimeClaimDailyWorkProgressCelebrationsRequestSchema)
 		.output(runtimeClaimDailyWorkProgressCelebrationsResponseSchema)
@@ -3424,10 +3451,42 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 			return await ctx.workspaceApi.loadTaskWorkspaceGitStatuses(ctx.workspaceScope, input);
 		}),
 	getTaskContext: workspaceProcedure
-		.input(runtimeTaskWorkspaceInfoRequestSchema)
-		.output(runtimeTaskWorkspaceInfoResponseSchema)
+		.input(runtimeTaskContextQueryRequestSchema)
+		.output(runtimeTaskContextQueryResponseSchema)
 		.query(async ({ ctx, input }) => {
-			return await ctx.workspaceApi.loadTaskContext(ctx.workspaceScope, input);
+			const base = await ctx.workspaceApi.loadTaskContext(ctx.workspaceScope, input);
+			// 一期估算成本仅限本机调用，来访 Peer 实例不附带本机成本数据。
+			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return base;
+			if (!ctx.dailyWorkProgressStatisticsApi) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: "估算成本统计服务尚未就绪",
+				};
+			}
+			try {
+				const costResponse = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId: base.taskId,
+					...(input.taskIncarnationCreatedAtEpochMs !== undefined
+						? { taskIncarnationCreatedAtEpochMs: input.taskIncarnationCreatedAtEpochMs }
+						: {}),
+					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+				});
+				return {
+					...base,
+					estimatedCost: costResponse.summary,
+					...(costResponse.status !== "ready" && costResponse.unavailableReason
+						? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+						: {}),
+				};
+			} catch (error) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: error instanceof Error ? error.message : String(error),
+				};
+			}
 		}),
 	getTaskRetainedCommittedLineChangeHistory: workspaceProcedure
 		.input(runtimeTaskWorkspaceInfoRequestSchema)
@@ -3635,7 +3694,42 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			),
 		)
 		.query(async ({ ctx, input }) => {
-			return await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, input);
+			const base = await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, input);
+			if (
+				input.includeEstimatedCost !== true ||
+				ctx.peerKanbanInstanceAccessorPrincipal ||
+				base.taskCardLookupOutcome !== "task_card_found_on_workspace_board"
+			) {
+				return base;
+			}
+			if (!ctx.dailyWorkProgressStatisticsApi) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: "估算成本统计服务尚未就绪",
+				};
+			}
+			try {
+				const costResponse = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId: base.taskCardSnapshot.taskCard.id,
+					taskIncarnationCreatedAtEpochMs: base.taskCardSnapshot.taskCard.createdAt,
+					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+				});
+				return {
+					...base,
+					estimatedCost: costResponse.summary,
+					...(costResponse.status !== "ready" && costResponse.unavailableReason
+						? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+						: {}),
+				};
+			} catch (error) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: error instanceof Error ? error.message : String(error),
+				};
+			}
 		}),
 	startTaskCardAgentSessionMovingItIntoInProgress: workspaceProcedure
 		.input(runtimeTaskCardActionStartAgentSessionRequestSchema)
@@ -3904,7 +3998,19 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 	getAllProjectsTaskGroupQuerySnapshot: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(runtimeAllProjectsTaskGroupQueryRequestSchema)
 		.output(runtimeAllProjectsTaskGroupQuerySnapshotSchema)
-		.query(({ ctx, input }) => ctx.projectsApi.getAllProjectsTaskGroupQuerySnapshot(input)),
+		.query(async ({ ctx, input }) => {
+			const snapshot = await ctx.projectsApi.getAllProjectsTaskGroupQuerySnapshot(input);
+			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return snapshot;
+			if (!ctx.dailyWorkProgressStatisticsApi) return snapshot;
+			try {
+				const taskEstimatedCostBatch = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch({
+					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+				});
+				return { ...snapshot, taskEstimatedCostBatch };
+			} catch {
+				return snapshot;
+			}
+		}),
 	previewAdd: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(runtimeProjectAddPreviewRequestSchema)
 		.output(runtimeProjectAddPreviewResponseSchema)
