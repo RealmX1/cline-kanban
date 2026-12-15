@@ -140,6 +140,7 @@
     "better-sqlite3": "12.11.1",
     "commander": "^14.0.3",
     "compression": "^1.8.2",
+    "deterministic-session-context-core": "github:RealmX1/deterministic-session-context-core#8411d7d6abd84ac0457a4118237624fdb30b634a",
     "fzf": "^0.5.2",
     "mdast-util-from-markdown": "2.0.2",
     "node-pty": "^1.2.0-beta.15",

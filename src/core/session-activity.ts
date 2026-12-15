@@ -22,6 +22,7 @@ export { isTaskMainSessionHandoverSuspendingAutomaticActions } from "./task-main
 // PTY 新鲜度只服务 I/O 沉降；业务活动、回合归属和资源期限分别读取各自投影。
 
 import type {
+	RuntimeActiveBackgroundWorkSummary,
 	RuntimeAgentId,
 	RuntimeAgentResponseGenerationStopSignalConfidence,
 	RuntimeBoardCard,
@@ -445,6 +446,16 @@ export function mergeSummaryWithFacets(
 	delete result.lastConversationProgressObservation;
 	delete result.lastMainAgentConversationModelRequestDispatchObservation;
 	delete result.agentResponseGenerationStopped;
+	const finalFacets = resolveSessionFacets(result);
+	if (
+		result.activeBackgroundWork != null &&
+		(finalFacets.turnOwner !== "agent" ||
+			(finalFacets.liveness !== "live" &&
+				finalFacets.liveness !== "starting" &&
+				finalFacets.liveness !== "retrying"))
+	) {
+		result.activeBackgroundWork = null;
+	}
 	return result;
 }
 
@@ -512,12 +523,16 @@ function mergeAgentConversationActivityProjections(
 		if (incomingCacheReference.antigravityNativeResponse) {
 			if (incomingCacheReference.antigravityNativeResponse.nativeSessionId === currentAntigravityNativeSessionId)
 				cacheReference = selectLatestAntigravityNativePromptCacheReference(cacheReference, incomingCacheReference);
-		} else if (merged.agentId !== "antigravity") {
+		} else if (
+			merged.agentId !== "antigravity" ||
+			incomingCacheReference.evidenceKind ===
+				"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+		) {
 			const normalized =
 				incomingCacheReference.observedAtMs > merged.updatedAt
 					? { ...incomingCacheReference, observedAtMs: merged.updatedAt }
 					: incomingCacheReference;
-			if (!cacheReference || normalized.observedAtMs > cacheReference.observedAtMs) cacheReference = normalized;
+			if (!cacheReference || normalized.observedAtMs >= cacheReference.observedAtMs) cacheReference = normalized;
 		}
 	}
 	if (
@@ -835,6 +850,87 @@ export function isSessionInActiveTurn(facets: SessionFacets): boolean {
 //     （计划反对的「每消费者维护子集」反模式）。
 export function isAwaitingUserReviewTurn(facets: SessionFacets): boolean {
 	return facets.turnOwner === "user" && isSessionInActiveTurn(facets);
+}
+
+// 决策型「工作到一半被打断」判据（facet 权威，单一真相源）：
+// 严格区分「未完工被中断/报错/崩退/启动失败/重启丢失活进程」与「正常完工待 Review / 模态待答」。
+// 只匹配 liveness ∈ {failed, interrupted} 或 userTurnKind ∈ {error, interrupted}，
+// 永不命中任何 turnOwner === "agent"（含等待运行中脚本/子代理/外部回复的 parked 或 live 会话）。
+export function isSessionInterruptedMidWork(facets: Pick<SessionFacets, "liveness" | "userTurnKind">): boolean {
+	return (
+		facets.liveness === "failed" ||
+		facets.liveness === "interrupted" ||
+		facets.userTurnKind === "error" ||
+		facets.userTurnKind === "interrupted"
+	);
+}
+
+// 决策型「真正需要用户或 Orchestrator 评审/作答」判据（facet 权威，单一真相源）：
+// 与 isSessionInterruptedMidWork 严格互斥，涵盖正常完工交棒（review）及四类模态待答
+// （question / plan_review / permission / needs_input），彻底排除 error / interrupted / failed。
+// 驱动 in_progress → review 自动流转、review 计数叠加、Cache warm · your turn 归属及 auto-review 门禁。
+export function isSessionReadyForUserOrOrchestratorReview(facets: SessionFacets): boolean {
+	return (
+		facets.turnOwner === "user" &&
+		(facets.liveness === "live" || facets.liveness === "exited") &&
+		!isSessionInterruptedMidWork(facets)
+	);
+}
+
+export function hasActiveBackgroundWorkEvidence(
+	backgroundWork: RuntimeActiveBackgroundWorkSummary | null | undefined,
+): boolean {
+	if (!backgroundWork) return false;
+	return (
+		backgroundWork.runningTaskCount > 0 ||
+		backgroundWork.runningSubagentCount > 0 ||
+		backgroundWork.pendingInputCount > 0 ||
+		backgroundWork.inFlightToolCallCount > 0 ||
+		backgroundWork.hasLiveShellToolProcess
+	);
+}
+
+export type TaskSessionExecutionDisposition =
+	| "running"
+	| "waiting_recovery"
+	| "waiting_background_work"
+	| "interrupted"
+	| "awaiting_decision"
+	| "ready_for_review"
+	| "idle";
+
+// 面向人类 UI、CLI 与外部 Orchestrator 的互斥执行态势分类（纯派生，不改变 facet 真相源）。
+export function resolveTaskSessionExecutionDisposition(
+	summary: RuntimeTaskSessionSummary | null | undefined,
+	options?: { hasOwnedBackgroundWorkWaiting?: boolean },
+): TaskSessionExecutionDisposition {
+	if (!summary) return "idle";
+	const facets = resolveSessionFacets(summary);
+	if (!facets) return "idle";
+	if (
+		facets.liveness === "retrying" ||
+		isAutomaticAgentFailureContinuationWaiting(summary.automaticAgentFailureContinuation)
+	) {
+		return "waiting_recovery";
+	}
+	if (options?.hasOwnedBackgroundWorkWaiting) {
+		return "waiting_background_work";
+	}
+	if (
+		facets.turnOwner === "agent" &&
+		(facets.liveness === "live" ||
+			facets.liveness === "starting" ||
+			isParkedAwaitingDispatchedBackgroundWork(summary))
+	) {
+		return "running";
+	}
+	if (isSessionInterruptedMidWork(facets)) {
+		return "interrupted";
+	}
+	if (isSessionReadyForUserOrOrchestratorReview(facets)) {
+		return isAgentAwaitingModalUserDecision(facets) ? "awaiting_decision" : "ready_for_review";
+	}
+	return "idle";
 }
 
 // 决策型「该回合是否触发 ready-for-review 系统通知」判据（facet 权威，单一真相源）。

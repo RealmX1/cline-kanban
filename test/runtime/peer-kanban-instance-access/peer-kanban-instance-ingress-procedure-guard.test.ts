@@ -741,4 +741,79 @@ describe("本机高危跨实例管理操作的页面加载 Nonce 强校验（B5�
 		expect(revokedByBrowser.grant.revokedAtEpochMs).not.toBeNull();
 		home.cleanup();
 	});
+
+	it("2dfb8 新增的三项对端入口 procedure 遵循最小权限与作用域边界", async () => {
+		expect(
+			resolvePeerKanbanInstanceIngressProcedureClassification(
+				"projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries",
+			),
+		).toEqual({ minimumPermissionLevel: "read", scope: "instance" });
+		expect(
+			isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(
+				"projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries",
+			),
+		).toBe(false);
+
+		expect(
+			resolvePeerKanbanInstanceIngressProcedureClassification("workUnit.getDirectlyRelatedTaskPreviewPage"),
+		).toEqual({ minimumPermissionLevel: "read", scope: "workspace" });
+		expect(
+			isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId("workUnit.getDirectlyRelatedTaskPreviewPage"),
+		).toBe(true);
+
+		expect(resolvePeerKanbanInstanceIngressProcedureClassification("runtime.markTaskNotificationsVisited")).toEqual({
+			minimumPermissionLevel: "operate",
+			scope: "workspace",
+		});
+		expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId("runtime.markTaskNotificationsVisited")).toBe(
+			true,
+		);
+
+		const markVisitedMock = vi.fn().mockResolvedValue({ ok: true });
+		const makeContext = (
+			permissionLevel: PeerKanbanInstanceAccessPermissionLevel,
+			scopeWorkspaceId: string | null,
+		): RuntimeTrpcContext =>
+			({
+				requestedWorkspaceId: scopeWorkspaceId,
+				workspaceScope: scopeWorkspaceId ? { workspaceId: scopeWorkspaceId, workspacePath: "/fake/repo" } : null,
+				peerKanbanInstanceAccessorPrincipal: principal(permissionLevel),
+				kanbanRequestOriginActorEvidence: {
+					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+					webUiPageLoadRequestOriginNonceVerificationStatus: "absent",
+				},
+				runtimeApi: {
+					markTaskNotificationsVisited: markVisitedMock,
+				},
+			}) as unknown as RuntimeTrpcContext;
+
+		// read 档拒绝标记已读。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(makeContext("read", "ws-1"), "runtime.markTaskNotificationsVisited", {
+					workspaceId: "ws-1",
+					taskId: "t1",
+				}),
+			),
+		).toBe("FORBIDDEN");
+
+		// operate 档越界指定别的 workspaceId 时被路由层 BAD_REQUEST 拒绝。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(makeContext("operate", "ws-1"), "runtime.markTaskNotificationsVisited", {
+					workspaceId: "ws-other",
+					taskId: "t1",
+				}),
+			),
+		).toBe("BAD_REQUEST");
+
+		// operate 档且 workspaceScope 匹配时放行。
+		await expect(
+			callProcedure(makeContext("operate", "ws-1"), "runtime.markTaskNotificationsVisited", {
+				workspaceId: "ws-1",
+				taskId: "t1",
+			}),
+		).resolves.toEqual({ ok: true });
+		expect(markVisitedMock).toHaveBeenCalledTimes(1);
+	});
 });

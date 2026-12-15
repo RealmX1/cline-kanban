@@ -672,6 +672,275 @@ describe("聚合方的 tRPC 转发", () => {
 			expect(origin.migrationHistory).toEqual([claimedFromLocal]);
 		});
 
+		it("读直接关联任务预览分页：重写所属实例项目 ID，并把指向本机实例的跨设备卡片提升进 entries（翻页不重复追加）", async () => {
+			const THIRD_PEER = "cccccccccccc";
+			const relationSummary = {
+				relationId: "rel-1",
+				relationKind: "provenance_created_by",
+				relationClass: "recorded" as const,
+				directionFromPreviewSubject: "outgoing" as const,
+				mutedInPresentation: false,
+				assertionActorKind: null,
+				assertionDecisionSources: [],
+			};
+			const ownerPagePayload = {
+				subjectTask: {
+					workUnitType: "kanban_board_card",
+					workspaceId: "cline-kanban",
+					taskId: "dd123",
+					taskIncarnationCreatedAtEpochMs: 20,
+				},
+				entries: [
+					{
+						task: {
+							workUnitType: "kanban_board_card",
+							workspaceId: "cline-kanban",
+							taskId: "peer-neighbor-1",
+							taskIncarnationCreatedAtEpochMs: 21,
+						},
+						title: "Peer Neighbor",
+						workspaceRepositoryPath: "/peer/repo",
+						lastKnownBoardColumnId: "review",
+						permanentlyRemovedFromBoardAt: null,
+						identityKnownToLedger: true,
+						mutedOnly: false,
+						relations: [relationSummary],
+					},
+				],
+				otherKanbanInstanceWorkUnits: [
+					{
+						workUnit: {
+							workUnitType: "kanban_work_unit_on_other_kanban_instance",
+							owningPersistentKanbanInstanceId: LOCAL,
+							workUnitInOwningKanbanInstanceNamespace: sourceCard,
+						},
+						owningKanbanInstanceDisplayName: "来访设备",
+						relations: [relationSummary],
+					},
+					{
+						workUnit: {
+							workUnitType: "kanban_work_unit_on_other_kanban_instance",
+							owningPersistentKanbanInstanceId: THIRD_PEER,
+							workUnitInOwningKanbanInstanceNamespace: {
+								workUnitType: "kanban_board_card",
+								workspaceId: "third-repo",
+								taskId: "t999",
+								taskIncarnationCreatedAtEpochMs: 99,
+							},
+						},
+						owningKanbanInstanceDisplayName: "第三台设备",
+						relations: [relationSummary],
+					},
+				],
+				totalTaskCount: 1,
+				mutedOnlyTaskCount: 0,
+				standaloneSessionCount: 0,
+				neighborhoodRevision: "rev-1",
+				nextCursor: "opaque-cursor-1",
+			};
+
+			const firstPageScenario = await scenario({
+				ownerResponse: { status: 200, body: [{ result: { data: ownerPagePayload } }] },
+				extraDependencies: { readLocalPersistentKanbanInstanceId: async () => LOCAL },
+			});
+			const firstPageInput = encodeURIComponent(
+				JSON.stringify({
+					"0": {
+						task: {
+							workUnitType: "kanban_board_card",
+							workspaceId: qualified,
+							taskId: "dd123",
+							taskIncarnationCreatedAtEpochMs: 20,
+						},
+					},
+				}),
+			);
+			const firstPageRes = await firstPageScenario.call(
+				`/api/trpc/workUnit.getDirectlyRelatedTaskPreviewPage?batch=1&input=${firstPageInput}`,
+				{ workspaceId: qualified },
+			);
+			const firstData = (firstPageRes.body as Array<{ result: { data: Record<string, unknown> } }>)[0]?.result.data;
+			expect(firstData).toMatchObject({
+				subjectTask: { workspaceId: qualified, taskId: "dd123" },
+				totalTaskCount: 2,
+				mutedOnlyTaskCount: 0,
+				nextCursor: "opaque-cursor-1",
+			});
+			expect(firstData?.entries).toEqual([
+				expect.objectContaining({
+					task: expect.objectContaining({ workspaceId: qualified, taskId: "peer-neighbor-1" }),
+				}),
+				expect.objectContaining({
+					task: sourceCard, // 本机裸 workspaceId，未被二次限定化
+					identityKnownToLedger: true,
+					mutedOnly: false,
+				}),
+			]);
+			expect(firstData?.otherKanbanInstanceWorkUnits).toEqual([
+				expect.objectContaining({
+					owningKanbanInstanceDisplayName: "第三台设备",
+					workUnit: expect.objectContaining({
+						owningPersistentKanbanInstanceId: THIRD_PEER,
+						workUnitInOwningKanbanInstanceNamespace: expect.objectContaining({
+							workspaceId: "third-repo",
+							taskId: "t999",
+						}),
+					}),
+				}),
+			]);
+
+			// 翻页带 cursor 时，不再把同一本机卡片重复追加到 entries，但 totalTaskCount 仍保持一致且不残留在 otherKanbanInstanceWorkUnits。
+			const secondPageScenario = await scenario({
+				ownerResponse: { status: 200, body: [{ result: { data: ownerPagePayload } }] },
+				extraDependencies: { readLocalPersistentKanbanInstanceId: async () => LOCAL },
+			});
+			const secondPageInput = encodeURIComponent(
+				JSON.stringify({
+					"0": {
+						task: {
+							workUnitType: "kanban_board_card",
+							workspaceId: qualified,
+							taskId: "dd123",
+							taskIncarnationCreatedAtEpochMs: 20,
+						},
+						cursor: "opaque-cursor-1",
+					},
+				}),
+			);
+			const secondPageRes = await secondPageScenario.call(
+				`/api/trpc/workUnit.getDirectlyRelatedTaskPreviewPage?batch=1&input=${secondPageInput}`,
+				{ workspaceId: qualified },
+			);
+			const secondData = (secondPageRes.body as Array<{ result: { data: Record<string, unknown> } }>)[0]?.result
+				.data;
+			expect((secondData?.entries as unknown[]).length).toBe(1);
+			expect(secondData?.totalTaskCount).toBe(2);
+			expect((secondData?.otherKanbanInstanceWorkUnits as unknown[]).length).toBe(1);
+
+			// F13 & F15：本机账本解析出迁移后项目/永久删除态，且本机独立会话并入 standaloneSessionCount 而不留在「另一台设备」下。
+			const standaloneAndMigratedPayload = {
+				...ownerPagePayload,
+				entries: [],
+				totalTaskCount: 0,
+				standaloneSessionCount: 1,
+				otherKanbanInstanceWorkUnits: [
+					{
+						workUnit: {
+							workUnitType: "kanban_work_unit_on_other_kanban_instance",
+							owningPersistentKanbanInstanceId: LOCAL,
+							workUnitInOwningKanbanInstanceNamespace: sourceCard,
+						},
+						owningKanbanInstanceDisplayName: "来访设备",
+						relations: [relationSummary],
+					},
+					{
+						workUnit: {
+							workUnitType: "kanban_work_unit_on_other_kanban_instance",
+							owningPersistentKanbanInstanceId: LOCAL,
+							workUnitInOwningKanbanInstanceNamespace: {
+								workUnitType: "kanban_unmanaged_standalone_agent_conversation_session",
+								conversationSessionHostKanbanAgentId: "codex",
+								nativeConversationSessionId: "sess-local-1",
+							},
+						},
+						owningKanbanInstanceDisplayName: "来访设备",
+						relations: [relationSummary],
+					},
+				],
+			};
+			const resolvedScenario = await scenario({
+				ownerResponse: { status: 200, body: [{ result: { data: standaloneAndMigratedPayload } }] },
+				extraDependencies: {
+					readLocalPersistentKanbanInstanceId: async () => LOCAL,
+					resolveLocalKanbanBoardCardPreviewMetadata: async () => ({
+						currentWorkspaceId: "migrated-local-repo",
+						title: "已迁移且永久删除的本机卡",
+						workspaceRepositoryPath: "/local/migrated-repo",
+						lastKnownBoardColumnId: "trash",
+						permanentlyRemovedFromBoardAt: 99_999,
+						identityKnownToLedger: true,
+					}),
+				},
+			});
+			const resolvedRes = await resolvedScenario.call(
+				`/api/trpc/workUnit.getDirectlyRelatedTaskPreviewPage?batch=1&input=${firstPageInput}`,
+				{ workspaceId: qualified },
+			);
+			const resolvedData = (resolvedRes.body as Array<{ result: { data: Record<string, unknown> } }>)[0]?.result
+				.data;
+			expect(resolvedData).toMatchObject({
+				totalTaskCount: 1,
+				standaloneSessionCount: 2,
+				otherKanbanInstanceWorkUnits: [],
+			});
+			expect(resolvedData?.entries).toEqual([
+				expect.objectContaining({
+					task: expect.objectContaining({ workspaceId: "migrated-local-repo", taskId: sourceCard.taskId }),
+					title: "已迁移且永久删除的本机卡",
+					permanentlyRemovedFromBoardAt: 99_999,
+					identityKnownToLedger: true,
+				}),
+			]);
+
+			// R3：迁移前后两条跨端条目重定位到同一本机卡时，合并双方关系且正常关系解除 mutedOnly，不丢关系。
+			const duplicateMigratedPayload = {
+				...ownerPagePayload,
+				entries: [],
+				totalTaskCount: 0,
+				mutedOnlyTaskCount: 0,
+				standaloneSessionCount: 0,
+				otherKanbanInstanceWorkUnits: [
+					{
+						workUnit: {
+							workUnitType: "kanban_work_unit_on_other_kanban_instance",
+							owningPersistentKanbanInstanceId: LOCAL,
+							workUnitInOwningKanbanInstanceNamespace: { ...sourceCard, workspaceId: "old-ws" },
+						},
+						owningKanbanInstanceDisplayName: "来访设备",
+						relations: [{ ...relationSummary, relationId: "rel-muted", mutedInPresentation: true }],
+					},
+					{
+						workUnit: {
+							workUnitType: "kanban_work_unit_on_other_kanban_instance",
+							owningPersistentKanbanInstanceId: LOCAL,
+							workUnitInOwningKanbanInstanceNamespace: { ...sourceCard, workspaceId: "migrated-local-repo" },
+						},
+						owningKanbanInstanceDisplayName: "来访设备",
+						relations: [{ ...relationSummary, relationId: "rel-active", mutedInPresentation: false }],
+					},
+				],
+			};
+			const dedupScenario = await scenario({
+				ownerResponse: { status: 200, body: [{ result: { data: duplicateMigratedPayload } }] },
+				extraDependencies: {
+					readLocalPersistentKanbanInstanceId: async () => LOCAL,
+					resolveLocalKanbanBoardCardPreviewMetadata: async () => ({
+						currentWorkspaceId: "migrated-local-repo",
+						title: "合并关系测试卡",
+						workspaceRepositoryPath: "/local/migrated-repo",
+						lastKnownBoardColumnId: "in_progress",
+						permanentlyRemovedFromBoardAt: null,
+						identityKnownToLedger: true,
+					}),
+				},
+			});
+			const dedupRes = await dedupScenario.call(
+				`/api/trpc/workUnit.getDirectlyRelatedTaskPreviewPage?batch=1&input=${firstPageInput}`,
+				{ workspaceId: qualified },
+			);
+			const dedupData = (dedupRes.body as Array<{ result: { data: Record<string, unknown> } }>)[0]?.result.data;
+			expect(dedupData).toMatchObject({ totalTaskCount: 1, mutedOnlyTaskCount: 0 });
+			expect(dedupData?.entries).toEqual([
+				expect.objectContaining({
+					mutedOnly: false,
+					relations: [
+						expect.objectContaining({ relationId: "rel-muted", mutedInPresentation: true }),
+						expect.objectContaining({ relationId: "rel-active", mutedInPresentation: false }),
+					],
+				}),
+			]);
+		});
+
 		it("同键建卡的回执丢失后，按原键查到的结果记在原发起方名下；没见过原请求的查询不补记", async () => {
 			const confirmations: TaskCardCreationOnOtherKanbanInstanceConfirmation[] = [];
 			const queryingActor = (): ResolvedKanbanActorWithEventEnvelopeContext => ({

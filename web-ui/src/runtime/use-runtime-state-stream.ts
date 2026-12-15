@@ -34,6 +34,7 @@ import type {
 	RuntimeStateStreamExploratoryFindingsUpdatedMessage,
 	RuntimeStateStreamMessage,
 	RuntimeStateStreamNotificationLogUpdatedMessage,
+	RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage,
 	RuntimeStateStreamProjectsMessage,
 	RuntimeStateStreamQueuedTaskPromptDeliveriesUpdatedMessage,
 	RuntimeStateStreamSnapshotMessage,
@@ -215,6 +216,8 @@ export interface UseRuntimeStateStreamResult {
 	queuedTaskPromptDeliveryProjectionsByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId | null;
 	// 跨 repo 聚合的通知 feed，按 workspaceId 分桶（切项目不清空——铃铛看整台服务器）。
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	// 跨实例对端未读交棒红点映射（<peerId>~<workspaceId> -> taskId[]），严格独立于本机通知铃铛与 OS 弹窗。
+	peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>;
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
@@ -239,6 +242,7 @@ interface RuntimeStateStreamStore {
 	latestExplorationThreadGraphUpdate: RuntimeStateStreamExplorationThreadGraphUpdatedMessage | null;
 	queuedTaskPromptDeliveryProjectionsByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId | null;
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>;
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
@@ -260,6 +264,7 @@ type RuntimeStateStreamAction =
 	| { type: "workspace_metadata_updated"; workspaceMetadata: RuntimeWorkspaceMetadata }
 	| { type: "task_ready_for_review"; payload: RuntimeStateStreamTaskReadyForReviewMessage }
 	| { type: "notification_log_updated"; payload: RuntimeStateStreamNotificationLogUpdatedMessage }
+	| { type: "peer_unread_handoff_tasks_updated"; payload: RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage }
 	| { type: "exploratory_findings_updated"; payload: RuntimeStateStreamExploratoryFindingsUpdatedMessage }
 	| {
 			type: "queued_task_prompt_deliveries_updated";
@@ -291,6 +296,7 @@ function createInitialRuntimeStateStreamStore(requestedWorkspaceId: string | nul
 		latestExplorationThreadGraphUpdate: null,
 		queuedTaskPromptDeliveryProjectionsByTaskId: null,
 		notificationLogByWorkspaceId: {},
+		peerUnreadHandoffTaskIdsByWorkspaceId: {},
 		streamError: null,
 		isRuntimeDisconnected: false,
 		hasReceivedSnapshot: false,
@@ -406,6 +412,7 @@ function runtimeStateStreamReducer(
 			// 快照是聚合日志的权威源：整体替换分桶（含重连后从后端恢复已访问态）。
 			// ?? [] 兜底旧服务端/异常 payload——缺字段时不因 for-of undefined 抛错而丢掉整个 snapshot。
 			notificationLogByWorkspaceId: bucketNotificationFeedByWorkspaceId(action.payload.notificationLog ?? []),
+			peerUnreadHandoffTaskIdsByWorkspaceId: action.payload.peerUnreadHandoffTaskIdsByWorkspaceId ?? {},
 			// 每次快照 = 一次（重）连握手完成：递增代数给消费者做「重连后重查对齐」的触发
 			// （断连窗口的变更不补发）。findings 保留作 last-known（重连后由 use-exploratory-findings
 			// 经快照代数重拉对齐），查询落定前不出现空窗。
@@ -498,6 +505,12 @@ function runtimeStateStreamReducer(
 				...state.notificationLogByWorkspaceId,
 				[action.payload.workspaceId]: action.payload.entries,
 			},
+		};
+	}
+	if (action.type === "peer_unread_handoff_tasks_updated") {
+		return {
+			...state,
+			peerUnreadHandoffTaskIdsByWorkspaceId: action.payload.peerUnreadHandoffTaskIdsByWorkspaceId,
 		};
 	}
 	if (action.type === "exploration_thread_graph_updated") {
@@ -1049,6 +1062,14 @@ export function useRuntimeStateStream(
 						});
 						return;
 					}
+					if (payload.type === "peer_unread_handoff_tasks_updated") {
+						// 全局广播：不按 activeWorkspaceId 过滤，严格不混入 notificationLogByWorkspaceId。
+						dispatch({
+							type: "peer_unread_handoff_tasks_updated",
+							payload,
+						});
+						return;
+					}
 					if (payload.type === "queued_task_prompt_deliveries_updated") {
 						if (payload.workspaceId !== activeWorkspaceId) {
 							return;
@@ -1157,6 +1178,7 @@ export function useRuntimeStateStream(
 		latestExplorationThreadGraphUpdate: state.latestExplorationThreadGraphUpdate,
 		queuedTaskPromptDeliveryProjectionsByTaskId: state.queuedTaskPromptDeliveryProjectionsByTaskId,
 		notificationLogByWorkspaceId: state.notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId: state.peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError: state.streamError,
 		isRuntimeDisconnected: state.isRuntimeDisconnected,
 		hasReceivedSnapshot: isCurrentConnectionRequest && state.hasReceivedSnapshot,

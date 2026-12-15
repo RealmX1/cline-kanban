@@ -168,12 +168,15 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 	);
 }
 
+export type SideSessionCreationWorkbenchContextValue = "fresh" | "current_main" | "extracted_from_main";
+
 export function CreationWorkbenchContextControl(props: {
 	nativeSessionInitialization?: ComponentProps<typeof TaskAgentSessionInitializationControl>;
 	sideSessionContext?: {
-		value: "fresh" | "current_main";
-		onChange: (value: "fresh" | "current_main") => void;
+		value: SideSessionCreationWorkbenchContextValue;
+		onChange: (value: SideSessionCreationWorkbenchContextValue) => void;
 		forkRejectionReason: string | null;
+		extractedContextUnavailableReason?: string | null;
 	};
 	children?: ReactNode;
 }) {
@@ -190,16 +193,27 @@ export function CreationWorkbenchContextControl(props: {
 				id={contextSelectId}
 				value={props.sideSessionContext.value}
 				onChange={(event) =>
-					props.sideSessionContext?.onChange(event.currentTarget.value as "fresh" | "current_main")
+					props.sideSessionContext?.onChange(event.currentTarget.value as SideSessionCreationWorkbenchContextValue)
 				}
 			>
 				<option value="current_main" disabled={Boolean(props.sideSessionContext.forkRejectionReason)}>
 					复刻当前主会话
 				</option>
+				<option
+					value="extracted_from_main"
+					disabled={Boolean(props.sideSessionContext.extractedContextUnavailableReason)}
+				>
+					提取主会话关键上下文（跨 Agent / 轻量）
+				</option>
 				<option value="fresh">全新上下文</option>
 			</NativeSelect>
 			{props.sideSessionContext.forkRejectionReason && (
 				<p className="mt-1 text-xs text-text-secondary">{props.sideSessionContext.forkRejectionReason}</p>
+			)}
+			{props.sideSessionContext.value === "extracted_from_main" && (
+				<p className="mt-1 text-xs text-text-secondary">
+					将冻结当前主会话为脱敏 3 级只读分层包，支持跨 Agent 与零 Bash 逐级下探。
+				</p>
 			)}
 			{props.children}
 		</div>

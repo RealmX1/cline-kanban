@@ -73,6 +73,7 @@ export function createDryRunAgentSessionReclamationExecutor(options: { now?: () 
 export interface TransportAwareAgentSessionReclamationDependencies {
 	getTerminalManager: (workspaceId: string) => TerminalSessionManager | null;
 	getAcpTaskSessionService: (workspaceId: string) => AcpTaskSessionService | null;
+	isIdleContextCompactionInFlight?: (workspaceId: string, taskId: string) => boolean;
 	now?: () => number;
 	gracefulTimeoutMs?: number;
 	forcefulTimeoutMs?: number;
@@ -112,7 +113,10 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 
 		// 同步最后一道防线：与下方 forceStopTaskSession 位于同一事件循环 tick（中间无 await），
 		// 拦截在异步枚举后代期间刚恢复执行或新上报原生后台任务的 TOCTOU 竞态。
-		if (terminalManager.isSessionStillEligibleForScheduledReclamationSynchronously?.(request.record) === false) {
+		if (
+			dependencies.isIdleContextCompactionInFlight?.(request.workspaceId, request.record.taskId) === true ||
+			terminalManager.isSessionStillEligibleForScheduledReclamationSynchronously?.(request.record) === false
+		) {
 			throw new AgentSessionReclamationAbortedBeforeTerminationError();
 		}
 

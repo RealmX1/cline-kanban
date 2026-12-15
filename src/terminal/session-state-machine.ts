@@ -1,4 +1,5 @@
 import type {
+	RuntimeTaskSessionLiveness,
 	RuntimeTaskSessionReviewReason,
 	RuntimeTaskSessionState,
 	RuntimeTaskSessionSummary,
@@ -23,11 +24,11 @@ export type SessionTransitionEvent =
 	| {
 			type: "agent.terminal-status-user-turn";
 			reviewReason: "attention" | "error" | "hook";
-			userTurnKindOverride?: "permission";
+			userTurnKindOverride?: "permission" | "question";
 	  }
 	| { type: "hook.to_in_progress" }
 	| { type: "agent.prompt-ready" }
-	| { type: "process.exit"; exitCode: number | null; interrupted: boolean };
+	| { type: "process.exit"; exitCode: number | null; interrupted: boolean; preserveExistingUserTurn?: boolean };
 
 export interface SessionTransitionResult {
 	changed: boolean;
@@ -46,6 +47,7 @@ function canReturnToRunning(reason: RuntimeTaskSessionReviewReason): boolean {
 		reason === "attention" ||
 		reason === "hook" ||
 		reason === "error" ||
+		reason === "interrupted" ||
 		reason === "manual_review" ||
 		reason === "idle_stall"
 	);
@@ -129,6 +131,25 @@ export function reduceSessionTransition(
 			};
 		}
 		case "process.exit": {
+			const facets = resolveSessionFacets(summary);
+			// 空闲回收 / 显式停进程发生在已交棒的 user 回合时，SIGTERM（143）不是代理异常崩溃：
+			// 保持原有 userTurnKind 与 reviewReason，只将 liveness 从 live 降为 exited，避免健康待审会话被误标成 error。
+			if (event.preserveExistingUserTurn && !event.interrupted && facets.turnOwner === "user") {
+				const preservedLiveness: RuntimeTaskSessionLiveness =
+					facets.liveness === "interrupted" || facets.liveness === "failed" ? facets.liveness : "exited";
+				return {
+					changed: true,
+					patch: {
+						reviewReason: summary.reviewReason,
+						exitCode: event.exitCode,
+						pid: null,
+						turnOwner: "user",
+						liveness: preservedLiveness,
+						userTurnKind: facets.userTurnKind,
+					},
+					clearAttentionBuffer: false,
+				};
+			}
 			let reason: RuntimeTaskSessionReviewReason = event.exitCode === 0 ? "exit" : "error";
 			if (event.interrupted) {
 				reason = "interrupted";

@@ -2,12 +2,13 @@ import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
 	estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn,
+	isCrossProjectTaskSwitcherEntryCountedAsLiveRunning,
 	isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser,
 	isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries } from "@runtime-cross-project-task-switcher-entry-projection";
 import type { ViewingSystemSectionEntry, ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
-import { Plus } from "lucide-react";
+import { Activity, Plus } from "lucide-react";
 import { type ReactElement, type ReactNode, useEffect, useMemo, useRef } from "react";
 import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task-card-batch-start-selection";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
@@ -247,6 +248,56 @@ export function ViewingSystemPanel({
 	// 指针停在列表里时冻结按时间排序分区的显示顺序（新条目追加末尾，失效的立即移除）；离开即恢复实时排序。
 	const { beginDisplayOrderLock, endDisplayOrderLock } = model;
 	useEffect(() => () => endDisplayOrderLock("pointer_within_list"), [endDisplayOrderLock]);
+	const liveRunningSummary = model.liveRunningTaskSummary;
+	const firstLiveRunningTarget = useMemo(() => {
+		for (const section of navigableSections) {
+			const hit = section.entries.find(({ workspaceId, entry }) =>
+				isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(entry, model.nowMs, workspaceId),
+			);
+			if (hit) {
+				return {
+					sectionId: section.id,
+					workspaceId: hit.workspaceId,
+					taskId: hit.entry.taskId,
+				};
+			}
+		}
+		return null;
+	}, [model.nowMs, navigableSections]);
+	const handleJumpToLiveRunningTasks = () => {
+		if (!firstLiveRunningTarget) return;
+		const {
+			sectionId: targetSectionId,
+			workspaceId: targetWorkspaceId,
+			taskId: targetTaskId,
+		} = firstLiveRunningTarget;
+		if (
+			VIEWING_SYSTEM_SECTION_PRESENTATION[targetSectionId].isCollapsible &&
+			!model.isSectionExpanded(targetSectionId)
+		) {
+			model.setSectionExpanded(targetSectionId, true);
+		}
+		groupNavigation.jumpToStageSectionBelowTopRail(targetSectionId);
+		if (typeof window !== "undefined") {
+			window.requestAnimationFrame(() => {
+				const rootEl = panelRootContainerRef.current;
+				if (!rootEl) return;
+				// 仅在目标主分区容器内定位任务行，避免命中位于顶部的 Pinned 副本行。
+				const sectionEl = rootEl.querySelector<HTMLElement>(
+					`[data-viewing-system-section-id="${CSS.escape(targetSectionId)}"]`,
+				);
+				const searchScope = sectionEl ?? rootEl;
+				const candidateRows = searchScope.querySelectorAll<HTMLElement>(
+					`[data-cross-project-task-switcher-task-id="${CSS.escape(targetTaskId)}"]`,
+				);
+				const exactRow =
+					Array.from(candidateRows).find(
+						(row) => row.dataset.crossProjectTaskSwitcherWorkspaceId === targetWorkspaceId,
+					) ?? candidateRows[0];
+				exactRow?.scrollIntoView({ block: "nearest" });
+			});
+		}
+	};
 	return (
 		<div
 			ref={panelRootContainerRef}
@@ -302,6 +353,32 @@ export function ViewingSystemPanel({
 					) : null}
 				</div>
 				<div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+					{liveRunningSummary && liveRunningSummary.totalCount > 0 ? (
+						<Tooltip
+							content={
+								liveRunningSummary.quietCount > 0 || liveRunningSummary.startingCount > 0
+									? `运行中 ${liveRunningSummary.totalCount} 个（${liveRunningSummary.activeCount} 活跃，${liveRunningSummary.quietCount} 静默${liveRunningSummary.startingCount > 0 ? `，${liveRunningSummary.startingCount} 启动中` : ""}）· 点击定位`
+									: `当前范围有 ${liveRunningSummary.totalCount} 个任务运行中 · 点击定位`
+							}
+							side="top"
+						>
+							<button
+								type="button"
+								onClick={handleJumpToLiveRunningTasks}
+								disabled={!firstLiveRunningTarget}
+								aria-label={
+									liveRunningSummary.quietCount > 0 || liveRunningSummary.startingCount > 0
+										? `运行中 ${liveRunningSummary.totalCount} 个（${liveRunningSummary.activeCount} 活跃，${liveRunningSummary.quietCount} 静默${liveRunningSummary.startingCount > 0 ? `，${liveRunningSummary.startingCount} 启动中` : ""}）`
+										: `运行中 ${liveRunningSummary.totalCount} 个`
+								}
+								data-testid="viewing-system-panel-live-running-pill"
+								className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-status-blue/15 px-2 text-[11px] font-medium tabular-nums text-status-blue hover:bg-status-blue/25 disabled:cursor-default disabled:opacity-60"
+							>
+								<Activity size={11} className="shrink-0" aria-hidden />
+								<span>{`${liveRunningSummary.totalCount} live`}</span>
+							</button>
+						</Tooltip>
+					) : null}
 					<ViewingSystemProjectDeviceFilter model={model} />
 					<ViewingSystemViewControls model={model} />
 				</div>

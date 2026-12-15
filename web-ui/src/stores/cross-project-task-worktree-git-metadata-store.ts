@@ -157,3 +157,21 @@ export function useCrossProjectTaskWorktreeGitMetadataSnapshotValue(
 		() => null,
 	);
 }
+
+export function useCrossProjectTaskWorktreeExistsValue(
+	workspaceId: string,
+	taskId: string,
+	isEnabled: boolean,
+): boolean | null {
+	const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, taskId);
+	return useSyncExternalStore(
+		(listener) => {
+			if (!isEnabled) {
+				return () => {};
+			}
+			return subscribeToCrossProjectTaskWorktreeGitMetadataEntry(entryKey, listener);
+		},
+		() => (isEnabled ? (observationByEntryKey.get(entryKey)?.worktreeExists ?? null) : null),
+		() => null,
+	);
+}

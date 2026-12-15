@@ -24,7 +24,9 @@ const DEFAULT_MAX_TOTAL_CACHE_BYTES = 200 * 1024 * 1024;
 const MAX_IN_MEMORY_SESSION_ENTRIES = 64;
 const MAXIMUM_KNOWN_SNAPSHOT_HEAD_CURSORS = 64;
 const INLINE_SECONDARY_BODY_MAX_BYTES = 256;
+const LEVEL1_NARRATIVE_INLINE_MAX_BYTES = 4096;
 const SESSION_CACHE_FILE_MODE = 0o600;
+const PERSISTED_SESSION_CACHE_SCHEMA_VERSION = 2 as const;
 
 export interface TaskConversationHistoryCacheKey {
 	workspaceId: string;
@@ -34,7 +36,7 @@ export interface TaskConversationHistoryCacheKey {
 }
 
 const persistedSessionCacheDocumentSchema = z.object({
-	schemaVersion: z.literal(1),
+	schemaVersion: z.literal(PERSISTED_SESSION_CACHE_SCHEMA_VERSION),
 	session: runtimeCachedTaskConversationHistorySessionSchema,
 	cachedDeferredMessageIds: z.array(z.string()).default([]),
 	knownValidSnapshotHeadCursors: z.array(z.string()).default([]),
@@ -155,7 +157,11 @@ function computeCacheMetrics(
 			estimatedRemainingBodyBytes += deferred.byteLength;
 		} else if (
 			!isPrimaryTimelineMessage(message) &&
-			Buffer.byteLength(message.content, "utf8") > INLINE_SECONDARY_BODY_MAX_BYTES
+			Buffer.byteLength(message.content, "utf8") >
+				(message.meta?.assistantTier === "mid_turn_narration" ||
+				message.meta?.assistantTier === "mid_turn_substantive_analysis"
+					? LEVEL1_NARRATIVE_INLINE_MAX_BYTES
+					: INLINE_SECONDARY_BODY_MAX_BYTES)
 		) {
 			hasLargeInlineSecondary = true;
 		}
@@ -814,7 +820,7 @@ export function createTaskConversationHistoryCacheStore(
 
 				const metrics = computeCacheMetrics(nextMessages, nextCursor, cachedDeferredIds);
 				const nextDocument: PersistedSessionCacheDocument = {
-					schemaVersion: 1,
+					schemaVersion: PERSISTED_SESSION_CACHE_SCHEMA_VERSION,
 					cachedDeferredMessageIds: metrics.prunedCachedDeferredIds,
 					knownValidSnapshotHeadCursors: nextKnownCursors,
 					session: {
@@ -904,7 +910,7 @@ export function createTaskConversationHistoryCacheStore(
 				const metrics = computeCacheMetrics(nextMessages, existingDoc.session.nextCursor, cachedDeferredIds);
 				const now = Date.now();
 				const nextDocument: PersistedSessionCacheDocument = {
-					schemaVersion: 1,
+					schemaVersion: PERSISTED_SESSION_CACHE_SCHEMA_VERSION,
 					cachedDeferredMessageIds: metrics.prunedCachedDeferredIds,
 					knownValidSnapshotHeadCursors: validCursors,
 					session: {

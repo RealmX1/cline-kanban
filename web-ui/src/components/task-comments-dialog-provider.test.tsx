@@ -14,6 +14,7 @@ vi.mock("@/state/task-card-action-commands-for-any-workspace", () => ({
 }));
 vi.mock("@/stores/cross-project-task-worktree-git-metadata-store", () => ({
 	useCrossProjectTaskWorktreeGitMetadataSnapshotValue: () => null,
+	useCrossProjectTaskWorktreeExistsValue: () => null,
 }));
 
 afterEach(() => {

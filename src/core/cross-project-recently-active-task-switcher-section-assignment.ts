@@ -13,7 +13,11 @@ import {
 	parsePeerKanbanInstanceQualifiedWorkspaceId,
 } from "./peer-kanban-instance-qualified-workspace-id";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "./peer-task-claim-contract";
-import { isAutomaticAgentFailureContinuationWaiting } from "./session-activity";
+import {
+	hasActiveBackgroundWorkEvidence,
+	isAutomaticAgentFailureContinuationWaiting,
+	isSessionInterruptedMidWork,
+} from "./session-activity";
 
 // 跨项目「最近活跃任务」切换面板的区归属（领域词汇见 docs/context-cross-project-recently-active-task-switcher.md）。
 //
@@ -93,6 +97,7 @@ export interface CrossProjectTaskSwitcherSections {
 	runningEntries: CrossProjectTaskSwitcherEntryInProject[];
 	automaticRecoveryWaitingEntries: CrossProjectTaskSwitcherEntryInProject[];
 	ownedBackgroundWorkWaitingEntries: CrossProjectTaskSwitcherEntryInProject[];
+	interruptedEntries: CrossProjectTaskSwitcherEntryInProject[];
 	promptCacheWarmAwaitingUserEntries: CrossProjectTaskSwitcherPromptCacheWarmEntryInProject[];
 	remainingSection: CrossProjectTaskSwitcherRemainingSection;
 	// 已迁出的墓碑卡与「接续卡已激活」推断出的来源卡；独占、按迁出时刻倒序，不进 Pinned / Shelved / Recent。
@@ -293,8 +298,128 @@ export function isCrossProjectTaskSwitcherEntryRunning(
 	if (entry.turnOwner !== "agent") {
 		return false;
 	}
-	// 静默、转圈和重绘均不能证明回合结束。存活性由运行时负责，明确 park 仍由 agent 持有回合。
-	return entry.liveness === "live" || entry.isParkedAwaitingDispatchedBackgroundWork;
+	// 静默、转圈和重绘均不能证明回合结束。存活性由运行时负责，启动中与明确 park 仍由 agent 持有回合。
+	return entry.liveness === "live" || entry.liveness === "starting" || entry.isParkedAwaitingDispatchedBackgroundWork;
+}
+
+// Running 分区内「活跃 vs 静默」分层阈值：仅基于有效对话推进时间（含同卡侧会话聚合）与本轮开始时刻，
+// 不看 PTY 重绘 lastOutputAt；等待脚本/子代理/外部代理回复（parked 或 activeBackgroundWork 有证据）一律豁免静默。
+export const RUNNING_ENTRY_QUIET_THRESHOLD_MS = 15 * 60_000;
+
+export function isCrossProjectTaskSwitcherEntryWaitingOnLegalBackgroundWork(
+	entry: Pick<
+		RuntimeCrossProjectTaskSwitcherEntry,
+		"isParkedAwaitingDispatchedBackgroundWork" | "activeBackgroundWork"
+	>,
+): boolean {
+	return (
+		entry.isParkedAwaitingDispatchedBackgroundWork === true ||
+		hasActiveBackgroundWorkEvidence(entry.activeBackgroundWork)
+	);
+}
+
+export interface RunningTaskEntryQuietState {
+	isQuiet: boolean;
+	quietForMs: number | null;
+	waitingOnLegalBackgroundWork: boolean;
+}
+
+export function resolveRunningTaskEntryQuietState(
+	entry: Pick<
+		RuntimeCrossProjectTaskSwitcherEntry,
+		| "isParkedAwaitingDispatchedBackgroundWork"
+		| "activeBackgroundWork"
+		| "lastConversationProgressObservation"
+		| "lastEffectiveAgentConversationActivityObservation"
+		| "taskConversationSessionActivityObservations"
+		| "agentResponseGenerationTurnStarted"
+		| "agentProcessStartedAt"
+		| "taskEditorCreationAgentStartupProgress"
+		| "taskShelvingState"
+		| "columnId"
+		| "taskId"
+		| "createdAt"
+		| "turnOwner"
+		| "liveness"
+		| "userTurnKind"
+		| "agentSessionHasNoEstablishedAcpConnection"
+	>,
+	nowMs: number,
+	quietThresholdMs = RUNNING_ENTRY_QUIET_THRESHOLD_MS,
+): RunningTaskEntryQuietState {
+	if (
+		entry.liveness === "starting" ||
+		isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry as RuntimeCrossProjectTaskSwitcherEntry)
+	) {
+		return { isQuiet: false, quietForMs: null, waitingOnLegalBackgroundWork: false };
+	}
+	if (isCrossProjectTaskSwitcherEntryWaitingOnLegalBackgroundWork(entry)) {
+		return { isQuiet: false, quietForMs: null, waitingOnLegalBackgroundWork: true };
+	}
+	const aggregatedActivityAtMs =
+		resolveAggregatedTaskConversationActivityObservation(entry)?.observation.observedAtMs ?? 0;
+	const turnStartedAtMs = entry.agentResponseGenerationTurnStarted?.startedAt ?? 0;
+	const processStartedAtMs = entry.agentProcessStartedAt ?? 0;
+	const latestProgressAtMs = Math.max(aggregatedActivityAtMs, turnStartedAtMs, processStartedAtMs);
+	if (latestProgressAtMs <= 0) {
+		return { isQuiet: false, quietForMs: null, waitingOnLegalBackgroundWork: false };
+	}
+	const elapsedMs = Math.max(0, nowMs - latestProgressAtMs);
+	const isQuiet = elapsedMs >= quietThresholdMs;
+	return {
+		isQuiet,
+		quietForMs: isQuiet ? elapsedMs : null,
+		waitingOnLegalBackgroundWork: false,
+	};
+}
+
+// 全站统一的「活跃运行中」判据：顶栏徽章、首页 header、Focus View header、Running 分区与 Stage 分区头共用这一定义，
+// 覆盖全部运行中任务（含准备启动与误留 Done 列的活跃 agent 回合），排除搁置、已迁出、自动恢复等待与所属后台工作等待。
+export function isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(
+	entry: RuntimeCrossProjectTaskSwitcherEntry,
+	nowMs: number,
+	workspaceId?: string,
+): boolean {
+	if (entry.taskShelvingState?.isShelved === true || isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+		return false;
+	}
+	return (
+		isCrossProjectTaskSwitcherEntryRunning(entry, nowMs) ||
+		isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry, workspaceId)
+	);
+}
+
+// 工作到一半被打断（手动中断 / 异常崩溃 / 重启丢失活进程）：独立于 Running 与待审，不进入 Review 或 Cache warm。
+export function isCrossProjectTaskSwitcherEntryInterruptedMidWork(
+	entry: Pick<
+		RuntimeCrossProjectTaskSwitcherEntry,
+		| "columnId"
+		| "taskShelvingState"
+		| "taskPeerInstanceOwnershipTransfer"
+		| "turnOwner"
+		| "liveness"
+		| "userTurnKind"
+		| "automaticAgentFailureContinuation"
+		| "ownedBackgroundWorkWaitingStatus"
+		| "isParkedAwaitingDispatchedBackgroundWork"
+	>,
+): boolean {
+	if (
+		entry.columnId === "trash" ||
+		entry.columnId === "backlog" ||
+		entry.taskShelvingState?.isShelved === true ||
+		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) ||
+		entry.ownedBackgroundWorkWaitingStatus ||
+		entry.liveness === "retrying" ||
+		isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation) ||
+		entry.turnOwner === "agent"
+	) {
+		return false;
+	}
+	return isSessionInterruptedMidWork({
+		liveness: entry.liveness,
+		userTurnKind: entry.userTurnKind,
+	});
 }
 
 export function isCrossProjectTaskSwitcherEntryPreparingAgentStartup(
@@ -335,7 +460,7 @@ export function isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSecti
 	return columnId === "in_progress" || columnId === "review";
 }
 
-// 处在「等人回复」之外的明确状态（搁置、已迁出、自动恢复等待、所属后台工作等待）的条目不估计缓存倒计时。
+// 处在「等人回复」之外的明确状态（搁置、已迁出、自动恢复等待、所属后台工作等待、工作中途被打断）的条目不估计缓存倒计时。
 // Action 分组按同一顺序先把它们分走，所以 Cache warm 分区与行上的倒计时药丸（两种分组共用）口径一致。
 export function isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser(
 	entry: Pick<
@@ -343,9 +468,12 @@ export function isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitin
 		| "columnId"
 		| "taskShelvingState"
 		| "taskPeerInstanceOwnershipTransfer"
+		| "turnOwner"
 		| "liveness"
+		| "userTurnKind"
 		| "automaticAgentFailureContinuation"
 		| "ownedBackgroundWorkWaitingStatus"
+		| "isParkedAwaitingDispatchedBackgroundWork"
 	>,
 ): boolean {
 	return (
@@ -354,7 +482,8 @@ export function isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitin
 		(entry.columnId !== "trash" &&
 			(entry.liveness === "retrying" ||
 				isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation))) ||
-		Boolean(entry.ownedBackgroundWorkWaitingStatus)
+		Boolean(entry.ownedBackgroundWorkWaitingStatus) ||
+		isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry)
 	);
 }
 
@@ -465,6 +594,23 @@ function resolveMainAgentConversationPromptCacheWarmthAnchor(
 	measuredLowerBound: CodingAgentPromptCacheRetentionMeasuredLowerBound,
 ): Omit<CrossProjectTaskSwitcherPromptCacheWarmthEstimate, "promptCacheExpectedExpiryAt"> | null {
 	const cacheReferenceObservation = resolveLastAgentConversationPromptCacheReferenceObservation(entry);
+	if (
+		cacheReferenceObservation?.evidenceKind ===
+		"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+	) {
+		// 手动/空闲静默压缩完成（2026-10-05 用户拍板 B′）：任务留在 Cache warm 区，改显示「已压缩，回复需重写」。
+		return {
+			promptCacheWarmthAnchorAt: cacheReferenceObservation.observedAtMs,
+			promptCacheWarmthAnchorSource: "manual_compaction_replaced_main_conversation_without_follow_up_request",
+			...(cacheReferenceObservation.mainAgentConversationContextTokenCountAfterCompactionReportedByHarness !==
+			undefined
+				? {
+						mainAgentConversationContextTokenCountAfterCompactionReportedByHarness:
+							cacheReferenceObservation.mainAgentConversationContextTokenCountAfterCompactionReportedByHarness,
+					}
+				: {}),
+		};
+	}
 	if (measuredLowerBound.promptCacheWarmthAnchorSignal === "completed_antigravity_native_planner_response") {
 		const modelId = cacheReferenceObservation?.antigravityNativeResponse?.modelId;
 		if (!modelId || !/^gemini-4-neon(?:-(?:low|medium|high|xhigh|max))?$/u.test(modelId)) return null;
@@ -760,6 +906,7 @@ export function assignCrossProjectTaskSwitcherSections(
 	const runningEntries: CrossProjectTaskSwitcherEntryInProject[] = [];
 	const automaticRecoveryWaitingEntries: CrossProjectTaskSwitcherEntryInProject[] = [];
 	const ownedBackgroundWorkWaitingEntries: CrossProjectTaskSwitcherEntryInProject[] = [];
+	const interruptedEntries: CrossProjectTaskSwitcherEntryInProject[] = [];
 	const promptCacheWarmAwaitingUserEntries: CrossProjectTaskSwitcherPromptCacheWarmEntryInProject[] = [];
 	const remainingCandidates: CrossProjectTaskSwitcherEntryInProject[] = [];
 	// 已迁出的墓碑卡（及已有接续卡的来源卡）优先于搁置、也不进 Pinned（同单项目看板与 Pinboard），只进「已迁出」。
@@ -793,6 +940,10 @@ export function assignCrossProjectTaskSwitcherSections(
 			runningEntries.push(entryInProject);
 			continue;
 		}
+		if (isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry)) {
+			interruptedEntries.push(entryInProject);
+			continue;
+		}
 		if (!isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection(entry.columnId)) {
 			// 非 In progress / Review 的任务不进 Cache warm，交给 Recent 的统一时间窗与阶段筛选。
 			remainingCandidates.push(entryInProject);
@@ -810,11 +961,16 @@ export function assignCrossProjectTaskSwitcherSections(
 		remainingCandidates.push(entryInProject);
 	}
 	pinnedEntries.sort(compareCrossProjectTaskSwitcherPinnedEntriesByPinnedAtDescendingThenStableKey);
-	// Running 内先进入的在前、后进入的在后；顺序只在回合边沿变化，不随 agent 输出抖动。
+	// Running 内三层保序：活跃运行中（含合法后台等待）在前 → 准备启动居中 → 静默（≥15m 无有效推进）沉底；
+	// 同层内仍按回合开始时刻升序与稳定键兜底，不随 spinner 输出抖动。
 	runningEntries.sort((left, right) => {
-		const leftStarting = isCrossProjectTaskSwitcherEntryPreparingAgentStartup(left.entry);
-		const rightStarting = isCrossProjectTaskSwitcherEntryPreparingAgentStartup(right.entry);
-		if (leftStarting !== rightStarting) return leftStarting ? 1 : -1;
+		const leftStarting = isCrossProjectTaskSwitcherEntryPreparingAgentStartup(left.entry, left.workspaceId);
+		const rightStarting = isCrossProjectTaskSwitcherEntryPreparingAgentStartup(right.entry, right.workspaceId);
+		const leftQuiet = !leftStarting && resolveRunningTaskEntryQuietState(left.entry, input.nowMs).isQuiet;
+		const rightQuiet = !rightStarting && resolveRunningTaskEntryQuietState(right.entry, input.nowMs).isQuiet;
+		const leftTier = leftQuiet ? 2 : leftStarting ? 1 : 0;
+		const rightTier = rightQuiet ? 2 : rightStarting ? 1 : 0;
+		if (leftTier !== rightTier) return leftTier - rightTier;
 		if (leftStarting && rightStarting) {
 			const difference =
 				(left.entry.taskEditorCreationAgentStartupProgress?.acceptedAtEpochMs ?? 0) -
@@ -823,6 +979,15 @@ export function assignCrossProjectTaskSwitcherSections(
 		}
 		return compareRunningSectionEntriesByCurrentAgentTurnStartAscendingThenStableKey(left, right);
 	});
+	// Interrupted 内按最近触达倒序排列（刚被打断的任务在最前面），同一时刻按稳定键兜底。
+	interruptedEntries.sort(
+		(left, right) =>
+			resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(right.entry) -
+				resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(left.entry) ||
+			buildCrossProjectTaskSwitcherEntryKey(left.workspaceId, left.entry.taskId).localeCompare(
+				buildCrossProjectTaskSwitcherEntryKey(right.workspaceId, right.entry.taskId),
+			),
+	);
 	// 最快失效的排最前；同一失效时刻按键兜底。
 	promptCacheWarmAwaitingUserEntries.sort(
 		(left, right) =>
@@ -839,6 +1004,7 @@ export function assignCrossProjectTaskSwitcherSections(
 		runningEntries,
 		automaticRecoveryWaitingEntries,
 		ownedBackgroundWorkWaitingEntries,
+		interruptedEntries,
 		promptCacheWarmAwaitingUserEntries,
 		remainingSection: assignRemainingSection(remainingCandidates, input),
 		movedOutToPeerInstanceEntries,

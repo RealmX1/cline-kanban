@@ -935,4 +935,43 @@ describe("共享侧会话创建工作台", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("跨 Agent 创建侧会话且主会话已有可读转录时，默认选中 extracted_from_main 并携带来源会话 ID 提交", async () => {
+		const submitSpy = vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation);
+		submitSpy.mockResolvedValueOnce(creationResult("started", null));
+
+		const base = target();
+		const crossAgentTarget = {
+			...base,
+			agentId: "antigravity" as const,
+			mainSessionSummary: {
+				...base.mainSessionSummary,
+				agentId: "antigravity" as const,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: "11111111-2222-4333-8444-555555555555",
+					transcriptPath: "/tmp/transcript_full.jsonl",
+					observedAt: 1000,
+				},
+			},
+		};
+		await open(crossAgentTarget);
+		const roleSelect = Array.from(document.body.querySelectorAll("select")).find((select) =>
+			Array.from(select.options).some((option) => option.value === "by_the_way"),
+		);
+		expect(roleSelect).toBeDefined();
+		await act(async () => {
+			if (roleSelect) {
+				roleSelect.value = "by_the_way";
+				roleSelect.dispatchEvent(new Event("change", { bubbles: true }));
+			}
+		});
+		await text("帮我查一下主会话上下文");
+		await click("创建会话");
+
+		const submitted = submitSpy.mock.calls.at(-1)?.[1];
+		expect(submitted?.sessionRole).toBe("by_the_way");
+		expect(submitted?.contextSource).toBe("extracted_from_main");
+		expect(submitted?.contextSourceTaskConversationSessionId).toBe(crossAgentTarget.mainSessionSummary.taskId);
+	});
 });

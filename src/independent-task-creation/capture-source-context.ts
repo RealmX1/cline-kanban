@@ -42,14 +42,25 @@ function isNodeErrnoCode(error: unknown, code: string): boolean {
 }
 
 async function copyStableTranscript(source: string, target: string) {
-	const before = await stat(source);
-	await copyFile(source, target);
-	const after = await stat(source);
+	let resolvedSource = source;
+	let before: Awaited<ReturnType<typeof stat>>;
+	try {
+		before = await stat(resolvedSource);
+	} catch (error) {
+		if (isNodeErrnoCode(error, "ENOENT") && !resolvedSource.endsWith(".zst")) {
+			resolvedSource = `${resolvedSource}.zst`;
+			before = await stat(resolvedSource);
+		} else {
+			throw error;
+		}
+	}
+	await copyFile(resolvedSource, target);
+	const after = await stat(resolvedSource);
 	if (
 		before.size !== after.size ||
 		before.mtimeMs !== after.mtimeMs ||
 		createHash("sha256")
-			.update(await readFile(source))
+			.update(await readFile(resolvedSource))
 			.digest("hex") !==
 			createHash("sha256")
 				.update(await readFile(target))
@@ -79,6 +90,20 @@ async function resolveExistingAntigravityConversationDatabasePath(
 	}
 }
 
+async function resolveExistingTranscriptFilePath(path: string): Promise<string> {
+	try {
+		await stat(path);
+		return path;
+	} catch (error) {
+		if (isNodeErrnoCode(error, "ENOENT") && !path.endsWith(".zst")) {
+			const zstPath = `${path}.zst`;
+			await stat(zstPath);
+			return zstPath;
+		}
+		throw error;
+	}
+}
+
 export async function independentTaskSourceTranscriptStillMatchesSnapshot(
 	source: RuntimeTaskSessionSummary,
 	artifactDirectory: string,
@@ -102,7 +127,7 @@ export async function independentTaskSourceTranscriptStillMatchesSnapshot(
 			return false;
 		}
 		try {
-			await stat(path);
+			await resolveExistingTranscriptFilePath(path);
 			// 原本尚未落盘的转录现在出现了，说明期间有新对话产生。
 			return false;
 		} catch (error) {
@@ -112,8 +137,9 @@ export async function independentTaskSourceTranscriptStillMatchesSnapshot(
 		if (!isNodeErrnoCode(error, "ENOENT")) return false;
 	}
 	try {
+		const resolvedLivePath = await resolveExistingTranscriptFilePath(path);
 		const [live, snapshot] = await Promise.all([
-			readFile(path),
+			readFile(resolvedLivePath),
 			readFile(join(artifactDirectory, SOURCE_TRANSCRIPT_SNAPSHOT_FILENAME)),
 		]);
 		return live.equals(snapshot);

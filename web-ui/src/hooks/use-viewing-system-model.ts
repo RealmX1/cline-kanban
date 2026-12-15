@@ -3,7 +3,10 @@ import {
 	CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherRecentTaskStageFilter,
+	isCrossProjectTaskSwitcherEntryCountedAsLiveRunning,
+	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
 	isTaskCardWithinCrossProjectTaskSwitcherActivityScope,
+	resolveRunningTaskEntryQuietState,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	groupViewingSystemEntries,
@@ -18,6 +21,7 @@ import {
 	type ViewingSystemTimeOrderedSectionOrderingMode,
 } from "@runtime-viewing-system-task-section-grouping";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { deriveLiveAgentTaskCount } from "@/components/top-bar-project-switcher/project-switcher-session-activity-counts";
 import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
 import { useRecentTaskWorktreeChangesFilter } from "@/hooks/use-recent-task-worktree-changes-filter";
 import type { SameRepositoryMemberBoardReadStatus } from "@/hooks/use-same-repository-member-boards-read-from-runtime";
@@ -79,6 +83,43 @@ export interface ViewingSystemProjectDeviceFilterOption {
 	showsOwningDevices: boolean;
 }
 
+export interface ViewingSystemLiveRunningTaskSummary {
+	totalCount: number;
+	activeCount: number;
+	quietCount: number;
+	startingCount: number;
+}
+
+export function summarizeLiveRunningTasksInViewingSystemSections(
+	sections: readonly ViewingSystemSection[],
+	nowMs: number,
+	legacyOnlyFallbackLiveCount = 0,
+): ViewingSystemLiveRunningTaskSummary {
+	let totalCount = legacyOnlyFallbackLiveCount;
+	let quietCount = 0;
+	let startingCount = 0;
+	for (const section of sections) {
+		if (section.membership !== "main_exclusive" || section.id === "peer_moved_out" || section.id === "shelved") {
+			continue;
+		}
+		for (const { workspaceId, entry } of section.entries) {
+			if (!isCrossProjectTaskSwitcherEntryCountedAsLiveRunning(entry, nowMs, workspaceId)) continue;
+			totalCount += 1;
+			if (isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry, workspaceId)) {
+				startingCount += 1;
+			} else if (resolveRunningTaskEntryQuietState(entry, nowMs).isQuiet) {
+				quietCount += 1;
+			}
+		}
+	}
+	return {
+		totalCount,
+		activeCount: totalCount - quietCount - startingCount,
+		quietCount,
+		startingCount,
+	};
+}
+
 export interface ViewingSystemModel {
 	selectedScope: SelectedBoardOrSingleProjectScope;
 	// 范围内的项目（已排除不可用的）：所有项目 = 全部已登记项目；单项目 = 当前项目所在的同源组。
@@ -105,6 +146,8 @@ export interface ViewingSystemModel {
 	memberBoardReadStatusByWorkspaceId: ReadonlyMap<string, SameRepositoryMemberBoardReadStatus>;
 	sections: readonly ViewingSystemSection[];
 	sectionsBeforeRecentWorktreeChangesFilter: readonly ViewingSystemSection[];
+	// 当前生效范围（已应用项目/设备排除与跨实例去重）内的运行中统计，与分组模式正交。
+	liveRunningTaskSummary: ViewingSystemLiveRunningTaskSummary;
 	nowMs: number;
 	unreadHandoffEntryKeys: ReadonlySet<string>;
 	isSectionExpanded: (sectionId: ViewingSystemSectionId) => boolean;
@@ -123,15 +166,23 @@ export interface ViewingSystemModel {
 	retryExtendedActivityHorizonFetch: () => void;
 }
 
-// 未读交接 = 通知中心里该 (workspaceId, taskId) 还有 visitedAt 为空的条目（与铃铛同源）。
+// 未读交接 = 本机通知中心里该 (workspaceId, taskId) 还有 visitedAt 为空的条目，或远端实例独立通道推送的未读交棒任务。
 export function collectUnreadHandoffEntryKeysFromNotificationLog(
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>,
+	peerUnreadHandoffTaskIdsByWorkspaceId?: Record<string, string[]>,
 ): Set<string> {
 	const unreadHandoffEntryKeys = new Set<string>();
 	for (const entries of Object.values(notificationLogByWorkspaceId)) {
 		for (const entry of entries) {
 			if (entry.visitedAt === null) {
 				unreadHandoffEntryKeys.add(buildCrossProjectTaskSwitcherEntryKey(entry.workspaceId, entry.taskId));
+			}
+		}
+	}
+	if (peerUnreadHandoffTaskIdsByWorkspaceId) {
+		for (const [workspaceId, taskIds] of Object.entries(peerUnreadHandoffTaskIdsByWorkspaceId)) {
+			for (const taskId of taskIds) {
+				unreadHandoffEntryKeys.add(buildCrossProjectTaskSwitcherEntryKey(workspaceId, taskId));
 			}
 		}
 	}
@@ -374,6 +425,7 @@ export function useViewingSystemModel({
 	selectedScope,
 	projects,
 	notificationLogByWorkspaceId,
+	peerUnreadHandoffTaskIdsByWorkspaceId,
 	currentProjectId,
 	localPersistentKanbanInstanceId = null,
 	entriesOverridingProjectSummaryByWorkspaceId,
@@ -384,13 +436,14 @@ export function useViewingSystemModel({
 	selectedScope: SelectedBoardOrSingleProjectScope;
 	projects: readonly RuntimeProjectSummary[];
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	peerUnreadHandoffTaskIdsByWorkspaceId?: Record<string, string[]>;
 	currentProjectId: string | null;
 	// 本机的持久实例 ID（还没读到时为 null）：认出来源就是本机项目的跨实例认领接续关系。
 	localPersistentKanbanInstanceId?: string | null;
 	entriesOverridingProjectSummaryByWorkspaceId?: ReadonlyMap<string, readonly RuntimeCrossProjectTaskSwitcherEntry[]>;
 	memberBoardReadStatusByWorkspaceId?: ReadonlyMap<string, SameRepositoryMemberBoardReadStatus>;
 }): ViewingSystemModel {
-	const { groupingMode, setGroupingMode } = useViewingSystemGroupingMode();
+	const { groupingMode, setGroupingMode } = useViewingSystemGroupingMode(selectedScope);
 	const { activityWindow, setActivityWindow } = useViewingSystemActivityWindow();
 	const { timeOrderedSectionOrderingMode, setTimeOrderedSectionOrderingMode } =
 		useViewingSystemTimeOrderedSectionOrderingMode();
@@ -533,8 +586,12 @@ export function useViewingSystemModel({
 					: "loading";
 
 	const unreadHandoffEntryKeys = useMemo(
-		() => collectUnreadHandoffEntryKeysFromNotificationLog(notificationLogByWorkspaceId),
-		[notificationLogByWorkspaceId],
+		() =>
+			collectUnreadHandoffEntryKeysFromNotificationLog(
+				notificationLogByWorkspaceId,
+				peerUnreadHandoffTaskIdsByWorkspaceId,
+			),
+		[notificationLogByWorkspaceId, peerUnreadHandoffTaskIdsByWorkspaceId],
 	);
 	// 广播取景范围按合并这一刻判（而非 tick 的 nowMs）：tick 最多落后 30 秒，比它新的广播已把刚滑出 7 天窗的
 	// 任务剔掉，按 tick 判会把它们误当「范围内失效」藏起来。广播与快照每次更新都会重算这里。
@@ -728,6 +785,36 @@ export function useViewingSystemModel({
 		}
 	}, [captureDisplayOrderLock, displayOrderLock, displayOrderConfigurationKey, sections]);
 
+	const legacyOnlyFallbackLiveCount = useMemo(() => {
+		const scopeWorkspaceIdSet = new Set(scopeWorkspaceIds);
+		let count = 0;
+		for (const project of projects) {
+			if (!scopeWorkspaceIdSet.has(project.id) || effectiveExcludedWorkspaceIds.has(project.id)) continue;
+			// 已有完整看板覆盖条目时，分区已直接使用最新条目，不再叠算可能过时的目录 inProgressTaskDetails。
+			if (entriesOverridingProjectSummaryByWorkspaceId?.has(project.id)) continue;
+			if (project.crossProjectTaskSwitcherEntries.length === 0 && project.inProgressTaskDetails.length > 0) {
+				count += deriveLiveAgentTaskCount(project, nowMs);
+			}
+		}
+		return count;
+	}, [
+		effectiveExcludedWorkspaceIds,
+		entriesOverridingProjectSummaryByWorkspaceId,
+		nowMs,
+		projects,
+		scopeWorkspaceIds,
+	]);
+
+	const liveRunningTaskSummary = useMemo(
+		() =>
+			summarizeLiveRunningTasksInViewingSystemSections(
+				sectionsBeforeRecentWorktreeChangesFilter,
+				nowMs,
+				legacyOnlyFallbackLiveCount,
+			),
+		[legacyOnlyFallbackLiveCount, sectionsBeforeRecentWorktreeChangesFilter, nowMs],
+	);
+
 	return {
 		selectedScope,
 		scopeWorkspaceIds,
@@ -747,6 +834,7 @@ export function useViewingSystemModel({
 		memberBoardReadStatusByWorkspaceId,
 		sections,
 		sectionsBeforeRecentWorktreeChangesFilter,
+		liveRunningTaskSummary,
 		nowMs,
 		unreadHandoffEntryKeys,
 		isSectionExpanded,

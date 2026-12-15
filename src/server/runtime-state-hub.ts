@@ -49,6 +49,7 @@ import type {
 	RuntimeStateStreamExploratoryFindingsUpdatedMessage,
 	RuntimeStateStreamMessage,
 	RuntimeStateStreamNotificationLogUpdatedMessage,
+	RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage,
 	RuntimeStateStreamProjectsMessage,
 	RuntimeStateStreamQueuedTaskPromptDeliveriesUpdatedMessage,
 	RuntimeStateStreamSnapshotMessage,
@@ -298,6 +299,10 @@ export interface RuntimeStateHub {
 			readOwningInstanceAdvertisedAccess: () => Promise<PeerKanbanInstanceOwningAdvertisedAccess | null>;
 		},
 	) => void;
+	// 已知处于离线 / 撤权 / 协议不兼容状态的对端实例判定（供跨实例 Git 扇出跳过无谓超时）。
+	isPeerKanbanInstanceKnownUnavailable?: (persistentKanbanInstanceId: string) => boolean;
+	// 对端实例连接代次（每次重连递增，供 Git 扇出冷却在升级重连后自动失效）。
+	getPeerKanbanInstanceConnectionGeneration?: (persistentKanbanInstanceId: string) => number;
 	// 所属实例修改 acceptsNewTasksFromPeerInstances / releasesTasksToPeerInstances 等对端能力开关后，
 	// 立即向已连接的对端状态流客户端重发 peer_projects_updated。
 	notifyPeerAccessSettingsChanged?: () => void;
@@ -523,6 +528,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					observation.runtimeSessionIncarnationId,
 					reference,
 				);
+		},
+		onAntigravityTranscriptTailStep: (observation, tailStep) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.reconcileAntigravityTranscriptTailStep?.(observation.conversationSessionId, {
+					runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+					nativeSessionId: observation.nativeSessionId,
+					tailStep,
+				});
 		},
 		onClaudeCodeUserInterruptionObserved: (observation, marker) => {
 			terminalManagersByWorkspaceId
@@ -814,6 +828,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		readOwningInstanceAdvertisedAccess: () => Promise<PeerKanbanInstanceOwningAdvertisedAccess | null>;
 		lastSentProjectsSerializedPayload: string | null;
 		lastSentProjectsBroadcastSequence: number;
+		initialUnreadHandoffSnapshotSent: boolean;
+		lastSentUnreadHandoffTaskIdsFingerprintByWorkspaceId: Map<string, string>;
 		pingTimer: NodeJS.Timeout | null;
 		missedPongCount: number;
 	}
@@ -925,6 +941,20 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				sequenceNumber,
 				workspaceState: sanitized,
 			});
+			const latestResourceUsageSnapshots = latestTaskResourceUsageSnapshotsByWorkspaceId.get(workspaceId) ?? [];
+			sendPeerStateStreamMessage(clientState, {
+				type: "peer_task_resource_usage_snapshots_updated",
+				workspaceId,
+				snapshots: sanitizeTaskCardOnlyResourceUsageSnapshotsForPeer(latestResourceUsageSnapshots),
+			});
+			const latestQueuedPromptDeliveries = latestQueuedTaskPromptDeliveriesByWorkspaceId.get(workspaceId);
+			if (latestQueuedPromptDeliveries !== undefined) {
+				sendPeerStateStreamMessage(clientState, {
+					type: "peer_queued_task_prompt_deliveries_updated",
+					workspaceId,
+					projectedEntriesByTaskId: sanitizeResponseDataForPeerKanbanInstance(latestQueuedPromptDeliveries),
+				});
+			}
 		} catch (error) {
 			if (clientState.ws.readyState !== WebSocket.OPEN || !clientState.subscribedWorkspaceIds.has(workspaceId)) {
 				return;
@@ -1082,6 +1112,52 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 
+	// 仅外发归属到具体任务卡的资源遥测，严格过滤 attributedTaskCardId === null（首页个人 shell / 侧栏 home agent）。
+	const sanitizeTaskCardOnlyResourceUsageSnapshotsForPeer = (
+		snapshots: readonly RuntimeLiveTaskResourceUsageSnapshot[],
+	): RuntimeLiveTaskResourceUsageSnapshot[] =>
+		sanitizeResponseDataForPeerKanbanInstance(snapshots.filter((snapshot) => snapshot.attributedTaskCardId !== null));
+
+	const broadcastLocalTaskResourceUsageSnapshotsToPeerStateStreamClients = (
+		workspaceId: string,
+		snapshots: readonly RuntimeLiveTaskResourceUsageSnapshot[],
+	): void => {
+		if (isPeerKanbanInstanceWorkspaceId(workspaceId)) return;
+		const subscribedClients = [...peerStateStreamClients].filter(
+			(clientState) =>
+				clientState.ws.readyState === WebSocket.OPEN && clientState.subscribedWorkspaceIds.has(workspaceId),
+		);
+		if (subscribedClients.length === 0) return;
+		const sanitizedSnapshots = sanitizeTaskCardOnlyResourceUsageSnapshotsForPeer(snapshots);
+		for (const clientState of subscribedClients) {
+			sendPeerStateStreamMessage(clientState, {
+				type: "peer_task_resource_usage_snapshots_updated",
+				workspaceId,
+				snapshots: sanitizedSnapshots,
+			});
+		}
+	};
+
+	const broadcastLocalQueuedTaskPromptDeliveriesToPeerStateStreamClients = (
+		workspaceId: string,
+		projectedEntriesByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
+	): void => {
+		if (isPeerKanbanInstanceWorkspaceId(workspaceId)) return;
+		const subscribedClients = [...peerStateStreamClients].filter(
+			(clientState) =>
+				clientState.ws.readyState === WebSocket.OPEN && clientState.subscribedWorkspaceIds.has(workspaceId),
+		);
+		if (subscribedClients.length === 0) return;
+		const sanitizedProjectedEntriesByTaskId = sanitizeResponseDataForPeerKanbanInstance(projectedEntriesByTaskId);
+		for (const clientState of subscribedClients) {
+			sendPeerStateStreamMessage(clientState, {
+				type: "peer_queued_task_prompt_deliveries_updated",
+				workspaceId,
+				projectedEntriesByTaskId: sanitizedProjectedEntriesByTaskId,
+			});
+		}
+	};
+
 	const cleanupPeerStateStreamClient = (clientState: PeerStateStreamClientState): void => {
 		if (clientState.pingTimer) {
 			clearInterval(clientState.pingTimer);
@@ -1213,6 +1289,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 								...versioned.snapshot.notificationLog.filter((entry) => entry.workspaceId !== workspaceId),
 								...message.entries,
 							],
+						};
+					}
+					if (message.type === "peer_unread_handoff_tasks_updated" && versioned.snapshot) {
+						versioned.snapshot = {
+							...versioned.snapshot,
+							peerUnreadHandoffTaskIdsByWorkspaceId: message.peerUnreadHandoffTaskIdsByWorkspaceId,
 						};
 					}
 					if (message.type === "snapshot") {
@@ -1801,28 +1883,147 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	};
 
 	const lastNotificationFingerprintByClient = new WeakMap<WebSocket, Map<string, string>>();
+	let localUnreadHandoffMutationSequence = 0;
+	const extractUnreadHandoffTaskIdsFromNotificationFeed = (feed: readonly RuntimeNotificationFeedEntry[]): string[] =>
+		[
+			...new Set(feed.filter((entry) => !entry.isDone && entry.visitedAt === null).map((entry) => entry.taskId)),
+		].sort();
+	const readAllLocalUnreadHandoffTaskIdsByWorkspaceId = async (): Promise<Record<string, string[]>> => {
+		const unreadTaskIdsByWorkspaceId: Record<string, string[]> = {};
+		const registeredWorkspaceIds = new Set<string>(
+			(await listWorkspaceIndexEntries().catch(() => []))
+				.map((entry) => entry.workspaceId)
+				.filter((workspaceId) => !isPeerKanbanInstanceWorkspaceId(workspaceId)),
+		);
+		if (registeredWorkspaceIds.size === 0) {
+			return unreadTaskIdsByWorkspaceId;
+		}
+		// 幂等触发尚未导入过的旧版 notifications.json（已导入的 workspace 在 archive 内命中缓存，近乎零开销）。
+		await Promise.all(
+			[...registeredWorkspaceIds].map((workspaceId) => readNotificationLog(workspaceId, 1).catch(() => [])),
+		);
+		try {
+			const rows = await getNotificationLifecycleArchive().unreadPanelTasks();
+			const grouped = new Map<string, Set<string>>();
+			for (const row of rows) {
+				if (!registeredWorkspaceIds.has(row.workspaceId)) continue;
+				const set = grouped.get(row.workspaceId) ?? new Set<string>();
+				set.add(row.taskId);
+				grouped.set(row.workspaceId, set);
+			}
+			// 仅对存在未读项的项目核对一次最新看板完成态，过滤 0 客户端期间后台移入 Done 的任务并同步 archive。
+			await Promise.all(
+				[...grouped.entries()].map(async ([workspaceId, taskIds]) => {
+					const doneTaskIds = new Set<string>();
+					const panelStateSyncEntries: Array<{ taskId: string; isDone: boolean }> = [];
+					try {
+						const persisted = await loadPersistedWorkspaceStateById(workspaceId);
+						for (const column of persisted.board.columns) {
+							const isDone = column.id === "trash";
+							for (const card of column.cards) {
+								if (isDone) doneTaskIds.add(card.id);
+								if (taskIds.has(card.id)) panelStateSyncEntries.push({ taskId: card.id, isDone });
+							}
+						}
+						if (panelStateSyncEntries.length > 0) {
+							await getNotificationLifecycleArchive()
+								.syncTaskPanelStates(workspaceId, panelStateSyncEntries)
+								.catch(() => undefined);
+						}
+					} catch {
+						// 读盘失败时保留原未读集合，不中断首帧同步。
+					}
+					const activeUnread = [...taskIds].filter((taskId) => !doneTaskIds.has(taskId)).sort();
+					if (activeUnread.length > 0) {
+						unreadTaskIdsByWorkspaceId[workspaceId] = activeUnread;
+					}
+				}),
+			);
+			return unreadTaskIdsByWorkspaceId;
+		} catch {
+			// 归档不可用时回退到聚合通知 feed。
+			const aggregatedFeed = await buildAggregatedNotificationFeed();
+			const feedEntriesByWorkspaceId = new Map<string, RuntimeNotificationFeedEntry[]>();
+			for (const entry of aggregatedFeed) {
+				if (!registeredWorkspaceIds.has(entry.workspaceId)) continue;
+				const list = feedEntriesByWorkspaceId.get(entry.workspaceId) ?? [];
+				list.push(entry);
+				feedEntriesByWorkspaceId.set(entry.workspaceId, list);
+			}
+			for (const [workspaceId, workspaceFeed] of feedEntriesByWorkspaceId) {
+				const unreadTaskIds = extractUnreadHandoffTaskIdsFromNotificationFeed(workspaceFeed);
+				if (unreadTaskIds.length > 0) {
+					unreadTaskIdsByWorkspaceId[workspaceId] = unreadTaskIds;
+				}
+			}
+			return unreadTaskIdsByWorkspaceId;
+		}
+	};
+	const readLocalUnreadHandoffTaskIdsForWorkspace = async (
+		workspaceId: string,
+		fallbackFeed: readonly RuntimeNotificationFeedEntry[],
+	): Promise<string[]> => {
+		try {
+			const rows = await getNotificationLifecycleArchive().unreadPanelTasks(workspaceId);
+			return [...new Set(rows.map((row) => row.taskId))].sort();
+		} catch {
+			return extractUnreadHandoffTaskIdsFromNotificationFeed(fallbackFeed);
+		}
+	};
+	const broadcastLocalUnreadHandoffTasksToPeerStateStreamClients = (
+		workspaceId: string,
+		unreadTaskIds: string[],
+	): void => {
+		if (isPeerKanbanInstanceWorkspaceId(workspaceId) || peerStateStreamClients.size === 0) return;
+		const fingerprint = JSON.stringify(unreadTaskIds);
+		for (const clientState of [...peerStateStreamClients]) {
+			if (clientState.ws.readyState !== WebSocket.OPEN || !clientState.initialUnreadHandoffSnapshotSent) {
+				continue;
+			}
+			if (clientState.lastSentUnreadHandoffTaskIdsFingerprintByWorkspaceId.get(workspaceId) === fingerprint) {
+				continue;
+			}
+			if (
+				sendPeerStateStreamMessage(clientState, {
+					type: "peer_unread_handoff_tasks_updated",
+					workspaceId,
+					unreadTaskIds,
+				})
+			) {
+				clientState.lastSentUnreadHandoffTaskIdsFingerprintByWorkspaceId.set(workspaceId, fingerprint);
+			}
+		}
+	};
 	// 重建某 workspace 的派生通知 feed 并全局广播（铃铛跨 repo 聚合，故发给所有连接客户端而非仅本 workspace）。
-	// 0 客户端时直接跳过广播——但注意持久化早已在 appendNotificationLogEntry 完成，这里只管在场客户端的推送。
+	// 0 客户端且无来访对端状态流时跳过广播——持久化早已在 appendNotificationLogEntry 完成；
+	// 有来访对端状态流时即便本机无浏览器打开，也必须推送未读交棒任务 ID 给对端。
 	const broadcastNotificationLogUpdated = async (workspaceId: string): Promise<void> => {
-		if (runtimeStateClients.size === 0) {
+		if (runtimeStateClients.size === 0 && peerStateStreamClients.size === 0) {
 			return;
 		}
 		try {
 			const entries = await readNotificationLog(workspaceId, 50);
 			const feed = await buildNotificationFeedEntries(workspaceId, entries);
-			const payload: RuntimeStateStreamNotificationLogUpdatedMessage = {
-				type: "notification_log_updated",
-				workspaceId,
-				entries: feed,
-			};
-			const serializedPayload = JSON.stringify(payload);
-			for (const client of runtimeStateClients) {
-				const fingerprints = lastNotificationFingerprintByClient.get(client) ?? new Map<string, string>();
-				if (fingerprints.get(workspaceId) === serializedPayload) continue;
-				if (sendSerializedRuntimeStateMessage(client, serializedPayload).outcome === "accepted") {
-					fingerprints.set(workspaceId, serializedPayload);
-					lastNotificationFingerprintByClient.set(client, fingerprints);
+			if (runtimeStateClients.size > 0) {
+				const payload: RuntimeStateStreamNotificationLogUpdatedMessage = {
+					type: "notification_log_updated",
+					workspaceId,
+					entries: feed,
+				};
+				const serializedPayload = JSON.stringify(payload);
+				for (const client of runtimeStateClients) {
+					const fingerprints = lastNotificationFingerprintByClient.get(client) ?? new Map<string, string>();
+					if (fingerprints.get(workspaceId) === serializedPayload) continue;
+					if (sendSerializedRuntimeStateMessage(client, serializedPayload).outcome === "accepted") {
+						fingerprints.set(workspaceId, serializedPayload);
+						lastNotificationFingerprintByClient.set(client, fingerprints);
+					}
 				}
+			}
+			if (!isPeerKanbanInstanceWorkspaceId(workspaceId) && peerStateStreamClients.size > 0) {
+				localUnreadHandoffMutationSequence += 1;
+				const unreadTaskIds = await readLocalUnreadHandoffTaskIdsForWorkspace(workspaceId, feed);
+				broadcastLocalUnreadHandoffTasksToPeerStateStreamClients(workspaceId, unreadTaskIds);
 			}
 		} catch {
 			// 通知 feed 重建失败不影响主流程；下次变更会重发。
@@ -1874,22 +2075,32 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 
+	// 每个 workspace 最近一次排队投影与资源快照缓存：新浏览器或新订阅的对端状态流连上时补发。
+	const latestQueuedTaskPromptDeliveriesByWorkspaceId = new Map<
+		string,
+		RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId
+	>();
+	const latestSerializedQueuedTaskPromptDeliveriesMessageByWorkspaceId = new Map<string, string>();
 	const broadcastQueuedTaskPromptDeliveriesUpdated = (
 		workspaceId: string,
 		projectedEntriesByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
 	): void => {
-		const clients = runtimeStateClientsByWorkspaceId.get(workspaceId);
-		if (!clients || clients.size === 0) {
-			return;
-		}
+		latestQueuedTaskPromptDeliveriesByWorkspaceId.set(workspaceId, projectedEntriesByTaskId);
 		const payload: RuntimeStateStreamQueuedTaskPromptDeliveriesUpdatedMessage = {
 			type: "queued_task_prompt_deliveries_updated",
 			workspaceId,
 			projectedEntriesByTaskId,
 		};
 		const serializedPayload = JSON.stringify(payload);
-		for (const client of clients) {
-			sendSerializedRuntimeStateMessage(client, serializedPayload);
+		latestSerializedQueuedTaskPromptDeliveriesMessageByWorkspaceId.set(workspaceId, serializedPayload);
+		const clients = runtimeStateClientsByWorkspaceId.get(workspaceId);
+		if (clients && clients.size > 0) {
+			for (const client of clients) {
+				sendSerializedRuntimeStateMessage(client, serializedPayload);
+			}
+		}
+		if (!isPeerKanbanInstanceWorkspaceId(workspaceId) && peerStateStreamClients.size > 0) {
+			broadcastLocalQueuedTaskPromptDeliveriesToPeerStateStreamClients(workspaceId, projectedEntriesByTaskId);
 		}
 	};
 
@@ -1903,7 +2114,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		};
 	};
 
-	// 每个 workspace 最近一次资源快照消息（已序列化）：新客户端连上时补发。
+	const latestTaskResourceUsageSnapshotsByWorkspaceId = new Map<string, RuntimeLiveTaskResourceUsageSnapshot[]>();
 	const latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId = new Map<string, string>();
 	let latestSerializedSystemLoadAndRuntimeStatusMessage: string | null = null;
 	let latestSerializedSubscriptionQuotaForecastMessage: string | null = null;
@@ -1936,6 +2147,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		workspaceId: string,
 		snapshots: RuntimeLiveTaskResourceUsageSnapshot[],
 	): void => {
+		latestTaskResourceUsageSnapshotsByWorkspaceId.set(workspaceId, snapshots);
 		const serializedPayload = JSON.stringify({
 			type: "task_resource_usage_snapshots_updated",
 			workspaceId,
@@ -1944,6 +2156,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId.set(workspaceId, serializedPayload);
 		for (const client of runtimeStateClientsByWorkspaceId.get(workspaceId) ?? []) {
 			sendSerializedRuntimeStateMessage(client, serializedPayload);
+		}
+		if (!isPeerKanbanInstanceWorkspaceId(workspaceId) && peerStateStreamClients.size > 0) {
+			broadcastLocalTaskResourceUsageSnapshotsToPeerStateStreamClients(workspaceId, snapshots);
 		}
 	};
 
@@ -2100,6 +2315,35 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 	peerKanbanInstanceRuntimeStateSource?.setProjectCatalogsChangedListener(() => {
+		const reachablePeerWorkspaceIds = new Set(
+			(peerKanbanInstanceRuntimeStateSource.listPeerProjectSummaries() ?? [])
+				.filter((project) => project.owningPeerKanbanInstance?.reachabilityStatus === "reachable")
+				.map((project) => project.id),
+		);
+		for (const cachedWorkspaceId of [...latestTaskResourceUsageSnapshotsByWorkspaceId.keys()]) {
+			if (isPeerKanbanInstanceWorkspaceId(cachedWorkspaceId) && !reachablePeerWorkspaceIds.has(cachedWorkspaceId)) {
+				latestTaskResourceUsageSnapshotsByWorkspaceId.delete(cachedWorkspaceId);
+				latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId.delete(cachedWorkspaceId);
+				// 对端离线或重启清缓存时同步向正在观看该项目的本机浏览器下发空资源快照，避免残留重启前的过期 CPU/内存数字。
+				const watchingClients = runtimeStateClientsByWorkspaceId.get(cachedWorkspaceId);
+				if (watchingClients && watchingClients.size > 0) {
+					const clearedPayload = JSON.stringify({
+						type: "task_resource_usage_snapshots_updated",
+						workspaceId: cachedWorkspaceId,
+						snapshots: [],
+					} satisfies RuntimeStateStreamTaskResourceUsageSnapshotsUpdatedMessage);
+					for (const client of watchingClients) {
+						sendSerializedRuntimeStateMessage(client, clearedPayload);
+					}
+				}
+			}
+		}
+		for (const cachedWorkspaceId of [...latestQueuedTaskPromptDeliveriesByWorkspaceId.keys()]) {
+			if (isPeerKanbanInstanceWorkspaceId(cachedWorkspaceId) && !reachablePeerWorkspaceIds.has(cachedWorkspaceId)) {
+				latestQueuedTaskPromptDeliveriesByWorkspaceId.delete(cachedWorkspaceId);
+				latestSerializedQueuedTaskPromptDeliveriesMessageByWorkspaceId.delete(cachedWorkspaceId);
+			}
+		}
 		void broadcastRuntimeProjectsUpdated(null).catch(() => undefined);
 	});
 	const isPeerWorkspaceCurrentlyAccessDenied = (
@@ -2209,6 +2453,28 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		} satisfies RuntimeStateStreamTaskSessionsMessage);
 		for (const client of clients) sendSerializedRuntimeStateMessage(client, serializedPayload);
 	});
+	peerKanbanInstanceRuntimeStateSource?.setTaskResourceUsageSnapshotsUpdatedListener?.((workspaceId, snapshots) => {
+		broadcastTaskResourceUsageSnapshotsUpdated(workspaceId, snapshots);
+	});
+	peerKanbanInstanceRuntimeStateSource?.setQueuedTaskPromptDeliveriesUpdatedListener?.(
+		(workspaceId, projectedEntriesByTaskId) => {
+			broadcastQueuedTaskPromptDeliveriesUpdated(workspaceId, projectedEntriesByTaskId);
+		},
+	);
+	peerKanbanInstanceRuntimeStateSource?.setPeerUnreadHandoffTasksUpdatedListener?.(
+		(peerUnreadHandoffTaskIdsByWorkspaceId) => {
+			if (runtimeStateClients.size === 0) return;
+			const serializedPayload = JSON.stringify({
+				type: "peer_unread_handoff_tasks_updated",
+				peerUnreadHandoffTaskIdsByWorkspaceId,
+			} satisfies RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage);
+			for (const client of runtimeStateClients) {
+				if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client)) {
+					sendSerializedRuntimeStateMessage(client, serializedPayload);
+				}
+			}
+		},
+	);
 	const collectWatchedPeerWorkspaceIds = (): Set<string> => {
 		const watched = new Set<string>();
 		for (const workspaceId of runtimeStateClientsByWorkspaceId.keys()) {
@@ -2276,7 +2542,19 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				workspaceState: effectiveWorkspaceState,
 				workspaceMetadata: null,
 				notificationLog,
+				peerUnreadHandoffTaskIdsByWorkspaceId:
+					peerKanbanInstanceRuntimeStateSource?.getPeerUnreadHandoffTaskIdsByWorkspaceId?.() ?? {},
 			} satisfies RuntimeStateStreamSnapshotMessage);
+			const latestSerializedResourceUsageMessage =
+				latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId.get(workspaceId);
+			if (latestSerializedResourceUsageMessage !== undefined) {
+				sendSerializedRuntimeStateMessage(client, latestSerializedResourceUsageMessage);
+			}
+			const latestSerializedQueuedPromptMessage =
+				latestSerializedQueuedTaskPromptDeliveriesMessageByWorkspaceId.get(workspaceId);
+			if (latestSerializedQueuedPromptMessage !== undefined) {
+				sendSerializedRuntimeStateMessage(client, latestSerializedQueuedPromptMessage);
+			}
 			reconcileRuntimeStateClientWorkspaceBroadcastSubscription(client, workspaceId);
 		}
 		syncWatchedPeerWorkspaceIdsToSource();
@@ -2511,6 +2789,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 							workspaceState: fallbackWorkspaceState,
 							workspaceMetadata: null,
 							notificationLog: fallbackNotificationLog,
+							peerUnreadHandoffTaskIdsByWorkspaceId:
+								peerKanbanInstanceRuntimeStateSource?.getPeerUnreadHandoffTaskIdsByWorkspaceId?.() ?? {},
 						} satisfies RuntimeStateStreamSnapshotMessage);
 						reconcileRuntimeStateClientWorkspaceBroadcastSubscription(
 							client,
@@ -2928,6 +3208,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						workspaceState,
 						workspaceMetadata,
 						notificationLog,
+						peerUnreadHandoffTaskIdsByWorkspaceId:
+							peerKanbanInstanceRuntimeStateSource?.getPeerUnreadHandoffTaskIdsByWorkspaceId?.() ?? {},
 					} satisfies RuntimeStateStreamSnapshotMessage;
 					const serializedSnapshot = operation
 						? operation.serializePayload(snapshotMessage)
@@ -3064,6 +3346,11 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 							latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId.get(monitorWorkspaceId);
 						if (latestSerializedTaskResourceUsageSnapshotsMessage !== undefined) {
 							sendSerializedRuntimeStateMessage(client, latestSerializedTaskResourceUsageSnapshotsMessage);
+						}
+						const latestSerializedQueuedTaskPromptDeliveriesMessage =
+							latestSerializedQueuedTaskPromptDeliveriesMessageByWorkspaceId.get(monitorWorkspaceId);
+						if (latestSerializedQueuedTaskPromptDeliveriesMessage !== undefined) {
+							sendSerializedRuntimeStateMessage(client, latestSerializedQueuedTaskPromptDeliveriesMessage);
 						}
 					}
 					// 通知重放是 best-effort：先完成订阅登记，档案慢或故障均不阻塞核心推流。
@@ -3324,6 +3611,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					readOwningInstanceAdvertisedAccess: context.readOwningInstanceAdvertisedAccess,
 					lastSentProjectsSerializedPayload: null,
 					lastSentProjectsBroadcastSequence: 0,
+					initialUnreadHandoffSnapshotSent: false,
+					lastSentUnreadHandoffTaskIdsFingerprintByWorkspaceId: new Map<string, string>(),
 					pingTimer: null,
 					missedPongCount: 0,
 				};
@@ -3409,6 +3698,53 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					if (sendPeerStateStreamMessage(clientState, projectsMessage)) {
 						clientState.lastSentProjectsSerializedPayload = JSON.stringify(projectsMessage);
 					}
+					const mutationSeqBeforeInitialUnreadRead = localUnreadHandoffMutationSequence;
+					const unreadTaskIdsByWorkspaceId = await readAllLocalUnreadHandoffTaskIdsByWorkspaceId();
+					if (ws.readyState !== WebSocket.OPEN) return;
+					if (
+						sendPeerStateStreamMessage(clientState, {
+							type: "peer_unread_handoff_tasks_snapshot",
+							unreadTaskIdsByWorkspaceId,
+						})
+					) {
+						for (const [workspaceId, unreadTaskIds] of Object.entries(unreadTaskIdsByWorkspaceId)) {
+							clientState.lastSentUnreadHandoffTaskIdsFingerprintByWorkspaceId.set(
+								workspaceId,
+								JSON.stringify(unreadTaskIds),
+							);
+						}
+						clientState.initialUnreadHandoffSnapshotSent = true;
+						// 若异步读取首帧期间本机通知发生变更，立即补读一次并将发生差异的项目增量补发给该连接。
+						if (localUnreadHandoffMutationSequence !== mutationSeqBeforeInitialUnreadRead) {
+							const fresherUnreadByWorkspaceId = await readAllLocalUnreadHandoffTaskIdsByWorkspaceId();
+							if (ws.readyState !== WebSocket.OPEN) return;
+							const allWorkspaceIds = new Set([
+								...Object.keys(unreadTaskIdsByWorkspaceId),
+								...Object.keys(fresherUnreadByWorkspaceId),
+							]);
+							for (const workspaceId of allWorkspaceIds) {
+								const nextTaskIds = fresherUnreadByWorkspaceId[workspaceId] ?? [];
+								const nextFingerprint = JSON.stringify(nextTaskIds);
+								if (
+									clientState.lastSentUnreadHandoffTaskIdsFingerprintByWorkspaceId.get(workspaceId) !==
+									nextFingerprint
+								) {
+									if (
+										sendPeerStateStreamMessage(clientState, {
+											type: "peer_unread_handoff_tasks_updated",
+											workspaceId,
+											unreadTaskIds: nextTaskIds,
+										})
+									) {
+										clientState.lastSentUnreadHandoffTaskIdsFingerprintByWorkspaceId.set(
+											workspaceId,
+											nextFingerprint,
+										);
+									}
+								}
+							}
+						}
+					}
 				})().catch(() => {
 					if (ws.readyState === WebSocket.OPEN) ws.close(1011, "peer_stream_init_failed");
 				});
@@ -3434,6 +3770,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		},
 		broadcastQueuedTaskPromptDeliveriesUpdated,
 		broadcastTaskResourceUsageSnapshotsUpdated,
+		isPeerKanbanInstanceKnownUnavailable: (persistentKanbanInstanceId) =>
+			peerKanbanInstanceRuntimeStateSource?.isPeerKnownUnavailable?.(persistentKanbanInstanceId) ?? false,
+		getPeerKanbanInstanceConnectionGeneration: (persistentKanbanInstanceId) =>
+			peerKanbanInstanceRuntimeStateSource?.getPeerConnectionGeneration?.(persistentKanbanInstanceId) ?? 0,
 		broadcastSystemLoadAndRuntimeStatusUpdated,
 		broadcastSubscriptionQuotaForecastUpdated,
 		broadcastClaudeAccountUsageMonitorUpdated,

@@ -9,6 +9,15 @@ export function isForkedTaskConversationSessionContext(
 	);
 }
 
+export function isExtractedTaskConversationSessionContext(
+	metadata: RuntimeTaskConversationSessionMetadata | undefined,
+): boolean {
+	return (
+		metadata?.taskConversationSessionContextSource === "extracted_from_main_session" ||
+		metadata?.taskConversationSessionContextSource === "extracted_from_creator_session"
+	);
+}
+
 export function isExplicitFreshTaskConversationSessionContext(
 	metadata: RuntimeTaskConversationSessionMetadata | undefined,
 ): boolean {

@@ -21,6 +21,7 @@ import {
 	combineAppendSystemPrompts,
 	renderAppendSystemPrompt,
 	renderByTheWaySessionOptionalReportGuidance,
+	renderExtractedContextBundleGuidance,
 	renderTaskCollaborationSessionResponsibilityGuidance,
 	renderTaskSessionWorktreeGuardPrompt,
 	resolveAppendSystemPromptCommandPrefix,
@@ -76,6 +77,8 @@ export function renderSystemPromptTemplate(template: string, context: SystemProm
 export function renderSessionGeneratedSystemPromptGuidance(context: SystemPromptContext): GeneratedGuidance {
 	const taskId = context.taskConversationSessionMetadata?.workspaceTaskId ?? context.taskId;
 	const role = context.taskConversationSessionMetadata?.taskConversationSessionRole;
+	const metadata = context.taskConversationSessionMetadata;
+	const extractedBundleDir = metadata?.extractedContextBundleDirectoryPath?.trim();
 	const sections: [string, string | null | undefined][] = [
 		[
 			"协作会话",
@@ -86,6 +89,19 @@ export function renderSessionGeneratedSystemPromptGuidance(context: SystemPrompt
 		[
 			"By the way",
 			role === "by_the_way" ? renderByTheWaySessionOptionalReportGuidance(taskId, context.taskId) : null,
+		],
+		[
+			"提取上下文",
+			extractedBundleDir
+				? renderExtractedContextBundleGuidance({
+						bundleDirectoryPath: extractedBundleDir,
+						asOfEpochMs: metadata?.extractedContextAsOf ?? null,
+						sourceSessionId: metadata?.contextSourceTaskConversationSessionId ?? null,
+						sourceAgentId: metadata?.contextSourceNativeSessionIdentity?.sourceAgentId ?? null,
+						profile: metadata?.extractedContextProfile ?? null,
+						isReadOnlySession: role === "by_the_way",
+					})
+				: null,
 		],
 		["探索模式", context.exploratoryModeAppendSystemPrompt],
 		["关系邻域", context.interWorkUnitRelationNeighborhoodAppendSystemPrompt],

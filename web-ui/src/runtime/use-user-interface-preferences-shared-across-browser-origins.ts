@@ -69,6 +69,14 @@ export function useTaskConversationTranscriptDocumentVisibilityPreference() {
 	return useUserInterfacePreference("taskConversationTranscriptDocumentVisibility", "all_records");
 }
 
+/** 实质性分析段落默认留 Level 0（顶层），支持一键切至过程组 Level 1。 */
+export function useTaskConversationTranscriptKeepSubstantiveAnalysisInLevel0Preference(): [
+	boolean,
+	Dispatch<SetStateAction<boolean>>,
+] {
+	return useUserInterfacePreference("taskConversationTranscriptKeepSubstantiveAnalysisInLevel0", true);
+}
+
 /** 创建、Backlog 编辑与直接启动共用，未设置时默认关闭。 */
 export function useTaskProjectAssignmentAutomaticAnalysisEnabledPreference(): [
 	boolean,

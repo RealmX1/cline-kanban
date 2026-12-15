@@ -9,7 +9,10 @@ import {
 	type ViewingSystemTimeOrderedSectionOrderingMode,
 } from "@runtime-viewing-system-task-section-grouping";
 import { useCallback, useMemo } from "react";
-import { usePerBrowserTabPersistedPreference } from "@/hooks/use-per-browser-tab-persisted-preference";
+import {
+	readPerBrowserTabPersistedPreferenceOfThisBrowserTab,
+	usePerBrowserTabPersistedPreference,
+} from "@/hooks/use-per-browser-tab-persisted-preference";
 import {
 	readSelectedBoardOrSingleProjectScopeStoredForThisBrowserTab,
 	type SelectedBoardOrSingleProjectScope,
@@ -17,8 +20,9 @@ import {
 import { LocalStorageKey, readLocalStorageItem } from "@/storage/local-storage-store";
 
 /**
- * 统一任务视图的视图维度（docs/viewing-system-scope-grouping-and-activity-window.md），与项目范围平行、互不影响：
- * 切换范围不改分组、时间窗、排序或筛选，也不按范围分别记忆。持久化与范围同一方式（每个标签页一份）。
+ * 统一任务视图的视图维度（docs/viewing-system-scope-grouping-and-activity-window.md）：
+ * 核心分组纯函数与渲染器保持完全正交（不含范围×分组分支）；仅分组偏好按项目范围分别记忆
+ * （所有项目默认 Action、单项目默认 Stage，各自独立持久化），其余时间窗/排序/排除集保持全局平行。
  */
 
 function normalizeFromList<TValue extends string>(list: readonly TValue[]) {
@@ -30,12 +34,10 @@ const normalizeViewingSystemGroupingMode = normalizeFromList(VIEWING_SYSTEM_GROU
 export function deriveViewingSystemGroupingModeFromSelectedScope(
 	scope: SelectedBoardOrSingleProjectScope,
 ): ViewingSystemGroupingMode {
-	// 部署前两种范围各自绑定一种分组：所有项目 = Action，单项目 = Stage。只用于一次性推出初值，之后完全独立。
 	return scope === "board_scope_all_projects" ? "action_grouping" : "task_stage_grouping";
 }
 
-// 页面加载那一刻本标签页存着的范围（范围 hook 初始化前读）：有值说明这个标签页在新版本之前就开着，
-// 它的分组初值按它自己的范围推出，保证上线那一刻画面不跳；新开的标签页才用 localStorage 里的默认分组。
+// 页面加载那一刻本标签页存着的范围（范围 hook 初始化前读）：仅用于无按范围键时的一次性旧键迁移推导。
 const SELECTED_SCOPE_STORED_FOR_THIS_BROWSER_TAB_BEFORE_PAGE_LOAD =
 	typeof window === "undefined" ? null : readSelectedBoardOrSingleProjectScopeStoredForThisBrowserTab();
 
@@ -53,28 +55,50 @@ export function resolveInitialViewingSystemGroupingModeWhenThisBrowserTabHasNone
 	);
 }
 
-export function useViewingSystemGroupingMode(): {
+function readLegacyViewingSystemGroupingModeStoredForThisBrowserTab(): ViewingSystemGroupingMode | null {
+	return normalizeViewingSystemGroupingMode(
+		readPerBrowserTabPersistedPreferenceOfThisBrowserTab(LocalStorageKey.ViewingSystemGroupingMode) ?? "",
+	);
+}
+
+export function useViewingSystemGroupingMode(selectedScope?: SelectedBoardOrSingleProjectScope): {
 	groupingMode: ViewingSystemGroupingMode;
 	setGroupingMode: (groupingMode: ViewingSystemGroupingMode) => void;
 } {
-	const [groupingMode, setGroupingMode] = usePerBrowserTabPersistedPreference({
-		key: LocalStorageKey.ViewingSystemGroupingMode,
+	const effectiveScope: SelectedBoardOrSingleProjectScope =
+		selectedScope ??
+		SELECTED_SCOPE_STORED_FOR_THIS_BROWSER_TAB_BEFORE_PAGE_LOAD ??
+		(readLocalStorageItem(LocalStorageKey.SelectedBoardOrSingleProjectScope) === "board_scope_all_projects"
+			? "board_scope_all_projects"
+			: "single_project_scope");
+	const [allProjectsGroupingMode, setAllProjectsGroupingMode] = usePerBrowserTabPersistedPreference({
+		key: LocalStorageKey.ViewingSystemGroupingModeAllProjects,
+		normalize: normalizeViewingSystemGroupingMode,
+		defaultValue: "action_grouping",
+		resolveFallbackWhenThisBrowserTabHasNoValue: () =>
+			(effectiveScope === "board_scope_all_projects"
+				? readLegacyViewingSystemGroupingModeStoredForThisBrowserTab()
+				: null) ??
+			normalizeViewingSystemGroupingMode(
+				readLocalStorageItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects) ?? "",
+			),
+	});
+	const [singleProjectGroupingMode, setSingleProjectGroupingMode] = usePerBrowserTabPersistedPreference({
+		key: LocalStorageKey.ViewingSystemGroupingModeSingleProject,
 		normalize: normalizeViewingSystemGroupingMode,
 		defaultValue: "task_stage_grouping",
 		resolveFallbackWhenThisBrowserTabHasNoValue: () =>
-			resolveInitialViewingSystemGroupingModeWhenThisBrowserTabHasNone({
-				selectedScopeStoredForThisBrowserTabBeforePageLoad:
-					SELECTED_SCOPE_STORED_FOR_THIS_BROWSER_TAB_BEFORE_PAGE_LOAD,
-				groupingModeDefaultForNewlyOpenedBrowserTabs: normalizeViewingSystemGroupingMode(
-					readLocalStorageItem(LocalStorageKey.ViewingSystemGroupingMode) ?? "",
-				),
-				selectedScopeDefaultForNewlyOpenedBrowserTabs:
-					readLocalStorageItem(LocalStorageKey.SelectedBoardOrSingleProjectScope) === "board_scope_all_projects"
-						? "board_scope_all_projects"
-						: "single_project_scope",
-			}),
+			(effectiveScope === "single_project_scope"
+				? readLegacyViewingSystemGroupingModeStoredForThisBrowserTab()
+				: null) ??
+			normalizeViewingSystemGroupingMode(
+				readLocalStorageItem(LocalStorageKey.ViewingSystemGroupingModeSingleProject) ?? "",
+			),
 	});
-	return { groupingMode, setGroupingMode };
+	if (effectiveScope === "board_scope_all_projects") {
+		return { groupingMode: allProjectsGroupingMode, setGroupingMode: setAllProjectsGroupingMode };
+	}
+	return { groupingMode: singleProjectGroupingMode, setGroupingMode: setSingleProjectGroupingMode };
 }
 
 export function useViewingSystemActivityWindow(): {
