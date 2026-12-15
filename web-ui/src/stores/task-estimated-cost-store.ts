@@ -33,6 +33,7 @@ const listenersByCompositeKey = new Map<string, Set<StoreListener>>();
 const preferenceListeners = new Set<StoreListener>();
 const syncedWorkspaceIds = new Set<string>();
 const requestedExtraWorkspaceIds = new Set<string>();
+let extraWorkspaceSnapshot: readonly string[] = [];
 const extraWorkspaceListeners = new Set<StoreListener>();
 
 function isValidWindowPreference(value: unknown): value is TaskEstimatedCostWindowPreference {
@@ -172,16 +173,22 @@ export function replaceTaskEstimatedCostSummariesForScope(
 	}
 }
 
+function publishExtraWorkspaces(): void {
+	// useSyncExternalStore 按引用比较快照，仅在集合变化时生成新数组。
+	extraWorkspaceSnapshot = [...requestedExtraWorkspaceIds].sort();
+	for (const listener of extraWorkspaceListeners) listener();
+}
+
 /** 供单项目视图中的跨项目关联卡预览按需登记所依赖的本机项目 ID，由根同步 hook 合并拉取。 */
 export function requestExtraTaskEstimatedCostWorkspace(workspaceId: string | null | undefined): void {
 	if (!workspaceId || workspaceId.includes("~")) return;
 	if (syncedWorkspaceIds.has(workspaceId) || requestedExtraWorkspaceIds.has(workspaceId)) return;
 	requestedExtraWorkspaceIds.add(workspaceId);
-	for (const listener of extraWorkspaceListeners) listener();
+	publishExtraWorkspaces();
 }
 
 export function getRequestedExtraTaskEstimatedCostWorkspaceIds(): readonly string[] {
-	return [...requestedExtraWorkspaceIds].sort();
+	return extraWorkspaceSnapshot;
 }
 
 export function subscribeToRequestedExtraTaskEstimatedCostWorkspaces(listener: StoreListener): () => void {
@@ -193,9 +200,15 @@ export function subscribeToRequestedExtraTaskEstimatedCostWorkspaces(listener: S
 
 export function resetTaskEstimatedCostStore(): void {
 	replaceTaskEstimatedCostSummaries([]);
-	syncedWorkspaceIds.clear();
-	requestedExtraWorkspaceIds.clear();
+	const preferenceChanged = currentWindowPreference !== DEFAULT_TASK_ESTIMATED_COST_WINDOW_PREFERENCE;
 	currentWindowPreference = DEFAULT_TASK_ESTIMATED_COST_WINDOW_PREFERENCE;
+	if (requestedExtraWorkspaceIds.size > 0) {
+		requestedExtraWorkspaceIds.clear();
+		publishExtraWorkspaces();
+	}
+	if (preferenceChanged) {
+		for (const listener of preferenceListeners) listener();
+	}
 }
 
 export function useTaskEstimatedCostSummaryValue(
