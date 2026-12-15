@@ -175,6 +175,16 @@ function NotificationProviderCredentialsEditor({
 			)}
 		</>
 	) : null;
+	// 「测试连接」将用的模型与后端同一优先级（用途路由 > 默认模型），只用于展示；后端仍以自己的解析为准。
+	const connectionTestModel = editor?.connectionTestModel ?? null;
+	const connectionTestBlocker =
+		category !== "language_model" || !savedProfile
+			? null
+			: !savedProfile.baseUrl
+				? "缺少 Base URL：请在高级连接设置中填写并保存"
+				: !connectionTestModel
+					? "没有可测试的模型：请填写「默认文本模型」，或在「语言模型用途」里为该 Provider 选择模型"
+					: null;
 	// 保存进行中或等待覆写确认时锁定整个档案编辑区，避免迟到回包与新编辑交错。
 	const editorLocked = editor?.runState.status === "saving" || editor?.runState.status === "confirming_overwrite";
 	const runBusy = editorLocked || editor?.runState.status === "testing";
@@ -454,13 +464,25 @@ function NotificationProviderCredentialsEditor({
 							保存此 Provider
 						</Button>
 						{category === "language_model" ? (
-							<Button
-								disabled={runBusy || editor.changed || !savedProfile}
-								title={editor.changed ? "当前档案有未保存改动，请先保存" : undefined}
-								onClick={() => void editor.testSingle()}
-							>
-								测试连接
-							</Button>
+							<>
+								<Button
+									disabled={runBusy || editor.changed || !savedProfile || Boolean(connectionTestBlocker)}
+									title={editor.changed ? "当前档案有未保存改动，请先保存" : undefined}
+									onClick={() => void editor.testSingle()}
+								>
+									测试连接
+								</Button>
+								{connectionTestBlocker ? (
+									<span className="text-status-gold" data-provider-test-model="">
+										{connectionTestBlocker}
+									</span>
+								) : connectionTestModel ? (
+									<span className="break-all text-text-secondary" data-provider-test-model="">
+										将测试：{connectionTestModel.modelId}（来源：
+										{connectionTestModel.source === "purpose_route" ? "用途路由" : "默认模型"}）
+									</span>
+								) : null}
+							</>
 						) : (
 							<span className="text-text-secondary">语音档案请用下方「试听」验证</span>
 						)}

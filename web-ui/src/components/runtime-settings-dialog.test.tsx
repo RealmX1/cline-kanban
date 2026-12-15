@@ -1632,6 +1632,50 @@ describe("RuntimeSettingsDialog", () => {
 			expect(advancedProviderIdInput()?.disabled).toBe(true);
 		});
 
+		const testModelHint = () => languageEditor()?.querySelector("[data-provider-test-model]")?.textContent ?? null;
+		function mockProviderWithRoute(defaultModelId: string | undefined, routedModelId: string | null) {
+			notificationSettingsMocks.getSettings.mockResolvedValue({
+				settings: savedNotificationSettings,
+				providers: [{ ...keychainTextProvider, defaultModelId }],
+				auxiliaryAi: {
+					...sharedRoutePreferringKeychainText,
+					sharedRoute: {
+						preferred: { modelProviderId: "keychain-text", modelId: routedModelId, reasoning: "kanban_default" },
+						fallback: null,
+					},
+				},
+			});
+		}
+
+		it("没有默认模型时按用途路由显示将测试的模型，并在保存后自动测试", async () => {
+			mockProviderWithRoute(undefined, "routed-model");
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: { ...keychainTextProvider, ...profile, defaultModelId: undefined, credentialConfigured: true },
+			}));
+			await renderSettings();
+			expect(testModelHint()).toBe("将测试：routed-model（来源：用途路由）");
+			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(false);
+			await changeInput("显示名称", "改名触发保存", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({ modelProviderId: "keychain-text" });
+		});
+
+		it("路由未指定模型时回退默认模型", async () => {
+			mockProviderWithRoute("text-model", null);
+			await renderSettings();
+			expect(testModelHint()).toBe("将测试：text-model（来源：默认模型）");
+		});
+
+		it("推算不出模型时禁用测试连接并提示", async () => {
+			mockProviderWithRoute(undefined, null);
+			await renderSettings();
+			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(true);
+			expect(testModelHint()).toBe(
+				"没有可测试的模型：请填写「默认文本模型」，或在「语言模型用途」里为该 Provider 选择模型",
+			);
+		});
+
 		it("后端返回 zod 校验错误时，单存与整窗 Save 都显示中文而非 JSON", async () => {
 			notificationSettingsMocks.saveProvider.mockRejectedValue(new Error(zodProviderIdIssueMessage));
 			await renderSettings();

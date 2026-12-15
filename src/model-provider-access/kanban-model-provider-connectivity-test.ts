@@ -13,6 +13,7 @@ import {
 import type { ModelProviderTransportErrorCode } from "../core/task-assistance-model-provider-routing-contract";
 import {
 	maskModelProviderCredentialTail,
+	readRoutedModelIdForProvider,
 	readSelectableKanbanModelProviderProfile,
 	resolveAuxiliaryAiBinding,
 } from "./kanban-model-provider-settings";
@@ -72,21 +73,36 @@ export async function testKanbanModelProviderConnection(
 		return failure("provider_not_found", `找不到已保存的 Provider ${modelProviderId}，请先保存`, {
 			testedModelId: null,
 		});
-	const plannedModelId = requestedModelId ?? profile.defaultModelId ?? null;
 	if (profile.providerProtocol !== "openai_compatible")
 		return failure("speech_provider_not_testable", "语音合成档案不支持文本探活，请用「试听」验证", {
+			testedModelId: null,
+		});
+	// 用当前实际会用的模型测：请求指定 > 生效用途路由里绑定的模型 > 档案默认模型；都没有时不猜预设模型。
+	let routedModelId: string | null = null;
+	if (!requestedModelId) {
+		try {
+			routedModelId = await readRoutedModelIdForProvider(modelProviderId);
+		} catch {
+			routedModelId = null;
+		}
+	}
+	const plannedModelId = requestedModelId ?? routedModelId ?? profile.defaultModelId ?? null;
+	if (!profile.baseUrl)
+		return failure("endpoint_or_model_missing", "缺少 Base URL：请在高级连接设置中填写并保存", {
 			testedModelId: plannedModelId,
 		});
-	if (!profile.baseUrl || !plannedModelId)
-		return failure("endpoint_or_model_missing", "请先填写 Base URL 与默认模型并保存，再测试连接", {
-			testedModelId: plannedModelId,
-		});
+	if (!plannedModelId)
+		return failure(
+			"endpoint_or_model_missing",
+			"没有可测试的模型：请填写「默认文本模型」，或在「语言模型用途」里为该 Provider 选择模型",
+			{ testedModelId: null },
+		);
 
 	let resolved: Awaited<ReturnType<typeof resolveAuxiliaryAiBinding>>;
 	try {
 		resolved = await resolveAuxiliaryAiBinding({
 			modelProviderId,
-			modelId: requestedModelId ?? null,
+			modelId: plannedModelId,
 			reasoning: "kanban_default",
 		});
 	} catch {

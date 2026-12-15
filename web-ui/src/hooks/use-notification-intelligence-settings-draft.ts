@@ -134,6 +134,7 @@ const providerSaveRequest = (draft: ProviderDraft) => ({
 function describeAutoTestSkipReason(
 	requestDraft: ProviderDraft,
 	savedProvider: NotificationProviderProfile,
+	isConnectionTestableProfile: (profile: NotificationProviderProfile) => boolean,
 ): string | null {
 	if (requestDraft.apiKey.trim() && savedProvider.credentialSource === "system_credential_store") return null;
 	const previous = requestDraft.savedProfile;
@@ -144,11 +145,32 @@ function describeAutoTestSkipReason(
 	if (!isConnectionTestableProfile(previous)) return `首次保存为可测试的配置，${suffix}`;
 	return null;
 }
-const isConnectionTestableProfile = (profile: NotificationProviderProfile) =>
-	profile.providerProtocol === "openai_compatible" &&
-	Boolean(profile.baseUrl) &&
-	Boolean(profile.defaultModelId) &&
-	profile.credentialConfigured;
+/** 「测试连接」将用的模型；与后端 testKanbanModelProviderConnection 同一优先级，仅供展示与前置判断。 */
+export type ConnectionTestModel = { modelId: string; source: "purpose_route" | "default_model" };
+/**
+ * 已保存的生效用途路由里绑定到该 Provider 的模型：先共享首选、共享备用，再各用途（未单独设置的用途沿用旧版隐式路由）。
+ */
+function findRoutedModelIdForProvider(
+	modelProviderId: string,
+	savedAuxiliaryAi: AuxiliaryAiSettings | null,
+	legacyDefaultAiRoutes: AuxiliaryAiLegacyDefaultRoutes,
+): string | null {
+	if (!savedAuxiliaryAi) return null;
+	const purposeRoutes = savedAuxiliaryAi.purposeRoutes;
+	const routes = [
+		savedAuxiliaryAi.sharedRoute,
+		...Object.values(purposeRoutes),
+		...Object.entries(legacyDefaultAiRoutes)
+			.filter(([purpose]) => purposeRoutes[purpose as keyof typeof purposeRoutes] === undefined)
+			.map(([, route]) => route),
+	];
+	for (const route of routes) {
+		for (const binding of [route?.preferred, route?.fallback]) {
+			if (binding?.modelProviderId === modelProviderId && binding.modelId) return binding.modelId;
+		}
+	}
+	return null;
+}
 
 export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 	const [settings, setSettings] = useState<NotificationIntelligenceSettings | null>(null);
@@ -228,6 +250,20 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		};
 	}, [open]);
 	// 自动 id 要避开其他档案与用途绑定引用的 id：撞上悬空绑定会把历史 not_found 问题变成「新引入」而锁死保存。
+	function resolveConnectionTestModel(profile: NotificationProviderProfile): ConnectionTestModel | null {
+		const routedModelId = findRoutedModelIdForProvider(
+			profile.modelProviderId,
+			savedAuxiliaryAi,
+			legacyDefaultAiRoutes,
+		);
+		if (routedModelId) return { modelId: routedModelId, source: "purpose_route" };
+		return profile.defaultModelId ? { modelId: profile.defaultModelId, source: "default_model" } : null;
+	}
+	const isConnectionTestableProfile = (profile: NotificationProviderProfile) =>
+		profile.providerProtocol === "openai_compatible" &&
+		Boolean(profile.baseUrl) &&
+		resolveConnectionTestModel(profile) !== null &&
+		profile.credentialConfigured;
 	function listOccupiedProviderIds(excludeDraftKey?: string) {
 		return new Set([
 			...providerDraftsRef.current
@@ -432,7 +468,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			});
 			return;
 		}
-		const skipAutoTestNotice = describeAutoTestSkipReason(requestDraft, savedProvider);
+		const skipAutoTestNotice = describeAutoTestSkipReason(requestDraft, savedProvider, isConnectionTestableProfile);
 		const skipAutoTest = skipAutoTestNotice !== null;
 		// 只用回包刷新这一个档案，其他草稿与用途/通知设置原样保留。
 		patchProviderDraft(draftKey, () => ({
@@ -588,6 +624,9 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				apiKey: selectedProviderDraft.apiKey,
 				deleteSavedCredential: selectedProviderDraft.deleteSavedCredential,
 				draftKey: selectedProviderDraft.draftKey,
+				connectionTestModel: selectedProviderDraft.savedProfile
+					? resolveConnectionTestModel(selectedProviderDraft.savedProfile)
+					: null,
 				changed: selectedProviderDraft.changed,
 				isReplacingKey: selectedProviderDraft.isReplacingKey,
 				runState: selectedProviderDraft.runState,

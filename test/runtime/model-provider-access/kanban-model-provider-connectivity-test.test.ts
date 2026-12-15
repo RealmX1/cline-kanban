@@ -435,6 +435,92 @@ describe("testKanbanModelProviderConnection", () => {
 		expect(result).toMatchObject({ ok: false, failureCode: "timeout" });
 	});
 
+	const baseNotificationSettings = {
+		assessmentEnabled: false,
+		summaryLanguage: "zh-CN" as const,
+		fallbackAfterMinutes: 10,
+		taskNameSuggestionBinding: null,
+		notificationAssessmentBinding: null,
+		notificationSpeechBinding: null,
+		speechMode: "chime" as const,
+		speechProvider: "browser" as const,
+		speechVoice: "",
+		speechSpeed: 1,
+		speechPitch: 1,
+		speechVolume: 1,
+		speechStyleInstruction: "",
+	};
+	async function saveProviderWithoutDefaultModel(modelProviderId: string, baseUrl?: string) {
+		await saveKanbanModelProviderProfile({
+			profile: {
+				modelProviderId,
+				displayName: modelProviderId,
+				adapterId: "openai_compatible",
+				providerProtocol: "openai_compatible",
+				credentialSource: "system_credential_store",
+				...(baseUrl ? { baseUrl } : {}),
+			},
+			apiKey: FAKE_API_KEY,
+		});
+	}
+
+	it.each([
+		{ where: "共享备用", route: "shared_fallback" },
+		{ where: "用途路由", route: "purpose" },
+	] as const)("没有默认模型时用$where绑定的模型测试，testedModelId 为该模型", async ({ route }) => {
+		await saveProviderWithoutDefaultModel("probe-routed", "https://fixture.invalid/v1");
+		await saveTextProvider("probe-routed-other", "openai_compatible");
+		const binding = {
+			modelProviderId: "probe-routed",
+			modelId: "routed-model",
+			reasoning: "kanban_default" as const,
+		};
+		const other = { modelProviderId: "probe-routed-other", modelId: null, reasoning: "kanban_default" as const };
+		await saveNotificationIntelligenceSettings({
+			...baseNotificationSettings,
+			auxiliaryAi: {
+				sharedRoute: { preferred: other, fallback: route === "shared_fallback" ? binding : null },
+				purposeRoutes: route === "purpose" ? { task_name_suggestion: { preferred: binding, fallback: null } } : {},
+				systemPrompts: {},
+			},
+		});
+		const fetchImplementation = vi.fn<typeof fetch>(async () =>
+			Response.json({
+				choices: [{ index: 0, finish_reason: "length", message: { role: "assistant", content: "O" } }],
+			}),
+		);
+		const result = await testKanbanModelProviderConnection(
+			{ modelProviderId: "probe-routed" },
+			{ fetchImplementation },
+		);
+		expect(result).toMatchObject({ ok: true, testedModelId: "routed-model" });
+		expect(requestBody(fetchImplementation)).toMatchObject({ model: "routed-model" });
+	});
+
+	it("没有任何可测模型、或缺 Base URL 时给出分项提示且不发请求", async () => {
+		const fetchImplementation = vi.fn<typeof fetch>();
+		await saveProviderWithoutDefaultModel("probe-no-model", "https://fixture.invalid/v1");
+		expect(
+			await testKanbanModelProviderConnection({ modelProviderId: "probe-no-model" }, { fetchImplementation }),
+		).toMatchObject({
+			ok: false,
+			failureCode: "endpoint_or_model_missing",
+			message: "没有可测试的模型：请填写「默认文本模型」，或在「语言模型用途」里为该 Provider 选择模型",
+		});
+		await saveProviderWithoutDefaultModel("probe-no-base-url");
+		expect(
+			await testKanbanModelProviderConnection(
+				{ modelProviderId: "probe-no-base-url", modelId: "some-model" },
+				{ fetchImplementation },
+			),
+		).toMatchObject({
+			ok: false,
+			failureCode: "endpoint_or_model_missing",
+			message: "缺少 Base URL：请在高级连接设置中填写并保存",
+		});
+		expect(fetchImplementation).not.toHaveBeenCalled();
+	});
+
 	it("请求体只接受档案 ID 与模型，拒绝裸 key 或 URL", async () => {
 		await expect(
 			testKanbanModelProviderConnection({ modelProviderId: "probe-x", apiKey: FAKE_API_KEY }),

@@ -10,6 +10,7 @@ import {
 	type AuxiliaryAiRoute,
 	type AuxiliaryAiSettings,
 	auxiliaryAiBindingSchema,
+	auxiliaryAiPurposeSchema,
 	auxiliaryAiSettingsSchema,
 } from "../core/auxiliary-ai-settings-contract";
 import {
@@ -510,6 +511,26 @@ export async function readAuxiliaryAiPurposeConfiguration(purpose: AuxiliaryAiPu
 			settings.sharedRoute,
 		systemPrompt: settings.systemPrompts[purpose],
 	};
+}
+
+/**
+ * 生效用途路由里绑定到该 Provider 的模型：先看共享首选、共享备用，再看各用途（未单独设置的用途沿用旧版隐式路由）。
+ * 与业务调用（readAuxiliaryAiPurposeConfiguration）用同一套生效规则；只返回显式选择的模型，不猜预设。
+ */
+export async function readRoutedModelIdForProvider(modelProviderId: string): Promise<string | null> {
+	const persisted = await readPersistedSettings();
+	const settings = effectiveAuxiliaryAiSettings(persisted);
+	const legacyRoutes = legacyImplicitPurposeRoutes(persisted);
+	const purposeRoutes = auxiliaryAiPurposeSchema.options.map((purpose) => {
+		const route = settings.purposeRoutes[purpose];
+		return route === undefined ? legacyRoutes[purpose] : route;
+	});
+	for (const route of [settings.sharedRoute, ...purposeRoutes]) {
+		for (const binding of [route?.preferred, route?.fallback]) {
+			if (binding?.modelProviderId === modelProviderId && binding.modelId) return binding.modelId;
+		}
+	}
+	return null;
 }
 
 export async function resolveAuxiliaryAiBinding(
