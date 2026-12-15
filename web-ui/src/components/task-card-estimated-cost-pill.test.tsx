@@ -19,8 +19,18 @@ import {
 } from "@/stores/task-estimated-cost-store";
 
 vi.mock("@/components/ui/tooltip", () => ({
-	Tooltip: ({ children, content }: { children: React.ReactNode; content?: string }) => (
-		<span data-tooltip-content={content ?? ""}>{children}</span>
+	Tooltip: ({
+		children,
+		content,
+		contentClassName,
+	}: {
+		children: React.ReactNode;
+		content?: string;
+		contentClassName?: string;
+	}) => (
+		<span data-tooltip-content={content ?? ""} data-tooltip-class={contentClassName ?? ""}>
+			{children}
+		</span>
 	),
 }));
 
@@ -100,7 +110,7 @@ describe("TaskCardEstimatedCostPill", () => {
 		expect(container.textContent).not.toContain("1h");
 	});
 
-	it("shows lower bound marker for unpriced models and hides remote peer instance cards", () => {
+	it("shows lower bound marker for unpriced models and renders remote peer instance cards and detail panels", async () => {
 		const lowerBoundSummary = makeSummary({
 			costBoundKind: "lower_bound_with_unpriced_usage",
 			coverage: {
@@ -109,7 +119,22 @@ describe("TaskCardEstimatedCostPill", () => {
 				unpricedModelIds: ["kimi-for-coding"],
 			},
 		});
-		act(() => replaceTaskEstimatedCostSummaries([lowerBoundSummary]));
+		const peerSummary = makeSummary({
+			workspaceId: "peerA~ws-local",
+			taskId: "t1",
+			totalEstimatedCostUsd: 9.8,
+			recentWindowEstimatedCostUsd: 1.4,
+		});
+		const mockedReadDetail = vi.mocked(readTaskEstimatedCostDetail);
+		mockedReadDetail.mockResolvedValue({
+			status: "ready",
+			unavailableReason: null,
+			generatedAtEpochMs: 2_000,
+			recentWindowMinutes: 60,
+			pricingSnapshotAsOfDate: "2026-12-16",
+			summary: peerSummary,
+		});
+		act(() => replaceTaskEstimatedCostSummaries([lowerBoundSummary, peerSummary]));
 		act(() =>
 			root.render(
 				<>
@@ -125,15 +150,36 @@ describe("TaskCardEstimatedCostPill", () => {
 						isTrashCard={false}
 						revealHoverActionTooltip={(label) => label ?? undefined}
 					/>
+					<TaskEstimatedCostDetailPanel
+						workspaceId="peerA~ws-local"
+						taskCardId="t1"
+						taskCreatedAtEpochMs={1_000}
+					/>
 				</>,
 			),
 		);
 		const pills = container.querySelectorAll("[data-task-estimated-cost-pill]");
-		expect(pills).toHaveLength(1);
+		expect(pills).toHaveLength(2);
 		expect(pills[0]?.textContent).toContain("≥$3.45");
+		expect(pills[1]?.textContent).toContain("$9.80");
+		const tooltipWrapper = container.querySelector("[data-tooltip-class]");
+		expect(tooltipWrapper?.getAttribute("data-tooltip-class")).toContain("whitespace-pre-line");
 		const tooltip = buildTaskEstimatedCostPillTooltipContent(lowerBoundSummary, true);
 		expect(tooltip).toContain("未定价模型（费用为下界）：kimi-for-coding");
 		expect(tooltip).toContain("不含 Agent 自发子代理");
+
+		const peerTrigger = container.querySelector<HTMLButtonElement>("[data-task-estimated-cost-detail-trigger]");
+		expect(peerTrigger).not.toBeNull();
+		expect(peerTrigger?.textContent).toContain("$9.80");
+		await act(async () => {
+			peerTrigger?.click();
+		});
+		expect(mockedReadDetail).toHaveBeenCalledWith({
+			workspaceId: "peerA~ws-local",
+			taskId: "t1",
+			taskIncarnationCreatedAtEpochMs: 1_000,
+			recentWindowMinutes: 60,
+		});
 	});
 
 	it("RVF regressions: enforces task incarnation match, exposes missing transcript warnings, prevents stale detail trigger values, and hides recent column in total-only mode", async () => {

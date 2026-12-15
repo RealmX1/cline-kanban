@@ -9,6 +9,7 @@ import type { RuntimeTaskEstimatedCostSessionRole, RuntimeTaskEstimatedCostSumma
 import {
 	formatTaskEstimatedCostWindowShortLabel,
 	resolveEffectiveTaskEstimatedCostWindowMinutes,
+	retainExtraTaskEstimatedCostWorkspace,
 	setTaskEstimatedCostWindowPreference,
 	TASK_ESTIMATED_COST_WINDOW_OPTIONS,
 	useTaskEstimatedCostSummaryValue,
@@ -85,7 +86,7 @@ export function TaskEstimatedCostWindowSelectorPopover(): ReactElement {
 								);
 							})}
 						</div>
-						<p className="text-[11px] text-text-tertiary">作用于全部本机项目卡片药丸与详情拆解。</p>
+						<p className="text-[11px] text-text-tertiary">作用于全部项目卡片药丸与详情拆解。</p>
 					</div>
 				</Popover.Content>
 			</Popover.Portal>
@@ -110,11 +111,11 @@ export function TaskEstimatedCostDetailPanel({
 	const [detailUnavailableReason, setDetailUnavailableReason] = useState<string | null>(null);
 	const [isLoadingDetail, setIsLoadingDetail] = useState(false);
 
-	const isLocalWorkspace = Boolean(workspaceId && !workspaceId.includes("~"));
+	useEffect(() => retainExtraTaskEstimatedCostWorkspace(workspaceId), [workspaceId]);
 
 	useEffect(() => {
 		// 关闭弹窗或切换窗口/任务时清空旧详情缓存，确保工具栏始终反映最新 batchSummary，不会出现新窗口标签配旧金额。
-		if (!isOpen || !isLocalWorkspace || !workspaceId) {
+		if (!isOpen || !workspaceId) {
 			setDetailSummary(null);
 			setDetailUnavailableReason(null);
 			setIsLoadingDetail(false);
@@ -149,9 +150,9 @@ export function TaskEstimatedCostDetailPanel({
 		return () => {
 			cancelled = true;
 		};
-	}, [isOpen, isLocalWorkspace, workspaceId, taskCardId, taskCreatedAtEpochMs, effectiveWindowMinutes, batchSummary]);
+	}, [isOpen, workspaceId, taskCardId, taskCreatedAtEpochMs, effectiveWindowMinutes, batchSummary]);
 
-	if (!isLocalWorkspace) return null;
+	if (!workspaceId) return null;
 
 	const isDetailFresh =
 		isOpen &&

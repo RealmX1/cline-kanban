@@ -2312,6 +2312,11 @@ export const runtimeTaskEstimatedCostBatchResponseSchema = z.object({
 	recentWindowMinutes: z.number().int(),
 	pricingSnapshotAsOfDate: z.string(),
 	items: z.array(runtimeTaskEstimatedCostSummarySchema),
+	// 多源跨实例批次的部分降级与显式关闭提示：供前端保留瞬断对端旧快照、清理显式 disabled 对端缓存。
+	preservedUnavailablePeerInstanceIds: z.array(z.string().min(1)).optional(),
+	clearedPeerInstanceIds: z.array(z.string().min(1)).optional(),
+	preservedUnavailableLocalScope: z.boolean().optional(),
+	localScopeCleared: z.boolean().optional(),
 });
 export type RuntimeTaskEstimatedCostBatchResponse = z.infer<typeof runtimeTaskEstimatedCostBatchResponseSchema>;
 
