@@ -6,12 +6,17 @@ import {
 } from "@runtime-agent-conversation-timeline-grouping";
 import {
 	AlertCircle,
+	Ban,
+	Bot,
 	Brain,
+	CheckCircle2,
 	ChevronDown,
 	ChevronRight,
 	FilePenLine,
 	FileText,
+	HelpCircle,
 	ListChecks,
+	MessageSquareQuote,
 	RotateCcw,
 	Search,
 	Terminal,
@@ -40,7 +45,13 @@ import { TaskImageStrip } from "@/components/task-image-strip";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
-import type { RuntimeTaskChatStructuredToolCall, RuntimeTaskConversationHistoryBodyLocator } from "@/runtime/types";
+import type {
+	RuntimeTaskChatMessagePlanLifecycle,
+	RuntimeTaskChatMessageStructuredDecisionDisplay,
+	RuntimeTaskChatMessageToolRejection,
+	RuntimeTaskChatStructuredToolCall,
+	RuntimeTaskConversationHistoryBodyLocator,
+} from "@/runtime/types";
 import { stripAnsi } from "@/utils/strip-ansi";
 
 export function formatCompactByteLength(bytes: number): string {
@@ -862,6 +873,380 @@ export function SecondarySystemMessageBlock({
 	);
 }
 
+function formatDecisionResolutionLabel(state: RuntimeTaskChatMessageStructuredDecisionDisplay["resolutionState"]): {
+	text: string;
+	toneClass: string;
+} {
+	switch (state) {
+		case "answered":
+			return { text: "已回答", toneClass: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" };
+		case "user_rejected_without_answering":
+			return { text: "已拒绝", toneClass: "bg-status-red/15 text-status-red border-status-red/30" };
+		case "abandoned_without_recorded_tool_result":
+			return { text: "未记录回执", toneClass: "bg-surface-3 text-text-tertiary border-border" };
+		default:
+			return { text: "待确认", toneClass: "bg-amber-500/15 text-amber-300 border-amber-500/30" };
+	}
+}
+
+function StructuredDecisionDisplayBlock({
+	decision,
+}: {
+	decision: RuntimeTaskChatMessageStructuredDecisionDisplay;
+}): ReactElement {
+	const resolution = formatDecisionResolutionLabel(decision.resolutionState);
+	return (
+		<div
+			data-structured-decision-card=""
+			data-decision-tool={decision.decisionToolName}
+			className="rounded-md border border-accent/35 bg-surface-2/85 px-3 py-2.5 text-sm text-text-primary"
+		>
+			<div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs">
+				<HelpCircle size={14} className="shrink-0 text-accent" />
+				<span className="font-semibold text-text-primary">结构化问答</span>
+				<span className="rounded bg-surface-3 px-1.5 py-0.5 font-mono text-[11px] text-text-secondary">
+					{decision.decisionToolName}
+				</span>
+				<span className={cn("ml-auto rounded border px-1.5 py-0.5 text-[11px] font-medium", resolution.toneClass)}>
+					{resolution.text}
+				</span>
+			</div>
+			<div className="space-y-2.5">
+				{decision.questions.map((question, qIndex) => {
+					const selectedSet = new Set(question.selectedOptionLabels.map((label) => label.trim()));
+					const optionLabelSet = new Set(question.options.map((option) => option.label.trim()));
+					const unmatchedSelectedLabels = question.selectedOptionLabels.filter(
+						(label) => label.trim().length > 0 && !optionLabelSet.has(label.trim()),
+					);
+					return (
+						<div
+							key={`${question.id}-${qIndex}`}
+							className="rounded border border-border/80 bg-surface-1/80 px-2.5 py-2 space-y-1.5"
+						>
+							<div className="flex flex-wrap items-center gap-1.5">
+								{question.header ? (
+									<span className="rounded bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent">
+										{question.header}
+									</span>
+								) : null}
+								<span className="font-medium text-text-primary">{question.questionText}</span>
+							</div>
+							{question.options.length > 0 ? (
+								<ul className="space-y-1 pt-0.5">
+									{question.options.map((option, optIdx) => {
+										const isSelected = selectedSet.has(option.label.trim());
+										return (
+											<li
+												key={`${option.label}-${optIdx}`}
+												data-decision-option-selected={isSelected ? "true" : "false"}
+												className={cn(
+													"flex items-start gap-1.5 rounded border px-2 py-1 text-xs",
+													isSelected
+														? "border-emerald-500/45 bg-emerald-500/12 text-text-primary"
+														: "border-border/60 bg-surface-2/40 text-text-secondary",
+												)}
+											>
+												{isSelected ? (
+													<CheckCircle2 size={13} className="mt-0.5 shrink-0 text-emerald-400" />
+												) : (
+													<span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full border border-text-tertiary/60" />
+												)}
+												<div className="min-w-0 flex-1">
+													<div className={cn("break-words", isSelected && "font-medium text-emerald-200")}>
+														{option.label}
+													</div>
+													{option.description ? (
+														<div className="text-[11px] text-text-tertiary break-words">
+															{option.description}
+														</div>
+													) : null}
+												</div>
+											</li>
+										);
+									})}
+								</ul>
+							) : null}
+							{question.selectedOptionLabels.length > 0 && question.options.length === 0 ? (
+								<div className="flex flex-wrap items-center gap-1.5 text-xs">
+									<span className="text-text-tertiary">已选：</span>
+									{question.selectedOptionLabels.map((label, sIdx) => (
+										<span
+											key={`${label}-${sIdx}`}
+											data-decision-option-selected="true"
+											className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-200"
+										>
+											<CheckCircle2 size={12} className="shrink-0 text-emerald-400" />
+											{label}
+										</span>
+									))}
+								</div>
+							) : null}
+							{question.options.length > 0 && unmatchedSelectedLabels.length > 0 ? (
+								<div data-decision-custom-answer="true" className="flex flex-wrap items-center gap-1.5 text-xs">
+									<span className="text-text-tertiary">自定义回答：</span>
+									{unmatchedSelectedLabels.map((label, sIdx) => (
+										<span
+											key={`${label}-${sIdx}`}
+											data-decision-option-selected="true"
+											className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-200"
+										>
+											<CheckCircle2 size={12} className="shrink-0 text-emerald-400" />
+											{label}
+										</span>
+									))}
+								</div>
+							) : null}
+							{question.freeTextNote ? (
+								<div
+									data-decision-free-text-note=""
+									className="rounded border border-amber-500/40 bg-amber-500/12 px-2.5 py-1.5 text-xs text-amber-100"
+								>
+									<div className="mb-0.5 flex items-center gap-1 font-semibold text-amber-300">
+										<MessageSquareQuote size={12} className="shrink-0" />
+										<span>用户自由备注</span>
+									</div>
+									<div className="whitespace-pre-wrap break-words">{question.freeTextNote}</div>
+								</div>
+							) : null}
+							{!question.freeTextNote && question.selectedOptionLabels.length === 0 && question.rawAnswerText ? (
+								<div className="rounded border border-border bg-surface-2 px-2 py-1 text-xs text-text-secondary whitespace-pre-wrap break-words">
+									回答：{question.rawAnswerText}
+								</div>
+							) : null}
+						</div>
+					);
+				})}
+			</div>
+			{decision.followupPromptExcerpt ? (
+				<div className="mt-2 rounded border border-border/80 bg-surface-1 px-2.5 py-1.5 text-xs text-text-secondary">
+					<span className="font-medium text-text-primary">后续补充：</span>
+					<span className="whitespace-pre-wrap break-words">{decision.followupPromptExcerpt}</span>
+				</div>
+			) : null}
+		</div>
+	);
+}
+
+function formatPlanLifecycleBadge(stage: RuntimeTaskChatMessagePlanLifecycle["stage"]): {
+	text: string;
+	toneClass: string;
+} {
+	switch (stage) {
+		case "approved":
+			return { text: "计划已批准", toneClass: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" };
+		case "rejected":
+			return { text: "计划已拒绝", toneClass: "bg-status-red/15 text-status-red border-status-red/30" };
+		case "rejected_followup":
+			return { text: "拒绝并追改", toneClass: "bg-amber-500/15 text-amber-300 border-amber-500/30" };
+		case "proposed_without_recorded_verdict":
+			return { text: "待确认计划", toneClass: "bg-surface-3 text-text-secondary border-border" };
+		default:
+			return { text: "提议计划", toneClass: "bg-accent/15 text-accent border-accent/30" };
+	}
+}
+
+function isTrivialRawJsonToolPayload(text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+	try {
+		const parsed = JSON.parse(trimmed);
+		return typeof parsed === "object" && parsed !== null;
+	} catch {
+		return false;
+	}
+}
+
+function PlanLifecycleBlock({
+	plan,
+	fallbackContent,
+}: {
+	plan: RuntimeTaskChatMessagePlanLifecycle;
+	fallbackContent: string;
+}): ReactElement {
+	const badge = formatPlanLifecycleBadge(plan.stage);
+	const trimmedFallback = fallbackContent.trim();
+	const allowFallbackBody =
+		plan.stage !== "rejected_followup" &&
+		!plan.followupInstructionText &&
+		trimmedFallback.length > 0 &&
+		!isTrivialRawJsonToolPayload(trimmedFallback);
+	const bodyText = plan.planText?.trim() || (allowFallbackBody ? trimmedFallback : "");
+	return (
+		<div
+			data-plan-lifecycle-card=""
+			data-plan-lifecycle-stage={plan.stage}
+			className="rounded-md border border-border bg-surface-1 px-3 py-2.5 text-sm text-text-primary space-y-2"
+		>
+			<div className="flex flex-wrap items-center gap-1.5 text-xs">
+				<ListChecks size={14} className="shrink-0 text-accent" />
+				<span className="font-semibold text-text-primary">执行计划</span>
+				{plan.planFilePath ? (
+					<span className="truncate font-mono text-[11px] text-text-tertiary">{plan.planFilePath}</span>
+				) : null}
+				<span className={cn("ml-auto rounded border px-1.5 py-0.5 text-[11px] font-medium", badge.toneClass)}>
+					{badge.text}
+				</span>
+			</div>
+			{plan.followupInstructionText ? (
+				<div className="rounded border border-amber-500/40 bg-amber-500/12 px-2.5 py-1.5 text-xs text-amber-100">
+					<div className="mb-0.5 font-semibold text-amber-300">用户追改要求</div>
+					<div className="whitespace-pre-wrap break-words">{plan.followupInstructionText}</div>
+				</div>
+			) : null}
+			{plan.approvalEvidence ? (
+				<div className="text-xs text-text-secondary whitespace-pre-wrap break-words">{plan.approvalEvidence}</div>
+			) : null}
+			{bodyText ? <AgentConversationMarkdownContent content={bodyText} /> : null}
+		</div>
+	);
+}
+
+function ToolRejectionBlock({ rejection }: { rejection: RuntimeTaskChatMessageToolRejection }): ReactElement {
+	return (
+		<div
+			data-tool-rejection-card=""
+			className="rounded-md border border-status-red/35 bg-status-red/10 px-3 py-2 text-sm text-text-primary space-y-1"
+		>
+			<div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-status-red">
+				<Ban size={13} className="shrink-0" />
+				<span>工具调用已拒绝</span>
+				{rejection.toolName ? (
+					<span className="rounded bg-status-red/15 px-1.5 py-0.5 font-mono text-[11px]">
+						{rejection.toolName}
+					</span>
+				) : null}
+			</div>
+			{rejection.toolInputSummary ? (
+				<div className="text-xs font-mono text-text-secondary break-all">{rejection.toolInputSummary}</div>
+			) : null}
+			{rejection.reasonText ? (
+				<div className="whitespace-pre-wrap break-words text-xs text-text-primary">{rejection.reasonText}</div>
+			) : null}
+		</div>
+	);
+}
+
+const LEVEL1_NARRATIVE_CLIENT_SAFETY_VALVE_BYTES = 4096;
+const LEVEL1_NARRATIVE_CLIENT_PREVIEW_BYTES = 2048;
+
+function measureUtf8ByteLength(text: string): number {
+	return new TextEncoder().encode(text).length;
+}
+
+function sliceUtf8PreviewByBytes(text: string, maxBytes: number): string {
+	const encoder = new TextEncoder();
+	if (encoder.encode(text).length <= maxBytes) return text;
+	let bytes = 0;
+	let out = "";
+	for (const ch of text) {
+		const chBytes = encoder.encode(ch).length;
+		if (bytes + chBytes > maxBytes) break;
+		bytes += chBytes;
+		out += ch;
+	}
+	return `${out}…`;
+}
+
+/**
+ * ActivityGroup Level 1 内联叙事块：直接完整渲染过渡句与被折叠的实质性分析段落；
+ * 超过 4 KiB 安全阀时（服务端溢出至 Level 2，或客户端切换折叠的 >4 KiB 实质性分析），
+ * 展示前 2 KiB 预览并提供展开完整正文按钮。
+ */
+export function ActivityGroupNarrativeBlock({
+	message,
+	matchesSearch = false,
+	onLoadDeferredBodies,
+	loadingBodyMessageIds,
+	bodyErrorByMessageId,
+	isOfflineCacheMode = false,
+}: {
+	message: AgentConversationChatMessage;
+	matchesSearch?: boolean;
+} & DeferredBodyInteractionProps): ReactElement {
+	const deferredBody = message.meta?.deferredBody;
+	const isLoadingBody = Boolean(loadingBodyMessageIds?.has(message.id));
+	const bodyError = bodyErrorByMessageId?.get(message.id);
+	const isFoldedSubstantive = message.meta?.assistantTier === "mid_turn_substantive_analysis";
+	const normalizedContent = message.content.replace(/^\n+/, "");
+	const [expandedClientOverflow, setExpandedClientOverflow] = useState(false);
+	const normalizedByteLength = useMemo(() => measureUtf8ByteLength(normalizedContent), [normalizedContent]);
+	const clientOverflowTriggered =
+		!deferredBody && normalizedByteLength > LEVEL1_NARRATIVE_CLIENT_SAFETY_VALVE_BYTES && !expandedClientOverflow;
+	const displayedContent = useMemo(
+		() =>
+			clientOverflowTriggered
+				? sliceUtf8PreviewByBytes(normalizedContent, LEVEL1_NARRATIVE_CLIENT_PREVIEW_BYTES)
+				: normalizedContent,
+		[clientOverflowTriggered, normalizedContent],
+	);
+
+	return (
+		<div
+			data-activity-group-narrative=""
+			data-assistant-tier={message.meta?.assistantTier ?? "mid_turn_narration"}
+			className={cn(
+				"rounded border border-border/70 bg-surface-2/50 px-2.5 py-2 text-xs text-text-primary",
+				matchesSearch && "ring-1 ring-accent/40",
+			)}
+		>
+			<div className="mb-1 flex items-center gap-1.5 text-[11px] text-text-tertiary">
+				<span className="rounded bg-surface-3 px-1.5 py-0.5 font-medium text-text-secondary">
+					{isFoldedSubstantive ? "折叠分析" : "过程过渡"}
+				</span>
+				{deferredBody ? (
+					<span className="ml-auto text-[11px] text-text-tertiary">
+						已截断预览（完整 {formatCompactByteLength(deferredBody.byteLength)}）
+					</span>
+				) : clientOverflowTriggered ? (
+					<span className="ml-auto text-[11px] text-text-tertiary">
+						已截断预览（完整 {formatCompactByteLength(normalizedByteLength)}）
+					</span>
+				) : null}
+			</div>
+			{displayedContent ? (
+				<div className="text-xs text-text-primary">
+					<AgentConversationMarkdownContent content={displayedContent} />
+				</div>
+			) : null}
+			{clientOverflowTriggered ? (
+				<div className="mt-1.5 flex items-center gap-2">
+					<button
+						type="button"
+						onClick={() => setExpandedClientOverflow(true)}
+						className="cursor-pointer rounded border border-border bg-surface-1 px-2 py-0.5 text-[11px] text-accent hover:bg-surface-2"
+					>
+						展开完整正文（{formatCompactByteLength(normalizedByteLength)}）
+					</button>
+				</div>
+			) : null}
+			{deferredBody ? (
+				<div className="mt-1.5 flex items-center gap-2">
+					{isLoadingBody ? (
+						<span className="inline-flex items-center gap-1 text-[11px] text-text-tertiary">
+							<Spinner size={11} />
+							正在加载完整正文…
+						</span>
+					) : isOfflineCacheMode ? (
+						<span className="text-[11px] text-text-tertiary">离线缓存未包含超长溢出的完整正文</span>
+					) : (
+						<button
+							type="button"
+							onClick={() => {
+								setExpandedClientOverflow(true);
+								onLoadDeferredBodies?.([deferredBody.locator]);
+							}}
+							className="cursor-pointer rounded border border-border bg-surface-1 px-2 py-0.5 text-[11px] text-accent hover:bg-surface-2"
+						>
+							展开完整正文（{formatCompactByteLength(deferredBody.byteLength)}）
+						</button>
+					)}
+					{bodyError ? <span className="text-[11px] text-status-red">{bodyError}</span> : null}
+				</div>
+			) : null}
+		</div>
+	);
+}
+
 /**
  * `React.memo` 的命中依据：`use-agent-conversation-chat-session.ts` 的 `upsertMessage` 只替换被更新
  * 的那一条消息、其余元素引用原样保留，所以 agent 流式输出时这里只会重渲最后一条。
@@ -912,6 +1297,18 @@ export const AgentConversationChatMessageItem = React.memo(function AgentConvers
 			</div>
 		);
 	}
+	const structuredDecisionDisplay = message.meta?.structuredDecisionDisplay;
+	if (structuredDecisionDisplay) {
+		return <StructuredDecisionDisplayBlock decision={structuredDecisionDisplay} />;
+	}
+	const planLifecycle = message.meta?.planLifecycle;
+	if (planLifecycle) {
+		return <PlanLifecycleBlock plan={planLifecycle} fallbackContent={message.content} />;
+	}
+	const toolRejection = message.meta?.toolRejection;
+	if (toolRejection) {
+		return <ToolRejectionBlock rejection={toolRejection} />;
+	}
 	if (message.role === "tool") {
 		return (
 			<ToolMessageBlock
@@ -938,9 +1335,30 @@ export const AgentConversationChatMessageItem = React.memo(function AgentConvers
 		const hasText = message.content.trim().length > 0;
 		const hasImages = Boolean(message.images && message.images.length > 0);
 		const source = message.meta?.source?.trim();
+		const isProgrammaticInjection = message.meta?.messageAuthorship === "programmatic_injection";
 		return (
-			<div className="ml-auto max-w-[85%] rounded-md bg-accent/10 border border-accent/20 px-3 py-2 text-sm text-text-primary">
-				{source ? <div className="mb-1 text-right text-xs font-medium text-text-tertiary">{source}</div> : null}
+			<div
+				className={cn(
+					"ml-auto max-w-[85%] rounded-md px-3 py-2 text-sm text-text-primary",
+					isProgrammaticInjection
+						? "border border-border bg-surface-2/80"
+						: "border border-accent/20 bg-accent/10",
+				)}
+			>
+				{source || isProgrammaticInjection ? (
+					<div className="mb-1 flex items-center justify-end gap-1.5 text-xs font-medium text-text-tertiary">
+						{isProgrammaticInjection ? (
+							<span
+								data-programmatic-injection-badge=""
+								className="inline-flex items-center gap-1 rounded bg-surface-3 px-1.5 py-0.5 text-[11px] font-normal text-text-secondary"
+							>
+								<Bot size={11} className="shrink-0" />
+								程序化自提示
+							</span>
+						) : null}
+						{source ? <span>{source}</span> : null}
+					</div>
+				) : null}
 				{hasText ? <div className="whitespace-pre-wrap break-words">{message.content}</div> : null}
 				{hasImages ? (
 					<TaskImageStrip images={message.images ?? []} className={hasText ? "mt-2" : undefined} />

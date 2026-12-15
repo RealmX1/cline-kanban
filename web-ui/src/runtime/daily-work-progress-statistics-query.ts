@@ -3,6 +3,8 @@ import type {
 	RuntimeClaimDailyWorkProgressCelebrationsRequest,
 	RuntimeDailyWorkProgressRequest,
 	RuntimeSetDailyWorkProgressWorkDayStartRequest,
+	RuntimeTaskEstimatedCostBatchRequest,
+	RuntimeTaskEstimatedCostDetailRequest,
 } from "@/runtime/types";
 export function readDailyWorkProgressSummary(input: RuntimeDailyWorkProgressRequest) {
 	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.getSummary.query(input);
@@ -15,4 +17,10 @@ export function setDailyWorkProgressWorkDayStart(input: RuntimeSetDailyWorkProgr
 }
 export function readDailyWorkProgressTokenUsageSummary(input: RuntimeDailyWorkProgressRequest) {
 	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.getTokenUsageSummary.query(input);
+}
+export function readTaskEstimatedCostBatch(input: RuntimeTaskEstimatedCostBatchRequest) {
+	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query(input);
+}
+export function readTaskEstimatedCostDetail(input: RuntimeTaskEstimatedCostDetailRequest) {
+	return getRuntimeTrpcClient(null).dailyWorkProgressStatistics.getTaskEstimatedCostDetail.query(input);
 }

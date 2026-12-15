@@ -27,6 +27,11 @@ import {
 } from "@/stores/workspace-metadata-probe-scope-declaration-inputs-of-browser-tab-store";
 
 const reloadBrowserIfServedBuildAssetsChangedMock = vi.hoisted(() => vi.fn());
+const readClaudeSnapshot = vi.hoisted(() => vi.fn().mockRejectedValue(new Error("监测服务不可用")));
+
+vi.mock("@/runtime/claude-account-usage-monitor-query", () => ({
+	readClaudeAccountUsageMonitorSnapshot: readClaudeSnapshot,
+}));
 
 vi.mock("@/runtime/browser-build-asset-refresh", () => ({
 	reloadBrowserIfServedBuildAssetsChanged: reloadBrowserIfServedBuildAssetsChangedMock,
@@ -179,6 +184,7 @@ describe("useRuntimeStateStream", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
+		readClaudeSnapshot.mockClear();
 		reloadBrowserIfServedBuildAssetsChangedMock.mockReset();
 		reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntimeMock.mockClear();
 		MockRuntimeStateWebSocket.instances = [];
@@ -497,7 +503,13 @@ describe("useRuntimeStateStream", () => {
 		expect(reloadBrowserIfServedBuildAssetsChangedMock).toHaveBeenCalledTimes(1);
 	});
 
-	it("reacquires the page-load nonce from the runtime on every stream connect and reconnect", async () => {
+	it("首次连接与重连都在 nonce 签发后刷新 Claude 状态，提前到达的推送不触发未授权读取", async () => {
+		let issueNonce!: (value: string) => void;
+		reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntimeMock.mockReturnValueOnce(
+			new Promise<string>((resolve) => {
+				issueNonce = resolve;
+			}),
+		);
 		await act(async () => {
 			root.render(
 				<RuntimeStateStreamHarness
@@ -516,8 +528,14 @@ describe("useRuntimeStateStream", () => {
 		}
 		await act(async () => {
 			initialSocket.triggerOpen();
+			initialSocket.triggerMessage({ type: "claude_account_usage_monitor_updated" });
 		});
 		expect(reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntimeMock).toHaveBeenCalledTimes(1);
+		expect(readClaudeSnapshot).not.toHaveBeenCalled();
+		await act(async () => {
+			issueNonce("nonce");
+		});
+		expect(readClaudeSnapshot).toHaveBeenCalledTimes(1);
 
 		act(() => {
 			initialSocket.triggerClose();
@@ -531,6 +549,11 @@ describe("useRuntimeStateStream", () => {
 			reconnectedSocket.triggerOpen();
 		});
 		expect(reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntimeMock).toHaveBeenCalledTimes(2);
+		expect(readClaudeSnapshot).toHaveBeenCalledTimes(2);
+		await act(async () => {
+			reconnectedSocket.triggerMessage({ type: "claude_account_usage_monitor_updated" });
+		});
+		expect(readClaudeSnapshot).toHaveBeenCalledTimes(3);
 	});
 
 	it("keeps the stream running when reacquiring the page-load nonce fails", async () => {
@@ -555,6 +578,12 @@ describe("useRuntimeStateStream", () => {
 
 		expect(reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntimeMock).toHaveBeenCalledTimes(1);
 		expect(captured.current?.isRuntimeDisconnected).toBe(false);
+		expect(readClaudeSnapshot).not.toHaveBeenCalled();
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(500);
+		});
+		expect(reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntimeMock).toHaveBeenCalledTimes(2);
+		expect(readClaudeSnapshot).toHaveBeenCalledTimes(1);
 	});
 
 	it("rechecks project availability by replacing the current runtime stream connection", async () => {
@@ -1169,5 +1198,62 @@ describe("useRuntimeStateStream", () => {
 		} finally {
 			unsubscribe();
 		}
+	});
+
+	it("peer_unread_handoff_tasks_updated 与首帧快照维护独立的远端未读交棒红点通道且绝不污染 notificationLogByWorkspaceId", async () => {
+		const captured: { current: UseRuntimeStateStreamResult | null } = { current: null };
+		await act(async () => {
+			root.render(
+				<RuntimeStateStreamHarness
+					requestedWorkspaceId="project-a"
+					onSnapshot={(snapshot) => {
+						captured.current = snapshot;
+					}}
+				/>,
+			);
+		});
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("Expected runtime stream socket.");
+		act(() => socket.triggerOpen());
+
+		await act(async () => {
+			socket.triggerMessage({
+				type: "snapshot",
+				currentProjectId: "project-a",
+				projects: [],
+				workspaceState: emptyWorkspaceState("project-a"),
+				workspaceMetadata: null,
+				notificationLog: [],
+				peerUnreadHandoffTaskIdsByWorkspaceId: {
+					"aaaaaaaaaaaa~repo-remote": ["t1"],
+				},
+			});
+		});
+		expect(captured.current?.peerUnreadHandoffTaskIdsByWorkspaceId).toEqual({
+			"aaaaaaaaaaaa~repo-remote": ["t1"],
+		});
+		expect(captured.current?.notificationLogByWorkspaceId).toEqual({});
+
+		await act(async () => {
+			socket.triggerMessage({
+				type: "peer_unread_handoff_tasks_updated",
+				peerUnreadHandoffTaskIdsByWorkspaceId: {
+					"aaaaaaaaaaaa~repo-remote": ["t1", "t2"],
+				},
+			});
+		});
+		expect(captured.current?.peerUnreadHandoffTaskIdsByWorkspaceId).toEqual({
+			"aaaaaaaaaaaa~repo-remote": ["t1", "t2"],
+		});
+		expect(captured.current?.notificationLogByWorkspaceId).toEqual({});
+
+		await act(async () => {
+			socket.triggerMessage({
+				type: "peer_unread_handoff_tasks_updated",
+				peerUnreadHandoffTaskIdsByWorkspaceId: {},
+			});
+		});
+		expect(captured.current?.peerUnreadHandoffTaskIdsByWorkspaceId).toEqual({});
+		expect(captured.current?.notificationLogByWorkspaceId).toEqual({});
 	});
 });

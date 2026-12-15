@@ -17,17 +17,25 @@ import { deliverCodexNativePromptWithoutChangingComposer } from "./codex-native-
 import { classifyConnectionError } from "./output-reactions/connection-error-patterns";
 import { normalizeTerminalText } from "./terminal-output-normalization";
 
+const CODEX_NATIVE_PERMANENT_NON_RATE_LIMIT_ERROR_PATTERN =
+	/invalid api key|invalid x-api-key|authentication_error|authentication failed|unauthorized|\b401\b|\b403\b forbidden|permission denied|oauth token has expired|please run \/login|quota|insufficient_quota|billing|payment required|\b402\b|usage limit reached|reached your usage limit|usage limit|\b400\b bad request|invalid_request_error|invalid request error|context length|context window|maximum context|context_length_exceeded|prompt is too long|input is too long|too many tokens|exceeds the maximum/u;
+
 export function classifyCodexNativeTurnRetryableFailureReason(
 	errorMessage: string,
 ): RuntimeAutomaticAgentFailureContinuation["reason"] | null {
 	const normalizedMessage = normalizeTerminalText(errorMessage);
-	const classification = classifyConnectionError(normalizedMessage).classification;
-	if (classification === "permanent") return null;
+	if (CODEX_NATIVE_PERMANENT_NON_RATE_LIMIT_ERROR_PATTERN.test(normalizedMessage)) return null;
 	if (normalizedMessage.includes("selected model is at capacity. please try a different model."))
 		return "model_capacity";
-	return classification === "transient" || /\bunexpected status (?:429|502|503|504)\b/u.test(normalizedMessage)
-		? "connection"
-		: null;
+	if (
+		/\b(?:unexpected status|http)\s*(?:429|502|503|504)\b|\brate[_ ]?limit(?:_exceeded|\s+exceeded)?\b|\btoo many requests\b/u.test(
+			normalizedMessage,
+		)
+	)
+		return "connection";
+	const classification = classifyConnectionError(normalizedMessage).classification;
+	if (classification === "permanent") return null;
+	return classification === "transient" ? "connection" : null;
 }
 
 export function buildAutomaticAgentFailureContinuationPrompt(

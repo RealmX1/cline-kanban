@@ -23,6 +23,7 @@ export interface CrossProjectRecentlyActiveTaskSwitcherHostContextValue {
 	defaultAgentId?: RuntimeAgentId | null;
 	projects: RuntimeProjectSummary[];
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	peerUnreadHandoffTaskIdsByWorkspaceId?: Record<string, string[]>;
 	currentProjectId: string | null;
 	// 顶栏项目切换器选中了 Board Scope（All projects）。只表达范围语义（例如建卡目标、标题）；视图怎么分组与此无关。
 	// 范围只有一份状态，由 App 持有（use-selected-board-or-single-project-scope）。

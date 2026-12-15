@@ -9,6 +9,7 @@ import { afterEach, expect, it } from "vitest";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { Browser, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -43,7 +44,7 @@ it.skipIf(!packagedCliPath)(
 			mkdirSync(directory, { recursive: true });
 		writeFileSync(
 			join(binaryDirectory, "codex"),
-			`#!${process.execPath}
+			`${nodeScriptHeader()}
 const fs = require('node:fs'); const path = require('node:path'); const crypto = require('node:crypto');
 const args = process.argv.slice(2); const histories = process.env.KANBAN_INDEPENDENT_TASK_NATIVE_HISTORY_DIRECTORY;
 if (args.includes('app-server')) {

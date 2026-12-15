@@ -97,11 +97,18 @@ export enum LocalStorageKey {
 	// 与 SelectedBoardOrSingleProjectScope 同一持久化方式：sessionStorage 每个标签页一份，这里只是新标签页默认值
 	// （见 use-per-browser-tab-persisted-preference）。都是「看的方式」，不进布局重置。
 	ViewingSystemGroupingMode = "kanban.viewing-system-grouping-mode.v1",
+	ViewingSystemGroupingModeAllProjects = "kanban.viewing-system-grouping-mode.all-projects.v1",
+	ViewingSystemGroupingModeSingleProject = "kanban.viewing-system-grouping-mode.single-project.v1",
 	ViewingSystemActivityWindow = "kanban.viewing-system-activity-window.v1",
 	ViewingSystemTimeOrderedSectionOrderingMode = "kanban.viewing-system-time-ordered-section-ordering-mode.v1",
 	ViewingSystemExcludedWorkspaceIds = "kanban.viewing-system-excluded-workspace-ids.v1",
 	// 各分区展开态的显式覆盖（按分区 ID，不按范围或分组分别记；缺省见 viewing-system-section-presentation）。
 	ViewingSystemSectionExpandedOverrides = "kanban.viewing-system-section-expanded-overrides.v1",
+	// 终端模式内联三态对开对照面板的本机布局与阅读视角偏好（c80f4）；全部纳入重置布局。
+	TerminalContextSplitRatio = "kanban.terminal-context-split-ratio.v1",
+	TerminalContextSplitOrientation = "kanban.terminal-context-split-orientation.v1",
+	TerminalContextAnchorCardCollapsed = "kanban.terminal-context-anchor-card-collapsed.v1",
+	TerminalContextOverviewLens = "kanban.terminal-context-overview-lens.v1",
 }
 
 export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [
@@ -127,6 +134,10 @@ export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [
 	LocalStorageKey.GitHistoryRefsPanelWidth,
 	LocalStorageKey.GitHistoryCommitsPanelWidth,
 	LocalStorageKey.GitDiffFileTreePanelRatio,
+	LocalStorageKey.TerminalContextSplitRatio,
+	LocalStorageKey.TerminalContextSplitOrientation,
+	LocalStorageKey.TerminalContextAnchorCardCollapsed,
+	LocalStorageKey.TerminalContextOverviewLens,
 ] as const;
 
 function getLocalStorage(): Storage | null {

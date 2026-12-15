@@ -1,5 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { toSessionContextCoreHarnessKind } from "../agent-session-history/session-context-core-transcript-bridge";
+import {
+	materializeSessionProgressiveContextBundleFromSummary,
+	removeReadOnlyProgressiveContextBundleDirectory,
+} from "../agent-session-history/session-progressive-context-bundle";
 import { assertRuntimeAgentIsNotRetired, isRuntimeAgentLaunchSupported } from "../core/agent-catalog";
 import { doesAgentSupportSessionTransport } from "../core/agent-session-transport-selection";
 import type {
@@ -39,6 +44,7 @@ import {
 	resolveTaskConversationSessionMainContextForkSelection,
 } from "../core/session-activity";
 import {
+	isExtractedTaskConversationSessionContext,
 	isForkedTaskConversationSessionContext,
 	resolveRecordedTaskConversationSessionContextSource,
 } from "../core/task-conversation-session-context-source";
@@ -180,26 +186,46 @@ function resolveCreationContextSource(
 	agentId: RuntimeAgentId,
 	creatorId: string,
 ) {
-	const sourceId =
-		input.contextSource === "fresh"
-			? null
-			: input.contextSource === "current_main"
-				? (input.contextSourceTaskConversationSessionId ?? resolveMainTaskConversationSessionId(card))
-				: creatorId;
-	const source = sourceId ? requireSession(sessions, sourceId, input.taskId) : null;
-	if (source) {
-		const selection = resolveTaskConversationSessionMainContextForkSelection({
-			sessionRole: "task_collaborator",
-			workspaceTaskId: input.taskId,
-			launchAgentId: agentId,
-			mainSessionSummary: source,
-			mainSessionWorkingDirectoryPath: source.workspacePath,
-			existingTaskConversationSessionSummaries: Object.values(sessions),
-		});
-		if (selection.forkRejectionReason)
-			throw new Error(selection.forkRejectionReason.replaceAll("主会话", "来源会话"));
+	if (input.contextSource === "fresh") {
+		return { mode: "fresh" as const, sourceId: null, source: null };
 	}
-	return { sourceId, source };
+	if (input.contextSource === "extracted_from_main" || input.contextSource === "extracted_from_creator") {
+		const currentMainSessionId = resolveMainTaskConversationSessionId(card);
+		if (
+			input.contextSource === "extracted_from_main" &&
+			input.contextSourceTaskConversationSessionId &&
+			input.contextSourceTaskConversationSessionId !== currentMainSessionId
+		) {
+			throw new TaskConversationSessionContextSourceChangedError(
+				"当前主会话已切换，不能按旧主会话 ID 提取当前主会话上下文；请刷新后重试。",
+			);
+		}
+		const sourceId = input.contextSource === "extracted_from_main" ? currentMainSessionId : creatorId;
+		const source = requireSession(sessions, sourceId, input.taskId);
+		const sourceAgentId = source.agentNativeConversationSessionIdentity?.sourceAgentId ?? source.agentId;
+		if (!toSessionContextCoreHarnessKind(sourceAgentId)) {
+			throw new Error(`来源会话 Agent（${sourceAgentId ?? "未知"}）暂不支持提取关键上下文。`);
+		}
+		if (!source.agentNativeConversationSessionIdentity?.transcriptPath) {
+			throw new Error("来源会话尚未落盘可读的原生转录记录，无法提取关键上下文。");
+		}
+		return { mode: "extracted" as const, sourceId, source };
+	}
+	const sourceId =
+		input.contextSource === "current_main"
+			? (input.contextSourceTaskConversationSessionId ?? resolveMainTaskConversationSessionId(card))
+			: creatorId;
+	const source = requireSession(sessions, sourceId, input.taskId);
+	const selection = resolveTaskConversationSessionMainContextForkSelection({
+		sessionRole: "task_collaborator",
+		workspaceTaskId: input.taskId,
+		launchAgentId: agentId,
+		mainSessionSummary: source,
+		mainSessionWorkingDirectoryPath: source.workspacePath,
+		existingTaskConversationSessionSummaries: Object.values(sessions),
+	});
+	if (selection.forkRejectionReason) throw new Error(selection.forkRejectionReason.replaceAll("主会话", "来源会话"));
+	return { mode: "fork" as const, sourceId, source };
 }
 
 function sessionStartupFailed(
@@ -496,6 +522,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 			namingInFlight.delete(record.progress.requestId);
 		}
 	};
+	const inFlightExtractedBundleMaterializations = new Map<string, Promise<TaskConversationSessionCreationRecord>>();
 	const assertNotStopped = (store: TaskConversationSessionOperationStore, sessionId: string) => {
 		if (store.explicitlyStoppedSessionIds.includes(sessionId))
 			throw new TaskConversationSessionExecutionProhibitedError("显式 Stop 仍禁止自动执行。");
@@ -591,16 +618,30 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 			record.progress.taskId,
 		);
 		const metadata = record.launchRequest.taskConversationSessionMetadata;
+		const isExtractedContext = isExtractedTaskConversationSessionContext(metadata);
 		const expectedSource = metadata?.contextSourceNativeSessionIdentity;
 		const source = metadata?.contextSourceTaskConversationSessionId
 			? state.sessions[metadata.contextSourceTaskConversationSessionId]
 			: null;
 		if (
-			(expectedSource &&
+			isExtractedContext &&
+			metadata?.contextSourceSelectionAtCreation === "extracted_from_main" &&
+			resolveMainTaskConversationSessionId(card) !== metadata.contextSourceTaskConversationSessionId
+		) {
+			throw new TaskConversationSessionContextSourceChangedError(
+				"当前主会话绑定已变化，原提取上下文请求未启动；请为新的主会话使用新请求键。",
+			);
+		}
+		if (isExtractedContext && !metadata?.extractedContextBundleDirectoryPath?.trim()) {
+			throw new Error("提取上下文包尚未完成落盘，禁止以空路径启动提取上下文侧会话。");
+		}
+		if (
+			!isExtractedContext &&
+			((expectedSource &&
 				(source?.agentNativeConversationSessionIdentity?.nativeSessionId !== expectedSource.nativeSessionId ||
 					source?.agentNativeConversationSessionIdentity?.sourceAgentId !== expectedSource.sourceAgentId)) ||
-			(metadata?.contextSourceSelectionAtCreation === "current_main" &&
-				resolveMainTaskConversationSessionId(card) !== metadata.contextSourceTaskConversationSessionId)
+				(metadata?.contextSourceSelectionAtCreation === "current_main" &&
+					resolveMainTaskConversationSessionId(card) !== metadata.contextSourceTaskConversationSessionId))
 		)
 			throw new TaskConversationSessionContextSourceChangedError(
 				"上下文来源身份或当前主绑定已变化，原请求未复刻；请为新的来源使用新请求键。",
@@ -1013,6 +1054,74 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 						continue;
 					}
 					if (creation.progress.status === "reserved") {
+						const metadata = creation.launchRequest.taskConversationSessionMetadata;
+						if (
+							isExtractedTaskConversationSessionContext(metadata) &&
+							!metadata?.extractedContextBundleDirectoryPath?.trim()
+						) {
+							// 正在建包中的请求由创建调用方接管；若建包期间进程崩溃导致遗留无路径记录，先补齐建包再启动。
+							if (inFlightExtractedBundleMaterializations.has(creation.progress.requestId)) {
+								continue;
+							}
+							const recoveryState = await deps.readState(scope);
+							const sourceSessionId = metadata?.contextSourceTaskConversationSessionId;
+							const sourceSummary = sourceSessionId ? recoveryState.sessions[sourceSessionId] : undefined;
+							if (!sourceSummary) {
+								await operations.update(scope, (nextStore) => {
+									const target = nextStore.creations.find(
+										(entry) => entry.progress.requestId === creation.progress.requestId,
+									);
+									if (target) {
+										target.progress.status = "failed";
+										target.progress.notice = "提取上下文包恢复失败：来源会话不可用。";
+									}
+								});
+								continue;
+							}
+							const recoveredPromise = (async (): Promise<TaskConversationSessionCreationRecord> => {
+								let recoveredBundleDir: string | null = null;
+								try {
+									const bundle = await materializeSessionProgressiveContextBundleFromSummary({
+										workspaceId: scope.workspaceId,
+										taskId: creation.progress.taskId,
+										sourceSummary,
+										bundleId: creation.progress.taskConversationSessionId,
+										makeReadOnly: true,
+										nowMs: creation.progress.createdAt,
+									});
+									recoveredBundleDir = bundle.bundleDirectoryPath;
+									return await operations.update(scope, (nextStore) => {
+										const target = nextStore.creations.find(
+											(entry) => entry.progress.requestId === creation.progress.requestId,
+										);
+										if (target?.launchRequest.taskConversationSessionMetadata) {
+											target.launchRequest.taskConversationSessionMetadata.extractedContextBundleDirectoryPath =
+												bundle.bundleDirectoryPath;
+											target.launchRequest.taskConversationSessionMetadata.extractedContextAsOf =
+												bundle.asOf;
+											target.launchRequest.taskConversationSessionMetadata.extractedContextProfile =
+												bundle.profile;
+											return target;
+										}
+										return creation;
+									});
+								} catch (error) {
+									if (recoveredBundleDir) {
+										await removeReadOnlyProgressiveContextBundleDirectory(recoveredBundleDir);
+									}
+									throw error;
+								}
+							})();
+							inFlightExtractedBundleMaterializations.set(creation.progress.requestId, recoveredPromise);
+							let recoveredCreation: TaskConversationSessionCreationRecord;
+							try {
+								recoveredCreation = await recoveredPromise;
+							} finally {
+								inFlightExtractedBundleMaterializations.delete(creation.progress.requestId);
+							}
+							await launch(scope, recoveredCreation);
+							continue;
+						}
 						await launch(scope, creation);
 						continue;
 					}
@@ -1487,11 +1596,15 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 				if (!agentId || !isRuntimeAgentLaunchSupported(agentId)) throw new Error("所选 Agent 不支持启动。");
 				if (input.sessionRole === "by_the_way" && !["claude", "codex"].includes(agentId))
 					throw new Error("所选 Agent 不支持只读 By the way。");
-				const { sourceId, source } = resolveCreationContextSource(input, card, state.sessions, agentId, creatorId);
+				const {
+					mode: contextSourceMode,
+					sourceId,
+					source,
+				} = resolveCreationContextSource(input, card, state.sessions, agentId, creatorId);
+				const resolvedSettings = await resolveStartupSettings(scope, input, agentId);
 				const createdAt = now();
 				const requestId = randomUUID();
 				const sessionId = `task-conversation-session-${randomUUID()}`;
-				const resolvedSettings = await resolveStartupSettings(scope, input, agentId);
 				const taskAgentPermissionMode = resolvedSettings.effectiveTaskAgentPermissionMode.value;
 				const terminalAgentModelOverrideSettings =
 					resolvedSettings.modelId.value && ["claude", "codex", "cursor", "kimi", "omp"].includes(agentId)
@@ -1527,9 +1640,14 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 						sideSessionCreatedAt: createdAt,
 						taskConversationSessionRole: input.sessionRole,
 						taskConversationSessionRoleAtCreation: input.sessionRole,
-						taskConversationSessionContextSource: source
-							? "forked_from_conversation_session"
-							: "started_from_scratch",
+						taskConversationSessionContextSource:
+							contextSourceMode === "extracted"
+								? input.contextSource === "extracted_from_main"
+									? "extracted_from_main_session"
+									: "extracted_from_creator_session"
+								: source
+									? "forked_from_conversation_session"
+									: "started_from_scratch",
 						parentTaskConversationSessionId: sourceId,
 						mainSessionOriginTurnNumber:
 							sourceId !== null && sourceId === mainSessionId
@@ -1566,7 +1684,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 						},
 					},
 				};
-				const record = await operations.update(scope, (store) => {
+				const reservation = await operations.update(scope, (store) => {
 					const previous = store.creations.find(
 						(entry) =>
 							entry.progress.taskId === input.taskId &&
@@ -1576,10 +1694,10 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 					if (previous) {
 						if (previous.requestFingerprint !== fingerprint)
 							throw new TaskConversationSessionIdempotencyConflictError(previous.progress);
-						return previous;
+						return { record: previous, isNewlyReserved: false };
 					}
 					assertNotStopped(store, creatorId);
-					const record: TaskConversationSessionCreationRecord = {
+					const reservedRecord: TaskConversationSessionCreationRecord = {
 						progress: {
 							requestId,
 							taskId: card.id,
@@ -1608,9 +1726,68 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 								},
 						recoveryEvidence: emptyTaskConversationSessionRecoveryEvidence(),
 					};
-					store.creations.push(record);
-					return record;
+					store.creations.push(reservedRecord);
+					return { record: reservedRecord, isNewlyReserved: true };
 				});
+				let record = reservation.record;
+				if (reservation.isNewlyReserved && contextSourceMode === "extracted" && source) {
+					const materializePromise = (async (): Promise<TaskConversationSessionCreationRecord> => {
+						let materializedBundleDir: string | null = null;
+						try {
+							const extractedBundle = await materializeSessionProgressiveContextBundleFromSummary({
+								workspaceId: scope.workspaceId,
+								taskId: card.id,
+								sourceSummary: source,
+								bundleId: record.progress.taskConversationSessionId,
+								makeReadOnly: true,
+								nowMs: createdAt,
+							});
+							materializedBundleDir = extractedBundle.bundleDirectoryPath;
+							const updatedRecord = await operations.update(scope, (store) => {
+								const target = store.creations.find(
+									(entry) => entry.progress.requestId === record.progress.requestId,
+								);
+								if (target?.launchRequest.taskConversationSessionMetadata) {
+									target.launchRequest.taskConversationSessionMetadata.extractedContextBundleDirectoryPath =
+										extractedBundle.bundleDirectoryPath;
+									target.launchRequest.taskConversationSessionMetadata.extractedContextAsOf =
+										extractedBundle.asOf;
+									target.launchRequest.taskConversationSessionMetadata.extractedContextProfile =
+										extractedBundle.profile;
+									return target;
+								}
+								return record;
+							});
+							return updatedRecord;
+						} catch (error) {
+							if (materializedBundleDir) {
+								await removeReadOnlyProgressiveContextBundleDirectory(materializedBundleDir);
+							}
+							await operations
+								.update(scope, (store) => {
+									const idx = store.creations.findIndex(
+										(entry) => entry.progress.requestId === record.progress.requestId,
+									);
+									if (idx >= 0) {
+										store.creations.splice(idx, 1);
+									}
+								})
+								.catch(() => undefined);
+							throw error;
+						}
+					})();
+					inFlightExtractedBundleMaterializations.set(record.progress.requestId, materializePromise);
+					try {
+						record = await materializePromise;
+					} finally {
+						inFlightExtractedBundleMaterializations.delete(record.progress.requestId);
+					}
+				} else if (!reservation.isNewlyReserved) {
+					const pendingMaterialization = inFlightExtractedBundleMaterializations.get(record.progress.requestId);
+					if (pendingMaterialization) {
+						record = await pendingMaterialization;
+					}
+				}
 				await launch(scope, record);
 				void reconcileName(scope, record).catch(() => undefined);
 				const progress =

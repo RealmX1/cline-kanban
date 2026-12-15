@@ -161,6 +161,7 @@ describe("Action 分组与原切换面板逐项一致", () => {
 			"running",
 			"waiting_automatic_recovery",
 			"waiting_owned_background_work",
+			"interrupted",
 			"prompt_cache_warm",
 			"remaining",
 			"shelved",
@@ -168,10 +169,47 @@ describe("Action 分组与原切换面板逐项一致", () => {
 		]);
 		expect(keysOf(sections, "pinned")).toEqual(legacyKeys(legacy.pinnedEntries));
 		expect(keysOf(sections, "running")).toEqual(legacyKeys(legacy.runningEntries));
+		expect(keysOf(sections, "interrupted")).toEqual(legacyKeys(legacy.interruptedEntries));
 		expect(keysOf(sections, "prompt_cache_warm")).toEqual(legacyKeys(legacy.promptCacheWarmAwaitingUserEntries));
 		expect(keysOf(sections, "remaining")).toEqual(legacyKeys(legacy.remainingSection.entries));
 		expect(keysOf(sections, "shelved")).toEqual(legacyKeys(legacy.shelvedEntries));
 		expect(findViewingSystemSection(sections, "pinned")?.membership).toBe("copy_of_main_rows");
+	});
+
+	it("工作中途打断进入独立 interrupted 分区而不进缓存仍热，且不影响 Stage 分区的真实阶段归属", () => {
+		const interruptedEntry = inProject(
+			"ws-a",
+			makeEntry("mid-interrupted", {
+				columnId: "in_progress",
+				turnOwner: "user",
+				liveness: "interrupted",
+				userTurnKind: "interrupted",
+				lastMainAgentConversationModelRequestDispatchObservation: {
+					observedAtMs: NOW_MS - MINUTE_MS,
+					evidenceKind: "post_tool_use_hook_event",
+				},
+			}),
+		);
+		const errorEntry = inProject(
+			"ws-a",
+			makeEntry("mid-error", {
+				columnId: "in_progress",
+				turnOwner: "user",
+				liveness: "failed",
+				userTurnKind: "error",
+				lastMainAgentConversationModelRequestDispatchObservation: {
+					observedAtMs: NOW_MS - MINUTE_MS,
+					evidenceKind: "post_tool_use_hook_event",
+				},
+			}),
+		);
+		const actionSections = group("action_grouping", [interruptedEntry, errorEntry]);
+		expect(keysOf(actionSections, "interrupted").sort()).toEqual(["ws-a:mid-error", "ws-a:mid-interrupted"]);
+		expect(keysOf(actionSections, "prompt_cache_warm")).toEqual([]);
+		expect(keysOf(actionSections, "running")).toEqual([]);
+
+		const stageSections = group("task_stage_grouping", [interruptedEntry, errorEntry]);
+		expect(keysOf(stageSections, "in_progress").sort()).toEqual(["ws-a:mid-error", "ws-a:mid-interrupted"]);
 	});
 });
 

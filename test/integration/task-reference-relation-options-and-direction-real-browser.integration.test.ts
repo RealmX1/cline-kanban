@@ -10,6 +10,7 @@ import { loadWorkspaceState, saveWorkspaceState } from "../../src/state/workspac
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { Browser, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -90,7 +91,7 @@ it.skipIf(!packagedCliPath)(
 		mkdirSync(binaryDirectory, { recursive: true });
 		writeFileSync(
 			join(binaryDirectory, "claude"),
-			`#!${process.execPath}\nif(process.argv.includes('--help'))process.stdout.write('--settings --session-id --model');else process.stdout.write('2.1.0 (Claude Code)\\n');\n`,
+			`${nodeScriptHeader()}\nif(process.argv.includes('--help'))process.stdout.write('--settings --session-id --model');else process.stdout.write('2.1.0 (Claude Code)\\n');\n`,
 			{ mode: 0o700 },
 		);
 		Object.assign(environment, {

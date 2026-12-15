@@ -10,14 +10,22 @@ vi.mock("../../../src/diagnostics/tui-freeze-logger.js", () => ({
 }));
 
 import { type RuntimeTaskSessionSummary, runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
-import { isAwaitingUserReviewTurn, resolveSessionFacets } from "../../../src/core/session-activity";
+import {
+	isAwaitingUserReviewTurn,
+	isSessionInterruptedMidWork,
+	isSessionReadyForUserOrOrchestratorReview,
+	resolveSessionFacets,
+} from "../../../src/core/session-activity";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 
 // `sessions.json` 只在 graceful shutdown 落盘，落的是那一刻的 liveness/pid 快照。运行时重启会带走全部
-// 子进程，却没有任何一方观察到它们的 exit 事件，于是磁盘上的 `live` 永久留存（实测曾累积到 88 条声称
-// live、仅 5 条进程真实存在）。本套件锁定 hydrateFromRecord 的运行态对账：**凡是声称仍挂着活 agent 进程
-// 的重建会话一律归零为 idle**——重建条目恒 active: null，manager 没有任何路径能认领一个外部 pid，故那条
-// 声称按构造不可恢复；判据刻意不看 pid 是否还在（pid 会被复用，存在性是弱判据）。
+// 进程内子进程，却没有任何一方观察到它们的 exit 事件，于是磁盘上的 `live` 会残留。
+// 本套件锁定 hydrateFromRecord 的运行态对账：
+// - 声称仍挂着活 agent 进程且回合归 agent（running / retrying）的重建会话一律标为 `user/interrupted/interrupted`
+//   并清空 pid / connectionRetry / activeBackgroundWork（不归零为 idle，也不进入待审 review）；
+// - 声称挂着活进程但回合已归 user（如 awaiting_review / question）的重建会话降级为 `liveness=exited`、pid=null，
+//   保留健康的用户回合语义；
+// - 判据刻意不看 pid 是否还在（pid 会被复用，存在性是弱判据）。
 // 反向边界同样锁死：合法的「进程已退仍等人审」（liveness=exited、pid=null）、Cline SDK 的无-pid 会话、
 // 以及已落终止态（interrupted 等）的会话一律不动。
 
@@ -82,20 +90,21 @@ describe("TerminalSessionManager.hydrateFromRecord 运行态对账", () => {
 		expect(recovered?.pid).toBeNull();
 		expect(recovered && resolveSessionFacets(recovered).liveness).toBe("none");
 	});
-	it("声称 live 且 pid 已不存在的会话，重建时归零为 idle 并清空进程字段", () => {
+	it("声称 live 且 pid 已不存在的 agent 回合，重建时标记为 interrupted 并清空进程与连接字段", () => {
 		tuiFreezeWarnings.length = 0;
 		const persisted = createPersistedSummary();
 
 		const hydrated = hydrateOne(persisted);
 
 		expect(resolveSessionFacets(hydrated)).toEqual({
-			turnOwner: null,
-			liveness: "none",
-			userTurnKind: null,
+			turnOwner: "user",
+			liveness: "interrupted",
+			userTurnKind: "interrupted",
 		});
+		expect(isSessionInterruptedMidWork(resolveSessionFacets(hydrated))).toBe(true);
+		expect(isSessionReadyForUserOrOrchestratorReview(resolveSessionFacets(hydrated))).toBe(false);
 		expect(hydrated.pid).toBeNull();
-		expect(hydrated.startedAt).toBeNull();
-		expect(hydrated.lastOutputAt).toBeNull();
+		expect(hydrated.reviewReason).toBe("interrupted");
 		expect(hydrated.exitCode).toBeNull();
 		// agentId 有意保留：canRefresh / 恢复路径靠它路由到正确的 agent 类型。
 		expect(hydrated.agentId).toBe("claude");
@@ -106,35 +115,38 @@ describe("TerminalSessionManager.hydrateFromRecord 运行态对账", () => {
 		expect(persisted.pid).toBe(PID_ABOVE_EVERY_PLATFORM_MAXIMUM);
 	});
 
-	it("对账方向是取消 in_progress→review 的计入，绝不制造它", () => {
-		// 僵尸的典型形态：turnOwner=user + liveness=live，正被 live-session overlay 从 in_progress 计入 review。
+	it("声称 live 的用户回合（awaiting_review）重建时降级为 exited 并清 pid，保留待审语义且不再冒充活进程", () => {
 		const persisted = createPersistedSummary({ state: "awaiting_review", reviewReason: "hook" });
 		expect(isAwaitingUserReviewTurn(resolveSessionFacets(persisted))).toBe(true);
 
 		const hydrated = hydrateOne(persisted);
 
-		// 归零后不再是待审回合 → overlay 不再把它挪进 review 计数。
-		expect(isAwaitingUserReviewTurn(resolveSessionFacets(hydrated))).toBe(false);
-		expect(hydrated.reviewReason).toBeNull();
+		expect(resolveSessionFacets(hydrated)).toEqual({
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+		});
+		expect(hydrated.pid).toBeNull();
+		expect(hydrated.reviewReason).toBe("hook");
+		expect(isSessionReadyForUserOrOrchestratorReview(resolveSessionFacets(hydrated))).toBe(true);
 	});
 
-	it("pid 恰好仍被某个进程占用也照样归零：判据不是 PID 存在性，而是重建条目按构造不可认领", () => {
+	it("pid 恰好仍被某个进程占用也照样标记 interrupted：判据不是 PID 存在性，而是重建条目按构造不可认领", () => {
 		// process.pid 必定存活（就是本测试进程自己），正是 PID 复用后「探测成功却不是本会话 agent」的形态。
-		// 重建条目恒 active: null，manager 无法把这个 pid 认领回来，故它与已消失的 pid 同归零。
+		// 重建条目恒 active: null，manager 无法把这个 pid 认领回来，故它与已消失的 pid 同记为 interrupted。
 		const persisted = createPersistedSummary({ pid: process.pid });
 
 		const hydrated = hydrateOne(persisted);
 
 		expect(resolveSessionFacets(hydrated)).toEqual({
-			turnOwner: null,
-			liveness: "none",
-			userTurnKind: null,
+			turnOwner: "user",
+			liveness: "interrupted",
+			userTurnKind: "interrupted",
 		});
 		expect(hydrated.pid).toBeNull();
-		expect(hydrated.workspacePath).toBeNull();
 	});
 
-	it("connectionRetry 中的会话（liveness=retrying）同样归零，并清掉重连中渲染", () => {
+	it("connectionRetry 中的会话（liveness=retrying）同样记为 interrupted，并清掉重连中渲染", () => {
 		const persisted = createPersistedSummary({
 			connectionRetry: {
 				status: "retrying",
@@ -148,7 +160,11 @@ describe("TerminalSessionManager.hydrateFromRecord 运行态对账", () => {
 
 		const hydrated = hydrateOne(persisted);
 
-		expect(resolveSessionFacets(hydrated).liveness).toBe("none");
+		expect(resolveSessionFacets(hydrated)).toEqual({
+			turnOwner: "user",
+			liveness: "interrupted",
+			userTurnKind: "interrupted",
+		});
 		expect(hydrated.connectionRetry ?? null).toBeNull();
 	});
 

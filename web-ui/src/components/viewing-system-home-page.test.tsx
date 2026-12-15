@@ -599,4 +599,52 @@ describe("ViewingSystemHomePage", () => {
 		expect(compactRowOf("local1")?.dataset.taskCardOwningKanbanInstance).toBeUndefined();
 		expect(compactRowOf("local1")?.className).toContain("ring-1");
 	});
+
+	it("首页顶栏运行数与 Stage 列头使用统一口径：纳入 Validation 运行任务并标注安静与中断分解", () => {
+		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects, "task_stage_grouping");
+		const host = makeHost({
+			projects: [
+				makeProject("project-a", [
+					makeEntry("active-in-progress", {
+						columnId: "in_progress",
+						turnOwner: "agent",
+						liveness: "live",
+						lastConversationProgressObservation: {
+							observedAtMs: NOW_MS - 30_000,
+							evidenceKind: "agent_lifecycle_hook_event",
+						},
+					}),
+					makeEntry("quiet-in-validation", {
+						columnId: "validation",
+						turnOwner: "agent",
+						liveness: "live",
+						agentProcessStartedAt: NOW_MS - 30 * 60_000,
+						lastConversationProgressObservation: {
+							observedAtMs: NOW_MS - 20 * 60_000,
+							evidenceKind: "agent_lifecycle_hook_event",
+						},
+					}),
+					makeEntry("interrupted-in-progress", {
+						columnId: "in_progress",
+						turnOwner: "user",
+						liveness: "interrupted",
+						userTurnKind: "interrupted",
+					}),
+				]),
+			],
+		});
+		renderBoard(host);
+		expect(container.textContent).toContain("2 live");
+		const inProgressColumn = container.querySelector<HTMLElement>(
+			'[data-testid="cross-project-task-switcher-section-in-progress"]',
+		);
+		expect(inProgressColumn?.textContent).toContain("· 1 live");
+		expect(inProgressColumn?.textContent).toContain("· 1 中断");
+		expect(inProgressColumn?.textContent).toContain("工作中途被打断");
+		const validationColumn = container.querySelector<HTMLElement>(
+			'[data-testid="cross-project-task-switcher-section-validation"]',
+		);
+		expect(validationColumn?.textContent).toContain("· 1 live");
+		expect(validationColumn?.textContent).toContain("静默 20m");
+	});
 });

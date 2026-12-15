@@ -33,6 +33,8 @@ const {
 	mockIsRefreshing,
 	mockExitCodexPlanMode,
 	mockShowAppToast,
+	mockFetchTaskConversationHistoryPage,
+	mockReadCachedTaskConversationHistory,
 } = vi.hoisted(() => ({
 	mockRefreshTerminal: vi.fn(async () => {}),
 	mockResyncTerminalView: vi.fn(async () => {}),
@@ -45,6 +47,13 @@ const {
 	mockIsRefreshing: vi.fn(() => false),
 	mockExitCodexPlanMode: vi.fn<() => Promise<RuntimeExitCodexTaskConversationSessionPlanModeResponse>>(),
 	mockShowAppToast: vi.fn(),
+	mockFetchTaskConversationHistoryPage: vi.fn(async () => ({
+		availability: "available" as const,
+		messages: [{ id: "native", role: "assistant" as const, content: "终端画面之外的原生转录", createdAt: 1 }],
+		nextCursor: null,
+		notice: null,
+	})),
+	mockReadCachedTaskConversationHistory: vi.fn(async () => null),
 }));
 
 vi.mock("@/runtime/trpc-client", () => ({
@@ -84,12 +93,8 @@ vi.mock("@/terminal/use-persistent-terminal-session", () => ({
 }));
 
 vi.mock("@/runtime/task-conversation-history-query", () => ({
-	fetchTaskConversationHistoryPage: async () => ({
-		availability: "available",
-		messages: [{ id: "native", role: "assistant", content: "终端画面之外的原生转录", createdAt: 1 }],
-		nextCursor: null,
-		notice: null,
-	}),
+	fetchTaskConversationHistoryPage: mockFetchTaskConversationHistoryPage,
+	readCachedTaskConversationHistory: mockReadCachedTaskConversationHistory,
 }));
 
 vi.mock("@/hooks/use-is-mobile", () => ({
@@ -628,7 +633,8 @@ describe("AgentTerminalPanel", () => {
 		expect(
 			container
 				.querySelector("[data-task-conversation-transcript-document-reader]")
-				?.parentElement?.classList.contains("hidden"),
+				?.closest("[data-terminal-context-split-pane]")
+				?.classList.contains("hidden"),
 		).toBe(true);
 	});
 
@@ -647,7 +653,7 @@ describe("AgentTerminalPanel", () => {
 		expect(container.querySelector("[data-task-conversation-transcript-document-reader]")).toBeNull();
 	});
 
-	it("快捷输入聚焦先关闭阅读覆盖层，再交给当前终端输入入口", () => {
+	it("快捷输入聚焦在 context_only 态自动退回 split 露出终端输入，split 态保持对开不强关", () => {
 		const shortcutInputFocusHandleRef = createRef<AgentInputShortcutInsertionFocusHandle>();
 		act(() => {
 			root.render(
@@ -664,19 +670,31 @@ describe("AgentTerminalPanel", () => {
 		act(() => {
 			container.querySelector<HTMLButtonElement>('[aria-label="以文档阅读会话记录"]')?.click();
 		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("context_only");
 		expect(container.querySelector('[aria-label="搜索已加载记录"]')).not.toBeNull();
 		mockFocusTerminalInputAfterShortcutInsertion.mockImplementationOnce(() => {
 			expect(
-				container
-					.querySelector("[data-task-conversation-transcript-document-reader]")
-					?.parentElement?.classList.contains("hidden"),
-			).toBe(true);
+				container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+			).toBe("split");
+			expect(container.querySelector("[data-terminal-live-split-pane]")?.classList.contains("hidden")).toBe(false);
+			expect(container.querySelector("[data-terminal-context-split-pane]")?.classList.contains("hidden")).toBe(
+				false,
+			);
 			return true;
 		});
 		act(() => {
 			expect(shortcutInputFocusHandleRef.current?.focusAgentInputAfterShortcutInsertion()).toBe(true);
 		});
 		expect(mockFocusTerminalInputAfterShortcutInsertion).toHaveBeenCalledOnce();
+		// 已在 split 态时再次快捷插入：保持 split 不强制关闭摘要对照
+		act(() => {
+			expect(shortcutInputFocusHandleRef.current?.focusAgentInputAfterShortcutInsertion()).toBe(true);
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("split");
 		expect(mockTerminalInput).not.toHaveBeenCalled();
 	});
 
@@ -1984,5 +2002,387 @@ describe("Focus View 独立重启按钮与终端重启快捷键（⌃⌥R / Ctrl
 		} finally {
 			outsideTextarea.remove();
 		}
+	});
+
+	it("支持 Focus View 一级入口展开三态对开、双窗格各自独显，且与宿主全屏 isExpanded 严格正交", async () => {
+		const onToggleExpand = vi.fn();
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-split-1"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-split-1")}
+						showSessionToolbar={false}
+						headerInformationContent={<span data-testid="focus-info">Focus Header</span>}
+						isExpanded={false}
+						onToggleExpand={onToggleExpand}
+						taskOverview={{
+							title: "终端三态对开验证任务",
+							taskDescription: "用于验证对开与独显的正交性。",
+							initialPrompt: "请支持面板内左右对开和单窗格独显。",
+						}}
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		// 默认 terminal_only：未激活历史面板，Focus View 一级工具栏直接可见对开按钮
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("terminal_only");
+		expect(container.querySelector("[data-terminal-context-split-pane]")).toBeNull();
+		const splitToggle = container.querySelector<HTMLButtonElement>("[data-terminal-context-split-toggle]");
+		expect(splitToggle).not.toBeNull();
+
+		// 点击展开 split：左侧任务锚点+缩略面板、中间分隔条、右侧实时终端+24px 子标题条同时出现
+		await act(async () => {
+			splitToggle?.click();
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("split");
+		expect(container.querySelector("[data-terminal-context-split-pane]")?.classList.contains("hidden")).toBe(false);
+		expect(container.querySelector("[data-terminal-live-split-pane]")?.classList.contains("hidden")).toBe(false);
+		expect(container.querySelector("[data-terminal-split-subpane-header]")).not.toBeNull();
+		expect(container.textContent).toContain("终端三态对开验证任务");
+		expect(onToggleExpand).not.toHaveBeenCalled();
+
+		// 从 split 点击 GUI 窗格「只显示此面板」→ context_only（xterm 仍保留挂载但 hidden）
+		await act(async () => {
+			container.querySelector<HTMLButtonElement>("[data-context-pane-solo-button]")?.click();
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("context_only");
+		expect(container.querySelector("[data-terminal-live-split-pane]")?.classList.contains("hidden")).toBe(true);
+		expect(container.querySelector(".kb-terminal-container")).not.toBeNull();
+		expect(onToggleExpand).not.toHaveBeenCalled();
+
+		// 外部宿主全屏状态 isExpanded 变化不影响面板内三态
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-split-1"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-split-1")}
+						showSessionToolbar={false}
+						headerInformationContent={<span data-testid="focus-info">Focus Header</span>}
+						isExpanded
+						onToggleExpand={onToggleExpand}
+						taskOverview={{
+							title: "终端三态对开验证任务",
+							taskDescription: "用于验证对开与独显的正交性。",
+							initialPrompt: "请支持面板内左右对开和单窗格独显。",
+						}}
+					/>
+				</TooltipProvider>,
+			);
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("context_only");
+
+		// 点击「恢复对开」回到 split，再点击 Terminal 子窗格「只显示终端」回到 terminal_only（摘要面板保活 hidden）
+		await act(async () => {
+			container.querySelector<HTMLButtonElement>("[data-context-pane-restore-split-button]")?.click();
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("split");
+		await act(async () => {
+			container.querySelector<HTMLButtonElement>("[data-terminal-pane-solo-button]")?.click();
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("terminal_only");
+		expect(container.querySelector("[data-terminal-context-split-pane]")?.classList.contains("hidden")).toBe(true);
+		expect(onToggleExpand).not.toHaveBeenCalled();
+	});
+
+	it("响应 Ctrl+Alt+S / Ctrl+Alt+D 热键切换三态，且在摘要搜索框输入时忽略热键", async () => {
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-hotkey-1"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-hotkey-1")}
+						showSessionToolbar
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		const dispatchCtrlAlt = (key: string, code: string, target: EventTarget = document.body) => {
+			const event = new KeyboardEvent("keydown", {
+				ctrlKey: true,
+				altKey: true,
+				key,
+				code,
+				bubbles: true,
+				cancelable: true,
+			});
+			act(() => {
+				target.dispatchEvent(event);
+			});
+			return event;
+		};
+
+		// Ctrl+Alt+S: terminal_only -> split
+		const openSplitEvent = dispatchCtrlAlt("s", "KeyS");
+		expect(openSplitEvent.defaultPrevented).toBe(true);
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("split");
+
+		// 焦点在摘要搜索输入框内时忽略热键
+		const searchInput = container.querySelector<HTMLInputElement>('input[type="search"]');
+		expect(searchInput).not.toBeNull();
+		const ignoredEvent = dispatchCtrlAlt("s", "KeyS", searchInput!);
+		expect(ignoredEvent.defaultPrevented).toBe(false);
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("split");
+
+		// Ctrl+Alt+D: split -> context_only -> split
+		dispatchCtrlAlt("d", "KeyD");
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("context_only");
+		dispatchCtrlAlt("d", "KeyD");
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("split");
+
+		// Ctrl+Alt+S: split -> terminal_only
+		dispatchCtrlAlt("s", "KeyS");
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("terminal_only");
+	});
+
+	it("空终端恢复提示在 split 态局部化于终端子窗格内，不遮挡左侧摘要对照", async () => {
+		mockHasRenderedAnyTerminalContent.mockReturnValue(false);
+		try {
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="task-empty-split"
+							workspaceId="workspace-1"
+							summary={{
+								...createSummary("codex", "task-empty-split"),
+								state: "idle",
+								turnOwner: null,
+								liveness: "exited",
+								pid: null,
+							}}
+							showSessionToolbar
+							taskOverview={{ title: "已退出任务的回溯" }}
+						/>
+					</TooltipProvider>,
+				);
+			});
+
+			await act(async () => {
+				container.querySelector<HTMLButtonElement>("[data-terminal-context-split-toggle]")?.click();
+			});
+			const contextPane = container.querySelector("[data-terminal-context-split-pane]");
+			const liveTerminalPane = container.querySelector("[data-terminal-live-split-pane]");
+			expect(contextPane?.classList.contains("hidden")).toBe(false);
+			expect(contextPane?.textContent).toContain("已退出任务的回溯");
+			expect(liveTerminalPane?.textContent).toContain("Restart terminal session");
+			expect(contextPane?.textContent).not.toContain("Restart terminal session");
+		} finally {
+			mockHasRenderedAnyTerminalContent.mockReturnValue(true);
+		}
+	});
+
+	it("移动端 split 态使用上下布局、支持抽屉高度预设切换与触控拖拽分隔条", async () => {
+		mockUseIsMobile.mockReturnValue(true);
+		window.localStorage.clear();
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-mobile-split"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-mobile-split")}
+						showSessionToolbar
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		await act(async () => {
+			container.querySelector<HTMLButtonElement>("[data-terminal-context-split-toggle]")?.click();
+		});
+		const body = container.querySelector<HTMLDivElement>("[data-terminal-pane-view-mode]");
+		expect(body?.getAttribute("data-terminal-pane-view-mode")).toBe("split");
+		expect(body?.getAttribute("data-terminal-split-orientation")).toBe("top_bottom");
+
+		// 移动端抽屉高度预设切换按钮（加高 ↔ 紧凑）
+		const heightToggle = container.querySelector<HTMLButtonElement>("[data-mobile-drawer-height-toggle]");
+		expect(heightToggle).not.toBeNull();
+		expect(heightToggle?.textContent).toContain("加高");
+		await act(async () => {
+			heightToggle?.click();
+		});
+		expect(container.querySelector<HTMLButtonElement>("[data-mobile-drawer-height-toggle]")?.textContent).toContain(
+			"紧凑",
+		);
+
+		// 分隔条具备触控拖动能力（touch-none + touchstart 弹出参考线 + touchend 提交比例）
+		const separator = container.querySelector<HTMLDivElement>('[role="separator"]');
+		expect(separator).not.toBeNull();
+		expect(separator?.className).toContain("touch-none");
+		Object.defineProperty(body, "getBoundingClientRect", {
+			value: () => ({ left: 0, top: 0, width: 390, height: 640, right: 390, bottom: 640 }),
+			configurable: true,
+		});
+		const touchStartEvent = new Event("touchstart", { bubbles: true, cancelable: true });
+		Object.defineProperty(touchStartEvent, "touches", {
+			value: {
+				length: 1,
+				0: { identifier: 1, clientX: 100, clientY: 260 },
+				item: (index: number) => (index === 0 ? { identifier: 1, clientX: 100, clientY: 260 } : null),
+			},
+		});
+		act(() => {
+			separator?.dispatchEvent(touchStartEvent);
+		});
+		expect(container.querySelector("[data-terminal-split-drag-preview-guide]")).not.toBeNull();
+
+		const touchEndEvent = new Event("touchend", { bubbles: true, cancelable: true });
+		Object.defineProperty(touchEndEvent, "touches", { value: { length: 0, item: () => null } });
+		Object.defineProperty(touchEndEvent, "changedTouches", {
+			value: {
+				length: 1,
+				0: { identifier: 1, clientX: 100, clientY: 210 },
+				item: (index: number) => (index === 0 ? { identifier: 1, clientX: 100, clientY: 210 } : null),
+			},
+		});
+		act(() => {
+			window.dispatchEvent(touchEndEvent);
+		});
+		expect(container.querySelector("[data-terminal-split-drag-preview-guide]")).toBeNull();
+
+		// 双指场景（一指按终端 id=10，二指拖分隔条 id=20）+ touchcancel 不得持久化已中断的拖动手势
+		const ratioBeforeCancel = window.localStorage.getItem("kanban.terminal-context-split-ratio.v1");
+		const twoFingerStart = new Event("touchstart", { bubbles: true, cancelable: true });
+		Object.defineProperty(twoFingerStart, "touches", {
+			value: {
+				length: 2,
+				0: { identifier: 10, clientX: 50, clientY: 500 },
+				1: { identifier: 20, clientX: 100, clientY: 250 },
+				item: (index: number) =>
+					index === 0
+						? { identifier: 10, clientX: 50, clientY: 500 }
+						: index === 1
+							? { identifier: 20, clientX: 100, clientY: 250 }
+							: null,
+			},
+		});
+		Object.defineProperty(twoFingerStart, "changedTouches", {
+			value: {
+				length: 1,
+				0: { identifier: 20, clientX: 100, clientY: 250 },
+				item: (index: number) => (index === 0 ? { identifier: 20, clientX: 100, clientY: 250 } : null),
+			},
+		});
+		act(() => {
+			separator?.dispatchEvent(twoFingerStart);
+		});
+		expect(container.querySelector("[data-terminal-split-drag-preview-guide]")).not.toBeNull();
+
+		// 系统取消二指（id=20）手势时，隐藏参考线且不得改写已持久化比例
+		const touchCancelEvent = new Event("touchcancel", { bubbles: true, cancelable: true });
+		Object.defineProperty(touchCancelEvent, "touches", {
+			value: {
+				length: 1,
+				0: { identifier: 10, clientX: 50, clientY: 500 },
+				item: (index: number) => (index === 0 ? { identifier: 10, clientX: 50, clientY: 500 } : null),
+			},
+		});
+		Object.defineProperty(touchCancelEvent, "changedTouches", {
+			value: {
+				length: 1,
+				0: { identifier: 20, clientX: 100, clientY: 160 },
+				item: (index: number) => (index === 0 ? { identifier: 20, clientX: 100, clientY: 160 } : null),
+			},
+		});
+		act(() => {
+			window.dispatchEvent(touchCancelEvent);
+		});
+		expect(container.querySelector("[data-terminal-split-drag-preview-guide]")).toBeNull();
+		expect(window.localStorage.getItem("kanban.terminal-context-split-ratio.v1")).toBe(ratioBeforeCancel);
+	});
+
+	it("在 split 态切换任务或主侧会话（含 A → B → A 往返）时，新会话首帧即归位 terminal_only 且不提前读取缓存或复活旧对开态", async () => {
+		mockFetchTaskConversationHistoryPage.mockClear();
+		mockReadCachedTaskConversationHistory.mockClear();
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-session-A"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-session-A")}
+						showSessionToolbar
+					/>
+				</TooltipProvider>,
+			);
+		});
+		await act(async () => {
+			container.querySelector<HTMLButtonElement>("[data-terminal-context-split-toggle]")?.click();
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("split");
+		const readsAfterA = mockReadCachedTaskConversationHistory.mock.calls.length;
+		const fetchesAfterA = mockFetchTaskConversationHistoryPage.mock.calls.length;
+		expect(readsAfterA + fetchesAfterA).toBeGreaterThan(0);
+
+		// 直接切到会话 B：新会话未手动展开前不得发出任何 L2 缓存读取或网络请求
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-session-B"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-session-B")}
+						showSessionToolbar
+					/>
+				</TooltipProvider>,
+			);
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("terminal_only");
+		expect(container.querySelector("[data-terminal-context-split-pane]")).toBeNull();
+		expect(mockReadCachedTaskConversationHistory.mock.calls.length).toBe(readsAfterA);
+		expect(mockFetchTaskConversationHistoryPage.mock.calls.length).toBe(fetchesAfterA);
+
+		// 从 B 切回 A：必须保持 terminal_only，不得复活切换前 A 的旧 split 状态
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-session-A"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-session-A")}
+						showSessionToolbar
+					/>
+				</TooltipProvider>,
+			);
+		});
+		expect(
+			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+		).toBe("terminal_only");
+		expect(container.querySelector("[data-terminal-context-split-pane]")).toBeNull();
+		expect(mockReadCachedTaskConversationHistory.mock.calls.length).toBe(readsAfterA);
+		expect(mockFetchTaskConversationHistoryPage.mock.calls.length).toBe(fetchesAfterA);
 	});
 });

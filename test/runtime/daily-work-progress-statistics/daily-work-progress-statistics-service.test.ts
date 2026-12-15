@@ -404,6 +404,12 @@ describe("统计持久化与庆祝领取", () => {
 				getSummary: () => {
 					throw new Error("本测试不读取 token 汇总");
 				},
+				getTaskEstimatedCostBatch: () => {
+					throw new Error("本测试不读取任务估算成本");
+				},
+				getTaskEstimatedCostDetail: () => {
+					throw new Error("本测试不读取任务估算成本详情");
+				},
 				close: () => {},
 			},
 		});

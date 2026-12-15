@@ -55,7 +55,7 @@ describe.sequential("cross-project task switcher persistence integration", () =>
 		});
 	});
 
-	it("未加载项目的会话事实：声称仍在跑的会话按 hydrate 口径归零，用户回合原样保留；文件不变时命中缓存", async () => {
+	it("未加载项目的会话事实：不可认领的 agent 回合按 hydrate 口径降级为 interrupted，用户活回合降级为 exited；文件不变时命中缓存", async () => {
 		await withIsolatedWorkspaceHome(async (registerIsolatedWorkspace) => {
 			const { workspaceId } = await registerIsolatedWorkspace("project-a");
 			const sessionsFilePath = getPersistedWorkspaceSessionsFilePathById(workspaceId);
@@ -81,6 +81,15 @@ describe.sequential("cross-project task switcher persistence integration", () =>
 						userTurnKind: null,
 						agentId: "cline",
 					}),
+					"stale-live-review": makeSummary({
+						taskId: "stale-live-review",
+						state: "awaiting_review",
+						turnOwner: "user",
+						liveness: "live",
+						userTurnKind: "review",
+						reviewReason: "hook",
+						pid: 4343,
+					}),
 					"awaiting-review": makeSummary({
 						taskId: "awaiting-review",
 						state: "awaiting_review",
@@ -99,8 +108,21 @@ describe.sequential("cross-project task switcher persistence integration", () =>
 			const cache = createPersistedTaskSessionFactsCacheForUnloadedProjects();
 
 			const facts = await cache.loadTaskSessionFactsByTaskId(workspaceId);
-			expect(facts.get("stale-running")).toMatchObject({ turnOwner: null, lastOutputAt: null });
-			expect(facts.get("stale-agent-without-pid")).toMatchObject({ turnOwner: null, liveness: "none" });
+			expect(facts.get("stale-running")).toMatchObject({
+				turnOwner: "user",
+				liveness: "interrupted",
+				userTurnKind: "interrupted",
+			});
+			expect(facts.get("stale-agent-without-pid")).toMatchObject({
+				turnOwner: "user",
+				liveness: "interrupted",
+				userTurnKind: "interrupted",
+			});
+			expect(facts.get("stale-live-review")).toMatchObject({
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+			});
 			expect(facts.get("awaiting-review")).toMatchObject({
 				turnOwner: "user",
 				liveness: "exited",

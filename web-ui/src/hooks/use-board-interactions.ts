@@ -1,8 +1,9 @@
 import type { WebUiBoardMutationInitiator } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
 import {
 	isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow,
-	isAwaitingUserReviewTurn,
 	isParkedAwaitingDispatchedBackgroundWork,
+	isSessionInterruptedMidWork,
+	isSessionReadyForUserOrOrchestratorReview,
 	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
 	resolveLastAgentConversationUserHandoffObservation,
@@ -494,7 +495,7 @@ export function useBoardInteractions({
 				if (
 					(taskCard && isTaskCardDisplayedOutsideItsStage(taskCard)) ||
 					(taskCard && isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(taskCard)) ||
-					facets.liveness === "interrupted"
+					isSessionInterruptedMidWork(facets)
 				)
 					continue;
 				if (
@@ -505,11 +506,8 @@ export function useBoardInteractions({
 					) <= taskCard.taskShelvingState.lastChangedAt
 				)
 					continue;
-				// 双轴迁移（Stage 3 ④，行为保持）：列自动流转的 state 读全部翻为 facet 权威
-				// （resolveSessionFacets），绕开 projectLegacyState 对 live↔exited 的有损压扁。各判据
-				// 严格等价旧 legacy state：isAwaitingUserReviewTurn ⟺ awaiting_review（含 user+exited
-				// 折叠，故进程已退却仍等人审的会话照旧自动落位 review，不偷渡 distinction ②）、
-				// turnOwner==="agent" ⟺ running；中断会话已在上方保留原列。
+				// 仅真正完工待审或模态待答（isSessionReadyForUserOrOrchestratorReview）才自动流转到 review；
+				// error / interrupted / failed 等半途打断留在原列（上方已跳过），绝不误推 Review。
 				if (columnId === "backlog" && summary.startedAt != null) {
 					const moved = moveTaskToColumn(nextBoard, taskId, "in_progress", { insertAtTop: true });
 					if (moved.moved) {
@@ -518,7 +516,7 @@ export function useBoardInteractions({
 						columnId = "in_progress";
 					}
 				}
-				if (isAwaitingUserReviewTurn(facets) && columnId === "in_progress") {
+				if (isSessionReadyForUserOrOrchestratorReview(facets) && columnId === "in_progress") {
 					const moved = moveTaskToColumn(nextBoard, taskId, "review", { insertAtTop: true });
 					if (moved.moved) {
 						recordSessionFacetDrivenColumnAutoflowInitiator(taskId);

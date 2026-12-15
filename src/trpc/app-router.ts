@@ -7,6 +7,7 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
+import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import {
 	getNativeBaseSystemPromptUnsupportedReason,
@@ -462,6 +463,8 @@ import {
 	runtimeTaskChatMessagesResponseSchema,
 	runtimeTaskChatSendRequestSchema,
 	runtimeTaskChatSendResponseSchema,
+	runtimeTaskContextQueryRequestSchema,
+	runtimeTaskContextQueryResponseSchema,
 	runtimeTaskConversationHistoryCacheClearSessionRequestSchema,
 	runtimeTaskConversationHistoryCacheClearSessionResponseSchema,
 	runtimeTaskConversationHistoryCacheListForWorkspaceRequestSchema,
@@ -489,6 +492,10 @@ import {
 	runtimeTaskEditDraftsMutateRequestSchema,
 	runtimeTaskEditDraftsReadRequestSchema,
 	runtimeTaskEditDraftsResponseSchema,
+	runtimeTaskEstimatedCostBatchRequestSchema,
+	runtimeTaskEstimatedCostBatchResponseSchema,
+	runtimeTaskEstimatedCostDetailRequestSchema,
+	runtimeTaskEstimatedCostDetailResponseSchema,
 	runtimeTaskFileIdentityRequestSchema,
 	runtimeTaskImageSchema,
 	runtimeTaskIncidentHistoryRequestSchema,
@@ -522,7 +529,6 @@ import {
 	runtimeTaskWorkspaceGitStatusesRequestSchema,
 	runtimeTaskWorkspaceGitStatusesResponseSchema,
 	runtimeTaskWorkspaceInfoRequestSchema,
-	runtimeTaskWorkspaceInfoResponseSchema,
 	runtimeTerminalAgentModelSelectionOptionsRequestSchema,
 	runtimeTerminalAgentModelSelectionOptionsResponseSchema,
 	runtimeTerminalInputBoxStashRequestSchema,
@@ -541,6 +547,7 @@ import {
 	runtimeWorktreeDeleteResponseSchema,
 	runtimeWorktreeEnsureRequestSchema,
 	runtimeWorktreeEnsureResponseSchema,
+	TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
 } from "../core/api-contract";
 import {
 	backlogTaskStartReadinessAssessmentRequestSchema,
@@ -552,6 +559,18 @@ import {
 	projectTaskSessionSummaryForLocalBrowserAction,
 	projectWorkspaceStateForBrowser,
 } from "../core/browser-task-session-summary-projection";
+import {
+	claudeAccountUsageMonitorAcknowledgeAllAnomaliesRequestSchema,
+	claudeAccountUsageMonitorAcknowledgeAllAnomaliesResponseSchema,
+	claudeAccountUsageMonitorAcknowledgeAnomalyRequestSchema,
+	claudeAccountUsageMonitorAcknowledgeAnomalyResponseSchema,
+	claudeAccountUsageMonitorListHistoryRequestSchema,
+	claudeAccountUsageMonitorListHistoryResponseSchema,
+	claudeAccountUsageMonitorPollNowRequestSchema,
+	claudeAccountUsageMonitorPollNowResponseSchema,
+	claudeAccountUsageMonitorSettingsPatchSchema,
+	runtimeClaudeAccountUsageMonitorSnapshotSchema,
+} from "../core/claude-account-usage-monitor-contract";
 import {
 	type RuntimeCodexConversationStorageOperationRequest,
 	type RuntimeCodexConversationStorageOperationResponse,
@@ -976,7 +995,16 @@ export interface RuntimeTrpcContext {
 	taskCommandExecutionApi?: TaskCommandExecutionService;
 	dailyWorkProgressStatisticsApi?: Pick<
 		DailyWorkProgressStatisticsService,
-		"getSummary" | "getTokenUsageSummary" | "claimCelebrations" | "setWorkDayStart"
+		| "getSummary"
+		| "getTokenUsageSummary"
+		| "getTaskEstimatedCostBatch"
+		| "getTaskEstimatedCostDetail"
+		| "claimCelebrations"
+		| "setWorkDayStart"
+	>;
+	claudeAccountUsageMonitorApi?: Pick<
+		ClaudeAccountUsageMonitorService,
+		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
@@ -2221,6 +2249,22 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.getTokenUsageSummary(input);
 		}),
+	getTaskEstimatedCostBatch: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeTaskEstimatedCostBatchRequestSchema)
+		.output(runtimeTaskEstimatedCostBatchResponseSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch(input);
+		}),
+	getTaskEstimatedCostDetail: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeTaskEstimatedCostDetailRequestSchema)
+		.output(runtimeTaskEstimatedCostDetailResponseSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail(input);
+		}),
 	claimCelebrations: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(runtimeClaimDailyWorkProgressCelebrationsRequestSchema)
 		.output(runtimeClaimDailyWorkProgressCelebrationsResponseSchema)
@@ -2236,6 +2280,72 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.setWorkDayStart(input);
+		}),
+});
+
+const runtimeApplicationClaudeAccountUsageMonitorProcedureRouter = t.router({
+	getHealth: localInstanceAdministrationProcedure.output(z.object({ ready: z.boolean() })).query(({ ctx }) => {
+		if (doesRequestCarryWorkingAgentActorClaims(ctx)) {
+			throw new TRPCError({ code: "FORBIDDEN", message: "工作代理不能读取 Claude 监测状态。" });
+		}
+		if (!ctx.claudeAccountUsageMonitorApi)
+			throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+		const { status, lastSuccessfulPollAtEpochMs, probePid } = ctx.claudeAccountUsageMonitorApi.getSnapshot();
+		// 按已完成的轮询判断。执行下一轮期间，计时器已清空，尚未填写下次调度时间。
+		return {
+			ready:
+				(status === "healthy" && lastSuccessfulPollAtEpochMs !== null) ||
+				(status === "auth_required" && probePid === null),
+		};
+	}),
+	getSnapshot: quotaHumanOperatorAdminProcedure
+		.output(runtimeClaudeAccountUsageMonitorSnapshotSchema)
+		.query(({ ctx }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.getSnapshot();
+		}),
+	listHistory: quotaHumanOperatorAdminProcedure
+		.input(claudeAccountUsageMonitorListHistoryRequestSchema.optional())
+		.output(claudeAccountUsageMonitorListHistoryResponseSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.listHistory(
+				input ?? { sampleLimit: 50, anomalyLimit: 50, anomalyStatus: "all" },
+			);
+		}),
+	updateSettings: quotaHumanOperatorAdminProcedure
+		.input(claudeAccountUsageMonitorSettingsPatchSchema)
+		.output(runtimeClaudeAccountUsageMonitorSnapshotSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return await ctx.claudeAccountUsageMonitorApi.updateSettings(input);
+		}),
+	pollNow: quotaHumanOperatorAdminProcedure
+		.input(claudeAccountUsageMonitorPollNowRequestSchema.optional())
+		.output(claudeAccountUsageMonitorPollNowResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return await ctx.claudeAccountUsageMonitorApi.pollNow(input ?? {});
+		}),
+	acknowledgeAnomaly: quotaHumanOperatorAdminProcedure
+		.input(claudeAccountUsageMonitorAcknowledgeAnomalyRequestSchema)
+		.output(claudeAccountUsageMonitorAcknowledgeAnomalyResponseSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.acknowledgeAnomaly(input);
+		}),
+	acknowledgeAllAnomalies: quotaHumanOperatorAdminProcedure
+		.input(claudeAccountUsageMonitorAcknowledgeAllAnomaliesRequestSchema.optional())
+		.output(claudeAccountUsageMonitorAcknowledgeAllAnomaliesResponseSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.acknowledgeAllAnomalies(input ?? { status: "acknowledged" });
 		}),
 });
 
@@ -3229,10 +3339,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			return await ctx.runtimeApi.requestRuntimeStopTerminatingHostedAgentSessions();
 		}),
 	// 通知中心 mutation：跨 repo，用 input.workspaceId（非连接 scope）。procedureRejectingUnknownWebUiPageLoadRequestOriginNonce 不强制 workspace scope。
+	// 来访实例经转发层调用时强制核对 input.workspaceId === ctx.workspaceScope.workspaceId，防止越界修改其他项目的已读状态。
 	markTaskNotificationsVisited: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(runtimeNotificationMarkVisitedRequestSchema)
 		.output(runtimeNotificationMutationResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			if (
+				ctx.peerKanbanInstanceAccessorPrincipal &&
+				(!ctx.workspaceScope || input.workspaceId !== ctx.workspaceScope.workspaceId)
+			) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: "来访实例只能将当前作用域项目内的任务通知标记为已读。",
+				});
+			}
 			return await ctx.runtimeApi.markTaskNotificationsVisited(ctx.workspaceScope, input);
 		}),
 	clearNotificationLog: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
@@ -3331,10 +3451,42 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 			return await ctx.workspaceApi.loadTaskWorkspaceGitStatuses(ctx.workspaceScope, input);
 		}),
 	getTaskContext: workspaceProcedure
-		.input(runtimeTaskWorkspaceInfoRequestSchema)
-		.output(runtimeTaskWorkspaceInfoResponseSchema)
+		.input(runtimeTaskContextQueryRequestSchema)
+		.output(runtimeTaskContextQueryResponseSchema)
 		.query(async ({ ctx, input }) => {
-			return await ctx.workspaceApi.loadTaskContext(ctx.workspaceScope, input);
+			const base = await ctx.workspaceApi.loadTaskContext(ctx.workspaceScope, input);
+			// 一期估算成本仅限本机调用，来访 Peer 实例不附带本机成本数据。
+			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return base;
+			if (!ctx.dailyWorkProgressStatisticsApi) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: "估算成本统计服务尚未就绪",
+				};
+			}
+			try {
+				const costResponse = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId: base.taskId,
+					...(input.taskIncarnationCreatedAtEpochMs !== undefined
+						? { taskIncarnationCreatedAtEpochMs: input.taskIncarnationCreatedAtEpochMs }
+						: {}),
+					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+				});
+				return {
+					...base,
+					estimatedCost: costResponse.summary,
+					...(costResponse.status !== "ready" && costResponse.unavailableReason
+						? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+						: {}),
+				};
+			} catch (error) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: error instanceof Error ? error.message : String(error),
+				};
+			}
 		}),
 	getTaskRetainedCommittedLineChangeHistory: workspaceProcedure
 		.input(runtimeTaskWorkspaceInfoRequestSchema)
@@ -3542,7 +3694,42 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			),
 		)
 		.query(async ({ ctx, input }) => {
-			return await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, input);
+			const base = await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, input);
+			if (
+				input.includeEstimatedCost !== true ||
+				ctx.peerKanbanInstanceAccessorPrincipal ||
+				base.taskCardLookupOutcome !== "task_card_found_on_workspace_board"
+			) {
+				return base;
+			}
+			if (!ctx.dailyWorkProgressStatisticsApi) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: "估算成本统计服务尚未就绪",
+				};
+			}
+			try {
+				const costResponse = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId: base.taskCardSnapshot.taskCard.id,
+					taskIncarnationCreatedAtEpochMs: base.taskCardSnapshot.taskCard.createdAt,
+					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+				});
+				return {
+					...base,
+					estimatedCost: costResponse.summary,
+					...(costResponse.status !== "ready" && costResponse.unavailableReason
+						? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+						: {}),
+				};
+			} catch (error) {
+				return {
+					...base,
+					estimatedCost: null,
+					estimatedCostUnavailableReason: error instanceof Error ? error.message : String(error),
+				};
+			}
 		}),
 	startTaskCardAgentSessionMovingItIntoInProgress: workspaceProcedure
 		.input(runtimeTaskCardActionStartAgentSessionRequestSchema)
@@ -3811,7 +3998,19 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 	getAllProjectsTaskGroupQuerySnapshot: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(runtimeAllProjectsTaskGroupQueryRequestSchema)
 		.output(runtimeAllProjectsTaskGroupQuerySnapshotSchema)
-		.query(({ ctx, input }) => ctx.projectsApi.getAllProjectsTaskGroupQuerySnapshot(input)),
+		.query(async ({ ctx, input }) => {
+			const snapshot = await ctx.projectsApi.getAllProjectsTaskGroupQuerySnapshot(input);
+			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return snapshot;
+			if (!ctx.dailyWorkProgressStatisticsApi) return snapshot;
+			try {
+				const taskEstimatedCostBatch = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch({
+					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+				});
+				return { ...snapshot, taskEstimatedCostBatch };
+			} catch {
+				return snapshot;
+			}
+		}),
 	previewAdd: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(runtimeProjectAddPreviewRequestSchema)
 		.output(runtimeProjectAddPreviewResponseSchema)
@@ -5015,6 +5214,7 @@ type RuntimeAppRouterProcedureRecord = {
 	globalMarkdownDraft: typeof runtimeApplicationGlobalMarkdownDraftProcedureRouter;
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
+	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
 	support: typeof runtimeApplicationSupportProcedureRouter;
 	taskEditorCreation: TaskEditorCreationRouter;
@@ -5041,6 +5241,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	globalMarkdownDraft: runtimeApplicationGlobalMarkdownDraftProcedureRouter,
 	taskCommandExecution: runtimeApplicationTaskCommandExecutionProcedureRouter,
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
+	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,
 	support: runtimeApplicationSupportProcedureRouter,
 	taskEditorCreation: taskEditorCreationRouter,

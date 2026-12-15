@@ -9,6 +9,7 @@ import {
 	notifyAgentSessionPtyHostDiagnosticsUpdated,
 } from "@/runtime/agent-session-pty-host-diagnostics-query";
 import { reloadBrowserIfServedBuildAssetsChanged } from "@/runtime/browser-build-asset-refresh";
+import { readClaudeAccountUsageMonitorSnapshot } from "@/runtime/claude-account-usage-monitor-query";
 import { observeDailyWorkProgressStatisticsUpdated } from "@/runtime/daily-work-progress-statistics-invalidation-events";
 import {
 	isWebSocketClosedBecauseKanbanRuntimeIsHotRestarting,
@@ -33,6 +34,7 @@ import type {
 	RuntimeStateStreamExploratoryFindingsUpdatedMessage,
 	RuntimeStateStreamMessage,
 	RuntimeStateStreamNotificationLogUpdatedMessage,
+	RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage,
 	RuntimeStateStreamProjectsMessage,
 	RuntimeStateStreamQueuedTaskPromptDeliveriesUpdatedMessage,
 	RuntimeStateStreamSnapshotMessage,
@@ -46,6 +48,7 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "@/runtime/types";
 import { fetchWorkspaceState } from "@/runtime/workspace-state-query";
+import { observeClaudeAccountUsageMonitorSnapshot } from "@/stores/claude-account-usage-monitor-store";
 import {
 	observeRuntimeSystemLoadAndRuntimeStatusSnapshot,
 	updateRuntimeSystemStatusStreamConnectionState,
@@ -213,6 +216,8 @@ export interface UseRuntimeStateStreamResult {
 	queuedTaskPromptDeliveryProjectionsByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId | null;
 	// 跨 repo 聚合的通知 feed，按 workspaceId 分桶（切项目不清空——铃铛看整台服务器）。
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	// 跨实例对端未读交棒红点映射（<peerId>~<workspaceId> -> taskId[]），严格独立于本机通知铃铛与 OS 弹窗。
+	peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>;
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
@@ -237,6 +242,7 @@ interface RuntimeStateStreamStore {
 	latestExplorationThreadGraphUpdate: RuntimeStateStreamExplorationThreadGraphUpdatedMessage | null;
 	queuedTaskPromptDeliveryProjectionsByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId | null;
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>;
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
@@ -258,6 +264,7 @@ type RuntimeStateStreamAction =
 	| { type: "workspace_metadata_updated"; workspaceMetadata: RuntimeWorkspaceMetadata }
 	| { type: "task_ready_for_review"; payload: RuntimeStateStreamTaskReadyForReviewMessage }
 	| { type: "notification_log_updated"; payload: RuntimeStateStreamNotificationLogUpdatedMessage }
+	| { type: "peer_unread_handoff_tasks_updated"; payload: RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage }
 	| { type: "exploratory_findings_updated"; payload: RuntimeStateStreamExploratoryFindingsUpdatedMessage }
 	| {
 			type: "queued_task_prompt_deliveries_updated";
@@ -289,6 +296,7 @@ function createInitialRuntimeStateStreamStore(requestedWorkspaceId: string | nul
 		latestExplorationThreadGraphUpdate: null,
 		queuedTaskPromptDeliveryProjectionsByTaskId: null,
 		notificationLogByWorkspaceId: {},
+		peerUnreadHandoffTaskIdsByWorkspaceId: {},
 		streamError: null,
 		isRuntimeDisconnected: false,
 		hasReceivedSnapshot: false,
@@ -404,6 +412,7 @@ function runtimeStateStreamReducer(
 			// 快照是聚合日志的权威源：整体替换分桶（含重连后从后端恢复已访问态）。
 			// ?? [] 兜底旧服务端/异常 payload——缺字段时不因 for-of undefined 抛错而丢掉整个 snapshot。
 			notificationLogByWorkspaceId: bucketNotificationFeedByWorkspaceId(action.payload.notificationLog ?? []),
+			peerUnreadHandoffTaskIdsByWorkspaceId: action.payload.peerUnreadHandoffTaskIdsByWorkspaceId ?? {},
 			// 每次快照 = 一次（重）连握手完成：递增代数给消费者做「重连后重查对齐」的触发
 			// （断连窗口的变更不补发）。findings 保留作 last-known（重连后由 use-exploratory-findings
 			// 经快照代数重拉对齐），查询落定前不出现空窗。
@@ -496,6 +505,12 @@ function runtimeStateStreamReducer(
 				...state.notificationLogByWorkspaceId,
 				[action.payload.workspaceId]: action.payload.entries,
 			},
+		};
+	}
+	if (action.type === "peer_unread_handoff_tasks_updated") {
+		return {
+			...state,
+			peerUnreadHandoffTaskIdsByWorkspaceId: action.payload.peerUnreadHandoffTaskIdsByWorkspaceId,
 		};
 	}
 	if (action.type === "exploration_thread_graph_updated") {
@@ -718,7 +733,10 @@ export function useRuntimeStateStream(
 		let versionedReceiver: RuntimeStateStreamVersionedReceiver | null = null;
 		let detachDiagnosticsSender: (() => void) | null = null;
 		let detachTaskVisualizationStreamSender: (() => void) | null = null;
+		let nonceRetryTimer: number | undefined;
 		const cleanupSocket = () => {
+			window.clearTimeout(nonceRetryTimer);
+			nonceRetryTimer = undefined;
 			versionedReceiver?.dispose();
 			versionedReceiver = null;
 			detachDiagnosticsSender?.();
@@ -798,6 +816,44 @@ export function useRuntimeStateStream(
 				() => dispatch({ type: "initial_snapshot_recovery_exhausted" }),
 				interruptedInitialSnapshotAttempts,
 			);
+			const connectedSocket = socket;
+			const isConnected = () =>
+				!cancelled && socket === connectedSocket && connectedSocket.readyState === WebSocket.OPEN;
+			// 首次推送可能早于页面 nonce 签发完成，合并到签发后的首次读取。
+			let noncePending = true;
+			const refreshClaudeUsage = () => {
+				if (noncePending || !isConnected()) return;
+				void readClaudeAccountUsageMonitorSnapshot()
+					.then((snapshot) => {
+						if (isConnected()) observeClaudeAccountUsageMonitorSnapshot(snapshot);
+					})
+					.catch(() => {
+						// 下一次更新或重连时重新读取，禁止共享流携带明细。
+					});
+			};
+			// 每次连上或重连重新签发 nonce。首次失败也要主动补拉，已暂停的监测可能长期没有新推送。
+			const acquirePageNonce = (retry = 0) => {
+				if (!isConnected()) return;
+				void reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime().then(
+					() => {
+						if (!isConnected()) return;
+						noncePending = false;
+						notifySubscriptionQuotaForecastInvalidated();
+						refreshClaudeUsage();
+					},
+					() => {
+						if (!isConnected()) return;
+						if (retry < 3) {
+							nonceRetryTimer = window.setTimeout(
+								() => acquirePageNonce(retry + 1),
+								STREAM_RECONNECT_BASE_DELAY_MS * 2 ** retry,
+							);
+						} else {
+							noncePending = false;
+						}
+					},
+				);
+			};
 			socket.onopen = () => {
 				updateRuntimeSystemStatusStreamConnectionState("connected");
 				detachDiagnosticsSender = attachPtyHostDiagnosticsSubscriptionSender((subscribed) =>
@@ -815,13 +871,7 @@ export function useRuntimeStateStream(
 						if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 					},
 				);
-				// dd2db Y-EVENT-9：每次连上 / 重连都向 runtime 重新签发页面加载 nonce（runtime 重启后旧 nonce 全部失效）。
-				// R16：nonce 签发落定后再触发一次订阅配额失效通知，消除首屏 snapshot 先于 nonce 到达导致初次查询 401 被吞的竞态。
-				void reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime()
-					.then(() => {
-						notifySubscriptionQuotaForecastInvalidated();
-					})
-					.catch(() => {});
+				acquirePageNonce();
 				if (hasOpenedRuntimeStream && shouldCheckServedBuildAssetsOnOpen) {
 					void reloadBrowserIfServedBuildAssetsChanged();
 				}
@@ -844,6 +894,10 @@ export function useRuntimeStateStream(
 					}
 					if (payload.type === "subscription_quota_forecast_updated") {
 						notifySubscriptionQuotaForecastInvalidated(payload.revision);
+						return;
+					}
+					if (payload.type === "claude_account_usage_monitor_updated") {
+						refreshClaudeUsage();
 						return;
 					}
 					if (payload.type === "agent_session_pty_host_diagnostics_updated") {
@@ -1008,6 +1062,14 @@ export function useRuntimeStateStream(
 						});
 						return;
 					}
+					if (payload.type === "peer_unread_handoff_tasks_updated") {
+						// 全局广播：不按 activeWorkspaceId 过滤，严格不混入 notificationLogByWorkspaceId。
+						dispatch({
+							type: "peer_unread_handoff_tasks_updated",
+							payload,
+						});
+						return;
+					}
 					if (payload.type === "queued_task_prompt_deliveries_updated") {
 						if (payload.workspaceId !== activeWorkspaceId) {
 							return;
@@ -1116,6 +1178,7 @@ export function useRuntimeStateStream(
 		latestExplorationThreadGraphUpdate: state.latestExplorationThreadGraphUpdate,
 		queuedTaskPromptDeliveryProjectionsByTaskId: state.queuedTaskPromptDeliveryProjectionsByTaskId,
 		notificationLogByWorkspaceId: state.notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId: state.peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError: state.streamError,
 		isRuntimeDisconnected: state.isRuntimeDisconnected,
 		hasReceivedSnapshot: isCurrentConnectionRequest && state.hasReceivedSnapshot,

@@ -195,8 +195,16 @@ describe("Codex 模型容量不足后的会话交棒", () => {
 	});
 	it("关闭容量开关本身保留网络恢复，新容量故障则必须交棒而不能借用网络策略", async () => {
 		const { manager, session, taskId } = await startSession({ autoContinueOnConnectionDropEnabled: true });
-		session.output("Error: read ECONNRESET\n› ");
-		await flushOutputAnalysis();
+		bindNativeIdentity(manager, taskId);
+		const summaryBefore = manager.getSummary(taskId);
+		if (!summaryBefore) throw new Error("缺少测试会话");
+		await manager.reconcileCodexNativeTurnTerminalOutcome(taskId, summaryBefore, {
+			...execution(summaryBefore),
+			threadStatus: "idle",
+			executionStatus: "finished",
+			nativeTurnStatus: "failed",
+			nativeTurnErrorMessage: "stream disconnected: connection reset",
+		});
 		const original = manager.getSummary(taskId)?.automaticAgentFailureContinuation;
 		expect(original).toMatchObject({ reason: "connection", phase: "waiting_backoff" });
 		manager.reconcileAutomaticFailureContinuationSettings(true, false);
@@ -301,8 +309,16 @@ describe("Codex 模型容量不足后的会话交棒", () => {
 
 	it("结束连接重试与定时器，重复重绘不制造新交棒或恢复 Running", async () => {
 		const { manager, session, taskId } = await startSession();
-		session.output("stream disconnected before completion\n› ");
-		await flushOutputAnalysis();
+		bindNativeIdentity(manager, taskId);
+		const summaryBefore = manager.getSummary(taskId);
+		if (!summaryBefore) throw new Error("缺少测试会话");
+		await manager.reconcileCodexNativeTurnTerminalOutcome(taskId, summaryBefore, {
+			...execution(summaryBefore),
+			threadStatus: "idle",
+			executionStatus: "finished",
+			nativeTurnStatus: "failed",
+			nativeTurnErrorMessage: "stream disconnected: connection reset",
+		});
 		expect(manager.getSummary(taskId)?.connectionRetry).not.toBeNull();
 		session.output(`\n${CAPACITY_ERROR}\n› `);
 		await flushOutputAnalysis();

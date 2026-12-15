@@ -5,6 +5,10 @@ import { KanbanInstanceDeviceLabelProvider } from "@/components/kanban-instance-
 import { TaskCardBody, type TaskCardBodyRenderRole } from "@/components/task-card-body";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeProjectSummary } from "@/runtime/types";
+import {
+	applyCrossProjectTaskWorktreeGitMetadataPollResults,
+	resetCrossProjectTaskWorktreeGitMetadataStore,
+} from "@/stores/cross-project-task-worktree-git-metadata-store";
 import type { BoardCard } from "@/types";
 
 vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
@@ -16,10 +20,14 @@ vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
 	})),
 }));
 
-vi.mock("@/stores/workspace-metadata-store", () => ({
-	useTaskWorkspaceSnapshotValue: () => undefined,
-	useTaskWorkspaceInfoValue: () => null,
-}));
+vi.mock("@/stores/workspace-metadata-store", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@/stores/workspace-metadata-store")>();
+	return {
+		...actual,
+		useTaskWorkspaceSnapshotValue: () => undefined,
+		useTaskWorkspaceInfoValue: () => null,
+	};
+});
 
 const base = {
 	path: "/repos/cline-kanban",
@@ -72,6 +80,7 @@ describe("其他设备的卡：整张卡用虚线外框、底色略暗", () => {
 	afterEach(() => {
 		act(() => root.unmount());
 		container.remove();
+		resetCrossProjectTaskWorktreeGitMetadataStore();
 		vi.unstubAllGlobals();
 	});
 
@@ -131,5 +140,81 @@ describe("其他设备的卡：整张卡用虚线外框、底色略暗", () => {
 		expect(surface?.dataset.taskCardOwningKanbanInstance).toBeUndefined();
 		expect(surface?.className).toContain("border-border-bright");
 		expect(surface?.className).not.toContain("dashed");
+	});
+
+	it("远端卡隐藏不兼容的 PDV 跳转按钮，且在只读/断连权限下将贴纸入口切为只读", async () => {
+		const readOnlyPeer: RuntimeProjectSummary = {
+			...m2Kanban,
+			owningPeerKanbanInstance: {
+				...m2Kanban.owningPeerKanbanInstance!,
+				grantedPermissionLevel: "read",
+			},
+		};
+		const writablePeer: RuntimeProjectSummary = {
+			...m2Kanban,
+			owningPeerKanbanInstance: {
+				...m2Kanban.owningPeerKanbanInstance!,
+				grantedPermissionLevel: "operate",
+			},
+		};
+
+		await renderCard({
+			projects: [localKanban, readOnlyPeer],
+			workspaceId: readOnlyPeer.id,
+			renderRole: "focused_task_card_copy_in_mobile_detail_header",
+		});
+		expect(container.querySelector('[aria-label*="部署后验证"]')).toBeNull();
+		expect(container.querySelector('[aria-label="添加便签"]')).toBeNull();
+
+		await renderCard({
+			projects: [localKanban, writablePeer],
+			workspaceId: writablePeer.id,
+			renderRole: "focused_task_card_copy_in_mobile_detail_header",
+		});
+		expect(container.querySelector('[aria-label*="部署后验证"]')).toBeNull();
+		expect(container.querySelector('[aria-label="添加便签"]')).not.toBeNull();
+	});
+
+	it("远端卡经跨项目轮询 store 读取 Worktree/Git 摘要与 worktreeExists", async () => {
+		applyCrossProjectTaskWorktreeGitMetadataPollResults([
+			{
+				workspaceId: m2Kanban.id,
+				taskId: "abcde",
+				availability: "available",
+				taskIncarnationCreatedAtEpochMs: 1,
+				taskWorkspaceMetadata: {
+					taskId: "abcde",
+					path: "/remote/worktrees/abcde",
+					exists: true,
+					baseRef: "main",
+					baseCommit: null,
+					commitsAheadOfBaseRef: 3,
+					commitsBehindBaseRef: 0,
+					workspaceGitStatus: {
+						baseRef: "main",
+						commitsAheadOfBaseRef: 3,
+						commitsBehindBaseRef: 0,
+						taskCommitsIntegratedIntoBaseRef: 0,
+						taskCommitIntegrationTrackingStatus: "complete",
+						observationSource: "live_worktree",
+						observedAt: 5_000,
+					},
+					branch: null,
+					isDetached: true,
+					headCommit: "abc",
+					changedFiles: 2,
+					additions: 11,
+					deletions: 4,
+					stateVersion: 1,
+				},
+			},
+		]);
+		await renderCard({
+			projects: [localKanban, m2Kanban],
+			workspaceId: m2Kanban.id,
+			renderRole: "expanded_card_copy_in_cross_project_task_switcher_row",
+		});
+		expect(container.querySelector("[data-task-card-base-branch-relation-group]")?.textContent).toContain("3");
+		expect(container.querySelector("[data-task-card-line-change-statistics-group]")?.textContent).toContain("+11");
 	});
 });

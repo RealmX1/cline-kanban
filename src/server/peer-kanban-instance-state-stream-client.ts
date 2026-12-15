@@ -1,7 +1,9 @@
 import { WebSocket } from "ws";
 import type {
+	RuntimeLiveTaskResourceUsageSnapshot,
 	RuntimeProjectSummary,
 	RuntimeProjectUnavailableReason,
+	RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
 	RuntimeStateStreamSnapshotMessage,
 	RuntimeTaskSessionSummary,
 	RuntimeWorkspaceStateResponse,
@@ -76,6 +78,21 @@ export interface PeerKanbanInstanceStateStreamClientCallbacks {
 		qualifiedWorkspaceId: string,
 		summaries: RuntimeTaskSessionSummary[],
 	) => void;
+	onTaskResourceUsageSnapshotsUpdated?: (
+		peerId: string,
+		qualifiedWorkspaceId: string,
+		snapshots: RuntimeLiveTaskResourceUsageSnapshot[],
+	) => void;
+	onQueuedTaskPromptDeliveriesUpdated?: (
+		peerId: string,
+		qualifiedWorkspaceId: string,
+		projectedEntriesByTaskId: RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
+	) => void;
+	onUnreadHandoffTasksSnapshot?: (
+		peerId: string,
+		qualifiedUnreadTaskIdsByWorkspaceId: Record<string, string[]>,
+	) => void;
+	onUnreadHandoffTasksUpdated?: (peerId: string, qualifiedWorkspaceId: string, unreadTaskIds: string[]) => void;
 	onWorkspaceUnavailable: (
 		peerId: string,
 		qualifiedWorkspaceId: string,
@@ -450,6 +467,56 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 				});
 			}
 			callbacks.onTaskSessionSummariesUpdated(peerId, qualifiedWorkspaceId, qualifiedSummaries);
+			return;
+		}
+
+		if (message.type === "peer_task_resource_usage_snapshots_updated") {
+			const qualifiedWorkspaceId = buildPeerKanbanInstanceQualifiedWorkspaceId({
+				persistentKanbanInstanceId: peerId,
+				workspaceId: message.workspaceId,
+			});
+			const qualifiedSnapshots = qualifyBareWorkspaceIdsFromOwningKanbanInstance(message.snapshots, peerId);
+			callbacks.onTaskResourceUsageSnapshotsUpdated?.(peerId, qualifiedWorkspaceId, qualifiedSnapshots);
+			return;
+		}
+
+		if (message.type === "peer_queued_task_prompt_deliveries_updated") {
+			const qualifiedWorkspaceId = buildPeerKanbanInstanceQualifiedWorkspaceId({
+				persistentKanbanInstanceId: peerId,
+				workspaceId: message.workspaceId,
+			});
+			const qualifiedProjectedEntriesByTaskId = qualifyBareWorkspaceIdsFromOwningKanbanInstance(
+				message.projectedEntriesByTaskId,
+				peerId,
+			);
+			callbacks.onQueuedTaskPromptDeliveriesUpdated?.(
+				peerId,
+				qualifiedWorkspaceId,
+				qualifiedProjectedEntriesByTaskId,
+			);
+			return;
+		}
+
+		if (message.type === "peer_unread_handoff_tasks_snapshot") {
+			const qualifiedUnreadTaskIdsByWorkspaceId: Record<string, string[]> = {};
+			for (const [bareWorkspaceId, unreadTaskIds] of Object.entries(message.unreadTaskIdsByWorkspaceId)) {
+				if (unreadTaskIds.length === 0) continue;
+				const qualifiedWorkspaceId = buildPeerKanbanInstanceQualifiedWorkspaceId({
+					persistentKanbanInstanceId: peerId,
+					workspaceId: bareWorkspaceId,
+				});
+				qualifiedUnreadTaskIdsByWorkspaceId[qualifiedWorkspaceId] = [...unreadTaskIds];
+			}
+			callbacks.onUnreadHandoffTasksSnapshot?.(peerId, qualifiedUnreadTaskIdsByWorkspaceId);
+			return;
+		}
+
+		if (message.type === "peer_unread_handoff_tasks_updated") {
+			const qualifiedWorkspaceId = buildPeerKanbanInstanceQualifiedWorkspaceId({
+				persistentKanbanInstanceId: peerId,
+				workspaceId: message.workspaceId,
+			});
+			callbacks.onUnreadHandoffTasksUpdated?.(peerId, qualifiedWorkspaceId, [...message.unreadTaskIds]);
 			return;
 		}
 

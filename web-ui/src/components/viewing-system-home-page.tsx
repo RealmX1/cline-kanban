@@ -47,14 +47,23 @@ function ViewingSystemHomePageHeader({
 	model: ViewingSystemModel;
 	leadingHeaderAccessory?: ReactNode;
 }): ReactElement {
-	// 计数只表达项目范围（看哪些项目），与分组无关。项目名已由顶栏项目切换器展示，这里不再重复大号标题。
+	// 计数只表达当前生效范围（已应用项目/设备排除与跨实例去重），与分组模式正交。
 	const scopeWorkspaceIdSet = new Set(model.scopeWorkspaceIds);
 	const scopeProjects = host.projects.filter((project) => scopeWorkspaceIdSet.has(project.id));
-	const liveAgentTaskCount = scopeProjects.reduce((total, project) => total + deriveLiveAgentTaskCount(project), 0);
-	const awaitingUserTaskCount = scopeProjects.reduce(
+	const effectiveProjects = scopeProjects.filter((project) => !model.effectiveExcludedWorkspaceIds.has(project.id));
+	const liveRunningSummary = model.liveRunningTaskSummary;
+	const liveAgentTaskCount =
+		liveRunningSummary !== undefined
+			? liveRunningSummary.totalCount
+			: effectiveProjects.reduce((total, project) => total + deriveLiveAgentTaskCount(project, model.nowMs), 0);
+	const awaitingUserTaskCount = effectiveProjects.reduce(
 		(total, project) => total + deriveAwaitingUserTaskCount(project),
 		0,
 	);
+	const summaryTooltip =
+		liveRunningSummary && (liveRunningSummary.quietCount > 0 || liveRunningSummary.startingCount > 0)
+			? `运行中 ${liveRunningSummary.totalCount} 个：${liveRunningSummary.activeCount} 活跃，${liveRunningSummary.quietCount} 静默（超过 15 分钟无有效对话推进）${liveRunningSummary.startingCount > 0 ? `，${liveRunningSummary.startingCount} 启动中` : ""}`
+			: undefined;
 	return (
 		<header className="flex shrink-0 flex-wrap items-center gap-1.5 px-2 py-1">
 			<div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -62,6 +71,7 @@ function ViewingSystemHomePageHeader({
 				<span
 					className="truncate text-xs text-text-tertiary"
 					data-testid="board-scope-all-projects-home-page-summary"
+					title={summaryTooltip}
 				>
 					{`${describeScopeMemberCount(model.selectedScope, scopeProjects.length)} · ${liveAgentTaskCount} live · ${awaitingUserTaskCount} awaiting you`}
 				</span>

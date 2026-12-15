@@ -42,6 +42,7 @@ export function buildIsolatedEnvironment(
 	paths: { home: string; codexHome: string; kimiHome: string },
 ): Record<string, string>;
 export function classifyKimiPreSubmissionRejection(stderr: string, nativeTranscripts: string[]): string | null;
+export function extractCursorForkEvidenceExcerpt(text: string): string | null;
 export function readCodexNativePromptConfigurationEvidence(
 	transcript: string,
 	inheritedParentTranscript?: string,

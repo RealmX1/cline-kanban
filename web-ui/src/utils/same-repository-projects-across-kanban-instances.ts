@@ -137,6 +137,12 @@ export type OwningKanbanInstanceDevice =
 			displayName: string;
 			reachabilityStatus: NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>["reachabilityStatus"];
 			lastSuccessfulReadAtEpochMs: number | null;
+			grantedPermissionLevel?: NonNullable<
+				RuntimeProjectSummary["owningPeerKanbanInstance"]
+			>["grantedPermissionLevel"];
+			peerProtocolVersionCompatible?: NonNullable<
+				RuntimeProjectSummary["owningPeerKanbanInstance"]
+			>["peerProtocolVersionCompatible"];
 	  };
 
 export function resolveOwningKanbanInstanceDeviceOfProject(
@@ -150,6 +156,8 @@ export function resolveOwningKanbanInstanceDeviceOfProject(
 				displayName: owner.displayName,
 				reachabilityStatus: owner.reachabilityStatus,
 				lastSuccessfulReadAtEpochMs: owner.lastSuccessfulReadAtEpochMs,
+				grantedPermissionLevel: owner.grantedPermissionLevel,
+				peerProtocolVersionCompatible: owner.peerProtocolVersionCompatible,
 			}
 		: { kind: "local" };
 }

@@ -1,8 +1,8 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
+export * from "./claude-account-usage-monitor-contract";
 
 import { z } from "zod";
 import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
-
 import {
 	backlogTaskCreationRepositoryBaselineSchema,
 	backlogTaskStartReadinessReviewSchema,
@@ -939,6 +939,8 @@ export const runtimeTaskConversationSessionMetadataSchema = z.object({
 		"started_from_scratch",
 		"forked_from_main_current_turn",
 		"forked_from_conversation_session",
+		"extracted_from_main_session",
+		"extracted_from_creator_session",
 	]),
 	// 新记录分别保存创建者、实际历史来源及默认回报目标，切主或重启不能改写这些事实。
 	creatorTaskConversationSessionId: z.string().optional(),
@@ -946,7 +948,12 @@ export const runtimeTaskConversationSessionMetadataSchema = z.object({
 		.object({ sourceAgentId: z.string(), nativeSessionId: z.string(), transcriptPath: z.string().nullable() })
 		.optional(),
 	contextSourceTaskConversationSessionId: z.string().optional(),
-	contextSourceSelectionAtCreation: z.enum(["creator", "current_main", "fresh"]).optional(),
+	contextSourceSelectionAtCreation: z
+		.enum(["creator", "current_main", "fresh", "extracted_from_main", "extracted_from_creator"])
+		.optional(),
+	extractedContextBundleDirectoryPath: z.string().optional(),
+	extractedContextAsOf: z.number().optional(),
+	extractedContextProfile: z.string().optional(),
 	contextSourceNativeSessionIdentity: z
 		.object({
 			sourceAgentId: z.string(),
@@ -1288,6 +1295,19 @@ export const runtimeTaskAwaitingDispatchedBackgroundWorkSchema = z.object({
 export type RuntimeTaskAwaitingDispatchedBackgroundWork = z.infer<
 	typeof runtimeTaskAwaitingDispatchedBackgroundWorkSchema
 >;
+
+// 活会话的合法在途后台工作摘要（仅内存态、无易变时间戳，防广播抖动）：
+// 汇总 Antigravity bg=<tasks,subagents,pendingInputs>、Claude/ACP 在途工具与子代理计数、
+// 以及静默超窗按需探测到的存活独立 pgid shell 工具子进程。任一项活跃均表明任务正在合法等待
+// 运行中脚本/子代理/外部工作，保持正常活跃 Running，不得被误标为静默或被打断。
+export const runtimeActiveBackgroundWorkSummarySchema = z.object({
+	runningTaskCount: z.number().int().nonnegative(),
+	runningSubagentCount: z.number().int().nonnegative(),
+	pendingInputCount: z.number().int().nonnegative(),
+	inFlightToolCallCount: z.number().int().nonnegative(),
+	hasLiveShellToolProcess: z.boolean(),
+});
+export type RuntimeActiveBackgroundWorkSummary = z.infer<typeof runtimeActiveBackgroundWorkSummarySchema>;
 
 const runtimeCodexNativeTurnVerificationPendingSchema = z.object({
 	reason: z.enum(["native_execution_unavailable", "native_failure_reason_unavailable"]),
@@ -1714,6 +1734,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// present = parked；判据 / 时序见 runtimeTaskAwaitingDispatchedBackgroundWorkSchema 与 session-activity.ts
 	// 的 isParkedAwaitingDispatchedBackgroundWork。不参与 facet / superRefine（与 connectionRetry-only 写同形）。
 	awaitingDispatchedBackgroundWork: runtimeTaskAwaitingDispatchedBackgroundWorkSchema.nullable().optional(),
+	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
 	codexNativeTurnVerificationPending: runtimeCodexNativeTurnVerificationPendingSchema.nullable().optional(),
 	parkedMainAgentTurnCompletion: z
 		.object({
@@ -2198,9 +2219,125 @@ export const runtimeTaskCardActionTransferBacklogTaskToProjectResponseSchema = z
 
 // --- readTaskCardWithBoardColumn（query，只读）---
 // 供浏览器在**非当前项目**上打开编辑器、看原始 prompt、展开跨项目行。
+export const TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES = 60;
+export const TASK_ESTIMATED_COST_MINIMUM_WINDOW_MINUTES = 5;
+export const TASK_ESTIMATED_COST_MAXIMUM_WINDOW_MINUTES = 48 * 60;
+
+const estimatedCostNonNegativeIntSchema = z.number().int().nonnegative();
+const estimatedCostWindowMinutesSchema = z
+	.number()
+	.int()
+	.min(TASK_ESTIMATED_COST_MINIMUM_WINDOW_MINUTES)
+	.max(TASK_ESTIMATED_COST_MAXIMUM_WINDOW_MINUTES);
+
+export const runtimeTaskEstimatedCostBoundKindSchema = z.enum([
+	"exact_catalog_estimate",
+	"lower_bound_with_unpriced_usage",
+	"unavailable",
+]);
+export type RuntimeTaskEstimatedCostBoundKind = z.infer<typeof runtimeTaskEstimatedCostBoundKindSchema>;
+
+export const runtimeTaskEstimatedCostSessionRoleSchema = z.enum([
+	"main",
+	"former_main",
+	"task_collaborator",
+	"by_the_way",
+	"unknown",
+]);
+export type RuntimeTaskEstimatedCostSessionRole = z.infer<typeof runtimeTaskEstimatedCostSessionRoleSchema>;
+
+export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
+	conversationSessionId: z.string(),
+	role: runtimeTaskEstimatedCostSessionRoleSchema,
+	agentId: z.string(),
+	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
+	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
+	totalTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowTokens: estimatedCostNonNegativeIntSchema,
+	unpricedTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowUnpricedTokens: estimatedCostNonNegativeIntSchema,
+	totalRequestCount: estimatedCostNonNegativeIntSchema,
+	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
+	lastUsageObservedAtEpochMs: z.number().nullable(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	unpricedModelIds: z.array(z.string()),
+});
+export type RuntimeTaskEstimatedCostSessionBreakdown = z.infer<typeof runtimeTaskEstimatedCostSessionBreakdownSchema>;
+
+export const runtimeTaskEstimatedCostCoverageSchema = z.object({
+	directManagedSessionCount: estimatedCostNonNegativeIntSchema,
+	coveredSessionCount: estimatedCostNonNegativeIntSchema,
+	totalTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowTokens: estimatedCostNonNegativeIntSchema,
+	unpricedTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowUnpricedTokens: estimatedCostNonNegativeIntSchema,
+	unpricedModelIds: z.array(z.string()),
+	unsupportedAgentIds: z.array(z.string()),
+	missingTranscriptSessionCount: estimatedCostNonNegativeIntSchema,
+	unreadableTranscriptSessionCount: estimatedCostNonNegativeIntSchema,
+	oversizedLinesSkipped: estimatedCostNonNegativeIntSchema,
+	isBackfillPending: z.boolean(),
+});
+export type RuntimeTaskEstimatedCostCoverage = z.infer<typeof runtimeTaskEstimatedCostCoverageSchema>;
+
+export const runtimeTaskEstimatedCostSummarySchema = z.object({
+	workspaceId: z.string(),
+	taskId: z.string(),
+	taskIncarnationCreatedAtEpochMs: z.number(),
+	scope: z.literal("direct_managed_sessions"),
+	pricingSnapshotAsOfDate: z.string(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema,
+	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
+	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
+	totalRequestCount: estimatedCostNonNegativeIntSchema,
+	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
+	lastUsageObservedAtEpochMs: z.number().nullable(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	coverage: runtimeTaskEstimatedCostCoverageSchema,
+	sessions: z.array(runtimeTaskEstimatedCostSessionBreakdownSchema).optional(),
+});
+export type RuntimeTaskEstimatedCostSummary = z.infer<typeof runtimeTaskEstimatedCostSummarySchema>;
+
+export const runtimeTaskEstimatedCostBatchRequestSchema = z.object({
+	workspaceIds: z.array(z.string().min(1)).max(200).optional(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema.default(TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES),
+});
+export type RuntimeTaskEstimatedCostBatchRequest = z.infer<typeof runtimeTaskEstimatedCostBatchRequestSchema>;
+
+export const runtimeTaskEstimatedCostBatchResponseSchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: z.number().int(),
+	pricingSnapshotAsOfDate: z.string(),
+	items: z.array(runtimeTaskEstimatedCostSummarySchema),
+});
+export type RuntimeTaskEstimatedCostBatchResponse = z.infer<typeof runtimeTaskEstimatedCostBatchResponseSchema>;
+
+export const runtimeTaskEstimatedCostDetailRequestSchema = z.object({
+	workspaceId: z.string().min(1),
+	taskId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().optional(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema.default(TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES),
+});
+export type RuntimeTaskEstimatedCostDetailRequest = z.infer<typeof runtimeTaskEstimatedCostDetailRequestSchema>;
+
+export const runtimeTaskEstimatedCostDetailResponseSchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: z.number().int(),
+	pricingSnapshotAsOfDate: z.string(),
+	summary: runtimeTaskEstimatedCostSummarySchema.nullable(),
+});
+export type RuntimeTaskEstimatedCostDetailResponse = z.infer<typeof runtimeTaskEstimatedCostDetailResponseSchema>;
+
 export const runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
 });
 export type RuntimeTaskCardActionReadTaskCardWithBoardColumnRequest = z.infer<
 	typeof runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema
@@ -2211,6 +2348,8 @@ export const runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema = z.
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_found_on_workspace_board"),
 			taskCardSnapshot: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
+			estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
+			estimatedCostUnavailableReason: z.string().optional(),
 		}),
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_not_found_on_workspace_board"),
@@ -2672,6 +2811,7 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	userTurnKind: runtimeTaskSessionUserTurnKindSchema,
 	// 停止证明和所属执行处置齐备时，投影独立的后台等待分组。
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
+	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
 	ownedBackgroundWorkWaitingStatus: runtimeOwnedBackgroundWorkWaitingStatusSchema.optional(),
 	codexNativeTurnVerificationPending: runtimeCodexNativeTurnVerificationPendingSchema.optional(),
 	// Description 最后一次内容变化的时刻（老卡回落 updatedAt，同 Backlog 排序）。
@@ -2701,6 +2841,8 @@ export type RuntimeCrossProjectTaskSwitcherEntry = z.infer<typeof runtimeCrossPr
 
 export const runtimeAllProjectsTaskGroupQueryRequestSchema = z.object({
 	recentDays: z.union([z.literal(7), z.literal(30)]).default(7),
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
 });
 export type RuntimeAllProjectsTaskGroupQueryRequest = z.infer<typeof runtimeAllProjectsTaskGroupQueryRequestSchema>;
 
@@ -2727,6 +2869,7 @@ export const runtimeAllProjectsTaskGroupQuerySnapshotSchema = z.object({
 			}),
 		]),
 	),
+	taskEstimatedCostBatch: runtimeTaskEstimatedCostBatchResponseSchema.optional(),
 });
 export type RuntimeAllProjectsTaskGroupQuerySnapshot = z.infer<typeof runtimeAllProjectsTaskGroupQuerySnapshotSchema>;
 
@@ -2985,6 +3128,9 @@ export const runtimeStateStreamSnapshotMessageSchema = z.object({
 	workspaceMetadata: runtimeWorkspaceMetadataSchema.nullable(),
 	// 跨全部 workspace 聚合的通知 feed（铃铛/日志用），随首帧快照下发；空时为 []。
 	notificationLog: z.array(runtimeNotificationFeedEntrySchema),
+	// 跨实例对端未读交棒红点映射（<peerId>~<workspaceId> -> taskId[]）：仅驱动卡片右上角未读红点，
+	// 严格独立于 notificationLog，不污染本机通知铃铛与 OS 弹窗/语音。
+	peerUnreadHandoffTaskIdsByWorkspaceId: z.record(z.string().min(1), z.array(z.string().min(1))).optional(),
 });
 export type RuntimeStateStreamSnapshotMessage = z.infer<typeof runtimeStateStreamSnapshotMessageSchema>;
 
@@ -3074,6 +3220,16 @@ export const runtimeStateStreamNotificationLogUpdatedMessageSchema = z.object({
 });
 export type RuntimeStateStreamNotificationLogUpdatedMessage = z.infer<
 	typeof runtimeStateStreamNotificationLogUpdatedMessageSchema
+>;
+
+// 跨实例未读交棒红点独立广播通道：按 <peerId>~<workspaceId> -> unread taskId[] 整份替换，
+// 不混入 notification_log_updated（避免本机铃铛/OS 通知受到影响）。
+export const runtimeStateStreamPeerUnreadHandoffTasksUpdatedMessageSchema = z.object({
+	type: z.literal("peer_unread_handoff_tasks_updated"),
+	peerUnreadHandoffTaskIdsByWorkspaceId: z.record(z.string().min(1), z.array(z.string().min(1))),
+});
+export type RuntimeStateStreamPeerUnreadHandoffTasksUpdatedMessage = z.infer<
+	typeof runtimeStateStreamPeerUnreadHandoffTasksUpdatedMessageSchema
 >;
 
 // ---- Exploratory findings canonical schema（蓝图 §D.1）----
@@ -3998,6 +4154,10 @@ export const runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema = z
 export type RuntimeStateStreamSubscriptionQuotaForecastUpdatedMessage = z.infer<
 	typeof runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema
 >;
+export const runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema = z.object({
+	type: z.literal("claude_account_usage_monitor_updated"),
+	// 仅发失效信号，账号用量只能由授权的浏览器单独读取。
+});
 
 // v2 只给声明支持的连接发送；序号覆盖实体状态，业务通知继续使用既有独立消息。
 function runtimeEntityCollectionPatchSchema<Schema extends z.ZodType>(entity: Schema) {
@@ -4089,6 +4249,7 @@ export const runtimeStateStreamMessageSchema = z.discriminatedUnion("type", [
 	runtimeStateStreamDailyWorkProgressStatisticsUpdatedMessageSchema,
 	runtimeStateStreamSystemLoadAndRuntimeStatusUpdatedMessageSchema,
 	runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema,
+	runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema,
 	taskVisualizationArtifactsUpdatedMessageSchema,
 	taskVisualizationPreviewRequestedMessageSchema,
 	z.object({
@@ -4106,6 +4267,7 @@ export const runtimeStateStreamMessageSchema = z.discriminatedUnion("type", [
 	runtimeStateStreamTaskChatMessageSchema,
 	runtimeStateStreamTaskChatClearedMessageSchema,
 	runtimeStateStreamNotificationLogUpdatedMessageSchema,
+	runtimeStateStreamPeerUnreadHandoffTasksUpdatedMessageSchema,
 	runtimeStateStreamExploratoryFindingsUpdatedMessageSchema,
 	runtimeStateStreamExplorationThreadGraphUpdatedMessageSchema,
 	runtimeStateStreamQueuedTaskPromptDeliveriesUpdatedMessageSchema,
@@ -4587,6 +4749,19 @@ export const runtimeTaskWorkspaceInfoResponseSchema = z.object({
 });
 export type RuntimeTaskWorkspaceInfoResponse = z.infer<typeof runtimeTaskWorkspaceInfoResponseSchema>;
 
+export const runtimeTaskContextQueryRequestSchema = runtimeTaskWorkspaceInfoRequestSchema.extend({
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
+	taskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+});
+export type RuntimeTaskContextQueryRequest = z.infer<typeof runtimeTaskContextQueryRequestSchema>;
+
+export const runtimeTaskContextQueryResponseSchema = runtimeTaskWorkspaceInfoResponseSchema.extend({
+	estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
+	estimatedCostUnavailableReason: z.string().optional(),
+});
+export type RuntimeTaskContextQueryResponse = z.infer<typeof runtimeTaskContextQueryResponseSchema>;
+
 export const runtimeProjectShortcutSchema = z.object({
 	label: z.string(),
 	command: z.string(),
@@ -4770,6 +4945,7 @@ export const runtimeUserInterfacePreferencesSharedAcrossBrowserOriginsSchema = z
 		.enum(["conversation_only", "conversation_and_tools", "all_records"])
 		.nullable()
 		.optional(),
+	taskConversationTranscriptKeepSubstantiveAnalysisInLevel0: z.boolean().nullable().optional(),
 	newPeerSessionStartInPlanMode: z.boolean().nullable().optional(),
 	newByTheWaySessionStartInPlanMode: z.boolean().nullable().optional(),
 	// 创建、Backlog 保存和直接启动共享；旧配置缺失或 null 时均默认关闭。
@@ -5293,6 +5469,7 @@ export type RuntimeTaskSessionStartRequestInput = z.input<typeof runtimeTaskSess
 
 export const runtimeTerminalAgentModelSelectionOptionsRequestSchema = z.object({
 	agentId: runtimeTerminalAgentModelSelectionAgentIdSchema,
+	includeCodexStartupPreview: z.boolean().optional(),
 });
 export type RuntimeTerminalAgentModelSelectionOptionsRequest = z.infer<
 	typeof runtimeTerminalAgentModelSelectionOptionsRequestSchema
@@ -5332,6 +5509,13 @@ export const runtimeTerminalAgentModelSelectionOptionsResponseSchema = z.object(
 	defaultModelId: z.string().nullable(),
 	defaultLabel: z.string(),
 	options: z.array(runtimeTerminalAgentModelSelectionOptionSchema),
+	codexStartupPreview: z
+		.object({
+			configuredModelId: z.string().nullable(),
+			normalModeReasoningEffort: z.string().nullable(),
+			planModeReasoningEffort: z.string(),
+		})
+		.optional(),
 	warning: z.string().optional(),
 });
 export type RuntimeTerminalAgentModelSelectionOptionsResponse = z.infer<
@@ -5692,6 +5876,120 @@ export const runtimeTaskChatStructuredToolCallSchema = z.object({
 });
 export type RuntimeTaskChatStructuredToolCall = z.infer<typeof runtimeTaskChatStructuredToolCallSchema>;
 
+export const runtimeTaskChatMessageAssistantTierSchema = z.enum([
+	"turn_final_response",
+	"pre_decision_context",
+	"mid_turn_substantive_analysis",
+	"mid_turn_narration",
+]);
+export type RuntimeTaskChatMessageAssistantTier = z.infer<typeof runtimeTaskChatMessageAssistantTierSchema>;
+
+export const runtimeTaskChatMessageAuthorshipSchema = z.enum([
+	"human_typed",
+	"human_decision_selection",
+	"human_decision_note",
+	"human_plan_verdict",
+	"human_tool_rejection",
+	"programmatic_injection",
+	"agent_authored",
+	"system_generated",
+]);
+export type RuntimeTaskChatMessageAuthorship = z.infer<typeof runtimeTaskChatMessageAuthorshipSchema>;
+
+export const runtimeTaskChatMessageNoiseFlagSchema = z.object({
+	detector: z.string(),
+	reason: z.string().optional(),
+	matchedMarker: z.string().nullable().optional(),
+	recommendedForRemovalByDefault: z.boolean().optional(),
+});
+export type RuntimeTaskChatMessageNoiseFlag = z.infer<typeof runtimeTaskChatMessageNoiseFlagSchema>;
+
+export const runtimeTaskChatMessageStructuredDecisionOptionSchema = z.object({
+	label: z.string(),
+	description: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessageStructuredDecisionOption = z.infer<
+	typeof runtimeTaskChatMessageStructuredDecisionOptionSchema
+>;
+
+export const runtimeTaskChatMessageStructuredDecisionQuestionSchema = z.object({
+	id: z.string(),
+	header: z.string().nullable().optional(),
+	questionText: z.string(),
+	options: z.array(runtimeTaskChatMessageStructuredDecisionOptionSchema).default([]),
+	multiSelect: z.boolean().default(false),
+	selectedOptionLabels: z.array(z.string()).default([]),
+	freeTextNote: z.string().nullable().optional(),
+	rawAnswerText: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessageStructuredDecisionQuestion = z.infer<
+	typeof runtimeTaskChatMessageStructuredDecisionQuestionSchema
+>;
+
+export const runtimeTaskChatMessageStructuredDecisionDisplaySchema = z.object({
+	decisionToolName: z.string(),
+	toolCallId: z.string().nullable().optional(),
+	resolutionState: z.enum([
+		"answered",
+		"user_rejected_without_answering",
+		"abandoned_without_recorded_tool_result",
+		"pending_or_no_answer_recorded",
+	]),
+	questions: z.array(runtimeTaskChatMessageStructuredDecisionQuestionSchema),
+	followupPromptExcerpt: z.string().nullable().optional(),
+	pairingRole: z.enum(["complete", "call_only", "answer_only"]).optional(),
+});
+export type RuntimeTaskChatMessageStructuredDecisionDisplay = z.infer<
+	typeof runtimeTaskChatMessageStructuredDecisionDisplaySchema
+>;
+
+export const runtimeTaskChatMessagePlanLifecycleSchema = z.object({
+	stage: z.enum(["proposed", "approved", "rejected", "rejected_followup", "proposed_without_recorded_verdict"]),
+	toolCallId: z.string().nullable().optional(),
+	planText: z.string().nullable().optional(),
+	planFilePath: z.string().nullable().optional(),
+	approvalEvidence: z.string().nullable().optional(),
+	followupInstructionText: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessagePlanLifecycle = z.infer<typeof runtimeTaskChatMessagePlanLifecycleSchema>;
+
+export const runtimeTaskChatMessageToolRejectionSchema = z.object({
+	toolName: z.string().nullable().optional(),
+	toolCallId: z.string().nullable().optional(),
+	toolInputSummary: z.string().nullable().optional(),
+	reasonText: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessageToolRejection = z.infer<typeof runtimeTaskChatMessageToolRejectionSchema>;
+
+export const runtimeTaskChatMessageIntentChannelSchema = z.enum([
+	"typed_user_prompt",
+	"structured_question_selected_option",
+	"structured_question_free_text_note",
+	"plan_rejection_followup_instruction",
+	"plan_acceptance_sidelong_endorsement",
+	"tool_use_rejection",
+	"agent_posed_decision_question_with_options",
+	"plan_rejection_repudiated_plan_body",
+	"user_maintained_agent_instruction_file_section",
+	"agent_proposed_plan_body_without_recorded_user_verdict",
+	"programmatic_prompt_injection_declared_by_delivery_layer",
+]);
+export type RuntimeTaskChatMessageIntentChannel = z.infer<typeof runtimeTaskChatMessageIntentChannelSchema>;
+
+export const runtimeTaskChatMessageIntentEvidenceSignalSchema = z.object({
+	signalId: z.string(),
+	channel: runtimeTaskChatMessageIntentChannelSchema,
+	channelConfidence: z.enum(["high", "medium", "low"]),
+	isAgentAuthoredChannel: z.boolean(),
+	isPureAcknowledgement: z.boolean(),
+	noiseFlags: z.array(runtimeTaskChatMessageNoiseFlagSchema).optional(),
+	sourceLocator: z.string().nullable().optional(),
+	textPreview: z.string().max(600).nullable().optional(),
+});
+export type RuntimeTaskChatMessageIntentEvidenceSignal = z.infer<
+	typeof runtimeTaskChatMessageIntentEvidenceSignalSchema
+>;
+
 export const runtimeTaskChatMessageSchema = z.object({
 	id: z.string(),
 	role: z.enum(["user", "assistant", "system", "tool", "reasoning", "status"]),
@@ -5727,6 +6025,14 @@ export const runtimeTaskChatMessageSchema = z.object({
 			// 挂在消息上而不是另开一条 UI 通道：决策天然属于会话流的一部分，且刷新/重连后
 			// 能随消息历史一起恢复，不会丢。
 			userDecision: runtimeTaskAgentUserDecisionSchema.nullable().optional(),
+			// 确定性会话核心投影增强字段（向后兼容，供文档阅读器、意图索引及下游对照面板共用）。
+			structuredDecisionDisplay: runtimeTaskChatMessageStructuredDecisionDisplaySchema.nullable().optional(),
+			planLifecycle: runtimeTaskChatMessagePlanLifecycleSchema.nullable().optional(),
+			toolRejection: runtimeTaskChatMessageToolRejectionSchema.nullable().optional(),
+			messageAuthorship: runtimeTaskChatMessageAuthorshipSchema.nullable().optional(),
+			noiseFlags: z.array(runtimeTaskChatMessageNoiseFlagSchema).optional(),
+			assistantTier: runtimeTaskChatMessageAssistantTierSchema.nullable().optional(),
+			intentEvidenceSignals: z.array(runtimeTaskChatMessageIntentEvidenceSignalSchema).optional(),
 		})
 		.nullable()
 		.optional(),
@@ -5999,7 +6305,9 @@ export const runtimeTaskConversationSessionCreateRequestSchema = runtimeCreation
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),
 	idempotencyKey: z.string().trim().min(1).max(200),
 	sessionRole: z.enum(["by_the_way", "task_collaborator"]),
-	contextSource: z.enum(["creator", "current_main", "fresh"]).default("creator"),
+	contextSource: z
+		.enum(["creator", "current_main", "fresh", "extracted_from_main", "extracted_from_creator"])
+		.default("creator"),
 	contextSourceTaskConversationSessionId: z.string().min(1).optional(),
 	agentId: runtimeAgentIdSchema.optional(),
 	initialMessage: z.string().max(1_000_000).default(""),
@@ -8621,6 +8929,7 @@ export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
 	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
 });
 export type RuntimeDailyWorkProgressTokenUsageSummary = z.infer<typeof runtimeDailyWorkProgressTokenUsageSummarySchema>;
+
 export const runtimeClaimDailyWorkProgressCelebrationsRequestSchema = runtimeDailyWorkProgressRequestSchema.extend({
 	achievementIds: z.array(z.string().max(1024)).max(100),
 });

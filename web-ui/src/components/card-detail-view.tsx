@@ -51,9 +51,11 @@ import { TaskConversationSessionsPanel } from "@/components/detail-panels/task-c
 import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/detail-panels/task-conversation-transcript-document-reader-panel";
 import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
+import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
+import type { TaskSessionContextOverviewMetadata } from "@/components/detail-panels/task-session-context-anchor-header";
 import { TaskSessionInformationActions } from "@/components/detail-panels/task-session-information-actions";
 import { TaskVisualizationArtifactsPanel } from "@/components/detail-panels/task-visualization-artifacts-panel";
 import { TaskWorkbench } from "@/components/detail-panels/task-workbench";
@@ -78,6 +80,10 @@ import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conver
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
 import { useAgentRaisedPendingUserDecision } from "@/hooks/use-agent-raised-pending-user-decision";
 import { useConversationSessionTurnProjection } from "@/hooks/use-conversation-session-turn-projection";
+import {
+	type TaskWorktreeGitMetadataPollCandidateInProject,
+	useCrossProjectTaskWorktreeGitMetadataPolling,
+} from "@/hooks/use-cross-project-task-worktree-git-metadata-polling";
 import type { ExplorationThreadGraphData } from "@/hooks/use-exploration-thread-graph";
 import { useFocusViewDesktopPanelArrangement } from "@/hooks/use-focus-view-desktop-panel-arrangement";
 import { useIsMobile } from "@/hooks/use-is-mobile";
@@ -970,6 +976,26 @@ export function CardDetailView({
 	const desktopArrangement = useFocusViewDesktopPanelArrangement();
 	const isWorkbenchBelowAgent = desktopArrangement.arrangement === "agent_above_workbench_below";
 	const mobileFocusedTaskIdentity = JSON.stringify([currentProjectId, selection.card.id]);
+	// 移动端详情页会卸载左栏 ViewingSystemPanel，远端项目又不走本机 workspaceMetadata 推流；
+	// 针对当前聚焦的远端非 Backlog 任务保留单条目轻量轮询，保证移动端卡头展示完整 Git 摘要。
+	const mobilePeerFocusedTaskGitMetadataPollEntries = useMemo<
+		readonly TaskWorktreeGitMetadataPollCandidateInProject[]
+	>(
+		() =>
+			isMobile && owningPeerKanbanInstance !== null && currentProjectId !== null && selection.column.id !== "backlog"
+				? [
+						{
+							workspaceId: currentProjectId,
+							entry: { taskId: selection.card.id, columnId: selection.column.id },
+						},
+					]
+				: [],
+		[isMobile, owningPeerKanbanInstance, currentProjectId, selection.card.id, selection.column.id],
+	);
+	useCrossProjectTaskWorktreeGitMetadataPolling({
+		entriesInProjects: mobilePeerFocusedTaskGitMetadataPollEntries,
+		currentProjectId,
+	});
 	const localMobileFocusViewControls = useMobileFocusViewCollapsibleControls({
 		enabled: mobileFocusViewControls === undefined && isMobile,
 		focusedTaskIdentity: mobileFocusedTaskIdentity,
@@ -1698,6 +1724,32 @@ export function CardDetailView({
 		) : null;
 	const isMainTaskConversationSessionSelected =
 		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card);
+	const selectedConversationSessionMeta = activeTaskConversationSessionSummary?.taskConversationSessionMetadata;
+	const taskContextOverviewMetadata = useMemo<TaskSessionContextOverviewMetadata>(
+		() => ({
+			title: selection.card.title,
+			taskDescription: selection.card.taskDescription ?? null,
+			initialPrompt: selection.card.prompt,
+			isSideSession: !isMainTaskConversationSessionSelected,
+			sessionDisplayName:
+				selectedConversationSessionMeta?.conversationSessionName ??
+				(selectedConversationSessionMeta?.taskConversationSessionRole === "by_the_way"
+					? "By the way"
+					: selectedConversationSessionMeta?.taskConversationSessionRole === "task_collaborator"
+						? "Peer"
+						: null),
+			agentId: effectiveTaskConversationSessionAgentId,
+		}),
+		[
+			effectiveTaskConversationSessionAgentId,
+			isMainTaskConversationSessionSelected,
+			selectedConversationSessionMeta?.conversationSessionName,
+			selectedConversationSessionMeta?.taskConversationSessionRole,
+			selection.card.prompt,
+			selection.card.taskDescription,
+			selection.card.title,
+		],
+	);
 	// 探索地图与本会话 Findings 使用现有工作台模块；Done 也展示持久资产，不依赖实时聊天投影。
 	// 「本会话 findings」section（蓝图 §G.2）：复用同一份 workspace 级 findings 集合，只在调用方传了
 	// findings 上下文时出现（exploratoryFindings !== undefined）。旧 session map 面板退役后独立挂在
@@ -2074,11 +2126,17 @@ export function CardDetailView({
 			mobileHeaderToolbarElement={mobileHeaderToolbarElement}
 			headerInformationContent={sessionInformationActions}
 			narrowMobileInformationContent={
-				<TaskResourceUsageDetailPanel
+				<div
 					key={JSON.stringify([currentProjectId, selection.card.id, selectedTaskConversationSessionId])}
-					taskCardId={selection.card.id}
-					presentation="toolbar_popover"
-				/>
+					className="flex flex-col gap-1"
+				>
+					<TaskEstimatedCostDetailPanel
+						workspaceId={currentProjectId}
+						taskCardId={selection.card.id}
+						taskCreatedAtEpochMs={selection.card.createdAt}
+					/>
+					<TaskResourceUsageDetailPanel taskCardId={selection.card.id} presentation="toolbar_popover" />
+				</div>
 			}
 			autoFocus={!taskLookupWorkbenchContent}
 			showMoveToTrash={
@@ -2117,6 +2175,7 @@ export function CardDetailView({
 					? () => onStartFreshTaskSessionWithOriginalPrompt(selection.card.id)
 					: undefined
 			}
+			taskOverview={taskContextOverviewMetadata}
 		/>
 	);
 	// 提问它的那个会话活体仍在跑、且仍停在提问回合 ⇒ 终端里此刻显示的就是这道题的交互式选择器。
@@ -2295,6 +2354,7 @@ export function CardDetailView({
 								key={mobileFocusedTaskIdentity}
 								stageDisplayName={selection.column.title}
 								idleCollapseController={mobileFocusViewIdleCollapseController}
+								taskCardWorkspaceIdForCrossProjectGitMetadataPolling={currentProjectId}
 								cardBusinessProps={buildTaskCardBusinessProps({
 									card: selection.card,
 									taskSessions,

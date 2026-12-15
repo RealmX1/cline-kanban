@@ -684,6 +684,10 @@ describe("mainline-test-train-debounced-trigger", () => {
 		);
 		expect(xml).toContain("/Users/realmx/Documents/GitHub/cline-kanban/.git/packed-refs");
 		expect(xml).toContain("<key>StartInterval</key>\n\t<integer>600</integer>");
+		expect(xml).toContain("<key>ProcessType</key>\n\t<string>Standard</string>");
+		expect(xml).toContain("<key>Nice</key>\n\t<integer>10</integer>");
+		expect(xml).not.toContain("<string>Background</string>");
+		expect(xml).not.toContain("<key>LowPriorityIO</key>");
 
 		expect(
 			parseTriggerCliArgs(["--node-executable=/opt/node22/bin/node", "--force-rerun-failed"]).nodeExecutablePath,

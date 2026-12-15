@@ -11,10 +11,12 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
+import { createDeterministicHandoverUserIntentContextProvider } from "../agent-session-history/deterministic-handover-user-intent-context-provider";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
+import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
 import { IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES } from "../core/agent-idle-context-compaction-policy";
 import type {
@@ -106,6 +108,7 @@ import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
+import { buildInterWorkUnitRelationWorkUnitKey } from "../inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
 import {
 	activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture,
 	appendCommittedEventsIntoLedgerOfActiveKanbanRuntimeLiveCaptureAndWaitForCommit,
@@ -124,6 +127,7 @@ import {
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
 import {
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
@@ -188,6 +192,7 @@ import {
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
+import { resolveSubscriptionQuotaControlPlaneRootPath } from "../subscription-quota/quota-control-plane-storage";
 import { SubscriptionQuotaForecastService } from "../subscription-quota/subscription-quota-forecast-service";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
 import {
@@ -561,6 +566,36 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(tokenUsageRevision, ["token_usage"]),
 		warn: deps.warn,
 	});
+	const monitorOverride = process.env.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT?.trim();
+	const claudeAccountUsageMonitorStorageRoot =
+		monitorOverride ||
+		join(
+			resolveSubscriptionQuotaControlPlaneRootPath(),
+			"claude-account-usage-monitor",
+			createHash("sha256").update(getRuntimeHomePath()).digest("hex").slice(0, 16),
+		);
+	const claudeAccountUsageMonitorService = createClaudeAccountUsageMonitorService({
+		previousDatabasePath: monitorOverride
+			? undefined
+			: join(getRuntimeHomePath(), "claude-account-usage-monitor", "monitor-v1.sqlite3"),
+		storageDatabasePath: join(claudeAccountUsageMonitorStorageRoot, "monitor-v1.sqlite3"),
+		probeWorkingDirectoryPath: join(claudeAccountUsageMonitorStorageRoot, "probe-cwd"),
+		listKanbanSessionSummaries: () =>
+			Array.from(
+				new Set([
+					...deps.workspaceRegistry.listManagedWorkspaces().map(({ workspaceId }) => workspaceId),
+					...acpTaskSessionServiceByWorkspaceId.keys(),
+				]),
+			).flatMap((workspaceId) =>
+				listProjectRuntimeSessionSummaries(workspaceId).map((summary) => ({ workspaceId, summary })),
+			),
+		onSnapshotUpdated: () => deps.runtimeStateHub.broadcastClaudeAccountUsageMonitorUpdated?.(),
+		warn: deps.warn,
+	});
+	const unregisterClaudeAccountUsageMonitorSessionSummaryObserver =
+		deps.runtimeStateHub.registerTaskSessionSummaryObserver?.((workspaceId, summary) => {
+			claudeAccountUsageMonitorService.observeKanbanSessionSummaries([{ workspaceId, summary }]);
+		});
 	const taskVisualizationArtifactApi = new TaskVisualizationArtifactService({
 		resolveWorkspaceScope: async (workspaceId) => {
 			const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
@@ -1596,6 +1631,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			new Map((await listWorkspaceIndexEntries()).map((entry) => [entry.workspaceId, entry.repoPath])),
 		loadWorkspaceBoardById,
 	});
+	// 跨实例统一看板 Worktree / Git 遥测扇出：仅服务本机请求（对端入口进来的请求只查本机 cache，绝不二次转发）。
+	const crossProjectTaskWorktreeGitMetadataFanout = createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout({
+		readLocalMetadata:
+			crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
+		isPeerKnownUnavailable: (peerId) => deps.runtimeStateHub.isPeerKanbanInstanceKnownUnavailable?.(peerId) ?? false,
+		getPeerConnectionGeneration: (peerId) =>
+			deps.runtimeStateHub.getPeerKanbanInstanceConnectionGeneration?.(peerId) ?? 0,
+	});
 
 	const hookReviewSnapshotReadinessProbesByWorkspaceId = new Map<
 		string,
@@ -1639,6 +1682,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			const persistedSummary = (
 				await loadPersistedWorkspaceSessionsById(request.workspaceId, { requireCompleteRead: true })
 			)[request.taskId];
+			const isColdReconstructedLostProcessInterrupted =
+				summary?.pid === null &&
+				summary.liveness === "interrupted" &&
+				Boolean(persistedSummary && resolveSessionFacets(persistedSummary).turnOwner === "agent");
 			return {
 				taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
 				isTaskExecutionAllowed: Boolean(
@@ -1649,7 +1696,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						(card.mainTaskConversationSessionId
 							? card.mainTaskConversationSessionId === request.taskId
 							: request.taskId === card.id) &&
-						summary?.liveness !== "interrupted" &&
+						(summary?.liveness !== "interrupted" || isColdReconstructedLostProcessInterrupted) &&
 						summary?.liveness !== "failed",
 				),
 				summary,
@@ -2266,6 +2313,24 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		runCommand: deps.runCommand,
 		warn: deps.warn,
 		broadcastState: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
+		userIntentContextProvider: createDeterministicHandoverUserIntentContextProvider({
+			listProjectSessions: async (workspaceId) => {
+				const persistedSessions = await loadPersistedWorkspaceSessionsById(workspaceId).catch(() => ({}));
+				const merged: Record<string, RuntimeTaskSessionSummary> = { ...persistedSessions };
+				for (const liveSummary of listProjectRuntimeSessionSummaries(workspaceId)) {
+					const persisted = merged[liveSummary.taskId];
+					if (
+						persisted?.agentNativeConversationSessionIdentity &&
+						!liveSummary.agentNativeConversationSessionIdentity &&
+						liveSummary.startedAt === null
+					) {
+						continue;
+					}
+					merged[liveSummary.taskId] = liveSummary;
+				}
+				return merged;
+			},
+		}),
 	});
 	pauseAutomaticMainSessionHandoverForStoppedTask = taskMainSessionHandoverApi.pauseForExplicitStop;
 
@@ -2588,6 +2653,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					: null,
 			taskCommandExecutionApi,
 			dailyWorkProgressStatisticsApi: dailyWorkProgressStatisticsService,
+			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
@@ -2657,8 +2723,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				getAllProjectsTaskGroupQuerySnapshot: deps.workspaceRegistry.getAllProjectsTaskGroupQuerySnapshot,
 				listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon:
 					deps.workspaceRegistry.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon,
-				readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries:
-					crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
+				readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries: peerKanbanInstanceAccessorPrincipal
+					? crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries
+					: crossProjectTaskWorktreeGitMetadataFanout.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
 				onTaskOpenedByUser: (workspaceId, taskId, openedAtMs) => {
 					// 主会话发生交接后，仅给当前权威主会话续期，不给降级为协作会话的原卡 ID 续期。
 					const authoritativeMainSessionIds = new Set<string>();
@@ -3094,6 +3161,86 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 							readLocalPersistentKanbanInstanceId: async () =>
 								(await readKanbanInstanceIdentitiesForRelationPresentation()).localKanbanInstance
 									?.persistentKanbanInstanceId ?? null,
+							resolveLocalKanbanBoardCardPreviewMetadataBatch: async (cardRefs, options) => {
+								const result = new Map<
+									string,
+									{
+										currentWorkspaceId: string;
+										title: string | null;
+										workspaceRepositoryPath: string | null;
+										lastKnownBoardColumnId: string | null;
+										permanentlyRemovedFromBoardAt: number | null;
+										identityKnownToLedger: boolean;
+									}
+								>();
+								await readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture(
+									async (reader) => {
+										const identities = reader.projectionState.kanbanBoardCardIdentityProjectionState;
+										const uniqueRefs = new Map<string, (typeof cardRefs)[number]>();
+										for (const cardRef of cardRefs) {
+											const rawKey = `${cardRef.workspaceId}\0${cardRef.taskId}\0${cardRef.taskIncarnationCreatedAtEpochMs}`;
+											if (!uniqueRefs.has(rawKey)) uniqueRefs.set(rawKey, cardRef);
+										}
+										const identityByRawKey = new Map<
+											string,
+											ReturnType<typeof identities.projectionsByKanbanBoardCardWorkUnitKey.get>
+										>();
+										const titleHashes: string[] = [];
+										for (const [rawKey, cardRef] of uniqueRefs) {
+											const identity = identities.projectionsByKanbanBoardCardWorkUnitKey.get(
+												buildInterWorkUnitRelationWorkUnitKey(cardRef),
+											);
+											identityByRawKey.set(rawKey, identity);
+											const titleHash = identity?.currentFieldValueSha256ByFieldName.title;
+											if (options.includeDisplayFields && titleHash) titleHashes.push(titleHash);
+										}
+										const [titleValues, registeredWorkspaces] = options.includeDisplayFields
+											? await Promise.all([
+													titleHashes.length > 0
+														? reader.readRetainedTaskCardFieldValuesBySha256([...new Set(titleHashes)])
+														: Promise.resolve(new Map<string, unknown>()),
+													listWorkspaceIndexEntries().catch(() => []),
+												])
+											: [new Map<string, unknown>(), []];
+										const registeredPathByWorkspaceId = new Map(
+											registeredWorkspaces.map((entry) => [entry.workspaceId, entry.repoPath]),
+										);
+										for (const [rawKey, cardRef] of uniqueRefs) {
+											const identity = identityByRawKey.get(rawKey);
+											if (!identity) {
+												result.set(rawKey, {
+													currentWorkspaceId: cardRef.workspaceId,
+													title: null,
+													workspaceRepositoryPath: null,
+													lastKnownBoardColumnId: null,
+													permanentlyRemovedFromBoardAt: null,
+													identityKnownToLedger: false,
+												});
+												continue;
+											}
+											const currentWorkspaceId = identity.currentWorkspaceId ?? cardRef.workspaceId;
+											const titleHash = identity.currentFieldValueSha256ByFieldName.title;
+											const titleValue =
+												options.includeDisplayFields && titleHash ? titleValues.get(titleHash) : null;
+											result.set(rawKey, {
+												currentWorkspaceId,
+												title: typeof titleValue === "string" ? titleValue : null,
+												workspaceRepositoryPath: options.includeDisplayFields
+													? (registeredPathByWorkspaceId.get(currentWorkspaceId) ??
+														identities.workspaceRepositoryPathByWorkspaceIdObservedAtBaseline.get(
+															currentWorkspaceId,
+														) ??
+														null)
+													: null,
+												lastKnownBoardColumnId: identity.lastKnownBoardColumnId,
+												permanentlyRemovedFromBoardAt: identity.permanentlyRemovedFromBoardAt,
+												identityKnownToLedger: true,
+											});
+										}
+									},
+								).catch(() => undefined);
+								return result;
+							},
 							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
 							taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 						},
@@ -3307,6 +3454,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskVisualizationArtifactApi.stop(),
 			taskLookupConversationApi.close(),
 			dailyWorkProgressStatisticsService.close(),
+			Promise.resolve().then(() => {
+				unregisterClaudeAccountUsageMonitorSessionSummaryObserver?.();
+				return claudeAccountUsageMonitorService.close();
+			}),
 			taskIndexingSupportApi.close(),
 			taskMainSessionHandoverApi.close(),
 			promptDraftUsageService.close(),
@@ -3441,6 +3592,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	taskWorktreeDiskUsageMeasurementMonitor.start();
 	promptDraftUsageService.startInitialHistoricalBackfill();
 	dailyWorkProgressStatisticsService.start();
+	claudeAccountUsageMonitorService.start();
 
 	return {
 		url,

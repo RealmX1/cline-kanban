@@ -105,6 +105,13 @@ function execute(command, input) {
    const entries = rows.slice(0, input.limit ?? 50).map(row => { const candidate = JSON.parse(row.candidate_json); delete candidate.rawPayload; delete candidate.evidence; return { ...candidate, sequence: row.sequence, notificationVisitedAt: row.unread_count ? null : candidate.notificationVisitedAt }; });
    return { ...counts, entries, nextBeforeSequence: rows.length > (input.limit ?? 50) ? entries.at(-1).sequence : null, revision: database.prepare("SELECT coalesce(max(sequence), 0) AS revision FROM notification_lifecycle_events").get().revision };
   }
+  case "unreadPanelTasks": {
+   const filter = "panel_visibility = 'visible' AND visited_at IS NULL AND NOT EXISTS (SELECT 1 FROM notification_task_panel_states AS task_state WHERE task_state.workspace_id = notification_candidates.workspace_id AND task_state.task_id = notification_candidates.task_id AND task_state.is_done = 1)";
+   if (typeof input?.workspaceId === "string" && input.workspaceId.length > 0) {
+    return database.prepare(`SELECT DISTINCT workspace_id AS workspaceId, task_id AS taskId FROM notification_candidates WHERE workspace_id = ? AND ${filter} ORDER BY task_id`).all(input.workspaceId);
+   }
+   return database.prepare(`SELECT DISTINCT workspace_id AS workspaceId, task_id AS taskId FROM notification_candidates WHERE ${filter} ORDER BY workspace_id, task_id`).all();
+  }
   case "taskStates": {
    const statement = database.prepare("INSERT INTO notification_task_panel_states(workspace_id,task_id,is_done) VALUES (?,?,?) ON CONFLICT(workspace_id,task_id) DO UPDATE SET is_done=excluded.is_done");
    for (const task of input.tasks) {

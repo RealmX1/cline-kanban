@@ -32,7 +32,7 @@ export function TaskCardCornerStatusIndicatorsFromRuntimeState({
 				? viewingSystemModel.unreadHandoffEntryKeys.has(entryKey)
 				: host?.notificationLogByWorkspaceId[resolvedWorkspaceId ?? ""]?.some(
 						(entry) => entry.taskId === taskId && entry.visitedAt === null,
-					)),
+					) || host?.peerUnreadHandoffTaskIdsByWorkspaceId?.[resolvedWorkspaceId ?? ""]?.includes(taskId)),
 	);
 	const facets = sessionSummary ? resolveSessionFacets(sessionSummary) : null;
 	const isAgentRunning =

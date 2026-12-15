@@ -70,6 +70,9 @@ export interface UseProjectNavigationResult {
 	>["queuedTaskPromptDeliveryProjectionsByTaskId"];
 	streamSnapshotGeneration: ReturnType<typeof useRuntimeStateStream>["streamSnapshotGeneration"];
 	notificationLogByWorkspaceId: ReturnType<typeof useRuntimeStateStream>["notificationLogByWorkspaceId"];
+	peerUnreadHandoffTaskIdsByWorkspaceId: ReturnType<
+		typeof useRuntimeStateStream
+	>["peerUnreadHandoffTaskIdsByWorkspaceId"];
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
@@ -128,6 +131,7 @@ export function useProjectNavigation({
 		queuedTaskPromptDeliveryProjectionsByTaskId,
 		streamSnapshotGeneration,
 		notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
@@ -503,6 +507,7 @@ export function useProjectNavigation({
 		queuedTaskPromptDeliveryProjectionsByTaskId,
 		streamSnapshotGeneration,
 		notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,

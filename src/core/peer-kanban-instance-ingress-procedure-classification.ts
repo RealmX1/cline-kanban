@@ -14,7 +14,7 @@ import {
 //
 // 永远不进这张表的类别（实例级管理，继续走既有管理渠道）：全局配置写入、部署、runtime 重启/停止、项目登记与删除、
 // 整列永久删卡（单卡按 ID + 代次核对的永久删除经 operate 档开放）、runCommand / shell 终端 / openFile、hook ingest、
-// grant 与对端管理、整板 saveState、git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目。
+// grant 与对端管理、整板 saveState、git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目、本机 Claude Code 账号用量监测（claudeAccountUsageMonitor.*）。
 //
 // act_as_user（视同本人）在 agent 自己的交互里替所属用户出手：直接键入任务终端、答复 agent 的提问与工具权限请求。
 // agent 看不到这些操作的来源，分不出是不是用户本人（所属实例仍把它们记进来访记录）。给免确认 agent 发消息
@@ -50,6 +50,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"projects.getAllProjectsTaskGroupQuerySnapshot": read("instance"),
 	"projects.getAllProjectsTaskSearchIndex": read("instance"),
 	"projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon": read("instance"),
+	"projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries": read("instance"),
 
 	// ── 项目级只读：看板、卡片、diff ────────────────────────────────────────────
 	"workspace.getState": read(),
@@ -95,6 +96,8 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"conversationTree.getConversationSessionTurnProjection": read(),
 	// 10d58：任务创始来源。不含 grant ID 等本机专属信息；来访方据此在自己的界面里显示另一台设备上这张卡的来历。
 	"workUnit.getTaskCreationOrigin": read(),
+	// 直接关联任务预览分页（含其他实例工作单元）：只读查询，由转发层把指向本机实例的跨端条目重定位为本机表达。
+	"workUnit.getDirectlyRelatedTaskPreviewPage": read(),
 	// 查自己发过的消息、建过的卡的结果：只读，且只查得到本 grant 名下的记录。
 	// 放在只读档是为了对账：写请求发出后被降档或回执丢失时，来访方仍能确认它到底有没有生效。
 	"runtime.getPeerInstanceOriginatedTaskMessageStatus": read(),
@@ -108,6 +111,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 
 	// ── 任务操作：编辑卡片与状态操作（判据与副作用全部在所属实例执行，含进 Done 的结案门禁）──────
 	"taskCardAction.updateTaskCardFieldValues": operate(),
+	"runtime.markTaskNotificationsVisited": operate(),
 	"taskCardAction.appendTaskComment": operate(),
 	"taskCardAction.applyTaskStickerEntryMutation": operate(),
 	"taskCardAction.setTaskPinboardPinStateOfTaskCard": operate(),

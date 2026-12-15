@@ -47,6 +47,7 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 		taskShelvingState: card.taskShelvingState,
 		userTurnKind: sessionFacts?.userTurnKind ?? null,
 		isParkedAwaitingDispatchedBackgroundWork: sessionFacts?.isParkedAwaitingDispatchedBackgroundWork ?? false,
+		...(sessionFacts?.activeBackgroundWork ? { activeBackgroundWork: sessionFacts.activeBackgroundWork } : {}),
 		codexNativeTurnVerificationPending: sessionFacts?.codexNativeTurnVerificationPending ?? undefined,
 		taskDescriptionLastUpdatedAt: resolveTaskDescriptionLastUpdatedAt(card),
 		lastOpenedByUserAt,
@@ -73,7 +74,7 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 	};
 }
 
-type OwnedBackgroundWorkWaitingProjectionExecution = Pick<
+export type OwnedBackgroundWorkWaitingProjectionExecution = Pick<
 	TaskCommandExecutionRecord,
 	| "taskId"
 	| "taskIncarnationCreatedAtEpochMs"
@@ -87,7 +88,7 @@ type OwnedBackgroundWorkWaitingProjectionExecution = Pick<
 	| "businessDisposition"
 >;
 
-function resolveOwnedBackgroundWorkWaitingStatus(
+export function resolveOwnedBackgroundWorkWaitingStatus(
 	card: RuntimeBoardCard,
 	mainSessionId: string,
 	facts: TaskSessionFactsForCrossProjectTaskViews | undefined,

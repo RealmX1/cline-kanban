@@ -10,6 +10,7 @@ import { getWorkspaceDirectoryPath, loadWorkspaceContext } from "../../src/state
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import { ensureTaskWorktreeIfDoesntExist } from "../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -134,7 +135,7 @@ describe(
 			await mkdir(fakeAgentDirectory);
 			await writeFile(
 				join(fakeAgentDirectory, "claude"),
-				`#!${process.execPath}\nif(process.argv.includes('--version')){process.stdout.write('2.1.20 (Claude Code)\\n')}else{process.stdout.write('隔离 Agent 已就绪\\n');process.stdin.resume();setInterval(()=>{},1000)}\n`,
+				`${nodeScriptHeader()}\nif(process.argv.includes('--version')){process.stdout.write('2.1.20 (Claude Code)\\n')}else{process.stdout.write('隔离 Agent 已就绪\\n');process.stdin.resume();setInterval(()=>{},1000)}\n`,
 			);
 			await chmod(join(fakeAgentDirectory, "claude"), 0o755);
 			const isolatedEnvironment = fixture.createIsolatedChildProcessEnvironment({

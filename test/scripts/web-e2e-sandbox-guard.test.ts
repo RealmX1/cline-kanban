@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { evaluateWebE2eSandboxGuard } from "../../web-ui/scripts/run-web-e2e.mjs";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 
 const runWebE2eScriptPath = fileURLToPath(new URL("../../web-ui/scripts/run-web-e2e.mjs", import.meta.url));
 const webUiDirectoryPath = realpathSync(fileURLToPath(new URL("../../web-ui", import.meta.url)));
@@ -48,7 +49,7 @@ describe("web-ui e2e 沙箱与审核席硬拦截护栏", () => {
 		const fakePlaywrightPath = join(tempDir, "fake-playwright.mjs");
 		writeFileSync(
 			fakePlaywrightPath,
-			`#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, JSON.stringify(process.argv.slice(2)));\n`,
+			`${nodeScriptHeader()}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, JSON.stringify(process.argv.slice(2)));\n`,
 		);
 		chmodSync(fakePlaywrightPath, 0o755);
 
@@ -92,7 +93,7 @@ describe("web-ui e2e 沙箱与审核席硬拦截护栏", () => {
 		const fakePlaywrightPath = join(tempDir, "fake-playwright.mjs");
 		writeFileSync(
 			fakePlaywrightPath,
-			`#!${process.execPath}\nimport { realpathSync, writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, JSON.stringify({ args: process.argv.slice(2), cwd: realpathSync(process.cwd()) }));\nif (process.env.FAKE_PLAYWRIGHT_EXIT_CODE) process.exit(Number(process.env.FAKE_PLAYWRIGHT_EXIT_CODE));\n`,
+			`${nodeScriptHeader()}\nimport { realpathSync, writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, JSON.stringify({ args: process.argv.slice(2), cwd: realpathSync(process.cwd()) }));\nif (process.env.FAKE_PLAYWRIGHT_EXIT_CODE) process.exit(Number(process.env.FAKE_PLAYWRIGHT_EXIT_CODE));\n`,
 		);
 		chmodSync(fakePlaywrightPath, 0o755);
 

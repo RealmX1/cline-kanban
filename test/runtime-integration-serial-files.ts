@@ -31,6 +31,7 @@ export const RUNTIME_INTEGRATION_SERIAL_FILES: readonly string[] = [
 	"test/integration/codex-native-prompt-delivery-preserves-composer.integration.test.ts",
 	"test/integration/codex-native-session-identity-persistence.integration.test.ts",
 	"test/integration/codex-remote-conversation-real-cli.integration.test.ts",
+	"test/integration/codex-task-reasoning-effort-preview-real-browser.integration.test.ts",
 	"test/integration/codex-user-question-packaged-browser-restart.integration.test.ts",
 	"test/integration/cross-project-task-open-latency-benchmark.integration.test.ts",
 	"test/integration/cross-project-task-switcher-server-card-actions-real-browser.integration.test.ts",

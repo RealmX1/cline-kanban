@@ -9,6 +9,7 @@ import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
 } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -162,7 +163,7 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 	const runtimePort = await findFreeLoopbackPort();
 	const fakeAgentDirectory = join(fixture.fixtureRootDirectoryPath, "isolated-fake-native-agent");
 	await mkdir(fakeAgentDirectory);
-	await writeFile(join(fakeAgentDirectory, "claude"), `#!${process.execPath}\n${FAKE_CLAUDE_SOURCE}`);
+	await writeFile(join(fakeAgentDirectory, "claude"), `${nodeScriptHeader()}\n${FAKE_CLAUDE_SOURCE}`);
 	await chmod(join(fakeAgentDirectory, "claude"), 0o755);
 	// 证据文件与错误日志放在假 claude 旁边（按脚本路径推出），不依赖 Kanban 透传给 agent 的环境变量。
 	const launchEvidenceFile = `${join(fakeAgentDirectory, "claude")}.launches.jsonl`;

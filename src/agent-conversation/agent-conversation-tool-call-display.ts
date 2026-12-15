@@ -408,9 +408,30 @@ function summarizeParsedToolInput(toolName: string, input: unknown): string | nu
 				}
 				break;
 			}
-			case "askquestion": {
+			case "askquestion":
+			case "askuserquestion":
+			case "requestuserinput":
+			case "requestuserinputasync": {
 				if (typeof record.question === "string") {
 					return record.question.split("\n")[0] ?? null;
+				}
+				if (Array.isArray(record.questions) && record.questions.length > 0) {
+					const first = record.questions[0];
+					if (typeof first === "object" && first !== null) {
+						const qRecord = first as Record<string, unknown>;
+						const qText =
+							typeof qRecord.question === "string"
+								? qRecord.question
+								: typeof qRecord.header === "string"
+									? qRecord.header
+									: null;
+						if (qText) {
+							const firstLine = qText.split("\n")[0] ?? qText;
+							return record.questions.length > 1
+								? `${firstLine} (+${record.questions.length - 1} more)`
+								: firstLine;
+						}
+					}
 				}
 				break;
 			}

@@ -52,7 +52,8 @@ export function useTaskCardStickers({
 	workspaceId: string | null;
 	readOnly: boolean;
 }) {
-	const identityKey = JSON.stringify([workspaceId, card.id, card.createdAt, readOnly]);
+	// readOnly 可随远端网络临时断连或权限档位变化，不计入任务身份，避免编辑中途断连清空未保存草稿。
+	const identityKey = JSON.stringify([workspaceId, card.id, card.createdAt]);
 	const currentIdentity = useRef(identityKey);
 	currentIdentity.current = identityKey;
 	const [snapshot, setSnapshot] = useState<TaskStickerSnapshot>(() =>

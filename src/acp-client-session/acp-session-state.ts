@@ -29,6 +29,8 @@ export interface AcpTaskSessionEntry {
 	fallbackAssistantMessageId: string | null;
 	fallbackReasoningMessageId: string | null;
 	toolMessageIdByToolCallId: Map<string, string>;
+	// 本回合在途未闭合的 ACP 工具调用 ID（用于将长命令/子代理工具等待投影到 activeBackgroundWork）。
+	inFlightToolCallIds: Set<string>;
 	// plan（todo 列表）每次都是全量替换，所以只保留一条消息反复重写。
 	planMessageId: string | null;
 }
@@ -89,6 +91,7 @@ export function createAcpTaskSessionEntry(taskId: string, agentId: RuntimeAgentI
 		fallbackAssistantMessageId: null,
 		fallbackReasoningMessageId: null,
 		toolMessageIdByToolCallId: new Map(),
+		inFlightToolCallIds: new Set(),
 		planMessageId: null,
 	};
 }
@@ -97,6 +100,7 @@ export function cloneAcpSummary(summary: RuntimeTaskSessionSummary): RuntimeTask
 	return {
 		...summary,
 		latestHookActivity: summary.latestHookActivity ? { ...summary.latestHookActivity } : null,
+		activeBackgroundWork: summary.activeBackgroundWork ? { ...summary.activeBackgroundWork } : null,
 		latestTurnCheckpoint: summary.latestTurnCheckpoint ? { ...summary.latestTurnCheckpoint } : null,
 		previousTurnCheckpoint: summary.previousTurnCheckpoint ? { ...summary.previousTurnCheckpoint } : null,
 	};
@@ -255,6 +259,7 @@ export function finishAcpStreamedReasoningMessages(entry: AcpTaskSessionEntry): 
 export function clearAcpStreamingGrouping(entry: AcpTaskSessionEntry): void {
 	entry.assistantMessageIdByAcpMessageId.clear();
 	entry.reasoningMessageIdByAcpMessageId.clear();
+	entry.inFlightToolCallIds.clear();
 	entry.fallbackAssistantMessageId = null;
 	entry.fallbackReasoningMessageId = null;
 }

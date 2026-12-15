@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import type { TRPCClient } from "@trpc/client";
 import type { Command } from "commander";
 import { z } from "zod";
+import { buildProgressiveHistoryInspectIndex } from "../agent-session-history/session-progressive-context-bundle";
 import {
 	AGENT_WORK_DELEGATION_SELECTION_CAVEAT,
 	SAME_TASK_COLLABORATION_SESSION_CREATION_GUIDANCE,
@@ -24,6 +25,11 @@ import {
 } from "../core/api-contract";
 import { assertCreationPlanModeWasExplicitlySelected } from "../core/creation-startup-settings";
 import type { RuntimeAppRouter } from "../trpc/app-router";
+import {
+	addTaskEstimatedCostCliOptions,
+	resolveTaskEstimatedCostCliRequest,
+	type TaskEstimatedCostCliFlagOptions,
+} from "./task-estimated-cost-cli-options";
 
 interface TaskConversationSessionCommandDependencies {
 	resolveWorkspace(projectPath: string | undefined): Promise<string>;
@@ -31,7 +37,7 @@ interface TaskConversationSessionCommandDependencies {
 	run(handler: () => Promise<Record<string, unknown>>): Promise<void>;
 }
 
-interface TaskConversationSessionCommandOptions {
+interface TaskConversationSessionCommandOptions extends TaskEstimatedCostCliFlagOptions {
 	taskId?: string;
 	projectPath?: string;
 	sessionId?: string;
@@ -68,6 +74,10 @@ interface TaskConversationSessionCommandOptions {
 	modelProviderId?: string;
 	generationSource?: string;
 	generateDraft?: boolean;
+	level?: string;
+	group?: string;
+	item?: string;
+	search?: string;
 	allowIncompleteContext?: boolean;
 	prepareOnly?: boolean;
 }
@@ -663,8 +673,14 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			.option("--task-incarnation <number>", "宿主任务 createdAt，lookup 必须指定。")
 			.option("--creator-session-id <id>", "冻结的创建者会话身份，由运行时核对真实调用环境。")
 			.option("--role <role>", "by_the_way（只读）或 task_collaborator（可写）。")
-			.option("--context-source <source>", "creator、current_main 或 fresh。")
-			.option("--agent <id>", "默认沿用创建者 Agent；跨 Agent 请使用 fresh。")
+			.option(
+				"--context-source <source>",
+				"creator、current_main、extracted_from_main、extracted_from_creator 或 fresh。",
+			)
+			.option(
+				"--agent <id>",
+				"默认沿用创建者 Agent；跨 Agent 可选 extracted_from_main/extracted_from_creator 或 fresh。",
+			)
 			.option("--start-in-plan-mode [value]", "必须显式选择 true 或 false；单独旗标表示 true。")
 			.option("--task-agent-permission-mode <mode>", "单次权限档位，缺省全部允许。")
 			.option("--model <id>", "单次模型选择；缺省使用所选 Agent 当前默认配置。")
@@ -710,33 +726,382 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				deps.run(() => performConversationSessionLifecycle(operation, options, deps)),
 			);
 	}
-	scoped(sessions.command("list").description("查询会话及持久创建进度，不启动 Agent。")).action(
-		(options: TaskConversationSessionCommandOptions) =>
-			deps.run(async () => {
-				if (!options.taskId) throw new Error("需要 --task-id 或 KANBAN_TASK_ID。");
-				return {
-					ok: true,
-					...(await deps
-						.createClient(await deps.resolveWorkspace(options.projectPath))
-						.runtime.listTaskConversationSessions.query({ taskId: options.taskId })),
-				};
-			}),
+	addTaskEstimatedCostCliOptions(
+		scoped(sessions.command("list").description("查询会话及持久创建进度，不启动 Agent。")),
+	).action((options: TaskConversationSessionCommandOptions) =>
+		deps.run(async () => {
+			if (!options.taskId) throw new Error("需要 --task-id 或 KANBAN_TASK_ID。");
+			const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
+			const workspaceId = await deps.resolveWorkspace(options.projectPath);
+			const client = deps.createClient(workspaceId);
+			const listResult = await client.runtime.listTaskConversationSessions.query({ taskId: options.taskId });
+			if (!estimatedCostRequest.includeEstimatedCost) {
+				return { ok: true, ...listResult };
+			}
+			const costResponse = await client.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
+				.query({
+					workspaceId,
+					taskId: options.taskId,
+					recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+				})
+				.catch((error: unknown) => ({
+					status: "unavailable" as const,
+					unavailableReason: error instanceof Error ? error.message : String(error),
+					summary: null,
+				}));
+			return {
+				ok: true,
+				...listResult,
+				estimatedCost: costResponse.summary,
+				...(costResponse.status !== "ready" && costResponse.unavailableReason
+					? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+					: {}),
+			};
+		}),
 	);
-	scoped(sessions.command("get").description("查询精确会话状态、创建进度与一页历史。"))
+	addTaskEstimatedCostCliOptions(
+		scoped(sessions.command("get").description("查询精确会话状态、创建进度与一页历史。"))
+			.requiredOption("--session-id <id>", "同一任务内的精确会话 ID。")
+			.option("--cursor <cursor>", "上一页返回的 nextCursor。"),
+	).action((options: TaskConversationSessionCommandOptions) =>
+		deps.run(async () => {
+			if (!options.taskId || !options.sessionId) throw new Error("需要任务与会话 ID。");
+			const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
+			const workspaceId = await deps.resolveWorkspace(options.projectPath);
+			const client = deps.createClient(workspaceId);
+			const sessionResult = await client.runtime.getTaskConversationSession.query({
+				taskId: options.taskId,
+				taskConversationSessionId: options.sessionId,
+				cursor: options.cursor,
+			});
+			if (!estimatedCostRequest.includeEstimatedCost) {
+				return { ok: true, ...sessionResult };
+			}
+			const costResponse = await client.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
+				.query({
+					workspaceId,
+					taskId: options.taskId,
+					recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+				})
+				.catch((error: unknown) => ({
+					status: "unavailable" as const,
+					unavailableReason: error instanceof Error ? error.message : String(error),
+					summary: null,
+				}));
+			const matchingSessionCost =
+				costResponse.summary?.sessions?.find((entry) => entry.conversationSessionId === options.sessionId) ?? null;
+			return {
+				ok: true,
+				...sessionResult,
+				sessionEstimatedCost: matchingSessionCost,
+				estimatedCost: costResponse.summary,
+				...(costResponse.status !== "ready" && costResponse.unavailableReason
+					? { estimatedCostUnavailableReason: costResponse.unavailableReason }
+					: {}),
+			};
+		}),
+	);
+	scoped(
+		sessions
+			.command("inspect-history")
+			.description("只读 3 级逐级下探指定会话历史（Level 0 缩略 / Level 1 过程组 / Level 2 单项原文 / 搜索）。"),
+	)
 		.requiredOption("--session-id <id>", "同一任务内的精确会话 ID。")
-		.option("--cursor <cursor>", "上一页返回的 nextCursor。")
+		.option("--level <level>", "展示层级（condensed | full，默认 condensed）。", "condensed")
+		.option("--group <groupId>", "展开指定过程组 Level 1（如 ag-001）。")
+		.option("--item <itemId>", "按需 O(1) 读取指定单项 Level 2 原文（如 item-001）。")
+		.option("--search <query>", "在会话历史中检索关键字（含延迟加载的 L2 正文）。")
 		.action((options: TaskConversationSessionCommandOptions) =>
 			deps.run(async () => {
 				if (!options.taskId || !options.sessionId) throw new Error("需要任务与会话 ID。");
+				const level = options.level ?? "condensed";
+				if (level !== "condensed" && level !== "full") {
+					throw new Error(`--level 仅支持 condensed 或 full，收到无效值：${level}`);
+				}
+				if (options.search !== undefined && !options.search.trim()) {
+					throw new Error("--search 关键字不能为空。");
+				}
+				const client = deps.createClient(await deps.resolveWorkspace(options.projectPath));
+				const pages: Array<Awaited<ReturnType<typeof client.runtime.getTaskConversationHistoryPage.query>>> = [];
+				let cursor: string | undefined;
+				let snapshotHeadCursor: string | undefined;
+				let truncated = false;
+				const truncationReasons: string[] = [];
+				const MAX_PAGES = 32;
+				for (let pageNo = 0; pageNo < MAX_PAGES; pageNo += 1) {
+					const page = await client.runtime.getTaskConversationHistoryPage.query({
+						workspaceTaskId: options.taskId,
+						taskConversationSessionId: options.sessionId,
+						cursor,
+						transcriptReadConsistency: "stable_snapshot",
+						detailLevel:
+							level === "full" && !options.item && !options.group && !options.search ? "full" : "skeleton",
+						primaryMessageLimit: 50,
+					});
+					if (pageNo === 0 && page.snapshotHeadCursor) {
+						snapshotHeadCursor = page.snapshotHeadCursor;
+					}
+					if (page.availability === "unavailable") {
+						return {
+							ok: false,
+							availability: page.availability,
+							unavailabilityReason: page.unavailabilityReason ?? null,
+							notice: page.notice,
+							loadedPagesBeforeError: pageNo,
+						};
+					}
+					if (page.availability === "partially_available") {
+						truncated = true;
+						if (page.notice && !truncationReasons.includes(page.notice)) {
+							truncationReasons.push(page.notice);
+						} else if (!page.notice) {
+							truncationReasons.push("部分历史记录不可用或存在损坏，结果可能不完整。");
+						}
+					}
+					pages.push(page);
+					if (!page.nextCursor) {
+						cursor = undefined;
+						break;
+					}
+					cursor = page.nextCursor;
+					if (pageNo === MAX_PAGES - 1) {
+						truncated = true;
+						truncationReasons.push(`已达到单次 ${MAX_PAGES} 页读取上限，更早历史未包含在内。`);
+					}
+				}
+				const truncationReason = truncationReasons.length > 0 ? truncationReasons.join(" ") : null;
+				const allMessages = pages.reverse().flatMap((page) => page.messages);
+				const index = buildProgressiveHistoryInspectIndex(allMessages);
+
+				if (options.item) {
+					const found = index.itemsById.get(options.item);
+					if (!found) {
+						return {
+							ok: false,
+							error: `未找到单项 ${options.item}（当前共 ${index.itemsById.size} 项）。`,
+							...(truncated ? { truncated, truncationReason } : {}),
+						};
+					}
+					let content = found.inlineText;
+					if (found.deferredLocators.length > 0) {
+						if (!snapshotHeadCursor) {
+							return {
+								ok: false,
+								error: `单项 ${options.item} 需要按需加载 L2 正文，但历史快照游标缺失。`,
+							};
+						}
+						const bodies = await client.runtime.getTaskConversationHistoryMessageBodies.mutate({
+							workspaceTaskId: options.taskId,
+							taskConversationSessionId: options.sessionId,
+							snapshotHeadCursor,
+							locators: found.deferredLocators,
+						});
+						const bodyErrors = bodies.bodies.filter((b) => Boolean(b.error));
+						if (bodies.availability === "unavailable" || bodyErrors.length > 0) {
+							return {
+								ok: false,
+								error:
+									bodyErrors.map((b) => `${b.messageId}: ${b.error}`).join("；") ||
+									bodies.notice ||
+									`读取单项 ${options.item} 的 L2 正文失败。`,
+								availability: bodies.availability,
+							};
+						}
+						const bodyById = new Map(bodies.bodies.map((b) => [b.messageId, b.content]));
+						const resolvedParts = found.messageIds
+							.map((id) => bodyById.get(id) ?? allMessages.find((m) => m.id === id)?.content ?? "")
+							.filter((part) => part.trim().length > 0);
+						if (resolvedParts.length > 0) {
+							content = resolvedParts.join("\n\n");
+						}
+					}
+					return {
+						ok: true,
+						mode: "item",
+						sessionId: options.sessionId,
+						...(truncated ? { truncated, truncationReason } : {}),
+						item: {
+							itemId: found.itemId,
+							groupId: found.groupId,
+							kind: found.kind,
+							title: found.title,
+							byteLength: found.byteLength,
+							hasError: found.hasError,
+							content,
+						},
+					};
+				}
+
+				if (options.group) {
+					const group = index.groupsById.get(options.group);
+					if (!group) {
+						return {
+							ok: false,
+							error: `未找到过程组 ${options.group}（当前共 ${index.groupsById.size} 组）。`,
+							...(truncated ? { truncated, truncationReason } : {}),
+						};
+					}
+					return {
+						ok: true,
+						mode: "group",
+						sessionId: options.sessionId,
+						...(truncated ? { truncated, truncationReason } : {}),
+						group: {
+							groupId: group.groupId,
+							summaryText: group.summaryText,
+							stepCount: group.stepCount,
+							narrativeEntries: group.narrativeEntries.map((n) => ({
+								itemId: n.itemId,
+								tier: n.tier,
+								text: n.text,
+								overflowDeferred: n.deferredLocators.length > 0,
+							})),
+							skeletonItems: group.skeletonItems,
+						},
+					};
+				}
+
+				if (options.search) {
+					const q = options.search.trim().toLowerCase();
+					const matches: Array<{
+						location: string;
+						groupId: string | null;
+						itemId: string | null;
+						preview: string;
+					}> = [];
+					const matchedItemIds = new Set<string>();
+					for (const entry of index.condensedEntries) {
+						if (entry.entryKind === "primary_message") {
+							const serialized = [
+								entry.content,
+								entry.structuredDecisionDisplay ? JSON.stringify(entry.structuredDecisionDisplay) : "",
+								entry.planLifecycle ? JSON.stringify(entry.planLifecycle) : "",
+								entry.toolRejection ? JSON.stringify(entry.toolRejection) : "",
+							].join("\n");
+							if (serialized.toLowerCase().includes(q)) {
+								matches.push({
+									location: `level0:${entry.messageId}`,
+									groupId: null,
+									itemId: null,
+									preview: serialized.slice(0, 240),
+								});
+							}
+						}
+					}
+					const deferredItemsToScan: Array<{
+						item: NonNullable<ReturnType<typeof index.itemsById.get>>;
+						locators: NonNullable<ReturnType<typeof index.itemsById.get>>["deferredLocators"];
+					}> = [];
+					for (const item of index.itemsById.values()) {
+						const haystack = `${item.title}\n${item.inlineText}`;
+						if (haystack.toLowerCase().includes(q)) {
+							matchedItemIds.add(item.itemId);
+							matches.push({
+								location: `${item.groupId}/${item.itemId}`,
+								groupId: item.groupId,
+								itemId: item.itemId,
+								preview: haystack.slice(0, 240),
+							});
+						} else if (item.deferredLocators.length > 0) {
+							deferredItemsToScan.push({ item, locators: item.deferredLocators });
+						}
+					}
+					let searchDeferredTruncated = false;
+					const deferredBodyErrors: string[] = [];
+					if (deferredItemsToScan.length > 0 && snapshotHeadCursor) {
+						const MAX_DEFERRED_LOCATORS_FOR_SEARCH = 256;
+						const BATCH_SIZE = 32;
+						const locatorToItem = new Map<string, NonNullable<ReturnType<typeof index.itemsById.get>>>();
+						const allLocators: NonNullable<ReturnType<typeof index.itemsById.get>>["deferredLocators"] = [];
+						for (const entry of deferredItemsToScan) {
+							for (const locator of entry.locators) {
+								if (allLocators.length >= MAX_DEFERRED_LOCATORS_FOR_SEARCH) {
+									searchDeferredTruncated = true;
+									break;
+								}
+								locatorToItem.set(locator.messageId, entry.item);
+								allLocators.push(locator);
+							}
+							if (searchDeferredTruncated) break;
+						}
+						for (let offset = 0; offset < allLocators.length; offset += BATCH_SIZE) {
+							const batch = allLocators.slice(offset, offset + BATCH_SIZE);
+							const bodies = await client.runtime.getTaskConversationHistoryMessageBodies.mutate({
+								workspaceTaskId: options.taskId,
+								taskConversationSessionId: options.sessionId,
+								snapshotHeadCursor,
+								locators: batch,
+							});
+							if (bodies.availability === "unavailable") {
+								deferredBodyErrors.push(bodies.notice ?? "延迟正文批量读取不可用");
+								break;
+							}
+							for (const body of bodies.bodies) {
+								if (body.error) {
+									deferredBodyErrors.push(`${body.messageId}: ${body.error}`);
+									continue;
+								}
+								const lowerBody = body.content.toLowerCase();
+								const idx = lowerBody.indexOf(q);
+								if (idx >= 0) {
+									const item = locatorToItem.get(body.messageId);
+									if (item && !matchedItemIds.has(item.itemId)) {
+										matchedItemIds.add(item.itemId);
+										const snippetStart = Math.max(0, idx - 60);
+										matches.push({
+											location: `${item.groupId}/${item.itemId}`,
+											groupId: item.groupId,
+											itemId: item.itemId,
+											preview: body.content.slice(snippetStart, snippetStart + 240),
+										});
+									}
+								}
+							}
+						}
+					} else if (deferredItemsToScan.length > 0 && !snapshotHeadCursor) {
+						searchDeferredTruncated = true;
+					}
+					const effectiveTruncated = truncated || searchDeferredTruncated || deferredBodyErrors.length > 0;
+					const effectiveReason = [
+						truncationReason,
+						searchDeferredTruncated ? "部分超量延迟加载 L2 正文未参与本次搜索。" : null,
+						deferredBodyErrors.length > 0 ? `部分延迟正文读取失败（${deferredBodyErrors.length} 条）。` : null,
+					]
+						.filter(Boolean)
+						.join(" ");
+					return {
+						ok: true,
+						mode: "search",
+						sessionId: options.sessionId,
+						query: options.search,
+						matchCount: matches.length,
+						matches: matches.slice(0, 50),
+						...(effectiveTruncated ? { truncated: true, truncationReason: effectiveReason } : {}),
+					};
+				}
+
+				if (level === "full") {
+					return {
+						ok: true,
+						mode: "full",
+						sessionId: options.sessionId,
+						loadedMessageCount: allMessages.length,
+						groupCount: index.groupsById.size,
+						itemCount: index.itemsById.size,
+						...(truncated ? { truncated, truncationReason } : {}),
+						messages: allMessages,
+					};
+				}
+
 				return {
 					ok: true,
-					...(await deps
-						.createClient(await deps.resolveWorkspace(options.projectPath))
-						.runtime.getTaskConversationSession.query({
-							taskId: options.taskId,
-							taskConversationSessionId: options.sessionId,
-							cursor: options.cursor,
-						})),
+					mode: "condensed",
+					sessionId: options.sessionId,
+					loadedMessageCount: allMessages.length,
+					groupCount: index.groupsById.size,
+					itemCount: index.itemsById.size,
+					...(truncated ? { truncated, truncationReason } : {}),
+					entries: index.condensedEntries,
 				};
 			}),
 		);

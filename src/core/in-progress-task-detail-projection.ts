@@ -4,6 +4,7 @@ import {
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "./agent-conversation-activity-observation";
 import type {
+	RuntimeActiveBackgroundWorkSummary,
 	RuntimeAgentId,
 	RuntimeAgentResponseGenerationStopped,
 	RuntimeAgentResponseGenerationTurnStarted,
@@ -19,7 +20,11 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "./api-contract";
 import { isTaskCardMovedOutToPeerInstance } from "./peer-task-claim-contract";
-import { isParkedAwaitingDispatchedBackgroundWork, resolveSessionFacets } from "./session-activity";
+import {
+	hasActiveBackgroundWorkEvidence,
+	isParkedAwaitingDispatchedBackgroundWork,
+	resolveSessionFacets,
+} from "./session-activity";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
 // 跨项目视图（in_progress 明细、跨项目切换面板的条目）需要的**会话事实最小子集**。
@@ -49,6 +54,7 @@ export interface TaskSessionFactsForCrossProjectTaskViews {
 	liveness: RuntimeTaskSessionLiveness;
 	userTurnKind: RuntimeTaskSessionUserTurnKind;
 	isParkedAwaitingDispatchedBackgroundWork: boolean;
+	activeBackgroundWork?: RuntimeActiveBackgroundWorkSummary | null;
 	stoppedMainTurnOwnedCommandExecutionIds?: readonly string[];
 	nativeSessionId?: string;
 	ownedBackgroundWaitRuntimeSessionIncarnationId?: string;
@@ -121,6 +127,9 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 		liveness: facets.liveness,
 		userTurnKind: facets.userTurnKind,
 		isParkedAwaitingDispatchedBackgroundWork: isParkedAwaitingDispatchedBackgroundWork(summary),
+		...(hasActiveBackgroundWorkEvidence(summary.activeBackgroundWork)
+			? { activeBackgroundWork: summary.activeBackgroundWork }
+			: {}),
 		...(summary.codexNativeTurnVerificationPending?.runtimeSessionIncarnationId ===
 			summary.runtimeSessionIncarnationId &&
 		summary.codexNativeTurnVerificationPending?.turnSequence === (summary.agentResponseGenerationTurnSequence ?? 0) &&

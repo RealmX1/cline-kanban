@@ -20,10 +20,15 @@ const CROSS_PROJECT_TASK_WORKTREE_GIT_METADATA_POLL_INTERVAL_MS = 5_000;
 // web-ui 只能从 api-contract 引类型，故在此另记一份。
 const CROSS_PROJECT_TASK_WORKTREE_GIT_METADATA_REQUEST_MAXIMUM_TASK_COUNT = 100;
 
+export interface TaskWorktreeGitMetadataPollCandidateInProject {
+	workspaceId: string;
+	entry: Pick<CrossProjectTaskSwitcherEntryInProject["entry"], "taskId" | "columnId">;
+}
+
 // 要轮询的条目：不在 Backlog（还没有 worktree）的全部条目，**含当前项目**。All projects 下状态流只探焦点任务
 //（与 auto-review 的 Review 列任务），当前项目其余行的 git 状态也得靠这里。
 export function selectCrossProjectTaskSwitcherEntriesNeedingWorktreeGitMetadataPoll(
-	entriesInProjects: readonly CrossProjectTaskSwitcherEntryInProject[],
+	entriesInProjects: readonly TaskWorktreeGitMetadataPollCandidateInProject[],
 ): Array<{ workspaceId: string; taskId: string }> {
 	const seenEntryKeys = new Set<string>();
 	const tasks: Array<{ workspaceId: string; taskId: string }> = [];
@@ -46,7 +51,7 @@ export function useCrossProjectTaskWorktreeGitMetadataPolling({
 	entriesInProjects,
 	currentProjectId,
 }: {
-	entriesInProjects: readonly CrossProjectTaskSwitcherEntryInProject[];
+	entriesInProjects: readonly TaskWorktreeGitMetadataPollCandidateInProject[];
 	currentProjectId: string | null;
 }): void {
 	const isDocumentVisible = useDocumentVisibility();

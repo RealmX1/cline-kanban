@@ -10,6 +10,7 @@ import { safeErrorMessage } from "../core/cli-process-guards";
 const QUERY_UNAVAILABLE_RECOVERY_BUDGET_MS = 60_000;
 const QUERY_UNAVAILABLE_RETRY_DELAYS_MS = [2_000, 5_000, 10_000] as const;
 const INTERRUPTED_STOP_EVENT_OUTPUT_TIMEOUT_MS = 500;
+const OPTIONAL_ENRICH_TIMEOUT_MS = 8_000;
 
 export class AllProjectsTaskGroupQueryRuntimeCompatibilityError extends Error {}
 
@@ -19,7 +20,7 @@ type MonitorStopReason =
 	| "runtime_incompatible"
 	| "interrupted";
 export type AllProjectsTaskGroupMonitorEvent =
-	| (AllProjectsTaskGroupQueryResult & { eventType: "all_projects_task_group_snapshot" })
+	| ((AllProjectsTaskGroupQueryResult & Record<string, unknown>) & { eventType: "all_projects_task_group_snapshot" })
 	| { eventType: "all_projects_task_group_query_unavailable"; ok: false; error: string; unavailableSinceMs: number }
 	| { eventType: "all_projects_task_group_monitor_stopped"; reason: MonitorStopReason; exitCode: number };
 
@@ -49,6 +50,10 @@ async function runMonitorOperationWithCancellation<Result>(
 
 export async function runAllProjectsTaskGroupMonitor(input: {
 	querySnapshot: (signal: AbortSignal) => Promise<RuntimeAllProjectsTaskGroupQuerySnapshot>;
+	enrichResult?: (
+		result: AllProjectsTaskGroupQueryResult,
+		signal: AbortSignal,
+	) => Promise<AllProjectsTaskGroupQueryResult & Record<string, unknown>>;
 	filters: AllProjectsTaskGroupQueryFilters;
 	intervalMs: number;
 	exitWhenEmpty: boolean;
@@ -113,14 +118,44 @@ export async function runAllProjectsTaskGroupMonitor(input: {
 			() => requestController.abort(new Error("任务组查询请求超时")),
 			Math.min(input.requestTimeoutMs ?? 28_000, remainingRecoveryBudgetMs),
 		);
-		let result: AllProjectsTaskGroupQueryResult | undefined;
+		let result: (AllProjectsTaskGroupQueryResult & Record<string, unknown>) | undefined;
 		let queryFailure: unknown;
 		try {
-			const snapshot = await runMonitorOperationWithCancellation(
-				input.querySnapshot,
-				AbortSignal.any([input.signal, requestController.signal]),
-			);
-			result = buildAllProjectsTaskGroupQueryResult(snapshot, input.filters);
+			const attemptSignal = AbortSignal.any([input.signal, requestController.signal]);
+			const snapshot = await runMonitorOperationWithCancellation(input.querySnapshot, attemptSignal);
+			const baseResult = buildAllProjectsTaskGroupQueryResult(snapshot, input.filters);
+			const enrichResult = input.enrichResult;
+			if (enrichResult) {
+				// 附加估算成本是可选只读增强：独立短超时，超时或失败只降级成本字段，绝不丢弃已成功的看板快照。
+				const enrichController = new AbortController();
+				const enrichTimeout = setTimeout(
+					() => enrichController.abort(new Error("估算成本查询超时")),
+					Math.min(OPTIONAL_ENRICH_TIMEOUT_MS, input.requestTimeoutMs ?? OPTIONAL_ENRICH_TIMEOUT_MS),
+				);
+				try {
+					result = await runMonitorOperationWithCancellation(
+						(signal) => enrichResult(baseResult, signal),
+						AbortSignal.any([input.signal, enrichController.signal]),
+					);
+				} catch (enrichError) {
+					if (input.signal.aborted) throw enrichError;
+					result = {
+						...baseResult,
+						estimatedCostMetadata: {
+							status: "unavailable",
+							unavailableReason: safeErrorMessage(enrichError),
+						},
+						groups: baseResult.groups.map((group) => ({
+							...group,
+							tasks: group.tasks.map((task) => ({ ...task, estimatedCost: null })),
+						})),
+					};
+				} finally {
+					clearTimeout(enrichTimeout);
+				}
+			} else {
+				result = baseResult;
+			}
 		} catch (error) {
 			queryFailure = error;
 		} finally {

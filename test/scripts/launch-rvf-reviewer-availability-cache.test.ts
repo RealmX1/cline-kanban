@@ -2,10 +2,9 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-
 import { describe, expect, it, onTestFinished } from "vitest";
-
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 
 const launcherScriptPath = fileURLToPath(
 	new URL(
@@ -95,10 +94,10 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 		writeFileSync(promptFilePath, "请审核。\n", "utf8");
 
 		const claudeStubPath = join(binDir, "claude");
-		writeFileSync(claudeStubPath, `#!${process.execPath}\n${FAKE_CLAUDE_STUB_SOURCE}`, "utf8");
+		writeFileSync(claudeStubPath, `${nodeScriptHeader()}\n${FAKE_CLAUDE_STUB_SOURCE}`, "utf8");
 		chmodSync(claudeStubPath, 0o755);
 		const codexStubPath = join(binDir, "codex");
-		writeFileSync(codexStubPath, `#!${process.execPath}\n${FAKE_CODEX_STUB_SOURCE}`, "utf8");
+		writeFileSync(codexStubPath, `${nodeScriptHeader()}\n${FAKE_CODEX_STUB_SOURCE}`, "utf8");
 		chmodSync(codexStubPath, 0o755);
 		const agyStubPath = join(binDir, "agy");
 		writeFileSync(agyStubPath, "#!/bin/sh\nexit 0\n", "utf8");
@@ -249,10 +248,10 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 		);
 
 		const claudeStubPath = join(binDir, "claude");
-		writeFileSync(claudeStubPath, `#!${process.execPath}\n${FAKE_CLAUDE_STUB_SOURCE}`, "utf8");
+		writeFileSync(claudeStubPath, `${nodeScriptHeader()}\n${FAKE_CLAUDE_STUB_SOURCE}`, "utf8");
 		chmodSync(claudeStubPath, 0o755);
 		const codexStubPath = join(binDir, "codex");
-		writeFileSync(codexStubPath, `#!${process.execPath}\n${FAKE_CODEX_STUB_SOURCE}`, "utf8");
+		writeFileSync(codexStubPath, `${nodeScriptHeader()}\n${FAKE_CODEX_STUB_SOURCE}`, "utf8");
 		chmodSync(codexStubPath, 0o755);
 		const agyStubPath = join(binDir, "agy");
 		writeFileSync(agyStubPath, "#!/bin/sh\nexit 0\n", "utf8");

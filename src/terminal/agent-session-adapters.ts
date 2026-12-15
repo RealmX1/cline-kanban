@@ -30,6 +30,7 @@ import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent
 import { isAwaitingUserReviewTurn, resolveSessionFacets } from "../core/session-activity";
 import { buildShellCommandLine, quoteShellArg } from "../core/shell";
 import { resolveTaskAgentPermissionModeForAgent } from "../core/task-agent-permission-mode";
+import { isExtractedTaskConversationSessionContext } from "../core/task-conversation-session-context-source";
 import { logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
@@ -47,6 +48,7 @@ import {
 } from "../prompts/agent-system-prompt-launch";
 import { combineAppendSystemPrompts } from "../prompts/append-system-prompt";
 import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
+import { resolveValidatedExtractedContextBundleDirectoryPath } from "../state/extracted-context-bundle-path-guard";
 import { getRuntimeHomePath } from "../state/workspace-state";
 import {
 	appendAntigravityManagedArgumentsBeforeDoubleDash,
@@ -1295,12 +1297,17 @@ function buildAntigravityStartupPromptWithLeadingSlashPreserved(input: AgentAdap
 
 function prependTaskSessionGuidanceToPrompt(input: AgentAdapterLaunchInput): string {
 	const guidance = input.systemPromptPlan?.guidance;
-	if (
-		!input.prompt.trim() ||
-		!guidance ||
-		(isHomeAgentSessionId(input.taskId) && !input.systemPromptPlan?.usesCustomGuidance)
-	) {
+	const hasExtractedContextBundle = Boolean(
+		input.taskConversationSessionMetadata?.extractedContextBundleDirectoryPath?.trim(),
+	);
+	if (!guidance || (isHomeAgentSessionId(input.taskId) && !input.systemPromptPlan?.usesCustomGuidance)) {
 		return input.prompt;
+	}
+	if (!input.prompt.trim()) {
+		if (!hasExtractedContextBundle) {
+			return input.prompt;
+		}
+		return `${guidance}\n\n# Task\n请先按上述路径读取冻结的提取上下文包（00-condensed-context.md）了解上游背景，再等待我的具体问题或指令。`;
 	}
 	return `${guidance}\n\n# Task\n${input.prompt}`;
 }
@@ -1469,6 +1476,25 @@ const claudeAdapter: AgentSessionAdapter = {
 						input.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover)) ||
 				resumedConversationPlanModeState === "plan_mode_still_open",
 		});
+		// 仅对 Claude 且处于提取上下文模式时，放行经实路径核验位于受控包根目录内的只读上下文包目录
+		// （包内文件已 0444/0555 只读），避免 Claude by_the_way / 非 bypass 会话调用 Read/Grep 时触发权限弹窗。
+		// 注意：Codex 的 --add-dir 表示额外可写目录，绝不在此或 Codex 侧加入。
+		const extractedBundleDir = isExtractedTaskConversationSessionContext(input.taskConversationSessionMetadata)
+			? await resolveValidatedExtractedContextBundleDirectoryPath(
+					input.taskConversationSessionMetadata?.extractedContextBundleDirectoryPath,
+					{
+						expectedTaskId: input.taskConversationSessionMetadata?.workspaceTaskId,
+					},
+				)
+			: null;
+		if (extractedBundleDir) {
+			const alreadyHasBundleDir = args.some(
+				(arg, idx) => arg === "--add-dir" && args[idx + 1] === extractedBundleDir,
+			);
+			if (!alreadyHasBundleDir) {
+				args.push("--add-dir", extractedBundleDir);
+			}
+		}
 		// 四条互斥的续跑分支任一命中 ⇒ 本次启动会重播既有对话（见 PreparedAgentLaunch 同名字段）。
 		const resumesPriorAgentConversation = Boolean(
 			observedNativeSessionResumeAddressing ||
@@ -1564,6 +1590,9 @@ const claudeAdapter: AgentSessionAdapter = {
 						},
 					],
 					Stop: [{ hooks: [{ type: "command", command: buildHookCommand("to_review", { source: "claude" }) }] }],
+					SubagentStart: [
+						{ hooks: [{ type: "command", command: buildHookCommand("activity", { source: "claude" }) }] },
+					],
 					SubagentStop: [
 						{ hooks: [{ type: "command", command: buildHookCommand("activity", { source: "claude" }) }] },
 					],

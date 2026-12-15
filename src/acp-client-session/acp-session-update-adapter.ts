@@ -8,6 +8,7 @@ import { projectUniqueNativeInProgressWorkPhaseGoal } from "../core/agent-curren
 //  2. 任何构造 entry 的地方都要过 applySessionFacets 重新 stamp，不能只 spread 默认 summary。
 //  3. 「只推进存活度」的事件必须显式带上当前实质戳，否则会把卡片的「agent 上次响应」刷成「刚刚」。
 import type {
+	RuntimeActiveBackgroundWorkSummary,
 	RuntimeAgentId,
 	RuntimeEffectiveAgentConversationActivityKind,
 	RuntimeTaskSessionSummary,
@@ -129,6 +130,13 @@ function applyToolCall(
 ): void {
 	const existingMessageId = context.entry.toolMessageIdByToolCallId.get(update.toolCallId);
 	const status = update.status ?? (update.sessionUpdate === "tool_call" ? "pending" : null);
+	if (!context.isReplayingPersistedConversationHistory) {
+		if (status === "pending" || status === "in_progress") {
+			context.entry.inFlightToolCallIds.add(update.toolCallId);
+		} else if (status === "completed" || status === "failed" || status === "cancelled") {
+			context.entry.inFlightToolCallIds.delete(update.toolCallId);
+		}
+	}
 	const content = buildToolCallMessageContent(update);
 
 	if (existingMessageId) {
@@ -285,6 +293,18 @@ function readCurrentModeId(update: Extract<AcpSessionUpdate, { sessionUpdate: "c
 	return "(unknown)";
 }
 
+function buildAcpActiveBackgroundWorkSummary(entry: AcpTaskSessionEntry): RuntimeActiveBackgroundWorkSummary | null {
+	const inFlightToolCallCount = entry.inFlightToolCallIds.size;
+	if (inFlightToolCallCount <= 0) return null;
+	return {
+		runningTaskCount: 0,
+		runningSubagentCount: 0,
+		pendingInputCount: 0,
+		inFlightToolCallCount,
+		hasLiveShellToolProcess: false,
+	};
+}
+
 // 活动与回合归属独立：可信新内容推进活动，但迟到工具更新不能夺回待答或已结束回合。
 // 提交接受的 agent 边沿由 service 在可靠协议证据到达时单独确认。
 function emitRunningSummary(
@@ -313,6 +333,7 @@ function emitRunningSummary(
 				{
 					...deriveAcpFacetPatch("running", null, { pid: context.pid, agentId: context.agentId }),
 					reviewReason: null,
+					activeBackgroundWork: buildAcpActiveBackgroundWorkSummary(context.entry),
 					lastOutputAt: timestamp,
 				},
 				activityKind,
@@ -376,6 +397,7 @@ export function applyAcpPromptTurnCompletion(
 			context.entry,
 			withEffectiveAgentConversationActivity(
 				{
+					activeBackgroundWork: null,
 					lastOutputAt: timestamp,
 					...(context.entry.summary.runtimeSessionIncarnationId &&
 					context.entry.summary.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds?.length
@@ -412,6 +434,7 @@ export function applyAcpConnectionClosed(
 	context: AcpSessionUpdateContext,
 	detail: { exitCode: number | null; errorMessage: string | null },
 ): RuntimeTaskSessionSummary {
+	clearAcpStreamingGrouping(context.entry);
 	if (detail.errorMessage) {
 		context.emitMessage(
 			appendAcpMessage(

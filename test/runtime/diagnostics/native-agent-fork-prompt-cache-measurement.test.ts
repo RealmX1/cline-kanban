@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -9,6 +9,7 @@ import {
 	assessHistoryReuse,
 	buildIsolatedEnvironment,
 	classifyKimiPreSubmissionRejection,
+	extractCursorForkEvidenceExcerpt,
 	isAllowedNativeCodexExecutableLink,
 	nativeLiveMeasurementMatrixIsComplete,
 	readCodexNativePromptConfigurationEvidence,
@@ -16,6 +17,7 @@ import {
 	resolveOperationRecovery,
 	verifyForkHistoryInheritance,
 } from "../../../scripts/measure-native-agent-fork-prompt-cache.mjs";
+import { judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 
 const marker = "CACHE_MEASUREMENT_REQUEST=isolated-fixture";
 const jsonLines = (rows: unknown[]) => rows.map((row) => JSON.stringify(row)).join("\n");
@@ -429,8 +431,32 @@ describe("原生 fork 缓存计量的离线证据边界", () => {
 		expect(nativeLiveMeasurementMatrixIsComplete({ ...manifest, operations: [] })).toBe(false);
 	});
 
+	it("提取 Cursor fork 能力片段时不因超大单行 bundle 发生前导正则回溯", async (context) => {
+		const largeSingleLineBundle = `${"x".repeat(2_000_000)}const cmd={name:"fork",desc:"Fork the current chat"};${"y".repeat(200_000)}`;
+		const startedAt = Date.now();
+		const excerpt = extractCursorForkEvidenceExcerpt(largeSingleLineBundle);
+		const elapsedMs = Date.now() - startedAt;
+		expect(excerpt).toContain('name:"fork"');
+		expect(excerpt?.length).toBeLessThanOrEqual(90 + 'name:"fork"'.length + 160);
+		await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "2 MiB 单行 JS 提取 Cursor fork 证据片段",
+				softDeadlineMsExpectedOnUncontendedHost: 500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 3_000,
+				strictAtSoftDeadlineWhenRunningInContinuousIntegration: true,
+			},
+			elapsedMs,
+		);
+		expect(extractCursorForkEvidenceExcerpt("no matching capability here")).toBeNull();
+	});
+
 	it("首次定位 Kimi transcript 时就保存可核验 forkedFrom 的 state 快照", () => {
-		const scratch = mkdtempSync(join(dirname(fileURLToPath(import.meta.url)), ".kimi-state-snapshot-"));
+		// 脚本刻意拒绝 /tmp 与 /var/folders；落到 .gitignore 忽略的 /.cache 下，既满足持久目录约束又不触发工作树 canary 漂移。
+		const repoRoot = realpathSync(fileURLToPath(new URL("../../..", import.meta.url)));
+		const ephemeralRoot = join(repoRoot, ".cache", "native-agent-fork-prompt-cache-test");
+		mkdirSync(ephemeralRoot, { recursive: true });
+		const scratch = mkdtempSync(join(ephemeralRoot, "kimi-state-snapshot-"));
 		const evidence = join(scratch, "evidence");
 		const kimiHome = join(scratch, "kimi-source-home");
 		const binaryDirectory = join(scratch, "bin");
@@ -511,9 +537,14 @@ describe("原生 fork 缓存计量的离线证据边界", () => {
 		const script = fileURLToPath(
 			new URL("../../../scripts/measure-native-agent-fork-prompt-cache.mjs", import.meta.url),
 		);
+		// 离线单测不透传宿主 ~/.local/bin（避免探测本机 cursor-agent 等外部 CLI 拖慢用例）。
+		const isolatedPathEntries =
+			process.platform === "win32"
+				? [binaryDirectory, dirname(process.execPath), process.env.PATH]
+				: [binaryDirectory, dirname(process.execPath), "/usr/bin", "/bin"];
 		const env: NodeJS.ProcessEnv = {
 			...process.env,
-			PATH: [binaryDirectory, process.env.PATH].filter(Boolean).join(delimiter),
+			PATH: isolatedPathEntries.filter(Boolean).join(delimiter),
 			KIMI_CODE_HOME: kimiHome,
 		};
 		delete env.OPENAI_API_KEY;
@@ -554,5 +585,5 @@ describe("原生 fork 缓存计量的离线证据边界", () => {
 		} finally {
 			rmSync(scratch, { recursive: true, force: true });
 		}
-	});
+	}, 30_000);
 });

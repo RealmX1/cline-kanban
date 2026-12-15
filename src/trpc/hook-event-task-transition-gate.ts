@@ -80,6 +80,7 @@ export function canTransitionTaskForHookEvent(
 		(summary.reviewReason === "attention" ||
 			summary.reviewReason === "hook" ||
 			summary.reviewReason === "error" ||
+			summary.reviewReason === "interrupted" ||
 			summary.reviewReason === "manual_review" ||
 			summary.reviewReason === "idle_stall")
 	);

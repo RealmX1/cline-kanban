@@ -9,6 +9,7 @@ import {
 	loadRefreshedKimiManagedModelCatalog,
 	resolveKimiLaunchDefaultModelId,
 } from "../../src/terminal/kimi-latest-managed-stable-model-selection";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	hasChildProcessExited,
@@ -40,7 +41,7 @@ async function createKimiServerFixture(mode = "success") {
 	const processRecordPath = join(directory, "service-process.json");
 	await writeFile(
 		binary,
-		`#!${process.execPath}
+		`${nodeScriptHeader()}
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");

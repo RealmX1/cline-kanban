@@ -55,6 +55,7 @@ export type UserInterfacePreferenceFieldName = keyof RuntimeUserInterfacePrefere
 export const USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET: RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins =
 	{
 		taskConversationTranscriptDocumentVisibility: null,
+		taskConversationTranscriptKeepSubstantiveAnalysisInLevel0: null,
 		taskProjectAssignmentAutomaticAnalysisEnabled: null,
 		taskEditorSettingPresentationBySettingKey: {},
 		newPeerSessionStartInPlanMode: null,
@@ -138,6 +139,8 @@ const BROWSER_LOCAL_STORAGE_MIRROR_POLICY_BY_PREFERENCE_FIELD: Record<
 		PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
 	taskEditorSettingPresentationBySettingKey: PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
 	taskConversationTranscriptDocumentVisibility:
+		PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
+	taskConversationTranscriptKeepSubstantiveAnalysisInLevel0:
 		PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
 	newPeerSessionStartInPlanMode: PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
 	newByTheWaySessionStartInPlanMode: PREFERENCE_FIELD_KEPT_ONLY_ON_SERVER_WITHOUT_BROWSER_LOCAL_STORAGE_MIRROR,
@@ -248,6 +251,7 @@ let hasStartedLoadingFromServer = false;
 // 刷新后重新以服务端持久值为准；保存失败时只保留当前页面选择并明确提示。
 let taskProjectAssignmentAutomaticAnalysisExplicitChoiceInCurrentBrowserSession: boolean | null | undefined;
 let transcriptDocumentVisibilityExplicitChoiceInCurrentBrowserSession: RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins["taskConversationTranscriptDocumentVisibility"];
+let transcriptKeepSubstantiveAnalysisInLevel0ExplicitChoiceInCurrentBrowserSession: boolean | null | undefined;
 const pendingTaskEditorSettingPresentations = new Map<
 	string,
 	{ revision: number; value: "expanded" | "collapsed_in_group" | "hidden" }
@@ -295,6 +299,11 @@ export function readEffectiveUserInterfacePreferenceValue<TFieldName extends Use
 		transcriptDocumentVisibilityExplicitChoiceInCurrentBrowserSession !== undefined
 	)
 		return transcriptDocumentVisibilityExplicitChoiceInCurrentBrowserSession as RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins[TFieldName];
+	if (
+		fieldName === "taskConversationTranscriptKeepSubstantiveAnalysisInLevel0" &&
+		transcriptKeepSubstantiveAnalysisInLevel0ExplicitChoiceInCurrentBrowserSession !== undefined
+	)
+		return transcriptKeepSubstantiveAnalysisInLevel0ExplicitChoiceInCurrentBrowserSession as RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins[TFieldName];
 	if (
 		fieldName === "taskProjectAssignmentAutomaticAnalysisEnabled" &&
 		taskProjectAssignmentAutomaticAnalysisExplicitChoiceInCurrentBrowserSession !== undefined
@@ -367,6 +376,9 @@ function sendPreferenceSaveRequestAndAdoptServerResponse(saveRequest: RuntimeCon
 		saveRequest.userInterfacePreferencesSharedAcrossBrowserOrigins?.taskEditorSettingPresentationBySettingKey;
 	const transcriptDocumentVisibilityUpdate =
 		saveRequest.userInterfacePreferencesSharedAcrossBrowserOrigins?.taskConversationTranscriptDocumentVisibility;
+	const transcriptKeepSubstantiveAnalysisUpdate =
+		saveRequest.userInterfacePreferencesSharedAcrossBrowserOrigins
+			?.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0;
 	const revision = ++taskEditorSettingSaveRevision;
 	if (patch) {
 		for (const [key, value] of Object.entries(patch))
@@ -387,6 +399,8 @@ function sendPreferenceSaveRequestAndAdoptServerResponse(saveRequest: RuntimeCon
 		} catch {
 			if (transcriptDocumentVisibilityUpdate !== undefined)
 				notifyError("阅读内容可见度尚未保存到运行时，当前选择已保留。请在连接恢复后重新选择以保存。");
+			if (transcriptKeepSubstantiveAnalysisUpdate !== undefined)
+				notifyError("“实质性分析展示位置”偏好尚未保存到运行时，当前选择已保留。请在连接恢复后重新切换以保存。");
 			if (patch) notifyError("任务设置的收起与隐藏偏好尚未保存到运行时，请在连接恢复后重试。当前表单值已保留。");
 			if (taskProjectAssignmentAutomaticAnalysisEnabledUpdate !== undefined)
 				notifyError("“自动分析项目归属”偏好尚未保存到运行时，当前选择已保留。请在连接恢复后重新切换以保存。");
@@ -396,7 +410,8 @@ function sendPreferenceSaveRequestAndAdoptServerResponse(saveRequest: RuntimeCon
 	if (
 		patch ||
 		taskProjectAssignmentAutomaticAnalysisEnabledUpdate !== undefined ||
-		transcriptDocumentVisibilityUpdate !== undefined
+		transcriptDocumentVisibilityUpdate !== undefined ||
+		transcriptKeepSubstantiveAnalysisUpdate !== undefined
 	)
 		taskEditorPreferenceSaveSerialTail = taskEditorPreferenceSaveSerialTail.then(saveAndAdopt, saveAndAdopt);
 	else void saveAndAdopt();
@@ -420,6 +435,9 @@ export function saveUserInterfacePreferencesSharedAcrossBrowserOrigins(
 	if (update.taskConversationTranscriptDocumentVisibility !== undefined)
 		transcriptDocumentVisibilityExplicitChoiceInCurrentBrowserSession =
 			update.taskConversationTranscriptDocumentVisibility;
+	if (update.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0 !== undefined)
+		transcriptKeepSubstantiveAnalysisInLevel0ExplicitChoiceInCurrentBrowserSession =
+			update.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0;
 	if (update.taskProjectAssignmentAutomaticAnalysisEnabled !== undefined)
 		taskProjectAssignmentAutomaticAnalysisExplicitChoiceInCurrentBrowserSession =
 			update.taskProjectAssignmentAutomaticAnalysisEnabled;
@@ -498,6 +516,7 @@ export function resetUserInterfacePreferencesSharedAcrossBrowserOriginsStoreForT
 	hasStartedLoadingFromServer = false;
 	taskProjectAssignmentAutomaticAnalysisExplicitChoiceInCurrentBrowserSession = undefined;
 	transcriptDocumentVisibilityExplicitChoiceInCurrentBrowserSession = undefined;
+	transcriptKeepSubstantiveAnalysisInLevel0ExplicitChoiceInCurrentBrowserSession = undefined;
 	pendingTaskEditorSettingPresentations.clear();
 	taskEditorSettingSaveRevision = 0;
 	taskEditorPreferenceSaveSerialTail = Promise.resolve();

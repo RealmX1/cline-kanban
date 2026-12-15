@@ -2,8 +2,10 @@ import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
+	isCrossProjectTaskSwitcherEntryInterruptedMidWork,
 	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 	isCrossProjectTaskSwitcherEntryRunning,
+	resolveRunningTaskEntryQuietState,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	describeAutomaticAgentFailureContinuation,
@@ -47,6 +49,20 @@ import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-card-presentation";
+
+function describeActiveLegalBackgroundWorkNotice(
+	entry: CrossProjectTaskSwitcherEntryInProject["entry"],
+): string | null {
+	const bg = entry.activeBackgroundWork;
+	if (bg) {
+		if (bg.runningSubagentCount > 0) return `子代理运行中 (${bg.runningSubagentCount})`;
+		if (bg.runningTaskCount > 0) return `后台任务运行中 (${bg.runningTaskCount})`;
+		if (bg.hasLiveShellToolProcess || bg.inFlightToolCallCount > 0) return "命令/工具执行中";
+		if (bg.pendingInputCount > 0) return `排队消息待执行 (${bg.pendingInputCount})`;
+	}
+	if (entry.isParkedAwaitingDispatchedBackgroundWork) return "等待后台任务";
+	return null;
+}
 
 // 已迁出的墓碑卡在「已迁出」分区里：精简行上写明去向及已同步的终态，免得和本机还在做的卡混在一起。
 function CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice({
@@ -176,6 +192,15 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			: null;
 	// 「已迁出」分区里的行都按只读墓碑显示：包括由接续卡推断、说不出去向而保持原样的来源卡。
 	const isShownAsMovedOutToPeerInstance = movedOutTransfer !== null || sectionId === "peer_moved_out";
+	const isEntryRunning = !isShownAsMovedOutToPeerInstance && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs);
+	const runningQuietState = isEntryRunning ? resolveRunningTaskEntryQuietState(entry, nowMs) : null;
+	const isAgentRunningQuiet = runningQuietState?.isQuiet === true;
+	const legalBackgroundWorkNotice =
+		isEntryRunning && runningQuietState?.waitingOnLegalBackgroundWork
+			? describeActiveLegalBackgroundWorkNotice(entry)
+			: null;
+	const isEntryInterruptedMidWork =
+		!isShownAsMovedOutToPeerInstance && isCrossProjectTaskSwitcherEntryInterruptedMidWork(entry);
 	const rowContainerAttributes = {
 		"data-cross-project-task-switcher-section": isOutsideSectionsFocusedTaskCopy ? undefined : sectionId,
 		"data-cross-project-task-switcher-workspace-id": workspaceId,
@@ -252,7 +277,8 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			{/* 普通形态角标跟随行，悬浮形态跟随浮层卡体。已迁出卡（只读墓碑）不显示运行与未读角标：执行已在另一台实例上。 */}
 			{!isHoverFloatingCardVisible && !isShownAsMovedOutToPeerInstance ? (
 				<TaskCardCornerStatusIndicators
-					isAgentRunning={entry.columnId !== "trash" && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs)}
+					isAgentRunning={isEntryRunning}
+					isAgentQuiet={isAgentRunningQuiet}
 					hasUnreadHandoffNotification={isUnreadHandoff}
 				/>
 			) : null}
@@ -350,6 +376,35 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							) : null}
 
 							{/* 条目事实：任务处于 Running（agent 持有回合）时才有意义，与它落在哪个分区无关。 */}
+							{isEntryRunning && isAgentRunningQuiet && runningQuietState?.quietForMs !== null ? (
+								<span
+									className="shrink-0 text-status-orange"
+									data-task-card-running-quiet-notice=""
+									title="超过 15 分钟无有效对话推进，且未观测到在途后台脚本、子代理或挂起任务，可能停滞或等待输入"
+								>
+									{`静默 ${formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs)}`}
+								</span>
+							) : null}
+							{legalBackgroundWorkNotice ? (
+								<span
+									className="shrink-0 text-status-blue"
+									data-task-card-legal-background-work-notice=""
+									title="代理正在合法等待后台命令、子代理或已派发外部任务，保持正常运行状态"
+								>
+									{legalBackgroundWorkNotice}
+								</span>
+							) : null}
+							{isEntryInterruptedMidWork ? (
+								<span
+									className="shrink-0 text-status-red"
+									data-task-card-interrupted-notice=""
+									title="任务在代理工作到一半时被打断或出错，尚未交付审查；打开任务可恢复继续执行"
+								>
+									{entry.userTurnKind === "error" || entry.liveness === "failed"
+										? "执行出错中断"
+										: "工作中途被打断"}
+								</span>
+							) : null}
 							{isCrossProjectTaskSwitcherEntryRunning(entry, nowMs) &&
 								entry.codexNativeTurnVerificationPending && (
 									<span className="text-status-orange">
@@ -461,9 +516,8 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 					>
 						{isHoverFloatingCardVisible && !isShownAsMovedOutToPeerInstance ? (
 							<TaskCardCornerStatusIndicators
-								isAgentRunning={
-									entry.columnId !== "trash" && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs)
-								}
+								isAgentRunning={isEntryRunning}
+								isAgentQuiet={isAgentRunningQuiet}
 								hasUnreadHandoffNotification={isUnreadHandoff}
 							/>
 						) : null}

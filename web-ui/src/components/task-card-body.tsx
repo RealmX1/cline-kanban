@@ -52,6 +52,7 @@ import { BacklogTaskStartReadinessReviewNotice } from "@/components/backlog-task
 import {
 	TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE,
 	useIsTaskOwnedByAnotherKanbanInstance,
+	useIsTaskOwnedByReadOnlyOrDisconnectedPeerInstance,
 } from "@/components/kanban-instance-device-label";
 import {
 	ClaimTaskToThisInstanceToolbarButton,
@@ -63,6 +64,7 @@ import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { useTaskCardBodyVisualDensity } from "@/components/task-card-body-visual-density-context";
 import { TaskCardCornerStatusIndicatorsFromRuntimeState } from "@/components/task-card-corner-status-indicators-from-runtime-state";
+import { TaskCardEstimatedCostPill } from "@/components/task-card-estimated-cost-pill";
 import { TaskCardResourceUsagePill } from "@/components/task-card-resource-usage-pill";
 import { TaskCardSideAttachments } from "@/components/task-card-side-attachments";
 import { TaskCardStickers } from "@/components/task-card-stickers";
@@ -90,7 +92,10 @@ import type {
 	RuntimeTaskConversationSessionActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
-import { useCrossProjectTaskWorktreeGitMetadataSnapshotValue } from "@/stores/cross-project-task-worktree-git-metadata-store";
+import {
+	useCrossProjectTaskWorktreeExistsValue,
+	useCrossProjectTaskWorktreeGitMetadataSnapshotValue,
+} from "@/stores/cross-project-task-worktree-git-metadata-store";
 import { useQueuedTaskPromptDeliveryProjectionsForTask } from "@/stores/queued-task-prompt-delivery-projection-store";
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
@@ -332,7 +337,10 @@ export const TaskCardBody = memo(function TaskCardBody(
 		taskCardWorkspaceIdForCrossProjectGitMetadataPolling ??
 		taskCommentsDialog?.currentWorkspaceId;
 	const taskWorkspaceId =
-		taskCardOwnedByOtherProjectWorkspaceId ?? taskCardWorkspaceIdForCrossProjectGitMetadataPolling;
+		taskCardOwnedByOtherProjectWorkspaceId ??
+		taskCardWorkspaceIdForCrossProjectGitMetadataPolling ??
+		taskCommentsDialog?.currentWorkspaceId ??
+		null;
 	const usesIdentityBoundRelatedTaskPreviewGitMetadata = renderRole === "task_card_copy_in_related_task_preview";
 	const currentProjectReviewWorkspaceSnapshot = useTaskWorkspaceSnapshotValue(
 		isTaskCardOwnedByOtherProject || usesIdentityBoundRelatedTaskPreviewGitMetadata ? null : card.id,
@@ -350,9 +358,16 @@ export const TaskCardBody = memo(function TaskCardBody(
 			? polledReviewWorkspaceSnapshot
 			: (currentProjectReviewWorkspaceSnapshot ?? polledReviewWorkspaceSnapshot);
 	const taskWorkspaceInfo = useTaskWorkspaceInfoValue(isTaskCardOwnedByOtherProject ? null : card.id, card.baseRef);
+	const polledTaskWorktreeExists = useCrossProjectTaskWorktreeExistsValue(
+		taskWorkspaceId ?? "",
+		card.id,
+		!usesIdentityBoundRelatedTaskPreviewGitMetadata &&
+			taskWorkspaceId != null &&
+			(isTaskCardOwnedByOtherProject || taskWorkspaceInfo == null),
+	);
 	const taskAgentSessionLaunchHistoryEvidence = resolveTaskAgentSessionLaunchHistoryEvidence({
 		mostRecentlyLaunchedAgentSessionAgentId: card.mostRecentlyLaunchedAgentSessionAgentId,
-		taskWorktreeExists: taskWorkspaceInfo?.exists,
+		taskWorktreeExists: taskWorkspaceInfo?.exists ?? polledTaskWorktreeExists ?? undefined,
 	});
 	const [openedQuickActionMenu, setOpenedQuickActionMenu] = useState<"done" | "prompt" | null>(null);
 	const isTrashCard = columnId === "trash";
@@ -409,10 +424,12 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const owningWorkspaceIdOfTaskCard =
 		historicalSnapshot?.kanbanBoardCard.workspaceId ?? taskWorkspaceId ?? taskCommentsWorkspaceId ?? null;
 	const isOwnedByAnotherKanbanInstance = useIsTaskOwnedByAnotherKanbanInstance(owningWorkspaceIdOfTaskCard);
+	const isOwnedByReadOnlyOrDisconnectedPeerInstance =
+		useIsTaskOwnedByReadOnlyOrDisconnectedPeerInstance(owningWorkspaceIdOfTaskCard);
 	const taskStickers = useTaskCardStickers({
 		card,
 		workspaceId: owningWorkspaceIdOfTaskCard,
-		readOnly: Boolean(historicalContext),
+		readOnly: Boolean(historicalContext) || isOwnedByReadOnlyOrDisconnectedPeerInstance,
 	});
 
 	const rawSessionActivity = useMemo(() => deriveCardSessionActivity(sessionSummary), [sessionSummary]);
@@ -784,6 +801,17 @@ export const TaskCardBody = memo(function TaskCardBody(
 			showLeadingSeparator={!crossProjectTaskSwitcherRowElements?.summaryMetadata}
 		/>
 	);
+	const estimatedCostPill =
+		isOwnedByAnotherKanbanInstance || historicalSnapshot != null ? null : (
+			<TaskCardEstimatedCostPill
+				workspaceId={owningWorkspaceIdOfTaskCard}
+				taskCardId={card.id}
+				taskCreatedAtEpochMs={card.createdAt}
+				isTrashCard={isTrashCard}
+				revealHoverActionTooltip={(label) => label ?? undefined}
+				showLeadingSeparator={!crossProjectTaskSwitcherRowElements?.summaryMetadata}
+			/>
+		);
 	const pinnedMarkerOrTaskPinboardStageLabel = (
 		<>
 			{card.taskShelvingState?.isShelved ? (
@@ -890,12 +918,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 				taskIncarnationCreatedAtEpochMs={card.createdAt}
 			/>
 		) : null;
-	const postDeployVerificationEntryNavigationShortcut = !historicalContext ? (
-		<PostDeployVerificationEntryNavigationButton
-			taskId={card.id}
-			workspaceId={taskCardOwnedByOtherProjectWorkspaceId}
-		/>
-	) : null;
+	const postDeployVerificationEntryNavigationShortcut =
+		!historicalContext && !isOwnedByAnotherKanbanInstance ? (
+			<PostDeployVerificationEntryNavigationButton
+				taskId={card.id}
+				workspaceId={taskCardOwnedByOtherProjectWorkspaceId}
+			/>
+		) : null;
 
 	const directoryCopyButton = (
 		<Tooltip side="bottom" content={card.id} delayDuration={0}>
@@ -1080,6 +1109,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 								<>
 									{crossProjectTaskSwitcherRowElements?.promptCacheWarmthPill}
 									{elapsedTimePills}
+									{estimatedCostPill}
 									{resourceUsagePill}
 									{pinnedMarkerOrTaskPinboardStageLabel}
 								</>

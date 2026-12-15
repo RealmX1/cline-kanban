@@ -8,6 +8,7 @@ import type { RuntimeTaskConversationSessionCreateRequest } from "../../src/core
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -108,7 +109,7 @@ it.skipIf(!factorySourceDirectory || !pythonExecutable)(
 		const fakeAgentFile = join(binaryDirectory, "omp");
 		writeFileSync(
 			fakeAgentFile,
-			String.raw`#!${process.execPath}
+			String.raw`${nodeScriptHeader()}
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const args = process.argv.slice(2);

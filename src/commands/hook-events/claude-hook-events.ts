@@ -112,6 +112,7 @@ function classifyHookEvent(
 		// hooks-api.ts）。本 watcher 当前**仅测试引用**（startClaudeSessionWatcher 无生产调用点），故此处
 		// pretooluse→activity 保持不变；若将来把 watcher 接入生产，需在此把 toolName∈{ExitPlanMode,
 		// AskUserQuestion} 的 pretooluse 同样路由到 to_review（classifyHookEvent 需把 toolName 纳入入参）。
+		case "subagentstart":
 		case "subagentstop":
 			return "activity";
 		case "notification": {
