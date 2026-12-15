@@ -14,6 +14,7 @@ import {
 	openDailyWorkProgressTokenUsageDatabase,
 } from "../../../src/daily-work-progress-statistics/daily-work-progress-token-usage-database";
 import { createDailyWorkProgressTokenUsageTracker } from "../../../src/daily-work-progress-statistics/daily-work-progress-token-usage-tracker";
+import { buildTaskEstimatedCostSummaries } from "../../../src/daily-work-progress-statistics/task-estimated-cost-projection";
 
 const createdDirectories: string[] = [];
 const openedDatabases: DailyWorkProgressTokenUsageDatabase[] = [];
@@ -873,5 +874,79 @@ describe("task session estimated cost (token-usage-v2)", () => {
 				attributionScope: "direct_managed_session",
 			}),
 		).toHaveLength(0);
+	});
+
+	it("Codex gpt-6.3-astra 与 gpt-6.2-sol ultrafast 历史用量在投影读取时正确计价（非未定价）", () => {
+		const summaries = buildTaskEstimatedCostSummaries({
+			lifetimeRows: [
+				{
+					workspaceId: "ws-codex",
+					taskId: "8920a",
+					taskIncarnationCreatedAtEpochMs: 100_000,
+					conversationSessionId: "8920a",
+					attributionScope: "direct_managed_session",
+					providerId: "openai",
+					planLabel: "pro",
+					modelId: "gpt-6.3-astra",
+					speed: "standard",
+					inferenceGeo: "",
+					promptSizeClass: "up_to_272k",
+					uncachedInputTokens: 1_000_000,
+					cacheWrite5mInputTokens: 0,
+					cacheWrite1hInputTokens: 0,
+					cacheWriteUnspecifiedInputTokens: 0,
+					cacheReadInputTokens: 1_000_000,
+					outputTokens: 1_000_000,
+					reasoningOutputTokens: 0,
+					requestCount: 10,
+					lastOccurredAtEpochMs: 200_000,
+				},
+				{
+					workspaceId: "ws-codex",
+					taskId: "8920a",
+					taskIncarnationCreatedAtEpochMs: 100_000,
+					conversationSessionId: "8920a",
+					attributionScope: "direct_managed_session",
+					providerId: "openai",
+					planLabel: "pro",
+					modelId: "gpt-6.2-sol",
+					speed: "ultrafast",
+					inferenceGeo: "",
+					promptSizeClass: "up_to_272k",
+					uncachedInputTokens: 1_000_000,
+					cacheWrite5mInputTokens: 0,
+					cacheWrite1hInputTokens: 0,
+					cacheWriteUnspecifiedInputTokens: 0,
+					cacheReadInputTokens: 0,
+					outputTokens: 1_000_000,
+					reasoningOutputTokens: 0,
+					requestCount: 2,
+					lastOccurredAtEpochMs: 205_000,
+				},
+			],
+			recentMinuteRows: [],
+			nowEpochMs: 210_000,
+			recentWindowMinutes: 60,
+			directManagedSessionsByTaskKey: {
+				[formatTokenUsageTaskKey("ws-codex", "8920a")]: [
+					{ conversationSessionId: "8920a", role: "main", agentId: "codex", hasVerifiedTranscript: true },
+				],
+			},
+			taskIncarnationCreatedAtByTaskKey: { [formatTokenUsageTaskKey("ws-codex", "8920a")]: 100_000 },
+			coverageSignalByTaskKey: () => ({
+				unsupportedAgentIds: [],
+				missingTranscriptSessionCount: 0,
+				unreadableTranscriptSessionCount: 0,
+				oversizedLinesSkipped: 0,
+				isBackfillPending: false,
+			}),
+			includeSessionBreakdown: true,
+		});
+		expect(summaries).toHaveLength(1);
+		expect(summaries[0]?.costBoundKind).toBe("exact_catalog_estimate");
+		expect(summaries[0]?.coverage.unpricedModelIds).toEqual([]);
+		expect(summaries[0]?.coverage.unpricedTokens).toBe(0);
+		// gpt-6.3-astra (8 + 0.4 + 40) + gpt-6.2-sol ultrafast 3x ((2 + 10) * 3) = 48.4 + 36 = 84.4
+		expect(summaries[0]?.totalEstimatedCostUsd).toBeCloseTo(84.4);
 	});
 });

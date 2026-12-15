@@ -33,7 +33,7 @@ import {
 
 interface TaskConversationSessionCommandDependencies {
 	resolveWorkspace(projectPath: string | undefined): Promise<string>;
-	createClient(workspaceId: string): TRPCClient<RuntimeAppRouter>;
+	createClient(workspaceId: string | null): TRPCClient<RuntimeAppRouter>;
 	run(handler: () => Promise<Record<string, unknown>>): Promise<void>;
 }
 
@@ -738,8 +738,9 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			if (!estimatedCostRequest.includeEstimatedCost) {
 				return { ok: true, ...listResult };
 			}
-			const costResponse = await client.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
-				.query({
+			const costResponse = await deps
+				.createClient(null)
+				.dailyWorkProgressStatistics.getTaskEstimatedCostDetail.query({
 					workspaceId,
 					taskId: options.taskId,
 					recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
@@ -777,8 +778,9 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			if (!estimatedCostRequest.includeEstimatedCost) {
 				return { ok: true, ...sessionResult };
 			}
-			const costResponse = await client.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
-				.query({
+			const costResponse = await deps
+				.createClient(null)
+				.dailyWorkProgressStatistics.getTaskEstimatedCostDetail.query({
 					workspaceId,
 					taskId: options.taskId,
 					recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,

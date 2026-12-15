@@ -7,7 +7,7 @@
 // 价目按具体模型 id 记录，不收录 `opus`、`latest` 之类会随上游漂移的别名；未收录的模型照常统计 token，费用标为未定价。
 // 价格改动时更新快照与 asOfDate：费用在读取时计算，新价目对已有用量回溯生效。
 
-export const DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE = "2026-12-10";
+export const DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE = "2026-12-16";
 
 /** 一档价格，单位 USD / 百万 token。 */
 interface TokenPriceTier {
@@ -25,6 +25,9 @@ interface ModelPrice {
 	standardLongPrompt?: TokenPriceTier;
 	fast?: TokenPriceTier;
 	fastLongPrompt?: TokenPriceTier;
+	/** OpenAI Ultrafast 档（当前按标准档 3× 促销价估算，2027-03-01 起按官方公告调至 6×，届时需更新）。 */
+	ultrafast?: TokenPriceTier;
+	ultrafastLongPrompt?: TokenPriceTier;
 }
 interface ProviderPriceSnapshot {
 	providerId: string;
@@ -42,6 +45,18 @@ const tier = (
 	cacheRead: number,
 	output: number,
 ): TokenPriceTier => ({ input, shortCacheWrite, longCacheWrite, cacheRead, output });
+
+const scaleTier = (base: TokenPriceTier, multiplier: number): TokenPriceTier => ({
+	input: base.input * multiplier,
+	shortCacheWrite: base.shortCacheWrite * multiplier,
+	longCacheWrite: base.longCacheWrite * multiplier,
+	cacheRead: base.cacheRead * multiplier,
+	output: base.output * multiplier,
+});
+
+// OpenAI Ultrafast 档截至 2027-02-28（太平洋时间）为标准档 3× 促销价；
+// 官方公告 2027-03-01 起调至标准档 6×，届时需同步核对并更新此倍率或改为按日期分段。
+const OPENAI_ULTRAFAST_STANDARD_MULTIPLIER = 3;
 
 /**
  * Anthropic 的 fast mode 页面只给出 input/output 价（均为标准价的 2 倍）；缓存类按同一倍率推算。
@@ -100,25 +115,41 @@ const ANTHROPIC_PRICES: ProviderPriceSnapshot = {
 	},
 };
 
-// 数值取自 https://developers.openai.com/api/docs/pricing 的 Standard 与 Fast 档（2026-11-28 读取；页面未标注更新日期）。
+const gpt62AstraStandard = tier(8, 10, 20, 0.4, 40);
+const gpt62AstraStandardLong = tier(16, 20, 40, 0.8, 60);
+const gpt62SolStandard = tier(2, 2.5, 5, 0.1, 10);
+const gpt62SolStandardLong = tier(4, 5, 10, 0.2, 15);
+
+// 数值取自 https://developers.openai.com/api/docs/pricing 的 Standard、Fast 与 Ultrafast 档（2026-12-16 核对 gpt-6.3-astra 与 Ultrafast；页面未标注更新日期）。
 // 列依次为 Input / 30m write / 12h write / Cached input / Output。
+// 注意：gpt-6.2-astra / gpt-6.2-sol 的 Ultrafast 档目前按 3× 标准档收录（促销期至 2027-02-28，2027-03-01 起官方将调整为 6×，待届时更新）；gpt-6.3-astra 官方不提供 Ultrafast 档。
 const OPENAI_PRICES: ProviderPriceSnapshot = {
 	providerId: "openai",
 	displayName: "OpenAI",
 	sourceUrl: "https://developers.openai.com/api/docs/pricing",
 	longPromptThreshold: "over_272k",
 	modelsById: {
-		"gpt-6.2-astra": {
+		"gpt-6.3-astra": {
 			standard: tier(8, 10, 20, 0.4, 40),
 			standardLongPrompt: tier(16, 20, 40, 0.8, 60),
 			fast: tier(16, 20, 40, 0.8, 80),
 			fastLongPrompt: tier(32, 40, 80, 1.6, 120),
 		},
+		"gpt-6.2-astra": {
+			standard: gpt62AstraStandard,
+			standardLongPrompt: gpt62AstraStandardLong,
+			fast: tier(16, 20, 40, 0.8, 80),
+			fastLongPrompt: tier(32, 40, 80, 1.6, 120),
+			ultrafast: scaleTier(gpt62AstraStandard, OPENAI_ULTRAFAST_STANDARD_MULTIPLIER),
+			ultrafastLongPrompt: scaleTier(gpt62AstraStandardLong, OPENAI_ULTRAFAST_STANDARD_MULTIPLIER),
+		},
 		"gpt-6.2-sol": {
-			standard: tier(2, 2.5, 5, 0.1, 10),
-			standardLongPrompt: tier(4, 5, 10, 0.2, 15),
+			standard: gpt62SolStandard,
+			standardLongPrompt: gpt62SolStandardLong,
 			fast: tier(4, 5, 10, 0.2, 20),
 			fastLongPrompt: tier(8, 10, 20, 0.4, 30),
+			ultrafast: scaleTier(gpt62SolStandard, OPENAI_ULTRAFAST_STANDARD_MULTIPLIER),
+			ultrafastLongPrompt: scaleTier(gpt62SolStandardLong, OPENAI_ULTRAFAST_STANDARD_MULTIPLIER),
 		},
 		"gpt-6-astra": {
 			standard: tier(10, 12.5, 25, 1, 50),
@@ -243,7 +274,12 @@ export function estimateDailyWorkProgressTokenUsageCostUsd(
 ): number | null {
 	let effectiveProviderId = quantity.providerId;
 	let modelId = quantity.modelId;
-	let fast = quantity.speed === "fast";
+	let speedTier: "standard" | "fast" | "ultrafast" | null =
+		quantity.speed === "standard" || quantity.speed === "fast" || quantity.speed === "ultrafast"
+			? quantity.speed
+			: null;
+	// 价目只收录标准档、快速档与已声明的 ultrafast 档；flex 等其他显式档位直接标为未定价，不被模型后缀覆写。
+	if (speedTier === null) return null;
 	if (effectiveProviderId === "antigravity") {
 		modelId = modelId.replace(ANTIGRAVITY_EFFORT_SUFFIX_PATTERN, "");
 		if (modelId.startsWith("gemini-")) effectiveProviderId = "google";
@@ -256,18 +292,22 @@ export function estimateDailyWorkProgressTokenUsageCostUsd(
 	}
 	const snapshot = PRICE_SNAPSHOTS.get(effectiveProviderId);
 	if (!snapshot) return null;
-	if (modelId.endsWith("-fast")) {
+	if (modelId.endsWith("-ultrafast")) {
+		if (speedTier !== "standard" && speedTier !== "ultrafast") return null;
+		modelId = modelId.slice(0, -"-ultrafast".length);
+		speedTier = "ultrafast";
+	} else if (modelId.endsWith("-fast")) {
+		if (speedTier !== "standard" && speedTier !== "fast") return null;
 		modelId = modelId.slice(0, -5);
-		fast = true;
+		speedTier = "fast";
 	} else if (effectiveProviderId === "moonshot" && modelId.endsWith("-highspeed")) {
 		const baseModel = modelId.slice(0, -"-highspeed".length);
 		if (baseModel && !baseModel.startsWith("kimi-for-coding")) {
+			if (speedTier !== "standard" && speedTier !== "fast") return null;
 			modelId = baseModel;
-			fast = true;
+			speedTier = "fast";
 		}
 	}
-	// 价目只收录标准档与快速档；ultrafast、flex 等其他档位标为未定价，不按标准档低估。
-	if (!fast && quantity.speed !== "standard") return null;
 	if (effectiveProviderId === "moonshot") modelId = MOONSHOT_MODEL_ID_ALIASES[modelId] ?? modelId;
 	// 带日期后缀的快照 id（如 claude-haiku-4-5-20251001）与同一型号同价。
 	const price = snapshot.modelsById[modelId] ?? snapshot.modelsById[modelId.replace(/-\d{8}$/u, "")];
@@ -278,14 +318,19 @@ export function estimateDailyWorkProgressTokenUsageCostUsd(
 			: snapshot.longPromptThreshold === "over_272k"
 				? quantity.promptSizeClass === "over_272k"
 				: false;
-	// 有长 prompt 分档的型号，快速档也必须有对应分档，否则宁可标为未定价。
-	const selected = fast
-		? longPrompt && price.standardLongPrompt
-			? price.fastLongPrompt
-			: price.fast
-		: longPrompt
-			? (price.standardLongPrompt ?? price.standard)
-			: price.standard;
+	// 有长 prompt 分档的型号，加速档也必须有对应分档，否则宁可标为未定价。
+	const selected =
+		speedTier === "ultrafast"
+			? longPrompt && price.standardLongPrompt
+				? price.ultrafastLongPrompt
+				: price.ultrafast
+			: speedTier === "fast"
+				? longPrompt && price.standardLongPrompt
+					? price.fastLongPrompt
+					: price.fast
+				: longPrompt
+					? (price.standardLongPrompt ?? price.standard)
+					: price.standard;
 	if (!selected) return null;
 	// Claude 4.6 及以后型号指定 US-only inference（inference_geo 非 global）时，全部 token 类别 1.1 倍。
 	const residencyMultiplier =
