@@ -19,7 +19,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 
 ## 2. 派审核者
 
-- 先 `node "$L" seats` 查可用方，并行派全部可用方（`codex`/`agy`/`claude`，自审不计席）；剩余已满两家不同方不再同源顶替；不足两家且需 Codex 补位用 `--seat codex --profile backup --seat-name codex-astra`（GPT-6.2 Astra · high）。
+- 先 `node "$L" seats --exclude-model <主 Agent 模型>`（或 `seats`）查可用方与动态当代模型，优先并行派全部不同 provider 的非自审可用方（`codex`/`agy`/`claude`，同模型/同家族自审不计席）；跨 provider 已满两家不再同源补位。跨 provider 不足两家时，从**全部可用 provider（含主 Agent 所属 provider）**选取**当代不同模型家族**补位（如 `--seat agy --profile backup --seat-name agy-carbon`，默认以 Gemini 4 Carbon 对照 4 Neon；若主模型为 Carbon 则对调选 Neon，或直接按 `seats --exclude-model` 推荐组合派席），**严禁回退上一代模型**（已移除 `gpt-6.2-astra`/`gpt-6.2-sol` 硬编码）。
 - 各席同份 prompt（[review-prompt-template.md](references/review-prompt-template.md)）后台启动：
   `node "$L" launch --seat <codex|agy|claude> --worktree <工作树> --round-dir "$R" --prompt-file "$R/material/prompt.md"`（`claude` 加 `--claude-permission-mode <taskAgentPermissionMode>`）。脚本细节见 [reviewer-harnesses.md](references/reviewer-harnesses.md)。
 - 审核者只报告、不改工作树、不写运行中 Kanban、禁全量/E2E（注 `KANBAN_RVF_REVIEWER_SESSION=1`）；不设时限，靠后台通知等（禁 sleep；轮询 ≥5 分）。
@@ -35,7 +35,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 ## 5. 修复复审与 6. 收尾归档
 
 - 修复测试完、提交前打快照：`node "$L" snapshot --worktree <工作树> --round-dir "$R" --label fix --from <review 的 snapshotCommit>`（`changedPaths` 空跳过）。
-- 派一席审修复 diff：默认 `agy`，不可用降级 `claude`/`codex --profile backup`（并发/安全可加派 `codex`），`--round-dir "$R/fix-review"`（`--min-delivered 1`），只给原文（可附保留项纯事实清单）。复审发现同样按 3–4 步整合核实处理。默认只复审一层，不索要通过/不通过；追加复查须确认值得并传 `--recheck-justification "<依据>"`。
+- 派一席审修复 diff：默认 `agy`（若主 Agent 同为 `agy` 默认家族则用 `--seat agy --profile backup --seat-name agy-carbon` 异家族对照；若主模型为 Carbon 则用默认 Neon），不可用降级 `claude` 或 `codex` 当代席位（并发/安全可加派 `codex`；不回退上一代模型），`--round-dir "$R/fix-review"`（`--min-delivered 1`），只给原文（可附保留项纯事实清单）。复审发现同样按 3–4 步整合核实处理。默认只复审一层，不索要通过/不通过；追加复查须确认值得并传 `--recheck-justification "<依据>"`。
 - **派审时与结束时各记一条 Kanban progress**；提交/同步 `main` 按真实授权。
 - 汇报首段固定：派出/交付席数与模型；发现/成立/修复数；审核区间（`fromCommit..snapshotCommit`）；修复复审席位、结果及之后是否有未审核改动；随后写修复、未修理由、待定项与归档路径。
 - 归档至 `~/.local/share/cline-kanban/task-archives/<taskId>-<简述>/rvf-<日期>/`（stdout 先 gzip，必含 `report-to-user.md`，详则见 [testing-and-archive-rules.md](references/testing-and-archive-rules.md)）。

@@ -266,6 +266,7 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 			KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: cachePath,
 			KANBAN_RVF_SEAT_UNAVAILABLE_TTL_MS: "600000",
 			KANBAN_RVF_REVIEWER_PREFERENCES_PATH: preferencesPath,
+			KANBAN_RVF_MODEL_DISCOVERY_CACHE_PATH: join(fixture.fixtureRootDirectoryPath, "isolated-rvf-model-cache.json"),
 		});
 
 		const readCallCount = (): number => {
@@ -419,9 +420,36 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 		) as Record<string, unknown>;
 		expect(arrayDisabledMeta.statusReason).toBe("本机配置已禁用 agy 席（可用 --force-recheck-seat 复探）");
 
-		// 6. Codex 默认模型（不显式传 -m）限额缓存不挡住 --profile backup（gpt-6.2-astra），且 Astra 交付不清除默认档缓存
+		// 6. Codex 默认模型（不显式传 -m）限额缓存不挡住同代异家族 --profile backup（gpt-6.3-sol），且补位交付不清除默认档缓存
+		writeFileSync(join(codexHomePath, "config.toml"), 'model = "gpt-6.3-astra"\n', "utf8");
+		writeFileSync(
+			join(codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{
+						slug: "gpt-6.3-sol",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{
+						slug: "gpt-6.2-astra",
+						visibility: "list",
+						priority: 3,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+				],
+			}),
+			"utf8",
+		);
 		writeFileSync(join(controlDir, "codex.default.scenario"), "quota", "utf8");
-		writeFileSync(join(controlDir, "codex.gpt-6.2-astra.scenario"), "ok", "utf8");
+		writeFileSync(join(controlDir, "codex.gpt-6.3-sol.scenario"), "ok", "utf8");
 		const roundSolFail = join(fixture.fixtureRootDirectoryPath, "round-sol-fail");
 		const solFail = spawnSync(
 			process.execPath,
@@ -441,8 +469,8 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 		);
 		expect(solFail.status).toBe(1);
 
-		const roundAstraBackup = join(fixture.fixtureRootDirectoryPath, "round-astra-backup");
-		const astraBackup = spawnSync(
+		const roundSolBackup = join(fixture.fixtureRootDirectoryPath, "round-sol-backup");
+		const solBackup = spawnSync(
 			process.execPath,
 			[
 				launcherScriptPath,
@@ -452,19 +480,19 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 				"--profile",
 				"backup",
 				"--seat-name",
-				"codex-astra",
+				"codex-sol",
 				"--worktree",
 				repo.repositoryPath,
 				"--round-dir",
-				roundAstraBackup,
+				roundSolBackup,
 				"--prompt-file",
 				promptFilePath,
 			],
 			{ env: baseEnv, encoding: "utf8" },
 		);
-		expect(astraBackup.status).toBe(0);
+		expect(solBackup.status).toBe(0);
 
-		const seatsAfterAstra = JSON.parse(
+		const seatsAfterBackup = JSON.parse(
 			spawnSync(process.execPath, [launcherScriptPath, "seats", "--json"], {
 				env: baseEnv,
 				encoding: "utf8",
@@ -478,20 +506,20 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 				backupCacheExpiresAtIso: string | null;
 			}[];
 		};
-		expect(seatsAfterAstra.seats.find((entry) => entry.seat === "codex")).toMatchObject({
+		expect(seatsAfterBackup.seats.find((entry) => entry.seat === "codex")).toMatchObject({
 			availability: "cached_unavailable",
 			backupAvailability: "available",
 			backupReason: null,
 			backupCacheExpiresAtIso: null,
 		});
 
-		const seatsMdAfterAstra = spawnSync(process.execPath, [launcherScriptPath, "seats"], {
+		const seatsMdAfterBackup = spawnSync(process.execPath, [launcherScriptPath, "seats"], {
 			env: baseEnv,
 			encoding: "utf8",
 		});
-		expect(seatsMdAfterAstra.status).toBe(0);
-		expect(seatsMdAfterAstra.stdout).toContain("gpt-6.2-astra · high（可用）");
-		expect(seatsMdAfterAstra.stdout).toContain("当前可用提供方：codex（仅补位）（1 家）。");
+		expect(seatsMdAfterBackup.status).toBe(0);
+		expect(seatsMdAfterBackup.stdout).toContain("gpt-6.3-sol · high（可用）");
+		expect(seatsMdAfterBackup.stdout).toContain("当前可用提供方：codex（仅补位）（1 家）。");
 
 		const roundSolRetry = join(fixture.fixtureRootDirectoryPath, "round-sol-retry");
 		const solRetry = spawnSync(

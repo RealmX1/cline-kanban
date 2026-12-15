@@ -31,6 +31,22 @@ const IDENTITY_VARIABLES_REVIEWERS_MUST_NOT_INHERIT = [
 
 // 三家 harness 的替身：按可执行文件名扮演 codex / agy / claude，按控制目录里的场景文件输出对应的事件流，
 // 并把收到的参数与相关环境变量记下来，供测试断言启动参数和环境清理。
+const DEFAULT_FAKE_AGY_MODELS_STDOUT =
+	[
+		"Fetching available models...",
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+		"gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+		"gemini-4-neon-low\tGemini 4 Neon (Low)",
+		"gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
+		"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+		"gemini-4-carbon-low\tGemini 4 Carbon (Low)",
+		"gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+		"gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)",
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+		"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+	].join("\\n") + "\\n";
+
 const FAKE_HARNESS_SOURCE = `
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -38,6 +54,26 @@ import { basename, join } from "node:path";
 const name = basename(process.argv[1]);
 const args = process.argv.slice(2);
 const controlDirectory = process.env.RVF_STUB_CONTROL_DIRECTORY;
+if (name === "agy" && args[0] === "models") {
+	appendFileSync(join(controlDirectory, "agy.models.calls.jsonl"), JSON.stringify({ args }) + "\\n");
+	const modelsScenarioPath = join(controlDirectory, "agy.models.scenario");
+	const modelsScenario = existsSync(modelsScenarioPath) ? readFileSync(modelsScenarioPath, "utf8").trim() : "default";
+	if (modelsScenario === "fail") {
+		process.stderr.write("offline: failed to fetch models\\n");
+		process.exit(1);
+	}
+	if (modelsScenario === "empty") {
+		process.stdout.write("Fetching available models...\\n");
+		process.exit(0);
+	}
+	const customStdoutPath = join(controlDirectory, "agy.models.stdout");
+	if (modelsScenario === "custom" && existsSync(customStdoutPath)) {
+		process.stdout.write(readFileSync(customStdoutPath, "utf8"));
+		process.exit(0);
+	}
+	process.stdout.write("${DEFAULT_FAKE_AGY_MODELS_STDOUT}");
+	process.exit(0);
+}
 const scenarioPath = join(controlDirectory, name + ".scenario");
 const scenario = existsSync(scenarioPath) ? readFileSync(scenarioPath, "utf8").trim() : "ok";
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(KANBAN|CLINE_KANBAN|CLAUDE|CODEX|CURSOR|ANTIGRAVITY)/.test(key)));
@@ -158,7 +194,14 @@ interface LauncherHarness {
 	worktreePath: string;
 	roundDirectoryPath: string;
 	promptFilePath: string;
-	runLauncher(args: string[]): { status: number | null; stdout: string; stderr: string };
+	codexHomePath: string;
+	controlDirectoryPath: string;
+	preferencesPath: string;
+	modelDiscoveryCachePath: string;
+	runLauncher(
+		args: string[],
+		extraEnv?: Record<string, string>,
+	): { status: number | null; stdout: string; stderr: string };
 	setScenario(harnessName: string, scenario: string): void;
 	readCalls(harnessName: string): RecordedHarnessCall[];
 	readMeta(seatName: string): SeatMeta;
@@ -194,13 +237,16 @@ function createLauncherHarness(fixture: IsolatedGitTestWorkspaceFixture): Launch
 	const inheritedIdentity = Object.fromEntries(
 		IDENTITY_VARIABLES_REVIEWERS_MUST_NOT_INHERIT.map((name) => [name, `parent-${name}`]),
 	);
+	const preferencesPath = join(fixture.fixtureRootDirectoryPath, "unused-rvf-preferences.json");
+	const modelDiscoveryCachePath = join(fixture.fixtureRootDirectoryPath, "isolated-rvf-model-cache.json");
 	const environment = fixture.createIsolatedChildProcessEnvironment({
 		...inheritedIdentity,
 		PATH: `${binDirectoryPath}${delimiter}${process.env.PATH ?? ""}`,
 		RVF_STUB_CONTROL_DIRECTORY: controlDirectoryPath,
 		CODEX_HOME: codexHomePath,
-		KANBAN_RVF_REVIEWER_PREFERENCES_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-preferences.json"),
+		KANBAN_RVF_REVIEWER_PREFERENCES_PATH: preferencesPath,
 		KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-cache.json"),
+		KANBAN_RVF_MODEL_DISCOVERY_CACHE_PATH: modelDiscoveryCachePath,
 		[KEPT_RUNTIME_CLI_PATH_VARIABLE]: "/opt/kanban/bound-cli",
 		CLAUDE_CODE_OAUTH_TOKEN: "login-token-kept",
 		KANBAN_ALLOW_FULL_TEST_SUITE: "1",
@@ -211,9 +257,13 @@ function createLauncherHarness(fixture: IsolatedGitTestWorkspaceFixture): Launch
 		worktreePath: repository.repositoryPath,
 		roundDirectoryPath,
 		promptFilePath,
-		runLauncher(args) {
+		codexHomePath,
+		controlDirectoryPath,
+		preferencesPath,
+		modelDiscoveryCachePath,
+		runLauncher(args, extraEnv = {}) {
 			const completed = spawnSync(process.execPath, [launcherScriptPath, ...args], {
-				env: environment,
+				env: { ...environment, ...extraEnv },
 				encoding: "utf8",
 			});
 			return { status: completed.status, stdout: completed.stdout, stderr: completed.stderr };
@@ -550,49 +600,63 @@ describe("简化 RVF 审核席位启动器", () => {
 		expect(single.markdown).not.toContain("降级");
 	}, 60_000);
 
-	it("支持 --profile backup 异构补位与 --model/--effort 覆盖，resume 保留实配模型且 seats 输出各席状态", () => {
+	it("支持 --profile backup 当代异家族补位与 --model/--effort 覆盖，resume 保留实配模型且 seats 输出各席状态", () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		onTestFinished(() => fixture.cleanup());
 		const harness = createLauncherHarness(fixture);
 
-		// 1. Codex backup profile 中断后续接，launcher 与 resume 都保持 gpt-6.2-astra · high
-		harness.setScenario("codex", "empty");
-		const backupLaunch = launchSeat(harness, "codex", ["--profile", "backup", "--seat-name", "codex-astra"]);
+		// 1. Antigravity backup profile（Gemini 4 Carbon · high）中断后续接，launcher 与 resume 都保持 gemini-4-carbon-high · high
+		harness.setScenario("agy", "denied");
+		const backupLaunch = launchSeat(harness, "agy", ["--profile", "backup", "--seat-name", "agy-carbon"]);
 		expect(backupLaunch.status).toBe(1);
-		const [firstBackupCall] = harness.readCalls("codex");
+		const [firstBackupCall] = harness.readCalls("agy");
 		expect(firstBackupCall?.args).toEqual(
-			expect.arrayContaining(["-m", "gpt-6.2-astra", 'model_reasoning_effort="high"']),
+			expect.arrayContaining(["--model", "gemini-4-carbon-high", "--effort", "high", "--mode", "plan"]),
 		);
-		expect(harness.readMeta("codex-astra")).toMatchObject({
+		expect(harness.readMeta("agy-carbon")).toMatchObject({
 			requestedProfile: "backup",
-			requestedModel: "gpt-6.2-astra",
+			requestedModel: "gemini-4-carbon-high",
 			requestedEffort: "high",
-			observedModels: ["gpt-6.2-astra (high)"],
+			observedModels: ["gemini-4-carbon-high"],
 			status: "interrupted",
 		});
 
-		const seatDir = join(harness.roundDirectoryPath, "seats", "codex-astra");
+		const seatDir = join(harness.roundDirectoryPath, "seats", "agy-carbon");
 		const resumeDryRun = harness.runLauncher(["resume", "--seat-dir", seatDir, "--dry-run"]);
 		expect(resumeDryRun.status).toBe(0);
 		expect((JSON.parse(resumeDryRun.stdout) as { args: string[] }).args).toEqual(
-			expect.arrayContaining(["-m", "gpt-6.2-astra", 'model_reasoning_effort="high"']),
+			expect.arrayContaining([
+				"--conversation",
+				"agy-conversation-1",
+				"--model",
+				"gemini-4-carbon-high",
+				"--effort",
+				"high",
+			]),
 		);
 
-		harness.setScenario("codex", "ok");
+		harness.setScenario("agy", "ok");
 		const backupResume = harness.runLauncher(["resume", "--seat-dir", seatDir]);
 		expect(backupResume.status).toBe(0);
-		const secondBackupCall = harness.readCalls("codex").at(-1);
+		const secondBackupCall = harness.readCalls("agy").at(-1);
 		expect(secondBackupCall?.args).toEqual(
-			expect.arrayContaining(["exec", "resume", "-m", "gpt-6.2-astra", 'model_reasoning_effort="high"']),
+			expect.arrayContaining([
+				"--conversation",
+				"agy-conversation-1",
+				"--model",
+				"gemini-4-carbon-high",
+				"--effort",
+				"high",
+			]),
 		);
-		expect(harness.readMeta("codex-astra")).toMatchObject({
+		expect(harness.readMeta("agy-carbon")).toMatchObject({
 			status: "delivered",
-			requestedModel: "gpt-6.2-astra",
+			requestedModel: "gemini-4-carbon-high",
 			requestedEffort: "high",
-			observedModels: ["gpt-6.2-astra (high)"],
+			observedModels: ["gemini-4-carbon-high"],
 		});
 
-		// 2. 显式 --model / --effort 覆盖（含 agy 模型尾缀自动对齐 effort）与非法 profile 校验
+		// 2. 显式 --model / --effort 覆盖（含 agy 模型尾缀自动对齐 effort）与非法/无同代补位 profile 校验
 		const agyOverrideDryRun = launchSeat(harness, "agy", ["--model", "gemini-4-neon-high", "--dry-run"]);
 		expect(agyOverrideDryRun.status).toBe(0);
 		expect((JSON.parse(agyOverrideDryRun.stdout) as { args: string[] }).args).toEqual(
@@ -601,19 +665,23 @@ describe("简化 RVF 审核席位启动器", () => {
 
 		const codexOverrideDryRun = launchSeat(harness, "codex", [
 			"--model",
-			"gpt-6.2-astra",
+			"gpt-6.3-astra",
 			"--effort",
 			"medium",
 			"--dry-run",
 		]);
 		expect(codexOverrideDryRun.status).toBe(0);
 		expect((JSON.parse(codexOverrideDryRun.stdout) as { args: string[] }).args).toEqual(
-			expect.arrayContaining(["-m", "gpt-6.2-astra", 'model_reasoning_effort="medium"']),
+			expect.arrayContaining(["-m", "gpt-6.3-astra", 'model_reasoning_effort="medium"']),
 		);
 
-		const unsupportedBackup = launchSeat(harness, "agy", ["--profile", "backup", "--dry-run"]);
-		expect(unsupportedBackup.status).toBe(2);
-		expect(unsupportedBackup.stderr).toContain("agy 席未定义 backup profile");
+		const unsupportedCodexBackup = launchSeat(harness, "codex", ["--profile", "backup", "--dry-run"]);
+		expect(unsupportedCodexBackup.status).toBe(2);
+		expect(unsupportedCodexBackup.stderr).toContain("codex 席当前无同代异家族 backup 模型");
+
+		const unsupportedClaudeBackup = launchSeat(harness, "claude", ["--profile", "backup", "--dry-run"]);
+		expect(unsupportedClaudeBackup.status).toBe(2);
+		expect(unsupportedClaudeBackup.stderr).toContain("claude 席未定义 backup profile");
 
 		const invalidProfile = launchSeat(harness, "codex", ["--profile", "custom", "--dry-run"]);
 		expect(invalidProfile.status).toBe(2);
@@ -639,15 +707,16 @@ describe("简化 RVF 审核席位启动器", () => {
 		expect(protoSeat.stderr).toContain("--seat 只能是 codex、agy、claude");
 		expect(existsSync(join(harness.roundDirectoryPath, "seats", "constructor"))).toBe(false);
 
-		// 3. seats 只读查询输出默认与补位配置（含 PATH 缺 CLI 时的 missing_cli 判定）
+		// 3. seats 只读查询输出默认与补位配置（含 PATH 缺 CLI 时的 missing_cli 判定，绝不出现 gpt-6.2-*）
 		const seatsJsonRun = harness.runLauncher(["seats", "--json"]);
 		expect(seatsJsonRun.status).toBe(0);
 		const seatsReport = JSON.parse(seatsJsonRun.stdout) as {
 			seats: {
 				seat: string;
-				defaultModel: string;
+				defaultModel: string | null;
 				backupModel: string | null;
 				backupEffort: string | null;
+				modelSource: string;
 				availability: string;
 				backupAvailability: string | null;
 			}[];
@@ -657,16 +726,19 @@ describe("简化 RVF 审核席位启动器", () => {
 				expect.objectContaining({
 					seat: "codex",
 					defaultModel: null,
-					backupModel: "gpt-6.2-astra",
-					backupEffort: "high",
+					backupModel: null,
+					backupEffort: null,
 					availability: "available",
-					backupAvailability: "available",
+					backupAvailability: null,
 				}),
 				expect.objectContaining({
 					seat: "agy",
-					backupModel: null,
+					defaultModel: "gemini-4-neon-xhigh",
+					backupModel: "gemini-4-carbon-high",
+					backupEffort: "high",
+					modelSource: "dynamic",
 					availability: "available",
-					backupAvailability: null,
+					backupAvailability: "available",
 				}),
 				expect.objectContaining({
 					seat: "claude",
@@ -678,13 +750,17 @@ describe("简化 RVF 审核席位启动器", () => {
 		);
 		const seatsMarkdownRun = harness.runLauncher(["seats"]);
 		expect(seatsMarkdownRun.status).toBe(0);
-		expect(seatsMarkdownRun.stdout).toContain("gpt-6.2-astra · high");
+		expect(seatsMarkdownRun.stdout).toContain("gemini-4-carbon-high · high");
+		expect(seatsMarkdownRun.stdout).not.toContain("gpt-6.2-astra");
+		expect(seatsMarkdownRun.stdout).not.toContain("gpt-6.2-sol");
 		expect(seatsMarkdownRun.stdout).toContain("当前可用提供方：codex、agy、claude（3 家）。");
 
 		const emptyPathEnv = fixture.createIsolatedChildProcessEnvironment({
 			PATH: "",
+			CODEX_HOME: join(fixture.fixtureRootDirectoryPath, "empty-codex-home"),
 			KANBAN_RVF_REVIEWER_PREFERENCES_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-preferences.json"),
 			KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-cache.json"),
+			KANBAN_RVF_MODEL_DISCOVERY_CACHE_PATH: join(fixture.fixtureRootDirectoryPath, "unused-model-cache.json"),
 		});
 		const missingCliSeats = spawnSync(process.execPath, [launcherScriptPath, "seats", "--json"], {
 			env: emptyPathEnv,
@@ -692,10 +768,992 @@ describe("简化 RVF 审核席位启动器", () => {
 		});
 		expect(missingCliSeats.status).toBe(0);
 		const parsedMissingCli = JSON.parse(missingCliSeats.stdout) as {
-			seats: { seat: string; availability: string; backupAvailability: string | null; reason: string | null }[];
+			seats: {
+				seat: string;
+				availability: string;
+				backupAvailability: string | null;
+				inferredDefaultModel: string | null;
+				modelSource: string;
+				reason: string | null;
+			}[];
 		};
 		expect(parsedMissingCli.seats.every((entry) => entry.availability === "missing_cli")).toBe(true);
-		expect(parsedMissingCli.seats.find((entry) => entry.seat === "codex")?.backupAvailability).toBe("missing_cli");
+		expect(parsedMissingCli.seats.find((entry) => entry.seat === "agy")).toMatchObject({
+			backupAvailability: "missing_cli",
+			modelSource: "fallback",
+		});
+		expect(parsedMissingCli.seats.find((entry) => entry.seat === "codex")).toMatchObject({
+			inferredDefaultModel: null,
+			modelSource: "fallback",
+		});
+	}, 60_000);
+
+	it("动态解析 agy models（Neon↔Carbon 互为对照、最高 effort 择优、短 TTL 缓存）与换代自动升级", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(() => fixture.cleanup());
+		const harness = createLauncherHarness(fixture);
+		const readAgyModelsCallCount = (): number => {
+			const callsPath = join(harness.controlDirectoryPath, "agy.models.calls.jsonl");
+			if (!existsSync(callsPath)) return 0;
+			return readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).length;
+		};
+
+		// 1. 首次 seats 探测 agy models 写入短 TTL 缓存，第二次命中缓存不再重复调用 agy models
+		const firstSeats = harness.runLauncher(["seats", "--json"]);
+		expect(firstSeats.status).toBe(0);
+		expect(readAgyModelsCallCount()).toBe(1);
+		const secondSeats = harness.runLauncher(["seats", "--json"]);
+		expect(secondSeats.status).toBe(0);
+		expect(readAgyModelsCallCount()).toBe(1);
+
+		// 2. --profile backup 支持 --exclude-model 实现 Neon ↔ Carbon 互为对照
+		const backupWhenMainCarbon = launchSeat(harness, "agy", [
+			"--profile",
+			"backup",
+			"--exclude-model",
+			"gemini-4-carbon-high",
+			"--dry-run",
+		]);
+		expect(backupWhenMainCarbon.status).toBe(0);
+		expect(JSON.parse(backupWhenMainCarbon.stdout) as { args: string[]; modelSource: string }).toMatchObject({
+			modelSource: "dynamic",
+			args: expect.arrayContaining(["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]),
+		});
+
+		const backupWhenMainNeon = launchSeat(harness, "agy", [
+			"--profile",
+			"backup",
+			"--exclude-model",
+			"gemini-4-neon-medium",
+			"--dry-run",
+		]);
+		expect(backupWhenMainNeon.status).toBe(0);
+		expect((JSON.parse(backupWhenMainNeon.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["--model", "gemini-4-carbon-high", "--effort", "high"]),
+		);
+
+		// 3. 模拟模型换代到 Gemini 5（含旧代 Gemini 4 共存）：自动升级到 5 代最高 effort 并过滤旧代
+		writeFileSync(join(harness.controlDirectoryPath, "agy.models.scenario"), "custom");
+		writeFileSync(
+			join(harness.controlDirectoryPath, "agy.models.stdout"),
+			[
+				"Fetching available models...",
+				"gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+				"gemini-4-carbon-high\tGemini 4 Carbon (High)",
+				"gemini-5-neon-high\tGemini 5 Neon (High)",
+				"gemini-5-neon-xhigh\tGemini 5 Neon (XHigh)",
+				"gemini-5-carbon-medium\tGemini 5 Carbon (Medium)",
+				"gemini-5-carbon-high\tGemini 5 Carbon (High)",
+				"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+				"claude-opus-6-0-high\tClaude Opus 6.0 (High)",
+			].join("\n") + "\n",
+		);
+		const gen5SeatsRun = harness.runLauncher(["seats", "--json"], { KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0" });
+		expect(gen5SeatsRun.status).toBe(0);
+		const gen5Seats = JSON.parse(gen5SeatsRun.stdout) as {
+			seats: {
+				seat: string;
+				defaultModel: string;
+				backupModel: string;
+				latestGeneration: string;
+				modelSource: string;
+			}[];
+		};
+		expect(gen5Seats.seats.find((entry) => entry.seat === "agy")).toMatchObject({
+			defaultModel: "gemini-5-neon-xhigh",
+			backupModel: "gemini-5-carbon-high",
+			latestGeneration: "5",
+			modelSource: "dynamic",
+		});
+
+		const gen5BackupDryRun = harness.runLauncher(
+			[
+				"launch",
+				"--seat",
+				"agy",
+				"--profile",
+				"backup",
+				"--worktree",
+				harness.worktreePath,
+				"--round-dir",
+				harness.roundDirectoryPath,
+				"--prompt-file",
+				harness.promptFilePath,
+				"--dry-run",
+			],
+			{ KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0" },
+		);
+		expect(gen5BackupDryRun.status).toBe(0);
+		expect((JSON.parse(gen5BackupDryRun.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["--model", "gemini-5-carbon-high", "--effort", "high"]),
+		);
+
+		// 4. 若最新 5 代仅有单家族，绝不回退 4 代作为补位
+		writeFileSync(
+			join(harness.controlDirectoryPath, "agy.models.stdout"),
+			["gemini-4-carbon-high\tGemini 4 Carbon (High)", "gemini-5-neon-xhigh\tGemini 5 Neon (XHigh)"].join("\n") +
+				"\n",
+		);
+		const singleFamilyGen5 = JSON.parse(
+			harness.runLauncher(["seats", "--json"], { KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0" }).stdout,
+		) as { seats: { seat: string; defaultModel: string; backupModel: string | null }[] };
+		expect(singleFamilyGen5.seats.find((entry) => entry.seat === "agy")).toMatchObject({
+			defaultModel: "gemini-5-neon-xhigh",
+			backupModel: null,
+		});
+	}, 60_000);
+
+	it("Codex models_cache.json 按版本严格拒绝上一代 gpt-6.2-*，支持同代异家族与配置滞后提示", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(() => fixture.cleanup());
+		const harness = createLauncherHarness(fixture);
+
+		// 1. 仅存在 6.3 单家族 + 多个 6.2/6.1 旧代与隐藏模型 -> 严格拒绝 6.2，backupModel 为 null
+		writeFileSync(
+			join(harness.codexHomePath, "config.toml"),
+			'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "xhigh"\n',
+		);
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+					{
+						slug: "gpt-6.2-sol",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{
+						slug: "gpt-6.2-astra",
+						visibility: "list",
+						priority: 3,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{
+						slug: "gpt-reserve",
+						visibility: "hide",
+						priority: 4,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{ slug: "codex-auto-review", visibility: "hide", priority: 5 },
+				],
+			}),
+		);
+		const seats63Single = harness.runLauncher(["seats", "--json"]);
+		expect(seats63Single.status).toBe(0);
+		const parsed63Single = JSON.parse(seats63Single.stdout) as {
+			seats: {
+				seat: string;
+				defaultModel: string | null;
+				inferredDefaultModel: string | null;
+				backupModel: string | null;
+				latestGeneration: string | null;
+				modelSource: string;
+				staleConfigWarning: string | null;
+			}[];
+		};
+		expect(parsed63Single.seats.find((entry) => entry.seat === "codex")).toMatchObject({
+			defaultModel: null,
+			inferredDefaultModel: "gpt-6.3-astra",
+			backupModel: null,
+			latestGeneration: "6.3",
+			modelSource: "dynamic",
+			staleConfigWarning: null,
+		});
+		expect(seats63Single.stdout).not.toContain("gpt-6.2-astra");
+		expect(seats63Single.stdout).not.toContain("gpt-6.2-sol");
+
+		const rejectedCodexBackup = launchSeat(harness, "codex", ["--profile", "backup", "--dry-run"]);
+		expect(rejectedCodexBackup.status).toBe(2);
+		expect(rejectedCodexBackup.stderr).toContain("已禁止回退上一代模型");
+
+		// 2. config.toml 固定旧代模型时输出滞后告警
+		writeFileSync(join(harness.codexHomePath, "config.toml"), 'model = "gpt-6.2-sol"\n');
+		const staleSeatsMd = harness.runLauncher(["seats"]);
+		expect(staleSeatsMd.status).toBe(0);
+		expect(staleSeatsMd.stdout).toContain("低于缓存最高当代 6.3");
+
+		// 3. 未来同代出现第二家族（gpt-6.3-sol）时自动识别为当代异家族补位
+		writeFileSync(join(harness.codexHomePath, "config.toml"), 'model = "gpt-6.3-astra"\n');
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+					{
+						slug: "gpt-6.3-sol",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "xhigh" }],
+					},
+					{
+						slug: "gpt-6.2-sol",
+						visibility: "list",
+						priority: 3,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+				],
+			}),
+		);
+		const seats63Dual = JSON.parse(harness.runLauncher(["seats", "--json"]).stdout) as {
+			seats: { seat: string; backupModel: string | null; backupEffort: string | null; modelSource: string }[];
+		};
+		expect(seats63Dual.seats.find((entry) => entry.seat === "codex")).toMatchObject({
+			backupModel: "gpt-6.3-sol",
+			backupEffort: "xhigh",
+			modelSource: "dynamic",
+		});
+		const codexDualBackupDryRun = launchSeat(harness, "codex", ["--profile", "backup", "--dry-run"]);
+		expect(codexDualBackupDryRun.status).toBe(0);
+		expect((JSON.parse(codexDualBackupDryRun.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["-m", "gpt-6.3-sol", 'model_reasoning_effort="xhigh"']),
+		);
+	}, 60_000);
+
+	it("离线/探测失败安全回退到当代基线，且 seats --exclude-model 按可用方自动推荐 ≥2 异模型组合", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(() => fixture.cleanup());
+		const harness = createLauncherHarness(fixture);
+
+		writeFileSync(join(harness.codexHomePath, "config.toml"), 'model = "gpt-6.3-astra"\n');
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{ slug: "gpt-6.3-astra", visibility: "list", priority: 1 },
+					{ slug: "gpt-6.2-astra", visibility: "list", priority: 2 },
+				],
+			}),
+		);
+
+		// 1. agy models 离线失败 -> 自动安全回退到 gemini-4-neon-xhigh / gemini-4-carbon-high（source=fallback）
+		writeFileSync(join(harness.controlDirectoryPath, "agy.models.scenario"), "fail");
+		const offlineSeats = JSON.parse(
+			harness.runLauncher(["seats", "--json"], { KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0" }).stdout,
+		) as {
+			seats: { seat: string; defaultModel: string | null; backupModel: string | null; modelSource: string }[];
+		};
+		expect(offlineSeats.seats.find((entry) => entry.seat === "agy")).toMatchObject({
+			defaultModel: "gemini-4-neon-xhigh",
+			backupModel: "gemini-4-carbon-high",
+			modelSource: "fallback",
+		});
+
+		// 恢复 agy models 正常返回，并禁用 claude 模拟仅 codex + agy 可用场景
+		writeFileSync(join(harness.controlDirectoryPath, "agy.models.scenario"), "default");
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "本机不登录" } }));
+
+		// 2. 主 Agent 为 agy Neon（即使 effort 不同为 high）-> 推荐 codex 默认 + agy Carbon 补位
+		const excludeNeon = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gemini-4-neon-high", "--json"]).stdout,
+		) as {
+			excludedModel: string;
+			recommendedDegraded: boolean;
+			recommendedSeats: { seat: string; profile: string; seatName: string; model: string | null }[];
+		};
+		expect(excludeNeon.excludedModel).toBe("gemini-4-neon-high");
+		expect(excludeNeon.recommendedDegraded).toBe(false);
+		expect(excludeNeon.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "codex", profile: "default", seatName: "codex" }),
+			expect.objectContaining({
+				seat: "agy",
+				profile: "backup",
+				seatName: "agy-carbon",
+				model: "gemini-4-carbon-high",
+			}),
+		]);
+
+		// 3. 主 Agent 为 agy Carbon -> 推荐 codex 默认 + agy Neon 默认
+		const excludeCarbon = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gemini-4-carbon-high", "--json"]).stdout,
+		) as {
+			recommendedDegraded: boolean;
+			recommendedSeats: { seat: string; profile: string; model: string | null }[];
+		};
+		expect(excludeCarbon.recommendedDegraded).toBe(false);
+		expect(excludeCarbon.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "codex", profile: "default" }),
+			expect.objectContaining({ seat: "agy", profile: "default", model: "gemini-4-neon-xhigh" }),
+		]);
+
+		// 4. 主 Agent 为 codex gpt-6.3-astra 且 claude 禁用 -> 从 agy 选 Neon + Carbon 两席当代异模型
+		const excludeCodex = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gpt-6.3-astra", "--json"]).stdout,
+		) as {
+			recommendedDegraded: boolean;
+			recommendedSeats: { seat: string; profile: string; model: string | null }[];
+		};
+		expect(excludeCodex.recommendedDegraded).toBe(false);
+		expect(excludeCodex.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "agy", profile: "default", model: "gemini-4-neon-xhigh" }),
+			expect.objectContaining({ seat: "agy", profile: "backup", model: "gemini-4-carbon-high" }),
+		]);
+
+		// 5. 三家均可用且主 Agent 为 codex -> 仅选跨 provider 默认席（agy + claude），不再同源补位
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: {} }));
+		const excludeCodexThreeProviders = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gpt-6.3-astra", "--json"]).stdout,
+		) as {
+			recommendedDegraded: boolean;
+			recommendedSeats: { seat: string; profile: string }[];
+		};
+		expect(excludeCodexThreeProviders.recommendedDegraded).toBe(false);
+		expect(excludeCodexThreeProviders.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "agy", profile: "default" }),
+			expect.objectContaining({ seat: "claude", profile: "default" }),
+		]);
+
+		// 6. 空白 --exclude-model 以退出码 2 拒绝
+		const emptyExclude = harness.runLauncher(["seats", "--exclude-model", "   "]);
+		expect(emptyExclude.status).toBe(2);
+		expect(emptyExclude.stderr).toContain("--exclude-model 不能为空");
+	}, 60_000);
+
+	it("RVF 边界回归：缓存滞后拒旧代、自审严防、跨 provider 优先补位、effort 降档、坏缓存自愈与禁用/缺 CLI 落盘", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(() => fixture.cleanup());
+		const harness = createLauncherHarness(fixture);
+
+		// F1: config.toml 为 6.3，但 models_cache.json 滞后仅含 6.2 -> 绝不选 gpt-6.2-sol
+		writeFileSync(join(harness.codexHomePath, "config.toml"), 'model = "gpt-6.3-astra"\n');
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.2-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{
+						slug: "gpt-6.2-sol",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+				],
+			}),
+		);
+		const staleCacheSeats = JSON.parse(harness.runLauncher(["seats", "--json"]).stdout) as {
+			seats: {
+				seat: string;
+				backupModel: string | null;
+				latestGeneration: string | null;
+				staleConfigWarning: string | null;
+			}[];
+		};
+		expect(staleCacheSeats.seats.find((entry) => entry.seat === "codex")).toMatchObject({
+			backupModel: null,
+			latestGeneration: "6.3",
+		});
+		expect(staleCacheSeats.seats.find((entry) => entry.seat === "codex")?.staleConfigWarning).toContain(
+			"已跳过旧代缓存补位",
+		);
+		expect(launchSeat(harness, "codex", ["--profile", "backup", "--dry-run"]).status).toBe(2);
+
+		// F3: 无 config.toml 且目录默认 priority=1 是旧代 gpt-6.2-sol、6.3 仅单家族 gpt-6.3-astra
+		// -> inferredDefaultModel 如实标 gpt-6.2-sol + 滞后告警，不开放 backup，推荐显式升代到 gpt-6.3-astra
+		writeFileSync(join(harness.codexHomePath, "config.toml"), "");
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.2-sol",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+				],
+			}),
+		);
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "禁用" } }));
+		const staleNativeDefault = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gemini-4-neon-high", "--json"]).stdout,
+		) as {
+			seats: {
+				seat: string;
+				inferredDefaultModel: string | null;
+				defaultIsStaleGeneration: boolean;
+				backupModel: string | null;
+				staleConfigWarning: string | null;
+			}[];
+			recommendedSeats: { seat: string; profile: string; model: string | null; effort: string | null }[];
+		};
+		expect(staleNativeDefault.seats.find((entry) => entry.seat === "codex")).toMatchObject({
+			inferredDefaultModel: "gpt-6.2-sol",
+			defaultIsStaleGeneration: true,
+			backupModel: null,
+		});
+		expect(staleNativeDefault.seats.find((entry) => entry.seat === "codex")?.staleConfigWarning).toContain(
+			"gpt-6.2-sol",
+		);
+		expect(staleNativeDefault.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "codex", profile: "explicit_model", model: "gpt-6.3-astra", effort: "xhigh" }),
+			expect.objectContaining({ seat: "agy", profile: "backup", model: "gemini-4-carbon-high" }),
+		]);
+
+		// F2: Codex 未知默认模型（缺缓存与 config）时保守排除自审；Claude 短别名/[1m]/日期后缀均可识别排除；
+		// launch 默认席带 --exclude-model 时拒绝同家族自审
+		writeFileSync(join(harness.codexHomePath, "models_cache.json"), "{invalid json");
+		const unknownCodexExcluded = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gpt-6.3-astra", "--json"]).stdout,
+		) as {
+			recommendedDegraded: boolean;
+			recommendedSeats: { seat: string; profile: string; model: string | null }[];
+		};
+		expect(unknownCodexExcluded.recommendedDegraded).toBe(false);
+		expect(unknownCodexExcluded.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "agy", profile: "default", model: "gemini-4-neon-xhigh" }),
+			expect.objectContaining({ seat: "agy", profile: "backup", model: "gemini-4-carbon-high" }),
+		]);
+		expect(launchSeat(harness, "codex", ["--exclude-model", "gpt-6.3-astra", "--dry-run"]).status).toBe(2);
+		expect(launchSeat(harness, "agy", ["--exclude-model", "gemini-4-neon-medium", "--dry-run"]).status).toBe(2);
+
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { codex: "禁用" } }));
+		for (const claudeAlias of ["opus", "opus[1m]", "opusplan", "claude-opus-5[1m]", "claude-opus-5-5-20261101"]) {
+			const excludedClaude = JSON.parse(
+				harness.runLauncher(["seats", "--exclude-model", claudeAlias, "--json"]).stdout,
+			) as { recommendedSeats: { seat: string }[] };
+			expect(excludedClaude.recommendedSeats.some((item) => item.seat === "claude")).toBe(false);
+			expect(launchSeat(harness, "claude", ["--exclude-model", claudeAlias, "--dry-run"]).status).toBe(2);
+		}
+
+		// F4: Codex 有同代双家族且 agy Carbon 也可用、主 Agent 为 Neon 时，第二阶段优先跨 provider 选 agy-carbon（而非 codex-sol）
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "禁用" } }));
+		writeFileSync(join(harness.codexHomePath, "config.toml"), 'model = "gpt-6.3-astra"\n');
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+					{
+						slug: "gpt-6.3-sol",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+					{
+						slug: "gpt-6.3-terra",
+						visibility: "list",
+						priority: 3,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+				],
+			}),
+		);
+		const crossProviderPriority = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gemini-4-neon-xhigh", "--json"]).stdout,
+		) as { recommendedSeats: { seat: string; profile: string; model: string | null }[] };
+		expect(crossProviderPriority.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "codex", profile: "default" }),
+			expect.objectContaining({ seat: "agy", profile: "backup", model: "gemini-4-carbon-high" }),
+		]);
+
+		// F7: --profile backup 与显式 --model 组合可正常工作
+		const codexBackupExplicit = launchSeat(harness, "codex", [
+			"--profile",
+			"backup",
+			"--model",
+			"gpt-6.3-sol",
+			"--dry-run",
+		]);
+		expect(codexBackupExplicit.status).toBe(0);
+		expect((JSON.parse(codexBackupExplicit.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["-m", "gpt-6.3-sol"]),
+		);
+
+		// F11: 第三阶段 Codex 显式模型推荐命令包含 --effort
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "禁用", agy: "禁用" } }));
+		const codexThirdFamilyMd = harness.runLauncher(["seats", "--exclude-model", "gpt-6.3-sol"]);
+		expect(codexThirdFamilyMd.status).toBe(0);
+		expect(codexThirdFamilyMd.stdout).toContain(
+			"--seat codex --model gpt-6.3-terra --effort xhigh --seat-name codex-terra",
+		);
+
+		// F5: Codex 默认席（null 键）命中不可用缓存后，第三阶段绝不以显式模型名绕过缓存再次推荐 gpt-6.3-astra
+		const availabilityCachePath = join(fixture.fixtureRootDirectoryPath, "isolated-f5-f6-cache.json");
+		harness.setScenario("codex", "auth-failed");
+		const codexFail = harness.runLauncher(
+			[
+				"launch",
+				"--seat",
+				"codex",
+				"--seat-name",
+				"codex-f5",
+				"--worktree",
+				harness.worktreePath,
+				"--round-dir",
+				harness.roundDirectoryPath,
+				"--prompt-file",
+				harness.promptFilePath,
+			],
+			{ KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: availabilityCachePath },
+		);
+		expect(codexFail.status).toBe(1);
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+					{
+						slug: "gpt-6.3-sol",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+				],
+			}),
+		);
+		const codexCachedNoBypass = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "claude-opus-5-5", "--json"], {
+				KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: availabilityCachePath,
+			}).stdout,
+		) as { recommendedDegraded: boolean; recommendedSeats: { seat: string; model: string | null }[] };
+		expect(codexCachedNoBypass.recommendedDegraded).toBe(true);
+		expect(codexCachedNoBypass.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "codex", model: "gpt-6.3-sol" }),
+		]);
+
+		// F6: agy Neon xhigh 命中不可用缓存时，推荐自动降档至同家族仍可用的 gemini-4-neon-high
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "禁用", codex: "禁用" } }));
+		const agyXhighCachePath = join(fixture.fixtureRootDirectoryPath, "isolated-agy-xhigh-cache.json");
+		const launcherModuleTestEnv = fixture.createIsolatedChildProcessEnvironment({
+			KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: agyXhighCachePath,
+		});
+		const seedAgyCache = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`const m = await import(${JSON.stringify(launcherScriptPath)}); m.recordSeatUnavailableCacheEntry("agy", "quota", process.env, Date.now(), "gemini-4-neon-xhigh");`,
+			],
+			{ env: launcherModuleTestEnv, encoding: "utf8" },
+		);
+		expect(seedAgyCache.status).toBe(0);
+		const agyLowerEffortFallback = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gpt-6.3-astra", "--json"], {
+				KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: agyXhighCachePath,
+			}).stdout,
+		) as {
+			recommendedDegraded: boolean;
+			recommendedSeats: { seat: string; profile: string; model: string | null; effort: string | null }[];
+		};
+		expect(agyLowerEffortFallback.recommendedDegraded).toBe(false);
+		expect(agyLowerEffortFallback.recommendedSeats).toEqual([
+			expect.objectContaining({
+				seat: "agy",
+				profile: "explicit_model",
+				model: "gemini-4-neon-high",
+				effort: "high",
+			}),
+			expect.objectContaining({ seat: "agy", profile: "backup", model: "gemini-4-carbon-high", effort: "high" }),
+		]);
+
+		// F8: codex 本机禁用或 PATH 缺 CLI 时，launch --profile backup 正常落盘 unavailable（退出码 1）而非崩溃退出码 2
+		const disabledBackupLaunch = launchSeat(harness, "codex", [
+			"--profile",
+			"backup",
+			"--seat-name",
+			"codex-disabled-bk",
+		]);
+		expect(disabledBackupLaunch.status).toBe(1);
+		expect(harness.readMeta("codex-disabled-bk")).toMatchObject({
+			status: "unavailable",
+			nativeSessionId: null,
+			requestedProfile: "backup",
+		});
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: {} }));
+		const missingCliBackupLaunch = harness.runLauncher(
+			[
+				"launch",
+				"--seat",
+				"codex",
+				"--profile",
+				"backup",
+				"--seat-name",
+				"codex-missing-bk",
+				"--worktree",
+				harness.worktreePath,
+				"--round-dir",
+				harness.roundDirectoryPath,
+				"--prompt-file",
+				harness.promptFilePath,
+			],
+			{ PATH: "" },
+		);
+		expect(missingCliBackupLaunch.status).toBe(1);
+		expect(harness.readMeta("codex-missing-bk")).toMatchObject({
+			status: "unavailable",
+			nativeSessionId: null,
+			statusReason: "PATH 中未找到 codex 命令",
+		});
+
+		// F9: agy 单家族代际即使传 --exclude-model 也不开放 backup；[carbon, hydrogen] 传 --exclude-model neon 时选 hydrogen 不撞默认 carbon
+		writeFileSync(join(harness.controlDirectoryPath, "agy.models.scenario"), "custom");
+		writeFileSync(
+			join(harness.controlDirectoryPath, "agy.models.stdout"),
+			"gemini-5-neon-xhigh\tGemini 5 Neon (XHigh)\n",
+		);
+		const singleFamilyExclude = harness.runLauncher(
+			[
+				"launch",
+				"--seat",
+				"agy",
+				"--profile",
+				"backup",
+				"--exclude-model",
+				"gemini-4-carbon-high",
+				"--worktree",
+				harness.worktreePath,
+				"--round-dir",
+				harness.roundDirectoryPath,
+				"--prompt-file",
+				harness.promptFilePath,
+				"--dry-run",
+			],
+			{ KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0" },
+		);
+		expect(singleFamilyExclude.status).toBe(2);
+
+		writeFileSync(
+			join(harness.controlDirectoryPath, "agy.models.stdout"),
+			`${["gemini-5-carbon-high\tGemini 5 Carbon (High)", "gemini-5-hydrogen-xhigh\tGemini 5 Hydrogen (XHigh)"].join("\n")}\n`,
+		);
+		const twoFamilyNonOverlap = harness.runLauncher(
+			[
+				"launch",
+				"--seat",
+				"agy",
+				"--profile",
+				"backup",
+				"--exclude-model",
+				"gemini-4-neon-high",
+				"--worktree",
+				harness.worktreePath,
+				"--round-dir",
+				harness.roundDirectoryPath,
+				"--prompt-file",
+				harness.promptFilePath,
+				"--dry-run",
+			],
+			{ KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0" },
+		);
+		expect(twoFamilyNonOverlap.status).toBe(0);
+		expect((JSON.parse(twoFamilyNonOverlap.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["--model", "gemini-5-hydrogen-xhigh", "--effort", "xhigh"]),
+		);
+
+		// F10 & F13: 坏结构模型缓存自动忽略重探；ANSI 彩色输出与连字符次版本（gemini-4-5-*）正确解析；seats --force-recheck-seat 绕过 TTL 缓存
+		writeFileSync(
+			join(harness.controlDirectoryPath, "agy.models.stdout"),
+			`${["\u001b[32mgemini-4-5-neon-xhigh\u001b[0m\tGemini 4.5 Neon (XHigh)", "\u001b[36mgemini-4-5-carbon-high\u001b[0m\tGemini 4.5 Carbon (High)"].join("\n")}\n`,
+		);
+		const badCacheDoc = JSON.parse(readFileSync(harness.modelDiscoveryCachePath, "utf8")) as {
+			schemaVersion: number;
+			entries: Record<string, { expiresAtIso: string; parsed: unknown }>;
+		};
+		for (const key of Object.keys(badCacheDoc.entries)) {
+			badCacheDoc.entries[key] = {
+				expiresAtIso: "2099-01-01T00:00:00.000Z",
+				parsed: { families: { broken: true }, defaultProfile: {} },
+			};
+		}
+		writeFileSync(harness.modelDiscoveryCachePath, JSON.stringify(badCacheDoc));
+		const healedSeats = JSON.parse(harness.runLauncher(["seats", "--json"]).stdout) as {
+			seats: {
+				seat: string;
+				defaultModel: string;
+				backupModel: string;
+				latestGeneration: string;
+				modelSource: string;
+			}[];
+		};
+		expect(healedSeats.seats.find((entry) => entry.seat === "agy")).toMatchObject({
+			defaultModel: "gemini-4-5-neon-xhigh",
+			backupModel: "gemini-4-5-carbon-high",
+			latestGeneration: "4.5",
+			modelSource: "dynamic",
+		});
+
+		const callsBeforeForce = readFileSync(join(harness.controlDirectoryPath, "agy.models.calls.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean).length;
+		expect(harness.runLauncher(["seats", "--force-recheck-seat", "--json"]).status).toBe(0);
+		const callsAfterForce = readFileSync(join(harness.controlDirectoryPath, "agy.models.calls.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean).length;
+		expect(callsAfterForce).toBe(callsBeforeForce + 1);
+	}, 60_000);
+
+	it("复审边界回归：第三方高版本号不误杀 Codex、命名空间与 -latest 识别、Codex 缓存双向同步、agy 跨代下限防回退与 v1 缓存自刷", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(() => fixture.cleanup());
+		const harness = createLauncherHarness(fixture);
+
+		// FR1: 第三方模型 glm-7-plus / composer-2.5-fast 不误判为 Codex，不污染 Codex 6.3 当代判定；
+		// 命名空间（anthropic/claude-opus-5-5）与 -latest 后缀正确识别排除 Claude 自审
+		writeFileSync(join(harness.codexHomePath, "config.toml"), 'model = "gpt-6.3-astra"\n');
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+				],
+			}),
+		);
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "禁用" } }));
+		const thirdPartyHighVersion = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "glm-7-plus", "--json"]).stdout,
+		) as {
+			seats: { seat: string; defaultIsStaleGeneration: boolean; staleConfigWarning: string | null }[];
+			recommendedSeats: { seat: string; profile: string }[];
+		};
+		expect(thirdPartyHighVersion.seats.find((entry) => entry.seat === "codex")).toMatchObject({
+			defaultIsStaleGeneration: false,
+			staleConfigWarning: null,
+		});
+		expect(thirdPartyHighVersion.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "codex", profile: "default" }),
+			expect.objectContaining({ seat: "agy", profile: "default" }),
+		]);
+
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { codex: "禁用" } }));
+		for (const namespacedOrLatest of [
+			"anthropic/claude-opus-5-5",
+			"claude-opus-5-5-latest",
+			"claude-opus-5-5@20261101",
+		]) {
+			const res = JSON.parse(
+				harness.runLauncher(["seats", "--exclude-model", namespacedOrLatest, "--json"]).stdout,
+			) as { recommendedSeats: { seat: string }[] };
+			expect(res.recommendedSeats.some((item) => item.seat === "claude")).toBe(false);
+		}
+
+		// FR2: Codex 显式 --model gpt-6.3-astra 失败写入模型键缓存后，默认席（model=null）同步识别为不可用；
+		// 反之默认席（model=null）在旧代 gpt-6.2-astra 失败时，不误封当代 gpt-6.3-astra 升代推荐
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "禁用", agy: "禁用" } }));
+		const fr2CachePath = join(fixture.fixtureRootDirectoryPath, "fr2-cache.json");
+		harness.setScenario("codex", "auth-failed");
+		expect(
+			harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"codex",
+					"--model",
+					"gpt-6.3-astra",
+					"--seat-name",
+					"codex-explicit-fail",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					harness.roundDirectoryPath,
+					"--prompt-file",
+					harness.promptFilePath,
+				],
+				{ KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: fr2CachePath },
+			).status,
+		).toBe(1);
+		const seatsAfterExplicitFail = JSON.parse(
+			harness.runLauncher(["seats", "--json"], { KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: fr2CachePath }).stdout,
+		) as { seats: { seat: string; availability: string }[] };
+		expect(seatsAfterExplicitFail.seats.find((entry) => entry.seat === "codex")?.availability).toBe(
+			"cached_unavailable",
+		);
+		const defaultBlockedByExplicit = harness.runLauncher(
+			[
+				"launch",
+				"--seat",
+				"codex",
+				"--seat-name",
+				"codex-default-after-explicit",
+				"--worktree",
+				harness.worktreePath,
+				"--round-dir",
+				harness.roundDirectoryPath,
+				"--prompt-file",
+				harness.promptFilePath,
+			],
+			{ KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: fr2CachePath },
+		);
+		expect(defaultBlockedByExplicit.status).toBe(1);
+		expect(harness.readMeta("codex-default-after-explicit").statusReason).toContain("命中不可用缓存");
+
+		// 旧代 gpt-6.2-astra 默认席命中 null 缓存时，不误封当代 gpt-6.3-astra 显式升代
+		const fr2StaleCachePath = join(fixture.fixtureRootDirectoryPath, "fr2-stale-cache.json");
+		writeFileSync(join(harness.codexHomePath, "config.toml"), 'model = "gpt-6.2-astra"\n');
+		writeFileSync(
+			join(harness.codexHomePath, "models_cache.json"),
+			JSON.stringify({
+				models: [
+					{
+						slug: "gpt-6.2-astra",
+						visibility: "list",
+						priority: 1,
+						supported_reasoning_levels: [{ effort: "high" }],
+					},
+					{
+						slug: "gpt-6.3-astra",
+						visibility: "list",
+						priority: 2,
+						supported_reasoning_levels: [{ effort: "xhigh" }],
+					},
+				],
+			}),
+		);
+		expect(
+			harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"codex",
+					"--seat-name",
+					"codex-stale-default-fail",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					harness.roundDirectoryPath,
+					"--prompt-file",
+					harness.promptFilePath,
+				],
+				{ KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: fr2StaleCachePath },
+			).status,
+		).toBe(1);
+		const staleDefaultStillUpgrades = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gemini-4-neon-high", "--json"], {
+				KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: fr2StaleCachePath,
+			}).stdout,
+		) as { recommendedSeats: { seat: string; model: string | null }[] };
+		expect(staleDefaultStillUpgrades.recommendedSeats).toEqual([
+			expect.objectContaining({ seat: "codex", model: "gpt-6.3-astra" }),
+		]);
+
+		// FR3: 主 Agent 为 gemini-5-neon-xhigh 且 agy 离线回退到 4 代基线时，绝不选出上一代 gemini-4-carbon-high
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { claude: "禁用", codex: "禁用" } }));
+		writeFileSync(join(harness.controlDirectoryPath, "agy.models.scenario"), "fail");
+		const agyOfflineGen5 = JSON.parse(
+			harness.runLauncher(["seats", "--exclude-model", "gemini-5-neon-xhigh", "--json"], {
+				KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0",
+			}).stdout,
+		) as {
+			seats: {
+				seat: string;
+				backupModel: string | null;
+				defaultIsStaleGeneration: boolean;
+				staleConfigWarning: string | null;
+			}[];
+			recommendedSeats: { seat: string }[];
+			recommendedDegraded: boolean;
+		};
+		expect(agyOfflineGen5.seats.find((entry) => entry.seat === "agy")).toMatchObject({
+			backupModel: null,
+			defaultIsStaleGeneration: true,
+		});
+		expect(agyOfflineGen5.seats.find((entry) => entry.seat === "agy")?.staleConfigWarning).toContain(
+			"已拒绝回退上一代",
+		);
+		expect(agyOfflineGen5.recommendedSeats).toEqual([]);
+		expect(agyOfflineGen5.recommendedDegraded).toBe(true);
+		expect(
+			harness.runLauncher(
+				[
+					"launch",
+					"--seat",
+					"agy",
+					"--profile",
+					"backup",
+					"--exclude-model",
+					"gemini-5-neon-xhigh",
+					"--worktree",
+					harness.worktreePath,
+					"--round-dir",
+					harness.roundDirectoryPath,
+					"--prompt-file",
+					harness.promptFilePath,
+					"--dry-run",
+				],
+				{ KANBAN_RVF_MODEL_DISCOVERY_TTL_MS: "0" },
+			).status,
+		).toBe(2);
+
+		// FR4: 禁用/缺 CLI 时仍先校验非法参数与自审，且 agy 显式 --model 准确记录对应 effort
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: { agy: "禁用", claude: "禁用" } }));
+		expect(launchSeat(harness, "claude", ["--profile", "backup", "--seat-name", "claude-bad-bk"]).status).toBe(2);
+		expect(
+			launchSeat(harness, "agy", ["--model", "gemini-4-carbon-high", "--seat-name", "agy-disabled-explicit"]).status,
+		).toBe(1);
+		expect(harness.readMeta("agy-disabled-explicit")).toMatchObject({
+			status: "unavailable",
+			requestedModel: "gemini-4-carbon-high",
+			requestedEffort: "high",
+		});
+
+		// FR5: 旧 schemaVersion=1 且缺 variants 的模型探测缓存自动失效刷新，不阻塞同家族 effort 降档
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: {} }));
+		writeFileSync(join(harness.controlDirectoryPath, "agy.models.scenario"), "default");
+		writeFileSync(
+			harness.modelDiscoveryCachePath,
+			JSON.stringify({
+				schemaVersion: 1,
+				entries: {
+					legacy: {
+						expiresAtIso: "2099-01-01T00:00:00.000Z",
+						parsed: {
+							families: [{ family: "neon", model: "gemini-4-neon-xhigh", effort: "xhigh" }],
+							defaultProfile: { harness: "Antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" },
+							backupProfile: null,
+						},
+					},
+				},
+			}),
+		);
+		const upgradedCacheSeats = JSON.parse(harness.runLauncher(["seats", "--json"]).stdout) as {
+			seats: { seat: string; backupModel: string | null; modelSource: string }[];
+		};
+		expect(upgradedCacheSeats.seats.find((entry) => entry.seat === "agy")).toMatchObject({
+			backupModel: "gemini-4-carbon-high",
+			modelSource: "dynamic",
+		});
+		const refreshedCacheDoc = JSON.parse(readFileSync(harness.modelDiscoveryCachePath, "utf8")) as {
+			schemaVersion: number;
+		};
+		expect(refreshedCacheDoc.schemaVersion).toBe(2);
 	}, 60_000);
 
 	it("快照把未提交与未跟踪改动写成不挂 ref 的提交，不动真实 index；修复快照只含快照之后的改动", () => {
