@@ -25,3 +25,19 @@ export function suggestNormalizedModelProviderId(modelProviderId: string): strin
 		? normalized
 		: null;
 }
+
+/**
+ * 从显示名称就地生成 ID（不做任何翻译）：转小写，空白与下划线换成 `-`，丢弃所有非 ASCII 字母数字字符（含中文），
+ * 合并连字符。结果为空返回 null，由调用方回退为 `provider-N`。
+ */
+export function slugifyDisplayNameToModelProviderId(displayName: string): string | null {
+	const slug = displayName
+		.toLowerCase()
+		.replace(/[\s_]+/gu, "-")
+		.replace(/[^a-z0-9-]/gu, "")
+		.replace(/-{2,}/gu, "-")
+		.replace(/^-+|-+$/gu, "")
+		.slice(0, MODEL_PROVIDER_ID_MAX_LENGTH)
+		.replace(/-+$/u, "");
+	return slug || null;
+}

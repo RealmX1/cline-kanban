@@ -17,7 +17,7 @@ import {
 	notificationIntelligenceClient,
 } from "@/runtime/notification-intelligence-query";
 import { detectApiKeyProviderMismatch, maskApiKeyTail } from "@/utils/api-key-provider-mismatch";
-import { describeModelProviderIdProblem } from "@/utils/model-provider-id";
+import { describeModelProviderIdProblem, slugifyDisplayNameToModelProviderId } from "@/utils/model-provider-id";
 import { describeSaveRequestError } from "@/utils/trpc-input-validation-error-message";
 
 const emptyProvider: NotificationProviderProfile = {
@@ -59,6 +59,8 @@ type ProviderDraft = {
 	requestSeq: number;
 	/** savedProfile 来自哪次请求的回包；较旧的回包不得覆盖较新的已保存状态。 */
 	savedProfileSeq: number;
+	/** 未保存的自定义档案：ID 随显示名称自动生成；用户在高级设置里手动改过 ID 后不再跟随。 */
+	modelProviderIdFollowsDisplayName: boolean;
 };
 /** 覆写已存 key 前给用户核对的信息：只含脱敏尾号，不含明文。 */
 export type ProviderCredentialOverwriteTarget = {
@@ -86,6 +88,7 @@ const providerDraft = (profile: NotificationProviderProfile, saved = true, draft
 	runState: { status: "idle" },
 	requestSeq: 0,
 	savedProfileSeq: saved ? nextProviderRequestSeq() : 0,
+	modelProviderIdFollowsDisplayName: false,
 });
 function invalidatedRunState(runState: ProviderRunState): ProviderRunState {
 	return runState.status === "test_success" ||
@@ -224,6 +227,37 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			cancelled = true;
 		};
 	}, [open]);
+	// 自动 id 要避开其他档案与用途绑定引用的 id：撞上悬空绑定会把历史 not_found 问题变成「新引入」而锁死保存。
+	function listOccupiedProviderIds(excludeDraftKey?: string) {
+		return new Set([
+			...providerDraftsRef.current
+				.filter((draft) => draft.draftKey !== excludeDraftKey)
+				.map((draft) => draft.profile.modelProviderId),
+			...[settings, savedSettings].flatMap((candidate) =>
+				candidate
+					? [
+							candidate.taskNameSuggestionBinding,
+							candidate.independentTaskCreationDraftGenerationBinding,
+							candidate.notificationAssessmentBinding,
+							candidate.notificationSpeechBinding,
+						].flatMap((binding) => (binding ? [binding.modelProviderId] : []))
+					: [],
+			),
+		]);
+	}
+	/** 自定义档案的 ID：显示名称就地转换（不翻译），为空回退 provider-N，冲突加 -2、-3 后缀。 */
+	function generateCustomProviderId(displayName: string, occupied: Set<string>, fallbackSuffixStart: number) {
+		const slug = slugifyDisplayNameToModelProviderId(displayName);
+		if (slug) {
+			if (!occupied.has(slug)) return slug;
+			let suffix = 2;
+			while (occupied.has(`${slug}-${suffix}`)) suffix++;
+			return `${slug}-${suffix}`;
+		}
+		let suffix = fallbackSuffixStart;
+		while (occupied.has(`provider-${suffix}`)) suffix++;
+		return `provider-${suffix}`;
+	}
 	function updateProvider(providerIndex: number, value: Partial<ProviderDraft>) {
 		// 任何编辑都让在途请求的回包作废，并把已有测试结果降为 stale，防止拿旧配置的绿灯误导。
 		commitProviderDrafts((current) =>
@@ -576,7 +610,25 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 					}),
 				saveSingle: () => saveSingleProvider(providerIndex),
 				testSingle: () => testSingleProvider(providerIndex),
-				setProfile: (profile: NotificationProviderProfile) => {
+				setProfile: (requestedProfile: NotificationProviderProfile) => {
+					let profile = requestedProfile;
+					let modelProviderIdFollowsDisplayName = selectedProviderDraft.modelProviderIdFollowsDisplayName;
+					if (!selectedProviderDraft.savedProfile) {
+						if (requestedProfile.modelProviderId !== selectedProviderDraft.profile.modelProviderId)
+							modelProviderIdFollowsDisplayName = false;
+						else if (
+							modelProviderIdFollowsDisplayName &&
+							requestedProfile.displayName !== selectedProviderDraft.profile.displayName
+						)
+							profile = {
+								...requestedProfile,
+								modelProviderId: generateCustomProviderId(
+									requestedProfile.displayName,
+									listOccupiedProviderIds(selectedProviderDraft.draftKey),
+									providerIndex + 1,
+								),
+							};
+					}
 					const previousId = selectedProviderDraft.profile.modelProviderId;
 					if (previousId !== profile.modelProviderId) {
 						setAuxiliaryAi((current) => {
@@ -624,7 +676,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 							return next;
 						});
 					}
-					updateProvider(providerIndex, { profile });
+					updateProvider(providerIndex, { profile, modelProviderIdFollowsDisplayName });
 				},
 				setApiKey: (apiKey: string) => {
 					if (apiKey.trim()) {
@@ -663,24 +715,17 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 					)
 				: -1;
 			if (existing >= 0) return existing;
-			// 自动 id 也要避开用途绑定引用的 id：撞上悬空绑定会把历史 not_found 问题变成「新引入」而锁死保存。
-			const occupiedProviderIds = new Set([
-				...providerDrafts.map((draft) => draft.profile.modelProviderId),
-				...[settings, savedSettings].flatMap((candidate) =>
-					candidate
-						? [
-								candidate.taskNameSuggestionBinding,
-								candidate.independentTaskCreationDraftGenerationBinding,
-								candidate.notificationAssessmentBinding,
-								candidate.notificationSpeechBinding,
-							].flatMap((binding) => (binding ? [binding.modelProviderId] : []))
-						: [],
-				),
-			]);
-			let suffix = preset ? 2 : providerDrafts.length + 1;
-			const idPrefix = preset?.id ?? "provider";
-			while (occupiedProviderIds.has(`${idPrefix}-${suffix}`)) suffix++;
-			const modelProviderId = preset && !occupiedProviderIds.has(preset.id) ? preset.id : `${idPrefix}-${suffix}`;
+			const occupiedProviderIds = listOccupiedProviderIds();
+			const displayName =
+				preset?.name ?? (providerProtocol === "openai_compatible" ? "新语言模型服务" : "新语音服务");
+			let modelProviderId: string;
+			if (preset) {
+				let suffix = 2;
+				while (occupiedProviderIds.has(`${preset.id}-${suffix}`)) suffix++;
+				modelProviderId = occupiedProviderIds.has(preset.id) ? `${preset.id}-${suffix}` : preset.id;
+			} else {
+				modelProviderId = generateCustomProviderId(displayName, occupiedProviderIds, providerDrafts.length + 1);
+			}
 			commitProviderDrafts((current) => [
 				...current,
 				{
@@ -689,14 +734,14 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 							...emptyProvider,
 							providerProtocol,
 							modelProviderId,
-							displayName:
-								preset?.name ?? (providerProtocol === "openai_compatible" ? "新语言模型服务" : "新语音服务"),
+							displayName,
 							adapterId:
 								preset?.id ?? (providerProtocol === "openai_compatible" ? "openai_compatible" : undefined),
 							baseUrl: preset?.baseUrl,
 						},
 						false,
 					),
+					modelProviderIdFollowsDisplayName: !preset,
 				},
 			]);
 			return providerDrafts.length;

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { describeModelProviderIdProblem, suggestNormalizedModelProviderId } from "@/utils/model-provider-id";
+import {
+	describeModelProviderIdProblem,
+	slugifyDisplayNameToModelProviderId,
+	suggestNormalizedModelProviderId,
+} from "@/utils/model-provider-id";
 import { describeSaveRequestError } from "@/utils/trpc-input-validation-error-message";
 
 describe("Provider ID 客户端校验", () => {
@@ -15,6 +19,18 @@ describe("Provider ID 客户端校验", () => {
 		expect(suggestNormalizedModelProviderId("my  provider")).toBe("my-provider");
 		expect(suggestNormalizedModelProviderId("中文")).toBeNull();
 		expect(suggestNormalizedModelProviderId("ok-id")).toBeNull();
+	});
+});
+
+describe("显示名称生成 ID（不翻译）", () => {
+	it.each([
+		["我的 OpenAI", "openai"],
+		["我的接口", null],
+		["My_Gateway  2", "my-gateway-2"],
+		["DeepSeek（备用）", "deepseek"],
+		["--", null],
+	])("「%s」→ %s", (displayName, expected) => {
+		expect(slugifyDisplayNameToModelProviderId(displayName)).toBe(expected);
 	});
 });
 

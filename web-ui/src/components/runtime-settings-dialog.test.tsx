@@ -1112,8 +1112,9 @@ describe("RuntimeSettingsDialog", () => {
 				"1",
 			);
 			expect(languageEditor()?.querySelector("[data-provider-identity]")?.textContent).toBe(
-				"钥匙串文本 · keychain-text · https://api.deepseek.com/v1",
+				"钥匙串文本 · https://api.deepseek.com/v1",
 			);
+			expect(languageEditor()?.querySelector("[data-provider-id-line]")?.textContent).toBe("ID：keychain-text");
 			expect(languageEditor()?.querySelector("[data-provider-saved-credential]")?.textContent).toContain(
 				"已存 …a1b2",
 			);
@@ -1541,6 +1542,24 @@ describe("RuntimeSettingsDialog", () => {
 
 		const providerIdProblem = () =>
 			languageEditor()?.querySelector("[data-provider-id-problem]")?.textContent ?? null;
+		/** Provider ID 只在「高级连接设置」里可编辑：主区不得出现 ID 输入框。 */
+		const advancedProviderIdInput = () => {
+			const inputs = Array.from(languageEditor()?.querySelectorAll("label") ?? [])
+				.filter((label) => label.textContent?.trim().startsWith("Provider ID"))
+				.map((label) => label.querySelector("input"));
+			expect(inputs).toHaveLength(1);
+			const input = inputs[0];
+			expect(input?.closest("details")?.querySelector("summary")?.textContent).toBe("高级连接设置");
+			return input ?? null;
+		};
+		async function typeAdvancedProviderId(value: string) {
+			const input = advancedProviderIdInput();
+			if (!input) throw new Error("缺少高级设置里的 Provider ID 输入框");
+			await act(async () => {
+				Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+				input.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+		}
 		const zodProviderIdIssueMessage = JSON.stringify([
 			{
 				origin: "string",
@@ -1558,7 +1577,7 @@ describe("RuntimeSettingsDialog", () => {
 				const onOpenChange = vi.fn();
 				await renderSettings(true, onOpenChange);
 				await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
-				await changeInput("Provider ID", invalidId, "语言模型");
+				await typeAdvancedProviderId(invalidId);
 				expect(providerIdProblem()).toContain("只能包含小写字母、数字和连字符（-），例如 my-openai");
 				expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
 				await act(async () => findButtonByText(document.body, "Save")?.click());
@@ -1573,15 +1592,44 @@ describe("RuntimeSettingsDialog", () => {
 		it("Provider ID 一键规范化，不静默改写输入", async () => {
 			await renderSettings();
 			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
-			await changeInput("Provider ID", "My_Open AI!", "语言模型");
-			const providerIdInput = Array.from(languageEditor()?.querySelectorAll("label") ?? [])
-				.find((label) => label.textContent?.trim().startsWith("Provider ID"))
-				?.querySelector("input");
+			await typeAdvancedProviderId("My_Open AI!");
+			const providerIdInput = advancedProviderIdInput();
 			expect(providerIdInput?.value).toBe("My_Open AI!");
 			await act(async () => findButtonByText(document.body, "改为 my-open-ai")?.click());
 			expect(providerIdInput?.value).toBe("my-open-ai");
 			expect(providerIdProblem()).toBeNull();
 			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(false);
+		});
+
+		const providerIdLine = () => languageEditor()?.querySelector("[data-provider-id-line]")?.textContent ?? null;
+
+		it("新建自定义档案按显示名称就地生成 ID：丢弃中文，空则回退 provider-N", async () => {
+			mockSingleProvider(keychainTextProvider);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			expect(providerIdLine()).toBe("ID：provider-2");
+			await changeInput("显示名称", "我的 OpenAI", "语言模型");
+			expect(providerIdLine()).toBe("ID：openai");
+			await changeInput("显示名称", "我的接口", "语言模型");
+			expect(providerIdLine()).toBe("ID：provider-2");
+			await changeInput("显示名称", "My_Gateway 2", "语言模型");
+			expect(providerIdLine()).toBe("ID：my-gateway-2");
+		});
+
+		it("与已有 ID 冲突时加后缀；手动改过 ID 后不再跟随显示名称", async () => {
+			mockSingleProvider(keychainTextProvider);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await changeInput("显示名称", "Keychain Text", "语言模型");
+			expect(providerIdLine()).toBe("ID：keychain-text-2");
+			await typeAdvancedProviderId("my-custom-id");
+			await changeInput("显示名称", "Another Name", "语言模型");
+			expect(providerIdLine()).toBe("ID：my-custom-id");
+		});
+
+		it("主编辑区不出现 ID 输入框，已保存档案的 ID 在高级设置里也不可编辑", async () => {
+			await renderSettings();
+			expect(advancedProviderIdInput()?.disabled).toBe(true);
 		});
 
 		it("后端返回 zod 校验错误时，单存与整窗 Save 都显示中文而非 JSON", async () => {

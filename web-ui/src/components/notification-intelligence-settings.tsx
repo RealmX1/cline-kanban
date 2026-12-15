@@ -145,6 +145,36 @@ function NotificationProviderCredentialsEditor({
 			? savedProfile.credentialEnvironmentVariableName
 			: `KANBAN_MODEL_PROVIDER_${(profile?.modelProviderId ?? "").trim().toUpperCase().replaceAll("-", "_")}_API_KEY`;
 	const runStateDescription = editor ? describeProviderRunState(editor.runState) : null;
+	// ID 自动生成；只在高级设置里提供可编辑输入，供对齐环境变量名 KANBAN_MODEL_PROVIDER_<ID>_API_KEY。
+	const providerIdEditor = profile ? (
+		<>
+			<label className="mt-2 block">
+				Provider ID
+				<input
+					className={inputClassName}
+					value={profile.modelProviderId}
+					disabled={Boolean(savedProfile)}
+					aria-invalid={modelProviderIdProblem ? true : undefined}
+					onChange={(event) => setProfile({ ...profile, modelProviderId: event.target.value })}
+				/>
+			</label>
+			{modelProviderIdProblem && (
+				<div className="flex flex-wrap items-center gap-2" data-provider-id-problem="">
+					<p role="alert" className="text-status-red">
+						{modelProviderIdProblem}
+					</p>
+					{normalizedModelProviderIdSuggestion && (
+						<Button
+							size="sm"
+							onClick={() => setProfile({ ...profile, modelProviderId: normalizedModelProviderIdSuggestion })}
+						>
+							改为 {normalizedModelProviderIdSuggestion}
+						</Button>
+					)}
+				</div>
+			)}
+		</>
+	) : null;
 	// 保存进行中或等待覆写确认时锁定整个档案编辑区，避免迟到回包与新编辑交错。
 	const editorLocked = editor?.runState.status === "saving" || editor?.runState.status === "confirming_overwrite";
 	const runBusy = editorLocked || editor?.runState.status === "testing";
@@ -211,38 +241,14 @@ function NotificationProviderCredentialsEditor({
 						{savedProfile?.credentialStatusMessage ? ` · ${savedProfile.credentialStatusMessage}` : ""}
 					</p>
 					<p className="break-all text-text-secondary" data-provider-identity="">
-						{profile.displayName} · {profile.modelProviderId}
+						{profile.displayName}
 						{profile.providerProtocol === "openai_compatible" ? ` · ${profile.baseUrl || "未设置 Base URL"}` : ""}
+					</p>
+					<p className="break-all text-xs text-text-secondary" data-provider-id-line="">
+						ID：{profile.modelProviderId}
 					</p>
 					{trimmedApiKey && <p className="text-text-secondary">新密钥待保存</p>}
 					{editor.deleteSavedCredential && <p className="text-text-secondary">密钥将在保存后删除</p>}
-					<label className="block">
-						Provider ID
-						<input
-							className={inputClassName}
-							value={profile.modelProviderId}
-							disabled={Boolean(savedProfile)}
-							aria-invalid={modelProviderIdProblem ? true : undefined}
-							onChange={(event) => setProfile({ ...profile, modelProviderId: event.target.value })}
-						/>
-					</label>
-					{modelProviderIdProblem && (
-						<div className="flex flex-wrap items-center gap-2" data-provider-id-problem="">
-							<p role="alert" className="text-status-red">
-								{modelProviderIdProblem}
-							</p>
-							{normalizedModelProviderIdSuggestion && (
-								<Button
-									size="sm"
-									onClick={() =>
-										setProfile({ ...profile, modelProviderId: normalizedModelProviderIdSuggestion })
-									}
-								>
-									改为 {normalizedModelProviderIdSuggestion}
-								</Button>
-							)}
-						</div>
-					)}
 					<label className="block">
 						显示名称
 						<input
@@ -269,6 +275,12 @@ function NotificationProviderCredentialsEditor({
 							</NativeSelect>
 						</label>
 					) : null}
+					{category === "speech" && (
+						<details>
+							<summary className="cursor-pointer text-text-secondary">高级连接设置</summary>
+							{providerIdEditor}
+						</details>
+					)}
 					<PurposeBindingProblemAlerts
 						problems={draft.purposeBindingProblems.filter(
 							(problem) => problem.modelProviderId === profile.modelProviderId,
@@ -370,6 +382,7 @@ function NotificationProviderCredentialsEditor({
 							)}
 							<details open={!preset}>
 								<summary className="cursor-pointer text-text-secondary">高级连接设置</summary>
+								{providerIdEditor}
 								<label className="mt-2 block">
 									Base URL
 									<input
