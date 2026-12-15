@@ -26,6 +26,7 @@ import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-vis
 import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
 import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { FocusViewCrossProjectTaskOpenInTransitShell } from "@/components/detail-panels/focus-view-cross-project-task-open-in-transit-shell";
+import { TaskEstimatedCostWindowSelectorPopover } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import { FindingsView } from "@/components/findings/findings-view";
 import { GitHistoryView } from "@/components/git-history-view";
 import {
@@ -120,6 +121,7 @@ import { useStartupOnboarding } from "@/hooks/use-startup-onboarding";
 import { useTaskBranchOptions } from "@/hooks/use-task-branch-options";
 import { useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher } from "@/hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher";
 import { useTaskEditor } from "@/hooks/use-task-editor";
+import { useTaskEstimatedCostSync } from "@/hooks/use-task-estimated-cost-sync";
 import { useTaskLookupWorkbench } from "@/hooks/use-task-lookup-workbench";
 import { useTaskSessions } from "@/hooks/use-task-sessions";
 import { useTaskSpotlightSearchController } from "@/hooks/use-task-spotlight-search-controller";
@@ -918,6 +920,14 @@ export default function App(): ReactElement {
 		openTaskInProjectInPlace: handleOpenTaskInProject,
 	});
 	const dailyWorkProgressStatistics = useDailyWorkProgressStatistics();
+	const estimatedCostVisibleWorkspaceIds = useMemo(
+		() =>
+			!isBoardScopeAllProjectsSelected && projectRuntimeWorkspaceId && !currentProjectBelongsToAnotherKanbanInstance
+				? [projectRuntimeWorkspaceId]
+				: undefined,
+		[isBoardScopeAllProjectsSelected, projectRuntimeWorkspaceId, currentProjectBelongsToAnotherKanbanInstance],
+	);
+	useTaskEstimatedCostSync(estimatedCostVisibleWorkspaceIds);
 	const peerKanbanInstanceManagement = usePeerKanbanInstanceManagementPanel(projects);
 	useNotificationTaskFocus({ openTaskInProjectInPlace: handleOpenTaskInProject });
 
@@ -2274,7 +2284,10 @@ export default function App(): ReactElement {
 						<TopBar
 							workspaceId={projectRuntimeWorkspaceId}
 							dailyWorkProgressSummaryControl={
-								<DailyWorkProgressSummaryButton progress={dailyWorkProgressStatistics} />
+								<div className="inline-flex items-center gap-0.5">
+									<DailyWorkProgressSummaryButton progress={dailyWorkProgressStatistics} />
+									<TaskEstimatedCostWindowSelectorPopover />
+								</div>
 							}
 							onOpenPermanentlyDeletedTaskHistory={
 								!isFocusViewChromeShown || mobileFocusViewControls.isEnabled

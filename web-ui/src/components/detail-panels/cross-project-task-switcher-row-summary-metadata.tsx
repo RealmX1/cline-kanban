@@ -8,6 +8,7 @@ import { Pin } from "lucide-react";
 import { BacklogTaskDescriptionLastUpdatedPill } from "@/components/backlog-task-description-last-updated-pill";
 import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
 import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed-time-pills";
+import { TaskCardEstimatedCostPill } from "@/components/task-card-estimated-cost-pill";
 import { TaskCardSummaryMetadata } from "@/components/task-card-summary-metadata";
 import { ColumnIndicator } from "@/components/ui/column-indicator";
 import { resolveBoardColumnTitle } from "@/data/board-data";
@@ -59,6 +60,13 @@ export function CrossProjectTaskSwitcherRowSummaryMetadata({
 						/>
 					) : null}
 					<TaskActivityElapsedTimePills task={entry} nowMs={nowMs} />
+					<TaskCardEstimatedCostPill
+						workspaceId={workspaceId}
+						taskCardId={entry.taskId}
+						taskCreatedAtEpochMs={entry.createdAt}
+						isTrashCard={entry.columnId === "trash"}
+						revealHoverActionTooltip={(label) => label ?? undefined}
+					/>
 					{entry.columnId === "backlog" ? (
 						<BacklogTaskDescriptionLastUpdatedPill
 							card={{

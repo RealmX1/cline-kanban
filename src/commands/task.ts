@@ -134,6 +134,12 @@ import {
 	resolveTaskCreateEffectiveSettings,
 	type TaskCreateRequestedSettings,
 } from "./task-create-effective-settings-resolution";
+import {
+	addTaskEstimatedCostCliOptions,
+	type ResolvedTaskEstimatedCostCliRequest,
+	resolveTaskEstimatedCostCliRequest,
+	type TaskEstimatedCostCliFlagOptions,
+} from "./task-estimated-cost-cli-options";
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
 import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
 import { registerTaskMainSessionHandoverCommands } from "./task-main-session-handover";
@@ -647,6 +653,8 @@ async function listTasks(input: {
 	includeMovedOut?: boolean;
 	summary?: boolean;
 	verbose?: boolean;
+	includeEstimatedCost?: boolean;
+	estimatedCostWindowMinutes?: number;
 }): Promise<JsonRecord> {
 	const workspace = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
@@ -696,15 +704,55 @@ async function listTasks(input: {
 			if (hasOwnedWaiting) ownedBackgroundWorkWaitingByTaskId.set(task.id, true);
 		}),
 	);
-	const tasks = selectedTasks.map(({ task, columnId }) =>
-		formatTaskRecord(
+	let estimatedCostByTaskId: Map<string, unknown> | null = null;
+	let estimatedCostMetadata: Record<string, unknown> | null = null;
+	if (input.includeEstimatedCost) {
+		estimatedCostByTaskId = new Map();
+		if (lastReadBoardFallback || workspace.peerInstanceTarget) {
+			estimatedCostMetadata = {
+				status: "unavailable",
+				unavailableReason: "跨实例任务暂不支持估算成本查询",
+			};
+		} else {
+			try {
+				const costBatch = await runtimeClient.dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query({
+					workspaceIds: [workspace.workspaceId],
+					...(input.estimatedCostWindowMinutes !== undefined
+						? { recentWindowMinutes: input.estimatedCostWindowMinutes }
+						: {}),
+				});
+				estimatedCostMetadata = {
+					status: costBatch.status,
+					unavailableReason: costBatch.unavailableReason,
+					generatedAtEpochMs: costBatch.generatedAtEpochMs,
+					recentWindowMinutes: costBatch.recentWindowMinutes,
+					pricingSnapshotAsOfDate: costBatch.pricingSnapshotAsOfDate,
+				};
+				for (const item of costBatch.items) {
+					if (item.workspaceId === workspace.workspaceId) {
+						estimatedCostByTaskId.set(`${item.taskId}\0${item.taskIncarnationCreatedAtEpochMs}`, item);
+					}
+				}
+			} catch (error) {
+				estimatedCostMetadata = {
+					status: "unavailable",
+					unavailableReason: toErrorMessage(error),
+				};
+			}
+		}
+	}
+	const tasks = selectedTasks.map(({ task, columnId }) => ({
+		...formatTaskRecord(
 			state,
 			task,
 			columnId,
 			taskWorkspaceGitStatusesResponse.taskWorkspaceGitStatuses[task.id] ?? null,
 			ownedBackgroundWorkWaitingByTaskId.get(task.id) ?? false,
 		),
-	);
+		...(estimatedCostByTaskId
+			? { estimatedCost: estimatedCostByTaskId.get(`${task.id}\0${task.createdAt}`) ?? null }
+			: {}),
+	}));
 
 	return projectCompactTaskListOutput(
 		{
@@ -713,6 +761,7 @@ async function listTasks(input: {
 			...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget),
 			...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
 			...(taskWorkspaceGitStatusesUnavailableReason ? { taskWorkspaceGitStatusesUnavailableReason } : {}),
+			...(estimatedCostMetadata ? { estimatedCostMetadata } : {}),
 			column: input.column ?? null,
 			tasks,
 			count: tasks.length,
@@ -729,12 +778,23 @@ async function listTasks(input: {
 // 而任务标题既不唯一也会随 prompt 编辑而变，ID 才是唯一可靠的引用键。
 // dd2db 1b：当前（或推断的）project 里没有这张卡时，经 runtime 的全局 task 身份登记簿跨 project 解析。
 // 显式传了 --project-path 就不替调用方换 project，只在报错里指出它实际在哪。
-async function getTask(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
+async function getTask(input: {
+	cwd: string;
+	taskId: string;
+	projectPath?: string;
+	estimatedCostRequest?: ResolvedTaskEstimatedCostCliRequest;
+}): Promise<JsonRecord> {
 	const explicitProjectPath = input.projectPath?.trim() || undefined;
 	if (getActivePeerInstanceTaskTarget()) {
 		// 另一个实例上的任务：只在指定的实例与项目里找，不做本机的跨项目兜底——同号任务在本机另有其卡。
 		const target = await resolveRuntimeWorkspaceRequestTarget(explicitProjectPath, input.cwd);
-		const taskOnOwningInstance = await getTaskFromRuntimeWorkspace(target, input.taskId);
+		const taskOnOwningInstance = await getTaskFromRuntimeWorkspace(
+			target,
+			input.taskId,
+			undefined,
+			false,
+			input.estimatedCostRequest,
+		);
 		if (!taskOnOwningInstance) throw new Error(`Task "${input.taskId}" was not found in ${target.repoPath}`);
 		return taskOnOwningInstance;
 	}
@@ -749,7 +809,13 @@ async function getTask(input: { cwd: string; taskId: string; projectPath?: strin
 		workspaceResolutionFailureMessage = toErrorMessage(error);
 	}
 	if (workspace) {
-		const taskInWorkspace = await getTaskFromRuntimeWorkspace(workspace, input.taskId);
+		const taskInWorkspace = await getTaskFromRuntimeWorkspace(
+			workspace,
+			input.taskId,
+			undefined,
+			false,
+			input.estimatedCostRequest,
+		);
 		if (taskInWorkspace) {
 			return taskInWorkspace;
 		}
@@ -811,7 +877,13 @@ async function getTask(input: { cwd: string; taskId: string; projectPath?: strin
 		const owningWorkspace = await resolveRuntimeWorkspace(onlyLiveCandidateRepositoryPath, input.cwd, {
 			autoCreateIfMissing: false,
 		});
-		taskInOwningWorkspace = await getTaskFromRuntimeWorkspace(owningWorkspace, input.taskId);
+		taskInOwningWorkspace = await getTaskFromRuntimeWorkspace(
+			owningWorkspace,
+			input.taskId,
+			undefined,
+			false,
+			input.estimatedCostRequest,
+		);
 	} catch (error) {
 		throw new Error(describeCrossProjectReadFailure(toErrorMessage(error)));
 	}
@@ -830,6 +902,7 @@ async function getTaskFromRuntimeWorkspace(
 	taskId: string,
 	currentTaskConversationSessionId?: string,
 	includeSourceRequest = false,
+	estimatedCostRequest?: ResolvedTaskEstimatedCostCliRequest,
 ): Promise<JsonRecord | null> {
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
 	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
@@ -908,7 +981,38 @@ async function getTaskFromRuntimeWorkspace(
 				owningKanbanInstance: null,
 				readerPersistentKanbanInstanceId: null,
 			}));
-	const [workUnitRelationNeighborhood, taskCreationOriginResponse, hasOwnedBackgroundWorkWaiting] = await Promise.all([
+	const estimatedCostRead = estimatedCostRequest?.includeEstimatedCost
+		? lastReadBoardFallback || workspace.peerInstanceTarget
+			? Promise.resolve({
+					estimatedCost: null as unknown,
+					estimatedCostUnavailableReason: "跨实例任务暂不支持估算成本查询",
+				})
+			: runtimeClient.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
+					.query({
+						workspaceId: workspace.workspaceId,
+						taskId: found.task.id,
+						...(typeof found.task.createdAt === "number"
+							? { taskIncarnationCreatedAtEpochMs: found.task.createdAt }
+							: {}),
+						recentWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+					})
+					.then((response) => ({
+						estimatedCost: response.summary as unknown,
+						...(response.status !== "ready" && response.unavailableReason
+							? { estimatedCostUnavailableReason: response.unavailableReason }
+							: {}),
+					}))
+					.catch((error: unknown) => ({
+						estimatedCost: null as unknown,
+						estimatedCostUnavailableReason: toErrorMessage(error),
+					}))
+		: Promise.resolve(null);
+	const [
+		workUnitRelationNeighborhood,
+		taskCreationOriginResponse,
+		hasOwnedBackgroundWorkWaiting,
+		estimatedCostPayload,
+	] = await Promise.all([
 		workUnitRelationNeighborhoodRead,
 		taskCreationOriginRead,
 		resolveTaskHasOwnedBackgroundWorkWaitingForCli({
@@ -918,6 +1022,7 @@ async function getTaskFromRuntimeWorkspace(
 			session: resolveMainTaskConversationSessionSummary(found.task, state.sessions),
 			skipRemoteLookup: Boolean(lastReadBoardFallback || workspace.peerInstanceTarget),
 		}),
+		estimatedCostRead,
 	]);
 
 	return {
@@ -939,6 +1044,7 @@ async function getTaskFromRuntimeWorkspace(
 							: null,
 				}
 			: {}),
+		...(estimatedCostPayload ? estimatedCostPayload : {}),
 		taskCreationOrigin: {
 			...taskCreationOriginResponse.taskCreationOrigin,
 			owningKanbanInstance: taskCreationOriginResponse.owningKanbanInstance,
@@ -3131,6 +3237,10 @@ export function registerTaskCommand(program: Command): void {
 			createRuntimeTrpcClient(null, {
 				retryWhileKanbanRuntimeRestarts: false,
 			}).projects.getAllProjectsTaskGroupQuerySnapshot.query(input, { signal }),
+		queryEstimatedCostBatch: (input, signal) =>
+			createRuntimeTrpcClient(null, {
+				retryWhileKanbanRuntimeRestarts: false,
+			}).dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query(input, { signal }),
 		listSingleProjectTasks: (options) => listTasks({ cwd: process.cwd(), ...options }),
 		runTaskCommand,
 	});
@@ -3169,74 +3279,88 @@ export function registerTaskCommand(program: Command): void {
 			});
 	}
 
-	task
-		.command("get-current-task")
-		.description("按当前会话绑定查询宿主任务；不从 cwd 推测身份，返回结构与 task get 相同。")
-		.option("--include-source-request", "显式读取建卡时记录的来源原文。无可核实记录时返回 null。")
-		.option(
-			"--include-prompt-structure",
-			"包含按 Markdown 二级标题拆分的 initialPromptStructure（默认省略以减少重复）。",
-		)
-		.option("--verbose", "输出完整原始字段（不裁剪 null、基线与冗余扩展结构）。")
-		.action(
-			async (options: { includeSourceRequest?: boolean; includePromptStructure?: boolean; verbose?: boolean }) => {
-				await runTaskCommand(async () => {
-					const taskId = process.env.KANBAN_TASK_ID?.trim();
-					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
-					const conversationSessionId = process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim();
-					if (!taskId || !projectPath || !conversationSessionId) {
-						throw new Error(
-							"当前调用环境缺少 KANBAN_TASK_ID、KANBAN_PROJECT_PATH 或 KANBAN_TASK_CONVERSATION_SESSION_ID；不会从 cwd 推测。请用 task get --task-id <id> --project-path <主仓库路径> 显式查询。",
-						);
-					}
-					const workspace = await resolveRuntimeWorkspace(projectPath, process.cwd(), {
-						autoCreateIfMissing: false,
-					});
-					const result = await getTaskFromRuntimeWorkspace(
-						workspace,
-						taskId,
-						conversationSessionId,
-						options.includeSourceRequest,
+	addTaskEstimatedCostCliOptions(
+		task
+			.command("get-current-task")
+			.description("按当前会话绑定查询宿主任务；不从 cwd 推测身份，返回结构与 task get 相同。")
+			.option("--include-source-request", "显式读取建卡时记录的来源原文。无可核实记录时返回 null。")
+			.option(
+				"--include-prompt-structure",
+				"包含按 Markdown 二级标题拆分的 initialPromptStructure（默认省略以减少重复）。",
+			)
+			.option("--verbose", "输出完整原始字段（不裁剪 null、基线与冗余扩展结构）。"),
+	).action(
+		async (
+			options: {
+				includeSourceRequest?: boolean;
+				includePromptStructure?: boolean;
+				verbose?: boolean;
+			} & TaskEstimatedCostCliFlagOptions,
+		) => {
+			await runTaskCommand(async () => {
+				const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
+				const taskId = process.env.KANBAN_TASK_ID?.trim();
+				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+				const conversationSessionId = process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim();
+				if (!taskId || !projectPath || !conversationSessionId) {
+					throw new Error(
+						"当前调用环境缺少 KANBAN_TASK_ID、KANBAN_PROJECT_PATH 或 KANBAN_TASK_CONVERSATION_SESSION_ID；不会从 cwd 推测。请用 task get --task-id <id> --project-path <主仓库路径> 显式查询。",
 					);
-					if (!result)
-						throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
-					return projectCompactTaskGetOutput(result, {
-						verbose: options.verbose,
-						includePromptStructure: options.includePromptStructure,
-					});
+				}
+				const workspace = await resolveRuntimeWorkspace(projectPath, process.cwd(), {
+					autoCreateIfMissing: false,
 				});
-			},
-		);
+				const result = await getTaskFromRuntimeWorkspace(
+					workspace,
+					taskId,
+					conversationSessionId,
+					options.includeSourceRequest,
+					estimatedCostRequest,
+				);
+				if (!result)
+					throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
+				return projectCompactTaskGetOutput(result, {
+					verbose: options.verbose,
+					includePromptStructure: options.includePromptStructure,
+				});
+			});
+		},
+	);
 
-	task
-		.command("get")
-		.description("Look up a single Kanban task by its task ID, including its task worktree path and state.")
-		.requiredOption("--task-id <id>", "Task ID.")
-		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
-		.option("--include-prompt-structure", "Include parsed initialPromptStructure sections (omitted by default).")
-		.option("--verbose", "Print full unfiltered payload without compact projection.")
-		.action(
-			async (options: {
+	addTaskEstimatedCostCliOptions(
+		task
+			.command("get")
+			.description("Look up a single Kanban task by its task ID, including its task worktree path and state.")
+			.requiredOption("--task-id <id>", "Task ID.")
+			.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
+			.option("--include-prompt-structure", "Include parsed initialPromptStructure sections (omitted by default).")
+			.option("--verbose", "Print full unfiltered payload without compact projection."),
+	).action(
+		async (
+			options: {
 				taskId: string;
 				projectPath?: string;
 				includePromptStructure?: boolean;
 				verbose?: boolean;
-			}) => {
-				await runTaskCommand(async () =>
-					projectCompactTaskGetOutput(
-						await getTask({
-							cwd: process.cwd(),
-							taskId: options.taskId,
-							projectPath: options.projectPath,
-						}),
-						{
-							verbose: options.verbose,
-							includePromptStructure: options.includePromptStructure,
-						},
-					),
+			} & TaskEstimatedCostCliFlagOptions,
+		) => {
+			await runTaskCommand(async () => {
+				const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
+				return projectCompactTaskGetOutput(
+					await getTask({
+						cwd: process.cwd(),
+						taskId: options.taskId,
+						projectPath: options.projectPath,
+						estimatedCostRequest,
+					}),
+					{
+						verbose: options.verbose,
+						includePromptStructure: options.includePromptStructure,
+					},
 				);
-			},
-		);
+			});
+		},
+	);
 
 	task
 		.command("record-current-task-progress")

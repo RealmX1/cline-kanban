@@ -7,13 +7,20 @@ import type {
 	RuntimeDailyWorkProgressTokenUsageSummary,
 	RuntimeSetDailyWorkProgressWorkDayStartRequest,
 	RuntimeSetDailyWorkProgressWorkDayStartResponse,
+	RuntimeTaskEstimatedCostBatchRequest,
+	RuntimeTaskEstimatedCostBatchResponse,
+	RuntimeTaskEstimatedCostDetailRequest,
+	RuntimeTaskEstimatedCostDetailResponse,
 } from "../core/api-contract";
 import { DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY } from "../core/daily-work-progress-work-day";
 import {
 	createDailyWorkProgressCollectionCostRecorder,
 	measureDailyWorkProgressSynchronousStage,
 } from "../diagnostics/daily-work-progress-collection-cost-recorder";
-import type { DailyWorkProgressCollector } from "./daily-work-progress-statistics-collector";
+import type {
+	DailyWorkProgressCollector,
+	DailyWorkProgressTaskDirectManagedSessionMetadata,
+} from "./daily-work-progress-statistics-collector";
 import {
 	buildDailyWorkProgressSummary,
 	type DailyWorkProgressWorkspaceCoverage,
@@ -37,6 +44,12 @@ import { isTaskUserPromptStatisticsCursorParserOutdated } from "./task-user-prom
 export interface DailyWorkProgressStatisticsService {
 	getSummary(request: RuntimeDailyWorkProgressRequest): Promise<RuntimeDailyWorkProgressSummary>;
 	getTokenUsageSummary(request: RuntimeDailyWorkProgressRequest): Promise<RuntimeDailyWorkProgressTokenUsageSummary>;
+	getTaskEstimatedCostBatch(
+		request: RuntimeTaskEstimatedCostBatchRequest,
+	): Promise<RuntimeTaskEstimatedCostBatchResponse>;
+	getTaskEstimatedCostDetail(
+		request: RuntimeTaskEstimatedCostDetailRequest,
+	): Promise<RuntimeTaskEstimatedCostDetailResponse>;
 	claimCelebrations(
 		request: RuntimeClaimDailyWorkProgressCelebrationsRequest,
 	): Promise<RuntimeClaimDailyWorkProgressCelebrationsResponse>;
@@ -140,7 +153,13 @@ export function createDailyWorkProgressStatisticsService(deps: {
 	let tokenUsageBackfillPending = false;
 	let tokenRefreshInFlight: Promise<void> | null = null;
 	let activeSourceIdentityKeys: string[] = [];
+	let nonDoneTaskIdentityKeys: string[] = [];
+	let recentActivityIdentityKeys: string[] = [];
+	let sideSessionCreatedAtEpochMsByIdentityKey: Record<string, number> = {};
 	let unsupportedTokenUsageAgentIdsByWorkspaceId: Record<string, string[]> = {};
+	let unsupportedTokenUsageAgentIdsByTaskKey: Record<string, string[]> = {};
+	let directManagedSessionsByTaskKey: Record<string, DailyWorkProgressTaskDirectManagedSessionMetadata[]> = {};
+	let taskIncarnationCreatedAtByTaskKey: Record<string, number> = {};
 	let workDayStartMinuteOfDay = DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY;
 	let workDaySettingsProblem: string | null = null;
 	let state = createEmptyDailyWorkProgressStatisticsStore(now());
@@ -234,8 +253,18 @@ export function createDailyWorkProgressStatisticsService(deps: {
 						projects = collected.projects;
 						hasPendingHistoricalReads = collected.hasPendingHistoricalReads;
 						activeSourceIdentityKeys = collected.activeSourceIdentityKeys ?? activeSourceIdentityKeys;
+						nonDoneTaskIdentityKeys = collected.nonDoneTaskIdentityKeys ?? nonDoneTaskIdentityKeys;
+						recentActivityIdentityKeys = collected.recentActivityIdentityKeys ?? recentActivityIdentityKeys;
+						sideSessionCreatedAtEpochMsByIdentityKey =
+							collected.sideSessionCreatedAtEpochMsByIdentityKey ?? sideSessionCreatedAtEpochMsByIdentityKey;
 						unsupportedTokenUsageAgentIdsByWorkspaceId =
 							collected.unsupportedTokenUsageAgentIdsByWorkspaceId ?? unsupportedTokenUsageAgentIdsByWorkspaceId;
+						unsupportedTokenUsageAgentIdsByTaskKey =
+							collected.unsupportedTokenUsageAgentIdsByTaskKey ?? unsupportedTokenUsageAgentIdsByTaskKey;
+						directManagedSessionsByTaskKey =
+							collected.directManagedSessionsByTaskKey ?? directManagedSessionsByTaskKey;
+						taskIncarnationCreatedAtByTaskKey =
+							collected.taskIncarnationCreatedAtByTaskKey ?? taskIncarnationCreatedAtByTaskKey;
 						const changed =
 							before !== statisticsSignature(current) ||
 							projectSetChanged ||
@@ -315,7 +344,12 @@ export function createDailyWorkProgressStatisticsService(deps: {
 			.refresh({
 				sourcesByIdentityKey: state.nativeSourcesByIdentityKey,
 				activeIdentityKeys: activeSourceIdentityKeys,
+				nonDoneTaskIdentityKeys,
+				recentActivityIdentityKeys,
+				sideSessionCreatedAtEpochMsByIdentityKey,
+				currentBoardTaskIncarnationCreatedAtByTaskKey: taskIncarnationCreatedAtByTaskKey,
 				unsupportedAgentIdsByWorkspaceId: unsupportedTokenUsageAgentIdsByWorkspaceId,
+				unsupportedAgentIdsByTaskKey: unsupportedTokenUsageAgentIdsByTaskKey,
 			})
 			.then((pending) => {
 				tokenUsageBackfillPending = pending;
@@ -370,6 +404,26 @@ export function createDailyWorkProgressStatisticsService(deps: {
 				workDayStartMinuteOfDay,
 				projects.map((project) => project.workspaceId),
 			);
+		},
+		async getTaskEstimatedCostBatch(request) {
+			if (!initialized) await refresh();
+			return tokenUsage.getTaskEstimatedCostBatch(
+				request,
+				projects.map((project) => project.workspaceId),
+				{
+					directManagedSessionsByTaskKey,
+					taskIncarnationCreatedAtByTaskKey,
+				},
+			);
+		},
+		async getTaskEstimatedCostDetail(request) {
+			if (!initialized) await refresh();
+			if (!projects.some((project) => project.workspaceId === request.workspaceId))
+				throw new Error("统计项目不在当前已登记项目中");
+			return tokenUsage.getTaskEstimatedCostDetail(request, {
+				directManagedSessionsByTaskKey,
+				taskIncarnationCreatedAtByTaskKey,
+			});
 		},
 		async claimCelebrations(request) {
 			if (!initialized) await refresh();

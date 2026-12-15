@@ -2219,9 +2219,125 @@ export const runtimeTaskCardActionTransferBacklogTaskToProjectResponseSchema = z
 
 // --- readTaskCardWithBoardColumn（query，只读）---
 // 供浏览器在**非当前项目**上打开编辑器、看原始 prompt、展开跨项目行。
+export const TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES = 60;
+export const TASK_ESTIMATED_COST_MINIMUM_WINDOW_MINUTES = 5;
+export const TASK_ESTIMATED_COST_MAXIMUM_WINDOW_MINUTES = 48 * 60;
+
+const estimatedCostNonNegativeIntSchema = z.number().int().nonnegative();
+const estimatedCostWindowMinutesSchema = z
+	.number()
+	.int()
+	.min(TASK_ESTIMATED_COST_MINIMUM_WINDOW_MINUTES)
+	.max(TASK_ESTIMATED_COST_MAXIMUM_WINDOW_MINUTES);
+
+export const runtimeTaskEstimatedCostBoundKindSchema = z.enum([
+	"exact_catalog_estimate",
+	"lower_bound_with_unpriced_usage",
+	"unavailable",
+]);
+export type RuntimeTaskEstimatedCostBoundKind = z.infer<typeof runtimeTaskEstimatedCostBoundKindSchema>;
+
+export const runtimeTaskEstimatedCostSessionRoleSchema = z.enum([
+	"main",
+	"former_main",
+	"task_collaborator",
+	"by_the_way",
+	"unknown",
+]);
+export type RuntimeTaskEstimatedCostSessionRole = z.infer<typeof runtimeTaskEstimatedCostSessionRoleSchema>;
+
+export const runtimeTaskEstimatedCostSessionBreakdownSchema = z.object({
+	conversationSessionId: z.string(),
+	role: runtimeTaskEstimatedCostSessionRoleSchema,
+	agentId: z.string(),
+	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
+	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
+	totalTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowTokens: estimatedCostNonNegativeIntSchema,
+	unpricedTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowUnpricedTokens: estimatedCostNonNegativeIntSchema,
+	totalRequestCount: estimatedCostNonNegativeIntSchema,
+	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
+	lastUsageObservedAtEpochMs: z.number().nullable(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	unpricedModelIds: z.array(z.string()),
+});
+export type RuntimeTaskEstimatedCostSessionBreakdown = z.infer<typeof runtimeTaskEstimatedCostSessionBreakdownSchema>;
+
+export const runtimeTaskEstimatedCostCoverageSchema = z.object({
+	directManagedSessionCount: estimatedCostNonNegativeIntSchema,
+	coveredSessionCount: estimatedCostNonNegativeIntSchema,
+	totalTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowTokens: estimatedCostNonNegativeIntSchema,
+	unpricedTokens: estimatedCostNonNegativeIntSchema,
+	recentWindowUnpricedTokens: estimatedCostNonNegativeIntSchema,
+	unpricedModelIds: z.array(z.string()),
+	unsupportedAgentIds: z.array(z.string()),
+	missingTranscriptSessionCount: estimatedCostNonNegativeIntSchema,
+	unreadableTranscriptSessionCount: estimatedCostNonNegativeIntSchema,
+	oversizedLinesSkipped: estimatedCostNonNegativeIntSchema,
+	isBackfillPending: z.boolean(),
+});
+export type RuntimeTaskEstimatedCostCoverage = z.infer<typeof runtimeTaskEstimatedCostCoverageSchema>;
+
+export const runtimeTaskEstimatedCostSummarySchema = z.object({
+	workspaceId: z.string(),
+	taskId: z.string(),
+	taskIncarnationCreatedAtEpochMs: z.number(),
+	scope: z.literal("direct_managed_sessions"),
+	pricingSnapshotAsOfDate: z.string(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema,
+	totalEstimatedCostUsd: z.number().nonnegative().nullable(),
+	recentWindowEstimatedCostUsd: z.number().nonnegative().nullable(),
+	totalRequestCount: estimatedCostNonNegativeIntSchema,
+	recentWindowRequestCount: estimatedCostNonNegativeIntSchema,
+	lastUsageObservedAtEpochMs: z.number().nullable(),
+	costBoundKind: runtimeTaskEstimatedCostBoundKindSchema,
+	coverage: runtimeTaskEstimatedCostCoverageSchema,
+	sessions: z.array(runtimeTaskEstimatedCostSessionBreakdownSchema).optional(),
+});
+export type RuntimeTaskEstimatedCostSummary = z.infer<typeof runtimeTaskEstimatedCostSummarySchema>;
+
+export const runtimeTaskEstimatedCostBatchRequestSchema = z.object({
+	workspaceIds: z.array(z.string().min(1)).max(200).optional(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema.default(TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES),
+});
+export type RuntimeTaskEstimatedCostBatchRequest = z.infer<typeof runtimeTaskEstimatedCostBatchRequestSchema>;
+
+export const runtimeTaskEstimatedCostBatchResponseSchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: z.number().int(),
+	pricingSnapshotAsOfDate: z.string(),
+	items: z.array(runtimeTaskEstimatedCostSummarySchema),
+});
+export type RuntimeTaskEstimatedCostBatchResponse = z.infer<typeof runtimeTaskEstimatedCostBatchResponseSchema>;
+
+export const runtimeTaskEstimatedCostDetailRequestSchema = z.object({
+	workspaceId: z.string().min(1),
+	taskId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().optional(),
+	recentWindowMinutes: estimatedCostWindowMinutesSchema.default(TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES),
+});
+export type RuntimeTaskEstimatedCostDetailRequest = z.infer<typeof runtimeTaskEstimatedCostDetailRequestSchema>;
+
+export const runtimeTaskEstimatedCostDetailResponseSchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	generatedAtEpochMs: z.number(),
+	recentWindowMinutes: z.number().int(),
+	pricingSnapshotAsOfDate: z.string(),
+	summary: runtimeTaskEstimatedCostSummarySchema.nullable(),
+});
+export type RuntimeTaskEstimatedCostDetailResponse = z.infer<typeof runtimeTaskEstimatedCostDetailResponseSchema>;
+
 export const runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
 });
 export type RuntimeTaskCardActionReadTaskCardWithBoardColumnRequest = z.infer<
 	typeof runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema
@@ -2232,6 +2348,8 @@ export const runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema = z.
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_found_on_workspace_board"),
 			taskCardSnapshot: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
+			estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
+			estimatedCostUnavailableReason: z.string().optional(),
 		}),
 		z.object({
 			taskCardLookupOutcome: z.literal("task_card_not_found_on_workspace_board"),
@@ -2723,6 +2841,8 @@ export type RuntimeCrossProjectTaskSwitcherEntry = z.infer<typeof runtimeCrossPr
 
 export const runtimeAllProjectsTaskGroupQueryRequestSchema = z.object({
 	recentDays: z.union([z.literal(7), z.literal(30)]).default(7),
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
 });
 export type RuntimeAllProjectsTaskGroupQueryRequest = z.infer<typeof runtimeAllProjectsTaskGroupQueryRequestSchema>;
 
@@ -2749,6 +2869,7 @@ export const runtimeAllProjectsTaskGroupQuerySnapshotSchema = z.object({
 			}),
 		]),
 	),
+	taskEstimatedCostBatch: runtimeTaskEstimatedCostBatchResponseSchema.optional(),
 });
 export type RuntimeAllProjectsTaskGroupQuerySnapshot = z.infer<typeof runtimeAllProjectsTaskGroupQuerySnapshotSchema>;
 
@@ -4628,6 +4749,19 @@ export const runtimeTaskWorkspaceInfoResponseSchema = z.object({
 });
 export type RuntimeTaskWorkspaceInfoResponse = z.infer<typeof runtimeTaskWorkspaceInfoResponseSchema>;
 
+export const runtimeTaskContextQueryRequestSchema = runtimeTaskWorkspaceInfoRequestSchema.extend({
+	includeEstimatedCost: z.boolean().optional(),
+	estimatedCostWindowMinutes: estimatedCostWindowMinutesSchema.optional(),
+	taskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+});
+export type RuntimeTaskContextQueryRequest = z.infer<typeof runtimeTaskContextQueryRequestSchema>;
+
+export const runtimeTaskContextQueryResponseSchema = runtimeTaskWorkspaceInfoResponseSchema.extend({
+	estimatedCost: runtimeTaskEstimatedCostSummarySchema.nullable().optional(),
+	estimatedCostUnavailableReason: z.string().optional(),
+});
+export type RuntimeTaskContextQueryResponse = z.infer<typeof runtimeTaskContextQueryResponseSchema>;
+
 export const runtimeProjectShortcutSchema = z.object({
 	label: z.string(),
 	command: z.string(),
@@ -4876,8 +5010,12 @@ export const DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MIN
 export const runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema = z.number().int().positive();
 
 export const DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE = "600K";
+export const DEFAULT_CODEX_MODEL_CONTEXT_WINDOW = 872_000;
+export const DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT = 600_000;
+export const DEFAULT_CLAUDE_AUTO_COMPACT_WINDOW = 600_000;
+export const MIN_CLAUDE_AUTO_COMPACT_WINDOW = 100_000;
 // Antigravity CLI (`agy`) parses token thresholds within signed 32-bit integer range (rejects 2^32 and above).
-const MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS = 2_147_483_647;
+const MAX_AGENT_AUTO_COMPACT_TOKENS = 2_147_483_647;
 
 const ANTIGRAVITY_AUTO_COMPACT_TOKEN_COUNT_PATTERN = /^\d+$/;
 const ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)([kKmM])$/;
@@ -4896,7 +5034,7 @@ export function normalizeAntigravityAutoCompactOverride(value: string): string |
 	}
 	if (ANTIGRAVITY_AUTO_COMPACT_TOKEN_COUNT_PATTERN.test(trimmed)) {
 		const parsed = Number(trimmed);
-		return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS
+		return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_AGENT_AUTO_COMPACT_TOKENS
 			? String(parsed)
 			: null;
 	}
@@ -4912,7 +5050,7 @@ export function normalizeAntigravityAutoCompactOverride(value: string): string |
 			numeric <= 0 ||
 			!Number.isFinite(resolvedTokens) ||
 			resolvedTokens < 1 ||
-			resolvedTokens > MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS
+			resolvedTokens > MAX_AGENT_AUTO_COMPACT_TOKENS
 		) {
 			return null;
 		}
@@ -4929,6 +5067,63 @@ export function normalizeAntigravityAutoCompactOverride(value: string): string |
 	return null;
 }
 
+/**
+ * 将正整数或 K/M 简写（如 `872K`、`600000`、`0.6M`）解析为精确 token 整数，供 Codex 与 Claude 的上下文窗口/自动压缩配置复用。
+ */
+export function parsePositiveTokenCountInput(
+	value: string,
+	options: { minTokens?: number; maxTokens?: number } = {},
+): number | null {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		return null;
+	}
+	const minTokens = options.minTokens ?? 1;
+	const maxTokens = options.maxTokens ?? MAX_AGENT_AUTO_COMPACT_TOKENS;
+	let resolvedTokens: number | null = null;
+	if (ANTIGRAVITY_AUTO_COMPACT_TOKEN_COUNT_PATTERN.test(trimmed)) {
+		resolvedTokens = Number(trimmed);
+	} else {
+		const shorthandMatch = ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_PATTERN.exec(trimmed);
+		if (shorthandMatch?.[1]) {
+			const rawNumber = trimmed.slice(0, -1);
+			const suffix = shorthandMatch[1].toUpperCase();
+			const numeric = Number(rawNumber);
+			const multiplier = suffix === "M" ? 1_000_000 : 1_000;
+			const rawProduct = numeric * multiplier;
+			const rounded = Math.round(rawProduct);
+			if (Number.isFinite(numeric) && numeric > 0 && Math.abs(rawProduct - rounded) < 1e-6) {
+				resolvedTokens = rounded;
+			}
+		}
+	}
+	if (
+		resolvedTokens === null ||
+		!Number.isSafeInteger(resolvedTokens) ||
+		resolvedTokens < minTokens ||
+		resolvedTokens > maxTokens
+	) {
+		return null;
+	}
+	return resolvedTokens;
+}
+
+/**
+ * 将整千/整百万 token 数格式化为紧凑简写（如 `872K`、`600K`、`1M`），其余保留精确整数。
+ */
+export function formatTokenCountCompact(tokens: number): string {
+	if (!Number.isSafeInteger(tokens) || tokens <= 0) {
+		return String(tokens);
+	}
+	if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) {
+		return `${tokens / 1_000_000}M`;
+	}
+	if (tokens >= 1_000 && tokens % 1_000 === 0) {
+		return `${tokens / 1_000}K`;
+	}
+	return String(tokens);
+}
+
 export const runtimeAntigravityAutoCompactOverrideSchema = z
 	.string()
 	.transform((value) => value.trim())
@@ -4937,6 +5132,41 @@ export const runtimeAntigravityAutoCompactOverrideSchema = z
 			"Must be a positive token count (e.g. 600000), K/M shorthand (e.g. 600K, 0.5M), or percentage (e.g. 80%).",
 	})
 	.transform((value) => normalizeAntigravityAutoCompactOverride(value) as string);
+
+export const runtimeCodexModelContextWindowSchema = z
+	.number()
+	.int()
+	.positive()
+	.max(MAX_AGENT_AUTO_COMPACT_TOKENS, {
+		message: `Codex context window must be between 1 and ${MAX_AGENT_AUTO_COMPACT_TOKENS} tokens.`,
+	});
+
+export const runtimeCodexAutoCompactTokenLimitSchema = z
+	.number()
+	.int()
+	.positive()
+	.max(MAX_AGENT_AUTO_COMPACT_TOKENS, {
+		message: `Codex auto-compact token limit must be between 1 and ${MAX_AGENT_AUTO_COMPACT_TOKENS} tokens.`,
+	});
+
+export const runtimeClaudeAutoCompactWindowSchema = z
+	.number()
+	.int()
+	.min(MIN_CLAUDE_AUTO_COMPACT_WINDOW, {
+		message: `Claude auto-compact window must be at least ${MIN_CLAUDE_AUTO_COMPACT_WINDOW} tokens (100K).`,
+	})
+	.max(MAX_AGENT_AUTO_COMPACT_TOKENS, {
+		message: `Claude auto-compact window must be at most ${MAX_AGENT_AUTO_COMPACT_TOKENS} tokens.`,
+	});
+
+export const runtimeClaudeAutoCompactWindowAmbientOverrideSchema = z.object({
+	value: z.string(),
+	source: z.enum(["env", "settings_json", "settings_json_model"]),
+	modelKey: z.string().optional(),
+});
+export type RuntimeClaudeAutoCompactWindowAmbientOverride = z.infer<
+	typeof runtimeClaudeAutoCompactWindowAmbientOverrideSchema
+>;
 
 export const DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY = "worktrees_and_registered_projects" as const;
 export const runtimeAgentWorkspaceTrustPolicySchema = z.enum(["worktrees_and_registered_projects", "allow_all"]);
@@ -5013,6 +5243,18 @@ export const runtimeConfigResponseSchema = z.object({
 	// 当全局 config.json 尚未显式配置该键、且宿主进程环境里存在非空 AGY_CLI_AUTO_COMPACT_OVERRIDE 时暴露给界面，
 	// 让设置页展示真实生效值并允许用户直接显式保存以覆盖宿主变量。
 	antigravityAutoCompactOverrideAmbientEnvValue: z.string().nullable().optional(),
+	codexModelContextWindow: runtimeCodexModelContextWindowSchema.nullable().optional(),
+	codexModelContextWindowExplicitlyConfigured: z.boolean().optional(),
+	// 当全局 config.json 尚未显式配置该键（或显式置 null 交回宿主）、且宿主 ~/.codex/config.toml 设置了有效 model_context_window 时暴露给界面。
+	codexModelContextWindowAmbientConfigValue: runtimeCodexModelContextWindowSchema.nullable().optional(),
+	codexAutoCompactTokenLimit: runtimeCodexAutoCompactTokenLimitSchema.nullable().optional(),
+	codexAutoCompactTokenLimitExplicitlyConfigured: z.boolean().optional(),
+	// 当全局 config.json 尚未显式配置该键（或显式置 null 交回宿主）、且宿主 ~/.codex/config.toml 设置了有效 model_auto_compact_token_limit 时暴露给界面。
+	codexAutoCompactTokenLimitAmbientConfigValue: runtimeCodexAutoCompactTokenLimitSchema.nullable().optional(),
+	claudeAutoCompactWindow: runtimeClaudeAutoCompactWindowSchema.nullable().optional(),
+	claudeAutoCompactWindowExplicitlyConfigured: z.boolean().optional(),
+	// 当全局 config.json 尚未显式配置该键（或显式置 null 交回宿主 settings.json）、且宿主环境或 ~/.claude/settings.json 存在有效配置时暴露给界面。
+	claudeAutoCompactWindowAmbientOverride: runtimeClaudeAutoCompactWindowAmbientOverrideSchema.nullable().optional(),
 	idleContextCompaction: runtimeIdleContextCompactionConfigSchema.optional(),
 	selectedAgentId: runtimeAgentIdSchema,
 	selectedShortcutLabel: z.string().nullable(),
@@ -5044,41 +5286,57 @@ export const runtimeConfigResponseSchema = z.object({
 });
 export type RuntimeConfigResponse = z.infer<typeof runtimeConfigResponseSchema>;
 
-export const runtimeConfigSaveRequestSchema = z.object({
-	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
-		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
-	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
-	agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
-	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
-	idleContextCompaction: runtimeIdleContextCompactionConfigSchema.optional(),
-	selectedAgentId: runtimeAgentIdSchema.optional(),
-	selectedShortcutLabel: z.string().nullable().optional(),
-	agentAutonomousModeEnabled: z.boolean().optional(),
-	newTaskStartInPlanModeByDefault: z.boolean().optional(),
-	ompAgentSessionTransportForNewTasks: runtimeAgentSessionTransportSchema.optional(),
-	shortcuts: z.array(runtimeProjectShortcutSchema).optional(),
-	readyForReviewNotificationsEnabled: z.boolean().optional(),
-	notificationSoundEnabled: z.boolean().optional(),
-	autoContinueOnConnectionDropEnabled: z.boolean().optional(),
-	codexModelCapacityErrorAutoContinuationEnabled: z.boolean().optional(),
-	programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled: z.boolean().optional(),
-	postDeployVerificationForceCompleteEnabled: z.boolean().optional(),
-	commitPromptTemplate: z.string().optional(),
-	openPrPromptTemplate: z.string().optional(),
-	// 逐字段可选，于是三种状态可分：字段缺席 = 不动它、null = 显式清回「服务端无值」、有值 = 设定。
-	// 两个字典字段在这条路径上按**整份替换**（与既有的 `shortcuts` 一致）：删除只能靠「写回一份少了某个
-	// 键的整份字典」表达，这里逐键求并就等于永远删不掉。并发写因此是 last-write-wins，但这条路径上的写
-	// 都是用户当下的一次显式操作（绑槽位 / 解绑 / 选模型），最后一次点击胜出正是用户预期。
-	userInterfacePreferencesSharedAcrossBrowserOrigins: runtimeUserInterfacePreferencesSharedAcrossBrowserOriginsSchema
-		.partial()
-		.optional(),
-	// 迁移采纳意图：这些条目由服务端在锁内**逐键并入**（服务端已有的键胜出），而不是整份替换。
-	// 与上面那个字段是两条独立路径，可同时出现在一次请求里——迁移一次性上传「标量播种 + 字典采纳」。
-	// 为什么不复用上面那条：迁移载荷算自客户端读到的服务端快照，整份替换会让两个 origin 首次同时迁移时
-	// 后到的那次覆盖掉前一次的条目（见 runtimeUserInterfacePreferencesSharedAcrossBrowserOriginsSchema 上方）。
-	userInterfacePreferenceDictionaryEntriesMigratedFromBrowserLocalStorage:
-		runtimeUserInterfacePreferenceDictionaryEntriesMigratedFromBrowserLocalStorageSchema.optional(),
-});
+export const runtimeConfigSaveRequestSchema = z
+	.object({
+		agentSessionUserTurnIdleProcessRetentionDurationMinutes:
+			runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
+		agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+		agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
+		antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
+		codexModelContextWindow: runtimeCodexModelContextWindowSchema.nullable().optional(),
+		codexAutoCompactTokenLimit: runtimeCodexAutoCompactTokenLimitSchema.nullable().optional(),
+		claudeAutoCompactWindow: runtimeClaudeAutoCompactWindowSchema.nullable().optional(),
+		idleContextCompaction: runtimeIdleContextCompactionConfigSchema.optional(),
+		selectedAgentId: runtimeAgentIdSchema.optional(),
+		selectedShortcutLabel: z.string().nullable().optional(),
+		agentAutonomousModeEnabled: z.boolean().optional(),
+		newTaskStartInPlanModeByDefault: z.boolean().optional(),
+		ompAgentSessionTransportForNewTasks: runtimeAgentSessionTransportSchema.optional(),
+		shortcuts: z.array(runtimeProjectShortcutSchema).optional(),
+		readyForReviewNotificationsEnabled: z.boolean().optional(),
+		notificationSoundEnabled: z.boolean().optional(),
+		autoContinueOnConnectionDropEnabled: z.boolean().optional(),
+		codexModelCapacityErrorAutoContinuationEnabled: z.boolean().optional(),
+		programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled: z.boolean().optional(),
+		postDeployVerificationForceCompleteEnabled: z.boolean().optional(),
+		commitPromptTemplate: z.string().optional(),
+		openPrPromptTemplate: z.string().optional(),
+		// 逐字段可选，于是三种状态可分：字段缺席 = 不动它、null = 显式清回「服务端无值」、有值 = 设定。
+		// 两个字典字段在这条路径上按**整份替换**（与既有的 `shortcuts` 一致）：删除只能靠「写回一份少了某个
+		// 键的整份字典」表达，这里逐键求并就等于永远删不掉。并发写因此是 last-write-wins，但这条路径上的写
+		// 都是用户当下的一次显式操作（绑槽位 / 解绑 / 选模型），最后一次点击胜出正是用户预期。
+		userInterfacePreferencesSharedAcrossBrowserOrigins:
+			runtimeUserInterfacePreferencesSharedAcrossBrowserOriginsSchema.partial().optional(),
+		// 迁移采纳意图：这些条目由服务端在锁内**逐键并入**（服务端已有的键胜出），而不是整份替换。
+		// 与上面那个字段是两条独立路径，可同时出现在一次请求里——迁移一次性上传「标量播种 + 字典采纳」。
+		// 为什么不复用上面那条：迁移载荷算自客户端读到的服务端快照，整份替换会让两个 origin 首次同时迁移时
+		// 后到的那次覆盖掉前一次的条目（见 runtimeUserInterfacePreferencesSharedAcrossBrowserOriginsSchema 上方）。
+		userInterfacePreferenceDictionaryEntriesMigratedFromBrowserLocalStorage:
+			runtimeUserInterfacePreferenceDictionaryEntriesMigratedFromBrowserLocalStorageSchema.optional(),
+	})
+	.superRefine((value, ctx) => {
+		if (
+			typeof value.codexModelContextWindow === "number" &&
+			typeof value.codexAutoCompactTokenLimit === "number" &&
+			value.codexAutoCompactTokenLimit > value.codexModelContextWindow
+		) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["codexAutoCompactTokenLimit"],
+				message: "Codex auto-compact token limit cannot exceed Codex context window.",
+			});
+		}
+	});
 export type RuntimeConfigSaveRequest = z.infer<typeof runtimeConfigSaveRequestSchema>;
 
 // 客户端可声明的会话启动来源。刻意只收口成一个**子集**：服务端自己判定的那几个来源
@@ -8671,6 +8929,7 @@ export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
 	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
 });
 export type RuntimeDailyWorkProgressTokenUsageSummary = z.infer<typeof runtimeDailyWorkProgressTokenUsageSummarySchema>;
+
 export const runtimeClaimDailyWorkProgressCelebrationsRequestSchema = runtimeDailyWorkProgressRequestSchema.extend({
 	achievementIds: z.array(z.string().max(1024)).max(100),
 });

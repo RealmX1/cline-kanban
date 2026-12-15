@@ -8,6 +8,8 @@ import {
 	type RuntimeAllProjectsTaskGroupQueryRequest,
 	type RuntimeAllProjectsTaskGroupQuerySnapshot,
 	type RuntimeBoardColumnId,
+	type RuntimeTaskEstimatedCostBatchRequest,
+	type RuntimeTaskEstimatedCostBatchResponse,
 	runtimeAllProjectsTaskGroupQuerySnapshotSchema,
 } from "../core/api-contract";
 import { resolveCliTrpcTimeoutMs, safeErrorMessage, safeStringify } from "../core/cli-process-guards";
@@ -16,8 +18,14 @@ import {
 	AllProjectsTaskGroupQueryRuntimeCompatibilityError,
 	runAllProjectsTaskGroupMonitor,
 } from "./all-projects-task-group-monitor";
+import {
+	addTaskEstimatedCostCliOptions,
+	attachEstimatedCostToAllProjectsQueryResult,
+	resolveTaskEstimatedCostCliRequest,
+	type TaskEstimatedCostCliFlagOptions,
+} from "./task-estimated-cost-cli-options";
 
-interface TaskGroupQueryCommandOptions {
+interface TaskGroupQueryCommandOptions extends TaskEstimatedCostCliFlagOptions {
 	allProjects?: boolean;
 	closureOutcome?: TaskClosureOutcome;
 	projectPath?: string;
@@ -37,6 +45,10 @@ interface TaskGroupQueryCommandDependencies {
 		request: RuntimeAllProjectsTaskGroupQueryRequest,
 		signal: AbortSignal,
 	) => Promise<RuntimeAllProjectsTaskGroupQuerySnapshot>;
+	queryEstimatedCostBatch?: (
+		request: RuntimeTaskEstimatedCostBatchRequest,
+		signal: AbortSignal,
+	) => Promise<RuntimeTaskEstimatedCostBatchResponse>;
 	listSingleProjectTasks: (input: {
 		projectPath?: string;
 		column?: RuntimeBoardColumnId;
@@ -44,6 +56,8 @@ interface TaskGroupQueryCommandDependencies {
 		includeMovedOut?: boolean;
 		summary?: boolean;
 		verbose?: boolean;
+		includeEstimatedCost?: boolean;
+		estimatedCostWindowMinutes?: number;
 	}) => Promise<Record<string, unknown>>;
 	runTaskCommand: (handler: () => Promise<Record<string, unknown>>) => Promise<void>;
 }
@@ -81,19 +95,21 @@ function parseMonitorIntervalMs(value: string): number {
 }
 
 function addTaskGroupQueryOptions(command: Command): Command {
-	return command
-		.option("--closure-outcome <outcome>", "按结构化结案结果筛选。", (value: string) =>
-			taskClosureOutcomeSchema.parse(value),
-		)
-		.option("--all-projects", "查询全部已注册项目，使用 All Projects 分组。")
-		.option("--group <group>", `只查询 ${ALL_PROJECTS_TASK_QUERY_GROUPS.join(" | ")} 分组。`, parseQueryGroup)
-		.option("--query <text>", "按任务 ID 或标题做不区分大小写的字面子串筛选。")
-		.option("--recent-days <days>", "Recent 时间窗：7 | 30；默认 7 天。", parseRecentDays)
-		.option(
-			"--column <column>",
-			"筛选看板列：backlog | in_progress | review | validation | done | trash。",
-			parseQueryColumn,
-		);
+	return addTaskEstimatedCostCliOptions(
+		command
+			.option("--closure-outcome <outcome>", "按结构化结案结果筛选。", (value: string) =>
+				taskClosureOutcomeSchema.parse(value),
+			)
+			.option("--all-projects", "查询全部已注册项目，使用 All Projects 分组。")
+			.option("--group <group>", `只查询 ${ALL_PROJECTS_TASK_QUERY_GROUPS.join(" | ")} 分组。`, parseQueryGroup)
+			.option("--query <text>", "按任务 ID 或标题做不区分大小写的字面子串筛选。")
+			.option("--recent-days <days>", "Recent 时间窗：7 | 30；默认 7 天。", parseRecentDays)
+			.option(
+				"--column <column>",
+				"筛选看板列：backlog | in_progress | review | validation | done | trash。",
+				parseQueryColumn,
+			),
+	);
 }
 
 function validateQueryOptions(options: TaskGroupQueryCommandOptions, watch: boolean): void {
@@ -110,6 +126,7 @@ function validateQueryOptions(options: TaskGroupQueryCommandOptions, watch: bool
 	if (options.query !== undefined && !options.query.trim()) throw new Error("--query 不能为空");
 	if (options.exitWhenEmpty && !options.group)
 		throw new Error("--exit-when-empty 要求指定 --group；空结果不代表任务全部 Done");
+	resolveTaskEstimatedCostCliRequest(options);
 }
 
 function isMissingRuntimeProcedure(error: unknown): boolean {
@@ -174,6 +191,7 @@ export function registerAllProjectsTaskGroupQueryCommands(
 		.action(async (options: TaskGroupQueryCommandOptions) =>
 			dependencies.runTaskCommand(async () => {
 				validateQueryOptions(options, false);
+				const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
 				if (!options.allProjects)
 					return await dependencies.listSingleProjectTasks({
 						projectPath: options.projectPath,
@@ -182,15 +200,30 @@ export function registerAllProjectsTaskGroupQueryCommands(
 						...(options.includeMovedOut ? { includeMovedOut: true } : {}),
 						...(options.summary ? { summary: true } : {}),
 						...(options.verbose ? { verbose: true } : {}),
+						...(estimatedCostRequest.includeEstimatedCost
+							? {
+									includeEstimatedCost: true,
+									estimatedCostWindowMinutes: estimatedCostRequest.recentWindowMinutes,
+								}
+							: {}),
 					});
-				const snapshot = await readCompatibleSnapshot(
-					dependencies,
-					options.recentDays ?? 7,
-					AbortSignal.timeout(resolveCliTrpcTimeoutMs()),
-				);
+				const signal = AbortSignal.timeout(resolveCliTrpcTimeoutMs());
+				const snapshot = await readCompatibleSnapshot(dependencies, options.recentDays ?? 7, signal);
 				const result = buildAllProjectsTaskGroupQueryResult(snapshot, options);
 				if (!result.ok) process.exitCode = 1;
-				return result;
+				if (!estimatedCostRequest.includeEstimatedCost) return result;
+				if (!dependencies.queryEstimatedCostBatch) {
+					return attachEstimatedCostToAllProjectsQueryResult(result, null, "当前命令上下文未接入估算成本查询接口");
+				}
+				try {
+					const batchResponse = await dependencies.queryEstimatedCostBatch(
+						{ recentWindowMinutes: estimatedCostRequest.recentWindowMinutes },
+						signal,
+					);
+					return attachEstimatedCostToAllProjectsQueryResult(result, batchResponse);
+				} catch (error) {
+					return attachEstimatedCostToAllProjectsQueryResult(result, null, safeErrorMessage(error));
+				}
 			}),
 		);
 
@@ -205,8 +238,38 @@ export function registerAllProjectsTaskGroupQueryCommands(
 			process.on("SIGTERM", onSigterm);
 			try {
 				validateQueryOptions(options, true);
+				const estimatedCostRequest = resolveTaskEstimatedCostCliRequest(options);
 				process.exitCode = await runAllProjectsTaskGroupMonitor({
 					querySnapshot: (signal) => readCompatibleSnapshot(dependencies, options.recentDays ?? 7, signal),
+					...(estimatedCostRequest.includeEstimatedCost
+						? {
+								enrichResult: async (result, signal) => {
+									if (!dependencies.queryEstimatedCostBatch) {
+										return attachEstimatedCostToAllProjectsQueryResult(
+											result,
+											null,
+											"当前命令上下文未接入估算成本查询接口",
+										) as typeof result & Record<string, unknown>;
+									}
+									try {
+										const batchResponse = await dependencies.queryEstimatedCostBatch(
+											{ recentWindowMinutes: estimatedCostRequest.recentWindowMinutes },
+											signal,
+										);
+										return attachEstimatedCostToAllProjectsQueryResult(
+											result,
+											batchResponse,
+										) as typeof result & Record<string, unknown>;
+									} catch (error) {
+										return attachEstimatedCostToAllProjectsQueryResult(
+											result,
+											null,
+											safeErrorMessage(error),
+										) as typeof result & Record<string, unknown>;
+									}
+								},
+							}
+						: {}),
 					filters: options,
 					intervalMs: options.intervalMs ?? 5_000,
 					exitWhenEmpty: options.exitWhenEmpty ?? false,

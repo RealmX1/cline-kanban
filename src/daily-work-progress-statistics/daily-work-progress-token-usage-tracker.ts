@@ -1,6 +1,14 @@
 import { performance } from "node:perf_hooks";
-import type { RuntimeDailyWorkProgressRequest, RuntimeDailyWorkProgressTokenUsageSummary } from "../core/api-contract";
+import type {
+	RuntimeDailyWorkProgressRequest,
+	RuntimeDailyWorkProgressTokenUsageSummary,
+	RuntimeTaskEstimatedCostBatchRequest,
+	RuntimeTaskEstimatedCostBatchResponse,
+	RuntimeTaskEstimatedCostDetailRequest,
+	RuntimeTaskEstimatedCostDetailResponse,
+} from "../core/api-contract";
 import { measureDailyWorkProgressSynchronousStage } from "../diagnostics/daily-work-progress-collection-cost-recorder";
+import type { DailyWorkProgressTaskDirectManagedSessionMetadata } from "./daily-work-progress-statistics-collector";
 import {
 	createDailyWorkProgressTokenUsageCollector,
 	type DailyWorkProgressTokenUsageCollectionResult,
@@ -11,6 +19,7 @@ import {
 	type DailyWorkProgressTokenUsageDatabase,
 	openDailyWorkProgressTokenUsageDatabase,
 } from "./daily-work-progress-token-usage-database";
+import { DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE } from "./daily-work-progress-token-usage-pricing";
 import {
 	aggregateDailyWorkProgressTokenUsageDays,
 	buildDailyWorkProgressTokenUsageSummary,
@@ -20,6 +29,10 @@ import {
 	type DailyWorkProgressTokenUsageDayAggregates,
 	readDailyWorkProgressTokenUsageFirstSeriesDate,
 } from "./daily-work-progress-token-usage-projection";
+import {
+	buildTaskEstimatedCostSummaries,
+	type TaskEstimatedCostCoverageSignal,
+} from "./task-estimated-cost-projection";
 
 // token 区块与进展统计分开计版本：token 变化不重读进展与庆祝，广播按固定窗口合并，避免回填期间刷屏。
 const DEFAULT_BROADCAST_COALESCING_MS = 15_000;
@@ -40,6 +53,13 @@ const UNSUPPORTED_AGENT_DISPLAY_NAMES: Record<string, string> = {
 	cline: "Cline",
 };
 
+export interface DailyWorkProgressTokenUsageTaskEstimatedCostContext {
+	directManagedSessionsByTaskKey: Readonly<
+		Record<string, readonly DailyWorkProgressTaskDirectManagedSessionMetadata[]>
+	>;
+	taskIncarnationCreatedAtByTaskKey: Readonly<Record<string, number>>;
+}
+
 export interface DailyWorkProgressTokenUsageTracker {
 	/** 在 JSON 统计锁之外运行；失败只降级 token 区块。返回是否仍有待回填的来源。 */
 	refresh(inventory: DailyWorkProgressTokenUsageSourceInventory): Promise<boolean>;
@@ -49,6 +69,15 @@ export interface DailyWorkProgressTokenUsageTracker {
 		workDayStartMinuteOfDay: number,
 		registeredWorkspaceIds: readonly string[],
 	): RuntimeDailyWorkProgressTokenUsageSummary;
+	getTaskEstimatedCostBatch(
+		request: RuntimeTaskEstimatedCostBatchRequest,
+		registeredWorkspaceIds: readonly string[],
+		context: DailyWorkProgressTokenUsageTaskEstimatedCostContext,
+	): RuntimeTaskEstimatedCostBatchResponse;
+	getTaskEstimatedCostDetail(
+		request: RuntimeTaskEstimatedCostDetailRequest,
+		context: DailyWorkProgressTokenUsageTaskEstimatedCostContext,
+	): RuntimeTaskEstimatedCostDetailResponse;
 	close(): void;
 }
 
@@ -163,6 +192,19 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 		if (sum(lastResult?.unreadableSourceCountByWorkspaceId)) warnings.push("部分会话转录暂时不可读，稍后重试");
 		return warnings;
 	}
+	function readTaskCoverageSignal(taskKey: string): TaskEstimatedCostCoverageSignal {
+		const unsupportedAgents = lastResult?.unsupportedAgentIdsByTaskKey?.get(taskKey);
+		return {
+			isBackfillPending: !refreshedOnce || (lastResult?.pendingBackfillTaskKeys?.has(taskKey) ?? false),
+			unsupportedAgentIds: unsupportedAgents ? [...unsupportedAgents].sort() : [],
+			missingTranscriptSessionCount: lastResult?.missingSourceCountByTaskKey?.get(taskKey) ?? 0,
+			unreadableTranscriptSessionCount: lastResult?.unreadableSourceCountByTaskKey?.get(taskKey) ?? 0,
+			oversizedLinesSkipped: lastResult?.oversizedLinesSkippedByTaskKey?.get(taskKey) ?? 0,
+			verifiedReadableSessionIds: lastResult?.verifiedReadableSessionIdsByTaskKey?.get(taskKey),
+			problematicSessionIds: lastResult?.problematicSessionIdsByTaskKey?.get(taskKey),
+		};
+	}
+
 	function readWorkDateResolver(timeZone: string, workDayStartMinuteOfDay: number) {
 		const calendarKey = `${timeZone}|${workDayStartMinuteOfDay}`;
 		let cache = workDatesByCalendar.get(calendarKey);
@@ -304,6 +346,147 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 			if (summaryCache.size >= MAXIMUM_CACHED_SUMMARIES) summaryCache.clear();
 			summaryCache.set(key, { revision, summary });
 			return summary;
+		},
+		getTaskEstimatedCostBatch(request, registeredWorkspaceIds, context) {
+			const nowEpochMs = deps.now();
+			const recentWindowMinutes = request.recentWindowMinutes;
+			if (deps.disabled) {
+				return {
+					status: "disabled",
+					unavailableReason: "token 用量统计已通过 KANBAN_DAILY_WORK_PROGRESS_TOKEN_USAGE_DISABLED 关闭",
+					generatedAtEpochMs: nowEpochMs,
+					recentWindowMinutes,
+					pricingSnapshotAsOfDate: DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE,
+					items: [],
+				};
+			}
+			const opened = ensureDatabase();
+			if (!opened) {
+				return {
+					status: "unavailable",
+					unavailableReason: permanentUnavailableReason ?? transientUnavailableReason ?? "token 用量存储尚未就绪",
+					generatedAtEpochMs: nowEpochMs,
+					recentWindowMinutes,
+					pricingSnapshotAsOfDate: DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE,
+					items: [],
+				};
+			}
+			const registeredSet = new Set(registeredWorkspaceIds);
+			const workspaceIds = (
+				request.workspaceIds === undefined
+					? [...registeredWorkspaceIds]
+					: request.workspaceIds.filter((workspaceId) => registeredSet.has(workspaceId))
+			).sort();
+			const lifetimeRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
+				opened.queryTaskSessionLifetimeAggregates({
+					workspaceIds,
+					attributionScope: "direct_managed_session",
+				}),
+			);
+			const recentMinuteRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
+				opened.queryTaskSessionMinuteAggregates({
+					workspaceIds,
+					fromEpochMs: nowEpochMs - recentWindowMinutes * 60_000 - 60_000,
+					toEpochMs: nowEpochMs + 60_000,
+					attributionScope: "direct_managed_session",
+				}),
+			);
+			const scopedWorkspaceSet = new Set(workspaceIds);
+			const scopedTaskIncarnationCreatedAtByTaskKey: Record<string, number> = {};
+			for (const [taskKey, incarnation] of Object.entries(context.taskIncarnationCreatedAtByTaskKey)) {
+				const separatorIndex = taskKey.indexOf("\0");
+				if (separatorIndex > 0 && scopedWorkspaceSet.has(taskKey.slice(0, separatorIndex))) {
+					scopedTaskIncarnationCreatedAtByTaskKey[taskKey] = incarnation;
+				}
+			}
+			const items = measureDailyWorkProgressSynchronousStage("token_usage_projection", () =>
+				buildTaskEstimatedCostSummaries({
+					lifetimeRows,
+					recentMinuteRows,
+					nowEpochMs,
+					recentWindowMinutes,
+					directManagedSessionsByTaskKey: context.directManagedSessionsByTaskKey,
+					taskIncarnationCreatedAtByTaskKey: scopedTaskIncarnationCreatedAtByTaskKey,
+					coverageSignalByTaskKey: readTaskCoverageSignal,
+					includeSessionBreakdown: false,
+				}),
+			);
+			return {
+				status: "ready",
+				unavailableReason: null,
+				generatedAtEpochMs: nowEpochMs,
+				recentWindowMinutes,
+				pricingSnapshotAsOfDate: DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE,
+				items,
+			};
+		},
+		getTaskEstimatedCostDetail(request, context) {
+			const nowEpochMs = deps.now();
+			const recentWindowMinutes = request.recentWindowMinutes;
+			if (deps.disabled) {
+				return {
+					status: "disabled",
+					unavailableReason: "token 用量统计已通过 KANBAN_DAILY_WORK_PROGRESS_TOKEN_USAGE_DISABLED 关闭",
+					generatedAtEpochMs: nowEpochMs,
+					recentWindowMinutes,
+					pricingSnapshotAsOfDate: DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE,
+					summary: null,
+				};
+			}
+			const opened = ensureDatabase();
+			if (!opened) {
+				return {
+					status: "unavailable",
+					unavailableReason: permanentUnavailableReason ?? transientUnavailableReason ?? "token 用量存储尚未就绪",
+					generatedAtEpochMs: nowEpochMs,
+					recentWindowMinutes,
+					pricingSnapshotAsOfDate: DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE,
+					summary: null,
+				};
+			}
+			const lifetimeRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
+				opened.queryTaskSessionLifetimeAggregates({
+					workspaceIds: [request.workspaceId],
+					taskId: request.taskId,
+					taskIncarnationCreatedAtEpochMs: request.taskIncarnationCreatedAtEpochMs,
+					attributionScope: "direct_managed_session",
+				}),
+			);
+			const recentMinuteRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
+				opened.queryTaskSessionMinuteAggregates({
+					workspaceIds: [request.workspaceId],
+					taskId: request.taskId,
+					taskIncarnationCreatedAtEpochMs: request.taskIncarnationCreatedAtEpochMs,
+					fromEpochMs: nowEpochMs - recentWindowMinutes * 60_000 - 60_000,
+					toEpochMs: nowEpochMs + 60_000,
+					attributionScope: "direct_managed_session",
+				}),
+			);
+			const summaries = measureDailyWorkProgressSynchronousStage("token_usage_projection", () =>
+				buildTaskEstimatedCostSummaries({
+					lifetimeRows,
+					recentMinuteRows,
+					nowEpochMs,
+					recentWindowMinutes,
+					directManagedSessionsByTaskKey: context.directManagedSessionsByTaskKey,
+					taskIncarnationCreatedAtByTaskKey: context.taskIncarnationCreatedAtByTaskKey,
+					coverageSignalByTaskKey: readTaskCoverageSignal,
+					includeSessionBreakdown: true,
+					explicitTargetTask: {
+						workspaceId: request.workspaceId,
+						taskId: request.taskId,
+						taskIncarnationCreatedAtEpochMs: request.taskIncarnationCreatedAtEpochMs,
+					},
+				}),
+			);
+			return {
+				status: "ready",
+				unavailableReason: null,
+				generatedAtEpochMs: nowEpochMs,
+				recentWindowMinutes,
+				pricingSnapshotAsOfDate: DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE,
+				summary: summaries[0] ?? null,
+			};
 		},
 		close() {
 			closed = true;

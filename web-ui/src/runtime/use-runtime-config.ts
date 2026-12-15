@@ -23,6 +23,9 @@ export interface UseRuntimeConfigResult {
 		agentSessionPtyHostEnablementPreference?: "enabled" | "disabled";
 		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
+		codexModelContextWindow?: number | null;
+		codexAutoCompactTokenLimit?: number | null;
+		claudeAutoCompactWindow?: number | null;
 		idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -101,6 +104,10 @@ export function useRuntimeConfig(
 			agentSessionPtyHostEnablementPreference?: "enabled" | "disabled";
 			agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 			antigravityAutoCompactOverride?: string | null;
+			codexModelContextWindow?: number | null;
+			codexAutoCompactTokenLimit?: number | null;
+			claudeAutoCompactWindow?: number | null;
+			idleContextCompaction?: RuntimeIdleContextCompactionConfig;
 			newTaskStartInPlanModeByDefault?: boolean;
 			ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 			shortcuts?: RuntimeProjectShortcut[];

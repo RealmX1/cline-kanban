@@ -14,9 +14,9 @@ import {
 } from "../diagnostics/daily-work-progress-collection-cost-recorder";
 import { createCodexStatisticsVerifiedHistoryReadCache } from "./codex-statistics-verified-history-read-cache";
 import type { DailyWorkProgressNativeSource } from "./daily-work-progress-statistics-store";
-import {
-	DAILY_WORK_PROGRESS_TOKEN_USAGE_RETENTION_DAYS,
-	type DailyWorkProgressTokenUsageDatabase,
+import type {
+	DailyWorkProgressTokenUsageAttributionScope,
+	DailyWorkProgressTokenUsageDatabase,
 } from "./daily-work-progress-token-usage-database";
 import {
 	createEmptyDailyWorkProgressTokenUsageFileCursor,
@@ -48,11 +48,25 @@ function isSupportedTokenUsageSource(source: DailyWorkProgressNativeSource): boo
 	return source.sourceAgentId === "codex" && source.transcriptPath.endsWith(".jsonl.zst");
 }
 
+export function formatTokenUsageTaskKey(workspaceId: string, taskId: string): string {
+	return `${workspaceId}\0${taskId}`;
+}
+
 export interface DailyWorkProgressTokenUsageSourceInventory {
 	sourcesByIdentityKey: Readonly<Record<string, DailyWorkProgressNativeSource>>;
 	activeIdentityKeys: readonly string[];
+	/** 分级回填优先级 2：当前未进入 Done/Trash 列的任务会话，优先于历史归档卡追平。 */
+	nonDoneTaskIdentityKeys?: readonly string[];
+	/** 分级回填优先级 3：近期（如 24h 内）有更新的任务会话，优先于更早归档卡追平。 */
+	recentActivityIdentityKeys?: readonly string[];
+	/** 侧会话不可变诞生时间（仅用于防止 fork 侧会话抢占主会话在分叉前的既有请求归属）。 */
+	sideSessionCreatedAtEpochMsByIdentityKey?: Readonly<Record<string, number>>;
+	/** 当前活跃看板上各任务卡的代次映射，用于判断项目合并迁移方向（防旧项目来源倒迁回旧项目）。 */
+	currentBoardTaskIncarnationCreatedAtByTaskKey?: Readonly<Record<string, number>>;
 	/** 发现阶段即确认无可用逐请求转录的代理（例如 ACP 型 omp、Cursor 等），用于覆盖提示。 */
 	unsupportedAgentIdsByWorkspaceId?: Readonly<Record<string, readonly string[]>>;
+	/** 按任务维度的已知不支持逐请求 token 的代理，用于单卡覆盖度。 */
+	unsupportedAgentIdsByTaskKey?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface DailyWorkProgressTokenUsageCollectionResult {
@@ -65,17 +79,32 @@ export interface DailyWorkProgressTokenUsageCollectionResult {
 	oversizedLinesSkippedByWorkspaceId: Map<string, number>;
 	unreadableSourceCountByWorkspaceId: Map<string, number>;
 	missingSourceCountByWorkspaceId: Map<string, number>;
+	/** 单任务维度的精确覆盖度与回填状态，避免远古归档卡拖累当前活跃卡片的判断。 */
+	pendingBackfillTaskKeys?: Set<string>;
+	unsupportedAgentIdsByTaskKey?: Map<string, Set<string>>;
+	oversizedLinesSkippedByTaskKey?: Map<string, number>;
+	unreadableSourceCountByTaskKey?: Map<string, number>;
+	missingSourceCountByTaskKey?: Map<string, number>;
+	/** 已实际核验可读（未缺失、未读错）的直接管理会话 ID，按 taskKey 索引。 */
+	verifiedReadableSessionIdsByTaskKey?: Map<string, Set<string>>;
+	/** 已知缺失或不可读的直接管理会话 ID，按 taskKey 索引。 */
+	problematicSessionIdsByTaskKey?: Map<string, Set<string>>;
 }
 
 export type DailyWorkProgressTokenUsageCollector = (
 	inventory: DailyWorkProgressTokenUsageSourceInventory,
 ) => Promise<DailyWorkProgressTokenUsageCollectionResult>;
 
+interface SourceFileDescriptor {
+	filePath: string;
+	attributionScope: DailyWorkProgressTokenUsageAttributionScope;
+}
+
 interface SourceFileList {
 	/** Claude：subagents 目录的 mtime；Codex：主转录路径与列举时刻。 */
 	signature: string;
 	discoveredAtEpochMs: number;
-	filePaths: string[];
+	files: SourceFileDescriptor[];
 }
 type SourceProblem = "missing" | "unreadable";
 
@@ -106,11 +135,14 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 	// 缺失或读取失败的来源：留在轮转里重试，但不占待回填的优先名额，也不让「回填中」常驻。
 	const problemsByIdentityKey = new Map<string, SourceProblem>();
 	// 按文件记住跳过的超长行数，覆盖提示不随本轮轮转到哪些来源而闪烁。
-	const oversizedLinesSkippedByFilePath = new Map<string, { workspaceId: string; count: number }>();
+	const oversizedLinesSkippedByFilePath = new Map<string, { workspaceId: string; taskKey: string; count: number }>();
 	let rotationOffset = 0;
 	let lastPrunedAtEpochMs = -Infinity;
 
-	async function listSourceFiles(identityKey: string, source: DailyWorkProgressNativeSource): Promise<string[]> {
+	async function listSourceFiles(
+		identityKey: string,
+		source: DailyWorkProgressNativeSource,
+	): Promise<SourceFileDescriptor[]> {
 		const mainPath = resolve(source.transcriptPath);
 		const cached = fileListsByIdentityKey.get(identityKey);
 		if (source.sourceAgentId === "claude") {
@@ -118,31 +150,28 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			const subagentDirectory = resolveClaudeSubagentTranscriptDirectoryPath(source.transcriptPath);
 			const directoryStats = await stat(subagentDirectory).catch(() => null);
 			const signature = directoryStats ? `${directoryStats.ino}:${directoryStats.mtimeMs}` : "none";
-			if (cached?.signature === signature) return cached.filePaths;
-			const filePaths = [mainPath];
+			if (cached?.signature === signature) return cached.files;
+			const files: SourceFileDescriptor[] = [{ filePath: mainPath, attributionScope: "direct_managed_session" }];
 			if (directoryStats)
 				for (const name of (await readdir(subagentDirectory)).sort())
-					if (name.startsWith("agent-") && name.endsWith(".jsonl")) filePaths.push(join(subagentDirectory, name));
-			fileListsByIdentityKey.set(identityKey, { signature, discoveredAtEpochMs: now(), filePaths });
-			return filePaths;
+					if (name.startsWith("agent-") && name.endsWith(".jsonl"))
+						files.push({ filePath: join(subagentDirectory, name), attributionScope: "agent_spawned_subagent" });
+			fileListsByIdentityKey.set(identityKey, { signature, discoveredAtEpochMs: now(), files });
+			return files;
 		}
 		if (source.sourceAgentId === "antigravity") {
-			const filePaths = [mainPath];
+			const files: SourceFileDescriptor[] = [{ filePath: mainPath, attributionScope: "direct_managed_session" }];
 			const homeDirectoryPath = deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
 				mainPath,
 				source.nativeSessionId,
 			);
-			if (!homeDirectoryPath) return filePaths;
+			if (!homeDirectoryPath) return files;
 			const visitedConversationIds = new Set<string>([source.nativeSessionId.toLowerCase()]);
-			const seenFilePaths = new Set<string>(filePaths);
-			for (
-				let index = 0;
-				index < filePaths.length && filePaths.length < MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE;
-				index++
-			) {
-				const cursor = readCursor(deps.database.readCursorJson(filePaths[index] as string));
+			const seenFilePaths = new Set<string>([mainPath]);
+			for (let index = 0; index < files.length && files.length < MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE; index++) {
+				const cursor = readCursor(deps.database.readCursorJson((files[index] as SourceFileDescriptor).filePath));
 				for (const childId of cursor.discoveredAntigravitySubagentIds) {
-					if (filePaths.length >= MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE) break;
+					if (files.length >= MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE) break;
 					const normalizedChildId = childId.toLowerCase();
 					if (visitedConversationIds.has(normalizedChildId)) continue;
 					visitedConversationIds.add(normalizedChildId);
@@ -154,10 +183,10 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 					const resolvedChildPath = resolve(childPath);
 					if (seenFilePaths.has(resolvedChildPath)) continue;
 					seenFilePaths.add(resolvedChildPath);
-					filePaths.push(resolvedChildPath);
+					files.push({ filePath: resolvedChildPath, attributionScope: "agent_spawned_subagent" });
 				}
 			}
-			return filePaths;
+			return files;
 		}
 		if (source.sourceAgentId === "kimi") {
 			if (
@@ -168,8 +197,9 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 				const agentsDirectory = dirname(dirname(mainPath));
 				const directoryStats = await stat(agentsDirectory).catch(() => null);
 				const signature = directoryStats ? `${mainPath}:${directoryStats.ino}:${directoryStats.mtimeMs}` : mainPath;
-				if (cached?.signature === signature) return cached.filePaths;
-				const filePaths = [mainPath];
+				if (cached?.signature === signature) return cached.files;
+				const files: SourceFileDescriptor[] = [{ filePath: mainPath, attributionScope: "direct_managed_session" }];
+				const seenFilePaths = new Set<string>([mainPath]);
 				let anySubagentMissingWire = false;
 				if (directoryStats?.isDirectory()) {
 					// 读取失败直接抛出，避免瞬时错误把空列表缓存成「没有子代理」。
@@ -179,37 +209,53 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 						const candidate = resolve(join(agentsDirectory, entry.name, "wire.jsonl"));
 						const candidateStats = await stat(candidate).catch(() => null);
 						if (candidateStats?.isFile()) {
-							if (!filePaths.includes(candidate)) filePaths.push(candidate);
+							if (!seenFilePaths.has(candidate)) {
+								seenFilePaths.add(candidate);
+								files.push({ filePath: candidate, attributionScope: "agent_spawned_subagent" });
+							}
 						} else {
 							anySubagentMissingWire = true;
 						}
 					}
 				}
 				if (!anySubagentMissingWire)
-					fileListsByIdentityKey.set(identityKey, { signature, discoveredAtEpochMs: now(), filePaths });
-				return filePaths;
+					fileListsByIdentityKey.set(identityKey, { signature, discoveredAtEpochMs: now(), files });
+				return files;
 			}
-			return [mainPath];
+			return [{ filePath: mainPath, attributionScope: "direct_managed_session" }];
 		}
-		if (source.sourceAgentId === "omp") return [mainPath];
+		if (source.sourceAgentId === "omp") return [{ filePath: mainPath, attributionScope: "direct_managed_session" }];
 		// Codex 续接时来源清单的转录路径换到新分段：路径变化或超过列举间隔就重新列举全部分段。
 		if (cached?.signature === mainPath && now() - cached.discoveredAtEpochMs < CODEX_SEGMENT_DISCOVERY_INTERVAL_MS)
-			return cached.filePaths;
-		const filePaths = [mainPath];
+			return cached.files;
+		const files: SourceFileDescriptor[] = [{ filePath: mainPath, attributionScope: "direct_managed_session" }];
+		const seenFilePaths = new Set<string>([mainPath]);
 		const root = codexTranscriptNativeStorageRoot(source.transcriptPath);
 		if (root) {
 			// 列举失败直接抛出：不能把空清单缓存成「没有其他分段」。
 			const segments = await measureDailyWorkProgressAsynchronousStage("codex_directory_discovery", () =>
 				codexSegmentListing.listSegmentPaths(root, source.nativeSessionId),
 			);
-			for (const segment of segments.sort())
-				if (!filePaths.includes(resolve(segment))) filePaths.push(resolve(segment));
+			for (const segment of segments.sort()) {
+				const resolvedSegment = resolve(segment);
+				if (!seenFilePaths.has(resolvedSegment)) {
+					seenFilePaths.add(resolvedSegment);
+					files.push({ filePath: resolvedSegment, attributionScope: "direct_managed_session" });
+				}
+			}
 		}
-		fileListsByIdentityKey.set(identityKey, { signature: mainPath, discoveredAtEpochMs: now(), filePaths });
-		return filePaths;
+		fileListsByIdentityKey.set(identityKey, { signature: mainPath, discoveredAtEpochMs: now(), files });
+		return files;
 	}
 
 	return async (inventory) => {
+		const pendingBackfillTaskKeys = new Set<string>();
+		const unsupportedAgentIdsByTaskKey = new Map<string, Set<string>>();
+		const oversizedLinesSkippedByTaskKey = new Map<string, number>();
+		const unreadableSourceCountByTaskKey = new Map<string, number>();
+		const missingSourceCountByTaskKey = new Map<string, number>();
+		const verifiedReadableSessionIdsByTaskKey = new Map<string, Set<string>>();
+		const problematicSessionIdsByTaskKey = new Map<string, Set<string>>();
 		const result: DailyWorkProgressTokenUsageCollectionResult = {
 			insertedRequestCount: 0,
 			earliestInsertedOccurredAtEpochMs: null,
@@ -218,12 +264,25 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			oversizedLinesSkippedByWorkspaceId: new Map(),
 			unreadableSourceCountByWorkspaceId: new Map(),
 			missingSourceCountByWorkspaceId: new Map(),
+			pendingBackfillTaskKeys,
+			unsupportedAgentIdsByTaskKey,
+			oversizedLinesSkippedByTaskKey,
+			unreadableSourceCountByTaskKey,
+			missingSourceCountByTaskKey,
+			verifiedReadableSessionIdsByTaskKey,
+			problematicSessionIdsByTaskKey,
 		};
 		for (const [workspaceId, agentIds] of Object.entries(inventory.unsupportedAgentIdsByWorkspaceId ?? {})) {
 			if (agentIds.length === 0) continue;
 			const unsupported = result.unsupportedAgentIdsByWorkspaceId.get(workspaceId) ?? new Set<string>();
 			for (const agentId of agentIds) unsupported.add(agentId);
 			result.unsupportedAgentIdsByWorkspaceId.set(workspaceId, unsupported);
+		}
+		for (const [taskKey, agentIds] of Object.entries(inventory.unsupportedAgentIdsByTaskKey ?? {})) {
+			if (agentIds.length === 0) continue;
+			const unsupported = unsupportedAgentIdsByTaskKey.get(taskKey) ?? new Set<string>();
+			for (const agentId of agentIds) unsupported.add(agentId);
+			unsupportedAgentIdsByTaskKey.set(taskKey, unsupported);
 		}
 		const allKeys = Object.keys(inventory.sourcesByIdentityKey).sort();
 		for (const key of allKeys) {
@@ -232,6 +291,10 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 				const unsupported = result.unsupportedAgentIdsByWorkspaceId.get(source.workspaceId) ?? new Set<string>();
 				unsupported.add(source.sourceAgentId);
 				result.unsupportedAgentIdsByWorkspaceId.set(source.workspaceId, unsupported);
+				const taskKey = formatTokenUsageTaskKey(source.workspaceId, source.taskId);
+				const taskUnsupported = unsupportedAgentIdsByTaskKey.get(taskKey) ?? new Set<string>();
+				taskUnsupported.add(source.sourceAgentId);
+				unsupportedAgentIdsByTaskKey.set(taskKey, taskUnsupported);
 			}
 		}
 		const supportedKeys = allKeys.filter((key) => {
@@ -239,29 +302,54 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			return source !== undefined && isSupportedTokenUsageSource(source);
 		});
 		const supportedKeySet = new Set(supportedKeys);
-		const incompleteKeys = supportedKeys.filter(
-			(key) => !completeIdentityKeys.has(key) && !problemsByIdentityKey.has(key),
+		const nonDoneKeySet = new Set(inventory.nonDoneTaskIdentityKeys ?? []);
+		const recentActivityKeySet = new Set(inventory.recentActivityIdentityKeys ?? []);
+		const mergedSideSessionBounds = await deps.database.syncSideSessionOriginBounds(
+			inventory.sideSessionCreatedAtEpochMsByIdentityKey ?? {},
 		);
+		// 分级优先回填：① 活跃会话 → ② 非 Done 未归档任务 → ③ 近期活跃任务 → ④ 历史 Done 归档任务；
+		// 同级别内主会话优先于侧会话，防止 fork 侧会话先读占去父会话既有请求归属。
+		const isSideSessionKey = (key: string): number => {
+			const source = inventory.sourcesByIdentityKey[key];
+			if (!source) return 1;
+			if (mergedSideSessionBounds[key] !== undefined) return 1;
+			return source.kanbanConversationSessionId && source.kanbanConversationSessionId !== source.taskId ? 1 : 0;
+		};
+		const comparePrimaryFirst = (left: string, right: string): number =>
+			isSideSessionKey(left) - isSideSessionKey(right) || (left < right ? -1 : left > right ? 1 : 0);
+		const incompleteKeys = supportedKeys
+			.filter((key) => !completeIdentityKeys.has(key) && !problemsByIdentityKey.has(key))
+			.sort((left, right) => {
+				const rank = (key: string): number => (nonDoneKeySet.has(key) ? 0 : recentActivityKeySet.has(key) ? 1 : 2);
+				return rank(left) - rank(right) || comparePrimaryFirst(left, right);
+			});
+		// 轮转队列必须保持轮转顺序，绝不重排，避免第 9 个之后的来源被永久饿死。
 		const rotated = [...supportedKeys.slice(rotationOffset), ...supportedKeys.slice(0, rotationOffset)];
 		rotationOffset = (rotationOffset + MAXIMUM_ROTATED_SOURCES_PER_ROUND) % Math.max(supportedKeys.length, 1);
 		const selectedKeys = [
 			...new Set([
-				...inventory.activeIdentityKeys.filter((key) => supportedKeySet.has(key)),
+				...inventory.activeIdentityKeys.filter((key) => supportedKeySet.has(key)).sort(comparePrimaryFirst),
 				...incompleteKeys.slice(0, MAXIMUM_PRIORITIZED_INCOMPLETE_SOURCES_PER_ROUND),
 				...rotated.slice(0, MAXIMUM_ROTATED_SOURCES_PER_ROUND),
 			]),
 		];
-		const retentionStartEpochMs = now() - (DAILY_WORK_PROGRESS_TOKEN_USAGE_RETENTION_DAYS - 2) * 86_400_000;
+		const currentBoardIncarnations = inventory.currentBoardTaskIncarnationCreatedAtByTaskKey;
 		let remainingBytes = maximumBytesPerRound;
 		for (const key of selectedKeys) {
 			if (remainingBytes <= 0) break;
 			const source = inventory.sourcesByIdentityKey[key];
 			if (!source) continue;
 			const sourceAgentId = source.sourceAgentId as DailyWorkProgressTokenUsageTranscriptAgentId;
+			const taskKey = formatTokenUsageTaskKey(source.workspaceId, source.taskId);
+			const sideSessionCreatedAtEpochMs = mergedSideSessionBounds[key];
+			const effectiveSourceOriginEpochMs = Math.max(
+				source.taskIncarnationCreatedAtEpochMs,
+				sideSessionCreatedAtEpochMs ?? 0,
+			);
 			const effectiveTaskCreatedAtEpochMs =
 				sourceAgentId === "antigravity"
-					? alignEpochMsFloorToAntigravitySecondPrecision(source.taskIncarnationCreatedAtEpochMs)
-					: source.taskIncarnationCreatedAtEpochMs;
+					? alignEpochMsFloorToAntigravitySecondPrecision(effectiveSourceOriginEpochMs)
+					: effectiveSourceOriginEpochMs;
 			const antigravityHomeDirectoryPath =
 				sourceAgentId === "antigravity"
 					? deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
@@ -272,14 +360,33 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			let sourceComplete = true;
 			let problem: SourceProblem | null = null;
 			try {
-				const filePaths = [...(await listSourceFiles(key, source))];
-				const seenFilePaths = new Set(filePaths);
+				const files = [...(await listSourceFiles(key, source))];
+				const seenFilePaths = new Set(files.map((item) => item.filePath));
 				const seenAntigravityConversationIds = new Set<string>([source.nativeSessionId.toLowerCase()]);
-				for (let fileIndex = 0; fileIndex < filePaths.length; fileIndex++) {
-					const filePath = filePaths[fileIndex] as string;
+				for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+					const { filePath, attributionScope } = files[fileIndex] as SourceFileDescriptor;
 					if (remainingBytes <= 0) {
 						sourceComplete = false;
 						break;
+					}
+					const canRebindToCurrentTarget =
+						!currentBoardIncarnations ||
+						currentBoardIncarnations[taskKey] === source.taskIncarnationCreatedAtEpochMs;
+					if (
+						canRebindToCurrentTarget &&
+						(await deps.database.rebindSourceFileWorkspaceIfMoved({
+							sourceFilePath: filePath,
+							workspaceId: source.workspaceId,
+							taskId: source.taskId,
+							taskIncarnationCreatedAtEpochMs: source.taskIncarnationCreatedAtEpochMs,
+							nowEpochMs: now(),
+							isOldWorkspaceStillOwningTask: currentBoardIncarnations
+								? (oldWorkspaceId, taskId, incarnation) =>
+										currentBoardIncarnations[formatTokenUsageTaskKey(oldWorkspaceId, taskId)] === incarnation
+								: undefined,
+						}))
+					) {
+						result.insertedRequestCount += 1;
 					}
 					const expectedCursorJson = deps.database.readCursorJson(filePath);
 					const previousCursor = readCursor(expectedCursorJson);
@@ -290,7 +397,8 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 							nativeSessionId: source.nativeSessionId,
 							cursor: previousCursor,
 							maximumBytes: Math.min(remainingBytes, MAXIMUM_TRANSCRIPT_BYTES_PER_FILE_PER_ROUND),
-							notBeforeEpochMs: Math.max(effectiveTaskCreatedAtEpochMs, retentionStartEpochMs),
+							// 长寿任务生命周期表不受 402 天全局保留期截断，数据库层在入库时分流全局表与生命周期表。
+							notBeforeEpochMs: effectiveTaskCreatedAtEpochMs,
 							subagentNotBeforeEpochMs: effectiveTaskCreatedAtEpochMs,
 							readWindowBytes: deps.readWindowBytes,
 						}),
@@ -305,6 +413,7 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 					if (read.cursor.oversizedLinesSkipped > 0)
 						oversizedLinesSkippedByFilePath.set(filePath, {
 							workspaceId: source.workspaceId,
+							taskKey,
 							count: read.cursor.oversizedLinesSkipped,
 						});
 					else oversizedLinesSkippedByFilePath.delete(filePath);
@@ -316,6 +425,10 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 								expectedCursorJson,
 								nextCursorJson,
 								workspaceId: source.workspaceId,
+								taskId: source.taskId,
+								taskIncarnationCreatedAtEpochMs: source.taskIncarnationCreatedAtEpochMs,
+								conversationSessionId: source.kanbanConversationSessionId ?? source.taskId,
+								attributionScope,
 								requests: read.requests,
 								nowEpochMs: now(),
 							}),
@@ -342,7 +455,7 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 							previousCursor.discoveredAntigravitySubagentIds.map((id) => id.toLowerCase()),
 						);
 						for (const childId of read.cursor.discoveredAntigravitySubagentIds) {
-							if (filePaths.length >= MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE) break;
+							if (files.length >= MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE) break;
 							const normalizedChildId = childId.toLowerCase();
 							if (
 								previouslyDiscovered.has(normalizedChildId) ||
@@ -358,7 +471,7 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 							const resolvedChildPath = resolve(childPath);
 							if (seenFilePaths.has(resolvedChildPath)) continue;
 							seenFilePaths.add(resolvedChildPath);
-							filePaths.push(resolvedChildPath);
+							files.push({ filePath: resolvedChildPath, attributionScope: "agent_spawned_subagent" });
 						}
 					}
 					await setImmediate();
@@ -378,13 +491,34 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 		for (const key of supportedKeys) {
 			const source = inventory.sourcesByIdentityKey[key];
 			if (!source) continue;
+			const taskKey = formatTokenUsageTaskKey(source.workspaceId, source.taskId);
+			const sessionId = source.kanbanConversationSessionId ?? source.taskId;
 			const problem = problemsByIdentityKey.get(key);
-			if (problem === "missing") addCount(result.missingSourceCountByWorkspaceId, source.workspaceId);
-			else if (problem === "unreadable") addCount(result.unreadableSourceCountByWorkspaceId, source.workspaceId);
-			else if (!completeIdentityKeys.has(key)) result.hasPendingBackfill = true;
+			if (problem === "missing") {
+				addCount(result.missingSourceCountByWorkspaceId, source.workspaceId);
+				addCount(missingSourceCountByTaskKey, taskKey);
+				const problematic = problematicSessionIdsByTaskKey.get(taskKey) ?? new Set<string>();
+				problematic.add(sessionId);
+				problematicSessionIdsByTaskKey.set(taskKey, problematic);
+			} else if (problem === "unreadable") {
+				addCount(result.unreadableSourceCountByWorkspaceId, source.workspaceId);
+				addCount(unreadableSourceCountByTaskKey, taskKey);
+				const problematic = problematicSessionIdsByTaskKey.get(taskKey) ?? new Set<string>();
+				problematic.add(sessionId);
+				problematicSessionIdsByTaskKey.set(taskKey, problematic);
+			} else if (!completeIdentityKeys.has(key)) {
+				result.hasPendingBackfill = true;
+				pendingBackfillTaskKeys.add(taskKey);
+			} else {
+				const verified = verifiedReadableSessionIdsByTaskKey.get(taskKey) ?? new Set<string>();
+				verified.add(sessionId);
+				verifiedReadableSessionIdsByTaskKey.set(taskKey, verified);
+			}
 		}
-		for (const { workspaceId, count } of oversizedLinesSkippedByFilePath.values())
+		for (const { workspaceId, taskKey, count } of oversizedLinesSkippedByFilePath.values()) {
 			addCount(result.oversizedLinesSkippedByWorkspaceId, workspaceId, count);
+			addCount(oversizedLinesSkippedByTaskKey, taskKey, count);
+		}
 		if (now() - lastPrunedAtEpochMs >= PRUNE_INTERVAL_MS) {
 			lastPrunedAtEpochMs = now();
 			await measureDailyWorkProgressAsynchronousStage("token_usage_database_write", () =>

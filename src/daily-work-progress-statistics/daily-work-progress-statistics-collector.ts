@@ -24,6 +24,7 @@ import {
 } from "../state/workspace-state";
 import { createCodexStatisticsVerifiedHistoryReadCache } from "./codex-statistics-verified-history-read-cache";
 import type { DailyWorkProgressStatisticsStore } from "./daily-work-progress-statistics-store";
+import { formatTokenUsageTaskKey } from "./daily-work-progress-token-usage-collector";
 import { createProgrammaticPromptReceiptTimeIndex } from "./programmatic-prompt-receipt-time-index";
 import {
 	createProgrammaticPromptReceiptWorkspaceReadCache,
@@ -35,14 +36,33 @@ import {
 	readTaskUserPromptStatisticsTranscriptIncrement,
 } from "./task-user-prompt-statistics-transcript-reader";
 
+export interface DailyWorkProgressTaskDirectManagedSessionMetadata {
+	conversationSessionId: string;
+	role: "main" | "former_main" | "task_collaborator" | "by_the_way" | "unknown";
+	agentId: string;
+	hasVerifiedTranscript: boolean;
+}
+
 export interface DailyWorkProgressCollectionResult {
 	projects: RuntimeDailyWorkProgressSummary["projects"];
 	liveFactEventIds: string[];
 	hasPendingHistoricalReads: boolean;
 	/** 最近一次发现轮次里仍是活会话的来源；token 采集用它优先读取。 */
 	activeSourceIdentityKeys?: string[];
+	/** 分级优先回填：非 Done/Trash 列任务来源。 */
+	nonDoneTaskIdentityKeys?: string[];
+	/** 分级优先回填：近 24h 内有活动的任务来源。 */
+	recentActivityIdentityKeys?: string[];
+	/** 侧会话不可变诞生时刻（防止 fork 侧会话抢占父历史归属）。 */
+	sideSessionCreatedAtEpochMsByIdentityKey?: Record<string, number>;
 	/** 本轮发现的缺少可核验原生转录且暂不支持逐请求 token 统计的代理（如 ACP 型 omp、Cursor 等）。 */
 	unsupportedTokenUsageAgentIdsByWorkspaceId?: Record<string, string[]>;
+	/** 单任务维度的不支持代理列表。 */
+	unsupportedTokenUsageAgentIdsByTaskKey?: Record<string, string[]>;
+	/** 单任务当前已发现的直接管理会话元数据，用于估算成本覆盖度与按会话拆解。 */
+	directManagedSessionsByTaskKey?: Record<string, DailyWorkProgressTaskDirectManagedSessionMetadata[]>;
+	/** 当前看板卡片的 taskIncarnationCreatedAt 映射，按 `${workspaceId}\0${taskId}` 索引。 */
+	taskIncarnationCreatedAtByTaskKey?: Record<string, number>;
 	/** 升级重扫期间因命中程序化回执而撤回的历史误计事实数。 */
 	retractedFactCount?: number;
 }
@@ -54,6 +74,7 @@ const taskKey = (workspaceId: string, taskId: string) => JSON.stringify([workspa
 export function applyCommittedLedgerEventToDailyWorkProgressStatistics(
 	state: DailyWorkProgressStatisticsStore,
 	event: CommittedInterWorkUnitRelationLedgerEvent,
+	sideSessionCreatedAtByIdentityKey?: Record<string, number>,
 ): string | null {
 	const workspaceId = event.subjectWorkspaceId;
 	if (!workspaceId) return null;
@@ -99,14 +120,23 @@ export function applyCommittedLedgerEventToDailyWorkProgressStatistics(
 			typeof sourceAgentId === "string" &&
 			typeof nativeSessionId === "string" &&
 			typeof transcriptPath === "string"
-		)
-			state.nativeSourcesByIdentityKey[JSON.stringify([workspaceId, sourceAgentId, nativeSessionId])] = {
+		) {
+			const identityKey = JSON.stringify([workspaceId, sourceAgentId, nativeSessionId]);
+			state.nativeSourcesByIdentityKey[identityKey] = {
 				...task,
 				sourceAgentId,
 				nativeSessionId,
 				transcriptPath,
 				kanbanConversationSessionId: event.subjectTaskId ?? task.taskId,
 			};
+			if (
+				sideSessionCreatedAtByIdentityKey &&
+				typeof metadata?.sideSessionCreatedAt === "number" &&
+				Number.isFinite(metadata.sideSessionCreatedAt)
+			) {
+				sideSessionCreatedAtByIdentityKey[identityKey] = metadata.sideSessionCreatedAt;
+			}
+		}
 	}
 	if (
 		event.eventFamily !== "task_mutation_event" ||
@@ -172,7 +202,14 @@ export function createDailyWorkProgressStatisticsCollector(
 	let lastWorkspaceDiscoveryAt = -Infinity;
 	let sourceRoundRobinOffset = 0;
 	let activeIdentityKeys = new Set<string>();
+	let nonDoneTaskIdentityKeys = new Set<string>();
+	let recentActivityIdentityKeys = new Set<string>();
+	let sideSessionCreatedAtEpochMsByIdentityKey: Record<string, number> = {};
+	const ledgerSideSessionCreatedAtByIdentityKey: Record<string, number> = {};
 	let unsupportedTokenUsageAgentIdsByWorkspaceId: Record<string, string[]> = {};
+	let unsupportedTokenUsageAgentIdsByTaskKey: Record<string, string[]> = {};
+	let directManagedSessionsByTaskKey: Record<string, DailyWorkProgressTaskDirectManagedSessionMetadata[]> = {};
+	let taskIncarnationCreatedAtByTaskKey: Record<string, number> = {};
 	const temporarilyUnreadableSourceKeys = new Set<string>();
 	// 记住已由确认送达回执撤回的程序化提交，避免跨项目复用同一原生转录时另一来源把它重新写成真人输入。
 	const retractedProgrammaticEventIds = new Set<string>();
@@ -187,10 +224,22 @@ export function createDailyWorkProgressStatisticsCollector(
 			);
 			projects = entries.map((entry) => ({ workspaceId: entry.workspaceId, projectName: basename(entry.repoPath) }));
 			activeIdentityKeys = new Set();
+			nonDoneTaskIdentityKeys = new Set();
+			recentActivityIdentityKeys = new Set();
+			const nextSideSessionCreatedAtEpochMsByIdentityKey: Record<string, number> = {};
 			const nextUnsupportedTokenUsageAgentIdsByWorkspaceId: Record<string, string[]> = {};
+			const nextUnsupportedTokenUsageAgentIdsByTaskKey: Record<string, string[]> = {};
+			const nextDirectManagedSessionsByTaskKey: Record<string, DailyWorkProgressTaskDirectManagedSessionMetadata[]> =
+				{};
+			const nextTaskIncarnationCreatedAtByTaskKey: Record<string, number> = {};
+			const recentCutoffEpochMs = now() - 24 * 3_600_000;
 			for (const entry of entries) {
 				const warnings: string[] = [];
 				const unsupportedTokenUsageAgents = new Set<string>();
+				const unsupportedTokenUsageAgentsByTask = new Map<string, Set<string>>();
+				const mainConversationSessionIdByTaskId = new Map<string, string>();
+				const nonDoneTaskIds = new Set<string>();
+				const cardUpdatedAtByTaskId = new Map<string, number>();
 				state.workspacePromptSourceInventoryDiscoveryCompleted[entry.workspaceId] = false;
 				try {
 					const [board, summaries, injections] = await Promise.all([
@@ -215,7 +264,12 @@ export function createDailyWorkProgressStatisticsCollector(
 								taskIncarnationCreatedAtEpochMs: card.createdAt,
 								taskTitle: card.title,
 							};
+							const tokenTaskKey = formatTokenUsageTaskKey(entry.workspaceId, card.id);
+							nextTaskIncarnationCreatedAtByTaskKey[tokenTaskKey] = card.createdAt;
 							const mainConversationSessionId = card.mainTaskConversationSessionId ?? card.id;
+							mainConversationSessionIdByTaskId.set(card.id, mainConversationSessionId);
+							if (column.id !== "trash") nonDoneTaskIds.add(card.id);
+							cardUpdatedAtByTaskId.set(card.id, card.updatedAt);
 							if (
 								card.mostRecentlyLaunchedAgentSessionAgentId &&
 								!summaries[mainConversationSessionId] &&
@@ -233,6 +287,19 @@ export function createDailyWorkProgressStatisticsCollector(
 						const owner = summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId;
 						const task = state.tasksByWorkspaceAndTaskKey[taskKey(entry.workspaceId, owner)];
 						if (!task) continue;
+						const tokenTaskKey = formatTokenUsageTaskKey(entry.workspaceId, owner);
+						const mainSessionId = mainConversationSessionIdByTaskId.get(owner) ?? owner;
+						const sessionRole: DailyWorkProgressTaskDirectManagedSessionMetadata["role"] =
+							summary.taskId === mainSessionId
+								? "main"
+								: summary.taskConversationSessionMetadata?.taskConversationSessionHasHeldMainResponsibility
+									? "former_main"
+									: summary.taskConversationSessionMetadata?.taskConversationSessionRole ===
+											"task_collaborator"
+										? "task_collaborator"
+										: summary.taskConversationSessionMetadata?.taskConversationSessionRole === "by_the_way"
+											? "by_the_way"
+											: "unknown";
 						const identity = summary.agentNativeConversationSessionIdentity;
 						const resolvedTranscriptPath =
 							identity?.sourceAgentId === "antigravity" && !identity.transcriptPath
@@ -242,6 +309,14 @@ export function createDailyWorkProgressStatisticsCollector(
 								: identity?.sourceAgentId === "kimi" && !identity.transcriptPath
 									? await resolveExactKimiMainWirePath({ summary }).catch(() => null)
 									: identity?.transcriptPath;
+						const sessionList = nextDirectManagedSessionsByTaskKey[tokenTaskKey] ?? [];
+						sessionList.push({
+							conversationSessionId: summary.taskId,
+							role: sessionRole,
+							agentId: identity?.sourceAgentId ?? summary.agentId ?? "unknown",
+							hasVerifiedTranscript: Boolean(identity && resolvedTranscriptPath),
+						});
+						nextDirectManagedSessionsByTaskKey[tokenTaskKey] = sessionList;
 						if (!identity || !resolvedTranscriptPath) {
 							warnings.push("部分已启动任务缺少可确认的原生转录");
 							const candidateAgentId = identity?.sourceAgentId ?? summary.agentId;
@@ -249,8 +324,13 @@ export function createDailyWorkProgressStatisticsCollector(
 								candidateAgentId &&
 								(summary.sessionTransport === "acp_stdio_subprocess" ||
 									!TOKEN_USAGE_SUPPORTED_TRANSCRIPT_AGENT_IDS.has(candidateAgentId))
-							)
+							) {
 								unsupportedTokenUsageAgents.add(candidateAgentId);
+								const taskUnsupported =
+									unsupportedTokenUsageAgentsByTask.get(tokenTaskKey) ?? new Set<string>();
+								taskUnsupported.add(candidateAgentId);
+								unsupportedTokenUsageAgentsByTask.set(tokenTaskKey, taskUnsupported);
+							}
 							continue;
 						}
 						const key = JSON.stringify([entry.workspaceId, identity.sourceAgentId, identity.nativeSessionId]);
@@ -271,7 +351,18 @@ export function createDailyWorkProgressStatisticsCollector(
 									...sourceNativeConversationIdentityFields,
 									kanbanConversationSessionId: summary.taskId,
 								};
+						const sideSessionCreatedAt = summary.taskConversationSessionMetadata?.sideSessionCreatedAt;
+						if (typeof sideSessionCreatedAt === "number" && Number.isFinite(sideSessionCreatedAt)) {
+							nextSideSessionCreatedAtEpochMsByIdentityKey[key] = sideSessionCreatedAt;
+						}
 						if (summary.liveness === "live") activeIdentityKeys.add(key);
+						if (nonDoneTaskIds.has(owner)) nonDoneTaskIdentityKeys.add(key);
+						const lastActivityAt = Math.max(
+							cardUpdatedAtByTaskId.get(owner) ?? 0,
+							summary.updatedAt ?? 0,
+							summary.lastOutputAt ?? 0,
+						);
+						if (lastActivityAt >= recentCutoffEpochMs) recentActivityIdentityKeys.add(key);
 					}
 					state.workspacePromptSourceInventoryDiscoveryCompleted[entry.workspaceId] = true;
 				} catch {
@@ -282,9 +373,15 @@ export function createDailyWorkProgressStatisticsCollector(
 					nextUnsupportedTokenUsageAgentIdsByWorkspaceId[entry.workspaceId] = [
 						...unsupportedTokenUsageAgents,
 					].sort();
+				for (const [tokenTaskKey, agentSet] of unsupportedTokenUsageAgentsByTask)
+					if (agentSet.size > 0) nextUnsupportedTokenUsageAgentIdsByTaskKey[tokenTaskKey] = [...agentSet].sort();
 				await setImmediate();
 			}
+			sideSessionCreatedAtEpochMsByIdentityKey = nextSideSessionCreatedAtEpochMsByIdentityKey;
 			unsupportedTokenUsageAgentIdsByWorkspaceId = nextUnsupportedTokenUsageAgentIdsByWorkspaceId;
+			unsupportedTokenUsageAgentIdsByTaskKey = nextUnsupportedTokenUsageAgentIdsByTaskKey;
+			directManagedSessionsByTaskKey = nextDirectManagedSessionsByTaskKey;
+			taskIncarnationCreatedAtByTaskKey = nextTaskIncarnationCreatedAtByTaskKey;
 			lastWorkspaceDiscoveryAt = now();
 		}
 		try {
@@ -296,7 +393,11 @@ export function createDailyWorkProgressStatisticsCollector(
 							limit: 500,
 						});
 						for (const event of events) {
-							const eventId = applyCommittedLedgerEventToDailyWorkProgressStatistics(state, event);
+							const eventId = applyCommittedLedgerEventToDailyWorkProgressStatistics(
+								state,
+								event,
+								ledgerSideSessionCreatedAtByIdentityKey,
+							);
 							if (eventId && event.occurredAt >= startedAt) liveFactEventIds.push(eventId);
 							state.ledgerCursor = event.globalCommittedEventSequence;
 						}
@@ -498,7 +599,16 @@ export function createDailyWorkProgressStatisticsCollector(
 			liveFactEventIds,
 			hasPendingHistoricalReads,
 			activeSourceIdentityKeys: [...activeIdentityKeys],
+			nonDoneTaskIdentityKeys: [...nonDoneTaskIdentityKeys],
+			recentActivityIdentityKeys: [...recentActivityIdentityKeys],
+			sideSessionCreatedAtEpochMsByIdentityKey: {
+				...ledgerSideSessionCreatedAtByIdentityKey,
+				...sideSessionCreatedAtEpochMsByIdentityKey,
+			},
 			unsupportedTokenUsageAgentIdsByWorkspaceId,
+			unsupportedTokenUsageAgentIdsByTaskKey,
+			directManagedSessionsByTaskKey,
+			taskIncarnationCreatedAtByTaskKey,
 			...(retractedFactCount > 0 ? { retractedFactCount } : {}),
 		};
 	};
