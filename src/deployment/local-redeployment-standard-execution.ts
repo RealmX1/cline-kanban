@@ -92,6 +92,7 @@ import {
 	LOCAL_REDEPLOYMENT_AUTHORIZED_OWNER_INTERRUPTION_FILENAME,
 	LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME,
 	LocalRedeploymentIdentityMismatch,
+	LocalRedeploymentQualityFailure,
 	localRedeploymentAuthorizedOwnerInterruptionSchema,
 	localRedeploymentRuntimeBaselineSchema,
 	localRedeploymentSha256,
@@ -134,8 +135,21 @@ import {
 	versionedReleaseStorageIdentity,
 } from "./local-redeployment-versioned-release";
 
-export class LocalRedeploymentQualityFailure extends Error {
-	override name = "LocalRedeploymentQualityFailure";
+export { LocalRedeploymentQualityFailure };
+
+export function extractLocalDeploymentManifestRequestFields(request: FrozenLocalRedeploymentRequest["request"]) {
+	const {
+		serviceLaunch: _serviceLaunch,
+		sourceValidationEvidenceFilePaths: _sourceEvidence,
+		previousDeploymentExecution: _previousExecution,
+		nonPreservableSessionInterruptionAuthorization: _sessionInterruptionAuthorization,
+		versionedRelease: _versionedRelease,
+		sourceValidationProfile: _sourceValidationProfile,
+		packagedBrowserAcceptanceEvidenceFilePaths: _packagedBrowserAcceptanceEvidenceFilePaths,
+		packagedBrowserAcceptancePolicy: _packagedBrowserAcceptancePolicy,
+		...manifestFields
+	} = request;
+	return manifestFields;
 }
 
 export function localRedeploymentStageCommandStatus(
@@ -622,6 +636,8 @@ export async function runLocalRedeploymentStandardCommand(
 					PATH: `${dirname(frozen.request.deploymentNodeBinaryPath)}:${process.env.PATH ?? ""}`,
 					HUSKY: "0",
 					KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: join(candidateCheckout(directory), "dist"),
+					KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY:
+						name === "production-build" ? join(candidateCheckout(directory), "web-ui", "dist") : undefined,
 					KANBAN_3484_SERVICE_NODE_EXECUTABLE: frozen.request.deploymentNodeBinaryPath,
 					KANBAN_3484_SERVICE_REPOSITORY_DIRECTORY: frozen.request.sourceCheckoutPath,
 					KANBAN_3484_SERVICE_CLI_ENTRYPOINT: join(frozen.request.distributionDirectoryPath, "cli.js"),
@@ -826,6 +842,7 @@ async function fingerprintLocalRedeploymentCandidateBuildInputs(
 			([key]) =>
 				![
 					"KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY",
+					"KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY",
 					"KANBAN_OWNED_COMMAND_EXECUTION_NONCE",
 					"KANBAN_COMMAND_EXECUTION_ID",
 					"KANBAN_COMMAND_EXECUTION_REVOCATION_FILE",
@@ -1187,15 +1204,7 @@ export async function initializeStandardLocalRedeployment(directory: string): Pr
 		});
 	const marker = await readDeployMarker({ requireValid: true });
 	const candidateDistributionDirectoryPath = join(candidateCheckout(directory), "dist");
-	const {
-		serviceLaunch: _serviceLaunch,
-		sourceValidationEvidenceFilePaths: _sourceEvidence,
-		previousDeploymentExecution: _previousExecution,
-		nonPreservableSessionInterruptionAuthorization: _sessionInterruptionAuthorization,
-		versionedRelease: _versionedRelease,
-		sourceValidationProfile: _sourceValidationProfile,
-		...manifestFields
-	} = frozen.request;
+	const manifestFields = extractLocalDeploymentManifestRequestFields(frozen.request);
 	const manifest = localDeploymentExecutionManifestSchema.parse({
 		...manifestFields,
 		schemaVersion: 2,
@@ -1855,15 +1864,57 @@ export async function executeStandardLocalRedeploymentStage(
 	const cli = join(versioned?.candidate.distributionDirectoryPath ?? request.distributionDirectoryPath, "cli.js");
 	const run = (name: string, command: string[], cwd = candidate) =>
 		runLocalRedeploymentStandardCommand(directory, frozen, name, command, cwd);
+	const candidateWebUiPackageJsonPath = join(candidate, "web-ui", "package.json");
+	let candidateDeclaresPlaywrightWebUi = false;
+	if (existsSync(candidateWebUiPackageJsonPath)) {
+		try {
+			const webPkg = JSON.parse(await readFile(candidateWebUiPackageJsonPath, "utf8")) as {
+				dependencies?: Record<string, unknown>;
+				devDependencies?: Record<string, unknown>;
+			};
+			candidateDeclaresPlaywrightWebUi = Boolean(
+				webPkg.devDependencies?.["@playwright/test"] ?? webPkg.dependencies?.["@playwright/test"],
+			);
+		} catch {
+			candidateDeclaresPlaywrightWebUi = true;
+		}
+	}
+	// 绝不以“候选自身是否保留了 playwright.packaged.config.ts”决定是否验收：
+	// 只要候选包含真实 Playwright 前端包（含回滚旧提交或误删配置），或显式提供了外部浏览器回执，一律强制启用浏览器验收门禁。
+	// 当历史回滚提交本身未包含新验收套件时，验收套件路径回退到部署来源仓库，但候选依赖与源码身份仍严格绑定 candidate。
+	const requiresPackagedBrowserAcceptanceGate =
+		candidateDeclaresPlaywrightWebUi || Boolean(request.packagedBrowserAcceptanceEvidenceFilePaths?.length);
+	const browserHarnessRepoRoot = existsSync(join(candidate, "web-ui", "playwright.packaged.config.ts"))
+		? candidate
+		: request.sourceCheckoutPath;
+	const browserAcceptanceGate = requiresPackagedBrowserAcceptanceGate
+		? {
+				repoRootPath: browserHarnessRepoRoot,
+				candidateRuntimeRootPath: candidate,
+				producerRunId: request.executionId,
+				trustedReceiptFilePaths: request.packagedBrowserAcceptanceEvidenceFilePaths,
+				allowHeadlessProtocolFallbackWhenLayerAReused:
+					request.packagedBrowserAcceptancePolicy?.allowHeadlessProtocolFallbackWhenLayerAReused === true,
+			}
+		: undefined;
 	if (stage === "candidate_preparation") {
 		if (
 			(await fingerprintLocalDeploymentDistribution(manifest.candidateDistributionDirectoryPath))
 				.candidateDistributionSha256 !== manifest.candidateDistributionSha256
 		)
 			throw new Error("候选产物变化");
-		if (usesBackgroundSourceValidation(request) && !request.versionedRelease) {
-			await verifyLocalRedeploymentLegacyRuntimeDependencies(directory, frozen);
-			await smokeLocalRedeploymentStagedCandidate(directory, frozen, manifest.candidateDistributionSha256);
+		if (
+			!request.versionedRelease &&
+			(usesBackgroundSourceValidation(request) || requiresPackagedBrowserAcceptanceGate)
+		) {
+			if (usesBackgroundSourceValidation(request)) {
+				await verifyLocalRedeploymentLegacyRuntimeDependencies(directory, frozen);
+			}
+			await smokeLocalRedeploymentStagedCandidate(directory, frozen, manifest.candidateDistributionSha256, {
+				requireBackgroundValidationSupport: usesBackgroundSourceValidation(request),
+				includeBrowserAcceptance: requiresPackagedBrowserAcceptanceGate,
+				harnessRepoRootPath: browserHarnessRepoRoot,
+			});
 		}
 	}
 	if (stage === "state_preservation") {
@@ -1876,6 +1927,7 @@ export async function executeStandardLocalRedeploymentStage(
 			);
 			await smokeLocalRedeploymentPackagedRelease(directory, versioned.candidate, {
 				requireBackgroundValidationSupport: usesBackgroundSourceValidation(request),
+				browserAcceptance: browserAcceptanceGate,
 			});
 			const livePaths = await captureVersionedLivePaths(directory, frozen, "before-publication", readiness);
 			if (livePaths.unresolved.length) throw new LocalRedeploymentIdentityMismatch("活路径归属待证，禁止发布");

@@ -125,6 +125,7 @@ function createValidationFixture() {
 							"KANBAN_COMMAND_EXECUTION_ID",
 							"KANBAN_COMMAND_EXECUTION_REVOCATION_FILE",
 							"KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY",
+							"KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY",
 						].includes(key)),
 			),
 		);
