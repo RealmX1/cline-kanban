@@ -33,6 +33,8 @@ export interface CrossProjectRecentlyActiveTaskSwitcherHostContextValue {
 	// 同项目直接选中；跨项目先切 workspace，目标 board 加载出该任务后再打开（App 的 pendingCrossProjectTaskOpen）。
 	// 关联预览始终传被预览任务的完整一世身份，作为前台关系图的根。
 	onOpenRelationsVisualizationForTask?: (task: KanbanBoardCardWorkUnitQualifiedReference) => void;
+	// 从卡片关联任务浮层快捷新建与该任务关联的新任务；返回 false 表示被拦未开窗；缺省（单测宿主）时不显示按钮。
+	onRequestCreateRelatedTask?: (sourceTask: KanbanBoardCardWorkUnitQualifiedReference) => boolean | undefined;
 	onOpenTaskInProject: OpenTaskInProject;
 	// 普通 Backlog 在 Focus View 之上原地打开编辑对话框，项目和焦点任务不变。
 	// 缺省（单测宿主）时 backlog 行退回 onOpenTaskInProject。

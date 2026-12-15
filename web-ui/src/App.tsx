@@ -44,7 +44,6 @@ import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/pe
 import { PermanentlyDeletedTaskHistoryDialog } from "@/components/permanently-deleted-task-history-dialog";
 import { PostDeployVerificationController } from "@/components/post-deploy-verification/post-deploy-verification-controller";
 import { PostDeployVerificationEntryNavigationHostProvider } from "@/components/post-deploy-verification/post-deploy-verification-entry-navigation-host-context";
-import type { PostDeployVerificationFollowUpTaskCreationDraftSeed } from "@/components/post-deploy-verification/post-deploy-verification-follow-up-task-creation-draft";
 import { PostDeployVerificationReviewBeforeMoveIntoDoneForWorkspace } from "@/components/post-deploy-verification/post-deploy-verification-review-before-move-into-done-dialog";
 import { PostDeployVerificationTaskClosureFormHost } from "@/components/post-deploy-verification-task-closure-form-host";
 import { ProjectNavigationPanel } from "@/components/project-navigation-panel";
@@ -55,9 +54,14 @@ import { SkipValidationConfirmDialog } from "@/components/skip-validation-confir
 import { StartupOnboardingDialog } from "@/components/startup-onboarding-dialog";
 import { TaskCommentBeforeMoveIntoDoneDialog } from "@/components/task-comment-before-move-into-done-dialog";
 import { TaskCommentsDialogProvider } from "@/components/task-comments-dialog-provider";
+import type { TaskCreationDraftSeed } from "@/components/task-creation-draft-seed";
 import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import type { TaskCreationTargetProjectField } from "@/components/task-creation-target-project-field";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
+import {
+	TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
+	TASK_EDITOR_FLOATING_FORM_KIND,
+} from "@/components/task-editor-hosted-session";
 import { TaskLookupWorkbenchView } from "@/components/task-lookup-workbench-view";
 import { TaskPinboardPinReasonDialog } from "@/components/task-pinboard-pin-reason-dialog";
 import { TaskProjectAssignmentPreflightHost } from "@/components/task-project-assignment-preflight-host";
@@ -86,6 +90,7 @@ import { useAppHotkeys } from "@/hooks/use-app-hotkeys";
 import { useBacklogTaskCardBatchStartSelectionState } from "@/hooks/use-backlog-task-card-batch-start-selection-state";
 import { useBoardInteractions } from "@/hooks/use-board-interactions";
 import { useCreatePostDeployVerificationFollowUpTask } from "@/hooks/use-create-post-deploy-verification-follow-up-task";
+import { useCreateRelatedTaskFromSourceTask } from "@/hooks/use-create-related-task-from-source-task";
 import { useCrossProjectRecentlyActiveTaskSwitcherHost } from "@/hooks/use-cross-project-recently-active-task-switcher-host";
 import { useCrossProjectTaskOpenInProject } from "@/hooks/use-cross-project-task-open-in-project";
 import { useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansionOnBoardScopeHomePage } from "@/hooks/use-current-project-task-cards-for-cross-project-task-switcher-row-expansion-on-board-scope-home-page";
@@ -1152,10 +1157,9 @@ export default function App(): ReactElement {
 		[floatingFormWindowHost],
 	);
 
-	const [postDeployVerificationFollowUpTaskCreationDraftSeed, setPostDeployVerificationFollowUpTaskCreationDraftSeed] =
-		useState<PostDeployVerificationFollowUpTaskCreationDraftSeed | null>(null);
+	const [taskCreationDraftSeed, setTaskCreationDraftSeed] = useState<TaskCreationDraftSeed | null>(null);
 	useEffect(() => {
-		if (!isInlineTaskCreateOpen) setPostDeployVerificationFollowUpTaskCreationDraftSeed(null);
+		if (!isInlineTaskCreateOpen) setTaskCreationDraftSeed(null);
 	}, [isInlineTaskCreateOpen]);
 
 	useEffect(() => {
@@ -1275,7 +1279,6 @@ export default function App(): ReactElement {
 		projectRuntimeWorkspaceId,
 		projects,
 		taskCreationTargetWorkspaceId,
-		postDeployVerificationFollowUpTaskCreationDraftSeed,
 	]);
 
 	openBacklogTaskEditorForCrossProjectTaskOpenRef.current = handleOpenEditTaskCardInOtherProject;
@@ -1730,18 +1733,35 @@ export default function App(): ReactElement {
 		moveToTrashLoadingById,
 		moveToReviewLoadingById,
 	});
+	// 常驻浮窗宿主下，Backlog 编辑窗按任务身份独立存在，可与新建任务窗并存；
+	// 仅已有存活的新建任务窗（单例会话）会与新种子冲突，须通过 hasOpenWindow 在点击时实时读取 windowsRef 防止多浮窗下状态失步。
+	const isTaskCreationEditorOpenNow = () =>
+		floatingFormWindowHost
+			? isInlineTaskCreateOpen ||
+				floatingFormWindowHost.hasOpenWindow(
+					TASK_EDITOR_FLOATING_FORM_KIND,
+					TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
+				)
+			: isInlineTaskCreateOpen || editingTaskId !== null;
 	const handleCreateFollowUpTaskFromPostDeployVerificationChecklistItems = useCreatePostDeployVerificationFollowUpTask(
 		{
 			activeGroup: postDeployVerification.activeGroup,
 			historyGroups: postDeployVerification.historyGroups,
 			board: boardShownInPostDeployVerificationPanel,
 			projects,
-			isTaskEditorOpen: isInlineTaskCreateOpen || editingTaskId !== null,
+			isTaskEditorOpen: isTaskCreationEditorOpenNow,
 			canOpenTaskEditor: runtimeProjectConfig !== null,
 			openTaskEditor: handleOpenCreateTaskInBoardScopeOnAvailableEditorSession,
-			initializeFollowUpDraft: setPostDeployVerificationFollowUpTaskCreationDraftSeed,
+			initializeFollowUpDraft: setTaskCreationDraftSeed,
 		},
 	);
+	const handleRequestCreateRelatedTask = useCreateRelatedTaskFromSourceTask({
+		projects,
+		isTaskEditorOpen: isTaskCreationEditorOpenNow,
+		canOpenTaskEditor: runtimeProjectConfig !== null,
+		openTaskEditor: handleOpenCreateTaskInBoardScopeOnAvailableEditorSession,
+		initializeTaskCreationDraft: setTaskCreationDraftSeed,
+	});
 	const postDeployVerificationEntryNavigationHost = useMemo(
 		() => ({
 			workspaceIdOwningHydratedBoard: projectIdOwningHydratedBoard ?? projectRuntimeWorkspaceId,
@@ -2106,6 +2126,7 @@ export default function App(): ReactElement {
 		onEditCurrentProjectTaskPinboardPinReason: handleRequestEditTaskPinboardPinReason,
 		onOpenRelationsVisualizationForTask: (task) =>
 			expandedForegroundView?.open({ ...task, viewKind: "task_relations" }),
+		onRequestCreateRelatedTask: handleRequestCreateRelatedTask,
 	});
 	useViewingSystemFocusViewAdjacentTaskKeyboardNavigation({
 		host: crossProjectRecentlyActiveTaskSwitcherHost,
@@ -2904,7 +2925,7 @@ export default function App(): ReactElement {
 					}
 					resolvedDefaultTaskCreateBaseRef={resolvedDefaultCreateTaskBranchRefForCreationTarget}
 					taskCreationTargetProjectField={taskCreationTargetProjectFieldOfTaskEditorDialog}
-					postDeployVerificationFollowUpTaskCreationDraftSeed={postDeployVerificationFollowUpTaskCreationDraftSeed}
+					taskCreationDraftSeed={taskCreationDraftSeed}
 					worktreeMode={editingTaskId ? editTaskWorktreeMode : newTaskWorktreeMode}
 					onWorktreeModeChange={editingTaskId ? setEditTaskWorktreeMode : setNewTaskWorktreeMode}
 					agentId={editingTaskId ? editTaskAgentId : newTaskAgentId}
