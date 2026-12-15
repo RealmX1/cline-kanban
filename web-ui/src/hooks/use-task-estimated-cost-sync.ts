@@ -16,6 +16,7 @@ import {
 
 // 近期滚动窗口会随时间自然衰减（即使没有新请求）：每 60 秒轻刷一次以保持「近 1h」数字新鲜。
 const RECENT_WINDOW_DECAY_REFRESH_INTERVAL_MS = 60_000;
+const EMPTY_WORKSPACE_IDS: readonly string[] = [];
 
 /**
  * 在应用根部静默同步可见项目范围（含按需展开的跨项目关联预览）的 Task Session Estimated Cost 到模块级叶子 store。
@@ -27,7 +28,7 @@ export function useTaskEstimatedCostSync(visibleWorkspaceIds?: readonly string[]
 	const extraWorkspaceIds = useSyncExternalStore(
 		subscribeToRequestedExtraTaskEstimatedCostWorkspaces,
 		getRequestedExtraTaskEstimatedCostWorkspaceIds,
-		() => [],
+		() => EMPTY_WORKSPACE_IDS,
 	);
 	const scopedWorkspaceIdsKey = visibleWorkspaceIds
 		? [...new Set([...visibleWorkspaceIds, ...extraWorkspaceIds])].sort().join("\0")

@@ -1,6 +1,17 @@
 import * as childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type * as FileSystem from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,12 +27,15 @@ import {
 } from "./isolated-test-owned-pty-host-lifetime";
 
 vi.mock("node:child_process", { spy: true });
+vi.mock("node:fs", async (original) => {
+	const fs = await original<typeof FileSystem>();
+	return { ...fs, lstatSync: vi.fn(fs.lstatSync), unlinkSync: vi.fn(fs.unlinkSync) };
+});
 
 afterEach(() => vi.restoreAllMocks());
 
 describe.skipIf(process.platform === "win32")("测试 PTY 持久所有权门禁", () => {
-	function createSyntheticEndedLifetime() {
-		const fixture = createIsolatedGitTestWorkspaceFixture();
+	function createSyntheticEndedLifetime(fixture = createIsolatedGitTestWorkspaceFixture()) {
 		const environment = fixture.createIsolatedChildProcessEnvironment();
 		const leasePath = environment[TEST_PTY_LIFETIME_LEASE_PATH_ENVIRONMENT_VARIABLE];
 		if (!leasePath) throw new Error("测试 fixture 无 lease");
@@ -52,6 +66,58 @@ describe.skipIf(process.platform === "win32")("测试 PTY 持久所有权门禁"
 		expect(JSON.parse(readFileSync(recordPath, "utf8")).outcome).toBe("completed");
 		expect(signalSpy).not.toHaveBeenCalled();
 		expect(readTestOwnedProcessGeneration(process.pid)?.pid).toBe(process.pid);
+	});
+
+	it.each(["ENOENT", "EACCES"])("核验后删除遇到 %s，仅权限失败时 host 重试、owner 抛错", async (code) => {
+		const fs = await vi.importActual<typeof FileSystem>("node:fs");
+		const recordsDirectory = useIsolatedLifetimeRecords();
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const lookup = vi.mocked(lstatSync);
+		const unlink = vi.mocked(unlinkSync);
+		try {
+			const { leasePath, recordPath, record } = createSyntheticEndedLifetime(fixture);
+			const lease = JSON.parse(readFileSync(leasePath, "utf8")) as { ownerSocketPath: string };
+			const stat = lstatSync(lease.ownerSocketPath);
+			const host = `${lease.ownerSocketPath}.host`;
+			const owner = `${lease.ownerSocketPath}.owner`;
+			writeFileSync(
+				recordPath,
+				JSON.stringify({ ...record, socketPath: host, socketIdentity: { device: stat.dev, inode: stat.ino } }),
+			);
+			writeFileSync(leasePath, JSON.stringify({ ...lease, ownerSocketPath: owner }));
+			// 真实监听仍在原路径。权限失败后 host 身份不变，第二次删除才成功。
+			const attempts: string[] = [];
+			let outcomeBeforeRetry: string | undefined;
+			lookup.mockImplementation((path, options) => {
+				if (path === host || path === owner) return stat;
+				return fs.lstatSync(path, options);
+			});
+			unlink.mockImplementation((path) => {
+				if (path !== host && path !== owner) return fs.unlinkSync(path);
+				attempts.push(path);
+				if (path === host && attempts.length === 2) {
+					outcomeBeforeRetry = JSON.parse(readFileSync(recordPath, "utf8")).outcome;
+					return;
+				}
+				throw Object.assign(new Error(code), { code });
+			});
+			const result = reclaimTestOwnedPtyHostLifetime(leasePath);
+			if (code === "ENOENT") expect(await result).toBe(true);
+			else await expect(result).rejects.toMatchObject({ code });
+			expect(attempts).toEqual(code === "ENOENT" ? [host, owner] : [host, host, owner]);
+			expect(outcomeBeforeRetry).toBe(code === "ENOENT" ? undefined : "pending");
+			const audit = readFileSync(join(dirname(leasePath), "reclamation-attempts.jsonl"), "utf8");
+			expect(audit.includes("resource_observation_unknown")).toBe(code !== "ENOENT");
+			expect(audit.includes("EACCES")).toBe(code === "EACCES");
+		} finally {
+			lookup.mockReset();
+			unlink.mockReset();
+			try {
+				fixture.cleanup();
+			} finally {
+				releaseIsolatedLifetimeRecords(recordsDirectory);
+			}
+		}
 	});
 
 	it("nonce 不匹配拒绝回收，恢复原始归属后可自动补证", async () => {
