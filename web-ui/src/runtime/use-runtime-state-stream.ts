@@ -9,6 +9,7 @@ import {
 	notifyAgentSessionPtyHostDiagnosticsUpdated,
 } from "@/runtime/agent-session-pty-host-diagnostics-query";
 import { reloadBrowserIfServedBuildAssetsChanged } from "@/runtime/browser-build-asset-refresh";
+import { readClaudeAccountUsageMonitorSnapshot } from "@/runtime/claude-account-usage-monitor-query";
 import { observeDailyWorkProgressStatisticsUpdated } from "@/runtime/daily-work-progress-statistics-invalidation-events";
 import {
 	isWebSocketClosedBecauseKanbanRuntimeIsHotRestarting,
@@ -47,6 +48,7 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "@/runtime/types";
 import { fetchWorkspaceState } from "@/runtime/workspace-state-query";
+import { observeClaudeAccountUsageMonitorSnapshot } from "@/stores/claude-account-usage-monitor-store";
 import {
 	observeRuntimeSystemLoadAndRuntimeStatusSnapshot,
 	updateRuntimeSystemStatusStreamConnectionState,
@@ -731,7 +733,10 @@ export function useRuntimeStateStream(
 		let versionedReceiver: RuntimeStateStreamVersionedReceiver | null = null;
 		let detachDiagnosticsSender: (() => void) | null = null;
 		let detachTaskVisualizationStreamSender: (() => void) | null = null;
+		let nonceRetryTimer: number | undefined;
 		const cleanupSocket = () => {
+			window.clearTimeout(nonceRetryTimer);
+			nonceRetryTimer = undefined;
 			versionedReceiver?.dispose();
 			versionedReceiver = null;
 			detachDiagnosticsSender?.();
@@ -811,6 +816,44 @@ export function useRuntimeStateStream(
 				() => dispatch({ type: "initial_snapshot_recovery_exhausted" }),
 				interruptedInitialSnapshotAttempts,
 			);
+			const connectedSocket = socket;
+			const isConnected = () =>
+				!cancelled && socket === connectedSocket && connectedSocket.readyState === WebSocket.OPEN;
+			// 首次推送可能早于页面 nonce 签发完成，合并到签发后的首次读取。
+			let noncePending = true;
+			const refreshClaudeUsage = () => {
+				if (noncePending || !isConnected()) return;
+				void readClaudeAccountUsageMonitorSnapshot()
+					.then((snapshot) => {
+						if (isConnected()) observeClaudeAccountUsageMonitorSnapshot(snapshot);
+					})
+					.catch(() => {
+						// 下一次更新或重连时重新读取，禁止共享流携带明细。
+					});
+			};
+			// 每次连上或重连重新签发 nonce。首次失败也要主动补拉，已暂停的监测可能长期没有新推送。
+			const acquirePageNonce = (retry = 0) => {
+				if (!isConnected()) return;
+				void reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime().then(
+					() => {
+						if (!isConnected()) return;
+						noncePending = false;
+						notifySubscriptionQuotaForecastInvalidated();
+						refreshClaudeUsage();
+					},
+					() => {
+						if (!isConnected()) return;
+						if (retry < 3) {
+							nonceRetryTimer = window.setTimeout(
+								() => acquirePageNonce(retry + 1),
+								STREAM_RECONNECT_BASE_DELAY_MS * 2 ** retry,
+							);
+						} else {
+							noncePending = false;
+						}
+					},
+				);
+			};
 			socket.onopen = () => {
 				updateRuntimeSystemStatusStreamConnectionState("connected");
 				detachDiagnosticsSender = attachPtyHostDiagnosticsSubscriptionSender((subscribed) =>
@@ -828,13 +871,7 @@ export function useRuntimeStateStream(
 						if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 					},
 				);
-				// dd2db Y-EVENT-9：每次连上 / 重连都向 runtime 重新签发页面加载 nonce（runtime 重启后旧 nonce 全部失效）。
-				// R16：nonce 签发落定后再触发一次订阅配额失效通知，消除首屏 snapshot 先于 nonce 到达导致初次查询 401 被吞的竞态。
-				void reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime()
-					.then(() => {
-						notifySubscriptionQuotaForecastInvalidated();
-					})
-					.catch(() => {});
+				acquirePageNonce();
 				if (hasOpenedRuntimeStream && shouldCheckServedBuildAssetsOnOpen) {
 					void reloadBrowserIfServedBuildAssetsChanged();
 				}
@@ -857,6 +894,10 @@ export function useRuntimeStateStream(
 					}
 					if (payload.type === "subscription_quota_forecast_updated") {
 						notifySubscriptionQuotaForecastInvalidated(payload.revision);
+						return;
+					}
+					if (payload.type === "claude_account_usage_monitor_updated") {
+						refreshClaudeUsage();
 						return;
 					}
 					if (payload.type === "agent_session_pty_host_diagnostics_updated") {

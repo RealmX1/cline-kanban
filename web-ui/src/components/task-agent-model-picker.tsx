@@ -7,7 +7,7 @@ import {
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getAgentVisual } from "@/components/agent-visual";
 import {
@@ -114,6 +114,7 @@ export interface UseTaskAgentModelPickerInput {
 	active: boolean;
 	workspaceId: string | null;
 	agentId: RuntimeAgentId | undefined;
+	includeCodexStartupPreview?: boolean;
 	/** Agent definitions from runtimeConfig.agents — carries `installed` for grey-out of not-installed agents. */
 	agents?: RuntimeAgentDefinition[];
 	/** 给出时，选择器只展示这些 Agent。缺省仍使用完整可启动目录。 */
@@ -126,7 +127,9 @@ export interface UseTaskAgentModelPickerInput {
 
 export interface UseTaskAgentModelPickerResult {
 	terminalAgentModelCatalog: RuntimeTerminalAgentModelSelectionOptionsResponse | null;
+	catalogVerifiedInWorkspace: boolean;
 	terminalAgentModelCatalogWarning: string | null;
+	codexStartupPreview: RuntimeTerminalAgentModelSelectionOptionsResponse["codexStartupPreview"];
 	retryTerminalAgentModelCatalog: () => void;
 	agentOptions: TaskAgentPickerAgentOption[];
 	terminalAgentModelOptions: TaskAgentPickerTerminalModelOption[];
@@ -171,6 +174,7 @@ export function useTaskAgentModelPicker({
 	active,
 	workspaceId,
 	agentId,
+	includeCodexStartupPreview,
 	agents,
 	selectableAgentIds,
 	defaultAgentId,
@@ -179,14 +183,18 @@ export function useTaskAgentModelPicker({
 	const [terminalAgentModelOptions, setTerminalAgentModelOptions] = useState<TaskAgentPickerTerminalModelOption[]>([]);
 	const [terminalAgentDefaultModelId, setTerminalAgentDefaultModelId] = useState<string | null>(null);
 	const [isLoadingTerminalAgentModels, setIsLoadingTerminalAgentModels] = useState(false);
-	const [terminalAgentModelCatalog, setTerminalAgentModelCatalog] =
-		useState<RuntimeTerminalAgentModelSelectionOptionsResponse | null>(null);
+	const [modelCatalog, setModelCatalog] = useState<{
+		response: RuntimeTerminalAgentModelSelectionOptionsResponse;
+		workspaceId: string | null;
+		verified: boolean;
+	} | null>(null);
 	const [terminalAgentModelCatalogWarning, setTerminalAgentModelCatalogWarning] = useState<string | null>(null);
-	const [terminalAgentModelCatalogRetryGeneration, setTerminalAgentModelCatalogRetryGeneration] = useState(0);
-	const retryTerminalAgentModelCatalog = useCallback(
-		() => setTerminalAgentModelCatalogRetryGeneration((generation) => generation + 1),
-		[],
-	);
+	const [scopedCodexStartupPreview, setScopedCodexStartupPreview] = useState<{
+		workspaceId: string;
+		preview: NonNullable<RuntimeTerminalAgentModelSelectionOptionsResponse["codexStartupPreview"]>;
+	} | null>(null);
+	const retryCatalogRef = useRef<(() => void) | null>(null);
+	const retryTerminalAgentModelCatalog = useCallback(() => retryCatalogRef.current?.(), []);
 
 	const isPeerWorkspace = Boolean(peerInstanceDefaultAgentOwnerDisplayName);
 	const resolvedDefaultAgentId = isPeerWorkspace
@@ -195,10 +203,15 @@ export function useTaskAgentModelPicker({
 
 	// Derive the effective agent: explicit override takes precedence, then the global default
 	const effectiveAgentId = agentId ?? resolvedDefaultAgentId ?? null;
+	const requestCodexStartupPreview = Boolean(
+		includeCodexStartupPreview && effectiveAgentId === "codex" && workspaceId,
+	);
 
 	useEffect(() => {
+		// 只在目标变化时失效。重试期间保留本项目上次成功的预览和目录，避免放开已确认的不兼容组合。
+		setScopedCodexStartupPreview(null);
 		if (!active || !isTerminalAgentModelSelectionAgentId(effectiveAgentId)) {
-			setTerminalAgentModelCatalog(null);
+			setModelCatalog(null);
 			setTerminalAgentModelCatalogWarning(null);
 			setTerminalAgentModelOptions([]);
 			setTerminalAgentDefaultModelId(null);
@@ -217,8 +230,8 @@ export function useTaskAgentModelPicker({
 			: `terminal:${effectiveAgentId}`;
 
 		// Response → {default option + explicit options} transform, shared by cache-seed and fetch-success.
-		const applyResponse = (response: RuntimeTerminalAgentModelSelectionOptionsResponse) => {
-			setTerminalAgentModelCatalog(response);
+		const applyResponse = (response: RuntimeTerminalAgentModelSelectionOptionsResponse, verified = false) => {
+			setModelCatalog({ response, workspaceId, verified });
 			const defaultOption: TaskAgentPickerTerminalModelOption = {
 				value: "",
 				label: response.defaultLabel || fallbackDefaultOption.label,
@@ -260,7 +273,7 @@ export function useTaskAgentModelPicker({
 		if (cached) {
 			applyResponse(cached);
 		} else {
-			setTerminalAgentModelCatalog(null);
+			setModelCatalog(null);
 			setTerminalAgentModelOptions([fallbackDefaultOption]);
 			setTerminalAgentDefaultModelId(fallbackDefaultOption.defaultModelId);
 		}
@@ -269,6 +282,7 @@ export function useTaskAgentModelPicker({
 		let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
 		let recoveryAttemptCount = 0;
 		let catalogRequestInFlight = false;
+		let hasUsableCatalog = Boolean(cached);
 		const scheduleRecovery = () => {
 			if (effectiveAgentId === "codex" && recoveryAttemptCount < 3) {
 				recoveryTimer = setTimeout(
@@ -284,24 +298,32 @@ export function useTaskAgentModelPicker({
 			if (cancelled || catalogRequestInFlight) return;
 			catalogRequestInFlight = true;
 			setIsLoadingTerminalAgentModels(true);
-			void fetchTerminalAgentModelSelectionOptions(workspaceId, effectiveAgentId)
-				.then((response) => {
+			void fetchTerminalAgentModelSelectionOptions(
+				workspaceId,
+				effectiveAgentId,
+				requestCodexStartupPreview || undefined,
+			)
+				.then(({ codexStartupPreview, ...response }) => {
 					if (cancelled) {
 						return;
 					}
+					if (requestCodexStartupPreview && workspaceId && codexStartupPreview) {
+						setScopedCodexStartupPreview({ workspaceId, preview: codexStartupPreview });
+					}
+					if (response.warning || (requestCodexStartupPreview && !codexStartupPreview)) scheduleRecovery();
 					// 后端 CLI 探测失败会 resolve 成带 warning 的 fallback 响应（列表退化为单条 Default），而非 reject——
 					// 因此下面的 .catch 对这类最常见失败永不触发。这种降级结果绝不能写回 localStorage，否则一次
 					// `claude --help` 抖动就把好端端的 opus/sonnet/haiku/fable 列表污染成单条 Default 并跨会话持久化。
 					// 已有可用缓存时保留旧列表、不覆盖显示；仅真实成功响应才 apply + 落盘。
 					if (response.warning) {
 						setTerminalAgentModelCatalogWarning(response.warning);
-						scheduleRecovery();
-						if (!cached) {
+						if (!hasUsableCatalog) {
 							applyResponse(response);
 						}
 						return;
 					}
-					applyResponse(response);
+					hasUsableCatalog = true;
+					applyResponse(response, true);
 					setTerminalAgentModelCatalogWarning(null);
 					writeTaskAgentModelListCache(cacheKey, response);
 				})
@@ -310,7 +332,7 @@ export function useTaskAgentModelPicker({
 						setTerminalAgentModelCatalogWarning("模型目录暂不可读");
 						scheduleRecovery();
 					}
-					if (cancelled || cached) {
+					if (cancelled || hasUsableCatalog) {
 						return; // Keep the cached list on failure rather than clearing it.
 					}
 					setTerminalAgentModelOptions([fallbackDefaultOption]);
@@ -329,6 +351,7 @@ export function useTaskAgentModelPicker({
 			clearTimeout(recoveryTimer);
 			requestCatalog();
 		};
+		retryCatalogRef.current = recoverAfterConnectionRestored;
 		const recoverWhenVisible = () => {
 			if (document.visibilityState === "visible") recoverAfterConnectionRestored();
 		};
@@ -345,12 +368,13 @@ export function useTaskAgentModelPicker({
 		}
 		return () => {
 			cancelled = true;
+			retryCatalogRef.current = null;
 			clearTimeout(recoveryTimer);
 			unsubscribeStreamReconnected?.();
 			window.removeEventListener("online", recoverAfterConnectionRestored);
 			document.removeEventListener("visibilitychange", recoverWhenVisible);
 		};
-	}, [active, effectiveAgentId, workspaceId, terminalAgentModelCatalogRetryGeneration]);
+	}, [active, effectiveAgentId, requestCodexStartupPreview, workspaceId]);
 
 	// Derive the effective provider: explicit override takes precedence, then the global default
 	const agentOptions = useMemo<TaskAgentPickerAgentOption[]>(() => {
@@ -385,9 +409,22 @@ export function useTaskAgentModelPicker({
 		];
 	}, [agents, isPeerWorkspace, peerInstanceDefaultAgentOwnerDisplayName, resolvedDefaultAgentId, selectableAgentIds]);
 
+	// 切换项目的首次渲染发生在 effect 重新读取目录之前，不能把前一项目的目录交给当前草稿校验。
+	const scopedCatalog =
+		active &&
+		modelCatalog &&
+		modelCatalog.workspaceId === workspaceId &&
+		modelCatalog.response.agentId === effectiveAgentId
+			? modelCatalog
+			: null;
 	return {
-		terminalAgentModelCatalog,
+		terminalAgentModelCatalog: scopedCatalog?.response ?? null,
+		catalogVerifiedInWorkspace: scopedCatalog?.verified ?? false,
 		terminalAgentModelCatalogWarning,
+		codexStartupPreview:
+			active && requestCodexStartupPreview && scopedCodexStartupPreview?.workspaceId === workspaceId
+				? scopedCodexStartupPreview.preview
+				: undefined,
 		retryTerminalAgentModelCatalog,
 		agentOptions,
 		terminalAgentModelOptions,

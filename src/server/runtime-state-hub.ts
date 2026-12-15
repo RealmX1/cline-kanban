@@ -241,6 +241,10 @@ export interface CreateRuntimeStateHubDependencies {
 export interface RuntimeStateHub {
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
 	broadcastSubscriptionQuotaForecastUpdated?: (revision: number) => void;
+	broadcastClaudeAccountUsageMonitorUpdated?: () => void;
+	registerTaskSessionSummaryObserver?: (
+		listener: (workspaceId: string, summary: RuntimeTaskSessionSummary) => void,
+	) => () => void;
 	broadcastDailyWorkProgressStatisticsUpdated?: (
 		revision: number,
 		changedParts?: Array<"progress" | "token_usage">,
@@ -1617,6 +1621,13 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		} catch {
 			// 档案是观察面：它的异常只影响取证，不影响广播。
 		}
+		for (const observer of taskSessionSummaryObservers) {
+			try {
+				observer(workspaceId, summary);
+			} catch {
+				// 附加观察器不得影响 summary 广播链路。
+			}
+		}
 		const pending =
 			pendingTaskSessionSummariesByWorkspaceId.get(workspaceId) ?? new Map<string, RuntimeTaskSessionSummary>();
 		pending.set(summary.taskId, summary);
@@ -2093,6 +2104,16 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 
+	const taskSessionSummaryObservers = new Set<(workspaceId: string, summary: RuntimeTaskSessionSummary) => void>();
+	const registerTaskSessionSummaryObserver = (
+		listener: (workspaceId: string, summary: RuntimeTaskSessionSummary) => void,
+	): (() => void) => {
+		taskSessionSummaryObservers.add(listener);
+		return () => {
+			taskSessionSummaryObservers.delete(listener);
+		};
+	};
+
 	const latestTaskResourceUsageSnapshotsByWorkspaceId = new Map<string, RuntimeLiveTaskResourceUsageSnapshot[]>();
 	const latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId = new Map<string, string>();
 	let latestSerializedSystemLoadAndRuntimeStatusMessage: string | null = null;
@@ -2111,6 +2132,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		for (const client of runtimeStateClients) {
 			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
 				sendSerializedRuntimeStateMessage(client, latestSerializedSubscriptionQuotaForecastMessage);
+		}
+	};
+	let latestSerializedClaudeAccountUsageMonitorMessage: string | null = null;
+	const broadcastClaudeAccountUsageMonitorUpdated = (): void => {
+		const payload = { type: "claude_account_usage_monitor_updated" } satisfies RuntimeStateStreamMessage;
+		latestSerializedClaudeAccountUsageMonitorMessage = JSON.stringify(payload);
+		for (const client of runtimeStateClients) {
+			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
+				sendSerializedRuntimeStateMessage(client, latestSerializedClaudeAccountUsageMonitorMessage);
 		}
 	};
 	const broadcastTaskResourceUsageSnapshotsUpdated = (
@@ -3217,6 +3247,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						sendSerializedRuntimeStateMessage(client, latestSerializedSystemLoadAndRuntimeStatusMessage);
 					if (latestSerializedSubscriptionQuotaForecastMessage !== null)
 						sendSerializedRuntimeStateMessage(client, latestSerializedSubscriptionQuotaForecastMessage);
+					if (latestSerializedClaudeAccountUsageMonitorMessage !== null)
+						sendSerializedRuntimeStateMessage(client, latestSerializedClaudeAccountUsageMonitorMessage);
 
 					if (client.readyState !== WebSocket.OPEN) {
 						cleanupRuntimeStateClient(client);
@@ -3744,6 +3776,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			peerKanbanInstanceRuntimeStateSource?.getPeerConnectionGeneration?.(persistentKanbanInstanceId) ?? 0,
 		broadcastSystemLoadAndRuntimeStatusUpdated,
 		broadcastSubscriptionQuotaForecastUpdated,
+		broadcastClaudeAccountUsageMonitorUpdated,
+		registerTaskSessionSummaryObserver,
 		closeBrowserConnectionsBecauseRuntimeIsRestarting: () => {
 			for (const client of runtimeStateClients) {
 				try {

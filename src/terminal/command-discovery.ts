@@ -43,7 +43,7 @@ function getWindowsExecutableCandidates(binary: string): string[] {
 // unavailable for task-agent startup. That keeps behavior predictable and aligned with the
 // environment the Kanban process already has, instead of silently relying on hidden shell
 // side effects.
-export function isBinaryAvailableOnPath(binary: string): boolean {
+export function isBinaryAvailableOnPath(binary: string, searchPath = process.env.PATH): boolean {
 	const trimmed = binary.trim();
 	if (!trimmed) {
 		return false;
@@ -52,7 +52,7 @@ export function isBinaryAvailableOnPath(binary: string): boolean {
 		return canAccessPath(trimmed);
 	}
 
-	const pathEntries = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+	const pathEntries = (searchPath ?? "").split(delimiter).filter(Boolean);
 	if (pathEntries.length === 0) {
 		return false;
 	}

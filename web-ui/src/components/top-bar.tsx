@@ -20,6 +20,7 @@ import {
 	Terminal,
 } from "lucide-react";
 import { useState } from "react";
+import { ClaudeAccountUsageMonitorStatus } from "@/components/claude-account-usage-monitor-status";
 import { ConnectionRetryIndicator, type ConnectionRetrySessionView } from "@/components/connection-retry-indicator";
 import { FirstProjectScriptShortcutFormWindow } from "@/components/first-project-script-shortcut-form-window";
 import { GlobalMarkdownDraftEntry } from "@/components/global-markdown-draft-window";
@@ -693,6 +694,7 @@ export function TopBar({
 					{/* 图标和计数共用常驻边界，当前或历史部署均可从此展开面板。 */}
 					<SubscriptionQuotaAdvisoryIndicator isMobile={isMobile} />
 					<RuntimeSystemLoadAndRuntimeStatus isMobile={isMobile} />
+					<ClaudeAccountUsageMonitorStatus isMobile={isMobile} />
 					{peerInstanceStatusControl}
 					{onOpenPostDeployVerification && postDeployVerificationPendingCount != null ? (
 						<Tooltip

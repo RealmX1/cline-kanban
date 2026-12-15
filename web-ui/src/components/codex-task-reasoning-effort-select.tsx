@@ -15,6 +15,7 @@ export function CodexTaskReasoningEffortSelect({
 	scope?: "task_local" | "profile_default";
 }) {
 	const id = useId();
+	const inheritedEffortLabel = selection.inheritedEffort === "xhigh" ? "Extra High" : selection.inheritedEffort;
 	return (
 		<div className="mt-3 space-y-1" data-verification-anchor="codex-task-reasoning-effort-select">
 			<label htmlFor={id} className="block text-xs text-text-secondary">
@@ -30,7 +31,7 @@ export function CodexTaskReasoningEffortSelect({
 			>
 				<option value="">
 					{scope === "profile_default" ? "沿用原生默认" : "沿用 Codex 配置"}
-					{selection.inheritedEffort ? `（${selection.inheritedEffort}）` : ""}
+					{inheritedEffortLabel ? `（${inheritedEffortLabel}）` : ""}
 				</option>
 				{value && !selection.options.some((option) => option.effort === value) && (
 					<option value={value}>{value}（保留原选择）</option>

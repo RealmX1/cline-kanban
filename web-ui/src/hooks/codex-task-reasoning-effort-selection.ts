@@ -4,22 +4,36 @@ export function resolveCodexTaskReasoningEffortSelection(input: {
 	explicitModelId: string | undefined;
 	override: string | undefined;
 	catalog: RuntimeTerminalAgentModelSelectionOptionsResponse | null;
+	codexStartupPreview: RuntimeTerminalAgentModelSelectionOptionsResponse["codexStartupPreview"] | null;
+	startInPlanMode: boolean;
 	catalogWarning: string | null;
 	catalogIsLoading?: boolean;
+	catalogVerifiedInWorkspace: boolean;
 }) {
 	const catalog = input.catalog?.agentId === "codex" ? input.catalog : null;
-	const effectiveModelId = input.explicitModelId ?? catalog?.defaultModelId;
+	const preview = input.codexStartupPreview;
+	const effectiveModelId = input.explicitModelId ?? preview?.configuredModelId ?? catalog?.defaultModelId;
 	const model = effectiveModelId ? catalog?.options.find((option) => option.modelId === effectiveModelId) : undefined;
 	const options = model?.supportedReasoningEfforts ?? [];
-	const inheritedEffort = model?.defaultReasoningEffort;
 	// 首次读取还没有目录，也不算失败。已有健康目录时，刷新中的 loading 不取消不兼容拦截。
 	const hasRefreshWarning = Boolean(input.catalogWarning || catalog?.warning);
-	const canVerify = Boolean(catalog && !hasRefreshWarning && model?.supportedReasoningEfforts !== undefined);
-	const awaitingFirstCatalog = Boolean(input.catalogIsLoading) && !catalog && !hasRefreshWarning;
-	const effectiveEffort = input.override ?? inheritedEffort;
+	const inheritedEffort = preview
+		? input.startInPlanMode
+			? preview.planModeReasoningEffort
+			: (preview.normalModeReasoningEffort ?? (hasRefreshWarning ? undefined : model?.defaultReasoningEffort))
+		: undefined;
+	// 同一项目本次已实测的目录在刷新失败时仍可用于校验，跨项目缓存或降级响应不能作为拦截依据。
+	const canVerify = Boolean(
+		catalog && !catalog.warning && input.catalogVerifiedInWorkspace && model?.supportedReasoningEfforts !== undefined,
+	);
+	const awaitingFirstCatalog =
+		Boolean(input.catalogIsLoading) && !input.catalogVerifiedInWorkspace && !hasRefreshWarning;
 	const validationError =
-		canVerify && effectiveEffort && !options.some((option) => option.effort === effectiveEffort)
-			? `模型 ${effectiveModelId} 不支持推理强度 ${effectiveEffort}，请选择该模型支持的档位。`
+		canVerify &&
+		(input.explicitModelId || preview) &&
+		input.override &&
+		!options.some((option) => option.effort === input.override)
+			? `模型 ${effectiveModelId} 不支持推理强度 ${input.override}，请选择该模型支持的档位。`
 			: null;
 	return {
 		options,

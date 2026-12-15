@@ -30,9 +30,10 @@ export async function saveRuntimeConfig(
 export async function fetchTerminalAgentModelSelectionOptions(
 	workspaceId: string | null,
 	agentId: RuntimeTerminalAgentModelSelectionAgentId,
+	includeCodexStartupPreview?: boolean,
 ): Promise<RuntimeTerminalAgentModelSelectionOptionsResponse> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);
-	return await trpcClient.runtime.getTerminalAgentModelSelectionOptions.query({ agentId });
+	return await trpcClient.runtime.getTerminalAgentModelSelectionOptions.query({ agentId, includeCodexStartupPreview });
 }
 
 export async function resetRuntimeDebugState(workspaceId: string | null): Promise<RuntimeDebugResetAllStateResponse> {

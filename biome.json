@@ -106,7 +106,12 @@
 										"message": "dd2db: Post-Deploy Verification completion (verifiedAt) is written only by the runtime; call deployment.markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone."
 									},
 									{
-										"group": ["**/subscription-quota", "**/subscription-quota/**"],
+										"group": [
+											"**/subscription-quota",
+											"**/subscription-quota/**",
+											"**/claude-account-usage-monitor",
+											"**/claude-account-usage-monitor/**"
+										],
 										"message": "Quota-Blind 防线（f5026）：普通 CLI 命令（含 task.ts / diagnostics.ts）严禁导入订阅配额控制面模块。"
 									}
 								]
@@ -169,7 +174,12 @@
 										"message": "Cline SDK 已退役，禁止重新引入其依赖。"
 									},
 									{
-										"group": ["**/subscription-quota", "**/subscription-quota/**"],
+										"group": [
+											"**/subscription-quota",
+											"**/subscription-quota/**",
+											"**/claude-account-usage-monitor",
+											"**/claude-account-usage-monitor/**"
+										],
 										"message": "Quota-Blind 防线（f5026）：Working Agent 提示词、终端/ACP 启动器严禁导入订阅配额控制面模块。"
 									}
 								]
