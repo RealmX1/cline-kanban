@@ -3,6 +3,8 @@ import type { ComponentProps } from "react";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NonModalFloatingFormWindowHostProvider } from "@/components/non-modal-floating-form-window-host-provider";
+import { buildRelatedTaskCreationDraftSeed } from "@/components/task-creation-draft-seed";
 import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -12,6 +14,7 @@ import {
 	type SelectedCounterpartKanbanBoardCardForAddReferenceRelation,
 } from "@/hooks/work-unit-relation-add-reference-relation-dialog-draft-validation";
 import { agentPromptFileAttachmentQueries } from "@/runtime/agent-prompt-file-attachment-query";
+import * as directlyRelatedPreviewQueries from "@/runtime/directly-related-task-preview-query";
 import * as peerCreationQueries from "@/runtime/peer-kanban-instance-backlog-task-creation-query";
 import * as taskIdPrefetch from "@/runtime/runtime-allocated-task-id-prefetch-pool-for-new-web-ui-task-cards";
 import * as taskCardActionQueries from "@/runtime/task-card-action-query";
@@ -27,6 +30,7 @@ import {
 	saveUserInterfacePreferencesSharedAcrossBrowserOrigins,
 } from "@/runtime/user-interface-preferences-shared-across-browser-origins-store";
 import * as relationModelingQueries from "@/runtime/work-unit-relation-modeling-query";
+import * as workspaceStateQueries from "@/runtime/workspace-state-query";
 import * as taskCardActionCommands from "@/state/task-card-action-commands-for-any-workspace";
 import * as creationBrowserRecovery from "@/state/task-editor-creation-submission-browser-recovery";
 import * as taskProjectAssignmentPreflight from "@/state/task-project-assignment-preflight";
@@ -46,6 +50,11 @@ vi.mock("@/state/task-project-assignment-preflight", () => ({
 	hasAcceptedTaskProjectAssignmentAnalysis: vi.fn(() => true),
 }));
 vi.mock("@/runtime/runtime-allocated-task-id-prefetch-pool-for-new-web-ui-task-cards", () => ({
+	ensureRuntimeAllocatedTaskIdPrefetchPoolFilled: vi.fn(),
+	takeRuntimeAllocatedTaskIdsForNewWebUiTaskCards: vi.fn((_workspaceId: string, count: number) => ({
+		status: "taken",
+		runtimeAllocatedTaskIds: Array.from({ length: count }, (_, index) => `new${String(index + 1).padStart(2, "0")}`),
+	})),
 	ensureOneRuntimeAllocatedTaskIdReadyForTaskEditorSubmission: vi.fn(async () => undefined),
 }));
 vi.mock("@/components/detail-panels/work-unit-relation-counterpart-kanban-board-card-picker", () => ({
@@ -1693,7 +1702,7 @@ describe("TaskEditorDialog interactions", () => {
 	it("PDV 预填等待关系草稿恢复，且只初始化一次", async () => {
 		const deferred = prepareDeferredRelationDraftRead();
 		const seed = followUpSeed();
-		const input = makeProps({ postDeployVerificationFollowUpTaskCreationDraftSeed: seed });
+		const input = makeProps({ taskCreationDraftSeed: seed });
 		await act(async () => root.render(<ControlledFollowUpTaskEditor input={input} />));
 		expect(getPromptTextarea().value).toBe("");
 		await act(async () => deferred.resolveDraftRead(null));
@@ -1714,11 +1723,7 @@ describe("TaskEditorDialog interactions", () => {
 		const deferred = prepareDeferredRelationDraftRead();
 		const seed = followUpSeed();
 		await act(async () =>
-			root.render(
-				<ControlledFollowUpTaskEditor
-					input={makeProps({ postDeployVerificationFollowUpTaskCreationDraftSeed: seed })}
-				/>,
-			),
+			root.render(<ControlledFollowUpTaskEditor input={makeProps({ taskCreationDraftSeed: seed })} />),
 		);
 		await act(async () => deferred.resolveDraftRead({ ...restoredCreationDraft("project-1"), createdTaskId: null }));
 		expect(getPromptTextarea().value).toBe("恢复 project-1 的创建需求");
@@ -1730,10 +1735,499 @@ describe("TaskEditorDialog interactions", () => {
 	it("PDV 来源项目未就绪时不初始化到当前项目", async () => {
 		const deferred = prepareDeferredRelationDraftRead();
 		const seed = followUpSeed("source-project");
-		await render(makeProps({ postDeployVerificationFollowUpTaskCreationDraftSeed: seed }));
+		await render(makeProps({ taskCreationDraftSeed: seed }));
 		await act(async () => deferred.resolveDraftRead(null));
 		expect(getPromptTextarea().value).toBe("");
 		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+	});
+
+	it("关联任务快捷种子预挂泛相关草稿且留空输入，建卡写完关系后失效来源与新任务预览缓存", async () => {
+		const invalidateCacheSpy = vi.spyOn(
+			directlyRelatedPreviewQueries,
+			"invalidateDirectlyRelatedTaskPreviewCacheForTask",
+		);
+		const deferred = prepareDeferredRelationDraftRead();
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-1",
+			taskId: "src09",
+			taskIncarnationCreatedAtEpochMs: 9001,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		await act(async () =>
+			root.render(
+				<ControlledFollowUpTaskEditor
+					input={makeProps({ taskCreationDraftSeed: seed, onCreate: vi.fn(() => "new09") })}
+				/>,
+			),
+		);
+		await act(async () => deferred.resolveDraftRead(null));
+		expect(getPromptTextarea().value).toBe("");
+		expect(
+			JSON.parse(
+				localStorage.getItem(
+					`reference-relation-modeling:project-1:task-being-created:${sessionStorage.getItem("reference-relation-modeling-browser-tab-identity")}`,
+				) ?? "null",
+			).referenceRelationDrafts,
+		).toEqual(seed.referenceRelationDrafts);
+
+		await typeIntoPrompt("跟进来源任务的补充改动");
+		await act(async () => findButtonByText("创建任务")?.click());
+
+		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledTimes(1);
+		expect(invalidateCacheSpy).toHaveBeenCalledWith(sourceTask);
+		expect(invalidateCacheSpy).toHaveBeenCalledWith(
+			expect.objectContaining({
+				workUnitType: "kanban_board_card",
+				workspaceId: "project-1",
+			}),
+		);
+	});
+
+	it("关联任务空文本种子在异步水合前允许先输入标题和正文，水合后保留输入且不误弹弃稿确认", async () => {
+		const deferred = prepareDeferredRelationDraftRead();
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-1",
+			taskId: "src10",
+			taskIncarnationCreatedAtEpochMs: 9010,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		const onCreate = vi.fn(() => "new10");
+		await act(async () =>
+			root.render(<ControlledCreationRecoveryEditor input={makeProps({ taskCreationDraftSeed: seed, onCreate })} />),
+		);
+
+		const titleInput = document.body.querySelector<HTMLInputElement>(
+			'input[placeholder="Leave empty to name this task from the description"]',
+		);
+		expect(titleInput).not.toBeNull();
+		await act(async () => {
+			const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+			setter?.call(titleInput, "先写的任务标题");
+			titleInput?.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		await typeIntoPrompt("水合前先输入的正文");
+
+		await act(async () => deferred.resolveDraftRead(null));
+
+		expect(findButtonByText("放弃更改")).toBeUndefined();
+		expect(titleInput?.value).toBe("先写的任务标题");
+		expect(getPromptTextarea().value).toBe("水合前先输入的正文");
+		expect(
+			JSON.parse(
+				localStorage.getItem(
+					`reference-relation-modeling:project-1:task-being-created:${sessionStorage.getItem("reference-relation-modeling-browser-tab-identity")}`,
+				) ?? "null",
+			).referenceRelationDrafts,
+		).toEqual(seed.referenceRelationDrafts);
+
+		await act(async () => findButtonByText("创建任务")?.click());
+		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith(
+			"project-1",
+			expect.objectContaining({
+				referenceRelationDrafts: seed.referenceRelationDrafts,
+			}),
+		);
+	});
+
+	it("存在未完成的旧批量队列时，关联任务种子触发弃稿确认并在确认放弃后切回单任务挂入来源关系", async () => {
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "batch-recovery-tab");
+		const deferred = prepareDeferredRelationDraftRead();
+		const storageKey = creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1");
+		localStorage.setItem(`${storageKey}:remaining-batch-prompts`, JSON.stringify(["旧批量任务 A", "旧批量任务 B"]));
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-1",
+			taskId: "src11",
+			taskIncarnationCreatedAtEpochMs: 9011,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		await act(async () =>
+			root.render(<ControlledCreationRecoveryEditor input={makeProps({ taskCreationDraftSeed: seed })} />),
+		);
+		await act(async () => deferred.resolveDraftRead(null));
+
+		expect(findButtonByText("放弃更改")).toBeDefined();
+		await act(async () => findButtonByText("放弃更改")?.click());
+
+		expect(localStorage.getItem(`${storageKey}:remaining-batch-prompts`)).toBeNull();
+		expect(getPromptTextarea().value).toBe("");
+		expect(
+			JSON.parse(
+				localStorage.getItem(
+					`reference-relation-modeling:project-1:task-being-created:${sessionStorage.getItem("reference-relation-modeling-browser-tab-identity")}`,
+				) ?? "null",
+			).referenceRelationDrafts,
+		).toEqual(seed.referenceRelationDrafts);
+	});
+
+	it("托管浮窗：从其他项目空分支打开自动补查基础分支，可直接提交到来源项目", async () => {
+		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue({
+			repoPath: "/repo-b",
+			statePath: "/repo-b/state.json",
+			git: {
+				currentBranch: "main",
+				defaultBranch: "main",
+				branches: [
+					{ name: "main", isCurrent: true, isRemote: false },
+					{ name: "develop", isCurrent: false, isRemote: false },
+				],
+			},
+			board: { columns: [] },
+			sessions: {},
+			revision: 1,
+		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>);
+		const deferred = prepareDeferredRelationDraftRead();
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-b",
+			taskId: "src12a",
+			taskIncarnationCreatedAtEpochMs: 90120,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		const props = makeProps({
+			workspaceId: "project-b",
+			editorSessionWorkspaceId: "project-b",
+			branchRef: "",
+			branchOptions: [],
+			taskCreationDraftSeed: seed,
+			onCreate: vi.fn(() => "new12a"),
+		});
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<TaskEditorDialog {...props} />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			),
+		);
+		await act(async () => deferred.resolveDraftRead(null));
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		await typeIntoPrompt("跨项目来源卡的关联新任务");
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		await act(async () => findButtonByText("创建任务")?.click());
+
+		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith(
+			"project-b",
+			expect.objectContaining({
+				newTaskCard: expect.objectContaining({ baseRef: "main" }),
+				referenceRelationDrafts: seed.referenceRelationDrafts,
+			}),
+		);
+	});
+
+	it("托管浮窗：来源项目记住过已删除旧分支且初始分支列表为空时，自动回落仓库真实默认分支", async () => {
+		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue({
+			repoPath: "/repo-b",
+			statePath: "/repo-b/state.json",
+			git: {
+				currentBranch: "main",
+				defaultBranch: "main",
+				branches: [
+					{ name: "main", isCurrent: true, isRemote: false },
+					{ name: "develop", isCurrent: false, isRemote: false },
+				],
+			},
+			board: { columns: [] },
+			sessions: {},
+			revision: 1,
+		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>);
+		const deferred = prepareDeferredRelationDraftRead();
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-b",
+			taskId: "src12b",
+			taskIncarnationCreatedAtEpochMs: 90121,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		const props = makeProps({
+			workspaceId: "project-b",
+			editorSessionWorkspaceId: "project-b",
+			branchRef: "deleted-old-feature-branch",
+			branchOptions: [],
+			taskCreationDraftSeed: seed,
+			onCreate: vi.fn(() => "new12b"),
+		});
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<TaskEditorDialog {...props} />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			),
+		);
+		await act(async () => deferred.resolveDraftRead(null));
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		await typeIntoPrompt("已删旧分支回落默认分支的关联任务");
+		await act(async () => findButtonByText("创建任务")?.click());
+
+		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith(
+			"project-b",
+			expect.objectContaining({
+				newTaskCard: expect.objectContaining({ baseRef: "main" }),
+				referenceRelationDrafts: seed.referenceRelationDrafts,
+			}),
+		);
+	});
+
+	it("托管浮窗：水合前先改选远端设备项目再切回本机，不在远端提前消费种子，切回本机后仍完整挂入来源关系", async () => {
+		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockResolvedValue({
+			repoPath: "/repo-b",
+			statePath: "/repo-b/state.json",
+			git: {
+				currentBranch: "main",
+				defaultBranch: "main",
+				branches: [{ name: "main", isCurrent: true, isRemote: false }],
+			},
+			board: { columns: [] },
+			sessions: {},
+			revision: 1,
+		} as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>);
+		const deferred = prepareDeferredRelationDraftRead();
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-b",
+			taskId: "src12c",
+			taskIncarnationCreatedAtEpochMs: 90122,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		const selectableProjects = [
+			{
+				workspaceId: "project-b",
+				projectName: "项目 B",
+				repositoryPath: "/repo-b",
+			},
+			{
+				workspaceId: "peer-remote~project-r",
+				projectName: "远端项目 R",
+				repositoryPath: "/repo-r",
+			},
+		];
+		const props = makeProps({
+			workspaceId: "project-b",
+			editorSessionWorkspaceId: "project-b",
+			branchRef: "main",
+			branchOptions: [{ value: "main", label: "main" }],
+			taskCreationDraftSeed: seed,
+			taskCreationTargetProjectField: {
+				taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+				selectableProjects,
+				selectedTargetWorkspaceId: "project-b",
+				onSelectTargetWorkspaceId: vi.fn(),
+			},
+			onCreate: vi.fn(() => "new12c"),
+		});
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<TaskEditorDialog {...props} />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			),
+		);
+
+		// 水合尚未完成前切到远端项目
+		const switchToRemote = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("项目 B"),
+		);
+		await act(async () => switchToRemote?.click());
+		const remoteOption = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("远端项目 R"),
+		);
+		await act(async () => remoteOption?.click());
+
+		// 切回本机项目 B 后再完成水合
+		const switchBackToLocal = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("远端项目 R"),
+		);
+		await act(async () => switchBackToLocal?.click());
+		const localOption = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("项目 B"),
+		);
+		await act(async () => localOption?.click());
+
+		await act(async () => deferred.resolveDraftRead(null));
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		await typeIntoPrompt("远端往返后仍保留来源关系");
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		await act(async () => findButtonByText("创建任务")?.click());
+
+		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith(
+			"project-b",
+			expect.objectContaining({
+				referenceRelationDrafts: seed.referenceRelationDrafts,
+			}),
+		);
+	});
+
+	it("托管浮窗：水合完成前在浮窗内改选其他本机项目不死锁，并保留对来源任务的关联草稿", async () => {
+		vi.spyOn(workspaceStateQueries, "fetchWorkspaceState").mockImplementation(
+			async (workspaceId) =>
+				({
+					repoPath: `/repo-${workspaceId}`,
+					statePath: `/repo-${workspaceId}/state.json`,
+					git: {
+						currentBranch: "main",
+						defaultBranch: "main",
+						branches: ["main", "develop"],
+					},
+					board: { columns: [] },
+					sessions: {},
+					revision: 1,
+				}) as unknown as Awaited<ReturnType<typeof workspaceStateQueries.fetchWorkspaceState>>,
+		);
+		const deferred = prepareDeferredRelationDraftRead();
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-b",
+			taskId: "src12",
+			taskIncarnationCreatedAtEpochMs: 9012,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		const selectableProjects = [
+			{
+				workspaceId: "project-a",
+				projectName: "项目 A",
+				repositoryPath: "/repo-a",
+			},
+			{
+				workspaceId: "project-b",
+				projectName: "项目 B",
+				repositoryPath: "/repo-b",
+			},
+		];
+		const props = makeProps({
+			workspaceId: "project-b",
+			editorSessionWorkspaceId: "project-b",
+			branchRef: "",
+			branchOptions: [],
+			taskCreationDraftSeed: seed,
+			taskCreationTargetProjectField: {
+				taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+				selectableProjects,
+				selectedTargetWorkspaceId: "project-b",
+				onSelectTargetWorkspaceId: vi.fn(),
+			},
+			onCreate: vi.fn(() => "new12"),
+		});
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<TaskEditorDialog {...props} />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			),
+		);
+
+		// 水合尚未返回前，将目标项目从 project-b 改选为另一本机项目 project-a
+		const projectTrigger = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("项目 B"),
+		);
+		expect(projectTrigger).toBeDefined();
+		await act(async () => projectTrigger?.click());
+		const projectAOption = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("项目 A"),
+		);
+		expect(projectAOption).toBeDefined();
+		await act(async () => projectAOption?.click());
+
+		await act(async () => deferred.resolveDraftRead(null));
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		await typeIntoPrompt("跨项目关联新任务");
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		await act(async () => findButtonByText("创建任务")?.click());
+
+		expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith(
+			"project-a",
+			expect.objectContaining({
+				referenceRelationDrafts: seed.referenceRelationDrafts,
+			}),
+		);
+	});
+
+	it("断网恢复轮询确认关系完成后，同样失效来源任务与新任务的关联预览缓存", async () => {
+		sessionStorage.setItem("reference-relation-modeling-browser-tab-identity", "reconcile-recovery-tab");
+		const invalidateCacheSpy = vi.spyOn(
+			directlyRelatedPreviewQueries,
+			"invalidateDirectlyRelatedTaskPreviewCacheForTask",
+		);
+		const deferred = prepareDeferredRelationDraftRead();
+		const sourceTask = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "project-1",
+			taskId: "src13",
+			taskIncarnationCreatedAtEpochMs: 9013,
+		};
+		const seed = buildRelatedTaskCreationDraftSeed(sourceTask);
+		const storageKey = creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1");
+		const pendingRequest: TaskEditorCreationSubmissionRequest = {
+			submissionId: "11111111-1111-4111-8111-111111111111",
+			newTaskCard: {
+				id: "new13",
+				title: "恢复后的关联任务",
+				prompt: "恢复后的关联任务正文",
+				baseRef: "main",
+				createdAt: 99_001,
+				updatedAt: 99_001,
+				startInPlanMode: true,
+				autoReviewEnabled: false,
+				autoReviewMode: "commit",
+			},
+			referenceRelationDrafts: seed.referenceRelationDrafts,
+			relationRevocations: [],
+			startAgentAfterCreation: false,
+			suggestNameAfterCreation: false,
+			webUiUserDecisionClientCharacteristics: {
+				triggeringDomEventIsTrusted: true,
+				navigatorWebdriver: false,
+				navigatorUserAgent: "vitest",
+			},
+		};
+		creationBrowserRecovery.savePendingTaskEditorCreationSubmission(storageKey, {
+			workspaceId: "project-1",
+			request: pendingRequest,
+			editorInputSnapshot: "",
+			keepEditorOpenAfterPersistence: false,
+			openTaskAfterPersistence: false,
+			editorDraftWasExplicitlyDiscarded: false,
+			batchPromptsAfterCurrentCard: null,
+			keepEditorOpenAfterBatchCompletion: false,
+		});
+		vi.spyOn(creationQueries, "readTaskEditorCreationSubmissionStatus").mockResolvedValue(
+			creationStatus(pendingRequest, "project-1"),
+		);
+
+		await render(makeProps({ prompt: "" }));
+		await act(async () => deferred.resolveDraftRead(null));
+		await act(async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		expect(invalidateCacheSpy).toHaveBeenCalledWith(sourceTask);
+		expect(invalidateCacheSpy).toHaveBeenCalledWith({
+			workUnitType: "kanban_board_card",
+			workspaceId: "project-1",
+			taskId: "new13",
+			taskIncarnationCreatedAtEpochMs: 99_001,
+		});
 	});
 
 	it("草稿尚未水合时按钮和全部创建快捷键均等待，空草稿水合后照常创建", async () => {
