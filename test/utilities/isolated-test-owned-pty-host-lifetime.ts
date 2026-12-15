@@ -157,6 +157,15 @@ function sameSocketIdentity(
 	return a !== null && b !== null && a.device === b.device && a.inode === b.inode;
 }
 
+function unlinkVerifiedSocket(socketPath: string): void {
+	try {
+		unlinkSync(socketPath);
+	} catch (error) {
+		// 另一个回收进程可能在最后一次身份核对后先一步删除 socket。
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+}
+
 export function resolveTestPtyLifetimeRecordsDirectory(): string {
 	return (
 		process.env[TEST_PTY_LIFETIME_RECORDS_DIRECTORY_ENVIRONMENT_VARIABLE] ??
@@ -688,7 +697,7 @@ export async function reclaimTestOwnedPtyHostLifetime(leasePath: string): Promis
 						if (!(await socketHasNoListener(record.socketPath)))
 							throw new Error("socket 仍有监听者，保留 unknown");
 						if (sameSocketIdentity(record.socketIdentity, readSocketIdentity(record.socketPath)))
-							unlinkSync(record.socketPath);
+							unlinkVerifiedSocket(record.socketPath);
 					}
 					record.outcome = "completed";
 					delete record.diagnostic;
@@ -737,7 +746,7 @@ export async function reclaimTestOwnedPtyHostLifetime(leasePath: string): Promis
 		(await socketHasNoListener(lease.ownerSocketPath)) &&
 		sameSocketIdentity(lease.ownerSocketIdentity, readSocketIdentity(lease.ownerSocketPath))
 	)
-		unlinkSync(lease.ownerSocketPath);
+		unlinkVerifiedSocket(lease.ownerSocketPath);
 	return allCompleted;
 }
 
