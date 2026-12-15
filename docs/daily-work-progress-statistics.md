@@ -51,7 +51,7 @@ Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column�
 | agent | 读取 | 去重键 |
 | --- | --- | --- |
 | Claude Code | assistant 记录的 `message.usage`（含 `cache_creation` 5m/1h 细分、`speed`、`inference_geo`）；主转录与 `<转录去掉 .jsonl>/subagents/agent-*.jsonl` | `claude:<message.id>`：同一 message 的多个内容块行、subagent 与 fork 复制只计一次 |
-| Codex | `event_msg/token_count` 的 `last_token_usage`；模型取同一分段此前最近的 `turn_context` 或 `thread_settings_applied`，套餐取事件的 `rate_limits.plan_type`。`service_tier` 为 fast/priority 按快速档，缺失或 default 为标准档，ultrafast、flex 等原样保留并标为未定价。`model_provider_id` 不是 openai 时单独成组，不套用 OpenAI 价目 | `codex:` 加 `[total_token_usage, last_token_usage]`：重复推送的事件只计一次；`info: null` 跳过 |
+| Codex | `event_msg/token_count` 的 `last_token_usage`；模型取同一分段此前最近的 `turn_context` 或 `thread_settings_applied`，套餐取事件的 `rate_limits.plan_type`。`service_tier` 为 fast/priority 按快速档，缺失或 default 为标准档，ultrafast 在已声明型号（`gpt-6.2-sol` / `gpt-6.2-astra`）按当前 3× 促销价估算（2027-03-01 起按官方公告调至 6×，届时需更新），flex 与未支持 ultrafast 的型号原样保留并标为未定价。`model_provider_id` 不是 openai 时单独成组，不套用 OpenAI 价目 | `codex:` 加 `[total_token_usage, last_token_usage]`：重复推送的事件只计一次；`info: null` 跳过 |
 | Antigravity | `transcript_full.jsonl` 中 `MODEL/PLANNER_RESPONSE`（`DONE`/`CANCELED`/`ERROR`）与 `SYSTEM/CHECKPOINT`（`DONE`）的 `input_tokens` / `cache_read_tokens` / `output_tokens`；`CHECKPOINT` 缺 `model` 时沿用同文件游标最近模型。仅从 `status === "DONE"` 且正文头部锚定 `Created the following subagent:` 的 `GENERIC` 记录在 `>= notBeforeEpochMs` 后增量发现子代理 `transcript_full.jsonl`（BFS 防环、上限 64 文件）。归入独立 `providerId: "antigravity"`（UI 显示 `Google（Antigravity）`），按模型分别查 Google 或 Anthropic 价目 | `antigravity:` 加 `[type, step_index, occurredAtEpochMs, modelId, input, cacheRead, output]`：fork 副本自然去重，rewind 复用 `step_index` 后的新请求保留 |
 | Kimi | wire 1.5 `usage.record`（`usageScope` 为 `turn` 或 `session` 压缩）的 `inputOther` / `inputCacheCreation` / `inputCacheRead` / `output`；主会话与同目录 `agents/<id>/wire.jsonl` 子代理一并采集。官方 `kimi-code/*` 归入 `providerId: "kimi-code"`（UI 显示 `Moonshot（Kimi Code）`），具名 `-highspeed` 拆出 `fast` 档；非 `kimi-code/` 自定义 provider 加 `kimi-custom:` 命名空间隔离（不套用官方价目） | `kimi:` 加 `[time, agentId, usageScope, rawModel, inputOther, cacheWrite, cacheRead, output]` |
 | oh-my-pi（PTY JSONL） | `type === "message"` 且 `message.role === "assistant"` 的 `message.usage`（`input` / `cacheWrite` / `cacheRead` / `output` / `reasoningTokens`）；归入 `providerId: "omp:<provider>"`（空 provider 为 `"omp"`），UI 显示 `<Provider>（oh-my-pi）` | `omp:` 加 `[record.id, timestamp, providerId, modelId, ...tokens]`（避免会话内短 ID 跨会话撞号并保持 fork 去重） |
@@ -64,7 +64,7 @@ Codex 去重键不含会话 id，是有意的取舍：fork 若复制了父会话
 
 - 价目在 `daily-work-progress-token-usage-pricing.ts`，按具体模型 id 记录每类 token 的 $/MTok，并附 as-of 日期与官方页面地址（Anthropic pricing、OpenAI API pricing、Google Gemini API pricing、Moonshot Kimi pricing）。日期带后缀的快照 id 与 Antigravity 推理档后缀（`-(?:tiered-)?(?:minimal|low|medium|high|xhigh|max)`）按同型号同价。`opus`、`latest`、`kimi-for-coding`、`gemini-pro-orchestrator*` 这类会随上游漂移的别名不进价目。
 - 档位规则：
-  - fast：Anthropic 页面只列出 input/output，缓存类按同一倍率推算；OpenAI 直接取 Fast 档；Moonshot `k3.1-pro-highspeed` 取官方 2x 高速档（cache read 仍为 `$0.20`）。
+  - fast / ultrafast：Anthropic 页面只列出 input/output，缓存类按同一倍率推算；OpenAI 直接取 Fast 档，且 `gpt-6.2-sol` / `gpt-6.2-astra` 的 Ultrafast 档截至 2027-02-28 按 3× 标准档估算（2027-03-01 起调至 6×，待届时更新）；Moonshot `k3.1-pro-highspeed` 取官方 2x 高速档（cache read 仍为 `$0.20`）。
   - 长 prompt：Haiku 5.5 超过 100K，OpenAI 超过 272K；Google Gemini 4 与 Moonshot Kimi 全上下文统一定价（无长 prompt 加价）。
   - US-only inference：`inference_geo` 不是 global 时按 1.1 倍。
   - 缺少写入时长细分的 cache write 按较短的一档计价。

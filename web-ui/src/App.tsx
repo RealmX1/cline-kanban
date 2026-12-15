@@ -927,10 +927,8 @@ export default function App(): ReactElement {
 	const dailyWorkProgressStatistics = useDailyWorkProgressStatistics();
 	const estimatedCostVisibleWorkspaceIds = useMemo(
 		() =>
-			!isBoardScopeAllProjectsSelected && projectRuntimeWorkspaceId && !currentProjectBelongsToAnotherKanbanInstance
-				? [projectRuntimeWorkspaceId]
-				: undefined,
-		[isBoardScopeAllProjectsSelected, projectRuntimeWorkspaceId, currentProjectBelongsToAnotherKanbanInstance],
+			isBoardScopeAllProjectsSelected ? undefined : projectRuntimeWorkspaceId ? [projectRuntimeWorkspaceId] : [],
+		[isBoardScopeAllProjectsSelected, projectRuntimeWorkspaceId],
 	);
 	useTaskEstimatedCostSync(estimatedCostVisibleWorkspaceIds);
 	const peerKanbanInstanceManagement = usePeerKanbanInstanceManagementPanel(projects);
