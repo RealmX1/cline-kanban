@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, chmod, mkdir, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
-import { connect as connectTcp, createServer, type Server as NetServer } from "node:net";
+import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -25,6 +25,7 @@ import {
 import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../../src/core/peer-kanban-instance-state-stream-contract";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import { startLoopbackTunnel } from "../utilities/loopback-tunnel";
 import { nodeScriptHeader } from "../utilities/node-script-header";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
@@ -42,7 +43,7 @@ const cliEntrypoint = resolve(process.cwd(), "src/cli.ts");
 const SHARED_PROJECT_DIRECTORY_NAME = "shared-fixture-project";
 
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
-const proxyServers: Array<HttpServer | NetServer> = [];
+const proxyServers: HttpServer[] = [];
 const streamClients: WebSocket[] = [];
 afterEach(async () => {
 	for (const client of streamClients.splice(0)) client.terminate();
@@ -51,9 +52,7 @@ afterEach(async () => {
 			(server) =>
 				new Promise<void>((resolveClose) => {
 					server.close(() => resolveClose());
-					if ("closeAllConnections" in server && typeof server.closeAllConnections === "function") {
-						server.closeAllConnections();
-					}
+					server.closeAllConnections();
 				}),
 		),
 	);
@@ -1862,18 +1861,11 @@ describe(
 
 			// 搭建本地 TCP 转发器模拟中转隧道，并抓取经过中转的所有原始字节，验证零明文令牌/项目名泄露
 			const capturedRelayBytes: Buffer[] = [];
-			const tunnelServer = createServer((clientSocket) => {
-				const upstream = connectTcp({ host: "127.0.0.1", port: owningIngressPort });
-				clientSocket.on("data", (chunk) => capturedRelayBytes.push(Buffer.from(chunk)));
-				upstream.on("data", (chunk) => capturedRelayBytes.push(Buffer.from(chunk)));
-				clientSocket.pipe(upstream);
-				upstream.pipe(clientSocket);
-				clientSocket.on("error", () => upstream.destroy());
-				upstream.on("error", () => clientSocket.destroy());
+			const tunnel = await startLoopbackTunnel({
+				upstreamPort: owningIngressPort,
+				onBytes: (chunk) => capturedRelayBytes.push(Buffer.from(chunk)),
 			});
-			proxyServers.push(tunnelServer);
-			await new Promise<void>((resolveListen) => tunnelServer.listen(0, "127.0.0.1", resolveListen));
-			const tunnelPort = (tunnelServer.address() as { port: number }).port;
+			const tunnelPort = tunnel.port;
 
 			// 来访实例经模拟中转隧道完成 HTTPS Pinned TLS 配对
 			const paired = await accessor.cli(
@@ -1926,7 +1918,7 @@ describe(
 			expect(probedBoth.probes.every((probe) => probe.check.transportSecurityMode === "tls_pinned_cert")).toBe(true);
 
 			// 停掉本地中转隧道：manual 锁定时 check 明确报告 local_tunnel_port_not_listening
-			await new Promise<void>((resolveClose) => tunnelServer.close(() => resolveClose()));
+			await tunnel.stop();
 			const setManualMode = await accessor.cli(
 				"instance",
 				"peer",

@@ -2,12 +2,7 @@ import { createHash, X509Certificate } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
-import {
-	connect as connectTcp,
-	createServer as createNetServer,
-	type Server as NetServer,
-	type Socket,
-} from "node:net";
+import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -66,6 +61,8 @@ import {
 } from "../../../src/server/peer-kanban-instance-runtime-state-source";
 import { createPeerKanbanInstanceStateStreamClientManager } from "../../../src/server/peer-kanban-instance-state-stream-client";
 import { forwardTerminalWebSocketUpgradeToOwningPeerKanbanInstance } from "../../../src/server/peer-kanban-instance-terminal-websocket-forwarder";
+
+import { startLoopbackTunnel } from "../../utilities/loopback-tunnel";
 
 async function findFreeLoopbackPort(): Promise<number> {
 	const server = createNetServer();
@@ -544,15 +541,7 @@ describe("对端入口端到端 TLS、单对端多端点热切换与细粒度故
 			});
 
 			// 此时启动本地 TCP 转发器（监听 tunnelPort 转发到 directPort），模拟隧道恢复！
-			const tcpTunnel = createNetServer((clientSocket) => {
-				const upstream = connectTcp({ host: "127.0.0.1", port: directPort });
-				clientSocket.pipe(upstream);
-				upstream.pipe(clientSocket);
-				clientSocket.on("error", () => upstream.destroy());
-				upstream.on("error", () => clientSocket.destroy());
-			});
-			serversToClose.push(tcpTunnel);
-			await new Promise<void>((resolve) => tcpTunnel.listen(tunnelPort, "127.0.0.1", resolve));
+			const tunnel = await startLoopbackTunnel({ listenPort: tunnelPort, upstreamPort: directPort });
 
 			// 等待后台恢复探测连续 2 次成功后自动平滑回切到最高优先级主端点 zorocloud-tunnel。
 			const deadline = Date.now() + 5_000;
@@ -567,7 +556,7 @@ describe("对端入口端到端 TLS、单对端多端点热切换与细粒度故
 			);
 
 			// 停掉隧道并切到 manual 模式锁定 zorocloud-tunnel：绝不自动切备用，准确报告 local_tunnel_port_not_listening。
-			await closeServer(tcpTunnel);
+			await tunnel.stop();
 			await updatePairedPeerKanbanInstanceEndpoints({
 				instance: peerId,
 				activeIngressEndpointId: "zorocloud-tunnel",
