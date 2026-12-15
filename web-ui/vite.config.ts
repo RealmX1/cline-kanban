@@ -62,6 +62,11 @@ export default defineConfig({
 		__APP_VERSION__: JSON.stringify(rootPkg.version),
 	},
 	build: {
+		// 支持测试列车与任务工作树把前端构建输出隔离到外部目录；相对路径统一按仓库根目录解析，与 scripts/build.mjs 保持一致。
+		outDir: process.env.KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY?.trim()
+			? resolve(__dirname, "..", process.env.KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY.trim())
+			: "dist",
+		emptyOutDir: true,
 		// esbuild minification corrupts xterm's DECRQM requestMode helper in the
 		// production bundle, which breaks full-screen TUIs like OpenCode at runtime.
 		// Keep xterm unminified, but selectively minify the rest of the app below.
