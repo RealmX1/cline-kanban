@@ -1113,6 +1113,20 @@ function writeReports(evidenceDirectory, manifest) {
 	return cases;
 }
 
+const CURSOR_FORK_EVIDENCE_PATTERN = /(?:name:\s*["']fork["']|["']\/fork["']|Fork the current chat)/;
+
+export function extractCursorForkEvidenceExcerpt(text) {
+	// 避免前导 `.{0,90}` 在超大 minified JS bundle 上产生逐字符回溯（11MB 可耗时数秒至十余秒）。
+	const match = CURSOR_FORK_EVIDENCE_PATTERN.exec(text);
+	if (!match) return null;
+	const lineStart = text.lastIndexOf("\n", match.index - 1) + 1;
+	const excerptStart = Math.max(lineStart, match.index - 90);
+	const nextNewline = text.indexOf("\n", match.index + match[0].length);
+	const lineEnd = nextNewline === -1 ? text.length : nextNewline;
+	const excerptEnd = Math.min(lineEnd, match.index + match[0].length + 160);
+	return text.slice(excerptStart, excerptEnd).replace(/\r$/, "");
+}
+
 function probeCursorCapability(evidenceDirectory) {
 	const binary = findBinary("cursor-agent");
 	const result = {
@@ -1134,9 +1148,9 @@ function probeCursorCapability(evidenceDirectory) {
 			if (!entry.endsWith(".js")) continue;
 			const path = join(dirname(binary), entry);
 			const text = readText(path);
-			const match = text.match(/.{0,90}(?:name:\s*["']fork["']|["']\/fork["']|Fork the current chat).{0,160}/);
-			if (match) {
-				result.installedForkEvidence = { path, sha256: sha256(text), excerpt: match[0] };
+			const excerpt = extractCursorForkEvidenceExcerpt(text);
+			if (excerpt) {
+				result.installedForkEvidence = { path, sha256: sha256(text), excerpt };
 				break;
 			}
 		}

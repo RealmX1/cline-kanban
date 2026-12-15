@@ -157,6 +157,22 @@ function resetIsolatedWorktreeToCommit(isolatedWorktreePath: string, commitSha: 
 	);
 }
 
+function checkCommitAncestry(
+	repositoryPath: string,
+	ancestorSha: string,
+	descendantSha: string,
+	env?: NodeJS.ProcessEnv,
+): "ancestor" | "not_ancestor" | "unreadable" {
+	const res = spawnSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
+		cwd: repositoryPath,
+		encoding: "utf8",
+		env: createCleanGitEnv(env),
+	});
+	if (res.status === 0) return "ancestor";
+	if (res.status === 1) return "not_ancestor";
+	return "unreadable";
+}
+
 export function parseKanbanOriginTrailersFromCommitMessage(commitMessage: string): CrossMachineKanbanOriginTrailer {
 	let originInstanceId: string | null = null;
 	let originWorkspaceId: string | null = null;
@@ -656,7 +672,10 @@ export function classifyMonitorAiRemediationAction(options: {
 				: `npm run test:guarded -- ${deterministicFiles.join(" ")}`
 			: "npm run check:task";
 	const sampleExcerpt =
-		options.isolationTriages.find((item) => item.sampleErrorExcerpt)?.sampleErrorExcerpt ?? "见列车运行日志";
+		options.isolationTriages.find((item) => item.verdict === "deterministic_regression" && item.sampleErrorExcerpt)
+			?.sampleErrorExcerpt ??
+		options.isolationTriages.find((item) => item.sampleErrorExcerpt)?.sampleErrorExcerpt ??
+		"见列车运行日志";
 	const prompt = [
 		`【来自 Mainline Test Train Monitor AI 的深层回归回派（run=${options.runId}）】`,
 		`- 失败主干提交：${options.targetCommitSha}`,
@@ -770,12 +789,16 @@ export async function triageAndAttributeMainlineFailure(options: {
 
 	const allIsolatedNonDeterministic =
 		isolationTriages.length > 0 && isolationTriages.every((item) => item.verdict !== "deterministic_regression");
-	const firstDeterministicTest =
-		isolationTriages.find((item) => item.verdict === "deterministic_regression")?.testFile ?? null;
+	const deterministicTests = isolationTriages
+		.filter((item) => item.verdict === "deterministic_regression")
+		.map((item) => item.testFile);
+	const firstDeterministicTest = deterministicTests[0] ?? null;
 
 	let firstBadCommitSha: string | null = null;
 	let bisectSteps: Array<{ commitSha: string; passed: boolean }> = [];
 	let unreproducedOrInfraReason: string | null = null;
+	let attributionTestFile: string | null = null;
+	const baselineExcludedTestFiles = new Set<string>();
 
 	const stageExitedBySignal =
 		failedStageOutcome !== null && (failedStageOutcome.exitCode < 0 || failedStageOutcome.exitCode >= 128);
@@ -791,24 +814,101 @@ export async function triageAndAttributeMainlineFailure(options: {
 	} else if (isolationTriages.some((item) => item.hadInfraOrSignalFailure) && !firstDeterministicTest) {
 		unreproducedOrInfraReason = "隔离复跑遇到信号终止或基础设施故障，保留归因未知并暂停自动处置";
 	} else if (!allIsolatedNonDeterministic) {
-		if (firstDeterministicTest) {
-			if (options.runRecord.batchedCommitShas.length > 1) {
-				const bisectResult = await bisectFirstBadCommitInIsolatedWorktree({
-					isolatedWorktreePath: options.isolatedWorktreePath,
-					batchedCommitShas: options.runRecord.batchedCommitShas,
-					failingTestFile: firstDeterministicTest,
-					isolatedRunner: options.isolatedRunner,
-					env: options.env,
-				});
-				bisectSteps = bisectResult.steps;
-				if (bisectResult.abortedByInfraOrSignal) {
-					unreproducedOrInfraReason =
-						"测试文件多提交二分过程中遇到信号终止或基础设施故障，保留归因未知并暂停自动处置";
-				} else {
-					firstBadCommitSha = bisectResult.firstBadCommitSha;
-				}
+		if (deterministicTests.length > 0) {
+			const isolatedRunner = options.isolatedRunner ?? defaultIsolatedTestRunner;
+			const baselineSha = options.runRecord.previousWatermarkCommitSha;
+
+			// 与静态阶段失败对称：缺少独立且位于目标提交祖先链上的前序绿基线时，无法证明失败由本次提交引入，直接保留未知。
+			if (!baselineSha || baselineSha === options.runRecord.targetCommitSha) {
+				unreproducedOrInfraReason =
+					"测试阶段缺少独立于目标提交的可比较前序绿基线，无法确认该失败由本次提交引入，保留归因未知并暂停自动处置";
 			} else {
-				firstBadCommitSha = options.runRecord.batchedCommitShas[0] ?? options.runRecord.targetCommitSha;
+				const ancestry = checkCommitAncestry(
+					repositoryPath,
+					baselineSha,
+					options.runRecord.targetCommitSha,
+					options.env,
+				);
+				if (ancestry === "not_ancestor") {
+					unreproducedOrInfraReason = `前序绿基线 ${baselineSha.slice(0, 7)} 已不是目标提交 ${options.runRecord.targetCommitSha.slice(0, 7)} 的祖先（疑似历史改写或分支分叉），无法可靠归因单提交，保留归因未知并暂停自动处置`;
+				} else if (ancestry === "unreadable") {
+					unreproducedOrInfraReason = `前序绿基线 ${baselineSha.slice(0, 7)} 在当前仓库不可检出（疑似历史重写或对象清理），无法完成基线复核，保留归因未知并暂停自动处置`;
+				} else {
+					const baselineVerifiedRegressionTests: string[] = [];
+					const baselineFailedFiles: string[] = [];
+					let baselineHitInfra = false;
+					let baselineCheckoutFailedReason: string | null = null;
+					try {
+						try {
+							resetIsolatedWorktreeToCommit(options.isolatedWorktreePath, baselineSha, options.env);
+						} catch (error) {
+							baselineCheckoutFailedReason = error instanceof Error ? error.message : String(error);
+						}
+						if (!baselineCheckoutFailedReason) {
+							for (const candidateTestFile of deterministicTests) {
+								if (!existsSync(join(options.isolatedWorktreePath, candidateTestFile))) {
+									baselineVerifiedRegressionTests.push(candidateTestFile);
+									continue;
+								}
+								const baselineOutcome = await isolatedRunner({
+									worktreePath: options.isolatedWorktreePath,
+									testFile: candidateTestFile,
+									attemptNumber: 1,
+									commitSha: baselineSha,
+								});
+								if (baselineOutcome.infraOrSignalFailure) {
+									// 任一基线探针遇到信号或基础设施异常即刻 fail-closed 中止，绝不绕过继续归因或派单。
+									baselineHitInfra = true;
+									baselineFailedFiles.push(candidateTestFile);
+									break;
+								}
+								if (baselineOutcome.passed) {
+									baselineVerifiedRegressionTests.push(candidateTestFile);
+								} else {
+									baselineFailedFiles.push(candidateTestFile);
+									baselineExcludedTestFiles.add(candidateTestFile);
+								}
+							}
+						}
+					} finally {
+						resetIsolatedWorktreeToCommit(
+							options.isolatedWorktreePath,
+							options.runRecord.targetCommitSha,
+							options.env,
+						);
+					}
+
+					if (baselineCheckoutFailedReason) {
+						unreproducedOrInfraReason = `前序绿基线 ${baselineSha.slice(0, 7)} 在当前仓库不可检出（疑似历史重写或对象清理：${baselineCheckoutFailedReason.split("\n")[0]}），无法完成基线复核，保留归因未知并暂停自动处置`;
+					} else if (baselineHitInfra) {
+						unreproducedOrInfraReason = `前序绿基线 ${baselineSha.slice(0, 7)} 复核测试探针时命中信号或基础设施异常（${baselineFailedFiles.join(", ")}），保留归因未知并暂停自动处置`;
+					} else if (baselineVerifiedRegressionTests.length === 0) {
+						unreproducedOrInfraReason = `前序绿基线 ${baselineSha.slice(0, 7)} 同样无法通过确定性失败测试（${baselineFailedFiles.join(", ")}；疑似宿主环境/QoS/依赖变化或既有问题），保留归因未知并暂停自动处置`;
+					} else {
+						attributionTestFile = baselineVerifiedRegressionTests[0] ?? null;
+					}
+				}
+			}
+
+			if (attributionTestFile) {
+				if (options.runRecord.batchedCommitShas.length > 1) {
+					const bisectResult = await bisectFirstBadCommitInIsolatedWorktree({
+						isolatedWorktreePath: options.isolatedWorktreePath,
+						batchedCommitShas: options.runRecord.batchedCommitShas,
+						failingTestFile: attributionTestFile,
+						isolatedRunner: options.isolatedRunner,
+						env: options.env,
+					});
+					bisectSteps = bisectResult.steps;
+					if (bisectResult.abortedByInfraOrSignal) {
+						unreproducedOrInfraReason =
+							"测试文件多提交二分过程中遇到信号终止或基础设施故障，保留归因未知并暂停自动处置";
+					} else {
+						firstBadCommitSha = bisectResult.firstBadCommitSha;
+					}
+				} else {
+					firstBadCommitSha = options.runRecord.batchedCommitShas[0] ?? options.runRecord.targetCommitSha;
+				}
 			}
 		} else if (failedStageOutcome) {
 			const stageProbeRunner = options.stageBisectRunner ?? defaultStageBisectProbeRunner;
@@ -827,28 +927,49 @@ export async function triageAndAttributeMainlineFailure(options: {
 			) {
 				unreproducedOrInfraReason = `阶段 ${failedStageOutcome.stage} 缺少独立于目标提交的可比较前序绿基线，无法确认该失败由本次提交引入，保留归因未知并暂停自动处置`;
 			} else {
+				const stageBaselineSha = options.runRecord.previousWatermarkCommitSha;
+				const stageAncestry = checkCommitAncestry(
+					repositoryPath,
+					stageBaselineSha,
+					options.runRecord.targetCommitSha,
+					options.env,
+				);
 				let baselineGreen = true;
-				try {
-					resetIsolatedWorktreeToCommit(
-						options.isolatedWorktreePath,
-						options.runRecord.previousWatermarkCommitSha,
-						options.env,
-					);
-					const baselineProbe = await stageProbeRunner({
-						worktreePath: options.isolatedWorktreePath,
-						stage: failedStageOutcome.stage,
-						commitSha: options.runRecord.previousWatermarkCommitSha,
-					});
-					if (!baselineProbe.passed || baselineProbe.infraOrSignalFailure) {
-						baselineGreen = false;
-						unreproducedOrInfraReason = `前序绿基线 ${options.runRecord.previousWatermarkCommitSha.slice(0, 7)} 同样无法通过 ${failedStageOutcome.stage} 探针（疑似环境变化或已有问题），保留归因未知并暂停自动处置`;
+				if (stageAncestry === "not_ancestor") {
+					baselineGreen = false;
+					unreproducedOrInfraReason = `前序绿基线 ${stageBaselineSha.slice(0, 7)} 已不是目标提交 ${options.runRecord.targetCommitSha.slice(0, 7)} 的祖先（疑似历史改写或分支分叉），无法可靠归因 ${failedStageOutcome.stage} 单提交，保留归因未知并暂停自动处置`;
+				} else if (stageAncestry === "unreadable") {
+					baselineGreen = false;
+					unreproducedOrInfraReason = `前序绿基线 ${stageBaselineSha.slice(0, 7)} 在当前仓库不可检出（疑似历史重写或对象清理），无法完成 ${failedStageOutcome.stage} 基线复核，保留归因未知并暂停自动处置`;
+				} else {
+					try {
+						let baselineCheckoutFailedReason: string | null = null;
+						try {
+							resetIsolatedWorktreeToCommit(options.isolatedWorktreePath, stageBaselineSha, options.env);
+						} catch (error) {
+							baselineCheckoutFailedReason = error instanceof Error ? error.message : String(error);
+						}
+						if (baselineCheckoutFailedReason) {
+							baselineGreen = false;
+							unreproducedOrInfraReason = `前序绿基线 ${stageBaselineSha.slice(0, 7)} 在当前仓库不可检出（疑似历史重写或对象清理：${baselineCheckoutFailedReason.split("\n")[0]}），无法完成 ${failedStageOutcome.stage} 基线复核，保留归因未知并暂停自动处置`;
+						} else {
+							const baselineProbe = await stageProbeRunner({
+								worktreePath: options.isolatedWorktreePath,
+								stage: failedStageOutcome.stage,
+								commitSha: stageBaselineSha,
+							});
+							if (!baselineProbe.passed || baselineProbe.infraOrSignalFailure) {
+								baselineGreen = false;
+								unreproducedOrInfraReason = `前序绿基线 ${stageBaselineSha.slice(0, 7)} 同样无法通过 ${failedStageOutcome.stage} 探针（疑似环境变化或已有问题），保留归因未知并暂停自动处置`;
+							}
+						}
+					} finally {
+						resetIsolatedWorktreeToCommit(
+							options.isolatedWorktreePath,
+							options.runRecord.targetCommitSha,
+							options.env,
+						);
 					}
-				} finally {
-					resetIsolatedWorktreeToCommit(
-						options.isolatedWorktreePath,
-						options.runRecord.targetCommitSha,
-						options.env,
-					);
 				}
 				if (baselineGreen) {
 					if (options.runRecord.batchedCommitShas.length > 1) {
@@ -901,15 +1022,26 @@ export async function triageAndAttributeMainlineFailure(options: {
 				.map((entry) => entry.trim())
 				.filter(Boolean)
 		: [];
+	// 被基线复核排除的既有/环境失败仅保留在报告原始排抖列表中供审计，不参与本次归因的故障分类与任务回派。
+	const attributionIsolationTriages =
+		baselineExcludedTestFiles.size > 0
+			? isolationTriages.filter((item) => !baselineExcludedTestFiles.has(item.testFile))
+			: isolationTriages;
+	const primaryAttributionErrorExcerpt =
+		(attributionTestFile
+			? attributionIsolationTriages.find((item) => item.testFile === attributionTestFile)?.sampleErrorExcerpt
+			: null) ??
+		attributionIsolationTriages.find((item) => item.verdict === "deterministic_regression" && item.sampleErrorExcerpt)
+			?.sampleErrorExcerpt ??
+		attributionIsolationTriages.find((item) => item.sampleErrorExcerpt)?.sampleErrorExcerpt ??
+		failedStageOutcome?.errorSummary ??
+		null;
 	const failureCategory = unreproducedOrInfraReason
 		? "flake_or_cross_file_pollution"
 		: classifyMonitorAiFailureCategory({
 				failedStage: failedStageOutcome?.stage ?? null,
-				errorExcerpt:
-					isolationTriages.find((item) => item.sampleErrorExcerpt)?.sampleErrorExcerpt ??
-					failedStageOutcome?.errorSummary ??
-					null,
-				isolationTriages,
+				errorExcerpt: primaryAttributionErrorExcerpt,
+				isolationTriages: attributionIsolationTriages,
 				badCommitChangedFiles,
 			});
 
@@ -933,7 +1065,7 @@ export async function triageAndAttributeMainlineFailure(options: {
 		targetCommitSha: options.runRecord.targetCommitSha,
 		firstBadCommitSha,
 		failureCategory,
-		isolationTriages,
+		isolationTriages: attributionIsolationTriages,
 		attribution,
 		localTaskContext,
 		currentInstanceId: options.currentInstanceId,
