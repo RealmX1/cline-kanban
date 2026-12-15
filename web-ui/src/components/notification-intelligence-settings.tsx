@@ -27,6 +27,7 @@ import {
 	notificationIntelligenceClient,
 } from "@/runtime/notification-intelligence-query";
 import { detectApiKeyProviderMismatch } from "@/utils/api-key-provider-mismatch";
+import { describeModelProviderIdProblem, suggestNormalizedModelProviderId } from "@/utils/model-provider-id";
 import { playNotificationSummarySpeech } from "@/utils/notification-summary-speech";
 
 const inputClassName = "w-full rounded border border-border bg-surface-0 px-2 py-1.5 text-sm text-text-primary";
@@ -113,6 +114,11 @@ function NotificationProviderCredentialsEditor({
 			? savedProfile
 			: undefined;
 	const trimmedApiKey = apiKey.trim();
+	// 只校验可编辑的 ID（已保存档案的 ID 锁定且已通过后端校验）；不静默改写，只给一键规范化建议。
+	const modelProviderIdProblem =
+		profile && !savedProfile ? describeModelProviderIdProblem(profile.modelProviderId) : null;
+	const normalizedModelProviderIdSuggestion =
+		profile && modelProviderIdProblem ? suggestNormalizedModelProviderId(profile.modelProviderId) : null;
 	const apiKeyMismatch = trimmedApiKey
 		? detectApiKeyProviderMismatch(trimmedApiKey.slice(0, 12), profile?.baseUrl)
 		: null;
@@ -216,9 +222,27 @@ function NotificationProviderCredentialsEditor({
 							className={inputClassName}
 							value={profile.modelProviderId}
 							disabled={Boolean(savedProfile)}
+							aria-invalid={modelProviderIdProblem ? true : undefined}
 							onChange={(event) => setProfile({ ...profile, modelProviderId: event.target.value })}
 						/>
 					</label>
+					{modelProviderIdProblem && (
+						<div className="flex flex-wrap items-center gap-2" data-provider-id-problem="">
+							<p role="alert" className="text-status-red">
+								{modelProviderIdProblem}
+							</p>
+							{normalizedModelProviderIdSuggestion && (
+								<Button
+									size="sm"
+									onClick={() =>
+										setProfile({ ...profile, modelProviderId: normalizedModelProviderIdSuggestion })
+									}
+								>
+									改为 {normalizedModelProviderIdSuggestion}
+								</Button>
+							)}
+						</div>
+					)}
 					<label className="block">
 						显示名称
 						<input
@@ -411,7 +435,7 @@ function NotificationProviderCredentialsEditor({
 					<div className="flex flex-wrap items-center gap-2">
 						<Button
 							variant="primary"
-							disabled={runBusy || (Boolean(savedProfile) && !editor.changed)}
+							disabled={runBusy || Boolean(modelProviderIdProblem) || (Boolean(savedProfile) && !editor.changed)}
 							onClick={() => void editor.saveSingle()}
 						>
 							保存此 Provider

@@ -1539,6 +1539,65 @@ describe("RuntimeSettingsDialog", () => {
 			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
 		});
 
+		const providerIdProblem = () =>
+			languageEditor()?.querySelector("[data-provider-id-problem]")?.textContent ?? null;
+		const zodProviderIdIssueMessage = JSON.stringify([
+			{
+				origin: "string",
+				code: "invalid_format",
+				format: "regex",
+				pattern: "/^[a-z0-9-]+$/u",
+				path: ["profile", "modelProviderId"],
+				message: "Invalid string: must match pattern /^[a-z0-9-]+$/u",
+			},
+		]);
+
+		it.each(["My-Provider", "my_provider", "my provider"])(
+			"Provider ID「%s」不合规：显示中文说明并禁用单存与整窗 Save",
+			async (invalidId) => {
+				const onOpenChange = vi.fn();
+				await renderSettings(true, onOpenChange);
+				await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+				await changeInput("Provider ID", invalidId, "语言模型");
+				expect(providerIdProblem()).toContain("只能包含小写字母、数字和连字符（-），例如 my-openai");
+				expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
+				await act(async () => findButtonByText(document.body, "Save")?.click());
+				expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+				expect(onOpenChange).not.toHaveBeenCalled();
+				expect(document.body.textContent).toContain(
+					"档案「新语言模型服务」的 Provider ID 只能包含小写字母、数字和连字符（-），例如 my-openai",
+				);
+			},
+		);
+
+		it("Provider ID 一键规范化，不静默改写输入", async () => {
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await changeInput("Provider ID", "My_Open AI!", "语言模型");
+			const providerIdInput = Array.from(languageEditor()?.querySelectorAll("label") ?? [])
+				.find((label) => label.textContent?.trim().startsWith("Provider ID"))
+				?.querySelector("input");
+			expect(providerIdInput?.value).toBe("My_Open AI!");
+			await act(async () => findButtonByText(document.body, "改为 my-open-ai")?.click());
+			expect(providerIdInput?.value).toBe("my-open-ai");
+			expect(providerIdProblem()).toBeNull();
+			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(false);
+		});
+
+		it("后端返回 zod 校验错误时，单存与整窗 Save 都显示中文而非 JSON", async () => {
+			notificationSettingsMocks.saveProvider.mockRejectedValue(new Error(zodProviderIdIssueMessage));
+			await renderSettings();
+			await changeInput("显示名称", "触发后端校验", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(runStateText()).toBe("保存失败：Provider ID：只能包含小写字母、数字和连字符（-），例如 my-openai");
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(document.body.textContent).toContain(
+				"档案「触发后端校验（keychain-text）」保存失败：Provider ID：只能包含小写字母、数字和连字符（-），例如 my-openai",
+			);
+			expect(document.body.textContent).not.toContain("invalid_format");
+			expect(document.body.textContent).not.toContain('"path"');
+		});
+
 		it("F13 环境变量名取后端下发的字段", async () => {
 			mockSingleProvider({
 				...environmentTextProvider,

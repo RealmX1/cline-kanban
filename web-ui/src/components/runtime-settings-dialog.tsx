@@ -101,6 +101,7 @@ import { normalizeOpenTargetId } from "@/utils/open-targets";
 import { formatPathForDisplay } from "@/utils/path-display";
 import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveProjectFilesystemAccessRouteForBrowser } from "@/utils/resolve-project-filesystem-access-route-for-browser";
+import { describeSaveRequestError } from "@/utils/trpc-input-validation-error-message";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
 
 interface RuntimeSettingsAgentRowModel {
@@ -1390,7 +1391,7 @@ function RuntimeSettingsDialogForm({
 			await persistAllSettings();
 		} catch (error) {
 			setSaveError(
-				`保存未完成，草稿已保留；部分更改可能已保存，可重试。${error instanceof Error ? error.message : "请检查运行时日志"}`,
+				`保存未完成，草稿已保留；部分更改可能已保存，可重试。${describeSaveRequestError(error, "请检查运行时日志")}`,
 			);
 		} finally {
 			setIsSavingAllSettings(false);

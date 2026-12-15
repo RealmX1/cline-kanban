@@ -17,6 +17,8 @@ import {
 	notificationIntelligenceClient,
 } from "@/runtime/notification-intelligence-query";
 import { detectApiKeyProviderMismatch, maskApiKeyTail } from "@/utils/api-key-provider-mismatch";
+import { describeModelProviderIdProblem } from "@/utils/model-provider-id";
+import { describeSaveRequestError } from "@/utils/trpc-input-validation-error-message";
 
 const emptyProvider: NotificationProviderProfile = {
 	modelProviderId: "deepinfra",
@@ -259,6 +261,8 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		const draft = providerDrafts[providerIndex];
 		if (!draft) throw new Error("找不到要保存的 Provider");
 		const providerId = draft.profile.modelProviderId;
+		const idProblem = describeModelProviderIdProblem(providerId);
+		if (idProblem) throw new Error(`Provider ID ${idProblem}`);
 		if (
 			providerDrafts.some(
 				(candidate, index) =>
@@ -342,7 +346,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		} catch (error) {
 			patchProviderDraft(draftKey, (current) => ({
 				...current,
-				runState: { status: "save_failed", message: error instanceof Error ? error.message : "保存失败" },
+				runState: { status: "save_failed", message: describeSaveRequestError(error) },
 			}));
 			return;
 		}
@@ -369,7 +373,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			if (findProviderDraft(draftKey)?.requestSeq !== requestSeq) return;
 			patchProviderDraft(draftKey, (current) => ({
 				...current,
-				runState: { status: "save_failed", message: error instanceof Error ? error.message : "保存失败" },
+				runState: { status: "save_failed", message: describeSaveRequestError(error) },
 			}));
 			return;
 		}
@@ -464,12 +468,23 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			.filter((draft) => draft.changed || draft.savedProfile)
 			.map((draft) => draft.profile.modelProviderId);
 		if (new Set(providerIds).size !== providerIds.length) throw new Error("Provider ID 重复，请使用不同的 ID");
+		for (const draft of changedProviders) {
+			const idProblem = describeModelProviderIdProblem(draft.profile.modelProviderId);
+			if (idProblem) throw new Error(`档案「${draft.profile.displayName}」的 Provider ID ${idProblem}`);
+		}
 		// 整窗 Save 同样要拦覆写：用户可能输完新 key 直接点底部 Save。取消则一个请求都不发。
 		const overwriteTargets = changedProviders.flatMap((draft) => overwriteTargetFor(draft) ?? []);
 		if (overwriteTargets.length > 0 && !(await requestOverwriteConfirmation(overwriteTargets))) return "cancelled";
 		// 先保存凭据，再保存引用它的用途绑定；失败保留草稿，允许重试。
 		for (const draft of changedProviders) {
-			const { provider } = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(draft));
+			let provider: NotificationProviderProfile;
+			try {
+				({ provider } = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(draft)));
+			} catch (error) {
+				throw new Error(
+					`档案「${draft.profile.displayName}（${draft.profile.modelProviderId}）」保存失败：${describeSaveRequestError(error)}`,
+				);
+			}
 			// 每写成功一个档案立即用回包刷新它：后续步骤失败时，重试看到的是已落盘的尾号，覆写确认不会被绕过。
 			commitProviderDrafts((current) =>
 				current.map((candidate) =>
