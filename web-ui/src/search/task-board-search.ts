@@ -62,7 +62,8 @@ export interface TaskBoardSearchDocument {
 	// 用户可见的「上次修改时间」：建卡 / 跨列移动 / 用户编辑才 bump。**不是** agent 活跃时间
 	// （后台观测刻意不写它，见 src/core/task-board-mutations.ts 的注释）——名字写长就是为了防止
 	// 再有人把它当成「最近活跃」来排序。
-	taskLastModifiedAtEpochMs: number;
+	// 对端目录没有卡片修改时间，不能用 Description 编辑时间代替。
+	taskLastModifiedAtEpochMs: number | null;
 	// 用户为这张卡做的 per-task agent 覆盖；null = 跟随所属项目的默认 agent。
 	taskAgentOverrideAgentId: RuntimeAgentId | null;
 	// runtime 观测值：本卡最近一次真正启动成功的会话用的是哪个 agent。跨项目行没有 live session，
@@ -153,7 +154,7 @@ export function buildTaskBoardSearchDocument(params: {
 	title: string;
 	prompt: string;
 	taskCreatedAtEpochMs: number;
-	taskLastModifiedAtEpochMs: number;
+	taskLastModifiedAtEpochMs: number | null;
 	taskAgentOverrideAgentId: RuntimeAgentId | null;
 	mostRecentlyLaunchedAgentSessionAgentId: RuntimeAgentId | null;
 	crossProjectAgentConversationProgressAtEpochMs: number | null;

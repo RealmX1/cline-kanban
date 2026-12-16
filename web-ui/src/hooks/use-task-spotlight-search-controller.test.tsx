@@ -1,3 +1,4 @@
+import { collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries } from "@runtime-cross-project-task-switcher-entry-projection";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,9 +8,11 @@ import {
 	type UseTaskSpotlightSearchControllerInput,
 	useTaskSpotlightSearchController,
 } from "@/hooks/use-task-spotlight-search-controller";
-import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { RuntimeProjectSummary, RuntimeTaskSessionSummary } from "@/runtime/types";
 import { buildTaskBoardSearchDocuments, type TaskBoardSearchDocument } from "@/search/task-board-search";
+import { createTaskBoardSemanticSearchIndex } from "@/search/task-board-semantic-search";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
+import { collectPeerClaimEvidenceInProjectCatalog } from "@/utils/peer-task-claim-card-presentation";
 
 // direct 模式不触碰语义索引，mock 掉以避免加载 TensorFlow vendor。
 vi.mock("@/search/task-board-semantic-search", () => ({
@@ -100,6 +103,104 @@ function parkedSessionSummary(taskId: string, label: string | null): RuntimeTask
 	} as unknown as RuntimeTaskSessionSummary;
 }
 
+const localId = "localmachine";
+const peerId = "wsainstance0";
+const remoteId = `${peerId}~proj-a`;
+const origin = "https://github.com/example/repo.git";
+
+function deviceProps(
+	options: {
+		access?: "reachable" | "access_denied" | "unreachable";
+		targetId?: string;
+		sourcePhase?: "released" | "frozen" | "stale";
+		arrival?: "active" | "awaiting_source_release" | "independent";
+		unrelatedRepo?: boolean;
+		count?: number;
+	} = {},
+): Partial<UseTaskSpotlightSearchControllerInput> {
+	const {
+		access = "reachable",
+		targetId = "cbdba",
+		sourcePhase = "released",
+		arrival = "active",
+		count = 1,
+	} = options;
+	const claimId = "33333333-3333-4333-8333-333333333333";
+	const board = createBoard();
+	const source = card("cbdba", "原始任务标题", "旧提示词");
+	if (sourcePhase !== "stale")
+		source.taskPeerInstanceOwnershipTransfer = {
+			role: "releasing_to_peer_instance",
+			phase: sourcePhase,
+			claimId,
+			claimingPeerInstance: { displayName: "ws-a", persistentKanbanInstanceId: peerId, grantId: "g" },
+			claimedTaskOnPeerInstance: { workspaceId: "proj-a", taskId: targetId, taskIncarnationCreatedAtEpochMs: 9 },
+			busyStrategy: "wait_until_ready",
+			requestedAtEpochMs: 1,
+			lastChangedAtEpochMs: 2,
+		};
+	board.columns[0]!.cards.push(source);
+	const transfer: BoardCard["taskPeerInstanceOwnershipTransfer"] =
+		arrival === "independent"
+			? undefined
+			: {
+					role: "claimed_from_peer_instance",
+					phase: arrival,
+					claimId,
+					lastChangedAtEpochMs: 3,
+					sourcePeerInstance: { displayName: "M2", persistentKanbanInstanceId: localId },
+					sourceTask: { workspaceId: "proj-a", taskId: "cbdba", taskIncarnationCreatedAtEpochMs: 1 },
+					claimInitiator: { initiatorKind: "web_ui_user" },
+				};
+	const cards = Array.from({ length: count }, (_, i) => ({
+		...card(i ? i.toString(16).padStart(5, "0") : targetId, i ? "Other task" : "接续卡标题", "远端提示词"),
+		createdAt: 9 + i,
+		taskPeerInstanceOwnershipTransfer: i === 0 ? transfer : undefined,
+	}));
+	const entriesInProjects = collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries({
+		board: { columns: [{ id: "review", title: "Review", cards }] },
+		sessionSummariesByTaskId: {},
+		directoryEntriesOfSameProject: [],
+		nowMs: 100,
+	}).map((entry) => ({ workspaceId: remoteId, projectName: "Project A", entry }));
+	const projects = [
+		{
+			id: "proj-a",
+			name: "Project A",
+			gitRemoteOriginUrl: origin,
+			availability: { status: "available" },
+			crossProjectTaskSwitcherEntries: [],
+		},
+		{
+			id: remoteId,
+			name: "Project A",
+			gitRemoteOriginUrl: options.unrelatedRepo ? null : origin,
+			availability: { status: "available" },
+			crossProjectTaskSwitcherEntries: entriesInProjects.map(({ entry }) => entry),
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: peerId,
+				displayName: "ws-a",
+				reachabilityStatus: access,
+				grantedPermissionLevel: "read",
+				peerProtocolVersionCompatible: true,
+			},
+		},
+	] as RuntimeProjectSummary[];
+	return {
+		projects,
+		entriesInProjects,
+		board,
+		localPersistentKanbanInstanceId: localId,
+		peerClaimEvidence: collectPeerClaimEvidenceInProjectCatalog({
+			projects,
+			currentProjectId: "proj-a",
+			currentProjectBoard: board,
+			localPersistentKanbanInstanceId: localId,
+			additionalEntriesInProjects: entriesInProjects,
+		}),
+	};
+}
+
 describe("useTaskSpotlightSearchController", () => {
 	let container: HTMLDivElement;
 	let root: Root;
@@ -166,6 +267,10 @@ describe("useTaskSpotlightSearchController", () => {
 	): UseTaskSpotlightSearchControllerInput {
 		return {
 			board: createBoard(),
+			projects: [],
+			entriesInProjects: [],
+			localPersistentKanbanInstanceId: null,
+			peerClaimEvidence: { sourceKeys: new Set(), successors: new Map() },
 			currentProjectId: "proj-a",
 			currentProjectName: "Project A",
 			currentProjectDefaultAgentId: null,
@@ -188,6 +293,381 @@ describe("useTaskSpotlightSearchController", () => {
 			}),
 		);
 	}
+
+	it("同仓默认覆盖设备，原号和旧标题指向换号接续卡，按目标阶段筛选及代次跳转", () => {
+		const onOpenTaskInProject = vi.fn();
+		const { get } = renderController(
+			baseProps({ ...deviceProps({ targetId: "ab123", unrelatedRepo: true }), onOpenTaskInProject }),
+		);
+		act(() => get().open());
+		expect(get().includeOtherProjects).toBe(false);
+		expect(get().includeOtherDevices).toBe(true);
+		for (const query of ["cbdba", "原始任务", "接续卡", "ab123"]) {
+			act(() => get().setQuery(query));
+			expect(get().results).toHaveLength(1);
+			const doc = get().results[0]!.document;
+			expect(doc).toMatchObject({
+				taskId: "ab123",
+				projectId: remoteId,
+				taskCreatedAtEpochMs: 9,
+				prompt: "",
+				taskLastModifiedAtEpochMs: null,
+			});
+			expect(get().resolveResultRowDisplayContext(doc).deviceName).toBe("ws-a");
+		}
+		act(() => get().setQuery("cbdba"));
+		selectOnlyStages(get, ["backlog"]);
+		expect(get().results).toHaveLength(0);
+		expect(get().taskIdMatchedResultCountHiddenByFilters).toBe(1);
+		selectOnlyStages(get, ["review"]);
+		act(() => get().openResultAt(0));
+		expect(onOpenTaskInProject).toHaveBeenCalledWith(remoteId, "ab123", 9);
+	});
+
+	it.each(["unreachable", "access_denied"] as const)(
+		"设备变为 %s 时，即使旧摘要仍在也只留下本机迁出记录",
+		(access) => {
+			const onOpenTaskInProject = vi.fn();
+			const { get, rerender } = renderController(baseProps({ ...deviceProps(), onOpenTaskInProject }));
+			act(() => get().open());
+			act(() => get().setQuery("cbdba"));
+			expect(get().results.map((r) => r.document.projectId)).toEqual([remoteId]);
+			rerender(baseProps({ ...deviceProps({ access }), onOpenTaskInProject }));
+			expect(get().unavailableDeviceNames).toEqual(["ws-a"]);
+			expect(get().results.map((r) => r.document.projectId)).toEqual(["proj-a"]);
+			expect(get().resolveResultRowDisplayContext(get().results[0]!.document).notice?.text).toContain("已迁至 ws-a");
+			act(() => get().openActiveResult());
+			expect(onOpenTaskInProject).not.toHaveBeenCalled();
+			act(() => get().openResultAt(0));
+			expect(onOpenTaskInProject).toHaveBeenCalledWith("proj-a", "cbdba", 1, "read_only_task_detail");
+		},
+	);
+
+	it("接续卡未到时支持按原名查迁出记录，设备关闭后不恢复来源执行入口", () => {
+		const { get, rerender } = renderController(baseProps(deviceProps({ count: 0 })));
+		act(() => get().open());
+		act(() => get().setQuery("原始任务"));
+		expect(get().results[0]?.document.projectId).toBe("proj-a");
+		rerender(baseProps(deviceProps()));
+		expect(get().results[0]?.document.projectId).toBe(remoteId);
+		act(() => get().setIncludeOtherDevices(false));
+		expect(get().results[0]?.document.projectId).toBe("proj-a");
+		expect(get().resolveResultRowDisplayContext(get().results[0]!.document).notice?.action).toBe(
+			"read_only_task_detail",
+		);
+	});
+
+	it("独立同号和等待确认的卡均不按裸 ID 去重，只有 active 取代旧快照", () => {
+		const { get, rerender } = renderController(
+			baseProps(deviceProps({ sourcePhase: "stale", arrival: "independent" })),
+		);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		expect(get().results.map((r) => r.document.projectId)).toEqual(["proj-a", remoteId]);
+		rerender(baseProps(deviceProps({ sourcePhase: "frozen", arrival: "awaiting_source_release" })));
+		expect(get().results).toHaveLength(2);
+		rerender(baseProps(deviceProps({ sourcePhase: "stale" })));
+		expect(get().results.map((r) => r.document.projectId)).toEqual([remoteId]);
+	});
+
+	it("单项目按仓库身份限制，All Projects 扩大范围，摘要不参与 Prompt 或修改时间筛选", () => {
+		const props = baseProps(deviceProps({ sourcePhase: "stale", arrival: "independent", unrelatedRepo: true }));
+		const { get, rerender } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("接续卡"));
+		expect(get().results).toHaveLength(0);
+		act(() => get().close());
+		rerender({ ...props, isBoardScopeAllProjectsSelected: true });
+		act(() => get().toggle());
+		act(() => get().setQuery("接续卡"));
+		expect(get().includeOtherProjects).toBe(true);
+		expect(get().results).toHaveLength(1);
+		act(() => get().setMatchedTextFieldScope("prompt_only"));
+		expect(get().results).toHaveLength(0);
+		act(() => get().setQuery("cbdba"));
+		expect(get().results).toHaveLength(2);
+		act(() =>
+			get().setFilterSelection({
+				...get().filterSelection,
+				lastModifiedWindow: "past_24_hours",
+				selectedProjectIds: new Set([remoteId]),
+			}),
+		);
+		expect(get().results).toHaveLength(0);
+		expect(get().isTaskLookupUnavailable).toBe(true);
+	});
+
+	it("原卡已不在取景内时仍能通过接续记录按原号找到换号目标", () => {
+		const props = baseProps({ ...deviceProps({ targetId: "3bb22", unrelatedRepo: true }), board: createBoard() });
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		expect(get().results.map((r) => r.document.taskId)).toEqual(["3bb22"]);
+	});
+	it("明确永久删除的目标即使仍在目录中也不允许打开", () => {
+		const props = baseProps(deviceProps());
+		const transfer = props.board.columns[0]!.cards.at(-1)!.taskPeerInstanceOwnershipTransfer;
+		if (transfer?.role !== "releasing_to_peer_instance") throw new Error("缺少测试迁出记录");
+		transfer.claimedTaskTerminalState = {
+			terminalKind: "permanently_deleted",
+			observedAtEpochMs: 10,
+			reportedByPeerInstanceId: peerId,
+			claimedTaskOnPeerInstance: transfer.claimedTaskOnPeerInstance!,
+		};
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		expect(get().results.map((r) => r.document.projectId)).toEqual(["proj-a"]);
+		expect(get().resolveResultRowDisplayContext(get().results[0]!.document).notice?.text).toContain("已永久删除");
+	});
+	it("对端从空结果迟到时可回车，用户切换过滤范围也重新选中首行", () => {
+		const onOpenTaskInProject = vi.fn();
+		const { get, rerender } = renderController(baseProps({ ...deviceProps({ count: 0 }), onOpenTaskInProject }));
+		act(() => get().open());
+		act(() => get().setQuery("接续卡"));
+		expect(get().activeIndex).toBe(-1);
+		rerender(baseProps({ ...deviceProps(), onOpenTaskInProject }));
+		expect(get().activeIndex).toBe(0);
+		selectOnlyStages(get, ["backlog"]);
+		expect(get().activeIndex).toBe(-1);
+		selectOnlyStages(get, ["review"]);
+		act(() => get().openActiveResult());
+		expect(onOpenTaskInProject).toHaveBeenCalledWith(remoteId, "cbdba", 9);
+	});
+
+	it("撤权的旧接续摘要不再把本机普通卡变成迁出提示", () => {
+		const { get } = renderController(baseProps(deviceProps({ sourcePhase: "stale", access: "access_denied" })));
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		expect(get().results).toHaveLength(1);
+		const d = get().results[0]!.document;
+		expect(d.prompt).toBe("旧提示词");
+		expect(get().resolveResultRowDisplayContext(d).notice).toBeUndefined();
+	});
+
+	it("目录还没有本机实例身份时按 released 引用去重，别名排序和高亮取目标", () => {
+		const props = baseProps(deviceProps({ targetId: "ab123" }));
+		props.localPersistentKanbanInstanceId = null;
+		props.peerClaimEvidence = collectPeerClaimEvidenceInProjectCatalog({
+			currentProjectId: "proj-a",
+			currentProjectBoard: props.board,
+			projects: props.projects,
+			localPersistentKanbanInstanceId: null,
+			additionalEntriesInProjects: props.entriesInProjects,
+		});
+		props.entriesInProjects[0]!.entry
+			.taskConversationSessionActivityObservations![0]!.lastEffectiveAgentConversationActivityObservation = {
+			activityKind: "agent_output",
+			observedAtMs: 100,
+			evidenceKind: "agent_lifecycle_hook_event",
+		};
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("标题"));
+		expect(get().results).toHaveLength(1);
+		const row = get().results[0]!;
+		expect(row.document.taskId).toBe("ab123");
+		expect([...row.titleMatchCharacterPositions]).toEqual([3, 4]);
+		expect(get().resolveResultRowDisplayContext(row.document).agentConversationProgressAtEpochMs).toBe(100);
+	});
+
+	it("跨项目旧全文来源仅提供别名，关闭设备后显示不可执行的迁出提示", () => {
+		const props = baseProps({
+			...deviceProps({ sourcePhase: "stale" }),
+			currentProjectId: "proj-b",
+			board: createBoard(),
+			isBoardScopeAllProjectsSelected: true,
+		});
+		crossProjectIndexMock.documents = buildTaskBoardSearchDocuments(
+			{
+				columns: [
+					{ id: "review", title: "Review", cards: [card("cbdba", "迁出前的旧标题", "绝不显示的旧提示词")] },
+				],
+			},
+			{ projectId: "proj-a", projectName: "Project A" },
+		);
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("迁出前"));
+		expect(get().results.map((row) => row.document.projectId)).toEqual([remoteId]);
+		act(() => get().setIncludeOtherDevices(false));
+		expect(get().resolveResultRowDisplayContext(get().results[0]!.document).notice?.action).toBe("unavailable");
+		act(() => get().setQuery("绝不显示"));
+		expect(get().results).toHaveLength(0);
+	});
+
+	it("可读对端项目的已迁出卡显示去向，不能误开可操作详情", () => {
+		const props = baseProps({ ...deviceProps({ count: 0 }), currentProjectId: remoteId });
+		const transfer = props.board.columns[0]!.cards.at(-1)!.taskPeerInstanceOwnershipTransfer;
+		if (transfer?.role !== "releasing_to_peer_instance") throw new Error("缺少迁出记录");
+		transfer.claimingPeerInstance = {
+			...transfer.claimingPeerInstance,
+			displayName: "M4 MM",
+			persistentKanbanInstanceId: "m4mminstance",
+		};
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		const notice = get().resolveResultRowDisplayContext(get().results[0]!.document).notice;
+		expect(notice?.action).toBe("unavailable");
+		expect(notice?.text).toContain("M4 MM");
+	});
+
+	it("A→B→C 遇到 B 的旧 active 快照时，只定位到末端 C", () => {
+		const props = baseProps(deviceProps({ targetId: "ab123" }));
+		const mid = props.entriesInProjects[0]!;
+		const transfer = mid.entry.taskPeerInstanceOwnershipTransfer;
+		if (transfer?.role !== "claimed_from_peer_instance") throw new Error("缺少接续记录");
+		const id = "m4mminstance";
+		const workspaceId = `${id}~other`;
+		const entry = {
+			...mid.entry,
+			taskId: "bb123",
+			createdAt: 18,
+			title: "末端卡",
+			taskPeerInstanceOwnershipTransfer: {
+				...transfer,
+				claimId: "44444444-4444-4444-8444-444444444444",
+				sourcePeerInstance: { displayName: "ws-a", persistentKanbanInstanceId: peerId },
+				sourceTask: { workspaceId: "proj-a", taskId: "ab123", taskIncarnationCreatedAtEpochMs: 9 },
+			},
+		};
+		props.entriesInProjects = [mid, { workspaceId, projectName: "Other", entry }];
+		props.projects = [
+			...props.projects,
+			{
+				...props.projects[1]!,
+				id: workspaceId,
+				gitRemoteOriginUrl: null,
+				crossProjectTaskSwitcherEntries: [entry],
+				owningPeerKanbanInstance: {
+					...props.projects[1]!.owningPeerKanbanInstance!,
+					persistentKanbanInstanceId: id,
+					displayName: "M4 MM",
+				},
+			},
+		];
+		props.peerClaimEvidence = collectPeerClaimEvidenceInProjectCatalog({
+			currentProjectId: "proj-a",
+			currentProjectBoard: props.board,
+			projects: props.projects,
+			localPersistentKanbanInstanceId: localId,
+			additionalEntriesInProjects: props.entriesInProjects,
+		});
+		const { get } = renderController(props);
+		act(() => get().open());
+		for (const q of ["cbdba", "ab123", "bb123", "原始任务", "接续卡标题"]) {
+			act(() => get().setQuery(q));
+			expect(get().results.map((row) => row.document.taskId)).toEqual(["bb123"]);
+		}
+	});
+
+	it("当前对端项目关闭其它设备时按已入选目标去重，来源在范围外仍能提供检索别名", () => {
+		const props = baseProps({
+			...deviceProps({ targetId: "ab123", unrelatedRepo: true }),
+			currentProjectId: remoteId,
+			currentProjectName: "Project A",
+		});
+		const old = props.board;
+		const target = props.entriesInProjects[0]!.entry;
+		props.board = {
+			columns: [
+				{
+					id: "review",
+					title: "Review",
+					cards: [
+						{
+							...card("ab123", "cbdba 新卡标题", ""),
+							createdAt: 9,
+							taskPeerInstanceOwnershipTransfer: target.taskPeerInstanceOwnershipTransfer,
+						},
+					],
+				},
+			],
+		};
+		const sourceEntries = collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries({
+			board: old,
+			sessionSummariesByTaskId: {},
+			directoryEntriesOfSameProject: [],
+			nowMs: 100,
+		});
+		props.entriesInProjects = [
+			...props.entriesInProjects,
+			...sourceEntries.map((entry) => ({ workspaceId: "proj-a", projectName: "Project A", entry })),
+		];
+		props.peerClaimEvidence = collectPeerClaimEvidenceInProjectCatalog({
+			currentProjectId: remoteId,
+			currentProjectBoard: props.board,
+			projects: props.projects,
+			localPersistentKanbanInstanceId: localId,
+			additionalEntriesInProjects: props.entriesInProjects,
+		});
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setIncludeOtherDevices(false));
+		for (const all of [false, true]) {
+			act(() => get().setIncludeOtherProjects(all));
+			act(() => get().setQuery("原始任务"));
+			expect(get().results.map((row) => row.document.taskId)).toEqual(["ab123"]);
+			act(() => get().setQuery("cbdba"));
+			expect(get().results.map((row) => row.document.taskId)).toEqual(["ab123"]);
+			expect(get().results[0]?.matchSources).toEqual(["taskId", "title"]);
+		}
+		act(() => get().setQuery(""));
+		expect(get().results.map((row) => row.document.taskId)).toEqual(["ab123"]);
+	});
+
+	it("原选中代次消失后再次实时刷新仍不自动选中同号替代项", () => {
+		const onOpenTaskInProject = vi.fn();
+		const { get, rerender } = renderController(baseProps({ ...deviceProps(), onOpenTaskInProject }));
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		expect(get().activeIndex).toBe(0);
+		rerender(baseProps({ ...deviceProps({ access: "unreachable" }), onOpenTaskInProject }));
+		expect(get().activeIndex).toBe(-1);
+		rerender(baseProps({ ...deviceProps({ targetId: "ab123" }), onOpenTaskInProject }));
+		expect(get().activeIndex).toBe(-1);
+		act(() => get().openActiveResult());
+		expect(onOpenTaskInProject).not.toHaveBeenCalled();
+	});
+	it("历史迁出记录不将已解除配对的设备列为故障", () => {
+		const props = baseProps(deviceProps({ count: 0 }));
+		props.projects = props.projects.slice(0, 1);
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		expect(get().unavailableDeviceNames).toEqual([]);
+		expect(get().resolveResultRowDisplayContext(get().results[0]!.document).notice?.text).toContain("ws-a");
+	});
+
+	it("千张卡摘要可搜，目录更新复用搜索文档，既有语义索引不接收对端摘要或别名", async () => {
+		vi.useFakeTimers();
+		try {
+			const createIndex = vi.mocked(createTaskBoardSemanticSearchIndex);
+			createIndex.mockClear();
+			const { get, rerender } = renderController(baseProps(deviceProps({ count: 1000 })));
+			act(() => get().open());
+			act(() => get().setQuery("003e7"));
+			const first = get().results[0]!.document;
+			expect(first.taskId).toBe("003e7");
+			act(() => get().setMode("hybrid"));
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(300);
+			});
+			expect(createIndex).toHaveBeenCalledTimes(1);
+			expect(
+				createIndex.mock.calls[0]![0].every((doc) => doc.projectId === "proj-a" && doc.taskId !== "cbdba"),
+			).toBe(true);
+			rerender(baseProps(deviceProps({ count: 1001 })));
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(300);
+			});
+			expect(createIndex).toHaveBeenCalledTimes(1);
+			expect(get().results[0]!.document).toBe(first);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 
 	it("defaults to direct mode and starts closed", () => {
 		const { get } = renderController(baseProps());
@@ -225,7 +705,7 @@ describe("useTaskSpotlightSearchController", () => {
 
 		act(() => get().openResultAt(0));
 
-		expect(onOpenTaskInProject).toHaveBeenCalledWith("proj-a", "task-alpha");
+		expect(onOpenTaskInProject).toHaveBeenCalledWith("proj-a", "task-alpha", 1);
 		expect(get().isOpen).toBe(false);
 		expect(get().query).toBe("");
 	});
@@ -325,7 +805,7 @@ describe("useTaskSpotlightSearchController", () => {
 		expect(get().activeIndex).toBe(0);
 
 		act(() => get().openActiveResult());
-		expect(onOpenTaskInProject).toHaveBeenCalledWith("proj-a", "a3f21");
+		expect(onOpenTaskInProject).toHaveBeenCalledWith("proj-a", "a3f21", 1);
 	});
 
 	it("keeps arrow navigation working past a hoisted task-id match", () => {
