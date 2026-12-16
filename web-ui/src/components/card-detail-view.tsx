@@ -9,6 +9,7 @@ import {
 	resolveSessionFacets,
 } from "@runtime-session-activity";
 import {
+	Activity,
 	AlertTriangle,
 	CirclePause,
 	Files,
@@ -54,6 +55,7 @@ import { TaskCreationOriginSection } from "@/components/detail-panels/task-creat
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
+import { TaskLongRunningProgressPanel } from "@/components/detail-panels/task-long-running-progress-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
 import type { TaskSessionContextOverviewMetadata } from "@/components/detail-panels/task-session-context-anchor-header";
@@ -73,6 +75,10 @@ import {
 } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
 import { buildTaskCardBusinessProps } from "@/components/task-card-business-props";
+import {
+	consumePendingOpenTaskProgressWorkbenchIntent,
+	OPEN_TASK_PROGRESS_WORKBENCH_EVENT,
+} from "@/components/task-long-running-progress-preview-button";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
@@ -488,10 +494,20 @@ function WorkspaceChangesStaleDataWarning({
 	);
 }
 
-type MobileTab = "chat" | "sessions" | "prompts" | "commands" | "queue" | "diff" | "files" | "visualizations";
+type MobileTab =
+	| "chat"
+	| "progress"
+	| "sessions"
+	| "prompts"
+	| "commands"
+	| "queue"
+	| "diff"
+	| "files"
+	| "visualizations";
 
 const MOBILE_DEFAULT_TABS: { id: MobileTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "chat", label: "Chat", icon: <MessageSquare size={14} /> },
+	{ id: "progress", label: "进度", icon: <Activity size={14} /> },
 	{ id: "sessions", label: "Sessions", icon: <List size={14} /> },
 	{ id: "visualizations", label: "可视化", icon: <Monitor size={14} /> },
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
@@ -1062,6 +1078,38 @@ export function CardDetailView({
 			persistSelection: false,
 		});
 	}, [isMobile, onFocusViewWorkbenchSidebarHiddenChange]);
+	const openTaskProgressWorkbench = useCallback(() => {
+		if (!isMobile) onFocusViewWorkbenchSidebarHiddenChange?.(false);
+		setMobileTab("progress");
+		setWorkbenchModuleSelectionRequest({
+			slot: 0,
+			module: "task_progress",
+			requestKey: ++workbenchModuleSelectionRequestSequence.current,
+			persistSelection: true,
+		});
+	}, [isMobile, onFocusViewWorkbenchSidebarHiddenChange]);
+	useEffect(() => {
+		if (
+			consumePendingOpenTaskProgressWorkbenchIntent({
+				workspaceId: currentProjectId,
+				taskId: selection.card.id,
+			})
+		) {
+			openTaskProgressWorkbench();
+		}
+		const handler = (event: Event) => {
+			const detail = (event as CustomEvent<{ workspaceId?: string | null; taskId?: string }>).detail;
+			if (!detail || (detail.taskId && detail.taskId !== selection.card.id)) return;
+			if (detail.workspaceId && currentProjectId && detail.workspaceId !== currentProjectId) return;
+			consumePendingOpenTaskProgressWorkbenchIntent({
+				workspaceId: currentProjectId,
+				taskId: selection.card.id,
+			});
+			openTaskProgressWorkbench();
+		};
+		window.addEventListener(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, handler);
+		return () => window.removeEventListener(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, handler);
+	}, [openTaskProgressWorkbench, currentProjectId, selection.card.id]);
 	const taskVisualizations = useTaskVisualizationArtifacts({
 		workspaceId: currentProjectId,
 		taskId: selection.card.id,
@@ -1193,12 +1241,23 @@ export function CardDetailView({
 		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card)
 			? (resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null)
 			: (taskSessions[selectedTaskConversationSessionId] ?? null);
+	const pendingUserDecisionSessionFacets = activeTaskConversationSessionSummary
+		? resolveSessionFacets(activeTaskConversationSessionSummary)
+		: null;
 	const pendingUserDecision = useAgentRaisedPendingUserDecision({
 		workspaceId: isDoneTaskReadOnly ? null : currentProjectId,
 		taskId: selectedTaskConversationSessionId,
 		runtimeSessionLatestHookActivity: activeTaskConversationSessionSummary?.latestHookActivity ?? null,
 		runtimeSessionPromptSubmissionAcceptance:
 			activeTaskConversationSessionSummary?.agentConversationPromptSubmissionAcceptance,
+		runtimeSessionTurnOwner: pendingUserDecisionSessionFacets?.turnOwner ?? null,
+		runtimeSessionLiveness: pendingUserDecisionSessionFacets?.liveness ?? null,
+		runtimeSessionUserTurnKind: pendingUserDecisionSessionFacets?.userTurnKind ?? null,
+		runtimeSessionIncarnationId: activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null,
+		runtimeSessionNativeSessionId:
+			activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
+		runtimeSessionUserQuestionLedgerRevision:
+			activeTaskConversationSessionSummary?.agentRaisedUserQuestionLedgerRevision ?? null,
 	});
 	const lastTurnViewKey =
 		diffMode === "last_turn"
@@ -2187,9 +2246,6 @@ export function CardDetailView({
 	);
 	// 提问它的那个会话活体仍在跑、且仍停在提问回合 ⇒ 终端里此刻显示的就是这道题的交互式选择器。
 	// 活体不同（Kanban / 系统重启后 resume、会话被回收后重建）或来源不明（转录补录）⇒ 选择器早已不在。
-	const pendingUserDecisionSessionFacets = activeTaskConversationSessionSummary
-		? resolveSessionFacets(activeTaskConversationSessionSummary)
-		: null;
 	const isAgentStoppedOnPendingQuestionSelectorInLiveTerminal =
 		pendingUserDecision.decision !== null &&
 		pendingUserDecision.decision.originRuntimeSessionIncarnationId !== null &&
@@ -2200,12 +2256,21 @@ export function CardDetailView({
 		pendingUserDecisionSessionFacets?.liveness === "live" &&
 		(pendingUserDecision.decision.agentId === "codex" ||
 			pendingUserDecisionSessionFacets.userTurnKind === "question");
+	const isSameLiveIncarnationRunningNewTurn =
+		pendingUserDecision.decision !== null &&
+		pendingUserDecision.decision.originRuntimeSessionIncarnationId !== null &&
+		pendingUserDecision.decision.originRuntimeSessionIncarnationId ===
+			(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) &&
+		pendingUserDecisionSessionFacets?.liveness === "live" &&
+		pendingUserDecisionSessionFacets.turnOwner === "agent";
 	const isPendingQuestionRaisedByEarlierAgentSessionIncarnation =
 		pendingUserDecision.decision !== null &&
-		(pendingUserDecision.decision.nativeToolCallOutcome !== undefined ||
+		((pendingUserDecision.decision.nativeToolCallOutcome !== undefined && !isSameLiveIncarnationRunningNewTurn) ||
 			pendingUserDecision.decision.originRuntimeSessionIncarnationId === null ||
 			pendingUserDecision.decision.originRuntimeSessionIncarnationId !==
-				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null));
+				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) ||
+			(pendingUserDecision.decision.agentId === "antigravity" &&
+				pendingUserDecisionSessionFacets?.liveness !== "live"));
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel || isPeerTranscriptDocumentReaderDefaultMode) &&
@@ -2255,13 +2320,15 @@ export function CardDetailView({
 		if (isDetailUtilityTab(tab)) setDetailUtilityTab(tab);
 	};
 	const mobileVisibleWorkbenchModules: TaskWorkbenchModule[] =
-		visibleMobileTab === "visualizations"
-			? ["task_visualizations"]
-			: visibleMobileTab === "sessions"
-				? ["task_sessions", "exploration_map", "cross_task_relations"]
-				: isDetailUtilityTab(visibleMobileTab)
-					? ["prompt_tools"]
-					: [];
+		visibleMobileTab === "progress"
+			? ["task_progress"]
+			: visibleMobileTab === "visualizations"
+				? ["task_visualizations"]
+				: visibleMobileTab === "sessions"
+					? ["task_sessions", "exploration_map", "cross_task_relations"]
+					: isDetailUtilityTab(visibleMobileTab)
+						? ["prompt_tools"]
+						: [];
 
 	// 断点只改变布局与可见性；Agent、工作台模块和 iframe 始终留在同一棵内容树。
 	const isTaskListSidebarEffectivelyHidden =
@@ -2347,7 +2414,20 @@ export function CardDetailView({
 									</>
 								}
 								currentWorkPhaseGoalContent={
-									<AgentWorkProgress summary={activeTaskConversationSessionSummary} isProgressHistoryVisible />
+									<div className="space-y-1">
+										<AgentWorkProgress
+											summary={activeTaskConversationSessionSummary}
+											isProgressHistoryVisible
+										/>
+										<button
+											type="button"
+											onClick={() => handleMobileTabChange("progress")}
+											className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+										>
+											<Activity size={11} />
+											<span>查看实时进度、阻塞与证据</span>
+										</button>
+									</div>
 								}
 								taskCreationOriginContent={
 									<TaskCreationOriginSection
@@ -2805,6 +2885,37 @@ export function CardDetailView({
 													) : undefined
 												}
 												modules={{
+													task_progress: (headerNavigationContent, headerEndActions, isModuleVisible) => (
+														<TaskLongRunningProgressPanel
+															key={JSON.stringify([
+																currentProjectId,
+																selection.card.id,
+																selection.card.createdAt,
+															])}
+															workspaceId={currentProjectId}
+															taskId={selection.card.id}
+															taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+															taskCardUpdatedAt={selection.card.updatedAt}
+															surface={isMobile ? "mobile_tab" : "workbench"}
+															isVisible={
+																isModuleVisible && (isMobile || !isFocusViewWorkbenchSidebarHidden)
+															}
+															canMutateObjectives={
+																!isPeerInstanceWriteDisabled &&
+																!looksLikePeerKanbanInstanceQualifiedWorkspaceId(
+																	currentProjectId ?? "",
+																) &&
+																!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(
+																	selection.card,
+																) &&
+																!isDoneTaskReadOnly &&
+																selection.column.id !== "trash"
+															}
+															refreshSignal={`${activeTaskConversationSessionSummary?.updatedAt ?? 0}:${selection.card.updatedAt}`}
+															headerNavigationContent={headerNavigationContent}
+															headerEndActions={headerEndActions}
+														/>
+													),
 													task_files: (headerNavigationContent, headerEndActions) => (
 														<TaskFilesPanel
 															key={JSON.stringify([

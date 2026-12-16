@@ -16,6 +16,7 @@ import {
 	type ModelProviderCredential,
 	resolveModelProviderCredential,
 } from "./model-provider-credentials-from-environment";
+import type { RoutedModelUsagePurpose } from "./model-provider-usage-record";
 import {
 	type ModelProviderChatCompletionRequest,
 	type ModelProviderJsonObjectResult,
@@ -36,6 +37,8 @@ const providerRecoveryStateSchema = z.record(
 );
 
 export interface TaskAssistanceModelRequest extends ModelProviderChatCompletionRequest {
+	// 探活不走主备路由；用途路由只接受业务用途。
+	modelUsagePurpose: RoutedModelUsagePurpose;
 	operationId: string;
 	stage: string;
 	promptPurpose?: AuxiliaryAiPurpose;

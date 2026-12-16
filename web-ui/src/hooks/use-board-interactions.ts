@@ -588,7 +588,8 @@ export function useBoardInteractions({
 			},
 		): Promise<void> => {
 			const { board } = latestBoardInteractionStateRef.current;
-			if (!currentProjectId || !findCardSelection(board, taskId)) {
+			const selection = findCardSelection(board, taskId);
+			if (!currentProjectId || !selection) {
 				if (options?.taskCommentToAppendWhenMovingIntoDone) throw new Error("任务已不在当前项目中，未提交评论。");
 				return;
 			}
@@ -598,6 +599,7 @@ export function useBoardInteractions({
 			const result = await moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThroughRuntime({
 				workspaceId: currentProjectId,
 				taskId,
+				expectedTaskIncarnationCreatedAtEpochMs: selection.card.createdAt,
 				...(options?.taskCommentToAppendWhenMovingIntoDone
 					? { taskCommentToAppendWhenMovingIntoDone: options.taskCommentToAppendWhenMovingIntoDone }
 					: {}),

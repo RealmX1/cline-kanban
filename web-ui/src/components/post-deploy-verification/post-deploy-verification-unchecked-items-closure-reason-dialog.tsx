@@ -61,6 +61,8 @@ export interface PostDeployVerificationUncheckedItemsClosureReasonDialogProps {
 		taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
 	};
 	submissionErrorMessage?: string | null;
+	// 当客户端因旧对端不支持而无法读取 PDV 状态时展示，避免误报「已全勾 / 将按通过结案」。
+	verificationStateUnavailableNotice?: string | null;
 	dialogTitle: string;
 	open?: boolean;
 	onReturnToVerification?: () => void;
@@ -187,6 +189,7 @@ function ClosureDialogTaskEntrySection({
 	isSelectable,
 	isSelected,
 	disabled,
+	verificationStateUnavailableNotice,
 	onDraftChange,
 }: {
 	taskEntry: PostDeployVerificationDoneEntryClosureDialogTaskEntry;
@@ -194,6 +197,7 @@ function ClosureDialogTaskEntrySection({
 	isSelectable: boolean;
 	isSelected: boolean;
 	disabled: boolean;
+	verificationStateUnavailableNotice?: string | null;
 	onDraftChange: (
 		updateDraft: (
 			previous: PostDeployVerificationDoneEntryClosureDialogDraft,
@@ -234,7 +238,11 @@ function ClosureDialogTaskEntrySection({
 					{formatBoardColumnLabel(taskEntry.boardColumnIdOfTaskCardBeforeMoveIntoDone)}
 				</span>
 				<span className="shrink-0 text-[11px] text-text-tertiary">
-					{uncheckedItemCount > 0 ? `${uncheckedItemCount} 个未勾项` : "已全勾"}
+					{uncheckedItemCount > 0
+						? `${uncheckedItemCount} 个未勾项`
+						: verificationStateUnavailableNotice
+							? "验证状态未知"
+							: "已全勾"}
 				</span>
 			</div>
 			{isSelected ? (
@@ -245,7 +253,15 @@ function ClosureDialogTaskEntrySection({
 						</p>
 					) : null}
 					{uncheckedItemCount === 0 &&
-					!taskEntry.runtimeReportedUncheckedChecklistItemsInvisibleToLocalReadModel ? (
+					!taskEntry.runtimeReportedUncheckedChecklistItemsInvisibleToLocalReadModel &&
+					verificationStateUnavailableNotice ? (
+						<p className="m-0 rounded-sm border border-status-orange/30 bg-status-orange/10 px-2 py-1 text-[11px] text-status-orange">
+							{verificationStateUnavailableNotice}
+						</p>
+					) : null}
+					{uncheckedItemCount === 0 &&
+					!taskEntry.runtimeReportedUncheckedChecklistItemsInvisibleToLocalReadModel &&
+					!verificationStateUnavailableNotice ? (
 						<p className="m-0 text-[11px] text-status-green">全部核对项已勾选，将按「通过」结案。</p>
 					) : null}
 					{taskEntry.uncheckedChecklistItemsRequiringClosureReason.map((item) => (
@@ -303,6 +319,7 @@ function ClosureDialogNoticeBox({
 
 export function PostDeployVerificationUncheckedItemsClosureReasonDialogForm({
 	submissionErrorMessage,
+	verificationStateUnavailableNotice,
 	dialogTitle,
 	open = true,
 	onReturnToVerification,
@@ -490,6 +507,7 @@ export function PostDeployVerificationUncheckedItemsClosureReasonDialogForm({
 							isSelectable={isBatchSelection}
 							isSelected={draft.taskIdsSelectedForClosure.includes(taskEntry.taskId)}
 							disabled={isSubmittingClosure}
+							verificationStateUnavailableNotice={verificationStateUnavailableNotice}
 							onDraftChange={setDraft}
 						/>
 					))}

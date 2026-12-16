@@ -1,3 +1,4 @@
+import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "@runtime-post-deploy-verification-done-entry-closure-contract";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { UsePostDeployVerificationResult } from "@/hooks/use-post-deploy-verification";
 import {
@@ -94,4 +95,17 @@ it("确认要求变强时保留未知状态并阻止移列，移列失败也不�
 	await expect(completeTaskClosureFromBoundFloatingForm(input)).rejects.toThrow("原任务身份失效");
 	expect(input.confirmComplete).not.toHaveBeenCalled();
 	expect(input.receipt.moveCompleted).toBe(false);
+});
+
+it("服务端以 PDV 门禁明确拒绝移列时，复位 moveSubmissionAttempted 允许同一浮窗进入原因填写", async () => {
+	const input = scenario();
+	input.completionDeploymentId = undefined as unknown as string;
+	input.postDeployVerificationDoneEntryClosure = undefined as never;
+	move.mockResolvedValueOnce({
+		taskCardActionCommandExecutionOutcome: "command_failed",
+		commandFailureMessage: `${POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX} 还有 1 项未核对`,
+	});
+	await expect(completeTaskClosureFromBoundFloatingForm(input)).rejects.toThrow("还有 1 项未核对");
+	expect(input.receipt.moveCompleted).toBe(false);
+	expect(input.receipt.moveSubmissionAttempted).toBe(false);
 });

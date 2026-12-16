@@ -22,6 +22,11 @@ import {
 	resolveCurrentMainConversationTaskSessionFactsWithVerifiedCardOwnership,
 	type TaskSessionFactsForCrossProjectTaskViews,
 } from "./in-progress-task-detail-projection";
+import {
+	buildTaskLongRunningProgressDigest,
+	hasMeaningfulTaskLongRunningProgressDigest,
+	projectTaskCommandExecutionProgress,
+} from "./task-long-running-progress-projection";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
 // 跨项目「最近活跃任务」切换面板的条目投影（docs/context-cross-project-recently-active-task-switcher.md）。
@@ -182,6 +187,81 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 					: resolveOwnedBackgroundWorkWaitingStatus(card, mainSessionId, mainSessionFacts, input.executionsById);
 			if (ownedBackgroundWorkWaitingStatus)
 				entry.ownedBackgroundWorkWaitingStatus = ownedBackgroundWorkWaitingStatus;
+			const taskProjectedExecutions =
+				column.id === "trash" || !input.executionsById
+					? []
+					: [...input.executionsById.values()]
+							.filter(
+								(record): record is TaskCommandExecutionRecord =>
+									record.taskId === card.id &&
+									record.taskIncarnationCreatedAtEpochMs === card.createdAt &&
+									"specification" in record &&
+									"createdAtEpochMs" in record,
+							)
+							.map((record) => projectTaskCommandExecutionProgress(record));
+			const deviceLabels = new Set<string>();
+			for (const exec of taskProjectedExecutions) {
+				if (exec.targetDeviceLabel) deviceLabels.add(exec.targetDeviceLabel);
+			}
+			for (const phase of card.taskDeliveryObjectivePhases ?? []) {
+				if (phase.status !== "active") continue;
+				for (const obj of phase.objectives) {
+					if (obj.targetDeviceLabel) deviceLabels.add(obj.targetDeviceLabel);
+				}
+			}
+			const autoCont = mainSessionFacts?.automaticAgentFailureContinuation;
+			const autoContBlocked = Boolean(autoCont && (autoCont.phase === "failed" || autoCont.phase === "expired"));
+			const autoContRetrying = Boolean(
+				autoCont &&
+					(autoCont.phase === "waiting_backoff" ||
+						autoCont.phase === "waiting_machine_evidence" ||
+						autoCont.phase === "sending" ||
+						autoCont.phase === "reconciling_acceptance"),
+			);
+			const blockingSeverity =
+				autoContBlocked || mainSessionFacts?.userTurnKind === "permission"
+					? "blocked"
+					: autoContRetrying ||
+							mainSessionFacts?.userTurnKind === "question" ||
+							mainSessionFacts?.userTurnKind === "plan_review" ||
+							mainSessionFacts?.userTurnKind === "needs_input"
+						? "warning"
+						: ownedBackgroundWorkWaitingStatus === "waiting_for_machine_evidence"
+							? "waiting"
+							: "none";
+			const blockingHeadline = autoContBlocked
+				? (autoCont?.blockingReason ?? "自动续跑受阻")
+				: autoContRetrying
+					? `自动重试 ${autoCont?.attemptCount ?? 0}`
+					: mainSessionFacts?.userTurnKind === "permission"
+						? "等待权限审批"
+						: mainSessionFacts?.userTurnKind === "question"
+							? "等待人工答复"
+							: mainSessionFacts?.userTurnKind === "plan_review"
+								? "等待计划确认"
+								: mainSessionFacts?.userTurnKind === "needs_input"
+									? "等待用户输入"
+									: ownedBackgroundWorkWaitingStatus === "waiting_for_machine_evidence"
+										? "等待机器证据"
+										: ownedBackgroundWorkWaitingStatus === "background_execution_running"
+											? "后台执行中"
+											: ownedBackgroundWorkWaitingStatus === "waiting_for_result_continuation"
+												? "等待结果接续"
+												: null;
+			const progressDigest = buildTaskLongRunningProgressDigest({
+				deliveryObjectivePhases: card.taskDeliveryObjectivePhases,
+				backgroundExecutions: taskProjectedExecutions,
+				parallelDeviceCount: deviceLabels.size,
+				blockingSeverity,
+				blockingHeadline,
+				lastProgressAtEpochMs:
+					mainSessionFacts?.lastEffectiveAgentConversationActivityObservation?.observedAtMs ??
+					mainSessionFacts?.lastConversationProgressObservation?.observedAtMs ??
+					null,
+			});
+			if (hasMeaningfulTaskLongRunningProgressDigest(progressDigest)) {
+				entry.longRunningProgressDigest = progressDigest;
+			}
 			entry.taskConversationSessionActivityObservations = collectTaskConversationSessionActivityObservations(
 				card,
 				mainSessionFacts && !sessionActivityFacts.some((facts) => facts.taskId === mainSessionId)
@@ -259,6 +339,38 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummari
 			!entry.ownedBackgroundWorkWaitingStatus
 		)
 			entry.ownedBackgroundWorkWaitingStatus = ownedBackgroundWorkWaitingStatus;
+		// Done 列卡一律不继承旧目录轻摘要；非 Done 卡仅增量合并整板缺失的后台执行计数与设备数，绝不用旧目录整包覆盖最新的目标完成比或已解除的阻塞态。
+		const directoryDigest = directoryEntry?.longRunningProgressDigest;
+		if (entry.columnId !== "trash" && directoryDigest && directoryDigest.bg > 0) {
+			if (!entry.longRunningProgressDigest) {
+				entry.longRunningProgressDigest = {
+					t: 0,
+					a: 0,
+					o: 0,
+					b: 0,
+					ar: 0,
+					bg: directoryDigest.bg,
+					dv: directoryDigest.dv,
+					s: directoryDigest.s === "blocked" ? "blocked" : "waiting",
+					h: directoryDigest.h,
+					lp: directoryDigest.lp,
+					u: directoryDigest.u,
+				};
+			} else if (directoryDigest.bg > entry.longRunningProgressDigest.bg) {
+				entry.longRunningProgressDigest = {
+					...entry.longRunningProgressDigest,
+					bg: directoryDigest.bg,
+					dv: Math.max(entry.longRunningProgressDigest.dv, directoryDigest.dv),
+					...(entry.longRunningProgressDigest.s === "none"
+						? {
+								s: directoryDigest.s === "blocked" ? "blocked" : "waiting",
+								h: entry.longRunningProgressDigest.h ?? directoryDigest.h,
+							}
+						: {}),
+					u: entry.longRunningProgressDigest.u || directoryDigest.u,
+				};
+			}
+		}
 	}
 	return entries;
 }

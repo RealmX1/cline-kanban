@@ -47,7 +47,6 @@
   "scripts": {
     "clean": "shx rm -rf dist coverage",
     "install:all": "npm install && npm --prefix web-ui install && npm --prefix packages/desktop install",
-    "install:agent-skills": "node scripts/install-globally-invocable-cline-kanban-agent-skills.mjs",
     "prebuild": "node scripts/verify-notification-archive-native-runtime.mjs",
     "build": "npm run web:build && node scripts/build.mjs",
     "dogfood": "node scripts/dogfood.mjs",
@@ -63,7 +62,7 @@
     "web:test:full": "node --import tsx scripts/run-resource-gated-command.ts web:test:full --",
     "analyze:agent-command-and-inline-script-usage": "python3 -B scripts/agent-command-and-inline-script-usage-analysis/analyze_declared_execution_records_and_generate_usage_report.py",
     "typecheck": "node --import tsx scripts/run-resource-gated-command.ts typecheck --",
-    "lint": "npx @biomejs/biome lint src test scripts/run-resource-gated-command.ts scripts/run-affected-checks.ts scripts/profile-vitest-slow-files.ts scripts/run-incremental-full-check.ts scripts/run-mainline-test-train.ts scripts/plan-base-branch-sync-validation.ts scripts/trigger-mainline-test-train-debounced.ts scripts/install-mainline-test-train-launchd.ts web-ui/src web-ui/tests vitest.config.ts web-ui/vite.config.ts web-ui/vitest.config.ts web-ui/playwright.config.ts",
+    "lint": "npx @biomejs/biome lint src test scripts/run-resource-gated-command.ts scripts/run-affected-checks.ts scripts/profile-vitest-slow-files.ts scripts/run-incremental-full-check.ts scripts/run-mainline-test-train.ts scripts/run-packaged-browser-acceptance.ts scripts/plan-base-branch-sync-validation.ts scripts/trigger-mainline-test-train-debounced.ts scripts/install-mainline-test-train-launchd.ts web-ui/src web-ui/tests vitest.config.ts web-ui/vite.config.ts web-ui/vitest.config.ts web-ui/playwright.config.ts web-ui/playwright.packaged.config.ts",
     "format": "npx @biomejs/biome check --write .",
     "check": "node --import tsx scripts/run-resource-gated-command.ts check",
     "check:full": "node --import tsx scripts/run-resource-gated-command.ts check:full",
@@ -89,13 +88,14 @@
     "train:triage": "node --import tsx scripts/run-mainline-test-train.ts triage",
     "train:trigger": "node --import tsx scripts/trigger-mainline-test-train-debounced.ts",
     "train:launchd": "node --import tsx scripts/install-mainline-test-train-launchd.ts",
+    "verify:packaged-browser": "node --import tsx scripts/run-packaged-browser-acceptance.ts",
     "prepare": "husky",
     "prepublishOnly": "npm run build && npm run check"
   },
   "license": "Apache-2.0",
   "devDependencies": {
     "@biomejs/biome": "^2.3.5",
-    "@opencode-ai/models": "0.0.150",
+    "@opencode-ai/models": "0.0.167",
     "@sentry/cli": "^3.3.3",
     "@types/better-sqlite3": "^9.6.0",
     "@types/compression": "^1.8.1",

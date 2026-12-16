@@ -5,6 +5,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useProjectNumericSlotGroupHotkeys } from "@/hooks/use-project-numeric-slot-group-hotkeys";
 import type { RuntimeProjectSummary } from "@/runtime/types";
+import type * as PlatformModule from "@/utils/platform";
+
+const mockPlatformOverrides = vi.hoisted(() => ({
+	isMacPlatform: null as boolean | null,
+}));
+
+vi.mock("@/utils/platform", async (importOriginal) => {
+	const actual = (await importOriginal()) as typeof PlatformModule;
+	return {
+		...actual,
+		get isMacPlatform() {
+			return mockPlatformOverrides.isMacPlatform ?? actual.isMacPlatform;
+		},
+	};
+});
 
 vi.mock("react-hotkeys-hook", () => ({
 	useHotkeys: vi.fn(),
@@ -205,6 +220,34 @@ describe("useProjectNumericSlotGroupHotkeys", () => {
 		});
 
 		expect(findRegisteredOptionsForBinding("mod+alt+7").ignoreEventWhen?.(genuineModifierKeydown)).toBe(false);
+	});
+
+	it("allows macOS Option keydowns that also set AltGraph and keeps ignoreEventWhen reference stable across re-renders", async () => {
+		try {
+			mockPlatformOverrides.isMacPlatform = true;
+			await renderHarness({ currentProjectId: "project-a" });
+			const firstIgnoreEventWhen = findRegisteredOptionsForBinding("mod+alt+7").ignoreEventWhen;
+
+			const macOptionAltGraphKeydown = new KeyboardEvent("keydown", {
+				code: "Digit7",
+				metaKey: true,
+				altKey: true,
+				modifierAltGraph: true,
+				cancelable: true,
+			});
+			Object.defineProperty(macOptionAltGraphKeydown, "getModifierState", {
+				value: (modifier: string) => modifier === "AltGraph",
+				configurable: true,
+			});
+			expect(firstIgnoreEventWhen?.(macOptionAltGraphKeydown)).toBe(false);
+
+			mockUseHotkeys.mockClear();
+			await renderHarness({ currentProjectId: "project-a" });
+			const secondIgnoreEventWhen = findRegisteredOptionsForBinding("mod+alt+7").ignoreEventWhen;
+			expect(secondIgnoreEventWhen).toBe(firstIgnoreEventWhen);
+		} finally {
+			mockPlatformOverrides.isMacPlatform = null;
+		}
 	});
 
 	// 跳转热键 mod+shift+<n> 不与 AltGr 冲突（AltGr 不带 shift），不该被这层排除波及。

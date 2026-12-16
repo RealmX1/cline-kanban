@@ -600,7 +600,10 @@ import {
 import {
 	notificationIntelligenceSettingsResponseSchema,
 	saveKanbanModelProviderProfileRequestSchema,
+	saveKanbanModelProviderProfileResponseSchema,
 	saveNotificationIntelligenceSettingsRequestSchema,
+	testKanbanModelProviderConnectionRequestSchema,
+	testKanbanModelProviderConnectionResponseSchema,
 } from "../core/notification-intelligence-settings-contract";
 import {
 	notificationArchiveListRequestSchema,
@@ -780,6 +783,16 @@ import {
 	taskProjectAssignmentAnalysisResponseSchema,
 } from "../core/task-indexing-support-contract";
 import {
+	type RuntimeMutateTaskDeliveryObjectivesRequest,
+	type RuntimeMutateTaskDeliveryObjectivesResponse,
+	type RuntimeTaskLongRunningProgressSnapshotRequest,
+	type RuntimeTaskLongRunningProgressSnapshotResponse,
+	runtimeMutateTaskDeliveryObjectivesRequestSchema,
+	runtimeMutateTaskDeliveryObjectivesResponseSchema,
+	runtimeTaskLongRunningProgressSnapshotRequestSchema,
+	runtimeTaskLongRunningProgressSnapshotResponseSchema,
+} from "../core/task-long-running-progress-contract";
+import {
 	createTaskLookupConversationRequestSchema,
 	submitTaskLookupTurnRequestSchema,
 	taskLookupCandidatePreviewRequestSchema,
@@ -879,6 +892,7 @@ import { resolveKanbanActorFromRequestOriginEvidence } from "../inter-work-unit-
 import { createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { issueKanbanWebUiPageLoadRequestOriginNonce } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work-unit-relation-ledger/web-ui-board-mutation-initiator-annotation-pairing-with-board-diff-occurrences";
+import { testKanbanModelProviderConnection } from "../model-provider-access/kanban-model-provider-connectivity-test";
 import {
 	getNotificationIntelligenceSettings,
 	saveKanbanModelProviderProfile,
@@ -1102,6 +1116,21 @@ export interface RuntimeTrpcContext {
 			input: RuntimeRecordCurrentTaskProgressRequest,
 			evidence: KanbanRequestOriginActorEvidence,
 		) => Promise<RuntimeTaskSessionInputResponse & { taskMetadataReviewReminder: string }>;
+		getTaskLongRunningProgressSnapshot: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskLongRunningProgressSnapshotRequest,
+			options?: {
+				workUnitRelationReadApi?: Pick<
+					RuntimeTrpcContext["workUnitRelationReadApi"],
+					"getDirectlyRelatedTaskPreviewPage"
+				>;
+			},
+		) => Promise<RuntimeTaskLongRunningProgressSnapshotResponse>;
+		mutateTaskDeliveryObjectives: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeMutateTaskDeliveryObjectivesRequest,
+			evidence: KanbanRequestOriginActorEvidence,
+		) => Promise<RuntimeMutateTaskDeliveryObjectivesResponse>;
 
 		requestAutomaticTaskNameBackfill: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -2255,6 +2284,12 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			if (
+				ctx.peerKanbanInstanceAccessorPrincipal &&
+				input.workspaceIds?.some((workspaceId) => looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId))
+			) {
+				throw new TRPCError({ code: "BAD_REQUEST", message: "对端入口只接受所属实例的裸项目 ID。" });
+			}
 			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch(input);
 		}),
 	getTaskEstimatedCostDetail: peerKanbanInstanceIngressGuardedBaseProcedure
@@ -2263,6 +2298,14 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			if (ctx.peerKanbanInstanceAccessorPrincipal) {
+				if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
+					throw new TRPCError({ code: "BAD_REQUEST", message: "对端入口只接受所属实例的裸项目 ID。" });
+				}
+				if (ctx.requestedWorkspaceId && ctx.requestedWorkspaceId !== input.workspaceId) {
+					throw new TRPCError({ code: "BAD_REQUEST", message: "请求的 workspaceId 与工作区作用域头不一致。" });
+				}
+			}
 			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail(input);
 		}),
 	claimCelebrations: peerKanbanInstanceIngressGuardedBaseProcedure
@@ -2361,10 +2404,13 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 		}),
 	saveProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(saveKanbanModelProviderProfileRequestSchema)
-		.mutation(async ({ input }) => {
-			await saveKanbanModelProviderProfile(input);
-			return { ok: true };
-		}),
+		.output(saveKanbanModelProviderProfileResponseSchema)
+		.mutation(async ({ input }) => ({ ok: true as const, provider: await saveKanbanModelProviderProfile(input) })),
+	// 只按已保存档案 ID 探活；不进对端实例入口白名单（跨实例默认拒绝）。
+	testProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(testKanbanModelProviderConnectionRequestSchema)
+		.output(testKanbanModelProviderConnectionResponseSchema)
+		.mutation(({ input }) => testKanbanModelProviderConnection(input)),
 	taskNamingAvailability: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(z.enum(["available", "unconfigured", "unknown"]))
 		.query(async () => (await readAuxiliaryAiPurposeAvailability("task_name_suggestion")).status),
@@ -2748,6 +2794,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(taskRvfHistoryRequestSchema)
 		.output(taskRvfHistoryResponseSchema)
 		.query(({ ctx, input }) => getTaskRvfHistory(ctx.workspaceScope, input)),
+	getTaskLongRunningProgressSnapshot: workspaceProcedure
+		.input(runtimeTaskLongRunningProgressSnapshotRequestSchema)
+		.output(runtimeTaskLongRunningProgressSnapshotResponseSchema)
+		.query(({ ctx, input }) =>
+			ctx.runtimeApi.getTaskLongRunningProgressSnapshot(ctx.workspaceScope, input, {
+				workUnitRelationReadApi: ctx.workUnitRelationReadApi,
+			}),
+		),
+	mutateTaskDeliveryObjectives: workspaceProcedure
+		.input(runtimeMutateTaskDeliveryObjectivesRequestSchema)
+		.output(runtimeMutateTaskDeliveryObjectivesResponseSchema)
+		.mutation(({ ctx, input }) =>
+			ctx.runtimeApi.mutateTaskDeliveryObjectives(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
+		),
 	// Web UI 在 runtime-state-stream 每次连上 / 重连时调用；带着失效 nonce 也能调（它就是重取入口）。
 	// F03 + R1：仅当请求具备有效浏览器会话 Cookie、受信任浏览器来源头、无任何 CLI 声明且非内部 CLI 令牌时，
 	// 才将 nonce 标记为浏览器会话绑定。
@@ -3455,8 +3515,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(runtimeTaskContextQueryResponseSchema)
 		.query(async ({ ctx, input }) => {
 			const base = await ctx.workspaceApi.loadTaskContext(ctx.workspaceScope, input);
-			// 一期估算成本仅限本机调用，来访 Peer 实例不附带本机成本数据。
-			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return base;
+			if (input.includeEstimatedCost !== true) return base;
 			if (!ctx.dailyWorkProgressStatisticsApi) {
 				return {
 					...base,
@@ -3697,7 +3756,6 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			const base = await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, input);
 			if (
 				input.includeEstimatedCost !== true ||
-				ctx.peerKanbanInstanceAccessorPrincipal ||
 				base.taskCardLookupOutcome !== "task_card_found_on_workspace_board"
 			) {
 				return base;
@@ -4000,10 +4058,15 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 		.output(runtimeAllProjectsTaskGroupQuerySnapshotSchema)
 		.query(async ({ ctx, input }) => {
 			const snapshot = await ctx.projectsApi.getAllProjectsTaskGroupQuerySnapshot(input);
-			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return snapshot;
+			if (input.includeEstimatedCost !== true) return snapshot;
 			if (!ctx.dailyWorkProgressStatisticsApi) return snapshot;
 			try {
+				// 该快照只包含本机注册项目，显式限定 workspaceIds 避免触发无关跨实例扇出。
+				const snapshotWorkspaceIds = [
+					...new Set(snapshot.projects.map((project) => project.workspaceId).filter(Boolean)),
+				];
 				const taskEstimatedCostBatch = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch({
+					workspaceIds: snapshotWorkspaceIds.slice(0, 200),
 					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
 				});
 				return { ...snapshot, taskEstimatedCostBatch };

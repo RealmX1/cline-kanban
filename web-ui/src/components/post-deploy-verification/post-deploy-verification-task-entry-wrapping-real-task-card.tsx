@@ -64,6 +64,7 @@ export interface PostDeployVerificationTaskEntryWrappingRealTaskCardProps {
 	realTaskCardRenderingInputs: RealTaskCardRenderingInputsForPostDeployVerificationPanelEntries | null;
 	retainedDeploymentGroupsByDeploymentId: ReadonlyMap<string, RuntimePostDeployVerificationDeploymentGroup>;
 	interactive: boolean;
+	checklistMutationsReadOnly?: boolean;
 	checklistInitiallyExpanded: boolean;
 	isCompleting: boolean;
 	onToggleChecklistItem: (itemId: string, checked: boolean) => void;
@@ -226,6 +227,7 @@ export function PostDeployVerificationTaskEntryWrappingRealTaskCard({
 	realTaskCardRenderingInputs,
 	retainedDeploymentGroupsByDeploymentId,
 	interactive,
+	checklistMutationsReadOnly = false,
 	checklistInitiallyExpanded,
 	isCompleting,
 	onToggleChecklistItem,
@@ -291,6 +293,7 @@ export function PostDeployVerificationTaskEntryWrappingRealTaskCard({
 				currentBoardColumnIdOfTaskCard={currentBoardColumnIdOfTaskCard}
 				retainedDeploymentGroupsByDeploymentId={retainedDeploymentGroupsByDeploymentId}
 				interactive={interactive}
+				checklistMutationsReadOnly={checklistMutationsReadOnly}
 				checklistInitiallyExpanded={checklistInitiallyExpanded}
 				checklistExpansionNavigationRequestId={checklistExpansionNavigationRequestId}
 				isCompleting={isCompleting}

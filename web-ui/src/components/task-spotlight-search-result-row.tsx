@@ -10,6 +10,7 @@ import { cn } from "@/components/ui/cn";
 import { ColumnIndicator } from "@/components/ui/column-indicator";
 import { resolveSpotlightStageLabel } from "@/hooks/use-task-spotlight-search-controller";
 import type { RuntimeAgentId } from "@/runtime/types";
+import type { SpotlightTaskNotice } from "@/search/spotlight-device-tasks";
 import type { TaskBoardSearchMode, TaskBoardSearchResult } from "@/search/task-board-search";
 import { buildPromptMatchSnippet } from "@/search/task-search-prompt-match-snippet";
 import type { TaskSearchResultSortOrder } from "@/search/task-search-result-ordering";
@@ -82,6 +83,8 @@ export function TaskSpotlightSearchResultRow({
 	isActive,
 	isCrossProject,
 	fieldVisibility,
+	deviceName,
+	notice,
 	effectiveAgentId,
 	agentLabel,
 	sessionActivity,
@@ -92,6 +95,8 @@ export function TaskSpotlightSearchResultRow({
 	onSelect,
 	onHover,
 }: {
+	deviceName?: string;
+	notice?: SpotlightTaskNotice;
 	result: TaskBoardSearchResult;
 	isActive: boolean;
 	isCrossProject: boolean;
@@ -148,10 +153,11 @@ export function TaskSpotlightSearchResultRow({
 	return (
 		<button
 			type="button"
+			disabled={notice?.action === "unavailable"}
 			onClick={onSelect}
 			onMouseMove={onHover}
 			className={cn(
-				"flex w-full items-start gap-2.5 rounded-md px-3 text-left",
+				"flex w-full items-start gap-2.5 rounded-md px-3 text-left disabled:cursor-default disabled:opacity-65",
 				shouldUseMobileMinimumTouchTarget ? "min-h-[44px] py-3" : "py-2",
 				isActive ? "bg-surface-3" : "hover:bg-surface-2",
 			)}
@@ -201,7 +207,7 @@ export function TaskSpotlightSearchResultRow({
 								)}
 							</span>
 						) : null}
-						{fieldVisibility.project_name_badge ? (
+						{fieldVisibility.project_name_badge || deviceName ? (
 							<span
 								className={cn(
 									"inline-flex h-4 max-w-[140px] items-center gap-1 rounded-sm border border-border bg-surface-2 px-1.5 text-[10px] font-medium",
@@ -210,7 +216,14 @@ export function TaskSpotlightSearchResultRow({
 								)}
 							>
 								<ProjectIcon workspaceId={document.projectId} projectName={document.projectName} size={14} />
-								<span className="truncate">{document.projectName}</span>
+								<span
+									className="truncate"
+									title={deviceName ? `${deviceName} · ${document.projectName}` : document.projectName}
+								>
+									{deviceName
+										? deviceName + (fieldVisibility.project_name_badge ? ` · ${document.projectName}` : "")
+										: document.projectName}
+								</span>
 							</span>
 						) : null}
 						{fieldVisibility.stage_label_badge ? (
@@ -229,6 +242,7 @@ export function TaskSpotlightSearchResultRow({
 						) : null}
 					</span>
 				</span>
+				{notice ? <span className="mt-0.5 block text-xs text-text-secondary">{notice.text}</span> : null}
 				{fieldVisibility.session_activity_line && sessionActivity ? (
 					<span className="mt-0.5 flex items-center gap-1.5">
 						<span

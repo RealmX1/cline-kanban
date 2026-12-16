@@ -1,3 +1,4 @@
+import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "@runtime-post-deploy-verification-done-entry-closure-contract";
 import { act, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
@@ -875,6 +876,104 @@ describe("远端项目卡片写动作门控与永久删除确认", () => {
 		} finally {
 			await act(async () => root.unmount());
 			host.remove();
+		}
+	});
+
+	it("远端项目遇到旧对端不支持 PDV 预检时自动降级直达结案；非门禁任务成功，受门禁任务给升级提示不二次弹窗", async () => {
+		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+		const legacyUnsupported = Object.assign(new Error("这个操作不对其他实例开放，请在所属实例上执行。"), {
+			data: { code: "FORBIDDEN" },
+		});
+		mocks.read.mockReset().mockResolvedValue({
+			taskCardLookupOutcome: "task_card_found_on_workspace_board",
+			taskCardSnapshot: { taskCard: card, boardColumnIdContainingTaskCard: "validation" },
+		});
+		mocks.verificationState.mockReset().mockRejectedValue(legacyUnsupported);
+		mocks.move.mockReset().mockResolvedValueOnce({
+			taskCardActionCommandExecutionOutcome: "command_completed_by_runtime",
+			response: {
+				boardColumnIdOfTaskCardBeforeAction: "validation",
+				taskCardWasAlreadyInTrashColumnSoNoSessionOrWorktreeCleanupRan: false,
+				taskAgentSessionStopWasRequested: false,
+				taskWorktreeDeletionResult: null,
+				taskCardSnapshotAfterAction: {
+					taskCard: card,
+					boardColumnIdContainingTaskCard: "trash",
+					taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
+				},
+			},
+		});
+		vi.mocked(showAppToast).mockClear();
+
+		const host = document.createElement("div");
+		document.body.append(host);
+		const root = createRoot(host);
+		let bundle: TaskCardActionHandlerBundle | undefined;
+		function Harness() {
+			const controller = useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
+				projects: [makeRemoteProject({ grantedPermissionLevel: "operate" })],
+				onRequestEditBacklogTaskCardInOtherProject: noop,
+				onRequestPinTaskCardInOtherProjectToTaskPinboard: noop,
+				onUnpinTaskCardInOtherProjectFromTaskPinboard: noop,
+			});
+			bundle = controller.buildTaskCardActionHandlerBundleForOtherProjectTaskCard({
+				workspaceId: REMOTE_WORKSPACE_ID,
+				taskCard: card,
+				boardColumnIdContainingTaskCard: "validation",
+				taskCardActionCommandKindInFlight: null,
+			});
+			return <TooltipProvider>{controller.otherProjectTaskCardActionConfirmationDialogs}</TooltipProvider>;
+		}
+		try {
+			await act(async () => root.render(<Harness />));
+			// 场景 1：非门禁任务在旧对端下跳过预检并直接结案成功。
+			await act(async () => bundle?.onMoveToTrashTask?.(card.id));
+			await submitExplicitClosureForm();
+			expect(mocks.move).toHaveBeenCalledTimes(1);
+			expect(mocks.move).toHaveBeenCalledWith(
+				expect.objectContaining({
+					workspaceId: REMOTE_WORKSPACE_ID,
+					taskId: card.id,
+					expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+				}),
+			);
+
+			// 场景 2：受所属实例 PDV 门禁拒绝时，直接给清晰升级提示，不二次打开核对弹窗。
+			mocks.move.mockResolvedValueOnce({
+				taskCardActionCommandExecutionOutcome: "command_failed",
+				commandFailureMessage: `${POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX} 还有 1 项未核对`,
+			});
+			await act(async () => bundle?.onMoveToTrashTask?.(card.id));
+			await submitExplicitClosureForm();
+			expect(showAppToast).toHaveBeenCalledWith(
+				expect.objectContaining({
+					intent: "danger",
+					message: expect.stringContaining("请升级所属设备后重试"),
+				}),
+			);
+			expect(document.body.textContent).not.toContain("结案前核对");
+
+			// 场景 3：权限档位不足（read）绝不降级跳过预检，直接报错且不发结案写请求。
+			mocks.verificationState.mockRejectedValueOnce(
+				Object.assign(new Error("所属实例授予的权限档位（read）不足以执行这个操作，需要 operate。"), {
+					data: { code: "FORBIDDEN" },
+				}),
+			);
+			mocks.move.mockClear();
+			await act(async () => buttonWithText("取消").click());
+			await act(async () => bundle?.onMoveToTrashTask?.(card.id));
+			await submitExplicitClosureForm();
+			expect(mocks.move).not.toHaveBeenCalled();
+			expect(showAppToast).toHaveBeenCalledWith(
+				expect.objectContaining({
+					intent: "danger",
+					message: expect.stringContaining("权限档位（read）不足"),
+				}),
+			);
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+			vi.unstubAllGlobals();
 		}
 	});
 });

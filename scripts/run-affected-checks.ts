@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import ts from "typescript";
 
+import { EXPLICIT_NON_IMPORT_ROOT_TEST_RULES } from "../src/validation-cache/non-import-root-test-dependencies";
 import {
 	DEFAULT_MAX_AFFECTED_INTEGRATION_FILES,
 	globMatchesRelativePath,
@@ -110,33 +111,7 @@ const WEB_UI_FULL_TEST_TRIGGER_PATHS = new Set([
 	"test/output-mode/vitest-compact-reporter.ts",
 ]);
 
-const NON_SRC_EXPLICIT_PRECOMMIT_TEST_RULES: ReadonlyArray<{
-	pathGlobs: readonly string[];
-	testFiles: readonly string[];
-}> = [
-	{
-		pathGlobs: [".codex/skills/cline-kanban-simplified-review-and-validated-fix/**"],
-		testFiles: [
-			"test/agent-skills/simplified-rvf-reviewer-launcher.test.ts",
-			"test/scripts/launch-rvf-reviewer-availability-cache.test.ts",
-		],
-	},
-	{
-		pathGlobs: [
-			"vitest.config.ts",
-			"test/runtime-integration-serial-files.ts",
-			"test/mainline-test-train-policy.json",
-		],
-		testFiles: [
-			"test/utilities/host-test-resource-concurrency-gate.test.ts",
-			"test/scripts/run-affected-checks.test.ts",
-		],
-	},
-	{
-		pathGlobs: ["web-ui/scripts/run-web-e2e.mjs", "web-ui/scripts/run-web-e2e.d.mts", "web-ui/playwright.config.ts"],
-		testFiles: ["test/scripts/web-e2e-sandbox-guard.test.ts"],
-	},
-];
+const NON_SRC_EXPLICIT_PRECOMMIT_TEST_RULES = EXPLICIT_NON_IMPORT_ROOT_TEST_RULES;
 
 function normalizeRepoRelativePath(rawPath: string): string {
 	const normalizedSeparators = process.platform === "win32" ? rawPath.replaceAll("\\", "/") : rawPath;
@@ -1637,11 +1612,21 @@ export function analyzeAffectedChecksPlan(options: {
 	);
 
 	const explicitPrecommitTestSet = new Set<string>();
+	const explicitIntegrationTestSet = new Set<string>();
+	const allIntegrationSet = new Set(options.allIntegrationTestFiles.map(normalizeRepoRelativePath));
 	for (const file of changedFiles) {
 		for (const rule of NON_SRC_EXPLICIT_PRECOMMIT_TEST_RULES) {
 			if (rule.pathGlobs.some((glob) => globMatchesRelativePath(glob, file))) {
 				for (const testFile of rule.testFiles) {
-					explicitPrecommitTestSet.add(testFile);
+					const normalizedTest = normalizeRepoRelativePath(testFile);
+					if (isPrecommitSafeTestFile(normalizedTest)) {
+						explicitPrecommitTestSet.add(normalizedTest);
+					} else if (
+						INTEGRATION_TEST_FILE_PATTERN.test(normalizedTest) &&
+						(allIntegrationSet.size === 0 || allIntegrationSet.has(normalizedTest))
+					) {
+						explicitIntegrationTestSet.add(normalizedTest);
+					}
 				}
 			}
 		}
@@ -1656,11 +1641,20 @@ export function analyzeAffectedChecksPlan(options: {
 		maxSelectedFiles: options.maxIntegrationFiles ?? DEFAULT_MAX_AFFECTED_INTEGRATION_FILES,
 		deferredSkippedFiles,
 	});
+	const existingSelectedIntegrationSet = new Set(integrationSelection.selectedFiles);
+	const mergedSelectedIntegrationFiles = [
+		...integrationSelection.selectedFiles,
+		...[...explicitIntegrationTestSet].filter((file) => !existingSelectedIntegrationSet.has(file)).sort(),
+	];
 
+	const mergedSelectedIntegrationSet = new Set(mergedSelectedIntegrationFiles);
+	const dedupedTruncatedIntegrationOverflowFiles = integrationSelection.truncatedOverflowFiles.filter(
+		(file) => !mergedSelectedIntegrationSet.has(file),
+	);
 	const selectedParallelIntegrationTestFiles: string[] = [];
 	const selectedRunnableSerialIntegrationTestFiles: string[] = [];
 	const skippedEnvGatedSerialIntegrationTestFiles: SkippedIntegrationTestFileEntry[] = [];
-	for (const file of integrationSelection.selectedFiles) {
+	for (const file of mergedSelectedIntegrationFiles) {
 		if (!SERIAL_INTEGRATION_FILE_SET.has(file)) {
 			selectedParallelIntegrationTestFiles.push(file);
 			continue;
@@ -1709,11 +1703,11 @@ export function analyzeAffectedChecksPlan(options: {
 		truncatedPrecommitOverflowFiles: precommitSelection.truncatedOverflowFiles,
 		totalAffectedPrecommitCount: precommitSelection.totalAffectedCount,
 		maxPrecommitFiles: effectiveMaxPrecommitFiles,
-		selectedIntegrationTestFiles: integrationSelection.selectedFiles,
+		selectedIntegrationTestFiles: mergedSelectedIntegrationFiles,
 		selectedParallelIntegrationTestFiles,
 		selectedRunnableSerialIntegrationTestFiles,
 		skippedEnvGatedSerialIntegrationTestFiles,
-		truncatedIntegrationOverflowFiles: integrationSelection.truncatedOverflowFiles,
+		truncatedIntegrationOverflowFiles: dedupedTruncatedIntegrationOverflowFiles,
 		highBlastRadiusMatches,
 		platformSpecificMatches,
 		policyEnabled: options.policy?.enabled ?? false,

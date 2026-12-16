@@ -23,7 +23,10 @@ import {
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
 import { buildAgentRaisedPendingUserDecisionAnswerMessage } from "./agent-raised-pending-user-decision-answer-message";
 import { reconcileWorkspaceCodexNativePromptDeliveryAcceptances } from "./codex-native-prompt-delivery-acceptance-reconciliation";
-import { reconcileClaudePendingUserDecisionAnswerTranscriptAcceptance } from "./pending-user-decision-answer-transcript-acceptance";
+import {
+	reconcileAntigravityPendingUserDecisionAnswerTranscriptAcceptance,
+	reconcileClaudePendingUserDecisionAnswerTranscriptAcceptance,
+} from "./pending-user-decision-answer-transcript-acceptance";
 
 export const activePendingUserDecisionAnswerDeliveryAttemptIds = new Set<string>();
 
@@ -180,6 +183,8 @@ async function readAnswerDeliveryEvidence(
 		return { state: "delivery_unconfirmed", reason: "legacy_answer_text_not_uniquely_bound" };
 	if (decision.agentId === "claude")
 		return reconcileClaudePendingUserDecisionAnswerTranscriptAcceptance(attempt, text, now);
+	if (decision.agentId === "antigravity")
+		return reconcileAntigravityPendingUserDecisionAnswerTranscriptAcceptance(attempt, text, now);
 	if (
 		decision.agentId === "codex" &&
 		summary &&

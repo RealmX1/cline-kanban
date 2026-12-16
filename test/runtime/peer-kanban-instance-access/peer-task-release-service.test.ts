@@ -23,7 +23,15 @@ import {
 	mutateWorkspaceState,
 } from "../../../src/state/workspace-state";
 import { getWorkspaceTaskExecutionFenceRegistry } from "../../../src/state/workspace-task-execution-fence-registries";
-import { canVerifyAgainstFrozenWorktreeIndex } from "../../../src/workspace/git-working-state-transfer";
+import {
+	type TaskClosureOperation,
+	taskClosureOperationDirectory,
+	writeTaskClosureOperation,
+} from "../../../src/task-closure/task-closure-operation-store";
+import {
+	canVerifyAgainstFrozenWorktreeIndex,
+	computeGitWorkingStateTrees,
+} from "../../../src/workspace/git-working-state-transfer";
 import { ensureTaskWorktreeIfDoesntExist } from "../../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
@@ -813,6 +821,576 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 				},
 			});
 			expect(committed.outcome).toBe("released");
+		} finally {
+			await s.service.close();
+		}
+	});
+
+	const buildClosureOperationFixture = (
+		s: Awaited<ReturnType<typeof scenario>>,
+		options: {
+			closureRequestId?: string;
+			progressPhase: TaskClosureOperation["progress"]["phase"];
+			reopeningPhase?: NonNullable<TaskClosureOperation["reopening"]>["phase"];
+		},
+	): TaskClosureOperation => {
+		const closureRequestId = options.closureRequestId ?? randomUUID();
+		const intent = buildTaskMutationIntentForKanbanRuntimeSystemComponent("test_closure_fixture", "test");
+		return {
+			schemaVersion: 1,
+			taskIdentity: s.sourceTask,
+			workspacePath: s.scope.workspacePath,
+			sourceWorktreePath: null,
+			sourceBoardColumnId: "trash",
+			sourceTaskUpdatedAtEpochMs: s.sourceTask.taskIncarnationCreatedAtEpochMs,
+			request: { taskId: s.sourceTask.taskId },
+			intent,
+			progress: {
+				closureRequestId,
+				phase: options.progressPhase,
+				attemptCount: 0,
+				lastError: null,
+				recoveryCondition: null,
+				nextRetryAtEpochMs: null,
+			},
+			archiveManifest: null,
+			closureRecord: null,
+			lastAttemptRuntimeInstanceId: null,
+			lastRecoveryProbeFingerprint: null,
+			...(options.reopeningPhase
+				? {
+						reopening: {
+							reopeningRequestId: closureRequestId,
+							request: { taskId: s.sourceTask.taskId },
+							intent,
+							phase: options.reopeningPhase,
+							startedAtEpochMs: 1_500,
+							sourceTaskUpdatedAtEpochMs: s.sourceTask.taskIncarnationCreatedAtEpochMs,
+							lastError: null,
+						},
+					}
+				: {}),
+		};
+	};
+
+	it("重开完成后卡片残留终态 taskClosureOperationProgress（cancelled/completed）时，预检、认领与离线胶囊合龙均不误报 task_closure_in_progress", async () => {
+		for (const terminalPhase of ["cancelled", "completed"] as const) {
+			const closureRequestId = randomUUID();
+			const s = await scenario({
+				cardOverrides: {
+					taskClosureOperationProgress: {
+						closureRequestId,
+						phase: terminalPhase,
+						attemptCount: 0,
+						lastError: null,
+						recoveryCondition: null,
+						nextRetryAtEpochMs: null,
+					},
+				},
+			});
+			try {
+				await writeTaskClosureOperation(
+					buildClosureOperationFixture(s, {
+						closureRequestId,
+						progressPhase: terminalPhase,
+						reopeningPhase: "completed",
+					}),
+				);
+				const preview = await s.service.preview(s.scope, {
+					taskIds: [s.sourceTask.taskId],
+					prerequisiteHaveCommits: [],
+				});
+				expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).not.toContain("task_closure_in_progress");
+
+				const trees = await computeGitWorkingStateTrees(s.worktreePath);
+				const reconciled = await s.service.reconcileOfflineCapsuleTakeover(s.scope, originOf("grant-reconcile"), {
+					claimId: randomUUID(),
+					capsuleId: randomUUID(),
+					sourceTask: s.sourceTask,
+					claimedTaskOnPeerInstance: {
+						workspaceId: "ws-b",
+						taskId: s.sourceTask.taskId,
+						taskIncarnationCreatedAtEpochMs: 2_000,
+					},
+					expectedSourceBoardColumnId: "in_progress",
+					expectedSourceCardUpdatedAtEpochMs: s.sourceTask.taskIncarnationCreatedAtEpochMs,
+					expectedSourceGitTrees: trees,
+					expectedSourceSideStoreFingerprints: {},
+				});
+				expect(reconciled.outcome).toBe("released");
+			} finally {
+				await s.service.close();
+			}
+		}
+
+		// 验证正常在线认领链路（request -> frozen）同样放行重开完成后的残留终态进度。
+		const claimRequestId = randomUUID();
+		const sClaim = await scenario({
+			cardOverrides: {
+				taskClosureOperationProgress: {
+					closureRequestId: claimRequestId,
+					phase: "cancelled",
+					attemptCount: 0,
+					lastError: null,
+					recoveryCondition: null,
+					nextRetryAtEpochMs: null,
+				},
+			},
+		});
+		try {
+			await writeTaskClosureOperation(
+				buildClosureOperationFixture(sClaim, {
+					closureRequestId: claimRequestId,
+					progressPhase: "cancelled",
+					reopeningPhase: "completed",
+				}),
+			);
+			const claimId = randomUUID();
+			const requested = await sClaim.service.request(sClaim.scope, originOf("grant-1"), {
+				items: [{ claimId, sourceTask: sClaim.sourceTask, busyStrategy: "interrupt" }],
+				prerequisiteHaveCommits: [],
+			});
+			expect(requested.results[0]?.outcome).toBe("accepted");
+			const frozen = await sClaim.waitForPhase("grant-1", claimId, "frozen");
+			expect(frozen.found).toBe(true);
+		} finally {
+			await sClaim.service.close();
+		}
+	});
+
+	it("结案真正进行中（preserving/preservation_waiting_for_recovery/archive_verified/closed_cleanup_pending）时，预检、认领与合龙均阻断", async () => {
+		for (const activePhase of [
+			"preserving",
+			"preservation_waiting_for_recovery",
+			"archive_verified",
+			"closed_cleanup_pending",
+		] as const) {
+			const s = await scenario({
+				cardOverrides: {
+					taskClosureOperationProgress: {
+						closureRequestId: randomUUID(),
+						phase: activePhase,
+						attemptCount: 1,
+						lastError: null,
+						recoveryCondition: null,
+						nextRetryAtEpochMs: null,
+					},
+				},
+			});
+			try {
+				const preview = await s.service.preview(s.scope, {
+					taskIds: [s.sourceTask.taskId],
+					prerequisiteHaveCommits: [],
+				});
+				expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).toContain("task_closure_in_progress");
+
+				const requested = await s.service.request(s.scope, originOf("grant-1"), {
+					items: [{ claimId: randomUUID(), sourceTask: s.sourceTask, busyStrategy: "interrupt" }],
+					prerequisiteHaveCommits: [],
+				});
+				expect(requested.results[0]?.outcome).toBe("rejected");
+				if (requested.results[0]?.outcome === "rejected") {
+					expect(requested.results[0].blockers.map((blocker) => blocker.code)).toContain(
+						"task_closure_in_progress",
+					);
+				}
+
+				const trees = await computeGitWorkingStateTrees(s.worktreePath);
+				const reconciled = await s.service.reconcileOfflineCapsuleTakeover(s.scope, originOf("grant-1"), {
+					claimId: randomUUID(),
+					capsuleId: randomUUID(),
+					sourceTask: s.sourceTask,
+					claimedTaskOnPeerInstance: {
+						workspaceId: "ws-b",
+						taskId: s.sourceTask.taskId,
+						taskIncarnationCreatedAtEpochMs: 2_000,
+					},
+					expectedSourceBoardColumnId: "in_progress",
+					expectedSourceCardUpdatedAtEpochMs: s.sourceTask.taskIncarnationCreatedAtEpochMs,
+					expectedSourceGitTrees: trees,
+					expectedSourceSideStoreFingerprints: {},
+				});
+				expect(reconciled.outcome).toBe("diverged");
+				expect(reconciled.divergenceReason).toBe("task_closure_in_progress");
+			} finally {
+				await s.service.close();
+			}
+		}
+
+		// 即使卡片未投影（undefined）但持久化操作存在活跃结案阶段，也必须可靠拦截。
+		const sDiskOnly = await scenario();
+		try {
+			await writeTaskClosureOperation(
+				buildClosureOperationFixture(sDiskOnly, {
+					progressPhase: "preserving",
+				}),
+			);
+			const preview = await sDiskOnly.service.preview(sDiskOnly.scope, {
+				taskIds: [sDiskOnly.sourceTask.taskId],
+				prerequisiteHaveCommits: [],
+			});
+			expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).toContain("task_closure_in_progress");
+			const trees = await computeGitWorkingStateTrees(sDiskOnly.worktreePath);
+			const reconciled = await sDiskOnly.service.reconcileOfflineCapsuleTakeover(
+				sDiskOnly.scope,
+				originOf("grant-1"),
+				{
+					claimId: randomUUID(),
+					capsuleId: randomUUID(),
+					sourceTask: sDiskOnly.sourceTask,
+					claimedTaskOnPeerInstance: {
+						workspaceId: "ws-b",
+						taskId: sDiskOnly.sourceTask.taskId,
+						taskIncarnationCreatedAtEpochMs: 2_000,
+					},
+					expectedSourceBoardColumnId: "in_progress",
+					expectedSourceCardUpdatedAtEpochMs: sDiskOnly.sourceTask.taskIncarnationCreatedAtEpochMs,
+					expectedSourceGitTrees: trees,
+					expectedSourceSideStoreFingerprints: {},
+				},
+			);
+			expect(reconciled.outcome).toBe("diverged");
+			expect(reconciled.divergenceReason).toBe("task_closure_in_progress");
+		} finally {
+			await sDiskOnly.service.close();
+		}
+	});
+
+	it("重开真正进行中（restoring_archive/resuming_session/waiting_for_recovery）即便卡片投影已为 cancelled，预检、认领与合龙仍可靠阻断", async () => {
+		for (const activeReopeningPhase of ["restoring_archive", "resuming_session", "waiting_for_recovery"] as const) {
+			const closureRequestId = randomUUID();
+			const s = await scenario({
+				cardOverrides: {
+					taskClosureOperationProgress: {
+						closureRequestId,
+						phase: "cancelled",
+						attemptCount: 0,
+						lastError: null,
+						recoveryCondition: null,
+						nextRetryAtEpochMs: null,
+					},
+				},
+			});
+			try {
+				await writeTaskClosureOperation(
+					buildClosureOperationFixture(s, {
+						closureRequestId,
+						progressPhase: "cancelled",
+						reopeningPhase: activeReopeningPhase,
+					}),
+				);
+				const preview = await s.service.preview(s.scope, {
+					taskIds: [s.sourceTask.taskId],
+					prerequisiteHaveCommits: [],
+				});
+				expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).toContain("task_closure_in_progress");
+
+				const requested = await s.service.request(s.scope, originOf("grant-1"), {
+					items: [{ claimId: randomUUID(), sourceTask: s.sourceTask, busyStrategy: "interrupt" }],
+					prerequisiteHaveCommits: [],
+				});
+				expect(requested.results[0]?.outcome).toBe("rejected");
+				if (requested.results[0]?.outcome === "rejected") {
+					expect(requested.results[0].blockers.map((blocker) => blocker.code)).toContain(
+						"task_closure_in_progress",
+					);
+				}
+
+				const trees = await computeGitWorkingStateTrees(s.worktreePath);
+				const reconciled = await s.service.reconcileOfflineCapsuleTakeover(s.scope, originOf("grant-1"), {
+					claimId: randomUUID(),
+					capsuleId: randomUUID(),
+					sourceTask: s.sourceTask,
+					claimedTaskOnPeerInstance: {
+						workspaceId: "ws-b",
+						taskId: s.sourceTask.taskId,
+						taskIncarnationCreatedAtEpochMs: 2_000,
+					},
+					expectedSourceBoardColumnId: "in_progress",
+					expectedSourceCardUpdatedAtEpochMs: s.sourceTask.taskIncarnationCreatedAtEpochMs,
+					expectedSourceGitTrees: trees,
+					expectedSourceSideStoreFingerprints: {},
+				});
+				expect(reconciled.outcome).toBe("diverged");
+				expect(reconciled.divergenceReason).toBe("task_closure_in_progress");
+			} finally {
+				await s.service.close();
+			}
+		}
+	});
+
+	it("卡片残留陈旧活跃投影但磁盘同 requestId 已转入 cancelled 终态时不再永久误拦；磁盘缺少对应记录时仍保守拦截", async () => {
+		const staleRequestId = randomUUID();
+		const sCleared = await scenario({
+			cardOverrides: {
+				taskClosureOperationProgress: {
+					closureRequestId: staleRequestId,
+					phase: "preservation_waiting_for_recovery",
+					attemptCount: 1,
+					lastError: null,
+					recoveryCondition: null,
+					nextRetryAtEpochMs: null,
+				},
+			},
+		});
+		try {
+			await writeTaskClosureOperation(
+				buildClosureOperationFixture(sCleared, {
+					closureRequestId: staleRequestId,
+					progressPhase: "cancelled",
+				}),
+			);
+			const preview = await sCleared.service.preview(sCleared.scope, {
+				taskIds: [sCleared.sourceTask.taskId],
+				prerequisiteHaveCommits: [],
+			});
+			expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).not.toContain("task_closure_in_progress");
+
+			const trees = await computeGitWorkingStateTrees(sCleared.worktreePath);
+			const reconciled = await sCleared.service.reconcileOfflineCapsuleTakeover(
+				sCleared.scope,
+				originOf("grant-stale"),
+				{
+					claimId: randomUUID(),
+					capsuleId: randomUUID(),
+					sourceTask: sCleared.sourceTask,
+					claimedTaskOnPeerInstance: {
+						workspaceId: "ws-b",
+						taskId: sCleared.sourceTask.taskId,
+						taskIncarnationCreatedAtEpochMs: 2_000,
+					},
+					expectedSourceBoardColumnId: "in_progress",
+					expectedSourceCardUpdatedAtEpochMs: sCleared.sourceTask.taskIncarnationCreatedAtEpochMs,
+					expectedSourceGitTrees: trees,
+					expectedSourceSideStoreFingerprints: {},
+				},
+			);
+			expect(reconciled.outcome).toBe("released");
+		} finally {
+			await sCleared.service.close();
+		}
+
+		// 若磁盘只有另一 requestId 的终态记录，找不到卡片活跃投影对应的权威记录，仍应保守拦截。
+		const activeRequestId = randomUUID();
+		const sUnmatched = await scenario({
+			cardOverrides: {
+				taskClosureOperationProgress: {
+					closureRequestId: activeRequestId,
+					phase: "preserving",
+					attemptCount: 1,
+					lastError: null,
+					recoveryCondition: null,
+					nextRetryAtEpochMs: null,
+				},
+			},
+		});
+		try {
+			await writeTaskClosureOperation(
+				buildClosureOperationFixture(sUnmatched, {
+					closureRequestId: randomUUID(),
+					progressPhase: "cancelled",
+				}),
+			);
+			const preview = await sUnmatched.service.preview(sUnmatched.scope, {
+				taskIds: [sUnmatched.sourceTask.taskId],
+				prerequisiteHaveCommits: [],
+			});
+			expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).toContain("task_closure_in_progress");
+		} finally {
+			await sUnmatched.service.close();
+		}
+	});
+
+	it("已重开的非 Done 卡在线迁出时必须对 taskClosureSummary 脱敏，不得泄露源机绝对归档路径与本地 Git ref", async () => {
+		const closureRequestId = randomUUID();
+		const s = await scenario({
+			cardOverrides: {
+				taskClosureSummary: {
+					closureRequestId,
+					taskIdentity: {
+						workspaceId: "source-ws",
+						taskId: "rel01",
+						taskIncarnationCreatedAtEpochMs: 1_000,
+					},
+					details: {
+						outcome: "delivery_accepted",
+						evidence: [],
+						acceptedDeliverables: [],
+					},
+					recordedAtEpochMs: 1_200,
+					actor: { actorKind: "human_user" },
+					eventKind: "reopened",
+					previousClosureRequestId: null,
+					isCurrentlyClosed: false,
+					archiveManifest: {
+						archiveDirectory: "/Users/source-host/.cline/kanban/task-closure-preserved-artifacts/secret-dir",
+						headCommit: "1111111111111111111111111111111111111111",
+						persistentHeadReference: "refs/kanban/closed/rel01",
+						verifiedAtEpochMs: 1_100,
+						availability: "verified_recoverable",
+						preservedFileCount: 2,
+						selectedArtifactRelativePaths: [],
+					},
+				},
+				taskClosureOperationProgress: {
+					closureRequestId,
+					phase: "cancelled",
+					attemptCount: 0,
+					lastError: null,
+					recoveryCondition: null,
+					nextRetryAtEpochMs: null,
+				},
+			},
+		});
+		try {
+			const claimId = randomUUID();
+			const requested = await s.service.request(s.scope, originOf("grant-1"), {
+				items: [{ claimId, sourceTask: s.sourceTask, busyStrategy: "interrupt" }],
+				prerequisiteHaveCommits: [],
+			});
+			expect(requested.results[0]?.outcome).toBe("accepted");
+			const frozen = await s.waitForPhase("grant-1", claimId, "frozen");
+			const cardBlob = frozen.found
+				? frozen.manifest?.blobs.find((blob) => blob.kind === "task_card_snapshot")
+				: undefined;
+			expect(cardBlob).toBeDefined();
+			if (!cardBlob) throw new Error("缺少 task_card_snapshot 材料对象");
+			const readBack = await s.service.readMaterialBlob(s.scope, originOf("grant-1"), {
+				claimId,
+				blobSha256: cardBlob.sha256,
+				offset: 0,
+				length: 1_000_000,
+			});
+			const parsed = JSON.parse(Buffer.from(readBack.dataBase64, "base64").toString("utf8")) as {
+				card: RuntimeBoardCard;
+			};
+			expect(parsed.card.taskClosureSummary?.archiveManifest.archiveDirectory).toBe("");
+			expect(parsed.card.taskClosureSummary?.archiveManifest.persistentHeadReference).toBeNull();
+			expect(parsed.card.taskClosureSummary?.archiveManifest.availability).toBe("historical_artifacts_unavailable");
+		} finally {
+			await s.service.close();
+		}
+	});
+
+	it("单卡持久化结案操作 JSON 损坏时只保守拦截该卡，不拖垮整批预检、认领与合龙", async () => {
+		const s = await scenario();
+		const brokenTaskId = "rel02";
+		const brokenCreatedAt = 1_000;
+		const brokenCard: RuntimeBoardCard = {
+			id: brokenTaskId,
+			title: "损坏结案记录的任务",
+			prompt: "正文",
+			startInPlanMode: false,
+			baseRef: "main",
+			createdAt: brokenCreatedAt,
+			updatedAt: brokenCreatedAt,
+		};
+		await mutateWorkspaceState(
+			s.scope.workspacePath,
+			buildTaskMutationIntentForKanbanRuntimeSystemComponent("test_seed_broken", "test"),
+			(state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) =>
+						column.id === "in_progress" ? { ...column, cards: [...column.cards, brokenCard] } : column,
+					),
+				},
+				value: undefined,
+			}),
+		);
+		const brokenWorktree = await ensureTaskWorktreeIfDoesntExist({
+			cwd: s.scope.workspacePath,
+			taskId: brokenTaskId,
+			baseRef: "main",
+		});
+		if (!brokenWorktree.ok) throw new Error(brokenWorktree.error);
+		const brokenIdentity = {
+			workspaceId: s.scope.workspaceId,
+			taskId: brokenTaskId,
+			taskIncarnationCreatedAtEpochMs: brokenCreatedAt,
+		};
+		const brokenDir = taskClosureOperationDirectory(brokenIdentity, randomUUID());
+		await mkdir(brokenDir, { recursive: true });
+		await writeFile(join(brokenDir, "operation.json"), "{corrupted-json", "utf8");
+
+		try {
+			const preview = await s.service.preview(s.scope, {
+				taskIds: [s.sourceTask.taskId, brokenTaskId],
+				prerequisiteHaveCommits: [],
+			});
+			expect(preview.tasks).toHaveLength(2);
+			expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).not.toContain("task_closure_in_progress");
+			expect(preview.tasks[1]?.blockers.map((blocker) => blocker.code)).toContain("task_closure_in_progress");
+
+			const healthyClaimId = randomUUID();
+			const brokenClaimId = randomUUID();
+			const requested = await s.service.request(s.scope, originOf("grant-batch"), {
+				items: [
+					{ claimId: healthyClaimId, sourceTask: s.sourceTask, busyStrategy: "interrupt" },
+					{ claimId: brokenClaimId, sourceTask: brokenIdentity, busyStrategy: "interrupt" },
+				],
+				prerequisiteHaveCommits: [],
+			});
+			expect(requested.results).toHaveLength(2);
+			expect(requested.results[0]?.outcome).toBe("accepted");
+			expect(requested.results[1]?.outcome).toBe("rejected");
+			if (requested.results[1]?.outcome === "rejected") {
+				expect(requested.results[1].blockers.map((blocker) => blocker.code)).toContain("task_closure_in_progress");
+			}
+			await s.waitForPhase("grant-batch", healthyClaimId, "frozen");
+
+			const brokenTrees = await computeGitWorkingStateTrees(brokenWorktree.path);
+			const reconciled = await s.service.reconcileOfflineCapsuleTakeover(s.scope, originOf("grant-batch"), {
+				claimId: randomUUID(),
+				capsuleId: randomUUID(),
+				sourceTask: brokenIdentity,
+				claimedTaskOnPeerInstance: {
+					workspaceId: "ws-b",
+					taskId: brokenTaskId,
+					taskIncarnationCreatedAtEpochMs: 2_000,
+				},
+				expectedSourceBoardColumnId: "in_progress",
+				expectedSourceCardUpdatedAtEpochMs: brokenCreatedAt,
+				expectedSourceGitTrees: brokenTrees,
+				expectedSourceSideStoreFingerprints: {},
+			});
+			expect(reconciled.outcome).toBe("diverged");
+			expect(reconciled.divergenceReason).toBe("task_closure_in_progress");
+		} finally {
+			await s.service.close();
+		}
+	});
+
+	it("冻结完成后若磁盘出现活跃重开操作，commit 必须中止迁出而非返回 released", async () => {
+		const s = await scenario();
+		try {
+			const claimId = randomUUID();
+			const requested = await s.service.request(s.scope, originOf("grant-commit-guard"), {
+				items: [{ claimId, sourceTask: s.sourceTask, busyStrategy: "interrupt" }],
+				prerequisiteHaveCommits: [],
+			});
+			expect(requested.results[0]?.outcome).toBe("accepted");
+			const frozen = await s.waitForPhase("grant-commit-guard", claimId, "frozen");
+
+			await writeTaskClosureOperation(
+				buildClosureOperationFixture(s, {
+					progressPhase: "cancelled",
+					reopeningPhase: "restoring_archive",
+				}),
+			);
+
+			const committed = await s.service.commit(s.scope, originOf("grant-commit-guard"), {
+				claimId,
+				readbackEvidence: s.evidenceOf(frozen),
+				claimedTaskOnPeerInstance: {
+					workspaceId: "ws-b",
+					taskId: s.sourceTask.taskId,
+					taskIncarnationCreatedAtEpochMs: 99,
+				},
+			});
+			expect(committed.outcome).toBe("aborted");
+			expect(committed.status?.found && committed.status.phase).toBe("aborted");
+			expect((await s.readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
 		} finally {
 			await s.service.close();
 		}

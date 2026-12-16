@@ -242,7 +242,49 @@ function interruptedCompletionDetail(finishReason: NoObjectGeneratedError["finis
 			return undefined;
 	}
 }
+const SAFE_RESOLVED_MODEL_ID_PATTERN = /^[\w.:/@+-]{1,160}$/u;
+/**
+ * 上游回包里的 `model` 字段是不可信文本：有的网关会把整个请求（含 key）回显进去。它会被写进用量日志、
+ * 路由 attempts 与设置页探活结果，所以只放行形如模型 ID 的值；含凭据或形状可疑时回退为请求的 modelId。
+ */
+export function sanitizeResolvedModelId(
+	resolvedModelId: string | undefined,
+	credential: Pick<ModelProviderCredential, "apiKey" | "modelId">,
+): string | undefined {
+	if (resolvedModelId === undefined) return undefined;
+	const apiKey = credential.apiKey.trim();
+	if ((apiKey && resolvedModelId.includes(apiKey)) || !SAFE_RESOLVED_MODEL_ID_PATTERN.test(resolvedModelId))
+		return credential.modelId;
+	return resolvedModelId;
+}
+type AuxiliaryAiSdkCompletionAttempt = Partial<ReturnType<typeof completionUsage>> & {
+	httpStatusCode?: number;
+	resolvedModelId?: string;
+	messageContent?: string;
+	failureDetail?: string;
+	error?: unknown;
+	/** 仅探活请求：HTTP 成功且因输出上限截断结束，已足以证明端点、鉴权与模型可用。 */
+	connectivityProvenByOutputTokenLimitFinish?: boolean;
+};
 export async function requestAuxiliaryAiSdkCompletion(
+	adapter: AuxiliaryAiAdapter,
+	credential: ModelProviderCredential,
+	request: ModelProviderChatCompletionRequest,
+	jsonMode: boolean,
+	fetchImplementation: typeof globalThis.fetch,
+	abortSignal: AbortSignal,
+): Promise<AuxiliaryAiSdkCompletionAttempt> {
+	const attempt = await requestAuxiliaryAiSdkCompletionWithUntrustedModelId(
+		adapter,
+		credential,
+		request,
+		jsonMode,
+		fetchImplementation,
+		abortSignal,
+	);
+	return { ...attempt, resolvedModelId: sanitizeResolvedModelId(attempt.resolvedModelId, credential) };
+}
+async function requestAuxiliaryAiSdkCompletionWithUntrustedModelId(
 	adapter: AuxiliaryAiAdapter,
 	credential: ModelProviderCredential,
 	request: ModelProviderChatCompletionRequest,
@@ -256,8 +298,11 @@ export async function requestAuxiliaryAiSdkCompletion(
 		messageContent?: string;
 		failureDetail?: string;
 		error?: unknown;
+		/** 仅探活请求：HTTP 成功且因输出上限截断结束，已足以证明端点、鉴权与模型可用。 */
+		connectivityProvenByOutputTokenLimitFinish?: boolean;
 	}
 > {
+	const acceptsOutputTokenLimitFinish = request.connectivityProbeAcceptsOutputTokenLimitFinish === true;
 	let httpStatusCode: number | undefined;
 	let miniMaxUsageBody: Promise<unknown> | undefined;
 	const openAiSseObservation: OpenAiResponsesSseObservation = {
@@ -302,6 +347,7 @@ export async function requestAuxiliaryAiSdkCompletion(
 			maxRetries: 0,
 			abortSignal,
 			temperature: request.temperature,
+			...(request.maxOutputTokens === undefined ? {} : { maxOutputTokens: request.maxOutputTokens }),
 			...reasoningSettings(adapter, credential, request),
 			// MiniMax 的输出协议沿用提示词约束与 Kanban 的 JSON 校验。
 			output: jsonMode && adapter !== "minimax" ? Output.json() : undefined,
@@ -359,6 +405,13 @@ export async function requestAuxiliaryAiSdkCompletion(
 			resultResponseModelId = response.modelId ?? openAiSseObservation.modelId;
 			resultResponseBody = response.body;
 			if (openAiSseObservation.sawIncomplete) {
+				if (acceptsOutputTokenLimitFinish && openAiSseObservation.incompleteReason === "max_output_tokens")
+					return {
+						httpStatusCode,
+						resolvedModelId: resultResponseModelId,
+						...completionUsage(adapter, resultUsage, resultResponseBody),
+						connectivityProvenByOutputTokenLimitFinish: true,
+					};
 				return {
 					httpStatusCode,
 					resolvedModelId: resultResponseModelId,
@@ -396,6 +449,13 @@ export async function requestAuxiliaryAiSdkCompletion(
 		const complete = (resultFinishReason === "stop" || finishReasonOmitted) && resultToolCallCount === 0;
 		const messageContent =
 			adapter === "minimax" ? resultText.replace(/^\s*(?:<think>[\s\S]*?<\/think>\s*)+/u, "") : resultText;
+		if (acceptsOutputTokenLimitFinish && resultFinishReason === "length" && resultToolCallCount === 0)
+			return {
+				httpStatusCode,
+				resolvedModelId: resultResponseModelId,
+				...completionUsage(adapter, resultUsage, miniMaxUsageBody ? await miniMaxUsageBody : resultResponseBody),
+				connectivityProvenByOutputTokenLimitFinish: true,
+			};
 		return {
 			httpStatusCode,
 			resolvedModelId: resultResponseModelId,
