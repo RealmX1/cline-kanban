@@ -12,18 +12,37 @@ export function describeModelProviderIdProblem(modelProviderId: string): string 
 	return null;
 }
 
-/** 一键规范化建议：转小写，空白与下划线换成 `-`，去掉其他字符；结果仍不合规时返回 null。 */
-export function suggestNormalizedModelProviderId(modelProviderId: string): string | null {
+/**
+ * 从合规的基础 ID 分配一个未占用的 ID：基础 ID 未被占用时原样返回；否则依次加 `-2`、`-3`…，并先把基础 ID
+ * 截短为后缀留出长度，保证结果不超过 80 字符。
+ */
+export function allocateModelProviderId(baseId: string, occupiedIds: ReadonlySet<string>): string {
+	const base = baseId.slice(0, MODEL_PROVIDER_ID_MAX_LENGTH).replace(/-+$/u, "");
+	if (!occupiedIds.has(base)) return base;
+	for (let suffix = 2; ; suffix++) {
+		const suffixText = `-${suffix}`;
+		const candidate = `${base.slice(0, MODEL_PROVIDER_ID_MAX_LENGTH - suffixText.length).replace(/-+$/u, "")}${suffixText}`;
+		if (!occupiedIds.has(candidate)) return candidate;
+	}
+}
+
+/**
+ * 一键规范化建议：转小写，空白与下划线换成 `-`，去掉其他字符，并避开已占用 ID（冲突时按 allocateModelProviderId
+ * 加后缀）；结果为空、与原值相同或仍不合规时返回 null。
+ */
+export function suggestNormalizedModelProviderId(
+	modelProviderId: string,
+	occupiedIds: ReadonlySet<string> = new Set(),
+): string | null {
 	const normalized = modelProviderId
 		.toLowerCase()
 		.replace(/[\s_]+/gu, "-")
 		.replace(/[^a-z0-9-]/gu, "")
 		.replace(/-{2,}/gu, "-")
-		.replace(/^-+|-+$/gu, "")
-		.slice(0, MODEL_PROVIDER_ID_MAX_LENGTH);
-	return normalized && normalized !== modelProviderId && !describeModelProviderIdProblem(normalized)
-		? normalized
-		: null;
+		.replace(/^-+|-+$/gu, "");
+	if (!normalized) return null;
+	const allocated = allocateModelProviderId(normalized, occupiedIds);
+	return allocated !== modelProviderId && !describeModelProviderIdProblem(allocated) ? allocated : null;
 }
 
 /**

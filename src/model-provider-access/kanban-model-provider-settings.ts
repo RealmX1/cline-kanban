@@ -10,7 +10,6 @@ import {
 	type AuxiliaryAiRoute,
 	type AuxiliaryAiSettings,
 	auxiliaryAiBindingSchema,
-	auxiliaryAiPurposeSchema,
 	auxiliaryAiSettingsSchema,
 } from "../core/auxiliary-ai-settings-contract";
 import {
@@ -19,6 +18,8 @@ import {
 	findNotificationIntelligencePurposeBindingProblems,
 	listAuxiliaryAiBoundProviderIds,
 	listNewlyIntroducedNotificationIntelligencePurposeBindingProblems,
+	type ProviderConnectionTestModel,
+	resolveProviderConnectionTestModel,
 } from "../core/notification-intelligence-purpose-binding-problems";
 import {
 	type KanbanModelProviderProfile,
@@ -218,6 +219,8 @@ export async function saveKanbanModelProviderProfile(
 	input: z.input<typeof saveKanbanModelProviderProfileRequestSchema>,
 ): Promise<KanbanModelProviderProfileStatus> {
 	const parsed = saveKanbanModelProviderProfileRequestSchema.parse(input);
+	// 默认模型只存去掉首尾空白后的值；清空或纯空白一律视为未设置，不落盘空串。
+	parsed.profile.defaultModelId = parsed.profile.defaultModelId?.trim() || undefined;
 	if (parsed.profile.adapterId && parsed.profile.providerProtocol !== "openai_compatible")
 		throw new Error("语言模型适配器需绑定文本 Provider 档案");
 	const preset = auxiliaryAiProviderPresets.find((entry) => entry.id === parsed.profile.adapterId);
@@ -293,7 +296,10 @@ export async function saveKanbanModelProviderProfile(
 			await credentialEntry(previous.credentialReference).deletePassword();
 		return nextProfile;
 	});
-	return describeKanbanModelProviderProfileStatus(storedProfile);
+	return describeKanbanModelProviderProfileStatus(
+		storedProfile,
+		readProviderConnectionTestRouting(await readPersistedSettings()),
+	);
 }
 /** 设置页可见的档案（已落盘或仅由环境变量配置），不含凭据引用；找不到返回 undefined。 */
 export async function readSelectableKanbanModelProviderProfile(
@@ -312,9 +318,20 @@ export function maskModelProviderCredentialTail(apiKey: string): string {
 	const trimmed = apiKey.trim();
 	return trimmed.length < 8 ? "••••" : `…${trimmed.slice(-4)}`;
 }
+type ProviderConnectionTestRouting = {
+	auxiliaryAi: AuxiliaryAiSettings;
+	legacyRoutes: Partial<Record<AuxiliaryAiPurpose, AuxiliaryAiRoute>>;
+};
+function readProviderConnectionTestRouting(persisted: z.infer<typeof persistedSchema>): ProviderConnectionTestRouting {
+	return {
+		auxiliaryAi: effectiveAuxiliaryAiSettings(persisted),
+		legacyRoutes: legacyImplicitPurposeRoutes(persisted),
+	};
+}
 // 设置页与单档案保存回包共用：就地读出凭据算尾号后立即丢弃明文，只返回脱敏状态。
 async function describeKanbanModelProviderProfileStatus(
 	profile: KanbanModelProviderProfile | PersistedKanbanModelProviderProfile,
+	routing: ProviderConnectionTestRouting,
 ): Promise<KanbanModelProviderProfileStatus> {
 	const publicProfile = {
 		...kanbanModelProviderProfileSchema.parse(profile),
@@ -327,15 +344,29 @@ async function describeKanbanModelProviderProfileStatus(
 			: null;
 	// 只看钥匙串引用是否还在，与当前来源和能否读出都无关：切到环境变量来源时旧 key 仍留在钥匙串里。
 	const credentialStored = "credentialReference" in profile && Boolean(profile.credentialReference);
-	// 只影响状态描述，不改 resolveKanbanProviderAccess 的运行时语义。
+	// 与「测试连接」同一模型解析规则（用途路由 > 默认模型）：只在用途路由选了模型的档案不算缺模型。
+	const connectionTestModel =
+		profile.providerProtocol === "openai_compatible"
+			? resolveProviderConnectionTestModel({
+					modelProviderId: profile.modelProviderId,
+					defaultModelId: profile.defaultModelId,
+					auxiliaryAi: routing.auxiliaryAi,
+					legacyRoutes: routing.legacyRoutes,
+				})
+			: null;
 	const missingTextEndpointOrModel =
-		profile.providerProtocol === "openai_compatible" && (!profile.baseUrl || !profile.defaultModelId);
+		profile.providerProtocol === "openai_compatible" && (!profile.baseUrl || !connectionTestModel);
 	const persistedCredentialUpdatedAt =
 		profile.credentialSource === "system_credential_store" && "credentialUpdatedAt" in profile
 			? (profile.credentialUpdatedAt ?? null)
 			: null;
 	try {
-		const access = await resolveKanbanProviderAccess(profile.modelProviderId);
+		// 显式模型只影响仅由环境变量配置、未落盘的档案（与业务 resolveAuxiliaryAiBinding 传入绑定模型一致）。
+		const access = await resolveKanbanProviderAccess(
+			profile.modelProviderId,
+			process.env,
+			connectionTestModel?.modelId,
+		);
 		const credentialTail = access ? maskModelProviderCredentialTail(access.apiKey) : null;
 		return {
 			...publicProfile,
@@ -431,7 +462,10 @@ export async function getNotificationIntelligenceSettings() {
 		...persisted.profiles,
 		...listEnvironmentConfiguredProviderProfilesMissingFromPersisted(persisted.profiles),
 	];
-	const providers = await Promise.all(profiles.map(describeKanbanModelProviderProfileStatus));
+	const routing = readProviderConnectionTestRouting(persisted);
+	const providers = await Promise.all(
+		profiles.map((profile) => describeKanbanModelProviderProfileStatus(profile, routing)),
+	);
 	return {
 		settings: persisted.settings,
 		providers,
@@ -513,24 +547,14 @@ export async function readAuxiliaryAiPurposeConfiguration(purpose: AuxiliaryAiPu
 	};
 }
 
-/**
- * 生效用途路由里绑定到该 Provider 的模型：先看共享首选、共享备用，再看各用途（未单独设置的用途沿用旧版隐式路由）。
- * 与业务调用（readAuxiliaryAiPurposeConfiguration）用同一套生效规则；只返回显式选择的模型，不猜预设。
- */
-export async function readRoutedModelIdForProvider(modelProviderId: string): Promise<string | null> {
-	const persisted = await readPersistedSettings();
-	const settings = effectiveAuxiliaryAiSettings(persisted);
-	const legacyRoutes = legacyImplicitPurposeRoutes(persisted);
-	const purposeRoutes = auxiliaryAiPurposeSchema.options.map((purpose) => {
-		const route = settings.purposeRoutes[purpose];
-		return route === undefined ? legacyRoutes[purpose] : route;
-	});
-	for (const route of [settings.sharedRoute, ...purposeRoutes]) {
-		for (const binding of [route?.preferred, route?.fallback]) {
-			if (binding?.modelProviderId === modelProviderId && binding.modelId) return binding.modelId;
-		}
-	}
-	return null;
+/** 「测试连接」用哪个模型：读已落盘的生效用途路由，按共享规则 resolveProviderConnectionTestModel 解析。 */
+export async function resolveKanbanProviderConnectionTestModel(input: {
+	modelProviderId: string;
+	requestedModelId?: string;
+	defaultModelId?: string;
+}): Promise<ProviderConnectionTestModel | null> {
+	const routing = readProviderConnectionTestRouting(await readPersistedSettings());
+	return resolveProviderConnectionTestModel({ ...input, ...routing });
 }
 
 export async function resolveAuxiliaryAiBinding(
@@ -539,7 +563,7 @@ export async function resolveAuxiliaryAiBinding(
 	const access = await resolveKanbanProviderAccess(binding.modelProviderId, process.env, binding.modelId ?? undefined);
 	if (!access || access.profile.providerProtocol !== "openai_compatible") return null;
 	const { profile, apiKey } = access;
-	const modelId = binding.modelId ?? profile.defaultModelId;
+	const modelId = binding.modelId ?? (profile.defaultModelId?.trim() || undefined);
 	if (!profile.baseUrl || !modelId) return null;
 	const adapterId = resolveAuxiliaryAiProfileAdapter(profile);
 	const model = findAuxiliaryAiCatalogModel(adapterId, modelId);

@@ -1141,7 +1141,10 @@ describe("RuntimeSettingsDialog", () => {
 				}),
 			);
 			expect(document.body.textContent).not.toContain("覆写已保存的 API Key？");
-			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({ modelProviderId: "keychain-text" });
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({
+				modelProviderId: "keychain-text",
+				modelId: "text-model",
+			});
 			expect(runStateText()).toContain("连接正常（HTTP 200）");
 			expect(runStateText()).toContain("42 ms");
 			expect(onOpenChange).not.toHaveBeenCalled();
@@ -1264,7 +1267,9 @@ describe("RuntimeSettingsDialog", () => {
 			});
 			await renderSettings();
 			await act(async () => findButtonByText(document.body, "测试连接")?.click());
-			expect(runStateText()).toBe("连接失败：鉴权失败（HTTP 401）：Key 无效、过期或与当前端点不匹配（当前 …a1b2）");
+			expect(runStateText()).toBe(
+				"连接失败：鉴权失败（HTTP 401）：Key 无效、过期或与当前端点不匹配（当前 …a1b2） · 模型 text-model",
+			);
 		});
 
 		const environmentTextProvider = {
@@ -1658,7 +1663,10 @@ describe("RuntimeSettingsDialog", () => {
 			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(false);
 			await changeInput("显示名称", "改名触发保存", "语言模型");
 			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
-			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({ modelProviderId: "keychain-text" });
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({
+				modelProviderId: "keychain-text",
+				modelId: "routed-model",
+			});
 		});
 
 		it("路由未指定模型时回退默认模型", async () => {
@@ -1674,6 +1682,174 @@ describe("RuntimeSettingsDialog", () => {
 			expect(testModelHint()).toBe(
 				"没有可测试的模型：请填写「默认文本模型」，或在「语言模型用途」里为该 Provider 选择模型",
 			);
+		});
+
+		const routeBinding = (modelProviderId: string, modelId: string | null) => ({
+			modelProviderId,
+			modelId,
+			reasoning: "kanban_default",
+		});
+		const allPurposes = [
+			"task_name_suggestion",
+			"conversation_session_naming",
+			"task_project_assignment_analysis",
+			"task_lookup_candidate_recall",
+			"task_lookup_candidate_explanation",
+			"task_lookup_conversation",
+			"task_indexing_support_relation_analysis",
+			"backlog_task_start_readiness_assessment",
+			"independent_task_creation_draft_generation",
+			"notification_assessment",
+		];
+		function mockProviderWithAuxiliaryAi(
+			auxiliaryAi: Record<string, unknown>,
+			provider: Record<string, unknown> = { ...keychainTextProvider, defaultModelId: undefined },
+			legacyDefaultAiRoutes: Record<string, unknown> = {},
+		) {
+			notificationSettingsMocks.getSettings.mockResolvedValue({
+				settings: savedNotificationSettings,
+				providers: [provider],
+				auxiliaryAi: { purposeRoutes: {}, systemPrompts: {}, ...auxiliaryAi },
+				legacyDefaultAiRoutes,
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+		}
+
+		it("F3 多个用途绑定同一 Provider 的不同模型时，预告按用途枚举顺序，测试请求带上预告的模型", async () => {
+			mockProviderWithAuxiliaryAi({
+				sharedRoute: { preferred: null, fallback: null },
+				purposeRoutes: {
+					notification_assessment: { preferred: routeBinding("keychain-text", "model-a"), fallback: null },
+					task_name_suggestion: { preferred: routeBinding("keychain-text", "model-b"), fallback: null },
+				},
+			});
+			await renderSettings();
+			expect(testModelHint()).toBe("将测试：model-b（来源：用途路由）");
+			await act(async () => findButtonByText(document.body, "测试连接")?.click());
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({
+				modelProviderId: "keychain-text",
+				modelId: "model-b",
+			});
+		});
+
+		it("F4 全部用途单独配置时不预告共享路由里未被使用的模型", async () => {
+			mockProviderWithAuxiliaryAi({
+				sharedRoute: { preferred: routeBinding("keychain-text", "unused-model"), fallback: null },
+				purposeRoutes: Object.fromEntries(
+					allPurposes.map((purpose) => [
+						purpose,
+						{ preferred: routeBinding("keychain-text", "new-model"), fallback: null },
+					]),
+				),
+			});
+			await renderSettings();
+			expect(testModelHint()).toBe("将测试：new-model（来源：用途路由）");
+		});
+
+		it("F10 默认模型纯空白视为未设置，保存时去掉首尾空白", async () => {
+			mockProviderWithAuxiliaryAi(
+				{ sharedRoute: { preferred: null, fallback: null } },
+				{ ...keychainTextProvider, defaultModelId: "   " },
+			);
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: { ...keychainTextProvider, ...profile },
+			}));
+			await renderSettings();
+			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(true);
+			expect(testModelHint()).toContain("没有可测试的模型");
+			await changeInput("默认文本模型", "  trimmed-model  ", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
+				expect.objectContaining({ profile: expect.objectContaining({ defaultModelId: "trimmed-model" }) }),
+			);
+		});
+
+		it("F1 自动生成 ID 避开已保存用途路由与旧版隐式路由引用的悬空 ID", async () => {
+			mockProviderWithAuxiliaryAi(
+				{
+					sharedRoute: { preferred: routeBinding("keychain-text", null), fallback: null },
+					purposeRoutes: {
+						task_name_suggestion: { preferred: routeBinding("team-ai", "internal-model"), fallback: null },
+					},
+				},
+				keychainTextProvider,
+				{ notification_assessment: { preferred: routeBinding("legacy-ai", null), fallback: null } },
+			);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await changeInput("显示名称", "Team AI", "语言模型");
+			expect(providerIdLine()).toBe("ID：team-ai-2");
+			await changeInput("显示名称", "Legacy AI", "语言模型");
+			expect(providerIdLine()).toBe("ID：legacy-ai-2");
+		});
+
+		it("F1 草稿路由引用新档案自身的 ID 时，跟随显示名称不会与自己冲突", async () => {
+			mockProviderWithAuxiliaryAi(
+				{ sharedRoute: { preferred: routeBinding("keychain-text", null), fallback: null } },
+				keychainTextProvider,
+			);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await changeInput("显示名称", "我的 OpenAI", "语言模型");
+			expect(providerIdLine()).toBe("ID：openai");
+			await selectValue("共享备用 Provider", "openai");
+			await changeInput("显示名称", "OpenAI", "语言模型");
+			expect(providerIdLine()).toBe("ID：openai");
+		});
+
+		it("F7 长显示名冲突时生成的 ID 不超过 80 字符且不撞已占用 ID", async () => {
+			const longId = "a".repeat(80);
+			mockProviderWithAuxiliaryAi(
+				{ sharedRoute: { preferred: routeBinding("keychain-text", null), fallback: null } },
+				{ ...keychainTextProvider, modelProviderId: longId, displayName: "长 ID 档案" },
+			);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await changeInput("显示名称", "A".repeat(90), "语言模型");
+			const generatedId = providerIdLine()?.replace("ID：", "") ?? "";
+			expect(generatedId.length).toBeLessThanOrEqual(80);
+			expect(generatedId).not.toBe(longId);
+			expect(providerIdProblem()).toBeNull();
+			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(false);
+			await typeAdvancedProviderId("A".repeat(81));
+			const suggestion = Array.from(languageEditor()?.querySelectorAll("button") ?? [])
+				.map((button) => button.textContent ?? "")
+				.find((text) => text.startsWith("改为 "))
+				?.replace("改为 ", "");
+			expect(suggestion?.length).toBeLessThanOrEqual(80);
+			expect(suggestion).not.toBe(longId);
+		});
+
+		it.each(["", "中文", "!!!"])("ID「%s」推导不出规范化建议时，提示不说可一键修正", async (invalidId) => {
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await typeAdvancedProviderId(invalidId);
+			const problem = languageEditor()?.querySelector("[data-provider-id-problem]");
+			expect(problem?.textContent).toContain("请在「高级连接设置」中修改");
+			expect(problem?.textContent).not.toContain("一键修正");
+			expect(problem?.querySelector("button")).toBeNull();
+		});
+
+		it("F7 语音档案高级设置折叠时，ID 不合规的提示与规范化按钮出现在主区", async () => {
+			await renderSettings();
+			await selectValue("Provider 类型", "speech");
+			await act(async () => findButtonByText(document.body, "添加TTS Provider")?.click());
+			const speechEditor = () =>
+				document.querySelector('select[aria-label="编辑TTS provider"]')?.closest("fieldset");
+			const idInput = Array.from(speechEditor()?.querySelectorAll("label") ?? [])
+				.find((label) => label.textContent?.trim().startsWith("Provider ID"))
+				?.querySelector("input");
+			if (!idInput) throw new Error("缺少 TTS 高级设置里的 Provider ID 输入框");
+			await act(async () => {
+				Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(idInput, "My TTS");
+				idInput.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+			const problem = speechEditor()?.querySelector("[data-provider-id-problem]");
+			expect(problem?.closest("details")).toBeNull();
+			expect(problem?.textContent).toContain("只能包含小写字母、数字和连字符（-），例如 my-openai");
+			expect(problem?.textContent).toContain("改为 my-tts");
+			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
 		});
 
 		it("后端返回 zod 校验错误时，单存与整窗 Save 都显示中文而非 JSON", async () => {
@@ -1697,6 +1873,68 @@ describe("RuntimeSettingsDialog", () => {
 			});
 			await renderSettings();
 			expect(languageEditor()?.textContent).toContain("BACKEND_PROVIDED_VARIABLE");
+		});
+	});
+
+	describe("上游已下架模型的推理档位", () => {
+		const presetModel = (id: string, reasoning: string[]) => ({ id, name: id, imageInput: true, reasoning });
+		// 预设夹具：gpt-5.2 在架（支持关闭思考），gpt-5-pro 已下架且只支持 High。
+		const openAiPreset = {
+			id: "openai",
+			name: "OpenAI",
+			baseUrl: "https://fixture.invalid/v1",
+			models: [presetModel("gpt-5.2", ["none", "low", "medium", "high", "xhigh"])],
+			retiredModels: [presetModel("gpt-5-pro", ["high"])],
+		};
+		function mockSharedRoute(modelId: string | null, reasoning: string, defaultModelId?: string) {
+			notificationSettingsMocks.getSettings.mockResolvedValue({
+				settings: savedNotificationSettings,
+				providers: [{ ...keychainTextProvider, adapterId: "openai", defaultModelId }],
+				auxiliaryAi: {
+					sharedRoute: { preferred: { modelProviderId: "keychain-text", modelId, reasoning }, fallback: null },
+					purposeRoutes: {},
+					systemPrompts: {},
+				},
+				providerPresets: [openAiPreset],
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+		}
+		const reasoningSelect = () =>
+			document.querySelector<HTMLSelectElement>('select[aria-label="共享首选 Reasoning effort"]');
+		const reasoningOptions = () => Array.from(reasoningSelect()?.options ?? []).map((option) => option.value);
+		const modelInput = () => document.querySelector<HTMLInputElement>('input[aria-label="共享首选模型"]');
+
+		it.each([
+			["显式绑定下架模型", "gpt-5-pro", undefined],
+			["继承 Provider 默认模型", null, "gpt-5-pro"],
+		] as const)("%s时只提供目录里该模型支持的推理档位", async (_case, modelId, defaultModelId) => {
+			mockSharedRoute(modelId, "kanban_default", defaultModelId);
+			await renderSettings();
+			expect(reasoningOptions()).toEqual(["kanban_default", "provider_default", "high"]);
+		});
+
+		it("改用下架模型时重置它不支持的推理档位", async () => {
+			mockSharedRoute("gpt-5.2", "none");
+			await renderSettings();
+			expect(reasoningSelect()?.value).toBe("none");
+			const input = modelInput();
+			if (!input) throw new Error("缺少共享首选模型输入框");
+			await act(async () => {
+				Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "gpt-5-pro");
+				input.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+			expect(reasoningSelect()?.value).toBe("kanban_default");
+			expect(reasoningOptions()).toEqual(["kanban_default", "provider_default", "high"]);
+		});
+
+		it("下架模型不出现在模型建议列表里", async () => {
+			mockSharedRoute("gpt-5-pro", "kanban_default");
+			await renderSettings();
+			const listId = modelInput()?.getAttribute("list");
+			const suggestions = Array.from(
+				(listId ? document.getElementById(listId) : null)?.querySelectorAll("option") ?? [],
+			).map((option) => option.value);
+			expect(suggestions).toEqual(["gpt-5.2"]);
 		});
 	});
 
