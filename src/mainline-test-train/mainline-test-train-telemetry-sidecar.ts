@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -59,6 +59,32 @@ export type MainlineTrainRunTelemetrySidecar = z.infer<typeof mainlineTrainRunTe
 
 export function getMainlineTrainRunTelemetrySidecarPath(repoStateDir: string, runId: string): string {
 	return join(repoStateDir, "runs", `${runId.replace(/[^a-zA-Z0-9._-]/gu, "_")}.telemetry.json`);
+}
+
+/**
+ * 列车进程在归因途中收到终止信号时调用：把本趟的 `pending` 改记为 `skipped`，后续触发器才能重跑补归因。
+ * 留在 `pending` 会让触发器一直以为归因仍在进行，既不重跑也不派修。须同步完成，调用方随即退出进程。
+ */
+export function markOwnPendingTriageSkippedSync(options: {
+	gitCommonDirectory: string;
+	runId: string;
+	stateRootDirectory?: string;
+	env?: NodeJS.ProcessEnv;
+}): void {
+	const filePath = getMainlineTrainRunTelemetrySidecarPath(
+		resolveMainlineTestTrainRepoStateDirectory(options),
+		options.runId,
+	);
+	try {
+		const sidecar = mainlineTrainRunTelemetrySidecarSchema.parse(JSON.parse(readFileSync(filePath, "utf8")));
+		if (sidecar.triageStatus !== "pending") return;
+		const temporaryPath = `${filePath}.${process.pid}.tmp`;
+		const updated = { ...sidecar, triageStatus: "skipped" as const, updatedAtIso: new Date().toISOString() };
+		writeFileSync(temporaryPath, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+		renameSync(temporaryPath, filePath);
+	} catch {
+		// 尚未公布失败，或记录不可读：没有需要改记的归因状态
+	}
 }
 
 export function parseLaunchdPlistRuntimeAttributes(plistXml: string): {

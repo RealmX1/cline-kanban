@@ -28,6 +28,7 @@ import {
 } from "../../../src/mainline-test-train/mainline-test-train-health-and-reverify";
 import { runMainlineTestTrain } from "../../../src/mainline-test-train/mainline-test-train-runner";
 import {
+	markOwnPendingTriageSkippedSync,
 	parseLaunchdPlistRuntimeAttributes,
 	readMainlineTrainRunTelemetrySidecar,
 } from "../../../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
@@ -250,11 +251,15 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 					platformKey: runRecord.platformKey,
 					stateRootDirectory: stateDir.path,
 				});
-				observedDuringTriage.telemetry = await readMainlineTrainRunTelemetrySidecar({
+				const sidecarLocation = {
 					gitCommonDirectory,
 					runId: runRecord.runId,
 					stateRootDirectory: stateDir.path,
-				});
+				};
+				observedDuringTriage.telemetry = await readMainlineTrainRunTelemetrySidecar(sidecarLocation);
+				// 归因途中被终止：同步改记为 skipped，不留下永远 pending 的红灯
+				markOwnPendingTriageSkippedSync(sidecarLocation);
+				expect((await readMainlineTrainRunTelemetrySidecar(sidecarLocation))?.triageStatus).toBe("skipped");
 				return null;
 			},
 		});

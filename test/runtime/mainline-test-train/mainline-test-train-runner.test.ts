@@ -283,7 +283,18 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		expect((await runFor(repairCommit, 1)).outcome).toBe("failed");
 		expect(readFileSync(onCommit2.watermarksPath, "utf8")).toBe(slotBefore);
 
-		// 缺省目标沿 main 正常前进
+		// 更新的提交已跑红：验证较早提交（即使在水位之后）不能把红灯盖成绿灯
+		repo.runGit(["checkout", "-q", "main"]);
+		const commit5 = commitService(5);
+		const redRun = await runFor(commit5, 1);
+		expect(redRun.outcome).toBe("failed");
+		const redSlot = readFileSync(onCommit2.watermarksPath, "utf8");
+		expect((await runFor(commit3)).outcome).toBe("passed");
+		expect(readFileSync(onCommit2.watermarksPath, "utf8")).toBe(redSlot);
+		expect(JSON.parse(redSlot).latestRunId).toBe(redRun.runRecord.runId);
+		repo.runGit(["reset", "-q", "--hard", commit3]);
+
+		// 缺省目标沿 main 正常前进（失败提交已被丢弃，不再约束水位）
 		const onTip = await runFor(undefined);
 		expect(onTip.watermarks.watermarksByPlatform[platformKey]?.lastGreenCommitSha).toBe(commit3);
 	});
@@ -470,11 +481,37 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		for (const [index, corrupted] of [
 			"{ truncated",
 			JSON.stringify({ ...(JSON.parse(intactJson) as Record<string, unknown>), status: null, exitCode: null }),
+			// 仍能解析、仍声明 passed，但不满足收据契约
+			JSON.stringify({ ...(JSON.parse(intactJson) as Record<string, unknown>), commitSha: undefined }),
+			JSON.stringify({ ...(JSON.parse(intactJson) as Record<string, unknown>), producerKind: "unknown" }),
+			JSON.stringify({ ...(JSON.parse(intactJson) as Record<string, unknown>), producerRunId: "" }),
 		].entries()) {
 			writeFileSync(newer.receiptPath, corrupted);
 			const result = await discoverAndInspect(`out-corrupted-${index}`);
 			expect(result.discovered).toEqual([olderGreen.receiptPath, newer.receiptPath].sort());
 			expect(result.decision).toBe("missing_check");
+		}
+
+		// 同一桶内：较新的收据仍声明通过但不合契约，也不能掩护较早的绿灯
+		writeFileSync(newer.receiptPath, intactJson);
+		const sibling = await recordWebTest("full-tree", "04");
+		const siblingReceipt = JSON.parse(readFileSync(sibling.receiptPath, "utf8")) as Record<string, unknown>;
+		for (const [index, violation] of [
+			{ commitSha: undefined },
+			{ receiptId: "" },
+			{ stdoutSha256: null },
+			{ commandIdentityKey: "其他命令" },
+		].entries()) {
+			writeFileSync(sibling.receiptPath, JSON.stringify({ ...siblingReceipt, ...violation }));
+			const reusingOlder = runPreparerInspect(
+				fixture,
+				root,
+				commit1,
+				planPath,
+				[olderGreen.receiptPath],
+				`out-sibling-${index}`,
+			);
+			expect(reusingOlder[0]?.decision).toBe("missing_check");
 		}
 	});
 

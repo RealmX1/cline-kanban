@@ -986,6 +986,9 @@ function roundHours(durationMs: number | null): number | null {
 	return Math.round((Math.max(0, durationMs) / 3_600_000) * 100) / 100;
 }
 
+/** 同一提交跑红但从未归因；部署侧据此改为重跑列车补归因，而不是当作自己的失败。 */
+export const AWAITS_FIRST_TRIAGE_REASON = "awaits_first_triage";
+
 /**
  * 单一纯函数四维主线健康度派生器（规划器、发车器与 train:status 共用）：
  * 绝不依赖易漂移的顶层 failureCategory 盲判 0/2，也绝不读取独立 pending-train-coverage 文件。
@@ -1225,6 +1228,11 @@ export function deriveMainlineHealthAssessment(options: {
 	const sameTreeAsFailedRun =
 		Boolean(options.currentBaseTreeOid) && options.currentBaseTreeOid === latestRun.targetTreeOid;
 
+	// 跑红后从未归因（`--no-triage`，或归因途中被终止）：允许同一提交重跑一次以补上归因，
+	// 否则触发器会据此直接升级给用户，既不归因也不派修。重跑会复用已通过阶段的收据。
+	const awaitsFirstTriage =
+		sameTreeAsFailedRun && triageReport === null && options.latestRunTelemetry?.triageStatus === "skipped";
+
 	if (fixEvidence?.matched) {
 		return {
 			stateIntegrity: "ok",
@@ -1260,11 +1268,14 @@ export function deriveMainlineHealthAssessment(options: {
 			recoveryEligibility: {
 				signalStrength: "strong_fix_landed",
 				eligibleForPriorityReverify: true,
-				bypassAlreadyFailedRecorded: Boolean(fixEvidence.matchedViaInfraOrEnv && sameTreeAsFailedRun),
+				bypassAlreadyFailedRecorded:
+					awaitsFirstTriage || Boolean(fixEvidence.matchedViaInfraOrEnv && sameTreeAsFailedRun),
 				bypassMinimalDelta: true,
 				shouldUseTrainRecoveryPriority: policy.enableTrainRecoveryHostPriority,
 				cooldownRemainingSeconds: 0,
-				reason: `strong_fix_landed:${fixEvidence.reasons.join(",")}`,
+				reason: awaitsFirstTriage
+					? AWAITS_FIRST_TRIAGE_REASON
+					: `strong_fix_landed:${fixEvidence.reasons.join(",")}`,
 			},
 		};
 	}
@@ -1450,11 +1461,15 @@ export function deriveMainlineHealthAssessment(options: {
 		recoveryEligibility: {
 			signalStrength: "none",
 			eligibleForPriorityReverify: false,
-			bypassAlreadyFailedRecorded: false,
-			bypassMinimalDelta: movedPastFailedRun && hasPendingCoverageDebt,
+			bypassAlreadyFailedRecorded: awaitsFirstTriage,
+			bypassMinimalDelta: awaitsFirstTriage || (movedPastFailedRun && hasPendingCoverageDebt),
 			shouldUseTrainRecoveryPriority: false,
 			cooldownRemainingSeconds: 0,
-			reason: movedPastFailedRun ? "new_commits_without_strong_fix_signal" : "red_snapshot_awaiting_fix",
+			reason: awaitsFirstTriage
+				? AWAITS_FIRST_TRIAGE_REASON
+				: movedPastFailedRun
+					? "new_commits_without_strong_fix_signal"
+					: "red_snapshot_awaiting_fix",
 		},
 	};
 }

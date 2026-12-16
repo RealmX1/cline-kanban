@@ -157,13 +157,14 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 
 main 上的全量测试只由列车执行一次，本地部署按共享收据消费结论。部署自己的全量保留为兜底。
 
-- **指定提交**：`train:run -- --target-commit <40 位 SHA>` 精确验证该提交。水位只沿 `baseRef` 前进：目标早于当前水位或不在链上时，仍得出结论并落运行记录，但平台槽位（水位与 `latestRunId`）保持不变。旧水位因历史改写而脱离 `baseRef` 时允许重建。
-- **部署候选模式**：部署附带 `--deployment-candidate-checkout <绝对路径>`。候选不能推进水位，或候选独立安装的依赖与主仓不一致时，列车立即返回 `not_eligible`，不跑任何阶段。
-- **宿主工具预检**：目标源码含对应测试时要求 Python 3.11+、tmux 与可启动的 Playwright Chromium（`npx --prefix web-ui playwright install chromium`）。缺失返回 `environment_blocked`（退出码 3），不写运行记录、收据、水位或告警。安装后重新触发即可。
-- **上线后（`fast_then_background`）**：后台 worker 先查收据，再同步运行列车；列车被占用时最多等 30 分钟。失败由列车归因，并以 `train:trigger -- --dispatch-recorded-failure-only` 派修；该模式只处理 `baseRef` 当前提交上已记录的失败，绝不启动新列车。原部署会话只收到一条注明处理方的通知。
-- **上线前（`full_before_publication`）**：缺根测试结论时先以 `--no-triage` 运行列车，随后的源码验证直接采用收据。真实失败照常阻断发布并由部署会话修复；列车被占用时立即改由部署自行验证。
+- **指定提交**：`train:run -- --target-commit <40 位 SHA>` 精确验证该提交。水位只沿 `baseRef` 前进：目标早于当前水位、不在链上，或更新的提交已有失败记录时，仍得出结论并落运行记录，但平台槽位（水位与 `latestRunId`）保持不变。旧水位因历史改写而脱离 `baseRef` 时允许重建。
+- **部署候选模式**：部署附带 `--deployment-candidate-checkout <绝对路径>`；候选自带的列车与触发器脚本须同时支持该参数和 `--expected-base-commit`，否则部署自行验证。候选不能推进水位、独立安装的依赖与主仓不一致，或主仓原生依赖无法在部署所用的 Node 中加载时，列车立即返回 `not_eligible`，不跑任何阶段。
+- **宿主工具预检**：目标源码含对应测试时要求 Python 3.11+、tmux 与可启动的 Playwright Chromium（`npx --prefix web-ui playwright install chromium`）。缺失返回 `environment_blocked`（退出码 3），不写运行记录、收据、水位或告警。安装后重新触发即可。部署改为自行执行全量前也做 Python 与 tmux 检查；只缺 Chromium 时部署改为自行执行，不因此停下。
+- **上线后（`fast_then_background`）**：后台 worker 先查收据，再同步运行列车；列车被占用时最多等 30 分钟。失败由列车归因，并以 `train:trigger -- --dispatch-recorded-failure-only` 派修；该模式只处理 `baseRef` 当前提交上已记录的失败，绝不启动新列车；部署另传 `--expected-base-commit`，main 已前进时不派修。已有的失败收据由列车签发时（收据的 `producerKind` 与 `producerRunId`），部署等那趟列车归因结束再确认处理方；该提交从未归因时重跑列车补上；由前序部署或手动检查得出的失败仍交给部署会话。原部署会话只收到一条注明处理方的通知；根测试通过但列车其他阶段失败时也会通知。
+- **上线前（`full_before_publication`）**：缺根测试结论时先以 `--no-triage` 运行列车，随后的源码验证直接采用收据。真实失败照常阻断发布并由部署会话修复；列车被占用时立即改由部署自行验证，恢复执行后沿用该决定。
 - **结论以收据为准**：列车跑完但没有根测试收据时（例如停在更早阶段），仍执行部署自己的全量。
-- **停止语义**：执行监督器按血缘管理全部后代，所以 Stop 或被新部署取代时，由本次部署启动的列车一起终止，不留运行记录；别人启动的列车不受影响。
+- **停止语义**：执行监督器按血缘管理全部后代，所以 Stop 或被新部署取代时，由本次部署启动的列车一起终止；别人启动的列车不受影响。测试阶段被终止不留运行记录；失败公布后、归因途中被终止时，归因状态改记为 `skipped`。
+- **补归因**：同一提交跑红但归因状态为 `skipped`（`--no-triage` 或归因被终止）时，下次 `train:trigger` 会重跑一次并补上归因，已通过的阶段复用收据，不会直接升级给用户。
 - **观察**：`deployment analyze` 的 `operationalProgress.fullValidation` 给出列车运行 ID、结论、派修、改由部署自行执行的原因，以及结果通知的投递状态。
 - **损坏收据**：同一提交存在无法核验的共享收据时，部署对该项重新验证，不复用别处更早的绿灯。
 

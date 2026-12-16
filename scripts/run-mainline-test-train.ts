@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -39,6 +39,7 @@ import { prepareIsolatedTrainWorktree } from "../src/mainline-test-train/mainlin
 import {
 	inspectLaunchdRuntimeMetadata,
 	MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
+	markOwnPendingTriageSkippedSync,
 	readMainlineTrainRunTelemetrySidecar,
 	writeMainlineTrainRunTelemetrySidecar,
 } from "../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
@@ -65,6 +66,7 @@ import {
 	resolveCanonicalKanbanWorkspace,
 	runMainlineTestTrainWithAutoTriage,
 } from "../src/mainline-test-train/run-mainline-test-train-with-auto-triage";
+import { terminateOwnDescendantProcessesSync } from "../src/mainline-test-train/terminate-own-descendant-processes";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
@@ -89,6 +91,12 @@ interface TrainCliArgs {
 function requireFullCommitSha(raw: string | undefined): string {
 	const value = raw?.trim() ?? "";
 	if (!/^[a-f0-9]{40}$/u.test(value)) throw new Error("--target-commit 必须是 40 位小写提交 SHA");
+	return value;
+}
+
+function requireAbsoluteCandidateCheckout(raw: string | undefined): string {
+	const value = raw?.trim() ?? "";
+	if (!isAbsolute(value)) throw new Error("--deployment-candidate-checkout 必须是绝对路径");
 	return value;
 }
 
@@ -122,10 +130,12 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 		} else if (token.startsWith("--target-commit=")) {
 			parsed.targetCommit = requireFullCommitSha(token.slice("--target-commit=".length));
 		} else if (token === "--deployment-candidate-checkout") {
-			const value = argv[index + 1]?.trim() ?? "";
-			if (!isAbsolute(value)) throw new Error("--deployment-candidate-checkout 必须是绝对路径");
-			parsed.deploymentCandidateCheckout = value;
+			parsed.deploymentCandidateCheckout = requireAbsoluteCandidateCheckout(argv[index + 1]);
 			index += 1;
+		} else if (token.startsWith("--deployment-candidate-checkout=")) {
+			parsed.deploymentCandidateCheckout = requireAbsoluteCandidateCheckout(
+				token.slice("--deployment-candidate-checkout=".length),
+			);
 		} else if (token === "--run-id" && argv[index + 1]) {
 			parsed.runId = argv[index + 1] ?? null;
 			index += 1;
@@ -635,16 +645,24 @@ async function main(): Promise<void> {
 		return;
 	}
 
-	// 列车阶段在各自的 detached 进程组内运行；被终止时先清掉自己的阶段进程组，不把测试进程留给下一趟回收。
+	// 列车阶段在各自的 detached 进程组内运行；被终止时先清掉自己的阶段与归因进程，不把测试进程留给下一趟回收。
 	// 只在持有单飞锁期间注册：未持锁时登记的阶段进程组属于另一趟列车，绝不能误杀。
 	let ownRunId: string | null = null;
 	const terminateOwnStageThenExit = (signal: NodeJS.Signals): void => {
-		if (ownRunId)
+		if (ownRunId) {
+			// 先按父子关系采集并终止全部后代：阶段进程先退出的话，独立进程组的孙进程会被系统接管而查不到来源
+			terminateOwnDescendantProcessesSync();
 			terminateOwnActiveTrainStageProcessGroupSync({
 				gitCommonDirectory,
 				platformKey: runtimeEnv.platformKey,
 				runId: ownRunId,
 			});
+			markOwnPendingTriageSkippedSync({ gitCommonDirectory, runId: ownRunId });
+			rmSync(
+				join(resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory }), "ephemeral-builds", ownRunId),
+				{ recursive: true, force: true },
+			);
+		}
 		process.exit(signal === "SIGINT" ? 130 : 143);
 	};
 

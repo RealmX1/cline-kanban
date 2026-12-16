@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, open, readFile } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
@@ -11,16 +12,22 @@ import {
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 
-const TRAIN_RUN_TIMEOUT_MS = 3_600_000;
+/** 上线后含归因与二分（历史记录为 37–85 分钟）；上线前不归因，与部署自己的全量上限一致。 */
+const TRAIN_RUN_TIMEOUT_MS = { after_publication: 3 * 3_600_000, before_publication: 3_600_000 } as const;
 const REMEDIATION_DISPATCH_TIMEOUT_MS = 300_000;
 const TRAIN_BUSY_WAIT_MS = 1_800_000;
 const TRAIN_BUSY_RETRY_INTERVAL_MS = 60_000;
+/** 别的列车公布失败后仍在归因时最多等这么久；历史归因耗时为 37–85 分钟。 */
+const TRIAGE_WAIT_MS = 5_400_000;
+/** 失败收据先于列车运行记录落盘，其间可能还在跑浏览器验收。 */
+const RUN_RECORD_PUBLICATION_WAIT_MS = 600_000;
 const STOP_POLL_INTERVAL_MS = 2_000;
 const TERMINATION_GRACE_MS = 10_000;
 export const MAINLINE_TRAIN_VALIDATION_RECORD_FILENAME = "mainline-train-validation.json";
 const trainScriptRelativePath = join("scripts", "run-mainline-test-train.ts");
 const triggerScriptRelativePath = join("scripts", "trigger-mainline-test-train-debounced.ts");
 const candidateCheckoutFlag = "--deployment-candidate-checkout";
+const expectedBaseCommitFlag = "--expected-base-commit";
 
 const remediationSchema = z.object({
 	status: z.string(),
@@ -35,8 +42,18 @@ const validationRecordSchema = z.object({
 	schemaVersion: z.literal(1),
 	requestSha256: z.string(),
 	candidateSourceCommit: z.string(),
-	/** `concluded` 由列车得出结论；`private_validation` 表示改由部署自行执行，原因见 reason。 */
-	status: z.enum(["running", "concluded", "private_validation", "environment_blocked", "stopped"]),
+	/**
+	 * `concluded` 由列车得出结论；`existing_conclusion` 表示等待期间他人已给出同一提交的结论；
+	 * `private_validation` 表示改由部署自行执行，原因见 reason。
+	 */
+	status: z.enum([
+		"running",
+		"concluded",
+		"existing_conclusion",
+		"private_validation",
+		"environment_blocked",
+		"stopped",
+	]),
 	reason: z.string().nullable(),
 	trainRunId: z.string().nullable(),
 	trainOutcome: z.enum(["passed", "failed"]).nullable(),
@@ -45,13 +62,16 @@ const validationRecordSchema = z.object({
 });
 export type MainlineTrainValidationRecord = z.infer<typeof validationRecordSchema>;
 
+export interface ConcludedMainlineTrainValidation {
+	status: "concluded";
+	trainRunId: string;
+	trainOutcome: "passed" | "failed";
+	remediation: MainlineTrainRemediation | null;
+}
+
 export type MainlineTrainValidationResult =
-	| {
-			status: "concluded";
-			trainRunId: string;
-			trainOutcome: "passed" | "failed";
-			remediation: MainlineTrainRemediation | null;
-	  }
+	| ConcludedMainlineTrainValidation
+	| { status: "existing_conclusion" }
 	| { status: "private_validation"; reason: string }
 	| { status: "environment_blocked"; reason: string }
 	| { status: "stopped" };
@@ -104,7 +124,10 @@ async function findReasonCandidateCannotUseTrain(candidate: string): Promise<str
 	if (!existsSync(script) || !existsSync(join(candidate, triggerScriptRelativePath)))
 		return "候选源码不含主线列车入口";
 	// 旧版 CLI 会忽略未知参数并改验 main 最新提交，必须先确认候选自带的脚本支持候选模式。
-	if (!(await readFile(script, "utf8")).includes(candidateCheckoutFlag))
+	if (
+		!(await readFile(script, "utf8")).includes(candidateCheckoutFlag) ||
+		!(await readFile(join(candidate, triggerScriptRelativePath), "utf8")).includes(expectedBaseCommitFlag)
+	)
 		return "候选自带的列车版本不支持验证指定部署候选";
 	const policy = z
 		.object({ enabled: z.boolean() })
@@ -130,7 +153,13 @@ async function runCandidateScript(options: {
 	timeoutMs: number;
 	shouldStop: () => Promise<boolean>;
 }): Promise<CandidateScriptRun> {
-	const outputDirectory = join(options.directory, "mainline-train-validation", `${options.name}-${Date.now()}`);
+	// 已经很快就能跑完的命令也不得在停止之后启动：派修会产生真实副作用
+	if (await options.shouldStop()) return { kind: "stopped" };
+	const outputDirectory = join(
+		options.directory,
+		"mainline-train-validation",
+		`${options.name}-${Date.now()}-${randomUUID().slice(0, 8)}`,
+	);
 	await mkdir(outputDirectory, { recursive: true });
 	const stdout = await open(join(outputDirectory, "stdout.txt"), "wx", 0o600);
 	const stderr = await open(join(outputDirectory, "stderr.txt"), "wx", 0o600);
@@ -188,40 +217,175 @@ function parseJsonOutput(stdout: string): unknown {
 	}
 }
 
+type CandidateScriptRunner = (name: string, arguments_: string[], timeoutMs: number) => Promise<CandidateScriptRun>;
+
+type RemediationAttempt =
+	| { status: "stopped" }
+	/** 列车已公布失败，归因尚未结束。 */
+	| { status: "triage_pending" }
+	/** 列车跑红但没有归因（`--no-triage` 或归因被终止），须重跑列车补上。 */
+	| { status: "awaits_first_triage" }
+	/** 触发器的最新记录不是这趟失败：可能尚未公布，也可能已被别的运行取代。 */
+	| { status: "no_recorded_failure"; reason: string }
+	| { status: "settled"; remediation: MainlineTrainRemediation };
+
+/**
+ * 为指定的一趟列车失败派修。只认候选提交与该趟运行：main 已前进，或最新记录是同一提交的另一趟时都不采用，
+ * 避免把别的失败的处理方说成本次失败的处理方。已派出过的会原样返回，可重复调用。
+ */
 async function dispatchRemediation(
-	run: (name: string, arguments_: string[], timeoutMs: number) => Promise<CandidateScriptRun>,
+	run: CandidateScriptRunner,
 	frozen: FrozenLocalRedeploymentRequest,
-	trainRunId: string,
-): Promise<MainlineTrainRemediation> {
+	failedTrainRunId: string,
+): Promise<RemediationAttempt> {
+	const notDispatched = (reason: string) =>
+		({ status: "settled", remediation: { status: "not_dispatched", reason } }) as const;
 	const result = await run(
 		"remediation",
 		[
 			triggerScriptRelativePath,
 			"--dispatch-recorded-failure-only",
+			expectedBaseCommitFlag,
+			frozen.request.candidateSourceCommit,
 			"--reason",
 			`local-redeployment-${frozen.request.executionId}`,
 		],
 		REMEDIATION_DISPATCH_TIMEOUT_MS,
-	);
-	if (result.kind !== "exited") return { status: "not_dispatched", reason: `派修未完成：${result.kind}` };
+	).catch((error: unknown) => String(error));
+	if (typeof result === "string") return notDispatched(result);
+	if (result.kind === "stopped") return { status: "stopped" };
+	if (result.kind === "timed_out") return notDispatched("派修命令超时");
 	const parsed = z
 		.object({
 			outcome: z.string(),
 			observedBaseSha: z.string().nullish(),
 			lastRunId: z.string().nullish(),
 			remediationDispatch: remediationSchema.nullish(),
+			mainlineHealth: z
+				.object({
+					latestFailureFact: z.object({ kind: z.string() }),
+					recoveryEligibility: z.object({ reason: z.string() }),
+				})
+				.nullish(),
 		})
 		.safeParse(parseJsonOutput(result.stdout));
-	if (!parsed.success)
-		return { status: "not_dispatched", reason: `派修命令未返回可读结果，原件 ${result.outputDirectory}` };
-	if (parsed.data.remediationDispatch && parsed.data.lastRunId === trainRunId) return parsed.data.remediationDispatch;
-	return {
-		status: "not_dispatched",
-		reason:
-			parsed.data.observedBaseSha !== frozen.request.candidateSourceCommit
-				? "main 已前进到其他提交，由后续列车接手"
-				: `告警调度未派出本趟失败：${parsed.data.outcome}`,
-	};
+	if (!parsed.success) return notDispatched(`派修命令未返回可读结果，原件 ${result.outputDirectory}`);
+	const { outcome, observedBaseSha, lastRunId, remediationDispatch, mainlineHealth } = parsed.data;
+	if (observedBaseSha !== frozen.request.candidateSourceCommit)
+		return notDispatched("main 已前进到其他提交，列车不再为本候选派修");
+	if (lastRunId && lastRunId !== failedTrainRunId)
+		return { status: "no_recorded_failure", reason: `同一提交的最新列车记录是另一趟 ${lastRunId}` };
+	if (lastRunId && remediationDispatch) return { status: "settled", remediation: remediationDispatch };
+	if (mainlineHealth?.latestFailureFact.kind === "failed_triage_pending") return { status: "triage_pending" };
+	if (mainlineHealth?.recoveryEligibility.reason === "awaits_first_triage") return { status: "awaits_first_triage" };
+	const reason = `告警调度未派出本提交的失败：${outcome}`;
+	return lastRunId ? notDispatched(reason) : { status: "no_recorded_failure", reason };
+}
+
+function createTrainValidationContext(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	shouldStop: () => Promise<boolean>,
+) {
+	const candidate = join(directory, "candidate-source-checkout");
+	const record = async (
+		fields: Partial<MainlineTrainValidationRecord> & Pick<MainlineTrainValidationRecord, "status">,
+	) =>
+		await writeLocalRedeploymentJson(join(directory, MAINLINE_TRAIN_VALIDATION_RECORD_FILENAME), {
+			schemaVersion: 1,
+			requestSha256: frozen.requestSha256,
+			candidateSourceCommit: frozen.request.candidateSourceCommit,
+			reason: null,
+			trainRunId: null,
+			trainOutcome: null,
+			remediation: null,
+			...fields,
+			updatedAtEpochMs: Date.now(),
+		} satisfies MainlineTrainValidationRecord);
+	const run: CandidateScriptRunner = (name, arguments_, timeoutMs) =>
+		runCandidateScript({
+			directory,
+			candidate,
+			deploymentNodeBinaryPath: frozen.request.deploymentNodeBinaryPath,
+			name,
+			arguments_,
+			timeoutMs,
+			shouldStop,
+		});
+	return { candidate, record, run };
+}
+
+/** 失败收据由列车签发时返回其运行 ID；前序部署或手动检查得出的失败返回 null。 */
+async function readTrainRunIdFromReceipt(evidencePath: string | undefined): Promise<string | null> {
+	if (!evidencePath) return null;
+	const receipt = z
+		.object({ producerKind: z.literal("mainline-test-train"), producerRunId: z.string().min(1) })
+		.safeParse(await readLocalRedeploymentJson(evidencePath).catch(() => null));
+	return receipt.success ? receipt.data.producerRunId : null;
+}
+
+/**
+ * 上线后的结论不是由本次调用的列车当场给出时（恢复执行，或采用了别的列车的收据），
+ * 查明失败由哪趟列车得出、交给谁修，尚未派修则补派；别的列车仍在归因时等它结束，避免两边同时修。
+ * 返回 null 表示失败与列车无关，由部署会话自行处理；`awaits_first_triage` 表示须重跑列车补归因。
+ */
+export async function resolveRecordedMainlineTrainFailure(options: {
+	directory: string;
+	frozen: FrozenLocalRedeploymentRequest;
+	shouldStop: () => Promise<boolean>;
+	/** 根测试收据已通过时，只关心本次部署自己的列车是否在其他阶段失败。 */
+	conclusion: { status: "verified" } | { status: "quality_validation_failed"; evidencePath?: string };
+	triageWaitMs?: number;
+	runRecordPublicationWaitMs?: number;
+	retryIntervalMs?: number;
+}): Promise<ConcludedMainlineTrainValidation | { status: "awaits_first_triage" } | { status: "stopped" } | null> {
+	const { directory, frozen, shouldStop, conclusion } = options;
+	const { candidate, record, run } = createTrainValidationContext(directory, frozen, shouldStop);
+	const previous = await readMainlineTrainValidationRecord(directory, frozen);
+	const ownFailure = previous?.status === "concluded" && previous.trainOutcome === "failed" ? previous : null;
+	const failedRunId =
+		ownFailure?.trainRunId ??
+		(conclusion.status === "verified" ? null : await readTrainRunIdFromReceipt(conclusion.evidencePath));
+	if (!failedRunId) return null;
+	const conclude = (remediation: MainlineTrainRemediation) =>
+		({ status: "concluded", trainRunId: failedRunId, trainOutcome: "failed", remediation }) as const;
+	if (ownFailure?.remediation) return conclude(ownFailure.remediation);
+	if (await findReasonCandidateCannotUseTrain(candidate)) return null;
+
+	const startedAt = Date.now();
+	for (;;) {
+		const attempt = await dispatchRemediation(run, frozen, failedRunId);
+		if (attempt.status === "stopped" || attempt.status === "awaits_first_triage") return attempt;
+		const waitMs =
+			attempt.status === "triage_pending"
+				? (options.triageWaitMs ?? TRIAGE_WAIT_MS)
+				: attempt.status === "no_recorded_failure" && !ownFailure
+					? (options.runRecordPublicationWaitMs ?? RUN_RECORD_PUBLICATION_WAIT_MS)
+					: 0;
+		if (Date.now() - startedAt >= waitMs) {
+			const settled =
+				attempt.status === "settled"
+					? conclude(attempt.remediation)
+					: conclude({
+							status: "not_dispatched",
+							reason: attempt.status === "triage_pending" ? "列车归因仍未结束" : attempt.reason,
+						});
+			await record(settled);
+			return settled;
+		}
+		if (await waitUnlessStopped(options.retryIntervalMs ?? TRAIN_BUSY_RETRY_INTERVAL_MS, shouldStop))
+			return { status: "stopped" };
+	}
+}
+
+/** 等待期间需要停止时提前返回 true。 */
+async function waitUnlessStopped(durationMs: number, shouldStop: () => Promise<boolean>): Promise<boolean> {
+	const until = Date.now() + durationMs;
+	for (;;) {
+		if (await shouldStop()) return true;
+		if (Date.now() >= until) return false;
+		await delay(Math.max(1, Math.min(STOP_POLL_INTERVAL_MS, until - Date.now())));
+	}
 }
 
 /**
@@ -240,35 +404,11 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 	busyRetryIntervalMs?: number;
 }): Promise<MainlineTrainValidationResult> {
 	const { directory, frozen, phase, shouldStop } = options;
-	const candidate = join(directory, "candidate-source-checkout");
-	const record = async (
-		fields: Partial<MainlineTrainValidationRecord> & Pick<MainlineTrainValidationRecord, "status">,
-	) =>
-		await writeLocalRedeploymentJson(join(directory, MAINLINE_TRAIN_VALIDATION_RECORD_FILENAME), {
-			schemaVersion: 1,
-			requestSha256: frozen.requestSha256,
-			candidateSourceCommit: frozen.request.candidateSourceCommit,
-			reason: null,
-			trainRunId: null,
-			trainOutcome: null,
-			remediation: null,
-			...fields,
-			updatedAtEpochMs: Date.now(),
-		} satisfies MainlineTrainValidationRecord);
+	const { candidate, record, run } = createTrainValidationContext(directory, frozen, shouldStop);
 	const usePrivateValidation = async (reason: string): Promise<MainlineTrainValidationResult> => {
 		await record({ status: "private_validation", reason });
 		return { status: "private_validation", reason };
 	};
-	const run = (name: string, arguments_: string[], timeoutMs: number) =>
-		runCandidateScript({
-			directory,
-			candidate,
-			deploymentNodeBinaryPath: frozen.request.deploymentNodeBinaryPath,
-			name,
-			arguments_,
-			timeoutMs,
-			shouldStop,
-		});
 	const conclude = async (
 		trainRunId: string,
 		trainOutcome: "passed" | "failed",
@@ -277,9 +417,16 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 		await record({ status: "concluded", trainRunId, trainOutcome });
 		if (trainOutcome === "passed" || phase === "before_publication")
 			return { status: "concluded", trainRunId, trainOutcome, remediation: null };
-		const remediation = await dispatchRemediation(run, frozen, trainRunId).catch(
-			(error: unknown): MainlineTrainRemediation => ({ status: "not_dispatched", reason: String(error) }),
-		);
+		const attempt = await dispatchRemediation(run, frozen, trainRunId);
+		// 停止时保留“尚未派修”的记录，恢复后再补派
+		if (attempt.status === "stopped") return { status: "stopped" };
+		const remediation: MainlineTrainRemediation =
+			attempt.status === "settled"
+				? attempt.remediation
+				: {
+						status: "not_dispatched",
+						reason: attempt.status === "no_recorded_failure" ? attempt.reason : "列车没有完成归因",
+					};
 		await record({ status: "concluded", trainRunId, trainOutcome, remediation });
 		return { status: "concluded", trainRunId, trainOutcome, remediation };
 	};
@@ -319,13 +466,13 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 				candidate,
 				...(phase === "before_publication" ? ["--no-triage"] : []),
 			],
-			TRAIN_RUN_TIMEOUT_MS,
+			TRAIN_RUN_TIMEOUT_MS[phase],
 		);
 		if (attempt.kind === "stopped") {
 			await record({ status: "stopped" });
 			return { status: "stopped" };
 		}
-		if (attempt.kind === "timed_out") return await usePrivateValidation("列车超过 1 小时未结束，已终止");
+		if (attempt.kind === "timed_out") return await usePrivateValidation("列车超时未结束，已终止");
 		const parsed = trainOutputSchema.safeParse(parseJsonOutput(attempt.stdout));
 		if (!parsed.success)
 			return await usePrivateValidation(
@@ -334,7 +481,12 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 		const output = parsed.data;
 		if (output.outcome === "not_eligible") return await usePrivateValidation(output.reason);
 		if (output.outcome === "environment_blocked") {
-			const reason = output.missingHostTools.map((tool) => tool.reason).join("；");
+			// 只缺 Chromium 时仅影响列车的浏览器验收；部署自己的全量不依赖它，浏览器门禁另有既有策略。
+			const blocking = output.missingHostTools.filter(({ tool }) => tool !== "chromium");
+			const reason = (blocking.length > 0 ? blocking : output.missingHostTools)
+				.map((tool) => tool.reason)
+				.join("；");
+			if (blocking.length === 0) return await usePrivateValidation(reason);
 			await record({ status: "environment_blocked", reason });
 			return { status: "environment_blocked", reason };
 		}
@@ -344,18 +496,16 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 			return await conclude(output.runId, output.outcome === "failed" ? "failed" : "passed");
 		}
 		if (Date.now() >= busyDeadline) return await usePrivateValidation("列车正被其他运行占用");
-		const retryAt = Date.now() + (options.busyRetryIntervalMs ?? TRAIN_BUSY_RETRY_INTERVAL_MS);
-		while (Date.now() < retryAt && !(await shouldStop()))
-			await delay(Math.max(1, Math.min(STOP_POLL_INTERVAL_MS, retryAt - Date.now())));
-		if (!(await shouldStop()) && (await options.hasExistingConclusion?.()))
-			return await usePrivateValidation("等待期间，其他列车已给出同一提交的结论");
+		const stopped = await waitUnlessStopped(options.busyRetryIntervalMs ?? TRAIN_BUSY_RETRY_INTERVAL_MS, shouldStop);
+		if (!stopped && (await options.hasExistingConclusion?.())) {
+			await record({ status: "existing_conclusion", reason: "等待期间已有同一提交的结论" });
+			return { status: "existing_conclusion" };
+		}
 	}
 }
 
 /** 供部署会话的通知正文使用：说明谁在处理失败，避免两个 Agent 同时修。 */
-export function describeMainlineTrainFailureForNotice(
-	result: Extract<MainlineTrainValidationResult, { status: "concluded" }>,
-): string {
+export function describeMainlineTrainFailureForNotice(result: ConcludedMainlineTrainValidation): string {
 	const { remediation } = result;
 	const handled =
 		remediation !== null && (remediation.status === "dispatched" || remediation.status === "reused_existing");
@@ -363,5 +513,5 @@ export function describeMainlineTrainFailureForNotice(
 		? `本次由主线列车 ${result.trainRunId} 执行，失败已归因并交给任务 ${remediation.targetTaskId ?? "（编号见告警记录）"} 修复；本会话只需知悉，不要重复修复。`
 		: `本次由主线列车 ${result.trainRunId} 执行，尚未派出修复任务（${
 				remediation?.reason ?? remediation?.errorSummary ?? remediation?.status ?? "未知原因"
-			}）。`;
+			}）。请先确认 main 最新提交是否仍然失败、是否已有任务在修，再决定由本会话修复。`;
 }

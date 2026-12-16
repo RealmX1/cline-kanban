@@ -27,6 +27,120 @@ const REPORT_FILENAME = "source-validation-evidence-reuse-report.json";
 const MAXIMUM_METADATA_BYTES = 4 * 1024 * 1024;
 const MAXIMUM_EVIDENCE_BYTES = 256 * 1024 * 1024;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const GIT_OBJECT_ID_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const isNonEmptyText = (value) => typeof value === "string" && value.length > 0;
+const isSha256Text = (value) => typeof value === "string" && SHA256_PATTERN.test(value);
+const isGitObjectId = (value) => typeof value === "string" && GIT_OBJECT_ID_PATTERN.test(value);
+const isTimestampText = (value) => isNonEmptyText(value) && Number.isFinite(Date.parse(value));
+const isOneOf =
+	(...allowed) =>
+	(value) =>
+		allowed.includes(value);
+const isNullOr = (accepts) => (value) => value === null || accepts(value);
+const isSubtreeScope = isOneOf("full-tree", "web-ui-subtree", "packages-desktop-subtree");
+
+/**
+ * 共享收据契约：逐字段对应 src/validation-cache/shared-validation-receipt-store.ts 的 sharedValidationReceiptSchema。
+ * 本脚本须单文件运行，不能导入该 schema；两者是否一致由 shared-validation-receipt-store.test.ts 逐字段对照。
+ */
+const SHARED_VALIDATION_RECEIPT_CONTRACT = {
+	kind: isOneOf("cline-kanban-shared-validation-receipt"),
+	schemaVersion: isOneOf(1),
+	receiptId: isNonEmptyText,
+	gitCommonDirectory: isNonEmptyText,
+	commitSha: isGitObjectId,
+	treeOid: isGitObjectId,
+	contentManifestSha256: isSha256Text,
+	subtreeScope: isSubtreeScope,
+	subtreeFingerprint: {
+		subtreeScope: isSubtreeScope,
+		treeOid: isGitObjectId,
+		contentManifestSha256: isSha256Text,
+		subtreeTreeOid: isNullOr(isGitObjectId),
+		sharedDependencyFilesCount: (value) => Number.isSafeInteger(value) && value >= 0,
+		sharedDependencyFilesDigestSha256: isSha256Text,
+		targetFingerprintSha256: isSha256Text,
+	},
+	suiteScope: isOneOf(
+		"typecheck",
+		"web:typecheck",
+		"lint",
+		"precommit-safe",
+		"runtime-integration-parallel",
+		"runtime-integration-serial",
+		"runtime-integration",
+		"root-tests",
+		"web:test",
+		"desktop:typecheck",
+		"desktop:test",
+		"check:full",
+	),
+	argv: (value) => Array.isArray(value) && value.length > 0 && value.every(isNonEmptyText),
+	commandIdentityKey: isNonEmptyText,
+	environment: {
+		osPlatform: isNonEmptyText,
+		cpuArch: isNonEmptyText,
+		nodeVersion: isNonEmptyText,
+		nodeModulesAbi: isNonEmptyText,
+		platformKey: isNonEmptyText,
+		dependencyScope: isOneOf("root", "web", "desktop"),
+		rootLockfileSha256: isNullOr(isSha256Text),
+		webLockfileSha256: isNullOr(isSha256Text),
+		desktopLockfileSha256: isNullOr(isSha256Text),
+		installedRootDependencyMetadataSha256: isNullOr(isSha256Text),
+		installedWebDependencyMetadataSha256: isNullOr(isSha256Text),
+		installedDesktopDependencyMetadataSha256: isNullOr(isSha256Text),
+		environmentKeySha256: isSha256Text,
+	},
+	status: isOneOf("passed", "failed"),
+	exitCode: (value) => Number.isSafeInteger(value),
+	stdoutPath: isNonEmptyText,
+	stdoutSha256: isSha256Text,
+	stderrPath: isNonEmptyText,
+	stderrSha256: isSha256Text,
+	startedAtIso: isTimestampText,
+	concludedAtIso: isTimestampText,
+	producerKind: isOneOf("mainline-test-train", "incremental-ledger", "manual-check"),
+	producerRunId: isNullOr(isNonEmptyText),
+};
+
+/** 返回第一处不符合契约的字段路径；完全符合（含没有多余字段）时返回 null。 */
+function findSharedReceiptContractViolation(value, contract = SHARED_VALIDATION_RECEIPT_CONTRACT, path = "") {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return path || "（顶层）";
+	const unexpectedField = Object.keys(value).find((field) => !Object.hasOwn(contract, field));
+	if (unexpectedField) return `${path}${unexpectedField}`;
+	for (const [field, accepts] of Object.entries(contract)) {
+		if (typeof accepts === "function") {
+			if (!accepts(value[field])) return `${path}${field}`;
+			continue;
+		}
+		const nestedViolation = findSharedReceiptContractViolation(value[field], accepts, `${path}${field}.`);
+		if (nestedViolation) return nestedViolation;
+	}
+	return null;
+}
+
+/**
+ * 存储层判为损坏的收据，不能因本脚本校验较松而当作绿灯采用，也不能让它掩护同桶里更早的绿灯。
+ * 除字段契约外，还核对收据内部彼此印证的字段。
+ */
+function describeSharedReceiptContractViolation(receipt) {
+	const field = findSharedReceiptContractViolation(receipt);
+	if (field) return `字段 ${field} 缺失、多余或不合法`;
+	if (
+		receipt.commandIdentityKey !==
+		serializeCanonicalSharedReceiptJson(receipt.argv.map((item) => item.trim()).filter(Boolean))
+	)
+		return "命令身份与 argv 不一致";
+	if (
+		receipt.subtreeScope === "full-tree" &&
+		(receipt.treeOid !== receipt.subtreeFingerprint.treeOid ||
+			receipt.contentManifestSha256 !== receipt.subtreeFingerprint.contentManifestSha256)
+	)
+		return "源码身份与指纹记录不一致";
+	return null;
+}
+
 const OBJECT_ID_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const sourceValidationPreparerContents = await readFile(new URL(import.meta.url));
 const evidenceVerificationStatistics = {
@@ -1427,6 +1541,8 @@ async function readReferencedSourceValidationChecks(
 				Number.isFinite(Date.parse(receipt.concludedAtIso)),
 			"共享验证收据版本、类型或时间戳不合法",
 		);
+		const contractViolation = describeSharedReceiptContractViolation(receipt);
+		assert(!contractViolation, `共享验证收据不符合契约：${contractViolation}`);
 		assert(
 			doesSharedReceiptArgvMatchSuiteScope(receipt.argv, receipt.suiteScope) &&
 				receipt.commandIdentityKey ===
@@ -1590,6 +1706,7 @@ async function readReferencedSourceValidationChecks(
 						(Number.isInteger(siblingReceipt.exitCode) && siblingReceipt.exitCode !== 0));
 				const siblingValid =
 					isObj &&
+					!describeSharedReceiptContractViolation(siblingReceipt) &&
 					siblingReceipt.kind === "cline-kanban-shared-validation-receipt" &&
 					siblingReceipt.schemaVersion === 1 &&
 					siblingGitDir === currentGitCommonDir &&
@@ -2635,7 +2752,13 @@ async function main() {
 	}
 }
 
-if (process.argv[2] === "--supervise-source-validation-check") {
+if (process.argv[2] === "--find-shared-receipt-contract-violations") {
+	// 从标准输入读取收据数组，逐个给出首个违约字段；供契约对照测试使用，不读写任何证据
+	const chunks = [];
+	for await (const chunk of process.stdin) chunks.push(chunk);
+	const receipts = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+	process.stdout.write(JSON.stringify(receipts.map((receipt) => findSharedReceiptContractViolation(receipt))));
+} else if (process.argv[2] === "--supervise-source-validation-check") {
 	superviseSourceValidationCheck().catch(() => {
 		process.exitCode = 2;
 	});

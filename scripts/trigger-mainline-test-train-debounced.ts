@@ -32,12 +32,13 @@ interface TriggerCliArgs {
 	detached: boolean;
 	dryRun: boolean;
 	dispatchRecordedFailureOnly: boolean;
+	expectedBaseSha?: string;
 	forceRerunFailed: boolean;
 	ignoreIdleGate: boolean;
 }
 
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--dispatch-recorded-failure-only] [--force-rerun-failed] [--ignore-idle-gate]\n";
+	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--dispatch-recorded-failure-only [--expected-base-commit <SHA>]] [--force-rerun-failed] [--ignore-idle-gate]\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const rawNext = argv[index + 1];
@@ -46,6 +47,11 @@ function requireNextValue(argv: readonly string[], index: number, flagName: stri
 		throw new Error(`参数 ${flagName} 缺少必填值`);
 	}
 	return next;
+}
+
+function requireFullCommitSha(value: string): string {
+	if (!/^[a-f0-9]{40}$/u.test(value)) throw new Error("--expected-base-commit 必须是 40 位小写提交 SHA");
+	return value;
 }
 
 function parseNonNegativeNumberFlag(raw: string, flagName: string): number {
@@ -137,6 +143,11 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 			parsed.dryRun = true;
 		} else if (token === "--dispatch-recorded-failure-only") {
 			parsed.dispatchRecordedFailureOnly = true;
+		} else if (token === "--expected-base-commit") {
+			parsed.expectedBaseSha = requireFullCommitSha(requireNextValue(argv, index, "--expected-base-commit"));
+			index += 1;
+		} else if (token.startsWith("--expected-base-commit=")) {
+			parsed.expectedBaseSha = requireFullCommitSha(token.slice("--expected-base-commit=".length).trim());
 		} else if (token === "--force-rerun-failed") {
 			parsed.forceRerunFailed = true;
 		} else if (token === "--ignore-idle-gate") {
@@ -293,6 +304,7 @@ async function main(): Promise<void> {
 		reason: args.reason,
 		dryRun: args.dryRun,
 		dispatchRecordedFailureOnly: args.dispatchRecordedFailureOnly,
+		expectedBaseSha: args.expectedBaseSha,
 		forceRerunFailed: args.forceRerunFailed,
 		ignoreIdleGate: args.ignoreIdleGate,
 		idleDispatchPolicy: policyDefaults.idleDispatchPolicy,

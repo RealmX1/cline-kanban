@@ -5,17 +5,26 @@ import {
 	createMainlineTrainEnvironment,
 	describeMainlineTrainFailureForNotice,
 	MAINLINE_TRAIN_VALIDATION_RECORD_FILENAME,
+	resolveRecordedMainlineTrainFailure,
 	runMainlineTrainForDeploymentCandidate,
 } from "../../../src/deployment/local-redeployment-mainline-train-validation";
 import type { FrozenLocalRedeploymentRequest } from "../../../src/deployment/local-redeployment-preparation";
+import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
+	const actual = await importOriginal<typeof LockedFileSystemModule>();
+	const guardedTestDirectory = process.env.TMPDIR;
+	if (!guardedTestDirectory) throw new Error("必须经守卫测试提供临时目录");
+	return { ...actual, lockedFileSystem: await actual.LockedFileSystem.forIsolatedTestDirectory(guardedTestDirectory) };
+});
 
 const CANDIDATE_COMMIT = "a".repeat(40);
 
 // 假脚本按 responses 逐次应答并记录收到的参数与环境；`hang` 用于验证停止时会终止子进程。
 const FAKE_SCRIPT = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-// 支持 --deployment-candidate-checkout
+// 支持 --deployment-candidate-checkout 与 --expected-base-commit
 const name = process.argv[1].includes("trigger") ? "trigger" : "train";
 const root = process.env.HOME + "/";
 appendFileSync(root + name + "-calls.jsonl", JSON.stringify({ argv: process.argv.slice(2), env: Object.keys(process.env) }) + "\\n");
@@ -32,7 +41,9 @@ if (response === "hang") {
 }
 `;
 
-function createCandidate(options: { policyEnabled?: boolean; trainScript?: string | null } = {}) {
+function createCandidate(
+	options: { policyEnabled?: boolean; trainScript?: string | null; triggerScript?: string } = {},
+) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	onTestFinished(fixture.cleanup);
 	const directory = fixture.fixtureRootDirectoryPath;
@@ -43,7 +54,10 @@ function createCandidate(options: { policyEnabled?: boolean; trainScript?: strin
 	symlinkSync(resolve(process.cwd(), "node_modules", "tsx"), join(candidate, "node_modules", "tsx"), "dir");
 	if (options.trainScript !== null)
 		writeFileSync(join(candidate, "scripts", "run-mainline-test-train.ts"), options.trainScript ?? FAKE_SCRIPT);
-	writeFileSync(join(candidate, "scripts", "trigger-mainline-test-train-debounced.ts"), FAKE_SCRIPT);
+	writeFileSync(
+		join(candidate, "scripts", "trigger-mainline-test-train-debounced.ts"),
+		options.triggerScript ?? FAKE_SCRIPT,
+	);
 	writeFileSync(join(candidate, "package.json"), JSON.stringify({ type: "module" }));
 	writeFileSync(
 		join(candidate, "test", "mainline-test-train-policy.json"),
@@ -81,7 +95,22 @@ function createCandidate(options: { policyEnabled?: boolean; trainScript?: strin
 			busyRetryIntervalMs: 10,
 			...overrides,
 		});
-	return { candidate, home, respond, calls, readRecord, run };
+	const failedReceiptPath = join(directory, "failed-receipt.json");
+	const writeFailedReceipt = (producerKind: string) =>
+		writeFileSync(failedReceiptPath, JSON.stringify({ producerKind, producerRunId: "train-other" }));
+	const resolveRecorded = (
+		status: "verified" | "quality_validation_failed",
+		overrides: Partial<Parameters<typeof resolveRecordedMainlineTrainFailure>[0]> = {},
+	) =>
+		resolveRecordedMainlineTrainFailure({
+			directory,
+			frozen,
+			shouldStop: async () => false,
+			conclusion: status === "verified" ? { status } : { status, evidencePath: failedReceiptPath },
+			retryIntervalMs: 10,
+			...overrides,
+		});
+	return { candidate, home, respond, calls, readRecord, run, resolveRecorded, writeFailedReceipt };
 }
 
 const concluded = (outcome: "passed" | "already_green" | "failed") => ({
@@ -143,7 +172,11 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 			trainOutcome: "failed",
 			remediation: { status: "dispatched", targetTaskId: "fix01" },
 		});
-		expect(after.calls("trigger")[0]?.argv).toContain("--dispatch-recorded-failure-only");
+		expect(after.calls("trigger")[0]?.argv.slice(0, 3)).toEqual([
+			"--dispatch-recorded-failure-only",
+			"--expected-base-commit",
+			CANDIDATE_COMMIT,
+		]);
 		if (result.status !== "concluded") throw new Error("unexpected");
 		expect(describeMainlineTrainFailureForNotice(result)).toMatch(/train-1.*fix01.*不要重复修复/u);
 		await after.run("after_publication");
@@ -175,6 +208,89 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 		expect(describeMainlineTrainFailureForNotice(resumed)).not.toContain("不要重复修复");
 	});
 
+	const dispatchedByOtherTrain = {
+		outcome: "already_failed_recorded",
+		observedBaseSha: CANDIDATE_COMMIT,
+		lastRunId: "train-other",
+		remediationDispatch: { status: "dispatched", targetTaskId: "fix01" },
+	};
+	const withoutDispatch = (kind: string, reason: string, lastRunId: string | null = null) => ({
+		outcome: lastRunId ? "already_failed_recorded" : "no_dispatchable_failure",
+		observedBaseSha: CANDIDATE_COMMIT,
+		lastRunId,
+		mainlineHealth: { latestFailureFact: { kind }, recoveryEligibility: { reason } },
+	});
+
+	it("失败收据由别的列车签发时，等它归因结束再确认处理方，且只派修一次", async () => {
+		const context = createCandidate();
+		context.writeFailedReceipt("mainline-test-train");
+		// 收据先落盘、运行记录尚未公布 → 归因中 → 已派修
+		context.respond("trigger", [
+			{ outcome: "no_dispatchable_failure", observedBaseSha: CANDIDATE_COMMIT, lastRunId: null },
+			// 同一提交更早一趟的修复任务不是这次失败的处理方
+			{ ...dispatchedByOtherTrain, lastRunId: "train-old", remediationDispatch: { status: "dispatched" } },
+			withoutDispatch("failed_triage_pending", "red_snapshot_awaiting_fix", "train-other"),
+			dispatchedByOtherTrain,
+		]);
+		expect(await context.resolveRecorded("verified")).toBeNull();
+		expect(context.calls("trigger")).toHaveLength(0);
+		const expected = { trainRunId: "train-other", trainOutcome: "failed", remediation: { targetTaskId: "fix01" } };
+		expect(await context.resolveRecorded("quality_validation_failed")).toMatchObject(expected);
+		expect(context.calls("trigger")).toHaveLength(4);
+		// 已落盘后再次恢复：直接沿用
+		expect(await context.resolveRecorded("quality_validation_failed")).toMatchObject(expected);
+		expect(await context.resolveRecorded("verified")).toMatchObject(expected);
+		expect(context.calls("trigger")).toHaveLength(4);
+	});
+
+	it("失败不是列车得出时交回部署会话；列车从未归因时要求重跑；等待中被停止则不留派修结论", async () => {
+		const privateFailure = createCandidate();
+		privateFailure.writeFailedReceipt("manual-check");
+		expect(await privateFailure.resolveRecorded("quality_validation_failed")).toBeNull();
+		expect(privateFailure.calls("trigger")).toHaveLength(0);
+
+		const untriaged = createCandidate();
+		untriaged.writeFailedReceipt("mainline-test-train");
+		untriaged.respond("trigger", [withoutDispatch("failed_triage_incomplete", "awaits_first_triage")]);
+		expect(await untriaged.resolveRecorded("quality_validation_failed")).toEqual({ status: "awaits_first_triage" });
+
+		const alreadyStopped = createCandidate();
+		alreadyStopped.writeFailedReceipt("mainline-test-train");
+		alreadyStopped.respond("trigger", [dispatchedByOtherTrain]);
+		expect(
+			await alreadyStopped.resolveRecorded("quality_validation_failed", { shouldStop: async () => true }),
+		).toEqual({ status: "stopped" });
+		expect(alreadyStopped.calls("trigger")).toHaveLength(0);
+
+		const stopped = createCandidate();
+		stopped.writeFailedReceipt("mainline-test-train");
+		stopped.respond("trigger", [
+			withoutDispatch("failed_triage_pending", "red_snapshot_awaiting_fix", "train-other"),
+		]);
+		expect(
+			await stopped.resolveRecorded("quality_validation_failed", {
+				shouldStop: async () => stopped.calls("trigger").length > 0,
+			}),
+		).toEqual({ status: "stopped" });
+		expect(existsSync(join(dirname(stopped.candidate), MAINLINE_TRAIN_VALIDATION_RECORD_FILENAME))).toBe(false);
+	});
+
+	it("派修途中被停止时按停止收尾，恢复后补派", async () => {
+		const context = createCandidate();
+		context.respond("train", [concluded("failed")]);
+		context.respond("trigger", ["hang", { ...dispatchedByOtherTrain, lastRunId: "train-1" }]);
+		expect(
+			await context.run("after_publication", {
+				shouldStop: async () => existsSync(join(context.home, "hanging")),
+			}),
+		).toEqual({ status: "stopped" });
+		expect(context.readRecord()).toMatchObject({ trainOutcome: "failed", remediation: null });
+		expect(await context.resolveRecorded("quality_validation_failed")).toMatchObject({
+			trainRunId: "train-1",
+			remediation: { targetTaskId: "fix01" },
+		});
+	});
+
 	it("列车被占用：上线前立即自行验证，上线后等待，等到同提交结论时不再重跑", async () => {
 		const busy = { outcome: "already_running", holder: null };
 		const before = createCandidate();
@@ -190,9 +306,9 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 		const shared = createCandidate();
 		shared.respond("train", [busy]);
 		expect(await shared.run("after_publication", { hasExistingConclusion: async () => true })).toMatchObject({
-			status: "private_validation",
-			reason: expect.stringContaining("同一提交的结论"),
+			status: "existing_conclusion",
 		});
+		expect(shared.readRecord().status).toBe("existing_conclusion");
 		expect(shared.calls("train")).toHaveLength(1);
 
 		const exhausted = createCandidate();
@@ -210,6 +326,12 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 			{ outcome: "environment_blocked", missingHostTools: [{ tool: "python3", reason: "当前为 3.9.6" }] },
 			"environment_blocked",
 			"3.9.6",
+		],
+		[
+			"只缺 Chromium（部署自己的全量不依赖它）",
+			{ outcome: "environment_blocked", missingHostTools: [{ tool: "chromium", reason: "缺少 Chromium" }] },
+			"private_validation",
+			"Chromium",
 		],
 		["崩溃无结果", "", "private_validation", "未返回可读结果"],
 		[
@@ -240,6 +362,7 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 	it.each([
 		["候选没有列车入口", { trainScript: null }, "不含主线列车入口"],
 		["候选自带旧版列车", { trainScript: "console.log('old');" }, "不支持验证指定部署候选"],
+		["候选自带旧版触发器", { triggerScript: "console.log('old');" }, "不支持验证指定部署候选"],
 		["策略关闭", { policyEnabled: false }, "未启用"],
 	])("%s时不启动列车", async (_name, options, reason) => {
 		const context = createCandidate(options);

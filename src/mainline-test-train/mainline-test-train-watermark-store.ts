@@ -430,6 +430,17 @@ function isProcessGroupAlive(pgid: number): boolean {
 	}
 }
 
+/** 只剩僵尸进程的组视为已结束：同步终止期间事件循环被阻塞，已退出的子进程要等本进程退出才会被回收。 */
+function hasRunningProcessInGroup(pgid: number): boolean {
+	if (!isProcessGroupAlive(pgid)) return false;
+	const listed = spawnSync("ps", ["-axo", "pgid=,stat="], { encoding: "utf8", timeout: 5_000 });
+	if (listed.status !== 0) return true;
+	return listed.stdout.split("\n").some((line) => {
+		const [group, state] = line.trim().split(/\s+/u);
+		return Number(group) === pgid && !state?.startsWith("Z");
+	});
+}
+
 export function recordActiveTrainStageProcessGroupSync(options: {
 	gitCommonDirectory: string;
 	platformKey: string;
@@ -498,13 +509,13 @@ export function terminateOwnActiveTrainStageProcessGroupSync(options: {
 	const graceDeadline = Date.now() + (options.graceMs ?? 2_000);
 	try {
 		process.kill(-record.pgid, "SIGTERM");
-		while (isProcessGroupAlive(record.pgid) && Date.now() < graceDeadline)
+		while (hasRunningProcessInGroup(record.pgid) && Date.now() < graceDeadline)
 			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-		process.kill(-record.pgid, "SIGKILL");
+		if (hasRunningProcessInGroup(record.pgid)) process.kill(-record.pgid, "SIGKILL");
 	} catch {
 		// 进程组已全部退出
 	}
-	if (!isProcessGroupAlive(record.pgid)) rmSync(filePath, { force: true });
+	if (!hasRunningProcessInGroup(record.pgid)) rmSync(filePath, { force: true });
 }
 
 /**

@@ -77,6 +77,7 @@ import {
 	type MainlineTrainStageName,
 	type MainlineTrainStageOutcome,
 	type MainlineTrainWatermarksFile,
+	readMainlineTrainRunRecord,
 	readMainlineTrainWatermarks,
 	readPlatformMainlineTrainWatermark,
 	reapOrphanTrainStageProcessGroupIfAlive,
@@ -85,6 +86,7 @@ import {
 	writeMainlineTrainRunRecord,
 	writePlatformMainlineTrainWatermark,
 } from "./mainline-test-train-watermark-store";
+import { probeExternalNodeExecutableAbi } from "./native-runtime-abi-guard";
 
 export interface MainlineTrainStageExecutionInput {
 	stage: MainlineTrainStageName;
@@ -160,22 +162,25 @@ export type RunMainlineTestTrainResult =
  * 判断本趟通过后是否可以改写平台水位：水位只能沿 baseRef 前进。
  * - 目标不在 baseRef 链上（repair 分支、已被改写的旧提交）时不写；
  * - 旧水位仍在 baseRef 链上、而目标不是它的后代时不写，防止验证旧提交把水位拉回去；
- * - 旧水位已不在 baseRef 链上（历史被改写）时允许改写，否则水位会永久卡死。
+ * - 更新的提交已有失败记录时不写，防止旧提交的绿灯盖掉仍然有效的红灯；
+ * - 旧水位或失败提交已不在 baseRef 链上（历史被改写）时不再约束，否则水位会永久卡死。
  */
 export function canAdvanceWatermarkToTarget(options: {
 	repositoryPath: string;
 	baseRefCommitSha: string;
 	previousWatermarkSha: string | null;
+	latestFailedCommitSha: string | null;
 	targetCommitSha: string;
 	env?: NodeJS.ProcessEnv;
 }): boolean {
-	const { repositoryPath, baseRefCommitSha, previousWatermarkSha, targetCommitSha, env } = options;
+	const { repositoryPath, baseRefCommitSha, targetCommitSha, env } = options;
 	const isAncestor = (ancestor: string, descendant: string): boolean =>
 		ancestor === descendant ||
 		tryRunGit(repositoryPath, ["merge-base", "--is-ancestor", ancestor, descendant], env) !== null;
 	if (!isAncestor(targetCommitSha, baseRefCommitSha)) return false;
-	if (!previousWatermarkSha || !isAncestor(previousWatermarkSha, baseRefCommitSha)) return true;
-	return isAncestor(previousWatermarkSha, targetCommitSha);
+	return [options.previousWatermarkSha, options.latestFailedCommitSha].every(
+		(recorded) => !recorded || !isAncestor(recorded, baseRefCommitSha) || isAncestor(recorded, targetCommitSha),
+	);
 }
 
 function resolveBatchedCommits(
@@ -945,8 +950,32 @@ export async function runMainlineTestTrain(options: {
 			env,
 		});
 		const existingPlatformWatermark = existingPlatformSlot?.watermark ?? null;
+		const existingLatestRun = existingPlatformSlot?.latestRunId
+			? await readMainlineTrainRunRecord({
+					gitCommonDirectory,
+					runId: existingPlatformSlot.latestRunId,
+					stateRootDirectory: options.stateRootDirectory,
+					env,
+				})
+			: null;
 		const previousWatermarkCommitSha = existingPlatformWatermark?.lastGreenCommitSha ?? null;
 		const batchedCommitShas = resolveBatchedCommits(repositoryPath, previousWatermarkCommitSha, targetCommitSha, env);
+
+		const watermarkCanAdvance = canAdvanceWatermarkToTarget({
+			repositoryPath,
+			baseRefCommitSha,
+			previousWatermarkSha: previousWatermarkCommitSha,
+			latestFailedCommitSha: existingLatestRun?.status === "failed" ? existingLatestRun.targetCommitSha : null,
+			targetCommitSha,
+			env,
+		});
+		if (options.deploymentCandidateCheckoutPath && !watermarkCanAdvance) {
+			return {
+				outcome: "not_eligible",
+				targetCommitSha,
+				reason: `提交不在 ${baseRef} 链上，或早于当前绿灯水位 ${previousWatermarkCommitSha ?? "（无）"}，或更新的提交已有失败记录`,
+			};
+		}
 
 		const orphanReaped = await reapOrphanTrainStageProcessGroupIfAlive({
 			gitCommonDirectory,
@@ -965,28 +994,26 @@ export async function runMainlineTestTrain(options: {
 			env,
 		});
 
-		const watermarkCanAdvance = canAdvanceWatermarkToTarget({
-			repositoryPath,
-			baseRefCommitSha,
-			previousWatermarkSha: previousWatermarkCommitSha,
-			targetCommitSha,
-			env,
-		});
-
 		const computeIsolatedEnv = (dependencyScope: ValidationDependencyScope): ValidationRuntimeEnvironment =>
 			computeValidationRuntimeEnvironment(isolatedWorktreePath, {
 				...options.environmentOverrides,
 				dependencyScope,
 			});
 		if (options.deploymentCandidateCheckoutPath) {
-			const reason = !watermarkCanAdvance
-				? `提交不在 ${baseRef} 链上，或早于当前绿灯水位 ${previousWatermarkCommitSha}`
-				: computeIsolatedEnv("web").environmentKeySha256 !==
-						computeValidationRuntimeEnvironment(options.deploymentCandidateCheckoutPath, {
-							...options.environmentOverrides,
-							dependencyScope: "web",
-						}).environmentKeySha256
-					? "候选独立安装的依赖与主仓已安装依赖不一致，列车收据无法复用"
+			const dependenciesMatch =
+				computeIsolatedEnv("web").environmentKeySha256 ===
+				computeValidationRuntimeEnvironment(options.deploymentCandidateCheckoutPath, {
+					...options.environmentOverrides,
+					dependencyScope: "web",
+				}).environmentKeySha256;
+			// 环境指纹只记录当前进程的 ABI；列车实际使用主仓的原生模块，须用本趟的 Node 实际加载一次。
+			const nativeProbe = existsSync(join(isolatedWorktreePath, "node_modules", "better-sqlite3"))
+				? probeExternalNodeExecutableAbi(process.execPath, isolatedWorktreePath, env)
+				: null;
+			const reason = !dependenciesMatch
+				? "候选独立安装的依赖与主仓已安装依赖不一致，列车收据无法复用"
+				: nativeProbe && !nativeProbe.compatible
+					? `主仓原生依赖无法在部署使用的 Node 中加载：${nativeProbe.failureReason}`
 					: null;
 			if (reason) return { outcome: "not_eligible", targetCommitSha, reason };
 		}

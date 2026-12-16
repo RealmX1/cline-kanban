@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { fingerprintLocalDeploymentDistribution } from "../../../src/deployment/local-deployment-distribution-manifest";
 import type * as LocalDeploymentProcessIdentityModule from "../../../src/deployment/local-deployment-process-identity";
@@ -32,11 +32,13 @@ const doubles = vi.hoisted(() => ({
 	readRecords: vi.fn<() => Promise<unknown[]>>(),
 	runtimeFetch: vi.fn<typeof fetch>(),
 	runTrain: vi.fn<typeof MainlineTrainValidationModule.runMainlineTrainForDeploymentCandidate>(),
+	resolveTrainFailure: vi.fn<typeof MainlineTrainValidationModule.resolveRecordedMainlineTrainFailure>(),
 }));
 
 vi.mock("../../../src/deployment/local-redeployment-mainline-train-validation", async (importOriginal) => ({
 	...(await importOriginal<typeof MainlineTrainValidationModule>()),
 	runMainlineTrainForDeploymentCandidate: doubles.runTrain,
+	resolveRecordedMainlineTrainFailure: doubles.resolveTrainFailure,
 }));
 
 vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
@@ -560,6 +562,100 @@ it("缺宿主工具记为环境失败，不执行私有全量", async () => {
 	expect(executedPreparers).toEqual(["inspect"]);
 });
 
+const failedTrain = {
+	status: "concluded",
+	trainRunId: "train-9",
+	trainOutcome: "failed",
+	remediation: { status: "dispatched", targetTaskId: "fix01" },
+} as const;
+
+/** 候选含命用量分析器、而 PATH 首位是 Python 3.9：部署自行执行全量必然因环境失败。 */
+async function installOutdatedPython(directory: string) {
+	const analyzer = "scripts/agent-command-and-inline-script-usage-analysis";
+	await mkdir(join(directory, "candidate-source-checkout", analyzer), { recursive: true });
+	const binary = join(directory, "old-python-bin");
+	await mkdir(binary);
+	await writeFile(join(binary, "python3"), "#!/bin/sh\necho /usr/bin/python3 3.9.6\nexit 1\n", { mode: 0o755 });
+	vi.stubEnv("PATH", `${binary}${delimiter}${process.env.PATH ?? ""}`);
+}
+
+it("恢复执行时已有失败收据：不重跑列车，补查派修并注明处理方", async () => {
+	const { directory, executedPreparers, readResult } = await backgroundWorkerFixture(["quality_validation_failed"]);
+	doubles.resolveTrainFailure.mockResolvedValueOnce(failedTrain);
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(doubles.runTrain).not.toHaveBeenCalled();
+	expect(doubles.resolveTrainFailure.mock.calls[0]?.[0].conclusion).toEqual({
+		status: "quality_validation_failed",
+		evidencePath: "/receipts/one.json",
+	});
+	expect((await readResult()).agentContinuationNotice.text).toMatch(/train-9.*fix01.*不要重复修复/u);
+	expect(executedPreparers).toEqual(["inspect"]);
+});
+
+it("已有失败但从未归因时重跑列车补归因；重跑通过则以新结论为准", async () => {
+	for (const [secondDecision, trainResult, status] of [
+		["quality_validation_failed", failedTrain, "failed"],
+		["reused_source_evidence", { ...failedTrain, trainOutcome: "passed", remediation: null }, "passed"],
+	] as const) {
+		const { directory, readResult } = await backgroundWorkerFixture(["quality_validation_failed", secondDecision]);
+		doubles.resolveTrainFailure.mockResolvedValueOnce({ status: "awaits_first_triage" });
+		doubles.runTrain.mockClear();
+		doubles.runTrain.mockResolvedValueOnce(trainResult);
+		await runLocalRedeploymentBackgroundValidation(directory);
+		expect(doubles.runTrain).toHaveBeenCalledTimes(1);
+		const result = await readResult();
+		expect(result.status).toBe(status);
+		if (status === "failed") expect(result.agentContinuationNotice.text).toMatch(/fix01.*不要重复修复/u);
+		else expect(result.agentContinuationNotice).toBeUndefined();
+	}
+});
+
+it.each([
+	["等到别的列车给出失败结论", { status: "existing_conclusion" }],
+	["列车留下失败收据后异常退出", { status: "private_validation", reason: "列车未返回可读结果" }],
+] as const)("%s时，查明处理方后再通知，不再启动列车", async (_name, trainResult) => {
+	const { directory, readResult } = await backgroundWorkerFixture(["missing_check", "quality_validation_failed"]);
+	doubles.runTrain.mockClear();
+	doubles.runTrain.mockResolvedValueOnce(trainResult);
+	doubles.resolveTrainFailure.mockResolvedValueOnce(failedTrain);
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(doubles.runTrain).toHaveBeenCalledTimes(1);
+	expect((await readResult()).agentContinuationNotice.text).toMatch(/fix01.*不要重复修复/u);
+});
+
+it("查询派修期间被停止时按取消收尾，不清理候选", async () => {
+	const { directory, readResult, revocationFile } = await backgroundWorkerFixture(["reused_source_evidence"]);
+	await mkdir(join(directory, "candidate-source-checkout", "node_modules"), { recursive: true });
+	doubles.resolveTrainFailure.mockImplementationOnce(async () => {
+		await writeFile(revocationFile, "{}");
+		return { status: "stopped" };
+	});
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(await readResult()).toMatchObject({ status: "cancelled" });
+	expect(existsSync(join(directory, "candidate-source-checkout", "node_modules"))).toBe(true);
+});
+
+it("根测试通过但列车其他阶段失败：结果仍为通过，同时通知原会话由谁在修", async () => {
+	const { directory, readResult } = await backgroundWorkerFixture(["missing_check", "reused_source_evidence"]);
+	doubles.runTrain.mockResolvedValue(failedTrain);
+	await runLocalRedeploymentBackgroundValidation(directory);
+	const result = await readResult();
+	expect(result.status).toBe("passed");
+	expect(result.agentContinuationNotice.text).toMatch(/根测试已通过.*其他阶段失败.*fix01/u);
+});
+
+it("列车用不上而改由部署自行执行时，缺工具同样记为环境失败", async () => {
+	const { directory, executedPreparers, readResult } = await backgroundWorkerFixture([
+		"missing_check",
+		"missing_check",
+	]);
+	await installOutdatedPython(directory);
+	doubles.runTrain.mockResolvedValue({ status: "private_validation", reason: "提交早于水位" });
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(await readResult()).toMatchObject({ status: "environment_failed", error: expect.stringContaining("3.9.6") });
+	expect(executedPreparers).not.toContain("run");
+});
+
 it.each(["cancelled", "superseded"] as const)("列车执行期间 %s 时按该终态收尾且不清理候选", async (terminal) => {
 	const { directory, frozen, readResult, revocationFile } = await backgroundWorkerFixture(["missing_check"]);
 	await mkdir(join(directory, "candidate-source-checkout", "node_modules"), { recursive: true });
@@ -611,5 +707,50 @@ it("上线前仅在缺根测试结论时启动列车，缺工具时停下而不�
 	doubles.runTrain.mockResolvedValueOnce({ status: "environment_blocked", reason: "缺少 tmux" });
 	await expect(runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath)).rejects.toThrow(
 		"缺少 tmux",
+	);
+	expect(doubles.runTrain).toHaveBeenCalledTimes(2);
+	doubles.runTrain.mockResolvedValueOnce({ status: "stopped" });
+	await expect(runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath)).rejects.toThrow(
+		"已被停止",
+	);
+
+	// 停止条件与部署其余步骤一致：撤销与执行限制都算
+	const shouldStop = doubles.runTrain.mock.calls[0]?.[0].shouldStop;
+	expect(await shouldStop?.()).toBe(false);
+	await writeFile(join(directory, "local-deployment-execution-restriction.json"), "{}");
+	expect(await shouldStop?.()).toBe(true);
+	await rm(join(directory, "local-deployment-execution-restriction.json"));
+
+	// 已改由部署自行验证的，恢复后不再跑列车；但自行验证前仍要检查工具
+	await writeFile(
+		join(directory, "mainline-train-validation.json"),
+		JSON.stringify({
+			schemaVersion: 1,
+			requestSha256: frozen.requestSha256,
+			candidateSourceCommit: frozen.request.candidateSourceCommit,
+			status: "private_validation",
+			reason: "列车正被其他运行占用",
+			trainRunId: null,
+			trainOutcome: null,
+			remediation: null,
+			updatedAtEpochMs: 1,
+		}),
+	);
+	await runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath);
+	expect(doubles.runTrain).toHaveBeenCalledTimes(3);
+	const revocationFile = join(directory, "command-revocation.json");
+	vi.stubEnv("KANBAN_COMMAND_EXECUTION_REVOCATION_FILE", revocationFile);
+	await writeFile(revocationFile, "{}");
+	for (const decision of ["missing_check", "reused_source_evidence"]) {
+		decide(decision);
+		await expect(runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath)).rejects.toThrow(
+			"已被停止",
+		);
+	}
+	await rm(revocationFile);
+	decide("missing_check");
+	await installOutdatedPython(directory);
+	await expect(runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath)).rejects.toThrow(
+		"3.9.6",
 	);
 });

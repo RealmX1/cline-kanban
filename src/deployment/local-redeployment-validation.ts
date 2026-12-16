@@ -23,6 +23,7 @@ import {
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { readTaskCommandExecutions } from "../task-command-execution/task-command-execution-store";
 import { resolvePackagedBrowserHarnessRepositoryRoot } from "../validation-cache/core-commit-validation-suite-catalog";
+import { findMissingFullTestSuiteHostTools } from "../validation-cache/full-test-suite-host-tool-preflight";
 import {
 	computePackagedBrowserSpecFingerprintSha256,
 	discoverAndEvaluatePackagedBrowserAcceptanceReuse,
@@ -34,12 +35,14 @@ import { readLocalDeploymentNativeProcessIdentity } from "./local-deployment-pro
 import { type LocalDeploymentRelease, probeLocalDeploymentRuntimeDependencies } from "./local-deployment-release";
 import { hasConfirmedLocalRedeploymentProcessExit } from "./local-redeployment-failed-attempt-artifact-cleanup";
 import {
+	type ConcludedMainlineTrainValidation,
 	describeMainlineTrainFailureForNotice,
-	type MainlineTrainValidationResult,
 	readMainlineTrainValidationRecord,
+	resolveRecordedMainlineTrainFailure,
 	runMainlineTrainForDeploymentCandidate,
 } from "./local-redeployment-mainline-train-validation";
 import {
+	assertLocalRedeploymentNotRevoked,
 	assertLocalRedeploymentOwnerStillEligible,
 	createBoundLocalRedeploymentSourceValidationArguments,
 	executeLocalRedeploymentFile,
@@ -240,15 +243,45 @@ export async function runMainlineTrainBeforePublication(
 	frozen: FrozenLocalRedeploymentRequest,
 	sourceValidationPlanPath: string,
 ): Promise<void> {
+	const revocationFile = process.env.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE;
+	const shouldStop = async () => {
+		if (revocationFile && existsSync(revocationFile)) return true;
+		try {
+			assertLocalRedeploymentNotRevoked(directory);
+			return false;
+		} catch {
+			return true;
+		}
+	};
+	// 停止信号可能只来自命令撤销文件，后续步骤不检查它，须在此阻断。
+	const assertNotStopped = async (alreadyStopped = false) => {
+		if (alreadyStopped || (await shouldStop())) throw new Error("本次重部署已被停止，不再继续上线前验证");
+	};
+	await assertNotStopped();
 	if (!(await lacksRuntimeTestsConclusionBeforePublication(directory, frozen, sourceValidationPlanPath))) return;
-	const result = await runMainlineTrainForDeploymentCandidate({
-		directory,
-		frozen,
-		phase: "before_publication",
-		shouldStop: async () => existsSync(join(directory, "redeployment-revocation.json")),
-	});
+	// 已改由部署自行验证的，恢复执行后沿用该决定：自行验证的结果在本次执行目录内复用，再跑列车只会重复一遍全量。
+	const previous = await readMainlineTrainValidationRecord(directory, frozen);
+	const result =
+		previous?.status === "private_validation"
+			? previous
+			: await runMainlineTrainForDeploymentCandidate({ directory, frozen, phase: "before_publication", shouldStop });
 	// 缺工具时继续自行执行必然失败，还会把环境故障记成该提交的质量失败，所以在此停下等待补齐。
-	if (result.status === "environment_blocked") throw new Error(`上线前全量验证缺少宿主工具：${result.reason}`);
+	const missingToolReason =
+		result.status === "environment_blocked"
+			? result.reason
+			: result.status === "private_validation"
+				? describeMissingHostToolsForPrivateValidation(directory)
+				: null;
+	await assertNotStopped(result.status === "stopped");
+	if (missingToolReason) throw new Error(`上线前全量验证缺少宿主工具：${missingToolReason}`);
+}
+
+/** 部署自己执行全量前的同一份工具检查；返回 null 表示齐备。 */
+function describeMissingHostToolsForPrivateValidation(directory: string): string | null {
+	const missing = findMissingFullTestSuiteHostTools({
+		repositoryPath: join(directory, "candidate-source-checkout"),
+	});
+	return missing.length > 0 ? missing.map(({ reason }) => reason).join("；") : null;
 }
 
 async function runFullRuntimeValidationPreparer(
@@ -747,16 +780,20 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 				marker.data.deployedSourceCommit !== intent.candidateSourceCommit)
 		);
 	};
-	let trainResult: MainlineTrainValidationResult | null = null;
+	let trainFailure: ConcludedMainlineTrainValidation | null = null;
 	const resultFile = specification.resultFile;
 	const statusFile = join(directory, backgroundValidationStatusFilename);
 	const finish = async (
 		status: BackgroundValidationStatus,
 		fields: { evidencePath?: string; error?: string } = {},
+		failureConcludedByTrain = false,
 	) => {
 		await writeBackgroundValidationStatus(directory, intent, status, { childExecutionId, ...fields });
 		const observed =
-			status === "failed" || status === "environment_failed" || status === "uncertain"
+			status === "failed" ||
+			status === "environment_failed" ||
+			status === "uncertain" ||
+			(status === "passed" && trainFailure)
 				? await observeBackgroundValidationCurrentRelease(frozen, intent)
 				: null;
 		// 旧 runtime 按旧协议保留结果，只由支持资格护栏的新 runtime 读取扩展通知。
@@ -768,9 +805,13 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 					noticeId: `deployment-full-validation:${intent.deploymentExecutionId}:${status}`,
 					stage: "deployment_full_validation",
 					text: `部署 ${intent.deploymentExecutionId} 的完整运行时验证结束，状态 ${status}。候选 ${intent.candidateSourceCommit}。原件 ${fields.evidencePath ?? statusFile}。${
-						status === "failed" && trainResult?.status === "concluded" && trainResult.trainOutcome === "failed"
-							? describeMainlineTrainFailureForNotice(trainResult)
-							: "核对当前线上部署身份后处理本候选。"
+						trainFailure && (failureConcludedByTrain || status === "passed")
+							? `${status === "passed" ? "根测试已通过，但列车的其他阶段失败。" : ""}${describeMainlineTrainFailureForNotice(trainFailure)}`
+							: `核对当前线上部署身份后处理本候选。${
+									trainFailure
+										? `另外，列车在根测试以外的阶段也有失败：${describeMainlineTrainFailureForNotice(trainFailure)}`
+										: ""
+								}`
 					}`,
 					requiresCurrentResultNoticeMatch: true,
 				}
@@ -853,24 +894,46 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 					await writeBackgroundValidationStatus(directory, intent, "running", { childExecutionId });
 					const readConclusion = () => assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
 					let conclusion = await readConclusion();
-					if (conclusion.status === "pending") {
-						trainResult = await runMainlineTrainForDeploymentCandidate({
+					const shouldStop = async () => cancelled() || (await supersededByNewerDeployment());
+					// 通常一次就够。再来一次的情形：等到的是别的列车的结论，或该提交跑红后从未归因、须重跑补上。
+					for (let remainingTrainRuns = 2; ; remainingTrainRuns--) {
+						if (conclusion.status !== "pending") {
+							const recorded = await resolveRecordedMainlineTrainFailure({
+								directory,
+								frozen,
+								shouldStop,
+								conclusion,
+							});
+							if (recorded?.status === "stopped") return await finish(cancelled() ? "cancelled" : "superseded");
+							if (recorded?.status === "concluded") trainFailure = recorded;
+							if (recorded?.status !== "awaits_first_triage") break;
+						}
+						if (remainingTrainRuns === 0) break;
+						const needsTriageOnly = conclusion.status !== "pending";
+						const trainResult = await runMainlineTrainForDeploymentCandidate({
 							directory,
 							frozen,
 							phase: "after_publication",
-							shouldStop: async () => cancelled() || (await supersededByNewerDeployment()),
-							hasExistingConclusion: async () => (await readConclusion()).status !== "pending",
+							shouldStop,
+							hasExistingConclusion: async () =>
+								!needsTriageOnly && (await readConclusion()).status !== "pending",
 						});
 						if (trainResult.status === "stopped") return await finish(cancelled() ? "cancelled" : "superseded");
-						if (trainResult.status === "environment_blocked")
+						if (trainResult.status === "environment_blocked" && !needsTriageOnly)
 							return await finish("environment_failed", { error: trainResult.reason });
 						// 以收据为准，不以“列车跑完了”为准：列车可能停在更早的阶段，没有给出根测试结论。
 						conclusion = await readConclusion();
+						if (trainResult.status === "concluded" && trainResult.trainOutcome === "failed")
+							trainFailure = trainResult;
+						// 列车自己给出了结论，或仍无结论须由部署自行执行；其余情形（含列车留下失败收据后异常退出）回到循环开头查明处理方。
+						if (trainResult.status === "concluded" || conclusion.status === "pending") break;
 					}
 					if (conclusion.status === "verified")
 						return await finish("passed", { evidencePath: conclusion.evidencePath });
 					if (conclusion.status === "quality_validation_failed")
-						return await finish("failed", { evidencePath: conclusion.evidencePath });
+						return await finish("failed", { evidencePath: conclusion.evidencePath }, true);
+					const missingToolReason = describeMissingHostToolsForPrivateValidation(directory);
+					if (missingToolReason) return await finish("environment_failed", { error: missingToolReason });
 					const report = await runFullRuntimeValidationPreparer(directory, frozen, false);
 					if (cancelled()) return await finish("cancelled");
 					const evidencePath = join(fullRuntimeValidationOutput(directory), sourceValidationReportFilename);

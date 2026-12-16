@@ -27,6 +27,7 @@ import {
 	runDebouncedMainlineTestTrainTrigger as runDebouncedMainlineTestTrainTriggerRaw,
 } from "../../../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import type { MainlineTrainDispatchEligibilityResult } from "../../../src/mainline-test-train/mainline-test-train-dispatch-gate";
+import type { readMainlineTrainRunTelemetrySidecar } from "../../../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
 import type {
 	MainlineTrainRunRecord,
 	MainlineTrainWatermarksFile,
@@ -537,13 +538,14 @@ describe("mainline-test-train-debounced-trigger", () => {
 		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-deploy-failed");
 		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
 		let dispatched = 0;
-		const trigger = (snapshot: { commitSha: string; treeOid: string }) =>
+		const trigger = (snapshot: { commitSha: string; treeOid: string }, expectedBaseSha?: string) =>
 			runDebouncedMainlineTestTrainTrigger({
 				repositoryPath: process.cwd(),
 				baseRef: "main",
 				stateRootDirectory: createTempStateDir(),
 				debounceSeconds: 0,
 				dispatchRecordedFailureOnly: true,
+				expectedBaseSha,
 				ignoreIdleGate: true,
 				alertRemediationDispatchPolicy: { enabled: true },
 				deps: {
@@ -590,6 +592,64 @@ describe("mainline-test-train-debounced-trigger", () => {
 			runsExecuted: 0,
 		});
 		expect(dispatched).toBe(1);
+
+		// 当前提交确有可派修的失败，但调用方等的是另一个提交：不得替它派修
+		const boundToOtherCommit = await trigger({ commitSha: COMMIT_A, treeOid: TREE_A }, COMMIT_B);
+		expect(boundToOtherCommit).toMatchObject({ outcome: "no_dispatchable_failure", observedBaseSha: COMMIT_A });
+		expect(dispatched).toBe(1);
+	});
+
+	it("同一提交跑红但从未归因时，重跑一次补上归因，而不是直接升级给用户", async () => {
+		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-without-triage");
+		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
+		const trigger = async (triageStatus: "skipped" | "failed", dispatchRecordedFailureOnly = false) => {
+			let executed = 0;
+			const dispatchedAlerts: string[] = [];
+			const result = await runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				stateRootDirectory: createTempStateDir(),
+				debounceSeconds: 0,
+				ignoreIdleGate: true,
+				dispatchRecordedFailureOnly,
+				alertRemediationDispatchPolicy: { enabled: true },
+				deps: {
+					sleep: async () => {},
+					readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+					readRuntimeEnvironment: () => ({
+						platformKey: "darwin-arm64-node22",
+						environmentKeySha256: ENV_KEY_1,
+						webEnvironmentKeySha256: null,
+					}),
+					readWatermark: async () => null,
+					readLatestRun: async () => failedRecord,
+					readRunTelemetry: async (runId) =>
+						runId === "run-without-triage"
+							? ({ triageStatus } as Awaited<ReturnType<typeof readMainlineTrainRunTelemetrySidecar>>)
+							: null,
+					executeTrain: async () => {
+						executed += 1;
+						return makeTrainOutput("passed", COMMIT_A, TREE_A, "run-rerun");
+					},
+					dispatchAlertRemediation: async ({ alert }) => {
+						dispatchedAlerts.push(alert.runId);
+						throw new Error("测试不派修");
+					},
+				},
+			});
+			return { executed, dispatchedAlerts, result };
+		};
+		expect(await trigger("skipped")).toMatchObject({ executed: 1, dispatchedAlerts: [] });
+		// 部署侧据此得知须重跑列车补归因，而不是把失败当成自己的
+		expect(await trigger("skipped", true)).toMatchObject({
+			executed: 0,
+			dispatchedAlerts: [],
+			result: {
+				outcome: "no_dispatchable_failure",
+				mainlineHealth: { recoveryEligibility: { reason: "awaits_first_triage" } },
+			},
+		});
+		expect((await trigger("failed")).executed).toBe(0);
 	});
 
 	it("already_running 等待耗尽时不误推进 lastConsumedGeneration，且防抖期分支消失不空转重抢锁", async () => {

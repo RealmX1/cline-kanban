@@ -34,6 +34,7 @@ import {
 	type MainlineTrainDispatchEligibilityResult,
 } from "./mainline-test-train-dispatch-gate";
 import {
+	AWAITS_FIRST_TRIAGE_REASON,
 	collectPendingFirstParentCoverage,
 	computeReverifySnapshotKey,
 	concludeReverifyBudgetAttempt,
@@ -175,6 +176,8 @@ export interface DebouncedTrainTriggerOptions {
 	dryRun?: boolean;
 	/** 只为 baseRef 当前提交上已记录的失败补建告警并派修，绝不启动新列车。 */
 	dispatchRecordedFailureOnly?: boolean;
+	/** 与 `dispatchRecordedFailureOnly` 同用：baseRef 已不在该提交时直接返回，不替其他提交的失败派修。 */
+	expectedBaseSha?: string;
 	alertRemediationDispatchPolicy?: AlertRemediationDispatchPolicyInput;
 	idleDispatchPolicy?: IdleDispatchPolicyInput;
 	redRecoveryPolicy?: RedRecoveryPolicyInput;
@@ -1753,6 +1756,25 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		};
 	}
 
+	if (
+		options.dispatchRecordedFailureOnly &&
+		options.expectedBaseSha !== undefined &&
+		initialSnapshot.commitSha !== options.expectedBaseSha
+	) {
+		return {
+			evaluatedAtIso: new Date(now()).toISOString(),
+			outcome: "no_dispatchable_failure",
+			baseRef: options.baseRef,
+			platformKey: initialRuntimeEnv.platformKey,
+			observedBaseSha: initialSnapshot.commitSha,
+			runsExecuted: 0,
+			lastRunId: null,
+			alertPath: null,
+			triage: null,
+			stateFilePath: paths.stateFilePath,
+		};
+	}
+
 	const initialPlatformState = await readPlatformStateStrict(initialRuntimeEnv.platformKey);
 	const initialWatermark = initialPlatformState.watermark;
 	const initialLatestRun = initialPlatformState.latestRun;
@@ -1760,7 +1782,10 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	const initialAlert = await readMainlineTrainAlertRecord(paths.alertFilePath);
 	// 在入口失败短路与准入预检前读取未消费的持久化人工请求，防止早先登记的 --force-rerun-failed 或 --ignore-idle-gate 在延后后被搁置
 	const existingStateAtEntry = await readTriggerState(paths.stateFilePath);
-	const effectiveEntryForceRerun = forceRerunFailed || hasUnconsumedPersistedForceRerun(existingStateAtEntry);
+	// 只派修模式绝不重跑，重跑请求与复验资格都不能让它跳过已记录的失败
+	const effectiveEntryForceRerun =
+		!options.dispatchRecordedFailureOnly &&
+		(forceRerunFailed || hasUnconsumedPersistedForceRerun(existingStateAtEntry));
 	const effectiveEntryIgnoreIdleGate = ignoreIdleGate || hasUnconsumedPersistedIgnoreIdleGate(existingStateAtEntry);
 
 	if (
@@ -1833,7 +1858,11 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			latestRun: initialLatestRun,
 			reverifyBudgetExhaustedForTree: entrySameTreeRedBlocked,
 		});
-		if (failedMatch.matched && !entryHealth?.recoveryEligibility.bypassAlreadyFailedRecorded) {
+		const mayRerunRecordedFailure =
+			Boolean(entryHealth?.recoveryEligibility.bypassAlreadyFailedRecorded) &&
+			(!options.dispatchRecordedFailureOnly ||
+				entryHealth?.recoveryEligibility.reason === AWAITS_FIRST_TRIAGE_REASON);
+		if (failedMatch.matched && !mayRerunRecordedFailure) {
 			const remediationOutcome = await attemptOpenAlertRemediationDispatchIfEligible({
 				expectedRunId: failedMatch.runId,
 				observedAlert: initialAlert,
