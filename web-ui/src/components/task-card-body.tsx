@@ -9,6 +9,7 @@ import {
 	doesConversationSessionBelongToTask,
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
 	resolveSessionFacets,
 } from "@runtime-session-activity";
 import { buildTaskWorktreeDisplayPath } from "@runtime-task-worktree-path";
@@ -373,6 +374,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const taskAgentSessionLaunchHistoryEvidence = resolveTaskAgentSessionLaunchHistoryEvidence({
 		mostRecentlyLaunchedAgentSessionAgentId: card.mostRecentlyLaunchedAgentSessionAgentId,
 		taskWorktreeExists: taskWorkspaceInfo?.exists ?? polledTaskWorktreeExists ?? undefined,
+		taskPeerInstanceOwnershipTransfer: card.taskPeerInstanceOwnershipTransfer,
+		mainSessionSummary: sessionSummary,
 	});
 	const [openedQuickActionMenu, setOpenedQuickActionMenu] = useState<"done" | "prompt" | null>(null);
 	const isTrashCard = columnId === "trash";
@@ -1452,7 +1455,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 					    但占位形状也可能是硬中断后退化的老会话，所以占位时只在有**正面证据**（任务 worktree 不存在、
 					    卡片也没有启动记录）时才给「以原 prompt 重新启动」；说不清的交给详情面板把两种出路都摆出来。 */}
 					{columnId === "backlog" ||
-					(columnId === "in_progress" &&
+					((columnId === "in_progress" ||
+						((columnId === "review" || columnId === "validation") &&
+							isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card))) &&
 						(sessionSummary == null ||
 							(isNeverStartedPlaceholderTaskSessionSummary(sessionSummary) &&
 								taskAgentSessionLaunchHistoryEvidence === "never_launched")) &&

@@ -3,6 +3,7 @@ import { resolveAgentSessionTransportForLaunch } from "@runtime-agent-session-tr
 import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
 	resolveSessionFacets,
@@ -1228,9 +1229,13 @@ export function CardDetailView({
 
 	const taskWorkspaceStateVersion = useTaskWorkspaceStateVersionValue(selection.card.id);
 	const mainTaskWorkspaceInfo = useTaskWorkspaceInfoValue(selection.card.id, selection.card.baseRef);
+	const mainTaskSessionSummaryForLaunchHistory =
+		resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null;
 	const mainTaskAgentSessionLaunchHistoryEvidence = resolveTaskAgentSessionLaunchHistoryEvidence({
 		mostRecentlyLaunchedAgentSessionAgentId: selection.card.mostRecentlyLaunchedAgentSessionAgentId,
 		taskWorktreeExists: mainTaskWorkspaceInfo?.exists,
+		taskPeerInstanceOwnershipTransfer: selection.card.taskPeerInstanceOwnershipTransfer,
+		mainSessionSummary: mainTaskSessionSummaryForLaunchHistory,
 	});
 	const activeTaskConversationSessionSummary =
 		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card)
@@ -2160,11 +2165,13 @@ export function CardDetailView({
 				isMainTaskConversationSessionSelected ? mainTaskAgentSessionLaunchHistoryEvidence : undefined
 			}
 			pendingMainSessionHandoverTargetState={pendingMainSessionHandoverTargetState}
-			// 只有 In Progress 的卡能被 onStartTask 就地启动（handleStartTask 对其它非 backlog 列是 no-op）。
+			// In Progress 可就地启动；跨实例认领且主会话降级为 fresh_session/no_session 停在 Review/Validation 时也允许就地启动新主会话。
 			onStartTaskAgentSessionWithTaskPrompt={
 				!isTaskExecutionWriteDisabled &&
 				isMainTaskConversationSessionSelected &&
-				selection.column.id === "in_progress" &&
+				(selection.column.id === "in_progress" ||
+					((selection.column.id === "review" || selection.column.id === "validation") &&
+						isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(selection.card))) &&
 				onStartTask
 					? () => onStartTask(selection.card.id)
 					: undefined
