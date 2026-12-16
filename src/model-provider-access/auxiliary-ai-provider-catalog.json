@@ -1,5 +1,5 @@
 {
-	"generatedAt": "2026-11-29T05:24:51.899Z",
+	"generatedAt": "2026-12-16T05:25:06.119Z",
 	"presets": [
 		{
 			"id": "deepseek",
@@ -15,7 +15,8 @@
 						"low",
 						"high",
 						"max"
-					]
+					],
+					"releaseDate": "2026-12-14"
 				},
 				{
 					"id": "deepseek-v4-flash",
@@ -26,7 +27,8 @@
 						"low",
 						"high",
 						"max"
-					]
+					],
+					"releaseDate": "2026-12-14"
 				},
 				{
 					"id": "deepseek-v4-flash-vision-exp",
@@ -37,7 +39,8 @@
 						"low",
 						"high",
 						"max"
-					]
+					],
+					"releaseDate": "2026-12-14"
 				},
 				{
 					"id": "deepseek-v4-pro",
@@ -48,7 +51,8 @@
 						"low",
 						"high",
 						"max"
-					]
+					],
+					"releaseDate": "2026-08-13"
 				}
 			]
 		},
@@ -58,40 +62,58 @@
 			"baseUrl": "https://api.minimax.io/v1",
 			"models": [
 				{
+					"id": "DeepSeek-Flash",
+					"name": "DeepSeek V4.1 Flash 1214",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"high",
+						"max"
+					],
+					"releaseDate": "2026-12-14"
+				},
+				{
 					"id": "MiniMax-M2",
 					"name": "MiniMax-M2",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-10-27"
 				},
 				{
 					"id": "MiniMax-M2.1",
 					"name": "MiniMax-M2.1",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-23"
 				},
 				{
 					"id": "MiniMax-M2.5",
 					"name": "MiniMax-M2.5",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-02-12"
 				},
 				{
 					"id": "MiniMax-M2.5-highspeed",
 					"name": "MiniMax-M2.5-highspeed",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-02-13"
 				},
 				{
 					"id": "MiniMax-M2.7",
 					"name": "MiniMax-M2.7",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-18"
 				},
 				{
 					"id": "MiniMax-M2.7-highspeed",
 					"name": "MiniMax-M2.7-highspeed",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-18"
 				},
 				{
 					"id": "MiniMax-M3",
@@ -100,7 +122,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-06-01"
 				},
 				{
 					"id": "MiniMax-M3.1-Flash",
@@ -112,7 +135,34 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-10-19"
+				},
+				{
+					"id": "MiniMax-M4",
+					"name": "MiniMax-M4",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh",
+						"max"
+					],
+					"releaseDate": "2026-12-03"
+				},
+				{
+					"id": "MiniMax-M4-Highspeed",
+					"name": "MiniMax-M4-Highspeed",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh",
+						"max"
+					],
+					"releaseDate": "2026-12-14"
 				}
 			]
 		},
@@ -125,78 +175,43 @@
 					"id": "gpt-4.1",
 					"name": "GPT-4.1",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-14"
 				},
 				{
 					"id": "gpt-4.1-mini",
 					"name": "GPT-4.1 mini",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-14"
 				},
 				{
 					"id": "gpt-4o",
 					"name": "GPT-4o",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-05-13"
 				},
 				{
 					"id": "gpt-4o-2024-08-06",
 					"name": "GPT-4o (2024-08-06)",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-08-06"
 				},
 				{
 					"id": "gpt-4o-2024-11-20",
 					"name": "GPT-4o (2024-11-20)",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-11-20"
 				},
 				{
 					"id": "gpt-4o-mini",
 					"name": "GPT-4o mini",
 					"imageInput": true,
-					"reasoning": []
-				},
-				{
-					"id": "gpt-5",
-					"name": "GPT-5",
-					"imageInput": true,
-					"reasoning": [
-						"minimal",
-						"low",
-						"medium",
-						"high"
-					]
-				},
-				{
-					"id": "gpt-5-mini",
-					"name": "GPT-5 Mini",
-					"imageInput": true,
-					"reasoning": [
-						"minimal",
-						"low",
-						"medium",
-						"high"
-					]
-				},
-				{
-					"id": "gpt-5-nano",
-					"name": "GPT-5 Nano",
-					"imageInput": true,
-					"reasoning": [
-						"minimal",
-						"low",
-						"medium",
-						"high"
-					]
-				},
-				{
-					"id": "gpt-5-pro",
-					"name": "GPT-5 Pro",
-					"imageInput": true,
-					"reasoning": [
-						"high"
-					]
+					"reasoning": [],
+					"releaseDate": "2024-07-18"
 				},
 				{
 					"id": "gpt-5.1",
@@ -207,7 +222,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-11-13"
 				},
 				{
 					"id": "gpt-5.2",
@@ -219,7 +235,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2025-12-11"
 				},
 				{
 					"id": "gpt-5.2-pro",
@@ -229,7 +246,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2025-12-11"
 				},
 				{
 					"id": "gpt-5.3-codex",
@@ -241,7 +259,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-02-05"
 				},
 				{
 					"id": "gpt-5.4",
@@ -253,7 +272,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-05"
 				},
 				{
 					"id": "gpt-5.4-mini",
@@ -265,7 +285,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-17"
 				},
 				{
 					"id": "gpt-5.4-nano",
@@ -277,7 +298,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-17"
 				},
 				{
 					"id": "gpt-5.4-pro",
@@ -287,7 +309,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-05"
 				},
 				{
 					"id": "gpt-5.5",
@@ -299,7 +322,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-23"
 				},
 				{
 					"id": "gpt-5.5-pro",
@@ -309,7 +333,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-23"
 				},
 				{
 					"id": "gpt-5.6",
@@ -322,7 +347,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "gpt-5.6-luna",
@@ -335,7 +361,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "gpt-5.6-sol",
@@ -348,7 +375,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "gpt-5.6-terra",
@@ -361,7 +389,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "gpt-6-astra",
@@ -373,7 +402,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-09-04"
 				},
 				{
 					"id": "gpt-6-astra-healthcare",
@@ -385,7 +415,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-11-24"
 				},
 				{
 					"id": "gpt-6-luna",
@@ -398,7 +429,22 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-09-22"
+				},
+				{
+					"id": "gpt-6-luna-healthcare",
+					"name": "GPT-6 Luna Healthcare",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"medium",
+						"high",
+						"xhigh",
+						"max"
+					],
+					"releaseDate": "2026-12-11"
 				},
 				{
 					"id": "gpt-6-sol",
@@ -411,7 +457,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "gpt-6.1-sol",
@@ -423,7 +470,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-09-29"
 				},
 				{
 					"id": "gpt-6.1-sol-healthcare",
@@ -435,7 +483,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-11-24"
 				},
 				{
 					"id": "gpt-6.1-terra",
@@ -448,7 +497,22 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-10-26"
+				},
+				{
+					"id": "gpt-6.1-terra-healthcare",
+					"name": "GPT-6.1 Terra Healthcare",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"medium",
+						"high",
+						"xhigh",
+						"max"
+					],
+					"releaseDate": "2026-12-11"
 				},
 				{
 					"id": "gpt-6.2-astra",
@@ -460,7 +524,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-11-17"
 				},
 				{
 					"id": "gpt-6.2-astra-healthcare",
@@ -472,7 +537,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-11-24"
 				},
 				{
 					"id": "gpt-6.2-sol",
@@ -484,7 +550,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-11-17"
 				},
 				{
 					"id": "gpt-6.2-sol-healthcare",
@@ -496,7 +563,34 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-11-24"
+				},
+				{
+					"id": "gpt-6.3-astra",
+					"name": "GPT-6.3 Astra",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh",
+						"max"
+					],
+					"releaseDate": "2026-12-11"
+				},
+				{
+					"id": "gpt-6.3-astra-healthcare",
+					"name": "GPT-6.3 Astra Healthcare",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh",
+						"max"
+					],
+					"releaseDate": "2026-12-11"
 				},
 				{
 					"id": "gpt-daybreak-blue-latest",
@@ -509,7 +603,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-08-07"
 				},
 				{
 					"id": "gpt-daybreak-red-latest",
@@ -522,27 +617,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
-				},
-				{
-					"id": "o3",
-					"name": "o3",
-					"imageInput": true,
-					"reasoning": [
-						"low",
-						"medium",
-						"high"
-					]
-				},
-				{
-					"id": "o3-pro",
-					"name": "o3-pro",
-					"imageInput": true,
-					"reasoning": [
-						"low",
-						"medium",
-						"high"
-					]
+					],
+					"releaseDate": "2026-08-07"
 				}
 			]
 		},
@@ -561,7 +637,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-06-07"
 				},
 				{
 					"id": "claude-fable-5-1",
@@ -573,7 +650,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-09-01"
 				},
 				{
 					"id": "claude-fable-5-2",
@@ -585,7 +663,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-11-09"
 				},
 				{
 					"id": "claude-haiku-4-5",
@@ -596,7 +675,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-10-15"
 				},
 				{
 					"id": "claude-haiku-4-5-20251001",
@@ -607,7 +687,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-10-15"
 				},
 				{
 					"id": "claude-haiku-5-5",
@@ -620,7 +701,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-10-07"
 				},
 				{
 					"id": "claude-opus-4-5",
@@ -631,7 +713,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-11-24"
 				},
 				{
 					"id": "claude-opus-4-5-20251101",
@@ -642,7 +725,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-11-24"
 				},
 				{
 					"id": "claude-opus-4-6",
@@ -654,7 +738,8 @@
 						"medium",
 						"high",
 						"max"
-					]
+					],
+					"releaseDate": "2026-02-04"
 				},
 				{
 					"id": "claude-opus-4-7",
@@ -667,7 +752,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-04-14"
 				},
 				{
 					"id": "claude-opus-4-8",
@@ -680,7 +766,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-05-28"
 				},
 				{
 					"id": "claude-opus-5",
@@ -693,7 +780,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-07-24"
 				},
 				{
 					"id": "claude-opus-5-5",
@@ -705,29 +793,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
-				},
-				{
-					"id": "claude-sonnet-4-5",
-					"name": "Claude Sonnet 4.5 (latest)",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low",
-						"medium",
-						"high"
-					]
-				},
-				{
-					"id": "claude-sonnet-4-5-20250929",
-					"name": "Claude Sonnet 4.5",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low",
-						"medium",
-						"high"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "claude-sonnet-4-6",
@@ -739,7 +806,8 @@
 						"medium",
 						"high",
 						"max"
-					]
+					],
+					"releaseDate": "2026-02-17"
 				},
 				{
 					"id": "claude-sonnet-5",
@@ -752,7 +820,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-06-29"
 				},
 				{
 					"id": "claude-sonnet-5-5",
@@ -764,7 +833,8 @@
 						"high",
 						"xhigh",
 						"max"
-					]
+					],
+					"releaseDate": "2026-09-28"
 				}
 			]
 		},
@@ -782,7 +852,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-06-17"
 				},
 				{
 					"id": "gemini-2.5-flash-lite",
@@ -793,7 +864,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-07-22"
 				},
 				{
 					"id": "gemini-2.5-pro",
@@ -803,7 +875,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-06-17"
 				},
 				{
 					"id": "gemini-3-flash-preview",
@@ -814,7 +887,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-12-17"
 				},
 				{
 					"id": "gemini-3.1-flash-lite",
@@ -825,7 +899,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-05-07"
 				},
 				{
 					"id": "gemini-3.1-pro-preview",
@@ -835,7 +910,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-19"
 				},
 				{
 					"id": "gemini-3.1-pro-preview-customtools",
@@ -845,7 +921,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-19"
 				},
 				{
 					"id": "gemini-3.5-flash",
@@ -856,7 +933,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-05-19"
 				},
 				{
 					"id": "gemini-3.5-flash-lite",
@@ -867,7 +945,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-21"
 				},
 				{
 					"id": "gemini-3.6-flash",
@@ -878,7 +957,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-21"
 				},
 				{
 					"id": "gemini-3.7-flash",
@@ -888,7 +968,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-13"
 				},
 				{
 					"id": "gemini-3.8-flash",
@@ -898,7 +979,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-02"
 				},
 				{
 					"id": "gemini-4-argon",
@@ -908,7 +990,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-10-13"
 				},
 				{
 					"id": "gemini-4-carbon",
@@ -918,7 +1001,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-10"
 				},
 				{
 					"id": "gemini-4-hydrogen",
@@ -929,7 +1013,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-12"
 				},
 				{
 					"id": "gemini-4-neon",
@@ -940,7 +1025,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-18"
 				},
 				{
 					"id": "gemini-flash-latest",
@@ -950,7 +1036,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-02"
 				},
 				{
 					"id": "gemini-flash-lite-latest",
@@ -961,7 +1048,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-21"
 				},
 				{
 					"id": "gemini-pro-latest",
@@ -971,7 +1059,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-19"
 				},
 				{
 					"id": "gemma-4-26b-a4b-it",
@@ -980,7 +1069,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
 				},
 				{
 					"id": "gemma-4-31b-it",
@@ -989,19 +1079,22 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
 				},
 				{
 					"id": "lyria-3-clip-preview",
 					"name": "Lyria 3 Clip Preview",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-25"
 				},
 				{
 					"id": "lyria-3-pro-preview",
 					"name": "Lyria 3 Pro Preview",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-25"
 				}
 			]
 		},
@@ -1019,7 +1112,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-06-09"
 				},
 				{
 					"id": "~anthropic/claude-haiku-latest",
@@ -1031,7 +1125,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-27"
 				},
 				{
 					"id": "~anthropic/claude-opus-latest",
@@ -1042,7 +1137,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-21"
 				},
 				{
 					"id": "~anthropic/claude-sonnet-latest",
@@ -1053,7 +1149,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-27"
 				},
 				{
 					"id": "~deepseek/deepseek-flash-latest",
@@ -1063,7 +1160,19 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-14"
+				},
+				{
+					"id": "~deepseek/deepseek-flash-latest:tee",
+					"name": "DeepSeek Flash Latest (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-09-14"
 				},
 				{
 					"id": "~deepseek/deepseek-pro-latest",
@@ -1073,7 +1182,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-14"
 				},
 				{
 					"id": "~deepseek/deepseek-v4-flash-latest",
@@ -1083,7 +1193,19 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-01"
+				},
+				{
+					"id": "~google/gemini-carbon-latest",
+					"name": "Gemini Carbon Latest",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high"
+					],
+					"releaseDate": "2026-11-30"
 				},
 				{
 					"id": "~google/gemini-flash-latest",
@@ -1094,7 +1216,32 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-27"
+				},
+				{
+					"id": "~google/gemini-hydrogen-latest",
+					"name": "Gemini Hydrogen Latest",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-11-30"
+				},
+				{
+					"id": "~google/gemini-neon-latest",
+					"name": "Gemini Neon Latest",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-11-30"
 				},
 				{
 					"id": "~google/gemini-pro-latest",
@@ -1104,7 +1251,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-04-27"
 				},
 				{
 					"id": "~moonshotai/kimi-latest",
@@ -1114,7 +1262,19 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-04-27"
+				},
+				{
+					"id": "~moonshotai/kimi-pro-latest",
+					"name": "Kimi Pro Latest",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-11-30"
 				},
 				{
 					"id": "~openai/gpt-astra-latest",
@@ -1125,7 +1285,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-11"
 				},
 				{
 					"id": "~openai/gpt-luna-latest",
@@ -1137,7 +1298,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-11"
 				},
 				{
 					"id": "~openai/gpt-mini-latest",
@@ -1149,7 +1311,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-27"
 				},
 				{
 					"id": "~openai/gpt-sol-latest",
@@ -1160,7 +1323,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-11"
 				},
 				{
 					"id": "~openai/gpt-terra-latest",
@@ -1172,7 +1336,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-11"
 				},
 				{
 					"id": "~x-ai/grok-latest",
@@ -1183,7 +1348,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-08"
 				},
 				{
 					"id": "~z-ai/glm-flash-latest",
@@ -1192,34 +1358,49 @@
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-27"
+				},
+				{
+					"id": "~z-ai/glm-flash-latest:tee",
+					"name": "GLM Flash Latest (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-08-27"
 				},
 				{
 					"id": "~z-ai/glm-latest",
 					"name": "GLM Latest",
-					"imageInput": false,
+					"imageInput": true,
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-19"
 				},
 				{
 					"id": "aion-labs/aion-2.0",
 					"name": "Aion-2.0",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-21"
 				},
 				{
 					"id": "aion-labs/aion-3.0",
 					"name": "Aion-3.0",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-05-05"
 				},
 				{
 					"id": "aion-labs/aion-3.0-mini",
 					"name": "Aion-3.0-Mini",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-05-14"
 				},
 				{
 					"id": "aion-labs/aion-3.5",
@@ -1228,7 +1409,8 @@
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-23"
 				},
 				{
 					"id": "aion-labs/aion-3.5-mini",
@@ -1237,13 +1419,39 @@
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-23"
 				},
 				{
 					"id": "aion-labs/aion-rp-llama-3.1-8b",
 					"name": "Aion-RP 1.0 (8B)",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-02-04"
+				},
+				{
+					"id": "amazon/ergo-1.0",
+					"name": "Ergo 1.0",
+					"imageInput": false,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-01"
+				},
+				{
+					"id": "amazon/ergo-1.0:tee",
+					"name": "Amazon Ergo (TEE)",
+					"imageInput": false,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-01"
 				},
 				{
 					"id": "amazon/nova-2-lite-v1",
@@ -1252,37 +1460,29 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-12-02"
 				},
 				{
 					"id": "amazon/nova-lite-v1",
 					"name": "Nova Lite 1.0",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-12-05"
 				},
 				{
 					"id": "amazon/nova-micro-v1",
 					"name": "Nova Micro 1.0",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "amazon/nova-premier-v1",
-					"name": "Nova Premier 1.0",
-					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-12-05"
 				},
 				{
 					"id": "amazon/nova-pro-v1",
 					"name": "Nova Pro 1.0",
 					"imageInput": true,
-					"reasoning": []
-				},
-				{
-					"id": "anthracite-org/magnum-v4-72b",
-					"name": "Magnum v4 72B",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-12-05"
 				},
 				{
 					"id": "anthropic/claude-fable-5",
@@ -1293,7 +1493,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-06-09"
 				},
 				{
 					"id": "anthropic/claude-fable-5.1",
@@ -1304,7 +1505,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-01"
 				},
 				{
 					"id": "anthropic/claude-fable-5.2",
@@ -1315,7 +1517,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-09"
 				},
 				{
 					"id": "anthropic/claude-haiku-4.5",
@@ -1324,7 +1527,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-10-15"
 				},
 				{
 					"id": "anthropic/claude-haiku-5.5",
@@ -1336,7 +1540,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-07"
 				},
 				{
 					"id": "anthropic/claude-opus-4.1",
@@ -1345,7 +1550,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-08-05"
 				},
 				{
 					"id": "anthropic/claude-opus-4.5",
@@ -1354,7 +1560,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-11-24"
 				},
 				{
 					"id": "anthropic/claude-opus-4.6",
@@ -1365,7 +1572,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-05"
 				},
 				{
 					"id": "anthropic/claude-opus-4.7",
@@ -1377,7 +1585,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-16"
 				},
 				{
 					"id": "anthropic/claude-opus-4.8",
@@ -1389,7 +1598,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-05-28"
 				},
 				{
 					"id": "anthropic/claude-opus-5",
@@ -1401,7 +1611,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-24"
 				},
 				{
 					"id": "anthropic/claude-opus-5.5",
@@ -1412,7 +1623,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "anthropic/claude-sonnet-4.5",
@@ -1421,7 +1633,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-09-29"
 				},
 				{
 					"id": "anthropic/claude-sonnet-4.6",
@@ -1432,7 +1645,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-17"
 				},
 				{
 					"id": "anthropic/claude-sonnet-5",
@@ -1444,7 +1658,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-06-30"
 				},
 				{
 					"id": "anthropic/claude-sonnet-5.5",
@@ -1455,18 +1670,20 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-28"
 				},
 				{
-					"id": "baidu/ernie-5.5-flash-preview:free",
-					"name": "ERNIE-5.5-Flash-Preview (free)",
+					"id": "baidu/ernie-5.5-flash-preview",
+					"name": "ERNIE-5.5-Flash-Preview",
 					"imageInput": false,
 					"reasoning": [
 						"none",
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-10"
 				},
 				{
 					"id": "baidu/ernie-light-dt-1.0-intl",
@@ -1476,7 +1693,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-10"
 				},
 				{
 					"id": "bytedance-seed/seed-2-1-turbo",
@@ -1485,7 +1703,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-06-23"
 				},
 				{
 					"id": "bytedance-seed/seed-2.0-lite",
@@ -1497,7 +1716,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-14"
 				},
 				{
 					"id": "bytedance-seed/seed-2.0-mini",
@@ -1509,25 +1729,29 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-14"
 				},
 				{
 					"id": "bytedance/ui-tars-1.5-7b",
-					"name": "UI-TARS 7B ",
+					"name": "UI-TARS 1.5 7B",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-16"
 				},
 				{
 					"id": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
 					"name": "Uncensored",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-09"
 				},
 				{
 					"id": "cohere/command-a",
 					"name": "Command A",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-13"
 				},
 				{
 					"id": "cohere/command-a-plus",
@@ -1536,37 +1760,43 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-05-20"
 				},
 				{
 					"id": "cohere/command-r-08-2024",
 					"name": "Command R",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-08-30"
 				},
 				{
 					"id": "cohere/command-r-plus-08-2024",
 					"name": "Command R+",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-08-30"
 				},
 				{
 					"id": "cohere/command-r7b-12-2024",
 					"name": "Command R7B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-12-13"
 				},
 				{
 					"id": "deepseek/deepseek-chat",
 					"name": "DeepSeek Chat",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-01"
 				},
 				{
 					"id": "deepseek/deepseek-chat-v3-0324",
 					"name": "DeepSeek V3 0324",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-24"
 				},
 				{
 					"id": "deepseek/deepseek-chat-v3.1",
@@ -1575,22 +1805,25 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-08-21"
 				},
 				{
 					"id": "deepseek/deepseek-r1-0528",
 					"name": "DeepSeek R1 0528",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-05-28"
 				},
 				{
 					"id": "deepseek/deepseek-v3.1-terminus",
-					"name": "DeepSeek V3.1 Terminus",
+					"name": "DeepSeek-V3.1-Terminus",
 					"imageInput": false,
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-09-22"
 				},
 				{
 					"id": "deepseek/deepseek-v3.2",
@@ -1599,16 +1832,18 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-12-01"
 				},
 				{
 					"id": "deepseek/deepseek-v3.2-exp",
-					"name": "DeepSeek V3.2 Exp",
+					"name": "DeepSeek-V3.2-Exp",
 					"imageInput": false,
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-09-29"
 				},
 				{
 					"id": "deepseek/deepseek-v4-flash",
@@ -1618,7 +1853,8 @@
 						"none",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-24"
 				},
 				{
 					"id": "deepseek/deepseek-v4-flash-0731",
@@ -1628,7 +1864,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-31"
 				},
 				{
 					"id": "deepseek/deepseek-v4-flash-vision-exp",
@@ -1638,7 +1875,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-21"
 				},
 				{
 					"id": "deepseek/deepseek-v4-pro",
@@ -1648,7 +1886,8 @@
 						"none",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-24"
 				},
 				{
 					"id": "deepseek/deepseek-v4-pro-0813",
@@ -1658,7 +1897,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-13"
 				},
 				{
 					"id": "deepseek/deepseek-v4.1-flash",
@@ -1668,7 +1908,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-10"
 				},
 				{
 					"id": "deepseek/deepseek-v4.1-flash-1017",
@@ -1678,7 +1919,30 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-10-17"
+				},
+				{
+					"id": "deepseek/deepseek-v4.1-flash-1017:tee",
+					"name": "DeepSeek V4.1 Flash 1017 (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-10-17"
+				},
+				{
+					"id": "deepseek/deepseek-v4.1-flash-1214",
+					"name": "DeepSeek V4.1 Flash 1214",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-12-14"
 				},
 				{
 					"id": "elorian/glimpse",
@@ -1687,7 +1951,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-10-16"
 				},
 				{
 					"id": "fireworks/ember-1",
@@ -1697,16 +1962,8 @@
 						"none",
 						"low",
 						"high"
-					]
-				},
-				{
-					"id": "google/gemini-2.5-flash",
-					"name": "Gemini 2.5 Flash",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "google/gemini-2.5-flash-lite",
@@ -1715,17 +1972,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
-				},
-				{
-					"id": "google/gemini-2.5-pro",
-					"name": "Gemini 2.5 Pro",
-					"imageInput": true,
-					"reasoning": [
-						"low",
-						"medium",
-						"high"
-					]
+					],
+					"releaseDate": "2025-07-22"
 				},
 				{
 					"id": "google/gemini-2.5-pro-preview",
@@ -1735,7 +1983,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-06-05"
 				},
 				{
 					"id": "google/gemini-3-flash-preview",
@@ -1747,7 +1996,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-12-17"
 				},
 				{
 					"id": "google/gemini-3.1-flash-lite",
@@ -1759,7 +2009,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-05-07"
 				},
 				{
 					"id": "google/gemini-3.1-flash-lite-preview",
@@ -1771,7 +2022,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-03-03"
 				},
 				{
 					"id": "google/gemini-3.1-pro-preview",
@@ -1781,7 +2033,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-19"
 				},
 				{
 					"id": "google/gemini-3.1-pro-preview-customtools",
@@ -1791,7 +2044,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-02-19"
 				},
 				{
 					"id": "google/gemini-3.5-flash",
@@ -1802,7 +2056,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-05-19"
 				},
 				{
 					"id": "google/gemini-3.5-flash-lite",
@@ -1813,7 +2068,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-21"
 				},
 				{
 					"id": "google/gemini-3.6-flash",
@@ -1824,7 +2080,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-21"
 				},
 				{
 					"id": "google/gemini-3.7-flash",
@@ -1834,7 +2091,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-13"
 				},
 				{
 					"id": "google/gemini-3.8-flash",
@@ -1844,7 +2102,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-02"
 				},
 				{
 					"id": "google/gemini-4-argon",
@@ -1854,7 +2113,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-10-13"
 				},
 				{
 					"id": "google/gemini-4-carbon",
@@ -1864,7 +2124,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-10"
 				},
 				{
 					"id": "google/gemini-4-hydrogen",
@@ -1875,7 +2136,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-12"
 				},
 				{
 					"id": "google/gemini-4-neon",
@@ -1886,31 +2148,36 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-18"
 				},
 				{
 					"id": "google/gemma-2-27b-it",
 					"name": "Gemma 2 27B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-07-13"
 				},
 				{
 					"id": "google/gemma-3-12b-it",
 					"name": "Gemma 3 12B IT",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-12"
 				},
 				{
 					"id": "google/gemma-3-27b-it",
 					"name": "Gemma 3 27B IT",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-12"
 				},
 				{
 					"id": "google/gemma-3-4b-it",
 					"name": "Gemma 3 4B IT",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-12"
 				},
 				{
 					"id": "google/gemma-4-26b-a4b-it",
@@ -1919,7 +2186,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
 				},
 				{
 					"id": "google/gemma-4-26b-a4b-it:free",
@@ -1928,7 +2196,18 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
+				},
+				{
+					"id": "google/gemma-4-26b-a4b-it:tee",
+					"name": "Gemma 4 26B A4B  (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low"
+					],
+					"releaseDate": "2026-04-02"
 				},
 				{
 					"id": "google/gemma-4-31b-it",
@@ -1937,7 +2216,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
 				},
 				{
 					"id": "google/gemma-4-31b-it:free",
@@ -1946,25 +2226,46 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
+				},
+				{
+					"id": "google/gemma-4-31b-it:tee",
+					"name": "Gemma 4 31B (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low"
+					],
+					"releaseDate": "2026-04-02"
 				},
 				{
 					"id": "google/lyria-3-clip-preview",
 					"name": "Lyria 3 Clip Preview",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-25"
 				},
 				{
 					"id": "google/lyria-3-pro-preview",
 					"name": "Lyria 3 Pro Preview",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-25"
+				},
+				{
+					"id": "google/lyria-4",
+					"name": "Lyria 4",
+					"imageInput": false,
+					"reasoning": [],
+					"releaseDate": "2026-12-15"
 				},
 				{
 					"id": "gryphe/mythomax-l2-13b",
 					"name": "MythoMax L2 13B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2023-08-10"
 				},
 				{
 					"id": "ibm-granite/granite-4.2-8b",
@@ -1974,7 +2275,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-25"
 				},
 				{
 					"id": "inclusionai/ling-3.0-flash",
@@ -1983,25 +2285,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
-				},
-				{
-					"id": "inclusionai/ling-3.0-flash-vl",
-					"name": "Ling 3.0 Flash VL",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low"
-					]
-				},
-				{
-					"id": "inclusionai/ling-3.0-tiny",
-					"name": "Ling 3.0 Tiny",
-					"imageInput": false,
-					"reasoning": [
-						"none",
-						"low"
-					]
+					],
+					"releaseDate": "2026-07-23"
 				},
 				{
 					"id": "inclusionai/ling-3.1-flash",
@@ -2010,7 +2295,18 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-09-29"
+				},
+				{
+					"id": "inclusionai/ling-3.2-air",
+					"name": "Ling 3.2 Air",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low"
+					],
+					"releaseDate": "2026-11-24"
 				},
 				{
 					"id": "inclusionai/ling-3.2-flash",
@@ -2019,7 +2315,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-11-05"
 				},
 				{
 					"id": "inclusionai/lingsante-3.1-air-vl",
@@ -2028,19 +2325,22 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-11-19"
 				},
 				{
 					"id": "inference-net/schematron-v2-small",
 					"name": "Schematron V2 Small",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-04-16"
 				},
 				{
 					"id": "inference-net/schematron-v2-turbo",
 					"name": "Schematron V2 Turbo",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-04-16"
 				},
 				{
 					"id": "kt/midm-k-3.0-pro",
@@ -2049,67 +2349,71 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-11-05"
 				},
 				{
 					"id": "liquid/lfm-2.5-24b-a2b",
 					"name": "LFM2.5-24B-A2B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-10-13"
 				},
 				{
 					"id": "liquid/lfm-3-1.7b",
 					"name": "LFM3-1.7B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-10-27"
 				},
 				{
 					"id": "liquid/lfm-3-1.7b:free",
 					"name": "LFM3-1.7B (free)",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "mancer/weaver",
-					"name": "Weaver (alpha)",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-10-27"
 				},
 				{
 					"id": "meta-llama/llama-3.1-70b-instruct",
 					"name": "Llama-3.1-70B-Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-07-23"
 				},
 				{
 					"id": "meta-llama/llama-3.1-8b-instruct",
 					"name": "Llama-3.1-8B-Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-07-23"
 				},
 				{
 					"id": "meta-llama/llama-3.2-3b-instruct",
 					"name": "Llama 3.2 3B Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-09-25"
 				},
 				{
 					"id": "meta-llama/llama-3.3-70b-instruct",
 					"name": "Llama-3.3-70B-Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-12-06"
 				},
 				{
 					"id": "meta-llama/llama-4-maverick",
 					"name": "Llama 4 Maverick",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-05"
 				},
 				{
 					"id": "meta-llama/llama-4-scout",
 					"name": "Llama 4 Scout",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-05"
 				},
 				{
 					"id": "meta/muse-ember",
@@ -2121,7 +2425,21 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-09"
+				},
+				{
+					"id": "meta/muse-ember-1.1:free",
+					"name": "Muse Ember 1.1 (free)",
+					"imageInput": true,
+					"reasoning": [
+						"minimal",
+						"low",
+						"medium",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-08"
 				},
 				{
 					"id": "meta/muse-glimmer-30b",
@@ -2132,7 +2450,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-08-10"
 				},
 				{
 					"id": "meta/muse-spark-1.1",
@@ -2144,7 +2463,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-08"
 				},
 				{
 					"id": "meta/muse-spark-1.2",
@@ -2156,7 +2476,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-08-05"
 				},
 				{
 					"id": "meta/muse-spark-1.2-contributor",
@@ -2168,7 +2489,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-08-21"
 				},
 				{
 					"id": "meta/muse-spark-1.3",
@@ -2180,7 +2502,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-02"
 				},
 				{
 					"id": "meta/muse-spark-1.3-contributor",
@@ -2192,7 +2515,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-02"
 				},
 				{
 					"id": "meta/muse-spark-open",
@@ -2203,7 +2527,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-15"
 				},
 				{
 					"id": "meta/muse-wonder",
@@ -2215,25 +2540,29 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-12"
 				},
 				{
 					"id": "microsoft/phi-4",
-					"name": "Phi 4",
+					"name": "Phi-4",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-12-12"
 				},
 				{
 					"id": "minimax/minimax-m2.5",
 					"name": "MiniMax-M2.5",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-02-12"
 				},
 				{
 					"id": "minimax/minimax-m2.7",
 					"name": "MiniMax-M2.7",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-18"
 				},
 				{
 					"id": "minimax/minimax-m3",
@@ -2242,7 +2571,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-06-01"
 				},
 				{
 					"id": "minimax/minimax-m3.1-flash",
@@ -2253,55 +2583,55 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-19"
+				},
+				{
+					"id": "minimax/minimax-m4",
+					"name": "MiniMax-M4",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-03"
 				},
 				{
 					"id": "mistralai/codestral-2508",
 					"name": "Codestral 25.08",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "mistralai/devstral-2512",
-					"name": "Devstral 2",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-30"
 				},
 				{
 					"id": "mistralai/ministral-14b-2512",
 					"name": "Ministral 3 14B 2512",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-02"
 				},
 				{
 					"id": "mistralai/ministral-3b-2512",
 					"name": "Ministral 3 3B 2512",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-02"
 				},
 				{
 					"id": "mistralai/ministral-8b-2512",
 					"name": "Ministral 3 8B 2512",
 					"imageInput": true,
-					"reasoning": []
-				},
-				{
-					"id": "mistralai/mistral-large",
-					"name": "Mistral Large",
-					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "mistralai/mistral-large-2407",
-					"name": "Mistral Large 2407",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-02"
 				},
 				{
 					"id": "mistralai/mistral-large-2512",
 					"name": "Mistral Large 3",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-02"
 				},
 				{
 					"id": "mistralai/mistral-large-4-0",
@@ -2311,7 +2641,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-10-05"
 				},
 				{
 					"id": "mistralai/mistral-medium-3-5",
@@ -2320,25 +2651,22 @@
 					"reasoning": [
 						"none",
 						"high"
-					]
+					],
+					"releaseDate": "2026-04-28"
 				},
 				{
 					"id": "mistralai/mistral-nemo",
 					"name": "Mistral Nemo",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "mistralai/mistral-saba",
-					"name": "Saba",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-07-18"
 				},
 				{
 					"id": "mistralai/mistral-small-24b-instruct-2501",
 					"name": "Mistral Small 3",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-01-30"
 				},
 				{
 					"id": "mistralai/mistral-small-2603",
@@ -2347,67 +2675,36 @@
 					"reasoning": [
 						"none",
 						"high"
-					]
+					],
+					"releaseDate": "2026-03-16"
 				},
 				{
 					"id": "mistralai/mistral-small-3.1-24b-instruct",
 					"name": "Mistral Small 3.1 24B",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-17"
 				},
 				{
 					"id": "mistralai/mistral-small-3.2-24b-instruct",
 					"name": "Mistral Small 3.2 24B",
 					"imageInput": true,
-					"reasoning": []
-				},
-				{
-					"id": "mistralai/mixtral-8x22b-instruct",
-					"name": "Mixtral 8x22B Instruct",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-06-20"
 				},
 				{
 					"id": "mistralai/pixtral-large-2502",
 					"name": "Pixtral Large (25.02)",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-08"
 				},
 				{
 					"id": "mistralai/voxtral-small-24b-2507",
 					"name": "Voxtral Small 24B 2507",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "moondream/moondream3-preview",
-					"name": "Moondream 3 Preview",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low"
-					]
-				},
-				{
-					"id": "moondream/moondream3.1-9b-a2b",
-					"name": "Moondream 3.1",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low"
-					]
-				},
-				{
-					"id": "moonshotai/kimi-k2",
-					"name": "Kimi K2 0711",
-					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "moonshotai/kimi-k2-0905",
-					"name": "Kimi K2 Instruct 0905",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-15"
 				},
 				{
 					"id": "moonshotai/kimi-k2.5",
@@ -2416,7 +2713,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-01-27"
 				},
 				{
 					"id": "moonshotai/kimi-k2.6",
@@ -2425,13 +2723,15 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-20"
 				},
 				{
 					"id": "moonshotai/kimi-k2.7-code",
 					"name": "Kimi K2.7 Code",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-06-12"
 				},
 				{
 					"id": "moonshotai/kimi-k3",
@@ -2441,7 +2741,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-16"
 				},
 				{
 					"id": "moonshotai/kimi-k3.1-pro",
@@ -2451,19 +2752,22 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-10-23"
 				},
 				{
 					"id": "morph/morph-v3-fast",
 					"name": "Morph V3 Fast",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-07"
 				},
 				{
 					"id": "morph/morph-v3-large",
 					"name": "Morph V3 Large",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-07"
 				},
 				{
 					"id": "motif-technologies/motif-3",
@@ -2472,36 +2776,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
-				},
-				{
-					"id": "nex-agi/nex-n2.5-mini",
-					"name": "Nex-N2.5-Mini",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"medium",
-						"high"
-					]
-				},
-				{
-					"id": "nex-agi/nex-n2.5-pro",
-					"name": "Nex-N2.5-Pro",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"medium",
-						"high"
-					]
-				},
-				{
-					"id": "nex-agi/nex-n2.6",
-					"name": "Nex-N2.6",
-					"imageInput": true,
-					"reasoning": [
-						"medium",
-						"high"
-					]
+					],
+					"releaseDate": "2026-11-02"
 				},
 				{
 					"id": "nousresearch/hermes-4-405b",
@@ -2510,7 +2786,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-08-26"
 				},
 				{
 					"id": "nvidia/nemotron-3-nano-30b-a3b",
@@ -2519,7 +2796,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-12-15"
 				},
 				{
 					"id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
@@ -2530,7 +2808,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-04-28"
 				},
 				{
 					"id": "nvidia/nemotron-3-super-120b-a12b",
@@ -2541,7 +2820,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-03-11"
 				},
 				{
 					"id": "nvidia/nemotron-3-ultra-550b-a55b",
@@ -2552,7 +2832,8 @@
 						"medium",
 						"high",
 						"low"
-					]
+					],
+					"releaseDate": "2026-06-04"
 				},
 				{
 					"id": "nvidia/nemotron-3-ultra-550b-a55b:free",
@@ -2563,7 +2844,8 @@
 						"medium",
 						"high",
 						"low"
-					]
+					],
+					"releaseDate": "2026-06-04"
 				},
 				{
 					"id": "nvidia/nemotron-3.5-lightning",
@@ -2572,7 +2854,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-08-11"
 				},
 				{
 					"id": "nvidia/nemotron-3.5-lightning:free",
@@ -2581,7 +2864,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-08-11"
 				},
 				{
 					"id": "nvidia/nemotron-3.5-super-vl",
@@ -2590,7 +2874,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-10-15"
 				},
 				{
 					"id": "nvidia/nemotron-3.5-super-vl:free",
@@ -2599,79 +2884,71 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
-				},
-				{
-					"id": "openai/gpt-3.5-turbo-0613",
-					"name": "GPT-3.5 Turbo (older v0613)",
-					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "openai/gpt-3.5-turbo-16k",
-					"name": "GPT-3.5 Turbo 16k",
-					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "openai/gpt-4",
-					"name": "GPT-4",
-					"imageInput": false,
-					"reasoning": []
+					],
+					"releaseDate": "2026-10-15"
 				},
 				{
 					"id": "openai/gpt-4.1",
 					"name": "GPT-4.1",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-14"
 				},
 				{
 					"id": "openai/gpt-4.1-mini",
 					"name": "GPT-4.1 mini",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-14"
 				},
 				{
 					"id": "openai/gpt-4.1-nano",
 					"name": "GPT-4.1 nano",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-14"
 				},
 				{
 					"id": "openai/gpt-4o",
 					"name": "GPT-4o",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-05-13"
 				},
 				{
 					"id": "openai/gpt-4o-2024-05-13",
 					"name": "GPT-4o (2024-05-13)",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-05-13"
 				},
 				{
 					"id": "openai/gpt-4o-2024-08-06",
 					"name": "GPT-4o (2024-08-06)",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-08-06"
 				},
 				{
 					"id": "openai/gpt-4o-2024-11-20",
 					"name": "GPT-4o (2024-11-20)",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-11-20"
 				},
 				{
 					"id": "openai/gpt-4o-mini",
 					"name": "GPT-4o mini",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-07-18"
 				},
 				{
 					"id": "openai/gpt-4o-mini-2024-07-18",
 					"name": "GPT-4o-mini (2024-07-18)",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-07-18"
 				},
 				{
 					"id": "openai/gpt-5",
@@ -2682,7 +2959,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-08-07"
 				},
 				{
 					"id": "openai/gpt-5-mini",
@@ -2693,7 +2971,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-08-07"
 				},
 				{
 					"id": "openai/gpt-5-nano",
@@ -2704,15 +2983,8 @@
 						"low",
 						"medium",
 						"high"
-					]
-				},
-				{
-					"id": "openai/gpt-5-pro",
-					"name": "GPT-5 Pro",
-					"imageInput": true,
-					"reasoning": [
-						"high"
-					]
+					],
+					"releaseDate": "2025-08-07"
 				},
 				{
 					"id": "openai/gpt-5.1",
@@ -2723,7 +2995,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-11-13"
 				},
 				{
 					"id": "openai/gpt-5.1-codex",
@@ -2733,7 +3006,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-11-13"
 				},
 				{
 					"id": "openai/gpt-5.1-codex-max",
@@ -2744,7 +3018,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2025-11-13"
 				},
 				{
 					"id": "openai/gpt-5.1-codex-mini",
@@ -2754,7 +3029,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-11-13"
 				},
 				{
 					"id": "openai/gpt-5.2",
@@ -2766,7 +3042,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2025-12-11"
 				},
 				{
 					"id": "openai/gpt-5.2-codex",
@@ -2777,7 +3054,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2025-12-11"
 				},
 				{
 					"id": "openai/gpt-5.2-pro",
@@ -2787,7 +3065,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2025-12-11"
 				},
 				{
 					"id": "openai/gpt-5.3-codex",
@@ -2799,7 +3078,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-02-05"
 				},
 				{
 					"id": "openai/gpt-5.4",
@@ -2811,7 +3091,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-05"
 				},
 				{
 					"id": "openai/gpt-5.4-mini",
@@ -2823,7 +3104,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-17"
 				},
 				{
 					"id": "openai/gpt-5.4-nano",
@@ -2835,7 +3117,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-17"
 				},
 				{
 					"id": "openai/gpt-5.4-pro",
@@ -2845,7 +3128,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-05"
 				},
 				{
 					"id": "openai/gpt-5.5",
@@ -2857,7 +3141,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-23"
 				},
 				{
 					"id": "openai/gpt-5.5-pro",
@@ -2867,7 +3152,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-04-23"
 				},
 				{
 					"id": "openai/gpt-5.6-luna",
@@ -2879,7 +3165,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "openai/gpt-5.6-luna-pro",
@@ -2891,7 +3178,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "openai/gpt-5.6-sol",
@@ -2903,7 +3191,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "openai/gpt-5.6-sol-pro",
@@ -2915,7 +3204,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "openai/gpt-5.6-terra",
@@ -2927,7 +3217,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "openai/gpt-5.6-terra-pro",
@@ -2939,7 +3230,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-07-09"
 				},
 				{
 					"id": "openai/gpt-6-astra",
@@ -2950,7 +3242,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-04"
 				},
 				{
 					"id": "openai/gpt-6-astra-pro",
@@ -2961,7 +3254,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-04"
 				},
 				{
 					"id": "openai/gpt-6-luna",
@@ -2973,7 +3267,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "openai/gpt-6-luna-pro",
@@ -2985,7 +3280,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "openai/gpt-6-sol",
@@ -2997,7 +3293,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "openai/gpt-6-sol-pro",
@@ -3009,7 +3306,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "openai/gpt-6.1-sol",
@@ -3020,7 +3318,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-29"
 				},
 				{
 					"id": "openai/gpt-6.1-sol-pro",
@@ -3031,7 +3330,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-29"
 				},
 				{
 					"id": "openai/gpt-6.1-terra",
@@ -3043,7 +3343,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-26"
 				},
 				{
 					"id": "openai/gpt-6.1-terra-pro",
@@ -3054,7 +3355,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-26"
 				},
 				{
 					"id": "openai/gpt-6.2-astra",
@@ -3065,7 +3367,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-17"
 				},
 				{
 					"id": "openai/gpt-6.2-astra-pro",
@@ -3076,7 +3379,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-17"
 				},
 				{
 					"id": "openai/gpt-6.2-sol",
@@ -3087,7 +3391,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-17"
 				},
 				{
 					"id": "openai/gpt-6.2-sol-pro",
@@ -3098,25 +3403,41 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-17"
+				},
+				{
+					"id": "openai/gpt-6.3-astra",
+					"name": "GPT-6.3 Astra",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"medium",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-11"
 				},
 				{
 					"id": "openai/gpt-audio",
 					"name": "GPT-Audio",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-08-28"
 				},
 				{
 					"id": "openai/gpt-audio-mini",
 					"name": "GPT-Audio Mini",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-10-06"
 				},
 				{
 					"id": "openai/gpt-chat-latest",
 					"name": "GPT Chat Latest",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-05-05"
 				},
 				{
 					"id": "openai/gpt-oss-120b",
@@ -3126,7 +3447,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-08-05"
 				},
 				{
 					"id": "openai/gpt-oss-20b",
@@ -3136,7 +3458,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2025-08-05"
 				},
 				{
 					"id": "openai/gpt-oss-safeguard-20b",
@@ -3146,55 +3469,36 @@
 						"low",
 						"medium",
 						"high"
-					]
-				},
-				{
-					"id": "openai/o3",
-					"name": "o3",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low"
-					]
-				},
-				{
-					"id": "openai/o3-pro",
-					"name": "o3-pro",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"low"
-					]
+					],
+					"releaseDate": "2025-10-29"
 				},
 				{
 					"id": "openrouter/auto",
 					"name": "Auto Router",
 					"imageInput": true,
-					"reasoning": []
-				},
-				{
-					"id": "openrouter/bodybuilder",
-					"name": "Body Builder (beta)",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2023-11-08"
 				},
 				{
 					"id": "openrouter/free",
 					"name": "Free Models Router",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-02-01"
 				},
 				{
 					"id": "openrouter/fusion",
 					"name": "Fusion",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-06-13"
 				},
 				{
 					"id": "openrouter/pareto-code",
 					"name": "Pareto Code Router",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-04-21"
 				},
 				{
 					"id": "particle-ai/particle-1",
@@ -3207,20 +3511,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
-				},
-				{
-					"id": "particle-ai/particle-1:free",
-					"name": "Particle-1 (free)",
-					"imageInput": true,
-					"reasoning": [
-						"none",
-						"minimal",
-						"low",
-						"medium",
-						"high",
-						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-28"
 				},
 				{
 					"id": "perceptron/perceptron-mk1",
@@ -3229,7 +3521,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-05-12"
 				},
 				{
 					"id": "perceptron/perceptron-mk1.5",
@@ -3241,25 +3534,29 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-25"
 				},
 				{
 					"id": "perplexity/sonar",
 					"name": "Sonar",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-01-27"
 				},
 				{
 					"id": "perplexity/sonar-pro",
 					"name": "Sonar Pro",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-07"
 				},
 				{
 					"id": "perplexity/sonar-pro-search",
 					"name": "Sonar Pro Search",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-10-30"
 				},
 				{
 					"id": "perplexity/sonar-reasoning-pro",
@@ -3268,7 +3565,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-03-07"
 				},
 				{
 					"id": "prism-ml/ternary-bonsai-2-27b",
@@ -3278,7 +3576,8 @@
 						"none",
 						"medium",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-18"
 				},
 				{
 					"id": "prism-ml/ternary-bonsai-2-9b",
@@ -3287,31 +3586,36 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-10-16"
 				},
 				{
 					"id": "qwen/qwen-2.5-72b-instruct",
 					"name": "Qwen2.5 72B Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-09-19"
 				},
 				{
 					"id": "qwen/qwen-2.5-coder-32b-instruct",
 					"name": "Qwen2.5-Coder-32B-Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-11-12"
 				},
 				{
 					"id": "qwen/qwen-plus",
 					"name": "Qwen Plus",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-01-25"
 				},
 				{
 					"id": "qwen/qwen2.5-vl-72b-instruct",
 					"name": "Qwen2.5-VL 72B Instruct",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-01-26"
 				},
 				{
 					"id": "qwen/qwen3-14b",
@@ -3320,13 +3624,15 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-04-28"
 				},
 				{
 					"id": "qwen/qwen3-235b-a22b-2507",
 					"name": "Qwen3 235B A22B Instruct 2507",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-21"
 				},
 				{
 					"id": "qwen/qwen3-30b-a3b",
@@ -3335,13 +3641,15 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-04-28"
 				},
 				{
 					"id": "qwen/qwen3-30b-a3b-instruct-2507",
 					"name": "Qwen3 30B-A3B Instruct 2507",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-28"
 				},
 				{
 					"id": "qwen/qwen3-32b",
@@ -3350,55 +3658,64 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-04-28"
 				},
 				{
 					"id": "qwen/qwen3-coder",
 					"name": "Qwen3 Coder 480B A35B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-22"
 				},
 				{
 					"id": "qwen/qwen3-coder-30b-a3b-instruct",
 					"name": "Qwen3-Coder 30B-A3B Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-31"
 				},
 				{
 					"id": "qwen/qwen3-coder-flash",
 					"name": "Qwen3 Coder Flash",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-28"
 				},
 				{
 					"id": "qwen/qwen3-coder-next",
 					"name": "Qwen3 Coder Next",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-02-03"
 				},
 				{
 					"id": "qwen/qwen3-next-80b-a3b-instruct",
 					"name": "Qwen3-Next 80B-A3B Instruct",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-09"
 				},
 				{
 					"id": "qwen/qwen3-vl-235b-a22b-instruct",
 					"name": "Qwen3 VL 235B A22B Instruct",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-09-23"
 				},
 				{
 					"id": "qwen/qwen3-vl-30b-a3b-instruct",
 					"name": "Qwen3 VL 30B A3B Instruct",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-10-04"
 				},
 				{
 					"id": "qwen/qwen3-vl-8b-instruct",
 					"name": "Qwen3 VL 8B Instruct",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-10-15"
 				},
 				{
 					"id": "qwen/qwen3.5-122b-a10b",
@@ -3407,7 +3724,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-23"
 				},
 				{
 					"id": "qwen/qwen3.5-27b",
@@ -3416,7 +3734,18 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-23"
+				},
+				{
+					"id": "qwen/qwen3.5-27b:tee",
+					"name": "Qwen3.5-27B (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low"
+					],
+					"releaseDate": "2026-02-23"
 				},
 				{
 					"id": "qwen/qwen3.5-35b-a3b",
@@ -3425,7 +3754,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-23"
 				},
 				{
 					"id": "qwen/qwen3.5-397b-a17b",
@@ -3434,7 +3764,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-15"
 				},
 				{
 					"id": "qwen/qwen3.5-9b",
@@ -3443,7 +3774,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-23"
 				},
 				{
 					"id": "qwen/qwen3.5-flash-02-23",
@@ -3452,7 +3784,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-25"
 				},
 				{
 					"id": "qwen/qwen3.5-plus-02-15",
@@ -3461,7 +3794,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-16"
 				},
 				{
 					"id": "qwen/qwen3.5-plus-20260420",
@@ -3470,7 +3804,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-27"
 				},
 				{
 					"id": "qwen/qwen3.6-27b",
@@ -3479,7 +3814,18 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-22"
+				},
+				{
+					"id": "qwen/qwen3.6-27b:tee",
+					"name": "Qwen3.6 27B (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low"
+					],
+					"releaseDate": "2026-04-22"
 				},
 				{
 					"id": "qwen/qwen3.6-35b-a3b",
@@ -3488,7 +3834,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-17"
 				},
 				{
 					"id": "qwen/qwen3.6-flash",
@@ -3497,7 +3844,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-27"
 				},
 				{
 					"id": "qwen/qwen3.6-plus",
@@ -3506,7 +3854,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
 				},
 				{
 					"id": "qwen/qwen3.7-flash",
@@ -3517,7 +3866,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-15"
 				},
 				{
 					"id": "qwen/qwen3.7-max",
@@ -3526,7 +3876,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-05-21"
 				},
 				{
 					"id": "qwen/qwen3.7-plus",
@@ -3535,7 +3886,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-06-02"
 				},
 				{
 					"id": "qwen/qwen3.8-2.4t-a95b",
@@ -3545,7 +3897,8 @@
 						"low",
 						"medium",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-08-12"
 				},
 				{
 					"id": "qwen/qwen3.8-27b",
@@ -3556,7 +3909,20 @@
 						"low",
 						"medium",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-08-14"
+				},
+				{
+					"id": "qwen/qwen3.8-27b:tee",
+					"name": "Qwen3.8 27B (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"medium",
+						"xhigh"
+					],
+					"releaseDate": "2026-08-14"
 				},
 				{
 					"id": "qwen/qwen3.8-flash",
@@ -3567,7 +3933,20 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-26"
+				},
+				{
+					"id": "qwen/qwen3.8-flash-next",
+					"name": "Qwen3.8 Flash Next",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"medium",
+						"high"
+					],
+					"releaseDate": "2026-08-27"
 				},
 				{
 					"id": "qwen/qwen3.8-max-0902",
@@ -3579,7 +3958,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-02"
 				},
 				{
 					"id": "qwen/qwen3.8-max-prime",
@@ -3591,7 +3971,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-23"
 				},
 				{
 					"id": "qwen/qwen3.8-omni-flash",
@@ -3602,7 +3983,32 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-17"
+				},
+				{
+					"id": "qwen/qwen4-35b-a3b",
+					"name": "Qwen4 35B-A3B",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-04"
+				},
+				{
+					"id": "qwen/qwen4-35b-a3b:tee",
+					"name": "Qwen4 35B A3B (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"low",
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-04"
 				},
 				{
 					"id": "qwen/qwen4-max",
@@ -3613,24 +4019,27 @@
 						"low",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-16"
 				},
 				{
 					"id": "radixark/daisyrose-27b",
-					"name": "DaisyRose 27B",
+					"name": "DaisyRose-27B",
 					"imageInput": true,
 					"reasoning": [
 						"none",
 						"low",
 						"medium",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-18"
 				},
 				{
-					"id": "recursive/flint-v1.0:free",
-					"name": "Flint (free)",
+					"id": "recursive/flint-v1.1:free",
+					"name": "Flint 1.1 (free)",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-12-02"
 				},
 				{
 					"id": "reflection/beam-1.0-501b-a23b",
@@ -3641,31 +4050,36 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-10-05"
 				},
 				{
 					"id": "rekaai/reka-edge",
 					"name": "Reka Edge",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-03-11"
 				},
 				{
 					"id": "rekaai/reka-flash-3",
 					"name": "Reka Flash 3",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-10"
 				},
 				{
 					"id": "relace/relace-apply-3",
 					"name": "Relace Apply 3",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-09-26"
 				},
 				{
 					"id": "relace/relace-search",
 					"name": "Relace Search",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-12-08"
 				},
 				{
 					"id": "ricursiveai/ripple-65b-preview",
@@ -3674,7 +4088,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-11-04"
 				},
 				{
 					"id": "sakana/fugu-max",
@@ -3683,7 +4098,8 @@
 					"reasoning": [
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-11"
 				},
 				{
 					"id": "sakana/fugu-ultra",
@@ -3692,7 +4108,8 @@
 					"reasoning": [
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-06-15"
 				},
 				{
 					"id": "sakana/fugu-ultra-v2",
@@ -3701,7 +4118,8 @@
 					"reasoning": [
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-11"
 				},
 				{
 					"id": "sakana/sakana-namazu",
@@ -3710,31 +4128,43 @@
 					"reasoning": [
 						"none",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-03"
 				},
 				{
 					"id": "sao10k/l3-lunaris-8b",
 					"name": "Llama 3 8B Lunaris",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "sao10k/l3.1-euryale-70b",
-					"name": "Llama 3.1 Euryale 70B v2.2",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-08-13"
 				},
 				{
 					"id": "scaledown/extract",
 					"name": "Extract",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-10-13"
 				},
 				{
 					"id": "scaledown/summarize",
 					"name": "Summarize",
 					"imageInput": true,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-10-13"
+				},
+				{
+					"id": "scaledown/toolcall-fast:free",
+					"name": "Toolcall Fast (free)",
+					"imageInput": false,
+					"reasoning": [],
+					"releaseDate": "2026-12-15"
+				},
+				{
+					"id": "scaledown/toolcall:free",
+					"name": "Toolcall (free)",
+					"imageInput": false,
+					"reasoning": [],
+					"releaseDate": "2026-12-01"
 				},
 				{
 					"id": "stepfun/step-3.7-flash",
@@ -3744,45 +4174,41 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-05-29"
 				},
 				{
-					"id": "stepfun/step-5-preview",
-					"name": "Step 5 Preview",
+					"id": "stepfun/step-5",
+					"name": "Step 5",
 					"imageInput": true,
 					"reasoning": [
 						"low",
 						"medium",
-						"high"
-					]
+						"high",
+						"xhigh"
+					],
+					"releaseDate": "2026-12-01"
 				},
 				{
 					"id": "tencent/hy-mt2-1.8b",
 					"name": "Hy-MT2-1.8B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-05-21"
 				},
 				{
 					"id": "tencent/hy-mt2-30b-a3b",
 					"name": "Hy-MT2-30B-A3B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2026-05-21"
 				},
 				{
 					"id": "tencent/hy-mt2-7b",
 					"name": "Hy-MT2-7B",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "tencent/hy3",
-					"name": "Hy3",
-					"imageInput": false,
-					"reasoning": [
-						"none",
-						"low",
-						"high"
-					]
+					"reasoning": [],
+					"releaseDate": "2026-05-21"
 				},
 				{
 					"id": "tencent/hy4",
@@ -3792,7 +4218,8 @@
 						"none",
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-04"
 				},
 				{
 					"id": "tencent/hy4-flash",
@@ -3801,35 +4228,29 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
-				},
-				{
-					"id": "tencent/hy4-preview",
-					"name": "Hy4 preview",
-					"imageInput": false,
-					"reasoning": [
-						"none",
-						"low",
-						"high"
-					]
+					],
+					"releaseDate": "2026-11-16"
 				},
 				{
 					"id": "thedrummer/cydonia-24b-v4.1",
 					"name": "Cydonia 24B V4.1",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-09-27"
 				},
 				{
 					"id": "thedrummer/skyfall-36b-v2",
 					"name": "Skyfall 36B V2",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-03-10"
 				},
 				{
 					"id": "thedrummer/unslopnemo-12b",
 					"name": "UnslopNemo 12B",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2024-11-08"
 				},
 				{
 					"id": "thinkingmachines/inkling",
@@ -3841,7 +4262,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-15"
 				},
 				{
 					"id": "thinkingmachines/inkling-2-mini",
@@ -3853,7 +4275,21 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-20"
+				},
+				{
+					"id": "thinkingmachines/inkling-2-mini:tee",
+					"name": "Inkling 2 Mini (TEE)",
+					"imageInput": true,
+					"reasoning": [
+						"none",
+						"minimal",
+						"low",
+						"medium",
+						"high"
+					],
+					"releaseDate": "2026-11-20"
 				},
 				{
 					"id": "thinkingmachines/inkling-2-small",
@@ -3864,7 +4300,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-05"
 				},
 				{
 					"id": "thinkingmachines/inkling-small",
@@ -3876,23 +4313,19 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-30"
 				},
 				{
 					"id": "tngtech/deepseek-r1t2-chimera",
 					"name": "DeepSeek R1T2 Chimera",
 					"imageInput": false,
-					"reasoning": []
-				},
-				{
-					"id": "undi95/remm-slerp-l2-13b",
-					"name": "ReMM SLERP 13B",
-					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-07-02"
 				},
 				{
 					"id": "upstage/solar-mini-4-5",
-					"name": "Solar Mini 4.5 (Preview)",
+					"name": "Solar Mini 4.5",
 					"imageInput": false,
 					"reasoning": [
 						"none",
@@ -3901,20 +4334,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
-				},
-				{
-					"id": "upstage/solar-mini4",
-					"name": "Solar Mini 4",
-					"imageInput": false,
-					"reasoning": [
-						"none",
-						"minimal",
-						"low",
-						"medium",
-						"high",
-						"xhigh"
-					]
+					],
+					"releaseDate": "2026-12-03"
 				},
 				{
 					"id": "upstage/solar-pro-4-contributor",
@@ -3927,7 +4348,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-11-24"
 				},
 				{
 					"id": "upstage/solar-pro4",
@@ -3940,13 +4362,15 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-08-06"
 				},
 				{
 					"id": "writer/palmyra-x5",
 					"name": "Palmyra X5",
 					"imageInput": false,
-					"reasoning": []
+					"reasoning": [],
+					"releaseDate": "2025-04-28"
 				},
 				{
 					"id": "x-ai/grok-4.20",
@@ -3955,7 +4379,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-03-31"
 				},
 				{
 					"id": "x-ai/grok-4.20-multi-agent",
@@ -3966,7 +4391,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-03-09"
 				},
 				{
 					"id": "x-ai/grok-4.3",
@@ -3977,7 +4403,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-04-17"
 				},
 				{
 					"id": "x-ai/grok-4.5",
@@ -3987,7 +4414,8 @@
 						"low",
 						"medium",
 						"high"
-					]
+					],
+					"releaseDate": "2026-07-08"
 				},
 				{
 					"id": "x-ai/grok-4.6",
@@ -3998,7 +4426,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-08-12"
 				},
 				{
 					"id": "x-ai/grok-4.7",
@@ -4009,7 +4438,8 @@
 						"medium",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-09-21"
 				},
 				{
 					"id": "xiaomi/mimo-v2.6-flash",
@@ -4018,7 +4448,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "xiaomi/mimo-v2.6-flash-mopd",
@@ -4027,7 +4458,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-09-27"
 				},
 				{
 					"id": "xiaomi/mimo-v2.6-pro",
@@ -4036,7 +4468,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "xiaomi/mimo-v2.6-pro-ultraspeed",
@@ -4045,7 +4478,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-09-22"
 				},
 				{
 					"id": "z-ai/glm-4.5",
@@ -4054,7 +4488,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-07-28"
 				},
 				{
 					"id": "z-ai/glm-4.5-air",
@@ -4063,7 +4498,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-07-28"
 				},
 				{
 					"id": "z-ai/glm-4.5v",
@@ -4072,7 +4508,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-08-11"
 				},
 				{
 					"id": "z-ai/glm-4.6",
@@ -4081,7 +4518,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-09-30"
 				},
 				{
 					"id": "z-ai/glm-4.6v",
@@ -4090,7 +4528,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-12-08"
 				},
 				{
 					"id": "z-ai/glm-4.7",
@@ -4099,7 +4538,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2025-12-22"
 				},
 				{
 					"id": "z-ai/glm-4.7-flash",
@@ -4108,7 +4548,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-01-19"
 				},
 				{
 					"id": "z-ai/glm-5",
@@ -4117,7 +4558,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-02-12"
 				},
 				{
 					"id": "z-ai/glm-5-turbo",
@@ -4126,7 +4568,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-03-15"
 				},
 				{
 					"id": "z-ai/glm-5.1",
@@ -4135,7 +4578,18 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-07"
+				},
+				{
+					"id": "z-ai/glm-5.1:tee",
+					"name": "GLM 5.1 (TEE)",
+					"imageInput": false,
+					"reasoning": [
+						"none",
+						"low"
+					],
+					"releaseDate": "2026-04-07"
 				},
 				{
 					"id": "z-ai/glm-5.2",
@@ -4145,7 +4599,8 @@
 						"none",
 						"high",
 						"xhigh"
-					]
+					],
+					"releaseDate": "2026-06-16"
 				},
 				{
 					"id": "z-ai/glm-5.3",
@@ -4154,7 +4609,8 @@
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-14"
 				},
 				{
 					"id": "z-ai/glm-5.3-flash",
@@ -4163,16 +4619,28 @@
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-26"
 				},
 				{
-					"id": "z-ai/glm-5.3-flashx",
-					"name": "GLM 5.3 FlashX",
+					"id": "z-ai/glm-5.3-flash:tee",
+					"name": "GLM 5.3 Flash (TEE)",
 					"imageInput": true,
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-08-26"
+				},
+				{
+					"id": "z-ai/glm-5.3-flashx",
+					"name": "GLM-5.3-FlashX",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-09-18"
 				},
 				{
 					"id": "z-ai/glm-5.3-flashx-legal",
@@ -4181,7 +4649,8 @@
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-11-02"
 				},
 				{
 					"id": "z-ai/glm-5.3-prime",
@@ -4190,7 +4659,28 @@
 					"reasoning": [
 						"low",
 						"high"
-					]
+					],
+					"releaseDate": "2026-09-23"
+				},
+				{
+					"id": "z-ai/glm-5.3:free",
+					"name": "GLM 5.3 (free)",
+					"imageInput": false,
+					"reasoning": [
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-08-14"
+				},
+				{
+					"id": "z-ai/glm-5.4",
+					"name": "GLM-5.4",
+					"imageInput": true,
+					"reasoning": [
+						"low",
+						"high"
+					],
+					"releaseDate": "2026-11-23"
 				},
 				{
 					"id": "z-ai/glm-5v-turbo",
@@ -4199,7 +4689,8 @@
 					"reasoning": [
 						"none",
 						"low"
-					]
+					],
+					"releaseDate": "2026-04-02"
 				}
 			]
 		}

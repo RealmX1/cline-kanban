@@ -83,14 +83,7 @@ function createDecisionForTask(taskId: string): RuntimeAgentRaisedPendingUserDec
 
 let latestPendingUserDecisionHookResult: ReturnType<typeof useAgentRaisedPendingUserDecision> | null = null;
 
-function PendingUserDecisionHookHarness(props: {
-	workspaceId: string;
-	taskId: string;
-	runtimeSessionLatestHookActivity: RuntimeTaskHookActivity | null;
-	runtimeSessionPromptSubmissionAcceptance?: Parameters<
-		typeof useAgentRaisedPendingUserDecision
-	>[0]["runtimeSessionPromptSubmissionAcceptance"];
-}) {
+function PendingUserDecisionHookHarness(props: Parameters<typeof useAgentRaisedPendingUserDecision>[0]) {
 	const result = useAgentRaisedPendingUserDecision(props);
 	latestPendingUserDecisionHookResult = result;
 	return <div data-testid="pending-decision-id">{result.decision?.decisionId ?? "none"}</div>;
@@ -1001,5 +994,263 @@ describe("useAgentRaisedPendingUserDecision 实时会话绑定", () => {
 			resolveTaskBQuery({ decisions: [createDecisionForTask("task-b")] });
 		});
 		expect(container.textContent).toBe("task-b:question-1");
+	});
+
+	it("无 Hook 的 Antigravity 会话切入/切出 user/live/question 时自动被动刷新并穿透失败退避", async () => {
+		const agyDecision: RuntimeAgentRaisedPendingUserDecision = {
+			...createDecisionForTask("task-agy"),
+			agentId: "antigravity",
+		};
+		listPendingUserDecisionsQueryMock
+			.mockRejectedValueOnce(new Error("transient timeout"))
+			.mockResolvedValueOnce({ decisions: [agyDecision] })
+			.mockResolvedValueOnce({ decisions: [] });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="agent"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind={null}
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+
+		// 相同语义字段重新渲染不应触发重复请求（防风暴）。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="agent"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind={null}
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+
+		// Antigravity 翻入 user/live/question：虽无 Hook 且处于退避窗口，仍应立即穿透退避拉取。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="user"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind="question"
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toBe("task-agy:question-1");
+
+		// 用户在终端作答后离开 question 回到 agent/live/null：立即重查并收起。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="agent"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind={null}
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(3);
+		expect(container.textContent).toBe("none");
+	});
+
+	it("Antigravity 活体停在提问选择器时默认折叠但展开后允许直接提交，并展示 Esc 提示", async () => {
+		const onAnswer = vi.fn(async () => true);
+		const agyDecision: RuntimeAgentRaisedPendingUserDecision = {
+			...createDecisionForTask("task-agy-panel"),
+			agentId: "antigravity",
+		};
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<AgentRaisedPendingUserDecisionPanel
+					workspaceId="workspace-1"
+					decision={agyDecision}
+					isSubmitting={false}
+					onAnswer={onAnswer}
+					onDismiss={async () => true}
+					agentResponseGenerationTurnSequence={1}
+					isAgentStoppedOnThisQuestionSelectorInLiveTerminal={true}
+					isQuestionRaisedByEarlierAgentSessionIncarnation={false}
+				/>,
+			);
+		});
+		expect(container.textContent).toContain("可直接在终端作答，或展开在此作答");
+
+		const expandButton = container.querySelector<HTMLButtonElement>("button[aria-label='展开问题']");
+		expect(expandButton).not.toBeNull();
+		await act(async () => {
+			expandButton?.click();
+		});
+		expect(container.textContent).toContain("提交后会先在终端里按 Esc 关闭提问选择器");
+		const submitButton = Array.from(container.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("提交回答"),
+		);
+		expect(submitButton?.disabled).toBe(false);
+	});
+
+	it("同态（user/live/question）下账本修订号变化时立即刷新切换到新题，且旧投递失败记录不遮挡新待答问题", async () => {
+		const failedOldDecision: RuntimeAgentRaisedPendingUserDecision = {
+			...createDecisionForTask("task-agy-rev"),
+			decisionId: "task-agy-rev:q1",
+			agentId: "antigravity",
+			answerDeliveryState: "delivery_failed",
+			recordedAnswerQuestionAnswers: [
+				{ decisionQuestionId: "question-0", selectedOptionIds: ["option-0"], freeformText: null },
+			],
+		};
+		const freshPendingDecision: RuntimeAgentRaisedPendingUserDecision = {
+			...createDecisionForTask("task-agy-rev"),
+			decisionId: "task-agy-rev:q2",
+			agentId: "antigravity",
+		};
+		listPendingUserDecisionsQueryMock
+			.mockResolvedValueOnce({ decisions: [failedOldDecision] })
+			.mockResolvedValueOnce({ decisions: [failedOldDecision, freshPendingDecision] });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy-rev"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="user"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind="question"
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+					runtimeSessionUserQuestionLedgerRevision="task-agy-rev:q1:answered::delivery_failed"
+				/>,
+			);
+		});
+		expect(container.textContent).toBe("task-agy-rev:q1");
+
+		// 会话 facet 仍为 user/live/question，仅账本修订号变化：立即刷新并优先展示最新未作答的 q2。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy-rev"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="user"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind="question"
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+					runtimeSessionUserQuestionLedgerRevision="task-agy-rev:q2:pending::not_answered"
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toBe("task-agy-rev:q2");
+
+		// 账本修订号从非空归零（最后待答记录在终端作答了结），即使前次拉取失败处于退避期也应穿透退避并收起。
+		listPendingUserDecisionsQueryMock
+			.mockRejectedValueOnce(new Error("transient network error"))
+			.mockResolvedValueOnce({ decisions: [] });
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy-rev"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="user"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind="review"
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+					runtimeSessionUserQuestionLedgerRevision="task-agy-rev:q2:pending:interrupted_without_answer:not_answered"
+				/>,
+			);
+		});
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-agy-rev"
+					runtimeSessionLatestHookActivity={null}
+					runtimeSessionTurnOwner="user"
+					runtimeSessionLiveness="live"
+					runtimeSessionUserTurnKind="review"
+					runtimeSessionIncarnationId="inc-1"
+					runtimeSessionNativeSessionId="native-agy-1"
+					runtimeSessionUserQuestionLedgerRevision={null}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(4);
+		expect(container.textContent).toBe("none");
+	});
+
+	it("用户绕过面板在终端推进到新回合后，延迟到达的中断标记不会反向自动弹开已折叠的面板", async () => {
+		const agyDecision: RuntimeAgentRaisedPendingUserDecision = {
+			...createDecisionForTask("task-agy-no-reopen"),
+			agentId: "antigravity",
+		};
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<AgentRaisedPendingUserDecisionPanel
+					workspaceId="workspace-1"
+					decision={agyDecision}
+					isSubmitting={false}
+					onAnswer={async () => true}
+					onDismiss={async () => true}
+					agentResponseGenerationTurnSequence={1}
+					isAgentStoppedOnThisQuestionSelectorInLiveTerminal={true}
+					isQuestionRaisedByEarlierAgentSessionIncarnation={false}
+				/>,
+			);
+		});
+		expect(container.querySelector("button[aria-label='展开问题']")).not.toBeNull();
+
+		// 用户在终端按 Esc 并发出新消息，回合号递增至 2，随后延迟对账才补回 interrupted_without_answer。
+		await act(async () => {
+			root?.render(
+				<AgentRaisedPendingUserDecisionPanel
+					workspaceId="workspace-1"
+					decision={{ ...agyDecision, nativeToolCallOutcome: "interrupted_without_answer" }}
+					isSubmitting={false}
+					onAnswer={async () => true}
+					onDismiss={async () => true}
+					agentResponseGenerationTurnSequence={2}
+					isAgentStoppedOnThisQuestionSelectorInLiveTerminal={false}
+					isQuestionRaisedByEarlierAgentSessionIncarnation={true}
+				/>,
+			);
+		});
+		// 面板必须保持折叠，绝不反向弹开挡住终端。
+		expect(container.querySelector("button[aria-label='展开问题']")).not.toBeNull();
+		expect(container.querySelector("button[aria-label='折叠问题']")).toBeNull();
 	});
 });

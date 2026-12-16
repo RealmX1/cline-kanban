@@ -91,6 +91,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.prepareTaskMainSessionHandover": read(),
 	"runtime.getTaskMainSessionHandoverStatus": read(),
 	"runtime.getTaskRvfHistory": read(),
+	"runtime.getTaskLongRunningProgressSnapshot": read(),
 	"runtime.listAgentRaisedPendingUserDecisions": read(),
 	"runtime.listAgentRaisedUserDecisionHistoryForTask": read(),
 	"runtime.isTaskParkedAwaitingDispatchedBackgroundWork": read(),

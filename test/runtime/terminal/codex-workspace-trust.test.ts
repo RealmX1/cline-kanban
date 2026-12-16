@@ -81,7 +81,7 @@ afterEach(() => {
 		process.env.HOME = originalHome;
 	}
 	if (tempHome) {
-		rmSync(tempHome, { recursive: true, force: true });
+		rmSync(tempHome, { recursive: true, force: true, maxRetries: 15, retryDelay: 300 });
 		tempHome = null;
 	}
 });

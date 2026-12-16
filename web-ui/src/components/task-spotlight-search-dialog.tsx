@@ -17,6 +17,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import type { TaskSpotlightSearchController } from "@/hooks/use-task-spotlight-search-controller";
 import { useTextInputValueCommittedAfterImeCompositionEnds } from "@/hooks/use-text-input-value-committed-after-ime-composition-ends";
+import { spotlightDocumentKey } from "@/search/spotlight-device-tasks";
 import type { TaskBoardSearchMode, TaskSearchMatchedTextFieldScope } from "@/search/task-board-search";
 import { TASK_SEARCH_RESULT_SORT_ORDER_OPTIONS } from "@/search/task-search-result-ordering";
 import type { TaskBoardSemanticSearchStatus } from "@/search/use-task-board-search";
@@ -110,6 +111,11 @@ export function TaskSpotlightSearchDialog({
 		toggleFieldVisibility,
 		includeOtherProjects,
 		setIncludeOtherProjects,
+		hasOtherDevices,
+		includeOtherDevices,
+		setIncludeOtherDevices,
+		unavailableDeviceNames,
+		isTaskLookupUnavailable,
 		crossProjectStatus,
 		isSearchActive,
 		isBrowsingAllTasksWithoutQuery,
@@ -282,7 +288,12 @@ export function TaskSpotlightSearchDialog({
 						/>
 						{showSemanticSpinner ? <Spinner size={14} /> : null}
 						{onAskTaskLookupAgent ? (
-							<Button size="sm" disabled={!query.trim()} onClick={() => onAskTaskLookupAgent(query)}>
+							<Button
+								size="sm"
+								title="AI 查卡仅支持本机项目"
+								disabled={!query.trim() || isTaskLookupUnavailable}
+								onClick={() => onAskTaskLookupAgent(query)}
+							>
 								AI 查卡
 							</Button>
 						) : null}
@@ -381,6 +392,28 @@ export function TaskSpotlightSearchDialog({
 								<span className="text-status-red">failed</span>
 							) : null}
 						</label>
+						{hasOtherDevices ? (
+							<label
+								htmlFor="task-spotlight-include-other-devices"
+								className={cn(
+									"flex shrink-0 cursor-pointer select-none items-center gap-1.5 text-xs text-text-secondary",
+									isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME,
+								)}
+							>
+								<RadixSwitch.Root
+									id="task-spotlight-include-other-devices"
+									checked={includeOtherDevices}
+									onCheckedChange={(checked) => {
+										setIncludeOtherDevices(checked);
+										focusInput();
+									}}
+									className="relative h-4 w-7 rounded-full bg-surface-4 outline-none data-[state=checked]:bg-accent"
+								>
+									<RadixSwitch.Thumb className="block h-3 w-3 translate-x-0.5 rounded-full bg-white transition-transform data-[state=checked]:translate-x-3.5" />
+								</RadixSwitch.Root>
+								其它设备
+							</label>
+						) : null}
 
 						<div
 							className={cn(
@@ -446,6 +479,24 @@ export function TaskSpotlightSearchDialog({
 							shouldUseMobileMinimumTouchTarget={isMobile}
 						/>
 					</div>
+
+					{(hasOtherDevices && includeOtherDevices) || isTaskLookupUnavailable ? (
+						<div role="status" className="border-b border-border px-3.5 py-1.5 text-xs text-text-tertiary">
+							{hasOtherDevices && includeOtherDevices ? (
+								<>
+									{includeOtherProjects ? "其它设备" : "同仓设备"}仅检索已加载的
+									{mode === "semantic" || matchedTextFieldScope === "prompt_only"
+										? "任务 ID"
+										: "任务 ID 和标题"}
+									。{filterSelection.lastModifiedWindow !== "any" ? "已排除修改时间未知的摘要。" : null}
+									{unavailableDeviceNames.length
+										? `${unavailableDeviceNames.join("、")} 部分或全部项目不可用。`
+										: null}
+								</>
+							) : null}
+							{isTaskLookupUnavailable ? "AI 查卡仅支持本机项目。" : null}
+						</div>
+					) : null}
 
 					{/* 最近检索过的查询串。只在空查询时占位，一开始打字这块位置就还给结果列表。
 					    每条 chip 承载「填回去重搜」与「忘掉这条」两个动作，故拆成两个并排的真按钮——按钮套按钮是非法 HTML。*/}
@@ -514,7 +565,7 @@ export function TaskSpotlightSearchDialog({
 								style={{ height: "100%" }}
 								className="min-h-[120px]"
 								data={results}
-								computeItemKey={(_, result) => `${result.document.projectId}:${result.document.taskId}`}
+								computeItemKey={(_, result) => spotlightDocumentKey(result.document)}
 								itemContent={(index, result) => {
 									const rowDisplayContext = resolveResultRowDisplayContext(result.document);
 									const timePillKind = resolveTaskSpotlightSearchResultRowTimePillKind({
@@ -529,6 +580,8 @@ export function TaskSpotlightSearchDialog({
 												isActive={index === activeIndex}
 												isCrossProject={result.document.projectId !== currentProjectId}
 												fieldVisibility={fieldVisibility}
+												deviceName={rowDisplayContext.deviceName}
+												notice={rowDisplayContext.notice}
 												effectiveAgentId={rowDisplayContext.effectiveAgentId}
 												agentLabel={rowDisplayContext.agentLabel}
 												sessionActivity={rowDisplayContext.sessionActivity}

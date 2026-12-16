@@ -62,6 +62,7 @@ export function mergeWorkPhaseGoalConversationOwnership(
 			...merged,
 			agentCurrentWorkPhaseGoal: null,
 			agentNativeCurrentWorkPhaseGoal: null,
+			agentNativePlanSnapshot: null,
 			agentCurrentWorkPhaseGoalInvalidatedAt: undefined,
 		};
 	}

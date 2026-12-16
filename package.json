@@ -47,7 +47,6 @@
   "scripts": {
     "clean": "shx rm -rf dist coverage",
     "install:all": "npm install && npm --prefix web-ui install && npm --prefix packages/desktop install",
-    "install:agent-skills": "node scripts/install-globally-invocable-cline-kanban-agent-skills.mjs",
     "prebuild": "node scripts/verify-notification-archive-native-runtime.mjs",
     "build": "npm run web:build && node scripts/build.mjs",
     "dogfood": "node scripts/dogfood.mjs",
@@ -96,7 +95,7 @@
   "license": "Apache-2.0",
   "devDependencies": {
     "@biomejs/biome": "^2.3.5",
-    "@opencode-ai/models": "0.0.150",
+    "@opencode-ai/models": "0.0.167",
     "@sentry/cli": "^3.3.3",
     "@types/better-sqlite3": "^9.6.0",
     "@types/compression": "^1.8.1",

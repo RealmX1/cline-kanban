@@ -15,6 +15,7 @@ import {
 	isCodexAwaitingInputNativeReconciliationCandidate,
 } from "../core/codex-native-direct-input-readiness";
 import {
+	type AntigravityPendingAskQuestionStep,
 	type AntigravityTranscriptTailStepObservation,
 	alignEpochMsFloorToAntigravitySecondPrecision,
 	createAntigravityTranscriptTailStepTracker,
@@ -84,7 +85,10 @@ export type NativeAgentConversationActivityReadCursor =
 			antigravityTailStepState?: {
 				highestStepIndex: number;
 				highestTurnProgressionStepIndex: number | null;
+				highestTurnProgressionObservedAtMs?: number | null;
 				observedStepIndices: number[];
+				trackedPendingAskQuestions?: AntigravityPendingAskQuestionStep[];
+				trackedPendingAskQuestionAnswerStepIndex?: number | null;
 			};
 	  }
 	| {
@@ -200,7 +204,7 @@ export async function readExactNativeTranscriptActivity(
 			if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
 			if (index >= contiguousTailStart) {
 				observeAntigravityCacheReference(record);
-				antigravityTailStepTracker?.observe(record);
+				antigravityTailStepTracker?.observe(record, { order: "reverse_backfill" });
 			}
 			const rawRecordTimestamp = record.timestamp ?? record.createdAt ?? record.created_at;
 			const recordTimestampMs =
@@ -256,7 +260,7 @@ export async function readExactNativeTranscriptActivity(
 				if (!record) continue;
 				if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
 				observeAntigravityCacheReference(record);
-				antigravityTailStepTracker?.observe(record);
+				antigravityTailStepTracker?.observe(record, { order: "reverse_backfill" });
 			}
 		}
 		const antigravityTailStepObservation = antigravityTailStepTracker?.finalize() ?? null;
@@ -281,7 +285,13 @@ export async function readExactNativeTranscriptActivity(
 											highestStepIndex: antigravityTailStepObservation.highestStepIndex,
 											highestTurnProgressionStepIndex:
 												antigravityTailStepObservation.highestTurnProgressionStepIndex,
+											highestTurnProgressionObservedAtMs:
+												antigravityTailStepObservation.highestTurnProgressionObservedAtMs ?? null,
 											observedStepIndices: antigravityTailStepObservation.observedStepIndices,
+											trackedPendingAskQuestions:
+												antigravityTailStepObservation.pendingAskQuestionBatch ?? [],
+											trackedPendingAskQuestionAnswerStepIndex:
+												antigravityTailStepObservation.pendingAskQuestion?.expectedAnswerStepIndex ?? null,
 										},
 									}
 								: {}),
@@ -359,7 +369,12 @@ export async function readExactNativeTranscriptActivity(
 						antigravityTailStepState: {
 							highestStepIndex: antigravityTailStepObservation.highestStepIndex,
 							highestTurnProgressionStepIndex: antigravityTailStepObservation.highestTurnProgressionStepIndex,
+							highestTurnProgressionObservedAtMs:
+								antigravityTailStepObservation.highestTurnProgressionObservedAtMs ?? null,
 							observedStepIndices: antigravityTailStepObservation.observedStepIndices,
+							trackedPendingAskQuestions: antigravityTailStepObservation.pendingAskQuestionBatch ?? [],
+							trackedPendingAskQuestionAnswerStepIndex:
+								antigravityTailStepObservation.pendingAskQuestion?.expectedAnswerStepIndex ?? null,
 						},
 					}
 				: {}),
