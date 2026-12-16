@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { resolveVerifiedAntigravityNativeTranscriptPath } from "../agent-session-history/antigravity-native-transcript";
+import {
+	recoverAntigravityUserQuestionsFromKnownConversation,
+	selectActiveOrLatestAntigravityUserQuestionExchange,
+} from "../agent-session-history/antigravity-user-question-transcript-recovery";
 import { recoverCodexUserQuestionsFromKnownConversation } from "../agent-session-history/codex-user-question-transcript-recovery";
 import {
 	hasOriginalBacklogTaskLaunchOccurred,
@@ -47,6 +52,7 @@ import {
 	assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer,
 	resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock,
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { reconcileAntigravityUserQuestionTranscriptForTask } from "../server/antigravity-user-question-transcript-reconciliation";
 import { reconcileCodexUserQuestionTranscriptForTask } from "../server/codex-user-question-transcript-reconciliation";
 import { buildTaskLongRunningProgressSnapshot } from "../server/task-long-running-progress-aggregator";
 import { assertTaskMainSessionHandoverExistingTargetBinding } from "../server/task-main-session-handover-existing-target";
@@ -3628,6 +3634,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				currentCard = currentBoard.columns.flatMap((column) => column.cards).find((card) => card.id === taskId);
 				const initialization = currentCard?.taskAgentSessionInitialization;
 				const identity = currentSummary?.agentNativeConversationSessionIdentity;
+				const effectiveAgentId = currentSummary?.agentId ?? currentCard?.agentId;
 				const sessionId =
 					identity?.sourceAgentId === "codex"
 						? identity.nativeSessionId
@@ -3635,7 +3642,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								initialization.sourceSessionReuseMode === "resume_existing_session"
 							? initialization.sourceSessionId
 							: null;
-				if ((currentSummary?.agentId ?? currentCard?.agentId) === "codex" && sessionId) {
+				const antigravitySessionId =
+					identity?.sourceAgentId === "antigravity"
+						? identity.nativeSessionId
+						: initialization?.sourceAgentId === "antigravity" &&
+								initialization.sourceSessionReuseMode === "resume_existing_session"
+							? initialization.sourceSessionId
+							: null;
+				if (effectiveAgentId === "codex" && sessionId) {
 					const recovered = await reconcileCodexUserQuestionTranscriptForTask({
 						workspaceId: workspaceScope.workspaceId,
 						taskId,
@@ -3645,7 +3659,19 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					});
 					transcriptRecoveryNotice = recovered.transcriptRecoveryNotice;
 					decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
-				} else if ((currentSummary?.agentId ?? currentCard?.agentId) === "codex" && currentSummary) {
+				} else if (effectiveAgentId === "codex" && currentSummary) {
+					transcriptRecoveryNotice = "暂时无法确认旧对话归属，旧问答记录尚未恢复。";
+				} else if (effectiveAgentId === "antigravity" && antigravitySessionId) {
+					const recovered = await reconcileAntigravityUserQuestionTranscriptForTask({
+						workspaceId: workspaceScope.workspaceId,
+						taskId,
+						sessionId: antigravitySessionId,
+						transcriptPath: identity?.sourceAgentId === "antigravity" ? identity.transcriptPath : null,
+						summary: currentSummary,
+					});
+					transcriptRecoveryNotice = recovered.transcriptRecoveryNotice;
+					decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+				} else if (effectiveAgentId === "antigravity" && currentSummary) {
 					transcriptRecoveryNotice = "暂时无法确认旧对话归属，旧问答记录尚未恢复。";
 				}
 			}
@@ -3849,6 +3875,28 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						);
 						if (refreshed?.answer?.answerSource === "agent_terminal") return { ok: true, delivered: true };
 					}
+				} else if (beforeAnswerDecision?.agentId === "antigravity") {
+					const summary = answerManager.getSummary(beforeAnswerDecision.taskId);
+					const identity = summary?.agentNativeConversationSessionIdentity;
+					if (summary?.agentId === "antigravity" && identity?.sourceAgentId === "antigravity") {
+						if (
+							beforeAnswerDecision.nativeConversationSessionId &&
+							beforeAnswerDecision.nativeConversationSessionId !== identity.nativeSessionId
+						)
+							throw new Error("当前任务已切换原生对话，不能把旧问题答案投递给另一个对话。");
+						await reconcileAntigravityUserQuestionTranscriptForTask({
+							workspaceId: workspaceScope.workspaceId,
+							taskId: beforeAnswerDecision.taskId,
+							sessionId: identity.nativeSessionId,
+							transcriptPath: identity.transcriptPath,
+							summary,
+							bypassFileChangeCache: true,
+						});
+						const refreshed = (await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId)).find(
+							(decision) => decision.decisionId === body.decisionId,
+						);
+						if (refreshed?.answer?.answerSource === "agent_terminal") return { ok: true, delivered: true };
+					}
 				}
 
 				return await createAgentRaisedPendingUserDecisionAnswerDelivery({
@@ -3899,12 +3947,19 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					}) => {
 						const deliveryManager = await deps.getScopedTerminalManager(workspaceScope);
 						const deliverySummary = answerAcpService?.getSummary(taskId) ?? deliveryManager.getSummary(taskId);
+						const deliveryIdentity = deliverySummary?.agentNativeConversationSessionIdentity;
+						const resolvedDeliveryTranscriptPath =
+							deliveryIdentity?.transcriptPath ??
+							(deliveryIdentity?.sourceAgentId === "antigravity"
+								? await resolveVerifiedAntigravityNativeTranscriptPath({
+										conversationId: deliveryIdentity.nativeSessionId,
+									})
+								: null);
 						await persistSubmissionContext({
-							targetNativeSessionId:
-								deliverySummary?.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
+							targetNativeSessionId: deliveryIdentity?.nativeSessionId ?? null,
 							targetRuntimeSessionIncarnationId: deliverySummary?.runtimeSessionIncarnationId ?? null,
 							workingDirectoryPath: deliverySummary?.workspacePath ?? undefined,
-							transcriptPath: deliverySummary?.agentNativeConversationSessionIdentity?.transcriptPath ?? null,
+							transcriptPath: resolvedDeliveryTranscriptPath,
 							preSubmissionAcceptance: deliverySummary?.agentConversationPromptSubmissionAcceptance ?? null,
 						});
 						const deliverWithExistingQuestionConstraints = async (): Promise<
@@ -4066,8 +4121,134 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 											}
 										}
 									: undefined;
+							let selectorDismissalWasExecuted = false;
+							const validateAntigravityQuestionImmediatelyBeforeTerminalWrite =
+								decisionAgentId === "antigravity" || liveTerminalSummary?.agentId === "antigravity"
+									? async (
+											phase: "before_selector_dismissal" | "before_terminal_write",
+										): Promise<{ shouldDismissLiveQuestionSelector: boolean }> => {
+											try {
+												const currentTerminalSummary = terminalManager.getSummary(taskId);
+												const identity = currentTerminalSummary?.agentNativeConversationSessionIdentity;
+												if (
+													decisionAgentId !== "antigravity" ||
+													currentTerminalSummary?.agentId !== "antigravity" ||
+													identity?.sourceAgentId !== "antigravity" ||
+													identity.nativeSessionId !== expectedNativeSessionId ||
+													currentTerminalSummary?.runtimeSessionIncarnationId !==
+														expectedRuntimeSessionIncarnationId
+												)
+													throw new Error("无法确认原问题所属的 Antigravity 对话，答案已保存但未投递。");
+												const records = await readAgentRaisedPendingUserDecisions(
+													workspaceScope.workspaceId,
+												);
+												const currentDecision = records.find(
+													(decision) => decision.decisionId === answerDecisionId,
+												);
+												if (
+													currentDecision?.agentId !== "antigravity" ||
+													currentDecision.taskId !== taskId ||
+													(currentDecision.nativeConversationSessionId &&
+														currentDecision.nativeConversationSessionId !== identity.nativeSessionId)
+												)
+													throw new Error("无法确认原问题所属的 Antigravity 对话，答案已保存但未投递。");
+												// 绕过查询缓存新鲜读盘，确保捕获刚落盘的终端抢答或新提问。
+												const recovered = await recoverAntigravityUserQuestionsFromKnownConversation({
+													sessionId: identity.nativeSessionId,
+													transcriptPath: identity.transcriptPath,
+												});
+												if (recovered.coverage !== "complete")
+													throw new Error("旧问答记录尚未完整读取，答案已保存；请稍后重试投递。");
+												const nativeQuestion = recovered.exchanges.find(
+													(exchange) =>
+														`${taskId}:${exchange.payload.decisionSourceId}` === answerDecisionId,
+												);
+												if (!nativeQuestion)
+													throw new Error("尚未核实原问题的完整记录，答案已保存但未投递。");
+												if (
+													currentDecision.answer?.answerSource === "agent_terminal" ||
+													nativeQuestion.resolution?.resolutionKind === "answered_in_agent_terminal"
+												)
+													throw new Error(
+														"此问题已在 Antigravity 终端作答，已保存的面板答案不会再次发送。",
+													);
+												const activeOrLatestQuestion = selectActiveOrLatestAntigravityUserQuestionExchange(
+													recovered.exchanges,
+												);
+												if (activeOrLatestQuestion?.callId !== nativeQuestion.callId)
+													throw new Error("此问题已被新提问取代，已保存的面板答案不会发送给新问题。");
+												const currentAfterTranscriptRead = terminalManager.getSummary(taskId);
+												if (
+													currentAfterTranscriptRead?.agentId !== "antigravity" ||
+													currentAfterTranscriptRead.agentNativeConversationSessionIdentity
+														?.sourceAgentId !== "antigravity" ||
+													currentAfterTranscriptRead.runtimeSessionIncarnationId !==
+														expectedRuntimeSessionIncarnationId ||
+													currentAfterTranscriptRead.agentNativeConversationSessionIdentity
+														?.nativeSessionId !== expectedNativeSessionId ||
+													currentAfterTranscriptRead.agentNativeConversationSessionIdentity
+														.transcriptPath !== identity.transcriptPath
+												)
+													throw new Error("核验期间 Antigravity 会话已更换，答案已保存但未投递。");
+												const currentTerminalFacets = resolveSessionFacets(currentAfterTranscriptRead);
+												// 若核验期间终端切入权限确认或计划评审等非提问模态，绝不误发 Esc 或写入答案。
+												if (
+													currentTerminalFacets.turnOwner === "user" &&
+													(currentTerminalFacets.userTurnKind === "permission" ||
+														currentTerminalFacets.userTurnKind === "plan_review")
+												)
+													throw new Error(
+														"Antigravity 终端正在等待权限或计划确认，面板答案已保存且未发送。",
+													);
+												const sameLiveOriginIncarnation =
+													originRuntimeSessionIncarnationId !== null &&
+													currentAfterTranscriptRead.runtimeSessionIncarnationId ===
+														originRuntimeSessionIncarnationId &&
+													currentTerminalFacets.liveness === "live";
+												// 即使尾部观察器尚未把 summary 翻为 question，只要新鲜转录确认该活体提问仍未闭合，
+												// 也必须走 Esc + 双信号确认，绝不跳过选择器退出直接写入 PTY。
+												const shouldDismissLiveQuestionSelector =
+													sameLiveOriginIncarnation &&
+													(nativeQuestion.resolution === null ||
+														(currentTerminalFacets.turnOwner === "user" &&
+															currentTerminalFacets.userTurnKind === "question"));
+												if (phase === "before_selector_dismissal") {
+													if (
+														!shouldDismissLiveQuestionSelector &&
+														currentTerminalFacets.turnOwner === "user" &&
+														currentTerminalFacets.userTurnKind === "question"
+													)
+														throw new Error(
+															"Antigravity 终端仍停留在其他提问选择器上，面板答案已保存，请稍后重试投递。",
+														);
+													return { shouldDismissLiveQuestionSelector };
+												}
+												if (
+													(currentTerminalFacets.turnOwner === "user" &&
+														currentTerminalFacets.userTurnKind === "question") ||
+													(!selectorDismissalWasExecuted && shouldDismissLiveQuestionSelector)
+												)
+													throw new Error(
+														"Antigravity 终端仍停留在提问选择器上，面板答案已保存，请稍后重试投递。",
+													);
+												return { shouldDismissLiveQuestionSelector: false };
+											} catch (error) {
+												terminalWriteValidationFailure =
+													error instanceof Error ? error : new Error(String(error));
+												throw terminalWriteValidationFailure;
+											}
+										}
+									: undefined;
+							let shouldDismissQuestionSelector = agentIsStoppedOnThisQuestionSelectorInLiveTerminal;
 							try {
 								await validateCodexQuestionImmediatelyBeforeTerminalWrite?.();
+								if (validateAntigravityQuestionImmediatelyBeforeTerminalWrite) {
+									const antigravityPrecheck =
+										await validateAntigravityQuestionImmediatelyBeforeTerminalWrite(
+											"before_selector_dismissal",
+										);
+									shouldDismissQuestionSelector = antigravityPrecheck.shouldDismissLiveQuestionSelector;
+								}
 							} catch (error) {
 								return {
 									status: "delivery_failed",
@@ -4076,7 +4257,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									failureNote: String(error),
 								};
 							}
-							if (agentIsStoppedOnThisQuestionSelectorInLiveTerminal) {
+							if (shouldDismissQuestionSelector) {
 								const selectorDismissalOutcome =
 									await terminalManager.dismissAgentUserQuestionSelectorBeforeProgrammaticAnswerDelivery(
 										taskId,
@@ -4090,6 +4271,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 										failureNote: `无法关闭终端里的提问选择器，答案未投递（${selectorDismissalOutcome}）`,
 									};
 								}
+								selectorDismissalWasExecuted = true;
 							}
 							const contentionPolicyConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
 							let settleTerminalDeliveryOutcome: (outcome: TaskChatInputDeliveryOutcome) => void = () =>
@@ -4101,7 +4283,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							let capturedPreSubmissionPosition = false;
 							const persistPreSubmissionPositionBeforeTerminalWrite = async () => {
 								if (!capturedPreSubmissionPosition) {
-									const path = deliverySummary?.agentNativeConversationSessionIdentity?.transcriptPath;
+									const path = resolvedDeliveryTranscriptPath;
 									const metadata = path ? await stat(path).catch(() => null) : null;
 									if (metadata)
 										await persistSubmissionContext({
@@ -4111,6 +4293,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									capturedPreSubmissionPosition = true;
 								}
 								await validateCodexQuestionImmediatelyBeforeTerminalWrite?.();
+								await validateAntigravityQuestionImmediatelyBeforeTerminalWrite?.("before_terminal_write");
 								terminalSubmissionWasAuthorized = true;
 							};
 							const acceptedSummary = terminalManager.submitTaskChatInputWhenReady(taskId, text, {
@@ -4288,6 +4471,29 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						taskId,
 						sessionId,
 						transcriptPath: identity?.sourceAgentId === "codex" ? identity.transcriptPath : null,
+						summary,
+					});
+					transcriptEntries = recovered.historyEntries;
+					transcriptRecoveryNotice = recovered.transcriptRecoveryNotice;
+					records = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+					ledgerEntries = buildAgentRaisedUserDecisionHistoryEntriesFromDecisionLedger(records, taskId);
+				}
+			} else if (agentId === "antigravity") {
+				const identity = summary?.agentNativeConversationSessionIdentity;
+				const initialization = card?.taskAgentSessionInitialization;
+				const sessionId =
+					identity?.sourceAgentId === "antigravity"
+						? identity.nativeSessionId
+						: initialization?.sourceAgentId === "antigravity" &&
+								initialization.sourceSessionReuseMode === "resume_existing_session"
+							? initialization.sourceSessionId
+							: null;
+				if (sessionId) {
+					const recovered = await reconcileAntigravityUserQuestionTranscriptForTask({
+						workspaceId: workspaceScope.workspaceId,
+						taskId,
+						sessionId,
+						transcriptPath: identity?.sourceAgentId === "antigravity" ? identity.transcriptPath : null,
 						summary,
 					});
 					transcriptEntries = recovered.historyEntries;

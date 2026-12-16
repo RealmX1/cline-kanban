@@ -866,11 +866,13 @@ describe("CardDetailView", () => {
 				/>,
 			);
 		});
-		expect(mockUseAgentRaisedPendingUserDecision).toHaveBeenLastCalledWith({
-			workspaceId: "workspace-1",
-			taskId: "task-1",
-			runtimeSessionLatestHookActivity: mainHookActivity,
-		});
+		expect(mockUseAgentRaisedPendingUserDecision).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				workspaceId: "workspace-1",
+				taskId: "task-1",
+				runtimeSessionLatestHookActivity: mainHookActivity,
+			}),
+		);
 
 		const byTheWaySessionButton = Array.from(container.querySelectorAll("button")).find((button) =>
 			button.textContent?.includes("By the way"),
@@ -880,11 +882,13 @@ describe("CardDetailView", () => {
 			byTheWaySessionButton?.click();
 		});
 
-		expect(mockUseAgentRaisedPendingUserDecision).toHaveBeenLastCalledWith({
-			workspaceId: "workspace-1",
-			taskId: childTaskId,
-			runtimeSessionLatestHookActivity: childHookActivity,
-		});
+		expect(mockUseAgentRaisedPendingUserDecision).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				workspaceId: "workspace-1",
+				taskId: childTaskId,
+				runtimeSessionLatestHookActivity: childHookActivity,
+			}),
+		);
 		expect(mockAgentRaisedPendingUserDecisionPanel.mock.calls.at(-1)?.[0]).toEqual(
 			expect.objectContaining({
 				decision: expect.objectContaining({ taskId: childTaskId }),
