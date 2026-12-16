@@ -1636,10 +1636,11 @@ async function startTask(input: {
 		);
 	}
 	const startedTaskCard = started.taskCardSnapshotAfterAction.taskCard;
+	const startedTaskColumn = started.taskCardSnapshotAfterAction.boardColumnIdContainingTaskCard;
 	const startedTaskRecord = {
 		id: startedTaskCard.id,
 		prompt: startedTaskCard.prompt,
-		column: "in_progress",
+		column: startedTaskColumn,
 		workspacePath: workspaceRepoPath,
 	};
 
@@ -1657,14 +1658,16 @@ async function startTask(input: {
 				next_action: describeTaskCliCommandForSameTarget("resume", input.taskId, input.projectPath),
 				task: startedTaskRecord,
 			};
+		const columnStatusLabel =
+			startedTaskColumn === "in_progress" ? "already in progress" : `in "${startedTaskColumn}"`;
 		return {
 			ok: true,
 			message:
 				started.agentSessionStartOutcome === "agent_session_already_in_agent_turn_so_start_was_skipped"
-					? `Task "${input.taskId}" is already in progress and its agent is working; nothing was started.`
+					? `Task "${input.taskId}" is ${columnStatusLabel} and its agent is working; nothing was started.`
 					: input.discardPriorConversation
-						? `Task "${input.taskId}" was already in progress; a fresh session was started with its Initial Prompt (any prior conversation was not resumed).`
-						: `Task "${input.taskId}" was already in progress; its never-launched session was started.`,
+						? `Task "${input.taskId}" was ${columnStatusLabel}; a fresh session was started with its Initial Prompt (any prior conversation was not resumed).`
+						: `Task "${input.taskId}" was ${columnStatusLabel}; its never-launched session was started.`,
 			task: startedTaskRecord,
 		};
 	}

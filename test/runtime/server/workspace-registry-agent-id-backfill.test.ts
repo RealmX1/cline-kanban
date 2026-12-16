@@ -25,7 +25,12 @@ import type { PersistedAgentSessionReclamationDeadlineRecord } from "../../../sr
 
 function makeCard(
 	id: string,
-	overrides: Partial<Pick<RuntimeBoardCard, "agentId" | "mostRecentlyLaunchedAgentSessionAgentId">> = {},
+	overrides: Partial<
+		Pick<
+			RuntimeBoardCard,
+			"agentId" | "mostRecentlyLaunchedAgentSessionAgentId" | "taskPeerInstanceOwnershipTransfer"
+		>
+	> = {},
 ): RuntimeBoardCard {
 	return {
 		id,
@@ -202,5 +207,31 @@ describe("backfillMissingSessionAgentIdsFromDurableSources（回填丢失的 sum
 			backfill(sessions, makeBoard({ backlog: [makeCard("t")] }), [makeReclamationRecord("t", null)]);
 		}).not.toThrow();
 		expect(sessions.t.agentId).toBeNull();
+	});
+
+	it("跨实例认领且主会话按 fresh_session 降级、本机尚未启动过 → 不回填来源机器的 agentId，且自愈已污染的占位 agentId", () => {
+		const freshCard = makeCard("cbdba", {
+			agentId: "antigravity",
+			mostRecentlyLaunchedAgentSessionAgentId: "antigravity",
+			taskPeerInstanceOwnershipTransfer: {
+				role: "claimed_from_peer_instance",
+				claimId: "11111111-1111-4111-8111-111111111111",
+				sourcePeerInstance: { persistentKanbanInstanceId: "1eii4h8coplm", displayName: "M2" },
+				sourceTask: { workspaceId: "cline-kanban", taskId: "cbdba", taskIncarnationCreatedAtEpochMs: 1 },
+				phase: "active",
+				claimInitiator: { initiatorKind: "web_ui_user" },
+				lastChangedAtEpochMs: 2,
+				mainSessionContinuation: "fresh_session",
+			},
+		});
+		const cleanSessions = sessionsOf(makeSummary({ taskId: "cbdba", agentId: null, startedAt: null }));
+		backfill(cleanSessions, makeBoard({ review: [freshCard] }));
+		expect(cleanSessions.cbdba.agentId).toBeNull();
+
+		const pollutedSessions = sessionsOf(
+			makeSummary({ taskId: "cbdba", agentId: "antigravity", startedAt: null, pid: null }),
+		);
+		backfill(pollutedSessions, makeBoard({ review: [freshCard] }));
+		expect(pollutedSessions.cbdba.agentId).toBeNull();
 	});
 });
