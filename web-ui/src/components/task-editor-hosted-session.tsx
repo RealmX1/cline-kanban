@@ -1,7 +1,10 @@
-import { type ComponentProps, useEffect, useRef, useState } from "react";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
+import { type ComponentProps, useEffect, useMemo, useRef, useState } from "react";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { TaskEditorDialogForm } from "@/components/task-editor-dialog";
+import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
+import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
 import { useTaskEditor } from "@/hooks/use-task-editor";
 import type { BoardData } from "@/types";
 
@@ -11,6 +14,32 @@ type TaskEditorDialogProps = ComponentProps<typeof TaskEditorDialogForm>;
 function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 	const editing = props.taskEditorMode === "edit";
 	const sourceWorkspaceId = props.editorSessionWorkspaceId ?? props.workspaceId;
+	// 从其他项目入口打开独立建卡浮窗时，外层首次渲染可能尚未拉取来源项目的分支信息；
+	// 由于浮窗宿主会冻结开窗瞬间的 props，这里在缺少初始分支选项时按来源本机项目补查一次，避免分支为空永久禁提交。
+	const needsFallbackBranchLoad =
+		!editing &&
+		Boolean(sourceWorkspaceId) &&
+		!looksLikePeerKanbanInstanceQualifiedWorkspaceId(sourceWorkspaceId ?? "") &&
+		props.branchOptions.length === 0;
+	const { gitRepositoryInfoOfOtherProject: fetchedSourceWorkspaceGit } =
+		useGitRepositoryInfoOfOtherProjectForTaskEditorDialog(needsFallbackBranchLoad ? sourceWorkspaceId : null);
+	const resolvedInitialBranchOptions = useMemo(
+		() => (props.branchOptions.length > 0 ? props.branchOptions : buildTaskBranchOptions(fetchedSourceWorkspaceGit)),
+		[props.branchOptions, fetchedSourceWorkspaceGit],
+	);
+	const resolvedInitialDefaultBranchRef = useMemo(
+		() =>
+			props.branchOptions.length > 0
+				? props.branchRef
+				: fetchedSourceWorkspaceGit
+					? resolveDefaultTaskBranchRef(
+							fetchedSourceWorkspaceGit,
+							resolvedInitialBranchOptions,
+							props.branchRef || null,
+						)
+					: props.branchRef,
+		[props.branchOptions.length, props.branchRef, fetchedSourceWorkspaceGit, resolvedInitialBranchOptions],
+	);
 	const [board, setBoard] = useState<BoardData>(() => ({
 		columns: [
 			{ id: "backlog", title: "Backlog", cards: props.editingTaskSnapshot ? [props.editingTaskSnapshot] : [] },
@@ -20,10 +49,10 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		board,
 		setBoard,
 		currentProjectId: sourceWorkspaceId,
-		createTaskBranchOptions: props.branchOptions,
+		createTaskBranchOptions: resolvedInitialBranchOptions,
 		editTaskBranchOptions: props.branchOptions,
-		defaultTaskBranchRef: props.branchRef,
-		defaultCreateTaskBranchRef: props.branchRef,
+		defaultTaskBranchRef: resolvedInitialDefaultBranchRef,
+		defaultCreateTaskBranchRef: resolvedInitialDefaultBranchRef,
 		selectedAgentId: props.defaultAgentId ?? null,
 		newTaskStartInPlanModeByDefault: props.startInPlanMode,
 		isNewTaskStartInPlanModeDefaultLoaded: true,
@@ -111,6 +140,27 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 					? controller.editTaskBranchOptionsForEditTarget
 					: controller.createTaskBranchOptionsForCreationTarget
 			}
+			taskCreateBaseRefRememberedForCurrentProject={
+				editing
+					? props.taskCreateBaseRefRememberedForCurrentProject
+					: controller.taskCreationTargetOtherProjectWorkspaceId
+						? controller.rememberedTaskCreateBaseRefForCreationTargetOtherProject
+						: props.taskCreateBaseRefRememberedForCurrentProject
+			}
+			repositoryDefaultBranchRef={
+				editing
+					? props.repositoryDefaultBranchRef
+					: controller.taskCreationTargetOtherProjectWorkspaceId
+						? controller.repositoryDefaultBranchRefOfCreationTargetOtherProject
+						: (props.repositoryDefaultBranchRef ?? fetchedSourceWorkspaceGit?.defaultBranch ?? null)
+			}
+			resolvedDefaultTaskCreateBaseRef={
+				editing
+					? props.resolvedDefaultTaskCreateBaseRef
+					: controller.taskCreationTargetOtherProjectWorkspaceId
+						? controller.resolvedDefaultCreateTaskBranchRefForCreationTarget
+						: resolvedInitialDefaultBranchRef || props.resolvedDefaultTaskCreateBaseRef
+			}
 			taskCreationTargetProjectField={
 				projectField?.taskCreationTargetProjectFieldPresentation === "target_project_selectable_in_board_scope"
 					? {
@@ -188,8 +238,11 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 	);
 }
 
+export const TASK_EDITOR_FLOATING_FORM_KIND = "task-editor";
+export const TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY = "single-task-creation-session";
+
 const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, {
-	formKind: "task-editor",
+	formKind: TASK_EDITOR_FLOATING_FORM_KIND,
 	openingRequestIdentity: (props) => props.openingRequestIdentity,
 	isOpen: (props) => props.open,
 	instanceIdentity: (props) =>
@@ -199,7 +252,7 @@ const HostedTaskEditorEntry = hostNonModalFloatingForm(TaskEditorHostedSession, 
 					props.editingTaskId,
 					props.editingTaskSnapshot?.createdAt,
 				])
-			: "single-task-creation-session",
+			: TASK_CREATION_FLOATING_FORM_INSTANCE_IDENTITY,
 	ownership: (props) => ({
 		workspaceId: props.editorSessionWorkspaceId ?? props.workspaceId,
 		taskId: props.editingTaskId,

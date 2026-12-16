@@ -1,11 +1,12 @@
 import * as Popover from "@radix-ui/react-popover";
 import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type {
 	DirectlyRelatedTaskPreviewEntry,
 	DirectlyRelatedTaskRelationSummary,
 	GetDirectlyRelatedTaskPreviewPageResponse,
 } from "@runtime-work-unit-relation-read-api-contract";
-import { ArrowUpRight, Eye, Link2, X } from "lucide-react";
+import { ArrowUpRight, Eye, Link2, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { RelatedTaskPreviewFullTaskCard } from "@/components/related-task-preview-full-task-card";
@@ -475,6 +476,18 @@ export function TaskRelatedTasksPreviewButton({
 		}, 300);
 	};
 	if (!effectiveWorkspaceId) return null;
+	const isTaskOwnedByOtherKanbanInstance = looksLikePeerKanbanInstanceQualifiedWorkspaceId(effectiveWorkspaceId);
+	const sourceProject = host?.projects.find((candidate) => candidate.id === effectiveWorkspaceId);
+	const isSourceProjectMissing = Boolean(host && host.projects.length > 0 && !sourceProject);
+	const isSourceProjectUnavailable = sourceProject?.availability?.status === "unavailable";
+	const createRelatedTaskDisabledReason = isSourceProjectMissing
+		? "所属项目未注册或已移除"
+		: isSourceProjectUnavailable
+			? "所属项目当前不可用"
+			: null;
+	const canShowCreateRelatedTaskButton = Boolean(
+		host?.onRequestCreateRelatedTask && !isTaskOwnedByOtherKanbanInstance,
+	);
 	const task: KanbanBoardCardWorkUnitQualifiedReference = {
 		workUnitType: "kanban_board_card",
 		workspaceId: effectiveWorkspaceId,
@@ -586,19 +599,41 @@ export function TaskRelatedTasksPreviewButton({
 							onClick={(event) => event.stopPropagation()}
 							onKeyDown={(event) => event.stopPropagation()}
 						>
-							<div className="flex items-center justify-between border-b border-border px-3 py-2">
+							<div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
 								<span className="text-xs font-medium">关联任务</span>
-								<button
-									type="button"
-									aria-label="关闭关联任务预览"
-									className="rounded p-1 text-text-tertiary hover:bg-surface-3 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-11 max-md:min-w-11"
-									onClick={() => {
-										close();
-										restoreTriggerFocus();
-									}}
-								>
-									<X size={14} />
-								</button>
+								<div className="flex items-center gap-1">
+									{canShowCreateRelatedTaskButton ? (
+										<button
+											type="button"
+											data-related-tasks-preview-create-related-task=""
+											aria-label="创建与此任务关联的新任务"
+											title={createRelatedTaskDisabledReason ?? "创建与此任务关联的新任务"}
+											disabled={createRelatedTaskDisabledReason !== null}
+											className="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs font-medium text-accent hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50 max-md:min-h-11"
+											onClick={() => {
+												// 先把焦点放回触发按钮（skipNextTriggerFocus 防止误重开），再关闭浮层并请求开窗，
+												// 确保成功开窗时浮窗宿主能捕获触发按钮作焦点回退点、被拦截时焦点也不会落到 body。
+												restoreTriggerFocus();
+												close();
+												host?.onRequestCreateRelatedTask?.(task);
+											}}
+										>
+											<Plus size={12} aria-hidden="true" />
+											<span>新建关联任务</span>
+										</button>
+									) : null}
+									<button
+										type="button"
+										aria-label="关闭关联任务预览"
+										className="rounded p-1 text-text-tertiary hover:bg-surface-3 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-11 max-md:min-w-11"
+										onClick={() => {
+											close();
+											restoreTriggerFocus();
+										}}
+									>
+										<X size={14} />
+									</button>
+								</div>
 							</div>
 							<RelatedTasksPreviewContents
 								task={task}

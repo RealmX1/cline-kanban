@@ -25,7 +25,7 @@
 
 ## 仓库形态与命令
 
-单仓内**三个独立 npm 项目**（各自 `package.json`/tsconfig/vitest）：运行时（根 `src/`）、Web UI（`web-ui/`）、Electron 壳（`packages/desktop/`）。根 vitest 排除 `packages/**` 与 `web-ui/**`——**`packages/` 下新增 workspace 须同步补 `.github/workflows/test.yml`**。Node 下限 `engines >= 22`（CI 跑 ubuntu+macOS Node 22）。
+单仓内**三个独立 npm 项目**（各自 `package.json`/tsconfig/vitest）：运行时（根 `src/`）、Web UI（`web-ui/`）、Electron 壳（`packages/desktop/`）。根 vitest 排除 `packages/**` 与 `web-ui/**`——**`packages/` 下新增 workspace 须同步补 `.github/workflows/test.yml`**。Node 下限 `engines >= 22`（CI 当前仅跑 macOS Node 22；Linux 与 Windows 适配及对应 CI 管线暂缓冻结）。
 
 ```bash
 npm run dev:full         # 首选：运行时 watch + Vite 同开，自动挑空闲端口

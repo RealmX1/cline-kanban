@@ -6,9 +6,15 @@ import { z } from "zod";
 import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration-serial-files";
 import {
+	isPureUnconsumedMarkdownDoc,
+	isWebUiBrowserSubsetOnlySeed,
+	resolveExplicitNonImportRootTestConsumers,
+} from "../validation-cache/non-import-root-test-dependencies";
+import {
 	WEB_UI_SHARED_CONFIG_TRIGGER_FILES,
 	WEB_UI_SHARED_SOURCE_FILES,
 } from "../validation-cache/shared-validation-receipt-store";
+import { type MainlineHealthAssessment, redRecoveryPolicySchema } from "./mainline-test-train-health-and-reverify";
 import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-test-train-watermark-store";
 
 const SERIAL_INTEGRATION_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
@@ -116,6 +122,7 @@ export const mainlineTestTrainPolicyFileSchema = z.object({
 	platformSpecificPathGlobs: z.array(z.string()).optional(),
 	alertRemediationDispatch: alertRemediationDispatchPolicySchema.optional(),
 	idleDispatchPolicy: idleDispatchPolicySchema.optional(),
+	redRecoveryPolicy: redRecoveryPolicySchema.optional(),
 });
 export type MainlineTestTrainPolicyFile = z.infer<typeof mainlineTestTrainPolicyFileSchema>;
 
@@ -253,6 +260,8 @@ export interface TrainProducerReadinessObservation {
 	cpuArch: string;
 	watermark: PlatformGreenWatermark | null;
 	latestRun: MainlineTrainRunRecord | null;
+	stateIntegrityCorruptedReason?: string | null;
+	mainlineHealth?: MainlineHealthAssessment | null;
 	activeTrainLockPresent: boolean;
 	launchdAgentLoaded: boolean;
 	allowBootstrapTrigger: boolean;
@@ -270,6 +279,7 @@ export interface SyncValidationPlanningInput {
 	webRuntimeDependencyGraph?: Readonly<Record<string, readonly string[]>>;
 	npmExecutablePath: string;
 	worktreeRootPath?: string;
+	allLiveRootTestFiles?: readonly string[];
 	ledgerId?: string;
 	requireFull?: boolean;
 	highSemanticConflict?: boolean;
@@ -286,6 +296,7 @@ export interface ValidationDimensionAssessment {
 			| "ready_green"
 			| "ready_bootstrap_pending"
 			| "policy_disabled"
+			| "state_corrupted"
 			| "train_red"
 			| "stale_train_watermark"
 			| "no_producer_configured"
@@ -314,6 +325,26 @@ export interface ValidationDimensionAssessment {
 	};
 }
 
+export interface UnbudgetedSafetyImpactSet {
+	allImpactedTestFiles: string[];
+	unknown: boolean;
+	unknownReasons: string[];
+}
+
+export interface RedPeriodShadowAssessment {
+	shadowModeOnly: true;
+	actualRoutePreserved: ValidationRoutingRoute;
+	safetyImpactTestCount: number;
+	safetyImpactUnknown: boolean;
+	safetyImpactUnknownReasons: string[];
+	intersectsFailedRunFiles: boolean;
+	intersectingFailedRunFiles: string[];
+	deterministic2Of2Unfixed: boolean;
+	isPureUiOrMappedDocsCandidate: boolean;
+	candidateWouldQualifyForFutureShadowDefer: boolean;
+	disqualifyingReasons: string[];
+}
+
 export interface BaseBranchSyncValidationPlanDecision {
 	route: ValidationRoutingRoute;
 	reasons: string[];
@@ -328,8 +359,98 @@ export interface BaseBranchSyncValidationPlanDecision {
 	recommendedSyncFlags: string[];
 	requiresBaseBranchSyncWs3Flags: boolean;
 	recommendedPostHandbackAction: string | null;
+	mainlineHealth?: MainlineHealthAssessment | null;
+	redPeriodShadowAssessment?: RedPeriodShadowAssessment | null;
 	dimensions: ValidationDimensionAssessment;
 	validationPlan: BaseBranchSyncValidationPlanDocument;
+}
+
+/**
+ * 调度预算集合与安全影响集合解耦：
+ * 在预算截断（60 precommit / 20 integration）之前取全部受影响测试并集，并补齐非导入依赖映射（含 web-ui 浏览器集成子集与 Web 测试范围），
+ * 防止 5f2b9 溢出区命中旧 2/2 失败、或 web-ui 改动漏算浏览器集成测试/Web 单测而产生假零交集。
+ */
+export function computeUnbudgetedSafetyImpactSet(
+	affectedPlan: AffectedChecksJsonPlanInput,
+	options?: {
+		allLiveRootTestFiles?: readonly string[];
+		repositoryRootPath?: string;
+		failedRunWebTestFiles?: readonly string[];
+	},
+): UnbudgetedSafetyImpactSet {
+	const impacted = new Set<string>();
+	for (const list of [
+		affectedPlan.selectedPrecommitTestFiles,
+		affectedPlan.truncatedPrecommitOverflowFiles,
+		affectedPlan.selectedIntegrationTestFiles,
+		affectedPlan.truncatedIntegrationOverflowFiles,
+		affectedPlan.explicitPrecommitTestFiles,
+	]) {
+		for (const file of list) {
+			const normalized = normalizeRepoRelativePath(file);
+			if (normalized) impacted.add(normalized);
+		}
+	}
+
+	const unknownReasons: string[] = [];
+	// 仅当 related 模式且未枚举出任何选定单测但存在待测输入时才标未枚举（run-affected-checks 在 <=60 预算内返回 related 但已完整枚举 selectedPrecommitTestFiles）
+	if (
+		affectedPlan.precommitTestMode === "related" &&
+		affectedPlan.selectedPrecommitTestFiles.length === 0 &&
+		(affectedPlan.rootRelatedInputFiles.length > 0 || affectedPlan.explicitPrecommitTestFiles.length > 0)
+	) {
+		unknownReasons.push("precommit_mode_related_unenumerated");
+	}
+
+	const changedFiles = affectedPlan.changedFiles.map(normalizeRepoRelativePath).filter(Boolean);
+	for (const file of changedFiles) {
+		const nonImportMatch = resolveExplicitNonImportRootTestConsumers({
+			changedFile: file,
+			allLiveTestFiles: options?.allLiveRootTestFiles,
+			repositoryRootPath: options?.repositoryRootPath,
+		});
+		for (const testFile of nonImportMatch.matchedTestFiles) {
+			impacted.add(testFile);
+		}
+		if (file.startsWith("web-ui/") && /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(file)) {
+			impacted.add(file);
+		}
+
+		const isPureDoc = isPureUnconsumedMarkdownDoc(file);
+		const isUiSubset = isWebUiBrowserSubsetOnlySeed(file);
+		const hasExplicitRule = nonImportMatch.matchedRuleIds.length > 0;
+		const isTrackedCodeExtension = /\.(?:[cm]?[jt]sx?|mjs|cjs|json|css|scss|html|svg)$/iu.test(file);
+		const isKnownTrackedCodeFile =
+			isTrackedCodeExtension &&
+			(file.startsWith("src/") ||
+				file.startsWith("scripts/") ||
+				file.startsWith("test/") ||
+				file.startsWith("web-ui/"));
+		if (!isPureDoc && !isUiSubset && !hasExplicitRule && !isKnownTrackedCodeFile) {
+			unknownReasons.push(`unmapped_or_outside_known_roots:${file}`);
+		}
+		if (isUiSubset && !options?.allLiveRootTestFiles) {
+			unknownReasons.push("web_ui_browser_integration_inventory_unavailable");
+		}
+	}
+
+	if (affectedPlan.webTestMode === "full") {
+		unknownReasons.push("web_test_mode_full_unenumerated");
+	} else if (affectedPlan.webTestMode === "related") {
+		for (const webInput of affectedPlan.webRelatedInputFiles) {
+			const normalized = normalizeRepoRelativePath(webInput);
+			if (normalized) impacted.add(normalized);
+		}
+		if ((options?.failedRunWebTestFiles?.length ?? 0) > 0) {
+			unknownReasons.push("web_test_related_scope_unenumerated_while_web_test_failed");
+		}
+	}
+
+	return {
+		allImpactedTestFiles: [...impacted].sort(),
+		unknown: unknownReasons.length > 0,
+		unknownReasons: [...new Set(unknownReasons)],
+	};
 }
 
 function normalizeRepoRelativePath(rawPath: string): string {
@@ -665,6 +786,13 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 			status: "policy_disabled",
 			detail: "test/mainline-test-train-policy.json 中 enabled=false，禁止将全量验证延迟到列车。",
 		};
+	} else if (trainReadiness.stateIntegrityCorruptedReason) {
+		// 平台槽位或最新运行记录损坏/悬挂引用时严格 fail-closed，绝不降级成冷启动或绿灯放行
+		dim1 = {
+			ok: false,
+			status: "state_corrupted",
+			detail: `基线列车状态文件损坏或引用悬挂（${trainReadiness.stateIntegrityCorruptedReason}），按 fail-closed 回落 inline_full_before_handback。`,
+		};
 	} else if (!candidateBinding.fixedBaseCommitSha) {
 		dim1 = {
 			ok: false,
@@ -680,12 +808,29 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 				? "检测到活跃列车锁但未检测到匹配当前仓库与基准分支的 launchd 代理，且调用方未指定 --allow-bootstrap-trigger（一次性列车不会消费落地后新增提交）；回落 inline_full_before_handback。"
 				: "未检测到匹配当前仓库与基准分支的已加载 launchd 代理，且调用方未指定 --allow-bootstrap-trigger；无法保证本卡落地推进基准分支后有人消费全量验证，回落 inline_full_before_handback。",
 		};
-	} else if (latestRun?.status === "failed" && !trainReadiness.allowDeferWhenTrainRed) {
-		// runner 每次运行都会更新 latestRunIdByPlatform，因此 latestRun.status === "failed" 即表明最新运行未回绿（即便同 commit 存在旧绿水位）
+	} else if (
+		latestRun?.status === "failed" &&
+		(!trainReadiness.allowDeferWhenTrainRed ||
+			(trainReadiness.mainlineHealth != null &&
+				!trainReadiness.mainlineHealth.unattributedOrInfraPending.verified0Of2Unattributed))
+	) {
+		// runner 每次运行都会更新 latestRunIdByPlatform，因此 latestRun.status === "failed" 即表明最新运行未回绿（即便同 commit 存在旧绿水位）；
+		// 在提供四维健康度时，即使调用方传入 --allow-defer-when-train-red，凡非严格认证的 0/2 窗口
+		// （包含 triage_pending、归因不完整、2/2 未修、2/2 疑似已修但未复验、1/2 间歇失败及编译/lint/canary 异常）一律硬禁止红灯降级。
+		const triagePendingSuffix =
+			trainReadiness.mainlineHealth?.latestFailureFact.kind === "failed_triage_pending"
+				? "（归因进行中 triage_pending）"
+				: "";
+		const hardBlockedByHealth =
+			trainReadiness.allowDeferWhenTrainRed &&
+			trainReadiness.mainlineHealth != null &&
+			!trainReadiness.mainlineHealth.unattributedOrInfraPending.verified0Of2Unattributed;
 		dim1 = {
 			ok: false,
 			status: "train_red",
-			detail: `最近一趟列车运行 ${latestRun.runId} 状态为 failed（target=${latestRun.targetCommitSha.slice(0, 9)}），且尚未回绿；默认保守回落 inline_full_before_handback。`,
+			detail: hardBlockedByHealth
+				? `最近一趟列车运行 ${latestRun.runId} 非严格认证的 0/2 窗口（failure=${trainReadiness.mainlineHealth?.latestFailureFact.kind}, deterministic=${trainReadiness.mainlineHealth?.deterministicRegressionScope.kind}, unattributed=${trainReadiness.mainlineHealth?.unattributedOrInfraPending.kind}）${triagePendingSuffix}，硬门禁拒绝 --allow-defer-when-train-red 覆盖，回落 inline_full_before_handback。`
+				: `最近一趟列车运行 ${latestRun.runId} 状态为 failed${triagePendingSuffix}（target=${latestRun.targetCommitSha.slice(0, 9)}），且尚未回绿；默认保守回落 inline_full_before_handback。`,
 		};
 	} else if (!watermark) {
 		trainBootstrapPending = true;
@@ -937,6 +1082,62 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 			? `PATH="${npmBinDir}:$PATH" "${npmExe}" run train:trigger -- --base-ref ${candidateBinding.baseRef} --detached --reason base-branch-sync-handback`
 			: null;
 
+	// Phase 2 影子评估：仅在 dim1=train_red 时输出未截断安全影响集合与未来受限降级候选评估，绝不改变真实放行 route
+	let redPeriodShadowAssessment: RedPeriodShadowAssessment | null = null;
+	if (dim1.status === "train_red" && latestRun?.status === "failed") {
+		const failedRunWebTestFiles = latestRun.stages
+			.filter((stage) => stage.stage === "web:test" && stage.status === "failed")
+			.flatMap((stage) => stage.failingTestFiles.map(normalizeRepoRelativePath))
+			.filter(Boolean);
+		const safetySet = computeUnbudgetedSafetyImpactSet(affectedPlan, {
+			allLiveRootTestFiles: input.allLiveRootTestFiles,
+			repositoryRootPath: input.worktreeRootPath,
+			failedRunWebTestFiles,
+		});
+		const failedRunSet = new Set(latestRun.failingTestFiles.map(normalizeRepoRelativePath).filter(Boolean));
+		const intersectingFailedRunFiles = safetySet.allImpactedTestFiles.filter((file) => failedRunSet.has(file));
+		const intersectsFailedRunFiles = intersectingFailedRunFiles.length > 0;
+		const health = trainReadiness.mainlineHealth ?? null;
+		const deterministic2Of2Unfixed =
+			!health ||
+			health.deterministicRegressionScope.kind === "unfixed_deterministic" ||
+			health.deterministicRegressionScope.kind === "unknown_incomplete_triage";
+		const isMappedDocOrUiFile = (file: string): boolean => {
+			if (isWebUiBrowserSubsetOnlySeed(file) || isPureUnconsumedMarkdownDoc(file)) return true;
+			if (!file.endsWith(".md")) return false;
+			return resolveExplicitNonImportRootTestConsumers({ changedFile: file }).matchedRuleIds.length > 0;
+		};
+		const isPureUiOrMappedDocsCandidate =
+			changedFiles.length > 0 && changedFiles.every((file) => isMappedDocOrUiFile(file));
+
+		const disqualifyingReasons: string[] = [];
+		if (requireFull) disqualifyingReasons.push("dim4_require_full");
+		if (highSemanticConflict) disqualifyingReasons.push("dim3_high_semantic_conflict");
+		if (!dim5.covered) disqualifyingReasons.push("dim5_platform_gap");
+		if (dim2.tier === "high_blast_radius") disqualifyingReasons.push("dim2_high_blast_radius");
+		if (deterministic2Of2Unfixed) disqualifyingReasons.push("deterministic_2_of_2_unfixed_or_triage_incomplete");
+		if (!health?.unattributedOrInfraPending.verified0Of2Unattributed) {
+			disqualifyingReasons.push("not_verified_0_of_2_unattributed_window");
+		}
+		if (safetySet.unknown) disqualifyingReasons.push("safety_impact_set_unknown");
+		if (intersectsFailedRunFiles) disqualifyingReasons.push("unbudgeted_safety_set_intersects_failed_run");
+		if (!isPureUiOrMappedDocsCandidate) disqualifyingReasons.push("not_pure_ui_or_mapped_docs");
+
+		redPeriodShadowAssessment = {
+			shadowModeOnly: true,
+			actualRoutePreserved: route,
+			safetyImpactTestCount: safetySet.allImpactedTestFiles.length,
+			safetyImpactUnknown: safetySet.unknown,
+			safetyImpactUnknownReasons: safetySet.unknownReasons,
+			intersectsFailedRunFiles,
+			intersectingFailedRunFiles,
+			deterministic2Of2Unfixed,
+			isPureUiOrMappedDocsCandidate,
+			candidateWouldQualifyForFutureShadowDefer: disqualifyingReasons.length === 0,
+			disqualifyingReasons,
+		};
+	}
+
 	return {
 		route,
 		reasons,
@@ -951,6 +1152,8 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		recommendedSyncFlags,
 		requiresBaseBranchSyncWs3Flags: true,
 		recommendedPostHandbackAction,
+		...(trainReadiness.mainlineHealth !== undefined ? { mainlineHealth: trainReadiness.mainlineHealth } : {}),
+		...(redPeriodShadowAssessment !== null ? { redPeriodShadowAssessment } : {}),
 		dimensions: {
 			dimension1TrainOperational: dim1,
 			dimension2ChangeRisk: dim2,

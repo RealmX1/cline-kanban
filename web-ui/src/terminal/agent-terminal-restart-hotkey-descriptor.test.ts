@@ -8,7 +8,7 @@ import {
 import { isMacPlatform } from "@/utils/platform";
 
 function createRestartKeyEvent(overrides: KeyboardEventInit = {}): KeyboardEvent {
-	return new KeyboardEvent("keydown", {
+	const event = new KeyboardEvent("keydown", {
 		key: "r",
 		code: "KeyR",
 		ctrlKey: true,
@@ -17,24 +17,59 @@ function createRestartKeyEvent(overrides: KeyboardEventInit = {}): KeyboardEvent
 		cancelable: true,
 		...overrides,
 	});
+	if (overrides.modifierAltGraph !== undefined) {
+		const altGraph = overrides.modifierAltGraph;
+		Object.defineProperty(event, "getModifierState", {
+			value: (modifier: string) => modifier === "AltGraph" && altGraph,
+			configurable: true,
+		});
+	}
+	return event;
 }
 
 describe("agent-terminal-restart-hotkey-descriptor", () => {
-	it("精确匹配 ⌃⌥R / Ctrl+Alt+R（含 macOS Option 字符 ®），拒绝其它修饰键与 AltGraph", () => {
+	it("精确匹配 ⌃⌥R / Ctrl+Alt+R（含 macOS Option 字符 ® 与 Firefox AltGraph 置位），非 macOS 拒绝 AltGr", () => {
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent())).toBe(true);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ key: "R" }))).toBe(true);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ key: "®", code: "KeyR" }))).toBe(true);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ key: "\x12", code: "KeyR" }))).toBe(true);
+		// macOS Firefox 按下 Control+Option+R 时 Option 会同时置位 AltGraph，必须正常匹配。
+		expect(
+			isAgentTerminalRestartKeyboardEvent(
+				createRestartKeyEvent({ key: "r", code: "KeyR", modifierAltGraph: true }),
+				{
+					isMac: true,
+				},
+			),
+		).toBe(true);
+		expect(
+			isAgentTerminalRestartKeyboardEvent(
+				createRestartKeyEvent({ key: "®", code: "KeyR", modifierAltGraph: true }),
+				{
+					isMac: true,
+				},
+			),
+		).toBe(true);
+		expect(
+			isAgentTerminalRestartKeyboardEvent(
+				createRestartKeyEvent({ key: "\x12", code: "KeyR", modifierAltGraph: true }),
+				{
+					isMac: true,
+				},
+			),
+		).toBe(true);
 		// Dvorak 等非 QWERTY 布局：逻辑 R 在物理 KeyO 上匹配，物理 KeyR 上是其它字母时不误匹配。
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ key: "r", code: "KeyO" }))).toBe(true);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ key: "p", code: "KeyR" }))).toBe(false);
 
-		// 拒绝浏览器刷新、终端反向搜索、单独 Option+R、带 Shift/Meta、AltGraph 以及其它按键。
+		// 拒绝浏览器刷新、终端反向搜索、单独 Option+R、带 Shift/Meta、非 macOS AltGr 以及其它按键。
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ altKey: false }))).toBe(false);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ ctrlKey: false }))).toBe(false);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ metaKey: true }))).toBe(false);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ shiftKey: true }))).toBe(false);
-		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ modifierAltGraph: true }))).toBe(false);
+		expect(
+			isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ modifierAltGraph: true }), { isMac: false }),
+		).toBe(false);
 		expect(isAgentTerminalRestartKeyboardEvent(createRestartKeyEvent({ key: "k", code: "KeyK" }))).toBe(false);
 
 		expect(formatAgentTerminalRestartHotkeyLabel()).toBe(isMacPlatform ? "⌃⌥R" : "Ctrl+Alt+R");

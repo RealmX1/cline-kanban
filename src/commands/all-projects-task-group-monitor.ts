@@ -53,6 +53,7 @@ export async function runAllProjectsTaskGroupMonitor(input: {
 	enrichResult?: (
 		result: AllProjectsTaskGroupQueryResult,
 		signal: AbortSignal,
+		snapshot: RuntimeAllProjectsTaskGroupQuerySnapshot,
 	) => Promise<AllProjectsTaskGroupQueryResult & Record<string, unknown>>;
 	filters: AllProjectsTaskGroupQueryFilters;
 	intervalMs: number;
@@ -134,7 +135,7 @@ export async function runAllProjectsTaskGroupMonitor(input: {
 				);
 				try {
 					result = await runMonitorOperationWithCancellation(
-						(signal) => enrichResult(baseResult, signal),
+						(signal) => enrichResult(baseResult, signal, snapshot),
 						AbortSignal.any([input.signal, enrichController.signal]),
 					);
 				} catch (enrichError) {

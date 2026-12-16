@@ -40,7 +40,10 @@ import { readAgentRaisedPendingUserDecisions } from "../../state/agent-raised-pe
 import { writeTaskCardPeerInstanceOwnershipTransfer } from "../../state/task-peer-instance-ownership-transfer-card-writes";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { loadPersistedWorkspaceStateById, loadWorkspaceBoardById } from "../../state/workspace-state";
-import { withTaskClosureLifecycleLocks } from "../../task-closure/task-closure-operation-store";
+import {
+	isTaskClosureOrReopeningInProgress,
+	withTaskClosureLifecycleLocks,
+} from "../../task-closure/task-closure-operation-store";
 import { readTaskCommandExecutions } from "../../task-command-execution/task-command-execution-store";
 import {
 	hasSameProcessGeneration,
@@ -338,6 +341,27 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			await runGit(scope.workspacePath, ["update-ref", "-d", refName]);
 	};
 
+	const inspectTaskClosureOrReopeningState = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		card: RuntimeBoardCard,
+	): Promise<{ inProgress: boolean; unreadableErrorMessage: string | null }> => {
+		try {
+			const inProgress = await isTaskClosureOrReopeningInProgress(
+				{
+					workspaceId: scope.workspaceId,
+					taskId: card.id,
+					taskIncarnationCreatedAtEpochMs: card.createdAt,
+				},
+				card.taskClosureOperationProgress,
+			);
+			return { inProgress, unreadableErrorMessage: null };
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			deps.warn(`检查任务 ${card.id} 结案/重开持久化状态失败，按保守拦截处理：${detail}`);
+			return { inProgress: true, unreadableErrorMessage: detail };
+		}
+	};
+
 	// ── 阻塞项 ────────────────────────────────────────────────────────────────────
 
 	// 传输模式判定：Done 列走极轻只读归档；否则有工作树走完整迁移，无工作树无会话走只迁卡片。
@@ -420,8 +444,14 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				code: "task_awaiting_release_from_its_own_source",
 				message: "任务本身还在等它的来源实例确认迁出，激活之前不能再迁走。",
 			});
-		if (card.taskClosureOperationProgress)
-			blockers.push({ code: "task_closure_in_progress", message: "任务正在结案或重开，完成后再认领。" });
+		const closureState = await inspectTaskClosureOrReopeningState(scope, card);
+		if (closureState.inProgress)
+			blockers.push({
+				code: "task_closure_in_progress",
+				message: closureState.unreadableErrorMessage
+					? "无法确认任务的结案或重开持久化状态，已保守阻止认领，请检查结案记录后再试。"
+					: "任务正在结案或重开，完成后再认领。",
+			});
 		const handoverStatus = card.taskMainSessionHandover?.status;
 		if (
 			handoverStatus === "waiting_for_sessions_to_stop" ||
@@ -1196,6 +1226,19 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const persisted = await loadPersistedWorkspaceStateById(scope.workspaceId);
 		const found = findCardWithColumn(persisted.board, record.sourceTask.taskId);
 		if (!found) return { blockers: [{ code: "task_not_found", detail: "任务已不在看板上。" }] };
+		const closureStateAtFreeze = await inspectTaskClosureOrReopeningState(scope, found.card);
+		if (closureStateAtFreeze.inProgress) {
+			return {
+				blockers: [
+					{
+						code: "task_closure_in_progress",
+						detail: closureStateAtFreeze.unreadableErrorMessage
+							? "无法确认任务的结案或重开持久化状态，已保守阻止冻结，请检查结案记录后再试。"
+							: "任务正在结案或重开，不能冻结迁出；请完成后重新认领。",
+					},
+				],
+			};
+		}
 		const pathInfo = await resolveTaskWorktreePath(scope, found.card);
 		const frozenAtEpochMs = now();
 		const blobs: PeerTaskReleaseMaterialBlob[] = [];
@@ -1277,13 +1320,12 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				bundlePrerequisiteCommits: bundle.prerequisiteCommits,
 			};
 		}
-		const snapshotCard =
-			record.transferMode === "done_read_only_archive" && found.card.taskClosureSummary
-				? {
-						...found.card,
-						taskClosureSummary: sanitizeTaskClosureRecordForPortableArchive(found.card.taskClosureSummary),
-					}
-				: found.card;
+		const snapshotCard = found.card.taskClosureSummary
+			? {
+					...found.card,
+					taskClosureSummary: sanitizeTaskClosureRecordForPortableArchive(found.card.taskClosureSummary),
+				}
+			: found.card;
 		const cardSnapshot = await writePeerTaskReleaseMaterialBuffer(
 			record.claimId,
 			Buffer.from(JSON.stringify({ boardColumnId: found.columnId, card: snapshotCard }), "utf8"),
@@ -2024,59 +2066,99 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				manifest.blobs.every((blob) => verified.has(blob.sha256))
 			);
 		};
-		let abortAfterLock: { message: string } | null = null;
 		let releasedRecordForContinuationEvent: PeerTaskReleaseRecord | null = null;
-		const response = await withTaskClosureLifecycleLocks(scope.workspaceId, [record.sourceTask.taskId], async () =>
-			peerTaskReleaseJournalStoreFor(scope.workspaceId).mutate<PeerTaskReleaseCommitResponse>(async (current) => {
+		const response = await withTaskClosureLifecycleLocks(scope.workspaceId, [record.sourceTask.taskId], async () => {
+			const { commitResult, abortedRecordForCleanup } = await peerTaskReleaseJournalStoreFor(
+				scope.workspaceId,
+			).mutate<{
+				commitResult: PeerTaskReleaseCommitResponse;
+				abortedRecordForCleanup: PeerTaskReleaseRecord | null;
+			}>(async (current) => {
 				const latest = current.releases.find((candidate) => candidate.releaseKey === releaseKey);
 				if (!latest)
 					return {
 						document: null,
 						result: {
-							outcome: "rejected",
-							message: "找不到这次认领。",
-							status: { found: false, claimId: input.claimId },
+							commitResult: {
+								outcome: "rejected",
+								message: "找不到这次认领。",
+								status: { found: false, claimId: input.claimId },
+							},
+							abortedRecordForCleanup: null,
 						},
 					};
+				const abortLatestInLock = (message: string) => {
+					const aborted: PeerTaskReleaseRecord = {
+						...latest,
+						phase: "aborted",
+						abortReason: "source_changed_after_freeze",
+						abortMessage: message,
+						waitingFor: null,
+						updatedAtEpochMs: now(),
+					};
+					return {
+						document: withReplacedPeerTaskReleaseRecord(current, aborted),
+						result: {
+							commitResult: {
+								outcome: "aborted" as const,
+								message: aborted.abortMessage,
+								status: projectPeerTaskReleaseStatus(aborted),
+							},
+							abortedRecordForCleanup: aborted,
+						},
+					};
+				};
 				if (latest.phase === "released") {
 					// 重发的 commit：上次锁外补记「由另一实例接续」可能失败了，这里再补一次（已记过的直接跳过）。
 					if (evidenceMatches(latest)) releasedRecordForContinuationEvent = latest;
 					return {
 						document: null,
-						result: evidenceMatches(latest)
-							? { outcome: "released", message: null, status: projectPeerTaskReleaseStatus(latest) }
-							: {
-									outcome: "rejected",
-									message: "这次认领已经以另一份回读证据完成。",
-									status: projectPeerTaskReleaseStatus(latest),
-								},
+						result: {
+							commitResult: evidenceMatches(latest)
+								? { outcome: "released", message: null, status: projectPeerTaskReleaseStatus(latest) }
+								: {
+										outcome: "rejected",
+										message: "这次认领已经以另一份回读证据完成。",
+										status: projectPeerTaskReleaseStatus(latest),
+									},
+							abortedRecordForCleanup: null,
+						},
 					};
 				}
 				if (latest.phase === "aborted")
 					return {
 						document: null,
 						result: {
-							outcome: "aborted",
-							message: latest.abortMessage,
-							status: projectPeerTaskReleaseStatus(latest),
+							commitResult: {
+								outcome: "aborted",
+								message: latest.abortMessage,
+								status: projectPeerTaskReleaseStatus(latest),
+							},
+							abortedRecordForCleanup: null,
 						},
 					};
 				if (latest.phase !== "frozen" || !latest.manifest)
 					return {
 						document: null,
 						result: {
-							outcome: "rejected",
-							message: "来源还没冻结完材料。",
-							status: projectPeerTaskReleaseStatus(latest),
+							commitResult: {
+								outcome: "rejected",
+								message: "来源还没冻结完材料。",
+								status: projectPeerTaskReleaseStatus(latest),
+							},
+							abortedRecordForCleanup: null,
 						},
 					};
 				if (!evidenceMatches(latest))
 					return {
 						document: null,
 						result: {
-							outcome: "rejected",
-							message: "回读证据与冻结清单不一致；认领方需要重新下载并核对材料。",
-							status: projectPeerTaskReleaseStatus(latest),
+							commitResult: {
+								outcome: "rejected",
+								message: "回读证据与冻结清单不一致；认领方需要重新下载并核对材料。",
+								status: projectPeerTaskReleaseStatus(latest),
+							},
+							abortedRecordForCleanup: null,
 						},
 					};
 				// 来源停写证据：在锁内重算本机工作树，必须仍与冻结时一致。
@@ -2110,33 +2192,27 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 								frozenWorktreeIndexPath: peerTaskReleaseFrozenWorktreeIndexPathFor(latest.claimId),
 							})
 						: { matches: false as const, mismatches: ["任务工作树不存在"] };
+				if (found) {
+					const closureStateAtCommit = await inspectTaskClosureOrReopeningState(scope, found.card);
+					if (closureStateAtCommit.inProgress) {
+						return abortLatestInLock(
+							closureStateAtCommit.unreadableErrorMessage
+								? "提交前无法确认来源任务的结案或重开持久化状态，已中止迁出，请检查结案记录后再试。"
+								: "冻结之后来源任务存在进行中的结案或重开操作，请完成后重新认领。",
+						);
+					}
+				}
 				// 附属存储同样要停写：冻结之后在本机改过的（界面里改 prompt、确认 finding、注册验证、发布可视化），
 				// 认领方拿到的就是旧版本。逐个重导出与冻结时的材料比对，变了就中止，让认领方重新认领拿到新版本。
 				const changedSideStores =
 					verification.matches && found ? await listSideStoresChangedSinceFreeze(scope, latest, found.card) : [];
 				if (verification.matches && changedSideStores.length) {
-					abortAfterLock = {
-						message: `冻结之后来源上改过这张卡的${changedSideStores.join("、")}，请重新认领以带上最新内容。`,
-					};
-					return {
-						document: null,
-						result: {
-							outcome: "aborted",
-							message: abortAfterLock.message,
-							status: projectPeerTaskReleaseStatus(latest),
-						},
-					};
+					return abortLatestInLock(
+						`冻结之后来源上改过这张卡的${changedSideStores.join("、")}，请重新认领以带上最新内容。`,
+					);
 				}
 				if (!verification.matches) {
-					abortAfterLock = { message: `冻结之后来源工作树被改动：${verification.mismatches.join("；")}` };
-					return {
-						document: null,
-						result: {
-							outcome: "aborted",
-							message: abortAfterLock.message,
-							status: projectPeerTaskReleaseStatus(latest),
-						},
-					};
+					return abortLatestInLock(`冻结之后来源工作树被改动：${verification.mismatches.join("；")}`);
 				}
 				const released: PeerTaskReleaseRecord = {
 					...latest,
@@ -2164,22 +2240,22 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				releasedRecordForContinuationEvent = released;
 				return {
 					document: null,
-					result: { outcome: "released", message: null, status: projectPeerTaskReleaseStatus(released) },
+					result: {
+						commitResult: { outcome: "released", message: null, status: projectPeerTaskReleaseStatus(released) },
+						abortedRecordForCleanup: null,
+					},
 				};
-			}),
-		);
+			});
+			if (abortedRecordForCleanup) {
+				leaseByReleaseKey.delete(releaseKey);
+				await clearCardFenceOfAbortedRelease(scope, abortedRecordForCleanup);
+				await removeReleaseGitRefs(scope, abortedRecordForCleanup).catch(() => undefined);
+				await removePeerTaskReleaseMaterial(abortedRecordForCleanup.claimId).catch(() => undefined);
+			}
+			return commitResult;
+		});
 		if (releasedRecordForContinuationEvent)
 			recordContinuationOnOtherKanbanInstance(scope, releasedRecordForContinuationEvent);
-		if (abortAfterLock) {
-			const aborted = await abortOpenRelease(
-				scope,
-				releaseKey,
-				"source_changed_after_freeze",
-				(abortAfterLock as { message: string }).message,
-			);
-			if (aborted)
-				return { outcome: "aborted", message: aborted.abortMessage, status: projectPeerTaskReleaseStatus(aborted) };
-		}
 		return response;
 	};
 
@@ -2327,13 +2403,16 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 						},
 					};
 				}
-				if (found.card.taskClosureOperationProgress) {
+				const closureStateAtReconcile = await inspectTaskClosureOrReopeningState(scope, found.card);
+				if (closureStateAtReconcile.inProgress) {
 					return {
 						document: null,
 						result: {
 							outcome: "diverged",
 							divergenceReason: "task_closure_in_progress",
-							message: "来源任务正在结案或重开，不能自动合龙。",
+							message: closureStateAtReconcile.unreadableErrorMessage
+								? "无法确认来源任务的结案或重开持久化状态，已保守阻止自动合龙。"
+								: "来源任务正在结案或重开，不能自动合龙。",
 							status: null,
 						},
 					};

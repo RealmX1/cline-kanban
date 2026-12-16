@@ -1,5 +1,6 @@
 import * as RadixTooltip from "@radix-ui/react-tooltip";
 import { isValidElement, type ReactNode, useRef } from "react";
+import { cn } from "@/components/ui/cn";
 import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 
 export function TooltipProvider({ children }: { children: ReactNode }): React.ReactElement {
@@ -11,11 +12,13 @@ export function Tooltip({
 	children,
 	side,
 	delayDuration,
+	contentClassName,
 }: {
 	content: ReactNode;
 	children: ReactNode;
 	side?: "top" | "right" | "bottom" | "left";
 	delayDuration?: number;
+	contentClassName?: string;
 }): React.ReactElement {
 	const triggerRef = useRef<HTMLButtonElement>(null);
 	const forwardWheelRef = useTaskCardPortalWheelScrollForwarding<HTMLDivElement>(triggerRef);
@@ -40,7 +43,10 @@ export function Tooltip({
 				<RadixTooltip.Content
 					ref={forwardWheelRef}
 					side={side}
-					className="z-50 rounded-md border border-border bg-surface-2 px-2.5 py-1.5 text-xs text-text-primary shadow-lg"
+					className={cn(
+						"z-50 rounded-md border border-border bg-surface-2 px-2.5 py-1.5 text-xs text-text-primary shadow-lg",
+						contentClassName,
+					)}
 					style={{ animation: "kb-tooltip-show 100ms ease" }}
 					sideOffset={5}
 				>

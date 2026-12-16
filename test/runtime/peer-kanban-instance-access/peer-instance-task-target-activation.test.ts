@@ -5,7 +5,10 @@ import {
 	getActivePeerInstanceTaskTarget,
 	resetActivePeerInstanceTaskTargetForTest,
 } from "../../../src/commands/peer-instance-task-target";
-import { describeTaskCliCommandForSameTarget } from "../../../src/commands/task";
+import {
+	describeTaskCliCommandForSameTarget,
+	resolveClosureSuccessorWorkspaceIdForTarget,
+} from "../../../src/commands/task";
 import type { PairedPeerKanbanInstanceSummary } from "../../../src/core/peer-kanban-instance-access-contract";
 
 const peers = [
@@ -65,6 +68,13 @@ describe("kanban task --instance 的目标解析", () => {
 		await expect(
 			activate("message", { instance: "ws-b", project: "p", expectTaskIncarnation: "abc" }),
 		).rejects.toThrow("创建时间");
+		await expect(activate("trash", { instance: "ws-b", project: "p", expectTaskIncarnation: "" })).rejects.toThrow(
+			"创建时间",
+		);
+		await expect(activate("trash", { instance: "ws-b", project: "p", expectTaskIncarnation: "   " })).rejects.toThrow(
+			"创建时间",
+		);
+		await expect(activate("message", { expectTaskIncarnation: "" })).rejects.toThrow("只与 --instance 一起使用");
 		await expect(activate("message", { expectTaskIncarnation: "1764201600000" })).rejects.toThrow(
 			"只与 --instance 一起使用",
 		);
@@ -80,6 +90,28 @@ describe("kanban task --instance 的目标解析", () => {
 		expect(expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget()).toEqual({
 			expectedTaskIncarnationCreatedAtEpochMs: 1764201600000,
 		});
+	});
+
+	it("trash（含 done / close 别名）接受 --instance 与 --expect-task-incarnation，并校验承接项目归属", async () => {
+		await activate("trash", { instance: "ws-b", project: "p", expectTaskIncarnation: "1764201600000" });
+		const target = getActivePeerInstanceTaskTarget();
+		expect(target?.qualifiedWorkspaceId).toBe("bbbbbbbbbbbb~p");
+		expect(expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget()).toEqual({
+			expectedTaskIncarnationCreatedAtEpochMs: 1764201600000,
+		});
+		expect(resolveClosureSuccessorWorkspaceIdForTarget(undefined, "bbbbbbbbbbbb~p", target)).toBe("bbbbbbbbbbbb~p");
+		expect(resolveClosureSuccessorWorkspaceIdForTarget("other-proj", "bbbbbbbbbbbb~p", target)).toBe(
+			"bbbbbbbbbbbb~other-proj",
+		);
+		expect(resolveClosureSuccessorWorkspaceIdForTarget("bbbbbbbbbbbb~other-proj", "bbbbbbbbbbbb~p", target)).toBe(
+			"bbbbbbbbbbbb~other-proj",
+		);
+		expect(() =>
+			resolveClosureSuccessorWorkspaceIdForTarget("cccccccccccc~other-proj", "bbbbbbbbbbbb~p", target),
+		).toThrow("同一个所属实例");
+		expect(() => resolveClosureSuccessorWorkspaceIdForTarget("bbbbbbbbbbbb~p", "local-proj", null)).toThrow(
+			"不能指向其他设备上的项目",
+		);
 	});
 
 	it("不支持 --instance 的子命令被拒绝", async () => {

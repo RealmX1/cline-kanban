@@ -138,6 +138,7 @@ import {
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
 import { createPeerKanbanInstanceIngressTrpcClient } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import { createPeerKanbanInstanceTaskEstimatedCostFanout } from "../peer-kanban-instance-access/peer-kanban-instance-task-estimated-cost-fanout";
 import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import { createPeerTaskReleaseService } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
@@ -1649,6 +1650,22 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		getPeerConnectionGeneration: (peerId) =>
 			deps.runtimeStateHub.getPeerKanbanInstanceConnectionGeneration?.(peerId) ?? 0,
 	});
+	// 跨实例统一看板任务与会话估算成本扇出：仅服务本机请求（对端入口进来的请求只查本机服务，绝不二次转发）。
+	const taskEstimatedCostFanout = createPeerKanbanInstanceTaskEstimatedCostFanout({
+		readLocalBatch: (request) => dailyWorkProgressStatisticsService.getTaskEstimatedCostBatch(request),
+		readLocalDetail: (request) => dailyWorkProgressStatisticsService.getTaskEstimatedCostDetail(request),
+		isPeerKnownUnavailable: (peerId) => deps.runtimeStateHub.isPeerKanbanInstanceKnownUnavailable?.(peerId) ?? false,
+		getPeerConnectionGeneration: (peerId) =>
+			deps.runtimeStateHub.getPeerKanbanInstanceConnectionGeneration?.(peerId) ?? 0,
+	});
+	const localCallerDailyWorkProgressStatisticsApi = {
+		getSummary: dailyWorkProgressStatisticsService.getSummary,
+		getTokenUsageSummary: dailyWorkProgressStatisticsService.getTokenUsageSummary,
+		getTaskEstimatedCostBatch: taskEstimatedCostFanout.getTaskEstimatedCostBatch,
+		getTaskEstimatedCostDetail: taskEstimatedCostFanout.getTaskEstimatedCostDetail,
+		claimCelebrations: dailyWorkProgressStatisticsService.claimCelebrations,
+		setWorkDayStart: dailyWorkProgressStatisticsService.setWorkDayStart,
+	};
 
 	const hookReviewSnapshotReadinessProbesByWorkspaceId = new Map<
 		string,
@@ -2662,7 +2679,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					? browserViewingPeerKanbanInstanceProjectHeader
 					: null,
 			taskCommandExecutionApi,
-			dailyWorkProgressStatisticsApi: dailyWorkProgressStatisticsService,
+			dailyWorkProgressStatisticsApi: peerKanbanInstanceAccessorPrincipal
+				? dailyWorkProgressStatisticsService
+				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
 			taskIndexingSupportApi,
 			taskLookupConversationApi,

@@ -2331,6 +2331,67 @@ describe("taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
 		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 		expect(harness.callOrder).toEqual([]);
 	});
+
+	it("处于跨实例迁出围栏的 Done 卡发起重开时必须立即拒绝，不得在磁盘留下 restoring_archive 操作记录", async () => {
+		seedWorkspace(
+			createBoard({
+				trash: [
+					createCard("task-fenced", {
+						taskPeerInstanceOwnershipTransfer: {
+							role: "releasing_to_peer_instance",
+							claimId: "11111111-1111-4111-8111-111111111111",
+							phase: "frozen",
+							busyStrategy: "interrupt",
+							claimingPeerInstance: {
+								persistentKanbanInstanceId: "peer-1",
+								displayName: "ws-a",
+								grantId: "grant-1",
+							},
+							requestedAtEpochMs: 1_000,
+							lastChangedAtEpochMs: 1_000,
+						},
+					}),
+				],
+			}),
+		);
+		const { api } = createApiForTest();
+
+		await expect(
+			api.restoreTaskCardFromDoneIntoReviewResumingAgentSession(
+				WORKSPACE_SCOPE,
+				{ taskId: "task-fenced" },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			),
+		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+		expect(harness.closureOperations.size).toBe(0);
+		expect(harness.callOrder).toEqual([]);
+	});
+
+	it("处于搁置态的 Done 卡发起重开时必须立即拒绝，不得在磁盘留下 restoring_archive 操作记录", async () => {
+		seedWorkspace(
+			createBoard({
+				trash: [
+					createCard("task-shelved-done", {
+						taskShelvingState: {
+							isShelved: true,
+							lastChangedAt: 1_000,
+						},
+					}),
+				],
+			}),
+		);
+		const { api } = createApiForTest();
+
+		await expect(
+			api.restoreTaskCardFromDoneIntoReviewResumingAgentSession(
+				WORKSPACE_SCOPE,
+				{ taskId: "task-shelved-done" },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			),
+		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+		expect(harness.closureOperations.size).toBe(0);
+		expect(harness.callOrder).toEqual([]);
+	});
 });
 
 describe("taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup", () => {

@@ -711,13 +711,27 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		active = null;
 		recordActivePeerKanbanInstanceIngressListener(null, null);
 		if (!stopping) return;
-		await new Promise<void>((resolveClose) => {
-			stopping.server.close(() => resolveClose());
-			// server.close 要等所有连接结束，而已升级成 WebSocket 的连接不在 closeAllConnections 的管辖内：
-			// 逐个销毁，否则换监听会被一条开着的终端连接卡住，入口在此期间整体不可用。
-			for (const socket of stopping.connectedSockets) socket.destroy();
-			stopping.server.closeAllConnections();
-		});
+		const socketsToClose = [...stopping.connectedSockets];
+		// 必须在调用 socket.destroy() 之前检查 socket.closed 并注册 close 监听：
+		// Node.js 22 中 destroy() 会同步置 socket.closed=true，但 "close" 事件（含异步审计日志入队）仍在 nextTick 派发；
+		// 先注册监听再 destroy 才能确保所有 socket close 回调均在 stopActive 返回前执行完毕，彻底消除 ENOTEMPTY 竞态。
+		const socketClosePromises = socketsToClose.map((socket) =>
+			socket.closed
+				? Promise.resolve()
+				: new Promise<void>((resolveSocketClose) => {
+						socket.once("close", () => resolveSocketClose());
+					}),
+		);
+		await Promise.all([
+			new Promise<void>((resolveClose) => {
+				stopping.server.close(() => resolveClose());
+				// server.close 要等所有连接结束，而已升级成 WebSocket 的连接不在 closeAllConnections 的管辖内：
+				// 逐个销毁，否则换监听会被一条开着的终端连接卡住，入口在此期间整体不可用。
+				for (const socket of socketsToClose) socket.destroy();
+				stopping.server.closeAllConnections();
+			}),
+			...socketClosePromises,
+		]);
 	};
 
 	const scheduleListenRetry = (reasonMessage: string, listener: PeerKanbanInstanceIngressListenerSettings): void => {

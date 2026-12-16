@@ -31,6 +31,14 @@
 		"urgentBacklogMaxNormalizedLoad1m": 0.85,
 		"launchdStartIntervalSeconds": 300
 	},
+	"redRecoveryPolicy": {
+		"enableZeroOfTwoSingleReverify": true,
+		"zeroOfTwoReverifyCooldownSeconds": 600,
+		"zeroOfTwoMaxAttemptsPerSnapshot": 1,
+		"enableTrainRecoveryHostPriority": true,
+		"allowBusyRecoveryOverride": false,
+		"busyRecoveryMaxNormalizedLoad1m": 0.85
+	},
 	"tier1Command": "npm run check:task",
 	"tier1MaxAffectedPrecommitFiles": 60,
 	"fullValidationCommand": "npm run check:full",

@@ -8,7 +8,11 @@ function AppErrorFallback({ error, resetError }: { error: unknown; resetError: (
 	const message = error instanceof Error ? error.message : "Cline hit an unexpected UI error.";
 
 	return (
-		<div className="min-h-screen bg-surface-0 text-text-primary flex items-center justify-center p-6">
+		<div
+			role="alert"
+			data-verification-anchor="app-error-boundary-fallback"
+			className="min-h-screen bg-surface-0 text-text-primary flex items-center justify-center p-6"
+		>
 			<div className="w-full max-w-lg rounded-xl border border-border bg-surface-1 p-6 shadow-2xl">
 				<div className="flex items-center gap-3 text-text-primary">
 					<div className="flex h-10 w-10 items-center justify-center rounded-lg border border-status-red/30 bg-status-red/10 text-status-red">
