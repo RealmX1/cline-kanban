@@ -180,7 +180,7 @@ import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agen
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
 import type { BoardCard, BoardData } from "@/types";
 import {
-	collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog,
+	collectPeerClaimEvidenceInProjectCatalog,
 	isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer,
 } from "@/utils/peer-task-claim-card-presentation";
 import {
@@ -1983,9 +1983,9 @@ export default function App(): ReactElement {
 	// 普通搜索。接续卡从各项目的跨项目条目、当前项目的卡，以及统一任务视图数据源层的条目（远端成员整板投影、
 	// 扩展快照，不受目录 7 天取景限制）里找。
 	const viewingSystemEntriesInProjects = viewingSystemModel.entriesInProjects;
-	const taskIncarnationKeysSupersededByActivePeerClaimSuccessors = useMemo(
+	const peerClaimEvidence = useMemo(
 		() =>
-			collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog({
+			collectPeerClaimEvidenceInProjectCatalog({
 				currentProjectId: isCurrentProjectBoardHydrated ? currentProjectId : null,
 				currentProjectBoard: board,
 				projects,
@@ -2001,8 +2001,7 @@ export default function App(): ReactElement {
 			viewingSystemEntriesInProjects,
 		],
 	);
-	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstanceRef.current =
-		taskIncarnationKeysSupersededByActivePeerClaimSuccessors;
+	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstanceRef.current = peerClaimEvidence.sourceKeys;
 	const taskSpotlightSearch = useTaskSpotlightSearchController({
 		board,
 		currentProjectId,
@@ -2017,7 +2016,10 @@ export default function App(): ReactElement {
 		crossProjectWorkspaceId: currentProjectId,
 		crossProjectExcludeProjectIds: crossProjectTaskSearchExcludeProjectIds,
 		onOpenTaskInProject: handleOpenTaskInProject,
-		taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance: taskIncarnationKeysSupersededByActivePeerClaimSuccessors,
+		projects,
+		entriesInProjects: viewingSystemEntriesInProjects,
+		localPersistentKanbanInstanceId,
+		peerClaimEvidence,
 	});
 	// 其他项目（含其他设备）的卡：与卡上的 Start 按钮同一条按卡命令，由所属项目执行。
 	const startOtherProjectBacklogTaskCardFromBatchSelection = useCallback(
@@ -3049,6 +3051,7 @@ export default function App(): ReactElement {
 				<TaskSpotlightSearchDialog
 					controller={taskSpotlightSearch}
 					onAskTaskLookupAgent={(questionText) => {
+						if (taskSpotlightSearch.isTaskLookupUnavailable) return;
 						const filters = taskSpotlightSearch.filterSelection;
 						taskLookupWorkbench.open({
 							questionText,

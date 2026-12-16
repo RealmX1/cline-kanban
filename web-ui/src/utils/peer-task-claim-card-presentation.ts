@@ -172,13 +172,25 @@ export function buildDisplayNameByPeerKanbanInstanceId(
 	return displayNameById;
 }
 
+// 来自目录、整板、聚合条目的迁移证据与可见性必须使用同一套授权判据。
+export function isProjectReadableForTaskDiscovery(project: RuntimeProjectSummary): boolean {
+	if (project.availability.status !== "available") return false;
+	const owner = project.owningPeerKanbanInstance;
+	if (!owner) return !looksLikePeerKanbanInstanceQualifiedWorkspaceId(project.id);
+	return (
+		parseRemoteProjectId(project.id)?.persistentKanbanInstanceId === owner.persistentKanbanInstanceId &&
+		owner.reachabilityStatus === "reachable" &&
+		owner.peerProtocolVersionCompatible !== false
+	);
+}
+
 /**
  * 普通搜索不收的来源卡（按 formatTaskIncarnationKeyInUnifiedBoard 的「workspace + 任务号 + 代次」键）：项目目录里已
  * 显示为已迁出的条目，以及已被认领接续卡取代、却还没显示成已迁出（例如当前打开的是另一台设备上的项目、读到的是它离线前的旧快照；或跨项目搜索索引是在迁出
  * 之前读到的）。接续卡从项目目录里各项目的跨项目条目与当前项目自己的卡里找，判据同 All projects 分区
  * （collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey）。
  */
-export function collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog(input: {
+export function collectPeerClaimEvidenceInProjectCatalog(input: {
 	currentProjectId: string | null;
 	currentProjectBoard: BoardData;
 	projects: readonly RuntimeProjectSummary[];
@@ -186,9 +198,16 @@ export function collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsI
 	// 统一任务视图数据源层里比目录更全的条目（浏览器读到的远端成员整板投影、扩展快照）：接续卡在这些条目里、
 	// 却超出目录 7 天取景时也要认出来源卡。
 	additionalEntriesInProjects?: readonly CrossProjectTaskSwitcherEntryInProject[];
-}): ReadonlySet<string> {
-	const { currentProjectId, currentProjectBoard, projects, localPersistentKanbanInstanceId } = input;
-	const additionalEntriesInProjects = input.additionalEntriesInProjects ?? [];
+}) {
+	const { currentProjectBoard, localPersistentKanbanInstanceId } = input;
+	// 断连时详情可以保留旧板，撤权时目录也可能先于旧板清空。两者都不再提供跨设备认领证据。
+	const projects = input.projects.filter(isProjectReadableForTaskDiscovery);
+	const allowed = new Set(projects.map((project) => project.id));
+	const accepts = (id: string) => !looksLikePeerKanbanInstanceQualifiedWorkspaceId(id) || allowed.has(id);
+	const currentProjectId = input.currentProjectId && accepts(input.currentProjectId) ? input.currentProjectId : null;
+	const additionalEntriesInProjects = (input.additionalEntriesInProjects ?? []).filter((item) =>
+		accepts(item.workspaceId),
+	);
 	const successors = collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey(
 		[
 			...additionalEntriesInProjects.map(({ workspaceId, entry }) => ({
@@ -219,6 +238,14 @@ export function collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsI
 		localPersistentKanbanInstanceId,
 	);
 	const keys = new Set(successors.keys());
+	if (currentProjectId) {
+		for (const column of currentProjectBoard.columns) {
+			for (const card of column.cards) {
+				if (isTaskCardMovedOutToPeerInstance(card))
+					keys.add(formatTaskIncarnationKeyInUnifiedBoard(currentProjectId, card.id, card.createdAt));
+			}
+		}
+	}
 	// 目录已显示为已迁出的条目也算：迁出前读到的跨项目索引（弹层开着时不刷新）里那张卡同样不再出现。
 	for (const project of projects) {
 		for (const entry of project.crossProjectTaskSwitcherEntries) {
@@ -232,7 +259,7 @@ export function collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsI
 			keys.add(formatTaskIncarnationKeyInUnifiedBoard(workspaceId, entry.taskId, entry.createdAt));
 		}
 	}
-	return keys;
+	return { sourceKeys: keys, successors };
 }
 
 type TaskCardWithPeerInstanceOwnershipTransfer = {
