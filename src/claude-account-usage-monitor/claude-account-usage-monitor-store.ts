@@ -12,11 +12,27 @@ import {
 	claudeAccountUsageSampleRecordSchema,
 	DEFAULT_CLAUDE_ACCOUNT_USAGE_MONITOR_SETTINGS,
 } from "../core/claude-account-usage-monitor-contract";
+import { formatUnexplainedUsageIncrease } from "./usage-delta-anomaly-evaluator";
 
 const SETTINGS_SINGLETON_ROW_ID = 1;
 const BASELINE_SINGLETON_ROW_ID = 1;
 const SAMPLE_RETENTION_MS = 30 * 24 * 60 * 60 * 1_000;
 const MAX_RETAINED_RESOLVED_ANOMALIES = 1_000;
+
+// 旧版每次最多生成一个 five_hour 维度。只在查询时排除纯 5h 告警，保留原始记录和用户处理状态。
+const OPEN_ALERT_CONDITION = `status = 'open' AND CASE WHEN json_valid(payload_json) THEN NOT (
+	json_array_length(payload_json, '$.dimensionDeltas') = 1 AND
+	json_extract(payload_json, '$.dimensionDeltas[0].dimensionKey') IS 'five_hour'
+) ELSE 0 END`;
+
+function projectAnomaly(anomaly: ClaudeAccountUsageAnomalyRecord): ClaudeAccountUsageAnomalyRecord {
+	if (!anomaly.dimensionDeltas.some((delta) => delta.dimensionKey === "five_hour")) {
+		return anomaly;
+	}
+	const dimensionDeltas = anomaly.dimensionDeltas.filter((delta) => delta.dimensionKey !== "five_hour");
+	if (dimensionDeltas.length === 0) return anomaly.status === "open" ? { ...anomaly, status: "historical" } : anomaly;
+	return { ...anomaly, dimensionDeltas, summaryText: formatUnexplainedUsageIncrease(dimensionDeltas) };
+}
 
 export interface ClaudeAccountUsageMonitorStore {
 	getSettings: () => ClaudeAccountUsageMonitorSettings;
@@ -32,6 +48,8 @@ export interface ClaudeAccountUsageMonitorStore {
 	getBaselineAnchorSample: () => ClaudeAccountUsageSampleRecord | null;
 	clearBaseline: () => void;
 	listSamples: (limit: number) => ClaudeAccountUsageSampleRecord[];
+	/** 最新在前，包含边界前的最后一次采样，用于夹定窗口起点。 */
+	listSamplesSinceWithPredecessor: (startEpochMs: number) => ClaudeAccountUsageSampleRecord[];
 	recordAnomaly: (anomaly: ClaudeAccountUsageAnomalyRecord) => void;
 	listAnomalies: (options: { status: "open" | "all"; limit: number }) => ClaudeAccountUsageAnomalyRecord[];
 	countOpenAnomalies: () => number;
@@ -118,7 +136,7 @@ function parseAnomalyRow(row: {
 			note: row.note,
 		};
 		const parsed = claudeAccountUsageAnomalyRecordSchema.safeParse(merged);
-		return parsed.success ? parsed.data : null;
+		return parsed.success ? projectAnomaly(parsed.data) : null;
 	} catch {
 		return null;
 	}
@@ -141,10 +159,10 @@ export function createInMemoryFallbackClaudeAccountUsageMonitorStore(
 	};
 
 	const recordAnomaly = (anomaly: ClaudeAccountUsageAnomalyRecord): void => {
-		anomalies.unshift(anomaly);
+		anomalies.unshift(projectAnomaly(anomaly));
 		let resolvedCount = 0;
 		for (let index = 0; index < anomalies.length; index += 1) {
-			if (anomalies[index]?.status !== "open") {
+			if (anomalies[index]?.status !== "open" && anomalies[index]?.status !== "historical") {
 				resolvedCount += 1;
 				if (resolvedCount > MAX_RETAINED_RESOLVED_ANOMALIES) {
 					anomalies.splice(index, 1);
@@ -186,6 +204,10 @@ export function createInMemoryFallbackClaudeAccountUsageMonitorStore(
 			baselineAnchorSample = null;
 		},
 		listSamples: (limit) => samples.slice(0, Math.max(1, Math.min(200, Math.trunc(limit)))),
+		listSamplesSinceWithPredecessor: (startEpochMs) => {
+			const previous = samples.findIndex((sample) => sample.sampledAtEpochMs < startEpochMs);
+			return samples.slice(0, previous < 0 ? samples.length : previous + 1);
+		},
 		recordAnomaly,
 		listAnomalies: ({ status, limit }) => {
 			const filtered = status === "open" ? anomalies.filter((item) => item.status === "open") : anomalies;
@@ -199,7 +221,7 @@ export function createInMemoryFallbackClaudeAccountUsageMonitorStore(
 				return null;
 			}
 			const existing = anomalies[index];
-			if (!existing) {
+			if (!existing || existing.status === "historical") {
 				return null;
 			}
 			const trimmedNote = note?.trim() ?? null;
@@ -334,10 +356,18 @@ export function createClaudeAccountUsageMonitorStore(
 		"DELETE FROM usage_samples WHERE sampled_at_epoch_ms < @cutoffEpochMs",
 	);
 	const getLatestSampleStmt = database.prepare<[], { payload_json: string }>(
-		"SELECT payload_json FROM usage_samples ORDER BY sampled_at_epoch_ms DESC LIMIT 1",
+		"SELECT payload_json FROM usage_samples ORDER BY sampled_at_epoch_ms DESC, rowid DESC LIMIT 1",
 	);
 	const listSamplesStmt = database.prepare<{ limit: number }, { payload_json: string }>(
-		"SELECT payload_json FROM usage_samples ORDER BY sampled_at_epoch_ms DESC LIMIT @limit",
+		"SELECT payload_json FROM usage_samples ORDER BY sampled_at_epoch_ms DESC, rowid DESC LIMIT @limit",
+	);
+	const windowSamplesStmt = database.prepare<{ startEpochMs: number }, { payload_json: string }>(
+		`SELECT payload_json FROM usage_samples
+		 WHERE sampled_at_epoch_ms >= COALESCE(
+			(SELECT MAX(sampled_at_epoch_ms) FROM usage_samples WHERE sampled_at_epoch_ms < @startEpochMs),
+			@startEpochMs
+		 )
+		 ORDER BY sampled_at_epoch_ms DESC, rowid DESC`,
 	);
 
 	const insertAnomalyStmt = database.prepare<{
@@ -355,10 +385,10 @@ export function createClaudeAccountUsageMonitorStore(
 	// 仅裁剪已确认/已忽略的历史异常；所有 open 未确认告警永久保留直至用户处理。
 	const pruneExcessResolvedAnomaliesStmt = database.prepare<{ keepCount: number }>(
 		`DELETE FROM usage_anomalies
-		 WHERE status != 'open'
+		 WHERE status IN ('acknowledged', 'dismissed')
 		   AND anomaly_id NOT IN (
 			SELECT anomaly_id FROM usage_anomalies
-			WHERE status != 'open'
+			WHERE status IN ('acknowledged', 'dismissed')
 			ORDER BY detected_at_epoch_ms DESC
 			LIMIT @keepCount
 		 )`,
@@ -378,12 +408,12 @@ export function createClaudeAccountUsageMonitorStore(
 	>(
 		`SELECT payload_json, status, acknowledged_at_epoch_ms, note
 		 FROM usage_anomalies
-		 WHERE status = 'open'
+		 WHERE ${OPEN_ALERT_CONDITION}
 		 ORDER BY detected_at_epoch_ms DESC
 		 LIMIT @limit`,
 	);
 	const countOpenAnomaliesStmt = database.prepare<[], { count: number }>(
-		"SELECT COUNT(*) AS count FROM usage_anomalies WHERE status = 'open'",
+		`SELECT COUNT(*) AS count FROM usage_anomalies WHERE ${OPEN_ALERT_CONDITION}`,
 	);
 	const getAnomalyByIdStmt = database.prepare<
 		{ anomalyId: string },
@@ -403,7 +433,7 @@ export function createClaudeAccountUsageMonitorStore(
 		 SET status = @status,
 			acknowledged_at_epoch_ms = @acknowledgedAtEpochMs,
 			note = COALESCE(@note, note)
-		 WHERE anomaly_id = @anomalyId`,
+		 WHERE anomaly_id = @anomalyId AND (status IN ('acknowledged', 'dismissed') OR (${OPEN_ALERT_CONDITION}))`,
 	);
 	const acknowledgeAllOpenStmt = database.prepare<{
 		status: string;
@@ -414,7 +444,7 @@ export function createClaudeAccountUsageMonitorStore(
 		 SET status = @status,
 			acknowledged_at_epoch_ms = @acknowledgedAtEpochMs,
 			note = COALESCE(@note, note)
-		 WHERE status = 'open'`,
+		 WHERE ${OPEN_ALERT_CONDITION}`,
 	);
 
 	const getSettings = (): ClaudeAccountUsageMonitorSettings => {
@@ -511,8 +541,7 @@ export function createClaudeAccountUsageMonitorStore(
 		return null;
 	};
 
-	const listSamples = (limit: number): ClaudeAccountUsageSampleRecord[] => {
-		const rows = listSamplesStmt.all({ limit: Math.max(1, Math.min(200, Math.trunc(limit))) });
+	const parseSamples = (rows: { payload_json: string }[]): ClaudeAccountUsageSampleRecord[] => {
 		const results: ClaudeAccountUsageSampleRecord[] = [];
 		for (const row of rows) {
 			const parsed = parseSampleRow(row.payload_json);
@@ -609,7 +638,9 @@ export function createClaudeAccountUsageMonitorStore(
 		clearBaseline: () => {
 			database.prepare("DELETE FROM monitor_baseline WHERE id = ?").run(BASELINE_SINGLETON_ROW_ID);
 		},
-		listSamples,
+		listSamples: (limit) =>
+			parseSamples(listSamplesStmt.all({ limit: Math.max(1, Math.min(200, Math.trunc(limit))) })),
+		listSamplesSinceWithPredecessor: (startEpochMs) => parseSamples(windowSamplesStmt.all({ startEpochMs })),
 		recordAnomaly,
 		listAnomalies,
 		countOpenAnomalies,

@@ -78,7 +78,7 @@ describe("evaluateClaudeUsageDelta", () => {
 			previousReading: makeReading({ accountUuid: "acct-1" }),
 			currentReading: makeReading({
 				accountUuid: "acct-2",
-				fiveHour: { utilizationPercent: 45.0, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
+				sevenDay: { utilizationPercent: 45.0, isPrecise: true, resetsAtIso: "2026-12-20T00:00:00.000Z" },
 			}),
 			localActivity: makeLocalActivity(false),
 			minimumAlertDeltaPercent: 0.5,
@@ -106,8 +106,9 @@ describe("evaluateClaudeUsageDelta", () => {
 			lastLocalClaudeActivityAtEpochMs: null,
 		});
 		expect(result.classification).toBe("unexplained_increase");
-		expect(result.significantPositiveDeltas).toHaveLength(2);
-		expect(result.significantPositiveDeltas[0]?.deltaValue).toBe(0.6);
+		expect(result.significantPositiveDeltas).toMatchObject([{ dimensionKey: "seven_day", deltaValue: 0.5 }]);
+		expect(result.summaryText).toContain("本周全模型额度");
+		expect(result.summaryText).not.toContain("5h");
 		expect(result.breakdownDeltas).toEqual([
 			{
 				key: "chat",
@@ -119,11 +120,44 @@ describe("evaluateClaudeUsageDelta", () => {
 		]);
 	});
 
+	it.each([
+		[10, 85, false],
+		[70, 5, false],
+		[70, 5, true],
+		[null, 80, false],
+	])("5 小时用量 %s → %s，重置 %s，均不参与周额度告警和基线推进", (before, after, reset) => {
+		const result = evaluateClaudeUsageDelta({
+			previousReading: makeReading({
+				fiveHour:
+					before === null
+						? null
+						: { utilizationPercent: before, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00Z" },
+			}),
+			currentReading: makeReading({
+				fiveHour: {
+					utilizationPercent: after,
+					isPrecise: true,
+					resetsAtIso: reset ? "2026-12-13T21:00:00Z" : "2026-12-13T16:00:00Z",
+				},
+			}),
+			localActivity: makeLocalActivity(false),
+			minimumAlertDeltaPercent: 0.5,
+			lastLocalClaudeActivityAtEpochMs: null,
+		});
+		expect(result).toMatchObject({
+			classification: "no_increase",
+			dimensionDeltas: [],
+			significantPositiveDeltas: [],
+			anyMetricDecreased: false,
+			hasNewlyAppearedMetric: false,
+		});
+	});
+
 	it("marks increase as explained_local_activity when local machine had Claude activity", () => {
 		const result = evaluateClaudeUsageDelta({
 			previousReading: makeReading(),
 			currentReading: makeReading({
-				fiveHour: { utilizationPercent: 18.0, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
+				sevenDay: { utilizationPercent: 28.0, isPrecise: true, resetsAtIso: "2026-12-20T00:00:00.000Z" },
 			}),
 			localActivity: makeLocalActivity(true),
 			minimumAlertDeltaPercent: 0.5,
@@ -137,7 +171,7 @@ describe("evaluateClaudeUsageDelta", () => {
 		const subThresholdPrecise = evaluateClaudeUsageDelta({
 			previousReading: makeReading(),
 			currentReading: makeReading({
-				fiveHour: { utilizationPercent: 10.4, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
+				sevenDay: { utilizationPercent: 20.4, isPrecise: true, resetsAtIso: "2026-12-20T00:00:00.000Z" },
 			}),
 			localActivity: makeLocalActivity(false),
 			minimumAlertDeltaPercent: 0.5,
@@ -148,11 +182,11 @@ describe("evaluateClaudeUsageDelta", () => {
 		const coarseFallbackSmall = evaluateClaudeUsageDelta({
 			previousReading: makeReading({
 				source: "pty_screen_fallback",
-				fiveHour: { utilizationPercent: 10, isPrecise: false, resetsAtIso: null },
+				sevenDay: { utilizationPercent: 10, isPrecise: false, resetsAtIso: null },
 			}),
 			currentReading: makeReading({
 				source: "pty_screen_fallback",
-				fiveHour: { utilizationPercent: 10.8, isPrecise: false, resetsAtIso: null },
+				sevenDay: { utilizationPercent: 10.8, isPrecise: false, resetsAtIso: null },
 			}),
 			localActivity: makeLocalActivity(false),
 			minimumAlertDeltaPercent: 0.5,
@@ -164,10 +198,10 @@ describe("evaluateClaudeUsageDelta", () => {
 	it("classifies clean window reset as window_reset, but catches idle growth after window reset", () => {
 		const cleanReset = evaluateClaudeUsageDelta({
 			previousReading: makeReading({
-				fiveHour: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
+				sevenDay: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
 			}),
 			currentReading: makeReading({
-				fiveHour: { utilizationPercent: 0, isPrecise: true, resetsAtIso: "2026-12-13T21:00:00.000Z" },
+				sevenDay: { utilizationPercent: 0, isPrecise: true, resetsAtIso: "2026-12-20T16:00:00.000Z" },
 			}),
 			localActivity: makeLocalActivity(false),
 			minimumAlertDeltaPercent: 0.5,
@@ -177,10 +211,10 @@ describe("evaluateClaudeUsageDelta", () => {
 
 		const idleGrowthAfterReset = evaluateClaudeUsageDelta({
 			previousReading: makeReading({
-				fiveHour: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
+				sevenDay: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
 			}),
 			currentReading: makeReading({
-				fiveHour: { utilizationPercent: 4.5, isPrecise: true, resetsAtIso: "2026-12-13T21:00:00.000Z" },
+				sevenDay: { utilizationPercent: 4.5, isPrecise: true, resetsAtIso: "2026-12-20T16:00:00.000Z" },
 			}),
 			localActivity: makeLocalActivity(false),
 			minimumAlertDeltaPercent: 0.5,
@@ -209,10 +243,10 @@ describe("evaluateClaudeUsageDelta", () => {
 	it("does NOT allow pre-reset grace-window local activity to mask post-reset unexplained growth", () => {
 		const result = evaluateClaudeUsageDelta({
 			previousReading: makeReading({
-				fiveHour: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
+				sevenDay: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
 			}),
 			currentReading: makeReading({
-				fiveHour: { utilizationPercent: 3.5, isPrecise: true, resetsAtIso: "2026-12-13T21:00:00.000Z" },
+				sevenDay: { utilizationPercent: 3.5, isPrecise: true, resetsAtIso: "2026-12-20T16:00:00.000Z" },
 			}),
 			// Pre-reset local activity at 15:58 made the grace-window hasLocalClaudeActivity=true.
 			localActivity: makeLocalActivity(true),
@@ -228,11 +262,11 @@ describe("evaluateClaudeUsageDelta", () => {
 		const input = {
 			previousReading: makeReading({
 				fetchedAtEpochMs: Date.parse("2026-12-13T15:59:00Z"),
-				fiveHour: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
+				sevenDay: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
 			}),
 			currentReading: makeReading({
 				fetchedAtEpochMs: readingTime,
-				fiveHour: { utilizationPercent: 3, isPrecise: true, resetsAtIso: "2026-12-13T21:00:00.000Z" },
+				sevenDay: { utilizationPercent: 3, isPrecise: true, resetsAtIso: "2026-12-20T16:00:00.000Z" },
 			}),
 			localActivity: {
 				...makeLocalActivity(true),
@@ -253,10 +287,10 @@ describe("evaluateClaudeUsageDelta", () => {
 	it("treats non-ISO reset strings safely without false window resets and catches Extra Usage enabling from null", () => {
 		const nonIso = evaluateClaudeUsageDelta({
 			previousReading: makeReading({
-				fiveHour: { utilizationPercent: 10, isPrecise: false, resetsAtIso: "5pm (America/Los_Angeles)" },
+				sevenDay: { utilizationPercent: 10, isPrecise: false, resetsAtIso: "5pm (America/Los_Angeles)" },
 			}),
 			currentReading: makeReading({
-				fiveHour: { utilizationPercent: 10, isPrecise: false, resetsAtIso: "in 2 hr 10 min" },
+				sevenDay: { utilizationPercent: 10, isPrecise: false, resetsAtIso: "in 2 hr 10 min" },
 			}),
 			localActivity: makeLocalActivity(false),
 			minimumAlertDeltaPercent: 0.5,
@@ -291,7 +325,7 @@ describe("evaluateClaudeUsageDelta", () => {
 		});
 		expect(extraFromDisabled.classification).toBe("unexplained_increase");
 
-		// Post-reset anomaly while completely idle preserves ALL anomalous dimensions (both 5h reset AND 7d growth).
+		// 5h 重置与周额度增长同时发生，告警只报告周额度。
 		const multiDimPostReset = evaluateClaudeUsageDelta({
 			previousReading: makeReading({
 				fiveHour: { utilizationPercent: 40, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00.000Z" },
@@ -306,9 +340,6 @@ describe("evaluateClaudeUsageDelta", () => {
 			lastLocalClaudeActivityAtEpochMs: null,
 		});
 		expect(multiDimPostReset.classification).toBe("unexplained_increase");
-		expect(multiDimPostReset.significantPositiveDeltas.map((d) => d.dimensionKey)).toEqual([
-			"five_hour",
-			"seven_day",
-		]);
+		expect(multiDimPostReset.significantPositiveDeltas.map((d) => d.dimensionKey)).toEqual(["seven_day"]);
 	});
 });
