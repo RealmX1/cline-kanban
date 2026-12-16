@@ -25,6 +25,12 @@ import type {
 	TaskCardMoveIntoDoneRequestHandler,
 	TaskCommentToAppendWhenMovingIntoDone,
 } from "@/types/task-card-move-into-done-request";
+import {
+	isRemotePeerPostDeployVerificationReadUnsupportedError,
+	isRemotePeerPostDeployVerificationWorkspace,
+	REMOTE_PEER_POST_DEPLOY_VERIFICATION_GATE_REQUIRES_UPGRADE_OR_OWNING_DEVICE_MESSAGE,
+	REMOTE_PEER_POST_DEPLOY_VERIFICATION_READ_ONLY_NOTICE,
+} from "@/utils/remote-peer-post-deploy-verification";
 
 export interface PostDeployVerificationReviewBeforeMoveIntoDoneDialogProps {
 	openingRequestIdentity?: unknown;
@@ -72,6 +78,7 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneWithWorkspaceReadM
 	const verification = usePostDeployVerification(props.workspaceId, {
 		pollingEnabled: false,
 		showDeploymentNotifications: false,
+		alwaysLoadActiveGroupDetails: true,
 	});
 	return <PostDeployVerificationReviewBeforeMoveIntoDoneDialog {...props} verification={verification} />;
 }
@@ -90,6 +97,7 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 		onNavigateToBoard,
 	} = props;
 	const review = usePostDeployVerificationReviewBeforeMoveIntoDone(props);
+	const isRemoteWorkspace = isRemotePeerPostDeployVerificationWorkspace(workspaceId);
 	const [guidedManualItem, setGuidedManualItem] = useState<RuntimePostDeployVerificationChecklistItem | null>(null);
 	const task =
 		verification.activeGroup?.workspaceId === workspaceId
@@ -97,13 +105,21 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 			: null;
 	const [guidanceNavigationError, setGuidanceNavigationError] = useState<string | null>(null);
 	const [isGuidanceNavigationPending, setIsGuidanceNavigationPending] = useState(false);
-	const deploymentId = verification.activeGroup?.deploymentId;
+	const deploymentId = verification.activeGroup?.deploymentId ?? verification.activeDeploymentId ?? undefined;
 	useEffect(() => {
 		setGuidedManualItem(null);
 	}, [workspaceId, taskId, deploymentId]);
 	const isVerificationScriptRunning = !!task?.checklist.some((item) => item.run?.status === "running");
 	const isClosureSubmitting = props.isSubmittingClosure || review.isPreparingCompletion;
 	const effectiveSubmissionErrorMessage = review.completionError ?? props.submissionErrorMessage ?? null;
+	const rawVerificationLoadError =
+		verification.loadError ??
+		(deploymentId ? (verification.deploymentGroupDetailsErrors?.[deploymentId] ?? null) : null);
+	const effectiveVerificationLoadError =
+		rawVerificationLoadError &&
+		isRemotePeerPostDeployVerificationReadUnsupportedError(workspaceId, rawVerificationLoadError)
+			? REMOTE_PEER_POST_DEPLOY_VERIFICATION_GATE_REQUIRES_UPGRADE_OR_OWNING_DEVICE_MESSAGE
+			: rawVerificationLoadError;
 	const submissionProgress = useFloatingFormSubmissionProgress();
 	const wasClosureSubmittingRef = useRef(false);
 	useEffect(() => {
@@ -198,6 +214,15 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 			>
 				<DialogHeader title="结案前核对" icon={<ClipboardCheck size={16} />} />
 				<DialogBody className="space-y-3">
+					{isRemoteWorkspace ? (
+						<p
+							role="note"
+							data-remote-peer-post-deploy-verification-read-only-notice=""
+							className="rounded-md border border-border bg-surface-2 px-3 py-2 text-xs text-text-secondary"
+						>
+							{REMOTE_PEER_POST_DEPLOY_VERIFICATION_READ_ONLY_NOTICE}
+						</p>
+					) : null}
 					{task && deploymentId ? (
 						<PostDeployVerificationTaskEntryWrappingRealTaskCard
 							postDeployVerificationTask={task}
@@ -207,37 +232,46 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 								new Map(verification.historyGroups.map((group) => [group.deploymentId, group]))
 							}
 							interactive
+							checklistMutationsReadOnly={isRemoteWorkspace}
 							checklistInitiallyExpanded
 							isCompleting={isBusy}
 							completionActionRendering="review_before_move_into_done"
 							onToggleChecklistItem={(itemId, checked) => {
+								if (isRemoteWorkspace) return;
 								void verification.toggleChecklistItem(deploymentId, taskId, itemId, checked);
 							}}
 							onAddCustomChecklistItem={(label) => {
+								if (isRemoteWorkspace) return;
 								void verification.addCustomChecklistItem(deploymentId, taskId, label);
 							}}
 							onRemoveCustomChecklistItem={(itemId) => {
+								if (isRemoteWorkspace) return;
 								void verification.removeCustomChecklistItem(deploymentId, taskId, itemId);
 							}}
 							onRunVerificationItem={(itemId) => {
+								if (isRemoteWorkspace) return;
 								void verification.runVerificationItem(deploymentId, taskId, itemId);
 							}}
 							onRequestComplete={requestReviewedMoveIntoDone}
 							onSelectTask={returnToTask}
 							onNavigateToBoard={() => onNavigateToBoard?.()}
-							onRequestGuidedManualVerification={(item, locate) => {
-								setGuidanceNavigationError(null);
-								setIsGuidanceNavigationPending(true);
-								void Promise.resolve()
-									.then(locate)
-									.then(() => setGuidedManualItem(item))
-									.catch((error: unknown) => {
-										setGuidanceNavigationError(
-											error instanceof Error ? error.message : "导航到核对目标失败，请重试",
-										);
-									})
-									.finally(() => setIsGuidanceNavigationPending(false));
-							}}
+							onRequestGuidedManualVerification={
+								isRemoteWorkspace
+									? undefined
+									: (item, locate) => {
+											setGuidanceNavigationError(null);
+											setIsGuidanceNavigationPending(true);
+											void Promise.resolve()
+												.then(locate)
+												.then(() => setGuidedManualItem(item))
+												.catch((error: unknown) => {
+													setGuidanceNavigationError(
+														error instanceof Error ? error.message : "导航到核对目标失败，请重试",
+													);
+												})
+												.finally(() => setIsGuidanceNavigationPending(false));
+										}
+							}
 						/>
 					) : (
 						<p role="status" className="text-sm text-text-secondary">
@@ -260,21 +294,23 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 							我已了解 In Progress 任务的会话可能仍在运行，结案会停止会话并清理 worktree。
 						</label>
 					) : null}
-					{guidanceNavigationError || effectiveSubmissionErrorMessage || verification.loadError ? (
+					{guidanceNavigationError || effectiveSubmissionErrorMessage || effectiveVerificationLoadError ? (
 						<p role="alert" className="text-sm text-status-red">
-							{guidanceNavigationError ?? effectiveSubmissionErrorMessage ?? verification.loadError}
+							{guidanceNavigationError ?? effectiveSubmissionErrorMessage ?? effectiveVerificationLoadError}
 						</p>
 					) : null}
 				</DialogBody>
 				<DialogFooter>
-					{!task || verification.loadError || isVerificationScriptRunning ? (
+					{!task || rawVerificationLoadError || isVerificationScriptRunning ? (
 						<Button
 							disabled={
 								props.isSubmittingClosure ||
 								review.isPreparingCompletion ||
 								verification.isVerificationWriteInFlight
 							}
-							onClick={verification.refresh}
+							onClick={() => {
+								void verification.refreshAndReadActiveGroup().catch(() => {});
+							}}
 						>
 							刷新核对清单
 						</Button>

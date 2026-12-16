@@ -51,7 +51,11 @@ import {
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
 } from "../core/kanban-cli-invocation-environment-actor-claims";
 import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "../core/peer-kanban-instance-ingress-procedure-classification";
-import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import {
+	buildPeerKanbanInstanceQualifiedWorkspaceId,
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "../core/peer-kanban-instance-qualified-workspace-id";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
@@ -1846,9 +1850,39 @@ interface TaskClosureCliOptions {
 	requestId?: string;
 	correctExisting?: boolean;
 }
+export function resolveClosureSuccessorWorkspaceIdForTarget(
+	rawSuccessorWorkspaceId: string | undefined,
+	targetWorkspaceId: string,
+	peerInstanceTarget: ActivePeerInstanceTaskTarget | null,
+): string {
+	const trimmed = rawSuccessorWorkspaceId?.trim();
+	if (!trimmed) return targetWorkspaceId;
+	if (!peerInstanceTarget) {
+		if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(trimmed)) {
+			throw new Error("本机任务结案的 --successor-workspace-id 不能指向其他设备上的项目。");
+		}
+		return trimmed;
+	}
+	const owningInstanceId = peerInstanceTarget.owningInstance.persistentKanbanInstanceId;
+	if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(trimmed)) {
+		const parsed = parsePeerKanbanInstanceQualifiedWorkspaceId(trimmed);
+		if (!parsed || parsed.persistentKanbanInstanceId !== owningInstanceId) {
+			throw new Error(
+				`跨实例结案时，--successor-workspace-id 必须属于同一个所属实例「${peerInstanceTarget.owningInstance.displayName}」。`,
+			);
+		}
+		return trimmed;
+	}
+	return buildPeerKanbanInstanceQualifiedWorkspaceId({
+		persistentKanbanInstanceId: owningInstanceId,
+		workspaceId: trimmed,
+	});
+}
+
 async function resolveTaskClosureCliRequest(
 	options: TaskClosureCliOptions | undefined,
 	workspaceId: string,
+	peerInstanceTarget: ActivePeerInstanceTaskTarget | null,
 ): Promise<TaskClosureRequest | undefined> {
 	if (
 		!options ||
@@ -1866,11 +1900,20 @@ async function resolveTaskClosureCliRequest(
 		].some(Boolean)
 	)
 		return undefined;
+	if (peerInstanceTarget && options.preservePath?.length) {
+		throw new Error(
+			"跨实例 kanban task trash 不支持 --preserve-path（任务目录内相对路径仅能在所属实例上核实与保全）；如需额外保全 ignored 文件请在所属实例上执行。",
+		);
+	}
 	if (options.successorWorkspaceId && !options.successorTaskId)
 		throw new Error("指定承接工作区时必须同时提供 --successor-task-id。");
 	let successorTask: TaskClosureRequest["details"]["successorTask"];
 	if (options.successorTaskId) {
-		const targetWorkspaceId = options.successorWorkspaceId ?? workspaceId;
+		const targetWorkspaceId = resolveClosureSuccessorWorkspaceIdForTarget(
+			options.successorWorkspaceId,
+			workspaceId,
+			peerInstanceTarget,
+		);
 		const target = await createRuntimeTrpcClient(targetWorkspaceId).taskCardAction.readTaskCardWithBoardColumn.query({
 			taskId: options.successorTaskId,
 		});
@@ -1941,12 +1984,16 @@ async function trashTaskById(input: {
 	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>;
 	postDeployVerificationDoneEntryClosure: RuntimePostDeployVerificationDoneEntryClosureRequest | undefined;
 	closure?: TaskClosureRequest;
+	expectedTaskIncarnationCreatedAtEpochMs?: number;
 }): Promise<TrashTaskByIdOutcome> {
 	try {
 		const movedIntoDone =
 			await input.runtimeClient.taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree.mutate({
 				taskId: input.taskId,
 				closure: input.closure,
+				...(input.expectedTaskIncarnationCreatedAtEpochMs !== undefined
+					? { expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs }
+					: {}),
 				...(input.postDeployVerificationDoneEntryClosure
 					? { postDeployVerificationDoneEntryClosure: input.postDeployVerificationDoneEntryClosure }
 					: {}),
@@ -1988,10 +2035,29 @@ async function trashTask(input: {
 	closureOptions?: TaskClosureCliOptions;
 }): Promise<JsonRecord> {
 	const target = resolveTaskCommandTarget(input, "task done");
-	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
-	const workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	const peerInstanceTarget = getActivePeerInstanceTaskTarget();
+	let workspaceRepoPath: string;
+	let workspaceId: string;
+	if (peerInstanceTarget) {
+		if (input.projectPath?.trim()) {
+			throw new Error("--project-path 指本机项目，不能与 --instance 一起使用。");
+		}
+		if (target.kind !== "task") {
+			throw new Error(
+				"跨实例 kanban task trash / done / close 只支持按 --task-id 结案单张卡，不支持 --column 整列结案。",
+			);
+		}
+		if (input.closureOptions?.correctExisting) {
+			throw new Error("跨实例 kanban task trash / done / close 暂不支持 --correct-existing；请在所属实例上执行。");
+		}
+		workspaceId = peerInstanceTarget.qualifiedWorkspaceId;
+		workspaceRepoPath = peerInstanceTarget.workspaceLabel;
+	} else {
+		workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+		workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	}
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const closure = await resolveTaskClosureCliRequest(input.closureOptions, workspaceId);
+	const closure = await resolveTaskClosureCliRequest(input.closureOptions, workspaceId, peerInstanceTarget);
 	if (input.closureOptions?.correctExisting) {
 		if (target.kind !== "task" || !closure) throw new Error("补记或更正结果必须指定单个 --task-id。");
 		const current = await runtimeClient.taskCardAction.readTaskCardWithBoardColumn.query({ taskId: target.taskId });
@@ -2012,6 +2078,7 @@ async function trashTask(input: {
 			runtimeClient,
 			postDeployVerificationDoneEntryClosure: input.postDeployVerificationDoneEntryClosure,
 			closure,
+			...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 		});
 		if (outcome.trashTaskByIdOutcomeKind === "rejected_by_post_deploy_verification_done_entry_gate") {
 			return {
@@ -2019,6 +2086,7 @@ async function trashTask(input: {
 				error: outcome.postDeployVerificationDoneEntryGateRejectionMessage,
 				rejectedByPostDeployVerificationDoneEntryGate: true,
 				workspacePath: workspaceRepoPath,
+				...describePeerInstanceTargetForOutput(peerInstanceTarget),
 			};
 		}
 		const trashed = outcome.trashed;
@@ -2028,6 +2096,7 @@ async function trashTask(input: {
 				message: `Task "${target.taskId}" is already done.`,
 				task: trashed.task,
 				workspacePath: workspaceRepoPath,
+				...describePeerInstanceTargetForOutput(peerInstanceTarget),
 			};
 		}
 		return {
@@ -2036,6 +2105,7 @@ async function trashTask(input: {
 			workspacePath: workspaceRepoPath,
 			worktreeDeleted: trashed.worktreeDeleted,
 			worktreeDeleteError: trashed.worktreeDeleteError,
+			...describePeerInstanceTargetForOutput(peerInstanceTarget),
 		};
 	}
 
@@ -3726,17 +3796,20 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				[],
 			)
 			.option("--request-id <uuid>", "稳定请求 ID，网络重试时复用。")
-			.option("--correct-existing", "仅补记或更正已结案结果，不执行工作树清理。")
+			.option("--correct-existing", "仅补记或更正已结案结果，不执行工作树清理。Forbidden with --instance.")
 			.description(
-				"Move a task or an entire column to done and clean up task workspaces. Tasks awaiting Post-Deploy Verification with unchecked items need a closure reason for each.",
+				"Move a task or an entire column to done and clean up task workspaces. Tasks awaiting Post-Deploy Verification with unchecked items need a closure reason for each. With --instance, only single-card closure (--task-id) is supported; --column, --project-path, --preserve-path, and --correct-existing are forbidden.",
 			)
-			.option("--task-id <id>", "Task ID.")
+			.option("--task-id <id>", "Task ID (required with --instance).")
 			.option(
 				"--column <column>",
-				"Column to move to done: backlog | in_progress | review | done. trash is also accepted.",
+				"Column to move to done: backlog | in_progress | review | done. trash is also accepted. Forbidden with --instance.",
 				parseListColumn,
 			)
-			.option("--project-path <path>", "Workspace path. Defaults to current directory workspace."),
+			.option(
+				"--project-path <path>",
+				"Workspace path. Defaults to current directory workspace. Forbidden with --instance (use --project instead).",
+			),
 	).action(
 		async (
 			options: {
