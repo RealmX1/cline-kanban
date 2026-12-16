@@ -20,6 +20,7 @@ import {
 	exportPeerTaskNativeConversationArchive,
 	forecastPeerTaskSessionContinuation,
 	importPeerTaskNativeConversationArchive,
+	resolvePeerTaskFormerMainTargetSessionId,
 } from "../../../src/peer-kanban-instance-access/peer-task-native-conversation/peer-task-native-conversation-transfer";
 import {
 	extractPortableFileSetArchive,
@@ -27,6 +28,7 @@ import {
 	writePortableFileSetArchive,
 } from "../../../src/peer-kanban-instance-access/peer-task-native-conversation/portable-file-set-archive";
 import { renderPeerInstanceClaimedTaskAppendSystemPrompt } from "../../../src/prompts/peer-instance-claimed-task-append-system-prompt";
+import { getTaskMainSessionHandoverExistingPeerUnavailableReason } from "../../../src/server/task-main-session-handover-existing-target";
 import { createTempDir } from "../../utilities/temp-dir";
 
 let fixture: ReturnType<typeof createTempDir>;
@@ -474,24 +476,240 @@ describe("会话摘要改写成本机形态", () => {
 		);
 	});
 
-	it("来源交接过主会话：当前主会话原生续接时绑定到它，否则不绑定、交接前的主会话也不迁", () => {
+	it("来源交接过主会话：当前主会话原生续接时绑定到它；当前主会话走全新启动但原主会话已导入时，重映射保留原主会话并支持切主回切", () => {
 		const bound = build({ sourceMainTaskConversationSessionId: sideSessionId });
 		expect(bound.mainTaskConversationSessionIdBinding).toBe(sideSessionId);
 		expect(bound.sessions["task-b"]?.agentId).toBe("claude");
+		expect(bound.sessions[sideSessionId]?.taskConversationSessionMetadata).toMatchObject({
+			workspaceTaskId: "task-b",
+			taskConversationSessionRole: "main",
+			taskConversationSessionHasHeldMainResponsibility: true,
+		});
+		expect(bound.targetSessionIdBySourceSessionId[sideSessionId]).toBe(sideSessionId);
+		// 当交接后的当前主会话也原生导入时，原主会话留在 targetCardId，但元数据仍须归一化为 task_collaborator / former_main，
+		// 避免水合进内存后在重启前从 Sessions 面板消失。
+		expect(bound.sessions["task-b"]?.taskConversationSessionMetadata).toMatchObject({
+			workspaceTaskId: "task-b",
+			taskConversationSessionRole: "task_collaborator",
+			taskConversationSessionRoleAtCreation: "main",
+			taskConversationSessionHasHeldMainResponsibility: true,
+		});
+		expect(
+			getTaskMainSessionHandoverExistingPeerUnavailableReason(
+				{ id: "task-b", mainTaskConversationSessionId: sideSessionId } as Parameters<
+					typeof getTaskMainSessionHandoverExistingPeerUnavailableReason
+				>[0],
+				bound.sessions["task-b"] as RuntimeTaskSessionSummary,
+			),
+		).toBeNull();
+
+		// 当前主会话（如 L1 Antigravity）未原生导入、但交接前的原主会话（如 Claude）已原生导入：
+		// 卡 ID 槽位留给本机全新主会话，同时把原主会话重映射到无冲突侧会话 ID，保留历史、进展与回切主会话资格。
+		const formerMainWithLaunchSettings = summaryOf({
+			...main,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-a",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionRoleAtCreation: "main",
+				taskConversationSessionHasHeldMainResponsibility: true,
+				taskAutomationSuspendedForMainSessionHandover: true,
+				taskConversationSessionContextSource: "main",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "前主会话最后一轮",
+				taskConversationSessionLaunchSettings: {
+					taskAgentPermissionMode: "bypass_all_permission_prompts",
+					startInPlanMode: true,
+					sessionTransport: "pty_terminal",
+				},
+			},
+		});
 		const unbound = build({
+			sourceSummaries: [formerMainWithLaunchSettings, side, failedSide],
 			sourceMainTaskConversationSessionId: sideSessionId,
 			importedNativeConversations: [importedMain],
 		});
+		const expectedFormerMainTargetId = derivePeerTaskClaimRemappedSideSessionId("claim-1", "task-a:former-main");
 		expect(unbound.mainTaskConversationSessionIdBinding).toBeNull();
 		expect(unbound.mainSessionContinuation).toBe("fresh_session");
 		expect(unbound.sessions["task-b"]).toBeUndefined();
-		expect(unbound.notices.map((notice) => notice.code)).toContain("former_main_session_not_transferred");
-		// 本机的主会话是卡 ID 上的全新会话：属于来源主会话的附属内容（prompts、findings）跟着它走，
-		// 不能指到没迁过来的那条侧会话上；它也不算原生续接。
+		const preservedFormerMain = unbound.sessions[expectedFormerMainTargetId];
+		expect(preservedFormerMain).toBeDefined();
+		if (!preservedFormerMain) {
+			throw new Error("Expected preserved former main session summary to be defined.");
+		}
+		expect(preservedFormerMain.agentId).toBe("claude");
+		expect(preservedFormerMain.agentNativeConversationSessionIdentity).toEqual(importedMain.identity);
+		expect(preservedFormerMain.taskConversationSessionMetadata?.workspaceTaskId).toBe("task-b");
+		expect(preservedFormerMain.taskConversationSessionMetadata?.taskConversationSessionRole).toBe(
+			"task_collaborator",
+		);
+		expect(preservedFormerMain.taskConversationSessionMetadata?.taskConversationSessionRoleAtCreation).toBe("main");
+		expect(
+			preservedFormerMain.taskConversationSessionMetadata?.taskConversationSessionHasHeldMainResponsibility,
+		).toBe(true);
+		expect(
+			preservedFormerMain.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover,
+		).toBeUndefined();
+		expect(
+			preservedFormerMain.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings
+				?.taskAgentPermissionMode,
+		).toBe("ask_for_every_tool_use");
+		expect(unbound.notices.map((notice) => notice.code)).not.toContain("former_main_session_not_transferred");
+		// 本机的主会话是卡 ID 上的全新会话：属于来源当前主会话的附属内容（prompts、findings）跟着它走，
+		// 原主会话的 checkpoint / 引用则跟着重映射后的侧会话 ID 走。
 		expect(unbound.targetSessionIdBySourceSessionId[sideSessionId]).toBe("task-b");
+		expect(unbound.targetSessionIdBySourceSessionId["task-a"]).toBe(expectedFormerMainTargetId);
 		expect(unbound.nativelyContinuedTargetSessionIds).not.toContain("task-b");
-		expect(bound.targetSessionIdBySourceSessionId[sideSessionId]).toBe(sideSessionId);
-		expect(bound.nativelyContinuedTargetSessionIds).toContain(sideSessionId);
+		expect(unbound.nativelyContinuedTargetSessionIds).toContain(expectedFormerMainTargetId);
+		expect(
+			getTaskMainSessionHandoverExistingPeerUnavailableReason(
+				{ id: "task-b", mainTaskConversationSessionId: undefined } as Parameters<
+					typeof getTaskMainSessionHandoverExistingPeerUnavailableReason
+				>[0],
+				preservedFormerMain,
+			),
+		).toBeNull();
+
+		// 补测：原主会话在来源上缺失 taskConversationSessionMetadata 时，重映射仍须补齐合法归属元数据与保守启动设置，支持回切主会话。
+		const unboundWithoutLegacyMeta = build({
+			sourceMainTaskConversationSessionId: sideSessionId,
+			importedNativeConversations: [importedMain],
+		});
+		const legacyFormerMain = unboundWithoutLegacyMeta.sessions[expectedFormerMainTargetId];
+		expect(legacyFormerMain?.taskConversationSessionMetadata).toMatchObject({
+			workspaceTaskId: "task-b",
+			taskConversationSessionRole: "task_collaborator",
+			taskConversationSessionRoleAtCreation: "main",
+			taskConversationSessionHasHeldMainResponsibility: true,
+			taskConversationSessionLaunchSettings: {
+				taskAgentPermissionMode: "ask_for_every_tool_use",
+				sessionTransport: "pty_terminal",
+			},
+		});
+		expect(
+			getTaskMainSessionHandoverExistingPeerUnavailableReason(
+				{ id: "task-b", mainTaskConversationSessionId: undefined } as Parameters<
+					typeof getTaskMainSessionHandoverExistingPeerUnavailableReason
+				>[0],
+				legacyFormerMain as RuntimeTaskSessionSummary,
+			),
+		).toBeNull();
+
+		// 补测：由未导入当前主会话创建的侧会话，其 creator / parent 引用必须指向本机新主会话槽位 task-b，不得悬空。
+		const sideCreatedByUnimportedMain = summaryOf({
+			...failedSide,
+			taskConversationSessionMetadata: {
+				...(failedSide.taskConversationSessionMetadata as NonNullable<
+					RuntimeTaskSessionSummary["taskConversationSessionMetadata"]
+				>),
+				creatorTaskConversationSessionId: sideSessionId,
+				parentTaskConversationSessionId: sideSessionId,
+				sideSessionOriginMainSessionId: sideSessionId,
+				defaultReportTargetTaskConversationSessionId: undefined,
+			},
+		});
+		const withSideFromUnimportedMain = build({
+			sourceSummaries: [formerMainWithLaunchSettings, side, sideCreatedByUnimportedMain],
+			sourceMainTaskConversationSessionId: sideSessionId,
+			importedNativeConversations: [importedMain],
+		});
+		expect(withSideFromUnimportedMain.sessions[failedSideSessionId]?.taskConversationSessionMetadata).toMatchObject({
+			creatorTaskConversationSessionId: "task-b",
+			parentTaskConversationSessionId: "task-b",
+			sideSessionOriginMainSessionId: "task-b",
+		});
+
+		// 当交接前原主会话自身也未能导入时，才不写入并诚实发出 former_main_session_not_transferred。
+		const neitherImported = build({
+			sourceMainTaskConversationSessionId: sideSessionId,
+			importedNativeConversations: [],
+			nativeConversationFailureReasonBySessionId: new Map([["task-a", "来源原主会话转录缺失"]]),
+		});
+		expect(neitherImported.sessions["task-b"]).toBeUndefined();
+		expect(neitherImported.sessions[expectedFormerMainTargetId]).toBeUndefined();
+		expect(neitherImported.notices.map((notice) => notice.code)).toContain("former_main_session_not_transferred");
+		expect(
+			neitherImported.notices.find((notice) => notice.code === "former_main_session_not_transferred")?.message,
+		).toContain("来源原主会话转录缺失");
+
+		// 交接前原主会话为 L2 只读历史时，保留只读历史但必须剥离独立启动设置（禁止被误选为可接任主会话），
+		// 不进入 nativelyContinuedTargetSessionIds，且侧会话指向它的默认回报目标回退到新主会话 task-b。
+		const sideReportingToFormerMain = summaryOf({
+			...failedSide,
+			taskConversationSessionMetadata: {
+				...(failedSide.taskConversationSessionMetadata as NonNullable<
+					RuntimeTaskSessionSummary["taskConversationSessionMetadata"]
+				>),
+				defaultReportTargetTaskConversationSessionId: "task-a",
+			},
+		});
+		const formerMainReadOnly = build({
+			sourceSummaries: [formerMainWithLaunchSettings, side, sideReportingToFormerMain],
+			sourceMainTaskConversationSessionId: sideSessionId,
+			importedNativeConversations: [{ ...importedMain, readOnlyHistoryOnly: true }],
+		});
+		const readOnlyFormerMain = formerMainReadOnly.sessions[expectedFormerMainTargetId];
+		expect(readOnlyFormerMain?.agentId).toBe("claude");
+		expect(readOnlyFormerMain?.restorationContinuationGuardState).toBe(
+			"restored_agent_conversation_waiting_for_explicit_user_input",
+		);
+		expect(
+			readOnlyFormerMain?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings,
+		).toBeUndefined();
+		expect(
+			getTaskMainSessionHandoverExistingPeerUnavailableReason(
+				{ id: "task-b", mainTaskConversationSessionId: undefined } as Parameters<
+					typeof getTaskMainSessionHandoverExistingPeerUnavailableReason
+				>[0],
+				readOnlyFormerMain as RuntimeTaskSessionSummary,
+			),
+		).not.toBeNull();
+		expect(formerMainReadOnly.nativelyContinuedTargetSessionIds).not.toContain(expectedFormerMainTargetId);
+		expect(formerMainReadOnly.notices.map((notice) => notice.code)).toContain(
+			"side_session_read_only_history_preserved",
+		);
+		expect(
+			formerMainReadOnly.sessions[failedSideSessionId]?.taskConversationSessionMetadata
+				?.defaultReportTargetTaskConversationSessionId,
+		).toBe("task-b");
+
+		// 往返认领 checkpoint 冲突预检复用同一原主会话目标 ID 计算。
+		expect(
+			resolvePeerTaskFormerMainTargetSessionId({
+				claimId: "claim-1",
+				sourceSummaries: [formerMainWithLaunchSettings, side],
+				sourceCardId: "task-a",
+				targetCardId: "task-b",
+				sourceMainTaskConversationSessionId: sideSessionId,
+				importedNativeConversations: [importedMain],
+			}).formerMainTargetSessionId,
+		).toBe(expectedFormerMainTargetId);
+
+		// 多轮切主（cardId -> side-1 -> side-2）：中间前任主会话若仍带 role="main"，导入后须降级为 task_collaborator；
+		// 且若来源当前主会话摘要缺失，targetSessionIdBySourceSessionId 仍须补齐其到 targetCardId 的映射键。
+		const missingCurrentMainId = "task-conversation-session-missing-main";
+		const intermediateFormerMain = summaryOf({
+			...side,
+			taskConversationSessionMetadata: {
+				...(side.taskConversationSessionMetadata as NonNullable<
+					RuntimeTaskSessionSummary["taskConversationSessionMetadata"]
+				>),
+				taskConversationSessionRole: "main",
+			},
+		});
+		const multiHop = build({
+			sourceSummaries: [formerMainWithLaunchSettings, intermediateFormerMain],
+			sourceMainTaskConversationSessionId: missingCurrentMainId,
+			importedNativeConversations: [importedMain, importedSide],
+		});
+		expect(multiHop.sessions[sideSessionId]?.taskConversationSessionMetadata).toMatchObject({
+			workspaceTaskId: "task-b",
+			taskConversationSessionRole: "task_collaborator",
+			taskConversationSessionHasHeldMainResponsibility: true,
+		});
+		expect(multiHop.targetSessionIdBySourceSessionId[missingCurrentMainId]).toBe("task-b");
 	});
 
 	it("原生对话导入了、摘要却无法导入的侧会话不算原生续接（迁来的 checkpoint 不发布给它）", () => {

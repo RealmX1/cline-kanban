@@ -957,12 +957,16 @@ function AgentTerminalPanelLayout({
 	const isAwaitingInitialMainSessionHandoverLaunch =
 		pendingMainSessionHandoverTargetState != null &&
 		!(summary !== null && (summary.startedAt !== null || summary.pid !== null));
+	const isNeverLaunchedPlaceholderSession =
+		(summary === null || isNeverStartedPlaceholderTaskSessionSummary(summary)) &&
+		taskAgentSessionLaunchHistoryEvidence === "never_launched";
 	const canRefresh =
 		showRefreshButton &&
 		!isRuntimeAgentSessionSummaryRenderedAsConversationPanel(summary) &&
 		startRequestInFlightPhase === null &&
 		!isAutomaticStaleSessionResumeInProgress &&
-		!isAwaitingInitialMainSessionHandoverLaunch;
+		!isAwaitingInitialMainSessionHandoverLaunch &&
+		!isNeverLaunchedPlaceholderSession;
 	const showCompactHeader = !showSessionToolbar;
 	const isMobile = useIsMobile();
 	const panelRootRef = useRef<HTMLDivElement | null>(null);

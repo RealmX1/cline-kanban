@@ -56,6 +56,7 @@ import { resolveTaskCardMainSessionNativeConversationDivergence } from "../core/
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "../core/post-deploy-verification-done-entry-closure-contract";
 import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
 import {
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
 	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	resolvePreferredTaskSessionSummary,
 	resolveSessionFacets,
@@ -1592,7 +1593,11 @@ export function createTaskCardActionApi(
 				// 对话（认领导入、崩溃 / 退出、runtime 重启后）时拒绝，绝不以 Initial Prompt 全新开局：新进程的 SessionStart
 				// hook 会覆盖记录的原生身份，此后连 Restart 续接的都是新对话（731ea / e3357 事故）。续接走 task resume。
 				// 正在 agent 回合的会话仍按下面的「已在 agent 回合」跳过，保持双击 / 重复 start 的幂等结果不变。
-				if (initialFound.boardColumnId === "in_progress" && !input.discardPriorAgentConversationAndStartFresh) {
+				const isNonBacklogStartCandidateColumn =
+					initialFound.boardColumnId === "in_progress" ||
+					initialFound.boardColumnId === "review" ||
+					initialFound.boardColumnId === "validation";
+				if (isNonBacklogStartCandidateColumn && !input.discardPriorAgentConversationAndStartFresh) {
 					const liveMainSessionSummary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 						workspaceScope.workspaceId,
 						mainSessionIdAtStart,
@@ -1608,7 +1613,7 @@ export function createTaskCardActionApi(
 				// - 还活着（等审查等非 agent 回合）：session-manager 对活会话不会重启，只会把这次带 Initial Prompt 的请求记成
 				//   它的重启请求，日后崩溃自动重启时才悄悄全新开局。先停掉它再来。
 				// - 交接过主会话：启动会被改道去续接当前主会话（runtime-api 的交接重定向），放弃不了。
-				if (initialFound.boardColumnId === "in_progress" && input.discardPriorAgentConversationAndStartFresh) {
+				if (isNonBacklogStartCandidateColumn && input.discardPriorAgentConversationAndStartFresh) {
 					if (initialFound.taskCard.mainTaskConversationSessionId)
 						throw new TRPCError({
 							code: "PRECONDITION_FAILED",
@@ -1742,16 +1747,24 @@ export function createTaskCardActionApi(
 					}
 					if (beforeAgentProcessLaunch && !readinessOperation)
 						assertTaskCardUnshelvedBeforeStageAction(found.taskCard);
-					if (found.boardColumnId !== "backlog" && found.boardColumnId !== "in_progress") {
+					const allowsInPlaceClaimedFreshMainStart =
+						(found.boardColumnId === "review" || found.boardColumnId === "validation") &&
+						isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(found.taskCard);
+					if (
+						found.boardColumnId !== "backlog" &&
+						found.boardColumnId !== "in_progress" &&
+						!allowsInPlaceClaimedFreshMainStart
+					) {
 						throw createTaskCardInBoardColumnNotAllowingActionError(
 							`Task "${input.taskId}" is in "${found.boardColumnId}" and can only be started from backlog or in_progress.`,
 						);
 					}
 					const taskSessionSummaryPersistedInWorkspaceSessionsFile =
 						resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId);
-					if (found.boardColumnId === "in_progress") {
+					if (found.boardColumnId === "in_progress" || allowsInPlaceClaimedFreshMainStart) {
 						assertTaskCardUnshelvedBeforeStageAction(found.taskCard);
-						// 本来就在 in_progress：仅在尚未启动的原操作需要重新修订时保存。
+						// 本来就在 in_progress（或跨实例认领降级为 fresh_session 停在 review/validation 就地启动新主会话）：
+						// 保留原列，仅在尚未启动的原操作需要重新修订时保存。
 						return {
 							board: boardBeforeMovement,
 							value: {

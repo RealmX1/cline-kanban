@@ -818,7 +818,7 @@ export function isTaskCardMainSessionNeverSuccessfullyLaunched(
 	);
 }
 
-function isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(
+export function isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(
 	card: Pick<RuntimeBoardCard, "taskPeerInstanceOwnershipTransfer">,
 ): boolean {
 	const transfer = card.taskPeerInstanceOwnershipTransfer;

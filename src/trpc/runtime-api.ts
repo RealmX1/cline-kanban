@@ -196,6 +196,8 @@ import {
 	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	isSessionInActiveTurn,
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	isTaskConversationSessionWithoutTaskLifecycleAuthority,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
 	isUnownedNeverStartedTerminalPlaceholderSummary,
@@ -3266,6 +3268,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						ok: false,
 						summary: null,
 						error: ORIGINAL_BACKLOG_TASK_LAUNCH_UNCONFIRMED_ERROR_MESSAGE,
+					};
+				}
+				if (
+					(!sessionRole || sessionRole === "main") &&
+					isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card) &&
+					isTaskCardMainSessionNeverSuccessfullyLaunched(card, currentSummary)
+				) {
+					return {
+						ok: false,
+						summary: currentSummary ?? null,
+						error: "此认领任务的主会话尚未在本机启动过，没有可续接的对话；请从看板启动新会话。",
 					};
 				}
 				const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
