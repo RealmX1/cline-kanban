@@ -5,7 +5,11 @@
 // - `coordinationRemote`：私有伴生仓远端名；未设置表示没有协调远端，协调数据一律按「未知」处理。
 // - `autoRefresh`：`false` 时关闭 runtime 对该仓库的自动 ff-only 拉取（定时拉取与新建任务工作树前的拉取）；默认开启。
 // - `publishBaseOnLanding`：`true` 时 skill 的 Tier 1 落地先条件推送 publicRemote（见 skill 侧脚本）；runtime 只读展示。
+// - `autoDeploy`：`true` 时 deploy-ready 前进后由 runtime 创建并启动「跟进部署」agent 任务；默认关闭。
+// - `autoDeployAuthorizationQuote`：开启 autoDeploy 时用户登记的授权原话，随跟进任务交给 local deploy 请求。
+// - `deployReadyPlatforms`：逗号分隔的必需平台（如 darwin-arm64-node22）；为空时任一平台的绿水位即可。
 
+import { stat } from "node:fs/promises";
 import { runGit } from "../workspace/git-utils";
 
 export const CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION = "kanban.crossDeviceSync";
@@ -16,6 +20,9 @@ export interface CrossDeviceSyncConfig {
 	coordinationRemote: string | null;
 	autoRefresh: boolean;
 	publishBaseOnLanding: boolean;
+	autoDeploy: boolean;
+	autoDeployAuthorizationQuote: string | null;
+	deployReadyPlatforms: string[];
 }
 
 /** git config 布尔值按 git 自己的写法解释；读不到或写法不认识时取默认。 */
@@ -34,7 +41,26 @@ function sanitizeRemoteName(raw: string | undefined): string | null {
 	return trimmed;
 }
 
+const DEFAULT_CONFIG: CrossDeviceSyncConfig = {
+	publicRemote: DEFAULT_PUBLIC_REMOTE,
+	coordinationRemote: null,
+	autoRefresh: true,
+	publishBaseOnLanding: false,
+	autoDeploy: false,
+	autoDeployAuthorizationQuote: null,
+	deployReadyPlatforms: [],
+};
+
 export async function readCrossDeviceSyncConfig(repoPath: string): Promise<CrossDeviceSyncConfig> {
+	// 目录不存在时不启动 git（避免进程级 spawn 失败告警），按全默认处理。
+	if (
+		!(await stat(repoPath).then(
+			(entry) => entry.isDirectory(),
+			() => false,
+		))
+	) {
+		return { ...DEFAULT_CONFIG, deployReadyPlatforms: [] };
+	}
 	const listed = await runGit(repoPath, [
 		"config",
 		"--null",
@@ -53,9 +79,15 @@ export async function readCrossDeviceSyncConfig(repoPath: string): Promise<Cross
 	}
 	const read = (name: string) => values.get(`${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION}.${name}`.toLowerCase());
 	return {
-		publicRemote: sanitizeRemoteName(read("publicRemote")) ?? DEFAULT_PUBLIC_REMOTE,
+		publicRemote: sanitizeRemoteName(read("publicRemote")) ?? DEFAULT_CONFIG.publicRemote,
 		coordinationRemote: sanitizeRemoteName(read("coordinationRemote")),
-		autoRefresh: parseGitConfigBoolean(read("autoRefresh"), true),
-		publishBaseOnLanding: parseGitConfigBoolean(read("publishBaseOnLanding"), false),
+		autoRefresh: parseGitConfigBoolean(read("autoRefresh"), DEFAULT_CONFIG.autoRefresh),
+		publishBaseOnLanding: parseGitConfigBoolean(read("publishBaseOnLanding"), DEFAULT_CONFIG.publishBaseOnLanding),
+		autoDeploy: parseGitConfigBoolean(read("autoDeploy"), DEFAULT_CONFIG.autoDeploy),
+		autoDeployAuthorizationQuote: read("autoDeployAuthorizationQuote")?.trim() || null,
+		deployReadyPlatforms: (read("deployReadyPlatforms") ?? "")
+			.split(",")
+			.map((platformKey) => platformKey.trim())
+			.filter((platformKey) => /^[A-Za-z0-9._-]+$/u.test(platformKey)),
 	};
 }

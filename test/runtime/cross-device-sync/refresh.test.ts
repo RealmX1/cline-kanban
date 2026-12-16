@@ -181,6 +181,9 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 			coordinationRemote: null,
 			autoRefresh: true,
 			publishBaseOnLanding: false,
+			autoDeploy: false,
+			autoDeployAuthorizationQuote: null,
+			deployReadyPlatforms: [],
 		});
 		deviceB.runGit(["config", "kanban.crossDeviceSync.coordinationRemote", "bad name!"]);
 		deviceB.runGit(["config", "kanban.crossDeviceSync.autoRefresh", "false"]);
@@ -190,6 +193,9 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 			coordinationRemote: null,
 			autoRefresh: false,
 			publishBaseOnLanding: true,
+			autoDeploy: false,
+			autoDeployAuthorizationQuote: null,
+			deployReadyPlatforms: [],
 		});
 		deviceB.runGit(["config", "--replace-all", "kanban.crossDeviceSync.coordinationRemote", "private"]);
 		expect((await readCrossDeviceSyncConfig(deviceB.repositoryPath)).coordinationRemote).toBe("private");

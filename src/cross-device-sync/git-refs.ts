@@ -28,3 +28,16 @@ export async function classifyCommitRelation(repoPath: string, local: string, re
 	if (await isAncestor(repoPath, local, remote)) return "behind";
 	return "diverged";
 }
+
+/**
+ * push 输出是否表示「远端值已被别人改了」（CAS 落败，应重读后重试），而不是网络或权限故障。
+ * 包括客户端判出的 stale/non-fast-forward，以及服务端并发写同一 ref 时的锁冲突与旧值不符。
+ */
+export function isConcurrentRefUpdateRejection(pushOutput: string): boolean {
+	return (
+		/\[rejected\]|stale info|fetch first|non-fast-forward/iu.test(pushOutput) ||
+		/\[remote rejected\].*(reference already exists|cannot lock ref|failed to update ref|incorrect old value)/iu.test(
+			pushOutput,
+		)
+	);
+}

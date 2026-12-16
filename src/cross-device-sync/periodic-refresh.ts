@@ -8,6 +8,14 @@
 import { isAbsolute, resolve } from "node:path";
 import { runGit } from "../workspace/git-utils";
 import { readCrossDeviceSyncConfig } from "./config";
+import { fetchAllCoordinationRefs } from "./coordination";
+import { type DeployFollowEvaluation, type DeployFollowTaskDispatcher, evaluateDeployFollow } from "./deploy-follow";
+import {
+	DEPLOY_IMPACT_NOTES_REF,
+	GREEN_ATTESTATION_NOTES_REF,
+	type NotesSyncOutcome,
+	syncNotesWithCoordinationRemote,
+} from "./notes";
 import { type BaseRefreshResult, refreshLocalBaseFromPublicRemote } from "./refresh";
 
 export const CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS = 5 * 60_000;
@@ -20,6 +28,34 @@ export interface CrossDeviceRefreshRecord {
 	checkedAtEpochMs: number;
 	result: BaseRefreshResult | null;
 	error: string | null;
+	/** 配置了协调远端时：协调 ref 与 notes 的同步结果；未配置时为 null。 */
+	coordination: CoordinationSyncResult | null;
+	/** 协调状态取回成功时：deploy-ready 与当前部署的比较及跟进派发结果。 */
+	deployFollow: DeployFollowEvaluation | null;
+}
+
+export interface CoordinationSyncResult {
+	refs: "fetched" | "unknown";
+	notes: Record<string, NotesSyncOutcome>;
+	detail: string | null;
+}
+
+/** 取回协调 ref，并双向同步两份 notes（本机有未推送的声明或判绿证明时一并推送）。不抛出。 */
+export async function syncCoordinationState(repoPath: string): Promise<CoordinationSyncResult> {
+	const result: CoordinationSyncResult = { refs: "fetched", notes: {}, detail: null };
+	try {
+		await fetchAllCoordinationRefs(repoPath);
+	} catch (error) {
+		result.refs = "unknown";
+		result.detail = error instanceof Error ? error.message : String(error);
+		return result;
+	}
+	for (const notesRef of [DEPLOY_IMPACT_NOTES_REF, GREEN_ATTESTATION_NOTES_REF]) {
+		const synced = await syncNotesWithCoordinationRemote({ repoPath, notesRef, push: true });
+		result.notes[notesRef] = synced.outcome;
+		if (synced.detail) result.detail = synced.detail;
+	}
+	return result;
 }
 
 export interface CrossDevicePeriodicRefreshService {
@@ -44,6 +80,10 @@ async function resolveGitCommonDirectory(repoPath: string): Promise<string | nul
 export function createCrossDevicePeriodicRefreshService(deps: {
 	listRepositories: () => Promise<Array<{ workspaceId: string; repoPath: string }>>;
 	onRecord?: (record: CrossDeviceRefreshRecord) => void;
+	/** 读该项目当前部署的源提交（跟进 deploy-ready 用）；不提供时不评估跟进部署。 */
+	readDeployedOid?: (workspaceId: string) => Promise<string | null>;
+	/** 开启自动部署时派发跟进任务。 */
+	dispatchDeployFollowTask?: DeployFollowTaskDispatcher;
 	warn: (message: string) => void;
 	intervalMs?: number;
 	initialDelayMs?: number;
@@ -71,13 +111,28 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 				checkedAtEpochMs: Date.now(),
 				result: null,
 				error: null,
+				coordination: null,
+				deployFollow: null,
 			};
 			try {
 				const commonDirectory = await resolveGitCommonDirectory(repoPath);
 				if (!commonDirectory || visitedCommonDirectories.has(commonDirectory)) continue;
 				visitedCommonDirectories.add(commonDirectory);
-				if (!(await readCrossDeviceSyncConfig(repoPath)).autoRefresh) continue;
+				const config = await readCrossDeviceSyncConfig(repoPath);
+				if (!config.autoRefresh) continue;
 				record.result = await refreshLocalBaseFromPublicRemote({ repoPath, ownerLabel: "periodic-refresh" });
+				if (config.coordinationRemote) {
+					record.coordination = await syncCoordinationState(repoPath);
+					if (record.coordination.refs === "fetched" && record.result?.baseRef && deps.readDeployedOid) {
+						const readDeployedOid = deps.readDeployedOid;
+						record.deployFollow = await evaluateDeployFollow({
+							repoPath,
+							baseRef: record.result.baseRef,
+							readDeployedOid: () => readDeployedOid(workspaceId),
+							dispatchFollowTask: deps.dispatchDeployFollowTask,
+						});
+					}
+				}
 			} catch (error) {
 				record.error = error instanceof Error ? error.message : String(error);
 				deps.warn(`跨设备定时拉取 ${repoPath} 失败：${record.error}`);

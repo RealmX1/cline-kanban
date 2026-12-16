@@ -7,6 +7,8 @@ import type { MonitorAiTriageAndAttributionReport } from "../../../src/mainline-
 import {
 	buildMonitorFixTaskTitle,
 	computeMonitorFixFailureFingerprint,
+	DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS,
+	DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS,
 	dispatchMainlineTrainAlertRemediation,
 	formatMonitorFixFingerprintMarker,
 	isAlertRemediationDispatchTerminal,
@@ -1210,5 +1212,139 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		expect(expiredPendingRecheck.status).toBe("failed");
 		expect(expiredPendingRecheck.deliveryStatus).toBe("pending_recheck_timeout");
 		expect(isAlertRemediationDispatchTerminal(expiredPendingRecheck)).toBe(true);
+	});
+
+	it("auto_fix 跨设备认领门：他人持有时延后且不耗重试次数；状态未知先延后、超过上限放行；本机认领后开失败记录 issue", async () => {
+		const tempDir = createTempDir();
+		const reportPath = join(tempDir, "triage-claim-gate.json");
+		const report = makeReport({
+			failureCategory: "typecheck_error",
+			remediationAction: "auto_fix_in_isolated_worktree",
+			remediationReason: "浅层确定性故障",
+			taskMessageDispatchPlan: null,
+		});
+		writeFileSync(reportPath, JSON.stringify(report), "utf8");
+		const alert = makeAlert({
+			triageReportPath: reportPath,
+			remediationAction: "auto_fix_in_isolated_worktree",
+			remediationReason: report.remediationReason,
+		});
+		const heldClaim = {
+			schemaVersion: 1 as const,
+			redCommitSha: COMMIT_FIRST_BAD,
+			baseRef: "main",
+			holderInstanceId: "inst-other",
+			holderDisplayName: "M4 MM",
+			status: "claimed" as const,
+			claimedAtEpochMs: 1,
+			leaseExpiresAtEpochMs: 2,
+			issueUrl: null,
+			resolvedByCommitSha: null,
+		};
+		const cliCalls: string[][] = [];
+		const baseDeps = {
+			now: () => Date.parse("2026-12-16T05:00:00.000Z"),
+			resolveKanbanCli: () => ({
+				ok: true as const,
+				spec: { command: FAKE_CLI_PATH, prefixArgs: [], source: "runtime_bound_env" as const },
+			}),
+			cliCommandRunner: async (input: KanbanCliCommandExecutionInput) => {
+				cliCalls.push([...input.args]);
+				if (input.args[1] === "list") return okJsonOutput({ ok: true, tasks: [] });
+				if (input.args[1] === "create" && input.args.includes("--preview")) {
+					return okJsonOutput({
+						ok: true,
+						preview: true,
+						taskCreated: false,
+						resolvedSettingsFingerprint: "fp-1",
+					});
+				}
+				if (input.args[1] === "create") {
+					return okJsonOutput({ ok: true, taskCreated: true, task: { id: "mon-fix-claimed", column: "backlog" } });
+				}
+				if (input.args[1] === "start") return okJsonOutput({ ok: true, task: { id: "mon-fix-claimed" } });
+				throw new Error(`unexpected cli call: ${input.args.join(" ")}`);
+			},
+		};
+
+		const deferred = await dispatchMainlineTrainAlertRemediation({
+			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			alert: { ...alert, remediationDispatch: undefined },
+			env: {},
+			deps: {
+				...baseDeps,
+				evaluateRemediationClaimGate: async (input) => {
+					expect(input.redCommitSha).toBe(COMMIT_FIRST_BAD);
+					return {
+						decision: "defer",
+						claim: { outcome: "held_by_other", claim: heldClaim },
+						note: "已由 M4 MM 认领",
+					};
+				},
+			},
+		});
+		expect(deferred.status).toBe("failed");
+		expect(deferred.deliveryStatus).toBe(DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS);
+		expect(deferred.attemptCount).toBe(0);
+		expect(isAlertRemediationDispatchTerminal(deferred)).toBe(false);
+		expect(cliCalls.some((args) => args[1] === "create")).toBe(false);
+
+		const unknownDeferrals: number[] = [];
+		const unknownFirst = await dispatchMainlineTrainAlertRemediation({
+			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			alert: { ...alert, remediationDispatch: deferred },
+			env: {},
+			deps: {
+				...baseDeps,
+				evaluateRemediationClaimGate: async (input) => {
+					unknownDeferrals.push(input.previousUnknownDeferrals);
+					return { decision: "defer", claim: { outcome: "unknown", reason: "unreachable" }, note: "认领状态未知" };
+				},
+			},
+		});
+		expect(unknownFirst.deliveryStatus).toBe(DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS);
+		expect(unknownFirst.pendingRecheckCount).toBe(1);
+		const unknownSecond = await dispatchMainlineTrainAlertRemediation({
+			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			alert: { ...alert, remediationDispatch: unknownFirst },
+			env: {},
+			deps: {
+				...baseDeps,
+				evaluateRemediationClaimGate: async (input) => {
+					unknownDeferrals.push(input.previousUnknownDeferrals);
+					return { decision: "defer", claim: { outcome: "unknown", reason: "unreachable" }, note: "认领状态未知" };
+				},
+			},
+		});
+		expect(unknownSecond.pendingRecheckCount).toBe(2);
+		expect(unknownDeferrals).toEqual([0, 1]);
+
+		const issueRequests: Array<{ redCommitSha: string; body: string }> = [];
+		const dispatched = await dispatchMainlineTrainAlertRemediation({
+			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			alert: { ...alert, remediationDispatch: unknownSecond },
+			env: {},
+			deps: {
+				...baseDeps,
+				evaluateRemediationClaimGate: async () => ({
+					decision: "proceed",
+					claim: {
+						outcome: "claimed",
+						claim: { ...heldClaim, holderInstanceId: "inst-local", holderDisplayName: "ws-a" },
+						tookOverFrom: null,
+					},
+					note: "本机已认领",
+				}),
+				openFailureIssueForClaimedRedCommit: async (input) => {
+					issueRequests.push({ redCommitSha: input.redCommitSha, body: input.body });
+					return "https://github.com/example/private/issues/1";
+				},
+			},
+		});
+		expect(dispatched.status).toBe("dispatched");
+		expect(dispatched.targetTaskId).toBe("mon-fix-claimed");
+		expect(issueRequests).toHaveLength(1);
+		expect(issueRequests[0]?.redCommitSha).toBe(COMMIT_FIRST_BAD);
+		expect(issueRequests[0]?.body).toContain("mon-fix-claimed");
 	});
 });

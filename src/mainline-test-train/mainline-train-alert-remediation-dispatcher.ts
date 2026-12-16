@@ -4,9 +4,12 @@ import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-
 import { KANBAN_CLI_INVOCATION_ENVIRONMENT_VARIABLE_NAMES_CLAIMED_FOR_ACTOR_RESOLUTION } from "../core/kanban-cli-invocation-environment-actor-claims";
 import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import {
+	evaluateRemediationClaimGate,
+	openFailureIssueForClaimedRedCommit,
+} from "../cross-device-sync/train-integration";
 import { KANBAN_RUNTIME_INHERITED_WORK_UNIT_IDENTITY_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB_AT_START } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 import {
 	type AlertRemediationDispatchPolicy,
@@ -157,8 +160,17 @@ export interface DispatchMainlineTrainAlertRemediationInput {
 		resolveKanbanCli?: () => KanbanCliResolutionResult;
 		cliResolutionDeps?: KanbanCliResolutionDeps;
 		cliCommandRunner?: KanbanCliCommandRunner;
+		/** 跨设备红灯认领门（默认按仓库的协调远端配置真实执行）。 */
+		evaluateRemediationClaimGate?: typeof evaluateRemediationClaimGate;
+		/** 认领成功并建卡后在私有协调仓开失败记录 issue（默认真实执行，尽力而为）。 */
+		openFailureIssueForClaimedRedCommit?: typeof openFailureIssueForClaimedRedCommit;
 	};
 }
+
+/** 修复被延后：同一红提交已由另一台设备认领修复。不计入重试次数，冷却后再查认领。 */
+export const DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS = "deferred_claimed_by_other_device";
+/** 修复被延后：协调远端不可达或门禁拒绝，认领状态未知。连续若干次后按本机放行。 */
+export const DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS = "deferred_claim_state_unknown";
 
 interface ParsedTaskListItem {
 	id: string;
@@ -1693,6 +1705,38 @@ export async function dispatchMainlineTrainAlertRemediation(
 			};
 		}
 
+		// 6.1.5 跨设备红灯认领：同一个首个坏提交只由一台设备派修复（见 src/cross-device-sync/train-integration.ts）。
+		const claimGate = await (input.deps?.evaluateRemediationClaimGate ?? evaluateRemediationClaimGate)({
+			repoPath: canonicalRepoPath,
+			baseRef: input.alert.baseRef,
+			redCommitSha: anchorCommitSha,
+			previousUnknownDeferrals:
+				previousDispatch?.deliveryStatus === DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
+					? (previousDispatch.pendingRecheckCount ?? 0)
+					: 0,
+		});
+		if (claimGate.decision === "defer") {
+			const deferredBecauseUnknown = claimGate.claim.outcome !== "held_by_other";
+			return makeFailed({
+				action: "auto_fix_in_isolated_worktree",
+				idempotencyKey,
+				targetTaskId: previousDispatch?.targetTaskId ?? null,
+				errorSummary: claimGate.note,
+				deliveryStatus: deferredBecauseUnknown
+					? DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
+					: DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS,
+				attemptCountOverride: previousAttemptCount,
+				...(deferredBecauseUnknown
+					? {
+							pendingRecheckCount:
+								previousDispatch?.deliveryStatus === DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
+									? (previousDispatch.pendingRecheckCount ?? 0) + 1
+									: 1,
+						}
+					: {}),
+			});
+		}
+
 		// 6.2 严格遵守 task-authoring-and-startup-settings.md：先 task create --preview 拿 resolvedSettingsFingerprint
 		const title = buildMonitorFixTaskTitle(anchorCommitSha);
 		const description = buildMonitorFixTaskDescription({
@@ -1793,6 +1837,25 @@ export async function dispatchMainlineTrainAlertRemediation(
 				targetTaskId: null,
 				errorSummary: `task create 未返回合法 task.id：${parsedCreate.ok ? truncateSummary(createOutput.stdout, 200) : parsedCreate.detail}`,
 			});
+		}
+
+		// 6.3.5 本机刚认领到这个红提交：在私有协调仓开失败记录 issue 并写回认领（尽力而为，不影响派修复）。
+		if (claimGate.claim?.outcome === "claimed") {
+			await (input.deps?.openFailureIssueForClaimedRedCommit ?? openFailureIssueForClaimedRedCommit)({
+				repoPath: canonicalRepoPath,
+				baseRef: input.alert.baseRef,
+				redCommitSha: anchorCommitSha,
+				title: `[mainline-train] ${input.alert.baseRef} 红灯：${anchorCommitSha.slice(0, 12)}（${input.alert.platformKey}）`,
+				body: [
+					`- 首个坏提交：${anchorCommitSha}`,
+					`- 列车目标提交：${input.alert.targetCommitSha}`,
+					`- 平台：${input.alert.platformKey}`,
+					`- 运行：${input.alert.runId}`,
+					`- 认领设备：${claimGate.claim.claim.holderDisplayName ?? claimGate.claim.claim.holderInstanceId}`,
+					`- 修复任务：${createdTaskId}`,
+					`- 失败测试文件：${failingFilesForFingerprint.join(", ") || "（无）"}`,
+				].join("\n"),
+			}).catch(() => null);
 		}
 
 		// 6.4 若策略开启 autoStartMonitorFixTask，则调用 task start 唤醒执行
