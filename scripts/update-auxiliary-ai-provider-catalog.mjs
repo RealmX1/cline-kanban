@@ -31,6 +31,7 @@ const presets = selectedProviders.map(([id, baseUrl]) => {
 				name: id === "deepseek" ? model.id : model.name,
 				imageInput: model.modalities?.input?.includes("image") ?? false,
 				reasoning: [...reasoning],
+				...(model.release_date ? { releaseDate: model.release_date } : {}),
 			};
 		})
 		.sort((left, right) => left.id.localeCompare(right.id, "en"));
