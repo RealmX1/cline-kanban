@@ -1,3 +1,4 @@
+import { isAltGraphCharacterInputKeyboardEvent } from "@/utils/keyboard-event-alt-graph-detection";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { isMacPlatform } from "@/utils/platform";
 
@@ -16,11 +17,14 @@ const EDITABLE_TARGET_SELECTOR =
  * 保留 R 助记，同时完全不涉及 ⌘（不会误触浏览器页面刷新 ⌘R / ⌘⇧R），
  * 也不与终端反向搜索（Ctrl+R）、macOS 特殊字符（⌥R = ®）或 Windows AltGr 冲突。
  */
-export function isAgentTerminalRestartKeyboardEvent(event: KeyboardEvent): boolean {
+export function isAgentTerminalRestartKeyboardEvent(
+	event: KeyboardEvent,
+	options?: { readonly isMac?: boolean },
+): boolean {
 	if (!event.ctrlKey || !event.altKey || event.metaKey || event.shiftKey) {
 		return false;
 	}
-	if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) {
+	if (isAltGraphCharacterInputKeyboardEvent(event, options)) {
 		return false;
 	}
 	const normalizedKey = event.key.toLowerCase();
