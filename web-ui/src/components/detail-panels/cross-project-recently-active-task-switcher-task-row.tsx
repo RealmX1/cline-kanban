@@ -428,6 +428,39 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									}
 								</span>
 							)}
+							{entry.longRunningProgressDigest &&
+								(() => {
+									const d = entry.longRunningProgressDigest;
+									const text =
+										d.s === "blocked" && d.h
+											? d.h
+											: d.t > 0
+												? `目标 ${d.a}/${d.t}${d.dv > 1 ? ` · ${d.dv}设备` : ""}`
+												: d.bg > 0 && !entry.ownedBackgroundWorkWaitingStatus
+													? `后台×${d.bg}${d.dv > 1 ? ` · ${d.dv}设备` : ""}`
+													: !entry.ownedBackgroundWorkWaitingStatus
+														? (d.h ?? "")
+														: "";
+									if (!text) return null;
+									return (
+										<span
+											data-task-row-progress-digest-pill=""
+											className={cn(
+												"truncate",
+												d.s === "blocked"
+													? "text-status-red"
+													: d.s === "warning"
+														? "text-status-orange"
+														: d.s === "waiting"
+															? "text-status-purple"
+															: "text-text-secondary",
+											)}
+											title={d.h ?? undefined}
+										>
+											{text}
+										</span>
+									);
+								})()}
 							<TaskPromptSubmissionAcceptanceNotice
 								acceptance={entry.agentConversationPromptSubmissionAcceptance}
 							/>

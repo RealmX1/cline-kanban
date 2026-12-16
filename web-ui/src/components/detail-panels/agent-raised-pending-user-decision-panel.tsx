@@ -81,17 +81,26 @@ export function AgentRaisedPendingUserDecisionPanel({
 		}
 	}, [agentResponseGenerationTurnSequence]);
 
+	const hasUserManuallyToggledPendingUserDecisionPanelExpansionRef = useRef(false);
 	const wasRaisedByEarlierAgentSessionIncarnationRef = useRef(isQuestionRaisedByEarlierAgentSessionIncarnation);
 	useEffect(() => {
+		const turnHasAdvancedSinceMount =
+			agentResponseGenerationTurnSequence > initialAgentResponseGenerationTurnSequenceRef.current;
 		if (
 			!answerIsRecordedButNotYetDelivered &&
+			!turnHasAdvancedSinceMount &&
+			!hasUserManuallyToggledPendingUserDecisionPanelExpansionRef.current &&
 			!wasRaisedByEarlierAgentSessionIncarnationRef.current &&
 			isQuestionRaisedByEarlierAgentSessionIncarnation
 		) {
 			setIsExpanded(true);
 		}
 		wasRaisedByEarlierAgentSessionIncarnationRef.current = isQuestionRaisedByEarlierAgentSessionIncarnation;
-	}, [isQuestionRaisedByEarlierAgentSessionIncarnation, answerIsRecordedButNotYetDelivered]);
+	}, [
+		isQuestionRaisedByEarlierAgentSessionIncarnation,
+		answerIsRecordedButNotYetDelivered,
+		agentResponseGenerationTurnSequence,
+	]);
 	useEffect(() => {
 		if (answerIsRecordedButNotYetDelivered) setIsExpanded(false);
 	}, [answerIsRecordedButNotYetDelivered]);
@@ -99,7 +108,6 @@ export function AgentRaisedPendingUserDecisionPanel({
 	// 面板可能先于会话 summary 挂载（或先于 summary 推进到提问回合）：那一刻「选择器在终端上」被算成 false，
 	// 面板以展开态出现。之后 summary 到达、确认选择器其实就在当前活体终端上时，收回到默认折叠，
 	// 让「可在终端作答」的引导露出来。用户已手动展开 / 折叠过就不再替人收回。
-	const hasUserManuallyToggledPendingUserDecisionPanelExpansionRef = useRef(false);
 	const wasAgentStoppedOnThisQuestionSelectorInLiveTerminalRef = useRef(
 		isAgentStoppedOnThisQuestionSelectorInLiveTerminal,
 	);

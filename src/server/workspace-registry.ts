@@ -666,9 +666,10 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 			if (requireCompleteRead) throw error;
 			return new Map<string, number>();
 		});
-		const executions = [...sessionFactsByTaskId.values()].some(
-			(facts) => facts.stoppedMainTurnOwnedCommandExecutionIds,
-		)
+		const hasAnyActiveCardOrParkedExecution =
+			[...sessionFactsByTaskId.values()].some((facts) => facts.stoppedMainTurnOwnedCommandExecutionIds) ||
+			board.columns.some((column) => column.id !== "trash" && column.cards.length > 0);
+		const executions = hasAnyActiveCardOrParkedExecution
 			? await readTaskCommandExecutionsForObservation(workspaceId).catch((error) => {
 					if (requireCompleteRead) throw error;
 					return [];

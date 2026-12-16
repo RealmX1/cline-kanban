@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { spotlightDocumentKey } from "@/search/spotlight-device-tasks";
 import type { TaskBoardSearchResult } from "@/search/task-board-search";
 
 /** 上一次收敛时的输入快照：判定「这次变化是不是一次纯粹的实时重排」要拿它对比。 */
@@ -33,14 +34,11 @@ function hasSameResultMembership(previousKeys: readonly string[], nextKeys: read
  *
  * 收敛规则——结果集**身份签名**（成员 + 顺序）变化时：
  * - 默认：浏览态回到「无选中」（-1），搜索态回到第 0 行（有查询串时第 0 行就是最佳命中，回车直达是这个弹层的核心动作）；
- * - 例外：**纯实时重排**时选中行跟着同一个任务走。判据是「成员完全不变 + 用户这边决定排序的输入
- *   （`resultOrderingIntentSignature`：查询串 / 模式 / 字段范围 / 生效排序档）不变」——此时顺序变化只可能来自
- *   实时数据，典型是 direct 的 relevance 档与 agent 活跃档按「对话上次推进」排序，某个 agent 一推进，它那行
- *   就挪到前面。若照默认规则钉回第 0 行，只要有 agent 在跑，用户用 ↓ 选中的行就会被不断抢走，回车打开错误的任务。
- *   成员变了（board 多了张卡、过滤条件变了）或用户自己改了排序输入时，仍按默认规则收敛。
+ * - 查询意图不变时，迟到的对端结果、实时重排不能抢走原选中任务。原代次消失时取消选择，避免误开同号新卡。
+ *   浏览态在成员改变时照常回到无选中。
  *
  * 只认身份签名、**不认 `results` 的数组引用**：结果行上下文的叠加层随会话文案频繁换引用，成员与顺序却分毫未动，
- * 以引用为依赖会把选中行反复钉回去。签名里字段间那个不可见字符是 U+0001，projectId / taskId 里都不可能出现。
+ * 以引用为依赖会把选中行反复钉回去。身份键包含所属项目和创建代次。
  */
 export function useTaskSpotlightSearchActiveResultIndex({
 	results,
@@ -56,7 +54,7 @@ export function useTaskSpotlightSearchActiveResultIndex({
 	const [activeIndex, setActiveIndex] = useState(-1);
 
 	const resultsIdentitySignature = useMemo(
-		() => results.map((result) => `${result.document.projectId}\u0001${result.document.taskId}`).join("\n"),
+		() => results.map((result) => spotlightDocumentKey(result.document)).join("\n"),
 		[results],
 	);
 
@@ -74,15 +72,15 @@ export function useTaskSpotlightSearchActiveResultIndex({
 			previousConvergenceInput !== null &&
 			previousConvergenceInput.isBrowsingAllTasksWithoutQuery === isBrowsingAllTasksWithoutQuery &&
 			previousConvergenceInput.resultOrderingIntentSignature === resultOrderingIntentSignature &&
-			hasSameResultMembership(previousConvergenceInput.resultIdentityKeys, resultIdentityKeys);
+			(!isBrowsingAllTasksWithoutQuery ||
+				hasSameResultMembership(previousConvergenceInput.resultIdentityKeys, resultIdentityKeys));
 		setActiveIndex((previousActiveIndex) => {
-			if (isLiveReorderOfSameResults && previousActiveIndex >= 0) {
+			if (isLiveReorderOfSameResults && previousActiveIndex < 0) return -1;
+			if (isLiveReorderOfSameResults && previousConvergenceInput.resultIdentityKeys.length > 0) {
 				const previouslyActiveResultKey = previousConvergenceInput?.resultIdentityKeys[previousActiveIndex];
 				const followedActiveIndex =
 					previouslyActiveResultKey === undefined ? -1 : resultIdentityKeys.indexOf(previouslyActiveResultKey);
-				if (followedActiveIndex >= 0) {
-					return followedActiveIndex;
-				}
+				return followedActiveIndex;
 			}
 			return isBrowsingAllTasksWithoutQuery ? -1 : 0;
 		});

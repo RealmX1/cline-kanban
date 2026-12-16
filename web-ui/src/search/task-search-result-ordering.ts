@@ -80,7 +80,7 @@ export function resolveEffectiveTaskSearchResultSortOrder(
 	return selectedSortOrder;
 }
 
-/** 从一篇文档取出该档要比较的时刻；null = 这篇文档在这一档上没有值（只可能出现在 agent 活跃档）。 */
+/** 从一篇文档取出该档要比较的时刻；null = 这篇文档在这一档上没有值（对端目录也可能缺失修改时间）。 */
 function resolveSortKeyEpochMs(
 	document: TaskBoardSearchDocument,
 	sortOrder: Exclude<TaskSearchResultSortOrder, "relevance">,
@@ -183,6 +183,6 @@ export function sortTaskSearchResultsByAgentConversationProgressThenLastModified
 		if (secondAgentConversationProgressAtEpochMs !== null) {
 			return 1;
 		}
-		return second.document.taskLastModifiedAtEpochMs - first.document.taskLastModifiedAtEpochMs;
+		return (second.document.taskLastModifiedAtEpochMs ?? -1) - (first.document.taskLastModifiedAtEpochMs ?? -1);
 	});
 }

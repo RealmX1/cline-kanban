@@ -211,6 +211,7 @@ const PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH = "workspace.createBacklogTaskCa
 const PEER_BACKLOG_TASK_CREATION_STATUS_PROCEDURE_PATH = "workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus";
 const TASK_CREATION_ORIGIN_PROCEDURE_PATH = "workUnit.getTaskCreationOrigin";
 const DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH = "workUnit.getDirectlyRelatedTaskPreviewPage";
+const TASK_LONG_RUNNING_PROGRESS_SNAPSHOT_PROCEDURE_PATH = "runtime.getTaskLongRunningProgressSnapshot";
 
 function readObjectField(value: unknown, fieldName: string): unknown {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -452,6 +453,62 @@ function rewriteTaskCreationOriginResultsRelativeToLocalKanbanInstance(input: {
 // - 若内层是本机任务卡（kanban_board_card），从 otherKanbanInstanceWorkUnits 移出并提升进 entries（首页追加、翻页仅计数防重），
 //   优先经由本机关系账本投影解析当前所在项目、标题、所在列与永久删除状态（防止迁移后的过期项目 ID 或已永久删除卡误标可打开）；
 // - 若内层是本机独立会话，移出 otherKanbanInstanceWorkUnits 并计入 standaloneSessionCount，与本机关联预览口径保持一致。
+function rewriteTaskLongRunningProgressSnapshotRelativeToLocalKanbanInstance(input: {
+	procedurePaths: string[];
+	isBatch: boolean;
+	qualifiedResponse: unknown;
+	localPersistentKanbanInstanceId: string;
+}): unknown {
+	const localPrefix = `${input.localPersistentKanbanInstanceId}~`;
+	const rewriteEnvelope = (envelope: unknown): unknown => {
+		const data = readSuccessfulResultData(envelope);
+		if (typeof data !== "object" || data === null) return envelope;
+		const record = data as Record<string, unknown>;
+		if (!Array.isArray(record.parallelDevices)) return envelope;
+		let mutated = false;
+		const nextDevices = record.parallelDevices.map((device) => {
+			if (typeof device !== "object" || device === null) return device;
+			const devObj = device as Record<string, unknown>;
+			const ref = devObj.relatedTaskRef;
+			if (typeof ref !== "object" || ref === null) return device;
+			const refObj = ref as Record<string, unknown>;
+			if (typeof refObj.workspaceId === "string" && refObj.workspaceId.startsWith(localPrefix)) {
+				mutated = true;
+				return {
+					...devObj,
+					relatedTaskRef: {
+						...refObj,
+						workspaceId: refObj.workspaceId.slice(localPrefix.length),
+					},
+				};
+			}
+			return device;
+		});
+		if (!mutated) return envelope;
+		const resultObj = readObjectField(envelope, "result");
+		if (typeof envelope !== "object" || envelope === null || typeof resultObj !== "object" || resultObj === null) {
+			return envelope;
+		}
+		return {
+			...(envelope as Record<string, unknown>),
+			result: {
+				...(resultObj as Record<string, unknown>),
+				data: { ...record, parallelDevices: nextDevices },
+			},
+		};
+	};
+	if (input.isBatch && Array.isArray(input.qualifiedResponse)) {
+		return input.qualifiedResponse.map((envelope, index) =>
+			input.procedurePaths[index] === TASK_LONG_RUNNING_PROGRESS_SNAPSHOT_PROCEDURE_PATH
+				? rewriteEnvelope(envelope)
+				: envelope,
+		);
+	}
+	return input.procedurePaths[0] === TASK_LONG_RUNNING_PROGRESS_SNAPSHOT_PROCEDURE_PATH
+		? rewriteEnvelope(input.qualifiedResponse)
+		: input.qualifiedResponse;
+}
+
 async function rewriteDirectlyRelatedTaskPreviewPageResultsRelativeToLocalKanbanInstance(input: {
 	procedurePaths: string[];
 	isBatch: boolean;
@@ -1116,7 +1173,8 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		}
 		if (
 			(procedurePaths.includes(TASK_CREATION_ORIGIN_PROCEDURE_PATH) ||
-				procedurePaths.includes(DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH)) &&
+				procedurePaths.includes(DIRECTLY_RELATED_TASK_PREVIEW_PAGE_PROCEDURE_PATH) ||
+				procedurePaths.includes(TASK_LONG_RUNNING_PROGRESS_SNAPSHOT_PROCEDURE_PATH)) &&
 			dependencies.readLocalPersistentKanbanInstanceId
 		) {
 			const localPersistentKanbanInstanceId = await dependencies
@@ -1142,6 +1200,14 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 						resolveLocalKanbanBoardCardPreviewMetadata: dependencies.resolveLocalKanbanBoardCardPreviewMetadata,
 						resolveLocalKanbanBoardCardPreviewMetadataBatch:
 							dependencies.resolveLocalKanbanBoardCardPreviewMetadataBatch,
+					});
+				}
+				if (procedurePaths.includes(TASK_LONG_RUNNING_PROGRESS_SNAPSHOT_PROCEDURE_PATH)) {
+					qualifiedResponse = rewriteTaskLongRunningProgressSnapshotRelativeToLocalKanbanInstance({
+						procedurePaths,
+						isBatch,
+						qualifiedResponse,
+						localPersistentKanbanInstanceId,
 					});
 				}
 			}

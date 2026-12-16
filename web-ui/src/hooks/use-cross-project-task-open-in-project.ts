@@ -379,6 +379,7 @@ export function useCrossProjectTaskOpenInProject({
 			};
 			if (
 				openAgentStartupDetail ||
+				opensReadOnlyTaskDetail ||
 				(taskOpenIntent !== "backlog_editor_in_place" &&
 					(!isDetailViewOpenRef.current || !selectedTaskIdRef.current || !currentProjectId)) ||
 				navigationCurrentProjectId !== currentProjectId ||
@@ -505,7 +506,7 @@ export function useCrossProjectTaskOpenInProject({
 	);
 
 	useEffect(() => {
-		if (!pendingCrossProjectTaskOpen) return;
+		if (!pendingCrossProjectTaskOpen || pendingCrossProjectTaskOpen.opensReadOnlyTaskDetail) return;
 		const { repoId, taskId } = pendingCrossProjectTaskOpen;
 		if (canPrewarmTerminalForProjectRef.current && !canPrewarmTerminalForProjectRef.current(repoId)) {
 			return;
