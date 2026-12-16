@@ -3,6 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
+import {
+	type KanbanCliCommandExecutionInput,
+	type KanbanCliCommandExecutionOutput,
+	resolveKanbanCliInvocation,
+	sanitizeKanbanCliChildEnvironment,
+} from "../../../src/mainline-test-train/kanban-cli-invocation";
 import type { MonitorAiTriageAndAttributionReport } from "../../../src/mainline-test-train/mainline-failure-triage-and-attribution";
 import {
 	buildMonitorFixTaskTitle,
@@ -13,12 +19,8 @@ import {
 	formatMonitorFixFingerprintMarker,
 	isAlertRemediationDispatchTerminal,
 	isListedTaskNeverSuccessfullyLaunched,
-	type KanbanCliCommandExecutionInput,
-	type KanbanCliCommandExecutionOutput,
 	type MainlineTrainAlertDispatchSource,
 	type MainlineTrainAlertRemediationDispatch,
-	resolveKanbanCliInvocation,
-	sanitizeKanbanCliChildEnvironment,
 	shouldAttemptAlertRemediationDispatch,
 	shouldRetryFailedAlertRemediationDispatch,
 } from "../../../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";

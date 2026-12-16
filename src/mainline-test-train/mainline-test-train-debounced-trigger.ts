@@ -23,6 +23,7 @@ import {
 	readAlertRemediationDispatchPolicyFromRepo,
 	readMainlineTestTrainPolicyFromRepo,
 } from "./base-branch-sync-validation-planner";
+import type { KanbanCliCommandRunner, KanbanCliResolutionResult } from "./kanban-cli-invocation";
 import {
 	type MonitorAiTriageAndAttributionReport,
 	monitorAiTriageAndAttributionReportSchema,
@@ -70,8 +71,6 @@ import {
 	type DispatchMainlineTrainAlertRemediationInput,
 	dispatchMainlineTrainAlertRemediation,
 	isAlertRemediationDispatchTerminal,
-	type KanbanCliCommandRunner,
-	type KanbanCliResolutionResult,
 	MAX_PENDING_DELIVERY_RECHECK_ATTEMPTS,
 	type MainlineTrainAlertRemediationDispatch,
 	mainlineTrainAlertRemediationDispatchSchema,

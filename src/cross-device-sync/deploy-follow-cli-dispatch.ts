@@ -6,7 +6,7 @@ import {
 	type KanbanCliCommandRunner,
 	resolveKanbanCliInvocation,
 	sanitizeKanbanCliChildEnvironment,
-} from "../mainline-test-train/mainline-train-alert-remediation-dispatcher";
+} from "../mainline-test-train/kanban-cli-invocation";
 import { buildDeployFollowTaskPrompt, type DeployFollowTaskDispatcher } from "./deploy-follow";
 
 const CLI_TIMEOUT_MS = 45_000;

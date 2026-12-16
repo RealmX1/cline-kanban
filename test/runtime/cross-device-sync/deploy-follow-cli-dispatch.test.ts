@@ -6,7 +6,7 @@ import { createKanbanCliDeployFollowTaskDispatcher } from "../../../src/cross-de
 import type {
 	KanbanCliCommandExecutionInput,
 	KanbanCliCommandExecutionOutput,
-} from "../../../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
+} from "../../../src/mainline-test-train/kanban-cli-invocation";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 function jsonOutput(payload: unknown): KanbanCliCommandExecutionOutput {
