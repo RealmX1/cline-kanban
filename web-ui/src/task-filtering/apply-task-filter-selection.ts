@@ -18,7 +18,7 @@ export interface FilterableTaskDescriptor {
 	/** 该任务此刻的有效 agent；未知为 null（例如跨项目行既没有活会话、卡片也没设 per-task 覆盖）。 */
 	agentId: RuntimeAgentId | null;
 	/** 卡片的 `updatedAt`：建卡 / 跨列移动 / 用户编辑才 bump，**不是** agent 活跃时间。 */
-	taskLastModifiedAtEpochMs: number;
+	taskLastModifiedAtEpochMs: number | null;
 	/**
 	 * 会话状态分类；**null = 这一行的会话状态结构性不可知**（跨项目行：会话只经当前 workspace 的推流可得）。
 	 * 注意与 `"no_live_session"` 的区别：那是「查过了，确实没有会话」，这里是「根本查不到」。
@@ -64,7 +64,11 @@ function matchesTaskFilterSelectionExceptSessionActivity(
 		}
 	}
 	const windowDurationMs = resolveTaskLastModifiedFilterWindowDurationMs(selection.lastModifiedWindow);
-	if (windowDurationMs !== null && nowEpochMs - descriptor.taskLastModifiedAtEpochMs > windowDurationMs) {
+	if (
+		windowDurationMs !== null &&
+		(descriptor.taskLastModifiedAtEpochMs === null ||
+			nowEpochMs - descriptor.taskLastModifiedAtEpochMs > windowDurationMs)
+	) {
 		return false;
 	}
 	return true;

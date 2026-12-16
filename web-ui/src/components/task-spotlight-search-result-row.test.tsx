@@ -103,6 +103,16 @@ describe("TaskSpotlightSearchResultRow", () => {
 		);
 	}
 
+	it("项目徽标隐藏时仍然显示远端设备和迁移信息", () => {
+		renderRow(createResult({}), {
+			deviceName: "ws-a",
+			notice: { text: "从本机迁入 · 原 ID cbdba" },
+			fieldVisibility: { ...DEFAULT_TASK_SPOTLIGHT_SEARCH_RESULT_ROW_FIELD_VISIBILITY, project_name_badge: false },
+		});
+		expect(container.textContent).toContain("ws-a");
+		expect(container.textContent).not.toContain("Project A");
+		expect(container.textContent).toContain("原 ID cbdba");
+	});
 	it("highlights the task id badge in gold when the row was matched by its id", () => {
 		renderRow(createResult({ matchSources: ["taskId"] }));
 

@@ -3,7 +3,7 @@ import type { RuntimeProjectSummary, RuntimeTaskPeerInstanceOwnershipTransfer } 
 import type { BoardCard } from "@/types";
 import {
 	buildDisplayNameByPeerKanbanInstanceId,
-	collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog,
+	collectPeerClaimEvidenceInProjectCatalog,
 	presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry,
 } from "@/utils/peer-task-claim-card-presentation";
 
@@ -42,8 +42,9 @@ function project(
 		id,
 		name: "cline-kanban",
 		path: `/${id}`,
+		availability: { status: "available" },
 		crossProjectTaskSwitcherEntries: entries,
-		...(owner ? { owningPeerKanbanInstance: owner } : {}),
+		...(owner ? { owningPeerKanbanInstance: { ...owner, reachabilityStatus: "reachable" } } : {}),
 	} as unknown as RuntimeProjectSummary;
 }
 
@@ -55,7 +56,7 @@ describe("当前项目里已被认领接续卡取代的来源卡（普通搜索�
 			]),
 			project(M2_CLINE_KANBAN, [], { persistentKanbanInstanceId: M2_INSTANCE_ID, displayName: "M2" }),
 		];
-		const superseded = collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog({
+		const { sourceKeys: superseded } = collectPeerClaimEvidenceInProjectCatalog({
 			currentProjectId: M2_CLINE_KANBAN,
 			currentProjectBoard: {
 				columns: [{ id: "review", title: "Review", cards: [card("d7ca0", SOURCE_CREATED_AT), card("other", 5)] }],
@@ -69,7 +70,7 @@ describe("当前项目里已被认领接续卡取代的来源卡（普通搜索�
 		expect(superseded.has(`cline-kanban:d7ca0:${SUCCESSOR_CREATED_AT}`)).toBe(false);
 		// 接续卡只在当前项目的卡里（不在目录条目里）时同样认得出：当前打开的是接续卡所在的远端项目，来源在本机索引里。
 		expect([
-			...collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog({
+			...collectPeerClaimEvidenceInProjectCatalog({
 				currentProjectId: `${M2_INSTANCE_ID}~other`,
 				currentProjectBoard: {
 					columns: [
@@ -92,9 +93,14 @@ describe("当前项目里已被认领接续卡取代的来源卡（普通搜索�
 						},
 					],
 				},
-				projects: [],
+				projects: [
+					project(`${M2_INSTANCE_ID}~other`, [], {
+						persistentKanbanInstanceId: M2_INSTANCE_ID,
+						displayName: "M2",
+					}),
+				],
 				localPersistentKanbanInstanceId: WSB_INSTANCE_ID,
-			}),
+			}).sourceKeys,
 		]).toEqual(["cline-kanban:e1234:3"]);
 	});
 
@@ -109,7 +115,7 @@ describe("当前项目里已被认领接续卡取代的来源卡（普通搜索�
 			lastChangedAtEpochMs: 1,
 		};
 		expect([
-			...collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog({
+			...collectPeerClaimEvidenceInProjectCatalog({
 				currentProjectId: null,
 				currentProjectBoard: { columns: [] },
 				projects: [
@@ -119,7 +125,7 @@ describe("当前项目里已被认领接续卡取代的来源卡（普通搜索�
 					]),
 				],
 				localPersistentKanbanInstanceId: WSB_INSTANCE_ID,
-			}),
+			}).sourceKeys,
 		]).toEqual(["cline-kanban:f0001:11"]);
 	});
 
