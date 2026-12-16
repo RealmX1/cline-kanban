@@ -27,6 +27,7 @@ import {
 	runDebouncedMainlineTestTrainTrigger as runDebouncedMainlineTestTrainTriggerRaw,
 } from "../../../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import type { MainlineTrainDispatchEligibilityResult } from "../../../src/mainline-test-train/mainline-test-train-dispatch-gate";
+import type { readMainlineTrainRunTelemetrySidecar } from "../../../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
 import type {
 	MainlineTrainRunRecord,
 	MainlineTrainWatermarksFile,
@@ -488,6 +489,170 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(releaseCount).toBe(2);
 	});
 
+	it("宿主缺测试工具时不写告警、不派修、不消费待办，并透出缺失原因", async () => {
+		const stateDir = createTempStateDir();
+		const paths = resolveDebouncedTriggerPaths({
+			gitCommonDirectory: resolveGitCommonDirectory(process.cwd()),
+			baseRef: "main",
+			platformKey: "darwin-arm64-node22",
+			stateRootDirectory: stateDir,
+		});
+		let dispatchCalls = 0;
+		const missingHostTools = [{ tool: "python3" as const, reason: "当前为 3.9.6" }];
+		const blocked = await runDebouncedMainlineTestTrainTrigger({
+			repositoryPath: process.cwd(),
+			baseRef: "main",
+			stateRootDirectory: stateDir,
+			debounceSeconds: 0,
+			ignoreIdleGate: true,
+			deps: {
+				now: () => 1_000,
+				sleep: async () => {},
+				readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+				readRuntimeEnvironment: () => ({
+					platformKey: "darwin-arm64-node22",
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => null,
+				readLatestRun: async () => null,
+				dispatchAlertRemediation: async () => {
+					dispatchCalls += 1;
+					throw new Error("环境故障不得派修");
+				},
+				executeTrain: async () => ({
+					result: { outcome: "environment_blocked", targetCommitSha: COMMIT_A, missingHostTools },
+					triage: null,
+				}),
+			},
+		});
+		expect(blocked.outcome).toBe("environment_blocked");
+		expect(blocked.missingHostTools).toEqual(missingHostTools);
+		expect(blocked.runsExecuted).toBe(0);
+		expect(dispatchCalls).toBe(0);
+		expect(existsSync(paths.alertFilePath)).toBe(false);
+		const state = JSON.parse(readFileSync(paths.stateFilePath, "utf8")) as DebouncedTriggerState;
+		expect(state.lastConsumedGeneration).toBe(0);
+	});
+
+	it("只派修模式：为当前提交已记录的失败补建告警并派修，任何情况下都不启动列车", async () => {
+		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-deploy-failed");
+		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
+		let dispatched = 0;
+		const trigger = (snapshot: { commitSha: string; treeOid: string }, expectedBaseSha?: string) =>
+			runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				stateRootDirectory: createTempStateDir(),
+				debounceSeconds: 0,
+				dispatchRecordedFailureOnly: true,
+				expectedBaseSha,
+				ignoreIdleGate: true,
+				alertRemediationDispatchPolicy: { enabled: true },
+				deps: {
+					sleep: async () => {},
+					readBaseSnapshot: () => snapshot,
+					readRuntimeEnvironment: () => ({
+						platformKey: "darwin-arm64-node22",
+						environmentKeySha256: ENV_KEY_1,
+						webEnvironmentKeySha256: null,
+					}),
+					readWatermark: async () => null,
+					readLatestRun: async () => failedRecord,
+					dispatchAlertRemediation: async () => {
+						dispatched += 1;
+						return {
+							status: "dispatched",
+							action: "auto_fix_in_isolated_worktree",
+							idempotencyKey: "key",
+							attemptCount: 1,
+							lastAttemptAtIso: "2026-12-16T00:00:00.000Z",
+							dispatchedAtIso: "2026-12-16T00:00:00.000Z",
+							targetTaskId: "fix01",
+							errorSummary: null,
+						};
+					},
+					executeTrain: async () => {
+						throw new Error("只派修模式不得启动列车");
+					},
+				},
+			});
+
+		const onFailedCommit = await trigger({ commitSha: COMMIT_A, treeOid: TREE_A });
+		expect(onFailedCommit).toMatchObject({
+			outcome: "already_failed_recorded",
+			lastRunId: "run-deploy-failed",
+			remediationDispatch: { status: "dispatched", targetTaskId: "fix01" },
+		});
+		expect(dispatched).toBe(1);
+
+		const mainMovedOn = await trigger({ commitSha: COMMIT_B, treeOid: TREE_B });
+		expect(mainMovedOn).toMatchObject({
+			outcome: "no_dispatchable_failure",
+			observedBaseSha: COMMIT_B,
+			runsExecuted: 0,
+		});
+		expect(dispatched).toBe(1);
+
+		// 当前提交确有可派修的失败，但调用方等的是另一个提交：不得替它派修
+		const boundToOtherCommit = await trigger({ commitSha: COMMIT_A, treeOid: TREE_A }, COMMIT_B);
+		expect(boundToOtherCommit).toMatchObject({ outcome: "no_dispatchable_failure", observedBaseSha: COMMIT_A });
+		expect(dispatched).toBe(1);
+	});
+
+	it("同一提交跑红但从未归因时，重跑一次补上归因，而不是直接升级给用户", async () => {
+		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-without-triage");
+		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
+		const trigger = async (triageStatus: "skipped" | "failed", dispatchRecordedFailureOnly = false) => {
+			let executed = 0;
+			const dispatchedAlerts: string[] = [];
+			const result = await runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				stateRootDirectory: createTempStateDir(),
+				debounceSeconds: 0,
+				ignoreIdleGate: true,
+				dispatchRecordedFailureOnly,
+				alertRemediationDispatchPolicy: { enabled: true },
+				deps: {
+					sleep: async () => {},
+					readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+					readRuntimeEnvironment: () => ({
+						platformKey: "darwin-arm64-node22",
+						environmentKeySha256: ENV_KEY_1,
+						webEnvironmentKeySha256: null,
+					}),
+					readWatermark: async () => null,
+					readLatestRun: async () => failedRecord,
+					readRunTelemetry: async (runId) =>
+						runId === "run-without-triage"
+							? ({ triageStatus } as Awaited<ReturnType<typeof readMainlineTrainRunTelemetrySidecar>>)
+							: null,
+					executeTrain: async () => {
+						executed += 1;
+						return makeTrainOutput("passed", COMMIT_A, TREE_A, "run-rerun");
+					},
+					dispatchAlertRemediation: async ({ alert }) => {
+						dispatchedAlerts.push(alert.runId);
+						throw new Error("测试不派修");
+					},
+				},
+			});
+			return { executed, dispatchedAlerts, result };
+		};
+		expect(await trigger("skipped")).toMatchObject({ executed: 1, dispatchedAlerts: [] });
+		// 部署侧据此得知须重跑列车补归因，而不是把失败当成自己的
+		expect(await trigger("skipped", true)).toMatchObject({
+			executed: 0,
+			dispatchedAlerts: [],
+			result: {
+				outcome: "no_dispatchable_failure",
+				mainlineHealth: { recoveryEligibility: { reason: "awaits_first_triage" } },
+			},
+		});
+		expect((await trigger("failed")).executed).toBe(0);
+	});
+
 	it("already_running 等待耗尽时不误推进 lastConsumedGeneration，且防抖期分支消失不空转重抢锁", async () => {
 		const stateDir = createTempStateDir();
 		const gitCommonDirectory = resolveGitCommonDirectory(process.cwd());
@@ -762,8 +927,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 					webEnvironmentKeySha256: WEB_ENV_KEY_1,
 				}),
 				readWatermark: async () => makeWatermark(COMMIT_A, TREE_A, ENV_KEY_1, "run-manual-c1-green"),
-				readLatestRun: async () =>
-					manualPassedRunC1.outcome === "already_running" ? null : manualPassedRunC1.runRecord,
+				readLatestRun: async () => ("runRecord" in manualPassedRunC1 ? manualPassedRunC1.runRecord : null),
 				verifyWebReceiptEnvironmentMatches: () => true,
 			},
 		});
@@ -785,8 +949,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 					webEnvironmentKeySha256: WEB_ENV_KEY_1,
 				}),
 				readWatermark: async () => makeWatermark(COMMIT_A, TREE_A, ENV_KEY_1, "run-manual-c1-green"),
-				readLatestRun: async () =>
-					manualPassedRunC1.outcome === "already_running" ? null : manualPassedRunC1.runRecord,
+				readLatestRun: async () => ("runRecord" in manualPassedRunC1 ? manualPassedRunC1.runRecord : null),
 				verifyWebReceiptEnvironmentMatches: () => true,
 				executeTrain: async () => {
 					unexpectedCalls += 1;
@@ -822,8 +985,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 					webEnvironmentKeySha256: WEB_ENV_KEY_1,
 				}),
 				readWatermark: async () => makeWatermark(COMMIT_B, TREE_B, ENV_KEY_1, "run-manual-c2-green"),
-				readLatestRun: async () =>
-					manualPassedRunC2.outcome === "already_running" ? null : manualPassedRunC2.runRecord,
+				readLatestRun: async () => ("runRecord" in manualPassedRunC2 ? manualPassedRunC2.runRecord : null),
 				verifyWebReceiptEnvironmentMatches: () => true,
 				executeTrain: async () => {
 					unexpectedCalls += 1;
@@ -849,7 +1011,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 		});
 
 		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-web-broken-1");
-		const failedRecord = failedOutput.result.outcome === "already_running" ? null : failedOutput.result.runRecord;
+		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
 		let trainCalls = 0;
 
 		const firstFail = await runDebouncedMainlineTestTrainTrigger({

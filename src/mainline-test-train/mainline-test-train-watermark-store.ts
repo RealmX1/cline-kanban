@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -430,6 +430,17 @@ function isProcessGroupAlive(pgid: number): boolean {
 	}
 }
 
+/** 只剩僵尸进程的组视为已结束：同步终止期间事件循环被阻塞，已退出的子进程要等本进程退出才会被回收。 */
+function hasRunningProcessInGroup(pgid: number): boolean {
+	if (!isProcessGroupAlive(pgid)) return false;
+	const listed = spawnSync("ps", ["-axo", "pgid=,stat="], { encoding: "utf8", timeout: 5_000 });
+	if (listed.status !== 0) return true;
+	return listed.stdout.split("\n").some((line) => {
+		const [group, state] = line.trim().split(/\s+/u);
+		return Number(group) === pgid && !state?.startsWith("Z");
+	});
+}
+
 export function recordActiveTrainStageProcessGroupSync(options: {
 	gitCommonDirectory: string;
 	platformKey: string;
@@ -473,6 +484,38 @@ export function clearActiveTrainStageProcessGroupSync(options: {
 	env?: NodeJS.ProcessEnv;
 }): void {
 	rmSync(getActiveStageProcessGroupFilePath(options), { force: true });
+}
+
+/**
+ * 列车进程自身收到终止信号时，同步终止本趟（`runId` 匹配）正在运行的阶段进程组。
+ * 全程阻塞事件循环：调用方须随即 `process.exit`，否则 runner 会把“阶段被杀”当成测试失败写入运行记录。
+ */
+export function terminateOwnActiveTrainStageProcessGroupSync(options: {
+	gitCommonDirectory: string;
+	platformKey: string;
+	runId: string;
+	stateRootDirectory?: string;
+	env?: NodeJS.ProcessEnv;
+	graceMs?: number;
+}): void {
+	const filePath = getActiveStageProcessGroupFilePath(options);
+	let record: ActiveStageProcessGroupRecord;
+	try {
+		record = activeStageProcessGroupSchema.parse(JSON.parse(readFileSync(filePath, "utf8")));
+	} catch {
+		return;
+	}
+	if (record.runId !== options.runId) return;
+	const graceDeadline = Date.now() + (options.graceMs ?? 2_000);
+	try {
+		process.kill(-record.pgid, "SIGTERM");
+		while (hasRunningProcessInGroup(record.pgid) && Date.now() < graceDeadline)
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+		if (hasRunningProcessInGroup(record.pgid)) process.kill(-record.pgid, "SIGKILL");
+	} catch {
+		// 进程组已全部退出
+	}
+	if (!hasRunningProcessInGroup(record.pgid)) rmSync(filePath, { force: true });
 }
 
 /**

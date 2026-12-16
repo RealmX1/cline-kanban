@@ -1,6 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { shouldRecordConclusiveReceiptOutcome } from "../../../scripts/run-resource-gated-command";
 import {
@@ -14,9 +15,13 @@ import {
 	lookupLatestPassedSharedValidationReceipt,
 	recordSharedValidationReceipt,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
+	sharedValidationReceiptSchema,
 	UnresolvableSubtreeDependencyError,
 	type ValidationSubtreeScope,
 	type ValidationSuiteScope,
+	validationDependencyScopeSchema,
+	validationSubtreeScopeSchema,
+	validationSuiteScopeSchema,
 	WEB_UI_SHARED_CONFIG_TRIGGER_FILES,
 	WEB_UI_SHARED_TREE_DIRS,
 } from "../../../src/validation-cache/shared-validation-receipt-store";
@@ -103,6 +108,79 @@ describe("shared-validation-receipt-store", () => {
 			expectedEnvironmentKeySha256: opts.expectedEnvironmentKeySha256,
 		});
 	}
+
+	it("部署准备器的收据字段契约与存储层 schema 逐字段一致", async () => {
+		const { root, storeRoot } = createMiniRepoFixture();
+		const { receiptPath } = await recordReceipt(storeRoot, root, {
+			subtreeScope: "full-tree",
+			suiteScope: "root-tests",
+			argv: ["npm", "run", "test:full"],
+		});
+		type Json = Record<string, unknown>;
+		const intact = JSON.parse(readFileSync(receiptPath, "utf8")) as Json;
+		const replacements: unknown[] = [
+			undefined,
+			null,
+			"",
+			"x",
+			"a".repeat(40),
+			"a".repeat(64),
+			"A".repeat(64),
+			`${"a".repeat(64)}\n`,
+			"2026-12-10",
+			-1,
+			0,
+			1,
+			2,
+			1.5,
+			1e18,
+			true,
+			[],
+			[""],
+			{},
+			...sharedValidationReceiptSchema.shape.kind.values,
+			...sharedValidationReceiptSchema.shape.status.options,
+			...sharedValidationReceiptSchema.shape.producerKind.options,
+			...validationSubtreeScopeSchema.options,
+			...validationSuiteScopeSchema.options,
+			...validationDependencyScopeSchema.options,
+		];
+		const variants: Array<{ label: string; receipt: Json }> = [{ label: "原件", receipt: intact }];
+		for (const parent of [null, "environment", "subtreeFingerprint"]) {
+			const container = (parent ? intact[parent] : intact) as Json;
+			for (const field of [...Object.keys(container), "unexpectedField"]) {
+				for (const value of [...replacements, [container[field]]]) {
+					const changed = { ...container, [field]: value };
+					variants.push({
+						label: `${parent ?? ""}.${field}=${JSON.stringify(value)}`,
+						receipt: JSON.parse(JSON.stringify(parent ? { ...intact, [parent]: changed } : changed)) as Json,
+					});
+				}
+			}
+		}
+		const preparer = spawnSync(
+			process.execPath,
+			[
+				resolve(
+					".codex/skills/cline-kanban-local-deploy/scripts/prepare-source-validation-with-evidence-reuse.mjs",
+				),
+				"--find-shared-receipt-contract-violations",
+			],
+			{
+				input: JSON.stringify(variants.map(({ receipt }) => receipt)),
+				encoding: "utf8",
+				maxBuffer: 64 * 1024 * 1024,
+			},
+		);
+		expect(preparer.stderr).toBe("");
+		const violations = JSON.parse(preparer.stdout) as Array<string | null>;
+		expect(violations).toHaveLength(variants.length);
+		expect(violations[0]).toBeNull();
+		const disagreements = variants.flatMap(({ label, receipt }, index) =>
+			sharedValidationReceiptSchema.safeParse(receipt).success === (violations[index] === null) ? [] : [label],
+		);
+		expect(disagreements).toEqual([]);
+	});
 
 	it("web-ui-subtree：纯后端与纯类型改动 0 秒复用；共享依赖/包装脚本改动立即失活；清单外跨包引用 fail-closed", async () => {
 		const { repo, root, storeRoot } = createMiniRepoFixture();

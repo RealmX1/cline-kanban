@@ -22,6 +22,8 @@ import {
 } from "../core/task-command-execution-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { readTaskCommandExecutions } from "../task-command-execution/task-command-execution-store";
+import { resolvePackagedBrowserHarnessRepositoryRoot } from "../validation-cache/core-commit-validation-suite-catalog";
+import { findMissingFullTestSuiteHostTools } from "../validation-cache/full-test-suite-host-tool-preflight";
 import {
 	computePackagedBrowserSpecFingerprintSha256,
 	discoverAndEvaluatePackagedBrowserAcceptanceReuse,
@@ -33,6 +35,14 @@ import { readLocalDeploymentNativeProcessIdentity } from "./local-deployment-pro
 import { type LocalDeploymentRelease, probeLocalDeploymentRuntimeDependencies } from "./local-deployment-release";
 import { hasConfirmedLocalRedeploymentProcessExit } from "./local-redeployment-failed-attempt-artifact-cleanup";
 import {
+	type ConcludedMainlineTrainValidation,
+	describeMainlineTrainFailureForNotice,
+	readMainlineTrainValidationRecord,
+	resolveRecordedMainlineTrainFailure,
+	runMainlineTrainForDeploymentCandidate,
+} from "./local-redeployment-mainline-train-validation";
+import {
+	assertLocalRedeploymentNotRevoked,
 	assertLocalRedeploymentOwnerStillEligible,
 	createBoundLocalRedeploymentSourceValidationArguments,
 	executeLocalRedeploymentFile,
@@ -191,6 +201,89 @@ function fullRuntimeValidationOutput(directory: string) {
 	return join(directory, fullRuntimeValidationDirectoryName);
 }
 
+/**
+ * 上线前是否还缺根测试结论。前序部署或共享收据已覆盖时无需再跑列车；
+ * 已有真实失败时也不跑，由随后的源码验证直接阻断发布。
+ */
+async function lacksRuntimeTestsConclusionBeforePublication(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	sourceValidationPlanPath: string,
+): Promise<boolean> {
+	const output = join(directory, "source-validation-inspection");
+	const exitError = await executeLocalRedeploymentFile(
+		frozen.request.deploymentNodeBinaryPath,
+		[
+			...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen, output)),
+			"--validation-plan",
+			sourceValidationPlanPath,
+			"--inspect-only",
+		],
+		{ cwd: join(directory, "candidate-source-checkout"), timeout: 60_000 },
+	).then(
+		() => null,
+		(error: unknown) => error,
+	);
+	const report = sourceValidationReportSchema.safeParse(
+		await readLocalRedeploymentJson(join(output, sourceValidationReportFilename)),
+	);
+	if (!report.success || report.data.candidateSourceCommit !== frozen.request.candidateSourceCommit)
+		throw exitError ?? new LocalRedeploymentIdentityMismatch("上线前的既有验证结论缺少与本次候选绑定的原件");
+	return report.data.sourceValidationCheckResults.some(
+		({ name, decision }) => name === "runtime-tests" && decision === "missing_check",
+	);
+}
+
+/**
+ * 全量前验部署：先让主线列车验证候选，随后的源码验证直接采用其收据。
+ * 列车用不上时静默返回，由源码验证照常自行执行；真实失败由源码验证读取失败收据后阻断发布。
+ */
+export async function runMainlineTrainBeforePublication(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	sourceValidationPlanPath: string,
+): Promise<void> {
+	const revocationFile = process.env.KANBAN_COMMAND_EXECUTION_REVOCATION_FILE;
+	const shouldStop = async () => {
+		if (revocationFile && existsSync(revocationFile)) return true;
+		try {
+			assertLocalRedeploymentNotRevoked(directory);
+			return false;
+		} catch {
+			return true;
+		}
+	};
+	// 停止信号可能只来自命令撤销文件，后续步骤不检查它，须在此阻断。
+	const assertNotStopped = async (alreadyStopped = false) => {
+		if (alreadyStopped || (await shouldStop())) throw new Error("本次重部署已被停止，不再继续上线前验证");
+	};
+	await assertNotStopped();
+	if (!(await lacksRuntimeTestsConclusionBeforePublication(directory, frozen, sourceValidationPlanPath))) return;
+	// 已改由部署自行验证的，恢复执行后沿用该决定：自行验证的结果在本次执行目录内复用，再跑列车只会重复一遍全量。
+	const previous = await readMainlineTrainValidationRecord(directory, frozen);
+	const result =
+		previous?.status === "private_validation"
+			? previous
+			: await runMainlineTrainForDeploymentCandidate({ directory, frozen, phase: "before_publication", shouldStop });
+	// 缺工具时继续自行执行必然失败，还会把环境故障记成该提交的质量失败，所以在此停下等待补齐。
+	const missingToolReason =
+		result.status === "environment_blocked"
+			? result.reason
+			: result.status === "private_validation"
+				? describeMissingHostToolsForPrivateValidation(directory)
+				: null;
+	await assertNotStopped(result.status === "stopped");
+	if (missingToolReason) throw new Error(`上线前全量验证缺少宿主工具：${missingToolReason}`);
+}
+
+/** 部署自己执行全量前的同一份工具检查；返回 null 表示齐备。 */
+function describeMissingHostToolsForPrivateValidation(directory: string): string | null {
+	const missing = findMissingFullTestSuiteHostTools({
+		repositoryPath: join(directory, "candidate-source-checkout"),
+	});
+	return missing.length > 0 ? missing.map(({ reason }) => reason).join("；") : null;
+}
+
 async function runFullRuntimeValidationPreparer(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
@@ -290,6 +383,37 @@ export async function readLocalRedeploymentBackgroundValidationStatus(directory:
 				? ("cancelled" as const)
 				: status.status,
 		updatedAtEpochMs: revokedAtEpochMs ?? status.updatedAtEpochMs,
+	};
+}
+
+/** 供 `deployment analyze` 只读展示：全量由谁执行、对应哪趟列车、为何改由部署自行执行，以及结果通知是否送达。 */
+export async function readLocalRedeploymentFullValidationObservation(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+) {
+	const train = await readMainlineTrainValidationRecord(directory, frozen);
+	const hasBackgroundIntent = existsSync(join(directory, backgroundValidationIntentFilename));
+	if (!train && !hasBackgroundIntent) return null;
+	const idempotencyKey = hasBackgroundIntent
+		? backgroundValidationIdentity(await readBackgroundValidationIntent(directory, frozen)).idempotencyKey
+		: null;
+	const delivery = idempotencyKey
+		? (await readTaskCommandExecutions(frozen.request.workspaceId)).find(
+				(record) => record.idempotencyKey === idempotencyKey && record.taskId === frozen.request.taskId,
+			)?.resultDelivery
+		: null;
+	return {
+		mainlineTrain: train
+			? {
+					status: train.status,
+					reason: train.reason,
+					trainRunId: train.trainRunId,
+					trainOutcome: train.trainOutcome,
+					remediation: train.remediation,
+					updatedAtEpochMs: train.updatedAtEpochMs,
+				}
+			: null,
+		resultNoticeDelivery: delivery ? { state: delivery.state, attemptCount: delivery.attemptCount } : null,
 	};
 }
 
@@ -647,15 +771,29 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 		record.revokedAtEpochMs !== null ||
 		existsSync(record.revocationFile) ||
 		localDeploymentBackgroundValidationRevoked(directory, parent);
+	const markerPath = join(frozen.request.runtimeIdentity.runtimeHomeDirectoryPath, "last-deployed-source-commit.json");
+	const supersededByNewerDeployment = async () => {
+		const marker = deploymentReceiptSchema.safeParse(await readLocalRedeploymentJson(markerPath));
+		return (
+			marker.success &&
+			(marker.data.deploymentId !== intent.deploymentExecutionId ||
+				marker.data.deployedSourceCommit !== intent.candidateSourceCommit)
+		);
+	};
+	let trainFailure: ConcludedMainlineTrainValidation | null = null;
 	const resultFile = specification.resultFile;
 	const statusFile = join(directory, backgroundValidationStatusFilename);
 	const finish = async (
 		status: BackgroundValidationStatus,
 		fields: { evidencePath?: string; error?: string } = {},
+		failureConcludedByTrain = false,
 	) => {
 		await writeBackgroundValidationStatus(directory, intent, status, { childExecutionId, ...fields });
 		const observed =
-			status === "failed" || status === "environment_failed" || status === "uncertain"
+			status === "failed" ||
+			status === "environment_failed" ||
+			status === "uncertain" ||
+			(status === "passed" && trainFailure)
 				? await observeBackgroundValidationCurrentRelease(frozen, intent)
 				: null;
 		// 旧 runtime 按旧协议保留结果，只由支持资格护栏的新 runtime 读取扩展通知。
@@ -666,7 +804,15 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 			? {
 					noticeId: `deployment-full-validation:${intent.deploymentExecutionId}:${status}`,
 					stage: "deployment_full_validation",
-					text: `部署 ${intent.deploymentExecutionId} 的完整运行时验证结束，状态 ${status}。候选 ${intent.candidateSourceCommit}。原件 ${fields.evidencePath ?? statusFile}。核对当前线上部署身份后处理本候选。`,
+					text: `部署 ${intent.deploymentExecutionId} 的完整运行时验证结束，状态 ${status}。候选 ${intent.candidateSourceCommit}。原件 ${fields.evidencePath ?? statusFile}。${
+						trainFailure && (failureConcludedByTrain || status === "passed")
+							? `${status === "passed" ? "根测试已通过，但列车的其他阶段失败。" : ""}${describeMainlineTrainFailureForNotice(trainFailure)}`
+							: `核对当前线上部署身份后处理本候选。${
+									trainFailure
+										? `另外，列车在根测试以外的阶段也有失败：${describeMainlineTrainFailureForNotice(trainFailure)}`
+										: ""
+								}`
+					}`,
 					requiresCurrentResultNoticeMatch: true,
 				}
 			: undefined;
@@ -728,21 +874,11 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 					frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
 					"background-full-runtime-validation",
 				);
-				const markerPath = join(
-					frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
-					"last-deployed-source-commit.json",
-				);
 				const queueDeadline = Date.now() + hourMs;
 				let releaseLock: (() => Promise<void>) | null = null;
 				while (!releaseLock) {
 					if (cancelled()) return await finish("cancelled");
-					const marker = deploymentReceiptSchema.safeParse(await readLocalRedeploymentJson(markerPath));
-					if (
-						marker.success &&
-						(marker.data.deploymentId !== intent.deploymentExecutionId ||
-							marker.data.deployedSourceCommit !== intent.candidateSourceCommit)
-					)
-						return await finish("superseded");
+					if (await supersededByNewerDeployment()) return await finish("superseded");
 					try {
 						releaseLock = await lockedFileSystem.acquireLock({ path: targetLock, retries: 0 });
 					} catch (error) {
@@ -756,11 +892,48 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 						return await finish("superseded");
 					await assertBackgroundValidationCandidate(directory, intent);
 					await writeBackgroundValidationStatus(directory, intent, "running", { childExecutionId });
-					const previous = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
-					if (previous.status === "verified")
-						return await finish("passed", { evidencePath: previous.evidencePath });
-					if (previous.status === "quality_validation_failed")
-						return await finish("failed", { evidencePath: previous.evidencePath });
+					const readConclusion = () => assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
+					let conclusion = await readConclusion();
+					const shouldStop = async () => cancelled() || (await supersededByNewerDeployment());
+					// 通常一次就够。再来一次的情形：等到的是别的列车的结论，或该提交跑红后从未归因、须重跑补上。
+					for (let remainingTrainRuns = 2; ; remainingTrainRuns--) {
+						if (conclusion.status !== "pending") {
+							const recorded = await resolveRecordedMainlineTrainFailure({
+								directory,
+								frozen,
+								shouldStop,
+								conclusion,
+							});
+							if (recorded?.status === "stopped") return await finish(cancelled() ? "cancelled" : "superseded");
+							if (recorded?.status === "concluded") trainFailure = recorded;
+							if (recorded?.status !== "awaits_first_triage") break;
+						}
+						if (remainingTrainRuns === 0) break;
+						const needsTriageOnly = conclusion.status !== "pending";
+						const trainResult = await runMainlineTrainForDeploymentCandidate({
+							directory,
+							frozen,
+							phase: "after_publication",
+							shouldStop,
+							hasExistingConclusion: async () =>
+								!needsTriageOnly && (await readConclusion()).status !== "pending",
+						});
+						if (trainResult.status === "stopped") return await finish(cancelled() ? "cancelled" : "superseded");
+						if (trainResult.status === "environment_blocked" && !needsTriageOnly)
+							return await finish("environment_failed", { error: trainResult.reason });
+						// 以收据为准，不以“列车跑完了”为准：列车可能停在更早的阶段，没有给出根测试结论。
+						conclusion = await readConclusion();
+						if (trainResult.status === "concluded" && trainResult.trainOutcome === "failed")
+							trainFailure = trainResult;
+						// 列车自己给出了结论，或仍无结论须由部署自行执行；其余情形（含列车留下失败收据后异常退出）回到循环开头查明处理方。
+						if (trainResult.status === "concluded" || conclusion.status === "pending") break;
+					}
+					if (conclusion.status === "verified")
+						return await finish("passed", { evidencePath: conclusion.evidencePath });
+					if (conclusion.status === "quality_validation_failed")
+						return await finish("failed", { evidencePath: conclusion.evidencePath }, true);
+					const missingToolReason = describeMissingHostToolsForPrivateValidation(directory);
+					if (missingToolReason) return await finish("environment_failed", { error: missingToolReason });
 					const report = await runFullRuntimeValidationPreparer(directory, frozen, false);
 					if (cancelled()) return await finish("cancelled");
 					const evidencePath = join(fullRuntimeValidationOutput(directory), sourceValidationReportFilename);
@@ -831,9 +1004,7 @@ export async function smokeLocalRedeploymentStagedCandidate(
 		throw new LocalRedeploymentIdentityMismatch("隔离冒烟的旧入口构建产物与候选摘要不符");
 	const harnessRepoRootPath =
 		options.harnessRepoRootPath ??
-		(existsSync(join(candidate, "web-ui", "playwright.packaged.config.ts"))
-			? candidate
-			: frozen.request.sourceCheckoutPath);
+		resolvePackagedBrowserHarnessRepositoryRoot(candidate, frozen.request.sourceCheckoutPath);
 	await smokeLocalRedeploymentPackagedRelease(
 		directory,
 		{

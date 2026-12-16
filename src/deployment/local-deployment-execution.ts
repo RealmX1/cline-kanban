@@ -44,7 +44,10 @@ import {
 	LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME,
 	readFrozenLocalRedeploymentRequest,
 } from "./local-redeployment-preparation";
-import { readLocalRedeploymentBackgroundValidationStatus } from "./local-redeployment-validation";
+import {
+	readLocalRedeploymentBackgroundValidationStatus,
+	readLocalRedeploymentFullValidationObservation,
+} from "./local-redeployment-validation";
 import { readVersionedRollbackReceiptForDeployment } from "./local-redeployment-versioned-rollback";
 
 export const LOCAL_DEPLOYMENT_EXECUTION_RECORD_FILENAME = "local-deployment-execution.json";
@@ -311,6 +314,7 @@ export interface LocalDeploymentExecutionAnalysis {
 		verifiedCheckpointFilePaths: string[];
 		failedAttemptCleanup: unknown;
 		backgroundValidation?: Awaited<ReturnType<typeof readLocalRedeploymentBackgroundValidationStatus>>;
+		fullValidation?: Awaited<ReturnType<typeof readLocalRedeploymentFullValidationObservation>>;
 		sessionContinuityPreflight?: {
 			requestSha256: string;
 			status: string;
@@ -790,15 +794,17 @@ async function readFrozenLocalRedeploymentOperationalProgress(
 	frozen: FrozenLocalRedeploymentRequest,
 ) {
 	const reportPath = join(directory, "source-validation", "source-validation-evidence-reuse-report.json");
-	const [continuity, report, backupProgress, supervisorProgress, backgroundValidation] = await Promise.allSettled([
-		readJsonIfPresent(join(directory, LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME)),
-		readJsonIfPresent(reportPath),
-		readJsonIfPresent(join(directory, "runtime-state-backup-progress.json")) as Promise<
-			NonNullable<LocalDeploymentExecutionAnalysis["operationalProgress"]>["runtimeStateBackupProgress"]
-		>,
-		readBoundRedeploymentSupervisorProgress(directory, frozen),
-		readLocalRedeploymentBackgroundValidationStatus(directory),
-	]);
+	const [continuity, report, backupProgress, supervisorProgress, backgroundValidation, fullValidation] =
+		await Promise.allSettled([
+			readJsonIfPresent(join(directory, LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME)),
+			readJsonIfPresent(reportPath),
+			readJsonIfPresent(join(directory, "runtime-state-backup-progress.json")) as Promise<
+				NonNullable<LocalDeploymentExecutionAnalysis["operationalProgress"]>["runtimeStateBackupProgress"]
+			>,
+			readBoundRedeploymentSupervisorProgress(directory, frozen),
+			readLocalRedeploymentBackgroundValidationStatus(directory),
+			readLocalRedeploymentFullValidationObservation(directory, frozen),
+		]);
 	const sessionContinuityPreflight =
 		continuity.status === "fulfilled"
 			? (continuity.value as NonNullable<
@@ -873,6 +879,7 @@ async function readFrozenLocalRedeploymentOperationalProgress(
 		},
 		runtimeStateBackupProgress: boundBackup,
 		backgroundValidation: backgroundValidation.status === "fulfilled" ? backgroundValidation.value : null,
+		fullValidation: fullValidation.status === "fulfilled" ? fullValidation.value : null,
 	};
 }
 
