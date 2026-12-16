@@ -98,6 +98,7 @@ it("区域选择进入内容标题行，布局变化保留模块和 iframe 身�
 			}
 			firstModuleHeaderEndActions={<button type="button" aria-label="隐藏任务工作台" />}
 			modules={{
+				task_progress: null,
 				task_sessions: (headerNavigationContent, headerEndActions) => (
 					<>
 						<header>
