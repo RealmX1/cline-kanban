@@ -357,7 +357,13 @@ function enqueueWrite<T>(workspaceId: string, operation: () => Promise<T>): Prom
 	return next;
 }
 
-// 未答 / 未送达记录不裁剪。Codex 面板作答与显式取消在原生转录中可能只留下 aborted，关闭事实也必须保留。
+// Codex 与 Antigravity 具备精确的原生转录调用身份（call_id / step+toolIndex），
+// 禁止按问题正文做模糊合并、跨后继跳跃或正文回落匹配，且需在 200 条裁剪时保留面板作答与显式取消事实。
+function usesExactNativeTranscriptQuestionIdentity(agentId: string | null | undefined): boolean {
+	return agentId === "codex" || agentId === "antigravity";
+}
+
+// 未答 / 未送达记录不裁剪。Codex / Antigravity 面板作答与显式取消在原生转录中可能只留下 aborted / canceled，关闭事实也必须保留。
 function capDecisions(records: PersistedAgentRaisedPendingUserDecision[]): PersistedAgentRaisedPendingUserDecision[] {
 	if (records.length <= MAX_RECORDS_PER_WORKSPACE) {
 		return records;
@@ -366,7 +372,7 @@ function capDecisions(records: PersistedAgentRaisedPendingUserDecision[]): Persi
 		(record, index) =>
 			isOpenAgentRaisedPendingUserDecision(record) ||
 			record.answerHandledConfirmation !== undefined ||
-			(record.agentId === "codex" &&
+			(usesExactNativeTranscriptQuestionIdentity(record.agentId) &&
 				(record.answer?.answerSource === "kanban_panel" || record.status === "dismissed")) ||
 			index >= records.length - MAX_RECORDS_PER_WORKSPACE,
 	);
@@ -412,7 +418,7 @@ export async function recordAgentRaisedPendingUserDecision(
 		// 正文完全相同、且旧的那条仍在等人答，就认定是同一次提问。
 		const sameQuestionStillAwaitingAnswer = records.find(
 			(record) =>
-				input.agentId !== "codex" &&
+				!usesExactNativeTranscriptQuestionIdentity(input.agentId) &&
 				record.taskId === input.taskId &&
 				record.status === "pending" &&
 				record.decisionKind === input.decisionKind &&
@@ -769,7 +775,7 @@ export function resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersessio
 		const successorDecisionId = current.supersededByDecisionId;
 		const successor = records.find((record) => record.decisionId === successorDecisionId);
 		if (
-			current.agentId === "codex" ||
+			usesExactNativeTranscriptQuestionIdentity(current.agentId) ||
 			successor === undefined ||
 			successor.questionMarkdown !== current.questionMarkdown
 		) {
@@ -836,6 +842,7 @@ export async function resolveAgentRaisedUserQuestionFromAgentTerminal(
 		resolution: RuntimeAgentRaisedUserQuestionResolvedInAgentTerminalPayload;
 		resolvedAt: number;
 		allowSupersededCodexAnswerRecoveryFromTranscript?: boolean;
+		allowSupersededTranscriptAnswerRecovery?: boolean;
 	},
 ): Promise<PersistedAgentRaisedPendingUserDecision | null> {
 	return await enqueueWrite(workspaceId, async () => {
@@ -847,17 +854,22 @@ export async function resolveAgentRaisedUserQuestionFromAgentTerminal(
 			decisionIdFromToolUseId !== null
 				? resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersession(records, decisionIdFromToolUseId)
 				: undefined;
-		const canRecoverSupersededCodexAnswerFromTranscript =
-			input.allowSupersededCodexAnswerRecoveryFromTranscript === true &&
-			resolution.sourceAgentId === "codex" &&
+		const allowSupersededTranscriptAnswerRecovery =
+			input.allowSupersededTranscriptAnswerRecovery === true ||
+			input.allowSupersededCodexAnswerRecoveryFromTranscript === true;
+		const canRecoverSupersededTranscriptAnswer =
+			allowSupersededTranscriptAnswerRecovery &&
+			usesExactNativeTranscriptQuestionIdentity(resolution.sourceAgentId) &&
 			resolution.resolutionKind === "answered_in_agent_terminal" &&
-			matchedByToolUseId?.agentId === "codex" &&
+			matchedByToolUseId !== undefined &&
+			matchedByToolUseId.agentId === resolution.sourceAgentId &&
 			matchedByToolUseId.status === "superseded" &&
 			matchedByToolUseId.decisionId === decisionIdFromToolUseId;
-		const canReplaceUndeliveredCodexPanelAnswerWithNativeTerminalAnswer =
-			resolution.sourceAgentId === "codex" &&
+		const canReplaceUndeliveredPanelAnswerWithNativeTerminalAnswer =
+			usesExactNativeTranscriptQuestionIdentity(resolution.sourceAgentId) &&
 			resolution.resolutionKind === "answered_in_agent_terminal" &&
-			matchedByToolUseId?.agentId === "codex" &&
+			matchedByToolUseId !== undefined &&
+			matchedByToolUseId.agentId === resolution.sourceAgentId &&
 			matchedByToolUseId.decisionId === decisionIdFromToolUseId &&
 			matchedByToolUseId.status === "answered" &&
 			matchedByToolUseId.answer !== null &&
@@ -875,14 +887,14 @@ export async function resolveAgentRaisedUserQuestionFromAgentTerminal(
 			);
 		const target =
 			matchedByToolUseId?.status === "pending" ||
-			canRecoverSupersededCodexAnswerFromTranscript ||
-			canReplaceUndeliveredCodexPanelAnswerWithNativeTerminalAnswer
+			canRecoverSupersededTranscriptAnswer ||
+			canReplaceUndeliveredPanelAnswerWithNativeTerminalAnswer
 				? matchedByToolUseId
 				: records
 						.filter(
 							(record) =>
-								resolution.sourceAgentId !== "codex" &&
-								record.agentId !== "codex" &&
+								!usesExactNativeTranscriptQuestionIdentity(resolution.sourceAgentId) &&
+								!usesExactNativeTranscriptQuestionIdentity(record.agentId) &&
 								record.taskId === taskId &&
 								record.status === "pending" &&
 								record.decisionKind === "ordinary_user_question" &&
@@ -966,9 +978,10 @@ export async function resolveAgentRaisedUserQuestionFromAgentTerminal(
 }
 
 // 历史已存在后继已答记录时，重新补录旧调用也不能把旧问题复活。仅对同一原生对话、时间更早的调用生效。
-export async function supersedeEarlierCodexUserQuestionsFromTranscript(
+export async function supersedeEarlierTranscriptUserQuestions(
 	workspaceId: string,
 	input: {
+		agentId: "codex" | "antigravity";
 		taskId: string;
 		nativeConversationSessionId: string;
 		latestDecisionId: string;
@@ -980,7 +993,7 @@ export async function supersedeEarlierCodexUserQuestionsFromTranscript(
 		const next = records.map(
 			(record): PersistedAgentRaisedPendingUserDecision =>
 				record.taskId === input.taskId &&
-				record.agentId === "codex" &&
+				record.agentId === input.agentId &&
 				record.status === "pending" &&
 				record.nativeConversationSessionId === input.nativeConversationSessionId &&
 				record.decisionId !== input.latestDecisionId &&
@@ -995,6 +1008,21 @@ export async function supersedeEarlierCodexUserQuestionsFromTranscript(
 					: record,
 		);
 		if (next.some((record, index) => record !== records[index])) await writeDecisions(workspaceId, next);
+	});
+}
+
+export async function supersedeEarlierCodexUserQuestionsFromTranscript(
+	workspaceId: string,
+	input: {
+		taskId: string;
+		nativeConversationSessionId: string;
+		latestDecisionId: string;
+		latestAskedAt: number;
+	},
+): Promise<void> {
+	await supersedeEarlierTranscriptUserQuestions(workspaceId, {
+		...input,
+		agentId: "codex",
 	});
 }
 
