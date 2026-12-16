@@ -125,6 +125,7 @@ export function buildAgentRaisedUserDecisionHistoryEntriesFromDecisionLedger(
 			const successor = recordsByDecisionId.get(record.supersededByDecisionId);
 			if (
 				record.agentId !== "codex" &&
+				record.agentId !== "antigravity" &&
 				successor !== undefined &&
 				successor.questionMarkdown === record.questionMarkdown
 			) {
