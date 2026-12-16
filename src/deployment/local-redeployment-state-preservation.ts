@@ -19,6 +19,7 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import { getRuntimeFetch } from "../core/runtime-endpoint";
 import { resolveSessionFacets } from "../core/session-activity";
+import { isTaskClosureOperationProgressActive } from "../core/task-closure-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { isFilesystemKernelAtomicWriteTemporaryFilePath, lockedFileSystem } from "../fs/locked-file-system";
 import {
@@ -628,10 +629,7 @@ export async function captureLocalRedeploymentState(
 		const boundCards = state.board.columns.flatMap((column) => {
 			if (column.id === "in_progress" || column.id === "review" || column.id === "validation") return column.cards;
 			if (inspectUnboundWorktrees) return [];
-			return column.cards.filter((card) => {
-				const phase = card.taskClosureOperationProgress?.phase;
-				return phase && phase !== "completed" && phase !== "cancelled";
-			});
+			return column.cards.filter((card) => isTaskClosureOperationProgressActive(card.taskClosureOperationProgress));
 		});
 		const boundTaskIds = new Set(boundCards.map((card) => card.id));
 		const boundMainSessionIds = new Set(boundCards.map(resolveMainTaskConversationSessionId));
