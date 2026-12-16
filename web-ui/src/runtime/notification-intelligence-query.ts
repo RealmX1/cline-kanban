@@ -24,3 +24,9 @@ export type AuxiliaryAiSystemPrompts = NonNullable<NotificationIntelligenceSetti
 export type AuxiliaryAiLegacyDefaultRoutes = NonNullable<
 	NotificationIntelligenceSettingsResponse["legacyDefaultAiRoutes"]
 >;
+export type NotificationProviderSaveResponse = Awaited<
+	ReturnType<ReturnType<typeof notificationIntelligenceClient>["saveProvider"]["mutate"]>
+>;
+export type NotificationProviderConnectionTestResult = Awaited<
+	ReturnType<ReturnType<typeof notificationIntelligenceClient>["testProvider"]["mutate"]>
+>;

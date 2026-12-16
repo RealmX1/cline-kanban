@@ -56,6 +56,7 @@ import { resolveTaskCardMainSessionNativeConversationDivergence } from "../core/
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "../core/post-deploy-verification-done-entry-closure-contract";
 import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
 import {
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
 	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	resolvePreferredTaskSessionSummary,
 	resolveSessionFacets,
@@ -76,6 +77,9 @@ import {
 	resolveRuntimeUpdateTaskInputFromTaskCardFieldUpdateAgainstLatestTaskCard,
 } from "../core/task-card-field-patch-resolution";
 import {
+	isTaskClosureOperationProgressActive,
+	isTaskClosureOrReopeningOperationActive,
+	isTaskReopeningOperationActive,
 	type TaskClosureRecord,
 	taskClosureDetailsSchema,
 	taskClosureRequestSchema,
@@ -1094,7 +1098,7 @@ export function createTaskCardActionApi(
 			throw new TRPCError({ code: "CONFLICT", message: "结案操作已取消或任务已重开，旧请求不能继续清理。" });
 		if (!operation) {
 			for (const old of await listTaskClosureOperations(identity)) {
-				if (old.reopening && !["completed", "cancelled"].includes(old.reopening.phase)) {
+				if (old.reopening && isTaskReopeningOperationActive(old.reopening)) {
 					old.reopening.phase = "cancelled";
 					await writeTaskClosureOperation(old);
 				}
@@ -1104,8 +1108,8 @@ export function createTaskCardActionApi(
 				closure.expectedTaskUpdatedAtEpochMs !== initial.taskCard.updatedAt
 			)
 				throw new TRPCError({ code: "CONFLICT", message: "任务已被修改，请核对最新任务再结案。" });
-			const pending = (await listTaskClosureOperations(identity)).find(
-				(candidate) => !["completed", "cancelled"].includes(candidate.progress.phase),
+			const pending = (await listTaskClosureOperations(identity)).find((candidate) =>
+				isTaskClosureOperationProgressActive(candidate.progress),
 			);
 			if (pending)
 				throw new TRPCError({
@@ -1270,9 +1274,8 @@ export function createTaskCardActionApi(
 			taskId: card.id,
 			taskIncarnationCreatedAtEpochMs: card.createdAt,
 		})) {
-			const cancelActiveReopening =
-				cancelReopening && operation.reopening && !["completed", "cancelled"].includes(operation.reopening.phase);
-			if (["completed", "cancelled"].includes(operation.progress.phase) && !cancelActiveReopening) continue;
+			const cancelActiveReopening = cancelReopening && isTaskReopeningOperationActive(operation.reopening);
+			if (!isTaskClosureOperationProgressActive(operation.progress) && !cancelActiveReopening) continue;
 			if (cancelActiveReopening && operation.reopening) operation.reopening.phase = "cancelled";
 			operation.progress.phase = "cancelled";
 			if (operation.schemaVersion === 2)
@@ -1371,10 +1374,7 @@ export function createTaskCardActionApi(
 				taskId: input.taskId,
 				taskIncarnationCreatedAtEpochMs: current.taskCard.createdAt,
 			})) {
-				if (
-					!["completed", "cancelled"].includes(operation.progress.phase) ||
-					(operation.reopening && !["completed", "cancelled"].includes(operation.reopening.phase))
-				)
+				if (isTaskClosureOrReopeningOperationActive(operation))
 					await requestTaskClosureLifecycleCancellation(operation);
 			}
 			return await runSeriallyForTaskCards(scope, [input.taskId], async () => {
@@ -1594,7 +1594,11 @@ export function createTaskCardActionApi(
 				// 对话（认领导入、崩溃 / 退出、runtime 重启后）时拒绝，绝不以 Initial Prompt 全新开局：新进程的 SessionStart
 				// hook 会覆盖记录的原生身份，此后连 Restart 续接的都是新对话（731ea / e3357 事故）。续接走 task resume。
 				// 正在 agent 回合的会话仍按下面的「已在 agent 回合」跳过，保持双击 / 重复 start 的幂等结果不变。
-				if (initialFound.boardColumnId === "in_progress" && !input.discardPriorAgentConversationAndStartFresh) {
+				const isNonBacklogStartCandidateColumn =
+					initialFound.boardColumnId === "in_progress" ||
+					initialFound.boardColumnId === "review" ||
+					initialFound.boardColumnId === "validation";
+				if (isNonBacklogStartCandidateColumn && !input.discardPriorAgentConversationAndStartFresh) {
 					const liveMainSessionSummary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 						workspaceScope.workspaceId,
 						mainSessionIdAtStart,
@@ -1610,7 +1614,7 @@ export function createTaskCardActionApi(
 				// - 还活着（等审查等非 agent 回合）：session-manager 对活会话不会重启，只会把这次带 Initial Prompt 的请求记成
 				//   它的重启请求，日后崩溃自动重启时才悄悄全新开局。先停掉它再来。
 				// - 交接过主会话：启动会被改道去续接当前主会话（runtime-api 的交接重定向），放弃不了。
-				if (initialFound.boardColumnId === "in_progress" && input.discardPriorAgentConversationAndStartFresh) {
+				if (isNonBacklogStartCandidateColumn && input.discardPriorAgentConversationAndStartFresh) {
 					if (initialFound.taskCard.mainTaskConversationSessionId)
 						throw new TRPCError({
 							code: "PRECONDITION_FAILED",
@@ -1744,16 +1748,24 @@ export function createTaskCardActionApi(
 					}
 					if (beforeAgentProcessLaunch && !readinessOperation)
 						assertTaskCardUnshelvedBeforeStageAction(found.taskCard);
-					if (found.boardColumnId !== "backlog" && found.boardColumnId !== "in_progress") {
+					const allowsInPlaceClaimedFreshMainStart =
+						(found.boardColumnId === "review" || found.boardColumnId === "validation") &&
+						isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(found.taskCard);
+					if (
+						found.boardColumnId !== "backlog" &&
+						found.boardColumnId !== "in_progress" &&
+						!allowsInPlaceClaimedFreshMainStart
+					) {
 						throw createTaskCardInBoardColumnNotAllowingActionError(
 							`Task "${input.taskId}" is in "${found.boardColumnId}" and can only be started from backlog or in_progress.`,
 						);
 					}
 					const taskSessionSummaryPersistedInWorkspaceSessionsFile =
 						resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId);
-					if (found.boardColumnId === "in_progress") {
+					if (found.boardColumnId === "in_progress" || allowsInPlaceClaimedFreshMainStart) {
 						assertTaskCardUnshelvedBeforeStageAction(found.taskCard);
-						// 本来就在 in_progress：仅在尚未启动的原操作需要重新修订时保存。
+						// 本来就在 in_progress（或跨实例认领降级为 fresh_session 停在 review/validation 就地启动新主会话）：
+						// 保留原列，仅在尚未启动的原操作需要重新修订时保存。
 						return {
 							board: boardBeforeMovement,
 							value: {
@@ -2575,14 +2587,15 @@ export function createTaskCardActionApi(
 						input.taskId,
 						input.expectedTaskIncarnationCreatedAtEpochMs,
 					);
+					assertTaskCardUnshelvedBeforeStageAction(reopeningCard.taskCard);
 					const identity = {
 						workspaceId: workspaceScope.workspaceId,
 						taskId: input.taskId,
 						taskIncarnationCreatedAtEpochMs: reopeningCard.taskCard.createdAt,
 					};
 					const existingOperations = await listTaskClosureOperations(identity);
-					const pendingReopening = existingOperations.find(
-						(entry) => entry.reopening && !["completed", "cancelled"].includes(entry.reopening.phase),
+					const pendingReopening = existingOperations.find((entry) =>
+						isTaskReopeningOperationActive(entry.reopening),
 					);
 					const normalizeReopeningRequest = (request: typeof input, requestId: string | undefined) =>
 						JSON.stringify(
@@ -3167,7 +3180,7 @@ export function createTaskCardActionApi(
 						).find(
 							(operation) =>
 								operation.preservationPurpose === "permanently_delete_task" &&
-								!["completed", "cancelled"].includes(operation.progress.phase),
+								isTaskClosureOperationProgressActive(operation.progress),
 						);
 						if (!existing) await cancelPendingClosureOperations(workspaceScope, found.taskCard);
 						const operation = await prepareVerifiedClosureOperation(

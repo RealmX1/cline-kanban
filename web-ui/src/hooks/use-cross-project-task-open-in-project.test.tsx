@@ -165,6 +165,12 @@ describe("useCrossProjectTaskOpenInProject", () => {
 		expect(openBacklogTaskEditor).not.toHaveBeenCalled();
 	});
 
+	it.each([true, false])("迁出记录跨项目打开不预热终端，详情页 %s", async (isDetailViewOpen) => {
+		render({ isDetailViewOpen });
+		await act(async () => latest?.handleOpenTaskInProject("project-b", "cbdba", 0, "read_only_task_detail"));
+		expect(readTaskCardMock).not.toHaveBeenCalled();
+		expect(ensureTerminalMock).not.toHaveBeenCalled();
+	});
 	it("只读详情意图：整板上还不是 released 的 Backlog 卡（由接续卡推断已迁出）也打开详情，不开编辑器", async () => {
 		render({ board: makeBoard({ review: ["a-review"], backlog: ["inferred-source"] }) });
 		await act(async () =>
@@ -289,6 +295,7 @@ describe("useCrossProjectTaskOpenInProject", () => {
 			isDetailViewOpen: false,
 			floatingFormWindowHost: {
 				hasOpenWindows: true,
+				hasOpenWindow: () => false,
 				openWindow: () => Symbol(),
 				closeWindow: () => undefined,
 				collapseTaskEditorWindowsExcept: () => undefined,

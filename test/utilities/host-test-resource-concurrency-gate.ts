@@ -1,6 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { setPriority, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -13,7 +23,23 @@ export const ALL_HOST_TEST_RESOURCE_POOLS: readonly HostTestResourcePool[] = [
 	"light-test",
 	"typecheck",
 ];
-export type HostTestResourcePriority = "high" | "normal";
+export type HostTestResourcePriority = "high" | "train_recovery" | "normal";
+
+export interface HostTestResourceWaitEventRecord {
+	schemaVersion: 1;
+	pool: HostTestResourcePool;
+	priority: HostTestResourcePriority;
+	commandLabel: string;
+	worktreePath: string;
+	pid: number;
+	slotIndex: number | null;
+	enqueuedAtIso: string;
+	acquiredAtIso: string | null;
+	releasedAtIso: string;
+	waitedMs: number;
+	heldMs: number;
+	outcome: "released" | "aborted";
+}
 
 export interface HostTestResourcePoolActivity {
 	pool: HostTestResourcePool;
@@ -366,7 +392,7 @@ export function resolveExplicitHostTestResourcePriority(
 	env: NodeJS.ProcessEnv = process.env,
 ): HostTestResourcePriority | null {
 	const raw = env[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR]?.trim().toLowerCase();
-	if (raw === "high" || raw === "normal") {
+	if (raw === "high" || raw === "train_recovery" || raw === "normal") {
 		return raw;
 	}
 	return null;
@@ -1066,7 +1092,8 @@ function inspectAndReconcilePoolInsideMutex(options: {
 		}
 		eligibleTickets.push({
 			name: entryName,
-			priority: ticket.priority === "high" ? "high" : "normal",
+			priority:
+				ticket.priority === "high" ? "high" : ticket.priority === "train_recovery" ? "train_recovery" : "normal",
 		});
 	}
 
@@ -1079,11 +1106,16 @@ function orderQueueTicketsWithStarvationGuard(
 	maxConsecutiveHighAcquisitions: number,
 ): string[] {
 	const hasLiveNormal = eligibleTickets.some((ticket) => ticket.priority === "normal");
-	const hasLiveHigh = eligibleTickets.some((ticket) => ticket.priority === "high");
-	if (hasLiveHigh && hasLiveNormal && consecutiveHighAcquisitions < maxConsecutiveHighAcquisitions) {
+	const hasLiveElevated = eligibleTickets.some((ticket) => ticket.priority !== "normal");
+	// high 与 train_recovery 合并计入防饿死额度，确保连续插队达到上限后 normal 必然按 FIFO 获槽；
+	// 优先级序：high（1-3 文件短单测）> train_recovery（主线恢复列车）> normal（常规重型任务）。
+	if (hasLiveElevated && (!hasLiveNormal || consecutiveHighAcquisitions < maxConsecutiveHighAcquisitions)) {
 		const highNames = eligibleTickets.filter((ticket) => ticket.priority === "high").map((ticket) => ticket.name);
+		const recoveryNames = eligibleTickets
+			.filter((ticket) => ticket.priority === "train_recovery")
+			.map((ticket) => ticket.name);
 		const normalNames = eligibleTickets.filter((ticket) => ticket.priority === "normal").map((ticket) => ticket.name);
-		return [...highNames, ...normalNames];
+		return [...highNames, ...recoveryNames, ...normalNames];
 	}
 	return eligibleTickets.map((ticket) => ticket.name);
 }
@@ -1097,9 +1129,9 @@ function computeNextPollIntervalMs(options: {
 	if (options.explicitPollIntervalMs !== undefined) {
 		return options.explicitPollIntervalMs;
 	}
-	// high 队首保持 500ms，防止旧版 500ms 轮询 worktree 抢占刚释放的槽位；
+	// high 与 train_recovery 队首均保持 500ms，防止旧版 500ms 轮询 worktree 抢占刚释放的槽位；
 	// normal 或非队首等待者随等待时长阶梯退避，显著降低 .gate-mutex 与 ps 争用。
-	if (options.priority === "high" && options.queueIndex <= 0) {
+	if (options.priority !== "normal" && options.queueIndex <= 0) {
 		return DEFAULT_POLL_INTERVAL_MS;
 	}
 	if (options.waitedMs >= ADAPTIVE_POLL_BACKOFF_TIER2_AFTER_MS) {
@@ -1139,6 +1171,100 @@ function sleepMs(durationMs: number, signal?: AbortSignal): Promise<void> {
 		}, durationMs);
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
+}
+
+const WAIT_EVENTS_TELEMETRY_RELATIVE_DIR = "telemetry";
+const WAIT_EVENTS_TELEMETRY_FILE_NAME = "wait-events.jsonl";
+const WAIT_EVENTS_MAX_FILE_BYTES = 512 * 1024;
+const WAIT_EVENTS_TRIM_KEEP_LINES = 1000;
+
+export function getHostTestResourceWaitEventsPath(gateRootDirectory: string): string {
+	return join(gateRootDirectory, WAIT_EVENTS_TELEMETRY_RELATIVE_DIR, WAIT_EVENTS_TELEMETRY_FILE_NAME);
+}
+
+function appendHostTestResourceWaitEventBestEffort(
+	gateRootDirectory: string,
+	event: HostTestResourceWaitEventRecord,
+): void {
+	try {
+		const telemetryDir = join(gateRootDirectory, WAIT_EVENTS_TELEMETRY_RELATIVE_DIR);
+		ensureDirectoryWithUserPermissions(telemetryDir);
+		const eventsPath = join(telemetryDir, WAIT_EVENTS_TELEMETRY_FILE_NAME);
+		appendFileSync(eventsPath, `${JSON.stringify(event)}\n`, { encoding: "utf8", mode: 0o600 });
+		try {
+			const stats = statSync(eventsPath);
+			if (stats.size > WAIT_EVENTS_MAX_FILE_BYTES) {
+				const lines = readFileSync(eventsPath, "utf8")
+					.split(/\r?\n/u)
+					.filter((line) => line.trim().length > 0);
+				if (lines.length > WAIT_EVENTS_TRIM_KEEP_LINES) {
+					const trimmed = `${lines.slice(-WAIT_EVENTS_TRIM_KEEP_LINES).join("\n")}\n`;
+					const tempPath = `${eventsPath}.trim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+					writeFileSync(tempPath, trimmed, { encoding: "utf8", mode: 0o600 });
+					renameSync(tempPath, eventsPath);
+				}
+			}
+		} catch {
+			// 滚动截断非致命
+		}
+	} catch {
+		// 等待遥测写入非致命，绝不阻断或拖慢测试闸门
+	}
+}
+
+export function readHostTestResourceWaitEvents(options?: {
+	gateRootDirectoryPath?: string;
+	sinceEpochMs?: number;
+	untilEpochMs?: number;
+	pid?: number;
+	pool?: HostTestResourcePool;
+	limit?: number;
+	env?: NodeJS.ProcessEnv;
+}): HostTestResourceWaitEventRecord[] {
+	const gateRootDirectory =
+		options?.gateRootDirectoryPath ?? resolveHostTestResourceGateRootDirectory(options?.env ?? process.env);
+	const eventsPath = getHostTestResourceWaitEventsPath(gateRootDirectory);
+	if (!existsSync(eventsPath)) return [];
+	let raw: string;
+	try {
+		raw = readFileSync(eventsPath, "utf8");
+	} catch {
+		return [];
+	}
+	const out: HostTestResourceWaitEventRecord[] = [];
+	for (const line of raw.split(/\r?\n/u)) {
+		if (!line.trim()) continue;
+		try {
+			const parsed = JSON.parse(line) as Partial<HostTestResourceWaitEventRecord>;
+			if (
+				parsed.schemaVersion !== 1 ||
+				typeof parsed.pool !== "string" ||
+				typeof parsed.waitedMs !== "number" ||
+				typeof parsed.heldMs !== "number" ||
+				typeof parsed.worktreePath !== "string" ||
+				typeof parsed.releasedAtIso !== "string" ||
+				typeof parsed.enqueuedAtIso !== "string"
+			) {
+				continue;
+			}
+			const releasedMs = Date.parse(parsed.releasedAtIso);
+			if (options?.sinceEpochMs !== undefined && Number.isFinite(releasedMs) && releasedMs < options.sinceEpochMs) {
+				continue;
+			}
+			if (options?.untilEpochMs !== undefined && Number.isFinite(releasedMs) && releasedMs > options.untilEpochMs) {
+				continue;
+			}
+			if (options?.pid !== undefined && parsed.pid !== options.pid) continue;
+			if (options?.pool !== undefined && parsed.pool !== options.pool) continue;
+			out.push(parsed as HostTestResourceWaitEventRecord);
+		} catch {
+			// 跳过损坏行
+		}
+	}
+	if (options?.limit !== undefined && options.limit > 0 && out.length > options.limit) {
+		return out.slice(-options.limit);
+	}
+	return out;
 }
 
 function applyOptionalLowPriority(env: NodeJS.ProcessEnv): void {
@@ -1210,9 +1336,33 @@ export async function acquireHostTestResourceSlot(
 
 	let released = false;
 	let acquiredSlotDirectoryPath: string | null = null;
+	let acquiredSlotIndex: number | null = null;
+	let acquiredAtMs: number | null = null;
+	let recordedWaitedMs = 0;
 	let activeLeaseRecord: HostTestResourceLeaseRecord | null = null;
 	let printedWaitNotice = false;
 	let lastNoticeAtMs = 0;
+
+	const recordWaitEventOnce = (outcome: "released" | "aborted") => {
+		const releasedAtMs = Date.now();
+		const effectiveWaitedMs = acquiredAtMs !== null ? recordedWaitedMs : Math.max(0, releasedAtMs - waitStartedAtMs);
+		const heldMs = acquiredAtMs !== null ? Math.max(0, releasedAtMs - acquiredAtMs) : 0;
+		appendHostTestResourceWaitEventBestEffort(gateRootDirectoryPath, {
+			schemaVersion: 1,
+			pool: options.pool,
+			priority: myPriority,
+			commandLabel: options.commandLabel,
+			worktreePath,
+			pid: selfPid,
+			slotIndex: acquiredSlotIndex,
+			enqueuedAtIso: ticketRecord.enqueuedAtIso,
+			acquiredAtIso: acquiredAtMs !== null ? new Date(acquiredAtMs).toISOString() : null,
+			releasedAtIso: new Date(releasedAtMs).toISOString(),
+			waitedMs: effectiveWaitedMs,
+			heldMs,
+			outcome,
+		});
+	};
 
 	const removeTicketSafely = () => {
 		try {
@@ -1244,7 +1394,7 @@ export async function acquireHostTestResourceSlot(
 		}
 	};
 
-	const release = () => {
+	const releaseWithOutcome = (outcome: "released" | "aborted") => {
 		if (released) return;
 		released = true;
 		process.removeListener("exit", exitCleanupHandler);
@@ -1265,6 +1415,11 @@ export async function acquireHostTestResourceSlot(
 				// 忽略已清理槽位。
 			}
 		}
+		recordWaitEventOnce(outcome);
+	};
+
+	const release = () => {
+		releaseWithOutcome("released");
 	};
 
 	const exitCleanupHandler = () => {
@@ -1323,7 +1478,7 @@ export async function acquireHostTestResourceSlot(
 						(ticket) => ticket.priority === "normal" && ticket.name < ticketFileName,
 					);
 					const nextConsecutiveHigh =
-						myPriority === "high" && hasEarlierLiveNormal ? consecutiveHighAcquisitions + 1 : 0;
+						myPriority !== "normal" && hasEarlierLiveNormal ? consecutiveHighAcquisitions + 1 : 0;
 					if (nextConsecutiveHigh !== consecutiveHighAcquisitions || currentPriorityState === null) {
 						try {
 							writeJsonAtomically(priorityStateFilePath, {
@@ -1352,8 +1507,11 @@ export async function acquireHostTestResourceSlot(
 
 			if (pollOutcome.acquired) {
 				acquiredSlotDirectoryPath = pollOutcome.slotDirectoryPath;
+				acquiredSlotIndex = pollOutcome.slotIndex;
+				acquiredAtMs = Date.now();
 				activeLeaseRecord = pollOutcome.leaseRecord;
-				const waitedMs = Date.now() - waitStartedAtMs;
+				const waitedMs = Math.max(0, acquiredAtMs - waitStartedAtMs);
+				recordedWaitedMs = waitedMs;
 				if (printedWaitNotice) {
 					stderrWrite(
 						`[test-resource-gate] 已获得 ${options.pool} 槽位 #${pollOutcome.slotIndex}（等待 ${(waitedMs / 1000).toFixed(1)}s）。\n`,
@@ -1379,7 +1537,7 @@ export async function acquireHostTestResourceSlot(
 				lastNoticeAtMs = nowMs;
 				const position = pollOutcome.myQueueIndex >= 0 ? pollOutcome.myQueueIndex + 1 : 1;
 				const holders = formatHoldersSummary(pollOutcome.activeHolders);
-				const prioritySuffix = myPriority === "high" ? ", priority=high" : "";
+				const prioritySuffix = myPriority !== "normal" ? `, priority=${myPriority}` : "";
 				stderrWrite(
 					`[test-resource-gate] 排队等待 ${options.pool} 槽位 (limit=${slotLimit}${prioritySuffix}, queue=${position}/${Math.max(position, pollOutcome.queueLength)})；当前持有者: ${holders}\n`,
 				);
@@ -1396,7 +1554,7 @@ export async function acquireHostTestResourceSlot(
 			);
 		}
 	} catch (error) {
-		release();
+		releaseWithOutcome("aborted");
 		throw error;
 	}
 }

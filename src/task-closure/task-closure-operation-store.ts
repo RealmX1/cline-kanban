@@ -8,8 +8,11 @@ import {
 	runtimeTaskCardActionMoveIntoDoneRequestSchema,
 	runtimeTaskCardActionRestoreFromDoneRequestSchema,
 } from "../core/api-contract";
-import type { TaskClosureRecord } from "../core/task-closure-contract";
+import type { TaskClosureOperationProgress, TaskClosureRecord } from "../core/task-closure-contract";
 import {
+	isTaskClosureOperationProgressActive,
+	isTaskClosureOrReopeningOperationActive,
+	isTaskReopeningOperationActive,
 	taskClosureArchiveManifestSchema,
 	taskClosureAutomaticRecoveryStateSchema,
 	taskClosureOperationProgressSchema,
@@ -130,9 +133,29 @@ export async function writeTaskClosureOperation(operation: TaskClosureOperation)
 	);
 }
 
+/**
+ * 判断指定代次任务是否存在正在进行（非终态）的结案或重开操作。
+ * 优先以持久化操作记录为准：
+ * - 只要磁盘存在任一活跃结案或活跃重开记录即返回 true（重开进行中时 progress.phase 常为 cancelled/completed）；
+ * - 若卡片投影处于活跃阶段，仅在磁盘不存在同 closureRequestId 的已终结权威记录时保守返回 true，
+ *   避免后台自动作废未回写卡片投影时产生永久误拦。
+ */
+export async function isTaskClosureOrReopeningInProgress(
+	identity: TaskClosureOperation["taskIdentity"],
+	projectedProgress?: Pick<TaskClosureOperationProgress, "closureRequestId" | "phase"> | null,
+): Promise<boolean> {
+	const operations = await listTaskClosureOperations(identity);
+	if (operations.some(isTaskClosureOrReopeningOperationActive)) return true;
+	if (!isTaskClosureOperationProgressActive(projectedProgress)) return false;
+	const matchingOperation = operations.find(
+		(operation) => operation.progress.closureRequestId === projectedProgress?.closureRequestId,
+	);
+	return !matchingOperation;
+}
+
 export function activeTaskClosureLifecycleRequestId(operation: TaskClosureOperation) {
-	return operation.reopening && !["completed", "cancelled"].includes(operation.reopening.phase)
-		? (operation.reopening.reopeningRequestId ?? operation.progress.closureRequestId)
+	return isTaskReopeningOperationActive(operation.reopening)
+		? (operation.reopening?.reopeningRequestId ?? operation.progress.closureRequestId)
 		: operation.progress.closureRequestId;
 }
 
@@ -211,10 +234,9 @@ export async function writeTaskClosureAutomaticAttemptReceipt(
 	event: "started" | "completed" | "failed",
 	details: unknown = null,
 ) {
-	const state =
-		operation.reopening && !["completed", "cancelled"].includes(operation.reopening.phase)
-			? operation.reopening.automaticRecovery
-			: operation.progress.automaticRecovery;
+	const state = isTaskReopeningOperationActive(operation.reopening)
+		? operation.reopening?.automaticRecovery
+		: operation.progress.automaticRecovery;
 	if (!state?.pendingSideEffect) return;
 	const directory = await ensurePrivateTaskClosureArtifactDirectory(
 		operation.taskIdentity,

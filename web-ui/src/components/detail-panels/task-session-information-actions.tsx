@@ -10,6 +10,10 @@ import { TaskCreationOriginSection } from "@/components/detail-panels/task-creat
 import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import { TaskIncidentHistoryPanel } from "@/components/detail-panels/task-incident-history-panel";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
+import {
+	OPEN_TASK_PROGRESS_WORKBENCH_EVENT,
+	recordPendingOpenTaskProgressWorkbenchIntent,
+} from "@/components/task-long-running-progress-preview-button";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
 /** 宿主按任务和所选会话身份设 key，切换身份即关闭旧浮层。 */
@@ -113,6 +117,20 @@ export function TaskSessionInformationActions({
 								</time>
 							</p>
 							<AgentWorkProgress summary={summary} isProgressHistoryVisible />
+							<button
+								type="button"
+								onClick={() => {
+									recordPendingOpenTaskProgressWorkbenchIntent({ workspaceId, taskId });
+									window.dispatchEvent(
+										new CustomEvent(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, {
+											detail: { workspaceId, taskId },
+										}),
+									);
+								}}
+								className="mt-2 inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-[11px] text-accent hover:bg-surface-2"
+							>
+								在工作台固定实时进度、阻塞与证据
+							</button>
 							{/* 浮层打开才挂载，创始来源随之读一次。 */}
 							<TaskCreationOriginSection
 								projectId={workspaceId}

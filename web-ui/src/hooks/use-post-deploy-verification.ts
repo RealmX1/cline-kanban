@@ -161,9 +161,11 @@ export function usePostDeployVerification(
 	{
 		pollingEnabled = true,
 		showDeploymentNotifications = true,
+		alwaysLoadActiveGroupDetails = false,
 	}: {
 		pollingEnabled?: boolean;
 		showDeploymentNotifications?: boolean;
+		alwaysLoadActiveGroupDetails?: boolean;
 	} = {},
 ): UsePostDeployVerificationResult {
 	const isDocumentVisible = useDocumentVisibility();
@@ -286,7 +288,7 @@ export function usePostDeployVerification(
 					signal: controller.signal,
 				});
 				const requestedDetails = new Set<string>();
-				if (!overviewRefresh || !collapsedRef.current) {
+				if (!overviewRefresh || !collapsedRef.current || alwaysLoadActiveGroupDetails) {
 					if (response.activeDeploymentId) requestedDetails.add(response.activeDeploymentId);
 					for (const id of expandedDeploymentGroupIdsRef.current) requestedDetails.add(id);
 				}
@@ -402,7 +404,7 @@ export function usePostDeployVerification(
 				throw error;
 			}
 		},
-		[workspaceId, setCollapsed, showDeploymentNotifications],
+		[workspaceId, setCollapsed, showDeploymentNotifications, alwaysLoadActiveGroupDetails],
 	);
 
 	const refresh = useCallback(() => {

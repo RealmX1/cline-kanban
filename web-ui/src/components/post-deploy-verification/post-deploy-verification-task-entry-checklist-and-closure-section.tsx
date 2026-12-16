@@ -51,6 +51,8 @@ export interface PostDeployVerificationTaskEntryChecklistAndClosureSectionProps 
 	retainedDeploymentGroupsByDeploymentId: ReadonlyMap<string, RuntimePostDeployVerificationDeploymentGroup>;
 	// 活跃组可交互；历史组只读。
 	interactive: boolean;
+	// 跨设备远端结案预检：核对清单改为只读（禁勾选/增删/跑脚本/本地引导），仍允许进入带原因结案。
+	checklistMutationsReadOnly?: boolean;
 	// 第一区默认展开，其余区与历史组默认收起。
 	checklistInitiallyExpanded: boolean;
 	isCompleting: boolean;
@@ -142,6 +144,7 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 	currentBoardColumnIdOfTaskCard,
 	retainedDeploymentGroupsByDeploymentId,
 	interactive,
+	checklistMutationsReadOnly = false,
 	checklistInitiallyExpanded,
 	isCompleting,
 	onToggleChecklistItem,
@@ -177,6 +180,8 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 	const areAllChecklistItemsChecked = checkedChecklistItemCount === task.checklist.length;
 	// 交互态：活跃组里、仍待核对（未结案未移除）、没被延续到别的组时才可勾选 / 运行 / 加自定义项。
 	const isChecklistInteractive = interactive && isAwaitingVerification && carriedForwardIntoDeploymentId === null;
+	// 清单写操作（勾选 / 增删自定义项 / 跑脚本 / 引导核对）：远端只读模式下关闭，仅保留结案继续入口。
+	const isChecklistMutationsInteractive = isChecklistInteractive && !checklistMutationsReadOnly;
 	// 完成区：仍在看板上（含已在 Done 但未结案的滞留态，走 controller 的恢复分支）才有按钮。
 	const canRequestComplete = isChecklistInteractive && currentBoardColumnIdOfTaskCard !== null;
 	// 创建新工作与修改核对结果是两种能力，历史、Done 及墓碑条目同样可以提供来源背景。
@@ -274,7 +279,7 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 						{checkedChecklistItemCount}/{task.checklist.length} 已核对
 					</span>
 				</button>
-				{isChecklistInteractive && !isSelectingFollowUpContext ? (
+				{isChecklistMutationsInteractive && !isSelectingFollowUpContext ? (
 					<Tooltip content="添加自定义核对项">
 						<Button
 							size="xs"
@@ -373,21 +378,23 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 							<PostDeployVerificationChecklistItem
 								key={item.id}
 								item={item}
-								interactive={isChecklistInteractive}
+								interactive={isChecklistMutationsInteractive}
 								isCompleting={isCompleting}
 								taskVerified={task.verifiedAt !== null}
 								onToggle={(checked) => onToggleChecklistItem(item.id, checked)}
 								onRun={() => onRunVerificationItem(item.id)}
 								onRemoveCustom={() => onRemoveCustomChecklistItem(item.id)}
 								onLocate={() => onLocateChecklistItem(item)}
-								onRequestGuidedManualVerification={onRequestGuidedManualVerification}
+								onRequestGuidedManualVerification={
+									checklistMutationsReadOnly ? undefined : onRequestGuidedManualVerification
+								}
 							/>
 						),
 					)}
 					{task.checklist.length === 0 ? (
 						<p className="m-0 text-[12px] italic text-text-tertiary">无核对项</p>
 					) : null}
-					{isChecklistInteractive && isCustomChecklistItemInputExpanded && !isSelectingFollowUpContext ? (
+					{isChecklistMutationsInteractive && isCustomChecklistItemInputExpanded && !isSelectingFollowUpContext ? (
 						<div className="flex items-center gap-1.5 pt-0.5">
 							<input
 								type="text"

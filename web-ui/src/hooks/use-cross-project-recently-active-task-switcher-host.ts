@@ -21,6 +21,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 	selectedCardTaskId,
 	pendingCrossProjectTaskOpen,
 	onOpenRelationsVisualizationForTask,
+	onRequestCreateRelatedTask,
 	onOpenTaskInProject,
 	onOpenBacklogTaskEditorInProject,
 	onRequestCreateTaskInBoardScope,
@@ -40,6 +41,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 	selectedCardTaskId: string | null;
 	pendingCrossProjectTaskOpen: PendingCrossProjectTaskOpen | null;
 	onOpenRelationsVisualizationForTask?: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["onOpenRelationsVisualizationForTask"];
+	onRequestCreateRelatedTask?: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["onRequestCreateRelatedTask"];
 	onOpenTaskInProject: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["onOpenTaskInProject"];
 	onOpenBacklogTaskEditorInProject: (workspaceId: string, taskId: string) => void;
 	onRequestCreateTaskInBoardScope: () => void;
@@ -68,6 +70,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 					? { workspaceId: currentProjectId, taskId: selectedCardTaskId }
 					: null,
 			onOpenRelationsVisualizationForTask,
+			onRequestCreateRelatedTask,
 			onOpenTaskInProject,
 			onOpenBacklogTaskEditorInProject,
 			onRequestCreateTaskInBoardScope,
@@ -87,6 +90,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 			onEditCurrentProjectTaskPinboardPinReason,
 			onOpenBacklogTaskEditorInProject,
 			onOpenRelationsVisualizationForTask,
+			onRequestCreateRelatedTask,
 			onOpenTaskInProject,
 			onRequestCreateTaskInBoardScope,
 			onRequestPinCurrentProjectTaskToTaskPinboard,

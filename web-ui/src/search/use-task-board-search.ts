@@ -76,6 +76,7 @@ function buildBrowseAllTasksResults(documents: readonly TaskBoardSearchDocument[
  */
 export function useTaskBoardSearch({
 	documents,
+	semanticDocuments = documents,
 	query,
 	mode,
 	matchedTextFieldScope,
@@ -84,6 +85,8 @@ export function useTaskBoardSearch({
 	isBrowsingAllTasksWithoutQueryEnabled,
 }: {
 	documents: readonly TaskBoardSearchDocument[];
+	/** 只给 Worker 已有的全文文档，设备目录、迁出提示与别名只参与文本和 ID 匹配。 */
+	semanticDocuments?: readonly TaskBoardSearchDocument[];
 	query: string;
 	mode: TaskBoardSearchMode;
 	/** 文本匹配的字段范围。换范围只重查、不重建语义索引（索引缓存只以 documents 为键）。 */
@@ -124,9 +127,10 @@ export function useTaskBoardSearch({
 	const [semanticSearchStatus, setSemanticSearchStatus] = useState<TaskBoardSemanticSearchStatus>("idle");
 	const semanticSearchRequestIdRef = useRef(0);
 	const semanticSearchIndexCacheRef = useRef<TaskBoardSemanticSearchIndexCacheEntry | null>(null);
-	const shouldRunSemanticSearch = isSearchActive && (mode === "hybrid" || mode === "semantic");
+	const shouldRunSemanticSearch =
+		isSearchActive && semanticDocuments.length > 0 && (mode === "hybrid" || mode === "semantic");
 	const semanticResults =
-		semanticResultSnapshot?.documents === documents &&
+		semanticResultSnapshot?.documents === semanticDocuments &&
 		semanticResultSnapshot.query === normalizedQuery &&
 		semanticResultSnapshot.mode === mode &&
 		semanticResultSnapshot.matchedTextFieldScope === matchedTextFieldScope
@@ -136,7 +140,7 @@ export function useTaskBoardSearch({
 	useEffect(() => {
 		semanticSearchRequestIdRef.current += 1;
 		setSemanticSearchStatus(shouldRunSemanticSearch ? "loading" : "idle");
-	}, [documents, matchedTextFieldScope, mode, normalizedQuery, shouldRunSemanticSearch]);
+	}, [semanticDocuments, matchedTextFieldScope, mode, normalizedQuery, shouldRunSemanticSearch]);
 
 	// 换项目/文档、离开语义模式或关闭搜索时释放 Worker，包括尚未完成的模型下载。
 	useEffect(
@@ -145,7 +149,7 @@ export function useTaskBoardSearch({
 			semanticSearchIndexCacheRef.current?.abortController.abort();
 			semanticSearchIndexCacheRef.current = null;
 		},
-		[documents, shouldRunSemanticSearch],
+		[semanticDocuments, shouldRunSemanticSearch],
 	);
 
 	useDebouncedEffect(
@@ -158,12 +162,12 @@ export function useTaskBoardSearch({
 				return;
 			}
 			setSemanticSearchStatus("loading");
-			if (semanticSearchIndexCacheRef.current?.documents !== documents) {
+			if (semanticSearchIndexCacheRef.current?.documents !== semanticDocuments) {
 				const abortController = new AbortController();
 				semanticSearchIndexCacheRef.current = {
-					documents,
+					documents: semanticDocuments,
 					abortController,
-					indexPromise: createTaskBoardSemanticSearchIndex(documents, abortController.signal),
+					indexPromise: createTaskBoardSemanticSearchIndex(semanticDocuments, abortController.signal),
 				};
 			}
 			void semanticSearchIndexCacheRef.current.indexPromise
@@ -177,7 +181,7 @@ export function useTaskBoardSearch({
 						return;
 					}
 					setSemanticResultSnapshot({
-						documents,
+						documents: semanticDocuments,
 						mode,
 						matchedTextFieldScope,
 						query: normalizedQuery,
@@ -196,7 +200,7 @@ export function useTaskBoardSearch({
 				});
 		},
 		220,
-		[documents, matchedTextFieldScope, mode, normalizedQuery, shouldRunSemanticSearch],
+		[semanticDocuments, matchedTextFieldScope, mode, normalizedQuery, shouldRunSemanticSearch],
 	);
 
 	const browseAllTasksResults = useMemo(() => {
@@ -236,7 +240,7 @@ export function useTaskBoardSearch({
 				const results =
 					semanticResults ??
 					(semanticSearchStatus === "error"
-						? findFuzzyTaskBoardSearchResults(documents, normalizedQuery, matchedTextFieldScope)
+						? findFuzzyTaskBoardSearchResults(semanticDocuments, normalizedQuery, matchedTextFieldScope)
 						: []);
 				return sortResultsByScoreDescending(results);
 			}
@@ -274,6 +278,7 @@ export function useTaskBoardSearch({
 		normalizedQuery,
 		resolveAgentConversationProgressAtEpochMs,
 		semanticResults,
+		semanticDocuments,
 		semanticSearchStatus,
 	]);
 

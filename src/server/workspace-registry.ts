@@ -41,7 +41,11 @@ import {
 } from "../core/in-progress-task-detail-projection";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { getDefaultProjectVisualIdentity, type ProjectVisualIdentity } from "../core/project-visual-identity";
-import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
+import {
+	isNeverStartedPlaceholderTaskSessionSummary,
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
+} from "../core/session-activity";
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { recordUserTerminalInputSubmissionObservedForSessionWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
@@ -160,10 +164,29 @@ export function backfillMissingSessionAgentIdsFromDurableSources(
 		}
 	}
 	for (const summary of Object.values(sessions)) {
+		const card = cardByTaskId.get(summary.taskId);
+		// 跨实例认领且主会话按 fresh_session / no_session 降级、本机尚未启动过时，
+		// 绝不能把来源机器的 mostRecentlyLaunchedAgentSessionAgentId / card.agentId 回填到本机空占位摘要；
+		// 对存量已被旧版水合误回填过 agentId、但本机无任何启动/对话证据的占位摘要一并清回 null 自愈，
+		// 否则前端 200ms 自动续跑会把从未建立原生会话的卡送去 refreshTaskTerminal 撞续接拒绝。
+		if (
+			card &&
+			isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card) &&
+			isTaskCardMainSessionNeverSuccessfullyLaunched(card, summary)
+		) {
+			if (
+				summary.agentId !== null &&
+				!summary.runtimeSessionIncarnationId &&
+				summary.startedAt === null &&
+				summary.pid === null
+			) {
+				summary.agentId = null;
+			}
+			continue;
+		}
 		if (summary.agentId !== null) {
 			continue;
 		}
-		const card = cardByTaskId.get(summary.taskId);
 		summary.agentId =
 			// 源 3（最优先）：runtime 在上一次会话**启动成功那一刻**记下的观测值，说的正是「这条丢了 agentId
 			// 的 summary 所指的会话当时真的由谁跑起来」——与本字段要复原的东西同指一个会话。走项目默认档的
@@ -666,9 +689,10 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 			if (requireCompleteRead) throw error;
 			return new Map<string, number>();
 		});
-		const executions = [...sessionFactsByTaskId.values()].some(
-			(facts) => facts.stoppedMainTurnOwnedCommandExecutionIds,
-		)
+		const hasAnyActiveCardOrParkedExecution =
+			[...sessionFactsByTaskId.values()].some((facts) => facts.stoppedMainTurnOwnedCommandExecutionIds) ||
+			board.columns.some((column) => column.id !== "trash" && column.cards.length > 0);
+		const executions = hasAnyActiveCardOrParkedExecution
 			? await readTaskCommandExecutionsForObservation(workspaceId).catch((error) => {
 					if (requireCompleteRead) throw error;
 					return [];

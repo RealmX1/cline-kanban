@@ -78,6 +78,7 @@ const notificationSettingsMocks = vi.hoisted(() => ({
 	getSettings: vi.fn(),
 	saveProvider: vi.fn(),
 	saveSettings: vi.fn(),
+	testProvider: vi.fn(),
 	previewSpeech: vi.fn(),
 }));
 vi.mock("@/runtime/notification-intelligence-query", () => ({
@@ -85,6 +86,7 @@ vi.mock("@/runtime/notification-intelligence-query", () => ({
 		getSettings: { query: notificationSettingsMocks.getSettings },
 		saveProvider: { mutate: notificationSettingsMocks.saveProvider },
 		saveSettings: { mutate: notificationSettingsMocks.saveSettings },
+		testProvider: { mutate: notificationSettingsMocks.testProvider },
 		speechModels: { query: async () => [] },
 	}),
 }));
@@ -126,6 +128,40 @@ const savedNotificationProviders = [
 		credentialStatusMessage: null,
 	},
 ];
+
+// 钥匙串文本档案：只带脱敏尾号，测试里出现的 key 一律是假值。
+const keychainTextProvider = {
+	modelProviderId: "keychain-text",
+	displayName: "钥匙串文本",
+	providerProtocol: "openai_compatible",
+	adapterId: "openai_compatible",
+	credentialSource: "system_credential_store",
+	alibabaRegion: "beijing",
+	baseUrl: "https://api.deepseek.com/v1",
+	defaultModelId: "text-model",
+	credentialConfigured: true,
+	credentialStatusMessage: null,
+	credentialTail: "…a1b2",
+	credentialUpdatedAt: "2026-12-01T00:00:00.000Z",
+	credentialEnvironmentVariableName: null,
+};
+const sharedRoutePreferringKeychainText = {
+	sharedRoute: {
+		preferred: { modelProviderId: "keychain-text", modelId: null, reasoning: "kanban_default" },
+		fallback: null,
+	},
+	purposeRoutes: {},
+	systemPrompts: {},
+};
+const successfulConnectionTest = {
+	ok: true,
+	httpStatusCode: 200,
+	testedModelId: "text-model",
+	resolvedModelId: "text-model",
+	elapsedMs: 42,
+	message: "连接正常（HTTP 200）",
+	testedAt: "2026-12-15T00:00:00.000Z",
+};
 
 const ptyHostDiagnosticsMock = vi.hoisted(() => ({ data: null as AgentSessionPtyHostDiagnostics | null }));
 vi.mock("@/hooks/use-agent-session-pty-host-diagnostics", () => ({
@@ -314,7 +350,21 @@ describe("RuntimeSettingsDialog", () => {
 			settings: savedNotificationSettings,
 			providers: savedNotificationProviders,
 		});
-		notificationSettingsMocks.saveProvider.mockResolvedValue({ ok: true });
+		// 默认回包：回显保存的档案并只带脱敏尾号（与后端契约一致）。
+		notificationSettingsMocks.saveProvider.mockImplementation(
+			async ({ profile, apiKey }: { profile: Record<string, unknown>; apiKey?: string }) => ({
+				ok: true,
+				provider: {
+					credentialStatusMessage: null,
+					credentialUpdatedAt: null,
+					credentialEnvironmentVariableName: null,
+					...profile,
+					credentialConfigured: true,
+					credentialStored: Boolean(apiKey),
+					credentialTail: apiKey ? `…${apiKey.slice(-4)}` : null,
+				},
+			}),
+		);
 		notificationSettingsMocks.saveSettings.mockResolvedValue({ ok: true });
 		resetLayoutCustomizationsMock.mockReset();
 		ptyHostDiagnosticsMock.data = null;
@@ -372,6 +422,16 @@ describe("RuntimeSettingsDialog", () => {
 			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
 			input.dispatchEvent(new Event("input", { bubbles: true }));
 		});
+	}
+	async function startReplacingSavedKey() {
+		const button = findButtonByText(document.body, "替换 Key");
+		if (!button) throw new Error("缺少「替换 Key」按钮");
+		await act(async () => button.click());
+	}
+	async function confirmOverwrite() {
+		const confirm = findButtonByText(document.body, "确认覆写并保存");
+		if (!confirm) throw new Error("缺少覆写确认弹窗");
+		await act(async () => confirm.click());
 	}
 	async function selectValue(label: string, value: string) {
 		const select = document.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
@@ -1032,6 +1092,614 @@ describe("RuntimeSettingsDialog", () => {
 			}),
 		);
 	});
+	describe("单个 Provider 就地保存、测试与覆写确认", () => {
+		beforeEach(() => {
+			notificationSettingsMocks.getSettings.mockResolvedValue({
+				settings: savedNotificationSettings,
+				providers: [savedNotificationProviders[0], keychainTextProvider, savedNotificationProviders[1]],
+				auxiliaryAi: sharedRoutePreferringKeychainText,
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+			notificationSettingsMocks.testProvider.mockResolvedValue(successfulConnectionTest);
+		});
+		const languageEditor = () =>
+			document.querySelector('select[aria-label="编辑语言模型 provider"]')?.closest("fieldset");
+		const runStateText = () => languageEditor()?.querySelector("[data-provider-run-state]")?.textContent ?? "";
+
+		it("默认选中共享首选档案，常显身份并只显示已存尾号", async () => {
+			await renderSettings();
+			expect(document.querySelector<HTMLSelectElement>('select[aria-label="编辑语言模型 provider"]')?.value).toBe(
+				"1",
+			);
+			expect(languageEditor()?.querySelector("[data-provider-identity]")?.textContent).toBe(
+				"钥匙串文本 · https://api.deepseek.com/v1",
+			);
+			expect(languageEditor()?.querySelector("[data-provider-id-line]")?.textContent).toBe("ID：keychain-text");
+			expect(languageEditor()?.querySelector("[data-provider-saved-credential]")?.textContent).toContain(
+				"已存 …a1b2",
+			);
+			expect(languageEditor()?.querySelector('input[type="password"]')).toBeNull();
+			expect(document.body.textContent).toContain("Provider 可单独保存并测试");
+			expect(document.body.textContent).toContain("凭据已配置（…a1b2 · 钥匙串）");
+		});
+
+		it("保存此 Provider 不关窗、不冲掉其他草稿，成功后自动测试", async () => {
+			const onOpenChange = vi.fn();
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: { ...keychainTextProvider, displayName: profile.displayName },
+			}));
+			await renderSettings(true, onOpenChange);
+			await changeInput("延期兜底", "15");
+			await changeInput("显示名称", "改名后的文本服务", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledTimes(1);
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
+				expect.objectContaining({
+					profile: expect.objectContaining({ modelProviderId: "keychain-text", displayName: "改名后的文本服务" }),
+					apiKey: undefined,
+				}),
+			);
+			expect(document.body.textContent).not.toContain("覆写已保存的 API Key？");
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({ modelProviderId: "keychain-text" });
+			expect(runStateText()).toContain("连接正常（HTTP 200）");
+			expect(runStateText()).toContain("42 ms");
+			expect(onOpenChange).not.toHaveBeenCalled();
+			expect(notificationSettingsMocks.saveSettings).not.toHaveBeenCalled();
+			const fallbackMinutes = Array.from(document.querySelectorAll("label"))
+				.find((label) => label.textContent?.trim().startsWith("延期兜底"))
+				?.querySelector("input");
+			expect(fallbackMinutes?.value).toBe("15");
+			expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
+		});
+
+		it("替换 Key 需先展开，确认弹窗核对尾号，取消不写入，确认后才保存", async () => {
+			notificationSettingsMocks.saveProvider.mockResolvedValue({
+				ok: true,
+				provider: { ...keychainTextProvider, credentialTail: "…zz99" },
+			});
+			await renderSettings();
+			await startReplacingSavedKey();
+			await changeInput("API Key", "sk-ant-test-only-zz99", "语言模型");
+			expect(languageEditor()?.querySelector("[data-provider-key-prefix-warning]")?.textContent).toContain(
+				"sk-ant-",
+			);
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			const target = document.querySelector("[data-provider-overwrite-target]");
+			expect(target?.getAttribute("data-provider-overwrite-target")).toBe("keychain-text");
+			expect(target?.textContent).toContain("…a1b2 → …zz99");
+			expect(target?.textContent).toContain("https://api.deepseek.com/v1");
+			expect(target?.textContent).not.toContain("sk-ant-test-only-zz99");
+			expect(document.activeElement?.textContent).toBe("取消");
+			await act(async () => findButtonByText(document.body, "取消")?.click());
+			expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+			expect(document.querySelector("[data-provider-overwrite-target]")).toBeNull();
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			await confirmOverwrite();
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
+				expect.objectContaining({ apiKey: "sk-ant-test-only-zz99" }),
+			);
+			expect(languageEditor()?.querySelector("[data-provider-saved-credential]")?.textContent).toContain(
+				"已存 …zz99",
+			);
+		});
+
+		it("整窗 Save 覆写已存 Key 时同样弹确认，取消则一个请求都不发且不关窗", async () => {
+			const onOpenChange = vi.fn();
+			await renderSettings(true, onOpenChange);
+			await startReplacingSavedKey();
+			await changeInput("API Key", "sk-test-only-window-save", "语言模型");
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain("…a1b2 → …save");
+			await act(async () => findButtonByText(document.body, "取消")?.click());
+			expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+			expect(useRuntimeConfigSaveMock).not.toHaveBeenCalled();
+			expect(onOpenChange).not.toHaveBeenCalled();
+		});
+
+		it("钥匙串锁定的已存 key 替换时同样弹确认，取消不写入", async () => {
+			notificationSettingsMocks.getSettings.mockResolvedValue({
+				settings: savedNotificationSettings,
+				providers: [
+					{
+						...keychainTextProvider,
+						credentialConfigured: false,
+						credentialStored: true,
+						credentialTail: null,
+						credentialStatusMessage: "系统凭据库不可用或已锁定；可切换到环境变量",
+					},
+				],
+				auxiliaryAi: sharedRoutePreferringKeychainText,
+			});
+			await renderSettings();
+			expect(languageEditor()?.querySelector("[data-provider-saved-credential]")?.textContent).toContain(
+				"已存 key · 钥匙串已锁定或不可读",
+			);
+			await startReplacingSavedKey();
+			await changeInput("API Key", "sk-test-only-locked-4321", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain(
+				"已存 key（钥匙串不可读，无法显示尾号） → …4321",
+			);
+			await act(async () => findButtonByText(document.body, "取消")?.click());
+			expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+		});
+
+		it("改 Base URL 时提示已存 key 会发往新域名", async () => {
+			await renderSettings();
+			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
+			expect(languageEditor()?.querySelector("[data-provider-base-url-warning]")?.textContent).toBe(
+				"钥匙串中已存的 key 会发往新域名，建议同时替换 Key",
+			);
+		});
+
+		it("测试中改动档案：结果降为 stale，迟到回包被丢弃，未保存时不可测试", async () => {
+			let finishTest: (value: typeof successfulConnectionTest) => void = () => {};
+			notificationSettingsMocks.testProvider.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						finishTest = resolve;
+					}),
+			);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "测试连接")?.click());
+			expect(runStateText()).toBe("正在测试连接…");
+			await changeInput("显示名称", "测试中改名", "语言模型");
+			expect(runStateText()).toContain("之前的测试结果已失效");
+			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(true);
+			await act(async () => finishTest(successfulConnectionTest));
+			expect(runStateText()).toContain("之前的测试结果已失效");
+			expect(runStateText()).not.toContain("连接正常");
+		});
+
+		it("测试失败显示脱敏原因", async () => {
+			notificationSettingsMocks.testProvider.mockResolvedValueOnce({
+				ok: false,
+				failureCode: "authentication_failed",
+				httpStatusCode: 401,
+				testedModelId: "text-model",
+				elapsedMs: 5,
+				message: "鉴权失败（HTTP 401）：Key 无效、过期或与当前端点不匹配（当前 …a1b2）",
+				testedAt: "2026-12-15T00:00:00.000Z",
+			});
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "测试连接")?.click());
+			expect(runStateText()).toBe("连接失败：鉴权失败（HTTP 401）：Key 无效、过期或与当前端点不匹配（当前 …a1b2）");
+		});
+
+		const environmentTextProvider = {
+			...keychainTextProvider,
+			credentialSource: "environment",
+			credentialTail: "…9999",
+			credentialUpdatedAt: null,
+			credentialStored: true,
+			credentialEnvironmentVariableName: "KANBAN_MODEL_PROVIDER_KEYCHAIN_TEXT_API_KEY",
+		};
+		function mockSingleProvider(provider: Record<string, unknown>) {
+			notificationSettingsMocks.getSettings.mockResolvedValue({
+				settings: savedNotificationSettings,
+				providers: [provider],
+				auxiliaryAi: sharedRoutePreferringKeychainText,
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+		}
+		async function selectCredentialSource(value: "environment" | "system_credential_store") {
+			const select = Array.from(languageEditor()?.querySelectorAll("select") ?? []).find((candidate) =>
+				Array.from(candidate.options).some((option) => option.value === "system_credential_store"),
+			);
+			if (!select) throw new Error("缺少凭据来源选项");
+			await act(async () => {
+				select.value = value;
+				select.dispatchEvent(new Event("change", { bubbles: true }));
+			});
+		}
+
+		it("F2 从环境变量切回钥匙串时，钥匙串里保留的旧 key 同样要求覆写确认", async () => {
+			mockSingleProvider(environmentTextProvider);
+			await renderSettings();
+			await selectCredentialSource("system_credential_store");
+			await changeInput("API Key", "sk-test-only-after-switch-8888", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain(
+				"钥匙串中保留的旧 key（无法显示尾号） → …8888",
+			);
+			await act(async () => findButtonByText(document.body, "取消")?.click());
+			expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+		});
+
+		it("F3 环境变量凭据改 Base URL 时提示，保存后不自动探活", async () => {
+			mockSingleProvider(environmentTextProvider);
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: { ...environmentTextProvider, baseUrl: profile.baseUrl },
+			}));
+			await renderSettings();
+			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
+			expect(languageEditor()?.querySelector("[data-provider-base-url-warning]")?.textContent).toContain("新域名");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledTimes(1);
+			expect(notificationSettingsMocks.testProvider).not.toHaveBeenCalled();
+			expect(runStateText()).toContain("未自动测试");
+		});
+
+		it("F4 整窗 Save 部分成功后立即用回包刷新档案，重试替换时按新尾号确认", async () => {
+			mockSingleProvider({
+				...keychainTextProvider,
+				credentialConfigured: false,
+				credentialTail: null,
+				credentialStored: false,
+			});
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ apiKey }) => ({
+				ok: true,
+				provider: {
+					...keychainTextProvider,
+					credentialConfigured: true,
+					credentialStored: true,
+					credentialTail: `…${String(apiKey).slice(-4)}`,
+				},
+			}));
+			notificationSettingsMocks.saveSettings.mockRejectedValueOnce(new Error("设置写入失败"));
+			const onOpenChange = vi.fn();
+			await renderSettings(true, onOpenChange);
+			await changeInput("API Key", "sk-test-only-first-aaaa", "语言模型");
+			await changeInput("延期兜底", "15");
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(onOpenChange).not.toHaveBeenCalled();
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledTimes(1);
+			expect(languageEditor()?.querySelector("[data-provider-saved-credential]")?.textContent).toContain(
+				"已存 …aaaa",
+			);
+			expect(languageEditor()?.querySelector('input[type="password"]')).toBeNull();
+			await startReplacingSavedKey();
+			await changeInput("API Key", "sk-test-only-second-bbbb", "语言模型");
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain("…aaaa → …bbbb");
+			await act(async () => findButtonByText(document.body, "取消")?.click());
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledTimes(1);
+		});
+
+		it("F5 单档案保存中锁定该档案输入，并禁用整窗 Save", async () => {
+			let finishSave: (value: unknown) => void = () => {};
+			notificationSettingsMocks.saveProvider.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						finishSave = resolve;
+					}),
+			);
+			await renderSettings();
+			await changeInput("显示名称", "保存中的名字", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			const displayNameInput = Array.from(languageEditor()?.querySelectorAll("label") ?? [])
+				.find((label) => label.textContent?.trim().startsWith("显示名称"))
+				?.querySelector("input");
+			expect(displayNameInput?.closest("fieldset:disabled")).not.toBeNull();
+			expect(findButtonByText(document.body, "Save")?.disabled).toBe(true);
+			await act(async () =>
+				finishSave({ ok: true, provider: { ...keychainTextProvider, displayName: "保存中的名字" } }),
+			);
+			expect(displayNameInput?.closest("fieldset:disabled")).toBeNull();
+		});
+
+		it("F9 取消替换或取消覆写确认后按是否仍有改动重算状态", async () => {
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "测试连接")?.click());
+			expect(runStateText()).toContain("连接正常");
+			await startReplacingSavedKey();
+			await changeInput("API Key", "sk-test-only-cancel-cccc", "语言模型");
+			expect(runStateText()).toContain("之前的测试结果已失效");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			await act(async () => findButtonByText(document.body, "取消")?.click());
+			expect(runStateText()).toContain("之前的测试结果已失效");
+			await act(async () => findButtonByText(document.body, "取消替换")?.click());
+			expect(runStateText()).toBe("");
+		});
+
+		it("F11 行内提示与「新密钥待保存」先 trim 再判断", async () => {
+			await renderSettings();
+			await startReplacingSavedKey();
+			await changeInput("API Key", "   ", "语言模型");
+			expect(languageEditor()?.textContent).not.toContain("新密钥待保存");
+			await changeInput("API Key", "      sk-ant-test-only", "语言模型");
+			expect(languageEditor()?.querySelector("[data-provider-key-prefix-warning]")?.textContent).toContain(
+				"sk-ant-",
+			);
+		});
+
+		it("F12 草稿切换凭据来源未保存时，用途区显示「凭据来源待保存」", async () => {
+			await renderSettings();
+			await selectCredentialSource("environment");
+			expect(document.body.textContent).toContain("凭据来源待保存");
+			expect(document.body.textContent).not.toContain("…a1b2 · 环境变量");
+		});
+
+		const unboundTextProvider = {
+			...keychainTextProvider,
+			modelProviderId: "unbound-text",
+			displayName: "未绑定文本",
+		};
+		const providerBaseUrlWarning = () =>
+			languageEditor()?.querySelector("[data-provider-base-url-warning]")?.textContent ?? null;
+
+		it("R2 已存钥匙串档案切到环境变量来源保存后不自动探活，并说明原因", async () => {
+			mockSingleProvider({
+				...unboundTextProvider,
+				credentialConfigured: false,
+				credentialStored: false,
+				credentialTail: null,
+			});
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: {
+					...profile,
+					credentialConfigured: true,
+					credentialTail: "…9999",
+					credentialStored: false,
+					credentialStatusMessage: null,
+				},
+			}));
+			await renderSettings();
+			await selectCredentialSource("environment");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledTimes(1);
+			expect(notificationSettingsMocks.testProvider).not.toHaveBeenCalled();
+			expect(runStateText()).toContain("凭据来源已变更");
+		});
+
+		it("R2 上次保存不可测（缺模型）的环境变量档案补齐后不自动探活", async () => {
+			mockSingleProvider({
+				...environmentTextProvider,
+				...unboundTextProvider,
+				credentialSource: "environment",
+				defaultModelId: undefined,
+			});
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: { ...environmentTextProvider, ...profile },
+			}));
+			await renderSettings();
+			await changeInput("默认文本模型", "text-model", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.testProvider).not.toHaveBeenCalled();
+			expect(runStateText()).toContain("未自动测试");
+			expect(runStateText()).not.toContain("端点已变更");
+		});
+
+		it("R2 草稿清空 Base URL 但回包端点不变（预设回填）时照常自动探活", async () => {
+			mockSingleProvider(unboundTextProvider);
+			notificationSettingsMocks.saveProvider.mockResolvedValue({ ok: true, provider: unboundTextProvider });
+			await renderSettings();
+			await changeInput("Base URL", "", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledTimes(1);
+		});
+
+		it("R2 刚输入新钥匙串 key 时，即使改了端点也自动探活", async () => {
+			mockSingleProvider({
+				...unboundTextProvider,
+				credentialConfigured: false,
+				credentialStored: false,
+				credentialTail: null,
+			});
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: { ...profile, credentialConfigured: true, credentialTail: "…dddd", credentialStored: true },
+			}));
+			await renderSettings();
+			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
+			await changeInput("API Key", "sk-test-only-new-dddd", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledTimes(1);
+		});
+
+		it("R3 勾选删除 key 时改 Base URL 不提示", async () => {
+			mockSingleProvider(unboundTextProvider);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "删除已保存密钥（待保存）")?.click());
+			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
+			expect(providerBaseUrlWarning()).toBeNull();
+		});
+
+		it("R3 从环境变量切回钥匙串、留空 key 并改 Base URL 时提示钥匙串旧 key 会发往新域名", async () => {
+			mockSingleProvider(environmentTextProvider);
+			await renderSettings();
+			await selectCredentialSource("system_credential_store");
+			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
+			expect(providerBaseUrlWarning()).toBe("钥匙串中已存的 key 会发往新域名，建议同时替换 Key");
+		});
+
+		it("R3 环境变量来源只按环境变量判断，不用钥匙串的 credentialStored", async () => {
+			mockSingleProvider({
+				...environmentTextProvider,
+				credentialConfigured: false,
+				credentialTail: null,
+				credentialStored: true,
+				credentialStatusMessage: "未设置环境变量 KANBAN_MODEL_PROVIDER_KEYCHAIN_TEXT_API_KEY",
+			});
+			await renderSettings();
+			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
+			expect(providerBaseUrlWarning()).toBeNull();
+			mockSingleProvider(environmentTextProvider);
+			await renderSettings(false);
+			await renderSettings();
+			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
+			expect(providerBaseUrlWarning()).toBe(
+				"环境变量中的 key（如已设置）会发往新域名；保存后不会自动测试，请确认新端点可信",
+			);
+		});
+
+		it("R6 API Key 只输入空白时不标记改动、不让测试结果失效", async () => {
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "测试连接")?.click());
+			await startReplacingSavedKey();
+			await changeInput("API Key", "   ", "语言模型");
+			expect(runStateText()).toContain("连接正常");
+			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(false);
+			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
+			await changeInput("API Key", "sk-test-only-real", "语言模型");
+			await changeInput("API Key", "", "语言模型");
+			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
+		});
+
+		const providerIdProblem = () =>
+			languageEditor()?.querySelector("[data-provider-id-problem]")?.textContent ?? null;
+		/** Provider ID 只在「高级连接设置」里可编辑：主区不得出现 ID 输入框。 */
+		const advancedProviderIdInput = () => {
+			const inputs = Array.from(languageEditor()?.querySelectorAll("label") ?? [])
+				.filter((label) => label.textContent?.trim().startsWith("Provider ID"))
+				.map((label) => label.querySelector("input"));
+			expect(inputs).toHaveLength(1);
+			const input = inputs[0];
+			expect(input?.closest("details")?.querySelector("summary")?.textContent).toBe("高级连接设置");
+			return input ?? null;
+		};
+		async function typeAdvancedProviderId(value: string) {
+			const input = advancedProviderIdInput();
+			if (!input) throw new Error("缺少高级设置里的 Provider ID 输入框");
+			await act(async () => {
+				Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+				input.dispatchEvent(new Event("input", { bubbles: true }));
+			});
+		}
+		const zodProviderIdIssueMessage = JSON.stringify([
+			{
+				origin: "string",
+				code: "invalid_format",
+				format: "regex",
+				pattern: "/^[a-z0-9-]+$/u",
+				path: ["profile", "modelProviderId"],
+				message: "Invalid string: must match pattern /^[a-z0-9-]+$/u",
+			},
+		]);
+
+		it.each(["My-Provider", "my_provider", "my provider"])(
+			"Provider ID「%s」不合规：显示中文说明并禁用单存与整窗 Save",
+			async (invalidId) => {
+				const onOpenChange = vi.fn();
+				await renderSettings(true, onOpenChange);
+				await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+				await typeAdvancedProviderId(invalidId);
+				expect(providerIdProblem()).toContain("只能包含小写字母、数字和连字符（-），例如 my-openai");
+				expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
+				await act(async () => findButtonByText(document.body, "Save")?.click());
+				expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+				expect(onOpenChange).not.toHaveBeenCalled();
+				expect(document.body.textContent).toContain(
+					"档案「新语言模型服务」的 Provider ID 只能包含小写字母、数字和连字符（-），例如 my-openai",
+				);
+			},
+		);
+
+		it("Provider ID 一键规范化，不静默改写输入", async () => {
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await typeAdvancedProviderId("My_Open AI!");
+			const providerIdInput = advancedProviderIdInput();
+			expect(providerIdInput?.value).toBe("My_Open AI!");
+			await act(async () => findButtonByText(document.body, "改为 my-open-ai")?.click());
+			expect(providerIdInput?.value).toBe("my-open-ai");
+			expect(providerIdProblem()).toBeNull();
+			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(false);
+		});
+
+		const providerIdLine = () => languageEditor()?.querySelector("[data-provider-id-line]")?.textContent ?? null;
+
+		it("新建自定义档案按显示名称就地生成 ID：丢弃中文，空则回退 provider-N", async () => {
+			mockSingleProvider(keychainTextProvider);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			expect(providerIdLine()).toBe("ID：provider-2");
+			await changeInput("显示名称", "我的 OpenAI", "语言模型");
+			expect(providerIdLine()).toBe("ID：openai");
+			await changeInput("显示名称", "我的接口", "语言模型");
+			expect(providerIdLine()).toBe("ID：provider-2");
+			await changeInput("显示名称", "My_Gateway 2", "语言模型");
+			expect(providerIdLine()).toBe("ID：my-gateway-2");
+		});
+
+		it("与已有 ID 冲突时加后缀；手动改过 ID 后不再跟随显示名称", async () => {
+			mockSingleProvider(keychainTextProvider);
+			await renderSettings();
+			await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+			await changeInput("显示名称", "Keychain Text", "语言模型");
+			expect(providerIdLine()).toBe("ID：keychain-text-2");
+			await typeAdvancedProviderId("my-custom-id");
+			await changeInput("显示名称", "Another Name", "语言模型");
+			expect(providerIdLine()).toBe("ID：my-custom-id");
+		});
+
+		it("主编辑区不出现 ID 输入框，已保存档案的 ID 在高级设置里也不可编辑", async () => {
+			await renderSettings();
+			expect(advancedProviderIdInput()?.disabled).toBe(true);
+		});
+
+		const testModelHint = () => languageEditor()?.querySelector("[data-provider-test-model]")?.textContent ?? null;
+		function mockProviderWithRoute(defaultModelId: string | undefined, routedModelId: string | null) {
+			notificationSettingsMocks.getSettings.mockResolvedValue({
+				settings: savedNotificationSettings,
+				providers: [{ ...keychainTextProvider, defaultModelId }],
+				auxiliaryAi: {
+					...sharedRoutePreferringKeychainText,
+					sharedRoute: {
+						preferred: { modelProviderId: "keychain-text", modelId: routedModelId, reasoning: "kanban_default" },
+						fallback: null,
+					},
+				},
+			});
+		}
+
+		it("没有默认模型时按用途路由显示将测试的模型，并在保存后自动测试", async () => {
+			mockProviderWithRoute(undefined, "routed-model");
+			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
+				ok: true,
+				provider: { ...keychainTextProvider, ...profile, defaultModelId: undefined, credentialConfigured: true },
+			}));
+			await renderSettings();
+			expect(testModelHint()).toBe("将测试：routed-model（来源：用途路由）");
+			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(false);
+			await changeInput("显示名称", "改名触发保存", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledWith({ modelProviderId: "keychain-text" });
+		});
+
+		it("路由未指定模型时回退默认模型", async () => {
+			mockProviderWithRoute("text-model", null);
+			await renderSettings();
+			expect(testModelHint()).toBe("将测试：text-model（来源：默认模型）");
+		});
+
+		it("推算不出模型时禁用测试连接并提示", async () => {
+			mockProviderWithRoute(undefined, null);
+			await renderSettings();
+			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(true);
+			expect(testModelHint()).toBe(
+				"没有可测试的模型：请填写「默认文本模型」，或在「语言模型用途」里为该 Provider 选择模型",
+			);
+		});
+
+		it("后端返回 zod 校验错误时，单存与整窗 Save 都显示中文而非 JSON", async () => {
+			notificationSettingsMocks.saveProvider.mockRejectedValue(new Error(zodProviderIdIssueMessage));
+			await renderSettings();
+			await changeInput("显示名称", "触发后端校验", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			expect(runStateText()).toBe("保存失败：Provider ID：只能包含小写字母、数字和连字符（-），例如 my-openai");
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(document.body.textContent).toContain(
+				"档案「触发后端校验（keychain-text）」保存失败：Provider ID：只能包含小写字母、数字和连字符（-），例如 my-openai",
+			);
+			expect(document.body.textContent).not.toContain("invalid_format");
+			expect(document.body.textContent).not.toContain('"path"');
+		});
+
+		it("F13 环境变量名取后端下发的字段", async () => {
+			mockSingleProvider({
+				...environmentTextProvider,
+				credentialEnvironmentVariableName: "BACKEND_PROVIDED_VARIABLE",
+			});
+			await renderSettings();
+			expect(languageEditor()?.textContent).toContain("BACKEND_PROVIDED_VARIABLE");
+		});
+	});
+
 	it("没有 Provider 时两组分别显示空状态，浏览器语音无需创建凭据", async () => {
 		notificationSettingsMocks.getSettings.mockResolvedValue({
 			settings: { ...savedNotificationSettings, speechProvider: "browser", notificationSpeechBinding: null },
@@ -1090,6 +1758,7 @@ describe("RuntimeSettingsDialog", () => {
 		await act(async () => findButtonByText(document.body, "试听已保存设置（产生 API 费用）")?.click());
 		expect(notificationSettingsMocks.previewSpeech).toHaveBeenCalledTimes(1);
 		expect(notificationSettingsMocks.saveSettings).not.toHaveBeenCalled();
+		await startReplacingSavedKey();
 		await changeInput("API Key", "test-only-replacement");
 		await selectValue("Provider 类型", "language_model");
 		await selectValue("编辑语言模型 provider", "0");
@@ -1106,6 +1775,8 @@ describe("RuntimeSettingsDialog", () => {
 		expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
 		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
 		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+		await confirmOverwrite();
 		expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledTimes(2);
 		expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
 			expect.objectContaining({ apiKey: "test-only-replacement" }),
@@ -1438,6 +2109,7 @@ describe("RuntimeSettingsDialog", () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);
 		await selectValue("Provider 类型", "speech");
+		await startReplacingSavedKey();
 		await changeInput("API Key", "test-only-retry");
 		notificationSettingsMocks.saveProvider.mockRejectedValueOnce(new Error("系统钥匙串不可用"));
 		const pressSubmit = async (options: KeyboardEventInit) => {
@@ -1450,11 +2122,13 @@ describe("RuntimeSettingsDialog", () => {
 			);
 		};
 		await pressSubmit({ metaKey: true });
+		await confirmOverwrite();
 		expect(onOpenChange).not.toHaveBeenCalled();
 		expect(useRuntimeConfigSaveMock).not.toHaveBeenCalled();
 		expect(document.body.textContent).toContain("保存未完成，草稿已保留");
 		expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("test-only-retry");
 		await pressSubmit({ ctrlKey: true });
+		await confirmOverwrite();
 		expect(onOpenChange).toHaveBeenCalledWith(false);
 	});
 
@@ -1488,9 +2162,11 @@ describe("RuntimeSettingsDialog", () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);
 		await selectValue("Provider 类型", "speech");
+		await startReplacingSavedKey();
 		await changeInput("API Key", "test-only-partial-save");
 		useRuntimeConfigSaveMock.mockResolvedValueOnce(false);
 		await act(async () => findButtonByText(document.body, "Save")?.click());
+		await confirmOverwrite();
 		expect(onOpenChange).not.toHaveBeenCalled();
 		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
 		await act(async () => findButtonByText(document.body, "Save")?.click());

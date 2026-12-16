@@ -1,4 +1,7 @@
-import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
+import {
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	resolveMainTaskConversationSessionSummary,
+} from "@runtime-session-activity";
 import type { TaskCardBusinessProps } from "@/components/task-card-body";
 import { collectStableTaskConversationSessionActivityPresentationObservations } from "@/components/task-conversation-session-activity-presentation-observation-cache";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
@@ -120,9 +123,17 @@ export function buildTaskCardBusinessProps({
 						: [],
 			),
 		selected,
-		// backlog 与 in_progress 两列可启动；「in_progress 且已有活会话时不显示启动按钮」由卡体自己再判一层。
+		// backlog 与 in_progress 两列可启动；跨实例认领且主会话降级为 fresh_session/no_session 停在 review/validation 时
+		// 也允许就地启动带交接材料的新主会话；「已有活会话时不显示启动按钮」由卡体自己再判一层。
 		onStart:
-			!isWithheldByPeerTransfer && (isBacklog || (isInProgress && !isShelved)) ? handlers.onStartTask : undefined,
+			!isWithheldByPeerTransfer &&
+			(isBacklog ||
+				(isInProgress && !isShelved) ||
+				((isReview || isValidation) &&
+					!isShelved &&
+					isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card)))
+				? handlers.onStartTask
+				: undefined,
 		onMoveToTrash: !isShelved && isArchivableIntoDone ? handlers.onMoveToTrashTask : undefined,
 		onMoveToValidation: !isShelved && isReview ? handlers.onMoveToValidationTask : undefined,
 		// 把卡放进 Review：In Progress 卡是交还回合（卡死/空闲会话的兜底入口），Validation 卡是撤回验证这一步。

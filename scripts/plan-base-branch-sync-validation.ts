@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -16,9 +16,18 @@ import {
 	resolveCanonicalMainRepositoryRoot,
 } from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import {
-	readMainlineTrainRunRecord,
-	readMainlineTrainWatermarks,
-} from "../src/mainline-test-train/mainline-test-train-watermark-store";
+	collectPendingFirstParentCoverage,
+	computeReverifySnapshotKey,
+	deriveMainlineHealthAssessment,
+	evaluateStrongFixSignalSinceFailedRun,
+	readReverifyBudgetStoreDetailed,
+	readTriageReportForRunStrict,
+} from "../src/mainline-test-train/mainline-test-train-health-and-reverify";
+import {
+	inspectLaunchdRuntimeMetadata,
+	readMainlineTrainRunTelemetrySidecar,
+} from "../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
+import { readPlatformMainlineTrainStateDetailed } from "../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	formatNativeRuntimeAbiFailureMessage,
 	probeExternalNodeExecutableAbi,
@@ -183,6 +192,24 @@ interface CandidateSnapshotCapture {
 	policySha256: string;
 }
 
+function collectAllLiveRootTestFiles(repoRoot: string): string[] {
+	const testRoot = join(repoRoot, "test");
+	const results: string[] = [];
+	const walk = (dirPath: string): void => {
+		if (!existsSync(dirPath)) return;
+		for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+			if (entry.name === "node_modules" || entry.name === "dist") continue;
+			const fullPath = join(dirPath, entry.name);
+			if (entry.isDirectory()) walk(fullPath);
+			else if (entry.isFile() && /\.test\.ts$/u.test(entry.name)) {
+				results.push(relative(repoRoot, fullPath).replaceAll("\\", "/"));
+			}
+		}
+	};
+	walk(testRoot);
+	return results.sort();
+}
+
 function captureCandidateSnapshot(repoRoot: string, baseRef: string, policyPath: string): CandidateSnapshotCapture {
 	if (!existsSync(policyPath)) {
 		throw new Error(`找不到基线列车策略文件：${policyPath}`);
@@ -280,7 +307,8 @@ async function main(): Promise<void> {
 
 	const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
 	const mainRepositoryRoot = resolveCanonicalMainRepositoryRoot(repoRoot, gitCommonDirectory);
-	const runtimeEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: "root" });
+	// 主线健康度与复验预算统一以规范主仓库根计算根/Web 环境指纹，避免仅候选卡改 lockfile 误判主线环境已变化
+	const runtimeEnv = computeValidationRuntimeEnvironment(mainRepositoryRoot, { dependencyScope: "root" });
 
 	// 前后双采候选快照（含策略文件 SHA 与完整 porcelain 行），防止规划期间 HEAD/baseRef/工作树/策略切换导致影响面分析失配
 	const snapshotBefore = captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
@@ -292,13 +320,74 @@ async function main(): Promise<void> {
 	const policy = mainlineTestTrainPolicyFileSchema.parse(JSON.parse(snapshotAfter.rawPolicyText));
 	const policySha256 = snapshotAfter.policySha256;
 
-	const watermarks = await readMainlineTrainWatermarks({
+	const detailedState = await readPlatformMainlineTrainStateDetailed({
 		gitCommonDirectory,
 		baseRef: args.baseRef,
+		platformKey: runtimeEnv.platformKey,
 	});
-	const watermark = watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null;
-	const latestRunId = watermarks?.latestRunIdByPlatform[runtimeEnv.platformKey] ?? null;
-	const latestRun = latestRunId ? await readMainlineTrainRunRecord({ gitCommonDirectory, runId: latestRunId }) : null;
+	const watermark = detailedState.slot.kind === "valid" ? detailedState.slot.value.watermark : null;
+	const latestRun = detailedState.latestRun?.kind === "valid" ? detailedState.latestRun.value : null;
+	const latestRunTelemetry = latestRun
+		? await readMainlineTrainRunTelemetrySidecar({ gitCommonDirectory, runId: latestRun.runId })
+		: null;
+	const latestTriageReport = latestRun ? await readTriageReportForRunStrict(latestRun) : null;
+	const fixedBaseTreeOid = snapshotAfter.fixedBaseCommitSha
+		? runGitCaptureOptional(mainRepositoryRoot, [
+				"rev-parse",
+				"--verify",
+				`${snapshotAfter.fixedBaseCommitSha}^{tree}`,
+			])
+		: null;
+	const pendingCoverage = collectPendingFirstParentCoverage({
+		repositoryPath: mainRepositoryRoot,
+		lastGreenCommitSha: watermark?.lastGreenCommitSha ?? null,
+		targetCommitSha: snapshotAfter.fixedBaseCommitSha,
+	});
+	const fixSignalEvidence =
+		latestRun?.status === "failed" && snapshotAfter.fixedBaseCommitSha
+			? evaluateStrongFixSignalSinceFailedRun({
+					repositoryPath: mainRepositoryRoot,
+					failedRun: latestRun,
+					targetCommitSha: snapshotAfter.fixedBaseCommitSha,
+					currentRootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
+					latestRunTelemetry,
+					currentLaunchdRuntime: inspectLaunchdRuntimeMetadata(),
+				})
+			: null;
+	const webRuntimeEnv = existsSync(join(mainRepositoryRoot, "web-ui", "package.json"))
+		? computeValidationRuntimeEnvironment(mainRepositoryRoot, { dependencyScope: "web" })
+		: null;
+	const budgetRead = await readReverifyBudgetStoreDetailed({
+		gitCommonDirectory,
+		baseRef: args.baseRef,
+		platformKey: runtimeEnv.platformKey,
+	});
+	const budgetKey =
+		fixedBaseTreeOid !== null
+			? computeReverifySnapshotKey({
+					gitCommonDirectory,
+					baseRef: args.baseRef,
+					platformKey: runtimeEnv.platformKey,
+					targetTreeOid: fixedBaseTreeOid,
+					rootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
+					webEnvironmentKeySha256: webRuntimeEnv?.environmentKeySha256 ?? null,
+				})
+			: null;
+	const mainlineHealth = deriveMainlineHealthAssessment({
+		currentBaseCommitSha: snapshotAfter.fixedBaseCommitSha,
+		currentBaseTreeOid: fixedBaseTreeOid,
+		watermark,
+		latestRun,
+		latestRunTelemetry,
+		latestTriageReport,
+		stateIntegrityCorruptedReason: detailedState.corruptedReason,
+		pendingCoverage,
+		fixSignalEvidence,
+		reverifyBudgetEntry:
+			budgetRead.kind === "valid" && budgetKey ? (budgetRead.value.entries[budgetKey] ?? null) : null,
+		reverifyBudgetCorrupted: budgetRead.kind === "corrupted",
+		redRecoveryPolicy: policy.redRecoveryPolicy,
+	});
 
 	const activeTrainLockPresent = hasLiveMainlineTrainOrCoordinatorOwner({
 		gitCommonDirectory,
@@ -328,6 +417,8 @@ async function main(): Promise<void> {
 			cpuArch: runtimeEnv.cpuArch,
 			watermark,
 			latestRun,
+			stateIntegrityCorruptedReason: detailedState.corruptedReason,
+			mainlineHealth,
 			activeTrainLockPresent,
 			launchdAgentLoaded,
 			allowBootstrapTrigger: args.allowBootstrapTrigger,
@@ -337,6 +428,7 @@ async function main(): Promise<void> {
 		webRuntimeDependencyGraph: webRuntimeGraph.dependencyToDirectEntries,
 		npmExecutablePath,
 		worktreeRootPath: repoRoot,
+		allLiveRootTestFiles: collectAllLiveRootTestFiles(repoRoot),
 		ledgerId: args.ledgerId ?? undefined,
 		requireFull: args.requireFull,
 		highSemanticConflict: args.highSemanticConflict,

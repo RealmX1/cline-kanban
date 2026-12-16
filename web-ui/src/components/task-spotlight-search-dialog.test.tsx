@@ -48,6 +48,11 @@ function createControllerStub(overrides: Partial<TaskSpotlightSearchController> 
 		},
 		fieldVisibility: DEFAULT_TASK_SPOTLIGHT_SEARCH_RESULT_ROW_FIELD_VISIBILITY,
 		toggleFieldVisibility: () => {},
+		includeOtherDevices: true,
+		setIncludeOtherDevices: () => {},
+		hasOtherDevices: false,
+		unavailableDeviceNames: [],
+		isTaskLookupUnavailable: false,
 		includeOtherProjects: false,
 		setIncludeOtherProjects: () => {},
 		crossProjectStatus: "idle",
@@ -123,6 +128,16 @@ function registerDialogTestHarness(): {
 
 describe("TaskSpotlightSearchDialog viewport adaptation", () => {
 	const { renderDialog } = registerDialogTestHarness();
+	it("设备开关独立，显示摘要范围和部分不可用状态", async () => {
+		const setIncludeOtherDevices = vi.fn();
+		await renderDialog({ hasOtherDevices: true, unavailableDeviceNames: ["ws-a"], setIncludeOtherDevices });
+		const button = document.getElementById("task-spotlight-include-other-devices");
+		expect(button?.getAttribute("aria-checked")).toBe("true");
+		expect(queryDialogContent()?.textContent).toContain("同仓设备");
+		expect(queryDialogContent()?.textContent).toContain("ws-a");
+		await act(async () => button?.click());
+		expect(setIncludeOtherDevices).toHaveBeenCalledWith(false);
+	});
 
 	it("keeps the desktop dialog top-aligned with keyboard hints and no close button", async () => {
 		await renderDialog();

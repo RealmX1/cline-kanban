@@ -4,6 +4,7 @@ import {
 	isParkedAwaitingDispatchedBackgroundWork,
 	isSessionInterruptedMidWork,
 	isSessionReadyForUserOrOrchestratorReview,
+	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
 	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
 	resolveLastAgentConversationUserHandoffObservation,
@@ -587,7 +588,8 @@ export function useBoardInteractions({
 			},
 		): Promise<void> => {
 			const { board } = latestBoardInteractionStateRef.current;
-			if (!currentProjectId || !findCardSelection(board, taskId)) {
+			const selection = findCardSelection(board, taskId);
+			if (!currentProjectId || !selection) {
 				if (options?.taskCommentToAppendWhenMovingIntoDone) throw new Error("任务已不在当前项目中，未提交评论。");
 				return;
 			}
@@ -597,6 +599,7 @@ export function useBoardInteractions({
 			const result = await moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThroughRuntime({
 				workspaceId: currentProjectId,
 				taskId,
+				expectedTaskIncarnationCreatedAtEpochMs: selection.card.createdAt,
 				...(options?.taskCommentToAppendWhenMovingIntoDone
 					? { taskCommentToAppendWhenMovingIntoDone: options.taskCommentToAppendWhenMovingIntoDone }
 					: {}),
@@ -779,7 +782,9 @@ export function useBoardInteractions({
 			// 人在知情下的选择，所以它在 task-card-body 里另要求正面证据（resolveTaskAgentSessionLaunchHistoryEvidence）。
 			// 判据与服务端 start procedure 共用（isTaskCardMainSessionNeverSuccessfullyLaunched）。
 			if (
-				selection.column.id === "in_progress" &&
+				(selection.column.id === "in_progress" ||
+					((selection.column.id === "review" || selection.column.id === "validation") &&
+						isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(selection.card))) &&
 				isTaskCardMainSessionNeverSuccessfullyLaunched(
 					selection.card,
 					resolveMainTaskConversationSessionSummary(selection.card, sessions),

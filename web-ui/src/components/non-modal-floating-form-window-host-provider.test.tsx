@@ -213,4 +213,47 @@ describe("常驻填写浮窗", () => {
 		);
 		container.remove();
 	});
+
+	it("hasOpenWindow 实时反映指定窗口的打开与关闭状态", async () => {
+		const hostRef: { current: ReturnType<typeof useNonModalFloatingFormWindowHost> } = { current: null };
+		const closeRef: { current: (() => void) | null } = { current: null };
+		function App() {
+			const host = useNonModalFloatingFormWindowHost();
+			hostRef.current = host;
+			return (
+				<button
+					type="button"
+					onClick={() =>
+						host?.openWindow({
+							formKind: "task-editor",
+							instanceIdentity: "single-task-creation-session",
+							ownership: { workspaceId: "project-a" },
+							render: (session) => {
+								closeRef.current = session.close;
+								return <div data-test-window="create">create</div>;
+							},
+						})
+					}
+				>
+					打开创建窗
+				</button>
+			);
+		}
+		const container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+		await act(async () =>
+			root.render(
+				<NonModalFloatingFormWindowHostProvider>
+					<App />
+				</NonModalFloatingFormWindowHostProvider>,
+			),
+		);
+		expect(hostRef.current?.hasOpenWindow("task-editor", "single-task-creation-session")).toBe(false);
+		await act(async () => container.querySelector("button")?.click());
+		expect(hostRef.current?.hasOpenWindow("task-editor", "single-task-creation-session")).toBe(true);
+		expect(hostRef.current?.hasOpenWindow("task-editor", "other-window")).toBe(false);
+		await act(async () => closeRef.current?.());
+		expect(hostRef.current?.hasOpenWindow("task-editor", "single-task-creation-session")).toBe(false);
+		container.remove();
+	});
 });

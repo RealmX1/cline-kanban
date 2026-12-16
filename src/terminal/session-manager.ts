@@ -7851,19 +7851,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 让位，直到预算耗尽（agent_awaiting_user_decision_timeout）；被看板回收后经陈旧会话自动续跑接回的
 		// 会话也因此永远等不到排队消息。ACP 侧续跑开局同样是 "hook"，两条通道一致。
 		// 真正在等人拍板的情形另行保留：question / plan_review / permission 由下方 carry-forward 跨恢复保留。
-		// Codex 的 question 选择器随旧进程消失、不能原样保留。带恢复效果的续跑（原 resumeFromTrash 一族：
+		// Codex 与 Antigravity 的 question 选择器随旧进程消失、不能原样保留。带恢复效果的续跑（原 resumeFromTrash 一族：
 		// 用户重启、Done 重开、陈旧会话自动续跑、回收唤醒）沿用旧行为降为 "attention"（needs_input）——问题仍在
 		// 对话历史里等人回答，不能让一条后台消息被 agent 当成对它提问的答复；其余续跑与旧行为一致，开局 review。
-		const startsWithCodexQuestionDowngradedToNeedsInput =
+		const questionSelectorDoesNotSurviveProcessRestart =
+			request.agentId === "codex" || request.agentId === "antigravity";
+		const startsWithNonSurvivingQuestionDowngradedToNeedsInput =
 			startsWithoutSendingNewPrompt &&
 			armsRestorationContinuationGuard &&
-			request.agentId === "codex" &&
+			questionSelectorDoesNotSurviveProcessRestart &&
 			userTurnKindBeforeAgentConversationRestoration === "question";
 		const startWithoutPromptReviewReason: RuntimeTaskSessionReviewReason =
-			startsWithCodexQuestionDowngradedToNeedsInput ? "attention" : "hook";
+			startsWithNonSurvivingQuestionDowngradedToNeedsInput ? "attention" : "hook";
 		const pendingUserDecisionKindPreservedAcrossRestoration =
 			startsWithoutSendingNewPrompt &&
-			((userTurnKindBeforeAgentConversationRestoration === "question" && request.agentId !== "codex") ||
+			((userTurnKindBeforeAgentConversationRestoration === "question" &&
+				!questionSelectorDoesNotSurviveProcessRestart) ||
 				userTurnKindBeforeAgentConversationRestoration === "plan_review" ||
 				userTurnKindBeforeAgentConversationRestoration === "permission")
 				? userTurnKindBeforeAgentConversationRestoration
@@ -8298,6 +8301,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (active.workspaceTrustBuffer !== null && hasAntigravityWorkspaceTrustPrompt(active.workspaceTrustBuffer)) {
 			return false;
 		}
+		if (active.antigravityPendingAskQuestionAnchor != null) {
+			return false;
+		}
 		if (!active.antigravityNativeConversationObserved) {
 			return active.antigravityStartupContext?.composerReady === true;
 		}
@@ -8448,7 +8454,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		if (
 			(status.nativeSessionId !== undefined && status.nativeSessionId !== previousNativeSessionId) ||
-			(status.terminalState === "idle" && !hasActiveAntigravityNativeBackgroundWork(status.backgroundWork)) ||
+			status.terminalState === "idle" ||
 			status.terminalState === "error" ||
 			status.terminalState === "permission" ||
 			status.terminalState === "authenticating" ||
@@ -11255,25 +11261,34 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return null;
 		}
 		const before = entry.summary;
-		// 单调累积已观测步骤与推进水位，防止跨批乱序或重复补写把已作答的 ask_question 重新打开。
-		active.antigravityHighestObservedStepIndex = Math.max(
-			active.antigravityHighestObservedStepIndex ?? -1,
-			input.tailStep.highestStepIndex,
-		);
-		if (input.tailStep.highestTurnProgressionStepIndex !== null) {
-			active.antigravityHighestTurnProgressionStepIndex =
-				active.antigravityHighestTurnProgressionStepIndex != null
-					? Math.max(
-							active.antigravityHighestTurnProgressionStepIndex,
-							input.tailStep.highestTurnProgressionStepIndex,
-						)
-					: input.tailStep.highestTurnProgressionStepIndex;
+		if (input.tailStep.observedStepIndexRewind) {
+			// agy rewind 会复用较小 step_index：必须重置单调水位与旧问题锚点，否则新提问会被旧水位误判已闭合。
+			active.antigravityHighestObservedStepIndex = input.tailStep.highestStepIndex;
+			active.antigravityHighestTurnProgressionStepIndex = input.tailStep.highestTurnProgressionStepIndex;
+			active.antigravityObservedTailStepIndices = [...input.tailStep.observedStepIndices].slice(-64);
+			active.antigravityPendingAskQuestionAnchor = null;
+			active.deferredAntigravityPendingAskQuestion = null;
+		} else {
+			// 单调累积已观测步骤与推进水位，防止跨批乱序或重复补写把已作答的 ask_question 重新打开。
+			active.antigravityHighestObservedStepIndex = Math.max(
+				active.antigravityHighestObservedStepIndex ?? -1,
+				input.tailStep.highestStepIndex,
+			);
+			if (input.tailStep.highestTurnProgressionStepIndex !== null) {
+				active.antigravityHighestTurnProgressionStepIndex =
+					active.antigravityHighestTurnProgressionStepIndex != null
+						? Math.max(
+								active.antigravityHighestTurnProgressionStepIndex,
+								input.tailStep.highestTurnProgressionStepIndex,
+							)
+						: input.tailStep.highestTurnProgressionStepIndex;
+			}
+			const mergedSteps = new Set<number>(active.antigravityObservedTailStepIndices ?? []);
+			for (const stepIndex of input.tailStep.observedStepIndices) mergedSteps.add(stepIndex);
+			active.antigravityObservedTailStepIndices = Array.from(mergedSteps)
+				.sort((left, right) => left - right)
+				.slice(-64);
 		}
-		const mergedSteps = new Set<number>(active.antigravityObservedTailStepIndices ?? []);
-		for (const stepIndex of input.tailStep.observedStepIndices) mergedSteps.add(stepIndex);
-		active.antigravityObservedTailStepIndices = Array.from(mergedSteps)
-			.sort((left, right) => left - right)
-			.slice(-64);
 
 		if (
 			active.deferredAntigravityPendingAskQuestion &&
@@ -11327,6 +11342,28 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return cloneSummary(entry.summary);
 		}
 		return null;
+	}
+
+	// 无 command hook 的 harness（如 Antigravity）在后台对账改写待答账本后同步非敏感状态摘要，
+	// 使前端在同态切换新提问或转录延迟刷盘 CANCELED 时立即刷新待答面板。
+	recordAgentRaisedUserQuestionLedgerRevision(
+		taskId: string,
+		revision: string | null,
+		expectedRuntimeSessionIncarnationId?: string | null,
+	): void {
+		const entry = this.entries.get(taskId);
+		if (!entry) return;
+		if (
+			expectedRuntimeSessionIncarnationId &&
+			entry.summary.runtimeSessionIncarnationId !== expectedRuntimeSessionIncarnationId
+		) {
+			return;
+		}
+		const currentRevision = entry.summary.agentRaisedUserQuestionLedgerRevision ?? null;
+		if (currentRevision === revision) return;
+		updateSummary(entry, { agentRaisedUserQuestionLedgerRevision: revision });
+		for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(entry.summary));
+		this.emitSummary(entry.summary);
 	}
 
 	recordHookSubagentLifecycle(
@@ -11527,6 +11564,38 @@ export class TerminalSessionManager implements TerminalSessionService {
 							entry.summary.agentWorkProgressEntries,
 					},
 		);
+		this.emitSummary(summary);
+		return cloneSummary(summary);
+	}
+
+	applyNativePlanSnapshot(
+		taskId: string,
+		snapshot: RuntimeTaskSessionSummary["agentNativePlanSnapshot"],
+	): RuntimeTaskSessionSummary | null {
+		const entry = this.entries.get(taskId);
+		if (!entry) return null;
+		if (
+			snapshot &&
+			(snapshot.owningKanbanTaskConversationSessionId !== taskId ||
+				(snapshot.owningRuntimeSessionIncarnationId != null &&
+					snapshot.owningRuntimeSessionIncarnationId !== entry.summary.runtimeSessionIncarnationId) ||
+				(snapshot.owningNativeConversationSessionId !== null &&
+					snapshot.owningNativeConversationSessionId !==
+						entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId))
+		)
+			return null;
+		const existing = entry.summary.agentNativePlanSnapshot;
+		// 单调水位保护：同原生会话内迟到的旧事件（observedAt 更小）不得覆盖已保存的新计划。
+		if (
+			snapshot &&
+			existing &&
+			existing.owningKanbanTaskConversationSessionId === snapshot.owningKanbanTaskConversationSessionId &&
+			existing.owningNativeConversationSessionId === snapshot.owningNativeConversationSessionId &&
+			snapshot.observedAt < existing.observedAt
+		) {
+			return cloneSummary(entry.summary);
+		}
+		const summary = updateSummary(entry, { agentNativePlanSnapshot: snapshot ?? null });
 		this.emitSummary(summary);
 		return cloneSummary(summary);
 	}
@@ -13345,13 +13414,57 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!entry || !active) {
 			return "no_active_agent_terminal_session";
 		}
-		const boxGrammar = resolveTerminalInputBoxGrammar(entry.summary.agentId);
 		const mirror = entry.terminalStateMirror;
+		// 每次读屏都跨 await：期间会话可能退出或被 refresh 换代，结论必须作废而不是拿旧屏硬答。
+		const isStillSameActiveSession = () => this.entries.get(taskId)?.active === active;
+		if (entry.summary.agentId === "antigravity") {
+			if (!mirror) {
+				return "agent_terminal_input_box_structure_not_modeled";
+			}
+			const isInNonQuestionModalConfirmation = () =>
+				active.antigravityLastTerminalState === "permission" ||
+				active.antigravityLastTerminalState === "authenticating" ||
+				active.antigravityLastTerminalState === "reviewing";
+			// Antigravity 不加入通用 boxGrammar；双重确证「标题已回到 idle 且无活跃 ask_question 锚点」
+			// 与「光标严格位于边框输入框内部」，防止把选择器里的 > 选项行误判为空输入框；
+			// 若会话已切入 permission / authenticating / reviewing，则立刻中止、绝不误发 Esc。
+			return await dismissAgentUserQuestionSelectorUntilTerminalInputBoxVisible({
+				isTerminalInputBoxVisibleOnScreen: async () => {
+					if (!isStillSameActiveSession() || isInNonQuestionModalConfirmation()) {
+						return null;
+					}
+					if (
+						active.antigravityLastTerminalState !== "idle" ||
+						active.antigravityPendingAskQuestionAnchor != null
+					) {
+						return false;
+					}
+					const screenSnapshot = await mirror.getScreenSnapshot({ includeDimmedTextColumnRanges: true });
+					if (!isStillSameActiveSession() || isInNonQuestionModalConfirmation()) {
+						return null;
+					}
+					if (
+						active.antigravityLastTerminalState !== "idle" ||
+						active.antigravityPendingAskQuestionAnchor != null
+					) {
+						return false;
+					}
+					return readAntigravityTerminalComposerOccupancy(screenSnapshot) !== "unreadable";
+				},
+				writeEscapeKeyIntoAgentTerminal: () => {
+					if (!isStillSameActiveSession() || isInNonQuestionModalConfirmation()) {
+						return false;
+					}
+					return this.writeAdmittedTaskTerminalBytes(taskId, active, "new_task_input", "\u001b");
+				},
+				waitMilliseconds: (milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
+				now,
+			});
+		}
+		const boxGrammar = resolveTerminalInputBoxGrammar(entry.summary.agentId);
 		if (!boxGrammar || !mirror) {
 			return "agent_terminal_input_box_structure_not_modeled";
 		}
-		// 每次读屏都跨 await：期间会话可能退出或被 refresh 换代，结论必须作废而不是拿旧屏硬答。
-		const isStillSameActiveSession = () => this.entries.get(taskId)?.active === active;
 		return await dismissAgentUserQuestionSelectorUntilTerminalInputBoxVisible({
 			isTerminalInputBoxVisibleOnScreen: async () => {
 				if (!isStillSameActiveSession()) {
