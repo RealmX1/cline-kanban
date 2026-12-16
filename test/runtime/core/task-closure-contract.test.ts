@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+	isTaskClosureOperationProgressActive,
+	isTaskClosureOrReopeningOperationActive,
+	isTaskReopeningOperationActive,
 	resolveTaskClosureOutcomeForBoardColumn,
 	taskClosureDetailsSchema,
 } from "../../../src/core/task-closure-contract";
@@ -43,5 +46,53 @@ describe("任务结案结果", () => {
 		});
 		expect(result.outcome).toBe("plan_retired");
 		expect(result.acceptedDeliverables).toHaveLength(1);
+	});
+	it("结案与重开活跃态判据排除 completed/cancelled 终态并保留全部进行中阶段", () => {
+		for (const activePhase of [
+			"preserving",
+			"preservation_waiting_for_recovery",
+			"archive_verified",
+			"closed_cleanup_pending",
+		] as const) {
+			expect(isTaskClosureOperationProgressActive({ phase: activePhase })).toBe(true);
+		}
+		expect(isTaskClosureOperationProgressActive({ phase: "completed" })).toBe(false);
+		expect(isTaskClosureOperationProgressActive({ phase: "cancelled" })).toBe(false);
+		expect(isTaskClosureOperationProgressActive(null)).toBe(false);
+		expect(isTaskClosureOperationProgressActive(undefined)).toBe(false);
+
+		for (const activeReopenPhase of ["restoring_archive", "resuming_session", "waiting_for_recovery"] as const) {
+			expect(isTaskReopeningOperationActive({ phase: activeReopenPhase })).toBe(true);
+		}
+		expect(isTaskReopeningOperationActive({ phase: "completed" })).toBe(false);
+		expect(isTaskReopeningOperationActive({ phase: "cancelled" })).toBe(false);
+		expect(isTaskReopeningOperationActive(null)).toBe(false);
+		expect(isTaskReopeningOperationActive(undefined)).toBe(false);
+
+		expect(isTaskClosureOrReopeningOperationActive({ progress: { phase: "preserving" } })).toBe(true);
+		expect(
+			isTaskClosureOrReopeningOperationActive({
+				progress: { phase: "cancelled" },
+				reopening: { phase: "restoring_archive" },
+			}),
+		).toBe(true);
+		expect(
+			isTaskClosureOrReopeningOperationActive({
+				progress: { phase: "completed" },
+				reopening: { phase: "waiting_for_recovery" },
+			}),
+		).toBe(true);
+		expect(
+			isTaskClosureOrReopeningOperationActive({
+				progress: { phase: "cancelled" },
+				reopening: { phase: "completed" },
+			}),
+		).toBe(false);
+		expect(
+			isTaskClosureOrReopeningOperationActive({
+				progress: { phase: "completed" },
+				reopening: null,
+			}),
+		).toBe(false);
 	});
 });

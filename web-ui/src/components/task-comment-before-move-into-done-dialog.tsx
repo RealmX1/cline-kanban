@@ -19,6 +19,7 @@ import {
 	useFormPrimaryActionSubmitKeyboardShortcut,
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 import type { TaskCommentBeforeMoveIntoDoneController } from "@/hooks/use-task-comment-before-move-into-done";
+import { isRemotePeerPostDeployVerificationWorkspace } from "@/utils/remote-peer-post-deploy-verification";
 
 export function TaskCommentBeforeMoveIntoDoneDialogForm({
 	controller,
@@ -72,7 +73,9 @@ export function TaskCommentBeforeMoveIntoDoneDialogForm({
 				closureRequestId: request.closureRequestId,
 				expectedTaskUpdatedAtEpochMs: request.expectedTaskUpdatedAtEpochMs,
 				details,
-				selectedArtifactRelativePaths: nonemptyClosureFormLines(draft.selectedArtifactPathsText),
+				selectedArtifactRelativePaths: isRemotePeerPostDeployVerificationWorkspace(request.workspaceId)
+					? []
+					: nonemptyClosureFormLines(draft.selectedArtifactPathsText),
 			});
 			submissionProgress.complete({ currentStageLabel: "结案提交完成" });
 			clearSubmissionProgress();
@@ -113,7 +116,12 @@ export function TaskCommentBeforeMoveIntoDoneDialogForm({
 			<DialogHeader title="结案任务" />
 			<DialogBody className="flex flex-col gap-3">
 				<p className="text-sm text-text-secondary break-words">{request?.taskTitle}</p>
-				<TaskClosureFormFields draft={draft} onChange={setDraft} disabled={submitting} />
+				<TaskClosureFormFields
+					draft={draft}
+					onChange={setDraft}
+					disabled={submitting}
+					workspaceId={request?.workspaceId}
+				/>
 				<label className="flex flex-col gap-2 text-sm text-text-primary">
 					补充评论（可选）
 					<textarea

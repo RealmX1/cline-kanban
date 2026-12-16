@@ -25,6 +25,7 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 	const verification = usePostDeployVerification(props.workspaceId, {
 		pollingEnabled: false,
 		showDeploymentNotifications: false,
+		alwaysLoadActiveGroupDetails: true,
 	});
 	const [board, setBoard] = useState(props.board);
 	const [submitting, setSubmitting] = useState(false);

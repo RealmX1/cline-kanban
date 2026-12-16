@@ -1,3 +1,4 @@
+import { isMoveIntoDoneFailureMessageRejectedByPostDeployVerificationDoneEntryGate } from "@/components/post-deploy-verification/post-deploy-verification-done-entry-gate-precheck";
 import type { UsePostDeployVerificationResult } from "@/hooks/use-post-deploy-verification";
 import type { RuntimePostDeployVerificationDoneEntryClosureRequest } from "@/runtime/types";
 import { moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThroughRuntime } from "@/state/task-card-action-commands-for-any-workspace";
@@ -61,12 +62,20 @@ export async function completeTaskClosureFromBoundFloatingForm(input: {
 				? "web_ui_user_gesture_post_deploy_verification_panel_completion"
 				: "web_ui_user_gesture",
 		});
-		if (result.taskCardActionCommandExecutionOutcome !== "command_completed_by_runtime")
+		if (result.taskCardActionCommandExecutionOutcome !== "command_completed_by_runtime") {
+			// 服务端以 PDV 门禁明确拒绝时，移列从未发生；复位 moveSubmissionAttempted，允许同一浮窗后续进入核对与原因填写。
+			if (
+				result.taskCardActionCommandExecutionOutcome === "command_failed" &&
+				isMoveIntoDoneFailureMessageRejectedByPostDeployVerificationDoneEntryGate(result.commandFailureMessage)
+			) {
+				receipt.moveSubmissionAttempted = false;
+			}
 			throw new Error(
 				result.taskCardActionCommandExecutionOutcome === "command_failed"
 					? result.commandFailureMessage
 					: "该任务另有操作在执行，填写内容已保留，请稍后重试。",
 			);
+		}
 		receipt.moveCompleted = true;
 	}
 	if (receipt.verificationConfirmation) {

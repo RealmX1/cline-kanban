@@ -4,6 +4,14 @@ export function createTaskRelatedPreviewReadCache(now: () => number = Date.now) 
 	const inFlight = new Map<string, Promise<unknown>>();
 	const lastFreshnessTokenByKey = new Map<string, string>();
 	return {
+		invalidateByPrefix(prefix: string): void {
+			for (const key of values.keys()) {
+				if (key.startsWith(prefix)) values.delete(key);
+			}
+			for (const key of inFlight.keys()) {
+				if (key.startsWith(prefix)) inFlight.delete(key);
+			}
+		},
 		invalidateIfFreshnessTokenChanged(key: string, token: string): void {
 			if (lastFreshnessTokenByKey.get(key) === token) return;
 			lastFreshnessTokenByKey.delete(key);

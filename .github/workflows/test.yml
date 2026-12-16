@@ -20,8 +20,10 @@ jobs:
         # 只测 package.json engines 声明支持的版本（>=22，14b3d0da 起）。Node 20 已于 2026-04-30 停止维护，
         # 上游升 engines 时漏删了它的 job，2026-10-05 移除。
         include:
-          - os: ubuntu-latest
-            node-version: 22
+          # 2026-12-16 暂缓冻结 Linux 相关适配与 Linux (ubuntu-latest) CI 管线（ubuntu-latest 已升至 26.04，与当前 Playwright 1.58.2 依赖不兼容）；
+          # 下方 Linux 依赖步骤保留不动以便后续解冻恢复。
+          # - os: ubuntu-latest
+          #   node-version: 22
           # - os: windows-latest
           #   node-version: 22
           - os: macos-latest
@@ -66,6 +68,46 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Compute Playwright version for browser cache
+        id: playwright-version
+        shell: bash
+        run: |
+          echo "version=$(node -p "require('./web-ui/package-lock.json').packages['node_modules/@playwright/test'].version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/Library/Caches/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            npx --prefix web-ui playwright install --with-deps chromium
+          else
+            npx --prefix web-ui playwright install chromium
+          fi
+
+      - name: Install Linux Chromium system deps (on cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true' && runner.os == 'Linux'
+        run: npx --prefix web-ui playwright install-deps chromium
+
+      - name: Packaged browser acceptance
+        run: npm run verify:packaged-browser -- --dist-dir dist --producer github-actions --producer-run-id "${{ github.run_id }}-${{ github.run_attempt }}" --receipt-out "${{ runner.temp }}/packaged-browser-acceptance-receipt-${{ runner.os }}-${{ runner.arch }}.json"
+
+      - name: Upload packaged browser acceptance receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaged-browser-acceptance-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/packaged-browser-acceptance-receipt-${{ runner.os }}-${{ runner.arch }}.json
+          if-no-files-found: ignore
 
       - name: Lint
         run: npm run lint

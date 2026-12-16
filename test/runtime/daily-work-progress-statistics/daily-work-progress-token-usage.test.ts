@@ -1023,6 +1023,93 @@ describe("等效 API 价格", () => {
 				outputTokens: million,
 			}),
 		).toBeCloseTo(15);
+		// OpenAI gpt-6.3-astra：标准档、>272K 长上下文、fast 档与 fast 长上下文四档计价。
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.3-astra",
+				promptSizeClass: "up_to_272k",
+				uncachedInputTokens: million,
+				cacheWriteUnspecifiedInputTokens: million,
+				cacheWrite1hInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo(8 + 10 + 20 + 0.4 + 40);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.3-astra",
+				promptSizeClass: "over_272k",
+				uncachedInputTokens: million,
+				cacheWriteUnspecifiedInputTokens: million,
+				cacheWrite1hInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo(16 + 20 + 40 + 0.8 + 60);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.3-astra",
+				speed: "fast",
+				promptSizeClass: "up_to_272k",
+				uncachedInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo(16 + 0.8 + 80);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.3-astra",
+				speed: "fast",
+				promptSizeClass: "over_272k",
+				uncachedInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo(32 + 1.6 + 120);
+		// OpenAI gpt-6.2-sol / gpt-6.2-astra Ultrafast 档（当前 3× 标准档，2027-03 起待核对调至 6×）。
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.2-sol",
+				speed: "ultrafast",
+				promptSizeClass: "up_to_272k",
+				uncachedInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo((2 + 0.1 + 10) * 3);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.2-sol",
+				speed: "ultrafast",
+				promptSizeClass: "over_272k",
+				uncachedInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo((4 + 0.2 + 15) * 3);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.2-astra",
+				speed: "ultrafast",
+				promptSizeClass: "up_to_272k",
+				uncachedInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo((8 + 40) * 3);
 		// Antigravity 下 Gemini 4（剥离推理档后缀）与 Claude 模型各自路由到对应官方价目。
 		expect(
 			estimateDailyWorkProgressTokenUsageCostUsd({
@@ -1140,6 +1227,53 @@ describe("等效 API 价格", () => {
 				...quantity,
 				modelId: "claude-sonnet-5-5",
 				speed: "fast",
+				outputTokens: 1,
+			}),
+		).toBeNull();
+		// gpt-6.3-astra 官方不提供 ultrafast 档，且 flex 等未收录档位仍标未定价。
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.3-astra",
+				speed: "ultrafast",
+				outputTokens: 1,
+			}),
+		).toBeNull();
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.2-sol",
+				speed: "flex",
+				outputTokens: 1,
+			}),
+		).toBeNull();
+		// RVF F10：显式传入未收录速度档或与模型加速后缀冲突时，不被后缀覆写，一律返回未定价。
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.2-sol-fast",
+				speed: "flex",
+				outputTokens: 1,
+			}),
+		).toBeNull();
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "openai",
+				modelId: "gpt-6.2-sol-ultrafast",
+				speed: "fast",
+				outputTokens: 1,
+			}),
+		).toBeNull();
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "kimi-code",
+				modelId: "k3.1-pro-highspeed",
+				speed: "flex",
 				outputTokens: 1,
 			}),
 		).toBeNull();
@@ -1289,10 +1423,26 @@ describe("回填、来源与范围的边界", () => {
 			["azure", "ultrafast"],
 			["openai", "standard"],
 		]);
+		// gpt-6.2-sol 的 ultrafast 档按当前 3× 标准档促销价估算；未收录档位（如 flex）与自定义 provider 仍返回未定价。
+		const ultrafastRequest = custom.requests[0] as DailyWorkProgressTokenUsageRequest;
 		expect(
 			estimateDailyWorkProgressTokenUsageCostUsd({
-				...(custom.requests[0] as DailyWorkProgressTokenUsageRequest),
+				...ultrafastRequest,
 				providerId: "openai",
+				promptSizeClass: "up_to_100k",
+			}),
+		).toBeCloseTo((ultrafastRequest.uncachedInputTokens * 6 + ultrafastRequest.outputTokens * 30) / 1_000_000);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...ultrafastRequest,
+				providerId: "openai",
+				speed: "flex",
+				promptSizeClass: "up_to_100k",
+			}),
+		).toBeNull();
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...ultrafastRequest,
 				promptSizeClass: "up_to_100k",
 			}),
 		).toBeNull();

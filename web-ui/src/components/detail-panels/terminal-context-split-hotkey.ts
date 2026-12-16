@@ -1,12 +1,18 @@
 import type { TerminalContextSplitViewMode } from "@/resize/terminal-context-split-layout";
 import { shouldIgnoreAgentTerminalRestartHotkey } from "@/terminal/agent-terminal-restart-hotkey-descriptor";
+import { isAltGraphCharacterInputKeyboardEvent } from "@/utils/keyboard-event-alt-graph-detection";
 import { isMacPlatform } from "@/utils/platform";
 
-function isCtrlAltLetterKeyboardEvent(event: KeyboardEvent, letter: string, keyCode: string): boolean {
+function isCtrlAltLetterKeyboardEvent(
+	event: KeyboardEvent,
+	letter: string,
+	keyCode: string,
+	options?: { readonly isMac?: boolean },
+): boolean {
 	if (!event.ctrlKey || !event.altKey || event.metaKey || event.shiftKey) {
 		return false;
 	}
-	if (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) {
+	if (isAltGraphCharacterInputKeyboardEvent(event, options)) {
 		return false;
 	}
 	const normalizedKey = event.key.toLowerCase();
@@ -19,16 +25,22 @@ function isCtrlAltLetterKeyboardEvent(event: KeyboardEvent, letter: string, keyC
  * 终端对开对照开关热键：macOS 显示为 ⌃⌥S，其它平台显示为 Ctrl+Alt+S。
  * 快速在 terminal_only ↔ split 间切换；当前在 context_only 时返回 split。
  */
-export function isTerminalContextSplitToggleKeyboardEvent(event: KeyboardEvent): boolean {
-	return isCtrlAltLetterKeyboardEvent(event, "s", "KeyS");
+export function isTerminalContextSplitToggleKeyboardEvent(
+	event: KeyboardEvent,
+	options?: { readonly isMac?: boolean },
+): boolean {
+	return isCtrlAltLetterKeyboardEvent(event, "s", "KeyS", options);
 }
 
 /**
  * 终端面板内仅摘要文档独显热键：macOS 显示为 ⌃⌥D，其它平台显示为 Ctrl+Alt+D。
  * 在面板内切换 context_only 与前一个非 context_only 视图（不改变宿主全屏态）。
  */
-export function isTerminalContextSoloToggleKeyboardEvent(event: KeyboardEvent): boolean {
-	return isCtrlAltLetterKeyboardEvent(event, "d", "KeyD");
+export function isTerminalContextSoloToggleKeyboardEvent(
+	event: KeyboardEvent,
+	options?: { readonly isMac?: boolean },
+): boolean {
+	return isCtrlAltLetterKeyboardEvent(event, "d", "KeyD", options);
 }
 
 export function formatTerminalContextSplitHotkeyLabel(): string {

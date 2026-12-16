@@ -158,6 +158,28 @@ export const taskClosureOperationProgressSchema = z.object({
 		.optional(),
 });
 export type TaskClosureOperationProgress = z.infer<typeof taskClosureOperationProgressSchema>;
+
+/** 结案进度是否仍处于活跃（非终态）阶段；completed 与 cancelled 为终态，仅保留供历史与面板展示。 */
+export function isTaskClosureOperationProgressActive(
+	progress: Pick<TaskClosureOperationProgress, "phase"> | null | undefined,
+): boolean {
+	return Boolean(progress && progress.phase !== "completed" && progress.phase !== "cancelled");
+}
+
+/** 重开操作是否仍处于活跃（非终态）阶段；completed 与 cancelled 为终态。 */
+export function isTaskReopeningOperationActive(reopening: { phase: string } | null | undefined): boolean {
+	return Boolean(reopening && reopening.phase !== "completed" && reopening.phase !== "cancelled");
+}
+
+/** 单个结案或重开操作记录是否仍处于活跃（非终态）阶段。 */
+export function isTaskClosureOrReopeningOperationActive(operation: {
+	progress: Pick<TaskClosureOperationProgress, "phase">;
+	reopening?: { phase: string } | null;
+}): boolean {
+	return (
+		isTaskClosureOperationProgressActive(operation.progress) || isTaskReopeningOperationActive(operation.reopening)
+	);
+}
 export const taskClosureHistoryRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite(),

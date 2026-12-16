@@ -2256,5 +2256,430 @@ describe(
 				accessor.stopRuntimeTerminatingHostedSessions(),
 			]);
 		});
+
+		it("6c8e1 端到端：跨实例只读 PDV 预检转发与 ID 改写、PDV 写操作拒绝、CLI 跨实例单卡结案与服务端门禁", async () => {
+			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
+			const owningIngressPort = await findFreeLoopbackPort();
+			expect(
+				(
+					await owning.cli(
+						"instance",
+						"settings",
+						"--ingress-host",
+						"127.0.0.1",
+						"--ingress-port",
+						String(owningIngressPort),
+						"--accepts-new-tasks",
+						"true",
+					)
+				).exitCode,
+			).toBe(0);
+
+			// 初始先发 read 档 grant，验证 3 个 PDV 只读预检接口不会对 read 档暴露。
+			const grant = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"来访端-6c8e1",
+				"--permission",
+				"read",
+			);
+			expect(grant.exitCode, JSON.stringify(grant.json)).toBe(0);
+			const grantId = String((grant.json.grant as { grantId: string }).grantId);
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				`http://127.0.0.1:${owningIngressPort}`,
+				"--pairing-code",
+				String(grant.json.pairingCode),
+			);
+			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
+			const owningInstanceId = String(
+				(paired.json.peer as { persistentKanbanInstanceId: string }).persistentKanbanInstanceId,
+			);
+			const qualifiedWorkspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
+
+			// 在所属实例建两张卡：一张无 PDV 门禁，一张挂在活跃部署组里且有未勾核对项。
+			const createTaskOnOwning = async (title: string): Promise<{ taskId: string; createdAt: number }> => {
+				const created = await owning.cli(
+					"task",
+					"create",
+					"--project-path",
+					owning.repositoryPath,
+					"--title",
+					title,
+					"--prompt",
+					title,
+					"--start-in-plan-mode",
+					"false",
+					"--agent-id",
+					"claude",
+				);
+				expect(created.json.ok, JSON.stringify(created.json)).toBe(true);
+				const taskId = String((created.json.task as { id: string }).id);
+				const detail = await owning.cli(
+					"task",
+					"get",
+					"--project-path",
+					owning.repositoryPath,
+					"--task-id",
+					taskId,
+				);
+				expect(detail.json.ok, JSON.stringify(detail.json)).toBe(true);
+				const createdAt = Number((detail.json.task as { createdAt: number }).createdAt);
+				expect(Number.isSafeInteger(createdAt), JSON.stringify(detail.json)).toBe(true);
+				return { taskId, createdAt };
+			};
+			const plainTask = await createTaskOnOwning("跨实例非门禁结案卡");
+			const gatedTask = await createTaskOnOwning("跨实例受PDV门禁结案卡");
+			// 受 PDV 门禁的卡需要处于非 backlog 列（移入 review）才能落入活跃部署组验证门禁。
+			const startedGated = await owning.cli(
+				"task",
+				"start",
+				"--project-path",
+				owning.repositoryPath,
+				"--task-id",
+				gatedTask.taskId,
+			);
+			expect(startedGated.json.ok, JSON.stringify(startedGated.json)).toBe(true);
+
+			const deploymentId = randomUUID();
+			const nowIso = new Date().toISOString();
+			const pdvStatePath = join(
+				owning.isolatedHomeDirectoryPath,
+				".cline",
+				"kanban",
+				"post-deploy-verification-state.json",
+			);
+			await mkdir(dirname(pdvStatePath), { recursive: true });
+			await writeFile(
+				pdvStatePath,
+				JSON.stringify(
+					{
+						deploymentGroups: [
+							{
+								deploymentId,
+								workspaceId: SHARED_PROJECT_DIRECTORY_NAME,
+								deployedSourceCommit: "0000000000000000000000000000000000000001",
+								previousDeployedSourceCommit: null,
+								deployedAtIso: nowIso,
+								foldedAtIso: null,
+								tasks: [
+									{
+										taskId: gatedTask.taskId,
+										taskIncarnationCreatedAtEpochMs: gatedTask.createdAt,
+										columnIdAtMatch: "in_progress",
+										matchedCommits: [],
+										inclusionReason: "validation_column",
+										checklist: [
+											{
+												id: "item-1",
+												kind: "guided_manual",
+												source: "authored",
+												label: "验证真机跨设备结案流程",
+												checked: false,
+												guidance: null,
+												script: null,
+												run: null,
+												cleanup: null,
+											},
+										],
+										verifiedAt: null,
+										boardMovedToDoneAt: null,
+										pendingConfirmation: null,
+										droppedReason: null,
+									},
+								],
+							},
+						],
+					},
+					null,
+					2,
+				),
+				"utf8",
+			);
+
+			const accessorTrpcBase = `http://127.0.0.1:${accessor.runtimePort}/api/trpc`;
+			const pdvHeaders = { "x-kanban-workspace-id": qualifiedWorkspaceId };
+
+			// 1) read 档下 3 个 PDV 只读查询均被所属实例拒绝（FORBIDDEN）。
+			const groupInput = encodeURIComponent(JSON.stringify({ deploymentId }));
+			const stateInput = encodeURIComponent(JSON.stringify({ activeOnly: true }));
+			const overviewOnReadRes = await fetch(
+				`${accessorTrpcBase}/deployment.getPostDeployVerificationWorkspaceOverview`,
+				{
+					headers: pdvHeaders,
+				},
+			);
+			expect(overviewOnReadRes.ok).toBe(false);
+			expect(JSON.stringify(await overviewOnReadRes.json())).toContain("FORBIDDEN");
+
+			const groupOnReadRes = await fetch(
+				`${accessorTrpcBase}/deployment.getPostDeployVerificationDeploymentGroup?input=${groupInput}`,
+				{
+					headers: pdvHeaders,
+				},
+			);
+			expect(groupOnReadRes.ok).toBe(false);
+			expect(JSON.stringify(await groupOnReadRes.json())).toContain("FORBIDDEN");
+
+			const stateOnReadRes = await fetch(
+				`${accessorTrpcBase}/deployment.getPostDeployVerificationState?input=${stateInput}`,
+				{
+					headers: pdvHeaders,
+				},
+			);
+			expect(stateOnReadRes.ok).toBe(false);
+			expect(JSON.stringify(await stateOnReadRes.json())).toContain("FORBIDDEN");
+
+			// 升级为 operate 档。
+			const upgraded = await owning.cli(
+				"instance",
+				"grant",
+				"set-permission",
+				"--grant-id",
+				grantId,
+				"--permission",
+				"operate",
+			);
+			expect(upgraded.exitCode, JSON.stringify(upgraded.json)).toBe(0);
+
+			// 2) operate 档下 3 个 PDV 只读查询全部成功，且响应内 workspaceId 均被改写为限定 ID。
+			const overviewJson = (await (
+				await fetch(`${accessorTrpcBase}/deployment.getPostDeployVerificationWorkspaceOverview`, {
+					headers: pdvHeaders,
+				})
+			).json()) as {
+				result?: {
+					data?: {
+						activeDeploymentId: string | null;
+						deploymentGroups: Array<{ deploymentId: string; workspaceId: string }>;
+					};
+				};
+			};
+			expect(overviewJson.result?.data, JSON.stringify(overviewJson)).toMatchObject({
+				activeDeploymentId: deploymentId,
+				deploymentGroups: [
+					expect.objectContaining({
+						deploymentId,
+						workspaceId: qualifiedWorkspaceId,
+					}),
+				],
+			});
+
+			const groupJson = (await (
+				await fetch(`${accessorTrpcBase}/deployment.getPostDeployVerificationDeploymentGroup?input=${groupInput}`, {
+					headers: pdvHeaders,
+				})
+			).json()) as {
+				result?: {
+					data?: {
+						status: string;
+						deploymentGroup?: { deploymentId: string; workspaceId: string; tasks: Array<{ taskId: string }> };
+					};
+				};
+			};
+			expect(groupJson.result?.data, JSON.stringify(groupJson)).toMatchObject({
+				status: "changed",
+				deploymentGroup: expect.objectContaining({
+					deploymentId,
+					workspaceId: qualifiedWorkspaceId,
+					tasks: [expect.objectContaining({ taskId: gatedTask.taskId })],
+				}),
+			});
+
+			const stateJson = (await (
+				await fetch(`${accessorTrpcBase}/deployment.getPostDeployVerificationState?input=${stateInput}`, {
+					headers: pdvHeaders,
+				})
+			).json()) as {
+				result?: {
+					data?: {
+						activeDeploymentId: string | null;
+						deploymentGroups: Array<{ deploymentId: string; workspaceId: string }>;
+					};
+				};
+			};
+			expect(stateJson.result?.data, JSON.stringify(stateJson)).toMatchObject({
+				activeDeploymentId: deploymentId,
+				deploymentGroups: [
+					expect.objectContaining({
+						deploymentId,
+						workspaceId: qualifiedWorkspaceId,
+					}),
+				],
+			});
+
+			// 3) PDV 写操作继续拒绝，绝不对来访实例开放。
+			const checklistMutationRes = await fetch(`${accessorTrpcBase}/deployment.updateVerificationChecklist`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-kanban-workspace-id": qualifiedWorkspaceId,
+				},
+				body: JSON.stringify({
+					deploymentId,
+					taskId: gatedTask.taskId,
+					op: { type: "toggle", itemId: "item-1", checked: true },
+				}),
+			});
+			expect(checklistMutationRes.ok).toBe(false);
+
+			// 4) CLI 跨实例结案：拒绝整列 --column、--preserve-path 与 --correct-existing。
+			const rejectedColumn = await accessor.cli(
+				"task",
+				"--instance",
+				owningInstanceId,
+				"--project",
+				SHARED_PROJECT_DIRECTORY_NAME,
+				"done",
+				"--column",
+				"backlog",
+			);
+			expect(rejectedColumn.exitCode).toBe(1);
+			expect(String(rejectedColumn.json.error)).toContain("--column");
+
+			const rejectedPreservePath = await accessor.cli(
+				"task",
+				"--instance",
+				owningInstanceId,
+				"--project",
+				SHARED_PROJECT_DIRECTORY_NAME,
+				"done",
+				"--task-id",
+				plainTask.taskId,
+				"--preserve-path",
+				"report.md",
+			);
+			expect(rejectedPreservePath.exitCode).toBe(1);
+			expect(String(rejectedPreservePath.json.error)).toContain("--preserve-path");
+
+			const rejectedCorrectExisting = await accessor.cli(
+				"task",
+				"--instance",
+				owningInstanceId,
+				"--project",
+				SHARED_PROJECT_DIRECTORY_NAME,
+				"done",
+				"--task-id",
+				plainTask.taskId,
+				"--correct-existing",
+				"--outcome",
+				"delivery_accepted",
+			);
+			expect(rejectedCorrectExisting.exitCode).toBe(1);
+			expect(String(rejectedCorrectExisting.json.error)).toContain("--correct-existing");
+
+			// 5) 非门禁任务带 --expect-task-incarnation 成功跨实例结案移入 Done。
+			const closedPlain = await accessor.cli(
+				"task",
+				"--instance",
+				owningInstanceId,
+				"--project",
+				SHARED_PROJECT_DIRECTORY_NAME,
+				"done",
+				"--task-id",
+				plainTask.taskId,
+				"--expect-task-incarnation",
+				String(plainTask.createdAt),
+				"--outcome",
+				"delivery_accepted",
+			);
+			expect(closedPlain.exitCode, JSON.stringify(closedPlain.json)).toBe(0);
+			expect(closedPlain.json).toMatchObject({
+				ok: true,
+				qualifiedWorkspaceId,
+				workspaceIdOnOwningInstance: SHARED_PROJECT_DIRECTORY_NAME,
+			});
+
+			// 6) 受 PDV 门禁任务未给原因时被所属实例服务端门禁拒绝。
+			const rejectedGated = await accessor.cli(
+				"task",
+				"--instance",
+				owningInstanceId,
+				"--project",
+				SHARED_PROJECT_DIRECTORY_NAME,
+				"close",
+				"--task-id",
+				gatedTask.taskId,
+				"--expect-task-incarnation",
+				String(gatedTask.createdAt),
+			);
+			expect(rejectedGated.exitCode).toBe(1);
+			expect(rejectedGated.json).toMatchObject({
+				ok: false,
+				rejectedByPostDeployVerificationDoneEntryGate: true,
+				qualifiedWorkspaceId,
+			});
+
+			// 7) 携带未勾项结案原因后成功结案，且所属实例 PDV 状态记录原因、绝不写 verifiedAt。
+			const closedGatedWithReasons = await accessor.cli(
+				"task",
+				"--instance",
+				owningInstanceId,
+				"--project",
+				SHARED_PROJECT_DIRECTORY_NAME,
+				"trash",
+				"--task-id",
+				gatedTask.taskId,
+				"--expect-task-incarnation",
+				String(gatedTask.createdAt),
+				"--closure-reason-for-all-unchecked-items",
+				"trigger_condition_random_or_rare_so_deferred_to_natural_usage_observation",
+				"--closure-reason-text",
+				"跨设备按自然使用观察",
+			);
+			expect(closedGatedWithReasons.exitCode, JSON.stringify(closedGatedWithReasons.json)).toBe(0);
+			expect(closedGatedWithReasons.json.ok).toBe(true);
+
+			const afterGroupJson = (await (
+				await fetch(`${accessorTrpcBase}/deployment.getPostDeployVerificationDeploymentGroup?input=${groupInput}`, {
+					headers: pdvHeaders,
+				})
+			).json()) as {
+				result?: {
+					data?: {
+						deploymentGroup?: {
+							tasks: Array<{
+								taskId: string;
+								verifiedAt: string | null;
+								postDeployVerificationClosure: {
+									postDeployVerificationClosureOutcome: string;
+									uncheckedChecklistItemClosureReasons: Array<{
+										checklistItemId: string;
+										uncheckedChecklistItemClosureReasonCode: string;
+									}>;
+								} | null;
+							}>;
+						};
+					};
+				};
+			};
+			const closedPdvTask = afterGroupJson.result?.data?.deploymentGroup?.tasks.find(
+				(entry) => entry.taskId === gatedTask.taskId,
+			);
+			expect(closedPdvTask, JSON.stringify(afterGroupJson)).toMatchObject({
+				taskId: gatedTask.taskId,
+				verifiedAt: null,
+				postDeployVerificationClosure: expect.objectContaining({
+					postDeployVerificationClosureOutcome: "closed_into_done_with_unchecked_items_reasoned",
+					uncheckedChecklistItemClosureReasons: [
+						expect.objectContaining({
+							checklistItemId: "item-1",
+							uncheckedChecklistItemClosureReasonCode:
+								"trigger_condition_random_or_rare_so_deferred_to_natural_usage_observation",
+						}),
+					],
+				}),
+			});
+
+			await Promise.all([
+				owning.stopRuntimeTerminatingHostedSessions(),
+				accessor.stopRuntimeTerminatingHostedSessions(),
+			]);
+		});
 	},
 );

@@ -2259,6 +2259,12 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			if (
+				ctx.peerKanbanInstanceAccessorPrincipal &&
+				input.workspaceIds?.some((workspaceId) => looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId))
+			) {
+				throw new TRPCError({ code: "BAD_REQUEST", message: "对端入口只接受所属实例的裸项目 ID。" });
+			}
 			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch(input);
 		}),
 	getTaskEstimatedCostDetail: peerKanbanInstanceIngressGuardedBaseProcedure
@@ -2267,6 +2273,14 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			if (ctx.peerKanbanInstanceAccessorPrincipal) {
+				if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
+					throw new TRPCError({ code: "BAD_REQUEST", message: "对端入口只接受所属实例的裸项目 ID。" });
+				}
+				if (ctx.requestedWorkspaceId && ctx.requestedWorkspaceId !== input.workspaceId) {
+					throw new TRPCError({ code: "BAD_REQUEST", message: "请求的 workspaceId 与工作区作用域头不一致。" });
+				}
+			}
 			return ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostDetail(input);
 		}),
 	claimCelebrations: peerKanbanInstanceIngressGuardedBaseProcedure
@@ -3462,8 +3476,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.output(runtimeTaskContextQueryResponseSchema)
 		.query(async ({ ctx, input }) => {
 			const base = await ctx.workspaceApi.loadTaskContext(ctx.workspaceScope, input);
-			// 一期估算成本仅限本机调用，来访 Peer 实例不附带本机成本数据。
-			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return base;
+			if (input.includeEstimatedCost !== true) return base;
 			if (!ctx.dailyWorkProgressStatisticsApi) {
 				return {
 					...base,
@@ -3704,7 +3717,6 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			const base = await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, input);
 			if (
 				input.includeEstimatedCost !== true ||
-				ctx.peerKanbanInstanceAccessorPrincipal ||
 				base.taskCardLookupOutcome !== "task_card_found_on_workspace_board"
 			) {
 				return base;
@@ -4007,10 +4019,15 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 		.output(runtimeAllProjectsTaskGroupQuerySnapshotSchema)
 		.query(async ({ ctx, input }) => {
 			const snapshot = await ctx.projectsApi.getAllProjectsTaskGroupQuerySnapshot(input);
-			if (input.includeEstimatedCost !== true || ctx.peerKanbanInstanceAccessorPrincipal) return snapshot;
+			if (input.includeEstimatedCost !== true) return snapshot;
 			if (!ctx.dailyWorkProgressStatisticsApi) return snapshot;
 			try {
+				// 该快照只包含本机注册项目，显式限定 workspaceIds 避免触发无关跨实例扇出。
+				const snapshotWorkspaceIds = [
+					...new Set(snapshot.projects.map((project) => project.workspaceId).filter(Boolean)),
+				];
 				const taskEstimatedCostBatch = await ctx.dailyWorkProgressStatisticsApi.getTaskEstimatedCostBatch({
+					workspaceIds: snapshotWorkspaceIds.slice(0, 200),
 					recentWindowMinutes: input.estimatedCostWindowMinutes ?? TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
 				});
 				return { ...snapshot, taskEstimatedCostBatch };

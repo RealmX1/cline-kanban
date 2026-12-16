@@ -39,6 +39,14 @@ export interface RunMainlineTestTrainWithAutoTriageOptions {
 	baseRef: string;
 	workspaceId?: string | null;
 	autoTriage?: boolean;
+	resourcePriority?: "normal" | "train_recovery";
+	onLockAcquiredTargetResolved?: (context: {
+		runId: string;
+		targetCommitSha: string;
+		targetTreeOid: string;
+		rootEnvironmentKeySha256: string;
+		webEnvironmentKeySha256: string;
+	}) => Promise<{ proceed?: boolean } | undefined> | { proceed?: boolean } | undefined;
 	stateRootDirectory?: string;
 	receiptStoreRootDirectory?: string;
 	env?: NodeJS.ProcessEnv;
@@ -216,6 +224,8 @@ export async function runMainlineTestTrainWithAutoTriage(
 	const result = await runMainlineTestTrain({
 		repositoryPath: repoRoot,
 		baseRef: options.baseRef,
+		resourcePriority: options.resourcePriority,
+		onLockAcquiredTargetResolved: options.onLockAcquiredTargetResolved,
 		stateRootDirectory: options.stateRootDirectory,
 		receiptStoreRootDirectory: options.receiptStoreRootDirectory,
 		env,
