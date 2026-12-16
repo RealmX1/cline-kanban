@@ -1,18 +1,12 @@
 import {
-	type ReferenceRelationModelingDraft,
 	referenceRelationModelingDraftSchema,
 	referenceRelationModelingEditorDraftSchema,
 } from "@runtime-work-unit-relation-modeling-api-contract";
+import type { TaskCreationDraftSeed } from "@/components/task-creation-draft-seed";
 import type { RuntimePostDeployVerificationChecklistItem, RuntimePostDeployVerificationTask } from "@/runtime/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
-export interface PostDeployVerificationFollowUpTaskCreationDraftSeed {
-	initializationId: string;
-	workspaceId: string;
-	title: string;
-	prompt: string;
-	referenceRelationDrafts: ReferenceRelationModelingDraft[];
-}
+export type PostDeployVerificationFollowUpTaskCreationDraftSeed = TaskCreationDraftSeed;
 
 function renderChecklistItemGuidanceAndExecutionContext(item: RuntimePostDeployVerificationChecklistItem): string {
 	return [

@@ -6,7 +6,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import type { RuntimeTaskEstimatedCostSummary } from "@/runtime/types";
 import {
 	formatTaskEstimatedCostWindowShortLabel,
-	requestExtraTaskEstimatedCostWorkspace,
+	retainExtraTaskEstimatedCostWorkspace,
 	useTaskEstimatedCostSummaryValue,
 	useTaskEstimatedCostWindowPreference,
 } from "@/stores/task-estimated-cost-store";
@@ -77,7 +77,7 @@ export function buildTaskEstimatedCostPillTooltipContent(
 }
 
 /**
- * 卡片的估算成本药丸：按 (workspaceId, taskCardId) 订阅叶子 store，支持本机当前项目与跨项目卡片同步展示。
+ * 卡片的估算成本药丸：按 (workspaceId, taskCardId) 订阅叶子 store，支持本机当前项目与跨项目/跨实例卡片同步展示。
  */
 export function TaskCardEstimatedCostPill({
 	workspaceId,
@@ -96,11 +96,7 @@ export function TaskCardEstimatedCostPill({
 }): ReactElement | null {
 	const summary = useTaskEstimatedCostSummaryValue(workspaceId, taskCardId, taskCreatedAtEpochMs);
 	const windowPreference = useTaskEstimatedCostWindowPreference();
-	useEffect(() => {
-		if (!summary && workspaceId && !workspaceId.includes("~")) {
-			requestExtraTaskEstimatedCostWorkspace(workspaceId);
-		}
-	}, [summary, workspaceId]);
+	useEffect(() => retainExtraTaskEstimatedCostWorkspace(workspaceId), [workspaceId]);
 	if (!summary) return null;
 	const hasAnyVisibleUsage = summary.totalEstimatedCostUsd !== null || summary.coverage.unpricedTokens > 0;
 	if (!hasAnyVisibleUsage) return null;
@@ -126,6 +122,7 @@ export function TaskCardEstimatedCostPill({
 			{showLeadingSeparator ? <span className="text-text-tertiary">·</span> : null}
 			<Tooltip
 				content={revealHoverActionTooltip(buildTaskEstimatedCostPillTooltipContent(summary, showRecentWindow))}
+				contentClassName="whitespace-pre-line"
 			>
 				<span
 					data-task-estimated-cost-pill=""

@@ -802,7 +802,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 		/>
 	);
 	const estimatedCostPill =
-		isOwnedByAnotherKanbanInstance || historicalSnapshot != null ? null : (
+		historicalSnapshot != null ? null : (
 			<TaskCardEstimatedCostPill
 				workspaceId={owningWorkspaceIdOfTaskCard}
 				taskCardId={card.id}

@@ -254,6 +254,7 @@ describe("访问历史 controller 的显示确认与在途恢复", () => {
 			projects: [{ id: "one", name: "项目" }],
 			floatingFormWindowHost: {
 				hasOpenWindows: true,
+				hasOpenWindow: () => false,
 				openWindow: () => Symbol(),
 				closeWindow: () => undefined,
 				collapseTaskEditorWindowsExcept: () => undefined,
@@ -297,6 +298,7 @@ describe("访问历史 controller 的显示确认与在途恢复", () => {
 		await render({
 			floatingFormWindowHost: {
 				hasOpenWindows: false,
+				hasOpenWindow: () => false,
 				openWindow: () => Symbol(),
 				closeWindow: () => undefined,
 				collapseTaskEditorWindowsExcept: collapse,

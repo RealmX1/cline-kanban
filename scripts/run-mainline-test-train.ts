@@ -26,13 +26,29 @@ import {
 	observeLocalKanbanRunningTasks,
 	sampleHostSystemIdleSnapshot,
 } from "../src/mainline-test-train/mainline-test-train-dispatch-gate";
+import {
+	collectPendingFirstParentCoverage,
+	computeReverifySnapshotKey,
+	deriveMainlineHealthAssessment,
+	evaluateStrongFixSignalSinceFailedRun,
+	type MainlineHealthAssessment,
+	readReverifyBudgetStoreDetailed,
+	readTriageReportForRunStrict,
+} from "../src/mainline-test-train/mainline-test-train-health-and-reverify";
 import { prepareIsolatedTrainWorktree } from "../src/mainline-test-train/mainline-test-train-runner";
+import {
+	inspectLaunchdRuntimeMetadata,
+	MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
+	readMainlineTrainRunTelemetrySidecar,
+	writeMainlineTrainRunTelemetrySidecar,
+} from "../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
 import {
 	acquireMainlineTestTrainLock,
 	type MainlineTrainRunRecord,
 	type PlatformGreenWatermark,
 	readMainlineTrainRunRecord,
 	readMainlineTrainWatermarks,
+	readPlatformMainlineTrainStateDetailed,
 	reapOrphanTrainStageProcessGroupIfAlive,
 	resolveMainlineTestTrainRepoStateDirectory,
 	writeMainlineTrainRunRecord,
@@ -153,6 +169,7 @@ export async function buildTrainStatusDispatchReadiness(input: {
 	latestRun: MainlineTrainRunRecord | null;
 	latestAlert?: MainlineTrainAlertRecord | null;
 	persistedTriggerState?: DebouncedTriggerState | null;
+	mainlineHealth?: MainlineHealthAssessment | null;
 	env?: NodeJS.ProcessEnv;
 	deps?: {
 		readBaseSnapshot?: () => { commitSha: string; treeOid: string } | null;
@@ -220,6 +237,12 @@ export async function buildTrainStatusDispatchReadiness(input: {
 	const persistedUnconsumedIgnoreIdleGate =
 		hasUnconsumedPendingTrigger && Boolean(persistedState?.ignoreIdleGateRequested);
 	const persistedUnconsumedForceRerun = hasUnconsumedPendingTrigger && Boolean(persistedState?.forceRerunRequested);
+	const sameTreeRedBlocked = Boolean(
+		input.mainlineHealth &&
+			input.latestRun?.status === "failed" &&
+			input.latestRun.targetTreeOid === treeOid &&
+			!input.mainlineHealth.recoveryEligibility.bypassAlreadyFailedRecorded,
+	);
 	const alreadyFailedMatch =
 		alreadyGreenForBaseRef || persistedUnconsumedForceRerun
 			? { matched: false, runId: null }
@@ -229,8 +252,10 @@ export async function buildTrainStatusDispatchReadiness(input: {
 					webEnvironmentKeySha256,
 					alert: input.latestAlert ?? null,
 					latestRun: input.latestRun,
+					reverifyBudgetExhaustedForTree: sameTreeRedBlocked,
 				});
-	const alreadyFailedForBaseRef = alreadyFailedMatch.matched;
+	const alreadyFailedForBaseRef =
+		alreadyFailedMatch.matched && !input.mainlineHealth?.recoveryEligibility.bypassAlreadyFailedRecorded;
 	const environmentChangedSinceWatermark = Boolean(
 		input.watermark &&
 			(input.watermark.environmentKeySha256 !== input.environmentKeySha256 ||
@@ -238,9 +263,13 @@ export async function buildTrainStatusDispatchReadiness(input: {
 					!defaultVerifyWebReceiptEnvironmentMatches(input.watermark, webEnvironmentKeySha256 ?? ""))),
 	);
 	const recoveryFromFailedLatestRun = Boolean(
-		(input.latestRun?.status === "failed" || persistedUnconsumedForceRerun) &&
+		((input.latestRun?.status === "failed" || persistedUnconsumedForceRerun) &&
 			input.watermark &&
-			(input.watermark.lastGreenCommitSha === commitSha || input.watermark.lastGreenTreeOid === treeOid),
+			(input.watermark.lastGreenCommitSha === commitSha || input.watermark.lastGreenTreeOid === treeOid)) ||
+			input.mainlineHealth?.stateIntegrity === "corrupted" ||
+			(input.latestRun?.status === "failed" &&
+				(input.mainlineHealth?.recoveryEligibility.signalStrength === "strong_fix_landed" ||
+					input.mainlineHealth?.recoveryEligibility.eligibleForPriorityReverify)),
 	);
 	const evaluateEligibility = input.deps?.evaluateDispatchEligibility ?? evaluateMainlineTrainDispatchEligibility;
 	const eligibility = await evaluateEligibility({
@@ -252,6 +281,13 @@ export async function buildTrainStatusDispatchReadiness(input: {
 		ignoreIdleGate: persistedUnconsumedIgnoreIdleGate,
 		environmentChangedSinceWatermark,
 		recoveryFromFailedLatestRun,
+		hasPendingCoverageDebt: Boolean(input.mainlineHealth?.recoveryEligibility.bypassMinimalDelta),
+		strongFixLandedForRecoveryOverride:
+			input.mainlineHealth?.recoveryEligibility.signalStrength === "strong_fix_landed",
+		allowQueueWhenTestGateBusyForRecovery: Boolean(
+			input.mainlineHealth?.recoveryEligibility.eligibleForPriorityReverify &&
+				input.mainlineHealth?.recoveryEligibility.shouldUseTrainRecoveryPriority,
+		),
 		sampleHostEvenIfDeltaDeferred: true,
 		includeTelemetryWhenBypassed: true,
 		env: input.env,
@@ -331,10 +367,22 @@ async function main(): Promise<void> {
 			gitCommonDirectory,
 			baseRef: args.baseRef,
 		});
-		const latestRunId = watermarks?.latestRunIdByPlatform[runtimeEnv.platformKey] ?? null;
-		const latestRun = latestRunId
-			? await readMainlineTrainRunRecord({ gitCommonDirectory, runId: latestRunId })
+		const detailedState = await readPlatformMainlineTrainStateDetailed({
+			gitCommonDirectory,
+			baseRef: args.baseRef,
+			platformKey: runtimeEnv.platformKey,
+		});
+		const fallbackLatestRunId = watermarks?.latestRunIdByPlatform[runtimeEnv.platformKey] ?? null;
+		const latestRun =
+			detailedState.latestRun?.kind === "valid"
+				? detailedState.latestRun.value
+				: fallbackLatestRunId
+					? await readMainlineTrainRunRecord({ gitCommonDirectory, runId: fallbackLatestRunId })
+					: null;
+		const latestRunTelemetry = latestRun
+			? await readMainlineTrainRunTelemetrySidecar({ gitCommonDirectory, runId: latestRun.runId })
 			: null;
+		const latestTriageReport = latestRun ? await readTriageReportForRunStrict(latestRun) : null;
 		const triggerPaths = resolveDebouncedTriggerPaths({
 			gitCommonDirectory,
 			baseRef: args.baseRef,
@@ -343,7 +391,70 @@ async function main(): Promise<void> {
 		const latestAlertRecord = await readMainlineTrainAlertRecord(triggerPaths.alertFilePath);
 		const latestAlert = buildTrainStatusLatestAlertSummary(latestAlertRecord, triggerPaths.alertFilePath);
 		const persistedTriggerState = await readTriggerState(triggerPaths.stateFilePath);
-		const currentPlatformWatermark = watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null;
+		const currentPlatformWatermark =
+			detailedState.slot.kind === "valid"
+				? detailedState.slot.value.watermark
+				: (watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null);
+		const observedBaseCommitSha =
+			tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `refs/heads/${args.baseRef}^{commit}`], process.env) ??
+			tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${args.baseRef}^{commit}`], process.env);
+		const observedBaseTreeOid = observedBaseCommitSha
+			? tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${observedBaseCommitSha}^{tree}`], process.env)
+			: null;
+		const repoPolicy = readMainlineTestTrainPolicyFromRepo(canonicalRepoRoot);
+		const pendingCoverage = collectPendingFirstParentCoverage({
+			repositoryPath: canonicalRepoRoot,
+			lastGreenCommitSha: currentPlatformWatermark?.lastGreenCommitSha ?? null,
+			targetCommitSha: observedBaseCommitSha,
+			env: process.env,
+		});
+		const fixSignalEvidence =
+			latestRun?.status === "failed" && observedBaseCommitSha
+				? evaluateStrongFixSignalSinceFailedRun({
+						repositoryPath: canonicalRepoRoot,
+						failedRun: latestRun,
+						targetCommitSha: observedBaseCommitSha,
+						currentRootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
+						latestRunTelemetry,
+						currentLaunchdRuntime: inspectLaunchdRuntimeMetadata({ env: process.env }),
+						env: process.env,
+					})
+				: null;
+		const webRuntimeEnv = existsSync(join(canonicalRepoRoot, "web-ui", "package.json"))
+			? computeValidationRuntimeEnvironment(canonicalRepoRoot, { dependencyScope: "web" })
+			: null;
+		const budgetRead = await readReverifyBudgetStoreDetailed({
+			gitCommonDirectory,
+			baseRef: args.baseRef,
+			platformKey: runtimeEnv.platformKey,
+			env: process.env,
+		});
+		const budgetKey =
+			observedBaseTreeOid !== null
+				? computeReverifySnapshotKey({
+						gitCommonDirectory,
+						baseRef: args.baseRef,
+						platformKey: runtimeEnv.platformKey,
+						targetTreeOid: observedBaseTreeOid,
+						rootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
+						webEnvironmentKeySha256: webRuntimeEnv?.environmentKeySha256 ?? null,
+					})
+				: null;
+		const mainlineHealth = deriveMainlineHealthAssessment({
+			currentBaseCommitSha: observedBaseCommitSha,
+			currentBaseTreeOid: observedBaseTreeOid,
+			watermark: currentPlatformWatermark,
+			latestRun,
+			latestRunTelemetry,
+			latestTriageReport,
+			stateIntegrityCorruptedReason: detailedState.corruptedReason,
+			pendingCoverage,
+			fixSignalEvidence,
+			reverifyBudgetEntry:
+				budgetRead.kind === "valid" && budgetKey ? (budgetRead.value.entries[budgetKey] ?? null) : null,
+			reverifyBudgetCorrupted: budgetRead.kind === "corrupted",
+			redRecoveryPolicy: repoPolicy?.redRecoveryPolicy,
+		});
 		const dispatchReadiness = await buildTrainStatusDispatchReadiness({
 			repositoryPath: canonicalRepoRoot,
 			baseRef: args.baseRef,
@@ -352,6 +463,7 @@ async function main(): Promise<void> {
 			latestRun,
 			latestAlert: latestAlertRecord,
 			persistedTriggerState,
+			mainlineHealth,
 			env: process.env,
 		});
 		const otherPlatformKeys = Object.keys(watermarks?.watermarksByPlatform ?? {}).filter(
@@ -371,6 +483,8 @@ async function main(): Promise<void> {
 							}
 						: {}),
 					latestRun,
+					latestRunTelemetry,
+					mainlineHealth,
 					latestAlert,
 					dispatchReadiness,
 				},
@@ -456,6 +570,39 @@ async function main(): Promise<void> {
 				gitCommonDirectory,
 				record: { ...runRecord, triageReportPath: triageResult.reportPath },
 			});
+			// 同步更新 telemetry sidecar 的 triageStatus=completed，防止人工补跑归因后永久停留在 triage_pending
+			const existingTelemetry = await readMainlineTrainRunTelemetrySidecar({
+				gitCommonDirectory,
+				runId: runRecord.runId,
+			});
+			const triageDoneAtIso = new Date().toISOString();
+			await writeMainlineTrainRunTelemetrySidecar({
+				gitCommonDirectory,
+				sidecar: existingTelemetry
+					? {
+							...existingTelemetry,
+							triageStatus: "completed",
+							triageEndedAtIso: triageDoneAtIso,
+							updatedAtIso: triageDoneAtIso,
+						}
+					: {
+							schemaVersion: MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
+							runId: runRecord.runId,
+							baseRef: runRecord.baseRef,
+							platformKey: runRecord.platformKey,
+							targetCommitSha: runRecord.targetCommitSha,
+							targetTreeOid: runRecord.targetTreeOid,
+							triageStatus: "completed",
+							trainStartedAtIso: runRecord.startedAtIso,
+							trainStagesEndedAtIso: runRecord.concludedAtIso,
+							failurePublishedAtIso: runRecord.concludedAtIso,
+							triageStartedAtIso: triageDoneAtIso,
+							triageEndedAtIso: triageDoneAtIso,
+							launchdRuntime: inspectLaunchdRuntimeMetadata({ env: process.env }),
+							hostGateWaitSummary: { totalWaitedMs: 0, eventCount: 0, byPool: {} },
+							updatedAtIso: triageDoneAtIso,
+						},
+			}).catch(() => {});
 			process.stdout.write(`${JSON.stringify(triageResult, null, 2)}\n`);
 		} finally {
 			await triageLock.release();

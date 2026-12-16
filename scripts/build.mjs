@@ -15,7 +15,7 @@ import {
  * 例如在 dist 软链到在线 runtime 产物的 task worktree 里验证构建。
  */
 const distributionDirectoryPath = resolve(process.env.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY ?? "dist");
-const builtWebUiDirectoryPath = resolve("web-ui/dist");
+const builtWebUiDirectoryPath = resolve(process.env.KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY?.trim() || "web-ui/dist");
 
 /**
  * Runtime externals. `node-pty` is a native addon with a compiled binding

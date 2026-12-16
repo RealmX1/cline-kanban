@@ -1,3 +1,4 @@
+import { isTaskClosureOperationProgressActive, isTaskReopeningOperationActive } from "../core/task-closure-contract";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { mutateWorkspaceState } from "../state/workspace-state";
 import { type TaskClosureOperation, writeTaskClosureOperation } from "./task-closure-operation-store";
@@ -17,13 +18,13 @@ export async function persistTaskClosureProgressAndProjectOntoCurrentCard(
 			const card = state.board.columns
 				.flatMap((column) => column.cards)
 				.find((card) => card.id === operation.taskIdentity.taskId);
-			const activeReopening = operation.reopening && !["completed", "cancelled"].includes(operation.reopening.phase);
+			const activeReopening = isTaskReopeningOperationActive(operation.reopening);
 			if (
 				!card ||
 				card.createdAt !== operation.taskIdentity.taskIncarnationCreatedAtEpochMs ||
 				(card.taskClosureOperationProgress &&
 					card.taskClosureOperationProgress.closureRequestId !== operation.progress.closureRequestId &&
-					["completed", "cancelled"].includes(operation.progress.phase) &&
+					!isTaskClosureOperationProgressActive(operation.progress) &&
 					!activeReopening) ||
 				JSON.stringify(card.taskClosureOperationProgress) === JSON.stringify(operation.progress)
 			)

@@ -2,9 +2,11 @@ import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { isRuntimeAgentLaunchSupported } from "@runtime-agent-catalog";
+import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { doesTaskCardAllowEmptyPrompt } from "@runtime-task-state";
 import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-relation-assertion-write-api-contract";
+import type { ReferenceRelationModelingDraft } from "@runtime-work-unit-relation-modeling-api-contract";
 import {
 	ArrowBigUp,
 	ArrowLeft,
@@ -33,11 +35,11 @@ import {
 	useFloatingFormSubmissionProgress,
 } from "@/components/floating-form-submission-progress";
 import { NonModalFloatingFormWindow } from "@/components/non-modal-floating-form-window";
-import type { PostDeployVerificationFollowUpTaskCreationDraftSeed } from "@/components/post-deploy-verification/post-deploy-verification-follow-up-task-creation-draft";
 import { taskEditorProjectAssignmentAutomaticAnalysisSwitchAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import type { TaskTerminalAgentModelOverrideSettingsChangeOptions } from "@/components/task-agent-model-picker";
 import type { TaskAgentSessionInitializationIncompleteReason } from "@/components/task-agent-session-initialization-control";
 import { TaskConversationModeControl } from "@/components/task-conversation-mode-control";
+import type { TaskCreationDraftSeed } from "@/components/task-creation-draft-seed";
 import { useTaskCreationTargetLiveAvailability } from "@/components/task-creation-target-live-availability";
 import {
 	type TaskCreationTargetProjectField,
@@ -66,6 +68,7 @@ import {
 import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
 import { useReferenceRelationModelingEditor } from "@/hooks/use-reference-relation-modeling-editor";
 import { useTaskEditorClipboardTaskReference } from "@/hooks/use-task-editor-clipboard-task-reference";
+import { invalidateDirectlyRelatedTaskPreviewCacheForTask } from "@/runtime/directly-related-task-preview-query";
 import { createBacklogTaskCardOnOwningPeerKanbanInstance } from "@/runtime/peer-kanban-instance-backlog-task-creation-query";
 import { ensureOneRuntimeAllocatedTaskIdReadyForTaskEditorSubmission } from "@/runtime/runtime-allocated-task-id-prefetch-pool-for-new-web-ui-task-cards";
 import { readTaskEditorCreationSubmissionStatus } from "@/runtime/task-editor-creation-submission-query";
@@ -335,7 +338,7 @@ export function TaskEditorDialogForm({
 	taskCreationTargetProjectField,
 	onOpenCreatedTaskWithRelations,
 	onTaskCreationCardPersisted,
-	postDeployVerificationFollowUpTaskCreationDraftSeed,
+	taskCreationDraftSeed,
 }: {
 	editingTaskSnapshot?: BoardCard | null;
 	openingRequestIdentity?: symbol;
@@ -423,7 +426,7 @@ export function TaskEditorDialogForm({
 	onAdoptPromotedTaskEditDraft?: (promotedDraft: TaskEditDraft) => void;
 	/** 由当前项目或目标任务提供归属；全项目创建可选，其他情况只读。 */
 	taskCreationTargetProjectField?: TaskCreationTargetProjectField;
-	postDeployVerificationFollowUpTaskCreationDraftSeed?: PostDeployVerificationFollowUpTaskCreationDraftSeed | null;
+	taskCreationDraftSeed?: TaskCreationDraftSeed | null;
 }): ReactElement {
 	// 逐字输入下沉到这里，不再每次按键都经 `onPromptChange` 打到 `App` 根节点。
 	// 那条老路径会把 1566 行的 `App` 连同整棵卡片树一起重渲，是「在任务创建界面打字很卡」的主因。
@@ -776,12 +779,22 @@ export function TaskEditorDialogForm({
 		: editorSessionWorkspaceId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(editorSessionWorkspaceId)
 			? targetWorkspaceId
 			: editorSessionWorkspaceId;
+	const [processedSeedInitializationId, setProcessedSeedInitializationId] = useState<string | null>(null);
+	const isPendingSeedForLocalSessionUnprocessed =
+		taskEditorMode === "create" &&
+		!!taskCreationDraftSeed &&
+		!targetIsProjectOfAnotherKanbanInstance &&
+		processedSeedInitializationId !== taskCreationDraftSeed.initializationId;
 	const relationModeling = useReferenceRelationModelingEditor({
 		workspaceId: relationModelingWorkspaceId,
 		taskId: taskEditorMode === "edit" ? editingTaskId : null,
 		draftTaskTitle: taskName || "待创建任务",
 		draftTaskPrompt: promptDraft,
-		active: open && mode === "single",
+		active:
+			open &&
+			(mode === "single" ||
+				(isPendingSeedForLocalSessionUnprocessed &&
+					taskCreationDraftSeed?.workspaceId === editorSessionWorkspaceId)),
 	});
 	const [hasUnstagedRelationForm, setHasUnstagedRelationForm] = useState(false);
 	const activeSessionInitializationIncompleteReason: TaskAgentSessionInitializationIncompleteReason =
@@ -837,21 +850,23 @@ export function TaskEditorDialogForm({
 		hasUnstagedRelationForm,
 	});
 
-	const [processedFollowUpSeedInitializationId, setProcessedFollowUpSeedInitializationId] = useState<string | null>(
+	const [pendingCreationDraftHydratedForWorkspaceId, setPendingCreationDraftHydratedForWorkspaceId] = useState<
+		string | null
+	>(null);
+	const [seedAwaitingDiscardConfirmation, setSeedAwaitingDiscardConfirmation] = useState<TaskCreationDraftSeed | null>(
 		null,
 	);
-	const [followUpSeedAwaitingDiscardConfirmation, setFollowUpSeedAwaitingDiscardConfirmation] =
-		useState<PostDeployVerificationFollowUpTaskCreationDraftSeed | null>(null);
 	useEffect(() => {
-		if (!open) setFollowUpSeedAwaitingDiscardConfirmation(null);
+		if (!open) setSeedAwaitingDiscardConfirmation(null);
 	}, [open]);
 	const isTaskCreationWaitingForRelationDraftHydration =
 		taskEditorMode === "create" &&
-		mode === "single" &&
-		(!relationModeling.ready ||
-			(!!postDeployVerificationFollowUpTaskCreationDraftSeed &&
-				processedFollowUpSeedInitializationId !==
-					postDeployVerificationFollowUpTaskCreationDraftSeed.initializationId));
+		!targetIsProjectOfAnotherKanbanInstance &&
+		((mode === "single" &&
+			(!relationModeling.ready ||
+				(Boolean(editorSessionWorkspaceId) &&
+					pendingCreationDraftHydratedForWorkspaceId !== editorSessionWorkspaceId))) ||
+			isPendingSeedForLocalSessionUnprocessed);
 	const [isRelationAwareCreationInFlight, setIsRelationAwareCreationInFlight] = useState(false);
 	const [taskEditorOperationStatusText, setTaskEditorOperationStatusText] = useState<string | null>(null);
 	const submissionProgress = useFloatingFormSubmissionProgress();
@@ -888,68 +903,124 @@ export function TaskEditorDialogForm({
 		relationModeling.draft.creationTitle,
 		editorSessionWorkspaceId,
 	]);
+	const invalidateRelatedPreviewCachesForSavedRelations = useCallback(
+		(
+			subjectCard: KanbanBoardCardWorkUnitQualifiedReference | null,
+			drafts: readonly ReferenceRelationModelingDraft[],
+			revokedRelationIds: readonly string[] = [],
+		) => {
+			if (subjectCard) invalidateDirectlyRelatedTaskPreviewCacheForTask(subjectCard);
+			for (const draft of drafts) {
+				if (draft.counterpartWorkUnit.workUnitType === "kanban_board_card")
+					invalidateDirectlyRelatedTaskPreviewCacheForTask(draft.counterpartWorkUnit);
+			}
+			const affectedExistingRelationIds = new Set(revokedRelationIds);
+			for (const draft of drafts) {
+				if (draft.replacesRelationId) affectedExistingRelationIds.add(draft.replacesRelationId);
+			}
+			if (affectedExistingRelationIds.size > 0 && relationModeling.preview) {
+				const workUnitByKey = new Map(
+					relationModeling.preview.workUnits.map((entry) => [entry.workUnitKey, entry.workUnit]),
+				);
+				for (const edge of relationModeling.preview.relations) {
+					if (!affectedExistingRelationIds.has(edge.relationId)) continue;
+					for (const key of [edge.subjectKey, edge.anchorKey]) {
+						const workUnit = workUnitByKey.get(key);
+						if (workUnit?.workUnitType === "kanban_board_card")
+							invalidateDirectlyRelatedTaskPreviewCacheForTask(workUnit);
+					}
+				}
+			}
+		},
+		[relationModeling.preview],
+	);
 	const updateRelationDraft = relationModeling.updateDraft;
-	const initializeFollowUpTaskCreationDraft = useCallback(
-		(seed: PostDeployVerificationFollowUpTaskCreationDraftSeed) => {
+	const initializeTaskCreationDraftFromSeed = useCallback(
+		(seed: TaskCreationDraftSeed, options?: { overwriteTextEvenWhenEmpty?: boolean }) => {
+			const shouldOverwriteText =
+				options?.overwriteTextEvenWhenEmpty === true || Boolean(seed.title.trim() || seed.prompt.trim());
+			const nextPrompt = shouldOverwriteText ? seed.prompt : promptDraft;
+			const nextTitle = shouldOverwriteText ? seed.title : taskName;
 			updateRelationDraft({
 				referenceRelationDrafts: seed.referenceRelationDrafts,
 				relationRevocations: [],
 				createdTaskId: null,
 				createdTaskCardSnapshot: null,
-				creationPrompt: seed.prompt,
-				creationTitle: seed.title,
+				creationPrompt: nextPrompt,
+				creationTitle: nextTitle,
 			});
 			relationRecoveryAppliedRef.current = seed.workspaceId;
-			setPromptDraft(seed.prompt);
-			propagatePromptDraft(seed.prompt);
-			setNewTaskName(seed.title);
-			setProcessedFollowUpSeedInitializationId(seed.initializationId);
+			if (shouldOverwriteText) {
+				setPromptDraft(seed.prompt);
+				propagatePromptDraft(seed.prompt);
+				setNewTaskName(seed.title);
+			}
+			setProcessedSeedInitializationId(seed.initializationId);
 			setRelationAwareCreationError(null);
 		},
-		[updateRelationDraft, propagatePromptDraft],
+		[updateRelationDraft, propagatePromptDraft, promptDraft, taskName],
 	);
 	useEffect(() => {
-		const seed = postDeployVerificationFollowUpTaskCreationDraftSeed;
+		const seed = taskCreationDraftSeed;
 		if (
 			!open ||
 			taskEditorMode !== "create" ||
+			targetIsProjectOfAnotherKanbanInstance ||
 			!seed ||
-			seed.workspaceId !== workspaceId ||
+			seed.workspaceId !== editorSessionWorkspaceId ||
+			relationModelingWorkspaceId !== editorSessionWorkspaceId ||
 			!relationModeling.ready ||
-			processedFollowUpSeedInitializationId === seed.initializationId
+			pendingCreationDraftHydratedForWorkspaceId !== editorSessionWorkspaceId ||
+			processedSeedInitializationId === seed.initializationId
 		)
 			return;
-		// 恢复的草稿与本次来源不能静默合并；沿用现有放弃确认，并保留已创建任务的身份。
+		const pendingStorageKey = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId);
+		const pendingSubmission = readPendingTaskEditorCreationSubmission(pendingStorageKey);
+		const hasPendingOrBatchRecovery =
+			Boolean(
+				(pendingSubmission && !pendingSubmission.editorDraftWasExplicitlyDiscarded) ||
+					localStorage.getItem(`${pendingStorageKey}:remaining-batch-prompts`),
+			) ||
+			mode === "multi" ||
+			taskPrompts.length > 0;
+		const hasRecoveredRelationDraft = Boolean(
+			relationModeling.hasChanges || relationModeling.draft.createdTaskId || relationModeling.draft.creationPrompt,
+		);
+		const seedPrefillsText = Boolean(seed.title.trim() || seed.prompt.trim());
+		const hasUserTypedTextBeforeHydration = Boolean(promptDraft.trim() || taskName.trim());
+		// 恢复的历史草稿、待确认请求/批量队列，以及会被非空模板覆盖的输入，均不能静默合并；沿用现有放弃确认。
 		if (
-			relationModeling.hasChanges ||
-			relationModeling.draft.createdTaskId ||
-			relationModeling.draft.creationPrompt ||
-			promptDraft.trim()
+			hasRecoveredRelationDraft ||
+			hasPendingOrBatchRecovery ||
+			(seedPrefillsText && hasUserTypedTextBeforeHydration)
 		) {
-			setFollowUpSeedAwaitingDiscardConfirmation(seed);
+			setSeedAwaitingDiscardConfirmation(seed);
 			setIsDiscardConfirmOpen(true);
 			return;
 		}
-		initializeFollowUpTaskCreationDraft(seed);
+		initializeTaskCreationDraftFromSeed(seed, { overwriteTextEvenWhenEmpty: false });
 	}, [
 		open,
 		taskEditorMode,
-		postDeployVerificationFollowUpTaskCreationDraftSeed,
-		workspaceId,
+		targetIsProjectOfAnotherKanbanInstance,
+		taskCreationDraftSeed,
+		editorSessionWorkspaceId,
+		relationModelingWorkspaceId,
 		relationModeling.ready,
+		pendingCreationDraftHydratedForWorkspaceId,
 		relationModeling.hasChanges,
 		relationModeling.draft.createdTaskId,
 		relationModeling.draft.creationPrompt,
+		mode,
+		taskPrompts.length,
 		promptDraft,
-		processedFollowUpSeedInitializationId,
-		initializeFollowUpTaskCreationDraft,
+		taskName,
+		processedSeedInitializationId,
+		initializeTaskCreationDraftFromSeed,
 	]);
 
 	const pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef = useRef(new Set<string>());
 	const pendingSubmissionConnectionWasUnavailableRef = useRef(false);
-	const [pendingCreationDraftHydratedForWorkspaceId, setPendingCreationDraftHydratedForWorkspaceId] = useState<
-		string | null
-	>(null);
 	// 建卡后立即启动：本机项目与另一台设备上的项目走同一个卡片动作（后者由本机 runtime 转发给所属实例执行）。
 	// 知道刚建好的卡的创建时间时一并交给所属实例核对，同号卡被删除重建后不会启动到新卡上。
 	// 返回卡片的创建时间，供随后打开任务详情。
@@ -1431,6 +1502,20 @@ export function TaskEditorDialogForm({
 					},
 				);
 				handleCardPersistedOnce();
+				if (
+					confirmedTaskCreationSubmissionStatus.relationsCompleted &&
+					activePending.request.referenceRelationDrafts.length > 0
+				) {
+					invalidateRelatedPreviewCachesForSavedRelations(
+						{
+							workUnitType: "kanban_board_card",
+							workspaceId: activePending.workspaceId,
+							taskId: activePending.request.newTaskCard.id,
+							taskIncarnationCreatedAtEpochMs: activePending.request.newTaskCard.createdAt,
+						},
+						activePending.request.referenceRelationDrafts,
+					);
+				}
 				if (automaticProjectAssignmentAnalysisEnabledForThisSubmission && !priorPending)
 					rememberTaskProjectAssignmentAnalysisAccepted(
 						activePending.workspaceId,
@@ -1536,7 +1621,24 @@ export function TaskEditorDialogForm({
 					currentStageLabel: "正在保存任务关系…",
 					diagnostics: { taskId, workspaceId: assignment.workspaceId },
 				});
+				const latestRelationDraftBeforeSave = relationModeling.readLatestDraft();
+				const submittedRelationDrafts = latestRelationDraftBeforeSave.referenceRelationDrafts;
+				const submittedRevocationIds = latestRelationDraftBeforeSave.relationRevocations.map(
+					(entry) => entry.relationId,
+				);
 				await relationModeling.applyToTask(taskId, characteristics, assignment.workspaceId);
+				invalidateRelatedPreviewCachesForSavedRelations(
+					editingTaskSnapshot
+						? {
+								workUnitType: "kanban_board_card",
+								workspaceId: assignment.workspaceId,
+								taskId,
+								taskIncarnationCreatedAtEpochMs: editingTaskSnapshot.createdAt,
+							}
+						: null,
+					submittedRelationDrafts,
+					submittedRevocationIds,
+				);
 				// 保存只消费本次关系草稿；随后出现的真实输入仍按原快照保护。
 				acceptedRelationSavedInputSnapshot = JSON.stringify({
 					...(JSON.parse(acceptedAssignmentInputSnapshot) as Record<string, unknown>),
@@ -1605,7 +1707,13 @@ export function TaskEditorDialogForm({
 			setPendingCreationDraftHydratedForWorkspaceId(null);
 			return;
 		}
-		if (!relationModeling.ready || pendingCreationDraftHydratedForWorkspaceId === editorSessionWorkspaceId) return;
+		if (
+			!relationModeling.ready ||
+			targetIsProjectOfAnotherKanbanInstance ||
+			relationModelingWorkspaceId !== editorSessionWorkspaceId ||
+			pendingCreationDraftHydratedForWorkspaceId === editorSessionWorkspaceId
+		)
+			return;
 		const key = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId);
 		const pending = readPendingTaskEditorCreationSubmission(key);
 		if (
@@ -1668,6 +1776,8 @@ export function TaskEditorDialogForm({
 		open,
 		taskEditorMode,
 		editorSessionWorkspaceId,
+		targetIsProjectOfAnotherKanbanInstance,
+		relationModelingWorkspaceId,
 		relationModeling.ready,
 		pendingCreationDraftHydratedForWorkspaceId,
 	]);
@@ -1786,6 +1896,17 @@ export function TaskEditorDialogForm({
 				)
 					return;
 				handleReconciledCardPersistedOnce();
+				if (status.relationsCompleted && pending.request.referenceRelationDrafts.length > 0) {
+					invalidateRelatedPreviewCachesForSavedRelations(
+						{
+							workUnitType: "kanban_board_card",
+							workspaceId: pending.workspaceId,
+							taskId: pending.request.newTaskCard.id,
+							taskIncarnationCreatedAtEpochMs: pending.request.newTaskCard.createdAt,
+						},
+						pending.request.referenceRelationDrafts,
+					);
+				}
 				if (pending.editorDraftWasExplicitlyDiscarded) return;
 				if (!status.relationsCompleted) {
 					const reason = status.lastError ?? status.recoveryCondition ?? "关联关系尚未完成保存。";
@@ -2206,34 +2327,40 @@ export function TaskEditorDialogForm({
 		}
 		relationModeling.discard();
 		if (
-			followUpSeedAwaitingDiscardConfirmation &&
-			followUpSeedAwaitingDiscardConfirmation.workspaceId === workspaceId &&
-			followUpSeedAwaitingDiscardConfirmation.initializationId ===
-				postDeployVerificationFollowUpTaskCreationDraftSeed?.initializationId
+			seedAwaitingDiscardConfirmation &&
+			seedAwaitingDiscardConfirmation.workspaceId === editorSessionWorkspaceId &&
+			seedAwaitingDiscardConfirmation.initializationId === taskCreationDraftSeed?.initializationId
 		) {
-			initializeFollowUpTaskCreationDraft(followUpSeedAwaitingDiscardConfirmation);
-			setFollowUpSeedAwaitingDiscardConfirmation(null);
+			onImagesChange([]);
+			onTaskDescriptionChange?.("");
+			onBacklogTaskStartReadinessConditionsTextChange?.("");
+			setSelectedTargetWorkspaceId(seedAwaitingDiscardConfirmation.workspaceId);
+			initializeTaskCreationDraftFromSeed(seedAwaitingDiscardConfirmation, { overwriteTextEvenWhenEmpty: true });
+			setSeedAwaitingDiscardConfirmation(null);
 			return;
 		}
 		onOpenChange(false);
 	}, [
 		onOpenChange,
+		onImagesChange,
+		onTaskDescriptionChange,
+		onBacklogTaskStartReadinessConditionsTextChange,
+		setSelectedTargetWorkspaceId,
 		relationModeling.discard,
 		taskEditorMode,
 		editorSessionWorkspaceId,
-		followUpSeedAwaitingDiscardConfirmation,
-		workspaceId,
-		postDeployVerificationFollowUpTaskCreationDraftSeed,
-		initializeFollowUpTaskCreationDraft,
+		seedAwaitingDiscardConfirmation,
+		taskCreationDraftSeed,
+		initializeTaskCreationDraftFromSeed,
 	]);
 
 	const handleCancelDiscard = useCallback(() => {
-		if (followUpSeedAwaitingDiscardConfirmation) {
-			setProcessedFollowUpSeedInitializationId(followUpSeedAwaitingDiscardConfirmation.initializationId);
-			setFollowUpSeedAwaitingDiscardConfirmation(null);
+		if (seedAwaitingDiscardConfirmation) {
+			setProcessedSeedInitializationId(seedAwaitingDiscardConfirmation.initializationId);
+			setSeedAwaitingDiscardConfirmation(null);
 		}
 		setIsDiscardConfirmOpen(false);
-	}, [followUpSeedAwaitingDiscardConfirmation]);
+	}, [seedAwaitingDiscardConfirmation]);
 
 	const dialogTitle =
 		taskEditorMode === "edit"

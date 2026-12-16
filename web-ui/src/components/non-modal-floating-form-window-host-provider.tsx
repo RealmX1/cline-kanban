@@ -61,6 +61,7 @@ interface HostedNonModalFloatingFormWindow extends NonModalFloatingFormOpenReque
 export interface NonModalFloatingFormWindowHost {
 	openWindow: (request: NonModalFloatingFormOpenRequest) => symbol;
 	hasOpenWindows: boolean;
+	hasOpenWindow: (formKind: string, instanceIdentity: string) => boolean;
 	closeWindow: (instanceId: symbol) => void;
 	collapseTaskEditorWindowsExcept: (identity?: NonModalFloatingFormOwnershipSnapshot) => void;
 	/** 迁移前已打开的编辑窗按原实例展开；当前项目身份的窗口仍走普通打开。 */
@@ -200,12 +201,18 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 		setActiveInstanceId(instanceId);
 		return instanceId;
 	}, []);
+	const hasOpenWindow = useCallback(
+		(formKind: string, instanceIdentity: string) =>
+			windowsRef.current.some((entry) => entry.formKind === formKind && entry.instanceIdentity === instanceIdentity),
+		[],
+	);
 	const hasOpenWindows = windows.length > 0;
 	const host = useMemo(
 		() => ({
 			openWindow,
 			closeWindow,
 			hasOpenWindows,
+			hasOpenWindow,
 			collapseTaskEditorWindowsExcept,
 			revealTaskEditorPreservingEarlierWorkspace,
 			subscribeToRevealedTaskEditors,
@@ -214,6 +221,7 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 			openWindow,
 			closeWindow,
 			hasOpenWindows,
+			hasOpenWindow,
 			collapseTaskEditorWindowsExcept,
 			revealTaskEditorPreservingEarlierWorkspace,
 			subscribeToRevealedTaskEditors,

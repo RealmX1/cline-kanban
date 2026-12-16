@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
 	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
@@ -18,7 +19,17 @@ import {
 	readCanaryStructuredOutcome,
 	STAGED_FULL_ROOT_TEST_PROJECTS,
 } from "../../test/utilities/host-test-resource-concurrency-gate";
+import {
+	type PackagedBrowserAcceptanceReceipt,
+	type PackagedBrowserAcceptanceSourceIdentity,
+	packagedBrowserAcceptanceReceiptSchema,
+} from "../core/packaged-browser-acceptance-receipt-contract";
+import type { RunPackagedBrowserAcceptanceResult } from "../deployment/packaged-browser-acceptance-runner";
 import { parseVitestJsonTestFileResults } from "../validation-cache/incremental-full-suite-ledger";
+import {
+	computePackagedBrowserSpecFingerprintSha256,
+	discoverPreBuildReusableTrainReceiptBySourceTree,
+} from "../validation-cache/packaged-browser-acceptance-receipt-store";
 import {
 	type CleanCandidateTreeSnapshot,
 	captureCleanCandidateTreeSnapshot,
@@ -37,6 +48,13 @@ import {
 	type ValidationSuiteScope,
 } from "../validation-cache/shared-validation-receipt-store";
 import { runGit, tryRunGit } from "../validation-cache/validation-cache-io";
+import {
+	inspectLaunchdRuntimeMetadata,
+	MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
+	type MainlineTrainRunTelemetrySidecar,
+	summarizeHostGateWaitEventsForWindow,
+	writeMainlineTrainRunTelemetrySidecar,
+} from "./mainline-test-train-telemetry-sidecar";
 import {
 	acquireMainlineTestTrainLock,
 	clearActiveTrainStageProcessGroupSync,
@@ -90,8 +108,28 @@ export type MainlineTrainStageExecutor = (
 	input: MainlineTrainStageExecutionInput,
 ) => Promise<MainlineTrainStageExecutionOutput>;
 
+export interface MainlineTrainPackagedBrowserAcceptanceInput {
+	worktreePath: string;
+	runId: string;
+	sourceIdentity: PackagedBrowserAcceptanceSourceIdentity;
+	ephemeralBuildRootDirectory: string;
+	receiptStoreDirectory?: string;
+	targetRuntimePlatform: {
+		osPlatform: string;
+		cpuArch: string;
+		nodeModulesAbi: string;
+	};
+	env: NodeJS.ProcessEnv;
+	onStageProcessStarted?: (pid: number) => void;
+	onStageProcessExited?: () => void;
+}
+
+export type MainlineTrainPackagedBrowserAcceptanceExecutor = (
+	input: MainlineTrainPackagedBrowserAcceptanceInput,
+) => Promise<RunPackagedBrowserAcceptanceResult>;
+
 export type RunMainlineTestTrainResult =
-	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null }
+	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null; preconditionAborted?: boolean }
 	| {
 			outcome: "already_green" | "passed" | "failed";
 			runRecord: MainlineTrainRunRecord;
@@ -421,7 +459,10 @@ async function executeStagedRootTestsStage(
 				[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR]: "heavy-test",
 				[CANARY_OUTCOME_FILE_ENV_VAR]: segmentOutcomePath,
 			};
-			delete segmentEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+			// 仅受控透传 train_recovery 优先级（用于主线红灯恢复复验），其余一律清除防外部意外提权
+			if (input.env[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR] !== "train_recovery") {
+				delete segmentEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+			}
 			if (!baselineHasPackagedArtifact && baselineSnapshot && canaryExpectedHostEnvKey) {
 				segmentEnv[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR] =
 					formatCleanTreeBaselineFingerprint(baselineSnapshot);
@@ -687,12 +728,149 @@ export async function defaultStageExecutor(
 	}
 }
 
+function worktreeDeclaresPlaywrightWebUi(worktreePath: string): boolean {
+	const webPkgPath = join(worktreePath, "web-ui", "package.json");
+	if (!existsSync(webPkgPath)) return false;
+	try {
+		const parsed = JSON.parse(readFileSync(webPkgPath, "utf8")) as {
+			dependencies?: Record<string, unknown>;
+			devDependencies?: Record<string, unknown>;
+		};
+		return Boolean(parsed.devDependencies?.["@playwright/test"] ?? parsed.dependencies?.["@playwright/test"]);
+	} catch {
+		return true;
+	}
+}
+
+async function defaultPackagedBrowserAcceptanceExecutor(
+	input: MainlineTrainPackagedBrowserAcceptanceInput,
+): Promise<RunPackagedBrowserAcceptanceResult> {
+	// 历史提交可能不含新验收套件，此时借用当前宿主仓库的测试套件，但候选依赖始终严格绑定 input.worktreePath。
+	const hostRepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+	const harnessRepoRoot = existsSync(join(input.worktreePath, "web-ui", "playwright.packaged.config.ts"))
+		? input.worktreePath
+		: hostRepoRoot;
+
+	// 构建前先按干净源码树 + 目标平台 ABI + 同用例指纹检查是否已有全绿实测回执（含跨来源失败拦截），命中则 0 秒跳过打包与验收。
+	const expectedSpecFingerprintSha256 = await computePackagedBrowserSpecFingerprintSha256(harnessRepoRoot);
+	const preBuildReuse = await discoverPreBuildReusableTrainReceiptBySourceTree({
+		sourceIdentity: input.sourceIdentity,
+		expectedSpecFingerprintSha256,
+		targetRuntimePlatform: input.targetRuntimePlatform,
+		storeDirectory: input.receiptStoreDirectory,
+		env: input.env,
+	});
+	if (preBuildReuse) {
+		return {
+			receipt: preBuildReuse.receipt,
+			storeReceiptPath: preBuildReuse.receiptPath,
+			explicitOutputPath: null,
+			reusedLayerA: true,
+			reusedLayerB: true,
+		};
+	}
+
+	const webUiDistDir = join(input.ephemeralBuildRootDirectory, "web-ui-dist");
+	const distDir = join(input.ephemeralBuildRootDirectory, "dist");
+	const receiptOutPath = join(input.ephemeralBuildRootDirectory, "train-browser-acceptance-receipt.json");
+	await mkdir(input.ephemeralBuildRootDirectory, { recursive: true, mode: 0o700 });
+	const buildEnv: NodeJS.ProcessEnv = {
+		...input.env,
+		KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY: webUiDistDir,
+		KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: distDir,
+	};
+	const buildResult = await spawnStageChildProcess({
+		stage: "packaged-browser-acceptance",
+		worktreePath: input.worktreePath,
+		argv: ["npm", "run", "build"],
+		env: buildEnv,
+		onStageProcessStarted: input.onStageProcessStarted,
+		onStageProcessExited: input.onStageProcessExited,
+	});
+	if (buildResult.exitCode !== 0) {
+		throw new Error(
+			`主线列车隔离构建生产包失败 (exitCode=${buildResult.exitCode}): ${(buildResult.stderr || buildResult.stdout).trim().slice(-800)}`,
+		);
+	}
+
+	// 通过单一 detached 进程组 leader（spawnStageChildProcess）拉起生产包浏览器验收 CLI，
+	// 并注入 KANBAN_PACKAGED_BROWSER_INHERIT_PROCESS_GROUP=1 使静态服/隔离运行时/Playwright/Chromium 共享同一 PGID，
+	// 确保列车被 SIGKILL 后下一班列车对单一 PGID 一锅端彻底回收，零孤儿泄漏。
+	const cliScriptPath = join(harnessRepoRoot, "scripts", "run-packaged-browser-acceptance.ts");
+	const cliArgs = [
+		"--import",
+		"tsx",
+		cliScriptPath,
+		"--dist-dir",
+		distDir,
+		"--repo-root",
+		harnessRepoRoot,
+		"--candidate-runtime-root",
+		input.worktreePath,
+		"--producer",
+		"mainline-test-train",
+		"--producer-run-id",
+		input.runId,
+		"--source-commit-sha",
+		input.sourceIdentity.commitSha,
+		"--source-tree-oid",
+		input.sourceIdentity.treeOid,
+		"--source-content-manifest-sha256",
+		input.sourceIdentity.contentManifestSha256,
+		"--receipt-out",
+		receiptOutPath,
+		...(input.receiptStoreDirectory ? ["--receipt-store-dir", input.receiptStoreDirectory] : []),
+	];
+	const cliResult = await spawnStageChildProcess({
+		stage: "packaged-browser-acceptance",
+		worktreePath: harnessRepoRoot,
+		argv: [process.execPath, ...cliArgs],
+		env: {
+			...input.env,
+			KANBAN_PACKAGED_BROWSER_INHERIT_PROCESS_GROUP: "1",
+		},
+		onStageProcessStarted: input.onStageProcessStarted,
+		onStageProcessExited: input.onStageProcessExited,
+	});
+	if (!existsSync(receiptOutPath)) {
+		throw new Error(
+			`主线列车生产包浏览器验收未产出回执 (exitCode=${cliResult.exitCode}): ${(cliResult.stderr || cliResult.stdout).trim().slice(-800)}`,
+		);
+	}
+	const receipt: PackagedBrowserAcceptanceReceipt = packagedBrowserAcceptanceReceiptSchema.parse(
+		JSON.parse(readFileSync(receiptOutPath, "utf8")),
+	);
+	let storeReceiptPath = receiptOutPath;
+	let reusedLayerA = receipt.checks.mockPackagedE2e.status === "reused";
+	let reusedLayerB = receipt.checks.isolatedRealRuntimeSmoke.status === "reused";
+	try {
+		const summaryJson = JSON.parse(cliResult.stdout.trim()) as {
+			storeReceiptPath?: unknown;
+			reusedLayerA?: unknown;
+			reusedLayerB?: unknown;
+		};
+		if (typeof summaryJson.storeReceiptPath === "string") storeReceiptPath = summaryJson.storeReceiptPath;
+		if (typeof summaryJson.reusedLayerA === "boolean") reusedLayerA = summaryJson.reusedLayerA;
+		if (typeof summaryJson.reusedLayerB === "boolean") reusedLayerB = summaryJson.reusedLayerB;
+	} catch {
+		// keep receiptOutPath fallback
+	}
+	return {
+		receipt,
+		storeReceiptPath,
+		explicitOutputPath: receiptOutPath,
+		reusedLayerA,
+		reusedLayerB,
+	};
+}
+
 export async function runMainlineTestTrain(options: {
 	repositoryPath: string;
 	baseRef?: string;
 	targetCommitRef?: string;
 	stateRootDirectory?: string;
 	receiptStoreRootDirectory?: string;
+	packagedBrowserAcceptanceReceiptStoreDir?: string;
 	env?: NodeJS.ProcessEnv;
 	environmentOverrides?: {
 		osPlatform?: string;
@@ -702,7 +880,16 @@ export async function runMainlineTestTrain(options: {
 	};
 	stages?: readonly MainlineTrainStageName[];
 	stageExecutor?: MainlineTrainStageExecutor;
+	packagedBrowserAcceptanceExecutor?: MainlineTrainPackagedBrowserAcceptanceExecutor;
 	stopOnFirstFailure?: boolean;
+	resourcePriority?: "normal" | "train_recovery";
+	onLockAcquiredTargetResolved?: (context: {
+		runId: string;
+		targetCommitSha: string;
+		targetTreeOid: string;
+		rootEnvironmentKeySha256: string;
+		webEnvironmentKeySha256: string;
+	}) => Promise<{ proceed?: boolean } | undefined> | { proceed?: boolean } | undefined;
 	onFailureInsideLock?: (context: {
 		runRecord: MainlineTrainRunRecord;
 		isolatedWorktreePath: string;
@@ -736,7 +923,9 @@ export async function runMainlineTestTrain(options: {
 	});
 
 	try {
-		const startedAtIso = new Date().toISOString();
+		const startedAtMs = Date.now();
+		const startedAtIso = new Date(startedAtMs).toISOString();
+		const launchdRuntime = inspectLaunchdRuntimeMetadata({ env });
 		const targetRef = options.targetCommitRef ?? `refs/heads/${baseRef}`;
 		const targetCommitSha = runGit(repositoryPath, ["rev-parse", "--verify", `${targetRef}^{commit}`], env).trim();
 		const targetTreeOid = runGit(repositoryPath, ["rev-parse", "--verify", `${targetCommitSha}^{tree}`], env).trim();
@@ -779,6 +968,18 @@ export async function runMainlineTestTrain(options: {
 			web: computeIsolatedEnv("web"),
 			desktop: computeIsolatedEnv("desktop"),
 		};
+		if (options.onLockAcquiredTargetResolved) {
+			const lockGateResult = await options.onLockAcquiredTargetResolved({
+				runId,
+				targetCommitSha,
+				targetTreeOid,
+				rootEnvironmentKeySha256: baselineEnvByScope.root.environmentKeySha256,
+				webEnvironmentKeySha256: baselineEnvByScope.web.environmentKeySha256,
+			});
+			if (lockGateResult?.proceed === false) {
+				return { outcome: "already_running", holder: null, preconditionAborted: true };
+			}
+		}
 		let anyStageEnvDiverged = false;
 		const candidateSnapshot = captureCleanCandidateTreeSnapshot(isolatedWorktreePath, targetCommitSha, env);
 		const requiredStages = DEFAULT_TRAIN_STAGES.filter(
@@ -786,9 +987,16 @@ export async function runMainlineTestTrain(options: {
 		);
 		const selectedSet = options.stages ? new Set(options.stages) : null;
 		const activeStages = requiredStages.filter((def) => !selectedSet || selectedSet.has(def.stage));
+		const requiresPackagedBrowserStage =
+			Boolean(options.packagedBrowserAcceptanceExecutor) ||
+			worktreeDeclaresPlaywrightWebUi(isolatedWorktreePath) ||
+			existsSync(join(isolatedWorktreePath, "web-ui", "playwright.packaged.config.ts"));
+		const shouldRunPackagedBrowserStage =
+			requiresPackagedBrowserStage && (!selectedSet || selectedSet.has("packaged-browser-acceptance"));
 		const coversAllRequiredStages =
 			activeStages.length === requiredStages.length &&
-			requiredStages.every((req) => activeStages.some((act) => act.stage === req.stage));
+			requiredStages.every((req) => activeStages.some((act) => act.stage === req.stage)) &&
+			(!requiresPackagedBrowserStage || shouldRunPackagedBrowserStage);
 
 		const stageOutcomes: MainlineTrainStageOutcome[] = [];
 		const receiptPaths: Record<string, string> = {};
@@ -802,6 +1010,11 @@ export async function runMainlineTestTrain(options: {
 			[HOST_TEST_LOW_PRIORITY_ENV_VAR]: "1",
 			[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 		};
+		if (options.resourcePriority === "train_recovery") {
+			childEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR] = "train_recovery";
+		} else {
+			delete childEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+		}
 
 		for (const def of activeStages) {
 			const stageScope = resolveDependencyScopeForSuite(def.suiteScope);
@@ -1005,6 +1218,82 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 
+		// 第 6 阶段：生产包真实浏览器验收（置于 5 阶段源码测试之后、且在工作树之外隔离打包，绝不污染 root-tests 的无 dist 门禁）。
+		if (!anyFailed && shouldRunPackagedBrowserStage) {
+			const browserStageStartedAt = Date.now();
+			const ephemeralBuildRootDirectory = join(repoStateDir, "ephemeral-builds", runId);
+			const browserExecutor = options.packagedBrowserAcceptanceExecutor ?? defaultPackagedBrowserAcceptanceExecutor;
+			try {
+				const browserResult = await browserExecutor({
+					worktreePath: isolatedWorktreePath,
+					runId,
+					sourceIdentity: {
+						commitSha: targetCommitSha,
+						treeOid: candidateSnapshot.treeOid,
+						contentManifestSha256: candidateSnapshot.contentManifestSha256,
+					},
+					ephemeralBuildRootDirectory,
+					receiptStoreDirectory: options.packagedBrowserAcceptanceReceiptStoreDir,
+					targetRuntimePlatform: {
+						osPlatform: baselineEnvByScope.root.osPlatform,
+						cpuArch: baselineEnvByScope.root.cpuArch,
+						nodeModulesAbi: baselineEnvByScope.root.nodeModulesAbi,
+					},
+					env: childEnv,
+					onStageProcessStarted: (pid) =>
+						recordActiveTrainStageProcessGroupSync({
+							gitCommonDirectory,
+							platformKey,
+							runId,
+							pgid: pid,
+							pid,
+							stateRootDirectory: options.stateRootDirectory,
+							env,
+						}),
+					onStageProcessExited: () =>
+						clearActiveTrainStageProcessGroupSync({
+							gitCommonDirectory,
+							platformKey,
+							stateRootDirectory: options.stateRootDirectory,
+							env,
+						}),
+				});
+				const browserPassed = browserResult.receipt.overallStatus === "passed";
+				const browserReused = browserResult.reusedLayerA && browserResult.reusedLayerB;
+				const stageDurationMs = Date.now() - browserStageStartedAt;
+				if (!browserReused) allReused = false;
+				receiptPaths["packaged-browser-acceptance"] = browserResult.storeReceiptPath;
+				stageOutcomes.push({
+					stage: "packaged-browser-acceptance",
+					status: !browserPassed ? "failed" : browserReused ? "reused" : "passed",
+					durationMs: stageDurationMs,
+					exitCode: browserPassed ? 0 : browserResult.receipt.overallStatus === "environment_blocked" ? 2 : 1,
+					receiptPath: browserResult.storeReceiptPath,
+					failingTestFiles: [],
+					errorSummary: browserPassed
+						? null
+						: `生产包浏览器验收未通过 (${browserResult.receipt.overallStatus}): ${browserResult.receipt.failureSummary ?? "见验收回执"}`,
+				});
+				if (!browserPassed) {
+					anyFailed = true;
+				}
+			} catch (error) {
+				allReused = false;
+				anyFailed = true;
+				stageOutcomes.push({
+					stage: "packaged-browser-acceptance",
+					status: "failed",
+					durationMs: Date.now() - browserStageStartedAt,
+					exitCode: 1,
+					receiptPath: null,
+					failingTestFiles: [],
+					errorSummary: error instanceof Error ? error.message : String(error),
+				});
+			} finally {
+				await rm(ephemeralBuildRootDirectory, { recursive: true, force: true });
+			}
+		}
+
 		// 核验阶段间环境未发生跨阶段漂移（含 A->B->A 往返漂移）
 		if (!anyFailed) {
 			const ranWebStage = activeStages.some(
@@ -1029,7 +1318,8 @@ export async function runMainlineTestTrain(options: {
 			}
 		}
 
-		const concludedAtIso = new Date().toISOString();
+		const stagesEndedAtMs = Date.now();
+		const concludedAtIso = new Date(stagesEndedAtMs).toISOString();
 		const alreadyGreen =
 			!anyFailed &&
 			coversAllRequiredStages &&
@@ -1068,19 +1358,6 @@ export async function runMainlineTestTrain(options: {
 			env,
 		});
 
-		if (anyFailed && options.onFailureInsideLock) {
-			const triageReportPath = await options.onFailureInsideLock({ runRecord, isolatedWorktreePath });
-			if (triageReportPath) {
-				runRecord = { ...runRecord, triageReportPath };
-				runRecordPath = await writeMainlineTrainRunRecord({
-					gitCommonDirectory,
-					record: runRecord,
-					stateRootDirectory: options.stateRootDirectory,
-					env,
-				});
-			}
-		}
-
 		const nextWatermark =
 			!anyFailed && coversAllRequiredStages
 				? {
@@ -1098,6 +1375,48 @@ export async function runMainlineTestTrain(options: {
 					}
 				: existingPlatformWatermark;
 
+		let hostGateWaitSummary: MainlineTrainRunTelemetrySidecar["hostGateWaitSummary"];
+		try {
+			hostGateWaitSummary = summarizeHostGateWaitEventsForWindow({
+				sinceEpochMs: startedAtMs,
+				untilEpochMs: stagesEndedAtMs,
+				worktreePath: isolatedWorktreePath,
+				env,
+			});
+		} catch {
+			hostGateWaitSummary = { totalWaitedMs: 0, eventCount: 0, byPool: {} };
+		}
+
+		const willRunTriage = anyFailed && Boolean(options.onFailureInsideLock);
+		const failurePublishedAtIso = anyFailed ? new Date().toISOString() : null;
+
+		// 先落盘 telemetry sidecar（含 triageStatus=pending），再更新平台槽位指向本趟失败 runId，
+		// 彻底消除并发巡检在两次写盘间隙读到无 telemetry 的失败运行而提前写入终态 escalated 告警的竞态窗口。
+		let telemetrySidecar: MainlineTrainRunTelemetrySidecar = {
+			schemaVersion: MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
+			runId,
+			baseRef,
+			platformKey,
+			targetCommitSha,
+			targetTreeOid,
+			triageStatus: !anyFailed ? "not_needed" : willRunTriage ? "pending" : "skipped",
+			trainStartedAtIso: startedAtIso,
+			trainStagesEndedAtIso: concludedAtIso,
+			failurePublishedAtIso,
+			triageStartedAtIso: null,
+			triageEndedAtIso: null,
+			launchdRuntime,
+			hostGateWaitSummary,
+			updatedAtIso: new Date().toISOString(),
+		};
+		await writeMainlineTrainRunTelemetrySidecar({
+			gitCommonDirectory,
+			sidecar: telemetrySidecar,
+			stateRootDirectory: options.stateRootDirectory,
+			env,
+		}).catch(() => {});
+
+		// 失败事实立即对外公布（v1 平台槽位指向本趟失败 runId），同时保持全部 v1 strict JSON 零字段变更。
 		const watermarksPath = await writePlatformMainlineTrainWatermark({
 			gitCommonDirectory,
 			baseRef,
@@ -1108,6 +1427,63 @@ export async function runMainlineTestTrain(options: {
 			stateRootDirectory: options.stateRootDirectory,
 			env,
 		});
+
+		if (anyFailed && options.onFailureInsideLock) {
+			const triageStartedAtIso = new Date().toISOString();
+			telemetrySidecar = {
+				...telemetrySidecar,
+				triageStartedAtIso,
+				updatedAtIso: triageStartedAtIso,
+			};
+			await writeMainlineTrainRunTelemetrySidecar({
+				gitCommonDirectory,
+				sidecar: telemetrySidecar,
+				stateRootDirectory: options.stateRootDirectory,
+				env,
+			}).catch(() => {});
+
+			try {
+				const triageReportPath = await options.onFailureInsideLock({ runRecord, isolatedWorktreePath });
+				const triageEndedAtIso = new Date().toISOString();
+				if (triageReportPath) {
+					runRecord = { ...runRecord, triageReportPath };
+					runRecordPath = await writeMainlineTrainRunRecord({
+						gitCommonDirectory,
+						record: runRecord,
+						stateRootDirectory: options.stateRootDirectory,
+						env,
+					});
+				}
+				telemetrySidecar = {
+					...telemetrySidecar,
+					triageStatus: "completed",
+					triageEndedAtIso,
+					updatedAtIso: triageEndedAtIso,
+				};
+				await writeMainlineTrainRunTelemetrySidecar({
+					gitCommonDirectory,
+					sidecar: telemetrySidecar,
+					stateRootDirectory: options.stateRootDirectory,
+					env,
+				}).catch(() => {});
+			} catch (triageError) {
+				const triageEndedAtIso = new Date().toISOString();
+				telemetrySidecar = {
+					...telemetrySidecar,
+					triageStatus: "failed",
+					triageEndedAtIso,
+					updatedAtIso: triageEndedAtIso,
+				};
+				await writeMainlineTrainRunTelemetrySidecar({
+					gitCommonDirectory,
+					sidecar: telemetrySidecar,
+					stateRootDirectory: options.stateRootDirectory,
+					env,
+				}).catch(() => {});
+				throw triageError;
+			}
+		}
+
 		const aggregatedWatermarks = (await readMainlineTrainWatermarks({
 			gitCommonDirectory,
 			baseRef,

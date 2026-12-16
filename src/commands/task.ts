@@ -712,14 +712,16 @@ async function listTasks(input: {
 	let estimatedCostMetadata: Record<string, unknown> | null = null;
 	if (input.includeEstimatedCost) {
 		estimatedCostByTaskId = new Map();
-		if (lastReadBoardFallback || workspace.peerInstanceTarget) {
+		if (lastReadBoardFallback) {
 			estimatedCostMetadata = {
 				status: "unavailable",
-				unavailableReason: "跨实例任务暂不支持估算成本查询",
+				unavailableReason: "跨实例离线缓存视图暂不支持估算成本查询",
 			};
 		} else {
 			try {
-				const costBatch = await runtimeClient.dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query({
+				const costBatch = await createRuntimeTrpcClient(
+					null,
+				).dailyWorkProgressStatistics.getTaskEstimatedCostBatch.query({
 					workspaceIds: [workspace.workspaceId],
 					...(input.estimatedCostWindowMinutes !== undefined
 						? { recentWindowMinutes: input.estimatedCostWindowMinutes }
@@ -986,13 +988,13 @@ async function getTaskFromRuntimeWorkspace(
 				readerPersistentKanbanInstanceId: null,
 			}));
 	const estimatedCostRead = estimatedCostRequest?.includeEstimatedCost
-		? lastReadBoardFallback || workspace.peerInstanceTarget
+		? lastReadBoardFallback
 			? Promise.resolve({
 					estimatedCost: null as unknown,
-					estimatedCostUnavailableReason: "跨实例任务暂不支持估算成本查询",
+					estimatedCostUnavailableReason: "跨实例离线缓存视图暂不支持估算成本查询",
 				})
-			: runtimeClient.dailyWorkProgressStatistics.getTaskEstimatedCostDetail
-					.query({
+			: createRuntimeTrpcClient(null)
+					.dailyWorkProgressStatistics.getTaskEstimatedCostDetail.query({
 						workspaceId: workspace.workspaceId,
 						taskId: found.task.id,
 						...(typeof found.task.createdAt === "number"
