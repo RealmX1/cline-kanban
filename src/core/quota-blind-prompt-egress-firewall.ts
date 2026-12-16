@@ -40,14 +40,14 @@ const QUOTA_LEAK_RULES: readonly QuotaLeakRule[] = [
 	{
 		ruleId: "quota_forecast_artifact_reference",
 		pattern:
-			/\b(?:codex-quota-forecast(?:\.json)?|kanban-quota-control-plane|KANBAN_QUOTA_OBSERVER_TOKEN|quota-observer|claude-usage-monitor|claudeAccountUsageMonitor\.\w+|KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_(?:STORAGE_ROOT|DISABLED)|subscriptionQuota\.(?:getGatedForecast|getDiagnosticsSnapshot|refreshNow|getSettings|saveSettings)|subscriptionQuotaPeer\.readLocalObservations)\b/iu,
+			/\b(?:codex-quota-forecast(?:\.json)?|kanban-quota-control-plane|KANBAN_QUOTA_OBSERVER_TOKEN|quota-observer|claude-usage-monitor|claudeAccountUsageMonitor\.\w+|KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_(?:STORAGE_ROOT|DISABLED)|subscriptionQuota\.(?:getGatedForecast|getDiagnosticsSnapshot|refreshNow|getSettings|saveSettings)|deviceUsagePeer\.\w+|deviceUsage\.getOverview|subscriptionQuotaPeer\.readLocalObservations)\b/iu,
 		reason: "引用了订阅配额控制面文件、令牌、隐藏命令或私有接口。",
 	},
 	{
 		ruleId: "quota_control_plane_structured_payload",
 		// R2：拦截多行或紧凑序列化的配额预测快照 JSON（如直接转发 `kanban quota-observer advisory` 输出）。
 		pattern:
-			/["']?(?:scopedWeeklyLimits|slackRatioRho|remainingSecondaryCombinedTopShare|remainingTopShare|expectedTopUnburnedWastePercentAtReset|expectedSecondaryUsagePercentAtReset|expectedTopUsagePercentAtResetByRollingPace|estimatedMsToSecondaryCapBySessionPace|estimatedMsToSecondaryCapByRollingPace|highestVisibilityState|redeemableByHumanOnly|resetCreditTierCrossings|providerKOnOverrides|isLocalPollerLeader|samplingInstanceId)["']?\s*:|["']?(?:urgent_reset_credit|top_slower_than_secondary_cap|reset_credit_expiring)["']?|["']resetCredits["']\s*:\s*\[/u,
+			/["']?(?:accountFingerprint|scopedWeeklyLimits|slackRatioRho|remainingSecondaryCombinedTopShare|remainingTopShare|expectedTopUnburnedWastePercentAtReset|expectedSecondaryUsagePercentAtReset|expectedTopUsagePercentAtResetByRollingPace|estimatedMsToSecondaryCapBySessionPace|estimatedMsToSecondaryCapByRollingPace|highestVisibilityState|redeemableByHumanOnly|resetCreditTierCrossings|providerKOnOverrides|isLocalPollerLeader|samplingInstanceId)["']?\s*:|["']?(?:urgent_reset_credit|top_slower_than_secondary_cap|reset_credit_expiring)["']?|["']resetCredits["']\s*:\s*\[/u,
 		reason: "包含结构化的订阅配额预测快照或 ResetCredit 控制面 JSON 字段，严禁转发给 Working Agent。",
 	},
 	{

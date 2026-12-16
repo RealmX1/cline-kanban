@@ -578,6 +578,14 @@ import {
 	runtimeCodexConversationStorageOperationResponseSchema,
 } from "../core/codex-conversation-storage-api-contract";
 import {
+	type DeviceAccountUsage,
+	type DeviceUsageOverview,
+	deviceUsageOverviewSchema,
+	localDeviceUsageSchema,
+	peerClaudeActivityRequestSchema,
+	peerClaudeActivityResultSchema,
+} from "../core/device-account-usage-contract";
+import {
 	duplicateProjectConsolidationPreviewRequestSchema,
 	duplicateProjectConsolidationPreviewSchema,
 	duplicateProjectConsolidationRequestSchema,
@@ -1016,6 +1024,11 @@ export interface RuntimeTrpcContext {
 		| "claimCelebrations"
 		| "setWorkDayStart"
 	>;
+	deviceUsageApi?: {
+		getOverview: () => Promise<DeviceUsageOverview>;
+		readLocal: () => DeviceAccountUsage[];
+		checkClaudeActivity: ClaudeAccountUsageMonitorService["checkLocalActivity"];
+	};
 	claudeAccountUsageMonitorApi?: Pick<
 		ClaudeAccountUsageMonitorService,
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
@@ -1924,7 +1937,13 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			failureCode: string | null,
 			resultData: unknown = null,
 		) => {
-			if (type !== "mutation" || path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH) return;
+			// 账号活动核对仅为避免在 URL 中传递指纹而使用 POST，不属于来访写操作。
+			if (
+				type !== "mutation" ||
+				path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH ||
+				path === "deviceUsagePeer.checkClaudeActivity"
+			)
+				return;
 			const { taskIds, claimIds } = extractPeerTaskClaimSubjectsFromRawInput(rawInput);
 			const taskId =
 				readTaskIdField(rawInput) ??
@@ -5254,6 +5273,31 @@ const runtimeApplicationSubscriptionQuotaProcedureRouter = t.router({
 		}),
 });
 
+const deviceUsageRouter = t.router({
+	getOverview: quotaHumanOperatorAdminProcedure.output(deviceUsageOverviewSchema).query(({ ctx }) => {
+		if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+		return ctx.deviceUsageApi.getOverview();
+	}),
+});
+const pairedUsageReader = peerKanbanInstanceIngressGuardedBaseProcedure.use(({ ctx, next }) => {
+	if (
+		!ctx.peerKanbanInstanceAccessorPrincipal ||
+		doesRequestCarryWorkingAgentActorClaims(ctx) ||
+		ctx.quotaObserverCapabilityTokenAuthorized
+	)
+		throw new TRPCError({ code: "FORBIDDEN" });
+	if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+	return next({ ctx: { deviceUsageApi: ctx.deviceUsageApi } });
+});
+const deviceUsagePeerRouter = t.router({
+	readLocal: pairedUsageReader.output(localDeviceUsageSchema).query(({ ctx }) => ctx.deviceUsageApi.readLocal()),
+	// 只读核对使用 POST，账号指纹不进入请求 URL。
+	checkClaudeActivity: pairedUsageReader
+		.input(peerClaudeActivityRequestSchema)
+		.output(peerClaudeActivityResultSchema)
+		.mutation(({ ctx, input }) => ctx.deviceUsageApi.checkClaudeActivity(input)),
+});
+
 const runtimeApplicationSubscriptionQuotaPeerProcedureRouter = t.router({
 	// F01：仅限已配对对端运行时经 peer_runtime_direct 调用，编排器观测令牌绝不可借此读取原始观测！
 	readLocalObservations: peerKanbanInstanceIngressGuardedBaseProcedure
@@ -5298,6 +5342,8 @@ type RuntimeAppRouterProcedureRecord = {
 	peerTaskClaim: typeof runtimeApplicationPeerTaskClaimProcedureRouter;
 	subscriptionQuota: typeof runtimeApplicationSubscriptionQuotaProcedureRouter;
 	subscriptionQuotaPeer: typeof runtimeApplicationSubscriptionQuotaPeerProcedureRouter;
+	deviceUsage: typeof deviceUsageRouter;
+	deviceUsagePeer: typeof deviceUsagePeerRouter;
 };
 const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	agentSystemPrompt: runtimeApplicationAgentSystemPromptRouter,
@@ -5328,6 +5374,8 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	peerTaskClaim: runtimeApplicationPeerTaskClaimProcedureRouter,
 	subscriptionQuota: runtimeApplicationSubscriptionQuotaProcedureRouter,
 	subscriptionQuotaPeer: runtimeApplicationSubscriptionQuotaPeerProcedureRouter,
+	deviceUsage: deviceUsageRouter,
+	deviceUsagePeer: deviceUsagePeerRouter,
 };
 
 export const runtimeAppRouter: ReturnType<typeof t.router<RuntimeAppRouterProcedureRecord>> = t.router(

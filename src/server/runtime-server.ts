@@ -121,6 +121,11 @@ import {
 } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
+import {
+	checkPeerClaudeActivity,
+	getDeviceUsageOverview,
+	readLocalDeviceUsage,
+} from "../peer-kanban-instance-access/device-account-usage";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
@@ -576,6 +581,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			createHash("sha256").update(getRuntimeHomePath()).digest("hex").slice(0, 16),
 		);
 	const claudeAccountUsageMonitorService = createClaudeAccountUsageMonitorService({
+		checkPeerActivity: checkPeerClaudeActivity,
 		previousDatabasePath: monitorOverride
 			? undefined
 			: join(getRuntimeHomePath(), "claude-account-usage-monitor", "monitor-v1.sqlite3"),
@@ -2676,6 +2682,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				? dailyWorkProgressStatisticsService
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
+			deviceUsageApi: {
+				getOverview: () => getDeviceUsageOverview(claudeAccountUsageMonitorService),
+				readLocal: () => readLocalDeviceUsage(claudeAccountUsageMonitorService),
+				checkClaudeActivity: claudeAccountUsageMonitorService.checkLocalActivity,
+			},
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
