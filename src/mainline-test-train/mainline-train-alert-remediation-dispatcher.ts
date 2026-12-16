@@ -30,6 +30,7 @@ import {
 	monitorAiTriageAndAttributionReportSchema,
 	type TaskOwnershipExecutionContext,
 } from "./mainline-failure-triage-and-attribution";
+import { type DeployImpactEvidence, readTriageDeployImpactEvidence } from "./triage-deploy-impact-evidence";
 
 export const DEFAULT_KANBAN_CLI_COMMAND_TIMEOUT_MS = 45_000;
 export const DEFAULT_IDLE_DELIVERY_MAX_WAIT_MS = 3_600_000;
@@ -39,6 +40,8 @@ export const MAX_PENDING_DELIVERY_RECHECK_ATTEMPTS = 24;
 export const MONITOR_FIX_FINGERPRINT_PREFIX = "monitor-fix-fingerprint:";
 const MONITOR_FIX_TASK_TITLE_PREFIX = "[FIX,CI]主线列车红灯自动归因修复";
 const MAX_ERROR_SUMMARY_LENGTH = 600;
+/** 修复任务里最多列出多少条部署影响声明；完整列表在归因报告的附属文件里。 */
+const MAX_DEPLOY_IMPACT_DECLARATIONS_IN_PROMPT = 10;
 const ACTIVE_DISPATCHABLE_COLUMNS = new Set(["in_progress", "review", "validation"]);
 const CONFIRMED_MESSAGE_DELIVERY_STATUSES = new Set([
 	"delivered_and_submit_confirmed",
@@ -180,8 +183,9 @@ export function buildMonitorFixTaskPrompt(options: {
 	alert: MainlineTrainAlertDispatchSource;
 	report: MonitorAiTriageAndAttributionReport;
 	fingerprint: string;
+	deployImpactEvidence?: DeployImpactEvidence | null;
 }): string {
-	const { alert, report, fingerprint } = options;
+	const { alert, report, fingerprint, deployImpactEvidence } = options;
 	const failingFiles =
 		alert.failingTestFiles.length > 0 ? alert.failingTestFiles : report.isolationTriages.map((item) => item.testFile);
 	const uniqueFailingFiles = [...new Set(failingFiles.map((file) => file.trim()).filter(Boolean))];
@@ -201,6 +205,20 @@ export function buildMonitorFixTaskPrompt(options: {
 		? `source=${attribution.source}, matchedBy=${attribution.matchedBy ?? "n/a"}, commit=${attribution.commitSha}, author=${attribution.authorName}, taskId=${attribution.attributedTaskId ?? "无"}, subject="${attribution.subject}"`
 		: "未能定位单一责任提交或任务（请结合归因报告与 bisect 记录核查）";
 
+	const declarations = deployImpactEvidence?.declarations ?? [];
+	const deployImpactSection = declarations.slice(0, MAX_DEPLOY_IMPACT_DECLARATIONS_IN_PROMPT).map((item) => {
+		const note = truncateSummary([item.otherDescription, item.reason].filter(Boolean).join("；"), 200);
+		return `  - \`${item.commitSha.slice(0, 12)}\`：${item.categories.join("、")}（任务 ${item.declaredByTaskId ?? "未注明"}，实例 ${item.declaredByInstanceId ?? "未注明"}）${note ? ` — ${note}` : ""}`;
+	});
+	if (declarations.length > deployImpactSection.length) {
+		deployImpactSection.push(
+			`  - 共 ${declarations.length} 条，以上只列前 ${deployImpactSection.length} 条，其余见归因报告旁的 .deploy-impact.json`,
+		);
+	}
+	if (deployImpactEvidence?.incompleteReason) {
+		deployImpactSection.push(`  - 可能不全：${truncateSummary(deployImpactEvidence.incompleteReason, 200)}`);
+	}
+
 	const sampleErrorExcerpt =
 		report.isolationTriages.find((item) => item.sampleErrorExcerpt)?.sampleErrorExcerpt ?? null;
 
@@ -219,6 +237,9 @@ export function buildMonitorFixTaskPrompt(options: {
 		`- 选项 A 处置裁决：\`${report.remediationAction}\` — ${report.remediationReason}`,
 		`- 归因报告路径：\`${alert.triageReportPath ?? "未落盘"}\``,
 		`- 责任归因摘要：${attributionSummary}`,
+		...(deployImpactSection.length > 0
+			? ["- 首坏提交带入的部署影响声明（作者收尾时自述，供排查方向参考）：", ...deployImpactSection]
+			: []),
 		"- 失败测试列表：",
 		...failingFilesSection,
 		...(sampleErrorExcerpt ? ["", "失败错误摘录：", "```", sampleErrorExcerpt, "```"] : []),
@@ -1459,6 +1480,9 @@ export async function dispatchMainlineTrainAlertRemediation(
 			alert: input.alert,
 			report,
 			fingerprint,
+			deployImpactEvidence: input.alert.triageReportPath
+				? await readTriageDeployImpactEvidence(input.alert.triageReportPath, input.deps?.readTriageReportFile)
+				: null,
 		});
 		const startInPlanModeFlag = policy.monitorFixTaskStartInPlanMode ? "true" : "false";
 

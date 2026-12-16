@@ -11,6 +11,7 @@ import {
 } from "../../../src/mainline-test-train/kanban-cli-invocation";
 import type { MonitorAiTriageAndAttributionReport } from "../../../src/mainline-test-train/mainline-failure-triage-and-attribution";
 import {
+	buildMonitorFixTaskPrompt,
 	buildMonitorFixTaskTitle,
 	computeMonitorFixFailureFingerprint,
 	DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS,
@@ -24,6 +25,7 @@ import {
 	shouldAttemptAlertRemediationDispatch,
 	shouldRetryFailedAlertRemediationDispatch,
 } from "../../../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
+import type { DeployImpactEvidence } from "../../../src/mainline-test-train/triage-deploy-impact-evidence";
 
 const COMMIT_TARGET = "1111111111111111111111111111111111111111";
 const COMMIT_FIRST_BAD = "2222222222222222222222222222222222222222";
@@ -118,6 +120,43 @@ function okJsonOutput(payload: unknown): KanbanCliCommandExecutionOutput {
 }
 
 describe("mainline-train-alert-remediation-dispatcher", () => {
+	it("修复任务正文列出首坏提交带入的部署影响声明，没有声明时不出现该段", () => {
+		const build = (evidence: Partial<DeployImpactEvidence> | null) =>
+			buildMonitorFixTaskPrompt({
+				alert: makeAlert(),
+				report: makeReport(),
+				fingerprint: "fp",
+				deployImpactEvidence: evidence && {
+					schemaVersion: 1,
+					declarations: [],
+					undeclaredCommitCount: 0,
+					incompleteReason: null,
+					...evidence,
+				},
+			});
+		const declaration = {
+			commitSha: COMMIT_FIRST_BAD,
+			categories: ["session-continuity" as const, "other" as const],
+			otherDescription: "首次启动要重建索引",
+			reason: "改了会话协议",
+			declaredByInstanceId: "inst-other-device",
+			declaredByWorkspaceId: "ws-1",
+			declaredByTaskId: "77abc",
+		};
+		const single = build({ declarations: [declaration] });
+		expect(single).toContain(
+			`\`${COMMIT_FIRST_BAD.slice(0, 12)}\`：session-continuity、other（任务 77abc，实例 inst-other-device） — 首次启动要重建索引；改了会话协议`,
+		);
+		expect(single).not.toContain("只列前");
+		const truncated = build({
+			declarations: Array.from({ length: 12 }, () => declaration),
+			incompleteReason: "未能取回其他设备的最新声明",
+		});
+		expect(truncated).toContain("共 12 条，以上只列前 10 条");
+		expect(truncated).toContain("可能不全：未能取回其他设备的最新声明");
+		expect(build(null)).not.toContain("部署影响声明");
+	});
+
 	it("CLI 路径解析按 runtime-bound env > 主仓 dist/cli.js + 已验证 Node 22 > PATH kanban 顺序，透传 env 且不可用时 fail-closed", () => {
 		const repoDistCli = join(FAKE_REPO_ROOT, "dist", "cli.js");
 

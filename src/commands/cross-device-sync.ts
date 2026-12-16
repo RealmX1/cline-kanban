@@ -31,6 +31,7 @@ import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote }
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
 import { listWorkspaceIndexEntries } from "../state/workspace-state";
+import { KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
 import {
 	assertGitBackupTargetVisibilityAllowed,
 	inspectGitBackupRemoteVisibility,
@@ -258,6 +259,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		.option("--other-description <text>", "other 类别的具体影响说明。")
 		.option("--reason <text>", "判断依据（可选）。")
 		.option("--task-id <id>", "做出声明的任务 ID（可选）。")
+		.option("--workspace-id <id>", "该任务所属的工作区 ID；在该任务自己的会话里运行时自动取得。")
 		.action(
 			async (options: {
 				repo?: string;
@@ -266,6 +268,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 				otherDescription?: string;
 				reason?: string;
 				taskId?: string;
+				workspaceId?: string;
 			}) =>
 				runCrossDeviceSyncCommand(async () => {
 					const repoPath = resolve(options.repo ?? process.cwd());
@@ -290,6 +293,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 						reason: options.reason,
 						declaredByInstanceId: identity?.instanceId ?? null,
 						declaredByTaskId: options.taskId ?? null,
+						declaredByWorkspaceId: resolveDeclaringWorkspaceId(options),
 					});
 					const sync = (await readCrossDeviceSyncConfig(repoPath)).coordinationRemote
 						? await syncNotesWithCoordinationRemote({ repoPath, notesRef: DEPLOY_IMPACT_NOTES_REF, push: true })
@@ -375,6 +379,18 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 				};
 			}),
 		);
+}
+
+/** 任务 ID 只在工作区内唯一：未显式给出时，仅当声明的就是当前会话所属任务才采用会话的工作区。 */
+export function resolveDeclaringWorkspaceId(
+	options: { taskId?: string; workspaceId?: string },
+	env: NodeJS.ProcessEnv = process.env,
+): string | null {
+	const explicit = options.workspaceId?.trim();
+	if (explicit) return explicit;
+	// KANBAN_TASK_ID 是卡片 ID；KANBAN_HOOK_TASK_ID 是会话 ID，侧会话与交接后的主会话里两者不同。
+	const isOwnTask = Boolean(options.taskId) && options.taskId === env.KANBAN_TASK_ID?.trim();
+	return (isOwnTask && env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim()) || null;
 }
 
 async function resolveCommitOid(repoPath: string, rev: string): Promise<string> {

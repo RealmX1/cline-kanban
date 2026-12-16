@@ -352,8 +352,10 @@ export async function readTrackedDeployReady(repoPath: string, baseRef: string):
 // ---------------------------------------------------------------------------------------------------------------
 // 红灯认领
 
-export const redClaimSchema = z.strictObject({
-	schemaVersion: z.literal(1),
+const RED_CLAIM_SCHEMA_VERSION = 1;
+// 认领由版本不同的设备共同读写：忽略不认识的字段，只增可选字段不必升版本。
+export const redClaimSchema = z.object({
+	schemaVersion: z.literal(RED_CLAIM_SCHEMA_VERSION),
 	redCommitSha: z.string().regex(/^[0-9a-f]{40,64}$/u),
 	baseRef: z.string().min(1),
 	/** 判红的平台：认领按平台区分，只有同一平台判绿才解决它。 */
@@ -443,7 +445,7 @@ export async function claimRedCommit(input: {
 				heldBySelf && current
 					? { ...current, leaseExpiresAtEpochMs: nowMs + leaseMs }
 					: {
-							schemaVersion: 1,
+							schemaVersion: RED_CLAIM_SCHEMA_VERSION,
 							redCommitSha: input.redCommitSha,
 							baseRef: input.baseRef,
 							platformKey: input.platformKey,

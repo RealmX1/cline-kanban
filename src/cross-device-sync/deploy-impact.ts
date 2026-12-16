@@ -61,8 +61,22 @@ const SESSION_CONTINUITY_PATH_PREFIXES = [
 const VERSION_CONSTANT_DECLARATION_PATTERN =
 	/^[+-]\s*(?:export\s+)?(?:const|let|var)\s+([A-Z][A-Z0-9_]*_VERSION)\s*(?::[^=]*)?=(?!=)/u;
 const SESSION_CONTINUITY_VERSION_CONSTANT_NAME_PATTERN = /(?:PTY_HOST_WIRE_PROTOCOL|WIRE_PROTOCOL)_VERSION$/u;
-const PEER_PROTOCOL_VERSION_CONSTANT_NAME_PATTERN = /^PEER_[A-Z0-9_]*PROTOCOL_VERSION$/u;
+/** 排除 `…_OF_PROTOCOL_VERSION`：那是「与协议版本无关的路径集合」之类的名字，不是版本号。 */
+const PEER_PROTOCOL_VERSION_CONSTANT_NAME_PATTERN = /^PEER_[A-Z0-9_]*(?<!_OF_)PROTOCOL_VERSION$/u;
 const STATE_VERSION_CONSTANT_NAME_PATTERN = /(?:SCHEMA|INDEX|TABLE|STORAGE|FORMAT|LEDGER|STATE)_VERSION$/u;
+
+/**
+ * 版本常量按名字归类；不属于任何一类时返回 null。
+ * 版本守卫（`test/versioned-contracts/`）用同一判据找出必须登记结构指纹的常量，两边不会各认一套。
+ */
+export function classifyVersionConstantName(
+	constantName: string,
+): Extract<DeployImpactCategory, "session-continuity" | "peer-protocol" | "state-migration"> | null {
+	if (SESSION_CONTINUITY_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) return "session-continuity";
+	if (PEER_PROTOCOL_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) return "peer-protocol";
+	if (STATE_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) return "state-migration";
+	return null;
+}
 
 export interface DeployImpactClassification {
 	categories: DeployImpactCategory[];
@@ -141,16 +155,10 @@ export async function classifyDeployImpact(input: {
 			}
 			const constantName = VERSION_CONSTANT_DECLARATION_PATTERN.exec(line)?.[1];
 			if (!constantName) continue;
-			if (SESSION_CONTINUITY_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) {
-				categories.add("session-continuity");
-				evidence.push(`session-continuity: ${currentPath} ${constantName} 变化`);
-			} else if (PEER_PROTOCOL_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) {
-				categories.add("peer-protocol");
-				evidence.push(`peer-protocol: ${currentPath} ${constantName} 变化`);
-			} else if (STATE_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) {
-				categories.add("state-migration");
-				evidence.push(`state-migration: ${currentPath} ${constantName} 变化`);
-			}
+			const category = classifyVersionConstantName(constantName);
+			if (!category) continue;
+			categories.add(category);
+			evidence.push(`${category}: ${currentPath} ${constantName} 变化`);
 		}
 	}
 	if (categories.size === 0) categories.add("none");
@@ -160,14 +168,19 @@ export async function classifyDeployImpact(input: {
 // ---------------------------------------------------------------------------------------------------------------
 // 收尾声明
 
-export const deployImpactDeclarationSchema = z.strictObject({
-	kind: z.literal("deploy-impact-declaration"),
-	schemaVersion: z.literal(1),
+const DEPLOY_IMPACT_DECLARATION_KIND = "deploy-impact-declaration";
+const DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION = 1;
+// 声明经 git notes 在版本不同的设备间共享：读取时忽略不认识的字段，只增可选字段不必升版本。
+export const deployImpactDeclarationSchema = z.object({
+	kind: z.literal(DEPLOY_IMPACT_DECLARATION_KIND),
+	schemaVersion: z.literal(DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION),
 	categories: z.array(deployImpactCategorySchema).min(1),
 	otherDescription: z.string().nullable(),
 	reason: z.string().nullable(),
 	declaredByInstanceId: z.string().nullable(),
 	declaredByTaskId: z.string().nullable(),
+	/** 声明任务所属的工作区：任务 ID 只在工作区内唯一。早期声明没有这一项。 */
+	declaredByWorkspaceId: z.string().optional(),
 	declaredAtEpochMs: z.number().int().nonnegative(),
 });
 export type DeployImpactDeclaration = z.infer<typeof deployImpactDeclarationSchema>;
@@ -181,6 +194,7 @@ export async function writeDeployImpactDeclaration(input: {
 	reason?: string | null;
 	declaredByInstanceId?: string | null;
 	declaredByTaskId?: string | null;
+	declaredByWorkspaceId?: string | null;
 	nowMs?: number;
 }): Promise<DeployImpactDeclaration> {
 	const categories = normalizeCategorySet(input.categories);
@@ -189,13 +203,14 @@ export async function writeDeployImpactDeclaration(input: {
 		throw new Error("声明 other 类别时必须用文字说明具体影响。");
 	}
 	const declaration: DeployImpactDeclaration = deployImpactDeclarationSchema.parse({
-		kind: "deploy-impact-declaration",
-		schemaVersion: 1,
+		kind: DEPLOY_IMPACT_DECLARATION_KIND,
+		schemaVersion: DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION,
 		categories,
 		otherDescription,
 		reason: input.reason?.trim() || null,
 		declaredByInstanceId: input.declaredByInstanceId ?? null,
 		declaredByTaskId: input.declaredByTaskId ?? null,
+		...(input.declaredByWorkspaceId ? { declaredByWorkspaceId: input.declaredByWorkspaceId } : {}),
 		declaredAtEpochMs: input.nowMs ?? Date.now(),
 	});
 	for (const commitOid of input.commitOids) {
@@ -209,14 +224,32 @@ export async function writeDeployImpactDeclaration(input: {
 	return declaration;
 }
 
+/** 读不懂的声明（多半来自更新版本的设备）不能当作没有声明：按需要复核的 other 处理，只收紧不放宽。 */
+const UNRECOGNIZED_DECLARATION: DeployImpactDeclaration = {
+	kind: DEPLOY_IMPACT_DECLARATION_KIND,
+	schemaVersion: DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION,
+	categories: ["other"],
+	otherDescription: "该提交有一条本机版本读不懂的部署影响声明，可能来自更新版本的设备，需要核对原始 notes。",
+	reason: null,
+	declaredByInstanceId: null,
+	declaredByTaskId: null,
+	declaredAtEpochMs: 0,
+};
+
+function isUnrecognizedDeclaration(record: unknown): boolean {
+	return z.object({ kind: z.literal(DEPLOY_IMPACT_DECLARATION_KIND) }).safeParse(record).success;
+}
+
 export async function readDeployImpactDeclarations(
 	repoPath: string,
 	commitOid: string,
+	notesRef: string = DEPLOY_IMPACT_NOTES_REF,
 ): Promise<DeployImpactDeclaration[]> {
 	const declarations: DeployImpactDeclaration[] = [];
-	for (const record of await readNoteRecords(repoPath, DEPLOY_IMPACT_NOTES_REF, commitOid)) {
+	for (const record of await readNoteRecords(repoPath, notesRef, commitOid)) {
 		const parsed = deployImpactDeclarationSchema.safeParse(record);
 		if (parsed.success) declarations.push(parsed.data);
+		else if (isUnrecognizedDeclaration(record)) declarations.push(UNRECOGNIZED_DECLARATION);
 	}
 	return declarations;
 }
@@ -224,9 +257,10 @@ export async function readDeployImpactDeclarations(
 // ---------------------------------------------------------------------------------------------------------------
 // 判绿证明（供「分界点已判绿」判断）
 
-export const greenAttestationSchema = z.strictObject({
+const GREEN_ATTESTATION_SCHEMA_VERSION = 1;
+export const greenAttestationSchema = z.object({
 	kind: z.literal("green-attestation"),
-	schemaVersion: z.literal(1),
+	schemaVersion: z.literal(GREEN_ATTESTATION_SCHEMA_VERSION),
 	platformKey: z.string().min(1),
 	trainRunId: z.string().nullable(),
 	attestedByInstanceId: z.string().nullable(),
@@ -243,7 +277,11 @@ export async function writeGreenAttestation(input: {
 		repoPath: input.repoPath,
 		notesRef: GREEN_ATTESTATION_NOTES_REF,
 		commitOid: input.commitOid,
-		record: greenAttestationSchema.parse({ kind: "green-attestation", schemaVersion: 1, ...input.attestation }),
+		record: greenAttestationSchema.parse({
+			kind: "green-attestation",
+			schemaVersion: GREEN_ATTESTATION_SCHEMA_VERSION,
+			...input.attestation,
+		}),
 	});
 }
 
