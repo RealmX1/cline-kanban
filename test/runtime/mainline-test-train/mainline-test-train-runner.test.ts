@@ -313,6 +313,73 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		expect(await run()).toBe(commit1);
 	});
 
+	it("部署候选模式：收据用不上或不能推进水位时立即返回，不跑任何阶段", async () => {
+		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		mkdirSync(join(root, "node_modules"), { recursive: true });
+		writeFileSync(join(root, "node_modules", ".package-lock.json"), '{"installed":1}');
+		const { worktreePath: candidatePath } = repo.createLinkedWorktree({
+			worktreeDirectoryName: "candidate",
+			branchName: "deployment-candidate",
+			startPoint: commit1,
+		});
+		mkdirSync(join(candidatePath, "node_modules"), { recursive: true });
+		const installInCandidate = (metadata: string) =>
+			writeFileSync(join(candidatePath, "node_modules", ".package-lock.json"), metadata);
+		let executed = 0;
+		const run = (targetCommitRef: string) =>
+			runMainlineTestTrain({
+				env: defaultTrainEnv(fixture),
+				repositoryPath: candidatePath,
+				baseRef: "main",
+				targetCommitRef,
+				deploymentCandidateCheckoutPath: candidatePath,
+				stateRootDirectory: stateRoot,
+				receiptStoreRootDirectory: receiptRoot,
+				stageExecutor: async () => {
+					executed += 1;
+					return { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 1 };
+				},
+			});
+
+		installInCandidate('{"installed":2}');
+		expect(await run(commit1)).toMatchObject({
+			outcome: "not_eligible",
+			reason: expect.stringContaining("依赖与主仓"),
+		});
+		expect(executed).toBe(0);
+
+		// 依赖一致：从候选目录启动也能通过，且候选（含自己的 dist）随后能直接发现这些收据
+		installInCandidate('{"installed":1}');
+		expect((await run(commit1)).outcome).toBe("passed");
+		expect(executed).toBe(5);
+		mkdirSync(join(candidatePath, "dist"), { recursive: true });
+		writeFileSync(join(candidatePath, "dist", "cli.js"), "built");
+		writeFileSync(join(resolveGitCommonDirectory(root), "info", "exclude"), "dist\n");
+		const discovered = await discoverReusableSharedValidationReceiptPathsForCandidate({
+			storeRootDirectory: receiptRoot,
+			repositoryPath: candidatePath,
+		});
+		expect(discovered.some((path) => path.includes("root-tests"))).toBe(true);
+
+		// 水位前进后，再部署更早的提交（回滚）或链外提交（repair）都不占用列车
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 2;\n");
+		const commit2 = repo.commitAllRepositoryFilesAtDate({
+			message: "service 2",
+			authorAndCommitterIsoDate: "2026-12-10T02:02:00Z",
+		});
+		expect((await run(commit2)).outcome).toBe("passed");
+		repo.runGit(["checkout", "-q", "-b", "repair"]);
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 3;\n");
+		const repairCommit = repo.commitAllRepositoryFilesAtDate({
+			message: "repair",
+			authorAndCommitterIsoDate: "2026-12-10T02:03:00Z",
+		});
+		executed = 0;
+		for (const target of [commit1, repairCommit])
+			expect(await run(target)).toMatchObject({ outcome: "not_eligible", reason: expect.stringContaining("水位") });
+		expect(executed).toBe(0);
+	});
+
 	it("宿主缺测试工具时不跑任何阶段，不写运行记录、收据或水位", async () => {
 		const { fixture, repo, root, stateRoot, receiptRoot } = createTrainRepoFixture();
 		const analyzerDirectory = join(root, "scripts", "agent-command-and-inline-script-usage-analysis");

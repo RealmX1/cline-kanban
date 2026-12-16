@@ -2,7 +2,9 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { fingerprintLocalDeploymentDistribution } from "../../../src/deployment/local-deployment-distribution-manifest";
 import type * as LocalDeploymentProcessIdentityModule from "../../../src/deployment/local-deployment-process-identity";
+import type * as MainlineTrainValidationModule from "../../../src/deployment/local-redeployment-mainline-train-validation";
 import type * as LocalRedeploymentPreparationModule from "../../../src/deployment/local-redeployment-preparation";
 import {
 	type FrozenLocalRedeploymentRequest,
@@ -28,6 +30,12 @@ const doubles = vi.hoisted(() => ({
 	exitProof: vi.fn(async () => true),
 	readRecords: vi.fn<() => Promise<unknown[]>>(),
 	runtimeFetch: vi.fn<typeof fetch>(),
+	runTrain: vi.fn<typeof MainlineTrainValidationModule.runMainlineTrainForDeploymentCandidate>(),
+}));
+
+vi.mock("../../../src/deployment/local-redeployment-mainline-train-validation", async (importOriginal) => ({
+	...(await importOriginal<typeof MainlineTrainValidationModule>()),
+	runMainlineTrainForDeploymentCandidate: doubles.runTrain,
 }));
 
 vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
@@ -174,7 +182,8 @@ async function backgroundFixture() {
 	await mkdir(candidate, { recursive: true });
 	const entrypoint = "isolated validated candidate";
 	await writeFile(join(candidate, "cli.js"), entrypoint);
-	await writeLocalRedeploymentBackgroundValidationIntent(directory, frozen, localRedeploymentSha256("isolated"));
+	const { candidateDistributionSha256 } = await fingerprintLocalDeploymentDistribution(candidate);
+	await writeLocalRedeploymentBackgroundValidationIntent(directory, frozen, candidateDistributionSha256);
 	const receipt = JSON.stringify({
 		deploymentId: frozen.request.executionId,
 		deployedSourceCommit: frozen.request.candidateSourceCommit,
@@ -192,7 +201,7 @@ async function backgroundFixture() {
 	const archivedStatus = async () =>
 		JSON.parse(await readFile(join(directory, "background-validation-status.json"), "utf8"));
 	const requests = () => doubles.runtimeFetch.mock.calls.filter(([, init]) => init?.method === "POST");
-	return { directory, frozen, diagnostic, archivedStatus, requests };
+	return { directory, frozen, diagnostic, archivedStatus, requests, candidateDistributionSha256 };
 }
 
 it("父进程未确认退出时保留待派发意图", async () => {
@@ -429,4 +438,142 @@ it("后台完整验证仅在 passed 终态（含结果已存在时的重入恢�
 	await runLocalRedeploymentBackgroundValidation(directory);
 	expect(existsSync(join(directory, "candidate-source-checkout", "node_modules"))).toBe(false);
 	expect(existsSync(join(directory, "post-success-candidate-node-modules-cleanup.json"))).toBe(true);
+});
+
+/** 让后台 worker 通过归属校验，并按脚本给出每次只读检查与实际执行的结论。 */
+async function backgroundWorkerFixture(
+	conclusions: Array<"missing_check" | "reused_source_evidence" | "quality_validation_failed">,
+) {
+	const context = await backgroundFixture();
+	const { directory, frozen, diagnostic, candidateDistributionSha256 } = context;
+	await writeFile(
+		join(directory, "candidate-build-receipt.json"),
+		JSON.stringify({
+			requestSha256: frozen.requestSha256,
+			candidateDistributionSha256,
+			distributionDirectoryPath: join(directory, "candidate-source-checkout", "dist"),
+		}),
+	);
+	let specification: Record<string, unknown> = {};
+	let idempotencyKey = "";
+	doubles.runtimeFetch.mockImplementation(async (_url, init) => {
+		if (init?.method !== "POST") return Response.json({ result: { data: diagnostic } });
+		({ specification, idempotencyKey } = JSON.parse(String(init.body)));
+		return new Response(null, { status: 503 });
+	});
+	await expect(dispatchLocalRedeploymentBackgroundValidation(directory)).rejects.toThrow("尚未确认");
+	const revocationFile = join(directory, "child-revocation.json");
+	doubles.readRecords.mockResolvedValue([
+		...(await doubles.readRecords()),
+		{
+			executionId: "bg-child",
+			taskId: frozen.request.taskId,
+			idempotencyKey,
+			specification,
+			revocationFile,
+			revokedAtEpochMs: null,
+		},
+	]);
+	vi.stubEnv("KANBAN_COMMAND_EXECUTION_ID", "bg-child");
+	vi.stubEnv("KANBAN_COMMAND_EXECUTION_REVOCATION_FILE", revocationFile);
+	const executedPreparers: string[] = [];
+	doubles.execute.mockImplementation(async (...received: unknown[]) => {
+		const arguments_ = received[1] as string[];
+		const inspectOnly = arguments_.includes("--inspect-only");
+		executedPreparers.push(inspectOnly ? "inspect" : "run");
+		const output = arguments_[arguments_.indexOf("--output-directory") + 1] ?? "";
+		await mkdir(output, { recursive: true });
+		const decision = inspectOnly ? (conclusions.shift() ?? "missing_check") : "executed_missing_check";
+		await writeFile(
+			join(output, "source-validation-evidence-reuse-report.json"),
+			JSON.stringify({
+				candidateSourceCommit: frozen.request.candidateSourceCommit,
+				status: inspectOnly ? "inspection_complete" : "passed",
+				sourceValidationCheckResults: [{ name: "runtime-tests", decision, evidencePath: "/receipts/one.json" }],
+			}),
+		);
+		return { stdout: "", stderr: "" };
+	});
+	const readResult = async () =>
+		JSON.parse(await readFile(join(directory, "background-validation-result.json"), "utf8"));
+	return { ...context, executedPreparers, readResult, revocationFile };
+}
+
+it("列车给出通过收据后直接完成，不再执行私有全量", async () => {
+	const { directory, executedPreparers, readResult } = await backgroundWorkerFixture([
+		"missing_check",
+		"reused_source_evidence",
+	]);
+	doubles.runTrain.mockResolvedValue({
+		status: "concluded",
+		trainRunId: "train-1",
+		trainOutcome: "passed",
+		remediation: null,
+	});
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(await readResult()).toMatchObject({ status: "passed", evidencePath: "/receipts/one.json" });
+	expect(executedPreparers).toEqual(["inspect", "inspect"]);
+	expect(doubles.runTrain.mock.calls[0]?.[0].phase).toBe("after_publication");
+});
+
+it("列车失败并已派修时，原会话只收到一条注明处理方的通知", async () => {
+	const { directory, executedPreparers, readResult } = await backgroundWorkerFixture([
+		"missing_check",
+		"quality_validation_failed",
+	]);
+	doubles.runTrain.mockResolvedValue({
+		status: "concluded",
+		trainRunId: "train-9",
+		trainOutcome: "failed",
+		remediation: { status: "dispatched", targetTaskId: "fix01" },
+	});
+	await runLocalRedeploymentBackgroundValidation(directory);
+	const result = await readResult();
+	expect(result.status).toBe("failed");
+	expect(result.agentContinuationNotice.text).toMatch(/train-9.*fix01.*不要重复修复/u);
+	expect(executedPreparers).not.toContain("run");
+});
+
+it.each([
+	["列车未能使用", { status: "private_validation", reason: "提交早于水位" }],
+	[
+		"列车跑完但没有根测试收据",
+		{ status: "concluded", trainRunId: "train-1", trainOutcome: "failed", remediation: null },
+	],
+] as const)("%s时由部署执行私有全量兜底", async (_name, trainResult) => {
+	const { directory, executedPreparers, readResult } = await backgroundWorkerFixture([
+		"missing_check",
+		"missing_check",
+	]);
+	doubles.runTrain.mockResolvedValue(trainResult);
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(await readResult()).toMatchObject({ status: "passed" });
+	expect(executedPreparers).toEqual(["inspect", "inspect", "run"]);
+});
+
+it("缺宿主工具记为环境失败，不执行私有全量", async () => {
+	const { directory, executedPreparers, readResult } = await backgroundWorkerFixture(["missing_check"]);
+	doubles.runTrain.mockResolvedValue({ status: "environment_blocked", reason: "python3 当前为 3.9.6" });
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(await readResult()).toMatchObject({ status: "environment_failed", error: "python3 当前为 3.9.6" });
+	expect(executedPreparers).toEqual(["inspect"]);
+});
+
+it.each(["cancelled", "superseded"] as const)("列车执行期间 %s 时按该终态收尾且不清理候选", async (terminal) => {
+	const { directory, frozen, readResult, revocationFile } = await backgroundWorkerFixture(["missing_check"]);
+	await mkdir(join(directory, "candidate-source-checkout", "node_modules"), { recursive: true });
+	doubles.runTrain.mockImplementation(async ({ shouldStop }) => {
+		expect(await shouldStop()).toBe(false);
+		if (terminal === "cancelled") await writeFile(revocationFile, "{}");
+		else
+			await writeFile(
+				join(frozen.request.runtimeIdentity.runtimeHomeDirectoryPath, "last-deployed-source-commit.json"),
+				JSON.stringify({ deploymentId: "newer", deployedSourceCommit: "f".repeat(40) }),
+			);
+		expect(await shouldStop()).toBe(true);
+		return { status: "stopped" };
+	});
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(await readResult()).toMatchObject({ status: terminal });
+	expect(existsSync(join(directory, "candidate-source-checkout", "node_modules"))).toBe(true);
 });

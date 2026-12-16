@@ -533,6 +533,65 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(state.lastConsumedGeneration).toBe(0);
 	});
 
+	it("只派修模式：为当前提交已记录的失败补建告警并派修，任何情况下都不启动列车", async () => {
+		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-deploy-failed");
+		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
+		let dispatched = 0;
+		const trigger = (snapshot: { commitSha: string; treeOid: string }) =>
+			runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				stateRootDirectory: createTempStateDir(),
+				debounceSeconds: 0,
+				dispatchRecordedFailureOnly: true,
+				ignoreIdleGate: true,
+				alertRemediationDispatchPolicy: { enabled: true },
+				deps: {
+					sleep: async () => {},
+					readBaseSnapshot: () => snapshot,
+					readRuntimeEnvironment: () => ({
+						platformKey: "darwin-arm64-node22",
+						environmentKeySha256: ENV_KEY_1,
+						webEnvironmentKeySha256: null,
+					}),
+					readWatermark: async () => null,
+					readLatestRun: async () => failedRecord,
+					dispatchAlertRemediation: async () => {
+						dispatched += 1;
+						return {
+							status: "dispatched",
+							action: "auto_fix_in_isolated_worktree",
+							idempotencyKey: "key",
+							attemptCount: 1,
+							lastAttemptAtIso: "2026-12-16T00:00:00.000Z",
+							dispatchedAtIso: "2026-12-16T00:00:00.000Z",
+							targetTaskId: "fix01",
+							errorSummary: null,
+						};
+					},
+					executeTrain: async () => {
+						throw new Error("只派修模式不得启动列车");
+					},
+				},
+			});
+
+		const onFailedCommit = await trigger({ commitSha: COMMIT_A, treeOid: TREE_A });
+		expect(onFailedCommit).toMatchObject({
+			outcome: "already_failed_recorded",
+			lastRunId: "run-deploy-failed",
+			remediationDispatch: { status: "dispatched", targetTaskId: "fix01" },
+		});
+		expect(dispatched).toBe(1);
+
+		const mainMovedOn = await trigger({ commitSha: COMMIT_B, treeOid: TREE_B });
+		expect(mainMovedOn).toMatchObject({
+			outcome: "no_dispatchable_failure",
+			observedBaseSha: COMMIT_B,
+			runsExecuted: 0,
+		});
+		expect(dispatched).toBe(1);
+	});
+
 	it("already_running 等待耗尽时不误推进 lastConsumedGeneration，且防抖期分支消失不空转重抢锁", async () => {
 		const stateDir = createTempStateDir();
 		const gitCommonDirectory = resolveGitCommonDirectory(process.cwd());

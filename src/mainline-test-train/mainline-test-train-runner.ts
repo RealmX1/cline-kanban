@@ -142,6 +142,8 @@ export type RunMainlineTestTrainResult =
 	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null; preconditionAborted?: boolean }
 	/** 宿主缺少测试必需工具：未执行任何阶段，不写运行记录、收据或水位。 */
 	| { outcome: "environment_blocked"; targetCommitSha: string; missingHostTools: MissingFullTestSuiteHostTool[] }
+	/** 仅部署候选模式：本趟结论无法推进水位或无法被候选复用，未执行任何阶段，由部署自行验证。 */
+	| { outcome: "not_eligible"; targetCommitSha: string; reason: string }
 	| {
 			outcome: "already_green" | "passed" | "failed";
 			runRecord: MainlineTrainRunRecord;
@@ -858,6 +860,11 @@ export async function runMainlineTestTrain(options: {
 	repositoryPath: string;
 	baseRef?: string;
 	targetCommitRef?: string;
+	/**
+	 * 部署候选的独立检出目录。提供后，仅当本趟既能推进水位、收据又能被该候选直接复用时才执行；
+	 * 否则立即返回 `not_eligible`，避免部署白等一趟用不上的全量。
+	 */
+	deploymentCandidateCheckoutPath?: string;
 	stateRootDirectory?: string;
 	receiptStoreRootDirectory?: string;
 	packagedBrowserAcceptanceReceiptStoreDir?: string;
@@ -952,10 +959,6 @@ export async function runMainlineTestTrain(options: {
 			env,
 		});
 
-		const missingHostTools = findMissingFullTestSuiteHostTools({ repositoryPath: isolatedWorktreePath, env });
-		if (missingHostTools.length > 0) {
-			return { outcome: "environment_blocked", targetCommitSha, missingHostTools };
-		}
 		const watermarkCanAdvance = canAdvanceWatermarkToTarget({
 			repositoryPath,
 			baseRefCommitSha,
@@ -969,6 +972,22 @@ export async function runMainlineTestTrain(options: {
 				...options.environmentOverrides,
 				dependencyScope,
 			});
+		if (options.deploymentCandidateCheckoutPath) {
+			const reason = !watermarkCanAdvance
+				? `提交不在 ${baseRef} 链上，或早于当前绿灯水位 ${previousWatermarkCommitSha}`
+				: computeIsolatedEnv("web").environmentKeySha256 !==
+						computeValidationRuntimeEnvironment(options.deploymentCandidateCheckoutPath, {
+							...options.environmentOverrides,
+							dependencyScope: "web",
+						}).environmentKeySha256
+					? "候选独立安装的依赖与主仓已安装依赖不一致，列车收据无法复用"
+					: null;
+			if (reason) return { outcome: "not_eligible", targetCommitSha, reason };
+		}
+		const missingHostTools = findMissingFullTestSuiteHostTools({ repositoryPath: isolatedWorktreePath, env });
+		if (missingHostTools.length > 0) {
+			return { outcome: "environment_blocked", targetCommitSha, missingHostTools };
+		}
 		const baselineEnvByScope: Record<ValidationDependencyScope, ValidationRuntimeEnvironment> = {
 			root: computeIsolatedEnv("root"),
 			web: computeIsolatedEnv("web"),

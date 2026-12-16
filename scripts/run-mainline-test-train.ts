@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
@@ -51,6 +51,7 @@ import {
 	readPlatformMainlineTrainStateDetailed,
 	reapOrphanTrainStageProcessGroupIfAlive,
 	resolveMainlineTestTrainRepoStateDirectory,
+	terminateOwnActiveTrainStageProcessGroupSync,
 	writeMainlineTrainRunRecord,
 } from "../src/mainline-test-train/mainline-test-train-watermark-store";
 import type { MainlineTrainAlertRemediationDispatch } from "../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
@@ -78,6 +79,7 @@ interface TrainCliArgs {
 	subcommand: "run" | "status" | "triage";
 	baseRef: string;
 	targetCommit: string | null;
+	deploymentCandidateCheckout: string | null;
 	runId: string | null;
 	workspaceId: string | null;
 	autoTriage: boolean;
@@ -100,6 +102,7 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 		subcommand,
 		baseRef: "main",
 		targetCommit: null,
+		deploymentCandidateCheckout: null,
 		runId: null,
 		workspaceId: null,
 		autoTriage: true,
@@ -118,6 +121,11 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 			index += 1;
 		} else if (token.startsWith("--target-commit=")) {
 			parsed.targetCommit = requireFullCommitSha(token.slice("--target-commit=".length));
+		} else if (token === "--deployment-candidate-checkout") {
+			const value = argv[index + 1]?.trim() ?? "";
+			if (!isAbsolute(value)) throw new Error("--deployment-candidate-checkout 必须是绝对路径");
+			parsed.deploymentCandidateCheckout = value;
+			index += 1;
 		} else if (token === "--run-id" && argv[index + 1]) {
 			parsed.runId = argv[index + 1] ?? null;
 			index += 1;
@@ -132,7 +140,7 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 			parsed.autoTriage = false;
 		} else if (token === "--help" || token === "-h") {
 			process.stdout.write(
-				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--target-commit <40 位 SHA>] [--run-id <id>] [--workspace-id <id>] [--no-triage]\n",
+				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--target-commit <40 位 SHA>] [--deployment-candidate-checkout <绝对路径>] [--run-id <id>] [--workspace-id <id>] [--no-triage]\n",
 			);
 			process.exit(0);
 		}
@@ -627,14 +635,36 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	// 列车阶段在各自的 detached 进程组内运行；被终止时先清掉自己的阶段进程组，不把测试进程留给下一趟回收。
+	// 只在持有单飞锁期间注册：未持锁时登记的阶段进程组属于另一趟列车，绝不能误杀。
+	let ownRunId: string | null = null;
+	const terminateOwnStageThenExit = (signal: NodeJS.Signals): void => {
+		if (ownRunId)
+			terminateOwnActiveTrainStageProcessGroupSync({
+				gitCommonDirectory,
+				platformKey: runtimeEnv.platformKey,
+				runId: ownRunId,
+			});
+		process.exit(signal === "SIGINT" ? 130 : 143);
+	};
+
 	const { result, triage: triageOutput } = await runMainlineTestTrainWithAutoTriage({
 		repositoryPath: repoRoot,
 		baseRef: args.baseRef,
 		targetCommitRef: args.targetCommit ?? undefined,
+		deploymentCandidateCheckoutPath: args.deploymentCandidateCheckout ?? undefined,
 		workspaceId: args.workspaceId,
 		autoTriage: args.autoTriage,
+		onLockAcquiredTargetResolved: ({ runId }) => {
+			ownRunId = runId;
+			process.once("SIGTERM", terminateOwnStageThenExit);
+			process.once("SIGINT", terminateOwnStageThenExit);
+			return undefined;
+		},
 	});
-	if (result.outcome === "already_running") {
+	process.off("SIGTERM", terminateOwnStageThenExit);
+	process.off("SIGINT", terminateOwnStageThenExit);
+	if (result.outcome === "already_running" || result.outcome === "not_eligible") {
 		process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 		return;
 	}

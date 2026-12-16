@@ -173,6 +173,8 @@ export interface DebouncedTrainTriggerOptions {
 	reason?: string;
 	workspaceId?: string | null;
 	dryRun?: boolean;
+	/** 只为 baseRef 当前提交上已记录的失败补建告警并派修，绝不启动新列车。 */
+	dispatchRecordedFailureOnly?: boolean;
 	alertRemediationDispatchPolicy?: AlertRemediationDispatchPolicyInput;
 	idleDispatchPolicy?: IdleDispatchPolicyInput;
 	redRecoveryPolicy?: RedRecoveryPolicyInput;
@@ -252,6 +254,7 @@ export interface DebouncedTrainTriggerResult {
 		| "deferred_pending_followup"
 		| "already_running_wait_exhausted"
 		| "environment_blocked"
+		| "no_dispatchable_failure"
 		| "base_ref_unresolvable";
 	baseRef: string;
 	platformKey: string;
@@ -1870,6 +1873,22 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		}
 	}
 
+	if (options.dispatchRecordedFailureOnly) {
+		return {
+			evaluatedAtIso: new Date(now()).toISOString(),
+			outcome: "no_dispatchable_failure",
+			baseRef: options.baseRef,
+			platformKey: initialRuntimeEnv.platformKey,
+			observedBaseSha: initialSnapshot.commitSha,
+			runsExecuted: 0,
+			lastRunId: null,
+			alertPath: null,
+			triage: null,
+			...(entryHealth ? { mainlineHealth: entryHealth } : {}),
+			stateFilePath: paths.stateFilePath,
+		};
+	}
+
 	// 1.5 三元准入预检（先增量后活跃任务与宿主空闲度）：延后时不写 trigger-state、不推进消费代数、不写告警、不进 90s 等待
 	const entryEligibility = await evaluateDispatchGate({
 		snapshot: initialSnapshot,
@@ -2352,7 +2371,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						lastOutcome = "environment_blocked";
 						break;
 					}
-					if (output.result.outcome !== "already_running") {
+					if ("runRecord" in output.result) {
 						if (activeBudgetReservation) {
 							// 兼容自定义 mock executeTrain 未触发 onLockAcquiredTargetResolved 的场景：先补记 started 再落终态
 							if (!budgetMarkedStarted) {
@@ -2415,7 +2434,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				if (trainOutput) {
 					runsExecuted += 1;
 					const trainResult = trainOutput.result;
-					if (trainResult.outcome !== "already_running" && trainResult.outcome !== "environment_blocked") {
+					if ("runRecord" in trainResult) {
 						lastRunId = trainResult.runRecord.runId;
 						lastTriage = trainOutput.triage;
 						// 同步为 runner 实际验证的 targetCommitSha，避免窗口边界失败时对同一提交重复重跑

@@ -31,12 +31,13 @@ interface TriggerCliArgs {
 	reason: string;
 	detached: boolean;
 	dryRun: boolean;
+	dispatchRecordedFailureOnly: boolean;
 	forceRerunFailed: boolean;
 	ignoreIdleGate: boolean;
 }
 
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--force-rerun-failed] [--ignore-idle-gate]\n";
+	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--dispatch-recorded-failure-only] [--force-rerun-failed] [--ignore-idle-gate]\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const rawNext = argv[index + 1];
@@ -70,6 +71,7 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 		reason: "cli-trigger",
 		detached: false,
 		dryRun: false,
+		dispatchRecordedFailureOnly: false,
 		forceRerunFailed: false,
 		ignoreIdleGate: false,
 	};
@@ -133,6 +135,8 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 			parsed.detached = true;
 		} else if (token === "--dry-run") {
 			parsed.dryRun = true;
+		} else if (token === "--dispatch-recorded-failure-only") {
+			parsed.dispatchRecordedFailureOnly = true;
 		} else if (token === "--force-rerun-failed") {
 			parsed.forceRerunFailed = true;
 		} else if (token === "--ignore-idle-gate") {
@@ -288,6 +292,7 @@ async function main(): Promise<void> {
 		workspaceId: args.workspaceId,
 		reason: args.reason,
 		dryRun: args.dryRun,
+		dispatchRecordedFailureOnly: args.dispatchRecordedFailureOnly,
 		forceRerunFailed: args.forceRerunFailed,
 		ignoreIdleGate: args.ignoreIdleGate,
 		idleDispatchPolicy: policyDefaults.idleDispatchPolicy,

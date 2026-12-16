@@ -39,6 +39,7 @@ export interface RunMainlineTestTrainWithAutoTriageOptions {
 	baseRef: string;
 	/** 精确验证 baseRef 链上的某个提交；缺省验证 baseRef 最新提交。 */
 	targetCommitRef?: string;
+	deploymentCandidateCheckoutPath?: string;
 	workspaceId?: string | null;
 	autoTriage?: boolean;
 	resourcePriority?: "normal" | "train_recovery";
@@ -227,6 +228,7 @@ export async function runMainlineTestTrainWithAutoTriage(
 		repositoryPath: repoRoot,
 		baseRef: options.baseRef,
 		targetCommitRef: options.targetCommitRef,
+		deploymentCandidateCheckoutPath: options.deploymentCandidateCheckoutPath,
 		resourcePriority: options.resourcePriority,
 		onLockAcquiredTargetResolved: options.onLockAcquiredTargetResolved,
 		stateRootDirectory: options.stateRootDirectory,

@@ -34,6 +34,12 @@ import { readLocalDeploymentNativeProcessIdentity } from "./local-deployment-pro
 import { type LocalDeploymentRelease, probeLocalDeploymentRuntimeDependencies } from "./local-deployment-release";
 import { hasConfirmedLocalRedeploymentProcessExit } from "./local-redeployment-failed-attempt-artifact-cleanup";
 import {
+	describeMainlineTrainFailureForNotice,
+	type MainlineTrainValidationResult,
+	readMainlineTrainValidationRecord,
+	runMainlineTrainForDeploymentCandidate,
+} from "./local-redeployment-mainline-train-validation";
+import {
 	assertLocalRedeploymentOwnerStillEligible,
 	createBoundLocalRedeploymentSourceValidationArguments,
 	executeLocalRedeploymentFile,
@@ -291,6 +297,37 @@ export async function readLocalRedeploymentBackgroundValidationStatus(directory:
 				? ("cancelled" as const)
 				: status.status,
 		updatedAtEpochMs: revokedAtEpochMs ?? status.updatedAtEpochMs,
+	};
+}
+
+/** 供 `deployment analyze` 只读展示：全量由谁执行、对应哪趟列车、为何改由部署自行执行，以及结果通知是否送达。 */
+export async function readLocalRedeploymentFullValidationObservation(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+) {
+	const train = await readMainlineTrainValidationRecord(directory, frozen);
+	const hasBackgroundIntent = existsSync(join(directory, backgroundValidationIntentFilename));
+	if (!train && !hasBackgroundIntent) return null;
+	const idempotencyKey = hasBackgroundIntent
+		? backgroundValidationIdentity(await readBackgroundValidationIntent(directory, frozen)).idempotencyKey
+		: null;
+	const delivery = idempotencyKey
+		? (await readTaskCommandExecutions(frozen.request.workspaceId)).find(
+				(record) => record.idempotencyKey === idempotencyKey && record.taskId === frozen.request.taskId,
+			)?.resultDelivery
+		: null;
+	return {
+		mainlineTrain: train
+			? {
+					status: train.status,
+					reason: train.reason,
+					trainRunId: train.trainRunId,
+					trainOutcome: train.trainOutcome,
+					remediation: train.remediation,
+					updatedAtEpochMs: train.updatedAtEpochMs,
+				}
+			: null,
+		resultNoticeDelivery: delivery ? { state: delivery.state, attemptCount: delivery.attemptCount } : null,
 	};
 }
 
@@ -648,6 +685,16 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 		record.revokedAtEpochMs !== null ||
 		existsSync(record.revocationFile) ||
 		localDeploymentBackgroundValidationRevoked(directory, parent);
+	const markerPath = join(frozen.request.runtimeIdentity.runtimeHomeDirectoryPath, "last-deployed-source-commit.json");
+	const supersededByNewerDeployment = async () => {
+		const marker = deploymentReceiptSchema.safeParse(await readLocalRedeploymentJson(markerPath));
+		return (
+			marker.success &&
+			(marker.data.deploymentId !== intent.deploymentExecutionId ||
+				marker.data.deployedSourceCommit !== intent.candidateSourceCommit)
+		);
+	};
+	let trainResult: MainlineTrainValidationResult | null = null;
 	const resultFile = specification.resultFile;
 	const statusFile = join(directory, backgroundValidationStatusFilename);
 	const finish = async (
@@ -667,7 +714,11 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 			? {
 					noticeId: `deployment-full-validation:${intent.deploymentExecutionId}:${status}`,
 					stage: "deployment_full_validation",
-					text: `部署 ${intent.deploymentExecutionId} 的完整运行时验证结束，状态 ${status}。候选 ${intent.candidateSourceCommit}。原件 ${fields.evidencePath ?? statusFile}。核对当前线上部署身份后处理本候选。`,
+					text: `部署 ${intent.deploymentExecutionId} 的完整运行时验证结束，状态 ${status}。候选 ${intent.candidateSourceCommit}。原件 ${fields.evidencePath ?? statusFile}。${
+						status === "failed" && trainResult?.status === "concluded" && trainResult.trainOutcome === "failed"
+							? describeMainlineTrainFailureForNotice(trainResult)
+							: "核对当前线上部署身份后处理本候选。"
+					}`,
 					requiresCurrentResultNoticeMatch: true,
 				}
 			: undefined;
@@ -729,21 +780,11 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 					frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
 					"background-full-runtime-validation",
 				);
-				const markerPath = join(
-					frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
-					"last-deployed-source-commit.json",
-				);
 				const queueDeadline = Date.now() + hourMs;
 				let releaseLock: (() => Promise<void>) | null = null;
 				while (!releaseLock) {
 					if (cancelled()) return await finish("cancelled");
-					const marker = deploymentReceiptSchema.safeParse(await readLocalRedeploymentJson(markerPath));
-					if (
-						marker.success &&
-						(marker.data.deploymentId !== intent.deploymentExecutionId ||
-							marker.data.deployedSourceCommit !== intent.candidateSourceCommit)
-					)
-						return await finish("superseded");
+					if (await supersededByNewerDeployment()) return await finish("superseded");
 					try {
 						releaseLock = await lockedFileSystem.acquireLock({ path: targetLock, retries: 0 });
 					} catch (error) {
@@ -757,11 +798,26 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 						return await finish("superseded");
 					await assertBackgroundValidationCandidate(directory, intent);
 					await writeBackgroundValidationStatus(directory, intent, "running", { childExecutionId });
-					const previous = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
-					if (previous.status === "verified")
-						return await finish("passed", { evidencePath: previous.evidencePath });
-					if (previous.status === "quality_validation_failed")
-						return await finish("failed", { evidencePath: previous.evidencePath });
+					const readConclusion = () => assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
+					let conclusion = await readConclusion();
+					if (conclusion.status === "pending") {
+						trainResult = await runMainlineTrainForDeploymentCandidate({
+							directory,
+							frozen,
+							phase: "after_publication",
+							shouldStop: async () => cancelled() || (await supersededByNewerDeployment()),
+							hasExistingConclusion: async () => (await readConclusion()).status !== "pending",
+						});
+						if (trainResult.status === "stopped") return await finish(cancelled() ? "cancelled" : "superseded");
+						if (trainResult.status === "environment_blocked")
+							return await finish("environment_failed", { error: trainResult.reason });
+						// 以收据为准，不以“列车跑完了”为准：列车可能停在更早的阶段，没有给出根测试结论。
+						conclusion = await readConclusion();
+					}
+					if (conclusion.status === "verified")
+						return await finish("passed", { evidencePath: conclusion.evidencePath });
+					if (conclusion.status === "quality_validation_failed")
+						return await finish("failed", { evidencePath: conclusion.evidencePath });
 					const report = await runFullRuntimeValidationPreparer(directory, frozen, false);
 					if (cancelled()) return await finish("cancelled");
 					const evidencePath = join(fullRuntimeValidationOutput(directory), sourceValidationReportFilename);
