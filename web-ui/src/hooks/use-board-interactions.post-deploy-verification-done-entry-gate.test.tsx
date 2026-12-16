@@ -658,6 +658,7 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 			expect(moveTaskCardIntoDoneInWorkspaceMock).toHaveBeenCalledWith(
 				"project-1",
 				expect.objectContaining({
+					expectedTaskIncarnationCreatedAtEpochMs: 1,
 					closure: prepared.closure,
 					taskCommentToAppendWhenMovingIntoDone: expect.objectContaining({
 						taskCommentEntryId: prepared.taskCommentEntryId,

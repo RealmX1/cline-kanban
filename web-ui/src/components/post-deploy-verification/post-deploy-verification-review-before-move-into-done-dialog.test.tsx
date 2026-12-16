@@ -87,11 +87,13 @@ afterEach(() => {
 function render(
 	column: BoardColumnId = "validation",
 	overrides?: {
+		workspaceId?: string;
 		isSubmittingClosure?: boolean;
 		isRequestingTaskComment?: boolean;
 		submissionErrorMessage?: string | null;
 	},
 ) {
+	const workspaceId = overrides?.workspaceId ?? "cline-kanban";
 	const board = createInitialBoardData();
 	const card = {
 		id: "task-1",
@@ -107,7 +109,7 @@ function render(
 		root.render(
 			<TooltipProvider>
 				<PostDeployVerificationReviewBeforeMoveIntoDoneDialog
-					workspaceId="cline-kanban"
+					workspaceId={workspaceId}
 					taskId="task-1"
 					board={board}
 					verification={verification}
@@ -275,5 +277,87 @@ describe("结案前核对", () => {
 		expect(
 			document.body.querySelector('[data-floating-form-submission-bar=""]')?.getAttribute("data-submission-status"),
 		).toBe("failed");
+	});
+
+	it("远端项目弹窗以只读模式展示核对清单（禁勾选与自定义项），但允许继续填写未完成原因结案", async () => {
+		const remoteWorkspaceId = "bbbbbbbbbbbb~cline-kanban";
+		group.workspaceId = remoteWorkspaceId;
+		render("validation", { workspaceId: remoteWorkspaceId });
+
+		expect(
+			document.body.querySelector('[data-remote-peer-post-deploy-verification-read-only-notice=""]'),
+		).not.toBeNull();
+		expect(document.body.querySelector('button[aria-label="添加自定义核对项"]')).toBeNull();
+
+		const checkbox = document.body.querySelector<HTMLButtonElement>('button[role="checkbox"]');
+		expect(checkbox?.disabled).toBe(true);
+		act(() => checkbox?.click());
+		expect(verification.toggleChecklistItem).not.toHaveBeenCalled();
+
+		await act(async () => button("继续填写未完成原因").click());
+		const select = document.body.querySelector<HTMLSelectElement>('select[aria-label="验证实际交互：原因"]');
+		expect(select).not.toBeNull();
+		act(() => {
+			if (!select) return;
+			Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set?.call(
+				select,
+				"manual_reproduction_cost_exceeds_verification_value",
+			);
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => {
+			button("确认结案").click();
+			await Promise.resolve();
+		});
+		expect(confirm).toHaveBeenCalledWith({
+			"task-1": {
+				uncheckedChecklistItemClosureReasons: [
+					expect.objectContaining({
+						checklistItemId: "manual-1",
+						uncheckedChecklistItemClosureReasonCode: "manual_reproduction_cost_exceeds_verification_value",
+					}),
+				],
+			},
+		});
+	});
+
+	it("远端旧对端不支持 PDV 查询导致 loadError 时展示升级提示", () => {
+		const remoteWorkspaceId = "bbbbbbbbbbbb~cline-kanban";
+		verification.activeGroup = null;
+		verification.loadError = "这个操作不对其他实例开放，请在所属实例上执行。";
+		render("validation", { workspaceId: remoteWorkspaceId });
+		expect(document.body.textContent).toContain("请升级所属设备后重试");
+	});
+
+	it("点击刷新核对清单时强制刷新活跃组明细，不受顶栏面板折叠态跳过明细的短路影响", async () => {
+		const remoteWorkspaceId = "bbbbbbbbbbbb~cline-kanban";
+		group.workspaceId = remoteWorkspaceId;
+		group.tasks[0]!.checklist[0]!.run = {
+			status: "running",
+			exitCode: null,
+			startedAtIso: null,
+			finishedAtIso: null,
+			outputExcerpt: "",
+		};
+		render("validation", { workspaceId: remoteWorkspaceId });
+		await act(async () => button("刷新核对清单").click());
+		expect(verification.refreshAndReadActiveGroup).toHaveBeenCalledTimes(1);
+		expect(verification.refresh).not.toHaveBeenCalled();
+	});
+
+	it("概览成功但活跃组详情请求失败时，消费 deploymentGroupDetailsErrors 并在弹窗展示错误与刷新按钮", () => {
+		const remoteWorkspaceId = "bbbbbbbbbbbb~cline-kanban";
+		verification.activeGroup = {
+			...group,
+			workspaceId: remoteWorkspaceId,
+			tasks: [],
+		};
+		verification.loadError = null;
+		verification.deploymentGroupDetailsErrors = {
+			[group.deploymentId]: "对端读取部署组详情超时",
+		};
+		render("validation", { workspaceId: remoteWorkspaceId });
+		expect(document.body.textContent).toContain("对端读取部署组详情超时");
+		expect(button("刷新核对清单").disabled).toBe(false);
 	});
 });
