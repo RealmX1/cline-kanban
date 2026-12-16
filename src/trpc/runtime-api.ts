@@ -52,6 +52,12 @@ import {
 	assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer,
 	resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock,
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import {
+	KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV,
+	KANBAN_TASK_INBOX_DIR_ENV,
+	KANBAN_TASK_OUTBOX_DIR_ENV,
+} from "../file-exchange/file-exchange-contract";
+import { ensureTaskFileExchangeDirectories } from "../file-exchange/file-exchange-storage-paths";
 import { reconcileAntigravityUserQuestionTranscriptForTask } from "../server/antigravity-user-question-transcript-reconciliation";
 import { reconcileCodexUserQuestionTranscriptForTask } from "../server/codex-user-question-transcript-reconciliation";
 import { buildTaskLongRunningProgressSnapshot } from "../server/task-long-running-progress-aggregator";
@@ -5740,6 +5746,22 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							taskId: body.workspaceTaskId,
 						}).catch(() => null)
 					: null;
+				const fileExchangeDirs = body.workspaceTaskId
+					? await ensureTaskFileExchangeDirectories({
+							workspaceId: workspaceScope.workspaceId,
+							taskId: body.workspaceTaskId,
+						}).catch(() => null)
+					: null;
+				const shellEnv: Record<string, string> = {
+					...(scratchDirectoryPath ? { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } : {}),
+					...(fileExchangeDirs
+						? {
+								[KANBAN_TASK_INBOX_DIR_ENV]: fileExchangeDirs.inboxDir,
+								[KANBAN_TASK_OUTBOX_DIR_ENV]: fileExchangeDirs.outboxDir,
+								[KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV]: fileExchangeDirs.outboxDir,
+							}
+						: {}),
+				};
 				const summary = await terminalManager.startShellSession({
 					taskId: body.taskId,
 					cwd: shellCwd,
@@ -5747,7 +5769,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					rows: body.rows,
 					binary: shell.binary,
 					args: shell.args,
-					...(scratchDirectoryPath ? { env: { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } } : {}),
+					...(Object.keys(shellEnv).length > 0 ? { env: shellEnv } : {}),
 				});
 				return {
 					ok: true,

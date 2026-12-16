@@ -21,6 +21,12 @@ import {
 	taskCommandExecutionRecoveryObservationRegistrationRequestSchema,
 	taskCommandExecutionStartRequestSchema,
 } from "../core/task-command-execution-contract";
+import {
+	KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV,
+	KANBAN_TASK_INBOX_DIR_ENV,
+	KANBAN_TASK_OUTBOX_DIR_ENV,
+} from "../file-exchange/file-exchange-contract";
+import { ensureTaskFileExchangeDirectories } from "../file-exchange/file-exchange-storage-paths";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
 	getThisRuntimeProcessInstanceId,
@@ -465,14 +471,26 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 							workspaceId: current.workspaceId,
 							taskId: current.taskId,
 						}).catch(() => null);
+						const fileExchangeDirs = await ensureTaskFileExchangeDirectories({
+							workspaceId: current.workspaceId,
+							taskId: current.taskId,
+						}).catch(() => null);
+						const commandEnv: Record<string, string> = {
+							...(scratchDirectoryPath ? { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } : {}),
+							...(fileExchangeDirs
+								? {
+										[KANBAN_TASK_INBOX_DIR_ENV]: fileExchangeDirs.inboxDir,
+										[KANBAN_TASK_OUTBOX_DIR_ENV]: fileExchangeDirs.outboxDir,
+										[KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV]: fileExchangeDirs.outboxDir,
+									}
+								: {}),
+						};
 						await launchOwnedCommandSupervisor(
 							current,
 							async () => {
 								await assertOwnership(current);
 							},
-							scratchDirectoryPath
-								? { environment: { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } }
-								: undefined,
+							Object.keys(commandEnv).length > 0 ? { environment: commandEnv } : undefined,
 						);
 					}
 				} catch (error) {

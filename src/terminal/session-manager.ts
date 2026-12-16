@@ -10,6 +10,12 @@ import {
 import type { RuntimeAutomaticAgentFailureContinuation } from "../core/api-contract";
 import { recordTaskSessionStartDiagnostic } from "../diagnostics/task-session-start-diagnostics-logger";
 import {
+	KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV,
+	KANBAN_TASK_INBOX_DIR_ENV,
+	KANBAN_TASK_OUTBOX_DIR_ENV,
+} from "../file-exchange/file-exchange-contract";
+import { ensureTaskFileExchangeDirectories } from "../file-exchange/file-exchange-storage-paths";
+import {
 	persistAutomaticAgentFailureContinuation,
 	readAutomaticAgentFailureContinuations,
 } from "../state/automatic-agent-failure-continuation-store";
@@ -7261,6 +7267,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 					taskId: request.workspaceTaskId ?? request.taskId,
 				}).catch(() => null)
 			: null;
+		const fileExchangeDirs = request.workspaceId
+			? await ensureTaskFileExchangeDirectories({
+					workspaceId: request.workspaceId,
+					taskId: request.workspaceTaskId ?? request.taskId,
+				}).catch(() => null)
+			: null;
 		const taskContextEnv = {
 			...(process.env.KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH
 				? { KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH: process.env.KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH }
@@ -7274,6 +7286,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 			KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
 			CLINE_KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
 			...(scratchDirectoryPath ? { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } : {}),
+			...(fileExchangeDirs
+				? {
+						[KANBAN_TASK_INBOX_DIR_ENV]: fileExchangeDirs.inboxDir,
+						[KANBAN_TASK_OUTBOX_DIR_ENV]: fileExchangeDirs.outboxDir,
+						[KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV]: fileExchangeDirs.outboxDir,
+					}
+				: {}),
 		};
 		const env = buildTerminalEnvironment({ forceColor: true }, request.env, launch.env, taskContextEnv);
 		env.KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID = runtimeSessionIncarnationId;

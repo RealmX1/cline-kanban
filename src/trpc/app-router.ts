@@ -886,6 +886,22 @@ import {
 } from "../core/work-unit-relation-read-api-contract";
 import type { DailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
 import { collectDiagnosticRetentionProcessCounters } from "../diagnostics/diagnostic-retention-process-counters";
+import {
+	fileExchangeInspectRequestSchema,
+	fileExchangeInspectResponseSchema,
+	fileExchangeListRequestSchema,
+	fileExchangeListResponseSchema,
+	fileExchangePublishRequestSchema,
+	fileExchangePublishResponseSchema,
+	fileExchangePullLocalRequestSchema,
+	fileExchangePullLocalResponseSchema,
+	fileExchangeSendLocalRequestSchema,
+	fileExchangeSendLocalResponseSchema,
+	fileExchangeSetWorkspaceInboxSettingsRequestSchema,
+	fileExchangeWorkspaceInboxSettingsResponseSchema,
+} from "../file-exchange/file-exchange-contract";
+import { FileExchangePolicyError } from "../file-exchange/file-exchange-policy";
+import type { FileExchangeService } from "../file-exchange/file-exchange-service";
 import type { IndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveKanbanActorFromRequestOriginEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
@@ -1021,6 +1037,7 @@ export interface RuntimeTrpcContext {
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
+	fileExchangeApi?: FileExchangeService;
 	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
 	peerTaskReleaseApi?: PeerTaskReleaseService;
 	// 跨实例认领：来访实例侧的认领作业（本机 CLI 与界面只调它，由它去调所属实例）。
@@ -4735,6 +4752,169 @@ const runtimeApplicationTaskVisualizationArtifactsProcedureRouter = t.router({
 		}),
 });
 
+function rethrowFileExchangeErrorAsTrpcError(error: unknown): never {
+	if (error instanceof TRPCError) throw error;
+	if (error instanceof FileExchangePolicyError) {
+		throw new TRPCError({ code: "FORBIDDEN", message: error.message });
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	if (message.includes("不存在") || message.includes("未找到")) {
+		throw new TRPCError({ code: "NOT_FOUND", message });
+	}
+	if (message.includes("安全门禁拒绝") || message.includes("只读列") || message.includes("已关闭 Workspace Inbox")) {
+		throw new TRPCError({ code: "FORBIDDEN", message });
+	}
+	if (message.includes("代次不匹配")) {
+		throw new TRPCError({ code: "CONFLICT", message });
+	}
+	throw new TRPCError({ code: "BAD_REQUEST", message });
+}
+
+function resolveFileExchangeCallerActorKind(evidence: KanbanRequestOriginActorEvidence): string {
+	if (evidence.peerKanbanInstanceRequestOrigin) return "peer_instance";
+	if (evidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified") return "web_ui";
+	if (evidence.decodedCliActorClaimsRequestHeader.cliActorClaimsRequestHeaderStatus !== "absent") return "kanban_cli";
+	return "runtime_caller";
+}
+
+const runtimeApplicationFileExchangeProcedureRouter = t.router({
+	publish: workspaceProcedure
+		.input(fileExchangePublishRequestSchema)
+		.output(fileExchangePublishResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const result = await ctx.fileExchangeApi.publishFromTaskPaths({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId: input.taskId,
+					sourcePaths: input.sourcePaths,
+					label: input.label,
+					note: input.note,
+					strictNoSkip: input.strictNoSkip,
+					pinned: input.pinned,
+					actorKind: resolveFileExchangeCallerActorKind(ctx.kanbanRequestOriginActorEvidence),
+				});
+				return { ok: true as const, ...result };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	sendLocal: workspaceProcedure
+		.input(fileExchangeSendLocalRequestSchema)
+		.output(fileExchangeSendLocalResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const result = await ctx.fileExchangeApi.sendLocal({
+					sourceWorkspaceId: ctx.workspaceScope.workspaceId,
+					sourceTaskId: input.sourceTaskId ?? null,
+					sourcePaths: input.sourcePaths,
+					targetKind: input.targetKind,
+					targetWorkspaceId: input.targetWorkspaceId ?? ctx.workspaceScope.workspaceId,
+					targetTaskId: input.targetTaskId ?? null,
+					expectedTargetTaskIncarnationCreatedAtEpochMs: input.expectedTargetTaskIncarnationCreatedAtEpochMs,
+					label: input.label,
+					note: input.note,
+					idempotencyKey: input.idempotencyKey,
+					strictNoSkip: input.strictNoSkip,
+					pinned: input.pinned,
+					actorKind: resolveFileExchangeCallerActorKind(ctx.kanbanRequestOriginActorEvidence),
+				});
+				return { ok: true as const, ...result };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	pullLocal: workspaceProcedure
+		.input(fileExchangePullLocalRequestSchema)
+		.output(fileExchangePullLocalResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const result = await ctx.fileExchangeApi.pullFromLocalOutbox({
+					sourceWorkspaceId: input.sourceWorkspaceId ?? ctx.workspaceScope.workspaceId,
+					sourceTaskId: input.sourceTaskId,
+					packageId: input.packageId,
+					targetKind: input.targetKind,
+					targetWorkspaceId: ctx.workspaceScope.workspaceId,
+					targetTaskId: input.targetTaskId ?? null,
+					expectedTargetTaskIncarnationCreatedAtEpochMs: input.expectedTargetTaskIncarnationCreatedAtEpochMs,
+					idempotencyKey: input.idempotencyKey,
+					pinned: input.pinned,
+				});
+				return { ok: true as const, ...result };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	list: workspaceProcedure
+		.input(fileExchangeListRequestSchema)
+		.output(fileExchangeListResponseSchema)
+		.query(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const result = await ctx.fileExchangeApi.list({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId: input.taskId ?? null,
+					scope: input.scope,
+				});
+				return { ok: true as const, ...result };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	inspect: workspaceProcedure
+		.input(fileExchangeInspectRequestSchema)
+		.output(fileExchangeInspectResponseSchema)
+		.query(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const entry = await ctx.fileExchangeApi.inspect({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					entryId: input.entryId,
+					taskId: input.taskId ?? null,
+				});
+				return { ok: true as const, entry };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	getWorkspaceInboxSettings: workspaceProcedure
+		.output(fileExchangeWorkspaceInboxSettingsResponseSchema)
+		.query(async ({ ctx }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const settings = await ctx.fileExchangeApi.getWorkspaceInboxSettings(ctx.workspaceScope.workspaceId);
+				return { ok: true as const, workspaceId: ctx.workspaceScope.workspaceId, settings };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	setWorkspaceInboxSettings: workspaceProcedure
+		.input(fileExchangeSetWorkspaceInboxSettingsRequestSchema)
+		.output(fileExchangeWorkspaceInboxSettingsResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const settings = await ctx.fileExchangeApi.setWorkspaceInboxSettings({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					mode: input.mode,
+					repoRelativeDir: input.repoRelativeDir,
+				});
+				return { ok: true as const, workspaceId: ctx.workspaceScope.workspaceId, settings };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+});
+
 const runtimeApplicationExploratoryProcedureRouter = t.router({
 	// workspace 级 findings 全量读取（集合恒小，上限 500；蓝图 §D.3）。
 	getFindings: workspaceProcedure
@@ -5293,6 +5473,7 @@ type RuntimeAppRouterProcedureRecord = {
 	workUnit: typeof runtimeApplicationWorkUnitProcedureRouter;
 	conversationTree: typeof runtimeApplicationConversationTreeProcedureRouter;
 	taskVisualizationArtifacts: typeof runtimeApplicationTaskVisualizationArtifactsProcedureRouter;
+	fileExchange: typeof runtimeApplicationFileExchangeProcedureRouter;
 	exploratory: typeof runtimeApplicationExploratoryProcedureRouter;
 	taskPeerRelease: typeof runtimeApplicationTaskPeerReleaseProcedureRouter;
 	peerTaskClaim: typeof runtimeApplicationPeerTaskClaimProcedureRouter;
@@ -5323,6 +5504,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	workUnit: runtimeApplicationWorkUnitProcedureRouter,
 	conversationTree: runtimeApplicationConversationTreeProcedureRouter,
 	taskVisualizationArtifacts: runtimeApplicationTaskVisualizationArtifactsProcedureRouter,
+	fileExchange: runtimeApplicationFileExchangeProcedureRouter,
 	exploratory: runtimeApplicationExploratoryProcedureRouter,
 	taskPeerRelease: runtimeApplicationTaskPeerReleaseProcedureRouter,
 	peerTaskClaim: runtimeApplicationPeerTaskClaimProcedureRouter,
