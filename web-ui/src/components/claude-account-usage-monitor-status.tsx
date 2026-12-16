@@ -25,10 +25,6 @@ export function ClaudeAccountUsageMonitorStatus({ isMobile }: { isMobile: boolea
 		!hasOpenAnomaly && (status === "rate_limited" || status === "probe_error" || status === "claude_unavailable");
 	const isDisabled = !hasOpenAnomaly && (status === "disabled" || status === "auth_required");
 
-	const fiveHourText = formatShortPercent(
-		snapshot?.latestReading?.fiveHour?.utilizationPercent,
-		snapshot?.latestReading?.fiveHour?.isPrecise,
-	);
 	const sevenDayText = formatShortPercent(
 		snapshot?.latestReading?.sevenDay?.utilizationPercent,
 		snapshot?.latestReading?.sevenDay?.isPrecise,
@@ -49,7 +45,7 @@ export function ClaudeAccountUsageMonitorStatus({ isMobile }: { isMobile: boolea
 								? "未检测到本机 Claude CLI · 点击查看"
 								: status === "probe_error"
 									? `Claude 用量探针异常：${snapshot?.lastErrorMessage ?? "点击查看详情"}`
-									: `本机 Claude 账号用量监测 · 5h ${fiveHourText} · 7d ${sevenDayText}`;
+									: `本机 Claude 账号用量监测 · 本周全模型已用 ${sevenDayText}`;
 
 	const icon =
 		status === "starting_probe" ? (
@@ -89,10 +85,7 @@ export function ClaudeAccountUsageMonitorStatus({ isMobile }: { isMobile: boolea
 							{status === "auth_required" ? (
 								<span> 未登录 · 已暂停</span>
 							) : snapshot?.latestReading ? (
-								<>
-									<span className="hidden xl:inline"> 5h {fiveHourText}</span>
-									<span className="hidden 2xl:inline"> · 7d {sevenDayText}</span>
-								</>
+								<span className="hidden xl:inline"> 本周 {sevenDayText}</span>
 							) : isDisabled ? (
 								<span className="hidden xl:inline"> 已暂停</span>
 							) : isWarningState ? (

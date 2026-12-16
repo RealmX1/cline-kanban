@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
 	ClaudeAccountUsageAnomalyRecord,
+	ClaudeAccountUsageMonitorListHistoryRequest,
 	ClaudeAccountUsageMonitorListHistoryResponse,
 	RuntimeClaudeAccountUsageMonitorSnapshot,
 } from "@/runtime/types";
@@ -12,7 +13,10 @@ import {
 } from "@/stores/claude-account-usage-monitor-store";
 
 const mockReadSnapshot = vi.fn<() => Promise<RuntimeClaudeAccountUsageMonitorSnapshot>>();
-const mockListHistory = vi.fn<() => Promise<ClaudeAccountUsageMonitorListHistoryResponse>>();
+const mockListHistory =
+	vi.fn<
+		(input: ClaudeAccountUsageMonitorListHistoryRequest) => Promise<ClaudeAccountUsageMonitorListHistoryResponse>
+	>();
 const mockPollNow = vi.fn();
 const mockUpdateSettings = vi.fn();
 const mockAcknowledgeAnomaly = vi.fn();
@@ -20,7 +24,7 @@ const mockAcknowledgeAllAnomalies = vi.fn();
 
 vi.mock("@/runtime/claude-account-usage-monitor-query", () => ({
 	readClaudeAccountUsageMonitorSnapshot: () => mockReadSnapshot(),
-	listClaudeAccountUsageMonitorHistory: () => mockListHistory(),
+	listClaudeAccountUsageMonitorHistory: (input: ClaudeAccountUsageMonitorListHistoryRequest) => mockListHistory(input),
 	pollClaudeAccountUsageMonitorNow: (input: unknown) => mockPollNow(input),
 	updateClaudeAccountUsageMonitorSettings: (patch: unknown) => mockUpdateSettings(patch),
 	acknowledgeClaudeAccountUsageAnomaly: (input: unknown) => mockAcknowledgeAnomaly(input),
@@ -37,15 +41,15 @@ function makeAnomaly(status: "open" | "acknowledged" = "open"): ClaudeAccountUsa
 		previousSampledAtEpochMs: 1_797_180_200_000,
 		accountUuid: "acct-1",
 		emailAddress: "dev@example.com",
-		summaryText: "无本机 Claude 任务但用量增长：5h 窗口: 4.0% → 12.5% (+8.5%)",
+		summaryText: "无本机 Claude 任务但用量增长：本周全模型额度: 22.5% → 24.0% (+1.5%)",
 		dimensionDeltas: [
 			{
-				dimensionKey: "five_hour",
-				dimensionLabel: "5h 窗口",
+				dimensionKey: "seven_day",
+				dimensionLabel: "本周全模型额度",
 				unit: "percent",
-				beforeValue: 4.0,
-				afterValue: 12.5,
-				deltaValue: 8.5,
+				beforeValue: 22.5,
+				afterValue: 24.0,
+				deltaValue: 1.5,
 				windowResetDetected: false,
 			},
 		],
@@ -187,6 +191,42 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 		expect(document.body.querySelector('[class*="status-red"]')).toBeNull();
 	});
 
+	it("旧 5 小时提醒只在历史可见，周额度缺失时顶栏不会换用 5 小时用量", async () => {
+		const snapshot = makeSnapshot();
+		if (!snapshot.latestReading) throw new Error("缺少样本");
+		snapshot.latestReading.sevenDay = null;
+		const legacy: ClaudeAccountUsageAnomalyRecord = {
+			...makeAnomaly(),
+			status: "historical",
+			summaryText: "旧 5h 窗口增长",
+		};
+		mockReadSnapshot.mockResolvedValue(snapshot);
+		mockListHistory.mockImplementation(async ({ anomalyStatus }) => ({
+			samples: [],
+			anomalies: anomalyStatus === "open" ? [] : [legacy],
+		}));
+		act(() => {
+			observeClaudeAccountUsageMonitorSnapshot(snapshot);
+			root.render(
+				<TooltipProvider>
+					<ClaudeAccountUsageMonitorStatus isMobile={false} />
+				</TooltipProvider>,
+			);
+		});
+		expect(container.textContent).toContain("本周 —");
+		expect(container.textContent).not.toContain("12.5%");
+		await act(async () => {
+			container
+				.querySelector<HTMLButtonElement>('[data-testid="claude-account-usage-monitor-status-button"]')
+				?.click();
+		});
+		expect(document.body.textContent).toContain("仅历史记录");
+		expect(document.body.textContent).toContain("本周全模型用量暂无读数");
+		expect(document.body.textContent).not.toContain("全部确认");
+		expect(document.body.textContent).not.toContain("确认已阅");
+		expect(document.body.querySelector('[class*="status-red"]')).toBeNull();
+	});
+
 	it("renders healthy usage percentages in top bar and displays red badge when open anomalies arrive via WebSocket push", () => {
 		const healthySnapshot = makeSnapshot();
 		act(() => {
@@ -199,8 +239,8 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 		});
 
 		expect(container.textContent).toContain("Claude");
-		expect(container.textContent).toContain("5h 12.5%");
-		expect(container.textContent).toContain("7d 24.0%");
+		expect(container.textContent).not.toContain("12.5%");
+		expect(container.textContent).toContain("本周 24.0%");
 		expect(container.querySelector('[data-testid="claude-account-usage-monitor-anomaly-badge"]')).toBeNull();
 
 		// Push an open anomaly snapshot -> red badge appears immediately.
@@ -261,7 +301,8 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 		});
 
 		expect(document.body.textContent).toContain("本机 Claude 账号用量异常监测");
-		expect(document.body.textContent).toContain("无本机 Claude 任务但用量增长");
+		expect(document.body.textContent).toContain("本周全模型额度");
+		expect(document.body.textContent).not.toContain("5 小时窗口 (Current session)");
 		expect(document.body.textContent).toContain("纯空闲挂机进程 1");
 
 		const ackButton = Array.from(document.body.querySelectorAll("button")).find((el) =>
