@@ -20,8 +20,10 @@ jobs:
         # 只测 package.json engines 声明支持的版本（>=22，14b3d0da 起）。Node 20 已于 2026-04-30 停止维护，
         # 上游升 engines 时漏删了它的 job，2026-10-05 移除。
         include:
-          - os: ubuntu-latest
-            node-version: 22
+          # 2026-12-16 暂缓冻结 Linux 相关适配与 Linux (ubuntu-latest) CI 管线（ubuntu-latest 已升至 26.04，与当前 Playwright 1.58.2 依赖不兼容）；
+          # 下方 Linux 依赖步骤保留不动以便后续解冻恢复。
+          # - os: ubuntu-latest
+          #   node-version: 22
           # - os: windows-latest
           #   node-version: 22
           - os: macos-latest
