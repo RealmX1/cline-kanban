@@ -4,7 +4,7 @@ import type { RuntimeTaskImage } from "../core/api-contract";
 import type { TaskAssistanceModelProviderAttempt } from "../core/task-assistance-model-provider-routing-contract";
 import type { SharedTaskIndexingContext, TaskAnalysisContextSettings } from "../core/task-indexing-support-contract";
 import type { readAuxiliaryAiPurposeConfiguration } from "../model-provider-access/kanban-model-provider-settings";
-import type { ModelUsagePurpose } from "../model-provider-access/model-provider-usage-record";
+import type { RoutedModelUsagePurpose } from "../model-provider-access/model-provider-usage-record";
 import { requestTaskAssistanceJsonObject } from "../model-provider-access/task-assistance-model-provider-routing";
 import { taskIndexingTextFingerprint } from "./shared-task-indexing-context";
 import { StatelessTaskIndexingAgentExecutionError } from "./stateless-task-indexing-agent-execution-diagnostics";
@@ -30,7 +30,7 @@ export interface TaskAnalysisApiRequest<T> {
 	stage?: string;
 	timeoutMs?: number;
 	abortSignal?: AbortSignal;
-	modelUsagePurpose?: ModelUsagePurpose;
+	modelUsagePurpose?: RoutedModelUsagePurpose;
 	purposeConfiguration?: Awaited<ReturnType<typeof readAuxiliaryAiPurposeConfiguration>>;
 	questionImages?: RuntimeTaskImage[];
 	onExecutionActivity?: (activity: TaskAnalysisApiExecutionActivity) => void;

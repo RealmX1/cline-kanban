@@ -14,6 +14,17 @@ type Route = AuxiliaryAiSettings["sharedRoute"];
 type Binding = NonNullable<Route["preferred"]>;
 type Reasoning = Binding["reasoning"];
 
+// 尾号只对已保存的来源成立：草稿切换了来源但未保存时，不把旧来源的尾号拼到新来源名上。
+function describeRouteProviderCredential(
+	provider: NotificationProviderProfile | null | undefined,
+	savedProvider: NotificationProviderProfile | undefined,
+) {
+	if (provider && savedProvider && provider.credentialSource !== savedProvider.credentialSource)
+		return "凭据来源待保存";
+	if (!provider?.credentialConfigured) return "凭据待配置";
+	return `凭据已配置（${provider.credentialTail ?? "不回显"} · ${provider.credentialSource === "environment" ? "环境变量" : "钥匙串"}）`;
+}
+
 const purposeLabels = {
 	task_name_suggestion: "任务起名",
 	conversation_session_naming: "协作会话起名",
@@ -45,12 +56,14 @@ function RouteEditor({
 	route,
 	onChange,
 	providers,
+	savedProviders,
 	presets,
 	label,
 }: {
 	route: Route;
 	onChange: (route: Route) => void;
 	providers: NotificationProviderProfile[];
+	savedProviders: NotificationProviderProfile[];
 	presets: AuxiliaryAiProviderPreset[];
 	label: string;
 }) {
@@ -179,7 +192,10 @@ function RouteEditor({
 									</NativeSelect>
 								</label>
 								<p className="text-text-secondary">
-									{provider?.credentialConfigured ? "凭据已配置" : "凭据待配置"}
+									{describeRouteProviderCredential(
+										provider,
+										savedProviders.find((saved) => saved.modelProviderId === provider?.modelProviderId),
+									)}
 								</p>
 							</>
 						)}
@@ -229,6 +245,7 @@ export function AuxiliaryAiPurposeSettings({
 			<RouteEditor
 				route={auxiliaryAi.sharedRoute}
 				providers={providers}
+				savedProviders={draft.savedProviders}
 				presets={providerPresets}
 				label="共享"
 				onChange={(sharedRoute) => setAuxiliaryAi((current) => current && { ...current, sharedRoute })}
@@ -264,6 +281,7 @@ export function AuxiliaryAiPurposeSettings({
 					route={route}
 					onChange={patchPurposeRoute}
 					providers={providers}
+					savedProviders={draft.savedProviders}
 					presets={providerPresets}
 					label="用途"
 				/>

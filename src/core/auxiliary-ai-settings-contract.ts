@@ -75,6 +75,8 @@ export const auxiliaryAiProviderPresetSchema = z.object({
 			name: z.string(),
 			imageInput: z.boolean(),
 			reasoning: z.array(auxiliaryAiReasoningSchema),
+			/** 发布日期（YYYY-MM-DD，来自 models.dev 快照的 release_date）；用于把建议列表排成新模型在前。 */
+			releaseDate: z.string().optional(),
 		}),
 	),
 });

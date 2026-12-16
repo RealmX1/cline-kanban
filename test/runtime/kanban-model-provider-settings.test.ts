@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { notificationIntelligenceSettingsSchema } from "../../src/core/notification-intelligence-settings-contract";
 import {
 	getNotificationIntelligenceSettings,
@@ -9,6 +11,7 @@ import {
 } from "../../src/model-provider-access/kanban-model-provider-settings";
 
 const vault = vi.hoisted(() => new Map<string, string>());
+const keyring = vi.hoisted(() => ({ locked: false }));
 vi.mock("@napi-rs/keyring", () => ({
 	AsyncEntry: class {
 		constructor(
@@ -16,6 +19,7 @@ vi.mock("@napi-rs/keyring", () => ({
 			private reference: string,
 		) {}
 		async getPassword() {
+			if (keyring.locked) throw new Error("keyring locked");
 			return vault.get(this.reference);
 		}
 		async setPassword(value: string) {
@@ -161,6 +165,149 @@ describe("统一 BYOK 凭据来源", () => {
 				notificationIntelligenceSettingsSchema.parse({ ...speechSettings, speechVoice: "zf_xiaoni" }),
 			),
 		).rejects.toThrow(/TTS provider/u);
+	});
+	describe("脱敏尾号与凭据更新时间", () => {
+		afterEach(() => vi.unstubAllEnvs());
+		const keychainProfile = {
+			modelProviderId: "tail-keychain-provider",
+			displayName: "尾号测试",
+			providerProtocol: "openai_compatible" as const,
+			credentialSource: "system_credential_store" as const,
+			baseUrl: "https://example.invalid",
+			defaultModelId: "text-model",
+			alibabaRegion: "beijing" as const,
+		};
+		const findProvider = async (modelProviderId: string) =>
+			(await getNotificationIntelligenceSettings()).providers.find(
+				(provider) => provider.modelProviderId === modelProviderId,
+			);
+
+		it("保存回包与设置页只给尾号；updatedAt 写 key 时记录、改元数据保留、删 key 清空", async () => {
+			const fakeKey = "sk-test-only-tail-a1b2";
+			const saved = await saveKanbanModelProviderProfile({ profile: keychainProfile, apiKey: fakeKey });
+			expect(saved).toMatchObject({
+				modelProviderId: keychainProfile.modelProviderId,
+				credentialConfigured: true,
+				credentialTail: "…a1b2",
+				credentialEnvironmentVariableName: null,
+			});
+			expect(saved.credentialUpdatedAt).toEqual(expect.any(String));
+			expect(Number.isNaN(Date.parse(saved.credentialUpdatedAt ?? ""))).toBe(false);
+			expect(JSON.stringify(saved)).not.toContain(fakeKey);
+			expect(saved).not.toHaveProperty("credentialReference");
+			const settingsFile = await readFile(
+				join(process.env.KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT ?? "", "kanban-model-provider-settings.json"),
+				"utf8",
+			);
+			expect(settingsFile).not.toContain(fakeKey);
+			const view = await getNotificationIntelligenceSettings();
+			expect(JSON.stringify(view)).not.toContain(fakeKey);
+			expect(await findProvider(keychainProfile.modelProviderId)).toMatchObject({
+				credentialTail: "…a1b2",
+				credentialUpdatedAt: saved.credentialUpdatedAt,
+			});
+
+			const renamed = await saveKanbanModelProviderProfile({
+				profile: { ...keychainProfile, displayName: "只改名称" },
+			});
+			expect(renamed).toMatchObject({
+				displayName: "只改名称",
+				credentialTail: "…a1b2",
+				credentialUpdatedAt: saved.credentialUpdatedAt,
+			});
+
+			const deleted = await saveKanbanModelProviderProfile({
+				profile: keychainProfile,
+				deleteSavedCredential: true,
+			});
+			expect(deleted).toMatchObject({
+				credentialConfigured: false,
+				credentialTail: null,
+				credentialUpdatedAt: null,
+			});
+		});
+
+		it("钥匙串锁定时仍标记已存 key，但不给尾号", async () => {
+			const lockedProfile = { ...keychainProfile, modelProviderId: "tail-locked-provider" };
+			const saved = await saveKanbanModelProviderProfile({
+				profile: lockedProfile,
+				apiKey: "sk-test-only-locked-7777",
+			});
+			expect(saved).toMatchObject({ credentialStored: true, credentialTail: "…7777" });
+			expect(saved).not.toHaveProperty("credentialReference");
+			keyring.locked = true;
+			try {
+				const locked = await findProvider(lockedProfile.modelProviderId);
+				expect(locked).toMatchObject({ credentialConfigured: false, credentialStored: true, credentialTail: null });
+				expect(locked).not.toHaveProperty("credentialReference");
+			} finally {
+				keyring.locked = false;
+			}
+			const withoutKey = await saveKanbanModelProviderProfile({
+				profile: { ...keychainProfile, modelProviderId: "tail-never-stored-provider" },
+			});
+			expect(withoutKey.credentialStored).toBe(false);
+		});
+		it("切到环境变量来源后钥匙串引用仍在，credentialStored 保持 true", async () => {
+			const switchingProfile = { ...keychainProfile, modelProviderId: "tail-switching-provider" };
+			await saveKanbanModelProviderProfile({ profile: switchingProfile, apiKey: "sk-test-only-switch-5555" });
+			const switched = await saveKanbanModelProviderProfile({
+				profile: { ...switchingProfile, credentialSource: "environment" },
+			});
+			expect(switched.credentialStored).toBe(true);
+			expect(switched).not.toHaveProperty("credentialReference");
+		});
+		it.each(["environment", "system_credential_store"] as const)(
+			"已落盘 %s 文本档案缺默认模型时，状态写明缺少端点或模型",
+			async (credentialSource) => {
+				const modelProviderId = `tail-incomplete-${credentialSource === "environment" ? "env" : "keychain"}`;
+				vi.stubEnv(
+					`KANBAN_MODEL_PROVIDER_${modelProviderId.toUpperCase().replaceAll("-", "_")}_API_KEY`,
+					"env-test-only-key-3333",
+				);
+				const status = await saveKanbanModelProviderProfile({
+					profile: { ...keychainProfile, modelProviderId, credentialSource, defaultModelId: undefined },
+					...(credentialSource === "system_credential_store" ? { apiKey: "sk-test-only-incomplete-3333" } : {}),
+				});
+				expect(status).toMatchObject({
+					credentialTail: "…3333",
+					credentialStatusMessage: "已加载 …3333，但缺少 Base URL 或默认模型",
+				});
+			},
+		);
+		it("短 key 不露任何字符", async () => {
+			const saved = await saveKanbanModelProviderProfile({
+				profile: { ...keychainProfile, modelProviderId: "tail-short-key-provider" },
+				apiKey: "abc1234",
+			});
+			expect(saved.credentialTail).toBe("••••");
+			expect(JSON.stringify(saved)).not.toContain("abc1234");
+		});
+
+		it("环境变量来源带出变量名与尾号；未设置变量时写明变量名", async () => {
+			const envProfile = {
+				...keychainProfile,
+				modelProviderId: "tail-env-provider",
+				credentialSource: "environment" as const,
+			};
+			await saveKanbanModelProviderProfile({ profile: envProfile });
+			vi.stubEnv("KANBAN_MODEL_PROVIDER_TAIL_ENV_PROVIDER_API_KEY", "");
+			expect(await findProvider(envProfile.modelProviderId)).toMatchObject({
+				credentialConfigured: false,
+				credentialTail: null,
+				credentialEnvironmentVariableName: "KANBAN_MODEL_PROVIDER_TAIL_ENV_PROVIDER_API_KEY",
+				credentialStatusMessage: "未设置环境变量 KANBAN_MODEL_PROVIDER_TAIL_ENV_PROVIDER_API_KEY",
+			});
+			vi.stubEnv("KANBAN_MODEL_PROVIDER_TAIL_ENV_PROVIDER_API_KEY", "env-test-only-key-9876");
+			const loaded = await findProvider(envProfile.modelProviderId);
+			expect(loaded).toMatchObject({
+				credentialConfigured: true,
+				credentialTail: "…9876",
+				credentialUpdatedAt: null,
+				credentialEnvironmentVariableName: "KANBAN_MODEL_PROVIDER_TAIL_ENV_PROVIDER_API_KEY",
+			});
+			expect(JSON.stringify(loaded)).not.toContain("env-test-only-key-9876");
+		});
 	});
 	it("拒绝将密钥发送到含凭据或查询参数的配置端点", async () => {
 		await expect(

@@ -28,7 +28,12 @@ export type ModelUsagePurpose =
 	| "task_lookup_conversation"
 	| "task_lookup_candidate_recall"
 	| "task_lookup_candidate_explanation"
-	| "independent_task_creation_draft_generation";
+	| "independent_task_creation_draft_generation"
+	/** 设置页「测试连接」：最小输出的单次探活，不参与主备路由与冷却。 */
+	| "provider_connectivity_test";
+
+/** 走用途路由（主备、冷却）的业务用途；探活不在其中。 */
+export type RoutedModelUsagePurpose = Exclude<ModelUsagePurpose, "provider_connectivity_test">;
 
 export type ModelProviderCallOutcome = "completed" | "unavailable";
 

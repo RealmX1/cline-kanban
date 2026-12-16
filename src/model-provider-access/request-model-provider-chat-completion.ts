@@ -18,7 +18,7 @@ import {
 	resolveModelProviderCredential,
 } from "./model-provider-credentials-from-environment";
 import { type ModelUsagePurpose, recordModelProviderUsage } from "./model-provider-usage-record";
-import { requestAuxiliaryAiSdkCompletion } from "./request-auxiliary-ai-sdk-completion";
+import { requestAuxiliaryAiSdkCompletion, sanitizeResolvedModelId } from "./request-auxiliary-ai-sdk-completion";
 
 /**
  * 默认超时。
@@ -79,6 +79,13 @@ export interface ModelProviderChatCompletionRequest {
 	/** 采样温度。省略则用服务端默认。 */
 	temperature?: number;
 	requestTimeoutMs?: number;
+	/** 输出 token 上限；省略则用服务端默认。目前只有连通性探活需要压到最小。 */
+	maxOutputTokens?: number;
+	/**
+	 * 仅连通性探活使用：HTTP 成功且因输出上限截断（finish=length / incomplete=max_output_tokens）时也算连通。
+	 * 其它调用绝不能设：截断的正文对业务调用仍是失败。
+	 */
+	connectivityProbeAcceptsOutputTokenLimitFinish?: boolean;
 }
 
 export interface ModelProviderRequestOptions {
@@ -128,8 +135,10 @@ const CHAT_COMPLETION_RESPONSE_SCHEMA = z.object({
 		.optional(),
 });
 
-interface ChatCompletionAttemptOutcome {
+export interface ChatCompletionAttemptOutcome {
 	resolvedModelId?: string;
+	/** 仅探活请求：HTTP 成功且因输出上限截断结束，已足以证明连通（result 仍为 unavailable）。 */
+	connectivityProvenByOutputTokenLimitFinish?: boolean;
 	cacheReadTokenCount?: number;
 	cacheWriteTokenCount?: number;
 	result: ModelProviderTextResult;
@@ -232,7 +241,7 @@ function collectErrorChainNodes(root: unknown): unknown[] {
 	return nodes;
 }
 
-function classifyModelProviderFailure(error: unknown): ClassifiedModelProviderFailure {
+export function classifyModelProviderFailure(error: unknown): ClassifiedModelProviderFailure {
 	// response.json()、网络适配器和结果解读器的异常都可能回显正文、URL 或凭据。
 	// 在观察回调、路由 attempts 与持久化之前只输出封闭白名单分类，绝不保留任何动态异常消息片段。
 	const nodes = collectErrorChainNodes(error);
@@ -326,10 +335,15 @@ function buildChatCompletionRequestBody(
 			: {}),
 		...(responseFormat && !isMiniMax ? { response_format: responseFormat } : {}),
 		...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+		...(request.maxOutputTokens === undefined ? {} : { max_tokens: request.maxOutputTokens }),
 	});
 }
 
-async function attemptChatCompletion(
+/**
+ * 对一家 provider 发一次请求：按凭据是否带 adapterId 分流到 SDK 适配器或旧直连 HTTP 协议。
+ * 业务调用与设置页探活共用这一个分流点，探活结论才能代表真实业务路径。
+ */
+export async function attemptModelProviderChatCompletion(
 	credential: ModelProviderCredential,
 	request: ModelProviderChatCompletionRequest,
 	responseFormat: { type: "json_object" } | undefined,
@@ -338,14 +352,15 @@ async function attemptChatCompletion(
 	const timeoutSignal = AbortSignal.timeout(request.requestTimeoutMs ?? DEFAULT_MODEL_PROVIDER_REQUEST_TIMEOUT_MS);
 	const signal = request.abortSignal ? AbortSignal.any([timeoutSignal, request.abortSignal]) : timeoutSignal;
 	if (credential.adapterId) {
-		const { messageContent, failureDetail, error, ...metadata } = await requestAuxiliaryAiSdkCompletion(
-			credential.adapterId,
-			credential,
-			request,
-			Boolean(responseFormat),
-			fetchImplementation,
-			signal,
-		);
+		const { messageContent, failureDetail, error, connectivityProvenByOutputTokenLimitFinish, ...metadata } =
+			await requestAuxiliaryAiSdkCompletion(
+				credential.adapterId,
+				credential,
+				request,
+				Boolean(responseFormat),
+				fetchImplementation,
+				signal,
+			);
 		const classifiedError =
 			!request.abortSignal?.aborted &&
 			!timeoutSignal.aborted &&
@@ -357,6 +372,7 @@ async function attemptChatCompletion(
 				: undefined;
 		return {
 			...metadata,
+			...(connectivityProvenByOutputTokenLimitFinish ? { connectivityProvenByOutputTokenLimitFinish } : {}),
 			...(timeoutSignal.aborted && !request.abortSignal?.aborted
 				? { transportErrorCode: "timeout" as const }
 				: classifiedError?.transportErrorCode
@@ -387,8 +403,17 @@ async function attemptChatCompletion(
 			},
 			body: buildChatCompletionRequestBody(credential, request, responseFormat),
 			signal,
+			// 与 SDK 路径一致：带凭据的请求绝不跟随重定向（防 SSRF 与凭据转发）。
+			redirect: "error",
 		});
 		httpStatusCode = response.status;
+		if (response.status >= 300 && response.status < 400) {
+			return {
+				result: unavailable("request_failed", "模型服务返回了非预期的重定向。"),
+				httpStatusCode: response.status,
+				transportErrorCode: "unexpected_redirect",
+			};
+		}
 		if (!response.ok) {
 			return {
 				result: unavailable("request_failed", `Model provider returned HTTP ${response.status}.`),
@@ -398,7 +423,7 @@ async function attemptChatCompletion(
 		const parsedCompletion = CHAT_COMPLETION_RESPONSE_SCHEMA.safeParse((await response.json()) as unknown);
 		const tokenCounts = parsedCompletion.success
 			? {
-					resolvedModelId: parsedCompletion.data.model,
+					resolvedModelId: sanitizeResolvedModelId(parsedCompletion.data.model, credential),
 					cacheReadTokenCount:
 						parsedCompletion.data.usage?.prompt_tokens_details?.cached_tokens ??
 						parsedCompletion.data.usage?.prompt_cache_hit_tokens ??
@@ -416,6 +441,18 @@ async function attemptChatCompletion(
 			(credential.modelProviderId === "minimax" || /\bminimax\.(?:io|chat)\b/u.test(credential.baseUrl))
 				? rawContent.replace(/^\s*(?:<think>[\s\S]*?<\/think>\s*)+/u, "")
 				: rawContent;
+		if (
+			request.connectivityProbeAcceptsOutputTokenLimitFinish === true &&
+			choice?.finish_reason === "length" &&
+			!choice.message?.tool_calls?.length
+		) {
+			return {
+				result: unavailable("request_failed", "模型回复达到输出长度限制，正文被截断。"),
+				connectivityProvenByOutputTokenLimitFinish: true,
+				httpStatusCode: response.status,
+				...tokenCounts,
+			};
+		}
 		if (choice?.message?.tool_calls?.length || (choice?.finish_reason && choice.finish_reason !== "stop")) {
 			return {
 				result: unavailable("request_failed", "模型返回了工具调用或不完整结果。"),
@@ -512,7 +549,7 @@ async function requestChatCompletionAnswerInterpretedByCaller<TInterpretedAnswer
 	}
 
 	const startedAtEpochMs = Date.now();
-	const attemptOutcome = await attemptChatCompletion(
+	const attemptOutcome = await attemptModelProviderChatCompletion(
 		credential,
 		request,
 		responseFormat,
