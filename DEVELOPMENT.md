@@ -162,15 +162,10 @@ For sidebar agent automation guidance, inspect `src/prompts/append-system-prompt
 - `npm run test`: run runtime tests
 - `npm run web:test`: run web UI tests
 - `npm run check`: lint, typecheck, and test runtime package
-- `npm run install:agent-skills [-- --dry-run]`: link this checkout's globally invocable agent skills into `~/.claude/skills`, `~/.codex/skills`, (when present) `~/.hermes/skills`, and (when `~/.gemini/config` or `~/.gemini/antigravity-cli` is present) `~/.gemini/config/skills`
 
 ## Agent skills
 
-Skills live in `.codex/skills/<name>/`. Most are project-local and are exposed through committed relative symlinks in both `.claude/skills/<name>` (Claude Code) and `.agents/skills/<name>` (Antigravity CLI), so they are only visible while working inside this repository. Keep `.agents/skills/<name>` as git-tracked relative symlinks (`../../.codex/skills/<name>`) inside the repository so Antigravity CLI's workspace confinement check accepts them in every linked worktree.
-
-A skill that must be callable from *another* repository's task worktree is instead installed globally with `npm run install:agent-skills`, and must not also carry a project-local `.claude/skills` or `.agents/skills` symlink — a skill belongs to exactly one scope. `cline-kanban-survey-sibling-task-work-in-same-workspace` is such a skill: agents planning work in any repository use it to see, read-only, what the other kanban tasks in that repository are doing.
-
-Run the installer from this durable main checkout only. It refuses to run from a linked git worktree or from anywhere under `~/.cline/worktrees/`, because a global symlink into a task worktree breaks as soon as that worktree is removed.
+Project-local skills live in `.codex/skills/<name>/`. Those shared across Claude Code and Antigravity CLI are exposed through committed relative symlinks in both `.claude/skills/<name>` and `.agents/skills/<name>`, so they are only visible while working inside this repository (Codex-only skills remain directly in `.codex/skills/<name>/`). Keep `.agents/skills/<name>` as git-tracked relative symlinks (`../../.codex/skills/<name>`) inside the repository so Antigravity CLI's workspace confinement check accepts them in every linked worktree.
 
 ## Manual probes against real agents
 
@@ -187,7 +182,7 @@ rendering. Run them by hand when you touch the code they cover, or after an agen
 
 ## Tests
 
-- `test/agent-skills`: tests for the agent skills shipped in `.codex/skills` and their installer
+- `test/agent-skills`: tests for the agent skills shipped in `.codex/skills`
 - `test/integration`: integration tests for runtime behavior and startup flows
 - `test/runtime`: runtime unit tests
 - `test/utilities`: shared test helpers

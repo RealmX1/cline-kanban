@@ -50,18 +50,6 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 		],
 	},
 	{
-		id: "codex-skill-sibling-survey",
-		pathGlobs: [
-			".codex/skills/cline-kanban-survey-sibling-task-work-in-same-workspace/SKILL.md",
-			".codex/skills/cline-kanban-survey-sibling-task-work-in-same-workspace/agents/**",
-			".codex/skills/cline-kanban-survey-sibling-task-work-in-same-workspace/scripts/collect-sibling-task-work-snapshot.mjs",
-		],
-		testFiles: [
-			"test/agent-skills/collect-sibling-task-work-snapshot.test.ts",
-			"test/agent-skills/antigravity-skill-discovery-and-installer.test.ts",
-		],
-	},
-	{
 		id: "codex-skill-local-deploy",
 		pathGlobs: [
 			".codex/skills/cline-kanban-local-deploy/SKILL.md",
