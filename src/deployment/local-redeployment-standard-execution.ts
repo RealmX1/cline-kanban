@@ -29,6 +29,10 @@ import {
 	hostedSessionRuntimeAdoptionAcceptanceReceiptDirectory,
 	hostedSessionRuntimeAdoptionAcceptanceReceiptSchema,
 } from "../terminal/hosted-session-runtime-adoption-acceptance-receipt";
+import {
+	declaresPlaywrightWebUi,
+	resolvePackagedBrowserHarnessRepositoryRoot,
+} from "../validation-cache/core-commit-validation-suite-catalog";
 import { readDeployMarker } from "./deploy-marker";
 import { inspectFilesystemLockProtocolTransitionPreflight } from "./filesystem-lock-protocol-transition-preflight";
 import {
@@ -1864,29 +1868,12 @@ export async function executeStandardLocalRedeploymentStage(
 	const cli = join(versioned?.candidate.distributionDirectoryPath ?? request.distributionDirectoryPath, "cli.js");
 	const run = (name: string, command: string[], cwd = candidate) =>
 		runLocalRedeploymentStandardCommand(directory, frozen, name, command, cwd);
-	const candidateWebUiPackageJsonPath = join(candidate, "web-ui", "package.json");
-	let candidateDeclaresPlaywrightWebUi = false;
-	if (existsSync(candidateWebUiPackageJsonPath)) {
-		try {
-			const webPkg = JSON.parse(await readFile(candidateWebUiPackageJsonPath, "utf8")) as {
-				dependencies?: Record<string, unknown>;
-				devDependencies?: Record<string, unknown>;
-			};
-			candidateDeclaresPlaywrightWebUi = Boolean(
-				webPkg.devDependencies?.["@playwright/test"] ?? webPkg.dependencies?.["@playwright/test"],
-			);
-		} catch {
-			candidateDeclaresPlaywrightWebUi = true;
-		}
-	}
 	// 绝不以“候选自身是否保留了 playwright.packaged.config.ts”决定是否验收：
 	// 只要候选包含真实 Playwright 前端包（含回滚旧提交或误删配置），或显式提供了外部浏览器回执，一律强制启用浏览器验收门禁。
 	// 当历史回滚提交本身未包含新验收套件时，验收套件路径回退到部署来源仓库，但候选依赖与源码身份仍严格绑定 candidate。
 	const requiresPackagedBrowserAcceptanceGate =
-		candidateDeclaresPlaywrightWebUi || Boolean(request.packagedBrowserAcceptanceEvidenceFilePaths?.length);
-	const browserHarnessRepoRoot = existsSync(join(candidate, "web-ui", "playwright.packaged.config.ts"))
-		? candidate
-		: request.sourceCheckoutPath;
+		declaresPlaywrightWebUi(candidate) || Boolean(request.packagedBrowserAcceptanceEvidenceFilePaths?.length);
+	const browserHarnessRepoRoot = resolvePackagedBrowserHarnessRepositoryRoot(candidate, request.sourceCheckoutPath);
 	const browserAcceptanceGate = requiresPackagedBrowserAcceptanceGate
 		? {
 				repoRootPath: browserHarnessRepoRoot,

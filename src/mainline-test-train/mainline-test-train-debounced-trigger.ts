@@ -5,7 +5,7 @@ import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-
+import type { MissingFullTestSuiteHostTool } from "../validation-cache/full-test-suite-host-tool-preflight";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
@@ -251,6 +251,7 @@ export interface DebouncedTrainTriggerResult {
 		| "completed_failed"
 		| "deferred_pending_followup"
 		| "already_running_wait_exhausted"
+		| "environment_blocked"
 		| "base_ref_unresolvable";
 	baseRef: string;
 	platformKey: string;
@@ -262,6 +263,7 @@ export interface DebouncedTrainTriggerResult {
 	remediationDispatch?: MainlineTrainAlertRemediationDispatch | null;
 	dispatchEligibility?: MainlineTrainDispatchEligibilityResult | null;
 	mainlineHealth?: MainlineHealthAssessment | null;
+	missingHostTools?: MissingFullTestSuiteHostTool[];
 	stateFilePath: string;
 }
 
@@ -1951,6 +1953,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	let lastFreshFailedRunId: string | null = null;
 	let lastOutcome: DebouncedTrainTriggerResult["outcome"] = "completed_already_green";
 	let lastTriage: AutoTriageSummary | null = null;
+	let missingHostTools: MissingFullTestSuiteHostTool[] = [];
 	let lastAlertPath: string | null = null;
 	let lastDispatchEligibility: MainlineTrainDispatchEligibilityResult | null = entryEligibility;
 	let lastMainlineHealth: MainlineHealthAssessment | null = entryHealth;
@@ -2329,6 +2332,26 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						deferFollowupBecauseCapReached = true;
 						break;
 					}
+					if (output.result.outcome === "environment_blocked") {
+						// 缺宿主工具不是质量结论：释放复验预算，不写告警、不派修，也不消费待办，工具补齐后下次触发照常重跑
+						if (activeBudgetReservation && !budgetMarkedStarted) {
+							await releaseReverifyBudgetReservation({
+								gitCommonDirectory,
+								baseRef: options.baseRef,
+								platformKey: currentRuntimeEnv.platformKey,
+								snapshotKey: activeBudgetReservation.snapshotKey,
+								reservationId: activeBudgetReservation.reservationId,
+								stateRootDirectory: options.stateRootDirectory,
+								env,
+								nowMs: now(),
+							}).catch(() => {});
+						}
+						missingHostTools = output.result.missingHostTools;
+						trainOutput = null;
+						iterationAbortOutcome = "environment_blocked";
+						lastOutcome = "environment_blocked";
+						break;
+					}
 					if (output.result.outcome !== "already_running") {
 						if (activeBudgetReservation) {
 							// 兼容自定义 mock executeTrain 未触发 onLockAcquiredTargetResolved 的场景：先补记 started 再落终态
@@ -2392,7 +2415,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				if (trainOutput) {
 					runsExecuted += 1;
 					const trainResult = trainOutput.result;
-					if (trainResult.outcome !== "already_running") {
+					if (trainResult.outcome !== "already_running" && trainResult.outcome !== "environment_blocked") {
 						lastRunId = trainResult.runRecord.runId;
 						lastTriage = trainOutput.triage;
 						// 同步为 runner 实际验证的 targetCommitSha，避免窗口边界失败时对同一提交重复重跑
@@ -2626,6 +2649,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		if (
 			deferFollowupBecauseCapReached ||
 			lastOutcome === "already_running_wait_exhausted" ||
+			lastOutcome === "environment_blocked" ||
 			lastOutcome === "base_ref_unresolvable"
 		) {
 			break;
@@ -2757,6 +2781,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		alertPath: lastAlertPath,
 		triage: lastTriage,
 		remediationDispatch: finalRemediationDispatch,
+		...(missingHostTools.length > 0 ? { missingHostTools } : {}),
 		dispatchEligibility: lastDispatchEligibility,
 		...(lastMainlineHealth ? { mainlineHealth: lastMainlineHealth } : {}),
 		stateFilePath: paths.stateFilePath,

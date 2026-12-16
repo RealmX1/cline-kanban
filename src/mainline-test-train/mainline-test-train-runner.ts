@@ -25,6 +25,16 @@ import {
 	packagedBrowserAcceptanceReceiptSchema,
 } from "../core/packaged-browser-acceptance-receipt-contract";
 import type { RunPackagedBrowserAcceptanceResult } from "../deployment/packaged-browser-acceptance-runner";
+import {
+	CORE_COMMIT_VALIDATION_SUITES,
+	declaresPlaywrightWebUi,
+	hasPackagedBrowserAcceptanceHarness,
+	resolvePackagedBrowserHarnessRepositoryRoot,
+} from "../validation-cache/core-commit-validation-suite-catalog";
+import {
+	findMissingFullTestSuiteHostTools,
+	type MissingFullTestSuiteHostTool,
+} from "../validation-cache/full-test-suite-host-tool-preflight";
 import { parseVitestJsonTestFileResults } from "../validation-cache/incremental-full-suite-ledger";
 import {
 	computePackagedBrowserSpecFingerprintSha256,
@@ -45,7 +55,6 @@ import {
 	type ValidationDependencyScope,
 	type ValidationRuntimeEnvironment,
 	type ValidationSubtreeScope,
-	type ValidationSuiteScope,
 } from "../validation-cache/shared-validation-receipt-store";
 import { runGit, tryRunGit } from "../validation-cache/validation-cache-io";
 import {
@@ -58,6 +67,7 @@ import {
 import {
 	acquireMainlineTestTrainLock,
 	clearActiveTrainStageProcessGroupSync,
+	getPlatformWatermarkSlotFilePath,
 	MAINLINE_TEST_TRAIN_SCHEMA_VERSION,
 	type MainlineTrainLockOwner,
 	type MainlineTrainRunRecord,
@@ -130,6 +140,8 @@ export type MainlineTrainPackagedBrowserAcceptanceExecutor = (
 
 export type RunMainlineTestTrainResult =
 	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null; preconditionAborted?: boolean }
+	/** 宿主缺少测试必需工具：未执行任何阶段，不写运行记录、收据或水位。 */
+	| { outcome: "environment_blocked"; targetCommitSha: string; missingHostTools: MissingFullTestSuiteHostTool[] }
 	| {
 			outcome: "already_green" | "passed" | "failed";
 			runRecord: MainlineTrainRunRecord;
@@ -139,33 +151,27 @@ export type RunMainlineTestTrainResult =
 			isolatedWorktreePath: string | null;
 	  };
 
-interface TrainStageDefinition {
-	stage: MainlineTrainStageName;
-	subtreeScope: ValidationSubtreeScope;
-	suiteScope: ValidationSuiteScope;
-	argv: readonly string[];
-	requiresWebUiDirectory?: boolean;
+/**
+ * 判断本趟通过后是否可以改写平台水位：水位只能沿 baseRef 前进。
+ * - 目标不在 baseRef 链上（repair 分支、已被改写的旧提交）时不写；
+ * - 旧水位仍在 baseRef 链上、而目标不是它的后代时不写，防止验证旧提交把水位拉回去；
+ * - 旧水位已不在 baseRef 链上（历史被改写）时允许改写，否则水位会永久卡死。
+ */
+export function canAdvanceWatermarkToTarget(options: {
+	repositoryPath: string;
+	baseRefCommitSha: string;
+	previousWatermarkSha: string | null;
+	targetCommitSha: string;
+	env?: NodeJS.ProcessEnv;
+}): boolean {
+	const { repositoryPath, baseRefCommitSha, previousWatermarkSha, targetCommitSha, env } = options;
+	const isAncestor = (ancestor: string, descendant: string): boolean =>
+		ancestor === descendant ||
+		tryRunGit(repositoryPath, ["merge-base", "--is-ancestor", ancestor, descendant], env) !== null;
+	if (!isAncestor(targetCommitSha, baseRefCommitSha)) return false;
+	if (!previousWatermarkSha || !isAncestor(previousWatermarkSha, baseRefCommitSha)) return true;
+	return isAncestor(previousWatermarkSha, targetCommitSha);
 }
-
-const DEFAULT_TRAIN_STAGES: readonly TrainStageDefinition[] = [
-	{ stage: "typecheck", subtreeScope: "full-tree", suiteScope: "typecheck", argv: ["npm", "run", "typecheck"] },
-	{
-		stage: "web:typecheck",
-		subtreeScope: "full-tree",
-		suiteScope: "web:typecheck",
-		argv: ["npm", "run", "web:typecheck"],
-		requiresWebUiDirectory: true,
-	},
-	{ stage: "lint", subtreeScope: "full-tree", suiteScope: "lint", argv: ["npm", "run", "lint"] },
-	{
-		stage: "web:test",
-		subtreeScope: "web-ui-subtree",
-		suiteScope: "web:test",
-		argv: ["npm", "run", "web:test:full"],
-		requiresWebUiDirectory: true,
-	},
-	{ stage: "root-tests", subtreeScope: "full-tree", suiteScope: "root-tests", argv: ["npm", "run", "test:full"] },
-];
 
 function resolveBatchedCommits(
 	repositoryPath: string,
@@ -728,28 +734,12 @@ export async function defaultStageExecutor(
 	}
 }
 
-function worktreeDeclaresPlaywrightWebUi(worktreePath: string): boolean {
-	const webPkgPath = join(worktreePath, "web-ui", "package.json");
-	if (!existsSync(webPkgPath)) return false;
-	try {
-		const parsed = JSON.parse(readFileSync(webPkgPath, "utf8")) as {
-			dependencies?: Record<string, unknown>;
-			devDependencies?: Record<string, unknown>;
-		};
-		return Boolean(parsed.devDependencies?.["@playwright/test"] ?? parsed.dependencies?.["@playwright/test"]);
-	} catch {
-		return true;
-	}
-}
-
 async function defaultPackagedBrowserAcceptanceExecutor(
 	input: MainlineTrainPackagedBrowserAcceptanceInput,
 ): Promise<RunPackagedBrowserAcceptanceResult> {
 	// 历史提交可能不含新验收套件，此时借用当前宿主仓库的测试套件，但候选依赖始终严格绑定 input.worktreePath。
 	const hostRepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-	const harnessRepoRoot = existsSync(join(input.worktreePath, "web-ui", "playwright.packaged.config.ts"))
-		? input.worktreePath
-		: hostRepoRoot;
+	const harnessRepoRoot = resolvePackagedBrowserHarnessRepositoryRoot(input.worktreePath, hostRepoRoot);
 
 	// 构建前先按干净源码树 + 目标平台 ABI + 同用例指纹检查是否已有全绿实测回执（含跨来源失败拦截），命中则 0 秒跳过打包与验收。
 	const expectedSpecFingerprintSha256 = await computePackagedBrowserSpecFingerprintSha256(harnessRepoRoot);
@@ -930,6 +920,10 @@ export async function runMainlineTestTrain(options: {
 		const targetCommitSha = runGit(repositoryPath, ["rev-parse", "--verify", `${targetRef}^{commit}`], env).trim();
 		const targetTreeOid = runGit(repositoryPath, ["rev-parse", "--verify", `${targetCommitSha}^{tree}`], env).trim();
 
+		const baseRefCommitSha = options.targetCommitRef
+			? runGit(repositoryPath, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`], env).trim()
+			: targetCommitSha;
+
 		const existingPlatformSlot = await readPlatformMainlineTrainWatermark({
 			gitCommonDirectory,
 			baseRef,
@@ -958,6 +952,18 @@ export async function runMainlineTestTrain(options: {
 			env,
 		});
 
+		const missingHostTools = findMissingFullTestSuiteHostTools({ repositoryPath: isolatedWorktreePath, env });
+		if (missingHostTools.length > 0) {
+			return { outcome: "environment_blocked", targetCommitSha, missingHostTools };
+		}
+		const watermarkCanAdvance = canAdvanceWatermarkToTarget({
+			repositoryPath,
+			baseRefCommitSha,
+			previousWatermarkSha: previousWatermarkCommitSha,
+			targetCommitSha,
+			env,
+		});
+
 		const computeIsolatedEnv = (dependencyScope: ValidationDependencyScope): ValidationRuntimeEnvironment =>
 			computeValidationRuntimeEnvironment(isolatedWorktreePath, {
 				...options.environmentOverrides,
@@ -982,20 +988,20 @@ export async function runMainlineTestTrain(options: {
 		}
 		let anyStageEnvDiverged = false;
 		const candidateSnapshot = captureCleanCandidateTreeSnapshot(isolatedWorktreePath, targetCommitSha, env);
-		const requiredStages = DEFAULT_TRAIN_STAGES.filter(
+		const requiredStages = CORE_COMMIT_VALIDATION_SUITES.filter(
 			(def) => !def.requiresWebUiDirectory || existsSync(join(isolatedWorktreePath, "web-ui", "package.json")),
 		);
 		const selectedSet = options.stages ? new Set(options.stages) : null;
-		const activeStages = requiredStages.filter((def) => !selectedSet || selectedSet.has(def.stage));
+		const activeStages = requiredStages.filter((def) => !selectedSet || selectedSet.has(def.suiteScope));
 		const requiresPackagedBrowserStage =
 			Boolean(options.packagedBrowserAcceptanceExecutor) ||
-			worktreeDeclaresPlaywrightWebUi(isolatedWorktreePath) ||
-			existsSync(join(isolatedWorktreePath, "web-ui", "playwright.packaged.config.ts"));
+			declaresPlaywrightWebUi(isolatedWorktreePath) ||
+			hasPackagedBrowserAcceptanceHarness(isolatedWorktreePath);
 		const shouldRunPackagedBrowserStage =
 			requiresPackagedBrowserStage && (!selectedSet || selectedSet.has("packaged-browser-acceptance"));
 		const coversAllRequiredStages =
 			activeStages.length === requiredStages.length &&
-			requiredStages.every((req) => activeStages.some((act) => act.stage === req.stage)) &&
+			requiredStages.every((req) => activeStages.some((act) => act.suiteScope === req.suiteScope)) &&
 			(!requiresPackagedBrowserStage || shouldRunPackagedBrowserStage);
 
 		const stageOutcomes: MainlineTrainStageOutcome[] = [];
@@ -1042,9 +1048,9 @@ export async function runMainlineTestTrain(options: {
 					: null;
 			const reusedMatch = reusedAcrossScopes?.match ?? null;
 			if (reusedMatch?.receipt.environment.environmentKeySha256 === baselineEnv.environmentKeySha256) {
-				receiptPaths[def.stage] = reusedMatch.receiptPath;
+				receiptPaths[def.suiteScope] = reusedMatch.receiptPath;
 				stageOutcomes.push({
-					stage: def.stage,
+					stage: def.suiteScope,
 					status: "reused",
 					durationMs: 0,
 					exitCode: 0,
@@ -1060,7 +1066,7 @@ export async function runMainlineTestTrain(options: {
 				const beforeEnv = computeIsolatedEnv(stageScope);
 				const stageStartedAtIso = new Date().toISOString();
 				const execOutput = await executor({
-					stage: def.stage,
+					stage: def.suiteScope,
 					worktreePath: isolatedWorktreePath,
 					argv: def.argv,
 					env: childEnv,
@@ -1103,7 +1109,7 @@ export async function runMainlineTestTrain(options: {
 				const driftedStageFailingFiles = execOutput.failingTestFiles ?? [];
 				for (const file of driftedStageFailingFiles) failingTestFiles.add(file);
 				stageOutcomes.push({
-					stage: def.stage,
+					stage: def.suiteScope,
 					status: "failed",
 					durationMs: execOutput.durationMs,
 					exitCode: 1,
@@ -1157,18 +1163,18 @@ export async function runMainlineTestTrain(options: {
 				try {
 					const recorded = await recordWithScope(def.subtreeScope);
 					recordedReceiptPath = recorded.receiptPath;
-					receiptPaths[def.stage] = recorded.receiptPath;
+					receiptPaths[def.suiteScope] = recorded.receiptPath;
 				} catch (receiptError) {
 					if (receiptError instanceof UnresolvableSubtreeDependencyError && def.subtreeScope !== "full-tree") {
 						try {
 							const fallbackRecorded = await recordWithScope("full-tree");
 							recordedReceiptPath = fallbackRecorded.receiptPath;
-							receiptPaths[def.stage] = fallbackRecorded.receiptPath;
+							receiptPaths[def.suiteScope] = fallbackRecorded.receiptPath;
 						} catch (fallbackError) {
 							if (passed) {
 								anyFailed = true;
 								stageOutcomes.push({
-									stage: def.stage,
+									stage: def.suiteScope,
 									status: "failed",
 									durationMs: execOutput.durationMs,
 									exitCode: 1,
@@ -1183,7 +1189,7 @@ export async function runMainlineTestTrain(options: {
 					} else if (passed) {
 						anyFailed = true;
 						stageOutcomes.push({
-							stage: def.stage,
+							stage: def.suiteScope,
 							status: "failed",
 							durationMs: execOutput.durationMs,
 							exitCode: 1,
@@ -1200,7 +1206,7 @@ export async function runMainlineTestTrain(options: {
 			const stageFailingFiles = execOutput.failingTestFiles ?? [];
 			for (const file of stageFailingFiles) failingTestFiles.add(file);
 			stageOutcomes.push({
-				stage: def.stage,
+				stage: def.suiteScope,
 				status: passed ? "passed" : "failed",
 				durationMs: execOutput.durationMs,
 				exitCode: execOutput.exitCode,
@@ -1307,7 +1313,7 @@ export async function runMainlineTestTrain(options: {
 			) {
 				anyFailed = true;
 				stageOutcomes.push({
-					stage: activeStages[activeStages.length - 1]?.stage ?? "root-tests",
+					stage: activeStages[activeStages.length - 1]?.suiteScope ?? "root-tests",
 					status: "failed",
 					durationMs: 0,
 					exitCode: 1,
@@ -1359,7 +1365,7 @@ export async function runMainlineTestTrain(options: {
 		});
 
 		const nextWatermark =
-			!anyFailed && coversAllRequiredStages
+			!anyFailed && coversAllRequiredStages && watermarkCanAdvance
 				? {
 						platformKey,
 						osPlatform: baselineEnvByScope.root.osPlatform,
@@ -1417,16 +1423,19 @@ export async function runMainlineTestTrain(options: {
 		}).catch(() => {});
 
 		// 失败事实立即对外公布（v1 平台槽位指向本趟失败 runId），同时保持全部 v1 strict JSON 零字段变更。
-		const watermarksPath = await writePlatformMainlineTrainWatermark({
-			gitCommonDirectory,
-			baseRef,
-			platformKey,
-			watermark: nextWatermark,
-			latestRunId: runId,
-			updatedAtIso: concludedAtIso,
-			stateRootDirectory: options.stateRootDirectory,
-			env,
-		});
+		// 目标不能推进水位时整个槽位都不动：latestRunId 若指向旧提交的运行，触发器会误判 baseRef 当前的红绿状态。
+		const watermarksPath = watermarkCanAdvance
+			? await writePlatformMainlineTrainWatermark({
+					gitCommonDirectory,
+					baseRef,
+					platformKey,
+					watermark: nextWatermark,
+					latestRunId: runId,
+					updatedAtIso: concludedAtIso,
+					stateRootDirectory: options.stateRootDirectory,
+					env,
+				})
+			: getPlatformWatermarkSlotFilePath(repoStateDir, baseRef, platformKey);
 
 		if (anyFailed && options.onFailureInsideLock) {
 			const triageStartedAtIso = new Date().toISOString();

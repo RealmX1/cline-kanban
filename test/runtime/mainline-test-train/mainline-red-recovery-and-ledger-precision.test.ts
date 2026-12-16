@@ -261,7 +261,7 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 
 		expect(runResult.outcome).toBe("failed");
 		expect(observedPriorityInStage).toBe("train_recovery");
-		if (runResult.outcome === "already_running") throw new Error("unexpected already_running");
+		if (!("runRecord" in runResult)) throw new Error(`unexpected ${runResult.outcome}`);
 
 		// 失败事实在进入锁内归因前已对外公布，telemetry sidecar 已置 triageStatus=pending
 		expect(observedDuringTriage.slot?.corruptedReason).toBeNull();

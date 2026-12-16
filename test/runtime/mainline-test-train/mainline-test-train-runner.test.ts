@@ -26,6 +26,7 @@ import {
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	computeValidationRuntimeEnvironment,
+	discoverReusableSharedValidationReceiptPathsForCandidate,
 	findActiveOptInRootTestEnvironmentVariables,
 	recordSharedValidationReceipt,
 	resolveGitCommonDirectory,
@@ -233,6 +234,180 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		});
 		if (run4.outcome === "failed") {
 			expect(wm?.watermarksByPlatform[run4.runRecord.platformKey]?.lastGreenCommitSha).toBe(commit3);
+		}
+	});
+
+	it("--target-commit 只验证指定提交，且旧提交、分支提交都不会改写水位槽位", async () => {
+		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const env = defaultTrainEnv(fixture);
+		const commitService = (value: number) => {
+			writeFileSync(join(root, "src", "server", "service.ts"), `export const SERVICE = ${value};\n`);
+			return repo.commitAllRepositoryFilesAtDate({
+				message: `service ${value}`,
+				authorAndCommitterIsoDate: `2026-12-10T02:0${value}:00Z`,
+			});
+		};
+		const commit2 = commitService(2);
+		const commit3 = commitService(3);
+		const runFor = async (targetCommitRef: string | undefined, exitCode = 0) => {
+			const result = await runMainlineTestTrain({
+				env,
+				repositoryPath: root,
+				baseRef: "main",
+				targetCommitRef,
+				stateRootDirectory: stateRoot,
+				receiptStoreRootDirectory: receiptRoot,
+				stageExecutor: async () => ({ exitCode, stdout: "done\n", stderr: "", durationMs: 1 }),
+			});
+			if (!("runRecord" in result)) throw new Error(`unexpected ${result.outcome}`);
+			return result;
+		};
+
+		// main 已前进到 commit3，仍精确验证 commit2 并把水位推进到它
+		const onCommit2 = await runFor(commit2);
+		expect(onCommit2.runRecord.targetCommitSha).toBe(commit2);
+		const platformKey = onCommit2.runRecord.platformKey;
+		expect(onCommit2.watermarks.watermarksByPlatform[platformKey]?.lastGreenCommitSha).toBe(commit2);
+
+		// 水位之前的旧提交：能得到结论，但水位与 latestRunId 都不动（通过与失败皆然）
+		const slotBefore = readFileSync(onCommit2.watermarksPath, "utf8");
+		const onOldCommit = await runFor(commit1);
+		expect(onOldCommit.outcome).toBe("passed");
+		expect(onOldCommit.runRecord.targetCommitSha).toBe(commit1);
+		expect(onOldCommit.watermarksPath).toBe(onCommit2.watermarksPath);
+		expect(readFileSync(onCommit2.watermarksPath, "utf8")).toBe(slotBefore);
+
+		// 不在 main 链上的 repair 提交同样不改写
+		repo.runGit(["checkout", "-q", "-b", "repair", commit3]);
+		const repairCommit = commitService(4);
+		expect((await runFor(repairCommit, 1)).outcome).toBe("failed");
+		expect(readFileSync(onCommit2.watermarksPath, "utf8")).toBe(slotBefore);
+
+		// 缺省目标沿 main 正常前进
+		const onTip = await runFor(undefined);
+		expect(onTip.watermarks.watermarksByPlatform[platformKey]?.lastGreenCommitSha).toBe(commit3);
+	});
+
+	it("main 历史被改写、旧水位已不在链上时仍可重建水位", async () => {
+		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const env = defaultTrainEnv(fixture);
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 2;\n");
+		const abandoned = repo.commitAllRepositoryFilesAtDate({
+			message: "will be dropped",
+			authorAndCommitterIsoDate: "2026-12-10T02:01:00Z",
+		});
+		const run = async () => {
+			const result = await runMainlineTestTrain({
+				env,
+				repositoryPath: root,
+				baseRef: "main",
+				stateRootDirectory: stateRoot,
+				receiptStoreRootDirectory: receiptRoot,
+				stageExecutor: async () => ({ exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 1 }),
+			});
+			if (!("runRecord" in result)) throw new Error(`unexpected ${result.outcome}`);
+			return result.watermarks.watermarksByPlatform[result.runRecord.platformKey]?.lastGreenCommitSha;
+		};
+		expect(await run()).toBe(abandoned);
+		repo.runGit(["reset", "-q", "--hard", commit1]);
+		expect(await run()).toBe(commit1);
+	});
+
+	it("宿主缺测试工具时不跑任何阶段，不写运行记录、收据或水位", async () => {
+		const { fixture, repo, root, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const analyzerDirectory = join(root, "scripts", "agent-command-and-inline-script-usage-analysis");
+		mkdirSync(analyzerDirectory, { recursive: true });
+		writeFileSync(join(analyzerDirectory, "analyze.py"), "print('ok')\n");
+		const target = repo.commitAllRepositoryFilesAtDate({
+			message: "add analyzer",
+			authorAndCommitterIsoDate: "2026-12-10T02:10:00Z",
+		});
+		const oldPythonBin = join(fixture.fixtureRootDirectoryPath, "old-python-bin");
+		mkdirSync(oldPythonBin);
+		writeFileSync(join(oldPythonBin, "python3"), "#!/bin/sh\necho /usr/bin/python3 3.9.6\nexit 1\n");
+		chmodSync(join(oldPythonBin, "python3"), 0o755);
+		const env = defaultTrainEnv(fixture);
+		env.PATH = `${oldPythonBin}${delimiter}${env.PATH ?? ""}`;
+		let executed = 0;
+		const result = await runMainlineTestTrain({
+			env,
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async () => {
+				executed += 1;
+				return { exitCode: 0, stdout: "", stderr: "", durationMs: 1 };
+			},
+		});
+		expect(result).toMatchObject({
+			outcome: "environment_blocked",
+			targetCommitSha: target,
+			missingHostTools: [{ tool: "python3", reason: expect.stringContaining("3.9.6") }],
+		});
+		expect(executed).toBe(0);
+		expect(existsSync(receiptRoot)).toBe(false);
+		const repoStateDirectory = resolveMainlineTestTrainRepoStateDirectory({
+			gitCommonDirectory: resolveGitCommonDirectory(root),
+			stateRootDirectory: stateRoot,
+		});
+		expect(existsSync(join(repoStateDirectory, "runs"))).toBe(false);
+		expect(
+			await readMainlineTrainWatermarks({
+				gitCommonDirectory: resolveGitCommonDirectory(root),
+				baseRef: "main",
+				stateRootDirectory: stateRoot,
+			}),
+		).toBeNull();
+	});
+
+	it("共享收据损坏时，部署准备器要求该项重跑，不复用别处更早的绿灯", async () => {
+		const { fixture, root, commit1, receiptRoot } = createTrainRepoFixture();
+		const recordWebTest = (subtreeScope: "full-tree" | "web-ui-subtree", minute: string) =>
+			recordSharedValidationReceipt({
+				storeRootDirectory: receiptRoot,
+				repositoryPath: root,
+				commitRef: commit1,
+				subtreeScope,
+				suiteScope: "web:test",
+				argv: ["npm", "run", "web:test:full"],
+				status: "passed",
+				exitCode: 0,
+				stdoutContent: "ok\n",
+				stderrContent: "",
+				startedAtIso: `2026-12-10T01:${minute}:00.000Z`,
+				concludedAtIso: `2026-12-10T01:${minute}:05.000Z`,
+				producerKind: "mainline-test-train",
+			});
+		const olderGreen = await recordWebTest("full-tree", "02");
+		const newer = await recordWebTest("web-ui-subtree", "03");
+		const planPath = join(fixture.fixtureRootDirectoryPath, "web-plan.json");
+		const npmCli = join(resolve(process.execPath, ".."), "npm");
+		writeFileSync(
+			planPath,
+			JSON.stringify({ schemaVersion: 1, commands: [{ name: "web-tests", argv: [npmCli, "run", "web:test"] }] }),
+		);
+		const discoverAndInspect = async (outputName: string) => {
+			const discovered = await discoverReusableSharedValidationReceiptPathsForCandidate({
+				storeRootDirectory: receiptRoot,
+				repositoryPath: root,
+			});
+			return {
+				discovered,
+				decision: runPreparerInspect(fixture, root, commit1, planPath, discovered, outputName)[0]?.decision,
+			};
+		};
+		expect((await discoverAndInspect("out-intact")).decision).toBe("reused_source_evidence");
+
+		const intactJson = readFileSync(newer.receiptPath, "utf8");
+		for (const [index, corrupted] of [
+			"{ truncated",
+			JSON.stringify({ ...(JSON.parse(intactJson) as Record<string, unknown>), status: null, exitCode: null }),
+		].entries()) {
+			writeFileSync(newer.receiptPath, corrupted);
+			const result = await discoverAndInspect(`out-corrupted-${index}`);
+			expect(result.discovered).toEqual([olderGreen.receiptPath, newer.receiptPath].sort());
+			expect(result.decision).toBe("missing_check");
 		}
 	});
 
@@ -979,7 +1154,7 @@ process.exit(exitCode);
 		});
 		expect(
 			greenRun.outcome,
-			JSON.stringify(greenRun.outcome === "already_running" ? greenRun : greenRun.runRecord.stages, null, 2),
+			JSON.stringify("runRecord" in greenRun ? greenRun.runRecord.stages : greenRun, null, 2),
 		).toBe("passed");
 		if (greenRun.outcome !== "passed") return;
 		expect(greenRun.runRecord.receiptPaths["root-tests"]).toBeTruthy();

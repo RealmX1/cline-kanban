@@ -487,6 +487,52 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(releaseCount).toBe(2);
 	});
 
+	it("宿主缺测试工具时不写告警、不派修、不消费待办，并透出缺失原因", async () => {
+		const stateDir = createTempStateDir();
+		const paths = resolveDebouncedTriggerPaths({
+			gitCommonDirectory: resolveGitCommonDirectory(process.cwd()),
+			baseRef: "main",
+			platformKey: "darwin-arm64-node22",
+			stateRootDirectory: stateDir,
+		});
+		let dispatchCalls = 0;
+		const missingHostTools = [{ tool: "python3" as const, reason: "当前为 3.9.6" }];
+		const blocked = await runDebouncedMainlineTestTrainTrigger({
+			repositoryPath: process.cwd(),
+			baseRef: "main",
+			stateRootDirectory: stateDir,
+			debounceSeconds: 0,
+			ignoreIdleGate: true,
+			deps: {
+				now: () => 1_000,
+				sleep: async () => {},
+				readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+				readRuntimeEnvironment: () => ({
+					platformKey: "darwin-arm64-node22",
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => null,
+				readLatestRun: async () => null,
+				dispatchAlertRemediation: async () => {
+					dispatchCalls += 1;
+					throw new Error("环境故障不得派修");
+				},
+				executeTrain: async () => ({
+					result: { outcome: "environment_blocked", targetCommitSha: COMMIT_A, missingHostTools },
+					triage: null,
+				}),
+			},
+		});
+		expect(blocked.outcome).toBe("environment_blocked");
+		expect(blocked.missingHostTools).toEqual(missingHostTools);
+		expect(blocked.runsExecuted).toBe(0);
+		expect(dispatchCalls).toBe(0);
+		expect(existsSync(paths.alertFilePath)).toBe(false);
+		const state = JSON.parse(readFileSync(paths.stateFilePath, "utf8")) as DebouncedTriggerState;
+		expect(state.lastConsumedGeneration).toBe(0);
+	});
+
 	it("already_running 等待耗尽时不误推进 lastConsumedGeneration，且防抖期分支消失不空转重抢锁", async () => {
 		const stateDir = createTempStateDir();
 		const gitCommonDirectory = resolveGitCommonDirectory(process.cwd());
@@ -761,8 +807,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 					webEnvironmentKeySha256: WEB_ENV_KEY_1,
 				}),
 				readWatermark: async () => makeWatermark(COMMIT_A, TREE_A, ENV_KEY_1, "run-manual-c1-green"),
-				readLatestRun: async () =>
-					manualPassedRunC1.outcome === "already_running" ? null : manualPassedRunC1.runRecord,
+				readLatestRun: async () => ("runRecord" in manualPassedRunC1 ? manualPassedRunC1.runRecord : null),
 				verifyWebReceiptEnvironmentMatches: () => true,
 			},
 		});
@@ -784,8 +829,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 					webEnvironmentKeySha256: WEB_ENV_KEY_1,
 				}),
 				readWatermark: async () => makeWatermark(COMMIT_A, TREE_A, ENV_KEY_1, "run-manual-c1-green"),
-				readLatestRun: async () =>
-					manualPassedRunC1.outcome === "already_running" ? null : manualPassedRunC1.runRecord,
+				readLatestRun: async () => ("runRecord" in manualPassedRunC1 ? manualPassedRunC1.runRecord : null),
 				verifyWebReceiptEnvironmentMatches: () => true,
 				executeTrain: async () => {
 					unexpectedCalls += 1;
@@ -821,8 +865,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 					webEnvironmentKeySha256: WEB_ENV_KEY_1,
 				}),
 				readWatermark: async () => makeWatermark(COMMIT_B, TREE_B, ENV_KEY_1, "run-manual-c2-green"),
-				readLatestRun: async () =>
-					manualPassedRunC2.outcome === "already_running" ? null : manualPassedRunC2.runRecord,
+				readLatestRun: async () => ("runRecord" in manualPassedRunC2 ? manualPassedRunC2.runRecord : null),
 				verifyWebReceiptEnvironmentMatches: () => true,
 				executeTrain: async () => {
 					unexpectedCalls += 1;
@@ -848,7 +891,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 		});
 
 		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-web-broken-1");
-		const failedRecord = failedOutput.result.outcome === "already_running" ? null : failedOutput.result.runRecord;
+		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
 		let trainCalls = 0;
 
 		const firstFail = await runDebouncedMainlineTestTrainTrigger({

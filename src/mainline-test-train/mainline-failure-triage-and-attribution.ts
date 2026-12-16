@@ -13,6 +13,7 @@ import {
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "../core/peer-task-claim-contract";
 import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { runOrReusePackagedBrowserAcceptance } from "../deployment/packaged-browser-acceptance-runner";
+import { resolvePackagedBrowserHarnessRepositoryRoot } from "../validation-cache/core-commit-validation-suite-catalog";
 import {
 	resolveGitCommonDirectory,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
@@ -406,9 +407,10 @@ async function defaultStageBisectProbeRunner(input: {
 				};
 			}
 			const actualDistDir = existsSync(join(distDir, "cli.js")) ? distDir : join(input.worktreePath, "dist");
-			const harnessRepoRoot = existsSync(join(input.worktreePath, "web-ui", "playwright.packaged.config.ts"))
-				? input.worktreePath
-				: resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+			const harnessRepoRoot = resolvePackagedBrowserHarnessRepositoryRoot(
+				input.worktreePath,
+				resolve(dirname(fileURLToPath(import.meta.url)), "../.."),
+			);
 			const browserResult = await runOrReusePackagedBrowserAcceptance({
 				distributionDirectoryPath: actualDistDir,
 				repoRootPath: harnessRepoRoot,

@@ -297,6 +297,7 @@ async function main(): Promise<void> {
 	if (
 		result.outcome === "completed_failed" ||
 		result.outcome === "already_running_wait_exhausted" ||
+		result.outcome === "environment_blocked" ||
 		result.outcome === "base_ref_unresolvable"
 	) {
 		process.exit(1);

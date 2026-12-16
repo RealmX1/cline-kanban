@@ -71,12 +71,23 @@ import {
 import { tryRunGit } from "../src/validation-cache/validation-cache-io";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
 
+/** 宿主缺少测试必需工具，未形成质量结论；与测试失败的退出码 1 区分。 */
+const MAINLINE_TRAIN_ENVIRONMENT_BLOCKED_EXIT_CODE = 3;
+
 interface TrainCliArgs {
 	subcommand: "run" | "status" | "triage";
 	baseRef: string;
+	targetCommit: string | null;
 	runId: string | null;
 	workspaceId: string | null;
 	autoTriage: boolean;
+}
+
+/** 写错或漏写目标提交时必须报错退出，不能悄悄改为验证 baseRef 最新提交。 */
+function requireFullCommitSha(raw: string | undefined): string {
+	const value = raw?.trim() ?? "";
+	if (!/^[a-f0-9]{40}$/u.test(value)) throw new Error("--target-commit 必须是 40 位小写提交 SHA");
+	return value;
 }
 
 function parseArgs(argv: readonly string[]): TrainCliArgs {
@@ -88,6 +99,7 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 	const parsed: TrainCliArgs = {
 		subcommand,
 		baseRef: "main",
+		targetCommit: null,
 		runId: null,
 		workspaceId: null,
 		autoTriage: true,
@@ -101,6 +113,11 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 			index += 1;
 		} else if (token.startsWith("--base-ref=")) {
 			parsed.baseRef = token.slice("--base-ref=".length).trim() || "main";
+		} else if (token === "--target-commit") {
+			parsed.targetCommit = requireFullCommitSha(argv[index + 1]);
+			index += 1;
+		} else if (token.startsWith("--target-commit=")) {
+			parsed.targetCommit = requireFullCommitSha(token.slice("--target-commit=".length));
 		} else if (token === "--run-id" && argv[index + 1]) {
 			parsed.runId = argv[index + 1] ?? null;
 			index += 1;
@@ -115,7 +132,7 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 			parsed.autoTriage = false;
 		} else if (token === "--help" || token === "-h") {
 			process.stdout.write(
-				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--run-id <id>] [--workspace-id <id>] [--no-triage]\n",
+				"用法：node --import tsx scripts/run-mainline-test-train.ts <run|status|triage> [--base-ref main] [--target-commit <40 位 SHA>] [--run-id <id>] [--workspace-id <id>] [--no-triage]\n",
 			);
 			process.exit(0);
 		}
@@ -613,12 +630,18 @@ async function main(): Promise<void> {
 	const { result, triage: triageOutput } = await runMainlineTestTrainWithAutoTriage({
 		repositoryPath: repoRoot,
 		baseRef: args.baseRef,
+		targetCommitRef: args.targetCommit ?? undefined,
 		workspaceId: args.workspaceId,
 		autoTriage: args.autoTriage,
 	});
 	if (result.outcome === "already_running") {
 		process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 		return;
+	}
+
+	if (result.outcome === "environment_blocked") {
+		process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+		process.exit(MAINLINE_TRAIN_ENVIRONMENT_BLOCKED_EXIT_CODE);
 	}
 
 	process.stdout.write(

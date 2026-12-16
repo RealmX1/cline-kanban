@@ -22,6 +22,7 @@ import {
 } from "../core/task-command-execution-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { readTaskCommandExecutions } from "../task-command-execution/task-command-execution-store";
+import { resolvePackagedBrowserHarnessRepositoryRoot } from "../validation-cache/core-commit-validation-suite-catalog";
 import {
 	computePackagedBrowserSpecFingerprintSha256,
 	discoverAndEvaluatePackagedBrowserAcceptanceReuse,
@@ -831,9 +832,7 @@ export async function smokeLocalRedeploymentStagedCandidate(
 		throw new LocalRedeploymentIdentityMismatch("隔离冒烟的旧入口构建产物与候选摘要不符");
 	const harnessRepoRootPath =
 		options.harnessRepoRootPath ??
-		(existsSync(join(candidate, "web-ui", "playwright.packaged.config.ts"))
-			? candidate
-			: frozen.request.sourceCheckoutPath);
+		resolvePackagedBrowserHarnessRepositoryRoot(candidate, frozen.request.sourceCheckoutPath);
 	await smokeLocalRedeploymentPackagedRelease(
 		directory,
 		{

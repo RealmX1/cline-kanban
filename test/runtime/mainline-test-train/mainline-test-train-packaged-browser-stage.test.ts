@@ -145,7 +145,7 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 		});
 
 		expect(result.outcome).toBe("failed");
-		if (result.outcome !== "already_running") {
+		if ("runRecord" in result) {
 			expect(Object.keys(result.watermarks.watermarksByPlatform)).toHaveLength(0);
 			const browserStage = result.runRecord.stages.find((s) => s.stage === "packaged-browser-acceptance");
 			expect(browserStage?.status).toBe("failed");
@@ -237,7 +237,7 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 			packagedBrowserAcceptanceExecutor: browserExecutor,
 		});
 		expect(run1.outcome).toBe("passed");
-		if (run1.outcome !== "already_running") {
+		if ("runRecord" in run1) {
 			const watermark = Object.values(run1.watermarks.watermarksByPlatform)[0];
 			expect(watermark?.lastGreenCommitSha).toBe(ctx.commit1);
 			expect(watermark?.receiptPaths["packaged-browser-acceptance"]).toContain("pass-1.json");

@@ -1645,6 +1645,31 @@ async function readReferencedSourceValidationChecks(
 			startedAt: receipt.startedAtIso,
 			concludedAt: receipt.concludedAtIso,
 			...(supersededByNewerFailureReason ? { ineligibleReason: supersededByNewerFailureReason } : {}),
+			...(effectiveStatus === "unproven" ? { requiresFreshValidation: true } : {}),
+		});
+	}
+
+	// 共享收据桶 `<套件>/<指纹 sha256>/<收据>.json` 内的文件读不出结论时，它可能正是一次更新的失败：
+	// 记为未证实并要求该项重跑，不能让更早的绿灯继续被复用。
+	function addUnreadableSharedReceiptMarker(evidencePath) {
+		const bucketDirectory = dirname(evidencePath);
+		if (!SHA256_PATTERN.test(basename(bucketDirectory))) return;
+		const suiteScope = basename(dirname(bucketDirectory)).replaceAll("_", ":");
+		const commandKeys = mapSharedValidationReceiptSuiteScopeToCommandKeys(suiteScope, sourceCheckoutPath);
+		if (commandKeys.length === 0) return;
+		sourceValidationCheckResults.push({
+			commandKeys,
+			coverage: [suiteScope],
+			taskId: null,
+			evidencePath,
+			boundEvidencePath: evidencePath,
+			evidenceSha256: null,
+			proofFiles: [],
+			environmentCompatible: true,
+			status: "unproven",
+			requiresFreshValidation: true,
+			sourceFormat: "cline-kanban-shared-validation-receipt",
+			ineligibleReason: "共享验证收据损坏或无法核验，该项须重新验证",
 		});
 	}
 
@@ -1683,6 +1708,7 @@ async function readReferencedSourceValidationChecks(
 			for (const check of sourceValidationCheckResults.slice(checkCountBefore)) check.boundEvidencePath = evidencePath;
 		} catch (error) {
 			addIssue(evidencePath, error);
+			addUnreadableSharedReceiptMarker(evidencePath);
 		}
 	}
 	return sourceValidationCheckResults;
@@ -2474,8 +2500,9 @@ async function main() {
 					attempt.sourceValidationCommandIdentityKey === commandIdentity &&
 					isConclusiveLocalDeploymentNativeValidationAttempt(attempt),
 			);
+			const requiresFreshValidation = matches.some((record) => record.requiresFreshValidation);
 			const latest = selectLatestSourceValidationConclusion([
-				...matches,
+				...matches.filter((record) => !requiresFreshValidation || record.status !== "passed"),
 				...(previousConclusion ? [previousConclusion] : []),
 			]);
 			if (latest?.status === "failed")

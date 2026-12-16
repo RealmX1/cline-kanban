@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../core/quota-blind-environment-scrubbing";
+import { CORE_COMMIT_VALIDATION_SUITES } from "./core-commit-validation-suite-catalog";
 import { runReadOnlyGit, tryRunReadOnlyGit, writeFileAtomically } from "./validation-cache-io";
 
 export const SHARED_VALIDATION_RECEIPT_KIND = "cline-kanban-shared-validation-receipt" as const;
@@ -1289,55 +1290,19 @@ export async function discoverReusableSharedValidationReceiptPathsForCandidate(o
 		dependencyScope: "web",
 	});
 
-	const candidateSuites: Array<{
-		subtreeScope: ValidationSubtreeScope;
-		suiteScope: ValidationSuiteScope;
-		environment: ValidationRuntimeEnvironment;
-		suiteDir: string;
-	}> = [
-		{
-			subtreeScope: "full-tree",
-			suiteScope: "typecheck",
-			environment: webEnv,
-			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "typecheck"),
-		},
-		{
-			subtreeScope: "full-tree",
-			suiteScope: "web:typecheck",
-			environment: webEnv,
-			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "web_typecheck"),
-		},
-		{
-			subtreeScope: "full-tree",
-			suiteScope: "lint",
-			environment: rootEnv,
-			suiteDir: join(repoStoreRoot, rootEnv.environmentKeySha256, "lint"),
-		},
-		{
-			subtreeScope: "full-tree",
-			suiteScope: "root-tests",
-			environment: webEnv,
-			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "root-tests"),
-		},
-		{
-			subtreeScope: "full-tree",
-			suiteScope: "check:full",
-			environment: webEnv,
-			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "check_full"),
-		},
-		{
-			subtreeScope: "full-tree",
-			suiteScope: "web:test",
-			environment: webEnv,
-			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "web_test"),
-		},
-		{
-			subtreeScope: "web-ui-subtree",
-			suiteScope: "web:test",
-			environment: webEnv,
-			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "web_test"),
-		},
-	];
+	const candidateSuites = [
+		...CORE_COMMIT_VALIDATION_SUITES.map(({ suiteScope, subtreeScope }) => ({ suiteScope, subtreeScope })),
+		// web:test 可由整树收据证明；check:full 是覆盖多项的合并收据
+		{ suiteScope: "web:test" as const, subtreeScope: "full-tree" as const },
+		{ suiteScope: "check:full" as const, subtreeScope: "full-tree" as const },
+	].map((suite) => {
+		const environment = resolveDependencyScopeForSuite(suite.suiteScope) === "root" ? rootEnv : webEnv;
+		return {
+			...suite,
+			environment,
+			suiteDir: join(repoStoreRoot, environment.environmentKeySha256, suite.suiteScope.replaceAll(":", "_")),
+		};
+	});
 
 	const dirHasEntriesCache = new Map<string, boolean>();
 	const activeLookups: typeof candidateSuites = [];
@@ -1404,7 +1369,8 @@ export async function discoverReusableSharedValidationReceiptPathsForCandidate(o
 			precomputedSnapshot: cleanSnapshot,
 			precomputedFingerprint: fingerprint,
 		});
-		if (conclusive && conclusive.status !== "corrupted") discovered.add(conclusive.receiptPath);
+		// 损坏收据也要交给准备器：静默丢弃会让同项的旧绿灯（如前序部署报告）继续被复用
+		if (conclusive) discovered.add(conclusive.receiptPath);
 	}
 	return [...discovered].sort();
 }
