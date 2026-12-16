@@ -14,6 +14,7 @@ import {
 	type duplicateProjectConsolidationRequestSchema,
 } from "../core/duplicate-project-consolidation-contract";
 import { resolveSessionFacets } from "../core/session-activity";
+import { migrateTaskFileExchangeDirectoriesBetweenWorkspaces } from "../file-exchange/file-exchange-storage-paths";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { migrateTaskCanonicalPlanStoreBetweenWorkspaces } from "../peer-kanban-instance-access/peer-task-native-conversation/peer-task-claude-plans-transfer";
 import {
@@ -307,6 +308,12 @@ async function mergeAuxiliaryState(receipt: Receipt) {
 	});
 	// 任务受管暂存区（KANBAN_TASK_SCRATCH_DIR）按 workspaceId 分桶：幂等复制到目标项目。
 	await migrateTaskScratchDirectoryBetweenWorkspaces({
+		sourceWorkspaceId: receipt.sourceWorkspaceId,
+		targetWorkspaceId: receipt.targetWorkspaceId,
+		tasks: receipt.tasks,
+	});
+	// 受管文件交换区（file-exchange）按 workspaceId 分桶：幂等复制到目标项目。
+	await migrateTaskFileExchangeDirectoriesBetweenWorkspaces({
 		sourceWorkspaceId: receipt.sourceWorkspaceId,
 		targetWorkspaceId: receipt.targetWorkspaceId,
 		tasks: receipt.tasks,

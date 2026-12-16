@@ -106,6 +106,7 @@ import { createExplorationThreadGraphMaintenanceTrigger } from "../exploration-t
 import { loadExplorationThreadGraphProjection } from "../exploration-thread-graph/exploration-thread-graph-projection-loader";
 import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread-graph/exploration-thread-graph-session-refs";
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
+import { FileExchangeService } from "../file-exchange/file-exchange-service";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { buildInterWorkUnitRelationWorkUnitKey } from "../inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
@@ -617,6 +618,34 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		warn: deps.warn,
 	});
 	deps.runtimeStateHub.attachTaskVisualizationArtifactService?.(taskVisualizationArtifactApi);
+	const fileExchangeApi = new FileExchangeService({
+		resolveWorkspaceById: async (workspaceId) => {
+			const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
+			return workspace ? { workspaceId, workspacePath: workspace.repoPath } : null;
+		},
+		resolveTaskSnapshot: async ({ workspaceId, taskId }) => {
+			const board = await loadWorkspaceBoardById(workspaceId);
+			for (const column of board.columns) {
+				const card = column.cards.find((entry) => entry.id === taskId);
+				if (card) {
+					return {
+						workspaceId,
+						taskId: card.id,
+						columnId: column.id,
+						createdAtEpochMs: card.createdAt,
+					};
+				}
+			}
+			return null;
+		},
+		resolveLocalInstanceIdentity: async () => {
+			const identity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(() => null);
+			return {
+				instanceId: identity?.persistentKanbanInstanceId ?? null,
+				displayName: identity?.displayName ?? null,
+			};
+		},
+	});
 	deps.runtimeStateHub.registerAgentConversationInputAcceptedListener?.(
 		({ workspaceId, summary, submittedPromptText }) => {
 			void reconcilePendingUserDecisionAnswerDeliveriesForWorkspace({
@@ -2814,6 +2843,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			conversationTreeApi: createConversationTreeApi(),
 			exploratoryApi,
 			taskVisualizationArtifactApi,
+			fileExchangeApi,
 			peerTaskReleaseApi,
 			peerTaskClaimApi,
 			subscriptionQuotaApi: {
@@ -3452,6 +3482,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskEditorCreationSubmissionApi.close(),
 			backlogTaskStartReadinessRecovery.close(),
 			taskVisualizationArtifactApi.stop(),
+			Promise.resolve().then(() => fileExchangeApi.stop()),
 			taskLookupConversationApi.close(),
 			dailyWorkProgressStatisticsService.close(),
 			Promise.resolve().then(() => {
@@ -3512,6 +3543,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
 				server.off("error", rejectListen);
 				taskVisualizationArtifactApi.startRecovery();
+				fileExchangeApi.startPeriodicGarbageCollection();
 				peerTaskReleaseApi.startRecovery();
 				peerTaskClaimApi.startRecovery();
 				resolveListen();

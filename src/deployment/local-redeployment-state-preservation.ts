@@ -495,6 +495,7 @@ async function lockedWriteBuffer(path: string, value: Buffer): Promise<void> {
 const historicalDeploymentArchiveDirectories = [
 	"cross-task-handoff-artifacts",
 	"task-cross-task-handoff-artifacts",
+	"file-exchange",
 	"engineering-workspace-replication",
 	"native-agent-fork-prompt-cache-measurements",
 ];

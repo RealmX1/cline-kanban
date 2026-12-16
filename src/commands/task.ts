@@ -141,6 +141,7 @@ import {
 	type TaskEstimatedCostCliFlagOptions,
 } from "./task-estimated-cost-cli-options";
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
+import { registerTaskFileCommands } from "./task-file";
 import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
 import { registerTaskMainSessionHandoverCommands } from "./task-main-session-handover";
 import { registerTaskPeerClaimCommands } from "./task-peer-claim";
@@ -3114,6 +3115,12 @@ export function registerTaskCommand(program: Command): void {
 	});
 	registerTaskMainSessionHandoverCommands(task, {
 		resolveWorkspace: resolveWorkspaceIdForInjectedTaskSubcommands,
+		createClient: createRuntimeTrpcClient,
+		run: runTaskCommand,
+	});
+	registerTaskFileCommands(task, {
+		resolveWorkspace: async (projectPath) =>
+			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),
 		createClient: createRuntimeTrpcClient,
 		run: runTaskCommand,
 	});
