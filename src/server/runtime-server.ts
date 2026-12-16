@@ -83,6 +83,7 @@ import {
 } from "../core/task-message-injection-ledger";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
+import { createCrossDevicePeriodicRefreshService } from "../cross-device-sync/periodic-refresh";
 import { createDailyWorkProgressStatisticsCollector } from "../daily-work-progress-statistics/daily-work-progress-statistics-collector";
 import { createDailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
 import {
@@ -564,6 +565,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		onUpdated: (revision) => deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(revision),
 		onTokenUsageUpdated: (tokenUsageRevision) =>
 			deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(tokenUsageRevision, ["token_usage"]),
+		warn: deps.warn,
+	});
+	// 跨设备同步：定时把各已登记项目的本机 base ff-only 追到公开远端（见 src/cross-device-sync/）。
+	const crossDevicePeriodicRefreshService = createCrossDevicePeriodicRefreshService({
+		listRepositories: () => listWorkspaceIndexEntries(),
 		warn: deps.warn,
 	});
 	const monitorOverride = process.env.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT?.trim();
@@ -3454,6 +3460,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskVisualizationArtifactApi.stop(),
 			taskLookupConversationApi.close(),
 			dailyWorkProgressStatisticsService.close(),
+			crossDevicePeriodicRefreshService.close(),
 			Promise.resolve().then(() => {
 				unregisterClaudeAccountUsageMonitorSessionSummaryObserver?.();
 				return claudeAccountUsageMonitorService.close();
@@ -3592,6 +3599,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	taskWorktreeDiskUsageMeasurementMonitor.start();
 	promptDraftUsageService.startInitialHistoricalBackfill();
 	dailyWorkProgressStatisticsService.start();
+	crossDevicePeriodicRefreshService.start();
 	claudeAccountUsageMonitorService.start();
 
 	return {

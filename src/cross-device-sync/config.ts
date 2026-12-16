@@ -1,0 +1,61 @@
+// 跨设备 git 同步的按仓库配置：全部取自目标仓库的 git config，runtime 与 base-branch-sync skill 的 bash 脚本读同一份。
+//
+// 键（均在 `kanban.crossDeviceSync.*` 下，未设置时取默认）：
+// - `publicRemote`：发布 main 的公开远端，默认 `origin`。main 的权威在这里。
+// - `coordinationRemote`：私有伴生仓远端名；未设置表示没有协调远端，协调数据一律按「未知」处理。
+// - `autoRefresh`：`false` 时关闭 runtime 对该仓库的自动 ff-only 拉取（定时拉取与新建任务工作树前的拉取）；默认开启。
+// - `publishBaseOnLanding`：`true` 时 skill 的 Tier 1 落地先条件推送 publicRemote（见 skill 侧脚本）；runtime 只读展示。
+
+import { runGit } from "../workspace/git-utils";
+
+export const CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION = "kanban.crossDeviceSync";
+const DEFAULT_PUBLIC_REMOTE = "origin";
+
+export interface CrossDeviceSyncConfig {
+	publicRemote: string;
+	coordinationRemote: string | null;
+	autoRefresh: boolean;
+	publishBaseOnLanding: boolean;
+}
+
+/** git config 布尔值按 git 自己的写法解释；读不到或写法不认识时取默认。 */
+function parseGitConfigBoolean(raw: string | undefined, fallback: boolean): boolean {
+	if (raw === undefined) return fallback;
+	const normalized = raw.trim().toLowerCase();
+	if (["true", "yes", "on", "1"].includes(normalized)) return true;
+	if (["false", "no", "off", "0"].includes(normalized)) return false;
+	return fallback;
+}
+
+/** 远端名只接受 git 合法且不会被当成选项的写法；不合法的配置按未设置处理。 */
+function sanitizeRemoteName(raw: string | undefined): string | null {
+	const trimmed = raw?.trim();
+	if (!trimmed || trimmed.startsWith("-") || !/^[A-Za-z0-9._/-]+$/u.test(trimmed)) return null;
+	return trimmed;
+}
+
+export async function readCrossDeviceSyncConfig(repoPath: string): Promise<CrossDeviceSyncConfig> {
+	const listed = await runGit(repoPath, [
+		"config",
+		"--null",
+		"--get-regexp",
+		`^${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION.replace(".", "\\.")}\\.`,
+	]);
+	const values = new Map<string, string>();
+	// 没有任何键时 git config 以 1 退出，按空配置处理。
+	if (listed.ok) {
+		for (const record of listed.stdout.split("\0")) {
+			const newlineIndex = record.indexOf("\n");
+			if (newlineIndex <= 0) continue;
+			const key = record.slice(0, newlineIndex).toLowerCase();
+			values.set(key, record.slice(newlineIndex + 1));
+		}
+	}
+	const read = (name: string) => values.get(`${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION}.${name}`.toLowerCase());
+	return {
+		publicRemote: sanitizeRemoteName(read("publicRemote")) ?? DEFAULT_PUBLIC_REMOTE,
+		coordinationRemote: sanitizeRemoteName(read("coordinationRemote")),
+		autoRefresh: parseGitConfigBoolean(read("autoRefresh"), true),
+		publishBaseOnLanding: parseGitConfigBoolean(read("publishBaseOnLanding"), false),
+	};
+}

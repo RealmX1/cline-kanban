@@ -7,6 +7,7 @@ import type {
 	RuntimeWorktreeDeleteResponse,
 	RuntimeWorktreeEnsureResponse,
 } from "../core/api-contract";
+import { refreshBaseBeforeTaskWorktreeCreation } from "../cross-device-sync/periodic-refresh";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import {
 	readSourceGitWorkingStateSnapshot,
@@ -593,6 +594,14 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 						baseCommit: existingResult.stdout,
 					};
 				}
+			}
+
+			// 新建工作树前先把本机 base ff-only 追到公开远端（跨设备同步）；失败或跳过都不阻塞创建。
+			if (options.baseRef.trim()) {
+				await refreshBaseBeforeTaskWorktreeCreation({
+					repoPath: context.repoPath,
+					baseRef: options.baseRef.trim(),
+				});
 			}
 
 			markTaskWorktreeSetupInProgress(worktreePath);
