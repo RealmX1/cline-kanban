@@ -10,6 +10,12 @@ export function buildQualifiedTaskPreviewIdentityKey(task: KanbanBoardCardWorkUn
 	return JSON.stringify([task.workspaceId, task.taskId, task.taskIncarnationCreatedAtEpochMs]);
 }
 
+export function invalidateDirectlyRelatedTaskPreviewCacheForTask(
+	task: KanbanBoardCardWorkUnitQualifiedReference,
+): void {
+	sharedTaskPreviewReadCache.invalidateByPrefix(`relations:${buildQualifiedTaskPreviewIdentityKey(task)}:`);
+}
+
 export function fetchDirectlyRelatedTaskPreviewPage(
 	task: KanbanBoardCardWorkUnitQualifiedReference,
 	cursor?: string,

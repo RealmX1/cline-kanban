@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration-serial-files";
 import {
@@ -10,6 +12,7 @@ import {
 } from "../../test/utilities/host-test-resource-concurrency-gate";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "../core/peer-task-claim-contract";
 import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { runOrReusePackagedBrowserAcceptance } from "../deployment/packaged-browser-acceptance-runner";
 import {
 	resolveGitCommonDirectory,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
@@ -382,6 +385,59 @@ async function defaultStageBisectProbeRunner(input: {
 	worktreePath: string;
 	stage: MainlineTrainStageName;
 }): Promise<ProbeOutcome> {
+	if (input.stage === "packaged-browser-acceptance") {
+		const tempRoot = await mkdtemp(join(tmpdir(), "kanban-train-bisect-pba-"));
+		const webUiDistDir = join(tempRoot, "web-ui-dist");
+		const distDir = join(tempRoot, "dist");
+		const tempReceiptStore = join(tempRoot, "receipt-store");
+		try {
+			const buildEnv: NodeJS.ProcessEnv = {
+				...TRAIN_CHILD_ENV,
+				KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY: webUiDistDir,
+				KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: distDir,
+			};
+			// 历史基线提交可能早于 KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY 改造；若构建未写入 distDir，则兼容读取工作树 dist。
+			const buildOutcome = await runProcessCollectingOutput("npm", ["run", "build"], input.worktreePath, buildEnv);
+			if (!buildOutcome.passed) {
+				return {
+					passed: false,
+					infraOrSignalFailure: buildOutcome.infraOrSignalFailure,
+					errorExcerpt: `bisect 隔离构建失败：${buildOutcome.errorExcerpt ?? ""}`.slice(0, 800),
+				};
+			}
+			const actualDistDir = existsSync(join(distDir, "cli.js")) ? distDir : join(input.worktreePath, "dist");
+			const harnessRepoRoot = existsSync(join(input.worktreePath, "web-ui", "playwright.packaged.config.ts"))
+				? input.worktreePath
+				: resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+			const browserResult = await runOrReusePackagedBrowserAcceptance({
+				distributionDirectoryPath: actualDistDir,
+				repoRootPath: harnessRepoRoot,
+				candidateRuntimeRootPath: input.worktreePath,
+				producerKind: "mainline-test-train",
+				producerRunId: "bisect-probe",
+				receiptStoreDirectory: tempReceiptStore,
+				allowReuse: false,
+				env: TRAIN_CHILD_ENV,
+			});
+			const blocked = browserResult.receipt.overallStatus === "environment_blocked";
+			const passed = browserResult.receipt.overallStatus === "passed";
+			return {
+				passed,
+				infraOrSignalFailure: blocked,
+				errorExcerpt: passed ? null : (browserResult.receipt.failureSummary ?? browserResult.receipt.overallStatus),
+			};
+		} catch (error) {
+			return {
+				passed: false,
+				infraOrSignalFailure: true,
+				errorExcerpt: error instanceof Error ? error.message : String(error),
+			};
+		} finally {
+			await rm(tempRoot, { recursive: true, force: true });
+			await rm(join(input.worktreePath, "dist"), { recursive: true, force: true });
+			await rm(join(input.worktreePath, "web-ui", "dist"), { recursive: true, force: true });
+		}
+	}
 	const scriptName =
 		input.stage === "web:test" ? "web:test:full" : input.stage === "root-tests" ? "test:full" : input.stage;
 	return runProcessCollectingOutput("npm", ["run", scriptName], input.worktreePath, TRAIN_CHILD_ENV);

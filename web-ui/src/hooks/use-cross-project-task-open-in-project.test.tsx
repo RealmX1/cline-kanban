@@ -289,6 +289,7 @@ describe("useCrossProjectTaskOpenInProject", () => {
 			isDetailViewOpen: false,
 			floatingFormWindowHost: {
 				hasOpenWindows: true,
+				hasOpenWindow: () => false,
 				openWindow: () => Symbol(),
 				closeWindow: () => undefined,
 				collapseTaskEditorWindowsExcept: () => undefined,
