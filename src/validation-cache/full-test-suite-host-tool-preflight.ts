@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export interface MissingFullTestSuiteHostTool {
-	tool: "python3" | "tmux";
+	tool: "python3" | "tmux" | "chromium";
 	reason: string;
 }
 
 interface HostToolRequirement {
-	tool: MissingFullTestSuiteHostTool["tool"];
+	tool: "python3" | "tmux";
 	/** 目标源码包含该路径时才需要此工具，历史提交与精简夹具仓库不会被误拦。 */
 	requiredWhenPathExists: readonly string[];
 	argv: readonly string[];

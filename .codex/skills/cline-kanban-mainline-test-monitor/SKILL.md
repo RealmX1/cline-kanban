@@ -23,7 +23,7 @@ npm run train:launchd -- status              # 检查本机 LaunchAgent 自动�
 ```
 
 - **单飞保证**：若同仓同平台已有存活列车在跑，`train:run` 返回 `already_running` 并直接退出，不叠加并发负载；`train:trigger` 经防抖协调器与 `already_failed_recorded` 短路防红灯期无限重跑风暴，变绿后自动关闭陈旧 `open` 告警。
-- **环境故障**：缺 Python 3.11+ 或 tmux 时返回 `environment_blocked`（退出码 3），不写失败记录、不派修；补齐工具后重跑。
+- **环境故障**：缺 Python 3.11+、tmux 或 Playwright Chromium 时返回 `environment_blocked`（退出码 3），不写失败记录、不派修；补齐工具后重跑。
 - **0 秒复用**：相同 `treeOid` 与平台环境自动复用 `SharedValidationReceiptStore`；纯后端改动自动复用 `web-ui-subtree`（含 `@runtime-*` 传递依赖摘要）收据，无需重复跑前端全量。
 - **部署复用**：列车落盘的 `cline-kanban-shared-validation-receipt` 会被 `local-redeployment` 自动发现并在 `prepare-source-validation-with-evidence-reuse.mjs` 中密码学校验后 0 秒复用。
 

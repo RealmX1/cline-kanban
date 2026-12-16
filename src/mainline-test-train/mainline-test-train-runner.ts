@@ -24,7 +24,10 @@ import {
 	type PackagedBrowserAcceptanceSourceIdentity,
 	packagedBrowserAcceptanceReceiptSchema,
 } from "../core/packaged-browser-acceptance-receipt-contract";
-import type { RunPackagedBrowserAcceptanceResult } from "../deployment/packaged-browser-acceptance-runner";
+import {
+	preflightPackagedBrowserEnvironment,
+	type RunPackagedBrowserAcceptanceResult,
+} from "../deployment/packaged-browser-acceptance-runner";
 import {
 	CORE_COMMIT_VALIDATION_SUITES,
 	declaresPlaywrightWebUi,
@@ -736,12 +739,15 @@ export async function defaultStageExecutor(
 	}
 }
 
+function resolveHostRepositoryRoot(): string {
+	return resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+}
+
 async function defaultPackagedBrowserAcceptanceExecutor(
 	input: MainlineTrainPackagedBrowserAcceptanceInput,
 ): Promise<RunPackagedBrowserAcceptanceResult> {
 	// 历史提交可能不含新验收套件，此时借用当前宿主仓库的测试套件，但候选依赖始终严格绑定 input.worktreePath。
-	const hostRepoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-	const harnessRepoRoot = resolvePackagedBrowserHarnessRepositoryRoot(input.worktreePath, hostRepoRoot);
+	const harnessRepoRoot = resolvePackagedBrowserHarnessRepositoryRoot(input.worktreePath, resolveHostRepositoryRoot());
 
 	// 构建前先按干净源码树 + 目标平台 ABI + 同用例指纹检查是否已有全绿实测回执（含跨来源失败拦截），命中则 0 秒跳过打包与验收。
 	const expectedSpecFingerprintSha256 = await computePackagedBrowserSpecFingerprintSha256(harnessRepoRoot);
@@ -984,7 +990,31 @@ export async function runMainlineTestTrain(options: {
 					: null;
 			if (reason) return { outcome: "not_eligible", targetCommitSha, reason };
 		}
+		const selectedSet = options.stages ? new Set(options.stages) : null;
+		const requiresPackagedBrowserStage =
+			Boolean(options.packagedBrowserAcceptanceExecutor) ||
+			declaresPlaywrightWebUi(isolatedWorktreePath) ||
+			hasPackagedBrowserAcceptanceHarness(isolatedWorktreePath);
+		const shouldRunPackagedBrowserStage =
+			requiresPackagedBrowserStage && (!selectedSet || selectedSet.has("packaged-browser-acceptance"));
 		const missingHostTools = findMissingFullTestSuiteHostTools({ repositoryPath: isolatedWorktreePath, env });
+		if (shouldRunPackagedBrowserStage && !options.packagedBrowserAcceptanceExecutor) {
+			// 浏览器验收排在耗时的根测试之后，缺 Chromium 必须在开跑前发现，否则会白跑全量并留下假红灯。
+			const browserPreflight = await preflightPackagedBrowserEnvironment({
+				repoRootPath: resolvePackagedBrowserHarnessRepositoryRoot(
+					isolatedWorktreePath,
+					resolveHostRepositoryRoot(),
+				),
+				nodeBinaryPath: process.execPath,
+				env,
+			});
+			if (!browserPreflight.ok) {
+				missingHostTools.push({
+					tool: "chromium",
+					reason: browserPreflight.message ?? "Chromium 无法启动",
+				});
+			}
+		}
 		if (missingHostTools.length > 0) {
 			return { outcome: "environment_blocked", targetCommitSha, missingHostTools };
 		}
@@ -1010,14 +1040,7 @@ export async function runMainlineTestTrain(options: {
 		const requiredStages = CORE_COMMIT_VALIDATION_SUITES.filter(
 			(def) => !def.requiresWebUiDirectory || existsSync(join(isolatedWorktreePath, "web-ui", "package.json")),
 		);
-		const selectedSet = options.stages ? new Set(options.stages) : null;
 		const activeStages = requiredStages.filter((def) => !selectedSet || selectedSet.has(def.suiteScope));
-		const requiresPackagedBrowserStage =
-			Boolean(options.packagedBrowserAcceptanceExecutor) ||
-			declaresPlaywrightWebUi(isolatedWorktreePath) ||
-			hasPackagedBrowserAcceptanceHarness(isolatedWorktreePath);
-		const shouldRunPackagedBrowserStage =
-			requiresPackagedBrowserStage && (!selectedSet || selectedSet.has("packaged-browser-acceptance"));
 		const coversAllRequiredStages =
 			activeStages.length === requiredStages.length &&
 			requiredStages.every((req) => activeStages.some((act) => act.suiteScope === req.suiteScope)) &&
