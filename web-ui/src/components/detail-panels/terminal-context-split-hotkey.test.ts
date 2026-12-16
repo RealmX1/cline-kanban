@@ -30,7 +30,7 @@ function createKeyboardEvent(
 }
 
 describe("terminal-context-split-hotkey", () => {
-	it("matches Ctrl+Alt+S and Ctrl+Alt+D including macOS Option symbol fallback", () => {
+	it("matches Ctrl+Alt+S and Ctrl+Alt+D including macOS Option symbol fallback and Firefox AltGraph state", () => {
 		expect(
 			isTerminalContextSplitToggleKeyboardEvent(
 				createKeyboardEvent({ ctrlKey: true, altKey: true, key: "s", code: "KeyS" }),
@@ -39,6 +39,12 @@ describe("terminal-context-split-hotkey", () => {
 		expect(
 			isTerminalContextSplitToggleKeyboardEvent(
 				createKeyboardEvent({ ctrlKey: true, altKey: true, key: "ß", code: "KeyS" }),
+			),
+		).toBe(true);
+		expect(
+			isTerminalContextSplitToggleKeyboardEvent(
+				createKeyboardEvent({ ctrlKey: true, altKey: true, key: "ß", code: "KeyS", altGraph: true }),
+				{ isMac: true },
 			),
 		).toBe(true);
 		expect(
@@ -51,9 +57,15 @@ describe("terminal-context-split-hotkey", () => {
 				createKeyboardEvent({ ctrlKey: true, altKey: true, key: "∂", code: "KeyD" }),
 			),
 		).toBe(true);
+		expect(
+			isTerminalContextSoloToggleKeyboardEvent(
+				createKeyboardEvent({ ctrlKey: true, altKey: true, key: "∂", code: "KeyD", altGraph: true }),
+				{ isMac: true },
+			),
+		).toBe(true);
 	});
 
-	it("rejects mismatched modifiers, AltGraph, and remapped logical letters", () => {
+	it("rejects mismatched modifiers, non-mac AltGraph, and remapped logical letters", () => {
 		expect(
 			isTerminalContextSplitToggleKeyboardEvent(
 				createKeyboardEvent({ ctrlKey: true, altKey: true, shiftKey: true, key: "s", code: "KeyS" }),
@@ -62,6 +74,13 @@ describe("terminal-context-split-hotkey", () => {
 		expect(
 			isTerminalContextSplitToggleKeyboardEvent(
 				createKeyboardEvent({ ctrlKey: true, altKey: true, key: "s", code: "KeyS", altGraph: true }),
+				{ isMac: false },
+			),
+		).toBe(false);
+		expect(
+			isTerminalContextSoloToggleKeyboardEvent(
+				createKeyboardEvent({ ctrlKey: true, altKey: true, key: "d", code: "KeyD", altGraph: true }),
+				{ isMac: false },
 			),
 		).toBe(false);
 		// Dvorak/Colemak logical key precedence: physical KeyS producing another ASCII letter 'o' must not match S.
