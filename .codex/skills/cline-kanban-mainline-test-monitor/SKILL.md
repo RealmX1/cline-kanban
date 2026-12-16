@@ -16,11 +16,14 @@ npm run train:status                         # 只读查看当前平台水位、
 npm run train:run                            # 在独立只读 detached worktree 合批验证 main 并推进水位；失败时自动执行排抖与归因
 npm run train:trigger -- --detached          # 单飞防抖触发（90s/300s 合并），失败落盘 latest-alert 后自动触发选项 A 幂等处置调度
 npm run train:trigger -- --force-rerun-failed # 红灯期显式覆盖 already_failed_recorded 短路强制重跑
+npm run train:run -- --target-commit <40 位 SHA>        # 精确验证 main 链上的指定提交；早于水位的提交不会改写水位
+npm run train:trigger -- --dispatch-recorded-failure-only # 只为当前提交已记录的失败补告警与派修，不启动新列车
 npm run train:triage                         # 对最近一趟失败（或 --run-id <id>）重新生成 2/2 排抖与归因报告
 npm run train:launchd -- status              # 检查本机 LaunchAgent 自动触发代理安装与运行状态
 ```
 
 - **单飞保证**：若同仓同平台已有存活列车在跑，`train:run` 返回 `already_running` 并直接退出，不叠加并发负载；`train:trigger` 经防抖协调器与 `already_failed_recorded` 短路防红灯期无限重跑风暴，变绿后自动关闭陈旧 `open` 告警。
+- **环境故障**：缺 Python 3.11+ 或 tmux 时返回 `environment_blocked`（退出码 3），不写失败记录、不派修；补齐工具后重跑。
 - **0 秒复用**：相同 `treeOid` 与平台环境自动复用 `SharedValidationReceiptStore`；纯后端改动自动复用 `web-ui-subtree`（含 `@runtime-*` 传递依赖摘要）收据，无需重复跑前端全量。
 - **部署复用**：列车落盘的 `cline-kanban-shared-validation-receipt` 会被 `local-redeployment` 自动发现并在 `prepare-source-validation-with-evidence-reuse.mjs` 中密码学校验后 0 秒复用。
 

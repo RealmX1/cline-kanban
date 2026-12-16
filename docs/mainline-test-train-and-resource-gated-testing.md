@@ -152,3 +152,19 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - `scripts/run-incremental-full-check.ts` 对 `runtime-integration-serial`（10 文件/批）与大批次 `runtime-integration-parallel`（24 文件/批）切分确定性子批次，显式锁死 `heavy-test` + `normal` 优先级并执行完整结构化 mutation canary 校验；`SIGTERM` 中止保留已完成子批次且不污染 `priorityFailedFiles`；历史轮次自动归档至 `.archive.jsonl`；
    - 规划器在 `dim1=train_red` 时使用截断前的未截断安全影响集合输出只读 `redPeriodShadowAssessment`（影子模式，不改变真实放行路由）。
    - 宿主闸门在 `<gateRootDirectory>/telemetry/wait-events.jsonl` 持久化结构化排队与持槽时长（零新增 `KANBAN_*` 环境变量，不破坏共享收据复用）。
+
+## 8. 部署候选交由列车验证
+
+main 上的全量测试只由列车执行一次，本地部署按共享收据消费结论。部署自己的全量保留为兜底。
+
+- **指定提交**：`train:run -- --target-commit <40 位 SHA>` 精确验证该提交。水位只沿 `baseRef` 前进：目标早于当前水位或不在链上时，仍得出结论并落运行记录，但平台槽位（水位与 `latestRunId`）保持不变。旧水位因历史改写而脱离 `baseRef` 时允许重建。
+- **部署候选模式**：部署附带 `--deployment-candidate-checkout <绝对路径>`。候选不能推进水位，或候选独立安装的依赖与主仓不一致时，列车立即返回 `not_eligible`，不跑任何阶段。
+- **宿主工具预检**：目标源码含对应测试时要求 Python 3.11+ 与 tmux。缺失返回 `environment_blocked`（退出码 3），不写运行记录、收据、水位或告警。安装后重新触发即可。
+- **上线后（`fast_then_background`）**：后台 worker 先查收据，再同步运行列车；列车被占用时最多等 30 分钟。失败由列车归因，并以 `train:trigger -- --dispatch-recorded-failure-only` 派修；该模式只处理 `baseRef` 当前提交上已记录的失败，绝不启动新列车。原部署会话只收到一条注明处理方的通知。
+- **上线前（`full_before_publication`）**：缺根测试结论时先以 `--no-triage` 运行列车，随后的源码验证直接采用收据。真实失败照常阻断发布并由部署会话修复；列车被占用时立即改由部署自行验证。
+- **结论以收据为准**：列车跑完但没有根测试收据时（例如停在更早阶段），仍执行部署自己的全量。
+- **停止语义**：执行监督器按血缘管理全部后代，所以 Stop 或被新部署取代时，由本次部署启动的列车一起终止，不留运行记录；别人启动的列车不受影响。
+- **观察**：`deployment analyze` 的 `operationalProgress.fullValidation` 给出列车运行 ID、结论、派修、改由部署自行执行的原因，以及结果通知的投递状态。
+- **损坏收据**：同一提交存在无法核验的共享收据时，部署对该项重新验证，不复用别处更早的绿灯。
+
+实现见 `src/deployment/local-redeployment-mainline-train-validation.ts`。冻结执行器是离线单文件，不能依赖 `better-sqlite3`，因此资格判断放在候选自带的列车 CLI 中。

@@ -123,6 +123,7 @@ import {
 } from "./local-redeployment-storage-compatibility";
 import {
 	assertLocalRedeploymentFullValidationAllowsPublication,
+	runMainlineTrainBeforePublication,
 	smokeLocalRedeploymentPackagedRelease,
 	smokeLocalRedeploymentStagedCandidate,
 	verifyLocalRedeploymentLegacyRuntimeDependencies,
@@ -1043,6 +1044,10 @@ async function preparePrivateCandidate(directory: string, frozen: FrozenLocalRed
 			fast: usesBackgroundSourceValidation(request),
 			extended: await useExtendedLocalRedeploymentChecks(directory, frozen),
 		});
+		if (!usesBackgroundSourceValidation(request)) {
+			await runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath);
+			assertLocalRedeploymentNotRevoked(directory);
+		}
 		await runLocalRedeploymentStandardCommand(
 			directory,
 			frozen,

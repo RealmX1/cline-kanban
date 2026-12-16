@@ -198,6 +198,59 @@ function fullRuntimeValidationOutput(directory: string) {
 	return join(directory, fullRuntimeValidationDirectoryName);
 }
 
+/**
+ * 上线前是否还缺根测试结论。前序部署或共享收据已覆盖时无需再跑列车；
+ * 已有真实失败时也不跑，由随后的源码验证直接阻断发布。
+ */
+async function lacksRuntimeTestsConclusionBeforePublication(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	sourceValidationPlanPath: string,
+): Promise<boolean> {
+	const output = join(directory, "source-validation-inspection");
+	const exitError = await executeLocalRedeploymentFile(
+		frozen.request.deploymentNodeBinaryPath,
+		[
+			...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen, output)),
+			"--validation-plan",
+			sourceValidationPlanPath,
+			"--inspect-only",
+		],
+		{ cwd: join(directory, "candidate-source-checkout"), timeout: 60_000 },
+	).then(
+		() => null,
+		(error: unknown) => error,
+	);
+	const report = sourceValidationReportSchema.safeParse(
+		await readLocalRedeploymentJson(join(output, sourceValidationReportFilename)),
+	);
+	if (!report.success || report.data.candidateSourceCommit !== frozen.request.candidateSourceCommit)
+		throw exitError ?? new LocalRedeploymentIdentityMismatch("上线前的既有验证结论缺少与本次候选绑定的原件");
+	return report.data.sourceValidationCheckResults.some(
+		({ name, decision }) => name === "runtime-tests" && decision === "missing_check",
+	);
+}
+
+/**
+ * 全量前验部署：先让主线列车验证候选，随后的源码验证直接采用其收据。
+ * 列车用不上时静默返回，由源码验证照常自行执行；真实失败由源码验证读取失败收据后阻断发布。
+ */
+export async function runMainlineTrainBeforePublication(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	sourceValidationPlanPath: string,
+): Promise<void> {
+	if (!(await lacksRuntimeTestsConclusionBeforePublication(directory, frozen, sourceValidationPlanPath))) return;
+	const result = await runMainlineTrainForDeploymentCandidate({
+		directory,
+		frozen,
+		phase: "before_publication",
+		shouldStop: async () => existsSync(join(directory, "redeployment-revocation.json")),
+	});
+	// 缺工具时继续自行执行必然失败，还会把环境故障记成该提交的质量失败，所以在此停下等待补齐。
+	if (result.status === "environment_blocked") throw new Error(`上线前全量验证缺少宿主工具：${result.reason}`);
+}
+
 async function runFullRuntimeValidationPreparer(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,

@@ -16,6 +16,7 @@ import {
 	assertLocalRedeploymentFullValidationAllowsPublication,
 	dispatchLocalRedeploymentBackgroundValidation,
 	runLocalRedeploymentBackgroundValidation,
+	runMainlineTrainBeforePublication,
 	smokeLocalRedeploymentPackagedRelease,
 	writeLocalRedeploymentBackgroundValidationIntent,
 	writeLocalRedeploymentValidationPlans,
@@ -576,4 +577,39 @@ it.each(["cancelled", "superseded"] as const)("列车执行期间 %s 时按该�
 	await runLocalRedeploymentBackgroundValidation(directory);
 	expect(await readResult()).toMatchObject({ status: terminal });
 	expect(existsSync(join(directory, "candidate-source-checkout", "node_modules"))).toBe(true);
+});
+
+it("上线前仅在缺根测试结论时启动列车，缺工具时停下而不记为质量失败", async () => {
+	const { directory, frozen } = fixture();
+	const { sourceValidationPlanPath } = await writeLocalRedeploymentValidationPlans(directory, frozen, { fast: false });
+	const decide = (decision: string) =>
+		doubles.execute.mockImplementation(async (...received: unknown[]) => {
+			const arguments_ = received[1] as string[];
+			const output = arguments_[arguments_.indexOf("--output-directory") + 1] ?? "";
+			await mkdir(output, { recursive: true });
+			await writeFile(
+				join(output, "source-validation-evidence-reuse-report.json"),
+				JSON.stringify({
+					candidateSourceCommit: frozen.request.candidateSourceCommit,
+					status: "inspection_complete",
+					sourceValidationCheckResults: [{ name: "runtime-tests", decision }],
+				}),
+			);
+			return { stdout: "", stderr: "" };
+		});
+	for (const decision of ["reused_source_evidence", "quality_validation_failed"]) {
+		decide(decision);
+		await runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath);
+	}
+	expect(doubles.runTrain).not.toHaveBeenCalled();
+
+	decide("missing_check");
+	doubles.runTrain.mockResolvedValueOnce({ status: "private_validation", reason: "列车正被其他运行占用" });
+	await runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath);
+	expect(doubles.runTrain.mock.calls[0]?.[0].phase).toBe("before_publication");
+
+	doubles.runTrain.mockResolvedValueOnce({ status: "environment_blocked", reason: "缺少 tmux" });
+	await expect(runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath)).rejects.toThrow(
+		"缺少 tmux",
+	);
 });
