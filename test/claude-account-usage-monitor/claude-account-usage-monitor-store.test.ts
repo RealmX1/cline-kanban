@@ -4,7 +4,10 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createClaudeAccountUsageMonitorStore } from "../../src/claude-account-usage-monitor/claude-account-usage-monitor-store";
+import {
+	createClaudeAccountUsageMonitorStore,
+	createInMemoryFallbackClaudeAccountUsageMonitorStore,
+} from "../../src/claude-account-usage-monitor/claude-account-usage-monitor-store";
 import type {
 	ClaudeAccountUsageAnomalyRecord,
 	ClaudeAccountUsageReading,
@@ -39,6 +42,40 @@ describe("createClaudeAccountUsageMonitorStore", () => {
 		vi.mocked(linkSync).mockReset();
 		for (const dir of tempDirs.splice(0)) {
 			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["SQLite", "内存"])("%s 查询 5 小时窗口带上前一条样本，不受历史列表 200 条上限影响", async (backend) => {
+		const dir = await mkdtemp(join(tmpdir(), "monitor-window-"));
+		tempDirs.push(dir);
+		const store =
+			backend === "SQLite"
+				? createClaudeAccountUsageMonitorStore(join(dir, "monitor.sqlite"))
+				: createInMemoryFallbackClaudeAccountUsageMonitorStore();
+		const start = Date.parse("2026-12-13T16:00:00Z");
+		try {
+			for (let minute = -2; minute < 300; minute++) {
+				const at = start + minute * 60_000;
+				store.recordSample(
+					{
+						sampleId: String(minute),
+						sampledAtEpochMs: at,
+						classification: "no_increase",
+						reading: { ...makeReading(10), fetchedAtEpochMs: at },
+						dimensionDeltas: [],
+						localActivityEvidence: null,
+						anomalyId: null,
+					},
+					at,
+				);
+			}
+			expect(store.listSamples(300)).toHaveLength(200);
+			const samples = store.listSamplesSinceWithPredecessor(start);
+			expect(samples).toHaveLength(301);
+			expect(samples[0]?.sampleId).toBe("299");
+			expect(samples.at(-1)?.sampleId).toBe("-1");
+		} finally {
+			store.close();
 		}
 	});
 
@@ -211,7 +248,19 @@ describe("createClaudeAccountUsageMonitorStore", () => {
 			acknowledgedAtEpochMs: null,
 			note: null,
 		};
-		store.recordAnomaly(anomaly);
+		const weeklyDelta = {
+			dimensionKey: "seven_day",
+			dimensionLabel: "7d 窗口",
+			unit: "percent" as const,
+			beforeValue: 19,
+			afterValue: 20,
+			deltaValue: 1,
+			windowResetDetected: false,
+		};
+		const oldFiveHour = { ...anomaly, anomalyId: "legacy", detectedAtEpochMs: nowMs + 1 };
+		const mixed = { ...anomaly, dimensionDeltas: [...anomaly.dimensionDeltas, weeklyDelta] };
+		store.recordAnomaly(mixed);
+		store.recordAnomaly(oldFiveHour);
 		store.close();
 
 		// Reopen DB to verify durability across runtime restarts.
@@ -220,6 +269,34 @@ describe("createClaudeAccountUsageMonitorStore", () => {
 		expect(reopened.getLatestSample()?.sampleId).toBe("recent-sample");
 		expect(reopened.countOpenAnomalies()).toBe(1);
 		expect(reopened.getLatestOpenAnomaly()?.anomalyId).toBe("anom-1");
+		const memory = createInMemoryFallbackClaudeAccountUsageMonitorStore();
+		memory.recordAnomaly(mixed);
+		memory.recordAnomaly(oldFiveHour);
+		for (const backend of [memory, reopened]) {
+			expect(backend.countOpenAnomalies()).toBe(1);
+			expect(backend.getLatestOpenAnomaly()?.summaryText).not.toContain("5h");
+			expect(backend.listAnomalies({ status: "open", limit: 1 })).toMatchObject([
+				{ anomalyId: "anom-1", dimensionDeltas: [weeklyDelta], summaryText: expect.stringContaining("7d 窗口") },
+			]);
+			expect(
+				backend.acknowledgeAnomaly({
+					anomalyId: "legacy",
+					status: "dismissed",
+					acknowledgedAtEpochMs: nowMs + 1_000,
+				}),
+			).toBeNull();
+			expect(backend.listAnomalies({ status: "all", limit: 1 })).toMatchObject([
+				{ anomalyId: "legacy", status: "historical", acknowledgedAtEpochMs: null },
+			]);
+			backend.recordAnomaly({ ...oldFiveHour, anomalyId: "imported", status: "historical" });
+			expect(
+				backend.acknowledgeAnomaly({
+					anomalyId: "imported",
+					status: "acknowledged",
+					acknowledgedAtEpochMs: nowMs + 1_000,
+				}),
+			).toBeNull();
+		}
 
 		const acked = reopened.acknowledgeAnomaly({
 			anomalyId: "anom-1",
@@ -230,6 +307,14 @@ describe("createClaudeAccountUsageMonitorStore", () => {
 		expect(acked?.status).toBe("acknowledged");
 		expect(acked?.note).toBe("Confirmed web chat usage");
 		expect(reopened.countOpenAnomalies()).toBe(0);
+		for (const backend of [memory, reopened]) {
+			expect(
+				backend.acknowledgeAllOpenAnomalies({ status: "acknowledged", acknowledgedAtEpochMs: nowMs + 6000 }),
+			).toBe(backend === memory ? 1 : 0);
+			expect(backend.getLatestOpenAnomaly()).toBeNull();
+			expect(backend.listAnomalies({ status: "all", limit: 1 })[0]?.status).toBe("historical");
+		}
+		memory.close();
 		reopened.close();
 	});
 });

@@ -122,6 +122,7 @@ export interface BoardCard {
 	backlogTaskStartReadinessExecutionRevision?: RuntimeBoardCard["backlogTaskStartReadinessExecutionRevision"];
 	externalWorkflowRunBinding?: RuntimeExternalWorkflowRunBinding;
 	taskDescription?: string;
+	taskDeliveryObjectivePhases?: RuntimeBoardCard["taskDeliveryObjectivePhases"];
 	backlogTaskStartReadinessConditionsText?: string;
 	taskNameVersion?: number;
 	codexReasoningEffortOverride?: string;

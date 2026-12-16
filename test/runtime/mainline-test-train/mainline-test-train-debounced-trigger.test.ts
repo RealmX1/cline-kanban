@@ -33,6 +33,7 @@ import type {
 	MainlineTrainWatermarksFile,
 	PlatformGreenWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS } from "../../../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
 import type { RunMainlineTestTrainWithAutoTriageOutput } from "../../../src/mainline-test-train/run-mainline-test-train-with-auto-triage";
 import { resolveGitCommonDirectory } from "../../../src/validation-cache/shared-validation-receipt-store";
 import { writeJsonAtomically } from "../../../src/validation-cache/validation-cache-io";
@@ -1991,6 +1992,93 @@ describe("mainline-test-train-debounced-trigger", () => {
 		const afterRaceAlert = await readMainlineTrainAlertRecord(paths.alertFilePath);
 		expect(afterRaceAlert?.status).toBe("resolved");
 		expect(afterRaceAlert?.resolvedByRunId).toBe("run-green-concurrent");
+	});
+
+	it("跨设备认领延后不消耗重试额度：他人持有期间多轮冷却补派后 attemptCount 仍保持，租约到期仍可接管派单", async () => {
+		const stateDir = createTempStateDir();
+		let currentNowMs = Date.parse("2026-12-14T08:00:00.000Z");
+		let claimHeldByOther = true;
+		const dispatchAttemptCounts: number[] = [];
+		const policy = {
+			enabled: true,
+			autoStartMonitorFixTask: true,
+			monitorFixTaskStartInPlanMode: false,
+			maxRetryAttempts: 2,
+			retryCooldownMinutes: 15,
+		};
+		const deps = {
+			now: () => currentNowMs,
+			sleep: async () => {},
+			readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+			readRuntimeEnvironment: () => ({
+				platformKey: "darwin-arm64-node22",
+				environmentKeySha256: ENV_KEY_1,
+				webEnvironmentKeySha256: null,
+			}),
+			readWatermark: async () => null,
+			readLatestRun: async () => null,
+			acquireAlertDispatchLock: async () => ({ acquired: true as const, release: async () => {} }),
+			executeTrain: async () =>
+				makeTrainOutput("failed", COMMIT_A, TREE_A, "run-claim-1", {
+					failingTestFiles: ["test/runtime/broken.test.ts"],
+					triageReportPath: "/isolated/triage-claim.json",
+					remediationAction: "auto_fix_in_isolated_worktree",
+				}),
+			dispatchAlertRemediation: async ({ alert }: { alert: { remediationDispatch?: { attemptCount: number } } }) => {
+				const previousAttemptCount = alert.remediationDispatch?.attemptCount ?? 0;
+				dispatchAttemptCounts.push(previousAttemptCount);
+				if (claimHeldByOther) {
+					return {
+						status: "failed" as const,
+						action: "auto_fix_in_isolated_worktree",
+						idempotencyKey: "k-claim",
+						attemptCount: previousAttemptCount,
+						lastAttemptAtIso: new Date(currentNowMs).toISOString(),
+						dispatchedAtIso: null,
+						targetTaskId: null,
+						errorSummary: "已由 M4 MM 认领修复",
+						reason: null,
+						deliveryStatus: DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS,
+					};
+				}
+				return {
+					status: "dispatched" as const,
+					action: "auto_fix_in_isolated_worktree",
+					idempotencyKey: "k-claim",
+					attemptCount: previousAttemptCount + 1,
+					lastAttemptAtIso: new Date(currentNowMs).toISOString(),
+					dispatchedAtIso: new Date(currentNowMs).toISOString(),
+					targetTaskId: "mon-fix-after-takeover",
+					errorSummary: null,
+					reason: null,
+				};
+			},
+		};
+		const run = () =>
+			runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				stateRootDirectory: stateDir,
+				debounceSeconds: 0,
+				alertRemediationDispatchPolicy: policy,
+				deps,
+			});
+
+		const first = await run();
+		expect(first.remediationDispatch?.deliveryStatus).toBe(DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS);
+		expect(first.remediationDispatch?.attemptCount).toBe(0);
+		// 超过 maxRetryAttempts 轮的冷却补派：认领仍被他人持有，额度不被消耗。
+		for (let round = 1; round <= 4; round += 1) {
+			currentNowMs += 16 * 60_000;
+			const deferred = await run();
+			expect(deferred.remediationDispatch?.attemptCount).toBe(0);
+		}
+		claimHeldByOther = false;
+		currentNowMs += 16 * 60_000;
+		const takenOver = await run();
+		expect(takenOver.remediationDispatch?.status).toBe("dispatched");
+		expect(takenOver.remediationDispatch?.targetTaskId).toBe("mon-fix-after-takeover");
+		expect(dispatchAttemptCounts).toEqual([0, 0, 0, 0, 0, 0]);
 	});
 
 	it("RVF 回归：train:run 手动跑红无告警自动补建派单，同提交重跑切换 runId 不中断冷却补派，pending 排队可冷却对账收敛", async () => {

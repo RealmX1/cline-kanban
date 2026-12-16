@@ -131,6 +131,7 @@ import {
 	buildPeerTaskImportedSessionSummaries,
 	type ImportedPeerTaskNativeConversation,
 	importPeerTaskNativeConversationArchive,
+	resolvePeerTaskFormerMainTargetSessionId,
 } from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
 import {
 	deletePeerTaskClaimTurnCheckpointStagingRefs,
@@ -1632,11 +1633,20 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 						...rawSummaryTaskIds,
 					]),
 				});
+				const { formerMainTargetSessionId } = resolvePeerTaskFormerMainTargetSessionId({
+					claimId: record.claimId,
+					sourceSummaries,
+					sourceCardId: snapshot.card.id,
+					targetCardId: record.reservedTargetTaskId,
+					sourceMainTaskConversationSessionId,
+					importedNativeConversations,
+					preserveReadOnlySummariesForDoneArchive: isDoneReadOnlyArchive,
+				});
 				const filtered = await excludeImportedTurnCheckpointsConflictingWithLocalRefs({
 					repoPath: record.target.workspacePath,
 					importedCommitsBySourceSessionId: fetchedTurnCheckpointCommits,
 					expectedTargetSessionIdOf: (sourceSessionId) =>
-						sourceSessionId === snapshot.card.id ? record.reservedTargetTaskId : sourceSessionId,
+						sourceSessionId === snapshot.card.id ? formerMainTargetSessionId : sourceSessionId,
 				});
 				importedTurnCheckpointCommitsBySourceSessionId = filtered.importedCommitsBySourceSessionId;
 				if (filtered.excludedTurnCount)

@@ -65,16 +65,23 @@ export type AuxiliaryAiBinding = z.infer<typeof auxiliaryAiBindingSchema>;
 export type AuxiliaryAiRoute = z.infer<typeof auxiliaryAiRouteSchema>;
 export type AuxiliaryAiSettings = z.infer<typeof auxiliaryAiSettingsSchema>;
 
+const auxiliaryAiProviderPresetModelSchema = z.object({
+	id: z.string(),
+	name: z.string(),
+	imageInput: z.boolean(),
+	reasoning: z.array(auxiliaryAiReasoningSchema),
+	/** 发布日期（YYYY-MM-DD，来自 models.dev 快照的 release_date）；用于把建议列表排成新模型在前。 */
+	releaseDate: z.string().optional(),
+});
 export const auxiliaryAiProviderPresetSchema = z.object({
 	id: auxiliaryAiAdapterSchema.exclude(["openai_compatible"]),
 	name: z.string(),
 	baseUrl: z.string().url(),
-	models: z.array(
-		z.object({
-			id: z.string(),
-			name: z.string(),
-			imageInput: z.boolean(),
-			reasoning: z.array(auxiliaryAiReasoningSchema),
-		}),
-	),
+	/** 上游在架模型：建议列表按数组顺序渲染。 */
+	models: z.array(auxiliaryAiProviderPresetModelSchema),
+	/**
+	 * 上游快照已下架、沿用旧元数据的模型：已保存绑定仍可能使用它们，只供能力查询（推理档位、图片输入），
+	 * 先查 models 再查这里；不进建议列表，也不参与排序与变体分组。
+	 */
+	retiredModels: z.array(auxiliaryAiProviderPresetModelSchema).optional(),
 });

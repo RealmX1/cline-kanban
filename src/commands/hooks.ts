@@ -10,19 +10,21 @@ import {
 	type HostedSessionBindingToAgentSessionPtyHost,
 	readHostedSessionBindingToAgentSessionPtyHostFromEnvironment,
 } from "../agent-session-pty-host/runtime-client/hosted-session-cli-client-requests-to-agent-session-pty-host";
-import type {
-	RuntimeAgentNativeConversationSessionIdentity,
-	RuntimeAgentRaisedToolPermissionPayload,
-	RuntimeAgentRaisedUserQuestionPayload,
-	RuntimeAgentRaisedUserQuestionResolvedInAgentTerminalPayload,
-	RuntimeAgentToolCallExecutionOutcome,
-	RuntimeHarnessUserPromptProcessingDirective,
-	RuntimeHookCliProcessResourceUsage,
-	RuntimeHookEvent,
-	RuntimeHookIngestRequest,
-	RuntimeHookIngestResponse,
-	RuntimeMainAgentConversationContextCompactionTrigger,
-	RuntimeTaskHookActivity,
+import {
+	MAX_AGENT_NATIVE_PLAN_ENTRIES,
+	type RuntimeAgentNativeConversationSessionIdentity,
+	type RuntimeAgentNativePlanEntry,
+	type RuntimeAgentRaisedToolPermissionPayload,
+	type RuntimeAgentRaisedUserQuestionPayload,
+	type RuntimeAgentRaisedUserQuestionResolvedInAgentTerminalPayload,
+	type RuntimeAgentToolCallExecutionOutcome,
+	type RuntimeHarnessUserPromptProcessingDirective,
+	type RuntimeHookCliProcessResourceUsage,
+	type RuntimeHookEvent,
+	type RuntimeHookIngestRequest,
+	type RuntimeHookIngestResponse,
+	type RuntimeMainAgentConversationContextCompactionTrigger,
+	type RuntimeTaskHookActivity,
 } from "../core/api-contract";
 import { mergeAbortSignals } from "../core/cli-process-guards";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
@@ -103,6 +105,7 @@ interface HooksIngestArgs {
 	submittedPromptText?: string;
 	submittedPromptTextNormalization?: RuntimeHookIngestRequest["submittedPromptTextNormalization"];
 	claudeNativeTaskListIdForPhaseGoalProjection?: string | null;
+	claudeTodoWriteEntriesForNativePlanProjection?: RuntimeAgentNativePlanEntry[];
 	// hook stdin 带 `agent_id` ⇔ 事件从子代理内部触发（Claude Code 只在子代理内的事件上带它）。
 	hookEventFiredInsideSubagentContext?: boolean;
 	// 仅压缩完成事件：hook stdin 的 `trigger`（manual / auto）派生而来；未知值或缺失时不带。
@@ -436,6 +439,44 @@ function normalizeHookMetadata(
 	return merged;
 }
 
+export function extractClaudeTodoWriteEntriesFromHookPayload(
+	payload: Record<string, unknown> | null,
+): RuntimeAgentNativePlanEntry[] | undefined {
+	if (!payload) return undefined;
+	const toolInput =
+		payload.tool_input && typeof payload.tool_input === "object" && !Array.isArray(payload.tool_input)
+			? (payload.tool_input as Record<string, unknown>)
+			: null;
+	const rawTodos = toolInput?.todos;
+	if (!Array.isArray(rawTodos)) return undefined;
+	const entries: RuntimeAgentNativePlanEntry[] = [];
+	for (const item of rawTodos) {
+		if (entries.length >= MAX_AGENT_NATIVE_PLAN_ENTRIES) break;
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const row = item as Record<string, unknown>;
+		const rawContent =
+			row.status === "in_progress" && typeof row.activeForm === "string" && row.activeForm.trim()
+				? row.activeForm
+				: typeof row.content === "string"
+					? row.content
+					: "";
+		const content = rawContent.replace(/\s+/gu, " ").trim().slice(0, 200);
+		if (!content) continue;
+		const status =
+			row.status === "in_progress" ||
+			row.status === "completed" ||
+			row.status === "cancelled" ||
+			row.status === "pending"
+				? row.status
+				: "pending";
+		const priority =
+			row.priority === "high" || row.priority === "medium" || row.priority === "low" ? row.priority : undefined;
+		const id = typeof row.id === "string" && row.id.trim() ? row.id.trim().slice(0, 120) : undefined;
+		entries.push({ ...(id ? { id } : {}), content, status, ...(priority ? { priority } : {}) });
+	}
+	return entries;
+}
+
 function parseHooksIngestArgs(
 	event: RuntimeHookEvent,
 	options: HookCommandMetadataOptionValues,
@@ -462,6 +503,12 @@ function parseHooksIngestArgs(
 		hookEventName: metadata?.hookEventName,
 		toolName: metadata?.toolName,
 	});
+	const claudeTodoWriteEntriesForNativePlanProjection =
+		agentNativeConversationSessionIdentity?.sourceAgentId === "claude" &&
+		metadata?.hookEventName?.toLowerCase() === "posttooluse" &&
+		/^todowrite$/iu.test(metadata?.toolName ?? "")
+			? extractClaudeTodoWriteEntriesFromHookPayload(payload)
+			: undefined;
 	return {
 		event: resolveKimiPrimaryConversationHookEvent(
 			resolveCodexUserQuestionHookEvent(event, metadata),
@@ -477,6 +524,7 @@ function parseHooksIngestArgs(
 						agentNativeConversationSessionIdentity.nativeSessionId,
 				}
 			: {}),
+		...(claudeTodoWriteEntriesForNativePlanProjection ? { claudeTodoWriteEntriesForNativePlanProjection } : {}),
 		taskId: context.taskId,
 		workspaceId: context.workspaceId,
 		metadata,
@@ -750,6 +798,9 @@ function buildHookIngestRequest(
 		...(args.claudeNativeTaskListIdForPhaseGoalProjection !== undefined
 			? { claudeNativeTaskListIdForPhaseGoalProjection: args.claudeNativeTaskListIdForPhaseGoalProjection }
 			: {}),
+		...(args.claudeTodoWriteEntriesForNativePlanProjection !== undefined
+			? { claudeTodoWriteEntriesForNativePlanProjection: args.claudeTodoWriteEntriesForNativePlanProjection }
+			: {}),
 		...(args.agentRaisedUserQuestion ? { agentRaisedUserQuestion: args.agentRaisedUserQuestion } : {}),
 		...(args.agentRaisedToolPermission ? { agentRaisedToolPermission: args.agentRaisedToolPermission } : {}),
 		...(args.agentRaisedUserQuestionResolvedInAgentTerminal
@@ -812,6 +863,7 @@ export function isHookEventCoalescibleInAgentSessionPtyHostSpool(args: HooksInge
 		args.agentRaisedToolPermission === undefined &&
 		args.agentRaisedUserQuestionResolvedInAgentTerminal === undefined &&
 		args.claudeNativeTaskListIdForPhaseGoalProjection === undefined &&
+		args.claudeTodoWriteEntriesForNativePlanProjection === undefined &&
 		args.submittedPromptText === undefined
 	);
 }

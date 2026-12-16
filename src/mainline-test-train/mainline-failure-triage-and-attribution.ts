@@ -24,6 +24,11 @@ import {
 	type MainlineTrainStageName,
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "./mainline-test-train-watermark-store";
+import {
+	attributeCommitByDeployImpactEvidence,
+	collectDeployImpactEvidenceIntroducedByCommit,
+	writeTriageDeployImpactEvidence,
+} from "./triage-deploy-impact-evidence";
 
 const SERIAL_INTEGRATION_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
 const ACTIVE_DISPATCHABLE_COLUMNS = new Set(["in_progress", "review", "validation"]);
@@ -737,7 +742,7 @@ export function classifyMonitorAiRemediationAction(options: {
 	const prompt = [
 		`【来自 Mainline Test Train Monitor AI 的深层回归回派（run=${options.runId}）】`,
 		`- 失败主干提交：${options.targetCommitSha}`,
-		`- 二分定位首坏提交：${options.firstBadCommitSha ?? "待确认"}（归因来源：${options.attribution?.source ?? "unknown"} / ${options.attribution?.matchedBy ?? "n/a"}）`,
+		`- 二分定位首坏提交：${options.firstBadCommitSha ?? "待确认"}（归因来源：${options.attribution?.source ?? "unknown"} / ${options.attribution?.matchedBy ?? (options.attribution?.source === "local_task_provenance" ? "部署影响声明" : "n/a")}）`,
 		`- 2/2 确定性失败测试：${deterministicFiles.join(", ") || "见失败阶段日志"}`,
 		`- 最小复现命令：\`${reproCommand}\``,
 		"- 失败摘要：",
@@ -1052,14 +1057,26 @@ export async function triageAndAttributeMainlineFailure(options: {
 		}
 	}
 
-	const attribution = firstBadCommitSha
-		? attributeCommitToKanbanTask({
+	const deployImpactEvidence = firstBadCommitSha
+		? await collectDeployImpactEvidenceIntroducedByCommit({
 				repositoryPath,
 				commitSha: firstBadCommitSha,
-				provenance: options.provenance,
 				env: options.env,
 			})
 		: null;
+	const attribution =
+		firstBadCommitSha && deployImpactEvidence
+			? attributeCommitByDeployImpactEvidence(
+					attributeCommitToKanbanTask({
+						repositoryPath,
+						commitSha: firstBadCommitSha,
+						provenance: options.provenance,
+						env: options.env,
+					}),
+					deployImpactEvidence,
+					{ instanceId: options.currentInstanceId, workspaceId: options.currentWorkspaceId },
+				)
+			: null;
 	const badCommitChangedFiles = firstBadCommitSha
 		? runGit(
 				repositoryPath,
@@ -1159,5 +1176,6 @@ export async function triageAndAttributeMainlineFailure(options: {
 		`${options.runRecord.runId.replace(/[^a-zA-Z0-9._-]/gu, "_")}.triage.json`,
 	);
 	await writeJsonAtomically(reportPath, report);
+	if (deployImpactEvidence) await writeTriageDeployImpactEvidence(reportPath, deployImpactEvidence);
 	return { report, reportPath };
 }

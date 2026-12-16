@@ -1,6 +1,7 @@
 import { unwrapClaudeCodePastedContentWrappers } from "../agent-session-history/claude-code-pasted-content-wrapper-unwrapping";
 import { isCodexConversationWithoutPersistedTranscript } from "../commands/hook-events/agent-native-conversation-session-identity-extraction";
 import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
+import { projectUniqueNativeInProgressWorkPhaseGoal } from "../core/agent-current-work-phase-goal";
 import type {
 	RuntimeHookIngestRequest,
 	RuntimeHookIngestResponse,
@@ -56,6 +57,7 @@ import {
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { readClaudeNativeTaskListCurrentWorkPhaseGoal } from "../terminal/claude-native-task-list-current-work-phase-goal-projection";
+import { readClaudeNativeTaskListFullSnapshot } from "../terminal/claude-native-task-list-full-snapshot-reader";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import { captureTaskTurnCheckpoint } from "../workspace/turn-checkpoints";
 import type { RuntimeTrpcContext } from "./app-router";
@@ -727,11 +729,12 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 						// 原生清单仅补充阶段目标；慢盘读取不应占用 hook 响应窗口或阻塞活动/facet 处理。
 						void (async () => {
 							try {
-								const projection = await readClaudeNativeTaskListCurrentWorkPhaseGoal({
+								const readInput = {
 									nativeConversationSessionId: nativeId,
 									reportedTaskListId: reportedClaudeNativeTaskListIdForPhaseGoalProjection,
 									userPromptDeliveredAt: current.agentCurrentWorkPhaseGoalInvalidatedAt,
-								});
+								};
+								const projection = await readClaudeNativeTaskListCurrentWorkPhaseGoal(readInput);
 								const afterRead = manager.getSummary(taskId);
 								if (
 									afterRead &&
@@ -742,12 +745,13 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 									afterRead.agentCurrentWorkPhaseGoalInvalidatedAt ===
 										current.agentCurrentWorkPhaseGoalInvalidatedAt &&
 									resolveSessionFacets(afterRead).turnOwner === "agent"
-								)
+								) {
 									manager.applyCurrentWorkPhaseGoal(
 										taskId,
-										projection
+										projection?.goalText
 											? {
-													...projection,
+													goalText: projection.goalText,
+													updatedAt: projection.updatedAt,
 													source: "claude_native_task_list",
 													owningNativeConversationSessionId: nativeId,
 													owningKanbanTaskConversationSessionId: taskId,
@@ -756,6 +760,34 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 											: null,
 										true,
 									);
+									if (typeof manager.applyNativePlanSnapshot === "function") {
+										const fullSnapshot = await readClaudeNativeTaskListFullSnapshot(readInput).catch(
+											() => null,
+										);
+										const afterFullRead = manager.getSummary(taskId);
+										if (
+											fullSnapshot &&
+											afterFullRead &&
+											latestClaudeNativeTaskListProjectionRequestByConversation.get(projectionKey)?.token ===
+												requestToken &&
+											afterFullRead.runtimeSessionIncarnationId === current.runtimeSessionIncarnationId &&
+											afterFullRead.agentNativeConversationSessionIdentity?.nativeSessionId === nativeId &&
+											afterFullRead.agentCurrentWorkPhaseGoalInvalidatedAt ===
+												current.agentCurrentWorkPhaseGoalInvalidatedAt &&
+											resolveSessionFacets(afterFullRead).turnOwner === "agent"
+										) {
+											manager.applyNativePlanSnapshot(taskId, {
+												source: "claude_native_task_list",
+												entries: fullSnapshot.entries,
+												observedAt: fullSnapshot.updatedAt,
+												owningKanbanTaskConversationSessionId: taskId,
+												owningNativeConversationSessionId: nativeId,
+												owningRuntimeSessionIncarnationId: current.runtimeSessionIncarnationId ?? null,
+												turnSequence: afterFullRead.agentResponseGenerationTurnSequence,
+											});
+										}
+									}
+								}
 							} catch (error) {
 								const reason = error instanceof Error ? error.message : String(error);
 								logAgentSessionRetentionWarning(
@@ -764,6 +796,59 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 							}
 						})();
 					}
+				}
+			}
+
+			if (
+				body.claudeTodoWriteEntriesForNativePlanProjection !== undefined &&
+				body.metadata?.source?.toLowerCase() === "claude" &&
+				normalizedHookEventName === "posttooluse" &&
+				/^todowrite$/iu.test(body.metadata?.toolName ?? "")
+			) {
+				const current = manager.getSummary(taskId);
+				const nativeId = current?.agentNativeConversationSessionIdentity?.nativeSessionId;
+				const reportedNativeId = body.agentNativeConversationSessionIdentity?.nativeSessionId ?? nativeId;
+				const observedAt = hookEventObservedAtEpochMs ?? Date.now();
+				const existingPlan = current?.agentNativePlanSnapshot;
+				const isStaleComparedToExistingPlan = Boolean(
+					existingPlan &&
+						existingPlan.owningKanbanTaskConversationSessionId === taskId &&
+						existingPlan.owningNativeConversationSessionId === nativeId &&
+						observedAt < existingPlan.observedAt,
+				);
+				if (
+					current &&
+					nativeId &&
+					reportedNativeId === nativeId &&
+					resolveSessionFacets(current).turnOwner === "agent" &&
+					observedAt > (current.agentCurrentWorkPhaseGoalInvalidatedAt ?? -1) &&
+					!isStaleComparedToExistingPlan
+				) {
+					const entries = body.claudeTodoWriteEntriesForNativePlanProjection;
+					const goalText = projectUniqueNativeInProgressWorkPhaseGoal(entries);
+					manager.applyCurrentWorkPhaseGoal(
+						taskId,
+						goalText
+							? {
+									goalText,
+									updatedAt: observedAt,
+									source: "claude_native_task_list",
+									owningNativeConversationSessionId: nativeId,
+									owningKanbanTaskConversationSessionId: taskId,
+									owningRuntimeSessionIncarnationId: current.runtimeSessionIncarnationId ?? null,
+								}
+							: null,
+						true,
+					);
+					manager.applyNativePlanSnapshot?.(taskId, {
+						source: "claude_todo_write_tool",
+						entries,
+						observedAt,
+						owningKanbanTaskConversationSessionId: taskId,
+						owningNativeConversationSessionId: nativeId,
+						owningRuntimeSessionIncarnationId: current.runtimeSessionIncarnationId ?? null,
+						turnSequence: current.agentResponseGenerationTurnSequence,
+					});
 				}
 			}
 

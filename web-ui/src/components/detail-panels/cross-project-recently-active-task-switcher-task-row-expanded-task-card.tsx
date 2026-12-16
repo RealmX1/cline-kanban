@@ -108,6 +108,7 @@ function buildTaskCardBodyCrossProjectTaskSwitcherRowElements(
 			</>
 		),
 		isPresentedAsHoveredFromFirstFrame: rowContext.isPresentedAsHoveredFromFirstFrame,
+		longRunningProgressDigest: entryInProject.entry.longRunningProgressDigest ?? null,
 	};
 }
 

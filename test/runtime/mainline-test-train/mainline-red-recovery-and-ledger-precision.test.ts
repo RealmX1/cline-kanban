@@ -588,6 +588,7 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 				"test/runtime/deployment/local-redeployment-preparation.test.ts",
 				"test/runtime/pure-backend-1.test.ts",
 				"test/runtime/pure-backend-2.test.ts",
+				"test/versioned-contracts/versioned-contract-shapes.test.ts",
 			],
 			"runtime-integration-parallel": [
 				"test/integration/task-editor-creation-submission-real-browser.integration.test.ts",
@@ -635,13 +636,13 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 			roundHistory: [],
 		};
 
-		const runPlan = (diffFiles: string[]) =>
+		const runPlan = (diffFiles: string[], reverseDependenciesByTarget = new Map<string, string[]>()) =>
 			planIncrementalFullSuiteResume({
 				previousLedger: ledger,
 				currentEnvironmentKeySha256: "env-v1",
 				currentAllTestFilesByProject: allFilesByProject,
 				diffFilesSinceLastRound: diffFiles,
-				reverseDependenciesByTarget: new Map(),
+				reverseDependenciesByTarget,
 				affectedIntegrationSelector: () => [],
 			});
 
@@ -687,6 +688,18 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 		// 5) web-ui/package-lock.json 与 biome.json 均强制 L1 全量失活
 		expect(runPlan(["web-ui/package-lock.json"]).mode).toBe("full-invalidated-by-config");
 		expect(runPlan(["biome.json"]).mode).toBe("full-invalidated-by-config");
+
+		// 6) 任何运行时源码改动都附带重跑版本守卫；但它不算覆盖证据，依赖图找不到消费者时仍全部重跑
+		const versionGuard = "test/versioned-contracts/versioned-contract-shapes.test.ts";
+		const mappedSourcePlan = runPlan(
+			["src/daily/a.ts"],
+			new Map([["src/daily/a.ts", ["test/runtime/pure-backend-1.test.ts"]]]),
+		);
+		expect(mappedSourcePlan.remainingFilesToRunByProject["precommit-safe"]).toEqual([
+			"test/runtime/pure-backend-1.test.ts",
+			versionGuard,
+		]);
+		expect(runPlan(["src/daily/unmapped.ts"]).carriedOverPassedFiles).toEqual([]);
 	});
 
 	it("回归 7：微增量 AST 闭包修复与同树 0/2 穿越前置短路 + Write-Ahead 崩溃预算不重跑 + 空提交不复活", async () => {

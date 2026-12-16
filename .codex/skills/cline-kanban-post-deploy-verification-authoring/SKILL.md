@@ -43,8 +43,20 @@ description: 在 Cline Kanban 任务实现收尾时分析并注册部署后验�
 3. 用 `kanban verification list --task-id <id>` 自查；多轮修复复用同 `verificationId`。
 4. **`cleanup`**：`automatic` 仅限资产全在 `assetsDir` 且无 repo 改动；`manual` 保留资产并在 `manualSteps` 写清清理命令；`retain` 为刻意保留（不删不提示）。**含 repo 插桩强制 `manual`（Failure Gate）**，插桩加 `// KANBAN-VERIFICATION-SCOPED:<verificationId>`（多行 `-BEGIN`/`-END`）。自然使用观察结案会保留资产不注销，脚本须长期可重跑（见 `docs/post-deploy-verification.md`）。
 
+## Step 7：声明部署影响（跨设备同步）
+
+部署后验证之外，收尾时还要为本任务的提交声明**部署影响**，供各设备跟进 deploy-ready 时决定能否自动部署、能否分批越过（类别定义见 `docs/cross-device-git-sync.md`）。
+
+1. 预填：`kanban cross-device-sync classify --repo <主仓> --from <task base> --to <task tip>`，得到程序化类别与证据。
+2. 确认后写入：`kanban cross-device-sync declare-impact --repo <主仓> --commits <task base>..<task tip> --category <c> [--category …] [--reason …] [--task-id <id>]`。
+   - 类别取值：none、restart-only、dependencies、session-continuity、state-migration、peer-protocol、other。
+   - 只能补充更严格的类别，不能删掉分类器判出的类别。
+   - 不属于任何一类的影响用 `other`，并用 `--other-description` 写清楚影响。
+3. 仓库未配置协调远端时，声明只写入本机 notes（输出里 `sync.outcome=not_configured`），属正常情况。
+4. notes 挂在提交 SHA 上：最后一次吸收 base（rebase）之后、handback 之前声明或复核；`setup` 已配 `notes.rewriteRef` 让 rebase/amend 带走 notes，cherry-pick/squash 不会，改写后须重新声明。
+
 ## Failure Gates & Output Expectations
 
 命中即停：缺 `taskId`；automated `script` 为空或指向 worktree；dry-run crash/超时/留残留；含 repo 插桩标 `automatic`；造假验证凑数。
 
-汇报必含：① 分析表；② 注册清单（`verificationId`/`kind`/`label`/`assetsDir`/`cleanup.mode`）；③ automated dry-run 结论；④ `verification list` 摘要；⑤ 预计挂载条数；⑥ 兜底清理文本（`kanban verification cleanup --verification-id <id>` + 插桩扫描命令）。
+汇报必含：① 分析表；② 注册清单（`verificationId`/`kind`/`label`/`assetsDir`/`cleanup.mode`）；③ automated dry-run 结论；④ `verification list` 摘要；⑤ 预计挂载条数；⑥ 兜底清理文本（`kanban verification cleanup --verification-id <id>` + 插桩扫描命令）；⑦ 部署影响声明（类别、与分类器的差异、notes 同步结果）。

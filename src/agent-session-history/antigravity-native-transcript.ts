@@ -191,6 +191,7 @@ export function isValidAntigravityTranscriptRecordShape(record: Record<string, u
 
 export interface AntigravityPendingAskQuestionStep {
 	stepIndex: number;
+	toolCallIndex?: number;
 	expectedAnswerStepIndex: number;
 	lastToolStepIndex: number;
 	observedAtMs: number;
@@ -199,20 +200,33 @@ export interface AntigravityPendingAskQuestionStep {
 export interface AntigravityTranscriptTailStepObservation {
 	highestStepIndex: number;
 	highestTurnProgressionStepIndex: number | null;
+	highestTurnProgressionObservedAtMs?: number | null;
 	observedStepIndices: number[];
 	pendingAskQuestion: AntigravityPendingAskQuestionStep | null;
+	// 同条 PLANNER_RESPONSE 中尚未闭合的全部 ask_question 批次（供跨批次增量游标续接后续提问）。
+	pendingAskQuestionBatch?: AntigravityPendingAskQuestionStep[];
+	// 本批观测是否涉及 ask_question 的发起、回答、取消或越过（供实时账本对账按需唤醒）。
+	observedAskQuestionLifecycleActivity?: boolean;
+	// 本批观测到 agy rewind 复用较小 step_index（通知下游重置单调步骤水位）。
+	observedStepIndexRewind?: boolean;
+}
+
+export interface AntigravityTranscriptTailStepTrackerObserveOptions {
+	// 反向补读（>256 KiB 基线后缀扫描）必须显式传 "reverse_backfill"，严禁把逆序历史记录误判为 rewind。
+	order?: "chronological" | "reverse_backfill";
 }
 
 export interface AntigravityTranscriptTailStepTracker {
-	observe(record: Record<string, unknown>): void;
+	observe(record: Record<string, unknown>, options?: AntigravityTranscriptTailStepTrackerObserveOptions): void;
 	finalize(): AntigravityTranscriptTailStepObservation | null;
 }
 
 const ANTIGRAVITY_ASK_QUESTION_TOOL_NAME = "ask_question";
 const MAX_OBSERVED_ANTIGRAVITY_TAIL_STEP_INDICES = 64;
 
-function findAntigravityAskQuestionToolCallIndex(toolCalls: unknown): number {
-	if (!Array.isArray(toolCalls)) return -1;
+function findAntigravityAskQuestionToolCallIndices(toolCalls: unknown): number[] {
+	if (!Array.isArray(toolCalls)) return [];
+	const indices: number[] = [];
 	for (let index = 0; index < toolCalls.length; index += 1) {
 		const call = toolCalls[index];
 		if (
@@ -221,39 +235,126 @@ function findAntigravityAskQuestionToolCallIndex(toolCalls: unknown): number {
 			"name" in call &&
 			call.name === ANTIGRAVITY_ASK_QUESTION_TOOL_NAME
 		) {
-			return index;
+			indices.push(index);
 		}
 	}
-	return -1;
+	return indices;
 }
 
 export interface AntigravityTranscriptTailStepTrackerInitialState {
 	highestStepIndex: number;
 	highestTurnProgressionStepIndex: number | null;
+	highestTurnProgressionObservedAtMs?: number | null;
 	observedStepIndices: readonly number[];
+	trackedPendingAskQuestions?: readonly AntigravityPendingAskQuestionStep[];
+	// 兼容旧游标字段（单标量）。
+	trackedPendingAskQuestionAnswerStepIndex?: number | null;
 }
 
 // 追踪 Antigravity transcript 尾部步骤，识别未闭合的 ask_question 工具调用（agy CLI 在用户作答前
 // 标题常滞留在 tool_use/working，转录末尾停在含 ask_question 的 PLANNER_RESPONSE(DONE)）。
-// 支持接收上一次增量游标已观测的步骤状态，避免跨批乱序或重复补写重新打开已作答的问题。
+// 支持接收上一次增量游标已观测的步骤状态，避免跨批乱序或重复补写重新打开已作答的问题；
+// 仅在正序扫描且观测到时间戳未倒流的 USER_EXPLICIT/USER_INPUT 步号回退时判定 rewind，
+// 防止反向补读或 PLANNER_RESPONSE 乱序补写触发假 rewind。
 export function createAntigravityTranscriptTailStepTracker(
 	initialState?: AntigravityTranscriptTailStepTrackerInitialState | null,
 ): AntigravityTranscriptTailStepTracker {
 	let highestStepIndex = initialState?.highestStepIndex ?? -1;
 	let highestTurnProgressionStepIndex: number | null = initialState?.highestTurnProgressionStepIndex ?? null;
+	let highestTurnProgressionObservedAtMs: number | null = initialState?.highestTurnProgressionObservedAtMs ?? null;
 	const observedStepIndices = new Set<number>(initialState?.observedStepIndices ?? []);
-	let latestAskQuestion: AntigravityPendingAskQuestionStep | null = null;
+	const observedExplicitUserInputStepIndices = new Set<number>();
+	let trackedPendingAnswerStepIndex = initialState?.trackedPendingAskQuestionAnswerStepIndex ?? null;
+	let latestAskQuestionBatch: AntigravityPendingAskQuestionStep[] = [
+		...(initialState?.trackedPendingAskQuestions ?? []),
+	];
+	let observedAskQuestionLifecycleActivity = false;
+	let observedStepIndexRewind = false;
 
 	return {
-		observe(record: Record<string, unknown>): void {
+		observe(record: Record<string, unknown>, options?: AntigravityTranscriptTailStepTrackerObserveOptions): void {
 			if (!isValidAntigravityTranscriptRecordShape(record) || record.isSidechain === true) return;
+			const isReverseBackfill = options?.order === "reverse_backfill";
 			const stepIndex = record.step_index as number;
+			const observedAtMs = parseAntigravityTranscriptRecordTimestampMs(record);
+			const hasValidObservedAtMs = Number.isFinite(observedAtMs) && observedAtMs > 0;
+			const isTurnProgressionRecord =
+				record.type === "USER_INPUT" || record.type === "PLANNER_RESPONSE" || record.type === "ERROR_MESSAGE";
+			const isExplicitUserInput = record.source === "USER_EXPLICIT" && record.type === "USER_INPUT";
+
+			// 仅在正序消费时，遇到时间戳未倒流的 USER_EXPLICIT/USER_INPUT 步号回退或重复，才判定为真实 agy rewind。
+			// PLANNER_RESPONSE 乱序补写与 >256 KiB 反向补读绝不触发 rewind。
+			if (
+				!isReverseBackfill &&
+				isExplicitUserInput &&
+				highestTurnProgressionStepIndex !== null &&
+				(stepIndex < highestTurnProgressionStepIndex ||
+					(stepIndex === highestTurnProgressionStepIndex &&
+						(observedExplicitUserInputStepIndices.has(stepIndex) || observedStepIndices.has(stepIndex)))) &&
+				(highestTurnProgressionObservedAtMs === null ||
+					!hasValidObservedAtMs ||
+					observedAtMs >= highestTurnProgressionObservedAtMs)
+			) {
+				observedStepIndexRewind = true;
+				for (const existing of [...observedStepIndices]) {
+					if (existing >= stepIndex) observedStepIndices.delete(existing);
+				}
+				for (const existing of [...observedExplicitUserInputStepIndices]) {
+					if (existing >= stepIndex) observedExplicitUserInputStepIndices.delete(existing);
+				}
+				highestStepIndex = stepIndex;
+				highestTurnProgressionStepIndex = stepIndex;
+				highestTurnProgressionObservedAtMs = hasValidObservedAtMs ? observedAtMs : null;
+				latestAskQuestionBatch = latestAskQuestionBatch.filter((item) => item.stepIndex < stepIndex);
+				if (trackedPendingAnswerStepIndex !== null && trackedPendingAnswerStepIndex >= stepIndex) {
+					trackedPendingAnswerStepIndex = null;
+					observedAskQuestionLifecycleActivity = true;
+				}
+			}
+
 			observedStepIndices.add(stepIndex);
 			if (stepIndex > highestStepIndex) highestStepIndex = stepIndex;
-			if (record.type === "USER_INPUT" || record.type === "PLANNER_RESPONSE" || record.type === "ERROR_MESSAGE") {
+			if (isExplicitUserInput) observedExplicitUserInputStepIndices.add(stepIndex);
+			if (isTurnProgressionRecord) {
 				if (highestTurnProgressionStepIndex === null || stepIndex > highestTurnProgressionStepIndex) {
 					highestTurnProgressionStepIndex = stepIndex;
+					if (hasValidObservedAtMs) {
+						highestTurnProgressionObservedAtMs =
+							highestTurnProgressionObservedAtMs === null
+								? observedAtMs
+								: Math.max(highestTurnProgressionObservedAtMs, observedAtMs);
+					}
+				} else if (stepIndex === highestTurnProgressionStepIndex && hasValidObservedAtMs) {
+					highestTurnProgressionObservedAtMs =
+						highestTurnProgressionObservedAtMs === null
+							? observedAtMs
+							: Math.max(highestTurnProgressionObservedAtMs, observedAtMs);
 				}
+				if (trackedPendingAnswerStepIndex !== null && stepIndex > trackedPendingAnswerStepIndex) {
+					observedAskQuestionLifecycleActivity = true;
+				}
+				if (latestAskQuestionBatch.some((item) => stepIndex > item.stepIndex)) {
+					observedAskQuestionLifecycleActivity = true;
+				}
+			}
+			if (
+				!isReverseBackfill &&
+				trackedPendingAnswerStepIndex !== null &&
+				stepIndex === trackedPendingAnswerStepIndex &&
+				record.source === "MODEL" &&
+				record.type === "GENERIC" &&
+				(record.status === "DONE" || record.status === "CANCELED" || record.status === "ERROR")
+			) {
+				observedAskQuestionLifecycleActivity = true;
+			}
+			if (
+				!isReverseBackfill &&
+				latestAskQuestionBatch.some((item) => item.expectedAnswerStepIndex === stepIndex) &&
+				record.source === "MODEL" &&
+				record.type === "GENERIC" &&
+				(record.status === "DONE" || record.status === "CANCELED" || record.status === "ERROR")
+			) {
+				observedAskQuestionLifecycleActivity = true;
 			}
 			if (
 				record.source === "MODEL" &&
@@ -261,40 +362,45 @@ export function createAntigravityTranscriptTailStepTracker(
 				record.status === "DONE" &&
 				Array.isArray(record.tool_calls)
 			) {
-				const askQuestionToolIndex = findAntigravityAskQuestionToolCallIndex(record.tool_calls);
-				if (askQuestionToolIndex >= 0) {
-					const observedAtMs = parseAntigravityTranscriptRecordTimestampMs(record);
-					if (
-						Number.isFinite(observedAtMs) &&
-						observedAtMs > 0 &&
-						(!latestAskQuestion || stepIndex >= latestAskQuestion.stepIndex)
-					) {
-						latestAskQuestion = {
+				const askQuestionToolIndices = findAntigravityAskQuestionToolCallIndices(record.tool_calls);
+				if (askQuestionToolIndices.length > 0) {
+					if (!isReverseBackfill) observedAskQuestionLifecycleActivity = true;
+					const latestBatchStepIndex = latestAskQuestionBatch[0]?.stepIndex ?? -1;
+					if (hasValidObservedAtMs && stepIndex >= latestBatchStepIndex) {
+						const lastToolStepIndex = stepIndex + record.tool_calls.length;
+						latestAskQuestionBatch = askQuestionToolIndices.slice(0, 16).map((toolCallIndex) => ({
 							stepIndex,
-							expectedAnswerStepIndex: stepIndex + 1 + askQuestionToolIndex,
-							lastToolStepIndex: stepIndex + record.tool_calls.length,
+							toolCallIndex,
+							expectedAnswerStepIndex: stepIndex + 1 + toolCallIndex,
+							lastToolStepIndex,
 							observedAtMs,
-						};
+						}));
 					}
 				}
 			}
 		},
 		finalize(): AntigravityTranscriptTailStepObservation | null {
 			if (highestStepIndex < 0) return null;
-			const isStillPending =
-				latestAskQuestion !== null &&
-				!observedStepIndices.has(latestAskQuestion.expectedAnswerStepIndex) &&
-				highestStepIndex <= latestAskQuestion.lastToolStepIndex &&
-				(highestTurnProgressionStepIndex === null ||
-					highestTurnProgressionStepIndex <= latestAskQuestion.stepIndex);
+			// 同条 PLANNER_RESPONSE 含多个 ask_question 时，保留全部尚未闭合的调用并指向第一个，与面板展示顺序一致。
+			const remainingPendingBatch = latestAskQuestionBatch.filter(
+				(candidate) =>
+					!observedStepIndices.has(candidate.expectedAnswerStepIndex) &&
+					highestStepIndex <= candidate.lastToolStepIndex &&
+					(highestTurnProgressionStepIndex === null || highestTurnProgressionStepIndex <= candidate.stepIndex),
+			);
+			const pendingAskQuestion = remainingPendingBatch[0] ?? null;
 			const sortedStepIndices = Array.from(observedStepIndices)
 				.sort((left, right) => left - right)
 				.slice(-MAX_OBSERVED_ANTIGRAVITY_TAIL_STEP_INDICES);
 			return {
 				highestStepIndex,
 				highestTurnProgressionStepIndex,
+				highestTurnProgressionObservedAtMs,
 				observedStepIndices: sortedStepIndices,
-				pendingAskQuestion: isStillPending ? latestAskQuestion : null,
+				pendingAskQuestion,
+				pendingAskQuestionBatch: remainingPendingBatch,
+				observedAskQuestionLifecycleActivity: observedAskQuestionLifecycleActivity || pendingAskQuestion !== null,
+				...(observedStepIndexRewind ? { observedStepIndexRewind: true } : {}),
 			};
 		},
 	};

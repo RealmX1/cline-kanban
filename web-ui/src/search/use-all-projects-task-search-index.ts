@@ -63,14 +63,19 @@ export function useAllProjectsTaskSearchIndex({
 		retainErrorDuringRefetch: true,
 	});
 
+	// projects_updated 高频替换项目数组，只有本机索引里实际被排除的项目变化才重建全文文档。
+	const excluded = JSON.stringify(
+		data?.projects.filter((entry) => excludeProjectIds.has(entry.projectId)).map((entry) => entry.projectId) ?? [],
+	);
 	const documents = useMemo(() => {
 		if (!data) {
 			return [] satisfies TaskBoardSearchDocument[];
 		}
+		const omitted = new Set<string>(JSON.parse(excluded));
 		return data.projects
-			.filter((entry) => !excludeProjectIds.has(entry.projectId))
+			.filter((entry) => !omitted.has(entry.projectId))
 			.flatMap((entry) => buildDocumentsFromProjectEntry(entry));
-	}, [data, excludeProjectIds]);
+	}, [data, excluded]);
 
 	const status: AllProjectsTaskSearchIndexStatus = isError ? "error" : isLoading ? "loading" : data ? "ready" : "idle";
 

@@ -4,6 +4,7 @@ import {
 	resolveAggregatedTaskConversationActivityObservation,
 } from "@runtime-agent-conversation-activity-observation";
 import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId as isPeerProject } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -17,8 +18,15 @@ import {
 	type TaskSpotlightSearchResultRowFieldId,
 	type TaskSpotlightSearchResultRowFieldVisibility,
 } from "@/components/task-spotlight-search-result-row-field-visibility";
+import type { OpenTaskInProject } from "@/hooks/use-cross-project-task-open-in-project";
 import { useTaskSpotlightSearchActiveResultIndex } from "@/hooks/use-task-spotlight-search-active-result-index";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
+import {
+	buildSpotlightDeviceIndex,
+	resolveSpotlightAliasMatches,
+	type SpotlightDeviceSource,
+	type SpotlightTaskNotice,
+} from "@/search/spotlight-device-tasks";
 import {
 	buildTaskBoardSearchDocuments,
 	DEFAULT_TASK_SEARCH_MATCHED_TEXT_FIELD_SCOPE,
@@ -53,6 +61,7 @@ import {
 	type TaskSessionActivityFilterCategory,
 } from "@/task-filtering/task-filter-selection";
 import type { BoardColumnId, BoardData } from "@/types";
+import { isProjectReadableForTaskDiscovery } from "@/utils/peer-task-claim-card-presentation";
 import { useJsonLocalStorageValue, useRawLocalStorageValue } from "@/utils/react-use";
 
 export type TaskSpotlightCrossProjectStatus = AllProjectsTaskSearchIndexStatus;
@@ -110,13 +119,15 @@ const NOW_REFRESH_INTERVAL_MS = 30_000;
 
 /** 一行结果在渲染时需要、但不在搜索文档里的那些东西（全部来自会话叠加层 + agent 目录）。 */
 export interface TaskSpotlightSearchResultRowDisplayContext {
+	deviceName?: string;
+	notice?: SpotlightTaskNotice;
 	effectiveAgentId: RuntimeAgentId | null;
 	agentLabel: string | null;
 	sessionActivity: CardSessionActivity | null;
 	agentConversationProgressAtEpochMs: number | null;
 }
 
-export interface UseTaskSpotlightSearchControllerInput {
+export interface UseTaskSpotlightSearchControllerInput extends SpotlightDeviceSource {
 	board: BoardData;
 	currentProjectId: string | null;
 	currentProjectName: string | null;
@@ -134,10 +145,7 @@ export interface UseTaskSpotlightSearchControllerInput {
 	crossProjectWorkspaceId: string | null;
 	// 跨项目结果中需剔除的项目（当前项目——实时 board 流更新鲜；以及不可用项目）。
 	crossProjectExcludeProjectIds: ReadonlySet<string>;
-	onOpenTaskInProject: (projectId: string, taskId: string) => void;
-	// 只在「已迁出」入口出现、不进普通搜索的卡（已有认领接续卡的来源卡；当前项目与跨项目索引都按它过滤）。
-	// 键见 formatTaskIncarnationKeyInUnifiedBoard（workspace + 任务号 + 代次）。
-	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance?: ReadonlySet<string>;
+	onOpenTaskInProject: OpenTaskInProject;
 }
 
 export interface TaskSpotlightSearchController {
@@ -166,6 +174,11 @@ export interface TaskSpotlightSearchController {
 	availableFilterValues: TaskFilterControlsAvailableValues;
 	fieldVisibility: TaskSpotlightSearchResultRowFieldVisibility;
 	toggleFieldVisibility: (fieldId: TaskSpotlightSearchResultRowFieldId, isVisible: boolean) => void;
+	includeOtherDevices: boolean;
+	setIncludeOtherDevices: (value: boolean) => void;
+	hasOtherDevices: boolean;
+	unavailableDeviceNames: string[];
+	isTaskLookupUnavailable: boolean;
 	includeOtherProjects: boolean;
 	setIncludeOtherProjects: (value: boolean) => void;
 	crossProjectStatus: TaskSpotlightCrossProjectStatus;
@@ -205,6 +218,7 @@ function buildDocumentsSignature(documents: readonly TaskBoardSearchDocument[]):
 			[
 				doc.taskId,
 				doc.columnId,
+				doc.closureOutcome ?? "",
 				doc.title,
 				doc.prompt,
 				doc.taskCreatedAtEpochMs,
@@ -338,7 +352,10 @@ export function useTaskSpotlightSearchController({
 	crossProjectWorkspaceId,
 	crossProjectExcludeProjectIds,
 	onOpenTaskInProject,
-	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance,
+	projects,
+	entriesInProjects,
+	localPersistentKanbanInstanceId,
+	peerClaimEvidence,
 }: UseTaskSpotlightSearchControllerInput): TaskSpotlightSearchController {
 	const [isOpen, setIsOpen] = useState(false);
 	const [query, setQuery] = useState("");
@@ -348,6 +365,14 @@ export function useTaskSpotlightSearchController({
 	);
 	const [filterSelection, setFilterSelection] = useState<TaskFilterSelection>(EMPTY_TASK_FILTER_SELECTION);
 	const [includeOtherProjects, setIncludeOtherProjects] = useState(false);
+	const [includeOtherDevices, setIncludeOtherDevices] = useState(true);
+	const taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance = peerClaimEvidence.sourceKeys;
+	const byId = useMemo(() => new Map(projects.map((project) => [project.id, project])), [projects]);
+	const current = currentProjectId ? byId.get(currentProjectId) : undefined;
+	const canUseBoard =
+		isCurrentProjectBoardHydrated &&
+		(current ? isProjectReadableForTaskDiscovery(current) : !currentProjectId || !isPeerProject(currentProjectId));
+
 	const [nowEpochMs, setNowEpochMs] = useState(() => Date.now());
 
 	useEffect(() => {
@@ -434,7 +459,7 @@ export function useTaskSpotlightSearchController({
 
 	const stableDocumentsCacheRef = useRef<StableDocumentsCache>({ signature: "", documents: [] });
 	const currentProjectDocuments = useMemo(() => {
-		if (!isOpen || !currentProjectId || !isCurrentProjectBoardHydrated) {
+		if (!isOpen || !currentProjectId || !canUseBoard) {
 			return EMPTY_DOCUMENTS;
 		}
 		const nextDocuments = buildTaskBoardSearchDocuments(board, {
@@ -453,11 +478,12 @@ export function useTaskSpotlightSearchController({
 		board,
 		currentProjectId,
 		currentProjectName,
-		isCurrentProjectBoardHydrated,
+		canUseBoard,
 		taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance,
 	]);
 
 	// 跨项目索引可能是在迁出之前读到的（弹层开着时不刷新）：同样按「已有接续卡的来源卡」过滤。
+	const previousFilteredDocuments = useRef<readonly TaskBoardSearchDocument[]>(EMPTY_DOCUMENTS);
 	const crossProjectDocuments = useMemo(() => {
 		const documents = crossProjectIndex.documents;
 		if (!taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance?.size) return documents;
@@ -471,14 +497,77 @@ export function useTaskSpotlightSearchController({
 					),
 				),
 		);
-		return kept.length === documents.length ? documents : kept;
+		if (kept.length === documents.length) return documents;
+		const previous = previousFilteredDocuments.current;
+		if (previous.length === kept.length && kept.every((document, index) => document === previous[index]))
+			return previous;
+		previousFilteredDocuments.current = kept;
+		return kept;
 	}, [crossProjectIndex.documents, taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance]);
-	const documents = useMemo(() => {
+	const hiddenLocalDocuments = useMemo(
+		() =>
+			includeOtherProjects && crossProjectDocuments.length !== crossProjectIndex.documents.length
+				? crossProjectIndex.documents.filter((doc) =>
+						taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance.has(
+							formatTaskIncarnationKeyInUnifiedBoard(doc.projectId, doc.taskId, doc.taskCreatedAtEpochMs),
+						),
+					)
+				: EMPTY_DOCUMENTS,
+		[
+			includeOtherProjects,
+			crossProjectDocuments,
+			crossProjectIndex.documents,
+			taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance,
+		],
+	);
+	const fullDocuments = useMemo(() => {
 		if (!includeOtherProjects || crossProjectDocuments.length === 0) {
 			return currentProjectDocuments;
 		}
 		return [...currentProjectDocuments, ...crossProjectDocuments];
 	}, [includeOtherProjects, currentProjectDocuments, crossProjectDocuments]);
+
+	const previousSummaries = useRef(new Map<string, TaskBoardSearchDocument>());
+	const deviceIndex = useMemo(() => {
+		if (!isOpen) return null;
+		return buildSpotlightDeviceIndex({
+			projects,
+			entriesInProjects,
+			localPersistentKanbanInstanceId,
+			peerClaimEvidence,
+			currentProjectId,
+			hydratedBoard: canUseBoard ? board : null,
+			currentProjectName,
+			hiddenLocalDocuments,
+			fullDocuments,
+			includeOtherProjects,
+			includeOtherDevices,
+			previous: previousSummaries.current,
+		});
+	}, [
+		isOpen,
+		projects,
+		entriesInProjects,
+		localPersistentKanbanInstanceId,
+		peerClaimEvidence,
+		currentProjectId,
+		canUseBoard,
+		currentProjectName,
+		hiddenLocalDocuments,
+		board,
+		fullDocuments,
+		includeOtherProjects,
+		includeOtherDevices,
+	]);
+	useEffect(() => {
+		previousSummaries.current = deviceIndex?.summaries ?? new Map();
+	}, [deviceIndex]);
+	const documents = deviceIndex?.documents ?? fullDocuments;
+	const hasQuery = normalizeSearchQuery(query).length > 0;
+	const matchDocuments = useMemo(
+		() => (hasQuery && deviceIndex?.aliases.size ? [...documents, ...deviceIndex.aliases.keys()] : documents),
+		[hasQuery, documents, deviceIndex],
+	);
 
 	// ── 会话叠加层（同 documents 一样做内容签名稳定化） ──────────────────────────────────────
 	const stableTaskSessionOverlayCacheRef = useRef<StableTaskSessionOverlayCache>({
@@ -504,12 +593,12 @@ export function useTaskSpotlightSearchController({
 	 */
 	const resolveTaskSessionOverlayEntry = useCallback(
 		(document: TaskBoardSearchDocument): TaskSessionOverlayEntry | null => {
-			if (!isCurrentProjectBoardHydrated || document.projectId !== currentProjectId) {
+			if (!canUseBoard || document.projectId !== currentProjectId || deviceIndex?.notices.get(document)?.action) {
 				return null;
 			}
 			return taskSessionOverlayByTaskId.get(document.taskId) ?? null;
 		},
-		[currentProjectId, isCurrentProjectBoardHydrated, taskSessionOverlayByTaskId],
+		[currentProjectId, canUseBoard, taskSessionOverlayByTaskId, deviceIndex],
 	);
 
 	/**
@@ -518,12 +607,14 @@ export function useTaskSpotlightSearchController({
 	 */
 	const resolveAgentConversationProgressAtEpochMs = useCallback(
 		(document: TaskBoardSearchDocument): number | null => {
-			if (!isCurrentProjectBoardHydrated || document.projectId !== currentProjectId) {
-				return document.crossProjectAgentConversationProgressAtEpochMs;
+			const target = deviceIndex?.aliases.get(document) ?? document;
+			if (deviceIndex?.notices.get(target)?.action) return null;
+			if (!canUseBoard || target.projectId !== currentProjectId) {
+				return deviceIndex?.progress.get(target) ?? target.crossProjectAgentConversationProgressAtEpochMs;
 			}
-			return resolveTaskSessionOverlayEntry(document)?.agentConversationProgressAtEpochMs ?? null;
+			return resolveTaskSessionOverlayEntry(target)?.agentConversationProgressAtEpochMs ?? null;
 		},
-		[currentProjectId, isCurrentProjectBoardHydrated, resolveTaskSessionOverlayEntry],
+		[currentProjectId, canUseBoard, resolveTaskSessionOverlayEntry, deviceIndex],
 	);
 
 	/**
@@ -549,28 +640,49 @@ export function useTaskSpotlightSearchController({
 
 	const resolveResultRowDisplayContext = useCallback(
 		(document: TaskBoardSearchDocument): TaskSpotlightSearchResultRowDisplayContext => {
+			const notice = deviceIndex?.notices.get(document);
 			const overlayEntry = resolveTaskSessionOverlayEntry(document);
 			const effectiveAgentId = resolveEffectiveAgentId(document);
 			return {
+				deviceName: byId.get(document.projectId)?.owningPeerKanbanInstance?.displayName,
+				notice,
 				effectiveAgentId,
 				agentLabel: effectiveAgentId ? (getRuntimeAgentCatalogEntry(effectiveAgentId)?.label ?? null) : null,
 				sessionActivity: overlayEntry?.sessionActivity ?? null,
 				agentConversationProgressAtEpochMs: resolveAgentConversationProgressAtEpochMs(document),
 			};
 		},
-		[resolveAgentConversationProgressAtEpochMs, resolveEffectiveAgentId, resolveTaskSessionOverlayEntry],
+		[
+			resolveAgentConversationProgressAtEpochMs,
+			resolveEffectiveAgentId,
+			resolveTaskSessionOverlayEntry,
+			byId,
+			deviceIndex,
+		],
 	);
 
-	const { isSearchActive, isBrowsingAllTasksWithoutQuery, orderedResults, effectiveSortOrder, semanticSearchStatus } =
-		useTaskBoardSearch({
-			documents,
-			query,
-			mode,
-			matchedTextFieldScope,
-			sortOrder,
-			resolveAgentConversationProgressAtEpochMs,
-			isBrowsingAllTasksWithoutQueryEnabled: isOpen,
-		});
+	const {
+		isSearchActive,
+		isBrowsingAllTasksWithoutQuery,
+		orderedResults: matchedResults,
+		effectiveSortOrder,
+		semanticSearchStatus,
+	} = useTaskBoardSearch({
+		documents: matchDocuments,
+		semanticDocuments: fullDocuments,
+		query,
+		mode,
+		matchedTextFieldScope,
+		sortOrder,
+		resolveAgentConversationProgressAtEpochMs,
+		isBrowsingAllTasksWithoutQueryEnabled: isOpen,
+	});
+
+	const orderedResults = useMemo(() => {
+		if (!deviceIndex) return matchedResults;
+		const merged = resolveSpotlightAliasMatches(matchedResults, deviceIndex.aliases);
+		return deviceIndex.deleted.size ? merged.filter((row) => !deviceIndex.deleted.has(row.document)) : merged;
+	}, [deviceIndex, matchedResults]);
 
 	// 过滤放在搜索**之后**：过滤条件是用户随手改的 scope，改它不该触发语义索引重建。
 	// 时间窗为 any 时把 now 钉成 0：这一维度此时根本不读它，钉住可以让 nowEpochMs 每 30s 的跳动
@@ -589,7 +701,9 @@ export function useTaskSpotlightSearchController({
 					agentId: resolveEffectiveAgentId(result.document),
 					taskLastModifiedAtEpochMs: result.document.taskLastModifiedAtEpochMs,
 					sessionActivityCategory:
-						isCurrentProjectBoardHydrated && result.document.projectId === currentProjectId
+						canUseBoard &&
+						result.document.projectId === currentProjectId &&
+						!deviceIndex?.notices.get(result.document)?.action
 							? (resolveTaskSessionOverlayEntry(result.document)?.sessionActivityCategory ?? "no_live_session")
 							: null,
 				}),
@@ -598,7 +712,8 @@ export function useTaskSpotlightSearchController({
 			currentProjectId,
 			filterEvaluationNowEpochMs,
 			filterSelection,
-			isCurrentProjectBoardHydrated,
+			canUseBoard,
+			deviceIndex,
 			orderedResults,
 			resolveEffectiveAgentId,
 			resolveTaskSessionOverlayEntry,
@@ -620,7 +735,11 @@ export function useTaskSpotlightSearchController({
 		const agentIds = new Set<RuntimeAgentId>();
 		for (const document of documents) {
 			if (!projectNameById.has(document.projectId)) {
-				projectNameById.set(document.projectId, document.projectName);
+				const device = byId.get(document.projectId)?.owningPeerKanbanInstance;
+				projectNameById.set(
+					document.projectId,
+					device ? `${device.displayName} · ${document.projectName}` : document.projectName,
+				);
 			}
 			const agentId = resolveEffectiveAgentId(document);
 			if (agentId) {
@@ -638,7 +757,7 @@ export function useTaskSpotlightSearchController({
 				label: getRuntimeAgentCatalogEntry(agentId)?.label ?? agentId,
 			})),
 		};
-	}, [documents, resolveEffectiveAgentId]);
+	}, [documents, resolveEffectiveAgentId, byId]);
 
 	// 选中行的收敛与导航（含「纯实时重排时选中行跟着同一个任务走」）见该 hook 的注释。
 	// `results` 来自 `filterApplication.filteredRows`，其依赖含会话叠加层——当前项目有 agent 在产出时，
@@ -655,7 +774,17 @@ export function useTaskSpotlightSearchController({
 			mode,
 			matchedTextFieldScope,
 			effectiveSortOrder,
+			includeOtherDevices,
+			includeOtherProjects,
 			normalizeSearchQuery(query),
+			JSON.stringify([
+				[...filterSelection.selectedStageColumnIds],
+				[...filterSelection.selectedProjectIds],
+				[...filterSelection.selectedAgentIds],
+				[...filterSelection.selectedSessionActivityCategories],
+				[...(filterSelection.selectedClosureOutcomes ?? [])],
+				filterSelection.lastModifiedWindow,
+			]),
 		].join("\u0001"),
 	});
 
@@ -663,9 +792,8 @@ export function useTaskSpotlightSearchController({
 		if (!canOpen) {
 			return;
 		}
-		if (isBoardScopeAllProjectsSelected) {
-			setIncludeOtherProjects(true);
-		}
+		setIncludeOtherProjects(isBoardScopeAllProjectsSelected);
+		setIncludeOtherDevices(true);
 		setQuery("");
 		setActiveIndex(-1);
 		setIsOpen(true);
@@ -687,9 +815,8 @@ export function useTaskSpotlightSearchController({
 			if (!canOpen) {
 				return false;
 			}
-			if (isBoardScopeAllProjectsSelected) {
-				setIncludeOtherProjects(true);
-			}
+			setIncludeOtherProjects(isBoardScopeAllProjectsSelected);
+			setIncludeOtherDevices(true);
 			setQuery("");
 			setActiveIndex(-1);
 			return true;
@@ -699,15 +826,19 @@ export function useTaskSpotlightSearchController({
 	const openResultAt = useCallback(
 		(index: number) => {
 			const result = results[index];
-			if (!result) {
-				return;
-			}
+			if (!result) return;
+			const { projectId, taskId, taskCreatedAtEpochMs } = result.document;
+			const project = byId.get(projectId);
+			if (project ? !isProjectReadableForTaskDiscovery(project) : isPeerProject(projectId)) return;
+			const action = deviceIndex?.notices.get(result.document)?.action;
+			if (action === "unavailable") return;
 			rememberSearchQuery(latestQueryRef.current);
 			setIsOpen(false);
 			setQuery("");
-			onOpenTaskInProject(result.document.projectId, result.document.taskId);
+			if (action) onOpenTaskInProject(projectId, taskId, taskCreatedAtEpochMs, action);
+			else onOpenTaskInProject(projectId, taskId, taskCreatedAtEpochMs);
 		},
-		[results, onOpenTaskInProject, rememberSearchQuery],
+		[results, onOpenTaskInProject, rememberSearchQuery, byId, deviceIndex],
 	);
 
 	const openActiveResult = useCallback(() => {
@@ -739,6 +870,13 @@ export function useTaskSpotlightSearchController({
 		availableFilterValues,
 		fieldVisibility,
 		toggleFieldVisibility,
+		includeOtherDevices,
+		setIncludeOtherDevices,
+		hasOtherDevices: projects.some((project) => !!project.owningPeerKanbanInstance),
+		unavailableDeviceNames: deviceIndex?.unavailableDeviceNames ?? [],
+		isTaskLookupUnavailable:
+			!!(currentProjectId && isPeerProject(currentProjectId)) ||
+			[...filterSelection.selectedProjectIds].some(isPeerProject),
 		includeOtherProjects,
 		setIncludeOtherProjects,
 		crossProjectStatus: crossProjectIndex.status,

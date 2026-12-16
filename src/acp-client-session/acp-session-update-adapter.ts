@@ -7,11 +7,13 @@ import { projectUniqueNativeInProgressWorkPhaseGoal } from "../core/agent-curren
 //     三元组，否则撞 api-contract 的 superRefine 共生护栏。
 //  2. 任何构造 entry 的地方都要过 applySessionFacets 重新 stamp，不能只 spread 默认 summary。
 //  3. 「只推进存活度」的事件必须显式带上当前实质戳，否则会把卡片的「agent 上次响应」刷成「刚刚」。
-import type {
-	RuntimeActiveBackgroundWorkSummary,
-	RuntimeAgentId,
-	RuntimeEffectiveAgentConversationActivityKind,
-	RuntimeTaskSessionSummary,
+import {
+	MAX_AGENT_NATIVE_PLAN_ENTRIES,
+	type RuntimeActiveBackgroundWorkSummary,
+	type RuntimeAgentId,
+	type RuntimeAgentNativePlanEntry,
+	type RuntimeEffectiveAgentConversationActivityKind,
+	type RuntimeTaskSessionSummary,
 } from "../core/api-contract";
 import { isParkedAwaitingDispatchedBackgroundWork, resolveSessionFacets } from "../core/session-activity";
 import { recordTaskAgentConversationModelTokenUsageCumulativeSnapshotToJournal } from "../diagnostics/task-agent-conversation-model-token-usage-journal-recorder";
@@ -221,6 +223,30 @@ function buildToolCallMessageContent(
 	return sections.join("\n\n");
 }
 
+function normalizeAcpPlanEntriesForSnapshot(
+	entries: ReadonlyArray<{ content: string; status: string; priority: string }>,
+): RuntimeAgentNativePlanEntry[] {
+	const normalized: RuntimeAgentNativePlanEntry[] = [];
+	for (const entry of entries) {
+		if (normalized.length >= MAX_AGENT_NATIVE_PLAN_ENTRIES) break;
+		const content = entry.content.replace(/\s+/gu, " ").trim().slice(0, 200);
+		if (!content) continue;
+		const status =
+			entry.status === "in_progress" ||
+			entry.status === "completed" ||
+			entry.status === "cancelled" ||
+			entry.status === "pending"
+				? entry.status
+				: "pending";
+		const priority =
+			entry.priority === "high" || entry.priority === "medium" || entry.priority === "low"
+				? entry.priority
+				: undefined;
+		normalized.push({ content, status, ...(priority ? { priority } : {}) });
+	}
+	return normalized;
+}
+
 function applyPlan(
 	context: AcpSessionUpdateContext,
 	entries: ReadonlyArray<{ content: string; status: string; priority: string }>,
@@ -232,21 +258,29 @@ function applyPlan(
 		resolveSessionFacets(context.entry.summary).turnOwner === "agent"
 	) {
 		const goalText = projectUniqueNativeInProgressWorkPhaseGoal(entries);
+		const observedAt = Math.max(now(), (context.entry.summary.agentCurrentWorkPhaseGoalInvalidatedAt ?? 0) + 1);
+		const snapshotEntries = normalizeAcpPlanEntriesForSnapshot(entries);
 		context.emitSummary(
 			updateAcpSummary(context.entry, {
 				agentNativeCurrentWorkPhaseGoal: goalText
 					? {
 							goalText,
 							source: "acp_structured_plan",
-							updatedAt: Math.max(
-								now(),
-								(context.entry.summary.agentCurrentWorkPhaseGoalInvalidatedAt ?? 0) + 1,
-							),
+							updatedAt: observedAt,
 							owningNativeConversationSessionId: nativeSessionId,
 							owningKanbanTaskConversationSessionId: context.taskId,
 							owningRuntimeSessionIncarnationId: context.entry.summary.runtimeSessionIncarnationId ?? null,
 						}
 					: null,
+				agentNativePlanSnapshot: {
+					source: "acp_structured_plan",
+					entries: snapshotEntries,
+					observedAt,
+					owningKanbanTaskConversationSessionId: context.taskId,
+					owningNativeConversationSessionId: nativeSessionId,
+					owningRuntimeSessionIncarnationId: context.entry.summary.runtimeSessionIncarnationId ?? null,
+					turnSequence: context.entry.summary.agentResponseGenerationTurnSequence,
+				},
 			}),
 		);
 	}

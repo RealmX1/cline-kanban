@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { registerBackupCommand } from "../../../src/commands/backup";
 import {
 	buildIsolatedGitBackupRefspecs,
+	createGitHubCliJsonOutputEnvironment,
 	GitBackupPublicExposureRefusedError,
 	inspectGitBackupRemoteVisibility,
 	isLocalFilesystemGitRemoteUrl,
@@ -14,6 +15,16 @@ import {
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 describe("git-private-backup-mirror 私有仓可见性硬门禁与命名空间隔离", () => {
+	it("调 gh 读 JSON 时强制关闭宿主环境里的颜色输出，避免可见性被误判为未知", () => {
+		const environment = createGitHubCliJsonOutputEnvironment({
+			PATH: "/usr/bin",
+			CLICOLOR_FORCE: "1",
+			FORCE_COLOR: "3",
+			GH_FORCE_TTY: "1",
+		});
+		expect(environment).toEqual({ PATH: "/usr/bin", CLICOLOR_FORCE: "0", NO_COLOR: "1" });
+	});
+
 	it("正确解析 GitHub SSH 与 HTTPS 远端仓库 slug", () => {
 		expect(parseGitHubRepositorySlugFromRemoteUrl("git@github.com:org/private-backup.git")).toBe(
 			"org/private-backup",
