@@ -249,3 +249,8 @@ export async function attachTaskCommitCoverageInCurrentDeploymentToMetadata(inpu
 		return { ...metadata, taskCommitCoverageInCurrentDeployment: summary };
 	});
 }
+
+/** 该项目当前活跃部署的源提交；没有部署记录或读不到时为 null。 */
+export async function readCurrentDeployedSourceCommitOfWorkspace(workspaceId: string): Promise<string | null> {
+	return (await readCurrentDeploymentOfWorkspace(workspaceId))?.deployedSourceCommit ?? null;
+}
