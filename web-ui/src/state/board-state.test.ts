@@ -788,6 +788,26 @@ describe("normalizeBoardData 的白名单铁律（水合后的 board 会被整�
 	// BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION 处失败；登记后把它也填进这里。
 	const fullyPopulatedRuntimeBoardCard: Required<RuntimeBoardCard> = {
 		backlogTaskStartReadinessConditionsText: "依赖落地后",
+		taskDeliveryObjectivePhases: [
+			{
+				phaseId: "phase-1",
+				title: "阶段 1",
+				status: "active",
+				objectives: [
+					{
+						objectiveId: "obj-1",
+						title: "完成部署",
+						status: "open",
+						writerRole: "worker",
+						createdAt: 1,
+						updatedAt: 2,
+					},
+				],
+				createdAt: 1,
+				updatedAt: 2,
+				archivedAt: null,
+			},
+		],
 		backlogTaskCreationRepositoryBaseline: {
 			workspaceId: "test",
 			repositoryPath: "/test",

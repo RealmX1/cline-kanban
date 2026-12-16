@@ -164,11 +164,66 @@ function projectCompactTaskRecord(task: JsonRecord, options?: { summary?: boolea
 			preservedEstimatedCost = value;
 			continue;
 		}
+		if (key === "taskDeliveryObjectivePhases" && Array.isArray(value)) {
+			// 默认紧凑查询只返回活跃阶段摘要，不把已归档 Phase 或冗长明细灌入 Agent 上下文。
+			let activePhaseCount = 0;
+			let archivedPhaseCount = 0;
+			let activeTotal = 0;
+			let activeAchieved = 0;
+			let activeOpen = 0;
+			let activeBlocked = 0;
+			let activeUnknown = 0;
+			const activeOpenTitles: string[] = [];
+			for (const rawPhase of value) {
+				if (!isPlainObject(rawPhase)) continue;
+				if (rawPhase.status === "archived") {
+					archivedPhaseCount += 1;
+					continue;
+				}
+				activePhaseCount += 1;
+				const objectives = Array.isArray(rawPhase.objectives) ? rawPhase.objectives : [];
+				for (const rawObj of objectives) {
+					if (!isPlainObject(rawObj)) continue;
+					activeTotal += 1;
+					if (rawObj.status === "achieved") activeAchieved += 1;
+					else if (rawObj.status === "open") {
+						activeOpen += 1;
+						if (!options?.summary && typeof rawObj.title === "string" && activeOpenTitles.length < 6) {
+							activeOpenTitles.push(rawObj.title);
+						}
+					} else if (rawObj.status === "blocked") {
+						activeBlocked += 1;
+						if (!options?.summary && typeof rawObj.title === "string" && activeOpenTitles.length < 6) {
+							activeOpenTitles.push(`[阻塞] ${rawObj.title}`);
+						}
+					} else if (rawObj.status === "unknown") {
+						activeUnknown += 1;
+						if (!options?.summary && typeof rawObj.title === "string" && activeOpenTitles.length < 6) {
+							activeOpenTitles.push(`[未知] ${rawObj.title}`);
+						}
+					}
+				}
+			}
+			if (activePhaseCount > 0 || archivedPhaseCount > 0) {
+				cleaned.activeDeliveryObjectiveSummary = {
+					activePhaseCount,
+					archivedPhaseCount,
+					activeTotal,
+					activeAchieved,
+					activeOpen,
+					activeBlocked,
+					...(activeUnknown > 0 ? { activeUnknown } : {}),
+					...(activeOpenTitles.length > 0 ? { remainingTitles: activeOpenTitles } : {}),
+				};
+			}
+			continue;
+		}
 		if (key === "session" && isPlainObject(value)) {
 			const cleanedSession: JsonRecord = {};
 			let preservedProgressEntries: unknown[] | undefined;
 			for (const [sessionKey, sessionValue] of Object.entries(value)) {
 				if (COMPACT_TASK_SESSION_OMIT_KEYS.has(sessionKey)) continue;
+				if (sessionKey === "agentNativePlanSnapshot") continue;
 				if (sessionKey === "agentWorkProgressEntries") {
 					if (!options?.summary && Array.isArray(sessionValue) && sessionValue.length > 0) {
 						preservedProgressEntries = sessionValue;

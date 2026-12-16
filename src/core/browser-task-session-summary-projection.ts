@@ -13,6 +13,7 @@ export function projectTaskSessionSummaryForLocalBrowserAction(
 	const {
 		agentSessionForkReplayLaunchArguments: _launchArguments,
 		sessionSystemPromptSnapshot: _systemPrompt,
+		agentNativePlanSnapshot: _nativePlanSnapshot,
 		...browserSummary
 	} = summary;
 	return browserSummary;
@@ -51,6 +52,7 @@ export function preserveRuntimeOnlySessionFieldsFromSameGeneration(
 const TASK_SESSION_LAUNCH_DETAILS_FIELD_NAMES = new Set([
 	"agentSessionForkReplayLaunchArguments",
 	"sessionSystemPromptSnapshot",
+	"agentNativePlanSnapshot",
 ]);
 const RUNTIME_ONLY_TASK_SESSION_SUMMARY_FIELD_NAMES = new Set([
 	...TASK_SESSION_LAUNCH_DETAILS_FIELD_NAMES,

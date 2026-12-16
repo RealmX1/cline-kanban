@@ -72,6 +72,7 @@ import { TaskCardSummaryMetadata } from "@/components/task-card-summary-metadata
 import { TaskClosureSummaryAndHistory } from "@/components/task-closure-summary-and-history";
 import { useTaskCommentsDialog } from "@/components/task-comments-dialog-provider";
 import { TaskExternalWorkflowRunReference } from "@/components/task-external-workflow-run-reference";
+import { TaskLongRunningProgressPreviewButton } from "@/components/task-long-running-progress-preview-button";
 import { TaskOriginalPromptDialog } from "@/components/task-original-prompt-dialog";
 import { TaskPromptSubmissionAcceptanceNotice } from "@/components/task-prompt-submission-acceptance-notice";
 import { TaskRelatedTasksPreviewButton } from "@/components/task-related-tasks-preview-button";
@@ -90,6 +91,7 @@ import type {
 	RuntimeAgentId,
 	RuntimeInitiative,
 	RuntimeTaskConversationSessionActivityObservation,
+	RuntimeTaskLongRunningProgressDigest,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
 import {
@@ -104,6 +106,7 @@ import { getTaskAutoReviewCancelButtonLabel } from "@/types";
 import type { TaskCardMoveIntoDoneRequestHandler } from "@/types/task-card-move-into-done-request";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { formatPathForDisplay } from "@/utils/path-display";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 import { resolveTaskAgentSessionLaunchHistoryEvidence } from "@/utils/task-agent-session-launch-history-evidence";
 import { normalizePromptForDisplay, truncateTaskPromptLabel } from "@/utils/task-prompt";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
@@ -231,6 +234,8 @@ export interface TaskCardBodyCrossProjectTaskSwitcherRowElements {
 	isPresentedAsHoveredFromFirstFrame: boolean;
 	/** 分组外「当前聚焦任务」展开副本：单击卡体无导航动作，不展示手型指针、假标题按钮或 Backlog 批量勾选框。 */
 	isPassiveRowWithoutActivation?: boolean;
+	/** 跨项目精简行已携带的轻摘要，让右侧「进度」页签在首帧即可标出阻塞/后台状态。 */
+	longRunningProgressDigest?: RuntimeTaskLongRunningProgressDigest | null;
 }
 
 /**
@@ -910,6 +915,73 @@ export const TaskCardBody = memo(function TaskCardBody(
 			),
 		});
 	}
+	const localBoardCardProgressDigest: RuntimeTaskLongRunningProgressDigest | null =
+		crossProjectTaskSwitcherRowElements?.longRunningProgressDigest ??
+		(() => {
+			const phases = card.taskDeliveryObjectivePhases ?? [];
+			let activeTotal = 0;
+			let activeAchieved = 0;
+			let activeOpen = 0;
+			let activeBlocked = 0;
+			let archivedPhases = 0;
+			for (const phase of phases) {
+				if (phase.status === "archived") {
+					archivedPhases += 1;
+					continue;
+				}
+				for (const obj of phase.objectives) {
+					activeTotal += 1;
+					if (obj.status === "achieved") activeAchieved += 1;
+					else if (obj.status === "open") activeOpen += 1;
+					else if (obj.status === "blocked") activeBlocked += 1;
+				}
+			}
+			const autoCont = sessionSummary?.automaticAgentFailureContinuation;
+			const isBlocked =
+				activeBlocked > 0 ||
+				autoCont?.phase === "failed" ||
+				autoCont?.phase === "expired" ||
+				sessionFacets?.userTurnKind === "permission";
+			const isWarning =
+				!isBlocked &&
+				(autoCont?.phase === "waiting_backoff" ||
+					autoCont?.phase === "waiting_machine_evidence" ||
+					sessionFacets?.userTurnKind === "plan_review" ||
+					sessionFacets?.userTurnKind === "question" ||
+					sessionFacets?.userTurnKind === "needs_input");
+			const isWaiting = !isBlocked && !isWarning && Boolean(sessionSummary?.awaitingDispatchedBackgroundWork);
+			if (activeTotal === 0 && archivedPhases === 0 && !isBlocked && !isWarning && !isWaiting) return null;
+			return {
+				t: activeTotal,
+				a: activeAchieved,
+				o: activeOpen,
+				b: activeBlocked,
+				ar: archivedPhases,
+				bg: sessionSummary?.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds?.length ?? 0,
+				dv: 0,
+				s: isBlocked ? "blocked" : isWarning ? "warning" : isWaiting ? "waiting" : "none",
+				h: null,
+				lp: null,
+				u: false,
+			};
+		})();
+	const taskLongRunningProgressPreviewShortcut =
+		!historicalContext && !isRelatedTaskPreviewCopy ? (
+			<TaskLongRunningProgressPreviewButton
+				workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
+				taskId={card.id}
+				taskIncarnationCreatedAtEpochMs={card.createdAt}
+				taskCardUpdatedAt={card.updatedAt}
+				deliveryObjectivePhases={card.taskDeliveryObjectivePhases}
+				progressDigest={localBoardCardProgressDigest}
+				canMutateObjectives={
+					!isOwnedByAnotherKanbanInstance &&
+					!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card) &&
+					columnId !== "trash"
+				}
+				refreshSignal={`${sessionSummary?.updatedAt ?? 0}:${card.updatedAt}`}
+			/>
+		) : null;
 	const relatedTasksPreviewShortcut =
 		!historicalContext && !isRelatedTaskPreviewCopy ? (
 			<TaskRelatedTasksPreviewButton
@@ -1675,6 +1747,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 					cardElementRef={taskStickers.cardElementRef}
 					isCardActive={isHoverPresentationShown || isPromptViewerOpen}
 				>
+					{taskLongRunningProgressPreviewShortcut}
 					{postDeployVerificationEntryNavigationShortcut}
 					{relatedTasksPreviewShortcut}
 				</TaskCardSideAttachments>

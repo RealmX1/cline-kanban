@@ -38,6 +38,7 @@ import {
 	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskAgentSessionInitializationSchema,
 	runtimeTaskConversationModeSchema,
+	runtimeTaskDeliveryObjectivePhaseSchema,
 	runtimeTaskPeerInstanceOwnershipTransferSchema,
 	runtimeTaskStickerEntrySchema,
 	taskClosureOperationProgressSchema,
@@ -255,6 +256,7 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	title: true,
 	taskNameVersion: true,
 	taskDescription: true,
+	taskDeliveryObjectivePhases: true,
 	backlogTaskStartReadinessConditionsText: true,
 	backlogTaskCreationRepositoryBaseline: true,
 	backlogTaskStartReadinessReview: true,
@@ -444,6 +446,14 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 				}
 			: {}),
 		...(typeof card.taskDescription === "string" ? { taskDescription: card.taskDescription } : {}),
+		...(Array.isArray(card.taskDeliveryObjectivePhases)
+			? (() => {
+					const parsedPhases = runtimeTaskDeliveryObjectivePhaseSchema
+						.array()
+						.safeParse(card.taskDeliveryObjectivePhases);
+					return parsedPhases.success ? { taskDeliveryObjectivePhases: parsedPhases.data } : {};
+				})()
+			: {}),
 		backlogTaskStartReadinessConditionsText:
 			typeof card.backlogTaskStartReadinessConditionsText === "string"
 				? card.backlogTaskStartReadinessConditionsText
