@@ -119,9 +119,9 @@ kanban instance peer status                                       # 合并查看
 
 给 `kanban task` 的子命令加 `--instance <显示名|实例 ID> --project <所属实例上的 workspaceId>`。不带 `--instance` 时行为与以前完全一致。CLI 始终只连本机 runtime，由本机 runtime 转发。
 
-已支持：`get`、`list`、`conversation-session list|get`、`message`、`message-status`、`create`、`update`、`start`、`resume`、`shelve`、`unshelve`、`delete`（仅按 `--task-id` 删单卡且强制要求 `--expect-task-incarnation`，拒绝 `--column` 整列清空）。其余子命令带 `--instance` 会被明确拒绝——它们会在 CLI 进程里读写本机的项目状态文件。
+已支持：`get`、`list`、`conversation-session list|get`、`message`、`message-status`、`create`、`update`、`start`、`resume`、`shelve`、`unshelve`、`trash`（含 `done` / `close` 别名：仅按 `--task-id` 结案单卡，支持 `--expect-task-incarnation`、结构化结案与未勾项结案原因，拒绝 `--column` / `--preserve-path` / `--correct-existing`，严格遵守所属实例 PDV 门禁）、`delete`（仅按 `--task-id` 删单卡且强制要求 `--expect-task-incarnation`，拒绝 `--column` 整列清空）。其余子命令带 `--instance` 会被明确拒绝——它们会在 CLI 进程里读写本机的项目状态文件。
 
-- 写命令（`message`、`update`、`start`、`shelve`、`unshelve`）可以再带 `--expect-task-incarnation <createdAt>`，由所属实例核对创建代次：同号任务被删除重建后不会写到新卡上。
+- 写命令（`message`、`update`、`start`、`resume`、`shelve`、`unshelve`、`trash`、`delete`）可以再带 `--expect-task-incarnation <createdAt>`（`delete` 必填），由所属实例核对创建代次：同号任务被删除重建后不会写到新卡上。
 - `--project-path` 指本机项目，不能与 `--instance` 同给；`conversation-session` 必须显式给 `--task-id`（缺省值是本机当前任务）。
 - `update --instance` 拒绝指向本机文件或会话的值（`--prep-file-path`、`--parent-session-id`、`--agent-session-initialization-id`），清除（`inherit`）仍可以。
 - 每次跨机往返都按 CLI 剩余时间设上限，硬超时之前一定输出 JSON。结果不明时 `message` 与 `create` 先按原键查，确认没有才用同一个键重发；确定性的失败（参数、开关）直接报出，不重发。`create` 被权限拒绝时也先按原键查一次（回执丢失后被降成 `read` 仍能查到上次建好的卡）。
@@ -153,7 +153,7 @@ kanban task create --instance ws-b --project cline-kanban \
 - **数据源**：组里其他设备上的成员另读整板（`use-same-repository-member-boards-read-from-runtime.ts`，本机与远端成员均按项目摘要的变化提示去抖重读并有 15 秒低频兜底；单飞、过期应答丢弃、内容不变不重渲染、页面隐藏停读）。读到的整板在浏览器侧投影成跨项目条目，覆盖目录里的同名条目；**绝不写进会被整板保存的 `board`**。项目不可用时保留上一份；**所属实例撤销了本机的访问（`access_denied`）时不再显示那台设备的卡**，快照一并丢掉。这是浏览器侧读取，改由 hub 推送见文末。
 - **身份**：条目按 `(workspaceId, taskId)` 区分，同号的卡不撞；不再有复合 ID。
 - **项目 / 设备筛选**：原合成看板的设备筛选并入视图级的项目 / 设备筛选（排除集，作用于所有分区；单成员时隐藏；不能隐藏最后一个）。控件显示各设备的读取状态（读取中、读取失败显示上一份、暂不可读、只读）。
-- **其他设备的卡的动作**：与其他项目的卡同一套按卡、按 workspace 的服务端卡片动作（含确认框、进 Done 前的评论框与 PDV 预检，以及单卡永久删除——强制按任务 ID 与创建代次核对并在确认框标明目标设备，拒绝整列清空）；所属设备读不到、只给了 `read`、协议版本不一致或项目不可用时只读。单击非 Backlog 的卡会切到那台设备上的项目并打开这张卡，范围（同源组）不变、面板不翻转；Backlog 的卡原地打开编辑器。
+- **其他设备的卡的动作**：与其他项目的卡同一套按卡、按 workspace 的服务端卡片动作（含确认框、进 Done 前的评论框与**只读** PDV 预检——`operate` 档开放 3 个只读 PDV 查询供结案核对与填写未完成原因，禁勾选/增删/跑脚本，遇未升级的旧所属实例自动降级并由所属实例结案门禁权威裁决，以及单卡永久删除——强制按任务 ID 与创建代次核对并在确认框标明目标设备，拒绝整列清空）；所属设备读不到、只给了 `read`、协议版本不一致或项目不可用时只读。单击非 Backlog 的卡会切到那台设备上的项目并打开这张卡，范围（同源组）不变、面板不翻转；Backlog 的卡原地打开编辑器。
 - **已迁出**：组里另一台设备上已有激活的认领接续卡时，它记着的来源卡只进「已迁出」分区（与 All projects 同一判据，在 core）。
 - **多选发起**：在 Backlog 行上勾选，或按住 Shift / ⌘ / Ctrl 点行，可以在范围内跨项目、跨设备选中几张卡；底部操作条显示各设备选了几张，确认框逐台设备列出要发起的卡。当前项目的卡一次交给批量启动，其他项目与设备的卡逐张交给所属设备。只读、离线、迁移中与搁置的卡不能选；选择只在内存里，换范围即清空。每个选择记下选中那一刻卡的代次（`createdAt`），同号新卡不继承选择；卡离开可选集合即从选择里移除。
 - **已退役**（be8dd）：合成看板的复合 ID、兄弟卡组件、两种合成排序（交错 / 按设备分段）、按成员换算的拖拽落点、列级批量动作（Start all、永久删除整列）、跨设备在途冻结列表。
@@ -292,8 +292,8 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 - 同源组其他成员的整板改由 hub 推送（给状态流加「附加观看的 workspace」），现在是浏览器侧轮询；这些成员的浏览器端列自动流转只在打开那台设备的项目时运行（卡上的状态点仍按实际会话显示）。
 - 其他设备的卡的动作不叠乐观 overlay，行要等下一次读取才换分区。
 - 跨实例的交互轴关系（来访实例给所属实例的卡发消息、移列、改需求）不投影：仍只在所属实例的来访记录与账本里。跨实例建卡的来源关系（10d58）已投影。
-- 远端任务的完整关系图视图、PDV 执行与可视化面板（直接关联任务预览弹窗已支持跨实例只读转发；进 Done 仍走所属实例的门禁）。
-- `task message-cancel`、`trash` 等其余 CLI 子命令的 `--instance`。
+- 远端任务的完整关系图视图、顶栏常驻 PDV 面板与 PDV 勾选/脚本执行、以及可视化面板（直接关联任务预览弹窗与结案前只读 PDV 预检已支持跨实例转发；进 Done 仍走所属实例的权威门禁）。
+- `task message-cancel` 等其余 CLI 子命令的 `--instance`。
 - 任务执行权移交：由后续的「跨实例认领」承担，见 `docs/peer-kanban-instance-task-claim.md`（统一看板本身仍不移交执行权）。
 - 版本不一致时的细粒度降级：协议号不同时只放行握手与项目目录，不按 procedure 逐个兼容。
 

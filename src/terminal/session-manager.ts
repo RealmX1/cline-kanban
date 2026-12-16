@@ -11549,6 +11549,38 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return cloneSummary(summary);
 	}
 
+	applyNativePlanSnapshot(
+		taskId: string,
+		snapshot: RuntimeTaskSessionSummary["agentNativePlanSnapshot"],
+	): RuntimeTaskSessionSummary | null {
+		const entry = this.entries.get(taskId);
+		if (!entry) return null;
+		if (
+			snapshot &&
+			(snapshot.owningKanbanTaskConversationSessionId !== taskId ||
+				(snapshot.owningRuntimeSessionIncarnationId != null &&
+					snapshot.owningRuntimeSessionIncarnationId !== entry.summary.runtimeSessionIncarnationId) ||
+				(snapshot.owningNativeConversationSessionId !== null &&
+					snapshot.owningNativeConversationSessionId !==
+						entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId))
+		)
+			return null;
+		const existing = entry.summary.agentNativePlanSnapshot;
+		// 单调水位保护：同原生会话内迟到的旧事件（observedAt 更小）不得覆盖已保存的新计划。
+		if (
+			snapshot &&
+			existing &&
+			existing.owningKanbanTaskConversationSessionId === snapshot.owningKanbanTaskConversationSessionId &&
+			existing.owningNativeConversationSessionId === snapshot.owningNativeConversationSessionId &&
+			snapshot.observedAt < existing.observedAt
+		) {
+			return cloneSummary(entry.summary);
+		}
+		const summary = updateSummary(entry, { agentNativePlanSnapshot: snapshot ?? null });
+		this.emitSummary(summary);
+		return cloneSummary(summary);
+	}
+
 	invalidateCurrentWorkPhaseGoalAfterDeliveredUserPrompt(
 		taskId: string,
 		deliveredAt = now(),

@@ -21,7 +21,14 @@ import {
 	advanceAgentWorkProgress,
 	preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot,
 } from "../core/agent-work-progress";
-import { runtimeAutomaticAgentFailureContinuationActionRequestSchema } from "../core/api-contract";
+import {
+	type RuntimeMutateTaskDeliveryObjectivesRequest,
+	type RuntimeMutateTaskDeliveryObjectivesResponse,
+	type RuntimeTaskDeliveryObjectivePhase,
+	type RuntimeTaskLongRunningProgressSnapshotRequest,
+	type RuntimeTaskLongRunningProgressSnapshotResponse,
+	runtimeAutomaticAgentFailureContinuationActionRequestSchema,
+} from "../core/api-contract";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
 import { buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch } from "../core/task-card-field-patch-resolution";
 import {
@@ -30,6 +37,10 @@ import {
 	resolveObservedTaskConversationSessionContextSourceIdentity,
 	resolveRecordedTaskConversationSessionContextSource,
 } from "../core/task-conversation-session-context-source";
+import {
+	mutateTaskDeliveryObjectivePhases,
+	preservePersistedAgentNativePlanSnapshotAgainstStaleSnapshot,
+} from "../core/task-long-running-progress-projection";
 import {
 	createPendingTaskMessageInjectionRecord,
 	findTaskMessageInjectionRecord,
@@ -43,6 +54,7 @@ import {
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { reconcileAntigravityUserQuestionTranscriptForTask } from "../server/antigravity-user-question-transcript-reconciliation";
 import { reconcileCodexUserQuestionTranscriptForTask } from "../server/codex-user-question-transcript-reconciliation";
+import { buildTaskLongRunningProgressSnapshot } from "../server/task-long-running-progress-aggregator";
 import { assertTaskMainSessionHandoverExistingTargetBinding } from "../server/task-main-session-handover-existing-target";
 import {
 	assertTaskMainSessionHandoverCardCanExecute,
@@ -74,6 +86,7 @@ import { readCreationAgentDefaultModel } from "../terminal/creation-agent-defaul
 import { NonRetryableAgentSessionLaunchPreparationError } from "../terminal/non-retryable-agent-session-launch-preparation-error";
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
 import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
+import type { createWorkUnitRelationReadApi } from "./work-unit-relation-read-api";
 // Coordinates the runtime-side TRPC handlers used by the browser.
 // This is the main backend entrypoint for sessions, settings, git, and
 // workspace actions, but detailed Cline, terminal, and config behavior
@@ -292,7 +305,11 @@ import {
 } from "../task-name-suggestion/suggest-task-names-from-task-description";
 import { buildRuntimeConfigResponse, resolveAgentCommand } from "../terminal/agent-registry";
 import { isAgentUserQuestionSelectorDismissedAndTerminalInputBoxVisible } from "../terminal/agent-user-question-selector-dismissal-before-programmatic-answer-delivery";
-import type { TaskChatInputDeliveryOutcome, TerminalSessionManager } from "../terminal/session-manager";
+import {
+	reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess,
+	type TaskChatInputDeliveryOutcome,
+	type TerminalSessionManager,
+} from "../terminal/session-manager";
 import {
 	stashTaskTerminalInputBoxIntoPromptLibrary,
 	type TerminalInputBoxStashInitiator,
@@ -377,6 +394,9 @@ export interface CreateRuntimeApiDependencies {
 	) => Promise<void>;
 	getScopedTerminalManager: (scope: RuntimeTrpcWorkspaceScope) => Promise<TerminalSessionManager>;
 	getScopedAcpTaskSessionService: (scope: RuntimeTrpcWorkspaceScope) => Promise<AcpTaskSessionService>;
+	peekScopedTerminalManager?: (scope: RuntimeTrpcWorkspaceScope) => TerminalSessionManager | null;
+	peekScopedAcpTaskSessionService?: (scope: RuntimeTrpcWorkspaceScope) => AcpTaskSessionService | null;
+	getLocalInstanceDisplayName?: () => string | null;
 	resolveInteractiveShellCommand: () => { binary: string; args: string[] };
 	runCommand: (command: string, cwd: string) => Promise<RuntimeCommandRunResponse>;
 	broadcastTaskChatCleared?: (workspaceId: string, taskId: string) => void;
@@ -1656,12 +1676,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				)
 					throw new TRPCError({ code: "FORBIDDEN", message: "Task 或当前对话身份已失效。" });
 				if (
-					(input.taskTitle !== undefined || input.taskDescription !== undefined) &&
+					(input.taskTitle !== undefined ||
+						input.taskDescription !== undefined ||
+						(input.deliveryObjectiveMutations?.length ?? 0) > 0) &&
 					resolveMainTaskConversationSessionId(card) !== conversationId
 				)
 					throw new TRPCError({
 						code: "FORBIDDEN",
-						message: "旁支会话只能维护自己的进展，任务概况由主会话维护。",
+						message: "旁支会话只能维护自己的进展，任务概况与交付目标由主会话维护。",
 					});
 				const fingerprint = createHash("sha256")
 					.update(JSON.stringify([input, nativeId, conversationId]))
@@ -1677,15 +1699,45 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}
 				if (entries === summary.agentWorkProgressEntries)
 					return { board: state.board, value: summary, save: false };
-				if (
-					(input.taskTitle !== undefined || input.taskDescription !== undefined) &&
-					input.expectedTaskCardUpdatedAt !== card.updatedAt
-				)
+				const hasCardUpdate =
+					input.taskTitle !== undefined ||
+					input.taskDescription !== undefined ||
+					(input.deliveryObjectiveMutations?.length ?? 0) > 0;
+				if (hasCardUpdate && input.expectedTaskCardUpdatedAt !== card.updatedAt)
 					throw new TRPCError({
 						code: "CONFLICT",
 						message: "任务概况已被其他操作更新；请读取最新值，保留后来的修改后再更新。",
 					});
-				const board =
+				let nextPhases: RuntimeTaskDeliveryObjectivePhase[] | undefined;
+				if (input.deliveryObjectiveMutations?.length) {
+					const owningColumn = state.board.columns.find((col) => col.cards.some((c) => c.id === card.id));
+					if (owningColumn?.id === "trash") {
+						throw new TRPCError({ code: "FORBIDDEN", message: "Done 列任务卡为只读，不能修改跨轮交付目标。" });
+					}
+					try {
+						assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer(card);
+					} catch (error) {
+						throw new TRPCError({
+							code: "FORBIDDEN",
+							message: error instanceof Error ? error.message : "任务已迁出或处于认领围栏，拒绝修改交付目标。",
+						});
+					}
+					try {
+						nextPhases = mutateTaskDeliveryObjectivePhases(
+							card.taskDeliveryObjectivePhases,
+							input.deliveryObjectiveMutations,
+							"worker",
+							Date.now(),
+						);
+					} catch (error) {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: error instanceof Error ? error.message : "交付目标更新失败。",
+						});
+					}
+				}
+				const cardMutationTime = Math.max(Date.now(), card.updatedAt + 1);
+				let board: RuntimeBoardData =
 					input.taskTitle !== undefined || input.taskDescription !== undefined
 						? updateTask(
 								state.board,
@@ -1694,9 +1746,26 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									title: input.taskTitle,
 									taskDescription: input.taskDescription,
 								}),
-								Math.max(Date.now(), card.updatedAt + 1),
+								cardMutationTime,
 							).board
 						: state.board;
+				if (nextPhases !== undefined) {
+					board = {
+						...board,
+						columns: board.columns.map((column) => ({
+							...column,
+							cards: column.cards.map((candidate) =>
+								candidate.id === card.id
+									? {
+											...candidate,
+											taskDeliveryObjectivePhases: nextPhases,
+											updatedAt: Math.max(cardMutationTime, candidate.updatedAt),
+										}
+									: candidate,
+							),
+						})),
+					};
+				}
 				const next = { ...summary, agentWorkProgressEntries: entries };
 				return { board, sessions: { ...state.sessions, [conversationId]: next }, value: next };
 			});
@@ -1710,6 +1779,207 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				summary: summary ?? result.value,
 				taskMetadataReviewReminder:
 					"若已批准目标、范围或方案有变化，请按需同步 Task Name 与独立 Description；不因换阶段机械改名。",
+			};
+		},
+		getTaskLongRunningProgressSnapshot: async (
+			scope,
+			input: RuntimeTaskLongRunningProgressSnapshotRequest,
+			options?: {
+				workUnitRelationReadApi?: Pick<
+					ReturnType<typeof createWorkUnitRelationReadApi>,
+					"getDirectlyRelatedTaskPreviewPage"
+				>;
+			},
+		): Promise<RuntimeTaskLongRunningProgressSnapshotResponse> => {
+			const persistedState = await loadPersistedWorkspaceStateById(scope.workspaceId);
+			const board = persistedState.board;
+			const persistedSessions = persistedState.sessions;
+			const card = findWorkspaceBoardCard(board, input.taskId);
+			if (!card) {
+				throw new TRPCError({ code: "NOT_FOUND", message: `未找到任务：${input.taskId}` });
+			}
+			if (
+				input.expectedTaskIncarnationCreatedAtEpochMs !== undefined &&
+				input.expectedTaskIncarnationCreatedAtEpochMs !== card.createdAt
+			) {
+				throw new TRPCError({ code: "CONFLICT", message: "任务代次已变化，请刷新后重试。" });
+			}
+			const mainConversationId = resolveMainTaskConversationSessionId(card);
+			// 严禁在只读进度快照查询中拉起/水合未加载项目的会话管理器；仅 peek 已加载管理器，未加载项目只读持久化快照。
+			const acp = deps.peekScopedAcpTaskSessionService?.(scope) ?? null;
+			const terminal = deps.peekScopedTerminalManager?.(scope) ?? null;
+			const liveSummary = acp?.getSummary(mainConversationId) ?? terminal?.getSummary(mainConversationId) ?? null;
+			const rawPersistedSummary = persistedSessions[mainConversationId] ?? null;
+			// 未加载项目无活体进程：经离线重建清除仅活进程有效的瞬态标记（输入框争用、Codex 回合核验、park 等待等），并把死进程 agent 回合降级为中断，绝不谎报仍在运行。
+			const reconstructedPersistedSummary = rawPersistedSummary
+				? (() => {
+						const base = reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(
+							rawPersistedSummary,
+							{ logsReconciliation: false },
+						);
+						return {
+							...base,
+							terminalDeliveryContention: null,
+							codexNativeTurnVerificationPending: null,
+							awaitingDispatchedBackgroundWork: null,
+						};
+					})()
+				: null;
+			const summary = liveSummary
+				? {
+						...liveSummary,
+						agentWorkProgressEntries: preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot(
+							rawPersistedSummary?.agentWorkProgressEntries,
+							liveSummary.agentWorkProgressEntries,
+						),
+						agentNativePlanSnapshot: preservePersistedAgentNativePlanSnapshotAgainstStaleSnapshot(
+							rawPersistedSummary?.agentNativePlanSnapshot,
+							liveSummary.agentNativePlanSnapshot,
+						),
+					}
+				: reconstructedPersistedSummary;
+			const mergedSessions: Record<string, RuntimeTaskSessionSummary> = { ...persistedSessions };
+			if (terminal) {
+				for (const item of terminal.listSummaries()) mergedSessions[item.taskId] = item;
+			}
+			if (acp) {
+				for (const item of acp.listSummaries()) mergedSessions[item.taskId] = item;
+			}
+			const snapshot = await buildTaskLongRunningProgressSnapshot({
+				workspaceId: scope.workspaceId,
+				board,
+				summary,
+				allWorkspaceSessions: mergedSessions,
+				taskId: card.id,
+				expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs,
+				localInstanceDisplayName: deps.getLocalInstanceDisplayName?.() ?? null,
+				workUnitRelationReadApi: options?.workUnitRelationReadApi,
+			});
+			if (!snapshot) {
+				throw new TRPCError({ code: "NOT_FOUND", message: `未找到任务进度快照：${input.taskId}` });
+			}
+			return snapshot;
+		},
+		mutateTaskDeliveryObjectives: async (
+			scope,
+			input: RuntimeMutateTaskDeliveryObjectivesRequest,
+			evidence,
+		): Promise<RuntimeMutateTaskDeliveryObjectivesResponse> => {
+			const intent = await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
+				taskMutationIntentKind: "kanban_task_mutate_delivery_objectives",
+				kanbanRequestOriginActorEvidence: evidence,
+			});
+			const actor = intent.resolvedKanbanActor;
+			const isHumanWebActor =
+				actor.kanbanActorKind === "kanban_web_ui_user_gesture_with_verified_page_load_nonce" ||
+				actor.kanbanActorKind ===
+					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation";
+			if (
+				!isHumanWebActor &&
+				(actor.kanbanActorKind !== "kanban_board_card_work_unit" ||
+					actor.actingKanbanBoardCardWorkUnit.workspaceId !== scope.workspaceId ||
+					actor.actingKanbanBoardCardWorkUnit.taskId !== input.taskId)
+			) {
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "仅当前任务主会话或人工用户可修改本任务的跨轮交付目标，禁止越权覆写其他活跃任务。",
+				});
+			}
+			const effectiveWriterRole = isHumanWebActor
+				? "user"
+				: input.writerRole === "user"
+					? "worker"
+					: input.writerRole;
+			const acpForAgentAuth = isHumanWebActor ? null : (deps.peekScopedAcpTaskSessionService?.(scope) ?? null);
+			const terminalForAgentAuth = isHumanWebActor ? null : (deps.peekScopedTerminalManager?.(scope) ?? null);
+			const mutated = await mutateWorkspaceState(scope.workspacePath, intent, (state) => {
+				const owningColumn = state.board.columns.find((col) => col.cards.some((c) => c.id === input.taskId));
+				const card = owningColumn?.cards.find((c) => c.id === input.taskId);
+				if (!card || !owningColumn)
+					throw new TRPCError({ code: "NOT_FOUND", message: `未找到任务：${input.taskId}` });
+				if (owningColumn.id === "trash") {
+					throw new TRPCError({ code: "FORBIDDEN", message: "Done 列任务卡为只读，不能修改跨轮交付目标。" });
+				}
+				try {
+					assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer(card);
+				} catch (error) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: error instanceof Error ? error.message : "任务已迁出或处于认领围栏，拒绝修改交付目标。",
+					});
+				}
+				if (actor.kanbanActorKind === "kanban_board_card_work_unit") {
+					if (card.createdAt !== actor.actingKanbanBoardCardWorkUnit.taskIncarnationCreatedAtEpochMs) {
+						throw new TRPCError({ code: "FORBIDDEN", message: "任务代次已变化，拒绝写入跨轮交付目标。" });
+					}
+					const mainConversationId = resolveMainTaskConversationSessionId(card);
+					const callerConversationId = intent.actorKanbanTaskConversationSessionId ?? input.taskId;
+					if (mainConversationId !== callerConversationId) {
+						throw new TRPCError({ code: "FORBIDDEN", message: "仅当前任务主会话可修改跨轮交付目标。" });
+					}
+					const activeSummary =
+						acpForAgentAuth?.getSummary(callerConversationId) ??
+						terminalForAgentAuth?.getSummary(callerConversationId) ??
+						state.sessions[callerConversationId] ??
+						null;
+					const nativeId = activeSummary?.agentNativeConversationSessionIdentity?.nativeSessionId;
+					if (
+						!activeSummary ||
+						resolveSessionCategoryAndAttributedTaskCardId(activeSummary).attributedTaskCardId !== card.id ||
+						(intent.actorNativeConversationSessionIdentity &&
+							(intent.actorNativeConversationSessionIdentity.nativeConversationSessionId !== nativeId ||
+								intent.actorNativeConversationSessionIdentity.conversationSessionHostKanbanAgentId !==
+									activeSummary.agentNativeConversationSessionIdentity?.sourceAgentId))
+					) {
+						throw new TRPCError({
+							code: "FORBIDDEN",
+							message: "当前主会话或原生身份已失效，拒绝写入跨轮交付目标。",
+						});
+					}
+				}
+				if (input.expectedTaskCardUpdatedAt !== card.updatedAt) {
+					throw new TRPCError({
+						code: "CONFLICT",
+						message: "任务概况或目标已被其他操作更新；请读取最新任务后再提交。",
+					});
+				}
+				let nextPhases: RuntimeTaskDeliveryObjectivePhase[];
+				try {
+					nextPhases = mutateTaskDeliveryObjectivePhases(
+						card.taskDeliveryObjectivePhases,
+						input.mutations,
+						effectiveWriterRole,
+						Date.now(),
+					);
+				} catch (error) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: error instanceof Error ? error.message : "交付目标更新失败。",
+					});
+				}
+				const nextUpdatedAt = Math.max(Date.now(), card.updatedAt + 1);
+				const board: RuntimeBoardData = {
+					...state.board,
+					columns: state.board.columns.map((column) => ({
+						...column,
+						cards: column.cards.map((candidate) =>
+							candidate.id === card.id
+								? { ...candidate, taskDeliveryObjectivePhases: nextPhases, updatedAt: nextUpdatedAt }
+								: candidate,
+						),
+					})),
+				};
+				return {
+					board,
+					value: { taskUpdatedAt: nextUpdatedAt, phases: nextPhases },
+				};
+			});
+			if (mutated.saved) await deps.broadcastRuntimeWorkspaceStateUpdated?.(scope.workspaceId, scope.workspacePath);
+			return {
+				ok: true,
+				taskId: input.taskId,
+				taskUpdatedAt: mutated.value.taskUpdatedAt,
+				phases: mutated.value.phases,
 			};
 		},
 		requestAutomaticTaskNameBackfill: async (scope, input) => {

@@ -18,6 +18,7 @@ import { AGENT_TERMINAL_RESTART_ARIA_KEYSHORTCUTS } from "@/terminal/agent-termi
 import type { StaleAgentTerminalSessionAutomaticResumePhase } from "@/terminal/stale-agent-terminal-session-automatic-resume-scheduler";
 import type { TerminalScrollbackTranscriptLogicalLine } from "@/terminal/terminal-scrollback-transcript-extraction";
 import type { AgentInputShortcutInsertionFocusHandle } from "@/utils/keyboard-focus-handoff-to-agent-entry";
+import type * as PlatformModule from "@/utils/platform";
 
 // 返回类型直接绑定生产类型（而不是就地写一个窄结构），这样 transcript 逻辑行的形状再变时
 // `tsc` 会在这里报错，而不是靠运行期是否恰好走到渲染路径来暴露漂移。
@@ -35,6 +36,7 @@ const {
 	mockShowAppToast,
 	mockFetchTaskConversationHistoryPage,
 	mockReadCachedTaskConversationHistory,
+	mockPlatformOverrides,
 } = vi.hoisted(() => ({
 	mockRefreshTerminal: vi.fn(async () => {}),
 	mockResyncTerminalView: vi.fn(async () => {}),
@@ -54,7 +56,18 @@ const {
 		notice: null,
 	})),
 	mockReadCachedTaskConversationHistory: vi.fn(async () => null),
+	mockPlatformOverrides: { isMacPlatform: null as boolean | null },
 }));
+
+vi.mock("@/utils/platform", async (importOriginal) => {
+	const actual = (await importOriginal()) as typeof PlatformModule;
+	return {
+		...actual,
+		get isMacPlatform() {
+			return mockPlatformOverrides.isMacPlatform ?? actual.isMacPlatform;
+		},
+	};
+});
 
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
@@ -1797,6 +1810,54 @@ describe("Focus View 独立重启按钮与终端重启快捷键（⌃⌥R / Ctrl
 		expect(terminalReceivedKeydown).not.toHaveBeenCalled();
 		expect(mockRefreshTerminal).toHaveBeenCalledTimes(2);
 
+		// macOS Firefox 按下 ⌃⌥R 时 Option 会同时置位 AltGraph：无论焦点在终端还是看板本身都必须生效；
+		// 非 macOS（Windows/Linux）带上 AltGraph 则是真实 AltGr 字符输入，必须继续放行。
+		const createAltGraphRestartEvent = (key: string): KeyboardEvent => {
+			const event = createRestartHotkeyEvent({ key, code: "KeyR", modifierAltGraph: true });
+			Object.defineProperty(event, "getModifierState", {
+				value: (modifier: string) => modifier === "AltGraph",
+				configurable: true,
+			});
+			return event;
+		};
+		const boardFocusTarget = document.createElement("button");
+		boardFocusTarget.type = "button";
+		boardFocusTarget.textContent = "看板标题区";
+		document.body.appendChild(boardFocusTarget);
+		try {
+			mockPlatformOverrides.isMacPlatform = true;
+			const macFirefoxInTerminalEvent = createAltGraphRestartEvent("®");
+			await act(async () => {
+				xtermTextarea.dispatchEvent(macFirefoxInTerminalEvent);
+			});
+			expect(macFirefoxInTerminalEvent.defaultPrevented).toBe(true);
+			expect(terminalReceivedKeydown).not.toHaveBeenCalled();
+			expect(mockRefreshTerminal).toHaveBeenCalledTimes(3);
+
+			// 真正将焦点移出终端到看板元素上再触发快捷键。
+			boardFocusTarget.focus();
+			expect(document.activeElement).toBe(boardFocusTarget);
+			expect(document.activeElement).not.toBe(xtermTextarea);
+			const macFirefoxOnBoardEvent = createAltGraphRestartEvent("r");
+			await act(async () => {
+				boardFocusTarget.dispatchEvent(macFirefoxOnBoardEvent);
+			});
+			expect(macFirefoxOnBoardEvent.defaultPrevented).toBe(true);
+			expect(mockRefreshTerminal).toHaveBeenCalledTimes(4);
+
+			mockPlatformOverrides.isMacPlatform = false;
+			const windowsAltGrEvent = createAltGraphRestartEvent("r");
+			await act(async () => {
+				boardFocusTarget.dispatchEvent(windowsAltGrEvent);
+			});
+			expect(windowsAltGrEvent.defaultPrevented).toBe(false);
+			expect(mockRefreshTerminal).toHaveBeenCalledTimes(4);
+		} finally {
+			mockPlatformOverrides.isMacPlatform = null;
+			boardFocusTarget.remove();
+			xtermTextarea.focus();
+		}
+
 		// 活跃回合按快捷键只弹确认弹窗，不直接杀进程；取消后把焦点恢复回原终端输入框。
 		mockRefreshTerminal.mockClear();
 		await act(async () => {
@@ -2161,6 +2222,50 @@ describe("Focus View 独立重启按钮与终端重启快捷键（⌃⌥R / Ctrl
 		expect(
 			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
 		).toBe("terminal_only");
+
+		// macOS Firefox 下 Option 同时置位 AltGraph 时 ⌃⌥S / ⌃⌥D 同样生效；非 macOS 下真实 AltGr 放行。
+		const dispatchCtrlAltWithAltGraph = (key: string, code: string) => {
+			const event = new KeyboardEvent("keydown", {
+				ctrlKey: true,
+				altKey: true,
+				key,
+				code,
+				modifierAltGraph: true,
+				bubbles: true,
+				cancelable: true,
+			});
+			Object.defineProperty(event, "getModifierState", {
+				value: (modifier: string) => modifier === "AltGraph",
+				configurable: true,
+			});
+			act(() => {
+				document.body.dispatchEvent(event);
+			});
+			return event;
+		};
+		try {
+			mockPlatformOverrides.isMacPlatform = true;
+			const macFirefoxSplitEvent = dispatchCtrlAltWithAltGraph("ß", "KeyS");
+			expect(macFirefoxSplitEvent.defaultPrevented).toBe(true);
+			expect(
+				container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+			).toBe("split");
+
+			const macFirefoxSoloEvent = dispatchCtrlAltWithAltGraph("∂", "KeyD");
+			expect(macFirefoxSoloEvent.defaultPrevented).toBe(true);
+			expect(
+				container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+			).toBe("context_only");
+
+			mockPlatformOverrides.isMacPlatform = false;
+			const windowsAltGrSoloEvent = dispatchCtrlAltWithAltGraph("d", "KeyD");
+			expect(windowsAltGrSoloEvent.defaultPrevented).toBe(false);
+			expect(
+				container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
+			).toBe("context_only");
+		} finally {
+			mockPlatformOverrides.isMacPlatform = null;
+		}
 	});
 
 	it("空终端恢复提示在 split 态局部化于终端子窗格内，不遮挡左侧摘要对照", async () => {

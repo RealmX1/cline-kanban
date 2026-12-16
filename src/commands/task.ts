@@ -51,7 +51,11 @@ import {
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
 } from "../core/kanban-cli-invocation-environment-actor-claims";
 import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "../core/peer-kanban-instance-ingress-procedure-classification";
-import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import {
+	buildPeerKanbanInstanceQualifiedWorkspaceId,
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "../core/peer-kanban-instance-qualified-workspace-id";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
@@ -1848,9 +1852,39 @@ interface TaskClosureCliOptions {
 	requestId?: string;
 	correctExisting?: boolean;
 }
+export function resolveClosureSuccessorWorkspaceIdForTarget(
+	rawSuccessorWorkspaceId: string | undefined,
+	targetWorkspaceId: string,
+	peerInstanceTarget: ActivePeerInstanceTaskTarget | null,
+): string {
+	const trimmed = rawSuccessorWorkspaceId?.trim();
+	if (!trimmed) return targetWorkspaceId;
+	if (!peerInstanceTarget) {
+		if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(trimmed)) {
+			throw new Error("本机任务结案的 --successor-workspace-id 不能指向其他设备上的项目。");
+		}
+		return trimmed;
+	}
+	const owningInstanceId = peerInstanceTarget.owningInstance.persistentKanbanInstanceId;
+	if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(trimmed)) {
+		const parsed = parsePeerKanbanInstanceQualifiedWorkspaceId(trimmed);
+		if (!parsed || parsed.persistentKanbanInstanceId !== owningInstanceId) {
+			throw new Error(
+				`跨实例结案时，--successor-workspace-id 必须属于同一个所属实例「${peerInstanceTarget.owningInstance.displayName}」。`,
+			);
+		}
+		return trimmed;
+	}
+	return buildPeerKanbanInstanceQualifiedWorkspaceId({
+		persistentKanbanInstanceId: owningInstanceId,
+		workspaceId: trimmed,
+	});
+}
+
 async function resolveTaskClosureCliRequest(
 	options: TaskClosureCliOptions | undefined,
 	workspaceId: string,
+	peerInstanceTarget: ActivePeerInstanceTaskTarget | null,
 ): Promise<TaskClosureRequest | undefined> {
 	if (
 		!options ||
@@ -1868,11 +1902,20 @@ async function resolveTaskClosureCliRequest(
 		].some(Boolean)
 	)
 		return undefined;
+	if (peerInstanceTarget && options.preservePath?.length) {
+		throw new Error(
+			"跨实例 kanban task trash 不支持 --preserve-path（任务目录内相对路径仅能在所属实例上核实与保全）；如需额外保全 ignored 文件请在所属实例上执行。",
+		);
+	}
 	if (options.successorWorkspaceId && !options.successorTaskId)
 		throw new Error("指定承接工作区时必须同时提供 --successor-task-id。");
 	let successorTask: TaskClosureRequest["details"]["successorTask"];
 	if (options.successorTaskId) {
-		const targetWorkspaceId = options.successorWorkspaceId ?? workspaceId;
+		const targetWorkspaceId = resolveClosureSuccessorWorkspaceIdForTarget(
+			options.successorWorkspaceId,
+			workspaceId,
+			peerInstanceTarget,
+		);
 		const target = await createRuntimeTrpcClient(targetWorkspaceId).taskCardAction.readTaskCardWithBoardColumn.query({
 			taskId: options.successorTaskId,
 		});
@@ -1943,12 +1986,16 @@ async function trashTaskById(input: {
 	runtimeClient: ReturnType<typeof createRuntimeTrpcClient>;
 	postDeployVerificationDoneEntryClosure: RuntimePostDeployVerificationDoneEntryClosureRequest | undefined;
 	closure?: TaskClosureRequest;
+	expectedTaskIncarnationCreatedAtEpochMs?: number;
 }): Promise<TrashTaskByIdOutcome> {
 	try {
 		const movedIntoDone =
 			await input.runtimeClient.taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree.mutate({
 				taskId: input.taskId,
 				closure: input.closure,
+				...(input.expectedTaskIncarnationCreatedAtEpochMs !== undefined
+					? { expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs }
+					: {}),
 				...(input.postDeployVerificationDoneEntryClosure
 					? { postDeployVerificationDoneEntryClosure: input.postDeployVerificationDoneEntryClosure }
 					: {}),
@@ -1990,10 +2037,29 @@ async function trashTask(input: {
 	closureOptions?: TaskClosureCliOptions;
 }): Promise<JsonRecord> {
 	const target = resolveTaskCommandTarget(input, "task done");
-	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
-	const workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	const peerInstanceTarget = getActivePeerInstanceTaskTarget();
+	let workspaceRepoPath: string;
+	let workspaceId: string;
+	if (peerInstanceTarget) {
+		if (input.projectPath?.trim()) {
+			throw new Error("--project-path 指本机项目，不能与 --instance 一起使用。");
+		}
+		if (target.kind !== "task") {
+			throw new Error(
+				"跨实例 kanban task trash / done / close 只支持按 --task-id 结案单张卡，不支持 --column 整列结案。",
+			);
+		}
+		if (input.closureOptions?.correctExisting) {
+			throw new Error("跨实例 kanban task trash / done / close 暂不支持 --correct-existing；请在所属实例上执行。");
+		}
+		workspaceId = peerInstanceTarget.qualifiedWorkspaceId;
+		workspaceRepoPath = peerInstanceTarget.workspaceLabel;
+	} else {
+		workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+		workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	}
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
-	const closure = await resolveTaskClosureCliRequest(input.closureOptions, workspaceId);
+	const closure = await resolveTaskClosureCliRequest(input.closureOptions, workspaceId, peerInstanceTarget);
 	if (input.closureOptions?.correctExisting) {
 		if (target.kind !== "task" || !closure) throw new Error("补记或更正结果必须指定单个 --task-id。");
 		const current = await runtimeClient.taskCardAction.readTaskCardWithBoardColumn.query({ taskId: target.taskId });
@@ -2014,6 +2080,7 @@ async function trashTask(input: {
 			runtimeClient,
 			postDeployVerificationDoneEntryClosure: input.postDeployVerificationDoneEntryClosure,
 			closure,
+			...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 		});
 		if (outcome.trashTaskByIdOutcomeKind === "rejected_by_post_deploy_verification_done_entry_gate") {
 			return {
@@ -2021,6 +2088,7 @@ async function trashTask(input: {
 				error: outcome.postDeployVerificationDoneEntryGateRejectionMessage,
 				rejectedByPostDeployVerificationDoneEntryGate: true,
 				workspacePath: workspaceRepoPath,
+				...describePeerInstanceTargetForOutput(peerInstanceTarget),
 			};
 		}
 		const trashed = outcome.trashed;
@@ -2030,6 +2098,7 @@ async function trashTask(input: {
 				message: `Task "${target.taskId}" is already done.`,
 				task: trashed.task,
 				workspacePath: workspaceRepoPath,
+				...describePeerInstanceTargetForOutput(peerInstanceTarget),
 			};
 		}
 		return {
@@ -2038,6 +2107,7 @@ async function trashTask(input: {
 			workspacePath: workspaceRepoPath,
 			worktreeDeleted: trashed.worktreeDeleted,
 			worktreeDeleteError: trashed.worktreeDeleteError,
+			...describePeerInstanceTargetForOutput(peerInstanceTarget),
 		};
 	}
 
@@ -3375,6 +3445,10 @@ export function registerTaskCommand(program: Command): void {
 		.option("--outcome-explanation <text>", "完成或放弃原因。")
 		.option("--title <text>", "核对后的任务名称。")
 		.option("--description <text>", "独立任务简介，不改 Initial Prompt。")
+		.option(
+			"--delivery-objective-mutations-json <json>",
+			"可选：同步附带跨轮交付目标变更（JSON 数组，须同时传 --expected-task-updated-at）。",
+		)
 		.option("--implementation-started", "声明已获准开始实施；必须提供 title 与 description。")
 		.option(
 			"--expected-task-updated-at <epoch-ms>",
@@ -3392,6 +3466,7 @@ export function registerTaskCommand(program: Command): void {
 				outcomeExplanation?: string;
 				title?: string;
 				description?: string;
+				deliveryObjectiveMutationsJson?: string;
 				implementationStarted?: boolean;
 				expectedTaskUpdatedAt?: number;
 				verbose?: boolean;
@@ -3402,6 +3477,9 @@ export function registerTaskCommand(program: Command): void {
 					const conversationSessionId = process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim();
 					if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
 					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const deliveryObjectiveMutations = options.deliveryObjectiveMutationsJson
+						? (JSON.parse(options.deliveryObjectiveMutationsJson) as unknown[])
+						: undefined;
 					const response = await createRuntimeTrpcClient(workspaceId).runtime.recordCurrentTaskProgress.mutate({
 						progressEntryId: options.progressEntryId ?? randomUUID(),
 						progressText: options.text,
@@ -3418,6 +3496,9 @@ export function registerTaskCommand(program: Command): void {
 						outcomeExplanation: options.outcomeExplanation,
 						taskTitle: options.title,
 						taskDescription: options.description,
+						...(deliveryObjectiveMutations
+							? { deliveryObjectiveMutations: deliveryObjectiveMutations as never }
+							: {}),
 						implementationStarted: options.implementationStarted,
 						expectedTaskCardUpdatedAt: options.expectedTaskUpdatedAt,
 					});
@@ -3426,6 +3507,276 @@ export function registerTaskCommand(program: Command): void {
 						taskId,
 						conversationSessionId,
 					});
+				});
+			},
+		);
+
+	task
+		.command("progress-snapshot")
+		.description("只读查询任务的长程进度聚合快照（原生计划、回合进展、两级跨轮目标、后台执行、并行设备与实测证据）。")
+		.option("--task-id <id>", "目标任务 ID；缺省读取当前会话绑定任务。")
+		.option("--project-path <path>", "主仓库路径；缺省使用会话绑定主仓。")
+		.action(async (options: { taskId?: string; projectPath?: string }) => {
+			await runTaskCommand(async () => {
+				const taskId = options.taskId?.trim() || process.env.KANBAN_TASK_ID?.trim();
+				const projectPath = options.projectPath?.trim() || process.env.KANBAN_PROJECT_PATH?.trim();
+				if (!taskId || !projectPath)
+					throw new Error("请提供 --task-id 与 --project-path，或在绑定任务会话中运行。");
+				const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+				return await createRuntimeTrpcClient(workspaceId).runtime.getTaskLongRunningProgressSnapshot.query({
+					taskId,
+				});
+			});
+		});
+
+	const formatObjectiveMutationOutput = (
+		result: {
+			ok: true;
+			taskId: string;
+			taskUpdatedAt: number;
+			phases: Array<{
+				phaseId: string;
+				title: string;
+				status: string;
+				objectives: Array<{ objectiveId: string; status: string }>;
+			}>;
+		},
+		affectedPhaseId: string | undefined,
+		verbose?: boolean,
+	) => {
+		if (verbose) return result;
+		const activePhases = result.phases.filter((phase) => phase.status === "active");
+		const archivedPhaseCount = result.phases.length - activePhases.length;
+		const affectedPhase = affectedPhaseId
+			? result.phases.find((phase) => phase.phaseId === affectedPhaseId)
+			: activePhases.at(-1);
+		return {
+			ok: result.ok,
+			taskId: result.taskId,
+			taskUpdatedAt: result.taskUpdatedAt,
+			activePhaseCount: activePhases.length,
+			archivedPhaseCount,
+			...(affectedPhase
+				? {
+						affectedPhase: {
+							phaseId: affectedPhase.phaseId,
+							title: affectedPhase.title,
+							status: affectedPhase.status,
+							objectiveCount: affectedPhase.objectives.length,
+						},
+					}
+				: {}),
+		};
+	};
+
+	const parseObjectiveWriterRole = (raw: string | undefined): "worker" | "orchestrator" => {
+		if (raw === undefined || raw === "worker") return "worker";
+		if (raw === "orchestrator") return "orchestrator";
+		throw new Error(`--writer-role 只接受 worker 或 orchestrator，收到：${raw}`);
+	};
+
+	const objectiveCommand = task
+		.command("objective")
+		.description("低频维护本任务的跨轮两级交付目标（Phase → Objective）；不自动验收、不移列、不投递消息。");
+
+	objectiveCommand
+		.command("upsert")
+		.description("新增或更新一条跨轮交付目标。")
+		.requiredOption("--objective-id <id>", "目标稳定幂等 ID。")
+		.requiredOption("--title <text>", "目标简述（≤160 字）。")
+		.requiredOption("--status <status>", "状态：open | blocked | achieved | dropped | unknown。")
+		.requiredOption("--expected-task-updated-at <epoch-ms>", "最近读取的 task.updatedAt 乐观锁。", Number)
+		.option("--phase-id <id>", "所属 Phase ID（缺省为 default）。")
+		.option("--phase-title <text>", "新建 Phase 时的标题。")
+		.option("--explanation <text>", "状态说明或阻塞原因（≤300 字）。")
+		.option("--device <label>", "关联的目标设备标签（如 M4 Mac Mini / WSA）。")
+		.option("--clear-device", "清除目标已绑定的设备标签。")
+		.option("--writer-role <role>", "写入角色：worker | orchestrator，默认 worker。")
+		.option("--verbose", "输出完整阶段列表（默认仅返回紧凑受影响摘要）。")
+		.action(
+			async (options: {
+				objectiveId: string;
+				title: string;
+				status: "open" | "blocked" | "achieved" | "dropped" | "unknown";
+				expectedTaskUpdatedAt: number;
+				phaseId?: string;
+				phaseTitle?: string;
+				explanation?: string;
+				device?: string;
+				clearDevice?: boolean;
+				writerRole?: "worker" | "orchestrator";
+				verbose?: boolean;
+			}) => {
+				await runTaskCommand(async () => {
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					const taskId = process.env.KANBAN_TASK_ID?.trim();
+					if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
+					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const result = await createRuntimeTrpcClient(workspaceId).runtime.mutateTaskDeliveryObjectives.mutate({
+						taskId,
+						expectedTaskCardUpdatedAt: options.expectedTaskUpdatedAt,
+						writerRole: parseObjectiveWriterRole(options.writerRole),
+						mutations: [
+							{
+								action: "upsert_objective",
+								phaseId: options.phaseId,
+								phaseTitle: options.phaseTitle,
+								objectiveId: options.objectiveId,
+								title: options.title,
+								status: options.status,
+								statusExplanation: options.explanation,
+								targetDeviceLabel: options.clearDevice ? null : options.device,
+							},
+						],
+					});
+					return formatObjectiveMutationOutput(result, options.phaseId ?? "default", options.verbose);
+				});
+			},
+		);
+
+	objectiveCommand
+		.command("upsert-phase")
+		.description("新建或更新一个交付阶段（Phase）标题与摘要。")
+		.requiredOption("--phase-id <id>", "Phase ID。")
+		.requiredOption("--title <text>", "Phase 标题（≤120 字）。")
+		.requiredOption("--expected-task-updated-at <epoch-ms>", "最近读取的 task.updatedAt 乐观锁。", Number)
+		.option("--summary <text>", "阶段说明（≤300 字）。")
+		.option("--writer-role <role>", "写入角色：worker | orchestrator，默认 worker。")
+		.option("--verbose", "输出完整阶段列表。")
+		.action(
+			async (options: {
+				phaseId: string;
+				title: string;
+				expectedTaskUpdatedAt: number;
+				summary?: string;
+				writerRole?: "worker" | "orchestrator";
+				verbose?: boolean;
+			}) => {
+				await runTaskCommand(async () => {
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					const taskId = process.env.KANBAN_TASK_ID?.trim();
+					if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
+					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const result = await createRuntimeTrpcClient(workspaceId).runtime.mutateTaskDeliveryObjectives.mutate({
+						taskId,
+						expectedTaskCardUpdatedAt: options.expectedTaskUpdatedAt,
+						writerRole: parseObjectiveWriterRole(options.writerRole),
+						mutations: [
+							{
+								action: "upsert_phase",
+								phaseId: options.phaseId,
+								title: options.title,
+								summary: options.summary,
+							},
+						],
+					});
+					return formatObjectiveMutationOutput(result, options.phaseId, options.verbose);
+				});
+			},
+		);
+
+	objectiveCommand
+		.command("remove")
+		.description("从指定阶段移除一条跨轮交付目标。")
+		.requiredOption("--phase-id <id>", "所属 Phase ID。")
+		.requiredOption("--objective-id <id>", "要移除的目标 ID。")
+		.requiredOption("--expected-task-updated-at <epoch-ms>", "最近读取的 task.updatedAt 乐观锁。", Number)
+		.option("--writer-role <role>", "写入角色：worker | orchestrator，默认 worker。")
+		.option("--verbose", "输出完整阶段列表。")
+		.action(
+			async (options: {
+				phaseId: string;
+				objectiveId: string;
+				expectedTaskUpdatedAt: number;
+				writerRole?: "worker" | "orchestrator";
+				verbose?: boolean;
+			}) => {
+				await runTaskCommand(async () => {
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					const taskId = process.env.KANBAN_TASK_ID?.trim();
+					if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
+					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const result = await createRuntimeTrpcClient(workspaceId).runtime.mutateTaskDeliveryObjectives.mutate({
+						taskId,
+						expectedTaskCardUpdatedAt: options.expectedTaskUpdatedAt,
+						writerRole: parseObjectiveWriterRole(options.writerRole),
+						mutations: [
+							{
+								action: "remove_objective",
+								phaseId: options.phaseId,
+								objectiveId: options.objectiveId,
+							},
+						],
+					});
+					return formatObjectiveMutationOutput(result, options.phaseId, options.verbose);
+				});
+			},
+		);
+
+	objectiveCommand
+		.command("archive-phase")
+		.description("折叠归档一个已完成的交付阶段（释放活跃视口并保留可展开历史）。")
+		.requiredOption("--phase-id <id>", "要归档的 Phase ID。")
+		.requiredOption("--expected-task-updated-at <epoch-ms>", "最近读取的 task.updatedAt 乐观锁。", Number)
+		.option("--summary <text>", "阶段归档收口说明（≤300 字）。")
+		.option("--writer-role <role>", "写入角色：worker | orchestrator，默认 worker。")
+		.option("--verbose", "输出完整阶段列表。")
+		.action(
+			async (options: {
+				phaseId: string;
+				expectedTaskUpdatedAt: number;
+				summary?: string;
+				writerRole?: "worker" | "orchestrator";
+				verbose?: boolean;
+			}) => {
+				await runTaskCommand(async () => {
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					const taskId = process.env.KANBAN_TASK_ID?.trim();
+					if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
+					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const result = await createRuntimeTrpcClient(workspaceId).runtime.mutateTaskDeliveryObjectives.mutate({
+						taskId,
+						expectedTaskCardUpdatedAt: options.expectedTaskUpdatedAt,
+						writerRole: parseObjectiveWriterRole(options.writerRole),
+						mutations: [
+							{
+								action: "archive_phase",
+								phaseId: options.phaseId,
+								summary: options.summary,
+							},
+						],
+					});
+					return formatObjectiveMutationOutput(result, options.phaseId, options.verbose);
+				});
+			},
+		);
+
+	objectiveCommand
+		.command("reopen-phase")
+		.description("重新展开已归档的交付阶段。")
+		.requiredOption("--phase-id <id>", "要重开的 Phase ID。")
+		.requiredOption("--expected-task-updated-at <epoch-ms>", "最近读取的 task.updatedAt 乐观锁。", Number)
+		.option("--writer-role <role>", "写入角色：worker | orchestrator，默认 worker。")
+		.option("--verbose", "输出完整阶段列表。")
+		.action(
+			async (options: {
+				phaseId: string;
+				expectedTaskUpdatedAt: number;
+				writerRole?: "worker" | "orchestrator";
+				verbose?: boolean;
+			}) => {
+				await runTaskCommand(async () => {
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					const taskId = process.env.KANBAN_TASK_ID?.trim();
+					if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
+					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
+					const result = await createRuntimeTrpcClient(workspaceId).runtime.mutateTaskDeliveryObjectives.mutate({
+						taskId,
+						expectedTaskCardUpdatedAt: options.expectedTaskUpdatedAt,
+						writerRole: parseObjectiveWriterRole(options.writerRole),
+						mutations: [{ action: "reopen_phase", phaseId: options.phaseId }],
+					});
+					return formatObjectiveMutationOutput(result, options.phaseId, options.verbose);
 				});
 			},
 		);
@@ -3728,17 +4079,20 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				[],
 			)
 			.option("--request-id <uuid>", "稳定请求 ID，网络重试时复用。")
-			.option("--correct-existing", "仅补记或更正已结案结果，不执行工作树清理。")
+			.option("--correct-existing", "仅补记或更正已结案结果，不执行工作树清理。Forbidden with --instance.")
 			.description(
-				"Move a task or an entire column to done and clean up task workspaces. Tasks awaiting Post-Deploy Verification with unchecked items need a closure reason for each.",
+				"Move a task or an entire column to done and clean up task workspaces. Tasks awaiting Post-Deploy Verification with unchecked items need a closure reason for each. With --instance, only single-card closure (--task-id) is supported; --column, --project-path, --preserve-path, and --correct-existing are forbidden.",
 			)
-			.option("--task-id <id>", "Task ID.")
+			.option("--task-id <id>", "Task ID (required with --instance).")
 			.option(
 				"--column <column>",
-				"Column to move to done: backlog | in_progress | review | done. trash is also accepted.",
+				"Column to move to done: backlog | in_progress | review | done. trash is also accepted. Forbidden with --instance.",
 				parseListColumn,
 			)
-			.option("--project-path <path>", "Workspace path. Defaults to current directory workspace."),
+			.option(
+				"--project-path <path>",
+				"Workspace path. Defaults to current directory workspace. Forbidden with --instance (use --project instead).",
+			),
 	).action(
 		async (
 			options: {

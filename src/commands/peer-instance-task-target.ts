@@ -45,6 +45,7 @@ export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<strin
 	"resume",
 	"shelve",
 	"unshelve",
+	"trash",
 	"delete",
 ]);
 
@@ -57,6 +58,7 @@ const TASK_SUBCOMMANDS_WRITING_TO_ONE_PEER_INSTANCE_TASK: ReadonlySet<string> = 
 	"resume",
 	"shelve",
 	"unshelve",
+	"trash",
 	"delete",
 ]);
 
@@ -85,10 +87,11 @@ export async function activatePeerInstanceTaskTargetFromCommandOptions(input: {
 }): Promise<void> {
 	const instance = input.options.instance?.trim();
 	const project = input.options.project?.trim();
+	const hasExpectTaskIncarnationOption = input.options.expectTaskIncarnation !== undefined;
 	const expectTaskIncarnation = input.options.expectTaskIncarnation?.trim();
 	if (!instance) {
 		if (project) throw new Error("--project 只与 --instance 一起使用；本机项目请用 --project-path。");
-		if (expectTaskIncarnation) throw new Error("--expect-task-incarnation 只与 --instance 一起使用。");
+		if (hasExpectTaskIncarnationOption) throw new Error("--expect-task-incarnation 只与 --instance 一起使用。");
 		return;
 	}
 	if (!project) throw new Error("--instance 需要同时用 --project 指明所属实例上的项目 ID（workspaceId）。");
@@ -106,13 +109,13 @@ export async function activatePeerInstanceTaskTargetFromCommandOptions(input: {
 		throw new Error("跨实例时必须显式给出 --task-id：缺省值是本机当前会话所属的任务，不是所属实例上的任务。");
 	}
 	let expectedTaskIncarnationCreatedAtEpochMs: number | null = null;
-	if (expectTaskIncarnation) {
+	if (hasExpectTaskIncarnationOption) {
 		if (!TASK_SUBCOMMANDS_WRITING_TO_ONE_PEER_INSTANCE_TASK.has(input.taskSubcommandPath)) {
 			throw new Error(
 				`--expect-task-incarnation 只用于改变一张卡的命令（${[...TASK_SUBCOMMANDS_WRITING_TO_ONE_PEER_INSTANCE_TASK].join("、")}）。`,
 			);
 		}
-		const parsed = Number(expectTaskIncarnation);
+		const parsed = expectTaskIncarnation ? Number(expectTaskIncarnation) : Number.NaN;
 		if (!Number.isSafeInteger(parsed) || parsed <= 0) {
 			throw new Error("--expect-task-incarnation 需要卡片的创建时间（毫秒时间戳，见 task get 输出的 createdAt）。");
 		}

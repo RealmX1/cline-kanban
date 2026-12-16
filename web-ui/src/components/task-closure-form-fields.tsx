@@ -6,6 +6,10 @@ import {
 } from "@runtime-task-closure-contract";
 import { Button } from "@/components/ui/button";
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
+import {
+	isRemotePeerPostDeployVerificationWorkspace,
+	resolveClosureSuccessorWorkspaceIdForUi,
+} from "@/utils/remote-peer-post-deploy-verification";
 
 export interface TaskClosureFormDraft {
 	outcome: TaskClosureOutcome | "";
@@ -41,7 +45,7 @@ export const nonemptyClosureFormLines = (text: string) =>
 export async function resolveTaskClosureFormDetails(draft: TaskClosureFormDraft, workspaceId: string) {
 	let successorTask: TaskClosureDetails["successorTask"];
 	if (draft.successorTaskId.trim()) {
-		const successorWorkspaceId = draft.successorWorkspaceId.trim() || workspaceId;
+		const successorWorkspaceId = resolveClosureSuccessorWorkspaceIdForUi(draft.successorWorkspaceId, workspaceId);
 		const result = await readTaskCardWithBoardColumnInWorkspace(successorWorkspaceId, draft.successorTaskId.trim());
 		if (result.taskCardLookupOutcome !== "task_card_found_on_workspace_board")
 			throw new Error("承接任务不存在，请核对项目与任务 ID。");
@@ -82,12 +86,15 @@ export function TaskClosureFormFields({
 	onChange,
 	disabled = false,
 	includeArtifactSelection = true,
+	workspaceId,
 }: {
 	draft: TaskClosureFormDraft;
 	onChange: (draft: TaskClosureFormDraft) => void;
 	disabled?: boolean;
 	includeArtifactSelection?: boolean;
+	workspaceId?: string;
 }) {
+	const isRemoteWorkspace = isRemotePeerPostDeployVerificationWorkspace(workspaceId);
 	const change = <K extends keyof TaskClosureFormDraft>(key: K, value: TaskClosureFormDraft[K]) =>
 		onChange({ ...draft, [key]: value });
 	return (
@@ -142,6 +149,11 @@ export function TaskClosureFormFields({
 							value={draft.successorWorkspaceId}
 							onChange={(event) => change("successorWorkspaceId", event.target.value)}
 						/>
+						{isRemoteWorkspace ? (
+							<span className="mt-1 block text-xs text-text-secondary">
+								跨设备结案仅支持同一所属设备上的项目；留空使用当前项目，也可填写所属设备上的其他项目 ID。
+							</span>
+						) : null}
 					</label>
 					<label>
 						承接任务 ID{draft.outcome === "merged_into_successor_task" ? "（必填）" : "（可选）"}
@@ -218,7 +230,7 @@ export function TaskClosureFormFields({
 			>
 				添加已接受成果
 			</Button>
-			{includeArtifactSelection ? (
+			{includeArtifactSelection && !isRemoteWorkspace ? (
 				<label className="flex flex-col gap-1">
 					额外保全的报告或反例（任务目录内相对路径，每行一项）
 					<textarea

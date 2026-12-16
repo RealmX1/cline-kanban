@@ -816,4 +816,121 @@ describe("本机高危跨实例管理操作的页面加载 Nonce 强校验（B5�
 		).resolves.toEqual({ ok: true });
 		expect(markVisitedMock).toHaveBeenCalledTimes(1);
 	});
+
+	it("跨设备结案前只读 PDV 预检仅在 operate 档开放，PDV 写与脚本执行继续永不开放", async () => {
+		for (const pdvReadPath of [
+			"deployment.getPostDeployVerificationWorkspaceOverview",
+			"deployment.getPostDeployVerificationDeploymentGroup",
+			"deployment.getPostDeployVerificationState",
+		]) {
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(pdvReadPath)).toEqual({
+				minimumPermissionLevel: "operate",
+				scope: "workspace",
+			});
+			expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(pdvReadPath)).toBe(true);
+			expect(decidePeerKanbanInstanceIngressProcedureAccess("read", pdvReadPath)).toMatchObject({
+				allowed: false,
+				reason: "granted_permission_level_insufficient",
+				requiredPermissionLevel: "operate",
+			});
+			expect(decidePeerKanbanInstanceIngressProcedureAccess("operate", pdvReadPath)).toMatchObject({
+				allowed: true,
+			});
+		}
+
+		for (const pdvBlockedPath of [
+			"deployment.updateVerificationChecklist",
+			"deployment.runPostDeployVerificationItem",
+			"deployment.requestVerificationComplete",
+			"deployment.confirmVerificationComplete",
+			"deployment.markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone",
+			"deployment.resolveTaskPostDeployVerificationEntryNavigationTargets",
+			"deployment.listDeferredNaturalUsageObservationRecords",
+			"deployment.listWorkspacesHavingPostDeployVerificationDeploymentGroups",
+		]) {
+			expect(procedurePaths).toContain(pdvBlockedPath);
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(pdvBlockedPath)).toBeNull();
+			expect(decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", pdvBlockedPath)).toMatchObject({
+				allowed: false,
+				reason: "procedure_not_available_to_peer_instances",
+			});
+			expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(pdvBlockedPath)).toBe(false);
+		}
+
+		const overviewMock = vi.fn().mockResolvedValue({
+			activeDeploymentId: null,
+			pendingVerificationTaskCount: 0,
+			deploymentGroups: [],
+		});
+		const groupMock = vi.fn().mockResolvedValue({
+			status: "not_found",
+			deploymentId: "11111111-1111-4111-8111-111111111111",
+		});
+		const stateMock = vi.fn().mockResolvedValue({
+			activeDeploymentId: null,
+			deploymentGroups: [],
+		});
+		const makeDeploymentContext = (permissionLevel: PeerKanbanInstanceAccessPermissionLevel): RuntimeTrpcContext =>
+			({
+				requestedWorkspaceId: "ws-1",
+				workspaceScope: { workspaceId: "ws-1", workspacePath: "/fake/repo" },
+				peerKanbanInstanceAccessorPrincipal: principal(permissionLevel),
+				kanbanRequestOriginActorEvidence: {
+					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+					webUiPageLoadRequestOriginNonceVerificationStatus: "absent",
+				},
+				deploymentApi: {
+					getPostDeployVerificationWorkspaceOverview: overviewMock,
+					getPostDeployVerificationDeploymentGroup: groupMock,
+					getPostDeployVerificationState: stateMock,
+				},
+			}) as unknown as RuntimeTrpcContext;
+
+		expect(
+			await rejectionCodeOf(
+				callProcedure(makeDeploymentContext("read"), "deployment.getPostDeployVerificationWorkspaceOverview"),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(makeDeploymentContext("read"), "deployment.getPostDeployVerificationDeploymentGroup", {
+					deploymentId: "11111111-1111-4111-8111-111111111111",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(makeDeploymentContext("read"), "deployment.getPostDeployVerificationState", {
+					activeOnly: true,
+				}),
+			),
+		).toBe("FORBIDDEN");
+
+		await expect(
+			callProcedure(makeDeploymentContext("operate"), "deployment.getPostDeployVerificationWorkspaceOverview"),
+		).resolves.toEqual({
+			activeDeploymentId: null,
+			pendingVerificationTaskCount: 0,
+			deploymentGroups: [],
+		});
+		await expect(
+			callProcedure(makeDeploymentContext("operate"), "deployment.getPostDeployVerificationDeploymentGroup", {
+				deploymentId: "11111111-1111-4111-8111-111111111111",
+			}),
+		).resolves.toEqual({
+			status: "not_found",
+			deploymentId: "11111111-1111-4111-8111-111111111111",
+		});
+		await expect(
+			callProcedure(makeDeploymentContext("operate"), "deployment.getPostDeployVerificationState", {
+				activeOnly: true,
+			}),
+		).resolves.toEqual({
+			activeDeploymentId: null,
+			deploymentGroups: [],
+		});
+		expect(overviewMock).toHaveBeenCalledTimes(1);
+		expect(groupMock).toHaveBeenCalledTimes(1);
+		expect(stateMock).toHaveBeenCalledTimes(1);
+	});
 });

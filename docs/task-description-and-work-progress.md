@@ -41,6 +41,19 @@ ACP 冷恢复在首次 summary 广播前恢复同一逻辑会话的持久进展�
 
 卡片默认只显示最新进展；会话详情可展开历史。进展打勾只证明 Agent 声明该阶段完成，不代替实现、提交、合入、部署或 PDV 证据。旧 `taskDescriptionLastUpdatedAt` 仍表示历史正文及附图的内容更新时间，本次没有重定义其排序语义。
 
+## 长程任务四层进度模型、两级跨轮目标与写入边界（ca6d3）
+
+为解决长程多设备任务（如三机并行部署）中“当前阶段、已做事项、剩余目标、阻塞原因与实测证据混在一起或不可见”的问题，进展界面采用四层语义硬隔离：
+
+1. **可变原生计划（只读）**：被动采集 ACP `plan`、Claude `Task*`/`TodoWrite` hook 与按需读取的 Codex rollout `update_plan` 完整列表（上限 50 条，覆盖写）；协议不支持或本轮未触发显式标注；新用户输入、会话切换或交接自动降级为历史失效快照。绝不要求工作 Agent 维护第二套细粒度清单。
+2. **本轮已做事项（回合分段 Progress）**：沿用既有 `agentWorkProgressEntries`，按回合边界拆分为「本轮进展」与默认折叠的「早先轮次历史」。
+3. **跨轮剩余交付目标（两级 `Phase → Objective`）**：可选、低频、Task 级粗粒度结构（保存于 `card.taskDeliveryObjectivePhases`，跨换原生会话/交接/重启保留）。支持多 Phase 演进并将已完成 Phase 折叠归档（`archived`）；列表轻摘要（`longRunningProgressDigest`，≤200 B）与查卡索引仅统计 `active` Phase，避免旧阶段膨胀广播或上下文。CLI 入口为 `task objective upsert|archive-phase|reopen-phase` 及 `record-current-task-progress` 可选附带，受 `expectedTaskCardUpdatedAt` 乐观锁与归属校验约束。
+4. **实测结果与验收证据（客观真相）**：只读聚合 `task-command-execution`（含标准 `structuredProgressSnapshot` 及本地部署执行器兼容适配、缺字段显式标未知）、PDV 实测项、外部工作流快照、已发布可视化与 Findings；支持同任务多目标设备及关系邻域对端实例并行状态矩阵（对端查询 `runtime.getTaskLongRunningProgressSnapshot` 登记在 `read` 白名单，离线或老版本 Fail-Closed 标未知）。
+
+**四方写入边界与硬红线**：Worker 仅维护低频 Progress 与可选自身粗粒度目标；Orchestrator 维护自身协调卡目标与关联关系，不得越权覆写其他活跃卡；Producer 仅写冻结结果文件；Runtime 唯一权威维护 Facets、监督重试预算与只读投影。原生计划勾选、Progress 完成、跨轮目标标 `achieved` 或后台进程退出码 0，均**绝不自动宣告验收、不写 PDV `verifiedAt`、不自动移列、不自动投递后续 Prompt**。
+
+**多端入口**：桌面与跨项目卡片均在右侧附着栏 `TaskCardSideAttachments`（与 `PDV`、`关联` 同列）提供「进度」悬停详卡页签（250ms 浮出、移入保活、点击钉住并可一键固定到工作台）；详情页提供 `TaskWorkbench` 的 `task_progress` 模块；手机 Focus View 提供卡头 1 行跳转入口与独立「进度」页签。
+
 ## 后续接点
 
-Task Force 的启发式触发、独立分身汇报见 Linear REA-29；自动 Rewind 见 REA-28。分身将来需要明确委托和真实来源，不能伪装成主会话或绕过版本检查。本次不实现这些编排，也不额外注入主会话催报回合。
+Task Force 的启发式触发、独立分身汇报见 Linear REA-29；自动 Rewind 见 REA-28。分身将来需要明确委托和真实来源，不能伪装成主会话或绕过版本检查。原任务完成后基于 Agentic Context Management（参考 Microsoft Research Freehand 思路）开新 Task 继承并围绕新目标主动精炼 Session Context 的机制，另由独立任务（`ws-a` `18b0a`）承接，不与本进度界面耦合。本次不实现这些编排，也不额外注入主会话催报回合。
