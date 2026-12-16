@@ -52,6 +52,15 @@ const reasoningLabels = {
 
 const inputClassName = "w-full rounded border border-border bg-surface-0 px-2 py-1.5 text-sm text-text-primary";
 
+// 能力（推理档位）先查在架模型、再查上游已下架的条目：已保存绑定仍可能用下架模型，查不到会误放开全部档位。
+// 建议列表只渲染在架 models。
+function findPresetModel(preset: AuxiliaryAiProviderPreset | undefined, modelId: string | null | undefined) {
+	return (
+		preset?.models.find((model) => model.id === modelId) ??
+		preset?.retiredModels?.find((model) => model.id === modelId)
+	);
+}
+
 function RouteEditor({
 	route,
 	onChange,
@@ -78,8 +87,9 @@ function RouteEditor({
 				const selected = route[slot];
 				const candidate = selected && getProvider(selected.modelProviderId);
 				const provider = candidate?.providerProtocol === "openai_compatible" ? candidate : null;
-				const models = presets.find((preset) => preset.id === provider?.adapterId)?.models ?? [];
-				const model = models.find((model) => model.id === (selected?.modelId ?? provider?.defaultModelId));
+				const preset = presets.find((preset) => preset.id === provider?.adapterId);
+				const models = preset?.models ?? [];
+				const model = findPresetModel(preset, selected?.modelId ?? provider?.defaultModelId);
 				const role = slot === "preferred" ? "首选" : "备用";
 				const modelListId = `${id}-${slot}-models`;
 				const otherSlot = slot === "preferred" ? "fallback" : "preferred";
@@ -139,9 +149,7 @@ function RouteEditor({
 										value={selected.modelId ?? ""}
 										onChange={(event) => {
 											const modelId = event.target.value || null;
-											const nextModel = models.find(
-												(entry) => entry.id === (modelId ?? provider?.defaultModelId),
-											);
+											const nextModel = findPresetModel(preset, modelId ?? provider?.defaultModelId);
 											onChange({
 												...route,
 												[slot]: {

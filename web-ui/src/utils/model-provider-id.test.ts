@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	allocateModelProviderId,
 	describeModelProviderIdProblem,
 	slugifyDisplayNameToModelProviderId,
 	suggestNormalizedModelProviderId,
@@ -19,6 +20,22 @@ describe("Provider ID 客户端校验", () => {
 		expect(suggestNormalizedModelProviderId("my  provider")).toBe("my-provider");
 		expect(suggestNormalizedModelProviderId("中文")).toBeNull();
 		expect(suggestNormalizedModelProviderId("ok-id")).toBeNull();
+	});
+});
+
+describe("F7 ID 分配为冲突后缀预留长度", () => {
+	it("80 字符的 ID 冲突时截短后再加后缀，结果不超长也不撞占用", () => {
+		const longId = "a".repeat(80);
+		const allocated = allocateModelProviderId(longId, new Set([longId]));
+		expect(allocated.length).toBeLessThanOrEqual(80);
+		expect(allocated).toMatch(/-2$/u);
+		expect(allocateModelProviderId(longId, new Set([longId, allocated]))).toMatch(/-3$/u);
+	});
+	it("规范化建议同样避开占用 ID", () => {
+		const longId = "a".repeat(80);
+		const suggestion = suggestNormalizedModelProviderId("A".repeat(81), new Set([longId]));
+		expect(suggestion).not.toBe(longId);
+		expect(suggestion?.length).toBeLessThanOrEqual(80);
 	});
 });
 
@@ -45,9 +62,48 @@ describe("保存请求错误文案", () => {
 		expect(
 			describeSaveRequestError(zodError([{ code: "invalid_format", format: "url", path: ["profile", "baseUrl"] }])),
 		).toBe("Base URL：必须是有效的网址");
-		expect(describeSaveRequestError(zodError([{ code: "custom", path: ["profile", "unknownField"] }]))).toBe(
-			"输入不符合要求（字段 profile.unknownField）",
+		expect(describeSaveRequestError(zodError([{ code: "invalid_type", path: ["profile", "unknownField"] }]))).toBe(
+			"输入不符合要求，请检查后重试",
 		);
+	});
+	it("F6 后端 custom 中文说明原样显示，整窗设置字段不暴露内部路径", () => {
+		expect(
+			describeSaveRequestError(
+				zodError([{ code: "custom", path: [], message: "密钥输入与凭据来源或删除操作冲突" }]),
+			),
+		).toBe("密钥输入与凭据来源或删除操作冲突");
+		expect(
+			describeSaveRequestError(
+				zodError([
+					{ code: "custom", path: ["auxiliaryAi", "sharedRoute"], message: "首选与备用须使用不同的 Provider" },
+				]),
+			),
+		).toBe("首选与备用须使用不同的 Provider");
+		const routeModelIssue = describeSaveRequestError(
+			zodError([
+				{ code: "too_small", path: ["auxiliaryAi", "sharedRoute", "preferred", "modelId"], message: "Too small" },
+			]),
+		);
+		expect(routeModelIssue).toBe("模型 ID：不能为空");
+		expect(
+			describeSaveRequestError(
+				zodError([
+					{ origin: "number", code: "too_small", minimum: 1, inclusive: true, path: ["fallbackAfterMinutes"] },
+				]),
+			),
+		).toBe("延期兜底（分钟）：不能小于 1");
+		expect(
+			describeSaveRequestError(
+				zodError([
+					{ origin: "number", code: "too_big", maximum: 60, inclusive: true, path: ["fallbackAfterMinutes"] },
+				]),
+			),
+		).toBe("延期兜底（分钟）：不能大于 60");
+		expect(
+			describeSaveRequestError(
+				zodError([{ origin: "string", code: "too_big", maximum: 200, path: ["profile", "defaultModelId"] }]),
+			),
+		).toBe("默认文本模型：不能超过 200 个字符");
 	});
 	it("非 JSON 的运行时中文错误原样保留", () => {
 		expect(describeSaveRequestError(new Error("系统钥匙串不可用"))).toBe("系统钥匙串不可用");

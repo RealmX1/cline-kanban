@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { auxiliaryAiPurposes } from "../../src/core/auxiliary-ai-settings-contract";
 import {
 	describeNotificationIntelligencePurposeBindingProblem,
+	findEffectiveRoutedModelIdForProvider,
 	findNotificationIntelligencePurposeBindingProblems,
 	listNewlyIntroducedNotificationIntelligencePurposeBindingProblems,
+	resolveProviderConnectionTestModel,
 } from "../../src/core/notification-intelligence-purpose-binding-problems";
 import { notificationIntelligenceSettingsSchema } from "../../src/core/notification-intelligence-settings-contract";
 
@@ -98,5 +101,94 @@ describe("通知智能用途绑定的引用完整性判定", () => {
 				(problem) => problem.purposeBindingKey,
 			),
 		).toEqual(["independentTaskCreationDraftGenerationBinding"]);
+	});
+});
+
+describe("「测试连接」模型解析（前后端共用）", () => {
+	const binding = (modelProviderId: string, modelId: string | null) => ({
+		modelProviderId,
+		modelId,
+		reasoning: "kanban_default" as const,
+	});
+	const route = (
+		preferred: ReturnType<typeof binding> | null,
+		fallback: ReturnType<typeof binding> | null = null,
+	) => ({
+		preferred,
+		fallback,
+	});
+
+	it("按用途枚举顺序选择，不依赖对象键插入顺序", () => {
+		expect(
+			findEffectiveRoutedModelIdForProvider("p", {
+				sharedRoute: route(null),
+				purposeRoutes: {
+					notification_assessment: route(binding("p", "model-a")),
+					task_name_suggestion: route(binding("p", "model-b")),
+				},
+				systemPrompts: {},
+			}),
+		).toBe("model-b");
+	});
+
+	it("共享路由只在至少一个用途实际继承它时参与", () => {
+		const allOverridden = Object.fromEntries(
+			auxiliaryAiPurposes.map((purpose) => [purpose, route(binding("p", "new-model"))]),
+		);
+		const settings = {
+			sharedRoute: route(binding("p", "unused-model")),
+			purposeRoutes: allOverridden,
+			systemPrompts: {},
+		};
+		expect(findEffectiveRoutedModelIdForProvider("p", settings)).toBe("new-model");
+		expect(
+			findEffectiveRoutedModelIdForProvider("p", {
+				...settings,
+				purposeRoutes: { ...allOverridden, notification_assessment: null },
+			}),
+		).toBe("unused-model");
+	});
+
+	it("未设置的用途有旧版隐式路由时用它，而不是继承共享路由", () => {
+		const purposeRoutes = Object.fromEntries(
+			auxiliaryAiPurposes
+				.filter((purpose) => purpose !== "notification_assessment")
+				.map((purpose) => [purpose, route(binding("other", null))]),
+		);
+		const settings = { sharedRoute: route(binding("p", "shared-model")), purposeRoutes, systemPrompts: {} };
+		expect(
+			findEffectiveRoutedModelIdForProvider("p", settings, {
+				notification_assessment: route(binding("p", "legacy-model")),
+			}),
+		).toBe("legacy-model");
+		expect(findEffectiveRoutedModelIdForProvider("p", settings)).toBe("shared-model");
+	});
+
+	it("优先级：请求 > 用途路由 > 默认模型，空白一律视为未设置", () => {
+		const auxiliaryAi = { sharedRoute: route(binding("p", "routed")), purposeRoutes: {}, systemPrompts: {} };
+		expect(
+			resolveProviderConnectionTestModel({
+				modelProviderId: "p",
+				requestedModelId: " req ",
+				defaultModelId: "d",
+				auxiliaryAi,
+			}),
+		).toEqual({ modelId: "req", source: "requested" });
+		expect(resolveProviderConnectionTestModel({ modelProviderId: "p", defaultModelId: "d", auxiliaryAi })).toEqual({
+			modelId: "routed",
+			source: "purpose_route",
+		});
+		expect(
+			resolveProviderConnectionTestModel({ modelProviderId: "p", defaultModelId: " d ", auxiliaryAi: null }),
+		).toEqual({
+			modelId: "d",
+			source: "default_model",
+		});
+		expect(
+			resolveProviderConnectionTestModel({ modelProviderId: "p", defaultModelId: "   ", auxiliaryAi: null }),
+		).toBeNull();
+		expect(
+			resolveProviderConnectionTestModel({ modelProviderId: "p", defaultModelId: "", auxiliaryAi: null }),
+		).toBeNull();
 	});
 });

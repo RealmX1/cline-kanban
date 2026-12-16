@@ -63,7 +63,10 @@ function describeProviderRunState(
 			};
 		}
 		case "test_failed":
-			return { text: `连接失败：${runState.message}`, tone: "error" };
+			return {
+				text: `连接失败：${runState.message}${runState.result?.testedModelId ? ` · 模型 ${runState.result.testedModelId}` : ""}`,
+				tone: "error",
+			};
 		case "stale":
 			return { text: "配置已变更，之前的测试结果已失效；保存后可重测", tone: "neutral" };
 	}
@@ -118,7 +121,9 @@ function NotificationProviderCredentialsEditor({
 	const modelProviderIdProblem =
 		profile && !savedProfile ? describeModelProviderIdProblem(profile.modelProviderId) : null;
 	const normalizedModelProviderIdSuggestion =
-		profile && modelProviderIdProblem ? suggestNormalizedModelProviderId(profile.modelProviderId) : null;
+		profile && modelProviderIdProblem
+			? suggestNormalizedModelProviderId(profile.modelProviderId, editor?.occupiedProviderIds)
+			: null;
 	const apiKeyMismatch = trimmedApiKey
 		? detectApiKeyProviderMismatch(trimmedApiKey.slice(0, 12), profile?.baseUrl)
 		: null;
@@ -158,21 +163,6 @@ function NotificationProviderCredentialsEditor({
 					onChange={(event) => setProfile({ ...profile, modelProviderId: event.target.value })}
 				/>
 			</label>
-			{modelProviderIdProblem && (
-				<div className="flex flex-wrap items-center gap-2" data-provider-id-problem="">
-					<p role="alert" className="text-status-red">
-						{modelProviderIdProblem}
-					</p>
-					{normalizedModelProviderIdSuggestion && (
-						<Button
-							size="sm"
-							onClick={() => setProfile({ ...profile, modelProviderId: normalizedModelProviderIdSuggestion })}
-						>
-							改为 {normalizedModelProviderIdSuggestion}
-						</Button>
-					)}
-				</div>
-			)}
 		</>
 	) : null;
 	// 「测试连接」将用的模型与后端同一优先级（用途路由 > 默认模型），只用于展示；后端仍以自己的解析为准。
@@ -257,6 +247,27 @@ function NotificationProviderCredentialsEditor({
 					<p className="break-all text-xs text-text-secondary" data-provider-id-line="">
 						ID：{profile.modelProviderId}
 					</p>
+					{/* ID 输入框在默认折叠的高级设置里：不合规时必须在主区说明原因，保存按钮才不会无声变灰。 */}
+					{modelProviderIdProblem && (
+						<div className="flex flex-wrap items-center gap-2" data-provider-id-problem="">
+							<p role="alert" className="text-status-red">
+								ID {modelProviderIdProblem}；
+								{normalizedModelProviderIdSuggestion
+									? "可一键修正，或在「高级连接设置」中修改"
+									: "请在「高级连接设置」中修改"}
+							</p>
+							{normalizedModelProviderIdSuggestion && (
+								<Button
+									size="sm"
+									onClick={() =>
+										setProfile({ ...profile, modelProviderId: normalizedModelProviderIdSuggestion })
+									}
+								>
+									改为 {normalizedModelProviderIdSuggestion}
+								</Button>
+							)}
+						</div>
+					)}
 					{trimmedApiKey && <p className="text-text-secondary">新密钥待保存</p>}
 					{editor.deleteSavedCredential && <p className="text-text-secondary">密钥将在保存后删除</p>}
 					<label className="block">
