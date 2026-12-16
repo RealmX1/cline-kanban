@@ -100,6 +100,7 @@ import {
 	type RuntimeStateBroadcastCostRecorder,
 	type RuntimeStateWebSocketSendOutcome,
 } from "../diagnostics/runtime-state-broadcast-cost-recorder";
+import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../state/capture-task-main-session-handover-report-native-identity";
 import { completeTaskMainSessionHandoverAfterUserMessage } from "../state/complete-task-main-session-handover-after-user-message";
 import { buildNotificationFeedEntries } from "../state/notification-feed-builder";
@@ -118,6 +119,7 @@ import {
 	moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification,
 } from "../trpc/task-card-action-api";
 import { createAgentSessionResponseGenerationStopObserver } from "./agent-session-response-generation-stop-observer";
+import { reconcileAntigravityUserQuestionTranscriptForTask } from "./antigravity-user-question-transcript-reconciliation";
 import { readCodexReplacedQuestionSelectorEvidence } from "./codex-user-question-transcript-reconciliation";
 import { confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
 import { createNativeAgentConversationActivityObserver } from "./native-agent-conversation-activity-observer";
@@ -439,6 +441,74 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const acceptedTransitionsInFlight = new Set<string>();
 	const acceptedTransitionRetryTimers = new Set<ReturnType<typeof setTimeout>>();
 	const acceptedTransitionAttemptCount = new Map<string, number>();
+	const antigravityQuestionReconciliationInFlight = new Set<string>();
+	const antigravityQuestionReconciliationPendingByKey = new Map<
+		string,
+		{
+			workspaceId: string;
+			conversationSessionId: string;
+			runtimeSessionIncarnationId: string | null;
+			nativeSessionId: string;
+		}
+	>();
+	const scheduleAntigravityUserQuestionTranscriptReconciliation = (request: {
+		workspaceId: string;
+		conversationSessionId: string;
+		runtimeSessionIncarnationId: string | null;
+		nativeSessionId: string;
+	}) => {
+		const key = `${request.workspaceId}:${request.conversationSessionId}`;
+		if (antigravityQuestionReconciliationInFlight.has(key)) {
+			antigravityQuestionReconciliationPendingByKey.set(key, request);
+			return;
+		}
+		antigravityQuestionReconciliationInFlight.add(key);
+		void (async () => {
+			let currentRequest: typeof request | undefined = request;
+			while (currentRequest) {
+				const manager = terminalManagersByWorkspaceId.get(currentRequest.workspaceId);
+				const summary = manager?.getSummary(currentRequest.conversationSessionId) ?? null;
+				const identity = summary?.agentNativeConversationSessionIdentity;
+				if (
+					summary &&
+					summary.agentId === "antigravity" &&
+					(!currentRequest.runtimeSessionIncarnationId ||
+						summary.runtimeSessionIncarnationId === currentRequest.runtimeSessionIncarnationId) &&
+					identity?.sourceAgentId === "antigravity" &&
+					identity.nativeSessionId === currentRequest.nativeSessionId
+				) {
+					try {
+						const reconciled = await reconcileAntigravityUserQuestionTranscriptForTask({
+							workspaceId: currentRequest.workspaceId,
+							taskId: currentRequest.conversationSessionId,
+							sessionId: currentRequest.nativeSessionId,
+							transcriptPath: identity.transcriptPath ?? null,
+							summary,
+						});
+						manager?.recordAgentRaisedUserQuestionLedgerRevision?.(
+							currentRequest.conversationSessionId,
+							reconciled.ledgerRevision,
+							currentRequest.runtimeSessionIncarnationId,
+						);
+					} catch (error) {
+						reportSuppressedFailure("runtime-state-hub.antigravity-user-question-reconciliation", error, {
+							workspaceId: currentRequest.workspaceId,
+							conversationSessionId: currentRequest.conversationSessionId,
+						});
+					}
+				}
+				currentRequest = antigravityQuestionReconciliationPendingByKey.get(key);
+				if (currentRequest) antigravityQuestionReconciliationPendingByKey.delete(key);
+			}
+		})().finally(() => {
+			antigravityQuestionReconciliationInFlight.delete(key);
+			const queued = antigravityQuestionReconciliationPendingByKey.get(key);
+			if (queued) {
+				antigravityQuestionReconciliationPendingByKey.delete(key);
+				scheduleAntigravityUserQuestionTranscriptReconciliation(queued);
+			}
+		});
+	};
 	let acceptedInputListener:
 		| ((input: { workspaceId: string; summary: RuntimeTaskSessionSummary; submittedPromptText?: string }) => void)
 		| null = null;
@@ -530,13 +600,20 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				);
 		},
 		onAntigravityTranscriptTailStep: (observation, tailStep) => {
-			terminalManagersByWorkspaceId
-				.get(observation.workspaceId)
-				?.reconcileAntigravityTranscriptTailStep?.(observation.conversationSessionId, {
+			const manager = terminalManagersByWorkspaceId.get(observation.workspaceId);
+			manager?.reconcileAntigravityTranscriptTailStep?.(observation.conversationSessionId, {
+				runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+				nativeSessionId: observation.nativeSessionId,
+				tailStep,
+			});
+			if (tailStep.observedAskQuestionLifecycleActivity || tailStep.pendingAskQuestion !== null) {
+				scheduleAntigravityUserQuestionTranscriptReconciliation({
+					workspaceId: observation.workspaceId,
+					conversationSessionId: observation.conversationSessionId,
 					runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
 					nativeSessionId: observation.nativeSessionId,
-					tailStep,
 				});
+			}
 		},
 		onClaudeCodeUserInterruptionObserved: (observation, marker) => {
 			terminalManagersByWorkspaceId

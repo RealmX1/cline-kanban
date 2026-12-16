@@ -1721,6 +1721,9 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	exitCode: z.number().nullable(),
 	lastHookAt: z.number().nullable().default(null),
 	latestHookActivity: runtimeTaskHookActivitySchema.nullable().default(null),
+	// 仅非敏感账本状态摘要（decisionId:status:outcome:deliveryState），用于无 command hook 的 harness（如 Antigravity）
+	// 在同态切换新问题或转录延迟落盘 CANCELED 时唤醒前端刷新待答面板，不含任何问题/答案正文。
+	agentRaisedUserQuestionLedgerRevision: z.string().nullable().optional(),
 	warningMessage: z.string().nullable().optional(),
 	latestTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
 	previousTurnCheckpoint: runtimeTaskTurnCheckpointSchema.nullable().optional(),
@@ -7501,9 +7504,10 @@ export type RuntimeAgentRaisedUserQuestionAgentTerminalAnswerForQuestion = z.inf
 >;
 
 export const runtimeAgentRaisedUserQuestionResolvedInAgentTerminalPayloadSchema = z.object({
-	sourceAgentId: z.literal("codex").optional(),
+	sourceAgentId: z.enum(["codex", "antigravity"]).optional(),
 	nativeConversationSessionId: z.string().optional(),
-	// 与 PreToolUse 同源：Claude 使用 tool_use_id；Codex 使用 nativeSessionId:call_id，且禁止正文回落匹配。
+	// 与提问记录同源：Claude 使用 tool_use_id；Codex 使用 nativeSessionId:call_id；
+	// Antigravity 使用 nativeSessionId:step:<stepIndex>:tool:<toolCallIndex>，均禁止正文回落匹配。
 	decisionSourceId: z.string().nullable(),
 	resolutionKind: z.enum([
 		"answered_in_agent_terminal",

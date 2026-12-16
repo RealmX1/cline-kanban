@@ -15,10 +15,17 @@ export type PendingUserDecisionQuestionAnswerDraft = RuntimePendingUserDecisionQ
 
 const PASSIVE_REFRESH_RECOVERY_DELAYS_MS = [15_000, 30_000, 60_000] as const;
 
-function buildPassiveRefreshTriggerKey(
-	latestHookActivity: RuntimeTaskHookActivity | null,
-	promptSubmissionAcceptance: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"] | undefined,
-): string {
+function buildPassiveRefreshTriggerKey(input: {
+	latestHookActivity: RuntimeTaskHookActivity | null;
+	promptSubmissionAcceptance: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"] | undefined;
+	turnOwner?: RuntimeTaskSessionSummary["turnOwner"] | null;
+	liveness?: RuntimeTaskSessionSummary["liveness"] | null;
+	userTurnKind?: RuntimeTaskSessionSummary["userTurnKind"] | null;
+	runtimeSessionIncarnationId?: RuntimeTaskSessionSummary["runtimeSessionIncarnationId"] | null;
+	nativeSessionId?: string | null;
+	userQuestionLedgerRevision?: string | null;
+}): string {
+	const { latestHookActivity, promptSubmissionAcceptance } = input;
 	return JSON.stringify([
 		latestHookActivity
 			? [
@@ -40,6 +47,12 @@ function buildPassiveRefreshTriggerKey(
 					promptSubmissionAcceptance.confirmedAtMs ?? null,
 				]
 			: null,
+		input.turnOwner ?? null,
+		input.liveness ?? null,
+		input.userTurnKind ?? null,
+		input.runtimeSessionIncarnationId ?? null,
+		input.nativeSessionId ?? null,
+		input.userQuestionLedgerRevision ?? null,
 	]);
 }
 
@@ -65,6 +78,12 @@ export function useAgentRaisedPendingUserDecision(input: {
 	taskId: string;
 	runtimeSessionLatestHookActivity: RuntimeTaskHookActivity | null;
 	runtimeSessionPromptSubmissionAcceptance?: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"];
+	runtimeSessionTurnOwner?: RuntimeTaskSessionSummary["turnOwner"] | null;
+	runtimeSessionLiveness?: RuntimeTaskSessionSummary["liveness"] | null;
+	runtimeSessionUserTurnKind?: RuntimeTaskSessionSummary["userTurnKind"] | null;
+	runtimeSessionIncarnationId?: RuntimeTaskSessionSummary["runtimeSessionIncarnationId"] | null;
+	runtimeSessionNativeSessionId?: string | null;
+	runtimeSessionUserQuestionLedgerRevision?: string | null;
 }) {
 	const queryIdentity = `${input.workspaceId ?? ""}\u0000${input.taskId}`;
 	const isMountedRef = useRef(true);
@@ -72,6 +91,15 @@ export function useAgentRaisedPendingUserDecision(input: {
 	latestQueryIdentityRef.current = queryIdentity;
 	const latestHookActivityRef = useRef(input.runtimeSessionLatestHookActivity);
 	latestHookActivityRef.current = input.runtimeSessionLatestHookActivity;
+	const latestUserTurnKindRef = useRef(input.runtimeSessionUserTurnKind ?? null);
+	latestUserTurnKindRef.current = input.runtimeSessionUserTurnKind ?? null;
+	const latestUserQuestionLedgerRevisionRef = useRef(input.runtimeSessionUserQuestionLedgerRevision ?? null);
+	latestUserQuestionLedgerRevisionRef.current = input.runtimeSessionUserQuestionLedgerRevision ?? null;
+	const previousPassiveUserTurnKindByQueryIdentityRef = useRef<{
+		queryIdentity: string;
+		userTurnKind: RuntimeTaskSessionSummary["userTurnKind"] | null;
+		userQuestionLedgerRevision: string | null;
+	} | null>(null);
 	const refreshRequestSequenceRef = useRef(0);
 	const inFlightRequestRef = useRef<{ queryIdentity: string; controller: AbortController } | null>(null);
 	const pendingPassiveRefreshRef = useRef<{ queryIdentity: string; bypassBackoff: boolean } | null>(null);
@@ -97,11 +125,26 @@ export function useAgentRaisedPendingUserDecision(input: {
 
 	const passiveRefreshTriggerKey = useMemo(
 		() =>
-			buildPassiveRefreshTriggerKey(
-				input.runtimeSessionLatestHookActivity,
-				input.runtimeSessionPromptSubmissionAcceptance,
-			),
-		[input.runtimeSessionLatestHookActivity, input.runtimeSessionPromptSubmissionAcceptance],
+			buildPassiveRefreshTriggerKey({
+				latestHookActivity: input.runtimeSessionLatestHookActivity,
+				promptSubmissionAcceptance: input.runtimeSessionPromptSubmissionAcceptance,
+				turnOwner: input.runtimeSessionTurnOwner,
+				liveness: input.runtimeSessionLiveness,
+				userTurnKind: input.runtimeSessionUserTurnKind,
+				runtimeSessionIncarnationId: input.runtimeSessionIncarnationId,
+				nativeSessionId: input.runtimeSessionNativeSessionId,
+				userQuestionLedgerRevision: input.runtimeSessionUserQuestionLedgerRevision,
+			}),
+		[
+			input.runtimeSessionLatestHookActivity,
+			input.runtimeSessionPromptSubmissionAcceptance,
+			input.runtimeSessionTurnOwner,
+			input.runtimeSessionLiveness,
+			input.runtimeSessionUserTurnKind,
+			input.runtimeSessionIncarnationId,
+			input.runtimeSessionNativeSessionId,
+			input.runtimeSessionUserQuestionLedgerRevision,
+		],
 	);
 
 	useEffect(() => {
@@ -219,8 +262,13 @@ export function useAgentRaisedPendingUserDecision(input: {
 					if (passiveFailureBackoffRef.current?.queryIdentity === queryIdentity) {
 						passiveFailureBackoffRef.current = null;
 					}
+					// 同任务存在多条开放记录（如旧题投递失败后又出现新待答问题）时，优先展示最新未作答的待答问题，
+					// 避免已过时的旧投递失败记录永久遮挡当前问题。
+					const matchingDecisions = response.decisions.filter((candidate) => candidate.taskId === input.taskId);
 					const pendingDecision =
-						response.decisions.find((candidate) => candidate.taskId === input.taskId) ?? null;
+						matchingDecisions.filter((candidate) => candidate.recordedAnswerQuestionAnswers === null).at(-1) ??
+						matchingDecisions.at(-1) ??
+						null;
 					discardBrowserAnswerDraftsForTaskExceptPendingDecision(
 						input.workspaceId,
 						input.taskId,
@@ -295,13 +343,35 @@ export function useAgentRaisedPendingUserDecision(input: {
 	);
 
 	useEffect(() => {
-		// Hook ingest 先把 durable decision 落盘，再经 applyHookActivity 发出 task_sessions_updated。
-		// 这里基于语义指纹触发被动同步，避免每次 task_sessions_updated JSON.parse 生成新引用引发请求风暴。
+		// Hook ingest 先把 durable decision 落盘，再经 applyHookActivity 发出 task_sessions_updated；
+		// 无 command hook 的 harness（如 Antigravity）则通过会话语义 facet（turnOwner / liveness / userTurnKind）、
+		// 活体代次与原生会话身份变化触发同步。基于语义指纹触发，避免每次 task_sessions_updated 引发请求风暴。
+		const previous = previousPassiveUserTurnKindByQueryIdentityRef.current;
+		const previousUserTurnKind = previous?.queryIdentity === queryIdentity ? previous.userTurnKind : null;
+		const previousLedgerRevision =
+			previous?.queryIdentity === queryIdentity ? previous.userQuestionLedgerRevision : null;
+		const currentUserTurnKind = latestUserTurnKindRef.current;
+		const currentLedgerRevision = latestUserQuestionLedgerRevisionRef.current;
+		previousPassiveUserTurnKindByQueryIdentityRef.current = {
+			queryIdentity,
+			userTurnKind: currentUserTurnKind,
+			userQuestionLedgerRevision: currentLedgerRevision,
+		};
+		const questionTurnTransitioned =
+			previousUserTurnKind !== currentUserTurnKind &&
+			(previousUserTurnKind === "question" || currentUserTurnKind === "question");
+		const ledgerRevisionChanged =
+			previousLedgerRevision !== currentLedgerRevision &&
+			(previousLedgerRevision !== null || currentLedgerRevision !== null);
 		void runRefresh({
 			mode: "passive",
-			bypassBackoff: isHighPriorityPendingDecisionHookActivity(latestHookActivityRef.current),
+			bypassBackoff:
+				isHighPriorityPendingDecisionHookActivity(latestHookActivityRef.current) ||
+				questionTurnTransitioned ||
+				currentUserTurnKind === "question" ||
+				ledgerRevisionChanged,
 		});
-	}, [runRefresh, passiveRefreshTriggerKey]);
+	}, [queryIdentity, runRefresh, passiveRefreshTriggerKey]);
 
 	useEffect(() => {
 		if (!decision?.recordedAnswerQuestionAnswers || typeof decision.answerDeliveryNextReconciliationAt !== "number")

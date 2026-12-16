@@ -1188,12 +1188,23 @@ export function CardDetailView({
 		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card)
 			? (resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null)
 			: (taskSessions[selectedTaskConversationSessionId] ?? null);
+	const pendingUserDecisionSessionFacets = activeTaskConversationSessionSummary
+		? resolveSessionFacets(activeTaskConversationSessionSummary)
+		: null;
 	const pendingUserDecision = useAgentRaisedPendingUserDecision({
 		workspaceId: isDoneTaskReadOnly ? null : currentProjectId,
 		taskId: selectedTaskConversationSessionId,
 		runtimeSessionLatestHookActivity: activeTaskConversationSessionSummary?.latestHookActivity ?? null,
 		runtimeSessionPromptSubmissionAcceptance:
 			activeTaskConversationSessionSummary?.agentConversationPromptSubmissionAcceptance,
+		runtimeSessionTurnOwner: pendingUserDecisionSessionFacets?.turnOwner ?? null,
+		runtimeSessionLiveness: pendingUserDecisionSessionFacets?.liveness ?? null,
+		runtimeSessionUserTurnKind: pendingUserDecisionSessionFacets?.userTurnKind ?? null,
+		runtimeSessionIncarnationId: activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null,
+		runtimeSessionNativeSessionId:
+			activeTaskConversationSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
+		runtimeSessionUserQuestionLedgerRevision:
+			activeTaskConversationSessionSummary?.agentRaisedUserQuestionLedgerRevision ?? null,
 	});
 	const lastTurnViewKey =
 		diffMode === "last_turn"
@@ -2180,9 +2191,6 @@ export function CardDetailView({
 	);
 	// 提问它的那个会话活体仍在跑、且仍停在提问回合 ⇒ 终端里此刻显示的就是这道题的交互式选择器。
 	// 活体不同（Kanban / 系统重启后 resume、会话被回收后重建）或来源不明（转录补录）⇒ 选择器早已不在。
-	const pendingUserDecisionSessionFacets = activeTaskConversationSessionSummary
-		? resolveSessionFacets(activeTaskConversationSessionSummary)
-		: null;
 	const isAgentStoppedOnPendingQuestionSelectorInLiveTerminal =
 		pendingUserDecision.decision !== null &&
 		pendingUserDecision.decision.originRuntimeSessionIncarnationId !== null &&
@@ -2193,12 +2201,21 @@ export function CardDetailView({
 		pendingUserDecisionSessionFacets?.liveness === "live" &&
 		(pendingUserDecision.decision.agentId === "codex" ||
 			pendingUserDecisionSessionFacets.userTurnKind === "question");
+	const isSameLiveIncarnationRunningNewTurn =
+		pendingUserDecision.decision !== null &&
+		pendingUserDecision.decision.originRuntimeSessionIncarnationId !== null &&
+		pendingUserDecision.decision.originRuntimeSessionIncarnationId ===
+			(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) &&
+		pendingUserDecisionSessionFacets?.liveness === "live" &&
+		pendingUserDecisionSessionFacets.turnOwner === "agent";
 	const isPendingQuestionRaisedByEarlierAgentSessionIncarnation =
 		pendingUserDecision.decision !== null &&
-		(pendingUserDecision.decision.nativeToolCallOutcome !== undefined ||
+		((pendingUserDecision.decision.nativeToolCallOutcome !== undefined && !isSameLiveIncarnationRunningNewTurn) ||
 			pendingUserDecision.decision.originRuntimeSessionIncarnationId === null ||
 			pendingUserDecision.decision.originRuntimeSessionIncarnationId !==
-				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null));
+				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) ||
+			(pendingUserDecision.decision.agentId === "antigravity" &&
+				pendingUserDecisionSessionFacets?.liveness !== "live"));
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel || isPeerTranscriptDocumentReaderDefaultMode) &&
