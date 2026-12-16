@@ -53,6 +53,7 @@ description: 在 Cline Kanban 任务实现收尾时分析并注册部署后验�
    - 只能补充更严格的类别，不能删掉分类器判出的类别。
    - 不属于任何一类的影响用 `other`，并用 `--other-description` 写清楚影响。
 3. 仓库未配置协调远端时，声明只写入本机 notes（输出里 `sync.outcome=not_configured`），属正常情况。
+4. notes 挂在提交 SHA 上：最后一次吸收 base（rebase）之后、handback 之前声明或复核；`setup` 已配 `notes.rewriteRef` 让 rebase/amend 带走 notes，cherry-pick/squash 不会，改写后须重新声明。
 
 ## Failure Gates & Output Expectations
 

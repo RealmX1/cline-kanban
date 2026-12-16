@@ -9,6 +9,7 @@ import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../core/
 import {
 	evaluateRemediationClaimGate,
 	openFailureIssueForClaimedRedCommit,
+	shouldOpenFailureIssueForClaim,
 } from "../cross-device-sync/train-integration";
 import { KANBAN_RUNTIME_INHERITED_WORK_UNIT_IDENTITY_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB_AT_START } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 import {
@@ -1012,6 +1013,73 @@ export async function dispatchMainlineTrainAlertRemediation(
 			: {}),
 	});
 
+	// 跨设备红灯认领门（见 src/cross-device-sync/train-integration.ts）：他人持有时延后且不耗重试次数；
+	// 状态未知时按已延后次数决定。返回 deferred 时调用方直接交回该记录。
+	const runRemediationClaimGate = async (params: {
+		action: string;
+		idempotencyKey: string | null;
+		targetTaskId: string | null;
+		redCommitSha: string;
+	}): Promise<
+		| { deferred: MainlineTrainAlertRemediationDispatch }
+		| { deferred: null; gate: Awaited<ReturnType<typeof evaluateRemediationClaimGate>> }
+	> => {
+		const previousUnknownDeferrals =
+			previousDispatch?.deliveryStatus === DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
+				? (previousDispatch.pendingRecheckCount ?? 0)
+				: 0;
+		const gate = await (input.deps?.evaluateRemediationClaimGate ?? evaluateRemediationClaimGate)({
+			repoPath: canonicalRepoPath,
+			baseRef: input.alert.baseRef,
+			platformKey: input.alert.platformKey,
+			redCommitSha: params.redCommitSha,
+			previousUnknownDeferrals,
+		});
+		if (gate.decision === "proceed") return { deferred: null, gate };
+		const deferredBecauseUnknown = gate.claim.outcome !== "held_by_other";
+		return {
+			deferred: makeFailed({
+				action: params.action,
+				idempotencyKey: params.idempotencyKey,
+				targetTaskId: params.targetTaskId,
+				errorSummary: gate.note,
+				deliveryStatus: deferredBecauseUnknown
+					? DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
+					: DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS,
+				attemptCountOverride: previousAttemptCount,
+				...(deferredBecauseUnknown ? { pendingRecheckCount: previousUnknownDeferrals + 1 } : {}),
+			}),
+		};
+	};
+
+	// 本机持有认领且认领上还没有 issue 时，开失败记录 issue（三条派修复路径共用；尽力而为，失败不影响派修复）。
+	const openFailureIssueIfClaimHeld = async (params: {
+		gate: Awaited<ReturnType<typeof evaluateRemediationClaimGate>>;
+		redCommitSha: string;
+		repairTaskId: string;
+	}): Promise<void> => {
+		const claim = params.gate.claim;
+		if (!shouldOpenFailureIssueForClaim(claim)) return;
+		if (claim?.outcome !== "claimed" && claim?.outcome !== "already_held_by_self") return;
+		await (input.deps?.openFailureIssueForClaimedRedCommit ?? openFailureIssueForClaimedRedCommit)({
+			repoPath: canonicalRepoPath,
+			baseRef: input.alert.baseRef,
+			platformKey: input.alert.platformKey,
+			redCommitSha: params.redCommitSha,
+			holderInstanceId: claim.claim.holderInstanceId,
+			title: `[mainline-train] ${input.alert.baseRef} 红灯：${params.redCommitSha.slice(0, 12)}（${input.alert.platformKey}）`,
+			body: [
+				`- 首个坏提交：${params.redCommitSha}`,
+				`- 列车目标提交：${input.alert.targetCommitSha}`,
+				`- 平台：${input.alert.platformKey}`,
+				`- 运行：${input.alert.runId}`,
+				`- 认领设备：${claim.claim.holderDisplayName ?? claim.claim.holderInstanceId}`,
+				`- 修复任务：${params.repairTaskId}`,
+				`- 失败测试文件：${input.alert.failingTestFiles.join(", ") || "（无）"}`,
+			].join("\n"),
+		}).catch(() => null);
+	};
+
 	try {
 		// 1. 策略显式关闭（或策略对象非法触发 fail-closed / maxRetryAttempts === 0）时，不触碰外部 CLI
 		if (!policy.enabled || (!previousDispatch && policy.maxRetryAttempts === 0)) {
@@ -1334,6 +1402,21 @@ export async function dispatchMainlineTrainAlertRemediation(
 				});
 			}
 
+			// CLI 可用后才认领，避免本机无法派单时白占租约。
+			const messageRedCommitSha = report.firstBadCommitSha?.trim() || input.alert.targetCommitSha.trim();
+			const messageClaim = await runRemediationClaimGate({
+				action: "dispatch_back_to_active_task",
+				idempotencyKey: plan.idempotencyKey,
+				targetTaskId: plan.taskId,
+				redCommitSha: messageRedCommitSha,
+			});
+			if (messageClaim.deferred) return messageClaim.deferred;
+			await openFailureIssueIfClaimHeld({
+				gate: messageClaim.gate,
+				redCommitSha: messageRedCommitSha,
+				repairTaskId: plan.taskId,
+			});
+
 			const messageOutput = await runKanbanCli([
 				"task",
 				"message",
@@ -1617,6 +1700,19 @@ export async function dispatchMainlineTrainAlertRemediation(
 					}
 				}
 
+				const restartClaim = await runRemediationClaimGate({
+					action: "auto_fix_in_isolated_worktree",
+					idempotencyKey,
+					targetTaskId: matchedExisting.id,
+					redCommitSha: anchorCommitSha,
+				});
+				if (restartClaim.deferred) return restartClaim.deferred;
+				await openFailureIssueIfClaimHeld({
+					gate: restartClaim.gate,
+					redCommitSha: anchorCommitSha,
+					repairTaskId: matchedExisting.id,
+				});
+
 				const retryStartOutput = await runKanbanCli([
 					"task",
 					"start",
@@ -1705,37 +1801,15 @@ export async function dispatchMainlineTrainAlertRemediation(
 			};
 		}
 
-		// 6.1.5 跨设备红灯认领：同一个首个坏提交只由一台设备派修复（见 src/cross-device-sync/train-integration.ts）。
-		const claimGate = await (input.deps?.evaluateRemediationClaimGate ?? evaluateRemediationClaimGate)({
-			repoPath: canonicalRepoPath,
-			baseRef: input.alert.baseRef,
+		// 6.1.5 跨设备红灯认领：同一平台上的同一个首个坏提交只由一台设备派修复。
+		const createClaim = await runRemediationClaimGate({
+			action: "auto_fix_in_isolated_worktree",
+			idempotencyKey,
+			targetTaskId: previousDispatch?.targetTaskId ?? null,
 			redCommitSha: anchorCommitSha,
-			previousUnknownDeferrals:
-				previousDispatch?.deliveryStatus === DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
-					? (previousDispatch.pendingRecheckCount ?? 0)
-					: 0,
 		});
-		if (claimGate.decision === "defer") {
-			const deferredBecauseUnknown = claimGate.claim.outcome !== "held_by_other";
-			return makeFailed({
-				action: "auto_fix_in_isolated_worktree",
-				idempotencyKey,
-				targetTaskId: previousDispatch?.targetTaskId ?? null,
-				errorSummary: claimGate.note,
-				deliveryStatus: deferredBecauseUnknown
-					? DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
-					: DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS,
-				attemptCountOverride: previousAttemptCount,
-				...(deferredBecauseUnknown
-					? {
-							pendingRecheckCount:
-								previousDispatch?.deliveryStatus === DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS
-									? (previousDispatch.pendingRecheckCount ?? 0) + 1
-									: 1,
-						}
-					: {}),
-			});
-		}
+		if (createClaim.deferred) return createClaim.deferred;
+		const claimGate = createClaim.gate;
 
 		// 6.2 严格遵守 task-authoring-and-startup-settings.md：先 task create --preview 拿 resolvedSettingsFingerprint
 		const title = buildMonitorFixTaskTitle(anchorCommitSha);
@@ -1839,24 +1913,12 @@ export async function dispatchMainlineTrainAlertRemediation(
 			});
 		}
 
-		// 6.3.5 本机刚认领到这个红提交：在私有协调仓开失败记录 issue 并写回认领（尽力而为，不影响派修复）。
-		if (claimGate.claim?.outcome === "claimed") {
-			await (input.deps?.openFailureIssueForClaimedRedCommit ?? openFailureIssueForClaimedRedCommit)({
-				repoPath: canonicalRepoPath,
-				baseRef: input.alert.baseRef,
-				redCommitSha: anchorCommitSha,
-				title: `[mainline-train] ${input.alert.baseRef} 红灯：${anchorCommitSha.slice(0, 12)}（${input.alert.platformKey}）`,
-				body: [
-					`- 首个坏提交：${anchorCommitSha}`,
-					`- 列车目标提交：${input.alert.targetCommitSha}`,
-					`- 平台：${input.alert.platformKey}`,
-					`- 运行：${input.alert.runId}`,
-					`- 认领设备：${claimGate.claim.claim.holderDisplayName ?? claimGate.claim.claim.holderInstanceId}`,
-					`- 修复任务：${createdTaskId}`,
-					`- 失败测试文件：${failingFilesForFingerprint.join(", ") || "（无）"}`,
-				].join("\n"),
-			}).catch(() => null);
-		}
+		// 6.3.5 本机持有认领且还没有 issue：在私有协调仓开失败记录 issue 并写回认领（尽力而为，不影响派修复）。
+		await openFailureIssueIfClaimHeld({
+			gate: claimGate,
+			redCommitSha: anchorCommitSha,
+			repairTaskId: createdTaskId,
+		});
 
 		// 6.4 若策略开启 autoStartMonitorFixTask，则调用 task start 唤醒执行
 		if (!policy.autoStartMonitorFixTask) {

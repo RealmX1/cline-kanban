@@ -1214,6 +1214,135 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		expect(isAlertRemediationDispatchTerminal(expiredPendingRecheck)).toBe(true);
 	});
 
+	it("dispatch_back_to_active_task 同样经过跨设备认领门：他人持有时不向原任务投递", async () => {
+		const tempDir = createTempDir();
+		const reportPath = join(tempDir, "triage-claim-gate-message.json");
+		const report = makeReport();
+		writeFileSync(reportPath, JSON.stringify(report), "utf8");
+		const cliCalls: string[][] = [];
+		const gateInputs: Array<{ platformKey: string; redCommitSha: string }> = [];
+		const deferred = await dispatchMainlineTrainAlertRemediation({
+			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			alert: makeAlert({ triageReportPath: reportPath }),
+			env: {},
+			deps: {
+				now: () => Date.parse("2026-12-16T05:00:00.000Z"),
+				resolveKanbanCli: () => ({
+					ok: true as const,
+					spec: { command: FAKE_CLI_PATH, prefixArgs: [], source: "runtime_bound_env" as const },
+				}),
+				cliCommandRunner: async (input: KanbanCliCommandExecutionInput) => {
+					cliCalls.push([...input.args]);
+					throw new Error(`unexpected cli call: ${input.args.join(" ")}`);
+				},
+				evaluateRemediationClaimGate: async (input) => {
+					gateInputs.push({ platformKey: input.platformKey, redCommitSha: input.redCommitSha });
+					return {
+						decision: "defer",
+						claim: {
+							outcome: "held_by_other",
+							claim: {
+								schemaVersion: 1,
+								redCommitSha: COMMIT_FIRST_BAD,
+								baseRef: "main",
+								platformKey: "darwin-arm64-node22",
+								holderInstanceId: "inst-other",
+								holderDisplayName: "M4 MM",
+								status: "claimed",
+								claimedAtEpochMs: 1,
+								leaseExpiresAtEpochMs: 2,
+								issueUrl: null,
+								resolvedByCommitSha: null,
+							},
+						},
+						note: "已由 M4 MM 认领",
+					};
+				},
+			},
+		});
+		expect(gateInputs).toEqual([{ platformKey: "darwin-arm64-node22", redCommitSha: COMMIT_FIRST_BAD }]);
+		expect(deferred.status).toBe("failed");
+		expect(deferred.action).toBe("dispatch_back_to_active_task");
+		expect(deferred.deliveryStatus).toBe(DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS);
+		expect(deferred.attemptCount).toBe(0);
+		expect(cliCalls).toEqual([]);
+	});
+
+	it("dispatch_back_to_active_task：CLI 不可用时不占认领；本机持有且无 issue 时为回派开失败记录 issue", async () => {
+		const tempDir = createTempDir();
+		const reportPath = join(tempDir, "triage-claim-gate-message-issue.json");
+		writeFileSync(reportPath, JSON.stringify(makeReport()), "utf8");
+		let gateCalls = 0;
+		const unresolved = await dispatchMainlineTrainAlertRemediation({
+			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			alert: makeAlert({ triageReportPath: reportPath }),
+			env: {},
+			deps: {
+				now: () => Date.parse("2026-12-16T05:00:00.000Z"),
+				resolveKanbanCli: () => ({ ok: false as const, reason: "没有可用的 Kanban CLI" }),
+				evaluateRemediationClaimGate: async () => {
+					gateCalls += 1;
+					return { decision: "proceed", claim: null, note: "" };
+				},
+			},
+		});
+		expect(unresolved.status).toBe("failed");
+		expect(gateCalls).toBe(0);
+
+		const issueRequests: Array<{ redCommitSha: string; body: string; holderInstanceId: string }> = [];
+		const dispatched = await dispatchMainlineTrainAlertRemediation({
+			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			alert: makeAlert({ triageReportPath: reportPath }),
+			env: {},
+			deps: {
+				now: () => Date.parse("2026-12-16T05:00:00.000Z"),
+				resolveKanbanCli: () => ({
+					ok: true as const,
+					spec: { command: FAKE_CLI_PATH, prefixArgs: [], source: "runtime_bound_env" as const },
+				}),
+				cliCommandRunner: async (input: KanbanCliCommandExecutionInput) => {
+					if (input.args[1] === "message") {
+						return okJsonOutput({ ok: true, terminal_delivery_status: "delivered_and_submit_confirmed" });
+					}
+					throw new Error(`unexpected cli call: ${input.args.join(" ")}`);
+				},
+				evaluateRemediationClaimGate: async () => ({
+					decision: "proceed",
+					claim: {
+						outcome: "already_held_by_self",
+						claim: {
+							schemaVersion: 1,
+							redCommitSha: COMMIT_FIRST_BAD,
+							baseRef: "main",
+							platformKey: "darwin-arm64-node22",
+							holderInstanceId: "inst-local",
+							holderDisplayName: "ws-a",
+							status: "claimed",
+							claimedAtEpochMs: 1,
+							leaseExpiresAtEpochMs: 2,
+							issueUrl: null,
+							resolvedByCommitSha: null,
+						},
+					},
+					note: "本机已持有",
+				}),
+				openFailureIssueForClaimedRedCommit: async (issueInput) => {
+					issueRequests.push({
+						redCommitSha: issueInput.redCommitSha,
+						body: issueInput.body,
+						holderInstanceId: issueInput.holderInstanceId,
+					});
+					return "https://github.com/example/private/issues/2";
+				},
+			},
+		});
+		expect(issueRequests).toHaveLength(1);
+		expect(issueRequests[0]).toMatchObject({ redCommitSha: COMMIT_FIRST_BAD, holderInstanceId: "inst-local" });
+		expect(issueRequests[0]?.body).toContain("task-abc12");
+		expect(dispatched.action).toBe("dispatch_back_to_active_task");
+		expect(dispatched.status).toBe("dispatched");
+	});
+
 	it("auto_fix 跨设备认领门：他人持有时延后且不耗重试次数；状态未知先延后、超过上限放行；本机认领后开失败记录 issue", async () => {
 		const tempDir = createTempDir();
 		const reportPath = join(tempDir, "triage-claim-gate.json");
@@ -1233,6 +1362,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 			schemaVersion: 1 as const,
 			redCommitSha: COMMIT_FIRST_BAD,
 			baseRef: "main",
+			platformKey: "darwin-arm64-node22",
 			holderInstanceId: "inst-other",
 			holderDisplayName: "M4 MM",
 			status: "claimed" as const,

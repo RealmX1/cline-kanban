@@ -1,5 +1,6 @@
 // 用 Kanban CLI 创建并启动「跟进部署」任务（与测试列车派修复卡同一套 CLI 解析与子进程执行）。
 
+import { delimiter, dirname } from "node:path";
 import {
 	defaultKanbanCliCommandRunner,
 	type KanbanCliCommandRunner,
@@ -29,12 +30,21 @@ export function createKanbanCliDeployFollowTaskDispatcher(
 		const resolution = resolveKanbanCliInvocation({ canonicalRepositoryPath: request.repoPath, env });
 		if (!resolution.ok) return { ok: false, detail: resolution.reason };
 		const runCli = deps.runCli ?? defaultKanbanCliCommandRunner;
+		const sanitizedEnv = sanitizeKanbanCliChildEnvironment(env);
+		// 用主仓打包的 dist/cli.js 时，让子进程优先用同目录的已验证 Node（与测试列车派修复卡一致）。
+		const childEnv =
+			resolution.spec.source === "canonical_repo_dist_cli"
+				? {
+						...sanitizedEnv,
+						PATH: [dirname(resolution.spec.command), sanitizedEnv.PATH].filter(Boolean).join(delimiter),
+					}
+				: sanitizedEnv;
 		const run = (args: string[]) =>
 			runCli({
 				command: resolution.spec.command,
 				args: [...resolution.spec.prefixArgs, ...args],
 				cwd: request.repoPath,
-				env: sanitizeKanbanCliChildEnvironment(env),
+				env: childEnv,
 				timeoutMs: CLI_TIMEOUT_MS,
 			});
 		const created = await run([
@@ -57,10 +67,17 @@ export function createKanbanCliDeployFollowTaskDispatcher(
 		const task = createdObject?.task as { id?: unknown } | undefined;
 		const taskId = typeof task?.id === "string" ? task.id : null;
 		if (!taskId) {
-			return { ok: false, detail: `task create 失败：${(created.stderr || created.stdout).slice(0, 500)}` };
+			const reason = created.spawnError
+				? `无法启动 CLI：${created.spawnError}`
+				: created.timedOut
+					? `超时（${CLI_TIMEOUT_MS}ms）`
+					: `exit ${created.exitCode}：${(created.stderr || created.stdout).slice(0, 500)}`;
+			return { ok: false, detail: `task create 失败，${reason}` };
 		}
-		// 启动失败也算已派发：卡已存在（留在 Backlog 由用户处理），避免下一轮再建一张重复的卡。
-		await run(["task", "start", "--project-path", request.repoPath, "--task-id", taskId]);
-		return { ok: true, taskId };
+		// 启动失败也算已派发（卡已存在，避免下一轮再建重复的卡），但如实报告未启动，由调用方告警。
+		const started = await run(["task", "start", "--project-path", request.repoPath, "--task-id", taskId]);
+		const startedObject = started.exitCode === 0 ? parseJsonObject(started.stdout) : null;
+		// 服务端可能 exit 0 + ok:true 却未启动（例如 Backlog 启动就绪复核拦截时 started:false）。
+		return { ok: true, taskId, started: startedObject?.ok === true && startedObject.started !== false };
 	};
 }

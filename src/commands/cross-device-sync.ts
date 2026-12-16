@@ -3,9 +3,14 @@
 
 import { resolve } from "node:path";
 import type { Command } from "commander";
-import { CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION, readCrossDeviceSyncConfig } from "../cross-device-sync/config";
+import {
+	CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION,
+	parseDeployReadyPlatforms,
+	readCrossDeviceSyncConfig,
+} from "../cross-device-sync/config";
 import {
 	fetchAllCoordinationRefs,
+	isCommitInPublicBase,
 	listTrackedRedClaims,
 	readTrackedDeployReady,
 } from "../cross-device-sync/coordination";
@@ -16,7 +21,12 @@ import {
 	planDeployBatch,
 	writeDeployImpactDeclaration,
 } from "../cross-device-sync/deploy-impact";
-import { DEPLOY_IMPACT_NOTES_REF, syncNotesWithCoordinationRemote } from "../cross-device-sync/notes";
+import { resolveRepositoryGitIdentity } from "../cross-device-sync/git-refs";
+import {
+	DEPLOY_IMPACT_NOTES_REF,
+	GREEN_ATTESTATION_NOTES_REF,
+	syncNotesWithCoordinationRemote,
+} from "../cross-device-sync/notes";
 import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote } from "../cross-device-sync/refresh";
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
@@ -177,6 +187,11 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					}
 					if (autoDeploy !== undefined) updates.push(["autoDeploy", String(autoDeploy)]);
 					if (options.deployReadyPlatforms !== undefined) {
+						if (parseDeployReadyPlatforms(options.deployReadyPlatforms) === null) {
+							throw new Error(
+								"--deploy-ready-platforms 须为逗号分隔的平台键（如 darwin-arm64-node22,linux-x64-node22）。",
+							);
+						}
 						updates.push(["deployReadyPlatforms", options.deployReadyPlatforms.trim()]);
 					}
 					if (publishBaseOnLanding !== undefined) {
@@ -190,6 +205,19 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							value,
 						]);
 						if (!written.ok) throw new Error(written.error ?? `写入 ${key} 失败`);
+					}
+					// 关闭自动部署时一并撤销登记的授权原话：再次开启必须重新登记。
+					if (autoDeploy === false) {
+						await runGit(repoPath, [
+							"config",
+							"--local",
+							"--unset-all",
+							`${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION}.autoDeployAuthorizationQuote`,
+						]);
+					}
+					// 部署影响声明挂在提交上：吸收 base 时的 rebase/amend 需要把 notes 带到新提交上。
+					if (options.coordinationRemote !== undefined) {
+						await ensureDeployImpactNotesFollowRewrites(repoPath);
 					}
 					return {
 						repoPath,
@@ -285,12 +313,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 				const baseRef = options.baseRef ?? (await inspectLocalBaseAgainstPublicRemote({ repoPath })).baseRef;
 				if (!baseRef) throw new Error("无法确定 base 分支，请用 --base-ref 指定。");
 				let fromOid = options.from ? await resolveCommitOid(repoPath, options.from) : null;
-				if (!fromOid) {
-					const workspace = (await listWorkspaceIndexEntries()).find(
-						(entry) => resolve(entry.repoPath) === repoPath,
-					);
-					fromOid = workspace ? await readCurrentDeployedSourceCommitOfWorkspace(workspace.workspaceId) : null;
-				}
+				if (!fromOid) fromOid = await readDeployedOidOfRepository(repoPath);
 				if (!fromOid) throw new Error("读不到该项目当前部署的源提交，请用 --from 指定。");
 				let toOid = options.to ? await resolveCommitOid(repoPath, options.to) : null;
 				if (!toOid) {
@@ -298,14 +321,30 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					toOid = await readTrackedDeployReady(repoPath, baseRef);
 				}
 				if (!toOid) throw new Error("私有协调仓上还没有 deploy-ready，请用 --to 指定。");
+				// 私有仓不是代码来源：终点必须已进入公开远端 base，否则不给可直接部署的目标。
+				const toInPublicBase = await isCommitInPublicBase(repoPath, baseRef, toOid);
 				const config = await readCrossDeviceSyncConfig(repoPath);
+				// 其他设备的部署影响声明与判绿证明可能还没取回：同步失败时不给可直接部署的目标（fail-closed）。
+				const notesSync: Record<string, string> = {};
+				if (config.coordinationRemote) {
+					for (const notesRef of [DEPLOY_IMPACT_NOTES_REF, GREEN_ATTESTATION_NOTES_REF]) {
+						notesSync[notesRef] = (
+							await syncNotesWithCoordinationRemote({ repoPath, notesRef, push: false })
+						).outcome;
+					}
+				}
+				const notesSynced = Object.values(notesSync).every((outcome) => outcome !== "unknown");
 				const plan = await planDeployBatch({
 					repoPath,
 					fromOid,
 					toOid,
 					requiredPlatformKeys: config.deployReadyPlatforms,
 				});
-				return { baseRef, plan };
+				if (!notesSynced || !toInPublicBase) {
+					plan.requiresAgentReview = true;
+					plan.autoDeployableTargetOid = null;
+				}
+				return { baseRef, notesSync, notesSynced, toInPublicBase, plan };
 			}),
 		);
 
@@ -342,4 +381,25 @@ async function resolveCommitOid(repoPath: string, rev: string): Promise<string> 
 	const resolved = await runGit(repoPath, ["rev-parse", "--verify", "--end-of-options", `${rev}^{commit}`]);
 	if (!resolved.ok || !resolved.stdout) throw new Error(`无法解析提交 ${rev}`);
 	return resolved.stdout;
+}
+
+/** 该仓库（按解析符号链接后的 git common dir 匹配全部登记目录）当前部署的源提交。 */
+async function readDeployedOidOfRepository(repoPath: string): Promise<string | null> {
+	const target = (await resolveRepositoryGitIdentity(repoPath))?.commonDirectory;
+	if (!target) return null;
+	for (const entry of await listWorkspaceIndexEntries()) {
+		const identity = await resolveRepositoryGitIdentity(entry.repoPath).catch(() => null);
+		if (identity?.commonDirectory !== target) continue;
+		const deployed = await readCurrentDeployedSourceCommitOfWorkspace(entry.workspaceId).catch(() => null);
+		if (deployed) return deployed;
+	}
+	return null;
+}
+
+/** 让 rebase/amend 把部署影响声明 notes 带到改写后的提交上（git 默认只改写 refs/notes/commits）。 */
+async function ensureDeployImpactNotesFollowRewrites(repoPath: string): Promise<void> {
+	const existing = await runGit(repoPath, ["config", "--local", "--get-all", "notes.rewriteRef"]);
+	const refs = existing.ok ? existing.stdout.split("\n").map((line) => line.trim()) : [];
+	if (refs.includes(DEPLOY_IMPACT_NOTES_REF)) return;
+	await runGit(repoPath, ["config", "--local", "--add", "notes.rewriteRef", DEPLOY_IMPACT_NOTES_REF]);
 }

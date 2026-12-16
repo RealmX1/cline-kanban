@@ -153,4 +153,4 @@ v2 manifest 在候选完成后固定产物摘要。`runtimeStartingState` 区分
 
 ## 兼容与验证
 
-旧 v1 manifest 与冻结工具不迁移、不重放。实现不执行生产部署、源码同步或自动回滚。隔离回归覆盖五条代表轨迹、真实 supervisor 自动接回、标准打包入口的离线全程、重复启动、Stop、部分发布、错误绑定与后续正常回收；测试依赖 HOME/CODEX_HOME 隔离和 Git fixture。真实服务的 CLI、接管回执与最终原生交回仍由 PDV 观察。
+旧 v1 manifest 与冻结工具不迁移、不重放。本执行器自身不发起生产部署、源码同步或自动回滚；跨设备跟进 deploy-ready 时由用户登记授权后派出的 agent 经本标准入口部署，必要时用版本化回退恢复上一份发布（见 `docs/cross-device-git-sync.md`）。隔离回归覆盖五条代表轨迹、真实 supervisor 自动接回、标准打包入口的离线全程、重复启动、Stop、部分发布、错误绑定与后续正常回收；测试依赖 HOME/CODEX_HOME 隔离和 Git fixture。真实服务的 CLI、接管回执与最终原生交回仍由 PDV 观察。

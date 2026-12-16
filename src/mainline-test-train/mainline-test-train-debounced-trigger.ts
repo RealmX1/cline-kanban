@@ -40,6 +40,8 @@ import {
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "./mainline-test-train-watermark-store";
 import {
+	DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS,
+	DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS,
 	type DispatchMainlineTrainAlertRemediationInput,
 	dispatchMainlineTrainAlertRemediation,
 	isAlertRemediationDispatchTerminal,
@@ -1403,11 +1405,17 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				}
 			}
 
+			// 跨设备认领延后（他人持有或状态未知）由 dispatcher 保留原 attemptCount，不消耗重试额度，这里不能再按预留值抬高。
+			const isCrossDeviceClaimDeferral =
+				nextDispatch.status === "failed" &&
+				(nextDispatch.deliveryStatus === DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS ||
+					nextDispatch.deliveryStatus === DEFERRED_CLAIM_STATE_UNKNOWN_DELIVERY_STATUS);
 			const normalizedNextDispatch: MainlineTrainAlertRemediationDispatch = {
 				...nextDispatch,
-				attemptCount: isPendingRecheck
-					? nextDispatch.attemptCount
-					: Math.max(nextDispatch.attemptCount, reservedAttemptCount),
+				attemptCount:
+					isPendingRecheck || isCrossDeviceClaimDeferral
+						? nextDispatch.attemptCount
+						: Math.max(nextDispatch.attemptCount, reservedAttemptCount),
 				...(reservedPendingRecheckCount !== undefined
 					? { pendingRecheckCount: Math.max(nextDispatch.pendingRecheckCount ?? 0, reservedPendingRecheckCount) }
 					: {}),

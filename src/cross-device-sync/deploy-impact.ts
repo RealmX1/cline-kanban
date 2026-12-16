@@ -4,8 +4,8 @@
 // - none：只改文档、测试、计划等不进入运行时的文件，以及只影响静态页面的 web-ui 源码；
 // - restart-only：运行时代码有改动，需要重启，但没有协议或 schema 变化；
 // - dependencies：依赖清单或 lockfile 变了，部署前要装依赖；
-// - session-continuity：PTY host 线协议版本、hook 协议入口变了，部署会断开活会话；
-// - state-migration：磁盘 schema 版本常量变了，状态迁移后不可直接回退；
+// - session-continuity：PTY host 线协议版本、hook 协议或 CLI 入口变了，部署可能打断活会话；
+// - state-migration：磁盘 schema/index/table 等版本常量变了，状态迁移后不可直接回退；
 // - peer-protocol：跨实例协议版本变了，设备间版本错位时互访会出问题；
 // - other：不属于以上任何一类、由 agent 在声明里用文字说明的影响（程序不会判出这一类）。
 // 前三类允许「分批越过」，后四类不允许，且需要 agent 复核后再部署。
@@ -47,10 +47,22 @@ const DEPENDENCY_MANIFEST_FILE_NAMES = new Set([
 /** 不进入运行时构建产物的路径前缀与文件后缀。 */
 const NON_RUNTIME_PATH_PREFIXES = ["docs/", "test/", ".plan/", ".github/", ".claude/", ".codex/", ".clinerules/"];
 const NON_RUNTIME_FILE_SUFFIXES = [".md", ".test.ts", ".test.tsx", ".spec.ts"];
-const SESSION_CONTINUITY_PATH_PREFIXES = ["src/commands/hook-events/", "src/commands/hooks.ts"];
-const SESSION_CONTINUITY_VERSION_CONSTANT_PATTERN = /\bAGENT_SESSION_PTY_HOST_WIRE_PROTOCOL_VERSION\b[^=\n]*=/u;
-const PEER_PROTOCOL_VERSION_CONSTANT_PATTERN = /\bPEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION\b[^=\n]*=/u;
-const STATE_SCHEMA_VERSION_CONSTANT_PATTERN = /\b[A-Z0-9_]*SCHEMA_VERSION\b[^=\n]*=/u;
+/** hook 协议与 CLI 入口：活会话里的 agent 与 hook 会调用它们，变化可能打断正在运行的会话。 */
+const SESSION_CONTINUITY_PATH_PREFIXES = [
+	"src/commands/hook-events/",
+	"src/commands/hooks.ts",
+	"src/kanban-agent-hook-cli.ts",
+	"src/cli.ts",
+];
+/**
+ * 版本常量只认声明形式（`[export] const|let|var NAME[: T] = …`）的增删行，避免把比较语句或正则文本误判为版本变化。
+ * 捕获组是常量名。
+ */
+const VERSION_CONSTANT_DECLARATION_PATTERN =
+	/^[+-]\s*(?:export\s+)?(?:const|let|var)\s+([A-Z][A-Z0-9_]*_VERSION)\s*(?::[^=]*)?=(?!=)/u;
+const SESSION_CONTINUITY_VERSION_CONSTANT_NAME_PATTERN = /(?:PTY_HOST_WIRE_PROTOCOL|WIRE_PROTOCOL)_VERSION$/u;
+const PEER_PROTOCOL_VERSION_CONSTANT_NAME_PATTERN = /^PEER_[A-Z0-9_]*PROTOCOL_VERSION$/u;
+const STATE_VERSION_CONSTANT_NAME_PATTERN = /(?:SCHEMA|INDEX|TABLE|STORAGE|FORMAT|LEDGER|STATE)_VERSION$/u;
 
 export interface DeployImpactClassification {
 	categories: DeployImpactCategory[];
@@ -100,7 +112,9 @@ export async function classifyDeployImpact(input: {
 			categories.add("restart-only");
 		}
 	}
-	const runtimeSourcePaths = paths.filter((path) => path.startsWith("src/") || path.startsWith("packages/"));
+	const runtimeSourcePaths = paths.filter(
+		(path) => (path.startsWith("src/") || path.startsWith("packages/")) && !isNonRuntimePath(path),
+	);
 	if (runtimeSourcePaths.length > 0) {
 		const diff = await runGit(input.repoPath, [
 			"diff",
@@ -115,20 +129,27 @@ export async function classifyDeployImpact(input: {
 		if (!diff.ok) throw new Error(diff.error ?? "读取改动内容失败");
 		let currentPath = "";
 		for (const line of diff.stdout.split("\n")) {
-			if (line.startsWith("+++ ")) {
-				currentPath = line.replace(/^\+\+\+ (b\/)?/u, "");
+			if (line.startsWith("--- ")) {
+				const oldPath = line.replace(/^--- (a\/)?/u, "");
+				if (oldPath !== "/dev/null") currentPath = oldPath;
 				continue;
 			}
-			if (!(line.startsWith("+") || line.startsWith("-")) || line.startsWith("---")) continue;
-			if (SESSION_CONTINUITY_VERSION_CONSTANT_PATTERN.test(line)) {
+			if (line.startsWith("+++ ")) {
+				const newPath = line.replace(/^\+\+\+ (b\/)?/u, "");
+				if (newPath !== "/dev/null") currentPath = newPath;
+				continue;
+			}
+			const constantName = VERSION_CONSTANT_DECLARATION_PATTERN.exec(line)?.[1];
+			if (!constantName) continue;
+			if (SESSION_CONTINUITY_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) {
 				categories.add("session-continuity");
-				evidence.push(`session-continuity: ${currentPath} PTY host 线协议版本常量变化`);
-			} else if (PEER_PROTOCOL_VERSION_CONSTANT_PATTERN.test(line)) {
+				evidence.push(`session-continuity: ${currentPath} ${constantName} 变化`);
+			} else if (PEER_PROTOCOL_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) {
 				categories.add("peer-protocol");
-				evidence.push(`peer-protocol: ${currentPath} 跨实例协议版本常量变化`);
-			} else if (STATE_SCHEMA_VERSION_CONSTANT_PATTERN.test(line)) {
+				evidence.push(`peer-protocol: ${currentPath} ${constantName} 变化`);
+			} else if (STATE_VERSION_CONSTANT_NAME_PATTERN.test(constantName)) {
 				categories.add("state-migration");
-				evidence.push(`state-migration: ${currentPath} schema 版本常量变化`);
+				evidence.push(`state-migration: ${currentPath} ${constantName} 变化`);
 			}
 		}
 	}
@@ -278,7 +299,8 @@ export async function planDeployBatch(input: {
 	repoPath: string;
 	fromOid: string;
 	toOid: string;
-	requiredPlatformKeys?: readonly string[];
+	/** null 表示平台配置无效：不分批（fail-closed）。 */
+	requiredPlatformKeys?: readonly string[] | null;
 }): Promise<DeployPlan> {
 	const ancestor = await runGit(input.repoPath, ["merge-base", "--is-ancestor", input.fromOid, input.toOid]);
 	if (!ancestor.ok)
@@ -348,7 +370,13 @@ export async function planDeployBatch(input: {
 		return plan;
 	}
 	const boundaryOid = steps[plan.firstBlockingStepIndex]?.parentOid ?? null;
-	if (!boundaryOid || boundaryOid === input.fromOid) {
+	// 分界点必须包含当前部署（当前部署在第二父链上时，first-parent 链上的旧点会撤掉已上线的提交）。
+	if (
+		!boundaryOid ||
+		boundaryOid === input.fromOid ||
+		input.requiredPlatformKeys === null ||
+		!(await runGit(input.repoPath, ["merge-base", "--is-ancestor", input.fromOid, boundaryOid])).ok
+	) {
 		plan.splitBoundaryGreen = false;
 		return plan;
 	}

@@ -5,11 +5,10 @@
 // - 仓库关掉 `kanban.crossDeviceSync.autoRefresh` 时不拉；
 // - 任何异常只记一条告警，不影响下一轮，也不影响 runtime 其他服务。
 
-import { isAbsolute, resolve } from "node:path";
-import { runGit } from "../workspace/git-utils";
-import { readCrossDeviceSyncConfig } from "./config";
+import { isCrossDeviceAutoRefreshDisabledByEnvironment, readCrossDeviceSyncConfig } from "./config";
 import { fetchAllCoordinationRefs } from "./coordination";
 import { type DeployFollowEvaluation, type DeployFollowTaskDispatcher, evaluateDeployFollow } from "./deploy-follow";
+import { resolveRepositoryGitIdentity } from "./git-refs";
 import {
 	DEPLOY_IMPACT_NOTES_REF,
 	GREEN_ATTESTATION_NOTES_REF,
@@ -17,11 +16,11 @@ import {
 	syncNotesWithCoordinationRemote,
 } from "./notes";
 import { type BaseRefreshResult, refreshLocalBaseFromPublicRemote } from "./refresh";
+import { type LocalTrainGreenRepublication, republishLocalTrainGreenWatermarks } from "./train-integration";
 
 export const CROSS_DEVICE_PERIODIC_REFRESH_INTERVAL_MS = 5 * 60_000;
 /** runtime 启动后先等这么久再拉第一轮，不和启动恢复抢 git 与网络。 */
 export const CROSS_DEVICE_PERIODIC_REFRESH_INITIAL_DELAY_MS = 90_000;
-export const CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME = "KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED";
 
 export interface CrossDeviceRefreshRecord {
 	workspaceId: string;
@@ -37,12 +36,25 @@ export interface CrossDeviceRefreshRecord {
 export interface CoordinationSyncResult {
 	refs: "fetched" | "unknown";
 	notes: Record<string, NotesSyncOutcome>;
+	/** 本机测试列车记录的绿水位补推与 deploy-ready 重算结果。 */
+	republished: LocalTrainGreenRepublication | null;
 	detail: string | null;
 }
 
-/** 取回协调 ref，并双向同步两份 notes（本机有未推送的声明或判绿证明时一并推送）。不抛出。 */
-export async function syncCoordinationState(repoPath: string): Promise<CoordinationSyncResult> {
-	const result: CoordinationSyncResult = { refs: "fetched", notes: {}, detail: null };
+/** 两份 notes 本轮都同步成功（取回或推送）时为 true。 */
+export function areCoordinationNotesSynced(result: CoordinationSyncResult | null): boolean {
+	if (!result || result.refs !== "fetched") return false;
+	return [DEPLOY_IMPACT_NOTES_REF, GREEN_ATTESTATION_NOTES_REF].every((notesRef) => {
+		const outcome = result.notes[notesRef];
+		return outcome !== undefined && outcome !== "unknown";
+	});
+}
+
+/**
+ * 取回协调 ref，双向同步两份 notes（本机有未推送的声明或判绿证明时一并推送），并补推本机列车的绿水位。不抛出。
+ */
+export async function syncCoordinationState(repoPath: string, baseRef: string | null): Promise<CoordinationSyncResult> {
+	const result: CoordinationSyncResult = { refs: "fetched", notes: {}, republished: null, detail: null };
 	try {
 		await fetchAllCoordinationRefs(repoPath);
 	} catch (error) {
@@ -55,7 +67,41 @@ export async function syncCoordinationState(repoPath: string): Promise<Coordinat
 		result.notes[notesRef] = synced.outcome;
 		if (synced.detail) result.detail = synced.detail;
 	}
+	if (baseRef) {
+		result.republished = await republishLocalTrainGreenWatermarks({ repoPath, baseRef }).catch(() => null);
+	}
 	return result;
+}
+
+/** 一条记录里值得告警的状况（相同状况连续出现只告警一次）。 */
+function describeRecordAlert(record: CrossDeviceRefreshRecord): string | null {
+	const parts: string[] = [];
+	const status = record.result?.status;
+	if (status && !["already_equal", "fast_forwarded", "local_ahead"].includes(status)) {
+		parts.push(`拉取 ${status}${record.result?.detail ? `（${record.result.detail}）` : ""}`);
+	}
+	if (record.result?.changedDependencyManifestPaths.length) {
+		parts.push(
+			`快进改动了依赖清单，需要在该仓库补装依赖：${record.result.changedDependencyManifestPaths.join(", ")}`,
+		);
+	}
+	if (record.coordination && !areCoordinationNotesSynced(record.coordination)) {
+		parts.push(`协调状态同步未完成：${record.coordination.detail ?? "未知原因"}`);
+	}
+	const republished = record.coordination?.republished;
+	for (const [platformKey, outcome] of Object.entries(republished?.greenByPlatformKey ?? {})) {
+		if (outcome === "unknown" || outcome === "not_descendant") parts.push(`绿水位 ${platformKey} 补推 ${outcome}`);
+	}
+	if (republished?.deployReady?.outcome === "unknown" || republished?.deployReady?.outcome === "not_descendant") {
+		parts.push(`deploy-ready 重算 ${republished.deployReady.outcome}`);
+	}
+	const dispatch = record.deployFollow?.dispatch;
+	if (record.deployFollow?.planError) parts.push(`部署计划失败：${record.deployFollow.planError}`);
+	if (dispatch?.outcome === "failed") parts.push(`跟进部署派发失败：${dispatch.detail}`);
+	if (dispatch?.outcome === "dispatched" && !dispatch.started) {
+		parts.push(`跟进部署任务 ${dispatch.taskId} 已创建但未能启动`);
+	}
+	return parts.length > 0 ? parts.join("；") : null;
 }
 
 export interface CrossDevicePeriodicRefreshService {
@@ -64,17 +110,6 @@ export interface CrossDevicePeriodicRefreshService {
 	runOnce(): Promise<CrossDeviceRefreshRecord[]>;
 	listLatestRecords(): CrossDeviceRefreshRecord[];
 	close(): Promise<void>;
-}
-
-export function isCrossDeviceAutoRefreshDisabledByEnvironment(): boolean {
-	const raw = process.env[CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME]?.trim().toLowerCase();
-	return raw === "1" || raw === "true";
-}
-
-async function resolveGitCommonDirectory(repoPath: string): Promise<string | null> {
-	const result = await runGit(repoPath, ["rev-parse", "--git-common-dir"]);
-	if (!result.ok || !result.stdout) return null;
-	return isAbsolute(result.stdout) ? result.stdout : resolve(repoPath, result.stdout);
 }
 
 export function createCrossDevicePeriodicRefreshService(deps: {
@@ -89,6 +124,7 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 	initialDelayMs?: number;
 }): CrossDevicePeriodicRefreshService {
 	const latestRecordByWorkspaceId = new Map<string, CrossDeviceRefreshRecord>();
+	const lastAlertByWorkspaceId = new Map<string, string | null>();
 	let inFlightRound: Promise<CrossDeviceRefreshRecord[]> | null = null;
 	let initialTimer: NodeJS.Timeout | null = null;
 	let intervalTimer: NodeJS.Timeout | null = null;
@@ -96,7 +132,6 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 
 	const runRound = async (): Promise<CrossDeviceRefreshRecord[]> => {
 		const records: CrossDeviceRefreshRecord[] = [];
-		const visitedCommonDirectories = new Set<string>();
 		let repositories: Array<{ workspaceId: string; repoPath: string }>;
 		try {
 			repositories = await deps.listRepositories();
@@ -104,8 +139,21 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 			deps.warn(`跨设备定时拉取读取项目列表失败：${error instanceof Error ? error.message : String(error)}`);
 			return records;
 		}
-		for (const { workspaceId, repoPath } of repositories) {
+		// 同一 git common dir 的多个登记目录合为一组：只拉一次（以主工作树为锚，没有时取第一个），
+		// 部署记录在组内任一 workspace 上即可。
+		const groups = new Map<string, Array<{ workspaceId: string; repoPath: string; isMainWorktree: boolean }>>();
+		for (const repository of repositories) {
+			const identity = await resolveRepositoryGitIdentity(repository.repoPath).catch(() => null);
+			if (!identity) continue;
+			const group = groups.get(identity.commonDirectory) ?? [];
+			group.push({ ...repository, isMainWorktree: identity.isMainWorktree });
+			groups.set(identity.commonDirectory, group);
+		}
+		for (const group of groups.values()) {
 			if (closed) break;
+			const anchor = group.find((member) => member.isMainWorktree) ?? group[0];
+			if (!anchor) continue;
+			const { workspaceId, repoPath } = anchor;
 			const record: CrossDeviceRefreshRecord = {
 				workspaceId,
 				checkedAtEpochMs: Date.now(),
@@ -115,28 +163,36 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 				deployFollow: null,
 			};
 			try {
-				const commonDirectory = await resolveGitCommonDirectory(repoPath);
-				if (!commonDirectory || visitedCommonDirectories.has(commonDirectory)) continue;
-				visitedCommonDirectories.add(commonDirectory);
 				const config = await readCrossDeviceSyncConfig(repoPath);
 				if (!config.autoRefresh) continue;
 				record.result = await refreshLocalBaseFromPublicRemote({ repoPath, ownerLabel: "periodic-refresh" });
 				if (config.coordinationRemote) {
-					record.coordination = await syncCoordinationState(repoPath);
-					if (record.coordination.refs === "fetched" && record.result?.baseRef && deps.readDeployedOid) {
+					record.coordination = await syncCoordinationState(repoPath, record.result.baseRef);
+					if (record.coordination.refs === "fetched" && record.result.baseRef && deps.readDeployedOid) {
 						const readDeployedOid = deps.readDeployedOid;
 						record.deployFollow = await evaluateDeployFollow({
 							repoPath,
 							baseRef: record.result.baseRef,
-							readDeployedOid: () => readDeployedOid(workspaceId),
+							readDeployedOid: async () => {
+								for (const member of group) {
+									const deployed = await readDeployedOid(member.workspaceId).catch(() => null);
+									if (deployed) return deployed;
+								}
+								return null;
+							},
 							dispatchFollowTask: deps.dispatchDeployFollowTask,
+							notesSynced: areCoordinationNotesSynced(record.coordination),
 						});
 					}
 				}
 			} catch (error) {
 				record.error = error instanceof Error ? error.message : String(error);
-				deps.warn(`跨设备定时拉取 ${repoPath} 失败：${record.error}`);
 			}
+			const alert = record.error ? `跨设备同步 ${repoPath} 异常：${record.error}` : describeRecordAlert(record);
+			if (alert && lastAlertByWorkspaceId.get(workspaceId) !== alert) {
+				deps.warn(`[cross-device-sync] ${repoPath}：${alert}`);
+			}
+			lastAlertByWorkspaceId.set(workspaceId, alert);
 			latestRecordByWorkspaceId.set(workspaceId, record);
 			records.push(record);
 			deps.onRecord?.(record);
@@ -177,34 +233,4 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 			await inFlightRound?.catch(() => undefined);
 		},
 	};
-}
-
-/**
- * 新建任务工作树之前的一次拉取：只在仓库开启自动拉取时进行，任何失败都吞掉（返回 null），绝不阻塞建工作树。
- * fetch 超时取短值，网络慢时宁可基于本地 base 创建。
- */
-export async function refreshBaseBeforeTaskWorktreeCreation(input: {
-	repoPath: string;
-	baseRef: string;
-}): Promise<BaseRefreshResult | null> {
-	if (isCrossDeviceAutoRefreshDisabledByEnvironment()) return null;
-	try {
-		if (!(await readCrossDeviceSyncConfig(input.repoPath)).autoRefresh) return null;
-		const localBranch = await runGit(input.repoPath, [
-			"show-ref",
-			"--verify",
-			"--quiet",
-			`refs/heads/${input.baseRef}`,
-		]);
-		// baseRef 不是本地分支（远端引用、tag、sha）时没有可追的本地 base。
-		if (!localBranch.ok) return null;
-		return await refreshLocalBaseFromPublicRemote({
-			repoPath: input.repoPath,
-			baseRef: input.baseRef,
-			ownerLabel: "task-worktree-creation",
-			fetchTimeoutMs: 8_000,
-		});
-	} catch {
-		return null;
-	}
 }

@@ -7,8 +7,8 @@
 // - 分叉：不自动 merge/rebase，交给 base-branch-sync 吸收流程。
 // 写入只在与 skill 共用的 base ref 锁内进行；fetch 在锁外（只更新 remote-tracking ref）。
 
-import { stat } from "node:fs/promises";
-import { basename, isAbsolute, resolve } from "node:path";
+import { lstat, readFile, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { runGit } from "../workspace/git-utils";
 import { describeIndependentBackupRouteOccupancy, tryAcquireBaseRefLock } from "./base-ref-lock";
 import { readCrossDeviceSyncConfig } from "./config";
@@ -53,6 +53,7 @@ export type BaseRefreshStatus =
 	| "skipped_git_operation_in_progress"
 	| "skipped_locked"
 	| "skipped_backup_route"
+	| "skipped_untracked_would_be_overwritten"
 	| "fetch_failed"
 	| "fast_forward_failed";
 
@@ -101,6 +102,58 @@ async function detectInProgressGitOperation(worktreePath: string): Promise<strin
 		}
 	}
 	return null;
+}
+
+/** 返回正在 rebase `refs/heads/<baseRef>` 的工作树（rebase 期间该分支不显示为已检出）；没有时为 null。 */
+async function findWorktreeRebasingBranch(repoPath: string, baseRef: string): Promise<string | null> {
+	const listed = await runGit(repoPath, ["worktree", "list", "--porcelain"]);
+	if (!listed.ok) return null;
+	const worktreePaths = listed.stdout
+		.split("\n")
+		.filter((line) => line.startsWith("worktree "))
+		.map((line) => line.slice("worktree ".length));
+	for (const worktreePath of worktreePaths) {
+		for (const marker of ["rebase-merge/head-name", "rebase-apply/head-name"]) {
+			const markerPath = await runGit(worktreePath, ["rev-parse", "--git-path", marker]);
+			if (!markerPath.ok || !markerPath.stdout) continue;
+			const absoluteMarkerPath = isAbsolute(markerPath.stdout)
+				? markerPath.stdout
+				: resolve(worktreePath, markerPath.stdout);
+			const headName = await readFile(absoluteMarkerPath, "utf8").then(
+				(content) => content.trim(),
+				() => null,
+			);
+			if (headName === `refs/heads/${baseRef}`) return worktreePath;
+		}
+	}
+	return null;
+}
+
+/**
+ * 快进区间新增的路径中，会碰到工作树里已有条目的那些（条目本身已存在，或某级父路径已存在但不是目录）。
+ * 列不出新增路径时返回 null，调用方按「可能覆盖」跳过。
+ */
+async function listIncomingAddedPathsPresentInWorktree(
+	worktreePath: string,
+	fromOid: string,
+	toOid: string,
+): Promise<string[] | null> {
+	const added = await runGit(worktreePath, ["diff", "--name-only", "--no-renames", "--diff-filter=A", fromOid, toOid]);
+	if (!added.ok) return null;
+	const colliding: string[] = [];
+	for (const path of added.stdout.split("\n").filter(Boolean)) {
+		const segments = path.split("/");
+		for (let depth = 1; depth <= segments.length; depth += 1) {
+			const entry = await lstat(join(worktreePath, ...segments.slice(0, depth))).catch(() => null);
+			if (!entry) break;
+			const isLeaf = depth === segments.length;
+			if (isLeaf || !entry.isDirectory()) {
+				colliding.push(path);
+				break;
+			}
+		}
+	}
+	return colliding;
 }
 
 async function listChangedDependencyManifests(repoPath: string, fromOid: string, toOid: string): Promise<string[]> {
@@ -204,6 +257,10 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 			);
 		}
 
+		const rebasingWorktreePath = await findWorktreeRebasingBranch(input.repoPath, baseRef);
+		if (rebasingWorktreePath) {
+			return finish("skipped_git_operation_in_progress", `${rebasingWorktreePath} 正在 rebase ${baseRef}`);
+		}
 		const checkedOutWorktreePath = await findWorktreeWithBranchCheckedOut(input.repoPath, baseRef);
 		if (checkedOutWorktreePath) {
 			const backupRouteOccupancy = await describeIndependentBackupRouteOccupancy(checkedOutWorktreePath);
@@ -216,6 +273,21 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 			});
 			if (!status.ok || status.stdout) {
 				return finish("skipped_dirty", `${checkedOutWorktreePath} 有未提交的已跟踪改动`);
+			}
+			// git 会静默覆盖被忽略的文件（例如本机专属的 .env）：快进区间新增的路径在工作树里已存在时一律跳过。
+			const collidingPaths = await listIncomingAddedPathsPresentInWorktree(
+				checkedOutWorktreePath,
+				localTip,
+				result.remoteTip,
+			);
+			if (collidingPaths === null) {
+				return finish("skipped_untracked_would_be_overwritten", "无法列出快进区间新增的路径，按可能覆盖跳过");
+			}
+			if (collidingPaths.length > 0) {
+				return finish(
+					"skipped_untracked_would_be_overwritten",
+					`快进会覆盖 ${checkedOutWorktreePath} 中未跟踪或被忽略的文件：${collidingPaths.slice(0, 5).join(", ")}`,
+				);
 			}
 			const merged = await runGit(
 				checkedOutWorktreePath,

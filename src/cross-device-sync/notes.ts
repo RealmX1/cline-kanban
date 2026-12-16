@@ -3,7 +3,6 @@
 // 合并策略固定为 `cat_sort_uniq`：两台设备对同一提交各写一条时，合并后两行都保留（去重、排序），不会互相覆盖。
 // 推送被拒（别的设备先推了）时先取远端、合并，再重推，最多三轮。
 
-import { createGitProcessEnv } from "../core/git-process-env";
 import { runGit } from "../workspace/git-utils";
 import { resolveVerifiedCoordinationRemote } from "./coordination";
 import { createNonInteractiveGitEnv, isConcurrentRefUpdateRejection, readRefOid } from "./git-refs";
@@ -27,7 +26,7 @@ function toRemoteTrackingNotesRef(notesRef: string): string {
 }
 
 function createNotesEnv(): NodeJS.ProcessEnv {
-	return createGitProcessEnv({ ...NOTES_IDENTITY_ENV, GIT_TERMINAL_PROMPT: "0" });
+	return createNonInteractiveGitEnv(NOTES_IDENTITY_ENV);
 }
 
 /** 给提交追加一行 JSON 记录（只写本机 notes ref，不联网）。 */
@@ -41,7 +40,7 @@ export async function appendNoteLine(input: {
 	if (line.includes("\n")) throw new Error("notes 记录必须是单行 JSON");
 	const appended = await runGit(
 		input.repoPath,
-		["notes", "--ref", input.notesRef, "append", "-m", line, input.commitOid],
+		["-c", "commit.gpgsign=false", "notes", "--ref", input.notesRef, "append", "-m", line, input.commitOid],
 		{ env: createNotesEnv() },
 	);
 	if (!appended.ok) throw new Error(appended.error ?? "写入 notes 失败");
@@ -98,7 +97,17 @@ async function mergeRemoteNotesIntoLocal(repoPath: string, notesRef: string, rem
 	if (localOid === remoteNotesOid) return;
 	const merged = await runGit(
 		repoPath,
-		["notes", "--ref", notesRef, "merge", "--strategy=cat_sort_uniq", "--quiet", remoteNotesOid],
+		[
+			"-c",
+			"commit.gpgsign=false",
+			"notes",
+			"--ref",
+			notesRef,
+			"merge",
+			"--strategy=cat_sort_uniq",
+			"--quiet",
+			remoteNotesOid,
+		],
 		{ env: createNotesEnv() },
 	);
 	if (!merged.ok) throw new Error(merged.error ?? "合并 notes 失败");

@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	claimRedCommit,
 	fetchAllCoordinationRefs,
@@ -9,6 +9,7 @@ import {
 	readTrackedDeployReady,
 	recomputeAndPublishDeployReady,
 	resolveRedClaimsCoveredByGreen,
+	updateRedClaimIssueUrl,
 } from "../../../src/cross-device-sync/coordination";
 import {
 	classifyDeployImpact,
@@ -18,6 +19,11 @@ import {
 	writeGreenAttestation,
 } from "../../../src/cross-device-sync/deploy-impact";
 import { DEPLOY_IMPACT_NOTES_REF, syncNotesWithCoordinationRemote } from "../../../src/cross-device-sync/notes";
+import { republishLocalTrainGreenWatermarks } from "../../../src/cross-device-sync/train-integration";
+import {
+	MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR,
+	writePlatformMainlineTrainWatermark,
+} from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
@@ -57,6 +63,10 @@ function createTwoDevicesWithCoordinationRemote() {
 }
 
 describe("cross-device-sync 私有协调 ref", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
 	it("绿水位只单调推进：祖先不回退，分叉不覆盖", async () => {
 		const { deviceA, deviceB, privateRemote, c0, c1, c2 } = createTwoDevicesWithCoordinationRemote();
 		const base = { baseRef: "main", platformKey: "darwin-arm64-node22" };
@@ -70,11 +80,17 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect((await publishGreenWatermark({ repoPath: deviceB.repositoryPath, ...base, commitOid: c2 })).outcome).toBe(
 			"published",
 		);
+		// 尚未进入公开 base 的提交（旁支、或本机领先未推送）不发布：私有仓不能成为第二个代码来源。
 		deviceA.runGit(["checkout", "-b", "side", c0]);
 		const sideCommit = commitFiles(deviceA, { "src/side.ts": "x\n" }, "side");
 		expect(
 			(await publishGreenWatermark({ repoPath: deviceA.repositoryPath, ...base, commitOid: sideCommit })).outcome,
-		).toBe("not_descendant");
+		).toBe("not_in_public_base");
+		deviceB.runGit(["checkout", "main"]);
+		const unpushed = commitFiles(deviceB, { "src/unpushed.ts": "x\n" }, "unpushed");
+		expect(
+			(await publishGreenWatermark({ repoPath: deviceB.repositoryPath, ...base, commitOid: unpushed })).outcome,
+		).toBe("not_in_public_base");
 		expect(
 			privateRemote.runGit(["rev-parse", "refs/kanban-coordination/main/green/darwin-arm64-node22"]).stdout.trim(),
 		).toBe(c2);
@@ -82,8 +98,14 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect(privateRemote.runGit(["for-each-ref", "refs/heads"]).stdout.trim()).toBe("");
 	});
 
-	it("deploy-ready 取各平台绿水位的共同祖先，缺必需平台时不推进", async () => {
-		const { deviceA, deviceB, c1, c2 } = createTwoDevicesWithCoordinationRemote();
+	it("deploy-ready 取必需平台绿水位的共同祖先：缺必需平台不推进，非必需旧平台不拖住，配置写错 fail-closed", async () => {
+		const { deviceA, deviceB, c0, c1, c2 } = createTwoDevicesWithCoordinationRemote();
+		await publishGreenWatermark({
+			repoPath: deviceA.repositoryPath,
+			baseRef: "main",
+			platformKey: "retired",
+			commitOid: c0,
+		});
 		await publishGreenWatermark({
 			repoPath: deviceA.repositoryPath,
 			baseRef: "main",
@@ -97,15 +119,17 @@ describe("cross-device-sync 私有协调 ref", () => {
 			commitOid: c1,
 		});
 
-		const missing = await recomputeAndPublishDeployReady({
-			repoPath: deviceA.repositoryPath,
-			baseRef: "main",
-			requiredPlatformKeys: ["p1", "p2", "p3"],
-		});
+		deviceA.runGit(["config", "kanban.crossDeviceSync.deployReadyPlatforms", "p1,p2,p3"]);
+		const missing = await recomputeAndPublishDeployReady({ repoPath: deviceA.repositoryPath, baseRef: "main" });
 		expect(missing.publish).toBeNull();
 
+		deviceA.runGit(["config", "kanban.crossDeviceSync.deployReadyPlatforms", "p1 p2"]);
+		const invalid = await recomputeAndPublishDeployReady({ repoPath: deviceA.repositoryPath, baseRef: "main" });
+		expect(invalid.publish?.outcome).toBe("unknown");
+
+		deviceA.runGit(["config", "kanban.crossDeviceSync.deployReadyPlatforms", "p1,p2"]);
 		const computed = await recomputeAndPublishDeployReady({ repoPath: deviceA.repositoryPath, baseRef: "main" });
-		expect(computed.greenByPlatformKey).toEqual({ p1: c2, p2: c1 });
+		expect(computed.greenByPlatformKey).toEqual({ p1: c2, p2: c1, retired: c0 });
 		expect(computed.candidateOid).toBe(c1);
 		expect(computed.publish?.outcome).toBe("published");
 
@@ -119,6 +143,7 @@ describe("cross-device-sync 私有协调 ref", () => {
 			claimRedCommit({
 				repoPath: device.repositoryPath,
 				baseRef: "main",
+				platformKey: "p1",
 				redCommitSha: c1,
 				holderInstanceId: instanceId,
 				holderDisplayName: instanceId.toUpperCase(),
@@ -133,16 +158,39 @@ describe("cross-device-sync 私有协调 ref", () => {
 			first.outcome === "claimed" ? { device: deviceA, id: "inst-a" } : { device: deviceB, id: "inst-b" };
 		const loser = first.outcome === "claimed" ? { device: deviceB, id: "inst-b" } : { device: deviceA, id: "inst-a" };
 
-		expect((await claimBy(winner.device, winner.id)).outcome).toBe("already_held_by_self");
-		const takeover = await claimBy(loser.device, loser.id, 1_000_000 + 60_001);
+		const renewed = await claimBy(winner.device, winner.id, 1_000_000 + 30_000);
+		expect(renewed.outcome).toBe("already_held_by_self");
+		if (renewed.outcome === "already_held_by_self") expect(renewed.claim.leaseExpiresAtEpochMs).toBe(1_090_000);
+		// 只有持有者能写回 issue 链接。
+		expect(
+			await updateRedClaimIssueUrl({
+				repoPath: loser.device.repositoryPath,
+				baseRef: "main",
+				platformKey: "p1",
+				redCommitSha: c1,
+				holderInstanceId: loser.id,
+				issueUrl: "https://github.com/example/private/issues/9",
+			}),
+		).toBe(false);
+		const takeover = await claimBy(loser.device, loser.id, 1_090_001);
 		expect(takeover.outcome).toBe("claimed");
 		if (takeover.outcome === "claimed") expect(takeover.tookOverFrom?.holderInstanceId).toBe(winner.id);
 
 		await fetchAllCoordinationRefs(winner.device.repositoryPath);
+		// 另一平台判绿不解决本平台的认领。
 		expect(
 			await resolveRedClaimsCoveredByGreen({
 				repoPath: winner.device.repositoryPath,
 				baseRef: "main",
+				platformKey: "p2",
+				greenCommitSha: c2,
+			}),
+		).toEqual([]);
+		expect(
+			await resolveRedClaimsCoveredByGreen({
+				repoPath: winner.device.repositoryPath,
+				baseRef: "main",
+				platformKey: "p1",
 				greenCommitSha: c2,
 			}),
 		).toEqual([c1]);
@@ -151,7 +199,49 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect(claims).toHaveLength(1);
 		expect(claims[0]).toMatchObject({ status: "resolved", resolvedByCommitSha: c2, holderInstanceId: loser.id });
 		// 已解决后，失败若再出现可以重新认领。
-		expect((await claimBy(winner.device, winner.id, 1_000_000 + 60_002)).outcome).toBe("claimed");
+		expect((await claimBy(winner.device, winner.id, 1_090_002)).outcome).toBe("claimed");
+	});
+
+	it("补推本机列车绿水位：判绿时未进入公开 base 的提交，推送后下一轮补上并重算 deploy-ready", async () => {
+		const { fixture, deviceA, privateRemote, c2 } = createTwoDevicesWithCoordinationRemote();
+		vi.stubEnv(MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR, join(fixture.fixtureRootDirectoryPath, "train-state"));
+		const c3 = commitFiles(deviceA, { "src/a.ts": "export const a = 3;\n" }, "c3");
+		const gitCommonDirectory = deviceA
+			.runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+			.stdout.trim();
+		await writePlatformMainlineTrainWatermark({
+			gitCommonDirectory,
+			baseRef: "main",
+			platformKey: "p1",
+			watermark: {
+				platformKey: "p1",
+				osPlatform: "darwin",
+				cpuArch: "arm64",
+				nodeVersion: "22.0.0",
+				environmentKeySha256: "a".repeat(64),
+				lastGreenCommitSha: c3,
+				lastGreenTreeOid: deviceA.runGit(["rev-parse", `${c3}^{tree}`]).stdout.trim(),
+				lastGreenContentManifestSha256: "b".repeat(64),
+				verifiedAtIso: COMMIT_DATE,
+				trainRunId: "run-1",
+				receiptPaths: {},
+			},
+			latestRunId: "run-1",
+			updatedAtIso: COMMIT_DATE,
+		});
+
+		const republish = () => republishLocalTrainGreenWatermarks({ repoPath: deviceA.repositoryPath, baseRef: "main" });
+		expect(await republish()).toEqual({ greenByPlatformKey: { p1: "not_in_public_base" }, deployReady: null });
+		deviceA.runGit(["push", "origin", "main"]);
+		expect((await republish()).greenByPlatformKey).toEqual({ p1: "published" });
+		expect(privateRemote.runGit(["rev-parse", "refs/kanban-coordination/main/deploy-ready"]).stdout.trim()).toBe(c3);
+		// 上一次判绿后半段失败（deploy-ready 没推上去）时，下一轮即使绿水位已在远端也会补上。
+		privateRemote.runGit(["update-ref", "-d", "refs/kanban-coordination/main/deploy-ready"]);
+		const healed = await republish();
+		expect(healed.greenByPlatformKey).toEqual({ p1: "already_at_or_beyond" });
+		expect(healed.deployReady?.outcome).toBe("published");
+		expect(privateRemote.runGit(["rev-parse", "refs/kanban-coordination/main/deploy-ready"]).stdout.trim()).toBe(c3);
+		expect(c3).not.toBe(c2);
 	});
 
 	it("未配置协调远端时认领结果为未知", async () => {
@@ -161,6 +251,7 @@ describe("cross-device-sync 私有协调 ref", () => {
 		const result = await claimRedCommit({
 			repoPath: lonely.repositoryPath,
 			baseRef: "main",
+			platformKey: "p1",
 			redCommitSha: commit,
 			holderInstanceId: "inst",
 			holderDisplayName: null,
@@ -240,6 +331,35 @@ describe("cross-device-sync 部署影响 notes 与部署计划", () => {
 		expect((await classify(docsOnly, hooks)).categories).toEqual(["session-continuity"]);
 		expect((await classify(hooks, schema)).categories).toEqual(["restart-only", "state-migration"]);
 		expect((await classify(schema, peer)).categories).toEqual(["restart-only", "dependencies", "peer-protocol"]);
+
+		const cliEntry = commitFiles(repo, { "src/cli.ts": "export {};\n" }, "cli");
+		expect((await classify(peer, cliEntry)).categories).toEqual(["session-continuity"]);
+		const indexVersion = commitFiles(repo, { "src/index-store.ts": "const INDEX_VERSION = 2;\n" }, "index");
+		expect((await classify(cliEntry, indexVersion)).categories).toEqual(["restart-only", "state-migration"]);
+		const claimProtocol = commitFiles(
+			repo,
+			{ "src/claim.ts": "export const PEER_TASK_CLAIM_PROTOCOL_VERSION: number = 2;\n" },
+			"claim",
+		);
+		expect((await classify(indexVersion, claimProtocol)).categories).toEqual(["restart-only", "peer-protocol"]);
+		// 比较语句与测试文件不算版本变化/运行时改动。
+		const comparison = commitFiles(
+			repo,
+			{ "src/check.ts": "export const ok = (v: number) => X_SCHEMA_VERSION === v;\n" },
+			"comparison",
+		);
+		expect((await classify(claimProtocol, comparison)).categories).toEqual(["restart-only"]);
+		const testOnly = commitFiles(repo, { "src/a.test.ts": "x\n" }, "test only");
+		expect((await classify(comparison, testOnly)).categories).toEqual(["none"]);
+		repo.runGit(["rm", "-q", "src/index-store.ts"]);
+		const deleted = repo.commitAllRepositoryFilesAtDate({
+			message: "delete",
+			authorAndCommitterIsoDate: COMMIT_DATE,
+		});
+		const deletion = await classify(testOnly, deleted);
+		expect(deletion.categories).toEqual(["restart-only", "state-migration"]);
+		expect(deletion.evidence.join("\n")).toContain("src/index-store.ts");
+		expect(deletion.evidence.join("\n")).not.toContain("/dev/null");
 	});
 
 	it("部署计划：并集取严，分歧可见；分界点判绿时只自动部署到分界点", async () => {
@@ -301,5 +421,30 @@ describe("cross-device-sync 部署影响 notes 与部署计划", () => {
 		const noBlockPlan = await planDeployBatch({ repoPath: repo.repositoryPath, fromOid: deployed, toOid: step1 });
 		expect(noBlockPlan.autoDeployableTargetOid).toBe(step1);
 		expect(noBlockPlan.requiresAgentReview).toBe(false);
+	});
+
+	it("部署计划：当前部署在第二父链上时，不会把不含当前部署的旧点当分界点", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "hotfix", initialBranchName: "main" });
+		const base = commitFiles(
+			repo,
+			{ "README.md": "x\n", "src/state.ts": "export const S_SCHEMA_VERSION = 1;\n" },
+			"base",
+		);
+		repo.runGit(["checkout", "-b", "hotfix"]);
+		const hotfix = commitFiles(repo, { "src/hotfix.ts": "export const h = 1;\n" }, "hotfix (deployed)");
+		repo.runGit(["checkout", "main"]);
+		commitFiles(repo, { "src/state.ts": "export const S_SCHEMA_VERSION = 2;\n" }, "schema");
+		repo.runGit(["merge", "--no-ff", "--no-edit", "hotfix"]);
+		const merged = repo.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		await writeGreenAttestation({
+			repoPath: repo.repositoryPath,
+			commitOid: base,
+			attestation: { platformKey: "p1", trainRunId: "run", attestedByInstanceId: null, verifiedAtIso: COMMIT_DATE },
+		});
+		const plan = await planDeployBatch({ repoPath: repo.repositoryPath, fromOid: hotfix, toOid: merged });
+		expect(plan.firstBlockingStepIndex).toBe(0);
+		expect(plan.splitBoundaryGreen).toBe(false);
+		expect(plan.autoDeployableTargetOid).toBeNull();
 	});
 });

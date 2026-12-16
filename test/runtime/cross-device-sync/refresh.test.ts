@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -7,6 +7,7 @@ import {
 	tryAcquireBaseRefLock,
 } from "../../../src/cross-device-sync/base-ref-lock";
 import { readCrossDeviceSyncConfig } from "../../../src/cross-device-sync/config";
+import { createNonInteractiveGitEnv } from "../../../src/cross-device-sync/git-refs";
 import { refreshLocalBaseFromPublicRemote } from "../../../src/cross-device-sync/refresh";
 import {
 	createIsolatedGitTestWorkspaceFixture,
@@ -133,6 +134,64 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 		);
 	});
 
+	it("快进会覆盖本机被忽略的同名文件时跳过，文件原样保留", async () => {
+		const { deviceA, deviceB } = createTwoDeviceSetup();
+		writeFileSync(join(deviceB.repositoryPath, ".git", "info", "exclude"), "local.env\n");
+		writeFileSync(join(deviceB.repositoryPath, "local.env"), "SECRET=device-b\n");
+		commitFile(deviceA, "local.env", "SECRET=example\n", "add shared env template");
+		deviceA.runGit(["push", "origin", "main"]);
+		const before = readHead(deviceB);
+
+		const result = await refreshLocalBaseFromPublicRemote({ repoPath: deviceB.repositoryPath, ownerLabel: "test" });
+
+		expect(result.status).toBe("skipped_untracked_would_be_overwritten");
+		expect(result.detail).toContain("local.env");
+		expect(readHead(deviceB)).toBe(before);
+		expect(readFileSync(join(deviceB.repositoryPath, "local.env"), "utf8")).toBe("SECRET=device-b\n");
+	});
+
+	it("快进新增路径的父路径是本机被忽略的同名文件时同样跳过", async () => {
+		const { deviceA, deviceB } = createTwoDeviceSetup();
+		writeFileSync(join(deviceB.repositoryPath, ".git", "info", "exclude"), "config\n");
+		writeFileSync(join(deviceB.repositoryPath, "config"), "device-b local config\n");
+		mkdirSync(join(deviceA.repositoryPath, "config"));
+		commitFile(deviceA, "config/local.json", "{}\n", "add config dir");
+		deviceA.runGit(["push", "origin", "main"]);
+		const before = readHead(deviceB);
+
+		const result = await refreshLocalBaseFromPublicRemote({ repoPath: deviceB.repositoryPath, ownerLabel: "test" });
+
+		expect(result.status).toBe("skipped_untracked_would_be_overwritten");
+		expect(readHead(deviceB)).toBe(before);
+		expect(readFileSync(join(deviceB.repositoryPath, "config"), "utf8")).toBe("device-b local config\n");
+	});
+
+	it("base 正在 rebase（HEAD 已分离）时跳过，不用 update-ref 改写", async () => {
+		const { deviceA, deviceB } = createTwoDeviceSetup();
+		const initial = readHead(deviceA);
+		commitFile(deviceA, "README.md", "from main\n", "c");
+		deviceA.runGit(["push", "origin", "main"]);
+		deviceB.runGit(["fetch", "origin"]);
+		deviceB.runGit(["reset", "--hard", "origin/main"]);
+		commitFile(deviceA, "a.txt", "a\n", "r");
+		deviceA.runGit(["push", "origin", "main"]);
+		deviceB.runGit(["checkout", "-b", "other", initial]);
+		commitFile(deviceB, "README.md", "from other\n", "y");
+		deviceB.runGit(["checkout", "main"]);
+		deviceB.runGit(["rebase", "other"], { expectedExitCodes: [1] });
+		const before = readHead(deviceB);
+
+		const result = await refreshLocalBaseFromPublicRemote({
+			repoPath: deviceB.repositoryPath,
+			baseRef: "main",
+			ownerLabel: "test",
+		});
+
+		expect(result.status).toBe("skipped_git_operation_in_progress");
+		expect(readHead(deviceB)).toBe(before);
+		deviceB.runGit(["rebase", "--abort"]);
+	});
+
 	it("base 未被任何工作树检出时用 update-ref CAS 快进", async () => {
 		const { deviceA, deviceB } = createTwoDeviceSetup();
 		deviceB.runGit(["checkout", "-b", "side"]);
@@ -172,6 +231,11 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 		expect(await describeIndependentBackupRouteOccupancy(deviceB.repositoryPath)).toContain("已接管");
 		const result = await refreshLocalBaseFromPublicRemote({ repoPath: deviceB.repositoryPath, ownerLabel: "test" });
 		expect(result.status).toBe("skipped_backup_route");
+	});
+
+	it("后台 git 环境固定英文 locale 并禁止终端凭据提示（控制流依赖英文 stderr）", () => {
+		const env = createNonInteractiveGitEnv({ GIT_AUTHOR_NAME: "x" });
+		expect(env).toMatchObject({ LC_ALL: "C", LANGUAGE: "C", GIT_TERMINAL_PROMPT: "0", GIT_AUTHOR_NAME: "x" });
 	});
 
 	it("配置读取：远端名不合法时按未设置处理，autoRefresh 可关闭", async () => {

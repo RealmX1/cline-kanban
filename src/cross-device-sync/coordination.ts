@@ -3,17 +3,21 @@
 // 远端布局（全部在私有协调远端上，权威只在那里）：
 //   refs/kanban-coordination/<base>/green/<platformKey>   → 该平台最近判绿的 main 提交
 //   refs/kanban-coordination/<base>/deploy-ready          → 各平台绿水位的共同祖先，部署信号
-//   refs/kanban-coordination/<base>/red-claims/<redSha>   → 认领提交（树里只有 claim.json），父提交是上一任认领
+//   refs/kanban-coordination/<base>/red-claims/<platformKey>/<redSha>
+//                                                         → 认领提交（树里只有 claim.json），父提交是上一任认领
 // 本机只读副本 fetch 到 refs/kanban-coordination-remote/*。
 //
 // 每次写入都是对单个 ref 的 compare-and-swap（`--force-with-lease=<ref>:<预期旧值>`），并只做单调推进；
 // 推送前一律经私有可见性门禁（fail-closed）。协调远端未配置、不可达或门禁拒绝时，结果是「未知」，调用方据此保守处理。
+// 绿水位只发布已进入公开远端 base 的提交：私有仓不能成为第二个代码发布来源。
 
 import { z } from "zod";
 import { createGitProcessEnv } from "../core/git-process-env";
 import {
 	assertGitBackupTargetVisibilityAllowed,
+	type GitBackupRemoteVisibilityInspection,
 	inspectGitBackupRemoteVisibility,
+	parseGitHubRepositorySlugFromRemoteUrl,
 } from "../workspace/git-private-backup-mirror";
 import { runGit } from "../workspace/git-utils";
 import { readCrossDeviceSyncConfig } from "./config";
@@ -22,7 +26,8 @@ import { createNonInteractiveGitEnv, isAncestor, isConcurrentRefUpdateRejection,
 export const COORDINATION_REMOTE_REF_ROOT = "refs/kanban-coordination";
 export const COORDINATION_LOCAL_TRACKING_REF_ROOT = "refs/kanban-coordination-remote";
 const NETWORK_TIMEOUT_MS = 30_000;
-const VISIBILITY_CACHE_TTL_MS = 10 * 60_000;
+/** 可见性核验缓存：只为同一轮内的多次调用省去重复查询；定时拉取每轮都会重新核验。 */
+const VISIBILITY_CACHE_TTL_MS = 60_000;
 const MAX_CAS_ATTEMPTS = 3;
 /** 认领默认租约：持有设备在此期间内未解决，其他设备可以接管。 */
 export const DEFAULT_RED_CLAIM_LEASE_MS = 2 * 60 * 60_000;
@@ -53,33 +58,74 @@ function toLocalTrackingRef(remoteRef: string): string {
 	return COORDINATION_LOCAL_TRACKING_REF_ROOT + remoteRef.slice(COORDINATION_REMOTE_REF_ROOT.length);
 }
 
-const visibilityCheckedAtByKey = new Map<string, number>();
+interface VerifiedCoordinationRemote {
+	remote: string;
+	inspection: GitBackupRemoteVisibilityInspection;
+	fetchUrl: string;
+}
 
-/** 解析并核验协调远端；不可用时抛 CoordinationUnavailableError。核验结果在进程内缓存 10 分钟。 */
-export async function resolveVerifiedCoordinationRemote(repoPath: string): Promise<string> {
+const verifiedRemoteByKey = new Map<string, { verifiedAtEpochMs: number; verified: VerifiedCoordinationRemote }>();
+
+async function readRemoteUrls(repoPath: string, remote: string, push: boolean): Promise<string[] | null> {
+	const listed = await runGit(repoPath, ["remote", "get-url", ...(push ? ["--push"] : []), "--all", "--", remote]);
+	if (!listed.ok) return null;
+	return listed.stdout
+		.split("\n")
+		.map((line) => line.trim())
+		.filter(Boolean);
+}
+
+async function verifyCoordinationRemote(repoPath: string): Promise<VerifiedCoordinationRemote> {
 	const config = await readCrossDeviceSyncConfig(repoPath);
 	if (!config.coordinationRemote) {
 		throw new CoordinationUnavailableError("not_configured", "未配置 kanban.crossDeviceSync.coordinationRemote");
 	}
-	const remoteUrl = await runGit(repoPath, ["remote", "get-url", "--push", "--", config.coordinationRemote]);
-	if (!remoteUrl.ok) {
+	const pushUrls = await readRemoteUrls(repoPath, config.coordinationRemote, true);
+	const fetchUrls = await readRemoteUrls(repoPath, config.coordinationRemote, false);
+	if (!pushUrls || !fetchUrls || fetchUrls.length === 0) {
 		throw new CoordinationUnavailableError("remote_missing", `协调远端 ${config.coordinationRemote} 不存在`);
 	}
-	const cacheKey = `${repoPath}\0${config.coordinationRemote}\0${remoteUrl.stdout}`;
-	const checkedAt = visibilityCheckedAtByKey.get(cacheKey);
-	if (checkedAt === undefined || Date.now() - checkedAt > VISIBILITY_CACHE_TTL_MS) {
-		try {
-			const inspection = await inspectGitBackupRemoteVisibility({ repoPath, remote: config.coordinationRemote });
-			assertGitBackupTargetVisibilityAllowed(inspection);
-		} catch (error) {
-			throw new CoordinationUnavailableError(
-				"visibility_refused",
-				error instanceof Error ? error.message : String(error),
-			);
-		}
-		visibilityCheckedAtByKey.set(cacheKey, Date.now());
+	// 缓存键覆盖全部 push 与 fetch 地址：新增或修改任一地址都会重新核验。
+	const cacheKey = [repoPath, config.coordinationRemote, ...pushUrls, "\0fetch", ...fetchUrls].join("\0");
+	const cached = verifiedRemoteByKey.get(cacheKey);
+	if (cached && Date.now() - cached.verifiedAtEpochMs <= VISIBILITY_CACHE_TTL_MS) return cached.verified;
+	let inspection: GitBackupRemoteVisibilityInspection;
+	try {
+		inspection = await inspectGitBackupRemoteVisibility({ repoPath, remote: config.coordinationRemote });
+		assertGitBackupTargetVisibilityAllowed(inspection);
+	} catch (error) {
+		throw new CoordinationUnavailableError(
+			"visibility_refused",
+			error instanceof Error ? error.message : String(error),
+		);
 	}
-	return config.coordinationRemote;
+	const verified: VerifiedCoordinationRemote = {
+		remote: config.coordinationRemote,
+		inspection,
+		fetchUrl: fetchUrls[0] as string,
+	};
+	verifiedRemoteByKey.set(cacheKey, { verifiedAtEpochMs: Date.now(), verified });
+	return verified;
+}
+
+/** 解析并核验协调远端；不可用时抛 CoordinationUnavailableError。 */
+export async function resolveVerifiedCoordinationRemote(repoPath: string): Promise<string> {
+	return (await verifyCoordinationRemote(repoPath)).remote;
+}
+
+/**
+ * 协调远端对应的 GitHub 私有仓 slug：只有全部 push 地址都核验为私有 GitHub 仓、且 fetch 地址指向同一个仓时才返回，
+ * 否则为 null（例如 fetch 与 push 分属不同仓、或是本机路径）。用于在私有仓开 issue，绝不按未核验的地址发帖。
+ */
+export async function resolveVerifiedCoordinationGitHubSlug(repoPath: string): Promise<string | null> {
+	const verified = await verifyCoordinationRemote(repoPath);
+	if (verified.inspection.visibility !== "private") return null;
+	const slugs = new Set(verified.inspection.pushTargets.map((target) => target.githubRepositorySlug));
+	if (slugs.size !== 1) return null;
+	const [slug] = [...slugs];
+	if (!slug || verified.inspection.pushTargets.some((target) => target.visibility !== "private")) return null;
+	const fetchSlug = parseGitHubRepositorySlugFromRemoteUrl(verified.fetchUrl);
+	return fetchSlug?.toLowerCase() === slug.toLowerCase() ? slug : null;
 }
 
 /** 从协调远端取单个 ref 到本机只读副本；远端没有这个 ref 时删掉本机副本并返回 null。 */
@@ -110,7 +156,7 @@ async function fetchSingleCoordinationRef(repoPath: string, remote: string, remo
 }
 
 /** 把协调远端上全部协调 ref 取到本机只读副本（含删除远端已不存在的）。 */
-export async function fetchAllCoordinationRefs(repoPath: string): Promise<void> {
+export async function fetchAllCoordinationRefs(repoPath: string, options: { timeoutMs?: number } = {}): Promise<void> {
 	const remote = await resolveVerifiedCoordinationRemote(repoPath);
 	const fetched = await runGit(
 		repoPath,
@@ -125,7 +171,7 @@ export async function fetchAllCoordinationRefs(repoPath: string): Promise<void> 
 			remote,
 			`+${COORDINATION_REMOTE_REF_ROOT}/*:${COORDINATION_LOCAL_TRACKING_REF_ROOT}/*`,
 		],
-		{ env: createNonInteractiveGitEnv(), timeoutMs: NETWORK_TIMEOUT_MS },
+		{ env: createNonInteractiveGitEnv(), timeoutMs: options.timeoutMs ?? NETWORK_TIMEOUT_MS },
 	);
 	if (!fetched.ok) {
 		throw new CoordinationUnavailableError("unreachable", fetched.stderr || fetched.error || "fetch 失败");
@@ -168,6 +214,7 @@ export type MonotonicPublishResult =
 	| { outcome: "published"; previousOid: string | null; publishedOid: string }
 	| { outcome: "already_at_or_beyond"; remoteOid: string }
 	| { outcome: "not_descendant"; remoteOid: string }
+	| { outcome: "not_in_public_base"; publicBaseOid: string | null }
 	| { outcome: "unknown"; reason: string };
 
 /** 单调推进一个指向 main 提交的协调 ref：只在新值是远端当前值的后代时推进。 */
@@ -207,12 +254,28 @@ async function publishMonotonicCommitRef(input: {
 	}
 }
 
+/** 本机记录的公开远端 base（上次 fetch 或推送后的 remote-tracking 值）。 */
+async function readPublicBaseOid(repoPath: string, baseRef: string): Promise<string | null> {
+	const config = await readCrossDeviceSyncConfig(repoPath);
+	return await readRefOid(repoPath, `refs/remotes/${config.publicRemote}/${baseRef}`);
+}
+
+/** 提交是否已进入公开远端的 base（以本机 remote-tracking 为准）。 */
+export async function isCommitInPublicBase(repoPath: string, baseRef: string, commitOid: string): Promise<boolean> {
+	const publicBaseOid = await readPublicBaseOid(repoPath, baseRef);
+	return publicBaseOid !== null && (await isAncestor(repoPath, commitOid, publicBaseOid));
+}
+
+/** 推进某平台绿水位。提交尚未进入公开远端 base 时不发布（返回 not_in_public_base，之后由定时补推）。 */
 export async function publishGreenWatermark(input: {
 	repoPath: string;
 	baseRef: string;
 	platformKey: string;
 	commitOid: string;
 }): Promise<MonotonicPublishResult> {
+	if (!(await isCommitInPublicBase(input.repoPath, input.baseRef, input.commitOid))) {
+		return { outcome: "not_in_public_base", publicBaseOid: await readPublicBaseOid(input.repoPath, input.baseRef) };
+	}
 	return await publishMonotonicCommitRef({
 		repoPath: input.repoPath,
 		remoteRef: coordinationRemoteRef(input.baseRef, "green", input.platformKey),
@@ -236,15 +299,20 @@ export interface DeployReadyComputation {
 }
 
 /**
- * 取协调远端上该 base 各平台绿水位的共同祖先，单调推进 deploy-ready。
- * `requiredPlatformKeys` 给出时，缺任一平台的绿水位就不推进。
+ * 取协调远端上该 base 绿水位的共同祖先，单调推进 deploy-ready。
+ * 必需平台取仓库配置 `deployReadyPlatforms`：非空时只用这些平台的绿水位，缺任一个就不推进；为空时用全部平台；
+ * 配置无效时不推进（fail-closed）。
  */
 export async function recomputeAndPublishDeployReady(input: {
 	repoPath: string;
 	baseRef: string;
-	requiredPlatformKeys?: readonly string[];
 }): Promise<DeployReadyComputation> {
 	const result: DeployReadyComputation = { greenByPlatformKey: {}, candidateOid: null, publish: null };
+	const requiredPlatformKeys = (await readCrossDeviceSyncConfig(input.repoPath)).deployReadyPlatforms;
+	if (requiredPlatformKeys === null) {
+		result.publish = { outcome: "unknown", reason: "kanban.crossDeviceSync.deployReadyPlatforms 写法无效" };
+		return result;
+	}
 	try {
 		await fetchAllCoordinationRefs(input.repoPath);
 	} catch (error) {
@@ -255,9 +323,12 @@ export async function recomputeAndPublishDeployReady(input: {
 	for (const { ref, oid } of await listLocalTrackingRefs(input.repoPath, `${greenPrefix}/`)) {
 		result.greenByPlatformKey[ref.slice(greenPrefix.length + 1)] = oid;
 	}
-	const greenOids = Object.values(result.greenByPlatformKey);
-	const missingRequired = (input.requiredPlatformKeys ?? []).filter((key) => !result.greenByPlatformKey[key]);
-	if (greenOids.length === 0 || missingRequired.length > 0) return result;
+	if (requiredPlatformKeys.some((key) => !result.greenByPlatformKey[key])) return result;
+	const greenOids =
+		requiredPlatformKeys.length > 0
+			? requiredPlatformKeys.map((key) => result.greenByPlatformKey[key] as string)
+			: Object.values(result.greenByPlatformKey);
+	if (greenOids.length === 0) return result;
 	if (greenOids.length === 1) {
 		result.candidateOid = greenOids[0] ?? null;
 	} else {
@@ -285,6 +356,8 @@ export const redClaimSchema = z.strictObject({
 	schemaVersion: z.literal(1),
 	redCommitSha: z.string().regex(/^[0-9a-f]{40,64}$/u),
 	baseRef: z.string().min(1),
+	/** 判红的平台：认领按平台区分，只有同一平台判绿才解决它。 */
+	platformKey: z.string().min(1),
 	holderInstanceId: z.string().min(1),
 	holderDisplayName: z.string().nullable(),
 	status: z.enum(["claimed", "resolved"]),
@@ -314,8 +387,9 @@ async function writeClaimCommit(repoPath: string, claim: RedClaim, parentOid: st
 			"commit-tree",
 			tree.stdout,
 			...(parentOid ? ["-p", parentOid] : []),
+			"--no-gpg-sign",
 			"-m",
-			`kanban red claim ${claim.status} ${claim.redCommitSha} by ${claim.holderInstanceId}`,
+			`kanban red claim ${claim.status} ${claim.platformKey} ${claim.redCommitSha} by ${claim.holderInstanceId}`,
 		],
 		{ env: createGitProcessEnv(COORDINATION_COMMIT_IDENTITY) },
 	);
@@ -334,13 +408,18 @@ async function readClaimFromCommit(repoPath: string, commitOid: string): Promise
 	}
 }
 
+function redClaimRemoteRef(baseRef: string, platformKey: string, redCommitSha: string): string {
+	return coordinationRemoteRef(baseRef, "red-claims", platformKey, redCommitSha);
+}
+
 /**
- * 为一个红提交做跨设备认领：没有人认领、上一任已解决或租约已过期时由本机认领（CAS），
- * 他人持有且仍在租约内时返回 held_by_other。协调远端不可用时返回 unknown。
+ * 为某平台上的一个红提交做跨设备认领：没有人认领、上一任已解决或租约已过期时由本机认领（CAS）；
+ * 本机已持有时续租；他人持有且仍在租约内时返回 held_by_other。协调远端不可用时返回 unknown。
  */
 export async function claimRedCommit(input: {
 	repoPath: string;
 	baseRef: string;
+	platformKey: string;
 	redCommitSha: string;
 	holderInstanceId: string;
 	holderDisplayName: string | null;
@@ -350,29 +429,32 @@ export async function claimRedCommit(input: {
 }): Promise<RedClaimResult> {
 	try {
 		const remote = await resolveVerifiedCoordinationRemote(input.repoPath);
-		const remoteRef = coordinationRemoteRef(input.baseRef, "red-claims", input.redCommitSha);
+		const remoteRef = redClaimRemoteRef(input.baseRef, input.platformKey, input.redCommitSha);
+		const leaseMs = input.leaseMs ?? DEFAULT_RED_CLAIM_LEASE_MS;
 		for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
 			const nowMs = input.nowMs ?? Date.now();
 			const currentOid = await fetchSingleCoordinationRef(input.repoPath, remote, remoteRef);
 			const current = currentOid ? await readClaimFromCommit(input.repoPath, currentOid) : null;
-			if (current?.status === "claimed") {
-				if (current.holderInstanceId === input.holderInstanceId) {
-					return { outcome: "already_held_by_self", claim: current };
-				}
-				if (nowMs < current.leaseExpiresAtEpochMs) return { outcome: "held_by_other", claim: current };
+			const heldBySelf = current?.status === "claimed" && current.holderInstanceId === input.holderInstanceId;
+			if (current?.status === "claimed" && !heldBySelf && nowMs < current.leaseExpiresAtEpochMs) {
+				return { outcome: "held_by_other", claim: current };
 			}
-			const claim: RedClaim = {
-				schemaVersion: 1,
-				redCommitSha: input.redCommitSha,
-				baseRef: input.baseRef,
-				holderInstanceId: input.holderInstanceId,
-				holderDisplayName: input.holderDisplayName,
-				status: "claimed",
-				claimedAtEpochMs: nowMs,
-				leaseExpiresAtEpochMs: nowMs + (input.leaseMs ?? DEFAULT_RED_CLAIM_LEASE_MS),
-				issueUrl: input.issueUrl ?? null,
-				resolvedByCommitSha: null,
-			};
+			const claim: RedClaim =
+				heldBySelf && current
+					? { ...current, leaseExpiresAtEpochMs: nowMs + leaseMs }
+					: {
+							schemaVersion: 1,
+							redCommitSha: input.redCommitSha,
+							baseRef: input.baseRef,
+							platformKey: input.platformKey,
+							holderInstanceId: input.holderInstanceId,
+							holderDisplayName: input.holderDisplayName,
+							status: "claimed",
+							claimedAtEpochMs: nowMs,
+							leaseExpiresAtEpochMs: nowMs + leaseMs,
+							issueUrl: input.issueUrl ?? null,
+							resolvedByCommitSha: null,
+						};
 			const claimOid = await writeClaimCommit(input.repoPath, claim, currentOid);
 			const pushed = await pushRefWithLease({
 				repoPath: input.repoPath,
@@ -383,7 +465,9 @@ export async function claimRedCommit(input: {
 			});
 			if (pushed.outcome === "updated") {
 				await runGit(input.repoPath, ["update-ref", toLocalTrackingRef(remoteRef), claimOid]);
-				return { outcome: "claimed", claim, tookOverFrom: current };
+				return heldBySelf
+					? { outcome: "already_held_by_self", claim }
+					: { outcome: "claimed", claim, tookOverFrom: current };
 			}
 			if (pushed.outcome === "failed") return { outcome: "unknown", reason: pushed.detail };
 		}
@@ -393,18 +477,21 @@ export async function claimRedCommit(input: {
 	}
 }
 
-/** 认领持有者把失败记录 issue 链接写回自己的认领（CAS）。不是本机持有或状态已变时不写，返回 false。 */
+/** 认领持有者把失败记录 issue 链接写回自己的认领（CAS）。不是该持有者持有或状态已变时不写，返回 false。 */
 export async function updateRedClaimIssueUrl(input: {
 	repoPath: string;
 	baseRef: string;
+	platformKey: string;
 	redCommitSha: string;
+	holderInstanceId: string;
 	issueUrl: string;
 }): Promise<boolean> {
 	const remote = await resolveVerifiedCoordinationRemote(input.repoPath);
-	const remoteRef = coordinationRemoteRef(input.baseRef, "red-claims", input.redCommitSha);
+	const remoteRef = redClaimRemoteRef(input.baseRef, input.platformKey, input.redCommitSha);
 	const currentOid = await fetchSingleCoordinationRef(input.repoPath, remote, remoteRef);
 	const current = currentOid ? await readClaimFromCommit(input.repoPath, currentOid) : null;
 	if (!currentOid || !current || current.status !== "claimed") return false;
+	if (current.holderInstanceId !== input.holderInstanceId) return false;
 	const updatedOid = await writeClaimCommit(input.repoPath, { ...current, issueUrl: input.issueUrl }, currentOid);
 	const pushed = await pushRefWithLease({
 		repoPath: input.repoPath,
@@ -419,12 +506,13 @@ export async function updateRedClaimIssueUrl(input: {
 }
 
 /**
- * 把红提交已被 `greenCommitSha` 覆盖（是其祖先）的认领标为已解决。尽力而为：单条失败不影响其他条，
- * 返回成功标记的红提交列表。调用前应已 fetchAllCoordinationRefs。
+ * 把同一平台上红提交已被 `greenCommitSha` 覆盖（是其祖先）的认领标为已解决。其他平台的认领不受影响。
+ * 尽力而为：单条失败不影响其他条，返回成功标记的红提交列表。调用前应已 fetchAllCoordinationRefs。
  */
 export async function resolveRedClaimsCoveredByGreen(input: {
 	repoPath: string;
 	baseRef: string;
+	platformKey: string;
 	greenCommitSha: string;
 }): Promise<string[]> {
 	const resolved: string[] = [];
@@ -434,15 +522,15 @@ export async function resolveRedClaimsCoveredByGreen(input: {
 	} catch {
 		return resolved;
 	}
-	const claimsPrefix = toLocalTrackingRef(coordinationRemoteRef(input.baseRef, "red-claims"));
+	const claimsPrefix = toLocalTrackingRef(coordinationRemoteRef(input.baseRef, "red-claims", input.platformKey));
 	for (const { oid } of await listLocalTrackingRefs(input.repoPath, `${claimsPrefix}/`)) {
 		const claim = await readClaimFromCommit(input.repoPath, oid);
-		if (!claim || claim.status !== "claimed") continue;
+		if (!claim || claim.status !== "claimed" || claim.platformKey !== input.platformKey) continue;
 		if (!(await isAncestor(input.repoPath, claim.redCommitSha, input.greenCommitSha))) continue;
 		const resolvedClaim: RedClaim = { ...claim, status: "resolved", resolvedByCommitSha: input.greenCommitSha };
 		try {
 			const resolvedOid = await writeClaimCommit(input.repoPath, resolvedClaim, oid);
-			const remoteRef = coordinationRemoteRef(input.baseRef, "red-claims", claim.redCommitSha);
+			const remoteRef = redClaimRemoteRef(input.baseRef, claim.platformKey, claim.redCommitSha);
 			const pushed = await pushRefWithLease({
 				repoPath: input.repoPath,
 				remote,

@@ -8,11 +8,19 @@
 // - `autoDeploy`：`true` 时 deploy-ready 前进后由 runtime 创建并启动「跟进部署」agent 任务；默认关闭。
 // - `autoDeployAuthorizationQuote`：开启 autoDeploy 时用户登记的授权原话，随跟进任务交给 local deploy 请求。
 // - `deployReadyPlatforms`：逗号分隔的必需平台（如 darwin-arm64-node22）；为空时任一平台的绿水位即可。
+//   含不合法的项时整项视为无效（null），deploy-ready 不推进、分批不越过——绝不因拼写错误静默放开平台门禁。
 
 import { stat } from "node:fs/promises";
 import { runGit } from "../workspace/git-utils";
 
 export const CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION = "kanban.crossDeviceSync";
+/** 设为 1/true 时关闭本进程的全部自动拉取（定时与建工作树前）；测试进程默认设置。 */
+export const CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME = "KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED";
+
+export function isCrossDeviceAutoRefreshDisabledByEnvironment(): boolean {
+	const raw = process.env[CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME]?.trim().toLowerCase();
+	return raw === "1" || raw === "true";
+}
 const DEFAULT_PUBLIC_REMOTE = "origin";
 
 export interface CrossDeviceSyncConfig {
@@ -22,7 +30,8 @@ export interface CrossDeviceSyncConfig {
 	publishBaseOnLanding: boolean;
 	autoDeploy: boolean;
 	autoDeployAuthorizationQuote: string | null;
-	deployReadyPlatforms: string[];
+	/** null 表示配置写法无效（fail-closed）。 */
+	deployReadyPlatforms: string[] | null;
 }
 
 /** git config 布尔值按 git 自己的写法解释；读不到或写法不认识时取默认。 */
@@ -32,6 +41,15 @@ function parseGitConfigBoolean(raw: string | undefined, fallback: boolean): bool
 	if (["true", "yes", "on", "1"].includes(normalized)) return true;
 	if (["false", "no", "off", "0"].includes(normalized)) return false;
 	return fallback;
+}
+
+/** 逗号分隔的平台列表；任一项不合法时返回 null。 */
+export function parseDeployReadyPlatforms(raw: string): string[] | null {
+	const items = raw
+		.split(",")
+		.map((platformKey) => platformKey.trim())
+		.filter(Boolean);
+	return items.every((platformKey) => /^[A-Za-z0-9._-]+$/u.test(platformKey)) ? items : null;
 }
 
 /** 远端名只接受 git 合法且不会被当成选项的写法；不合法的配置按未设置处理。 */
@@ -85,9 +103,6 @@ export async function readCrossDeviceSyncConfig(repoPath: string): Promise<Cross
 		publishBaseOnLanding: parseGitConfigBoolean(read("publishBaseOnLanding"), DEFAULT_CONFIG.publishBaseOnLanding),
 		autoDeploy: parseGitConfigBoolean(read("autoDeploy"), DEFAULT_CONFIG.autoDeploy),
 		autoDeployAuthorizationQuote: read("autoDeployAuthorizationQuote")?.trim() || null,
-		deployReadyPlatforms: (read("deployReadyPlatforms") ?? "")
-			.split(",")
-			.map((platformKey) => platformKey.trim())
-			.filter((platformKey) => /^[A-Za-z0-9._-]+$/u.test(platformKey)),
+		deployReadyPlatforms: parseDeployReadyPlatforms(read("deployReadyPlatforms") ?? ""),
 	};
 }

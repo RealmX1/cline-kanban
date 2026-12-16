@@ -1,11 +1,9 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-	CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME,
-	createCrossDevicePeriodicRefreshService,
-	refreshBaseBeforeTaskWorktreeCreation,
-} from "../../../src/cross-device-sync/periodic-refresh";
+import { CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME } from "../../../src/cross-device-sync/config";
+import { createCrossDevicePeriodicRefreshService } from "../../../src/cross-device-sync/periodic-refresh";
+import { refreshBaseBeforeTaskWorktreeCreation } from "../../../src/cross-device-sync/pre-creation-refresh";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
@@ -68,6 +66,54 @@ describe("cross-device-sync 定时拉取与建工作树前拉取", () => {
 		expect(disabled.device.runGit(["rev-parse", "main"]).stdout.trim()).not.toBe(disabled.remoteTip);
 		expect(service.listLatestRecords()).toHaveLength(1);
 		expect(warnings).toEqual([]);
+		await service.close();
+	});
+
+	it("跳过或需要补装依赖时告警，同一状况连续出现只告警一次", async () => {
+		const blocked = createDeviceBehindPublicRemote("blocked");
+		writeFileSync(join(blocked.device.repositoryPath, "README.md"), "local edit\n");
+		const warnings: string[] = [];
+		const service = createCrossDevicePeriodicRefreshService({
+			listRepositories: async () => [{ workspaceId: "w-blocked", repoPath: blocked.device.repositoryPath }],
+			warn: (message) => warnings.push(message),
+		});
+
+		await service.runOnce();
+		await service.runOnce();
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("skipped_dirty");
+
+		blocked.device.runGit(["checkout", "--", "README.md"]);
+		const records = await service.runOnce();
+		expect(records[0]?.result?.status).toBe("fast_forwarded");
+		expect(warnings).toHaveLength(1);
+		await service.close();
+	});
+
+	it("同一仓库登记了多个目录时以主工作树为锚，排在前面的特性分支 worktree 不影响拉取 main", async () => {
+		const grouped = createDeviceBehindPublicRemote("grouped");
+		const { worktreePath } = grouped.device.createLinkedWorktree({
+			worktreeDirectoryName: "grouped-feature",
+			branchName: "feature",
+		});
+		const deployedLookups: string[] = [];
+		const service = createCrossDevicePeriodicRefreshService({
+			listRepositories: async () => [
+				{ workspaceId: "w-feature", repoPath: worktreePath },
+				{ workspaceId: "w-main", repoPath: grouped.device.repositoryPath },
+			],
+			warn: () => {},
+			readDeployedOid: async (workspaceId) => {
+				deployedLookups.push(workspaceId);
+				return null;
+			},
+		});
+
+		const records = await service.runOnce();
+
+		expect(records.map((record) => record.workspaceId)).toEqual(["w-main"]);
+		expect(records[0]?.result?.status).toBe("fast_forwarded");
+		expect(grouped.device.runGit(["rev-parse", "main"]).stdout.trim()).toBe(grouped.remoteTip);
 		await service.close();
 	});
 

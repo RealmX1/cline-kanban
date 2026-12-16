@@ -1,11 +1,21 @@
 // 跨设备同步共用的只读 git 小工具。
 
+import { realpath } from "node:fs/promises";
 import { createGitProcessEnv } from "../core/git-process-env";
 import { runGit } from "../workspace/git-utils";
 
-/** 后台 git 网络操作：禁止终端凭据提示，避免在无终端的 runtime 里挂住（凭据助手照常可用）。 */
-export function createNonInteractiveGitEnv(): NodeJS.ProcessEnv {
-	return createGitProcessEnv({ GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" });
+/**
+ * 后台 git 操作的环境：禁止终端凭据提示（避免在无终端的 runtime 里挂住，凭据助手照常可用），并固定英文 locale——
+ * 远端 ref 不存在、CAS 落败等分支靠 git 的英文 stderr 判断。
+ */
+export function createNonInteractiveGitEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+	return createGitProcessEnv({
+		GIT_TERMINAL_PROMPT: "0",
+		GCM_INTERACTIVE: "never",
+		LC_ALL: "C",
+		LANGUAGE: "C",
+		...overrides,
+	});
 }
 
 /** 读 ref 指向的提交；ref 不存在或不指向提交时为 null。 */
@@ -40,4 +50,20 @@ export function isConcurrentRefUpdateRejection(pushOutput: string): boolean {
 			pushOutput,
 		)
 	);
+}
+
+/**
+ * 仓库的 git common dir（绝对路径并解析符号链接，与测试列车状态分桶的取法一致），
+ * 以及这个目录是否就是主工作树（git dir 与 common dir 相同）。不是 git 仓库时为 null。
+ */
+export async function resolveRepositoryGitIdentity(
+	repoPath: string,
+): Promise<{ commonDirectory: string; isMainWorktree: boolean } | null> {
+	const resolved = await runGit(repoPath, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"]);
+	if (!resolved.ok) return null;
+	const [commonDirectoryRaw, gitDirectoryRaw] = resolved.stdout.split("\n").map((line) => line.trim());
+	if (!commonDirectoryRaw || !gitDirectoryRaw) return null;
+	const canonical = async (path: string) => await realpath(path).catch(() => path);
+	const commonDirectory = await canonical(commonDirectoryRaw);
+	return { commonDirectory, isMainWorktree: (await canonical(gitDirectoryRaw)) === commonDirectory };
 }

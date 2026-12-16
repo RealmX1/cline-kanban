@@ -7,7 +7,7 @@ import type {
 	RuntimeWorktreeDeleteResponse,
 	RuntimeWorktreeEnsureResponse,
 } from "../core/api-contract";
-import { refreshBaseBeforeTaskWorktreeCreation } from "../cross-device-sync/periodic-refresh";
+import { refreshBaseBeforeTaskWorktreeCreation } from "../cross-device-sync/pre-creation-refresh";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import {
 	readSourceGitWorkingStateSnapshot,
@@ -596,8 +596,9 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 				}
 			}
 
-			// 新建工作树前先把本机 base ff-only 追到公开远端（跨设备同步）；失败或跳过都不阻塞创建。
-			if (options.baseRef.trim()) {
+			// 快速路径确认工作树还不存在、也没有并发 setup 时，在 setup 锁外先把本机 base ff-only 追到公开远端
+			//（跨设备同步）：网络慢时不占仓级锁，失败或跳过都不阻塞创建。
+			if (!isTaskWorktreeSetupInProgress(worktreePath) && options.baseRef.trim()) {
 				await refreshBaseBeforeTaskWorktreeCreation({
 					repoPath: context.repoPath,
 					baseRef: options.baseRef.trim(),
