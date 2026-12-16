@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveDeclaringWorkspaceId } from "../../../src/commands/cross-device-sync";
 import {
 	claimRedCommit,
 	fetchAllCoordinationRefs,
@@ -18,7 +19,14 @@ import {
 	writeDeployImpactDeclaration,
 	writeGreenAttestation,
 } from "../../../src/cross-device-sync/deploy-impact";
-import { DEPLOY_IMPACT_NOTES_REF, syncNotesWithCoordinationRemote } from "../../../src/cross-device-sync/notes";
+import {
+	appendNoteLine,
+	DEPLOY_IMPACT_NOTES_REF,
+	fetchNotesToTrackingRef,
+	listAnnotatedCommitOids,
+	syncNotesWithCoordinationRemote,
+	toRemoteTrackingNotesRef,
+} from "../../../src/cross-device-sync/notes";
 import { republishLocalTrainGreenWatermarks } from "../../../src/cross-device-sync/train-integration";
 import {
 	MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR,
@@ -308,6 +316,47 @@ describe("cross-device-sync 部署影响 notes 与部署计划", () => {
 		).rejects.toThrow(/other/u);
 	});
 
+	it("声明读取：忽略不认识的字段；读不懂的声明按需要复核处理，不当作没有声明", async () => {
+		const { deviceA, c1, c2 } = createTwoDevicesWithCoordinationRemote();
+		const repoPath = deviceA.repositoryPath;
+		const declared = await writeDeployImpactDeclaration({ repoPath, commitOids: [c1], categories: ["none"] });
+		expect(declared).not.toHaveProperty("declaredByWorkspaceId");
+		const append = (commitOid: string, record: unknown) =>
+			appendNoteLine({ repoPath, notesRef: DEPLOY_IMPACT_NOTES_REF, commitOid, record });
+		await append(c1, { ...declared, fieldFromNewerVersion: true });
+		expect((await readDeployImpactDeclarations(repoPath, c1)).map((item) => item.categories)).toEqual([
+			["none"],
+			["none"],
+		]);
+		await append(c2, { ...declared, schemaVersion: 2 });
+		await append(c2, { kind: "someone-else" });
+		expect((await readDeployImpactDeclarations(repoPath, c2)).map((item) => item.categories)).toEqual([["other"]]);
+	});
+
+	it("远端换成没有声明的协调仓后，清掉旧的 notes 跟踪副本", async () => {
+		const { deviceA, c1 } = createTwoDevicesWithCoordinationRemote();
+		const repoPath = deviceA.repositoryPath;
+		const trackingRef = toRemoteTrackingNotesRef(DEPLOY_IMPACT_NOTES_REF);
+		await writeDeployImpactDeclaration({ repoPath, commitOids: [c1], categories: ["none"] });
+		await syncNotesWithCoordinationRemote({ repoPath, notesRef: DEPLOY_IMPACT_NOTES_REF, push: true });
+		expect((await listAnnotatedCommitOids(repoPath, trackingRef)).has(c1)).toBe(true);
+		deviceA.runGit(["push", "kanban-private", `:${DEPLOY_IMPACT_NOTES_REF}`]);
+		expect(await fetchNotesToTrackingRef({ repoPath, notesRef: DEPLOY_IMPACT_NOTES_REF })).toBeNull();
+		expect((await listAnnotatedCommitOids(repoPath, trackingRef)).size).toBe(0);
+	});
+
+	it("声明自动带上工作区：按卡片 ID 判断是否本任务，侧会话同样适用", () => {
+		const sideSessionEnv = {
+			KANBAN_TASK_ID: "77abc",
+			KANBAN_HOOK_TASK_ID: "side-session",
+			KANBAN_HOOK_WORKSPACE_ID: "ws-1",
+		};
+		expect(resolveDeclaringWorkspaceId({ taskId: "77abc" }, sideSessionEnv)).toBe("ws-1");
+		expect(resolveDeclaringWorkspaceId({ taskId: "other" }, sideSessionEnv)).toBeNull();
+		expect(resolveDeclaringWorkspaceId({}, sideSessionEnv)).toBeNull();
+		expect(resolveDeclaringWorkspaceId({ taskId: "other", workspaceId: "ws-2" }, sideSessionEnv)).toBe("ws-2");
+	});
+
 	it("分类器按路径与版本常量判类", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "classify", initialBranchName: "main" });
@@ -342,10 +391,13 @@ describe("cross-device-sync 部署影响 notes 与部署计划", () => {
 			"claim",
 		);
 		expect((await classify(indexVersion, claimProtocol)).categories).toEqual(["restart-only", "peer-protocol"]);
-		// 比较语句与测试文件不算版本变化/运行时改动。
+		// 比较语句、名字里提到版本的集合与测试文件不算版本变化/运行时改动。
 		const comparison = commitFiles(
 			repo,
-			{ "src/check.ts": "export const ok = (v: number) => X_SCHEMA_VERSION === v;\n" },
+			{
+				"src/check.ts":
+					"export const ok = (v: number) => X_SCHEMA_VERSION === v;\nexport const PEER_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION = new Set();\n",
+			},
 			"comparison",
 		);
 		expect((await classify(claimProtocol, comparison)).categories).toEqual(["restart-only"]);

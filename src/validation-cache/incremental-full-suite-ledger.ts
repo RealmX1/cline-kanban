@@ -400,7 +400,8 @@ export function planIncrementalFullSuiteResume(options: {
 			// 仅当显式非导入规则命中真实存活测试文件（或明确命中 web-ui 浏览器集成子集规则）时才视为已知覆盖；
 			// 若映射的目标测试已改名/删除导致零存活命中，必须按 fail-closed 回退全量失活！
 			const matchedExplicitNonImportRule =
-				matchedExplicitLiveFiles.length > 0 || explicitNonImport.matchedWebUiBrowserSubset;
+				explicitNonImport.coveringTestFiles.some((file) => projectByLiveFile.has(file)) ||
+				explicitNonImport.matchedWebUiBrowserSubset;
 
 			const isSensitiveCoreSeed =
 				seed.startsWith("src/core/") ||

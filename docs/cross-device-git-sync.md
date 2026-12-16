@@ -93,14 +93,27 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
 | `peer-protocol` | `PEER_*PROTOCOL_VERSION` 声明行变化 | 否 |
 | `other` | 程序不判；由 agent 声明并用文字说明 | 否 |
 
-版本常量只认 `const NAME = …` 形式的增删行，比较语句与测试文件不算。「改了协议却没升版本常量」的 lint/测试守卫尚未实现，暂靠收尾声明兜底。
+版本常量只认 `const NAME = …` 形式的增删行，比较语句与测试文件不算。
 
-- **收尾声明**：任务收尾时用 `kanban cross-device-sync declare-impact` 声明，写进 git notes，按提交标注，可以事后追加更正。两台设备并发写时以 `cat_sort_uniq` 合并，两条都保留。notes 挂在提交 SHA 上：最后一次吸收 base 之后再声明；cherry-pick/squash 改写后须重新声明。
+**版本守卫**（`test/versioned-contracts/`）：改了协议或磁盘 schema 的结构、却没升版本常量时，测试报错。
+
+- 登记表列出每个版本常量覆盖的契约来源，可以跨多个文件，也可以是 SQLite 的建表语句。源码里出现分类器认得、但没登记的版本常量，同样报错。
+- 指纹只看结构，不看注释、排版与登记为展示文案的声明；二进制编解码这类写在函数或类里的格式，要把它们显式列为根。
+- 契约引用到别的文件的声明时，必须把它列为来源，或写明不跟踪的理由，否则报错。不跟踪的主要是看板与会话的公共结构（按「只增可选字段」兼容）和 agent 列表。
+- 版本按数值比较，只能升；等值改写不算升版。
+- 升过版本后重新登记：`node --import tsx test/versioned-contracts/record-versioned-contract-shapes.ts`。确认旧版本仍能读写、不需要升版本时，加 `--compatible <文件>#<常量名> --reason "<理由>"` 逐个登记，理由留在登记文件里供评审。
+
+- **收尾声明**：任务收尾时用 `kanban cross-device-sync declare-impact` 声明，写进 git notes，按提交标注，可以事后追加更正。两台设备并发写时以 `cat_sort_uniq` 合并，两条都保留。notes 挂在提交 SHA 上：最后一次吸收 base 之后再声明；cherry-pick/squash 改写后须重新声明。读取时忽略不认识的字段；读不懂的声明按需要复核的 `other` 处理。
 - **部署计划**：`kanban cross-device-sync deploy-plan` 沿 first-parent 链逐个落地计算有效类别。
   - 有效类别 = 声明 ∪ 分类器，只收紧不放宽。
   - 分歧（分类器有而声明没有，或反之）单列出来，用于改进分类器和收尾提示。
   - 第一个含不可越过类别的落地之前的提交是分界点。只有分界点包含当前部署、且已有判绿证明（满足 `deployReadyPlatforms`）时，才可以先自动部署到分界点。
   - CLI 会先取回两份 notes；取回失败、或终点不在公开远端 base 里时，不给可直接部署的目标，并标为需要复核。
+
+- **用于红灯归因**（`src/mainline-test-train/triage-deploy-impact-evidence.ts`）：列车定位到首坏提交后，读取它带入的全部提交上的声明，写进归因报告旁的附属文件与修复任务。归因报告本身是各工作树共用的冻结格式，不加字段。
+  - 提交 trailer 与本机记录都认不出责任任务时，用声明认定并回派。条件是：声明读全了，带入的非合并提交都有声明，且全部来自本机实例、本工作区的同一任务。
+  - 其余情形（别的设备、别的项目、混有未声明提交、取不到最新声明）只作线索，不改变处置。
+  - 读取时只把远端 notes 取到跟踪 ref，不改本机 notes。
 
 ## 跟进部署（`deploy-follow.ts`）
 

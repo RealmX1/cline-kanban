@@ -10,6 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { resolveRuntimeAgentSessionTransportFromSummary } from "../../core/agent-catalog";
 import {
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
@@ -305,6 +306,57 @@ function divergenceNoticeCodeFor(divergence: PeerTaskClaimNativeConversationDive
 	return divergence.agentId === "codex" ? "codex_native_conversation_diverged" : "native_conversation_diverged";
 }
 
+export function resolvePeerTaskFormerMainTargetSessionId(input: {
+	claimId: string;
+	sourceSummaries: readonly RuntimeTaskSessionSummary[];
+	sourceCardId: string;
+	targetCardId: string;
+	sourceMainTaskConversationSessionId: string;
+	importedNativeConversations: readonly ImportedPeerTaskNativeConversation[];
+	preserveReadOnlySummariesForDoneArchive?: boolean;
+}): {
+	mainIsSideSession: boolean;
+	mainImportedNatively: boolean;
+	mainWillWriteSummary: boolean;
+	formerMainWillImport: boolean;
+	formerMainNeedsRemappedSideSessionId: boolean;
+	formerMainTargetSessionId: string;
+} {
+	const importedBySessionId = new Map(
+		input.importedNativeConversations.map((conversation) => [conversation.taskConversationSessionId, conversation]),
+	);
+	const sourceMainId = input.sourceMainTaskConversationSessionId;
+	const mainIsSideSession = sourceMainId !== input.sourceCardId;
+	const mainImportedEntry = importedBySessionId.get(sourceMainId);
+	const mainImportedNatively = Boolean(mainImportedEntry && mainImportedEntry.readOnlyHistoryOnly !== true);
+	const mainImportedForReadOnlyArchive = Boolean(
+		input.preserveReadOnlySummariesForDoneArchive &&
+			(mainImportedEntry || input.sourceSummaries.some((summary) => summary.taskId === sourceMainId)),
+	);
+	const mainWillWriteSummary = mainImportedNatively || mainImportedForReadOnlyArchive;
+	const formerMainSourceSummary = mainIsSideSession
+		? input.sourceSummaries.find((summary) => summary.taskId === input.sourceCardId)
+		: undefined;
+	const formerMainImportedEntry = mainIsSideSession ? importedBySessionId.get(input.sourceCardId) : undefined;
+	const formerMainWillImport = Boolean(
+		formerMainSourceSummary && (input.preserveReadOnlySummariesForDoneArchive || Boolean(formerMainImportedEntry)),
+	);
+	// 当前主会话已切到侧会话且未能原生导入时，本机新主会话将占用 targetCardId；若交接前的原主会话自身已导入
+	// （L3 原生续接或 L2 只读历史），给它分配不冲突的重映射侧会话 ID 保留进 Session History，而不是静默丢弃。
+	const formerMainNeedsRemappedSideSessionId = mainIsSideSession && !mainWillWriteSummary && formerMainWillImport;
+	const formerMainTargetSessionId = formerMainNeedsRemappedSideSessionId
+		? derivePeerTaskClaimRemappedSideSessionId(input.claimId, `${input.sourceCardId}:former-main`)
+		: input.targetCardId;
+	return {
+		mainIsSideSession,
+		mainImportedNatively,
+		mainWillWriteSummary,
+		formerMainWillImport,
+		formerMainNeedsRemappedSideSessionId,
+		formerMainTargetSessionId,
+	};
+}
+
 // 来源会话摘要 → 本机会话摘要。纯函数：映射会话 ID、改写路径、清掉进程期字段，facet 写完整的 idle 三元组，
 // 保留可信历史推进/交棒时间，冷导入时可选强制写入 restorationContinuationGuardState。
 export function buildPeerTaskImportedSessionSummaries(input: {
@@ -339,16 +391,10 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 		]),
 	);
 	const sourceMainId = input.sourceMainTaskConversationSessionId;
-	const mainIsSideSession = sourceMainId !== input.sourceCardId;
-	const mainImportedEntry = importedBySessionId.get(sourceMainId);
-	const mainImportedNatively = Boolean(mainImportedEntry && mainImportedEntry.readOnlyHistoryOnly !== true);
-	const mainImportedForReadOnlyArchive = Boolean(
-		input.preserveReadOnlySummariesForDoneArchive &&
-			(mainImportedEntry || input.sourceSummaries.some((summary) => summary.taskId === sourceMainId)),
-	);
-	const mainWillWriteSummary = mainImportedNatively || mainImportedForReadOnlyArchive;
+	const { mainIsSideSession, mainWillWriteSummary, formerMainWillImport, formerMainTargetSessionId } =
+		resolvePeerTaskFormerMainTargetSessionId(input);
 
-	const targetIdBySourceId = new Map<string, string>([[input.sourceCardId, input.targetCardId]]);
+	const targetIdBySourceId = new Map<string, string>([[input.sourceCardId, formerMainTargetSessionId]]);
 	for (const source of input.sourceSummaries) {
 		if (source.taskId !== input.sourceCardId) {
 			targetIdBySourceId.set(
@@ -359,18 +405,26 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 			);
 		}
 	}
-	const mapSessionId = (sessionId: string) => targetIdBySourceId.get(sessionId) ?? sessionId;
+	const mapSessionId = (sessionId: string) =>
+		sessionId === sourceMainId && !mainWillWriteSummary
+			? input.targetCardId
+			: (targetIdBySourceId.get(sessionId) ?? sessionId);
 	const targetMainId = mainWillWriteSummary && mainIsSideSession ? mapSessionId(sourceMainId) : input.targetCardId;
 	const willImport = (source: RuntimeTaskSessionSummary) => {
 		if (source.taskId === sourceMainId) return mainWillWriteSummary;
-		if (mainIsSideSession && source.taskId === input.sourceCardId) {
-			if (input.preserveReadOnlySummariesForDoneArchive) return true;
-			const entry = importedBySessionId.get(source.taskId);
-			return mainImportedNatively && Boolean(entry && entry.readOnlyHistoryOnly !== true);
-		}
+		if (mainIsSideSession && source.taskId === input.sourceCardId) return formerMainWillImport;
 		return true;
 	};
 	const importedSourceIds = new Set(input.sourceSummaries.filter(willImport).map((source) => source.taskId));
+	const reportRoutableSourceIds = new Set(
+		input.sourceSummaries
+			.filter(
+				(source) =>
+					importedSourceIds.has(source.taskId) &&
+					importedBySessionId.get(source.taskId)?.readOnlyHistoryOnly !== true,
+			)
+			.map((source) => source.taskId),
+	);
 	const sessions: Record<string, RuntimeTaskSessionSummary> = {};
 	const notices: PeerTaskImportedSessionSummariesResult["notices"] = [];
 	let mainSessionContinuation: PeerTaskImportedSessionSummariesResult["mainSessionContinuation"] = "no_session";
@@ -495,14 +549,49 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 			});
 		}
 
+		const isFormerMain = mainIsSideSession && source.taskId === input.sourceCardId;
 		const targetSessionId = isMain ? targetMainId : mapSessionId(source.taskId);
 		const mapReference = (sessionId: string | undefined) => (sessionId ? mapSessionId(sessionId) : undefined);
 		const metadata = source.taskConversationSessionMetadata;
 		const reportTarget = metadata?.defaultReportTargetTaskConversationSessionId;
+		// L2 只读历史绝不保留独立启动设置（防被切主候选或侧会话恢复误当成可原生续接会话）；
+		// 原生可续接的原主会话若历史摘要缺少独立启动设置，则按其自身通道与最保守权限档补齐最小启动设置，避免阻塞切主回切。
+		const resolvedLaunchSettings: RuntimeTaskConversationSessionMetadata["taskConversationSessionLaunchSettings"] =
+			imported?.readOnlyHistoryOnly
+				? undefined
+				: metadata?.taskConversationSessionLaunchSettings
+					? {
+							...metadata.taskConversationSessionLaunchSettings,
+							taskAgentPermissionMode: input.tightenTaskAgentPermissionMode(
+								metadata.taskConversationSessionLaunchSettings.taskAgentPermissionMode,
+							),
+						}
+					: isFormerMain && importedNatively
+						? {
+								taskAgentPermissionMode: input.tightenTaskAgentPermissionMode("ask_for_every_tool_use"),
+								sessionTransport: resolveRuntimeAgentSessionTransportFromSummary(source),
+							}
+						: undefined;
 		const mappedMetadata: RuntimeTaskConversationSessionMetadata | undefined = metadata
 			? {
 					...metadata,
 					workspaceTaskId: input.targetCardId,
+					...(isMain && mainIsSideSession
+						? {
+								taskConversationSessionRole: "main" as const,
+								taskConversationSessionHasHeldMainResponsibility: true,
+							}
+						: isFormerMain || (!isMain && metadata.taskConversationSessionRole === "main")
+							? {
+									taskConversationSessionRole:
+										metadata.taskConversationSessionRole === "main"
+											? ("task_collaborator" as const)
+											: metadata.taskConversationSessionRole,
+									taskConversationSessionRoleAtCreation:
+										metadata.taskConversationSessionRoleAtCreation ?? (isFormerMain ? "main" : undefined),
+									taskConversationSessionHasHeldMainResponsibility: true,
+								}
+							: {}),
 					sideSessionOriginMainSessionId: mapReference(metadata.sideSessionOriginMainSessionId),
 					sideSessionOriginMainTranscriptPath: metadata.sideSessionOriginMainNativeSessionId
 						? (importedTranscriptPathByNativeId.get(metadata.sideSessionOriginMainNativeSessionId) ?? undefined)
@@ -530,23 +619,29 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 					defaultReportTargetTaskConversationSessionId:
 						reportTarget === undefined
 							? undefined
-							: importedSourceIds.has(reportTarget) || reportTarget === input.sourceCardId
+							: reportRoutableSourceIds.has(reportTarget)
 								? mapSessionId(reportTarget)
 								: targetMainId,
 					parentTaskConversationSessionId: metadata.parentTaskConversationSessionId
 						? mapSessionId(metadata.parentTaskConversationSessionId)
 						: null,
 					taskAutomationSuspendedForMainSessionHandover: undefined,
-					taskConversationSessionLaunchSettings: metadata.taskConversationSessionLaunchSettings
-						? {
-								...metadata.taskConversationSessionLaunchSettings,
-								taskAgentPermissionMode: input.tightenTaskAgentPermissionMode(
-									metadata.taskConversationSessionLaunchSettings.taskAgentPermissionMode,
-								),
-							}
-						: undefined,
+					taskConversationSessionLaunchSettings: resolvedLaunchSettings,
 				}
-			: undefined;
+			: isFormerMain
+				? {
+						workspaceTaskId: input.targetCardId,
+						taskConversationSessionRole: "task_collaborator",
+						taskConversationSessionRoleAtCreation: "main",
+						taskConversationSessionHasHeldMainResponsibility: true,
+						taskConversationSessionContextSource: "main",
+						parentTaskConversationSessionId: null,
+						mainSessionOriginTurnNumber: null,
+						mainSessionOriginUserMessagePreview: null,
+						latestUserMessagePreview: null,
+						...(resolvedLaunchSettings ? { taskConversationSessionLaunchSettings: resolvedLaunchSettings } : {}),
+					}
+				: undefined;
 		const reownedToTargetSession = <T extends { owningKanbanTaskConversationSessionId: string }>(value: T): T =>
 			value.owningKanbanTaskConversationSessionId === source.taskId
 				? { ...value, owningKanbanTaskConversationSessionId: targetSessionId }
@@ -666,13 +761,17 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 		mainTaskConversationSessionIdBinding:
 			mainWillWriteSummary && mainIsSideSession && sessions[targetMainId] ? targetMainId : null,
 		freshMainSessionHandover,
-		// 交接过的主会话没能导入时，本机的主会话是卡 ID 上的全新会话：属于来源主会话的附属内容跟着它走。
-		targetSessionIdBySourceSessionId: Object.fromEntries(
-			[...targetIdBySourceId].map(([sourceId, targetId]) => [
-				sourceId,
-				sourceId === sourceMainId && !mainWillWriteSummary ? input.targetCardId : targetId,
-			]),
-		),
+		// 交接过的主会话没能导入时，本机的主会话是卡 ID 上的全新会话：属于来源主会话的附属内容（含 findings）跟着它走，
+		// 即使来源主会话摘要本身缺失或解析失败也补齐映射键，避免 findings 导入时找不到目标会话被静默丢弃。
+		targetSessionIdBySourceSessionId: {
+			...Object.fromEntries(
+				[...targetIdBySourceId].map(([sourceId, targetId]) => [
+					sourceId,
+					sourceId === sourceMainId && !mainWillWriteSummary ? input.targetCardId : targetId,
+				]),
+			),
+			...(!mainWillWriteSummary ? { [sourceMainId]: input.targetCardId } : {}),
+		},
 		// 摘要没写成的会话（格式无法导入）或仅 L2 只读历史的会话在本机不算原生续接：迁来的 checkpoint 不能发布给它。
 		nativelyContinuedTargetSessionIds: [...importedBySessionId.entries()]
 			.filter(([sourceId, entry]) => importedSourceIds.has(sourceId) && entry.readOnlyHistoryOnly !== true)
