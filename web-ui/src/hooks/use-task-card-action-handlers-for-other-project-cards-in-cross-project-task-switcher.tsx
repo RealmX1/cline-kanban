@@ -39,6 +39,10 @@ import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agen
 import type { BoardCard, BoardColumnId } from "@/types";
 import type { TaskCommentToAppendWhenMovingIntoDone } from "@/types/task-card-move-into-done-request";
 import { parseRemoteProjectId } from "@/utils/peer-task-claim-card-presentation";
+import {
+	isRemotePeerPostDeployVerificationReadUnsupportedError,
+	REMOTE_PEER_POST_DEPLOY_VERIFICATION_GATE_REQUIRES_UPGRADE_OR_OWNING_DEVICE_MESSAGE,
+} from "@/utils/remote-peer-post-deploy-verification";
 
 /**
  * All projects 面板里**其他项目**的卡片动作。与当前项目（use-board-interactions）调的是同一组 `taskCardAction.*`
@@ -122,6 +126,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 
 	const doneEntryFlowGenerationRef = useRef(0);
 	const activeDoneEntryFlowIdentityRef = useRef<OtherProjectMoveIntoDoneFlowIdentity | null>(null);
+	const peerPdvReadUnsupportedFlowGenerationRef = useRef<number | null>(null);
 	const [pendingVerificationReview, setPendingVerificationReview] = useState<{
 		doneEntryFlowIdentity: OtherProjectMoveIntoDoneFlowIdentity;
 		workspaceId: string;
@@ -188,6 +193,19 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 							result.commandFailureMessage,
 						)
 					) {
+						if (peerPdvReadUnsupportedFlowGenerationRef.current === doneEntryFlowIdentity.flowGeneration) {
+							showAppToast({
+								intent: "danger",
+								message: REMOTE_PEER_POST_DEPLOY_VERIFICATION_GATE_REQUIRES_UPGRADE_OR_OWNING_DEVICE_MESSAGE,
+							});
+							if (taskCommentToAppendWhenMovingIntoDone)
+								returnToEditingTaskComment(
+									taskId,
+									REMOTE_PEER_POST_DEPLOY_VERIFICATION_GATE_REQUIRES_UPGRADE_OR_OWNING_DEVICE_MESSAGE,
+									taskCommentToAppendWhenMovingIntoDone.taskCommentEntryId,
+								);
+							return;
+						}
 						await openVerificationReview(doneEntryFlowIdentity, taskCommentToAppendWhenMovingIntoDone);
 						return;
 					}
@@ -260,12 +278,23 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 			setPendingVerificationReview(null);
 			setIsVerificationClosureSubmitting(false);
 			try {
-				const state = await getRuntimeTrpcClient(workspaceId).deployment.getPostDeployVerificationState.query({});
-				if (activeDoneEntryFlowIdentityRef.current !== doneEntryFlowIdentity) return;
-				const activeGroup =
-					state.deploymentGroups.find(
-						(group) => group.workspaceId === workspaceId && group.deploymentId === state.activeDeploymentId,
-					) ?? null;
+				let activeGroup = null;
+				try {
+					const state = await getRuntimeTrpcClient(workspaceId).deployment.getPostDeployVerificationState.query(
+						{},
+					);
+					if (activeDoneEntryFlowIdentityRef.current !== doneEntryFlowIdentity) return;
+					activeGroup =
+						state.deploymentGroups.find(
+							(group) => group.workspaceId === workspaceId && group.deploymentId === state.activeDeploymentId,
+						) ?? null;
+				} catch (precheckError) {
+					if (activeDoneEntryFlowIdentityRef.current !== doneEntryFlowIdentity) return;
+					if (!isRemotePeerPostDeployVerificationReadUnsupportedError(workspaceId, precheckError)) {
+						throw precheckError;
+					}
+					peerPdvReadUnsupportedFlowGenerationRef.current = doneEntryFlowIdentity.flowGeneration;
+				}
 				if (doesPostDeployVerificationDoneEntryGateRequireClosureReasonsForTask(activeGroup, taskCard.id)) {
 					await openVerificationReview(doneEntryFlowIdentity, comment);
 				} else if (columnId === "review" || columnId === "in_progress") {

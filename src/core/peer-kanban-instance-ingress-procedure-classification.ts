@@ -128,6 +128,11 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt": operate(),
 	// 单卡永久删除：所属实例路由层对来访请求强制限定「按任务 ID 选中 + 必带创建代次核对」，拒绝整列清空。
 	"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup": operate(),
+	// 结案前只读 PDV 预检：与进 Done 同属 operate 档（读时会在所属实例侧做幂等对账以与结案门禁口径一致）；
+	// 所有 PDV 写操作、勾选与脚本执行均不开放。
+	"deployment.getPostDeployVerificationWorkspaceOverview": operate(),
+	"deployment.getPostDeployVerificationDeploymentGroup": operate(),
+	"deployment.getPostDeployVerificationState": operate(),
 
 	// ── 任务操作：会话生命周期、回合控制、答复 agent 的待答问题 ─────────────────────────
 	"runtime.startTaskSession": operate(),
