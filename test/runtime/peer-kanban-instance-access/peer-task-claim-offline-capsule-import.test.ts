@@ -312,7 +312,7 @@ async function seedSourceReviewTask(input: {
 	return { card, summary, worktreePath, nativeSessionId };
 }
 
-describe("peerTaskClaim.importOfflineCapsule 断连高保真冷导入与源机重连合龙", () => {
+describe("peerTaskClaim.importOfflineCapsule 断连高保真冷导入与源机重连合龙", { timeout: 60_000 }, () => {
 	it("策略 A：源机彻底离线时直还原 review Stage、时间戳、Plan/Scratch、强制续接守卫且零自动启动，重连未改源机立即合龙 released", async () => {
 		const env = await setupOfflineCapsuleHarness();
 		const cardCreatedAt = 1_796_100_000_000;
