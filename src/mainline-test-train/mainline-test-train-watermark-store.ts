@@ -171,6 +171,55 @@ export async function writePlatformMainlineTrainWatermark(options: {
 	return slotPath;
 }
 
+export type DetailedStateReadResult<T> =
+	| { kind: "missing"; filePath: string }
+	| { kind: "valid"; filePath: string; value: T }
+	| { kind: "corrupted"; filePath: string; errorMessage: string };
+
+export async function readPlatformMainlineTrainWatermarkDetailed(options: {
+	gitCommonDirectory: string;
+	baseRef: string;
+	platformKey: string;
+	stateRootDirectory?: string;
+	env?: NodeJS.ProcessEnv;
+}): Promise<DetailedStateReadResult<PlatformWatermarkSlotFile>> {
+	const slotPath = getPlatformWatermarkSlotFilePath(
+		resolveMainlineTestTrainRepoStateDirectory(options),
+		options.baseRef,
+		options.platformKey,
+	);
+	if (!existsSync(slotPath)) return { kind: "missing", filePath: slotPath };
+	try {
+		const parsed = platformWatermarkSlotFileSchema.safeParse(JSON.parse(await readFile(slotPath, "utf8")));
+		if (!parsed.success) {
+			return {
+				kind: "corrupted",
+				filePath: slotPath,
+				errorMessage: `平台水位槽位 schema 校验失败：${parsed.error.issues.map((i) => i.message).join("; ")}`,
+			};
+		}
+		const slot = parsed.data;
+		if (
+			slot.baseRef !== options.baseRef ||
+			slot.platformKey !== options.platformKey ||
+			resolve(slot.gitCommonDirectory) !== resolve(options.gitCommonDirectory)
+		) {
+			return {
+				kind: "corrupted",
+				filePath: slotPath,
+				errorMessage: `平台水位槽位元数据不匹配（expected baseRef=${options.baseRef}, platformKey=${options.platformKey}）`,
+			};
+		}
+		return { kind: "valid", filePath: slotPath, value: slot };
+	} catch (error) {
+		return {
+			kind: "corrupted",
+			filePath: slotPath,
+			errorMessage: `平台水位槽位读取或 JSON 解析失败：${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+}
+
 export async function readPlatformMainlineTrainWatermark(options: {
 	gitCommonDirectory: string;
 	baseRef: string;
@@ -178,27 +227,8 @@ export async function readPlatformMainlineTrainWatermark(options: {
 	stateRootDirectory?: string;
 	env?: NodeJS.ProcessEnv;
 }): Promise<PlatformWatermarkSlotFile | null> {
-	const slotPath = getPlatformWatermarkSlotFilePath(
-		resolveMainlineTestTrainRepoStateDirectory(options),
-		options.baseRef,
-		options.platformKey,
-	);
-	if (!existsSync(slotPath)) return null;
-	try {
-		const parsed = platformWatermarkSlotFileSchema.safeParse(JSON.parse(await readFile(slotPath, "utf8")));
-		if (!parsed.success) return null;
-		const slot = parsed.data;
-		if (
-			slot.baseRef !== options.baseRef ||
-			slot.platformKey !== options.platformKey ||
-			resolve(slot.gitCommonDirectory) !== resolve(options.gitCommonDirectory)
-		) {
-			return null;
-		}
-		return slot;
-	} catch {
-		return null;
-	}
+	const detailed = await readPlatformMainlineTrainWatermarkDetailed(options);
+	return detailed.kind === "valid" ? detailed.value : null;
 }
 
 export async function readMainlineTrainWatermarks(options: {
@@ -263,20 +293,105 @@ export async function writeMainlineTrainRunRecord(options: {
 	return filePath;
 }
 
+export async function readMainlineTrainRunRecordDetailed(options: {
+	gitCommonDirectory: string;
+	runId: string;
+	expectedBaseRef?: string;
+	expectedPlatformKey?: string;
+	stateRootDirectory?: string;
+	env?: NodeJS.ProcessEnv;
+}): Promise<DetailedStateReadResult<MainlineTrainRunRecord>> {
+	const filePath = getMainlineTrainRunRecordPath(resolveMainlineTestTrainRepoStateDirectory(options), options.runId);
+	if (!existsSync(filePath)) return { kind: "missing", filePath };
+	try {
+		const parsed = mainlineTrainRunRecordSchema.safeParse(JSON.parse(await readFile(filePath, "utf8")));
+		if (!parsed.success) {
+			return {
+				kind: "corrupted",
+				filePath,
+				errorMessage: `列车运行记录 schema 校验失败：${parsed.error.issues.map((i) => i.message).join("; ")}`,
+			};
+		}
+		const record = parsed.data;
+		if (
+			record.runId !== options.runId ||
+			resolve(record.gitCommonDirectory) !== resolve(options.gitCommonDirectory) ||
+			(options.expectedBaseRef !== undefined && record.baseRef !== options.expectedBaseRef) ||
+			(options.expectedPlatformKey !== undefined && record.platformKey !== options.expectedPlatformKey)
+		) {
+			return {
+				kind: "corrupted",
+				filePath,
+				errorMessage: `列车运行记录身份元数据不匹配（expected runId=${options.runId}, baseRef=${options.expectedBaseRef ?? "*"}, platformKey=${options.expectedPlatformKey ?? "*"}）`,
+			};
+		}
+		return { kind: "valid", filePath, value: record };
+	} catch (error) {
+		return {
+			kind: "corrupted",
+			filePath,
+			errorMessage: `列车运行记录读取或 JSON 解析失败：${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+}
+
 export async function readMainlineTrainRunRecord(options: {
 	gitCommonDirectory: string;
 	runId: string;
 	stateRootDirectory?: string;
 	env?: NodeJS.ProcessEnv;
 }): Promise<MainlineTrainRunRecord | null> {
-	const filePath = getMainlineTrainRunRecordPath(resolveMainlineTestTrainRepoStateDirectory(options), options.runId);
-	if (!existsSync(filePath)) return null;
-	try {
-		const parsed = mainlineTrainRunRecordSchema.safeParse(JSON.parse(await readFile(filePath, "utf8")));
-		return parsed.success ? parsed.data : null;
-	} catch {
-		return null;
+	const detailed = await readMainlineTrainRunRecordDetailed(options);
+	return detailed.kind === "valid" ? detailed.value : null;
+}
+
+export interface PlatformMainlineTrainStateDetailed {
+	slot: DetailedStateReadResult<PlatformWatermarkSlotFile>;
+	latestRun: DetailedStateReadResult<MainlineTrainRunRecord> | null;
+	corruptedReason: string | null;
+}
+
+/**
+ * 区分「真正冷启动（missing）」与「状态文件损坏或引用悬挂（corrupted）」：
+ * 平台槽位损坏、或槽位声明了 latestRunId 但对应运行记录缺失/损坏时，均返回非空 corruptedReason 供调用方 fail-closed。
+ */
+export async function readPlatformMainlineTrainStateDetailed(options: {
+	gitCommonDirectory: string;
+	baseRef: string;
+	platformKey: string;
+	stateRootDirectory?: string;
+	env?: NodeJS.ProcessEnv;
+}): Promise<PlatformMainlineTrainStateDetailed> {
+	const slot = await readPlatformMainlineTrainWatermarkDetailed(options);
+	if (slot.kind === "corrupted") {
+		return { slot, latestRun: null, corruptedReason: slot.errorMessage };
 	}
+	if (slot.kind === "missing") {
+		return { slot, latestRun: null, corruptedReason: null };
+	}
+	const latestRunId = slot.value.latestRunId;
+	if (!latestRunId) {
+		return { slot, latestRun: null, corruptedReason: null };
+	}
+	const latestRun = await readMainlineTrainRunRecordDetailed({
+		gitCommonDirectory: options.gitCommonDirectory,
+		runId: latestRunId,
+		expectedBaseRef: options.baseRef,
+		expectedPlatformKey: options.platformKey,
+		stateRootDirectory: options.stateRootDirectory,
+		env: options.env,
+	});
+	if (latestRun.kind === "corrupted") {
+		return { slot, latestRun, corruptedReason: latestRun.errorMessage };
+	}
+	if (latestRun.kind === "missing") {
+		return {
+			slot,
+			latestRun,
+			corruptedReason: `平台水位槽位引用的最新运行记录缺失：${latestRun.filePath}`,
+		};
+	}
+	return { slot, latestRun, corruptedReason: null };
 }
 
 function readProcessStartedAt(pid: number): string | null {

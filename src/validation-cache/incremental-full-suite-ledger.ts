@@ -1,25 +1,35 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { appendFile, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
+import {
+	isPureUnconsumedMarkdownDoc,
+	resolveExplicitNonImportRootTestConsumers,
+} from "./non-import-root-test-dependencies";
 import { acquireSqliteKernelLock } from "./sqlite-kernel-lock";
 import { runReadOnlyGit, writeJsonAtomically } from "./validation-cache-io";
 
 export const INCREMENTAL_LEDGER_SCHEMA_VERSION = 1 as const;
 export const INCREMENTAL_LEDGER_STORE_DIR_ENV_VAR = "KANBAN_INCREMENTAL_FULL_SUITE_LEDGER_DIR";
+export const INCREMENTAL_LEDGER_MAX_ACTIVE_ROUND_HISTORY = 20;
+export const INCREMENTAL_SERIAL_SUB_BATCH_SIZE = 10;
+export const INCREMENTAL_PARALLEL_SUB_BATCH_SIZE = 24;
 
 export const DEFAULT_FULL_PROJECT_INVALIDATION_GLOBS: readonly string[] = [
 	"package.json",
 	"package-lock.json",
+	"web-ui/package.json",
+	"web-ui/package-lock.json",
 	"tsconfig.json",
 	"tsconfig.base.json",
 	"vitest.config.ts",
 	"biome.json",
 	"test/vitest-setup-*.ts",
 	"test/runtime-integration-serial-files.ts",
+	"test/affected-integration-test-mapping.ts",
 	"test/utilities/host-test-resource-concurrency-gate.ts",
 	"test/git-repository-mutation-safety/**",
 ];
@@ -231,6 +241,7 @@ export function planIncrementalFullSuiteResume(options: {
 	currentEnvironmentKeySha256: string;
 	currentGitCommonDirectory?: string;
 	currentWorktreePath?: string;
+	repositoryRootPath?: string;
 	currentAllTestFilesByProject: Record<IncrementalTestProject, readonly string[]>;
 	diffFilesSinceLastRound: readonly string[];
 	reverseDependenciesByTarget: ReadonlyMap<string, readonly string[]>;
@@ -340,6 +351,8 @@ export function planIncrementalFullSuiteResume(options: {
 	}
 
 	if (nonTestDiffFiles.length > 0) {
+		const allLiveFilesList = [...projectByLiveFile.keys()];
+		const repoRootForContentScan = options.repositoryRootPath ?? options.currentWorktreePath;
 		let invalidateAllPrecommit = false;
 		let invalidateAllIntegration = false;
 		for (const seed of nonTestDiffFiles) {
@@ -372,6 +385,23 @@ export function planIncrementalFullSuiteResume(options: {
 				.filter((file) => projectByLiveFile.has(file));
 			for (const file of mappedIntegration) invalidatedOrPendingSet.add(file);
 
+			// 共享显式非导入依赖映射表（覆盖 AGENTS.md / docs/agent-guidance / .agents/.claude/.codex / web-ui 浏览器集成子集等）
+			const explicitNonImport = resolveExplicitNonImportRootTestConsumers({
+				changedFile: seed,
+				allLiveTestFiles: allLiveFilesList,
+				repositoryRootPath: repoRootForContentScan,
+			});
+			const matchedExplicitLiveFiles = explicitNonImport.matchedTestFiles.filter((file) =>
+				projectByLiveFile.has(file),
+			);
+			for (const file of matchedExplicitLiveFiles) {
+				invalidatedOrPendingSet.add(file);
+			}
+			// 仅当显式非导入规则命中真实存活测试文件（或明确命中 web-ui 浏览器集成子集规则）时才视为已知覆盖；
+			// 若映射的目标测试已改名/删除导致零存活命中，必须按 fail-closed 回退全量失活！
+			const matchedExplicitNonImportRule =
+				matchedExplicitLiveFiles.length > 0 || explicitNonImport.matchedWebUiBrowserSubset;
+
 			const isSensitiveCoreSeed =
 				seed.startsWith("src/core/") ||
 				seed.startsWith("src/state/") ||
@@ -381,8 +411,8 @@ export function planIncrementalFullSuiteResume(options: {
 			if (isSensitiveCoreSeed && mappedIntegration.length === 0 && !matchedIntegrationFromGraph) {
 				invalidateAllIntegration = true;
 			}
-			const isMarkdownDocOnly = seed.endsWith(".md") && !seed.startsWith("src/") && !seed.startsWith("test/");
-			if (!isMarkdownDocOnly && !matchedAnyFromGraph && mappedIntegration.length === 0) {
+			const isPureDoc = isPureUnconsumedMarkdownDoc(seed);
+			if (!isPureDoc && !matchedAnyFromGraph && mappedIntegration.length === 0 && !matchedExplicitNonImportRule) {
 				invalidateAllPrecommit = true;
 				invalidateAllIntegration = true;
 			}
@@ -495,6 +525,65 @@ export async function resetIncrementalFullSuiteLedger(ledgerPath: string): Promi
 	await rm(ledgerPath, { force: true });
 }
 
+export function resolveIncrementalLedgerArchivePath(ledgerPath: string): string {
+	return `${resolve(ledgerPath)}.archive.jsonl`;
+}
+
+/**
+ * 将历史轮次摘要归档至独立 JSONL sidecar，既保持活跃账本 v1 strict JSON 精简高效，
+ * 又不丢失因环境/配置变更重置或轮次滚动之前的完整审计记录。
+ */
+export async function archiveIncrementalLedgerRounds(options: {
+	ledgerPath: string;
+	ledgerId: string;
+	resetReason: string;
+	previousEnvironmentKeySha256: string;
+	newEnvironmentKeySha256: string;
+	rounds: readonly IncrementalRoundSummary[];
+	archivedAtIso?: string;
+}): Promise<string | null> {
+	if (options.rounds.length === 0) return null;
+	const archivePath = resolveIncrementalLedgerArchivePath(options.ledgerPath);
+	mkdirSync(dirname(archivePath), { recursive: true });
+	const record = {
+		schemaVersion: 1,
+		ledgerId: options.ledgerId,
+		archivedAtIso: options.archivedAtIso ?? new Date().toISOString(),
+		resetReason: options.resetReason,
+		previousEnvironmentKeySha256: options.previousEnvironmentKeySha256,
+		newEnvironmentKeySha256: options.newEnvironmentKeySha256,
+		rounds: options.rounds,
+	};
+	await appendFile(archivePath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+	return archivePath;
+}
+
+/**
+ * 按项目类型将待跑文件切分为独立完成的确定性子批次（不依赖自定义 reporter 或 SIGTERM 抢写）：
+ * - precommit-safe 仅 2–3 分钟不切分；
+ * - runtime-integration-serial 按 10 文件分批，单批约 4–5 分钟；
+ * - runtime-integration-parallel 超过 24 文件时按 24 文件分批。
+ */
+export function splitFilesIntoDeterministicSubBatches(
+	project: IncrementalTestProject,
+	files: readonly string[],
+	options?: { serialBatchSize?: number; parallelBatchSize?: number },
+): string[][] {
+	const sorted = [...new Set(files.map(normalizeRepoRelativePath).filter(Boolean))].sort();
+	if (sorted.length === 0) return [];
+	if (project === "precommit-safe") return [sorted];
+	const batchSize =
+		project === "runtime-integration-serial"
+			? Math.max(1, options?.serialBatchSize ?? INCREMENTAL_SERIAL_SUB_BATCH_SIZE)
+			: Math.max(1, options?.parallelBatchSize ?? INCREMENTAL_PARALLEL_SUB_BATCH_SIZE);
+	if (sorted.length <= batchSize) return [sorted];
+	const batches: string[][] = [];
+	for (let index = 0; index < sorted.length; index += batchSize) {
+		batches.push(sorted.slice(index, index + batchSize));
+	}
+	return batches;
+}
+
 export async function acquireIncrementalFullSuiteLedgerLock(
 	ledgerPath: string,
 ): Promise<{ acquired: true; release: () => Promise<void> } | { acquired: false; lockDatabasePath: string }> {
@@ -548,9 +637,20 @@ export function applyIncrementalBatchOutcomeToLedger(options: {
 	parsedResults: readonly ParsedVitestTestFileResult[];
 	exitCode: number;
 	batchInvalidated?: boolean;
+	abortedBySignal?: boolean;
+	nonConclusiveInfraInvalidation?: boolean;
 	currentSnapshot: IncrementalCandidateSnapshot;
 	observedAtIso: string;
 }): { ledger: IncrementalFullSuiteLedger; failedFiles: string[] } {
+	// 子批次被信号中止、或因 canary/基线漂移/报告损坏等非测试基础设施异常作废时：
+	// 绝不落盘 passed，也不将未经证实的整批文件写入 failed 污染 priorityFailedFiles（保留为待重测）。
+	if (options.abortedBySignal || options.nonConclusiveInfraInvalidation) {
+		return {
+			ledger: { ...options.ledger, updatedAtIso: options.observedAtIso },
+			failedFiles: [],
+		};
+	}
+
 	const byFile = new Map(options.parsedResults.map((item) => [normalizeRepoRelativePath(item.testFile), item]));
 	const nextRecords: Record<string, IncrementalTestFileRecord> = { ...options.ledger.fileRecordsByPath };
 	const failedFiles = new Set<string>();

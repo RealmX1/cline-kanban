@@ -28,6 +28,11 @@ import {
 	type MainlineTestTrainPolicyFile,
 	resolveIdleDispatchPolicy,
 } from "./base-branch-sync-validation-planner";
+import {
+	type RedRecoveryPolicy,
+	type RedRecoveryPolicyInput,
+	resolveRedRecoveryPolicy,
+} from "./mainline-test-train-health-and-reverify";
 import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-test-train-watermark-store";
 
 const SESSION_PROCESS_START_TIME_TOLERANCE_MS = 120_000;
@@ -163,7 +168,11 @@ export interface MeasureDeltaSinceLastTrainOptions {
 	};
 }
 
-export type MainlineTrainDispatchMode = "idle_opportunistic" | "backlog_override" | "manual_bypass";
+export type MainlineTrainDispatchMode =
+	| "idle_opportunistic"
+	| "backlog_override"
+	| "recovery_override"
+	| "manual_bypass";
 
 export type MainlineTrainDispatchDeferReason =
 	| "no_new_commits"
@@ -185,6 +194,7 @@ export type MainlineTrainDeltaEvaluationReason =
 	| "ancestry_broken"
 	| "environment_or_receipt_drift"
 	| "recovery_from_failed_latest_run"
+	| "pending_coverage_debt"
 	| "elevated_risk_path"
 	| "urgent_backlog_commits"
 	| "stale_green_watermark"
@@ -220,11 +230,16 @@ export interface EvaluateMainlineTrainDispatchEligibilityOptions {
 		| "contractFastGatePathGlobs"
 		| "platformSpecificPathGlobs"
 		| "idleDispatchPolicy"
+		| "redRecoveryPolicy"
 	> | null;
 	idlePolicy?: IdleDispatchPolicyInput | IdleDispatchPolicy;
+	redRecoveryPolicy?: RedRecoveryPolicyInput | RedRecoveryPolicy;
 	ignoreIdleGate?: boolean;
 	environmentChangedSinceWatermark?: boolean;
 	recoveryFromFailedLatestRun?: boolean;
+	hasPendingCoverageDebt?: boolean;
+	strongFixLandedForRecoveryOverride?: boolean;
+	allowQueueWhenTestGateBusyForRecovery?: boolean;
 	sampleHostEvenIfDeltaDeferred?: boolean;
 	includeTelemetryWhenBypassed?: boolean;
 	runtimeHome?: string;
@@ -996,6 +1011,7 @@ function classifyDeltaQualification(
 	delta: DeltaSinceLastTrainMeasurement,
 	idlePolicy: IdleDispatchPolicy,
 	maxStaleTrainAgeHours: number,
+	hasPendingCoverageDebt = false,
 ): DeltaQualificationDecision {
 	// 忙时代码积压保底始终要求存在真实代码或高风险改动（纯文档改动即便在 skipDocsOnlyDelta=false 下也不得触发忙时保底）
 	const hasCodeBacklogChange = delta.codeChangedFileCount > 0 || delta.touchesElevatedRiskPath;
@@ -1036,10 +1052,10 @@ function classifyDeltaQualification(
 	}
 
 	if (delta.recoveryFromFailedLatestRun) {
-		// 主线回退至历史绿灯或显式 --force-rerun-failed 需重新验证以清除红灯状态（仅豁免零/微增量，不触发忙时保底）
+		// 主线回退至历史绿灯、显式 --force-rerun-failed 或红灯恢复修复：豁免零/微增量，同时保留真实代码积压的忙时保底资格
 		return {
 			sufficient: true,
-			urgentBacklogQualified: false,
+			urgentBacklogQualified: hasCodeBacklogChange && (meetsUrgentCommitThreshold || meetsStaleAgeThreshold),
 			reason: "recovery_from_failed_latest_run",
 			deferReason: null,
 		};
@@ -1059,6 +1075,16 @@ function classifyDeltaQualification(
 			sufficient: true,
 			urgentBacklogQualified: meetsUrgentCommitThreshold || meetsStaleAgeThreshold,
 			reason: "elevated_risk_path",
+			deferReason: null,
+		};
+	}
+
+	if (hasPendingCoverageDebt) {
+		// 存在 Git 第一父链待验提交债务时豁免 docs_only / minimal_delta 吞噬，保证每一批延迟交回最终都会被列车消费
+		return {
+			sufficient: true,
+			urgentBacklogQualified: hasCodeBacklogChange && (meetsUrgentCommitThreshold || meetsStaleAgeThreshold),
+			reason: "pending_coverage_debt",
 			deferReason: null,
 		};
 	}
@@ -1133,7 +1159,11 @@ export async function evaluateMainlineTrainDispatchEligibility(
 	options: EvaluateMainlineTrainDispatchEligibilityOptions,
 ): Promise<MainlineTrainDispatchEligibilityResult> {
 	const appliedPolicy = resolveIdleDispatchPolicy(options.idlePolicy ?? options.policy?.idleDispatchPolicy);
+	const appliedRedRecoveryPolicy = resolveRedRecoveryPolicy(
+		options.redRecoveryPolicy ?? options.policy?.redRecoveryPolicy,
+	);
 	const maxStaleTrainAgeHours = options.policy?.maxStaleTrainAgeHours ?? 24;
+	const hasPendingCoverageDebt = Boolean(options.hasPendingCoverageDebt);
 	const observeRunningTasks = options.deps?.observeRunningTasks ?? observeLocalKanbanRunningTasks;
 	const sampleHostIdle = options.deps?.sampleHostIdle ?? sampleHostSystemIdleSnapshot;
 	const measureDelta = options.deps?.measureDelta ?? measureDeltaSinceLastTrain;
@@ -1181,7 +1211,12 @@ export async function evaluateMainlineTrainDispatchEligibility(
 			};
 		}
 		const delta = runMeasureDelta();
-		const deltaQualification = classifyDeltaQualification(delta, appliedPolicy, maxStaleTrainAgeHours);
+		const deltaQualification = classifyDeltaQualification(
+			delta,
+			appliedPolicy,
+			maxStaleTrainAgeHours,
+			hasPendingCoverageDebt,
+		);
 		const runningTasks = await runObserveRunningTasks();
 		const hostIdle = await runSampleHostIdle();
 		return {
@@ -1201,7 +1236,12 @@ export async function evaluateMainlineTrainDispatchEligibility(
 	}
 
 	const delta = runMeasureDelta();
-	const deltaQualification = classifyDeltaQualification(delta, appliedPolicy, maxStaleTrainAgeHours);
+	const deltaQualification = classifyDeltaQualification(
+		delta,
+		appliedPolicy,
+		maxStaleTrainAgeHours,
+		hasPendingCoverageDebt,
+	);
 
 	if (!deltaQualification.sufficient) {
 		const runningTasks = options.sampleHostEvenIfDeltaDeferred ? await runObserveRunningTasks() : null;
@@ -1243,14 +1283,20 @@ export async function evaluateMainlineTrainDispatchEligibility(
 	}
 
 	const hostIdle = await runSampleHostIdle();
-	const gateBusy = appliedPolicy.requireHostTestGateIdle && hostIdle.testGate.busy;
+	const testGateUnreadable = hostIdle.testGate.unreadablePools.length > 0;
+	// 恢复列车在宿主闸门可读时允许直接入队使用 train_recovery 优先级插队接下一槽（不可读池仍 fail-closed）；
+	// c04e3 的活跃任务数与宿主负载/CPU 门槛仍完整保留，不静默放宽。
+	const allowRecoveryQueueIntoBusyGate = Boolean(options.allowQueueWhenTestGateBusyForRecovery) && !testGateUnreadable;
+	const effectiveGateBusyForIdle =
+		appliedPolicy.requireHostTestGateIdle && hostIdle.testGate.busy && !allowRecoveryQueueIntoBusyGate;
+	const effectiveGateBusyForOverride = hostIdle.testGate.busy && !allowRecoveryQueueIntoBusyGate;
 	const tooManyRunningTasks = runningTasks.runningTaskCount > appliedPolicy.maxRunningTasks;
 	const loadTooHigh =
 		hostIdle.normalizedLoad1m > appliedPolicy.maxNormalizedLoad1m ||
 		hostIdle.normalizedLoad5m > appliedPolicy.maxNormalizedLoad5m;
 	const cpuNotIdleEnough = hostIdle.cpuIdlePercent < appliedPolicy.minCpuIdlePercent;
 
-	if (!gateBusy && !tooManyRunningTasks && !loadTooHigh && !cpuNotIdleEnough) {
+	if (!effectiveGateBusyForIdle && !tooManyRunningTasks && !loadTooHigh && !cpuNotIdleEnough) {
 		return {
 			eligible: true,
 			mode: "idle_opportunistic",
@@ -1267,10 +1313,10 @@ export async function evaluateMainlineTrainDispatchEligibility(
 		};
 	}
 
-	// 忙时代码积压保底始终要求宿主机测试闸门真实空闲（不受普通闲时 requireHostTestGateIdle=false 降级影响）
+	// 忙时代码积压保底始终要求宿主机测试闸门真实空闲（恢复列车在闸门可读时允许以 train_recovery 入队接下一槽）
 	if (
 		deltaQualification.urgentBacklogQualified &&
-		!hostIdle.testGate.busy &&
+		!effectiveGateBusyForOverride &&
 		hostIdle.normalizedLoad1m <= appliedPolicy.urgentBacklogMaxNormalizedLoad1m
 	) {
 		return {
@@ -1289,8 +1335,31 @@ export async function evaluateMainlineTrainDispatchEligibility(
 		};
 	}
 
+	// 显式独立的 c04e3 忙时恢复例外开关（默认关闭）：仅当配置明确启用、命中高可信修复、闸门可读且 load1m 在线内时放行
+	if (
+		appliedRedRecoveryPolicy.allowBusyRecoveryOverride &&
+		options.strongFixLandedForRecoveryOverride &&
+		!effectiveGateBusyForOverride &&
+		hostIdle.normalizedLoad1m <= appliedRedRecoveryPolicy.busyRecoveryMaxNormalizedLoad1m
+	) {
+		return {
+			eligible: true,
+			mode: "recovery_override",
+			deferReason: null,
+			triggerDeferOutcome: null,
+			deltaEvaluationReason: deltaQualification.reason,
+			urgentBacklogQualified: deltaQualification.urgentBacklogQualified,
+			blockingReasons: [],
+			delta,
+			runningTasks,
+			hostIdle,
+			appliedPolicy,
+			maxStaleTrainAgeHours,
+		};
+	}
+
 	const blockingReasons: MainlineTrainDispatchDeferReason[] = [];
-	if (gateBusy || (deltaQualification.urgentBacklogQualified && hostIdle.testGate.busy)) {
+	if (effectiveGateBusyForIdle || (deltaQualification.urgentBacklogQualified && effectiveGateBusyForOverride)) {
 		blockingReasons.push("host_test_gate_busy");
 	}
 	if (tooManyRunningTasks) blockingReasons.push("too_many_running_tasks");
