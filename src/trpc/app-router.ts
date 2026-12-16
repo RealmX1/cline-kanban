@@ -780,6 +780,16 @@ import {
 	taskProjectAssignmentAnalysisResponseSchema,
 } from "../core/task-indexing-support-contract";
 import {
+	type RuntimeMutateTaskDeliveryObjectivesRequest,
+	type RuntimeMutateTaskDeliveryObjectivesResponse,
+	type RuntimeTaskLongRunningProgressSnapshotRequest,
+	type RuntimeTaskLongRunningProgressSnapshotResponse,
+	runtimeMutateTaskDeliveryObjectivesRequestSchema,
+	runtimeMutateTaskDeliveryObjectivesResponseSchema,
+	runtimeTaskLongRunningProgressSnapshotRequestSchema,
+	runtimeTaskLongRunningProgressSnapshotResponseSchema,
+} from "../core/task-long-running-progress-contract";
+import {
 	createTaskLookupConversationRequestSchema,
 	submitTaskLookupTurnRequestSchema,
 	taskLookupCandidatePreviewRequestSchema,
@@ -1102,6 +1112,21 @@ export interface RuntimeTrpcContext {
 			input: RuntimeRecordCurrentTaskProgressRequest,
 			evidence: KanbanRequestOriginActorEvidence,
 		) => Promise<RuntimeTaskSessionInputResponse & { taskMetadataReviewReminder: string }>;
+		getTaskLongRunningProgressSnapshot: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskLongRunningProgressSnapshotRequest,
+			options?: {
+				workUnitRelationReadApi?: Pick<
+					RuntimeTrpcContext["workUnitRelationReadApi"],
+					"getDirectlyRelatedTaskPreviewPage"
+				>;
+			},
+		) => Promise<RuntimeTaskLongRunningProgressSnapshotResponse>;
+		mutateTaskDeliveryObjectives: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeMutateTaskDeliveryObjectivesRequest,
+			evidence: KanbanRequestOriginActorEvidence,
+		) => Promise<RuntimeMutateTaskDeliveryObjectivesResponse>;
 
 		requestAutomaticTaskNameBackfill: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -2762,6 +2787,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(taskRvfHistoryRequestSchema)
 		.output(taskRvfHistoryResponseSchema)
 		.query(({ ctx, input }) => getTaskRvfHistory(ctx.workspaceScope, input)),
+	getTaskLongRunningProgressSnapshot: workspaceProcedure
+		.input(runtimeTaskLongRunningProgressSnapshotRequestSchema)
+		.output(runtimeTaskLongRunningProgressSnapshotResponseSchema)
+		.query(({ ctx, input }) =>
+			ctx.runtimeApi.getTaskLongRunningProgressSnapshot(ctx.workspaceScope, input, {
+				workUnitRelationReadApi: ctx.workUnitRelationReadApi,
+			}),
+		),
+	mutateTaskDeliveryObjectives: workspaceProcedure
+		.input(runtimeMutateTaskDeliveryObjectivesRequestSchema)
+		.output(runtimeMutateTaskDeliveryObjectivesResponseSchema)
+		.mutation(({ ctx, input }) =>
+			ctx.runtimeApi.mutateTaskDeliveryObjectives(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
+		),
 	// Web UI 在 runtime-state-stream 每次连上 / 重连时调用；带着失效 nonce 也能调（它就是重取入口）。
 	// F03 + R1：仅当请求具备有效浏览器会话 Cookie、受信任浏览器来源头、无任何 CLI 声明且非内部 CLI 令牌时，
 	// 才将 nonce 标记为浏览器会话绑定。

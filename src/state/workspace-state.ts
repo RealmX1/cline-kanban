@@ -30,6 +30,7 @@ import {
 import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
 import { preserveRuntimeOwnedTaskClosureState } from "../core/task-closure-protected-board-state";
 import { preservePersistedTaskInitiativeMembershipAgainstIncomingBoardSnapshot } from "../core/task-initiative-membership";
+import { preservePersistedAgentNativePlanSnapshotAgainstStaleSnapshot } from "../core/task-long-running-progress-projection";
 import {
 	preserveRuntimeOwnedMainSessionBindings,
 	projectTaskConversationSessionsForMainSessionBinding,
@@ -553,6 +554,14 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 				agentWorkProgressEntries: preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot(
 					persistedSummary.agentWorkProgressEntries,
 					reconciledSummary.agentWorkProgressEntries,
+				),
+			};
+		if (persistedSummary.agentNativePlanSnapshot)
+			reconciledSummary = {
+				...reconciledSummary,
+				agentNativePlanSnapshot: preservePersistedAgentNativePlanSnapshotAgainstStaleSnapshot(
+					persistedSummary.agentNativePlanSnapshot,
+					reconciledSummary.agentNativePlanSnapshot,
 				),
 			};
 		if (reconciledSummary === incomingSummary) continue;
@@ -1441,6 +1450,7 @@ export async function saveWorkspaceState(
 						? {
 								...card,
 								taskDescription: persistedCard.taskDescription,
+								taskDeliveryObjectivePhases: persistedCard.taskDeliveryObjectivePhases,
 								backlogTaskStartReadinessConditionsText: persistedCard.backlogTaskStartReadinessConditionsText,
 								backlogTaskCreationRepositoryBaseline: persistedCard.backlogTaskCreationRepositoryBaseline,
 								backlogTaskStartReadinessReview: persistedCard.backlogTaskStartReadinessReview,
@@ -1448,7 +1458,7 @@ export async function saveWorkspaceState(
 									persistedCard.backlogTaskStartReadinessExecutionRevision,
 								externalWorkflowRunBinding: persistedCard.externalWorkflowRunBinding,
 							}
-						: { ...card, externalWorkflowRunBinding: undefined };
+						: { ...card, externalWorkflowRunBinding: undefined, taskDeliveryObjectivePhases: undefined };
 				}),
 			})),
 		};

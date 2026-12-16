@@ -35,6 +35,7 @@ import {
 } from "./task-visualization-artifact-contract";
 
 export * from "./subscription-quota-contract";
+export * from "./task-long-running-progress-contract";
 export * from "./task-visualization-artifact-contract";
 
 import { codexNativeSessionControlEndpointSchema } from "./codex-native-session-control-endpoint-contract";
@@ -47,6 +48,15 @@ import {
 	peerKanbanInstanceTransportSecurityModeSchema,
 } from "./peer-kanban-instance-access-contract";
 import { runtimeTaskPeerInstanceOwnershipTransferSchema } from "./peer-task-claim-contract";
+import {
+	MAX_AGENT_NATIVE_PLAN_ENTRIES,
+	MAX_TASK_DELIVERY_OBJECTIVE_PHASES,
+	runtimeAgentNativePlanEntrySchema,
+	runtimeAgentNativePlanSnapshotSchema,
+	runtimeTaskDeliveryObjectiveMutationSchema,
+	runtimeTaskDeliveryObjectivePhaseSchema,
+	runtimeTaskLongRunningProgressDigestSchema,
+} from "./task-long-running-progress-contract";
 
 export * from "./independent-task-creation-contract.js";
 export {
@@ -566,6 +576,10 @@ export const runtimeBoardCardSchema = z
 		title: z.string().optional(),
 		taskNameVersion: z.number().int().nonnegative().optional(),
 		taskDescription: z.string().trim().max(4000).optional(),
+		taskDeliveryObjectivePhases: z
+			.array(runtimeTaskDeliveryObjectivePhaseSchema)
+			.max(MAX_TASK_DELIVERY_OBJECTIVE_PHASES)
+			.optional(),
 		backlogTaskStartReadinessConditionsText: z.string().trim().max(4000).optional(),
 		// shortcut: 首版每 Task 只绑定一个原 Run；需要合法新一轮时再设计显式换绑与历史保留。
 		externalWorkflowRunBinding: runtimeExternalWorkflowRunBindingSchema.optional(),
@@ -1638,13 +1652,16 @@ export const runtimeRecordCurrentTaskProgressRequestSchema = z
 		outcomeExplanation: z.string().trim().max(500).optional(),
 		taskTitle: z.string().trim().min(1).max(80).optional(),
 		taskDescription: z.string().trim().max(4000).optional(),
+		deliveryObjectiveMutations: z.array(runtimeTaskDeliveryObjectiveMutationSchema).max(20).optional(),
 		implementationStarted: z.boolean().optional(),
 		expectedTaskCardUpdatedAt: z.number().finite().optional(),
 	})
 	.strict()
 	.superRefine((value, context) => {
 		if (
-			(value.taskTitle !== undefined || value.taskDescription !== undefined) &&
+			(value.taskTitle !== undefined ||
+				value.taskDescription !== undefined ||
+				(value.deliveryObjectiveMutations?.length ?? 0) > 0) &&
 			value.expectedTaskCardUpdatedAt === undefined
 		)
 			context.addIssue({
@@ -1713,6 +1730,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	agentCurrentWorkPhaseGoal: runtimeAgentCurrentWorkPhaseGoalSchema.nullable().optional(),
 	agentWorkProgressEntries: z.array(runtimeAgentWorkProgressEntrySchema).optional(),
 	agentNativeCurrentWorkPhaseGoal: runtimeAgentCurrentWorkPhaseGoalSchema.nullable().optional(),
+	agentNativePlanSnapshot: runtimeAgentNativePlanSnapshotSchema.nullable().optional(),
 	agentCurrentWorkPhaseGoalInvalidatedAt: z.number().optional(),
 	// 旧请求代理仅兼容读；新缓存投影使用 lastAgentConversationPromptCacheReferenceObservation。
 	lastMainAgentConversationModelRequestDispatchObservation:
@@ -2818,6 +2836,7 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	isParkedAwaitingDispatchedBackgroundWork: z.boolean(),
 	activeBackgroundWork: runtimeActiveBackgroundWorkSummarySchema.nullable().optional(),
 	ownedBackgroundWorkWaitingStatus: runtimeOwnedBackgroundWorkWaitingStatusSchema.optional(),
+	longRunningProgressDigest: runtimeTaskLongRunningProgressDigestSchema.nullable().optional(),
 	codexNativeTurnVerificationPending: runtimeCodexNativeTurnVerificationPendingSchema.optional(),
 	// Description 最后一次内容变化的时刻（老卡回落 updatedAt，同 Backlog 排序）。
 	taskDescriptionLastUpdatedAt: z.number(),
@@ -7565,6 +7584,10 @@ export const runtimeHookIngestRequestSchema = z.object({
 	submittedPromptText: z.string().optional(),
 	submittedPromptTextNormalization: runtimeSubmittedPromptTextNormalizationSchema.optional(),
 	claudeNativeTaskListIdForPhaseGoalProjection: z.string().min(1).max(200).nullable().optional(),
+	claudeTodoWriteEntriesForNativePlanProjection: z
+		.array(runtimeAgentNativePlanEntrySchema)
+		.max(MAX_AGENT_NATIVE_PLAN_ENTRIES)
+		.optional(),
 	// hook 是否从子代理内部触发（`kanban hooks` 从 hook stdin 的 `agent_id` 派生；Claude Code 只在子代理
 	// 内的事件上带它，主线程一律不带）。子代理的请求走自己的缓存前缀，不刷新主对话的 Cache warm 起点。
 	// 只传布尔、不传 id 本身：服务端唯一用途就是这道排除。

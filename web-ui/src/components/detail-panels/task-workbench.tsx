@@ -60,7 +60,8 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 }: {
 	modules: Record<
 		Module,
-		ReactNode | ((headerNavigationContent: ReactNode, headerEndActions: ReactNode) => ReactNode)
+		| ReactNode
+		| ((headerNavigationContent: ReactNode, headerEndActions: ReactNode, isModuleVisible: boolean) => ReactNode)
 	>;
 	firstModuleHeaderEndActions?: ReactNode;
 	moduleLabels?: Record<Module, string>;
@@ -254,7 +255,11 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 					);
 					const renderedModuleContent: ReactNode =
 						typeof moduleContent === "function"
-							? moduleContent(isMobileModuleLayout ? undefined : headerNavigationContent, headerEndActions)
+							? moduleContent(
+									isMobileModuleLayout ? undefined : headerNavigationContent,
+									headerEndActions,
+									isModuleVisible,
+								)
 							: moduleContent;
 					return (
 						<div
