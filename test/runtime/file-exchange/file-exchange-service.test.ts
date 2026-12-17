@@ -468,7 +468,13 @@ describe("file-exchange Slice 1: 双隔离信箱、Workspace Inbox 公开仓保�
 		);
 	});
 
-	it("CLI kanban task file 子命令参数校验与 tRPC 路由调用正确", async () => {
+	it("CLI kanban task file 子命令参数校验与 tRPC 路由调用正确", async ({ onTestFinished }) => {
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		vi.stubEnv("KANBAN_TASK_ID", "t-bound");
+		vi.stubEnv("CLINE_KANBAN_TASK_ID", "t-legacy");
+
 		const publishMutate = vi.fn().mockResolvedValue({ ok: true, manifest: { packageId: "pkg-1" } });
 		const sendLocalMutate = vi
 			.fn()
@@ -508,6 +514,7 @@ describe("file-exchange Slice 1: 双隔离信箱、Workspace Inbox 公开仓保�
 		await task.parseAsync(["node", "task", "file", "send", "--to-workspace-inbox", "--note", "hi", "foo.txt"]);
 		expect(sendLocalMutate).toHaveBeenCalledWith(
 			expect.objectContaining({
+				sourceTaskId: "t-bound",
 				targetKind: "workspace_inbox",
 				note: "hi",
 			}),
@@ -517,7 +524,20 @@ describe("file-exchange Slice 1: 双隔离信箱、Workspace Inbox 公开仓保�
 		expect(errors.at(-1)?.message).toContain("不能同时使用");
 
 		await task.parseAsync(["node", "task", "file", "list", "--scope", "workspace"]);
-		expect(listQuery).toHaveBeenCalledWith({ scope: "workspace", taskId: expect.anything() });
-		expect(results.length).toBe(3);
+		expect(listQuery).toHaveBeenLastCalledWith({ scope: "workspace", taskId: "t-bound" });
+
+		vi.stubEnv("KANBAN_TASK_ID", "  ");
+		await task.parseAsync(["node", "task", "file", "list", "--scope", "workspace"]);
+		expect(listQuery).toHaveBeenLastCalledWith({ scope: "workspace", taskId: "t-legacy" });
+
+		vi.stubEnv("KANBAN_TASK_ID", undefined);
+		vi.stubEnv("CLINE_KANBAN_TASK_ID", undefined);
+		await task.parseAsync(["node", "task", "file", "list", "--scope", "workspace"]);
+		expect(listQuery).toHaveBeenLastCalledWith({ scope: "workspace", taskId: undefined });
+
+		await task.parseAsync(["node", "task", "file", "publish", "foo.txt"]);
+		expect(errors.at(-1)?.message).toContain("必须提供 --task-id");
+		expect(publishMutate).toHaveBeenCalledTimes(1);
+		expect(results.length).toBe(5);
 	});
 });
