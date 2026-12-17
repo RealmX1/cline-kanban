@@ -27,6 +27,7 @@ import type {
 	ClaudeAccountUsageMonitorStatus,
 	ClaudeAccountUsageSampleClassification,
 	ClaudeAccountUsageSampleRecord,
+	ClaudeSessionWeeklyShare,
 } from "@/runtime/types";
 import {
 	observeClaudeAccountUsageMonitorSnapshot,
@@ -86,6 +87,61 @@ function formatPercentValue(value: number | null | undefined, isPrecise?: boolea
 		return "—";
 	}
 	return isPrecise ? `${value.toFixed(1)}%` : `${Math.round(value)}%`;
+}
+
+const SHARE_UNAVAILABLE_REASON = {
+	unknown_window: "无法确定额度重置时间",
+	unknown_account: "无法确认当前账号",
+	account_changed: "窗口内账号发生切换",
+	usage_decreased: "本周用量读数出现回落",
+	missing_history: "缺少可比较的历史读数",
+};
+
+function SessionWeeklyShare({ share, fetchedAt }: { share: ClaudeSessionWeeklyShare; fetchedAt: number }) {
+	if (share.kind === "unavailable") {
+		return (
+			<p className="text-xs text-text-secondary">
+				当前 Session 周用量占比数据不足（{SHARE_UNAVAILABLE_REASON[share.reason]}）
+			</p>
+		);
+	}
+
+	const { isPrecise, ofUsedPercent, ofLimitPercent } = share;
+	const format = (bounds: typeof ofUsedPercent) => {
+		if (!bounds) return "—";
+		const { min, max } = bounds;
+		if (max === min) return formatPercentValue(min, isPrecise);
+		// 区间向外取整，避免把可确认的下限向上舍入。
+		const scale = isPrecise ? 10 : 1;
+		const lower = formatPercentValue(Math.floor(min * scale + 1e-9) / scale, isPrecise);
+		if (max === null) return `至少 ${lower}`;
+		const upper = formatPercentValue(Math.ceil(max * scale - 1e-9) / scale, isPrecise);
+		return `${lower}–${upper}`;
+	};
+	return (
+		<section
+			aria-label="当前 Session 周用量占比"
+			className="space-y-1.5 rounded border border-border bg-surface-1 p-2.5 text-xs"
+		>
+			<div className="font-medium text-text-primary">当前 Session（5 小时窗口）</div>
+			<dl className="grid gap-x-5 gap-y-1.5 tabular-nums sm:grid-cols-2">
+				<div className="flex flex-wrap items-baseline justify-between gap-x-2">
+					<dt className="text-text-secondary">占本周已用量</dt>
+					<dd className="font-semibold text-text-primary">{format(ofUsedPercent)}</dd>
+				</div>
+				<div className="flex flex-wrap items-baseline justify-between gap-x-2">
+					<dt className="text-text-secondary">占本周总额度</dt>
+					<dd className="font-semibold text-text-primary">{format(ofLimitPercent)}</dd>
+				</div>
+			</dl>
+			<p className="text-text-secondary">
+				按 {formatTime(share.startEpochMs)} 至 {formatTime(fetchedAt)} 的全模型周用量增量计算。
+				{share.kind === "range" && "起点介于两次采样之间，显示占比范围。"}
+				{share.kind === "lower_bound" && "缺少窗口起点读数，仅显示已观测下限。"}
+				{!ofUsedPercent && "本周已用量为零。"}
+			</p>
+		</section>
+	);
 }
 
 function formatExtraSpend(spend: {
@@ -317,7 +373,7 @@ export function ClaudeAccountUsageMonitorDialog({
 			minimumAlertDeltaPercent < 0.1 ||
 			minimumAlertDeltaPercent > 20
 		) {
-			setActionFeedback("参数范围无效：轮询 1-60 分钟，宽限期 1-30 分钟，阈值 0.1-20%");
+			setActionFeedback("参数范围无效：轮询 1-60 分钟，宽限期 1-30 分钟，周额度阈值 0.1-20 个百分点");
 			return;
 		}
 		setIsSavingSettings(true);
@@ -456,20 +512,20 @@ export function ClaudeAccountUsageMonitorDialog({
 
 					{latestReading ? (
 						<div className="space-y-2.5 pt-1">
-							{latestReading.fiveHour ? (
-								<UsageProgressBar
-									label="5 小时窗口 (Current session)"
-									percent={latestReading.fiveHour.utilizationPercent}
-									isPrecise={latestReading.fiveHour.isPrecise}
-									resetsAtIso={latestReading.fiveHour.resetsAtIso}
-								/>
-							) : null}
 							{latestReading.sevenDay ? (
 								<UsageProgressBar
 									label="7 天全模型 (Current week)"
 									percent={latestReading.sevenDay.utilizationPercent}
 									isPrecise={latestReading.sevenDay.isPrecise}
 									resetsAtIso={latestReading.sevenDay.resetsAtIso}
+								/>
+							) : (
+								<p className="text-xs text-text-secondary">本周全模型用量暂无读数</p>
+							)}
+							{snapshot?.currentSessionWeeklyShare ? (
+								<SessionWeeklyShare
+									share={snapshot.currentSessionWeeklyShare}
+									fetchedAt={latestReading.fetchedAtEpochMs}
 								/>
 							) : null}
 							{latestReading.scopedWeeklyLimits.map((scoped) => (
@@ -526,8 +582,8 @@ export function ClaudeAccountUsageMonitorDialog({
 							{settingsExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
 							<Settings size={13} />
 							监测参数设置（轮询 {snapshot?.settings.pollIntervalMinutes ?? 5}m · 宽限{" "}
-							{snapshot?.settings.localActivityGraceWindowMinutes ?? 5}m · 阈值{" "}
-							{snapshot?.settings.minimumAlertDeltaPercent ?? 0.5}%）
+							{snapshot?.settings.localActivityGraceWindowMinutes ?? 5}m · 周额度增长{" "}
+							{snapshot?.settings.minimumAlertDeltaPercent ?? 0.5} 个百分点）
 						</button>
 						{settingsExpanded ? (
 							<div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
@@ -556,13 +612,13 @@ export function ClaudeAccountUsageMonitorDialog({
 									/>
 								</label>
 								<label className="space-y-1 text-xs">
-									<span className="block text-text-secondary">告警最小增量（%，0.1-20）</span>
+									<span className="block text-text-secondary">周额度告警阈值（百分点）</span>
 									<input
 										type="number"
 										step="0.1"
 										min={0.1}
 										max={20}
-										aria-label="告警最小增量"
+										aria-label="周额度告警阈值（百分点）"
 										value={thresholdPercentDraft}
 										onChange={(event) => setThresholdPercentDraft(event.target.value)}
 										className="w-full rounded border border-border bg-surface-1 px-2 py-1 text-xs text-text-primary"
@@ -608,8 +664,7 @@ export function ClaudeAccountUsageMonitorDialog({
 
 					{anomalies.length === 0 ? (
 						<p className="rounded-lg border border-border bg-surface-2 px-3 py-3 text-xs text-text-secondary">
-							暂无未解释的异常 Usage 增长记录。仅当本机无真实 Claude Code
-							执行活动却发生配额增长时触发告警（纯空闲挂机终端不会抑制告警）。
+							暂无异常记录。本机无 Claude Code 执行活动时，周额度用量增长达到阈值或产生额外扣费会触发提醒。
 						</p>
 					) : (
 						<div className="space-y-2">
@@ -663,7 +718,13 @@ export function ClaudeAccountUsageMonitorDialog({
 												</div>
 											) : (
 												<span className="rounded border border-border bg-surface-1 px-1.5 py-0.5 text-[11px] text-text-secondary">
-													{isOpen ? "未确认" : anomaly.status === "acknowledged" ? "已确认" : "已忽略"}
+													{anomaly.status === "historical"
+														? "仅历史记录"
+														: isOpen
+															? "未确认"
+															: anomaly.status === "acknowledged"
+																? "已确认"
+																: "已忽略"}
 												</span>
 											)}
 										</div>
@@ -725,7 +786,9 @@ export function ClaudeAccountUsageMonitorDialog({
 										<span
 											className={cn(
 												"rounded px-1.5 py-0.5 text-[11px] font-medium",
-												sample.classification === "unexplained_increase" && !historyOnly
+												sample.classification === "unexplained_increase" &&
+													!historyOnly &&
+													openAnomaliesInList.some((item) => item.anomalyId === sample.anomalyId)
 													? "bg-status-red/15 text-status-red"
 													: sample.classification === "explained_local_activity"
 														? "bg-accent/15 text-accent"
@@ -737,16 +800,7 @@ export function ClaudeAccountUsageMonitorDialog({
 									</div>
 									<div className="flex items-center gap-3 text-text-secondary">
 										<span>
-											5h{" "}
-											<strong className="text-text-primary">
-												{formatPercentValue(
-													sample.reading.fiveHour?.utilizationPercent,
-													sample.reading.fiveHour?.isPrecise,
-												)}
-											</strong>
-										</span>
-										<span>
-											7d{" "}
+											本周{" "}
 											<strong className="text-text-primary">
 												{formatPercentValue(
 													sample.reading.sevenDay?.utilizationPercent,

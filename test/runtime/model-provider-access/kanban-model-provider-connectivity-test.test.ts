@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { testKanbanModelProviderConnection } from "../../../src/model-provider-access/kanban-model-provider-connectivity-test";
 import {
+	getNotificationIntelligenceSettings,
 	saveKanbanModelProviderProfile,
 	saveNotificationIntelligenceSettings,
 } from "../../../src/model-provider-access/kanban-model-provider-settings";
@@ -519,6 +520,166 @@ describe("testKanbanModelProviderConnection", () => {
 			message: "缺少 Base URL：请在高级连接设置中填写并保存",
 		});
 		expect(fetchImplementation).not.toHaveBeenCalled();
+	});
+
+	const routedBinding = (modelProviderId: string, modelId: string | null) => ({
+		modelProviderId,
+		modelId,
+		reasoning: "kanban_default" as const,
+	});
+	const chatLengthResponse = () =>
+		vi.fn<typeof fetch>(async () =>
+			Response.json({
+				choices: [{ index: 0, finish_reason: "length", message: { role: "assistant", content: "O" } }],
+			}),
+		);
+	const allPurposes = [
+		"task_name_suggestion",
+		"conversation_session_naming",
+		"task_project_assignment_analysis",
+		"task_lookup_candidate_recall",
+		"task_lookup_candidate_explanation",
+		"task_lookup_conversation",
+		"task_indexing_support_relation_analysis",
+		"backlog_task_start_readiness_assessment",
+		"independent_task_creation_draft_generation",
+		"notification_assessment",
+	] as const;
+
+	it("F4 全部用途单独配置时不测共享路由里未被使用的模型", async () => {
+		await saveProviderWithoutDefaultModel("probe-overridden", "https://fixture.invalid/v1");
+		await saveNotificationIntelligenceSettings({
+			...baseNotificationSettings,
+			auxiliaryAi: {
+				sharedRoute: { preferred: routedBinding("probe-overridden", "unused-model"), fallback: null },
+				purposeRoutes: Object.fromEntries(
+					allPurposes.map((purpose) => [
+						purpose,
+						{ preferred: routedBinding("probe-overridden", "new-model"), fallback: null },
+					]),
+				),
+				systemPrompts: {},
+			},
+		});
+		const fetchImplementation = chatLengthResponse();
+		const result = await testKanbanModelProviderConnection(
+			{ modelProviderId: "probe-overridden" },
+			{ fetchImplementation },
+		);
+		expect(result).toMatchObject({ ok: true, testedModelId: "new-model" });
+		expect(requestBody(fetchImplementation)).toMatchObject({ model: "new-model" });
+	});
+
+	it("F3 多个用途绑定同一 Provider 的不同模型时按用途枚举顺序选择", async () => {
+		await saveProviderWithoutDefaultModel("probe-multi-purpose", "https://fixture.invalid/v1");
+		await saveNotificationIntelligenceSettings({
+			...baseNotificationSettings,
+			auxiliaryAi: {
+				sharedRoute: { preferred: null, fallback: null },
+				purposeRoutes: {
+					notification_assessment: { preferred: routedBinding("probe-multi-purpose", "model-a"), fallback: null },
+					task_name_suggestion: { preferred: routedBinding("probe-multi-purpose", "model-b"), fallback: null },
+				},
+				systemPrompts: {},
+			},
+		});
+		const result = await testKanbanModelProviderConnection(
+			{ modelProviderId: "probe-multi-purpose" },
+			{ fetchImplementation: chatLengthResponse() },
+		);
+		expect(result).toMatchObject({ ok: true, testedModelId: "model-b" });
+	});
+
+	it("F9 测的是用途模型时 404 提示核对实际测试的模型", async () => {
+		await saveProviderWithoutDefaultModel("probe-routed-404", "https://fixture.invalid/v1");
+		await saveNotificationIntelligenceSettings({
+			...baseNotificationSettings,
+			auxiliaryAi: {
+				sharedRoute: { preferred: routedBinding("probe-routed-404", "routed-model"), fallback: null },
+				purposeRoutes: {},
+				systemPrompts: {},
+			},
+		});
+		const result = await testKanbanModelProviderConnection(
+			{ modelProviderId: "probe-routed-404" },
+			{ fetchImplementation: vi.fn<typeof fetch>(async () => new Response("{}", { status: 404 })) },
+		);
+		expect(result).toMatchObject({
+			ok: false,
+			failureCode: "model_or_endpoint_not_found",
+			testedModelId: "routed-model",
+		});
+		expect(result.message).toBe("模型或端点不可用（HTTP 404）：请核对 Base URL 与实际测试的模型");
+	});
+
+	it("F10 默认模型为空串或纯空白时视为未设置", async () => {
+		const fetchImplementation = vi.fn<typeof fetch>();
+		const blankSaved = await saveKanbanModelProviderProfile({
+			profile: {
+				modelProviderId: "probe-blank-model",
+				displayName: "空白模型",
+				adapterId: "openai_compatible",
+				providerProtocol: "openai_compatible",
+				credentialSource: "system_credential_store",
+				baseUrl: "https://fixture.invalid/v1",
+				defaultModelId: "   ",
+			},
+			apiKey: FAKE_API_KEY,
+		});
+		expect(blankSaved.defaultModelId).toBeUndefined();
+		expect(
+			await testKanbanModelProviderConnection({ modelProviderId: "probe-blank-model" }, { fetchImplementation }),
+		).toMatchObject({ ok: false, failureCode: "endpoint_or_model_missing", testedModelId: null });
+		await saveKanbanModelProviderProfile({
+			profile: {
+				modelProviderId: "probe-empty-model-no-url",
+				displayName: "空串模型",
+				providerProtocol: "openai_compatible",
+				credentialSource: "system_credential_store",
+				defaultModelId: "",
+			},
+			apiKey: FAKE_API_KEY,
+		});
+		expect(
+			await testKanbanModelProviderConnection(
+				{ modelProviderId: "probe-empty-model-no-url" },
+				{ fetchImplementation },
+			),
+		).toMatchObject({ ok: false, testedModelId: null });
+		expect(fetchImplementation).not.toHaveBeenCalled();
+	});
+
+	it("F8 只在用途路由选了模型的档案，状态不再提示缺少模型；仅环境变量配置的档案凭据显示可用", async () => {
+		vi.stubEnv("KANBAN_MODEL_PROVIDER_PROBE_ENV_ONLY_API_KEY", "env-test-only-key-7777");
+		vi.stubEnv("KANBAN_MODEL_PROVIDER_PROBE_ENV_ONLY_BASE_URL", "https://fixture.invalid/v1");
+		vi.stubEnv("KANBAN_MODEL_PROVIDER_PROBE_ENV_ONLY_MODEL_ID", "");
+		await saveProviderWithoutDefaultModel("probe-status-routed", "https://fixture.invalid/v1");
+		await saveNotificationIntelligenceSettings({
+			...baseNotificationSettings,
+			auxiliaryAi: {
+				sharedRoute: {
+					preferred: routedBinding("probe-status-routed", "routed-model"),
+					fallback: routedBinding("probe-env-only", "env-routed-model"),
+				},
+				purposeRoutes: {},
+				systemPrompts: {},
+			},
+		});
+		const { providers } = await getNotificationIntelligenceSettings();
+		expect(providers.find((provider) => provider.modelProviderId === "probe-status-routed")).toMatchObject({
+			credentialConfigured: true,
+			credentialStatusMessage: null,
+		});
+		const environmentOnly = providers.find((provider) => provider.modelProviderId === "probe-env-only");
+		expect(environmentOnly).toMatchObject({ credentialConfigured: true, credentialStatusMessage: null });
+		expect(JSON.stringify(providers)).not.toContain(FAKE_API_KEY);
+		expect(JSON.stringify(providers)).not.toContain("env-test-only-key-7777");
+		expect(
+			await testKanbanModelProviderConnection(
+				{ modelProviderId: "probe-env-only" },
+				{ fetchImplementation: chatLengthResponse() },
+			),
+		).toMatchObject({ ok: true, testedModelId: "env-routed-model" });
 	});
 
 	it("请求体只接受档案 ID 与模型，拒绝裸 key 或 URL", async () => {

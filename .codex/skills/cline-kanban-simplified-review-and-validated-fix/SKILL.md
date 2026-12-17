@@ -36,6 +36,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 
 - 修复测试完、提交前打快照：`node "$L" snapshot --worktree <工作树> --round-dir "$R" --label fix --from <review 的 snapshotCommit>`（`changedPaths` 空跳过）。
 - 派一席审修复 diff：默认 `agy`（若主 Agent 同为 `agy` 默认家族则用 `--seat agy --profile backup --seat-name agy-carbon` 异家族对照；若主模型为 Carbon 则用默认 Neon），不可用降级 `claude` 或 `codex` 当代席位（并发/安全可加派 `codex`；不回退上一代模型），`--round-dir "$R/fix-review"`（`--min-delivered 1`），只给原文（可附保留项纯事实清单）。复审发现同样按 3–4 步整合核实处理。默认只复审一层，不索要通过/不通过；追加复查须确认值得并传 `--recheck-justification "<依据>"`。
+- 修复改变了部署影响（新增协议/schema/依赖/CLI 入口等）时，按 PDV authoring Step 7 追加声明（`declare-impact` 只增不减）。
 - **派审时与结束时各记一条 Kanban progress**；提交/同步 `main` 按真实授权。
 - 汇报首段固定：派出/交付席数与模型；发现/成立/修复数；审核区间（`fromCommit..snapshotCommit`）；修复复审席位、结果及之后是否有未审核改动；随后写修复、未修理由、待定项与归档路径。
 - 归档至 `~/.local/share/cline-kanban/task-archives/<taskId>-<简述>/rvf-<日期>/`（stdout 先 gzip，必含 `report-to-user.md`，详则见 [testing-and-archive-rules.md](references/testing-and-archive-rules.md)）。

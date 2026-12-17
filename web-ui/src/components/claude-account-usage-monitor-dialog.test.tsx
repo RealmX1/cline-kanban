@@ -91,6 +91,62 @@ describe("ClaudeAccountUsageMonitorDialog", () => {
 		container.remove();
 	});
 
+	it("周占比随快照更新并区分范围、下限、零分母与数据不足", async () => {
+		const point = {
+			kind: "point" as const,
+			startEpochMs: 1_797_180_000_000,
+			isPrecise: true,
+			ofUsedPercent: { min: 25, max: 25 },
+			ofLimitPercent: { min: 6, max: 6 },
+		};
+		const initial = makeSnapshot({ currentSessionWeeklyShare: point });
+		mockReadSnapshot.mockResolvedValue(initial);
+		mockListHistory.mockResolvedValue({ samples: [], anomalies: [] });
+		await act(async () => {
+			root.render(<ClaudeAccountUsageMonitorDialog open onOpenChange={() => undefined} />);
+		});
+		const share = () => document.body.querySelector('[aria-label="当前 Session 周用量占比"]')?.textContent;
+		expect(share()).toContain("占本周已用量25.0%");
+		expect(share()).toContain("占本周总额度6.0%");
+
+		let updatedAtEpochMs = initial.updatedAtEpochMs;
+		const update = async (patch: Partial<RuntimeClaudeAccountUsageMonitorSnapshot>) => {
+			await act(async () => {
+				observeClaudeAccountUsageMonitorSnapshot(makeSnapshot({ ...patch, updatedAtEpochMs: ++updatedAtEpochMs }));
+			});
+		};
+		await update({
+			currentSessionWeeklyShare: {
+				...point,
+				kind: "range",
+				ofUsedPercent: { min: 22.5, max: 25 },
+				ofLimitPercent: { min: 5.4, max: 6 },
+			},
+		});
+		expect(share()).toContain("22.5%–25.0%");
+		expect(share()).toContain("5.4%–6.0%");
+		await update({
+			currentSessionWeeklyShare: {
+				...point,
+				kind: "lower_bound",
+				ofUsedPercent: { min: 20.833, max: null },
+				ofLimitPercent: { min: 5, max: null },
+			},
+		});
+		expect(share()).toContain("至少 20.8%");
+		expect(share()).toContain("至少 5.0%");
+		await update({
+			currentSessionWeeklyShare: { ...point, ofUsedPercent: null, ofLimitPercent: { min: 0, max: 0 } },
+		});
+		expect(share()).toContain("占本周已用量—");
+		expect(share()).toContain("占本周总额度0.0%");
+		await update({ currentSessionWeeklyShare: { kind: "unavailable", reason: "usage_decreased" } });
+		expect(share()).toBeUndefined();
+		expect(document.body.textContent).toContain("本周用量读数出现回落");
+		await update({ currentSessionWeeklyShare: point, status: "auth_required", latestReading: null });
+		expect(share()).toBeUndefined();
+	});
+
 	it("已有顶栏快照时开窗仍读取最新登录状态，每次只请求一组历史", async () => {
 		const previous = makeSnapshot();
 		observeClaudeAccountUsageMonitorSnapshot(previous);

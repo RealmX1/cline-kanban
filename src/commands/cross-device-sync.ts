@@ -1,0 +1,421 @@
+// `kanban cross-device-sync …`：跨设备 git 同步的查看、立即拉取与按仓库配置（见 src/cross-device-sync/）。
+// 只操作目标仓库的 git refs 与 git config，不写看板状态。
+
+import { resolve } from "node:path";
+import type { Command } from "commander";
+import {
+	CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION,
+	parseDeployReadyPlatforms,
+	readCrossDeviceSyncConfig,
+} from "../cross-device-sync/config";
+import {
+	fetchAllCoordinationRefs,
+	isCommitInPublicBase,
+	listTrackedRedClaims,
+	readTrackedDeployReady,
+} from "../cross-device-sync/coordination";
+import {
+	classifyDeployImpact,
+	DEPLOY_IMPACT_CATEGORIES,
+	deployImpactCategorySchema,
+	planDeployBatch,
+	writeDeployImpactDeclaration,
+} from "../cross-device-sync/deploy-impact";
+import { resolveRepositoryGitIdentity } from "../cross-device-sync/git-refs";
+import {
+	DEPLOY_IMPACT_NOTES_REF,
+	GREEN_ATTESTATION_NOTES_REF,
+	syncNotesWithCoordinationRemote,
+} from "../cross-device-sync/notes";
+import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote } from "../cross-device-sync/refresh";
+import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
+import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
+import { listWorkspaceIndexEntries } from "../state/workspace-state";
+import { KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
+import {
+	assertGitBackupTargetVisibilityAllowed,
+	inspectGitBackupRemoteVisibility,
+} from "../workspace/git-private-backup-mirror";
+import { runGit } from "../workspace/git-utils";
+
+async function runCrossDeviceSyncCommand(run: () => Promise<unknown>): Promise<void> {
+	try {
+		const result = await run();
+		process.stdout.write(`${JSON.stringify({ ok: true, ...(result as object) }, null, 2)}\n`);
+	} catch (error) {
+		process.stdout.write(
+			`${JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) })}\n`,
+		);
+		process.exitCode = 1;
+	}
+}
+
+async function resolveTargetRepositoryPaths(options: { repo?: string; allProjects?: boolean }): Promise<string[]> {
+	if (options.allProjects) {
+		return (await listWorkspaceIndexEntries()).map((entry) => entry.repoPath);
+	}
+	return [resolve(options.repo ?? process.cwd())];
+}
+
+function parseBooleanOption(raw: string | undefined, optionName: string): boolean | undefined {
+	if (raw === undefined) return undefined;
+	if (raw === "true") return true;
+	if (raw === "false") return false;
+	throw new Error(`${optionName} 只接受 true 或 false。`);
+}
+
+export function registerCrossDeviceSyncCommand(program: Command): void {
+	const command = program
+		.command("cross-device-sync")
+		.description(
+			"跨设备 git 同步：公开远端发布 main、各设备 ff-only 拉取；私有伴生仓承载协调数据。配置存于目标仓库 git config 的 kanban.crossDeviceSync.*。",
+		);
+
+	command
+		.command("status")
+		.description("只读查看本机 base 与上次 fetch 到的公开远端的关系及同步配置（不联网）。")
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.option("--all-projects", "查看本机全部已登记项目。", false)
+		.option("--base-ref <name>", "要查看的本地分支，默认取仓库当前检出的分支。")
+		.action(async (options: { repo?: string; allProjects?: boolean; baseRef?: string }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const repositories = [];
+				for (const repoPath of await resolveTargetRepositoryPaths(options)) {
+					try {
+						repositories.push({
+							config: await readCrossDeviceSyncConfig(repoPath),
+							...(await inspectLocalBaseAgainstPublicRemote({ repoPath, baseRef: options.baseRef })),
+						});
+					} catch (error) {
+						repositories.push({ repoPath, error: error instanceof Error ? error.message : String(error) });
+					}
+				}
+				return { repositories };
+			}),
+		);
+
+	command
+		.command("refresh")
+		.description("立即把本机 base ff-only 追到公开远端；本地领先、分叉、工作树不干净或锁被占用时只报告不改动。")
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.option("--all-projects", "对本机全部已登记项目执行（按仓库配置的 autoRefresh 过滤）。", false)
+		.option("--base-ref <name>", "要追的本地分支，默认取仓库当前检出的分支。")
+		.action(async (options: { repo?: string; allProjects?: boolean; baseRef?: string }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const results = [];
+				for (const repoPath of await resolveTargetRepositoryPaths(options)) {
+					if (options.allProjects && !(await readCrossDeviceSyncConfig(repoPath)).autoRefresh) continue;
+					results.push(
+						await refreshLocalBaseFromPublicRemote({
+							repoPath,
+							baseRef: options.baseRef,
+							ownerLabel: "cli-refresh",
+						}),
+					);
+				}
+				return { results };
+			}),
+		);
+
+	command
+		.command("setup")
+		.description(
+			"按仓库写入跨设备同步配置（git config，仅本机生效）。设置协调远端前硬核验其为私有仓库或本机路径（fail-closed）。",
+		)
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.option("--public-remote <name>", "发布 main 的公开远端名（默认 origin）。")
+		.option("--coordination-remote <name>", "私有伴生仓的远端名（须已 git remote add）。")
+		.option("--auto-refresh <true|false>", "是否允许 runtime 自动 ff-only 拉取。")
+		.option("--publish-base-on-landing <true|false>", "base-branch-sync 落地时是否先条件推送公开远端。")
+		.option("--auto-deploy <true|false>", "deploy-ready 前进后是否由 runtime 派发「跟进部署」agent 任务。")
+		.option(
+			"--auto-deploy-authorization-quote <quote>",
+			"开启自动部署时登记的用户授权原话（随跟进任务交给 local deploy 请求）。",
+		)
+		.option("--deploy-ready-platforms <list>", "deploy-ready 必需的平台，逗号分隔；空字符串表示任一平台即可。")
+		.action(
+			async (options: {
+				repo?: string;
+				publicRemote?: string;
+				coordinationRemote?: string;
+				autoRefresh?: string;
+				publishBaseOnLanding?: string;
+				autoDeploy?: string;
+				autoDeployAuthorizationQuote?: string;
+				deployReadyPlatforms?: string;
+			}) =>
+				runCrossDeviceSyncCommand(async () => {
+					const repoPath = resolve(options.repo ?? process.cwd());
+					const autoRefresh = parseBooleanOption(options.autoRefresh, "--auto-refresh");
+					const publishBaseOnLanding = parseBooleanOption(
+						options.publishBaseOnLanding,
+						"--publish-base-on-landing",
+					);
+					const updates: Array<[string, string]> = [];
+					for (const [flag, remoteName] of [
+						["--public-remote", options.publicRemote],
+						["--coordination-remote", options.coordinationRemote],
+					] as const) {
+						if (remoteName === undefined) continue;
+						if (!(await runGit(repoPath, ["remote", "get-url", "--", remoteName])).ok) {
+							throw new Error(`${flag} 指定的远端 ${remoteName} 不存在，先 git remote add。`);
+						}
+					}
+					let coordinationRemoteVisibility = null;
+					if (options.coordinationRemote !== undefined) {
+						const inspection = await inspectGitBackupRemoteVisibility({
+							repoPath,
+							remote: options.coordinationRemote,
+						});
+						assertGitBackupTargetVisibilityAllowed(inspection);
+						coordinationRemoteVisibility = { visibility: inspection.visibility, reason: inspection.reason };
+						updates.push(["coordinationRemote", options.coordinationRemote]);
+					}
+					if (options.publicRemote !== undefined) updates.push(["publicRemote", options.publicRemote]);
+					if (autoRefresh !== undefined) updates.push(["autoRefresh", String(autoRefresh)]);
+					const autoDeploy = parseBooleanOption(options.autoDeploy, "--auto-deploy");
+					if (options.autoDeployAuthorizationQuote !== undefined) {
+						if (!options.autoDeployAuthorizationQuote.trim()) throw new Error("授权原话不能为空。");
+						updates.push(["autoDeployAuthorizationQuote", options.autoDeployAuthorizationQuote.trim()]);
+					}
+					if (autoDeploy === true) {
+						const existingQuote = (await readCrossDeviceSyncConfig(repoPath)).autoDeployAuthorizationQuote;
+						if (!options.autoDeployAuthorizationQuote?.trim() && !existingQuote) {
+							throw new Error(
+								"开启 --auto-deploy 时必须同时用 --auto-deploy-authorization-quote 登记用户授权原话。",
+							);
+						}
+					}
+					if (autoDeploy !== undefined) updates.push(["autoDeploy", String(autoDeploy)]);
+					if (options.deployReadyPlatforms !== undefined) {
+						if (parseDeployReadyPlatforms(options.deployReadyPlatforms) === null) {
+							throw new Error(
+								"--deploy-ready-platforms 须为逗号分隔的平台键（如 darwin-arm64-node22,linux-x64-node22）。",
+							);
+						}
+						updates.push(["deployReadyPlatforms", options.deployReadyPlatforms.trim()]);
+					}
+					if (publishBaseOnLanding !== undefined) {
+						updates.push(["publishBaseOnLanding", String(publishBaseOnLanding)]);
+					}
+					for (const [key, value] of updates) {
+						const written = await runGit(repoPath, [
+							"config",
+							"--local",
+							`${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION}.${key}`,
+							value,
+						]);
+						if (!written.ok) throw new Error(written.error ?? `写入 ${key} 失败`);
+					}
+					// 关闭自动部署时一并撤销登记的授权原话：再次开启必须重新登记。
+					if (autoDeploy === false) {
+						await runGit(repoPath, [
+							"config",
+							"--local",
+							"--unset-all",
+							`${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION}.autoDeployAuthorizationQuote`,
+						]);
+					}
+					// 部署影响声明挂在提交上：吸收 base 时的 rebase/amend 需要把 notes 带到新提交上。
+					if (options.coordinationRemote !== undefined) {
+						await ensureDeployImpactNotesFollowRewrites(repoPath);
+					}
+					return {
+						repoPath,
+						updatedKeys: updates.map(([key]) => key),
+						coordinationRemoteVisibility,
+						config: await readCrossDeviceSyncConfig(repoPath),
+					};
+				}),
+		);
+
+	command
+		.command("classify")
+		.description("程序化分类一段提交区间的部署影响（收尾声明前的预填）。")
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.requiredOption("--from <rev>", "区间起点（不含）。")
+		.requiredOption("--to <rev>", "区间终点（含）。")
+		.action(async (options: { repo?: string; from: string; to: string }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const repoPath = resolve(options.repo ?? process.cwd());
+				return {
+					classification: await classifyDeployImpact({
+						repoPath,
+						fromOid: await resolveCommitOid(repoPath, options.from),
+						toOid: await resolveCommitOid(repoPath, options.to),
+					}),
+				};
+			}),
+		);
+
+	command
+		.command("declare-impact")
+		.description(
+			"任务收尾时声明部署影响：写入 git notes（refs/notes/kanban/deploy-impact）并推送到私有协调远端。类别可重复给出；other 必须附文字说明。",
+		)
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.requiredOption("--commits <revs...>", "要标注的提交：提交 SHA，或 <base>..<tip> 区间（展开为区间内全部提交）。")
+		.requiredOption("--category <category...>", `类别：${DEPLOY_IMPACT_CATEGORIES.join(" | ")}。`)
+		.option("--other-description <text>", "other 类别的具体影响说明。")
+		.option("--reason <text>", "判断依据（可选）。")
+		.option("--task-id <id>", "做出声明的任务 ID（可选）。")
+		.option("--workspace-id <id>", "该任务所属的工作区 ID；在该任务自己的会话里运行时自动取得。")
+		.action(
+			async (options: {
+				repo?: string;
+				commits: string[];
+				category: string[];
+				otherDescription?: string;
+				reason?: string;
+				taskId?: string;
+				workspaceId?: string;
+			}) =>
+				runCrossDeviceSyncCommand(async () => {
+					const repoPath = resolve(options.repo ?? process.cwd());
+					const categories = options.category.map((category) => deployImpactCategorySchema.parse(category));
+					const commitOids: string[] = [];
+					for (const rev of options.commits) {
+						if (rev.includes("..")) {
+							const listed = await runGit(repoPath, ["rev-list", "--end-of-options", rev]);
+							if (!listed.ok) throw new Error(listed.error ?? `无法展开区间 ${rev}`);
+							commitOids.push(...listed.stdout.split("\n").filter(Boolean));
+						} else {
+							commitOids.push(await resolveCommitOid(repoPath, rev));
+						}
+					}
+					if (commitOids.length === 0) throw new Error("没有可标注的提交。");
+					const identity = await readLocalInstanceIdentity();
+					const declaration = await writeDeployImpactDeclaration({
+						repoPath,
+						commitOids: [...new Set(commitOids)],
+						categories,
+						otherDescription: options.otherDescription,
+						reason: options.reason,
+						declaredByInstanceId: identity?.instanceId ?? null,
+						declaredByTaskId: options.taskId ?? null,
+						declaredByWorkspaceId: resolveDeclaringWorkspaceId(options),
+					});
+					const sync = (await readCrossDeviceSyncConfig(repoPath)).coordinationRemote
+						? await syncNotesWithCoordinationRemote({ repoPath, notesRef: DEPLOY_IMPACT_NOTES_REF, push: true })
+						: { outcome: "not_configured", detail: null };
+					return { declaration, annotatedCommitCount: new Set(commitOids).size, sync };
+				}),
+		);
+
+	command
+		.command("deploy-plan")
+		.description(
+			"计划把本机运行实例从当前部署推进到 deploy-ready：逐个落地给出有效类别、声明与分类器分歧、可直接部署到的提交。",
+		)
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.option("--base-ref <name>", "base 分支，默认取仓库当前检出的分支。")
+		.option("--from <rev>", "起点，默认取该项目当前部署的源提交。")
+		.option("--to <rev>", "终点，默认取私有协调仓上的 deploy-ready（会先联网取回）。")
+		.action(async (options: { repo?: string; baseRef?: string; from?: string; to?: string }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const repoPath = resolve(options.repo ?? process.cwd());
+				const baseRef = options.baseRef ?? (await inspectLocalBaseAgainstPublicRemote({ repoPath })).baseRef;
+				if (!baseRef) throw new Error("无法确定 base 分支，请用 --base-ref 指定。");
+				let fromOid = options.from ? await resolveCommitOid(repoPath, options.from) : null;
+				if (!fromOid) fromOid = await readDeployedOidOfRepository(repoPath);
+				if (!fromOid) throw new Error("读不到该项目当前部署的源提交，请用 --from 指定。");
+				let toOid = options.to ? await resolveCommitOid(repoPath, options.to) : null;
+				if (!toOid) {
+					await fetchAllCoordinationRefs(repoPath);
+					toOid = await readTrackedDeployReady(repoPath, baseRef);
+				}
+				if (!toOid) throw new Error("私有协调仓上还没有 deploy-ready，请用 --to 指定。");
+				// 私有仓不是代码来源：终点必须已进入公开远端 base，否则不给可直接部署的目标。
+				const toInPublicBase = await isCommitInPublicBase(repoPath, baseRef, toOid);
+				const config = await readCrossDeviceSyncConfig(repoPath);
+				// 其他设备的部署影响声明与判绿证明可能还没取回：同步失败时不给可直接部署的目标（fail-closed）。
+				const notesSync: Record<string, string> = {};
+				if (config.coordinationRemote) {
+					for (const notesRef of [DEPLOY_IMPACT_NOTES_REF, GREEN_ATTESTATION_NOTES_REF]) {
+						notesSync[notesRef] = (
+							await syncNotesWithCoordinationRemote({ repoPath, notesRef, push: false })
+						).outcome;
+					}
+				}
+				const notesSynced = Object.values(notesSync).every((outcome) => outcome !== "unknown");
+				const plan = await planDeployBatch({
+					repoPath,
+					fromOid,
+					toOid,
+					requiredPlatformKeys: config.deployReadyPlatforms,
+				});
+				if (!notesSynced || !toInPublicBase) {
+					plan.requiresAgentReview = true;
+					plan.autoDeployableTargetOid = null;
+				}
+				return { baseRef, notesSync, notesSynced, toInPublicBase, plan };
+			}),
+		);
+
+	command
+		.command("coordination-status")
+		.description("查看私有协调仓上的绿水位、deploy-ready 与红灯认领（默认先联网取回）。")
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.option("--base-ref <name>", "base 分支，默认取仓库当前检出的分支。")
+		.option("--offline", "不联网，只读本机副本。", false)
+		.action(async (options: { repo?: string; baseRef?: string; offline?: boolean }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const repoPath = resolve(options.repo ?? process.cwd());
+				const baseRef = options.baseRef ?? (await inspectLocalBaseAgainstPublicRemote({ repoPath })).baseRef;
+				if (!baseRef) throw new Error("无法确定 base 分支，请用 --base-ref 指定。");
+				if (!options.offline) await fetchAllCoordinationRefs(repoPath);
+				const greens = await runGit(repoPath, [
+					"for-each-ref",
+					"--format=%(refname:lstrip=-1) %(objectname)",
+					`refs/kanban-coordination-remote/${baseRef}/green/`,
+				]);
+				return {
+					baseRef,
+					greenByPlatformKey: Object.fromEntries(
+						(greens.ok ? greens.stdout.split("\n").filter(Boolean) : []).map((line) => line.split(" ")),
+					),
+					deployReady: await readTrackedDeployReady(repoPath, baseRef),
+					redClaims: await listTrackedRedClaims(repoPath, baseRef),
+				};
+			}),
+		);
+}
+
+/** 任务 ID 只在工作区内唯一：未显式给出时，仅当声明的就是当前会话所属任务才采用会话的工作区。 */
+export function resolveDeclaringWorkspaceId(
+	options: { taskId?: string; workspaceId?: string },
+	env: NodeJS.ProcessEnv = process.env,
+): string | null {
+	const explicit = options.workspaceId?.trim();
+	if (explicit) return explicit;
+	// KANBAN_TASK_ID 是卡片 ID；KANBAN_HOOK_TASK_ID 是会话 ID，侧会话与交接后的主会话里两者不同。
+	const isOwnTask = Boolean(options.taskId) && options.taskId === env.KANBAN_TASK_ID?.trim();
+	return (isOwnTask && env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim()) || null;
+}
+
+async function resolveCommitOid(repoPath: string, rev: string): Promise<string> {
+	const resolved = await runGit(repoPath, ["rev-parse", "--verify", "--end-of-options", `${rev}^{commit}`]);
+	if (!resolved.ok || !resolved.stdout) throw new Error(`无法解析提交 ${rev}`);
+	return resolved.stdout;
+}
+
+/** 该仓库（按解析符号链接后的 git common dir 匹配全部登记目录）当前部署的源提交。 */
+async function readDeployedOidOfRepository(repoPath: string): Promise<string | null> {
+	const target = (await resolveRepositoryGitIdentity(repoPath))?.commonDirectory;
+	if (!target) return null;
+	for (const entry of await listWorkspaceIndexEntries()) {
+		const identity = await resolveRepositoryGitIdentity(entry.repoPath).catch(() => null);
+		if (identity?.commonDirectory !== target) continue;
+		const deployed = await readCurrentDeployedSourceCommitOfWorkspace(entry.workspaceId).catch(() => null);
+		if (deployed) return deployed;
+	}
+	return null;
+}
+
+/** 让 rebase/amend 把部署影响声明 notes 带到改写后的提交上（git 默认只改写 refs/notes/commits）。 */
+async function ensureDeployImpactNotesFollowRewrites(repoPath: string): Promise<void> {
+	const existing = await runGit(repoPath, ["config", "--local", "--get-all", "notes.rewriteRef"]);
+	const refs = existing.ok ? existing.stdout.split("\n").map((line) => line.trim()) : [];
+	if (refs.includes(DEPLOY_IMPACT_NOTES_REF)) return;
+	await runGit(repoPath, ["config", "--local", "--add", "notes.rewriteRef", DEPLOY_IMPACT_NOTES_REF]);
+}

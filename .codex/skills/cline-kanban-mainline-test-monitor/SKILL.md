@@ -29,7 +29,7 @@ npm run train:launchd -- status              # 检查本机 LaunchAgent 自动�
 1. **2/2 隔离排抖与静态阶段基线核验**：
    - 对失败测试文件逐一隔离复跑 2 次：**0/2 失败**判定 `suspected_flake_or_cross_file_pollution`（若位于 `runtime-integration-parallel` 建议移入 `test/runtime-integration-serial-files.ts`，**禁止归咎于原业务提交**）；**1/2 失败**判定 `intermittent_flake` 上报核查；**2/2 失败**判定 `deterministic_regression` 进入 `git bisect` 二分定位 `firstBadCommitSha`；遇到信号中断或基础设施异常按 fail-closed 直接上报。
    - 对静态阶段失败（`biome`/`typecheck`/`web:typecheck`）先校验前序绿基线再按阶段命令二分定位首坏提交。
-2. **多源责任归因**：按优先级依次检查：① 提交信息中的跨机 `Kanban-Origin-Instance-Id` / `Kanban-Origin-Task-Id` trailer；② 本机 `task-commit-integration-provenance.json` 的精确 SHA 与 `stablePatchId`；③ 退回 `commit_only`。
+2. **多源责任归因**：按优先级依次检查：① 提交信息中的跨机 `Kanban-Origin-Instance-Id` / `Kanban-Origin-Task-Id` trailer；② 本机 `task-commit-integration-provenance.json` 的精确 SHA 与 `stablePatchId`；③ 首坏提交带入的提交上的部署影响声明（声明完整且全部来自本机本工作区的同一任务时才用于认定责任，其余只作线索；写在归因报告旁的 `.deploy-impact.json`）；④ 退回 `commit_only`。
 
 ## 3. 选项 A 处置边界与自动调度闭环
 
