@@ -19,6 +19,7 @@ interface HookSnapshot {
 		text: string,
 		options?: { mode?: RuntimeTaskSessionMode; images?: RuntimeTaskImage[] },
 	) => Promise<boolean>;
+	showAcceptedMessage: (message: AgentConversationChatMessage | null) => void;
 }
 
 function createDeferred<T>() {
@@ -72,8 +73,9 @@ function HookHarness({
 			error: state.error,
 			isSending: state.isSending,
 			sendMessage: state.sendMessage,
+			showAcceptedMessage: state.showAcceptedMessage,
 		});
-	}, [onSnapshot, state.error, state.isSending, state.messages, state.sendMessage]);
+	}, [onSnapshot, state.error, state.isSending, state.messages, state.sendMessage, state.showAcceptedMessage]);
 
 	return null;
 }
@@ -103,6 +105,33 @@ describe("useAgentConversationChatSession", () => {
 			(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
 				previousActEnvironment;
 		}
+	});
+
+	it("受理后重读历史期间切到另一张卡，旧卡的消息不会混进来", async () => {
+		const snapshots: HookSnapshot[] = [];
+		const onSnapshot = (snapshot: HookSnapshot) => snapshots.push(snapshot);
+		const reread = createDeferred<AgentConversationChatMessage[] | null>();
+		let loadsOfFirstTask = 0;
+		const onLoadMessages = async (taskId: string) =>
+			taskId === "task-1" && ++loadsOfFirstTask > 1 ? await reread.promise : [];
+		const render = async (taskId: string) =>
+			await act(async () =>
+				root.render(<HookHarness taskId={taskId} onLoadMessages={onLoadMessages} onSnapshot={onSnapshot} />),
+			);
+		await render("task-1");
+		const showAcceptedOfFirstTask = snapshots.at(-1)?.showAcceptedMessage;
+		await act(async () => showAcceptedOfFirstTask?.(null));
+		expect(loadsOfFirstTask).toBe(2);
+		await render("task-2");
+		const message: AgentConversationChatMessage = {
+			id: "old",
+			role: "user",
+			content: "旧卡的消息",
+			createdAt: 1,
+		};
+		await act(async () => reread.resolve([message]));
+		await act(async () => showAcceptedOfFirstTask?.(message));
+		expect(snapshots.at(-1)?.messageIds).toEqual([]);
 	});
 
 	it("appends incoming stream messages and updates existing messages by id", async () => {

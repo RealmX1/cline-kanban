@@ -99,6 +99,20 @@ function replaceProjectionsOfCurrentWorkspace(
 	for (const taskId of changedTaskIds) {
 		emitTask(taskId);
 	}
+	if (changedTaskIds.size > 0) for (const observer of writeObservers) observer();
+}
+
+/** store 里现在装的是不是这个 workspace 的投影。taskId 会跨 workspace 撞号，按会话读取前先核对。 */
+export function isQueuedTaskPromptDeliveryProjectionStoreOwnedByWorkspace(workspaceId: string): boolean {
+	return projectionsWorkspaceId === workspaceId;
+}
+
+const writeObservers = new Set<StoreListener>();
+
+/** 任一会话的投影有变化时通知；供不绑定某个会话的消费者（例如送达核验）使用。 */
+export function observeQueuedTaskPromptDeliveryProjectionWrites(observer: StoreListener): () => void {
+	writeObservers.add(observer);
+	return () => writeObservers.delete(observer);
 }
 
 /** 切 workspace 时清空并换归属：此后只接受这个 workspace 的写入。null = 当前没有 workspace。 */

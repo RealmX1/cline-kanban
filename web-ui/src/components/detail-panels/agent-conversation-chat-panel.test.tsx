@@ -8,6 +8,8 @@ import {
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
 import type { RuntimeTaskHookActivity, RuntimeTaskSessionSummary } from "@/runtime/types";
+import { taskMessageDraftDelivery } from "@/state/task-message-draft-delivery";
+import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import { resetWorkspaceMetadataStore, setTaskWorkspaceSnapshot } from "@/stores/workspace-metadata-store";
 
 function createSummary(
@@ -124,6 +126,77 @@ describe("AgentConversationChatPanel", () => {
 			(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
 				previousActEnvironment;
 		}
+	});
+
+	it("切到另一张任务卡时，没发出的文字不会带过去，切回来仍在", async () => {
+		const renderTask = async (taskId: string) => {
+			await act(async () => {
+				renderPanel(
+					root,
+					<AgentConversationChatPanel
+						taskId={taskId}
+						summary={null}
+						onSendMessage={async () => ({ ok: true })}
+						onLoadMessages={async () => []}
+					/>,
+				);
+			});
+		};
+		const readComposerText = () => container.querySelector("textarea")?.value;
+		await renderTask("task-a");
+		const textarea = container.querySelector("textarea");
+		expect(textarea).not.toBeNull();
+		await act(async () => {
+			const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+			setValue?.call(textarea, "只写给任务 A 的话");
+			textarea?.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		expect(readComposerText()).toBe("只写给任务 A 的话");
+
+		await renderTask("task-b");
+		expect(readComposerText()).toBe("");
+
+		await renderTask("task-a");
+		expect(readComposerText()).toBe("只写给任务 A 的话");
+	});
+
+	it("绑定任务卡后，文字存进共享草稿，发送走共享投递", async () => {
+		const target = {
+			workspaceId: "ws",
+			taskId: "acp-shared-draft",
+			taskCreatedAtEpochMs: 1,
+			conversationSessionId: "acp-shared-draft",
+			taskTitle: "ACP 任务",
+		};
+		const sendSharedDraft = vi.spyOn(taskMessageDraftDelivery, "send").mockReturnValue(true);
+		const onSendMessage = vi.fn(async () => ({ ok: true }));
+		await act(async () => {
+			renderPanel(
+				root,
+				<AgentConversationChatPanel
+					taskId={target.taskId}
+					messageDraftTarget={target}
+					summary={null}
+					onSendMessage={onSendMessage}
+					onLoadMessages={async () => []}
+				/>,
+			);
+		});
+		const textarea = container.querySelector("textarea");
+		await act(async () => {
+			const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+			setValue?.call(textarea, "存进共享草稿");
+			textarea?.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		expect(taskMessageDraftSession.getView(target).text).toBe("存进共享草稿");
+		await act(async () => {
+			container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')?.click();
+		});
+		expect(sendSharedDraft).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ taskId: target.taskId }),
+			"immediate",
+		);
+		expect(onSendMessage).not.toHaveBeenCalled();
 	});
 
 	it("renders reasoning and tool messages with specialized UI", async () => {

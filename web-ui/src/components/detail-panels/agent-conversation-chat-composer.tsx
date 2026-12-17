@@ -1,4 +1,14 @@
-import { AlertTriangle, ArrowBigUp, Command, Paperclip, Pause, SendHorizontal } from "lucide-react";
+import {
+	AlertTriangle,
+	ArrowBigUp,
+	Clock,
+	Command,
+	Maximize2,
+	Minimize2,
+	Paperclip,
+	Pause,
+	SendHorizontal,
+} from "lucide-react";
 import {
 	type ClipboardEvent,
 	type DragEvent,
@@ -72,6 +82,8 @@ export function AgentConversationChatComposer({
 	attachmentWarningMessage = null,
 	workspaceId = null,
 	targetAgentId = null,
+	canEdit = canSend,
+	onSendAfterAgentTurn,
 }: {
 	taskId: string;
 	// 递增即表示「请把键盘焦点接过去」。key 不变就不重跑，所以不会重复抢焦；
@@ -95,7 +107,15 @@ export function AgentConversationChatComposer({
 	attachmentWarningMessage?: string | null;
 	workspaceId?: string | null;
 	targetAgentId?: RuntimeAgentId | null;
+	// 能不能打字与能不能发送分开：消息还在加载、上一条还在发时照样可以写。
+	canEdit?: boolean;
+	// 给出时，agent 正在跑的这一轮里多一个「本轮结束后发」。
+	onSendAfterAgentTurn?: () => void;
 }): ReactElement {
+	const [isTall, setIsTall] = useState(false);
+	const maxTextareaHeight = isTall
+		? Math.max(AGENT_CONVERSATION_CHAT_COMPOSER_MAX_HEIGHT, Math.round(window.innerHeight * 0.55))
+		: AGENT_CONVERSATION_CHAT_COMPOSER_MAX_HEIGHT;
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const latestImagesRef = useRef(images);
 	latestImagesRef.current = images;
@@ -171,10 +191,10 @@ export function AgentConversationChatComposer({
 			return;
 		}
 		textarea.style.height = "auto";
-		textarea.style.height = `${Math.min(textarea.scrollHeight, AGENT_CONVERSATION_CHAT_COMPOSER_MAX_HEIGHT)}px`;
-		textarea.style.overflowY =
-			textarea.scrollHeight > AGENT_CONVERSATION_CHAT_COMPOSER_MAX_HEIGHT ? "auto" : "hidden";
-	}, [draft]);
+		const contentHeight = textarea.scrollHeight;
+		textarea.style.height = `${isTall ? maxTextareaHeight : Math.min(contentHeight, maxTextareaHeight)}px`;
+		textarea.style.overflowY = contentHeight > maxTextareaHeight ? "auto" : "hidden";
+	}, [draft, isTall, maxTextareaHeight]);
 
 	useEffect(() => {
 		if (!canSend) {
@@ -468,10 +488,10 @@ export function AgentConversationChatComposer({
 						setCursorIndex(event.currentTarget.selectionStart ?? event.currentTarget.value.length)
 					}
 					placeholder={placeholder}
-					disabled={!canSend}
+					disabled={!canEdit}
 					rows={1}
 					className="w-full min-h-6 resize-none bg-transparent p-0 text-sm leading-5 text-text-primary placeholder:text-text-tertiary focus:outline-none disabled:opacity-50"
-					style={{ maxHeight: AGENT_CONVERSATION_CHAT_COMPOSER_MAX_HEIGHT }}
+					style={{ maxHeight: maxTextareaHeight }}
 				/>
 			</InlineCompletionPicker>
 			{images.length > 0 ? (
@@ -514,6 +534,26 @@ export function AgentConversationChatComposer({
 			</div>
 			<div className="mt-2 flex min-w-0 items-center gap-2">
 				<div className="ml-auto flex shrink-0 items-center gap-2">
+					<Button
+						variant="ghost"
+						size="sm"
+						icon={isTall ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+						aria-label={isTall ? "缩小输入区" : "放大输入区"}
+						title={isTall ? "缩小输入区" : "放大输入区"}
+						onClick={() => setIsTall(!isTall)}
+					/>
+					{onSendAfterAgentTurn && canCancel ? (
+						<Button
+							size="sm"
+							icon={<Clock size={13} />}
+							// 排队投递只带文字，有图片时禁用，免得图片悄悄留下。
+							disabled={!canEdit || draft.trim().length === 0 || images.length > 0}
+							title={images.length > 0 ? "带图片的消息只能立即发送" : "先排队，等 agent 这一轮停下再送达"}
+							onClick={onSendAfterAgentTurn}
+						>
+							本轮结束后发
+						</Button>
+					) : null}
 					{showModeToggle ? (
 						<Tooltip
 							side="top"

@@ -33,9 +33,10 @@ export async function fetchTaskPromptDeliveryHistory(
 export async function mutateTaskPromptDeliveryQueue(
 	workspaceId: string,
 	mutation: QueuedTaskPromptDeliveryMutation,
+	signal?: AbortSignal,
 ): Promise<RuntimeTaskPromptDeliveryQueueMutateResponse> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);
-	return await trpcClient.runtime.mutateTaskPromptDeliveryQueue.mutate({ mutation });
+	return await trpcClient.runtime.mutateTaskPromptDeliveryQueue.mutate({ mutation }, { signal });
 }
 
 // 正文入队即冻结。多行同时准备复制时共用一次快照读取，随后展开与复制都复用原文。

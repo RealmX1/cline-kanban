@@ -60,6 +60,7 @@ import {
 	startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime,
 	updateTaskCardFieldValuesThroughRuntime,
 } from "@/state/task-card-action-commands-for-any-workspace";
+import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import { recordWebUiBoardMutationInitiatorForTaskCardsChangedBetweenBoards } from "@/state/web-ui-board-mutation-initiator-records-pending-until-successful-save-state";
 import { toTelemetrySelectedAgentId, trackTaskCreated } from "@/telemetry/events";
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
@@ -2099,6 +2100,15 @@ export function useTaskEditor({
 	const handleTaskEditorCreationCardPersisted = useCallback(
 		(workspaceId: string, card: BoardCard, suggestTitle: boolean) => {
 			writeMostRecentlyUsedTaskCreateBaseRefForProject(workspaceId, card.baseRef);
+			taskMessageDraftSession.recordTaskCreated(
+				{
+					workspaceId,
+					taskId: card.id,
+					taskCreatedAtEpochMs: card.createdAt,
+					conversationSessionId: card.id,
+				},
+				card.title,
+			);
 			if (workspaceId !== currentProjectId) onTaskCardsCreatedInOtherProject?.(workspaceId, 1);
 			if (suggestTitle) {
 				void showUnconfiguredTaskNamingNotice();

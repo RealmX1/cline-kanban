@@ -37,6 +37,7 @@ import {
 	TaskCardActionToolbar,
 } from "@/components/task-card-action-toolbar";
 import { TaskCardCornerStatusIndicators } from "@/components/task-card-corner-status-indicators";
+import { TaskMessageDraftBadge } from "@/components/task-message-draft/task-message-draft-badge";
 import { TaskPromptSubmissionAcceptanceNotice } from "@/components/task-prompt-submission-acceptance-notice";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -354,6 +355,11 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							data-task-card-status-notices=""
 							className="pointer-events-none relative flex flex-wrap gap-1 text-[10px] leading-snug text-text-secondary empty:hidden"
 						>
+							<TaskMessageDraftBadge
+								workspaceId={workspaceId}
+								taskId={entry.taskId}
+								taskCreatedAtEpochMs={entry.createdAt}
+							/>
 							{movedOutTransfer ? (
 								<CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice transfer={movedOutTransfer} />
 							) : null}

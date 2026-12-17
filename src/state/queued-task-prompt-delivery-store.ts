@@ -72,6 +72,7 @@ import { lockedFileSystem } from "../fs/locked-file-system";
 import { mirrorProgrammaticInjectionQueueTransitionsIntoInjectionLedger } from "./mirror-queued-programmatic-injection-outcomes-into-injection-ledger";
 import {
 	appendQueuedTaskPromptDeliveryHistoryRecords,
+	findQueuedTaskPromptDeliveryHistoryRecord,
 	resolveQueuedTaskPromptDeliveryHistoryArchiveReason,
 } from "./queued-task-prompt-delivery-history-archive";
 import { getThisRuntimeProcessInstanceId } from "./runtime-process-instance-heartbeat-registry";
@@ -742,12 +743,15 @@ export function collectQueuedTaskPromptDeliveryEntriesLeavingHotFile(
 	return leaving;
 }
 
+type MaybePromise<T> = T | Promise<T>;
+
 export async function updateWorkspaceQueuedTaskPromptDeliveriesUnderLock<TResult>(
 	workspaceId: string,
-	transform: (current: WorkspaceQueuedTaskPromptDeliverySnapshot) => {
+	// 可以异步：登记去重要在同一把锁里查归档，免得条目恰好在查询与写入之间离开热文件。
+	transform: (current: WorkspaceQueuedTaskPromptDeliverySnapshot) => MaybePromise<{
 		next: WorkspaceQueuedTaskPromptDeliverySnapshot;
 		result: TResult;
-	},
+	}>,
 	nowEpochMs: number,
 	quarantineDiscriminator: string,
 ): Promise<{ snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot; result: TResult }> {
@@ -755,7 +759,7 @@ export async function updateWorkspaceQueuedTaskPromptDeliveriesUnderLock<TResult
 	const { before, after, result } = await lockedFileSystem.withLock({ path: queuePath, type: "file" }, async () => {
 		await assertWorkspaceBackgroundStateWritesAreAllowed(workspaceId);
 		const currentRead = await readWorkspaceQueuedTaskPromptDeliveryFile(workspaceId);
-		const { next, result } = transform(currentRead.snapshot);
+		const { next, result } = await transform(currentRead.snapshot);
 		if (next === currentRead.snapshot) return { before: currentRead.snapshot, after: currentRead.snapshot, result };
 		if (currentRead.filePresentButUnreadable)
 			await quarantineUnreadableQueueFileBeforeOverwrite(queuePath, nowEpochMs, quarantineDiscriminator);
@@ -816,7 +820,14 @@ export async function mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCre
 }> {
 	const { snapshot, result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		workspaceId,
-		(current) => {
+		async (current) => {
+			// 同一标识已经结案并归档：这是迟到的重发，再排一次就会送达两遍。
+			if (
+				mutation.kind === "enqueue_prompt_for_delivery_after_current_turn" &&
+				!getTaskEntries(current, mutation.taskId).some((entry) => entry.queueEntryId === mutation.queueEntryId) &&
+				(await findQueuedTaskPromptDeliveryHistoryRecord(workspaceId, mutation.taskId, mutation.queueEntryId))
+			)
+				return { next: current, result: [] };
 			const next = applyQueuedTaskPromptDeliveryMutation(current, mutation, nowEpochMs);
 			const queueEntryIdsBeforeMutation = new Set(
 				(current.entriesByTaskId[mutation.taskId] ?? []).map((entry) => entry.queueEntryId),

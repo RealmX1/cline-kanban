@@ -548,6 +548,10 @@ import {
 	runtimeWorktreeEnsureRequestSchema,
 	runtimeWorktreeEnsureResponseSchema,
 	TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+	taskMessageDraftListRequestSchema,
+	taskMessageDraftListResponseSchema,
+	taskMessageDraftSaveRequestSchema,
+	taskMessageDraftSaveResponseSchema,
 } from "../core/api-contract";
 import {
 	backlogTaskStartReadinessAssessmentRequestSchema,
@@ -991,6 +995,7 @@ import {
 	readPersistentAgentPromptImageAttachments,
 	savePersistentAgentPromptImageAttachments,
 } from "../state/persistent-agent-prompt-image-attachments";
+import { taskMessageDraftStore } from "../state/task-message-draft-store";
 import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import type { TaskCommandExecutionService } from "../task-command-execution/task-command-execution-service";
 import type { TaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
@@ -4812,6 +4817,18 @@ const runtimeApplicationGlobalMarkdownDraftProcedureRouter = t.router({
 		.mutation(({ input }) => globalMarkdownDraftStore.delete(input)),
 });
 
+// 写给任务卡的消息草稿存在浏览器正在连接的这台实例上，不对来访实例开放。
+const runtimeApplicationTaskMessageDraftProcedureRouter = t.router({
+	list: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(taskMessageDraftListRequestSchema)
+		.output(taskMessageDraftListResponseSchema)
+		.query(({ input }) => taskMessageDraftStore.list(input.knownRevision)),
+	save: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(taskMessageDraftSaveRequestSchema)
+		.output(taskMessageDraftSaveResponseSchema)
+		.mutation(({ input }) => taskMessageDraftStore.save(input)),
+});
+
 // 保留具名子路由类型，避免新契约使声明输出超过 TypeScript 的序列化长度上限。
 // 跨实例认领的所属实例侧（迁出）。对端接口只由来访实例的 runtime 认领作业直接调用：分类表里是 peer_runtime_direct，
 // 聚合方永不转发，所以来访实例上的浏览器与 CLI 都打不到这里。处理函数一律要求来访身份；所属用户的取消另走本机接口。
@@ -5275,6 +5292,7 @@ const runtimeApplicationSubscriptionQuotaPeerProcedureRouter = t.router({
 type RuntimeAppRouterProcedureRecord = {
 	agentSystemPrompt: typeof runtimeApplicationAgentSystemPromptRouter;
 	globalMarkdownDraft: typeof runtimeApplicationGlobalMarkdownDraftProcedureRouter;
+	taskMessageDraft: typeof runtimeApplicationTaskMessageDraftProcedureRouter;
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
 	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
@@ -5302,6 +5320,7 @@ type RuntimeAppRouterProcedureRecord = {
 const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	agentSystemPrompt: runtimeApplicationAgentSystemPromptRouter,
 	globalMarkdownDraft: runtimeApplicationGlobalMarkdownDraftProcedureRouter,
+	taskMessageDraft: runtimeApplicationTaskMessageDraftProcedureRouter,
 	taskCommandExecution: runtimeApplicationTaskCommandExecutionProcedureRouter,
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
 	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,

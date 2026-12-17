@@ -1102,19 +1102,23 @@ export type InactivityReclaimedAgentSessionWakeIneligibilityReason =
 	| "no_reclamation_record_for_current_incarnation"
 	| "reclaimed_for_reason_other_than_response_generation_grace_period"
 	| "reclamation_not_confirmed_clean"
-	| "awaiting_modal_user_decision";
+	| "awaiting_modal_user_decision"
+	| "agent_session_never_launched";
 
 export type InactivityReclaimedAgentSessionWakeEligibility =
 	| { eligible: true }
 	| { eligible: false; reason: InactivityReclaimedAgentSessionWakeIneligibilityReason };
 
-// 唤醒入口的会话层判据有两档：
+// 唤醒入口的会话层判据有三档：
 //   - clean_inactivity_reclamation：普通主会话与空闲投递队列。只唤醒上面那一种干净回收。
 //   - any_non_live_session：即时消息发往协作会话或交接后的主会话。沿用这条路径一直以来的范围——不在跑、
 //     没停在模态待答就唤醒（崩溃、Kanban 重启后的会话也在内）；任务级执行资格与另一档相同。
+//   - any_non_live_session_on_human_message：用户自己点发送、会话却不在跑。启动过的会话都可唤醒，停在模态待答上
+//     也可以（回收后选择器已不在，这条消息就是用户的答复）；从没启动过的会话没有对话可续，不在此列。
 export type ProgrammaticMessageDeliveryWakeSessionEligibilityMode =
 	| "clean_inactivity_reclamation"
-	| "any_non_live_session";
+	| "any_non_live_session"
+	| "any_non_live_session_on_human_message";
 
 // 唤醒入口（runtime-api）的结果。ineligible 在会话层原因之外，还有任务层执行资格的几种原因。
 export type InactivityReclaimedTaskSessionProgrammaticWakeOutcome =
@@ -1160,8 +1164,12 @@ export function isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(
 export function resolveInactivityReclaimedAgentSessionWakeEligibility(
 	summary: RuntimeTaskSessionSummary,
 	mode: ProgrammaticMessageDeliveryWakeSessionEligibilityMode = "clean_inactivity_reclamation",
-	// 调用方读卡后给出的会话层事实（见 isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch）。
-	context: { peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: boolean } = {},
+	context: {
+		// 调用方读卡后给出的会话层事实（见 isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch）。
+		peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: boolean;
+		// 卡上有启动成功的记录：runtime 重启后摘要会退化，这时只剩它能证明启动过。
+		hostCardRecordsMainSessionLaunch?: boolean;
+	} = {},
 ): InactivityReclaimedAgentSessionWakeEligibility {
 	const facets = resolveSessionFacets(summary);
 	if (summary.pid !== null || facets.liveness === "live") {
@@ -1192,7 +1200,22 @@ export function resolveInactivityReclaimedAgentSessionWakeEligibility(
 			return { eligible: false, reason: "reclamation_not_confirmed_clean" };
 		}
 	}
-	if (facets.userTurnKind !== null && MODAL_USER_DECISION_TURN_KINDS.has(facets.userTurnKind)) {
+	if (
+		mode === "any_non_live_session_on_human_message" &&
+		!context.peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch &&
+		!context.hostCardRecordsMainSessionLaunch &&
+		!hasAgentSessionSummaryPriorConversationEvidence(summary) &&
+		// 运行代际只在进程拉起成功后写入，重启对账不清它。
+		!summary.runtimeSessionIncarnationId
+	) {
+		return { eligible: false, reason: "agent_session_never_launched" };
+	}
+	// 会话停在问题、计划或授权上时，程序不得替人越过；真人自己发来的消息就是他的决定。
+	if (
+		mode !== "any_non_live_session_on_human_message" &&
+		facets.userTurnKind !== null &&
+		MODAL_USER_DECISION_TURN_KINDS.has(facets.userTurnKind)
+	) {
 		return { eligible: false, reason: "awaiting_modal_user_decision" };
 	}
 	return { eligible: true };
