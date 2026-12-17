@@ -93,6 +93,17 @@ export function buildTaskMessageDispatchPreview(text: string): string {
 	return text.replace(/\s+/g, " ").trim().slice(0, DISPATCH_PREVIEW_MAX_LENGTH);
 }
 
+/** 不会再自动推进、要用户来处理的消息。 */
+export function isTaskMessageAwaitingUserDecision({ phase }: TaskMessageDraftOutgoingMessage): boolean {
+	return phase === "outcome_unknown" || phase === "not_delivered";
+}
+
+/** 没送达的文字放回输入框之后的正文：期间又写了新内容时接在前面，两段都保留。放不下返回 null，绝不截断。 */
+export function joinReturnedTaskMessageText(returnedText: string, currentText: string): string | null {
+	const joinedText = currentText.trim().length === 0 ? returnedText : `${returnedText}\n\n${currentText}`;
+	return joinedText.length > TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH ? null : joinedText;
+}
+
 function contentToPush(draft: LocalTaskMessageDraft): TaskMessageDraftContent {
 	// 冲突未决时不推正文：运行时继续保留另一处那份，本机这份留在浏览器，两份都不丢。
 	return draft.conflictingText === null ? draft.content : { ...draft.content, text: draft.conflictingText };
@@ -343,29 +354,31 @@ export class TaskMessageDraftSession {
 		);
 	};
 
-	/** 确定没有送达：文字放回输入框。期间又写了新内容时接在前面，两段都保留。 */
-	returnToEditor = (key: TaskMessageDraftKey, deliveryRequestId: string, reason: string): void => {
+	/** 确定没有送达：文字放回输入框。放不下就标成「没有送达」留在列表里。reason 为 null 表示用户自己要放回。 */
+	returnToEditor = (key: TaskMessageDraftKey, deliveryRequestId: string, reason: string | null): void => {
+		const serializedKey = serializeTaskMessageDraftKey(key);
 		const message = this.getOutgoingMessage(key, deliveryRequestId);
 		if (!message) return;
-		const currentText = this.drafts.get(serializeTaskMessageDraftKey(key))?.content.text ?? "";
-		if (message.text.length + currentText.length + 2 > TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH) {
-			// 接起来放不下时绝不截断：留在待处理列表里，用户清出输入框后会自动放回。
-			this.updateOutgoingMessage(key, deliveryRequestId, {
-				phase: "outcome_unknown",
-				note: `${reason} 输入框里放不下这段文字，先留在这里。`,
-			});
+		const currentText = this.drafts.get(serializedKey)?.content.text ?? "";
+		const joinedText = joinReturnedTaskMessageText(message.text, currentText);
+		if (joinedText === null) {
+			if (reason !== null)
+				this.updateOutgoingMessage(key, deliveryRequestId, {
+					phase: "not_delivered",
+					note: `${reason} 输入框里放不下这段文字，先留在这里；清出输入框后可以放回。`,
+				});
 			return;
 		}
 		this.edit(
 			key,
 			(content) => ({
 				...content,
-				text: content.text.trim().length === 0 ? message.text : `${message.text}\n\n${content.text}`,
+				text: joinedText,
 				outgoingMessages: content.outgoingMessages.filter(
 					(candidate) => candidate.deliveryRequestId !== deliveryRequestId,
 				),
 			}),
-			{ notice: { tone: "danger", message: reason }, saveDelayMs: 0 },
+			{ notice: reason === null ? null : { tone: "danger", message: reason }, saveDelayMs: 0 },
 		);
 	};
 
@@ -404,15 +417,16 @@ export class TaskMessageDraftSession {
 		const current = this.syncFromStorage(serializedKey) ?? seenByUser;
 		const changedContent = change(seenByUser.content);
 		const next: LocalTaskMessageDraft = { ...current, content: changedContent };
+		if (options.conflictingText !== undefined) next.conflictingText = options.conflictingText;
 		if (current !== seenByUser) {
 			// 用户是在旧的那一版上改的：两边的改动都要留下。
 			const merged = mergeTaskMessageDraftContent(seenByUser.content, changedContent, current.content);
 			next.content = merged.content;
-			next.conflictingText = merged.conflictingText ?? current.conflictingText;
+			// 解决旧冲突时另一页又改了正文，是一个新的冲突，不能跟着旧的一起清掉。
+			next.conflictingText = merged.conflictingText ?? next.conflictingText;
 		}
 		next.content = withinContractLimits(next.content);
 		if (options.notice !== undefined) next.notice = options.notice;
-		if (options.conflictingText !== undefined) next.conflictingText = options.conflictingText;
 		this.commit(serializedKey, next);
 		if (isDirty(next)) this.scheduleSave(serializedKey, options.saveDelayMs ?? SAVE_DEBOUNCE_MS);
 	}
@@ -643,6 +657,8 @@ export class TaskMessageDraftSession {
 								: { version: response.document.version, content: contentOfDocument(response.document) },
 						unacknowledgedSaveIds: latest.unacknowledgedSaveIds.filter((candidate) => candidate !== saveId),
 					});
+			} else if (latest && latest.base?.version !== draft.base?.version) {
+				// 等答复期间另一标签页已经换了基准：这份冲突答复说的是更早的情况，照它对齐会退回旧版。按新基准重存即可。
 			} else if (response.currentDocument) {
 				this.rebaseOnto(serializedKey, response.currentDocument);
 			} else if (latest) {
@@ -711,7 +727,7 @@ export class TaskMessageDraftSession {
 			const taskIdentity = serializeTaskIdentity(key.workspaceId, key.taskId, key.taskCreatedAtEpochMs);
 			const current = this.indicators.get(taskIdentity);
 			if (current === "needs_attention") continue;
-			if (outgoingMessages.some((message) => message.phase === "outcome_unknown"))
+			if (outgoingMessages.some(isTaskMessageAwaitingUserDecision))
 				this.indicators.set(taskIdentity, "needs_attention");
 			else if (text.trim().length > 0) this.indicators.set(taskIdentity, "unsent_text");
 			else if (outgoingMessages.length > 0 && current === undefined)

@@ -105,6 +105,8 @@ export interface AgentConversationChatPanelProps {
 	isReadOnly?: boolean;
 	readOnlyNotice?: string | null;
 	readOnlyNoticeAction?: React.ReactNode;
+	// 非空时仍可写草稿，只是不能发送（例如任务还没开始）。
+	sendBlockedReason?: string | null;
 }
 
 export const AgentConversationChatPanel = React.forwardRef<
@@ -147,6 +149,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		isReadOnly = false,
 		readOnlyNotice = null,
 		readOnlyNoticeAction = null,
+		sendBlockedReason = null,
 	},
 	ref,
 ): ReactElement {
@@ -500,7 +503,17 @@ export const AgentConversationChatPanel = React.forwardRef<
 				</div>
 			) : (
 				<div className="px-2 py-3">
-					<TaskMessageDraftStatus draft={messageDraft} showsSyncWarning className="mb-2 px-1" />
+					<TaskMessageDraftStatus
+						draft={messageDraft}
+						sendBlockedReason={sendBlockedReason}
+						showsSyncWarning
+						className="mb-2 px-1"
+					/>
+					{sendBlockedReason ? (
+						<p role="status" className="m-0 mb-2 px-1 text-[11px] leading-snug text-status-orange">
+							{sendBlockedReason}
+						</p>
+					) : null}
 					<AgentConversationChatComposer
 						taskId={taskId}
 						shortcutInputFocusHandleRef={composerShortcutInputFocusHandleRef}
@@ -513,10 +526,12 @@ export const AgentConversationChatPanel = React.forwardRef<
 						mode={mode}
 						onModeChange={handleModeChange}
 						showModeToggle={showComposerModeToggle}
-						canSend={canSend && messageDraft.conflictingText === null}
+						canSend={canSend && sendBlockedReason === null && messageDraft.conflictingText === null}
 						canEdit={canEdit}
 						onSendAfterAgentTurn={
-							messageDraft.conflictingText === null ? handleSendDraftAfterAgentTurn : undefined
+							sendBlockedReason === null && messageDraft.conflictingText === null
+								? handleSendDraftAfterAgentTurn
+								: undefined
 						}
 						canCancel={canCancel}
 						onSend={handleComposerSend}

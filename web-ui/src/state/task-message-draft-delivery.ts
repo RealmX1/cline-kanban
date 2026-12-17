@@ -13,6 +13,7 @@ import {
 } from "@/runtime/task-message-delivery-transport";
 import type { RuntimeTaskChatMessage } from "@/runtime/types";
 import {
+	isTaskMessageAwaitingUserDecision,
 	serializeTaskMessageDraftKey,
 	type TaskMessageDraftSession,
 	taskMessageDraftSession,
@@ -88,7 +89,10 @@ export class TaskMessageDraftDelivery {
 	cancel = async (key: TaskMessageDraftKey, deliveryRequestId: string): Promise<TaskMessageCancelOutcome> => {
 		const message = this.session.getOutgoingMessage(key, deliveryRequestId);
 		if (!message) return "unconfirmed";
-		const outcome = await this.transport.cancel(this.buildRequest(key, message), message.strategy);
+		// 撤回请求断网或超时：不知道拦没拦下，按没能确认处理，接着核对。
+		const outcome = await this.transport
+			.cancel(this.buildRequest(key, message), message.strategy)
+			.catch(() => "unconfirmed" as const);
 		if (outcome === "cancelled") this.session.returnToEditor(key, deliveryRequestId, "已取消发送，文字放回输入框。");
 		else this.runningDeliveries.get(deliveryRequestId)?.wake();
 		return outcome;
@@ -99,10 +103,16 @@ export class TaskMessageDraftDelivery {
 		this.session.completeDelivery(key, deliveryRequestId);
 	};
 
-	/** 用户在「可能已送达」时明确要求再发一次：这是一条新的投递，换新标识。 */
+	/** 没送达、当时放不下的文字，用户腾出输入框后放回去；仍放不下就保持原样。 */
+	putBackIntoEditor = (key: TaskMessageDraftKey, deliveryRequestId: string): void => {
+		if (this.session.getOutgoingMessage(key, deliveryRequestId)?.phase === "not_delivered")
+			this.session.returnToEditor(key, deliveryRequestId, null);
+	};
+
+	/** 用户在「可能已送达」或「没有送达」时明确要求再发一次：这是一条新的投递，换新标识。 */
 	resendAsNewDelivery = (key: TaskMessageDraftKey, deliveryRequestId: string): void => {
 		const message = this.session.getOutgoingMessage(key, deliveryRequestId);
-		if (message?.phase !== "outcome_unknown") return;
+		if (!message || !isTaskMessageAwaitingUserDecision(message)) return;
 		const replacementId = createUuid();
 		this.clearedToSend.add(replacementId);
 		this.session.updateOutgoingMessage(key, deliveryRequestId, {
@@ -159,7 +169,7 @@ export class TaskMessageDraftDelivery {
 				.some(
 					(other) =>
 						other.message.strategy === "immediate" &&
-						other.message.phase !== "outcome_unknown" &&
+						!isTaskMessageAwaitingUserDecision(other.message) &&
 						other.message.submittedAtEpochMs < message.submittedAtEpochMs &&
 						serializeTaskMessageDraftKey(other.key) === serializeTaskMessageDraftKey(key),
 				)
@@ -204,7 +214,7 @@ export class TaskMessageDraftDelivery {
 		for (;;) {
 			// 每一步都重读：别的标签页或设备可能已经得出结论。
 			const message = this.session.getOutgoingMessage(key, deliveryRequestId);
-			if (!message) return;
+			if (!message || message.phase === "not_delivered") return;
 			const request = this.buildRequest(key, message);
 			const ageMs = Date.now() - message.submittedAtEpochMs;
 			const maySendAutomatically = message.phase === "submitting" && ageMs < AUTOMATIC_RESEND_WINDOW_MS;

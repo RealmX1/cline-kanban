@@ -6774,8 +6774,9 @@ export const taskMessageDraftOutgoingMessageSchema = z.object({
 	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
 	strategy: z.enum(["immediate", "after_agent_turn"]),
 	submittedAtEpochMs: z.number(),
-	// submitting：请求还没拿到答复；accepted：所属实例已受理，等送达证据；outcome_unknown：可能已送达，等用户决定。
-	phase: z.enum(["submitting", "accepted", "outcome_unknown"]),
+	// submitting：请求还没拿到答复；accepted：所属实例已受理，等送达证据；outcome_unknown：可能已送达，等用户决定；
+	// not_delivered：确定没送达，但输入框里放不下，先留在列表里等用户放回。
+	phase: z.enum(["submitting", "accepted", "outcome_unknown", "not_delivered"]),
 	note: z.string().max(TASK_MESSAGE_DRAFT_NOTE_MAX_LENGTH).nullable(),
 });
 export type TaskMessageDraftOutgoingMessage = z.infer<typeof taskMessageDraftOutgoingMessageSchema>;

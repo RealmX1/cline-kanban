@@ -1552,4 +1552,30 @@ describe("AgentConversationChatPanel", () => {
 		expect(onSendMessage).toHaveBeenCalledWith("task-1", "Ship it", { mode: "act" });
 		expect(container.textContent).not.toContain("Choose a Cline provider");
 	});
+
+	it("任务不能发送时说明原因并禁用发送，草稿仍可改", async () => {
+		await act(async () => {
+			renderPanel(
+				root,
+				<AgentConversationChatPanel
+					taskId="task-1"
+					summary={createSummary("idle", null, { agentId: "omp" })}
+					workspaceId="workspace-1"
+					sendBlockedReason="任务还没开始，启动后才能发送"
+					onLoadMessages={async () => []}
+					onSendMessage={vi.fn()}
+				/>,
+			);
+			await Promise.resolve();
+		});
+		expect(container.textContent).toContain("任务还没开始");
+		const textarea = container.querySelector("textarea");
+		expect(textarea?.disabled).toBe(false);
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(textarea, "先写着");
+			textarea?.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		expect(textarea?.value).toBe("先写着");
+		expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')?.disabled).toBe(true);
+	});
 });

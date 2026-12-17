@@ -20,6 +20,7 @@ export interface TaskMessageDraftController extends TaskMessageDraftView {
 	send: (strategy: TaskMessageDraftOutgoingMessage["strategy"]) => boolean;
 	cancelDelivery: (deliveryRequestId: string) => Promise<TaskMessageCancelOutcome>;
 	confirmDelivered: (deliveryRequestId: string) => void;
+	putBackIntoEditor: (deliveryRequestId: string) => void;
 	resendAsNewDelivery: (deliveryRequestId: string) => void;
 	resolveConflict: (choice: "keep_this" | "use_other" | "keep_both") => void;
 	dismissNotice: () => void;
@@ -57,6 +58,9 @@ export function useTaskMessageDraft(target: TaskMessageDraftTarget | null): Task
 				key === null ? "unconfirmed" : await taskMessageDraftDelivery.cancel(key, deliveryRequestId),
 			confirmDelivered: (deliveryRequestId) => {
 				if (key) taskMessageDraftDelivery.confirmDelivered(key, deliveryRequestId);
+			},
+			putBackIntoEditor: (deliveryRequestId) => {
+				if (key) taskMessageDraftDelivery.putBackIntoEditor(key, deliveryRequestId);
 			},
 			resendAsNewDelivery: (deliveryRequestId) => {
 				if (key) taskMessageDraftDelivery.resendAsNewDelivery(key, deliveryRequestId);

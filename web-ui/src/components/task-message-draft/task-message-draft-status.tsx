@@ -6,9 +6,11 @@ import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { type TaskMessageDraftController, useTaskMessageDeliveryProgress } from "@/hooks/use-task-message-draft";
 import type { TaskMessageCancelOutcome } from "@/runtime/task-message-delivery-transport";
+import { isTaskMessageAwaitingUserDecision, joinReturnedTaskMessageText } from "@/state/task-message-draft-session";
 
 function describeOutgoingPhase(message: TaskMessageDraftOutgoingMessage): string {
 	if (message.phase === "outcome_unknown") return "不确定是否送达";
+	if (message.phase === "not_delivered") return "没有送达";
 	if (message.strategy === "after_agent_turn" && message.phase === "accepted") return "已排队，本轮结束后发";
 	return message.phase === "accepted" ? "等待送达确认" : "正在发送";
 }
@@ -32,8 +34,10 @@ function TaskMessageOutgoingRow({
 }): ReactElement {
 	const progress = useTaskMessageDeliveryProgress(message.deliveryRequestId);
 	const [cancelState, setCancelState] = useState<CancelState>("idle");
-	const isOutcomeUnknown = message.phase === "outcome_unknown";
-	const detail = isOutcomeUnknown
+	const needsUserDecision = isTaskMessageAwaitingUserDecision(message);
+	const isNotDelivered = message.phase === "not_delivered";
+	const fitsBackIntoEditor = joinReturnedTaskMessageText(message.text, draft.text) !== null;
+	const detail = needsUserDecision
 		? message.note
 		: (CANCEL_OUTCOME_WORDING[cancelState] ??
 			(message.phase === "accepted" && message.strategy === "immediate" && terminalInputBoxOccupiedNotice
@@ -44,7 +48,7 @@ function TaskMessageOutgoingRow({
 			data-task-message-outgoing-phase={message.phase}
 			className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-text-secondary"
 		>
-			{isOutcomeUnknown ? (
+			{needsUserDecision ? (
 				<AlertTriangle size={12} className="shrink-0 text-status-orange" />
 			) : message.strategy === "after_agent_turn" && message.phase === "accepted" ? (
 				// 排队可能等很久，不用常驻旋转的图标。
@@ -52,7 +56,7 @@ function TaskMessageOutgoingRow({
 			) : (
 				<Spinner size={12} className="shrink-0" />
 			)}
-			<span className={cn("shrink-0", isOutcomeUnknown && "text-status-orange")}>
+			<span className={cn("shrink-0", needsUserDecision && "text-status-orange")}>
 				{describeOutgoingPhase(message)}
 			</span>
 			<span className="min-w-0 flex-1 basis-32 truncate text-text-primary" title={message.text}>
@@ -75,24 +79,39 @@ function TaskMessageOutgoingRow({
 					撤回
 				</Button>
 			) : null}
-			{isOutcomeUnknown ? (
+			{needsUserDecision ? (
 				<>
-					<Button
-						size="xs"
-						className="max-md:min-h-11 max-md:px-2"
-						onClick={() => draft.confirmDelivered(message.deliveryRequestId)}
-					>
-						会话里已有，清除
-					</Button>
+					{isNotDelivered ? (
+						<Button
+							size="xs"
+							className="max-md:min-h-11 max-md:px-2"
+							disabled={!fitsBackIntoEditor}
+							title={fitsBackIntoEditor ? undefined : "输入框里放不下，先发出或清掉现有内容"}
+							onClick={() => draft.putBackIntoEditor(message.deliveryRequestId)}
+						>
+							放回输入框
+						</Button>
+					) : (
+						<Button
+							size="xs"
+							className="max-md:min-h-11 max-md:px-2"
+							onClick={() => draft.confirmDelivered(message.deliveryRequestId)}
+						>
+							会话里已有，清除
+						</Button>
+					)}
 					<Button
 						size="xs"
 						variant="ghost"
 						className="max-md:min-h-11 max-md:px-2"
 						disabled={sendBlockedReason !== null}
-						title={sendBlockedReason ?? "会话里没有这条消息时再用；如果其实已经送达，agent 会收到两遍"}
+						title={
+							sendBlockedReason ??
+							(isNotDelivered ? undefined : "会话里没有这条消息时再用；如果其实已经送达，agent 会收到两遍")
+						}
 						onClick={() => draft.resendAsNewDelivery(message.deliveryRequestId)}
 					>
-						没收到，重新发
+						{isNotDelivered ? "重新发" : "没收到，重新发"}
 					</Button>
 				</>
 			) : null}

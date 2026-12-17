@@ -23,6 +23,7 @@ const OUTGOING_PHASE_ORDER: Record<TaskMessageDraftOutgoingMessage["phase"], num
 	submitting: 0,
 	accepted: 1,
 	outcome_unknown: 2,
+	not_delivered: 3,
 };
 
 function isBlank(text: string): boolean {

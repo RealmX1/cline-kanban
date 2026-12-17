@@ -2,7 +2,7 @@ import { PenLine } from "lucide-react";
 import type { ReactElement } from "react";
 import { Button } from "@/components/ui/button";
 import { type TaskMessageDraftTarget, useTaskMessageDraftIndex } from "@/hooks/use-task-message-draft";
-import { buildTaskMessageDispatchPreview } from "@/state/task-message-draft-session";
+import { buildTaskMessageDispatchPreview, isTaskMessageAwaitingUserDecision } from "@/state/task-message-draft-session";
 
 /** 同一张卡的其他会话（协作会话、交接前的主会话）里还有没发的草稿时，给一条直达入口。 */
 export function OtherSessionTaskMessageDraftNotice({
@@ -19,7 +19,7 @@ export function OtherSessionTaskMessageDraftNotice({
 			key.taskId === target.taskId &&
 			key.taskCreatedAtEpochMs === target.taskCreatedAtEpochMs &&
 			key.conversationSessionId !== target.conversationSessionId &&
-			(text.trim().length > 0 || outgoingMessages.some((message) => message.phase === "outcome_unknown")),
+			(text.trim().length > 0 || outgoingMessages.some(isTaskMessageAwaitingUserDecision)),
 	);
 	if (!other) return null;
 	const preview = buildTaskMessageDispatchPreview(other.text || (other.outgoingMessages[0]?.text ?? ""));

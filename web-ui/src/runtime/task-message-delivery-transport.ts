@@ -25,6 +25,8 @@ const QUEUE_CHANGE_REQUEST_TIMEOUT_MS = 30_000;
 // 其他设备不开放投递历史，只能看热记录（按任务至少保留最近 20 条）：这段时间内查不到，按从未受理处理。
 const HOT_RECORDS_ARE_CONCLUSIVE_WITHIN_MS = 60 * 60_000;
 const MAXIMUM_HISTORY_PAGES = 5;
+// 点击时间来自浏览器，落定时间来自所属实例，两边时钟可能差几分钟：多翻一段再断定没有。
+const CLOCK_DIFFERENCE_ALLOWANCE_MS = 60 * 60_000;
 
 export interface TaskMessageDeliveryRequest {
 	key: TaskMessageDraftKey;
@@ -220,8 +222,11 @@ async function readArchivedStatus(request: TaskMessageDeliveryRequest): Promise<
 			// 归档后不会再变：没有结论就一直没有结论了。
 			return status.status === "in_progress" ? RECORD_NO_LONGER_AVAILABLE : status;
 		}
-		const reachedOlderRecords = page.entries.some(({ archivedAt }) => archivedAt < request.submittedAtEpochMs);
-		if (!page.nextCursor || reachedOlderRecords)
+		// 按落定时间从新到旧分页：下一页都早于点击时间很多，就不可能再有这一条。
+		if (
+			!page.nextCursor ||
+			page.nextCursor.beforeSettledAt < request.submittedAtEpochMs - CLOCK_DIFFERENCE_ALLOWANCE_MS
+		)
 			return request.wasAccepted ? RECORD_NO_LONGER_AVAILABLE : { status: "never_registered" };
 		cursor = page.nextCursor;
 	}

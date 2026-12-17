@@ -5,7 +5,11 @@ import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/c
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { useTaskMessageDraftIndex } from "@/hooks/use-task-message-draft";
-import { buildTaskMessageDispatchPreview, type TaskMessageDraftIndexEntry } from "@/state/task-message-draft-session";
+import {
+	buildTaskMessageDispatchPreview,
+	isTaskMessageAwaitingUserDecision,
+	type TaskMessageDraftIndexEntry,
+} from "@/state/task-message-draft-session";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 
 const RECENT_DISPATCH_WINDOW_MS = 48 * 60 * 60_000;
@@ -46,10 +50,11 @@ function buildRecoveryRows(
 	const unsent: RecoveryRow[] = [];
 	const dispatched: { row: RecoveryRow; taskIdentity: string; atEpochMs: number }[] = [];
 	for (const entry of index) {
-		const unconfirmed = entry.outgoingMessages.find((message) => message.phase === "outcome_unknown");
-		if (unconfirmed)
-			unsent.push(toRow(entry, `不确定是否送达：${buildTaskMessageDispatchPreview(unconfirmed.text)}`, null));
-		else if (entry.text.trim().length > 0)
+		const unsettled = entry.outgoingMessages.find(isTaskMessageAwaitingUserDecision);
+		if (unsettled) {
+			const label = unsettled.phase === "not_delivered" ? "没有送达" : "不确定是否送达";
+			unsent.push(toRow(entry, `${label}：${buildTaskMessageDispatchPreview(unsettled.text)}`, null));
+		} else if (entry.text.trim().length > 0)
 			unsent.push(toRow(entry, buildTaskMessageDispatchPreview(entry.text), null));
 		const latestOutgoing = entry.outgoingMessages.at(-1);
 		const atEpochMs = latestOutgoing?.submittedAtEpochMs ?? entry.lastDispatch?.dispatchedAtEpochMs;

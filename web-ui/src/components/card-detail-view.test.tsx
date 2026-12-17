@@ -1400,6 +1400,47 @@ describe("CardDetailView", () => {
 		expect(selection.card.agentId).toBe("cline");
 		expect(selection.card.clineSettings.modelId).toBe("legacy-model");
 	});
+	it.each([
+		{ label: "移回 Backlog、没有会话在跑", isLive: false, expectedReason: "任务还没开始" },
+		{ label: "Backlog 卡上有会话在跑", isLive: true, expectedReason: null },
+	])("ACP 聊天面板的发送限制：$label", async ({ isLive, expectedReason }) => {
+		mockAgentConversationChatPanel.mockClear();
+		const selection = createSelection();
+		selection.column = { ...selection.column, id: "backlog" };
+		const summary = isLive
+			? createSessionSummary(selection.card.id, {
+					agentId: "omp",
+					sessionTransport: "acp_stdio_subprocess",
+					state: "running",
+					turnOwner: "agent",
+					liveness: "live",
+				})
+			: null;
+		await act(async () => {
+			root.render(
+				<CardDetailView
+					selection={selection}
+					currentProjectId="workspace-1"
+					selectedAgentId="omp"
+					runtimeConfig={createRuntimeConfigWithOmpSessionTransportDefault("acp_stdio_subprocess")}
+					sessionSummary={summary}
+					taskSessions={summary ? { [selection.card.id]: summary } : {}}
+					onSessionSummary={() => {}}
+					onMoveToTrash={() => {}}
+					bottomTerminalOpen={false}
+					bottomTerminalTaskId={null}
+					bottomTerminalSummary={null}
+					onBottomTerminalClose={() => {}}
+				/>,
+			);
+		});
+		expect(mockAgentConversationChatPanel).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				sendBlockedReason: expectedReason === null ? null : expect.stringContaining(expectedReason),
+			}),
+		);
+	});
+
 	it("ACP 会话渲染共享聊天面板", async () => {
 		await act(async () => {
 			root.render(

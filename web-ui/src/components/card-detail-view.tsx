@@ -1979,6 +1979,21 @@ export function CardDetailView({
 		!(gitHistoryPanel && !isMobile) &&
 		!(isMobile && visibleMobileTab !== "chat") &&
 		!(!isMobile && isDiffExpanded);
+	const isTaskMessageComposerColumn =
+		selection.column.id === "in_progress" || selection.column.id === "review" || selection.column.id === "validation";
+	// 未开始的卡上也可能有侧会话在跑，那个会话照常能收消息。
+	const isSelectedConversationSessionLive =
+		activeTaskConversationSessionSummary !== null &&
+		resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "live";
+	const messageSendBlockedReason = isMovedOutTaskReadOnly
+		? "任务已迁到另一台设备，请在那边发送"
+		: isDoneTaskReadOnly
+			? "任务已结案，重新打开后才能发送"
+			: isPeerInstanceReadOnlyGrant
+				? "这台设备只给了只读权限，不能发送"
+				: isTaskMessageComposerColumn || isSelectedConversationSessionLive
+					? null
+					: "任务还没开始，启动后才能发送";
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -2063,6 +2078,7 @@ export function CardDetailView({
 			// 不传 exploratoryFindings 时消息项不出该 affordance。聊天内锚 chip 已休眠：不传 resolver。
 			exploratoryFindings={exploratoryFindings}
 			turnProjection={conversationSessionTurnProjection.projection}
+			sendBlockedReason={messageSendBlockedReason}
 			isReadOnly={isPeerInstanceWriteDisabled}
 			readOnlyNotice={isPeerInstanceWriteDisabled ? peerPermissionModeNoticeText : null}
 			readOnlyNoticeAction={
@@ -2295,17 +2311,6 @@ export function CardDetailView({
 				(activeTaskConversationSessionSummary?.runtimeSessionIncarnationId ?? null) ||
 			(pendingUserDecision.decision.agentId === "antigravity" &&
 				pendingUserDecisionSessionFacets?.liveness !== "live"));
-	const isTaskMessageComposerColumn =
-		selection.column.id === "in_progress" || selection.column.id === "review" || selection.column.id === "validation";
-	const messageSendBlockedReason = isMovedOutTaskReadOnly
-		? "任务已迁到另一台设备，请在那边发送"
-		: isDoneTaskReadOnly
-			? "任务已结案，重新打开后才能发送"
-			: isPeerInstanceReadOnlyGrant
-				? "这台设备只给了只读权限，不能发送"
-				: isTaskMessageComposerColumn
-					? null
-					: "任务还没开始，启动后才能发送";
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel || isPeerTranscriptDocumentReaderDefaultMode) &&

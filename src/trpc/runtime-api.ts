@@ -5608,8 +5608,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								mutation.queueEntryId,
 							)) ?? null)
 						: null;
-				const { snapshot: queue, newlyCreatedQueueEntries } =
-					await mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCreatedQueueEntries(workspaceId, mutation);
+				const {
+					snapshot: queue,
+					newlyCreatedQueueEntries,
+					isReplayOfArchivedQueueEntry,
+				} = await mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCreatedQueueEntries(workspaceId, mutation);
 				const taskEntries = queue.entriesByTaskId[mutation.taskId] ?? [];
 				// 入队 / 重排被拒与幂等重发在快照上长得一样（都是原样返回），只能事后按「那条在不在」+「满没满」分辨。
 				const expectedNewQueueEntryId =
@@ -5620,6 +5623,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							: null;
 				const enqueueRefusedBecauseQueueCapacityIsExhausted =
 					expectedNewQueueEntryId !== null &&
+					!isReplayOfArchivedQueueEntry &&
 					!taskEntries.some((entry) => entry.queueEntryId === expectedNewQueueEntryId) &&
 					isQueuedTaskPromptDeliveryQueueCapacityExhaustedForTask(queue, mutation.taskId);
 				// dd2db T2：人排条目也是一次投递请求。只有锁内真的新建了条目才是新意图（同 id 重发、满额被拒都不算）。

@@ -1,3 +1,4 @@
+import { TRPCClientError } from "@trpc/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	type TaskMessageDeliveryRequest,
@@ -102,5 +103,36 @@ describe("投递状态与撤回结果的判定", () => {
 		expect(await taskMessageDeliveryTransport.readStatus(request, { trustPushedProgress: true })).toMatchObject({
 			status: "possibly_delivered",
 		});
+	});
+
+	it("本机时钟比所属实例快时，仍翻到后面的归档页去找", async () => {
+		const now = Date.now();
+		runtime.getTaskPromptDeliveryQueue.query.mockResolvedValue(queueWith());
+		runtime.getTaskPromptDeliveryHistory.query
+			.mockResolvedValueOnce({
+				ok: true,
+				entries: [{ archivedAt: now - 300_000, projection: { queueEntryId: "later", deliveryState: "cancelled" } }],
+				nextCursor: { beforeSettledAt: now - 300_000, beforeQueueEntryId: "later" },
+			})
+			.mockResolvedValueOnce({
+				ok: true,
+				entries: [{ archivedAt: now - 300_000, projection: projection("settled_delivered") }],
+				nextCursor: null,
+			});
+		expect(
+			await taskMessageDeliveryTransport.readStatus(
+				{ ...request, submittedAtEpochMs: now, wasAccepted: false },
+				{ trustPushedProgress: true },
+			),
+		).toEqual({ status: "delivered" });
+	});
+
+	it("代理以网页形式拒收过大的请求时算明确拒绝；代理暂时找不到运行时仍算没有答复", async () => {
+		const proxyError = (status: number) =>
+			new TRPCClientError(`HTTP ${status}`, { meta: { response: new Response("<html>", { status }) } });
+		runtime.sendTaskChatMessage.mutate.mockRejectedValueOnce(proxyError(413));
+		expect(await taskMessageDeliveryTransport.sendImmediately(request)).toMatchObject({ status: "refused" });
+		runtime.sendTaskChatMessage.mutate.mockRejectedValueOnce(proxyError(404));
+		expect(await taskMessageDeliveryTransport.sendImmediately(request)).toEqual({ status: "no_answer" });
 	});
 });

@@ -5633,6 +5633,34 @@ describe("createRuntimeApi task prompt delivery queue", () => {
 		expect(replay.enqueueRefusedBecauseQueueCapacityIsExhausted).toBeUndefined();
 	});
 
+	// 4c0ba：早已送达并归档的那条迟到重发，不能因为此刻队列满了就说没排上，否则用户会换个标识再发一遍。
+	it("队列满时，已归档条目的同标识重发仍算受理", async () => {
+		const scope = createQueueWorkspaceScope();
+		const api = createQueueApi(scope, createDispatcherDouble());
+		const mutate = (mutation: Parameters<typeof api.mutateTaskPromptDeliveryQueue>[1]["mutation"]) =>
+			api.mutateTaskPromptDeliveryQueue(
+				scope as never,
+				{ mutation },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+			);
+		const enqueue = (queueEntryId: string) =>
+			mutate({
+				kind: "enqueue_prompt_for_delivery_after_current_turn",
+				taskId: "task-1",
+				queueEntryId,
+				text: queueEntryId,
+			});
+		await enqueue("archived");
+		await mutate({ kind: "cancel_queued_prompt_delivery", taskId: "task-1", queueEntryId: "archived" });
+		await mutate({ kind: "dismiss_settled_queued_prompt_delivery", taskId: "task-1", queueEntryId: "archived" });
+		for (let index = 0; index < MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_TASK; index += 1) await enqueue(`q${index}`);
+
+		const replay = await enqueue("archived");
+		expect(replay.ok).toBe(true);
+		expect(replay.enqueueRefusedBecauseQueueCapacityIsExhausted).toBeUndefined();
+		expect(replay.queue?.entriesByTaskId["task-1"]?.map((entry) => entry.queueEntryId)).not.toContain("archived");
+	});
+
 	// dd2db T2：人排条目也是一次「请求向会话投递消息」，按请求证据记 message 事件；只有本次真的新建了条目才算新意图。
 	it("人排入队只在本次新建条目时记投递请求：同 id 重发与满额被拒都不记", async () => {
 		const recordUserQueued =

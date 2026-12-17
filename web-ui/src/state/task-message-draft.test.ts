@@ -329,6 +329,76 @@ describe("草稿的保存与同步", () => {
 		expect(runtime.textOf(keyA)).toBe("第二页的新草稿");
 	});
 
+	it("迟到的冲突答复不会把另一页已存好的新内容退回旧版", async () => {
+		const second = openPage();
+		second.session.setText(keyA, "任务 A", "第一版");
+		await settle();
+		// 第一页的保存按旧版本号发出，到达和答复都拖得很久。
+		let arrive = () => {};
+		let answer = () => {};
+		const arrival = new Promise<void>((resolve) => {
+			arrive = resolve;
+		});
+		const answered = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const first = openPage({
+			list: runtime.list,
+			save: async (request) => {
+				await arrival;
+				const response = await runtime.save(request);
+				await answered;
+				return response;
+			},
+		});
+		await settle();
+		first.session.setText(keyA, "任务 A", "第一页改的");
+		await settle();
+		second.session.reconnect();
+		second.session.setText(keyA, "任务 A", "第二版");
+		await settle();
+		expect(runtime.textOf(keyA)).toBe("第二版");
+		arrive();
+		await settle(10);
+		second.session.setText(keyA, "任务 A", "第二版，又写了很多");
+		await settle();
+		expect(runtime.textOf(keyA)).toBe("第二版，又写了很多");
+		answer();
+		await settle(10);
+		for (const { session } of [first, openPage()])
+			expect(session.getView(keyA)).toMatchObject({ text: "第二版，又写了很多", conflictingText: null });
+		await settle(5_000);
+		expect(runtime.textOf(keyA)).toBe("第二版，又写了很多");
+	});
+
+	it("解决冲突的同时另一页又改了正文：新改的那份继续留给用户选", async () => {
+		const phone = openPage();
+		phone.session.setText(keyA, "任务 A", "共同的开头");
+		await settle();
+		runtime.network = "offline";
+		phone.session.setText(keyA, "任务 A", "这边的改法");
+		await settle();
+		runtime.network = "online";
+		const serializedKey = serializeTaskMessageDraftKey(keyA);
+		const document = runtime.documents.get(serializedKey);
+		if (!document) throw new Error("草稿没有存进运行时");
+		await runtime.save({
+			key: keyA,
+			content: { taskTitle: "任务 A", text: "那边的改法", outgoingMessages: [], lastDispatch: null },
+			expectedVersion: document.version,
+			saveId: "other-device",
+		});
+		phone.session.reconnect();
+		await settle();
+		expect(phone.session.getView(keyA).conflictingText).toBe("那边的改法");
+
+		// 没有转发 storage 事件，等于第一页还没看到这次改动。
+		openPage().session.setText(keyA, "任务 A", "另一页刚写的");
+		phone.session.resolveConflict(keyA, "use_other");
+		const view = phone.session.getView(keyA);
+		expect([view.text, view.conflictingText]).toEqual(["那边的改法", "另一页刚写的"]);
+	});
+
 	it("标题过长照样存得进去；运行时明确不收时如实说明，不当成断网反复重试", async () => {
 		const { session } = openPage();
 		session.setText(keyA, "长".repeat(1_000), "正文");
@@ -544,7 +614,50 @@ describe("发送与送达", () => {
 		]);
 	});
 
-	it("没送达但输入框放不下时不截断，腾出空间后自动放回", async () => {
+	it("写满 50 万字的消息没送达，输入框空着就原样放回", async () => {
+		const { session, delivery } = openPage();
+		const longest = "甲".repeat(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH);
+		session.setText(keyA, "任务 A", longest);
+		target.sendImmediately.mockResolvedValue({ status: "refused", reason: "会话没有启动" });
+		delivery.send(keyA, "immediate");
+		await settle();
+		expect(session.getView(keyA).text.length).toBe(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH);
+		expect(session.getView(keyA).outgoingMessages).toEqual([]);
+	});
+
+	it("登记前就被拒、输入框又放不下：标明没有送达，留着由用户放回", async () => {
+		const { session, delivery } = openPage();
+		const long = "甲".repeat(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH - 10);
+		session.setText(keyA, "任务 A", long);
+		target.sendImmediately.mockImplementation(async () => {
+			session.setText(keyA, "任务 A", "期间又写了一段不短的内容");
+			return { status: "refused", reason: "任务已结案" };
+		});
+		delivery.send(keyA, "immediate");
+		await settle(120_000);
+		const [message] = session.getView(keyA).outgoingMessages;
+		expect(message).toMatchObject({ text: long, phase: "not_delivered" });
+		expect(message?.note).toContain("任务已结案");
+		expect(session.getTaskIndicator("ws", "a", 1)).toBe("needs_attention");
+		const id = message?.deliveryRequestId ?? "";
+		delivery.putBackIntoEditor(keyA, id);
+		expect(session.getView(keyA).outgoingMessages).toHaveLength(1);
+		session.setText(keyA, "任务 A", "");
+		delivery.putBackIntoEditor(keyA, id);
+		expect(session.getView(keyA)).toMatchObject({ text: long, outgoingMessages: [] });
+	});
+
+	it("撤回请求断网时按没能确认处理，继续核对", async () => {
+		const { session, delivery } = openPage();
+		session.setText(keyA, "任务 A", "想撤回");
+		delivery.send(keyA, "immediate");
+		await settle(600);
+		target.cancel.mockRejectedValueOnce(new Error("network"));
+		const id = session.getView(keyA).outgoingMessages[0]?.deliveryRequestId ?? "";
+		expect(await delivery.cancel(keyA, id)).toBe("unconfirmed");
+	});
+
+	it("没送达但输入框放不下时不截断，腾出空间后可以放回", async () => {
 		const { session, delivery } = openPage();
 		const long = "甲".repeat(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH - 10);
 		session.setText(keyA, "任务 A", long);
@@ -555,10 +668,10 @@ describe("发送与送达", () => {
 		await settle(5_000);
 		expect(session.getView(keyA)).toMatchObject({
 			text: "期间又写了一段不短的内容",
-			outgoingMessages: [{ text: long, phase: "outcome_unknown" }],
+			outgoingMessages: [{ text: long, phase: "not_delivered" }],
 		});
 		session.setText(keyA, "任务 A", "");
-		await settle(61_000);
+		delivery.putBackIntoEditor(keyA, session.getView(keyA).outgoingMessages[0]?.deliveryRequestId ?? "");
 		expect(session.getView(keyA)).toMatchObject({ text: long, outgoingMessages: [] });
 	});
 

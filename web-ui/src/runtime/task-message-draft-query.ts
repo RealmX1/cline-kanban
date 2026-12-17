@@ -6,11 +6,17 @@ import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
 const TASK_MESSAGE_DRAFT_REQUEST_TIMEOUT_MS = 15_000;
 
-/** 请求到达运行时并被明确答复为错误时的 HTTP 状态；没拿到答复（断网、超时）时是 undefined。 */
+/**
+ * 请求被明确答复为错误时的 HTTP 状态；没拿到答复（断网、超时）时是 undefined。
+ * 反向代理的网页答复里只认 413：请求体太大重试也没用。其余状态（如隧道断开时的 404）只说明此刻没连到运行时。
+ */
 export function readTrpcErrorHttpStatus(error: unknown): number | undefined {
-	return error instanceof TRPCClientError
-		? (error.data as { httpStatus?: number } | null | undefined)?.httpStatus
-		: undefined;
+	if (!(error instanceof TRPCClientError)) return undefined;
+	const proxyResponse = error.meta?.response;
+	return (
+		(error.data as { httpStatus?: number } | null | undefined)?.httpStatus ??
+		(proxyResponse instanceof Response && proxyResponse.status === 413 ? 413 : undefined)
+	);
 }
 
 export interface TaskMessageDraftDocumentApi {

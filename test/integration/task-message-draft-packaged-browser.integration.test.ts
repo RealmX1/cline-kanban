@@ -228,12 +228,13 @@ it.skipIf(!packagedCliPath)(
 			await composer(desktop).getByRole("button", { name: "两份接在一起" }).click();
 			await expect.poll(() => serverText("aaaa1")).toBe("电脑上的改法。\n\n手机上的改法。");
 
-			// 请求到了但答复丢失：自动重试，agent 只收到一次，确认后才清空。
-			let droppedResponses = 0;
+			// 请求到了但答复丢失：先核对再决定，查到已送达就不再重发，确认后才清空。
+			// 同一请求原样到达两次，验证所属实例自己也会去重。
+			let browserSendRequests = 0;
 			await desktop.route("**/api/trpc/runtime.sendTaskChatMessage**", async (route) => {
-				if (droppedResponses >= 2) return route.continue();
-				droppedResponses++;
-				await route.fetch();
+				if (browserSendRequests++ > 0) return route.continue();
+				expect((await route.fetch()).ok()).toBe(true);
+				expect((await route.fetch()).ok()).toBe(true);
 				await route.abort("connectionreset");
 			});
 			const singleDelivery = "这条只该送到一次。\n第二行\n第三行";
@@ -243,7 +244,8 @@ it.skipIf(!packagedCliPath)(
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-awaiting-confirmation.png") });
 			await expect.poll(() => timesReceived(projectPath, "这条只该送到一次"), { timeout: 60_000 }).toBe(1);
 			await composer(desktop).getByLabel("还没确认送达的消息").waitFor({ state: "detached", timeout: 60_000 });
-			expect(droppedResponses).toBe(2);
+			expect(browserSendRequests).toBe(1);
+			expect(timesReceived(projectPath, "这条只该送到一次")).toBe(1);
 			expect(await serverText("aaaa1")).toBe("");
 			expect(
 				receivedPrompts(projectPath)

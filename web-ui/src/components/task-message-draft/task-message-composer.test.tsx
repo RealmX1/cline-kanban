@@ -136,6 +136,22 @@ describe("任务页长消息输入栏", () => {
 		expect(taskMessageDraftSession.getView(target).outgoingMessages).toEqual([]);
 	});
 
+	it("确定没送达、暂时放不回输入框的消息：说明没有送达，腾出空间后可以放回", async () => {
+		const target = createTarget();
+		taskMessageDraftSession.setText(target, target.taskTitle, "甲".repeat(499_990));
+		taskMessageDraftSession.beginDelivery(target, "immediate", "returned-1");
+		taskMessageDraftSession.setText(target, target.taskTitle, "又写了一段占着位置的内容");
+		taskMessageDraftSession.returnToEditor(target, "returned-1", "任务已结案");
+		await render(<TaskMessageComposer target={target} isAgentTurnRunning={false} />);
+		expect(container.textContent).toContain("没有送达");
+		expect(container.textContent).not.toContain("不确定是否送达");
+		expect(findButton("会话里已有，清除")).toBeUndefined();
+		expect(findButton("放回输入框")?.disabled).toBe(true);
+		await act(async () => taskMessageDraftSession.setText(target, target.taskTitle, ""));
+		await act(async () => findButton("放回输入框")?.click());
+		expect(textOf(target)).toHaveLength(499_990);
+	});
+
 	it("撤回没能确认时如实说明，消息留着继续核对", async () => {
 		vi.spyOn(taskMessageDraftDelivery, "cancel").mockResolvedValue("unconfirmed");
 		const target = createTarget();
