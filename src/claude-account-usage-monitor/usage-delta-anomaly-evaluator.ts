@@ -28,16 +28,15 @@ export interface EvaluateClaudeUsageDeltaResult {
 	summaryText: string;
 }
 
-const FIVE_HOURS_MS = 5 * 60 * 60 * 1_000;
-const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
+export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
 // 服务端 resets_at 在相邻刷新间可能有数秒抖动；超过 5 分钟才视为进入新窗口。
-const RESET_TIMESTAMP_JITTER_TOLERANCE_MS = 5 * 60 * 1_000;
+export const RESET_TIMESTAMP_JITTER_TOLERANCE_MS = 5 * 60 * 1_000;
 
 function roundToTenth(value: number): number {
 	return Math.round(value * 10) / 10;
 }
 
-function parseIsoEpochMs(iso: string | null): number | null {
+export function parseIsoEpochMs(iso: string | null): number | null {
 	if (!iso) {
 		return null;
 	}
@@ -85,6 +84,18 @@ function formatDimensionDeltaText(delta: ClaudeAccountUsageDimensionDelta): stri
 	return `${delta.dimensionLabel}: ${formatPercent(delta.beforeValue)} → ${formatPercent(delta.afterValue)} (${sign}${formatPercent(delta.deltaValue)})${resetSuffix}`;
 }
 
+export function formatUnexplainedUsageIncrease(deltas: ClaudeAccountUsageDimensionDelta[]): string {
+	return `无本机 Claude 任务但用量增长：${deltas.map(formatDimensionDeltaText).join("；")}`;
+}
+
+export function compareUsageAccounts(a: ClaudeAccountUsageReading, b: ClaudeAccountUsageReading) {
+	if (a.accountUuid && b.accountUuid) return a.accountUuid === b.accountUuid ? "same" : "different";
+	const left = a.emailAddress?.trim().toLowerCase();
+	const right = b.emailAddress?.trim().toLowerCase();
+	if (!left || !right) return "unknown";
+	return left === right ? "same" : "different";
+}
+
 export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): EvaluateClaudeUsageDeltaResult {
 	const {
 		previousReading,
@@ -106,11 +117,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 		};
 	}
 
-	if (
-		previousReading.accountUuid &&
-		currentReading.accountUuid &&
-		previousReading.accountUuid !== currentReading.accountUuid
-	) {
+	if (compareUsageAccounts(previousReading, currentReading) === "different") {
 		return {
 			classification: "account_switched",
 			dimensionDeltas: [],
@@ -130,12 +137,11 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 	let anyMetricDecreased = false;
 	let hasNewlyAppearedMetric = false;
 
-	const evaluateWindowDimension = (
+	const evaluateWeeklyLimit = (
 		dimensionKey: string,
 		dimensionLabel: string,
 		previousMetric: ClaudeAccountUsageWindowMetric | null,
 		currentMetric: ClaudeAccountUsageWindowMetric | null,
-		windowDurationMs: number,
 	): void => {
 		if (!currentMetric) {
 			return;
@@ -146,7 +152,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 		if (previousMetric && didWindowReset(previousMetric.resetsAtIso, currentMetric.resetsAtIso)) {
 			anyWindowReset = true;
 			const currentResetMs = parseIsoEpochMs(currentMetric.resetsAtIso);
-			const estimatedNewWindowStartMs = currentResetMs !== null ? currentResetMs - windowDurationMs : null;
+			const estimatedNewWindowStartMs = currentResetMs !== null ? currentResetMs - SEVEN_DAYS_MS : null;
 			if (estimatedNewWindowStartMs !== null) resetStarts.set(dimensionKey, estimatedNewWindowStartMs);
 			const newCycleDelta = roundToTenth(currentMetric.utilizationPercent);
 			const record: ClaudeAccountUsageDimensionDelta = {
@@ -205,28 +211,17 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 		}
 	};
 
-	evaluateWindowDimension("five_hour", "5h 窗口", previousReading.fiveHour, currentReading.fiveHour, FIVE_HOURS_MS);
-	evaluateWindowDimension("seven_day", "7d 窗口", previousReading.sevenDay, currentReading.sevenDay, SEVEN_DAYS_MS);
+	// 5 小时窗口仅用于 Session 定界。它的重置、回落和首次出现都不能推进周额度告警基线。
+	evaluateWeeklyLimit("seven_day", "本周全模型额度", previousReading.sevenDay, currentReading.sevenDay);
 
 	const previousScopedByKey = new Map(previousReading.scopedWeeklyLimits.map((item) => [item.scopeKey, item]));
 	for (const currentScoped of currentReading.scopedWeeklyLimits) {
 		const previousScoped = previousScopedByKey.get(currentScoped.scopeKey) ?? null;
-		evaluateWindowDimension(
+		evaluateWeeklyLimit(
 			`scoped:${currentScoped.scopeKey}`,
-			`7d (${currentScoped.scopeLabel})`,
-			previousScoped
-				? {
-						utilizationPercent: previousScoped.utilizationPercent,
-						isPrecise: previousScoped.isPrecise,
-						resetsAtIso: previousScoped.resetsAtIso,
-					}
-				: null,
-			{
-				utilizationPercent: currentScoped.utilizationPercent,
-				isPrecise: currentScoped.isPrecise,
-				resetsAtIso: currentScoped.resetsAtIso,
-			},
-			SEVEN_DAYS_MS,
+			`本周专项额度（${currentScoped.scopeLabel}）`,
+			previousScoped,
+			currentScoped,
 		);
 	}
 
@@ -285,7 +280,6 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 		const reportedDeltas = localActivity?.hasLocalClaudeActivity
 			? unexplainedPostResetDeltas
 			: significantPositiveDeltas;
-		const deltaSummary = reportedDeltas.map(formatDimensionDeltaText).join("；");
 		return {
 			classification: "unexplained_increase",
 			dimensionDeltas,
@@ -294,12 +288,11 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 			breakdownDeltas,
 			anyMetricDecreased,
 			hasNewlyAppearedMetric,
-			summaryText: `无本机 Claude 任务但用量增长：${deltaSummary}`,
+			summaryText: formatUnexplainedUsageIncrease(reportedDeltas),
 		};
 	}
 
 	if (significantPositiveDeltas.length > 0) {
-		const deltaSummary = significantPositiveDeltas.map(formatDimensionDeltaText).join("；");
 		if (localActivity?.hasLocalClaudeActivity) {
 			return {
 				classification: "explained_local_activity",
@@ -308,7 +301,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 				breakdownDeltas,
 				anyMetricDecreased,
 				hasNewlyAppearedMetric,
-				summaryText: `本机 Claude 活动已解释增长：${deltaSummary}`,
+				summaryText: `本机 Claude 活动已解释增长：${significantPositiveDeltas.map(formatDimensionDeltaText).join("；")}`,
 			};
 		}
 		return {
@@ -319,7 +312,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 			breakdownDeltas,
 			anyMetricDecreased,
 			hasNewlyAppearedMetric,
-			summaryText: `无本机 Claude 任务但用量增长：${deltaSummary}`,
+			summaryText: formatUnexplainedUsageIncrease(significantPositiveDeltas),
 		};
 	}
 

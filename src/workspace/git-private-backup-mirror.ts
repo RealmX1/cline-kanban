@@ -158,6 +158,17 @@ async function inspectSinglePushTargetUrlVisibility(
 	};
 }
 
+/**
+ * 调 gh 读 JSON 时的环境：宿主 shell 常带 `CLICOLOR_FORCE=1`/`FORCE_COLOR`，gh 会在管道输出里保留 ANSI 颜色，
+ * 导致 JSON 解析失败、可见性被误判为未知。这里强制关闭颜色与伪终端。
+ */
+export function createGitHubCliJsonOutputEnvironment(baseEnvironment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const environment: NodeJS.ProcessEnv = { ...baseEnvironment, CLICOLOR_FORCE: "0", NO_COLOR: "1" };
+	delete environment.FORCE_COLOR;
+	delete environment.GH_FORCE_TTY;
+	return environment;
+}
+
 export function createDefaultGitHubVisibilityProbe(): GitBackupVisibilityProbe {
 	return {
 		async inspectGitHubRepositoryVisibility(slug: string) {
@@ -165,6 +176,7 @@ export function createDefaultGitHubVisibilityProbe(): GitBackupVisibilityProbe {
 				const { stdout } = await execFileAsync("gh", ["repo", "view", slug, "--json", "isPrivate,visibility"], {
 					encoding: "utf8",
 					timeout: DEFAULT_GH_TIMEOUT_MS,
+					env: createGitHubCliJsonOutputEnvironment(process.env),
 				});
 				const parsed = JSON.parse(stdout) as { isPrivate?: unknown; visibility?: unknown };
 				if (parsed.isPrivate === true || String(parsed.visibility ?? "").toUpperCase() === "PRIVATE") {

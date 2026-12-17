@@ -1,6 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { writeDeployImpactDeclaration } from "../../../src/cross-device-sync/deploy-impact";
+import { DEPLOY_IMPACT_NOTES_REF } from "../../../src/cross-device-sync/notes";
 import {
 	attributeCommitToKanbanTask,
 	bisectFirstBadCommitByStageCommand,
@@ -18,6 +20,12 @@ import {
 	prepareIsolatedTrainWorktree,
 	runMainlineTestTrain,
 } from "../../../src/mainline-test-train/mainline-test-train-runner";
+import {
+	attributeCommitByDeployImpactEvidence,
+	collectDeployImpactEvidenceIntroducedByCommit,
+	type DeployImpactEvidence,
+	readTriageDeployImpactEvidence,
+} from "../../../src/mainline-test-train/triage-deploy-impact-evidence";
 import { resolveGitCommonDirectory } from "../../../src/validation-cache/shared-validation-receipt-store";
 import {
 	createIsolatedGitTestWorkspaceFixture,
@@ -205,6 +213,100 @@ describe("mainline-failure-triage-and-attribution (Monitor AI Workstream 4)", ()
 		).toMatchObject({ source: "commit_only", attributedTaskId: null });
 	});
 
+	it("首坏提交是落地合并时，读取它带入的任务提交上的声明；证据不完整或不一致时只作线索", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture({ fixtureRootDirectoryNamePrefix: "monitor-ai-notes" });
+		activeFixtures.push(fixture);
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo", initialBranchName: "main" });
+		const root = repo.repositoryPath;
+		const commitFile = (name: string, hour: string) => {
+			writeFileSync(join(root, name), `${name}\n`);
+			return repo.commitAllRepositoryFilesAtDate({
+				message: name,
+				authorAndCommitterIsoDate: `2026-12-10T${hour}:00:00Z`,
+			});
+		};
+		commitFile("base.txt", "01");
+		repo.runGit(["checkout", "-b", "task"]);
+		const firstTaskCommit = commitFile("task-1.txt", "02");
+		const secondTaskCommit = commitFile("task-2.txt", "03");
+		repo.runGit(["checkout", "main"]);
+		const mainCommit = commitFile("main.txt", "04");
+		repo.runGit(["merge", "--no-ff", "-m", "land task", "task"]);
+		const landing = repo.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		const declare = (commitOid: string, declaredByTaskId: string) =>
+			writeDeployImpactDeclaration({
+				repoPath: root,
+				commitOids: [commitOid],
+				categories: ["restart-only"],
+				declaredByInstanceId: "inst-local",
+				declaredByWorkspaceId: "ws-1",
+				declaredByTaskId,
+			});
+		const collect = () => collectDeployImpactEvidenceIntroducedByCommit({ repositoryPath: root, commitSha: landing });
+		const unattributed = attributeCommitToKanbanTask({ repositoryPath: root, commitSha: landing });
+		const attribute = (evidence: DeployImpactEvidence) =>
+			attributeCommitByDeployImpactEvidence(unattributed, evidence, {
+				instanceId: "inst-local",
+				workspaceId: "ws-1",
+			});
+
+		// 合并前主线上的声明不属于这次落地；带入的提交里还有未声明的，不认定责任
+		await declare(mainCommit, "other");
+		await declare(secondTaskCommit, "77abc");
+		const partial = await collect();
+		expect(partial).toMatchObject({ undeclaredCommitCount: 1, incompleteReason: null });
+		expect(partial.declarations.map((item) => [item.commitSha, item.declaredByTaskId])).toEqual([
+			[secondTaskCommit, "77abc"],
+		]);
+		expect(attribute(partial)).toEqual(unattributed);
+
+		await declare(firstTaskCommit, "77abc");
+		const complete = await collect();
+		expect(attribute(complete)).toMatchObject({
+			source: "local_task_provenance",
+			attributedTaskId: "77abc",
+			attributedWorkspaceId: "ws-1",
+		});
+		expect(attribute({ ...complete, incompleteReason: "截断" })).toEqual(unattributed);
+		expect(attributeCommitByDeployImpactEvidence(unattributed, complete, { instanceId: "inst-local" })).toEqual(
+			unattributed,
+		);
+
+		// 另一台设备的声明先只取到跟踪 ref：归因能读到，本机 notes 不变
+		const privateRemote = fixture.createBareRepository({ repositoryDirectoryName: "private.git" });
+		const localNotes = repo.runGit(["rev-parse", DEPLOY_IMPACT_NOTES_REF]).stdout.trim();
+		await declare(firstTaskCommit, "another");
+		repo.runGit(["remote", "add", "kanban-private", privateRemote.repositoryPath]);
+		repo.runGit(["config", "kanban.crossDeviceSync.coordinationRemote", "kanban-private"]);
+		repo.runGit(["push", "kanban-private", DEPLOY_IMPACT_NOTES_REF]);
+		repo.runGit(["update-ref", DEPLOY_IMPACT_NOTES_REF, localNotes]);
+		const withRemote = await collect();
+		expect(withRemote.incompleteReason).toBeNull();
+		expect(withRemote.declarations.map((item) => item.declaredByTaskId).sort()).toEqual([
+			"77abc",
+			"77abc",
+			"another",
+		]);
+		expect(attribute(withRemote)).toEqual(unattributed);
+		expect(repo.runGit(["rev-parse", DEPLOY_IMPACT_NOTES_REF]).stdout.trim()).toBe(localNotes);
+
+		// 协调远端取不到时，本机已有的声明只作线索
+		repo.runGit(["config", "kanban.crossDeviceSync.coordinationRemote", "missing-remote"]);
+		const offline = await collect();
+		expect(offline.incompleteReason).toContain("未能取回其他设备的最新声明");
+		expect(offline.declarations.length).toBeGreaterThan(0);
+		expect(attribute(offline)).toEqual(unattributed);
+
+		// 带入的提交超过上限时标记不完整，不盖掉取回失败的原因
+		const truncated = await collectDeployImpactEvidenceIntroducedByCommit({
+			repositoryPath: root,
+			commitSha: landing,
+			maxInspectedCommits: 2,
+		});
+		expect(truncated.incompleteReason).toContain("未能取回其他设备的最新声明");
+		expect(truncated.incompleteReason).toContain("超过 2 个");
+	});
+
 	it("选项 A 处置路由矩阵与 triage 端到端安全边界（非失败拒绝、切回 target、0/2 与信号/缺基线未知、损坏 provenance）", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture({ fixtureRootDirectoryNamePrefix: "monitor-ai-option-a" });
 		activeFixtures.push(fixture);
@@ -281,6 +383,61 @@ describe("mainline-failure-triage-and-attribution (Monitor AI Workstream 4)", ()
 		expect(activeDispatch.report.remediationAction).toBe("dispatch_back_to_active_task");
 		expect(activeDispatch.report.taskMessageDispatchPlan?.taskId).toBe("55def");
 		expect(activeDispatch.report.taskMessageDispatchPlan?.prompt).toContain(badCommit);
+
+		const failedRunWorktreePath = failedRun.isolatedWorktreePath;
+		// 1b. 本机 provenance 认不出时，用首坏提交上的部署影响声明认定本机任务；别的设备的声明只作线索，不改处置
+		const triageWithDeclarationFrom = async (declaredByInstanceId: string, declaredByWorkspaceId = "ws-1") => {
+			repo.runGit(["update-ref", "-d", DEPLOY_IMPACT_NOTES_REF]);
+			await writeDeployImpactDeclaration({
+				repoPath: root,
+				commitOids: [badCommit],
+				categories: ["session-continuity"],
+				reason: "改了会话协议",
+				declaredByInstanceId,
+				declaredByWorkspaceId,
+				declaredByTaskId: "77abc",
+			});
+			return await triageAndAttributeMainlineFailure({
+				repositoryPath: root,
+				isolatedWorktreePath: failedRunWorktreePath,
+				runRecord: failedRun.runRecord,
+				currentInstanceId: "inst-local",
+				currentWorkspaceId: "ws-1",
+				resolveLocalTaskContext: async (taskId) => ({
+					taskId,
+					columnId: "in_progress",
+					hasExplicitUserStop: false,
+				}),
+				isolatedRunner: async () => ({ passed: false, errorExcerpt: "AssertionError: invariant" }),
+				stateRootDirectory: stateRoot,
+			});
+		};
+		const declaredLocally = await triageWithDeclarationFrom("inst-local");
+		expect(declaredLocally.report).toMatchObject({
+			remediationAction: "dispatch_back_to_active_task",
+			taskMessageDispatchPlan: { taskId: "77abc" },
+			attribution: { source: "local_task_provenance", matchedBy: null, attributedWorkspaceId: "ws-1" },
+		});
+		// 同一实例的另一个项目里可能有同号任务，不能回派到本项目的任务
+		const declaredInOtherWorkspace = await triageWithDeclarationFrom("inst-local", "ws-2");
+		expect(declaredInOtherWorkspace.report).toMatchObject({
+			remediationAction: "auto_fix_in_isolated_worktree",
+			attribution: { source: "commit_only" },
+		});
+		const declaredElsewhere = await triageWithDeclarationFrom("inst-other-device");
+		expect(declaredElsewhere.report).toMatchObject({
+			remediationAction: "auto_fix_in_isolated_worktree",
+			attribution: { source: "commit_only", attributedTaskId: null },
+		});
+		// 声明写在附属文件里；归因报告不多出字段，旧工作树的严格格式仍能读
+		expect(Object.keys(declaredElsewhere.report).sort()).toEqual(Object.keys(activeDispatch.report).sort());
+		expect(await readTriageDeployImpactEvidence(declaredElsewhere.reportPath)).toMatchObject({
+			declarations: [
+				{ commitSha: badCommit, categories: ["session-continuity"], declaredByInstanceId: "inst-other-device" },
+			],
+			incompleteReason: null,
+		});
+		expect(await readTriageDeployImpactEvidence(join(stateRoot, "missing.triage.json"))).toBeNull();
 
 		// 2. 表驱动覆盖选项 A 全部关键边界
 		expect(

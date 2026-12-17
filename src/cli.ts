@@ -9,6 +9,7 @@ import packageJson from "../package.json" with { type: "json" };
 import { registerBackupCommand } from "./commands/backup";
 import { registerClaudeUsageMonitorCommand } from "./commands/claude-usage-monitor";
 import { registerCodexConversationStorageCommand } from "./commands/codex-conversation-storage";
+import { registerCrossDeviceSyncCommand } from "./commands/cross-device-sync";
 import { registerDeploymentCommand } from "./commands/deployment";
 import { registerDiagnosticsCommand } from "./commands/diagnostics";
 import { registerExploratoryCommand } from "./commands/exploratory";
@@ -968,6 +969,7 @@ function createProgram(invocationArgs: string[]): Command {
 	registerProjectCommand(program);
 	registerInstanceCommand(program);
 	registerBackupCommand(program);
+	registerCrossDeviceSyncCommand(program);
 	registerSupportCommand(program);
 	registerWorkUnitCommand(program);
 	registerHooksCommand(program);

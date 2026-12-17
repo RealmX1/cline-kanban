@@ -5,6 +5,7 @@
 // - 15s 超时、零重试、不回退备用、不读写主备路由的冷却状态；
 // - 失败只给封闭分类文案，绝不回传上游原文、URL 或凭据。
 
+import { resolveProviderConnectionTestModel } from "../core/notification-intelligence-purpose-binding-problems";
 import {
 	type KanbanModelProviderConnectionTestFailureCode,
 	type TestKanbanModelProviderConnectionResponse,
@@ -13,9 +14,9 @@ import {
 import type { ModelProviderTransportErrorCode } from "../core/task-assistance-model-provider-routing-contract";
 import {
 	maskModelProviderCredentialTail,
-	readRoutedModelIdForProvider,
 	readSelectableKanbanModelProviderProfile,
 	resolveAuxiliaryAiBinding,
+	resolveKanbanProviderConnectionTestModel,
 } from "./kanban-model-provider-settings";
 import { recordModelProviderUsage } from "./model-provider-usage-record";
 import {
@@ -77,16 +78,13 @@ export async function testKanbanModelProviderConnection(
 		return failure("speech_provider_not_testable", "语音合成档案不支持文本探活，请用「试听」验证", {
 			testedModelId: null,
 		});
-	// 用当前实际会用的模型测：请求指定 > 生效用途路由里绑定的模型 > 档案默认模型；都没有时不猜预设模型。
-	let routedModelId: string | null = null;
-	if (!requestedModelId) {
-		try {
-			routedModelId = await readRoutedModelIdForProvider(modelProviderId);
-		} catch {
-			routedModelId = null;
-		}
-	}
-	const plannedModelId = requestedModelId ?? routedModelId ?? profile.defaultModelId ?? null;
+	// 用当前实际会用的模型测：请求指定 > 生效用途路由里绑定的模型 > 档案默认模型（与设置页预告同一条共享规则）；
+	// 都没有时不猜预设模型。读路由失败时退化为只看请求与默认模型。
+	const connectionTestModelInput = { modelProviderId, requestedModelId, defaultModelId: profile.defaultModelId };
+	const connectionTestModel = await resolveKanbanProviderConnectionTestModel(connectionTestModelInput).catch(() =>
+		resolveProviderConnectionTestModel({ ...connectionTestModelInput, auxiliaryAi: null }),
+	);
+	const plannedModelId = connectionTestModel?.modelId ?? null;
 	if (!profile.baseUrl)
 		return failure("endpoint_or_model_missing", "缺少 Base URL：请在高级连接设置中填写并保存", {
 			testedModelId: plannedModelId,
@@ -172,7 +170,8 @@ export async function testKanbanModelProviderConnection(
 		message = `鉴权失败（HTTP ${httpStatusCode}）：Key 无效、过期或与当前端点不匹配（当前 ${credentialTail}）`;
 	} else if (httpStatusCode === 404) {
 		failureCode = "model_or_endpoint_not_found";
-		message = "模型或端点不可用（HTTP 404）：请核对 Base URL 与默认模型 ID";
+		// 不在文案里重复模型 ID：响应的 testedModelId 已带上实际测试的模型，由界面统一展示。
+		message = "模型或端点不可用（HTTP 404）：请核对 Base URL 与实际测试的模型";
 	} else if (httpStatusCode === 429) {
 		failureCode = "rate_limited";
 		message = "请求受限或额度不足（HTTP 429）：请检查服务商配额";
