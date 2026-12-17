@@ -20,6 +20,7 @@
 - 旧 RVF 用 `kanban task rvf-history` 只读查询；缺证与当前候选覆盖标 `unknown` → `docs/task-rvf-history-query.md`。
 - **跨设备同步**：main 权威在公开 origin，绿水位/deploy-ready/认领/部署影响 notes/WIP 在私有伴生仓（推送前 fail-closed 核验私有，禁推公开）；配置在目标仓库 git config `kanban.crossDeviceSync.*`，自动部署须用户登记原话 → `docs/cross-device-git-sync.md`。
 - 提交、base 同步与部署按真实授权执行：开工/计划/实现阶段不自动吸收 local main；Stop 及禁止提交/同步/推送/部署的明确限制优先。主动授权的 local deploy 边界见 `docs/local-redeployment-standard-entry-and-offline-recovery.md`。
+- **编排卡长期授权**：本仓 git config `kanban.standingAuthorization.*` 有登记、且逐项核对本卡在范围内时，提交、合入本机 main、本机部署不再逐次询问；对不上就停下问，agent 不得自行新增或扩大登记 → `docs/orchestrated-task-standing-authorization.md`。
 
 ---
 
@@ -101,7 +102,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 ## 约定
 
 - **TypeScript**：No `any` unless necessary；查 `node_modules` 类型、复用 SDK schema/helper；**NEVER inline imports**（禁动态/类型位 `import(...)`）；不降级代码消旧依赖报错，应升级依赖。
-- **Git / GitHub**：**NEVER commit unless user asks**；读 issue 必含全部 comments（`gh issue view <n> --json title,body,comments,labels,state`）；关 issue 用 `fixes #<n>` / `closes #<n>`。
+- **Git / GitHub**：**NEVER commit unless user asks**（例外仅限已登记的编排卡长期授权）；读 issue 必含全部 comments（`gh issue view <n> --json title,body,comments,labels,state`）；关 issue 用 `fixes #<n>` / `closes #<n>`。
 - **架构**：避薄壳转发封装，优先抽领域逻辑；外部浮动标识（`latest` 等）不固化当前解析值；写自定义工具前评估成熟依赖。
 - **web-ui**：Tailwind CSS v4 + Radix UI + lucide-react；**禁 Blueprint**、禁 `dark:`（恒暗）；本地 hook 优先 `@/utils/react-use`；样式用 Tailwind + `cn()`，tokens 以 `web-ui/src/styles/globals.css` `@theme` 为准；primitives 查 `web-ui/src/components/ui/`，toast 用 `sonner`/`showAppToast`。
 
