@@ -112,6 +112,8 @@
 											"**/subscription-quota",
 											"**/subscription-quota/**",
 											"**/claude-account-usage-monitor",
+											"**/device-account-usage",
+											"**/device-account-usage-contract",
 											"**/claude-account-usage-monitor/**"
 										],
 										"message": "Quota-Blind 防线（f5026）：普通 CLI 命令（含 task.ts / diagnostics.ts）严禁导入订阅配额控制面模块。"
@@ -180,6 +182,8 @@
 											"**/subscription-quota",
 											"**/subscription-quota/**",
 											"**/claude-account-usage-monitor",
+											"**/device-account-usage",
+											"**/device-account-usage-contract",
 											"**/claude-account-usage-monitor/**"
 										],
 										"message": "Quota-Blind 防线（f5026）：Working Agent 提示词、终端/ACP 启动器严禁导入订阅配额控制面模块。"

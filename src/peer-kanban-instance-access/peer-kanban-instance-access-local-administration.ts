@@ -319,6 +319,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		owningPeerProtocolVersion: local.peerProtocolVersion,
 		owningKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
 		grantId: bound.grant.grantId,
+		supportsDeviceAccountUsage: true,
 		grantedPermissionLevel: bound.grant.permissionLevel,
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
 		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
@@ -333,17 +334,20 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 
 export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 	endpoint: PeerKanbanInstanceIngressEndpoint,
-	options: { requestTimeoutMs?: number } = {},
+	options: { requestTimeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<PeerKanbanInstanceIngressHandshakeResponse> {
 	const local = await describeLocalKanbanInstanceForPeerAccess();
 	const rawResponse = await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
 		requestTimeoutMs: options.requestTimeoutMs ?? PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
-	}).peerInstanceAccess.handshakeWithOwningInstance.mutate({
-		accessorPersistentKanbanInstanceId: local.identity.persistentKanbanInstanceId,
-		accessorDisplayName: local.identity.displayName,
-		accessorPeerProtocolVersion: local.peerProtocolVersion,
-		accessorKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
-	});
+	}).peerInstanceAccess.handshakeWithOwningInstance.mutate(
+		{
+			accessorPersistentKanbanInstanceId: local.identity.persistentKanbanInstanceId,
+			accessorDisplayName: local.identity.displayName,
+			accessorPeerProtocolVersion: local.peerProtocolVersion,
+			accessorKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
+		},
+		options.signal ? { signal: options.signal } : undefined,
+	);
 	// 入口边界统一按向前兼容 schema 归一化（未知 Agent ID 降级为 null / 过滤，不流入本机运行时摘要）。
 	return peerKanbanInstanceIngressHandshakeResponseSchema.parse(rawResponse);
 }
@@ -498,6 +502,7 @@ export async function checkPairedPeerKanbanInstanceRecord(
 	record: PairedPeerKanbanInstanceRecordWithAccessToken,
 	options: {
 		explicitEndpoint?: PeerKanbanInstanceIngressEndpointEntry;
+		signal?: AbortSignal;
 		requestTimeoutMs?: number;
 		observeAccessTokenRejection?: boolean;
 		shouldObserveAccessTokenRejection?: () => boolean;
@@ -513,6 +518,7 @@ export async function checkPairedPeerKanbanInstanceRecord(
 	const startedAt = Date.now();
 	try {
 		const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor(outbound, {
+			...(options.signal ? { signal: options.signal } : {}),
 			requestTimeoutMs: options.requestTimeoutMs,
 		});
 		const roundTripLatencyMs = Math.max(0, Date.now() - startedAt);
