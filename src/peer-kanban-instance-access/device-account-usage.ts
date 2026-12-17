@@ -139,12 +139,16 @@ async function queryPeers<T>(
 }
 
 export async function getDeviceUsageOverview(
-	monitor: Pick<ClaudeAccountUsageMonitorService, "getSnapshot" | "listHistory">,
-	...providers: Array<() => DeviceAccountUsage>
+	readLocal: () => Promise<DeviceAccountUsage[]>,
 ): Promise<DeviceUsageOverview> {
-	const rows = await queryPeers(async (client) => localDeviceUsageSchema.parse(await client.readLocal.query()));
+	const [local, rows] = await Promise.all([
+		readLocal(),
+		queryPeers(async (client) =>
+			localDeviceUsageSchema.parse(await client.readLocal.query({ sampleOnDemand: true })),
+		),
+	]);
 	return {
-		local: readLocalDeviceUsage(monitor, ...providers),
+		local,
 		peers: rows.map(({ peer, data }) => ({ ...peer, accounts: data ?? [] })),
 	};
 }

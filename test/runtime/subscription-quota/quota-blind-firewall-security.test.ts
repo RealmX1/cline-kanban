@@ -242,6 +242,17 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 				buildLocalPeerReplicationResponse: () => service.buildLocalPeerReplicationResponse(),
 			};
 
+			const antigravity = {
+				providerId: "antigravity" as const,
+				antigravityStatus: "signed_in" as const,
+				accountFingerprint: "a".repeat(24),
+				maskedEmail: "a***@example.com",
+				planTier: null,
+				poolLabel: "Gemini Models",
+				sampledAtEpochMs: 1000,
+				sevenDay: null,
+				fiveHour: null,
+			};
 			const codex = {
 				providerId: "codex" as const,
 				accountFingerprint: "d".repeat(24),
@@ -253,8 +264,11 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 				codex: { status: "signed_in" as const, shortWindowMinutes: 300 },
 			};
 			const deviceUsageApi = {
-				getOverview: async () => ({ local: [codex], peers: [] }),
-				readLocal: () => [{ ...codex, accessToken: "private", accountId: "private" }],
+				getOverview: async () => ({ local: [codex, antigravity], peers: [] }),
+				readLocal: async () => [
+					{ ...codex, accessToken: "private", accountId: "private" },
+					{ ...antigravity, stderr: "private" },
+				],
 				checkClaudeActivity: async () => [],
 			};
 			// 1. Anonymous localhost caller -> UNAUTHORIZED
@@ -263,7 +277,9 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 			expect(await rejectionCodeOf(anonCaller.subscriptionQuotaPeer.readLocalObservations())).toBe("FORBIDDEN");
 
 			expect(await rejectionCodeOf(anonCaller.deviceUsage.getOverview())).toBe("UNAUTHORIZED");
-			expect(await rejectionCodeOf(anonCaller.deviceUsagePeer.readLocal())).toBe("FORBIDDEN");
+			expect(await rejectionCodeOf(anonCaller.deviceUsagePeer.readLocal({ sampleOnDemand: true }))).toBe(
+				"FORBIDDEN",
+			);
 			// 2. Working Agent carrying KANBAN_TASK_ID / CODEX_THREAD_ID without observer token -> FORBIDDEN
 			const workingAgentCaller = runtimeAppRouter.createCaller(
 				createContext({
@@ -311,7 +327,8 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 					peerKanbanInstanceAccessorPrincipal: { ...peerPrincipal, permissionLevel: "read" },
 				}),
 			);
-			expect(await readPeer.deviceUsagePeer.readLocal()).toEqual([codex]);
+			expect(await readPeer.deviceUsagePeer.readLocal({ sampleOnDemand: true })).toEqual([codex, antigravity]);
+			expect(await readPeer.deviceUsagePeer.readLocal()).toEqual([codex, antigravity]);
 			expect(await rejectionCodeOf(readPeer.deviceUsage.getOverview())).toBe("FORBIDDEN");
 			expect(await rejectionCodeOf(readPeer.claudeAccountUsageMonitor.getSnapshot())).toBe("FORBIDDEN");
 			const peerReplication = await peerCaller.subscriptionQuotaPeer.readLocalObservations();
@@ -332,7 +349,7 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 					},
 				}),
 			);
-			expect(await webUiCaller.deviceUsage.getOverview()).toEqual({ local: [codex], peers: [] });
+			expect(await webUiCaller.deviceUsage.getOverview()).toEqual({ local: [codex, antigravity], peers: [] });
 			expect(await rejectionCodeOf(webUiCaller.deviceUsagePeer.readLocal())).toBe("FORBIDDEN");
 			const webSnapshot = await webUiCaller.subscriptionQuota.getGatedForecast();
 			expect(webSnapshot.mode).toBe("gated");
@@ -408,7 +425,9 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 				),
 			).toBe("FORBIDDEN");
 			expect(await rejectionCodeOf(orchestratorCaller.deviceUsage.getOverview())).toBe("FORBIDDEN");
-			expect(await rejectionCodeOf(orchestratorCaller.deviceUsagePeer.readLocal())).toBe("FORBIDDEN");
+			expect(await rejectionCodeOf(orchestratorCaller.deviceUsagePeer.readLocal({ sampleOnDemand: true }))).toBe(
+				"FORBIDDEN",
+			);
 			expect(await rejectionCodeOf(orchestratorCaller.subscriptionQuotaPeer.readLocalObservations())).toBe(
 				"FORBIDDEN",
 			);

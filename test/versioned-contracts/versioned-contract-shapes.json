@@ -13,8 +13,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "b2af996aa6ccf6f15dd0b03fdc35226988e5c00d8594e5d0f91fa8dcf4c72b1e",
-		"compatibleChangeReason": "握手仅新增可选的 supportsDeviceAccountUsage。旧端忽略该字段，新端仅在对端明确支持时调用独立的设备用量和活动核对接口，既有请求与响应保持兼容。"
+		"shapeSha256": "b0b2675b10b76e4ba25ec2cde58c101296eac054f624477d16571ddd294bfcce",
+		"compatibleChangeReason": "Antigravity 沿用既有供应商枚举与分组用量行，仅增加可选采样状态。旧端忽略新字段，新端兼容缺省。readLocal 无参数仍只读现有快照，按需采样参数可省略，旧服务保留原有读取行为。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
