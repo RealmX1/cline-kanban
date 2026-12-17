@@ -1318,7 +1318,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// 展示请求允许按需采样。新旧版 Claude 活动核对均只读已有快照。
 	const readDeviceUsage = async (input?: { sampleOnDemand?: boolean }) =>
 		[
-			...readLocalDeviceUsage(claudeAccountUsageMonitorService, subscriptionQuotaForecastService.codexDeviceUsage.read),
+			...readLocalDeviceUsage(
+				claudeAccountUsageMonitorService,
+				subscriptionQuotaForecastService.codexDeviceUsage.read,
+			),
 			...(await readAntigravityUsage(input?.sampleOnDemand === true)),
 		].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
 
