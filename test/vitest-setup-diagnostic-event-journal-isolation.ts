@@ -14,6 +14,7 @@ export const VITEST_ISOLATION_ENV_VAR_NAMES = {
 	taskIncidentEventArchiveRoot: "KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT",
 	runtimeProcessLogRootDir: "KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR",
 	unreadablePersistedStatePreservationRoot: "KANBAN_UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT",
+	crossDeviceAutoRefreshDisabled: "KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED",
 } as const;
 
 export const DEFAULT_ARCHIVE_CLOSERS_REGISTRY_SYMBOL = Symbol.for("cline-kanban.default-archive-closers");
@@ -49,6 +50,9 @@ const unreadablePersistedStatePreservationTestRoot = mkdtempSync(
 );
 process.env[VITEST_ISOLATION_ENV_VAR_NAMES.unreadablePersistedStatePreservationRoot] =
 	unreadablePersistedStatePreservationTestRoot;
+// 跨设备自动拉取会对测试仓库的 origin 做 fetch 并快进本地 base，改变用例预期的 base 提交；测试默认关闭，
+// 需要它的用例显式删除这个变量。
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.crossDeviceAutoRefreshDisabled] = "1";
 
 afterAll(async () => {
 	const holder = globalThis as Record<symbol, Set<() => Promise<void>> | undefined>;

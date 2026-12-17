@@ -1,0 +1,119 @@
+{
+	"src/agent-session-history/task-conversation-history-cache-store.ts#PERSISTED_SESSION_CACHE_SCHEMA_VERSION": {
+		"version": 2,
+		"shapeSha256": "097351eb2739589d64166dc3ad5d85521c3a36f77da1f24333f09ebf572d6cc9"
+	},
+	"src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-protocol-messages.ts#AGENT_SESSION_PTY_HOST_WIRE_PROTOCOL_VERSION": {
+		"version": 1,
+		"shapeSha256": "68f3d9b87c964ac8b570e7c09d57e8cd87e6f5d5d19dd613531a3fa4de9d822e"
+	},
+	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "cb5c18185dcc6bf4ab9bbca3a2b3aaca092f7b0c919d430dd39fd5ff46ccac5e"
+	},
+	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
+		"version": 1,
+		"shapeSha256": "b2af996aa6ccf6f15dd0b03fdc35226988e5c00d8594e5d0f91fa8dcf4c72b1e",
+		"compatibleChangeReason": "握手仅新增可选的 supportsDeviceAccountUsage。旧端忽略该字段，新端仅在对端明确支持时调用独立的设备用量和活动核对接口，既有请求与响应保持兼容。"
+	},
+	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
+		"version": 1,
+		"shapeSha256": "51812f3b467d63ec8f8fced8ecd8503373805abb9e3704b18c943285c79235ee"
+	},
+	"src/core/session-activity.ts#SESSION_SUMMARY_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "0073241d4bf1b3735f8006fe0086126485b47d8be383c648d5ad208707706aa8"
+	},
+	"src/core/task-capsule-contract.ts#TASK_CAPSULE_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "6ba0a3c332cfeff8a385cbe4344161e0011f672f39cd3cef88b931435e3e25a4"
+	},
+	"src/cross-device-sync/coordination.ts#RED_CLAIM_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "885d12062d4a8fd47fe4066b563f305784aeb45466aa24017ea0bdaa335d010e"
+	},
+	"src/cross-device-sync/deploy-impact.ts#DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "b2b397298ef0e584b59e779726e2ac8e4e908ce60a911f1d9b38df57de46ff84"
+	},
+	"src/cross-device-sync/deploy-impact.ts#GREEN_ATTESTATION_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "256ee75558f15884120b3ad0062a0f5fa4715d246279ed69497947f695713866"
+	},
+	"src/file-exchange/file-exchange-contract.ts#FILE_EXCHANGE_MANIFEST_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "564e470ac8cbaae1b159b7e492e8b9c7627043961233a6367b38dc69165818d5"
+	},
+	"src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker.mjs#INTER_WORK_UNIT_RELATION_LEDGER_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "d623e83843695cf47a90eecc7c0a74819b174c53427112fb73b48c7d3c46d262"
+	},
+	"src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events.ts#RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION": {
+		"version": 9,
+		"shapeSha256": "57a6585ef79cec425705405cd1ab6f6d5333df830f57584a4445f2f559eb0f3a"
+	},
+	"src/mainline-test-train/mainline-test-train-health-and-reverify.ts#REVERIFY_BUDGET_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "77e92d8fe436e4b5cdf195aab3ff57d3df5940b6559b1851fb1966851dcd6e6e"
+	},
+	"src/mainline-test-train/mainline-test-train-telemetry-sidecar.ts#MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "dccd99201540719c26f3ee185e3a3d5176bfdbdf9c21aea028936cee594b7723"
+	},
+	"src/mainline-test-train/mainline-test-train-watermark-store.ts#MAINLINE_TEST_TRAIN_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "18b34cf9c64f3165b6ec2ddb6063c4406f3a6cce3aa8bf57074521cd0e6c646b"
+	},
+	"src/mainline-test-train/triage-deploy-impact-evidence.ts#TRIAGE_DEPLOY_IMPACT_EVIDENCE_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "d60f6dbb19d2844072dd8e795f4270dc8b16a03b6b18b76aff46b593a074dc3a"
+	},
+	"src/peer-kanban-instance-access/migration-coverage-exclusion-policy.ts#MIGRATION_COVERAGE_EXCLUSION_POLICY_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "419a21a5fd5686be6131c04a0d8808fd17d35501ffc372da0ef3ce3891235f57"
+	},
+	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
+		"version": 3,
+		"shapeSha256": "a919689f776f20638e078839c7cd3d3587af521d468b5dc4a806309aad696433"
+	},
+	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "2db952191b28cf241b9e31bd2fc8ca82d0a11bf7e7ab59930393d7df377261fd"
+	},
+	"src/state/agent-session-reclamation-deadline-store.ts#AGENT_SESSION_RECLAMATION_DEADLINE_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "b0c4b83dd88673f618a9991db2c6f518f76e40a3b660f9c2249645503627e634"
+	},
+	"src/state/exploratory-findings-store.ts#EXPLORATORY_FINDINGS_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "c0d4b9913226162d035b0cc6e88f6cd4188abbabb568e2e306f687c3371ed35e"
+	},
+	"src/state/queued-task-prompt-delivery-history-archive.ts#QUEUED_TASK_PROMPT_DELIVERY_HISTORY_RECORD_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "ee728e9e1a16cbfded57a08bd1eeda67b98ad5573ced6be07a3ffd52299648ed"
+	},
+	"src/state/workspace-state.ts#INDEX_VERSION": {
+		"version": 1,
+		"shapeSha256": "b57df9450d087e2b881a2fd438f97a0cb89d9a5fe69f905d80e5a32bc6ff11b5"
+	},
+	"src/task-incident-event-archive/task-incident-event-archive-database-worker.mjs#SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "d45eae76adc48ade66a91fb4d23f182c32b199cb1b261366cb0101979f0c2785"
+	},
+	"src/terminal/terminal-session-adoption-record-for-runtime-restart.ts#TERMINAL_SESSION_ADOPTION_RECORD_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "b3c657c52bd122b8e70f145002bfc3e0e1f134a4519aa2759bb08544ce58e9bc"
+	},
+	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "896cb3106c77f78e794f54a290a96ceeb3f9c5adb5c743a750b9f0b581ef7c42"
+	},
+	"src/validation-cache/shared-validation-receipt-store.ts#SHARED_VALIDATION_RECEIPT_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "543128cd502293b3b6e2a133aaff3f3aebad63a00d98e56cb87fc393b91885fe"
+	},
+	"src/workspace/task-commit-integration-provenance.ts#TASK_COMMIT_INTEGRATION_PROVENANCE_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "c1baa4853d25384c8808b1580446c0512de88c643a44c2f0ce88b9098dfe2593"
+	}
+}

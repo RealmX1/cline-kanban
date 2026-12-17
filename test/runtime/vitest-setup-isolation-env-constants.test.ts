@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME } from "../../src/cross-device-sync/config";
 import { DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR } from "../../src/diagnostics/rotating-jsonl-diagnostic-event-journal";
 import { RUNTIME_PROCESS_LOG_ROOT_DIR_ENV_VAR } from "../../src/diagnostics/runtime-process-stderr-mirror";
 import { INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT_ENVIRONMENT_VARIABLE_NAME } from "../../src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
@@ -45,6 +46,9 @@ describe("vitest-setup-diagnostic-event-journal-isolation", () => {
 			DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR,
 		);
 		expect(VITEST_ISOLATION_ENV_VAR_NAMES.notificationArchiveTestRoot).toBe("KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT");
+		expect(VITEST_ISOLATION_ENV_VAR_NAMES.crossDeviceAutoRefreshDisabled).toBe(
+			CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME,
+		);
 		expect(VITEST_ISOLATION_ENV_VAR_NAMES.interWorkUnitRelationLedgerStorageRoot).toBe(
 			INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT_ENVIRONMENT_VARIABLE_NAME,
 		);

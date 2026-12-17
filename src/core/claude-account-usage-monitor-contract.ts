@@ -146,7 +146,8 @@ export const claudeAccountUsageSampleRecordSchema = z.object({
 });
 export type ClaudeAccountUsageSampleRecord = z.infer<typeof claudeAccountUsageSampleRecordSchema>;
 
-export const claudeAccountUsageAnomalyStatusSchema = z.enum(["open", "acknowledged", "dismissed"]);
+// historical 只用于展示旧版纯 5 小时提醒，不代表用户已经确认或忽略。
+export const claudeAccountUsageAnomalyStatusSchema = z.enum(["open", "acknowledged", "dismissed", "historical"]);
 export type ClaudeAccountUsageAnomalyStatus = z.infer<typeof claudeAccountUsageAnomalyStatusSchema>;
 
 export const claudeAccountUsageAnomalyRecordSchema = z.object({
@@ -178,10 +179,32 @@ export const claudeAccountUsageMonitorStatusSchema = z.enum([
 ]);
 export type ClaudeAccountUsageMonitorStatus = z.infer<typeof claudeAccountUsageMonitorStatusSchema>;
 
+const weeklySharePercent = z.number().min(0).max(100);
+const weeklyShareBounds = z.object({
+	min: weeklySharePercent,
+	max: weeklySharePercent.nullable(),
+});
+
+export const claudeSessionWeeklyShareSchema = z.union([
+	z.object({
+		kind: z.enum(["point", "range", "lower_bound"]),
+		startEpochMs: z.number().int().nonnegative(),
+		isPrecise: z.boolean(),
+		ofUsedPercent: weeklyShareBounds.nullable(),
+		ofLimitPercent: weeklyShareBounds,
+	}),
+	z.object({
+		kind: z.literal("unavailable"),
+		reason: z.enum(["unknown_window", "unknown_account", "account_changed", "usage_decreased", "missing_history"]),
+	}),
+]);
+export type ClaudeSessionWeeklyShare = z.infer<typeof claudeSessionWeeklyShareSchema>;
+
 export const runtimeClaudeAccountUsageMonitorSnapshotSchema = z.object({
 	status: claudeAccountUsageMonitorStatusSchema,
 	settings: claudeAccountUsageMonitorSettingsSchema,
 	latestReading: claudeAccountUsageReadingSchema.nullable(),
+	currentSessionWeeklyShare: claudeSessionWeeklyShareSchema.optional(),
 	lastSampleClassification: claudeAccountUsageSampleClassificationSchema.nullable(),
 	lastPollAttemptAtEpochMs: z.number().int().nonnegative().nullable(),
 	lastSuccessfulPollAtEpochMs: z.number().int().nonnegative().nullable(),

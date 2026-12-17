@@ -13,6 +13,7 @@ import {
 	usePeerKanbanInstanceManagementPanel,
 } from "@/hooks/use-peer-kanban-instance-management-panel";
 import type { RuntimeProjectSummary } from "@/runtime/types";
+import { notifySubscriptionQuotaForecastInvalidated } from "@/stores/subscription-quota-forecast-store";
 import type {
 	IssuedPeerAccessGrantSummary,
 	LocalInstancePeerAccessOverview,
@@ -280,7 +281,17 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				fiveHour: { utilizationPercent: 41, isPrecise: true, resetsAtIso: "2026-12-16T10:00:00.000Z" },
 				sevenDay: null,
 			};
-			data.local.push(gemini, group);
+			// 不同供应商即使指纹相同，也不能借用对端模型组读数或增加共用计数。
+			data.local.push(gemini, group, {
+				providerId: "codex",
+				accountFingerprint: gemini.accountFingerprint,
+				maskedEmail: null,
+				planTier: null,
+				sampledAtEpochMs: null,
+				fiveHour: null,
+				sevenDay: null,
+				codex: { status: "signed_in", shortWindowMinutes: 180 },
+			});
 			data.peers[0]?.accounts.push({ ...gemini }, { ...group });
 			usageQuery.mockResolvedValue(data);
 			function Harness() {
@@ -313,6 +324,8 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			expect(text.match(/Antigravity Claude and GPT models5h 41\.0%周 未知/gu)).toHaveLength(2);
 			expect(text.match(/a\*\*\*@example.com已登录采样/gu)).toHaveLength(4);
 			expect(text.match(/2 台共用/gu)).toHaveLength(6);
+			expect(text).toContain("3h 未知周 未知");
+			expect(text).not.toContain("读数来自");
 			expect(text).not.toMatch(/3 台共用|cccccccccccccccccccccccc/u);
 			expect(document.body.querySelectorAll('time[datetime="2026-12-21T00:00:00.000Z"]')).toHaveLength(2);
 			expect(document.body.querySelectorAll('time[datetime="2026-12-16T10:00:00.000Z"]')).toHaveLength(2);
@@ -382,6 +395,99 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		} finally {
 			errors.mockRestore();
 			vi.useRealTimers();
+		}
+	});
+
+	it.each(["快捷弹窗", "管理页"])("%s 展示本机和对端 Codex 独立读数、实际窗口、采样和共用标记", async (surface) => {
+		const data = usageOverview();
+		const codex: DeviceAccountUsage = {
+			providerId: "codex",
+			accountFingerprint: "c".repeat(24),
+			maskedEmail: null,
+			planTier: "pro",
+			sampledAtEpochMs: 1700000001000,
+			fiveHour: { utilizationPercent: 18, isPrecise: false, resetsAtIso: "2026-12-17T06:00:00.000Z" },
+			sevenDay: null,
+			codex: { status: "signed_in", shortWindowMinutes: 180 },
+		};
+		data.local.push(codex);
+		for (const peer of data.peers) {
+			peer.accounts = [
+				{
+					...codex,
+					fiveHour: null,
+					sevenDay: { utilizationPercent: 61, isPrecise: false, resetsAtIso: "2026-12-21T06:00:00.000Z" },
+				},
+			];
+		}
+		usageQuery.mockResolvedValue(data);
+		function Harness() {
+			const controller = usePeerKanbanInstanceManagementPanel([]);
+			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />;
+		}
+		const render = (time: number) => (
+			<PairedPeersManagementPanel
+				peers={[makePeerLiveStatus()]}
+				lastRefreshedAt={time}
+				grants={[]}
+				focusTarget={null}
+				onRefreshAll={vi.fn()}
+				onOpenPairingWizard={vi.fn()}
+				onNavigateToGrantsTab={vi.fn()}
+			/>
+		);
+		if (surface === "快捷弹窗") {
+			await act(async () => root.render(<Harness />));
+			await act(async () =>
+				container.querySelector<HTMLButtonElement>('[data-testid="top-bar-peer-instance-status-trigger"]')?.click(),
+			);
+		} else {
+			await act(async () => root.render(render(1)));
+		}
+		const text = document.body.textContent ?? "";
+		expect(text.match(/Codex/g)).toHaveLength(2);
+		expect(text.match(/2 台共用/g)).toHaveLength(2);
+		expect(text.match(/已登录/g)).toHaveLength(2);
+		expect(text).toContain("3h 18%");
+		expect(text).toContain("周 未知");
+		expect(text).toContain("3h 未知");
+		expect(text).toContain("周 61%");
+		expect(text).not.toContain("c".repeat(24));
+		expect(text).toContain("3h 重置");
+		expect(text).toContain("周重置");
+		expect(document.querySelectorAll('time[datetime="2023-11-14T22:13:21.000Z"]')).toHaveLength(2);
+		expect(document.querySelector('[aria-label*="Codex 异常监测"]')).toBeNull();
+		expect(document.querySelector('[aria-label*="Claude 异常监测"]')).toBeTruthy();
+		usageQuery.mockResolvedValue({
+			...data,
+			local: [
+				{
+					...codex,
+					planTier: null,
+					fiveHour: null,
+					sampledAtEpochMs: null,
+					codex: { status: "signed_in", shortWindowMinutes: null },
+				},
+			],
+		});
+		await act(async () => notifySubscriptionQuotaForecastInvalidated());
+		expect(document.body.textContent).toContain("读数来自客厅 Mac mini");
+		expect(document.body.textContent?.match(/pro/g)).toHaveLength(2);
+		expect(document.body.textContent?.match(/周 61%/g)).toHaveLength(2);
+		expect(document.body.textContent).not.toContain("3h 18%");
+		if (surface === "管理页") {
+			usageQuery.mockResolvedValue({ ...data, local: [{ ...codex, accountFingerprint: "a".repeat(24) }] });
+			await act(async () => root.render(render(2)));
+			expect(container.textContent).not.toContain("台共用");
+			expect(container.textContent).not.toContain("读数来自");
+			usageQuery.mockResolvedValue({
+				...data,
+				peers: data.peers.map((peer) => ({ ...peer, status: "access_denied" })),
+			});
+			await act(async () => root.render(render(3)));
+			expect(container.textContent).toContain("Codex · 无权访问");
+			expect(container.textContent).not.toContain("周重置");
+			expect(container.textContent).not.toContain("台共用");
 		}
 	});
 

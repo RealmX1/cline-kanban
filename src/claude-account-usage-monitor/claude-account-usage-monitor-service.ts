@@ -13,6 +13,7 @@ import type {
 	ClaudeAccountUsageMonitorStatus,
 	ClaudeAccountUsageSampleClassification,
 	ClaudeAccountUsageSampleRecord,
+	ClaudeSessionWeeklyShare,
 	RuntimeClaudeAccountUsageMonitorSnapshot,
 } from "../core/claude-account-usage-monitor-contract";
 import type { PeerClaudeActivityRequest, PeerClaudeActivityResult } from "../core/device-account-usage-contract";
@@ -28,7 +29,8 @@ import {
 	type WorkspaceTaskSessionSummaryEntry,
 } from "./local-claude-activity-detector";
 import { createPeerActivityVerifier } from "./peer-activity";
-import { evaluateClaudeUsageDelta, reconcilePeerActivity } from "./usage-delta-anomaly-evaluator";
+import { calculateSessionWeeklyShare } from "./session-weekly-share";
+import { compareUsageAccounts, evaluateClaudeUsageDelta, reconcilePeerActivity } from "./usage-delta-anomaly-evaluator";
 
 const MANUAL_POLL_COOLDOWN_MS = 30_000;
 const MANUAL_POLL_FAILURE_COOLDOWN_MS = 10_000;
@@ -167,6 +169,7 @@ export function createClaudeAccountUsageMonitorService(
 				? "starting_probe"
 				: "disabled";
 	let latestSample: ClaudeAccountUsageSampleRecord | null = initialSample;
+	let cachedWeeklyShare: ClaudeSessionWeeklyShare | undefined;
 	let lastSampleClassification: ClaudeAccountUsageSampleClassification | null = initialSample?.classification ?? null;
 	let lastPollAttemptAtEpochMs: number | null = initialSample?.sampledAtEpochMs ?? null;
 	let lastSuccessfulPollAtEpochMs: number | null = initialSample?.sampledAtEpochMs ?? null;
@@ -192,11 +195,27 @@ export function createClaudeAccountUsageMonitorService(
 
 	const buildSnapshotUnsafe = (): RuntimeClaudeAccountUsageMonitorSnapshot => {
 		const settings = store.getSettings();
+		const latestReading =
+			hasVerifiedReading && baselineAnchorSample && settings.enabled ? (latestSample?.reading ?? null) : null;
+		// 每个新读数只查一次历史，复用缓存、重启验证旧样本和刷新快照均走同一入口。
+		let currentSessionWeeklyShare = latestReading ? cachedWeeklyShare : undefined;
+		if (latestReading && !currentSessionWeeklyShare) {
+			try {
+				currentSessionWeeklyShare = calculateSessionWeeklyShare(
+					latestReading,
+					store.listSamplesSinceWithPredecessor,
+				);
+				cachedWeeklyShare = currentSessionWeeklyShare;
+			} catch {
+				currentSessionWeeklyShare = { kind: "unavailable", reason: "missing_history" };
+				options.warn?.("[claude-account-usage-monitor] 无法读取当前窗口的周用量历史");
+			}
+		}
 		return {
 			status,
 			settings,
-			latestReading:
-				hasVerifiedReading && baselineAnchorSample && settings.enabled ? (latestSample?.reading ?? null) : null,
+			latestReading,
+			currentSessionWeeklyShare,
 			lastSampleClassification,
 			lastPollAttemptAtEpochMs,
 			lastSuccessfulPollAtEpochMs,
@@ -328,14 +347,25 @@ export function createClaudeAccountUsageMonitorService(
 					return { sample: null, anomaly: null, succeeded: false };
 				}
 				const completedAtMs = now();
+				const accountMatch =
+					probeResult.ok && latestSample ? compareUsageAccounts(latestSample.reading, probeResult.reading) : null;
+				const staleReading =
+					probeResult.ok &&
+					latestSample &&
+					probeResult.reading.fetchedAtEpochMs <= latestSample.reading.fetchedAtEpochMs;
 				if (
 					probeResult.ok &&
 					!baselineAnchorSample &&
 					latestSample &&
-					(probeResult.fromFreshCache ||
-						probeResult.reading.fetchedAtEpochMs <= latestSample.reading.fetchedAtEpochMs)
+					(probeResult.fromFreshCache || staleReading)
 				) {
 					probeResult = { ok: false, errorKind: "probe_error", errorMessage: "等待 Claude 刷新读数后重建基线。" };
+				} else if (staleReading && accountMatch === "unknown") {
+					probeResult = {
+						ok: false,
+						errorKind: "probe_error",
+						errorMessage: "无法确认缓存读数所属账号，等待新读数。",
+					};
 				}
 				if (!probeResult.ok) {
 					lastPollSucceeded = false;
@@ -379,19 +409,21 @@ export function createClaudeAccountUsageMonitorService(
 				// 若 SQLite 初始化失败已降级为内存模式，始终保留可见告警，不被后续正常采样静默覆盖。
 				lastErrorMessage = storageDegradedErrorMessage;
 				lastPollSucceeded = true;
-				hasVerifiedReading = true;
+				if (accountMatch !== "same") hasVerifiedReading = false;
 				lastSuccessfulPollAtEpochMs = completedAtMs;
 				verifier.observeIdentity(probeResult.reading.accountUuid, probeResult.reading.fetchedAtEpochMs);
 				status = storageDegradedErrorMessage !== null ? "probe_error" : "healthy";
 
-				// 若返回的读数时间戳不晚于上一条已落盘样本（例如同一次缓存被重复读出），不重复落盘也不推移归因锚点。
-				if (latestSample && probeResult.reading.fetchedAtEpochMs <= latestSample.reading.fetchedAtEpochMs) {
+				// 仅同账号比较缓存时间戳。其他账号的独立读数即使时间更早，也要记录换号并切断历史。
+				if (latestSample && staleReading && accountMatch === "same") {
+					hasVerifiedReading = true;
 					scheduleNextPoll(pollIntervalMs);
 					emitSnapshot();
 					return { sample: latestSample, anomaly: null, succeeded: true };
 				}
 
-				const comparisonAnchor = baselineAnchorSample;
+				const comparisonAnchor =
+					baselineAnchorSample && accountMatch === "different" ? latestSample : baselineAnchorSample;
 				// 归因窗口严格以读数真实采集时刻 fetchedAtEpochMs 为界：
 				// 1) 起点取锚点读数的 fetchedAtEpochMs，防止缓存复用造成的窗口前移漏检本机活动；
 				// 2) 终点不超过当前读数的 fetchedAtEpochMs，防止外部增长之后才启动的本机任务反向掩盖告警。
@@ -480,6 +512,8 @@ export function createClaudeAccountUsageMonitorService(
 				});
 
 				latestSample = sample;
+				hasVerifiedReading = true;
+				cachedWeeklyShare = undefined;
 				if (shouldUpdateBaselineAnchor) {
 					baselineAnchorSample = sample;
 				}

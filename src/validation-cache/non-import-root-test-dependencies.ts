@@ -6,6 +6,11 @@ export interface ExplicitNonImportRootTestRule {
 	readonly id: string;
 	readonly pathGlobs: readonly string[];
 	readonly testFiles: readonly string[];
+	/**
+	 * 只是附带要跑的检查，不代表改动文件已被完整覆盖：改动在依赖图里找不到消费者时，
+	 * 增量账本仍按未知影响保守重跑全部，不因命中本规则而放宽。
+	 */
+	readonly supplementary?: boolean;
 }
 
 /**
@@ -88,6 +93,13 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 		id: "web-e2e-scripts-and-playwright",
 		pathGlobs: ["web-ui/scripts/**", "web-ui/playwright.config.ts"],
 		testFiles: ["test/scripts/web-e2e-sandbox-guard.test.ts"],
+	},
+	{
+		// 版本守卫直接扫描运行时源码：新增的版本常量可能出现在任何文件，契约结构也不经 import 读取。
+		id: "versioned-contract-shapes",
+		pathGlobs: ["src/**", "packages/**", "test/versioned-contracts/*.json"],
+		testFiles: ["test/versioned-contracts/versioned-contract-shapes.test.ts"],
+		supplementary: true,
 	},
 	{
 		id: "web-ui-tsconfig-and-vitest",
@@ -193,8 +205,11 @@ export function selectRootBrowserIntegrationTestFiles(
 }
 
 export interface ExplicitNonImportDependencyMatch {
+	/** 不含 supplementary 规则。 */
 	matchedRuleIds: string[];
 	matchedTestFiles: string[];
+	/** 命中的规则里，能说明改动文件消费者的那部分测试（不含 supplementary 规则）。 */
+	coveringTestFiles: string[];
 	matchedWebUiBrowserSubset: boolean;
 }
 
@@ -206,13 +221,14 @@ export function resolveExplicitNonImportRootTestConsumers(options: {
 	const normalized = normalizeRelPath(options.changedFile);
 	const matchedRuleIds: string[] = [];
 	const matchedTestSet = new Set<string>();
+	const supplementaryTestSet = new Set<string>();
 	let matchedWebUiBrowserSubset = false;
 
 	for (const rule of EXPLICIT_NON_IMPORT_ROOT_TEST_RULES) {
 		if (rule.pathGlobs.some((glob) => globMatchesRelativePath(glob, normalized))) {
-			matchedRuleIds.push(rule.id);
+			if (!rule.supplementary) matchedRuleIds.push(rule.id);
 			for (const testFile of rule.testFiles) {
-				matchedTestSet.add(normalizeRelPath(testFile));
+				(rule.supplementary ? supplementaryTestSet : matchedTestSet).add(normalizeRelPath(testFile));
 			}
 		}
 	}
@@ -237,7 +253,8 @@ export function resolveExplicitNonImportRootTestConsumers(options: {
 
 	return {
 		matchedRuleIds,
-		matchedTestFiles: [...matchedTestSet].sort(),
+		matchedTestFiles: [...new Set([...matchedTestSet, ...supplementaryTestSet])].sort(),
+		coveringTestFiles: [...matchedTestSet].sort(),
 		matchedWebUiBrowserSubset,
 	};
 }

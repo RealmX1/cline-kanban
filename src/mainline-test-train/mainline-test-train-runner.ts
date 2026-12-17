@@ -24,6 +24,7 @@ import {
 	type PackagedBrowserAcceptanceSourceIdentity,
 	packagedBrowserAcceptanceReceiptSchema,
 } from "../core/packaged-browser-acceptance-receipt-contract";
+import { publishTrainGreenAcrossDevices, type TrainGreenPublication } from "../cross-device-sync/train-integration";
 import type { RunPackagedBrowserAcceptanceResult } from "../deployment/packaged-browser-acceptance-runner";
 import { parseVitestJsonTestFileResults } from "../validation-cache/incremental-full-suite-ledger";
 import {
@@ -137,6 +138,8 @@ export type RunMainlineTestTrainResult =
 			watermarksPath: string;
 			watermarks: MainlineTrainWatermarksFile;
 			isolatedWorktreePath: string | null;
+			/** 本轮判绿后向跨设备协调远端发布的结果；未判绿或未运行发布时缺省。 */
+			crossDeviceGreenPublication?: TrainGreenPublication;
 	  };
 
 interface TrainStageDefinition {
@@ -1498,6 +1501,19 @@ export async function runMainlineTestTrain(options: {
 			latestRunIdByPlatform: { [platformKey]: runId },
 		};
 
+		// 跨设备同步：判绿后发布判绿证明、绿水位与 deploy-ready（仓库未配置协调远端时直接跳过；失败不影响本轮结论）。
+		const crossDeviceGreenPublication =
+			!anyFailed && coversAllRequiredStages
+				? await publishTrainGreenAcrossDevices({
+						repoPath: repositoryPath,
+						baseRef,
+						platformKey,
+						commitOid: targetCommitSha,
+						trainRunId: runId,
+						verifiedAtIso: concludedAtIso,
+					}).catch(() => undefined)
+				: undefined;
+
 		return {
 			outcome: status,
 			runRecord,
@@ -1505,6 +1521,7 @@ export async function runMainlineTestTrain(options: {
 			watermarksPath,
 			watermarks: aggregatedWatermarks,
 			isolatedWorktreePath,
+			...(crossDeviceGreenPublication ? { crossDeviceGreenPublication } : {}),
 		};
 	} finally {
 		await lockResult.release();

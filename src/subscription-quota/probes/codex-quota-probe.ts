@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type {
@@ -41,7 +41,7 @@ function readFiniteNumber(value: unknown): number | null {
 	return null;
 }
 
-function parseEpochMs(value: unknown): number | null {
+export function parseEpochMs(value: unknown): number | null {
 	const numeric = readFiniteNumber(value);
 	if (numeric !== null) {
 		return numeric < 10_000_000_000 ? Math.round(numeric * 1000) : Math.round(numeric);
@@ -271,6 +271,7 @@ export function resolveCodexHomePathFromRolloutPath(rolloutPath: string | null |
 
 export function resolveCodexAccountIdentity(codexHomePath?: string): {
 	accountFingerprint: string;
+	credentialsUpdatedAtEpochMs?: number;
 	accessToken: string | null;
 	accountIdHeader: string | null;
 	hasValidLocalCredentials: boolean;
@@ -287,6 +288,7 @@ export function resolveCodexAccountIdentity(codexHomePath?: string): {
 	}
 	try {
 		const raw = JSON.parse(readFileSync(authPath, "utf8")) as Record<string, unknown>;
+		const credentialsUpdatedAtEpochMs = statSync(authPath).mtimeMs;
 		const tokens = asRecord(raw.tokens);
 		const accountId =
 			(typeof tokens?.account_id === "string" && tokens.account_id.trim()) ||
@@ -299,6 +301,7 @@ export function resolveCodexAccountIdentity(codexHomePath?: string): {
 		const canonical = accountId ? `account:${accountId}` : `home:${effectiveHome}`;
 		return {
 			accountFingerprint: computeSubscriptionAccountFingerprint("codex", canonical),
+			credentialsUpdatedAtEpochMs,
 			accessToken,
 			accountIdHeader: accountId,
 			hasValidLocalCredentials: Boolean(accessToken),
@@ -479,6 +482,13 @@ export async function supplementCodexResetCreditsReadOnly(input: {
 }
 
 export interface ProbeCodexQuotaOptions {
+	onRateLimits?: (sample: {
+		accountFingerprint: string;
+		payload: unknown;
+		sampledAtEpochMs: number;
+		credentialsAtStart?: number;
+		transportFailed: boolean;
+	}) => void;
 	codexBinary?: string;
 	codexArgs?: readonly string[];
 	codexHomePath?: string;
@@ -661,6 +671,13 @@ export async function probeCodexQuotaViaAppServer(
 	);
 
 	const sampledAtEpochMs = now();
+	options.onRateLimits?.({
+		accountFingerprint: identity.accountFingerprint,
+		credentialsAtStart: identity.credentialsUpdatedAtEpochMs,
+		transportFailed: !rpcResult.ok,
+		payload: rpcResult.ok ? rpcResult.result : null,
+		sampledAtEpochMs,
+	});
 	if (!rpcResult.ok) {
 		const isCliMissing = /ENOENT|not found/i.test(rpcResult.error);
 		return {
