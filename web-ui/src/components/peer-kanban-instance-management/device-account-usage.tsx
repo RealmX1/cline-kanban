@@ -1,6 +1,7 @@
 import { Shield, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ClaudeAccountUsageMonitorDialog } from "@/components/claude-account-usage-monitor-dialog";
+import { AntigravityUsageDetails } from "@/components/peer-kanban-instance-management/antigravity-usage-details";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -28,7 +29,17 @@ const failures = {
 	peer_reported_error: "读取失败",
 };
 const providers = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", kimi: "Kimi" };
-const presenters = [{ providerId: "codex", present: codexUsagePresentation }] as const;
+const presenters = [
+	{ providerId: "codex", present: codexUsagePresentation },
+	{
+		providerId: "antigravity",
+		present: (account: DeviceAccountUsage) => ({
+			label: "5h",
+			sample: account,
+			details: <AntigravityUsageDetails account={account} />,
+		}),
+	},
+] as const;
 const localId = "local";
 interface Device {
 	peer: { persistentKanbanInstanceId: string; displayName: string; grantId: string };
@@ -88,7 +99,7 @@ export function DeviceUsageLine({
 	return (
 		<div className="mt-2 min-w-0 space-y-1 border-t border-border pt-1.5 text-xs">
 			<div className="flex flex-wrap items-center gap-2">
-				<strong className="font-medium">
+				<strong className={cn("font-medium", account.providerId === "antigravity" && "w-full break-words")}>
 					{name} {account.poolLabel}
 				</strong>
 				<UsageWindow
@@ -238,11 +249,16 @@ export function useDeviceUsage(
 		}
 		let cancelled = false;
 		let timer: number | undefined;
+		let retries = 0;
 		async function load() {
 			setSettledRevision(null);
+			let sampling = false;
 			try {
 				const overview = await readDeviceUsageOverview();
 				if (!cancelled) {
+					const pending = (a: DeviceAccountUsage) =>
+						a.providerId === "antigravity" && a.antigravityStatus === "sampling";
+					sampling = overview.local.some(pending) || overview.peers.some((peer) => peer.accounts.some(pending));
 					setData(overview);
 					setSettledRevision(revision);
 				}
@@ -252,7 +268,9 @@ export function useDeviceUsage(
 					setSettledRevision(revision);
 				}
 			} finally {
-				if (!cancelled) timer = window.setTimeout(load, 60_000);
+				// 仅在慢采样期间短暂追读，避免异常对端导致无限快速轮询。
+				retries = sampling && retries < 5 ? retries + 1 : 0;
+				if (!cancelled) timer = window.setTimeout(load, retries ? 2_000 : 60_000);
 			}
 		}
 		void load();
@@ -304,7 +322,11 @@ export function useDeviceUsage(
 					))}
 				</div>
 			);
+		const occurrences = new Map<string, number>();
 		const lines = device.accounts.map((account) => {
+			const label = `${account.providerId}-${account.poolLabel ?? ""}`;
+			const count = (occurrences.get(label) ?? 0) + 1;
+			occurrences.set(label, count);
 			const shared = [...devices].flatMap(([otherId, other]) => {
 				if (otherId === id || !account.accountFingerprint) return [];
 				const match = other.accounts.find(
@@ -314,7 +336,7 @@ export function useDeviceUsage(
 			});
 			return (
 				<DeviceUsageLine
-					key={`${account.providerId}-${account.poolLabel ?? ""}`}
+					key={`${label}-${count}`}
 					account={account}
 					open={open}
 					deviceName={device.name}

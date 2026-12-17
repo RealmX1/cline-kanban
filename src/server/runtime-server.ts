@@ -32,6 +32,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
+import { MAX_LOCAL_DEVICE_USAGE_ROWS } from "../core/device-account-usage-contract";
 import {
 	decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
@@ -202,6 +203,7 @@ import {
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
+import { createAntigravityDeviceUsageReader } from "../subscription-quota/antigravity-device-account-usage";
 import { resolveSubscriptionQuotaControlPlaneRootPath } from "../subscription-quota/quota-control-plane-storage";
 import { SubscriptionQuotaForecastService } from "../subscription-quota/subscription-quota-forecast-service";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
@@ -1283,6 +1285,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const persistentLocalInstanceIdentity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(
 		() => null,
 	);
+	const readAntigravityUsage = createAntigravityDeviceUsageReader({
+		samplingInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
+	});
 	const subscriptionQuotaForecastService = new SubscriptionQuotaForecastService({
 		localInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 		localInstanceDisplayName: persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
@@ -1309,6 +1314,16 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		warn: deps.warn,
 	});
+
+	// 展示请求允许按需采样。新旧版 Claude 活动核对均只读已有快照。
+	const readDeviceUsage = async (input?: { sampleOnDemand?: boolean }) =>
+		[
+			...readLocalDeviceUsage(
+				claudeAccountUsageMonitorService,
+				subscriptionQuotaForecastService.codexDeviceUsage.read,
+			),
+			...(await readAntigravityUsage(input?.sampleOnDemand === true)),
+		].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
 
 	// Claude Code / Codex 的模型 token 用量：每 5 分钟增量读 transcript / rollout，写累计快照进 journal。
 	// Codex rollout 里的 rate_limits 通过内存回调直通独立的订阅配额控制面，不再写入通用诊断日志。
@@ -2722,16 +2737,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
 			deviceUsageApi: {
-				getOverview: () =>
-					getDeviceUsageOverview(
-						claudeAccountUsageMonitorService,
-						subscriptionQuotaForecastService.codexDeviceUsage.read,
-					),
-				readLocal: () =>
-					readLocalDeviceUsage(
-						claudeAccountUsageMonitorService,
-						subscriptionQuotaForecastService.codexDeviceUsage.read,
-					),
+				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
+				readLocal: readDeviceUsage,
 				checkClaudeActivity: claudeAccountUsageMonitorService.checkLocalActivity,
 			},
 			taskIndexingSupportApi,

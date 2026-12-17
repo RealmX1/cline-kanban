@@ -3,6 +3,7 @@ import { DEFAULT_CLAUDE_ACCOUNT_USAGE_MONITOR_SETTINGS } from "../../../src/core
 import {
 	checkPeerClaudeActivity,
 	getDeviceUsageOverview,
+	readLocalDeviceUsage,
 } from "../../../src/peer-kanban-instance-access/device-account-usage";
 
 const mocks = vi.hoisted(() => ({ activity: vi.fn(), read: vi.fn(), observe: vi.fn(), generation: 0 }));
@@ -41,8 +42,8 @@ vi.mock("../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-o
 	}) => ({
 		deviceUsagePeer: {
 			readLocal: {
-				query: async () => {
-					mocks.read(id);
+				query: async (input?: { sampleOnDemand?: boolean }) => {
+					mocks.read(id, input);
 					if (id === "removed") {
 						mocks.generation++;
 						mocks.observe(shouldObserveAccessTokenRejection());
@@ -60,6 +61,22 @@ vi.mock("../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-o
 							monitor: { status: "healthy", openAnomalyCount: 0, latestAnomaly: null },
 							probePid: 42,
 						},
+						...(input?.sampleOnDemand
+							? [
+									{
+										providerId: "antigravity",
+										antigravityStatus: "signed_in",
+										accountFingerprint: "c".repeat(24),
+										maskedEmail: "a***@example.com",
+										poolLabel: "Gemini Models",
+										planTier: null,
+										sampledAtEpochMs: 1000,
+										fiveHour: null,
+										sevenDay: { utilizationPercent: 12, isPrecise: true, resetsAtIso: null },
+										stderr: "private",
+									},
+								]
+							: []),
 					];
 				},
 			},
@@ -75,7 +92,7 @@ vi.mock("../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-o
 
 describe("设备用量的单跳读取", () => {
 	it("混合版本、离线、撤权和无效响应各自隔离，不发送多余字段", async () => {
-		const result = await getDeviceUsageOverview(
+		const local = readLocalDeviceUsage(
 			{
 				getSnapshot: () => ({
 					settings: DEFAULT_CLAUDE_ACCOUNT_USAGE_MONITOR_SETTINGS,
@@ -108,6 +125,7 @@ describe("设备用量的单跳读取", () => {
 				codex: { status: "no_credentials", shortWindowMinutes: null },
 			}),
 		);
+		const result = await getDeviceUsageOverview(async () => local);
 		expect(result.local[0]?.monitor?.status).toBe("auth_required");
 		expect(result.local.map((row) => row.providerId)).toEqual(["claude", "codex"]);
 		expect(result.peers.map((row) => row.status)).toEqual([
@@ -123,16 +141,24 @@ describe("设备用量的单跳读取", () => {
 			true,
 		);
 		expect(JSON.stringify(result)).not.toMatch(/private|probePid/);
-		expect(mocks.read).not.toHaveBeenCalledWith("old");
+		expect(result.peers[0]?.accounts[1]).toMatchObject({
+			providerId: "antigravity",
+			poolLabel: "Gemini Models",
+			fiveHour: null,
+			sevenDay: { utilizationPercent: 12 },
+		});
+		expect(mocks.read.mock.calls.map(([id]) => id)).not.toContain("old");
 		expect(mocks.observe).toHaveBeenCalledWith(false);
 	});
 	it("只向同号设备发起核对，逐窗口合并证据", async () => {
+		mocks.read.mockClear();
 		const result = await checkPeerClaudeActivity({
 			accountFingerprint: "a".repeat(24),
 			windowStarts: [0, 100],
 			windowEnd: 1000,
 		});
 		expect(mocks.activity.mock.calls).toEqual([["online"]]);
+		expect(mocks.read.mock.calls.every(([, input]) => input === undefined)).toBe(true);
 		expect(result).toEqual(["active", "unknown"]);
 	});
 });
