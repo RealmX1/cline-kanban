@@ -1,3 +1,7 @@
+// 仅凭 dist/cli.js 在场即启用，隔离默认根套件时仍须在原工作树独立验证。
+export const DIST_TRIGGERED_RUNTIME_TEST =
+	"test/integration/duplicate-project-consolidation-packaged-runtime.integration.test.ts";
+
 /**
  * 必须以 `fileParallelism: false, maxWorkers: 1` 串行执行的集成测试清单。
  *
@@ -37,7 +41,7 @@ export const RUNTIME_INTEGRATION_SERIAL_FILES: readonly string[] = [
 	"test/integration/cross-project-task-switcher-server-card-actions-real-browser.integration.test.ts",
 	"test/integration/diagnostic-event-journal-multi-process-append.integration.test.ts",
 	"test/integration/done-task-read-only-history-through-packaged-runtime.integration.test.ts",
-	"test/integration/duplicate-project-consolidation-packaged-runtime.integration.test.ts",
+	DIST_TRIGGERED_RUNTIME_TEST,
 	"test/integration/filesystem-kernel-write-lock-process-lifecycle.integration.test.ts",
 	"test/integration/global-markdown-drafts-packaged-browser.integration.test.ts",
 	"test/integration/high-load-runtime-workload-profile.integration.test.ts",

@@ -75,6 +75,8 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 逐 project 通过 Vitest JSON reporter 落盘文件级通过/失败记录（fail-closed：报告缺失文件不推定通过）；
    - 修复循环中优先快败重跑上轮失败文件，再按「纯测试文件改动仅重跑改动测试 / 源码改动走运行时 AST 反向图 + 领域集成映射精确失活 / 全局测试配置与环境变化保守整套重置」收敛重跑范围，`web:test` 命中 `web-ui-subtree` 收据 0 秒跳过；
    - 诚实区分 `direct-full-tree`（仅 0 结转直通时签发共享收据）与 `incremental-composite`（复合证明口径，不冒充单树直通收据）。
+   - 交回前直通全量若仅因 `dist/cli.js` 在场受阻，先在原工作树单独跑由打包产物触发的串行用例，须有实际通过的断言。再在同一提交的临时 detached 工作树执行默认根套件，按列车规则挂接依赖，不挂接 dist。原树保留静态检查、Web 测试和账本归属。打包态补测不计入默认套件的通过数或收据日志，失败、中断或漂移均阻止签发。新增随本地打包产物自动启用的用例时须同步更新补测范围。
+   - 候选脏、存在 opt-in 开关、隔离失败或依赖及测试清单不等价时，仍在原树执行检查并输出拒签原因。只有默认套件通过验证才能按整树和环境指纹供列车复用。主线红灯期间的交回前检查要求保持不变。
 3. **单飞基线集中测试列车与分平台水位（`src/mainline-test-train/`、`scripts/run-mainline-test-train.ts`）**：
    - 入口：`npm run train:run` / `npm run train:status` / `npm run train:triage`（独立 producer，可直接运行或交由通用 `task command-execution` 托管，不在 Kanban 运行时内置调度器）；
    - 进程级单飞锁防同仓同平台并发起多趟列车；在独立只读 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>`）合批验证 `main`，不污染主工作区及任何任务 worktree；

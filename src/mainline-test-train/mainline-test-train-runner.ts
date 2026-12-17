@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
@@ -49,6 +49,7 @@ import {
 	type ValidationSuiteScope,
 } from "../validation-cache/shared-validation-receipt-store";
 import { runGit, tryRunGit } from "../validation-cache/validation-cache-io";
+import { linkValidationDependencies } from "../validation-cache/validation-worktree";
 import {
 	inspectLaunchdRuntimeMetadata,
 	MAINLINE_TRAIN_TELEMETRY_SIDECAR_SCHEMA_VERSION,
@@ -194,31 +195,6 @@ function resolveBatchedCommits(
 	return commits.length > 0 ? commits : [targetCommitSha];
 }
 
-function ensureValidDependencySymlink(
-	dependencySourceRepoPath: string,
-	trainWorktreePath: string,
-	relativeNodeModules: string,
-): void {
-	const sourcePath = join(dependencySourceRepoPath, relativeNodeModules);
-	const targetPath = join(trainWorktreePath, relativeNodeModules);
-	if (!existsSync(sourcePath)) return;
-	let existingStat: ReturnType<typeof lstatSync> | null = null;
-	try {
-		existingStat = lstatSync(targetPath);
-	} catch {
-		existingStat = null;
-	}
-	if (existingStat) {
-		if (existingStat.isSymbolicLink() && !existsSync(targetPath)) {
-			unlinkSync(targetPath);
-		} else {
-			return;
-		}
-	}
-	mkdirSync(join(targetPath, ".."), { recursive: true });
-	symlinkSync(sourcePath, targetPath, "dir");
-}
-
 export function prepareIsolatedTrainWorktree(options: {
 	sourceRepositoryPath: string;
 	gitCommonDirectory: string;
@@ -240,10 +216,7 @@ export function prepareIsolatedTrainWorktree(options: {
 		tryRunGit(sourceRepositoryPath, ["worktree", "prune"], env);
 		runGit(sourceRepositoryPath, ["worktree", "add", "--detach", "--force", worktreePath, targetCommitSha], env);
 	}
-	const mainCheckout = basename(gitCommonDirectory) === ".git" ? dirname(gitCommonDirectory) : sourceRepositoryPath;
-	const dependencySourceRepo = existsSync(join(mainCheckout, "node_modules")) ? mainCheckout : sourceRepositoryPath;
-	ensureValidDependencySymlink(dependencySourceRepo, worktreePath, "node_modules");
-	ensureValidDependencySymlink(dependencySourceRepo, worktreePath, join("web-ui", "node_modules"));
+	linkValidationDependencies(sourceRepositoryPath, gitCommonDirectory, worktreePath);
 }
 
 type StrictVitestJsonParseResult =
