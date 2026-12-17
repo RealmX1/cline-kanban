@@ -32,6 +32,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
+import { MAX_LOCAL_DEVICE_USAGE_ROWS } from "../core/device-account-usage-contract";
 import {
 	decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
@@ -109,6 +110,7 @@ import { createExplorationThreadGraphMaintenanceTrigger } from "../exploration-t
 import { loadExplorationThreadGraphProjection } from "../exploration-thread-graph/exploration-thread-graph-projection-loader";
 import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread-graph/exploration-thread-graph-session-refs";
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
+import { FileExchangeService } from "../file-exchange/file-exchange-service";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { buildInterWorkUnitRelationWorkUnitKey } from "../inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
@@ -124,6 +126,11 @@ import {
 } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
+import {
+	checkPeerClaudeActivity,
+	getDeviceUsageOverview,
+	readLocalDeviceUsage,
+} from "../peer-kanban-instance-access/device-account-usage";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
@@ -196,6 +203,7 @@ import {
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
+import { createAntigravityDeviceUsageReader } from "../subscription-quota/antigravity-device-account-usage";
 import { resolveSubscriptionQuotaControlPlaneRootPath } from "../subscription-quota/quota-control-plane-storage";
 import { SubscriptionQuotaForecastService } from "../subscription-quota/subscription-quota-forecast-service";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
@@ -586,6 +594,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			createHash("sha256").update(getRuntimeHomePath()).digest("hex").slice(0, 16),
 		);
 	const claudeAccountUsageMonitorService = createClaudeAccountUsageMonitorService({
+		checkPeerActivity: checkPeerClaudeActivity,
 		previousDatabasePath: monitorOverride
 			? undefined
 			: join(getRuntimeHomePath(), "claude-account-usage-monitor", "monitor-v1.sqlite3"),
@@ -628,6 +637,34 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		warn: deps.warn,
 	});
 	deps.runtimeStateHub.attachTaskVisualizationArtifactService?.(taskVisualizationArtifactApi);
+	const fileExchangeApi = new FileExchangeService({
+		resolveWorkspaceById: async (workspaceId) => {
+			const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
+			return workspace ? { workspaceId, workspacePath: workspace.repoPath } : null;
+		},
+		resolveTaskSnapshot: async ({ workspaceId, taskId }) => {
+			const board = await loadWorkspaceBoardById(workspaceId);
+			for (const column of board.columns) {
+				const card = column.cards.find((entry) => entry.id === taskId);
+				if (card) {
+					return {
+						workspaceId,
+						taskId: card.id,
+						columnId: column.id,
+						createdAtEpochMs: card.createdAt,
+					};
+				}
+			}
+			return null;
+		},
+		resolveLocalInstanceIdentity: async () => {
+			const identity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(() => null);
+			return {
+				instanceId: identity?.persistentKanbanInstanceId ?? null,
+				displayName: identity?.displayName ?? null,
+			};
+		},
+	});
 	deps.runtimeStateHub.registerAgentConversationInputAcceptedListener?.(
 		({ workspaceId, summary, submittedPromptText }) => {
 			void reconcilePendingUserDecisionAnswerDeliveriesForWorkspace({
@@ -1248,6 +1285,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const persistentLocalInstanceIdentity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(
 		() => null,
 	);
+	const readAntigravityUsage = createAntigravityDeviceUsageReader({
+		samplingInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
+	});
 	const subscriptionQuotaForecastService = new SubscriptionQuotaForecastService({
 		localInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 		localInstanceDisplayName: persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
@@ -1274,6 +1314,16 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		warn: deps.warn,
 	});
+
+	// 展示请求允许按需采样。新旧版 Claude 活动核对均只读已有快照。
+	const readDeviceUsage = async (input?: { sampleOnDemand?: boolean }) =>
+		[
+			...readLocalDeviceUsage(
+				claudeAccountUsageMonitorService,
+				subscriptionQuotaForecastService.codexDeviceUsage.read,
+			),
+			...(await readAntigravityUsage(input?.sampleOnDemand === true)),
+		].slice(0, MAX_LOCAL_DEVICE_USAGE_ROWS);
 
 	// Claude Code / Codex 的模型 token 用量：每 5 分钟增量读 transcript / rollout，写累计快照进 journal。
 	// Codex rollout 里的 rate_limits 通过内存回调直通独立的订阅配额控制面，不再写入通用诊断日志。
@@ -2686,6 +2736,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				? dailyWorkProgressStatisticsService
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
+			deviceUsageApi: {
+				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
+				readLocal: readDeviceUsage,
+				checkClaudeActivity: claudeAccountUsageMonitorService.checkLocalActivity,
+			},
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
@@ -2846,6 +2901,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			conversationTreeApi: createConversationTreeApi(),
 			exploratoryApi,
 			taskVisualizationArtifactApi,
+			fileExchangeApi,
 			peerTaskReleaseApi,
 			peerTaskClaimApi,
 			subscriptionQuotaApi: {
@@ -3484,6 +3540,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskEditorCreationSubmissionApi.close(),
 			backlogTaskStartReadinessRecovery.close(),
 			taskVisualizationArtifactApi.stop(),
+			Promise.resolve().then(() => fileExchangeApi.stop()),
 			taskLookupConversationApi.close(),
 			dailyWorkProgressStatisticsService.close(),
 			crossDevicePeriodicRefreshService.close(),
@@ -3545,6 +3602,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
 				server.off("error", rejectListen);
 				taskVisualizationArtifactApi.startRecovery();
+				fileExchangeApi.startPeriodicGarbageCollection();
 				peerTaskReleaseApi.startRecovery();
 				peerTaskClaimApi.startRecovery();
 				resolveListen();

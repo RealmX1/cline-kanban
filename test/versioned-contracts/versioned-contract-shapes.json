@@ -13,7 +13,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "e4cff07e93845d745fda129c28e6aa93ae0254090db8e70667659bd334cc31da"
+		"shapeSha256": "b0b2675b10b76e4ba25ec2cde58c101296eac054f624477d16571ddd294bfcce",
+		"compatibleChangeReason": "Antigravity 沿用既有供应商枚举与分组用量行，仅增加可选采样状态。旧端忽略新字段，新端兼容缺省。readLocal 无参数仍只读现有快照，按需采样参数可省略，旧服务保留原有读取行为。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
@@ -38,6 +39,10 @@
 	"src/cross-device-sync/deploy-impact.ts#GREEN_ATTESTATION_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "256ee75558f15884120b3ad0062a0f5fa4715d246279ed69497947f695713866"
+	},
+	"src/file-exchange/file-exchange-contract.ts#FILE_EXCHANGE_MANIFEST_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "564e470ac8cbaae1b159b7e492e8b9c7627043961233a6367b38dc69165818d5"
 	},
 	"src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker.mjs#INTER_WORK_UNIT_RELATION_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

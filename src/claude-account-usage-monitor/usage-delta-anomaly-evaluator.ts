@@ -7,6 +7,8 @@ import type {
 	LocalClaudeActivityEvidence,
 } from "../core/claude-account-usage-monitor-contract";
 
+import type { PeerClaudeActivityRequest, PeerClaudeActivityResult } from "../core/device-account-usage-contract";
+import { claudeAccountFingerprint } from "./peer-activity";
 export interface EvaluateClaudeUsageDeltaInput {
 	previousReading: ClaudeAccountUsageReading | null;
 	currentReading: ClaudeAccountUsageReading;
@@ -16,6 +18,7 @@ export interface EvaluateClaudeUsageDeltaInput {
 }
 
 export interface EvaluateClaudeUsageDeltaResult {
+	resetStarts?: Map<string, number>;
 	classification: ClaudeAccountUsageSampleClassification;
 	dimensionDeltas: ClaudeAccountUsageDimensionDelta[];
 	significantPositiveDeltas: ClaudeAccountUsageDimensionDelta[];
@@ -128,6 +131,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 
 	const dimensionDeltas: ClaudeAccountUsageDimensionDelta[] = [];
 	const significantPositiveDeltas: ClaudeAccountUsageDimensionDelta[] = [];
+	const resetStarts = new Map<string, number>();
 	const unexplainedPostResetDeltas: ClaudeAccountUsageDimensionDelta[] = [];
 	let anyWindowReset = false;
 	let anyMetricDecreased = false;
@@ -149,6 +153,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 			anyWindowReset = true;
 			const currentResetMs = parseIsoEpochMs(currentMetric.resetsAtIso);
 			const estimatedNewWindowStartMs = currentResetMs !== null ? currentResetMs - SEVEN_DAYS_MS : null;
+			if (estimatedNewWindowStartMs !== null) resetStarts.set(dimensionKey, estimatedNewWindowStartMs);
 			const newCycleDelta = roundToTenth(currentMetric.utilizationPercent);
 			const record: ClaudeAccountUsageDimensionDelta = {
 				dimensionKey,
@@ -279,6 +284,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 			classification: "unexplained_increase",
 			dimensionDeltas,
 			significantPositiveDeltas: reportedDeltas,
+			resetStarts,
 			breakdownDeltas,
 			anyMetricDecreased,
 			hasNewlyAppearedMetric,
@@ -301,6 +307,7 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 		return {
 			classification: "unexplained_increase",
 			dimensionDeltas,
+			resetStarts,
 			significantPositiveDeltas,
 			breakdownDeltas,
 			anyMetricDecreased,
@@ -329,5 +336,50 @@ export function evaluateClaudeUsageDelta(input: EvaluateClaudeUsageDeltaInput): 
 		anyMetricDecreased,
 		hasNewlyAppearedMetric,
 		summaryText: "用量无显著增长",
+	};
+}
+
+export async function reconcilePeerActivity(input: {
+	evaluation: EvaluateClaudeUsageDeltaResult;
+	previousReading: ClaudeAccountUsageReading | null;
+	currentReading: ClaudeAccountUsageReading;
+	localActivity: LocalClaudeActivityEvidence;
+	check: (request: PeerClaudeActivityRequest) => Promise<PeerClaudeActivityResult>;
+}): Promise<EvaluateClaudeUsageDeltaResult> {
+	const { evaluation, previousReading, currentReading, localActivity } = input;
+	if (evaluation.classification !== "unexplained_increase") return evaluation;
+	const accountFingerprint = claudeAccountFingerprint(currentReading.accountUuid);
+	const windowEnd = localActivity.windowEndEpochMs;
+	const lowerBound = Math.max(
+		0,
+		windowEnd - 2 * 60 * 60_000,
+		localActivity.windowStartEpochMs - localActivity.graceWindowMs,
+	);
+	const deltas = evaluation.significantPositiveDeltas;
+	const starts = deltas.map((delta) =>
+		delta.windowResetDetected
+			? Math.max(lowerBound, evaluation.resetStarts?.get(delta.dimensionKey) ?? Number.POSITIVE_INFINITY)
+			: lowerBound,
+	);
+	const windowStarts = [...new Set(starts.filter((start) => start <= windowEnd))];
+	let results: PeerClaudeActivityResult = [];
+	if (
+		accountFingerprint &&
+		accountFingerprint === claudeAccountFingerprint(previousReading?.accountUuid) &&
+		windowStarts.length > 0 &&
+		windowStarts.length <= 64
+	) {
+		results = await input.check({ accountFingerprint, windowEnd, windowStarts }).catch(() => []);
+	}
+	const evidence = starts.map((start) => results[windowStarts.indexOf(start)] ?? "unknown");
+	if (evidence.every((value) => value === "idle")) return evaluation;
+	const remaining = deltas.filter((_, i) => evidence[i] !== "active");
+	const prefix = evidence.includes("unknown") ? "用量增长待核实" : "同账号设备未解释的增长";
+	if (!remaining.length)
+		return { ...evaluation, classification: "explained_peer_activity", summaryText: "同账号设备活动已解释增长" };
+	return {
+		...evaluation,
+		significantPositiveDeltas: remaining,
+		summaryText: `${prefix}：${remaining.map(formatDimensionDeltaText).join("；")}`,
 	};
 }

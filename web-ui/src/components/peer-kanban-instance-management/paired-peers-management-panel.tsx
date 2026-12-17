@@ -16,6 +16,7 @@ import {
 	Unlock,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useDeviceUsage } from "@/components/peer-kanban-instance-management/device-account-usage";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import {
@@ -62,6 +63,9 @@ import {
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
 
 interface PairedPeersManagementPanelProps {
+	localName?: string;
+	lastRefreshedAt?: number | null;
+	usageEnabled?: boolean;
 	peers: PairedPeerLiveStatus[];
 	grants: IssuedPeerAccessGrantSummary[];
 	focusTarget: PeerKanbanInstanceManagementFocusTarget | null;
@@ -114,6 +118,9 @@ function generateUniqueEndpointId(existingRows: readonly EndpointDraftRow[], pre
 }
 
 export function PairedPeersManagementPanel({
+	localName,
+	lastRefreshedAt,
+	usageEnabled = true,
 	peers,
 	grants,
 	focusTarget,
@@ -121,6 +128,7 @@ export function PairedPeersManagementPanel({
 	onOpenPairingWizard,
 	onNavigateToGrantsTab,
 }: PairedPeersManagementPanelProps): React.ReactElement {
+	const usage = useDeviceUsage(usageEnabled, peers, lastRefreshedAt ?? null);
 	const [copiedKey, setCopiedKey] = useState<string | null>(null);
 	const [copyError, setCopyError] = useState<string | null>(null);
 	const [recheckingPeerId, setRecheckingPeerId] = useState<string | null>(null);
@@ -422,6 +430,11 @@ export function PairedPeersManagementPanel({
 				</p>
 			) : null}
 
+			<div className="rounded-lg border border-border bg-surface-2 p-3.5 text-sm">
+				<strong>本机{localName ? ` · ${localName}` : ""}</strong>
+				{usage.render()}
+			</div>
+			{usage.dialog}
 			{peers.length === 0 ? (
 				<div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border-bright bg-surface-2/60 px-6 py-10 text-center">
 					<MonitorSmartphone size={28} className="text-text-tertiary" />
@@ -595,6 +608,7 @@ export function PairedPeersManagementPanel({
 											</p>
 										) : null}
 
+										{usage.render(peerId)}
 										{/* 元数据摘要行 */}
 										<div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-text-secondary">
 											<span>

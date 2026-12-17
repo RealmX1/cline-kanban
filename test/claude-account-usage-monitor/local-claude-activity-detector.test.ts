@@ -231,7 +231,7 @@ describe("createLocalClaudeActivityDetector", () => {
 			const end = Date.parse("2026-12-13T16:01:00Z");
 			let nowMs = end - 1_000;
 			let cpu = 0;
-			const detector = createLocalClaudeActivityDetector({
+			const detectorOptions = {
 				listKanbanSessionSummaries: () => [],
 				claudeProjectsDirectoryPath: dir,
 				processInspector: {
@@ -250,7 +250,8 @@ describe("createLocalClaudeActivityDetector", () => {
 					readCommandLinesForProcessIds: async () => new Map([[901, `/usr/local/bin/${command}`]]),
 				},
 				now: () => nowMs,
-			});
+			};
+			const detector = createLocalClaudeActivityDetector(detectorOptions);
 			const read = (windowEndEpochMs: number) =>
 				detector.collectLocalClaudeActivityEvidence({
 					windowStartEpochMs: end - 120_000,
@@ -268,6 +269,16 @@ describe("createLocalClaudeActivityDetector", () => {
 				expectedOffset === null ? null : end + expectedOffset,
 			);
 			expect(detector.getLastLocalClaudeActivityAtEpochMs()).toBe(nowMs);
+			const peer = createLocalClaudeActivityDetector({ ...detectorOptions, baselineDetector: detector });
+			await peer.collectLocalClaudeActivityEvidence({
+				windowStartEpochMs: end - 120_000,
+				windowEndEpochMs: end,
+				graceWindowMs: 0,
+				probePid: null,
+			});
+			expect(peer.getLastLocalClaudeActivityAtEpochMs(end)).toBe(
+				expectedOffset === null ? null : end + expectedOffset,
+			);
 			// 下一轮应按原始 CPU 时间归因，不能把上一轮截断值写回真实活动记录。
 			expect((await read(nowMs)).nonProbeActiveClaudeProcessCount).toBe(1);
 			expect(detector.getLastLocalClaudeActivityAtEpochMs(nowMs)).toBe(nowMs);
@@ -324,6 +335,24 @@ describe("createLocalClaudeActivityDetector", () => {
 		);
 		await utimes(subagentTranscript, new Date(nowMs + 10_000), new Date(nowMs + 10_000));
 
+		const peer = createLocalClaudeActivityDetector({
+			baselineDetector: detector,
+			listKanbanSessionSummaries: () => [],
+			claudeProjectsDirectoryPath: tempDir,
+			processInspector: { readProcessTable: async () => [], readCommandLinesForProcessIds: async () => new Map() },
+			now: () => nowMs + 20_000,
+		});
+		const narrow = {
+			windowStartEpochMs: nowMs + 15_000,
+			windowEndEpochMs: nowMs + 20_000,
+			graceWindowMs: 0,
+			probePid: null,
+		};
+		expect((await peer.collectLocalClaudeActivityEvidence(narrow)).hasLocalClaudeActivity).toBe(false);
+		expect(
+			(await peer.collectLocalClaudeActivityEvidence({ ...narrow, windowStartEpochMs: nowMs }))
+				.hasLocalClaudeActivity,
+		).toBe(true);
 		const activeEvidence = await detector.collectLocalClaudeActivityEvidence({
 			windowStartEpochMs: nowMs,
 			windowEndEpochMs: nowMs + 20_000,

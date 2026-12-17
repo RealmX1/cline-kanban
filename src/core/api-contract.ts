@@ -1,5 +1,6 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
 export * from "./claude-account-usage-monitor-contract";
+export * from "./device-account-usage-contract";
 
 import { z } from "zod";
 import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";

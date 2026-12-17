@@ -290,6 +290,7 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	grantId: z.string(),
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 	acceptsNewTasksFromPeerInstances: z.boolean(),
+	supportsDeviceAccountUsage: z.boolean().optional(),
 	// 不认识跨实例认领的所属实例不会报这个字段，也不会受理认领。
 	releasesTasksToPeerInstances: z.boolean().default(false),
 	// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（可选且对未知 Agent ID 向前兼容）。
