@@ -259,6 +259,132 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		expect(controllerRef.current?.isOpen).toBe(true);
 	});
 
+	it.each(["快捷弹窗", "管理页"])(
+		"%s 按设备、模型组展示 Antigravity，共用只按设备计数且不增加监测入口",
+		async (surface) => {
+			const data = usageOverview();
+			const gemini: DeviceAccountUsage = {
+				providerId: "antigravity",
+				antigravityStatus: "signed_in",
+				poolLabel: "Gemini Models",
+				accountFingerprint: "c".repeat(24),
+				maskedEmail: "a***@example.com",
+				planTier: null,
+				sampledAtEpochMs: 1700000001000,
+				fiveHour: null,
+				sevenDay: { utilizationPercent: 27.5, isPrecise: true, resetsAtIso: "2026-12-21T00:00:00.000Z" },
+			};
+			const group = {
+				...gemini,
+				poolLabel: "Claude and GPT models",
+				fiveHour: { utilizationPercent: 41, isPrecise: true, resetsAtIso: "2026-12-16T10:00:00.000Z" },
+				sevenDay: null,
+			};
+			data.local.push(gemini, group);
+			data.peers[0]?.accounts.push({ ...gemini }, { ...group });
+			usageQuery.mockResolvedValue(data);
+			function Harness() {
+				const controller = usePeerKanbanInstanceManagementPanel([]);
+				return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile />;
+			}
+			const management = (lastRefreshedAt: number) => (
+				<PairedPeersManagementPanel
+					peers={[makePeerLiveStatus()]}
+					grants={[]}
+					focusTarget={null}
+					lastRefreshedAt={lastRefreshedAt}
+					onRefreshAll={vi.fn()}
+					onOpenPairingWizard={vi.fn()}
+					onNavigateToGrantsTab={vi.fn()}
+				/>
+			);
+			if (surface === "快捷弹窗") {
+				await act(async () => root.render(<Harness />));
+				await act(async () =>
+					container
+						.querySelector<HTMLButtonElement>('[data-testid="top-bar-peer-instance-status-trigger"]')
+						?.click(),
+				);
+			} else {
+				await act(async () => root.render(management(1)));
+			}
+			const text = document.body.textContent ?? "";
+			expect(text.match(/Antigravity Gemini Models5h 未知周 27\.5%/gu)).toHaveLength(2);
+			expect(text.match(/Antigravity Claude and GPT models5h 41\.0%周 未知/gu)).toHaveLength(2);
+			expect(text.match(/a\*\*\*@example.com已登录采样/gu)).toHaveLength(4);
+			expect(text.match(/2 台共用/gu)).toHaveLength(6);
+			expect(text).not.toMatch(/3 台共用|cccccccccccccccccccccccc/u);
+			expect(document.body.querySelectorAll('time[datetime="2026-12-21T00:00:00.000Z"]')).toHaveLength(2);
+			expect(document.body.querySelectorAll('time[datetime="2026-12-16T10:00:00.000Z"]')).toHaveLength(2);
+			expect(document.body.querySelector('[aria-label*="Antigravity"][aria-label*="异常监测"]')).toBeNull();
+			if (surface === "管理页") {
+				const switched = usageOverview();
+				switched.local.push(gemini, group);
+				switched.peers[0]?.accounts.push({
+					...gemini,
+					accountFingerprint: "a".repeat(24),
+					maskedEmail: "b***@example.com",
+				});
+				usageQuery.mockResolvedValue(switched);
+				await act(async () => root.render(management(2)));
+				expect(container.textContent).toContain("b***@example.com");
+				expect(container.textContent?.match(/2 台共用/gu)).toHaveLength(2);
+			}
+		},
+	);
+
+	it("慢采样期间保留 Claude，自动补读同名 Antigravity 模型组，结束后恢复常规轮询", async () => {
+		vi.useFakeTimers();
+		const errors = vi.spyOn(console, "error");
+		try {
+			const data = usageOverview();
+			const account: DeviceAccountUsage = {
+				providerId: "antigravity",
+				antigravityStatus: "sampling",
+				maskedEmail: null,
+				planTier: null,
+				accountFingerprint: null,
+				sampledAtEpochMs: null,
+				fiveHour: null,
+				sevenDay: null,
+			};
+			data.local.push(account);
+			const ready = usageOverview();
+			ready.local.push(
+				...[12, 34].map((utilizationPercent) => ({
+					...account,
+					antigravityStatus: "signed_in" as const,
+					poolLabel: "Gemini",
+					fiveHour: { utilizationPercent, isPrecise: false, resetsAtIso: null },
+				})),
+			);
+			usageQuery.mockResolvedValueOnce(data).mockResolvedValue(ready);
+			await act(async () =>
+				root.render(
+					<PairedPeersManagementPanel
+						peers={[]}
+						grants={[]}
+						focusTarget={null}
+						onRefreshAll={vi.fn()}
+						onOpenPairingWizard={vi.fn()}
+						onNavigateToGrantsTab={vi.fn()}
+					/>,
+				),
+			);
+			expect(container.textContent).toContain("正在采样");
+			expect(container.textContent).toContain("5h 32%");
+			await act(async () => vi.advanceTimersByTimeAsync(2100).then(() => {}));
+			expect(container.textContent).toContain("5h 12%");
+			expect(container.textContent).toContain("5h 34%");
+			expect(errors.mock.calls.flat().join(" ")).not.toContain("same key");
+			await act(async () => vi.advanceTimersByTimeAsync(2500).then(() => {}));
+			expect(usageQuery).toHaveBeenCalledTimes(2);
+		} finally {
+			errors.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
 	it("手机快捷入口打开对端只读详情，关闭快捷窗后仍可查看", async () => {
 		function Harness() {
 			const controller = usePeerKanbanInstanceManagementPanel([]);

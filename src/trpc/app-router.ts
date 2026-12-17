@@ -1042,7 +1042,7 @@ export interface RuntimeTrpcContext {
 	>;
 	deviceUsageApi?: {
 		getOverview: () => Promise<DeviceUsageOverview>;
-		readLocal: () => DeviceAccountUsage[];
+		readLocal: (input?: { sampleOnDemand?: boolean }) => DeviceAccountUsage[] | Promise<DeviceAccountUsage[]>;
 		checkClaudeActivity: ClaudeAccountUsageMonitorService["checkLocalActivity"];
 	};
 	claudeAccountUsageMonitorApi?: Pick<
@@ -5470,7 +5470,10 @@ const pairedUsageReader = peerKanbanInstanceIngressGuardedBaseProcedure.use(({ c
 	return next({ ctx: { deviceUsageApi: ctx.deviceUsageApi } });
 });
 const deviceUsagePeerRouter = t.router({
-	readLocal: pairedUsageReader.output(localDeviceUsageSchema).query(({ ctx }) => ctx.deviceUsageApi.readLocal()),
+	readLocal: pairedUsageReader
+		.input(z.object({ sampleOnDemand: z.boolean().optional() }).optional())
+		.output(localDeviceUsageSchema)
+		.query(({ ctx, input }) => ctx.deviceUsageApi.readLocal(input)),
 	// 只读核对使用 POST，账号指纹不进入请求 URL。
 	checkClaudeActivity: pairedUsageReader
 		.input(peerClaudeActivityRequestSchema)

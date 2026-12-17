@@ -37,13 +37,17 @@ export const deviceAccountUsageSchema = z.object({
 	maskedEmail: z.string().max(254).nullable(),
 	planTier: z.string().max(80).nullable(),
 	poolLabel: z.string().max(100).optional(),
+	antigravityStatus: z
+		.enum(["sampling", "signed_in", "signed_out", "unknown", "cli_unavailable", "rate_limited", "unavailable"])
+		.optional(),
 	sampledAtEpochMs: time.nullable(),
 	fiveHour: usageWindow.nullable(),
 	sevenDay: usageWindow.nullable(),
 	monitor: deviceUsageMonitorSchema.optional(),
 });
 export type DeviceAccountUsage = z.infer<typeof deviceAccountUsageSchema>;
-export const localDeviceUsageSchema = z.array(deviceAccountUsageSchema).max(64);
+export const MAX_LOCAL_DEVICE_USAGE_ROWS = 64;
+export const localDeviceUsageSchema = z.array(deviceAccountUsageSchema).max(MAX_LOCAL_DEVICE_USAGE_ROWS);
 export const deviceUsageOverviewSchema = z.object({
 	local: localDeviceUsageSchema,
 	peers: z.array(

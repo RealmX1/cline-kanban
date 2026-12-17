@@ -1,6 +1,7 @@
 import { Shield, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ClaudeAccountUsageMonitorDialog } from "@/components/claude-account-usage-monitor-dialog";
+import { AntigravityUsageDetails } from "@/components/peer-kanban-instance-management/antigravity-usage-details";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -36,12 +37,20 @@ function resetText(value: string | null | undefined) {
 	if (!value || !Number.isFinite(Date.parse(value))) return null;
 	return new Date(value).toLocaleString();
 }
-function UsageWindow({ label, metric }: { label: string; metric: DeviceAccountUsage["fiveHour"] }) {
+function UsageWindow({
+	label,
+	metric,
+	missing,
+}: {
+	label: string;
+	metric: DeviceAccountUsage["fiveHour"];
+	missing: string;
+}) {
 	const percent = metric ? Math.min(100, Math.max(0, metric.utilizationPercent)) : null;
 	const reset = resetText(metric?.resetsAtIso);
 	return (
 		<span className="min-w-16 flex-1 whitespace-nowrap tabular-nums" title={reset ? `重置于 ${reset}` : undefined}>
-			{label} {percent == null ? "—" : `${metric?.isPrecise ? percent.toFixed(1) : Math.round(percent)}%`}
+			{label} {percent == null ? missing : `${metric?.isPrecise ? percent.toFixed(1) : Math.round(percent)}%`}
 			<span className="mt-1 block h-1 overflow-hidden rounded-full bg-surface-3">
 				<span
 					className={cn(
@@ -66,7 +75,9 @@ export function DeviceUsageLine({
 	open: () => void;
 	deviceName: string;
 }) {
-	const { monitor } = account;
+	const antigravity = account.providerId === "antigravity";
+	const missing = antigravity ? "未知" : "—";
+	const monitor = antigravity ? undefined : account.monitor;
 	const paused = monitor?.status === "disabled" || monitor?.status === "auth_required";
 	const isMobile = useIsMobile();
 	const count = monitor && monitor.status !== "auth_required" ? monitor.openAnomalyCount : 0;
@@ -75,11 +86,11 @@ export function DeviceUsageLine({
 	return (
 		<div className="mt-2 min-w-0 space-y-1 border-t border-border pt-1.5 text-xs">
 			<div className="flex flex-wrap items-center gap-2">
-				<strong className="font-medium">
+				<strong className={cn("font-medium", antigravity && "w-full break-words")}>
 					{name} {account.poolLabel}
 				</strong>
-				<UsageWindow label="5h" metric={paused ? null : account.fiveHour} />
-				<UsageWindow label="周" metric={paused ? null : account.sevenDay} />
+				<UsageWindow label="5h" metric={paused ? null : account.fiveHour} missing={missing} />
+				<UsageWindow label="周" metric={paused ? null : account.sevenDay} missing={missing} />
 				{monitor && (
 					<Button
 						size="xs"
@@ -107,6 +118,7 @@ export function DeviceUsageLine({
 			</div>
 			<div className="flex flex-wrap gap-x-2 text-[11px] text-text-secondary">
 				{identity && <span className="break-all">{identity}</span>}
+				{antigravity && <AntigravityUsageDetails account={account} />}
 				{monitor && monitor.status !== "healthy" && (
 					<span>
 						{labels[monitor.status]}
@@ -218,11 +230,16 @@ export function useDeviceUsage(
 		}
 		let cancelled = false;
 		let timer: number | undefined;
+		let retries = 0;
 		async function load() {
 			setSettledRevision(null);
+			let sampling = false;
 			try {
 				const overview = await readDeviceUsageOverview();
 				if (!cancelled) {
+					const pending = (a: DeviceAccountUsage) =>
+						a.providerId === "antigravity" && a.antigravityStatus === "sampling";
+					sampling = overview.local.some(pending) || overview.peers.some((peer) => peer.accounts.some(pending));
 					setData(overview);
 					setSettledRevision(revision);
 				}
@@ -232,7 +249,9 @@ export function useDeviceUsage(
 					setSettledRevision(revision);
 				}
 			} finally {
-				if (!cancelled) timer = window.setTimeout(load, 60_000);
+				// 仅在慢采样期间短暂追读，避免异常对端导致无限快速轮询。
+				retries = sampling && retries < 5 ? retries + 1 : 0;
+				if (!cancelled) timer = window.setTimeout(load, retries ? 2_000 : 60_000);
 			}
 		}
 		void load();
@@ -266,6 +285,7 @@ export function useDeviceUsage(
 			return (
 				<div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-secondary">
 					Claude · {device?.error ?? (settledRevision === revision ? "暂时无法读取" : "读取中…")}
+					<span>Antigravity · {device?.error ?? (settledRevision === revision ? "用量未知" : "读取中…")}</span>
 					{id === localId && (
 						<Button
 							size="xs"
@@ -278,7 +298,11 @@ export function useDeviceUsage(
 					)}
 				</div>
 			);
-		return device.accounts.map((account) => {
+		const occurrences = new Map<string, number>();
+		const lines = device.accounts.map((account) => {
+			const label = `${account.providerId}-${account.poolLabel ?? ""}`;
+			const count = (occurrences.get(label) ?? 0) + 1;
+			occurrences.set(label, count);
 			const shared = [...devices]
 				.filter(
 					([otherId, other]) =>
@@ -291,7 +315,7 @@ export function useDeviceUsage(
 				.map(([, other]) => other.name);
 			return (
 				<DeviceUsageLine
-					key={`${account.providerId}-${account.poolLabel ?? ""}`}
+					key={`${label}-${count}`}
 					account={account}
 					open={open}
 					deviceName={device.name}
@@ -299,6 +323,14 @@ export function useDeviceUsage(
 				/>
 			);
 		});
+		if (!device.accounts.some((a) => a.providerId === "antigravity")) {
+			lines.push(
+				<div key="antigravity" className="mt-2 text-xs text-text-secondary">
+					Antigravity · 用量未知
+				</div>,
+			);
+		}
+		return lines;
 	};
 	const selected = target ? devices.get(target) : undefined;
 	const dialog =
