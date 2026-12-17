@@ -42,6 +42,7 @@ import { createTaskCardActionApi } from "../../src/trpc/task-card-action-api";
 import { createTaskCardActionPerTaskCommandSerializer } from "../../src/trpc/task-card-action-per-task-command-serializer";
 import { ensureTaskWorktreeIfDoesntExist, getTaskWorkspacePathInfo } from "../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 
 const model = vi.hoisted(() => ({
@@ -1214,7 +1215,8 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect(h.launches).toHaveLength(0);
 	});
 
-	it("Coordination Surface：Antigravity 停留在 waiting_for_evidence 时按原启动事实统一放行侧会话/续跑/唤醒/重开并拒绝未授权裸启动", async () => {
+	it("Coordination Surface：Antigravity 停留在 waiting_for_evidence 时按原启动事实统一放行侧会话/续跑/唤醒/重开并拒绝未授权裸启动", async (ctx) => {
+		const startedAt = performance.now();
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
 		vi.stubEnv(
@@ -2054,7 +2056,18 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect(acpRename.ok).toBe(true);
 		expect(acpApplyMetadataSpy).toHaveBeenCalledTimes(1);
 		expect(terminalApplyMetadataSpy).not.toHaveBeenCalled();
-	});
+
+		// 多次真实 Git 操作和工作区快照写入在并行列车上曾超出 15 秒。保留原告警线，外层另留 5 秒记录诊断。
+		await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+			ctx,
+			{
+				waitedForDescription: "Antigravity 启动门禁与会话恢复完整场景",
+				softDeadlineMsExpectedOnUncontendedHost: 15_000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 60_000,
+			},
+			performance.now() - startedAt,
+		);
+	}, 65_000);
 
 	it("直接启动门禁窗口内并发发生自动命名回填、评论更新与整板保存时，一次平滑启动不误报冲突", async () => {
 		const h = await createHarness();
