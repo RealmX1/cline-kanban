@@ -242,9 +242,19 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 				buildLocalPeerReplicationResponse: () => service.buildLocalPeerReplicationResponse(),
 			};
 
+			const codex = {
+				providerId: "codex" as const,
+				accountFingerprint: "d".repeat(24),
+				maskedEmail: null,
+				planTier: "pro",
+				sampledAtEpochMs: 1_797_100_000_000,
+				fiveHour: { utilizationPercent: 52, isPrecise: false, resetsAtIso: null },
+				sevenDay: null,
+				codex: { status: "signed_in" as const, shortWindowMinutes: 300 },
+			};
 			const deviceUsageApi = {
-				getOverview: async () => ({ local: [], peers: [] }),
-				readLocal: () => [],
+				getOverview: async () => ({ local: [codex], peers: [] }),
+				readLocal: () => [{ ...codex, accessToken: "private", accountId: "private" }],
 				checkClaudeActivity: async () => [],
 			};
 			// 1. Anonymous localhost caller -> UNAUTHORIZED
@@ -301,7 +311,7 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 					peerKanbanInstanceAccessorPrincipal: { ...peerPrincipal, permissionLevel: "read" },
 				}),
 			);
-			expect(await readPeer.deviceUsagePeer.readLocal()).toEqual([]);
+			expect(await readPeer.deviceUsagePeer.readLocal()).toEqual([codex]);
 			expect(await rejectionCodeOf(readPeer.deviceUsage.getOverview())).toBe("FORBIDDEN");
 			expect(await rejectionCodeOf(readPeer.claudeAccountUsageMonitor.getSnapshot())).toBe("FORBIDDEN");
 			const peerReplication = await peerCaller.subscriptionQuotaPeer.readLocalObservations();
@@ -322,7 +332,7 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 					},
 				}),
 			);
-			expect(await webUiCaller.deviceUsage.getOverview()).toEqual({ local: [], peers: [] });
+			expect(await webUiCaller.deviceUsage.getOverview()).toEqual({ local: [codex], peers: [] });
 			expect(await rejectionCodeOf(webUiCaller.deviceUsagePeer.readLocal())).toBe("FORBIDDEN");
 			const webSnapshot = await webUiCaller.subscriptionQuota.getGatedForecast();
 			expect(webSnapshot.mode).toBe("gated");

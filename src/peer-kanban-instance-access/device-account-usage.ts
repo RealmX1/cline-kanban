@@ -4,6 +4,7 @@ import { claudeAccountFingerprint } from "../claude-account-usage-monitor/peer-a
 import {
 	type DeviceAccountUsage,
 	type DeviceUsageOverview,
+	deviceAccountUsageSchema,
 	localDeviceUsageSchema,
 	type PeerClaudeActivityRequest,
 	type PeerClaudeActivityResult,
@@ -29,6 +30,7 @@ function projectWindow(metric: DeviceAccountUsage["fiveHour"] | undefined) {
 
 export function readLocalDeviceUsage(
 	monitor: Pick<ClaudeAccountUsageMonitorService, "getSnapshot" | "listHistory">,
+	...providers: Array<() => DeviceAccountUsage>
 ): DeviceAccountUsage[] {
 	const { status, latestReading, openAnomalyCount } = monitor.getSnapshot();
 	const reading = status === "disabled" || status === "auth_required" ? null : latestReading;
@@ -71,6 +73,14 @@ export function readLocalDeviceUsage(
 					: null,
 			},
 		},
+		...providers.flatMap((read) => {
+			try {
+				return [deviceAccountUsageSchema.parse(read())];
+			} catch {
+				// 单个供应商异常不能阻断其他设备行，也不记录可能携带凭据的原始错误。
+				return [];
+			}
+		}),
 	];
 }
 
@@ -128,10 +138,11 @@ async function queryPeers<T>(
 
 export async function getDeviceUsageOverview(
 	monitor: Pick<ClaudeAccountUsageMonitorService, "getSnapshot" | "listHistory">,
+	...providers: Array<() => DeviceAccountUsage>
 ): Promise<DeviceUsageOverview> {
 	const rows = await queryPeers(async (client) => localDeviceUsageSchema.parse(await client.readLocal.query()));
 	return {
-		local: readLocalDeviceUsage(monitor),
+		local: readLocalDeviceUsage(monitor, ...providers),
 		peers: rows.map(({ peer, data }) => ({ ...peer, accounts: data ?? [] })),
 	};
 }

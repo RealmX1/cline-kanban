@@ -10,6 +10,7 @@ import type {
 	SubscriptionQuotaRawAccountObservation,
 	SubscriptionQuotaVisibilityState,
 } from "../core/subscription-quota-contract";
+import { CodexDeviceUsage } from "./codex-device-usage";
 import {
 	buildQuotaTransitionIdempotencyKey,
 	dispatchQuotaTransitionNotifications,
@@ -103,6 +104,7 @@ export interface CreateSubscriptionQuotaForecastServiceOptions {
 }
 
 export class SubscriptionQuotaForecastService {
+	readonly codexDeviceUsage: CodexDeviceUsage;
 	private readonly localInstanceId: string;
 	private readonly localInstanceDisplayName: string;
 	private readonly storage: SubscriptionQuotaControlPlaneStorage;
@@ -140,6 +142,7 @@ export class SubscriptionQuotaForecastService {
 		this.initialPollDelayMs = options.initialPollDelayMs ?? DEFAULT_INITIAL_POLL_DELAY_MS;
 		this.disableAutomaticBackgroundPolling = options.disableAutomaticBackgroundPolling ?? false;
 		this.now = options.now ?? Date.now;
+		this.codexDeviceUsage = new CodexDeviceUsage(() => this.settings.enabled, this.now);
 		this.fetchImpl = options.fetchImpl;
 		this.onGatedForecastRevisionUpdated = options.onGatedForecastRevisionUpdated;
 		this.fetchPeerReplications = options.fetchPeerReplications;
@@ -149,7 +152,13 @@ export class SubscriptionQuotaForecastService {
 			probeCodex:
 				options.probes?.probeCodex ??
 				(({ samplingInstanceId, now, signal }) =>
-					probeCodexQuotaViaAppServer({ samplingInstanceId, now, fetchImpl: this.fetchImpl, signal })),
+					probeCodexQuotaViaAppServer({
+						samplingInstanceId,
+						now,
+						fetchImpl: this.fetchImpl,
+						signal,
+						onRateLimits: this.codexDeviceUsage.observe,
+					})),
 			probeClaude:
 				options.probes?.probeClaude ??
 				(({ samplingInstanceId, previous, forceBypassLiveDeferral, now, signal }) =>
@@ -381,6 +390,13 @@ export class SubscriptionQuotaForecastService {
 		}
 		const resolvedCodexHome = input.codexHomePath ?? resolveCodexHomePathFromRolloutPath(input.rolloutPath);
 		const identity = resolveCodexAccountIdentity(resolvedCodexHome);
+		if (input.observedAtEpochMs != null || input.sampledAtEpochMs != null) {
+			this.codexDeviceUsage.observe({
+				accountFingerprint: identity.accountFingerprint,
+				payload: input.rateLimitsPayload,
+				sampledAtEpochMs: effectiveSampledAt,
+			});
+		}
 		const parsed = parseCodexRolloutRateLimitsPayload({
 			rateLimitsPayload: input.rateLimitsPayload,
 			sampledAtEpochMs: effectiveSampledAt,

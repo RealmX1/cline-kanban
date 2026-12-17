@@ -75,25 +75,41 @@ vi.mock("../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-o
 
 describe("设备用量的单跳读取", () => {
 	it("混合版本、离线、撤权和无效响应各自隔离，不发送多余字段", async () => {
-		const result = await getDeviceUsageOverview({
-			getSnapshot: () => ({
-				settings: DEFAULT_CLAUDE_ACCOUNT_USAGE_MONITOR_SETTINGS,
-				status: "auth_required",
-				latestReading: null,
-				lastSampleClassification: null,
-				lastPollAttemptAtEpochMs: null,
-				lastSuccessfulPollAtEpochMs: null,
-				nextScheduledPollAtEpochMs: null,
-				backoffUntilEpochMs: null,
-				lastErrorMessage: "private",
-				probePid: null,
-				openAnomalyCount: 0,
-				latestOpenAnomaly: null,
-				updatedAtEpochMs: 1,
+		const result = await getDeviceUsageOverview(
+			{
+				getSnapshot: () => ({
+					settings: DEFAULT_CLAUDE_ACCOUNT_USAGE_MONITOR_SETTINGS,
+					status: "auth_required",
+					latestReading: null,
+					lastSampleClassification: null,
+					lastPollAttemptAtEpochMs: null,
+					lastSuccessfulPollAtEpochMs: null,
+					nextScheduledPollAtEpochMs: null,
+					backoffUntilEpochMs: null,
+					lastErrorMessage: "private",
+					probePid: null,
+					openAnomalyCount: 0,
+					latestOpenAnomaly: null,
+					updatedAtEpochMs: 1,
+				}),
+				listHistory: () => ({ samples: [], anomalies: [] }),
+			},
+			() => {
+				throw new Error("private");
+			},
+			() => ({
+				providerId: "codex",
+				accountFingerprint: null,
+				maskedEmail: null,
+				planTier: null,
+				sampledAtEpochMs: null,
+				fiveHour: null,
+				sevenDay: null,
+				codex: { status: "no_credentials", shortWindowMinutes: null },
 			}),
-			listHistory: () => ({ samples: [], anomalies: [] }),
-		});
+		);
 		expect(result.local[0]?.monitor?.status).toBe("auth_required");
+		expect(result.local.map((row) => row.providerId)).toEqual(["claude", "codex"]);
 		expect(result.peers.map((row) => row.status)).toEqual([
 			"available",
 			"unsupported",

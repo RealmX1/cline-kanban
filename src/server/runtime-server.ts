@@ -2712,8 +2712,16 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
 			deviceUsageApi: {
-				getOverview: () => getDeviceUsageOverview(claudeAccountUsageMonitorService),
-				readLocal: () => readLocalDeviceUsage(claudeAccountUsageMonitorService),
+				getOverview: () =>
+					getDeviceUsageOverview(
+						claudeAccountUsageMonitorService,
+						subscriptionQuotaForecastService.codexDeviceUsage.read,
+					),
+				readLocal: () =>
+					readLocalDeviceUsage(
+						claudeAccountUsageMonitorService,
+						subscriptionQuotaForecastService.codexDeviceUsage.read,
+					),
 				checkClaudeActivity: claudeAccountUsageMonitorService.checkLocalActivity,
 			},
 			taskIndexingSupportApi,

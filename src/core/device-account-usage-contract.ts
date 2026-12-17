@@ -40,6 +40,13 @@ export const deviceAccountUsageSchema = z.object({
 	sampledAtEpochMs: time.nullable(),
 	fiveHour: usageWindow.nullable(),
 	sevenDay: usageWindow.nullable(),
+	codex: z
+		.object({
+			status: z.enum(["disabled", "no_credentials", "unidentified", "signed_in"]),
+			shortWindowMinutes: z.number().int().positive().lt(1440).nullable(),
+			previousSample: z.boolean().optional(),
+		})
+		.optional(),
 	monitor: deviceUsageMonitorSchema.optional(),
 });
 export type DeviceAccountUsage = z.infer<typeof deviceAccountUsageSchema>;

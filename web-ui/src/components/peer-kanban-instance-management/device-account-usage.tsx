@@ -9,6 +9,8 @@ import { useIsMobile } from "@/hooks/use-is-mobile";
 import { readDeviceUsageOverview } from "@/runtime/device-account-usage-query";
 import type { DeviceAccountUsage, DeviceUsageOverview } from "@/runtime/types";
 import { useClaudeAccountUsageMonitorSnapshot } from "@/stores/claude-account-usage-monitor-store";
+import { useSubscriptionQuotaForecastInvalidationGeneration } from "@/stores/subscription-quota-forecast-store";
+import { codexUsagePresentation } from "./codex-device-usage";
 
 const labels = {
 	disabled: "监测已暂停",
@@ -26,6 +28,7 @@ const failures = {
 	peer_reported_error: "读取失败",
 };
 const providers = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", kimi: "Kimi" };
+const presenters = [{ providerId: "codex", present: codexUsagePresentation }] as const;
 const localId = "local";
 interface Device {
 	peer: { persistentKanbanInstanceId: string; displayName: string; grantId: string };
@@ -36,12 +39,20 @@ function resetText(value: string | null | undefined) {
 	if (!value || !Number.isFinite(Date.parse(value))) return null;
 	return new Date(value).toLocaleString();
 }
-function UsageWindow({ label, metric }: { label: string; metric: DeviceAccountUsage["fiveHour"] }) {
+function UsageWindow({
+	label,
+	metric,
+	unknown = "—",
+}: {
+	label: string;
+	metric: DeviceAccountUsage["fiveHour"];
+	unknown?: string;
+}) {
 	const percent = metric ? Math.min(100, Math.max(0, metric.utilizationPercent)) : null;
 	const reset = resetText(metric?.resetsAtIso);
 	return (
 		<span className="min-w-16 flex-1 whitespace-nowrap tabular-nums" title={reset ? `重置于 ${reset}` : undefined}>
-			{label} {percent == null ? "—" : `${metric?.isPrecise ? percent.toFixed(1) : Math.round(percent)}%`}
+			{label} {percent == null ? unknown : `${metric?.isPrecise ? percent.toFixed(1) : Math.round(percent)}%`}
 			<span className="mt-1 block h-1 overflow-hidden rounded-full bg-surface-3">
 				<span
 					className={cn(
@@ -62,24 +73,30 @@ export function DeviceUsageLine({
 	deviceName,
 }: {
 	account: DeviceAccountUsage;
-	shared: string[];
+	shared: { name: string; account: DeviceAccountUsage }[];
 	open: () => void;
 	deviceName: string;
 }) {
-	const { monitor } = account;
+	const presentation = presenters.find((item) => item.providerId === account.providerId)?.present(account, shared);
+	const sample = presentation?.sample ?? account;
+	const monitor = account.providerId === "claude" ? account.monitor : undefined;
 	const paused = monitor?.status === "disabled" || monitor?.status === "auth_required";
 	const isMobile = useIsMobile();
 	const count = monitor && monitor.status !== "auth_required" ? monitor.openAnomalyCount : 0;
 	const name = providers[account.providerId];
-	const identity = paused ? "" : [account.maskedEmail, account.planTier].filter(Boolean).join(" · ");
+	const identity = paused ? "" : [account.maskedEmail, sample.planTier].filter(Boolean).join(" · ");
 	return (
 		<div className="mt-2 min-w-0 space-y-1 border-t border-border pt-1.5 text-xs">
 			<div className="flex flex-wrap items-center gap-2">
 				<strong className="font-medium">
 					{name} {account.poolLabel}
 				</strong>
-				<UsageWindow label="5h" metric={paused ? null : account.fiveHour} />
-				<UsageWindow label="周" metric={paused ? null : account.sevenDay} />
+				<UsageWindow
+					label={presentation?.label ?? "5h"}
+					metric={paused ? null : sample.fiveHour}
+					unknown={presentation ? "未知" : "—"}
+				/>
+				<UsageWindow label="周" metric={paused ? null : sample.sevenDay} unknown={presentation ? "未知" : "—"} />
 				{monitor && (
 					<Button
 						size="xs"
@@ -107,6 +124,7 @@ export function DeviceUsageLine({
 			</div>
 			<div className="flex flex-wrap gap-x-2 text-[11px] text-text-secondary">
 				{identity && <span className="break-all">{identity}</span>}
+				{presentation?.details}
 				{monitor && monitor.status !== "healthy" && (
 					<span>
 						{labels[monitor.status]}
@@ -115,7 +133,7 @@ export function DeviceUsageLine({
 				)}
 				{shared.length > 0 && (
 					<span className="break-words text-accent">
-						{shared.length + 1} 台共用 · 与{shared.join("、")}共享账号用量
+						{shared.length + 1} 台共用 · 与{shared.map(({ name }) => name).join("、")}共享账号用量
 					</span>
 				)}
 			</div>
@@ -203,10 +221,12 @@ export function useDeviceUsage(
 	const [data, setData] = useState<DeviceUsageOverview | null>(null);
 	const [settledRevision, setSettledRevision] = useState<string | null>(null);
 	const updatedAt = useClaudeAccountUsageMonitorSnapshot()?.updatedAtEpochMs;
+	const quotaRevision = useSubscriptionQuotaForecastInvalidationGeneration();
 	const isMobile = useIsMobile();
 	const visible = enabled || (target !== null && target !== localId);
 	const revision = JSON.stringify([
 		updatedAt,
+		quotaRevision,
 		refreshedAt,
 		peers.map(({ peer, reachabilityStatus }) => [peer.persistentKanbanInstanceId, peer.grantId, reachabilityStatus]),
 	]);
@@ -262,10 +282,11 @@ export function useDeviceUsage(
 			setTarget(id);
 			onOpen?.();
 		};
+		const unavailable = device?.error ?? (settledRevision === revision ? "暂时无法读取" : "读取中…");
 		if (!device?.accounts.length)
 			return (
 				<div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-secondary">
-					Claude · {device?.error ?? (settledRevision === revision ? "暂时无法读取" : "读取中…")}
+					Claude · {unavailable}
 					{id === localId && (
 						<Button
 							size="xs"
@@ -276,19 +297,21 @@ export function useDeviceUsage(
 							异常监测
 						</Button>
 					)}
+					{presenters.map(({ providerId }) => (
+						<span key={providerId}>
+							{providers[providerId]} · {unavailable}
+						</span>
+					))}
 				</div>
 			);
-		return device.accounts.map((account) => {
-			const shared = [...devices]
-				.filter(
-					([otherId, other]) =>
-						otherId !== id &&
-						!!account.accountFingerprint &&
-						other.accounts.some(
-							(a) => a.providerId === account.providerId && a.accountFingerprint === account.accountFingerprint,
-						),
-				)
-				.map(([, other]) => other.name);
+		const lines = device.accounts.map((account) => {
+			const shared = [...devices].flatMap(([otherId, other]) => {
+				if (otherId === id || !account.accountFingerprint) return [];
+				const match = other.accounts.find(
+					(a) => a.providerId === account.providerId && a.accountFingerprint === account.accountFingerprint,
+				);
+				return match ? [{ name: other.name, account: match }] : [];
+			});
 			return (
 				<DeviceUsageLine
 					key={`${account.providerId}-${account.poolLabel ?? ""}`}
@@ -299,6 +322,15 @@ export function useDeviceUsage(
 				/>
 			);
 		});
+		for (const { providerId } of presenters) {
+			if (device.accounts.some((account) => account.providerId === providerId)) continue;
+			lines.push(
+				<div key={providerId} className="mt-2 border-t border-border pt-1.5 text-xs text-text-secondary">
+					{providers[providerId]} · 用量未知
+				</div>,
+			);
+		}
+		return lines;
 	};
 	const selected = target ? devices.get(target) : undefined;
 	const dialog =
