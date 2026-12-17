@@ -1,4 +1,4 @@
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -27,7 +27,37 @@ vi.mock("@/runtime/claude-account-usage-monitor-query", () => ({
 	acknowledgeAllClaudeAccountUsageAnomalies: (input: unknown) => mockAcknowledgeAllAnomalies(input),
 }));
 
-import { ClaudeAccountUsageMonitorStatus } from "@/components/claude-account-usage-monitor-status";
+import { ClaudeAccountUsageMonitorDialog } from "@/components/claude-account-usage-monitor-dialog";
+import { DeviceUsageLine } from "@/components/peer-kanban-instance-management/device-account-usage";
+import { useClaudeAccountUsageMonitorSnapshot } from "@/stores/claude-account-usage-monitor-store";
+
+function LocalUsageHarness() {
+	const snapshot = useClaudeAccountUsageMonitorSnapshot();
+	const [open, setOpen] = useState(false);
+	if (!snapshot) return null;
+	const reading = snapshot.latestReading;
+	return (
+		<>
+			<DeviceUsageLine
+				deviceName="本机"
+				shared={[]}
+				open={() => setOpen(true)}
+				account={{
+					providerId: "claude",
+					accountFingerprint: null,
+					maskedEmail: null,
+					planTier: null,
+					sampledAtEpochMs: reading?.fetchedAtEpochMs ?? null,
+					fiveHour: reading?.fiveHour ?? null,
+					sevenDay: reading?.sevenDay ?? null,
+					monitor: { status: snapshot.status, openAnomalyCount: snapshot.openAnomalyCount, latestAnomaly: null },
+				}}
+			/>
+			<ClaudeAccountUsageMonitorDialog open={open} onOpenChange={setOpen} />
+		</>
+	);
+}
+
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 function makeAnomaly(status: "open" | "acknowledged" = "open"): ClaudeAccountUsageAnomalyRecord {
@@ -147,12 +177,24 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 		container.remove();
 	});
 
+	it("暂停后保留该设备未确认数，不显示旧读数", () => {
+		act(() => {
+			observeClaudeAccountUsageMonitorSnapshot(makeSnapshot({ status: "disabled", openAnomalyCount: 2 }));
+			root.render(<LocalUsageHarness />);
+		});
+		expect(container.textContent).toContain("监测已暂停");
+		expect(container.textContent).not.toContain("%");
+		expect(container.querySelector('[data-testid="claude-account-usage-monitor-anomaly-badge"]')?.textContent).toBe(
+			"2",
+		);
+	});
+
 	it("未登录时显示暂停，隐藏旧缓存中的用量", () => {
 		act(() => {
 			observeClaudeAccountUsageMonitorSnapshot(makeSnapshot({ status: "auth_required", openAnomalyCount: 1 }));
 			root.render(
 				<TooltipProvider>
-					<ClaudeAccountUsageMonitorStatus isMobile={false} />
+					<LocalUsageHarness />
 				</TooltipProvider>,
 			);
 		});
@@ -171,14 +213,12 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 			);
 			root.render(
 				<TooltipProvider>
-					<ClaudeAccountUsageMonitorStatus isMobile={false} />
+					<LocalUsageHarness />
 				</TooltipProvider>,
 			);
 		});
 		await act(async () => {
-			container
-				.querySelector<HTMLButtonElement>('[data-testid="claude-account-usage-monitor-status-button"]')
-				?.click();
+			container.querySelector<HTMLButtonElement>('[aria-label^="查看本机 Claude 异常监测"]')?.click();
 		});
 		expect(document.body.textContent).toContain("历史异常记录");
 		expect(document.body.textContent).toContain(previous.summaryText);
@@ -187,20 +227,20 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 		expect(document.body.querySelector('[class*="status-red"]')).toBeNull();
 	});
 
-	it("renders healthy usage percentages in top bar and displays red badge when open anomalies arrive via WebSocket push", () => {
+	it("renders healthy usage percentages in device row and displays red badge when open anomalies arrive via WebSocket push", () => {
 		const healthySnapshot = makeSnapshot();
 		act(() => {
 			observeClaudeAccountUsageMonitorSnapshot(healthySnapshot);
 			root.render(
 				<TooltipProvider>
-					<ClaudeAccountUsageMonitorStatus isMobile={false} />
+					<LocalUsageHarness />
 				</TooltipProvider>,
 			);
 		});
 
 		expect(container.textContent).toContain("Claude");
 		expect(container.textContent).toContain("5h 12.5%");
-		expect(container.textContent).toContain("7d 24.0%");
+		expect(container.textContent).toContain("周 24.0%");
 		expect(container.querySelector('[data-testid="claude-account-usage-monitor-anomaly-badge"]')).toBeNull();
 
 		// Push an open anomaly snapshot -> red badge appears immediately.
@@ -247,14 +287,12 @@ describe("ClaudeAccountUsageMonitorStatus & Dialog", () => {
 			observeClaudeAccountUsageMonitorSnapshot(snapshotWithAnomaly);
 			root.render(
 				<TooltipProvider>
-					<ClaudeAccountUsageMonitorStatus isMobile={false} />
+					<LocalUsageHarness />
 				</TooltipProvider>,
 			);
 		});
 
-		const button = container.querySelector<HTMLButtonElement>(
-			'[data-testid="claude-account-usage-monitor-status-button"]',
-		);
+		const button = container.querySelector<HTMLButtonElement>('[aria-label^="查看本机 Claude 异常监测"]');
 		await act(async () => {
 			button?.click();
 			await Promise.resolve();

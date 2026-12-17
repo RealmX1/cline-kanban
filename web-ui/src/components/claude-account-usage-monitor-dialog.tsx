@@ -49,6 +49,7 @@ const CLASSIFICATION_LABEL_BY_CODE: Record<ClaudeAccountUsageSampleClassificatio
 	no_increase: "无增长",
 	window_reset: "周期重置",
 	explained_local_activity: "本机活动",
+	explained_peer_activity: "同账号设备活动",
 	unexplained_increase: "异常增长",
 };
 
@@ -727,7 +728,8 @@ export function ClaudeAccountUsageMonitorDialog({
 												"rounded px-1.5 py-0.5 text-[11px] font-medium",
 												sample.classification === "unexplained_increase" && !historyOnly
 													? "bg-status-red/15 text-status-red"
-													: sample.classification === "explained_local_activity"
+													: sample.classification === "explained_local_activity" ||
+															sample.classification === "explained_peer_activity"
 														? "bg-accent/15 text-accent"
 														: "bg-surface-3 text-text-secondary",
 											)}

@@ -27,6 +27,7 @@ export interface PeerKanbanInstanceAdminDataState {
 	accessLogEntries: PeerIngressAccessLogEntry[];
 	isLoading: boolean;
 	isRefreshing: boolean;
+	hasRefreshedSinceOpen: boolean;
 	isAccessLogLoading: boolean;
 	errorMessage: string | null;
 	accessLogErrorMessage: string | null;
@@ -58,6 +59,7 @@ export function usePeerKanbanInstanceAdminData({
 	const [latestAccessAtEpochMsByGrantId, setLatestAccessAtEpochMsByGrantId] = useState<Record<string, number>>({});
 	const [accessLogEntries, setAccessLogEntries] = useState<PeerIngressAccessLogEntry[]>([]);
 	const [isLoading, setIsLoading] = useState(false);
+	const [hasRefreshedSinceOpen, setHasRefreshedSinceOpen] = useState(false);
 	const [isRefreshing, setIsRefreshing] = useState(false);
 	const [isAccessLogLoading, setIsAccessLogLoading] = useState(false);
 	const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -166,6 +168,7 @@ export function usePeerKanbanInstanceAdminData({
 			if (generation === requestGenerationRef.current) {
 				setIsLoading(false);
 				setIsRefreshing(false);
+				setHasRefreshedSinceOpen(true);
 			}
 		}
 	}, [refreshAccessLog]);
@@ -175,6 +178,12 @@ export function usePeerKanbanInstanceAdminData({
 	useEffect(() => {
 		const justOpened = enabled && !wasEnabledRef.current;
 		wasEnabledRef.current = enabled;
+		if (!enabled) {
+			requestGenerationRef.current++;
+			setIsLoading(false);
+			setIsRefreshing(false);
+			setHasRefreshedSinceOpen(false);
+		}
 		if (justOpened) {
 			if (includeAccessLogRef.current) {
 				lastFetchedAccessLogKeyRef.current = `${accessLogGrantIdFilterRef.current ?? "__all__"}:${accessLogLimitRef.current}`;
@@ -202,6 +211,7 @@ export function usePeerKanbanInstanceAdminData({
 		accessLogEntries,
 		isLoading,
 		isRefreshing,
+		hasRefreshedSinceOpen,
 		isAccessLogLoading,
 		errorMessage,
 		accessLogErrorMessage,

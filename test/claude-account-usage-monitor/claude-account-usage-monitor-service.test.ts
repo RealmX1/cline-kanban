@@ -11,11 +11,16 @@ import type {
 	ClaudeAccountUsageProbeRefreshResult,
 } from "../../src/claude-account-usage-monitor/claude-account-usage-probe";
 import type { LocalClaudeActivityDetector } from "../../src/claude-account-usage-monitor/local-claude-activity-detector";
+import {
+	evaluateClaudeUsageDelta,
+	reconcilePeerActivity,
+} from "../../src/claude-account-usage-monitor/usage-delta-anomaly-evaluator";
 import type {
 	ClaudeAccountUsageReading,
 	LocalClaudeActivityEvidence,
 	RuntimeClaudeAccountUsageMonitorSnapshot,
 } from "../../src/core/claude-account-usage-monitor-contract";
+import { readLocalDeviceUsage } from "../../src/peer-kanban-instance-access/device-account-usage";
 
 function makeReading(fiveHour: number, fetchedAtEpochMs: number): ClaudeAccountUsageReading {
 	return {
@@ -53,6 +58,144 @@ describe("createClaudeAccountUsageMonitorService", () => {
 		for (const dir of tempDirs.splice(0)) {
 			await rm(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("同号两端按读数时间核对，已解释增长不告警，离线和切号不沿用旧证据", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "usage-peers-"));
+		tempDirs.push(dir);
+		let now = 1_797_180_000_000;
+		let amount = 5;
+		let uuid = "acct-1";
+		let otherLast: number | null = null;
+		const detector: LocalClaudeActivityDetector = {
+			observeKanbanSessionSummaries: () => undefined,
+			collectLocalClaudeActivityEvidence: async ({ windowEndEpochMs }) =>
+				makeActivityEvidence(false, windowEndEpochMs),
+			getLastLocalClaudeActivityAtEpochMs: () => null,
+			getDiagnostics: () => ({
+				summaryListErrorCount: 0,
+				transcriptReadErrorCount: 0,
+				processInspectionErrorCount: 0,
+			}),
+		};
+		const shared = {
+			probeWorkingDirectoryPath: dir,
+			listKanbanSessionSummaries: () => [],
+			probe: {
+				refresh: async () => ({
+					ok: true as const,
+					reading: { ...makeReading(amount, now), accountUuid: uuid },
+					fromFreshCache: false,
+				}),
+				verifyAccount: async (id: string) => id === uuid,
+				getProbePid: () => null,
+				dispose: async () => {},
+			},
+			activityDetector: detector,
+			now: () => now,
+		};
+		const refreshRemote = vi.fn<ClaudeAccountUsageProbe["refresh"]>(shared.probe.refresh);
+		const remote = createClaudeAccountUsageMonitorService({
+			...shared,
+			probe: { ...shared.probe, refresh: refreshRemote },
+			storageDatabasePath: join(dir, "remote.sqlite"),
+			peerActivityDetector: { ...detector, getLastLocalClaudeActivityAtEpochMs: () => otherLast },
+		});
+		const check = vi.fn(remote.checkLocalActivity);
+		const local = createClaudeAccountUsageMonitorService({
+			...shared,
+			storageDatabasePath: join(dir, "local.sqlite"),
+			checkPeerActivity: check,
+		});
+		try {
+			await Promise.all([remote.pollNow(), local.pollNow()]);
+			expect(check).not.toHaveBeenCalled();
+			now += 240000;
+			refreshRemote.mockResolvedValueOnce({ ok: false, errorKind: "rate_limited", errorMessage: "429" });
+			expect((await remote.pollNow()).snapshot.status).toBe("rate_limited");
+			otherLast = now - 30000;
+			amount = 9;
+			const explained = await local.pollNow();
+			expect(explained.sample?.classification).toBe("explained_peer_activity");
+			expect(explained.snapshot.openAnomalyCount).toBe(0);
+			expect(check).toHaveBeenCalledOnce();
+			const request = check.mock.calls[0]?.[0];
+			if (!request) throw new Error("核对请求未发送");
+			expect(
+				await Promise.all([
+					remote.checkLocalActivity({ ...request, windowStarts: [now - 5_000] }),
+					remote.checkLocalActivity({ ...request, windowStarts: [now - 60_000] }),
+				]),
+			).toEqual([["idle"], ["active"]]);
+			expect(check.mock.calls[0]?.[0]).toMatchObject({ windowEnd: now, windowStarts: [now - 600000] });
+			expect(
+				await remote.checkLocalActivity({
+					accountFingerprint: "a".repeat(24),
+					windowStarts: [now - 60000],
+					windowEnd: now,
+				}),
+			).toEqual(["unknown"]);
+			now += 60000;
+			otherLast = now + 1;
+			amount = 12;
+			const unexplained = await local.pollNow();
+			expect(unexplained.anomaly?.dimensionDeltas[0]?.deltaValue).toBe(3);
+			expect(unexplained.anomaly?.summaryText).toContain("待核实");
+			const [summary] = readLocalDeviceUsage(local);
+			expect(summary?.maskedEmail).toBe("d***@example.com");
+			const reading = makeReading(12, now);
+			reading.fiveHour = { utilizationPercent: 12, isPrecise: true, resetsAtIso: "x".repeat(100) };
+			expect(
+				readLocalDeviceUsage({
+					getSnapshot: () => ({ ...local.getSnapshot(), latestReading: reading }),
+					listHistory: local.listHistory,
+				})[0]?.fiveHour?.resetsAtIso,
+			).toBeNull();
+			expect(summary?.monitor?.latestAnomaly?.deltas[0]).toMatchObject({ kind: "five_hour", deltaValue: 3 });
+			expect(JSON.stringify(summary)).not.toMatch(/dev@|acct-1|localActivity|probePid|summaryText|anomalyId|note/);
+			now += 60000;
+			check.mockRejectedValueOnce(new Error("offline"));
+			amount = 14;
+			expect((await local.pollNow()).snapshot.openAnomalyCount).toBe(2);
+			now += 60000;
+			uuid = "acct-2";
+			expect((await local.pollNow()).sample?.classification).toBe("account_switched");
+			expect(readLocalDeviceUsage(local)[0]?.monitor?.latestAnomaly?.isCurrentAccount).toBe(false);
+			await local.updateSettings({ enabled: false });
+			expect(readLocalDeviceUsage(local)[0]).toMatchObject({
+				fiveHour: null,
+				sevenDay: null,
+				maskedEmail: null,
+				accountFingerprint: null,
+			});
+		} finally {
+			await Promise.all([remote.close(), local.close()]);
+		}
+	});
+
+	it("跨周期仅剔除有同账号活动证据的增长维度", async () => {
+		const end = Date.parse("2026-12-13T16:02:00Z");
+		const before = makeReading(99, end - 300000);
+		const current = makeReading(5, end);
+		before.fiveHour = { utilizationPercent: 99, isPrecise: true, resetsAtIso: "2026-12-13T16:00:00Z" };
+		current.sevenDay = { utilizationPercent: 19, isPrecise: true, resetsAtIso: "2026-12-20T00:00:00Z" };
+		const input = {
+			previousReading: before,
+			currentReading: current,
+			localActivity: makeActivityEvidence(false, end),
+		};
+		const evaluation = evaluateClaudeUsageDelta({
+			...input,
+			minimumAlertDeltaPercent: 0.5,
+			lastLocalClaudeActivityAtEpochMs: null,
+		});
+		const result = await reconcilePeerActivity({
+			...input,
+			evaluation,
+			check: async ({ windowStarts }) => windowStarts.map((start) => (start <= end - 180000 ? "active" : "idle")),
+		});
+		expect(result.classification).toBe("unexplained_increase");
+		expect(result.significantPositiveDeltas.map((d) => d.dimensionKey)).toEqual(["five_hour"]);
 	});
 
 	it("auto-disables real PTY probe under Vitest unless probe is injected or forced", () => {

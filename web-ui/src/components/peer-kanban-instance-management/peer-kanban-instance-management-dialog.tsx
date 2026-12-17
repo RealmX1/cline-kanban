@@ -145,6 +145,9 @@ export function PeerKanbanInstanceManagementDialog({
 
 							{controller.activeTab === "peers" ? (
 								<PairedPeersManagementPanel
+									localName={data.overview.identity.displayName}
+									usageEnabled={data.hasRefreshedSinceOpen}
+									lastRefreshedAt={data.lastRefreshedAtEpochMs}
 									peers={data.peers}
 									grants={data.grants}
 									focusTarget={controller.focusTarget}

@@ -15,6 +15,7 @@ import type {
 	ClaudeAccountUsageSampleRecord,
 	RuntimeClaudeAccountUsageMonitorSnapshot,
 } from "../core/claude-account-usage-monitor-contract";
+import type { PeerClaudeActivityRequest, PeerClaudeActivityResult } from "../core/device-account-usage-contract";
 import {
 	type ClaudeAccountUsageMonitorStore,
 	createClaudeAccountUsageMonitorStore,
@@ -26,7 +27,8 @@ import {
 	type LocalClaudeActivityDetector,
 	type WorkspaceTaskSessionSummaryEntry,
 } from "./local-claude-activity-detector";
-import { evaluateClaudeUsageDelta } from "./usage-delta-anomaly-evaluator";
+import { createPeerActivityVerifier } from "./peer-activity";
+import { evaluateClaudeUsageDelta, reconcilePeerActivity } from "./usage-delta-anomaly-evaluator";
 
 const MANUAL_POLL_COOLDOWN_MS = 30_000;
 const MANUAL_POLL_FAILURE_COOLDOWN_MS = 10_000;
@@ -34,6 +36,8 @@ const INITIAL_STARTUP_POLL_DELAY_MS = 2_000;
 const RATE_LIMIT_BACKOFF_SCHEDULE_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000] as const;
 
 export interface ClaudeAccountUsageMonitorServiceOptions {
+	checkPeerActivity?: (request: PeerClaudeActivityRequest, signal: AbortSignal) => Promise<PeerClaudeActivityResult>;
+	peerActivityDetector?: LocalClaudeActivityDetector;
 	storageDatabasePath: string;
 	previousDatabasePath?: string;
 	probeWorkingDirectoryPath: string;
@@ -50,6 +54,7 @@ export interface ClaudeAccountUsageMonitorServiceOptions {
 }
 
 export interface ClaudeAccountUsageMonitorService {
+	checkLocalActivity: (request: PeerClaudeActivityRequest) => Promise<PeerClaudeActivityResult>;
 	start: () => void;
 	close: () => Promise<void>;
 	observeKanbanSessionSummaries: (entries: readonly WorkspaceTaskSessionSummaryEntry[]) => void;
@@ -205,6 +210,15 @@ export function createClaudeAccountUsageMonitorService(
 		};
 	};
 
+	const peerDetector =
+		options.peerActivityDetector ??
+		createLocalClaudeActivityDetector({
+			baselineDetector: activityDetector,
+			listKanbanSessionSummaries: options.listKanbanSessionSummaries,
+			env,
+			now,
+		});
+	const verifier = createPeerActivityVerifier({ detector: peerDetector, now, probe, snapshot: () => buildSnapshot() });
 	let cachedSnapshot: RuntimeClaudeAccountUsageMonitorSnapshot = buildSnapshotUnsafe();
 
 	const buildSnapshot = (): RuntimeClaudeAccountUsageMonitorSnapshot => {
@@ -326,6 +340,7 @@ export function createClaudeAccountUsageMonitorService(
 				if (!probeResult.ok) {
 					lastPollSucceeded = false;
 					if (probeResult.errorKind !== "rate_limited" && !probeResult.transientReadFailure) {
+						verifier.observeIdentity(null, completedAtMs);
 						hasVerifiedReading = false;
 					}
 					lastErrorMessage = probeResult.errorMessage;
@@ -366,6 +381,7 @@ export function createClaudeAccountUsageMonitorService(
 				lastPollSucceeded = true;
 				hasVerifiedReading = true;
 				lastSuccessfulPollAtEpochMs = completedAtMs;
+				verifier.observeIdentity(probeResult.reading.accountUuid, probeResult.reading.fetchedAtEpochMs);
 				status = storageDegradedErrorMessage !== null ? "probe_error" : "healthy";
 
 				// 若返回的读数时间戳不晚于上一条已落盘样本（例如同一次缓存被重复读出），不重复落盘也不推移归因锚点。
@@ -395,7 +411,7 @@ export function createClaudeAccountUsageMonitorService(
 					return { sample: null, anomaly: null, succeeded: false };
 				}
 
-				const evaluation = evaluateClaudeUsageDelta({
+				let evaluation = evaluateClaudeUsageDelta({
 					previousReading: comparisonAnchor?.reading ?? null,
 					currentReading: probeResult.reading,
 					localActivity,
@@ -404,6 +420,19 @@ export function createClaudeAccountUsageMonitorService(
 						activityDetector.getLastLocalClaudeActivityAtEpochMs(effectiveWindowEndMs),
 				});
 
+				const checkPeerActivity = options.checkPeerActivity;
+				if (evaluation.classification === "unexplained_increase" && checkPeerActivity) {
+					evaluation = await reconcilePeerActivity({
+						evaluation,
+						previousReading: comparisonAnchor?.reading ?? null,
+						currentReading: probeResult.reading,
+						localActivity,
+						check: (request) =>
+							checkPeerActivity(request, AbortSignal.any([abortController.signal, AbortSignal.timeout(15_000)])),
+					});
+					if (closed || abortController.signal.aborted || !store.getSettings().enabled)
+						return { sample: null, anomaly: null, succeeded: false };
+				}
 				let anomaly: ClaudeAccountUsageAnomalyRecord | null = null;
 				if (evaluation.classification === "unexplained_increase") {
 					anomaly = {
@@ -507,6 +536,7 @@ export function createClaudeAccountUsageMonitorService(
 			return;
 		}
 		closed = true;
+		verifier.observeIdentity(null, now());
 		clearScheduledPollTimer();
 		activePollAbortController?.abort();
 		try {
@@ -526,6 +556,7 @@ export function createClaudeAccountUsageMonitorService(
 			return;
 		}
 		activityDetector.observeKanbanSessionSummaries(entries, now());
+		peerDetector.observeKanbanSessionSummaries(entries, now());
 	};
 
 	const updateSettings = (
@@ -555,6 +586,7 @@ export function createClaudeAccountUsageMonitorService(
 					return cachedSnapshot;
 				}
 				status = "disabled";
+				verifier.observeIdentity(null, now());
 				lastPollSucceeded = false;
 				hasVerifiedReading = false;
 				backoffUntilEpochMs = null;
@@ -720,6 +752,7 @@ export function createClaudeAccountUsageMonitorService(
 		close,
 		observeKanbanSessionSummaries,
 		getSnapshot: buildSnapshot,
+		checkLocalActivity: verifier.check,
 		listHistory: (request) =>
 			closed
 				? { samples: [], anomalies: [] }
