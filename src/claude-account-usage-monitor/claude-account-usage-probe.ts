@@ -47,6 +47,7 @@ export interface ClaudeAccountUsageProbeRefreshOptions {
 }
 
 export interface ClaudeAccountUsageProbe {
+	verifyAccount?: (uuid: string, signal: AbortSignal) => Promise<boolean>;
 	refresh: (options: ClaudeAccountUsageProbeRefreshOptions) => Promise<ClaudeAccountUsageProbeRefreshResult>;
 	getProbePid: () => number | null;
 	dispose: () => Promise<void>;
@@ -713,6 +714,16 @@ export function createPersistentPtyClaudeUsageProbe(
 
 	return {
 		refresh,
+		verifyAccount: async (uuid, signal) => {
+			if (
+				signal.aborted ||
+				!isBinaryAvailable(claudeBinary) ||
+				(await checkLogin(signal)) !== true ||
+				signal.aborted
+			)
+				return false;
+			return (await readUsageCache()).accountInfo.accountUuid === uuid;
+		},
 		getProbePid: () => probePid,
 		dispose: async () => {
 			lifecycleGeneration += 1;

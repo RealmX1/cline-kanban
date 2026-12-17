@@ -36,6 +36,8 @@ export interface LocalClaudeActivityDetectorOptions {
 	homeDirectoryPath?: string;
 	processInspector?: LocalClaudeProcessInspector;
 	activeProcessCpuDeltaThresholdSeconds?: number;
+	// 核对可能先请求窄窗口、再回看更早的活动。只借用采集器的进程基线，不共享可变游标。
+	baselineDetector?: LocalClaudeActivityDetector;
 	warn?: (message: string) => void;
 	now?: () => number;
 }
@@ -63,6 +65,8 @@ export interface LocalClaudeActivityDetector {
 	) => Promise<LocalClaudeActivityEvidence>;
 	getLastLocalClaudeActivityAtEpochMs: (windowEndEpochMs?: number) => number | null;
 	getDiagnostics: () => LocalClaudeActivityDetectorDiagnostics;
+	readProcessBaseline?: (key: string) => TrackedProcessMetadata | undefined;
+	readProcessActivity?: () => ReadonlyMap<string, number>;
 }
 
 const KANBAN_ACTIVITY_RETENTION_MS = 24 * 60 * 60 * 1_000;
@@ -515,7 +519,7 @@ export function createLocalClaudeActivityDetector(
 			const mtimeMs = fileStat.mtimeMs;
 
 			if (!cursor) {
-				if (mtimeMs < effectiveWindowStartMs) {
+				if (mtimeMs < effectiveWindowStartMs && (!options.baselineDetector || mtimeMs < retentionCutoff)) {
 					transcriptCursors.set(filePath, {
 						inode,
 						byteOffset: fileSize,
@@ -617,6 +621,9 @@ export function createLocalClaudeActivityDetector(
 			const identityKey = buildProcessLifetimeIdentityKey(row.processId, row.processStartTimeText);
 			liveKeys.add(identityKey);
 			rowByIdentityKey.set(identityKey, row);
+			const baseline = options.baselineDetector?.readProcessBaseline?.(identityKey);
+			const observed = trackedProcesses.get(identityKey);
+			if (baseline && !observed) trackedProcesses.set(identityKey, { ...baseline });
 			const existing = trackedProcesses.get(identityKey);
 			if (!existing || !existing.commandLineResolved) {
 				newPidsToInspect.push(row.processId);
@@ -675,6 +682,14 @@ export function createLocalClaudeActivityDetector(
 			} else includeProcess(key, observedAt);
 		}
 
+		for (const [key, at] of options.baselineDetector?.readProcessActivity?.() ?? []) {
+			const projected = projectLiveObservation(
+				at,
+				rowByIdentityKey.get(key)?.processStartedAtEpochMs ?? null,
+				windowEndEpochMs,
+			);
+			if (projected !== null) includeProcess(key, projected);
+		}
 		const psObservedAtMs = now();
 		let idleCount = 0;
 
@@ -862,5 +877,7 @@ export function createLocalClaudeActivityDetector(
 				: null;
 		},
 		getDiagnostics: () => ({ ...diagnostics }),
+		readProcessBaseline: (key) => trackedProcesses.get(key),
+		readProcessActivity: () => activeProcessObservedAtByIdentityKey,
 	};
 }

@@ -45,6 +45,36 @@ const clipboardFallbackMock = vi.hoisted(() => ({
 	writeTextToSystemClipboardWithInsecureContextFallback: vi.fn().mockResolvedValue(undefined),
 }));
 
+import type { DeviceAccountUsage, DeviceUsageOverview } from "@/runtime/types";
+
+const usageQuery = vi.hoisted(() => vi.fn<() => Promise<DeviceUsageOverview>>());
+vi.mock("@/runtime/device-account-usage-query", () => ({ readDeviceUsageOverview: usageQuery }));
+function usageOverview(): DeviceUsageOverview {
+	const account: DeviceAccountUsage = {
+		providerId: "claude",
+		accountFingerprint: "a".repeat(24),
+		maskedEmail: "d***@example.com",
+		planTier: "Max",
+		sampledAtEpochMs: 1700000001000,
+		fiveHour: { utilizationPercent: 32, isPrecise: false, resetsAtIso: null },
+		sevenDay: { utilizationPercent: 61, isPrecise: false, resetsAtIso: null },
+		monitor: {
+			status: "healthy",
+			openAnomalyCount: 2,
+			latestAnomaly: {
+				detectedAtEpochMs: 1700000000000,
+				isCurrentAccount: true,
+				deltas: [{ kind: "five_hour", deltaValue: 4, currency: null, exponent: null }],
+			},
+		},
+	};
+	return {
+		local: [account],
+		peers: [
+			{ instanceId: "peer22222222", grantId: "remote-grant-1", status: "available", accounts: [{ ...account }] },
+		],
+	};
+}
 vi.mock("@/runtime/peer-kanban-instance-admin-query", () => adminQueryMocks);
 vi.mock("@/utils/write-text-to-system-clipboard-with-insecure-context-fallback", () => clipboardFallbackMock);
 vi.mock("@/runtime/peer-kanban-instance-last-read-board-query", () => ({
@@ -168,6 +198,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 	beforeEach(() => {
 		(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 		vi.clearAllMocks();
+		usageQuery.mockResolvedValue(usageOverview());
 		adminQueryMocks.fetchLocalInstancePeerAccessOverview.mockResolvedValue(makeOverview());
 		adminQueryMocks.fetchPairedPeersWithLiveStatus.mockResolvedValue([makePeerLiveStatus()]);
 		adminQueryMocks.fetchIssuedPeerAccessGrants.mockResolvedValue([makeGrant()]);
@@ -201,6 +232,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			root.render(<Harness />);
 		});
 
+		expect(usageQuery).not.toHaveBeenCalled();
 		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).not.toHaveBeenCalled();
 		const trigger = container.querySelector(
 			'[data-testid="top-bar-peer-instance-status-trigger"]',
@@ -213,6 +245,10 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		});
 		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).toHaveBeenCalledTimes(1);
 
+		expect(document.body.textContent).toContain("5h 32%");
+		expect(document.body.textContent).toContain("周 61%");
+		expect(document.body.textContent).toContain("2 台共用");
+		expect(document.body.textContent).not.toContain("a".repeat(24));
 		const openButton = document.body.querySelector(
 			'[data-testid="popover-open-peer-management-button"]',
 		) as HTMLButtonElement | null;
@@ -221,6 +257,101 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			openButton?.click();
 		});
 		expect(controllerRef.current?.isOpen).toBe(true);
+	});
+
+	it("手机快捷入口打开对端只读详情，关闭快捷窗后仍可查看", async () => {
+		function Harness() {
+			const controller = usePeerKanbanInstanceManagementPanel([]);
+			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile />;
+		}
+		await act(async () => root.render(<Harness />));
+		await act(async () =>
+			container.querySelector<HTMLButtonElement>('[data-testid="top-bar-peer-instance-status-trigger"]')?.click(),
+		);
+		const button = document.body.querySelector<HTMLButtonElement>('[aria-label^="查看客厅 Mac mini Claude"]');
+		expect(button).toBeTruthy();
+		await act(async () => button?.click());
+		expect(document.body.querySelector('[data-testid="top-bar-peer-instance-status-popover"]')).toBeNull();
+		expect(document.body.textContent).toContain("客厅 Mac mini · Claude 异常监测（只读）");
+		expect(document.body.textContent).toContain("未确认 2 条");
+		expect(document.body.textContent).toContain("5 小时 +4 个百分点");
+		expect(document.body.textContent).not.toContain("立即检测");
+		expect(document.body.textContent).not.toContain("确认已阅");
+	});
+
+	it("未配对时仍可查看本机，其他账号和失效授权不沿用同号标识", async () => {
+		const render = (peers: PairedPeerLiveStatus[]) => (
+			<PairedPeersManagementPanel
+				peers={peers}
+				grants={[]}
+				focusTarget={null}
+				onRefreshAll={vi.fn()}
+				onOpenPairingWizard={vi.fn()}
+				onNavigateToGrantsTab={vi.fn()}
+			/>
+		);
+		await act(async () => root.render(render([])));
+		expect(container.textContent).toContain("5h 32%");
+		expect(container.textContent).not.toContain("台共用");
+		await act(async () => root.render(render([makePeerLiveStatus()])));
+		expect(container.textContent).toContain("与客厅 Mac mini共享账号用量");
+		const different = usageOverview();
+		for (const peer of different.peers)
+			for (const account of peer.accounts) account.accountFingerprint = "b".repeat(24);
+		usageQuery.mockResolvedValue(different);
+		await act(async () => root.render(render([makePeerLiveStatus({ reachabilityStatus: "access_denied" })])));
+		expect(container.textContent).toContain("无权访问");
+		expect(container.textContent).not.toContain("台共用");
+		await act(async () => root.render(render([makePeerLiveStatus()])));
+		expect(container.textContent).not.toContain("台共用");
+	});
+
+	it("实时用量优先于缓存离线状态，刷新在途时保留已打开的详情", async () => {
+		const render = (time: number) => (
+			<PairedPeersManagementPanel
+				lastRefreshedAt={time}
+				peers={[makePeerLiveStatus({ reachabilityStatus: "unreachable" })]}
+				grants={[]}
+				focusTarget={null}
+				onRefreshAll={vi.fn()}
+				onOpenPairingWizard={vi.fn()}
+				onNavigateToGrantsTab={vi.fn()}
+			/>
+		);
+		await act(async () => root.render(render(1)));
+		await act(async () =>
+			container.querySelector<HTMLButtonElement>('[aria-label^="查看客厅 Mac mini Claude"]')?.click(),
+		);
+		expect(document.body.textContent).toContain("5 小时 +4 个百分点");
+		let finish: (value: DeviceUsageOverview) => void = () => {};
+		usageQuery.mockReturnValueOnce(
+			new Promise((resolve) => {
+				finish = resolve;
+			}),
+		);
+		await act(async () => root.render(render(2)));
+		expect(document.body.textContent).toContain("5 小时 +4 个百分点");
+		await act(async () => finish({ local: [], peers: [] }));
+		expect(document.body.textContent).toContain("设备用量暂不可用");
+	});
+
+	it("首次打开后立即关闭，在途管理读取不能提前解锁下次打开的用量查询", async () => {
+		let complete: () => void = () => {};
+		adminQueryMocks.fetchPairedPeersWithLiveStatus.mockReturnValueOnce(
+			new Promise((resolve) => {
+				complete = () => resolve([makePeerLiveStatus()]);
+			}),
+		);
+		function Harness({ open }: { open: boolean }) {
+			const data = usePeerKanbanInstanceAdminData({ enabled: open, includeAccessLog: false });
+			return <span>{String(data.hasRefreshedSinceOpen)}</span>;
+		}
+		await act(async () => root.render(<Harness open />));
+		await act(async () => root.render(<Harness open={false} />));
+		await act(async () => complete());
+		expect(container.textContent).toBe("false");
+		await act(async () => root.render(<Harness open />));
+		expect(container.textContent).toBe("true");
 	});
 
 	it("本机面板区分本机监听失败诊断与对端活跃来访统计（含 6b908 二进制材料流）", async () => {

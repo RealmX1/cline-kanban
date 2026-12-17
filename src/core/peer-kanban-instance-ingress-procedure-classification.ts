@@ -184,6 +184,8 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 
 	// ── 跨设备订阅配额汇总（f5026）：仅允许对端运行时经 peer_runtime_direct 拉取，聚合方永不转发 ────
 	"subscriptionQuotaPeer.readLocalObservations": peerRuntimeDirect("read"),
+	"deviceUsagePeer.readLocal": peerRuntimeDirect("read"),
+	"deviceUsagePeer.checkClaudeActivity": peerRuntimeDirect("read"),
 };
 
 export function resolvePeerKanbanInstanceIngressProcedureClassification(
