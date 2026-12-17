@@ -32,9 +32,11 @@ export function readLocalDeviceUsage(
 	monitor: Pick<ClaudeAccountUsageMonitorService, "getSnapshot" | "listHistory">,
 	...providers: Array<() => DeviceAccountUsage>
 ): DeviceAccountUsage[] {
-	const { status, latestReading, openAnomalyCount } = monitor.getSnapshot();
+	const { status, latestReading, openAnomalyCount, latestOpenAnomaly } = monitor.getSnapshot();
 	const reading = status === "disabled" || status === "auth_required" ? null : latestReading;
-	const latest = monitor.listHistory({ sampleLimit: 1, anomalyLimit: 1, anomalyStatus: "all" }).anomalies[0];
+	const recent = monitor.listHistory({ sampleLimit: 1, anomalyLimit: 1, anomalyStatus: "all" }).anomalies[0];
+	// 旧版纯 5 小时提醒仅供本机历史回看，不能遮住仍需处理的周额度提醒。
+	const latest = recent?.status === "historical" ? latestOpenAnomaly : recent;
 	const email = reading?.emailAddress?.trim().match(/^([^@\s])[^@\s]*@([^@\s]+)$/u);
 	const accountFingerprint = claudeAccountFingerprint(reading?.accountUuid);
 	return [

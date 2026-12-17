@@ -330,6 +330,16 @@ describe("createClaudeAccountUsageMonitorService", () => {
 				})[0]?.fiveHour?.resetsAtIso,
 			).toBeNull();
 			expect(summary?.monitor?.latestAnomaly?.deltas[0]).toMatchObject({ kind: "seven_day", deltaValue: 3 });
+			const weekly = unexplained.anomaly;
+			if (!weekly) throw new Error("缺少周额度告警");
+			const [withLegacyHistory] = readLocalDeviceUsage({
+				getSnapshot: local.getSnapshot,
+				listHistory: () => ({
+					samples: [],
+					anomalies: [{ ...weekly, status: "historical", detectedAtEpochMs: now + 1 }],
+				}),
+			});
+			expect(withLegacyHistory?.monitor?.latestAnomaly).toEqual(summary?.monitor?.latestAnomaly);
 			expect(JSON.stringify(summary)).not.toMatch(/dev@|acct-1|localActivity|probePid|summaryText|anomalyId|note/);
 			now += 60000;
 			check.mockRejectedValueOnce(new Error("offline"));

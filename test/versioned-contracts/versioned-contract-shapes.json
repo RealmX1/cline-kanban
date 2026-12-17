@@ -13,7 +13,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "e4cff07e93845d745fda129c28e6aa93ae0254090db8e70667659bd334cc31da"
+		"shapeSha256": "b2af996aa6ccf6f15dd0b03fdc35226988e5c00d8594e5d0f91fa8dcf4c72b1e",
+		"compatibleChangeReason": "握手仅新增可选的 supportsDeviceAccountUsage。旧端忽略该字段，新端仅在对端明确支持时调用独立的设备用量和活动核对接口，既有请求与响应保持兼容。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
