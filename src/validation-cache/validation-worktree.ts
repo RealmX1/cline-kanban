@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { runGit } from "./validation-cache-io";
@@ -50,7 +50,8 @@ export function createTemporaryValidationWorktree(
 	gitCommonDirectory: string,
 	commitSha: string,
 ) {
-	const path = mkdtempSync(join(tmpdir(), "kanban-root-tests-"));
+	// canary 要求入口 argv 与模块真实路径一致，先展开 macOS 的 /var 等临时目录别名。
+	const path = mkdtempSync(join(realpathSync(tmpdir()), "kanban-root-tests-"));
 	const remove = () => {
 		try {
 			if (existsSync(join(path, ".git"))) {

@@ -223,7 +223,11 @@ it("审核席仍拒绝进入增量全量 CLI，早于账本与隔离工作树创
 describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享收据", { timeout: 60_000 }, () => {
 	it("原树实跑打包态，隔离默认套件签发收据，列车在同树异提交复用且不启动根测试", async () => {
 		const f = createFixture();
-		const result = await f.check();
+		// macOS 常用 /var 作为 /private/var 的别名，canary 入口会比较 argv 与模块真实路径。
+		const tmpAlias = join(f.fixture.fixtureRootDirectoryPath, "tmp-alias");
+		if (!f.env.TMPDIR) throw new Error("夹具缺少隔离临时目录");
+		symlinkSync(f.env.TMPDIR, tmpAlias);
+		const result = await f.check("", { TMPDIR: tmpAlias });
 		expect(result.status, result.output).toBe(0);
 		const receiptPath = result.output.match(/已签发整树共享验证收据：(.+)/u)?.[1]?.trim();
 		expect(receiptPath, result.output).toBeTruthy();
