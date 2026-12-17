@@ -189,7 +189,7 @@ it("default-proof", async () => {
 
 it("建树残留的文件与软链只在临时目录内清理，清理失败不会覆盖原始错误", () => {
 	const f = createFixture();
-	vi.stubEnv("TMPDIR", f.fixture.fixtureRootDirectoryPath);
+	vi.stubEnv("HOME", f.fixture.isolatedHomeDirectoryPath);
 	let partial = "";
 	const git = vi.spyOn(validationIo, "runGit").mockImplementationOnce((_, args) => {
 		partial = args[3];
@@ -223,11 +223,10 @@ it("审核席仍拒绝进入增量全量 CLI，早于账本与隔离工作树创
 describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享收据", { timeout: 60_000 }, () => {
 	it("原树实跑打包态，隔离默认套件签发收据，列车在同树异提交复用且不启动根测试", async () => {
 		const f = createFixture();
-		// macOS 常用 /var 作为 /private/var 的别名，canary 入口会比较 argv 与模块真实路径。
-		const tmpAlias = join(f.fixture.fixtureRootDirectoryPath, "tmp-alias");
-		if (!f.env.TMPDIR) throw new Error("夹具缺少隔离临时目录");
-		symlinkSync(f.env.TMPDIR, tmpAlias);
-		const result = await f.check("", { TMPDIR: tmpAlias });
+		// 工作树须位于列车同级的测试目录，且 canary 入口会比较 argv 与模块真实路径。
+		const homeAlias = join(f.fixture.fixtureRootDirectoryPath, "home-alias");
+		symlinkSync(f.fixture.isolatedHomeDirectoryPath, homeAlias);
+		const result = await f.check("", { HOME: homeAlias });
 		expect(result.status, result.output).toBe(0);
 		const receiptPath = result.output.match(/已签发整树共享验证收据：(.+)/u)?.[1]?.trim();
 		expect(receiptPath, result.output).toBeTruthy();
@@ -240,6 +239,9 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		});
 		const events = f.events();
 		const isolated = events[2]?.split("|")[1] ?? "";
+		expect(dirname(isolated)).toBe(
+			join(f.fixture.isolatedHomeDirectoryPath, ".cline", "kanban-test-ephemeral", "incremental-worktrees"),
+		);
 		expect(events).toEqual([
 			`collect|${f.task}|true`,
 			`packaged|${f.task}|true`,
