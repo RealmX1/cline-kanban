@@ -2751,6 +2751,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,
+			emptyHttpPost:
+				req.method === "POST" && req.headers["content-length"] === "0" && !req.headers["transfer-encoding"],
 			peerVerifiedPublicMainBrowser:
 				peerKanbanInstanceAccessorPrincipal?.permissionLevel === "act_as_user" &&
 				req.headers[PEER_PUBLIC_MAIN_BROWSER_HEADER] === "1",

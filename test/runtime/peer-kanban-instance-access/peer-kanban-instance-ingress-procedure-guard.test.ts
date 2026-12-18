@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { TRPCError } from "@trpc/server";
+import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { maybeFormatPeerInstanceDeleteUnsupportedError } from "../../../src/commands/task";
 import { stripRuntimeOnlyTaskSessionSummaryFieldsDeeply } from "../../../src/core/browser-task-session-summary-projection";
@@ -147,6 +148,37 @@ describe("公开主线的待审明细与决定", () => {
 		context.taskCardActionApi = { ...context.taskCardActionApi, readTaskCardWithBoardColumn: read };
 		return { cwd, read, input: { ...scope, gitDirectoryHash } };
 	}
+
+	it("真实的列表 POST 兼容旧版空体与不参选页面的 JSON，保留校验并向选页传递活动与中止信号", async () => {
+		const { context, service } = withApprovals(principal("act_as_user"));
+		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = peerOrigin;
+		const read = vi.spyOn(service, "listForPage");
+		const call = (body: string, procedure = "listPublicMainConfirmations") => {
+			const req = new Request(`http://localhost/api/trpc/workspace.${procedure}`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body,
+			});
+			return fetchRequestHandler({
+				router: runtimeAppRouter,
+				endpoint: "/api/trpc",
+				req,
+				createContext: () => ({ ...context, emptyHttpPost: body.length === 0 }),
+			});
+		};
+		expect((await call("")).status).toBe(403);
+		expect(read).not.toHaveBeenCalled();
+		context.peerVerifiedPublicMainBrowser = true;
+		expect((await call("")).status).toBe(200);
+		expect((await call("{}")).status).toBe(200);
+		expect((await call("{")).status).toBe(400);
+		expect((await call("", "decidePublicMainConfirmation")).status).toBe(400);
+		const page = { pageId: decision.id, interactionAgeMs: 57 };
+		expect((await call(JSON.stringify({ ...page, interactionAgeMs: -1 }))).status).toBe(400);
+		expect((await call(JSON.stringify(page))).status).toBe(200);
+		expect(read).toHaveBeenCalledTimes(3);
+		expect(read).toHaveBeenLastCalledWith(workspace.workspaceId, page, expect.any(AbortSignal));
+	});
 
 	it.each([
 		{ path: "workspace.listPublicMainConfirmations", input: undefined },

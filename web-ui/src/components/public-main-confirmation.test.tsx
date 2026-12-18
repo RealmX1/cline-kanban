@@ -11,6 +11,7 @@ import type { PublicMainConfirmation, RuntimeProjectSummary } from "@/runtime/ty
 
 const issue = vi.fn();
 const list = vi.fn();
+const selection = vi.fn();
 const decide = vi.fn();
 // 保留浏览器实际的 nonce 签发、独立 HTTP 和跨实例路由，只替换网络边界。
 const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -23,7 +24,11 @@ const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => 
 	if (headers.get(KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME) !== "page-nonce")
 		throw new Error("缺少已签发的页面 nonce");
 	const workspaceId = headers.get("x-kanban-workspace-id");
-	if (url.pathname.endsWith("workspace.listPublicMainConfirmations")) return result(await list(workspaceId));
+	if (url.pathname.endsWith("workspace.listPublicMainConfirmations")) {
+		const page = JSON.parse(String(init.body));
+		if (page.pageId) return result(await selection(workspaceId, page, init.signal));
+		return result(await list(workspaceId));
+	}
 	if (url.pathname.endsWith("workspace.decidePublicMainConfirmation"))
 		return result(await decide(workspaceId, JSON.parse(String(init.body))));
 	throw new Error("未预期的请求");
@@ -51,6 +56,7 @@ const peer: NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]> = {
 };
 const remote = { ...local, id: "peer~repo", owningPeerKanbanInstance: peer };
 const first: PublicMainConfirmation = {
+	autoOpen: true,
 	taskId: "card",
 	id: "first",
 	approval: "range",
@@ -80,13 +86,19 @@ function deferred<T>() {
 describe("公开推送确认", () => {
 	let container: HTMLDivElement;
 	let root: Root;
-	beforeEach(() => {
+	let foreground = true;
+	beforeEach(async () => {
 		vi.useFakeTimers();
+		foreground = true;
+		vi.spyOn(document, "hasFocus").mockImplementation(() => foreground);
+		vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+		const events = vi.spyOn(document, "addEventListener");
 		resetKanbanWebUiPageLoadRequestOriginNonceStoreForTests();
 		transport.mockClear();
 		issue.mockReset().mockResolvedValue("page-nonce");
 		vi.stubGlobal("fetch", transport);
 		list.mockReset().mockResolvedValue([first]);
+		selection.mockReset().mockResolvedValue([first, second]);
 		decide.mockReset().mockResolvedValue(true);
 		container = document.createElement("div");
 		document.body.append(container);
@@ -100,11 +112,16 @@ describe("公开推送确认", () => {
 			},
 		);
 		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+		await render([]);
+		const listener = events.mock.calls.find(([name]) => name === "touchstart")?.[1];
+		if (typeof listener !== "function") throw new Error("缺少触摸活动监听");
+		listener.call(document, { isTrusted: true } as Event);
 	});
 	afterEach(() => {
 		act(() => root.unmount());
 		container.remove();
 		resetKanbanWebUiPageLoadRequestOriginNonceStoreForTests();
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		vi.useRealTimers();
 	});
@@ -149,9 +166,139 @@ describe("公开推送确认", () => {
 		expect(list).toHaveBeenCalledWith("peer~repo");
 		await click("确认推送");
 		expect(decide).toHaveBeenCalledWith("peer~repo", { id: "first", approval: "range", approved: true });
-		expect(transport).toHaveBeenCalledTimes(3);
+		expect(transport).toHaveBeenCalledTimes(4);
 	});
 
+	it("旧实例不返回展示资格时只保留通知，仍可手动确认", async () => {
+		selection.mockResolvedValue([{ ...first, autoOpen: undefined }]);
+		await render();
+		expect(dialog()).toBeNull();
+		expect(JSON.parse(String(transport.mock.calls.at(-1)?.[1]?.body))).toEqual({
+			pageId: expect.any(String),
+			interactionAgeMs: 0,
+		});
+		await click("1 条未读通知");
+		await click("待确认公开推送");
+		expect(dialog()?.textContent).toContain("card");
+	});
+	it.each(["hidden", "unfocused", "idle"])("%s 页面不参选且保留置顶", async (reason) => {
+		if (reason === "hidden") vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+		if (reason === "unfocused") foreground = false;
+		if (reason === "idle") vi.advanceTimersByTime(300_001);
+		await render();
+		expect(dialog()).toBeNull();
+		expect(selection).not.toHaveBeenCalled();
+		expect(JSON.parse(String(transport.mock.calls.at(-1)?.[1]?.body))).toEqual({});
+		expect(document.querySelector('[aria-label="1 条未读通知"]')).not.toBeNull();
+	});
+	it.each(["hidden", "blur"])("获选页面 %s 后收起，重新聚焦不再次弹窗", async (reason) => {
+		await render();
+		expect(dialog()).not.toBeNull();
+		if (reason === "hidden") {
+			vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+			act(() => {
+				document.dispatchEvent(new Event("visibilitychange"));
+			});
+			vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+		} else {
+			foreground = false;
+			act(() => {
+				window.dispatchEvent(new Event("blur"));
+			});
+		}
+		foreground = true;
+		await render();
+		expect(dialog()).toBeNull();
+		expect(decide).not.toHaveBeenCalled();
+	});
+	it("选页期间版本变化沿用同一页标识，多次收到展示资格仍只弹一次", async () => {
+		const old = deferred<PublicMainConfirmation[]>();
+		selection.mockReturnValueOnce(old.promise);
+		await render();
+		const page = JSON.parse(String(transport.mock.calls.at(-1)?.[1]?.body));
+		expect(page.pageId).toBeTruthy();
+		await render([{ ...remote, publicMainConfirmationRevision: "v2" }]);
+		expect(selection.mock.calls[0]?.[2]?.aborted).toBe(true);
+		expect(JSON.parse(String(transport.mock.calls.at(-1)?.[1]?.body)).pageId).toBe(page.pageId);
+		expect(dialog()?.textContent).toContain("card");
+		await click("稍后处理");
+		await act(async () => old.resolve([first]));
+		await render([{ ...remote, publicMainConfirmationRevision: "v3" }]);
+		expect(dialog()).toBeNull();
+		expect(document.querySelector('[aria-label="1 条未读通知"]')).not.toBeNull();
+	});
+	it("等候选择结果时失去焦点不显示弹窗", async () => {
+		const slow = deferred<PublicMainConfirmation[]>();
+		selection.mockReturnValueOnce(slow.promise);
+		await render();
+		foreground = false;
+		await act(async () => slow.resolve([first]));
+		expect(dialog()).toBeNull();
+	});
+	it.each(["blur", "hidden", "revoked", "unmounted"])("选页期间 %s 立即中止参选，迟到的资格无效", async (reason) => {
+		const slow = deferred<PublicMainConfirmation[]>();
+		selection.mockReturnValueOnce(slow.promise);
+		await render();
+		const signal = selection.mock.calls[0]?.[2];
+		expect(signal?.aborted).toBe(false);
+		if (reason === "revoked") await render([]);
+		else if (reason === "unmounted") act(() => root.render(null));
+		else if (reason === "hidden") {
+			vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+			act(() => {
+				document.dispatchEvent(new Event("visibilitychange"));
+			});
+			vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+		} else {
+			foreground = false;
+			act(() => {
+				window.dispatchEvent(new Event("blur"));
+			});
+			foreground = true;
+		}
+		expect(signal?.aborted).toBe(true);
+		await act(async () => slow.resolve([first]));
+		expect(dialog()).toBeNull();
+		expect(Boolean(document.querySelector('[aria-label="1 条未读通知"]'))).toBe(
+			reason === "blur" || reason === "hidden",
+		);
+	});
+	it("选页期间通知可立即手动打开，稍后处理后不再补弹", async () => {
+		const slow = deferred<PublicMainConfirmation[]>();
+		selection.mockReturnValueOnce(slow.promise);
+		await render();
+		expect(dialog()).toBeNull();
+		await click("1 条未读通知");
+		await click("待确认公开推送");
+		expect(dialog()?.textContent).toContain("card");
+		await click("稍后处理");
+		await act(async () => slow.resolve([first]));
+		expect(dialog()).toBeNull();
+		expect(decide).not.toHaveBeenCalled();
+	});
+	it("新请求参选时既有确认可提交，空参选结果不覆盖新通知", async () => {
+		await render();
+		const slow = deferred<PublicMainConfirmation[]>();
+		list.mockResolvedValueOnce([first, second]);
+		selection.mockReturnValueOnce(slow.promise);
+		await render([{ ...remote, publicMainConfirmationRevision: "v2" }]);
+		expect(dialog()?.textContent).not.toContain("正在重新核对");
+		await click("确认推送");
+		expect(decide).toHaveBeenCalledWith("peer~repo", { id: "first", approval: "range", approved: true });
+		await act(async () => slow.resolve([]));
+		await click("1 条未读通知");
+		await click("待确认公开推送");
+		expect(dialog()?.textContent).toContain("another");
+	});
+	it("空明细撤回参选，已返回的资格不能恢复移除的请求", async () => {
+		const slow = deferred<PublicMainConfirmation[]>();
+		list.mockReturnValueOnce(slow.promise);
+		await render();
+		expect(dialog()).toBeNull();
+		await act(async () => slow.resolve([]));
+		expect(dialog()).toBeNull();
+		expect(document.querySelector('[aria-label="1 条未读通知"]')).toBeNull();
+	});
 	it("页面 nonce 签发期间撤权时不再拉取", async () => {
 		const pending = deferred<string>();
 		issue.mockReturnValueOnce(pending.promise);

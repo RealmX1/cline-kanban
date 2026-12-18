@@ -5,6 +5,7 @@ import { Dialog, DialogBody, DialogDescription, DialogFooter, DialogHeader } fro
 import { reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { PublicMainConfirmation, RuntimeProjectSummary } from "@/runtime/types";
+import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
 const collapseAfterMs = 60_000;
 const independentRequest = { context: { sendAsIndependentHttpRequest: true } };
@@ -41,49 +42,108 @@ function confirmationSource(project: RuntimeProjectSummary): Source[] {
 	];
 }
 
+function isForeground() {
+	return document.visibilityState === "visible" && document.hasFocus();
+}
+
 // 项目推流只通知版本变化。撤权、断线时清空明细。更新中的旧批次仅供已打开的弹窗只读展示。
 function useConfirmationBatches(projects: readonly RuntimeProjectSummary[]) {
-	const sources = useMemo(() => projects.flatMap(confirmationSource), [projects]);
-	const reads = useRef(new Map<string, Source>());
-	const [batches, setBatches] = useState(new Map<string, Batch>());
-	const load = useCallback(async (source: Source) => {
-		const { workspaceId, revision } = source;
-		reads.current.set(workspaceId, source);
-		let items: PublicMainConfirmation[] | null;
-		try {
-			// 项目首帧可能先于页面 nonce 到达。共享已在途的签发，签发完成后再核对本次读取是否仍有效。
-			await reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince(null);
-			if (reads.current.get(workspaceId) !== source) return;
-			items = await getRuntimeTrpcClient(workspaceId).workspace.listPublicMainConfirmations.mutate(
-				undefined,
-				independentRequest,
-			);
-		} catch {
-			items = null;
-		}
-		if (reads.current.get(workspaceId) !== source) return;
-		const now = Date.now();
-		setBatches((previous) => {
-			const prior = previous.get(workspaceId)?.requests;
-			const requests = (items ?? []).map((item) => ({
-				...item,
-				...source,
-				key: `${workspaceId}/${item.id}`,
-				receivedAt: prior?.find((request) => request.id === item.id)?.receivedAt ?? now,
-			}));
-			return new Map(previous).set(workspaceId, { revision, requests, failed: items === null });
-		});
-	}, []);
-
+	const [pageId] = useState(createRandomUuidV4WithInsecureContextFallback);
+	const lastInput = useRef<number | null>(null);
+	const reads = useRef(new Map<string, { revision: string; selection: AbortController }>());
 	useEffect(() => {
 		const pending = reads.current;
-		return () => pending.clear();
+		const record = (event: Event) => {
+			if (event.isTrusted && isForeground()) lastInput.current = performance.now();
+		};
+		const withdraw = () => {
+			for (const read of pending.values()) read.selection.abort();
+		};
+		const onVisibilityChange = () => {
+			if (!isForeground()) withdraw();
+		};
+		const events = ["pointerdown", "keydown", "input", "wheel", "touchstart", "touchmove"];
+		for (const name of events) document.addEventListener(name, record, { capture: true, passive: true });
+		window.addEventListener("blur", withdraw);
+		document.addEventListener("visibilitychange", onVisibilityChange);
+		return () => {
+			withdraw();
+			pending.clear();
+			for (const name of events) document.removeEventListener(name, record, true);
+			window.removeEventListener("blur", withdraw);
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+		};
 	}, []);
+	const sources = useMemo(() => projects.flatMap(confirmationSource), [projects]);
+	const [batches, setBatches] = useState(new Map<string, Batch>());
+	const load = useCallback(
+		async (source: Source) => {
+			const { workspaceId, revision } = source;
+			reads.current.get(workspaceId)?.selection.abort();
+			const read = { revision, selection: new AbortController() };
+			const { signal } = read.selection;
+			reads.current.set(workspaceId, read);
+			let items: PublicMainConfirmation[] | null;
+			let selection: Promise<PublicMainConfirmation[]> | undefined;
+			try {
+				// 项目首帧可能先于页面 nonce 到达。共享已在途的签发，签发完成后再核对本次读取是否仍有效。
+				await reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince(null);
+				if (reads.current.get(workspaceId) !== read) return;
+				// 明细供所有页面立即使用。只有符合条件的页面并行参选，撤回或落选都不影响手动确认。
+				const list = getRuntimeTrpcClient(workspaceId).workspace.listPublicMainConfirmations;
+				const details = list.mutate({}, independentRequest);
+				const age = lastInput.current === null ? null : Math.floor(performance.now() - lastInput.current);
+				if (!signal.aborted && isForeground() && age !== null && age >= 0 && age <= 300_000) {
+					selection = list
+						.mutate({ pageId, interactionAgeMs: age }, { ...independentRequest, signal })
+						.catch(() => []);
+				}
+				items = await details;
+			} catch {
+				items = null;
+			}
+			if (reads.current.get(workspaceId) !== read) return;
+			if (!items?.length) read.selection.abort();
+			const now = Date.now();
+			setBatches((previous) => {
+				const prior = previous.get(workspaceId)?.requests;
+				const requests = (items ?? []).map((item) => ({
+					...item,
+					...source,
+					autoOpen: selection ? undefined : false,
+					key: `${workspaceId}/${item.id}`,
+					receivedAt: prior?.find((request) => request.id === item.id)?.receivedAt ?? now,
+				}));
+				return new Map(previous).set(workspaceId, { revision, requests, failed: items === null });
+			});
+			if (!selection || !items?.length) return;
+			const elected = await selection;
+			if (reads.current.get(workspaceId) !== read) return;
+			const eligible = !signal.aborted && isForeground();
+			// 参选结果只赋予同一请求自动展示资格，不能替换明细或让已移除的请求重新出现。
+			setBatches((previous) => {
+				const batch = previous.get(workspaceId);
+				if (!batch || batch.revision !== revision) return previous;
+				const requests = batch.requests.map((item) => ({
+					...item,
+					autoOpen:
+						eligible &&
+						elected.some(
+							(candidate) =>
+								candidate.autoOpen && candidate.id === item.id && candidate.approval === item.approval,
+						),
+				}));
+				return new Map(previous).set(workspaceId, { ...batch, requests });
+			});
+		},
+		[pageId],
+	);
 
 	useEffect(() => {
 		const ids = new Set(sources.map((source) => source.workspaceId));
 		for (const id of reads.current.keys()) {
 			if (ids.has(id)) continue;
+			reads.current.get(id)?.selection.abort();
 			reads.current.delete(id);
 			setBatches((previous) => {
 				const next = new Map(previous);
@@ -127,8 +187,8 @@ type Selection = {
 };
 type DecisionStatus = Selection["status"] | "refreshing" | "unavailable";
 
-function openRequest({ key, workspaceId, receivedAt }: Publication, automatic: boolean): Selection {
-	return { key, workspaceId, status: "open", collapseAt: automatic ? receivedAt + collapseAfterMs : null };
+function openRequest({ key, workspaceId }: Publication, automatic: boolean): Selection {
+	return { key, workspaceId, status: "open", collapseAt: automatic ? Date.now() + collapseAfterMs : null };
 }
 
 export function usePublicMainConfirmations(projects: readonly RuntimeProjectSummary[]) {
@@ -141,12 +201,25 @@ export function usePublicMainConfirmations(projects: readonly RuntimeProjectSumm
 	const authorized = selected && projects.some((p) => p.id === selected.workspaceId && canReadConfirmations(p));
 	// 自动弹出和用户从铃铛打开都绑定到同一笔请求。刷新、失效或自动收起均不能让其他目标接替确认按钮。
 	useEffect(() => {
-		const first = requests.find((item) => !offered.current.has(item.key));
-		for (const item of requests) offered.current.add(item.key);
-		if (!selected && first) setSelected(openRequest(first, true));
+		const first = requests.find((item) => item.autoOpen && !offered.current.has(item.key));
+		for (const item of requests) if (item.autoOpen !== undefined) offered.current.add(item.key);
+		if (!selected && first && isForeground()) setSelected(openRequest(first, true));
 		if (authorized === false && selected?.status === "open") setSelected(null);
 	}, [requests, authorized, selected]);
 
+	// 已经显示的自动弹窗随页面进入后台而收起。手动打开和在途决定不受影响。
+	useEffect(() => {
+		const collapse = () => {
+			if (!isForeground())
+				setSelected((item) => (item?.status === "open" && item.collapseAt !== null ? null : item));
+		};
+		document.addEventListener("visibilitychange", collapse);
+		window.addEventListener("blur", collapse);
+		return () => {
+			document.removeEventListener("visibilitychange", collapse);
+			window.removeEventListener("blur", collapse);
+		};
+	}, []);
 	const current = requests.find((item) => item.key === selected?.key);
 	const active = current ?? batches.refreshing.find((item) => item.key === selected?.key);
 	// 广播移除请求或连接中断可能先于决定回执。保留在途状态和错误，失权时不再显示任何提交明细。
@@ -174,7 +247,9 @@ export function usePublicMainConfirmations(projects: readonly RuntimeProjectSumm
 	}, [selected]);
 
 	const select = (item: Publication) => {
-		if (!sending.current) setSelected(openRequest(item, false));
+		if (sending.current) return;
+		offered.current.add(item.key);
+		setSelected(openRequest(item, false));
 	};
 	const complete = (key: string) => {
 		setResolved((previous) => new Set(previous).add(key));

@@ -1065,6 +1065,7 @@ export interface RuntimeTrpcContext {
 	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	publicMainConfirmations?: PublicMainConfirmations;
+	emptyHttpPost?: boolean;
 	broadcastPublicMainConfirmations?: () => void;
 	fileExchangeApi?: FileExchangeService;
 	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
@@ -1956,9 +1957,12 @@ const t = initTRPC.context<RuntimeTrpcContext>().create({
 // 其余一律拒绝；本机请求不带来访身份，直接放行。每个 procedure 都必须从这里（或其派生基座）构造，
 // 不能绕开它直接取 tRPC 的裸 procedure——那会跳过这道默认拒绝的闸（有测试逐个 procedure 验证）。
 const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
-	async ({ ctx, next, path, type, getRawInput }) => {
+	async ({ ctx, next, path, type, getRawInput: readInput }) => {
+		// 旧看板的独立列表 POST 没有正文。来访与本机读取都须在解析 JSON 前兼容这一种只读请求。
+		const getRawInput =
+			path === "workspace.listPublicMainConfirmations" && ctx.emptyHttpPost ? async () => ({}) : readInput;
 		const principal = ctx.peerKanbanInstanceAccessorPrincipal;
-		if (!principal) return next();
+		if (!principal) return next({ getRawInput });
 		// 来访的写操作一律记进所属实例的来访记录（被拒的尝试也记）：档位管能不能做，标记对所有写操作都生效。
 		const readTaskIdField = (value: unknown): string | null =>
 			typeof value === "object" && value !== null && typeof (value as { taskId?: unknown }).taskId === "string"
@@ -1971,11 +1975,12 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			failureCode: string | null,
 			resultData: unknown = null,
 		) => {
-			// 账号活动核对仅为避免在 URL 中传递指纹而使用 POST，不属于来访写操作。
+			// 账号活动核对与公开确认列表虽然经由 POST 读取，均不写入用户决定。
 			if (
 				type !== "mutation" ||
 				path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH ||
-				path === "deviceUsagePeer.checkClaudeActivity"
+				path === "deviceUsagePeer.checkClaudeActivity" ||
+				path === "workspace.listPublicMainConfirmations"
 			)
 				return;
 			const { taskIds, claimIds } = extractPeerTaskClaimSubjectsFromRawInput(rawInput);
@@ -2030,7 +2035,7 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 				message: "其他实例只能访问任务的 agent 会话，不能访问所属设备上用户自己的终端或侧边栏会话。",
 			});
 		}
-		const result = await next();
+		const result = await next({ getRawInput });
 		recordWriteAttempt(
 			rawInput,
 			result.ok ? "succeeded" : "failed",
@@ -3585,10 +3590,16 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		}),
 	// 只读操作也走 POST，由转发器携带已核实的网页身份，避免将待审内容混入项目目录。
 	listPublicMainConfirmations: publicMainBrowserProcedure
+		.input(
+			z
+				.object({ pageId: z.string().uuid(), interactionAgeMs: z.number().int().min(0).max(300_000) })
+				.partial()
+				.optional(),
+		)
 		.output(z.array(publicMainConfirmationSchema))
-		.mutation(({ ctx }) => {
+		.mutation(({ ctx, input, signal }) => {
 			if (!ctx.publicMainConfirmations) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.publicMainConfirmations.list(ctx.workspaceScope.workspaceId);
+			return ctx.publicMainConfirmations.listForPage(ctx.workspaceScope.workspaceId, input, signal);
 		}),
 	decidePublicMainConfirmation: publicMainBrowserProcedure
 		.input(z.object({ id: z.string().uuid(), approval: z.string().regex(/^[a-f0-9]{64}$/), approved: z.boolean() }))
