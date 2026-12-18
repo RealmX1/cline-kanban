@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	describeIndependentBackupRouteOccupancy,
 	resolveBaseRefLockDirectoryPath,
@@ -8,7 +8,14 @@ import {
 } from "../../../src/cross-device-sync/base-ref-lock";
 import { readCrossDeviceSyncConfig } from "../../../src/cross-device-sync/config";
 import { createNonInteractiveGitEnv } from "../../../src/cross-device-sync/git-refs";
+import {
+	enablePublicFirst,
+	fetchPublicMain,
+	publicDestination,
+	publicMainRef,
+} from "../../../src/cross-device-sync/public-first";
 import { refreshLocalBaseFromPublicRemote } from "../../../src/cross-device-sync/refresh";
+import * as gitUtils from "../../../src/workspace/git-utils";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
@@ -49,6 +56,45 @@ function readHead(repo: IsolatedGitTestRepository, ref = "refs/heads/main"): str
 }
 
 describe("cross-device-sync 公开远端 ff-only 拉取", () => {
+	it("Public-first 缺目录或非 Git 目录不会误报未知协议，错误配置拒绝启用", async () => {
+		const { fixture, deviceB } = createTwoDeviceSetup();
+		expect(await publicMainRef(join(fixture.fixtureRootDirectoryPath, "missing"))).toBeNull();
+		expect(await publicMainRef(fixture.fixtureRootDirectoryPath)).toBeNull();
+		deviceB.runGit(["config", "kanban.crossDeviceSync.publishBaseOnLanding", "invalid"]);
+		await expect(publicDestination(deviceB.repositoryPath)).rejects.toThrow(/旧技能/);
+	});
+
+	it("Public-first 慢 fetch 复用并发推进的后继；交回后复用观察，不二次联网", async () => {
+		const { deviceA, deviceB } = createTwoDeviceSetup();
+		const path = deviceB.repositoryPath;
+		await enablePublicFirst(path, (await publicDestination(path)).fingerprint);
+		const ref = await publicMainRef(path);
+		if (!ref) throw new Error("未启用远端基线");
+		const initial = await fetchPublicMain(path, ref);
+		if (!initial) throw new Error("未读到初始基线");
+		const newer = commitFile(deviceA, "advanced", "content", "advance");
+		const original = gitUtils.runGit;
+		let fetches = 0;
+		const spy = vi.spyOn(gitUtils, "runGit").mockImplementation(async (cwd, args, options) => {
+			const result = await original(cwd, args, options);
+			if (args.includes("fetch") && ++fetches === 1) {
+				deviceA.runGit(["push", "origin", "main"]);
+				expect(await fetchPublicMain(path, ref)).toBe(newer);
+			}
+			return result;
+		});
+		try {
+			expect(await fetchPublicMain(path, ref)).toBe(newer);
+			expect(
+				await refreshLocalBaseFromPublicRemote({ repoPath: path, ownerLabel: "test", observedPublicTip: initial }),
+			).toMatchObject({ status: "fast_forwarded", remoteTip: newer });
+			expect(fetches).toBe(2);
+			expect(readHead(deviceB)).toBe(newer);
+		} finally {
+			spy.mockRestore();
+		}
+	}, 30000);
+
 	it("本地落后且工作树干净时快进，并报告改动的依赖清单", async () => {
 		const { deviceA, deviceB } = createTwoDeviceSetup();
 		commitFile(deviceA, "package.json", '{"name":"x"}\n', "add package.json");
@@ -137,8 +183,8 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 	it("快进会覆盖本机被忽略的同名文件时跳过，文件原样保留", async () => {
 		const { deviceA, deviceB } = createTwoDeviceSetup();
 		writeFileSync(join(deviceB.repositoryPath, ".git", "info", "exclude"), "local.env\n");
-		writeFileSync(join(deviceB.repositoryPath, "local.env"), "SECRET=device-b\n");
-		commitFile(deviceA, "local.env", "SECRET=example\n", "add shared env template");
+		writeFileSync(join(deviceB.repositoryPath, "local.env"), "SETTING=device-b\n");
+		commitFile(deviceA, "local.env", "SETTING=example\n", "add shared env template");
 		deviceA.runGit(["push", "origin", "main"]);
 		const before = readHead(deviceB);
 
@@ -147,7 +193,7 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 		expect(result.status).toBe("skipped_untracked_would_be_overwritten");
 		expect(result.detail).toContain("local.env");
 		expect(readHead(deviceB)).toBe(before);
-		expect(readFileSync(join(deviceB.repositoryPath, "local.env"), "utf8")).toBe("SECRET=device-b\n");
+		expect(readFileSync(join(deviceB.repositoryPath, "local.env"), "utf8")).toBe("SETTING=device-b\n");
 	});
 
 	it("快进新增路径的父路径是本机被忽略的同名文件时同样跳过", async () => {

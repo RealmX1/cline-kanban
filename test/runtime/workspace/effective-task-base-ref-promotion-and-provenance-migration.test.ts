@@ -1,6 +1,13 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readBacklogTaskCreationRepositoryBaseline } from "../../../src/backlog-task-start-readiness/backlog-task-creation-repository-baseline";
+import {
+	enablePublicFirst,
+	fetchPublicMain,
+	publicDestination,
+	publicMainRef,
+} from "../../../src/cross-device-sync/public-first";
 import { getWorkspaceDirectoryPath, loadWorkspaceContext } from "../../../src/state/workspace-state";
 import {
 	createEffectiveTaskBaseRefResolver,
@@ -35,6 +42,94 @@ describe("effective task baseRef 升格与 provenance 迁移净化", () => {
 	afterEach(() => {
 		vi.unstubAllEnvs();
 	});
+
+	it("Public-first 恢复脏补丁沿用原 HEAD，本机 main 已移除也能继续", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv("USERPROFILE", fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", "1");
+		vi.stubEnv(
+			"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+			join(fixture.fixtureRootDirectoryPath, "ledger"),
+		);
+		const repo = fixture.createNonBareRepository({
+			repositoryDirectoryName: "patch-recovery",
+			initialBranchName: "main",
+		});
+		const cwd = repo.repositoryPath;
+		const target = fixture.createBareRepository({ repositoryDirectoryName: "origin.git" });
+		writeAndCommitFile(repo, cwd, "file", "base", "base");
+		repo.runGit(["remote", "add", "origin", target.repositoryPath]);
+		repo.runGit(["push", "origin", "main"]);
+		const task = { cwd, baseRef: "main", taskId: "restore" };
+		const created = await ensureTaskWorktreeIfDoesntExist(task);
+		if (!created.ok) throw new Error(created.error);
+		const taskHead = writeAndCommitFile(repo, created.path, "file", "change", "task commit");
+		writeFileSync(join(created.path, "file"), "dirty");
+		expect(await deleteTaskWorktree({ repoPath: cwd, taskId: task.taskId })).toMatchObject({
+			ok: true,
+			removed: true,
+		});
+		repo.runGit(["branch", "-m", "main", "other"]);
+		await enablePublicFirst(cwd, (await publicDestination(cwd)).fingerprint);
+		const ref = await publicMainRef(cwd);
+		if (!ref) throw new Error("缺少远端引用");
+		await fetchPublicMain(cwd, ref);
+		const restored = await ensureTaskWorktreeIfDoesntExist(task);
+		expect(restored).toMatchObject({ ok: true, baseCommit: taskHead });
+		expect(readFileSync(join(created.path, "file"), "utf8")).toBe("dirty");
+	}, 30000);
+
+	it("Public-first 升格、回落与 Backlog 复核只认同一份远端主线证据", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv(
+			"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+			join(fixture.fixtureRootDirectoryPath, "ledger"),
+		);
+		const repo = fixture.createNonBareRepository({
+			repositoryDirectoryName: "public-promotion",
+			initialBranchName: "main",
+		});
+		const { repositoryPath: path } = repo;
+		const remote = fixture.createBareRepository({ repositoryDirectoryName: "origin.git" });
+		const initial = writeAndCommitFile(repo, path, "file", "1", "base");
+		repo.runGit(["remote", "add", "origin", remote.repositoryPath]);
+		repo.runGit(["push", "origin", "main"]);
+		const anchor = writeAndCommitFile(repo, path, "file", "2", "feature");
+		repo.runGit(["branch", "feature", anchor]);
+		const local = writeAndCommitFile(repo, path, "file", "3", "main advances");
+		// 切换开关前已缓存本机判据，切换后下一批查询必须立即失效，不能借用旧 tip。
+		expect((await resolveEffectiveTaskBaseRef(path, "main")).effectiveBaseRefTipCommit).toBe(local);
+		await enablePublicFirst(path, (await publicDestination(path)).fingerprint);
+		const ref = await publicMainRef(path);
+		if (!ref) throw new Error("缺少远端引用");
+		expect(await resolveEffectiveTaskBaseRef(path, "main")).toMatchObject({
+			effectiveBaseRef: ref,
+			effectiveBaseRefTipCommit: null,
+		});
+		const baseline = () => readBacklogTaskCreationRepositoryBaseline("workspace", path, "main");
+		expect((await baseline()).commit).toBeNull();
+		expect((await resolveEffectiveTaskBaseRef(path, "feature")).effectiveBaseRef).toBe("feature");
+		await fetchPublicMain(path, ref);
+		expect((await baseline()).commit).toBe(initial);
+		expect((await resolveEffectiveTaskBaseRef(path, "main")).effectiveBaseRefTipCommit).toBe(initial);
+		expect((await resolveEffectiveTaskBaseRef(path, "feature")).effectiveBaseRef).toBe("feature");
+		repo.runGit(["push", "origin", "main"]);
+		await fetchPublicMain(path, ref);
+		repo.runGit(["branch", "-m", "main", "other"]);
+		expect((await baseline()).commit).toBe(local);
+		expect((await resolveEffectiveTaskBaseRef(path, "main")).effectiveBaseRefTipCommit).toBe(local);
+		expect((await resolveEffectiveTaskBaseRef(path, "feature")).effectiveBaseRef).toBe(ref);
+		repo.runGit(["branch", "-d", "feature"]);
+		expect(
+			(
+				await resolveEffectiveTaskBaseRef(path, "feature", {
+					fallbackAnchorCommitsForDeletedDeclaredBaseRef: [anchor],
+				})
+			).effectiveBaseRef,
+		).toBe(ref);
+	}, 30000);
 
 	it("未合入的独立特性分支与刚从 main 切出（tip 相同）的分支均不升格", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();

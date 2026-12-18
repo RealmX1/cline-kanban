@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { RuntimeBoardData } from "../core/api-contract";
 import type { BacklogTaskCreationRepositoryBaseline } from "../core/backlog-task-start-readiness-contract";
 import { createGitProcessEnv } from "../core/git-process-env";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import { runGit } from "../workspace/git-utils";
 
 export async function readBacklogTaskCreationRepositoryBaseline(
@@ -11,11 +12,12 @@ export async function readBacklogTaskCreationRepositoryBaseline(
 	baseRef: string,
 ): Promise<BacklogTaskCreationRepositoryBaseline> {
 	const options = { timeoutMs: 6000, env: createGitProcessEnv({ GIT_OPTIONAL_LOCKS: "0" }) };
+	const comparisonRef = (await publicMainRef(repositoryPath, baseRef)) ?? baseRef;
 	const [common, commit] = await Promise.all([
 		runGit(repositoryPath, ["--no-optional-locks", "rev-parse", "--git-common-dir"], options),
 		runGit(
 			repositoryPath,
-			["--no-optional-locks", "rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`],
+			["--no-optional-locks", "rev-parse", "--verify", "--end-of-options", `${comparisonRef}^{commit}`],
 			options,
 		),
 	]);

@@ -178,8 +178,20 @@ vi.mock("../../../src/task-closure/task-closure-archive", () => ({
 		harness.callOrder.push("restoreVerifiedArchive");
 	},
 }));
+const publicationMocks = vi.hoisted(() => ({
+	publicMainRef: vi.fn(async (): Promise<string | null> => null),
+	assertNoPendingPublication: vi.fn(async () => undefined),
+	getTaskWorkspacePathInfo: vi.fn(async () => ({ exists: false, path: "/isolated-source-worktree" })),
+}));
+vi.mock("../../../src/cross-device-sync/public-first", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	publicMainRef: publicationMocks.publicMainRef,
+}));
+vi.mock("../../../src/cross-device-sync/task-sync", () => ({
+	assertNoPendingPublication: publicationMocks.assertNoPendingPublication,
+}));
 vi.mock("../../../src/workspace/task-worktree", () => ({
-	getTaskWorkspacePathInfo: async () => ({ exists: false, path: "/isolated-source-worktree" }),
+	getTaskWorkspacePathInfo: publicationMocks.getTaskWorkspacePathInfo,
 }));
 
 vi.mock("../../../src/state/backlog-task-project-transfer", () => ({
@@ -1370,6 +1382,39 @@ describe("taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt �
 });
 
 describe("taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree", () => {
+	it("Public-first 显式分支的自动评审不要求进入公开 main", async () => {
+		seedWorkspace(createBoard({ review: [createCard("release-task", { baseRef: "release/test" })] }));
+		const { api } = createApiForTest();
+		publicationMocks.publicMainRef.mockResolvedValueOnce("public-ref");
+		await api.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree(
+			WORKSPACE_SCOPE,
+			{
+				taskId: "release-task",
+				boardMutationInitiator: "web_ui_client_automation_auto_review_commit_mode_completion",
+			},
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		expect(readColumnTaskIds("trash")).toEqual(["release-task"]);
+	});
+	it("Public-first 手动结案在归档与移动之前拒绝仍有待发布提交的任务", async () => {
+		seedWorkspace(createBoard({ review: [createCard("pending")] }));
+		const { api } = createApiForTest();
+		publicationMocks.publicMainRef.mockResolvedValueOnce("public-ref");
+		publicationMocks.getTaskWorkspacePathInfo.mockResolvedValueOnce({
+			exists: true,
+			path: "/isolated-source-worktree",
+		});
+		publicationMocks.assertNoPendingPublication.mockRejectedValueOnce(new Error("待发布"));
+		await expect(
+			api.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree(
+				WORKSPACE_SCOPE,
+				{ taskId: "pending", boardMutationInitiator: "web_ui_user_gesture" },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			),
+		).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: "待发布" });
+		expect(readColumnTaskIds("review")).toEqual(["pending"]);
+		expect(harness.callOrder).toEqual([]);
+	});
 	it("评论与移列一次写盘，保留既有评论，重试不重复追加或清理", async () => {
 		const previousComment = { taskCommentEntryId: "previous", commentText: "旧评论", createdAt: 1, updatedAt: 1 };
 		seedWorkspace(

@@ -4,6 +4,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import { runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
 import { independentTaskCreationDraftSchema } from "../../../src/core/independent-task-creation-contract";
 import {
+	enablePublicFirst,
+	fetchPublicMain,
+	publicDestination,
+	publicMainRef,
+} from "../../../src/cross-device-sync/public-first";
+import {
 	independentTaskCreationArtifactDirectory,
 	writeIndependentTaskCreationDraft,
 } from "../../../src/independent-task-creation/persisted-creation-draft";
@@ -131,4 +137,21 @@ it("Done 和干净工作树仍需共享落地证明；dirty 与清理后补丁�
 	await expect(check()).resolves.toBeUndefined();
 	mocked.board.mockResolvedValue({ columns: [] });
 	await expect(check()).resolves.toBeUndefined();
+
+	// 切换后旧本机放行无效。离线可依据已核验的缓存复查，但不能借用本机 main。
+	const origin = fixture.createBareRepository({ repositoryDirectoryName: "origin.git" });
+	repository.runGit(["remote", "add", "origin", origin.repositoryPath]);
+	repository.runGit(["push", "origin", "main"]);
+	const path = repository.repositoryPath;
+	await enablePublicFirst(path, (await publicDestination(path)).fingerprint);
+	vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", "1");
+	await expect(check()).rejects.toThrow("无法复核");
+	const ref = await publicMainRef(path);
+	if (!ref) throw new Error("缺少远端引用");
+	await fetchPublicMain(path, ref);
+	await expect(check()).rejects.toThrow("尚未完成");
+	mocked.board.mockResolvedValue({ columns: [{ id: "trash", cards: [{ id: "source" }] }] });
+	await expect(check()).resolves.toBeUndefined();
+	expect(mocked.probe).toHaveBeenLastCalledWith(expect.objectContaining({ baseRef: ref }));
+	expect(mocked.landingReady).toHaveBeenLastCalledWith(expect.objectContaining({ localBaseRef: ref }));
 });

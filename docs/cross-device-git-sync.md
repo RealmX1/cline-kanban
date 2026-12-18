@@ -1,6 +1,37 @@
 # 跨设备 git 同步：公开 origin 发布 main，私有伴生仓承载协调数据
 
-> 实现：`src/cross-device-sync/`、`src/commands/cross-device-sync.ts`；skill 侧（Tier 1 落地先发布、task 分支改推私有仓）在 base-branch-sync skill 中实现。
+运行时和 CLI 实现在 `src/cross-device-sync/` 与 `src/commands/cross-device-sync.ts`。旧版外部技能独立发布，不能假定具备本协议。
+
+## Public-first v1（默认关闭）
+
+启用前先执行[切换核对](research/remote-first-git-baseline-and-existing-task-compatibility.md)。每台设备单独核对 origin 的读取、推送地址和授权。仓内命令仅处理单一 origin/main。先停用旧发布开关，排空并停用旧客户端、外部同步技能和在途写入，完成历史核查与单独授权。外部技能适配时，单向吸收只调用 absorb，交回走 prepare 和 publish。不得回退到旧本机交回或公开任务分支。
+
+在项目目录下使用以下命令。第一行只查看，第二行仅在满足上述切换条件后执行。版本和地址指纹写入仓库本地 `kanban.crossDeviceSync.publicFirst`。远端改名、更换 URL 或添加额外推送地址须暂停并重新核对。
+
+```sh
+kanban cross-device-sync public-first
+kanban cross-device-sync public-first --enable-v1 <fingerprint> --legacy-writers-stopped
+```
+
+新建工作树从本次刷新固定的 SHA 检出，专用引用 `refs/kanban-public-first/<指纹>/origin/main` 只接受快进。离线或关闭自动刷新时使用这个缓存并告警，无缓存则暂停。普通 Git fetch 不更新这份证据。卡片仍声明 main，历史归属和账本按有效引用区分。列车、自动结案及部署核实公开候选。保留 Current checkout，人工 main 提交需从单独任务工作树复核。
+
+### 在任务工作树中交回
+
+只允许独立工作树。发布者持有工作 Agent 无法取得的私钥，设备管理员在每台受信任设备上用 `git config --local kanban.crossDeviceSync.publisherKey "$(cat publisher-public.pem)"` 配置 EC 或 RSA 公钥（SPKI PEM）。没有公钥也能创建、吸收、准备候选，发布会被拒绝。仓库配置须受信任，握有本机配置写权限的外部程序能更换公钥，真正隔离写权限仍需托管端保护。
+
+```sh
+kanban cross-device-sync sync-task absorb
+kanban cross-device-sync sync-task prepare
+kanban cross-device-sync sync-task publish --validated <candidate> --approve-publication <signature>
+```
+
+1. absorb 只吸收，保留原 SHA 和 detached 状态。Git 不能无损快进工作树或存在合并冲突时手动处理，再重试。
+2. prepare 吸收并列出区间、提交和确认摘要。核对所有提交及身份，在固定候选上完成项目验证并取得该范围的公开授权。扫描涵盖中间提交、路径、内容、作者及提交者，无法读取、二进制、私有地址和非公开邮箱等均会拦截。只接受 GitHub noreply 或保留的示例邮箱。规则有误报与漏报可能，须人工审阅完整范围。
+3. 发布者独立核对目标地址、区间及验证结果后签名。approval 为 `kanban-publication-v1`、已绑定的完整远端引用、base、candidate 四行以 LF 连接、无末尾换行的 SHA-256 小写十六进制摘要。签名方应独立重算并比对。对这 64 个 ASCII 字符签名，例如在隔离签名环境执行 `printf %s "$approval" | openssl dgst -sha256 -sign publisher-private.pem | openssl base64 -A`。只把输出的签名交给调用者。
+4. publish 核验签名与已验证的 candidate。命令重新检查历史、工作树和目标，证明是快进后以预期旧值为条件只更新 main。远端抢先前进时重新 prepare 并验证，不能复用旧摘要。
+5. 断网时检查 outcome。pending 表示本机 `refs/kanban-pending/` 引用保护候选，保留工作树。重启后在原工作树重新 prepare，若远端已包含提交则直接确认 integrated。若决定不发布或已改写提交，执行 `kanban cross-device-sync sync-task cancel --candidate <完整旧 SHA>`。取消会归档原引用以保留对象。进程意外退出后若仍有本机锁，先核对持有者和在途操作。
+
+本模式下内置 Commit 和自动评审只在任务中提交并准备交回，Open PR 和裸 Push 暂停。看板无法阻止外部 shell 使用已有凭据，必须在服务端限制写权限、强推和删除。回退前停止写入、确认没有待发布项和分叉且本机包含远端，再逐机移除协议配置。下文有关旧技能和本地回退的说明仅适用于未启用本模式的项目。
 
 ## 为什么
 

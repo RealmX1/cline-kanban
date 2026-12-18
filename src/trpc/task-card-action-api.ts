@@ -99,6 +99,8 @@ import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-
 import { isTaskCardShelved, setTaskCardShelvingState } from "../core/task-shelving-state";
 import { applyTaskStickerEntryMutationToTaskCard } from "../core/task-sticker-entry-mutation";
 import { buildTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
+import { publicMainRef, requirePublicCommitIfEnabled } from "../cross-device-sync/public-first";
+import { assertNoPendingPublication } from "../cross-device-sync/task-sync";
 import type {
 	authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone,
 	finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone,
@@ -161,6 +163,7 @@ import {
 	readSystemBootIdentity,
 } from "../task-command-execution/task-command-execution-supervisor";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { runGit } from "../workspace/git-utils";
 import { removeTaskScratchDirectory } from "../workspace/task-scratch-directory";
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 import { deleteAllTaskTurnCheckpointRefs } from "../workspace/turn-checkpoints";
@@ -2429,6 +2432,37 @@ export function createTaskCardActionApi(
 						))
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "历史结案请使用更正入口，未重复执行清理。" });
+					// 在归档和移列前拦下未决交回，避免工作树清理失败时卡片已在 Done。
+					const autoReview = input.boardMutationInitiator?.startsWith("web_ui_client_automation_auto_review_");
+					const { baseRef, worktreeMode } = before.taskCard;
+					try {
+						const ref = await publicMainRef(workspaceScope.workspacePath);
+						const requirePublishedHead = autoReview && (baseRef === "main" || baseRef === "refs/heads/main");
+						if (ref && (requirePublishedHead || worktreeMode !== "inplace")) {
+							const source = await getTaskWorkspacePathInfo({
+								cwd: workspaceScope.workspacePath,
+								taskId: input.taskId,
+								baseRef,
+								worktreeMode,
+							});
+							if (requirePublishedHead) {
+								if (!source.exists || !source.path) throw new Error("不能核对任务工作树，已暂停自动结案。");
+								const head = await runGit(source.path, ["rev-parse", "--verify", "HEAD"]);
+								const dirty = await runGit(source.path, ["status", "--porcelain=v1"]);
+								if (!head.ok || !dirty.ok || dirty.stdout)
+									throw new Error("任务工作树尚未就绪，已暂停自动结案。");
+								await requirePublicCommitIfEnabled(workspaceScope.workspacePath, head.stdout, baseRef);
+							}
+							if (source.exists && source.path && worktreeMode !== "inplace")
+								await assertNoPendingPublication(source.path, ref);
+						}
+					} catch (error) {
+						throw new TRPCError({
+							code: "PRECONDITION_FAILED",
+							message: error instanceof Error ? error.message : "无法核实公开交回状态，已暂停结案。",
+							cause: error,
+						});
+					}
 					const pdvAuthorized = await authorizePostDeployVerificationDoneEntryOrThrowPreconditionFailed(
 						workspaceScope,
 						input,

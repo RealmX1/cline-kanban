@@ -8,6 +8,8 @@ import type {
 	RuntimeWorktreeEnsureResponse,
 } from "../core/api-contract";
 import { refreshBaseBeforeTaskWorktreeCreation } from "../cross-device-sync/pre-creation-refresh";
+import { publicMainRef } from "../cross-device-sync/public-first";
+import { assertNoPendingPublication } from "../cross-device-sync/task-sync";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import {
 	readSourceGitWorkingStateSnapshot,
@@ -29,7 +31,10 @@ import { withTaskClosureLifecycleLocks } from "../task-closure/task-closure-oper
 import { resolveEffectiveTaskBaseRef } from "./effective-task-base-ref-resolution";
 import { getGitCommandErrorMessage, getGitStdout, readGitHeadInfo, runGit } from "./git-utils";
 import { materializeGitWorkingStateIntoDetachedWorktree } from "./git-working-state-transfer";
-import { recordTaskWorktreeCreationCommitProvenance } from "./task-commit-integration-provenance";
+import {
+	readTaskCommitIntegrationProvenanceFallbackAnchorCommits,
+	recordTaskWorktreeCreationCommitProvenance,
+} from "./task-commit-integration-provenance";
 import { getWorkspaceFolderLabelForWorktreePath, normalizeTaskIdForWorktreePath } from "./task-worktree-path";
 import { listTurbopackNodeModulesSymlinkSkipPaths } from "./task-worktree-turbopack";
 
@@ -555,7 +560,7 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 	taskId: string;
 	baseRef: string;
 	worktreeMode?: RuntimeTaskWorktreeMode;
-}): Promise<RuntimeWorktreeEnsureResponse> {
+}): Promise<RuntimeWorktreeEnsureResponse & { warningKind?: "base_refresh" }> {
 	try {
 		const context = await loadWorkspaceContext(options.cwd);
 		const taskId = normalizeTaskIdForWorktreePath(options.taskId);
@@ -596,13 +601,19 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 				}
 			}
 
-			// 快速路径确认工作树还不存在、也没有并发 setup 时，在 setup 锁外先把本机 base ff-only 追到公开远端
-			//（跨设备同步）：网络慢时不占仓级锁，失败或跳过都不阻塞创建。
-			if (!isTaskWorktreeSetupInProgress(worktreePath) && options.baseRef.trim()) {
-				await refreshBaseBeforeTaskWorktreeCreation({
-					repoPath: context.repoPath,
-					baseRef: options.baseRef.trim(),
-				});
+			// 在 setup 锁外刷新。锁内确认物化来源后再决定能否继续，避免刷新异常阻断已有工作树与独立恢复材料。
+			const publicRef = await publicMainRef(context.repoPath, options.baseRef.trim());
+			let refresh: Awaited<ReturnType<typeof refreshBaseBeforeTaskWorktreeCreation>> = null;
+			let refreshError: unknown;
+			if ((!isTaskWorktreeSetupInProgress(worktreePath) || publicRef) && options.baseRef.trim()) {
+				try {
+					refresh = await refreshBaseBeforeTaskWorktreeCreation({
+						repoPath: context.repoPath,
+						baseRef: options.baseRef.trim(),
+					});
+				} catch (error) {
+					refreshError = error;
+				}
 			}
 
 			markTaskWorktreeSetupInProgress(worktreePath);
@@ -639,38 +650,8 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					const peerTaskClaimWorktreeSource = owningCard
 						? await resolvePeerTaskClaimWorktreeSource({ workspaceId: context.workspaceId, card: owningCard })
 						: null;
-					const baseRefResult = await runGit(context.repoPath, [
-						"rev-parse",
-						"--verify",
-						`${requestedBaseRef}^{commit}`,
-					]);
-					// 认领来的卡解析不到 baseRef 时，以来源 HEAD 作创建时的 base 记录（宁可少算任务提交，不把别人的提交算进来）；
-					// 来源记下的 base 边界随附属存储迁移（M3）。
-					const requestedBaseCommit: string = baseRefResult.ok
-						? baseRefResult.stdout
-						: (peerTaskClaimWorktreeSource?.headCommit ?? "");
-					if (!peerTaskClaimWorktreeSource) {
-						if (!baseRefResult.ok) {
-							return {
-								ok: false,
-								path: null,
-								baseRef: requestedBaseRef,
-								baseCommit: null,
-								error: getWorktreeBaseRefResolutionErrorMessage(
-									requestedBaseRef,
-									baseRefResult.stderr || baseRefResult.output,
-								),
-							};
-						}
-					}
-					if (owningCard) {
-						await readValidatedIndependentTaskCreationRecord(context.workspaceId, owningCard);
-						await assertIndependentTaskSourceLandedBeforeInitialStart({
-							workspaceId: context.workspaceId,
-							repoPath: context.repoPath,
-							card: owningCard,
-						});
-					}
+					const storedPatch = peerTaskClaimWorktreeSource ? null : await findTaskPatch(taskId);
+					if (owningCard) await readValidatedIndependentTaskCreationRecord(context.workspaceId, owningCard);
 					const inheritedSnapshotDirectory =
 						owningCard?.independentTaskCreationProvenance?.worktreeSource ===
 						"copy_source_git_working_state_immediately"
@@ -682,6 +663,51 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					const inheritedSnapshot = inheritedSnapshotDirectory
 						? await readSourceGitWorkingStateSnapshot(inheritedSnapshotDirectory)
 						: null;
+					const restoring = Boolean(peerTaskClaimWorktreeSource || storedPatch || inheritedSnapshot);
+					if (!restoring && refreshError) throw refreshError;
+					const baseRefResult = await runGit(context.repoPath, [
+						"rev-parse",
+						"--verify",
+						"--end-of-options",
+						`${publicRef ? (refresh?.remoteTip ?? publicRef) : requestedBaseRef}^{commit}`,
+					]);
+					// 物理恢复仍用来源 HEAD 或补丁原提交。即使本机 main 可读，也不能把它记成远端归属边界。
+					const priorAnchor =
+						!baseRefResult.ok && publicRef && storedPatch
+							? (
+									await readTaskCommitIntegrationProvenanceFallbackAnchorCommits(
+										context.workspaceId,
+										taskId,
+										requestedBaseRef,
+									)
+								)[0]
+							: undefined;
+					const requestedBaseCommit = baseRefResult.ok
+						? baseRefResult.stdout
+						: (peerTaskClaimWorktreeSource?.headCommit ??
+							(publicRef ? (inheritedSnapshot?.headCommit ?? priorAnchor) : undefined));
+					if (!requestedBaseCommit) {
+						return {
+							ok: false,
+							path: null,
+							baseRef: requestedBaseRef,
+							baseCommit: null,
+							error: publicRef
+								? "无法取得 origin/main，也没有已核验的缓存。请联网重试。"
+								: getWorktreeBaseRefResolutionErrorMessage(
+										requestedBaseRef,
+										baseRefResult.stderr || baseRefResult.output,
+									),
+						};
+					}
+					if (owningCard) {
+						await assertIndependentTaskSourceLandedBeforeInitialStart({
+							workspaceId: context.workspaceId,
+							repoPath: context.repoPath,
+							card: owningCard,
+							creationBaseCommit: publicRef && baseRefResult.ok ? requestedBaseCommit : undefined,
+						});
+					}
 					if (
 						inheritedSnapshotDirectory &&
 						inheritedSnapshot &&
@@ -689,13 +715,21 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					)
 						await restoreSourceGitObjectSnapshot(context.repoPath, inheritedSnapshotDirectory);
 
-					const storedPatch = peerTaskClaimWorktreeSource ? null : await findTaskPatch(taskId);
 					let baseCommit =
 						peerTaskClaimWorktreeSource?.headCommit ??
 						storedPatch?.commit ??
 						inheritedSnapshot?.headCommit ??
 						requestedBaseCommit;
 					let warning: string | undefined;
+					if (publicRef && !restoring && !refresh?.remoteTip)
+						warning = `无法刷新 origin/main，使用已核验的缓存 ${requestedBaseCommit}，时效未知。`;
+					else if (
+						publicRef &&
+						!restoring &&
+						refresh &&
+						!["already_equal", "fast_forwarded"].includes(refresh.status)
+					)
+						warning = `采用 origin/main ${requestedBaseCommit}。本机 main 未更新（${refresh.status}）。`;
 
 					if (await pathExists(worktreePath)) {
 						throw new Error("现有任务目录无法核验 Git 状态，已保留全部内容；修复 Git 元数据后可重试。");
@@ -715,7 +749,7 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 						baseCommit,
 					]);
 					if (!addResult.ok) {
-						if (!storedPatch) {
+						if (!storedPatch || !baseRefResult.ok) {
 							return {
 								ok: false,
 								path: null,
@@ -768,12 +802,16 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					await recordTaskWorktreeCreationCommitProvenance({
 						workspaceId: context.workspaceId,
 						taskId,
-						baseRef: resolvedEffectiveBaseForProvenance.effectiveBaseRef,
+						// 缓存未到达时只能记下恢复来源，后续通过换基准路径重新建立远端证据。
+						baseRef:
+							publicRef && !baseRefResult.ok
+								? requestedBaseRef
+								: resolvedEffectiveBaseForProvenance.effectiveBaseRef,
 						declaredBaseRef: requestedBaseRef,
 						// restored patch 可能以旧 task HEAD 为物理 checkout 起点；所有权边界仍必须是
 						// task 所声明的 baseRef tip，否则会把旧 task commits 静默当成 base 历史。
 						initialBaseCommit: inheritedSnapshot?.headCommit ?? requestedBaseCommit,
-						// 来源 HEAD 只界定继承历史；base 历史探测仍从创建时的本地 base tip 开始。
+						// 来源 HEAD 只界定继承历史；base 历史探测仍从创建时的有效 base tip 开始。
 						...(inheritedSnapshot ? { baseRefCommitHistoryProbeFloorCommit: requestedBaseCommit } : {}),
 					});
 
@@ -783,6 +821,7 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 						baseRef: requestedBaseRef,
 						baseCommit,
 						warning,
+						...(warning && !restoring ? { warningKind: "base_refresh" as const } : {}),
 					};
 				});
 			} finally {
@@ -829,6 +868,8 @@ export async function deleteTaskWorktree(options: {
 			};
 		}
 
+		const publicRef = await publicMainRef(options.repoPath);
+		if (publicRef) await assertNoPendingPublication(worktreePath, publicRef);
 		try {
 			if (!options.skipTaskPatchCaptureBeforeRemoval)
 				await captureTaskPatch({

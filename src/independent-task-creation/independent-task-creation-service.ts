@@ -17,6 +17,7 @@ import { addTaskToColumn } from "../core/task-board-mutations";
 import { isExplicitFreshTaskConversationSessionContext } from "../core/task-conversation-session-context-source";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { resolveTaskTitle } from "../core/task-title";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { auxiliaryAiSystemPromptDefaults } from "../model-provider-access/auxiliary-ai-system-prompts";
@@ -557,7 +558,8 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 					inheritedDirty = capturedGitState.sourceHadUncommittedChanges;
 				}
 				if (!existing) {
-					await getGitStdout(["rev-parse", "--verify", "refs/heads/main^{commit}"], scope.workspacePath);
+					if (!(await publicMainRef(scope.workspacePath)))
+						await getGitStdout(["rev-parse", "--verify", "refs/heads/main^{commit}"], scope.workspacePath);
 					const config = await loadRuntimeConfig(scope.workspacePath);
 					const sourceAgentId = source.agentId ?? config.selectedAgentId;
 					if (

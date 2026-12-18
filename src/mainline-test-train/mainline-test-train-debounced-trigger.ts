@@ -5,6 +5,7 @@ import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import type { MissingFullTestSuiteHostTool } from "../validation-cache/full-test-suite-host-tool-preflight";
 import {
 	computeValidationRuntimeEnvironment,
@@ -480,11 +481,13 @@ export function hasLiveMainlineTrainOrCoordinatorOwner(options: {
 function readBaseRefCommitSnapshotDefault(
 	repositoryPath: string,
 	baseRef: string,
-	env?: NodeJS.ProcessEnv,
+	env: NodeJS.ProcessEnv | undefined,
+	publicRef: string | null,
 ): BaseRefCommitSnapshot | null {
-	const commitSha =
-		tryRunGit(repositoryPath, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`], env) ??
-		tryRunGit(repositoryPath, ["rev-parse", "--verify", `${baseRef}^{commit}`], env);
+	const commitSha = publicRef
+		? tryRunGit(repositoryPath, ["rev-parse", "--verify", `${publicRef}^{commit}`], env)
+		: (tryRunGit(repositoryPath, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`], env) ??
+			tryRunGit(repositoryPath, ["rev-parse", "--verify", `${baseRef}^{commit}`], env));
 	if (!commitSha) return null;
 	const treeOid = tryRunGit(repositoryPath, ["rev-parse", "--verify", `${commitSha}^{tree}`], env);
 	if (!treeOid) return null;
@@ -896,9 +899,10 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		return mutated.updated;
 	};
 
+	const snapshotRef = options.deps?.readBaseSnapshot ? null : await publicMainRef(canonicalRepoRoot, options.baseRef);
 	const readBaseSnapshot =
 		options.deps?.readBaseSnapshot ??
-		(() => readBaseRefCommitSnapshotDefault(canonicalRepoRoot, options.baseRef, env));
+		(() => readBaseRefCommitSnapshotDefault(canonicalRepoRoot, options.baseRef, env, snapshotRef));
 	const readPlatformStateStrict = async (
 		platformKey: string,
 	): Promise<{

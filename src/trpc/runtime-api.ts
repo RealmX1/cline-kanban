@@ -2408,7 +2408,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								await beforeAgentProcessLaunch?.(launchingSummary, launchContext);
 							}
 						: beforeAgentProcessLaunch;
-				if (owningCard?.independentTaskCreationProvenance) {
+				if (owningCard?.independentTaskCreationProvenance && !isPriorAgentConversationResumptionRequested(body)) {
 					await assertIndependentTaskSourceLandedBeforeInitialStart({
 						workspaceId: workspaceScope.workspaceId,
 						repoPath: workspaceScope.workspacePath,

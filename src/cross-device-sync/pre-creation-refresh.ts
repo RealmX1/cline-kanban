@@ -1,9 +1,10 @@
 // 新建任务工作树之前的一次跨设备拉取：公开远端 base ff-only，配置了协调远端时在后台一并取回协调 ref。
-// 在 setup 锁外调用；任何失败都吞掉、绝不阻塞建工作树；网络超时取短值，网络慢时宁可基于本地 base 创建。
+// 在 setup 锁外调用。Public-first 网络不可达时只允许使用已核验的缓存，身份或历史异常须显式中止。
 
 import { runGit } from "../workspace/git-utils";
 import { isCrossDeviceAutoRefreshDisabledByEnvironment, readCrossDeviceSyncConfig } from "./config";
 import { fetchAllCoordinationRefs } from "./coordination";
+import { publicDestination, publicMainRef } from "./public-first";
 import { type BaseRefreshResult, refreshLocalBaseFromPublicRemote } from "./refresh";
 
 const PRE_CREATION_NETWORK_TIMEOUT_MS = 8_000;
@@ -12,10 +13,14 @@ export async function refreshBaseBeforeTaskWorktreeCreation(input: {
 	repoPath: string;
 	baseRef: string;
 }): Promise<BaseRefreshResult | null> {
-	if (isCrossDeviceAutoRefreshDisabledByEnvironment()) return null;
 	try {
-		const config = await readCrossDeviceSyncConfig(input.repoPath);
-		if (!config.autoRefresh) return null;
+		const disabled = isCrossDeviceAutoRefreshDisabledByEnvironment();
+		const config = disabled ? null : await readCrossDeviceSyncConfig(input.repoPath);
+		if (!config?.autoRefresh) {
+			const ref = await publicMainRef(input.repoPath, input.baseRef);
+			if (ref) await publicDestination(input.repoPath, ref);
+			return null;
+		}
 		const localBranch = await runGit(input.repoPath, [
 			"show-ref",
 			"--verify",
@@ -23,7 +28,7 @@ export async function refreshBaseBeforeTaskWorktreeCreation(input: {
 			`refs/heads/${input.baseRef}`,
 		]);
 		// baseRef 不是本地分支（远端引用、tag、sha）时没有可追的本地 base。
-		if (!localBranch.ok) return null;
+		if (!localBranch.ok && !(await publicMainRef(input.repoPath, input.baseRef))) return null;
 		const result = await refreshLocalBaseFromPublicRemote({
 			repoPath: input.repoPath,
 			baseRef: input.baseRef,
@@ -37,7 +42,8 @@ export async function refreshBaseBeforeTaskWorktreeCreation(input: {
 			);
 		}
 		return result;
-	} catch {
+	} catch (error) {
+		if (await publicMainRef(input.repoPath, input.baseRef)) throw error;
 		return null;
 	}
 }

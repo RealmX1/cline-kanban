@@ -129,6 +129,8 @@ function stripConfigFlags(args: readonly string[]): string[] {
 
 function getCommandArgs(args: readonly string[], options?: ExecFileOptions): { cwd: string; command: string[] } {
 	const cleaned = stripConfigFlags(args);
+	// 模拟项目未设置协议键时 git config 的退出码与空 stderr。
+	if (cleaned.join(" ") === "config --local --get-all kanban.crossDeviceSync.publicFirst") throw createGitError("");
 	if (cleaned[0] === "-C" && typeof cleaned[1] === "string") {
 		return {
 			cwd: cleaned[1],

@@ -27,7 +27,9 @@ import {
 	GREEN_ATTESTATION_NOTES_REF,
 	syncNotesWithCoordinationRemote,
 } from "../cross-device-sync/notes";
+import { enablePublicFirst, publicDestination, publicMainRef } from "../cross-device-sync/public-first";
 import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote } from "../cross-device-sync/refresh";
+import { syncTask } from "../cross-device-sync/task-sync";
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
 import { listWorkspaceIndexEntries } from "../state/workspace-state";
@@ -72,6 +74,52 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		);
 
 	command
+		.command("public-first")
+		.description("核对唯一 origin 地址。仅在旧写入者已停用并获准切换后启用项目协议。")
+		.option("--repo <path>")
+		.option("--enable-v1 <fingerprint>", "已核对的目标指纹")
+		.option("--legacy-writers-stopped", "确认已停用旧技能并排空旧客户端和在途交回")
+		.action(async (options: { repo?: string; enableV1?: string; legacyWritersStopped?: boolean }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const path = resolve(options.repo ?? process.cwd());
+				const { fingerprint } = await publicDestination(path);
+				if (options.enableV1) {
+					if (!options.legacyWritersStopped) throw new Error("须先确认所有设备已停止旧写入。");
+					await enablePublicFirst(path, options.enableV1);
+				}
+				return { fingerprint, protocol: "v1", publicRef: await publicMainRef(path) };
+			}),
+		);
+	command
+		.command("sync-task <mode>")
+		.description("任务工作树中吸收（absorb）、准备交回（prepare）或发布经验证和授权的提交（publish）。")
+		.option("--repo <path>")
+		.option("--validated <sha>", "已完成验证的完整候选 SHA")
+		.option("--approve-publication <signature>", "对 prepare 返回的 approval 作出的 SHA-256 发布签名（Base64）")
+		.option("--candidate <sha>", "cancel 归档指定待发布候选，保留原始对象")
+		.action(
+			async (
+				mode: string,
+				options: { repo?: string; validated?: string; approvePublication?: string; candidate?: string },
+			) =>
+				runCrossDeviceSyncCommand(async () => {
+					const path = resolve(options.repo ?? process.cwd());
+					const identity = await resolveRepositoryGitIdentity(path);
+					if (!identity || identity.isMainWorktree) throw new Error("sync-task 只允许在独立任务工作树中运行。");
+					if (mode === "cancel" && options.candidate)
+						return syncTask(path, { mode, candidate: options.candidate });
+					if (mode === "absorb" || mode === "prepare") return syncTask(path, { mode });
+					if (mode !== "publish" || !options.validated || !options.approvePublication)
+						throw new Error("仅允许 absorb、prepare、指定候选的 cancel 或带验证和授权的 publish。");
+					return syncTask(path, {
+						mode,
+						validated: options.validated,
+						approvePublication: options.approvePublication,
+					});
+				}),
+		);
+
+	command
 		.command("status")
 		.description("只读查看本机 base 与上次 fetch 到的公开远端的关系及同步配置（不联网）。")
 		.option("--repo <path>", "目标仓库目录，默认当前目录。")
@@ -104,14 +152,19 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 			runCrossDeviceSyncCommand(async () => {
 				const results = [];
 				for (const repoPath of await resolveTargetRepositoryPaths(options)) {
-					if (options.allProjects && !(await readCrossDeviceSyncConfig(repoPath)).autoRefresh) continue;
-					results.push(
-						await refreshLocalBaseFromPublicRemote({
-							repoPath,
-							baseRef: options.baseRef,
-							ownerLabel: "cli-refresh",
-						}),
-					);
+					try {
+						if (options.allProjects && !(await readCrossDeviceSyncConfig(repoPath)).autoRefresh) continue;
+						results.push(
+							await refreshLocalBaseFromPublicRemote({
+								repoPath,
+								baseRef: options.baseRef,
+								ownerLabel: "cli-refresh",
+							}),
+						);
+					} catch (error) {
+						if (!options.allProjects) throw error;
+						results.push({ repoPath, error: error instanceof Error ? error.message : String(error) });
+					}
 				}
 				return { results };
 			}),
@@ -151,6 +204,11 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 						options.publishBaseOnLanding,
 						"--publish-base-on-landing",
 					);
+					if (
+						(publishBaseOnLanding || (options.publicRemote && options.publicRemote !== "origin")) &&
+						(await publicMainRef(repoPath))
+					)
+						throw new Error("请先完成 Public-first 回退核验。不能更换 origin 或开启旧技能发布。");
 					const updates: Array<[string, string]> = [];
 					for (const [flag, remoteName] of [
 						["--public-remote", options.publicRemote],

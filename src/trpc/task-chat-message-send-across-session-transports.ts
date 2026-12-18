@@ -1,6 +1,9 @@
 import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
+import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../core/runtime-bound-kanban-cli-executable";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
+import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 // ACP（stdio 子进程）与终端 PTY 的统一发送出口。
 //
@@ -39,6 +42,7 @@ import { getWorkspaceDirectoryPath } from "../state/workspace-state";
 import { recordTaskIncidentEvents } from "../task-incident-event-archive/task-incident-event-recording";
 import type { TaskChatInputDeliveryOutcomeObserver, TerminalSessionManager } from "../terminal/session-manager";
 import { stashTaskTerminalInputBoxIntoPromptLibrary } from "../terminal/stash-task-terminal-input-box-into-prompt-library";
+import { runGit } from "../workspace/git-utils";
 import type { RuntimeTrpcWorkspaceScope } from "./app-router";
 
 export interface SendTaskChatMessageAcrossSessionTransportsDependencies {
@@ -132,6 +136,43 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 	workspaceScope: RuntimeTrpcWorkspaceScope,
 	input: RuntimeTaskChatSendRequest,
 ): Promise<RuntimeTaskChatSendResponse> {
+	const origin = input.deliveryOrigin;
+	if (origin?.messageType === "task_action" && (await publicMainRef(workspaceScope.workspacePath))) {
+		// 统一看板会给标签添加设备及发起人前缀。仅接受已知的提交动作，旧模板正文一律不透传。
+		const action = origin.sourceLabel?.split(" · ").at(-1);
+		if (action !== "commit")
+			return {
+				ok: false,
+				summary: null,
+				error:
+					action === "pr"
+						? "Public-first 项目禁止公开推送任务分支，Open PR 已停用。"
+						: "无法识别 Public-first 任务操作，未投递。",
+				terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+			};
+		const { board } = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+		const card = board.columns
+			.flatMap((column) => column.cards)
+			.find((entry) => resolveMainTaskConversationSessionId(entry) === input.taskId);
+		if (!card) return { ok: false, summary: null, error: "无法确认提交操作对应的主会话，未投递。" };
+		let text =
+			"在任务当前目录核对实际检出状态，仅在该目录提交已获批准的改动，保留其他修改。保持当前检出与任务原有基线，不切换分支、不吸收或交回 main、不推送、不调用同步技能、不自动结案。报告提交 SHA 与后续待办。";
+		if (card.worktreeMode !== "inplace") {
+			const branch = card.baseRef.trim().replace(/^refs\/heads\//, "");
+			if (branch === "main") {
+				text = `仅在当前任务工作树核对和提交已获批准的改动。禁止写本机 main、推送、调用旧同步技能或自动结案。提交后运行 ${RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX} cross-device-sync sync-task prepare，报告固定候选和待发布范围，等待验证及明确发布授权。`;
+			} else if (
+				!branch.startsWith("refs/") &&
+				/^[\w][\w./-]*$/.test(branch) &&
+				(await runGit(workspaceScope.workspacePath, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])).ok
+			) {
+				// 显式的其他本地分支仍按原有内置流程落地，不使用客户端的自定义发布模板。
+				const config = await deps.loadScopedRuntimeConfig(workspaceScope);
+				text = config.commitPromptTemplateDefault.replaceAll("{{base_ref}}", branch);
+			}
+		}
+		input = { ...input, text, images: [] };
+	}
 	if (isRetiredRvfAutomaticMessageSource(input.source))
 		return {
 			ok: false,
