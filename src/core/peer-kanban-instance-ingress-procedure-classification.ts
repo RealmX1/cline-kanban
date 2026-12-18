@@ -60,6 +60,9 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 
 	// ── 项目级只读：看板、卡片、diff ────────────────────────────────────────────
 	"workspace.getState": read(),
+	"taskVisualizationArtifacts.list": read(),
+	"taskVisualizationArtifacts.listRevisions": read(),
+	"taskVisualizationArtifacts.preparePreview": read(),
 	"workspace.getTaskContext": read(),
 	"workspace.getTaskWorkspaceGitStatuses": read(),
 	"workspace.getGitSummary": read(),

@@ -4,6 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
 	type TaskVisualizationArtifact,
+	taskVisualizationArtifactIdentifierSchema,
 	taskVisualizationArtifactSchema,
 	taskVisualizationPreviewRequestSchema,
 	taskVisualizationPublicationRejectionCodeSchema,
@@ -57,6 +58,10 @@ const MIME_TYPES: Record<string, string> = {
 	".wasm": "application/wasm",
 	".csv": "text/csv; charset=utf-8",
 };
+
+export function visualizationResourceContentType(path: string): string {
+	return MIME_TYPES[extname(path).toLowerCase()] ?? "text/plain; charset=utf-8";
+}
 
 function appendPublicationPreviewRequestIfNeeded(
 	registry: TaskVisualizationRegistry,
@@ -539,13 +544,35 @@ export class TaskVisualizationArtifactStore {
 		});
 	}
 
+	async listRevisions(latest: TaskVisualizationArtifact): Promise<TaskVisualizationArtifact[]> {
+		const directory = dirname(this.revisionDirectory(latest));
+		const entries = await readdir(directory, { withFileTypes: true });
+		const revisions: TaskVisualizationArtifact[] = [];
+		for (const entry of entries) {
+			if (!entry.isDirectory() || !taskVisualizationArtifactIdentifierSchema.safeParse(entry.name).success) continue;
+			const stored = await this.readRevisionArtifact(latest, entry.name);
+			// A → B → A 复用第一次 A 的目录，当前版本号与标题以登记表为准。
+			revisions.push(entry.name === latest.revisionId ? latest : stored);
+		}
+		if (!revisions.some((item) => item.revisionId === latest.revisionId)) throw new Error("当前可视化修订缺失。");
+		return revisions.sort((a, b) => b.versionNumber - a.versionNumber || b.publishedAtMs - a.publishedAtMs);
+	}
+
 	async readRevisionArtifact(
 		artifact: TaskVisualizationArtifact,
 		revisionId: string,
 	): Promise<TaskVisualizationArtifact> {
-		return taskVisualizationArtifactSchema.parse(
+		const stored = taskVisualizationArtifactSchema.parse(
 			JSON.parse(await readFile(join(this.revisionDirectory({ ...artifact, revisionId }), "artifact.json"), "utf8")),
 		);
+		if (
+			stored.workspaceId !== artifact.workspaceId ||
+			stored.taskId !== artifact.taskId ||
+			stored.visualizationArtifactId !== artifact.visualizationArtifactId ||
+			stored.revisionId !== revisionId
+		)
+			throw new Error("可视化修订归属无效。");
+		return stored;
 	}
 
 	async readRevisionFile(
@@ -561,6 +588,6 @@ export class TaskVisualizationArtifactStore {
 		if (!entry) throw new Error("可视化资源不存在。");
 		const content = await readFile(join(revisionDirectory, "files", ...validatedPath.split("/")));
 		if (hashTaskVisualizationIdentity(content) !== entry.sha256) throw new Error("已发布资源校验失败。");
-		return { content, contentType: MIME_TYPES[extname(validatedPath).toLowerCase()] ?? "text/plain; charset=utf-8" };
+		return { content, contentType: visualizationResourceContentType(validatedPath) };
 	}
 }

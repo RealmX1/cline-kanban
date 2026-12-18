@@ -3,13 +3,19 @@ import { createRoot as createReactRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TaskVisualizationPreviewPage } from "@/components/task-visualization-preview-page";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ExpandedForegroundViewProvider } from "@/expanded-foreground-view/expanded-foreground-view-provider";
 import type { TaskVisualizationArtifact } from "@/runtime/types";
 import { deliverTaskVisualizationStreamMessage } from "@/stores/task-visualization-browser-bridge";
 
 function createRoot(container: HTMLElement) {
 	const root = createReactRoot(container);
 	return {
-		render: (children: ReactNode) => root.render(<TooltipProvider>{children}</TooltipProvider>),
+		render: (children: ReactNode) =>
+			root.render(
+				<TooltipProvider>
+					<ExpandedForegroundViewProvider>{children}</ExpandedForegroundViewProvider>
+				</TooltipProvider>,
+			),
 		unmount: () => root.unmount(),
 	};
 }
@@ -17,6 +23,7 @@ function createRoot(container: HTMLElement) {
 const queries = vi.hoisted(() => ({ list: vi.fn(), prepare: vi.fn() }));
 vi.mock("@/runtime/task-visualization-query", () => ({
 	fetchTaskVisualizationArtifacts: queries.list,
+	fetchVisualizationRevisions: async () => [latestArtifact, firstArtifact],
 	prepareTaskVisualizationPreview: queries.prepare,
 }));
 
@@ -84,6 +91,76 @@ async function renderViewer(revisionId?: string) {
 	await act(async () => root.render(<TaskVisualizationPreviewPage />));
 }
 
+it("可见但未聚焦的远端页面在隐藏后暂停到期续备", async () => {
+	vi.useFakeTimers();
+	try {
+		vi.mocked(document.hasFocus).mockReturnValue(false);
+		const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+		const item = { ...firstArtifact, workspaceId: "aaaaaaaaaaaa~workspace-a" };
+		queries.list.mockResolvedValue({ artifacts: [item] });
+		queries.prepare.mockResolvedValue({
+			artifact: item,
+			contentLoadConfirmationId: crypto.randomUUID(),
+			contentRelativeUrl: "/preview/test",
+			viewerRelativeUrl: "/viewer",
+			contentAccessExpiresAtMs: Date.now() + 5000,
+		});
+		window.history.replaceState(
+			null,
+			"",
+			`/task-visualization-preview?workspaceId=${item.workspaceId}&taskId=task-a`,
+		);
+		await act(async () => root.render(<TaskVisualizationPreviewPage />));
+		expect(queries.prepare).toHaveBeenCalledTimes(1);
+		visibility.mockReturnValue("hidden");
+		await act(async () => {
+			document.dispatchEvent(new Event("visibilitychange"));
+		});
+		await act(async () => vi.advanceTimersByTimeAsync(6000));
+		expect(queries.prepare).toHaveBeenCalledTimes(1);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("远端资源失败保留 iframe，凭据过期只自动重备原修订一次", async () => {
+	const item = { ...firstArtifact, workspaceId: "aaaaaaaaaaaa~workspace-a" };
+	queries.list.mockResolvedValue({ artifacts: [item] });
+	const handle = crypto.randomUUID();
+	const prepared = {
+		artifact: item,
+		contentLoadConfirmationId: crypto.randomUUID(),
+		contentRelativeUrl: `/api/task-visualization-content/peer/${handle}/chart.html`,
+		contentAccessExpiresAtMs: Date.now() + 60_000,
+		viewerRelativeUrl: "/preview",
+	};
+	queries.prepare.mockResolvedValue(prepared);
+	window.history.replaceState(null, "", `/task-visualization-preview?workspaceId=${item.workspaceId}&taskId=task-a`);
+	await act(async () => root.render(<TaskVisualizationPreviewPage />));
+	const frame = container.querySelector("iframe");
+	const send = async (data: Record<string, unknown>) =>
+		act(async () => {
+			window.dispatchEvent(
+				new MessageEvent("message", {
+					source: container.querySelector("iframe")?.contentWindow,
+					origin: "null",
+					data: { type: "kanban_visualization_content_failed", ...data },
+				}),
+			);
+		});
+	await send({ status: 410, missingHandle: crypto.randomUUID() });
+	expect(queries.prepare).toHaveBeenCalledTimes(1);
+	await send({ ...item, status: 424, contentLoadConfirmationId: prepared.contentLoadConfirmationId });
+	expect(container.querySelector("iframe")).toBe(frame);
+	expect(container.textContent).toContain("部分关联资源");
+	await send({ status: 410, missingHandle: handle });
+	expect(queries.prepare).toHaveBeenCalledTimes(2);
+	expect(queries.prepare.mock.calls[1]?.[3]).toBe(item.revisionId);
+	await send({ ...item, status: 410, contentLoadConfirmationId: prepared.contentLoadConfirmationId });
+	expect(queries.prepare).toHaveBeenCalledTimes(2);
+	expect(container.textContent).toContain("已过期");
+});
+
 it("独立页遵循旧修订链接，加载最新版本后才切换内容及新标签链接", async () => {
 	await renderViewer(firstArtifact.revisionId);
 	expect(queries.prepare).toHaveBeenCalledTimes(1);
@@ -106,6 +183,20 @@ it("独立页遵循旧修订链接，加载最新版本后才切换内容及新�
 		`revisionId=${latestArtifact.revisionId}`,
 	);
 	expect(container.textContent).not.toContain("加载最新版本");
+});
+
+it("切换历史修订和手动刷新保持指定旧版", async () => {
+	await renderViewer();
+	const select = container.querySelector<HTMLSelectElement>('[aria-label="选择可视化版本"]');
+	expect(select?.options.length).toBe(2);
+	if (!select) throw new Error("缺少版本选择器");
+	await act(async () => {
+		select.value = firstArtifact.revisionId;
+		select.dispatchEvent(new Event("change", { bubbles: true }));
+	});
+	await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="重新加载可视化"]')?.click());
+	expect(container.querySelector("iframe")?.getAttribute("src")).toContain(firstArtifact.revisionId);
+	expect(new URL(window.location.href).searchParams.get("revisionId")).toBe(firstArtifact.revisionId);
 });
 
 it("没有修订参数的旧链接打开最新版本", async () => {

@@ -1115,6 +1115,9 @@ export function CardDetailView({
 		return () => window.removeEventListener(OPEN_TASK_PROGRESS_WORKBENCH_EVENT, handler);
 	}, [openTaskProgressWorkbench, currentProjectId, selection.card.id]);
 	const taskVisualizations = useTaskVisualizationArtifacts({
+		peerDisconnected: isPeerInstanceTemporarilyDisconnected,
+		onPeerRecheck: onForceRecheckPeerConnection,
+		peerSupportsRead: owningPeerKanbanInstance?.supportsTaskVisualizationRead,
 		workspaceId: currentProjectId,
 		taskId: selection.card.id,
 		observeBrowser: !taskLookupWorkbenchContent && !isDoneTaskReadOnly,

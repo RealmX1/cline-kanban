@@ -1,3 +1,5 @@
+import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
+
 export interface ExpandedForegroundViewTaskIdentity {
 	workspaceId: string;
 	taskId: string;
@@ -57,7 +59,11 @@ export function parseExpandedForegroundViewTarget(input: string): {
 	if (
 		PARAMETER_NAMES.some((name) => params.getAll(name).length > 1) ||
 		!["task_relations", "exploration_thread_graph", "task_visualization"].includes(viewKind) ||
-		!workspaceId.match(/^[a-zA-Z0-9_-]+$/u) ||
+		(!workspaceId.match(/^[a-zA-Z0-9_-]+$/u) &&
+			!(
+				viewKind === "task_visualization" &&
+				/^[a-zA-Z0-9_-]+$/u.test(parsePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)?.workspaceId ?? "")
+			)) ||
 		!taskId ||
 		!incarnationText ||
 		!Number.isSafeInteger(taskIncarnationCreatedAtEpochMs) ||

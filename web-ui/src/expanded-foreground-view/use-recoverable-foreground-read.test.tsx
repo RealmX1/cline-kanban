@@ -11,12 +11,14 @@ function Harness({
 	identity,
 	read,
 	observe,
+	retryTransientAfterMs,
 }: {
+	retryTransientAfterMs?: number;
 	identity: string;
 	read: (signal: AbortSignal) => Promise<string>;
 	observe: (snapshot: Snapshot) => void;
 }) {
-	const snapshot = useRecoverableForegroundRead({ identity, read });
+	const snapshot = useRecoverableForegroundRead({ identity, read, retryTransientAfterMs });
 	useEffect(() => observe(snapshot), [observe, snapshot]);
 	return null;
 }
@@ -50,6 +52,20 @@ describe("前台只读请求的有界恢复与归属", () => {
 		read.mockResolvedValue("已恢复");
 		await act(async () => window.dispatchEvent(new Event("online")));
 		expect(latest).toMatchObject({ value: "已恢复", error: null, loading: false });
+	});
+	it("断连后的后台补读保留错误，普通对象形态的撤权错误也不重试", async () => {
+		const read = vi.fn().mockRejectedValue(new Error("设备断连"));
+		await act(async () =>
+			root.render(<Harness identity="peer" read={read} observe={observe} retryTransientAfterMs={10000} />),
+		);
+		await act(async () => vi.advanceTimersByTimeAsync(1600));
+		expect(read).toHaveBeenCalledTimes(3);
+		await act(async () => vi.advanceTimersByTimeAsync(10000));
+		expect(read).toHaveBeenCalledTimes(4);
+		expect(latest?.error).toBe("设备断连");
+		read.mockRejectedValue({ data: { code: "UNAUTHORIZED" } });
+		await act(async () => vi.advanceTimersByTimeAsync(30000));
+		expect(read).toHaveBeenCalledTimes(5);
 	});
 	it("缺失身份不重复尝试，也不替换为其他任务", async () => {
 		const read = vi.fn().mockRejectedValue({ message: "身份不存在", data: { code: "NOT_FOUND" } });

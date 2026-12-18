@@ -138,6 +138,7 @@ import {
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
 import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
 import {
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
@@ -230,6 +231,7 @@ import { executeTaskAnalysisApi } from "../task-indexing-support/task-analysis-a
 import { createTaskIndexingSupportRuntimeService } from "../task-indexing-support/task-indexing-support-runtime-service";
 import { createTaskLookupConversationService } from "../task-indexing-support/task-lookup-conversation-service";
 import { buildTaskLookupCurrentContextMetadata } from "../task-indexing-support/task-lookup-progressive-context";
+import { PeerVisualizationContent } from "../task-visualization-artifacts/peer-visualization-content";
 import { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import { handleTaskVisualizationContentHttpRequest } from "../task-visualization-artifacts/task-visualization-content-http-handler";
 import { executeCodexSilentIdleCompaction } from "../terminal/codex-native-thread-compaction";
@@ -622,6 +624,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		deps.runtimeStateHub.registerTaskSessionSummaryObserver?.((workspaceId, summary) => {
 			claudeAccountUsageMonitorService.observeKanbanSessionSummaries([{ workspaceId, summary }]);
 		});
+	const visualizationContent = new PeerVisualizationContent();
+	const stopObservingVisualizationAccess = onPeerKanbanInstanceAccessTokenRejected((instanceId) =>
+		visualizationContent.forget(instanceId),
+	);
 	const taskVisualizationArtifactApi = new TaskVisualizationArtifactService({
 		resolveWorkspaceScope: async (workspaceId) => {
 			const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
@@ -2912,6 +2918,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			conversationTreeApi: createConversationTreeApi(),
 			exploratoryApi,
 			taskVisualizationArtifactApi,
+			forgetPeerVisualizationContent: (peerId, keep) => visualizationContent.forget(peerId, keep),
 			fileExchangeApi,
 			publicMainConfirmations: deps.workspaceRegistry.publicMainConfirmations,
 			broadcastPublicMainConfirmations: () => {
@@ -3096,7 +3103,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const requestHandler = withCompressedHttpResponses(async (req: IncomingMessage, res: ServerResponse) => {
 		try {
 			// 内容仅凭单产物只读 capability 访问；opaque sandbox 的 Origin:null 不进入控制面门禁。
-			if (await handleTaskVisualizationContentHttpRequest(req, res, taskVisualizationArtifactApi)) return;
+			if (
+				await handleTaskVisualizationContentHttpRequest(
+					req,
+					res,
+					taskVisualizationArtifactApi,
+					visualizationContent,
+				)
+			)
+				return;
 			if (handleHttpRequest(req, res).end) {
 				return;
 			}
@@ -3243,6 +3258,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				if (
 					await forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified(
 						{
+							visualizationContent,
 							isVerifiedBrowserForPublicMainConfirmation: async (request) =>
 								isVerifiedHumanBrowserSession(await createTrpcContext(request)),
 							verifyWebUiPageLoadRequestOriginNonce: (request) =>
@@ -3556,6 +3572,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskClosureRecoveryMonitor.close(),
 			taskEditorCreationSubmissionApi.close(),
 			backlogTaskStartReadinessRecovery.close(),
+			stopObservingVisualizationAccess(),
 			taskVisualizationArtifactApi.stop(),
 			Promise.resolve().then(() => fileExchangeApi.stop()),
 			taskLookupConversationApi.close(),

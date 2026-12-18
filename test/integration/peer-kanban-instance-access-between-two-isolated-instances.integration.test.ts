@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createTRPCProxyClient, httpBatchLink } from "@trpc/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -23,6 +24,8 @@ import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
 } from "../../src/core/peer-kanban-instance-access-contract";
 import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../../src/core/peer-kanban-instance-state-stream-contract";
+import type { RuntimeAppRouter } from "../../src/trpc/app-router";
+import type { BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { startLoopbackTunnel } from "../utilities/loopback-tunnel";
@@ -86,7 +89,7 @@ interface IsolatedInstance {
 	restartRuntime: () => Promise<void>;
 }
 
-async function startIsolatedInstance(): Promise<IsolatedInstance> {
+async function startIsolatedInstance(packagedCli?: string): Promise<IsolatedInstance> {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	const repository = fixture.createNonBareRepository({
 		repositoryDirectoryName: SHARED_PROJECT_DIRECTORY_NAME,
@@ -125,11 +128,15 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 		DO_NOT_TRACK: "1",
 	});
 	const spawnCli = (args: string[], extraEnvironment: Record<string, string> = {}) =>
-		spawn(process.execPath, ["--import", tsxLoaderImportSpecifier, cliEntrypoint, ...args], {
-			cwd: fixture.isolatedHomeDirectoryPath,
-			env: { ...environment, ...extraEnvironment },
-			stdio: ["ignore", "pipe", "pipe"],
-		});
+		spawn(
+			process.execPath,
+			packagedCli ? [packagedCli, ...args] : ["--import", tsxLoaderImportSpecifier, cliEntrypoint, ...args],
+			{
+				cwd: fixture.isolatedHomeDirectoryPath,
+				env: { ...environment, ...extraEnvironment },
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
 	const startRuntime = async () => {
 		const started = children.register(spawnCli(["--port", String(runtimePort), "--no-open"]));
 		await waitForRuntimeServerStartupBannerOrSigkillChild(started);
@@ -302,6 +309,214 @@ describe(
 		}),
 	},
 	() => {
+		it("跨实例原生可视化：双向只读、历史、关联资源、断连恢复和撤权", async () => {
+			const packaged = process.env.KANBAN_TASK_VISUALIZATION_PACKAGED_CLI_PATH;
+			const [left, right] = await Promise.all([startIsolatedInstance(packaged), startIsolatedInstance(packaged)]);
+			const origin = (instance: IsolatedInstance) => `http://127.0.0.1:${instance.runtimePort}`;
+			const pair = async (owner: IsolatedInstance, visitor: IsolatedInstance, name: string) => {
+				const port = await findFreeLoopbackPort();
+				expect(
+					(await owner.cli("instance", "settings", "--ingress-host", "127.0.0.1", "--ingress-port", String(port)))
+						.exitCode,
+				).toBe(0);
+				const grant = await owner.cli(
+					"instance",
+					"grant",
+					"issue",
+					"--accessor-name",
+					name,
+					"--permission",
+					"read",
+				);
+				expect(grant.exitCode).toBe(0);
+				const paired = await visitor.cli(
+					"instance",
+					"peer",
+					"add",
+					"--url",
+					`http://127.0.0.1:${port}`,
+					"--pairing-code",
+					String(grant.json.pairingCode),
+				);
+				expect(paired.exitCode).toBe(0);
+				const instanceId = (paired.json.peer as { persistentKanbanInstanceId: string }).persistentKanbanInstanceId;
+				const workspaceId = `${instanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
+				const task = await owner.cli(
+					"task",
+					"create",
+					"--project-path",
+					owner.repositoryPath,
+					"--title",
+					name,
+					"--prompt",
+					"可视化隔离测试",
+					"--start-in-plan-mode",
+					"true",
+				);
+				expect(task.exitCode).toBe(0);
+				const taskId = (task.json.task as { id: string }).id;
+				const source = join(owner.repositoryPath, "chart.html");
+				const directory = join(owner.repositoryPath, "assets");
+				await mkdir(directory);
+				await writeFile(
+					join(directory, "mark.js"),
+					`document.body.dataset.loaded="yes";
+					fetch("assets/value.json").then(r=>r.json()).then(x=>document.body.dataset.value=x.value);
+					try{parent.document.title="unsafe";}catch{document.body.dataset.isolated="yes";}
+					fetch("/api/passcode/status").then(()=>document.body.dataset.control="allowed",()=>document.body.dataset.control="blocked")`,
+				);
+				await writeFile(join(directory, "style.css"), "h1{color:rgb(50, 100, 150)}");
+				await writeFile(join(directory, "value.json"), JSON.stringify({ value: name }));
+				await writeFile(
+					join(directory, "图.svg"),
+					'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle r="5"/></svg>',
+				);
+				for (const version of [1, 2]) {
+					await writeFile(
+						source,
+						`<!doctype html><link rel="stylesheet" href="assets/style.css"><h1>${name}-v${version}</h1><img src="assets/图.svg"><script src="assets/mark.js"></script>`,
+					);
+					const result = await owner.cli(
+						"task",
+						"visualization",
+						"publish",
+						"--project-path",
+						owner.repositoryPath,
+						"--task-id",
+						taskId,
+						"--title",
+						name,
+						"--source-html-file",
+						source,
+						"--resource-mapping",
+						`assets=${directory}`,
+					);
+					expect(result.json.status).toBe("published");
+				}
+				const client = createTRPCProxyClient<RuntimeAppRouter>({
+					links: [
+						httpBatchLink({
+							url: `${origin(visitor)}/api/trpc`,
+							headers: { "x-kanban-workspace-id": workspaceId },
+						}),
+					],
+				}).taskVisualizationArtifacts;
+				const list = await client.list.query({ taskId });
+				expect(list.latestPreviewRequest).toBeNull();
+				expect(list.artifacts).toHaveLength(1);
+				expect(list.artifacts[0]).toMatchObject({ workspaceId, taskId, versionNumber: 2 });
+				const selection = { taskId, visualizationArtifactId: list.artifacts[0].visualizationArtifactId };
+				const { revisions } = await client.listRevisions.query(selection);
+				expect(revisions.map((v) => v.versionNumber)).toEqual([2, 1]);
+				const [first, current] = await Promise.all(
+					revisions
+						.slice()
+						.reverse()
+						.map((item) => client.preparePreview.query({ ...selection, revisionId: item.revisionId })),
+				);
+				expect(first).not.toHaveProperty("peerContentAccess");
+				expect(JSON.stringify(first)).not.toContain(owner.repositoryPath);
+				expect(new URL(first.viewerRelativeUrl, origin(visitor)).searchParams.get("workspaceId")).toBe(workspaceId);
+				const entry = new URL(first.contentRelativeUrl, origin(visitor));
+				const html = await fetch(entry);
+				expect(html.status).toBe(200);
+				expect(html.headers.get("content-security-policy")).not.toContain("http: https:");
+				expect(html.headers.get("cache-control")).toBe("no-store");
+				const text = await html.text();
+				expect(text).toContain(`${name}-v1`);
+				expect(text).toContain(first.contentLoadConfirmationId);
+				expect(text).toContain(workspaceId);
+				expect(await (await fetch(new URL("assets/value.json", entry))).json()).toEqual({ value: name });
+				expect((await fetch(new URL("assets/mark.js", entry), { method: "HEAD" })).status).toBe(200);
+				expect((await fetch(new URL("undeclared.txt", entry))).status).toBe(404);
+				expect((await fetch(entry, { method: "POST" })).status).toBe(405);
+				await expect(client.requestPreview.mutate(selection)).rejects.toThrow();
+				await expect(client.publish.mutate({ taskId, publicationRequestId: randomUUID() })).rejects.toThrow();
+				return {
+					entry,
+					first,
+					current,
+					client,
+					selection,
+					createdAt: (
+						(await owner.cli("task", "get", "--task-id", taskId, "--project-path", owner.repositoryPath)).json
+							.task as { createdAt: number }
+					).createdAt,
+					grantId: (grant.json.grant as { grantId: string }).grantId,
+				};
+			};
+			const forward = await pair(left, right, "左侧");
+			const reverse = await pair(right, left, "右侧");
+			const browser = packaged
+				? await (
+						createRequire(resolve("web-ui/package.json"))("playwright-core") as { chromium: BrowserType }
+					).chromium.launch({ headless: true })
+				: null;
+			try {
+				const page = await browser?.newPage();
+				if (page) {
+					const query = new URLSearchParams({
+						expandedView: "task_visualization",
+						expandedWorkspaceId: forward.first.artifact.workspaceId,
+						expandedTaskId: forward.first.artifact.taskId,
+						expandedTaskIncarnationCreatedAtEpochMs: String(forward.createdAt),
+						expandedVisualizationArtifactId: forward.first.artifact.visualizationArtifactId,
+						expandedVisualizationRevisionId: forward.first.artifact.revisionId,
+					});
+					expect(Number.isSafeInteger(forward.createdAt)).toBe(true);
+					query.set("task", forward.first.artifact.taskId);
+					await page.goto(`${origin(right)}/${forward.first.artifact.workspaceId}?${query}`);
+					await page.frameLocator('iframe[title="左侧"]').getByText("左侧-v1").waitFor({ timeout: 20_000 });
+					await page.goto(origin(right) + forward.current.viewerRelativeUrl);
+					const content = page.frameLocator("iframe");
+					await content
+						.locator('body[data-loaded="yes"][data-value="左侧"][data-isolated="yes"][data-control="blocked"]')
+						.waitFor();
+					const frame = page.frames().find((item) => item.url().includes("/api/task-visualization-content/peer/"));
+					if (!frame) throw new Error("未找到远端预览 frame");
+					expect(await frame.evaluate<string>('getComputedStyle(document.querySelector("h1")).color')).toBe(
+						"rgb(50, 100, 150)",
+					);
+					expect(await frame.evaluate<number>('document.querySelector("img").naturalWidth')).toBe(16);
+					await page.getByLabel("选择可视化版本").selectOption(forward.first.artifact.revisionId);
+					await content.getByText("左侧-v1").waitFor();
+					expect(new URL(page.url()).searchParams.get("revisionId")).toBe(forward.first.artifact.revisionId);
+					await page.reload();
+					await content.getByText("左侧-v1").waitFor();
+					await page.getByText("正在读取可视化…").waitFor({ state: "hidden" });
+				}
+				await sigkillChildProcessAndWaitForExit(left.runtime);
+				expect((await fetch(forward.entry)).ok).toBe(false);
+				if (page) {
+					await page.evaluate('window.dispatchEvent(new Event("online"))');
+					await page.getByRole("alert").filter({ hasText: "不可达" }).waitFor();
+					expect(await page.locator("iframe").count()).toBe(0);
+				}
+				await left.restartRuntime();
+				if (page) {
+					await page.evaluate('window.dispatchEvent(new Event("online"))');
+					await page.frameLocator("iframe").getByText("左侧-v1").waitFor();
+				}
+				expect((await left.cli("instance", "grant", "revoke", "--grant-id", forward.grantId)).exitCode).toBe(0);
+				expect((await fetch(forward.entry)).ok).toBe(false);
+				expect((await fetch(new URL("assets/mark.js", forward.entry))).ok).toBe(false);
+				if (page) {
+					await page.evaluate('window.dispatchEvent(new Event("online"))');
+					await page
+						.getByRole("alert")
+						.filter({ hasText: /授权|拒绝/ })
+						.waitFor();
+					expect(await page.locator("iframe").count()).toBe(0);
+				}
+				const reversePreview = await reverse.client.preparePreview.query(reverse.selection);
+				expect(await (await fetch(new URL(reversePreview.contentRelativeUrl, origin(left)))).text()).toContain(
+					"右侧-v2",
+				);
+			} finally {
+				await browser?.close();
+			}
+		});
+
 		it("配对后经本机转发读写所属实例的任务；同名项目不串线；降档与撤权立即生效；所属实例离线不影响本机", async (testContext) => {
 			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
 
@@ -629,6 +844,7 @@ describe(
 				acceptsNewTasksFromPeerInstances: true,
 				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
+				supportsTaskVisualizationRead: true,
 				defaultAgentId: "claude",
 				installedAgentIds: expect.arrayContaining(["claude"]),
 			});

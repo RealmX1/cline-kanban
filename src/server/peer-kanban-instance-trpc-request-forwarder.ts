@@ -51,6 +51,7 @@ import {
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import { getPeerKanbanInstanceConfigurationGeneration } from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
 import {
 	buildPeerKanbanInstanceIngressAuthorizationHeaderValue,
 	classifyPeerKanbanInstanceIngressRequestFailure,
@@ -61,6 +62,7 @@ import {
 	PeerKanbanInstanceTlsCertificateMismatchError,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-tls-transport";
 import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import type { PeerVisualizationContent } from "../task-visualization-artifacts/peer-visualization-content";
 
 // 聚合方的 tRPC 转发：浏览器与 CLI 带着限定项目 ID（<实例>~<workspaceId>）发来的请求，由本机 runtime 代为
 // 发往所属实例的对端入口，再把响应交还。所属实例保存权威状态并执行写操作，本机不解释业务内容。
@@ -750,6 +752,7 @@ function parseJsonOrReject(text: string, description: string): unknown {
 }
 
 export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
+	visualizationContent?: PeerVisualizationContent;
 	isVerifiedBrowserForPublicMainConfirmation?: (request: IncomingMessage) => Promise<boolean>;
 	verifyWebUiPageLoadRequestOriginNonce: (
 		request: IncomingMessage,
@@ -853,6 +856,9 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				!(await dependencies.isVerifiedBrowserForPublicMainConfirmation?.(request)))
 		)
 			return reject("FORBIDDEN", "公开确认必须来自已验证的看板网页。");
+		const peerConfigurationGeneration = getPeerKanbanInstanceConfigurationGeneration(
+			target.persistentKanbanInstanceId,
+		);
 		const peer = await (dependencies.findPairedPeer ?? findPairedPeerKanbanInstanceRecordWithAccessToken)(
 			target.persistentKanbanInstanceId,
 		);
@@ -1086,6 +1092,12 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 
 			if (upstreamResponse.status === 401) {
 				await upstreamResponse.body?.cancel();
+				if (
+					peerConfigurationGeneration !==
+					getPeerKanbanInstanceConfigurationGeneration(target.persistentKanbanInstanceId)
+				)
+					return reject("UNAUTHORIZED", "配对配置已变更，请重试。");
+				dependencies.visualizationContent?.forget(target.persistentKanbanInstanceId);
 				await dependencies.lastReadWorkspaceBoardStore
 					?.removeAllOfPeer(target.persistentKanbanInstanceId)
 					.catch(() => undefined);
@@ -1247,6 +1259,33 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				"UNAUTHORIZED",
 				`所属实例「${peer.displayName}」的访问令牌在请求期间已失效：授权可能已被撤销，已清除本机缓存。`,
 			);
+		}
+		// 单发和合批都要替换整个预览结果。所属端内部凭据和 URL 不能交给浏览器。
+		if (procedurePaths.includes("taskVisualizationArtifacts.preparePreview")) {
+			if (
+				!dependencies.visualizationContent ||
+				peerConfigurationGeneration !==
+					getPeerKanbanInstanceConfigurationGeneration(target.persistentKanbanInstanceId) ||
+				(isBatch && (!Array.isArray(qualifiedResponse) || qualifiedResponse.length !== procedurePaths.length))
+			)
+				return reject("BAD_GATEWAY", "无法准备远端可视化。");
+			for (const [index, path] of procedurePaths.entries()) {
+				if (path !== "taskVisualizationArtifacts.preparePreview") continue;
+				const envelope = readEnvelopeAt(qualifiedResponse, isBatch, index);
+				if (readObjectField(envelope, "error") !== undefined) continue;
+				try {
+					const data = dependencies.visualizationContent.prepare(
+						peer,
+						requestedWorkspaceId,
+						readProcedureInputAt(method === "POST" ? parsedBody : parsedQueryInput, isBatch, index),
+						readSuccessfulResultData(envelope),
+					);
+					if (isBatch && Array.isArray(qualifiedResponse)) qualifiedResponse[index] = { result: { data } };
+					else qualifiedResponse = { result: { data } };
+				} catch {
+					return reject("BAD_GATEWAY", "所属实例返回的可视化凭据无效或已过期，请重试。");
+				}
+			}
 		}
 		if (dependencies.lastReadWorkspaceBoardStore) {
 			recordForwardedWorkspaceStateReads(dependencies.lastReadWorkspaceBoardStore, {

@@ -840,6 +840,8 @@ import { taskRvfHistoryRequestSchema, taskRvfHistoryResponseSchema } from "../co
 import {
 	taskVisualizationListRequestSchema,
 	taskVisualizationListResponseSchema,
+	taskVisualizationListRevisionsRequestSchema,
+	taskVisualizationListRevisionsResponseSchema,
 	taskVisualizationPreparePreviewResponseSchema,
 	taskVisualizationPublishRequestSchema,
 	taskVisualizationPublishResponseSchema,
@@ -1064,6 +1066,7 @@ export interface RuntimeTrpcContext {
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
+	forgetPeerVisualizationContent?: (peerId: string, keep?: { grantId: string; addedAtEpochMs: number }) => void;
 	publicMainConfirmations?: PublicMainConfirmations;
 	emptyHttpPost?: boolean;
 	broadcastPublicMainConfirmations?: () => void;
@@ -4556,7 +4559,9 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 		.mutation(async ({ ctx, input }) => {
 			const { requireVerifiedWebUiPageLoadNonce, ...pairingInput } = input;
 			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, requireVerifiedWebUiPageLoadNonce);
-			return await pairWithOwningKanbanInstanceUsingPairingCode(pairingInput);
+			const result = await pairWithOwningKanbanInstanceUsingPairingCode(pairingInput);
+			ctx.forgetPeerVisualizationContent?.(result.peer.persistentKanbanInstanceId, result.peer);
+			return result;
 		}),
 	listPairedPeers: localInstanceAdministrationProcedure
 		.output(z.object({ peers: z.array(pairedPeerKanbanInstanceSummarySchema) }))
@@ -4667,6 +4672,7 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, input.requireVerifiedWebUiPageLoadNonce);
 			const { accessToken: _accessToken, ...peer } = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
 			const removed = await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId);
+			ctx.forgetPeerVisualizationContent?.(peer.persistentKanbanInstanceId);
 			clearRuntimePeerKanbanInstanceTracking(peer.persistentKanbanInstanceId);
 			disconnectLivePeerTerminalForwardingsForPeer(peer.persistentKanbanInstanceId, "已移除该所属实例的配对关系。");
 			await removePeerKanbanInstanceProjectCatalogSnapshot(peer.persistentKanbanInstanceId).catch(() => undefined);
@@ -4915,6 +4921,24 @@ const runtimeApplicationConversationTreeProcedureRouter = t.router({
 		}),
 });
 
+async function readVisualization<T>(read: () => Promise<T>): Promise<T> {
+	try {
+		return await read();
+	} catch (error) {
+		if (error instanceof TRPCError && error.code === "NOT_FOUND") throw error;
+		// 只记录错误类型与文件系统错误码。原始 message、stack 可能含宿主绝对路径。
+		const code =
+			error instanceof Error && "code" in error && typeof error.code === "string" && /^[A-Z_]+$/u.test(error.code)
+				? error.code
+				: "INVALID_DATA";
+		throw new TRPCError({
+			code: "INTERNAL_SERVER_ERROR",
+			message: "可视化数据读取失败，请检查产物是否完整。",
+			cause: new Error(`Visualization read failed (${code})`),
+		});
+	}
+}
+
 const runtimeApplicationTaskVisualizationArtifactsProcedureRouter = t.router({
 	publish: workspaceProcedure
 		.input(taskVisualizationPublishRequestSchema)
@@ -4930,7 +4954,18 @@ const runtimeApplicationTaskVisualizationArtifactsProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.taskVisualizationArtifactApi)
 				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用可视化发布。" });
-			return ctx.taskVisualizationArtifactApi.list(ctx.workspaceScope, input);
+			const service = ctx.taskVisualizationArtifactApi;
+			return readVisualization(() =>
+				service.list(ctx.workspaceScope, input, Boolean(ctx.peerKanbanInstanceAccessorPrincipal)),
+			);
+		}),
+	listRevisions: workspaceProcedure
+		.input(taskVisualizationListRevisionsRequestSchema)
+		.output(taskVisualizationListRevisionsResponseSchema)
+		.query(({ ctx, input }) => {
+			const service = ctx.taskVisualizationArtifactApi;
+			if (!service) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用可视化发布。" });
+			return readVisualization(() => service.listRevisions(ctx.workspaceScope, input));
 		}),
 	preparePreview: workspaceProcedure
 		.input(taskVisualizationSelectArtifactRequestSchema)
@@ -4938,7 +4973,10 @@ const runtimeApplicationTaskVisualizationArtifactsProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.taskVisualizationArtifactApi)
 				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用可视化发布。" });
-			return ctx.taskVisualizationArtifactApi.preparePreview(ctx.workspaceScope, input);
+			const service = ctx.taskVisualizationArtifactApi;
+			return readVisualization(() =>
+				service.preparePreview(ctx.workspaceScope, input, ctx.peerKanbanInstanceAccessorPrincipal?.grantId),
+			);
 		}),
 	requestPreview: workspaceProcedure
 		.input(taskVisualizationSelectArtifactRequestSchema)

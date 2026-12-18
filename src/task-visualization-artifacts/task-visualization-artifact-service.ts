@@ -129,13 +129,14 @@ export class TaskVisualizationArtifactService {
 		}
 	}
 
-	async list(scope: TaskVisualizationWorkspaceScope, input: { taskId: string }) {
+	async list(scope: TaskVisualizationWorkspaceScope, input: { taskId: string }, peerRead = false) {
 		const artifacts = await this.store.list(scope.workspaceId, input.taskId);
 		return {
 			artifacts,
 			taskAttribution: await this.resolveTaskAttribution(scope, input.taskId, artifacts[0]?.taskTitleAtPublication),
-			latestPreviewRequest:
-				(await this.store.readRegistry(scope.workspaceId, input.taskId)).previewRequests.at(-1) ?? null,
+			latestPreviewRequest: peerRead
+				? null
+				: ((await this.store.readRegistry(scope.workspaceId, input.taskId)).previewRequests.at(-1) ?? null),
 			visualizationPublicationProtocolVersion: TASK_VISUALIZATION_PUBLICATION_PROTOCOL_VERSION,
 		};
 	}
@@ -149,7 +150,10 @@ export class TaskVisualizationArtifactService {
 		try {
 			taskTitle = await this.dependencies.resolveTaskTitle(scope, taskId);
 		} catch (error) {
-			this.dependencies.warn(`可视化任务名暂不可用：${String(error)}`);
+			const code = (error as NodeJS.ErrnoException | null)?.code;
+			this.dependencies.warn(
+				`可视化任务名暂不可用（${typeof code === "string" && /^[A-Z_]+$/u.test(code) ? code : "UNKNOWN"}）。`,
+			);
 		}
 		return { workspaceId: scope.workspaceId, taskId, taskTitle: taskTitle || titleSnapshot || null };
 	}
@@ -161,13 +165,35 @@ export class TaskVisualizationArtifactService {
 		const artifact = (await this.store.list(scope.workspaceId, input.taskId)).find(
 			(entry) => entry.visualizationArtifactId === input.visualizationArtifactId,
 		);
-		if (!artifact) throw new Error("未找到此任务的可视化。");
-		return input.revisionId ? await this.store.readRevisionArtifact(artifact, input.revisionId) : artifact;
+		if (!artifact || artifact.workspaceId !== scope.workspaceId || artifact.taskId !== input.taskId)
+			throw new TRPCError({ code: "NOT_FOUND", message: "未找到此任务的可视化。" });
+		if (!input.revisionId || input.revisionId === artifact.revisionId) return artifact;
+		try {
+			return await this.store.readRevisionArtifact(artifact, input.revisionId);
+		} catch {
+			throw new TRPCError({ code: "NOT_FOUND", message: "未找到指定修订或修订已损坏。" });
+		}
+	}
+
+	async listRevisions(
+		scope: TaskVisualizationWorkspaceScope,
+		input: { taskId: string; visualizationArtifactId: string },
+	) {
+		const latest = await this.selectedArtifact(scope, input);
+		return { revisions: await this.store.listRevisions(latest) };
+	}
+
+	// 两个签名域不能互换。对端凭据还需要与当前通过认证的 grant 匹配。
+	private async contentSignature(payload: string, grantId?: string) {
+		const hmac = createHmac("sha256", await this.readContentAccessSecret());
+		if (grantId !== undefined) hmac.update(`peer-visualization:\0${grantId}\0`);
+		return hmac.update(payload).digest();
 	}
 
 	async preparePreview(
 		scope: TaskVisualizationWorkspaceScope,
 		input: { taskId: string; visualizationArtifactId: string; revisionId?: string },
+		peerGrantId?: string,
 	) {
 		const artifact = await this.selectedArtifact(scope, input);
 		await this.store.readRevisionFile(artifact, artifact.entryHtmlRelativePath);
@@ -182,9 +208,7 @@ export class TaskVisualizationArtifactService {
 				}),
 			),
 		).toString("base64url");
-		const signature = createHmac("sha256", await this.readContentAccessSecret())
-			.update(payload)
-			.digest("base64url");
+		const signature = (await this.contentSignature(payload, peerGrantId)).toString("base64url");
 		const entryPath = artifact.entryHtmlRelativePath.split("/").map(encodeURIComponent).join("/");
 		return {
 			artifact,
@@ -192,7 +216,9 @@ export class TaskVisualizationArtifactService {
 			contentAccessExpiresAtMs,
 			contentLoadConfirmationId,
 			viewerRelativeUrl: taskVisualizationViewerRelativeUrl(artifact),
-			contentRelativeUrl: `/api/task-visualization-content/${payload}.${signature}/${entryPath}`,
+			...(peerGrantId !== undefined
+				? { peerContentAccess: `${payload}.${signature}`, contentRelativeUrl: "" }
+				: { contentRelativeUrl: `/api/task-visualization-content/${payload}.${signature}/${entryPath}` }),
 		};
 	}
 
@@ -242,23 +268,28 @@ export class TaskVisualizationArtifactService {
 		return this.secretPromise;
 	}
 
-	async readContent(capability: string, relativeFilePath: string) {
+	async readContent(capability: string, relativeFilePath: string, peer?: { grantId: string; workspaceId: string }) {
 		const [payload, signature, extra] = capability.split(".");
 		if (!payload || !signature || extra || capability.length > 4096) throw new Error("可视化只读凭据无效。");
-		const expected = createHmac("sha256", await this.readContentAccessSecret())
-			.update(payload)
-			.digest();
+		const expected = await this.contentSignature(payload, peer?.grantId);
 		const provided = Buffer.from(signature, "base64url");
 		if (provided.length !== expected.length || !timingSafeEqual(expected, provided))
 			throw new Error("可视化只读凭据无效。");
 		const contentAccess = contentCapabilitySchema.parse(
 			JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
 		);
-		if (contentAccess.expiresAtMs <= this.now()) throw new Error("可视化只读凭据已过期，请刷新查看器。");
+		if (peer && contentAccess.artifact.workspaceId !== peer.workspaceId) throw new Error("可视化项目归属无效。");
+		if (contentAccess.expiresAtMs <= this.now())
+			throw new TRPCError({ code: "UNAUTHORIZED", message: "可视化只读凭据已过期，请刷新查看器。" });
 		const latest = (await this.store.list(contentAccess.artifact.workspaceId, contentAccess.artifact.taskId)).find(
 			(artifact) => artifact.visualizationArtifactId === contentAccess.artifact.visualizationArtifactId,
 		);
-		if (!latest) throw new Error("可视化资源不存在。");
+		if (
+			!latest ||
+			latest.workspaceId !== contentAccess.artifact.workspaceId ||
+			latest.taskId !== contentAccess.artifact.taskId
+		)
+			throw new Error("可视化资源不存在。");
 		const revisionArtifact = await this.store.readRevisionArtifact(latest, contentAccess.artifact.revisionId);
 		const resource = await this.store.readRevisionFile(revisionArtifact, relativeFilePath);
 		return {

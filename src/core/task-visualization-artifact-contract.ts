@@ -83,10 +83,18 @@ export const taskVisualizationSelectArtifactRequestSchema = z.object({
 	visualizationArtifactId: taskVisualizationArtifactIdentifierSchema,
 	revisionId: taskVisualizationArtifactIdentifierSchema.optional(),
 });
+export const taskVisualizationListRevisionsRequestSchema = taskVisualizationSelectArtifactRequestSchema.omit({
+	revisionId: true,
+});
+export const taskVisualizationListRevisionsResponseSchema = z.object({
+	revisions: z.array(taskVisualizationArtifactSchema),
+});
 export const taskVisualizationPreparePreviewResponseSchema = z.object({
 	artifact: taskVisualizationArtifactSchema,
 	taskAttribution: taskVisualizationTaskAttributionSchema,
 	contentRelativeUrl: z.string(),
+	// 仅两端 runtime 之间使用。来访端生成本机临时地址后移除此字段。
+	peerContentAccess: z.string().optional(),
 	viewerRelativeUrl: z.string(),
 	contentAccessExpiresAtMs: z.number(),
 	contentLoadConfirmationId: z.string().uuid(),

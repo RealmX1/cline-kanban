@@ -10,6 +10,7 @@ import { stageTaskVisualizationPublication } from "../../src/task-visualization-
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { Browser, BrowserType, Page, Route } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -65,6 +66,7 @@ describe("可视化发布拒绝的真实运行时接线", { timeout: testTimeout
 				message: "初始化隔离发布拒绝仓库",
 				authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 			});
+			await registerExistingProjectInIsolatedFixtureHome(fixture, repository.repositoryPath);
 			const port = await availablePort();
 			const packagedCliArguments = ["--require", resolve("test/integration/shutdown-ipc-hook.cjs"), packagedCliPath];
 			const environment = fixture.createIsolatedChildProcessEnvironment({
@@ -219,6 +221,7 @@ describe("持久 HTML 可视化的真实打包 CLI 与浏览器", { timeout: tes
 			message: "初始化隔离验收仓库",
 			authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 		});
+		await registerExistingProjectInIsolatedFixtureHome(fixture, repository.repositoryPath);
 		const port = await availablePort();
 		const origin = `http://127.0.0.1:${port}`;
 		const environment = fixture.createIsolatedChildProcessEnvironment({
@@ -475,7 +478,8 @@ describe("持久 HTML 可视化的真实打包 CLI 与浏览器", { timeout: tes
 			expect(failedArtifactListResponseCount).toBe(3);
 			expect(frame.isDetached()).toBe(false);
 			expect(await frame.evaluate<number>("window.scrollY")).toBe(originalReadingPosition);
-			expect(await secondPage.getByLabel("可视化任务署名").textContent()).toContain("远端可视化验收");
+			// 内嵌面板在 HTML 内署名，只有展开视图和独立页才显示额外的页头署名。
+			expect(await frame.locator('[data-kanban-task-attribution="v1"]').textContent()).toContain("远端可视化验收");
 			expect(await secondPage.getByText("此任务还没有已发布的可视化。", { exact: true }).count()).toBe(0);
 			await secondPage.unroute(artifactListRequestPattern, returnUnreadableArtifactList);
 			await secondPage.evaluate('window.dispatchEvent(new Event("online"))');
@@ -581,7 +585,7 @@ describe("持久 HTML 可视化的真实打包 CLI 与浏览器", { timeout: tes
 			await secondPage.getByRole("button", { name: "加载最新版本", exact: true }).click();
 			await frameLocator.getByRole("heading", { name: "交互图表第二版" }).waitFor();
 			const popupPromise = secondPage.waitForEvent("popup");
-			await secondPage.getByRole("link", { name: "新标签", exact: true }).click();
+			await secondPage.getByRole("link", { name: "在新标签页查看可视化", exact: true }).click();
 			const popup = await popupPromise;
 			await popup
 				.frameLocator('iframe[title="交互图表"]')

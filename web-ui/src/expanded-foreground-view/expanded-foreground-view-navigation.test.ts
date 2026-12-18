@@ -41,6 +41,20 @@ describe("前台视图 URL 与来源隔离", () => {
 			expect(result.error).toBeTruthy();
 		}
 	});
+	it("只为可视化接受合法的远端项目，不放宽其余展开类型", () => {
+		const foreign = { ...target, workspaceId: "aaaaaaaaaaaa~work" };
+		const visualization = { ...foreign, viewKind: "task_visualization" as const };
+		expect(parseExpandedForegroundViewTarget(buildExpandedForegroundViewUrl("/", visualization)).target).toEqual(
+			visualization,
+		);
+		expect(parseExpandedForegroundViewTarget(buildExpandedForegroundViewUrl("/", foreign)).target).toBeNull();
+		for (const workspaceId of ["wrong~work", "aaaaaaaaaaaa~b~work", "aaaaaaaaaaaa~../work"]) {
+			expect(
+				parseExpandedForegroundViewTarget(buildExpandedForegroundViewUrl("/", { ...visualization, workspaceId }))
+					.target,
+			).toBeNull();
+		}
+	});
 	it("没有前台参数时保持普通应用导航", () => {
 		expect(parseExpandedForegroundViewTarget("/source?task=a")).toEqual({ target: null, error: null });
 	});

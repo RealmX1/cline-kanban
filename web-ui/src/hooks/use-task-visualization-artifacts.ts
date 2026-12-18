@@ -1,5 +1,5 @@
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRecoverableForegroundRead } from "@/expanded-foreground-view/use-recoverable-foreground-read";
 import { fetchTaskVisualizationArtifacts } from "@/runtime/task-visualization-query";
 import type { TaskVisualizationArtifact, TaskVisualizationPreviewRequestedMessage } from "@/runtime/types";
@@ -22,52 +22,89 @@ export function useTaskVisualizationArtifacts({
 	workspaceId,
 	taskId,
 	observeBrowser = true,
+	peerDisconnected = false,
+	onPeerRecheck,
+	peerSupportsRead,
 	onAutomaticPreview,
 	isAutomaticPreviewForegroundEligible = true,
 }: {
 	workspaceId: string | null;
 	taskId: string;
 	observeBrowser?: boolean;
+	peerDisconnected?: boolean;
+	onPeerRecheck?: () => void;
+	peerSupportsRead?: boolean;
 	onAutomaticPreview?: () => void;
 	isAutomaticPreviewForegroundEligible?: boolean;
 }) {
-	// 可视化产物接口目前仅支持本机项目（对端不转发），远端项目直接停用查询与浏览器上下文声明。
+	// 自动投递仅在本机登记。远端清单和选择以完整限定项目 ID 隔离。
 	const localWorkspaceId =
 		workspaceId !== null && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId) ? workspaceId : null;
-	const identity = JSON.stringify([localWorkspaceId, taskId]);
+	const remote = Boolean(workspaceId && !localWorkspaceId);
+	const identity = JSON.stringify([workspaceId, taskId]);
+	const [panelVisible, setPanelVisible] = useState(false);
+	const [online, setOnline] = useState(() => navigator.onLine !== false);
+
+	useEffect(() => {
+		if (!remote) return;
+		const sync = () => {
+			setOnline(navigator.onLine !== false);
+		};
+		sync();
+		window.addEventListener("online", sync);
+		window.addEventListener("offline", sync);
+
+		return () => {
+			window.removeEventListener("online", sync);
+			window.removeEventListener("offline", sync);
+		};
+	}, [remote]);
+	const disconnected = remote && (!online || peerDisconnected);
+	const enabled = Boolean(workspaceId) && (!remote || (panelVisible && !disconnected));
+	// 中断、切走再打开都需要本轮读取成功，不能复用上次授权时保留的清单。
+	const readingSession = useMemo(() => ({ enabled, identity }), [enabled, identity]);
 	const activeIdentity = useRef(identity);
 	activeIdentity.current = identity;
+	const confirmedSession = useRef<typeof readingSession | null>(null);
 	const readArtifacts = useCallback(
-		(signal: AbortSignal) => {
+		async (signal: AbortSignal) => {
 			signal.throwIfAborted();
-			// httpBatchLink 不会因单个 operation 取消而结束整批；清单须独立结束，拒绝超时后的结果。
-			return new Promise<Awaited<ReturnType<typeof fetchTaskVisualizationArtifacts>>>((resolve, reject) => {
-				const cancelRead = () => reject(new DOMException("清单读取已取消或超时，请重试。", "AbortError"));
-				signal.addEventListener("abort", cancelRead, { once: true });
-				fetchTaskVisualizationArtifacts(localWorkspaceId ?? "", taskId, signal).then(
-					(value) => {
-						signal.removeEventListener("abort", cancelRead);
-						resolve(value);
-					},
-					(error: unknown) => {
-						signal.removeEventListener("abort", cancelRead);
-						reject(error);
-					},
-				);
-			});
+			try {
+				const confirmed =
+					peerSupportsRead === true ||
+					(peerSupportsRead === undefined && confirmedSession.current === readingSession);
+				const list = await fetchTaskVisualizationArtifacts(workspaceId ?? "", taskId, signal, confirmed);
+				signal.throwIfAborted();
+				confirmedSession.current = readingSession;
+				return { list, readingSession };
+			} catch (error) {
+				if (!signal.aborted) confirmedSession.current = null;
+				throw error;
+			}
 		},
-		[localWorkspaceId, taskId],
+		[workspaceId, taskId, readingSession, peerSupportsRead],
 	);
 	const {
-		value: artifactList,
-		loading: isLoading,
-		error,
+		value: currentList,
+		loading,
+		error: readError,
 		refresh,
 	} = useRecoverableForegroundRead({
 		identity,
 		read: readArtifacts,
-		enabled: Boolean(localWorkspaceId),
+		enabled,
+		workspaceId: workspaceId ?? undefined,
+		// 独立页首次可能先握手（10s）再读清单（20s），日常轮询只读清单。
+		timeoutMs: remote ? 31_000 : undefined,
+		discardOnFailure: remote,
+		pauseWhileDocumentHidden: remote,
+		refreshIntervalMs: remote ? 10_000 : undefined,
+		retryTransientAfterMs: remote ? 10_000 : undefined,
 	});
+	const error = disconnected ? "所属设备已断连，连接恢复后将重新读取。" : readError;
+	const artifactList =
+		remote && (!enabled || error || currentList?.readingSession !== readingSession) ? null : currentList?.list;
+	const isLoading = loading || (remote && !error && !artifactList);
 	const [selectionState, setSelection] = useState<{ identity: string; selection: TaskVisualizationSelection | null }>({
 		identity,
 		selection: null,
@@ -123,14 +160,15 @@ export function useTaskVisualizationArtifacts({
 	}, [localWorkspaceId, taskId, observeBrowser, isAutomaticPreviewForegroundEligible, failAutomaticPreview]);
 	const refreshArtifacts = useCallback(() => {
 		if (activeIdentity.current !== identity) return;
+		if (remote && (disconnected || (peerSupportsRead !== true && readError))) onPeerRecheck?.();
 		refresh();
-	}, [identity, refresh]);
+	}, [identity, refresh, disconnected, onPeerRecheck, peerSupportsRead, remote, readError]);
 	useEffect(() => {
-		if (artifactList?.latestPreviewRequest?.failedAtMs !== undefined)
+		if (!remote && artifactList?.latestPreviewRequest?.failedAtMs !== undefined)
 			setAutomaticPreviewError(
 				artifactList.latestPreviewRequest.deliveryFailureReason ?? "自动预览未完成，请手动选择产物重试。",
 			);
-	}, [artifactList]);
+	}, [artifactList, remote]);
 	useEffect(() => {
 		taskAttributionRetryAttemptCount.current = 0;
 	}, [identity]);
@@ -281,11 +319,7 @@ export function useTaskVisualizationArtifacts({
 	}, [localWorkspaceId, taskId, identity, observeBrowser, refreshArtifacts, failAutomaticPreview]);
 	const selectArtifact = useCallback(
 		(artifact: TaskVisualizationArtifact) => {
-			if (
-				activeIdentity.current !== identity ||
-				artifact.workspaceId !== localWorkspaceId ||
-				artifact.taskId !== taskId
-			)
+			if (activeIdentity.current !== identity || artifact.workspaceId !== workspaceId || artifact.taskId !== taskId)
 				return;
 			if (automaticPreview.current) acknowledgeTaskVisualizationPreview(automaticPreview.current, "dismissed");
 			automaticPreview.current = null;
@@ -300,7 +334,7 @@ export function useTaskVisualizationArtifacts({
 				},
 			});
 		},
-		[identity, localWorkspaceId, taskId],
+		[identity, workspaceId, taskId],
 	);
 	const ensureDefaultSelection = useCallback(() => {
 		if (
@@ -377,11 +411,12 @@ export function useTaskVisualizationArtifacts({
 		automaticPreview.current = null;
 	}, []);
 	return {
+		setPanelVisible,
 		artifacts: artifactList?.artifacts ?? [],
 		taskAttribution: artifactList?.taskAttribution ?? null,
 		isLoading,
 		error,
-		selection: selectionState.identity === identity ? selectionState.selection : null,
+		selection: selectionState.identity === identity && (!remote || artifactList) ? selectionState.selection : null,
 		refreshArtifacts,
 		selectArtifact,
 		ensureDefaultSelection,

@@ -462,7 +462,34 @@ it("取消或断线先移除旧 frame，迟到 grant 与成功回执不重新打
 	expect(failedFrameCounts).toEqual([0, 0, 0]);
 });
 
-it("远端限定项目 ID 跳过可视化清单查询且不声明浏览器上下文", async () => {
+it("远端切换浏览器标签和单次超时保留阅读修订，重试成功后不重挂", async () => {
+	vi.useFakeTimers();
+	const remote = { ...artifact, workspaceId: "aaaaaaaaaaaa~project" };
+	queries.list.mockResolvedValue({ artifacts: [remote] });
+	await act(async () => root.render(<Harness workspaceId={remote.workspaceId} />));
+	await act(async () => latest.setPanelVisible(true));
+	await act(async () => latest.selectArtifact(remote));
+	const frame = container.querySelector("iframe");
+	expect(frame).toBeTruthy();
+	const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+	await act(async () => {
+		document.dispatchEvent(new Event("visibilitychange"));
+		await vi.advanceTimersByTimeAsync(11000);
+	});
+	expect(queries.list).toHaveBeenCalledTimes(1);
+	expect(container.querySelector("iframe")).toBe(frame);
+	queries.list.mockRejectedValueOnce(new Error("连接超时"));
+	visibility.mockReturnValue("visible");
+	await act(async () => {
+		document.dispatchEvent(new Event("visibilitychange"));
+	});
+	expect(container.querySelector("iframe")).toBe(frame);
+	await act(async () => vi.advanceTimersByTimeAsync(400));
+	expect(queries.list).toHaveBeenCalledTimes(3);
+	expect(container.querySelector("iframe")).toBe(frame);
+});
+
+it("远端面板可见才查清单，按限定项目隔离选择，撤权后清除且不声明浏览器上下文", async () => {
 	const peerOutgoing: RuntimeStateStreamClientMessage[] = [];
 	const detachPeerSender = attachTaskVisualizationRuntimeStreamSender("kimqcvgglqm5~lease-your-mac", (message) => {
 		peerOutgoing.push(message);
@@ -471,11 +498,21 @@ it("远端限定项目 ID 跳过可视化清单查询且不声明浏览器上下
 	try {
 		await act(async () => root.render(<Harness workspaceId="kimqcvgglqm5~lease-your-mac" />));
 		expect(queries.list).not.toHaveBeenCalled();
+		const remote = { ...artifact, workspaceId: "kimqcvgglqm5~lease-your-mac" };
+		queries.list.mockResolvedValueOnce({ artifacts: [remote] });
+		await act(async () => latest.setPanelVisible(true));
+		expect(queries.list).toHaveBeenCalledWith(remote.workspaceId, artifact.taskId, expect.any(AbortSignal), false);
+		await act(async () => latest.selectArtifact(artifact));
+		expect(latest.selection).toBeNull();
+		await act(async () => latest.selectArtifact(remote));
+		expect(latest.selection?.revisionId).toBe(remote.revisionId);
+		queries.list.mockRejectedValueOnce(Object.assign(new Error("授权已撤销"), { data: { code: "UNAUTHORIZED" } }));
+		await act(async () => latest.refreshArtifacts());
+		expect(latest.error).toContain("授权已撤销");
+		expect(latest.selection).toBeNull();
+		expect(latest.artifacts).toEqual([]);
 		expect(outgoing).toEqual([]);
 		expect(peerOutgoing).toEqual([]);
-		expect(latest.artifacts).toEqual([]);
-		expect(latest.isLoading).toBe(false);
-		expect(latest.error).toBeNull();
 	} finally {
 		detachPeerSender();
 	}

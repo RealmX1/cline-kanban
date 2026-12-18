@@ -11,16 +11,26 @@ export function isTransientForegroundReadFailure(error: unknown): boolean {
 		"code" in error.data
 			? error.data.code
 			: null;
-	return !["NOT_FOUND", "BAD_REQUEST", "CONFLICT", "FORBIDDEN", "UNAUTHORIZED", "METHOD_NOT_SUPPORTED"].includes(
-		String(code),
-	);
+	return ![
+		"NOT_FOUND",
+		"BAD_REQUEST",
+		"CONFLICT",
+		"FORBIDDEN",
+		"UNAUTHORIZED",
+		"METHOD_NOT_SUPPORTED",
+		"PRECONDITION_FAILED",
+	].includes(String(code));
 }
 
-async function readWithForegroundDeadline<T>(read: (signal: AbortSignal) => Promise<T>, owner: AbortSignal) {
+async function readWithForegroundDeadline<T>(
+	read: (signal: AbortSignal) => Promise<T>,
+	owner: AbortSignal,
+	timeoutMs: number,
+) {
 	const request = new AbortController();
 	const cancelRequest = () => request.abort(owner.reason);
 	owner.addEventListener("abort", cancelRequest, { once: true });
-	const deadline = setTimeout(() => request.abort(new Error("读取超时，请在运行时恢复后重试。")), 8_000);
+	const deadline = setTimeout(() => request.abort(new Error("读取超时，请在运行时恢复后重试。")), timeoutMs);
 	let rejectCancelledRead: () => void = () => undefined;
 	try {
 		// 即使读取方忽略 AbortSignal，也结束本次等待；迟到结果不能重新进入当前视图。
@@ -43,6 +53,9 @@ export function useRecoverableForegroundRead<T>({
 	read,
 	enabled = true,
 	refreshIntervalMs,
+	timeoutMs = 8_000,
+	discardOnFailure = false,
+	retryTransientAfterMs,
 	initialReadDebounceMs = 0,
 	retainErrorDuringRefetch = false,
 	retainedValueScopeIdentity,
@@ -54,6 +67,9 @@ export function useRecoverableForegroundRead<T>({
 	read: (signal: AbortSignal) => Promise<T>;
 	enabled?: boolean;
 	refreshIntervalMs?: number;
+	timeoutMs?: number;
+	discardOnFailure?: boolean;
+	retryTransientAfterMs?: number;
 	initialReadDebounceMs?: number;
 	retainErrorDuringRefetch?: boolean;
 	retainedValueScopeIdentity?: string;
@@ -96,8 +112,10 @@ export function useRecoverableForegroundRead<T>({
 					identity,
 					retainedValueScopeIdentity,
 					value: retain ? current.value : null,
-					error: retain && retainErrorDuringRefetch ? current.error : null,
-					failure: retain && retainErrorDuringRefetch ? current.failure : null,
+					error:
+						retain && (retainErrorDuringRefetch || retryTransientAfterMs !== undefined) ? current.error : null,
+					failure:
+						retain && (retainErrorDuringRefetch || retryTransientAfterMs !== undefined) ? current.failure : null,
 					loading: true,
 					retryBudgetExhausted: false,
 				};
@@ -106,7 +124,7 @@ export function useRecoverableForegroundRead<T>({
 			if (pauseWhileDocumentHidden && document.visibilityState !== "visible") return false;
 			markReading();
 			try {
-				const value = await readWithForegroundDeadline(read, owner.signal);
+				const value = await readWithForegroundDeadline(read, owner.signal, timeoutMs);
 				if (owner.signal.aborted) return false;
 				setResult((current) => ({
 					identity,
@@ -121,17 +139,23 @@ export function useRecoverableForegroundRead<T>({
 			} catch (error) {
 				if (owner.signal.aborted) return false;
 				const failure = error instanceof Error ? error : new Error(String(error));
-				const willRetry = attemptNumber < 2 && isTransientForegroundReadFailure(error);
+				const transient = isTransientForegroundReadFailure(error);
+				const willRetry = attemptNumber < 2 && transient;
 				if (retainErrorDuringRefetch || !willRetry) {
 					setResult((current) => ({
 						...current,
+						value: discardOnFailure && !willRetry ? null : current.value,
 						error: failure.message,
 						failure,
 						loading: false,
 						retryBudgetExhausted: !willRetry,
 					}));
 				}
-				if (!willRetry) return false;
+				if (!willRetry) {
+					if (retryTransientAfterMs && transient)
+						pendingTimer = setTimeout(refreshWhenVisible, retryTransientAfterMs);
+					return false;
+				}
 				await new Promise<void>((resolve) => {
 					const finishWait = () => {
 						clearTimeout(pendingTimer);
@@ -194,6 +218,9 @@ export function useRecoverableForegroundRead<T>({
 		enabled,
 		initialReadDebounceMs,
 		refreshIntervalMs,
+		timeoutMs,
+		discardOnFailure,
+		retryTransientAfterMs,
 		retainErrorDuringRefetch,
 		retainedValueScopeIdentity,
 		isDataEqual,

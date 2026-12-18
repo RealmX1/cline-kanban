@@ -205,6 +205,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 			owningInstanceAdvertisedAccess: handshakeResponse
 				? {
 						grantedPermissionLevel: handshakeResponse.grantedPermissionLevel,
+						supportsTaskVisualizationRead: handshakeResponse.supportsTaskVisualizationRead,
 						acceptsNewTasksFromPeerInstances: handshakeResponse.acceptsNewTasksFromPeerInstances,
 						releasesTasksToPeerInstances: handshakeResponse.releasesTasksToPeerInstances,
 						peerProtocolVersionCompatible:

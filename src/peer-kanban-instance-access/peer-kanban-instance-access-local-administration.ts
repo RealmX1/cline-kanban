@@ -318,6 +318,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		owningDisplayName: local.identity.displayName,
 		owningPeerProtocolVersion: local.peerProtocolVersion,
 		owningKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
+		supportsTaskVisualizationRead: true,
 		grantId: bound.grant.grantId,
 		supportsDeviceAccountUsage: true,
 		grantedPermissionLevel: bound.grant.permissionLevel,
@@ -566,8 +567,16 @@ export async function checkPairedPeerKanbanInstanceByNameOrId(nameOrId: string):
 	peer: PairedPeerKanbanInstanceSummary;
 	check: PairedPeerKanbanInstanceCheckResult;
 }> {
-	const record = await resolvePairedPeerKanbanInstanceByNameOrId(nameOrId);
-	return { peer: summarizePairedPeerRecord(record), check: await checkPairedPeerKanbanInstanceRecord(record) };
+	const { persistentKanbanInstanceId: peerId } = await resolvePairedPeerKanbanInstanceByNameOrId(nameOrId);
+	const generation = getPeerKanbanInstanceConfigurationGeneration(peerId);
+	const record = await findPairedPeerKanbanInstanceRecordWithAccessToken(peerId);
+	if (!record) throw new Error("配对已移除。");
+	return {
+		peer: summarizePairedPeerRecord(record),
+		check: await checkPairedPeerKanbanInstanceRecord(record, {
+			shouldObserveAccessTokenRejection: () => getPeerKanbanInstanceConfigurationGeneration(peerId) === generation,
+		}),
+	};
 }
 
 export async function recheckPairedPeerKanbanInstanceByNameOrId(nameOrId: string): Promise<{

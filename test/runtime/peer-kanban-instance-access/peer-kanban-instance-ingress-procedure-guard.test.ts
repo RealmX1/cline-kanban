@@ -29,6 +29,21 @@ import { getTaskWorktreePath } from "../../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { createTempDir } from "../../utilities/temp-dir";
 
+it("可视化查询只需 read，所有跨实例权限档都禁止发布与发起自动预览", () => {
+	for (const permission of ["read", "operate", "act_as_user"] as const) {
+		for (const method of ["list", "listRevisions", "preparePreview"]) {
+			const path = `taskVisualizationArtifacts.${method}`;
+			expect(decidePeerKanbanInstanceIngressProcedureAccess(permission, path).allowed).toBe(true);
+			expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(path)).toBe(true);
+		}
+		for (const method of ["publish", "requestPreview"]) {
+			const path = `taskVisualizationArtifacts.${method}`;
+			expect(decidePeerKanbanInstanceIngressProcedureAccess(permission, path).allowed).toBe(false);
+			expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(path)).toBe(false);
+		}
+	}
+});
+
 const procedurePaths = Object.keys(
 	(runtimeAppRouter as unknown as { _def: { procedures: Record<string, unknown> } })._def.procedures,
 );

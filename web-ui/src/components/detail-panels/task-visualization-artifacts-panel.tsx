@@ -1,15 +1,17 @@
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { ExternalLink, Maximize2, Minimize2, RefreshCw, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
 import { buildExpandedForegroundViewUrl } from "@/expanded-foreground-view/expanded-foreground-view-navigation";
 import { ExpandedForegroundViewSurface } from "@/expanded-foreground-view/expanded-foreground-view-surface";
 import { useExpandedForegroundViewSurface } from "@/expanded-foreground-view/use-expanded-foreground-view-surface";
+import { useRecoverableForegroundRead } from "@/expanded-foreground-view/use-recoverable-foreground-read";
 import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
 import type { useTaskVisualizationArtifacts } from "@/hooks/use-task-visualization-artifacts";
-import { prepareTaskVisualizationPreview } from "@/runtime/task-visualization-query";
+import { fetchVisualizationRevisions, prepareTaskVisualizationPreview } from "@/runtime/task-visualization-query";
 
 export function TaskVisualizationArtifactsPanel({
 	workspaceId,
@@ -32,6 +34,9 @@ export function TaskVisualizationArtifactsPanel({
 	detachedForeground?: boolean;
 	initialSelection?: { visualizationArtifactId: string; revisionId?: string };
 }) {
+	const remote = workspaceId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
+	const [assetWarning, setAssetWarning] = useState(false);
+	const [renewedSelection, setRenewedSelection] = useState<number | null>(null);
 	const iframeRef = useRef<HTMLIFrameElement>(null);
 	const activePreparedPreview = useRef<{
 		prepared: Awaited<ReturnType<typeof prepareTaskVisualizationPreview>>;
@@ -41,7 +46,7 @@ export function TaskVisualizationArtifactsPanel({
 	const selectorRef = useRef<HTMLSelectElement>(null);
 	const [isPanelIntersecting, setIsPanelIntersecting] = useState(false);
 	const [isDocumentForeground, setIsDocumentForeground] = useState(
-		() => document.visibilityState === "visible" && document.hasFocus(),
+		() => document.visibilityState === "visible" && (remote || document.hasFocus()),
 	);
 	const [preparationRequestKey, setPreparationRequestKey] = useState<number | null>(null);
 	const [prepared, setPrepared] = useState<
@@ -99,7 +104,26 @@ export function TaskVisualizationArtifactsPanel({
 			: isExpanded && !hasAlignedExpandedSelection && navigation?.target?.viewKind === "task_visualization"
 				? navigation.target
 				: null;
-	const isActiveForegroundPanel = isPanelIntersecting && isDocumentForeground && (!navigation?.target || isExpanded);
+	const panelExposed = isPanelIntersecting && (!navigation?.target || isExpanded);
+	const isActiveForegroundPanel = panelExposed && isDocumentForeground;
+	useEffect(() => {
+		if (!panelExposed) return;
+		controller.setPanelVisible(true);
+		return () => controller.setPanelVisible(false);
+	}, [panelExposed, controller.setPanelVisible]);
+	const readRevisions = useCallback(
+		(signal: AbortSignal) =>
+			fetchVisualizationRevisions(workspaceId ?? "", taskId, visualizationArtifactId ?? "", signal),
+		[workspaceId, taskId, visualizationArtifactId],
+	);
+	const showHistory = Boolean(selectedArtifact && selectedArtifact.versionNumber > 1);
+	const history = useRecoverableForegroundRead({
+		identity: JSON.stringify([workspaceId, taskId, visualizationArtifactId, selectedArtifact?.versionNumber]),
+		read: readRevisions,
+		enabled: showHistory && isActiveForegroundPanel,
+		timeoutMs: remote ? 21_000 : undefined,
+		pauseWhileDocumentHidden: true,
+	});
 	const needsInitialSelectionAlignment =
 		requestedInitialSelection?.visualizationArtifactId !== undefined &&
 		(requestedInitialSelection.visualizationArtifactId !== visualizationArtifactId ||
@@ -134,6 +158,49 @@ export function TaskVisualizationArtifactsPanel({
 			)
 				collapseForegroundRef.current();
 			if (
+				current &&
+				event.source === iframeRef.current?.contentWindow &&
+				event.origin === "null" &&
+				event.data?.type === "kanban_visualization_content_failed" &&
+				remote &&
+				typeof event.data.status === "number" &&
+				((event.data.contentLoadConfirmationId === current.contentLoadConfirmationId &&
+					event.data.workspaceId === current.artifact.workspaceId &&
+					event.data.taskId === current.artifact.taskId &&
+					event.data.visualizationArtifactId === current.artifact.visualizationArtifactId &&
+					event.data.revisionId === current.artifact.revisionId) ||
+					(event.data.status === 410 &&
+						typeof event.data.missingHandle === "string" &&
+						/^[0-9a-f-]{36}$/u.test(event.data.missingHandle) &&
+						current.contentRelativeUrl.startsWith(
+							`/api/task-visualization-content/peer/${event.data.missingHandle}/`,
+						)))
+			) {
+				if (event.data.status === 424) {
+					setAssetWarning(true);
+					return;
+				}
+				if (event.data.status === 410 && renewedSelection !== current.preparedSelectionRequestKey) {
+					setRenewedSelection(current.preparedSelectionRequestKey);
+					return;
+				}
+				if (contentLoadTimeout.current) clearTimeout(contentLoadTimeout.current);
+				contentLoadTimeout.current = null;
+				activePreparedPreview.current = null;
+				setPrepared(null);
+				setIsPreparing(false);
+				const reasons: Record<number, string> = {
+					401: "所属设备已拒绝授权，请重新配对。",
+					403: "配对或授权已变更，请重新核对。",
+					404: "指定资源不存在或已损坏。",
+					410: "预览凭据已过期，请重试预览。",
+					426: "两端协议版本不一致，请升级两端。",
+					502: "所属设备返回了无效资源。",
+				};
+				setPreviewError(reasons[event.data.status] ?? "所属设备暂时不可达，请重试。");
+				return;
+			}
+			if (
 				active &&
 				event.source === iframeRef.current?.contentWindow &&
 				event.origin === "null" &&
@@ -160,7 +227,7 @@ export function TaskVisualizationArtifactsPanel({
 		};
 		window.addEventListener("message", receiveNavigation);
 		return () => window.removeEventListener("message", receiveNavigation);
-	}, [controller.acknowledgeRenderedPreview]);
+	}, [controller.acknowledgeRenderedPreview, remote, renewedSelection]);
 	useEffect(() => {
 		const panel = panelRef.current;
 		if (!panel || typeof IntersectionObserver === "undefined") {
@@ -176,7 +243,8 @@ export function TaskVisualizationArtifactsPanel({
 	}, []);
 	useEffect(() => {
 		const updateForeground = () =>
-			setIsDocumentForeground(document.visibilityState === "visible" && document.hasFocus());
+			setIsDocumentForeground(document.visibilityState === "visible" && (remote || document.hasFocus()));
+		updateForeground();
 		document.addEventListener("visibilitychange", updateForeground);
 		window.addEventListener("focus", updateForeground);
 		window.addEventListener("blur", updateForeground);
@@ -185,7 +253,7 @@ export function TaskVisualizationArtifactsPanel({
 			window.removeEventListener("focus", updateForeground);
 			window.removeEventListener("blur", updateForeground);
 		};
-	}, []);
+	}, [remote]);
 	useEffect(() => {
 		setHasAlignedExpandedSelection(false);
 	}, [workspaceId, taskId, isExpanded]);
@@ -228,6 +296,7 @@ export function TaskVisualizationArtifactsPanel({
 		activePreparedPreview.current = null;
 		setPrepared(null);
 		setPreviewError(null);
+		setAssetWarning(false);
 		setIsPreparing(false);
 		if (!workspaceId || !visualizationArtifactId || !canPrepareSelection) return;
 		const abort = new AbortController();
@@ -269,6 +338,7 @@ export function TaskVisualizationArtifactsPanel({
 		revisionId,
 		selectionRequestKey,
 		canPrepareSelection,
+		renewedSelection,
 		controller.failAutomaticPreview,
 	]);
 	useEffect(() => {
@@ -288,15 +358,33 @@ export function TaskVisualizationArtifactsPanel({
 		prepared.preparedSelectionRequestKey === selectionRequestKey
 			? prepared
 			: null;
+	// 已经展示的动态页面也可能在 24 小时后继续请求资源。可见时续备同一修订。
+	useEffect(() => {
+		if (!remote || !validPrepared || !isActiveForegroundPanel) return;
+		const remaining = validPrepared.contentAccessExpiresAtMs - Date.now();
+		const timer = setTimeout(() => controller.selectArtifact(validPrepared.artifact), Math.max(1000, remaining));
+		return () => clearTimeout(timer);
+	}, [remote, validPrepared, isActiveForegroundPanel, controller.selectArtifact]);
 	const hasNewRevision =
 		validPrepared && selectedArtifact && validPrepared.artifact.revisionId !== selectedArtifact.revisionId;
 	const attribution = controller.taskAttribution ?? validPrepared?.taskAttribution;
 	const taskTitle =
 		attribution?.workspaceId === workspaceId && attribution.taskId === taskId ? attribution.taskTitle : null;
 	const selectArtifactFromPanel = (artifact: (typeof controller.artifacts)[number]) => {
+		// 在同一次选择里同步独立页地址，避免把随后显式打开的其他链接当成旧选择。
+		if (detachedForeground && window.location.pathname === "/task-visualization-preview") {
+			const url = new URL(window.location.href);
+			url.searchParams.set("visualizationArtifactId", artifact.visualizationArtifactId);
+			url.searchParams.set("revisionId", artifact.revisionId);
+			window.history.replaceState(window.history.state, "", url);
+		}
 		setAlignedInitialSelectionKey(initialSelectionKey);
 		setHasAlignedExpandedSelection(isExpanded);
 		controller.selectArtifact(artifact);
+	};
+	const retrySelectedRevision = () => {
+		if (selectedArtifact)
+			selectArtifactFromPanel({ ...selectedArtifact, revisionId: revisionId ?? selectedArtifact.revisionId });
 	};
 	const visualizationHeaderActions = (
 		<>
@@ -396,6 +484,29 @@ export function TaskVisualizationArtifactsPanel({
 						</option>
 					))}
 				</select>
+				{showHistory ? (
+					<select
+						aria-label="选择可视化版本"
+						className="h-7 max-w-[40%] min-w-0 rounded-sm bg-surface-2 px-2 text-xs text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
+						value={revisionId ?? ""}
+						disabled={!history.value?.length}
+						onChange={(event) => {
+							const artifact = history.value?.find((item) => item.revisionId === event.target.value);
+							if (artifact) selectArtifactFromPanel(artifact);
+						}}
+					>
+						{!history.value?.some((item) => item.revisionId === revisionId) ? (
+							<option disabled value={revisionId ?? ""}>
+								{history.loading ? "读取版本…" : "所选版本"}
+							</option>
+						) : null}
+						{history.value?.map((item) => (
+							<option key={item.revisionId} value={item.revisionId}>
+								第 {item.versionNumber} 版{item.revisionId === selectedArtifact?.revisionId ? "（最新）" : ""}
+							</option>
+						))}
+					</select>
+				) : null}
 				<Tooltip content={selectedArtifact ? "重新加载可视化" : "刷新可视化清单"} side="top">
 					<Button
 						variant="ghost"
@@ -404,13 +515,21 @@ export function TaskVisualizationArtifactsPanel({
 						aria-label={selectedArtifact ? "重新加载可视化" : "刷新可视化清单"}
 						onClick={() => {
 							void controller.refreshArtifacts();
-							if (selectedArtifact) selectArtifactFromPanel(selectedArtifact);
+							retrySelectedRevision();
 						}}
 					>
 						<RefreshCw size={14} />
 					</Button>
 				</Tooltip>
 			</div>
+			{showHistory && history.error ? (
+				<div role="alert" className="px-3 py-2 text-xs text-status-red">
+					版本列表不可用：{history.error}
+					<Button variant="ghost" size="sm" onClick={() => void history.refresh()}>
+						重试
+					</Button>
+				</div>
+			) : null}
 			{controller.error ? (
 				<div
 					role="alert"
@@ -435,6 +554,17 @@ export function TaskVisualizationArtifactsPanel({
 					</Button>
 				</div>
 			) : null}
+			{assetWarning && validPrepared ? (
+				<div
+					role="status"
+					className="flex items-center justify-between gap-2 px-3 py-1 text-xs text-text-secondary"
+				>
+					部分关联资源未能加载，图表可能显示不完整。
+					<Button variant="ghost" size="sm" onClick={retrySelectedRevision}>
+						重试资源
+					</Button>
+				</div>
+			) : null}
 			{initialSelectionError || previewError || controller.automaticPreviewError ? (
 				<div role="alert" className="p-3 text-sm text-status-red">
 					预览暂不可用：{initialSelectionError ?? previewError ?? controller.automaticPreviewError}
@@ -445,12 +575,20 @@ export function TaskVisualizationArtifactsPanel({
 							initialSelectionError
 								? void controller.refreshArtifacts()
 								: selectedArtifact
-									? selectArtifactFromPanel(selectedArtifact)
+									? retrySelectedRevision()
 									: controller.retryDefaultSelection()
 						}
 					>
 						重试预览
 					</Button>
+					{previewError &&
+					selectedArtifact &&
+					revisionId !== undefined &&
+					revisionId !== selectedArtifact.revisionId ? (
+						<Button variant="ghost" size="sm" onClick={() => selectArtifactFromPanel(selectedArtifact)}>
+							加载最新版本
+						</Button>
+					) : null}
 				</div>
 			) : null}
 			{isPreparing ? (

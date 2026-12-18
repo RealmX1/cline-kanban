@@ -181,6 +181,7 @@ function toProjectSummaries(
 			catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
 		releasesTasksToPeerInstances: catalog.owningInstanceAdvertisedAccess?.releasesTasksToPeerInstances ?? null,
 		peerProtocolVersionCompatible: catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
+		supportsTaskVisualizationRead: catalog.owningInstanceAdvertisedAccess?.supportsTaskVisualizationRead,
 		defaultAgentId: catalog.owningInstanceAdvertisedAccess?.defaultAgentId ?? null,
 		...(catalog.owningInstanceAdvertisedAccess?.installedAgentIds !== undefined
 			? { installedAgentIds: catalog.owningInstanceAdvertisedAccess.installedAgentIds }

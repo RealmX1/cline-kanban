@@ -240,6 +240,44 @@ describe("任务可视化运行时服务", () => {
 		).rejects.toThrow();
 	});
 
+	it("来访凭据只对原 grant 和原项目有效，不能在所属实例主入口重放", async () => {
+		const runtime = service();
+		const { artifact } = await publish(runtime);
+		const peer = { grantId: "a", workspaceId: scope.workspaceId };
+		const remote = await runtime.preparePreview(scope, artifact, peer.grantId);
+		const local = await runtime.preparePreview(scope, artifact);
+		expect(remote.contentRelativeUrl).toBe("");
+		if (!("peerContentAccess" in remote)) throw new Error("缺少对端凭据");
+		const ticket = remote.peerContentAccess;
+		expect((await runtime.readContent(ticket, "chart.html", peer)).contentLoadConfirmation?.revisionId).toBe(
+			artifact.revisionId,
+		);
+		await expect(runtime.readContent(ticket, "chart.html")).rejects.toThrow();
+		await expect(runtime.readContent(ticket, "chart.html", { ...peer, grantId: "b" })).rejects.toThrow();
+		await expect(runtime.readContent(ticket, "chart.html", { ...peer, workspaceId: "another" })).rejects.toThrow();
+		await expect(runtime.readContent(local.contentRelativeUrl.split("/")[3], "chart.html", peer)).rejects.toThrow();
+		await expect(runtime.readContent(ticket, "missing.js", peer)).rejects.toThrow();
+		expect((await runtime.list(scope, artifact, true)).latestPreviewRequest).toBeNull();
+		observedTime = remote.contentAccessExpiresAtMs;
+		await expect(runtime.readContent(ticket, "chart.html", peer)).rejects.toThrow("过期");
+	});
+
+	it("历史按已保存内容去重，重发旧内容以登记表当前版本为准", async () => {
+		const runtime = service();
+		const first = await publish(runtime);
+		await writeFile(join(sourceDirectory, "chart.html"), "<h1>不同内容</h1>");
+		const second = await publish(runtime);
+		await writeFile(join(sourceDirectory, "chart.html"), "<h1>可视化</h1>");
+		const third = await publish(runtime);
+		expect(third.artifact.revisionId).toBe(first.artifact.revisionId);
+		const selected = { taskId: "task-a", visualizationArtifactId: first.artifact.visualizationArtifactId };
+		expect((await runtime.listRevisions(scope, selected)).revisions).toEqual([third.artifact, second.artifact]);
+		expect(
+			(await runtime.preparePreview(scope, { ...selected, revisionId: third.artifact.revisionId })).artifact
+				.versionNumber,
+		).toBe(3);
+	});
+
 	it("只读内容凭据绑定版本，跨服务重建可用，篡改及过期会被拒绝", async () => {
 		const runtimeService = service();
 		const published = await publish(runtimeService);
@@ -248,12 +286,14 @@ describe("任务可视化运行时服务", () => {
 			visualizationArtifactId: published.artifact.visualizationArtifactId,
 		});
 		const contentPath = new URL(prepared.contentRelativeUrl, "http://test.invalid").pathname;
-		const token = contentPath.split("/")[3];
-		expect((await service().readContent(token, "chart.html")).content.toString()).toContain("可视化");
-		await expect(runtimeService.readContent(`${token}x`, "chart.html")).rejects.toThrow();
-		await expect(runtimeService.readContent(token, "../task-visualization-registry.json")).rejects.toThrow();
+		const contentCapability = contentPath.split("/")[3];
+		expect((await service().readContent(contentCapability, "chart.html")).content.toString()).toContain("可视化");
+		await expect(runtimeService.readContent(`${contentCapability}x`, "chart.html")).rejects.toThrow();
+		await expect(
+			runtimeService.readContent(contentCapability, "../task-visualization-registry.json"),
+		).rejects.toThrow();
 		observedTime = prepared.contentAccessExpiresAtMs + 1;
-		await expect(service().readContent(token, "chart.html")).rejects.toThrow("过期");
+		await expect(service().readContent(contentCapability, "chart.html")).rejects.toThrow("过期");
 	});
 
 	it("最近操作的前台同任务页面独占自动预览，收到回执后不重发", async () => {

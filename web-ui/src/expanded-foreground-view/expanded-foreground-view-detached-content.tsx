@@ -1,3 +1,4 @@
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { useCallback } from "react";
 import { TaskVisualizationArtifactsPanel } from "@/components/detail-panels/task-visualization-artifacts-panel";
 import { WorkUnitRelationNeighborhoodPanel } from "@/components/detail-panels/work-unit-relation-neighborhood-panel";
@@ -82,7 +83,13 @@ export function ExpandedForegroundViewDetachedContent({ target }: { target: Expa
 		},
 		[target.viewKind, target.workspaceId, target.taskId, target.taskIncarnationCreatedAtEpochMs],
 	);
+	const remoteVisualization =
+		target.viewKind === "task_visualization" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(target.workspaceId);
 	const identity = useRecoverableForegroundRead({
+		retryTransientAfterMs: remoteVisualization ? 10_000 : undefined,
+		timeoutMs: remoteVisualization ? 21_000 : undefined,
+		pauseWhileDocumentHidden: remoteVisualization,
+		discardOnFailure: remoteVisualization,
 		identity: JSON.stringify([target.workspaceId, target.taskId, target.taskIncarnationCreatedAtEpochMs]),
 		read,
 	});

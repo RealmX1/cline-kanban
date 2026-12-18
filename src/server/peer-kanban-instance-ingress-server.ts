@@ -2,6 +2,7 @@ import { createReadStream } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
+import { TRPCError } from "@trpc/server";
 import { createHTTPHandler } from "@trpc/server/adapters/standalone";
 import {
 	doesPeerKanbanInstanceAccessPermissionLevelSatisfy,
@@ -44,6 +45,10 @@ import {
 	readPeerKanbanInstanceAccessLocalSettings,
 } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { extractBearerToken } from "../security/passcode-manager";
+import {
+	PEER_VISUALIZATION_HEADER,
+	PEER_VISUALIZATION_INGRESS,
+} from "../task-visualization-artifacts/peer-visualization-content";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../trpc/app-router";
 import { withCompressedHttpResponses } from "./http-response-compression";
 import { createTrpcInternalServerErrorDiagnosticLogger } from "./trpc-internal-server-error-diagnostic-logging";
@@ -51,7 +56,7 @@ import { createTrpcInternalServerErrorDiagnosticLogger } from "./trpc-internal-s
 // 对端入口：所属实例上只服务其他 Kanban 实例的独立监听。与浏览器主端口的差别：
 // - 每个请求都必须带本实例签发、未撤销的 grant 令牌；没有「本机免鉴权」这回事。
 // - 带 Origin 头的请求一律拒绝：实例间请求由 runtime 发出、不带 Origin，浏览器因此无法跨站冒用令牌。
-// - 只挂 tRPC（以及后续阶段的状态流与终端升级），不提供静态页面，也不接受口令会话 cookie。
+// - 只挂 tRPC、已鉴权的材料与可视化读取、状态流与终端升级，不提供静态页面，也不接受口令会话 cookie。
 // - 鉴权结果作为来访身份进 tRPC 上下文，由基座中间件按分类表逐 procedure 默认拒绝。
 
 // 对端入口 HTTP/HTTPS 长连接空闲保持时长：Node 默认仅 5 秒，在跨洋/DERP 链路下会导致客户端连接池
@@ -72,9 +77,9 @@ export async function authenticatePeerKanbanInstanceIngressRequest(
 	if (request.headers.origin !== undefined) {
 		return { authenticated: false, httpStatus: 403, message: "对端入口不接受来自浏览器页面的请求。" };
 	}
-	const accessToken = extractBearerToken(request.headers.authorization);
+	const bearerToken = extractBearerToken(request.headers.authorization);
 	const grant =
-		accessToken === null ? null : await authenticatePeerKanbanInstanceAccessGrantByAccessToken(accessToken);
+		bearerToken === null ? null : await authenticatePeerKanbanInstanceAccessGrantByAccessToken(bearerToken);
 	if (!grant) {
 		return { authenticated: false, httpStatus: 401, message: "需要所属实例签发且未撤销的访问令牌。" };
 	}
@@ -299,7 +304,8 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		string,
 		Map<Socket, { permissionLevelAtConnect: PeerKanbanInstanceAccessPermissionLevel }>
 	>();
-	const liveMaterialStreamsByGrantId = new Map<string, Set<{ abort: () => void }>>();
+	type LiveTransfer = { abort: () => void; minimumPermission: "operate" | "read" };
+	const liveMaterialStreamsByGrantId = new Map<string, Set<LiveTransfer>>();
 	let liveConnectionGrantRecheckTimer: NodeJS.Timeout | null = null;
 	let lastObservedLocalPeerAccessPolicySignature: string | null = null;
 
@@ -325,8 +331,8 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		}
 	};
 
-	const trackLiveMaterialStream = (grantId: string, handle: { abort: () => void }): (() => void) => {
-		const streams = liveMaterialStreamsByGrantId.get(grantId) ?? new Set<{ abort: () => void }>();
+	const trackLiveMaterialStream = (grantId: string, handle: LiveTransfer): (() => void) => {
+		const streams = liveMaterialStreamsByGrantId.get(grantId) ?? new Set<LiveTransfer>();
 		streams.add(handle);
 		liveMaterialStreamsByGrantId.set(grantId, streams);
 		ensureLiveConnectionGrantRecheckTimerRunning();
@@ -400,6 +406,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			}
 			// 鉴权通过后立即登记活跃句柄，覆盖后续异步解析材料期间的撤权/降权窗口，防止撤权后仍开流发送数据。
 			untrackStream = trackLiveMaterialStream(principal.grantId, {
+				minimumPermission: "operate",
 				abort: () => {
 					abortedByGrantRevocation = true;
 					if (activeReadStream && !activeReadStream.destroyed) activeReadStream.destroy();
@@ -552,12 +559,72 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		}
 	};
 
+	// 只发已验证的原始字节。浏览器安全头、限定项目和加载证明由来访实例生成。
+	const readVisualizationResource = async (request: IncomingMessage, response: ServerResponse, pathname: string) => {
+		response.setHeader("Cache-Control", "no-store");
+		const fail = (status: number) => writeJson(response, status, { error: "可视化资源不可用。" });
+		try {
+			const auth = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (!auth.authenticated) return fail(auth.httpStatus);
+			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) return fail(426);
+			if (request.method !== "GET" && request.method !== "HEAD") return fail(405);
+			const { principal } = auth;
+			if (
+				!principal.accessorPersistentKanbanInstanceId ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "read")
+			)
+				return fail(403);
+			const capability = request.headers[PEER_VISUALIZATION_HEADER];
+			const workspaceId = request.headers["x-kanban-workspace-id"];
+			if (
+				typeof capability !== "string" ||
+				typeof workspaceId !== "string" ||
+				!workspaceId ||
+				workspaceId.includes("~")
+			)
+				return fail(400);
+			const untrack = trackLiveMaterialStream(principal.grantId, {
+				minimumPermission: "read",
+				abort: () => response.destroy(),
+			});
+			// 发送完成和连接中断都会触发 close，保留跟踪直至最后的字节写出。
+			response.once("close", untrack);
+			if (response.destroyed) {
+				untrack();
+				return;
+			}
+			const ctx = await deps.createTrpcContextForPeerKanbanInstanceAccessor(request, principal);
+			if (ctx.workspaceScope?.workspaceId !== workspaceId || !ctx.taskVisualizationArtifactApi) return fail(404);
+			const resource = await ctx.taskVisualizationArtifactApi.readContent(
+				capability,
+				decodeURIComponent(pathname.slice(PEER_VISUALIZATION_INGRESS.length)),
+				{ workspaceId, grantId: principal.grantId },
+			);
+			const current = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (response.destroyed) return;
+			if (!current.authenticated || current.principal.grantId !== principal.grantId) return fail(401);
+			response.writeHead(200, {
+				"Content-Type": "application/octet-stream",
+				"X-Content-Type-Options": "nosniff",
+				"X-Kanban-Visualization-Resource": resource.contentLoadConfirmation ? "entry" : "asset",
+			});
+			response.end(request.method === "HEAD" ? undefined : resource.content);
+		} catch (error) {
+			if (!response.destroyed && !response.headersSent)
+				fail(error instanceof TRPCError && error.code === "UNAUTHORIZED" ? 410 : 404);
+		}
+	};
+
 	const requestListener = (request: IncomingMessage, response: ServerResponse) => {
 		let pathname: string;
 		try {
 			pathname = new URL(request.url ?? "/", "http://localhost").pathname;
 		} catch {
 			writeJson(response, 400, { error: "Malformed request URL." });
+			return;
+		}
+		if (pathname.startsWith(PEER_VISUALIZATION_INGRESS)) {
+			void readVisualizationResource(request, response, pathname);
 			return;
 		}
 		if (pathname.startsWith(PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX)) {
@@ -611,14 +678,17 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 
 			const materialStreams = liveMaterialStreamsByGrantId.get(grantId);
 			if (materialStreams) {
-				const materialStreamStillPermitted =
-					isGrantActive &&
-					grant !== null &&
-					doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, "operate");
-				if (!materialStreamStillPermitted) {
-					for (const handle of [...materialStreams]) handle.abort();
-					liveMaterialStreamsByGrantId.delete(grantId);
+				for (const handle of [...materialStreams]) {
+					if (
+						isGrantActive &&
+						grant &&
+						doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, handle.minimumPermission)
+					)
+						continue;
+					handle.abort();
+					materialStreams.delete(handle);
 				}
+				if (!materialStreams.size) liveMaterialStreamsByGrantId.delete(grantId);
 			}
 		}
 		stopLiveConnectionGrantRecheckWhenIdle();
@@ -691,6 +761,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				acceptsNewTasksFromPeerInstances: localSettings.acceptsNewTasksFromPeerInstances,
 				releasesTasksToPeerInstances: localSettings.releasesTasksToPeerInstances,
 				peerProtocolVersionCompatible: true,
+				supportsTaskVisualizationRead: true,
 				defaultAgentId: advertisedAgents.defaultAgentId,
 				...(advertisedAgents.installedAgentIds !== undefined
 					? { installedAgentIds: advertisedAgents.installedAgentIds }
@@ -784,8 +855,10 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		let materialStreamCount = 0;
 		for (const [grantId, streams] of liveMaterialStreamsByGrantId) {
 			if (streams.size === 0) continue;
-			materialStreamCount += streams.size;
-			ensureGrantEntry(grantId).materialStreamCount = streams.size;
+			const materials = [...streams].filter((stream) => stream.minimumPermission === "operate").length;
+			if (!materials) continue;
+			materialStreamCount += materials;
+			ensureGrantEntry(grantId).materialStreamCount = materials;
 		}
 		return { stateStreamCount, terminalCount, materialStreamCount, byGrantId };
 	};

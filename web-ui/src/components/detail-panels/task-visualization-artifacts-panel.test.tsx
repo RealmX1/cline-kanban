@@ -37,6 +37,7 @@ const acknowledgeRenderedPreview = vi.fn();
 const failAutomaticPreview = vi.fn();
 const confirmationId = "11111111-1111-4111-8111-111111111111";
 const controller = {
+	setPanelVisible: vi.fn(),
 	artifacts: [artifact],
 	taskAttribution: { workspaceId: "workspace-a", taskId: "task-a", taskTitle: "真实任务名称" },
 	isLoading: false,
