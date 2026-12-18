@@ -13,6 +13,7 @@ import {
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "../../../src/deployment/local-deployment-target-stage-recovery-budget";
+import { readVerifiedLegacyDependencies } from "../../../src/deployment/local-redeployment-legacy-dependencies";
 import * as preparation from "../../../src/deployment/local-redeployment-preparation";
 import {
 	canonicalizeLocalRedeploymentRequest,
@@ -317,6 +318,189 @@ describe("标准部署当前代际与恢复语义", () => {
 		expect(history?.operationalProgress?.targetStageBudget?.blockingFailure).toMatchObject({
 			logicalResource: "later-resource",
 		});
+	});
+
+	it("增量安装允许锁定的 peer 标记和可选开发包差异，保留两侧原始摘要，运行依赖仍严格匹配", async () => {
+		const { directory, request } = await createStandardStageFixture();
+		const frozen = await readFrozenLocalRedeploymentRequest(directory);
+		const source = request.sourceCheckoutPath;
+		const candidate = join(directory, "candidate-source-checkout");
+		const runtime = { version: "1", resolved: "test-runtime", integrity: "sha512-test", optional: true };
+		const tool = { ...runtime, dev: true };
+		const encode = (packages: object) => JSON.stringify({ lockfileVersion: 3, packages });
+		const name = "node_modules/runtime";
+		const dev = "node_modules/tool";
+		const both = encode({ [name]: runtime, [dev]: tool });
+		for (const root of [candidate, source]) {
+			await mkdir(join(root, "node_modules"));
+			await writeFile(join(root, "package-lock.json"), both);
+			await writeFile(join(root, "node_modules/.package-lock.json"), both);
+		}
+		const verify = () => readVerifiedLegacyDependencies(directory, frozen);
+		const installed = join(source, "node_modules/.package-lock.json");
+		const alternate = encode({ [name]: { ...runtime, peer: true } });
+		await writeFile(installed, alternate);
+		expect(await verify()).toMatchObject({
+			installedDependencyMetadataSha256: localRedeploymentSha256(alternate),
+			candidateInstalledDependencyMetadataSha256: localRedeploymentSha256(both),
+		});
+		for (const changed of [
+			{},
+			{ [name]: { ...runtime, version: "2" } },
+			{ [name]: { ...runtime, integrity: "sha512-bad" } },
+			{ [name]: { ...runtime, resolved: "other" } },
+			{ [name]: { ...runtime, dev: true } },
+			{ [name]: runtime, [dev]: { ...tool, version: "2" } },
+			{ [name]: runtime, "node_modules/unlocked": tool },
+		]) {
+			await writeFile(installed, encode(changed));
+			await expect(verify()).rejects.toThrow("安装依赖与已验证候选不匹配");
+		}
+		await writeFile(installed, both);
+		await writeFile(join(source, "package-lock.json"), alternate);
+		await expect(verify()).rejects.toThrow("安装依赖与已验证候选不匹配");
+	});
+
+	it("旧入口的依赖失配由绑定前序失败的新请求按真实安装申请一次准备资格，不重放旧执行", async () => {
+		const { directory, request } = await createStandardStageFixture();
+		const stage = "candidate_preparation";
+		const write = (path: string, value: unknown) => writeFile(path, JSON.stringify(value));
+		const original = await readFrozenLocalRedeploymentRequest(directory);
+		const metadata = await lstat(request.originatingTaskWorktreePath);
+		const previousDeploymentTaskIdentity = {
+			taskIncarnationCreatedAtEpochMs: 123,
+			worktreeIdentity: {
+				realPath: request.originatingTaskWorktreePath,
+				device: metadata.dev,
+				inode: metadata.ino,
+				createdAtEpochMs: metadata.birthtimeMs,
+			},
+		};
+		const freeze = async (path: string, fields: object) => {
+			const parsed = localRedeploymentRequestSchema.parse({
+				...request,
+				sourceValidationProfile: "fast_then_background",
+				...fields,
+			});
+			const frozen = {
+				...original,
+				previousDeploymentTaskIdentity,
+				request: parsed,
+				requestSha256: localRedeploymentSha256(JSON.stringify(parsed)),
+			};
+			await write(join(path, "frozen-redeployment-request.json"), frozen);
+			return frozen;
+		};
+		const old = await freeze(directory, {});
+		const output = join(directory, "stage-command-originals", stage, "attempt-1");
+		const originalErrorReference = join(directory, "stage-failure-originals", stage, "failure.json");
+		const failure = {
+			classification: "unclassified_failure" as const,
+			logicalResource: stage,
+			recoveryCondition: "等待等价证据",
+			originalErrorReference,
+		};
+		const error = "LocalRedeploymentIdentityMismatch: 旧入口实际主仓的安装依赖与已验证候选不匹配";
+		const input = {
+			stage: "candidate_preparation" as const,
+			binding: old.request,
+			executionDirectory: directory,
+			attemptNumber: 1,
+			recoveryEvidenceSha256: null,
+			recoveryEvidenceReady: false,
+		};
+		expect(await reserveLocalDeploymentTargetStageAttempt(input)).toBe(true);
+		await recordLocalDeploymentTargetStageFailure({ ...input, failure });
+		await mkdir(dirname(originalErrorReference), { recursive: true });
+		await mkdir(output, { recursive: true });
+		await write(originalErrorReference, { stage, sourcePath: null, error });
+		await write(join(output, "stdout.txt"), {
+			ok: false,
+			blockingFailure: failure,
+			error,
+			status: "human_decision_required",
+		});
+		const result = {
+			command: ["isolated-stage"],
+			cwd: request.sourceCheckoutPath,
+			processWasStarted: true,
+			processId: 42,
+			exitCode: 2,
+			startedAtEpochMs: 1,
+			finishedAtEpochMs: 2,
+			attemptIdentity: { executionId: request.executionId, stage, attemptNumber: 1, commandOutputDirectory: output },
+		};
+		await write(join(output, "command-result.json"), result);
+		const record = await readLocalDeploymentExecution(directory);
+		const failed = {
+			sequence: 1,
+			stage,
+			kind: "command_failed",
+			observedAtEpochMs: 3,
+			attemptNumber: 1,
+			recoveryEvidenceSha256: "a".repeat(64),
+			exitCode: 2,
+			commandOutputDirectory: output,
+			detail: "",
+			commandFailureKind: "human_decision_required",
+		};
+		const cleanup = {
+			...failed,
+			sequence: 2,
+			stage: "staging_cleanup",
+			kind: "command_succeeded",
+			commandFailureKind: undefined,
+			exitCode: 0,
+		};
+		const saveRecord = (observations: object[]) =>
+			write(join(directory, "local-deployment-execution.json"), {
+				...record,
+				manifest: { ...record.manifest, redeploymentRequestSha256: old.requestSha256 },
+				observations,
+			});
+		await saveRecord([failed, cleanup]);
+		const newer = join(directory, "successor");
+		const candidate = join(newer, "candidate-source-checkout");
+		await mkdir(join(candidate, "node_modules"), { recursive: true });
+		await mkdir(join(request.sourceCheckoutPath, "node_modules"));
+		const lock = { lockfileVersion: 3, packages: { "node_modules/a": { version: "1", integrity: "sha512-a" } } };
+		for (const root of [candidate, request.sourceCheckoutPath]) {
+			await write(join(root, "package-lock.json"), lock);
+			await write(join(root, "node_modules/.package-lock.json"), lock);
+		}
+		const executor = "frozen-local-redeployment-executor.mjs";
+		await writeFile(join(newer, executor), await readFile(join(directory, executor)));
+		const next = { executionId: "132609d8-7508-4bdc-b202-1d7bd7da8a14", candidateSourceCommit: "b".repeat(40) };
+		const observe = () => observeStandardLocalRedeploymentStageRecoveryEvidence(newer, stage);
+		await freeze(newer, next);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		const current = await freeze(newer, {
+			...next,
+			previousDeploymentExecution: { executionId: request.executionId, executionDirectory: directory },
+		});
+		const proof = await observe();
+		expect(proof.recoveryEvidenceReady).toBe(true);
+		await write(join(candidate, "node_modules/.package-lock.json"), { ...lock, packages: {} });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await write(join(candidate, "node_modules/.package-lock.json"), lock);
+		await write(originalErrorReference, { stage, sourcePath: null, error: "其他身份错误" });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await write(originalErrorReference, { stage, sourcePath: null, error });
+		await saveRecord([failed, { ...failed, sequence: 2, stage: "runtime_restart" }]);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await saveRecord([failed, { ...failed, sequence: 2, attemptNumber: 2 }]);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await saveRecord([failed, cleanup]);
+		expect(await observe()).toEqual(proof);
+		const retry = {
+			...input,
+			binding: current.request,
+			executionDirectory: newer,
+			recoveryEvidenceSha256: proof.evidenceSha256,
+			recoveryEvidenceReady: true,
+		};
+		expect(await reserveLocalDeploymentTargetStageAttempt(retry)).toBe(true);
+		expect(await reserveLocalDeploymentTargetStageAttempt({ ...retry, attemptNumber: 2 })).toBe(false);
 	});
 
 	it("前序执行必须来自同一任务代际及同一工作树实体", async () => {
