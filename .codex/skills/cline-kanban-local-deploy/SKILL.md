@@ -11,6 +11,7 @@ description: Project-local workflow for safely deploying this Cline Kanban runni
 
 - 用户主动要求执行本 skill、部署或重启本机 Kanban，即可按本次明确范围准备和启动。修改本 skill 或批准实现方案只授权相应实现。Agent 发起生产部署须先取得匹配目标、候选和影响的本次用户授权；普通继续、交接文本和自动投递不产生部署授权。
 - 跨设备跟进部署例外：任务由 runtime 按 `kanban.crossDeviceSync.autoDeploy` 派发、且 Prompt 引用的原话与该仓库 git config `kanban.crossDeviceSync.autoDeployAuthorizationQuote` 逐字一致时，视为用户对该跟进区间（当前部署 → deploy-ready）本地部署与必要回退的授权；先核对原话，区间或候选超出即停下询问 → `docs/cross-device-git-sync.md`。
+- 编排卡长期授权例外：本仓 git config `kanban.standingAuthorization.*` 登记了包含本机部署的用户原话，且本卡由登记的编排任务创建或被点名时，视为用户对本卡部署与必要回退的授权，不受下一条「默认不主动请求」限制。启动前按[核对步骤](../../../docs/orchestrated-task-standing-authorization.md)逐项核对，对不上即停下询问；中断无法跨重启保留的会话仍须单独授权。
 - Agent 默认不主动请求生产重部署。只有紧急故障阻塞全部既有工作，且修复已审阅、验证并进入本地 `main` 后，才可考虑请求。
 - 默认用已存在的本地提交，核对来源工作区、实际服务 Node、canonical runner、目标运行目录和当前运行版本。保留源码 WIP；候选由执行器独立检出。官方上游集成使用 `cline-kanban-upstream-update`。
 - 已授权 local deploy 覆盖范围内的必要修复和本地部署分支提交。显式 Stop 与禁止提交、同步、推送或部署的限制继续有效。
