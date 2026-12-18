@@ -108,6 +108,7 @@ export const claudeAccountUsageSampleClassificationSchema = z.enum([
 	"no_increase",
 	"window_reset",
 	"explained_local_activity",
+	"explained_peer_activity",
 	"unexplained_increase",
 ]);
 export type ClaudeAccountUsageSampleClassification = z.infer<typeof claudeAccountUsageSampleClassificationSchema>;

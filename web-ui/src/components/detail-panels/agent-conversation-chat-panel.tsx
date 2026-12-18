@@ -29,10 +29,12 @@ import { AgentSessionTransportSwitchButton } from "@/components/detail-panels/ag
 import { TaskTerminalActionsMenu } from "@/components/detail-panels/task-terminal-actions-menu";
 import { buildSaveFindingBodyPrefill, resolveSaveFindingTurnAnchor } from "@/components/findings/findings-model";
 import { SaveFindingDialog } from "@/components/findings/save-finding-dialog";
+import { TaskMessageDraftStatus } from "@/components/task-message-draft/task-message-draft-status";
 import { useAgentConversationChatPanelController } from "@/hooks/use-agent-conversation-chat-panel-controller";
 import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conversation-chat-runtime-actions";
 import type { AgentConversationChatMessage } from "@/hooks/use-agent-conversation-chat-session";
 import { useSharedMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
+import type { TaskMessageDraftTarget } from "@/hooks/use-task-message-draft";
 import { useWindowedAgentChatMessageList } from "@/hooks/use-windowed-agent-chat-message-list";
 import type {
 	RuntimeAgentId,
@@ -52,6 +54,8 @@ export interface AgentConversationChatPanelHandle extends AgentInputShortcutInse
 
 export interface AgentConversationChatPanelProps {
 	taskId: string;
+	// 给出时，输入框里的文字按卡和会话保存，并经共享发送模块送达；没有任务卡的宿主不传。
+	messageDraftTarget?: TaskMessageDraftTarget | null;
 	summary: RuntimeTaskSessionSummary | null;
 	// 当前结构化会话所属的 Agent，用于占位文案与通道切换。
 	agentId?: RuntimeAgentId;
@@ -101,6 +105,8 @@ export interface AgentConversationChatPanelProps {
 	isReadOnly?: boolean;
 	readOnlyNotice?: string | null;
 	readOnlyNoticeAction?: React.ReactNode;
+	// 非空时仍可写草稿，只是不能发送（例如任务还没开始）。
+	sendBlockedReason?: string | null;
 }
 
 export const AgentConversationChatPanel = React.forwardRef<
@@ -109,6 +115,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 >(function AgentConversationChatPanel(
 	{
 		taskId,
+		messageDraftTarget = null,
 		summary,
 		agentId = "omp",
 		taskColumnId = "in_progress",
@@ -142,6 +149,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		isReadOnly = false,
 		readOnlyNotice = null,
 		readOnlyNoticeAction = null,
+		sendBlockedReason = null,
 	},
 	ref,
 ): ReactElement {
@@ -149,6 +157,9 @@ export const AgentConversationChatPanel = React.forwardRef<
 	const {
 		draft,
 		setDraft,
+		messageDraft,
+		canEdit,
+		handleSendDraftAfterAgentTurn,
 		messages,
 		error,
 		isSending,
@@ -163,6 +174,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		handleCancelTurn,
 	} = useAgentConversationChatPanelController({
 		taskId,
+		messageDraftTarget,
 		summary,
 		taskColumnId,
 		onSendMessage,
@@ -481,7 +493,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 					{panelError}
 				</div>
 			) : null}
-			{isReadOnly ? (
+			{isReadOnly && messageDraftTarget ? null : isReadOnly ? ( // 有任务卡时，宿主在下方给出仍可写草稿的输入栏。
 				<div
 					role="status"
 					data-agent-conversation-chat-readonly=""
@@ -491,6 +503,17 @@ export const AgentConversationChatPanel = React.forwardRef<
 				</div>
 			) : (
 				<div className="px-2 py-3">
+					<TaskMessageDraftStatus
+						draft={messageDraft}
+						sendBlockedReason={sendBlockedReason}
+						showsSyncWarning
+						className="mb-2 px-1"
+					/>
+					{sendBlockedReason ? (
+						<p role="status" className="m-0 mb-2 px-1 text-[11px] leading-snug text-status-orange">
+							{sendBlockedReason}
+						</p>
+					) : null}
 					<AgentConversationChatComposer
 						taskId={taskId}
 						shortcutInputFocusHandleRef={composerShortcutInputFocusHandleRef}
@@ -503,7 +526,13 @@ export const AgentConversationChatPanel = React.forwardRef<
 						mode={mode}
 						onModeChange={handleModeChange}
 						showModeToggle={showComposerModeToggle}
-						canSend={canSend}
+						canSend={canSend && sendBlockedReason === null && messageDraft.conflictingText === null}
+						canEdit={canEdit}
+						onSendAfterAgentTurn={
+							sendBlockedReason === null && messageDraft.conflictingText === null
+								? handleSendDraftAfterAgentTurn
+								: undefined
+						}
 						canCancel={canCancel}
 						onSend={handleComposerSend}
 						onCancel={handleCancelTurn}

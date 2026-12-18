@@ -1,7 +1,7 @@
 // 管理结构化会话的消息列表、发送与取消。
 // It merges loaded history with streamed updates and guards against stale task
 // switches so chat surfaces can stay reactive without duplicating logic.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conversation-chat-runtime-actions";
 import type { RuntimeTaskChatMessage, RuntimeTaskImage, RuntimeTaskSessionMode } from "@/runtime/types";
 
@@ -22,7 +22,10 @@ interface UseAgentConversationChatSessionInput {
 
 interface UseAgentConversationChatSessionResult {
 	messages: AgentConversationChatMessage[];
+	// 正在发送，或消息列表还在加载。
 	isSending: boolean;
+	isSendInFlight: boolean;
+	showAcceptedMessage: (acceptedMessage: AgentConversationChatMessage | null) => void;
 	isCanceling: boolean;
 	error: string | null;
 	sendMessage: (
@@ -79,6 +82,10 @@ export function useAgentConversationChatSession({
 	const [isCanceling, setIsCanceling] = useState(false);
 	const [isLoading, setIsLoading] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+
+	// 请求返回时用户可能已切到另一张卡：结果只写给发起时的那一张。
+	const shownTaskIdRef = useRef(taskId);
+	shownTaskIdRef.current = taskId;
 
 	useEffect(() => {
 		setMessages([]);
@@ -181,11 +188,12 @@ export function useAgentConversationChatSession({
 					return false;
 				}
 				const sentMessage = result.chatMessage ?? null;
+				if (shownTaskIdRef.current !== taskId) return true;
 				if (sentMessage) {
 					setMessages((currentMessages) => upsertMessage(currentMessages, sentMessage));
 				} else if (onLoadMessages) {
 					const loadedMessages = await onLoadMessages(taskId);
-					setMessages(loadedMessages ?? []);
+					if (shownTaskIdRef.current === taskId) setMessages(loadedMessages ?? []);
 				}
 				return true;
 			} catch (sendError) {
@@ -199,9 +207,29 @@ export function useAgentConversationChatSession({
 		[onLoadMessages, onSendMessage, taskId],
 	);
 
+	// 经共享发送模块发出的消息由这里补进列表：有回显就直接显示，没有就重新读一次。
+	const showAcceptedMessage = useCallback(
+		(acceptedMessage: AgentConversationChatMessage | null) => {
+			if (shownTaskIdRef.current !== taskId) return;
+			if (acceptedMessage) {
+				setMessages((currentMessages) => upsertMessage(currentMessages, acceptedMessage));
+				return;
+			}
+			void onLoadMessages?.(taskId)
+				.then((loadedMessages) => {
+					if (loadedMessages && shownTaskIdRef.current === taskId)
+						setMessages((currentMessages) => mergeMessages(loadedMessages, currentMessages));
+				})
+				.catch(() => undefined);
+		},
+		[onLoadMessages, taskId],
+	);
+
 	return {
 		messages,
 		isSending: isSending || isLoading,
+		isSendInFlight: isSending,
+		showAcceptedMessage,
 		isCanceling,
 		error,
 		sendMessage,

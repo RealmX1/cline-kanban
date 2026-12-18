@@ -114,6 +114,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 | `docs/task-assistance-api-provider-routing.md` | 辅助 AI API 主备路由、冷却、图片兼容与项目归属分析 |
 | `docs/task-editor-floating-window-and-project-assignment.md` | 创建/Backlog 浮窗、迁移恢复、单轮分析 |
 | `docs/task-editor-creation-submission-recovery.md` / `docs/visited-task-navigation-history.md` | 新建提交恢复、跨项目访问历史导航 |
+| `docs/task-message-drafts-and-long-message-composer.md` | 任务消息草稿、长消息输入栏、发送去重与找回 |
 | `docs/task-creation-origin-metadata.md` / `docs/task-initial-prompt-structured-markup.md` | 创始来源推导、结构化 Markdown 正文与查证 |
 | `src/codex-native-session-control-host/` / `docs/codex-*.md` | Codex 控制宿主、单次重启参数、隔离存储、配置同步与 plugins |
 | `docs/remote-access-via-tailscale-serve.md` / `docs/terminal-io.md` | Tailscale 远程访问、终端 visibility 协议与 PTY/argv 安全 |

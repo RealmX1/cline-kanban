@@ -2,19 +2,28 @@
 // Keep panel-specific UI state here so the panel component can stay mostly
 // declarative and shared across detail and sidebar surfaces.
 
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveSessionFacets } from "@runtime-session-activity";
-import { useCallback, useState } from "react";
-
+import { useCallback, useEffect, useState } from "react";
 import type { AgentConversationChatActionResult } from "@/hooks/use-agent-conversation-chat-runtime-actions";
 import {
 	type AgentConversationChatMessage,
 	useAgentConversationChatSession,
 } from "@/hooks/use-agent-conversation-chat-session";
+import {
+	type TaskMessageDraftController,
+	type TaskMessageDraftTarget,
+	useTaskMessageDraft,
+} from "@/hooks/use-task-message-draft";
 import type { RuntimeTaskImage, RuntimeTaskSessionMode, RuntimeTaskSessionSummary } from "@/runtime/types";
+import { taskMessageDraftDelivery } from "@/state/task-message-draft-delivery";
+import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
 import { useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
 
 interface UseAgentConversationChatPanelControllerInput {
 	taskId: string;
+	// 给出时，文字存进按卡绑定的共享草稿并经共享发送模块送达；缺省（没有任务卡的宿主）只存在本组件里。
+	messageDraftTarget?: TaskMessageDraftTarget | null;
 	summary: RuntimeTaskSessionSummary | null;
 	taskColumnId?: string;
 	onSendMessage?: (
@@ -39,6 +48,9 @@ interface UseAgentConversationChatPanelControllerInput {
 interface UseAgentConversationChatPanelControllerResult {
 	draft: string;
 	setDraft: (draft: string) => void;
+	messageDraft: TaskMessageDraftController;
+	canEdit: boolean;
+	handleSendDraftAfterAgentTurn: (() => void) | undefined;
 	messages: AgentConversationChatMessage[];
 	error: string | null;
 	isSending: boolean;
@@ -56,6 +68,7 @@ interface UseAgentConversationChatPanelControllerResult {
 
 export function useAgentConversationChatPanelController({
 	taskId,
+	messageDraftTarget = null,
 	summary,
 	taskColumnId = "in_progress",
 	onSendMessage,
@@ -72,17 +85,38 @@ export function useAgentConversationChatPanelController({
 	showMoveToTrash = false,
 	showMoveToValidation = false,
 }: UseAgentConversationChatPanelControllerInput): UseAgentConversationChatPanelControllerResult {
-	const [draft, setDraft] = useState("");
+	const messageDraft = useTaskMessageDraft(messageDraftTarget);
+	const isDraftShared = messageDraftTarget !== null;
+	// 文字始终跟着它所属的会话：宿主换 taskId 时不会把上一张卡的内容带过来。
+	const [unsharedDraftByTaskId, setUnsharedDraftByTaskId] = useState<Readonly<Record<string, string>>>({});
+	const draft = isDraftShared ? messageDraft.text : (unsharedDraftByTaskId[taskId] ?? "");
+	const setSharedDraft = messageDraft.setText;
+	const setDraft = useCallback(
+		(text: string) => {
+			if (isDraftShared) setSharedDraft(text);
+			else setUnsharedDraftByTaskId((current) => ({ ...current, [taskId]: text }));
+		},
+		[isDraftShared, setSharedDraft, taskId],
+	);
 	const reviewWorkspaceSnapshot = useTaskWorkspaceSnapshotValue(taskId);
-	const { messages, isSending, isCanceling, error, sendMessage, cancelTurn } = useAgentConversationChatSession({
-		taskId,
-		onSendMessage,
-		onCancelTurn,
-		onLoadMessages,
-		incomingMessages,
-		incomingMessage,
-	});
+	const { messages, isSending, isSendInFlight, isCanceling, error, sendMessage, showAcceptedMessage, cancelTurn } =
+		useAgentConversationChatSession({
+			taskId,
+			onSendMessage,
+			onCancelTurn,
+			onLoadMessages,
+			incomingMessages,
+			incomingMessage,
+		});
 	const canSend = Boolean(onSendMessage) && !isSending && !isCanceling;
+	const canEdit = Boolean(onSendMessage) && !isSendInFlight;
+	const serializedDraftKey = messageDraftTarget ? serializeTaskMessageDraftKey(messageDraftTarget) : null;
+	useEffect(() => {
+		if (serializedDraftKey === null) return;
+		return taskMessageDraftDelivery.subscribeAccepted(({ key, chatMessage }) => {
+			if (serializeTaskMessageDraftKey(key) === serializedDraftKey) showAcceptedMessage(chatMessage);
+		});
+	}, [serializedDraftKey, showAcceptedMessage]);
 	// 旧 `state==="running"` → facet 真相源 turnOwner==="agent"（running 是 agent 回合唯一来源，严格等价）。
 	const isAgentTurn = summary ? resolveSessionFacets(summary).turnOwner === "agent" : false;
 	const canCancel = Boolean(onCancelTurn) && isAgentTurn && !isCanceling;
@@ -113,13 +147,15 @@ export function useAgentConversationChatPanelController({
 
 	const handleSendDraft = useCallback(
 		async (mode?: RuntimeTaskSessionMode, images?: RuntimeTaskImage[]): Promise<boolean> => {
+			// 带图片的消息不进共享草稿（草稿不存附件），沿用面板自己的直接发送。
+			if (isDraftShared && !images?.length) return messageDraft.send("immediate");
 			const sent = await handleSendText(draft, mode, images);
 			if (sent) {
 				setDraft("");
 			}
 			return sent;
 		},
-		[draft, handleSendText],
+		[draft, handleSendText, isDraftShared, messageDraft, setDraft],
 	);
 
 	const handleCancelTurn = useCallback(() => {
@@ -129,6 +165,13 @@ export function useAgentConversationChatPanelController({
 	return {
 		draft,
 		setDraft,
+		messageDraft,
+		canEdit,
+		// 排队投递不对其他实例开放。
+		handleSendDraftAfterAgentTurn:
+			messageDraftTarget && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(messageDraftTarget.workspaceId)
+				? () => void messageDraft.send("after_agent_turn")
+				: undefined,
 		messages,
 		error,
 		isSending,

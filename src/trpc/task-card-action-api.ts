@@ -106,6 +106,7 @@ import type {
 	finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone,
 	revokePostDeployVerificationDoneEntryAuthorizationAfterMoveIntoDoneFailed,
 } from "../deployment/post-deploy-verification-done-entry-gate";
+import { removeTaskFileExchangeDirectories } from "../file-exchange/file-exchange-storage-paths";
 import { assertSourceGitWorkingStateMatchesSnapshot } from "../independent-task-creation/git-working-state-snapshot";
 import { assertIndependentTaskSourceLandedBeforeInitialStart } from "../independent-task-creation/source-task-landing-gate";
 import type {
@@ -3382,6 +3383,11 @@ export function createTaskCardActionApi(
 					for (const taskId of deletedTaskIds) {
 						try {
 							await removeTaskScratchDirectory({ workspaceId: workspaceScope.workspaceId, taskId });
+						} catch {
+							// 收尾清理，best-effort。
+						}
+						try {
+							await removeTaskFileExchangeDirectories({ workspaceId: workspaceScope.workspaceId, taskId });
 						} catch {
 							// 收尾清理，best-effort。
 						}

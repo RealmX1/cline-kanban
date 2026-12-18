@@ -72,6 +72,7 @@ import { lockedFileSystem } from "../fs/locked-file-system";
 import { mirrorProgrammaticInjectionQueueTransitionsIntoInjectionLedger } from "./mirror-queued-programmatic-injection-outcomes-into-injection-ledger";
 import {
 	appendQueuedTaskPromptDeliveryHistoryRecords,
+	findQueuedTaskPromptDeliveryHistoryRecord,
 	resolveQueuedTaskPromptDeliveryHistoryArchiveReason,
 } from "./queued-task-prompt-delivery-history-archive";
 import { getThisRuntimeProcessInstanceId } from "./runtime-process-instance-heartbeat-registry";
@@ -742,12 +743,15 @@ export function collectQueuedTaskPromptDeliveryEntriesLeavingHotFile(
 	return leaving;
 }
 
+type MaybePromise<T> = T | Promise<T>;
+
 export async function updateWorkspaceQueuedTaskPromptDeliveriesUnderLock<TResult>(
 	workspaceId: string,
-	transform: (current: WorkspaceQueuedTaskPromptDeliverySnapshot) => {
+	// 可以异步：登记去重要在同一把锁里查归档，免得条目恰好在查询与写入之间离开热文件。
+	transform: (current: WorkspaceQueuedTaskPromptDeliverySnapshot) => MaybePromise<{
 		next: WorkspaceQueuedTaskPromptDeliverySnapshot;
 		result: TResult;
-	},
+	}>,
 	nowEpochMs: number,
 	quarantineDiscriminator: string,
 ): Promise<{ snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot; result: TResult }> {
@@ -755,7 +759,7 @@ export async function updateWorkspaceQueuedTaskPromptDeliveriesUnderLock<TResult
 	const { before, after, result } = await lockedFileSystem.withLock({ path: queuePath, type: "file" }, async () => {
 		await assertWorkspaceBackgroundStateWritesAreAllowed(workspaceId);
 		const currentRead = await readWorkspaceQueuedTaskPromptDeliveryFile(workspaceId);
-		const { next, result } = transform(currentRead.snapshot);
+		const { next, result } = await transform(currentRead.snapshot);
 		if (next === currentRead.snapshot) return { before: currentRead.snapshot, after: currentRead.snapshot, result };
 		if (currentRead.filePresentButUnreadable)
 			await quarantineUnreadableQueueFileBeforeOverwrite(queuePath, nowEpochMs, quarantineDiscriminator);
@@ -806,6 +810,7 @@ export async function mutateWorkspaceQueuedTaskPromptDeliveries(
 
 // 同上，另报出本次变更**在锁内**新建的条目（入队、失败重排）。同 id 重发、满额被拒都原样返回快照，这里就是空数组——
 // 调用方据此判断「这次是不是一条新的投递意图」，不必事后拿快照猜（同毫秒的重发会骗过按时间戳猜的判据）。
+// 同 id 的那条已归档时快照里也找不到它，单独报出来，免得被当成满额被拒。
 export async function mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCreatedQueueEntries(
 	workspaceId: string,
 	mutation: QueuedTaskPromptDeliveryMutation,
@@ -813,10 +818,21 @@ export async function mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCre
 ): Promise<{
 	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot;
 	newlyCreatedQueueEntries: QueuedTaskPromptDeliveryEntry[];
+	isReplayOfArchivedQueueEntry: boolean;
 }> {
+	let isReplayOfArchivedQueueEntry = false;
 	const { snapshot, result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		workspaceId,
-		(current) => {
+		async (current) => {
+			// 同一标识已经结案并归档：这是迟到的重发，再排一次就会送达两遍。
+			if (
+				mutation.kind === "enqueue_prompt_for_delivery_after_current_turn" &&
+				!getTaskEntries(current, mutation.taskId).some((entry) => entry.queueEntryId === mutation.queueEntryId) &&
+				(await findQueuedTaskPromptDeliveryHistoryRecord(workspaceId, mutation.taskId, mutation.queueEntryId))
+			) {
+				isReplayOfArchivedQueueEntry = true;
+				return { next: current, result: [] };
+			}
 			const next = applyQueuedTaskPromptDeliveryMutation(current, mutation, nowEpochMs);
 			const queueEntryIdsBeforeMutation = new Set(
 				(current.entriesByTaskId[mutation.taskId] ?? []).map((entry) => entry.queueEntryId),
@@ -831,7 +847,7 @@ export async function mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCre
 		nowEpochMs,
 		mutation.kind,
 	);
-	return { snapshot, newlyCreatedQueueEntries: result };
+	return { snapshot, newlyCreatedQueueEntries: result, isReplayOfArchivedQueueEntry };
 }
 
 // ── dispatcher 专用原子操作 ────────────────────────────────────────────────

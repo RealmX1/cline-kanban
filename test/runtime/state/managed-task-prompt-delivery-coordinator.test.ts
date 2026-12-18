@@ -66,6 +66,44 @@ afterEach(async () => {
 });
 
 describe("所有主动投递使用统一记录", () => {
+	// 4c0ba：断线的浏览器可能隔很久才用同一标识重试，那时原记录已归档。
+	it("真人消息的记录归档后，同一标识再来仍认出是同一条，不再登记也不再排队", async () => {
+		const registration = {
+			workspaceId: "workspace",
+			taskId: "session-1",
+			text: "只该送达一次",
+			origin: { messageType: "human_message" as const },
+			deliveryRequestId: "draft-message-1",
+		};
+		const { handle } = await beginManagedTaskPromptDelivery(registration);
+		await handle.settle({ status: "delivered_and_submit_confirmed", reason: null });
+		const readHotIds = async () =>
+			((await readWorkspaceQueuedTaskPromptDeliverySnapshot("workspace")).entriesByTaskId["session-1"] ?? []).map(
+				(entry) => entry.queueEntryId,
+			);
+		await mutateWorkspaceQueuedTaskPromptDeliveries("workspace", {
+			kind: "dismiss_settled_queued_prompt_delivery",
+			taskId: "session-1",
+			queueEntryId: "draft-message-1",
+		});
+		expect(await readHotIds()).toEqual([]);
+
+		expect(await beginManagedTaskPromptDelivery(registration)).toMatchObject({
+			newlyRegistered: false,
+			entry: { queueEntryId: "draft-message-1", deliveryState: "settled_delivered" },
+		});
+		await expect(beginManagedTaskPromptDelivery({ ...registration, text: "换了内容" })).rejects.toThrow(
+			"投递标识已用于其他消息",
+		);
+		await mutateWorkspaceQueuedTaskPromptDeliveries("workspace", {
+			kind: "enqueue_prompt_for_delivery_after_current_turn",
+			taskId: "session-1",
+			queueEntryId: "draft-message-1",
+			text: "只该送达一次",
+		});
+		expect(await readHotIds()).toEqual([]);
+	});
+
 	it("重启从账本补核写入前撤下，Queue 保留取消回执和原因", async () => {
 		const { entry } = await beginManagedTaskPromptDelivery({
 			workspaceId: "workspace",

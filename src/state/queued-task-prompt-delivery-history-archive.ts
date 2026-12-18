@@ -106,6 +106,35 @@ function compareNewestFirst(left: QueuedTaskPromptDeliveryHistoryRecord, right: 
 	return rightAt - leftAt || (right.entry.queueEntryId < left.entry.queueEntryId ? -1 : 1);
 }
 
+// 按投递标识找一条归档记录，供登记时去重；同一标识以最后一次归档为准。
+export async function findQueuedTaskPromptDeliveryHistoryRecord(
+	workspaceId: string,
+	taskId: string,
+	queueEntryId: string,
+): Promise<QueuedTaskPromptDeliveryHistoryRecord | null> {
+	let raw: string;
+	try {
+		raw = await readFile(getQueuedTaskPromptDeliveryHistoryArchivePath(workspaceId, taskId), "utf8");
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return null;
+		throw error;
+	}
+	const serializedQueueEntryId = JSON.stringify(queueEntryId);
+	// 先按文字筛行再解析：归档含全文，逐行解析整份历史太贵。
+	for (const line of raw.split("\n").reverse()) {
+		if (!line.includes(serializedQueueEntryId)) continue;
+		let parsedJson: unknown;
+		try {
+			parsedJson = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const parsed = queuedTaskPromptDeliveryHistoryRecordSchema.safeParse(parsedJson);
+		if (parsed.success && parsed.data.entry.queueEntryId === queueEntryId) return parsed.data;
+	}
+	return null;
+}
+
 // 读一个任务的归档，新到旧分页。坏行跳过（不让一行损坏挡住整段历史）；同一 queueEntryId 以最后一次归档为准。
 export async function readQueuedTaskPromptDeliveryHistoryPage(input: {
 	workspaceId: string;

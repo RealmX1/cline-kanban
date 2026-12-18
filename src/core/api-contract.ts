@@ -1,5 +1,6 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
 export * from "./claude-account-usage-monitor-contract";
+export * from "./device-account-usage-contract";
 
 import { z } from "zod";
 import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
@@ -6744,6 +6745,89 @@ export const globalMarkdownDraftDeleteResultSchema = z.discriminatedUnion("statu
 	z.object({ status: z.literal("deleted") }),
 	z.object({ status: z.literal("conflict"), currentDraft: globalMarkdownDraftSchema }),
 ]);
+
+// ── 任务消息草稿（写给某张卡某个会话、还没确认送达的文字）──────────────────────────
+//
+// 每个「项目 + 任务 + 卡片创建时间 + 会话」一份文档，存在浏览器正在连接的这台实例上（其他设备上的卡也一样，
+// 此时 workspaceId 是带实例限定的 ID，只作数据，绝不拼进路径）。服务端只做带版本号的比较后写入，不解释内容；
+// 两处都改过时由浏览器做三方合并，见 web-ui/src/state/task-message-draft-document-merge.ts。
+export const TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH = 500_000;
+// 待确认消息达到这个数就不能再点发送。
+export const TASK_MESSAGE_DRAFT_MAX_OUTGOING_MESSAGES = 20;
+// 存储上限留得更宽：几台设备各自离线发过之后合并到一起，不能因为超过上面那个数就存不进去。
+const TASK_MESSAGE_DRAFT_MAX_STORED_OUTGOING_MESSAGES = 200;
+export const TASK_MESSAGE_DRAFT_TITLE_MAX_LENGTH = 400;
+export const TASK_MESSAGE_DRAFT_NOTE_MAX_LENGTH = 2_000;
+
+export const taskMessageDraftKeySchema = z.object({
+	workspaceId: z.string().min(1).max(400),
+	taskId: z.string().min(1).max(400),
+	// 同一短 ID 删除后重建是另一张卡，草稿不得跟过去。
+	taskCreatedAtEpochMs: z.number(),
+	conversationSessionId: z.string().min(1).max(400),
+});
+export type TaskMessageDraftKey = z.infer<typeof taskMessageDraftKeySchema>;
+
+// 用户已点发送、尚未确认送达的消息。deliveryRequestId 同时是投递标识：立即发送时是 deliveryRequestId，
+// 本轮结束后发时是 queueEntryId。重试沿用它，所属实例按它去重。
+export const taskMessageDraftOutgoingMessageSchema = z.object({
+	deliveryRequestId: z.string().min(1).max(200),
+	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
+	strategy: z.enum(["immediate", "after_agent_turn"]),
+	submittedAtEpochMs: z.number(),
+	// submitting：请求还没拿到答复；accepted：所属实例已受理，等送达证据；outcome_unknown：可能已送达，等用户决定；
+	// not_delivered：确定没送达，但输入框里放不下，先留在列表里等用户放回。
+	phase: z.enum(["submitting", "accepted", "outcome_unknown", "not_delivered"]),
+	note: z.string().max(TASK_MESSAGE_DRAFT_NOTE_MAX_LENGTH).nullable(),
+});
+export type TaskMessageDraftOutgoingMessage = z.infer<typeof taskMessageDraftOutgoingMessageSchema>;
+
+export const taskMessageDraftLastDispatchSchema = z.object({
+	kind: z.enum(["message_delivered", "task_created"]),
+	dispatchedAtEpochMs: z.number(),
+	textPreview: z.string().max(200),
+});
+export type TaskMessageDraftLastDispatch = z.infer<typeof taskMessageDraftLastDispatchSchema>;
+
+export const taskMessageDraftContentSchema = z.object({
+	// 找回入口在卡片不在当前取景时仍要显示名称，所以随草稿留一份快照。
+	taskTitle: z.string().max(TASK_MESSAGE_DRAFT_TITLE_MAX_LENGTH),
+	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
+	outgoingMessages: z
+		.array(taskMessageDraftOutgoingMessageSchema)
+		.max(TASK_MESSAGE_DRAFT_MAX_STORED_OUTGOING_MESSAGES),
+	lastDispatch: taskMessageDraftLastDispatchSchema.nullable(),
+});
+export type TaskMessageDraftContent = z.infer<typeof taskMessageDraftContentSchema>;
+
+export const taskMessageDraftDocumentSchema = taskMessageDraftKeySchema.extend({
+	...taskMessageDraftContentSchema.shape,
+	version: z.number().int().positive(),
+	updatedAtEpochMs: z.number(),
+	// 最近一次写入者给的标识：响应丢失后重试时，浏览器据此认出这一版就是自己写的，不误报冲突。
+	lastSaveId: z.string().min(1).max(200),
+});
+export type TaskMessageDraftDocument = z.infer<typeof taskMessageDraftDocumentSchema>;
+
+export const taskMessageDraftListRequestSchema = z.object({ knownRevision: z.string().optional() });
+export const taskMessageDraftListResponseSchema = z.object({
+	revision: z.string(),
+	// null = 与 knownRevision 相比没有变化。
+	documents: z.array(taskMessageDraftDocumentSchema).nullable(),
+});
+export const taskMessageDraftSaveRequestSchema = z.object({
+	key: taskMessageDraftKeySchema,
+	content: taskMessageDraftContentSchema,
+	// 0 = 以为服务端还没有这份草稿。
+	expectedVersion: z.number().int().nonnegative(),
+	saveId: z.string().min(1).max(200),
+});
+export type TaskMessageDraftSaveRequest = z.infer<typeof taskMessageDraftSaveRequestSchema>;
+export const taskMessageDraftSaveResponseSchema = z.discriminatedUnion("status", [
+	z.object({ status: z.literal("saved"), document: taskMessageDraftDocumentSchema }),
+	z.object({ status: z.literal("conflict"), currentDocument: taskMessageDraftDocumentSchema.nullable() }),
+]);
+export type TaskMessageDraftSaveResponse = z.infer<typeof taskMessageDraftSaveResponseSchema>;
 
 export const storedPromptLibraryEntrySchema = z.object({
 	id: z.string(),

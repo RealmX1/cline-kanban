@@ -3006,6 +3006,130 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).not.toHaveBeenCalled();
 	});
 
+	// 4c0ba：用户在任务页点发送、普通主会话却已不在跑。点发送就是要它收到，所以先唤醒再投递；
+	// 手动停止、已结案和从没启动过的会话仍不唤醒，并把原因直接告诉用户。
+	it.each([
+		{ label: "空闲回收", summary: {}, column: "review", stopped: false, expectedError: null },
+		{
+			label: "Kanban 重启后没有回收记录",
+			summary: { agentSessionRuntimeReclamationOutcome: undefined },
+			column: "in_progress",
+			stopped: false,
+			expectedError: null,
+		},
+		{
+			label: "回收时停在待答问题上",
+			summary: { userTurnKind: "question" as const },
+			column: "review",
+			stopped: false,
+			expectedError: null,
+		},
+		{ label: "手动停止", summary: {}, column: "review", stopped: true, expectedError: "手动停止" },
+		{ label: "已结案", summary: {}, column: "trash", stopped: false, expectedError: "已结案" },
+		{
+			label: "从没启动过",
+			summary: { startedAt: null, runtimeSessionIncarnationId: undefined },
+			column: "in_progress",
+			stopped: false,
+			expectedError: "还没有启动过",
+		},
+		{
+			label: "启动过，重启对账后只剩运行代际",
+			summary: { startedAt: null },
+			column: "in_progress",
+			stopped: false,
+			expectedError: null,
+		},
+		{
+			label: "启动过，重启对账后只剩卡上的启动记录",
+			summary: { startedAt: null, runtimeSessionIncarnationId: undefined },
+			card: { mostRecentlyLaunchedAgentSessionAgentId: "claude" },
+			column: "in_progress",
+			stopped: false,
+			expectedError: null,
+		},
+	])("真人消息发往不在跑的主会话：$label", async ({ summary, card, column, stopped, expectedError }) => {
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [{ id: column, cards: [{ id: "task-1", agentId: "claude", ...card }] }],
+		});
+		let currentSummary = createSummary({
+			agentId: "claude",
+			pid: null,
+			startedAt: 1,
+			state: "awaiting_review",
+			reviewReason: "hook",
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+			runtimeSessionIncarnationId: "reclaimed-incarnation",
+			agentSessionRuntimeReclamationOutcome: {
+				runtimeSessionIncarnationId: "reclaimed-incarnation",
+				sessionTransport: "pty_terminal",
+				reclamationTrigger: "response_generation_grace_period_expired",
+				attemptedAt: 1,
+				completedAt: 2,
+				rootProcessExitConfirmed: true,
+				descendantProcessesExitConfirmed: true,
+				survivingDescendantPids: [],
+				usedForcefulEscalation: false,
+				releasedResources: ["pty"],
+				failureReason: null,
+				nextRetryAt: null,
+			},
+			...summary,
+		});
+		const terminalManager = {
+			listSummaries: () => [],
+			stopTaskSession: vi.fn(() => currentSummary),
+			getSummary: vi.fn(() => currentSummary),
+			resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery: vi.fn(async () => {
+				currentSummary = createSummary({
+					agentId: "claude",
+					turnOwner: "user",
+					liveness: "live",
+					userTurnKind: "review",
+				});
+				return true;
+			}),
+			submitTaskChatInputWhenReady: vi.fn(() => (currentSummary.liveness === "live" ? currentSummary : null)),
+		};
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		// 停止记录按任务持久化，用例之间先恢复成未停止。
+		await api.recordExplicitTaskConversationSessionStart(scope, "task-1");
+		if (stopped) await api.stopTaskSession(scope, { taskId: "task-1" });
+
+		const response = await api.sendTaskChatMessage(
+			scope,
+			{ taskId: "task-1", text: "接着做下一步", deliveryRequestId: "draft-1" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+		);
+
+		if (expectedError === null) {
+			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).toHaveBeenCalledWith(
+				"task-1",
+				"pending_user_decision_answer_delivery_wake",
+				expect.any(Function),
+			);
+			expect(response).toMatchObject({ ok: true });
+			expect(terminalManager.submitTaskChatInputWhenReady).toHaveBeenCalledWith(
+				"task-1",
+				"接着做下一步",
+				expect.anything(),
+			);
+		} else {
+			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).not.toHaveBeenCalled();
+			expect(response).toMatchObject({ ok: false, error: expect.stringContaining(expectedError) });
+		}
+	});
+
 	// 2026-12-01 RVF：唤醒在 closure 锁内核过 Stop 之后、进程启动之前，用户按了 Stop——启动前回调必须拦下。
 	it("程序化唤醒准备期间到达的显式 Stop 取消本次启动", async () => {
 		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
@@ -5507,6 +5631,34 @@ describe("createRuntimeApi task prompt delivery queue", () => {
 		);
 		expect(replay.ok).toBe(true);
 		expect(replay.enqueueRefusedBecauseQueueCapacityIsExhausted).toBeUndefined();
+	});
+
+	// 4c0ba：早已送达并归档的那条迟到重发，不能因为此刻队列满了就说没排上，否则用户会换个标识再发一遍。
+	it("队列满时，已归档条目的同标识重发仍算受理", async () => {
+		const scope = createQueueWorkspaceScope();
+		const api = createQueueApi(scope, createDispatcherDouble());
+		const mutate = (mutation: Parameters<typeof api.mutateTaskPromptDeliveryQueue>[1]["mutation"]) =>
+			api.mutateTaskPromptDeliveryQueue(
+				scope as never,
+				{ mutation },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+			);
+		const enqueue = (queueEntryId: string) =>
+			mutate({
+				kind: "enqueue_prompt_for_delivery_after_current_turn",
+				taskId: "task-1",
+				queueEntryId,
+				text: queueEntryId,
+			});
+		await enqueue("archived");
+		await mutate({ kind: "cancel_queued_prompt_delivery", taskId: "task-1", queueEntryId: "archived" });
+		await mutate({ kind: "dismiss_settled_queued_prompt_delivery", taskId: "task-1", queueEntryId: "archived" });
+		for (let index = 0; index < MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_TASK; index += 1) await enqueue(`q${index}`);
+
+		const replay = await enqueue("archived");
+		expect(replay.ok).toBe(true);
+		expect(replay.enqueueRefusedBecauseQueueCapacityIsExhausted).toBeUndefined();
+		expect(replay.queue?.entriesByTaskId["task-1"]?.map((entry) => entry.queueEntryId)).not.toContain("archived");
 	});
 
 	// dd2db T2：人排条目也是一次「请求向会话投递消息」，按请求证据记 message 事件；只有本次真的新建了条目才算新意图。

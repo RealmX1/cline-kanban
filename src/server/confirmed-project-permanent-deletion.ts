@@ -16,6 +16,7 @@ import type {
 	RuntimeTaskWorktreeMode,
 } from "../core/api-contract";
 import { isSessionInActiveTurn, resolveSessionFacets } from "../core/session-activity";
+import { removeWorkspaceFileExchangeDirectories } from "../file-exchange/file-exchange-storage-paths";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import {
 	getWorkspaceDirectoryPath,
@@ -624,6 +625,12 @@ export function createConfirmedProjectPermanentDeletionService(
 
 			try {
 				await removeWorkspaceTaskScratchDirectory(input.projectId);
+			} catch {
+				// 收尾清理，best-effort。
+			}
+
+			try {
+				await removeWorkspaceFileExchangeDirectories(input.projectId);
 			} catch {
 				// 收尾清理，best-effort。
 			}

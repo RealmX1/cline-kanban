@@ -52,6 +52,12 @@ import {
 	assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer,
 	resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock,
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import {
+	KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV,
+	KANBAN_TASK_INBOX_DIR_ENV,
+	KANBAN_TASK_OUTBOX_DIR_ENV,
+} from "../file-exchange/file-exchange-contract";
+import { ensureTaskFileExchangeDirectories } from "../file-exchange/file-exchange-storage-paths";
 import { reconcileAntigravityUserQuestionTranscriptForTask } from "../server/antigravity-user-question-transcript-reconciliation";
 import { reconcileCodexUserQuestionTranscriptForTask } from "../server/codex-user-question-transcript-reconciliation";
 import { buildTaskLongRunningProgressSnapshot } from "../server/task-long-running-progress-aggregator";
@@ -188,6 +194,7 @@ import {
 	type ReclaimedTaskSessionDeliveryWakeCause,
 	resolvePriorAgentConversationResumptionPolicy,
 } from "../core/prior-agent-conversation-resumption";
+import { describeHumanMessageSessionWakeFailure } from "../core/programmatic-message-session-wake-failure-description";
 import { buildQueuedProgrammaticInjectionQueueEntryId } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
 import { buildRuntimeQueuedTaskPromptDeliveryProjection } from "../core/queued-task-prompt-delivery-projection";
 import {
@@ -1323,7 +1330,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		taskId: string,
 		sessionEligibilityMode: ProgrammaticMessageDeliveryWakeSessionEligibilityMode = "clean_inactivity_reclamation",
 	): Promise<InactivityReclaimedTaskSessionProgrammaticWakeOutcome> => {
-		const wakeCause = "programmatic_task_message_delivery_wake" as const;
+		// 真人消息沿用答案投递的成因（人刚做出动作，可清自动重启熔断计数），与协作会话的真人消息一致。
+		const wakeCause: ReclaimedTaskSessionDeliveryWakeCause =
+			sessionEligibilityMode === "any_non_live_session_on_human_message"
+				? "pending_user_decision_answer_delivery_wake"
+				: "programmatic_task_message_delivery_wake";
 		const readSummary = async () => {
 			const acp = await deps.getScopedAcpTaskSessionService(workspaceScope);
 			const terminal = await deps.getScopedTerminalManager(workspaceScope);
@@ -1400,6 +1411,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch:
 								hostCard !== null &&
 								isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(hostCard, summary),
+							hostCardRecordsMainSessionLaunch:
+								hostCard !== null &&
+								summary.taskId === resolveMainTaskConversationSessionId(hostCard) &&
+								!isTaskCardMainSessionNeverSuccessfullyLaunched(hostCard, summary),
 						},
 					);
 					if (!eligibility.eligible) {
@@ -1413,7 +1428,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					}
 					const assertWakeStillAllowedBeforeAgentProcessLaunch = async () => {
 						const reason = await resolveTaskLevelIneligibility(hostTaskId);
-						if (reason) throw new Error(`程序化消息唤醒在进程启动前取消：${reason}`);
+						if (reason) throw new Error(`消息唤醒在进程启动前取消：${reason}`);
 					};
 					let woken = false;
 					let wakeError: unknown = null;
@@ -5228,6 +5243,34 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					if (currentSummary && resolveSessionFacets(currentSummary).liveness !== "live")
 						await wakeTaskSessionForProgrammaticMessage("clean_inactivity_reclamation");
 				}
+				// 真人消息发往不在跑的普通主会话（典型是空闲回收）：用户点了发送就先唤醒再投递。没有任务卡的会话
+				// （home agent）沿用自己的启动路径，不在这里处理。唤醒不成也照旧往下走：同一标识若早已送达，
+				// 由投递登记认出来，不会误报失败。
+				let humanMessageSessionWakeFailure: string | null = null;
+				if (input.source == null) {
+					const [acpService, terminalManager] = await Promise.all([
+						deps.getScopedAcpTaskSessionService(workspaceScope),
+						deps.getScopedTerminalManager(workspaceScope),
+					]);
+					const currentSummary =
+						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId) ?? null;
+					const hostTaskId = currentSummary?.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId;
+					if (
+						(!currentSummary || resolveSessionFacets(currentSummary).liveness !== "live") &&
+						findWorkspaceBoardCard(board, hostTaskId)
+					) {
+						const wake = await wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(
+							workspaceScope,
+							input.taskId,
+							"any_non_live_session_on_human_message",
+						);
+						humanMessageSessionWakeFailure = describeHumanMessageSessionWakeFailure(wake);
+						if (wake.outcome === "failed")
+							logAgentSessionRetentionWarning(
+								`human-task-message-session-wake-failed workspaceId=${workspaceScope.workspaceId} taskId=${input.taskId} reason=${wake.error}`,
+							);
+					}
+				}
 				taskChatSendResponse = await sendTaskChatMessageAcrossSessionTransports(
 					{
 						recordManagedTaskPromptDeliveries: deps.recordManagedTaskPromptDeliveries,
@@ -5262,6 +5305,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}
 				if (programmaticMessageSessionWake)
 					taskChatSendResponse = { ...taskChatSendResponse, programmaticMessageSessionWake };
+				if (!taskChatSendResponse.ok && humanMessageSessionWakeFailure)
+					taskChatSendResponse = { ...taskChatSendResponse, error: humanMessageSessionWakeFailure };
 				return taskChatSendResponse;
 			} finally {
 				recordTaskMessageDeliveryRequestedIntoTaskConversationSessionWithoutBlocking({
@@ -5569,8 +5614,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								mutation.queueEntryId,
 							)) ?? null)
 						: null;
-				const { snapshot: queue, newlyCreatedQueueEntries } =
-					await mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCreatedQueueEntries(workspaceId, mutation);
+				const {
+					snapshot: queue,
+					newlyCreatedQueueEntries,
+					isReplayOfArchivedQueueEntry,
+				} = await mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCreatedQueueEntries(workspaceId, mutation);
 				const taskEntries = queue.entriesByTaskId[mutation.taskId] ?? [];
 				// 入队 / 重排被拒与幂等重发在快照上长得一样（都是原样返回），只能事后按「那条在不在」+「满没满」分辨。
 				const expectedNewQueueEntryId =
@@ -5581,6 +5629,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							: null;
 				const enqueueRefusedBecauseQueueCapacityIsExhausted =
 					expectedNewQueueEntryId !== null &&
+					!isReplayOfArchivedQueueEntry &&
 					!taskEntries.some((entry) => entry.queueEntryId === expectedNewQueueEntryId) &&
 					isQueuedTaskPromptDeliveryQueueCapacityExhaustedForTask(queue, mutation.taskId);
 				// dd2db T2：人排条目也是一次投递请求。只有锁内真的新建了条目才是新意图（同 id 重发、满额被拒都不算）。
@@ -5740,6 +5789,22 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							taskId: body.workspaceTaskId,
 						}).catch(() => null)
 					: null;
+				const fileExchangeDirs = body.workspaceTaskId
+					? await ensureTaskFileExchangeDirectories({
+							workspaceId: workspaceScope.workspaceId,
+							taskId: body.workspaceTaskId,
+						}).catch(() => null)
+					: null;
+				const shellEnv: Record<string, string> = {
+					...(scratchDirectoryPath ? { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } : {}),
+					...(fileExchangeDirs
+						? {
+								[KANBAN_TASK_INBOX_DIR_ENV]: fileExchangeDirs.inboxDir,
+								[KANBAN_TASK_OUTBOX_DIR_ENV]: fileExchangeDirs.outboxDir,
+								[KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV]: fileExchangeDirs.outboxDir,
+							}
+						: {}),
+				};
 				const summary = await terminalManager.startShellSession({
 					taskId: body.taskId,
 					cwd: shellCwd,
@@ -5747,7 +5812,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					rows: body.rows,
 					binary: shell.binary,
 					args: shell.args,
-					...(scratchDirectoryPath ? { env: { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } } : {}),
+					...(Object.keys(shellEnv).length > 0 ? { env: shellEnv } : {}),
 				});
 				return {
 					ok: true,

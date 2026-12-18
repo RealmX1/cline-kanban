@@ -79,6 +79,8 @@ import {
 	consumePendingOpenTaskProgressWorkbenchIntent,
 	OPEN_TASK_PROGRESS_WORKBENCH_EVENT,
 } from "@/components/task-long-running-progress-preview-button";
+import { OtherSessionTaskMessageDraftNotice } from "@/components/task-message-draft/other-session-task-message-draft-notice";
+import { TaskMessageComposer } from "@/components/task-message-draft/task-message-composer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
@@ -103,6 +105,7 @@ import { MobileFocusViewIdleCollapseControllerProvider } from "@/hooks/use-mobil
 import type { StoredPrompt } from "@/hooks/use-prompt-library";
 import { useQueuedTaskPromptDeliveryQueueController } from "@/hooks/use-queued-task-prompt-delivery-queue-controller";
 import { useQueuedTaskPromptDeliveryRestartReminder } from "@/hooks/use-queued-task-prompt-delivery-restart-reminder";
+import type { TaskMessageDraftTarget } from "@/hooks/use-task-message-draft";
 import { useTaskVisualizationArtifacts } from "@/hooks/use-task-visualization-artifacts";
 import type { TaskWorkbenchModule } from "@/resize/focus-view-desktop-panel-arrangement";
 import { ResizableBottomPane } from "@/resize/resizable-bottom-pane";
@@ -134,6 +137,7 @@ import type {
 	RuntimeWorkspaceChangesMode,
 } from "@/runtime/types";
 import { useRuntimeWorkspaceChanges } from "@/runtime/use-runtime-workspace-changes";
+import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceStateVersionValue } from "@/stores/workspace-metadata-store";
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import { stashTerminalInputBoxToPromptLibrary } from "@/terminal/terminal-input-box-stash-shortcut";
@@ -1237,6 +1241,25 @@ export function CardDetailView({
 		taskPeerInstanceOwnershipTransfer: selection.card.taskPeerInstanceOwnershipTransfer,
 		mainSessionSummary: mainTaskSessionSummaryForLaunchHistory,
 	});
+	const messageDraftTarget = useMemo<TaskMessageDraftTarget | null>(
+		() =>
+			currentProjectId
+				? {
+						workspaceId: currentProjectId,
+						taskId: selection.card.id,
+						taskCreatedAtEpochMs: selection.card.createdAt,
+						conversationSessionId: selectedTaskConversationSessionId,
+						taskTitle: selection.card.title,
+					}
+				: null,
+		[
+			currentProjectId,
+			selection.card.id,
+			selection.card.createdAt,
+			selection.card.title,
+			selectedTaskConversationSessionId,
+		],
+	);
 	const activeTaskConversationSessionSummary =
 		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card)
 			? (resolveMainTaskConversationSessionSummary(selection.card, taskSessions) ?? sessionSummary ?? null)
@@ -1956,6 +1979,21 @@ export function CardDetailView({
 		!(gitHistoryPanel && !isMobile) &&
 		!(isMobile && visibleMobileTab !== "chat") &&
 		!(!isMobile && isDiffExpanded);
+	const isTaskMessageComposerColumn =
+		selection.column.id === "in_progress" || selection.column.id === "review" || selection.column.id === "validation";
+	// 未开始的卡上也可能有侧会话在跑，那个会话照常能收消息。
+	const isSelectedConversationSessionLive =
+		activeTaskConversationSessionSummary !== null &&
+		resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "live";
+	const messageSendBlockedReason = isMovedOutTaskReadOnly
+		? "任务已迁到另一台设备，请在那边发送"
+		: isDoneTaskReadOnly
+			? "任务已结案，重新打开后才能发送"
+			: isPeerInstanceReadOnlyGrant
+				? "这台设备只给了只读权限，不能发送"
+				: isTaskMessageComposerColumn || isSelectedConversationSessionLive
+					? null
+					: "任务还没开始，启动后才能发送";
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -1982,6 +2020,7 @@ export function CardDetailView({
 		<AgentConversationChatPanel
 			ref={agentConversationChatPanelRef}
 			taskId={selectedTaskConversationSessionId}
+			messageDraftTarget={messageDraftTarget}
 			agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
 			summary={activeTaskConversationSessionSummary}
 			// 会话面板由多种传输形态共用，面板内部据此决定是否显示 Cline 专属的 provider/模型控件。
@@ -2039,6 +2078,7 @@ export function CardDetailView({
 			// 不传 exploratoryFindings 时消息项不出该 affordance。聊天内锚 chip 已休眠：不传 resolver。
 			exploratoryFindings={exploratoryFindings}
 			turnProjection={conversationSessionTurnProjection.projection}
+			sendBlockedReason={messageSendBlockedReason}
 			isReadOnly={isPeerInstanceWriteDisabled}
 			readOnlyNotice={isPeerInstanceWriteDisabled ? peerPermissionModeNoticeText : null}
 			readOnlyNoticeAction={
@@ -2311,6 +2351,34 @@ export function CardDetailView({
 				/>
 			) : null}
 			{agentSessionContent}
+			{messageDraftTarget ? (
+				<OtherSessionTaskMessageDraftNotice
+					target={messageDraftTarget}
+					onSelectConversationSession={setSelectedTaskConversationSessionId}
+				/>
+			) : null}
+			{/* ACP 会话面板自带输入框，用的是同一份草稿；其余形态（终端、只读转录、已结案、其他设备暂时不可写）在这里给输入栏。 */}
+			{messageDraftTarget &&
+			effectiveTaskConversationSessionAgentId !== "cline" &&
+			(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled) ? (
+				<TaskMessageComposer
+					key={serializeTaskMessageDraftKey(messageDraftTarget)}
+					target={messageDraftTarget}
+					sendBlockedReason={messageSendBlockedReason}
+					isShownOnlyWithUnsentContent={isDoneTaskReadOnly || !isTaskMessageComposerColumn}
+					isAgentTurnRunning={
+						owningPeerKanbanInstance === null &&
+						activeTaskConversationSessionSummary !== null &&
+						resolveSessionFacets(activeTaskConversationSessionSummary).turnOwner === "agent" &&
+						resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "live"
+					}
+					terminalInputBoxOccupiedNotice={
+						activeTaskConversationSessionSummary?.terminalDeliveryContention?.inputBoxHasUncommittedText
+							? "终端输入框里有还没提交的内容，先不写入，免得混在一起。可以在终端里发出它，或按 Ctrl+C 清掉"
+							: null
+					}
+				/>
+			) : null}
 		</div>
 	);
 

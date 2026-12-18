@@ -20,6 +20,20 @@ const WEEKLY_WINDOW_MINUTES = 10_080;
 const SESSION_WINDOW_MINUTES = 300;
 const MAX_AGY_STDOUT_BYTES = 2 * 1024 * 1024;
 
+// 只提取可公开的错误分类。JSON 错误和 stderr 可能含令牌、账号及完整命令。
+function usageFailureKind(message: string) {
+	if (/ENOENT|agy: (command )?not found|cli_unavailable/i.test(message)) return "cli_unavailable";
+	if (
+		/not (logged|signed) in|please (log|sign) in|run [`'"]?agy login|unauthenticated|login required|missing_credentials/i.test(
+			message,
+		)
+	)
+		return "missing_credentials";
+	if (/(?:^\s*|(?:http|code|status|error)["':=\s]+)429\b|rate[ _-]?limit|resource_exhausted/i.test(message))
+		return "rate_limited";
+	return null;
+}
+
 function runAgySubprocessWithAbortCleanup(
 	binary: string,
 	args: readonly string[],
@@ -61,7 +75,7 @@ function runAgySubprocessWithAbortCleanup(
 			}
 			const killTimer = setTimeout(() => {
 				try {
-					if (!child.killed) {
+					if (child.exitCode === null && child.signalCode === null) {
 						child.kill("SIGKILL");
 					}
 				} catch {
@@ -103,9 +117,13 @@ function runAgySubprocessWithAbortCleanup(
 			if (code === 0) {
 				finish({ ok: true, stdout, stderr });
 			} else {
+				const kind =
+					code === 127
+						? "cli_unavailable"
+						: (usageFailureKind(stderr) ?? usageFailureKind(stdout) ?? "usage_unavailable");
 				finish({
 					ok: false,
-					error: new Error(`agy usage exited with code ${code ?? "null"}: ${stderr.trim()}`),
+					error: new Error(`agy usage exited with code ${code ?? "null"}: ${kind}`),
 				});
 			}
 		});
@@ -120,48 +138,56 @@ export function resetAntigravityUsageUnsupportedLatchForTests(): void {
 
 /**
  * F12：统一计算本机 Antigravity 账号指纹（探针与多设备选主共用同一真源），
- * 优先从 ~/.gemini/antigravity-cli/auth.json 或 oauth 缓存提取权威账号邮箱/ID，缺省时统一哈希。
+ * 优先使用 agy 自己的登录记录。没有可确认的身份时，主机兜底指纹只用于选主，不能标记共用。
  */
 export function resolveAntigravityAccountIdentity(): {
 	accountFingerprint: string;
 	hasLocalAccountFile: boolean;
+	canShareIdentity: boolean;
+	maskedEmail: string | null;
 } {
-	const candidatePaths = [
-		join(homedir(), ".gemini", "antigravity-cli", "auth.json"),
-		join(homedir(), ".gemini", "antigravity-cli", "settings.json"),
-		join(homedir(), ".gemini", "oauth_creds.json"),
-	];
+	const nativeAccount = join(homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
+	const legacyAccount = join(homedir(), ".gemini", "antigravity-cli", "auth.json");
+	// 原生记录存在但无法识别时，不把其他 Gemini 客户端或旧配置的账号套给当前读数。
+	const candidatePaths = existsSync(nativeAccount)
+		? [nativeAccount]
+		: [
+				legacyAccount,
+				join(homedir(), ".gemini", "antigravity-cli", "settings.json"),
+				join(homedir(), ".gemini", "oauth_creds.json"),
+			];
 	let foundReadableCredentialFile = false;
 	for (const candidatePath of candidatePaths) {
 		if (!existsSync(candidatePath)) {
 			continue;
 		}
 		try {
+			// 兼容预测服务原来的选主指纹，设备共享不得采用设置文件和其他 Gemini 客户端的身份。
+			const canShareIdentity = candidatePath === nativeAccount || candidatePath === legacyAccount;
 			const raw = JSON.parse(readFileSync(candidatePath, "utf8")) as Record<string, unknown>;
 			if (typeof raw === "object" && raw !== null && Object.keys(raw).length > 0) {
 				foundReadableCredentialFile = true;
 			}
 			// R14：统一归一化邮箱字段（email / accountEmail / account_email / userEmail）和账号 ID 字段，
 			// 杜绝同一账号因字段名不同在跨设备间产生不同指纹。
-			for (const emailField of ["email", "accountEmail", "account_email", "userEmail"]) {
-				if (typeof raw[emailField] === "string" && raw[emailField].trim().length > 0) {
-					return {
-						accountFingerprint: computeSubscriptionAccountFingerprint(
-							"antigravity",
-							`email:${raw[emailField].trim().toLowerCase()}`,
-						),
-						hasLocalAccountFile: true,
-					};
-				}
-			}
 			const account = asRecord(raw.account) ?? asRecord(raw.user);
-			if (typeof account?.email === "string" && account.email.trim().length > 0) {
+			const email = [
+				raw.id_token_email,
+				raw.email,
+				raw.accountEmail,
+				raw.account_email,
+				raw.userEmail,
+				account?.email,
+			]
+				.map(readString)
+				.find((value) => value && /^[^@\s]+@[\w.-]+$/u.test(value))
+				?.toLowerCase();
+			if (email) {
 				return {
-					accountFingerprint: computeSubscriptionAccountFingerprint(
-						"antigravity",
-						`email:${account.email.trim().toLowerCase()}`,
-					),
+					accountFingerprint: computeSubscriptionAccountFingerprint("antigravity", `email:${email}`),
 					hasLocalAccountFile: true,
+					canShareIdentity,
+					maskedEmail: canShareIdentity ? email.replace(/^(.).*@/u, "$1***@").slice(0, 254) : null,
 				};
 			}
 			for (const idField of ["accountId", "account_id"]) {
@@ -172,6 +198,8 @@ export function resolveAntigravityAccountIdentity(): {
 							`account-id:${raw[idField].trim().toLowerCase()}`,
 						),
 						hasLocalAccountFile: true,
+						canShareIdentity,
+						maskedEmail: null,
 					};
 				}
 			}
@@ -187,6 +215,8 @@ export function resolveAntigravityAccountIdentity(): {
 			`unidentified-local:${hostname()}:${homedir()}`,
 		),
 		hasLocalAccountFile: foundReadableCredentialFile,
+		canShareIdentity: false,
+		maskedEmail: null,
 	};
 }
 
@@ -225,7 +255,7 @@ function slugifyPoolId(name: string): string {
 
 function extractGroupsArray(value: unknown): unknown[] | null {
 	const root = asRecord(value);
-	if (!root) {
+	if (!root || root.error || /^(error|failed|failure)$/i.test(readString(root.status) ?? "")) {
 		return null;
 	}
 	// 形态 A：`agy usage --json` 直接返回 `{ groups: [...] }` 或 `{ data: { groups: [...] } }`
@@ -283,6 +313,7 @@ export function doesAntigravityStdoutIndicateBillableModelTurn(stdout: string): 
 
 export function parseAntigravityUsageJson(input: {
 	payload: unknown;
+	forDeviceDisplay?: boolean;
 	sampledAtEpochMs: number;
 	samplingInstanceId: string;
 	accountFingerprint: string;
@@ -297,12 +328,13 @@ export function parseAntigravityUsageJson(input: {
 		const groupRecord = asRecord(rawGroup);
 		const groupName = readString(groupRecord?.name);
 		const rawBuckets = Array.isArray(groupRecord?.buckets) ? groupRecord.buckets : [];
-		if (!groupName || rawBuckets.length === 0) {
+		if (!groupName || (!input.forDeviceDisplay && rawBuckets.length === 0)) {
 			continue;
 		}
 		let topWindow: SubscriptionQuotaWindowSnapshot | null = null;
 		let secondaryWindow: SubscriptionQuotaWindowSnapshot | null = null;
 		const intermediateWindows: SubscriptionQuotaWindowSnapshot[] = [];
+		let hasEnabledBucket = false;
 
 		for (const rawBucketEntry of rawBuckets) {
 			const bucket = asRecord(rawBucketEntry);
@@ -313,6 +345,7 @@ export function parseAntigravityUsageJson(input: {
 			if (bucket.disabled === true) {
 				continue;
 			}
+			hasEnabledBucket = true;
 			const remainingFraction = bucket.remaining_fraction ?? bucket.remainingFraction;
 			if (typeof remainingFraction !== "number" || !Number.isFinite(remainingFraction)) {
 				continue;
@@ -325,6 +358,7 @@ export function parseAntigravityUsageJson(input: {
 			const resetsAtEpochMs = parseIsoEpochMs(bucket.reset_time ?? bucket.resetTime);
 
 			if (windowTag === "weekly") {
+				if (input.forDeviceDisplay && topWindow && topWindow.usedPercent >= usedPercent) continue;
 				topWindow = {
 					windowId: bucketId,
 					label: `${groupName} · ${bucketLabel}`,
@@ -336,6 +370,7 @@ export function parseAntigravityUsageJson(input: {
 					resetDescription: resetsAtEpochMs !== null ? new Date(resetsAtEpochMs).toISOString() : null,
 				};
 			} else if (windowTag === "5h") {
+				if (input.forDeviceDisplay && secondaryWindow && secondaryWindow.usedPercent >= usedPercent) continue;
 				secondaryWindow = {
 					windowId: bucketId,
 					label: `${groupName} · ${bucketLabel}`,
@@ -360,7 +395,12 @@ export function parseAntigravityUsageJson(input: {
 			}
 		}
 
-		if (topWindow || secondaryWindow || intermediateWindows.length > 0) {
+		if (
+			topWindow ||
+			secondaryWindow ||
+			intermediateWindows.length > 0 ||
+			(input.forDeviceDisplay && (hasEnabledBucket || rawBuckets.length === 0))
+		) {
 			pools.push({
 				poolId: slugifyPoolId(groupName),
 				poolLabel: groupName,
@@ -377,7 +417,7 @@ export function parseAntigravityUsageJson(input: {
 		}
 	}
 
-	if (pools.length === 0) {
+	if (pools.length === 0 && !input.forDeviceDisplay) {
 		return null;
 	}
 
@@ -394,6 +434,7 @@ export function parseAntigravityUsageJson(input: {
 
 export function parseAntigravityUsageStdout(input: {
 	stdout: string;
+	forDeviceDisplay?: boolean;
 	sampledAtEpochMs: number;
 	samplingInstanceId: string;
 	accountFingerprint: string;
@@ -408,25 +449,28 @@ export function parseAntigravityUsageStdout(input: {
 	} catch {
 		// fall through to line-by-line scan
 	}
+	let empty: SubscriptionQuotaRawAccountObservation | null = null;
 	for (const line of input.stdout.split("\n")) {
 		const trimmed = line.trim();
 		if (!trimmed.startsWith("{")) {
 			continue;
 		}
 		try {
-			const parsed = parseAntigravityUsageJson({ ...input, payload: JSON.parse(trimmed) as unknown });
-			if (parsed) {
-				return parsed;
-			}
+			const payload = JSON.parse(trimmed) as unknown;
+			const parsed = parseAntigravityUsageJson({ ...input, payload });
+			if (parsed?.pools.length) return parsed;
+			if (parsed || asRecord(payload)?.error || asRecord(payload)?.status) empty = parsed;
 		} catch {
 			// continue scanning
 		}
 	}
-	return null;
+	return empty;
 }
 
 export interface ProbeAntigravityQuotaOptions {
 	agyBinary?: string;
+	/** 设备展示保留用量缺失的模型组，预测服务仍只接收有读数的池。 */
+	forDeviceDisplay?: boolean;
 	samplingInstanceId: string;
 	runCommand?: (
 		binary: string,
@@ -475,7 +519,7 @@ export async function probeAntigravityQuotaReadOnly(
 	const runner = options.runCommand ?? runAgySubprocessWithAbortCleanup;
 
 	try {
-		const { stdout } = await runner(binary, ["usage", "--json"], AGY_USAGE_TIMEOUT_MS, options.signal);
+		const { stdout, stderr } = await runner(binary, ["usage", "--json"], AGY_USAGE_TIMEOUT_MS, options.signal);
 		if (doesAntigravityStdoutIndicateBillableModelTurn(stdout)) {
 			antigravityUsageUnsupportedLatched = true;
 			return {
@@ -504,6 +548,7 @@ export async function probeAntigravityQuotaReadOnly(
 		}
 		const parsed = parseAntigravityUsageStdout({
 			stdout,
+			forDeviceDisplay: options.forDeviceDisplay,
 			sampledAtEpochMs: nowEpochMs,
 			samplingInstanceId: options.samplingInstanceId,
 			accountFingerprint,
@@ -527,7 +572,7 @@ export async function probeAntigravityQuotaReadOnly(
 						overflowBalance: null,
 						status: "error",
 						error: "无法解析 agy usage --json 输出。",
-						failureKind: "parse",
+						failureKind: usageFailureKind(stdout) ?? usageFailureKind(stderr) ?? "parse",
 						retryAtEpochMs: null,
 					},
 				],
@@ -536,8 +581,7 @@ export async function probeAntigravityQuotaReadOnly(
 		return parsed;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		const isMissing = /ENOENT|not found/i.test(message);
-		const isRateLimited = /429|rate.?limit/i.test(message);
+		const failureKind = usageFailureKind(message) ?? "usage_unavailable";
 		return {
 			providerId: "antigravity",
 			accountFingerprint,
@@ -554,9 +598,9 @@ export async function probeAntigravityQuotaReadOnly(
 					intermediateWindows: [],
 					resetCredits: [],
 					overflowBalance: null,
-					status: isMissing ? "unavailable" : "error",
+					status: failureKind === "cli_unavailable" ? "unavailable" : "error",
 					error: message,
-					failureKind: isMissing ? "cli_unavailable" : isRateLimited ? "rate_limited" : "usage_unavailable",
+					failureKind,
 					retryAtEpochMs: null,
 				},
 			],
