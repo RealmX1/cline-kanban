@@ -16,7 +16,7 @@ export async function publicationApprovalMode(path: string) {
 	};
 	const mode = await read("publicationApproval");
 	const hasKey = (await read("publisherKey")) !== null;
-	if (mode === null) return hasKey ? "signature" : "prompt";
+	if (mode === null) return hasKey ? "signature" : "none";
 	if (hasKey && (mode === "none" || mode === "prompt"))
 		throw new Error("项目已配置独立发布公钥，不能同时启用非签名模式。");
 	if (mode === "prompt" || mode === "none" || mode === "signature") return mode;

@@ -8,6 +8,7 @@ import { readRefOid } from "./git-refs";
 import { digest, fetchPublicMain, publicDestination, publicGitEnv, publicMainRef } from "./public-first";
 import { publicationApprovalMode, publicationDigest } from "./publication-approval";
 import { inspectPublication } from "./publication-check";
+import { recordPublicMainNotice } from "./publication-notices";
 import { refreshLocalBaseFromPublicRemote } from "./refresh";
 
 type SyncAction =
@@ -130,20 +131,27 @@ async function syncLocked(path: string, ref: string, action: SyncAction, confirm
 	const base = await fetchPublicMain(path, ref);
 	if (!base && action.mode === "publish")
 		throw new Error("无法核对远端，发布未执行。保留已有候选，联网后重新 prepare。");
+	if (action.mode !== "absorb" && (await git(path, ["status", "--porcelain=v1"])))
+		throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
+	let noticeRecorded: boolean | undefined;
 	if (base) {
 		for (const entry of current) {
-			if (await contains(path, base, entry.oid)) await git(path, ["update-ref", "-d", entry.name, entry.oid]);
-			else if (action.mode !== "absorb" && !(await contains(path, head, entry.oid)))
+			if (await contains(path, base, entry.oid)) {
+				// 上一轮推送后断线，重新获取的主线现在能证明已接收此前的待发布提交。
+				if ((entry.oid === head || action.mode === "absorb") && !entry.name.includes("/offline/"))
+					noticeRecorded = await recordPublicMainNotice(path, ref, entry.oid);
+				await git(path, ["update-ref", "-d", entry.name, entry.oid]);
+			} else if (action.mode !== "absorb" && !(await contains(path, head, entry.oid)))
 				throw new Error(`仍有不在 HEAD 上的待发布提交 ${entry.oid}，请先核对。`);
 		}
 		if ((await contains(path, base, head)) && action.mode !== "absorb") {
 			if (await git(path, ["status", "--porcelain=v1"])) throw new Error("提交已进入远端，工作树仍有未提交修改。");
-			return { outcome: "integrated" as const, candidate: head, base };
+			return { outcome: "integrated" as const, candidate: head, base, noticeRecorded };
 		}
 	}
 	if (action.mode === "absorb") {
 		if (!base) throw new Error("无法取得远端基线，未吸收。");
-		return { outcome: "absorbed" as const, candidate: await integrate(path, head, base), base };
+		return { outcome: "absorbed" as const, candidate: await integrate(path, head, base), base, noticeRecorded };
 	}
 	if (await git(path, ["status", "--porcelain=v1"])) throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
 	const candidate = base && action.mode === "prepare" ? await integrate(path, head, base) : head;
@@ -211,7 +219,12 @@ async function syncLocked(path: string, ref: string, action: SyncAction, confirm
 	for (const entry of await pendingEntries(path, prefix)) {
 		if (await contains(path, observed, entry.oid)) await git(path, ["update-ref", "-d", entry.name, entry.oid]);
 	}
-	return { outcome: "integrated" as const, candidate, base: observed };
+	return {
+		outcome: "integrated" as const,
+		candidate,
+		base: observed,
+		noticeRecorded: await recordPublicMainNotice(path, ref, candidate),
+	};
 }
 
 export async function syncTask(

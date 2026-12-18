@@ -3518,7 +3518,7 @@ const publicMainCliProcedure = workspaceProcedure.use(({ ctx, next }) => {
 // 两种 CLI 都须证明待发布引用对应该任务的独立工作树。普通终端还须从该目录发起。
 async function matchesPublicMainWorktree(
 	ctx: RuntimeTrpcContextWithWorkspaceScope,
-	{ taskId, gitDirectoryHash }: PublicMainScope,
+	{ taskId, gitDirectoryHash }: Pick<PublicMainScope, "taskId" | "gitDirectoryHash">,
 	unboundWorkingDirectory: string | null | undefined,
 ) {
 	const result = await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, { taskId });
@@ -3533,13 +3533,15 @@ async function matchesPublicMainWorktree(
 		return false;
 	try {
 		const expected = await realpath(getTaskWorktreePath(ctx.workspaceScope.workspacePath, taskId));
-		if (
-			unboundWorkingDirectory !== undefined &&
-			(!unboundWorkingDirectory ||
-				!isAbsolute(unboundWorkingDirectory) ||
-				(await realpath(unboundWorkingDirectory)) !== expected)
-		)
-			return false;
+		if (unboundWorkingDirectory !== undefined) {
+			if (!unboundWorkingDirectory || !isAbsolute(unboundWorkingDirectory)) return false;
+			if ((await realpath(unboundWorkingDirectory)) !== expected) {
+				const root = await runGit(unboundWorkingDirectory, ["rev-parse", "--show-toplevel"], {
+					env: publicGitEnv(),
+				});
+				if (!root.ok || !root.stdout || (await realpath(root.stdout)) !== expected) return false;
+			}
+		}
 		const args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
 		const [repo, worktree] = await Promise.all([
 			runGit(ctx.workspaceScope.workspacePath, args, { env: publicGitEnv() }),
@@ -3559,6 +3561,30 @@ async function matchesPublicMainWorktree(
 }
 
 const runtimeApplicationWorkspaceProcedureRouter = t.router({
+	// 免确认只省去人工操作。推送前始终核对真实卡片、分支及工作树，广播不能写入通告。
+	checkPublicMainTask: publicMainCliProcedure
+		.input(
+			publicMainScopeSchema
+				.pick({ taskId: true, gitDirectoryHash: true })
+				.extend({ refresh: z.boolean().optional() }),
+		)
+		.output(z.boolean())
+		.mutation(async ({ ctx, input }) => {
+			if (
+				(ctx.boundTaskId && ctx.boundTaskId !== input.taskId) ||
+				!(await matchesPublicMainWorktree(
+					ctx,
+					input,
+					ctx.boundTaskId ? undefined : (ctx.cliWorkingDirectory ?? null),
+				))
+			)
+				throw new TRPCError({ code: "FORBIDDEN", message: "请核对交回任务的项目、主线和工作树。" });
+			if (input.refresh) {
+				if (!ctx.broadcastPublicMainConfirmations) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+				ctx.broadcastPublicMainConfirmations();
+			}
+			return true;
+		}),
 	requestPublicMainConfirmation: publicMainCliProcedure
 		.input(publicMainScopeSchema)
 		.output(z.string().uuid())

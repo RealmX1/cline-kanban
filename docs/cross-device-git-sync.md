@@ -17,11 +17,13 @@ kanban cross-device-sync public-first --enable-v1 <fingerprint> --legacy-writers
 
 ### 在任务工作树中交回
 
-只允许从独立任务工作树发起。**一次网页确认只批准把同一个仓库、同一起点、同一批提交写入公开 origin/main。** 公开后所有能读这个仓库的人都能看到代码、提交说明和作者信息。拉取、开新任务、单向吸收和各设备部署均不触发这次确认。生产分支、Release 和打标签另行处理。
+只允许从独立任务工作树发起。**所有启用 Public-first 的项目都默认在通过授权和验证后直接推送到 origin/main，无需额外点击。** 已经显式配置弹窗或独立签名时维持原选择。 公开后所有能读这个仓库的人都能看到代码、提交说明和作者信息。拉取、开新任务、单向吸收和各设备部署均不触发这次确认。生产分支、Release 和打标签另行处理。
 
-### 哪个页面会弹窗
+远端确认已包含新提交后，在本机 Git 共享目录按仓库保留最近三条主线接收通告，只含提交 SHA 和时间，向看板及在线配对设备同步。推送前先经绑定的运行实例核对任务和工作树。断线后重新准备时若远端已包含本任务未结候选，可补记通告。铃铛中展示最近三项，不增加待办、不发起确认或交棒。重复核对同一提交不会再次发布通告。实时刷新失败时返回 `refresh_pending`，下次项目列表刷新仍可读取。本机通告写入失败时返回 `unconfirmed`。两种情况都以 Git 核验结果为准，无需重推。推送成功不代表某台设备已经部署。
 
-1. 默认 prompt 模式下，本机看板网页和已获得代用户操作权限（act_as_user）的配对看板都能从顶部铃铛处理请求。手机浏览器也可以操作。请求始终由准备推送的设备核对。
+### 选择网页确认时，哪个页面会弹窗
+
+1. 显式设置 prompt 后，本机看板网页和已获得代用户操作权限（act_as_user）的配对看板都能从顶部铃铛处理请求。手机浏览器也可以操作。请求始终由准备推送的设备核对。
 2. 只有**最近操作的前台页面**有机会自动弹窗。页面须可见、有焦点，并在最近 5 分钟发生过真实点击、触摸、键盘输入或滚轮操作。刷新数据和单纯获得焦点不算操作。参选时仅随待办查询发送距上次操作的时间间隔和本次页面加载的随机标识，不发送输入内容。
 3. 首个符合条件的查询到达后，所属实例等 5 秒收集其他设备的查询，排除已知断线的请求。按接收时刻减去操作间隔估算最近一次操作，相同时先到者优先。网络延迟可能影响排序，超过 5 秒才到达的页面只显示置顶通知。每项请求最多选一个页面，重读不会重复弹窗。无页面符合条件、获选页失焦或请求已发出超过 60 秒时，保留置顶通知。回到前台不会补弹。
 4. 弹窗列出设备、任务、仓库、区间、总提交数和最近至多 100 个提交的标题与作者。60 秒未处理、页面转入后台或点击「稍后处理」时自动弹窗收起。其他页面保留同一条置顶通知。手动打开后可慢慢核对。普通通知的全部已读和清空操作都不会处理该请求。
@@ -35,8 +37,8 @@ kanban cross-device-sync public-first --enable-v1 <fingerprint> --legacy-writers
 
 | 命令 | 生效行为 |
 | --- | --- |
-| `git config --local kanban.crossDeviceSync.publicationApproval prompt` | 看板弹窗，未配置模式和发布公钥时的默认值 |
-| `git config --local kanban.crossDeviceSync.publicationApproval none` | 免签且免弹窗，仅在受信任项目上明确启用。仍须通过授权流程、候选验证、内容扫描与快进核验 |
+| `git config --local kanban.crossDeviceSync.publicationApproval prompt` | 看板弹窗，只批准本次仓库、起点与候选范围 |
+| `git config --local kanban.crossDeviceSync.publicationApproval none` | 免签且免弹窗。未配置模式和发布公钥时的默认值。仍须通过授权流程、候选验证、内容扫描与快进核验 |
 | `git config --local kanban.crossDeviceSync.publicationApproval signature` | 独立发布者签名。已配置发布公钥且未选模式的项目沿用此行为 |
 
 ```sh
@@ -47,7 +49,7 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 
 1. absorb 只吸收，保留原 SHA 和 detached 状态。Git 不能无损快进工作树或存在合并冲突时手动处理，再重试。
 2. prepare 吸收并列出区间、提交和确认摘要。核对所有提交及身份，在固定候选上完成项目验证并取得该范围的公开授权。扫描涵盖中间提交、路径、内容、作者及提交者，无法读取、二进制、私有地址和非公开邮箱等均会拦截。只接受 GitHub noreply 或保留的示例邮箱。固定公开基线中同路径、同模式的相同文本文件及测试原样保留的路径夹具可复用。新增或复制到其他路径的内容仍须检查。规则有误报与漏报可能，须人工审阅完整范围。
-3. 在网页核对目标、区间和验证结果。等待确认时不占用主线锁。请在已登记的任务工作树根目录执行。需要长时间等待时，使用能够持续运行的前台或受管后台执行。CLI 自身默认最多等待 24 小时，外层命令超时可提前终止。CLI 失联时会清除请求，运行实例重启后需要重新发起。网页确认只表示决定已交付，最终结果以 CLI 核实的远端包含关系为准。免签模式无需这一步。签名模式需管理员以 `git config --local kanban.crossDeviceSync.publisherKey "$(cat publisher-public.pem)"` 设置 EC 或 RSA 公钥（SPKI PEM），发布命令增加 `--approve-publication <signature>`。由工作 Agent 无法访问私钥的独立发布者核对后签名。approval 为 `kanban-publication-v1`、已绑定的完整远端引用、base、candidate 四行以 LF 连接、无末尾换行的 SHA-256 小写十六进制摘要。签名方应独立重算并比对。对这 64 个 ASCII 字符签名，例如在隔离签名环境执行 `printf %s "$approval" | openssl dgst -sha256 -sign publisher-private.pem | openssl base64 -A`。只把输出的签名交给调用者。
+3. 仅在 prompt 模式下，在网页核对目标、区间和验证结果。等待确认时不占用主线锁。人工终端请从已登记的任务工作树或其子目录执行，工作树外的 `--repo` 不能替代发起目录的归属核验。需要长时间等待时，使用能够持续运行的前台或受管后台执行。CLI 自身默认最多等待 24 小时，外层命令超时可提前终止。CLI 失联时会清除请求，运行实例重启后需要重新发起。网页确认只表示决定已交付，最终结果以 CLI 核实的远端包含关系为准。免签模式无需这一步。签名模式需管理员以 `git config --local kanban.crossDeviceSync.publisherKey "$(cat publisher-public.pem)"` 设置 EC 或 RSA 公钥（SPKI PEM），发布命令增加 `--approve-publication <signature>`。由工作 Agent 无法访问私钥的独立发布者核对后签名。approval 为 `kanban-publication-v1`、已绑定的完整远端引用、base、candidate 四行以 LF 连接、无末尾换行的 SHA-256 小写十六进制摘要。签名方应独立重算并比对。对这 64 个 ASCII 字符签名，例如在隔离签名环境执行 `printf %s "$approval" | openssl dgst -sha256 -sign publisher-private.pem | openssl base64 -A`。只把输出的签名交给调用者。
 4. publish 核对已验证的 candidate 和项目确认方式。命令重新检查历史、工作树和目标，证明是快进后以预期旧值为条件只更新 main。远端抢先前进时重新 prepare 并验证，不能复用旧摘要。
 5. 断网时检查 outcome。pending 表示本机 `refs/kanban-pending/` 引用保护候选，保留工作树。重启后在原工作树重新 prepare，若远端已包含提交则直接确认 integrated。若决定不发布或已改写提交，执行 `kanban cross-device-sync sync-task cancel --candidate <完整旧 SHA>`。取消会归档原引用以保留对象。进程意外退出后若仍有本机锁，先核对持有者和在途操作。
 

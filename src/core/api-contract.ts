@@ -2922,6 +2922,15 @@ export type PublicMainConfirmation = z.infer<typeof publicMainConfirmationSchema
 
 export const runtimeProjectSummarySchema = z.object({
 	publicMainConfirmationRevision: z.string().optional(),
+	recentPublicMainPublications: z
+		.array(
+			z.object({
+				candidate: z.string().regex(/^[a-f0-9]{40}$/),
+				triggeredAt: z.number().int().nonnegative(),
+			}),
+		)
+		.max(3)
+		.optional(),
 	id: z.string(),
 	path: z.string(),
 	name: z.string(),

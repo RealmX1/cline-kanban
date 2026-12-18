@@ -28,7 +28,13 @@ import {
 	GREEN_ATTESTATION_NOTES_REF,
 	syncNotesWithCoordinationRemote,
 } from "../cross-device-sync/notes";
-import { enablePublicFirst, publicDestination, publicMainRef } from "../cross-device-sync/public-first";
+import {
+	digest,
+	enablePublicFirst,
+	publicDestination,
+	publicGitEnv,
+	publicMainRef,
+} from "../cross-device-sync/public-first";
 import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote } from "../cross-device-sync/refresh";
 import { syncTask } from "../cross-device-sync/task-sync";
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
@@ -113,15 +119,23 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 				},
 			) =>
 				runCrossDeviceSyncCommand(async () => {
-					const path = resolve(options.repo ?? process.cwd());
+					const cwd = resolve(options.repo ?? process.cwd());
+					const root = await runGit(cwd, ["rev-parse", "--show-toplevel"], { env: publicGitEnv() });
+					if (!root.ok || !root.stdout) throw new Error("无法定位任务工作树。");
+					const path = await realpath(root.stdout);
 					const identity = await resolveRepositoryGitIdentity(path);
 					if (!identity || identity.isMainWorktree) throw new Error("sync-task 只允许在独立任务工作树中运行。");
 					if (mode === "cancel" && options.candidate)
 						return syncTask(path, { mode, candidate: options.candidate });
-					if (mode === "absorb" || mode === "prepare") return syncTask(path, { mode });
+					if (mode === "absorb" || mode === "prepare") {
+						const prepared = await syncTask(path, { mode });
+						if (prepared.outcome !== "integrated" && prepared.outcome !== "absorbed") return prepared;
+						return refreshPublicationNotice(path, prepared);
+					}
 					if (mode !== "publish" || !options.validated)
 						throw new Error("仅允许 absorb、prepare、指定候选的 cancel 或带验证和授权的 publish。");
-					return syncTask(
+					const task = await checkPublicationTask(path);
+					const result = await syncTask(
 						path,
 						{
 							mode,
@@ -130,7 +144,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							expectedApprovalMode: options.expectedApprovalMode,
 						},
 						async (scope) => {
-							const { taskId, workspaceId } = await resolvePublicationTask(path);
+							const { taskId, workspaceId } = task;
 							const client = createRuntimeTrpcClient(workspaceId, {
 								requestTimeoutMs: 65_000,
 								retryWhileKanbanRuntimeRestarts: false,
@@ -150,6 +164,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							return false;
 						},
 					);
+					return result.outcome === "integrated" ? refreshPublicationNotice(path, result, task) : result;
 				}),
 		);
 
@@ -512,6 +527,37 @@ async function ensureDeployImpactNotesFollowRewrites(repoPath: string): Promise<
 	await runGit(repoPath, ["config", "--local", "--add", "notes.rewriteRef", DEPLOY_IMPACT_NOTES_REF]);
 }
 
+// 通告已在本机留存。刷新不参与交回判定，实时服务离线时下次项目刷新仍能读取。
+async function refreshPublicationNotice<T extends { noticeRecorded?: boolean }>(
+	path: string,
+	result: T,
+	task?: { taskId: string; workspaceId: string },
+) {
+	if (result.noticeRecorded === undefined) return result;
+	if (!result.noticeRecorded) return { ...result, notificationStatus: "unconfirmed" };
+	const live = await checkPublicationTask(path, true, task).catch(() => null);
+	return { ...result, notificationStatus: live ? "recorded" : "refresh_pending" };
+}
+
+async function checkPublicationTask(path: string, refresh = false, task?: { taskId: string; workspaceId: string }) {
+	const binding = task ?? (await resolvePublicationTask(path));
+	const gitDirectory = await runGit(path, ["rev-parse", "--absolute-git-dir"], { env: publicGitEnv() });
+	if (!gitDirectory.ok || !gitDirectory.stdout) throw new Error("无法核对任务工作树。");
+	const client = createRuntimeTrpcClient(binding.workspaceId, {
+		requestTimeoutMs: 3_000,
+		retryWhileKanbanRuntimeRestarts: false,
+	});
+	if (
+		!(await client.workspace.checkPublicMainTask.mutate({
+			taskId: binding.taskId,
+			gitDirectoryHash: digest(gitDirectory.stdout),
+			refresh,
+		}))
+	)
+		throw new Error("无法核实交回任务。");
+	return binding;
+}
+
 async function resolvePublicationTask(path: string) {
 	const taskId = process.env.KANBAN_TASK_ID?.trim();
 	const boundWorkspaceId = process.env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim();
@@ -526,7 +572,10 @@ async function resolvePublicationTask(path: string) {
 		return { taskId, workspaceId };
 	}
 	// 人工终端没有 Agent 环境。按已登记卡片的规范路径匹配，不能只用目录名推断身份。
-	const state = await createRuntimeTrpcClient(workspaceId).workspace.getState.query();
+	const state = await createRuntimeTrpcClient(workspaceId, {
+		requestTimeoutMs: 3_000,
+		retryWhileKanbanRuntimeRestarts: false,
+	}).workspace.getState.query();
 	const root = await realpath(path);
 	const candidates = state.board.columns
 		.filter((column) => column.id !== "trash")

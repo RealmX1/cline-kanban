@@ -152,6 +152,22 @@ describe("公开推送确认", () => {
 		await act(async () => button.click());
 	};
 
+	it("已发布通告直接来自配对项目，既不计待办也不发送确认查询", async () => {
+		await render([
+			{
+				...remote,
+				publicMainConfirmationRevision: undefined,
+				recentPublicMainPublications: [{ candidate: first.candidate, triggeredAt: Date.now() }],
+			},
+		]);
+		expect(dialog()).toBeNull();
+		await click("通知");
+		expect(document.body.textContent).toContain(`已推送到 origin/main · ${first.candidate.slice(0, 12)}`);
+		expect(document.body.textContent).toContain("项目 · 电脑");
+		expect(list).not.toHaveBeenCalled();
+		expect(decide).not.toHaveBeenCalled();
+	});
+
 	it("首帧与页面 nonce 签发并发时等签发完成，跨实例读取和确认各用独立请求", async () => {
 		const pending = deferred<string>();
 		issue.mockReturnValueOnce(pending.promise);

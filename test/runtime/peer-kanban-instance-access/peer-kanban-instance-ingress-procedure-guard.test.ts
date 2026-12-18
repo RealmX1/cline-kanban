@@ -149,6 +149,42 @@ describe("公开主线的待审明细与决定", () => {
 		return { cwd, read, input: { ...scope, gitDirectoryHash } };
 	}
 
+	it("默认免确认仍在推送前核实所属任务，通知刷新不能写入任意提交", async () => {
+		const { context } = withApprovals(null);
+		const { cwd, input, read } = await prepareTaskWorktree(context);
+		const caller = runtimeAppRouter.createCaller(context).workspace;
+		const binding = { taskId: input.taskId, gitDirectoryHash: input.gitDirectoryHash };
+		const invoke = () => caller.checkPublicMainTask(binding);
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		const env: Record<string, string> = {
+			KANBAN_TASK_ID: scope.taskId,
+			KANBAN_HOOK_WORKSPACE_ID: workspace.workspaceId,
+		};
+		context.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader = {
+			cliActorClaimsRequestHeaderStatus: "present",
+			claims: {
+				claimedEnvironmentVariableValuesByName: env,
+				invokingProcessWorkingDirectory: cwd,
+				invokingKanbanCliCodeVersion: "test",
+			},
+		};
+		expect(await invoke()).toBe(true);
+		expect(context.broadcastPublicMainConfirmations).not.toHaveBeenCalled();
+		expect(await caller.checkPublicMainTask({ ...binding, refresh: true })).toBe(true);
+		expect(context.broadcastPublicMainConfirmations).toHaveBeenCalledOnce();
+		env.KANBAN_TASK_ID = "other";
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_TASK_ID = scope.taskId;
+		read.mockResolvedValueOnce({
+			taskCardLookupOutcome: "task_card_found_on_workspace_board",
+			taskCardSnapshot: {
+				taskCard: { id: scope.taskId, worktreeMode: "branch", baseRef: "release" },
+				boardColumnIdContainingTaskCard: "in_progress",
+			},
+		});
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+	});
+
 	it("真实的列表 POST 兼容旧版空体与不参选页面的 JSON，保留校验并向选页传递活动与中止信号", async () => {
 		const { context, service } = withApprovals(principal("act_as_user"));
 		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = peerOrigin;
@@ -324,6 +360,7 @@ describe("对端入口的 procedure 守卫", () => {
 		"runtime.requestRuntimeStopTerminatingHostedAgentSessions",
 		"runtime.issueKanbanWebUiPageLoadRequestOriginNonce",
 		"workspace.requestPublicMainConfirmation",
+		"workspace.checkPublicMainTask",
 		"workspace.waitForPublicMainConfirmation",
 		"workspace.saveState",
 		"workspace.runGitSyncAction",

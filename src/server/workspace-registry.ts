@@ -49,6 +49,7 @@ import {
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { PublicMainConfirmations } from "../cross-device-sync/publication-approval";
+import { recentPublicMainNotices } from "../cross-device-sync/publication-notices";
 import { recordUserTerminalInputSubmissionObservedForSessionWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { deriveProjectDisplayNameFromRepoPath } from "../projects/project-display-name";
 import {
@@ -956,6 +957,9 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 				});
 				const revision = publicMainConfirmations.revision(project.workspaceId);
 				if (revision) summary.publicMainConfirmationRevision = revision;
+				const published =
+					availability.status === "available" ? await recentPublicMainNotices(project.repoPath) : undefined;
+				if (published?.length) summary.recentPublicMainPublications = published;
 				return summary;
 			}),
 		);

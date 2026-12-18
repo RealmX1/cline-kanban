@@ -10,6 +10,7 @@ import {
 	requirePublicCommitIfEnabled,
 } from "../../../src/cross-device-sync/public-first";
 import { PublicMainConfirmations, publicationApprovalMode } from "../../../src/cross-device-sync/publication-approval";
+import { recentPublicMainNotices } from "../../../src/cross-device-sync/publication-notices";
 import { assertNoPendingPublication, syncTask } from "../../../src/cross-device-sync/task-sync";
 import { resolveEffectiveTaskBaseRef } from "../../../src/workspace/effective-task-base-ref-resolution";
 import { runGitSyncAction } from "../../../src/workspace/git-sync";
@@ -241,9 +242,10 @@ describe("Public-first v1", () => {
 		for (let i = 0; i < 2; i++) a.runGit(["remote", "set-url", "--add", "--push", "origin", origin.repositoryPath]);
 		await expect(prepare(a)).rejects.toThrow(/地址/);
 	});
-	it("默认网页确认在锁外等待，拒绝不发布，跨设备只能决定一次", async () => {
+	it("显式配置的网页确认在锁外等待，拒绝不发布，跨设备只能决定一次", async () => {
 		const { a, origin, initial } = await setup();
 		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		a.runGit(["config", "kanban.crossDeviceSync.publicationApproval", "prompt"]);
 		const tip = commit(a, "shared");
 		const result = await syncTask(a.repositoryPath, { mode: "prepare" });
 		expect(result).toMatchObject({ approvalMode: "prompt" });
@@ -312,6 +314,58 @@ describe("Public-first v1", () => {
 		expect(broadcast).toHaveBeenCalledTimes(2);
 		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(tip);
 	}, 30000);
+	it("任意启用项目在没有公钥和显式设置时默认免确认，只有实际交回才产生通告资料", async () => {
+		const { a, b, origin } = await setup();
+		expect(await publicationApprovalMode(a.repositoryPath)).toBe("signature");
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		const tip = commit(a, "any-project");
+		expect(await syncTask(a.repositoryPath, { mode: "prepare" })).toMatchObject({ approvalMode: "none" });
+		const confirm = vi.fn();
+		const action = { mode: "publish" as const, validated: tip, expectedApprovalMode: "none" };
+		await expect(syncTask(a.repositoryPath, { ...action, expectedApprovalMode: "prompt" }, confirm)).rejects.toThrow(
+			/授权/,
+		);
+		expect(await syncTask(a.repositoryPath, action, confirm)).toMatchObject({
+			outcome: "integrated",
+			noticeRecorded: true,
+			candidate: tip,
+		});
+		const notices = () => recentPublicMainNotices(a.repositoryPath);
+		const first = await notices();
+		expect(first).toEqual([{ candidate: tip, triggeredAt: expect.any(Number) }]);
+		a.runGit(["remote", "set-url", "origin", b.repositoryPath]);
+		a.runGit(["config", `url.${origin.repositoryPath}.insteadOf`, b.repositoryPath]);
+		expect(await notices()).toEqual(first);
+		a.runGit(["config", "--unset", `url.${origin.repositoryPath}.insteadOf`]);
+		expect(await notices()).toEqual([]);
+		a.runGit(["remote", "set-url", "origin", origin.repositoryPath]);
+		await syncTask(a.repositoryPath, action, confirm);
+		expect(confirm).not.toHaveBeenCalled();
+		expect(await notices()).toEqual(first);
+
+		// 模拟 Git 已接受、回读前进程退出。只有存在未结的同任务候选才在下次准备时补记。
+		const recovered = commit(a, "network-recovery");
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+		expect(await syncTask(a.repositoryPath, { mode: "prepare" })).toMatchObject({
+			outcome: "integrated",
+			noticeRecorded: true,
+		});
+		expect((await notices()).map((item) => item.candidate)).toEqual([recovered, tip]);
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		expect(await notices()).toHaveLength(2);
+		const reconnected = commit(a, "absorbed-after-outage");
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+		writeFileSync(join(a.repositoryPath, ".git", "kanban-public-main-notices.json"), "invalid");
+		await expect(syncTask(a.repositoryPath, { mode: "absorb" })).resolves.toMatchObject({
+			outcome: "absorbed",
+			noticeRecorded: true,
+		});
+		expect((await notices()).map((item) => item.candidate)).toEqual([reconnected]);
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publicFirst"]);
+		expect(await notices()).toEqual([]);
+	}, 30000);
 	it("仅本地有效的免签配置允许免弹窗，仍核验候选及扫描区间", async () => {
 		const { a } = await setup();
 		const mode = "kanban.crossDeviceSync.publicationApproval";
@@ -351,6 +405,7 @@ describe("Public-first v1", () => {
 	it("等待者退出后关闭请求，决定无人签收时不向网页报告送达", async () => {
 		const { a } = await setup();
 		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		a.runGit(["config", "kanban.crossDeviceSync.publicationApproval", "prompt"]);
 		const tip = commit(a, "source");
 		await syncTask(a.repositoryPath, { mode: "prepare" });
 		const requests = new PublicMainConfirmations();

@@ -65,6 +65,18 @@ export function NotificationCenter({
 	const { requests, active, status, dismiss, select, decide, unavailable, retry, dialogKey } =
 		usePublicMainConfirmations(projects);
 	const badge = unreadCount + requests.length + unavailable.length;
+	// 已接收的推送只供查阅，不能计入等待用户处理的通知或打开确认对话框。
+	const published = projects
+		.flatMap((project) =>
+			(project.recentPublicMainPublications ?? []).map((item) => ({
+				...item,
+				project: project.name,
+				device: project.owningPeerKanbanInstance?.displayName ?? "本机",
+				key: `${project.id}/${item.candidate}`,
+			})),
+		)
+		.sort((a, b) => b.triggeredAt - a.triggeredAt)
+		.slice(0, 3);
 
 	const handleFocusGroup = (group: NotificationGroup) => {
 		onMarkGroupVisited(group.workspaceId, group.taskId);
@@ -142,8 +154,26 @@ export function NotificationCenter({
 							</section>
 						)}
 						<div className="mt-1 min-h-0 max-h-[320px] overflow-y-auto">
+							{published.length > 0 && (
+								<section aria-label="已推送到主线" className="border-t border-border pt-1">
+									{published.map((item) => (
+										<div key={item.key} className="px-1.5 py-1.5 text-xs text-text-secondary">
+											<p className="m-0 truncate text-text-primary">
+												已推送到 origin/main · {item.candidate.slice(0, 12)}
+											</p>
+											<p className="m-0 truncate">
+												{item.project} · {item.device} ·{" "}
+												{formatCompactElapsedSince(item.triggeredAt, nowMs)}
+											</p>
+										</div>
+									))}
+								</section>
+							)}
 							{archiveReadError && <p role="alert">{archiveReadError}</p>}
-							{panelGroups.length === 0 && requests.length === 0 && unavailable.length === 0 ? (
+							{panelGroups.length === 0 &&
+							requests.length === 0 &&
+							unavailable.length === 0 &&
+							!published.length ? (
 								<p className="m-0 px-1.5 py-6 text-center text-[13px] text-text-secondary">暂无待处理通知。</p>
 							) : (
 								panelGroups.map((group) => (
