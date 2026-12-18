@@ -38,6 +38,31 @@ async function resolveCommonGitDirectoryPath(workspacePath: string): Promise<str
 	return null;
 }
 
+// 仅供列表/对比解析复用 git config --local 的结果。远端 tip 仍逐批读取，写入与发布准入不使用此缓存。
+const publicRefByConfig = new Map<string, { version: string; ref: string | null }>();
+
+async function readPublicMainRefForQuery(workspacePath: string): Promise<string | null> {
+	const directory = await resolveCommonGitDirectoryPath(workspacePath);
+	if (!directory) return publicMainRef(workspacePath);
+	const configPath = join(directory, "config");
+	const version = async () => {
+		const info = await stat(configPath, { bigint: true }).catch(() => null);
+		return info ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":") : null;
+	};
+	const before = await version();
+	const cached = publicRefByConfig.get(configPath);
+	if (cached && before === cached.version) return cached.ref;
+	const ref = await publicMainRef(workspacePath);
+	if (before && before === (await version())) {
+		publicRefByConfig.set(configPath, { version: before, ref });
+		if (publicRefByConfig.size > 256) {
+			const oldest = publicRefByConfig.keys().next().value;
+			if (oldest !== undefined) publicRefByConfig.delete(oldest);
+		}
+	}
+	return ref;
+}
+
 /**
  * 直接从文件系统读取 `refs/remotes/origin/HEAD` 符号引用（symref 永不进入 packed-refs），
  * 避免在常规 `main` 工作区的每轮刷新/查询热路径上多派生一次 `git symbolic-ref` 子进程。
@@ -214,7 +239,7 @@ export function createEffectiveTaskBaseRefResolver(
 		if (defaultBranchInfoPromise === null) {
 			defaultBranchInfoPromise = (async () => {
 				// 升格和已删分支回落同样需要远端证明，缓存缺失时不得借用本机分支。
-				publicRefPromise ??= runLimited(() => publicMainRef(workspacePath));
+				publicRefPromise ??= runLimited(() => readPublicMainRefForQuery(workspacePath));
 				const remote = await publicRefPromise;
 				if (remote) return { branch: remote, tipCommit: await resolveRefTip(remote) };
 				const originHeadBranch = await resolveOriginHeadLocalBranchName();
@@ -264,7 +289,7 @@ export function createEffectiveTaskBaseRefResolver(
 		const pending = (async (): Promise<EffectiveTaskBaseRefResolution> => {
 			const normalizedDeclaredRef = normalizeLocalBranchRefName(declaredBaseRef);
 			if (normalizedDeclaredRef === "main") {
-				publicRefPromise ??= runLimited(() => publicMainRef(workspacePath));
+				publicRefPromise ??= runLimited(() => readPublicMainRefForQuery(workspacePath));
 				const remote = await publicRefPromise;
 				if (remote) {
 					const tip = await resolveRefTip(remote);

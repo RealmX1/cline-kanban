@@ -99,19 +99,27 @@ describe("effective task baseRef 升格与 provenance 迁移净化", () => {
 		const anchor = writeAndCommitFile(repo, path, "file", "2", "feature");
 		repo.runGit(["branch", "feature", anchor]);
 		const local = writeAndCommitFile(repo, path, "file", "3", "main advances");
+		// 切换开关前已缓存本机判据，切换后下一批查询必须立即失效，不能借用旧 tip。
+		expect((await resolveEffectiveTaskBaseRef(path, "main")).effectiveBaseRefTipCommit).toBe(local);
 		await enablePublicFirst(path, (await publicDestination(path)).fingerprint);
 		const ref = await publicMainRef(path);
 		if (!ref) throw new Error("缺少远端引用");
+		expect(await resolveEffectiveTaskBaseRef(path, "main")).toMatchObject({
+			effectiveBaseRef: ref,
+			effectiveBaseRefTipCommit: null,
+		});
 		const baseline = () => readBacklogTaskCreationRepositoryBaseline("workspace", path, "main");
 		expect((await baseline()).commit).toBeNull();
 		expect((await resolveEffectiveTaskBaseRef(path, "feature")).effectiveBaseRef).toBe("feature");
 		await fetchPublicMain(path, ref);
 		expect((await baseline()).commit).toBe(initial);
+		expect((await resolveEffectiveTaskBaseRef(path, "main")).effectiveBaseRefTipCommit).toBe(initial);
 		expect((await resolveEffectiveTaskBaseRef(path, "feature")).effectiveBaseRef).toBe("feature");
 		repo.runGit(["push", "origin", "main"]);
 		await fetchPublicMain(path, ref);
 		repo.runGit(["branch", "-m", "main", "other"]);
 		expect((await baseline()).commit).toBe(local);
+		expect((await resolveEffectiveTaskBaseRef(path, "main")).effectiveBaseRefTipCommit).toBe(local);
 		expect((await resolveEffectiveTaskBaseRef(path, "feature")).effectiveBaseRef).toBe(ref);
 		repo.runGit(["branch", "-d", "feature"]);
 		expect(
