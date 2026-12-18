@@ -22,6 +22,7 @@ import {
 import { runGit } from "../workspace/git-utils";
 import { readCrossDeviceSyncConfig } from "./config";
 import { createNonInteractiveGitEnv, isAncestor, isConcurrentRefUpdateRejection, readRefOid } from "./git-refs";
+import { publicMainRef, requirePublicCommitIfEnabled } from "./public-first";
 
 export const COORDINATION_REMOTE_REF_ROOT = "refs/kanban-coordination";
 export const COORDINATION_LOCAL_TRACKING_REF_ROOT = "refs/kanban-coordination-remote";
@@ -194,6 +195,8 @@ async function pushRefWithLease(input: {
 			"-c",
 			"core.hooksPath=/dev/null",
 			"push",
+			"--no-follow-tags",
+			"--recurse-submodules=no",
 			"--porcelain",
 			"--no-verify",
 			`--force-with-lease=${input.destinationRef}:${input.expectedOldOid ?? ""}`,
@@ -257,7 +260,10 @@ async function publishMonotonicCommitRef(input: {
 /** 本机记录的公开远端 base（上次 fetch 或推送后的 remote-tracking 值）。 */
 async function readPublicBaseOid(repoPath: string, baseRef: string): Promise<string | null> {
 	const config = await readCrossDeviceSyncConfig(repoPath);
-	return await readRefOid(repoPath, `refs/remotes/${config.publicRemote}/${baseRef}`);
+	return await readRefOid(
+		repoPath,
+		(await publicMainRef(repoPath, baseRef)) ?? `refs/remotes/${config.publicRemote}/${baseRef}`,
+	);
 }
 
 /** 提交是否已进入公开远端的 base（以本机 remote-tracking 为准）。 */
@@ -336,6 +342,16 @@ export async function recomputeAndPublishDeployReady(input: {
 		result.candidateOid = mergeBase.ok && mergeBase.stdout ? mergeBase.stdout : null;
 	}
 	if (!result.candidateOid) return result;
+	try {
+		await requirePublicCommitIfEnabled(input.repoPath, result.candidateOid, input.baseRef);
+	} catch {
+		result.publish = {
+			outcome: "not_in_public_base",
+			publicBaseOid: await readPublicBaseOid(input.repoPath, input.baseRef),
+		};
+		result.candidateOid = null;
+		return result;
+	}
 	result.publish = await publishMonotonicCommitRef({
 		repoPath: input.repoPath,
 		remoteRef: coordinationRemoteRef(input.baseRef, "deploy-ready"),

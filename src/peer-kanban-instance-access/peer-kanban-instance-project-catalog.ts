@@ -51,7 +51,8 @@ function catalogSnapshotPath(persistentKanbanInstanceId: string): string {
 }
 
 export function keepOnlyProjectLevelFieldsOfPeerProjectSummary(project: RuntimeProjectSummary): RuntimeProjectSummary {
-	return { ...project, inProgressTaskDetails: [], crossProjectTaskSwitcherEntries: [] };
+	const { publicMainConfirmationRevision: _revision, ...catalog } = project;
+	return { ...catalog, inProgressTaskDetails: [], crossProjectTaskSwitcherEntries: [] };
 }
 
 async function readCatalogSnapshot(persistentKanbanInstanceId: string): Promise<CatalogSnapshot | null> {

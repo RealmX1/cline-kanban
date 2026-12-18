@@ -11,6 +11,7 @@ import {
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { requirePublicCommitIfEnabled } from "../cross-device-sync/public-first";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import {
@@ -406,7 +407,13 @@ export async function prepareLocalRedeployment(
 	directory: string,
 	raw: unknown,
 	executorPath: string,
-	{ defaultToBackgroundValidation = false } = {},
+	{
+		defaultToBackgroundValidation = false,
+		reserveRepairAttempt,
+	}: {
+		defaultToBackgroundValidation?: boolean;
+		reserveRepairAttempt?: () => Promise<void>;
+	} = {},
 ) {
 	let request = await canonicalizeLocalRedeploymentRequest(localRedeploymentRequestSchema.parse(raw));
 	if ((await realpath(request.deploymentNodeBinaryPath)) !== (await realpath(process.execPath)))
@@ -421,7 +428,9 @@ export async function prepareLocalRedeployment(
 		])
 	).stdout.trim();
 	if (commit !== request.candidateSourceCommit) throw new Error("候选提交身份不匹配");
+	await requirePublicCommitIfEnabled(request.sourceCheckoutPath, commit);
 	if (!isAbsolute(request.serviceLaunch.command[0])) throw new Error("服务启动入口必须是绑定的绝对路径");
+	await reserveRepairAttempt?.();
 	await mkdir(directory, { recursive: true });
 	return lockedFileSystem.withLock({ path: join(directory, "redeployment-request-preparation") }, async () => {
 		const owner = await readCurrentBoundLocalRedeploymentOwner(request);

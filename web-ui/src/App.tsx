@@ -165,6 +165,8 @@ import { globalMarkdownDraftBrowserSession } from "@/state/global-markdown-draft
 import { applyPendingTaskCardCommandBoardOverlay } from "@/state/pending-task-card-command-board-overlay";
 import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import { startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime } from "@/state/task-card-action-commands-for-any-workspace";
+import { taskMessageDraftDelivery } from "@/state/task-message-draft-delivery";
+import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import {
 	prunePendingTaskCardCommandBoardOverlayEntriesSatisfiedByBoard,
 	usePendingTaskCardCommandBoardOverlayEntries,
@@ -203,6 +205,10 @@ function BindTaskNavigationToFloatingFormWindowHost({
 
 export default function App(): ReactElement {
 	useEffect(globalMarkdownDraftBrowserSession.start, []);
+	useEffect(() => {
+		taskMessageDraftSession.start();
+		taskMessageDraftDelivery.start();
+	}, []);
 	const [floatingFormWindowHost, setFloatingFormWindowHost] = useState<NonModalFloatingFormWindowHost | null>(null);
 	const expandedForegroundView = useExpandedForegroundViewNavigation();
 	const terminalThemeColors = useTerminalThemeColors();
@@ -304,7 +310,9 @@ export default function App(): ReactElement {
 		onTaskSessionSummaries: handleStreamedTaskSessionSummaries,
 	});
 	useEffect(() => {
-		if (!isRuntimeDisconnected) globalMarkdownDraftBrowserSession.retry();
+		if (isRuntimeDisconnected) return;
+		globalMarkdownDraftBrowserSession.retry();
+		taskMessageDraftSession.reconnect();
 	}, [isRuntimeDisconnected]);
 	const currentProjectSummary = projects.find((project) => project.id === currentProjectId) ?? null;
 	const currentUnavailableProject =
@@ -2440,6 +2448,7 @@ export default function App(): ReactElement {
 							onDismissConnectionRetrySessions={handleDismissConnectionRetrySessions}
 							notificationCenter={
 								<NotificationCenter
+									projects={isRuntimeDisconnected || initialSnapshotRecoveryFailed ? [] : projects}
 									panelGroups={notificationCenter.panelGroups}
 									onLoadMorePanelGroups={notificationCenter.loadMorePanelGroups}
 									hasMorePanelGroups={notificationCenter.hasMorePanelGroups}

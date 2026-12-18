@@ -5,7 +5,8 @@ import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
-
+import { publicMainRef } from "../cross-device-sync/public-first";
+import type { MissingFullTestSuiteHostTool } from "../validation-cache/full-test-suite-host-tool-preflight";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
@@ -35,6 +36,7 @@ import {
 	type MainlineTrainDispatchEligibilityResult,
 } from "./mainline-test-train-dispatch-gate";
 import {
+	AWAITS_FIRST_TRIAGE_REASON,
 	collectPendingFirstParentCoverage,
 	computeReverifySnapshotKey,
 	concludeReverifyBudgetAttempt,
@@ -174,6 +176,10 @@ export interface DebouncedTrainTriggerOptions {
 	reason?: string;
 	workspaceId?: string | null;
 	dryRun?: boolean;
+	/** 只为 baseRef 当前提交上已记录的失败补建告警并派修，绝不启动新列车。 */
+	dispatchRecordedFailureOnly?: boolean;
+	/** 与 `dispatchRecordedFailureOnly` 同用：baseRef 已不在该提交时直接返回，不替其他提交的失败派修。 */
+	expectedBaseSha?: string;
 	alertRemediationDispatchPolicy?: AlertRemediationDispatchPolicyInput;
 	idleDispatchPolicy?: IdleDispatchPolicyInput;
 	redRecoveryPolicy?: RedRecoveryPolicyInput;
@@ -252,6 +258,8 @@ export interface DebouncedTrainTriggerResult {
 		| "completed_failed"
 		| "deferred_pending_followup"
 		| "already_running_wait_exhausted"
+		| "environment_blocked"
+		| "no_dispatchable_failure"
 		| "base_ref_unresolvable";
 	baseRef: string;
 	platformKey: string;
@@ -263,6 +271,7 @@ export interface DebouncedTrainTriggerResult {
 	remediationDispatch?: MainlineTrainAlertRemediationDispatch | null;
 	dispatchEligibility?: MainlineTrainDispatchEligibilityResult | null;
 	mainlineHealth?: MainlineHealthAssessment | null;
+	missingHostTools?: MissingFullTestSuiteHostTool[];
 	stateFilePath: string;
 }
 
@@ -472,11 +481,13 @@ export function hasLiveMainlineTrainOrCoordinatorOwner(options: {
 function readBaseRefCommitSnapshotDefault(
 	repositoryPath: string,
 	baseRef: string,
-	env?: NodeJS.ProcessEnv,
+	env: NodeJS.ProcessEnv | undefined,
+	publicRef: string | null,
 ): BaseRefCommitSnapshot | null {
-	const commitSha =
-		tryRunGit(repositoryPath, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`], env) ??
-		tryRunGit(repositoryPath, ["rev-parse", "--verify", `${baseRef}^{commit}`], env);
+	const commitSha = publicRef
+		? tryRunGit(repositoryPath, ["rev-parse", "--verify", `${publicRef}^{commit}`], env)
+		: (tryRunGit(repositoryPath, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`], env) ??
+			tryRunGit(repositoryPath, ["rev-parse", "--verify", `${baseRef}^{commit}`], env));
 	if (!commitSha) return null;
 	const treeOid = tryRunGit(repositoryPath, ["rev-parse", "--verify", `${commitSha}^{tree}`], env);
 	if (!treeOid) return null;
@@ -888,9 +899,10 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		return mutated.updated;
 	};
 
+	const snapshotRef = options.deps?.readBaseSnapshot ? null : await publicMainRef(canonicalRepoRoot, options.baseRef);
 	const readBaseSnapshot =
 		options.deps?.readBaseSnapshot ??
-		(() => readBaseRefCommitSnapshotDefault(canonicalRepoRoot, options.baseRef, env));
+		(() => readBaseRefCommitSnapshotDefault(canonicalRepoRoot, options.baseRef, env, snapshotRef));
 	const readPlatformStateStrict = async (
 		platformKey: string,
 	): Promise<{
@@ -1755,6 +1767,25 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		};
 	}
 
+	if (
+		options.dispatchRecordedFailureOnly &&
+		options.expectedBaseSha !== undefined &&
+		initialSnapshot.commitSha !== options.expectedBaseSha
+	) {
+		return {
+			evaluatedAtIso: new Date(now()).toISOString(),
+			outcome: "no_dispatchable_failure",
+			baseRef: options.baseRef,
+			platformKey: initialRuntimeEnv.platformKey,
+			observedBaseSha: initialSnapshot.commitSha,
+			runsExecuted: 0,
+			lastRunId: null,
+			alertPath: null,
+			triage: null,
+			stateFilePath: paths.stateFilePath,
+		};
+	}
+
 	const initialPlatformState = await readPlatformStateStrict(initialRuntimeEnv.platformKey);
 	const initialWatermark = initialPlatformState.watermark;
 	const initialLatestRun = initialPlatformState.latestRun;
@@ -1762,7 +1793,10 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	const initialAlert = await readMainlineTrainAlertRecord(paths.alertFilePath);
 	// 在入口失败短路与准入预检前读取未消费的持久化人工请求，防止早先登记的 --force-rerun-failed 或 --ignore-idle-gate 在延后后被搁置
 	const existingStateAtEntry = await readTriggerState(paths.stateFilePath);
-	const effectiveEntryForceRerun = forceRerunFailed || hasUnconsumedPersistedForceRerun(existingStateAtEntry);
+	// 只派修模式绝不重跑，重跑请求与复验资格都不能让它跳过已记录的失败
+	const effectiveEntryForceRerun =
+		!options.dispatchRecordedFailureOnly &&
+		(forceRerunFailed || hasUnconsumedPersistedForceRerun(existingStateAtEntry));
 	const effectiveEntryIgnoreIdleGate = ignoreIdleGate || hasUnconsumedPersistedIgnoreIdleGate(existingStateAtEntry);
 
 	if (
@@ -1835,7 +1869,11 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			latestRun: initialLatestRun,
 			reverifyBudgetExhaustedForTree: entrySameTreeRedBlocked,
 		});
-		if (failedMatch.matched && !entryHealth?.recoveryEligibility.bypassAlreadyFailedRecorded) {
+		const mayRerunRecordedFailure =
+			Boolean(entryHealth?.recoveryEligibility.bypassAlreadyFailedRecorded) &&
+			(!options.dispatchRecordedFailureOnly ||
+				entryHealth?.recoveryEligibility.reason === AWAITS_FIRST_TRIAGE_REASON);
+		if (failedMatch.matched && !mayRerunRecordedFailure) {
 			const remediationOutcome = await attemptOpenAlertRemediationDispatchIfEligible({
 				expectedRunId: failedMatch.runId,
 				observedAlert: initialAlert,
@@ -1873,6 +1911,22 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				stateFilePath: paths.stateFilePath,
 			};
 		}
+	}
+
+	if (options.dispatchRecordedFailureOnly) {
+		return {
+			evaluatedAtIso: new Date(now()).toISOString(),
+			outcome: "no_dispatchable_failure",
+			baseRef: options.baseRef,
+			platformKey: initialRuntimeEnv.platformKey,
+			observedBaseSha: initialSnapshot.commitSha,
+			runsExecuted: 0,
+			lastRunId: null,
+			alertPath: null,
+			triage: null,
+			...(entryHealth ? { mainlineHealth: entryHealth } : {}),
+			stateFilePath: paths.stateFilePath,
+		};
 	}
 
 	// 1.5 三元准入预检（先增量后活跃任务与宿主空闲度）：延后时不写 trigger-state、不推进消费代数、不写告警、不进 90s 等待
@@ -1958,6 +2012,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	let lastFreshFailedRunId: string | null = null;
 	let lastOutcome: DebouncedTrainTriggerResult["outcome"] = "completed_already_green";
 	let lastTriage: AutoTriageSummary | null = null;
+	let missingHostTools: MissingFullTestSuiteHostTool[] = [];
 	let lastAlertPath: string | null = null;
 	let lastDispatchEligibility: MainlineTrainDispatchEligibilityResult | null = entryEligibility;
 	let lastMainlineHealth: MainlineHealthAssessment | null = entryHealth;
@@ -2336,7 +2391,27 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						deferFollowupBecauseCapReached = true;
 						break;
 					}
-					if (output.result.outcome !== "already_running") {
+					if (output.result.outcome === "environment_blocked") {
+						// 缺宿主工具不是质量结论：释放复验预算，不写告警、不派修，也不消费待办，工具补齐后下次触发照常重跑
+						if (activeBudgetReservation && !budgetMarkedStarted) {
+							await releaseReverifyBudgetReservation({
+								gitCommonDirectory,
+								baseRef: options.baseRef,
+								platformKey: currentRuntimeEnv.platformKey,
+								snapshotKey: activeBudgetReservation.snapshotKey,
+								reservationId: activeBudgetReservation.reservationId,
+								stateRootDirectory: options.stateRootDirectory,
+								env,
+								nowMs: now(),
+							}).catch(() => {});
+						}
+						missingHostTools = output.result.missingHostTools;
+						trainOutput = null;
+						iterationAbortOutcome = "environment_blocked";
+						lastOutcome = "environment_blocked";
+						break;
+					}
+					if ("runRecord" in output.result) {
 						if (activeBudgetReservation) {
 							// 兼容自定义 mock executeTrain 未触发 onLockAcquiredTargetResolved 的场景：先补记 started 再落终态
 							if (!budgetMarkedStarted) {
@@ -2399,7 +2474,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				if (trainOutput) {
 					runsExecuted += 1;
 					const trainResult = trainOutput.result;
-					if (trainResult.outcome !== "already_running") {
+					if ("runRecord" in trainResult) {
 						lastRunId = trainResult.runRecord.runId;
 						lastTriage = trainOutput.triage;
 						// 同步为 runner 实际验证的 targetCommitSha，避免窗口边界失败时对同一提交重复重跑
@@ -2633,6 +2708,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		if (
 			deferFollowupBecauseCapReached ||
 			lastOutcome === "already_running_wait_exhausted" ||
+			lastOutcome === "environment_blocked" ||
 			lastOutcome === "base_ref_unresolvable"
 		) {
 			break;
@@ -2764,6 +2840,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		alertPath: lastAlertPath,
 		triage: lastTriage,
 		remediationDispatch: finalRemediationDispatch,
+		...(missingHostTools.length > 0 ? { missingHostTools } : {}),
 		dispatchEligibility: lastDispatchEligibility,
 		...(lastMainlineHealth ? { mainlineHealth: lastMainlineHealth } : {}),
 		stateFilePath: paths.stateFilePath,

@@ -74,6 +74,7 @@ import { TaskClosureSummaryAndHistory } from "@/components/task-closure-summary-
 import { useTaskCommentsDialog } from "@/components/task-comments-dialog-provider";
 import { TaskExternalWorkflowRunReference } from "@/components/task-external-workflow-run-reference";
 import { TaskLongRunningProgressPreviewButton } from "@/components/task-long-running-progress-preview-button";
+import { TaskMessageDraftBadge } from "@/components/task-message-draft/task-message-draft-badge";
 import { TaskOriginalPromptDialog } from "@/components/task-original-prompt-dialog";
 import { TaskPromptSubmissionAcceptanceNotice } from "@/components/task-prompt-submission-acceptance-notice";
 import { TaskRelatedTasksPreviewButton } from "@/components/task-related-tasks-preview-button";
@@ -1603,6 +1604,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 					data-task-card-status-notices=""
 					className="flex flex-wrap items-center gap-1 text-[10px] empty:hidden [&:not(:empty)]:mt-1"
 				>
+					{historicalContext ? null : (
+						<TaskMessageDraftBadge
+							workspaceId={owningWorkspaceIdOfTaskCard}
+							taskId={card.id}
+							taskCreatedAtEpochMs={card.createdAt}
+						/>
+					)}
 					{crossProjectTaskSwitcherRowElements?.agentStartupProgressStatusNotice}
 					{submissionStatusNotices}
 					{machineWaitingBadges.map(({ machineWaitingBadgeKey, machineWaitingBadgeElement }) => (

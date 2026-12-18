@@ -4,6 +4,7 @@ import { lstat, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import type { RuntimeBoardCard, RuntimeBoardData } from "../core/api-contract";
 import { createGitProcessEnv } from "../core/git-process-env";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import { runGit } from "../workspace/git-utils";
 import { getTaskWorkspacePathInfo, hasNonCleanBaseRefWorktreeMaterializationSource } from "../workspace/task-worktree";
 import { readBacklogTaskCreationRepositoryBaseline } from "./backlog-task-creation-repository-baseline";
@@ -580,8 +581,9 @@ export async function readRestrictedBacklogTaskReadinessEvidence(input: {
 				worktreeMode: card.worktreeMode,
 			});
 			if (!info.exists) throw new Error("该任务没有保留工作树；列状态不证明已落地。");
+			const comparisonRef = (await publicMainRef(info.path, card.baseRef)) ?? card.baseRef;
 			const [commits, changes, workingDiff] = await Promise.all([
-				gitRead(info.path, ["log", "-30", "--format=%H %s", `${card.baseRef}..HEAD`, "--"]),
+				gitRead(info.path, ["log", "-30", "--format=%H %s", "--end-of-options", `${comparisonRef}..HEAD`, "--"]),
 				gitRead(info.path, ["diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD", "--"]),
 				gitRead(info.path, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", "HEAD", "--"]),
 			]);

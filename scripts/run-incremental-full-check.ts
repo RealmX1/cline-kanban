@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -14,6 +15,7 @@ import {
 	evictInvalidatedFilesBeforeIncrementalRound,
 	INCREMENTAL_LEDGER_MAX_ACTIVE_ROUND_HISTORY,
 	INCREMENTAL_LEDGER_SCHEMA_VERSION,
+	type IncrementalCandidateSnapshot,
 	type IncrementalFullSuiteLedger,
 	type IncrementalTestProject,
 	parseVitestJsonTestFileResults,
@@ -29,12 +31,17 @@ import {
 	computeValidationRuntimeEnvironment,
 	evaluateSharedValidationReceiptSafetyGate,
 	hasPackagedDistributionArtifact,
+	isSharedValidationReceiptsEnabled,
 	lookupLatestPassedSharedValidationReceiptAcrossScopes,
 	recordSharedValidationReceipt,
 	resolveDependencyScopeForSuite,
 	resolveGitCommonDirectory,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 } from "../src/validation-cache/shared-validation-receipt-store";
+import {
+	createTemporaryValidationWorktree,
+	resolveValidationDependencySource,
+} from "../src/validation-cache/validation-worktree";
 import { selectAffectedIntegrationTests } from "../test/affected-integration-test-mapping";
 import {
 	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
@@ -42,7 +49,10 @@ import {
 	CANARY_OUTCOME_FILE_ENV_VAR,
 	formatCleanTreeBaselineFingerprint,
 } from "../test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
-import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../test/runtime-integration-serial-files";
+import {
+	DIST_TRIGGERED_RUNTIME_TEST,
+	RUNTIME_INTEGRATION_SERIAL_FILES,
+} from "../test/runtime-integration-serial-files";
 import {
 	type CanaryStructuredOutcome,
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
@@ -137,6 +147,36 @@ function collectAllRootTestFilesByProject(repoRoot: string): Record<IncrementalT
 	};
 }
 
+function verifyIsolatedRootCandidate(options: {
+	repoRoot: string;
+	path: string;
+	currentSnapshot: IncrementalCandidateSnapshot;
+	allTestFilesByProject: Record<IncrementalTestProject, string[]>;
+	environmentKey: string;
+}) {
+	const { repoRoot, path, currentSnapshot, allTestFilesByProject, environmentKey } = options;
+	const safety = evaluateSharedValidationReceiptSafetyGate({ suiteScope: "root-tests", repositoryPath: path });
+	if (!safety.allowed) throw new Error(safety.reason ?? "unsafe_environment");
+	const candidate = captureCleanCandidateTreeSnapshot(path);
+	const original = captureCleanCandidateTreeSnapshot(repoRoot);
+	if (
+		candidate.commitSha !== currentSnapshot.commitSha ||
+		candidate.treeOid !== currentSnapshot.treeOid ||
+		formatCleanTreeBaselineFingerprint(candidate) !== formatCleanTreeBaselineFingerprint(original)
+	) {
+		throw new Error("candidate_mismatch");
+	}
+	const environment = computeValidationRuntimeEnvironment(path, {
+		dependencyScope: resolveDependencyScopeForSuite("root-tests"),
+	});
+	if (environment.environmentKeySha256 !== environmentKey) throw new Error("dependency_environment_mismatch");
+	// 原工作树可能含被 Git 忽略的额外测试文件，不能凭干净状态假定两份清单相同。
+	if (JSON.stringify(collectAllRootTestFilesByProject(path)) !== JSON.stringify(allTestFilesByProject)) {
+		throw new Error("test_file_set_mismatch");
+	}
+	return candidate;
+}
+
 function isSignalOrAbortExitCode(exitCode: number): boolean {
 	// 与 mainline-test-train-runner.ts 同口径：根测试子进程退出码 2（基础设施/参数/闸门中止）或 >=126（信号/权限）均为非结论性中止
 	return exitCode === 2 || exitCode >= 126;
@@ -208,7 +248,7 @@ export function evaluateIncrementalSubBatchCanaryIntegrity(options: {
 		return {
 			abortedBySignal: false,
 			batchInvalidated: true,
-			reason: "子批次执行前后工作树快照或依赖环境指纹相对本轮基准发生漂移，拒绝采信该批通过结果",
+			reason: `子批次执行前后${options.snapshotDriftedFromRoundBaseline ? "候选工作树或打包状态" : "依赖环境指纹"}相对本轮基准发生漂移，拒绝采信该批通过结果`,
 			effectiveExitCode: options.exitCode || 1,
 		};
 	}
@@ -277,6 +317,7 @@ export function evaluateIncrementalSubBatchCanaryIntegrity(options: {
 function parseVitestJsonReportForSubBatch(
 	reportPath: string,
 	repoRoot: string,
+	requirePackagedTest: boolean,
 ): {
 	ok: boolean;
 	reportIndicatesFailure: boolean;
@@ -291,6 +332,7 @@ function parseVitestJsonReportForSubBatch(
 			success?: unknown;
 			numFailedTestSuites?: unknown;
 			numFailedTests?: unknown;
+			testResults?: Array<{ assertionResults?: Array<{ status: string }> }>;
 		};
 		const results = parseVitestJsonTestFileResults(rawText, repoRoot);
 		const reportIndicatesFailure =
@@ -298,6 +340,22 @@ function parseVitestJsonReportForSubBatch(
 			(typeof parsedJson.numFailedTestSuites === "number" && parsedJson.numFailedTestSuites > 0) ||
 			(typeof parsedJson.numFailedTests === "number" && parsedJson.numFailedTests > 0) ||
 			results.some((item) => item.status !== "passed");
+		const assertions = parsedJson.testResults?.[0]?.assertionResults;
+		// Vitest 将只有 skip 的文件也报告为 passed，补测必须有该文件的实际通过断言。
+		if (
+			requirePackagedTest &&
+			!reportIndicatesFailure &&
+			!(
+				results.length === 1 &&
+				results[0]?.testFile === DIST_TRIGGERED_RUNTIME_TEST &&
+				parsedJson.testResults?.length === 1 &&
+				assertions?.length &&
+				assertions.every((assertion) => assertion.status === "passed")
+			)
+		) {
+			process.stderr.write("[check:full:incremental] 打包态补测缺少实际通过的断言，拒绝采信。\n");
+			return { ok: true, reportIndicatesFailure: true, results };
+		}
 		return { ok: true, reportIndicatesFailure, results };
 	} catch {
 		return { ok: false, reportIndicatesFailure: true, results: [] };
@@ -305,12 +363,14 @@ function parseVitestJsonReportForSubBatch(
 }
 
 async function runCommandStreaming(
+	cancellation: AbortSignal,
 	label: string,
 	command: string,
 	args: readonly string[],
 	cwd: string,
 	envOverrides?: NodeJS.ProcessEnv,
 ): Promise<{ exitCode: number; signal: NodeJS.Signals | null; stdout: string; stderr: string; durationMs: number }> {
+	cancellation.throwIfAborted();
 	process.stdout.write(`\n[check:full:incremental] ▶ ${label}\n`);
 	const startedAt = Date.now();
 	return await new Promise((resolvePromise, rejectPromise) => {
@@ -333,12 +393,19 @@ async function runCommandStreaming(
 			stderr += chunk.toString("utf8");
 			process.stderr.write(chunk);
 		});
+		// 交回因基线变化取消时，让 canary 先回收测试进程，再由外层 finally 移除本轮工作树。
+		const forward = () => {
+			if (child.exitCode === null && child.signalCode === null) child.kill(cancellation.reason);
+		};
+		cancellation.addEventListener("abort", forward, { once: true });
 		child.on("error", rejectPromise);
 		child.on("close", (code, signal) => {
+			cancellation.removeEventListener("abort", forward);
+			const interrupted = cancellation.reason;
 			const durationMs = Date.now() - startedAt;
 			resolvePromise({
-				exitCode: code ?? (signal ? 143 : 0),
-				signal: signal ?? null,
+				exitCode: interrupted === "SIGINT" ? 130 : interrupted ? 143 : (code ?? (signal ? 143 : 0)),
+				signal: interrupted ?? signal,
 				stdout,
 				stderr,
 				durationMs,
@@ -348,10 +415,12 @@ async function runCommandStreaming(
 }
 
 async function runVitestBatchWithJsonCapture(options: {
+	cancellation: AbortSignal;
 	label: string;
 	project: IncrementalTestProject;
 	files: readonly string[];
 	isFullProject: boolean;
+	requirePackagedTest?: boolean;
 	repoRoot: string;
 	expectedCleanTreeFingerprint: string | null;
 	expectedEnvironmentKeySha256: string | null;
@@ -397,9 +466,20 @@ async function runVitestBatchWithJsonCapture(options: {
 			expectedCleanTreeFingerprint: options.expectedCleanTreeFingerprint,
 			expectedEnvironmentKeySha256: options.expectedEnvironmentKeySha256,
 		});
-		const result = await runCommandStreaming(options.label, process.execPath, args, options.repoRoot, batchEnv);
+		const result = await runCommandStreaming(
+			options.cancellation,
+			options.label,
+			process.execPath,
+			args,
+			options.repoRoot,
+			batchEnv,
+		);
 		const structuredOutcome = readCanaryStructuredOutcome(canaryOutcomePath);
-		const parsedReport = parseVitestJsonReportForSubBatch(jsonReportPath, options.repoRoot);
+		const parsedReport = parseVitestJsonReportForSubBatch(
+			jsonReportPath,
+			options.repoRoot,
+			Boolean(options.requirePackagedTest),
+		);
 		return {
 			...result,
 			structuredOutcome,
@@ -448,6 +528,17 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 		return 1;
 	}
 
+	let isolated: ReturnType<typeof createTemporaryValidationWorktree> | undefined;
+	// 整轮监听，避免建树、切换批次及写账本期间收到信号而跳过 finally。
+	const controller = new AbortController();
+	let saveInterruptedRound: (() => Promise<void>) | undefined;
+	const cancel = (signal: NodeJS.Signals) => {
+		if (controller.signal.aborted) return;
+		process.stderr.write(`[check:full:incremental] 收到 ${signal}，中止本轮验证。\n`);
+		controller.abort(signal);
+	};
+	process.on("SIGINT", cancel);
+	process.on("SIGTERM", cancel);
 	try {
 		if (opts.reset) {
 			await resetIncrementalFullSuiteLedger(ledgerPath);
@@ -600,24 +691,108 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 				["web:typecheck", ["run", "web:typecheck"]],
 				["test:policy", ["run", "test:policy"]],
 			] as const) {
-				const staticResult = await runCommandStreaming(label, "npm", cmdArgs, repoRoot);
+				const staticResult = await runCommandStreaming(controller.signal, label, "npm", cmdArgs, repoRoot);
 				if (staticResult.exitCode !== 0) {
 					return staticResult.exitCode;
 				}
 			}
 		} else if (plan.totalFilesToExecute > 0) {
-			const policyResult = await runCommandStreaming("test:policy", "npm", ["run", "test:policy"], repoRoot);
+			const policyResult = await runCommandStreaming(
+				controller.signal,
+				"test:policy",
+				"npm",
+				["run", "test:policy"],
+				repoRoot,
+			);
 			if (policyResult.exitCode !== 0) {
 				return policyResult.exitCode;
 			}
 		}
 
+		controller.signal.throwIfAborted();
+		const initialSafety = evaluateSharedValidationReceiptSafetyGate({
+			suiteScope: "root-tests",
+			repositoryPath: repoRoot,
+		});
 		const baselineHasPackagedArtifact = hasPackagedDistributionArtifact(repoRoot);
-		const expectedCleanTreeFingerprint =
+		// 原工作树持有账本，隔离树只执行默认根套件。两处均须持续匹配同一轮候选和依赖。
+		const checkBaseline = (path: string) => {
+			const snapshot = captureIncrementalCandidateSnapshot(path);
+			const env = computeValidationRuntimeEnvironment(path, { dependencyScope: rootDependencyScope });
+			return {
+				snapshotDrifted:
+					snapshot.commitSha !== currentSnapshot.commitSha ||
+					snapshot.treeOid !== currentSnapshot.treeOid ||
+					snapshot.worktreeFingerprintSha256 !== currentSnapshot.worktreeFingerprintSha256 ||
+					hasPackagedDistributionArtifact(path) !== (path === repoRoot && baselineHasPackagedArtifact),
+				dependencyDrifted: env.environmentKeySha256 !== runtimeEnv.environmentKeySha256,
+			};
+		};
+		const checkRound = () => {
+			const checks = [checkBaseline(repoRoot)];
+			if (isolated) checks.push(checkBaseline(isolated.path));
+			return {
+				snapshotDrifted: checks.some((check) => check.snapshotDrifted),
+				dependencyDrifted: checks.some((check) => check.dependencyDrifted),
+			};
+		};
+		const afterStatic = checkRound();
+		if (afterStatic.snapshotDrifted || afterStatic.dependencyDrifted) {
+			process.stderr.write(
+				`[check:full:incremental] 静态检查期间${afterStatic.snapshotDrifted ? "候选工作树" : "依赖环境"}发生漂移，终止验证。\n`,
+			);
+			return 1;
+		}
+
+		let receiptBlocker = initialSafety.reason;
+		if (!isSharedValidationReceiptsEnabled()) receiptBlocker = "shared_receipts_disabled";
+		else if (!currentSnapshot.isClean) receiptBlocker = "dirty_worktree";
+		else if (plan.coverageMode !== "direct-full-tree") receiptBlocker = plan.coverageMode;
+		else if (plan.totalLiveFiles === 0) receiptBlocker = "empty_test_set";
+
+		let cleanBaseline =
 			currentSnapshot.isClean && !baselineHasPackagedArtifact
-				? formatCleanTreeBaselineFingerprint(captureCleanCandidateTreeSnapshot(repoRoot, currentSnapshot.commitSha))
+				? captureCleanCandidateTreeSnapshot(repoRoot, currentSnapshot.commitSha)
 				: null;
-		const expectedCanaryEnvironmentKey = expectedCleanTreeFingerprint ? runtimeEnv.environmentKeySha256 : null;
+		if (receiptBlocker === "packaged_dist_present") {
+			// 同步 Git 操作会阻塞信号回调，建树与校验清单前各让出一次事件循环。
+			await setImmediate();
+			controller.signal.throwIfAborted();
+			try {
+				// 主仓可能处于不同提交，只预检安装元数据。建树后再比较包含候选 lockfile 的完整指纹。
+				const source = resolveValidationDependencySource(repoRoot, gitCommonDirectory);
+				if (source !== repoRoot) {
+					const installed = computeValidationRuntimeEnvironment(source, { dependencyScope: rootDependencyScope });
+					if (
+						installed.installedRootDependencyMetadataSha256 !==
+							runtimeEnv.installedRootDependencyMetadataSha256 ||
+						installed.installedWebDependencyMetadataSha256 !== runtimeEnv.installedWebDependencyMetadataSha256
+					)
+						throw new Error("dependency_environment_mismatch:installed_metadata");
+				}
+				isolated = createTemporaryValidationWorktree(repoRoot, gitCommonDirectory, currentSnapshot.commitSha);
+				await setImmediate();
+				controller.signal.throwIfAborted();
+				cleanBaseline = verifyIsolatedRootCandidate({
+					repoRoot,
+					path: isolated.path,
+					currentSnapshot,
+					allTestFilesByProject,
+					environmentKey: runtimeEnv.environmentKeySha256,
+				});
+				receiptBlocker = null;
+				process.stdout.write("[check:full:incremental] packaged_dist_present，默认根套件在临时隔离工作树执行。\n");
+			} catch (error) {
+				isolated?.remove();
+				isolated = undefined;
+				await setImmediate();
+				controller.signal.throwIfAborted();
+				receiptBlocker = `packaged_dist_present，隔离失败，回退原工作树（${error instanceof Error ? error.message : String(error)}）`;
+				process.stderr.write(`[check:full:incremental] ${receiptBlocker}\n`);
+			}
+		}
+		const rootTestsPath = isolated?.path ?? repoRoot;
+		const expectedCleanTreeFingerprint = cleanBaseline ? formatCleanTreeBaselineFingerprint(cleanBaseline) : null;
 
 		const projects: IncrementalTestProject[] = [
 			"precommit-safe",
@@ -630,46 +805,34 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 		let combinedRootStdout = "";
 		let combinedRootStderr = "";
 
-		const recordBatchIntoLedger = async (
-			project: IncrementalTestProject,
-			expectedFiles: readonly string[],
-			batchResult: {
-				exitCode: number;
-				signal: NodeJS.Signals | null;
-				stdout: string;
-				stderr: string;
-				structuredOutcome: CanaryStructuredOutcome | null;
-				vitestJsonParsedOk: boolean;
-				vitestJsonReportIndicatesFailure: boolean;
-				parsedResults: readonly { testFile: string; status: "passed" | "failed"; durationMs: number }[];
-			},
-			beforeBatchSnapshot: ReturnType<typeof captureIncrementalCandidateSnapshot>,
-			beforeBatchEnvKeySha256: string,
-		): Promise<IncrementalSubBatchIntegrityEvaluation> => {
-			const afterBatchSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
-			const afterBatchEnvKeySha256 = computeValidationRuntimeEnvironment(repoRoot, {
-				dependencyScope: rootDependencyScope,
-			}).environmentKeySha256;
-			// 严格以本轮起始基准 currentSnapshot 与 runtimeEnv 为准（同时比对批前与批后），杜绝批间源码或依赖环境漂移写入旧基准账本
-			const snapshotDriftedFromRoundBaseline =
-				beforeBatchSnapshot.commitSha !== currentSnapshot.commitSha ||
-				beforeBatchSnapshot.treeOid !== currentSnapshot.treeOid ||
-				beforeBatchSnapshot.worktreeFingerprintSha256 !== currentSnapshot.worktreeFingerprintSha256 ||
-				afterBatchSnapshot.commitSha !== currentSnapshot.commitSha ||
-				afterBatchSnapshot.treeOid !== currentSnapshot.treeOid ||
-				afterBatchSnapshot.worktreeFingerprintSha256 !== currentSnapshot.worktreeFingerprintSha256;
-			const dependencyEnvDriftedFromRoundBaseline =
-				beforeBatchEnvKeySha256 !== runtimeEnv.environmentKeySha256 ||
-				afterBatchEnvKeySha256 !== runtimeEnv.environmentKeySha256;
+		const runRootBatch = async (options: {
+			label: string;
+			project: IncrementalTestProject;
+			files: readonly string[];
+			isFullProject: boolean;
+			requirePackagedTest?: boolean;
+		}): Promise<IncrementalSubBatchIntegrityEvaluation> => {
+			const { project, files: expectedFiles, requirePackagedTest } = options;
+			const fingerprint = requirePackagedTest ? null : expectedCleanTreeFingerprint;
+			const before = checkRound();
+			const batchResult = await runVitestBatchWithJsonCapture({
+				...options,
+				cancellation: controller.signal,
+				repoRoot: requirePackagedTest ? repoRoot : rootTestsPath,
+				expectedCleanTreeFingerprint: fingerprint,
+				expectedEnvironmentKeySha256: fingerprint ? runtimeEnv.environmentKeySha256 : null,
+			});
+			controller.signal.throwIfAborted();
+			const after = checkRound();
 			const integrity = evaluateIncrementalSubBatchCanaryIntegrity({
 				exitCode: batchResult.exitCode,
 				signal: batchResult.signal,
 				structuredOutcome: batchResult.structuredOutcome,
-				requireCleanBaselineMatch: Boolean(expectedCleanTreeFingerprint),
+				requireCleanBaselineMatch: Boolean(fingerprint),
 				vitestJsonParsedOk: batchResult.vitestJsonParsedOk,
 				vitestJsonReportIndicatesFailure: batchResult.vitestJsonReportIndicatesFailure,
-				snapshotDriftedFromRoundBaseline,
-				dependencyEnvDriftedFromRoundBaseline,
+				snapshotDriftedFromRoundBaseline: before.snapshotDrifted || after.snapshotDrifted,
+				dependencyEnvDriftedFromRoundBaseline: before.dependencyDrifted || after.dependencyDrifted,
 				stdout: batchResult.stdout,
 				stderr: batchResult.stderr,
 			});
@@ -678,6 +841,21 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 				if (integrity.reason) {
 					process.stderr.write(`[check:full:incremental] ! ${integrity.reason}\n`);
 				}
+			}
+			// 补测只把确证的失败记入快败集，绝不提供默认套件的 passed、计数或日志。
+			if (requirePackagedTest) {
+				const [result] = batchResult.parsedResults;
+				if (
+					integrity.batchInvalidated ||
+					batchResult.parsedResults.length !== 1 ||
+					result?.testFile !== DIST_TRIGGERED_RUNTIME_TEST ||
+					result.status !== "failed"
+				)
+					return integrity;
+			} else {
+				executedFilesCount += expectedFiles.length;
+				combinedRootStdout += batchResult.stdout;
+				combinedRootStderr += batchResult.stderr;
 			}
 			const applied = applyIncrementalBatchOutcomeToLedger({
 				ledger: activeLedger,
@@ -700,6 +878,7 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 		};
 
 		const appendRoundSummaryAndSave = async (allPassed: boolean): Promise<void> => {
+			saveInterruptedRound = undefined;
 			const roundConcludedAtIso = new Date().toISOString();
 			const nextRoundHistory = [
 				...activeLedger.roundHistory,
@@ -745,6 +924,23 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 			await writeIncrementalFullSuiteLedger(ledgerPath, activeLedger);
 		};
 
+		saveInterruptedRound = () => appendRoundSummaryAndSave(false);
+		// 必须先于默认批次，否则默认跳过的同名文件可能已写入通过断点。
+		if (isolated && liveSet.has(DIST_TRIGGERED_RUNTIME_TEST)) {
+			const packaged = await runRootBatch({
+				label: "原工作树打包态补测",
+				project: "runtime-integration-serial",
+				files: [DIST_TRIGGERED_RUNTIME_TEST],
+				isFullProject: false,
+				requirePackagedTest: true,
+			});
+			if (packaged.effectiveExitCode !== 0) {
+				await appendRoundSummaryAndSave(false);
+				process.stderr.write("[check:full:incremental] ✗ 打包态补测失败或中止，不签发整树共享收据。\n");
+				return packaged.effectiveExitCode;
+			}
+		}
+
 		// 2. 优先快败：先重跑上一轮失败的根测试文件（早于全量 web:test，数秒暴露未修完的失败）
 		for (const project of projects) {
 			const priorityFiles = plan.priorityFailedFilesByProject[project];
@@ -753,30 +949,13 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 			for (let batchIdx = 0; batchIdx < priorityBatches.length; batchIdx++) {
 				const subFiles = priorityBatches[batchIdx];
 				if (!subFiles || subFiles.length === 0) continue;
-				const beforeBatchSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
-				const beforeBatchEnvKey = computeValidationRuntimeEnvironment(repoRoot, {
-					dependencyScope: rootDependencyScope,
-				}).environmentKeySha256;
 				const batchSuffix = priorityBatches.length > 1 ? ` 批次 ${batchIdx + 1}/${priorityBatches.length}` : "";
-				const batchResult = await runVitestBatchWithJsonCapture({
+				const integrity = await runRootBatch({
 					label: `${project}（优先复测上轮失败 ${subFiles.length} 文件${batchSuffix}）`,
 					project,
 					files: subFiles,
 					isFullProject: false,
-					repoRoot,
-					expectedCleanTreeFingerprint,
-					expectedEnvironmentKeySha256: expectedCanaryEnvironmentKey,
 				});
-				executedFilesCount += subFiles.length;
-				combinedRootStdout += batchResult.stdout;
-				combinedRootStderr += batchResult.stderr;
-				const integrity = await recordBatchIntoLedger(
-					project,
-					subFiles,
-					batchResult,
-					beforeBatchSnapshot,
-					beforeBatchEnvKey,
-				);
 				if (integrity.abortedBySignal || integrity.effectiveExitCode !== 0 || failedInThisRound.size > 0) {
 					await appendRoundSummaryAndSave(false);
 					process.stderr.write(
@@ -806,7 +985,14 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 			} else {
 				const beforeWebEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: "web" });
 				const webStartedAt = new Date().toISOString();
-				const webResult = await runCommandStreaming("web:test:full", "npm", ["run", "web:test:full"], repoRoot);
+				const webResult = await runCommandStreaming(
+					controller.signal,
+					"web:test:full",
+					"npm",
+					["run", "web:test:full"],
+					repoRoot,
+				);
+				controller.signal.throwIfAborted();
 				const webConcludedAt = new Date().toISOString();
 				const afterWebSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
 				const afterWebEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: "web" });
@@ -862,33 +1048,16 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 			for (let batchIdx = 0; batchIdx < subBatches.length; batchIdx++) {
 				const subFiles = subBatches[batchIdx];
 				if (!subFiles || subFiles.length === 0) continue;
-				const beforeBatchSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
-				const beforeBatchEnvKey = computeValidationRuntimeEnvironment(repoRoot, {
-					dependencyScope: rootDependencyScope,
-				}).environmentKeySha256;
 				const batchLabel =
 					subBatches.length > 1
 						? `${project}（子批次 ${batchIdx + 1}/${subBatches.length}，${subFiles.length}/${remainingFiles.length} 文件）`
 						: `${project}（${isSingleFullProjectBatch ? "全量" : "增量"} ${subFiles.length} 文件）`;
-				const batchResult = await runVitestBatchWithJsonCapture({
+				const integrity = await runRootBatch({
 					label: batchLabel,
 					project,
 					files: subFiles,
 					isFullProject: isSingleFullProjectBatch,
-					repoRoot,
-					expectedCleanTreeFingerprint,
-					expectedEnvironmentKeySha256: expectedCanaryEnvironmentKey,
 				});
-				executedFilesCount += subFiles.length;
-				combinedRootStdout += batchResult.stdout;
-				combinedRootStderr += batchResult.stderr;
-				const integrity = await recordBatchIntoLedger(
-					project,
-					subFiles,
-					batchResult,
-					beforeBatchSnapshot,
-					beforeBatchEnvKey,
-				);
 				if (integrity.abortedBySignal || integrity.effectiveExitCode !== 0 || failedInThisRound.size > 0) {
 					await appendRoundSummaryAndSave(false);
 					process.stderr.write(
@@ -899,36 +1068,30 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 			}
 		}
 
+		controller.signal.throwIfAborted();
 		await appendRoundSummaryAndSave(true);
+		controller.signal.throwIfAborted();
 		const roundConcludedAtIso = activeLedger.updatedAtIso;
 
 		// 仅在前后树与依赖环境均稳定、干净、非空测试集且直通全量（0 结转）时签发标准整树共享收据
-		const afterRootSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
-		const afterRootEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: rootDependencyScope });
+		const finalBaseline = checkRound();
 		const rootReceiptSafety = evaluateSharedValidationReceiptSafetyGate({
 			suiteScope: "root-tests",
-			repositoryPath: repoRoot,
+			repositoryPath: rootTestsPath,
 		});
-		const treeAndEnvStableForRoot =
-			rootReceiptSafety.allowed &&
-			currentSnapshot.isClean &&
-			afterRootSnapshot.isClean &&
-			afterRootSnapshot.commitSha === currentSnapshot.commitSha &&
-			afterRootSnapshot.treeOid === currentSnapshot.treeOid &&
-			afterRootSnapshot.worktreeFingerprintSha256 === currentSnapshot.worktreeFingerprintSha256 &&
-			afterRootEnv.environmentKeySha256 === runtimeEnv.environmentKeySha256;
-		if (
-			treeAndEnvStableForRoot &&
-			!anySubBatchAbortedOrInvalidated &&
-			plan.coverageMode === "direct-full-tree" &&
-			plan.totalLiveFiles > 0 &&
-			executedFilesCount === plan.totalLiveFiles &&
-			failedInThisRound.size === 0
-		) {
+		receiptBlocker ??= rootReceiptSafety.reason;
+		if (finalBaseline.snapshotDrifted) receiptBlocker ??= "candidate_drift";
+		if (finalBaseline.dependencyDrifted) receiptBlocker ??= "dependency_environment_drift";
+		if (anySubBatchAbortedOrInvalidated || failedInThisRound.size > 0 || executedFilesCount !== plan.totalLiveFiles) {
+			receiptBlocker ??= "incomplete_root_tests";
+		}
+		if (!receiptBlocker && cleanBaseline) {
 			try {
 				const receipt = await recordSharedValidationReceipt({
-					repositoryPath: repoRoot,
-					commitRef: currentSnapshot.commitSha,
+					repositoryPath: rootTestsPath,
+					expectedCommitSha: currentSnapshot.commitSha,
+					expectedTreeOid: currentSnapshot.treeOid,
+					expectedContentManifestSha256: cleanBaseline.contentManifestSha256,
 					subtreeScope: "full-tree",
 					suiteScope: "root-tests",
 					argv: ["npm", "run", "test"],
@@ -948,18 +1111,33 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 					`[check:full:incremental] 警告：整树共享收据签发跳过（${receiptError instanceof Error ? receiptError.message : String(receiptError)}）\n`,
 				);
 			}
-		} else if (currentSnapshot.isClean && plan.coverageMode === "direct-full-tree" && !treeAndEnvStableForRoot) {
+		} else {
 			process.stderr.write(
-				"[check:full:incremental] 警告：根测试运行期间工作树或依赖环境发生变化，跳过整树共享收据签发。\n",
+				`[check:full:incremental] 跳过整树共享收据签发（${receiptBlocker ?? "missing_clean_baseline"}）。\n`,
 			);
 		}
 
+		controller.signal.throwIfAborted();
 		process.stdout.write(
 			`\n[check:full:incremental] 全部通过 | 覆盖口径=${plan.coverageMode} | 本轮实跑=${executedFilesCount} | 结转通过=${plan.carriedOverPassedFiles.length} | 账本=${ledgerPath}\n`,
 		);
 		return 0;
+	} catch (error) {
+		if (controller.signal.aborted && error === controller.signal.reason) {
+			isolated?.remove();
+			isolated = undefined;
+			await saveInterruptedRound?.();
+			return error === "SIGINT" ? 130 : 143;
+		}
+		throw error;
 	} finally {
-		await ledgerLock.release();
+		try {
+			isolated?.remove();
+			await ledgerLock.release();
+		} finally {
+			process.off("SIGINT", cancel);
+			process.off("SIGTERM", cancel);
+		}
 	}
 }
 

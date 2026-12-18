@@ -1,6 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-
 import type {
 	RuntimeGitCheckoutResponse,
 	RuntimeGitDiscardResponse,
@@ -8,6 +7,7 @@ import type {
 	RuntimeGitSyncResponse,
 	RuntimeGitSyncSummary,
 } from "../core/api-contract";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import { runGit } from "./git-utils";
 
 interface GitPathFingerprint {
@@ -262,6 +262,15 @@ export async function runGitSyncAction(options: {
 }): Promise<RuntimeGitSyncResponse> {
 	const initialSummary = await getGitSyncSummary(options.cwd);
 
+	if (options.action === "push" && (await publicMainRef(options.cwd))) {
+		return {
+			ok: false,
+			action: options.action,
+			summary: initialSummary,
+			output: "",
+			error: "Public-first 项目仅允许使用 cross-device-sync sync-task 交回经核验的提交。",
+		};
+	}
 	if (options.action === "pull" && initialSummary.changedFiles > 0) {
 		return {
 			ok: false,

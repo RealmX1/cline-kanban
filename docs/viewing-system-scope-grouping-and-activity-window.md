@@ -86,6 +86,10 @@
 - **相邻任务热键** `Option/Alt + ↑/↓` 按可见分区的显示顺序循环（`use-viewing-system-focus-view-adjacent-task-keyboard-navigation.ts`），两种范围、两种分组同一条规则；Backlog 行打开编辑器，不参与。
 - **移入 Validation 后**：焦点接到它在**同一分区**的邻项（下一项，没有就上一项），Stage 分组是同阶段，Action 分组是同分区（`use-viewing-system-same-section-neighbor-focus-navigation-after-validation-move.ts`）；不接管时焦点留在原任务上。
 
+## 草稿与刚发出的卡
+
+顶部「草稿 N / 刚发出」按钮列出各项目没发的草稿和最近发过消息的卡，有意不受范围、分组和时间窗影响。归属与同步规则见 `docs/task-message-drafts-and-long-message-composer.md`。
+
 ## 多选发起
 
 Backlog 行可勾选，或 Shift / ⌘ / Ctrl 点击，在范围内跨项目、跨设备选择，底部操作条加按设备分组的确认框（`use-backlog-task-card-batch-start-selection-state.ts`）。选择键为 `(workspaceId, taskId)`，代次取条目的 `createdAt`。当前项目的卡走批量启动，其他项目与设备的卡逐张经 runtime 启动。只读、离线、迁移中、搁置的卡不可选。只出现在 Pinned 分区的 Backlog 卡（Action 分组的 Recent 默认不列 Backlog、时间窗外的置顶卡）也可选。确认时当前项目的卡再按整板复核，其他项目与设备的卡启动前读一次所属项目的卡复核：确认期间已被搁置、进入迁移围栏或换成同号新卡的跳过（单卡启动会解除 Backlog 卡的搁置）。

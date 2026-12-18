@@ -1,5 +1,7 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { TRPCError } from "@trpc/server";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { maybeFormatPeerInstanceDeleteUnsupportedError } from "../../../src/commands/task";
 import { stripRuntimeOnlyTaskSessionSummaryFieldsDeeply } from "../../../src/core/browser-task-session-summary-projection";
 import type {
@@ -13,6 +15,8 @@ import {
 	PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS,
 	resolvePeerKanbanInstanceIngressProcedureClassification,
 } from "../../../src/core/peer-kanban-instance-ingress-procedure-classification";
+import { digest } from "../../../src/cross-device-sync/public-first";
+import { PublicMainConfirmations } from "../../../src/cross-device-sync/publication-approval";
 import { issuePeerKanbanInstanceAccessGrant } from "../../../src/peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
 import {
 	flushPeerKanbanInstanceIngressAccessLog,
@@ -20,6 +24,8 @@ import {
 } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import { authenticatePeerKanbanInstanceIngressRequest } from "../../../src/server/peer-kanban-instance-ingress-server";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../../src/trpc/app-router";
+import { getTaskWorktreePath } from "../../../src/workspace/task-worktree";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { createTempDir } from "../../utilities/temp-dir";
 
 const procedurePaths = Object.keys(
@@ -71,6 +77,193 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
+describe("公开主线的待审明细与决定", () => {
+	const decision = { id: "8fdb3f51-4427-40a9-8a0a-720c2d213412", approval: "1".repeat(64), approved: true };
+	const scope = {
+		taskId: "abcde",
+		base: "2".repeat(40),
+		candidate: "3".repeat(40),
+		approval: decision.approval,
+		gitDirectoryHash: "4".repeat(64),
+	};
+	const waiting = { key: "e5b16576-6a64-4f1f-a1ae-9daf6577ad9f", received: false };
+	const peerOrigin = {
+		originPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+		originKanbanInstanceDisplayName: "来访实例",
+		peerKanbanInstanceAccessGrantId: "grant-under-test",
+		actorAsResolvedByOriginKanbanInstance: {
+			kanbanActorKind:
+				"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+		},
+	};
+	const workspace = { workspaceId: "ws-1", workspacePath: "/fake/repo" };
+	let fixture: ReturnType<typeof createIsolatedGitTestWorkspaceFixture>;
+	beforeEach(() => {
+		fixture = createIsolatedGitTestWorkspaceFixture();
+		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv("USERPROFILE", fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv(
+			"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+			join(fixture.fixtureRootDirectoryPath, "ledger"),
+		);
+	});
+	afterEach(async () => {
+		await flushPeerKanbanInstanceIngressAccessLog();
+		fixture.cleanup();
+	});
+
+	function withApprovals(peer: PeerKanbanInstanceAccessorPrincipal | null) {
+		const context = contextFor(peer);
+		context.requestedWorkspaceId = workspace.workspaceId;
+		context.workspaceScope = workspace;
+		const service = new PublicMainConfirmations();
+		context.publicMainConfirmations = service;
+		context.broadcastPublicMainConfirmations = vi.fn();
+		return { context, service };
+	}
+
+	async function prepareTaskWorktree(context: RuntimeTrpcContext) {
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo" });
+		await writeFile(join(repo.repositoryPath, "file"), "content");
+		repo.commitAllRepositoryFilesAtDate({ message: "initial", authorAndCommitterIsoDate: "2026-01-01T00:00:00Z" });
+		context.workspaceScope = { ...workspace, workspacePath: repo.repositoryPath };
+		const cwd = getTaskWorktreePath(repo.repositoryPath, scope.taskId);
+		await mkdir(dirname(cwd), { recursive: true });
+		repo.createLinkedWorktree({
+			branchName: "work",
+			worktreeDirectoryName: "repo",
+			isolatedWorktreeParentDirectoryPath: dirname(cwd),
+		});
+		const gitDirectoryHash = digest(
+			repo.runGit(["rev-parse", "--absolute-git-dir"], { workingDirectoryPath: cwd }).stdout.trim(),
+		);
+		const read = vi.fn().mockResolvedValue({
+			taskCardLookupOutcome: "task_card_found_on_workspace_board",
+			taskCardSnapshot: {
+				taskCard: { id: scope.taskId, worktreeMode: "branch" },
+				boardColumnIdContainingTaskCard: "in_progress",
+			},
+		});
+		context.taskCardActionApi = { ...context.taskCardActionApi, readTaskCardWithBoardColumn: read };
+		return { cwd, read, input: { ...scope, gitDirectoryHash } };
+	}
+
+	it.each([
+		{ path: "workspace.listPublicMainConfirmations", input: undefined },
+		{ path: "workspace.decidePublicMainConfirmation", input: decision },
+	])("$path 同时要求已配对的最高档权限、原始网页身份和专用会话验证", async ({ path, input }) => {
+		const { context, service } = withApprovals(principal("act_as_user"));
+		const visible = {
+			id: decision.id,
+			taskId: scope.taskId,
+			base: scope.base,
+			candidate: scope.candidate,
+			approval: scope.approval,
+			target: "https://example.com/project.git",
+			count: 1,
+			createdAt: 1,
+			commits: [{ sha: scope.candidate, author: "Tester", title: "example" }],
+		};
+		const internal = { ...visible, gitDirectoryHash: scope.gitDirectoryHash };
+		const list = vi.spyOn(service, "list").mockReturnValue([internal]);
+		const decide = vi.spyOn(service, "decide").mockResolvedValue(true);
+		const invoke = () => callProcedure(context, path, input);
+		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = peerOrigin;
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		context.peerVerifiedPublicMainBrowser = true;
+		for (const level of ["read", "operate"] as const) {
+			context.peerKanbanInstanceAccessorPrincipal = principal(level);
+			expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		}
+		context.peerKanbanInstanceAccessorPrincipal = principal("act_as_user", { grantId: "other" });
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		context.peerKanbanInstanceAccessorPrincipal = principal("act_as_user");
+		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = {
+			...peerOrigin,
+			actorAsResolvedByOriginKanbanInstance: null,
+		};
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		expect(list).not.toHaveBeenCalled();
+		expect(decide).not.toHaveBeenCalled();
+		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = peerOrigin;
+		expect(await invoke()).toEqual(input ? true : [visible]);
+		if (input) expect(decide).toHaveBeenCalledWith(workspace.workspaceId, decision.id, decision.approval, true);
+		else expect(list).toHaveBeenCalledWith(workspace.workspaceId);
+
+		context.peerKanbanInstanceAccessorPrincipal = null;
+		delete context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+		context.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus = "verified";
+		context.hasBrowserRequestOriginHeaders = true;
+		context.hasTrustedBrowserOriginForQuotaControlPlane = true;
+		context.webUiPageLoadRequestOriginNonceBrowserSessionBound = true;
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		context.hasVerifiedBrowserUiSessionCookie = true;
+		expect(await invoke()).toEqual(input ? true : [visible]);
+	});
+
+	it("本机 CLI 的任务或项目声明冲突时不回退到当前目录，等待时传递中断信号和签收值", async () => {
+		const { context, service } = withApprovals(null);
+		const { input, cwd } = await prepareTaskWorktree(context);
+		const request = vi.spyOn(service, "request").mockResolvedValue(waiting.key);
+		const wait = vi.spyOn(service, "wait").mockResolvedValue(false);
+		const signal = new AbortController().signal;
+		const caller = runtimeAppRouter.createCaller(context, { signal }).workspace;
+		const invoke = () => caller.requestPublicMainConfirmation(input);
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		expect(await rejectionCodeOf(caller.waitForPublicMainConfirmation(waiting))).toBe("FORBIDDEN");
+		const env: Record<string, string> = { KANBAN_TASK_ID: scope.taskId };
+		context.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader = {
+			cliActorClaimsRequestHeaderStatus: "present",
+			claims: {
+				claimedEnvironmentVariableValuesByName: env,
+				invokingProcessWorkingDirectory: cwd,
+				invokingKanbanCliCodeVersion: "test",
+			},
+		};
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_HOOK_WORKSPACE_ID = "other";
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_HOOK_WORKSPACE_ID = workspace.workspaceId;
+		env.KANBAN_TASK_ID = "other";
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_TASK_ID = scope.taskId;
+		expect(await rejectionCodeOf(caller.requestPublicMainConfirmation(scope))).toBe("FORBIDDEN");
+		context.hasBrowserRequestOriginHeaders = true;
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		expect(await rejectionCodeOf(caller.waitForPublicMainConfirmation(waiting))).toBe("FORBIDDEN");
+		expect(request).not.toHaveBeenCalled();
+		expect(wait).not.toHaveBeenCalled();
+		context.hasBrowserRequestOriginHeaders = false;
+		expect(await invoke()).toBe(waiting.key);
+		expect(await caller.waitForPublicMainConfirmation(waiting)).toBe(false);
+		expect(wait).toHaveBeenCalledWith(workspace.workspaceId, waiting.key, signal, false);
+	});
+
+	it("无会话绑定的本机 CLI 必须位于当前项目真实任务的独立工作树", async () => {
+		const { context, service } = withApprovals(null);
+		const request = vi.spyOn(service, "request").mockResolvedValue(waiting.key);
+		const { input, cwd, read } = await prepareTaskWorktree(context);
+		read.mockResolvedValueOnce({ taskCardLookupOutcome: "task_card_not_found_on_workspace_board" });
+		const claims = {
+			claimedEnvironmentVariableValuesByName: {},
+			invokingProcessWorkingDirectory: cwd,
+			invokingKanbanCliCodeVersion: "test",
+		};
+		context.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader = {
+			cliActorClaimsRequestHeaderStatus: "present",
+			claims,
+		};
+		const invoke = () => callProcedure(context, "workspace.requestPublicMainConfirmation", input);
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		expect(read).toHaveBeenCalledWith(context.workspaceScope, { taskId: scope.taskId });
+		claims.invokingProcessWorkingDirectory = fixture.isolatedHomeDirectoryPath;
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		expect(request).not.toHaveBeenCalled();
+		claims.invokingProcessWorkingDirectory = cwd;
+		expect(await invoke()).toBe(waiting.key);
+	});
+});
+
 describe("对端入口的 procedure 守卫", () => {
 	it("分类表里的每一项都对应路由器里真实存在的 procedure", () => {
 		for (const path of Object.keys(PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS)) {
@@ -98,6 +291,8 @@ describe("对端入口的 procedure 守卫", () => {
 		"runtime.resetAllState",
 		"runtime.requestRuntimeStopTerminatingHostedAgentSessions",
 		"runtime.issueKanbanWebUiPageLoadRequestOriginNonce",
+		"workspace.requestPublicMainConfirmation",
+		"workspace.waitForPublicMainConfirmation",
 		"workspace.saveState",
 		"workspace.runGitSyncAction",
 		"workspace.discardGitChanges",

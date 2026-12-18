@@ -24,6 +24,7 @@ import {
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
 import {
 	isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId,
+	PEER_PUBLIC_MAIN_BROWSER_HEADER,
 	resolvePeerKanbanInstanceIngressProcedureClassification,
 } from "../core/peer-kanban-instance-ingress-procedure-classification";
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
@@ -749,6 +750,7 @@ function parseJsonOrReject(text: string, description: string): unknown {
 }
 
 export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
+	isVerifiedBrowserForPublicMainConfirmation?: (request: IncomingMessage) => Promise<boolean>;
 	verifyWebUiPageLoadRequestOriginNonce: (
 		request: IncomingMessage,
 	) => KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
@@ -833,12 +835,24 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				`这个操作不支持在其他实例的项目上执行${notForwardable.length > 0 ? `（${notForwardable.join("、")}）` : ""}，请在所属实例上操作。`,
 			);
 		}
-		if (dependencies.verifyWebUiPageLoadRequestOriginNonce(request) === "unknown") {
+		const nonceStatus = dependencies.verifyWebUiPageLoadRequestOriginNonce(request);
+		if (nonceStatus === "unknown") {
 			return reject(
 				"PRECONDITION_FAILED",
 				KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 			);
 		}
+		const publicMainBrowserRequest = procedurePaths.some(
+			(path) =>
+				path === "workspace.listPublicMainConfirmations" || path === "workspace.decidePublicMainConfirmation",
+		);
+		if (
+			publicMainBrowserRequest &&
+			(request.method !== "POST" ||
+				nonceStatus !== "verified" ||
+				!(await dependencies.isVerifiedBrowserForPublicMainConfirmation?.(request)))
+		)
+			return reject("FORBIDDEN", "公开确认必须来自已验证的看板网页。");
 		const peer = await (dependencies.findPairedPeer ?? findPairedPeerKanbanInstanceRecordWithAccessToken)(
 			target.persistentKanbanInstanceId,
 		);
@@ -881,8 +895,14 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 								target.persistentKanbanInstanceId,
 							),
 						);
-			// 解析失败不挡请求：所属实例照样知道来自哪个实例，只是「实例上的谁」记为未转述。
+			// 公开确认要求可核对的网页来源。普通操作仍可仅记录来访实例。
 			const resolvedLocalActor = await dependencies.resolveLocalRequestOriginActor?.(request).catch(() => null);
+			if (
+				publicMainBrowserRequest &&
+				resolvedLocalActor?.resolvedKanbanActor.kanbanActorKind !==
+					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation"
+			)
+				return reject("FORBIDDEN", "未能核对公开确认的网页来源。");
 			localRequestOriginActor = resolvedLocalActor
 				? refineLocalRequestOriginActorWithWebUiBoardMutationInitiatorOfPeerBacklogTaskCreation(
 						resolvedLocalActor,
@@ -970,6 +990,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 						PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 					),
 					"x-kanban-workspace-id": target.workspaceId,
+					...(publicMainBrowserRequest ? { [PEER_PUBLIC_MAIN_BROWSER_HEADER]: "1" } : {}),
 					// 允许 Node fetch 协商 gzip/br 压缩（响应经 .text() 自动解压后再在本机改写并交给本机压缩层），显著降低大看板传输耗时。
 					...(upstreamBody === undefined ? {} : { "content-type": "application/json" }),
 					...(forwardedRequestOriginActorHeaderValue === null

@@ -22,6 +22,7 @@ import {
 	type ViewingSystemSectionBlockProps,
 } from "@/components/detail-panels/viewing-system-section-block";
 import { crossProjectTaskSwitcherFocusedTaskVisibilityPanelAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
+import { TaskMessageRecoveryMenu } from "@/components/task-message-draft/task-message-recovery-menu";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { DeletedTaskHistoryIcon } from "@/components/ui/deleted-task-history-icon";
@@ -379,6 +380,7 @@ export function ViewingSystemPanel({
 							</button>
 						</Tooltip>
 					) : null}
+					<TaskMessageRecoveryMenu host={host} />
 					<ViewingSystemProjectDeviceFilter model={model} />
 					<ViewingSystemViewControls model={model} />
 				</div>

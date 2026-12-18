@@ -39,6 +39,7 @@ import type { TaskClosureRecord } from "../../core/task-closure-contract";
 import type { TaskCreationOrigin } from "../../core/task-creation-origin-contract";
 import { resolveMainTaskConversationSessionId } from "../../core/task-main-conversation-session-binding";
 import type { GetRelationNeighborhoodSummaryResponse } from "../../core/work-unit-relation-read-api-contract";
+import { publicMainRef } from "../../cross-device-sync/public-first";
 import { loadPersistedWorkspaceStateById } from "../../state/workspace-state";
 import { readTaskClosureHistory } from "../../task-closure/task-closure-operation-store";
 import { filterLocalExistingGitCommitOids, runGit } from "../../workspace/git-utils";
@@ -166,13 +167,16 @@ async function assertCapturedGitTreesComplyWithExclusionPolicy(input: {
 	await inspectDiffAgainstHead(input.worktreeTree);
 
 	if (input.baseRef) {
+		const publicRef = await publicMainRef(input.repoPath, input.baseRef);
 		const baseCommitRes = await runGit(input.repoPath, [
 			"rev-parse",
 			"--verify",
 			"--quiet",
 			"--end-of-options",
-			`${input.baseRef}^{commit}`,
+			`${publicRef ?? input.baseRef}^{commit}`,
 		]);
+		if (publicRef && (!baseCommitRes.ok || !baseCommitRes.stdout))
+			throw new Error("缺少已核验的 origin/main，无法检查胶囊历史，已停止导出。");
 		if (baseCommitRes.ok && baseCommitRes.stdout && baseCommitRes.stdout !== input.headCommit) {
 			// 扫描 baseRef..HEAD 可达历史中的全部提交（含合并提交与后续又被删除的历史提交），
 			// 防止任务分支先提交 .env 再删除它后仍经 git bundle 历史泄露出去，同时不误伤 baseRef 之前仓库基线已有文件。
@@ -188,6 +192,7 @@ async function assertCapturedGitTreesComplyWithExclusionPolicy(input: {
 				"--end-of-options",
 				`${baseCommitRes.stdout}..${input.headCommit}`,
 			]);
+			if (publicRef && !branchHistoryAdded.ok) throw new Error("胶囊历史扫描失败，已停止导出。");
 			if (branchHistoryAdded.ok) {
 				for (const rawPath of splitNulTerminated(branchHistoryAdded.stdout)) {
 					const filePath = rawPath.replace(/^\n+/u, "");

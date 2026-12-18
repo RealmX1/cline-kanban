@@ -39,6 +39,10 @@ const turnCheckpointMocks = vi.hoisted(() => ({
 const taskSessionStartDiagnosticsMocks = vi.hoisted(() => ({
 	recordTaskSessionStartDiagnostic: vi.fn(async () => {}),
 }));
+const incidentRecording = vi.hoisted(() => vi.fn());
+vi.mock("../../../src/task-incident-event-archive/task-incident-event-recording", () => ({
+	recordTaskIncidentEvents: incidentRecording,
+}));
 
 const ensureTaskWorktreeMocks = vi.hoisted(() => ({
 	ensureTaskWorktreeIfDoesntExist: vi.fn(),
@@ -806,6 +810,22 @@ describe("createWorkspaceApi ensureWorktree", () => {
 		await api.ensureWorktree(workspaceScope, { taskId: "task-1", baseRef: "main" });
 
 		expect(taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic).not.toHaveBeenCalled();
+	});
+
+	it("Public-first 缓存提醒返回浏览器，只有补丁恢复失败记入任务告警", async () => {
+		incidentRecording.mockClear();
+		const ensured = { ok: true, path: "/tmp/worktree", baseRef: "main", baseCommit: "abc123" };
+		ensureTaskWorktreeMocks.ensureTaskWorktreeIfDoesntExist
+			.mockResolvedValueOnce({ ...ensured, warning: "使用远端缓存", warningKind: "base_refresh" })
+			.mockResolvedValueOnce({ ...ensured, warning: "恢复失败" });
+		const api = createWorkspaceApiForTest();
+		const request = { taskId: "task-1", baseRef: "main" };
+		expect(await api.ensureWorktree(workspaceScope, request)).toMatchObject({ warning: "使用远端缓存" });
+		expect(incidentRecording).not.toHaveBeenCalled();
+		await api.ensureWorktree(workspaceScope, request);
+		expect(incidentRecording).toHaveBeenCalledWith([
+			expect.objectContaining({ kind: "task_worktree_saved_changes_restore_failed", message: "恢复失败" }),
+		]);
 	});
 });
 

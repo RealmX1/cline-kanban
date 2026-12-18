@@ -12,6 +12,7 @@ import type {
 	RuntimeTaskWorktreeMode,
 } from "../core/api-contract";
 import { runtimeTaskRetainedCommittedLineChangeHistorySchema } from "../core/api-contract";
+import { PUBLIC_REF_PREFIX } from "../cross-device-sync/public-first";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "../state/duplicate-project-consolidation-status";
 import { createParsedPersistedJsonFileReadCache } from "../state/parsed-persisted-json-file-read-cache";
@@ -296,7 +297,11 @@ export async function recordTaskWorktreeCreationCommitProvenance(input: {
 				existing.baseRef === effectiveDeclaredBaseRef ||
 				(existing.declaredBaseRef !== undefined && existing.declaredBaseRef === effectiveDeclaredBaseRef));
 		const nextEntryBaseRef =
-			preservesExistingHistory && existing.baseRef !== effectiveDeclaredBaseRef ? existing.baseRef : input.baseRef;
+			// 重建工作树不改变旧快照的证据来源。等下一次探测完成共同祖先与集成数迁移。
+			preservesExistingHistory &&
+			(existing.baseRef !== effectiveDeclaredBaseRef || input.baseRef.startsWith(PUBLIC_REF_PREFIX))
+				? existing.baseRef
+				: input.baseRef;
 		const previousIncarnation = existing?.incarnations.at(-1);
 		if (
 			preservesExistingHistory &&
@@ -796,6 +801,8 @@ export async function refreshTaskCommitIntegrationProvenance(
 	const persistedEntryBaseRefBeforeRefresh = entry?.baseRef ?? null;
 	let isMigratingProvenanceBaseRef = false;
 	let migratedBaseRefCommitHistoryProbeFloorCommit: string | undefined;
+	if (input.baseRef.startsWith(PUBLIC_REF_PREFIX) && !input.baseRefTipCommit)
+		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable", undefined, comparisonMetadata);
 	if (entry !== null && entry.baseRef !== input.baseRef) {
 		const firstIncarnation = entry.incarnations[0];
 		const provenanceFloorCommit =
@@ -837,7 +844,7 @@ export async function refreshTaskCommitIntegrationProvenance(
 				if (commonAncestorResult.ok && commonAncestorResult.stdout) {
 					isMigratingProvenanceBaseRef = true;
 					migratedBaseRefCommitHistoryProbeFloorCommit = commonAncestorResult.stdout;
-				} else if (commonAncestorResult.exitCode === 1) {
+				} else if (commonAncestorResult.exitCode === 1 && !input.baseRef.startsWith(PUBLIC_REF_PREFIX)) {
 					await removeTaskCommitIntegrationProvenance(input.workspaceId, input.taskId);
 					entry = null;
 					establishTaskCommitIntegrationProvenanceVersion(null);
@@ -1602,7 +1609,8 @@ export async function probeAndRefreshTaskCommitIntegrationProvenance(input: {
 		effectiveBaseRefTipCommit =
 			!input.worktreeExists &&
 			input.knownBaseRefTipCommit !== undefined &&
-			resolvedBase.baseRefComparisonTargetKind === "declared_base_ref"
+			resolvedBase.baseRefComparisonTargetKind === "declared_base_ref" &&
+			effectiveBaseRef === declaredBaseRef
 				? input.knownBaseRefTipCommit
 				: resolvedBase.effectiveBaseRefTipCommit;
 		comparisonMetadata = {

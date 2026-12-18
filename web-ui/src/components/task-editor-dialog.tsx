@@ -105,6 +105,7 @@ import {
 	forgetPeerKanbanInstanceCreationIdempotencyKey,
 	reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey,
 } from "@/state/task-editor-peer-kanban-instance-creation-idempotency-key";
+import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import {
 	rememberTaskProjectAssignmentAnalysisAccepted,
 	runTaskProjectAssignmentPreflight,
@@ -1156,6 +1157,16 @@ export function TaskEditorDialogForm({
 		// 卡已经建好，编辑器这一步的职责到此完成：之后启动失败或结果未确认，只提示去看板上处理这张卡，
 		// 不让表单停在可再次提交的状态（再提交就是另一张卡）。编辑器中途被关掉也照常启动——用户点的是「创建并启动」。
 		let createdAt = response.taskIncarnationCreatedAtEpochMs ?? response.createdBacklogTaskCard?.createdAt ?? null;
+		if (createdAt !== null)
+			taskMessageDraftSession.recordTaskCreated(
+				{
+					workspaceId: qualifiedWorkspaceId,
+					taskId: createdTaskId,
+					taskCreatedAtEpochMs: createdAt,
+					conversationSessionId: createdTaskId,
+				},
+				response.createdBacklogTaskCard?.title ?? requested.title ?? "",
+			);
 		let started = false;
 		let peerStartFailureMessage: string | null = null;
 		if (input.action !== "create") {

@@ -23,6 +23,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	TaskVisualizationPreviewRequestedMessage,
 } from "@/runtime/types";
+import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import {
 	deliverTaskVisualizationStreamMessage,
@@ -1399,6 +1400,47 @@ describe("CardDetailView", () => {
 		expect(selection.card.agentId).toBe("cline");
 		expect(selection.card.clineSettings.modelId).toBe("legacy-model");
 	});
+	it.each([
+		{ label: "移回 Backlog、没有会话在跑", isLive: false, expectedReason: "任务还没开始" },
+		{ label: "Backlog 卡上有会话在跑", isLive: true, expectedReason: null },
+	])("ACP 聊天面板的发送限制：$label", async ({ isLive, expectedReason }) => {
+		mockAgentConversationChatPanel.mockClear();
+		const selection = createSelection();
+		selection.column = { ...selection.column, id: "backlog" };
+		const summary = isLive
+			? createSessionSummary(selection.card.id, {
+					agentId: "omp",
+					sessionTransport: "acp_stdio_subprocess",
+					state: "running",
+					turnOwner: "agent",
+					liveness: "live",
+				})
+			: null;
+		await act(async () => {
+			root.render(
+				<CardDetailView
+					selection={selection}
+					currentProjectId="workspace-1"
+					selectedAgentId="omp"
+					runtimeConfig={createRuntimeConfigWithOmpSessionTransportDefault("acp_stdio_subprocess")}
+					sessionSummary={summary}
+					taskSessions={summary ? { [selection.card.id]: summary } : {}}
+					onSessionSummary={() => {}}
+					onMoveToTrash={() => {}}
+					bottomTerminalOpen={false}
+					bottomTerminalTaskId={null}
+					bottomTerminalSummary={null}
+					onBottomTerminalClose={() => {}}
+				/>,
+			);
+		});
+		expect(mockAgentConversationChatPanel).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				sendBlockedReason: expectedReason === null ? null : expect.stringContaining(expectedReason),
+			}),
+		);
+	});
+
 	it("ACP 会话渲染共享聊天面板", async () => {
 		await act(async () => {
 			root.render(
@@ -2614,6 +2656,76 @@ describe("CardDetailView", () => {
 				readOnlyNotice: expect.stringContaining("协议版本不兼容"),
 			}),
 		);
+	});
+
+	it.each([
+		{ label: "其他设备的 ACP 会话临时断连", columnId: "in_progress", isPeer: true, expectedNotice: null },
+		{ label: "移回 Backlog 的卡", columnId: "backlog", isPeer: false, expectedNotice: "任务还没开始" },
+	] as const)("没发的草稿仍看得到、改得了：$label", async ({ columnId, isPeer, expectedNotice }) => {
+		const workspaceId = isPeer ? "kimqcvgglqm5~cline-kanban" : "ws-draft";
+		const card = createCard(`draft-visible-${columnId}`);
+		const columns: BoardColumn[] = (["backlog", "in_progress", "review", "validation", "trash"] as const).map(
+			(id) => ({
+				id,
+				title: id,
+				cards: id === columnId ? [card] : [],
+			}),
+		);
+		const summary = isPeer
+			? createSessionSummary(card.id, { agentId: "omp", sessionTransport: "acp_stdio_subprocess" })
+			: null;
+		taskMessageDraftSession.setText(
+			{ workspaceId, taskId: card.id, taskCreatedAtEpochMs: card.createdAt, conversationSessionId: card.id },
+			card.title,
+			"断连前写到一半",
+		);
+		await act(async () => {
+			root.render(
+				<NonModalFloatingFormWindowHostProvider>
+					<TooltipProvider>
+						<CardDetailView
+							selection={{
+								card,
+								column: columns.find((column) => column.id === columnId) as BoardColumn,
+								allColumns: columns,
+							}}
+							currentProjectId={workspaceId}
+							selectedAgentId="codex"
+							sessionSummary={summary}
+							taskSessions={summary ? { [card.id]: summary } : {}}
+							owningPeerKanbanInstance={
+								isPeer
+									? {
+											persistentKanbanInstanceId: "kimqcvgglqm5",
+											displayName: "M4 MM",
+											reachabilityStatus: "unreachable",
+											lastSuccessfulReadAtEpochMs: 1000,
+											grantedPermissionLevel: "act_as_user",
+											acceptsNewTasksFromPeerInstances: false,
+											releasesTasksToPeerInstances: false,
+											peerProtocolVersionCompatible: true,
+										}
+									: null
+							}
+							isPeerInstanceTemporarilyDisconnected={isPeer}
+							onForceRecheckPeerConnection={() => {}}
+							onSessionSummary={() => {}}
+							onMoveToTrash={() => {}}
+							bottomTerminalOpen={false}
+							bottomTerminalTaskId={null}
+							bottomTerminalSummary={null}
+							onBottomTerminalClose={() => {}}
+						/>
+					</TooltipProvider>
+				</NonModalFloatingFormWindowHostProvider>,
+			);
+		});
+		const composer = container.querySelector("[data-testid=task-message-composer]");
+		expect(composer?.textContent).toContain("断连前写到一半");
+		await act(async () => composer?.querySelector<HTMLButtonElement>("button[aria-expanded=false]")?.click());
+		expect(container.querySelector("[data-testid=task-message-composer] textarea")).not.toBeNull();
+		if (expectedNotice)
+			expect(container.querySelector("[data-testid=task-message-composer]")?.textContent).toContain(expectedNotice);
 	});
 
 	it("远端 Backlog 卡未指定 Agent 且未启动时，Focus View 与展开卡只取所属设备 defaultAgentId（未知则留空），绝不套用本机 selectedAgentId", async () => {

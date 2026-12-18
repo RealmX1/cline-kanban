@@ -23,6 +23,7 @@ import {
 import { writeGreenAttestation } from "./deploy-impact";
 import { resolveRepositoryGitIdentity } from "./git-refs";
 import { GREEN_ATTESTATION_NOTES_REF, syncNotesWithCoordinationRemote } from "./notes";
+import { requirePublicCommitIfEnabled } from "./public-first";
 
 const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 20_000;
@@ -40,6 +41,7 @@ export async function readLocalInstanceIdentity(): Promise<LocalInstanceIdentity
 }
 
 export type TrainGreenPublication =
+	| { outcome: "public_base_unverified" }
 	| { outcome: "not_configured" }
 	| {
 			outcome: "attempted";
@@ -62,6 +64,11 @@ export async function publishTrainGreenAcrossDevices(input: {
 	verifiedAtIso: string;
 }): Promise<TrainGreenPublication> {
 	if (!(await readCrossDeviceSyncConfig(input.repoPath)).coordinationRemote) return { outcome: "not_configured" };
+	try {
+		await requirePublicCommitIfEnabled(input.repoPath, input.commitOid, input.baseRef);
+	} catch {
+		return { outcome: "public_base_unverified" };
+	}
 	const identity = await readLocalInstanceIdentity();
 	let attestationNotes: { outcome: string; detail: string | null };
 	try {

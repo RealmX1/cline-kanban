@@ -60,6 +60,35 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 		durationMs: 10,
 	});
 
+	it("浏览器验收环境不可用时在开跑前停下，不白跑前 5 阶段、不留失败记录；只跑其他阶段时不受影响", async () => {
+		const ctx = createTrainFixtureWithPackagedBrowserConfig();
+		const executedStages: string[] = [];
+		const run = (stages?: ["typecheck"]) =>
+			runMainlineTestTrain({
+				repositoryPath: ctx.root,
+				stateRootDirectory: ctx.stateRoot,
+				receiptStoreRootDirectory: ctx.receiptRoot,
+				packagedBrowserAcceptanceReceiptStoreDir: ctx.pbaReceiptRoot,
+				env: ctx.env,
+				stages,
+				stageExecutor: async (input) => {
+					executedStages.push(input.stage);
+					return passingStageExecutor(input);
+				},
+			});
+
+		expect(await run()).toMatchObject({
+			outcome: "environment_blocked",
+			targetCommitSha: ctx.commit1,
+			missingHostTools: [{ tool: "chromium", reason: expect.any(String) }],
+		});
+		expect(executedStages).toEqual([]);
+		expect(existsSync(ctx.receiptRoot)).toBe(false);
+
+		expect((await run(["typecheck"])).outcome).not.toBe("environment_blocked");
+		expect(executedStages).toEqual(["typecheck"]);
+	});
+
 	it("第 6 阶段失败时绝不推进平台水位，且回收工作树外临时构建目录、工作树零 dist 残留", async () => {
 		const ctx = createTrainFixtureWithPackagedBrowserConfig();
 		let observedBuildDir = "";
@@ -145,7 +174,7 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 		});
 
 		expect(result.outcome).toBe("failed");
-		if (result.outcome !== "already_running") {
+		if ("runRecord" in result) {
 			expect(Object.keys(result.watermarks.watermarksByPlatform)).toHaveLength(0);
 			const browserStage = result.runRecord.stages.find((s) => s.stage === "packaged-browser-acceptance");
 			expect(browserStage?.status).toBe("failed");
@@ -237,7 +266,7 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 			packagedBrowserAcceptanceExecutor: browserExecutor,
 		});
 		expect(run1.outcome).toBe("passed");
-		if (run1.outcome !== "already_running") {
+		if ("runRecord" in run1) {
 			const watermark = Object.values(run1.watermarks.watermarksByPlatform)[0];
 			expect(watermark?.lastGreenCommitSha).toBe(ctx.commit1);
 			expect(watermark?.receiptPaths["packaged-browser-acceptance"]).toContain("pass-1.json");

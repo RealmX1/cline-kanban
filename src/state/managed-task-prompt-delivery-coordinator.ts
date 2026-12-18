@@ -25,6 +25,7 @@ import {
 } from "../core/task-message-injection-ledger";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
+import { findQueuedTaskPromptDeliveryHistoryRecord } from "./queued-task-prompt-delivery-history-archive";
 import {
 	computeQueuedTaskPromptDeliveryTextSha256,
 	getTaskEntries,
@@ -114,9 +115,15 @@ export async function registerManagedTaskPromptDeliveryBeforeDispatch(
 	);
 	const { result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		input.workspaceId,
-		(current) => {
+		async (current) => {
 			const entries = getTaskEntries(current, input.taskId);
-			const existing = entries.find((entry) => entry.queueEntryId === deliveryId);
+			const existing =
+				entries.find((entry) => entry.queueEntryId === deliveryId) ??
+				// 真人消息断线后可能隔很久才重试，那时原记录已离开热文件；只看热文件会把同一条再发一遍。
+				// 程序化消息另有注入账本去重，不为它们逐次读归档。
+				(input.deliveryRequestId && input.origin.messageType === "human_message"
+					? (await findQueuedTaskPromptDeliveryHistoryRecord(input.workspaceId, input.taskId, deliveryId))?.entry
+					: undefined);
 			if (existing) {
 				if (
 					existing.text !== input.text ||

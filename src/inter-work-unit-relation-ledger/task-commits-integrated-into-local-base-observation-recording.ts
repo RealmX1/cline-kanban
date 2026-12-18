@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { PUBLIC_REF_PREFIX } from "../cross-device-sync/public-first";
 
 import type {
 	SharedTaskCommitLandingCriterionSatisfiedObservation,
@@ -24,6 +25,7 @@ export function buildIdempotencyKeyOfTaskCommitsIntegratedIntoLocalBaseObservati
 	return [
 		"task_commits_integrated_into_local_base_observed",
 		`criterion-v${SHARED_TASK_COMMIT_LANDING_CRITERION_VERSION}`,
+		...(observation.localBaseRef.startsWith(PUBLIC_REF_PREFIX) ? [observation.localBaseRef] : []),
 		observation.workspaceId,
 		observation.taskId,
 		observation.taskCommitProvenanceIncarnationId,

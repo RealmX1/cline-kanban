@@ -1,0 +1,342 @@
+import { GitMerge, Pin } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
+import { reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
+import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import type { PublicMainConfirmation, RuntimeProjectSummary } from "@/runtime/types";
+
+const collapseAfterMs = 60_000;
+const independentRequest = { context: { sendAsIndependentHttpRequest: true } };
+type Publication = PublicMainConfirmation & {
+	key: string;
+	workspaceId: string;
+	receivedAt: number;
+	project: string;
+	device: string;
+};
+type Source = { workspaceId: string; revision: string; project: string; device: string };
+type Batch = { revision: string; requests: Publication[]; failed: boolean };
+
+function canReadConfirmations(project: RuntimeProjectSummary) {
+	const peer = project.owningPeerKanbanInstance;
+	return (
+		project.availability?.status === "available" &&
+		(!peer ||
+			(peer.grantedPermissionLevel === "act_as_user" &&
+				peer.peerProtocolVersionCompatible === true &&
+				peer.reachabilityStatus === "reachable"))
+	);
+}
+
+function confirmationSource(project: RuntimeProjectSummary): Source[] {
+	if (!project.publicMainConfirmationRevision || !canReadConfirmations(project)) return [];
+	return [
+		{
+			workspaceId: project.id,
+			revision: project.publicMainConfirmationRevision,
+			project: project.name,
+			device: project.owningPeerKanbanInstance?.displayName ?? "本机",
+		},
+	];
+}
+
+// 项目推流只通知版本变化。撤权、断线时清空明细。更新中的旧批次仅供已打开的弹窗只读展示。
+function useConfirmationBatches(projects: readonly RuntimeProjectSummary[]) {
+	const sources = useMemo(() => projects.flatMap(confirmationSource), [projects]);
+	const reads = useRef(new Map<string, Source>());
+	const [batches, setBatches] = useState(new Map<string, Batch>());
+	const load = useCallback(async (source: Source) => {
+		const { workspaceId, revision } = source;
+		reads.current.set(workspaceId, source);
+		let items: PublicMainConfirmation[] | null;
+		try {
+			// 项目首帧可能先于页面 nonce 到达。共享已在途的签发，签发完成后再核对本次读取是否仍有效。
+			await reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince(null);
+			if (reads.current.get(workspaceId) !== source) return;
+			items = await getRuntimeTrpcClient(workspaceId).workspace.listPublicMainConfirmations.mutate(
+				undefined,
+				independentRequest,
+			);
+		} catch {
+			items = null;
+		}
+		if (reads.current.get(workspaceId) !== source) return;
+		const now = Date.now();
+		setBatches((previous) => {
+			const prior = previous.get(workspaceId)?.requests;
+			const requests = (items ?? []).map((item) => ({
+				...item,
+				...source,
+				key: `${workspaceId}/${item.id}`,
+				receivedAt: prior?.find((request) => request.id === item.id)?.receivedAt ?? now,
+			}));
+			return new Map(previous).set(workspaceId, { revision, requests, failed: items === null });
+		});
+	}, []);
+
+	useEffect(() => {
+		const pending = reads.current;
+		return () => pending.clear();
+	}, []);
+
+	useEffect(() => {
+		const ids = new Set(sources.map((source) => source.workspaceId));
+		for (const id of reads.current.keys()) {
+			if (ids.has(id)) continue;
+			reads.current.delete(id);
+			setBatches((previous) => {
+				const next = new Map(previous);
+				next.delete(id);
+				return next;
+			});
+		}
+		for (const source of sources) {
+			if (reads.current.get(source.workspaceId)?.revision !== source.revision) void load(source);
+		}
+	}, [sources, load]);
+
+	const requests: Publication[] = [];
+	const refreshing: Publication[] = [];
+	const unavailable: Source[] = [];
+	for (const source of sources) {
+		const batch = batches.get(source.workspaceId);
+		if (!batch) continue;
+		if (batch.revision !== source.revision) {
+			refreshing.push(...batch.requests);
+			continue;
+		}
+		if (batch.failed) unavailable.push(source);
+		else requests.push(...batch.requests);
+	}
+	return {
+		requests: requests.sort((a, b) => a.receivedAt - b.receivedAt),
+		refreshing,
+		unavailable,
+		retry: () => {
+			for (const source of unavailable) void load({ ...source });
+		},
+	};
+}
+
+type Selection = {
+	key: string;
+	workspaceId: string;
+	collapseAt: number | null;
+	status: "open" | "sending" | "expired" | "error";
+};
+type DecisionStatus = Selection["status"] | "refreshing" | "unavailable";
+
+function openRequest({ key, workspaceId, receivedAt }: Publication, automatic: boolean): Selection {
+	return { key, workspaceId, status: "open", collapseAt: automatic ? receivedAt + collapseAfterMs : null };
+}
+
+export function usePublicMainConfirmations(projects: readonly RuntimeProjectSummary[]) {
+	const batches = useConfirmationBatches(projects);
+	const [resolved, setResolved] = useState<ReadonlySet<string>>(new Set());
+	const [selected, setSelected] = useState<Selection | null>(null);
+	const offered = useRef(new Set<string>());
+	const sending = useRef<string | null>(null);
+	const requests = batches.requests.filter((item) => !resolved.has(item.key));
+	const authorized = selected && projects.some((p) => p.id === selected.workspaceId && canReadConfirmations(p));
+	// 自动弹出和用户从铃铛打开都绑定到同一笔请求。刷新、失效或自动收起均不能让其他目标接替确认按钮。
+	useEffect(() => {
+		const first = requests.find((item) => !offered.current.has(item.key));
+		for (const item of requests) offered.current.add(item.key);
+		if (!selected && first) setSelected(openRequest(first, true));
+		if (authorized === false && selected?.status === "open") setSelected(null);
+	}, [requests, authorized, selected]);
+
+	const current = requests.find((item) => item.key === selected?.key);
+	const active = current ?? batches.refreshing.find((item) => item.key === selected?.key);
+	// 广播移除请求或连接中断可能先于决定回执。保留在途状态和错误，失权时不再显示任何提交明细。
+	let status: DecisionStatus = selected?.status ?? "open";
+	if (selected && authorized && !current && (status === "open" || (status === "error" && active))) {
+		if (active) status = "refreshing";
+		else if (batches.unavailable.some((source) => source.workspaceId === selected.workspaceId))
+			status = "unavailable";
+		else status = "expired";
+	}
+	const verifiedKey = useRef<string | undefined>(undefined);
+	useLayoutEffect(() => {
+		verifiedKey.current = current?.key;
+		return () => {
+			verifiedKey.current = undefined;
+		};
+	}, [current?.key]);
+	useEffect(() => {
+		if (!selected || selected.collapseAt === null) return;
+		const timeout = window.setTimeout(
+			() => setSelected((value) => (value === selected && !sending.current ? null : value)),
+			Math.min(collapseAfterMs, Math.max(0, selected.collapseAt - Date.now())),
+		);
+		return () => window.clearTimeout(timeout);
+	}, [selected]);
+
+	const select = (item: Publication) => {
+		if (!sending.current) setSelected(openRequest(item, false));
+	};
+	const complete = (key: string) => {
+		setResolved((previous) => new Set(previous).add(key));
+		setSelected((current) => (current?.key === key ? null : current));
+	};
+	const dismiss = () => {
+		if (sending.current || status === "sending") return;
+		if (current && status === "expired") return complete(current.key);
+		setSelected(null);
+	};
+	const decide = async (approved: boolean) => {
+		if (!current || !selected || sending.current || (status !== "open" && status !== "error")) return;
+		const { key, workspaceId, id, approval } = current;
+		// 从此刻起保留弹窗，慢请求及错误反馈均不再触发一分钟自动收起。
+		sending.current = key;
+		setSelected({ ...selected, collapseAt: null, status: "sending" });
+		try {
+			await reacquireKanbanWebUiPageLoadRequestOriginNonceUnlessAlreadyReplacedSince(null);
+			if (verifiedKey.current !== key) throw new Error("待确认请求已变化。");
+			const accepted = await getRuntimeTrpcClient(workspaceId).workspace.decidePublicMainConfirmation.mutate(
+				{
+					id,
+					approval,
+					approved,
+				},
+				independentRequest,
+			);
+			if (accepted) complete(key);
+			else setSelected((current) => (current?.key === key ? { ...current, status: "expired" } : current));
+		} catch {
+			setSelected((current) => (current?.key === key ? { ...current, status: "error" } : current));
+		} finally {
+			if (sending.current === key) sending.current = null;
+		}
+	};
+	return {
+		requests,
+		active,
+		status,
+		dismiss,
+		select,
+		decide,
+		unavailable: batches.unavailable,
+		retry: batches.retry,
+		dialogKey: selected?.key,
+	};
+}
+
+export function PinnedPublication({ request, onOpen }: { request: Publication; onOpen: () => void }) {
+	return (
+		<button
+			type="button"
+			onClick={onOpen}
+			className="flex w-full items-center gap-2 rounded-md bg-accent/10 px-2 py-2 text-left hover:bg-accent/15 focus-visible:ring-2 focus-visible:ring-border-focus"
+		>
+			<Pin size={15} className="shrink-0 text-accent" />
+			<span className="min-w-0 flex-1">
+				<span className="block truncate text-[13px] font-semibold text-text-primary">
+					待确认公开推送 · {request.project}
+				</span>
+				<span className="block truncate text-xs text-text-secondary">
+					{request.device} · {request.taskId} · {request.candidate.slice(0, 8)}
+				</span>
+			</span>
+		</button>
+	);
+}
+
+export function PublicMainConfirmationDialog({
+	request,
+	status,
+	onDismiss,
+	onDecide,
+}: {
+	request: Publication | undefined;
+	status: DecisionStatus;
+	onDismiss: () => void;
+	onDecide: (approved: boolean) => Promise<void>;
+}) {
+	const sending = status === "sending";
+	const expired = status === "expired";
+	const disabled = !request || (status !== "open" && status !== "error");
+	return (
+		<Dialog
+			open
+			onOpenChange={(open) => {
+				if (!open && !sending) onDismiss();
+			}}
+		>
+			<DialogHeader title="确认公开推送" icon={<GitMerge size={16} />} />
+			<DialogBody className="space-y-3 text-sm">
+				{request ? (
+					<>
+						<DialogDescription className="text-text-primary">
+							将 {request.count} 个提交推送到公开仓库的 <strong>origin/main</strong>
+							。提交内容、说明和作者信息将对所有人可见。
+						</DialogDescription>
+						<div className="space-y-1 rounded-md bg-surface-2 p-3 text-xs">
+							<p className="break-words font-semibold">
+								{request.device} · {request.project} · {request.taskId}
+							</p>
+							<p className="break-all text-text-secondary" dir="ltr">
+								{request.target}
+							</p>
+							<p className="break-all font-mono" dir="ltr">
+								{request.base} → {request.candidate}
+							</p>
+						</div>
+						<p className="text-xs text-text-secondary">
+							稍后处理会把请求保留在通知顶部。确认后仍会复核远端主线，请在任务中查看推送结果。
+						</p>
+						{request.count > request.commits.length && (
+							<p className="text-xs text-text-primary">
+								仅显示前 {request.commits.length} 个提交。请在任务中核对完整提交范围后再确认。
+							</p>
+						)}
+						<ol aria-label="待公开提交" className="space-y-2 break-words">
+							{request.commits.map((commit) => (
+								<li key={commit.sha} className="border-t border-border pt-2">
+									<bdi>{commit.title}</bdi>
+									<p className="text-xs text-text-secondary">
+										<code dir="ltr">{commit.sha.slice(0, 12)}</code> · <bdi>{commit.author}</bdi>
+									</p>
+								</li>
+							))}
+						</ol>
+					</>
+				) : (
+					<DialogDescription>待确认列表已更新，请在任务中核对推送结果。</DialogDescription>
+				)}
+			</DialogBody>
+			<DialogFooter className="flex-wrap gap-2">
+				{(sending || status === "refreshing") && (
+					<p role="status" className="w-full text-xs">
+						{sending ? "正在提交决定…" : "正在重新核对待确认请求…"}
+					</p>
+				)}
+				{status === "unavailable" && (
+					<p className="w-full text-xs text-status-red" role="alert">
+						无法更新待确认请求，请从通知顶部重试。
+					</p>
+				)}
+				{(expired || status === "error") && (
+					<p className="w-full text-xs text-status-red" role="alert">
+						{expired ? "请求已失效或已在其他设备处理。" : "未能确认操作结果，请检查设备连接和权限后重试。"}
+					</p>
+				)}
+				<Button className="max-md:min-h-11" variant="ghost" disabled={sending} onClick={onDismiss}>
+					{expired || !request ? "关闭" : "稍后处理"}
+				</Button>
+				<Button className="max-md:min-h-11" disabled={disabled} onClick={() => void onDecide(false)}>
+					拒绝
+				</Button>
+				<Button
+					className="max-md:min-h-11"
+					variant="primary"
+					disabled={disabled}
+					onClick={() => void onDecide(true)}
+				>
+					确认推送
+				</Button>
+			</DialogFooter>
+		</Dialog>
+	);
+}

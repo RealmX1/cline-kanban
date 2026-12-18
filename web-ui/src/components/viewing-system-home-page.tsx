@@ -4,6 +4,7 @@ import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { ViewingSystemPanel } from "@/components/detail-panels/viewing-system-panel";
+import { TaskMessageRecoveryMenu } from "@/components/task-message-draft/task-message-recovery-menu";
 import {
 	deriveAwaitingUserTaskCount,
 	deriveLiveAgentTaskCount,
@@ -78,6 +79,7 @@ function ViewingSystemHomePageHeader({
 				<ViewingSystemProjectDeviceFilter model={model} />
 			</div>
 			<div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1">
+				<TaskMessageRecoveryMenu host={host} />
 				<ViewingSystemViewControls model={model} />
 				{/* 建卡：对话框带目标项目字段（Task Creation Target Project），默认上下文项目，不切项目。 */}
 				{host.onRequestCreateTaskInBoardScope ? (

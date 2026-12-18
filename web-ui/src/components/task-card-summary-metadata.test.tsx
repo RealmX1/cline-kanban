@@ -136,7 +136,10 @@ it("非默认有效 baseRef 在卡面显式显示分支标签，即使 ahead/beh
 	}
 });
 
-it("原 baseRef 已合入默认分支并升格到 main 时：卡面保持紧凑无额外分支标签，并展示相对 main 的 behind/已集成与升格说明", async () => {
+it.each([
+	["main", "main"],
+	[`refs/kanban-public-first/${"a".repeat(64)}/origin/main`, "origin/main"],
+])("原 baseRef 已合入默认分支并升格到 %s 时，卡面只展示简短引用和升格说明", async (ref, label) => {
 	vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 	const container = document.body.appendChild(document.createElement("div"));
 	const root = createRoot(container);
@@ -157,7 +160,7 @@ it("原 baseRef 已合入默认分支并升格到 main 时：卡面保持紧凑�
 			deletions: 0,
 			stateVersion: 1,
 			workspaceGitStatus: {
-				baseRef: "main",
+				baseRef: ref,
 				declaredBaseRef: "task/b9965-cross-instance-unified-board",
 				baseRefComparisonTargetKind: "promoted_to_repository_default_branch",
 				isEffectiveBaseRefRepositoryDefaultBranch: true,
@@ -200,7 +203,7 @@ it("原 baseRef 已合入默认分支并升格到 main 时：卡面保持紧凑�
 		expect(container.querySelector("[data-task-card-non-default-base-ref]")).toBeNull();
 		const group = container.querySelector("[data-cross-project-task-switcher-row-worktree-git-metadata]");
 		expect(group?.getAttribute("aria-label")).toBe(
-			"6 commits behind main · 7 commits from this task integrated into main · Base ref task/b9965-cross-instance-unified-board merged into main",
+			`6 commits behind ${label} · 7 commits from this task integrated into ${label} · Base ref task/b9965-cross-instance-unified-board merged into ${label}`,
 		);
 		expect(group?.textContent).toContain("6");
 		expect(group?.textContent).toContain("7");
