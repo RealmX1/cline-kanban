@@ -21,6 +21,37 @@ import {
 	request,
 } from "./helpers/task-main-session-handover-coordinator-test-harness";
 
+// 冷却仍由夹具时钟控制。这里只等待异步恢复和磁盘写回，不主动驱动重启后的自动接续。
+type HandoverFixture = Parameters<Parameters<typeof fixture>[0]>[0];
+
+async function waitForAcceptedReport(
+	f: HandoverFixture,
+	resumed: ReturnType<HandoverFixture["create"]>,
+	sweep?: () => Promise<unknown>,
+) {
+	const read = async () => (await resumed.getStatus(f.scope, { taskId: "task-1" })).record;
+	try {
+		await vi.waitFor(
+			async () => {
+				await sweep?.();
+				expect((await read())?.status).toBe("awaiting_user_message");
+			},
+			{ timeout: 10_000 },
+		);
+	} catch (error) {
+		const record = await read();
+		throw new Error(
+			`交接恢复状态 ${JSON.stringify({
+				status: record?.status,
+				automaticRecovery: record?.automaticRecovery,
+				queries: f.queryReportAcceptance.mock.calls.length,
+				sends: f.sendTaskChatMessage.mock.calls.length,
+			})}`,
+			{ cause: error },
+		);
+	}
+}
+
 describe.sequential("主会话交接的持久控制与会话身份", () => {
 	it.each(["用户 Stop", "主绑定变化"] as const)("报告提交前 %s 时结算为确定未投递，重启不再发送", async (gate) =>
 		fixture(async (f) => {
@@ -195,11 +226,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				}));
 				const resumed = f.create();
 				resumed.start();
-				await vi.waitFor(async () =>
-					expect((await resumed.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-						"awaiting_user_message",
-					),
-				);
+				await waitForAcceptedReport(f, resumed);
 				expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
 			}),
 	);
@@ -230,12 +257,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			}));
 			const resumed = restart ? f.create() : coordinator;
 			if (restart) resumed.start();
-			await vi.waitFor(async () => {
-				await resumed.sweep();
-				expect((await resumed.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-					"awaiting_user_message",
-				);
-			});
+			await waitForAcceptedReport(f, resumed, () => resumed.sweep());
 			expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
 			expect((await readReportDeliveryLedger(f))[0]?.terminal_delivery_status).toBe(
 				"delivered_queued_behind_active_agent_turn",
@@ -258,11 +280,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			}));
 			const resumed = f.create();
 			resumed.start();
-			await vi.waitFor(async () =>
-				expect((await resumed.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-					"awaiting_user_message",
-				),
-			);
+			await waitForAcceptedReport(f, resumed);
 			const recovered = (await resumed.getStatus(f.scope, { taskId: "task-1" })).record;
 			assert(recovered);
 			expect(recovered.failureHistory?.length).toBeGreaterThan(0);

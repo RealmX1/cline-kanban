@@ -192,6 +192,7 @@ async function readNativeProcessExecutionEnvironmentOwnership(pids,token) {
 }
 const materialsFile = process.argv[2];
 const materials = JSON.parse(await readFile(materialsFile, 'utf8'));
+const ownershipObservationIntervalMs = materials.ownershipObservationIntervalMsForTests ?? 15000;
 const directory = materials.directory;
 const nonce = materials.launchNonce;
 let businessDispatchSequenceNumber=0;
@@ -498,15 +499,15 @@ if(owner.pid===process.pid) {
     if(cancelled||timedOut||await revoked())terminate();
     const semanticFingerprint=postScriptRecoveryEvidenceFingerprint(postScriptOwnershipSemanticEvidence(settled));
     if(semanticFingerprint===postScriptOwnershipRecoveryBudget.evidenceFingerprint && Date.now()<nextPassiveProcessEvidenceObservationAtEpochMs){await new Promise(resolve=>setTimeout(resolve,200));continue;}
-    nextPassiveProcessEvidenceObservationAtEpochMs=Date.now()+15000;
+    nextPassiveProcessEvidenceObservationAtEpochMs=Date.now()+ownershipObservationIntervalMs;
     const passiveFingerprint=observeKnownPostScriptProcessEvidence();
     if(semanticFingerprint!==postScriptOwnershipRecoveryBudget.evidenceFingerprint || passiveFingerprint!==lastPassiveProcessEvidenceFingerprint){postScriptOwnershipRecoveryBudget={evidenceFingerprint:semanticFingerprint,unchangedEvidenceProbeCount:0,nextActiveProbeAtEpochMs:0};lastPassiveProcessEvidenceFingerprint=passiveFingerprint;await savePostScriptRecoveryBudget();}
     if(postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount>=3 || Date.now()<postScriptOwnershipRecoveryBudget.nextActiveProbeAtEpochMs) {
      await save('supervisor-progress-'+nonce+'.json',{launchNonce:nonce,status:cancelled?'cancelling':'running',...settled,timedOut,nativeOwnershipUnproven,unprovenOwnershipProcesses,ownedProcesses:ownedProcessHistory(),postScriptOwnershipRecoveryBudget,nativeQueryFailureObservations,updatedAtEpochMs:Date.now()});
-     const delayUntilEvidenceObservation=Date.now()<materials.deadlineAtEpochMs?Math.min(15000,Math.max(1,materials.deadlineAtEpochMs-Date.now())):15000;
+     const delayUntilEvidenceObservation=Date.now()<materials.deadlineAtEpochMs?Math.min(ownershipObservationIntervalMs,Math.max(1,materials.deadlineAtEpochMs-Date.now())):ownershipObservationIntervalMs;
      await new Promise(resolve=>setTimeout(resolve,Math.min(200,delayUntilEvidenceObservation)));continue;
     }
-    postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount++;postScriptOwnershipRecoveryBudget.nextActiveProbeAtEpochMs=Date.now()+15000;await savePostScriptRecoveryBudget();
+    postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount++;postScriptOwnershipRecoveryBudget.nextActiveProbeAtEpochMs=Date.now()+ownershipObservationIntervalMs;await savePostScriptRecoveryBudget();
    }
    let liveOwnedSnapshot=[];
    try{liveOwnedSnapshot=await collect();}catch(error){const query=error.processSnapshotQuery??'complete_process_snapshot';nativeOwnershipUnproven=true;unprovenOwnershipProcesses=[{pid:process.pid,processStartIdentity:'unavailable',reason:query+'_unavailable'}];nativeQueryFailureObservations=[{query,code:error.code??null,status:error.status??null}];}
@@ -559,6 +560,8 @@ export interface IndependentOwnedCommandSupervisorOptions {
 	skipProducerCancelCommand?: boolean;
 	superviseProcessGroup?: boolean;
 	semanticRecoveryObservationIntervalMs?: number;
+	/** 隔离测试缩短归属补证的休眠间隔。原生代际证明与相同证据的三次预算保持不变。 */
+	ownershipObservationIntervalMsForTests?: number;
 }
 
 type OwnedCommandSupervisorReference = Pick<TaskCommandExecutionRecord, "workspaceId" | "executionId" | "launchNonce">;
@@ -703,6 +706,8 @@ export async function launchOwnedCommandSupervisor(
 				materialsFile,
 				{
 					...options,
+					ownershipObservationIntervalMsForTests:
+						process.env.VITEST === "true" ? options.ownershipObservationIntervalMsForTests : undefined,
 					directory,
 					launchNonce: record.launchNonce,
 					executionId: record.executionId,

@@ -104,7 +104,10 @@ describe("未登记的独立重部署监督进程自动接回", { timeout: 90_00
 		try {
 			await mkdir(artifactDirectory, { recursive: true });
 			expect(await readTaskCommandExecutions("workspace")).toEqual([]);
-			await launchOwnedCommandSupervisor(record, async () => undefined, { superviseProcessGroup: true });
+			await launchOwnedCommandSupervisor(record, async () => undefined, {
+				superviseProcessGroup: true,
+				ownershipObservationIntervalMsForTests: 500,
+			});
 			await vi.waitFor(async () => expect(await inspectOwnedCommandSupervisor(record)).toBe("running"), {
 				timeout: 15_000,
 			});

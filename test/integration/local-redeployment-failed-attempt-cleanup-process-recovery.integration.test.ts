@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -153,6 +153,24 @@ if(${JSON.stringify(mode)}==='semantic_resume')await writeFile(${JSON.stringify(
 					postProcessExitCleanupCommand: undefined,
 				},
 			};
+			const describeSupervisor = (root: string) => {
+				try {
+					const progress = JSON.parse(
+						readFileSync(join(root, `supervisor-progress-${record.launchNonce}.json`), "utf8"),
+					);
+					return {
+						status: progress.status,
+						dispatch: progress.businessDispatchSequenceNumber,
+						exitCode: progress.returncode,
+						unknown: progress.unprovenOwnershipProcesses
+							?.slice(0, 4)
+							.map((entry: { reason: string }) => entry.reason),
+						attempts: progress.postScriptOwnershipRecoveryBudget?.unchangedEvidenceProbeCount,
+					};
+				} catch {
+					return null;
+				}
+			};
 			const waitFor = async (name: string, predicate: () => Promise<boolean>) =>
 				waitForConditionWithinLoadSensitiveTwoTierDeadline(
 					testContext,
@@ -162,7 +180,16 @@ if(${JSON.stringify(mode)}==='semantic_resume')await writeFile(${JSON.stringify(
 						hardDeadlineMsOnlyExplainedByRealHangOrRegression: 45_000,
 					},
 					predicate,
-					{ pollIntervalMs: 100 },
+					{
+						pollIntervalMs: 100,
+						describeLastObservedStateForFailureMessage: () =>
+							JSON.stringify({
+								business: describeSupervisor(artifactDirectory),
+								firstCleanup: describeSupervisor(cleanupDirectory),
+								secondCleanup: describeSupervisor(join(dirname(cleanupDirectory), "dispatch-2")),
+								failedCopyExists: existsSync(failedCopy),
+							}),
+					},
 				);
 			let safelyExited = false;
 			try {
@@ -179,7 +206,9 @@ if(${JSON.stringify(mode)}==='semantic_resume')await writeFile(${JSON.stringify(
 					superviseProcessGroup: true,
 					deadlineAtEpochMs: Date.now() + 300_000,
 					environment: isolatedChildProcessEnvironment,
-					semanticRecoveryObservationIntervalMs: 100,
+					// 每次观察会启动一个真实子进程。给独立清理监督者留出取得稳定进程快照的时间。
+					semanticRecoveryObservationIntervalMs: 1_000,
+					ownershipObservationIntervalMsForTests: 500,
 				});
 				await waitFor("业务及子进程已登记", async () => {
 					if (!existsSync(childReady)) return false;
@@ -206,7 +235,17 @@ if(${JSON.stringify(mode)}==='semantic_resume')await writeFile(${JSON.stringify(
 					await writeFile(releaseChild, "允许子进程退出");
 				}
 				if (mode === "semantic_resume") {
-					await waitFor("首次失败副本在机器等待期间自动清理", async () => !existsSync(failedCopy));
+					// 删除动作早于清理监督者退出。等第一轮完整收口再改变证据，避免两轮同时查验彼此的探针进程。
+					await waitFor("首次失败副本在机器等待期间自动清理并完成退出核验", async () => {
+						if (existsSync(failedCopy)) return false;
+						const first = describeSupervisor(cleanupDirectory);
+						return (
+							first?.status === "exited" &&
+							first.exitCode === 0 &&
+							(await inspectOwnedCommandSupervisor(cleanupRecord, { artifactDirectory: cleanupDirectory })) ===
+								"exited"
+						);
+					});
 					await writeFile(observationFile, JSON.stringify({ evidenceSha256: "2".repeat(64) }));
 					await waitFor("同一监督者第二次派发并独立清理", async () => {
 						if (

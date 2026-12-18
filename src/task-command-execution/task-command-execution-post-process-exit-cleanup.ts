@@ -30,6 +30,7 @@ export async function recoverOwnedCommandPostProcessExitCleanup(
 		launchNonce?: string;
 		materialSha256?: string;
 		postProcessExitCleanupCommand?: string[];
+		ownershipObservationIntervalMsForTests?: number;
 	};
 	try {
 		launch = JSON.parse(await readFile(join(directory, `launch-materials-${record.launchNonce}.json`), "utf8"));
@@ -118,6 +119,7 @@ export async function recoverOwnedCommandPostProcessExitCleanup(
 		{
 			artifactDirectory: cleanupDirectory,
 			superviseProcessGroup: true,
+			ownershipObservationIntervalMsForTests: launch.ownershipObservationIntervalMsForTests,
 			environment: { KANBAN_COMMAND_EXECUTION_EXIT_CONFIRMATION_FILE: confirmationPath },
 			deadlineAtEpochMs: Date.now() + 300_000,
 		},
