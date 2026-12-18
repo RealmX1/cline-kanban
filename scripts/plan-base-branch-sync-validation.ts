@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { publicMainRef } from "../src/cross-device-sync/public-first";
 
 import {
 	type AffectedChecksJsonPlanInput,
@@ -210,16 +211,22 @@ function collectAllLiveRootTestFiles(repoRoot: string): string[] {
 	return results.sort();
 }
 
-function captureCandidateSnapshot(repoRoot: string, baseRef: string, policyPath: string): CandidateSnapshotCapture {
+async function captureCandidateSnapshot(
+	repoRoot: string,
+	baseRef: string,
+	policyPath: string,
+): Promise<CandidateSnapshotCapture> {
 	if (!existsSync(policyPath)) {
 		throw new Error(`找不到基线列车策略文件：${policyPath}`);
 	}
 	const rawPolicyText = readFileSync(policyPath, "utf8");
 	const policySha256 = computePolicySha256(rawPolicyText);
-	// 与 mainline-test-train-runner.ts / debounced-trigger.ts 同口径：优先解析本地分支 refs/heads/<baseRef>
-	const fixedBaseCommitSha =
-		runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`]) ??
-		runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`]);
+	const publicRef = await publicMainRef(repoRoot, baseRef);
+	const fixedBaseCommitSha = publicRef
+		? runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `${publicRef}^{commit}`])
+		: (runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`]) ??
+			runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`]));
+	if (publicRef && !fixedBaseCommitSha) throw new Error("缺少 origin/main 的已核验缓存，请先刷新公开基线。");
 	const candidateHeadSha = runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", "HEAD^{commit}"]);
 	const candidateTreeOid = runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", "HEAD^{tree}"]);
 	const { dirtyEntries, dirtyPaths } = probeWorktreeDirtyStatusStrict(repoRoot);
@@ -311,10 +318,10 @@ async function main(): Promise<void> {
 	const runtimeEnv = computeValidationRuntimeEnvironment(mainRepositoryRoot, { dependencyScope: "root" });
 
 	// 前后双采候选快照（含策略文件 SHA 与完整 porcelain 行），防止规划期间 HEAD/baseRef/工作树/策略切换导致影响面分析失配
-	const snapshotBefore = captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
+	const snapshotBefore = await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
 	const affectedPlan = invokeAffectedChecksJsonPlan(repoRoot, snapshotBefore.fixedBaseCommitSha ?? args.baseRef);
 	const webRuntimeGraph = resolveWebUiRuntimeSharedDependencyGraph(repoRoot);
-	const snapshotAfter = captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
+	const snapshotAfter = await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
 	assertCandidateSnapshotsMatch(snapshotBefore, snapshotAfter);
 
 	const policy = mainlineTestTrainPolicyFileSchema.parse(JSON.parse(snapshotAfter.rawPolicyText));

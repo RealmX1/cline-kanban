@@ -180,14 +180,20 @@ export async function prepareLocalRedeploymentRepairContinuation(
 		if (existing && JSON.stringify(existing) !== JSON.stringify(continuation))
 			throw new Error("同一修复执行已绑定不同材料");
 		if (repairAttemptNumber > 3) throw new Error("同一部署授权的三次修复候选预算已用尽，保留原件供 Agent 处置");
-		await writeLocalRedeploymentJson(reservationPath, continuation);
-		const linkPath = join(directory, "deployment-repair-continuation.json");
-		const previousLink = await readLocalRedeploymentJson(linkPath);
-		if (previousLink && JSON.stringify(previousLink) !== JSON.stringify(continuation))
-			throw new Error("目标目录已有不同的修复接续身份");
-		await writeLocalRedeploymentJson(linkPath, continuation);
-		await assertLocalRedeploymentOwnerStillEligible(failedExecutionDirectory, { ...failed, owner });
-		const prepared = await prepareLocalRedeployment(directory, canonicalRequest, executorPath);
+		const prepared = await prepareLocalRedeployment(directory, canonicalRequest, executorPath, {
+			// 仍在整条修复链的同一把锁内。先核对公开候选，未发布或无法核验时不占用三次名额。
+			reserveRepairAttempt: async () => {
+				assertLocalRedeploymentNotRevoked(rootDirectory);
+				assertLocalRedeploymentNotRevoked(failedExecutionDirectory);
+				await assertLocalRedeploymentOwnerStillEligible(failedExecutionDirectory, { ...failed, owner });
+				const linkPath = join(directory, "deployment-repair-continuation.json");
+				const previousLink = await readLocalRedeploymentJson(linkPath);
+				if (previousLink && JSON.stringify(previousLink) !== JSON.stringify(continuation))
+					throw new Error("目标目录已有不同的修复接续身份");
+				await writeLocalRedeploymentJson(reservationPath, continuation);
+				await writeLocalRedeploymentJson(linkPath, continuation);
+			},
+		});
 		return { ...prepared, repairContinuation: continuation };
 	});
 }

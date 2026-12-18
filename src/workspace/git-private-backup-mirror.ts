@@ -13,6 +13,7 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import { runGit } from "./git-utils";
 
 const execFileAsync = promisify(execFile);
@@ -405,7 +406,10 @@ export async function runPrivateGitBackupMirror(input: {
 		remote: input.remote,
 		probe: input.probe,
 	});
-	assertGitBackupTargetVisibilityAllowed(inspection, input.allowPublicExposureAuthorization);
+	assertGitBackupTargetVisibilityAllowed(
+		inspection,
+		(await publicMainRef(input.repoPath)) ? null : input.allowPublicExposureAuthorization,
+	);
 	if (input.dryRun) {
 		return {
 			inspection,
@@ -436,6 +440,8 @@ export async function runPrivateGitBackupMirror(input: {
 	}
 	const pushed = await runGit(input.repoPath, [
 		"push",
+		"--no-follow-tags",
+		"--recurse-submodules=no",
 		"--no-verify",
 		"--",
 		inspection.remoteTarget,

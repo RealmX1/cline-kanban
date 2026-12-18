@@ -519,7 +519,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 			}
 			// worktree 建好了、但之前保存的任务改动没能自动恢复：此前只作为 toast 出现 5–7 秒，运行时一条记录都没有，
 			// 用户可能永远不知道改动没回来。记进任务告警档案，并留一行 stderr 由镜像落盘。
-			if (ensured.ok && ensured.warning) {
+			if (ensured.ok && ensured.warning && ensured.warningKind !== "base_refresh") {
 				try {
 					process.stderr.write(
 						`[warn] [task-worktree] saved_changes_restore_failed workspaceId=${workspaceScope.workspaceId} taskId=${body.taskId} message=${JSON.stringify(ensured.warning)}\n`,

@@ -75,7 +75,10 @@ export function toTaskWorkspaceSnapshot(metadata: RuntimeTaskWorkspaceMetadata):
 		commitsBehindBaseRef: metadata.commitsBehindBaseRef,
 		effectiveBaseRef:
 			metadata.workspaceGitStatus.baseRefComparisonTargetKind !== undefined
-				? metadata.workspaceGitStatus.baseRef
+				? metadata.workspaceGitStatus.baseRef.replace(
+						/^refs\/kanban-public-first\/[a-f0-9]{64}\/(origin\/main)$/,
+						"$1",
+					)
 				: undefined,
 		declaredBaseRef: metadata.workspaceGitStatus.declaredBaseRef,
 		baseRefComparisonTargetKind: metadata.workspaceGitStatus.baseRefComparisonTargetKind,

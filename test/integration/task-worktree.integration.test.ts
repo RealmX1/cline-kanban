@@ -1,7 +1,12 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-
 import { describe, expect, it, vi } from "vitest";
+import {
+	enablePublicFirst,
+	fetchPublicMain,
+	publicDestination,
+	publicMainRef,
+} from "../../src/cross-device-sync/public-first";
 
 import { getWorkspaceDirectoryPath, loadWorkspaceContext } from "../../src/state/workspace-state";
 import type * as GitUtilsModule from "../../src/workspace/git-utils";
@@ -111,6 +116,54 @@ async function withIsolatedGitTaskWorktreeTestHome<T>(
 }
 
 describe.sequential("task-worktree integration", () => {
+	it("Public-first 从固定远端创建，不带入本机分叉、脏文件，离线只认已核实的缓存", async () => {
+		await withIsolatedGitTaskWorktreeTestHome(async ({ createRepository, gitFixture }) => {
+			vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", "0");
+			vi.stubEnv(
+				"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+				join(gitFixture.fixtureRootDirectoryPath, "ledger"),
+			);
+			try {
+				const repo = createRepository("remote-base");
+				const cwd = repo.repositoryPath;
+				const origin = gitFixture.createBareRepository({ repositoryDirectoryName: "origin.git" });
+				advanceBaseRef(repo, "base");
+				repo.runGit(["remote", "add", "origin", origin.repositoryPath]);
+				repo.runGit(["checkout", "-b", "writer"]);
+				advanceBaseRef(repo, "public");
+				const tip = repo.runGit(["rev-parse", "HEAD"]).stdout.trim();
+				repo.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+				repo.runGit(["checkout", "main"]);
+				advanceBaseRef(repo, "local");
+				writeFileSync(join(cwd, "local"), "dirty");
+				await enablePublicFirst(cwd, (await publicDestination(cwd)).fingerprint);
+				const first = await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "first", baseRef: "main" });
+				expect(first).toMatchObject({ ok: true, baseCommit: tip, baseRef: "main" });
+				expect(readFileSync(join(cwd, "local"), "utf8")).toBe("dirty");
+				expect(existsSync(join(first.path ?? "", "local"))).toBe(false);
+				vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", "1");
+				const cached = await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "cached", baseRef: "main" });
+				expect(cached).toMatchObject({ ok: true, baseCommit: tip, warning: expect.stringContaining("缓存") });
+				const alternate = await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "explicit", baseRef: "writer" });
+				expect(alternate).toMatchObject({ ok: true, baseCommit: tip, baseRef: "writer" });
+				repo.runGit(["remote", "rename", "origin", "renamed"]);
+				expect(await ensureTaskWorktreeIfDoesntExist({ cwd, taskId: "renamed", baseRef: "main" })).toMatchObject({
+					ok: false,
+					error: expect.stringContaining("origin"),
+				});
+				const empty = createRepository("without-cache");
+				advanceBaseRef(empty, "only-here");
+				empty.runGit(["remote", "add", "origin", origin.repositoryPath]);
+				await enablePublicFirst(empty.repositoryPath, (await publicDestination(empty.repositoryPath)).fingerprint);
+				expect(
+					await ensureTaskWorktreeIfDoesntExist({ cwd: empty.repositoryPath, taskId: "missing", baseRef: "main" }),
+				).toMatchObject({ ok: false, error: expect.stringContaining("缓存") });
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+	}, 30000);
+
 	async function createTaskWorktreeForProvenanceTest(
 		createRepository: (repositoryDirectoryName: string) => IsolatedGitTestRepository,
 		taskId: string,
@@ -292,6 +345,49 @@ describe.sequential("task-worktree integration", () => {
 			});
 		});
 	});
+
+	it.each([false, true])(
+		"Public-first 旧卡本机集成的历史计数不能代替远端证明（恢复工作树 %s）",
+		async (restore) => {
+			await withIsolatedGitTaskWorktreeTestHome(async ({ createRepository, gitFixture }) => {
+				const taskId = "prior-local";
+				const { repository, repoPath, worktreePath } = await createTaskWorktreeForProvenanceTest(
+					createRepository,
+					taskId,
+				);
+				const origin = gitFixture.createBareRepository({ repositoryDirectoryName: "public.git" });
+				repository.runGit(["remote", "add", "origin", origin.repositoryPath]);
+				repository.runGit(["push", "origin", "main"]);
+				writeFileSync(join(worktreePath, "task"), "task");
+				const head = repository.commitAllRepositoryFilesAtDate({
+					workingDirectoryPath: worktreePath,
+					message: "task",
+					authorAndCommitterIsoDate: "2026-12-17T00:00:00Z",
+				});
+				const probe = () => probeTaskCommitIntegration({ repoPath, worktreePath, taskId });
+				await probe();
+				repository.runGit(["merge", "--ff-only", head]);
+				expect((await probe()).taskCommitsIntegratedIntoBaseRef).toBe(1);
+				await enablePublicFirst(repoPath, (await publicDestination(repoPath)).fingerprint);
+				const ref = await publicMainRef(repoPath);
+				if (!ref) throw new Error("missing ref");
+				await fetchPublicMain(repoPath, ref);
+				if (restore) {
+					writeFileSync(join(worktreePath, "task"), "dirty");
+					expect(await deleteTaskWorktree({ repoPath, taskId })).toMatchObject({ ok: true, removed: true });
+					expect(await ensureTaskWorktreeIfDoesntExist({ cwd: repoPath, taskId, baseRef: "main" })).toMatchObject({
+						ok: true,
+						baseCommit: head,
+					});
+				}
+				expect((await probe()).taskCommitsIntegratedIntoBaseRef).toBe(0);
+				repository.runGit(["push", "origin", "main"]);
+				await fetchPublicMain(repoPath, ref);
+				expect((await probe()).taskCommitsIntegratedIntoBaseRef).toBe(1);
+			});
+		},
+		30000,
+	);
 
 	it("切换到另一 SHA 且归属证据不足时保持未知", async () => {
 		await withIsolatedGitTaskWorktreeTestHome(async ({ createRepository }) => {

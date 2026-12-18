@@ -1,6 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind } from "../core/api-contract";
+import { publicMainRef } from "../cross-device-sync/public-first";
 import { workspaceMetadataGitSpawnConcurrencyLimiter } from "./git-concurrency";
 import { runGit } from "./git-utils";
 
@@ -204,6 +205,7 @@ export function createEffectiveTaskBaseRefResolver(
 		return originHeadBranchNamePromise;
 	};
 
+	let publicRefPromise: Promise<string | null> | undefined;
 	let defaultBranchInfoPromise: Promise<{ branch: string | null; tipCommit: string | null }> | null = null;
 	const resolveRepositoryDefaultBranch = (preferredDeclaredRefForDedupe?: {
 		normalizedName: string;
@@ -211,6 +213,10 @@ export function createEffectiveTaskBaseRefResolver(
 	}): Promise<{ branch: string | null; tipCommit: string | null }> => {
 		if (defaultBranchInfoPromise === null) {
 			defaultBranchInfoPromise = (async () => {
+				// 升格和已删分支回落同样需要远端证明，缓存缺失时不得借用本机分支。
+				publicRefPromise ??= runLimited(() => publicMainRef(workspacePath));
+				const remote = await publicRefPromise;
+				if (remote) return { branch: remote, tipCommit: await resolveRefTip(remote) };
 				const originHeadBranch = await resolveOriginHeadLocalBranchName();
 				const candidates: string[] = [];
 				if (originHeadBranch) {
@@ -257,6 +263,23 @@ export function createEffectiveTaskBaseRefResolver(
 		}
 		const pending = (async (): Promise<EffectiveTaskBaseRefResolution> => {
 			const normalizedDeclaredRef = normalizeLocalBranchRefName(declaredBaseRef);
+			if (normalizedDeclaredRef === "main") {
+				publicRefPromise ??= runLimited(() => publicMainRef(workspacePath));
+				const remote = await publicRefPromise;
+				if (remote) {
+					const tip = await resolveRefTip(remote);
+					return {
+						declaredBaseRef,
+						declaredBaseRefTipCommit: tip,
+						effectiveBaseRef: remote,
+						effectiveBaseRefTipCommit: tip,
+						repositoryDefaultBranch: remote,
+						repositoryDefaultBranchTipCommit: tip,
+						baseRefComparisonTargetKind: "declared_base_ref",
+						isEffectiveBaseRefRepositoryDefaultBranch: true,
+					};
+				}
+			}
 			const declaredBaseRefTipCommit = declaredBaseRef ? await resolveRefTip(declaredBaseRef) : null;
 			const defaultBranchInfo = await resolveRepositoryDefaultBranch({
 				normalizedName: normalizedDeclaredRef,

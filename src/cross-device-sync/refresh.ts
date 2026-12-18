@@ -19,6 +19,7 @@ import {
 	isAncestor,
 	readRefOid,
 } from "./git-refs";
+import { fetchPublicMain, publicGitEnv, publicMainRef } from "./public-first";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
 const LOCAL_GIT_TIMEOUT_MS = 30_000;
@@ -172,12 +173,16 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 	/** 进入 base ref 锁 owner token，标明是哪项作业。 */
 	ownerLabel: string;
 	fetchTimeoutMs?: number;
+	/** 交回时刚取得的公开观察；必须可以在本项目的专用引用中复核。 */
+	observedPublicTip?: string;
 }): Promise<BaseRefreshResult> {
 	const config = await readCrossDeviceSyncConfig(input.repoPath);
+	const publicRef = await publicMainRef(input.repoPath, input.baseRef);
+	const publicRemote = publicRef ? "origin" : config.publicRemote;
 	const result: BaseRefreshResult = {
 		repoPath: input.repoPath,
 		baseRef: input.baseRef ?? null,
-		publicRemote: config.publicRemote,
+		publicRemote,
 		status: "already_equal",
 		localTipBefore: null,
 		localTipAfter: null,
@@ -192,6 +197,7 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 	};
 
 	let baseRef = input.baseRef ?? null;
+	if (publicRef) result.baseRef = baseRef = "main";
 	if (!baseRef) {
 		const current = await runGit(input.repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 		if (!current.ok || !current.stdout) {
@@ -203,39 +209,64 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 	const localBaseRef = `refs/heads/${baseRef}`;
 	const remoteTrackingRef = `refs/remotes/${config.publicRemote}/${baseRef}`;
 
-	if (!(await runGit(input.repoPath, ["remote", "get-url", "--", config.publicRemote])).ok) {
-		return finish("skipped_remote_missing", `未配置远端 ${config.publicRemote}`);
+	if (input.observedPublicTip && !publicRef) return finish("fetch_failed", "项目协议已变化，未更新本机 main。");
+	if (
+		!publicRef &&
+		!input.observedPublicTip &&
+		!(await runGit(input.repoPath, ["remote", "get-url", "--", publicRemote])).ok
+	) {
+		return finish("skipped_remote_missing", `未配置远端 ${publicRemote}`);
 	}
 	result.localTipBefore = await readRefOid(input.repoPath, localBaseRef);
-	if (!result.localTipBefore) {
-		return finish("skipped_local_base_missing", `本地分支 ${baseRef} 不存在`);
-	}
-
-	const fetched = await runGit(
-		input.repoPath,
-		[
-			"-c",
-			"core.hooksPath=/dev/null",
-			"fetch",
-			"--no-tags",
-			"--no-write-fetch-head",
-			"--",
-			config.publicRemote,
-			`+${localBaseRef}:${remoteTrackingRef}`,
-		],
-		{ env: createNonInteractiveGitEnv(), timeoutMs: input.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS },
-	);
-	if (!fetched.ok) {
-		if (/couldn't find remote ref/iu.test(fetched.stderr)) {
-			return finish("skipped_remote_branch_missing", `${config.publicRemote} 上没有分支 ${baseRef}`);
+	if (publicRef) {
+		if (input.observedPublicTip) {
+			const verified = await readRefOid(input.repoPath, publicRef);
+			if (
+				!verified ||
+				!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(input.observedPublicTip) ||
+				(verified !== input.observedPublicTip &&
+					!(
+						await runGit(input.repoPath, ["merge-base", "--is-ancestor", input.observedPublicTip, verified], {
+							env: publicGitEnv(),
+						})
+					).ok)
+			)
+				return finish("fetch_failed", "无法复核交回后的远端证明。");
+			result.remoteTip = verified;
+		} else {
+			result.remoteTip = await fetchPublicMain(input.repoPath, publicRef, input.fetchTimeoutMs);
 		}
-		return finish("fetch_failed", fetched.stderr || fetched.error);
-	}
-	result.remoteTip = await readRefOid(input.repoPath, remoteTrackingRef);
-	if (!result.remoteTip) {
-		return finish("fetch_failed", `fetch 后读不到 ${remoteTrackingRef}`);
-	}
+		if (!result.remoteTip) return finish("fetch_failed", "无法刷新 origin/main");
+	} else {
+		if (!result.localTipBefore) {
+			return finish("skipped_local_base_missing", `本地分支 ${baseRef} 不存在`);
+		}
 
+		const fetched = await runGit(
+			input.repoPath,
+			[
+				"-c",
+				"core.hooksPath=/dev/null",
+				"fetch",
+				"--no-tags",
+				"--no-write-fetch-head",
+				"--",
+				config.publicRemote,
+				`+${localBaseRef}:${remoteTrackingRef}`,
+			],
+			{ env: createNonInteractiveGitEnv(), timeoutMs: input.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS },
+		);
+		if (!fetched.ok) {
+			if (/couldn't find remote ref/iu.test(fetched.stderr)) {
+				return finish("skipped_remote_branch_missing", `${config.publicRemote} 上没有分支 ${baseRef}`);
+			}
+			return finish("fetch_failed", fetched.stderr || fetched.error);
+		}
+		result.remoteTip = await readRefOid(input.repoPath, remoteTrackingRef);
+		if (!result.remoteTip) {
+			return finish("fetch_failed", `fetch 后读不到 ${remoteTrackingRef}`);
+		}
+	}
 	const attempt = await tryAcquireBaseRefLock({ repoPath: input.repoPath, baseRef, ownerLabel: input.ownerLabel });
 	if (!attempt.acquired) {
 		return finish("skipped_locked", `base ref 锁被占用（${attempt.currentOwnerToken ?? "owner 未知"}）`);
@@ -248,12 +279,14 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 		if (!localTip) return finish("skipped_local_base_missing", `本地分支 ${baseRef} 不存在`);
 		if (localTip === result.remoteTip) return finish("already_equal");
 		if (await isAncestor(input.repoPath, result.remoteTip, localTip)) {
-			return finish("local_ahead", `本地 ${baseRef} 领先 ${config.publicRemote}，等待落地流程发布`);
+			return finish("local_ahead", `本地 ${baseRef} 领先 ${publicRemote}，等待落地流程发布`);
 		}
 		if (!(await isAncestor(input.repoPath, localTip, result.remoteTip))) {
 			return finish(
 				"diverged",
-				`本地 ${baseRef} 与 ${config.publicRemote}/${baseRef} 已分叉，需要经 base-branch-sync 吸收`,
+				publicRef
+					? "本地 main 与 origin/main 已分叉，已保留本机提交。"
+					: `本地 ${baseRef} 与 ${publicRemote}/${baseRef} 已分叉，需要经 base-branch-sync 吸收`,
 			);
 		}
 
@@ -299,7 +332,7 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 			const updated = await runGit(input.repoPath, [
 				"update-ref",
 				"-m",
-				`kanban cross-device refresh: fast-forward to ${config.publicRemote}/${baseRef}`,
+				`kanban cross-device refresh: fast-forward to ${publicRemote}/${baseRef}`,
 				localBaseRef,
 				result.remoteTip,
 				localTip,
@@ -335,19 +368,20 @@ export async function inspectLocalBaseAgainstPublicRemote(input: {
 	baseRef?: string;
 }): Promise<LocalBaseInspection> {
 	const config = await readCrossDeviceSyncConfig(input.repoPath);
-	let baseRef = input.baseRef ?? null;
+	const publicRef = await publicMainRef(input.repoPath, input.baseRef);
+	let baseRef = publicRef ? "main" : (input.baseRef ?? null);
 	if (!baseRef) {
 		const current = await runGit(input.repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 		baseRef = current.ok && current.stdout ? current.stdout : null;
 	}
 	const localTip = baseRef ? await readRefOid(input.repoPath, `refs/heads/${baseRef}`) : null;
 	const remoteTrackingTip = baseRef
-		? await readRefOid(input.repoPath, `refs/remotes/${config.publicRemote}/${baseRef}`)
+		? await readRefOid(input.repoPath, publicRef ?? `refs/remotes/${config.publicRemote}/${baseRef}`)
 		: null;
 	return {
 		repoPath: input.repoPath,
 		baseRef,
-		publicRemote: config.publicRemote,
+		publicRemote: publicRef ? "origin" : config.publicRemote,
 		localTip,
 		remoteTrackingTip,
 		relation:

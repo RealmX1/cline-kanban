@@ -169,6 +169,8 @@ export async function syncNotesWithCoordinationRemote(input: {
 					"-c",
 					"core.hooksPath=/dev/null",
 					"push",
+					"--no-follow-tags",
+					"--recurse-submodules=no",
 					"--porcelain",
 					"--no-verify",
 					`--force-with-lease=${input.notesRef}:${remoteOid ?? ""}`,

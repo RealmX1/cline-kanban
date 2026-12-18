@@ -24,6 +24,7 @@ import {
 	type PackagedBrowserAcceptanceSourceIdentity,
 	packagedBrowserAcceptanceReceiptSchema,
 } from "../core/packaged-browser-acceptance-receipt-contract";
+import { fetchPublicMain, publicMainRef } from "../cross-device-sync/public-first";
 import { publishTrainGreenAcrossDevices, type TrainGreenPublication } from "../cross-device-sync/train-integration";
 import {
 	preflightPackagedBrowserEnvironment,
@@ -937,12 +938,16 @@ export async function runMainlineTestTrain(options: {
 		const startedAtMs = Date.now();
 		const startedAtIso = new Date(startedAtMs).toISOString();
 		const launchdRuntime = inspectLaunchdRuntimeMetadata({ env });
-		const targetRef = options.targetCommitRef ?? `refs/heads/${baseRef}`;
+		const publicRef = await publicMainRef(repositoryPath, baseRef);
+		const publicTip = publicRef ? await fetchPublicMain(repositoryPath, publicRef) : null;
+		if (publicRef && !publicTip) throw new Error("无法核实远端列车基线。");
+		const targetRef = options.targetCommitRef ?? publicTip ?? `refs/heads/${baseRef}`;
 		const targetCommitSha = runGit(repositoryPath, ["rev-parse", "--verify", `${targetRef}^{commit}`], env).trim();
 		const targetTreeOid = runGit(repositoryPath, ["rev-parse", "--verify", `${targetCommitSha}^{tree}`], env).trim();
 
 		const baseRefCommitSha = options.targetCommitRef
-			? runGit(repositoryPath, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`], env).trim()
+			? (publicTip ??
+				runGit(repositoryPath, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`], env).trim())
 			: targetCommitSha;
 
 		const existingPlatformSlot = await readPlatformMainlineTrainWatermark({

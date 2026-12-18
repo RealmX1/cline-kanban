@@ -15,6 +15,7 @@ import {
 	type NotesSyncOutcome,
 	syncNotesWithCoordinationRemote,
 } from "./notes";
+import { publicMainRef } from "./public-first";
 import { type BaseRefreshResult, refreshLocalBaseFromPublicRemote } from "./refresh";
 import { type LocalTrainGreenRepublication, republishLocalTrainGreenWatermarks } from "./train-integration";
 
@@ -166,7 +167,7 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 				const config = await readCrossDeviceSyncConfig(repoPath);
 				if (!config.autoRefresh) continue;
 				record.result = await refreshLocalBaseFromPublicRemote({ repoPath, ownerLabel: "periodic-refresh" });
-				if (config.coordinationRemote) {
+				if (config.coordinationRemote && (record.result.remoteTip || !(await publicMainRef(repoPath)))) {
 					record.coordination = await syncCoordinationState(repoPath, record.result.baseRef);
 					if (record.coordination.refs === "fetched" && record.result.baseRef && deps.readDeployedOid) {
 						const readDeployedOid = deps.readDeployedOid;

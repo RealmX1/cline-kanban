@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { enablePublicFirst, publicDestination } from "../../../src/cross-device-sync/public-first";
 import {
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
@@ -98,6 +99,34 @@ async function createFailedDeploymentFixture(options?: { symlinkDistribution?: b
 }
 
 describe("部署修复分支接续", () => {
+	it("Public-first 未发布的修复不能占用尝试次数，远端接受后从首次开始", async () => {
+		const f = await createFailedDeploymentFixture();
+		const origin = f.fixture.createBareRepository({ repositoryDirectoryName: "public.git" });
+		f.repository.runGit(["remote", "add", "origin", origin.repositoryPath]);
+		f.repository.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+		const path = f.repository.repositoryPath;
+		await enablePublicFirst(path, (await publicDestination(path)).fingerprint);
+		const candidateSourceCommit = await f.commitRepair();
+		const directory = join(f.fixture.fixtureRootDirectoryPath, "public-repair");
+		const prepare = () =>
+			prepareLocalRedeploymentRepairContinuation(
+				directory,
+				{ ...f.frozen.request, executionId: randomUUID(), candidateSourceCommit },
+				f.executor,
+				f.parent,
+				f.branch,
+			);
+		await expect(prepare()).rejects.toThrow(/origin\/main/);
+		await expect(readFile(join(directory, "deployment-repair-continuation.json"))).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		expect(
+			(await readdir(join(f.parent, "deployment-repair-continuations"))).filter((name) => name.endsWith(".json")),
+		).toHaveLength(0);
+		f.repository.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+		expect((await prepare()).repairContinuation.repairAttemptNumber).toBe(1);
+	}, 30000);
+
 	it("绑定的实际修复只解锁一次源码重验，未相关机器失败、篡改报告和Stop不能取得资格", async () => {
 		const f = await createFailedDeploymentFixture();
 		const failurePath = join(f.parent, "stage-failure-originals/candidate_bootstrap/original.json");

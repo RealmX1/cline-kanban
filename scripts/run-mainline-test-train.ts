@@ -1,6 +1,7 @@
 import { existsSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { publicMainRef } from "../src/cross-device-sync/public-first";
 
 import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import {
@@ -213,12 +214,15 @@ export async function buildTrainStatusDispatchReadiness(input: {
 	};
 }): Promise<TrainStatusDispatchReadiness> {
 	const policy = readMainlineTestTrainPolicyFromRepo(input.repositoryPath);
+	const snapshotRef = input.deps?.readBaseSnapshot
+		? input.baseRef
+		: ((await publicMainRef(input.repositoryPath, input.baseRef)) ?? input.baseRef);
 	const resolvedSnapshot = input.deps?.readBaseSnapshot
 		? input.deps.readBaseSnapshot()
 		: (() => {
-				const commitSha = tryRunGit(input.repositoryPath, ["rev-parse", "--verify", `${input.baseRef}^{commit}`]);
+				const commitSha = tryRunGit(input.repositoryPath, ["rev-parse", "--verify", `${snapshotRef}^{commit}`]);
 				const treeOid = commitSha
-					? tryRunGit(input.repositoryPath, ["rev-parse", "--verify", `${input.baseRef}^{tree}`])
+					? tryRunGit(input.repositoryPath, ["rev-parse", "--verify", `${commitSha}^{tree}`])
 					: null;
 				return commitSha && treeOid ? { commitSha, treeOid } : null;
 			})();
@@ -430,9 +434,14 @@ async function main(): Promise<void> {
 			detailedState.slot.kind === "valid"
 				? detailedState.slot.value.watermark
 				: (watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null);
-		const observedBaseCommitSha =
-			tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `refs/heads/${args.baseRef}^{commit}`], process.env) ??
-			tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${args.baseRef}^{commit}`], process.env);
+		const publicRef = await publicMainRef(canonicalRepoRoot, args.baseRef);
+		const observedBaseCommitSha = publicRef
+			? tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${publicRef}^{commit}`], process.env)
+			: (tryRunGit(
+					canonicalRepoRoot,
+					["rev-parse", "--verify", `refs/heads/${args.baseRef}^{commit}`],
+					process.env,
+				) ?? tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${args.baseRef}^{commit}`], process.env));
 		const observedBaseTreeOid = observedBaseCommitSha
 			? tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${observedBaseCommitSha}^{tree}`], process.env)
 			: null;

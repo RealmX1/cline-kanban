@@ -64,6 +64,7 @@ import {
 import { createUniqueTaskId } from "../../core/task-id";
 import { resolveMainTaskConversationSessionId } from "../../core/task-main-conversation-session-binding";
 import type { GetRelationNeighborhoodSummaryResponse } from "../../core/work-unit-relation-read-api-contract";
+import { publicMainRef } from "../../cross-device-sync/public-first";
 import { recordTaskCreationOriginImportedAtPeerInstanceClaimWithoutBlocking } from "../../inter-work-unit-relation-ledger/task-creation-origin-imported-at-peer-instance-claim-event-recording";
 import { previewExplicitProjectRegistration } from "../../projects/explicit-project-registration";
 import { resolveProjectInputPath } from "../../projects/project-path";
@@ -3220,17 +3221,20 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		if (sourcePreview.cardOnlyTransferSupported !== true) return;
 		for (const task of sourcePreview.tasks) {
 			if (task.transferMode !== "card_only" || !task.baseRef) continue;
+			const publicRef = await publicMainRef(targetRepoPath, task.baseRef);
 			const resolved = await runGit(targetRepoPath, [
 				"rev-parse",
 				"--verify",
 				"--quiet",
 				"--end-of-options",
-				`${task.baseRef}^{commit}`,
+				`${publicRef ?? task.baseRef}^{commit}`,
 			]);
 			if (!resolved.ok)
 				task.blockers.push({
 					code: "card_only_base_ref_missing_on_claiming_instance",
-					message: `这张卡还没有工作树，要到本机再按它的 base ref「${task.baseRef}」建；本机仓库没有这个 ref，先在本机取得它（例如 fetch），或在来源上启动这张卡再认领。`,
+					message: publicRef
+						? "这张卡还没有工作树，目标仓库缺少已核验的 origin/main。请先运行 cross-device-sync refresh，再认领。"
+						: `这张卡还没有工作树，要到本机再按它的 base ref「${task.baseRef}」建；本机仓库没有这个 ref，先在本机取得它（例如 fetch），或在来源上启动这张卡再认领。`,
 				});
 		}
 	};

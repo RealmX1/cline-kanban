@@ -4,6 +4,21 @@ import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import type { RuntimeTrpcWorkspaceScope } from "../../../src/trpc/app-router";
 import { sendTaskChatMessageAcrossSessionTransports } from "../../../src/trpc/task-chat-message-send-across-session-transports";
 
+const actionCard = vi.hoisted(() => ({
+	id: "owner",
+	mainTaskConversationSessionId: "task-1",
+	baseRef: "main",
+	worktreeMode: "branch",
+}));
+vi.mock("../../../src/cross-device-sync/public-first", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	publicMainRef: async () => "public-ref",
+}));
+vi.mock("../../../src/state/workspace-state", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	loadPersistedWorkspaceStateById: async () => ({ board: { columns: [{ cards: [actionCard] }] } }),
+}));
+
 const pendingSummary: RuntimeTaskSessionSummary = {
 	taskId: "task-1",
 	state: "awaiting_review",
@@ -29,6 +44,39 @@ const pendingSummary: RuntimeTaskSessionSummary = {
 };
 
 describe("ACP 统一发送出口使用真实接受回执", () => {
+	it.each([
+		["设备 · pr", "main", "branch", false, false],
+		["设备 · commit", "main", "branch", true, true],
+		["commit", "main", "inplace", true, false],
+		["commit", "refs/tags/v1", "branch", true, false],
+	] as const)(
+		"Public-first 快捷操作 %s %s %s 仅对独立主线任务准备交回",
+		async (sourceLabel, baseRef, worktreeMode, accepted, prepare) => {
+			Object.assign(actionCard, { baseRef, worktreeMode });
+			const sendTaskSessionInput = vi.fn(async (_id: string, _text: string) => pendingSummary);
+			const response = await sendTaskChatMessageAcrossSessionTransports(
+				{
+					getScopedAcpTaskSessionService: async () =>
+						({ getSummary: () => pendingSummary, listMessages: () => [], sendTaskSessionInput }) as never,
+					getScopedTerminalManager: vi.fn(),
+					loadScopedRuntimeConfig: vi.fn(),
+				},
+				{ workspaceId: "workspace", workspacePath: "/repo" } as RuntimeTrpcWorkspaceScope,
+				{
+					taskId: "task-1",
+					text: "git push origin task",
+					deliveryOrigin: { messageType: "task_action", sourceLabel },
+				},
+			);
+			expect(response.ok).toBe(accepted);
+			expect(sendTaskSessionInput).toHaveBeenCalledTimes(accepted ? 1 : 0);
+			const text = sendTaskSessionInput.mock.calls[0]?.[1] ?? "";
+			expect(text).not.toContain("git push");
+			expect(text.includes('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH" cross-device-sync sync-task prepare')).toBe(
+				prepare,
+			);
+		},
+	);
 	it("非 ACP 会话拒绝图片，避免静默丢弃附件", async () => {
 		const submitTaskChatInput = vi.fn();
 		const loadScopedRuntimeConfig = vi.fn();
