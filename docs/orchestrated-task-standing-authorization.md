@@ -55,7 +55,7 @@
 
 ## 授权到哪里为止
 
-- **提交与合入**：只提交本卡的改动，只合入本机 main。
+- **提交与合入**：只提交本卡的改动，只合入本机 main。仓库启用了 Public-first（`kanban.crossDeviceSync.publicFirst`）时，交回 main 就是发布到公开 origin，不在本登记范围内：照该协议另行取得这一次的发布授权，并经看板网页确认，见[跨设备同步](./cross-device-git-sync.md)。
 - **本机部署**：走 [local deploy 标准入口](./local-redeployment-standard-entry-and-offline-recovery.md)，候选是本机 main 上已包含本卡提交的提交。请求里的 `authorization.userRequestQuote` 照抄登记的原话，`sourceReference` 写登记小节名和来源会话、消息 ID。必要的回退也在内。
 - **不包括**：删除、对外发布、推送到远端、中断无法跨重启保留的会话。这些照各自的规则办。
 
