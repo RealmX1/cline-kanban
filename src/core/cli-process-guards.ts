@@ -51,9 +51,41 @@ export function resolveCliHardTimeoutOverrideMs(): number | undefined {
 	return parsePositiveIntEnv("KANBAN_CLI_HARD_TIMEOUT_MS", 0) || undefined;
 }
 
+// 超时守卫在 Commander 解析前安装。跳过带值选项，避免将仓库名等参数误当成命令或模式。
+function readSyncTaskOperands(argv: readonly string[]): string[] {
+	const valueOptions = new Set([
+		"--host",
+		"--port",
+		"--agent",
+		"--cert",
+		"--key",
+		"--additional-trusted-browser-origin",
+		"--repo",
+		"--validated",
+		"--expected-approval-mode",
+		"--approve-publication",
+		"--candidate",
+	]);
+	const operands: string[] = [];
+	const start = argv[0] === process.execPath || argv[0] === "node" ? 2 : 0;
+	for (let index = start; index < argv.length && operands.length < 3; index++) {
+		const arg = argv[index];
+		if (arg === "--") return operands.concat(argv.slice(index + 1, index + 4));
+		if (valueOptions.has(arg)) index++;
+		else if (!arg.startsWith("-")) operands.push(arg);
+	}
+	return operands;
+}
+
 export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv): number {
 	const runtimeCommandIndex = argv.indexOf("runtime");
 	let fallback = isTaskIndexingSupportTriageInvocation(argv) ? 240_000 : DEFAULT_CLI_HARD_TIMEOUT_MS;
+	if (argv.includes("cross-device-sync")) {
+		const [command, subcommand, mode] = readSyncTaskOperands(argv);
+		if (command === "cross-device-sync" && subcommand === "sync-task") {
+			fallback = mode === "publish" ? 24 * 60 * 60_000 + 600_000 : 300_000;
+		}
+	}
 	if (runtimeCommandIndex >= 0 && argv[runtimeCommandIndex + 1] === "handover-restart") {
 		let successorWaitSeconds = DEFAULT_CLI_RUNTIME_HANDOVER_SUCCESSOR_WAIT_SECONDS;
 		for (let index = runtimeCommandIndex + 2; index < argv.length && argv[index] !== "--"; index++) {

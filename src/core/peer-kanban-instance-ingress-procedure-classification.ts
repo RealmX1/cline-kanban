@@ -37,6 +37,9 @@ const peerRuntimeDirect = (minimumPermissionLevel: PeerKanbanInstanceAccessPermi
 
 export const PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH = "peerInstanceAccess.handshakeWithOwningInstance";
 
+// 由已配对的转发服务在核实浏览器会话后生成。旧版的通用行动者转述本身不证明通过此检查。
+export const PEER_PUBLIC_MAIN_BROWSER_HEADER = "x-kanban-peer-public-main-verified-browser";
+
 // 协议号与本实例不一致的来访实例仍可调用的 procedure：握手（用来发现不兼容）与项目目录（界面据此列出并标注）。
 export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION: ReadonlySet<string> =
 	new Set([PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH, "projects.list"]);
@@ -159,6 +162,8 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.cancelTaskChatDelivery": operate(),
 
 	// ── 视同本人：直接向 agent 的 PTY 写字节，或替用户答复 agent 的待答问题 ─────────────────
+	"workspace.listPublicMainConfirmations": actAsUser(),
+	"workspace.decidePublicMainConfirmation": actAsUser(),
 	"runtime.sendTaskSessionInput": actAsUser(),
 	"runtime.refreshTaskTerminal": actAsUser(),
 	// 答复 agent 的待答问题（提问、工具权限请求）等于替所属用户做决定：答复不带来源，agent 当作用户本人的决定；

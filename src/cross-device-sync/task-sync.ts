@@ -1,10 +1,12 @@
 import { createPublicKey, verify } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { runGit } from "../workspace/git-utils";
 import { describeIndependentBackupRouteOccupancy, tryAcquireBaseRefLock } from "./base-ref-lock";
 import { readRefOid } from "./git-refs";
 import { digest, fetchPublicMain, publicDestination, publicGitEnv, publicMainRef } from "./public-first";
+import { publicationApprovalMode, publicationDigest } from "./publication-approval";
 import { inspectPublication } from "./publication-check";
 import { refreshLocalBaseFromPublicRemote } from "./refresh";
 
@@ -12,7 +14,7 @@ type SyncAction =
 	| { mode: "absorb" }
 	| { mode: "prepare" }
 	| { mode: "cancel"; candidate: string }
-	| { mode: "publish"; validated: string; approvePublication: string };
+	| { mode: "publish"; validated: string; approvePublication?: string; expectedApprovalMode?: string };
 
 async function git(path: string, args: string[]) {
 	const result = await runGit(path, ["-c", "core.hooksPath=/dev/null", ...args], { env: publicGitEnv() });
@@ -102,7 +104,7 @@ async function verifyPublicationApproval(path: string, approval: string, signatu
 	}
 }
 
-async function syncLocked(path: string, ref: string, action: SyncAction) {
+async function syncLocked(path: string, ref: string, action: SyncAction, confirmed?: string) {
 	const occupied = await describeIndependentBackupRouteOccupancy(path);
 	if (occupied) throw new Error(occupied);
 	const branch = await runGit(path, ["symbolic-ref", "-q", "HEAD"]);
@@ -136,35 +138,41 @@ async function syncLocked(path: string, ref: string, action: SyncAction) {
 		}
 		if ((await contains(path, base, head)) && action.mode !== "absorb") {
 			if (await git(path, ["status", "--porcelain=v1"])) throw new Error("提交已进入远端，工作树仍有未提交修改。");
-			return { outcome: "integrated", candidate: head, base };
+			return { outcome: "integrated" as const, candidate: head, base };
 		}
 	}
 	if (action.mode === "absorb") {
 		if (!base) throw new Error("无法取得远端基线，未吸收。");
-		return { outcome: "absorbed", candidate: await integrate(path, head, base), base };
+		return { outcome: "absorbed" as const, candidate: await integrate(path, head, base), base };
 	}
 	if (await git(path, ["status", "--porcelain=v1"])) throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
 	const candidate = base && action.mode === "prepare" ? await integrate(path, head, base) : head;
 	const pending = `${prefix}${base ?? "offline"}/${candidate}`;
 	if (!base) {
 		await git(path, ["update-ref", pending, candidate]);
-		return { outcome: "pending", candidate, base };
+		return { outcome: "pending" as const, candidate, base };
 	}
 	if (!(await contains(path, candidate, base))) throw new Error("远端已前进，须重新 prepare、验证并授权。");
 	if (await git(path, ["status", "--porcelain=v1"])) throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
 	const commits = await inspectPublication(path, base, candidate);
-	const approval = digest(["kanban-publication-v1", ref, base, candidate].join("\n"));
+	const approval = publicationDigest(ref, base, candidate);
+	const approvalMode = await publicationApprovalMode(path);
 	if (action.mode === "prepare") {
 		await git(path, ["update-ref", pending, candidate]);
-		return { outcome: "pending", base, candidate, commits, approval };
+		return { outcome: "pending" as const, base, candidate, commits, approval, approvalMode };
 	}
 	if (
 		action.validated !== candidate ||
-		!(await verifyPublicationApproval(path, approval, action.approvePublication)) ||
+		(action.expectedApprovalMode !== undefined && action.expectedApprovalMode !== approvalMode) ||
+		(confirmed !== undefined && (confirmed !== approval || approvalMode !== "prompt")) ||
+		(approvalMode === "signature" &&
+			!(await verifyPublicationApproval(path, approval, action.approvePublication ?? ""))) ||
 		!current.some((entry) => entry.name === pending && entry.oid === candidate)
 	)
 		throw new Error("请先 prepare，核对全部待公开历史并提供对应的验证 SHA 和发布授权。");
+	if (approvalMode === "prompt" && !confirmed) return { outcome: "confirm" as const, base, candidate, approval };
 	if (
+		(await publicationApprovalMode(path)) !== approvalMode ||
 		(await publicMainRef(path)) !== ref ||
 		(await readRefOid(path, "HEAD")) !== candidate ||
 		(await git(path, ["status", "--porcelain=v1"]))
@@ -191,7 +199,7 @@ async function syncLocked(path: string, ref: string, action: SyncAction) {
 		{ env: publicGitEnv(), timeoutMs: 60_000 },
 	);
 	const observed = await fetchPublicMain(path, ref);
-	if (!observed) return { outcome: "pending", base, candidate };
+	if (!observed) return { outcome: "pending" as const, base, candidate };
 	if (!(await contains(path, observed, candidate)))
 		throw new Error(
 			observed !== base
@@ -203,15 +211,41 @@ async function syncLocked(path: string, ref: string, action: SyncAction) {
 	for (const entry of await pendingEntries(path, prefix)) {
 		if (await contains(path, observed, entry.oid)) await git(path, ["update-ref", "-d", entry.name, entry.oid]);
 	}
-	return { outcome: "integrated", candidate, base: observed };
+	return { outcome: "integrated" as const, candidate, base: observed };
 }
 
-export async function syncTask(path: string, action: SyncAction) {
+export async function syncTask(
+	path: string,
+	action: SyncAction,
+	confirm?: (scope: {
+		base: string;
+		candidate: string;
+		approval: string;
+		gitDirectoryHash: string;
+	}) => Promise<boolean>,
+) {
 	const ref = await publicMainRef(path);
 	if (!ref) throw new Error("当前项目未启用 Public-first v1。");
-	const lock = await tryAcquireBaseRefLock({ repoPath: path, baseRef: "main", ownerLabel: "public-first" });
-	if (!lock.acquired) throw new Error("主线操作进行中，请稍后重试。");
-	const result = await syncLocked(path, ref, action).finally(() => lock.lock.release());
+	const run = async (confirmed?: string) => {
+		const deadline = Date.now() + (confirmed ? 60_000 : 0);
+		do {
+			const lock = await tryAcquireBaseRefLock({ repoPath: path, baseRef: "main", ownerLabel: "public-first" });
+			if (lock.acquired) return syncLocked(path, ref, action, confirmed).finally(() => lock.lock.release());
+			if (Date.now() >= deadline) throw new Error("主线操作进行中，请稍后重试。");
+			await delay(1000);
+		} while (Date.now() < deadline);
+		throw new Error("主线锁等待超时，请重新核对公开范围。");
+	};
+	let result = await run();
+	if (result.outcome === "confirm") {
+		// 等待人的决定期间释放主线锁。放行后重新核对所有远端证据和内容，旧决定不能用于新区间。
+		const { base, candidate, approval } = result;
+		const gitDirectoryHash = digest(await git(path, ["rev-parse", "--absolute-git-dir"]));
+		if (!confirm || !(await confirm({ base, candidate, approval, gitDirectoryHash })))
+			throw new Error("公开推送未获确认。已保留候选，可重新准备。");
+		result = await run(approval);
+		if (result.outcome === "confirm") throw new Error("公开确认已失效。");
+	}
 	if (result.outcome !== "integrated") return result;
 	const local = await refreshLocalBaseFromPublicRemote({
 		repoPath: path,

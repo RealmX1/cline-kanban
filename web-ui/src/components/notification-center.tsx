@@ -5,7 +5,7 @@
 // 走「全部历史」弹窗（NotificationLogDialog），那里才有时间流 / 按 task 分组的排列 toggle。
 //
 // 与 OS 系统通知并行：OS 横幅一点即消失、不留历史；这里持久化、可回看、可管理。
-// 自身无数据获取：分组数据与回调由 App.tsx 经 useNotificationCenter 派生后下传。
+// 普通通知由 App.tsx 经 useNotificationCenter 下传。公开推送按项目取待确认明细，已读与清空均不影响它。
 import * as RadixPopover from "@radix-ui/react-popover";
 import { Bell, CheckCheck } from "lucide-react";
 import { useState } from "react";
@@ -14,11 +14,16 @@ import {
 	topBarNotificationCenterBellTriggerAnchorKey,
 	VERIFICATION_ANCHOR_ATTR,
 } from "@/components/post-deploy-verification/verification-anchor-registry";
+import {
+	PinnedPublication,
+	PublicMainConfirmationDialog,
+	usePublicMainConfirmations,
+} from "@/components/public-main-confirmation";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import type { NotificationGroup } from "@/hooks/use-notification-center";
 import { resolveReviewReadyNotificationTitle } from "@/hooks/use-review-ready-notifications";
-import type { RuntimeNotificationFeedEntry } from "@/runtime/types";
+import type { RuntimeNotificationFeedEntry, RuntimeProjectSummary } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 
 function formatUnreadBadge(count: number): string {
@@ -26,6 +31,7 @@ function formatUnreadBadge(count: number): string {
 }
 
 export function NotificationCenter({
+	projects = [],
 	onLoadMorePanelGroups,
 	hasMorePanelGroups,
 	archiveReadError,
@@ -39,6 +45,7 @@ export function NotificationCenter({
 	onMarkAllHistoryGroupsVisited,
 	onClearAll,
 }: {
+	projects?: readonly RuntimeProjectSummary[];
 	panelGroups: NotificationGroup[];
 	onLoadMorePanelGroups?: () => void;
 	hasMorePanelGroups?: boolean;
@@ -55,6 +62,9 @@ export function NotificationCenter({
 	const [open, setOpen] = useState(false);
 	const [isLogOpen, setIsLogOpen] = useState(false);
 	const nowMs = Date.now();
+	const { requests, active, status, dismiss, select, decide, unavailable, retry, dialogKey } =
+		usePublicMainConfirmations(projects);
+	const badge = unreadCount + requests.length + unavailable.length;
 
 	const handleFocusGroup = (group: NotificationGroup) => {
 		onMarkGroupVisited(group.workspaceId, group.taskId);
@@ -64,18 +74,27 @@ export function NotificationCenter({
 
 	return (
 		<>
+			{(active || status !== "open") && (
+				<PublicMainConfirmationDialog
+					key={dialogKey}
+					request={active}
+					status={status}
+					onDismiss={dismiss}
+					onDecide={decide}
+				/>
+			)}
 			<RadixPopover.Root open={open} onOpenChange={setOpen}>
 				<RadixPopover.Trigger asChild>
 					<button
 						type="button"
 						{...{ [VERIFICATION_ANCHOR_ATTR]: topBarNotificationCenterBellTriggerAnchorKey() }}
-						aria-label={unreadCount > 0 ? `${unreadCount} 条未读通知` : "通知"}
+						aria-label={badge > 0 ? `${badge} 条未读通知` : "通知"}
 						className="relative ml-0.5 inline-flex h-8 w-8 items-center justify-center rounded-md text-text-secondary transition-colors hover:bg-surface-3 hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-border-focus"
 					>
 						<Bell size={16} />
-						{unreadCount > 0 ? (
+						{badge > 0 ? (
 							<span className="absolute -right-0.5 -top-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full bg-status-red px-1 text-[10px] font-semibold leading-[15px] text-white">
-								{formatUnreadBadge(unreadCount)}
+								{formatUnreadBadge(badge)}
 							</span>
 						) : null}
 					</button>
@@ -85,7 +104,7 @@ export function NotificationCenter({
 						side="bottom"
 						align="end"
 						sideOffset={5}
-						className="z-50 w-[340px] rounded-lg border border-border bg-surface-2 p-2 shadow-xl"
+						className="z-50 flex max-h-[var(--radix-popover-content-available-height)] w-[340px] max-w-[calc(100vw-1rem)] flex-col rounded-lg border border-border bg-surface-2 p-2 shadow-xl"
 						style={{ animation: "kb-tooltip-show 100ms ease" }}
 					>
 						<div className="flex items-center justify-between px-1.5 py-1">
@@ -100,9 +119,31 @@ export function NotificationCenter({
 								全部已读
 							</button>
 						</div>
-						<div className="mt-1 max-h-[320px] overflow-y-auto">
+						{(requests.length > 0 || unavailable.length > 0) && (
+							<section
+								aria-label="待确认公开推送"
+								className="mt-1 max-h-[30dvh] shrink-0 space-y-2 overflow-y-auto"
+							>
+								{requests.map((request) => (
+									<PinnedPublication
+										key={request.key}
+										request={request}
+										onOpen={() => {
+											setOpen(false);
+											select(request);
+										}}
+									/>
+								))}
+								{unavailable.length > 0 && (
+									<Button variant="ghost" fill onClick={retry}>
+										待确认公开推送读取失败，重试
+									</Button>
+								)}
+							</section>
+						)}
+						<div className="mt-1 min-h-0 max-h-[320px] overflow-y-auto">
 							{archiveReadError && <p role="alert">{archiveReadError}</p>}
-							{panelGroups.length === 0 ? (
+							{panelGroups.length === 0 && requests.length === 0 && unavailable.length === 0 ? (
 								<p className="m-0 px-1.5 py-6 text-center text-[13px] text-text-secondary">暂无待处理通知。</p>
 							) : (
 								panelGroups.map((group) => (

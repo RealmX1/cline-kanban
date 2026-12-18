@@ -44,6 +44,7 @@ import {
 	decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue,
 	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
+import { PEER_PUBLIC_MAIN_BROWSER_HEADER } from "../core/peer-kanban-instance-ingress-procedure-classification";
 import {
 	BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME,
 	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
@@ -235,7 +236,12 @@ import { executeCodexSilentIdleCompaction } from "../terminal/codex-native-threa
 import { executeAntigravityPtySilentIdleCompaction } from "../terminal/pty-idle-compaction-executor";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import { createTerminalWebSocketBridge } from "../terminal/ws-server";
-import { type RuntimeTrpcContext, type RuntimeTrpcWorkspaceScope, runtimeAppRouter } from "../trpc/app-router";
+import {
+	isVerifiedHumanBrowserSession,
+	type RuntimeTrpcContext,
+	type RuntimeTrpcWorkspaceScope,
+	runtimeAppRouter,
+} from "../trpc/app-router";
 import { createConversationTreeApi } from "../trpc/conversation-tree-api";
 import { createDeploymentApi } from "../trpc/deployment-api";
 import { createExploratoryApi } from "../trpc/exploratory-api";
@@ -2745,6 +2751,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,
+			peerVerifiedPublicMainBrowser:
+				peerKanbanInstanceAccessorPrincipal?.permissionLevel === "act_as_user" &&
+				req.headers[PEER_PUBLIC_MAIN_BROWSER_HEADER] === "1",
 			quotaObserverCapabilityTokenAuthorized,
 			webUiPageLoadRequestOriginNonceBrowserSessionBound,
 			hasVerifiedBrowserUiSessionCookie,
@@ -2902,6 +2911,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			exploratoryApi,
 			taskVisualizationArtifactApi,
 			fileExchangeApi,
+			publicMainConfirmations: deps.workspaceRegistry.publicMainConfirmations,
+			broadcastPublicMainConfirmations: () => {
+				void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null).catch(() => undefined);
+			},
 			peerTaskReleaseApi,
 			peerTaskClaimApi,
 			subscriptionQuotaApi: {
@@ -3228,6 +3241,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				if (
 					await forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified(
 						{
+							isVerifiedBrowserForPublicMainConfirmation: async (request) =>
+								isVerifiedHumanBrowserSession(await createTrpcContext(request)),
 							verifyWebUiPageLoadRequestOriginNonce: (request) =>
 								verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
 									request.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],

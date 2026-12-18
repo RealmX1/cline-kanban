@@ -9,6 +9,7 @@ import {
 	publicMainRef,
 	requirePublicCommitIfEnabled,
 } from "../../../src/cross-device-sync/public-first";
+import { PublicMainConfirmations, publicationApprovalMode } from "../../../src/cross-device-sync/publication-approval";
 import { assertNoPendingPublication, syncTask } from "../../../src/cross-device-sync/task-sync";
 import { resolveEffectiveTaskBaseRef } from "../../../src/workspace/effective-task-base-ref-resolution";
 import { runGitSyncAction } from "../../../src/workspace/git-sync";
@@ -155,7 +156,10 @@ describe("Public-first v1", () => {
 		const original = commit(
 			a,
 			"task-worktree-creation.ts",
-			"type Agent = { token: string; accessToken: string }; const obj = { token: existingToken, apiKey: inputApiKey }; // git@github.com:org/repo",
+			[
+				"const token",
+				"issueSession(); type Agent = { token: string; accessToken: string }; const obj = { token: existingToken, apiKey: inputApiKey }; // git@github.com:org/repo",
+			].join(" = "),
 		);
 		const pending = await syncTask(a.repositoryPath, { mode: "prepare" });
 		if (!("approval" in pending) || !pending.approval) throw new Error("missing digest");
@@ -183,6 +187,49 @@ describe("Public-first v1", () => {
 		expect(b.runGit(["rev-parse", `${next.validated}^1`]).stdout.trim()).toBe(tip);
 		expect(b.runGit(["rev-parse", `${next.validated}^2`]).stdout.trim()).toBe(oldHead);
 	}, 30000);
+	it("侧父带回与远端同路径同模式的公开文本，旧测试路径可原样保留", async () => {
+		const { a, b } = await setup();
+		const fixture = ["", "Users", "fixture", "project"].join("/");
+		commit(a, "existing.test.ts", fixture);
+		commit(a, "other.txt", ["token", "placeholder"].join("="));
+		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+		commit(b, "own");
+		b.runGit(["fetch", "origin"]);
+		b.runGit(["merge", "--no-edit", "origin/main"]);
+		// 模拟先吸收公开主线后与另一个旧任务合并，第一父尚未包含已公开文件。
+		const merged = b.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		b.runGit(["checkout", "--detach", "HEAD^1"]);
+		commit(b, "older");
+		b.runGit(["merge", "--no-edit", merged]);
+		commit(b, "existing.test.ts", `${fixture}\nnew assertion`);
+		const approved = await prepare(b);
+		expect((await syncTask(b.repositoryPath, approved)).outcome).toBe("integrated");
+	}, 30000);
+	it.each(["copy", "duplicate", "edit", "mode", "secret", "intermediate"])(
+		"公开夹具不能掩盖未公开的内容或权限变化 %s",
+		async (action) => {
+			const { a } = await setup();
+			const file = "a.test.ts";
+			const fixture = ["", "home", "fixture", "project"].join("/");
+			commit(a, file, fixture);
+			a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+			const text = `${fixture}\nassertion`;
+			if (action === "copy") {
+				writeFileSync(join(a.repositoryPath, file), text);
+				commit(a, "copy.test.ts", text);
+			} else if (action === "mode") {
+				a.runGit(["update-index", "--chmod=+x", file]);
+				a.runGit(["commit", "-m", "change mode"]);
+				a.runGit(["checkout-index", "-f", file]);
+			} else if (action === "secret") {
+				commit(a, file, `${text}\n${["token", "never-expose"].join("=")}`);
+			} else {
+				commit(a, file, action === "duplicate" ? `${fixture}\n${fixture}` : `${fixture}/new`);
+				if (action === "intermediate") commit(a, file, text);
+			}
+			await expect(prepare(a)).rejects.toThrow(/敏感/);
+		},
+	);
 	it("拒绝普通 push、多个 push URL 和远端历史回退", async () => {
 		const { a, ref, initial, origin } = await setup();
 		const tip = commit(a, "new");
@@ -194,4 +241,115 @@ describe("Public-first v1", () => {
 		for (let i = 0; i < 2; i++) a.runGit(["remote", "set-url", "--add", "--push", "origin", origin.repositoryPath]);
 		await expect(prepare(a)).rejects.toThrow(/地址/);
 	});
+	it("默认网页确认在锁外等待，拒绝不发布，跨设备只能决定一次", async () => {
+		const { a, origin, initial } = await setup();
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		const tip = commit(a, "shared");
+		const result = await syncTask(a.repositoryPath, { mode: "prepare" });
+		expect(result).toMatchObject({ approvalMode: "prompt" });
+		const action = { mode: "publish" as const, validated: tip };
+		await expect(syncTask(a.repositoryPath, action, async () => false)).rejects.toThrow(/确认/);
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(initial);
+		const requests = new PublicMainConfirmations();
+		const broadcast = vi.fn();
+		const accepted = await syncTask(a.repositoryPath, action, async (scope) => {
+			const key = await requests.request("project", a.repositoryPath, { ...scope, taskId: "card" }, broadcast);
+			const item = requests.list("project")[0];
+			if (!item) throw new Error("missing request");
+			expect(item.count).toBe(1);
+			expect(item.commits[0]).toMatchObject({
+				sha: tip,
+				title: "shared",
+				author: a.runGit(["show", "-s", "--format=%an", tip]).stdout.trim(),
+			});
+			expect(requests.revision("project")).toBeDefined();
+			expect(item.id).not.toBe(key);
+			expect(requests.list("other")).toHaveLength(0);
+			expect(await requests.decide("other", item.id, scope.approval, true)).toBe(false);
+			expect(await requests.decide("project", item.id, "stale", true)).toBe(false);
+			// 复查同一候选，证明等待期间没有占用主线锁。
+			await expect(syncTask(a.repositoryPath, { mode: "prepare" })).resolves.toMatchObject({ candidate: tip });
+			const wait = requests.wait("project", key);
+			const delivered = requests.decide("project", item.id, scope.approval, true);
+			expect(await requests.decide("project", item.id, scope.approval, false)).toBe(false);
+			expect(await wait).toBe(true);
+			await expect(requests.wait("project", key, undefined, true)).resolves.toBe(true);
+			expect(await delivered).toBe(true);
+			await expect(requests.wait("project", key)).rejects.toThrow(/失效/);
+			expect(requests.list("project")).toHaveLength(0);
+			return true;
+		});
+		expect(accepted.outcome).toBe("integrated");
+		expect(broadcast).toHaveBeenCalledTimes(2);
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(tip);
+	}, 30000);
+	it("仅本地有效的免签配置允许免弹窗，仍核验候选及扫描区间", async () => {
+		const { a } = await setup();
+		const mode = "kanban.crossDeviceSync.publicationApproval";
+		a.runGit(["config", mode, "none"]);
+		await expect(publicationApprovalMode(a.repositoryPath)).rejects.toThrow(/公钥/);
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		const tip = commit(a, "automatic");
+		await expect(syncTask(a.repositoryPath, { mode: "prepare" })).resolves.toMatchObject({ approvalMode: "none" });
+		const confirm = vi.fn();
+		await expect(syncTask(a.repositoryPath, { mode: "publish", validated: "different" }, confirm)).rejects.toThrow(
+			/授权/,
+		);
+		await expect(syncTask(a.repositoryPath, { mode: "publish", validated: tip }, confirm)).resolves.toMatchObject({
+			outcome: "integrated",
+		});
+		expect(confirm).not.toHaveBeenCalled();
+		commit(a, ".env", "blocked");
+		await expect(syncTask(a.repositoryPath, { mode: "prepare" })).rejects.toThrow(/内部/);
+		a.runGit(["config", "--add", mode, "prompt"]);
+		await expect(publicationApprovalMode(a.repositoryPath)).rejects.toThrow(/重复/);
+	}, 30000);
+	it("弹窗等待期间远端抢先推进，旧确认不能用于新候选", async () => {
+		const { a, b, origin } = await setup();
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		a.runGit(["config", "kanban.crossDeviceSync.publicationApproval", "prompt"]);
+		const tip = commit(a, "local");
+		const other = commit(b, "remote");
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		await expect(
+			syncTask(a.repositoryPath, { mode: "publish", validated: tip }, async () => {
+				b.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+				return true;
+			}),
+		).rejects.toThrow(/重新 prepare/);
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(other);
+	}, 30000);
+	it("等待者退出后关闭请求，决定无人签收时不向网页报告送达", async () => {
+		const { a } = await setup();
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		const tip = commit(a, "source");
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		const requests = new PublicMainConfirmations();
+		await expect(
+			syncTask(a.repositoryPath, { mode: "publish", validated: tip }, async (scope) => {
+				const request = () => requests.request("p", a.repositoryPath, { ...scope, taskId: "card" }, vi.fn());
+				const key = await request();
+				const abort = new AbortController();
+				const waiting = requests.wait("p", key, abort.signal);
+				abort.abort();
+				await expect(waiting).rejects.toThrow(/失效|中断/);
+				expect(requests.revision("p")).toBeUndefined();
+				const orphan = await request();
+				const item = requests.list("p")[0];
+				if (!item) throw new Error("missing");
+				vi.useFakeTimers();
+				try {
+					const decision = requests.decide("p", item.id, item.approval, true);
+					await vi.advanceTimersByTimeAsync(14_000);
+					expect(await requests.wait("p", orphan)).toBe(true);
+					await vi.advanceTimersByTimeAsync(1_001);
+					expect(await decision).toBe(false);
+					expect(requests.list("p")).toHaveLength(0);
+				} finally {
+					vi.useRealTimers();
+				}
+				return false;
+			}),
+		).rejects.toThrow(/未获确认/);
+	}, 30000);
 });

@@ -5,10 +5,11 @@ import { publicGitEnv } from "./public-first";
 
 const internalPath =
 	/(?:^|\/)(?:\.env(?:\..*)?|\.ssh|\.aws|\.npmrc|\.netrc|\.plan|internal|private|task-archives|task-scratch|cross-task-handoff-artifacts|credentials(?:\..*)?|[^/]+\.(?:pem|p12|key|pfx))(?=\/|$)/i;
+const homePath = /(?:\/Users\/|\/home\/|[a-z]:[\\/]Users[\\/])[^/\\\s]+/i;
 const sensitiveContent = [
 	/-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA|xox[baprs]-)[a-z\d_-]{12,}/i,
 	/\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)["']?\s*(?:[:=]\s*["'][^\s"'$]{4,}|=\s*[a-z\d+/_-]{8,}|:\s*(?=[a-z\d+/_-]*[\d+/-])[a-z\d+/_-]{8,})|\bBearer\s+[\w./+-]{8,}/i,
-	/(?:\/Users\/|\/home\/|[a-z]:[\\/]Users[\\/])[^/\\\s]+|https?:\/\/[^/\s]+@/i,
+	/https?:\/\/[^/\s]+@/i,
 	/\b(?!git@github\.com\b|noreply@anthropic\.com\b)[\w.+-]+@(?!users\.noreply\.github\.com\b|[\w.-]*\.invalid\b|example\.(?:com|org|net)\b)[\w.-]+\.[a-z]{2,}\b/i,
 ];
 
@@ -16,6 +17,29 @@ async function inspectGit(repoPath: string, args: string[]) {
 	const result = await runGit(repoPath, args, { env: publicGitEnv(), trimStdout: false });
 	if (!result.ok || result.stdout.includes("\uFFFD")) throw new Error("无法完整读取公开候选，已停止发布。");
 	return result.stdout;
+}
+
+// 只承认固定公开基线中同路径、同模式的普通文件。侧父或本机跟踪引用不能作为公开证明。
+async function publicBlob(repoPath: string, base: string, path: string, mode: string) {
+	if (mode !== "100644" && mode !== "100755") return null;
+	const entry = await inspectGit(repoPath, ["ls-tree", "--full-tree", "-z", base, "--", `:(literal)${path}`]);
+	const oid = entry.split("\t", 1)[0]?.split(" ")[2];
+	return oid && entry === `${mode} blob ${oid}\t${path}\0` ? oid : null;
+}
+
+// 旧测试的本机路径夹具仅允许逐行原样保留。添加、编辑或重复一条命中行都须拦截。
+function retainsFixturePaths(original: string, text: string) {
+	const lines = new Map<string, number>();
+	for (const line of original.split("\n")) {
+		if (homePath.test(line)) lines.set(line, (lines.get(line) ?? 0) + 1);
+	}
+	for (const line of text.split("\n")) {
+		if (!homePath.test(line)) continue;
+		const available = lines.get(line);
+		if (!available) return false;
+		lines.set(line, available - 1);
+	}
+	return true;
 }
 
 /** 审查全部新增提交，包括侧父、中间提交、合并时引入的改动、仅改名和删除路径。禁止输出匹配正文。 */
@@ -31,16 +55,23 @@ export async function inspectPublication(repoPath: string, base: string, candida
 			}
 		}
 	}
-	const inspect = (text: string, commit: string, field: string, sourceCode = false) => {
-		if (
-			text.includes("\0") ||
+	const sensitive = (text: string, sourceCode = false) => {
+		// 源码调用的函数名不是令牌值，函数实参与字符串仍须完整检查。
+		const content = sourceCode
+			? text.replace(/^([ \t]*(?:const|let|var)[ \t]+)token([ \t]*=[ \t]*[a-z_$][\w$]*[ \t]*\()/gim, "$1$2")
+			: text;
+		return (
 			(!sourceCode &&
 				/\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)\s*:\s*[a-z\d+/_-]{8,}/i.test(
 					text,
 				)) ||
-			sensitiveContent.some((rule) => rule.test(text)) ||
-			secrets.some((secret) => text.toLowerCase().includes(secret))
-		)
+			sensitiveContent.some((rule) => rule.test(content))
+		);
+	};
+	const uncheckableOrPrivate = (text: string) =>
+		text.includes("\0") || secrets.some((secret) => text.toLowerCase().includes(secret));
+	const inspect = (text: string, commit: string, field: string) => {
+		if (uncheckableOrPrivate(text) || sensitive(text) || homePath.test(text))
 			throw new Error(`提交 ${commit} 的${field}含敏感信息或不可检查内容，已停止发布。`);
 	};
 	if ((await inspectGit(repoPath, ["rev-parse", "--is-shallow-repository"])).trim() !== "false")
@@ -88,14 +119,23 @@ export async function inspectPublication(repoPath: string, base: string, candida
 			if (!path || !oid || row?.length !== 5 || internalPath.test(path) || /[\r\n]/.test(path))
 				throw new Error(`提交 ${commit} 含内部或无法检查的路径。`);
 			inspect(path, commit, "路径");
-			if (row[4] === "D" || seen.has(oid)) continue;
-			inspect(
-				await inspectGit(repoPath, ["cat-file", "blob", oid]),
-				commit,
-				"文件内容",
-				/\.[cm]?[jt]sx?$/i.test(path),
-			);
-			seen.add(oid);
+			const mode = row[1] ?? "";
+			const key = `${mode} ${oid}\t${path}`;
+			if (row[4] === "D" || seen.has(key)) continue;
+			const text = await inspectGit(repoPath, ["cat-file", "blob", oid]);
+			const error = `提交 ${commit} 的文件内容含敏感信息或不可检查内容，已停止发布。`;
+			if (uncheckableOrPrivate(text)) throw new Error(error);
+			const flagged = sensitive(text, /\.[cm]?[jt]sx?$/i.test(path));
+			if (flagged || homePath.test(text)) {
+				const original = await publicBlob(repoPath, base, path, mode);
+				if (!original) throw new Error(error);
+				if (original !== oid) {
+					if (flagged || !/\.test\.[cm]?[jt]sx?$/i.test(path)) throw new Error(error);
+					const before = await inspectGit(repoPath, ["cat-file", "blob", original]);
+					if (uncheckableOrPrivate(before) || !retainsFixturePaths(before, text)) throw new Error(error);
+				}
+			}
+			seen.add(key);
 		}
 	}
 	return commits;

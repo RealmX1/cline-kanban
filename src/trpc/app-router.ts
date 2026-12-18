@@ -2,6 +2,8 @@
 // Keep request and response contracts plus workspace-scoped procedures here,
 // and delegate domain behavior to runtime-api.ts and lower-level services.
 
+import { realpath } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -255,6 +257,9 @@ import {
 	globalMarkdownDraftSchema,
 	globalMarkdownDraftUpdateInputSchema,
 	globalMarkdownDraftUpdateResultSchema,
+	type PublicMainScope,
+	publicMainConfirmationSchema,
+	publicMainScopeSchema,
 	type RuntimeAutomaticAgentFailureContinuationActionRequest,
 	type RuntimeGetPostDeployVerificationDeploymentGroupRequest,
 	type RuntimeGetPostDeployVerificationDeploymentGroupResponse,
@@ -896,6 +901,8 @@ import {
 	setRecordedRelationPresentationMutePreferenceRequestSchema,
 	setRecordedRelationPresentationMutePreferenceResponseSchema,
 } from "../core/work-unit-relation-read-api-contract";
+import { digest, publicGitEnv } from "../cross-device-sync/public-first";
+import type { PublicMainConfirmations } from "../cross-device-sync/publication-approval";
 import type { DailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
 import { collectDiagnosticRetentionProcessCounters } from "../diagnostics/diagnostic-retention-process-counters";
 import {
@@ -1027,6 +1034,8 @@ import type { TaskFileDownloadContents } from "../task-file-downloads/task-file-
 import type { TaskIndexingSupportRuntimeService } from "../task-indexing-support/task-indexing-support-runtime-service";
 import type { TaskLookupConversationService } from "../task-indexing-support/task-lookup-conversation-service";
 import type { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
+import { runGit } from "../workspace/git-utils";
+import { getTaskWorktreePath } from "../workspace/task-worktree";
 
 export interface RuntimeTrpcWorkspaceScope {
 	workspaceId: string;
@@ -1055,6 +1064,8 @@ export interface RuntimeTrpcContext {
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
+	publicMainConfirmations?: PublicMainConfirmations;
+	broadcastPublicMainConfirmations?: () => void;
 	fileExchangeApi?: FileExchangeService;
 	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
 	peerTaskReleaseApi?: PeerTaskReleaseService;
@@ -1104,6 +1115,7 @@ export interface RuntimeTrpcContext {
 	browserViewingPeerKanbanInstanceProjectId?: string | null;
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
+	peerVerifiedPublicMainBrowser?: boolean;
 	// Quota-Blind 防线 L3（f5026）：仅当请求携带与运行时内存能力令牌匹配的 x-kanban-quota-observer-token（或 Bearer）时为 true。
 	// 该令牌仅授予门控只读配额投影（subscriptionQuota.getGatedForecast），不授予诊断或写权限。
 	quotaObserverCapabilityTokenAuthorized?: boolean;
@@ -2076,7 +2088,7 @@ function doesRequestCarryWorkingAgentActorClaims(ctx: RuntimeTrpcContext): boole
 	);
 }
 
-function isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx: RuntimeTrpcContext): boolean {
+export function isVerifiedHumanBrowserSession(ctx: RuntimeTrpcContext): boolean {
 	return (
 		!ctx.peerKanbanInstanceAccessorPrincipal &&
 		ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified" &&
@@ -2095,7 +2107,7 @@ function isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx: RuntimeTrpcConte
 // 允许 (a) 已验证浏览器会话绑定的 Kanban Web UI 人类操作者，或 (b) 持独立只读能力令牌的授权编排器。
 // 凡携带 Working Agent 身份声明且未持能力令牌一律 FORBIDDEN；普通无浏览器绑定本机客户端一律 UNAUTHORIZED。
 const quotaObserverReadOnlyProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
-	const hasVerifiedBrowserSession = isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx);
+	const hasVerifiedBrowserSession = isVerifiedHumanBrowserSession(ctx);
 	const hasObserverToken = ctx.quotaObserverCapabilityTokenAuthorized === true;
 	if (doesRequestCarryWorkingAgentActorClaims(ctx) && !hasObserverToken) {
 		throw new TRPCError({
@@ -2122,7 +2134,7 @@ const quotaHumanOperatorAdminProcedure = localInstanceAdministrationProcedure.us
 			message: "Quota-Blind 防线：Working Agent 严禁访问订阅配额管理接口。",
 		});
 	}
-	if (isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx)) {
+	if (isVerifiedHumanBrowserSession(ctx)) {
 		return next();
 	}
 	if (ctx.quotaObserverCapabilityTokenAuthorized === true) {
@@ -2147,7 +2159,7 @@ function assertOutboundWorkingAgentPromptQuotaBlind(
 	if (!promptText) {
 		return;
 	}
-	if (isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx)) {
+	if (isVerifiedHumanBrowserSession(ctx)) {
 		return;
 	}
 	const scanResult = scanOutboundWorkingAgentPromptForQuotaLeakage(promptText);
@@ -3464,7 +3476,132 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		}),
 });
 
+// 转发服务核对自己的浏览器会话。所属端要求已认证且有最高档授权的配对服务，
+// 同时核对本次专用检查和该 grant 对应的发起方。通用行动者自述不能单独放行。
+const publicMainBrowserProcedure = workspaceProcedure.use(({ ctx, next }) => {
+	const peer = ctx.peerKanbanInstanceAccessorPrincipal;
+	const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+	const pairedBrowser =
+		peer?.permissionLevel === "act_as_user" &&
+		ctx.peerVerifiedPublicMainBrowser === true &&
+		origin !== undefined &&
+		origin.originPersistentKanbanInstanceId === peer.accessorPersistentKanbanInstanceId &&
+		origin.peerKanbanInstanceAccessGrantId === peer.grantId &&
+		origin.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind ===
+			"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation";
+	if (!pairedBrowser && !isVerifiedHumanBrowserSession(ctx))
+		throw new TRPCError({ code: "FORBIDDEN", message: "请在有确认权限的看板网页中操作。" });
+	return next();
+});
+
+const publicMainCliProcedure = workspaceProcedure.use(({ ctx, next }) => {
+	const cli = ctx.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader;
+	if (
+		ctx.peerKanbanInstanceAccessorPrincipal ||
+		ctx.hasBrowserRequestOriginHeaders ||
+		ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified" ||
+		cli.cliActorClaimsRequestHeaderStatus !== "present"
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "仅支持所属实例的 CLI 发起和领取公开确认。" });
+	const { KANBAN_TASK_ID: taskId, KANBAN_HOOK_WORKSPACE_ID: workspaceId } =
+		cli.claims.claimedEnvironmentVariableValuesByName;
+	if ((taskId || workspaceId) && (!taskId || workspaceId !== ctx.workspaceScope.workspaceId))
+		throw new TRPCError({ code: "FORBIDDEN", message: "请核对任务 CLI 的项目绑定。" });
+	return next({ ctx: { boundTaskId: taskId, cliWorkingDirectory: cli.claims.invokingProcessWorkingDirectory } });
+});
+
+// 两种 CLI 都须证明待发布引用对应该任务的独立工作树。普通终端还须从该目录发起。
+async function matchesPublicMainWorktree(
+	ctx: RuntimeTrpcContextWithWorkspaceScope,
+	{ taskId, gitDirectoryHash }: PublicMainScope,
+	unboundWorkingDirectory: string | null | undefined,
+) {
+	const result = await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, { taskId });
+	if (result.taskCardLookupOutcome !== "task_card_found_on_workspace_board") return false;
+	const { taskCard, boardColumnIdContainingTaskCard } = result.taskCardSnapshot;
+	if (
+		taskCard.id !== taskId ||
+		taskCard.worktreeMode === "inplace" ||
+		(taskCard.baseRef && taskCard.baseRef !== "main" && taskCard.baseRef !== "refs/heads/main") ||
+		boardColumnIdContainingTaskCard === "trash"
+	)
+		return false;
+	try {
+		const expected = await realpath(getTaskWorktreePath(ctx.workspaceScope.workspacePath, taskId));
+		if (
+			unboundWorkingDirectory !== undefined &&
+			(!unboundWorkingDirectory ||
+				!isAbsolute(unboundWorkingDirectory) ||
+				(await realpath(unboundWorkingDirectory)) !== expected)
+		)
+			return false;
+		const args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+		const [repo, worktree] = await Promise.all([
+			runGit(ctx.workspaceScope.workspacePath, args, { env: publicGitEnv() }),
+			runGit(expected, [...args, "--absolute-git-dir", "--show-toplevel"], { env: publicGitEnv() }),
+		]);
+		if (!repo.ok || !worktree.ok) return false;
+		const [commonDir, gitDir, root, extra] = worktree.stdout.split("\n");
+		if (!commonDir || !gitDir || !root || extra !== undefined || commonDir === gitDir) return false;
+		return (
+			digest(gitDir) === gitDirectoryHash &&
+			(await realpath(root)) === expected &&
+			(await realpath(commonDir)) === (await realpath(repo.stdout))
+		);
+	} catch {
+		return false;
+	}
+}
+
 const runtimeApplicationWorkspaceProcedureRouter = t.router({
+	requestPublicMainConfirmation: publicMainCliProcedure
+		.input(publicMainScopeSchema)
+		.output(z.string().uuid())
+		.mutation(async ({ ctx, input }) => {
+			if (
+				(ctx.boundTaskId && ctx.boundTaskId !== input.taskId) ||
+				!(await matchesPublicMainWorktree(
+					ctx,
+					input,
+					ctx.boundTaskId ? undefined : (ctx.cliWorkingDirectory ?? null),
+				))
+			)
+				throw new TRPCError({ code: "FORBIDDEN", message: "请在对应的看板任务或独立工作树中发起公开确认。" });
+			if (!ctx.publicMainConfirmations || !ctx.broadcastPublicMainConfirmations)
+				throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.publicMainConfirmations.request(
+				ctx.workspaceScope.workspaceId,
+				ctx.workspaceScope.workspacePath,
+				input,
+				ctx.broadcastPublicMainConfirmations,
+			);
+		}),
+	waitForPublicMainConfirmation: publicMainCliProcedure
+		.input(z.object({ key: z.string().uuid(), received: z.boolean().optional() }))
+		.output(z.boolean().nullable())
+		.mutation(({ ctx, input, signal }) => {
+			if (!ctx.publicMainConfirmations) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.publicMainConfirmations.wait(ctx.workspaceScope.workspaceId, input.key, signal, input.received);
+		}),
+	// 只读操作也走 POST，由转发器携带已核实的网页身份，避免将待审内容混入项目目录。
+	listPublicMainConfirmations: publicMainBrowserProcedure
+		.output(z.array(publicMainConfirmationSchema))
+		.mutation(({ ctx }) => {
+			if (!ctx.publicMainConfirmations) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.publicMainConfirmations.list(ctx.workspaceScope.workspaceId);
+		}),
+	decidePublicMainConfirmation: publicMainBrowserProcedure
+		.input(z.object({ id: z.string().uuid(), approval: z.string().regex(/^[a-f0-9]{64}$/), approved: z.boolean() }))
+		.output(z.boolean())
+		.mutation(({ ctx, input }) => {
+			if (!ctx.publicMainConfirmations) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.publicMainConfirmations.decide(
+				ctx.workspaceScope.workspaceId,
+				input.id,
+				input.approval,
+				input.approved,
+			);
+		}),
 	allocateTaskIdForNewWebUiTaskCard: workspaceProcedure
 		.output(runtimeTaskIdAllocationForNewWebUiTaskCardResponseSchema)
 		.mutation(async ({ ctx }) => ({

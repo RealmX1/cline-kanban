@@ -48,6 +48,7 @@ import {
 } from "../core/session-activity";
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { PublicMainConfirmations } from "../cross-device-sync/publication-approval";
 import { recordUserTerminalInputSubmissionObservedForSessionWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { deriveProjectDisplayNameFromRepoPath } from "../projects/project-display-name";
 import {
@@ -292,6 +293,7 @@ export type ResolvedWorkspaceStreamTarget =
 	| { status: "no_registered_project"; projectId: null; workspacePath: null };
 
 export interface WorkspaceRegistry {
+	publicMainConfirmations?: PublicMainConfirmations;
 	getActiveWorkspaceId: () => string | null;
 	getActiveWorkspacePath: () => string | null;
 	getWorkspacePathById: (workspaceId: string) => string | null;
@@ -439,6 +441,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 	const workspacePathsById = new Map<string, string>(
 		activeWorkspaceId && activeWorkspacePath ? [[activeWorkspaceId, activeWorkspacePath]] : [],
 	);
+	const publicMainConfirmations = new PublicMainConfirmations();
 	const projectTaskCountsByWorkspaceId = new Map<string, RuntimeProjectTaskCounts>();
 	// 按项目缓存 git origin：每次 projects_updated 广播都会用到，不为它每次起 git 进程。origin 如今也是跨设备
 	// 合并同源项目的依据（9256f），改指或补设 origin 后要能跟上，所以缓存只保留一段时间（含「没有 origin」的结果）。
@@ -937,7 +940,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					availability.status === "available"
 						? await resolveGitRemoteOriginUrl(project.workspaceId, project.repoPath)
 						: null;
-				return toProjectSummary({
+				const summary = toProjectSummary({
 					workspaceId: project.workspaceId,
 					repoPath: project.repoPath,
 					visualIdentity: await projectVisualIdentityStore.read(
@@ -951,6 +954,9 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					availability,
 					gitRemoteOriginUrl,
 				});
+				const revision = publicMainConfirmations.revision(project.workspaceId);
+				if (revision) summary.publicMainConfirmationRevision = revision;
+				return summary;
 			}),
 		);
 		return {
@@ -1052,6 +1058,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 	}
 
 	return {
+		publicMainConfirmations,
 		getActiveWorkspaceId: () => activeWorkspaceId,
 		getActiveWorkspacePath: () => activeWorkspacePath,
 		getWorkspacePathById: (workspaceId: string) => workspacePathsById.get(workspaceId) ?? null,

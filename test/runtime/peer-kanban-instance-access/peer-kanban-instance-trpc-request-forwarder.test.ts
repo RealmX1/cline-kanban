@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createTaskConversationHistoryCacheStore } from "../../../src/agent-session-history/task-conversation-history-cache-store";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
 import { decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue } from "../../../src/core/peer-kanban-instance-forwarded-request-origin-actor";
+import { PEER_PUBLIC_MAIN_BROWSER_HEADER } from "../../../src/core/peer-kanban-instance-ingress-procedure-classification";
 import { taskCreationOriginSchema } from "../../../src/core/task-creation-origin-contract";
 import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../../../src/inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
@@ -143,6 +144,60 @@ async function scenario(
 const qualified = `${OWNER}~cline-kanban`;
 
 describe("聚合方的 tRPC 转发", () => {
+	it.each(["listPublicMainConfirmations", "decidePublicMainConfirmation"])(
+		"公开确认 %s 仅转发经本机验证的网页 POST，不能借用来访请求提供的验证标记",
+		async (procedure) => {
+			const path = `/api/trpc/workspace.${procedure}`;
+			const request = {
+				workspaceId: qualified,
+				method: "POST",
+				headers: { "content-type": "application/json", [PEER_PUBLIC_MAIN_BROWSER_HEADER]: "1" },
+				body: "{}",
+			};
+			const actor = {
+				kanbanActorKind:
+					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+			} as const;
+			const verified = {
+				isVerifiedBrowserForPublicMainConfirmation: async () => true,
+				resolveLocalRequestOriginActor: async () => ({
+					resolvedKanbanActor: actor,
+					actorNativeConversationSessionIdentity: null,
+					actorKanbanTaskConversationSessionId: null,
+					actorRepositoryIdentityAtEventTime: null,
+					invokingKanbanCliCodeVersion: null,
+				}),
+			};
+			for (const extraDependencies of [
+				{ resolveLocalRequestOriginActor: verified.resolveLocalRequestOriginActor },
+				{ ...verified, isVerifiedBrowserForPublicMainConfirmation: async () => false },
+				{ isVerifiedBrowserForPublicMainConfirmation: verified.isVerifiedBrowserForPublicMainConfirmation },
+			]) {
+				const blocked = await scenario({ nonceStatus: "verified", extraDependencies });
+				expect((await blocked.call(path, request)).status).toBe(403);
+				expect(blocked.ownerRequests).toHaveLength(0);
+			}
+			const missingNonce = await scenario({ extraDependencies: verified });
+			expect((await missingNonce.call(path, request)).status).toBe(403);
+			expect(missingNonce.ownerRequests).toHaveLength(0);
+
+			const { call, ownerRequests } = await scenario({ nonceStatus: "verified", extraDependencies: verified });
+			expect((await call(path, { workspaceId: qualified })).status).toBe(403);
+			expect((await call(path, { ...request, headers: { "content-type": "application/json" } })).status).toBe(200);
+			expect(ownerRequests).toHaveLength(1);
+			const headers = ownerRequests[0]?.headers;
+			expect(headers?.[PEER_PUBLIC_MAIN_BROWSER_HEADER]).toBe("1");
+			expect(headers?.["x-kanban-workspace-id"]).toBe("cline-kanban");
+			expect(headers?.["x-kanban-web-ui-page-load-request-origin-nonce"]).toBeUndefined();
+			expect(headers?.["x-kanban-cli-invocation-environment-actor-claims"]).toBeUndefined();
+			expect(
+				decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(
+					headers?.["x-kanban-peer-instance-forwarded-request-origin-actor"],
+				),
+			).toEqual(actor);
+		},
+	);
+
 	it("本机项目与不带项目的请求不经转发器", async () => {
 		const { call, ownerRequests } = await scenario();
 		expect((await call("/api/trpc/workspace.getState", { workspaceId: "cline-kanban" })).body).toEqual({

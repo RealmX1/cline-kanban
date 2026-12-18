@@ -2901,7 +2901,25 @@ export const runtimeAllProjectsTaskGroupQuerySnapshotSchema = z.object({
 });
 export type RuntimeAllProjectsTaskGroupQuerySnapshot = z.infer<typeof runtimeAllProjectsTaskGroupQuerySnapshotSchema>;
 
+export const publicMainScopeSchema = z.object({
+	gitDirectoryHash: z.string().regex(/^[a-f0-9]{64}$/),
+	base: z.string().regex(/^[a-f0-9]{40}$/),
+	candidate: z.string().regex(/^[a-f0-9]{40}$/),
+	approval: z.string().regex(/^[a-f0-9]{64}$/),
+	taskId: z.string().min(1).max(128),
+});
+export type PublicMainScope = z.infer<typeof publicMainScopeSchema>;
+export const publicMainConfirmationSchema = publicMainScopeSchema.omit({ gitDirectoryHash: true }).extend({
+	commits: z.array(z.object({ sha: z.string(), title: z.string(), author: z.string() })).max(100),
+	id: z.string().uuid(),
+	target: z.string(),
+	count: z.number().int().positive(),
+	createdAt: z.number().int(),
+});
+export type PublicMainConfirmation = z.infer<typeof publicMainConfirmationSchema>;
+
 export const runtimeProjectSummarySchema = z.object({
+	publicMainConfirmationRevision: z.string().optional(),
 	id: z.string(),
 	path: z.string(),
 	name: z.string(),

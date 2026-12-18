@@ -2448,6 +2448,7 @@ export default function App(): ReactElement {
 							onDismissConnectionRetrySessions={handleDismissConnectionRetrySessions}
 							notificationCenter={
 								<NotificationCenter
+									projects={isRuntimeDisconnected || initialSnapshotRecoveryFailed ? [] : projects}
 									panelGroups={notificationCenter.panelGroups}
 									onLoadMorePanelGroups={notificationCenter.loadMorePanelGroups}
 									hasMorePanelGroups={notificationCenter.hasMorePanelGroups}

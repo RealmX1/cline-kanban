@@ -1,6 +1,7 @@
 // `kanban cross-device-sync …`：跨设备 git 同步的查看、立即拉取与按仓库配置（见 src/cross-device-sync/）。
 // 只操作目标仓库的 git refs 与 git config，不写看板状态。
 
+import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { Command } from "commander";
 import {
@@ -39,6 +40,8 @@ import {
 	inspectGitBackupRemoteVisibility,
 } from "../workspace/git-private-backup-mirror";
 import { runGit } from "../workspace/git-utils";
+import { getTaskWorktreePath } from "../workspace/task-worktree";
+import { createRuntimeTrpcClient, resolveRuntimeWorkspace } from "./task";
 
 async function runCrossDeviceSyncCommand(run: () => Promise<unknown>): Promise<void> {
 	try {
@@ -95,12 +98,19 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		.description("任务工作树中吸收（absorb）、准备交回（prepare）或发布经验证和授权的提交（publish）。")
 		.option("--repo <path>")
 		.option("--validated <sha>", "已完成验证的完整候选 SHA")
+		.option("--expected-approval-mode <mode>", "仅在项目配置仍与 prepare 一致时发布")
 		.option("--approve-publication <signature>", "对 prepare 返回的 approval 作出的 SHA-256 发布签名（Base64）")
 		.option("--candidate <sha>", "cancel 归档指定待发布候选，保留原始对象")
 		.action(
 			async (
 				mode: string,
-				options: { repo?: string; validated?: string; approvePublication?: string; candidate?: string },
+				options: {
+					repo?: string;
+					validated?: string;
+					approvePublication?: string;
+					expectedApprovalMode?: string;
+					candidate?: string;
+				},
 			) =>
 				runCrossDeviceSyncCommand(async () => {
 					const path = resolve(options.repo ?? process.cwd());
@@ -109,13 +119,37 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					if (mode === "cancel" && options.candidate)
 						return syncTask(path, { mode, candidate: options.candidate });
 					if (mode === "absorb" || mode === "prepare") return syncTask(path, { mode });
-					if (mode !== "publish" || !options.validated || !options.approvePublication)
+					if (mode !== "publish" || !options.validated)
 						throw new Error("仅允许 absorb、prepare、指定候选的 cancel 或带验证和授权的 publish。");
-					return syncTask(path, {
-						mode,
-						validated: options.validated,
-						approvePublication: options.approvePublication,
-					});
+					return syncTask(
+						path,
+						{
+							mode,
+							validated: options.validated,
+							approvePublication: options.approvePublication,
+							expectedApprovalMode: options.expectedApprovalMode,
+						},
+						async (scope) => {
+							const { taskId, workspaceId } = await resolvePublicationTask(path);
+							const client = createRuntimeTrpcClient(workspaceId, {
+								requestTimeoutMs: 65_000,
+								retryWhileKanbanRuntimeRestarts: false,
+							});
+							const key = await client.workspace.requestPublicMainConfirmation.mutate({ ...scope, taskId });
+							const until = Date.now() + 24 * 60 * 60_000;
+							while (Date.now() < until) {
+								const answer = await client.workspace.waitForPublicMainConfirmation.mutate({ key });
+								if (answer !== null) {
+									const received = await client.workspace.waitForPublicMainConfirmation.mutate({
+										key,
+										received: answer,
+									});
+									return received === true && answer;
+								}
+							}
+							return false;
+						},
+					);
 				}),
 		);
 
@@ -476,4 +510,49 @@ async function ensureDeployImpactNotesFollowRewrites(repoPath: string): Promise<
 	const refs = existing.ok ? existing.stdout.split("\n").map((line) => line.trim()) : [];
 	if (refs.includes(DEPLOY_IMPACT_NOTES_REF)) return;
 	await runGit(repoPath, ["config", "--local", "--add", "notes.rewriteRef", DEPLOY_IMPACT_NOTES_REF]);
+}
+
+async function resolvePublicationTask(path: string) {
+	const taskId = process.env.KANBAN_TASK_ID?.trim();
+	const boundWorkspaceId = process.env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim();
+	const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
+	if (taskId || boundWorkspaceId) {
+		if (
+			!taskId ||
+			boundWorkspaceId !== workspaceId ||
+			(await realpath(getTaskWorktreePath(repoPath, taskId))) !== (await realpath(path))
+		)
+			throw new Error("公开交回必须绑定当前任务的独立工作树。");
+		return { taskId, workspaceId };
+	}
+	// 人工终端没有 Agent 环境。按已登记卡片的规范路径匹配，不能只用目录名推断身份。
+	const state = await createRuntimeTrpcClient(workspaceId).workspace.getState.query();
+	const root = await realpath(path);
+	const candidates = state.board.columns
+		.filter((column) => column.id !== "trash")
+		.flatMap((column) => column.cards)
+		.filter(
+			(card) =>
+				card.worktreeMode !== "inplace" &&
+				(!card.baseRef || card.baseRef === "main" || card.baseRef === "refs/heads/main"),
+		);
+	let match: string | undefined;
+	for (let i = 0; i < candidates.length; i += 32) {
+		const batch = candidates.slice(i, i + 32);
+		const paths = await Promise.all(
+			batch.map((card) =>
+				realpath(getTaskWorktreePath(repoPath, card.id)).catch((error: NodeJS.ErrnoException) => {
+					if (error.code === "ENOENT") return null;
+					throw error;
+				}),
+			),
+		);
+		for (const [index, card] of batch.entries()) {
+			if (paths[index] !== root) continue;
+			if (match) throw new Error("有多张任务卡指向同一工作树。");
+			match = card.id;
+		}
+	}
+	if (!match) throw new Error("无法唯一定位当前工作树所属的看板任务。");
+	return { taskId: match, workspaceId };
 }

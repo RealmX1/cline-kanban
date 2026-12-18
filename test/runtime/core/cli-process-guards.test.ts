@@ -13,6 +13,43 @@ import {
 } from "../../../src/core/cli-process-guards";
 
 describe("cli-process-guards", () => {
+	describe("公开主线确认等待", () => {
+		const sync = ["cross-device-sync", "sync-task"];
+		it.each([
+			{ args: ["publish", "--repo", "task", "--validated", "abc"] },
+			{ args: ["--repo", "task", "publish", "--validated", "abc"] },
+			{ args: ["--repo=task", "--validated", "abc", "--expected-approval-mode=prompt", "publish"] },
+			{ args: ["--validated=abc", "--", "publish"] },
+		])("按位置参数识别发布模式 $args", ({ args }) => {
+			vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
+			try {
+				const expected = 24 * 60 * 60_000 + 600_000;
+				expect(resolveCliHardTimeoutMs([...sync, ...args])).toBe(expected);
+				expect(resolveCliHardTimeoutMs(["node", "kanban", "--port", "3484", ...sync, ...args])).toBe(expected);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+		it.each(["absorb", "prepare", "cancel"])("其他模式 %s 不因参数值为 publish 延长等待", (mode) => {
+			vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
+			try {
+				expect(resolveCliHardTimeoutMs([...sync, "--repo", "publish", mode])).toBe(300_000);
+				expect(resolveCliHardTimeoutMs([...sync, mode, "--repo=publish"])).toBe(300_000);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+		it("其他命令的参数不触发发布等待，显式硬超时优先", () => {
+			vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
+			try {
+				expect(resolveCliHardTimeoutMs(["task", "list", "--query", ...sync, "publish"])).toBe(35_000);
+				vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "12345");
+				expect(resolveCliHardTimeoutMs([...sync, "--repo", "task", "publish"])).toBe(12345);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+	});
 	it.each([undefined, "0", "120", "0.5"])("handover 等待 %s 秒的预算覆盖请求、后继等待和退出", (seconds) => {
 		vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
 		vi.stubEnv("KANBAN_CLI_TRPC_TIMEOUT_MS", "");
