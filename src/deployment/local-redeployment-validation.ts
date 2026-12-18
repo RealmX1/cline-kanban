@@ -34,6 +34,7 @@ import { fingerprintLocalDeploymentDistribution } from "./local-deployment-distr
 import { readLocalDeploymentNativeProcessIdentity } from "./local-deployment-process-identity";
 import { type LocalDeploymentRelease, probeLocalDeploymentRuntimeDependencies } from "./local-deployment-release";
 import { hasConfirmedLocalRedeploymentProcessExit } from "./local-redeployment-failed-attempt-artifact-cleanup";
+import { readVerifiedLegacyDependencies } from "./local-redeployment-legacy-dependencies";
 import {
 	type ConcludedMainlineTrainValidation,
 	describeMainlineTrainFailureForNotice,
@@ -1043,22 +1044,8 @@ export async function verifyLocalRedeploymentLegacyRuntimeDependencies(
 	frozen: FrozenLocalRedeploymentRequest,
 ) {
 	const { sourceCheckoutPath, distributionDirectoryPath, deploymentNodeBinaryPath } = frozen.request;
-	if (
-		(await realpath(sourceCheckoutPath)) !== sourceCheckoutPath ||
-		distributionDirectoryPath !== join(sourceCheckoutPath, "dist")
-	)
-		throw new LocalRedeploymentIdentityMismatch("旧入口的发布路径与实际运行依赖根不匹配");
 	const candidate = join(directory, "candidate-source-checkout");
-	const dependencies = async (checkout: string) => ({
-		lockfileSha256: localRedeploymentSha256(await readFile(join(checkout, "package-lock.json"))),
-		installedDependencyMetadataSha256: localRedeploymentSha256(
-			await readFile(join(checkout, "node_modules", ".package-lock.json")),
-		),
-	});
-	const expected = await dependencies(candidate);
-	const actual = await dependencies(sourceCheckoutPath);
-	if (JSON.stringify(actual) !== JSON.stringify(expected))
-		throw new LocalRedeploymentIdentityMismatch("旧入口实际主仓的安装依赖与已验证候选不匹配");
+	const actual = await readVerifiedLegacyDependencies(directory, frozen);
 	const nodeBinarySha256 = localRedeploymentSha256(await readFile(deploymentNodeBinaryPath));
 	const shadow = await mkdtemp(join(directory, "legacy-candidate-dependency-probe-"));
 	let probe: Awaited<ReturnType<typeof probeLocalDeploymentRuntimeDependencies>>;
@@ -1082,7 +1069,7 @@ export async function verifyLocalRedeploymentLegacyRuntimeDependencies(
 		await rm(shadow, { recursive: true, force: true });
 	}
 	if (
-		JSON.stringify(await dependencies(sourceCheckoutPath)) !== JSON.stringify(actual) ||
+		JSON.stringify(await readVerifiedLegacyDependencies(directory, frozen)) !== JSON.stringify(actual) ||
 		localRedeploymentSha256(await readFile(deploymentNodeBinaryPath)) !== nodeBinarySha256
 	)
 		throw new LocalRedeploymentIdentityMismatch("旧入口的实际 Node 或依赖在核验期间变化");

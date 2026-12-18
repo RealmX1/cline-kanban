@@ -152,7 +152,10 @@ describe("聚合方的 tRPC 转发", () => {
 				workspaceId: qualified,
 				method: "POST",
 				headers: { "content-type": "application/json", [PEER_PUBLIC_MAIN_BROWSER_HEADER]: "1" },
-				body: "{}",
+				body:
+					procedure === "listPublicMainConfirmations"
+						? JSON.stringify({ pageId: "14bf287c-d438-488e-b2da-bf0bd80eaa83", interactionAgeMs: 150 })
+						: "{}",
 			};
 			const actor = {
 				kanbanActorKind:
@@ -185,6 +188,7 @@ describe("聚合方的 tRPC 转发", () => {
 			expect((await call(path, { workspaceId: qualified })).status).toBe(403);
 			expect((await call(path, { ...request, headers: { "content-type": "application/json" } })).status).toBe(200);
 			expect(ownerRequests).toHaveLength(1);
+			expect(ownerRequests[0]?.body).toBe(request.body);
 			const headers = ownerRequests[0]?.headers;
 			expect(headers?.[PEER_PUBLIC_MAIN_BROWSER_HEADER]).toBe("1");
 			expect(headers?.["x-kanban-workspace-id"]).toBe("cline-kanban");
@@ -195,6 +199,40 @@ describe("聚合方的 tRPC 转发", () => {
 					headers?.["x-kanban-peer-instance-forwarded-request-origin-actor"],
 				),
 			).toEqual(actor);
+
+			if (procedure === "listPublicMainConfirmations") {
+				let started!: () => void;
+				const pending = new Promise<void>((resolve) => {
+					started = resolve;
+				});
+				let aborted!: () => void;
+				const disconnected = new Promise<void>((resolve) => {
+					aborted = resolve;
+				});
+				const session = await scenario({
+					nonceStatus: "verified",
+					extraDependencies: {
+						...verified,
+						fetchFromOwningInstance: (_url, init) =>
+							new Promise<Response>((_resolve, reject) => {
+								init?.signal?.addEventListener(
+									"abort",
+									() => {
+										aborted();
+										reject(new Error("disconnected"));
+									},
+									{ once: true },
+								);
+								started();
+							}),
+					},
+				});
+				const controller = new AbortController();
+				const response = session.call(path, { ...request, signal: controller.signal }).catch(() => undefined);
+				await pending;
+				controller.abort();
+				await Promise.all([disconnected, response]);
+			}
 		},
 	);
 

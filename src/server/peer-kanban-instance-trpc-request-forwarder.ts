@@ -937,8 +937,10 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 			}
 		}
 
+		// 待审列表虽要求 act_as_user 和网页身份，独立的列表读取仍可在断线时取消。决定请求保留原写语义。
 		const isReadOnlyForward =
 			method === "GET" ||
+			(procedurePaths.length === 1 && procedurePaths[0] === "workspace.listPublicMainConfirmations") ||
 			(procedurePaths.length > 0 &&
 				procedurePaths.every(
 					(path) =>

@@ -264,6 +264,35 @@ describe("Public-first v1", () => {
 			});
 			expect(requests.revision("project")).toBeDefined();
 			expect(item.id).not.toBe(key);
+			vi.useFakeTimers();
+			try {
+				const background = await requests.listForPage("project");
+				expect(background[0]?.autoOpen).toBeUndefined();
+				const read = (pageId: string, interactionAgeMs: number, signal?: AbortSignal) =>
+					requests.listForPage("project", { pageId, interactionAgeMs }, signal);
+				const desktop = read("desktop", 12_000);
+				await vi.advanceTimersByTimeAsync(3_000);
+				const phone = read("phone", 50);
+				const tied = read("other", 50);
+				const disconnect = new AbortController();
+				const disconnected = read("gone", 1, disconnect.signal);
+				disconnect.abort();
+				await vi.advanceTimersByTimeAsync(300);
+				// 相同页面因版本变化重新读取，即使网络抖动让首次读取排名更高，也不能丢掉该页的资格。
+				const refreshed = read("phone", 360);
+				await vi.advanceTimersByTimeAsync(1_701);
+				expect((await desktop)[0]?.autoOpen).toBeUndefined();
+				expect((await phone)[0]?.autoOpen).toBe(true);
+				expect((await refreshed)[0]?.autoOpen).toBe(true);
+				expect((await tied)[0]?.autoOpen).toBeUndefined();
+				expect((await disconnected)[0]?.autoOpen).toBeUndefined();
+				expect((await read("late", 0))[0]?.autoOpen).toBeUndefined();
+				vi.setSystemTime(item.createdAt + 60_000);
+				expect((await read("phone", 0))[0]?.autoOpen).toBeUndefined();
+			} finally {
+				vi.useRealTimers();
+			}
+
 			expect(requests.list("other")).toHaveLength(0);
 			expect(await requests.decide("other", item.id, scope.approval, true)).toBe(false);
 			expect(await requests.decide("project", item.id, "stale", true)).toBe(false);
@@ -331,15 +360,21 @@ describe("Public-first v1", () => {
 				const key = await request();
 				const abort = new AbortController();
 				const waiting = requests.wait("p", key, abort.signal);
+				const page = { pageId: "phone", interactionAgeMs: 100 };
+				const duringAbort = requests.listForPage("p", page);
 				abort.abort();
 				await expect(waiting).rejects.toThrow(/失效|中断/);
+				expect(await duringAbort).toEqual([]);
 				expect(requests.revision("p")).toBeUndefined();
 				const orphan = await request();
 				const item = requests.list("p")[0];
 				if (!item) throw new Error("missing");
 				vi.useFakeTimers();
 				try {
+					const duringDecision = requests.listForPage("p", page);
 					const decision = requests.decide("p", item.id, item.approval, true);
+					expect(await duringDecision).toEqual([]);
+					expect(await requests.listForPage("p", page)).toEqual([]);
 					await vi.advanceTimersByTimeAsync(14_000);
 					expect(await requests.wait("p", orphan)).toBe(true);
 					await vi.advanceTimersByTimeAsync(1_001);

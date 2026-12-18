@@ -27,8 +27,37 @@ export function publicationDigest(ref: string, base: string, candidate: string) 
 	return digest(["kanban-publication-v1", ref, base, candidate].join("\n"));
 }
 
+// 只比较浏览器报告的事件间隔。页面标识仅活到刷新，用来把同一页并发读取的结果归到一起。
+class PopupSelection {
+	private readonly candidates: { pageId: string; lastInteraction: number; signal?: AbortSignal }[] = [];
+	private finish?: () => void;
+	readonly done = new Promise<void>((resolve) => {
+		this.finish = resolve;
+	});
+	private readonly timer = setTimeout(() => this.close(), 5_000).unref();
+	winner?: string;
+
+	offer(pageId: string, lastInteraction: number, signal?: AbortSignal) {
+		if (this.finish) this.candidates.push({ pageId, lastInteraction, signal });
+	}
+
+	close() {
+		clearTimeout(this.timer);
+		let latest = Number.NEGATIVE_INFINITY;
+		for (const candidate of this.candidates) {
+			if (candidate.signal?.aborted || candidate.lastInteraction <= latest) continue;
+			latest = candidate.lastInteraction;
+			this.winner = candidate.pageId;
+		}
+		this.candidates.length = 0;
+		this.finish?.();
+		this.finish = undefined;
+	}
+}
+
 // 等待标识仅交给调用方。浏览器的决定由同一个 CLI 签收，才表示已送达，最终推送结果由 Git 核对。
 interface Waiter {
+	popup?: PopupSelection;
 	workspaceId: string;
 	item: PublicMainConfirmation;
 	decision: boolean | null;
@@ -43,8 +72,43 @@ export class PublicMainConfirmations {
 
 	list(workspaceId: string) {
 		return Array.from(this.pending.values())
-			.filter((v) => v.workspaceId === workspaceId)
+			.filter((v) => v.workspaceId === workspaceId && v.decision === null)
 			.map((v) => v.item);
+	}
+
+	// 同一待办最多选一个页面。该页重读时仍能拿到结果，避免项目版本变化让旧响应带走唯一的展示机会。
+	async listForPage(workspaceId: string, page?: { pageId?: string; interactionAgeMs?: number }, signal?: AbortSignal) {
+		const { pageId, interactionAgeMs } = page ?? {};
+		if (
+			!pageId ||
+			interactionAgeMs === undefined ||
+			interactionAgeMs < 0 ||
+			interactionAgeMs > 300_000 ||
+			signal?.aborted
+		)
+			return this.list(workspaceId);
+		const initial = new Set(this.list(workspaceId).map((item) => item.id));
+		const lastInteraction = performance.now() - interactionAgeMs;
+		const candidates = new Map<string, PopupSelection>();
+		for (const entry of this.pending.values()) {
+			if (
+				entry.workspaceId !== workspaceId ||
+				entry.decision !== null ||
+				Date.now() - entry.item.createdAt >= 60_000
+			)
+				continue;
+			entry.popup ??= new PopupSelection();
+			entry.popup.offer(pageId, lastInteraction, signal);
+			candidates.set(entry.item.id, entry.popup);
+		}
+		await Promise.all([...candidates.values()].map((selection) => selection.done));
+		return this.list(workspaceId)
+			.filter((item) => initial.has(item.id))
+			.map((item) =>
+				!signal?.aborted && candidates.get(item.id)?.winner === pageId && Date.now() - item.createdAt < 60_000
+					? { ...item, autoOpen: true }
+					: item,
+			);
 	}
 
 	revision(workspaceId: string) {
@@ -56,6 +120,7 @@ export class PublicMainConfirmations {
 		const entry = this.pending.get(key);
 		if (!entry) return;
 		this.pending.delete(key);
+		entry.popup?.close();
 		clearTimeout(entry.timer);
 		entry.notify?.();
 		entry.acknowledge?.(delivered);
@@ -97,8 +162,8 @@ export class PublicMainConfirmations {
 			if (!sha || !author || title === undefined) throw new Error("无法核对提交摘要。");
 			return { sha, title: title.slice(0, 240), author: author.slice(0, 100) };
 		});
-		const previous = this.list(workspaceId);
-		if (previous.length >= 20 || previous.some((item) => item.approval === scope.approval))
+		const previous = Array.from(this.pending.values()).filter((entry) => entry.workspaceId === workspaceId);
+		if (previous.length >= 20 || previous.some((entry) => entry.item.approval === scope.approval))
 			throw new Error("已有公开确认正在等待，请在看板通知中处理。");
 		const key = randomUUID();
 		const { gitDirectoryHash: _gitDirectoryHash, ...visible } = scope;
@@ -160,6 +225,7 @@ export class PublicMainConfirmations {
 		const [key, request] = match;
 		if (request.decision !== null || request.item.approval !== approval) return false;
 		request.decision = approved;
+		request.popup?.close();
 		return new Promise<boolean>((resolve) => {
 			request.acknowledge = resolve;
 			clearTimeout(request.timer);

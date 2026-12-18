@@ -71,6 +71,7 @@ import {
 	resolveCanonicalPathHandlingMissingTail,
 	writeTargetVerifiedBackupBaseline,
 } from "./local-redeployment-incremental-backup";
+import { observeLegacyDependencyRecovery } from "./local-redeployment-legacy-dependencies";
 import {
 	captureLocalRedeploymentLivePaths,
 	compareLocalRedeploymentLivePaths,
@@ -2845,6 +2846,10 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		};
 	}
 	if (failure) {
+		if (activeStage === "candidate_preparation" && targetBudget) {
+			const dependencies = await observeLegacyDependencyRecovery(directory, frozen, targetBudget).catch(() => null);
+			if (dependencies) return dependencies;
+		}
 		if (activeStage === "state_preservation" && targetBudget) {
 			const orphan = await observeMissingGitParentPredecessorRecovery(directory, frozen, targetBudget);
 			if (orphan) return orphan;

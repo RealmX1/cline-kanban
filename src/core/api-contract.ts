@@ -2910,6 +2910,8 @@ export const publicMainScopeSchema = z.object({
 });
 export type PublicMainScope = z.infer<typeof publicMainScopeSchema>;
 export const publicMainConfirmationSchema = publicMainScopeSchema.omit({ gitDirectoryHash: true }).extend({
+	// 只在获得本次自动展示机会的页面响应里返回。手动从铃铛打开不受此字段约束。
+	autoOpen: z.boolean().optional(),
 	commits: z.array(z.object({ sha: z.string(), title: z.string(), author: z.string() })).max(100),
 	id: z.string().uuid(),
 	target: z.string(),
