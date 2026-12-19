@@ -1205,6 +1205,7 @@ describe("本机高危跨实例管理操作的页面加载 Nonce 强校验（B5�
 		for (const pdvBlockedPath of [
 			"deployment.updateVerificationChecklist",
 			"deployment.runPostDeployVerificationItem",
+			"deployment.prepareVerificationCompletion",
 			"deployment.requestVerificationComplete",
 			"deployment.confirmVerificationComplete",
 			"deployment.markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone",

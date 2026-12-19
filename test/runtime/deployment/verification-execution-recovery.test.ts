@@ -339,7 +339,7 @@ describe("持久 attempt 补证预算", () => {
 			});
 		}
 		const readSnapshot = vi
-			.spyOn(verificationState, "readPostDeployVerificationStateCorruptionTolerant")
+			.spyOn(verificationState, "readPostDeployVerificationStateSnapshot")
 			.mockResolvedValue({ deploymentGroups: [] });
 		await reconcileVerificationExecutionAttempts();
 		expect(readSnapshot).toHaveBeenCalledTimes(1);

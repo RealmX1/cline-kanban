@@ -11,6 +11,8 @@ import type {
 	RuntimePostDeployVerificationTask,
 } from "../../../src/core/api-contract";
 import { buildPostDeployVerificationTaskFieldsAddedForDeploymentAttributionAndClosureWithDefaults } from "../../../src/deployment/post-deploy-verification-deployment-group-task-assembly";
+import { finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone } from "../../../src/deployment/post-deploy-verification-done-entry-gate";
+import { reconcilePostDeployVerification } from "../../../src/deployment/post-deploy-verification-recovery";
 import {
 	getActiveGroup,
 	getPostDeployVerificationStatePath,
@@ -184,8 +186,8 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			?.tasks.find((task) => task.taskId === taskId);
 	}
 
-	// 与 deployment-api 的 getPostDeployVerificationState 每次轮询的顺序一致：先对活跃组 reconcileGroup，再跨全部组补写。
-	async function runRuntimePostDeployVerificationStatePollingReconciliation(input: {
+	// 分别驱动活跃组对账与跨组收尾。
+	async function reconcileWorkspace(input: {
 		activeDeploymentId: string | null;
 		currentBoardTasks: ReconcileGroupBoardTask[];
 	}): Promise<void> {
@@ -193,16 +195,112 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			await reconcileGroup({
 				deploymentId: input.activeDeploymentId,
 				workspaceId: "ws-1",
-				currentBoardTasks: input.currentBoardTasks,
+				loadCurrentBoardTasks: async () => input.currentBoardTasks,
 				nowIso: NOW_ISO,
 			});
 		}
 		await reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups({
 			workspaceId: "ws-1",
-			currentBoardTasks: input.currentBoardTasks,
+			loadCurrentBoardTasks: async () => input.currentBoardTasks,
 			nowIso: NOW_ISO,
 		});
 	}
+
+	it("同一实例的短暂入组跨部署延续，首次入组前的 Backlog 不算退出，之后退回 Backlog 才移除", async () => {
+		const first = randomUUID();
+		const second = randomUUID();
+		writeStateWithDeploymentGroups([
+			buildFoldedDeploymentGroup(first, [
+				{ ...buildTask("late", null), taskIncarnationCreatedAtEpochMs: 1, droppedReason: "task_deleted" },
+			]),
+			buildActiveDeploymentGroup(second, []),
+		]);
+		const createdAt = Date.parse("2026-06-01T00:01:00.000Z");
+		const card: ReconcileGroupBoardTask = {
+			taskId: "late",
+			taskIncarnationCreatedAtEpochMs: createdAt,
+			columnId: "review",
+			columnChanges: [
+				{ columnId: "backlog", occurredAt: createdAt },
+				{ columnId: "validation", occurredAt: createdAt + 1000 },
+				{ columnId: "review", occurredAt: createdAt + 2000 },
+			],
+		};
+		const readBoard = vi.fn(async () => [card]);
+		await reconcilePostDeployVerification(readBoard, NOW_ISO, new Set(["ws-1"]));
+		expect(readBoard).toHaveBeenCalledTimes(1);
+		const scan = () => reconcilePostDeployVerification(readBoard, NOW_ISO);
+		await scan();
+		expect(readTaskInDeploymentGroup(second, "late")).toMatchObject({
+			droppedReason: null,
+			deploymentIdsRecordedWhileTaskAwaitingVerification: [first, second],
+		});
+		card.columnChanges = [
+			...(card.columnChanges ?? []),
+			{ columnId: "backlog", occurredAt: Date.parse(NOW_ISO) - 100 },
+		];
+		await scan();
+		expect(readTaskInDeploymentGroup(second, "late")?.droppedReason).toBe("moved_out_manually");
+	});
+
+	it("一个项目读板失败不影响其他项目；宽限期内重扫不结案，后台与正常结案并发只消费一次", async () => {
+		const id = randomUUID();
+		const broken = randomUUID();
+		const task = buildTask("in-flight", null);
+		task.taskIncarnationCreatedAtEpochMs = 123;
+		task.doneEntryClosureAuthorizationInFlight = {
+			authorizedAtIso: AUTHORIZED_TEN_SECONDS_BEFORE_NOW_ISO,
+			expiresAtIso: NOT_YET_EXPIRED_ISO,
+			anticipatedPostDeployVerificationClosureOutcome: "all_checklist_items_checked",
+			uncheckedChecklistItemClosureReasons: [],
+			confirmedAcknowledgements: [],
+			postDeployVerificationCompletionPath:
+				"kanban_runtime_task_card_action_move_into_done_through_post_deploy_verification_done_entry_gate",
+		};
+		writeStateWithDeploymentGroups([
+			{ ...buildActiveDeploymentGroup(broken, [buildTask("kept", null)]), workspaceId: "broken" },
+			buildActiveDeploymentGroup(id, [task]),
+		]);
+		const scan = (nowIso: string) =>
+			reconcilePostDeployVerification(async (workspaceId) => {
+				if (workspaceId === "broken") throw new Error("read failed");
+				return [{ taskId: task.taskId, columnId: "trash", taskIncarnationCreatedAtEpochMs: 123 }];
+			}, nowIso);
+		await scan(NOW_ISO);
+		expect(readTaskInDeploymentGroup(id, task.taskId)?.verifiedAt).toBeNull();
+		const nowIso = new Date(Date.parse(NOW_ISO) + 20_000).toISOString();
+		await Promise.all([
+			scan(nowIso),
+			finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone({
+				workspaceId: "ws-1",
+				taskId: task.taskId,
+				nowIso,
+			}),
+		]);
+		await scan(NOT_YET_EXPIRED_ISO);
+		expect(readTaskInDeploymentGroup(id, task.taskId)?.verifiedAt).toBe(nowIso);
+		expect(readTaskInDeploymentGroup(broken, "kept")?.droppedReason).toBeNull();
+		expect(recordedPostDeployVerificationPassedObservations).toHaveLength(1);
+	});
+
+	it("折叠组的旧实例授权不能为同号新卡结案", async () => {
+		const id = randomUUID();
+		const task = buildTask(
+			"reused",
+			buildKanbanCliInFlightCompletionRecord({
+				authorizedAtIso: AUTHORIZED_TWO_MINUTES_BEFORE_NOW_ISO,
+				expiresAtIso: NOT_YET_EXPIRED_ISO,
+			}),
+		);
+		task.taskIncarnationCreatedAtEpochMs = 1;
+		writeStateWithDeploymentGroups([buildFoldedDeploymentGroup(id, [task])]);
+		await reconcileWorkspace({
+			activeDeploymentId: null,
+			currentBoardTasks: [{ taskId: "reused", columnId: "trash", taskIncarnationCreatedAtEpochMs: 2 }],
+		});
+		expect(readTaskInDeploymentGroup(id, "reused")).toMatchObject({ verifiedAt: null, pendingConfirmation: null });
+		expect(recordedPostDeployVerificationPassedObservations).toEqual([]);
+	});
 
 	it("finalizes an authorized completion already in Done after the grace period even though its record expired, and records it as runtime reconciliation", async () => {
 		const deploymentId = randomUUID();
@@ -219,7 +317,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 		await getActiveGroup("ws-1", NOW_ISO);
 		expect(readTaskInDeploymentGroup(deploymentId, "authorized-in-done")?.pendingConfirmation).not.toBeNull();
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId: deploymentId,
 			currentBoardTasks: [{ taskId: "authorized-in-done", columnId: "trash" }],
 		});
@@ -259,7 +357,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			),
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId: deploymentId,
 			currentBoardTasks: [{ taskId: "authorized-just-now", columnId: "trash" }],
 		});
@@ -285,7 +383,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			),
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId: deploymentId,
 			currentBoardTasks: [{ taskId: "authorized-but-move-failed", columnId: "review" }],
 		});
@@ -312,7 +410,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 
 		// 原有行为：第一次 reconcile 时 token 仍在（过期回收在写盘前归一化里做），第二次才按手动移出处理。
 		for (let reconcilePass = 0; reconcilePass < 2; reconcilePass += 1) {
-			await runRuntimePostDeployVerificationStatePollingReconciliation({
+			await reconcileWorkspace({
 				activeDeploymentId: deploymentId,
 				currentBoardTasks: [{ taskId: "token-not-yet-confirmed", columnId: "trash" }],
 			});
@@ -343,7 +441,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			buildActiveDeploymentGroup(activeDeploymentId, []),
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId,
 			currentBoardTasks: [{ taskId: "authorized-in-done-in-folded-group", columnId: "trash" }],
 		});
@@ -394,7 +492,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			buildActiveDeploymentGroup(activeDeploymentId, []),
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId,
 			currentBoardTasks: [{ taskId: "authorized-but-move-failed-in-folded-group", columnId: "review" }],
 		});
@@ -426,7 +524,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			]),
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId: null,
 			currentBoardTasks: [{ taskId: "authorized-in-done-without-active-group", columnId: "trash" }],
 		});
@@ -461,7 +559,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			buildActiveDeploymentGroup(activeDeploymentId, []),
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId,
 			currentBoardTasks: [{ taskId: "ordinary-token-in-folded-group", columnId: "trash" }],
 		});
@@ -495,7 +593,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			...newerFoldedDeploymentGroups,
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId: null,
 			currentBoardTasks: [{ taskId: "authorized-in-done-in-trimmed-folded-group", columnId: "trash" }],
 		});
@@ -561,7 +659,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			]),
 		]);
 
-		await runRuntimePostDeployVerificationStatePollingReconciliation({
+		await reconcileWorkspace({
 			activeDeploymentId,
 			currentBoardTasks: [
 				{ taskId: "kanban-cli-record-whose-reasons-no-longer-cover", columnId: "trash" },
@@ -603,7 +701,7 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 		]);
 	});
 
-	it("is driven by every getPostDeployVerificationState poll, including when the workspace has no active deployment group", async () => {
+	it("查询保持只读，后台扫描覆盖只有折叠组的项目", async () => {
 		const foldedDeploymentId = randomUUID();
 		const realNowMs = Date.now();
 		writeStateWithDeploymentGroups([
@@ -618,9 +716,9 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			]),
 		]);
 		const deploymentApi = createDeploymentApi({
-			loadBoardTasksForWorkspace: async () => [
-				{ taskId: "authorized-in-done-seen-by-runtime-poll", columnId: "trash" },
-			],
+			loadBoardTasksForWorkspace: async () => {
+				throw new Error("查询不得读板");
+			},
 			loadTaskAgentResponsePreview: async () => null,
 		});
 
@@ -630,7 +728,22 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 		);
 
 		expect(response.activeDeploymentId).toBeNull();
-		const finalizedTask = response.deploymentGroups
+		expect(response.deploymentGroups[0].tasks[0].verifiedAt).toBeNull();
+		await deploymentApi.getPostDeployVerificationWorkspaceOverview({
+			workspaceId: "ws-1",
+			workspacePath: "/tmp/ws-1",
+		});
+		expect(recordedPostDeployVerificationPassedObservations).toEqual([]);
+		const readBoard = vi.fn(async () => [
+			{ taskId: "authorized-in-done-seen-by-runtime-poll", columnId: "trash" as const },
+		]);
+		for (let pass = 0; pass < 2; pass++) {
+			await reconcilePostDeployVerification(readBoard, new Date(realNowMs).toISOString());
+		}
+		expect(readBoard).toHaveBeenCalledTimes(1);
+		const finalizedTask = (
+			await deploymentApi.getPostDeployVerificationState({ workspaceId: "ws-1", workspacePath: "/tmp/ws-1" }, {})
+		).deploymentGroups
 			.find((group) => group.deploymentId === foldedDeploymentId)
 			?.tasks.find((task) => task.taskId === "authorized-in-done-seen-by-runtime-poll");
 		expect(finalizedTask?.verifiedAt).not.toBeNull();

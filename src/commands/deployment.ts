@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
 import { loadRuntimeConfig } from "../config/runtime-config";
 import type {
@@ -14,7 +13,6 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
 import { runtimePostDeployVerificationAcknowledgementSchema } from "../core/api-contract";
-import { parsePostDeployVerificationState } from "../core/api-validation";
 import { getKanbanRuntimeOrigin } from "../core/runtime-endpoint";
 import { getTaskColumnId } from "../core/task-board-mutations";
 import { resolveMainTaskConversationSessionSummaryForTaskId } from "../core/task-main-conversation-session-binding";
@@ -30,13 +28,13 @@ import {
 } from "../deployment/post-deploy-verification-deployment-group-task-assembly";
 import {
 	computeRequiredAcknowledgementsForColumn,
-	getActiveGroup,
-	getPostDeployVerificationStatePath,
-	migrateLegacyPostDeployVerificationStateFileIfNeeded,
+	findActiveDeploymentGroupOfWorkspace,
+	findPostDeployVerificationTaskFollowingCarriedForwardChain,
+	readPostDeployVerificationStateSnapshot,
 	setPendingConfirmation,
 	updateTaskChecklist,
+	verificationTaskIncarnationChanged,
 } from "../deployment/post-deploy-verification-state";
-import { logDeploymentDiagnosticWarning } from "../diagnostics/deployment-diagnostics-logger";
 import { resolveProjectInputPath } from "../projects/project-path";
 import { loadWorkspaceBoardById, loadWorkspaceContext, loadWorkspaceContextById } from "../state/workspace-state";
 import { projectCompactDeploymentAnalyzeOutput } from "./cli-compact-output-projection";
@@ -70,10 +68,6 @@ function toErrorMessage(error: unknown): string {
 	return String(error);
 }
 
-function isEnoent(error: unknown): boolean {
-	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
-}
-
 async function runDeploymentCommand(handler: () => Promise<JsonRecord>): Promise<void> {
 	try {
 		printJson(await handler());
@@ -86,47 +80,11 @@ async function runDeploymentCommand(handler: () => Promise<JsonRecord>): Promise
 	}
 }
 
-/**
- * 只读加载 post-deploy-verification-state（供 verification-state 输出与 complete/confirm 定位组用）。
- * 读前复用状态模块的一次性 legacy 文件名迁移（issue CI4a）：升级后用户首个动作若是这些只读 CLI，
- * 也能立即看到 legacy guided-verification-state.json 数据，而非误报空组 / not found。迁移是幂等原子 rename，
- * 是设计内的读时迁移路径，不属于损坏隔离/重建——后者仍是写路径（post-deploy-verification-state 模块）的职责，
- * 本 helper 除该迁移外不改盘。ENOENT → 空组；解析失败 → 降级为空组并 warn。
- */
-async function readPostDeployVerificationStateReadOnly(): Promise<RuntimePostDeployVerificationState> {
-	await migrateLegacyPostDeployVerificationStateFileIfNeeded();
-	const path = getPostDeployVerificationStatePath();
-	let raw: string;
-	try {
-		raw = await readFile(path, "utf8");
-	} catch (error) {
-		if (isEnoent(error)) {
-			return { deploymentGroups: [] };
-		}
-		throw error;
-	}
-	try {
-		return parsePostDeployVerificationState(JSON.parse(raw));
-	} catch (error) {
-		logDeploymentDiagnosticWarning(
-			`[deployment] post-deploy-verification-state 读取失败，按空状态处理（隔离/重建由写路径负责）：${toErrorMessage(error)}`,
-		);
-		return { deploymentGroups: [] };
-	}
-}
-
 function findGroupInState(
 	state: RuntimePostDeployVerificationState,
 	deploymentId: string,
 ): RuntimePostDeployVerificationDeploymentGroup | null {
 	return state.deploymentGroups.find((group) => group.deploymentId === deploymentId) ?? null;
-}
-
-function findTaskInGroup(
-	group: RuntimePostDeployVerificationDeploymentGroup,
-	taskId: string,
-): RuntimePostDeployVerificationTask | null {
-	return group.tasks.find((task) => task.taskId === taskId) ?? null;
 }
 
 // 完成核对的放行条件：全勾，或随命令给出的原因覆盖全部未勾项（真正的裁决在 runtime 门禁；这里提前给出可读的拒绝）。
@@ -313,7 +271,7 @@ async function moveTaskToDoneAndMarkVerified(input: {
 	// 移列前先落「在途完成记录」（pendingConfirmation 形状；token 路径沿用用户手里那枚 token、只刷新过期）：
 	// 移列成功而 runtime 结案失败时，它让 reconcile 不把任务误标 moved_out_manually，
 	// 并作为原样重跑本命令时「只补记结案」的授权证据（判定见 decideKanbanCliRetryForTaskMovedToDoneButVerifiedAtUnrecorded）；
-	// 没人重跑时，runtime 下次为该项目加载 PDV 状态（如 Web UI 面板轮询）时凭它自行补写，不受 15 分钟过期限制，
+	// 没人重跑时，runtime 后台跨过宽限期后凭它自行补写，不受 15 分钟过期限制，
 	// 所属部署组已被新部署折叠也一样；CLI 的 verification-state 只读文件，不触发补写。
 	const inFlightCompletionRecord: RuntimePostDeployVerificationPendingConfirmation = {
 		token:
@@ -330,7 +288,13 @@ async function moveTaskToDoneAndMarkVerified(input: {
 			uncheckedChecklistItemClosureReasons,
 		}),
 	};
-	const recorded = await setPendingConfirmation(input.deploymentId, taskId, inFlightCompletionRecord, input.nowIso);
+	const recorded = await setPendingConfirmation(
+		input.deploymentId,
+		taskId,
+		inFlightCompletionRecord,
+		input.nowIso,
+		input.task,
+	);
 	if (!recorded.ok) {
 		return { ok: false, error: recorded.error ?? "Failed to record the in-flight completion before moving to done." };
 	}
@@ -339,6 +303,7 @@ async function moveTaskToDoneAndMarkVerified(input: {
 	const movedIntoDone =
 		await input.live.client.taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree.mutate({
 			taskId,
+			expectedTaskIncarnationCreatedAtEpochMs: input.task.taskIncarnationCreatedAtEpochMs,
 			postDeployVerificationDoneEntryClosure: {
 				uncheckedChecklistItemClosureReasons,
 				confirmedAcknowledgements,
@@ -475,8 +440,10 @@ async function verificationSummary(input: { cwd: string; projectPath?: string })
 		input.projectPath ? resolveProjectInputPath(input.projectPath, input.cwd) : input.cwd,
 		{ autoCreateIfMissing: false },
 	);
-	const nowIso = new Date().toISOString();
-	const activeGroup = await getActiveGroup(workspace.workspaceId, nowIso);
+	const activeGroup = findActiveDeploymentGroupOfWorkspace(
+		await readPostDeployVerificationStateSnapshot(true),
+		workspace.workspaceId,
+	);
 	// 没有活跃组时按空任务列表计数：输出形状与有组时完全一致（部署字段为 null、计数为 0），不另起一套字段名。
 	const activeGroupTasks = activeGroup?.tasks ?? [];
 	const tasksAwaitingVerification = activeGroupTasks.filter(isPostDeployVerificationTaskAwaitingVerification);
@@ -535,7 +502,7 @@ async function verificationState(input: {
 	projectPath?: string;
 	activeOnly?: boolean;
 }): Promise<JsonRecord> {
-	const state = await readPostDeployVerificationStateReadOnly();
+	const state = await readPostDeployVerificationStateSnapshot(true);
 	let groups = state.deploymentGroups;
 	if (input.projectPath !== undefined) {
 		const workspace = await loadWorkspaceContext(resolveProjectInputPath(input.projectPath, input.cwd), {
@@ -618,7 +585,7 @@ async function verificationUpdate(input: {
 // 运行一个自动脚本型验证项（plan Stage 3）。经 tRPC 委托 server（单一执行路径，running 并发状态集中在 server），
 // 需 live runtime：spawn 脚本 + 观察运行实例都发生在 server 进程内。workspaceId 由 deploymentId 定位组得到。
 async function verificationRun(input: { deploymentId: string; taskId: string; itemId: string }): Promise<JsonRecord> {
-	const state = await readPostDeployVerificationStateReadOnly();
+	const state = await readPostDeployVerificationStateSnapshot(true);
 	const group = findGroupInState(state, input.deploymentId);
 	if (!group) {
 		return { ok: false, error: `Deployment group not found: ${input.deploymentId}` };
@@ -639,6 +606,40 @@ async function verificationRun(input: { deploymentId: string; taskId: string; it
 	}
 }
 
+// 完成前由运行时锁内刷新。只有离线提议和已移入 Done 的重试可沿用已有快照。
+async function prepareCompletionTask(
+	state: RuntimePostDeployVerificationState,
+	board: RuntimeWorkspaceStateResponse["board"],
+	group: RuntimePostDeployVerificationDeploymentGroup,
+	taskId: string,
+	column: RuntimeBoardColumnId | null,
+	confirm: boolean,
+) {
+	const found = findPostDeployVerificationTaskFollowingCarriedForwardChain(state, group.deploymentId, taskId);
+	const saved = found?.task;
+	if (found && column === "trash") {
+		const card = board.columns.flatMap((entry) => entry.cards).find((entry) => entry.id === taskId);
+		if (!card || verificationTaskIncarnationChanged(found.task, card.createdAt, found.group))
+			throw new Error("任务实例已变化，不能用旧授权补记结案");
+	}
+	if (column === "trash" || !column || column === "backlog") return saved;
+	const client = createRuntimeTrpcClient(group.workspaceId);
+	if (!confirm && column !== "validation" && saved) {
+		// Review / In Progress 可离线申请 token。探活成功后，校正报错必须原样返回。
+		try {
+			await client.workspace.getState.query();
+		} catch {
+			return saved;
+		}
+	}
+	const result = await client.deployment.prepareVerificationCompletion.mutate({
+		deploymentId: group.deploymentId,
+		taskId,
+	});
+	if (!result.ok || !result.task) throw new Error(result.error ?? "无法读取当前核对清单，请重试");
+	return result.task;
+}
+
 // ---- verification-complete ----
 
 async function verificationComplete(input: {
@@ -647,12 +648,14 @@ async function verificationComplete(input: {
 	closure: RuntimePostDeployVerificationDoneEntryClosureRequest | undefined;
 }): Promise<JsonRecord> {
 	const nowIso = new Date().toISOString();
-	const state = await readPostDeployVerificationStateReadOnly();
+	const state = await readPostDeployVerificationStateSnapshot(true);
 	const group = findGroupInState(state, input.deploymentId);
 	if (!group) {
 		return { ok: false, needsConfirmation: false, error: `Deployment group not found: ${input.deploymentId}` };
 	}
-	const task = findTaskInGroup(group, input.taskId);
+	const board = await loadWorkspaceBoardById(group.workspaceId, { requireCompleteRead: true });
+	const offlineColumnId = getTaskColumnId(board, input.taskId);
+	const task = await prepareCompletionTask(state, board, group, input.taskId, offlineColumnId, false);
 	if (!task) {
 		return {
 			ok: false,
@@ -671,9 +674,6 @@ async function verificationComplete(input: {
 		return { ok: true, needsConfirmation: false, alreadyClosed: true, task };
 	}
 
-	// 离线定当前列，使 review/in_progress 的 propose 路径无需 server。
-	const board = await loadWorkspaceBoardById(group.workspaceId);
-	const offlineColumnId = getTaskColumnId(board, input.taskId);
 	if (!offlineColumnId) {
 		return { ok: false, needsConfirmation: false, error: "Task is no longer on the board (deleted or moved out)." };
 	}
@@ -785,12 +785,14 @@ async function verificationConfirm(input: {
 		};
 	}
 
-	const state = await readPostDeployVerificationStateReadOnly();
+	const state = await readPostDeployVerificationStateSnapshot(true);
 	const group = findGroupInState(state, input.deploymentId);
 	if (!group) {
 		return { ok: false, error: `Deployment group not found: ${input.deploymentId}` };
 	}
-	const task = findTaskInGroup(group, input.taskId);
+	const live = await requireLiveWorkspaceRuntime(group.workspaceId);
+	const currentColumnId = getTaskColumnId(live.board, input.taskId);
+	const task = await prepareCompletionTask(state, live.board, group, input.taskId, currentColumnId, true);
 	if (!task) {
 		return { ok: false, error: `Task ${input.taskId} not found in deployment group ${input.deploymentId}.` };
 	}
@@ -801,9 +803,6 @@ async function verificationConfirm(input: {
 		return { ok: true, alreadyClosed: true, task };
 	}
 
-	// confirm 会移列 → 需 live runtime；同时用 live 板确定当前列（全量重校验，不信任发放时快照）。
-	const live = await requireLiveWorkspaceRuntime(group.workspaceId);
-	const currentColumnId = getTaskColumnId(live.board, input.taskId);
 	if (!currentColumnId) {
 		return { ok: false, error: "Task is no longer on the board (deleted); cannot confirm." };
 	}
@@ -978,7 +977,7 @@ export function registerDeploymentCommand(program: Command): void {
 							newCommit: options.newCommit,
 							projectPath: options.projectPath,
 							executionDirectory: options.executionDirectory,
-							readPostDeployVerificationStateReadOnly,
+							readPostDeployVerificationStateReadOnly: () => readPostDeployVerificationStateSnapshot(true),
 						}),
 				);
 			},

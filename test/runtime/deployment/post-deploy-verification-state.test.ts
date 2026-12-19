@@ -282,6 +282,36 @@ describe.sequential("post-deploy-verification-state", () => {
 		});
 	}
 
+	it("旧条目未存创建时间时，先受理脚本也会清除同号旧实例的勾选和 token", async () => {
+		const deploymentId = newDeploymentId();
+		const task = buildTask({
+			taskId: "new",
+			checklist: [
+				buildAutomatedScriptItem("authored:auto-1"),
+				buildChecklistItem({ id: "manual", label: "人工", checked: true, source: "custom" }),
+			],
+			pendingConfirmation: {
+				token: randomUUID(),
+				expiresAtIso: "2030-01-01T00:00:00.000Z",
+				requiredAcknowledgements: [],
+				columnIdAtIssuance: "validation",
+			},
+		});
+		writeStateToDisk({ deploymentGroups: [buildGroup({ deploymentId, tasks: [task] })] });
+		const result = await setVerificationRunState(
+			{
+				taskIncarnationCreatedAtEpochMs: Date.parse(NOW_ISO),
+				deploymentId,
+				taskId: "new",
+				itemId: "authored:auto-1",
+				startedAtIso: NOW_ISO,
+			},
+			NOW_ISO,
+		);
+		expect(result.ok).toBe(true);
+		expect(result.task?.pendingConfirmation).toBeNull();
+		expect(result.task?.checklist[1].checked).toBe(false);
+	});
 	it("setVerificationRunState 置 running；非自动脚本项拒绝；已 running 拒绝", async () => {
 		const deploymentId = newDeploymentId();
 		writeStateToDisk({
@@ -291,6 +321,12 @@ describe.sequential("post-deploy-verification-state", () => {
 					tasks: [
 						buildTask({
 							taskId: "task-run",
+							pendingConfirmation: {
+								token: randomUUID(),
+								expiresAtIso: "2030-01-01T00:00:00.000Z",
+								columnIdAtIssuance: "validation",
+								requiredAcknowledgements: [],
+							},
 							checklist: [
 								buildAutomatedScriptItem("authored:auto-1"),
 								buildChecklistItem({ id: "commit:x", label: "手工", checked: false, source: "commit" }),
@@ -582,7 +618,7 @@ describe.sequential("post-deploy-verification-state", () => {
 						buildTask({
 							taskId: "task-expired-token",
 							pendingConfirmation: {
-								token: "tok-expired",
+								token: randomUUID(),
 								// 过期时间早于 NOW_ISO → 下次写盘 GC 清除。
 								expiresAtIso: PAST_ISO,
 								requiredAcknowledgements: ["skip_validation"],
@@ -601,6 +637,9 @@ describe.sequential("post-deploy-verification-state", () => {
 	});
 
 	it("consumePendingConfirmation：token 匹配则一次性消费、不匹配报 token_mismatch、过期报 expired 并清除", async () => {
+		const matchingToken = randomUUID();
+		const retainedToken = randomUUID();
+		const expiredToken = randomUUID();
 		const deploymentId = newDeploymentId();
 		writeStateToDisk({
 			deploymentGroups: [
@@ -610,7 +649,7 @@ describe.sequential("post-deploy-verification-state", () => {
 						buildTask({
 							taskId: "task-happy",
 							pendingConfirmation: {
-								token: "tok-happy",
+								token: matchingToken,
 								expiresAtIso: FAR_FUTURE_ISO,
 								requiredAcknowledgements: ["skip_validation"],
 								columnIdAtIssuance: "review",
@@ -619,7 +658,7 @@ describe.sequential("post-deploy-verification-state", () => {
 						buildTask({
 							taskId: "task-mismatch",
 							pendingConfirmation: {
-								token: "tok-real",
+								token: retainedToken,
 								expiresAtIso: FAR_FUTURE_ISO,
 								requiredAcknowledgements: ["skip_validation"],
 								columnIdAtIssuance: "review",
@@ -628,7 +667,7 @@ describe.sequential("post-deploy-verification-state", () => {
 						buildTask({
 							taskId: "task-stale",
 							pendingConfirmation: {
-								token: "tok-stale",
+								token: expiredToken,
 								expiresAtIso: PAST_ISO,
 								requiredAcknowledgements: ["skip_validation"],
 								columnIdAtIssuance: "review",
@@ -640,13 +679,13 @@ describe.sequential("post-deploy-verification-state", () => {
 		});
 
 		// 先消费过期 token：走 consume 自身的 expired 分支（须在任何其它写盘之前，否则归一化 GC 会先清掉它 → no_pending_confirmation）。
-		const stale = await consumePendingConfirmation(deploymentId, "task-stale", "tok-stale", NOW_ISO);
+		const stale = await consumePendingConfirmation(deploymentId, "task-stale", expiredToken, NOW_ISO);
 		expect(stale.ok).toBe(false);
 		expect(stale.failureReason).toBe("expired");
 		// 过期顺带清除。
 		expect(findTaskOnDisk(deploymentId, "task-stale")?.pendingConfirmation).toBeNull();
 
-		const happy = await consumePendingConfirmation(deploymentId, "task-happy", "tok-happy", NOW_ISO);
+		const happy = await consumePendingConfirmation(deploymentId, "task-happy", matchingToken, NOW_ISO);
 		expect(happy.ok).toBe(true);
 		expect(findTaskOnDisk(deploymentId, "task-happy")?.pendingConfirmation).toBeNull();
 
@@ -654,10 +693,12 @@ describe.sequential("post-deploy-verification-state", () => {
 		expect(mismatch.ok).toBe(false);
 		expect(mismatch.failureReason).toBe("token_mismatch");
 		// 不匹配不消费：token 仍在。
-		expect(findTaskOnDisk(deploymentId, "task-mismatch")?.pendingConfirmation?.token).toBe("tok-real");
+		expect(findTaskOnDisk(deploymentId, "task-mismatch")?.pendingConfirmation?.token).toBe(retainedToken);
 	});
 
 	it("发放时列变化重发 token：setPendingConfirmation 覆盖后旧 token 失效（token_mismatch）", async () => {
+		const oldToken = randomUUID();
+		const newToken = randomUUID();
 		const deploymentId = newDeploymentId();
 		writeStateToDisk({
 			deploymentGroups: [buildGroup({ deploymentId, tasks: [buildTask({ taskId: "task-reissue" })] })],
@@ -668,7 +709,7 @@ describe.sequential("post-deploy-verification-state", () => {
 			deploymentId,
 			"task-reissue",
 			{
-				token: "tok-old",
+				token: oldToken,
 				expiresAtIso: FAR_FUTURE_ISO,
 				requiredAcknowledgements: ["skip_validation"],
 				columnIdAtIssuance: "review",
@@ -680,7 +721,7 @@ describe.sequential("post-deploy-verification-state", () => {
 			deploymentId,
 			"task-reissue",
 			{
-				token: "tok-new",
+				token: newToken,
 				expiresAtIso: FAR_FUTURE_ISO,
 				requiredAcknowledgements: ["skip_validation", "in_progress_active"],
 				columnIdAtIssuance: "in_progress",
@@ -689,12 +730,12 @@ describe.sequential("post-deploy-verification-state", () => {
 		);
 
 		// 用旧 token 确认 → 失效。
-		const consumedOld = await consumePendingConfirmation(deploymentId, "task-reissue", "tok-old", NOW_ISO);
+		const consumedOld = await consumePendingConfirmation(deploymentId, "task-reissue", oldToken, NOW_ISO);
 		expect(consumedOld.ok).toBe(false);
 		expect(consumedOld.failureReason).toBe("token_mismatch");
 
 		// 新 token 仍可用。
-		const consumedNew = await consumePendingConfirmation(deploymentId, "task-reissue", "tok-new", NOW_ISO);
+		const consumedNew = await consumePendingConfirmation(deploymentId, "task-reissue", newToken, NOW_ISO);
 		expect(consumedNew.ok).toBe(true);
 	});
 
@@ -734,7 +775,7 @@ describe.sequential("post-deploy-verification-state", () => {
 						buildTask({
 							taskId: "confirming",
 							pendingConfirmation: {
-								token: "tok-inflight",
+								token: randomUUID(),
 								expiresAtIso: FAR_FUTURE_ISO,
 								requiredAcknowledgements: ["skip_validation"],
 								columnIdAtIssuance: "review",
@@ -748,7 +789,7 @@ describe.sequential("post-deploy-verification-state", () => {
 		await reconcileGroup({
 			deploymentId,
 			workspaceId: "ws-1",
-			currentBoardTasks: [
+			loadCurrentBoardTasks: async () => [
 				{ taskId: "review-kept", columnId: "review" },
 				{ taskId: "moved-trash", columnId: "trash" },
 				{ taskId: "confirming", columnId: "trash" },
@@ -786,7 +827,7 @@ describe.sequential("post-deploy-verification-state", () => {
 							droppedReason: "moved_out_manually",
 							...buildPostDeployVerificationTaskFieldsAddedForDeploymentAttributionAndClosureWithDefaults(),
 							pendingConfirmation: {
-								token: "tok",
+								token: randomUUID(),
 								expiresAtIso: FAR_FUTURE_ISO,
 								requiredAcknowledgements: ["skip_validation"],
 								columnIdAtIssuance: "review",
@@ -809,6 +850,7 @@ describe.sequential("post-deploy-verification-state", () => {
 	});
 
 	it("consumePendingConfirmationAndMarkVerified：原子消费 token 并标记完成，一并清除误标 droppedReason（issue B）", async () => {
+		const confirmationToken = randomUUID();
 		const deploymentId = newDeploymentId();
 		writeStateToDisk({
 			deploymentGroups: [
@@ -824,7 +866,7 @@ describe.sequential("post-deploy-verification-state", () => {
 							droppedReason: "moved_out_manually",
 							...buildPostDeployVerificationTaskFieldsAddedForDeploymentAttributionAndClosureWithDefaults(),
 							pendingConfirmation: {
-								token: "tok-ok",
+								token: confirmationToken,
 								expiresAtIso: FAR_FUTURE_ISO,
 								requiredAcknowledgements: ["skip_validation"],
 								columnIdAtIssuance: "review",
@@ -835,7 +877,12 @@ describe.sequential("post-deploy-verification-state", () => {
 			],
 		});
 
-		const marked = await consumePendingConfirmationAndMarkVerified(deploymentId, "task-atomic", "tok-ok", NOW_ISO);
+		const marked = await consumePendingConfirmationAndMarkVerified(
+			deploymentId,
+			"task-atomic",
+			confirmationToken,
+			NOW_ISO,
+		);
 		expect(marked.ok).toBe(true);
 		expect(marked.alreadyVerified).toBeUndefined();
 
@@ -880,6 +927,7 @@ describe.sequential("post-deploy-verification-state", () => {
 	});
 
 	it("consumePendingConfirmationAndMarkVerified：token 不匹配则不消费不标记（无绕过后门）", async () => {
+		const retainedToken = randomUUID();
 		const deploymentId = newDeploymentId();
 		writeStateToDisk({
 			deploymentGroups: [
@@ -892,7 +940,7 @@ describe.sequential("post-deploy-verification-state", () => {
 								buildChecklistItem({ id: "item-1", label: "验证项", checked: true, source: "commit" }),
 							],
 							pendingConfirmation: {
-								token: "tok-real",
+								token: retainedToken,
 								expiresAtIso: FAR_FUTURE_ISO,
 								requiredAcknowledgements: ["skip_validation"],
 								columnIdAtIssuance: "review",
@@ -915,7 +963,7 @@ describe.sequential("post-deploy-verification-state", () => {
 		const persisted = findTaskOnDisk(deploymentId, "task-wrong-token");
 		// 未标记、token 仍在。
 		expect(persisted?.verifiedAt).toBeNull();
-		expect(persisted?.pendingConfirmation?.token).toBe("tok-real");
+		expect(persisted?.pendingConfirmation?.token).toBe(retainedToken);
 	});
 
 	it("computeRequiredAcknowledgementsForColumn：合法来源列返回 acks、非法列返回 null（列门控单一真源，issue C）", () => {

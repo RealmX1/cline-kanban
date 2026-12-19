@@ -407,7 +407,13 @@ export async function backfillDeferredNaturalUsageObservationRecordsMissingForCl
 				(record) => record.deferredNaturalUsageObservationRecordId,
 			),
 		);
+		// 已补齐的结案跳过清单和资产快照重建。部分缺失时仍逐条排除已有记录。
 		const missingRecords = closedTasksReferencingDeferredRecords
+			.filter(({ closedTask }) =>
+				closedTask.postDeployVerificationClosure?.deferredNaturalUsageObservationRecordIds.some(
+					(id) => !existingRecordIds.has(id),
+				),
+			)
 			.flatMap(buildDeferredNaturalUsageObservationRecordsForClosedTask)
 			.filter((record) => !existingRecordIds.has(record.deferredNaturalUsageObservationRecordId));
 		if (missingRecords.length === 0) {
