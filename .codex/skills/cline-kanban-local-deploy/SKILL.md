@@ -44,6 +44,7 @@ description: Project-local workflow for safely deploying this Cline Kanban runni
 
 ## 处理结果
 
-- 质量失败保留原件。在原授权内于 `deployment-repair/<taskId>-<来源执行短ID>` 修复、验证并提交，再带 `--repair-of-execution-directory` 和 `--deployment-branch` 准备新候选。同一授权最多三次修复候选；其他接续均使用原执行目录。
+- 快验通过后、构建前遇到列车完整验证失败，保留原件和私有候选。查明原因并在同提交同环境重新跑绿完整列车后，用含恢复逻辑的已验证打包执行器发起新执行，以 `previousDeploymentExecution` 绑定原失败，仅可重新准备一次。详见[标准入口与恢复条件](../../../docs/local-redeployment-standard-entry-and-offline-recovery.md)。
+- 其他质量失败保留原件。在原授权内于 `deployment-repair/<taskId>-<来源执行短ID>` 修复、验证并提交，再带 `--repair-of-execution-directory` 和 `--deployment-branch` 准备新候选。同一授权最多三次修复候选；其他接续均使用原执行目录。
 - 运行验收后，登记用同一 `executionId` 补齐 marker、PDV 组和回执。执行器核对已有登记效果，清理、任务备注和终审交回的结果单独记录。默认只清理本次登记且确认退出的可重建暂存与失败副本；保留候选、原件和检查点。需要保留现场时用冻结执行器的 `set-redeployment-cleanup --automatic-cleanup disabled --inspection-reason …`。
 - 用本次登记回执汇报当前服务版本、上次到本次的已部署 commit、上线任务和 PDV 计数。旧提交对象不可读时保留两端 SHA；反向区间非空时单列回退。缺失的历史统计保持未知。完成后读原执行终审材料并固化轻量复盘。详见[执行与复盘合同](../../../docs/local-deployment-execution-and-retrospective.md)。

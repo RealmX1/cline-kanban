@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, realpath, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { enablePublicFirst, publicDestination } from "../../../src/cross-device-sync/public-first";
 import {
+	readLocalDeploymentTargetStageRecoveryBudget,
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "../../../src/deployment/local-deployment-target-stage-recovery-budget";
@@ -11,6 +12,8 @@ import * as preparation from "../../../src/deployment/local-redeployment-prepara
 import {
 	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
 	LocalRedeploymentIdentityMismatch,
+	localRedeploymentRequestSchema,
+	localRedeploymentSha256,
 	prepareLocalRedeployment,
 	readFrozenLocalRedeploymentRequest,
 } from "../../../src/deployment/local-redeployment-preparation";
@@ -19,11 +22,23 @@ import {
 	prepareLocalRedeploymentRepairContinuation,
 } from "../../../src/deployment/local-redeployment-repair-continuation";
 import {
+	LocalRedeploymentFullValidationFailure,
+	observeReverifiedTrain,
+} from "../../../src/deployment/local-redeployment-reverified-train";
+import {
 	LocalRedeploymentQualityFailure,
 	localRedeploymentStageCommandStatus,
 	observeStandardLocalRedeploymentRecoveryEvidence,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "../../../src/deployment/local-redeployment-standard-execution";
+import {
+	writeMainlineTrainRunRecord,
+	writePlatformMainlineTrainWatermark,
+} from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import {
+	findActiveOptInRootTestEnvironmentVariables,
+	recordSharedValidationReceipt,
+} from "../../../src/validation-cache/shared-validation-receipt-store";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 async function createFailedDeploymentFixture(options?: { symlinkDistribution?: boolean }) {
@@ -99,6 +114,277 @@ async function createFailedDeploymentFixture(options?: { symlinkDistribution?: b
 }
 
 describe("部署修复分支接续", () => {
+	it("快验后列车红灯只接受已绑定前序同树更新的完整绿灯，后续红灯或证据损坏继续阻断", async () => {
+		const f = await createFailedDeploymentFixture();
+		const root = await realpath(f.fixture.fixtureRootDirectoryPath);
+		const parent = await realpath(f.parent);
+		for (const key of findActiveOptInRootTestEnvironmentVariables()) vi.stubEnv(key, undefined);
+		vi.stubEnv("HOME", f.fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv("KANBAN_SHARED_VALIDATION_RECEIPTS", "1");
+		vi.stubEnv("KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR", join(root, "receipts"));
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		const write = (file: string, value: unknown) => writeFile(file, JSON.stringify(value));
+		const metadata = await stat(f.repository.repositoryPath);
+		const task = {
+			taskIncarnationCreatedAtEpochMs: 1,
+			worktreeIdentity: {
+				realPath: await realpath(f.repository.repositoryPath),
+				device: metadata.dev,
+				inode: metadata.ino,
+				createdAtEpochMs: metadata.birthtimeMs,
+			},
+		};
+		const owner = {
+			...task,
+			conversationSessionId: "isolated-repair",
+			nativeSessionId: randomUUID(),
+			runtimeSessionIncarnationId: randomUUID(),
+		};
+		const request = localRedeploymentRequestSchema.parse({
+			...f.frozen.request,
+			sourceValidationProfile: "fast_then_background",
+		});
+		const frozen = {
+			...f.frozen,
+			request,
+			requestSha256: localRedeploymentSha256(JSON.stringify(request)),
+			owner,
+		};
+		await write(join(parent, "frozen-redeployment-request.json"), frozen);
+		const { worktreePath } = f.repository.createLinkedWorktree({
+			branchName: "failed-candidate",
+			worktreeDirectoryName: "candidate-source-checkout",
+			isolatedWorktreeParentDirectoryPath: parent,
+		});
+		const sourceCheckoutPath = await realpath(worktreePath);
+		const receipt = (
+			status: "failed" | "passed",
+			n: number,
+			producerKind: "mainline-test-train" | "manual-check" = "mainline-test-train",
+		) =>
+			recordSharedValidationReceipt({
+				repositoryPath: sourceCheckoutPath,
+				subtreeScope: "full-tree",
+				suiteScope: "root-tests",
+				argv: ["npm", "run", "test"],
+				status,
+				exitCode: status === "passed" ? 0 : 1,
+				producerKind,
+				producerRunId: `isolated-train-${n}`,
+				startedAtIso: new Date(1000 * n).toISOString(),
+				concludedAtIso: new Date(1000 * n + 500).toISOString(),
+				stdoutContent: "isolated output",
+				stderrContent: "",
+			});
+		const red = await receipt("failed", 1);
+		const stage = "candidate_bootstrap" as const;
+		const error = `LocalRedeploymentQualityFailure: 已有相同候选的完整验证失败证据 ${red.receiptPath}`;
+		const failure = new LocalRedeploymentFullValidationFailure(stage, red.receiptPath);
+		expect(String(failure)).toBe(error);
+		expect(localRedeploymentStageCommandStatus(failure)).toBe("quality_validation_failed");
+		const originalErrorReference = join(parent, "stage-failure-originals", stage, "failure.json");
+		await mkdir(join(parent, "stage-failure-originals", stage), { recursive: true });
+		await write(originalErrorReference, { stage, error, sourcePath: null });
+		await write(join(parent, "owned-command-business-result.json"), {
+			disposition: "agent_review_ready",
+			deploymentExecutionId: request.executionId,
+			requestSha256: frozen.requestSha256,
+			error,
+		});
+		const original = {
+			candidateSourceCommit: request.candidateSourceCommit,
+			sourceCheckoutPath,
+			treeOid: red.receipt.treeOid,
+			contentManifestSha256: red.receipt.contentManifestSha256,
+		};
+		const filename = "source-validation-evidence-reuse-report.json";
+		await write(join(parent, "source-validation", filename), { ...original, status: "passed" });
+		await mkdir(join(parent, "full-runtime-validation"));
+		const fullPath = join(parent, "full-runtime-validation", filename);
+		const full = {
+			...original,
+			status: "inspection_complete",
+			availableSourceValidationChecks: [
+				{ status: "failed", evidencePath: red.receiptPath, evidenceSha256: red.receiptSha256 },
+				{ status: "unproven", evidencePath: join(root, "unreadable-lint.json"), evidenceSha256: null },
+			],
+			sourceValidationCheckResults: [
+				{ name: "runtime-tests", decision: "quality_validation_failed", evidencePath: red.receiptPath },
+			],
+		};
+		await write(fullPath, full);
+		const input = {
+			stage,
+			binding: request,
+			executionDirectory: parent,
+			attemptNumber: 1,
+			recoveryEvidenceSha256: null,
+			recoveryEvidenceReady: false,
+		};
+		expect(await reserveLocalDeploymentTargetStageAttempt(input)).toBe(true);
+		await recordLocalDeploymentTargetStageFailure({
+			...input,
+			failure: {
+				classification: "unclassified_failure",
+				logicalResource: stage,
+				recoveryCondition: "等最新整树收据",
+				originalErrorReference,
+			},
+		});
+		const directory = join(root, "fresh");
+		const next = localRedeploymentRequestSchema.parse({
+			...request,
+			executionId: randomUUID(),
+			candidateSourceCommit: await f.commitRepair(),
+			previousDeploymentExecution: { executionId: request.executionId, executionDirectory: parent },
+		});
+		await prepareLocalRedeployment(directory, next, f.executor);
+		const current = await readFrozenLocalRedeploymentRequest(directory);
+		const currentOwner = { ...owner, runtimeSessionIncarnationId: randomUUID() };
+		const resolveOwner = vi
+			.spyOn(preparation, "resolveLocalRedeploymentCurrentOwner")
+			.mockResolvedValue(currentOwner);
+		onTestFinished(() => {
+			resolveOwner.mockRestore();
+		});
+		await write(join(directory, "frozen-redeployment-request.json"), {
+			...current,
+			owner: currentOwner,
+		});
+		const observe = () => observeStandardLocalRedeploymentRecoveryEvidence(directory);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await receipt("passed", 1.5);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await receipt("passed", 1.8, "manual-check");
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		const pass = await receipt("passed", 2);
+		const budget = await readLocalDeploymentTargetStageRecoveryBudget(current.request, stage);
+		const proof = await observe();
+		expect(proof.recoveryEvidenceReady).toBe(true);
+		// 只读观察与监督器派发必须得到相同证据，测试范围覆盖开关仍然阻断。
+		vi.stubEnv("KANBAN_COMMAND_EXECUTION_ID", randomUUID());
+		vi.stubEnv("KANBAN_COMMAND_EXECUTION_REVOCATION_FILE", join(root, "revoke.json"));
+		expect(await observe()).toEqual(proof);
+		vi.stubEnv("RUN_PACKAGED_TESTS", "1");
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		vi.stubEnv("RUN_PACKAGED_TESTS", undefined);
+		if (!budget) throw new Error("首次部署未登记准备阶段预算");
+		const bound = await readFrozenLocalRedeploymentRequest(directory);
+		const withRequest = (overrides: Partial<typeof next>) =>
+			observeReverifiedTrain(directory, { ...bound, request: { ...next, ...overrides } }, budget);
+		expect(await withRequest({ previousDeploymentExecution: undefined })).toBeNull();
+		expect(await withRequest({ candidateSourceCommit: request.candidateSourceCommit })).toEqual(proof);
+		const unrelated = f.repository.runGit(["commit-tree", original.treeOid, "-m", "无关根提交"]).stdout.trim();
+		await expect(withRequest({ candidateSourceCommit: unrelated })).rejects.toMatchObject({ code: 1 });
+		expect(
+			await observeReverifiedTrain(
+				directory,
+				{ ...bound, owner: null, previousDeploymentTaskIdentity: task },
+				budget,
+			),
+		).toBeNull();
+		expect(
+			await observeReverifiedTrain(
+				directory,
+				{ ...bound, owner: { ...currentOwner, conversationSessionId: "other" } },
+				budget,
+			),
+		).toBeNull();
+		resolveOwner.mockRejectedValueOnce(new preparation.LocalRedeploymentOwnerInactive("持久 Stop"));
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		for (const file of ["redeployment-revocation.json", "local-deployment-execution.json"]) {
+			await write(join(parent, file), {});
+			expect((await observe()).recoveryEvidenceReady).toBe(false);
+			await unlink(join(parent, file));
+		}
+		await write(fullPath, { ...full, treeOid: "0".repeat(40) });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await write(fullPath, { ...full, availableSourceValidationChecks: [] });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await write(join(root, "alias.json"), full);
+		await unlink(fullPath);
+		await symlink(join(root, "alias.json"), fullPath);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await unlink(fullPath);
+		await write(fullPath, full);
+		await write(originalErrorReference, { stage, error: "其他失败", sourcePath: null });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await write(originalErrorReference, { stage, error, sourcePath: null });
+		await writeFile(pass.receipt.stdoutPath, "tampered");
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await receipt("passed", 3);
+		const retryProof = await observe();
+		expect(retryProof.recoveryEvidenceReady).toBe(true);
+		await receipt("passed", 3.25, "manual-check");
+		expect(await observe()).toEqual(retryProof);
+		await receipt("failed", 4);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		const manual = await receipt("passed", 5, "manual-check");
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		const { gitCommonDirectory, environment, treeOid, commitSha } = manual.receipt;
+		const slot = { gitCommonDirectory, baseRef: "main", platformKey: environment.platformKey };
+		const runId = randomUUID();
+		const concludedAtIso = new Date(5900).toISOString();
+		const recordReuse = (receiptPath: string) =>
+			writeMainlineTrainRunRecord({
+				gitCommonDirectory,
+				record: {
+					...slot,
+					runId,
+					schemaVersion: 1,
+					status: "passed",
+					startedAtIso: new Date(5600).toISOString(),
+					concludedAtIso,
+					environmentKeySha256: environment.environmentKeySha256,
+					targetCommitSha: commitSha,
+					targetTreeOid: treeOid,
+					previousWatermarkCommitSha: null,
+					batchedCommitShas: [commitSha],
+					stages: [
+						{
+							stage: "root-tests",
+							status: "reused",
+							durationMs: 0,
+							exitCode: 0,
+							receiptPath,
+							failingTestFiles: [],
+							errorSummary: null,
+						},
+					],
+					failingTestFiles: [],
+					receiptPaths: { "root-tests": receiptPath },
+					triageReportPath: null,
+				},
+			});
+		await recordReuse(pass.receiptPath);
+		await writePlatformMainlineTrainWatermark({
+			...slot,
+			watermark: null,
+			latestRunId: runId,
+			updatedAtIso: concludedAtIso,
+		});
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await recordReuse(manual.receiptPath);
+		expect((await observe()).recoveryEvidenceReady).toBe(true);
+		await receipt("passed", 6);
+		const ready = await observe();
+		expect(ready.recoveryEvidenceReady).toBe(true);
+		const retry = {
+			stage,
+			binding: next,
+			executionDirectory: directory,
+			attemptNumber: 2,
+			recoveryEvidenceSha256: ready.evidenceSha256,
+			recoveryEvidenceReady: ready.recoveryEvidenceReady === true,
+		};
+		expect(await reserveLocalDeploymentTargetStageAttempt(retry)).toBe(true);
+		expect(await reserveLocalDeploymentTargetStageAttempt({ ...retry, attemptNumber: 3 })).toBe(false);
+		await receipt("passed", 7);
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+	}, 30000);
+
 	it("Public-first 未发布的修复不能占用尝试次数，远端接受后从首次开始", async () => {
 		const f = await createFailedDeploymentFixture();
 		const origin = f.fixture.createBareRepository({ repositoryDirectoryName: "public.git" });

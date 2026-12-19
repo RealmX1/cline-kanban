@@ -108,6 +108,7 @@ import {
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import { observeLocalRedeploymentRepairValidationEligibility } from "./local-redeployment-repair-continuation";
+import { LocalRedeploymentFullValidationFailure, observeReverifiedTrain } from "./local-redeployment-reverified-train";
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "./local-redeployment-runtime-restart-acceptance";
 import {
 	backupLocalRedeploymentRuntimeState,
@@ -1064,9 +1065,7 @@ async function preparePrivateCandidate(directory: string, frozen: FrozenLocalRed
 		if (usesBackgroundSourceValidation(request)) {
 			const validation = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
 			if (validation.status === "quality_validation_failed")
-				throw new LocalRedeploymentQualityFailure(
-					`已有相同候选的完整验证失败证据 ${validation.evidencePath ?? ""}`,
-				);
+				throw new LocalRedeploymentFullValidationFailure("candidate_bootstrap", validation.evidencePath);
 		}
 		const buildReceiptPath = join(directory, "candidate-build-receipt.json");
 		const buildReceipt = (await readLocalRedeploymentJson(
@@ -2011,9 +2010,7 @@ export async function executeStandardLocalRedeploymentStage(
 		if (usesBackgroundSourceValidation(request)) {
 			const validation = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
 			if (validation.status === "quality_validation_failed")
-				throw new LocalRedeploymentQualityFailure(
-					`已有相同候选的完整验证失败证据 ${validation.evidencePath ?? ""}`,
-				);
+				throw new LocalRedeploymentFullValidationFailure(stage, validation.evidencePath);
 			await writeLocalRedeploymentBackgroundValidationIntent(
 				directory,
 				frozen,
@@ -2846,6 +2843,10 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		};
 	}
 	if (failure) {
+		if (activeStage === "candidate_bootstrap" && targetBudget) {
+			const train = await observeReverifiedTrain(directory, frozen, targetBudget).catch(() => null);
+			if (train) return train;
+		}
 		if (activeStage === "candidate_preparation" && targetBudget) {
 			const dependencies = await observeLegacyDependencyRecovery(directory, frozen, targetBudget).catch(() => null);
 			if (dependencies) return dependencies;
