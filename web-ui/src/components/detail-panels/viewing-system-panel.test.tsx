@@ -3224,7 +3224,14 @@ describe("ViewingSystemPanel", () => {
 		expect(runningSections.length).toBeGreaterThan(0);
 		expect(runningSections[0]?.textContent).toContain("3 · 2 活跃 · 1 静默");
 		const bgRow = container.querySelector('[data-cross-project-task-switcher-task-id="bg-waiting"]');
-		expect(bgRow?.textContent).toContain("后台任务运行中 (1)");
+		const notice = bgRow?.querySelector("[data-task-card-legal-background-work-notice]");
+		expect(notice?.textContent).toBe("后台 ×1");
+		expect(notice?.getAttribute("title")).toContain("后台任务运行中 (1)");
+		expect(
+			bgRow
+				?.querySelector("[data-cross-project-task-switcher-compact-row-open-task]")
+				?.getAttribute("aria-description"),
+		).toBe("后台任务运行中 (1)");
 		expect(bgRow?.textContent).not.toContain("静默");
 		const quietRow = container.querySelector('[data-cross-project-task-switcher-task-id="quiet-run"]');
 		expect(quietRow?.textContent).toContain("静默 25m");

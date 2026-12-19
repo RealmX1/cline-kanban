@@ -1,5 +1,5 @@
 import type { CrossProjectTaskSwitcherEntryInProject } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { getAgentVisual } from "@/components/agent-visual";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { formatBacklogStartupAgent } from "@/components/task-agent-selection-summary-label";
@@ -13,8 +13,10 @@ import { parseRemoteProjectId } from "@/utils/peer-task-claim-card-presentation"
  */
 export function CrossProjectTaskSwitcherRowAgentAndTitle({
 	entryInProject: { entry, workspaceId },
+	trailingStatus,
 }: {
 	entryInProject: CrossProjectTaskSwitcherEntryInProject;
+	trailingStatus?: ReactNode;
 }): ReactElement {
 	const { title, backlogTaskAgentId } = entry;
 	const defaultAgentId = useRowDefaultAgentId(workspaceId);
@@ -36,6 +38,7 @@ export function CrossProjectTaskSwitcherRowAgentAndTitle({
 			>
 				{title}
 			</span>
+			{trailingStatus}
 		</span>
 	);
 }
