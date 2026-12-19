@@ -58,8 +58,10 @@ describe("InitiativeManagerDialog", () => {
 		});
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		act(() => root.unmount());
+		// Radix FocusScope 在下一轮定时器派发卸载事件，须在当前 jsdom 环境销毁前完成。
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
 		container.remove();
 	});
 
