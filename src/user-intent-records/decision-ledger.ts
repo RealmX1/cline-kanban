@@ -12,6 +12,8 @@ import {
 import {
 	findUtteranceByReference,
 	formatUtteranceSourceQuote,
+	HIDDEN_QUOTE_PLACEHOLDER,
+	isUtteranceWithheldFromOutput,
 	type QuoteGrade,
 	type QuoteVerificationFailure,
 	type UtteranceRecord,
@@ -77,10 +79,17 @@ export function isDecisionId(text: string): boolean {
 	return DECISION_ID_PATTERN.test(text.trim());
 }
 
+/**
+ * 引文不显示：照常逐字核验，但文字不向任何卡输出，只显示「引文未显示」。
+ * 用于登记规则本身（例如「额度信息不给干活的 agent」）而原话里带着不该外传的状况时。
+ */
+const hiddenQuoteFlagSchema = z.literal(true).optional();
+
 const indexedQuoteSchema = z.object({
 	source: z.literal("utterance_index"),
 	utteranceId: z.string().min(1),
 	quoteText: z.string().min(1),
+	hidden: hiddenQuoteFlagSchema,
 });
 /** 出处不在本机原话索引里的引文（例如从别的设备的导出整理来的）。永远算不上已核验。 */
 const externalQuoteSchema = z.object({
@@ -88,6 +97,7 @@ const externalQuoteSchema = z.object({
 	sourceLabel: z.string().min(1),
 	quoteText: z.string().min(1),
 	unverifiedReason: z.string().min(1),
+	hidden: hiddenQuoteFlagSchema,
 });
 const quoteSchema = z.discriminatedUnion("source", [indexedQuoteSchema, externalQuoteSchema]);
 export type DecisionQuote = z.infer<typeof quoteSchema>;
@@ -150,7 +160,10 @@ export type DecisionChangeRecord = z.infer<typeof decisionChangeRecordSchema>;
 export type DecisionVersionRecord = z.infer<typeof decisionVersionRecordSchema>;
 
 export interface VerifiedQuoteView {
+	/** 引文的文字；不显示的引文这里是空串。 */
 	quoteText: string;
+	/** 这段引文不显示：登记时要求隐藏，或它出自一条谈额度状况的原话。 */
+	hidden: boolean;
 	verified: boolean;
 	/** 写成约定的出处格式；核不上的写明原因。 */
 	sourceQuote: string;
@@ -198,37 +211,44 @@ export interface DecisionLedger {
 }
 
 function viewQuote(quote: DecisionQuote, utterances: readonly UtteranceRecord[]): VerifiedQuoteView {
-	if (quote.source === "external_unverified")
+	if (quote.source === "external_unverified") {
+		const hidden = quote.hidden === true;
+		const shown = hidden ? HIDDEN_QUOTE_PLACEHOLDER : quote.quoteText;
 		return {
-			quoteText: quote.quoteText,
+			quoteText: hidden ? "" : quote.quoteText,
+			hidden,
 			verified: false,
-			sourceQuote: `${quote.sourceLabel} 「${quote.quoteText}」（${quote.unverifiedReason}）`,
+			sourceQuote: `${quote.sourceLabel} 「${shown}」（${quote.unverifiedReason}）`,
 			unverifiedReason: "external_source_not_in_index",
 			grade: null,
 			isWholeUtterance: false,
 			selectedOptions: null,
 		};
-	const verification = verifyQuoteAgainstUtterance(
-		findUtteranceByReference(utterances, quote.utteranceId),
-		quote.quoteText,
-	);
+	}
+	const utterance = findUtteranceByReference(utterances, quote.utteranceId);
+	const verification = verifyQuoteAgainstUtterance(utterance, quote.quoteText);
+	// 谈额度状况的原话不输出：出自它的引文不管登记时怎么写，文字都不带出来。
+	const hidden = quote.hidden === true || (utterance !== null && isUtteranceWithheldFromOutput(utterance));
+	const shown = hidden ? HIDDEN_QUOTE_PLACEHOLDER : quote.quoteText;
 	if (verification.verified)
 		return {
-			quoteText: quote.quoteText,
+			quoteText: hidden ? "" : quote.quoteText,
+			hidden,
 			verified: true,
-			sourceQuote: formatUtteranceSourceQuote(verification.utterance, quote.quoteText),
+			sourceQuote: formatUtteranceSourceQuote(verification.utterance, shown),
 			unverifiedReason: null,
 			grade: verification.grade,
 			isWholeUtterance: verification.isWholeUtterance,
 			selectedOptions:
-				verification.utterance.kind === "option_answer" ? (verification.utterance.question?.selected ?? []) : null,
+				hidden || verification.utterance.kind !== "option_answer"
+					? null
+					: (verification.utterance.question?.selected ?? []),
 		};
-	// 谈额度状况的原话不输出：引文的文字也不带出来。
-	const withheld = verification.failure === "utterance_withheld_talks_about_quota_status";
 	return {
-		quoteText: withheld ? "" : quote.quoteText,
+		quoteText: hidden ? "" : quote.quoteText,
+		hidden,
 		verified: false,
-		sourceQuote: withheld ? `${quote.utteranceId}（这条原话不输出）` : `${quote.utteranceId} 「${quote.quoteText}」`,
+		sourceQuote: `${quote.utteranceId} 「${shown}」`,
 		unverifiedReason: verification.failure,
 		grade: null,
 		isWholeUtterance: false,
@@ -413,7 +433,7 @@ function requireVerifiedQuotes(quotes: readonly DecisionQuote[], utterances: rea
 		if (!view.verified)
 			throw new UserIntentRecordsError(
 				"quote_not_verified",
-				`引文核验不通过（${view.unverifiedReason}）：${quote.utteranceId} 「${quote.quoteText}」`,
+				`引文核验不通过（${view.unverifiedReason}）：${quote.utteranceId} 「${view.hidden ? HIDDEN_QUOTE_PLACEHOLDER : quote.quoteText}」`,
 			);
 	}
 }
@@ -466,7 +486,9 @@ function requireProposalShape(input: ProposeDecisionInput): void {
 		throw new UserIntentRecordsError("quote_required", "决定必须带至少一条用户原话的引文。");
 	if (!input.allowExternalQuotes && input.quotes.some((quote) => quote.source !== "utterance_index"))
 		throw new UserIntentRecordsError("external_quote_not_allowed", "引文的出处必须在原话索引里。");
-	for (const text of [input.content, ...input.quotes.map((quote) => quote.quoteText)]) {
+	// 内容会显示给卡片，必须过检查。引文也会显示，除非登记时要求隐藏：隐藏的引文只用来核验，不过这道检查。
+	const shownTexts = [input.content, ...input.quotes.filter((quote) => !quote.hidden).map((quote) => quote.quoteText)];
+	for (const text of shownTexts) {
 		const rejection = input.rejectFreeText?.(text) ?? null;
 		if (rejection) throw new UserIntentRecordsError("content_rejected", rejection);
 	}

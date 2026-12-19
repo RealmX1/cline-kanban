@@ -236,7 +236,7 @@ export async function patrolDecisionRevisions(request: PatrolRequest): Promise<P
 					markerInRecipientSession: await findMarkerInRecipientSessions(host, card, notification),
 					lastDeliveryOutcome: lastDelivery?.outcome ?? null,
 					nativeAcceptance: lastDelivery?.nativeAcceptance ?? null,
-					// 没启动过的卡收不了消息；其余的交给看板判断（被回收的会话它会唤醒，用户停下的它会报失败）。
+					// 没启动过的卡收不了消息；其余的交给看板判断。实测：用户停下的会话，看板把消息留在队列里，会话重新启动时送达。
 					recipientCanReceiveNow: card.card.columnId !== "backlog",
 				};
 				const decision = decideNotificationPatrolStep(notification, observation);
@@ -391,7 +391,7 @@ export async function patrolDecisionRevisions(request: PatrolRequest): Promise<P
 			source: "原话与决定巡检：收录进度",
 			evidence: "kanban user-intent coverage",
 			earliestSignAt: coverage.lastRun.finishedAt,
-			nextStep: "运行 kanban user-intent collect --no-time-budget 补收。",
+			nextStep: "再运行 kanban user-intent collect，一次看一段，直到显示追平。",
 		});
 
 	// 这次巡检有没查成的地方时，没再看到的条目不能当成问题消失了。

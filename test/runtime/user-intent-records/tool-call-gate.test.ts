@@ -158,7 +158,9 @@ it("决定出了新版本：登记过旧版本的卡提交被拦，提示只讲�
 	const blocked = await evaluateToolCallGate(gateInput());
 	expect(blocked.outcome).toBe("blocked");
 	expect(blocked.message).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代：导出改成分页。`);
-	expect(blocked.message).toContain(`kanban user-intent answer --decision ${decisionId} --answering ${decisionId}@2`);
+	expect(blocked.message).toContain(
+		`"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH" user-intent answer --decision ${decisionId} --answering ${decisionId}@2`,
+	);
 	expect(blocked.message).not.toMatch(/--no-verify|绕过|改用|也可以/u);
 	await answerDecisionChange(storage, () => loadDecisionLedger(storage, UTTERANCES), {
 		task: TASK,

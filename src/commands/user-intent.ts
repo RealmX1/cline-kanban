@@ -67,6 +67,8 @@ import {
 	countUtterancesWithheldFromOutput,
 	findUtteranceByReference,
 	formatUtteranceSourceQuote,
+	HIDDEN_QUOTE_PLACEHOLDER,
+	isUtteranceWithheldFromOutput,
 	loadUtteranceIndex,
 	searchUtterances,
 	type UtteranceRecord,
@@ -260,6 +262,7 @@ interface QuoteOptions {
 	quoteWhole: string[];
 	quote: string[];
 	quotesFile?: string;
+	hideQuotes?: boolean;
 }
 
 /** 引文的三种给法：整条原话（`--quote-whole <出处>`）、原话里的一段（`--quote <出处>=<文字>`）、或一个 JSON 文件。 */
@@ -292,6 +295,8 @@ async function readQuotes(options: QuoteOptions, utterances: readonly UtteranceR
 			quotes.push({ source: "utterance_index", utteranceId: utterance?.utteranceId ?? utteranceId, quoteText });
 		}
 	}
+	// 隐藏的引文照常核验，只是文字不显示。
+	if (options.hideQuotes) return quotes.map((quote) => ({ ...quote, hidden: true as const }));
 	return quotes;
 }
 
@@ -532,10 +537,11 @@ export function registerUserIntentCommand(program: Command): void {
 					const collection = await collectBeforeReading(storage, createHost(), options);
 					const index = await loadUtteranceIndex(storage);
 					const quoteText = await readTextOption(options.quote, options.quoteFile, "quote");
-					const verification = verifyQuoteAgainstUtterance(
-						findUtteranceByReference(index.utterances, options.utterance),
-						quoteText,
-					);
+					const utterance = findUtteranceByReference(index.utterances, options.utterance);
+					const verification = verifyQuoteAgainstUtterance(utterance, quoteText);
+					// 谈额度状况的原话不输出：核验结果照给，出处里不带引文的文字。
+					const shownQuote =
+						utterance && isUtteranceWithheldFromOutput(utterance) ? HIDDEN_QUOTE_PLACEHOLDER : quoteText;
 					if (!verification.verified)
 						return {
 							json: { verified: false, failure: verification.failure },
@@ -550,11 +556,11 @@ export function registerUserIntentCommand(program: Command): void {
 							verified: true,
 							grade: verification.grade,
 							isWholeUtterance: verification.isWholeUtterance,
-							sourceQuote: formatUtteranceSourceQuote(verification.utterance, quoteText),
+							sourceQuote: formatUtteranceSourceQuote(verification.utterance, shownQuote),
 						},
 						text: [
 							`核验通过（${verification.grade === "typed" ? "键入" : "粘贴或拼成"}；${verification.isWholeUtterance ? "整条原话" : "原话里的一段"}）`,
-							formatUtteranceSourceQuote(verification.utterance, quoteText),
+							formatUtteranceSourceQuote(verification.utterance, shownQuote),
 						].join("\n"),
 					};
 				});
@@ -574,6 +580,7 @@ export function registerUserIntentCommand(program: Command): void {
 			.option("--quote-whole <reference>", "Quote a whole utterance (repeatable).", collectRepeatable, [])
 			.option("--quote <reference=text>", "Quote a piece of an utterance (repeatable).", collectRepeatable, [])
 			.option("--quotes-file <path>", "JSON array of { utteranceId, quoteText }.")
+			.option("--hide-quotes", "Verify the quotes as usual but never display their text (shown as 引文未显示).")
 			.option("--no-collect", "Skip the collection pass.")
 			.option("--time-budget-ms <ms>", "Collection time budget.")
 			.option("--json", "Print structured output.");

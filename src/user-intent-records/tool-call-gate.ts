@@ -3,6 +3,7 @@
 // （只看一个空文件在不在），登记过的才去读记录。得出「这张卡确实被拦」之前出的任何错都放行并记下来。
 import { projectDecisionLedger } from "./decision-ledger";
 import {
+	AGENT_FACING_KANBAN_COMMAND_PREFIX,
 	appendRecordLines,
 	isPlainRecord,
 	readJsonFileIfPresent,
@@ -202,7 +203,7 @@ export function formatGateBlockMessage(
 		if (change.change.kind === "withdrawn") {
 			lines.push(`- ${change.dependedReference} 已被用户撤回。`);
 			lines.push(
-				`  答复：kanban user-intent answer --decision ${change.decisionId} --answering withdrawn --answer <not_affected|adapted> --explanation "<一句话>"`,
+				`  答复：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent answer --decision ${change.decisionId} --answering withdrawn --answer <not_affected|adapted> --explanation "<一句话>"`,
 			);
 			continue;
 		}
@@ -213,10 +214,12 @@ export function formatGateBlockMessage(
 				: content;
 		lines.push(`- ${change.dependedReference} 已被 ${change.change.currentReference} 取代：${shown}`);
 		lines.push(
-			`  答复：kanban user-intent answer --decision ${change.decisionId} --answering ${change.change.currentReference} --answer <not_affected|adapted> --explanation "<一句话>"`,
+			`  答复：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent answer --decision ${change.decisionId} --answering ${change.change.currentReference} --answer <not_affected|adapted> --explanation "<一句话>"`,
 		);
 	}
-	lines.push("只需回答一个问题：新的决定影响不影响你，影响的话怎么改。答复后重试即可。");
+	lines.push(
+		"只需回答一个问题：新的决定影响不影响你，影响的话怎么改。先单独运行答复命令，再重试；答复和这次的命令写在同一条里还是会被拦。",
+	);
 	return lines.join("\n");
 }
 

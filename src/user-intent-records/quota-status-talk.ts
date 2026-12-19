@@ -17,12 +17,18 @@ export function talksAboutQuotaRemainingStatus(text: string): boolean {
 		.some((sentence) => QUOTA_SUBJECT_PATTERN.test(sentence) && REMAINING_STATUS_PATTERN.test(sentence));
 }
 
-export const QUOTA_STATUS_TALK_REJECTION = "这段文字谈到了额度或用量的剩余状况，不能写进会发给卡片的记录。";
+/** 规则可以登记，具体状况不行：被拒时告诉对方怎么改，不只说不行。 */
+export const NEUTRAL_WORDING_HINT =
+	"规则本身可以登记：内容改用中性措辞（只写规则，不写额度的多少、剩余或消耗节奏），引文照常引用并加上隐藏（--hide-quotes），它会被核验但不显示。";
+
+export const QUOTA_STATUS_TALK_REJECTION = `这段文字谈到了额度或用量的剩余状况，不能写进会发给卡片的记录。${NEUTRAL_WORDING_HINT}`;
 
 /** 写进决定内容、答复说明这类自由文本前的检查：先过看板的扫描器，再过上面这一道。 */
 export function rejectFreeTextCarryingQuotaInformation(
 	text: string,
 	scanWithKanbanScanner: (text: string) => string | null,
 ): string | null {
-	return scanWithKanbanScanner(text) ?? (talksAboutQuotaRemainingStatus(text) ? QUOTA_STATUS_TALK_REJECTION : null);
+	const scanned = scanWithKanbanScanner(text);
+	if (scanned) return `${scanned}。${NEUTRAL_WORDING_HINT}`;
+	return talksAboutQuotaRemainingStatus(text) ? QUOTA_STATUS_TALK_REJECTION : null;
 }

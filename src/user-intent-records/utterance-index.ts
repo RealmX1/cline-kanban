@@ -228,12 +228,15 @@ export interface UtteranceSearchQuery {
 }
 
 /**
- * 谈到额度或用量剩余状况的原话留在索引里，但不向任何卡输出：查不出来、不能当引文，只计数。
- * 按正文现算，不落盘：判断规则改了不用重新收录。
+ * 谈到额度或用量剩余状况的原话留在索引里，但不向任何卡输出：查不出来，只计数；
+ * 可以当引文（照常逐字核验），但引文的文字不显示。按正文现算，不落盘：判断规则改了不用重新收录。
  */
 export function isUtteranceWithheldFromOutput(utterance: UtteranceRecord): boolean {
 	return talksAboutQuotaRemainingStatus(`${utterance.question?.text ?? ""}\n${utterance.text}`);
 }
+
+/** 引文不显示时，出处里代替引文文字的字样。 */
+export const HIDDEN_QUOTE_PLACEHOLDER = "引文未显示";
 
 export function countUtterancesWithheldFromOutput(utterances: readonly UtteranceRecord[]): number {
 	return utterances.filter(isUtteranceWithheldFromOutput).length;
@@ -278,8 +281,7 @@ export type QuoteVerificationFailure =
 	| "utterance_not_in_index"
 	| "quote_is_empty"
 	| "quote_text_not_found_in_utterance"
-	| "quote_overlaps_program_delivered_content"
-	| "utterance_withheld_talks_about_quota_status";
+	| "quote_overlaps_program_delivered_content";
 
 /** 引文落在哪一档：全在键入的部分，还是碰到了粘贴或拼成的部分。 */
 export type QuoteGrade = "typed" | "pasted_or_composed";
@@ -318,8 +320,6 @@ function overlapsSpan(spans: readonly UtteranceSpan[], kind: UtteranceSpanKind, 
 export function verifyQuoteAgainstUtterance(utterance: UtteranceRecord | null, quoteText: string): QuoteVerification {
 	if (!utterance) return { verified: false, failure: "utterance_not_in_index", utterance: null };
 	if (!quoteText) return { verified: false, failure: "quote_is_empty", utterance };
-	if (isUtteranceWithheldFromOutput(utterance))
-		return { verified: false, failure: "utterance_withheld_talks_about_quota_status", utterance };
 	// 消息里混有程序投递的片段时，「整条」指去掉这些片段后用户写的全部内容。
 	const userWrittenText = removeSpans(utterance.text, utterance.spans, "program_delivered").trim();
 	const isWholeUtterance = quoteText.trim() === userWrittenText && userWrittenText.length > 0;

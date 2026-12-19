@@ -106,7 +106,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "962c1e4b120a66e1f5ed70107026c0b494b636568161f1bd4a7d5ff4c4293f1c"
+		"shapeSha256": "556405c825af76dda2123a90525b21da426b182c2bf79b415f5c89c0d708e7be",
+		"compatibleChangeReason": "这个格式还没有随任何版本发布，不存在旧版本的读写方。这次只增不改：收录统计多一种排除原因，决定的引文多一个可选的隐藏标记。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

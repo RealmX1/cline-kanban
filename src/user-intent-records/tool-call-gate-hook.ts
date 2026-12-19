@@ -12,7 +12,7 @@ import {
 	readCommandFromToolInput,
 } from "./tool-call-gate";
 
-/** 只对这两种 agent 生效：它们的 hook 能在工具执行前拒绝一次调用。 */
+/** 只对这两种 agent 生效：它们的 hook 能在工具执行前拒绝一次调用（Claude Code 2.1.353、Codex CLI 0.174.0 上实测过）。 */
 const AGENTS_WHOSE_HOOK_CAN_DENY: readonly string[] = ["claude", "codex"];
 
 /**

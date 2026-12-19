@@ -2,9 +2,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../../../src/core/runtime-bound-kanban-cli-executable";
 import { getPersistedWorkspaceBoardFilePathById } from "../../../src/state/workspace-state";
 import { loadDecisionLedger, proposeDecision, reviseDecision } from "../../../src/user-intent-records/decision-ledger";
 import {
+	AGENT_FACING_KANBAN_COMMAND_PREFIX,
 	createRecordsStorage,
 	type RecordsStorage,
 	readRecordLines,
@@ -123,6 +125,10 @@ function hook(overrides: {
 	});
 }
 
+it("写给 agent 的命令前缀与看板自己的约定一致", () => {
+	expect(AGENT_FACING_KANBAN_COMMAND_PREFIX).toBe(RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX);
+});
+
 it("看板文件的位置与看板自己的写法一致", () => {
 	expect(getPersistedBoardFilePathForGate("some-workspace")).toBe(
 		getPersistedWorkspaceBoardFilePathById("some-workspace"),
@@ -212,7 +218,7 @@ it("公开交回命令自己做的检查：依据变了的卡被拒，答复后�
 		});
 	const refusal = await check("t0001");
 	expect(refusal).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代`);
-	expect(refusal).toContain("kanban user-intent answer");
+	expect(refusal).toContain("user-intent answer --decision");
 	expect(await check("t0002")).toBeNull();
 	expect(await check("t0001", "missing")).toBeNull();
 	await answerDecisionChange(storage, () => loadDecisionLedger(storage, UTTERANCES), {

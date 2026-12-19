@@ -12,6 +12,7 @@ import {
 import {
 	classifySessionUserInputs,
 	type DeliveryRecordForClassification,
+	indexOtherSessionDeliveriesByBody,
 	UTTERANCE_CLASSIFIER_VERSION,
 	type UtteranceExclusionReason,
 } from "./utterance-collection";
@@ -262,6 +263,9 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			bySessionId: Map<string, HostDeliveryRecord[]>;
 			earliestRegisteredAt: string | null;
 			unreadableReason: string | null;
+			indexDeliveriesOfOtherSessions: (
+				ownSessionId: string | null,
+			) => ReadonlyMap<string, readonly DeliveryRecordForClassification[]>;
 		}
 	>();
 	const earliestDeliveryRegisteredAtByWorkspaceId = { ...coverage.earliestDeliveryRegisteredAtByWorkspaceId };
@@ -281,7 +285,33 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 				earliestRegisteredAt = delivery.registeredAt;
 		}
 		if (earliestRegisteredAt) earliestDeliveryRegisteredAtByWorkspaceId[workspaceId] = earliestRegisteredAt;
-		const loaded = { bySessionId, earliestRegisteredAt, unreadableReason: read.unreadableReason };
+		// 每个会话各要一份「除它自己以外」的索引；先把全部登记归一化一次，按需再分。
+		const normalizedBySessionId = new Map<string, DeliveryRecordForClassification[]>();
+		for (const [sessionId, records] of bySessionId)
+			normalizedBySessionId.set(
+				sessionId,
+				records.map((delivery) => toClassificationDelivery(delivery, host.normalizeDeliveryBody)),
+			);
+		const otherSessionIndexBySessionId = new Map<string, Map<string, DeliveryRecordForClassification[]>>();
+		const indexDeliveriesOfOtherSessions = (ownSessionId: string | null) => {
+			const key = ownSessionId ?? "";
+			let index = otherSessionIndexBySessionId.get(key);
+			if (!index) {
+				index = indexOtherSessionDeliveriesByBody(
+					[...normalizedBySessionId].flatMap(([sessionId, records]) =>
+						sessionId === ownSessionId ? [] : records,
+					),
+				);
+				otherSessionIndexBySessionId.set(key, index);
+			}
+			return index;
+		};
+		const loaded = {
+			bySessionId,
+			earliestRegisteredAt,
+			unreadableReason: read.unreadableReason,
+			indexDeliveriesOfOtherSessions,
+		};
 		deliveriesByWorkspaceId.set(workspaceId, loaded);
 		return loaded;
 	};
@@ -367,6 +397,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		}
 
 		let deliveries: DeliveryRecordForClassification[] = [];
+		let otherSessionDeliveriesByBody: ReadonlyMap<string, readonly DeliveryRecordForClassification[]> | undefined;
 		let earliestDeliveryRegisteredAt: string | null = null;
 		if (item.session.workspaceId) {
 			const workspaceSessionIds = workItems
@@ -382,7 +413,14 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			deliveries = (
 				item.session.kanbanSessionId ? (loaded.bySessionId.get(item.session.kanbanSessionId) ?? []) : []
 			).map((delivery) => toClassificationDelivery(delivery, host.normalizeDeliveryBody));
+			otherSessionDeliveriesByBody = loaded.indexDeliveriesOfOtherSessions(item.session.kanbanSessionId);
 		}
+		// 这个会话自己的开场登记时间：转录里早于它的消息只能是从别的会话带过来的历史。
+		const sessionStartedAt =
+			deliveries
+				.filter((delivery) => delivery.messageType === "session_startup" && delivery.registeredAt)
+				.map((delivery) => delivery.registeredAt as string)
+				.sort()[0] ?? null;
 
 		// 建卡时的首条消息算不算用户的话，要看建卡的是谁。查不到时这次不收它、也不撤销以前收的，下次重看。
 		let taskCreatedByHumanUser = false;
@@ -396,7 +434,8 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 					category = await host.queryTaskCreatorCategory(item.card).catch(() => null);
 					if (category) taskCreatorCategoryByCardKey[cardKey] = category;
 				}
-				taskCreatedByHumanUser = category === "human_user";
+				// 只有卡片建卡时的那个会话（会话号就是卡号），首条消息才是建卡时写的；后来另开的侧会话不算。
+				taskCreatedByHumanUser = category === "human_user" && item.session.kanbanSessionId === item.card.taskId;
 				creatorUnknown = category === null;
 			}
 		}
@@ -417,6 +456,8 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 						}
 					: null,
 			deliveries,
+			otherSessionDeliveriesByBody,
+			sessionStartedAt,
 			taskCreatedByHumanUser,
 			earliestDeliveryRegisteredAt,
 			harnessMarksPastedContent: item.session.agent === "claude",

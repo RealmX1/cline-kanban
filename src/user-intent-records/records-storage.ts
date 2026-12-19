@@ -6,6 +6,12 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export const USER_INTENT_RECORDS_FORMAT_VERSION = 1;
+
+/**
+ * 写给 agent 看的命令用这个前缀：agent 会话里 `kanban` 不一定在 PATH 上，看板给每个会话的是这个变量。
+ * 与看板自己的 RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX 相同（有测试对着）。
+ */
+export const AGENT_FACING_KANBAN_COMMAND_PREFIX = '"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"';
 export const USER_INTENT_RECORDS_STORAGE_ROOT_ENVIRONMENT_VARIABLE = "KANBAN_USER_INTENT_RECORDS_STORAGE_ROOT";
 
 const DIRECTORY_MODE = 0o700;

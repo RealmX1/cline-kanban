@@ -470,7 +470,7 @@ it("解析器版本变了就全部重看；重看后不再算亲手输入的追�
 	);
 });
 
-it("建卡的是 agent：建卡时的首条消息不算用户的话；查不到是谁建的，这次不收、下次重看", async () => {
+it("建卡的是 agent：建卡时的首条消息不算用户的话", async () => {
 	const byAgent = newState({ creator: "agent" });
 	await collect(byAgent);
 	expect((await utterancesByText()).has(STARTUP_PROMPT)).toBe(false);

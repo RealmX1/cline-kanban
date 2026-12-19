@@ -2,11 +2,16 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { loadDecisionLedger, proposeDecision } from "../../../src/user-intent-records/decision-ledger";
 import {
 	rejectFreeTextCarryingQuotaInformation,
 	talksAboutQuotaRemainingStatus,
 } from "../../../src/user-intent-records/quota-status-talk";
-import { isLockHolderProcessReplaced, withRecordsFileLock } from "../../../src/user-intent-records/records-storage";
+import {
+	createRecordsStorage,
+	isLockHolderProcessReplaced,
+	withRecordsFileLock,
+} from "../../../src/user-intent-records/records-storage";
 import {
 	countUtterancesWithheldFromOutput,
 	searchUtterances,
@@ -69,7 +74,7 @@ it("谈到额度剩余状况的话认得出；只提规则、不谈状况的不�
 		expect(talksAboutQuotaRemainingStatus(text), text).toBe(false);
 });
 
-it("谈额度状况的原话留在索引里，但查不出来、不能当引文，只计数", () => {
+it("谈额度状况的原话留在索引里，查不出来、只计数；当引文时照常逐字核验", () => {
 	const plain = utterance("1", "导出改成分页。");
 	const quotaTalk = utterance("2", "额度不多了，导出先别动。");
 	const index = [plain, quotaTalk];
@@ -77,9 +82,10 @@ it("谈额度状况的原话留在索引里，但查不出来、不能当引文�
 		plain.utteranceId,
 	]);
 	expect(countUtterancesWithheldFromOutput(index)).toBe(1);
-	expect(verifyQuoteAgainstUtterance(quotaTalk, "导出先别动")).toMatchObject({
+	expect(verifyQuoteAgainstUtterance(quotaTalk, "导出先别动")).toMatchObject({ verified: true });
+	expect(verifyQuoteAgainstUtterance(quotaTalk, "导出先别懂")).toMatchObject({
 		verified: false,
-		failure: "utterance_withheld_talks_about_quota_status",
+		failure: "quote_text_not_found_in_utterance",
 	});
 	// 题面谈到额度状况的选项作答同样不输出。
 	const answer = utterance("3", "先停", {
@@ -98,7 +104,15 @@ it("谈额度状况的原话留在索引里，但查不出来、不能当引文�
 
 it("写进记录的自由文本：看板扫描器认不出的定性说法由这一道拦下", () => {
 	const scanner = (text: string) => (text.includes("87%") ? "扫描器命中" : null);
-	expect(rejectFreeTextCarryingQuotaInformation("用量 87%", scanner)).toBe("扫描器命中");
+	// 被拒时不只说不行：告诉对方规则可以登记，改用中性措辞并隐藏引文。
+	for (const rejected of [
+		rejectFreeTextCarryingQuotaInformation("用量 87%", scanner),
+		rejectFreeTextCarryingQuotaInformation("额度见底了，改天再做。", scanner),
+	]) {
+		expect(rejected).toContain("中性措辞");
+		expect(rejected).toContain("--hide-quotes");
+	}
+	expect(rejectFreeTextCarryingQuotaInformation("用量 87%", scanner)).toContain("扫描器命中");
 	expect(rejectFreeTextCarryingQuotaInformation("额度见底了，改天再做。", scanner)).toContain("额度或用量");
 	expect(rejectFreeTextCarryingQuotaInformation("导出改成了分页。", scanner)).toBeNull();
 });
@@ -157,4 +171,105 @@ it("留下的锁文件写着一个还活着、但早已换了进程的进程号�
 		pid: process.pid,
 		processStartedAt: Math.round(performance.timeOrigin),
 	});
+});
+
+it("规则可以登记、状况不显示：内容用中性措辞，引文照常核验但只显示「引文未显示」", async () => {
+	const storage = createRecordsStorage(join(directory, "records"));
+	const scanner = () => null;
+	const rejectFreeText = (text: string) => rejectFreeTextCarryingQuotaInformation(text, scanner);
+	const recordedBy = { workspaceId: null, taskId: null, conversationSessionId: null };
+	// 这句既有规则也带着状况：整条不输出。
+	const ruleWithStatus = utterance("6", "额度快见底了；以后额度的事一律不要写给干活的 agent。");
+	const plainRule = utterance("7", "给干活的 agent 的说明里只写要做什么。");
+	const index = [ruleWithStatus, plainRule];
+
+	// 把原话照抄进内容：被拒，并提示怎么改。
+	await expect(
+		proposeDecision(storage, index, {
+			content: ruleWithStatus.text,
+			strength: "stated_on_its_own",
+			quotes: [
+				{ source: "utterance_index", utteranceId: ruleWithStatus.utteranceId, quoteText: ruleWithStatus.text },
+			],
+			recordedBy,
+			rejectFreeText,
+		}),
+	).rejects.toThrow(/中性措辞/u);
+
+	// 内容改成了中性措辞，但引文没隐藏：引文会显示，照样被拒，提示加上隐藏。
+	await expect(
+		proposeDecision(storage, index, {
+			content: "资源状况一类的信息不写给干活的 agent。",
+			strength: "stated_on_its_own",
+			quotes: [
+				{ source: "utterance_index", utteranceId: ruleWithStatus.utteranceId, quoteText: ruleWithStatus.text },
+			],
+			recordedBy,
+			rejectFreeText,
+		}),
+	).rejects.toThrow(/--hide-quotes/u);
+	const fromWithheld = await proposeDecision(storage, index, {
+		content: "资源状况一类的信息不写给干活的 agent。",
+		strength: "stated_on_its_own",
+		quotes: [
+			{
+				source: "utterance_index",
+				utteranceId: ruleWithStatus.utteranceId,
+				quoteText: ruleWithStatus.text,
+				hidden: true,
+			},
+		],
+		recordedBy,
+		rejectFreeText,
+	});
+	// 改一个字的引文照样被拒，而且报错里不带出引文的文字。
+	const altered = proposeDecision(storage, index, {
+		content: "资源状况一类的信息不写给干活的 agent。",
+		strength: "stated_on_its_own",
+		quotes: [
+			{
+				source: "utterance_index",
+				utteranceId: ruleWithStatus.utteranceId,
+				quoteText: ruleWithStatus.text.replace("见底", "见顶"),
+				hidden: true,
+			},
+		],
+		recordedBy,
+		rejectFreeText,
+	});
+	await expect(altered).rejects.toThrow(/引文核验不通过/u);
+	await expect(altered).rejects.not.toThrow(/见顶/u);
+	// 原话本身没问题，登记的人要求隐藏：同样只显示占位。
+	const explicitlyHidden = await proposeDecision(storage, index, {
+		content: "说明里只写任务本身。",
+		strength: "stated_on_its_own",
+		quotes: [
+			{ source: "utterance_index", utteranceId: plainRule.utteranceId, quoteText: plainRule.text, hidden: true },
+			{
+				source: "external_unverified",
+				sourceLabel: "别的设备的导出",
+				quoteText: "外面抄来的一句",
+				unverifiedReason: "不在本机索引里",
+				hidden: true,
+			},
+		],
+		recordedBy,
+		rejectFreeText,
+		allowExternalQuotes: true,
+	});
+
+	const ledger = await loadDecisionLedger(storage, index);
+	const quotesOf = (decisionId: string) =>
+		ledger.decisions.find((decision) => decision.decisionId === decisionId)?.versions[0]?.quotes ?? [];
+	expect(quotesOf(fromWithheld.decisionId)).toMatchObject([{ verified: true, hidden: true, quoteText: "" }]);
+	expect(quotesOf(explicitlyHidden.decisionId)).toMatchObject([
+		{ verified: true, hidden: true, quoteText: "" },
+		{ verified: false, hidden: true, quoteText: "" },
+	]);
+	const shown = JSON.stringify(ledger);
+	expect(shown).toContain("引文未显示");
+	for (const leaked of ["见底", "只写要做什么", "外面抄来的一句"]) expect(shown).not.toContain(leaked);
+	// 台账文件是给人和卡片看的那一份，同样不带这些文字；原文只留在变更记录里供核验。
+	const ledgerFile = await readFile(join(directory, "records", "decision-ledger.json"), "utf8");
+	expect(ledgerFile).not.toContain("见底");
 });

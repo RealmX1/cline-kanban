@@ -9,7 +9,7 @@ import {
 } from "./utterance-index";
 
 /** 分类规则的版本。规则变了就加一，收录器会把所有会话重看一遍。 */
-export const UTTERANCE_CLASSIFIER_VERSION = 2;
+export const UTTERANCE_CLASSIFIER_VERSION = 3;
 
 export interface ParsedInputSegment {
 	origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";
@@ -71,7 +71,17 @@ export interface SessionClassificationContext {
 	transcriptPath: string;
 	kanbanTask: UtteranceRecord["kanbanTask"];
 	deliveries: readonly DeliveryRecordForClassification[];
-	/** 建卡时的首条消息是不是用户自己写的；查不到时为 false。 */
+	/**
+	 * 同一个项目里别的会话的投递登记，按整条正文索引。分叉出来的会话（侧会话、换过的主会话）带着来源会话的历史副本，
+	 * 副本里的程序消息在本会话名下没有登记，要到这里才对得上。
+	 */
+	otherSessionDeliveriesByBody?: ReadonlyMap<string, readonly DeliveryRecordForClassification[]>;
+	/** 这个会话自己开始的时间（它的首条消息登记的时间）。转录里早于它的消息只能是带过来的历史。不知道时为 null。 */
+	sessionStartedAt?: string | null;
+	/**
+	 * 这个会话的首条消息是不是用户建卡时自己写的：建卡的是用户本人，且这是卡片建卡时的那个会话。
+	 * 查不到、或者是后来另开的侧会话（首条消息可能是 agent 写的，分不清）时为 false。
+	 */
 	taskCreatedByHumanUser: boolean;
 	/** 这个项目最早一条投递登记的时间。早于它的消息对不上登记不说明任何问题。没有登记时为 null。 */
 	earliestDeliveryRegisteredAt: string | null;
@@ -87,6 +97,7 @@ export const UTTERANCE_EXCLUSION_REASONS = [
 	"declared_programmatic",
 	"harness_expanded_content",
 	"matched_program_delivery",
+	"carried_over_from_other_session",
 	"task_created_by_agent",
 	"origin_unknown_before_delivery_registry",
 	"contains_quota_information",
@@ -121,6 +132,55 @@ function isWithinDeliveryWindow(messageAt: string | null, registeredAt: string |
 		registered <= message + DELIVERY_MAY_FOLLOW_MESSAGE_BY_MS &&
 		registered >= message - DELIVERY_MAY_PRECEDE_MESSAGE_BY_MS
 	);
+}
+
+/** 别的会话的登记正文，要多长才敢只凭「一字不差」认作带过来的副本。短的（如「继续」）用户自己也会打。 */
+const MINIMUM_BODY_LENGTH_TO_TRUST_AS_CARRIED_OVER_COPY = 24;
+
+/**
+ * 这条消息是不是别的会话那次投递的副本。
+ * - 早于本会话开始的消息只能是带过来的历史：登记时间对得上（与本会话自己的登记同样的容差）就算。
+ * - 其余的要正文够长，并且那次登记不晚于这条消息。用户先说、编排方随后原样转发给别的会话时，
+ *   登记在后，用户这句不是副本。
+ */
+function mayBeCarriedOverCopy(
+	messageAt: string | null,
+	sessionStartedAt: string | null,
+	delivery: DeliveryRecordForClassification,
+): boolean {
+	const message = messageAt ? Date.parse(messageAt) : Number.NaN;
+	const registered = delivery.registeredAt ? Date.parse(delivery.registeredAt) : Number.NaN;
+	const started = sessionStartedAt ? Date.parse(sessionStartedAt) : Number.NaN;
+	const timesKnown = !Number.isNaN(message) && !Number.isNaN(registered);
+	if (!Number.isNaN(message) && !Number.isNaN(started) && message < started)
+		return !timesKnown || registered <= message + DELIVERY_MAY_FOLLOW_MESSAGE_BY_MS;
+	if (delivery.normalizedBody.length < MINIMUM_BODY_LENGTH_TO_TRUST_AS_CARRIED_OVER_COPY) return false;
+	return !timesKnown || registered <= message;
+}
+
+/** 别的会话的开场消息在这里只是副本：算不算用户的话由那个会话自己定，这里不重复收。 */
+function rangeKindOfOtherSessionDelivery(delivery: DeliveryRecordForClassification): RangeKind {
+	return delivery.messageType === "session_startup" ? "program_delivered" : rangeKindOfDelivery(delivery, false);
+}
+
+/** 按整条正文索引别的会话的登记；以斜杠命令开头的正文，去掉命令后的样子也算一把钥匙。 */
+export function indexOtherSessionDeliveriesByBody(
+	deliveries: readonly DeliveryRecordForClassification[],
+): Map<string, DeliveryRecordForClassification[]> {
+	const byBody = new Map<string, DeliveryRecordForClassification[]>();
+	const remember = (body: string, delivery: DeliveryRecordForClassification) => {
+		if (!body) return;
+		const bucket = byBody.get(body);
+		if (bucket) bucket.push(delivery);
+		else byBody.set(body, [delivery]);
+	};
+	for (const delivery of deliveries) {
+		const body = delivery.normalizedBody.trim();
+		remember(body, delivery);
+		const withoutCommand = body.replace(LEADING_SLASH_COMMAND_PATTERN, "");
+		if (withoutCommand.length !== body.length) remember(withoutCommand, delivery);
+	}
+	return byBody;
 }
 
 const LEADING_SLASH_COMMAND_PATTERN = /^\/[a-z][\w:-]*\s+/u;
@@ -280,6 +340,13 @@ export function classifySessionUserInputs(
 			if (delivery.messageType === "session_startup" && !context.taskCreatedByHumanUser)
 				matchedHumanStartupByAgent = true;
 		}
+		const matchedOwnProgramDelivery = ranges.some((range) => range.kind === "program_delivered");
+		for (const delivery of context.otherSessionDeliveriesByBody?.get(text.trim()) ?? []) {
+			if (!mayBeCarriedOverCopy(input.utteredAt, context.sessionStartedAt ?? null, delivery)) continue;
+			const kind = rangeKindOfOtherSessionDelivery(delivery);
+			ranges.push({ start: 0, end: text.length, kind });
+			if (kind !== "program_delivered") matchedDelivery ??= delivery;
+		}
 		let offset = 0;
 		for (const segment of input.segments ?? []) {
 			if (segment.origin !== "typed")
@@ -289,7 +356,13 @@ export function classifySessionUserInputs(
 
 		const spans = resolveSpans(text, ranges);
 		if (!hasTextOutside(text, spans, "program_delivered")) {
-			exclude(matchedHumanStartupByAgent ? "task_created_by_agent" : "matched_program_delivery");
+			exclude(
+				matchedHumanStartupByAgent
+					? "task_created_by_agent"
+					: matchedOwnProgramDelivery
+						? "matched_program_delivery"
+						: "carried_over_from_other_session",
+			);
 			continue;
 		}
 		// 没对上任何登记时，要有别的正面证据才算用户的：
