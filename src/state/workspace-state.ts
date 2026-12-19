@@ -573,10 +573,11 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 
 async function readWorkspaceBoard(
 	workspaceId: string,
-	options: { requireCompleteRead?: boolean } = {},
+	options: { requireCompleteRead?: boolean; requireExistingBoard?: boolean } = {},
 ): Promise<RuntimeBoardData> {
 	const boardPath = getPersistedWorkspaceBoardFilePathById(workspaceId);
 	const rawBoard = await readJsonFile(boardPath, options);
+	if (options.requireExistingBoard && rawBoard === null) throw new Error(`看板文件不存在：${boardPath}`);
 	// 旧盘里已退役的 `dependencies` 键由 runtimeBoardDataSchema（非 strict）在解析时静默剥离。
 	return reconcileBoardColumns(
 		parsePersistedStateFile(boardPath, BOARD_FILENAME, rawBoard, runtimeBoardDataSchema, createEmptyBoard()),
@@ -585,7 +586,7 @@ async function readWorkspaceBoard(
 
 export async function loadWorkspaceBoardById(
 	workspaceId: string,
-	options: { requireCompleteRead?: boolean } = {},
+	options: { requireCompleteRead?: boolean; requireExistingBoard?: boolean } = {},
 ): Promise<RuntimeBoardData> {
 	return await readConsistentWorkspaceStateProjection(
 		workspaceId,
@@ -1746,6 +1747,19 @@ export async function reconcileTaskMutationEventLedgerWithPersistedBoardWithinBo
 
 // Y-EVENT-2 第 4–6 步：事件先记为 pending，再写三个 JSON，最后提交。board 序列化只做一次，
 // 期望哈希与落盘字节逐字一致；悬挂批次在下一次漏斗通过时按盘上 board 哈希结算。
+type CommittedBoardColumnsListener = (
+	workspaceId: string,
+	previous: RuntimeBoardData,
+	current: RuntimeBoardData,
+) => void;
+const committedBoardColumnsListeners = new Set<CommittedBoardColumnsListener>();
+
+/** 监听器只发信号；不能在看板锁内等候其他业务锁。 */
+export function subscribeToCommittedBoardChanges(listener: CommittedBoardColumnsListener): () => void {
+	committedBoardColumnsListeners.add(listener);
+	return () => committedBoardColumnsListeners.delete(listener);
+}
+
 export async function writeWorkspaceStateFilesWithinBoardLockCapturingTaskMutationEvents(input: {
 	context: RuntimeWorkspaceContext;
 	previousBoard: RuntimeBoardData;
@@ -1800,6 +1814,8 @@ export async function writeWorkspaceStateFilesWithinBoardLockCapturingTaskMutati
 			boardRevision: input.nextMeta.revision,
 		});
 	}
+	for (const listener of committedBoardColumnsListeners)
+		listener(context.workspaceId, input.previousBoard, input.nextBoard);
 }
 
 function parseWorkspaceSnapshotBoard(

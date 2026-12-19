@@ -8400,6 +8400,10 @@ export type RuntimeGetPostDeployVerificationDeploymentGroupResponse = z.infer<
 // ~/.cline/kanban/post-deploy-verification-state.json 全量（plan 1c）：跨 workspace 的单一全局文件。
 export const runtimePostDeployVerificationStateSchema = z.object({
 	deploymentGroups: z.array(runtimePostDeployVerificationDeploymentGroupSchema),
+	// 只存于磁盘。按原组的保留期限保存同号旧实例的结案证据，供待观察补写使用。
+	supersededClosedTasks: z
+		.array(z.object({ deploymentId: z.string().uuid(), task: runtimePostDeployVerificationTaskSchema }))
+		.optional(),
 });
 export type RuntimePostDeployVerificationState = z.infer<typeof runtimePostDeployVerificationStateSchema>;
 

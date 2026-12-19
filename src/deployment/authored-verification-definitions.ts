@@ -48,6 +48,7 @@ function errorMessage(error: unknown): string {
 // 损坏 JSON 不 throw：把损坏文件改名隔离（.corrupt-<时间戳>），降级为空定义集重建并 warn（与 state 模块同策略）。
 async function readAuthoredVerificationDefinitionsCorruptionTolerant(
 	corruptIsolationTimestamp: string,
+	strict = false,
 ): Promise<RuntimeAuthoredVerificationDefinitionsFile> {
 	const path = getAuthoredVerificationDefinitionsPath();
 	let raw: string;
@@ -62,6 +63,7 @@ async function readAuthoredVerificationDefinitionsCorruptionTolerant(
 	try {
 		return parseAuthoredVerificationDefinitionsFile(JSON.parse(raw));
 	} catch (error) {
+		if (strict) throw error;
 		const isolatedPath = `${path}.corrupt-${corruptIsolationTimestamp}`;
 		try {
 			await rename(path, isolatedPath);
@@ -231,11 +233,25 @@ export async function materializeAuthoredVerificationItemsForWorkspaceTasks(
 	workspaceId: string,
 	taskIds: readonly string[],
 	nowIso: string,
+	options: { withinAdmissionLock?: boolean; requireAssets?: boolean } = {},
 ): Promise<Map<string, RuntimePostDeployVerificationChecklistItem[]>> {
 	const wantedTaskIds = new Set(taskIds);
+	// 所有定义写入（含注册与清理）都在 admission 锁内读改写。持锁时不反向获取定义锁。
+	const file = options.withinAdmissionLock
+		? await readAuthoredVerificationDefinitionsCorruptionTolerant(nowIso, true)
+		: null;
 	const definitions = (
-		await listAuthoredDefinitionsWithCleanupOwnershipForMaterialization({ workspaceId }, nowIso)
-	).filter((definition) => wantedTaskIds.has(definition.taskId));
+		file
+			? file.definitions
+			: await listAuthoredDefinitionsWithCleanupOwnershipForMaterialization({ workspaceId }, nowIso)
+	).filter((definition) => definition.workspaceId === workspaceId && wantedTaskIds.has(definition.taskId));
+	if (file && definitions.some((definition) => !definition.authoredVerificationDefinitionRegistrationId)) {
+		for (const definition of definitions) definition.authoredVerificationDefinitionRegistrationId ??= randomUUID();
+		await lockedFileSystem.writeJsonFileAtomic(getAuthoredVerificationDefinitionsPath(), file, {
+			lock: null,
+			durable: true,
+		});
+	}
 	const itemsByTaskId = new Map<string, RuntimePostDeployVerificationChecklistItem[]>(
 		taskIds.map((taskId) => [taskId, []]),
 	);
@@ -244,6 +260,7 @@ export async function materializeAuthoredVerificationItemsForWorkspaceTasks(
 			taskId,
 			await materializeAuthoredVerificationDefinitionsIntoChecklistItems(
 				definitions.filter((definition) => definition.taskId === taskId),
+				options.requireAssets,
 			),
 		);
 	}
@@ -271,10 +288,12 @@ async function listAuthoredDefinitionsWithCleanupOwnershipForMaterialization(
 
 async function materializeAuthoredVerificationDefinitionsIntoChecklistItems(
 	definitions: readonly RuntimeAuthoredVerificationDefinition[],
+	requireAssets = false,
 ): Promise<RuntimePostDeployVerificationChecklistItem[]> {
 	const items: RuntimePostDeployVerificationChecklistItem[] = [];
 	for (const definition of definitions) {
 		if (definition.kind === "automated_script" && !(await verificationAssetsDirExists(definition.verificationId))) {
+			if (requireAssets) throw new Error(`验证脚本资产目录不可用，请检查后重试：${definition.verificationId}`);
 			logDeploymentDiagnosticWarning(
 				`[authored-verification-definitions] 跳过 materialize 自动脚本验证项 verificationId=${definition.verificationId}（资产目录已不存在，可能已被任务核对完成的 automatic 清理删除）`,
 			);

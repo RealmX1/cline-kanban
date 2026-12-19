@@ -25,7 +25,10 @@ import {
 	runtimePostDeployVerificationPendingConfirmationSchema,
 } from "../../../src/core/api-contract";
 import { buildPostDeployVerificationTaskFieldsAddedForDeploymentAttributionAndClosureWithDefaults } from "../../../src/deployment/post-deploy-verification-deployment-group-task-assembly";
-import { getPostDeployVerificationStatePath } from "../../../src/deployment/post-deploy-verification-state";
+import {
+	getPostDeployVerificationStatePath,
+	readPostDeployVerificationStateSnapshot,
+} from "../../../src/deployment/post-deploy-verification-state";
 import type * as WorkspaceStateModule from "../../../src/state/workspace-state";
 import { createTempDir } from "../../utilities/temp-dir";
 
@@ -46,6 +49,12 @@ vi.mock("../../../src/commands/task", async (importOriginal) => {
 			},
 		},
 		deployment: {
+			prepareVerificationCompletion: {
+				mutate: async () => ({
+					ok: true,
+					task: (await readPostDeployVerificationStateSnapshot(true)).deploymentGroups[0].tasks[0],
+				}),
+			},
 			markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone: {
 				mutate: async (input: unknown) => {
 					fakeKanbanRuntimeObservedByCliRerun.markVerifiedAfterKanbanCliMovedItToDoneInputs.push(input);
@@ -549,6 +558,46 @@ describe.sequential("CLI 照提示原样重跑（不带 --closure-reason-*）：
 			}),
 		]);
 		expect(fakeKanbanRuntimeObservedByCliRerun.moveTaskCardIntoDoneInputs).toEqual([]);
+	});
+
+	it("Done 重试拒绝旧实例，使用旧组 ID 时沿延续链识别已结案", async () => {
+		const task = buildTaskMovedToDoneWithInFlightCompletionRecord({
+			columnIdAtIssuance: "validation",
+			recordedAcknowledgements: [],
+			expiresAtIso: inFlightRecordExpiresAtIsoAfterRealNow(),
+		});
+		const command = [
+			"deployment",
+			"verification-complete",
+			"--deployment-id",
+			DEPLOYMENT_ID_OF_GROUP_WITH_TASK_MOVED_TO_DONE,
+			"--task-id",
+			task.taskId,
+		];
+		placeTaskOnBoardColumnAndWriteState({
+			boardColumnId: "trash",
+			task: { ...task, taskIncarnationCreatedAtEpochMs: 1 },
+		});
+		expect(await runKanbanCli(command)).toMatchObject({
+			ok: false,
+			error: expect.stringContaining("任务实例已变化"),
+		});
+		const next = "6e235438-31de-4c46-adc3-cca1172c65ef";
+		placeTaskOnBoardColumnAndWriteState({
+			boardColumnId: "trash",
+			task: { ...task, pendingConfirmation: null, carriedForwardIntoDeploymentId: next },
+		});
+		const state = await readPostDeployVerificationStateSnapshot(true);
+		state.deploymentGroups[0].foldedAtIso = NOW_ISO;
+		state.deploymentGroups.push({
+			...state.deploymentGroups[0],
+			deploymentId: next,
+			foldedAtIso: null,
+			tasks: [{ ...task, verifiedAt: NOW_ISO, pendingConfirmation: null }],
+		});
+		writeFileSync(getPostDeployVerificationStatePath(), JSON.stringify(state));
+		expect(await runKanbanCli(command)).toMatchObject({ ok: true, alreadyClosed: true });
+		expect(fakeKanbanRuntimeObservedByCliRerun.markVerifiedAfterKanbanCliMovedItToDoneInputs).toEqual([]);
 	});
 
 	it("任务不在 Done 时仍照旧要求命令行给未勾项原因", async () => {

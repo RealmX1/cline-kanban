@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,7 @@ import type {
 	RuntimePostDeployVerificationTask,
 } from "../../../src/core/api-contract";
 import {
+	getAuthoredVerificationDefinitionsPath,
 	listAuthoredVerificationDefinitions,
 	materializeAuthoredVerificationItemsForTask,
 	upsertAuthoredVerificationDefinition,
@@ -38,6 +39,7 @@ import {
 } from "../../../src/deployment/post-deploy-verification-state";
 import type { TaskDeploymentAttributionComputation } from "../../../src/deployment/task-deployment-attribution-from-commit-integration-provenance";
 import { ensureVerificationAssetsDir } from "../../../src/deployment/verification-assets";
+import { reconcileVerificationExecutionAttempts } from "../../../src/deployment/verification-execution-recovery";
 import type * as PostDeployVerificationClosedIntoDoneWithUncheckedItemsReasonedObservationRecordingModule from "../../../src/inter-work-unit-relation-ledger/post-deploy-verification-closed-into-done-with-unchecked-items-reasoned-observation-recording";
 import type * as PostDeployVerificationPassedObservationRecordingModule from "../../../src/inter-work-unit-relation-ledger/post-deploy-verification-passed-observation-recording";
 import { createTempDir } from "../../utilities/temp-dir";
@@ -812,6 +814,201 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 			nowIso: NOW_ISO,
 		});
 
+	it("授权关键文件损坏时拒绝本次操作，保留原件供恢复", async () => {
+		writeActiveGroup([buildTask("t1", [buildItem("a", true)])]);
+		for (const file of [getAuthoredVerificationDefinitionsPath(), getPostDeployVerificationStatePath()]) {
+			writeFileSync(file, "{");
+			await expect(authorizeWithoutClosureReasons("t1")).rejects.toThrow();
+			if (file === getPostDeployVerificationStatePath())
+				await expect(reconcileVerificationExecutionAttempts()).rejects.toThrow();
+			expect(readFileSync(file, "utf8")).toBe("{");
+		}
+	});
+
+	it("在 Backlog 创建后才进入 Validation 的卡重复核对应仍受门禁", async () => {
+		const deploymentId = writeActiveGroup([]);
+		const currentBoardTasks = [
+			{
+				taskId: "t1",
+				columnId: "review" as const,
+				taskIncarnationCreatedAtEpochMs: 1,
+				columnChanges: [
+					{ columnId: "backlog" as const, occurredAt: Date.parse(NOW_ISO) + 1 },
+					{ columnId: "validation" as const, occurredAt: Date.parse(NOW_ISO) + 2 },
+				],
+			},
+		];
+		for (let i = 0; i < 2; i++)
+			await reconcileGroup({ workspaceId: WORKSPACE_ID, deploymentId, nowIso: NOW_ISO, currentBoardTasks });
+		expect(readTask("t1")?.droppedReason).toBeNull();
+	});
+
+	it("未查询状态时新进 Validation 的卡也须核对", async () => {
+		writeActiveGroup([]);
+		expect(await authorizeWithoutClosureReasons("late")).toMatchObject({
+			postDeployVerificationDoneEntryGateDecision:
+				"move_into_done_rejected_because_unchecked_items_lack_closure_reasons",
+		});
+		expect(readTask("late")?.inclusionReason).toBe("validation_column");
+	});
+
+	it("普通确认 token 不能冻结已修改的脚本定义", async () => {
+		const verificationId = randomUUID();
+		const assets = await ensureVerificationAssetsDir(verificationId);
+		const definition = {
+			verificationId,
+			workspaceId: WORKSPACE_ID,
+			taskId: "t1",
+			kind: "automated_script" as const,
+			label: "验证脚本",
+			guidance: null,
+			createdAtIso: NOW_ISO,
+			script: { entrypoint: "run.js", interpreter: "node" as const, timeoutMs: 60000 },
+			cleanup: { mode: "automatic" as const, assetsDir: null, manualSteps: [] },
+		};
+		await upsertAuthoredVerificationDefinition(definition, NOW_ISO);
+		const [item] = await materializeAuthoredVerificationItemsForTask(WORKSPACE_ID, "t1", NOW_ISO);
+		writeActiveGroup([
+			{
+				...buildTask("t1", [{ ...item, checked: true }]),
+				pendingConfirmation: {
+					token: randomUUID(),
+					expiresAtIso: FIFTEEN_MINUTES_AFTER_NOW_ISO,
+					requiredAcknowledgements: [],
+					columnIdAtIssuance: "validation",
+				},
+			},
+		]);
+		await upsertAuthoredVerificationDefinition(
+			{ ...definition, script: { ...definition.script, entrypoint: "new.js" } },
+			NOW_ISO,
+		);
+		rmSync(assets, { recursive: true });
+		await expect(authorizeWithoutClosureReasons("t1")).rejects.toThrow("资产目录不可用");
+		await ensureVerificationAssetsDir(verificationId);
+		const path = getAuthoredVerificationDefinitionsPath();
+		const file = JSON.parse(readFileSync(path, "utf8"));
+		delete file.definitions[0].authoredVerificationDefinitionRegistrationId;
+		writeFileSync(path, JSON.stringify(file));
+		expect(await authorizeWithoutClosureReasons("t1")).toMatchObject({
+			postDeployVerificationDoneEntryGateDecision:
+				"move_into_done_rejected_because_unchecked_items_lack_closure_reasons",
+		});
+		expect(readTask("t1")?.checklist[0].checked).toBe(false);
+		const registrationId = readTask("t1")?.checklist[0].authoredVerificationDefinitionRegistrationId;
+		expect(registrationId).toBeTruthy();
+		expect(JSON.parse(readFileSync(path, "utf8")).definitions[0].authoredVerificationDefinitionRegistrationId).toBe(
+			registrationId,
+		);
+	});
+
+	it.each([true, false])("预读后才补入旧组的任务也要搬走在途授权（预读候选包含任务 %s）", async (included) => {
+		const old = writeActiveGroup([]);
+		const next = randomUUID();
+		const assembled = buildTask("late", [buildItem("x", false)]);
+		await authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone({
+			workspaceId: WORKSPACE_ID,
+			taskId: "late",
+			boardColumnIdOfTaskCardBeforeMove: "validation",
+			postDeployVerificationDoneEntryClosure: {
+				closureReasonAppliedToRemainingUncheckedChecklistItems: {
+					uncheckedChecklistItemClosureReasonCode: "manual_reproduction_cost_exceeds_verification_value",
+				},
+			},
+			postDeployVerificationCompletionPath: DONE_ENTRY_GATE_COMPLETION_PATH,
+			nowIso: NOW_ISO,
+		});
+		await createDeploymentGroup(
+			{
+				deploymentId: next,
+				workspaceId: WORKSPACE_ID,
+				deployedSourceCommit: "c".repeat(40),
+				previousDeployedSourceCommit: "b".repeat(40),
+				sourceCheckoutPath: sandbox.path,
+				packageVersion: "test",
+				tasks: included ? [assembled] : [],
+				loadCurrentBoardTasks: async () => [{ taskId: "late", columnId: "validation" }],
+				previousActiveGroupDeploymentIdObservedByUnlockedPreReadByCarriedForwardTaskId: new Map(),
+			},
+			NEW_DEPLOYMENT_RECORDED_AT_ISO,
+		);
+		expect(readTaskInDeployment(old, "late")?.doneEntryClosureAuthorizationInFlight).toBeNull();
+		expect(readTaskInDeployment(next, "late")?.doneEntryClosureAuthorizationInFlight).toBeTruthy();
+		expect(
+			await finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone({
+				workspaceId: WORKSPACE_ID,
+				taskId: "late",
+				nowIso: NEW_DEPLOYMENT_RECORDED_AT_ISO,
+			}),
+		).toBe("closed_into_done_with_unchecked_items_reasoned");
+	});
+
+	it("部署时间不可解析时不能追认旧实例证据", async () => {
+		writeActiveGroup([buildTask("bad", [buildItem("checked", true)])]);
+		const path = getPostDeployVerificationStatePath();
+		const file = JSON.parse(readFileSync(path, "utf8"));
+		file.deploymentGroups[0].deployedAtIso = "invalid";
+		writeFileSync(path, JSON.stringify(file));
+		await expect(authorizeWithoutClosureReasons("bad")).rejects.toThrow("部署时间无效");
+	});
+	it("CLI 补记优先使用实际门禁授权，不替换为更早的转观察原因", async () => {
+		const task = buildTask("late", [buildItem("item", false)]);
+		task.pendingConfirmation = buildKanbanCliInFlightCompletionRecord({
+			expiresAtIso: FIFTEEN_MINUTES_AFTER_NOW_ISO,
+			confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag: false,
+		});
+		const deploymentId = writeActiveGroup([task]);
+		await authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone({
+			workspaceId: WORKSPACE_ID,
+			taskId: "late",
+			boardColumnIdOfTaskCardBeforeMove: "review",
+			postDeployVerificationDoneEntryClosure: {
+				confirmedAcknowledgements: ["skip_validation"],
+				closureReasonAppliedToRemainingUncheckedChecklistItems: {
+					uncheckedChecklistItemClosureReasonCode: "manual_reproduction_cost_exceeds_verification_value",
+				},
+			},
+			postDeployVerificationCompletionPath: DONE_ENTRY_GATE_COMPLETION_PATH,
+			nowIso: NOW_ISO,
+		});
+		const marked = await markTaskVerified(
+			deploymentId,
+			"late",
+			NOW_ISO,
+			undefined,
+			[
+				{
+					checklistItemId: "item",
+					uncheckedChecklistItemClosureReasonCode:
+						"trigger_condition_random_or_rare_so_deferred_to_natural_usage_observation",
+				},
+			],
+			async () => [{ taskId: "late", columnId: "trash" }],
+		);
+		expect(marked.task?.postDeployVerificationClosure).toMatchObject({
+			deferredNaturalUsageObservationRecordIds: [],
+			confirmedAcknowledgements: ["skip_validation"],
+			uncheckedChecklistItemClosureReasons: [
+				{ uncheckedChecklistItemClosureReasonCode: "manual_reproduction_cost_exceeds_verification_value" },
+			],
+		});
+	});
+	it("无 createdAt 的旧记录不可把勾选传给部署后创建的同号卡", async () => {
+		writeActiveGroup([buildTask("old", [buildItem("checked", true)])]);
+		const result = await authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone({
+			workspaceId: WORKSPACE_ID,
+			taskId: "old",
+			taskIncarnationCreatedAtEpochMs: Date.parse(NOW_ISO) + 1,
+			boardColumnIdOfTaskCardBeforeMove: "validation",
+			postDeployVerificationDoneEntryClosure: undefined,
+			postDeployVerificationCompletionPath: DONE_ENTRY_GATE_COMPLETION_PATH,
+			nowIso: NEW_DEPLOYMENT_RECORDED_AT_ISO,
+		});
+		expect(result.postDeployVerificationDoneEntryGateDecision).toBe(
+			"move_into_done_rejected_because_unchecked_items_lack_closure_reasons",
+		);
+	});
+
 	it("竞态一：授权写在旧组之后 record 建了新组——授权与锁内勾选进度随延续进活跃组，对账不误标 moved_out_manually，finalize 在活跃组结案", async () => {
 		const previousDeploymentId = writeActiveGroup([
 			buildTask("t1", [buildItem("manual:a", false, { source: "custom" })]),
@@ -955,7 +1152,7 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 			previousDeploymentId,
 			"t1",
 			{
-				token: "cli-in-flight-completion-token",
+				token: randomUUID(),
 				expiresAtIso: "2026-10-11T12:15:00.000Z",
 				requiredAcknowledgements: [],
 				columnIdAtIssuance: "validation",
@@ -995,6 +1192,7 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 	});
 
 	it("面板发的待确认 token 随延续进活跃组；用旧 deploymentId confirm 时沿延续链在活跃组副本上消费并结案", async () => {
+		const confirmationToken = randomUUID();
 		const previousDeploymentId = writeActiveGroup([buildTask("t1", [buildItem("authored:a", true)])]);
 		const newDeploymentId = randomUUID();
 		const tasksAssembledFromUnlockedPreRead = assembleCarriedForwardTasksFromUnlockedPreRead(
@@ -1008,7 +1206,7 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 			previousDeploymentId,
 			"t1",
 			{
-				token: "web-panel-token",
+				token: confirmationToken,
 				expiresAtIso: "2026-10-11T12:15:00.000Z",
 				requiredAcknowledgements: [],
 				columnIdAtIssuance: "validation",
@@ -1024,7 +1222,7 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 		const consumed = await consumePendingConfirmationAndMarkVerified(
 			previousDeploymentId,
 			"t1",
-			"web-panel-token",
+			confirmationToken,
 			NEW_DEPLOYMENT_RECORDED_AT_ISO,
 		);
 		expect(consumed).toMatchObject({ ok: true });

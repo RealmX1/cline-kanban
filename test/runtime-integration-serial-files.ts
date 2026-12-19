@@ -60,6 +60,7 @@ export const RUNTIME_INTEGRATION_SERIAL_FILES: readonly string[] = [
 	"test/integration/pending-user-decision-answer-confirmation-browser-runtime-restart.integration.test.ts",
 	"test/integration/pending-user-decision-answer-draft-browser-runtime-restart.integration.test.ts",
 	"test/integration/permanently-deleted-task-history-real-browser.integration.test.ts",
+	"test/integration/post-deploy-verification-without-browser-packaged-runtime.integration.test.ts",
 	"test/integration/project-visual-identity-packaged-browser.integration.test.ts",
 	"test/integration/prompt-draft-usage-and-commands-real-browser.integration.test.ts",
 	"test/integration/provenance-unchanged-write-count-benchmark.integration.test.ts",
