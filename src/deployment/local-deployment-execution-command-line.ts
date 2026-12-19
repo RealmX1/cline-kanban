@@ -378,6 +378,7 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 				executionId = frozen.request.executionId;
 				requestSha256 = frozen.requestSha256;
 				if (!existsSync(join(directory, "local-deployment-execution.json"))) {
+					await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 					const targetBudget = await readLocalDeploymentTargetStageRecoveryBudget(
 						frozen.request,
 						"candidate_bootstrap",

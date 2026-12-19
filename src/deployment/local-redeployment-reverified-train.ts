@@ -1,9 +1,14 @@
 import { existsSync } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { readPlatformMainlineTrainStateDetailed } from "../mainline-test-train/mainline-test-train-watermark-store";
 import {
+	mainlineTrainStageNameSchema,
+	readMainlineTrainRunRecordDetailed,
+	resolveMainlineTestTrainRepoStateDirectory,
+} from "../mainline-test-train/mainline-test-train-watermark-store";
+import {
+	computeValidationRuntimeEnvironment,
 	evaluateSharedValidationReceiptSafetyGate,
 	isSharedValidationReceiptsEnabled,
 	lookupLatestConclusiveSharedValidationReceipt,
@@ -39,27 +44,90 @@ async function readOriginal(path: string) {
 	return readLocalRedeploymentJson(path);
 }
 
-// 列车复用整树收据时不重新签发。只有同环境、同提交的成功列车明确消费了它才算复验。
-async function trainReusedReceipt({ receipt, receiptPath }: VerifiedSharedValidationReceiptMatch) {
-	const state = await readPlatformMainlineTrainStateDetailed({
-		gitCommonDirectory: receipt.gitCommonDirectory,
-		baseRef: "main",
-		platformKey: receipt.environment.platformKey,
+// 旧提交的完整列车可能不会再推进水位。按实际运行记录关联收据，不能只看当前槽位。
+// 列车记录用 root 依赖指纹，root-tests 收据的 root + web 指纹另由共享收据库核验。
+async function completedTrainChecks(repositoryPath: string, commit: string, treeOid: string) {
+	const gitCommonDirectory = resolveGitCommonDirectory(repositoryPath);
+	const environment = computeValidationRuntimeEnvironment(repositoryPath, { dependencyScope: "root" });
+	const directory = join(resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory }), "runs");
+	const checks: Array<{ path: string; runId: string; reused: boolean; concludedAt: number }> = [];
+	let blockedThrough = Number.NEGATIVE_INFINITY;
+	const files = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return [];
+		throw error;
 	});
-	if (state.latestRun?.kind !== "valid") return false;
-	const run = state.latestRun.value;
-	const stage = run.stages.find((entry) => entry.stage === "root-tests");
-	return (
-		(run.status === "passed" || run.status === "already_green") &&
-		run.targetCommitSha === receipt.commitSha &&
-		run.targetTreeOid === receipt.treeOid &&
-		run.environmentKeySha256 === receipt.environment.environmentKeySha256 &&
-		Date.parse(run.concludedAtIso) >= Date.parse(receipt.concludedAtIso) &&
-		stage?.status === "reused" &&
-		stage.exitCode === 0 &&
-		stage.receiptPath === receiptPath &&
-		run.receiptPaths["root-tests"] === receiptPath
-	);
+	for (const file of files) {
+		if (!file.name.endsWith(".json") || file.name.endsWith(".telemetry.json")) continue;
+		const record = file.isFile()
+			? await readMainlineTrainRunRecordDetailed({
+					gitCommonDirectory,
+					runId: file.name.slice(0, -5),
+				})
+			: null;
+		if (record?.kind !== "valid") {
+			// 身份和结论都无法核验的记录不能默认为旧记录。
+			blockedThrough = Math.max(blockedThrough, (await lstat(join(directory, file.name))).mtimeMs);
+			continue;
+		}
+		const run = record.value;
+		if (
+			run.baseRef !== "main" ||
+			run.platformKey !== environment.platformKey ||
+			run.targetCommitSha !== commit ||
+			run.targetTreeOid !== treeOid ||
+			run.environmentKeySha256 !== environment.environmentKeySha256
+		)
+			continue;
+		const concludedAt = Date.parse(run.concludedAtIso);
+		if (!Number.isFinite(concludedAt)) return () => false;
+		// 浏览器验收等阶段也能让整趟列车失败，root-tests 桶中不一定有对应红灯。
+		if (run.status === "failed") {
+			blockedThrough = Math.max(blockedThrough, concludedAt);
+			continue;
+		}
+		if (
+			(run.status !== "passed" && run.status !== "already_green") ||
+			run.stages.length !== mainlineTrainStageNameSchema.options.length ||
+			!mainlineTrainStageNameSchema.options.every((name) =>
+				run.stages.some(
+					(entry) =>
+						entry.stage === name &&
+						(entry.status === "passed" || entry.status === "reused") &&
+						entry.exitCode === 0,
+				),
+			)
+		)
+			continue;
+		const root = run.stages.find((entry) => entry.stage === "root-tests");
+		if (!root?.receiptPath || root.receiptPath !== run.receiptPaths["root-tests"]) continue;
+		const path = await realpath(root.receiptPath).catch(() => null);
+		if (!path) continue;
+		checks.push({
+			path,
+			runId: run.runId,
+			reused: root.status === "reused",
+			concludedAt,
+		});
+	}
+	return ({ receiptPath, receipt }: VerifiedSharedValidationReceiptMatch) =>
+		receipt.commitSha === commit &&
+		checks.some(
+			(check) =>
+				check.concludedAt > blockedThrough &&
+				check.path === receiptPath &&
+				check.concludedAt >= Date.parse(receipt.concludedAtIso) &&
+				(check.reused || (receipt.producerKind === "mainline-test-train" && receipt.producerRunId === check.runId)),
+		);
+}
+
+function recoveryBinding({ request }: FrozenLocalRedeploymentRequest) {
+	return JSON.stringify({
+		...request,
+		executionId: undefined,
+		candidateSourceCommit: undefined,
+		previousDeploymentExecution: undefined,
+		sourceValidationEvidenceFilePaths: undefined,
+	});
 }
 
 // 快验通过后、构建之前，恰好收到列车整树失败收据。仅在同一提交重新跑绿时允许重新准备。
@@ -100,8 +168,7 @@ export async function observeReverifiedTrain(
 		!frozen.owner ||
 		prior.owner.conversationSessionId !== frozen.owner.conversationSessionId ||
 		prior.request.sourceValidationProfile !== "fast_then_background" ||
-		prior.request.sourceCheckoutPath !== frozen.request.sourceCheckoutPath ||
-		prior.request.deploymentNodeBinaryPath !== frozen.request.deploymentNodeBinaryPath
+		recoveryBinding(prior) !== recoveryBinding(frozen)
 	)
 		return null;
 	const commit = prior.request.candidateSourceCommit;
@@ -154,21 +221,13 @@ export async function observeReverifiedTrain(
 		.parse(await readOriginal(join(priorDirectory, "full-runtime-validation", report)));
 	const receiptPath = full.sourceValidationCheckResults[0].evidencePath;
 	if (original.error !== String(new LocalRedeploymentFullValidationFailure(stage, receiptPath))) return null;
-	const query = {
+	const latest = await lookupLatestConclusiveSharedValidationReceipt({
 		repositoryPath,
 		commitRef: commit,
 		subtreeScope: "full-tree",
 		suiteScope,
-	} as const;
-	let latest = await lookupLatestConclusiveSharedValidationReceipt(query);
-	if (latest?.status !== "passed") return null;
-	if (latest.match.receipt.producerKind !== "mainline-test-train" && !(await trainReusedReceipt(latest.match))) {
-		// 后续未被列车采用的手动绿灯不遮蔽已有的列车绿灯，也绝不能越过更新的红灯。
-		latest = await lookupLatestConclusiveSharedValidationReceipt({
-			...query,
-			requiredPassingProducer: "mainline-test-train",
-		});
-	}
+		acceptPassedReceipt: await completedTrainChecks(repositoryPath, commit, fast.treeOid),
+	});
 	if (latest?.status !== "passed") return null;
 	const green = latest.match.receipt;
 	if (
@@ -188,7 +247,7 @@ export async function observeReverifiedTrain(
 	});
 	if (
 		!failed ||
-		failed.receiptPath !== receiptPath ||
+		failed.receiptPath !== (await realpath(receiptPath)) ||
 		!full.availableSourceValidationChecks.some(
 			(check) =>
 				check.status === "failed" &&

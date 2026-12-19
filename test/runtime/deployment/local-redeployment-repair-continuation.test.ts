@@ -32,10 +32,11 @@ import {
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "../../../src/deployment/local-redeployment-standard-execution";
 import {
+	mainlineTrainStageNameSchema,
 	writeMainlineTrainRunRecord,
-	writePlatformMainlineTrainWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
+	computeValidationRuntimeEnvironment,
 	findActiveOptInRootTestEnvironmentVariables,
 	recordSharedValidationReceipt,
 } from "../../../src/validation-cache/shared-validation-receipt-store";
@@ -121,7 +122,9 @@ describe("部署修复分支接续", () => {
 		for (const key of findActiveOptInRootTestEnvironmentVariables()) vi.stubEnv(key, undefined);
 		vi.stubEnv("HOME", f.fixture.isolatedHomeDirectoryPath);
 		vi.stubEnv("KANBAN_SHARED_VALIDATION_RECEIPTS", "1");
-		vi.stubEnv("KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR", join(root, "receipts"));
+		await mkdir(join(root, "store"));
+		await symlink(join(root, "store"), join(root, "store-alias"), "dir");
+		vi.stubEnv("KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR", join(root, "store-alias", "receipts"));
 		onTestFinished(() => {
 			vi.unstubAllEnvs();
 		});
@@ -159,12 +162,58 @@ describe("部署修复分支接续", () => {
 			isolatedWorktreeParentDirectoryPath: parent,
 		});
 		const sourceCheckoutPath = await realpath(worktreePath);
-		const receipt = (
+		const rootEnvironment = computeValidationRuntimeEnvironment(sourceCheckoutPath, { dependencyScope: "root" });
+		const recordTrain = (
+			result: Awaited<ReturnType<typeof recordSharedValidationReceipt>>,
+			runId: string,
+			{ partial = false, environmentKeySha256 = rootEnvironment.environmentKeySha256, failedAt = 0 } = {},
+		) => {
+			const { receipt, receiptPath } = result;
+			const { gitCommonDirectory, treeOid, commitSha } = receipt;
+			const stages = mainlineTrainStageNameSchema.options.filter((name) => !partial || name === "root-tests");
+			return writeMainlineTrainRunRecord({
+				gitCommonDirectory,
+				record: {
+					gitCommonDirectory,
+					runId,
+					schemaVersion: 1,
+					baseRef: "main",
+					platformKey: rootEnvironment.platformKey,
+					environmentKeySha256,
+					status: failedAt ? "failed" : "passed",
+					startedAtIso: receipt.startedAtIso,
+					concludedAtIso: failedAt ? new Date(failedAt).toISOString() : receipt.concludedAtIso,
+					targetCommitSha: commitSha,
+					targetTreeOid: treeOid,
+					previousWatermarkCommitSha: null,
+					batchedCommitShas: [commitSha],
+					stages: stages.map((stage) => ({
+						stage,
+						status:
+							failedAt && stage === "packaged-browser-acceptance"
+								? "failed"
+								: stage === "root-tests" && runId !== receipt.producerRunId
+									? "reused"
+									: "passed",
+						durationMs: 0,
+						exitCode: failedAt && stage === "packaged-browser-acceptance" ? 1 : 0,
+						receiptPath: stage === "root-tests" ? receiptPath : null,
+						failingTestFiles: [],
+						errorSummary: null,
+					})),
+					failingTestFiles: [],
+					receiptPaths: { "root-tests": receiptPath },
+					triageReportPath: null,
+				},
+			});
+		};
+		const receipt = async (
 			status: "failed" | "passed",
 			n: number,
 			producerKind: "mainline-test-train" | "manual-check" = "mainline-test-train",
-		) =>
-			recordSharedValidationReceipt({
+		) => {
+			const runId = `isolated-train-${n}`;
+			const result = await recordSharedValidationReceipt({
 				repositoryPath: sourceCheckoutPath,
 				subtreeScope: "full-tree",
 				suiteScope: "root-tests",
@@ -172,12 +221,15 @@ describe("部署修复分支接续", () => {
 				status,
 				exitCode: status === "passed" ? 0 : 1,
 				producerKind,
-				producerRunId: `isolated-train-${n}`,
+				producerRunId: runId,
 				startedAtIso: new Date(1000 * n).toISOString(),
 				concludedAtIso: new Date(1000 * n + 500).toISOString(),
 				stdoutContent: "isolated output",
 				stderrContent: "",
 			});
+			if (producerKind === "mainline-test-train" && status === "passed") await recordTrain(result, runId);
+			return result;
+		};
 		const red = await receipt("failed", 1);
 		const stage = "candidate_bootstrap" as const;
 		const error = `LocalRedeploymentQualityFailure: 已有相同候选的完整验证失败证据 ${red.receiptPath}`;
@@ -254,13 +306,16 @@ describe("部署修复分支接续", () => {
 			owner: currentOwner,
 		});
 		const observe = () => observeStandardLocalRedeploymentRecoveryEvidence(directory);
+		const budget = await readLocalDeploymentTargetStageRecoveryBudget(current.request, stage);
+		if (!budget) throw new Error("首次部署未登记准备阶段预算");
+		const bound = await readFrozenLocalRedeploymentRequest(directory);
+		expect(await observeReverifiedTrain(directory, bound, budget)).toBeNull();
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		await receipt("passed", 1.5);
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		await receipt("passed", 1.8, "manual-check");
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		const pass = await receipt("passed", 2);
-		const budget = await readLocalDeploymentTargetStageRecoveryBudget(current.request, stage);
 		const proof = await observe();
 		expect(proof.recoveryEvidenceReady).toBe(true);
 		// 只读观察与监督器派发必须得到相同证据，测试范围覆盖开关仍然阻断。
@@ -270,11 +325,17 @@ describe("部署修复分支接续", () => {
 		vi.stubEnv("RUN_PACKAGED_TESTS", "1");
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		vi.stubEnv("RUN_PACKAGED_TESTS", undefined);
-		if (!budget) throw new Error("首次部署未登记准备阶段预算");
-		const bound = await readFrozenLocalRedeploymentRequest(directory);
 		const withRequest = (overrides: Partial<typeof next>) =>
 			observeReverifiedTrain(directory, { ...bound, request: { ...next, ...overrides } }, budget);
 		expect(await withRequest({ previousDeploymentExecution: undefined })).toBeNull();
+		expect(await withRequest({ serviceLaunch: { command: ["other"] } })).toBeNull();
+		expect(await withRequest({ authorization: { ...next.authorization, sourceReference: "other" } })).toBeNull();
+		expect(
+			await withRequest({
+				packagedBrowserAcceptancePolicy: { allowHeadlessProtocolFallbackWhenLayerAReused: true },
+			}),
+		).toBeNull();
+		expect(await withRequest({ sourceValidationEvidenceFilePaths: [join(root, "new-proof")] })).toEqual(proof);
 		expect(await withRequest({ candidateSourceCommit: request.candidateSourceCommit })).toEqual(proof);
 		const unrelated = f.repository.runGit(["commit-tree", original.treeOid, "-m", "无关根提交"]).stdout.trim();
 		await expect(withRequest({ candidateSourceCommit: unrelated })).rejects.toMatchObject({ code: 1 });
@@ -323,52 +384,24 @@ describe("部署修复分支接续", () => {
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		const manual = await receipt("passed", 5, "manual-check");
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
-		const { gitCommonDirectory, environment, treeOid, commitSha } = manual.receipt;
-		const slot = { gitCommonDirectory, baseRef: "main", platformKey: environment.platformKey };
 		const runId = randomUUID();
-		const concludedAtIso = new Date(5900).toISOString();
-		const recordReuse = (receiptPath: string) =>
-			writeMainlineTrainRunRecord({
-				gitCommonDirectory,
-				record: {
-					...slot,
-					runId,
-					schemaVersion: 1,
-					status: "passed",
-					startedAtIso: new Date(5600).toISOString(),
-					concludedAtIso,
-					environmentKeySha256: environment.environmentKeySha256,
-					targetCommitSha: commitSha,
-					targetTreeOid: treeOid,
-					previousWatermarkCommitSha: null,
-					batchedCommitShas: [commitSha],
-					stages: [
-						{
-							stage: "root-tests",
-							status: "reused",
-							durationMs: 0,
-							exitCode: 0,
-							receiptPath,
-							failingTestFiles: [],
-							errorSummary: null,
-						},
-					],
-					failingTestFiles: [],
-					receiptPaths: { "root-tests": receiptPath },
-					triageReportPath: null,
-				},
-			});
-		await recordReuse(pass.receiptPath);
-		await writePlatformMainlineTrainWatermark({
-			...slot,
-			watermark: null,
-			latestRunId: runId,
-			updatedAtIso: concludedAtIso,
-		});
+		await recordTrain(manual, runId, { partial: true });
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
-		await recordReuse(manual.receiptPath);
-		expect((await observe()).recoveryEvidenceReady).toBe(true);
+		expect(manual.receipt.environment.environmentKeySha256).not.toEqual(rootEnvironment.environmentKeySha256);
+		await recordTrain(manual, runId, { environmentKeySha256: manual.receipt.environment.environmentKeySha256 });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		const runPath = await recordTrain(manual, runId);
+		await writeFile(runPath.replace(/\.json$/, ".telemetry.json"), "{");
+		const reused = await observe();
+		expect(reused.recoveryEvidenceReady).toBe(true);
+		await receipt("passed", 5.25, "manual-check");
+		expect(await observe()).toEqual(reused);
+		const laterRun = await recordTrain(manual, randomUUID(), { failedAt: 5900 });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
 		await receipt("passed", 6);
+		await writeFile(laterRun, "{");
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await unlink(laterRun);
 		const ready = await observe();
 		expect(ready.recoveryEvidenceReady).toBe(true);
 		const retry = {
