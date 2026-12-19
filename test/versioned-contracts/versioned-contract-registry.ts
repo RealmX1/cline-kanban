@@ -449,6 +449,23 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		// 「原话与决定」的本机记录：目录布局和每一类只追加记录的形状。
+		versionConstant: "USER_INTENT_RECORDS_FORMAT_VERSION",
+		sources: [
+			{ file: "src/user-intent-records/records-storage.ts", roots: ["recordsPaths"] },
+			{
+				file: "src/user-intent-records/utterance-index.ts",
+				roots: ["utteranceRecordSchema", "utteranceRetractionRecordSchema"],
+			},
+			{ file: "src/user-intent-records/decision-ledger.ts", roots: ["decisionChangeRecordSchema"] },
+			{ file: "src/user-intent-records/task-decision-dependencies.ts", roots: ["dependencyRecordSchema"] },
+			{ file: "src/user-intent-records/revision-notifications.ts", roots: ["notificationRecordSchema"] },
+			{ file: "src/user-intent-records/pending-items.ts", roots: ["pendingItemRecordSchema"] },
+			{ file: "src/user-intent-records/utterance-collector.ts", roots: ["UtteranceCoverageFile"] },
+			{ file: "src/user-intent-records/utterance-collection.ts", roots: ["UtteranceExclusionReason"] },
+		],
+	},
+	{
 		versionConstant: "INCREMENTAL_LEDGER_SCHEMA_VERSION",
 		sources: [
 			{ file: "src/validation-cache/incremental-full-suite-ledger.ts", roots: ["incrementalFullSuiteLedgerSchema"] },
