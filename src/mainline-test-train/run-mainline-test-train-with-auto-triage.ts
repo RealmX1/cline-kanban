@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import {
@@ -22,6 +21,7 @@ import {
 	type RunMainlineTestTrainResult,
 	runMainlineTestTrain,
 } from "./mainline-test-train-runner";
+import { assessTrainFailure } from "./train-failure-assessment";
 
 export type CanonicalWorkspaceResolution =
 	| { status: "found"; workspace: { workspaceId: string; repoPath: string; statePath: string } }
@@ -42,6 +42,7 @@ export interface RunMainlineTestTrainWithAutoTriageOptions {
 	deploymentCandidateCheckoutPath?: string;
 	workspaceId?: string | null;
 	autoTriage?: boolean;
+	retryTarget?: string;
 	resourcePriority?: "normal" | "train_recovery";
 	onLockAcquiredTargetResolved?: (context: {
 		runId: string;
@@ -230,6 +231,7 @@ export async function runMainlineTestTrainWithAutoTriage(
 		targetCommitRef: options.targetCommitRef,
 		deploymentCandidateCheckoutPath: options.deploymentCandidateCheckoutPath,
 		resourcePriority: options.resourcePriority,
+		retryTarget: options.retryTarget,
 		onLockAcquiredTargetResolved: options.onLockAcquiredTargetResolved,
 		stateRootDirectory: options.stateRootDirectory,
 		receiptStoreRootDirectory: options.receiptStoreRootDirectory,
@@ -259,6 +261,16 @@ export async function runMainlineTestTrainWithAutoTriage(
 			: undefined,
 	});
 
+	if (autoTriage && result.outcome === "failed" && !result.superseded && !options.stageExecutor) {
+		await assessTrainFailure({
+			repositoryPath: repoRoot,
+			runRecord: result.runRecord,
+			env,
+			stateRootDirectory: options.stateRootDirectory,
+			completeCoverage: result.completeCoverage,
+			webEnvironmentKeySha256: result.webEnvironmentKeySha256,
+		}).catch(() => null);
+	}
 	return {
 		result,
 		triage: triageOutput,

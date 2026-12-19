@@ -5,6 +5,7 @@ import ts from "typescript";
 import { z } from "zod";
 import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration-serial-files";
+import type { ConditionalTrainDecision } from "../cross-device-sync/train-integration";
 import {
 	isPureUnconsumedMarkdownDoc,
 	isWebUiBrowserSubsetOnlySeed,
@@ -14,8 +15,11 @@ import {
 	WEB_UI_SHARED_CONFIG_TRIGGER_FILES,
 	WEB_UI_SHARED_SOURCE_FILES,
 } from "../validation-cache/shared-validation-receipt-store";
+import type { MonitorAiTriageAndAttributionReport } from "./mainline-failure-triage-and-attribution";
 import { type MainlineHealthAssessment, redRecoveryPolicySchema } from "./mainline-test-train-health-and-reverify";
 import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-test-train-watermark-store";
+import { isReviewedPresentationTest } from "./train-conditional-scope";
+import { type FailureExecutionEvidence, matchesFailureDecision } from "./train-failure-assessment";
 
 const SERIAL_INTEGRATION_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
 
@@ -58,19 +62,8 @@ export const DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS: readonly string[] = [
 
 export const idleDispatchPolicySchema = z.object({
 	enabled: z.boolean().default(true),
-	maxRunningTasks: z.number().int().nonnegative().default(2),
-	maxNormalizedLoad1m: z.number().positive().default(0.35),
-	maxNormalizedLoad5m: z.number().positive().default(0.4),
-	minCpuIdlePercent: z.number().min(0).max(100).default(65),
-	cpuSampleDurationMs: z.number().int().min(0).max(10_000).default(1500),
-	requireHostTestGateIdle: z.boolean().default(true),
 	skipDocsOnlyDelta: z.boolean().default(true),
-	minFirstParentCommitsForNormalDispatch: z.number().int().positive().default(2),
-	minCodeChangedFilesForNormalDispatch: z.number().int().positive().default(3),
-	minCodeChangedLinesForNormalDispatch: z.number().int().positive().default(40),
 	nonCodePathGlobs: z.array(z.string()).default([...DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS]),
-	urgentBacklogMinCommits: z.number().int().positive().default(8),
-	urgentBacklogMaxNormalizedLoad1m: z.number().positive().default(0.85),
 	launchdStartIntervalSeconds: z.number().int().min(60).default(300),
 });
 export type IdleDispatchPolicy = z.infer<typeof idleDispatchPolicySchema>;
@@ -78,19 +71,8 @@ export type IdleDispatchPolicyInput = z.input<typeof idleDispatchPolicySchema>;
 
 export const DEFAULT_IDLE_DISPATCH_POLICY: Readonly<IdleDispatchPolicy> = {
 	enabled: true,
-	maxRunningTasks: 2,
-	maxNormalizedLoad1m: 0.35,
-	maxNormalizedLoad5m: 0.4,
-	minCpuIdlePercent: 65,
-	cpuSampleDurationMs: 1500,
-	requireHostTestGateIdle: true,
 	skipDocsOnlyDelta: true,
-	minFirstParentCommitsForNormalDispatch: 2,
-	minCodeChangedFilesForNormalDispatch: 3,
-	minCodeChangedLinesForNormalDispatch: 40,
 	nonCodePathGlobs: [...DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS],
-	urgentBacklogMinCommits: 8,
-	urgentBacklogMaxNormalizedLoad1m: 0.85,
 	launchdStartIntervalSeconds: 300,
 };
 
@@ -255,6 +237,10 @@ export interface BaseBranchSyncValidationPlanDocument {
 }
 
 export interface TrainProducerReadinessObservation {
+	trainOutage?: "stalled" | "environment_blocked" | "integrity" | null;
+	verifiedConditionalDecision?: ConditionalTrainDecision | null;
+	latestFailureExecution?: FailureExecutionEvidence | null;
+	latestTriageReport?: MonitorAiTriageAndAttributionReport | null;
 	platformKey: string;
 	osPlatform: string;
 	cpuArch: string;
@@ -298,6 +284,7 @@ export interface ValidationDimensionAssessment {
 			| "policy_disabled"
 			| "state_corrupted"
 			| "train_red"
+			| "train_unavailable"
 			| "stale_train_watermark"
 			| "no_producer_configured"
 			| "candidate_base_unresolved";
@@ -345,7 +332,21 @@ export interface RedPeriodShadowAssessment {
 	disqualifyingReasons: string[];
 }
 
+// 仅供外部执行器联调。无 commands，永不写入实际执行的 validation-plan.json。
+export interface ConditionalValidationPreview {
+	schemaVersion: 2;
+	requiredExecutorCapabilities: ["train_conditional_acceptance_v1"];
+	candidateBinding: ValidationPlanCandidateBinding;
+	preLandMainlineHealthGate: {
+		mode: "train_conditional_acceptance_v1";
+		platformKey: string;
+		decision: ConditionalTrainDecision;
+		requiredAffectedTests: string[];
+	};
+}
+
 export interface BaseBranchSyncValidationPlanDecision {
+	conditionalValidationPreview?: ConditionalValidationPreview;
 	route: ValidationRoutingRoute;
 	reasons: string[];
 	warnings: string[];
@@ -775,6 +776,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	const maxStaleHours = policy.maxStaleTrainAgeHours ?? 24;
 	const watermark = trainReadiness.watermark;
 	const latestRun = trainReadiness.latestRun;
+	const conditional = trainReadiness.verifiedConditionalDecision;
 	const producerAvailable = trainReadiness.launchdAgentLoaded || trainReadiness.allowBootstrapTrigger;
 
 	let dim1: ValidationDimensionAssessment["dimension1TrainOperational"];
@@ -808,11 +810,22 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 				? "检测到活跃列车锁但未检测到匹配当前仓库与基准分支的 launchd 代理，且调用方未指定 --allow-bootstrap-trigger（一次性列车不会消费落地后新增提交）；回落 inline_full_before_handback。"
 				: "未检测到匹配当前仓库与基准分支的已加载 launchd 代理，且调用方未指定 --allow-bootstrap-trigger；无法保证本卡落地推进基准分支后有人消费全量验证，回落 inline_full_before_handback。",
 		};
+	} else if (trainReadiness.trainOutage) {
+		dim1 = {
+			ok: false,
+			status: "train_unavailable",
+			detail: `列车持续不可用（${trainReadiness.trainOutage}）。交回前独立验证，恢复后重新规划。`,
+		};
+	} else if (conditional && latestRun?.status !== "failed") {
+		dim1 = {
+			ok: false,
+			status: "train_red",
+			detail: "同平台存在已核验的失败及限时采纳建议，外部复核门禁联调完成前保留全量验证。",
+		};
 	} else if (
 		latestRun?.status === "failed" &&
 		(!trainReadiness.allowDeferWhenTrainRed ||
-			(trainReadiness.mainlineHealth != null &&
-				!trainReadiness.mainlineHealth.unattributedOrInfraPending.verified0Of2Unattributed))
+			!trainReadiness.mainlineHealth?.unattributedOrInfraPending.verified0Of2Unattributed)
 	) {
 		// runner 每次运行都会更新 latestRunIdByPlatform，因此 latestRun.status === "failed" 即表明最新运行未回绿（即便同 commit 存在旧绿水位）；
 		// 在提供四维健康度时，即使调用方传入 --allow-defer-when-train-red，凡非严格认证的 0/2 窗口
@@ -853,13 +866,16 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		} else {
 			const watermarkAgeMs = Math.max(0, nowMs - parsedVerifiedAtMs);
 			const staleExceeded = watermarkAgeMs > maxStaleHours * 3_600_000;
-			if (watermarkBehindBase && staleExceeded) {
+			const ancestryIntact = trainReadiness.mainlineHealth?.greenWatermarkAndPendingCoverage.ancestryIntact;
+			if (watermarkBehindBase && (ancestryIntact === false || (staleExceeded && ancestryIntact !== true))) {
 				dim1 = {
 					ok: false,
 					status: "stale_train_watermark",
-					detail: `当前平台绿灯水位 ${watermark.lastGreenCommitSha.slice(0, 9)} 落后于 ${candidateBinding.baseRef}（${candidateBinding.fixedBaseCommitSha.slice(0, 9)}）且距上次成功验证已超过 ${maxStaleHours}h（verifiedAt=${watermark.verifiedAtIso}）；保守回落 inline_full_before_handback，请先运行 npm run train:run 刷新水位。`,
+					detail: "绿灯水位落后且无法核实提交祖先关系，交回前独立验证。",
 				};
 			} else {
+				if (watermarkBehindBase && staleExceeded)
+					warnings.push(`历史绿灯已超过 ${maxStaleHours}h，祖先关系完整，新增提交仍须列车补验。`);
 				dim1 = {
 					ok: true,
 					status: "ready_green",
@@ -1138,8 +1154,73 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		};
 	}
 
+	let conditionalValidationPreview: ConditionalValidationPreview | undefined;
+	if (
+		conditional &&
+		dim1.status === "train_red" &&
+		dim2.tier !== "high_blast_radius" &&
+		!highSemanticConflict &&
+		!requireFull &&
+		dim5.covered &&
+		candidateBinding.candidateHeadSha &&
+		candidateBinding.candidateTreeOid &&
+		!candidateBinding.worktreeDirty &&
+		conditional.targetCommitSha === candidateBinding.fixedBaseCommitSha &&
+		!conditional.revoked &&
+		conditional.issuedAtMs <= nowMs &&
+		conditional.expiresAtMs > nowMs &&
+		conditional.expiresAtMs - conditional.issuedAtMs <= 86_400_000 &&
+		conditional.failedTestFiles.length > 0 &&
+		changedFiles.length > 0 &&
+		conditional.failedTestFiles.every(isReviewedPresentationTest) &&
+		latestRun?.status !== "aborted" &&
+		(latestRun?.status !== "failed" ||
+			(latestRun.platformKey === trainReadiness.platformKey &&
+				latestRun.baseRef === candidateBinding.baseRef &&
+				matchesFailureDecision(
+					latestRun,
+					trainReadiness.latestTriageReport ?? null,
+					conditional,
+					trainReadiness.latestFailureExecution ?? null,
+				)))
+	) {
+		const safety = computeUnbudgetedSafetyImpactSet(affectedPlan, {
+			allLiveRootTestFiles: input.allLiveRootTestFiles,
+			repositoryRootPath: input.worktreeRootPath,
+			failedRunWebTestFiles: conditional.failedTestFiles.filter((path) => path.startsWith("web-ui/")),
+		});
+		const affected = new Set([
+			...safety.allImpactedTestFiles,
+			...changedFiles,
+			...(dim2.tier === "contract_fast_gate" ? contractFastGateRequiredTests : []),
+		]);
+		if (
+			!safety.unknown &&
+			!conditional.failedTestFiles.some((path) => affected.has(normalizeRepoRelativePath(path)))
+		) {
+			conditionalValidationPreview = {
+				schemaVersion: 2,
+				requiredExecutorCapabilities: ["train_conditional_acceptance_v1"],
+				candidateBinding,
+				preLandMainlineHealthGate: {
+					mode: "train_conditional_acceptance_v1",
+					platformKey: trainReadiness.platformKey,
+					decision: conditional,
+					requiredAffectedTests: [
+						...new Set([
+							...safety.allImpactedTestFiles,
+							...(dim2.tier === "contract_fast_gate" ? contractFastGateRequiredTests : []),
+						]),
+					].sort(),
+				},
+			};
+			warnings.push("存在限时条件采纳建议，仅供外部执行器联调。交回仍使用原验证计划。");
+		}
+	}
+
 	return {
 		route,
+		...(conditionalValidationPreview ? { conditionalValidationPreview } : {}),
 		reasons,
 		warnings,
 		trainBootstrapPending,

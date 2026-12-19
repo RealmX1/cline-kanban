@@ -88,6 +88,7 @@ import type {
 } from "../terminal/terminal-pty-process-handle";
 import { runGit } from "../workspace/git-utils";
 import { collectAllProjectsTaskGroupQuerySnapshot } from "./all-projects-task-group-query-snapshot";
+import { createMainlineTestTrainWarningMonitor } from "./mainline-test-train-warning-monitor";
 import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "./persisted-task-session-facts-cache-for-unloaded-projects";
 import { applyLiveSessionStateToProjectTaskCounts } from "./project-task-counts-live-session-overlay";
 import { inspectRuntimeProjectAvailability } from "./runtime-project-availability";
@@ -320,6 +321,7 @@ export interface WorkspaceRegistry {
 		taskCounts: RuntimeProjectTaskCounts;
 	}) => RuntimeProjectSummary;
 	buildWorkspaceStateSnapshot: (workspaceId: string, workspacePath: string) => Promise<RuntimeWorkspaceStateResponse>;
+	refreshMainlineTestTrainWarnings?: () => Promise<number>;
 	buildProjectsPayload: (preferredCurrentProjectId: string | null) => Promise<{
 		currentProjectId: string | null;
 		projects: RuntimeProjectSummary[];
@@ -460,6 +462,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 	const completeProjectSummaryBoardReadCache = createParsedPersistedJsonFileReadCache<RuntimeBoardData>();
 	const persistedTaskSessionFactsCacheForUnloadedProjects = createPersistedTaskSessionFactsCacheForUnloadedProjects();
 	const now = deps.now ?? Date.now;
+	const trainWarnings = createMainlineTestTrainWarningMonitor(now);
 	const terminalManagerLoadPromises = new Map<string, Promise<TerminalSessionManager>>();
 
 	const rememberWorkspace = (workspaceId: string, repoPath: string): void => {
@@ -932,6 +935,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 				projects.some((project) => project.workspaceId === preferredCurrentProjectId) &&
 				preferredCurrentProjectId) ||
 			fallbackProjectId;
+		trainWarnings.retainRegisteredProjects(new Set(projects.map((project) => project.repoPath)));
 		const projectSummaries = await Promise.all(
 			projects.map(async (project) => {
 				const availability = await getRuntimeProjectAvailabilityUsingCache(project.workspaceId, project.repoPath);
@@ -960,6 +964,10 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 				const published =
 					availability.status === "available" ? await recentPublicMainNotices(project.repoPath) : undefined;
 				if (published?.length) summary.recentPublicMainPublications = published;
+				if (availability.status === "available") {
+					const warnings = await trainWarnings.read(project.repoPath);
+					if (warnings.length) summary.mainlineTestTrainWarnings = warnings;
+				}
 				return summary;
 			}),
 		);
@@ -1090,6 +1098,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		disposeWorkspace,
 		summarizeProjectTaskCounts,
 		createProjectSummary: toProjectSummary,
+		refreshMainlineTestTrainWarnings: trainWarnings.refresh,
 		buildWorkspaceStateSnapshot,
 		buildProjectsPayload,
 		buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability,

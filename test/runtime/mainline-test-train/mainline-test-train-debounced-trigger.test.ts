@@ -600,6 +600,42 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(dispatched).toBe(1);
 	});
 
+	it("可信失败之后又中断，重发请求留在待办但下轮巡检须遵守退避", async () => {
+		const stateRootDirectory = createTempStateDir();
+		const output = makeTrainOutput("failed", COMMIT_A, TREE_A, "mixed");
+		if (!("runRecord" in output.result)) throw new Error("缺运行记录");
+		output.result.interrupted = true;
+		const record = output.result.runRecord;
+		let executions = 0;
+		const trigger = (forceRerunFailed: boolean) =>
+			runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				stateRootDirectory,
+				debounceSeconds: 0,
+				ignoreIdleGate: true,
+				forceRerunFailed,
+				deps: {
+					readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+					readRuntimeEnvironment: () => ({
+						platformKey: "darwin-arm64-node22",
+						environmentKeySha256: ENV_KEY_1,
+						webEnvironmentKeySha256: null,
+					}),
+					readWatermark: async () => null,
+					readLatestRun: async () => (executions ? record : null),
+					executeTrain: async () => {
+						executions++;
+						return output;
+					},
+				},
+			});
+		expect(await trigger(true)).toMatchObject({ outcome: "interrupted", lastRunId: "mixed" });
+		expect(await trigger(false)).toMatchObject({ outcome: "retry_backoff", runsExecuted: 0 });
+		expect(executions).toBe(1);
+		expect(await trigger(true)).toMatchObject({ outcome: "interrupted" });
+		expect(executions).toBe(2);
+	});
 	it("同一提交跑红但从未归因时，重跑一次补上归因，而不是直接升级给用户", async () => {
 		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-without-triage");
 		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;

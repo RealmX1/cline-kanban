@@ -156,7 +156,22 @@ export const STAGED_FULL_ROOT_TEST_PROJECTS = [
 
 export type StagedFullRootTestProjectName = (typeof STAGED_FULL_ROOT_TEST_PROJECTS)[number];
 
+const ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES = [
+	"worktree-identity",
+	"git-directory-identity",
+	"common-git-directory-identity",
+	"symbolic-head",
+	"head-oid",
+	"local-config",
+	"index",
+	"working-tree-status",
+	"evidence-unavailable",
+] as const;
+
+export type InvokingRepositoryMutationCategory = (typeof ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES)[number];
+
 export interface CanaryStructuredOutcome {
+	mutationCategories?: InvokingRepositoryMutationCategory[];
 	exitCode: number;
 	originalChildExitCode: number | null;
 	originalChildSignal: NodeJS.Signals | null;
@@ -173,7 +188,13 @@ export function readCanaryStructuredOutcome(outcomeFilePath: string): CanaryStru
 		if (
 			typeof parsed.exitCode !== "number" ||
 			typeof parsed.spawnError !== "boolean" ||
-			typeof parsed.canaryDrifted !== "boolean"
+			typeof parsed.canaryDrifted !== "boolean" ||
+			(parsed.mutationCategories !== undefined &&
+				(!Array.isArray(parsed.mutationCategories) ||
+					parsed.canaryDrifted !== parsed.mutationCategories.length > 0 ||
+					!parsed.mutationCategories.every((category) =>
+						ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES.includes(category),
+					)))
 		) {
 			return null;
 		}
@@ -184,6 +205,7 @@ export function readCanaryStructuredOutcome(outcomeFilePath: string): CanaryStru
 				typeof parsed.originalChildSignal === "string" ? (parsed.originalChildSignal as NodeJS.Signals) : null,
 			spawnError: parsed.spawnError,
 			canaryDrifted: parsed.canaryDrifted,
+			...(parsed.mutationCategories ? { mutationCategories: parsed.mutationCategories } : {}),
 			postSlotBaselineMatched:
 				typeof parsed.postSlotBaselineMatched === "boolean" ? parsed.postSlotBaselineMatched : null,
 			postExecBaselineMatched:

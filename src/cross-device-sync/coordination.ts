@@ -11,6 +11,7 @@
 // 推送前一律经私有可见性门禁（fail-closed）。协调远端未配置、不可达或门禁拒绝时，结果是「未知」，调用方据此保守处理。
 // 绿水位只发布已进入公开远端 base 的提交：私有仓不能成为第二个代码发布来源。
 
+import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { createGitProcessEnv } from "../core/git-process-env";
 import {
@@ -22,13 +23,11 @@ import {
 import { runGit } from "../workspace/git-utils";
 import { readCrossDeviceSyncConfig } from "./config";
 import { createNonInteractiveGitEnv, isAncestor, isConcurrentRefUpdateRejection, readRefOid } from "./git-refs";
-import { publicMainRef, requirePublicCommitIfEnabled } from "./public-first";
+import { publicDestination, publicGitEnv, publicMainRef, requirePublicCommitIfEnabled } from "./public-first";
 
 export const COORDINATION_REMOTE_REF_ROOT = "refs/kanban-coordination";
 export const COORDINATION_LOCAL_TRACKING_REF_ROOT = "refs/kanban-coordination-remote";
 const NETWORK_TIMEOUT_MS = 30_000;
-/** 可见性核验缓存：只为同一轮内的多次调用省去重复查询；定时拉取每轮都会重新核验。 */
-const VISIBILITY_CACHE_TTL_MS = 60_000;
 const MAX_CAS_ATTEMPTS = 3;
 /** 认领默认租约：持有设备在此期间内未解决，其他设备可以接管。 */
 export const DEFAULT_RED_CLAIM_LEASE_MS = 2 * 60 * 60_000;
@@ -60,12 +59,10 @@ function toLocalTrackingRef(remoteRef: string): string {
 }
 
 interface VerifiedCoordinationRemote {
-	remote: string;
+	pushUrl: string;
 	inspection: GitBackupRemoteVisibilityInspection;
 	fetchUrl: string;
 }
-
-const verifiedRemoteByKey = new Map<string, { verifiedAtEpochMs: number; verified: VerifiedCoordinationRemote }>();
 
 async function readRemoteUrls(repoPath: string, remote: string, push: boolean): Promise<string[] | null> {
 	const listed = await runGit(repoPath, ["remote", "get-url", ...(push ? ["--push"] : []), "--all", "--", remote]);
@@ -76,7 +73,20 @@ async function readRemoteUrls(repoPath: string, remote: string, push: boolean): 
 		.filter(Boolean);
 }
 
-async function verifyCoordinationRemote(repoPath: string): Promise<VerifiedCoordinationRemote> {
+/** 两个 URL 都是 Git 展开后的实际地址。pushInsteadOf 不影响 fetch，insteadOf 仍须双向检查。 */
+export function hasCoordinationUrlRewrite(rules: string, fetchUrl: string, pushUrl: string): boolean {
+	return rules.split("\0").some((record) => {
+		if (!record) return false;
+		const separator = record.indexOf("\n");
+		if (separator < 0) return true;
+		const pushOnly = record.slice(0, separator).toLowerCase().endsWith(".pushinsteadof");
+		const prefix = record.slice(separator + 1);
+		return (!pushOnly && fetchUrl.startsWith(prefix)) || pushUrl.startsWith(prefix);
+	});
+}
+
+/** 只读核对地址，用于只展示缓存的命令。发起网络操作前还必须重新核验私有可见性。 */
+export async function coordinationEndpoint(repoPath: string) {
 	const config = await readCrossDeviceSyncConfig(repoPath);
 	if (!config.coordinationRemote) {
 		throw new CoordinationUnavailableError("not_configured", "未配置 kanban.crossDeviceSync.coordinationRemote");
@@ -86,13 +96,53 @@ async function verifyCoordinationRemote(repoPath: string): Promise<VerifiedCoord
 	if (!pushUrls || !fetchUrls || fetchUrls.length === 0) {
 		throw new CoordinationUnavailableError("remote_missing", `协调远端 ${config.coordinationRemote} 不存在`);
 	}
-	// 缓存键覆盖全部 push 与 fetch 地址：新增或修改任一地址都会重新核验。
-	const cacheKey = [repoPath, config.coordinationRemote, ...pushUrls, "\0fetch", ...fetchUrls].join("\0");
-	const cached = verifiedRemoteByKey.get(cacheKey);
-	if (cached && Date.now() - cached.verifiedAtEpochMs <= VISIBILITY_CACHE_TTL_MS) return cached.verified;
+	const fetchUrl = fetchUrls[0];
+	const slug = fetchUrl && parseGitHubRepositorySlugFromRemoteUrl(fetchUrl)?.toLowerCase();
+	const matches = (url: string) =>
+		slug
+			? parseGitHubRepositorySlugFromRemoteUrl(url)?.toLowerCase() === slug &&
+				/^(?:https:\/\/github\.com\/|ssh:\/\/(?:git@)?github\.com\/|git@github\.com:)/u.test(url)
+			: url === fetchUrl && (isAbsolute(url) || /^(?:\.\.?\/|file:\/\/\/)/u.test(url));
+	if (
+		!fetchUrl ||
+		!pushUrls.length ||
+		![...fetchUrls, ...pushUrls].every(matches) ||
+		config.publicRemote === config.coordinationRemote
+	) {
+		throw new CoordinationUnavailableError(
+			"visibility_refused",
+			"协调仓全部读写地址须指向同一 GitHub 仓或同一本机路径，并与公开远端分离",
+		);
+	}
+	const publicUrls = (
+		await Promise.all([false, true].map((push) => readRemoteUrls(repoPath, config.publicRemote, push)))
+	).flat();
+	if (publicUrls.some((url) => url && matches(url))) {
+		throw new CoordinationUnavailableError("visibility_refused", "协调仓不得使用公开仓的地址");
+	}
+	// 以下操作只使用已固定的实际地址，防止并发修改 remote.<name> 指向另一仓。
+	const rules = await runGit(repoPath, ["config", "--null", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], {
+		trimStdout: false,
+	});
+	const pushUrl = pushUrls[0] as string;
+	if (
+		(!rules.ok && (rules.exitCode !== 1 || rules.stderr)) ||
+		hasCoordinationUrlRewrite(rules.stdout, fetchUrl, pushUrl)
+	)
+		throw new CoordinationUnavailableError("visibility_refused", "协调仓地址不能二次重写");
+	return { remote: config.coordinationRemote, fetchUrl, pushUrl, pushUrls: [...new Set(pushUrls)] };
+}
+
+async function verifyCoordinationRemote(
+	repoPath: string,
+	endpoint?: Awaited<ReturnType<typeof coordinationEndpoint>>,
+): Promise<VerifiedCoordinationRemote> {
+	const { remote, fetchUrl, pushUrl, pushUrls } = endpoint ?? (await coordinationEndpoint(repoPath));
 	let inspection: GitBackupRemoteVisibilityInspection;
 	try {
-		inspection = await inspectGitBackupRemoteVisibility({ repoPath, remote: config.coordinationRemote });
+		inspection = await inspectGitBackupRemoteVisibility({ repoPath, remote });
+		if (JSON.stringify(pushUrls) !== JSON.stringify(inspection.resolvedPushUrls))
+			throw new Error("协调仓核验时地址已变更");
 		assertGitBackupTargetVisibilityAllowed(inspection);
 	} catch (error) {
 		throw new CoordinationUnavailableError(
@@ -100,18 +150,30 @@ async function verifyCoordinationRemote(repoPath: string): Promise<VerifiedCoord
 			error instanceof Error ? error.message : String(error),
 		);
 	}
-	const verified: VerifiedCoordinationRemote = {
-		remote: config.coordinationRemote,
-		inspection,
-		fetchUrl: fetchUrls[0] as string,
-	};
-	verifiedRemoteByKey.set(cacheKey, { verifiedAtEpochMs: Date.now(), verified });
-	return verified;
+	return { fetchUrl, inspection, pushUrl };
 }
 
-/** 解析并核验协调远端；不可用时抛 CoordinationUnavailableError。 */
+export async function verifiedCoordinationPushUrl(repoPath: string, expectedFetchUrl: string): Promise<string> {
+	const verified = await verifyCoordinationRemote(repoPath);
+	if (verified.fetchUrl !== expectedFetchUrl)
+		throw new CoordinationUnavailableError("visibility_refused", "协调仓在读取后已切换");
+	return verified.pushUrl;
+}
+
+// 同一仓的并行读取（如交回规划同时取绿证与条件采纳）共享正在进行的可见性检查。
+// 不缓存已完成的结果。写入和发帖均直接重新核验，不复用此处的读取检查。
+const pendingReadInspections = new Map<string, Promise<VerifiedCoordinationRemote>>();
 export async function resolveVerifiedCoordinationRemote(repoPath: string): Promise<string> {
-	return (await verifyCoordinationRemote(repoPath)).remote;
+	const endpoint = await coordinationEndpoint(repoPath);
+	const key = JSON.stringify([repoPath, endpoint]);
+	let pending = pendingReadInspections.get(key);
+	if (!pending) {
+		pending = verifyCoordinationRemote(repoPath, endpoint).finally(() => {
+			pendingReadInspections.delete(key);
+		});
+		pendingReadInspections.set(key, pending);
+	}
+	return (await pending).fetchUrl;
 }
 
 /**
@@ -140,6 +202,8 @@ async function fetchSingleCoordinationRef(repoPath: string, remote: string, remo
 			"fetch",
 			"--no-tags",
 			"--no-write-fetch-head",
+			"--no-recurse-submodules",
+			"--refmap=",
 			"--",
 			remote,
 			`+${remoteRef}:${trackingRef}`,
@@ -167,6 +231,8 @@ export async function fetchAllCoordinationRefs(repoPath: string, options: { time
 			"fetch",
 			"--no-tags",
 			"--no-write-fetch-head",
+			"--no-recurse-submodules",
+			"--refmap=",
 			"--prune",
 			"--",
 			remote,
@@ -182,7 +248,7 @@ export async function fetchAllCoordinationRefs(repoPath: string, options: { time
 export type LeasedPushOutcome = "updated" | "stale" | "failed";
 
 /** 对单个远端 ref 做 CAS：远端当前值必须等于 expectedOldOid（null 表示必须不存在）。 */
-async function pushRefWithLease(input: {
+export async function pushRefWithLease(input: {
 	repoPath: string;
 	remote: string;
 	sourceOid: string;
@@ -201,7 +267,7 @@ async function pushRefWithLease(input: {
 			"--no-verify",
 			`--force-with-lease=${input.destinationRef}:${input.expectedOldOid ?? ""}`,
 			"--",
-			input.remote,
+			await verifiedCoordinationPushUrl(input.repoPath, input.remote),
 			`${input.sourceOid}:${input.destinationRef}`,
 		],
 		{ env: createNonInteractiveGitEnv(), timeoutMs: NETWORK_TIMEOUT_MS },
@@ -259,17 +325,23 @@ async function publishMonotonicCommitRef(input: {
 
 /** 本机记录的公开远端 base（上次 fetch 或推送后的 remote-tracking 值）。 */
 async function readPublicBaseOid(repoPath: string, baseRef: string): Promise<string | null> {
-	const config = await readCrossDeviceSyncConfig(repoPath);
-	return await readRefOid(
-		repoPath,
-		(await publicMainRef(repoPath, baseRef)) ?? `refs/remotes/${config.publicRemote}/${baseRef}`,
-	);
+	try {
+		const ref = await publicMainRef(repoPath, baseRef);
+		if (ref) await publicDestination(repoPath, ref);
+		const publicRef = ref ?? `refs/remotes/${(await readCrossDeviceSyncConfig(repoPath)).publicRemote}/${baseRef}`;
+		return await readRefOid(repoPath, publicRef);
+	} catch {
+		return null;
+	}
 }
 
 /** 提交是否已进入公开远端的 base（以本机 remote-tracking 为准）。 */
 export async function isCommitInPublicBase(repoPath: string, baseRef: string, commitOid: string): Promise<boolean> {
 	const publicBaseOid = await readPublicBaseOid(repoPath, baseRef);
-	return publicBaseOid !== null && (await isAncestor(repoPath, commitOid, publicBaseOid));
+	return (
+		publicBaseOid !== null &&
+		(await runGit(repoPath, ["merge-base", "--is-ancestor", commitOid, publicBaseOid], { env: publicGitEnv() })).ok
+	);
 }
 
 /** 推进某平台绿水位。提交尚未进入公开远端 base 时不发布（返回 not_in_public_base，之后由定时补推）。 */
@@ -393,22 +465,30 @@ export type RedClaimResult =
 	| { outcome: "unknown"; reason: string };
 
 async function writeClaimCommit(repoPath: string, claim: RedClaim, parentOid: string | null): Promise<string> {
+	return writeCoordinationCommit(
+		repoPath,
+		"claim.json",
+		claim,
+		parentOid,
+		`kanban red claim ${claim.status} ${claim.platformKey} ${claim.redCommitSha} by ${claim.holderInstanceId}`,
+	);
+}
+export async function writeCoordinationCommit(
+	repoPath: string,
+	file: "claim.json" | "decision.json",
+	claim: unknown,
+	parentOid: string | null,
+	message: string,
+): Promise<string> {
 	const blob = await runGit(repoPath, ["hash-object", "-w", "--stdin"], {
 		stdin: `${JSON.stringify(claim, null, 2)}\n`,
 	});
 	if (!blob.ok) throw new Error(blob.error ?? "写入认领内容失败");
-	const tree = await runGit(repoPath, ["mktree"], { stdin: `100644 blob ${blob.stdout}\tclaim.json\n` });
+	const tree = await runGit(repoPath, ["mktree"], { stdin: `100644 blob ${blob.stdout}\t${file}\n` });
 	if (!tree.ok) throw new Error(tree.error ?? "写入认领树失败");
 	const commit = await runGit(
 		repoPath,
-		[
-			"commit-tree",
-			tree.stdout,
-			...(parentOid ? ["-p", parentOid] : []),
-			"--no-gpg-sign",
-			"-m",
-			`kanban red claim ${claim.status} ${claim.platformKey} ${claim.redCommitSha} by ${claim.holderInstanceId}`,
-		],
+		["commit-tree", tree.stdout, ...(parentOid ? ["-p", parentOid] : []), "--no-gpg-sign", "-m", message],
 		{ env: createGitProcessEnv(COORDINATION_COMMIT_IDENTITY) },
 	);
 	if (!commit.ok) throw new Error(commit.error ?? "写入认领提交失败");

@@ -6,6 +6,7 @@ import {
 	type MainlineTrainPackagedBrowserAcceptanceExecutor,
 	type MainlineTrainStageExecutor,
 	runMainlineTestTrain,
+	TrainBuildFailure,
 } from "../../../src/mainline-test-train/mainline-test-train-runner";
 import { findActiveOptInRootTestEnvironmentVariables } from "../../../src/validation-cache/shared-validation-receipt-store";
 import {
@@ -60,6 +61,27 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 		durationMs: 10,
 	});
 
+	it.each([
+		[new TrainBuildFailure("Vite 无法解析资源"), "failed"],
+		[new Error("工具未启动"), "aborted"],
+	] as const)("区分构建失败与基础设施中断 %s", async (error, expected) => {
+		const ctx = createTrainFixtureWithPackagedBrowserConfig();
+		const result = await runMainlineTestTrain({
+			repositoryPath: ctx.root,
+			env: ctx.env,
+			stateRootDirectory: ctx.stateRoot,
+			receiptStoreRootDirectory: ctx.receiptRoot,
+			stageExecutor: passingStageExecutor,
+			packagedBrowserAcceptanceExecutor: async () => {
+				throw error;
+			},
+		});
+		expect(result.outcome).toBe(expected);
+		if ("runRecord" in result)
+			expect(result.watermarks.latestRunIdByPlatform[result.runRecord.platformKey]).toBe(
+				expected === "failed" ? result.runRecord.runId : undefined,
+			);
+	});
 	it("浏览器验收环境不可用时在开跑前停下，不白跑前 5 阶段、不留失败记录；只跑其他阶段时不受影响", async () => {
 		const ctx = createTrainFixtureWithPackagedBrowserConfig();
 		const executedStages: string[] = [];

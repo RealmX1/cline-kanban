@@ -24,12 +24,14 @@ import {
 } from "../../src/validation-cache/shared-validation-receipt-store";
 import {
 	acquireHostTestResourceSlot,
+	type CanaryStructuredOutcome,
 	classifyVitestResourcePool,
 	evaluateFullTestSuiteExecutionGuard,
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
+	type InvokingRepositoryMutationCategory,
 	isVitestWatchMode,
 	normalizeTestColorEnvironment,
 	resolveExplicitHostTestResourcePoolOverride,
@@ -42,15 +44,10 @@ import {
 	TEST_PTY_LIFETIME_RECORDS_DIRECTORY_ENVIRONMENT_VARIABLE,
 } from "../utilities/isolated-test-owned-pty-host-lifetime";
 
-export type InvokingRepositoryMutationCategory =
-	| "worktree-identity"
-	| "git-directory-identity"
-	| "common-git-directory-identity"
-	| "symbolic-head"
-	| "head-oid"
-	| "local-config"
-	| "index"
-	| "working-tree-status";
+export type {
+	CanaryStructuredOutcome,
+	InvokingRepositoryMutationCategory,
+} from "../utilities/host-test-resource-concurrency-gate";
 
 export interface InvokingRepositoryEvidenceSnapshot {
 	invokingWorktreePath: string;
@@ -60,6 +57,9 @@ export interface InvokingRepositoryEvidenceSnapshot {
 	headObjectId: string | null;
 	localConfigFilePath: string;
 	localConfigSha256: string | null;
+	sharedConfigDigests?: Record<string, string>;
+	worktreeConfigFilePath: string | null;
+	worktreeConfigSha256: string | null;
 	indexFilePath: string;
 	indexSha256: string | null;
 	porcelainVersionTwoStatus: string;
@@ -72,16 +72,6 @@ export const CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR = "KANBAN_TEST_CANARY_EXPEC
 
 export function formatCleanTreeBaselineFingerprint(snapshot: CleanCandidateTreeSnapshot): string {
 	return `${snapshot.commitSha}:${snapshot.treeOid}:${snapshot.contentManifestSha256}`;
-}
-
-export interface CanaryStructuredOutcome {
-	exitCode: number;
-	originalChildExitCode: number | null;
-	originalChildSignal: NodeJS.Signals | null;
-	spawnError: boolean;
-	canaryDrifted: boolean;
-	postSlotBaselineMatched: boolean | null;
-	postExecBaselineMatched: boolean | null;
 }
 
 export interface InvokingRepositoryMutationCanaryRunResult {
@@ -104,16 +94,6 @@ const SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
 	SIGINT: 130,
 	SIGTERM: 143,
 };
-const ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES: readonly InvokingRepositoryMutationCategory[] = [
-	"worktree-identity",
-	"git-directory-identity",
-	"common-git-directory-identity",
-	"symbolic-head",
-	"head-oid",
-	"local-config",
-	"index",
-	"working-tree-status",
-];
 
 function createGitEnvironmentWithoutInheritedRepositoryLocationVariables(): NodeJS.ProcessEnv {
 	const environmentVariables: NodeJS.ProcessEnv = {};
@@ -133,16 +113,16 @@ function runGitEvidenceCommand(options: {
 	expectedExitCodes?: readonly number[];
 }): Buffer {
 	const expectedExitCodes = options.expectedExitCodes ?? [0];
-	const result = spawnSync("git", [...options.arguments], {
+	const result = spawnSync("git", ["--no-optional-locks", ...options.arguments], {
 		cwd: options.workingDirectoryPath,
 		env: createGitEnvironmentWithoutInheritedRepositoryLocationVariables(),
 		encoding: null,
 		maxBuffer: 16 * 1024 * 1024,
 	});
-	const exitCode = result.status ?? 1;
-	if (!expectedExitCodes.includes(exitCode)) {
+	const exitCode = result.status;
+	if (result.error || exitCode === null || !expectedExitCodes.includes(exitCode)) {
 		throw new Error(
-			`Invoking repository evidence command failed: git ${options.arguments.join(" ")} (exit ${exitCode})\n${String(result.stderr)}`,
+			`Invoking repository evidence command failed: git ${options.arguments.join(" ")} (exit ${exitCode})`,
 		);
 	}
 	return result.stdout;
@@ -153,20 +133,92 @@ function resolveGitReportedPath(invokingWorktreePath: string, reportedPath: stri
 }
 
 function readOptionalFileSha256(filePath: string): string | null {
-	if (!existsSync(filePath)) {
+	if (!lstatSync(filePath, { throwIfNoEntry: false })) {
 		return null;
 	}
 	return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
 
-function buildWorkingTreeContentEvidenceSha256(invokingWorktreePath: string): string {
+// linked worktree 共享 common/config。只豁免明确不影响检出、执行、授权的日常元数据。
+// Git 已规范化 section 与变量名，subsection 仍区分大小写。未知键仍受保护。
+function isSharedBookkeepingKey(key: string): boolean {
+	return (
+		/^branch\..+\.(remote|merge|pushremote|description|vscode-merge-base)$/u.test(key) ||
+		key === "kanban.crossDeviceSync.lastdeployfollowdispatchedfor" ||
+		key === "user.name" ||
+		key === "user.email"
+	);
+}
+
+function hashSharedConfig(invokingWorktreePath: string) {
+	const groups = new Map<string, ReturnType<typeof createHash>>();
+	const digest = createHash("sha256");
+	// Git 负责解析转义、续行、include 与缺值键。按字节保留顺序和重复键，诊断绝不输出配置值或动态名称。
+	const entries = runGitEvidenceCommand({
+		workingDirectoryPath: invokingWorktreePath,
+		arguments: ["config", "--local", "--includes", "--null", "--list"],
+	})
+		.toString("latin1")
+		.split("\0");
+	for (const entry of entries) {
+		if (!entry) continue;
+		const separator = entry.indexOf("\n");
+		const key = separator === -1 ? entry : entry.slice(0, separator);
+		if (isSharedBookkeepingKey(key)) continue;
+		digest.update(entry, "latin1").update("\0");
+		const group =
+			/^(core|extensions|filter|diff|include|includeif|kanban|remote|branch)\./u.exec(key)?.[1] ?? "other";
+		const groupDigest = groups.get(group) ?? createHash("sha256");
+		groups.set(group, groupDigest.update(entry, "latin1").update("\0"));
+	}
+	return {
+		localConfigSha256: digest.digest("hex"),
+		sharedConfigDigests: Object.fromEntries([...groups].map(([key, value]) => [key, value.digest("hex")])),
+	};
+}
+
+function changedConfigurationAreas(
+	before: InvokingRepositoryEvidenceSnapshot,
+	after: InvokingRepositoryEvidenceSnapshot | null,
+) {
+	if (!after) return [];
+	const changes: string[] = [];
+	if (
+		before.worktreeConfigFilePath !== after.worktreeConfigFilePath ||
+		before.worktreeConfigSha256 !== after.worktreeConfigSha256
+	)
+		changes.push("config.worktree");
+	if (
+		before.localConfigFilePath !== after.localConfigFilePath ||
+		before.localConfigSha256 !== after.localConfigSha256
+	) {
+		const sections = new Set([
+			...Object.keys(before.sharedConfigDigests ?? {}),
+			...Object.keys(after.sharedConfigDigests ?? {}),
+		]);
+		const changed = [...sections].filter(
+			(section) => before.sharedConfigDigests?.[section] !== after.sharedConfigDigests?.[section],
+		);
+		changes.push(...(changed.length ? changed.map((section) => `common/config:${section}`) : ["config"]));
+	}
+	return changes;
+}
+
+function buildWorkingTreeContentEvidenceSha256(invokingWorktreePath: string, hasHead: boolean): string {
 	const evidenceHash = createHash("sha256");
 	evidenceHash.update(
 		runGitEvidenceCommand({
 			workingDirectoryPath: invokingWorktreePath,
 			// 对象库增长会改变 Git 的自动缩写长度；完整 OID 让相同内容始终产生相同证据。
-			arguments: ["diff", "--binary", "--full-index", "HEAD", "--"],
-			expectedExitCodes: [0, 128],
+			arguments: [
+				"diff",
+				"--binary",
+				"--full-index",
+				"--no-ext-diff",
+				"--no-textconv",
+				...(hasHead ? ["HEAD"] : []),
+				"--",
+			],
 		}),
 	);
 	const untrackedPaths = runGitEvidenceCommand({
@@ -240,6 +292,10 @@ export function captureInvokingRepositoryEvidenceSnapshot(
 			arguments: ["rev-parse", "--path-format=absolute", "--git-path", "config"],
 		}),
 	);
+	const worktreeConfig = join(absoluteGitDirectoryPath, "config.worktree");
+	const worktreeConfigFilePath = lstatSync(worktreeConfig, { throwIfNoEntry: false })
+		? realpathSync(worktreeConfig)
+		: null;
 	const indexFilePathOutput = readTrimmedGitEvidenceText({
 		workingDirectoryPath: invokingWorktreePath,
 		arguments: ["rev-parse", "--path-format=absolute", "--git-path", "index"],
@@ -260,11 +316,18 @@ export function captureInvokingRepositoryEvidenceSnapshot(
 		symbolicHead: symbolicHeadOutput || null,
 		headObjectId: headObjectIdOutput || null,
 		localConfigFilePath,
-		localConfigSha256: readOptionalFileSha256(localConfigFilePath),
+		...(absoluteGitDirectoryPath === absoluteCommonGitDirectoryPath
+			? { localConfigSha256: readOptionalFileSha256(localConfigFilePath) }
+			: hashSharedConfig(invokingWorktreePath)),
+		worktreeConfigFilePath,
+		worktreeConfigSha256: worktreeConfigFilePath ? readOptionalFileSha256(worktreeConfigFilePath) : null,
 		indexFilePath,
 		indexSha256: readOptionalFileSha256(indexFilePath),
 		porcelainVersionTwoStatus,
-		workingTreeContentEvidenceSha256: buildWorkingTreeContentEvidenceSha256(invokingWorktreePath),
+		workingTreeContentEvidenceSha256: buildWorkingTreeContentEvidenceSha256(
+			invokingWorktreePath,
+			Boolean(headObjectIdOutput),
+		),
 	};
 }
 
@@ -282,8 +345,9 @@ export function compareInvokingRepositoryEvidenceSnapshots(
 	}
 	if (before.symbolicHead !== after.symbolicHead) changedCategories.push("symbolic-head");
 	if (before.headObjectId !== after.headObjectId) changedCategories.push("head-oid");
-	if (before.localConfigSha256 !== after.localConfigSha256) changedCategories.push("local-config");
-	if (before.indexSha256 !== after.indexSha256) changedCategories.push("index");
+	if (changedConfigurationAreas(before, after).length) changedCategories.push("local-config");
+	if (before.indexFilePath !== after.indexFilePath || before.indexSha256 !== after.indexSha256)
+		changedCategories.push("index");
 	if (
 		before.porcelainVersionTwoStatus !== after.porcelainVersionTwoStatus ||
 		before.workingTreeContentEvidenceSha256 !== after.workingTreeContentEvidenceSha256
@@ -451,6 +515,7 @@ function writeMutationDiagnosticReport(options: {
 		`${JSON.stringify(
 			{
 				mutationCategories: options.mutationCategories,
+				changedConfigurationAreas: changedConfigurationAreas(options.before, options.after),
 				originalChildExitCode: options.childCompletion.exitCode,
 				originalChildSignal: options.childCompletion.signal,
 				before: options.before,
@@ -625,7 +690,7 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 		}
 		const mutationCategories: InvokingRepositoryMutationCategory[] = after
 			? compareInvokingRepositoryEvidenceSnapshots(before, after)
-			: [...ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES];
+			: ["evidence-unavailable"];
 		let postExecBaselineMatched: boolean | null = null;
 		if (expectedCleanTreeFingerprint) {
 			if (mutationCategories.length > 0 || postSlotBaselineMatched !== true) {
@@ -693,6 +758,7 @@ async function runInvokingRepositoryMutationCanaryCommand(): Promise<void> {
 			originalChildSignal: result.originalChildSignal,
 			spawnError: result.spawnError,
 			canaryDrifted: result.mutationCategories.length > 0,
+			...(result.mutationCategories.length ? { mutationCategories: result.mutationCategories } : {}),
 			postSlotBaselineMatched: result.postSlotBaselineMatched,
 			postExecBaselineMatched: result.postExecBaselineMatched,
 		};

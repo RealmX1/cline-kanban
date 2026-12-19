@@ -2,8 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { type CpuInfo, cpus, loadavg } from "node:os";
 import { join, resolve } from "node:path";
-
-import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
+import { DOMAIN_INTEGRATION_TEST_RULES, globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
 import {
 	type HostTestResourceGateActivitySnapshot,
 	type InspectHostTestResourceGateActivityDeps,
@@ -22,17 +21,14 @@ import {
 	readRegisteredWorkspaceBoardAndSessionsReadOnly,
 	readRegisteredWorkspaceIdsForRawSnapshot,
 } from "../state/workspace-state";
+import { isPureUnconsumedMarkdownDoc } from "../validation-cache/non-import-root-test-dependencies";
 import {
 	type IdleDispatchPolicy,
 	type IdleDispatchPolicyInput,
 	type MainlineTestTrainPolicyFile,
 	resolveIdleDispatchPolicy,
 } from "./base-branch-sync-validation-planner";
-import {
-	type RedRecoveryPolicy,
-	type RedRecoveryPolicyInput,
-	resolveRedRecoveryPolicy,
-} from "./mainline-test-train-health-and-reverify";
+import type { RedRecoveryPolicy, RedRecoveryPolicyInput } from "./mainline-test-train-health-and-reverify";
 import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-test-train-watermark-store";
 
 const SESSION_PROCESS_START_TIME_TOLERANCE_MS = 120_000;
@@ -169,6 +165,7 @@ export interface MeasureDeltaSinceLastTrainOptions {
 }
 
 export type MainlineTrainDispatchMode =
+	| "resource_queue"
 	| "idle_opportunistic"
 	| "backlog_override"
 	| "recovery_override"
@@ -969,7 +966,13 @@ export function measureDeltaSinceLastTrain(options: MeasureDeltaSinceLastTrainOp
 		if (isElevatedRisk && elevatedRiskMatchedFiles.length < MAX_ELEVATED_RISK_FILES_REPORTED) {
 			elevatedRiskMatchedFiles.push(filePath);
 		}
-		const isNonCode = !isElevatedRisk && nonCodePathGlobs.some((glob) => globMatchesRelativePath(glob, filePath));
+		const isNonCode =
+			!isElevatedRisk &&
+			isPureUnconsumedMarkdownDoc(filePath) &&
+			!DOMAIN_INTEGRATION_TEST_RULES.some((rule) =>
+				rule.sourcePrefixes.some((prefix) => filePath.startsWith(prefix)),
+			) &&
+			nonCodePathGlobs.some((glob) => globMatchesRelativePath(glob, filePath));
 		if (!isNonCode) {
 			codeChangedFileCount += 1;
 			codeChangedLines += lineDelta;
@@ -1009,163 +1012,32 @@ interface DeltaQualificationDecision {
 
 function classifyDeltaQualification(
 	delta: DeltaSinceLastTrainMeasurement,
-	idlePolicy: IdleDispatchPolicy,
-	maxStaleTrainAgeHours: number,
-	hasPendingCoverageDebt = false,
+	policy: IdleDispatchPolicy,
+	hasPendingCoverageDebt: boolean,
 ): DeltaQualificationDecision {
-	// 忙时代码积压保底始终要求存在真实代码或高风险改动（纯文档改动即便在 skipDocsOnlyDelta=false 下也不得触发忙时保底）
-	const hasCodeBacklogChange = delta.codeChangedFileCount > 0 || delta.touchesElevatedRiskPath;
-	const hasNormalEligibleChange = idlePolicy.skipDocsOnlyDelta
-		? hasCodeBacklogChange
-		: delta.changedFileCount > 0 || delta.touchesElevatedRiskPath;
-	const meetsUrgentCommitThreshold = delta.firstParentCommitCount >= idlePolicy.urgentBacklogMinCommits;
-	const meetsStaleAgeThreshold =
-		delta.ageSinceLastGreenHours !== null && delta.ageSinceLastGreenHours >= maxStaleTrainAgeHours;
-
-	if (delta.isColdStart) {
-		return {
-			sufficient: true,
-			urgentBacklogQualified: hasCodeBacklogChange && meetsUrgentCommitThreshold,
-			reason: "cold_start",
-			deferReason: null,
-		};
-	}
-
-	if (!delta.ancestryIntact) {
-		// 祖先断裂无法可靠确认存在真实代码积压：豁免微增量（闲时保守放行），但绝不触发忙时保底抢跑
-		return {
-			sufficient: true,
-			urgentBacklogQualified: false,
-			reason: "ancestry_broken",
-			deferReason: null,
-		};
-	}
-
-	if (delta.environmentChangedSinceWatermark) {
-		// 环境或 Web 收据漂移豁免微增量／纯文档抑制；仅在同时具备真实代码积压时才允许忙时保底
-		return {
-			sufficient: true,
-			urgentBacklogQualified: hasCodeBacklogChange && (meetsUrgentCommitThreshold || meetsStaleAgeThreshold),
-			reason: "environment_or_receipt_drift",
-			deferReason: null,
-		};
-	}
-
-	if (delta.recoveryFromFailedLatestRun) {
-		// 主线回退至历史绿灯、显式 --force-rerun-failed 或红灯恢复修复：豁免零/微增量，同时保留真实代码积压的忙时保底资格
-		return {
-			sufficient: true,
-			urgentBacklogQualified: hasCodeBacklogChange && (meetsUrgentCommitThreshold || meetsStaleAgeThreshold),
-			reason: "recovery_from_failed_latest_run",
-			deferReason: null,
-		};
-	}
-
-	if (delta.baselineCommitSha === delta.targetCommitSha) {
-		return {
-			sufficient: false,
-			urgentBacklogQualified: false,
-			reason: "no_new_commits",
-			deferReason: "no_new_commits",
-		};
-	}
-
-	if (delta.touchesElevatedRiskPath) {
-		return {
-			sufficient: true,
-			urgentBacklogQualified: meetsUrgentCommitThreshold || meetsStaleAgeThreshold,
-			reason: "elevated_risk_path",
-			deferReason: null,
-		};
-	}
-
-	if (hasPendingCoverageDebt) {
-		// 存在 Git 第一父链待验提交债务时豁免 docs_only / minimal_delta 吞噬，保证每一批延迟交回最终都会被列车消费
-		return {
-			sufficient: true,
-			urgentBacklogQualified: hasCodeBacklogChange && (meetsUrgentCommitThreshold || meetsStaleAgeThreshold),
-			reason: "pending_coverage_debt",
-			deferReason: null,
-		};
-	}
-
-	if (idlePolicy.skipDocsOnlyDelta && delta.docsOnly) {
-		return {
-			sufficient: false,
-			urgentBacklogQualified: false,
-			reason: "docs_only_delta",
-			deferReason: "docs_only_delta",
-		};
-	}
-
-	if (!hasNormalEligibleChange) {
-		return {
-			sufficient: false,
-			urgentBacklogQualified: false,
-			reason: "minimal_delta",
-			deferReason: "minimal_delta",
-		};
-	}
-
-	if (meetsUrgentCommitThreshold) {
-		return {
-			sufficient: true,
-			urgentBacklogQualified: hasCodeBacklogChange,
-			reason: hasCodeBacklogChange ? "urgent_backlog_commits" : "sufficient_delta",
-			deferReason: null,
-		};
-	}
-
-	if (meetsStaleAgeThreshold) {
-		return {
-			sufficient: true,
-			urgentBacklogQualified: hasCodeBacklogChange,
-			reason: hasCodeBacklogChange ? "stale_green_watermark" : "sufficient_delta",
-			deferReason: null,
-		};
-	}
-
-	const effectiveFiles = idlePolicy.skipDocsOnlyDelta ? delta.codeChangedFileCount : delta.changedFileCount;
-	const effectiveLines = idlePolicy.skipDocsOnlyDelta ? delta.codeChangedLines : delta.totalChangedLines;
-	const belowAllNormalThresholds =
-		delta.firstParentCommitCount < idlePolicy.minFirstParentCommitsForNormalDispatch &&
-		effectiveFiles < idlePolicy.minCodeChangedFilesForNormalDispatch &&
-		effectiveLines < idlePolicy.minCodeChangedLinesForNormalDispatch;
-
-	if (belowAllNormalThresholds) {
-		return {
-			sufficient: false,
-			urgentBacklogQualified: false,
-			reason: "minimal_delta",
-			deferReason: "minimal_delta",
-		};
-	}
-
-	return {
-		sufficient: true,
-		urgentBacklogQualified: false,
-		reason: "sufficient_delta",
-		deferReason: null,
-	};
+	let reason: MainlineTrainDeltaEvaluationReason;
+	if (delta.isColdStart) reason = "cold_start";
+	else if (!delta.ancestryIntact) reason = "ancestry_broken";
+	else if (delta.environmentChangedSinceWatermark) reason = "environment_or_receipt_drift";
+	else if (delta.recoveryFromFailedLatestRun) reason = "recovery_from_failed_latest_run";
+	else if (delta.baselineCommitSha === delta.targetCommitSha) reason = "no_new_commits";
+	else if (delta.touchesElevatedRiskPath) reason = "elevated_risk_path";
+	else if (hasPendingCoverageDebt) reason = "pending_coverage_debt";
+	else if (policy.skipDocsOnlyDelta && delta.docsOnly) reason = "docs_only_delta";
+	else if (delta.changedFileCount === 0) reason = "minimal_delta";
+	else reason = "sufficient_delta";
+	const deferReason =
+		reason === "docs_only_delta" || reason === "no_new_commits" || reason === "minimal_delta" ? reason : null;
+	return { sufficient: !deferReason, reason, deferReason, urgentBacklogQualified: false };
 }
 
-/**
- * 三元准入综合判定：
- * 1. 先评估距上次发车新增量（微增量／纯文档直接短路，避免白等 1.5s CPU 采样）；
- * 2. 再只读统计全项目活跃代理会话（索引／快照损坏 fail-closed）；
- * 3. 最后采样宿主负载、原生 CPU 空闲率与宿主机测试闸门占槽，判定 `idle_opportunistic` / `backlog_override` 或具体延后原因。
- */
+/** 只判定是否有待验证工作。负载、活跃任务和瞬时占槽均不代表真正开始执行时的资源可用性。 */
 export async function evaluateMainlineTrainDispatchEligibility(
 	options: EvaluateMainlineTrainDispatchEligibilityOptions,
 ): Promise<MainlineTrainDispatchEligibilityResult> {
 	const appliedPolicy = resolveIdleDispatchPolicy(options.idlePolicy ?? options.policy?.idleDispatchPolicy);
-	const appliedRedRecoveryPolicy = resolveRedRecoveryPolicy(
-		options.redRecoveryPolicy ?? options.policy?.redRecoveryPolicy,
-	);
 	const maxStaleTrainAgeHours = options.policy?.maxStaleTrainAgeHours ?? 24;
 	const hasPendingCoverageDebt = Boolean(options.hasPendingCoverageDebt);
-	const observeRunningTasks = options.deps?.observeRunningTasks ?? observeLocalKanbanRunningTasks;
-	const sampleHostIdle = options.deps?.sampleHostIdle ?? sampleHostSystemIdleSnapshot;
 	const measureDelta = options.deps?.measureDelta ?? measureDeltaSinceLastTrain;
 
 	const runMeasureDelta = (): DeltaSinceLastTrainMeasurement =>
@@ -1181,204 +1053,28 @@ export async function evaluateMainlineTrainDispatchEligibility(
 			nowMs: options.nowMs,
 		});
 
-	const runObserveRunningTasks = (): Promise<LocalKanbanRunningTasksObservation> =>
-		observeRunningTasks({
-			runtimeHome: options.runtimeHome,
-			env: options.env,
-		});
-
-	const runSampleHostIdle = (): Promise<HostSystemIdleSnapshot> =>
-		sampleHostIdle({
-			sampleDurationMs: appliedPolicy.cpuSampleDurationMs,
-			env: options.env,
-		});
-
-	if (options.ignoreIdleGate || !appliedPolicy.enabled) {
-		if (!options.includeTelemetryWhenBypassed) {
-			return {
-				eligible: true,
-				mode: "manual_bypass",
-				deferReason: null,
-				triggerDeferOutcome: null,
-				deltaEvaluationReason: null,
-				urgentBacklogQualified: false,
-				blockingReasons: [],
-				delta: null,
-				runningTasks: null,
-				hostIdle: null,
-				appliedPolicy,
-				maxStaleTrainAgeHours,
-			};
-		}
-		const delta = runMeasureDelta();
-		const deltaQualification = classifyDeltaQualification(
-			delta,
-			appliedPolicy,
-			maxStaleTrainAgeHours,
-			hasPendingCoverageDebt,
-		);
-		const runningTasks = await runObserveRunningTasks();
-		const hostIdle = await runSampleHostIdle();
-		return {
-			eligible: true,
-			mode: "manual_bypass",
-			deferReason: null,
-			triggerDeferOutcome: null,
-			deltaEvaluationReason: deltaQualification.reason,
-			urgentBacklogQualified: deltaQualification.urgentBacklogQualified,
-			blockingReasons: [],
-			delta,
-			runningTasks,
-			hostIdle,
-			appliedPolicy,
-			maxStaleTrainAgeHours,
-		};
-	}
-
-	const delta = runMeasureDelta();
-	const deltaQualification = classifyDeltaQualification(
-		delta,
-		appliedPolicy,
-		maxStaleTrainAgeHours,
-		hasPendingCoverageDebt,
-	);
-
-	if (!deltaQualification.sufficient) {
-		const runningTasks = options.sampleHostEvenIfDeltaDeferred ? await runObserveRunningTasks() : null;
-		const hostIdle = options.sampleHostEvenIfDeltaDeferred ? await runSampleHostIdle() : null;
-		const deferReason = deltaQualification.deferReason ?? "minimal_delta";
-		return {
-			eligible: false,
-			mode: null,
-			deferReason,
-			triggerDeferOutcome: "deferred_minimal_delta",
-			deltaEvaluationReason: deltaQualification.reason,
-			urgentBacklogQualified: false,
-			blockingReasons: [deferReason],
-			delta,
-			runningTasks,
-			hostIdle,
-			appliedPolicy,
-			maxStaleTrainAgeHours,
-		};
-	}
-
-	const runningTasks = await runObserveRunningTasks();
-	if (runningTasks.status === "unavailable") {
-		const hostIdle = options.sampleHostEvenIfDeltaDeferred ? await runSampleHostIdle() : null;
-		return {
-			eligible: false,
-			mode: null,
-			deferReason: "running_tasks_unavailable",
-			triggerDeferOutcome: "deferred_running_tasks_unavailable",
-			deltaEvaluationReason: deltaQualification.reason,
-			urgentBacklogQualified: deltaQualification.urgentBacklogQualified,
-			blockingReasons: ["running_tasks_unavailable"],
-			delta,
-			runningTasks,
-			hostIdle,
-			appliedPolicy,
-			maxStaleTrainAgeHours,
-		};
-	}
-
-	const hostIdle = await runSampleHostIdle();
-	const testGateUnreadable = hostIdle.testGate.unreadablePools.length > 0;
-	// 恢复列车在宿主闸门可读时允许直接入队使用 train_recovery 优先级插队接下一槽（不可读池仍 fail-closed）；
-	// c04e3 的活跃任务数与宿主负载/CPU 门槛仍完整保留，不静默放宽。
-	const allowRecoveryQueueIntoBusyGate = Boolean(options.allowQueueWhenTestGateBusyForRecovery) && !testGateUnreadable;
-	const effectiveGateBusyForIdle =
-		appliedPolicy.requireHostTestGateIdle && hostIdle.testGate.busy && !allowRecoveryQueueIntoBusyGate;
-	const effectiveGateBusyForOverride = hostIdle.testGate.busy && !allowRecoveryQueueIntoBusyGate;
-	const tooManyRunningTasks = runningTasks.runningTaskCount > appliedPolicy.maxRunningTasks;
-	const loadTooHigh =
-		hostIdle.normalizedLoad1m > appliedPolicy.maxNormalizedLoad1m ||
-		hostIdle.normalizedLoad5m > appliedPolicy.maxNormalizedLoad5m;
-	const cpuNotIdleEnough = hostIdle.cpuIdlePercent < appliedPolicy.minCpuIdlePercent;
-
-	if (!effectiveGateBusyForIdle && !tooManyRunningTasks && !loadTooHigh && !cpuNotIdleEnough) {
-		return {
-			eligible: true,
-			mode: "idle_opportunistic",
-			deferReason: null,
-			triggerDeferOutcome: null,
-			deltaEvaluationReason: deltaQualification.reason,
-			urgentBacklogQualified: deltaQualification.urgentBacklogQualified,
-			blockingReasons: [],
-			delta,
-			runningTasks,
-			hostIdle,
-			appliedPolicy,
-			maxStaleTrainAgeHours,
-		};
-	}
-
-	// 忙时代码积压保底始终要求宿主机测试闸门真实空闲（恢复列车在闸门可读时允许以 train_recovery 入队接下一槽）
-	if (
-		deltaQualification.urgentBacklogQualified &&
-		!effectiveGateBusyForOverride &&
-		hostIdle.normalizedLoad1m <= appliedPolicy.urgentBacklogMaxNormalizedLoad1m
-	) {
-		return {
-			eligible: true,
-			mode: "backlog_override",
-			deferReason: null,
-			triggerDeferOutcome: null,
-			deltaEvaluationReason: deltaQualification.reason,
-			urgentBacklogQualified: true,
-			blockingReasons: [],
-			delta,
-			runningTasks,
-			hostIdle,
-			appliedPolicy,
-			maxStaleTrainAgeHours,
-		};
-	}
-
-	// 显式独立的 c04e3 忙时恢复例外开关（默认关闭）：仅当配置明确启用、命中高可信修复、闸门可读且 load1m 在线内时放行
-	if (
-		appliedRedRecoveryPolicy.allowBusyRecoveryOverride &&
-		options.strongFixLandedForRecoveryOverride &&
-		!effectiveGateBusyForOverride &&
-		hostIdle.normalizedLoad1m <= appliedRedRecoveryPolicy.busyRecoveryMaxNormalizedLoad1m
-	) {
-		return {
-			eligible: true,
-			mode: "recovery_override",
-			deferReason: null,
-			triggerDeferOutcome: null,
-			deltaEvaluationReason: deltaQualification.reason,
-			urgentBacklogQualified: deltaQualification.urgentBacklogQualified,
-			blockingReasons: [],
-			delta,
-			runningTasks,
-			hostIdle,
-			appliedPolicy,
-			maxStaleTrainAgeHours,
-		};
-	}
-
-	const blockingReasons: MainlineTrainDispatchDeferReason[] = [];
-	if (effectiveGateBusyForIdle || (deltaQualification.urgentBacklogQualified && effectiveGateBusyForOverride)) {
-		blockingReasons.push("host_test_gate_busy");
-	}
-	if (tooManyRunningTasks) blockingReasons.push("too_many_running_tasks");
-	if (loadTooHigh) blockingReasons.push("host_load_too_high");
-	if (cpuNotIdleEnough) blockingReasons.push("cpu_not_idle_enough");
-
-	const primaryDeferReason: MainlineTrainDispatchDeferReason = blockingReasons[0] ?? "host_load_too_high";
-
+	const bypass = options.ignoreIdleGate || !appliedPolicy.enabled;
+	const diagnostic = Boolean(bypass && options.includeTelemetryWhenBypassed);
+	const delta = bypass && !diagnostic ? null : runMeasureDelta();
+	const decision = delta ? classifyDeltaQualification(delta, appliedPolicy, hasPendingCoverageDebt) : null;
+	const deferReason = bypass ? null : (decision?.deferReason ?? null);
 	return {
-		eligible: false,
-		mode: null,
-		deferReason: primaryDeferReason,
-		triggerDeferOutcome: "deferred_host_busy",
-		deltaEvaluationReason: deltaQualification.reason,
-		urgentBacklogQualified: deltaQualification.urgentBacklogQualified,
-		blockingReasons,
+		eligible: !deferReason,
+		mode: bypass ? "manual_bypass" : deferReason ? null : "resource_queue",
+		deferReason,
+		triggerDeferOutcome: deferReason ? "deferred_minimal_delta" : null,
+		deltaEvaluationReason: decision?.reason ?? null,
+		urgentBacklogQualified: false,
+		blockingReasons: deferReason ? [deferReason] : [],
 		delta,
-		runningTasks,
-		hostIdle,
+		runningTasks:
+			diagnostic && options.deps?.observeRunningTasks
+				? await options.deps.observeRunningTasks({ env: options.env })
+				: null,
+		hostIdle:
+			diagnostic && options.deps?.sampleHostIdle
+				? await options.deps.sampleHostIdle({ env: options.env, sampleDurationMs: 0 })
+				: null,
 		appliedPolicy,
 		maxStaleTrainAgeHours,
 	};

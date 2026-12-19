@@ -68,6 +68,7 @@ async function startFakeOwningInstance(behavior: {
 	hang: boolean;
 	projectName: string;
 	revoked?: boolean;
+	trainWarning?: boolean;
 	// 看板读取被拒：tRPC 层按档位拒绝（带 tRPC 错误信封的 403），或入口自己拒绝（正文 `{ error: "<说明>" }`）。
 	getStateRejection?: "trpc_forbidden" | "ingress_level_forbidden";
 	advertised?: {
@@ -96,6 +97,9 @@ async function startFakeOwningInstance(behavior: {
 						id: "proj",
 						path: `/owner/${behavior.projectName}`,
 						name: behavior.projectName,
+						mainlineTestTrainWarnings: behavior.trainWarning
+							? [{ baseRef: "main", platformKey: "darwin-arm64-node22", reason: "fallback", sinceMs: 10 }]
+							: undefined,
 						taskCounts: { backlog: 0, in_progress: 0, review: 0, done: 0, trash: 0 },
 						availability: { status: "available" },
 					},
@@ -153,7 +157,7 @@ describe("聚合方状态源", () => {
 		vi.stubEnv("HOME", home.path);
 		vi.stubEnv("USERPROFILE", home.path);
 		const healthy = await startFakeOwningInstance({ hang: false, projectName: "healthy" });
-		const hanging = { hang: false, projectName: "hanging" };
+		const hanging = { hang: false, projectName: "hanging", trainWarning: true };
 		const suspended = await startFakeOwningInstance(hanging);
 		await pair("aaaaaaaaaaaa", "healthy", healthy.url);
 		await pair("cccccccccccc", "suspended", suspended.url);
@@ -198,6 +202,10 @@ describe("聚合方状态源", () => {
 			source.listPeerProjectSummaries().find((project) => project.id === "cccccccccccc~proj")
 				?.owningPeerKanbanInstance?.reachabilityStatus,
 		).toBe("unreachable");
+		expect(
+			source.listPeerProjectSummaries().find((project) => project.id === "cccccccccccc~proj")
+				?.mainlineTestTrainWarnings,
+		).toMatchObject([{ reason: "fallback" }]);
 		expect(changeNotifications).toBeGreaterThan(notificationsAfterFirstRead);
 
 		// 此后直接短路：不发请求，立刻给出离线原因。
@@ -221,7 +229,7 @@ describe("聚合方状态源", () => {
 		const home = createTempDir("kanban-peer-state-source-cache-");
 		vi.stubEnv("HOME", home.path);
 		vi.stubEnv("USERPROFILE", home.path);
-		const behavior = { hang: false, projectName: "owner", revoked: false };
+		const behavior = { hang: false, projectName: "owner", revoked: false, trainWarning: true };
 		const owner = await startFakeOwningInstance(behavior);
 		await pair("aaaaaaaaaaaa", "owner", owner.url);
 		const recorded: string[] = [];
@@ -240,12 +248,20 @@ describe("聚合方状态源", () => {
 		await source.readWorkspaceState("aaaaaaaaaaaa~proj");
 		expect(recorded).toEqual(["aaaaaaaaaaaa~proj"]);
 		expect(removedPeers).toEqual([]);
+		expect(source.listPeerProjectSummaries()[0]?.mainlineTestTrainWarnings).toMatchObject([{ reason: "fallback" }]);
+		behavior.trainWarning = false;
+		await source.refreshProjectCatalogs();
+		expect(source.listPeerProjectSummaries()[0]?.mainlineTestTrainWarnings).toBeUndefined();
+		behavior.trainWarning = true;
+		await source.refreshProjectCatalogs();
+		expect(source.listPeerProjectSummaries()[0]?.mainlineTestTrainWarnings).toHaveLength(1);
 
 		behavior.revoked = true;
 		await expect(source.readWorkspaceState("aaaaaaaaaaaa~proj")).rejects.toMatchObject({
 			unavailableReason: "owning_peer_kanban_instance_access_denied",
 		});
 		expect(removedPeers).toContain("aaaaaaaaaaaa");
+		expect(source.listPeerProjectSummaries()[0]?.mainlineTestTrainWarnings).toBeUndefined();
 		expect(recorded).toEqual(["aaaaaaaaaaaa~proj"]);
 	}, 30_000);
 
