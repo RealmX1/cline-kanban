@@ -144,6 +144,15 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 	it("多提交合批推进水位、同提交 0 秒短路、纯后端新提交 0 秒复用 web:test 且失败时不推进水位", async () => {
 		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
 		const env = defaultTrainEnv(fixture);
+		const colors = {
+			FORCE_COLOR: "3",
+			NO_COLOR: "1",
+			NODE_DISABLE_COLORS: "1",
+			CLICOLOR: "1",
+			CLICOLOR_FORCE: "1",
+			COLORTERM: "truecolor",
+		};
+		Object.assign(env, colors);
 		const executedStages: string[] = [];
 
 		const run1 = await runMainlineTestTrain({
@@ -153,10 +162,12 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 			stateRootDirectory: stateRoot,
 			receiptStoreRootDirectory: receiptRoot,
 			stageExecutor: async (input) => {
+				for (const key of Object.keys(colors)) expect(input.env[key], key).toBeUndefined();
 				executedStages.push(input.stage);
 				return { exitCode: 0, stdout: `${input.stage} ok\n`, stderr: "", durationMs: 20 };
 			},
 		});
+		expect(env).toMatchObject(colors);
 		expect(run1.outcome).toBe("passed");
 		if (run1.outcome !== "passed") return;
 		expect(run1.watermarks.watermarksByPlatform[run1.runRecord.platformKey]?.lastGreenCommitSha).toBe(commit1);

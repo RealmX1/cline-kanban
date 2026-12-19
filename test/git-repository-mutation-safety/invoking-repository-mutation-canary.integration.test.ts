@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	type LoadSensitiveDeadlineAnnotatingTestContext,
 	type LoadSensitiveWallClockTwoTierDeadline,
@@ -76,6 +76,28 @@ async function waitForStandardOutputText(
 }
 
 describe.sequential("invoking repository mutation canary", () => {
+	it("发起方同时设置 FORCE_COLOR 和 NO_COLOR 时，两个检查子进程 stderr 的测试文件仍通过", async () => {
+		const files = [
+			"test/runtime/mainline-test-train/terminate-own-descendant-processes.test.ts",
+			"test/runtime/validation-cache/shared-validation-receipt-store.test.ts",
+		];
+		// Vitest 将路径当过滤条件，防止其中一个文件改名后只跑另一个仍然通过。
+		for (const file of files) expect(existsSync(file), file).toBe(true);
+		vi.stubEnv("FORCE_COLOR", "3");
+		vi.stubEnv("NO_COLOR", "1");
+		try {
+			const result = await runCommandWithInvokingRepositoryMutationCanary({
+				invokingDirectoryPath: process.cwd(),
+				command: "vitest",
+				arguments: ["run", "--project", "precommit-safe", ...files],
+			});
+			expect(result.mutationCategories).toEqual([]);
+			expect(result.exitCode).toBe(0);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	}, 90_000);
+
 	it("清除 poisoned Git hook 环境且不触碰牺牲仓库", async () => {
 		const invoking = createCommittedCanaryRepository("poisoned-environment-invoking-repository");
 		const sacrificial = createCommittedCanaryRepository("poisoned-environment-sacrificial-repository");
