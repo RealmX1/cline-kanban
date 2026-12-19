@@ -45,6 +45,7 @@ import {
 import { observeClaudeInboxFromHook } from "../terminal/claude-inbox-delivery";
 import { parseHookRuntimeContextFromEnv } from "../terminal/hook-runtime-context";
 import type { RuntimeAppRouter } from "../trpc/app-router";
+import { resolveToolCallGateHookDenialJson } from "../user-intent-records/tool-call-gate-hook";
 import {
 	extractAgentRaisedToolPermissionPayload,
 	extractAgentRaisedUserQuestionPayload,
@@ -1127,6 +1128,24 @@ function resolveExplorationWorkBranchJobHookDispositionForStdin(
 	return resolveExplorationWorkBranchJobHookDisposition({ hookEventName });
 }
 
+// 提交、推送、公开交回、本机部署之前的检查（判定与理由见 src/user-intent-records/tool-call-gate-hook.ts）。
+// 这张卡依据的决定变了还没答复时，拒绝这次工具调用并返回 true；被拒绝的调用不上报成活动。
+// 必须在上报事件之前调用。绝大多数调用在读任何文件之前就返回 false。
+async function denyToolCallWhenTaskDependsOnChangedDecision(
+	stdinPayload: string,
+	options: HookCommandMetadataOptionValues,
+): Promise<boolean> {
+	const denialJson = await resolveToolCallGateHookDenialJson({
+		stdinPayload,
+		optionHookEventName: options.hookEventName,
+		agent: options.source,
+		environment: process.env,
+	});
+	if (!denialJson) return false;
+	process.stdout.write(`${denialJson}\n`);
+	return true;
+}
+
 async function runHooksNotify(
 	event: RuntimeHookEvent,
 	options: HookCommandMetadataOptionValues,
@@ -1152,6 +1171,7 @@ async function runHooksNotify(
 			}
 			return;
 		}
+		if (await denyToolCallWhenTaskDependsOnChangedDecision(stdinPayload, options)) return;
 		const parsedArgs = {
 			...parseHooksIngestArgs(event, options, payloadArg, stdinPayload),
 			notificationCandidateId: notificationCandidateId ?? undefined,
@@ -1229,6 +1249,7 @@ async function runCodexHookSubcommand(
 		);
 		return;
 	}
+	if (await denyToolCallWhenTaskDependsOnChangedDecision(payload, options)) return;
 
 	process.stdout.write("{}\n");
 
@@ -1446,6 +1467,7 @@ async function runHooksIngest(
 			}
 			return;
 		}
+		if (await denyToolCallWhenTaskDependsOnChangedDecision(stdinPayload, options)) return;
 		const parsedArgs = {
 			...parseHooksIngestArgs(event, options, payloadArg, stdinPayload),
 			notificationCandidateId: notificationCandidateId ?? undefined,

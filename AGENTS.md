@@ -123,6 +123,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 | `docs/subscription-quota-observability-and-quota-blind-isolation.md` | 订阅配额预测、1.5–2× 抗噪滞回、单主去重、Webhook 与五层 Quota-Blind 隔离 |
 | `docs/post-deploy-verification-script-execution-attempt-supervision.md` | PDV 自动脚本 attempt 监督与无浏览器恢复 |
 | `docs/task-conversation-transcript-document-reader.md` / `docs/automatic-agent-failure-continuation.md` | 文档阅读持久转录、网络/容量自动续跑 |
+| `docs/user-utterances-and-decision-ledger.md` | 用户原话索引、决定编号与版本、派活依据、改口通知与提交部署前拦截（内容私密，不进提交） |
 | `docs/prompt-library-agent-input-focus-handoff.md` | Prompt/Command 填入聚焦与手机页签交接 |
 | `docs/agent-harness-kimi.md` / `docs/agent-harness-omp-acp.md` / `docs/agent-harness-cursor.md` | Kimi、OMP(ACP)、Cursor 接入差异与坑 |
 | `docs/runbooks/` / `docs/adr/` / `docs/post-mortems/` / `.plan/docs/` | 跨层 runbook、ADR、事故复盘与大型历史计划 |

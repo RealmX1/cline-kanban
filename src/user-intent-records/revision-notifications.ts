@@ -1,0 +1,274 @@
+// 改口通知：一条决定出了新版本或被撤回后，告诉依赖旧版本的卡。只追加。
+// 「通知到」以对方会话里读得到为准：正文带一个唯一标记，巡检到对方转录的用户消息里找这个标记。
+// 发送命令返回成功不算；通知到没到也不影响拦截。
+import { randomBytes } from "node:crypto";
+import { z } from "zod";
+import { appendRecordLines, type RecordsStorage, readRecordLines, recordsPaths } from "./records-storage";
+import type { DependentTask, PendingDecisionChange } from "./task-decision-dependencies";
+
+const taskSchema = z.object({ workspaceId: z.string(), taskId: z.string(), taskCreatedAt: z.number() });
+
+const createdRecordSchema = z.object({
+	v: z.literal(1),
+	recordType: z.literal("notification_created"),
+	notificationId: z.string().min(1),
+	task: taskSchema,
+	decisionId: z.string(),
+	dependedReference: z.string(),
+	/** 通知的是哪个现状：新版本的引用，或「已撤回」。 */
+	changedTo: z.string(),
+	createdAt: z.string(),
+});
+
+/** 看板对一次发送的说法。只有确定失败才可以重发；还在排队或可能已送达的再发会重复。 */
+export const KANBAN_DELIVERY_OUTCOMES = [
+	"still_queued",
+	"reported_delivered",
+	"possibly_delivered",
+	"definitely_failed",
+	"unknown",
+] as const;
+export type KanbanDeliveryOutcome = (typeof KANBAN_DELIVERY_OUTCOMES)[number];
+
+const sendAttemptRecordSchema = z.object({
+	v: z.literal(1),
+	recordType: z.literal("notification_send_attempted"),
+	notificationId: z.string(),
+	idempotencyKey: z.string(),
+	attemptedAt: z.string(),
+	/** 发送命令当场的结果：受理了，还是直接被拒（附原因）。 */
+	accepted: z.boolean(),
+	detail: z.string().nullable(),
+});
+
+export const NOTIFICATION_STATES = [
+	"not_sent_recipient_absent",
+	"sent_awaiting_readback",
+	"read_in_recipient_session",
+	"not_delivered",
+	"unknown",
+] as const;
+export type NotificationState = (typeof NOTIFICATION_STATES)[number];
+
+const observedRecordSchema = z.object({
+	v: z.literal(1),
+	recordType: z.literal("notification_observed"),
+	notificationId: z.string(),
+	observedAt: z.string(),
+	state: z.enum(NOTIFICATION_STATES),
+	/** 读到时是对方会话里的哪条消息；其余情况写原因。 */
+	detail: z.string(),
+});
+
+const notificationRecordSchema = z.discriminatedUnion("recordType", [
+	createdRecordSchema,
+	sendAttemptRecordSchema,
+	observedRecordSchema,
+]);
+export type RevisionNotificationRecord = z.infer<typeof notificationRecordSchema>;
+
+export interface RevisionNotification {
+	notificationId: string;
+	task: DependentTask;
+	decisionId: string;
+	dependedReference: string;
+	changedTo: string;
+	createdAt: string;
+	sendAttempts: { idempotencyKey: string; attemptedAt: string; accepted: boolean; detail: string | null }[];
+	state: NotificationState;
+	stateDetail: string;
+	stateObservedAt: string | null;
+}
+
+export function projectRevisionNotifications(records: readonly Record<string, unknown>[]): RevisionNotification[] {
+	const byId = new Map<string, RevisionNotification>();
+	for (const raw of records) {
+		const parsed = notificationRecordSchema.safeParse(raw);
+		if (!parsed.success) continue;
+		const record = parsed.data;
+		if (record.recordType === "notification_created") {
+			byId.set(record.notificationId, {
+				notificationId: record.notificationId,
+				task: record.task,
+				decisionId: record.decisionId,
+				dependedReference: record.dependedReference,
+				changedTo: record.changedTo,
+				createdAt: record.createdAt,
+				sendAttempts: [],
+				state: "not_sent_recipient_absent",
+				stateDetail: "还没发出",
+				stateObservedAt: null,
+			});
+			continue;
+		}
+		const notification = byId.get(record.notificationId);
+		if (!notification) continue;
+		if (record.recordType === "notification_send_attempted") {
+			notification.sendAttempts.push({
+				idempotencyKey: record.idempotencyKey,
+				attemptedAt: record.attemptedAt,
+				accepted: record.accepted,
+				detail: record.detail,
+			});
+			// 已经在对方会话里读到的不再被后来的发送记录改回去。
+			if (notification.state !== "read_in_recipient_session") {
+				notification.state = "sent_awaiting_readback";
+				notification.stateDetail = "已发出，等在对方会话里读到";
+				notification.stateObservedAt = record.attemptedAt;
+			}
+			continue;
+		}
+		if (notification.state === "read_in_recipient_session") continue;
+		notification.state = record.state;
+		notification.stateDetail = record.detail;
+		notification.stateObservedAt = record.observedAt;
+	}
+	return [...byId.values()];
+}
+
+export async function loadRevisionNotifications(storage: RecordsStorage): Promise<RevisionNotification[]> {
+	return projectRevisionNotifications(
+		(await readRecordLines(recordsPaths.revisionNotifications(storage.rootDirectory))).records,
+	);
+}
+
+export async function appendRevisionNotificationRecords(
+	storage: RecordsStorage,
+	records: readonly RevisionNotificationRecord[],
+): Promise<void> {
+	await appendRecordLines(recordsPaths.revisionNotifications(storage.rootDirectory), records);
+}
+
+export function notificationKeyOf(
+	change: Pick<PendingDecisionChange, "task" | "dependedReference" | "change">,
+): string {
+	const changedTo = change.change.kind === "superseded" ? change.change.currentReference : "withdrawn";
+	return `${change.task.taskId}@${change.task.taskCreatedAt}:${change.dependedReference}->${changedTo}`;
+}
+
+/** 给还没有通知的待答复变更各建一条通知。同一张卡、同一次变更只建一条。 */
+export function buildMissingNotifications(
+	pending: readonly PendingDecisionChange[],
+	existing: readonly RevisionNotification[],
+	now: Date,
+): Extract<RevisionNotificationRecord, { recordType: "notification_created" }>[] {
+	const existingKeys = new Set(
+		existing.map(
+			(notification) =>
+				`${notification.task.taskId}@${notification.task.taskCreatedAt}:${notification.dependedReference}->${notification.changedTo}`,
+		),
+	);
+	const created: Extract<RevisionNotificationRecord, { recordType: "notification_created" }>[] = [];
+	for (const change of pending) {
+		const key = notificationKeyOf(change);
+		if (existingKeys.has(key)) continue;
+		existingKeys.add(key);
+		created.push({
+			v: 1,
+			recordType: "notification_created",
+			notificationId: `N-${randomBytes(5).toString("hex")}`,
+			task: change.task,
+			decisionId: change.decisionId,
+			dependedReference: change.dependedReference,
+			changedTo: change.change.kind === "superseded" ? change.change.currentReference : "withdrawn",
+			createdAt: now.toISOString(),
+		});
+	}
+	return created;
+}
+
+/** 正文里的唯一标记。回读时只在对方的用户消息里找它。 */
+export function notificationMarkerOf(notificationId: string): string {
+	return `【改口通知 ${notificationId}】`;
+}
+
+const MAXIMUM_CONTENT_CHARACTERS_IN_NOTIFICATION = 400;
+
+export function formatRevisionNotificationMessage(
+	notification: Pick<RevisionNotification, "notificationId" | "decisionId" | "dependedReference" | "changedTo">,
+	currentContent: string | null,
+): string {
+	const lines = [notificationMarkerOf(notification.notificationId), "这是程序发的通知，不是用户亲手输入。", ""];
+	if (notification.changedTo === "withdrawn") {
+		lines.push(`你这张卡依据的决定 ${notification.dependedReference} 已被用户撤回。`);
+	} else {
+		const content = currentContent ?? "";
+		lines.push(
+			`你这张卡依据的决定 ${notification.dependedReference} 已被 ${notification.changedTo} 取代。新的内容：`,
+		);
+		lines.push(
+			content.length > MAXIMUM_CONTENT_CHARACTERS_IN_NOTIFICATION
+				? `${content.slice(0, MAXIMUM_CONTENT_CHARACTERS_IN_NOTIFICATION)}…`
+				: content,
+		);
+	}
+	lines.push(
+		"",
+		"在你答复之前，这张卡的提交、推送、公开交回和本机部署会被拦下。只需回答一个问题：新的决定影响不影响你，影响的话怎么改。",
+		`看全文和出处：kanban user-intent decision show ${notification.decisionId}`,
+		`答复：kanban user-intent answer --decision ${notification.decisionId} --answering ${notification.changedTo} --answer <not_affected|adapted> --explanation "<一句话>"`,
+	);
+	return lines.join("\n");
+}
+
+/** 同一条通知最多发三次：第一次，加上确认没到之后的两次重发。 */
+export const MAXIMUM_NOTIFICATION_SEND_ATTEMPTS = 3;
+
+export interface NotificationPatrolObservation {
+	/** 对方转录里、通知创建之后的用户消息中有没有这个标记；转录读不到时为 "unknown"。 */
+	markerInRecipientSession: { found: true; messageLocator: string } | { found: false } | "unknown";
+	/** 看板对最近一次发送的说法；还没发过时为 null。 */
+	lastDeliveryOutcome: KanbanDeliveryOutcome | null;
+	/** 对方此刻能不能收程序消息（会话活着、没被用户停下、不是没启动的卡）；查不到时为 "unknown"。 */
+	recipientCanReceiveNow: boolean | "unknown";
+}
+
+export interface NotificationPatrolDecision {
+	state: NotificationState;
+	detail: string;
+	action: "none" | "send";
+}
+
+/**
+ * 巡检对一条通知的判断。重发只在「上次确实没到、对方现在在」时发生：
+ * 还在看板队列里等对方空闲的、看板说可能已送达的，都只等不发，免得同一条通知塞进去好几次。
+ */
+export function decideNotificationPatrolStep(
+	notification: Pick<RevisionNotification, "sendAttempts">,
+	observation: NotificationPatrolObservation,
+): NotificationPatrolDecision {
+	const marker = observation.markerInRecipientSession;
+	if (marker !== "unknown" && marker.found)
+		return { state: "read_in_recipient_session", detail: marker.messageLocator, action: "none" };
+	const attempts = notification.sendAttempts.length;
+	if (marker === "unknown")
+		return { state: "unknown", detail: "读不到对方的会话记录，不知道到没到；不重发", action: "none" };
+	if (attempts === 0) {
+		if (observation.recipientCanReceiveNow === true)
+			return { state: "sent_awaiting_readback", detail: "第一次发送", action: "send" };
+		return {
+			state: "not_sent_recipient_absent",
+			detail:
+				observation.recipientCanReceiveNow === "unknown"
+					? "不知道对方会话在不在，先不发"
+					: "对方会话不在（没启动、被停下或已回收），没有发",
+			action: "none",
+		};
+	}
+	const outcome = observation.lastDeliveryOutcome ?? "unknown";
+	if (outcome === "still_queued")
+		return { state: "sent_awaiting_readback", detail: "在看板队列里等对方空闲", action: "none" };
+	if (outcome === "possibly_delivered" || outcome === "unknown")
+		return {
+			state: "sent_awaiting_readback",
+			detail: "看板说不准到没到，对方会话里还没读到；不重发",
+			action: "none",
+		};
+	if (outcome === "reported_delivered")
+		return { state: "not_delivered", detail: "看板说已送达，但对方会话里读不到这条通知", action: "none" };
+	if (attempts >= MAXIMUM_NOTIFICATION_SEND_ATTEMPTS)
+		return { state: "not_delivered", detail: `发了 ${attempts} 次都没到，不再重发`, action: "none" };
+	if (observation.recipientCanReceiveNow === true)
+		return { state: "sent_awaiting_readback", detail: `上次确实没到，第 ${attempts + 1} 次发送`, action: "send" };
+	return { state: "not_delivered", detail: "上次没到，对方会话现在不在，等它在了再发", action: "none" };
+}

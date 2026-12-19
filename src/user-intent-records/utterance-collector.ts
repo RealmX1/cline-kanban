@@ -1,0 +1,541 @@
+// 收录：把看板登记过的会话（和手动指定的会话）里的用户原话收进索引，并记下每个会话看到了哪里、没看的为什么没看。
+// 查询之前会先跑一遍带时间预算的收录，新近变动的会话先看，所以刚说完的话也查得到；预算用完就如实说「没追平」。
+import type { HostDeliveryRecord, HostSession, HostTaskCard, HostWorkspace, UserIntentHostAccess } from "./host-access";
+import {
+	ensureRecordsRoot,
+	isPlainRecord,
+	type RecordsStorage,
+	readJsonFileIfPresent,
+	recordsPaths,
+	writeJsonFileAtomic,
+} from "./records-storage";
+import {
+	classifySessionUserInputs,
+	type DeliveryRecordForClassification,
+	UTTERANCE_CLASSIFIER_VERSION,
+	type UtteranceExclusionReason,
+} from "./utterance-collection";
+import { appendUtterances, loadUtteranceIndex, retractUtterance, type UtteranceRecord } from "./utterance-index";
+
+export const SESSION_COVERAGE_STATUSES = [
+	"collected",
+	"unreadable",
+	"unsupported_agent",
+	"delivery_registry_unreadable",
+	"not_caught_up",
+] as const;
+export type SessionCoverageStatus = (typeof SESSION_COVERAGE_STATUSES)[number];
+
+export interface SessionCoverage {
+	agent: string;
+	nativeSessionId: string;
+	workspaceId: string | null;
+	kanbanSessionId: string | null;
+	taskId: string | null;
+	transcriptPath: string | null;
+	status: SessionCoverageStatus;
+	/** 没读到的原因；读到了为 null。 */
+	reason: string | null;
+	sizeBytes: number | null;
+	modifiedAtMs: number | null;
+	parserVersion: string | null;
+	redactionPolicyVersion: string | null;
+	classifierVersion: number | null;
+	utteranceCount: number;
+	duplicateOfOtherSessionCount: number;
+	excludedCounts: Partial<Record<UtteranceExclusionReason, number>>;
+	/** 这次有东西没判断成（原因写在 reason 里），下次收录要重看，即使转录没变。 */
+	needsRecheck: boolean;
+	checkedAt: string;
+}
+
+export interface UtteranceCoverageFile {
+	v: 1;
+	sessions: Record<string, SessionCoverage>;
+	/** 每个项目里看到过的最早一条投递登记的时间。只会往早改：早于它的消息对不上登记不说明任何问题。 */
+	earliestDeliveryRegisteredAtByWorkspaceId: Record<string, string>;
+	/** 查到过的建卡人（建卡之后不会变），键是「项目、卡号、建卡时间」。 */
+	taskCreatorCategoryByCardKey: Record<string, string>;
+	lastRun: { startedAt: string; finishedAt: string; caughtUp: boolean; sessionsNotCaughtUp: number } | null;
+}
+
+export function sessionCoverageKey(session: Pick<HostSession, "agent" | "nativeSessionId">): string {
+	return `${session.agent}:${session.nativeSessionId}`;
+}
+
+export async function readUtteranceCoverage(storage: RecordsStorage): Promise<UtteranceCoverageFile> {
+	const stored = await readJsonFileIfPresent(recordsPaths.utteranceCoverage(storage.rootDirectory));
+	if (isPlainRecord(stored) && stored.v === 1 && isPlainRecord(stored.sessions)) {
+		const file = stored as unknown as UtteranceCoverageFile;
+		return {
+			v: 1,
+			sessions: file.sessions,
+			earliestDeliveryRegisteredAtByWorkspaceId: file.earliestDeliveryRegisteredAtByWorkspaceId ?? {},
+			taskCreatorCategoryByCardKey: file.taskCreatorCategoryByCardKey ?? {},
+			lastRun: file.lastRun ?? null,
+		};
+	}
+	return {
+		v: 1,
+		sessions: {},
+		earliestDeliveryRegisteredAtByWorkspaceId: {},
+		taskCreatorCategoryByCardKey: {},
+		lastRun: null,
+	};
+}
+
+export interface CollectionRequest {
+	storage: RecordsStorage;
+	host: UserIntentHostAccess;
+	/** 最多花多久；null 表示不限（补收用）。 */
+	timeBudgetMs: number | null;
+	/** 只看这些项目；不给就看全部。 */
+	workspaceIds?: readonly string[];
+	/** 手动指定的会话（看板没登记的也可以）。 */
+	additionalSessions?: readonly HostSession[];
+	/** 单调时钟，测试里可替换。 */
+	elapsedMs?: () => number;
+}
+
+export interface CollectionReport {
+	caughtUp: boolean;
+	sessionsKnown: number;
+	sessionsLookedAt: number;
+	sessionsNotCaughtUp: number;
+	utterancesAdded: number;
+	utterancesReclassified: number;
+	utterancesRetracted: number;
+	/** 这次没读到的会话和原因。 */
+	notRead: { agent: string; nativeSessionId: string; taskId: string | null; reason: string }[];
+	/** 列不出会话的项目和原因。 */
+	workspacesNotListed: { workspaceId: string; reason: string }[];
+}
+
+interface WorkItem {
+	session: HostSession;
+	workspace: HostWorkspace | null;
+	card: HostTaskCard | null;
+	sizeBytes: number | null;
+	modifiedAtMs: number | null;
+}
+
+const REVIEW_COMMENTS_SOURCE_LABEL = "评审意见";
+
+function toClassificationDelivery(
+	delivery: HostDeliveryRecord,
+	normalize: (text: string) => string,
+): DeliveryRecordForClassification {
+	// 别的设备转来的消息，标签前面多一段设备名；看最后一段。
+	const label = delivery.sourceLabel?.split(" · ").at(-1) ?? null;
+	return {
+		messageType: delivery.messageType,
+		isComposedReviewComments: delivery.messageType === "human_message" && label === REVIEW_COMMENTS_SOURCE_LABEL,
+		normalizedBody: normalize(delivery.text),
+		registeredAt: delivery.registeredAt,
+	};
+}
+
+function isSameUtteranceContent(left: UtteranceRecord, right: UtteranceRecord): boolean {
+	return (
+		left.textSha256 === right.textSha256 &&
+		left.kind === right.kind &&
+		left.channel === right.channel &&
+		JSON.stringify(left.spans) === JSON.stringify(right.spans) &&
+		JSON.stringify(left.question) === JSON.stringify(right.question)
+	);
+}
+
+const COVERAGE_FLUSH_EVERY_SESSIONS = 25;
+
+export async function collectUtterances(request: CollectionRequest): Promise<CollectionReport> {
+	const { storage, host } = request;
+	await ensureRecordsRoot(storage);
+	const startedAtMs = Date.now();
+	const elapsedMs = request.elapsedMs ?? (() => Date.now() - startedAtMs);
+	const startedAt = storage.now().toISOString();
+	const versions = host.parsingVersions();
+	const device = await host.deviceLabel();
+	const coverage = await readUtteranceCoverage(storage);
+	const report: CollectionReport = {
+		caughtUp: true,
+		sessionsKnown: 0,
+		sessionsLookedAt: 0,
+		sessionsNotCaughtUp: 0,
+		utterancesAdded: 0,
+		utterancesReclassified: 0,
+		utterancesRetracted: 0,
+		notRead: [],
+		workspacesNotListed: [],
+	};
+
+	// 第一步：列出全部会话，挑出需要看的（没看过、上次没读到、转录变了、规则版本变了）。
+	const workItems: WorkItem[] = [];
+	const seenKeys = new Set<string>();
+	const pendingCoverage = new Map<string, SessionCoverage>();
+	const considerSession = async (session: HostSession, workspace: HostWorkspace | null, card: HostTaskCard | null) => {
+		const key = sessionCoverageKey(session);
+		if (seenKeys.has(key)) return;
+		seenKeys.add(key);
+		report.sessionsKnown += 1;
+		const previous = coverage.sessions[key];
+		if (!host.supportsAgent(session.agent)) {
+			if (previous?.status !== "unsupported_agent")
+				pendingCoverage.set(key, {
+					...emptyCoverage(session, storage.now().toISOString()),
+					status: "unsupported_agent",
+					reason: "第一版只收 Claude 和 Codex 的会话",
+				});
+			return;
+		}
+		const stats = await host.statTranscript(session);
+		const unchanged =
+			previous?.status === "collected" &&
+			!previous.needsRecheck &&
+			stats !== null &&
+			previous.sizeBytes === stats.sizeBytes &&
+			previous.modifiedAtMs === stats.modifiedAtMs &&
+			previous.parserVersion === versions.parserVersion &&
+			previous.redactionPolicyVersion === versions.redactionPolicyVersion &&
+			previous.classifierVersion === UTTERANCE_CLASSIFIER_VERSION;
+		if (unchanged) return;
+		// 转录一直读不到、且情况没变的，不必每次都重试到底：照旧记着原因即可。
+		if (previous?.status === "unreadable" && stats === null && previous.transcriptPath === session.transcriptPath) {
+			report.notRead.push({
+				agent: session.agent,
+				nativeSessionId: session.nativeSessionId,
+				taskId: session.task?.taskId ?? null,
+				reason: previous.reason ?? "读不到",
+			});
+			return;
+		}
+		workItems.push({
+			session,
+			workspace,
+			card,
+			sizeBytes: stats?.sizeBytes ?? null,
+			modifiedAtMs: stats?.modifiedAtMs ?? null,
+		});
+	};
+
+	const workspaces = (await host.listWorkspaces()).filter(
+		(workspace) => !request.workspaceIds || request.workspaceIds.includes(workspace.workspaceId),
+	);
+	const cardsByWorkspaceId = new Map<string, Map<string, HostTaskCard>>();
+	for (const workspace of workspaces) {
+		try {
+			const cards = new Map((await host.listTaskCards(workspace.workspaceId)).map((card) => [card.taskId, card]));
+			cardsByWorkspaceId.set(workspace.workspaceId, cards);
+			for (const session of await host.listSessions(workspace.workspaceId)) {
+				const card = session.task ? (cards.get(session.task.taskId) ?? null) : null;
+				// 卡号被后来的新卡重用时，旧会话不算到新卡头上。
+				const sameCard = card && session.task && card.taskCreatedAt === session.task.taskCreatedAt ? card : null;
+				await considerSession(session, workspace, sameCard);
+			}
+		} catch (error) {
+			report.workspacesNotListed.push({
+				workspaceId: workspace.workspaceId,
+				reason: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+	for (const session of request.additionalSessions ?? []) await considerSession(session, null, null);
+
+	// 新近变动的先看：用户刚说的话在最近动过的转录里。
+	workItems.sort((left, right) => (right.modifiedAtMs ?? 0) - (left.modifiedAtMs ?? 0));
+
+	const index = await loadUtteranceIndex(storage);
+	const utteranceById = new Map<string, UtteranceRecord>();
+	const utteranceIdByDedupKey = new Map<string, string>();
+	const utteranceIdsBySession = new Map<string, Set<string>>();
+	const rememberUtterance = (utterance: UtteranceRecord) => {
+		utteranceById.set(utterance.utteranceId, utterance);
+		utteranceIdByDedupKey.set(utterance.dedupKey, utterance.utteranceId);
+		const sessionKey = sessionCoverageKey(utterance);
+		const ids = utteranceIdsBySession.get(sessionKey) ?? new Set<string>();
+		ids.add(utterance.utteranceId);
+		utteranceIdsBySession.set(sessionKey, ids);
+	};
+	for (const utterance of index.utterances) rememberUtterance(utterance);
+	const deliveriesByWorkspaceId = new Map<
+		string,
+		{
+			bySessionId: Map<string, HostDeliveryRecord[]>;
+			earliestRegisteredAt: string | null;
+			unreadableReason: string | null;
+		}
+	>();
+	const earliestDeliveryRegisteredAtByWorkspaceId = { ...coverage.earliestDeliveryRegisteredAtByWorkspaceId };
+	const taskCreatorCategoryByCardKey = { ...coverage.taskCreatorCategoryByCardKey };
+
+	const loadWorkspaceDeliveries = async (workspaceId: string, kanbanSessionIds: readonly string[]) => {
+		const cached = deliveriesByWorkspaceId.get(workspaceId);
+		if (cached) return cached;
+		const read = await host.listDeliveries(workspaceId, kanbanSessionIds);
+		const bySessionId = new Map<string, HostDeliveryRecord[]>();
+		let earliestRegisteredAt: string | null = earliestDeliveryRegisteredAtByWorkspaceId[workspaceId] ?? null;
+		for (const delivery of read.deliveries) {
+			const bucket = bySessionId.get(delivery.kanbanSessionId) ?? [];
+			bucket.push(delivery);
+			bySessionId.set(delivery.kanbanSessionId, bucket);
+			if (delivery.registeredAt && (!earliestRegisteredAt || delivery.registeredAt < earliestRegisteredAt))
+				earliestRegisteredAt = delivery.registeredAt;
+		}
+		if (earliestRegisteredAt) earliestDeliveryRegisteredAtByWorkspaceId[workspaceId] = earliestRegisteredAt;
+		const loaded = { bySessionId, earliestRegisteredAt, unreadableReason: read.unreadableReason };
+		deliveriesByWorkspaceId.set(workspaceId, loaded);
+		return loaded;
+	};
+
+	const flushCoverage = async (finished: boolean) => {
+		if (pendingCoverage.size === 0 && !finished) return;
+		const path = recordsPaths.utteranceCoverage(storage.rootDirectory);
+		await storage.withFileLock(path, async () => {
+			const latest = await readUtteranceCoverage(storage);
+			for (const [key, value] of pendingCoverage) latest.sessions[key] = value;
+			for (const [workspaceId, earliest] of Object.entries(earliestDeliveryRegisteredAtByWorkspaceId)) {
+				const stored = latest.earliestDeliveryRegisteredAtByWorkspaceId[workspaceId];
+				if (!stored || earliest < stored) latest.earliestDeliveryRegisteredAtByWorkspaceId[workspaceId] = earliest;
+			}
+			Object.assign(latest.taskCreatorCategoryByCardKey, taskCreatorCategoryByCardKey);
+			if (finished)
+				latest.lastRun = {
+					startedAt,
+					finishedAt: storage.now().toISOString(),
+					caughtUp: report.caughtUp,
+					sessionsNotCaughtUp: report.sessionsNotCaughtUp,
+				};
+			await writeJsonFileAtomic(path, latest);
+		});
+		pendingCoverage.clear();
+	};
+
+	// 第二步：逐个会话读、分类、对账。
+	for (const [position, item] of workItems.entries()) {
+		const key = sessionCoverageKey(item.session);
+		const checkedAt = storage.now().toISOString();
+		if (request.timeBudgetMs !== null && elapsedMs() > request.timeBudgetMs) {
+			report.caughtUp = false;
+			report.sessionsNotCaughtUp = workItems.length - position;
+			for (const rest of workItems.slice(position)) {
+				const restKey = sessionCoverageKey(rest.session);
+				const previous = coverage.sessions[restKey];
+				pendingCoverage.set(restKey, {
+					...(previous ?? emptyCoverage(rest.session, checkedAt)),
+					status: "not_caught_up",
+					reason: "这次收录的时间用完了，还没看到这个会话",
+					checkedAt,
+				});
+			}
+			break;
+		}
+		report.sessionsLookedAt += 1;
+		const base = emptyCoverage(item.session, checkedAt);
+		const markNotRead = (status: SessionCoverageStatus, reason: string) => {
+			pendingCoverage.set(key, { ...base, status, reason });
+			report.notRead.push({
+				agent: item.session.agent,
+				nativeSessionId: item.session.nativeSessionId,
+				taskId: item.session.task?.taskId ?? null,
+				reason,
+			});
+		};
+
+		const read = await host.readTranscript(item.session);
+		if (read.status === "unreadable") {
+			markNotRead("unreadable", read.reason);
+			continue;
+		}
+		let parsed: ReturnType<UserIntentHostAccess["parseTranscript"]>;
+		try {
+			parsed = host.parseTranscript(item.session.agent, read.jsonlText, item.session.transcriptPath ?? "");
+		} catch (error) {
+			markNotRead("unreadable", `解析转录出错：${error instanceof Error ? error.message : String(error)}`);
+			continue;
+		}
+		if (!parsed) {
+			// 空文件也走到这里：没有内容可收，按看过了算。
+			pendingCoverage.set(key, {
+				...base,
+				status: "collected",
+				sizeBytes: read.sizeBytes,
+				modifiedAtMs: read.modifiedAtMs,
+				parserVersion: versions.parserVersion,
+				redactionPolicyVersion: versions.redactionPolicyVersion,
+				classifierVersion: UTTERANCE_CLASSIFIER_VERSION,
+			});
+			continue;
+		}
+
+		let deliveries: DeliveryRecordForClassification[] = [];
+		let earliestDeliveryRegisteredAt: string | null = null;
+		if (item.session.workspaceId) {
+			const workspaceSessionIds = workItems
+				.filter((other) => other.session.workspaceId === item.session.workspaceId && other.session.kanbanSessionId)
+				.map((other) => other.session.kanbanSessionId as string);
+			const loaded = await loadWorkspaceDeliveries(item.session.workspaceId, [...new Set(workspaceSessionIds)]);
+			if (loaded.unreadableReason) {
+				// 登记读不出来时分不清哪些是程序发的，宁可这次不收。
+				markNotRead("delivery_registry_unreadable", loaded.unreadableReason);
+				continue;
+			}
+			earliestDeliveryRegisteredAt = loaded.earliestRegisteredAt;
+			deliveries = (
+				item.session.kanbanSessionId ? (loaded.bySessionId.get(item.session.kanbanSessionId) ?? []) : []
+			).map((delivery) => toClassificationDelivery(delivery, host.normalizeDeliveryBody));
+		}
+
+		// 建卡时的首条消息算不算用户的话，要看建卡的是谁。查不到时这次不收它、也不撤销以前收的，下次重看。
+		let taskCreatedByHumanUser = false;
+		let creatorUnknown = false;
+		if (deliveries.some((delivery) => delivery.messageType === "session_startup")) {
+			if (!item.card) creatorUnknown = true;
+			else {
+				const cardKey = `${item.card.workspaceId}\n${item.card.taskId}\n${item.card.taskCreatedAt}`;
+				let category: string | null = taskCreatorCategoryByCardKey[cardKey] ?? null;
+				if (!category) {
+					category = await host.queryTaskCreatorCategory(item.card).catch(() => null);
+					if (category) taskCreatorCategoryByCardKey[cardKey] = category;
+				}
+				taskCreatedByHumanUser = category === "human_user";
+				creatorUnknown = category === null;
+			}
+		}
+
+		const nativeSessionId = item.session.nativeSessionId || parsed.nativeSessionId || "";
+		const classified = classifySessionUserInputs(parsed.inputs, {
+			device,
+			agent: item.session.agent,
+			nativeSessionId,
+			transcriptPath: item.session.transcriptPath ?? "",
+			kanbanTask:
+				item.session.workspaceId && item.session.task
+					? {
+							workspaceId: item.session.workspaceId,
+							taskId: item.session.task.taskId,
+							taskCreatedAt: item.session.task.taskCreatedAt,
+							conversationSessionId: item.session.kanbanSessionId,
+						}
+					: null,
+			deliveries,
+			taskCreatedByHumanUser,
+			earliestDeliveryRegisteredAt,
+			harnessMarksPastedContent: item.session.agent === "claude",
+			rejectUtteranceText: host.rejectTextCarryingQuotaInformation,
+			redactionPolicyVersion: versions.redactionPolicyVersion,
+			collectedAt: checkedAt,
+		});
+
+		// 对账：新的追加；内容变了的追加一条新记录；这次不再算原话的追加撤销。已收的正文不改不删。
+		const toAppend: UtteranceRecord[] = [];
+		const producedIds = new Set<string>();
+		let duplicateOfOtherSessionCount = 0;
+		for (const utterance of classified.utterances) {
+			const existing = utteranceById.get(utterance.utteranceId);
+			if (existing) {
+				producedIds.add(utterance.utteranceId);
+				if (!isSameUtteranceContent(existing, utterance)) {
+					toAppend.push(utterance);
+					report.utterancesReclassified += 1;
+				}
+				continue;
+			}
+			// 分叉出的会话带着父会话消息的副本：同一条只收一次，出处留最先收到的那份。
+			const sameMessageElsewhere = utteranceIdByDedupKey.get(utterance.dedupKey);
+			if (sameMessageElsewhere && sameMessageElsewhere !== utterance.utteranceId) {
+				duplicateOfOtherSessionCount += 1;
+				continue;
+			}
+			producedIds.add(utterance.utteranceId);
+			toAppend.push(utterance);
+			report.utterancesAdded += 1;
+		}
+		const sessionKey = sessionCoverageKey({ agent: item.session.agent, nativeSessionId });
+		// 查不到建卡人时，只有以前收下的「建卡时的首条消息」不下结论；其余不再产出的照常撤销。
+		const noLongerProduced = [...(utteranceIdsBySession.get(sessionKey) ?? [])].filter(
+			(utteranceId) =>
+				!producedIds.has(utteranceId) &&
+				!(creatorUnknown && utteranceById.get(utteranceId)?.channel === "kanban_task_creation"),
+		);
+		await appendUtterances(storage, toAppend);
+		for (const utterance of toAppend) rememberUtterance(utterance);
+		for (const utteranceId of noLongerProduced) {
+			const utterance = utteranceById.get(utteranceId);
+			if (!utterance) continue;
+			await retractUtterance(storage, utteranceId, "重看这个会话后，这条不再算用户亲手输入");
+			utteranceById.delete(utteranceId);
+			utteranceIdsBySession.get(sessionKey)?.delete(utteranceId);
+			if (utteranceIdByDedupKey.get(utterance.dedupKey) === utteranceId)
+				utteranceIdByDedupKey.delete(utterance.dedupKey);
+			report.utterancesRetracted += 1;
+		}
+
+		pendingCoverage.set(key, {
+			...base,
+			nativeSessionId,
+			status: "collected",
+			sizeBytes: read.sizeBytes,
+			modifiedAtMs: read.modifiedAtMs,
+			parserVersion: versions.parserVersion,
+			redactionPolicyVersion: versions.redactionPolicyVersion,
+			classifierVersion: UTTERANCE_CLASSIFIER_VERSION,
+			utteranceCount: producedIds.size,
+			duplicateOfOtherSessionCount,
+			excludedCounts: classified.excludedCounts,
+			needsRecheck: creatorUnknown,
+			reason: creatorUnknown ? "建卡的是谁查不到，建卡时的首条消息这次没收" : null,
+		});
+
+		// 对话被搬到另一份转录里接着进行时，把接续的那份也排进来。
+		const continuation = await host.followContinuation(item.session);
+		if (continuation && continuation.transcriptPath !== item.session.transcriptPath) {
+			const continued: HostSession = {
+				...item.session,
+				nativeSessionId: continuation.nativeSessionId,
+				transcriptPath: continuation.transcriptPath,
+			};
+			if (!seenKeys.has(sessionCoverageKey(continued))) {
+				seenKeys.add(sessionCoverageKey(continued));
+				report.sessionsKnown += 1;
+				const stats = await host.statTranscript(continued);
+				workItems.push({
+					session: continued,
+					workspace: item.workspace,
+					card: item.card,
+					sizeBytes: stats?.sizeBytes ?? null,
+					modifiedAtMs: stats?.modifiedAtMs ?? null,
+				});
+			}
+		}
+
+		if (pendingCoverage.size >= COVERAGE_FLUSH_EVERY_SESSIONS) await flushCoverage(false);
+	}
+
+	await flushCoverage(true);
+	return report;
+}
+
+function emptyCoverage(session: HostSession, checkedAt: string): SessionCoverage {
+	return {
+		agent: session.agent,
+		nativeSessionId: session.nativeSessionId,
+		workspaceId: session.workspaceId,
+		kanbanSessionId: session.kanbanSessionId,
+		taskId: session.task?.taskId ?? null,
+		transcriptPath: session.transcriptPath,
+		status: "collected",
+		reason: null,
+		sizeBytes: null,
+		modifiedAtMs: null,
+		parserVersion: null,
+		redactionPolicyVersion: null,
+		classifierVersion: null,
+		utteranceCount: 0,
+		duplicateOfOtherSessionCount: 0,
+		excludedCounts: {},
+		needsRecheck: false,
+		checkedAt,
+	};
+}
+
+/** 默认的查询前收录预算。 */
+export const DEFAULT_COLLECTION_TIME_BUDGET_MS = 20_000;

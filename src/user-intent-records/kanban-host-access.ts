@@ -1,0 +1,429 @@
+// 接口 host-access.ts 的真实实现。这个模块里只有本文件直接读看板的状态和复用看板的转录读取；
+// 都是只读调用，发消息与查建卡人两件事由命令层把看板现成的函数传进来。
+import { readFile, stat } from "node:fs/promises";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import { DSCC_PARSER_VERSION, REDACTION_POLICY_VERSION, redactSecrets } from "deterministic-session-context-core/core";
+import { followClaudeCodeConversationContinuedInChainFromTranscript } from "../agent-session-history/claude-code-transcript-continued-in-chain";
+import {
+	readCodexTranscriptCompleteLines,
+	statCodexTranscriptReadSource,
+} from "../agent-session-history/codex-transcript-read-source";
+import { parseTranscriptToSessionExtractionTrace } from "../agent-session-history/session-context-core-transcript-bridge";
+import type { QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
+import { resolveManagedTaskPromptDeliveryMetadata } from "../core/managed-task-prompt-delivery";
+import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
+import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
+import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import {
+	findTaskMessageInjectionRecord,
+	getTaskMessageInjectionLedgerPath,
+	isTaskMessageInjectionRecordGatedUntilAgentIdle,
+	isTaskMessageInjectionRecordPossiblyDelivered,
+	readTaskMessageInjectionLedger,
+	type TaskMessageInjectionRecord,
+} from "../core/task-message-injection-ledger";
+import { readDailyWorkProgressStatisticsStore } from "../daily-work-progress-statistics/daily-work-progress-statistics-store";
+import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
+import { readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus } from "../state/queued-task-prompt-delivery-store";
+import { getRuntimeHomePath } from "../state/runtime-home-path";
+import {
+	getWorkspaceDirectoryPath,
+	listWorkspaceIndexEntries,
+	loadPersistedWorkspaceSessionsById,
+	loadWorkspaceBoardById,
+} from "../state/workspace-state";
+import type {
+	HostDeliveryRecord,
+	HostMessageDeliveryReport,
+	HostParsedTranscript,
+	HostSession,
+	HostTaskCard,
+	HostTranscriptRead,
+	UserIntentHostAccess,
+} from "./host-access";
+import {
+	KANBAN_DELIVERY_MESSAGE_TYPES,
+	type KanbanDeliveryMessageType,
+	type ParsedUserInput,
+} from "./utterance-collection";
+
+/** 第一版只收这两种 agent 的会话：只有它们的转录形状对着真实会话核对过。 */
+export const AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES: readonly string[] = ["claude", "codex"];
+
+const MAXIMUM_TRANSCRIPT_BYTES = 256 * 1024 * 1024;
+const DELIVERY_HISTORY_PAGE_SIZE = 200;
+const MAXIMUM_DELIVERY_HISTORY_PAGES_PER_SESSION = 50;
+
+function describeError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function toIso(epochMs: number | null | undefined): string | null {
+	return typeof epochMs === "number" && Number.isFinite(epochMs) ? new Date(epochMs).toISOString() : null;
+}
+
+function toMessageType(value: string): KanbanDeliveryMessageType {
+	return (KANBAN_DELIVERY_MESSAGE_TYPES as readonly string[]).includes(value)
+		? (value as KanbanDeliveryMessageType)
+		: "unknown";
+}
+
+function toHostDeliveryRecord(entry: QueuedTaskPromptDeliveryEntry): HostDeliveryRecord {
+	const metadata = resolveManagedTaskPromptDeliveryMetadata(entry);
+	return {
+		kanbanSessionId: entry.taskId,
+		messageType: toMessageType(metadata.messageType),
+		sourceLabel: metadata.sourceLabel,
+		text: entry.text,
+		registeredAt: toIso(entry.enqueuedAt),
+	};
+}
+
+/**
+ * 把核心包解析出的条目变成这个模块认的用户输入。只取三种：用户消息、选项作答、驳回计划时附的话。
+ * 工具调用被拒时的附言第一版不收。
+ */
+export function parseUserInputsWithSessionContextCore(
+	agent: string,
+	jsonlText: string,
+	transcriptPath: string,
+): HostParsedTranscript | null {
+	if (!AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES.includes(agent)) return null;
+	const trace = parseTranscriptToSessionExtractionTrace({
+		jsonlText,
+		agentId: agent,
+		sourceFile: transcriptPath,
+		// 回合中途的排队消息只有这里要：下面每一条都会对着投递登记比对。
+		sanitizationOptions: { keepClaudeMidTurnQueuedCommands: true },
+	});
+	if (!trace) return null;
+	const inputs: ParsedUserInput[] = [];
+	for (const item of trace.canonicalItems) {
+		if (item.kind === "user_prompt") {
+			// Codex 的异步提问：作答是一条用户消息，正文是程序包的；拆成逐题的回答，与同步提问一个样子。
+			if (item.asyncQuestionReplies) {
+				item.asyncQuestionReplies.forEach((reply, index) => {
+					if (!reply.answerText.trim()) return;
+					const offered = reply.offeredOptionLabels ?? [];
+					const pickedOffered = offered.includes(reply.answerText);
+					inputs.push({
+						kind: "option_answer",
+						messageId:
+							reply.toolCallId !== null && reply.questionIndex !== null
+								? `${reply.toolCallId}/q${reply.questionIndex + 1}`
+								: `${item.nativeMessageId ?? item.sourceSpan.sourceLocator}/q${index + 1}`,
+						utteredAt: item.timestampIso,
+						question: {
+							text: reply.questionText,
+							header: null,
+							options: offered,
+							selected: pickedOffered ? [reply.answerText] : [],
+							note: pickedOffered ? null : reply.answerText,
+						},
+						startLine: item.sourceSpan.startLine,
+					});
+				});
+				continue;
+			}
+			inputs.push({
+				kind: "prompt",
+				variant: "typed",
+				messageId: item.nativeMessageId ?? item.sourceSpan.sourceLocator,
+				utteredAt: item.timestampIso,
+				text: item.text,
+				segments: item.inputSegments ?? null,
+				midTurn: item.promptSource === "mid_turn_queued_command",
+				declaredProgrammatic: item.authorship !== "human_typed" || item.programmaticDeclarationSource !== null,
+				harnessExpanded: item.promptSource === "codex_skill_expansion",
+				startLine: item.sourceSpan.startLine,
+			});
+			continue;
+		}
+		if (item.kind === "structured_user_decision") {
+			if (item.resolutionState !== "answered") continue;
+			item.questions.forEach((question, index) => {
+				if (question.selectedOptionLabels.length === 0 && !question.freeTextNote?.trim()) return;
+				inputs.push({
+					kind: "option_answer",
+					messageId: `${item.toolCallId ?? item.sourceSpan.sourceLocator}/q${index + 1}`,
+					utteredAt: item.timestampIso,
+					question: {
+						text: question.questionText,
+						header: question.header,
+						options: question.options.map((option) => option.label),
+						selected: question.selectedOptionLabels,
+						note: question.freeTextNote,
+					},
+					startLine: item.sourceSpan.startLine,
+				});
+			});
+			continue;
+		}
+		if (item.kind === "plan_lifecycle_event" && item.stage === "rejected_followup" && item.followupInstructionText) {
+			inputs.push({
+				kind: "prompt",
+				variant: "plan_rejection_followup",
+				messageId: `${item.sourceSpan.sourceLocator}/plan-rejection-followup`,
+				utteredAt: item.timestampIso,
+				text: item.followupInstructionText,
+				segments: null,
+				midTurn: false,
+				declaredProgrammatic: false,
+				harnessExpanded: false,
+				startLine: item.sourceSpan.startLine,
+			});
+		}
+	}
+	return { inputs, nativeSessionId: trace.metadata.sessionId || null };
+}
+
+export function findAssistantTextBeforeUserMessageWithSessionContextCore(
+	agent: string,
+	jsonlText: string,
+	transcriptPath: string,
+	messageId: string,
+): { messageId: string; text: string } | null {
+	const trace = parseTranscriptToSessionExtractionTrace({
+		jsonlText,
+		agentId: agent,
+		sourceFile: transcriptPath,
+		sanitizationOptions: { keepClaudeMidTurnQueuedCommands: true },
+	});
+	if (!trace) return null;
+	let assistantTexts: string[] = [];
+	let lastAssistantLocator = "";
+	for (const item of trace.canonicalItems) {
+		if (item.kind === "assistant_message") {
+			assistantTexts.push(item.text);
+			lastAssistantLocator = item.sourceSpan.sourceLocator;
+			continue;
+		}
+		if (item.kind !== "user_prompt") continue;
+		if ((item.nativeMessageId ?? item.sourceSpan.sourceLocator) === messageId)
+			return assistantTexts.length > 0 ? { messageId: lastAssistantLocator, text: assistantTexts.join("\n") } : null;
+		assistantTexts = [];
+	}
+	return null;
+}
+
+/** 看板注入账本里的一条记录，换成这个模块认的说法。能不能重发照看板自己的口径。 */
+export function toHostMessageDeliveryReport(record: TaskMessageInjectionRecord): HostMessageDeliveryReport {
+	const detail = record.terminal_delivery_failure_reason
+		? `${record.terminal_delivery_status}（${record.terminal_delivery_failure_reason}）`
+		: record.terminal_delivery_status;
+	if (record.terminal_delivery_status === "delivered_and_submit_confirmed")
+		return { outcome: "reported_delivered", detail };
+	if (record.terminal_delivery_status === "delivery_failed")
+		return {
+			outcome: isTaskMessageInjectionRecordPossiblyDelivered(record) ? "possibly_delivered" : "definitely_failed",
+			detail,
+		};
+	if (
+		record.terminal_delivery_status === "accepted_pending_submit_confirmation" &&
+		isTaskMessageInjectionRecordGatedUntilAgentIdle(record) &&
+		!record.agent_idle_gate_passed_at
+	)
+		return { outcome: "still_queued", detail: `${detail}，在等对方空闲` };
+	return { outcome: "possibly_delivered", detail };
+}
+
+/** 与原话同样的处理：遮盖凭据、统一换行、去首尾空白。 */
+export function normalizeDeliveryBodyLikeParsedUtterance(text: string): string {
+	return redactSecrets(text.replace(/\r\n?/gu, "\n")).text.trim();
+}
+
+export type KanbanHostAccessDependencies = Pick<
+	UserIntentHostAccess,
+	"queryTaskCreatorCategory" | "sendProgramMessage"
+>;
+
+export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencies): UserIntentHostAccess {
+	return {
+		...dependencies,
+
+		async deviceLabel() {
+			const identity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(() => null);
+			return (identity?.displayName || hostname() || "this-device").replace(/\s+/gu, "-");
+		},
+
+		async listWorkspaces() {
+			return await listWorkspaceIndexEntries();
+		},
+
+		async listTaskCards(workspaceId) {
+			const board = await loadWorkspaceBoardById(workspaceId);
+			const cards: HostTaskCard[] = [];
+			for (const column of board.columns)
+				for (const card of column.cards)
+					cards.push({
+						workspaceId,
+						taskId: card.id,
+						taskCreatedAt: card.createdAt,
+						columnId: column.id,
+						isShelved: card.taskShelvingState?.isShelved === true,
+						executionOnOtherDevice: isTaskCardMovedOutToPeerInstance(card),
+						mainSessionId: resolveMainTaskConversationSessionId(card),
+					});
+			return cards;
+		},
+
+		async listSessions(workspaceId) {
+			const cards = await this.listTaskCards(workspaceId);
+			const cardByTaskId = new Map(cards.map((card) => [card.taskId, card]));
+			const sessions = new Map<string, HostSession>();
+			const add = (session: HostSession) => {
+				const key = `${session.agent}\n${session.nativeSessionId}`;
+				const existing = sessions.get(key);
+				// 同一个原生会话在两处都登记过时，留信息更全的那条。
+				if (!existing || (!existing.transcriptPath && session.transcriptPath)) sessions.set(key, session);
+			};
+			const persisted = await loadPersistedWorkspaceSessionsById(workspaceId);
+			for (const [kanbanSessionId, summary] of Object.entries(persisted)) {
+				const identity = summary.agentNativeConversationSessionIdentity;
+				if (!identity) continue;
+				const card = cardByTaskId.get(summary.taskConversationSessionMetadata?.workspaceTaskId ?? kanbanSessionId);
+				add({
+					workspaceId,
+					kanbanSessionId,
+					task: card ? { taskId: card.taskId, taskCreatedAt: card.taskCreatedAt } : null,
+					agent: identity.sourceAgentId,
+					nativeSessionId: identity.nativeSessionId,
+					transcriptPath: identity.transcriptPath,
+				});
+			}
+			// 会话记录只留每个会话最新的原生身份；续接或分叉之前用过的那些，在每日统计的来源清单里还有。
+			const statistics = await readDailyWorkProgressStatisticsStore(
+				join(getRuntimeHomePath(), "daily-work-progress-statistics", "confirmed-work-progress-statistics.json"),
+			).catch(() => null);
+			for (const source of Object.values(statistics?.nativeSourcesByIdentityKey ?? {})) {
+				if (source.workspaceId !== workspaceId) continue;
+				add({
+					workspaceId,
+					kanbanSessionId: source.kanbanConversationSessionId ?? null,
+					task: { taskId: source.taskId, taskCreatedAt: source.taskIncarnationCreatedAtEpochMs },
+					agent: source.sourceAgentId,
+					nativeSessionId: source.nativeSessionId,
+					transcriptPath: source.transcriptPath,
+				});
+			}
+			return [...sessions.values()];
+		},
+
+		async statTranscript(session) {
+			if (!session.transcriptPath) return null;
+			try {
+				const stats =
+					session.agent === "codex"
+						? await statCodexTranscriptReadSource(session.transcriptPath, session.nativeSessionId)
+						: await stat(session.transcriptPath);
+				return { sizeBytes: stats.size, modifiedAtMs: stats.mtimeMs };
+			} catch {
+				return null;
+			}
+		},
+
+		async readTranscript(session): Promise<HostTranscriptRead> {
+			if (!session.transcriptPath) return { status: "unreadable", reason: "看板没有记下这个会话的转录位置" };
+			try {
+				if (session.agent === "codex") {
+					const read = await readCodexTranscriptCompleteLines(
+						session.transcriptPath,
+						0,
+						MAXIMUM_TRANSCRIPT_BYTES,
+						session.nativeSessionId,
+					);
+					if (read.appendedBytesRemainBeyondIncrementalReadBudget)
+						return { status: "unreadable", reason: "转录超过一次能读的大小上限" };
+					return {
+						status: "read",
+						jsonlText: `${read.completeLines.join("\n")}\n`,
+						sizeBytes: read.fileSizeBytes,
+						modifiedAtMs: read.fileModifiedAtMilliseconds,
+					};
+				}
+				const stats = await stat(session.transcriptPath);
+				if (stats.size > MAXIMUM_TRANSCRIPT_BYTES)
+					return { status: "unreadable", reason: "转录超过一次能读的大小上限" };
+				return {
+					status: "read",
+					jsonlText: await readFile(session.transcriptPath, "utf8"),
+					sizeBytes: stats.size,
+					modifiedAtMs: stats.mtimeMs,
+				};
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				return {
+					status: "unreadable",
+					reason: code === "ENOENT" ? "转录文件不在了" : `读转录出错：${describeError(error)}`,
+				};
+			}
+		},
+
+		async followContinuation(session) {
+			if (session.agent !== "claude" || !session.transcriptPath) return null;
+			return await followClaudeCodeConversationContinuedInChainFromTranscript({
+				transcriptPath: session.transcriptPath,
+			}).catch(() => null);
+		},
+
+		parsingVersions: () => ({ parserVersion: DSCC_PARSER_VERSION, redactionPolicyVersion: REDACTION_POLICY_VERSION }),
+
+		supportsAgent: (agent) => AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES.includes(agent),
+
+		parseTranscript: parseUserInputsWithSessionContextCore,
+
+		findAssistantTextBeforeUserMessage: findAssistantTextBeforeUserMessageWithSessionContextCore,
+
+		normalizeDeliveryBody: normalizeDeliveryBodyLikeParsedUtterance,
+
+		async listDeliveries(workspaceId, kanbanSessionIds) {
+			const wanted = new Set(kanbanSessionIds);
+			const byQueueEntryId = new Map<string, HostDeliveryRecord>();
+			let unreadableReason: string | null = null;
+			try {
+				const hot = await readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus(workspaceId);
+				if (hot.filePresentButUnreadable) unreadableReason = "看板的投递登记文件在，但读不出来";
+				for (const [sessionId, entries] of Object.entries(hot.snapshot.entriesByTaskId)) {
+					if (!wanted.has(sessionId)) continue;
+					for (const entry of entries) byQueueEntryId.set(entry.queueEntryId, toHostDeliveryRecord(entry));
+				}
+				// 终态条目只在登记文件里留一天，之后移进按会话分的归档；两处都要读。
+				for (const sessionId of wanted) {
+					let cursor: { beforeSettledAt: number; beforeQueueEntryId: string } | null = null;
+					for (let page = 0; page < MAXIMUM_DELIVERY_HISTORY_PAGES_PER_SESSION; page += 1) {
+						const history = await readQueuedTaskPromptDeliveryHistoryPage({
+							workspaceId,
+							taskId: sessionId,
+							limit: DELIVERY_HISTORY_PAGE_SIZE,
+							cursor,
+						});
+						for (const record of history.records)
+							if (!byQueueEntryId.has(record.entry.queueEntryId))
+								byQueueEntryId.set(record.entry.queueEntryId, toHostDeliveryRecord(record.entry));
+						cursor = history.nextCursor;
+						if (!cursor) break;
+					}
+					if (cursor) unreadableReason = unreadableReason ?? "投递归档太长，没有读完";
+				}
+			} catch (error) {
+				unreadableReason = `读投递登记出错：${describeError(error)}`;
+			}
+			return { deliveries: [...byQueueEntryId.values()], unreadableReason };
+		},
+
+		async readProgramMessageDelivery(input) {
+			const records = await readTaskMessageInjectionLedger(
+				getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(input.workspace.workspaceId)),
+			);
+			const record = findTaskMessageInjectionRecord(records, input.taskId, input.idempotencyKey);
+			return record ? toHostMessageDeliveryReport(record) : null;
+		},
+
+		rejectTextCarryingQuotaInformation(text) {
+			const scan = scanOutboundWorkingAgentPromptForQuotaLeakage(text);
+			return scan.allowed ? null : "含额度或用量信息";
+		},
+	};
+}
