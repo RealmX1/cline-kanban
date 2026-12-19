@@ -124,13 +124,34 @@ export function isFilteredSyntheticOrSystemUserRecord(agentId: string, record: R
 	return false;
 }
 
+export interface SessionContextCoreTranscriptSanitizationOptions {
+	/**
+	 * 保留 Claude 回合中途的排队消息（`attachment` 里的 `queued_command`），让共享核心把其中人类来源的输出成用户消息。
+	 * 默认不保留：程序代投的消息落下的是同一种记录，Claude 同样标成人类来源，只有对着投递登记才分得开；
+	 * 没做这层比对的使用方（交接材料、阅读器等）拿到它会把程序消息当成用户指令。
+	 */
+	keepClaudeMidTurnQueuedCommands?: boolean;
+}
+
+function isClaudeMidTurnQueuedCommandRecord(agentId: string, record: Record<string, unknown>): boolean {
+	return (
+		agentId === "claude" &&
+		record.type === "attachment" &&
+		asPlainRecord(record.attachment)?.type === "queued_command"
+	);
+}
+
 /**
  * 在保留精确 1-based 行号的前提下：
  * 1. 将非真人合成/压缩摘要/系统记录替换为空对象占位行；
  * 2. 将 Codex 已取消（aborted/cancelled/canceled）的问答回执剥离残留 answers，
  *    确保文档阅读器、3 级提取包、Handover 意图卷宗与独立建卡四处入口一致不把取消回执当成真人选择。
  */
-export function sanitizeTranscriptJsonlForSessionContextCore(jsonlText: string, agentId: string): string {
+export function sanitizeTranscriptJsonlForSessionContextCore(
+	jsonlText: string,
+	agentId: string,
+	options: SessionContextCoreTranscriptSanitizationOptions = {},
+): string {
 	const lines = jsonlText.split(/\r?\n/);
 	let changed = false;
 	for (let i = 0; i < lines.length; i += 1) {
@@ -144,7 +165,10 @@ export function sanitizeTranscriptJsonlForSessionContextCore(jsonlText: string, 
 		}
 		const record = asPlainRecord(parsed);
 		if (!record) continue;
-		if (isFilteredSyntheticOrSystemUserRecord(agentId, record)) {
+		if (
+			isFilteredSyntheticOrSystemUserRecord(agentId, record) ||
+			(!options.keepClaudeMidTurnQueuedCommands && isClaudeMidTurnQueuedCommandRecord(agentId, record))
+		) {
 			lines[i] = "{}";
 			changed = true;
 			continue;
@@ -198,12 +222,17 @@ export function parseTranscriptToSessionExtractionTrace(input: {
 	agentId: string;
 	sourceFile?: string;
 	projectionOptions?: ProjectionOptions;
+	sanitizationOptions?: SessionContextCoreTranscriptSanitizationOptions;
 }): SessionExtractionTrace | null {
 	const harness = toSessionContextCoreHarnessKind(input.agentId);
 	if (!harness || !input.jsonlText.trim()) {
 		return null;
 	}
-	const sanitizedJsonl = sanitizeTranscriptJsonlForSessionContextCore(input.jsonlText, harness);
+	const sanitizedJsonl = sanitizeTranscriptJsonlForSessionContextCore(
+		input.jsonlText,
+		harness,
+		input.sanitizationOptions,
+	);
 	const sourceFile = input.sourceFile ?? `<${harness}-transcript.jsonl>`;
 	let parsed: ReturnType<typeof parseClaudeTranscript>;
 	switch (harness) {

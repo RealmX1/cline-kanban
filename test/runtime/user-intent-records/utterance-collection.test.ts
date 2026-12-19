@@ -1,0 +1,612 @@
+import { expect, it } from "vitest";
+import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../../../src/core/quota-blind-prompt-egress-firewall";
+import {
+	classifySessionUserInputs,
+	type DeliveryRecordForClassification,
+	indexOtherSessionDeliveriesByBody,
+	type ParsedUserInput,
+	type SessionClassificationContext,
+} from "../../../src/user-intent-records/utterance-collection";
+import {
+	isUtteranceWithheldFromOutput,
+	userWrittenWholeText,
+	verifyQuoteAgainstUtterance,
+} from "../../../src/user-intent-records/utterance-index";
+
+const REGISTRY_START = "2026-11-10T00:00:00.000Z";
+
+function context(overrides: Partial<SessionClassificationContext> = {}): SessionClassificationContext {
+	return {
+		device: "device-a",
+		agent: "claude",
+		nativeSessionId: "11111111-1111-4111-8111-111111111111",
+		transcriptPath: "/fixture/transcript.jsonl",
+		kanbanTask: { workspaceId: "ws", taskId: "t0001", taskCreatedAt: 1, conversationSessionId: "t0001" },
+		deliveries: [],
+		taskCreatedByHumanUser: false,
+		earliestDeliveryRegisteredAt: REGISTRY_START,
+		harnessMarksPastedContent: true,
+		rejectUtteranceText: () => null,
+		redactionPolicyVersion: "test",
+		collectedAt: "2026-11-20T00:00:00.000Z",
+		...overrides,
+	};
+}
+
+function prompt(overrides: Partial<Extract<ParsedUserInput, { kind: "prompt" }>> & { text: string }): ParsedUserInput {
+	return {
+		kind: "prompt",
+		variant: "typed",
+		messageId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		utteredAt: "2026-11-20T10:00:00.000Z",
+		segments: null,
+		midTurn: false,
+		declaredProgrammatic: false,
+		harnessExpanded: false,
+		startLine: 1,
+		...overrides,
+	};
+}
+
+function delivery(
+	overrides: Partial<DeliveryRecordForClassification> & { normalizedBody: string },
+): DeliveryRecordForClassification {
+	return {
+		messageType: "programmatic_injection",
+		isComposedReviewComments: false,
+		registeredAt: "2026-11-20T09:59:50.000Z",
+		...overrides,
+	};
+}
+
+const PROGRAM_BODY = "来自编排任务：请汇报当前进度，并列出阻塞项。";
+
+it("终端键入的消息整条收为键入档；回合中途发的标出渠道", () => {
+	const result = classifySessionUserInputs(
+		[
+			prompt({ text: "表名改用复数。" }),
+			prompt({ text: "索引先不建。", messageId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", midTurn: true }),
+		],
+		context(),
+	);
+	expect(result.utterances.map((utterance) => [utterance.text, utterance.channel, utterance.spans])).toEqual([
+		["表名改用复数。", "terminal", []],
+		["索引先不建。", "terminal_mid_turn", []],
+	]);
+	expect(result.utterances[0]?.utteranceId).toBe(
+		"claude:11111111-1111-4111-8111-111111111111#aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+	);
+});
+
+it("程序写的排队消息对得上投递登记：整条不收，即使登记的是投递失败", () => {
+	const result = classifySessionUserInputs(
+		[
+			prompt({
+				text: PROGRAM_BODY,
+				midTurn: true,
+				segments: [{ origin: "pasted_content_block", text: PROGRAM_BODY }],
+			}),
+		],
+		context({ deliveries: [delivery({ normalizedBody: PROGRAM_BODY })] }),
+	);
+	expect(result.utterances).toEqual([]);
+	expect(result.excludedCounts).toEqual({ matched_program_delivery: 1 });
+});
+
+it("用户键入的一句和一段程序消息合在一条里：只收用户那句，程序那段不能当引文", () => {
+	const typed = "先别动数据库。";
+	const text = `${typed}${PROGRAM_BODY}`;
+	const result = classifySessionUserInputs(
+		[
+			prompt({
+				text,
+				segments: [
+					{ origin: "typed", text: typed },
+					{ origin: "pasted_content_block", text: PROGRAM_BODY },
+				],
+			}),
+		],
+		context({ deliveries: [delivery({ normalizedBody: PROGRAM_BODY })] }),
+	);
+	const utterance = result.utterances[0] ?? null;
+	expect(utterance?.spans).toEqual([{ start: typed.length, end: text.length, kind: "program_delivered" }]);
+	expect(verifyQuoteAgainstUtterance(utterance, typed)).toMatchObject({ verified: true, grade: "typed" });
+	expect(verifyQuoteAgainstUtterance(utterance, "请汇报当前进度")).toMatchObject({
+		verified: false,
+		failure: "quote_overlaps_program_delivered_content",
+	});
+});
+
+it("从看板输入栏发的多行消息：虽然整条是粘贴块，对上「人写的消息」登记后算键入档", () => {
+	const body = "第一行要求。\n第二行要求。";
+	const result = classifySessionUserInputs(
+		[prompt({ text: body, segments: [{ origin: "pasted_content_block", text: body }] })],
+		context({ deliveries: [delivery({ messageType: "human_message", normalizedBody: body })] }),
+	);
+	const utterance = result.utterances[0] ?? null;
+	expect(utterance?.channel).toBe("kanban_page_message");
+	expect(utterance?.spans).toEqual([]);
+	expect(verifyQuoteAgainstUtterance(utterance, body)).toMatchObject({
+		verified: true,
+		grade: "typed",
+		isWholeUtterance: true,
+	});
+});
+
+it("评审意见是看板把代码和用户评论拼成的：收，但整条在粘贴或拼成档", () => {
+	const body = "src/example.ts:12 | allowAutomaticPublish = true\n> 删除这条规则";
+	const result = classifySessionUserInputs(
+		[prompt({ text: body, segments: [{ origin: "pasted_content_block", text: body }] })],
+		context({
+			deliveries: [delivery({ messageType: "human_message", isComposedReviewComments: true, normalizedBody: body })],
+		}),
+	);
+	const utterance = result.utterances[0] ?? null;
+	expect(utterance?.channel).toBe("kanban_review_comments");
+	expect(verifyQuoteAgainstUtterance(utterance, "allowAutomaticPublish = true")).toMatchObject({
+		verified: true,
+		grade: "pasted_or_composed",
+	});
+});
+
+it("用户自己贴进终端的长答复（没有登记）：能当引文，落在粘贴或拼成档", () => {
+	const pasted = "这是我用听写写好的一长段答复，里面定了三件事。";
+	const result = classifySessionUserInputs(
+		[
+			prompt({
+				text: `补充：${pasted}`,
+				segments: [
+					{ origin: "typed", text: "补充：" },
+					{ origin: "pasted_content_block", text: pasted },
+				],
+			}),
+			prompt({
+				text: pasted,
+				messageId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+				segments: [{ origin: "pasted_content_block", text: pasted }],
+			}),
+		],
+		context(),
+	);
+	expect(result.utterances).toHaveLength(2);
+	expect(verifyQuoteAgainstUtterance(result.utterances[0] ?? null, "定了三件事")).toMatchObject({
+		verified: true,
+		grade: "pasted_or_composed",
+	});
+	expect(verifyQuoteAgainstUtterance(result.utterances[0] ?? null, "补充：")).toMatchObject({ grade: "typed" });
+	expect(verifyQuoteAgainstUtterance(result.utterances[1] ?? null, pasted)).toMatchObject({
+		verified: true,
+		grade: "pasted_or_composed",
+		isWholeUtterance: true,
+	});
+});
+
+it("整条都是粘贴块、对不上登记、又早于最早一条投递登记：来历不明，不收", () => {
+	const body = "一条看不出是谁写的整条粘贴消息。";
+	const input = prompt({
+		text: body,
+		utteredAt: "2026-11-01T00:00:00.000Z",
+		segments: [{ origin: "pasted_content_block", text: body }],
+	});
+	expect(classifySessionUserInputs([input], context()).excludedCounts).toEqual({
+		origin_unknown_before_delivery_registry: 1,
+	});
+	// 同一时间键入的消息有正面证据，照收。
+	expect(
+		classifySessionUserInputs([{ ...input, segments: null } as ParsedUserInput], context()).utterances,
+	).toHaveLength(1);
+	// 标不出粘贴的 harness：登记覆盖之前的消息分不清键入和程序投递，不收；覆盖之后的收。
+	const withoutPasteMarks = context({ agent: "codex", harnessMarksPastedContent: false });
+	expect(
+		classifySessionUserInputs([{ ...input, segments: null } as ParsedUserInput], withoutPasteMarks).utterances,
+	).toEqual([]);
+	expect(classifySessionUserInputs([prompt({ text: body })], withoutPasteMarks).utterances).toHaveLength(1);
+});
+
+it("建卡时的首条消息：建卡人是用户才收；自带程序声明的、谈额度的都不收", () => {
+	const body = "## 目标\n把导出改成流式。";
+	const startup = [delivery({ messageType: "session_startup", normalizedBody: body })];
+	const byAgent = classifySessionUserInputs([prompt({ text: body })], context({ deliveries: startup }));
+	expect(byAgent.excludedCounts).toEqual({ task_created_by_agent: 1 });
+	const byUser = classifySessionUserInputs(
+		[prompt({ text: body })],
+		context({ deliveries: startup, taskCreatedByHumanUser: true }),
+	);
+	expect(byUser.utterances[0]?.channel).toBe("kanban_task_creation");
+	expect(
+		classifySessionUserInputs([prompt({ text: "自带声明的程序消息", declaredProgrammatic: true })], context())
+			.excludedCounts,
+	).toEqual({ declared_programmatic: 1 });
+	expect(
+		classifySessionUserInputs(
+			[prompt({ text: "一句谈额度的话" })],
+			context({ rejectUtteranceText: (text) => (text.includes("额度") ? "含额度信息" : null) }),
+		).excludedCounts,
+	).toEqual({ contains_quota_information: 1 });
+});
+
+it("很短的程序正文只在整条消息就是它时才算对上；登记时间离得太远的不算", () => {
+	const short = [delivery({ normalizedBody: "继续" })];
+	const sentence = classifySessionUserInputs(
+		[prompt({ text: "先继续做导出，别的放一放。" })],
+		context({ deliveries: short }),
+	);
+	expect(sentence.utterances[0]?.spans).toEqual([]);
+	expect(classifySessionUserInputs([prompt({ text: "继续" })], context({ deliveries: short })).utterances).toEqual([]);
+	const stale = [delivery({ normalizedBody: PROGRAM_BODY, registeredAt: "2026-11-12T00:00:00.000Z" })];
+	expect(
+		classifySessionUserInputs([prompt({ text: PROGRAM_BODY })], context({ deliveries: stale })).utterances,
+	).toHaveLength(1);
+});
+
+it("选项作答：正文是用户选的选项和备注，题面另存；同一会话两次相同的短答各有出处", () => {
+	const result = classifySessionUserInputs(
+		[
+			{
+				kind: "option_answer",
+				messageId: "toolu_fixture_1",
+				utteredAt: "2026-11-20T11:00:00.000Z",
+				question: {
+					text: "D-ab2c@1 采用哪种做法？",
+					header: "做法",
+					options: ["流式", "分页"],
+					selected: ["流式"],
+					note: "先不做压缩",
+				},
+				startLine: 9,
+			},
+		],
+		context(),
+	);
+	expect(result.utterances[0]).toMatchObject({
+		kind: "option_answer",
+		channel: "structured_question",
+		text: "流式\n先不做压缩",
+		question: { selected: ["流式"] },
+	});
+	const codex = context({ agent: "codex", harnessMarksPastedContent: false });
+	const twice = classifySessionUserInputs(
+		[
+			prompt({ text: "可", messageId: "line-2", utteredAt: "2026-11-20T10:00:00.000Z" }),
+			prompt({ text: "可", messageId: "line-5", utteredAt: "2026-11-20T10:05:00.000Z" }),
+		],
+		codex,
+	);
+	expect(new Set(twice.utterances.map((utterance) => utterance.dedupKey)).size).toBe(2);
+	expect(new Set(twice.utterances.map((utterance) => utterance.utteranceId)).size).toBe(2);
+});
+
+it("分叉出来的会话带着来源会话的历史：副本里的程序消息按别的会话的登记排除，用户的话照常收", () => {
+	const notification = "【改口通知 N-0001】\n这是程序发的通知，不是用户亲手输入。\n你这张卡依据的决定已经变了。";
+	const sideSessionOpening = "只做一件事：跑一遍检查，然后把输出原样告诉我。";
+	const result = classifySessionUserInputs(
+		[
+			// 来源会话里程序发的通知，原样带了过来（时间早于本会话开始）。
+			prompt({ text: notification, messageId: "copy-of-notification", utteredAt: "2026-11-20T09:00:00.000Z" }),
+			// 来源会话里很短的程序消息，也是带过来的。
+			prompt({ text: "继续", messageId: "copy-of-short", utteredAt: "2026-11-20T09:10:00.000Z" }),
+			// 来源会话里用户键入的话：没有任何登记，照常收（与来源会话那条按消息号去重）。
+			prompt({ text: "先别提交，等我看完。", messageId: "copy-of-typed", utteredAt: "2026-11-20T09:20:00.000Z" }),
+			// 本会话自己的首条消息：agent 建侧会话时写的。
+			prompt({ text: sideSessionOpening, messageId: "own-opening", utteredAt: "2026-11-20T10:00:05.000Z" }),
+			// 本会话开始之后，用户自己键入的「继续」：不能因为别的会话有过同样的短程序消息就丢掉。
+			prompt({ text: "继续", messageId: "typed-here", utteredAt: "2026-11-20T10:30:00.000Z" }),
+		],
+		context({
+			kanbanTask: { workspaceId: "ws", taskId: "t0001", taskCreatedAt: 1, conversationSessionId: "side-1" },
+			deliveries: [
+				delivery({
+					messageType: "session_startup",
+					normalizedBody: sideSessionOpening,
+					registeredAt: "2026-11-20T10:00:00.000Z",
+				}),
+			],
+			sessionStartedAt: "2026-11-20T10:00:00.000Z",
+			otherSessionDeliveriesByBody: indexOtherSessionDeliveriesByBody([
+				delivery({ normalizedBody: notification, registeredAt: "2026-11-20T08:59:50.000Z" }),
+				delivery({ normalizedBody: "继续", registeredAt: "2026-11-20T09:09:55.000Z" }),
+			]),
+		}),
+	);
+	expect(result.utterances.map((utterance) => [utterance.messageId, utterance.text])).toEqual([
+		["copy-of-typed", "先别提交，等我看完。"],
+		["typed-here", "继续"],
+	]);
+	expect(result.excludedCounts).toEqual({ carried_over_from_other_session: 2, task_created_by_agent: 1 });
+});
+
+it("带过来的副本时间被改成了分叉之后：长正文一字不差仍排除；早于那次登记的不算副本", () => {
+	const longProgramBody = "来自编排任务：请按新的验收清单重跑一遍，并把没通过的项逐条列出来给我。";
+	const others = indexOtherSessionDeliveriesByBody([
+		delivery({ normalizedBody: longProgramBody, registeredAt: "2026-11-19T08:00:00.000Z" }),
+		// 以计划模式启动的开场：登记里带斜杠命令，转录里没有。
+		delivery({
+			messageType: "session_startup",
+			normalizedBody: "/plan 把导出改成分页，先出方案再动手，方案里写清每页条数和边界。",
+			registeredAt: "2026-11-19T07:00:00.000Z",
+		}),
+	]);
+	const classify = (inputs: ParsedUserInput[]) =>
+		classifySessionUserInputs(
+			inputs,
+			context({ sessionStartedAt: "2026-11-20T10:00:00.000Z", otherSessionDeliveriesByBody: others }),
+		);
+	const copied = classify([
+		prompt({ text: longProgramBody, messageId: "restamped", utteredAt: "2026-11-20T10:00:01.000Z" }),
+		prompt({
+			text: "把导出改成分页，先出方案再动手，方案里写清每页条数和边界。",
+			messageId: "opening-copy",
+			utteredAt: "2026-11-20T10:00:02.000Z",
+		}),
+	]);
+	expect(copied.utterances).toEqual([]);
+	expect(copied.excludedCounts).toEqual({ carried_over_from_other_session: 2 });
+	// 用户先说的话，后来才被程序原样转发给别的会话：用户这句不是副本。
+	const saidFirst = classify([
+		prompt({ text: longProgramBody, messageId: "said-first", utteredAt: "2026-11-18T08:00:00.000Z" }),
+	]);
+	expect(saidFirst.utterances.map((utterance) => utterance.messageId)).toEqual(["said-first"]);
+	// 用户刚说完，编排方几秒后就原样转发给了别的会话：登记在后，用户这句照收。
+	const relayedRightAfter = classifySessionUserInputs(
+		[prompt({ text: longProgramBody, messageId: "relayed", utteredAt: "2026-11-20T10:30:00.000Z" })],
+		context({
+			sessionStartedAt: "2026-11-20T10:00:00.000Z",
+			otherSessionDeliveriesByBody: indexOtherSessionDeliveriesByBody([
+				delivery({ normalizedBody: longProgramBody, registeredAt: "2026-11-20T10:30:20.000Z" }),
+			]),
+		}),
+	);
+	expect(relayedRightAfter.utterances.map((utterance) => utterance.messageId)).toEqual(["relayed"]);
+});
+
+it("别的会话里从看板输入栏发的消息带过来：仍是用户的话，照常收", () => {
+	const pageMessage = "关于导出再补两点：文件名带上日期，表头用中文，别的照旧不用动。";
+	const result = classifySessionUserInputs(
+		[
+			prompt({
+				text: pageMessage,
+				utteredAt: "2026-11-20T09:00:00.000Z",
+				segments: [{ origin: "pasted_content_block", text: pageMessage }],
+			}),
+		],
+		context({
+			sessionStartedAt: "2026-11-20T10:00:00.000Z",
+			otherSessionDeliveriesByBody: indexOtherSessionDeliveriesByBody([
+				delivery({
+					messageType: "human_message",
+					normalizedBody: pageMessage,
+					registeredAt: "2026-11-20T08:59:58.000Z",
+				}),
+			]),
+		}),
+	);
+	expect(result.utterances.map((utterance) => [utterance.channel, utterance.kind])).toEqual([
+		["kanban_page_message", "typed"],
+	]);
+});
+
+function optionAnswer(
+	overrides: Partial<Extract<ParsedUserInput, { kind: "option_answer" }>> = {},
+): Extract<ParsedUserInput, { kind: "option_answer" }> {
+	return {
+		kind: "option_answer",
+		messageId: "call_fixture0001/q1",
+		utteredAt: "2026-11-20T11:00:00.000Z",
+		question: { text: "D-ab2c@1 可以吗？", header: null, options: ["可", "不可"], selected: ["可"], note: null },
+		startLine: 9,
+		...overrides,
+	};
+}
+
+it("包在一条消息里的作答（Codex 异步提问）：对得上程序投递登记的、找不到对应提问的，都不收", () => {
+	const wrapper = "<异步作答包装>问题：D-ab2c@1 可以吗？ 回答：可</异步作答包装>";
+	// 正常情况：同一份转录里有那次提问，包装没有登记成程序投递。
+	const genuine = classifySessionUserInputs(
+		[optionAnswer({ wrapperText: wrapper, questionCallFound: true })],
+		context({ agent: "codex", harnessMarksPastedContent: false }),
+	);
+	expect(genuine.utterances).toHaveLength(1);
+	// 同形的文字是程序投进来的：不收。
+	const delivered = classifySessionUserInputs(
+		[optionAnswer({ wrapperText: wrapper, questionCallFound: true })],
+		context({
+			agent: "codex",
+			harnessMarksPastedContent: false,
+			deliveries: [delivery({ normalizedBody: wrapper, registeredAt: "2026-11-20T10:59:50.000Z" })],
+		}),
+	);
+	expect(delivered.utterances).toEqual([]);
+	expect(delivered.excludedCounts).toEqual({ matched_program_delivery: 1 });
+	// 别的会话投的、带过来的副本：同样不收。
+	const carried = classifySessionUserInputs(
+		[optionAnswer({ wrapperText: wrapper, questionCallFound: true })],
+		context({
+			agent: "codex",
+			harnessMarksPastedContent: false,
+			sessionStartedAt: "2026-11-20T12:00:00.000Z",
+			otherSessionDeliveriesByBody: indexOtherSessionDeliveriesByBody([
+				delivery({ normalizedBody: wrapper, registeredAt: "2026-11-20T10:59:50.000Z" }),
+			]),
+		}),
+	);
+	expect(carried.utterances).toEqual([]);
+	// 只有包装、转录里找不到它回答的那次提问：不收。
+	const orphan = classifySessionUserInputs(
+		[optionAnswer({ wrapperText: wrapper, questionCallFound: false })],
+		context({ agent: "codex", harnessMarksPastedContent: false }),
+	);
+	expect(orphan.utterances).toEqual([]);
+	expect(orphan.excludedCounts).toEqual({ option_answer_without_question: 1 });
+	// 用户在看板页面上点选项作答：看板登记的是用户的作答，不是程序消息，照收。
+	const viaKanbanPage = classifySessionUserInputs(
+		[optionAnswer({ wrapperText: wrapper, questionCallFound: true })],
+		context({
+			agent: "codex",
+			harnessMarksPastedContent: false,
+			deliveries: [
+				delivery({
+					normalizedBody: wrapper,
+					messageType: "user_decision_answer",
+					registeredAt: "2026-11-20T10:59:50.000Z",
+				}),
+			],
+		}),
+	);
+	expect(viaKanbanPage.utterances).toHaveLength(1);
+});
+
+it("选项题里没选的选项、题头带着额度信息：整条不收；谈额度状况的不输出", () => {
+	const scanner = (text: string) => (text.includes("87%") ? "含用量数字" : null);
+	const leaking = optionAnswer({
+		question: {
+			text: "接下来做哪件？",
+			header: "安排",
+			options: ["先做导出", "用量已到 87%，先停"],
+			selected: ["先做导出"],
+			note: null,
+		},
+	});
+	const result = classifySessionUserInputs([leaking], context({ rejectUtteranceText: scanner }));
+	expect(result.utterances).toEqual([]);
+	expect(result.excludedCounts).toEqual({ contains_quota_information: 1 });
+	// 扫描器认不出的定性说法出现在没选的选项或题头里：留在索引里，但不输出。
+	const qualitative = classifySessionUserInputs(
+		[
+			optionAnswer({
+				question: {
+					text: "接下来做哪件？",
+					header: null,
+					options: ["先做导出", "额度不多了，先停"],
+					selected: ["先做导出"],
+					note: null,
+				},
+			}),
+		],
+		context({ rejectUtteranceText: scanner }),
+	).utterances[0];
+	expect(qualitative && isUtteranceWithheldFromOutput(qualitative)).toBe(true);
+});
+
+it("卡被删掉之后仍是看板会话：早于投递登记、来历说不清的整条粘贴照样不收", () => {
+	const body = "一条看不出是谁写的整条粘贴消息。";
+	const input = prompt({
+		text: body,
+		utteredAt: "2026-11-01T00:00:00.000Z",
+		segments: [{ origin: "pasted_content_block", text: body }],
+	});
+	const afterCardDeleted = context({ kanbanTask: null, isKanbanSession: true });
+	expect(classifySessionUserInputs([input], afterCardDeleted).excludedCounts).toEqual({
+		origin_unknown_before_delivery_registry: 1,
+	});
+	// 看板外的会话没有投递登记可对，这条规则不适用。
+	const outsideKanban = context({ kanbanTask: null, isKanbanSession: false });
+	expect(classifySessionUserInputs([input], outsideKanban).utterances).toHaveLength(1);
+});
+
+it("用户的话被程序片段隔成前后两截：整条指两截合起来，核得过；带着程序片段的全文核不过", () => {
+	const before = "先按下面这条办。";
+	const after = "办完告诉我。";
+	const mixed = classifySessionUserInputs(
+		[prompt({ text: `${before}${PROGRAM_BODY}${after}` })],
+		context({ deliveries: [delivery({ normalizedBody: PROGRAM_BODY })] }),
+	).utterances[0];
+	if (!mixed) throw new Error("应当收下用户写的部分");
+	const whole = userWrittenWholeText(mixed);
+	expect(whole).toBe(`${before}${after}`);
+	expect(verifyQuoteAgainstUtterance(mixed, whole)).toMatchObject({
+		verified: true,
+		isWholeUtterance: true,
+		grade: "typed",
+	});
+	expect(verifyQuoteAgainstUtterance(mixed, mixed.text)).toMatchObject({
+		verified: false,
+		failure: "quote_overlaps_program_delivered_content",
+	});
+});
+
+it("同一次提问里两道题答了同一个字：各有各的去重键，不会并成一条", () => {
+	const sameAnswer = (questionNumber: number) =>
+		optionAnswer({
+			messageId: `toolu_01FixtureToolUse/q${questionNumber}`,
+			question: {
+				text: `第 ${questionNumber} 题`,
+				header: null,
+				options: ["是", "否"],
+				selected: ["是"],
+				note: null,
+			},
+		});
+	const result = classifySessionUserInputs([sameAnswer(1), sameAnswer(2)], context());
+	expect(result.utterances).toHaveLength(2);
+	expect(new Set(result.utterances.map((utterance) => utterance.dedupKey)).size).toBe(2);
+	// 驳回计划时附的话的 ID 带后缀，同样按 ID 去重。
+	const followup = classifySessionUserInputs(
+		[
+			prompt({
+				text: "先别动导出。",
+				variant: "plan_rejection_followup",
+				messageId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/plan-rejection-followup",
+			}),
+		],
+		context(),
+	).utterances[0];
+	expect(followup?.dedupKey).toBe("claude#id#aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/plan-rejection-followup");
+});
+
+it("一问一答合起来才看得出在谈额度状况：题面问额度怎么样、选的是「不多了」，整条不输出", () => {
+	const answer = classifySessionUserInputs(
+		[
+			optionAnswer({
+				question: {
+					text: "当前的额度怎么样？",
+					header: null,
+					options: ["不多了", "够用"],
+					selected: ["不多了"],
+					note: null,
+				},
+			}),
+		],
+		context(),
+	).utterances[0];
+	expect(answer && isUtteranceWithheldFromOutput(answer)).toBe(true);
+	// 题面和答案都不沾边的照常输出。
+	const ordinary = classifySessionUserInputs([optionAnswer()], context()).utterances[0];
+	expect(ordinary && isUtteranceWithheldFromOutput(ordinary)).toBe(false);
+});
+
+it("用户写的「可」和「以」中间夹着一段程序消息，程序消息里碰巧也有「可以」：整条仍核得过，多带空白的不行", () => {
+	const programBody = "来自编排任务：可以开始汇报进度，并列出阻塞项。";
+	const mixed = classifySessionUserInputs(
+		[prompt({ text: `可${programBody}以` })],
+		context({ deliveries: [delivery({ normalizedBody: programBody })] }),
+	).utterances[0];
+	if (!mixed) throw new Error("应当收下用户写的部分");
+	expect(userWrittenWholeText(mixed)).toBe("可以");
+	expect(verifyQuoteAgainstUtterance(mixed, "可以")).toMatchObject({ verified: true, isWholeUtterance: true });
+	// 引文要逐字比对：原话里没有的首尾空白不能凭空多出来。
+	expect(verifyQuoteAgainstUtterance(mixed, "  可以\n")).toMatchObject({ verified: false });
+});
+
+it("程序片段隔开的整句、分散在题面和回答里的额度数字都不收", () => {
+	const result = classifySessionUserInputs(
+		[
+			prompt({ text: `周${PROGRAM_BODY}限 30%，撤回。` }),
+			optionAnswer({
+				question: {
+					text: "周限？",
+					header: null,
+					options: ["较长选项".repeat(20), "30%"],
+					selected: ["30%"],
+					note: null,
+				},
+			}),
+		],
+		context({
+			deliveries: [delivery({ normalizedBody: PROGRAM_BODY })],
+			rejectUtteranceText: (text) =>
+				scanOutboundWorkingAgentPromptForQuotaLeakage(text).allowed ? null : "含额度数字",
+		}),
+	);
+	expect(result.excludedCounts.contains_quota_information).toBe(2);
+	expect(result.utterances).toEqual([]);
+});
