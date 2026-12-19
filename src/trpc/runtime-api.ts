@@ -41,6 +41,7 @@ import {
 	mutateTaskDeliveryObjectivePhases,
 	preservePersistedAgentNativePlanSnapshotAgainstStaleSnapshot,
 } from "../core/task-long-running-progress-projection";
+import { isInitialPromptHandover } from "../core/task-main-session-handover-contract";
 import {
 	createPendingTaskMessageInjectionRecord,
 	findTaskMessageInjectionRecord,
@@ -2829,8 +2830,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							),
 							// 保留创建快照；续跑不传起步参数，不等于清除原有记录。
 							startInPlanMode:
-								body.startInPlanMode ??
-								taskConversationSessionMetadata.taskConversationSessionLaunchSettings?.startInPlanMode,
+								mainSessionHandoverStart &&
+								owningCard?.taskMainSessionHandover &&
+								isInitialPromptHandover(owningCard.taskMainSessionHandover.destination)
+									? owningCard.taskMainSessionHandover.startNewTargetInPlanMode
+									: (body.startInPlanMode ??
+										taskConversationSessionMetadata.taskConversationSessionLaunchSettings?.startInPlanMode),
 							sessionTransport: resolvedAgentSessionTransport.effectiveSessionTransport,
 							terminalAgentModelOverrideSettings:
 								body.terminalAgentModelOverrideSettings?.agentId === effectiveAgentId
@@ -5089,6 +5094,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				if (
 					!handover ||
 					handover.targetTaskConversationSessionId !== resolvedSessionId ||
+					isInitialPromptHandover(handover.destination) ||
 					handover.status !== "report_delivery_pending" ||
 					handover.automaticRecovery?.classification === "execution_prohibited" ||
 					input.idempotencyKey !== `${handover.handoverId}:report:${handover.reportDeliveryAttempt}`
@@ -5121,6 +5127,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							.flatMap((column) => column.cards)
 							.find((card) => card.mainTaskConversationSessionId === resolvedSessionId)?.taskMainSessionHandover
 					: null;
+			if (
+				humanMessageHandover &&
+				isInitialPromptHandover(humanMessageHandover.destination) &&
+				["report_delivery_pending", "failed"].includes(humanMessageHandover.status) &&
+				!isTaskMainSessionHandoverPausedByExplicitStop(humanMessageHandover)
+			)
+				return { ok: false, summary: null, error: "请等新主会话启动并准备好草稿后再发送。" };
 			const humanMessageHandoverId = humanMessageHandover?.handoverId;
 			const explicitlyResumesStoppedHandover = isTaskMainSessionHandoverPausedByExplicitStop(
 				humanMessageHandover ?? undefined,
@@ -5138,6 +5151,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						taskConversationSessionId: resolvedSessionId,
 						promptText: input.text,
 						expectedHandoverId: humanMessageHandoverId,
+						hasAcceptedImages: Boolean(input.images?.length),
+						explicitlyContinuesStopAt: explicitlyResumesStoppedHandover
+							? humanMessageHandover?.updatedAt
+							: undefined,
 						onTaskConversationSessionMetadataChanged: (sessionId, metadata) => {
 							manager.applyTaskConversationSessionMetadata(sessionId, metadata);
 							if (acpService.getSummary(sessionId))

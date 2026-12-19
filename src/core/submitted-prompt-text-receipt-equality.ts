@@ -15,6 +15,8 @@ export function listNormalizedSubmittedPromptTextCandidatesForAgentReceiptMatchi
 	if (options?.agentId === "antigravity" && normalizedNative.startsWith("/plan ")) {
 		return [normalizedNative, normalizedNative.slice("/plan ".length)];
 	}
+	// Codex 可能消费发送时的 /plan 命令。只允许从原生正文补回一层命令，不剥离原生消息里的正文。
+	if (options?.agentId === "codex" && normalizedNative) return [normalizedNative, `/plan ${normalizedNative}`];
 	return [normalizedNative];
 }
 

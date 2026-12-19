@@ -106,6 +106,126 @@ describe("主会话交接入口", () => {
 		await act(async () => button(text).click());
 	}
 
+	it("原题等待时首次查询失败可重新检查，只有权限核验通过才能操作", async () => {
+		const record = {
+			handoverId: "draft",
+			status: "awaiting_user_message",
+			sourceTaskConversationSessionId: "old",
+			targetTaskConversationSessionId: source.taskId,
+			destination: {
+				kind: "new_agent_session",
+				agentId: "codex",
+				contextInheritanceMode: "fresh_context_with_initial_prompt",
+			},
+			createdAt: 1,
+			userContextNotes: "",
+			additionalPlanReferencePaths: [],
+			materialDirectoryPath: null,
+			reportDeliveryAttempt: 0,
+			reportDeliveryStartedAt: null,
+			errorMessage: null,
+			updatedAt: 2,
+		} as const;
+		requests.status
+			.mockRejectedValueOnce(new Error("断网"))
+			.mockResolvedValueOnce({ record, canFinishInitialPromptWait: true });
+		await act(async () =>
+			root.render(
+				<TaskMainSessionHandoverAction
+					workspaceId="workspace"
+					taskCard={{ ...card, taskMainSessionHandover: { ...record, additionalPlanReferencePaths: [] } }}
+					mainSessionSummary={source}
+				/>,
+			),
+		);
+		expect(button("已确认收到，解除暂停")).toBeUndefined();
+		await click("重新检查恢复状态");
+		expect(button("重新交接主会话")).toBeDefined();
+		await click("已确认收到，解除暂停");
+		expect(requests.cancel).toHaveBeenCalledWith("workspace", card.id, {
+			finishInitialPromptWait: true,
+			expectedHandoverId: "draft",
+		});
+		expect(document.body.textContent).not.toContain("断网");
+	});
+
+	it("按原题交接切换 Agent 后仍保留原题，展示风险、附件、权限且仅发送本次 Plan 选择", async () => {
+		requests.prepare.mockResolvedValueOnce({
+			...preview,
+			initialPromptPreview: {
+				version: "a".repeat(64),
+				taskCreatedAt: 1,
+				startInPlanMode: false,
+				imageNames: ["示意.png"],
+			},
+			targetAgentCapabilities: ["codex", "omp", "droid", "kimi"].map((agentId) => ({
+				initialPromptUnavailableReason: agentId === "kimi" ? "无法单独发送原题" : undefined,
+				agentId,
+				label: agentId,
+				installationStatus: "installed",
+				initialPromptPermissionMode:
+					agentId === "codex" ? "ask_for_every_tool_use" : "auto_approve_file_edits_only",
+				completeNativeConversationForkAvailability: { available: false, unavailableReason: "不可复刻" },
+			})),
+		});
+		await click("交接主会话");
+		const select = async (label: string, value: string) => {
+			const element = document.querySelector(`select[aria-label="${label}"]`) as HTMLSelectElement;
+			await act(async () => {
+				element.value = value;
+				element.dispatchEvent(new Event("change", { bubbles: true }));
+			});
+		};
+		await select("上下文方式", "fresh_context_with_initial_prompt");
+		expect(document.body.textContent).toContain("逐次询问");
+		await select("目标 Agent", "kimi");
+		expect(button("交接并预填原题").disabled).toBe(true);
+		expect(document.body.textContent).toContain("无法单独发送原题");
+		await select("目标 Agent", "omp");
+		for (const text of [
+			"手动发送",
+			"关闭网页不会自动发送",
+			"核对实现",
+			"示意.png",
+			"仅自动批准文件编辑",
+			"工作区改动未知",
+			"重复执行",
+			"外部请求",
+		])
+			expect(document.body.textContent).toContain(text);
+		expect(document.querySelector('[aria-label="交接提示词正文"]')).toBeNull();
+		expect(document.querySelector('[aria-label="补充交接说明"]')).toBeNull();
+		const plan = Array.from(document.querySelectorAll("label"))
+			.find((label) => label.textContent?.includes("本次以 Plan Mode"))
+			?.querySelector("input");
+		expect(plan?.checked).toBe(false);
+		await act(async () => plan?.click());
+		await select("目标 Agent", "droid");
+		expect(document.body.textContent).toContain("Spec 规划模式");
+		await select("目标 Agent", "omp");
+		await click("交接并预填原题");
+		expect(requests.request).toHaveBeenCalledTimes(1);
+		const submitted = requests.request.mock.calls[0]?.[1];
+		expect(submitted).toMatchObject({
+			destination: {
+				kind: "new_agent_session",
+				agentId: "omp",
+				contextInheritanceMode: "fresh_context_with_initial_prompt",
+			},
+			expectedInitialPromptVersion: "a".repeat(64),
+			startNewTargetInPlanMode: true,
+			userContextNotes: "",
+			additionalPlanReferencePaths: [],
+		});
+		for (const name of [
+			"customReportPromptBody",
+			"includeCodexPlanPrefix",
+			"materialSelection",
+			"handoverPromptMode",
+		])
+			expect(submitted).not.toHaveProperty(name);
+	});
+
 	it("任意受支持来源可以选择新目标 Agent，并使用通用请求", async () => {
 		requests.prepare.mockResolvedValueOnce({
 			...preview,

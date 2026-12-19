@@ -63,10 +63,17 @@ export async function requestTaskMainSessionHandover(workspaceId: string, input:
 	);
 }
 
-export async function cancelTaskMainSessionHandover(workspaceId: string, taskId: string) {
-	return await getRuntimeTrpcClient(workspaceId).runtime.cancelTaskMainSessionHandover.mutate({ taskId });
+export async function cancelTaskMainSessionHandover(
+	workspaceId: string,
+	taskId: string,
+	finish?: { finishInitialPromptWait: true; expectedHandoverId: string },
+) {
+	return await getRuntimeTrpcClient(workspaceId).runtime.cancelTaskMainSessionHandover.mutate({ taskId, ...finish });
 }
 
-export async function retryTaskMainSessionHandover(workspaceId: string, taskId: string) {
-	return await getRuntimeTrpcClient(workspaceId).runtime.retryTaskMainSessionHandover.mutate({ taskId });
+export async function retryTaskMainSessionHandover(workspaceId: string, taskId: string, expectedHandoverId?: string) {
+	return await getRuntimeTrpcClient(workspaceId).runtime.retryTaskMainSessionHandover.mutate({
+		taskId,
+		expectedHandoverId,
+	});
 }

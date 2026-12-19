@@ -37,6 +37,7 @@ import type {
 	TaskMainSessionHandoverPromptMode,
 	TaskMainSessionHandoverStatusResponse,
 } from "@/runtime/types";
+import { taskMessageDraftSession } from "@/state/task-message-draft-session";
 import type { BoardCard } from "@/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
@@ -177,7 +178,7 @@ export function TaskMainSessionHandoverAction({
 	const [target, setTarget] = useState("new_codex_session");
 	const [targetAgentId, setTargetAgentId] = useState<TaskMainSessionHandoverAgentId>("codex");
 	const [contextInheritanceMode, setContextInheritanceMode] = useState<
-		"fresh_context_with_handover_material" | "fork_complete_native_conversation"
+		"fresh_context_with_handover_material" | "fresh_context_with_initial_prompt" | "fork_complete_native_conversation"
 	>("fresh_context_with_handover_material");
 	const [existingTargetPromptMode, setExistingTargetPromptMode] =
 		useState<TaskMainSessionHandoverPromptMode>("clean_switch_without_prompt");
@@ -189,6 +190,9 @@ export function TaskMainSessionHandoverAction({
 	);
 	const [customPromptEdited, setCustomPromptEdited] = useState(false);
 	const [customPromptText, setCustomPromptText] = useState("");
+	const [canFinishInitialPromptWait, setCanFinishInitialPromptWait] = useState(false);
+	const [canInterruptInitialPrompt, setCanInterruptInitialPrompt] = useState(false);
+	const [initialPromptPlan, setInitialPromptPlan] = useState(false);
 	const [includeCodexPlanPrefix, setIncludeCodexPlanPrefix] = useState(true);
 	const [startNewTargetInPlanMode, setStartNewTargetInPlanMode] = useState(true);
 	const [notes, setNotes] = useState("");
@@ -245,9 +249,18 @@ export function TaskMainSessionHandoverAction({
 		setRecoveryConfirmationOpen(false);
 		recoveryRequestId.current = null;
 	}, [workspaceId, taskCard.id, record?.handoverId, record?.reportDeliveryAttempt, clearSubmissionProgress]);
+	const recordByInitialPrompt =
+		record?.destination.kind === "new_agent_session" &&
+		record.destination.contextInheritanceMode === "fresh_context_with_initial_prompt";
 	useEffect(() => {
 		setRecoveryAvailability(undefined);
-		if (record?.status !== "failed") {
+		if (recordByInitialPrompt && record.status === "awaiting_user_message") void taskMessageDraftSession.refresh();
+		setCanInterruptInitialPrompt(false);
+		setCanFinishInitialPromptWait(false);
+		if (
+			record?.status !== "failed" &&
+			!(recordByInitialPrompt && ["waiting_for_sessions_to_stop", "awaiting_user_message"].includes(record.status))
+		) {
 			setRecoveryConfirmationOpen(false);
 			return;
 		}
@@ -259,8 +272,11 @@ export function TaskMainSessionHandoverAction({
 				if (
 					result.record?.handoverId === record.handoverId &&
 					result.record.reportDeliveryAttempt === record.reportDeliveryAttempt
-				)
+				) {
 					setRecoveryAvailability(result.recoveryAvailability);
+					setCanInterruptInitialPrompt(result.canInterruptBlockingSessions === true);
+					setCanFinishInitialPromptWait(result.canFinishInitialPromptWait === true);
+				}
 			})
 			.catch((cause: unknown) => {
 				if (!cancelled && requestEpoch.current === epoch)
@@ -279,6 +295,7 @@ export function TaskMainSessionHandoverAction({
 		mainSessionSummary.turnOwner,
 		mainSessionSummary.liveness,
 		recoveryStatusRequestSequence,
+		recordByInitialPrompt,
 	]);
 	const mainAgentId =
 		mainSessionSummary.agentId ?? taskCard.mostRecentlyLaunchedAgentSessionAgentId ?? taskCard.agentId;
@@ -302,6 +319,7 @@ export function TaskMainSessionHandoverAction({
 		[];
 	const selectedExistingPeer = existingPeerCandidates.find((entry) => entry.taskConversationSessionId === target);
 	const isExistingTarget = target !== "new_codex_session";
+	const byInitialPrompt = !isExistingTarget && contextInheritanceMode === "fresh_context_with_initial_prompt";
 	const isCleanSwitchWithoutPrompt = isExistingTarget && existingTargetPromptMode === "clean_switch_without_prompt";
 	const effectiveTargetAgentId: TaskMainSessionHandoverAgentId = isExistingTarget
 		? (selectedExistingPeer?.agentId ?? "codex")
@@ -338,7 +356,8 @@ export function TaskMainSessionHandoverAction({
 			: materialSelection;
 	const defaultPromptBody = buildDefaultTaskMainSessionHandoverReportPromptBody(previewMaterialSelectionForPrompt);
 	const displayedPromptBody = customPromptEdited ? customPromptText : defaultPromptBody;
-	const hasEmptyCustomPromptError = !isCleanSwitchWithoutPrompt && customPromptEdited && !customPromptText.trim();
+	const hasEmptyCustomPromptError =
+		!byInitialPrompt && !isCleanSwitchWithoutPrompt && customPromptEdited && !customPromptText.trim();
 	const isMaterialCustomized = !isTaskMainSessionHandoverMaterialSelectionDefault(materialSelection);
 	const isPlanOptionCustomized =
 		(isCodexTarget && !includeCodexPlanPrefix) || (showNewNonCodexPlanModeOption && !startNewTargetInPlanMode);
@@ -351,12 +370,14 @@ export function TaskMainSessionHandoverAction({
 		recordTargetAgentId === "codex"
 			? "Codex"
 			: (getRuntimeAgentCatalogEntry(recordTargetAgentId)?.label ?? recordTargetAgentId);
+	const canManageDraftWait =
+		recordByInitialPrompt && record.status === "awaiting_user_message" && canFinishInitialPromptWait;
 	const inProgress =
 		record &&
 		(["waiting_for_sessions_to_stop", "report_delivery_pending", "awaiting_user_message"].includes(record.status) ||
 			(record.status === "failed" &&
 				record.automaticRecovery?.classification === "waiting_for_machine_evidence" &&
-				record.automaticRecovery.nextAttemptAt !== null));
+				(recordByInitialPrompt || record.automaticRecovery.nextAttemptAt !== null)));
 	const selectedBlockingSessions = preview
 		? (
 				preview.blockingConversationSessions ??
@@ -417,7 +438,10 @@ export function TaskMainSessionHandoverAction({
 					throw new Error("原任务身份已变化，填写内容已保留，未准备交接。");
 			}
 			const result = await prepareTaskMainSessionHandover(workspaceId, taskCard.id);
-			if (requestEpoch.current === epoch) setPreview(result);
+			if (requestEpoch.current === epoch) {
+				setPreview(result);
+				setInitialPromptPlan(result.initialPromptPreview?.startInPlanMode ?? false);
+			}
 		} catch (cause) {
 			if (requestEpoch.current === epoch) setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
@@ -471,7 +495,7 @@ export function TaskMainSessionHandoverAction({
 						? {
 								kind: "new_agent_session",
 								agentId: targetAgentId,
-								...(contextInheritanceMode === "fork_complete_native_conversation"
+								...(contextInheritanceMode !== "fresh_context_with_handover_material"
 									? { contextInheritanceMode }
 									: {}),
 							}
@@ -485,28 +509,35 @@ export function TaskMainSessionHandoverAction({
 								taskConversationSessionId: target,
 							}
 						: { kind: "existing_codex_session", taskConversationSessionId: target },
-			...(isCleanSwitchWithoutPrompt
+			...(byInitialPrompt
 				? {
-						handoverPromptMode: "clean_switch_without_prompt" as const,
+						expectedInitialPromptVersion: preview.initialPromptPreview?.version,
+						startNewTargetInPlanMode: initialPromptPlan,
 						userContextNotes: "",
 						additionalPlanReferencePaths: [],
 					}
-				: {
-						...(isExistingTarget ? { handoverPromptMode: "send_handover_report" as const } : {}),
-						...(isMaterialCustomized ? { materialSelection } : {}),
-						...(customPromptEdited ? { customReportPromptBody: customPromptText } : {}),
-						...(isCodexTarget && !includeCodexPlanPrefix ? { includeCodexPlanPrefix: false } : {}),
-						...(showNewNonCodexPlanModeOption && !startNewTargetInPlanMode
-							? { startNewTargetInPlanMode: false }
-							: {}),
-						userContextNotes: notes,
-						additionalPlanReferencePaths: materialSelection.includePlanReferences
-							? planPaths
-									.split("\n")
-									.map((line) => line.trim())
-									.filter(Boolean)
-							: [],
-					}),
+				: isCleanSwitchWithoutPrompt
+					? {
+							handoverPromptMode: "clean_switch_without_prompt" as const,
+							userContextNotes: "",
+							additionalPlanReferencePaths: [],
+						}
+					: {
+							...(isExistingTarget ? { handoverPromptMode: "send_handover_report" as const } : {}),
+							...(isMaterialCustomized ? { materialSelection } : {}),
+							...(customPromptEdited ? { customReportPromptBody: customPromptText } : {}),
+							...(isCodexTarget && !includeCodexPlanPrefix ? { includeCodexPlanPrefix: false } : {}),
+							...(showNewNonCodexPlanModeOption && !startNewTargetInPlanMode
+								? { startNewTargetInPlanMode: false }
+								: {}),
+							userContextNotes: notes,
+							additionalPlanReferencePaths: materialSelection.includePlanReferences
+								? planPaths
+										.split("\n")
+										.map((line) => line.trim())
+										.filter(Boolean)
+								: [],
+						}),
 		});
 		await monitor(submission);
 	}
@@ -524,7 +555,10 @@ export function TaskMainSessionHandoverAction({
 			stages: [
 				{ id: "submit", label: "提交交接请求" },
 				{ id: "prepare", label: "准备交接" },
-				{ id: "deliver", label: isCleanSwitchWithoutPrompt ? "切换主会话" : "接任并确认汇报" },
+				{
+					id: "deliver",
+					label: byInitialPrompt ? "准备原题草稿" : isCleanSwitchWithoutPrompt ? "切换主会话" : "接任并确认汇报",
+				},
 			],
 			activeStageId: "submit",
 			detailSummary: taskCard.title,
@@ -548,7 +582,10 @@ export function TaskMainSessionHandoverAction({
 					const preparing =
 						latest.status === "waiting_for_sessions_to_stop" ||
 						(confirming && recovery.stage !== "confirming_report_acceptance");
-					let label = "新主会话正在接任并读取交接材料…";
+					const original =
+						latest.destination?.kind === "new_agent_session" &&
+						latest.destination.contextInheritanceMode === "fresh_context_with_initial_prompt";
+					let label = original ? "正在启动新主会话并准备草稿…" : "新主会话正在接任并读取交接材料…";
 					if (confirming) {
 						label =
 							recovery.stage === "confirming_report_acceptance"
@@ -566,7 +603,9 @@ export function TaskMainSessionHandoverAction({
 									: "等待会话空闲，展开可查看阻塞并强制交接"
 								: isCleanSwitchWithoutPrompt
 									? "正在切换主会话…"
-									: "正在准备交接材料…";
+									: original
+										? "正在准备原题交接…"
+										: "正在准备交接材料…";
 					}
 					submissionProgress.advanceStage(preparing ? "prepare" : "deliver", {
 						currentStageLabel: label,
@@ -599,15 +638,21 @@ export function TaskMainSessionHandoverAction({
 			}
 		}
 	}
-	async function actOnRecord(action: "cancel" | "retry") {
+	async function actOnRecord(action: "cancel" | "retry" | "finish") {
 		const epoch = requestEpoch.current;
 		setBusy(true);
 		setError(null);
 		try {
-			await (action === "cancel" ? cancelTaskMainSessionHandover : retryTaskMainSessionHandover)(
-				workspaceId,
-				taskCard.id,
-			);
+			if (action === "finish") {
+				if (!canManageDraftWait) return;
+				await cancelTaskMainSessionHandover(workspaceId, taskCard.id, {
+					finishInitialPromptWait: true,
+					expectedHandoverId: record.handoverId,
+				});
+			} else if (action === "cancel") await cancelTaskMainSessionHandover(workspaceId, taskCard.id);
+			else if (recordByInitialPrompt)
+				await retryTaskMainSessionHandover(workspaceId, taskCard.id, record.handoverId);
+			else await retryTaskMainSessionHandover(workspaceId, taskCard.id);
 		} catch (cause) {
 			if (requestEpoch.current === epoch) setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
@@ -655,7 +700,9 @@ export function TaskMainSessionHandoverAction({
 		submitted ||
 		busy ||
 		!preview ||
-		(!isCleanSwitchWithoutPrompt && isPreparingNoteImages) ||
+		(!byInitialPrompt && !isCleanSwitchWithoutPrompt && isPreparingNoteImages) ||
+		(byInitialPrompt &&
+			(!preview.initialPromptPreview || !!selectedTargetCapabilities?.initialPromptUnavailableReason)) ||
 		hasEmptyCustomPromptError ||
 		(target !== "new_codex_session" && !selectedExistingPeer?.available) ||
 		(target === "new_codex_session" && selectedTargetCapabilities?.installationStatus === "not_installed");
@@ -702,8 +749,22 @@ export function TaskMainSessionHandoverAction({
 						{record.status === "waiting_for_sessions_to_stop" &&
 						record.blockingSessionInterruptionRequests?.some((item) => item.confirmedStoppedAtMs === null)
 							? "已请求中断阻塞会话，正在核对接任条件。"
-							: handoverStatusLabels[record.status]}
+							: recordByInitialPrompt && record.status === "report_delivery_pending"
+								? "正在启动新主会话并准备草稿。"
+								: recordByInitialPrompt && record.status === "awaiting_user_message"
+									? "新主已接任，自动操作暂停中。未发送时可编辑新主草稿后手动发送。若已发送，请先核对会话，避免重复发送。"
+									: handoverStatusLabels[record.status]}
 					</p>
+					{canManageDraftWait && (
+						<>
+							<p>
+								确认新主已收到消息后，可解除暂停，恢复排队和自动操作。空白会话无法恢复时，可重新交接，原草稿仍留在该会话。
+							</p>
+							<Button size="sm" variant="ghost" disabled={busy} onClick={() => void actOnRecord("finish")}>
+								已确认收到，解除暂停
+							</Button>
+						</>
+					)}
 					{record.automaticRecovery?.classification === "waiting_for_machine_evidence" && (
 						<p>
 							系统正在补查机器证据（本轮 {record.automaticRecovery.attemptCount}/3 次）。
@@ -720,15 +781,17 @@ export function TaskMainSessionHandoverAction({
 							(record.automaticRecovery?.classification === "execution_prohibited"
 								? record.automaticRecovery.reason
 								: null) && <p className="break-words text-status-red">{record.errorMessage}</p>}
-					{record.status === "waiting_for_sessions_to_stop" && !hostedFormClose && (
-						<InterruptWaitingHandover
-							key={record.handoverId}
-							workspaceId={workspaceId}
-							taskId={taskCard.id}
-							createdAt={taskCard.createdAt}
-							handoverId={record.handoverId}
-						/>
-					)}
+					{record.status === "waiting_for_sessions_to_stop" &&
+						(!recordByInitialPrompt || canInterruptInitialPrompt) &&
+						!hostedFormClose && (
+							<InterruptWaitingHandover
+								key={record.handoverId}
+								workspaceId={workspaceId}
+								taskId={taskCard.id}
+								createdAt={taskCard.createdAt}
+								handoverId={record.handoverId}
+							/>
+						)}
 					{(record.status === "waiting_for_sessions_to_stop" ||
 						(record.status === "failed" &&
 							mainSessionSummary.taskId === record.sourceTaskConversationSessionId)) && (
@@ -766,21 +829,28 @@ export function TaskMainSessionHandoverAction({
 					{record.status === "failed" && recoveryAvailability?.blockReason && (
 						<p>{recoveryAvailability.blockReason}</p>
 					)}
-					{record.status === "failed" && !recoveryAvailability && (
+					{((record.status === "failed" && !recoveryAvailability) ||
+						(recordByInitialPrompt &&
+							record.status === "awaiting_user_message" &&
+							!canManageDraftWait &&
+							error)) && (
 						<Button
 							size="sm"
 							variant="ghost"
 							disabled={busy}
-							onClick={() => setRecoveryStatusRequestSequence((value) => value + 1)}
+							onClick={() => {
+								setError(null);
+								setRecoveryStatusRequestSequence((value) => value + 1);
+							}}
 						>
 							重新检查恢复状态
 						</Button>
 					)}
 				</div>
 			)}
-			{!inProgress && isSupportedHandoverSource && (
+			{(!inProgress || canManageDraftWait) && isSupportedHandoverSource && (
 				<Button size="sm" variant="ghost" icon={<ArrowRightLeft size={14} />} onClick={openFormWindow}>
-					交接主会话
+					{canManageDraftWait ? "重新交接主会话" : "交接主会话"}
 				</Button>
 			)}
 			{error && !open && !recoveryConfirmationOpen && (
@@ -848,7 +918,7 @@ export function TaskMainSessionHandoverAction({
 										? "此表单不会再次提交。要发起新交接，请先关闭此窗口。"
 										: "本表单已提交。关闭窗口不会取消后台交接。"}
 							</p>
-							{error && (
+							{error && !byInitialPrompt && (
 								<>
 									{notes && (
 										<textarea
@@ -972,7 +1042,8 @@ export function TaskMainSessionHandoverAction({
 											value={targetAgentId}
 											onChange={(event) => {
 												setTargetAgentId(event.target.value as TaskMainSessionHandoverAgentId);
-												setContextInheritanceMode("fresh_context_with_handover_material");
+												if (!byInitialPrompt)
+													setContextInheritanceMode("fresh_context_with_handover_material");
 											}}
 										>
 											{preview.targetAgentCapabilities.map((entry) => (
@@ -1003,6 +1074,14 @@ export function TaskMainSessionHandoverAction({
 												<option value="fresh_context_with_handover_material">
 													全新上下文＋交接材料（默认）
 												</option>
+												{preview.initialPromptPreview && preview.targetAgentCapabilities && (
+													<option
+														value="fresh_context_with_initial_prompt"
+														disabled={!!selectedTargetCapabilities?.initialPromptUnavailableReason}
+													>
+														全新上下文＋预填原题（Initial Prompt）
+													</option>
+												)}
 												<option
 													value="fork_complete_native_conversation"
 													disabled={!forkAvailability?.available}
@@ -1011,14 +1090,62 @@ export function TaskMainSessionHandoverAction({
 												</option>
 											</select>
 											<p className="text-text-secondary">
-												{contextInheritanceMode === "fork_complete_native_conversation"
-													? "继承完整的已持久化对话，包括偏题内容；原会话仍可继续使用。"
-													: "新会话读取需求、计划与现状，便于重新聚焦；原会话保留为辅线。"}
+												{byInitialPrompt
+													? "新主会话将从空白开始。卡片原题和附件引用会填入消息草稿，请核对后手动发送。关闭网页不会自动发送，原主历史仍可查看。"
+													: contextInheritanceMode === "fork_complete_native_conversation"
+														? "继承完整的已持久化对话，包括偏题内容；原会话仍可继续使用。"
+														: "新会话读取需求、计划与现状，便于重新聚焦；原会话保留为辅线。"}
 											</p>
-											{forkAvailability?.unavailableReason && <p>{forkAvailability.unavailableReason}</p>}
+											{selectedTargetCapabilities?.initialPromptUnavailableReason && (
+												<p>{selectedTargetCapabilities.initialPromptUnavailableReason}</p>
+											)}
+											{!byInitialPrompt && forkAvailability?.unavailableReason && (
+												<p>{forkAvailability.unavailableReason}</p>
+											)}
 										</label>
 									)}
-								{isCleanSwitchWithoutPrompt ? (
+								{byInitialPrompt && preview.initialPromptPreview ? (
+									<div className="space-y-3 break-words text-sm">
+										<p className="font-medium text-text-primary">Initial Prompt</p>
+										<pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-surface-2 p-3 text-xs">
+											{preview.material.taskPrompt}
+										</pre>
+										<p>附件 · {preview.initialPromptPreview.imageNames.join("、") || "无"}</p>
+										<label className="flex items-center gap-2">
+											<input
+												type="checkbox"
+												checked={initialPromptPlan}
+												onChange={(event) => setInitialPromptPlan(event.target.checked)}
+											/>
+											本次以 Plan Mode 开始
+											{targetAgentId === "codex" && initialPromptPlan
+												? "（草稿会以 /plan 开头，发送时生效）"
+												: null}
+										</label>
+										<p>
+											{selectedTargetCapabilities?.label ?? targetAgentId} 权限 ·{" "}
+											{targetAgentId === "droid" && initialPromptPlan
+												? "Spec 规划模式（本次覆盖权限档位）"
+												: selectedTargetCapabilities?.initialPromptPermissionMode ===
+														"bypass_all_permission_prompts"
+													? "跳过权限询问"
+													: selectedTargetCapabilities?.initialPromptPermissionMode ===
+															"auto_approve_file_edits_only"
+														? "仅自动批准文件编辑"
+														: "逐次询问"}
+										</p>
+										<p>沿用工作区 · {preview.material.workspacePath}</p>
+										<p>HEAD · {preview.material.workspaceHeadCommit || "未知"}</p>
+										<pre className="max-h-32 overflow-auto whitespace-pre-wrap text-xs">
+											{preview.material.workspaceGitStatus === null
+												? "工作区改动未知"
+												: preview.material.workspaceGitStatus || "无未提交改动"}
+										</pre>
+										<p className="rounded-md border border-border bg-surface-2 p-3">
+											保留现有文件和提交。不会附带旧对话、报告和结论，即使工作区干净，也可能重复执行已完成的操作，包括外部请求或发布。历史指令不授予新的提交、发布或部署权限。
+										</p>
+									</div>
+								) : isCleanSwitchWithoutPrompt ? (
 									<p className="rounded-md border border-border bg-surface-2 p-3 text-sm text-text-primary">
 										直接将主会话切换回所选会话，不生成交接材料，不发送任何额外提示词，也不主动重启已退出进程；原主会话保留为辅线。
 									</p>
@@ -1398,7 +1525,15 @@ export function TaskMainSessionHandoverAction({
 								autoFocus={showWaitChoice}
 								onClick={() => void submit()}
 							>
-								{showWaitChoice ? "等待两者都停下后自动交接" : "确认交接"}
+								{byInitialPrompt
+									? showWaitChoice
+										? "等待空闲后交接并预填原题"
+										: targetIsBusy
+											? "选择等待或中断"
+											: "交接并预填原题"
+									: showWaitChoice
+										? "等待两者都停下后自动交接"
+										: "确认交接"}
 							</Button>
 							{showWaitChoice && canForce && (
 								<Button
@@ -1406,7 +1541,7 @@ export function TaskMainSessionHandoverAction({
 									disabled={primaryActionDisabled}
 									onClick={() => void submit("interrupt_blocking_sessions")}
 								>
-									中断并强制交接
+									{byInitialPrompt ? "中断后交接并预填原题" : "中断并强制交接"}
 								</Button>
 							)}
 						</>

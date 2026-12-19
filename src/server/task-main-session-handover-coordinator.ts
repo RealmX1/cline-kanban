@@ -17,6 +17,7 @@ import { readBacklogTaskStartReadinessOperation } from "../backlog-task-start-re
 import { resolveRecordedCodexConversationHome } from "../codex-conversation-storage/codex-conversation-storage-home";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import { getRuntimeAgentCatalogEntry, resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
+import { splitAgentPromptImageAttachmentReferences } from "../core/agent-prompt-image-attachment-reference";
 import {
 	type RuntimeBoardCard,
 	type RuntimeBoardData,
@@ -26,11 +27,15 @@ import {
 } from "../core/api-contract";
 import {
 	isNeverStartedPlaceholderWithoutRuntimeIdentity,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	MODAL_USER_DECISION_TURN_KINDS,
 	resolvePreferredTaskSessionSummary,
 	resolveSessionFacets,
 } from "../core/session-activity";
-import { resolveTaskAgentPermissionModeFromLegacyAutonomousFlag } from "../core/task-agent-permission-mode";
+import {
+	doesResolvedTaskAgentPermissionModeWidenPermissionsBeyondRequest,
+	resolveTaskAgentPermissionModeFromLegacyAutonomousFlag,
+} from "../core/task-agent-permission-mode";
 import { getTaskColumnId } from "../core/task-board-mutations";
 import {
 	doesConversationSessionBelongToTask,
@@ -58,6 +63,7 @@ import type {
 import {
 	buildDefaultTaskMainSessionHandoverReportPromptBody,
 	HANDOVER_MATERIAL_FILE_PATH_PLACEHOLDER,
+	isInitialPromptHandover,
 	isTaskMainSessionHandoverCleanSwitchWithoutPrompt,
 	isTaskMainSessionHandoverExistingTarget,
 	isTaskMainSessionHandoverNativeForkRequested,
@@ -91,6 +97,7 @@ import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from ".
 import { completeTaskMainSessionHandoverAfterUserMessage } from "../state/complete-task-main-session-handover-after-user-message";
 import type { RecoverableHookReviewLifecycleEventDeliveries } from "../state/recoverable-hook-review-lifecycle-event-deliveries";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
+import { taskMessageDraftStore } from "../state/task-message-draft-store";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import {
 	listWorkspaceIndexEntries,
@@ -120,6 +127,13 @@ import {
 	captureTaskMainSessionHandoverExistingTargetBinding,
 	getTaskMainSessionHandoverExistingPeerUnavailableReason,
 } from "./task-main-session-handover-existing-target";
+import {
+	freezeInitialPrompt,
+	initialPromptPermission,
+	initialPromptSnapshot,
+	initialPromptVersion,
+	loadInitialPrompt,
+} from "./task-main-session-handover-initial-prompt";
 import { prepareTaskMainSessionHandoverTranscriptNativeFork } from "./task-main-session-handover-native-fork";
 import {
 	queryCursorMainSessionHandoverAcceptedHumanFollowup,
@@ -192,7 +206,7 @@ function buildDurableNewHandoverTargetSummary(input: {
 			parentTaskConversationSessionId: nativeFork ? (source?.taskId ?? null) : null,
 			mainSessionOriginTurnNumber: nativeFork?.sourceCompletedTurnCount ?? null,
 			mainSessionOriginUserMessagePreview: null,
-			latestUserMessagePreview: "读取交接材料并汇报现状",
+			latestUserMessagePreview: isInitialPromptHandover(record.destination) ? null : "读取交接材料并汇报现状",
 			// 与主绑定一起落盘，冷恢复不依赖首次 start 已经写入快照。
 			taskConversationSessionLaunchSettings: {
 				taskAgentPermissionMode,
@@ -224,6 +238,7 @@ export const MAIN_SESSION_HANDOVER_REPORT_MARKER = "KANBAN_MAIN_SESSION_HANDOVER
 class TaskMainSessionHandoverContextChoiceRequiredError extends Error {}
 
 interface HandoverCoordinatorDependencies {
+	drafts?: Pick<typeof taskMessageDraftStore, "save">;
 	getAcpTaskSessionService?: (scope: RuntimeTrpcWorkspaceScope) => Promise<AcpTaskSessionService>;
 	userIntentContextProvider?: TaskMainSessionHandoverUserIntentContextProvider;
 	prepareNativeFork?: typeof prepareCodexMainSessionHandoverNativeFork;
@@ -249,6 +264,18 @@ interface HandoverCoordinatorDependencies {
 	runCommand: (command: string, cwd: string) => Promise<RuntimeCommandRunResponse>;
 	broadcastState: (workspaceId: string, workspacePath: string) => Promise<void> | void;
 	warn: (message: string) => void;
+}
+
+function initialPromptUnavailableReason(agentId: string) {
+	// 这些适配器通过首条用户输入携带工作区指导。空启动会漏掉指导，拼入原题则改变首发正文。
+	return ["antigravity", "cursor", "kimi"].includes(agentId)
+		? "当前 Agent 依靠首条输入接收工作区指导，暂不能单独发送原题。"
+		: undefined;
+}
+
+function assertInitialPromptOrigin(verifiedLocalBrowser: boolean) {
+	if (!verifiedLocalBrowser)
+		throw new TRPCError({ code: "FORBIDDEN", message: "按原题交接需要由本实例已核验的真人网页发起。" });
 }
 
 function findCard(board: RuntimeBoardData, taskId: string): RuntimeBoardCard {
@@ -975,7 +1002,11 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 		scope: RuntimeTrpcWorkspaceScope,
 		taskId: string,
 		handoverId: string,
-		change: (record: TaskMainSessionHandoverRecord) => TaskMainSessionHandoverRecord,
+		change: (
+			record: TaskMainSessionHandoverRecord,
+			card: RuntimeBoardCard,
+			board: RuntimeBoardData,
+		) => TaskMainSessionHandoverRecord,
 		expectedReportDeliveryAttempt?: number,
 		readConfirmedStoppedSessionForPersistence?: () => RuntimeTaskSessionSummary | null,
 		retryAfterVerifiedBacklogLaunch = false,
@@ -998,7 +1029,14 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			) {
 				return { board: state.board, value: null, save: false };
 			}
-			const nextRecord = change(card.taskMainSessionHandover);
+			const nextRecord = change(card.taskMainSessionHandover, card, state.board);
+			// 指纹计算、退出补证及启动失败的异步回写都不得覆盖随后落盘的 Stop。
+			if (
+				isInitialPromptHandover(card.taskMainSessionHandover.destination) &&
+				card.taskMainSessionHandover.automaticRecovery?.evidenceFingerprint === "explicit-user-stop" &&
+				nextRecord.status !== "cancelled"
+			)
+				return { board: state.board, value: null, save: false };
 			const stoppedSession = readConfirmedStoppedSessionForPersistence?.();
 			if (readConfirmedStoppedSessionForPersistence && !stoppedSession)
 				return { board: state.board, value: null, save: false };
@@ -1025,13 +1063,12 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 		});
 		await syncManager(scope);
 	}
-	async function collect(
+	async function handoverWorkspace(
 		scope: RuntimeTrpcWorkspaceScope,
 		card: RuntimeBoardCard,
 		source: RuntimeTaskSessionSummary,
-		record?: TaskMainSessionHandoverRecord,
 	) {
-		const cwd =
+		return (
 			source.workspacePath ??
 			(
 				await getTaskWorkspacePathInfo({
@@ -1040,7 +1077,16 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					baseRef: card.baseRef,
 					worktreeMode: card.worktreeMode,
 				})
-			).path;
+			).path
+		);
+	}
+	async function collect(
+		scope: RuntimeTrpcWorkspaceScope,
+		card: RuntimeBoardCard,
+		source: RuntimeTaskSessionSummary,
+		record?: TaskMainSessionHandoverRecord,
+	) {
+		const cwd = await handoverWorkspace(scope, card, source);
 		const selection = record ? normalizeTaskMainSessionHandoverMaterialSelection(record.materialSelection) : null;
 		const [status, head] =
 			selection && !selection.includeWorkspaceGitState
@@ -1073,15 +1119,40 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 	async function prepare(
 		scope: RuntimeTrpcWorkspaceScope,
 		input: { taskId: string },
+		verifiedLocalBrowser = false,
 	): Promise<TaskMainSessionHandoverPrepareResponse> {
 		const state = await loadState(scope);
 		const card = findCard(state.board, input.taskId);
 		const sourceId = resolveMainTaskConversationSessionId(card);
 		const source = resolveHandoverSourceSummary(card, state.sessions);
+		const snapshot =
+			verifiedLocalBrowser && !isTaskCardMainSessionNeverSuccessfullyLaunched(card, source)
+				? initialPromptSnapshot(
+						card,
+						resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+							(await deps.loadScopedRuntimeConfig(scope)).agentAutonomousModeEnabled,
+						),
+					)
+				: undefined;
 		return {
 			material: await collect(scope, card, source),
+			initialPromptPreview: snapshot
+				? {
+						version: initialPromptVersion(snapshot),
+						taskCreatedAt: card.createdAt,
+						startInPlanMode: snapshot.startInPlanMode,
+						imageNames: [
+							...splitAgentPromptImageAttachmentReferences(snapshot.prompt).imageAttachmentReferences.map(
+								(ref) => ref.imageDisplayName,
+							),
+							...snapshot.images.map((image) => image.name ?? "参考图片"),
+						],
+					}
+				: undefined,
 			targetAgentCapabilities: listTaskMainSessionHandoverTargetCapabilities(source).map((capability) => ({
 				...capability,
+				initialPromptPermissionMode: snapshot ? initialPromptPermission(snapshot, capability.agentId) : undefined,
+				initialPromptUnavailableReason: snapshot ? initialPromptUnavailableReason(capability.agentId) : undefined,
 				installationStatus: isBinaryAvailableOnPath(
 					getRuntimeAgentCatalogEntry(capability.agentId)?.binary ?? capability.agentId,
 				)
@@ -1146,6 +1217,8 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			let state = await loadState(scope);
 			const card = findCard(state.board, taskId);
 			const currentRecord = card.taskMainSessionHandover;
+			// 运行时关闭只暂停本轮中断，保留已经受理的原题交接给下一次启动扫描。
+			if (closed && isInitialPromptHandover(record.destination)) return;
 			if (
 				closed ||
 				currentRecord?.handoverId !== record.handoverId ||
@@ -1339,6 +1412,9 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			}
 			if (!record || !["waiting_for_sessions_to_stop", "report_delivery_pending", "failed"].includes(record.status))
 				return;
+			const byInitialPrompt = isInitialPromptHandover(record.destination);
+			if (byInitialPrompt && record.initialPromptSnapshot?.taskCreatedAt !== card.createdAt)
+				throw new TaskMainSessionHandoverExecutionProhibitedError("原题交接身份已失效。");
 			const isCardInTrash = state.board.columns.some(
 				(column) => column.id === "trash" && column.cards.some((entry) => entry.id === taskId),
 			);
@@ -1359,7 +1435,11 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			) {
 				const recordForRepair = record;
 				const sourceForRepair = state.sessions[recordForRepair.sourceTaskConversationSessionId];
+				const frozenPermission = byInitialPrompt
+					? (await loadInitialPrompt(recordForRepair)).permission
+					: undefined;
 				const workspacePath =
+					recordForRepair.initialPromptSnapshot?.workspacePath ??
 					sourceForRepair?.workspacePath ??
 					(
 						await getTaskWorkspacePathInfo({
@@ -1405,7 +1485,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						card: currentCard,
 						record: currentRecord,
 						workspacePath,
-						taskAgentPermissionMode,
+						taskAgentPermissionMode: frozenPermission ?? taskAgentPermissionMode,
 						scopedRuntimeConfig,
 					});
 					return {
@@ -1426,6 +1506,15 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				}
 			}
 			const resumingFailedRecord = record.status === "failed";
+			// 旧主退出仍可补证。已切主且尚未投递的启动失败必须等真人明确重试。
+			if (
+				resumingFailedRecord &&
+				byInitialPrompt &&
+				record.reportDeliveryStartedAt === null &&
+				(record.automaticRecovery?.stage !== "stopping_blocking_sessions" ||
+					resolveMainTaskConversationSessionId(card) !== record.sourceTaskConversationSessionId)
+			)
+				return;
 			if (resumingFailedRecord) {
 				if (!record.automaticRecovery) return;
 				const fingerprint = await fingerprintTaskMainSessionHandoverRecoveryEvidence({
@@ -1503,6 +1592,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				}
 				if (record.busySessionHandoverStrategy === "interrupt_blocking_sessions") {
 					await interruptBlockingSessions(scope, taskId, record);
+					if (closed && byInitialPrompt) return;
 					const afterInterruptions = await loadState(scope);
 					state.sessions = afterInterruptions.sessions;
 					record = findCard(afterInterruptions.board, taskId).taskMainSessionHandover;
@@ -1549,13 +1639,18 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						"仅交接给已有会话时允许无提示词直接切换主会话。",
 					);
 				}
+				let frozenPermission: RuntimeBoardCard["taskAgentPermissionMode"];
 				let material: TaskMainSessionHandoverMaterial | undefined;
 				let directory: string | null = null;
 				let nativeFork:
 					| PreparedCodexMainSessionHandoverNativeFork
 					| Awaited<ReturnType<typeof prepareTaskMainSessionHandoverTranscriptNativeFork>>
 					| undefined;
-				if (!cleanSwitchWithoutPrompt) {
+				if (byInitialPrompt) {
+					if ((await handoverWorkspace(scope, card, source)) !== record.initialPromptSnapshot?.workspacePath)
+						throw new TaskMainSessionHandoverExecutionProhibitedError("原题交接工作区已变化，未切换主会话。");
+					frozenPermission = (await loadInitialPrompt(record)).permission;
+				} else if (!cleanSwitchWithoutPrompt) {
 					material =
 						record.nativeForkPreparationReceiptPath && record.materialDirectoryPath
 							? taskMainSessionHandoverMaterialSchema.parse(
@@ -1734,6 +1829,8 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							target: latestExistingTarget,
 							binding: selectedRecord.existingTargetSessionBinding,
 						});
+					if (byInitialPrompt && latestExistingTarget)
+						throw new TaskMainSessionHandoverExecutionProhibitedError("预留会话已有对话，已停止原题交接。");
 					if (cleanSwitchWithoutPrompt && !latestExistingTarget) {
 						throw new TaskMainSessionHandoverExecutionProhibitedError("所选已有会话已不存在，未切换主会话。");
 					}
@@ -1741,6 +1838,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					const nextRecord: TaskMainSessionHandoverRecord = cleanSwitchWithoutPrompt
 						? {
 								...selectedRecord,
+								previousInitialPromptWait: undefined,
 								verifiedBacklogLaunchOperationId,
 								status: "completed" as const,
 								materialDirectoryPath: null,
@@ -1752,6 +1850,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							}
 						: {
 								...selectedRecord,
+								previousInitialPromptWait: undefined,
 								verifiedBacklogLaunchOperationId,
 								status: "report_delivery_pending" as const,
 								materialDirectoryPath: directory,
@@ -1764,8 +1863,12 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							taskId,
 							card: current,
 							record: selectedRecord,
-							workspacePath: material?.workspacePath ?? source.workspacePath ?? scope.workspacePath,
-							taskAgentPermissionMode,
+							workspacePath:
+								selectedRecord.initialPromptSnapshot?.workspacePath ??
+								material?.workspacePath ??
+								source.workspacePath ??
+								scope.workspacePath,
+							taskAgentPermissionMode: frozenPermission ?? taskAgentPermissionMode,
 							scopedRuntimeConfig,
 							source,
 							nativeFork,
@@ -1811,7 +1914,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 										? { codexReasoningEffortOverride: current.codexReasoningEffortOverride }
 										: {}),
 									...(selectedRecord.destination.kind === "new_agent_session"
-										? { startInPlanMode: true }
+										? { startInPlanMode: byInitialPrompt ? current.startInPlanMode : true }
 										: {}),
 									sessionTransport: resolveRuntimeAgentSessionTransportFromSummary(sourceSummary),
 									terminalAgentModelOverrideSettings:
@@ -1861,12 +1964,14 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				record.targetTaskConversationSessionId
 			)
 				throw new TaskMainSessionHandoverExecutionProhibitedError("当前主会话绑定已经改变，停止后续投递。");
-			const existingReportDelivery = findTaskMessageInjectionRecord(
-				await readTaskMessageInjectionLedger(getTaskMessageInjectionLedgerPath(state.statePath)),
-				record.targetTaskConversationSessionId,
-				reportDeliveryKey(record),
-			);
-			if (record.reportDeliveryStartedAt !== null || existingReportDelivery) {
+			const existingReportDelivery = byInitialPrompt
+				? undefined
+				: findTaskMessageInjectionRecord(
+						await readTaskMessageInjectionLedger(getTaskMessageInjectionLedgerPath(state.statePath)),
+						record.targetTaskConversationSessionId,
+						reportDeliveryKey(record),
+					);
+			if (!byInitialPrompt && (record.reportDeliveryStartedAt !== null || existingReportDelivery)) {
 				const ledger = await readTaskMessageInjectionLedger(getTaskMessageInjectionLedgerPath(state.statePath));
 				const delivery = findTaskMessageInjectionRecord(
 					ledger,
@@ -2048,7 +2153,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				parentTaskConversationSessionId: null,
 				mainSessionOriginTurnNumber: null,
 				mainSessionOriginUserMessagePreview: null,
-				latestUserMessagePreview: "读取交接材料并汇报现状",
+				latestUserMessagePreview: isInitialPromptHandover(record.destination) ? null : "读取交接材料并汇报现状",
 			};
 			if (record.existingTargetSessionBinding)
 				assertTaskMainSessionHandoverExistingTargetBinding({
@@ -2066,6 +2171,26 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					"完整原生复刻目标缺少已准备的原生会话身份，未降级为全新空白上下文。",
 				);
 			}
+			const original = byInitialPrompt ? await loadInitialPrompt(record) : undefined;
+			const currentPermission =
+				latestBeforeStart.codexConfigurationPermissionSelectionSource === "profile"
+					? "ask_for_every_tool_use"
+					: (latestBeforeStart.taskAgentPermissionMode ??
+						(original
+							? resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+									(await deps.loadScopedRuntimeConfig(scope)).agentAutonomousModeEnabled,
+								)
+							: undefined));
+			if (
+				original &&
+				currentPermission &&
+				doesResolvedTaskAgentPermissionModeWidenPermissionsBeyondRequest({
+					requestedPermissionMode: currentPermission,
+					effectivePermissionMode: original.permission,
+					degradedBecauseAgentCannotExpressRequestedMode: false,
+				})
+			)
+				throw new TaskMainSessionHandoverExecutionProhibitedError("任务权限已收紧，未按旧权限启动原题交接。");
 			const startup = canReuseStartedTarget
 				? { ok: true, summary: target }
 				: await deps.startTaskSession(
@@ -2088,6 +2213,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 									"operational")
 								: undefined,
 							taskAgentPermissionMode:
+								original?.permission ??
 								metadata.taskConversationSessionLaunchSettings?.taskAgentPermissionMode ??
 								card.taskAgentPermissionMode,
 							codexReasoningEffortOverride: metadata.taskConversationSessionLaunchSettings
@@ -2095,8 +2221,9 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 								: latestBeforeStart.codexReasoningEffortOverride,
 							terminalAgentModelOverrideSettings:
 								metadata.taskConversationSessionLaunchSettings?.terminalAgentModelOverrideSettings,
-							...(target?.agentNativeConversationSessionIdentity?.sourceAgentId ===
-							resolveTaskMainSessionHandoverTargetAgentId(record.destination)
+							...(!byInitialPrompt &&
+							target?.agentNativeConversationSessionIdentity?.sourceAgentId ===
+								resolveTaskMainSessionHandoverTargetAgentId(record.destination)
 								? {
 										priorAgentConversationResumption: {
 											resumptionCause: "main_session_handover_existing_target_resume" as const,
@@ -2149,6 +2276,35 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						preparedAt: Date.now(),
 					},
 				}));
+			if (original) {
+				// 只初始化这次新主的普通草稿。重复恢复和多端编辑都不能覆盖已有内容或用户的清空操作。
+				getCurrentHandoverCard((await loadState(scope)).board);
+				await (deps.drafts ?? taskMessageDraftStore).save({
+					key: {
+						workspaceId: scope.workspaceId,
+						taskId,
+						taskCreatedAtEpochMs: card.createdAt,
+						conversationSessionId: record.targetTaskConversationSessionId,
+					},
+					content: { taskTitle: card.title, text: original.text, outgoingMessages: [], lastDispatch: null },
+					expectedVersion: 0,
+					saveId: record.handoverId,
+				});
+				await setRecord(
+					scope,
+					taskId,
+					record.handoverId,
+					(current) => ({
+						...current,
+						status: "awaiting_user_message",
+						automaticRecovery: undefined,
+						errorMessage: null,
+						updatedAt: Date.now(),
+					}),
+					record.reportDeliveryAttempt,
+				);
+				return;
+			}
 			if (
 				nativeIdentity?.sourceAgentId !== resolveTaskMainSessionHandoverTargetAgentId(record.destination) &&
 				!deliveryTarget?.runtimeSessionIncarnationId
@@ -2338,6 +2494,9 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 								now: (deps.now ?? Date.now)(),
 								reason: message,
 								stage:
+									(!isInitialPromptHandover(current.destination) ||
+										resolveMainTaskConversationSessionId(findCard(latest.board, card.id)) ===
+											current.sourceTaskConversationSessionId) &&
 									current.busySessionHandoverStrategy === "interrupt_blocking_sessions" &&
 									current.blockingSessionInterruptionRequests?.some(
 										(entry) => entry.confirmedStoppedAtMs === null,
@@ -2347,6 +2506,8 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 											? "preparing_target_session"
 											: "confirming_report_acceptance",
 							});
+						const requiresManualRetry =
+							isInitialPromptHandover(current.destination) && recovery.stage !== "stopping_blocking_sessions";
 						const temporarilyShelved = error instanceof TaskMainSessionHandoverShelvedError;
 						const prohibited =
 							error instanceof TaskMainSessionHandoverExecutionProhibitedError && !temporarilyShelved;
@@ -2368,13 +2529,15 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 									reason: message,
 									evidenceFingerprint: fingerprint,
 									classification:
-										requiresContextChoice || temporarilyShelved
+										requiresContextChoice || temporarilyShelved || (requiresManualRetry && !prohibited)
 											? "human_decision_required"
 											: prohibited
 												? "execution_prohibited"
 												: "waiting_for_machine_evidence",
 									nextAttemptAt:
-										prohibited || requiresContextChoice || temporarilyShelved ? null : recovery.nextAttemptAt,
+										prohibited || requiresContextChoice || temporarilyShelved || requiresManualRetry
+											? null
+											: recovery.nextAttemptAt,
 								},
 							}),
 							current.reportDeliveryAttempt,
@@ -2426,9 +2589,11 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 											record.targetTaskConversationSessionId,
 										)
 									? "原交接投递仍在处理中，请等待回执。"
-									: !record.materialDirectoryPath
-										? "原交接材料缺失，无法重新交接。"
-										: null;
+									: isInitialPromptHandover(record.destination)
+										? "重试只准备新主会话和草稿，不会自动发送。"
+										: !record.materialDirectoryPath
+											? "原交接材料缺失，无法重新交接。"
+											: null;
 		return {
 			...currentHandoverStatus(record, state.sessions),
 			recoveryAvailability: {
@@ -2795,8 +2960,17 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser = false,
 		) => {
 			input = taskMainSessionHandoverRequestSchema.parse(input);
+			const byInitialPrompt = isInitialPromptHandover(input.destination);
+			if (byInitialPrompt) {
+				assertInitialPromptOrigin(verifiedLocalBrowser);
+				const reason = initialPromptUnavailableReason(
+					resolveTaskMainSessionHandoverTargetAgentId(input.destination),
+				);
+				if (reason) throw new TRPCError({ code: "BAD_REQUEST", message: reason });
+			}
 			const modelOverrideValidation = validateTaskMainSessionHandoverModelOverride(input.destination, input.modelId);
 			if (!modelOverrideValidation.ok) {
 				throw new TRPCError({
@@ -2883,6 +3057,32 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						)
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "该任务已有进行中的交接。" });
+					const prior = card.taskMainSessionHandover;
+					const previousInitialPromptWait =
+						prior?.status === "awaiting_user_message" && isInitialPromptHandover(prior.destination)
+							? prior
+							: prior?.previousInitialPromptWait;
+					if (previousInitialPromptWait) assertInitialPromptOrigin(verifiedLocalBrowser);
+					let frozen: TaskMainSessionHandoverRecord["initialPromptSnapshot"];
+					let fallbackPermission: RuntimeBoardCard["taskAgentPermissionMode"];
+					if (byInitialPrompt) {
+						if (isTaskCardMainSessionNeverSuccessfullyLaunched(card, source))
+							throw new TRPCError({ code: "PRECONDITION_FAILED", message: "任务尚未启动，不能按原题交接。" });
+						fallbackPermission = resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+							(await deps.loadScopedRuntimeConfig(scope)).agentAutonomousModeEnabled,
+						);
+						const snapshot = initialPromptSnapshot(card, fallbackPermission);
+						frozen = {
+							taskCreatedAt: card.createdAt,
+							workspacePath: await handoverWorkspace(scope, card, source),
+							version: await freezeInitialPrompt(
+								snapshot,
+								input.expectedInitialPromptVersion,
+								resolveTaskMainSessionHandoverTargetAgentId(input.destination),
+								input.startNewTargetInPlanMode,
+							),
+						};
+					}
 					const targetId = !isTaskMainSessionHandoverExistingTarget(input.destination)
 						? `task-conversation-session-${randomUUID()}`
 						: input.destination.taskConversationSessionId;
@@ -2897,6 +3097,8 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						);
 					const record: TaskMainSessionHandoverRecord = {
 						handoverId: input.requestId,
+						initialPromptSnapshot: frozen,
+						previousInitialPromptWait,
 						sourceTaskConversationSessionId: input.expectedMainTaskConversationSessionId,
 						targetTaskConversationSessionId: targetId,
 						destination: input.destination,
@@ -2927,7 +3129,9 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 								: normalizeTaskMainSessionHandoverMaterialSelection(input.materialSelection),
 						customReportPromptBody: cleanSwitchWithoutPrompt ? undefined : normalizedCustomReportPromptBody,
 						includeCodexPlanPrefix: cleanSwitchWithoutPrompt ? undefined : input.includeCodexPlanPrefix,
-						startNewTargetInPlanMode: cleanSwitchWithoutPrompt ? undefined : input.startNewTargetInPlanMode,
+						startNewTargetInPlanMode: cleanSwitchWithoutPrompt
+							? undefined
+							: (input.startNewTargetInPlanMode ?? (byInitialPrompt ? card.startInPlanMode : undefined)),
 						modelId: modelOverrideValidation.override?.modelId,
 						materialDirectoryPath: null,
 						errorMessage: null,
@@ -2936,10 +3140,26 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						verifiedBacklogLaunchOperationId,
 					};
 					await mutateWorkspaceState(scope.workspacePath, intent, (state) => ({
-						board: replaceCard(state.board, input.taskId, (entry) => ({
-							...entry,
-							taskMainSessionHandover: record,
-						})),
+						board: replaceCard(state.board, input.taskId, (entry) => {
+							if (
+								previousInitialPromptWait &&
+								(entry.taskMainSessionHandover?.handoverId !== prior?.handoverId ||
+									entry.taskMainSessionHandover?.status !== prior?.status ||
+									entry.taskMainSessionHandover?.updatedAt !== prior?.updatedAt ||
+									previousInitialPromptWait.targetTaskConversationSessionId !==
+										resolveMainTaskConversationSessionId(entry))
+							)
+								throw new TRPCError({ code: "CONFLICT", message: "原题交接已变化，请重新预览。" });
+							if (
+								frozen &&
+								(entry.createdAt !== frozen.taskCreatedAt ||
+									resolveMainTaskConversationSessionId(entry) !== record.sourceTaskConversationSessionId ||
+									!fallbackPermission ||
+									initialPromptVersion(initialPromptSnapshot(entry, fallbackPermission)) !== frozen.version)
+							)
+								throw new TRPCError({ code: "CONFLICT", message: "原题或会话已变化，请重新预览。" });
+							return { ...entry, taskMainSessionHandover: record };
+						}),
 						sessions: isTaskMainSessionHandoverExistingTarget(input.destination)
 							? { ...state.sessions, [targetId]: current.sessions[targetId] }
 							: state.sessions,
@@ -2960,6 +3180,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverInterruptRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser = false,
 		) => {
 			const intent = evidence
 				? await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
@@ -2978,6 +3199,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						record.handoverId !== input.expectedHandoverId
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "原任务或交接已变化，未中断会话。" });
+					if (isInitialPromptHandover(record.destination)) assertInitialPromptOrigin(verifiedLocalBrowser);
 					if (record.status !== "waiting_for_sessions_to_stop")
 						return currentHandoverStatus(record, state.sessions);
 					if (
@@ -3042,6 +3264,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverRetryRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser = false,
 		) => {
 			const intent = evidence
 				? await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
@@ -3058,6 +3281,11 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					const record = card.taskMainSessionHandover;
 					if (!record || record.status !== "failed")
 						throw new TRPCError({ code: "CONFLICT", message: "当前没有可重试的失败交接。" });
+					if (isInitialPromptHandover(record.destination)) {
+						assertInitialPromptOrigin(verifiedLocalBrowser);
+						if (!input.expectedHandoverId || record.initialPromptSnapshot?.taskCreatedAt !== card.createdAt)
+							throw new TRPCError({ code: "CONFLICT", message: "请重新核对原题交接身份。" });
+					}
 					if (input.expectedHandoverId && record.handoverId !== input.expectedHandoverId) {
 						throw new TRPCError({ code: "CONFLICT", message: "当前交接 ID 已变化，未重试另一笔交接。" });
 					}
@@ -3124,6 +3352,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverCancelRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser = false,
 		) => {
 			const intent = evidence
 				? await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
@@ -3136,6 +3365,33 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				[input.taskId],
 				async () => {
 					const card = findCard((await loadPersistedWorkspaceStateById(scope.workspaceId)).board, input.taskId);
+					if (input.finishInitialPromptWait) {
+						assertInitialPromptOrigin(verifiedLocalBrowser);
+						const current = card.taskMainSessionHandover;
+						if (!current || current.handoverId !== input.expectedHandoverId)
+							throw new TRPCError({ code: "CONFLICT", message: "原题交接已变化，请刷新后核对。" });
+						await setRecord(
+							scope,
+							input.taskId,
+							current.handoverId,
+							(record, latest, board) => {
+								assertTaskMainSessionHandoverCardCanExecute(latest, getTaskColumnId(board, latest.id));
+								if (
+									record.status !== "awaiting_user_message" ||
+									!isInitialPromptHandover(record.destination) ||
+									record.initialPromptSnapshot?.taskCreatedAt !== latest.createdAt ||
+									resolveMainTaskConversationSessionId(latest) !== record.targetTaskConversationSessionId
+								)
+									throw new TRPCError({ code: "CONFLICT", message: "交接已停止或发生变化。" });
+								return { ...record, status: "completed", updatedAt: Date.now() };
+							},
+							current.reportDeliveryAttempt,
+							undefined,
+							false,
+							intent,
+						);
+						return;
+					}
 					if (input.expectedHandoverId && card.taskMainSessionHandover?.handoverId !== input.expectedHandoverId) {
 						throw new TRPCError({ code: "CONFLICT", message: "当前交接 ID 已变化，未取消另一笔交接。" });
 					}
@@ -3150,13 +3406,22 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							scope,
 							input.taskId,
 							card.taskMainSessionHandover.handoverId,
-							(record) => ({
-								...record,
-								status: "cancelled",
-								automaticRecovery: undefined,
-								errorMessage: null,
-								updatedAt: Date.now(),
-							}),
+							(record, latest) => {
+								const previous = record.previousInitialPromptWait;
+								if (
+									previous &&
+									previous.targetTaskConversationSessionId === resolveMainTaskConversationSessionId(latest) &&
+									previous.initialPromptSnapshot?.taskCreatedAt === latest.createdAt
+								)
+									return previous;
+								return {
+									...record,
+									status: "cancelled",
+									automaticRecovery: undefined,
+									errorMessage: null,
+									updatedAt: Date.now(),
+								};
+							},
 							undefined,
 							undefined,
 							false,

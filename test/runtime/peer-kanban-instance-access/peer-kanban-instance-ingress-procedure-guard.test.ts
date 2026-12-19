@@ -727,6 +727,24 @@ describe("对端入口的 procedure 守卫", () => {
 			request,
 		} as unknown as RuntimeTrpcContext["taskMainSessionHandoverApi"];
 		const local = { ...context, peerKanbanInstanceAccessorPrincipal: null };
+		expect(
+			await rejectionCodeOf(
+				callProcedure(local, "runtime.sendTaskChatMessage", {
+					taskId: "task-1",
+					text: "不受信的消息",
+					source: "task_main_session_handover",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(context, "runtime.cancelTaskMainSessionHandover", {
+					taskId: "task-1",
+					expectedHandoverId: "original",
+					finishInitialPromptWait: true,
+				}),
+			),
+		).toBe("FORBIDDEN");
 		const localInput = {
 			taskId: "task-1",
 			expectedTaskIncarnationCreatedAtEpochMs: 1,
@@ -786,6 +804,23 @@ describe("对端入口的 procedure 守卫", () => {
 		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = origin;
 		await invoke();
 		expect(interrupt).toHaveBeenCalledOnce();
+		// 对端视同本人只授权已有强制交接，不允许按原题开始。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(context, "runtime.requestTaskMainSessionHandover", {
+					...common,
+					requestId: "11111111-1111-4111-8111-111111111111",
+					expectedMainTaskConversationSessionId: "task-1",
+					expectedInitialPromptVersion: "a".repeat(64),
+					destination: {
+						kind: "new_agent_session",
+						agentId: "codex",
+						contextInheritanceMode: "fresh_context_with_initial_prompt",
+					},
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(request).not.toHaveBeenCalled();
 		await callProcedure(context, "runtime.requestTaskMainSessionHandover", {
 			...common,
 			requestId: "11111111-1111-4111-8111-111111111111",

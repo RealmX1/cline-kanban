@@ -244,6 +244,49 @@ it("hoists Antigravity leading /skill commands before workspace guidance and del
 	}
 });
 
+it("Codex 的 /plan 命令可被消费，保留内部空白和迟到回执的唯一匹配约束", () => {
+	const options = { agentId: "codex" };
+	expect(areSubmittedPromptTextsEqualForReceiptConfirmation("原题  正文", "/plan 原题  正文", options)).toBe(true);
+	expect(areSubmittedPromptTextsEqualForReceiptConfirmation("原题 正文", "/plan 原题  正文", options)).toBe(false);
+	expect(areSubmittedPromptTextsEqualForReceiptConfirmation("/plan 原题", "原题", options)).toBe(false);
+	expect(areSubmittedPromptTextsEqualForReceiptConfirmation("原题", "/plan 原题", { agentId: "omp" })).toBe(false);
+	const entry = {
+		queueEntryId: "plan",
+		text: "/plan 原题",
+		source: "user_chat",
+		deliveryState: "settled_failed",
+		enqueuedAt: 1000,
+		managedDelivery: {
+			imageAttachmentCount: 0,
+			targetRuntimeSessionIncarnationId: "inc",
+			targetNativeSessionId: "native",
+			terminalDeliveryReceipt: {
+				status: "delivery_failed",
+				reason: "submit_confirmation_budget_exhausted",
+				settledAt: 1200,
+			},
+		},
+	};
+	const accepted = {
+		agentId: "codex",
+		runtimeSessionIncarnationId: "inc",
+		nativeSessionId: "native",
+		acceptedAtMs: 1500,
+		submittedPromptText: "原题",
+	};
+	expect(
+		selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance([entry as never], accepted, 60000)
+			?.queueEntryId,
+	).toBe("plan");
+	expect(
+		selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance(
+			[entry as never, { ...entry, queueEntryId: "plain", text: "原题" } as never],
+			accepted,
+			60000,
+		),
+	).toBeNull();
+});
+
 it("accepts Antigravity /plan prefix in transcript-based receipt confirmation and late native acceptance only for antigravity", () => {
 	expect(
 		areSubmittedPromptTextsEqualForReceiptConfirmation("/plan Read the repository.", "Read the repository.", {

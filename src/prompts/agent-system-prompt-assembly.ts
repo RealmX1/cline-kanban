@@ -14,6 +14,7 @@ import type {
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
 import { isHomeAgentSessionId } from "../core/home-agent-session";
+import { isInitialPromptHandover } from "../core/task-main-session-handover-contract";
 import { readIndependentTaskCreationDraft } from "../independent-task-creation/persisted-creation-draft";
 import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 import { readSystemPromptSettings } from "./agent-system-prompt-settings";
@@ -30,6 +31,7 @@ import {
 type GeneratedGuidance = SessionSystemPromptSnapshot["generatedGuidance"];
 
 export interface SystemPromptContext {
+	workspaceId?: string;
 	taskId: string;
 	cwd: string;
 	agentId: RuntimeAgentId;
@@ -221,7 +223,31 @@ export async function prepareSessionSystemPrompt(
 			}
 		: null;
 
-	return { snapshot, guidance, configuredBase, usesCustomGuidance, inheritsHistory: input.inheritsHistory };
+	// OMP 默认把工作区指导放在第一条用户消息。原题交接的首条输入须独立，改走原生系统参数。
+	const metadata = context.taskConversationSessionMetadata;
+	let requiresNativeAppend = false;
+	if (
+		context.agentId === "omp" &&
+		!input.inheritsHistory &&
+		metadata?.taskAutomationSuspendedForMainSessionHandover &&
+		metadata.taskConversationSessionRole === "main" &&
+		context.workspaceId
+	) {
+		const { board } = await loadPersistedWorkspaceStateById(context.workspaceId);
+		const handover = board.columns
+			.flatMap((column) => column.cards)
+			.find((card) => card.id === metadata.workspaceTaskId)?.taskMainSessionHandover;
+		requiresNativeAppend =
+			handover?.targetTaskConversationSessionId === context.taskId && isInitialPromptHandover(handover.destination);
+	}
+	return {
+		snapshot,
+		guidance,
+		configuredBase,
+		usesCustomGuidance,
+		inheritsHistory: input.inheritsHistory,
+		...(requiresNativeAppend ? { requiresNativeAppend: true } : {}),
+	};
 }
 
 export type PreparedSessionSystemPrompt = Awaited<ReturnType<typeof prepareSessionSystemPrompt>>;

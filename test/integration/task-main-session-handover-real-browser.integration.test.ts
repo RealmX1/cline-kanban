@@ -25,6 +25,12 @@ afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
 
 it.skipIf(!packagedCliPath).each([
 	{
+		mainAgentId: "codex",
+		destinationKind: "new_agent_session",
+		targetAgentId: "codex",
+		handoverAction: "initial_prompt",
+	},
+	{
 		mainAgentId: "claude",
 		destinationKind: "existing_codex_session",
 		targetAgentId: "codex",
@@ -172,6 +178,7 @@ setInterval(() => {}, 1000);
 		Object.assign(environment, {
 			PATH: `${fakeAgentBinaryDirectory}:${dirname(process.execPath)}:/usr/bin:/bin`,
 			KANBAN_RUNTIME_PORT: String(port),
+			KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(fixture.isolatedHomeDirectoryPath, "relations"),
 			KANBAN_MAIN_SESSION_HANDOVER_TEST_CODEX_TRANSCRIPT_PATH: codexTranscriptPath,
 			KANBAN_MAIN_SESSION_HANDOVER_TEST_RECOVERY_SCENARIO: destinationKind === "new_codex_session" ? "1" : "0",
 		});
@@ -379,6 +386,109 @@ setInterval(() => {}, 1000);
 				}
 			} else {
 				await page.getByLabel("目标 Agent").selectOption(targetAgentId);
+			}
+			if (handoverAction === "initial_prompt") {
+				await page.getByLabel("上下文方式").selectOption("fresh_context_with_initial_prompt");
+				expect(await page.getByLabel("补充交接说明").count()).toBe(0);
+				const response = page.waitForResponse((res) => res.url().includes("requestTaskMainSessionHandover"));
+				await page.getByRole("button", { name: "交接并预填原题", exact: true }).click();
+				const received = await response;
+				expect(received.ok(), await received.text()).toBe(true);
+				await page.close();
+				// 没有网页在线时只准备草稿，不投递。重新打开网页核对编辑器中的实际内容，再手动发送。
+				await expect
+					.poll(
+						async () => (await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record?.status,
+						{ timeout: 30000 },
+					)
+					.toBe("awaiting_user_message");
+				const accepted = (await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record;
+				assert(accepted);
+				expect(accepted.materialDirectoryPath).toBeNull();
+				const targetId = accepted.targetTaskConversationSessionId;
+				const inputFile = join(repository.repositoryPath, `input-${targetId}.txt`);
+				const readInput = () =>
+					existsSync(inputFile) ? stripVTControlCharacters(readFileSync(inputFile, "utf8")) : "";
+				expect(readInput().trim()).toBe("");
+				const target = (await scoped.workspace.getState.query()).sessions[targetId];
+				assert(target.runtimeSessionIncarnationId);
+				writeFileSync(
+					targetTranscriptPath,
+					`${JSON.stringify({ type: "session_meta", payload: { id: nativeCodexId, source: "cli", cwd: target.workspacePath } })}\n`,
+				);
+				await scoped.hooks.ingest.mutate({
+					taskId: targetId,
+					workspaceId,
+					event: "agent_conversation_session_identity_observed",
+					hookRuntimeSessionIncarnationId: target.runtimeSessionIncarnationId,
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "codex",
+						nativeSessionId: nativeCodexId,
+						transcriptPath: targetTranscriptPath,
+						observedAt: Date.now(),
+					},
+				});
+				page = await browserContext.newPage();
+				page.on("pageerror", (error) => pageErrors.push(error.message));
+				await page.goto(`${origin}/${workspaceId}?task=${taskId}`);
+				const composer = page.getByTestId("task-message-composer");
+				await composer.getByRole("button").filter({ hasText: card.prompt }).click();
+				expect(await composer.getByLabel("给这个会话写消息").inputValue()).toBe(card.prompt);
+				expect(readInput().trim()).toBe("");
+				await composer.getByRole("button", { name: "发送", exact: true }).click();
+				await expect.poll(readInput, { timeout: 30000 }).toContain("\r");
+				expect(readInput().replaceAll("\r", "").trim()).toBe(card.prompt);
+				appendFileSync(
+					targetTranscriptPath,
+					`${JSON.stringify({
+						type: "event_msg",
+						timestamp: new Date().toISOString(),
+						payload: {
+							type: "item_completed",
+							thread_id: nativeCodexId,
+							turn_id: "turn-1",
+							item: { type: "UserMessage", id: "input-1", content: [{ type: "text", text: card.prompt }] },
+						},
+					})}\n`,
+				);
+				await scoped.hooks.ingest.mutate({
+					taskId: targetId,
+					workspaceId,
+					event: "to_in_progress",
+					submittedPromptText: card.prompt,
+					hookRuntimeSessionIncarnationId: target.runtimeSessionIncarnationId,
+					metadata: { source: "codex", hookEventName: "UserPromptSubmit" },
+				});
+				await scoped.hooks.ingest.mutate({
+					taskId: targetId,
+					workspaceId,
+					event: "to_review",
+					hookRuntimeSessionIncarnationId: target.runtimeSessionIncarnationId,
+					metadata: { source: "codex", hookEventName: "Stop", finalMessage: "已按原题开始" },
+				});
+				// 模拟 PTY 没有 Codex 控制端口，只能补证历史输入。该证据不会伪造实时接受事件或解除暂停。
+				await expect
+					.poll(
+						async () =>
+							(await scoped.workspace.getState.query()).sessions[targetId]
+								.agentConversationPromptSubmissionAcceptance?.acceptedByHistoricalReconciliation,
+						{ timeout: 30000 },
+					)
+					.toBe(true);
+				expect((await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record?.status).toBe(
+					"awaiting_user_message",
+				);
+				await page.getByLabel("工作台格位 1").selectOption("task_sessions");
+				await page.getByRole("button", { name: "重新交接主会话", exact: true }).waitFor({ state: "visible" });
+				await page.getByRole("button", { name: "已确认收到，解除暂停", exact: true }).click();
+				await expect
+					.poll(
+						async () => (await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record?.status,
+					)
+					.toBe("completed");
+				expect(readInput().split(card.prompt)).toHaveLength(2);
+				expect(pageErrors).toEqual([]);
+				return;
 			}
 			if (handoverAction !== "clean_ready") {
 				await page.getByLabel("补充交接说明").fill("真实浏览器交接验收：只读报告后等待用户。");

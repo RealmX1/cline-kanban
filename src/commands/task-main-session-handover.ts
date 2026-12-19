@@ -136,9 +136,9 @@ async function buildTaskMainSessionHandoverRequest(
 			const parsedMode = taskMainSessionHandoverContextInheritanceModeSchema.safeParse(
 				options.contextInheritanceMode.trim(),
 			);
-			if (!parsedMode.success) {
+			if (!parsedMode.success || parsedMode.data === "fresh_context_with_initial_prompt") {
 				throw new Error(
-					`--context-inheritance-mode 无效：${options.contextInheritanceMode}（允许：${taskMainSessionHandoverContextInheritanceModeSchema.options.join("、")}）。`,
+					`--context-inheritance-mode 无效：${options.contextInheritanceMode}（允许：${taskMainSessionHandoverContextInheritanceModeSchema.options.filter((mode) => mode !== "fresh_context_with_initial_prompt").join("、")}）。`,
 				);
 			}
 			contextInheritanceMode = parsedMode.data;

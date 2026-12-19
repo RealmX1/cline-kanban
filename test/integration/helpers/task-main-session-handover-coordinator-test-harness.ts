@@ -16,6 +16,7 @@ import {
 	getTaskMessageInjectionLedgerPath,
 	readTaskMessageInjectionLedger,
 } from "../../../src/core/task-message-injection-ledger";
+import { lockedFileSystem } from "../../../src/fs/locked-file-system";
 import type {
 	prepareCodexMainSessionHandoverNativeFork,
 	prepareCodexMainSessionHandoverRecoveryNativeFork,
@@ -25,6 +26,7 @@ import type { prepareTaskMainSessionHandoverTranscriptNativeFork } from "../../.
 import type { queryCodexMainSessionHandoverReportAcceptance } from "../../../src/server/task-main-session-handover-report-acceptance";
 import type { TaskMainSessionHandoverStartContext } from "../../../src/server/task-main-session-handover-start-eligibility";
 import type { RecoverableHookReviewLifecycleEventDeliveries } from "../../../src/state/recoverable-hook-review-lifecycle-event-deliveries";
+import { TaskMessageDraftStore } from "../../../src/state/task-message-draft-store";
 import {
 	loadWorkspaceContext,
 	loadWorkspaceState,
@@ -229,8 +231,13 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 		stopTaskSession: vi.fn(async (id: string) => live[id] ?? null),
 		stopTaskSessionForReclamation: vi.fn(),
 	} as unknown as AcpTaskSessionService;
-	const create = (agentAutonomousModeEnabled = true) => {
+	const drafts = new TaskMessageDraftStore(join(root.isolatedHomeDirectoryPath, "drafts.json"), lockedFileSystem);
+	const create = (
+		agentAutonomousModeEnabled = true,
+		ompAgentSessionTransportForNewTasks?: "acp_stdio_subprocess" | "pty_terminal",
+	) => {
 		const coordinator = createTaskMainSessionHandoverCoordinator({
+			drafts,
 			getAcpTaskSessionService: async () => acp,
 			prepareTranscriptNativeFork,
 			queryReportAcceptance,
@@ -240,7 +247,7 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 			getTerminalManager: async () => manager,
 			loadScopedRuntimeConfig: async () => {
 				await beforeLoadingScopedRuntimeConfig();
-				return { agentAutonomousModeEnabled };
+				return { agentAutonomousModeEnabled, ompAgentSessionTransportForNewTasks };
 			},
 			hasConfirmedTurnCompletion,
 			startTaskSession,
@@ -269,6 +276,7 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 		manager,
 		startTaskSession,
 		sendTaskChatMessage,
+		drafts,
 		create,
 		coordinators,
 		beforeLoadingScopedRuntimeConfig,
