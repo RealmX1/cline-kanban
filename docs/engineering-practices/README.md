@@ -1,6 +1,6 @@
 # 工程实践检索与采用记录
 
-从问题选一行。要比较作者或项目，先看[六组起始来源及适用边界](sources.md)。需要 Agent 协助时调用 [$engineering-practice-lookup](../../.codex/skills/engineering-practice-lookup/SKILL.md)，例如「查一下为什么限制 React 副作用，给出原始时间段和本仓的决定」。
+从问题选一行。要比较作者或项目，先看[参考来源及适用边界](sources.md)。需要 Agent 协助时调用 [$engineering-practice-lookup](../../.codex/skills/engineering-practice-lookup/SKILL.md)，例如「查一下为什么限制 React 副作用，给出原始时间段和本仓的决定」。
 
 ## 按问题找
 
@@ -12,6 +12,7 @@
 | 怎样判断修复是否对症？复现、假设、回归 | lauren | [pstack](sources.md#lauren--lauren-tan) 的 Bug fix，第 1–4 步 |
 | 队列已提交是否等于 Agent 已接收？交接、投递、唤醒 | openrig | [Workflow Runtime](sources.md#openrig--openrig) 的 Projection, waiting, and concurrency |
 | 清理工作树会影响主仓吗？worktree、符号链接、软链、共享依赖 | orca | [Worktrees](sources.md#orca--orca) 的 Shared directories & gitignored files |
+| 怎样避免 Agent 用 LLM 轮次低效手动轮询？轮询、polling、等待、sleep、watchdog、schedule、watcher | hermes · openrig · matt · orca · lauren · anthropic | [程序化等待三层选型与退出条件](records/avoid-llm-polling.md) |
 
 ## 反查与补充
 
