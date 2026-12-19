@@ -16,6 +16,9 @@ import {
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
 
+// 在人工队列、写入阶段和跨重启确认通过端到端验证前，不为生产会话启用此通道。
+export const CLAUDE_INBOX_DELIVERY_ENABLED = false;
+
 type Inbox = NonNullable<RuntimeAgentNativeConversationSessionIdentity["claudeInbox"]>;
 
 function localSocket(pid: number) {

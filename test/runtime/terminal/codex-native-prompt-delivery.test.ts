@@ -245,7 +245,7 @@ describe("Codex 原生投递保留 composer", () => {
 		}
 	});
 
-	it.each(["correct", "wrong_namespace", "wrong_body", "user_only"] as const)(
+	it.each(["correct", "completed", "wrong_namespace", "wrong_body", "user_only"] as const)(
 		"原生工具结果的独立接受证据 %s",
 		async (scenario) => {
 			const directory = await mkdtemp(join(tmpdir(), "owned-tool-output-"));
@@ -282,7 +282,7 @@ describe("Codex 原生投递保留 composer", () => {
 							data: [
 								{
 									id: "active",
-									status: "inProgress",
+									status: scenario === "completed" && tool ? "completed" : "inProgress",
 									items: tool
 										? [
 												scenario === "user_only"
@@ -314,15 +314,16 @@ describe("Codex 原生投递保留 composer", () => {
 							confirmationBudgetMs: 500,
 						}),
 					);
-				expect((await deliver()).status).toBe(scenario === "correct" ? "tool_output_confirmed" : "unconfirmed");
+				const result = await deliver();
+				const accepted = scenario === "correct" || scenario === "completed";
+				expect(result.status).toBe(accepted ? "tool_output_confirmed" : "unconfirmed");
+				if (accepted) expect(result).toMatchObject({ currentTurnInProgress: scenario === "correct" });
 				expect(payload).toMatchObject({ input: [], toolOutput: { name: "kanban_command_result", output: PROMPT } });
 				expect(payload).not.toHaveProperty("turnTrigger");
 				const operation = (await readTaskMessageInjectionLedger(ledgerPath))[0]
 					?.codex_native_prompt_delivery_operation;
 				expect(operation?.historicalAcceptanceEvidence).toBeUndefined();
-				expect(operation?.ownedToolOutput?.accepted?.nativeItemId).toBe(
-					scenario === "correct" ? "tool-item" : undefined,
-				);
+				expect(operation?.ownedToolOutput?.accepted?.nativeItemId).toBe(accepted ? "tool-item" : undefined);
 				await deliver();
 				expect(mocks.request.mock.calls.filter(([m]) => m === "turn/start")).toHaveLength(1);
 			} finally {
@@ -390,6 +391,46 @@ describe("Codex 原生投递保留 composer", () => {
 		expect((await deliverCodexNativePromptWithoutChangingComposer(createInput())).status).toBe("confirmed");
 		expect(mocks.request.mock.calls.filter(([method]) => method === "turn/start")).toHaveLength(1);
 	});
+
+	it.each(["corrupt_old_page", "unreadable_latest", "untrusted_id", "reconcile"] as const)(
+		"人工排队仅允许新分配且未尝试提交的 ID 在发送前省略旧页（%s）",
+		async (scenario) => {
+			installNativeResponses();
+			const request = mocks.request.getMockImplementation();
+			const oldPageRead = vi.fn();
+			mocks.request.mockImplementation(async (method: string, params: { cursor?: string }) => {
+				if (method !== "thread/turns/list") return request?.(method, params);
+				if (scenario === "unreadable_latest") throw new Error("最新页不可读");
+				if (params.cursor) {
+					oldPageRead();
+					if (scenario === "corrupt_old_page") throw new Error("旧页不可读");
+					return {
+						data: [
+							{
+								id: "older",
+								status: "completed",
+								items: [
+									{ type: "userMessage", id: CLIENT_MESSAGE_ID, content: [{ type: "text", text: PROMPT }] },
+								],
+							},
+						],
+						nextCursor: null,
+					};
+				}
+				return { ...(await request?.(method, params)), nextCursor: "prior" };
+			});
+			const input = createInput({
+				clientUserMessageIdIsFresh: scenario !== "untrusted_id",
+				reconcileAcceptanceOnly: scenario === "reconcile",
+			});
+			const result = await deliverCodexNativePromptWithoutChangingComposer(input);
+			expect(result.status).toBe(scenario === "unreadable_latest" ? "not_ready" : "confirmed");
+			expect(oldPageRead).toHaveBeenCalledTimes(scenario === "untrusted_id" || scenario === "reconcile" ? 1 : 0);
+			expect(mocks.request.mock.calls.filter(([method]) => method === "turn/start")).toHaveLength(
+				scenario === "corrupt_old_page" ? 1 : 0,
+			);
+		},
+	);
 
 	it("发送前等待持久意图落盘，重启后沿用消息 ID 并跨页补证", async () => {
 		let requestMayHaveBeenSent = false;

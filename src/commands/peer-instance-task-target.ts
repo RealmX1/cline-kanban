@@ -62,6 +62,7 @@ const TASK_SUBCOMMANDS_WRITING_TO_ONE_PEER_INSTANCE_TASK: ReadonlySet<string> = 
 	"delete",
 ]);
 
+class UnpairedTargetError extends Error {}
 export function resolvePairedPeerKanbanInstanceSummaryByNameOrId(
 	peers: readonly PairedPeerKanbanInstanceSummary[],
 	nameOrId: string,
@@ -72,7 +73,7 @@ export function resolvePairedPeerKanbanInstanceSummaryByNameOrId(
 	const byName = peers.filter((peer) => peer.displayName.toLowerCase() === wanted.toLowerCase());
 	if (byName.length === 1 && byName[0]) return byName[0];
 	if (byName.length > 1) throw new Error(`有 ${byName.length} 个已配对实例都叫「${wanted}」，请改用实例 ID。`);
-	throw new Error(`没有名为或 ID 为「${wanted}」的已配对实例；用 kanban instance peer list 查看。`);
+	throw new UnpairedTargetError(`没有名为或 ID 为「${wanted}」的已配对实例；用 kanban instance peer list 查看。`);
 }
 
 export async function activatePeerInstanceTaskTargetFromCommandOptions(input: {
@@ -84,6 +85,12 @@ export async function activatePeerInstanceTaskTargetFromCommandOptions(input: {
 	// conversation-session 的 --task-id 缺省取本机当前任务，跨实例时这个缺省值指的是另一台机器上的同号任务。
 	subcommandTaskIdOptionValueSource?: string;
 	listPairedPeers: () => Promise<PairedPeerKanbanInstanceSummary[]>;
+	onUnpairedMessage?: (input: {
+		instance: string;
+		project: string;
+		error: unknown;
+		expectedCreatedAt?: number;
+	}) => void;
 }): Promise<void> {
 	const instance = input.options.instance?.trim();
 	const project = input.options.project?.trim();
@@ -121,7 +128,21 @@ export async function activatePeerInstanceTaskTargetFromCommandOptions(input: {
 		}
 		expectedTaskIncarnationCreatedAtEpochMs = parsed;
 	}
-	const peer = resolvePairedPeerKanbanInstanceSummaryByNameOrId(await input.listPairedPeers(), instance);
+	const peers = await input.listPairedPeers();
+	let peer: PairedPeerKanbanInstanceSummary;
+	try {
+		peer = resolvePairedPeerKanbanInstanceSummaryByNameOrId(peers, instance);
+	} catch (error) {
+		if (!(error instanceof UnpairedTargetError) || input.taskSubcommandPath !== "message" || !input.onUnpairedMessage)
+			throw error;
+		input.onUnpairedMessage({
+			instance,
+			project,
+			error,
+			expectedCreatedAt: expectedTaskIncarnationCreatedAtEpochMs ?? undefined,
+		});
+		return;
+	}
 	activeTarget = {
 		qualifiedWorkspaceId: buildPeerKanbanInstanceQualifiedWorkspaceId({
 			persistentKanbanInstanceId: peer.persistentKanbanInstanceId,

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { TRPCError } from "@trpc/server";
 import { getHTTPStatusCodeFromError } from "@trpc/server/http";
@@ -14,6 +15,7 @@ import {
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 	webUiBoardMutationInitiatorSchema,
 } from "../core/kanban-web-ui-page-load-request-origin-nonce";
+import { OUTBOUND_MESSAGE_ID_HEADER, OUTBOUND_MESSAGE_WARNING_HEADER } from "../core/outbound-task-message-headers";
 import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
@@ -28,6 +30,10 @@ import {
 	PEER_PUBLIC_MAIN_BROWSER_HEADER,
 	resolvePeerKanbanInstanceIngressProcedureClassification,
 } from "../core/peer-kanban-instance-ingress-procedure-classification";
+import {
+	peerKanbanInstanceOriginatedTaskMessageDeliveryRequestSchema,
+	peerKanbanInstanceOriginatedTaskMessageStatusRequestSchema,
+} from "../core/peer-kanban-instance-originated-task-message-contract";
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import {
 	PeerKanbanInstanceWorkspaceIdRewriteRejectedError,
@@ -47,6 +53,19 @@ import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "..
 import { ORIGIN_ACTOR_CONVERSATION_SESSION_CONTEXT_KEY } from "../inter-work-unit-relation-ledger/other-kanban-instance-declared-work-unit-reading";
 import type { TaskCardCreationOnOtherKanbanInstanceConfirmation } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work-unit-relation-ledger/web-ui-board-mutation-initiator-annotation-pairing-with-board-diff-occurrences";
+import {
+	applyReceipt,
+	reconcileOutboundMessage,
+} from "../peer-kanban-instance-access/outbound-task-message-reconciliation";
+import {
+	createOutboundMessage,
+	createOutboundRecorder,
+	digest,
+	markUnknown,
+	type OutboundMessage,
+	sameIntent,
+	sameKey,
+} from "../peer-kanban-instance-access/outbound-task-messages";
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
@@ -823,7 +842,50 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		.split(",")
 		.filter((path) => path.length > 0);
 	const isBatch = requestUrl.searchParams.get("batch") === "1";
-	const reject = (code: ForwardingRejectionCode, message: string): true => {
+	const sends: {
+		row: OutboundMessage;
+		index: number;
+		text: string;
+		taskId: string;
+		idempotencyKey: string;
+	}[] = [];
+	const warn = (result: string) => {
+		if (result !== "ok" && !response.headersSent) response.setHeader(OUTBOUND_MESSAGE_WARNING_HEADER, result);
+	};
+	const record = createOutboundRecorder();
+	let finished = false;
+	let replaced = false;
+	const finish = async (json?: unknown, code?: ForwardingRejectionCode) => {
+		if (!sends.length || finished) return;
+		finished = true;
+		warn(
+			await record((entries) => {
+				for (const send of sends) {
+					const row = entries.find((item) => item.id === send.row.id);
+					if (!row) continue;
+					const envelope = readEnvelopeAt(json, isBatch, send.index);
+					const data = readSuccessfulResultData(envelope);
+					const failure =
+						code ?? readObjectField(readObjectField(readObjectField(envelope, "error"), "data"), "code");
+					if (data)
+						applyReceipt(row, data, send.text, undefined, {
+							...row,
+							taskId: send.taskId,
+							idempotencyKey: send.idempotencyKey,
+						});
+					else if (failure === "UNAUTHORIZED") markUnknown(row, "revoked", true);
+					else if (failure === "FORBIDDEN" || failure === "BAD_REQUEST" || failure === "PRECONDITION_FAILED") {
+						markUnknown(row, "rejected", true);
+						if (row.status === "unknown") row.status = "failed";
+					} else markUnknown(row, "unconfirmed");
+					replaced ||= row.reason === "replaced";
+				}
+				return true;
+			}),
+		);
+	};
+	const reject = async (code: ForwardingRejectionCode, message: string): Promise<true> => {
+		await finish(undefined, code);
 		writeTrpcErrorResponse(response, { procedurePaths, isBatch, code, message });
 		return true;
 	};
@@ -999,6 +1061,78 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				response.once("close", onDownstreamResponseClose);
 			}
 		}
+		// 这里的 peer 是实际取用凭据的配对。只关联本机 CLI 的同一次自动重试，不靠同键合并人工发送。
+		const header = request.headers[OUTBOUND_MESSAGE_ID_HEADER];
+		const [priorId, priorGrant] = typeof header === "string" ? header.split(".") : [];
+		const grantFingerprint = digest(peer.grantId);
+		if (priorId && priorGrant !== grantFingerprint) {
+			warn(
+				await record((entries) => {
+					const original = entries.find((item) => item.id === priorId);
+					if (original) markUnknown(original, "revoked", true);
+					return !!original;
+				}),
+			);
+			return reject("PRECONDITION_FAILED", "配对授权已变更，投递结果未知。");
+		}
+		for (const [index, path] of procedurePaths.entries()) {
+			if (path !== "runtime.deliverPeerInstanceOriginatedTaskMessage" || method !== "POST") continue;
+			const parsed = peerKanbanInstanceOriginatedTaskMessageDeliveryRequestSchema.safeParse(
+				readProcedureInputAt(parsedBody, isBatch, index),
+			);
+			if (!parsed.success) continue;
+			const msg = parsed.data;
+			const row = createOutboundMessage(
+				{
+					instanceId: target.persistentKanbanInstanceId,
+					workspaceId: target.workspaceId,
+					taskId: msg.taskId.trim(),
+					idempotencyKey: msg.idempotencyKey.trim(),
+					promptSha256: digest(msg.text),
+					byteLength: Buffer.byteLength(msg.text),
+					attemptId: msg.targetTaskConversationSessionId?.trim() || undefined,
+					expectedCreatedAt: msg.expectedTaskIncarnationCreatedAtEpochMs,
+					maxWaitForAgentIdleMs: msg.agentIdleGate?.maxWaitForAgentIdleMs,
+				},
+				peer.grantId,
+				localRequestOriginActor?.resolvedKanbanActor ?? null,
+				randomUUID(),
+			);
+			sends.push({
+				row,
+				index,
+				text: msg.text,
+				taskId: msg.taskId.trim(),
+				idempotencyKey: msg.idempotencyKey.trim(),
+			});
+		}
+		if (sends.length) {
+			// 同一命令沿用第一次实际使用的 grant。账本只统计次数，不决定能否重试。
+			if (priorId && procedurePaths.length !== 1) return reject("BAD_REQUEST", "同键重试只支持单条消息。");
+			const result = await record((entries) => {
+				for (const send of sends) {
+					const original =
+						priorId &&
+						entries.find((row) => row.id === priorId && sameKey(row, send.row) && sameIntent(row, send.row));
+					if (original) {
+						original.requests++;
+						if (original.status === "unknown") {
+							original.status = original.redacted ? "unknown" : "preparing";
+							original.reason = original.redacted ? "unconfirmed" : undefined;
+						}
+						original.updatedAt = Date.now();
+						send.row = original;
+					} else {
+						if (priorId) send.row.requests = 2;
+						entries.unshift(send.row);
+					}
+				}
+				return true;
+			});
+			warn(result);
+			if (sends.length === 1)
+				response.setHeader(OUTBOUND_MESSAGE_ID_HEADER, `${sends[0].row.id}.${grantFingerprint}`);
+		}
 		const sendToOwningInstance = async () => {
 			const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
 			const upstreamSignal = clientDisconnectAbortController
@@ -1111,7 +1245,10 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 					peerConfigurationGeneration !==
 					getPeerKanbanInstanceConfigurationGeneration(target.persistentKanbanInstanceId)
 				)
-					return reject("UNAUTHORIZED", "配对配置已变更，请重试。");
+					return reject(
+						sends.length || priorId ? "SERVICE_UNAVAILABLE" : "UNAUTHORIZED",
+						"配对配置已变更，请重试。",
+					);
 				dependencies.visualizationContent?.forget(target.persistentKanbanInstanceId);
 				await dependencies.lastReadWorkspaceBoardStore
 					?.removeAllOfPeer(target.persistentKanbanInstanceId)
@@ -1323,6 +1460,36 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				purgeGenerationAtRequestStart: historyCachePurgeGenerationAtRequestStart,
 				requestOrderWatermark: historyCacheRequestOrderWatermark,
 			});
+		}
+		await finish(upstreamJson);
+		if (replaced && procedurePaths.length === 1)
+			return reject("PRECONDITION_FAILED", "回执属于其他代次，投递结果未知。");
+		for (const [index, path] of procedurePaths.entries()) {
+			if (path !== "runtime.getPeerInstanceOriginatedTaskMessageStatus") continue;
+			const parsed = peerKanbanInstanceOriginatedTaskMessageStatusRequestSchema.safeParse(
+				readProcedureInputAt(parsedQueryInput, isBatch, index),
+			);
+			const answer = readSuccessfulResultData(readEnvelopeAt(upstreamJson, isBatch, index));
+			if (parsed.success && answer) {
+				const scope = {
+					instanceId: target.persistentKanbanInstanceId,
+					workspaceId: target.workspaceId,
+					grantId: peer.grantId,
+					taskId: parsed.data.taskId.trim(),
+					idempotencyKey: parsed.data.idempotencyKey.trim(),
+				};
+				const result = await reconcileOutboundMessage(
+					scope,
+					peer,
+					AbortSignal.timeout(3000),
+					answer,
+					peerConfigurationGeneration,
+					priorId,
+				);
+				if (result === "stale") return reject("SERVICE_UNAVAILABLE", "配对配置在核对期间变化，请按原键复查。");
+				if (result === "mismatch") return reject("PRECONDITION_FAILED", "回执与原发送身份不符，投递结果未知。");
+				warn(result);
+			}
 		}
 		response.writeHead(upstreamResponse.status, {
 			"Content-Type": "application/json; charset=utf-8",

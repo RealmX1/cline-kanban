@@ -241,7 +241,42 @@ kanban task create --instance ws-b --project cline-kanban \
 
 agent 发的正文在另一台机器上同样只是协作上下文（`context_only_never_quote_as_user_statement`），不能当作用户批准。
 
-连接中断、结果不明时，CLI 先按原幂等键向所属实例查记录，查到就用它，确认没有才用同一个键重发。
+连接中断、结果不明时，CLI 先按原键查记录。本机转发器在响应头中带回首次实际使用的授权摘要。只有查空且授权摘要仍匹配，CLI 才按原请求同键重试一次。重试不依赖本机账本可写，能记账时计入同一行。没有首次响应头则保持未知，不重试。换授权后同键也不会去重。可能已经送达时不要换键重发。
+
+#### 本机发送记录
+
+```bash
+kanban task message-outbox
+kanban task message-outbox --unresolved --limit 50
+```
+
+只列本机发往其他实例的程序消息，覆盖立即投递和等空闲。每次显式发送占一行。只记未确认会漏掉明确失败，也无法回看发送历史。记录在本机运行时目录的 `peer-kanban-instance-access/outbound-task-messages.json`，权限 0600。采用独立文件，远端项目无需在本机登记，也不会被本机的待投递清扫处理。按准备时间保留 30 天以便跨周排查，最多 2000 行以限制每次整文件重写的成本。满额淘汰最老的记录。读取过滤过期行，写入和后台维护清理。
+
+**监控接入**　调用 `src/peer-kanban-instance-access/outbound-task-messages.ts` 的 `listOutboundTaskMessages({ unresolved, limit })` 或本机 `peerInstanceAccess.listOutboundTaskMessages` 查询。参数均可省略，默认全部，limit 范围 1–2000。只读本机，不发网络请求、不修复文件，来访实例无权调用。CLI 另加 ok 表示查询执行情况。返回字段如下。
+
+|字段|含义|
+|---|---|
+|coverage|ok 表示保留范围内未发现缺口。gap 表示历史有损坏、漏记或容量截断。unavailable 表示当前账不可读，不能把空列表解释为没有异常。|
+|recoveredAt、missedAt、truncatedAt|最近保全坏文件并新建、写失败、满额截断时间，未发生时省略。文件不可写期间写失败标志保留在本进程，下次写成功时持久化。|
+|total、items|筛选后、截取前的总数，以及从新到旧的记录。unresolved 排除三种已有送达证据的结果。|
+|id、preparedAt、updatedAt、requests|本次发送标识、准备和更新时间（Unix 毫秒）、可能发起的请求次数。0 表示没有发出。|
+|instanceId、grantId、workspaceId、taskId、expectedCreatedAt、attemptId|实际目标及可选指定代次、会话。未配对时仅有用户输入的目标标识，grantId 为空。|
+|sender、actorHash、idempotencyKey、promptSha256、byteLength|能识别时的发起卡、发起人摘要、原键、正文摘要及 UTF-8 字节数。不保留正文、来源行、错误原文、凭据或用量数据。redacted 表示有标识被替换。标识须通过字符、长度和额度隔离检查，异常标识只保存摘要，不自动补查。|
+|status、reason|preparing 准备发出，accepted 仅受理，delivered 已确认，queued 已提交并排在当前回合之后，native_accepted 有原生接受证据，failed 明确未投递，unknown 未知。reason 为可选固定原因码。送达不表示已经完成工作。|
+|remoteStatus、failure、nativeAcceptance、remoteSha256、remoteCreatedAt、remoteUpdatedAt|所属实例的终态、失败原因、接受通道、含来源行的摘要与所属实例时间。即使后来补证成功，仍可查看原失败。|
+|maxWaitForAgentIdleMs、checks、nextCheckAt|可选的空闲等待预算、后台已认领的核对轮数和下次检查时间。null 表示停止自动核对。|
+
+本机转发端在发包前和回写时各最多等待记账 450 毫秒。准备记录写失败就跳过本次回写，照常发送并用 outboxWarning 提示。等待超时时，已启动的写入和随后的回执写入仍按顺序完成。标识写入时扫描，历史记录只校验存储格式。缺口时间只展示最近 30 天。坏文件在下一次写入时另名保留，原子替换失败时原路径仍可读。仅后台核对和人工查询可以在发送结束后补证，均不重发、取消或改写对端回执。多个 runtime 可能共用 HOME，每轮在文件锁内先扣次数，锁外联网。按准备后 45 秒、2/6/15 分钟、1/3/8/16 小时、24 小时 5 分和 24 小时 30 分各检查一次，休眠跳过错过的时点。每轮最多 10 秒，25 小时停止。显式等待另受 CLI 截止和 60 次轮询限制。
+
+固定原因码中，unpaired 表示成功读取的配对列表中没有目标，revoked 表示授权编号变化或对端拒绝令牌，replaced 表示任务代次不符，conflict 表示明确的幂等冲突，ambiguous 表示回执无法唯一归属，missing 表示未查到记录，invalid 表示无法识别回执，rejected 表示明确拒绝，unsafe_identifier 表示不保留异常标识原值，unconfirmed 表示可能发出但缺确认，expired 表示自动核对预算用尽。暂时读不到回执时保留已有受理证据。查询仅在即将落定终态时读卡。读卡失败先保存回执字段，保留上次本机判定，下一轮再核。修改显示名或端点等配置变化只丢弃在途核对结果。核对期间发现原授权失效则将未决记录标为未知。
+
+原键查询依据目标实例、授权、项目、任务和键定位。用所属端的记录创建时间与当前卡创建时间比对，旧代次记未知，删卡不抹掉历史。已确认历史不降级。配置代次只用于防止过期查询；已收到的发送直答仍按实际授权和摘要校验。同键发送的正文摘要、会话要求或发起方存在差异时，不分先后，查询命中不能确认任何未决行。直答仍能按实际摘要确认。明确查空时不判冲突。
+
+**已知限制**
+
+- 同号卡重建后复用旧键直发，所属端可能返回上一代回执。直答不额外读卡。上线前、已淘汰或漏记的同键历史也可能导致误认。不同消息应使用不同的键。
+- 同毫秒乱序只防止受理覆盖原失败，并允许补充原生接受证据，无法给全部同毫秒事件排序。
+- 单行格式不合规也会触发整份原件保全，下一次写入继续保留能辨认的行。完全不可读时只能新建账本，原件留在同目录。
 
 ### 建卡
 
