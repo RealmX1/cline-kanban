@@ -33,12 +33,40 @@ for (const mode of ["create", "edit"] as const) {
 	});
 }
 
+for (const [width, height] of [
+	[320, 568],
+	[390, 844],
+	[1280, 800],
+] as const) {
+	test(`已建 Backlog 卡在 ${width}px 首屏切换固定与跟随，不受隐藏偏好影响`, async ({ page }) => {
+		await page.setViewportSize({ width, height });
+		await openEditorHarness(page, { mode: "edit", hideAgentSetting: true });
+		const group = page.getByRole("group", { name: "启动 Agent", exact: true });
+		const follow = group.getByRole("button", { name: "跟随默认 · Codex" });
+		const fixed = group.getByRole("button", { name: "固定 · Codex" });
+		await expect(follow).toBeInViewport({ ratio: 1 });
+		await expect(fixed).toBeInViewport({ ratio: 1 });
+		await expect(fixed).toHaveAttribute("aria-pressed", "true");
+		await follow.click();
+		await expect(follow).toHaveAttribute("aria-pressed", "true");
+		await expect(fixed).toHaveAttribute("aria-pressed", "false");
+		await group.getByRole("button", { name: "固定 · Claude" }).click();
+		await fixed.click();
+		await expect(fixed).toHaveAttribute("aria-pressed", "true");
+		await expect(page.getByRole("textbox", { name: "任务正文", exact: true })).toHaveValue(
+			"实现任务编辑器的共享草稿与非模态交互",
+		);
+		await expect(page.locator("body")).toHaveJSProperty("scrollWidth", width);
+	});
+}
+
 async function openEditorHarness(
 	page: Page,
 	options: {
 		failAutomaticAnalysisPreferenceSaves?: boolean;
 		mode?: "create" | "edit";
 		failFirstModelCatalogRead?: boolean;
+		hideAgentSetting?: boolean;
 	} = {},
 ) {
 	const observations = {
@@ -66,7 +94,10 @@ async function openEditorHarness(
 		projectNumericSlotGroupAssignmentsBySlotNumber: {},
 		mostRecentlyUsedTaskCreateBaseRefByProjectId: {},
 		taskPromptPseudoHtmlBlockRecentlyUsedCustomNames: [],
-		taskEditorSettingPresentationBySettingKey: {} as Record<string, string>,
+		taskEditorSettingPresentationBySettingKey: (options.hideAgentSetting ? { agent: "hidden" } : {}) as Record<
+			string,
+			string
+		>,
 	};
 	await page.route("**/api/trpc/**", async (route) => {
 		const url = new URL(route.request().url());
@@ -115,6 +146,11 @@ async function openEditorHarness(
 					: {
 							agentId: "codex",
 							defaultModelId: "fixture-model",
+							codexStartupPreview: {
+								configuredModelId: "fixture-model",
+								normalModeReasoningEffort: "high",
+								planModeReasoningEffort: "high",
+							},
 							defaultLabel: "默认",
 							options: [
 								{
@@ -151,7 +187,28 @@ async function openEditorHarness(
 			else if (name === "workUnit.getRelationModelingPreview")
 				value = {
 					rootWorkUnitKey: "draft-root",
-					workUnits: [],
+					workUnits: [
+						{
+							workUnitKey: "counterpart",
+							workUnit: {
+								workUnitType: "kanban_board_card",
+								workspaceId: "clipboard-project",
+								taskId: "ee150",
+								taskIncarnationCreatedAtEpochMs: 1,
+							},
+							workUnitDisplayLabel: "剪贴板任务 ee150",
+							kanbanBoardCardIdentity: {
+								kanbanBoardCard: {
+									workUnitType: "kanban_board_card",
+									workspaceId: "clipboard-project",
+									taskId: "ee150",
+									taskIncarnationCreatedAtEpochMs: 1,
+								},
+								currentTitle: "剪贴板任务 ee150",
+								permanentlyRemovedFromBoardAt: null,
+							},
+						},
+					],
 					relations: [],
 					truncated: false,
 					projectedThroughGlobalCommittedEventSequence: 0,
@@ -290,7 +347,7 @@ test("桌面浮窗可拖动，背景可操作，折叠隐藏保留值且快捷�
 	await openEditorHarness(page);
 	const dialog = page.getByRole("dialog", { name: "创建任务" });
 	await expect(dialog).toHaveAttribute("aria-modal", "false");
-	await expect(dialog.locator("textarea").first()).toBeFocused();
+	await expect(dialog.getByRole("textbox", { name: "任务正文", exact: true })).toBeFocused();
 	const focusableControls = dialog.locator(
 		'button:visible:not(:disabled), input:visible:not(:disabled), textarea:visible:not(:disabled), select:visible:not(:disabled), [tabindex="0"]:visible',
 	);
@@ -451,7 +508,12 @@ for (const mode of ["create", "edit"] as const) {
 				exact: true,
 			});
 			await expect(dialog.getByRole("textbox", { name: "任务名称（可选）" })).toHaveValue("");
-			await expect(dialog.getByRole("button", { name: "Agent：codex", exact: true })).toBeVisible();
+			await expect(
+				dialog.getByRole("button", {
+					name: mode === "edit" ? "固定 · Codex" : "Agent：OpenAI Codex（默认）",
+					exact: true,
+				}),
+			).toBeVisible();
 			await expect(dialog.getByRole("button", { name: "基础分支：main", exact: true })).toBeVisible();
 			await expect(dialog.getByRole("checkbox", { name: "以 Plan Mode 启动", exact: true })).toBeHidden();
 			await dialog.getByRole("textbox", { name: "任务正文", exact: true }).fill("只填写正文的创建或编辑要求");
@@ -484,8 +546,8 @@ test("未采纳的剪贴板候选不阻塞正文创建", async ({ page }) => {
 	await expect(page.locator("body")).toHaveAttribute("data-task-editor-submission-count", "1");
 });
 
-test("六种关系不填详情均进入列表，方向修改与收起后刷新恢复", async ({ page }) => {
-	const observations = await openEditorHarness(page);
+test("六种关系不填详情均进入列表，编辑 Backlog 切换启动 Agent 后保留关系与方向", async ({ page }) => {
+	const observations = await openEditorHarness(page, { mode: "edit" });
 	await page.getByLabel("背景输入").focus();
 	await page.evaluate(() => {
 		document.body.dataset.controlledClipboardText = "ee150";
@@ -494,11 +556,11 @@ test("六种关系不填详情均进入列表，方向修改与收起后刷新�
 	await page.getByRole("button", { name: /关联 .*剪贴板任务 ee150/ }).click();
 	const pendingRelations = page.getByRole("list", { name: "待保存关联任务" });
 	await expect(pendingRelations.locator("li")).toHaveCount(1);
-	const kind = pendingRelations.getByRole("combobox", { name: "待保存关系类型" });
+	const kind = pendingRelations.getByRole("combobox", { name: "待保存关系及方向" });
 	await expect(kind).toHaveValue("reference_is_generally_related_with");
 	for (const relationKind of [
-		"reference_concerns_behavior_or_state_of",
-		"reference_verifies_claims_of",
+		"reference_fixes_defects_in_produced_outputs_of",
+		"reference_diagnoses_agent_execution_trajectory_of",
 		"reference_reuses_produced_outputs_of",
 		"reference_requirement_originates_from",
 		"reference_is_cross_repository_counterpart_with",
@@ -516,18 +578,17 @@ test("六种关系不填详情均进入列表，方向修改与收起后刷新�
 				}),
 			]);
 	}
-	await kind.selectOption("reference_concerns_behavior_or_state_of");
-	await pendingRelations.getByRole("button", { name: "详情", exact: true }).click();
-	await page.getByRole("combobox", { name: "陈述方向", exact: true }).selectOption("other");
-	await page.getByRole("button", { name: "收起详情", exact: true }).first().click();
+	const inverse = "reference_fixes_defects_in_produced_outputs_of:inverse";
+	await kind.selectOption(inverse);
+	await page.getByRole("button", { name: "固定 · Claude", exact: true }).click();
+	await expect(kind).toHaveValue(inverse);
 	await expect
 		.poll(() => observations.lastSavedRelationDrafts)
 		.toEqual([expect.objectContaining({ currentTaskIsStatementSubject: false })]);
 	await page.reload();
 	await mountEditorHarness(page);
 	await expect(pendingRelations.locator("li")).toHaveCount(1);
-	await pendingRelations.getByRole("button", { name: "详情", exact: true }).click();
-	await expect(page.getByRole("combobox", { name: "陈述方向", exact: true })).toHaveValue("other");
+	await expect(kind).toHaveValue(inverse);
 });
 
 for (const viewport of [

@@ -62,6 +62,7 @@ import {
 import { PostDeployVerificationEntryNavigationButton } from "@/components/post-deploy-verification/post-deploy-verification-entry-navigation-button";
 import { PrimaryActionButtonWithAdditionalActionMenu } from "@/components/primary-action-button-with-additional-action-menu";
 import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed-time-pills";
+import { formatBacklogStartupAgent } from "@/components/task-agent-selection-summary-label";
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { useTaskCardBodyVisualDensity } from "@/components/task-card-body-visual-density-context";
 import { TaskCardCornerStatusIndicatorsFromRuntimeState } from "@/components/task-card-corner-status-indicators-from-runtime-state";
@@ -640,9 +641,10 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const cancelAutomaticActionLabel =
 		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
 	// 始终显示任务的 effective agent，按运行期同一套优先级解析：
-	// 上次运行已锁定（sessionSummary.agentId）?? 任务级覆盖（card.agentId）?? 全局默认（defaultAgentId）
-	// 与 src/trpc/runtime-api.ts 的解析顺序一致。
-	const effectiveAgentId = sessionSummary?.agentId ?? card.agentId ?? defaultAgentId;
+	const backlogAgentLabel =
+		columnId === "backlog" ? formatBacklogStartupAgent(card.agentId ?? null, defaultAgentId) : null;
+	const effectiveAgentId =
+		(columnId === "backlog" ? undefined : sessionSummary?.agentId) ?? card.agentId ?? defaultAgentId;
 	const agentVisual = getAgentVisual(effectiveAgentId);
 	const agentLabel = useMemo(() => {
 		if (!effectiveAgentId) {
@@ -1210,7 +1212,16 @@ export const TaskCardBody = memo(function TaskCardBody(
 								{statusMarker}
 							</div>
 						) : null}
-						{agentBadge ? <span className="mt-[3px] inline-flex shrink-0">{agentBadge}</span> : null}
+						{agentBadge || backlogAgentLabel ? (
+							<span className="mt-[3px] inline-flex shrink-0 items-center gap-1">
+								{agentBadge}
+								{backlogAgentLabel && (
+									<span className="text-[11px] font-medium leading-none text-text-secondary">
+										{backlogAgentLabel}
+									</span>
+								)}
+							</span>
+						) : null}
 						<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>
 							{isEditingTitle ? (
 								// 标题语义上仍是单串；改 textarea 只为长标题视觉 wraparound + 随内容自增高
@@ -1455,7 +1466,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 					    时锁等待超时）后卡片上留下的正是它，不认它的话这张卡在看板上就没有任何重试入口。
 					    但占位形状也可能是硬中断后退化的老会话，所以占位时只在有**正面证据**（任务 worktree 不存在、
 					    卡片也没有启动记录）时才给「以原 prompt 重新启动」；说不清的交给详情面板把两种出路都摆出来。 */}
-					{columnId === "backlog" ||
+					{(columnId === "backlog" && onStart) ||
 					((columnId === "in_progress" ||
 						((columnId === "review" || columnId === "validation") &&
 							isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card))) &&

@@ -70,6 +70,8 @@ function areSettingsEqual(left: TaskEditDraftComparableValues, right: TaskEditDr
 	return (
 		left.startInPlanMode === right.startInPlanMode &&
 		left.taskAgentPermissionMode === right.taskAgentPermissionMode &&
+		Boolean(left.taskAgentPermissionModeExplicitlySelected) ===
+			Boolean(right.taskAgentPermissionModeExplicitlySelected) &&
 		left.autoReviewEnabled === right.autoReviewEnabled &&
 		left.autoReviewMode === right.autoReviewMode &&
 		left.branchRef === right.branchRef &&

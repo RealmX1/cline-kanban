@@ -4,7 +4,8 @@ import * as RadixSwitch from "@radix-ui/react-switch";
 import { isRuntimeAgentLaunchSupported } from "@runtime-agent-catalog";
 import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
-import { doesTaskCardAllowEmptyPrompt } from "@runtime-task-state";
+import { isTaskCardMainSessionNeverSuccessfullyLaunched } from "@runtime-session-activity";
+import { doesTaskCardAllowEmptyPrompt, incompatibleTaskStartupSettings } from "@runtime-task-state";
 import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-relation-assertion-write-api-contract";
 import type { ReferenceRelationModelingDraft } from "@runtime-work-unit-relation-modeling-api-contract";
 import {
@@ -22,6 +23,7 @@ import {
 import type { Dispatch, ReactElement, SetStateAction } from "react";
 import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import { notifyError, showAppToast } from "@/components/app-toaster";
+import { BacklogStartupAgentPicker } from "@/components/backlog-startup-agent-picker";
 import type { BranchSelectOption } from "@/components/branch-select-dropdown";
 import { BranchSelectDropdown } from "@/components/branch-select-dropdown";
 import {
@@ -61,6 +63,7 @@ import { Button } from "@/components/ui/button";
 import { DialogBody, DialogFooter } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
 import type { TaskEditDraft } from "@/hooks/task-edit-drafts";
+import { startupFieldsBeforeEdit } from "@/hooks/task-edit-drafts";
 import {
 	FORM_PRIMARY_ACTION_SUBMIT_SHORTCUT_BUTTON_PROPS,
 	useFormPrimaryActionSubmitKeyboardShortcut,
@@ -121,6 +124,7 @@ import type {
 } from "@/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 import { isMacPlatform, pasteShortcutLabel } from "@/utils/platform";
 import { useDebouncedEffect } from "@/utils/react-use";
 import {
@@ -297,6 +301,7 @@ export function TaskEditorDialogForm({
 	onCreateStartAndOpen,
 	startInPlanMode,
 	onStartInPlanModeChange,
+	taskAgentPermissionModeExplicitlySelected,
 	taskAgentPermissionMode,
 	onTaskAgentPermissionModeChange,
 	codexReasoningEffortOverride,
@@ -370,6 +375,7 @@ export function TaskEditorDialogForm({
 	startInPlanMode: boolean;
 	onStartInPlanModeChange: (value: boolean) => void;
 	taskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
+	taskAgentPermissionModeExplicitlySelected?: boolean;
 	onTaskAgentPermissionModeChange: (value: RuntimeTaskAgentPermissionMode) => void;
 	codexReasoningEffortOverride?: string;
 	onCodexReasoningEffortOverrideChange?: (value: string | undefined) => void;
@@ -676,26 +682,6 @@ export function TaskEditorDialogForm({
 	// 目标是另一台已配对设备上的项目：任务关系与项目归属分析都只在本机有意义（关系记在所属设备的账本里），这里不提供。
 	const targetIsProjectOfAnotherKanbanInstance =
 		targetWorkspaceId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(targetWorkspaceId);
-	const allowsEmptyPrompt = useMemo(
-		() =>
-			!(taskEditorMode === "create" && targetIsProjectOfAnotherKanbanInstance) &&
-			doesTaskCardAllowEmptyPrompt({
-				agentId: agentId ?? defaultAgentId,
-				taskAgentSessionInitialization:
-					taskEditorMode === "create" && targetIsProjectOfAnotherKanbanInstance
-						? undefined
-						: taskAgentSessionInitialization,
-				independentTaskCreationProvenance: editingTaskSnapshot?.independentTaskCreationProvenance,
-			}),
-		[
-			agentId,
-			defaultAgentId,
-			editingTaskSnapshot?.independentTaskCreationProvenance,
-			targetIsProjectOfAnotherKanbanInstance,
-			taskAgentSessionInitialization,
-			taskEditorMode,
-		],
-	);
 	const [codexReasoningEffortValidationError, setCodexReasoningEffortValidationError] = useState<string | null>(null);
 
 	const setSelectedTargetWorkspaceId = (nextWorkspaceId: string) => {
@@ -740,6 +726,24 @@ export function TaskEditorDialogForm({
 	const effectiveDefaultAgentIdForStartupSettings = targetIsProjectOfAnotherKanbanInstance
 		? normalizedPeerDefaultAgentId
 		: defaultAgentId;
+	const allowsEmptyPrompt = useMemo(
+		() =>
+			!(taskEditorMode === "create" && targetIsProjectOfAnotherKanbanInstance) &&
+			doesTaskCardAllowEmptyPrompt({
+				agentId: agentId ?? effectiveDefaultAgentIdForStartupSettings,
+				taskAgentSessionInitialization:
+					taskEditorMode === "create" && targetIsProjectOfAnotherKanbanInstance
+						? undefined
+						: taskAgentSessionInitialization,
+			}),
+		[
+			agentId,
+			effectiveDefaultAgentIdForStartupSettings,
+			targetIsProjectOfAnotherKanbanInstance,
+			taskAgentSessionInitialization,
+			taskEditorMode,
+		],
+	);
 	const effectiveAgentsForStartupSettings = targetIsProjectOfAnotherKanbanInstance ? undefined : agents;
 	const peerInstanceDefaultAgentOwnerDisplayName = targetIsProjectOfAnotherKanbanInstance
 		? (owningPeerInstanceAgentSettings?.owningDisplayName ?? "所属设备")
@@ -749,6 +753,25 @@ export function TaskEditorDialogForm({
 		: null;
 	// 所选建卡目标在另一台设备上、而那台设备此刻不能受理（读不到、只读、关着「接收新任务」）：只拦这个目标，
 	// 原因显示在目标字段下与提交按钮旁，改选别的项目即解除。编辑已有卡不走这条判断。
+	const editingBacklog = taskEditorMode === "edit";
+	const editingUnavailable =
+		editingBacklog &&
+		((editingTaskSnapshot &&
+			(editingTaskSnapshot.taskShelvingState?.isShelved ||
+				isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(editingTaskSnapshot) ||
+				!isTaskCardMainSessionNeverSuccessfullyLaunched(editingTaskSnapshot, null))) ||
+			(liveTaskCreationTargetAvailability !== null &&
+				[editorSessionWorkspaceId, targetWorkspaceId].some(
+					(id) => id && !liveTaskCreationTargetAvailability.get(id)?.canOperateTasks,
+				)));
+	const startupConflict =
+		editingBacklog &&
+		incompatibleTaskStartupSettings(agentId ?? effectiveDefaultAgentIdForStartupSettings, {
+			terminalAgentModelOverrideSettings,
+			codexReasoningEffortOverride,
+			taskAgentSessionInitialization,
+		}).hasConflict;
+	const canStartFromEditor = Boolean(onCreateAndStart) && !editingUnavailable;
 	const selectedTaskCreationTargetUnavailableReason =
 		taskEditorMode === "create" ? resolveSelectedTaskCreationTargetUnavailableReason(effectiveProjectField) : null;
 	// 所选目标不能受理时把「所属项目」临时展开，原因与一键改到本机的按钮不会因为用户收起或隐藏了这一项而看不见。
@@ -821,6 +844,8 @@ export function TaskEditorDialogForm({
 	latestSubmissionInputRef.current = JSON.stringify({
 		open,
 		editorIdentity: editingTaskId,
+		editingUnavailable,
+		startupConflict,
 		taskEditorMode,
 		workspaceId: targetWorkspaceId,
 		prompt: promptDraft,
@@ -1221,6 +1246,9 @@ export function TaskEditorDialogForm({
 		onBatchItemCardPersisted?: () => void,
 	) => {
 		if (
+			startupConflict ||
+			editingUnavailable ||
+			(editingBacklog && action !== "create" && !canStartFromEditor) ||
 			attachmentPreparationPendingRef.current ||
 			submissionInFlightRef.current ||
 			(batchSubmissionInFlightRef.current && !promptOverride) ||
@@ -1606,6 +1634,7 @@ export function TaskEditorDialogForm({
 					);
 				return true;
 			}
+			if (!isSubmittedInputStillCurrent()) throw new Error("编辑内容或权限已变化，请重新核对后保存。");
 			setSelectedTargetWorkspaceId(assignment.workspaceId);
 			onBranchRefChange(assignment.baseRef);
 			let persistence: Promise<boolean> | null = null;
@@ -1613,6 +1642,7 @@ export function TaskEditorDialogForm({
 				keepDialogOpen: true,
 				preserveFormUntilCreationConfirmed: true,
 				promptOverride: submittingPrompt,
+				editDefaultAgentId: effectiveDefaultAgentIdForStartupSettings ?? null,
 				taskNameOverride: submittingTitle,
 				taskDescriptionOverride: taskDescription,
 				backlogTaskStartReadinessConditionsTextOverride: backlogTaskStartReadinessConditionsText,
@@ -1672,7 +1702,11 @@ export function TaskEditorDialogForm({
 					currentStageLabel: "正在启动任务会话…",
 					diagnostics: { taskId, workspaceId: assignment.workspaceId },
 				});
-				const createdAt = await startCreatedTaskAgentSession(assignment.workspaceId, taskId);
+				const createdAt = await startCreatedTaskAgentSession(
+					assignment.workspaceId,
+					taskId,
+					editingTaskSnapshot?.createdAt,
+				);
 				if (action === "start_and_open")
 					onOpenCreatedTaskWithRelations?.(assignment.workspaceId, taskId, createdAt);
 			}
@@ -2212,6 +2246,8 @@ export function TaskEditorDialogForm({
 	}, []);
 
 	const primaryActionDisabled =
+		startupConflict ||
+		Boolean(editingUnavailable) ||
 		Boolean(selectedTaskCreationTargetUnavailableReason) ||
 		isPreparingAttachments ||
 		!branchRef ||
@@ -2466,7 +2502,10 @@ export function TaskEditorDialogForm({
 							: "全新会话",
 			content: (
 				<>
-					{mode === "single" && onTaskAgentSessionInitializationChange && onAgentIdChange ? (
+					{!editingUnavailable &&
+					mode === "single" &&
+					onTaskAgentSessionInitializationChange &&
+					onAgentIdChange ? (
 						<CreationWorkbenchContextControl
 							key={sessionInitializationControlResetKey}
 							nativeSessionInitialization={{
@@ -2475,6 +2514,7 @@ export function TaskEditorDialogForm({
 								workspaceId: targetWorkspaceId,
 								value: taskAgentSessionInitialization,
 								onChange: onTaskAgentSessionInitializationChange,
+								preserveIncompatibleBinding: editingBacklog,
 								onAgentIdChange,
 								onIncompleteSessionInitializationReasonChange: setSessionInitializationIncompleteReason,
 							}}
@@ -2690,6 +2730,22 @@ export function TaskEditorDialogForm({
 											},
 										]}
 									/>
+									{editingBacklog && !editingUnavailable && onAgentIdChange && (
+										<BacklogStartupAgentPicker
+											agentId={agentId}
+											defaultAgentId={effectiveDefaultAgentIdForStartupSettings}
+											agents={effectiveAgentsForStartupSettings}
+											peerInstanceDefaultAgentOwnerDisplayName={peerInstanceDefaultAgentOwnerDisplayName}
+											peerInstanceInstalledAgentIds={peerInstanceInstalledAgentIds}
+											onAgentIdChange={onAgentIdChange}
+											terminalAgentModelOverrideSettings={terminalAgentModelOverrideSettings}
+											onTerminalAgentModelOverrideSettingsChange={onTerminalAgentModelOverrideSettingsChange}
+											codexReasoningEffortOverride={codexReasoningEffortOverride}
+											onCodexReasoningEffortOverrideChange={onCodexReasoningEffortOverrideChange}
+											taskAgentSessionInitialization={taskAgentSessionInitialization}
+											onTaskAgentSessionInitializationChange={onTaskAgentSessionInitializationChange}
+										/>
+									)}
 									<div className="min-w-0 space-y-3">
 										{/* 草稿通知栏。只在 edit 模式出现：create 模式没有「任务已保存的内容」可以改回去，
 					    也不存在按 taskId 归属的落败副本。它不阻塞保存——只是把一直存在却看不见的事实说出来。 */}
@@ -2709,6 +2765,15 @@ export function TaskEditorDialogForm({
 														images,
 														startInPlanMode,
 														taskAgentPermissionMode,
+														taskAgentPermissionModeExplicitlySelected,
+														startupFieldsBeforeEdit: editingTaskSnapshot
+															? startupFieldsBeforeEdit(editingTaskSnapshot, {
+																	agentId,
+																	taskAgentSessionInitialization,
+																	terminalAgentModelOverrideSettings,
+																	codexReasoningEffortOverride,
+																})
+															: undefined,
 														codexReasoningEffortOverride,
 														autoReviewEnabled,
 														autoReviewMode,
@@ -2788,7 +2853,7 @@ export function TaskEditorDialogForm({
 													placeholder="描述要完成的任务…"
 													aria-label="任务正文"
 													minimumTextareaHeight={180}
-													autoFocus
+													autoFocus={!editingBacklog}
 													workspaceId={targetWorkspaceId}
 													targetAgentId={agentId ?? effectiveDefaultAgentIdForStartupSettings ?? null}
 													showAttachImageButton
@@ -2887,7 +2952,8 @@ export function TaskEditorDialogForm({
 											workspaceId={targetWorkspaceId}
 											agentId={agentId}
 											onAgentIdChange={onAgentIdChange ?? (() => undefined)}
-											allowAgentSelection={Boolean(onAgentIdChange)}
+											allowAgentSelection={Boolean(onAgentIdChange) && !editingUnavailable}
+											agentSelectionShownSeparately={editingBacklog}
 											terminalAgentModelOverrideSettings={terminalAgentModelOverrideSettings}
 											onTerminalAgentModelOverrideSettingsChange={onTerminalAgentModelOverrideSettingsChange}
 											agents={effectiveAgentsForStartupSettings}
@@ -2949,7 +3015,7 @@ export function TaskEditorDialogForm({
 										{ key: "project_assignment_analysis", label: "项目归属分析" },
 										{ key: "worktree_mode", label: "任务工作区" },
 										{ key: "base_ref", label: "基础分支" },
-										{ key: "agent", label: "Agent" },
+										...(editingBacklog ? [] : [{ key: "agent", label: "Agent" }]),
 										{ key: "model", label: "模型与参数" },
 										{ key: "session_initialization", label: "会话上下文" },
 										{ key: "plan_mode", label: "Plan Mode" },
@@ -2971,6 +3037,15 @@ export function TaskEditorDialogForm({
 						{taskEditorOperationStatusText ? (
 							<p role="status" className="px-4 py-2 text-xs text-text-secondary">
 								{taskEditorOperationStatusText}
+							</p>
+						) : null}
+						{editingUnavailable ? (
+							<p role="alert" className="px-4 py-2 text-xs text-status-orange">
+								当前任务无法编辑或启动，请检查任务状态、设备连接和操作权限。草稿已保留。
+							</p>
+						) : editingBacklog && !hasPromptDraftContent && !allowsEmptyPrompt ? (
+							<p role="alert" className="px-4 py-2 text-xs text-status-orange">
+								没有可复用的会话，请填写任务正文后再保存。
 							</p>
 						) : null}
 						{selectedTaskCreationTargetUnavailableReason ? (
@@ -3033,7 +3108,7 @@ export function TaskEditorDialogForm({
 											<ButtonShortcut />
 										</span>
 									</Button>
-									{onCreateAndStart ? (
+									{canStartFromEditor ? (
 										<DropdownMenu.Root>
 											<div className="inline-flex items-center">
 												<Button

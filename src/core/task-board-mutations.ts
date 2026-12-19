@@ -218,6 +218,38 @@ function findTaskLocation(
 const LEGACY_PARENT_SESSION_UUID_PATTERN =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
+// 同一判据用于编辑器确认和锁内复核。所属设备默认值未知时，不能据此认定已保存配置不兼容。
+export function incompatibleTaskStartupSettings(
+	agentId: RuntimeAgentId | null | undefined,
+	settings: Pick<
+		RuntimeBoardCard,
+		| "terminalAgentModelOverrideSettings"
+		| "codexReasoningEffortOverride"
+		| "taskAgentSessionInitialization"
+		| "parentSessionId"
+	>,
+) {
+	if (!agentId) return { clearModel: false, clearEffort: false, clearSession: false, hasConflict: false };
+	const model = settings.terminalAgentModelOverrideSettings;
+	const binding = settings.taskAgentSessionInitialization;
+	const effort = settings.codexReasoningEffortOverride;
+	const clearModel = Boolean(model && model.agentId !== agentId);
+	const clearEffort = Boolean(effort && agentId !== "codex");
+	const clearSession = Boolean(
+		binding
+			? binding.sourceAgentId !== agentId
+			: settings.parentSessionId &&
+					LEGACY_PARENT_SESSION_UUID_PATTERN.test(settings.parentSessionId.trim()) &&
+					agentId !== "codex",
+	);
+	return {
+		clearModel,
+		clearEffort,
+		clearSession,
+		hasConflict: clearModel || clearEffort || clearSession,
+	};
+}
+
 export function doesTaskCardAllowEmptyPrompt(cardLike: {
 	agentId?: RuntimeAgentId | null | undefined;
 	taskAgentSessionInitialization?: RuntimeTaskAgentSessionInitialization | null | undefined;

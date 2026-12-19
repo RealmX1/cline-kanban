@@ -278,7 +278,8 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 	const requestEditBacklogTaskCardInOtherProjectFromExpandedTaskCard = useMemo(
 		() =>
 			onOpenBacklogTaskEditorInProject
-				? (workspaceId: string, taskCard: BoardCard) => onOpenBacklogTaskEditorInProject(workspaceId, taskCard.id)
+				? (workspaceId: string, taskCard: BoardCard) =>
+						onOpenBacklogTaskEditorInProject(workspaceId, taskCard.id, taskCard.createdAt)
 				: undefined,
 		[onOpenBacklogTaskEditorInProject],
 	);
@@ -399,7 +400,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		// 已经点了：待发的 hover 意图作废。已经 hover 展开的行保留，让卡体及其打开的弹窗继续交互。
 		rowHoverExpansionOfHostingScrollContainer.cancelPendingHoverIntent();
 		if (doesViewingSystemRowOpenBacklogTaskEditor(entryInProject, sectionId) && onOpenBacklogTaskEditorInProject) {
-			onOpenBacklogTaskEditorInProject(workspaceId, entry.taskId);
+			onOpenBacklogTaskEditorInProject(workspaceId, entry.taskId, entry.createdAt);
 			return;
 		}
 		openViewingSystemRowAsFocusedTask(host.onOpenTaskInProject, entryInProject, sectionId);

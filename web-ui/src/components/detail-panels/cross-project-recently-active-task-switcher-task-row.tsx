@@ -349,7 +349,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								sectionId={sectionId}
 								promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 							/>
-							<CrossProjectTaskSwitcherRowAgentAndTitle agentId={entry.agentId} title={entry.title} />
+							<CrossProjectTaskSwitcherRowAgentAndTitle entryInProject={entryInProject} />
 						</div>
 						<div
 							data-task-card-status-notices=""

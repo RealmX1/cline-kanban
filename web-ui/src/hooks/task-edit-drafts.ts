@@ -1,3 +1,5 @@
+import { runtimeTaskAgentSessionInitializationSchema } from "@runtime-contract";
+import isDeepEqual from "fast-deep-equal";
 import {
 	clearTaskEditDraftInStore,
 	readSavedTaskEditDraftFromStore,
@@ -9,6 +11,7 @@ import type {
 	RuntimeTaskAgentSessionInitialization,
 	RuntimeTaskClineSettings,
 	RuntimeTaskConversationMode,
+	RuntimeTaskEditDraft,
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 	RuntimeTaskWorktreeMode,
 } from "@/runtime/types";
@@ -28,6 +31,8 @@ export interface TaskEditDraft {
 	startInPlanMode: boolean;
 	taskConversationMode?: RuntimeTaskConversationMode;
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
+	taskAgentPermissionModeExplicitlySelected?: boolean;
+	startupFieldsBeforeEdit?: RuntimeTaskEditDraft["startupFieldsBeforeEdit"];
 	autoReviewEnabled: boolean;
 	autoReviewMode: TaskAutoReviewMode;
 	branchRef: string;
@@ -108,6 +113,8 @@ export function areTaskEditDraftFormValuesEqual(
 		left.startInPlanMode === right.startInPlanMode &&
 		(left.taskConversationMode ?? "operational") === (right.taskConversationMode ?? "operational") &&
 		left.taskAgentPermissionMode === right.taskAgentPermissionMode &&
+		Boolean(left.taskAgentPermissionModeExplicitlySelected) ===
+			Boolean(right.taskAgentPermissionModeExplicitlySelected) &&
 		left.codexReasoningEffortOverride === right.codexReasoningEffortOverride &&
 		left.autoReviewEnabled === right.autoReviewEnabled &&
 		left.autoReviewMode === right.autoReviewMode &&
@@ -133,11 +140,14 @@ export function readSavedTaskEditDraft(projectId: string | null, taskId: string)
 	return readSavedTaskEditDraftFromStore(projectId, taskId);
 }
 
-export function saveTaskEditDraft(projectId: string | null, draft: TaskEditDraft): void {
+export function saveTaskEditDraft(projectId: string | null, draft: TaskEditDraft, seed?: BoardCard | null): void {
 	if (!projectId) {
 		return;
 	}
-	saveTaskEditDraftToStore(projectId, draft);
+	saveTaskEditDraftToStore(
+		projectId,
+		seed ? { ...draft, startupFieldsBeforeEdit: startupFieldsBeforeEdit(seed, draft) } : draft,
+	);
 }
 
 export function clearTaskEditDraft(projectId: string | null, taskId: string): void {
@@ -145,6 +155,77 @@ export function clearTaskEditDraft(projectId: string | null, taskId: string): vo
 		return;
 	}
 	clearTaskEditDraftInStore(projectId, taskId);
+}
+
+// 跨项目只读接口可能只带旧版 parentSessionId，与本机整板反序列化时的 Codex Fork 语义一致。
+export function resolveTaskEditorSessionInitialization(
+	task: BoardCard,
+): RuntimeTaskAgentSessionInitialization | undefined {
+	if (task.taskAgentSessionInitialization || !task.parentSessionId) return task.taskAgentSessionInitialization;
+	return runtimeTaskAgentSessionInitializationSchema.safeParse({
+		sourceAgentId: "codex",
+		sourceSessionId: task.parentSessionId,
+		sourceSessionReuseMode: "fork_existing_session",
+	}).data;
+}
+
+const startupFields = [
+	"agentId",
+	"codexReasoningEffortOverride",
+	"terminalAgentModelOverrideSettings",
+	"taskAgentSessionInitialization",
+] as const;
+export function startupFieldsBeforeEdit(
+	seed: BoardCard,
+	values: Pick<TaskEditDraft, (typeof startupFields)[number]>,
+): NonNullable<TaskEditDraft["startupFieldsBeforeEdit"]> {
+	const entries = startupFields.flatMap((key) => {
+		const original =
+			key === "taskAgentSessionInitialization" ? resolveTaskEditorSessionInitialization(seed) : seed[key];
+		return isDeepEqual(original, values[key]) ? [] : [[key, original ?? null]];
+	});
+	return Object.fromEntries(entries);
+}
+
+export function restoreStartupSettings(
+	task: BoardCard,
+	draft: TaskEditDraft | null,
+	defaultPermission: RuntimeTaskAgentPermissionMode,
+) {
+	const useDraft = (key: (typeof startupFields)[number]) => {
+		if (!draft) return false;
+		// 旧草稿的推理档一直是完整快照，其他字段缺失时沿用原卡。
+		if (!draft.startupFieldsBeforeEdit) return key === "codexReasoningEffortOverride" || draft[key] !== undefined;
+		const original = draft.startupFieldsBeforeEdit[key];
+		const current =
+			key === "taskAgentSessionInitialization" ? resolveTaskEditorSessionInitialization(task) : task[key];
+		// 原值已变时，旧的清空确认不能套给新绑定；恢复原卡现值，让使用者重新核对。
+		return original !== undefined && isDeepEqual(original, current ?? null);
+	};
+	const permission = task.taskAgentPermissionMode ?? defaultPermission;
+	const draftPermission = draft?.taskAgentPermissionMode;
+	// 旧草稿没有选择来源。只恢复可明确判断为收紧的差异，绝不把缺省权限变成显式放宽。
+	const explicit =
+		draft?.taskAgentPermissionModeExplicitlySelected ??
+		(draftPermission !== undefined &&
+			draftPermission !== permission &&
+			(draftPermission === "ask_for_every_tool_use" ||
+				(draftPermission === "auto_approve_file_edits_only" &&
+					task.taskAgentPermissionMode === "bypass_all_permission_prompts")));
+	return {
+		taskAgentPermissionMode: explicit ? (draftPermission ?? permission) : permission,
+		taskAgentPermissionModeExplicitlySelected: explicit,
+		agentId: useDraft("agentId") ? draft?.agentId : task.agentId,
+		codexReasoningEffortOverride: useDraft("codexReasoningEffortOverride")
+			? draft?.codexReasoningEffortOverride
+			: task.codexReasoningEffortOverride,
+		terminalAgentModelOverrideSettings: useDraft("terminalAgentModelOverrideSettings")
+			? draft?.terminalAgentModelOverrideSettings
+			: task.terminalAgentModelOverrideSettings,
+		taskAgentSessionInitialization: useDraft("taskAgentSessionInitialization")
+			? draft?.taskAgentSessionInitialization
+			: resolveTaskEditorSessionInitialization(task),
+	};
 }
 
 export function isTaskEditDraftEqualToTask(draft: Omit<TaskEditDraft, "savedAt">, task: BoardCard): boolean {
@@ -156,7 +237,12 @@ export function isTaskEditDraftEqualToTask(draft: Omit<TaskEditDraft, "savedAt">
 		areTaskImagesEqual(draft.images, task.images ?? []) &&
 		draft.startInPlanMode === task.startInPlanMode &&
 		(draft.taskConversationMode ?? "operational") === (task.taskConversationMode ?? "operational") &&
-		draft.taskAgentPermissionMode === task.taskAgentPermissionMode &&
+		(draft.taskAgentPermissionMode === task.taskAgentPermissionMode ||
+			(task.taskAgentPermissionMode === undefined && !draft.taskAgentPermissionModeExplicitlySelected)) &&
+		!(
+			draft.taskAgentPermissionModeExplicitlySelected &&
+			task.codexConfigurationPermissionSelectionSource === "profile"
+		) &&
 		draft.codexReasoningEffortOverride === task.codexReasoningEffortOverride &&
 		draft.autoReviewEnabled === (task.autoReviewEnabled === true) &&
 		draft.autoReviewMode === resolveTaskAutoReviewMode(task.autoReviewMode) &&
@@ -167,6 +253,6 @@ export function isTaskEditDraftEqualToTask(draft: Omit<TaskEditDraft, "savedAt">
 		JSON.stringify(draft.terminalAgentModelOverrideSettings ?? null) ===
 			JSON.stringify(task.terminalAgentModelOverrideSettings ?? null) &&
 		JSON.stringify(draft.taskAgentSessionInitialization ?? null) ===
-			JSON.stringify(task.taskAgentSessionInitialization ?? null)
+			JSON.stringify(resolveTaskEditorSessionInitialization(task) ?? null)
 	);
 }

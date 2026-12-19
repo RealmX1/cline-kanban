@@ -27,6 +27,7 @@ export function doesViewingSystemRowOpenBacklogTaskEditor(
 ): boolean {
 	return (
 		entry.columnId === "backlog" &&
+		!entry.backlogTaskHasLaunchHistory &&
 		// 「已迁出」分区里的卡都是只读墓碑：包括由接续卡推断、条目上还没写 released 的来源卡。
 		sectionId !== "peer_moved_out" &&
 		!entry.taskShelvingState?.isShelved &&

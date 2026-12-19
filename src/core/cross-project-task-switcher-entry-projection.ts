@@ -22,6 +22,7 @@ import {
 	resolveCurrentMainConversationTaskSessionFactsWithVerifiedCardOwnership,
 	type TaskSessionFactsForCrossProjectTaskViews,
 } from "./in-progress-task-detail-projection";
+import { hasTaskCardMainSessionLaunchHistory } from "./session-activity";
 import {
 	buildTaskLongRunningProgressDigest,
 	hasMeaningfulTaskLongRunningProgressDigest,
@@ -52,6 +53,16 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 	return {
 		...buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(card, sessionFacts),
 		columnId,
+		...(columnId === "backlog"
+			? {
+					backlogTaskAgentId: card.agentId ?? null,
+					backlogTaskHasLaunchHistory: hasTaskCardMainSessionLaunchHistory(
+						card,
+						sessionFacts?.hasPriorConversation === true,
+						sessionFacts?.ownedBackgroundWaitRuntimeSessionIncarnationId,
+					),
+				}
+			: {}),
 		taskShelvingState: card.taskShelvingState,
 		userTurnKind: sessionFacts?.userTurnKind ?? null,
 		isParkedAwaitingDispatchedBackgroundWork: sessionFacts?.isParkedAwaitingDispatchedBackgroundWork ?? false,

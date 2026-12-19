@@ -70,6 +70,19 @@ describe("真实 Stage 与 Shelved / 已迁出", () => {
 			expect(props.isMoveToReviewLoading).toBe(stage === "in_progress" || stage === "validation");
 		}
 	});
+	it("已启动过的 Backlog 卡保留详情入口，隐藏编辑和启动", () => {
+		const open = () => {};
+		const props = buildTaskCardBusinessProps({
+			card: { ...card("old"), mostRecentlyLaunchedAgentSessionAgentId: "codex" },
+			columnId: "backlog",
+			handlers: { onStartTask: () => {}, onEditTask: () => {} },
+			onActivateCard: open,
+		});
+		expect(props.onClick).toBe(open);
+		expect(props.onStart).toBeUndefined();
+		expect(props.onOpenTaskEditor).toBeUndefined();
+	});
+
 	it("Shelved 卡片动作按原 Stage 判断，仅保留 Backlog 的单独启动", () => {
 		const action = () => {};
 		for (const stage of stages) {

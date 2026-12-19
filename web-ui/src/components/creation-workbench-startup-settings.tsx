@@ -34,6 +34,7 @@ export interface CreationWorkbenchStartupSettingsProps
 	roleReadOnly?: boolean;
 	additionalSettings?: TaskEditorSetting[];
 	allowAgentSelection?: boolean;
+	agentSelectionShownSeparately?: boolean;
 }
 
 /** 所有创建类型只在这里渲染启动设置，显示偏好共用，表单值由各自草稿持有。 */
@@ -140,7 +141,16 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 						...(props.allowAgentSelection === false
 							? []
 							: [
-									{ key: "agent", label: "Agent", summary: agentSummaryLabel, content: agentSelection },
+									...(props.agentSelectionShownSeparately
+										? []
+										: [
+												{
+													key: "agent",
+													label: "Agent",
+													summary: agentSummaryLabel,
+													content: agentSelection,
+												},
+											]),
 									{
 										key: "model",
 										label: "模型与参数",

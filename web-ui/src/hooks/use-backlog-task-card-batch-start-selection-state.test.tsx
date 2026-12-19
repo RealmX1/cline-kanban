@@ -35,7 +35,7 @@ function peerProject(id: string, owner: Partial<NonNullable<RuntimeProjectSummar
 			displayName: "M2",
 			reachabilityStatus: "reachable",
 			lastSuccessfulReadAtEpochMs: 1,
-			grantedPermissionLevel: "write",
+			grantedPermissionLevel: "operate",
 			...owner,
 		} as NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>,
 	});
@@ -149,6 +149,7 @@ describe("useBacklogTaskCardBatchStartSelectionState", () => {
 					[LOCAL, entry("a0005", { columnId: "in_progress" })],
 					// 不在项目目录里的 workspace
 					["unknown-project", entry("a0006")],
+					[LOCAL, entry("a0007", { backlogTaskHasLaunchHistory: true })],
 				]),
 				// Pinned 副本里的同一张卡与主分区同键，不重复。
 				{

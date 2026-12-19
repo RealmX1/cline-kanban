@@ -1,4 +1,4 @@
-import { areTaskImagesEqual } from "@/hooks/task-edit-drafts";
+import { areTaskImagesEqual, resolveTaskEditorSessionInitialization } from "@/hooks/task-edit-drafts";
 import type {
 	RuntimeAgentId,
 	RuntimeTaskAgentPermissionMode,
@@ -44,9 +44,9 @@ function areOptionalStructuredFieldValuesEqual(left: unknown, right: unknown): b
  * 不进 patch，服务端在锁内保留别人的新值；以保存时的卡片为基准则会把编辑器里的旧值当作改动写回去。
  * 表单从草稿铺出来时，草稿与卡片不同的字段照样进 patch——那正是用户要保存的内容。
  *
- * 卡片上缺省、表单里补了默认值的字段（权限档、会话模式、自动 review、worktree 模式）与卡片「不同」，照发：
+ * 卡片上缺省、表单里补了默认值的字段（会话模式、自动 review、worktree 模式）与卡片「不同」，照发：
  * 改动前浏览器整卡覆盖时也会把这些默认值写成显式值，这里保持同样的落盘结果。
- * 名称同样与铺表单时的值比较；未修改时不发，保留服务端并发改名。
+ * 权限只有用户明确选择时才写入。名称同样与铺表单时的值比较；未修改时不发，保留服务端并发改名。
  */
 export function buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor(
 	taskCardTheEditorFormWasSeededFrom: BoardCard,
@@ -77,8 +77,8 @@ export function buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEdi
 		patch.startInPlanMode = submitted.startInPlanMode;
 	}
 	if (
-		submitted.taskAgentPermissionMode !== seed.taskAgentPermissionMode ||
-		(submitted.taskAgentPermissionModeExplicitlySelected === true &&
+		submitted.taskAgentPermissionModeExplicitlySelected === true &&
+		(submitted.taskAgentPermissionMode !== seed.taskAgentPermissionMode ||
 			seed.codexConfigurationPermissionSelectionSource === "profile")
 	) {
 		patch.taskAgentPermissionMode = submitted.taskAgentPermissionMode;
@@ -112,7 +112,7 @@ export function buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEdi
 	if (
 		!areOptionalStructuredFieldValuesEqual(
 			submitted.taskAgentSessionInitialization,
-			seed.taskAgentSessionInitialization,
+			resolveTaskEditorSessionInitialization(seed),
 		)
 	) {
 		// 服务端见到这个键（含 null）且 patch 没给 parentSessionId 时一并清掉遗留 parentSessionId，与浏览器 updateTask 同义。

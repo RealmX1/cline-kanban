@@ -621,6 +621,7 @@ function createApiForTest(
 		harness.callOrder.push("notifyQueuedTaskPromptDeliveryDispatcher");
 	});
 	const api = createTaskCardActionApi({
+		loadScopedRuntimeConfig: async () => ({ selectedAgentId: "codex" }),
 		kanbanActorResolutionLookups: {
 			findWorkspaceIdByRepositoryPathForActorResolution: async () => WORKSPACE_SCOPE.workspaceId,
 			findKanbanBoardCardIncarnationForActorResolution: async (_workspaceId, taskId) => {
@@ -2732,6 +2733,219 @@ describe("taskCardAction.moveTaskCardIntoReviewByHandingTurnToUser", () => {
 });
 
 describe("taskCardAction.updateTaskCardFieldValues", () => {
+	const changeAgent = (agentId: "codex" | null, createdAt: number | undefined) => ({
+		taskId: "task-a",
+		expectedTaskIncarnationCreatedAtEpochMs: createdAt,
+		taskCardFieldUpdate: {
+			taskCardFieldUpdateInputKind: "three_state_task_card_field_value_patch" as const,
+			taskCardFieldValuePatch: { agentId },
+		},
+		boardMutationInitiator: "web_ui_user_gesture" as const,
+	});
+
+	it("编辑原卡改用 Codex，保存后按最新卡片启动，不改写权限、正文和分支", async () => {
+		const card = createCard("task-a", {
+			agentId: "claude",
+			startInPlanMode: true,
+			baseRef: "release",
+			taskDescription: "简介",
+			images: [{ id: "img", data: "aGVsbG8=", mimeType: "image/png" }],
+			terminalAgentModelOverrideSettings: { agentId: "claude", modelId: "opus" },
+			taskAgentSessionInitialization: {
+				sourceAgentId: "claude",
+				sourceSessionId: "11111111-2222-4333-8444-555555555555",
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+		});
+		seedWorkspace(createBoard({ backlog: [card] }));
+		const { api, startTaskSessionRequests } = createApiForTest();
+		const request = changeAgent("codex", 1);
+		const result = await api.updateTaskCardFieldValues(
+			WORKSPACE_SCOPE,
+			{
+				...request,
+				taskCardFieldUpdate: {
+					...request.taskCardFieldUpdate,
+					taskCardFieldValuePatch: {
+						agentId: "codex",
+						terminalAgentModelOverrideSettings: null,
+						taskAgentSessionInitialization: null,
+					},
+				},
+			},
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		const saved = result.taskCardSnapshotAfterAction.taskCard;
+		expect(saved).toMatchObject({
+			id: card.id,
+			createdAt: 1,
+			agentId: "codex",
+			prompt: card.prompt,
+			taskDescription: "简介",
+			baseRef: "release",
+			images: card.images,
+			startInPlanMode: true,
+		});
+		expect(saved.taskAgentPermissionMode).toBeUndefined();
+		expect(saved.taskAgentSessionInitialization).toBeUndefined();
+		expect(saved.terminalAgentModelOverrideSettings).toBeUndefined();
+		await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-a", expectedTaskIncarnationCreatedAtEpochMs: 1 },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		expect(startTaskSessionRequests[0]).toMatchObject({
+			taskId: card.id,
+			agentId: "codex",
+			prompt: card.prompt,
+			startInPlanMode: true,
+			images: card.images,
+		});
+	});
+
+	it("合并最新卡片后复核绑定兼容性，固定和恢复默认都不会覆盖并发更新", async () => {
+		const session = {
+			sourceAgentId: "claude" as const,
+			sourceSessionId: "11111111-2222-4333-8444-555555555555",
+			sourceSessionReuseMode: "resume_existing_session" as const,
+		};
+		const { api } = createApiForTest();
+		for (const agentId of ["codex", null] as const) {
+			seedWorkspace(
+				createBoard({
+					backlog: [createCard("task-a", { agentId: "claude", taskAgentSessionInitialization: session })],
+				}),
+			);
+			await expect(
+				api.updateTaskCardFieldValues(
+					WORKSPACE_SCOPE,
+					changeAgent(agentId, 1),
+					KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+				),
+			).rejects.toMatchObject({ code: "CONFLICT" });
+			expect(readBoard().columns[0]?.cards[0]).toMatchObject({
+				agentId: "claude",
+				taskAgentSessionInitialization: session,
+			});
+		}
+	});
+	it("已确认对旧会话的清空不能删除同卡后来改绑的会话，无效旧 ID 不阻止切换", async () => {
+		const { api } = createApiForTest();
+		const old = {
+			sourceAgentId: "claude" as const,
+			sourceSessionId: "11111111-2222-4333-8444-555555555555",
+			sourceSessionReuseMode: "resume_existing_session" as const,
+		};
+		const next = { ...old, sourceAgentId: "codex" as const, sourceSessionId: "22222222-2222-4333-8444-555555555555" };
+		seedWorkspace(
+			createBoard({ backlog: [createCard("task-a", { agentId: "codex", taskAgentSessionInitialization: next })] }),
+		);
+		const request = changeAgent("codex", 1);
+		await expect(
+			api.updateTaskCardFieldValues(
+				WORKSPACE_SCOPE,
+				{
+					...request,
+					expectedStartupFields: { taskAgentSessionInitialization: old },
+					taskCardFieldUpdate: {
+						...request.taskCardFieldUpdate,
+						taskCardFieldValuePatch: { agentId: "codex", taskAgentSessionInitialization: null },
+					},
+				},
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			),
+		).rejects.toMatchObject({ code: "CONFLICT" });
+		expect(readBoard().columns[0]?.cards[0]?.taskAgentSessionInitialization).toEqual(next);
+		seedWorkspace(createBoard({ backlog: [createCard("task-a", { agentId: "codex", parentSessionId: "invalid" })] }));
+		const changed = await api.updateTaskCardFieldValues(
+			WORKSPACE_SCOPE,
+			{
+				...request,
+				taskCardFieldUpdate: { ...request.taskCardFieldUpdate, taskCardFieldValuePatch: { agentId: "claude" } },
+			},
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		expect(changed.taskCardSnapshotAfterAction.taskCard.agentId).toBe("claude");
+	});
+
+	it("独立 Fork 任务解绑后再编辑也必须提供正文", async () => {
+		const { api } = createApiForTest();
+		const sourceSessionId = "11111111-2222-4333-8444-555555555555";
+		seedWorkspace(
+			createBoard({
+				backlog: [
+					createCard("task-a", {
+						agentId: "codex",
+						independentTaskCreationProvenance: {
+							creationRequestId: sourceSessionId,
+							sourceWorkspaceId: "workspace",
+							sourceTaskId: "source",
+							sourceTaskConversationSessionId: "source",
+							sourceNativeSessionId: sourceSessionId,
+							sourceContextCapturedAt: 1,
+							contextInheritance: "fork_source_conversation",
+							worktreeSource: "local_main_after_source_task_landed",
+							contextArtifactDirectory: "/isolated",
+						},
+					}),
+				],
+			}),
+		);
+		await expect(
+			api.updateTaskCardFieldValues(
+				WORKSPACE_SCOPE,
+				{
+					taskId: "task-a",
+					taskCardFieldUpdate: {
+						taskCardFieldUpdateInputKind: "three_state_task_card_field_value_patch",
+						taskCardFieldValuePatch: { prompt: "" },
+					},
+				},
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			),
+		).rejects.toMatchObject({ code: "BAD_REQUEST" });
+	});
+	it("切换和恢复默认都要求原卡身份、Backlog 与未成功启动的主会话", async () => {
+		const card = createCard("task-a", { agentId: "codex" });
+		seedWorkspace(createBoard({ backlog: [card] }));
+		const { api, liveTaskSessionSummaryByTaskId } = createApiForTest();
+		const update = (createdAt?: number) =>
+			api.updateTaskCardFieldValues(
+				WORKSPACE_SCOPE,
+				changeAgent(null, createdAt),
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			);
+		await expect(update()).rejects.toThrow();
+		await expect(update(2)).rejects.toThrow();
+		liveTaskSessionSummaryByTaskId.set("task-a", createSummary("task-a"));
+		await expect(update(1)).rejects.toThrow();
+		liveTaskSessionSummaryByTaskId.clear();
+		seedWorkspace(createBoard({ backlog: [card] }), { "task-a": createSummary("task-a") });
+		await expect(update(1)).rejects.toThrow();
+		seedWorkspace(createBoard({ backlog: [card] }));
+		expect((await update(1)).taskCardSnapshotAfterAction.taskCard.agentId).toBeUndefined();
+	});
+
+	it("打开编辑窗后并发启动已经取得按卡锁，迟到的 Agent 补丁失败", async () => {
+		seedWorkspace(createBoard({ backlog: [createCard("task-a", { agentId: "claude" })] }));
+		const { api } = createApiForTest();
+		const start = api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-a" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		const change = api.updateTaskCardFieldValues(
+			WORKSPACE_SCOPE,
+			changeAgent("codex", 1),
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		await Promise.all([
+			expect(start).resolves.toMatchObject({ agentSessionStartOutcome: "agent_session_started" }),
+			expect(change).rejects.toMatchObject({ code: "PRECONDITION_FAILED" }),
+		]);
+		expect(readBoard().columns[1]?.cards[0]?.agentId).toBe("claude");
+	});
+
 	it("外部流程引用在 board 锁内绑定当前代次，重放保留同一 Run，旧代次及更换 Run 不写入", async () => {
 		seedWorkspace(createBoard({ review: [createCard("task-a", { createdAt: 1 })] }));
 		const { api } = createApiForTest();

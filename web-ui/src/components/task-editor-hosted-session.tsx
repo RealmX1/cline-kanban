@@ -1,4 +1,5 @@
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
+import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "@runtime-task-agent-permission-mode";
 import { type ComponentProps, useEffect, useMemo, useRef, useState } from "react";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
@@ -6,6 +7,8 @@ import { TaskEditorDialogForm } from "@/components/task-editor-dialog";
 import { useGitRepositoryInfoOfOtherProjectForTaskEditorDialog } from "@/hooks/use-git-repository-info-of-other-project-for-task-editor-dialog";
 import { buildTaskBranchOptions, resolveDefaultTaskBranchRef } from "@/hooks/use-task-branch-options";
 import { useTaskEditor } from "@/hooks/use-task-editor";
+import { fetchRuntimeConfig } from "@/runtime/runtime-config-query";
+import type { RuntimeConfigResponse } from "@/runtime/types";
 import type { BoardData } from "@/types";
 
 type TaskEditorDialogProps = ComponentProps<typeof TaskEditorDialogForm>;
@@ -14,6 +17,31 @@ type TaskEditorDialogProps = ComponentProps<typeof TaskEditorDialogForm>;
 function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 	const editing = props.taskEditorMode === "edit";
 	const sourceWorkspaceId = props.editorSessionWorkspaceId ?? props.workspaceId;
+	// 浮窗只捕获开窗时的 props，后台项目的配置及随后到达的外层查询都不属于这个窗口。
+	const [sourceConfig, setSourceConfig] = useState<RuntimeConfigResponse | null>(null);
+	useEffect(() => {
+		if (!editing || !sourceWorkspaceId || looksLikePeerKanbanInstanceQualifiedWorkspaceId(sourceWorkspaceId)) return;
+		let generation = 0;
+		const refresh = () => {
+			const requested = ++generation;
+			void fetchRuntimeConfig(sourceWorkspaceId).then(
+				(config) => {
+					if (generation === requested) setSourceConfig(config);
+				},
+				() => {
+					/* 暂不可读时保留本项目最后一次可用配置。 */
+				},
+			);
+		};
+		refresh();
+		window.addEventListener("kanban-default-agent-changed", refresh);
+		window.addEventListener("focus", refresh);
+		return () => {
+			generation++;
+			window.removeEventListener("kanban-default-agent-changed", refresh);
+			window.removeEventListener("focus", refresh);
+		};
+	}, [editing, sourceWorkspaceId]);
 	// 从其他项目入口打开独立建卡浮窗时，外层首次渲染可能尚未拉取来源项目的分支信息；
 	// 由于浮窗宿主会冻结开窗瞬间的 props，这里在缺少初始分支选项时按来源本机项目补查一次，避免分支为空永久禁提交。
 	const needsFallbackBranchLoad =
@@ -57,7 +85,8 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		newTaskStartInPlanModeByDefault: props.startInPlanMode,
 		isNewTaskStartInPlanModeDefaultLoaded: true,
 		ompAgentSessionTransportForNewTasks: props.ompAgentSessionTransportForNewTasks ?? "pty_terminal",
-		newTaskAgentPermissionModeByDefault: props.taskAgentPermissionMode,
+		// 编辑态的 props 已包含旧草稿恢复出的档位，不能再次把它当作权限默认值。
+		newTaskAgentPermissionModeByDefault: editing ? DEFAULT_TASK_AGENT_PERMISSION_MODE : props.taskAgentPermissionMode,
 		openTaskInOtherProjectAfterStart: props.onOpenCreatedTaskWithRelations,
 	});
 	const initialized = useRef(false);
@@ -75,9 +104,7 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 		(editing ? controller.setEditTaskPrompt : controller.setNewTaskPrompt)?.(props.prompt);
 		(editing ? controller.setEditTaskImages : controller.setNewTaskImages)?.(props.images);
 		(editing ? controller.setEditTaskStartInPlanMode : controller.setNewTaskStartInPlanMode)?.(props.startInPlanMode);
-		(editing ? controller.setEditTaskAgentPermissionMode : controller.setNewTaskAgentPermissionMode)?.(
-			props.taskAgentPermissionMode,
-		);
+		if (!editing) controller.setNewTaskAgentPermissionMode(props.taskAgentPermissionMode);
 		(editing
 			? controller.setEditTaskCodexReasoningEffortOverride
 			: controller.setNewTaskCodexReasoningEffortOverride)?.(props.codexReasoningEffortOverride);
@@ -113,6 +140,8 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 	return (
 		<TaskEditorDialogForm
 			{...props}
+			defaultAgentId={sourceConfig ? sourceConfig.selectedAgentId : props.defaultAgentId}
+			agents={sourceConfig?.agents ?? props.agents}
 			codexReasoningEffortOverride={
 				editing ? controller.editTaskCodexReasoningEffortOverride : controller.newTaskCodexReasoningEffortOverride
 			}
@@ -173,6 +202,7 @@ function TaskEditorHostedSession(props: TaskEditorDialogProps) {
 					: projectField
 			}
 			onCreate={editing ? controller.handleSaveEditedTask : controller.handleCreateTask}
+			taskAgentPermissionModeExplicitlySelected={controller.editTaskAgentPermissionModeExplicitlySelected}
 			onCreateMultiple={controller.handleCreateTasks}
 			onRevertEditTaskFormToSavedTaskContent={controller.handleRevertEditTaskFormToSavedTaskContent}
 			onAdoptPromotedTaskEditDraft={controller.handleAdoptPromotedTaskEditDraft}
