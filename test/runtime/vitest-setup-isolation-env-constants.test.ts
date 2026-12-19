@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CROSS_DEVICE_AUTO_REFRESH_DISABLED_ENV_NAME } from "../../src/cross-device-sync/config";
 import { DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR } from "../../src/diagnostics/rotating-jsonl-diagnostic-event-journal";
 import { RUNTIME_PROCESS_LOG_ROOT_DIR_ENV_VAR } from "../../src/diagnostics/runtime-process-stderr-mirror";
+import { DISPATCHED_WORK_MONITORING_DISABLED_ENV } from "../../src/dispatched-work-monitoring/monitoring-service";
+import { DISPATCHED_WORK_MONITORING_STORAGE_ROOT_ENV } from "../../src/dispatched-work-monitoring/monitoring-store";
 import { INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT_ENVIRONMENT_VARIABLE_NAME } from "../../src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
 import {
 	closeDefaultNotificationLifecycleArchive,
@@ -56,6 +58,12 @@ describe("vitest-setup-diagnostic-event-journal-isolation", () => {
 			TASK_INCIDENT_EVENT_ARCHIVE_ROOT_ENV_VAR,
 		);
 		expect(VITEST_ISOLATION_ENV_VAR_NAMES.runtimeProcessLogRootDir).toBe(RUNTIME_PROCESS_LOG_ROOT_DIR_ENV_VAR);
+		expect(VITEST_ISOLATION_ENV_VAR_NAMES.dispatchedWorkMonitoringStorageRoot).toBe(
+			DISPATCHED_WORK_MONITORING_STORAGE_ROOT_ENV,
+		);
+		expect(VITEST_ISOLATION_ENV_VAR_NAMES.dispatchedWorkMonitoringDisabled).toBe(
+			DISPATCHED_WORK_MONITORING_DISABLED_ENV,
+		);
 		expect(VITEST_ISOLATION_ENV_VAR_NAMES.unreadablePersistedStatePreservationRoot).toBe(
 			UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT_ENV_VAR,
 		);

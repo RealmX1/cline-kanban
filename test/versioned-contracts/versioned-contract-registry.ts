@@ -449,6 +449,24 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "PENDING_ITEM_FORMAT_VERSION",
+		sources: [
+			{
+				file: "src/dispatched-work-monitoring/pending-item.ts",
+				roots: ["PENDING_ITEM_FORMAT_VERSION", "pendingItemSchema"],
+			},
+			{ file: "src/dispatched-work-monitoring/monitoring-store.ts", roots: ["pendingItemsFileSchema"] },
+		],
+	},
+	{
+		versionConstant: "MONITORING_HEARTBEAT_FORMAT_VERSION",
+		sources: [{ file: "src/dispatched-work-monitoring/monitoring-store.ts", roots: ["monitoringHeartbeatSchema"] }],
+	},
+	{
+		versionConstant: "SCORECARD_FORMAT_VERSION",
+		sources: [{ file: "src/dispatched-work-monitoring/scorecard.ts", roots: ["monitoringScorecardSchema"] }],
+	},
+	{
 		versionConstant: "INCREMENTAL_LEDGER_SCHEMA_VERSION",
 		sources: [
 			{ file: "src/validation-cache/incremental-full-suite-ledger.ts", roots: ["incrementalFullSuiteLedgerSchema"] },

@@ -196,6 +196,79 @@
 			}
 		},
 		{
+			"includes": ["src/dispatched-work-monitoring/**/*.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["@clinebot/*", "@clinebot/*/**"],
+										"message": "Cline SDK 已退役，禁止重新引入其依赖。"
+									},
+									{
+										"group": [
+											"**/subscription-quota",
+											"**/subscription-quota/**",
+											"**/claude-account-usage-monitor",
+											"**/claude-account-usage-monitor/**",
+											"**/device-account-usage",
+											"**/device-account-usage-contract",
+											"**/quota-control-plane/**"
+										],
+										"message": "Quota-Blind 防线（f5026）：派出工作的监控产出的条目会被干活的 agent 读到，严禁导入任何额度或用量模块。"
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": [
+				"src/dispatched-work-monitoring/**/*.ts",
+				"!src/dispatched-work-monitoring/kanban-observation-adapter.ts",
+				"!src/dispatched-work-monitoring/monitoring-store.ts",
+				"!src/dispatched-work-monitoring/monitoring-service.ts"
+			],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["@clinebot/*", "@clinebot/*/**"],
+										"message": "Cline SDK 已退役，禁止重新引入其依赖。"
+									},
+									{
+										"group": [
+											"**/subscription-quota",
+											"**/subscription-quota/**",
+											"**/claude-account-usage-monitor",
+											"**/claude-account-usage-monitor/**",
+											"**/device-account-usage",
+											"**/device-account-usage-contract",
+											"**/quota-control-plane/**"
+										],
+										"message": "Quota-Blind 防线（f5026）：派出工作的监控产出的条目会被干活的 agent 读到，严禁导入任何额度或用量模块。"
+									},
+									{
+										"group": ["../**"],
+										"message": "监控的规则、归并、成绩单与循环只认 observation.ts 里的类型：读看板内部状态一律经 kanban-observation-adapter.ts，落盘经 monitoring-store.ts。"
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
 			"includes": ["web-ui/src/**/*.ts", "web-ui/src/**/*.tsx", "web-ui/tests/**/*.ts"],
 			"linter": {
 				"rules": {

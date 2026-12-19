@@ -63,6 +63,8 @@ If either is missing, ingest fails immediately with a clear stderr message and a
 | `KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR` | `~/.cline/kanban/diagnostic-event-journals` | 诊断 journal 根目录（`<channel>/<YYYY-MM-DD>[.N].jsonl`）。 |
 | `KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR` | `~/.cline/kanban/runtime-process-logs` | 运行时 stderr 镜像与 `fatal-reports/` 的目录。只有起服务的调用才写。`dev:full` 默认指向 `~/.cline/kanban-dev-full-isolated-runtime-process-logs`。 |
 | `KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT` | `~/.cline/kanban/task-incident-event-archive` | 任务告警与失败档案的根；设置后按 runtime home 再分一级目录。`dev:full` 默认指向 `~/.cline/kanban-dev-full-isolated-task-incident-event-archive`。 |
+| `KANBAN_DISPATCHED_WORK_MONITORING_STORAGE_ROOT` | `~/.cline/kanban/dispatched-work-monitoring` | 派出工作监控的条目、成绩单与心跳的根；设置后按 runtime home 再分一级目录。`dev:full` 默认指向 `~/.cline/kanban-dev-full-isolated-dispatched-work-monitoring`。见 `docs/dispatched-work-monitoring.md`。 |
+| `KANBAN_DISPATCHED_WORK_MONITORING_DISABLED` | 未设置 | 设为 `1` 时运行时不启动监控循环（总开关）。测试默认设为 `1`。 |
 | `KANBAN_UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT` | `~/.cline/kanban/unreadable-persisted-state-preservation` | fail-open store 读到解析不了的文件时，降级前另存原文的根目录（按原文件相对数据根的目录分层）。 |
 
 ## Agent terminal rendering
