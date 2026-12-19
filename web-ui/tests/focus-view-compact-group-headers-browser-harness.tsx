@@ -22,6 +22,7 @@ const { selectedScope } = presetViewingSystemViewPreferencesOfIsolatedBrowserHar
 });
 const usesGroupBoundaryFixtures = browserHarnessQueryParameters.has("group-boundary-fixtures");
 const usesFullToolbarControls = browserHarnessQueryParameters.has("toolbar-controls");
+const usesRunningToolFixture = browserHarnessQueryParameters.has("running-tool");
 const initialPanelWidth = Number(browserHarnessQueryParameters.get("panel-width") ?? "320");
 const board = createInitialBoardData();
 for (const column of board.columns) {
@@ -29,7 +30,9 @@ for (const column of board.columns) {
 		{ length: 20 },
 		(_, index): BoardCard => ({
 			id: `${column.id}-${index}`,
-			title: `验证任务 ${column.title} ${index}`,
+			title: usesRunningToolFixture && column.id === "in_progress" && index === 1
+				? "工具执行时保持标题单行，手动展开后允许长标题自然换行".repeat(3)
+				: `验证任务 ${column.title} ${index}`,
 			prompt: "验证紧凑分组标题和首张任务卡的滚动可见性。",
 			baseRef: "main",
 			agentId: "codex",
@@ -98,12 +101,28 @@ function Harness() {
 	const [panelWidth, setPanelWidth] = useState(initialPanelWidth);
 	const [actionResult, setActionResult] = useState("");
 	const [countIncrement, setCountIncrement] = useState(0);
+	const [toolRunning, setToolRunning] = useState(false);
+	const [interrupted, setInterrupted] = useState(false);
 	const projects = useMemo(
 		() => [
 			{
 				...project,
 				crossProjectTaskSwitcherEntries: [
-					...entries,
+					...entries.map((entry): RuntimeCrossProjectTaskSwitcherEntry => {
+						if (entry.taskId !== "in_progress-1") return entry;
+						if (interrupted) return { ...entry, turnOwner: "user", liveness: "interrupted", userTurnKind: "interrupted" };
+						if (!toolRunning) return entry;
+						return {
+							...entry,
+							activeBackgroundWork: {
+								runningTaskCount: 0,
+								runningSubagentCount: 0,
+								pendingInputCount: 0,
+								inFlightToolCallCount: 1,
+								hasLiveShellToolProcess: true,
+							},
+						};
+					}),
 					...entries
 						.filter((entry) => entry.columnId === "review")
 						.slice(0, countIncrement)
@@ -124,7 +143,7 @@ function Harness() {
 					]
 				: []),
 		],
-		[countIncrement],
+		[countIncrement, toolRunning, interrupted],
 	);
 	const viewingSystemModel = useViewingSystemModel({
 		isActive: true,
@@ -133,7 +152,8 @@ function Harness() {
 		notificationLogByWorkspaceId: {},
 		currentProjectId: project.id,
 	});
-	const selectedCard = board.columns.find((column) => column.id === "in_progress")!.cards[0]!;
+	// Stage 同时间按 taskId 排序，in_progress-10 紧跟工具状态切换行 in_progress-1。
+	const selectedCard = board.columns.find((column) => column.id === "in_progress")!.cards[usesRunningToolFixture ? 10 : 0]!;
 	const currentProjectTaskCards = {
 		currentProjectDisplayedBoard: board,
 		currentProjectTaskSessions: {},
@@ -172,6 +192,12 @@ function Harness() {
 						增加分组数量
 					</button>
 					<output aria-label="动作结果">{actionResult}</output>
+					{usesRunningToolFixture && (
+						<>
+							<button type="button" onClick={() => setToolRunning((running) => !running)}>切换工具执行</button>
+							<button type="button" onClick={() => setInterrupted((value) => !value)}>切换运行中断</button>
+						</>
+					)}
 				</div>
 				{browserHarnessQueryParameters.get("view") === "board" ? (
 					<ViewingSystemHomePage host={host} currentProjectTaskCards={currentProjectTaskCards} defaultAgentId="codex" />

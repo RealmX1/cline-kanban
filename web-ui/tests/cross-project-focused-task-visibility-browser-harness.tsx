@@ -101,6 +101,8 @@ function Harness() {
 	});
 	const crossProjectExcludeProjectIds = useMemo(() => new Set([hydratedProjectId]), [hydratedProjectId]);
 	const search = useTaskSpotlightSearchController({
+		projects, entriesInProjects: viewingSystemModel.entriesInProjects, localPersistentKanbanInstanceId: null,
+		peerClaimEvidence: { sourceKeys: new Set(), successors: new Map() },
 		board, currentProjectId: hydratedProjectId, currentProjectName: hydratedProjectId, currentProjectDefaultAgentId: "codex",
 		taskSessionSummariesByTaskId: {}, canOpen: true, crossProjectWorkspaceId: hydratedProjectId,
 		crossProjectExcludeProjectIds, onOpenTaskInProject: taskOpening.handleOpenTaskInProject,

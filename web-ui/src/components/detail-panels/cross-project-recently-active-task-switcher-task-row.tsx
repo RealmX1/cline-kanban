@@ -53,15 +53,22 @@ import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-
 
 function describeActiveLegalBackgroundWorkNotice(
 	entry: CrossProjectTaskSwitcherEntryInProject["entry"],
-): string | null {
+): { label: string; description: string } | null {
 	const bg = entry.activeBackgroundWork;
 	if (bg) {
-		if (bg.runningSubagentCount > 0) return `子代理运行中 (${bg.runningSubagentCount})`;
-		if (bg.runningTaskCount > 0) return `后台任务运行中 (${bg.runningTaskCount})`;
-		if (bg.hasLiveShellToolProcess || bg.inFlightToolCallCount > 0) return "命令/工具执行中";
-		if (bg.pendingInputCount > 0) return `排队消息待执行 (${bg.pendingInputCount})`;
+		if (bg.runningSubagentCount > 0)
+			return {
+				label: `子代理 ×${bg.runningSubagentCount}`,
+				description: `子代理运行中 (${bg.runningSubagentCount})`,
+			};
+		if (bg.runningTaskCount > 0)
+			return { label: `后台 ×${bg.runningTaskCount}`, description: `后台任务运行中 (${bg.runningTaskCount})` };
+		if (bg.hasLiveShellToolProcess || bg.inFlightToolCallCount > 0)
+			return { label: "工具执行中", description: "命令/工具执行中" };
+		if (bg.pendingInputCount > 0)
+			return { label: `排队 ×${bg.pendingInputCount}`, description: `排队消息待执行 (${bg.pendingInputCount})` };
 	}
-	if (entry.isParkedAwaitingDispatchedBackgroundWork) return "等待后台任务";
+	if (entry.isParkedAwaitingDispatchedBackgroundWork) return { label: "等待后台", description: "等待后台任务" };
 	return null;
 }
 
@@ -320,6 +327,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 						<button
 							type="button"
 							data-cross-project-task-switcher-compact-row-open-task=""
+							aria-description={legalBackgroundWorkNotice?.description}
 							aria-current={isFocused ? "true" : undefined}
 							className={cn(
 								"absolute inset-0 rounded-md focus-visible:outline-2 focus-visible:outline-accent",
@@ -349,7 +357,24 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								sectionId={sectionId}
 								promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 							/>
-							<CrossProjectTaskSwitcherRowAgentAndTitle agentId={entry.agentId} title={entry.title} />
+							<CrossProjectTaskSwitcherRowAgentAndTitle
+								agentId={entry.agentId}
+								title={entry.title}
+								trailingStatus={
+									legalBackgroundWorkNotice && (
+										<span
+											className={cn(
+												"pointer-events-auto max-w-[40%] select-none self-center truncate text-[10px] leading-snug text-status-blue",
+												isOutsideSectionsFocusedTaskCopy ? "cursor-default" : "cursor-pointer",
+											)}
+											data-task-card-legal-background-work-notice=""
+											title={`${legalBackgroundWorkNotice.description}，等待期间保持正常运行状态`}
+										>
+											{legalBackgroundWorkNotice.label}
+										</span>
+									)
+								}
+							/>
 						</div>
 						<div
 							data-task-card-status-notices=""
@@ -389,15 +414,6 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									title="超过 15 分钟无有效对话推进，且未观测到在途后台脚本、子代理或挂起任务，可能停滞或等待输入"
 								>
 									{`静默 ${formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs)}`}
-								</span>
-							) : null}
-							{legalBackgroundWorkNotice ? (
-								<span
-									className="shrink-0 text-status-blue"
-									data-task-card-legal-background-work-notice=""
-									title="代理正在合法等待后台命令、子代理或已派发外部任务，保持正常运行状态"
-								>
-									{legalBackgroundWorkNotice}
 								</span>
 							) : null}
 							{isEntryInterruptedMidWork ? (
