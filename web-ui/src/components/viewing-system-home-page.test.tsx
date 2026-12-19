@@ -397,7 +397,11 @@ describe("ViewingSystemHomePage", () => {
 				)
 				?.click(),
 		);
-		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith("project-b", "backlog-task");
+		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
+			"project-b",
+			"backlog-task",
+			NOW_MS - 60 * 60_000,
+		);
 		expect(host.onOpenTaskInProject).toHaveBeenCalledTimes(1);
 	});
 

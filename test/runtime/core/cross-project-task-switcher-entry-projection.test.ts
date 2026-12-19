@@ -390,6 +390,27 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 		expect(collect(makeBoard({ review: [makeCard("old")] }))).toEqual([]);
 	});
 
+	it("Backlog 启动声明独立于会话 Agent，跟随默认显式投影 null", () => {
+		const recent = { taskDescriptionLastUpdatedAt: NOW_MS };
+		const entries = collect(
+			makeBoard({
+				backlog: [makeCard("follow", recent), makeCard("fixed", { ...recent, agentId: "codex" })],
+				review: [makeCard("old", recent)],
+			}),
+			new Map([
+				["fixed", makeFacts({ hasPriorConversation: true })],
+				["follow", makeFacts()],
+			]),
+		);
+		expect(entries.find((entry) => entry.taskId === "follow")?.backlogTaskAgentId).toBeNull();
+		expect(entries.find((entry) => entry.taskId === "fixed")).toMatchObject({
+			backlogTaskAgentId: "codex",
+			backlogTaskHasLaunchHistory: true,
+			agentId: "claude",
+		});
+		expect(entries.find((entry) => entry.taskId === "old")).not.toHaveProperty("backlogTaskAgentId");
+	});
+
 	it("Description 刚编辑过 / 我刚打开过 / 对话刚推进过的卡进广播，并带上列与时间戳", () => {
 		const board = makeBoard({
 			backlog: [makeCard("edited", { taskDescriptionLastUpdatedAt: NOW_MS - DAY_MS })],

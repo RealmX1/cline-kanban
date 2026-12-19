@@ -43,7 +43,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 	onOpenRelationsVisualizationForTask?: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["onOpenRelationsVisualizationForTask"];
 	onRequestCreateRelatedTask?: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["onRequestCreateRelatedTask"];
 	onOpenTaskInProject: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["onOpenTaskInProject"];
-	onOpenBacklogTaskEditorInProject: (workspaceId: string, taskId: string) => void;
+	onOpenBacklogTaskEditorInProject: (workspaceId: string, taskId: string, createdAt?: number) => void;
 	onRequestCreateTaskInBoardScope: () => void;
 	onRequestPinCurrentProjectTaskToTaskPinboard: (taskId: string) => void;
 	onUnpinCurrentProjectTaskFromTaskPinboard: (taskId: string) => void;

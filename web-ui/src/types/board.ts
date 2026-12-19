@@ -71,6 +71,7 @@ export interface NewTaskFieldsForOwningPeerKanbanInstanceCreation {
 export const TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE = "task-id-to-be-assigned-by-owning-peer-instance";
 
 export interface TaskEditorSubmitOptions {
+	editDefaultAgentId?: RuntimeAgentId | null;
 	// 给了就只收集字段交给回调，不分配本机任务号、不改本页看板、不复位表单。
 	onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation?: (
 		fields: NewTaskFieldsForOwningPeerKanbanInstanceCreation,

@@ -12,7 +12,9 @@ import {
 	clearTaskEditDraft,
 	isTaskEditDraftEqualToTask,
 	readSavedTaskEditDraft,
+	restoreStartupSettings,
 	saveTaskEditDraft,
+	startupFieldsBeforeEdit,
 	type TaskEditDraft,
 	type TaskEditDraftFormValues,
 } from "@/hooks/task-edit-drafts";
@@ -298,6 +300,7 @@ export interface UseTaskEditorResult {
 	editTaskCodexReasoningEffortOverride: string | undefined;
 	setEditTaskCodexReasoningEffortOverride: Dispatch<SetStateAction<string | undefined>>;
 	editTaskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
+	editTaskAgentPermissionModeExplicitlySelected: boolean;
 	setEditTaskAgentPermissionMode: Dispatch<SetStateAction<RuntimeTaskAgentPermissionMode>>;
 	editTaskConversationMode: RuntimeTaskConversationMode;
 	setEditTaskConversationMode: Dispatch<SetStateAction<RuntimeTaskConversationMode>>;
@@ -388,7 +391,12 @@ export function useTaskEditor({
 		(workspaceId: string | null) => {
 			const sessionIdentity = taskEditorSessionIdentityRef.current;
 			setTaskEditorDefaultAgentIdAtSessionOpen(selectedAgentId);
-			if (!workspaceId || workspaceId === currentProjectId) return;
+			if (
+				!workspaceId ||
+				workspaceId === currentProjectId ||
+				looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)
+			)
+				return;
 			void fetchRuntimeConfig(workspaceId).then(
 				(config) => {
 					if (taskEditorSessionIdentityRef.current === sessionIdentity)
@@ -672,6 +680,11 @@ export function useTaskEditor({
 			return;
 		}
 		if (editTaskBranchOptionsForEditTarget.length === 0) return;
+		if (
+			editTaskTargetWorkspaceId === editTaskWorkspaceId &&
+			editingTaskCardInOtherProject?.taskCard.baseRef === editTaskBranchRef
+		)
+			return;
 		const isCurrentValid = editTaskBranchOptionsForEditTarget.some((option) => option.value === editTaskBranchRef);
 		if (isCurrentValid) {
 			return;
@@ -680,12 +693,17 @@ export function useTaskEditor({
 	}, [
 		editTaskBranchOptionsForEditTarget,
 		editTaskBranchRef,
+		editTaskTargetWorkspaceId,
+		editTaskWorkspaceId,
+		editingTaskCardInOtherProject,
 		editingTaskId,
 		resolvedDefaultEditTaskBranchRefForEditTarget,
 	]);
 
 	// 表单此刻的值，与「这次是用什么铺上去的」。两者都得能在渲染循环之外被读到：重铺的判据挂在草稿
 	// store 的订阅回调上，而那是 React 之外的调用；进依赖数组则会让订阅随每一次击键重挂一遍。
+	const [editTaskAgentPermissionModeExplicitlySelected, setEditTaskAgentPermissionModeExplicitlySelected] =
+		useState(false);
 	const editTaskFormValues: TaskEditDraftFormValues = {
 		taskTitleOverride: editTaskName,
 		taskDescription: editTaskDescription,
@@ -695,6 +713,7 @@ export function useTaskEditor({
 		startInPlanMode: editTaskStartInPlanMode,
 		taskConversationMode: editTaskConversationMode,
 		taskAgentPermissionMode: editTaskAgentPermissionMode,
+		taskAgentPermissionModeExplicitlySelected: editTaskAgentPermissionModeExplicitlySelected,
 		codexReasoningEffortOverride: editTaskCodexReasoningEffortOverride,
 		autoReviewEnabled: editTaskAutoReviewEnabled,
 		autoReviewMode: editTaskAutoReviewMode,
@@ -709,10 +728,10 @@ export function useTaskEditor({
 	const editTaskFormSeedRef = useRef<EditTaskFormSeed | null>(null);
 	// 铺表单那一刻的卡片本体：保存时只发与它不同的字段（见 task-editor-changed-task-card-field-value-patch.ts）。
 	const editTaskCardTheFormWasSeededFromRef = useRef<BoardCard | null>(null);
-	const editTaskAgentPermissionModeExplicitlySelectedRef = useRef(false);
+
 	const setEditTaskAgentPermissionModeFromUser = useCallback(
 		(value: SetStateAction<RuntimeTaskAgentPermissionMode>) => {
-			editTaskAgentPermissionModeExplicitlySelectedRef.current = true;
+			setEditTaskAgentPermissionModeExplicitlySelected(true);
 			setEditTaskAgentPermissionMode(value);
 		},
 		[],
@@ -820,6 +839,7 @@ export function useTaskEditor({
 				images: editTaskImages,
 				startInPlanMode: editTaskStartInPlanMode,
 				taskAgentPermissionMode: editTaskAgentPermissionMode,
+				taskAgentPermissionModeExplicitlySelected: editTaskAgentPermissionModeExplicitlySelected,
 				codexReasoningEffortOverride: editTaskCodexReasoningEffortOverride,
 				taskConversationMode: editTaskConversationMode,
 				autoReviewEnabled: editTaskAutoReviewEnabled,
@@ -834,11 +854,15 @@ export function useTaskEditor({
 				clearTaskEditDraft(editTaskWorkspaceId, editingTaskId);
 				return;
 			}
-			saveTaskEditDraft(editTaskWorkspaceId, {
-				...draft,
-				images: draft.images.map((image) => ({ ...image })),
-				savedAt: Date.now(),
-			});
+			saveTaskEditDraft(
+				editTaskWorkspaceId,
+				{
+					...draft,
+					images: draft.images.map((image) => ({ ...image })),
+					savedAt: Date.now(),
+				},
+				editTaskCardTheFormWasSeededFromRef.current,
+			);
 		},
 		TASK_EDIT_DRAFT_PERSIST_DEBOUNCE_MS,
 		[
@@ -848,6 +872,7 @@ export function useTaskEditor({
 			editTaskAgentId,
 			editTaskCodexReasoningEffortOverride,
 			editTaskAgentPermissionMode,
+			editTaskAgentPermissionModeExplicitlySelected,
 			editTaskConversationMode,
 			editTaskAutoReviewEnabled,
 			editTaskAutoReviewMode,
@@ -914,11 +939,15 @@ export function useTaskEditor({
 					workspaceId: editTaskWorkspaceId,
 					taskCard: { ...snapshot, title: editTaskName || snapshot.title },
 				});
-			saveTaskEditDraft(editTaskWorkspaceId, {
-				...editTaskFormValuesRef.current,
-				taskId: editingTaskId,
-				savedAt: Date.now(),
-			});
+			saveTaskEditDraft(
+				editTaskWorkspaceId,
+				{
+					...editTaskFormValuesRef.current,
+					taskId: editingTaskId,
+					savedAt: Date.now(),
+				},
+				editTaskCardTheFormWasSeededFromRef.current,
+			);
 		},
 		[
 			isTaskEditorOpeningRequestOnlyController,
@@ -1068,21 +1097,12 @@ export function useTaskEditor({
 					? task.images.map((image) => ({ ...image }))
 					: [],
 			startInPlanMode: savedDraft?.startInPlanMode ?? task.startInPlanMode,
-			codexReasoningEffortOverride: savedDraft
-				? savedDraft.codexReasoningEffortOverride
-				: task.codexReasoningEffortOverride,
+			...restoreStartupSettings(task, savedDraft, newTaskAgentPermissionModeByDefault),
 			taskConversationMode: savedDraft?.taskConversationMode ?? task.taskConversationMode ?? "operational",
-			taskAgentPermissionMode:
-				savedDraft?.taskAgentPermissionMode ?? task.taskAgentPermissionMode ?? newTaskAgentPermissionModeByDefault,
 			autoReviewEnabled: savedDraft?.autoReviewEnabled ?? task.autoReviewEnabled === true,
 			autoReviewMode: savedDraft?.autoReviewMode ?? resolveTaskAutoReviewMode(task.autoReviewMode),
 			branchRef: savedDraft?.branchRef ?? (task.baseRef || resolvedDefaultEditTaskBranchRefForEditTarget),
 			worktreeMode: savedDraft?.worktreeMode ?? task.worktreeMode ?? "branch",
-			agentId: savedDraft?.agentId ?? task.agentId,
-			terminalAgentModelOverrideSettings:
-				savedDraft?.terminalAgentModelOverrideSettings ?? task.terminalAgentModelOverrideSettings,
-			taskAgentSessionInitialization:
-				savedDraft?.taskAgentSessionInitialization ?? task.taskAgentSessionInitialization,
 		}),
 		[newTaskAgentPermissionModeByDefault, resolvedDefaultEditTaskBranchRefForEditTarget],
 	);
@@ -1093,7 +1113,9 @@ export function useTaskEditor({
 			// 记下这一铺用的是什么：迟到的服务端快照只有在表单仍与它逐字相等（＝用户还没动过）时才可以重铺。
 			editTaskFormSeedRef.current = { savedDraftSavedAt: savedDraft?.savedAt ?? null, formValues };
 			editTaskCardTheFormWasSeededFromRef.current = task;
-			editTaskAgentPermissionModeExplicitlySelectedRef.current = false;
+			setEditTaskAgentPermissionModeExplicitlySelected(
+				formValues.taskAgentPermissionModeExplicitlySelected === true,
+			);
 			setEditTaskName(formValues.taskTitleOverride ?? task.title);
 			setEditTaskDescription(formValues.taskDescription ?? "");
 			setEditBacklogTaskStartReadinessConditionsText(formValues.backlogTaskStartReadinessConditionsText ?? "");
@@ -1164,7 +1186,9 @@ export function useTaskEditor({
 		(workspaceId: string | null, task: BoardCard) => {
 			taskEditorSessionIdentityRef.current = Symbol("edit-task-editor-session");
 			setTaskEditorOpeningRequestIdentity(taskEditorSessionIdentityRef.current);
-			captureTaskEditorSessionDefaultAgentId(workspaceId);
+			if (isTaskEditorOpeningRequestOnlyController)
+				setTaskEditorDefaultAgentIdAtSessionOpen(workspaceId === currentProjectId ? selectedAgentId : null);
+			else captureTaskEditorSessionDefaultAgentId(workspaceId);
 			preservedTaskEditorSubmissionRef.current = null;
 			setTaskEditorSessionWorkspaceId(workspaceId);
 			setSelectedEditTaskTargetWorkspaceId(workspaceId);
@@ -1188,7 +1212,13 @@ export function useTaskEditor({
 			setEditTaskFormSeededFromSavedDraftAt(savedDraft?.savedAt ?? null);
 			applyEditTaskFormValuesFromTask(task, savedDraft);
 		},
-		[applyEditTaskFormValuesFromTask, captureTaskEditorSessionDefaultAgentId],
+		[
+			applyEditTaskFormValuesFromTask,
+			captureTaskEditorSessionDefaultAgentId,
+			isTaskEditorOpeningRequestOnlyController,
+			currentProjectId,
+			selectedAgentId,
+		],
 	);
 
 	const handleOpenEditTask = useCallback(
@@ -1315,9 +1345,10 @@ export function useTaskEditor({
 					: findEditingTaskCardWithBoardColumn(savedTaskId)?.card;
 			const prompt = (options?.promptOverride ?? editTaskPrompt).trim();
 			const allowsEmptyPrompt = doesTaskCardAllowEmptyPrompt({
-				agentId: editTaskAgentId ?? taskCreationDefaultAgentId,
+				agentId:
+					editTaskAgentId ??
+					(options?.editDefaultAgentId !== undefined ? options.editDefaultAgentId : taskEditorDefaultAgentId),
 				taskAgentSessionInitialization: editTaskAgentSessionInitialization,
-				independentTaskCreationProvenance: taskCardTheFormWasSeededFrom?.independentTaskCreationProvenance,
 			});
 			if (!prompt && !allowsEmptyPrompt) {
 				return null;
@@ -1345,7 +1376,7 @@ export function useTaskEditor({
 				images: editTaskImages,
 				startInPlanMode: editTaskStartInPlanMode,
 				taskAgentPermissionMode: editTaskAgentPermissionMode,
-				taskAgentPermissionModeExplicitlySelected: editTaskAgentPermissionModeExplicitlySelectedRef.current,
+				taskAgentPermissionModeExplicitlySelected: editTaskAgentPermissionModeExplicitlySelected,
 				codexReasoningEffortOverride: editTaskCodexReasoningEffortOverride,
 				taskConversationMode: editTaskConversationMode,
 				autoReviewEnabled: editTaskAutoReviewEnabled,
@@ -1370,26 +1401,31 @@ export function useTaskEditor({
 			clearTaskEditDraft(workspaceId, savedTaskId);
 
 			const keepSubmittedEditsAsTaskEditDraft = (): void => {
-				saveTaskEditDraft(physicalWorkspaceIdAfterSave, {
-					taskId: savedTaskId,
-					taskTitleOverride: submitted.taskTitleOverride,
-					taskDescription: submitted.taskDescription,
-					backlogTaskStartReadinessConditionsText: submitted.backlogTaskStartReadinessConditionsText,
-					prompt: submitted.prompt,
-					images: submitted.images.map((image) => ({ ...image })),
-					startInPlanMode: submitted.startInPlanMode,
-					taskAgentPermissionMode: submitted.taskAgentPermissionMode,
-					codexReasoningEffortOverride: submitted.codexReasoningEffortOverride,
-					taskConversationMode: submitted.taskConversationMode,
-					autoReviewEnabled: submitted.autoReviewEnabled,
-					autoReviewMode: submitted.autoReviewMode,
-					branchRef: submitted.baseRef,
-					worktreeMode: submitted.worktreeMode,
-					agentId: submitted.agentId,
-					terminalAgentModelOverrideSettings: submitted.terminalAgentModelOverrideSettings,
-					taskAgentSessionInitialization: submitted.taskAgentSessionInitialization,
-					savedAt: Date.now(),
-				});
+				saveTaskEditDraft(
+					physicalWorkspaceIdAfterSave,
+					{
+						taskId: savedTaskId,
+						taskTitleOverride: submitted.taskTitleOverride,
+						taskDescription: submitted.taskDescription,
+						backlogTaskStartReadinessConditionsText: submitted.backlogTaskStartReadinessConditionsText,
+						prompt: submitted.prompt,
+						images: submitted.images.map((image) => ({ ...image })),
+						startInPlanMode: submitted.startInPlanMode,
+						taskAgentPermissionMode: submitted.taskAgentPermissionMode,
+						taskAgentPermissionModeExplicitlySelected: submitted.taskAgentPermissionModeExplicitlySelected,
+						codexReasoningEffortOverride: submitted.codexReasoningEffortOverride,
+						taskConversationMode: submitted.taskConversationMode,
+						autoReviewEnabled: submitted.autoReviewEnabled,
+						autoReviewMode: submitted.autoReviewMode,
+						branchRef: submitted.baseRef,
+						worktreeMode: submitted.worktreeMode,
+						agentId: submitted.agentId,
+						terminalAgentModelOverrideSettings: submitted.terminalAgentModelOverrideSettings,
+						taskAgentSessionInitialization: submitted.taskAgentSessionInitialization,
+						savedAt: Date.now(),
+					},
+					taskCardTheFormWasSeededFrom,
+				);
 			};
 			const bindPreservedEditorToPersistedTask = (taskCard: BoardCard): void => {
 				if (!options?.preserveFormUntilCreationConfirmed || !isSubmittedEditorSessionStillOpen()) return;
@@ -1425,6 +1461,13 @@ export function useTaskEditor({
 					expectedTaskIncarnationCreatedAtEpochMs: taskCardTheFormWasSeededFrom?.createdAt,
 					taskId: savedTaskId,
 					taskCardFieldValuePatch,
+					expectedStartupFields:
+						taskCardTheFormWasSeededFrom &&
+						(taskCardFieldValuePatch.taskAgentSessionInitialization === null ||
+							taskCardFieldValuePatch.terminalAgentModelOverrideSettings === null ||
+							taskCardFieldValuePatch.codexReasoningEffortOverride === null)
+							? startupFieldsBeforeEdit(taskCardTheFormWasSeededFrom, submitted)
+							: undefined,
 					...(isEditedTaskCardInOtherProject
 						? {}
 						: {
@@ -1525,9 +1568,11 @@ export function useTaskEditor({
 			};
 		},
 		[
+			taskEditorDefaultAgentId,
 			editTaskAgentId,
 			editTaskCodexReasoningEffortOverride,
 			editTaskAgentPermissionMode,
+			editTaskAgentPermissionModeExplicitlySelected,
 			editTaskConversationMode,
 			editTaskAutoReviewEnabled,
 			editTaskAutoReviewMode,
@@ -2484,6 +2529,7 @@ export function useTaskEditor({
 		setEditTaskStartInPlanMode,
 		editTaskCodexReasoningEffortOverride,
 		editTaskAgentPermissionMode,
+		editTaskAgentPermissionModeExplicitlySelected,
 		setEditTaskAgentPermissionMode: setEditTaskAgentPermissionModeFromUser,
 		setEditTaskCodexReasoningEffortOverride,
 		editTaskConversationMode,

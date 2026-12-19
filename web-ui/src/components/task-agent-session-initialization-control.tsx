@@ -94,6 +94,7 @@ export function TaskAgentSessionInitializationControl({
 	workspaceId,
 	value,
 	onChange,
+	preserveIncompatibleBinding = false,
 	onAgentIdChange,
 	onHasPendingReuseModeSelectionChange,
 	onIncompleteSessionInitializationReasonChange,
@@ -105,6 +106,7 @@ export function TaskAgentSessionInitializationControl({
 	workspaceId: string | null;
 	value: RuntimeTaskAgentSessionInitialization | undefined;
 	onChange: (value: RuntimeTaskAgentSessionInitialization | undefined) => void;
+	preserveIncompatibleBinding?: boolean;
 	onAgentIdChange: (value: RuntimeAgentId | undefined) => void;
 	// 用户已填入有效 Session ID 但关闭弹窗尚未选定 Resume/Fork 时通知宿主表单。
 	onHasPendingReuseModeSelectionChange?: (hasPendingSelection: boolean) => void;
@@ -190,14 +192,14 @@ export function TaskAgentSessionInitializationControl({
 			}
 		}
 		// 仅在有效 Agent 已知且与已有会话初始化不匹配时清理；旧远端未通告默认 Agent（effectiveAgentId 为空）时不误清已保存配置。
-		if (value && effectiveAgentId && value.sourceAgentId !== effectiveAgentId) {
+		if (!preserveIncompatibleBinding && value && effectiveAgentId && value.sourceAgentId !== effectiveAgentId) {
 			onChange(undefined);
 			setSessionIdInputValue("");
 			setPendingSessionCandidate(null);
 			setReuseModeDialogState({ open: false, origin: "new_session_selection" });
 			setShowValidationError(false);
 		}
-	}, [effectiveAgentId, onChange, value]);
+	}, [effectiveAgentId, onChange, value, preserveIncompatibleBinding]);
 
 	const trimmedSessionIdInput = sessionIdInputValue.trim();
 	const hasInvalidSessionId = trimmedSessionIdInput.length > 0 && !SESSION_UUID_PATTERN.test(trimmedSessionIdInput);

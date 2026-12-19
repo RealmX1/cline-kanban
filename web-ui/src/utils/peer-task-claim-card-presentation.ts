@@ -17,6 +17,21 @@ import type { BoardCard, BoardData } from "@/types";
 // src/core/peer-task-claim-contract.ts：A 上 releasing（requested／frozen 时被围栏，released 是已迁出的墓碑卡），
 // B 上 claimed（awaiting_source_release 时被围栏）或 copied（复制为独立新任务，可执行）。
 
+// 已建任务只要求操作权限，所属设备的「接收新任务」开关不参与。
+export function canOperateProjectTasks(
+	workspaceId: string,
+	project: RuntimeProjectSummary | null | undefined,
+): boolean {
+	const owner = project?.owningPeerKanbanInstance;
+	if (project && project.availability.status !== "available") return false;
+	if (!owner) return !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
+	return (
+		owner.reachabilityStatus === "reachable" &&
+		(owner.grantedPermissionLevel === "operate" || owner.grantedPermissionLevel === "act_as_user") &&
+		owner.peerProtocolVersionCompatible !== false
+	);
+}
+
 type CardWithTransfer = Pick<BoardCard, "taskPeerInstanceOwnershipTransfer">;
 
 export type ClaimedOrCopiedTaskPeerInstanceOwnershipTransfer = Extract<

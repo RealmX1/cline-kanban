@@ -2705,7 +2705,16 @@ export const runtimeTaskCardFieldUpdateSchema = z.discriminatedUnion("taskCardFi
 ]);
 export type RuntimeTaskCardFieldUpdate = z.infer<typeof runtimeTaskCardFieldUpdateSchema>;
 
+// 只记录编辑器改过的启动字段。null 表示铺表单时没有覆盖值，清除前用原值复核并发修改。
+const taskStartupFieldsBeforeEditSchema = runtimeTaskCardFieldValuePatchSchema.pick({
+	agentId: true,
+	codexReasoningEffortOverride: true,
+	terminalAgentModelOverrideSettings: true,
+	taskAgentSessionInitialization: true,
+});
+
 export const runtimeTaskCardActionUpdateFieldValuesRequestSchema = z.object({
+	expectedStartupFields: taskStartupFieldsBeforeEditSchema.optional(),
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
 	taskCardFieldUpdate: runtimeTaskCardFieldUpdateSchema,
@@ -2825,6 +2834,9 @@ export const runtimeOwnedBackgroundWorkWaitingStatusSchema = z.enum([
 export type RuntimeOwnedBackgroundWorkWaitingStatus = z.infer<typeof runtimeOwnedBackgroundWorkWaitingStatusSchema>;
 
 export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskDetailSchema.extend({
+	// 仅 Backlog 原卡声明。null 跟随所属设备默认，旧实例缺字段时不可借用会话 Agent 猜测。
+	backlogTaskAgentId: runtimeAgentIdSchema.nullable().optional(),
+	backlogTaskHasLaunchHistory: z.boolean().optional(),
 	taskEditorCreationAgentStartupProgress: taskEditorCreationSubmissionStatusSchema.optional(),
 	// ACP 准备摘要的 startedAt 只是连接尝试时刻；没有进程、原生会话或语义活动时仍属启动准备。
 	agentSessionHasNoEstablishedAcpConnection: z.boolean().optional(),
@@ -7041,6 +7053,8 @@ export const runtimeTaskEditDraftSchema = z.object({
 	taskConversationMode: runtimeTaskConversationModeSchema.optional(),
 	startInPlanMode: z.boolean(),
 	taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema.optional(),
+	taskAgentPermissionModeExplicitlySelected: z.boolean().optional(),
+	startupFieldsBeforeEdit: taskStartupFieldsBeforeEditSchema.optional(),
 	autoReviewEnabled: z.boolean(),
 	autoReviewMode: runtimeTaskAutoReviewModeSchema,
 	branchRef: z.string(),

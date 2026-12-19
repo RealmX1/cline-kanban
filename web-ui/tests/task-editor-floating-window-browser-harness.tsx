@@ -8,7 +8,7 @@ import { TaskEditorDialog } from "../src/components/task-editor-dialog";
 import { TaskProjectAssignmentPreflightHost } from "../src/components/task-project-assignment-preflight-host";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { startLoadingUserInterfacePreferencesSharedAcrossBrowserOrigins } from "../src/runtime/user-interface-preferences-shared-across-browser-origins-store";
-import type { RuntimeTaskTerminalAgentModelOverrideSettings } from "../src/runtime/types";
+import type { RuntimeAgentId, RuntimeTaskTerminalAgentModelOverrideSettings } from "../src/runtime/types";
 import "../src/styles/globals.css";
 
 startLoadingUserInterfacePreferencesSharedAcrossBrowserOrigins();
@@ -19,6 +19,7 @@ function Harness() {
 	const [prompt,setPrompt] = useState("实现任务编辑器的共享草稿与非模态交互");
 	const [taskDescription,setTaskDescription] = useState("");
 	const [plan,setPlan] = useState(true);
+	const [agentId, setAgentId] = useState<RuntimeAgentId | undefined>("codex");
 	const [backgroundClicks,setBackgroundClicks] = useState(0);
 	const [reasoningEffort, setReasoningEffort] = useState<string | undefined>();
 	const [modelOverride, setModelOverride] = useState<RuntimeTaskTerminalAgentModelOverrideSettings | undefined>();
@@ -38,7 +39,7 @@ function Harness() {
 			taskConversationMode="operational" onTaskConversationModeChange={() => {}} autoReviewEnabled={false} onAutoReviewEnabledChange={() => {}} autoReviewMode="commit" onAutoReviewModeChange={() => {}}
 			taskEditorMode={new URLSearchParams(location.search).get("mode") === "edit" ? "edit" : "create"} editingTaskId={new URLSearchParams(location.search).get("mode") === "edit" ? "ed150" : null}
  workspaceId="isolated-task-editor-project" branchRef="main" branchOptions={[{value:"main",label:"main"}]} onBranchRefChange={() => {}} worktreeMode="branch" onWorktreeModeChange={() => {}}
-			agents={[]} agentId="codex" onAgentIdChange={() => {}} onClineSettingsChange={() => {}} defaultAgentId="codex" taskCreationTargetProjectField={{taskCreationTargetProjectFieldPresentation:"target_project_selectable_in_board_scope",selectedTargetWorkspaceId:"isolated-task-editor-project",selectableProjects:[{workspaceId:"isolated-task-editor-project",projectName:"隔离测试项目"}],onSelectTargetWorkspaceId:() => {}}}
+			agents={[]} agentId={agentId} onAgentIdChange={setAgentId} onClineSettingsChange={() => {}} defaultAgentId="codex" taskCreationTargetProjectField={{taskCreationTargetProjectFieldPresentation:"target_project_selectable_in_board_scope",selectedTargetWorkspaceId:"isolated-task-editor-project",selectableProjects:[{workspaceId:"isolated-task-editor-project",projectName:"隔离测试项目"}],onSelectTargetWorkspaceId:() => {}}}
 		/>
 	</main></TooltipProvider>;
 }

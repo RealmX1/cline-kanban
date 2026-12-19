@@ -19,7 +19,7 @@ const task = {
 	updatedAt: 123,
 };
 const focusedTask = { ...task, id: "foc01", title: "始终保留的 Focus 任务" };
-const crossProjectBacklogTask = { ...task, title: "跨项目待办任务", createdAt: 456 };
+const crossProjectBacklogTask = { ...task, agentId: "claude" as const, title: "跨项目待办任务", createdAt: 456 };
 function runtimeConfig(workspaceId: string): RuntimeConfigResponse {
 	const selectedAgentId = workspaceId === backgroundProjectId ? "claude" : "codex";
 	return {
@@ -124,6 +124,7 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 	const requests: Array<{ procedure: string; workspaceId: string; input: unknown }> = [];
 	let savedSettingPresentationPreferences: Record<string, string> = {};
 	let allocatedTaskIdSequence = 0;
+	const savedPatches = new Map<string, Record<string, unknown>>();
 	page.on("pageerror", (error) => {
 		errors.push(error.message);
 		console.error("隔离 App 页面错误：", error.stack);
@@ -164,6 +165,7 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 			title: card.title,
 			createdAt: card.createdAt,
 			agentId: "codex",
+			backlogTaskAgentId: id === sourceProjectId ? null : "claude",
 			columnId: "backlog",
 			turnOwner: "user",
 			liveness: "none",
@@ -227,8 +229,14 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 					column.cards.some((card) => card.id === input.taskId),
 				);
 				const card = column?.cards.find((card) => card.id === input.taskId);
+				const key = JSON.stringify([workspaceId, input.taskId]);
+				if (procedure === "taskCardAction.updateTaskCardFieldValues")
+					savedPatches.set(key, {
+						...savedPatches.get(key),
+						...input.taskCardFieldUpdate.taskCardFieldValuePatch,
+					});
 				const snapshot = {
-					taskCard: { ...card, ...input.taskCardFieldUpdate?.taskCardFieldValuePatch },
+					taskCard: { ...card, ...savedPatches.get(key) },
 					boardColumnIdContainingTaskCard: column?.id,
 					taskSessionSummaryLiveInRuntimeProcessMemory: null,
 					taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
@@ -237,6 +245,16 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 					procedure === "taskCardAction.updateTaskCardFieldValues"
 						? { taskCardSnapshotAfterAction: snapshot }
 						: { taskCardLookupOutcome: "task_card_found_on_workspace_board", taskCardSnapshot: snapshot };
+			} else if (procedure === "taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress") {
+				value = {
+					agentSessionStartOutcome: "agent_session_started",
+					taskCardSnapshotAfterAction: {
+						taskCard: {
+							...crossProjectBacklogTask,
+							...savedPatches.get(JSON.stringify([workspaceId, input.taskId])),
+						},
+					},
+				};
 			} else if (procedure === "projects.getAllProjectsTaskSearchIndex")
 				value = {
 					projects: [
@@ -425,6 +443,28 @@ async function keepRowExpandedInList(row: Locator) {
 	await (await taskCardActionToolbar(row)).getByRole("button", { name: "Keep expanded in list", exact: true }).click();
 }
 
+test("浮窗跟随原项目更新的默认 Agent，固定同款后保留选择", async ({ page }) => {
+	await openRealApp(page);
+	await page.locator('[data-cross-project-task-switcher-task-id="editor-navigation-task"]').first().click();
+	const picker = page.getByRole("group", { name: "启动 Agent", exact: true });
+	await expect(picker.getByRole("button", { name: "跟随默认 · Codex" })).toHaveAttribute("aria-pressed", "true");
+	let next = "claude";
+	await page.route("**/api/trpc/runtime.getConfig*", async (route) => {
+		const data = { ...runtimeConfig(sourceProjectId), selectedAgentId: next };
+		const response = { result: { data } };
+		await route.fulfill({
+			json: new URL(route.request().url()).searchParams.get("batch") === "1" ? [response] : response,
+		});
+	});
+	await page.evaluate(() => window.dispatchEvent(new Event("kanban-default-agent-changed")));
+	await expect(picker.getByRole("button", { name: "跟随默认 · Claude" })).toHaveAttribute("aria-pressed", "true");
+	await picker.getByRole("button", { name: "固定 · Claude" }).click();
+	next = "codex";
+	await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+	await expect(picker.getByRole("button", { name: "跟随默认 · Codex" })).toHaveAttribute("aria-pressed", "false");
+	await expect(picker.getByRole("button", { name: "固定 · Claude" })).toHaveAttribute("aria-pressed", "true");
+});
+
 for (const width of [320, 390, 1440]) {
 	test(`${width}px 真实 App 项目入口从全局顶栏移至会话工具栏，收窄范围保留原终端`, async ({ page }) => {
 		await page.setViewportSize({ width, height: 900 });
@@ -479,7 +519,8 @@ for (const action of ["创建任务", "创建并启动"] as const) {
 		await expect(dialog.getByRole("switch", { name: "连续创建", exact: true })).not.toBeChecked();
 		await dialog.getByRole("button", { name: action, exact: true }).click();
 		await expect.poll(() => pendingCreationCount).toBe(1);
-		await expect(dialog.getByRole("textbox", { name: "任务正文", exact: true })).toHaveValue(prompt);
+		// 保存时窗口自动收起，正文节点仍须保留输入。
+		await expect(dialog.locator('textarea[aria-label="任务正文"]')).toHaveValue(prompt);
 		releaseCreationConfirmation();
 		await expect(dialog).toHaveCount(0);
 		expect(fixture.requests.filter((request) => request.procedure === "taskEditorCreation.submit")).toHaveLength(1);
@@ -549,9 +590,12 @@ for (const kind of ["create", "edit"] as const) {
 			await expect(dialog.locator('[data-testid="task-creation-target-project-field"]')).toContainText(
 				"编辑来源项目",
 			);
-			await dialog.getByRole("button", { name: /^Agent：/ }).click();
+			if (kind === "create") await dialog.getByRole("button", { name: /^Agent：/ }).click();
 			await expect(
-				dialog.getByRole("button", { name: "OpenAI Codex (default agent)", exact: true }),
+				dialog.getByRole("button", {
+					name: kind === "create" ? "OpenAI Codex (default agent)" : "跟随默认 · Codex",
+					exact: true,
+				}),
 			).toHaveAttribute("aria-pressed", "true");
 			if (kind === "create") {
 				const collapsedModelSettings = dialog.getByRole("button", { name: /^模型与参数：/ });
@@ -616,6 +660,19 @@ for (const width of [1440, 390]) {
 				await expect(page).toHaveURL(sourceUrl);
 				await openEditor();
 				await expect(editor).toBeVisible();
+				await expect(
+					editor.getByRole("button", {
+						name: target === "current-project" ? "跟随默认 · Codex" : "跟随默认 · Claude",
+						exact: true,
+					}),
+				).toBeVisible();
+				await expect(
+					editor.getByRole("button", {
+						name: target === "current-project" ? "跟随默认 · Codex" : "固定 · Claude",
+						exact: true,
+					}),
+				).toHaveAttribute("aria-pressed", "true");
+				await editor.getByRole("button", { name: "固定 · Codex", exact: true }).click();
 				await editor.getByRole("textbox", { name: "任务名称（可选）", exact: true }).fill("原地编辑保存的名称");
 				await editor.getByRole("button", { name: "保存更改", exact: true }).click();
 				await expect(editor).toBeHidden();
@@ -626,9 +683,33 @@ for (const width of [1440, 390]) {
 						workspaceId,
 						input: expect.objectContaining({
 							expectedTaskIncarnationCreatedAtEpochMs: target === "current-project" ? 123 : 456,
+							taskCardFieldUpdate: expect.objectContaining({
+								taskCardFieldValuePatch: expect.objectContaining({ agentId: "codex" }),
+							}),
 						}),
 					}),
 				);
+				const update = fixture.requests.find(
+					({ procedure }) => procedure === "taskCardAction.updateTaskCardFieldValues",
+				);
+				expect(JSON.stringify(update?.input)).not.toContain("taskAgentPermissionMode");
+				if (entry === "list" && target === "other-project") {
+					await openEditor();
+					await expect(editor.getByRole("button", { name: "固定 · Codex", exact: true })).toHaveAttribute(
+						"aria-pressed",
+						"true",
+					);
+					await expect(editor.getByRole("textbox", { name: "任务正文", exact: true })).toHaveValue(task.prompt);
+					await editor.getByRole("button", { name: "保存并启动", exact: true }).click();
+					await expect(editor).toBeHidden();
+					expect(fixture.requests).toContainEqual(
+						expect.objectContaining({
+							procedure: "taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress",
+							workspaceId,
+							input: expect.objectContaining({ taskId: task.id, expectedTaskIncarnationCreatedAtEpochMs: 456 }),
+						}),
+					);
+				}
 				expect(await terminal?.evaluate((element) => element.isConnected)).toBe(true);
 				expect(fixture.terminalConnectionCount()).toBe(initialConnections);
 				expect(fixture.errors).toEqual([]);

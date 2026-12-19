@@ -346,6 +346,181 @@ describe("TaskEditorDialog interactions", () => {
 		});
 	}
 
+	it.each(["fork_existing_session", "resume_existing_session"] as const)(
+		"编辑时切换 Agent 先确认模型、推理档和 %s，取消不改草稿",
+		async (mode) => {
+			const sourceSessionId = "11111111-2222-4333-8444-555555555555";
+			const onAgentIdChange = vi.fn();
+			const onTerminalAgentModelOverrideSettingsChange = vi.fn();
+			const onCodexReasoningEffortOverrideChange = vi.fn();
+			const onTaskAgentSessionInitializationChange = vi.fn();
+			const props = makeProps({
+				taskEditorMode: "edit",
+				editingTaskId: "abcde",
+				agentId: "codex",
+				defaultAgentId: "codex",
+				onAgentIdChange,
+				terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "chosen-model" },
+				onTerminalAgentModelOverrideSettingsChange,
+				codexReasoningEffortOverride: "high",
+				onCodexReasoningEffortOverrideChange,
+				taskAgentSessionInitialization: { sourceAgentId: "codex", sourceSessionId, sourceSessionReuseMode: mode },
+				onTaskAgentSessionInitializationChange,
+			});
+			await render(props);
+			const click = async (label: string) => act(async () => findButtonByText(label)!.click());
+			await render({ ...props, agentId: undefined, defaultAgentId: "claude", onCreateAndStart: vi.fn(() => null) });
+			expect(findButtonByText("保存并启动")?.disabled).toBe(true);
+			await click("核对不兼容设置");
+			await click("取消");
+			expect(onTaskAgentSessionInitializationChange).not.toHaveBeenCalled();
+			await render(props);
+			await click("跟随默认 · Codex");
+			expect(onAgentIdChange).toHaveBeenCalledWith(undefined);
+			onAgentIdChange.mockClear();
+			await click("固定 · Claude");
+			const confirmation = document.querySelector('[role="alertdialog"]');
+			for (const value of [
+				"chosen-model",
+				"high",
+				sourceSessionId,
+				mode === "fork_existing_session" ? "Fork" : "Resume",
+			])
+				expect(confirmation?.textContent).toContain(value);
+			await click("取消");
+			for (const change of [
+				onAgentIdChange,
+				onTerminalAgentModelOverrideSettingsChange,
+				onCodexReasoningEffortOverrideChange,
+				onTaskAgentSessionInitializationChange,
+			])
+				expect(change).not.toHaveBeenCalled();
+			await click("固定 · Claude");
+			await click("清除并切换");
+			expect(onAgentIdChange).toHaveBeenCalledWith("claude");
+			expect(onTerminalAgentModelOverrideSettingsChange).toHaveBeenCalledWith(undefined, {
+				rememberSelectionForFutureCreateTasks: false,
+			});
+			expect(onCodexReasoningEffortOverrideChange).toHaveBeenCalledWith(undefined);
+			expect(onTaskAgentSessionInitializationChange).toHaveBeenCalledWith(undefined);
+			await render({
+				...props,
+				agentId: "claude",
+				editingTaskSnapshot: {
+					id: "abcde",
+					title: "独立卡",
+					prompt: "",
+					baseRef: "main",
+					createdAt: 1,
+					updatedAt: 1,
+					startInPlanMode: false,
+					taskAgentSessionInitialization: props.taskAgentSessionInitialization,
+					independentTaskCreationProvenance: {
+						creationRequestId: sourceSessionId,
+						sourceWorkspaceId: "workspace",
+						sourceTaskId: "source",
+						sourceTaskConversationSessionId: "source",
+						sourceNativeSessionId: sourceSessionId,
+						sourceContextCapturedAt: 1,
+						contextInheritance: "fork_source_conversation",
+						worktreeSource: "local_main_after_source_task_landed",
+						contextArtifactDirectory: "/isolated",
+					},
+				},
+				terminalAgentModelOverrideSettings: undefined,
+				codexReasoningEffortOverride: undefined,
+				taskAgentSessionInitialization: undefined,
+			});
+			expect(document.body.textContent).toContain("请填写任务正文");
+			expect(findButtonByText("保存更改")?.disabled).toBe(true);
+		},
+	);
+
+	it("远端默认未知不清配置，已证实冲突才提示，撤权和断连禁止保存与启动", async () => {
+		const workspaceId = "bbbbbbbbbbbb~proj";
+		const props = makeProps({
+			workspaceId,
+			taskEditorMode: "edit",
+			editingTaskId: "abcde",
+			prompt: "试验",
+			defaultAgentId: "codex",
+			terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "chosen-model" },
+			codexReasoningEffortOverride: "high",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "codex",
+				sourceSessionId: "11111111-2222-4333-8444-555555555555",
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+			onTerminalAgentModelOverrideSettingsChange: vi.fn(),
+			onCodexReasoningEffortOverrideChange: vi.fn(),
+			onTaskAgentSessionInitializationChange: vi.fn(),
+			onAgentIdChange: vi.fn(),
+			onCreateAndStart: vi.fn(() => null),
+		});
+		const show = async (status: "unknown" | "online" | "read" | "offline", agentId?: RuntimeAgentId) => {
+			const project: RuntimeProjectSummary = {
+				id: workspaceId,
+				name: "project",
+				path: "/some/project",
+				taskCounts: { backlog: 1, in_progress: 0, review: 0, validation: 0, trash: 0 },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+				availability: { status: "available" },
+				owningPeerKanbanInstance: {
+					persistentKanbanInstanceId: "bbbbbbbbbbbb",
+					displayName: "WSA",
+					reachabilityStatus: status === "offline" ? "unreachable" : "reachable",
+					lastSuccessfulReadAtEpochMs: 1,
+					grantedPermissionLevel: status === "read" ? "read" : "operate",
+					acceptsNewTasksFromPeerInstances: false,
+					peerProtocolVersionCompatible: true,
+					defaultAgentId: status === "unknown" ? null : "claude",
+					installedAgentIds: ["claude"],
+				},
+			};
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<TaskCreationTargetLiveAvailabilityProvider projects={[project]}>
+							<TaskEditorDialog {...props} agentId={agentId} />
+						</TaskCreationTargetLiveAvailabilityProvider>
+					</TooltipProvider>,
+				),
+			);
+		};
+		const summary = () => document.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent;
+		await show("unknown", "codex");
+		await act(async () => findButtonByText("跟随默认 · 未知")!.click());
+		expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+		expect(props.onAgentIdChange).toHaveBeenCalledWith(undefined);
+		await show("unknown");
+		expect(summary()).toBe("默认 · 未知");
+		expect(findButtonByText("核对不兼容设置")).toBeUndefined();
+		await show("online");
+		expect(summary()).toBe("默认 · Claude");
+		expect(findButtonByText("核对不兼容设置")).toBeDefined();
+		await show("online", "codex");
+		await act(async () => findButtonByText("跟随默认 · Claude")!.click());
+		expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("chosen-model");
+		// 确认过程中所属设备撤回默认值，不能继续使用上一次的清除确认。
+		await show("unknown", "codex");
+		expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+		await show("online", "codex");
+		expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+		expect(props.onAgentIdChange).toHaveBeenCalledTimes(1);
+		expect(props.onTerminalAgentModelOverrideSettingsChange).not.toHaveBeenCalled();
+		expect(props.onCodexReasoningEffortOverrideChange).not.toHaveBeenCalled();
+		expect(props.onTaskAgentSessionInitializationChange).not.toHaveBeenCalled();
+		expect(summary()).toBe("固定 · Codex");
+		expect(document.body.textContent).toContain("未检测到");
+		for (const blocked of ["read", "offline"] as const) {
+			await show(blocked);
+			expect(summary()).toBeUndefined();
+			expect(findButtonByText("保存更改")?.disabled).toBe(true);
+			expect(findButtonByText("保存并启动")).toBeUndefined();
+		}
+	});
+
 	it.each(["create", "edit"] as const)(
 		"%s 从读取附件起禁用所有提交入口，完成后提交最新正文",
 		async (taskEditorMode) => {

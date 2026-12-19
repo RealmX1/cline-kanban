@@ -1,5 +1,5 @@
 import { isRuntimeAgentSessionSummaryRenderedAsConversationPanel } from "@runtime-agent-catalog";
-import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
+import { isTaskCardMainSessionNeverSuccessfullyLaunched } from "@runtime-session-activity";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { showAppToast } from "@/components/app-toaster";
 import {
@@ -13,6 +13,7 @@ import { findCardSelection } from "@/state/board-state";
 import { writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab } from "@/stores/workspace-metadata-probe-scope-declaration-inputs-of-browser-tab-store";
 import { ensurePersistentTerminal } from "@/terminal/persistent-terminal-manager";
 import type { BoardCard, BoardData } from "@/types";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 
 export type CrossProjectTaskOpenResult =
 	| { outcome: "opened" }
@@ -55,7 +56,12 @@ function awaitedTaskOpenMatchesRevealedEditor(
 // 打开 Backlog 卡时进编辑器还是详情：搁置的卡、已迁出的只读墓碑卡都打开详情（同统一任务视图的行点击判据）。
 // 由接续卡推断出、卡上还没写 released 的来源卡由调用方以 read_only_task_detail 意图标明。
 function isBacklogTaskCardOpenedInEditor(columnId: string, card: BoardCard): boolean {
-	return columnId === "backlog" && !card.taskShelvingState?.isShelved && !isTaskCardMovedOutToPeerInstance(card);
+	return (
+		columnId === "backlog" &&
+		!card.taskShelvingState?.isShelved &&
+		!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card) &&
+		isTaskCardMainSessionNeverSuccessfullyLaunched(card, null)
+	);
 }
 
 export interface PendingCrossProjectTaskOpen {
@@ -102,6 +108,7 @@ export function useCrossProjectTaskOpenInProject({
 	onOrdinaryTaskOpenRequested,
 	floatingFormWindowHost,
 	isTaskCardShownOnlyAsMovedOutToPeerInstance,
+	canEditBacklogTask,
 	canPrewarmTerminalForProject,
 }: {
 	board: BoardData;
@@ -121,6 +128,7 @@ export function useCrossProjectTaskOpenInProject({
 	// 只以「已迁出」出现的来源卡（由接续卡推断、卡上还没写 released）：从任何入口打开都是只读详情。
 	isTaskCardShownOnlyAsMovedOutToPeerInstance?: (workspaceId: string, card: BoardCard) => boolean;
 	// 判断是否允许对目标项目预热终端 WS（远端项目仅在线且具备 act_as_user 权限时允许预热）。
+	canEditBacklogTask?: (workspaceId: string, card: BoardCard) => boolean;
 	canPrewarmTerminalForProject?: (repoId: string) => boolean;
 }): {
 	pendingCrossProjectTaskOpen: PendingCrossProjectTaskOpen | null;
@@ -147,8 +155,11 @@ export function useCrossProjectTaskOpenInProject({
 	isTaskCardShownOnlyAsMovedOutToPeerInstanceRef.current = isTaskCardShownOnlyAsMovedOutToPeerInstance;
 	const canPrewarmTerminalForProjectRef = useRef(canPrewarmTerminalForProject);
 	canPrewarmTerminalForProjectRef.current = canPrewarmTerminalForProject;
+	const canEditBacklogTaskRef = useRef(canEditBacklogTask);
+	canEditBacklogTaskRef.current = canEditBacklogTask;
 	const opensBacklogTaskEditorInWorkspace = (workspaceId: string, columnId: string, card: BoardCard) =>
 		isBacklogTaskCardOpenedInEditor(columnId, card) &&
+		canEditBacklogTaskRef.current?.(workspaceId, card) !== false &&
 		!isTaskCardShownOnlyAsMovedOutToPeerInstanceRef.current?.(workspaceId, card);
 	const inheritedFloatingFormHost = useNonModalFloatingFormWindowHost();
 	const floatingFormHost = floatingFormWindowHost ?? inheritedFloatingFormHost;
@@ -424,7 +435,17 @@ export function useCrossProjectTaskOpenInProject({
 						finishAwaitedTaskOpen({ outcome: "unavailable" });
 						return;
 					}
-					if (opensBacklogTaskEditorFor(boardColumnIdContainingTaskCard, taskCard)) {
+					if (
+						opensBacklogTaskEditorFor(boardColumnIdContainingTaskCard, taskCard) &&
+						isTaskCardMainSessionNeverSuccessfullyLaunched(
+							taskCard,
+							response.taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory,
+						) &&
+						isTaskCardMainSessionNeverSuccessfullyLaunched(
+							taskCard,
+							response.taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+						)
+					) {
 						openBacklogTaskEditorUnlessMigratedWindowRemains(repoId, taskCard);
 						return;
 					}

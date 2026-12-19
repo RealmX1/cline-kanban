@@ -3,7 +3,10 @@ import {
 	formatTaskIncarnationKeyInUnifiedBoard,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
-import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
+import {
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
+	resolveMainTaskConversationSessionSummary,
+} from "@runtime-session-activity";
 import { FolderOpen } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -182,6 +185,7 @@ import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agen
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
 import type { BoardCard, BoardData } from "@/types";
 import {
+	canOperateProjectTasks,
 	collectPeerClaimEvidenceInProjectCatalog,
 	isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer,
 } from "@/utils/peer-task-claim-card-presentation";
@@ -329,11 +333,7 @@ export default function App(): ReactElement {
 		currentUnavailableProject?.owningPeerKanbanInstance !== undefined &&
 		currentUnavailableProject.availability.reason === "owning_peer_kanban_instance_unreachable";
 	const isCurrentPeerProjectWriteDisabled =
-		currentProjectSummary?.owningPeerKanbanInstance !== undefined &&
-		(currentProjectSummary.owningPeerKanbanInstance.grantedPermissionLevel === "read" ||
-			currentProjectSummary.owningPeerKanbanInstance.grantedPermissionLevel == null ||
-			currentProjectSummary.owningPeerKanbanInstance.peerProtocolVersionCompatible === false ||
-			isCurrentPeerProjectTemporarilyDisconnected);
+		currentProjectId !== null && !canOperateProjectTasks(currentProjectId, currentProjectSummary);
 	// 已水合的远端项目遇到临时断连（非 401 撤权）时原地保留当前看板与 Focus View，不清空 selectedTaskId / ?task=，
 	// 避免对端几秒抖动把用户甩回 Projects Kanban View。
 	const shouldRetainHydratedPeerProjectInPlace =
@@ -692,6 +692,16 @@ export default function App(): ReactElement {
 		onOrdinaryTaskOpenRequested: () => cancelVisitedTaskHistoryNavigationRef.current(),
 		floatingFormWindowHost,
 		isTaskCardShownOnlyAsMovedOutToPeerInstance,
+		canEditBacklogTask: (workspaceId, card) =>
+			canOperateProjectTasks(
+				workspaceId,
+				projects.find((project) => project.id === workspaceId),
+			) &&
+			(workspaceId !== projectIdOwningHydratedBoard ||
+				isTaskCardMainSessionNeverSuccessfullyLaunched(
+					card,
+					resolveMainTaskConversationSessionSummary(card, sessions),
+				)),
 		canPrewarmTerminalForProject,
 	});
 	const handleOpenTaskAgentStartupDetail = useCallback(
@@ -2045,10 +2055,18 @@ export default function App(): ReactElement {
 						read.taskCardLookupOutcome !== "task_card_found_on_workspace_board" ||
 						read.taskCardSnapshot.boardColumnIdContainingTaskCard !== "backlog" ||
 						read.taskCardSnapshot.taskCard.createdAt !== expectedTaskIncarnationCreatedAtEpochMs ||
+						!isTaskCardMainSessionNeverSuccessfullyLaunched(
+							read.taskCardSnapshot.taskCard,
+							read.taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory,
+						) ||
+						!isTaskCardMainSessionNeverSuccessfullyLaunched(
+							read.taskCardSnapshot.taskCard,
+							read.taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+						) ||
 						isTaskCardDisplayedOutsideItsStage(read.taskCardSnapshot.taskCard) ||
 						isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(read.taskCardSnapshot.taskCard)
 					) {
-						showAppToast({ intent: "warning", message: "有任务在确认期间已被搁置、移走或正在迁移，未发起。" });
+						showAppToast({ intent: "warning", message: "有任务已启动、搁置、移走或正在迁移，未发起。" });
 						return;
 					}
 				} catch (error) {
@@ -2745,8 +2763,8 @@ export default function App(): ReactElement {
 										})
 									}
 									onSessionSummary={upsertSession}
-									onStartTask={handleStartTaskFromBoard}
-									onEditTask={handleOpenEditTask}
+									onStartTask={isCurrentPeerProjectWriteDisabled ? undefined : handleStartTaskFromBoard}
+									onEditTask={isCurrentPeerProjectWriteDisabled ? undefined : handleOpenEditTask}
 									onSaveTaskTitle={handleSaveTaskTitle}
 									onAgentCommitTask={handleAgentCommitTask}
 									onAgentOpenPrTask={handleAgentOpenPrTask}
@@ -2955,7 +2973,11 @@ export default function App(): ReactElement {
 					onTaskAgentSessionInitializationChange={
 						editingTaskId ? setEditTaskAgentSessionInitialization : setNewTaskAgentSessionInitialization
 					}
-					agents={runtimeProjectConfig?.agents ?? []}
+					agents={
+						editingTaskId && taskEditorSessionWorkspaceId !== currentProjectId
+							? undefined
+							: (runtimeProjectConfig?.agents ?? [])
+					}
 					defaultAgentId={taskEditorDefaultAgentId}
 				/>
 				<DeleteTaskDialog

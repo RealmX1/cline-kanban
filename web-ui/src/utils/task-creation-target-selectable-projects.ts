@@ -4,6 +4,7 @@ import {
 	areProjectsOnTheSameKanbanInstance,
 	describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable,
 } from "@/utils/describe-why-task-creation-in-peer-kanban-instance-project-is-unavailable";
+import { canOperateProjectTasks } from "@/utils/peer-task-claim-card-presentation";
 import {
 	describeProjectNameWithOwningDevice,
 	findUniqueLocalProjectOfSameRepository,
@@ -19,6 +20,7 @@ export interface TaskCreationTargetOwningPeerInstanceAgentSettings {
 }
 
 export interface TaskCreationTargetAvailability {
+	canOperateTasks: boolean;
 	taskCreationUnavailableReason: string | null;
 	sameRepositoryLocalWorkspaceId: string | null;
 	// 所属设备与它此刻的可达状态：「建在」的设备标识跟着更新，不停在打开时的在线 / 离线（9256f 审核）。
@@ -42,6 +44,7 @@ export function buildTaskCreationTargetAvailabilityByWorkspaceId(
 		const taskCreationUnavailableReason =
 			describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(project);
 		availabilityByWorkspaceId.set(project.id, {
+			canOperateTasks: canOperateProjectTasks(project.id, project),
 			taskCreationUnavailableReason,
 			sameRepositoryLocalWorkspaceId: taskCreationUnavailableReason
 				? (findUniqueLocalProjectOfSameRepository(availableProjects, project)?.id ?? null)

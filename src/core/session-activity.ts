@@ -808,13 +808,24 @@ export function isTaskCardMainSessionNeverSuccessfullyLaunched(
 	card: Pick<RuntimeBoardCard, "mostRecentlyLaunchedAgentSessionAgentId" | "taskPeerInstanceOwnershipTransfer">,
 	mainSessionSummary: RuntimeTaskSessionSummary | null | undefined,
 ): boolean {
-	// 主会话原生对话存在未解决的分叉时，绝不允许当作“从未启动过”用 Initial Prompt 全新开局。
-	if (resolveTaskCardMainSessionNativeConversationDivergence(card)) return false;
-	if (mainSessionSummary && hasAgentSessionSummaryPriorConversationEvidence(mainSessionSummary)) return false;
+	return !hasTaskCardMainSessionLaunchHistory(
+		card,
+		mainSessionSummary ? hasAgentSessionSummaryPriorConversationEvidence(mainSessionSummary) : false,
+		mainSessionSummary?.runtimeSessionIncarnationId,
+	);
+}
+
+// 供跨项目摘要复用。缓存只需保留证据是否存在，无需保留整份主会话或原生身份。
+export function hasTaskCardMainSessionLaunchHistory(
+	card: Pick<RuntimeBoardCard, "mostRecentlyLaunchedAgentSessionAgentId" | "taskPeerInstanceOwnershipTransfer">,
+	hasPriorConversation: boolean,
+	runtimeSessionIncarnationId?: string | null,
+): boolean {
+	if (resolveTaskCardMainSessionNativeConversationDivergence(card) || hasPriorConversation) return true;
 	return (
-		card.mostRecentlyLaunchedAgentSessionAgentId == null ||
-		(isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card) &&
-			!mainSessionSummary?.runtimeSessionIncarnationId)
+		card.mostRecentlyLaunchedAgentSessionAgentId != null &&
+		(!isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card) ||
+			Boolean(runtimeSessionIncarnationId))
 	);
 }
 

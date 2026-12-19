@@ -1,4 +1,10 @@
 import { describe, expect, it } from "vitest";
+import {
+	resolveTaskEditorSessionInitialization,
+	restoreStartupSettings,
+	startupFieldsBeforeEdit,
+	type TaskEditDraft,
+} from "@/hooks/task-edit-drafts";
 
 import {
 	buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor,
@@ -44,6 +50,73 @@ function submittedValuesMatching(card: BoardCard): TaskEditorSubmittedTaskCardFi
 }
 
 describe("buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor", () => {
+	it("草稿只恢复明确变更的启动设置，旧草稿不清除新增绑定或放宽权限", () => {
+		const card = seededTaskCard({
+			taskAgentPermissionMode: "bypass_all_permission_prompts",
+			agentId: "codex",
+			terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "chosen" },
+			parentSessionId: "11111111-2222-4333-8444-555555555555",
+		});
+		const draft: TaskEditDraft = {
+			taskId: card.id,
+			prompt: "草稿",
+			images: [],
+			startInPlanMode: false,
+			autoReviewEnabled: false,
+			autoReviewMode: "commit",
+			branchRef: "main",
+			savedAt: 1,
+			taskAgentPermissionMode: "ask_for_every_tool_use",
+		};
+		const restored = restoreStartupSettings(card, draft, "bypass_all_permission_prompts");
+		expect(restored.taskAgentSessionInitialization?.sourceSessionId).toBe(card.parentSessionId);
+		expect(
+			buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor(card, {
+				...submittedValuesMatching(card),
+				...restored,
+			}),
+		).toEqual({ taskAgentPermissionMode: "ask_for_every_tool_use" });
+		expect(
+			restoreStartupSettings(
+				seededTaskCard(),
+				{ ...draft, taskAgentPermissionMode: "bypass_all_permission_prompts" },
+				"ask_for_every_tool_use",
+			).taskAgentPermissionMode,
+		).toBe("ask_for_every_tool_use");
+		const changes = startupFieldsBeforeEdit(card, {});
+		expect(changes).toEqual({
+			agentId: "codex",
+			terminalAgentModelOverrideSettings: card.terminalAgentModelOverrideSettings,
+			taskAgentSessionInitialization: restored.taskAgentSessionInitialization,
+		});
+		const newer = {
+			...card,
+			parentSessionId: "22222222-2222-4333-8444-555555555555",
+			terminalAgentModelOverrideSettings: { agentId: "codex" as const, modelId: "new" },
+		};
+		const reloaded = restoreStartupSettings(
+			newer,
+			{ ...draft, startupFieldsBeforeEdit: changes },
+			"ask_for_every_tool_use",
+		);
+		expect(reloaded.taskAgentSessionInitialization?.sourceSessionId).toBe(newer.parentSessionId);
+		expect(reloaded.terminalAgentModelOverrideSettings?.modelId).toBe("new");
+		expect(
+			restoreStartupSettings(
+				{ ...card, taskAgentPermissionMode: undefined },
+				draft,
+				"bypass_all_permission_prompts",
+			),
+		).toMatchObject({
+			taskAgentPermissionMode: "ask_for_every_tool_use",
+			taskAgentPermissionModeExplicitlySelected: true,
+		});
+		expect(
+			restoreStartupSettings(card, { ...draft, startupFieldsBeforeEdit: changes }, "ask_for_every_tool_use")
+				.taskAgentSessionInitialization,
+		).toBeUndefined();
+		expect(resolveTaskEditorSessionInitialization({ ...card, parentSessionId: "invalid" })).toBeUndefined();
+	});
 	it("简介独立保存，未改动时不覆盖服务端并发更新，显式清空才删除", () => {
 		const card = seededTaskCard({ taskDescription: "当前简介" });
 		const submitted = { ...submittedValuesMatching(card), taskDescription: "当前简介" };
@@ -142,7 +215,7 @@ describe("buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor", 
 		expect(patch).toEqual({ prompt: "Do the other thing", agentId: null, images: null });
 	});
 
-	it("卡片上缺省、表单补了默认值的字段照发（与改动前整卡覆盖的落盘结果一致）", () => {
+	it("权限缺省时不把展示默认值写回，其他字段沿用原保存语义", () => {
 		const card = seededTaskCard({
 			taskAgentPermissionMode: undefined,
 			taskConversationMode: undefined,
@@ -153,7 +226,6 @@ describe("buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor", 
 		expect(
 			buildTaskCardFieldValuePatchContainingOnlyFieldsChangedInTaskEditor(card, submittedValuesMatching(card)),
 		).toEqual({
-			taskAgentPermissionMode: "ask_for_every_tool_use",
 			taskConversationMode: "operational",
 			autoReviewEnabled: false,
 			autoReviewMode: "commit",

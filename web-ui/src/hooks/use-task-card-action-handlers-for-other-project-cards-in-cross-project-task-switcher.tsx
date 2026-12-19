@@ -38,7 +38,7 @@ import type { TaskCardActionCommandKind } from "@/stores/task-card-action-comman
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
 import type { BoardCard, BoardColumnId } from "@/types";
 import type { TaskCommentToAppendWhenMovingIntoDone } from "@/types/task-card-move-into-done-request";
-import { parseRemoteProjectId } from "@/utils/peer-task-claim-card-presentation";
+import { canOperateProjectTasks, parseRemoteProjectId } from "@/utils/peer-task-claim-card-presentation";
 import {
 	isRemotePeerPostDeployVerificationReadUnsupportedError,
 	REMOTE_PEER_POST_DEPLOY_VERIFICATION_GATE_REQUIRES_UPGRADE_OR_OWNING_DEVICE_MESSAGE,
@@ -334,14 +334,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 		}): TaskCardActionHandlerBundle => {
 			const isRemoteWorkspace = Boolean(parseRemoteProjectId(workspaceId));
 			const projectForWorkspace = projects?.find((project) => project.id === workspaceId);
-			const owningPeer = projectForWorkspace?.owningPeerKanbanInstance;
-			const isPeerProjectWriteDisabled =
-				isRemoteWorkspace &&
-				(!owningPeer ||
-					owningPeer.reachabilityStatus !== "reachable" ||
-					owningPeer.grantedPermissionLevel === "read" ||
-					owningPeer.grantedPermissionLevel == null ||
-					owningPeer.peerProtocolVersionCompatible === false);
+			const isPeerProjectWriteDisabled = !canOperateProjectTasks(workspaceId, projectForWorkspace);
 			return {
 				resolveTaskWorkspaceAbsoluteDirectoryPath: async (card) =>
 					(
