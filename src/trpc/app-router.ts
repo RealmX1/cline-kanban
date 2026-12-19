@@ -911,6 +911,17 @@ import type { PublicMainConfirmations } from "../cross-device-sync/publication-a
 import type { DailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
 import { collectDiagnosticRetentionProcessCounters } from "../diagnostics/diagnostic-retention-process-counters";
 import {
+	type DispatchedWorkMonitoringApi,
+	getMonitoringPendingItemRequestSchema,
+	getMonitoringPendingItemResponseSchema,
+	judgeMonitoringPendingItemRequestSchema,
+	judgeMonitoringPendingItemResponseSchema,
+	listMonitoringPendingItemsRequestSchema,
+	listMonitoringPendingItemsResponseSchema,
+	monitoringScorecardResponseSchema,
+	monitoringStatusResponseSchema,
+} from "../dispatched-work-monitoring/monitoring-api-contract";
+import {
 	fileExchangeInspectRequestSchema,
 	fileExchangeInspectResponseSchema,
 	fileExchangeListRequestSchema,
@@ -1068,6 +1079,7 @@ export interface RuntimeTrpcContext {
 		ClaudeAccountUsageMonitorService,
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
+	dispatchedWorkMonitoringApi?: DispatchedWorkMonitoringApi;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	forgetPeerVisualizationContent?: (peerId: string, keep?: { grantId: string; addedAtEpochMs: number }) => void;
 	publicMainConfirmations?: PublicMainConfirmations;
@@ -2423,6 +2435,35 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.setWorkDayStart(input);
 		}),
+});
+
+// 派出工作的监控：查询为主。条目里不含额度或用量，任务 agent（例如编排方）可以读。
+const requireDispatchedWorkMonitoringApi = (ctx: RuntimeTrpcContext): DispatchedWorkMonitoringApi => {
+	if (!ctx.dispatchedWorkMonitoringApi) {
+		throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "派出工作的监控尚未就绪" });
+	}
+	return ctx.dispatchedWorkMonitoringApi;
+};
+const runtimeApplicationDispatchedWorkMonitoringProcedureRouter = t.router({
+	getStatus: localInstanceAdministrationProcedure
+		.output(monitoringStatusResponseSchema)
+		.query(async ({ ctx }) => await requireDispatchedWorkMonitoringApi(ctx).getStatus()),
+	listPendingItems: localInstanceAdministrationProcedure
+		.input(listMonitoringPendingItemsRequestSchema.optional())
+		.output(listMonitoringPendingItemsResponseSchema)
+		.query(async ({ ctx, input }) => await requireDispatchedWorkMonitoringApi(ctx).listPendingItems(input ?? {})),
+	getPendingItem: localInstanceAdministrationProcedure
+		.input(getMonitoringPendingItemRequestSchema)
+		.output(getMonitoringPendingItemResponseSchema)
+		.query(async ({ ctx, input }) => await requireDispatchedWorkMonitoringApi(ctx).getPendingItem(input)),
+	getScorecard: localInstanceAdministrationProcedure
+		.output(monitoringScorecardResponseSchema)
+		.query(async ({ ctx }) => await requireDispatchedWorkMonitoringApi(ctx).getScorecard()),
+	// 唯一的写动作：给一条发现判真假。只改监控自己的条目与成绩单，不碰卡片、会话或投递。
+	judgePendingItem: localInstanceAdministrationProcedure
+		.input(judgeMonitoringPendingItemRequestSchema)
+		.output(judgeMonitoringPendingItemResponseSchema)
+		.mutation(async ({ ctx, input }) => await requireDispatchedWorkMonitoringApi(ctx).judgePendingItem(input)),
 });
 
 const runtimeApplicationClaudeAccountUsageMonitorProcedureRouter = t.router({
@@ -5838,6 +5879,7 @@ type RuntimeAppRouterProcedureRecord = {
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
 	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
+	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
 	support: typeof runtimeApplicationSupportProcedureRouter;
 	taskEditorCreation: TaskEditorCreationRouter;
@@ -5869,6 +5911,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	taskCommandExecution: runtimeApplicationTaskCommandExecutionProcedureRouter,
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
 	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,
+	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,
 	support: runtimeApplicationSupportProcedureRouter,
 	taskEditorCreation: taskEditorCreationRouter,

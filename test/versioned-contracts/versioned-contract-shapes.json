@@ -40,6 +40,18 @@
 		"version": 1,
 		"shapeSha256": "256ee75558f15884120b3ad0062a0f5fa4715d246279ed69497947f695713866"
 	},
+	"src/dispatched-work-monitoring/monitoring-store.ts#MONITORING_HEARTBEAT_FORMAT_VERSION": {
+		"version": 1,
+		"shapeSha256": "88a9f100a59a17b2e02c4a1267e4b6fa9910d31c0a93b96d77e5fbd4cea416ad"
+	},
+	"src/dispatched-work-monitoring/pending-item.ts#PENDING_ITEM_FORMAT_VERSION": {
+		"version": 1,
+		"shapeSha256": "b9a0d164e6bd9bb6cc947a88498ba4285247a7e04ff8c4d36ae67e508d518354"
+	},
+	"src/dispatched-work-monitoring/scorecard.ts#SCORECARD_FORMAT_VERSION": {
+		"version": 1,
+		"shapeSha256": "98a2e0b721f3f78f2f743707081a5edde718e50146fa5d02607d680d62930293"
+	},
 	"src/file-exchange/file-exchange-contract.ts#FILE_EXCHANGE_MANIFEST_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "564e470ac8cbaae1b159b7e492e8b9c7627043961233a6367b38dc69165818d5"

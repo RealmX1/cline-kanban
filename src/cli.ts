@@ -12,6 +12,7 @@ import { registerCodexConversationStorageCommand } from "./commands/codex-conver
 import { registerCrossDeviceSyncCommand } from "./commands/cross-device-sync";
 import { registerDeploymentCommand } from "./commands/deployment";
 import { registerDiagnosticsCommand } from "./commands/diagnostics";
+import { registerDispatchedWorkMonitoringCommand } from "./commands/dispatched-work-monitoring";
 import { registerExploratoryCommand } from "./commands/exploratory";
 import { registerHooksCommand } from "./commands/hooks";
 import { registerInstanceCommand } from "./commands/instance";
@@ -979,6 +980,7 @@ function createProgram(invocationArgs: string[]): Command {
 	registerDiagnosticsCommand(program);
 	registerCodexConversationStorageCommand(program);
 	registerClaudeUsageMonitorCommand(program);
+	registerDispatchedWorkMonitoringCommand(program);
 	registerRuntimeCommand(program);
 	registerQuotaObserverCommand(program);
 

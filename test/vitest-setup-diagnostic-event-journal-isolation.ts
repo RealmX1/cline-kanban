@@ -15,6 +15,8 @@ export const VITEST_ISOLATION_ENV_VAR_NAMES = {
 	runtimeProcessLogRootDir: "KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR",
 	unreadablePersistedStatePreservationRoot: "KANBAN_UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT",
 	crossDeviceAutoRefreshDisabled: "KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED",
+	dispatchedWorkMonitoringStorageRoot: "KANBAN_DISPATCHED_WORK_MONITORING_STORAGE_ROOT",
+	dispatchedWorkMonitoringDisabled: "KANBAN_DISPATCHED_WORK_MONITORING_DISABLED",
 } as const;
 
 export const DEFAULT_ARCHIVE_CLOSERS_REGISTRY_SYMBOL = Symbol.for("cline-kanban.default-archive-closers");
@@ -53,6 +55,14 @@ process.env[VITEST_ISOLATION_ENV_VAR_NAMES.unreadablePersistedStatePreservationR
 // 跨设备自动拉取会对测试仓库的 origin 做 fetch 并快进本地 base，改变用例预期的 base 提交；测试默认关闭，
 // 需要它的用例显式删除这个变量。
 process.env[VITEST_ISOLATION_ENV_VAR_NAMES.crossDeviceAutoRefreshDisabled] = "1";
+// 派出工作的监控：测试里起的运行时默认不跑监控循环（它会读看板、写自己的条目与心跳）；
+// 存储根也单独隔离，直接测试存储或循环的用例不会碰到真实 HOME 下的监控数据。
+const dispatchedWorkMonitoringTestStorageRoot = mkdtempSync(
+	join(tmpdir(), "kanban-dispatched-work-monitoring-test-process-"),
+);
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.dispatchedWorkMonitoringStorageRoot] =
+	dispatchedWorkMonitoringTestStorageRoot;
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.dispatchedWorkMonitoringDisabled] = "1";
 
 afterAll(async () => {
 	const holder = globalThis as Record<symbol, Set<() => Promise<void>> | undefined>;
@@ -69,4 +79,5 @@ afterAll(async () => {
 	rmSync(unreadablePersistedStatePreservationTestRoot, { recursive: true, force: true });
 	rmSync(notificationArchiveTestRoot, { recursive: true, force: true });
 	rmSync(interWorkUnitRelationLedgerTestStorageRoot, { recursive: true, force: true });
+	rmSync(dispatchedWorkMonitoringTestStorageRoot, { recursive: true, force: true });
 });
