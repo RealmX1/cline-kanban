@@ -42,7 +42,7 @@ import {
 	captureNotificationSignal,
 	recordNotificationSignalDecision,
 } from "../notifications/notification-signal-capture";
-import { observeClaudeInboxFromHook } from "../terminal/claude-inbox-delivery";
+import { CLAUDE_INBOX_DELIVERY_ENABLED, observeClaudeInboxFromHook } from "../terminal/claude-inbox-delivery";
 import { parseHookRuntimeContextFromEnv } from "../terminal/hook-runtime-context";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import {
@@ -500,6 +500,7 @@ function parseHooksIngestArgs(
 		sourceAgentId: metadata?.source ?? inferHookSourceFromPayload(payload),
 	});
 	if (
+		CLAUDE_INBOX_DELIVERY_ENABLED &&
 		agentNativeConversationSessionIdentity?.sourceAgentId === "claude" &&
 		payload?.hook_event_name === "SessionStart"
 	) {
