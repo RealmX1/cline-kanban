@@ -383,7 +383,8 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				.find((entry) => entry.id === body.taskId);
 			assertRuntimeAgentIsNotRetired(persistedState.sessions[body.taskId]?.agentId ?? card?.agentId);
 		}
-		assertRuntimeAgentIsNotRetired(terminalManager.getSummary(body.taskId)?.agentId);
+		const terminalAgentId = terminalManager.getSummary(body.taskId)?.agentId;
+		assertRuntimeAgentIsNotRetired(terminalAgentId);
 		if (body.images && body.images.length > 0) {
 			return { ok: false, summary: null, error: "图片消息需要已连接的 ACP 聊天会话。" };
 		}
@@ -440,6 +441,18 @@ async function sendTaskChatMessageThroughSelectedTransport(
 		}
 		const terminalSummary = terminalManager.submitTaskChatInputWhenReady(body.taskId, body.text, {
 			deferWhileUserTurn: body.source != null && body.source !== "task_main_session_handover",
+			...(terminalAgentId === "claude" &&
+			body.source &&
+			injectionIdempotencyKey &&
+			!deps.owningCommandExecutionId &&
+			![
+				"task_main_session_handover",
+				"user_decision_answer",
+				"automatic_agent_failure_continuation",
+				"owned_command_execution_result",
+			].includes(body.source)
+				? { allowClaudeInbox: true }
+				: {}),
 			...(body.source === "task_main_session_handover" ? { requiresCodexStartupPromptReady: true } : {}),
 			validateBeforeTerminalWrite: deps.validateBeforeTerminalWrite,
 			owningCommandExecutionId: deps.owningCommandExecutionId,

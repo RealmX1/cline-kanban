@@ -3912,8 +3912,8 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		}
 	});
 
-	it("当前 PTY 会话通过就绪门禁接收程序化消息", async () => {
-		const summary = createSummary({ agentId: "codex", state: "awaiting_review" });
+	it.each(["codex", "claude"] as const)("当前 %s PTY 会话通过就绪门禁接收程序化消息", async (agentId) => {
+		const summary = createSummary({ agentId, state: "awaiting_review" });
 		const terminalManager = {
 			getSummary: () => summary,
 			submitTaskChatInputWhenReady: vi.fn(() => summary),
@@ -3949,6 +3949,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		// 争用分层：策略取自配置（默认 auto = 允许在人不在场时自动暂存抢占），抢占执行者就是
 		// Ctrl+S 那条暂存链路本身（只是 origin 标成「被程序化投递抢占」）。
 		expect(terminalManager.submitTaskChatInputWhenReady).toHaveBeenCalledWith("task-1", "please continue", {
+			...(agentId === "claude" ? { allowClaudeInbox: true } : {}),
 			deferWhileUserTurn: true,
 			idempotencyKey: "rvf-run-1",
 			codexNativeDeliveryLedgerBinding: {

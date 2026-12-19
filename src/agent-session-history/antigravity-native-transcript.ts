@@ -189,6 +189,15 @@ export function isValidAntigravityTranscriptRecordShape(record: Record<string, u
 	);
 }
 
+// PreInvocation 追加的上下文也会写成 USER_INPUT。它不能占用回答步号、推进提问水位或触发 rewind。
+export function isAntigravityQuestionTrackingRecord(record: Record<string, unknown>): boolean {
+	return (
+		isValidAntigravityTranscriptRecordShape(record) &&
+		record.isSidechain !== true &&
+		!(record.source === "SYSTEM_SDK" && record.type === "USER_INPUT")
+	);
+}
+
 export interface AntigravityPendingAskQuestionStep {
 	stepIndex: number;
 	toolCallIndex?: number;
@@ -273,7 +282,7 @@ export function createAntigravityTranscriptTailStepTracker(
 
 	return {
 		observe(record: Record<string, unknown>, options?: AntigravityTranscriptTailStepTrackerObserveOptions): void {
-			if (!isValidAntigravityTranscriptRecordShape(record) || record.isSidechain === true) return;
+			if (!isAntigravityQuestionTrackingRecord(record)) return;
 			const isReverseBackfill = options?.order === "reverse_backfill";
 			const stepIndex = record.step_index as number;
 			const observedAtMs = parseAntigravityTranscriptRecordTimestampMs(record);

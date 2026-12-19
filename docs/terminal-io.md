@@ -128,15 +128,21 @@ Kanban 的 PTY 是一个全新的终端（前端 xterm.js），不是宿主 tmux
 不进入 Prompt Library。本路线不扩展附件存储；启动交接与 slash
 命令仍走既有终端路线。
 
-提交前检查 workspace、conversation session、本代 incarnation、原生 thread 与 cwd；只使用已经加载且没有
+普通文字提交前检查 workspace、conversation session、本代 incarnation、原生 thread 与 cwd。只使用已经加载且没有
 `inProgress` 回合的 thread，不 resume、不自动 steer。模态待答与真人正在输入时继续让路，并在原生提交前再次
 执行既有 RVF 独立用户回合门禁和代际检查。调用只含正文与客户端消息 ID，模型、推理档位、权限及 Plan 模式均
 继承当前会话。
 
-API 回应本身不是送达：必须读回实际 `userMessage`，正文精确匹配，且消息 ID 对得上客户端 ID，或位于 API
-返回的新 turn 中，才给确认回执。Codex `0.164.0` 的客户端消息 ID 与实际用户消息 ID 可以不同。确认后四个 ID
+确认投递需要读回实际 `userMessage` 并精确匹配正文。若原生项提供 `clientId`，它必须等于写前登记的客户端 ID。
+缺少该字段时才接受原生消息 ID 对应，或由 API 返回的新回合定位。Codex `0.164.0` 的客户端消息 ID 与实际用户消息 ID 可以不同。确认后四个 ID
 以 `codexNativePromptDeliveryEvidence` 经过回执与队列持久化，并在注入账本 / CLI `message-status` 中以
 `codex_native_prompt_delivery_evidence` 返回；这些信息不替代 RVF 的 checkpoint、nonce 与独立回合核验。
+
+持久日志证明此前没有发起请求时，预检读取最新回合页，历史分页不阻塞首次发送。发送后的补证仍按原查询进度跨页进行。
+所属命令结果在本地握手确认 Codex 0.174.0 或 0.178.0、具备持久日志和执行归属校验时走 `turn/start.toolOutput`。
+输入数组为空，工具名为 `kanban_command_result`，命名空间绑定本次操作。工作中的结果可进当前回合。
+只有读回名称、命名空间、正文及适用的回合 ID 都匹配的 `functionCallOutput` 才确认。其证据保存在
+`codex_native_prompt_delivery_operation.ownedToolOutput`，不用于证明用户输入或生成独立回合。其他版本沿用原有文字路径。
 
 一旦尝试 `turn/start`，超时、断线或响应无效后只重连查询，不重发，不切回 PTY。无法确认时落
 `codex_native_prompt_delivery_unconfirmed`，队列禁止自动重投。原生能力在提交前不可用时，PTY 后备必须确证
@@ -147,3 +153,46 @@ Ctrl+S 暂存语义。连续可信空框读数可以解除删除至空后残留�
 真实隔离回归见 `test/integration/codex-native-prompt-delivery-preserves-composer.integration.test.ts`：本地模拟
 模型、受管 Codex、长草稿、手动 Ctrl+G、Plan 模式、`UserPromptSubmit`、用户提问与权限确认在同一次闭环中验证。
 原生 CLI 实验通过 `KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY` 显式启用。
+
+## 7. 原生终端与协议投递的后续规划
+
+终端负责用户交互，程序投递可以通过同一会话的控制接口完成。应分别验证界面、发送通道和处理时机。切换到 ACP（Agent Client Protocol）本身不保证忙中收件、幂等、可撤销或权限继承。已有会话继续使用原入口，禁止并行启动两个执行者写入同一段历史。
+
+| Harness | 已有路径 | 下一步需要的证据 |
+|---|---|---|
+| Codex | 当前 TUI 的 App Server 支持普通消息和受控工具结果 | [续接后清空上下文的权限变化已复现](runbooks/codex-plan-mode-exit-recovery.md#批准计划并清空上下文后反复要求确认)。需验证修复可同时保留沙箱、审批策略与接收方 |
+| Claude Code | 符合启动权限和身份条件的 TUI 可通过 inbox 接收 peer 消息 | [免确认会话的子进程投递已做隔离对照](runbooks/prompt-submission-acceptance-reconciliation.md#claude-code-免确认会话的隔离对照)。需验证看板来源、去重和恢复 |
+| Antigravity | 仍由 PTY 启动与续接。已隔离验证独立 ACP 会话 | 共享服务能否向同一活跃 TUI 投递并取得原生接受证据。新会话另验串行投递和重启后的实际权限 |
+| OMP | 可选 TUI 或 ACP，当前 ACP 请求在忙时拒绝并发提交 | 区分 Follow-up 入队、实际接受、撤销和中断后的处理 |
+
+### Antigravity 1.6.1 的隔离实测
+
+在 macOS 上隔离 HOME、配置、关系账本和工作目录，阻断外网，用合成消息运行真实 CLI。独立 ACP 的
+`authenticate` 接受占位 API key，足以观察本地会话和历史。实验没有取得模型响应，也没有使用真实登录或任务。
+
+| 入口 | 观察结果 | 对看板的影响 |
+|---|---|---|
+| [共享 Server](https://antigravity.google/blog/agent-view-in-antigravity-cli/) | `--server` 与 `--print` 或流式标准输入组合均被 CLI 拒绝，指定会话 ID 也一样。共享服务要求已保存的 CLI 登录 | `--server --conversation <id> -i` 走交互入口。尚未验证有登录时能否同时保留原 TUI 草稿、锁定同一执行者并取得逐条回执 |
+| [Headless](https://antigravity.google/docs/cli/headless/) | 单独启动需登录。无效会话 ID 返回找不到会话 | 可单独验证长驻流式进程。不能用已有 ID 另起执行者向活跃历史写入 |
+| [ACP](https://antigravity.google/docs/ide/extensions/acp/) | 新建、重启后列举和载入均可用。`session/load` 回放历史，`session/resume` 在样本中没有回放。`agy --server acp` 能新建会话，此时共享服务仍报告 inactive | 只证明独立 ACP 会话可用。不能据此宣称附着到共享 TUI |
+| [原生钩子](https://antigravity.google/docs/hooks/) | ACP 的 `PreInvocation` 通过 `injectSteps.userMessage` 追加独立消息，实时和重载都可见。即使钩子终止模型调用也会留下消息 | 可研究下一次调用前补充上下文。钩子需等已有调用触发，不能独自唤醒空闲会话，不满足严格等回合结束的投递 |
+
+[Sidecar 的 `agentapi send-message`](https://antigravity.google/docs/sidecars/) 属于 App 提供的接口。官方说明 CLI 不运行 Sidecar。
+
+钩子对照组的原生转录中，普通输入与追加输入都是 `USER_INPUT`。普通输入的来源为 `USER_EXPLICIT`，
+追加输入为 `SYSTEM_SDK`。两组追加消息都带有步号，没有独立消息 ID。来源可以辅助分类，无法单独证明发送者或具体投递。
+
+问答追踪从记录源和类型同时判断。尾部增量、反向补读与完整恢复都跳过 `SYSTEM_SDK` 的 `USER_INPUT`，
+防止附加上下文占用回答步号，或让待答问题被判定为已经中断。该规则只作用于问答追踪，原生记录仍保留。
+同一步号的真实工具回答仍能解除待答，后续 `USER_EXPLICIT` 输入仍可开启新回合。
+已用合成转录覆盖并行工具、回答步号和更晚步骤。真实 CLI 在等待回答时能否产生这种插入顺序尚未验证。
+
+### ACP 的回执与恢复约束
+
+1. 相同正文用两个不同请求 ID 提交，重启后再复用第二个 ID 提交，逐次载入得到 1、2、3 条。回放保留尾部空白，未返回对应请求 ID。不能用 JSON-RPC ID 防重，也不能仅按正文确认。
+2. 在 A 未返回时提交 B，收到 A 的 `end_turn`，再取消得到 B 的 `cancelled`。连续两次载入都只看到 A。续接并提交 C、在回包前关闭进程，再次载入时 A、B、C 都在历史里。取消或暂时缺失均不能证明未写入。写后未知仅只读补证，不重投、不切回终端。
+3. 显式切到 Plan 并收到模式变化通知后，重启再载入或续接时返回的当前模式是 default。实测仅覆盖协议报告的模式。执行范围、审批策略与实际审批请求仍需独立验证。
+
+现有会话保留原入口。新会话若试用 ACP，应由看板串行持有发送资格，记录写前意图和逐条身份，区分原生入史与模型处理。
+接入前还需在独立登录环境验证草稿、人工待答、撤回、过期、Stop、断线和重启后的权限。不得扩大权限、代发草稿或重复写入。
+切换默认通道、迁移已有会话和改变收件策略均需另行决定。

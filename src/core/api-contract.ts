@@ -1026,6 +1026,10 @@ export const runtimeAgentNativeConversationSessionIdentitySchema = z.object({
 	observedAt: z.number(),
 	// 加性可选：缺省 = observed_from_agent_hook_extension_or_acp_handshake（hook / ACP 两条既有生产者不写它）。
 	identityEstablishmentMethod: runtimeAgentNativeConversationSessionIdentityEstablishmentMethodSchema.optional(),
+	// 只通过已绑定的主进程 hook 传递；不携带 socket 路径或令牌。
+	claudeInbox: z
+		.object({ pid: z.number().int().positive(), incarnation: z.string().min(1), fileIdentity: z.string().min(1) })
+		.optional(),
 });
 export type RuntimeAgentNativeConversationSessionIdentity = z.infer<
 	typeof runtimeAgentNativeConversationSessionIdentitySchema
@@ -3591,6 +3595,13 @@ export const codexNativePromptDeliveryOperationSchema = z.object({
 	returnedTurnId: z.string().nullable(),
 	acceptanceHistoryQueryProgress: codexNativePromptAcceptanceHistoryQueryProgressSchema.optional(),
 	historicalAcceptanceEvidence: codexNativePromptDeliveryEvidenceSchema.optional(),
+	// 工具结果不能作为用户输入或独立回合的证明。命名空间在写前与本次操作一起冻结。
+	ownedToolOutput: z
+		.object({
+			namespace: z.string().min(1),
+			accepted: z.object({ nativeTurnId: z.string().min(1), nativeItemId: z.string().min(1) }).optional(),
+		})
+		.optional(),
 	firstTerminalPromptReadinessTimeout: z
 		.object({ observedAtIso: z.string(), failureNote: z.string().optional() })
 		.optional(),
@@ -3630,7 +3641,7 @@ export type TerminalDeliveryReceipt = z.infer<typeof terminalDeliveryReceiptSche
 // 免得 session-manager 的回执类型凭空多出两个它不可能产生的取值。唯一真相仍是 task-message-injection-ledger.ts。
 export const injectionLedgerTerminalDeliveryFailureReasonSchema = z.enum([
 	...terminalDeliveryFailureReasonSchema.options,
-	// 带 --deliver-when-agent-idle 的投递到调用方给的等待上限为止 agent 一直没空闲，一次都没交给终端投递。
+	// 保留旧机器码。到等待上限仍未交出，具体阻塞原因以有证据的 failureNote 为准。
 	"agent_never_became_idle_before_queued_delivery_deadline",
 	// 带 --deliver-when-agent-idle 的投递入队即被拒：排队容量（per-task / per-workspace 非终态条目上限）用尽。
 	"agent_idle_gated_delivery_queue_capacity_exhausted",

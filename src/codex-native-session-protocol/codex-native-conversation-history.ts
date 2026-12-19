@@ -20,6 +20,7 @@ const turnPageSchema = z.object({ data: z.array(nativeTurnSchema), nextCursor: z
 const forkResponseSchema = z.object({ thread: z.object({ id: z.string(), path: z.string(), cwd: z.string() }) });
 export type CodexNativeConversationTurn = z.infer<typeof nativeTurnSchema>;
 export interface CodexAppServerRequestPort {
+	verifiedStandaloneToolOutput?: boolean;
 	request: (method: string, parameters: Record<string, unknown>) => Promise<unknown>;
 }
 export interface RestoredCodexConversationIdentity {

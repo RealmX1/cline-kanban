@@ -386,10 +386,14 @@ export async function withRunningCodexAppServerControlSocketConnection<T>(
 					}
 				}),
 		};
-		await port.request("initialize", {
+		const initialized = await port.request("initialize", {
 			clientInfo: { name: input?.clientName ?? "kanban_native_session_observer", version: "1" },
 			capabilities: { experimentalApi: true },
 		});
+		// 只用目标端实际握手版本；未验证的版本保留普通 turn/start，绝不向真实会话发试探消息。
+		const server = z.object({ userAgent: z.string() }).safeParse(initialized);
+		if (server.success && /^[^\s/]+\/0\.(?:174|178)\.0(?:\s|$)/u.test(server.data.userAgent))
+			port.verifiedStandaloneToolOutput = true;
 		socket.send(JSON.stringify({ method: "initialized" }));
 		const result = await operation(port);
 		completionOutcome = "operation_completed";

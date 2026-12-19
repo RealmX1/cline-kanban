@@ -218,7 +218,11 @@ export interface PendingProgrammaticDeliveryReceipt {
 	// awaiting_submit_confirmation：已写进 PTY，等待提交确认；人工接管或模态会停止补回车并结算。
 	// awaiting_codex_native_acceptance_confirmation：原生请求已发出，只读确认不受草稿编辑或模态中断。
 	// 后两种状态取消均已晚；原生回执只能由原生确认链或会话失效/被取代结算，不能借用 PTY 确认结果。
-	phase: "awaiting_readiness" | "awaiting_submit_confirmation" | "awaiting_codex_native_acceptance_confirmation";
+	phase:
+		| "awaiting_readiness"
+		| "awaiting_submit_confirmation"
+		| "awaiting_codex_native_acceptance_confirmation"
+		| "awaiting_claude_inbox_confirmation";
 	promptText: string;
 	// null 表示只粘贴、还没写提交 CR；计数器区分 CR 前的回显与提交后的新输出。
 	outputChunkArrivalSequenceNumberAtSubmitCarriageReturn: number | null;

@@ -53,6 +53,8 @@ export function collectQueuedTaskPromptDeliveryChainFromHead(
 // 代码围栏与下一条的开头黏成同一个块。各段先去掉首尾空白，于是「用户自己末尾多敲了两个回车」
 // 不会让拼出来的正文出现三四个空行。
 export function buildMergedQueuedTaskPromptDeliveryText(chain: readonly QueuedTaskPromptDeliveryEntry[]): string {
+	// 程序消息独占一条，使用账本冻结的原文，不能让合并格式化改变摘要。
+	if (chain.length === 1 && chain[0].programmaticInjectionLedgerReceiptLink) return chain[0].text;
 	return chain
 		.map((entry) => entry.text.trim())
 		.filter((text) => text.length > 0)

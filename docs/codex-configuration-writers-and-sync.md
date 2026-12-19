@@ -113,9 +113,11 @@ npm run test:guarded -- --project runtime-integration test/integration/codex-tas
 
 ## 新原生会话的权限继承
 
+2026-12-19 在 0.174.0 与 0.178.0 复现了受管续接后「批准计划并清空上下文」的权限变化。TUI 可能在新建 thread 时用本地值覆盖正确的宿主默认，既可能增加审批，也可能丢失只读限制。排查时同时核对沙箱、审批策略和审批接收方。详见[复现矩阵与修复边界](runbooks/codex-plan-mode-exit-recovery.md#批准计划并清空上下文后反复要求确认)。
+
 本任务实施期间，用户报告多个会话从 Full Access 变为 Ask for Approval，以及看板仍显示 Full Access、原生操作却需要审批。现场账本没有权限字段被传播的记录；当前实施会话的原生 ID 与启动核验的 ID 不同，新会话首个回合是 `on-request + workspace-write`。
 
-隔离的 Codex CLI 0.164.0 实验确认：仅通过 thread RPC 恢复旧会话为 `never + dangerFullAccess` 时，同一 app-server 再创建新 thread 仍使用 `on-request + workspaceWrite`。现在受管宿主同时获得已选择且原生配置支持的权限默认，原有逐会话核验继续保留，计划转实施创建的新 thread 能继承 Full Access。专用 CLI 旗标继续优先于配置覆盖。
+隔离的 Codex CLI 0.164.0 实验确认，仅通过 thread RPC 恢复旧会话为 `never + dangerFullAccess` 时，同一 app-server 再创建新 thread 仍使用 `on-request + workspaceWrite`。此前修复已让受管宿主同时获得所选且原生配置支持的权限默认，并保留逐会话核验。新 thread 没有显式覆盖时才能沿用这些默认。专用 CLI 旗标继续优先于配置覆盖。
 
 权限配置的 `-c` 覆盖保持原始先后顺序，较晚的点路径限制不会被较早的整体表覆盖；专用 CLI 旗标最后生效，并支持 `-s=read-only`、`-a=never`、`-c=approval_policy="never"` 等短选项附加值。新建与恢复宿主使用同一份配置分流，权限配置不再重复透传。
 
