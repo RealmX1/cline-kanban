@@ -12,6 +12,7 @@ import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { Browser, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { nodeScriptHeader } from "../utilities/node-script-header";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -23,6 +24,12 @@ const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
 
 it.skipIf(!packagedCliPath).each([
+	{
+		mainAgentId: "claude",
+		destinationKind: "existing_codex_session",
+		targetAgentId: "codex",
+		handoverAction: "override",
+	},
 	{ mainAgentId: "claude", destinationKind: "new_codex_session", targetAgentId: "codex", handoverAction: "ready" },
 	{
 		mainAgentId: "claude",
@@ -192,6 +199,7 @@ setInterval(() => {}, 1000);
 			await waitForRuntimeServerStartupBannerOrSigkillChild(child);
 			return child;
 		};
+		await registerExistingProjectInIsolatedFixtureHome(fixture, repository.repositoryPath);
 		let runtime = await startRuntime();
 		let browser: Browser | undefined;
 		let stopTestTaskSessions: (() => Promise<unknown>) | undefined;
@@ -227,11 +235,15 @@ setInterval(() => {}, 1000);
 				),
 			);
 			let createdTaskOutput = "";
+			let creationDiagnostics = "";
+			createTaskProcess.stderr?.on("data", (chunk) => {
+				creationDiagnostics += String(chunk);
+			});
 			createTaskProcess.stdout?.on("data", (chunk) => {
 				createdTaskOutput += String(chunk);
 			});
 			expect(await waitForChildProcessExit(createTaskProcess, 45_000)).toBe(true);
-			expect(createTaskProcess.exitCode).toBe(0);
+			expect(createTaskProcess.exitCode, creationDiagnostics.slice(-1200)).toBe(0);
 			const taskId = (JSON.parse(createdTaskOutput) as { task: { id: string } }).task.id;
 			const origin = `http://127.0.0.1:${port}`;
 			const client = (workspaceId?: string) =>
@@ -243,6 +255,7 @@ setInterval(() => {}, 1000);
 						}),
 					],
 				});
+
 			const workspaceId = (await client().projects.list.query()).projects.find(
 				(project) => project.path === repository.repositoryPath,
 			)?.id;
@@ -259,24 +272,10 @@ setInterval(() => {}, 1000);
 			const backlog = state.board.columns.find((column) => column.id === "backlog");
 			const card = backlog?.cards.find((candidate) => candidate.id === taskId);
 			if (!backlog || !card) throw new Error("隔离主卡片不存在");
-			backlog.cards = backlog.cards.filter((candidate) => candidate.id !== taskId);
-			card.startInPlanMode = false;
-			card.taskAgentPermissionMode = "bypass_all_permission_prompts";
-			state.board.columns.find((column) => column.id === "in_progress")?.cards.push(card);
-			await scoped.workspace.saveState.mutate({
-				board: state.board,
-				sessions: state.sessions,
-				expectedRevision: state.revision,
-			});
-			const mainStarted = await scoped.runtime.startTaskSession.mutate({
-				taskId,
-				agentId: mainAgentId,
-				prompt: "主会话工作",
-				baseRef: card.baseRef,
-				worktreeMode: "inplace",
-				startInPlanMode: false,
-			});
-			expect(mainStarted.ok).toBe(true);
+			await scoped.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress.mutate({ taskId });
+			await expect
+				.poll(() => existsSync(join(repository.repositoryPath, `launch-${taskId}.json`)), { timeout: 15000 })
+				.toBe(true);
 			const nativeSourceId = "11111111-1111-4111-8111-111111111111";
 			const sourceTranscriptPath = join(fixture.isolatedHomeDirectoryPath, `old-${mainAgentId}-transcript.jsonl`);
 			writeFileSync(
@@ -303,28 +302,28 @@ setInterval(() => {}, 1000);
 				metadata: { source: mainAgentId, hookEventName: "Stop" },
 			});
 
-			const existingPeerId = "task-conversation-session-33333333-3333-4333-8333-333333333333";
+			let existingPeerId = "";
 			if (isExistingTarget) {
-				const started = await scoped.runtime.startTaskSession.mutate({
-					taskId: existingPeerId,
-					workspaceTaskId: taskId,
+				const started = await scoped.runtime.createTaskConversationSession.mutate({
+					taskId,
 					agentId: targetAgentId,
+					sessionRole: "task_collaborator",
 					requestedAgentSessionTransport: targetSessionTransport,
-					prompt: "既有协作工作",
-					baseRef: card.baseRef,
-					worktreeMode: "inplace",
+					...(targetAgentId === "omp" ? { modelId: "test/isolated-omp" } : {}),
+					contextSource: "fresh",
+					initialMessage: "既有协作工作",
+					creationReason: "隔离浏览器验证已有会话接任",
+					idempotencyKey: "existing-target",
 					startInPlanMode: false,
-					taskConversationSessionMetadata: {
-						workspaceTaskId: taskId,
-						taskConversationSessionRole: "task_collaborator",
-						taskConversationSessionContextSource: "started_from_scratch",
-						parentTaskConversationSessionId: null,
-						mainSessionOriginTurnNumber: null,
-						mainSessionOriginUserMessagePreview: null,
-						latestUserMessagePreview: "既有协作工作",
-					},
 				});
-				expect(started.ok, started.error).toBe(true);
+				expect(started.ok, JSON.stringify(started)).toBe(true);
+				existingPeerId = started.creation?.taskConversationSessionId ?? "";
+				assert(existingPeerId);
+				await expect
+					.poll(() => existsSync(join(repository.repositoryPath, `launch-${existingPeerId}.json`)), {
+						timeout: 15000,
+					})
+					.toBe(true);
 				await scoped.hooks.ingest.mutate({
 					taskId: existingPeerId,
 					workspaceId,
@@ -343,7 +342,7 @@ setInterval(() => {}, 1000);
 					metadata: { source: targetAgentId, hookEventName: "Stop" },
 				});
 			}
-			if (handoverAction === "wait" || handoverAction === "force") {
+			if (handoverAction === "wait" || handoverAction === "force" || handoverAction === "override") {
 				for (const id of [taskId, existingPeerId])
 					await scoped.hooks.ingest.mutate({
 						taskId: id,
@@ -366,7 +365,7 @@ setInterval(() => {}, 1000);
 			await page.goto(`${origin}/${workspaceId}?task=${taskId}`);
 			const onboarding = page.getByRole("dialog").filter({ hasText: "Get started" });
 			await onboarding.waitFor({ state: "visible" });
-			await onboarding.getByRole("button", { name: "Close", exact: true }).click();
+			await onboarding.getByRole("button", { name: "关闭填写窗口", exact: true }).click();
 			await page.getByLabel("工作台格位 1").selectOption("task_sessions");
 			await page.screenshot({ path: join(evidenceDirectory, "sessions-before-handover.png") });
 			writeFileSync(join(evidenceDirectory, "sessions-before-handover.html"), await page.content());
@@ -411,7 +410,7 @@ setInterval(() => {}, 1000);
 				expect(pageErrors).toEqual([]);
 				return;
 			}
-			if (handoverAction === "wait" || handoverAction === "force") {
+			if (handoverAction === "wait" || handoverAction === "force" || handoverAction === "override") {
 				for (const name of ["暂不交接", "等待两者都停下后自动交接", "中断并强制交接"])
 					await expect.poll(() => page.getByRole("button", { name, exact: true }).count()).toBe(1);
 				await expect.poll(() => page.getByText("正在生成：Agent 回合尚未结束。", { exact: true }).count()).toBe(2);
@@ -444,6 +443,25 @@ setInterval(() => {}, 1000);
 						exact: true,
 					})
 					.click();
+				if (handoverAction === "override") {
+					const control = page.getByRole("button", { name: "查看阻塞并强制交接", exact: true });
+					await control.first().waitFor({ state: "visible" });
+					const waiting = (await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record;
+					expect(waiting?.status).toBe("waiting_for_sessions_to_stop");
+					expect(
+						await page
+							.getByRole("button", { name: "等待两者都停下后自动交接", exact: true, includeHidden: true })
+							.count(),
+					).toBe(0);
+					await control.first().click();
+					await page.getByRole("button", { name: "确认中断并交接", exact: true }).click();
+					await expect
+						.poll(async () => (await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record)
+						.toMatchObject({
+							handoverId: waiting?.handoverId,
+							busySessionHandoverStrategy: "interrupt_blocking_sessions",
+						});
+				}
 				if (handoverAction === "wait") {
 					await expect
 						.poll(
@@ -485,7 +503,7 @@ setInterval(() => {}, 1000);
 					agentId: targetAgentId,
 					taskConversationSessionId: existingPeerId,
 				});
-				if (handoverAction === "force") {
+				if (handoverAction === "force" || handoverAction === "override") {
 					await expect
 						.poll(() => readFileSync(join(repository.repositoryPath, `launch-${existingPeerId}.json`), "utf8"), {
 							timeout: 30_000,

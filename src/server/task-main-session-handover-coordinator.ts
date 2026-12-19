@@ -45,6 +45,7 @@ import {
 } from "../core/task-main-session-handover-agent-capabilities";
 import type {
 	TaskMainSessionHandoverCancelRequest,
+	TaskMainSessionHandoverInterruptRequest,
 	TaskMainSessionHandoverMaterial,
 	TaskMainSessionHandoverMaterialSelection,
 	TaskMainSessionHandoverPrepareResponse,
@@ -275,12 +276,52 @@ export function isConversationSessionStillGenerating(summary: RuntimeTaskSession
 	);
 }
 
+function interruptionIdentity(summary: RuntimeTaskSessionSummary) {
+	return {
+		taskConversationSessionId: summary.taskId,
+		agentId: summary.agentId,
+		nativeSessionId: summary.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
+		workingDirectoryPath: summary.workspacePath,
+		runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+		pid: summary.pid,
+		startedAt: summary.startedAt,
+		agentResponseGenerationTurnSequence: summary.agentResponseGenerationTurnSequence,
+		promptSubmissionAttemptedAtMs: summary.agentConversationPromptSubmissionAcceptance?.attemptedAtMs ?? null,
+	};
+}
+function interruptionFingerprint(summary: RuntimeTaskSessionSummary) {
+	return createHash("sha256")
+		.update(JSON.stringify(interruptionIdentity(summary)))
+		.digest("hex");
+}
+
+function captureInterruptions(sessions: (RuntimeTaskSessionSummary | undefined)[], confirmed?: string[]) {
+	return sessions.flatMap((summary) => {
+		if (!summary || !isConversationSessionWaitingBeforeHandover(summary)) return [];
+		if (confirmed && !confirmed.includes(interruptionFingerprint(summary)))
+			throw new TRPCError({ code: "CONFLICT", message: "阻塞会话或回合已变化，未中断，请核对最新状态。" });
+		return [
+			{
+				...interruptionIdentity(summary),
+				agentId: taskMainSessionHandoverAgentIdSchema.parse(summary.agentId),
+				stopAttemptCount: 0,
+				lastStopAttemptAtMs: null,
+				confirmedStoppedAtMs: null,
+				lastError: null,
+			},
+		];
+	});
+}
+
 function describeConversationSessionHandoverBlock(
 	summary: RuntimeTaskSessionSummary | null | undefined,
 ): NonNullable<TaskMainSessionHandoverPrepareResponse["blockingConversationSessions"]>[number] | null {
 	if (!summary) return null;
 	const facets = resolveSessionFacets(summary);
-	const identity = { taskConversationSessionId: summary.taskId };
+	const identity = {
+		taskConversationSessionId: summary.taskId,
+		interruptionFingerprint: interruptionFingerprint(summary),
+	};
 	if (facets.userTurnKind === "needs_input" || facets.liveness === "starting" || facets.liveness === "retrying")
 		return {
 			...identity,
@@ -320,6 +361,24 @@ function isConversationSessionWaitingBeforeHandover(
 	)
 		return false;
 	return describeConversationSessionHandoverBlock(summary) !== null;
+}
+
+function currentHandoverStatus(
+	record: TaskMainSessionHandoverRecord | null,
+	sessions: Record<string, RuntimeTaskSessionSummary>,
+) {
+	if (record?.status !== "waiting_for_sessions_to_stop") return { record };
+	const blockingConversationSessions = [
+		record.sourceTaskConversationSessionId,
+		record.targetTaskConversationSessionId,
+	].flatMap((id) => {
+		const summary = sessions[id];
+		const block = isConversationSessionWaitingBeforeHandover(summary, record)
+			? describeConversationSessionHandoverBlock(summary)
+			: null;
+		return block ? [block] : [];
+	});
+	return { record, blockingConversationSessions };
 }
 
 const systemIntent = () =>
@@ -894,7 +953,23 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			}
 			state.manager.applyTaskConversationSessionMetadata(summary.taskId, summary.taskConversationSessionMetadata);
 		}
-		await deps.broadcastState(scope.workspaceId, scope.workspacePath);
+		// 观察者故障不能阻断已落盘的交接或把成功投递改写为失败。
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				deps.broadcastState(scope.workspaceId, scope.workspacePath),
+				new Promise<void>((resolve) => {
+					timer = setTimeout(() => {
+						deps.warn("交接状态广播超时，将继续核验实际会话状态。");
+						resolve();
+					}, 1000);
+				}),
+			]);
+		} catch (error) {
+			deps.warn(`交接状态广播失败：${String(error)}`);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
 	}
 	async function setRecord(
 		scope: RuntimeTrpcWorkspaceScope,
@@ -2217,7 +2292,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					.flatMap((column) => column.cards)
 					.filter((card) => isHandoverPendingProgress(card.taskMainSessionHandover));
 				if (cards.length === 0) {
-					pendingScopes.delete(workspaceId);
+					if (pendingScopes.get(workspaceId) === scope) pendingScopes.delete(workspaceId);
 					continue;
 				}
 				for (const card of cards) {
@@ -2355,7 +2430,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 										? "原交接材料缺失，无法重新交接。"
 										: null;
 		return {
-			record,
+			...currentHandoverStatus(record, state.sessions),
 			recoveryAvailability: {
 				canRetryUndeliveredReport,
 				canRecreateCodexSession:
@@ -2650,7 +2725,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				await syncManager(scope);
 			},
 		);
-		pendingScopes.set(scope.workspaceId, scope);
+		pendingScopes.set(scope.workspaceId, { ...scope });
 		void sweep().catch((error) => deps.warn(`主会话恢复调度失败：${String(error)}`));
 		return await getStatus(scope, input);
 	}
@@ -2752,18 +2827,20 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						kanbanRequestOriginActorEvidence: evidence,
 					})
 				: systemIntent();
-			await deps.serializer.runTaskCardActionCommandSeriallyForTaskCards(
+			const accepted = await deps.serializer.runTaskCardActionCommandSeriallyForTaskCards(
 				scope.workspaceId,
 				[input.taskId],
 				async () => {
 					const current = await loadState(scope);
 					const card = findCard(current.board, input.taskId);
-					if (card.taskMainSessionHandover?.handoverId === input.requestId) return;
+
 					if (
 						input.expectedTaskIncarnationCreatedAtEpochMs !== undefined &&
 						card.createdAt !== input.expectedTaskIncarnationCreatedAtEpochMs
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "原任务身份已变化，请重新打开交接预览。" });
+					if (card.taskMainSessionHandover?.handoverId === input.requestId)
+						return currentHandoverStatus(card.taskMainSessionHandover, current.sessions);
 					if (resolveMainTaskConversationSessionId(card) !== input.expectedMainTaskConversationSessionId)
 						throw new TRPCError({ code: "CONFLICT", message: "主会话已经变化，请重新打开交接预览。" });
 					const source = resolveHandoverSourceSummary(card, current.sessions);
@@ -2775,7 +2852,11 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							card,
 						);
 					} catch (error) {
-						if (!(error instanceof TaskMainSessionHandoverExecutionProhibitedError)) throw error;
+						if (
+							!(error instanceof TaskMainSessionHandoverExecutionProhibitedError) &&
+							!(error instanceof TaskExecutionBlockedByPeerInstanceOwnershipTransferError)
+						)
+							throw error;
 						throw new TRPCError({ code: "PRECONDITION_FAILED", message: error.message });
 					}
 					if (
@@ -2822,29 +2903,9 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						busySessionHandoverStrategy: input.busySessionHandoverStrategy ?? "wait_until_ready",
 						blockingSessionInterruptionRequests:
 							input.busySessionHandoverStrategy === "interrupt_blocking_sessions"
-								? [source, current.sessions[targetId]].flatMap((summary) =>
-										summary && isConversationSessionWaitingBeforeHandover(summary)
-											? [
-													{
-														taskConversationSessionId: summary.taskId,
-														agentId: taskMainSessionHandoverAgentIdSchema.parse(summary.agentId),
-														nativeSessionId:
-															summary.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
-														workingDirectoryPath: summary.workspacePath,
-														runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
-														pid: summary.pid,
-														startedAt: summary.startedAt,
-														agentResponseGenerationTurnSequence:
-															summary.agentResponseGenerationTurnSequence,
-														promptSubmissionAttemptedAtMs:
-															summary.agentConversationPromptSubmissionAcceptance?.attemptedAtMs ?? null,
-														stopAttemptCount: 0,
-														lastStopAttemptAtMs: null,
-														confirmedStoppedAtMs: null,
-														lastError: null,
-													},
-												]
-											: [],
+								? captureInterruptions(
+										[source, current.sessions[targetId]],
+										input.confirmedInterruptionFingerprints,
 									)
 								: undefined,
 						existingTargetSessionBinding: isTaskMainSessionHandoverExistingTarget(input.destination)
@@ -2884,16 +2945,98 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							: state.sessions,
 						value: null,
 					}));
-					await syncManager(scope);
+					return currentHandoverStatus(record, current.sessions);
 				},
 			);
-			pendingScopes.set(scope.workspaceId, scope);
+			pendingScopes.set(scope.workspaceId, { ...scope });
+			// 同一张卡先同步暂停元数据，再核对中断条件。受理回执不依赖广播完成。
+			void deps.serializer
+				.runTaskCardActionCommandSeriallyForTaskCards(scope.workspaceId, [input.taskId], () => syncManager(scope))
+				.catch((error) => deps.warn(`交接会话同步失败：${String(error)}`));
 			void sweep().catch((error) => deps.warn(`主会话交接调度失败：${String(error)}`));
-			return {
-				record:
-					findCard((await loadPersistedWorkspaceStateById(scope.workspaceId)).board, input.taskId)
-						.taskMainSessionHandover ?? null,
-			};
+			return accepted;
+		},
+		interrupt: async (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: TaskMainSessionHandoverInterruptRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
+		) => {
+			const intent = evidence
+				? await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
+						taskMutationIntentKind: "runtime_request_task_main_session_handover",
+						kanbanRequestOriginActorEvidence: evidence,
+					})
+				: systemIntent();
+			const result = await deps.serializer
+				.runTaskCardActionCommandSeriallyForTaskCards(scope.workspaceId, [input.taskId], async () => {
+					const state = await loadState(scope);
+					const card = findCard(state.board, input.taskId);
+					const record = card.taskMainSessionHandover;
+					if (
+						card.createdAt !== input.expectedTaskIncarnationCreatedAtEpochMs ||
+						!record ||
+						record.handoverId !== input.expectedHandoverId
+					)
+						throw new TRPCError({ code: "CONFLICT", message: "原任务或交接已变化，未中断会话。" });
+					if (record.status !== "waiting_for_sessions_to_stop")
+						return currentHandoverStatus(record, state.sessions);
+					if (
+						resolveMainTaskConversationSessionId(card) !== record.sourceTaskConversationSessionId ||
+						record.automaticRecovery?.classification === "execution_prohibited"
+					)
+						throw new TRPCError({ code: "CONFLICT", message: "主会话已变化或交接已停止。" });
+					await assertTaskCanProceedWithMainSessionHandover(scope, state, card);
+					// 原授权按会话及回合冻结，后续确认只能补充尚未授权的另一方，不能重置已执行的停止。
+					const previous = record.blockingSessionInterruptionRequests ?? [];
+					const interruptions = captureInterruptions(
+						[
+							state.sessions[record.sourceTaskConversationSessionId],
+							state.sessions[record.targetTaskConversationSessionId],
+						].filter(
+							(summary) =>
+								summary && !previous.some((item) => item.taskConversationSessionId === summary.taskId),
+						),
+						input.confirmedInterruptionFingerprints,
+					);
+					if (!interruptions.length) return currentHandoverStatus(record, state.sessions);
+					const saved = await mutateWorkspaceState(scope.workspacePath, intent, (latest) => {
+						const current = findCard(latest.board, input.taskId);
+						if (
+							current.createdAt !== card.createdAt ||
+							resolveMainTaskConversationSessionId(current) !== record.sourceTaskConversationSessionId ||
+							current.taskMainSessionHandover?.handoverId !== record.handoverId ||
+							current.taskMainSessionHandover.status !== "waiting_for_sessions_to_stop" ||
+							current.taskMainSessionHandover.automaticRecovery?.classification === "execution_prohibited"
+						)
+							throw new TRPCError({ code: "CONFLICT", message: "交接已变化，未中断会话。" });
+						assertTaskMainSessionHandoverCardCanExecute(current, getTaskColumnId(latest.board, input.taskId));
+						const next: TaskMainSessionHandoverRecord = {
+							...current.taskMainSessionHandover,
+							busySessionHandoverStrategy: "interrupt_blocking_sessions",
+							blockingSessionInterruptionRequests: [...previous, ...interruptions],
+							updatedAt: Date.now(),
+						};
+						return {
+							board: replaceCard(latest.board, input.taskId, (entry) => ({
+								...entry,
+								taskMainSessionHandover: next,
+							})),
+							value: next,
+						};
+					});
+					return currentHandoverStatus(saved.value, state.sessions);
+				})
+				.catch((error: unknown) => {
+					if (
+						error instanceof TaskMainSessionHandoverExecutionProhibitedError ||
+						error instanceof TaskExecutionBlockedByPeerInstanceOwnershipTransferError
+					)
+						throw new TRPCError({ code: "PRECONDITION_FAILED", message: error.message });
+					throw error;
+				});
+			pendingScopes.set(scope.workspaceId, { ...scope });
+			void sweep().catch((error) => deps.warn(`强制交接调度失败：${String(error)}`));
+			return result;
 		},
 		retry: async (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -2969,7 +3112,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					);
 				},
 			);
-			pendingScopes.set(scope.workspaceId, scope);
+			pendingScopes.set(scope.workspaceId, { ...scope });
 			void sweep().catch((error) => deps.warn(`主会话交接重试失败：${String(error)}`));
 			return {
 				record:

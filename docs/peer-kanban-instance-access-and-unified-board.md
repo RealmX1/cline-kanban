@@ -201,6 +201,10 @@ kanban task create --instance ws-b --project cline-kanban \
 
 ## 机制
 
+### 远端主会话交接
+
+普通交接由 `operate` 受理。强制交接和等待中的中断操作仅向已核验的 `act_as_user` 看板网页开放。来访实例独立转发请求，核对浏览器会话后附交接专用证明，所属实例在写入时复核来源、授权和网页身份。旧实例未声明能力时仅可等待。CLI、普通重试与自动操作不能借此取得强制中断权限，跨实例仍禁止覆盖汇报正文及指定主机路径。
+
 ### 请求转发
 
 浏览器或 CLI 带着限定项目 ID 发来的 tRPC 请求，由本机 runtime 在进入本机处理之前接走（`src/server/peer-kanban-instance-trpc-request-forwarder.ts`）：

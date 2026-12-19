@@ -22,6 +22,7 @@ import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-acti
 import {
 	cancelTaskMainSessionHandover,
 	getTaskMainSessionHandoverStatus,
+	interruptTaskMainSessionHandover,
 	prepareTaskMainSessionHandover,
 	recoverTaskMainSessionHandoverWithNewAgentSession,
 	recoverTaskMainSessionHandoverWithNewCodexSession,
@@ -39,8 +40,10 @@ import type {
 import type { BoardCard } from "@/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
+import { followHandover, HandoverRejected } from "./follow-handover";
+
 const handoverStatusLabels = {
-	waiting_for_sessions_to_stop: "正在等待相关会话停下，随后自动交接。",
+	waiting_for_sessions_to_stop: "交接已受理，正在核对接任条件。",
 	report_delivery_pending: "新主会话正在接任并读取交接材料。",
 	awaiting_user_message: "新主会话已接任，汇报后等待你的下一条消息。",
 	failed: "交接暂未完成。",
@@ -48,23 +51,114 @@ const handoverStatusLabels = {
 	completed: "主会话交接已完成。",
 };
 
-const HANDOVER_STATUS_POLL_INTERVAL_MS = 1000;
-
-function abortableHandoverDelay(ms: number, signal: AbortSignal): Promise<boolean> {
-	if (signal.aborted) {
-		return Promise.resolve(false);
+function unconfirmedBlockers(status: TaskMainSessionHandoverStatusResponse) {
+	return status.blockingConversationSessions?.filter(
+		(block) =>
+			!status.record?.blockingSessionInterruptionRequests?.some(
+				(item) => item.taskConversationSessionId === block.taskConversationSessionId,
+			),
+	);
+}
+function InterruptWaitingHandover({
+	workspaceId,
+	taskId,
+	createdAt,
+	handoverId,
+}: {
+	workspaceId: string;
+	taskId: string;
+	createdAt: number;
+	handoverId: string;
+}) {
+	const [snapshot, setSnapshot] = useState<TaskMainSessionHandoverStatusResponse | null>(null);
+	const [pending, setPending] = useState(false);
+	const [message, setMessage] = useState("");
+	const lock = useRef(false);
+	async function check() {
+		if (lock.current) return;
+		lock.current = true;
+		setPending(true);
+		setMessage("");
+		try {
+			const status = await getTaskMainSessionHandoverStatus(workspaceId, taskId);
+			const blockers = unconfirmedBlockers(status);
+			if (status.record?.handoverId !== handoverId || status.record.status !== "waiting_for_sessions_to_stop")
+				setMessage("交接进度已更新，请查看最新状态。");
+			else if (!status.canInterruptBlockingSessions || !blockers?.every((entry) => entry.interruptionFingerprint))
+				setMessage("当前实例未提供强制交接，请核对版本及视同本人权限。");
+			else if (!blockers.length) setMessage("当前没有需要确认中断的会话。");
+			else setSnapshot({ ...status, blockingConversationSessions: blockers });
+		} catch (error) {
+			setMessage(String(error));
+		} finally {
+			lock.current = false;
+			setPending(false);
+		}
 	}
-	return new Promise<boolean>((resolve) => {
-		const onAbort = () => {
-			window.clearTimeout(timer);
-			resolve(false);
-		};
-		const timer = window.setTimeout(() => {
-			signal.removeEventListener("abort", onAbort);
-			resolve(true);
-		}, ms);
-		signal.addEventListener("abort", onAbort, { once: true });
-	});
+	async function interrupt() {
+		if (!snapshot || lock.current) return;
+		lock.current = true;
+		setPending(true);
+		setSnapshot(null);
+		try {
+			const response = await interruptTaskMainSessionHandover(workspaceId, {
+				taskId,
+				expectedTaskIncarnationCreatedAtEpochMs: createdAt,
+				expectedHandoverId: handoverId,
+				confirmedInterruptionFingerprints:
+					snapshot.blockingConversationSessions?.flatMap((entry) =>
+						entry.interruptionFingerprint ? [entry.interruptionFingerprint] : [],
+					) ?? [],
+			});
+			setMessage(
+				response.record?.busySessionHandoverStrategy === "interrupt_blocking_sessions"
+					? "已确认中断，正在核对停止结果。"
+					: "交接进度已更新，请查看最新状态。",
+			);
+		} catch (error) {
+			setMessage(String(error));
+		} finally {
+			lock.current = false;
+			setPending(false);
+		}
+	}
+	return (
+		<>
+			<Button disabled={pending} size="sm" variant="ghost" onClick={() => void check()}>
+				查看阻塞并强制交接
+			</Button>
+			{message && <p role="status">{message}</p>}
+			<Dialog
+				open={snapshot !== null}
+				onOpenChange={(value) => {
+					if (!value) setSnapshot(null);
+				}}
+			>
+				<DialogHeader title="中断阻塞会话并继续本次交接？" />
+				<DialogBody>
+					<DialogDescription>
+						将终止下列会话正在执行的工作。历史与文件保留，未完成的操作可能中断。
+					</DialogDescription>
+					{snapshot?.blockingConversationSessions?.map((entry) => (
+						<p key={entry.taskConversationSessionId}>
+							{entry.taskConversationSessionId === snapshot.record?.sourceTaskConversationSessionId
+								? "原主会话"
+								: "接任会话"}
+							（{entry.taskConversationSessionId}）{entry.description}
+						</p>
+					))}
+				</DialogBody>
+				<DialogFooter>
+					<Button variant="ghost" onClick={() => setSnapshot(null)}>
+						继续等待
+					</Button>
+					<Button variant="danger" disabled={pending} onClick={() => void interrupt()}>
+						确认中断并交接
+					</Button>
+				</DialogFooter>
+			</Dialog>
+		</>
+	);
 }
 
 export function TaskMainSessionHandoverAction({
@@ -102,7 +196,9 @@ export function TaskMainSessionHandoverAction({
 	const [isPreparingNoteImages, setIsPreparingNoteImages] = useState(false);
 	const [planPaths, setPlanPaths] = useState("");
 	const [busy, setBusy] = useState(false);
-	const [handoverAccepted, setHandoverAccepted] = useState(false);
+	const [submitted, setSubmitted] = useState(false);
+	const [rejected, setRejected] = useState(false);
+	const [observed, setObserved] = useState<TaskMainSessionHandoverStatusResponse | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [showWaitChoice, setShowWaitChoice] = useState(false);
 	const submissionProgress = useFloatingFormSubmissionProgress();
@@ -110,7 +206,7 @@ export function TaskMainSessionHandoverAction({
 	const requestId = useRef(createRandomUuidV4WithInsecureContextFallback());
 	const boundTaskIncarnationCreatedAtEpochMs = useRef(taskCard.createdAt);
 	const requestEpoch = useRef(0);
-	const submitRequestInFlightEpoch = useRef<number | null>(null);
+	const submittedEpoch = useRef<number | null>(null);
 	const activeSubmittedHandoverIdRef = useRef<string | null>(null);
 	const handoverPollAbortControllerRef = useRef<AbortController | null>(null);
 	const record = taskCard.taskMainSessionHandover;
@@ -142,7 +238,8 @@ export function TaskMainSessionHandoverAction({
 		setPreview(null);
 		setError(null);
 		setBusy(false);
-		setHandoverAccepted(false);
+		setSubmitted(false);
+		setObserved(null);
 		clearSubmissionProgress();
 		setRecoveryAvailability(undefined);
 		setRecoveryConfirmationOpen(false);
@@ -256,13 +353,17 @@ export function TaskMainSessionHandoverAction({
 			: (getRuntimeAgentCatalogEntry(recordTargetAgentId)?.label ?? recordTargetAgentId);
 	const inProgress =
 		record &&
-		["waiting_for_sessions_to_stop", "report_delivery_pending", "awaiting_user_message"].includes(record.status);
+		(["waiting_for_sessions_to_stop", "report_delivery_pending", "awaiting_user_message"].includes(record.status) ||
+			(record.status === "failed" &&
+				record.automaticRecovery?.classification === "waiting_for_machine_evidence" &&
+				record.automaticRecovery.nextAttemptAt !== null));
 	const selectedBlockingSessions = preview
 		? (
 				preview.blockingConversationSessions ??
 				preview.busyTaskConversationSessionIds.map((id) => ({
 					taskConversationSessionId: id,
 					description: "状态待核验：等待确认会话是否可接任。",
+					interruptionFingerprint: undefined,
 				}))
 			).filter(
 				(entry) =>
@@ -271,6 +372,12 @@ export function TaskMainSessionHandoverAction({
 			)
 		: [];
 	const targetIsBusy = selectedBlockingSessions.length > 0;
+	const canForce =
+		preview?.canInterruptBlockingSessions === true &&
+		selectedBlockingSessions.every((entry) => entry.interruptionFingerprint);
+	const confirmed = selectedBlockingSessions.flatMap((entry) =>
+		entry.interruptionFingerprint ? [entry.interruptionFingerprint] : [],
+	);
 	async function openPreview() {
 		handoverPollAbortControllerRef.current?.abort();
 		handoverPollAbortControllerRef.current = null;
@@ -279,7 +386,8 @@ export function TaskMainSessionHandoverAction({
 		const epoch = ++requestEpoch.current;
 		setOpen(true);
 		setBusy(true);
-		setHandoverAccepted(false);
+		setSubmitted(false);
+		setObserved(null);
 		clearSubmissionProgress();
 		setError(null);
 		setPreview(null);
@@ -319,7 +427,14 @@ export function TaskMainSessionHandoverAction({
 	async function submit(
 		busySessionHandoverStrategy: "wait_until_ready" | "interrupt_blocking_sessions" = "wait_until_ready",
 	) {
-		if (!preview || busy || submitRequestInFlightEpoch.current === requestEpoch.current) return;
+		if (
+			!preview ||
+			busy ||
+			submitted ||
+			submittedEpoch.current === requestEpoch.current ||
+			(busySessionHandoverStrategy === "interrupt_blocking_sessions" && !canForce)
+		)
+			return;
 		if (target !== "new_codex_session" && !selectedExistingPeer?.available) {
 			setError(selectedExistingPeer?.unavailableReason ?? "所选会话已不可用，请重新打开交接预览。");
 			return;
@@ -338,196 +453,149 @@ export function TaskMainSessionHandoverAction({
 			return;
 		}
 		setBusy(true);
-		setHandoverAccepted(false);
-		submitRequestInFlightEpoch.current = epoch;
-		// 后端直接把 requestId 存为 handoverId；在发请求前先登记，避免 WebSocket 先于 HTTP 响应推送新记录时误触发重置。
-		activeSubmittedHandoverIdRef.current = requestId.current;
+		submittedEpoch.current = epoch;
+		setRejected(false);
+		setSubmitted(true);
+		const submission = requestTaskMainSessionHandover(workspaceId, {
+			taskId: taskCard.id,
+			expectedTaskIncarnationCreatedAtEpochMs: boundTaskIncarnationCreatedAtEpochMs.current,
+			expectedMainTaskConversationSessionId: preview.mainTaskConversationSessionId,
+			requestId: requestId.current,
+			busySessionHandoverStrategy,
+			...(busySessionHandoverStrategy === "interrupt_blocking_sessions" && confirmed.length
+				? { confirmedInterruptionFingerprints: confirmed }
+				: {}),
+			destination:
+				target === "new_codex_session"
+					? preview.targetAgentCapabilities
+						? {
+								kind: "new_agent_session",
+								agentId: targetAgentId,
+								...(contextInheritanceMode === "fork_complete_native_conversation"
+									? { contextInheritanceMode }
+									: {}),
+							}
+						: contextInheritanceMode === "fork_complete_native_conversation"
+							? { kind: "new_codex_session", contextInheritanceMode }
+							: { kind: "new_codex_session" }
+					: preview.existingPeerCandidates && selectedExistingPeer
+						? {
+								kind: "existing_agent_session",
+								agentId: selectedExistingPeer.agentId,
+								taskConversationSessionId: target,
+							}
+						: { kind: "existing_codex_session", taskConversationSessionId: target },
+			...(isCleanSwitchWithoutPrompt
+				? {
+						handoverPromptMode: "clean_switch_without_prompt" as const,
+						userContextNotes: "",
+						additionalPlanReferencePaths: [],
+					}
+				: {
+						...(isExistingTarget ? { handoverPromptMode: "send_handover_report" as const } : {}),
+						...(isMaterialCustomized ? { materialSelection } : {}),
+						...(customPromptEdited ? { customReportPromptBody: customPromptText } : {}),
+						...(isCodexTarget && !includeCodexPlanPrefix ? { includeCodexPlanPrefix: false } : {}),
+						...(showNewNonCodexPlanModeOption && !startNewTargetInPlanMode
+							? { startNewTargetInPlanMode: false }
+							: {}),
+						userContextNotes: notes,
+						additionalPlanReferencePaths: materialSelection.includePlanReferences
+							? planPaths
+									.split("\n")
+									.map((line) => line.trim())
+									.filter(Boolean)
+							: [],
+					}),
+		});
+		await monitor(submission);
+	}
+	async function monitor(submission?: Promise<TaskMainSessionHandoverStatusResponse>) {
+		const epoch = requestEpoch.current;
+		const id = requestId.current;
+		activeSubmittedHandoverIdRef.current = id;
+		setBusy(true);
 		setError(null);
 		handoverPollAbortControllerRef.current?.abort();
-		const pollAbortController = new AbortController();
-		handoverPollAbortControllerRef.current = pollAbortController;
+		const controller = new AbortController();
+		handoverPollAbortControllerRef.current = controller;
 		submissionProgress.begin({
-			currentStageLabel: "正在提交主会话交接请求…",
+			currentStageLabel: submission ? "正在提交主会话交接请求…" : "正在核对交接进度…",
 			stages: [
-				{ id: "submit_request", label: "提交交接请求" },
-				{ id: "waiting_for_sessions_to_stop", label: "等待阻塞会话停下" },
-				{
-					id: "report_delivery_pending",
-					label: isCleanSwitchWithoutPrompt ? "切换主会话" : "切换主会话并投递交接材料",
-				},
+				{ id: "submit", label: "提交交接请求" },
+				{ id: "prepare", label: "准备交接" },
+				{ id: "deliver", label: isCleanSwitchWithoutPrompt ? "切换主会话" : "接任并确认汇报" },
 			],
-			activeStageId: "submit_request",
-			detailSummary: `任务：${taskCard.title} (${taskCard.id})`,
-			diagnostics: {
+			activeStageId: "submit",
+			detailSummary: taskCard.title,
+			diagnostics: { workspaceId, taskId: taskCard.id, handoverId: id },
+		});
+		try {
+			const done = await followHandover({
+				submission,
 				workspaceId,
 				taskId: taskCard.id,
-				target,
-				targetAgentId: effectiveTargetAgentId,
-				busySessionHandoverStrategy,
-			},
-		});
-		const syncHandoverRecordStage = (latestRecord: NonNullable<TaskMainSessionHandoverStatusResponse["record"]>) => {
-			if (latestRecord.status === "waiting_for_sessions_to_stop") {
-				submissionProgress.advanceStage("waiting_for_sessions_to_stop", {
-					currentStageLabel:
-						latestRecord.busySessionHandoverStrategy === "interrupt_blocking_sessions"
-							? "正在中断阻塞会话，确认退出后自动交接…"
-							: "正在等待相关会话停下，随后自动交接…",
-					detail: latestRecord.errorMessage,
-					diagnostics: {
-						handoverId: latestRecord.handoverId,
-						status: latestRecord.status,
-						busySessionHandoverStrategy: latestRecord.busySessionHandoverStrategy,
-					},
-				});
-				return;
-			}
-			if (latestRecord.status === "report_delivery_pending") {
-				submissionProgress.advanceStage("report_delivery_pending", {
-					currentStageLabel: isCleanSwitchWithoutPrompt ? "正在切换主会话…" : "新主会话正在接任并读取交接材料…",
-					detail: latestRecord.errorMessage,
-					diagnostics: {
-						handoverId: latestRecord.handoverId,
-						status: latestRecord.status,
-						targetSessionId: latestRecord.targetTaskConversationSessionId,
-					},
-				});
-			}
-		};
-		try {
-			const response = await requestTaskMainSessionHandover(workspaceId, {
-				taskId: taskCard.id,
-				expectedTaskIncarnationCreatedAtEpochMs: boundTaskIncarnationCreatedAtEpochMs.current,
-				expectedMainTaskConversationSessionId: preview.mainTaskConversationSessionId,
-				requestId: requestId.current,
-				busySessionHandoverStrategy,
-				destination:
-					target === "new_codex_session"
-						? preview.targetAgentCapabilities
-							? {
-									kind: "new_agent_session",
-									agentId: targetAgentId,
-									...(contextInheritanceMode === "fork_complete_native_conversation"
-										? { contextInheritanceMode }
-										: {}),
-								}
-							: contextInheritanceMode === "fork_complete_native_conversation"
-								? { kind: "new_codex_session", contextInheritanceMode }
-								: { kind: "new_codex_session" }
-						: preview.existingPeerCandidates && selectedExistingPeer
-							? {
-									kind: "existing_agent_session",
-									agentId: selectedExistingPeer.agentId,
-									taskConversationSessionId: target,
-								}
-							: { kind: "existing_codex_session", taskConversationSessionId: target },
-				...(isCleanSwitchWithoutPrompt
-					? {
-							handoverPromptMode: "clean_switch_without_prompt" as const,
-							userContextNotes: "",
-							additionalPlanReferencePaths: [],
-						}
-					: {
-							...(isExistingTarget ? { handoverPromptMode: "send_handover_report" as const } : {}),
-							...(isMaterialCustomized ? { materialSelection } : {}),
-							...(customPromptEdited ? { customReportPromptBody: customPromptText } : {}),
-							...(isCodexTarget && !includeCodexPlanPrefix ? { includeCodexPlanPrefix: false } : {}),
-							...(showNewNonCodexPlanModeOption && !startNewTargetInPlanMode
-								? { startNewTargetInPlanMode: false }
-								: {}),
-							userContextNotes: notes,
-							additionalPlanReferencePaths: materialSelection.includePlanReferences
-								? planPaths
-										.split("\n")
-										.map((line) => line.trim())
-										.filter(Boolean)
-								: [],
-						}),
-			});
-			if (requestEpoch.current !== epoch || pollAbortController.signal.aborted) return;
-			const initialRecord = response?.record ?? null;
-			if (
-				!initialRecord ||
-				initialRecord.status === "completed" ||
-				initialRecord.status === "awaiting_user_message"
-			) {
-				submissionProgress.complete({ currentStageLabel: "主会话交接已完成" });
-				clearSubmissionProgress();
-				setOpen(false);
-				return;
-			}
-			if (initialRecord.status === "failed" || initialRecord.status === "cancelled") {
-				requestId.current = createRandomUuidV4WithInsecureContextFallback();
-				const suffix =
-					initialRecord.status === "failed" && initialRecord.reportDeliveryAttempt > 0
-						? "（若主会话已切换，请在 Sessions 面板重试或重新打开交接预览。）"
-						: "";
-				throw new Error(`${initialRecord.errorMessage ?? handoverStatusLabels[initialRecord.status]}${suffix}`);
-			}
-			activeSubmittedHandoverIdRef.current = initialRecord.handoverId;
-			setHandoverAccepted(true);
-			syncHandoverRecordStage(initialRecord);
-			let consecutivePollErrors = 0;
-			while (!pollAbortController.signal.aborted && requestEpoch.current === epoch) {
-				const waited = await abortableHandoverDelay(HANDOVER_STATUS_POLL_INTERVAL_MS, pollAbortController.signal);
-				if (!waited || requestEpoch.current !== epoch) return;
-				let statusResponse: TaskMainSessionHandoverStatusResponse;
-				try {
-					statusResponse = await getTaskMainSessionHandoverStatus(workspaceId, taskCard.id);
-					consecutivePollErrors = 0;
-				} catch (pollError) {
-					consecutivePollErrors += 1;
-					if (consecutivePollErrors >= 3) {
-						throw pollError;
+				handoverId: id,
+				signal: controller.signal,
+				onUnconfirmed: () => submissionProgress.update({ currentStageLabel: "正在向所属实例核对交接请求…" }),
+				onProgress: (status) => {
+					const latest = status.record;
+					if (!latest) return;
+					setObserved(status);
+					const blockers = status.blockingConversationSessions;
+					const recovery = latest.automaticRecovery;
+					const confirming = recovery?.classification === "waiting_for_machine_evidence";
+					const preparing =
+						latest.status === "waiting_for_sessions_to_stop" ||
+						(confirming && recovery.stage !== "confirming_report_acceptance");
+					let label = "新主会话正在接任并读取交接材料…";
+					if (confirming) {
+						label =
+							recovery.stage === "confirming_report_acceptance"
+								? "正在确认交接汇报是否已接受…"
+								: recovery.stage === "stopping_blocking_sessions"
+									? "正在确认阻塞会话是否已停止…"
+									: "正在核对接任条件…";
+						if (recovery.nextAttemptAt === null) label = "等待新的核验信息，可在 Sessions 查看详情";
+					} else if (preparing) {
+						label = !blockers
+							? "交接已受理，所属实例未提供阻塞详情。"
+							: blockers.length
+								? !unconfirmedBlockers(status)?.length
+									? "正在中断阻塞会话，确认退出后自动交接…"
+									: "等待会话空闲，展开可查看阻塞并强制交接"
+								: isCleanSwitchWithoutPrompt
+									? "正在切换主会话…"
+									: "正在准备交接材料…";
 					}
-					continue;
-				}
-				if (pollAbortController.signal.aborted || requestEpoch.current !== epoch) return;
-				const latestRecord = statusResponse?.record ?? null;
-				if (!latestRecord || latestRecord.handoverId !== initialRecord.handoverId) {
-					requestId.current = createRandomUuidV4WithInsecureContextFallback();
-					throw new Error("当前交接记录已被其他操作替换或移除，请在 Sessions 面板核对最新状态。");
-				}
-				if (latestRecord.status === "completed" || latestRecord.status === "awaiting_user_message") {
-					submissionProgress.complete({
-						currentStageLabel:
-							latestRecord.status === "awaiting_user_message" ? "新主会话已接任" : "主会话交接已完成",
+					submissionProgress.advanceStage(preparing ? "prepare" : "deliver", {
+						currentStageLabel: label,
+						detail: confirming ? recovery.reason : blockers?.map((entry) => entry.description).join(" ") || null,
+						diagnostics: { status: latest.status, targetSessionId: latest.targetTaskConversationSessionId },
 					});
-					clearSubmissionProgress();
-					setOpen(false);
-					return;
-				}
-				if (latestRecord.status === "failed" || latestRecord.status === "cancelled") {
-					requestId.current = createRandomUuidV4WithInsecureContextFallback();
-					const suffix =
-						latestRecord.status === "failed" && latestRecord.reportDeliveryAttempt > 0
-							? "（若主会话已切换，请在 Sessions 面板重试或重新打开交接预览。）"
-							: "";
-					throw new Error(`${latestRecord.errorMessage ?? handoverStatusLabels[latestRecord.status]}${suffix}`);
-				}
-				syncHandoverRecordStage(latestRecord);
-			}
+				},
+			});
+			if (!done || controller.signal.aborted || requestEpoch.current !== epoch) return;
+			submissionProgress.complete({
+				currentStageLabel: done.status === "completed" ? "主会话交接已完成" : "新主会话已接任",
+			});
+			clearSubmissionProgress();
+			setOpen(false);
 		} catch (cause) {
-			if (requestEpoch.current === epoch && !pollAbortController.signal.aborted) {
+			if (!controller.signal.aborted && requestEpoch.current === epoch) {
 				const message = cause instanceof Error ? cause.message : String(cause);
+				setRejected(cause instanceof HandoverRejected);
 				setError(message);
+				setObserved(null);
 				submissionProgress.fail(message, {
-					diagnostics: {
-						workspaceId,
-						taskId: taskCard.id,
-						handoverId: activeSubmittedHandoverIdRef.current,
-					},
+					currentStageLabel: cause instanceof HandoverRejected ? "交接请求未受理" : "交接进度需要核对",
+					diagnostics: { workspaceId, taskId: taskCard.id, handoverId: id },
 				});
 			}
 		} finally {
-			if (handoverPollAbortControllerRef.current === pollAbortController) {
+			if (handoverPollAbortControllerRef.current === controller) {
 				handoverPollAbortControllerRef.current = null;
-			}
-			activeSubmittedHandoverIdRef.current = null;
-			if (submitRequestInFlightEpoch.current === epoch) submitRequestInFlightEpoch.current = null;
-			if (requestEpoch.current === epoch) {
 				setBusy(false);
-				setHandoverAccepted(false);
 			}
 		}
 	}
@@ -575,7 +643,16 @@ export function TaskMainSessionHandoverAction({
 			if (requestEpoch.current === epoch) setBusy(false);
 		}
 	}
+	function closeForm() {
+		handoverPollAbortControllerRef.current?.abort();
+		handoverPollAbortControllerRef.current = null;
+		activeSubmittedHandoverIdRef.current = null;
+		clearSubmissionProgress();
+		setBusy(false);
+		setOpen(false);
+	}
 	const primaryActionDisabled =
+		submitted ||
 		busy ||
 		!preview ||
 		(!isCleanSwitchWithoutPrompt && isPreparingNoteImages) ||
@@ -623,8 +700,8 @@ export function TaskMainSessionHandoverAction({
 				<div role="status" className="mb-2 space-y-1">
 					<p>
 						{record.status === "waiting_for_sessions_to_stop" &&
-						record.busySessionHandoverStrategy === "interrupt_blocking_sessions"
-							? "正在中断阻塞会话，确认退出后自动交接。"
+						record.blockingSessionInterruptionRequests?.some((item) => item.confirmedStoppedAtMs === null)
+							? "已请求中断阻塞会话，正在核对接任条件。"
 							: handoverStatusLabels[record.status]}
 					</p>
 					{record.automaticRecovery?.classification === "waiting_for_machine_evidence" && (
@@ -643,6 +720,15 @@ export function TaskMainSessionHandoverAction({
 							(record.automaticRecovery?.classification === "execution_prohibited"
 								? record.automaticRecovery.reason
 								: null) && <p className="break-words text-status-red">{record.errorMessage}</p>}
+					{record.status === "waiting_for_sessions_to_stop" && !hostedFormClose && (
+						<InterruptWaitingHandover
+							key={record.handoverId}
+							workspaceId={workspaceId}
+							taskId={taskCard.id}
+							createdAt={taskCard.createdAt}
+							handoverId={record.handoverId}
+						/>
+					)}
 					{(record.status === "waiting_for_sessions_to_stop" ||
 						(record.status === "failed" &&
 							mainSessionSummary.taskId === record.sourceTaskConversationSessionId)) && (
@@ -736,19 +822,15 @@ export function TaskMainSessionHandoverAction({
 				submissionProgress={submissionProgress.progress}
 				onOpenChange={(value) => {
 					if (!value) {
-						if (busy && !handoverAccepted) return;
-						handoverPollAbortControllerRef.current?.abort();
-						handoverPollAbortControllerRef.current = null;
-						activeSubmittedHandoverIdRef.current = null;
-						clearSubmissionProgress();
-						setOpen(false);
+						if (busy && !submitted) return;
+						closeForm();
 						return;
 					}
 					setOpen(true);
 				}}
 				contentClassName="max-w-2xl"
 			>
-				<DialogHeader title={showWaitChoice ? "选择交接方式" : "交接主会话"} />
+				<DialogHeader title={!submitted && showWaitChoice ? "选择交接方式" : "交接主会话"} />
 				<DialogBody className="space-y-4 overflow-y-auto">
 					{busy && !preview && <p role="status">正在读取交接材料…</p>}
 					{!busy && !preview && error && <Button onClick={() => void openPreview()}>重试读取交接材料</Button>}
@@ -757,7 +839,51 @@ export function TaskMainSessionHandoverAction({
 							{error}
 						</p>
 					)}
+					{submitted && (
+						<div className="space-y-2 text-sm">
+							<p>
+								{rejected
+									? "请求已被拒绝。请关闭此窗口后重新打开交接表单。"
+									: error
+										? "此表单不会再次提交。要发起新交接，请先关闭此窗口。"
+										: "本表单已提交。关闭窗口不会取消后台交接。"}
+							</p>
+							{error && (
+								<>
+									{notes && (
+										<textarea
+											readOnly
+											aria-label="补充交接说明"
+											className="min-h-24 w-full rounded-md border border-border bg-surface-2 p-2 text-sm"
+											value={notes}
+										/>
+									)}
+									{planPaths && <pre className="whitespace-pre-wrap">{planPaths}</pre>}
+									{customPromptEdited && <pre className="whitespace-pre-wrap">{customPromptText}</pre>}
+								</>
+							)}
+							{observed?.blockingConversationSessions?.map((entry) => (
+								<p key={entry.taskConversationSessionId}>
+									{entry.taskConversationSessionId === observed.record?.sourceTaskConversationSessionId
+										? "原主会话"
+										: "所选接任会话"}
+									（{entry.taskConversationSessionId}）{entry.description}
+								</p>
+							))}
+							{observed?.record?.status === "waiting_for_sessions_to_stop" &&
+							unconfirmedBlockers(observed)?.length ? (
+								<InterruptWaitingHandover
+									workspaceId={workspaceId}
+									taskId={taskCard.id}
+									createdAt={taskCard.createdAt}
+									handoverId={observed.record.handoverId}
+								/>
+							) : null}
+							{observed?.record?.automaticRecovery?.reason && <p>{observed.record.automaticRecovery.reason}</p>}
+						</div>
+					)}
 					{preview &&
+						!submitted &&
 						(showWaitChoice ? (
 							<div className="space-y-3 text-sm">
 								<ul className="space-y-2">
@@ -774,7 +900,11 @@ export function TaskMainSessionHandoverAction({
 									))}
 								</ul>
 								<p>选择等待后，双方可接任时自动交接；关闭浏览器后仍会继续。</p>
-								<p>强制交接会中断上述阻塞会话，确认退出后再切主。历史与文件保留。</p>
+								{canForce ? (
+									<p>强制交接会中断上述阻塞会话，确认退出后再切主。历史与文件保留，未完成的操作可能中断。</p>
+								) : (
+									<p>此设备未获得强制交接能力，请核对所属实例版本及视同本人权限。</p>
+								)}
 								{target === "new_codex_session" &&
 									contextInheritanceMode === "fork_complete_native_conversation" && (
 										<p>完整复刻仍需可验证的完成边界。中断后若无法满足，需要改选全新上下文＋交接材料。</p>
@@ -1246,25 +1376,40 @@ export function TaskMainSessionHandoverAction({
 						))}
 				</DialogBody>
 				<DialogFooter className="flex-wrap max-md:flex-col">
-					<Button variant="ghost" disabled={busy} onClick={() => setOpen(false)}>
-						{showWaitChoice ? "暂不交接" : "取消"}
-					</Button>
-					<Button
-						{...FORM_PRIMARY_ACTION_SUBMIT_SHORTCUT_BUTTON_PROPS}
-						disabled={primaryActionDisabled}
-						autoFocus={showWaitChoice}
-						onClick={() => void submit()}
-					>
-						{showWaitChoice ? "等待两者都停下后自动交接" : "确认交接"}
-					</Button>
-					{showWaitChoice && (
-						<Button
-							variant="danger"
-							disabled={primaryActionDisabled}
-							onClick={() => void submit("interrupt_blocking_sessions")}
-						>
-							中断并强制交接
-						</Button>
+					{submitted ? (
+						<>
+							<Button variant="ghost" onClick={closeForm}>
+								关闭
+							</Button>
+							{error && !rejected && (
+								<Button disabled={busy} onClick={() => void monitor()}>
+									重新查询进度
+								</Button>
+							)}
+						</>
+					) : (
+						<>
+							<Button variant="ghost" disabled={busy} onClick={() => setOpen(false)}>
+								{showWaitChoice ? "暂不交接" : "取消"}
+							</Button>
+							<Button
+								{...FORM_PRIMARY_ACTION_SUBMIT_SHORTCUT_BUTTON_PROPS}
+								disabled={primaryActionDisabled}
+								autoFocus={showWaitChoice}
+								onClick={() => void submit()}
+							>
+								{showWaitChoice ? "等待两者都停下后自动交接" : "确认交接"}
+							</Button>
+							{showWaitChoice && canForce && (
+								<Button
+									variant="danger"
+									disabled={primaryActionDisabled}
+									onClick={() => void submit("interrupt_blocking_sessions")}
+								>
+									中断并强制交接
+								</Button>
+							)}
+						</>
 					)}
 				</DialogFooter>
 			</NonModalFormDialog>

@@ -1,3 +1,4 @@
+import { TRPCClientError } from "@trpc/client";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +10,7 @@ const requests = vi.hoisted(() => ({
 	prepare: vi.fn(),
 	request: vi.fn(),
 	status: vi.fn(),
+	interrupt: vi.fn(),
 	cancel: vi.fn(),
 	retry: vi.fn(),
 }));
@@ -16,6 +18,7 @@ vi.mock("@/runtime/task-main-session-handover-query", () => ({
 	prepareTaskMainSessionHandover: requests.prepare,
 	requestTaskMainSessionHandover: requests.request,
 	getTaskMainSessionHandoverStatus: requests.status,
+	interruptTaskMainSessionHandover: requests.interrupt,
 	cancelTaskMainSessionHandover: requests.cancel,
 	retryTaskMainSessionHandover: requests.retry,
 }));
@@ -76,7 +79,10 @@ describe("主会话交接入口", () => {
 		previousActEnvironment = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
 		actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
 		requests.prepare.mockReset().mockResolvedValue(preview);
-		requests.request.mockReset().mockResolvedValue({ record: null });
+		requests.interrupt.mockReset();
+		requests.request
+			.mockReset()
+			.mockImplementation(async (_, input) => ({ record: { handoverId: input.requestId, status: "completed" } }));
 		requests.status.mockReset().mockResolvedValue({ record: null });
 		container = document.createElement("div");
 		document.body.appendChild(container);
@@ -173,7 +179,7 @@ describe("主会话交接入口", () => {
 		expect(requests.request.mock.calls[0]?.[1].destination).toEqual({ kind: "new_agent_session", agentId });
 	});
 
-	it("默认新建，材料缺失可见，失败保留补充内容且沿用幂等请求 ID", async () => {
+	it("默认新建，材料缺失可见，网络错误后保留填写内容且只允许查询", async () => {
 		await click("交接主会话");
 		expect((document.querySelector('select[aria-label="接收会话"]') as HTMLSelectElement).value).toBe(
 			"new_codex_session",
@@ -184,16 +190,24 @@ describe("主会话交接入口", () => {
 			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(notes, "补充事实");
 			notes.dispatchEvent(new Event("input", { bubbles: true }));
 		});
+		vi.useFakeTimers();
 		requests.request.mockRejectedValueOnce(new Error("模拟网络错误"));
 		await click("确认交接");
-		expect(notes.value).toBe("补充事实");
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(3100);
+		});
+		vi.useRealTimers();
+		expect((document.querySelector('textarea[aria-label="补充交接说明"]') as HTMLTextAreaElement).value).toBe(
+			"补充事实",
+		);
 		expect(document.body.textContent).toContain("模拟网络错误");
-		await click("确认交接");
+		expect(button("确认交接")).toBeUndefined();
+		expect(button("重新查询进度")).toBeTruthy();
 		expect(requests.request.mock.calls[0]?.[1]).toMatchObject({
 			destination: { kind: "new_codex_session" },
 			userContextNotes: "补充事实",
 		});
-		expect(requests.request.mock.calls[1]?.[1].requestId).toBe(requests.request.mock.calls[0]?.[1].requestId);
+		expect(requests.request).toHaveBeenCalledOnce();
 	});
 
 	it("生成中先给三种选择，暂不交接不发请求，确认等待才持久排定", async () => {
@@ -202,7 +216,8 @@ describe("主会话交接入口", () => {
 		await click("确认交接");
 		expect(button("暂不交接")).toBeTruthy();
 		expect(button("等待两者都停下后自动交接")).toBeTruthy();
-		expect(button("中断并强制交接")).toBeTruthy();
+		expect(button("中断并强制交接")).toBeUndefined();
+		expect(document.body.textContent).toContain("未获得强制交接能力");
 		expect(requests.request).not.toHaveBeenCalled();
 		await click("暂不交接");
 		requests.prepare.mockResolvedValueOnce({ ...preview, busyTaskConversationSessionIds: ["task-1"] });
@@ -215,17 +230,20 @@ describe("主会话交接入口", () => {
 	it("只显示所选双方的具体原因，强制交接明确传递中断策略", async () => {
 		requests.prepare.mockResolvedValueOnce({
 			...preview,
+			canInterruptBlockingSessions: true,
 			busyTaskConversationSessionIds: ["task-1", "codex-peer", "unselected-peer"],
 			blockingConversationSessions: [
 				{
 					taskConversationSessionId: "task-1",
 					reason: "awaiting_state_verification",
 					description: "状态待核验：正在核对原生状态。",
+					interruptionFingerprint: "source",
 				},
 				{
 					taskConversationSessionId: "codex-peer",
 					reason: "awaiting_explicit_user_decision",
 					description: "明确待答：有问题需要处理。",
+					interruptionFingerprint: "target",
 				},
 				{ taskConversationSessionId: "unselected-peer", reason: "generating", description: "未选会话仍在生成。" },
 			],
@@ -243,6 +261,7 @@ describe("主会话交接入口", () => {
 		await click("中断并强制交接");
 		expect(requests.request.mock.calls[0]?.[1]).toMatchObject({
 			busySessionHandoverStrategy: "interrupt_blocking_sessions",
+			confirmedInterruptionFingerprints: ["source", "target"],
 			destination: { kind: "existing_codex_session", taskConversationSessionId: "codex-peer" },
 		});
 	});
@@ -630,10 +649,13 @@ describe("主会话交接入口", () => {
 				errorMessage: null,
 				updatedAt: 1,
 			};
-			requests.request.mockResolvedValueOnce({ record: baseRecord });
-			requests.status
-				.mockResolvedValueOnce({ record: { ...baseRecord, status: "report_delivery_pending" } })
-				.mockResolvedValueOnce({ record: { ...baseRecord, status: "awaiting_user_message" } });
+			requests.request.mockImplementationOnce(async (_, input) => {
+				baseRecord.handoverId = input.requestId;
+				requests.status
+					.mockResolvedValueOnce({ record: { ...baseRecord, status: "report_delivery_pending" } })
+					.mockResolvedValueOnce({ record: { ...baseRecord, status: "awaiting_user_message" } });
+				return { record: baseRecord, blockingConversationSessions: [] };
+			});
 
 			await click("交接主会话");
 			await click("确认交接");
@@ -642,7 +664,7 @@ describe("主会话交接入口", () => {
 			expect(dialog()).not.toBeNull();
 			expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
 			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
-				"等待相关会话停下",
+				"正在准备交接材料",
 			);
 
 			await act(async () => {
@@ -659,14 +681,16 @@ describe("主会话交接入口", () => {
 			expect(dialog()).toBeNull();
 
 			// 失败时自动展开并展示错误。
-			requests.request.mockResolvedValueOnce({ record: { ...baseRecord, handoverId: "handover-2" } });
-			requests.status.mockResolvedValueOnce({
-				record: {
-					...baseRecord,
-					handoverId: "handover-2",
-					status: "failed",
-					errorMessage: "目标会话启动超时",
-				},
+			requests.request.mockImplementationOnce(async (_, input) => {
+				requests.status.mockResolvedValueOnce({
+					record: {
+						...baseRecord,
+						handoverId: input.requestId,
+						status: "failed",
+						errorMessage: "目标会话启动超时",
+					},
+				});
+				return { record: { ...baseRecord, handoverId: input.requestId } };
 			});
 			await click("交接主会话");
 			await click("确认交接");
@@ -689,9 +713,9 @@ describe("主会话交接入口", () => {
 	it("交接已被后端受理等待停下期间允许用户手动关闭浮窗", async () => {
 		vi.useFakeTimers();
 		try {
-			requests.request.mockResolvedValueOnce({
+			requests.request.mockImplementationOnce(async (_, input) => ({
 				record: {
-					handoverId: "handover-manual-close",
+					handoverId: input.requestId,
 					status: "waiting_for_sessions_to_stop",
 					sourceTaskConversationSessionId: "task-1",
 					targetTaskConversationSessionId: "codex-new",
@@ -701,7 +725,7 @@ describe("主会话交接入口", () => {
 					errorMessage: null,
 					updatedAt: 1,
 				},
-			});
+			}));
 			await click("交接主会话");
 			await click("确认交接");
 			const closeButton = document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭交接主会话"]');
@@ -715,56 +739,138 @@ describe("主会话交接入口", () => {
 		}
 	});
 
-	it("交接确认进入 failed 后自动轮换 requestId 以便再次提交；网络错误重试则保留同一 requestId", async () => {
+	it.each(["failed", "cancelled"])("%s 只读保留原表单，关窗新开才允许再发", async (status) => {
+		requests.request.mockImplementationOnce(async (_, input) => ({
+			record: { handoverId: input.requestId, status, errorMessage: "本次交接停止" },
+		}));
+		await click("交接主会话");
+		const submit = button("确认交接");
+		await act(async () => {
+			submit.click();
+			submit.click();
+		});
+		expect(requests.request).toHaveBeenCalledOnce();
+		expect(button("确认交接")).toBeUndefined();
+		expect(document.body.textContent).not.toContain("正在提交主会话交接请求");
+		await click("关闭");
+		await click("交接主会话");
+		await click("确认交接");
+		expect(requests.request).toHaveBeenCalledTimes(2);
+		expect(requests.request.mock.calls[0]?.[1].requestId).not.toBe(requests.request.mock.calls[1]?.[1].requestId);
+	});
+
+	it("跨实例回执迟到，沿同一交接补查接受结果，自动接任后忽略迟到响应", async () => {
 		vi.useFakeTimers();
 		try {
+			await act(async () =>
+				root.render(
+					<TaskMainSessionHandoverAction
+						workspaceId="aaaaaaaaaaaa~workspace"
+						taskCard={card}
+						mainSessionSummary={source}
+					/>,
+				),
+			);
+			let resolve!: (result: unknown) => void;
+			requests.request.mockImplementationOnce(
+				() =>
+					new Promise((done) => {
+						resolve = done;
+					}),
+			);
 			await click("交接主会话");
-
-			// 1. 网络传输失败：不轮换 requestId，再次提交沿用原幂等键。
-			requests.request.mockRejectedValueOnce(new Error("网络瞬断"));
 			await click("确认交接");
-			const firstRequestId = requests.request.mock.calls[0]?.[1]?.requestId as string;
-			expect(firstRequestId).toBeTruthy();
-
-			// 2. 服务端返回终态 failed：自动展开报错并轮换 requestId，第三次提交使用新 requestId。
-			requests.request.mockResolvedValueOnce({
-				record: {
-					handoverId: firstRequestId,
-					status: "failed",
-					sourceTaskConversationSessionId: "task-1",
-					targetTaskConversationSessionId: "codex-new",
-					destination: { kind: "new_codex_session" },
-					busySessionHandoverStrategy: "wait_until_ready",
-					reportDeliveryAttempt: 1,
-					errorMessage: "目标启动失败",
-					updatedAt: 2,
+			const handoverId = requests.request.mock.calls[0]?.[1].requestId;
+			const record = {
+				handoverId,
+				status: "failed",
+				automaticRecovery: {
+					classification: "waiting_for_machine_evidence",
+					stage: "confirming_report_acceptance",
+					nextAttemptAt: 15000,
 				},
+			};
+			requests.status.mockResolvedValue({ record });
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(17000);
 			});
-			await click("确认交接");
-			expect(requests.request.mock.calls[1]?.[1]?.requestId).toBe(firstRequestId);
-			expect(document.body.textContent).toContain("目标启动失败");
-
-			requests.request.mockResolvedValueOnce({
-				record: {
-					handoverId: "next-ok",
-					status: "completed",
-					sourceTaskConversationSessionId: "task-1",
-					targetTaskConversationSessionId: "codex-new",
-					destination: { kind: "new_codex_session" },
-					busySessionHandoverStrategy: "wait_until_ready",
-					reportDeliveryAttempt: 1,
-					errorMessage: null,
-					updatedAt: 3,
-				},
+			expect(requests.status).toHaveBeenCalledWith("aaaaaaaaaaaa~workspace", card.id, expect.any(AbortSignal));
+			expect(document.body.textContent).toContain("正在确认交接汇报是否已接受");
+			expect(button("确认交接")).toBeUndefined();
+			requests.status.mockResolvedValue({ record: { handoverId, status: "awaiting_user_message" } });
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+				resolve({ record });
 			});
-			await click("确认交接");
-			const thirdRequestId = requests.request.mock.calls[2]?.[1]?.requestId as string;
-			expect(thirdRequestId).toBeTruthy();
-			expect(thirdRequestId).not.toBe(firstRequestId);
-			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).toBeNull();
+			expect(requests.request).toHaveBeenCalledOnce();
+			expect(document.querySelector("[data-non-modal-floating-form-window]")).toBeNull();
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("明确拒绝不再轮询，补证耗尽后仅手动查询", async () => {
+		const denied = new TRPCClientError("无权交接", {
+			result: { error: { code: -32003, message: "无权交接", data: { code: "FORBIDDEN" } } },
+		});
+		requests.request.mockRejectedValueOnce(denied);
+		await click("交接主会话");
+		await click("确认交接");
+		expect(document.body.textContent).toContain("交接请求未受理");
+		expect(button("重新查询进度")).toBeUndefined();
+		expect(requests.status).not.toHaveBeenCalled();
+		await click("关闭");
+		requests.request.mockImplementationOnce(async (_, input) => ({
+			record: {
+				handoverId: input.requestId,
+				status: "failed",
+				automaticRecovery: {
+					classification: "waiting_for_machine_evidence",
+					nextAttemptAt: null,
+					reason: "缺少停止证据",
+				},
+			},
+		}));
+		await click("交接主会话");
+		await click("确认交接");
+		expect(document.body.textContent).toContain("缺少停止证据");
+		expect(button("重新查询进度")).toBeTruthy();
+		expect(requests.status).not.toHaveBeenCalled();
+	});
+
+	it("已排定等待可确认中断原交接，不会创建第二个请求", async () => {
+		const blocked = {
+			taskConversationSessionId: card.id,
+			description: "生成中",
+			reason: "generating",
+			interruptionFingerprint: "observed",
+		};
+		requests.request.mockImplementationOnce(async (_, input) => {
+			const status = {
+				record: {
+					handoverId: input.requestId,
+					sourceTaskConversationSessionId: card.id,
+					status: "waiting_for_sessions_to_stop",
+				},
+				canInterruptBlockingSessions: true,
+				blockingConversationSessions: [blocked],
+			};
+			requests.status.mockResolvedValue(status);
+			requests.interrupt.mockResolvedValue(status);
+			return status;
+		});
+		await click("交接主会话");
+		await click("确认交接");
+		await click("查看阻塞并强制交接");
+		expect(requests.interrupt).not.toHaveBeenCalled();
+		await click("确认中断并交接");
+		expect(requests.interrupt).toHaveBeenCalledWith("workspace", {
+			taskId: card.id,
+			expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+			expectedHandoverId: requests.request.mock.calls[0]?.[1].requestId,
+			confirmedInterruptionFingerprints: ["observed"],
+		});
+		expect(requests.request).toHaveBeenCalledOnce();
 	});
 
 	it("请求在途时实时推送带同一 handoverId 的 taskCard 不得中止轮询或过早关窗", async () => {
@@ -845,7 +951,9 @@ describe("主会话交接入口", () => {
 				errorMessage: null,
 				updatedAt: 1,
 			};
-			requests.request.mockResolvedValueOnce({ record: baseRecord });
+			requests.request.mockImplementationOnce(async (_, input) => ({
+				record: { ...baseRecord, handoverId: input.requestId },
+			}));
 			requests.status.mockResolvedValueOnce({
 				record: { ...baseRecord, handoverId: "handover-replaced-by-someone-else" },
 			});
