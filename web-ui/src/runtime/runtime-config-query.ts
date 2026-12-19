@@ -24,7 +24,9 @@ export async function saveRuntimeConfig(
 	nextConfig: RuntimeConfigSaveRequest,
 ): Promise<RuntimeConfigResponse> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);
-	return await trpcClient.runtime.saveConfig.mutate(nextConfig);
+	const saved = await trpcClient.runtime.saveConfig.mutate(nextConfig);
+	if (nextConfig.selectedAgentId !== undefined) window.dispatchEvent(new Event("kanban-default-agent-changed"));
+	return saved;
 }
 
 export async function fetchTerminalAgentModelSelectionOptions(

@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getAgentVisual } from "@/components/agent-visual";
 import {
+	formatBacklogStartupAgent,
 	formatSelectedTaskAgentSummaryLabel,
 	resolveLaunchSupportedAgentCatalogEntry,
 } from "@/components/task-agent-selection-summary-label";
@@ -377,37 +378,16 @@ export function useTaskAgentModelPicker({
 	}, [active, effectiveAgentId, requestCodexStartupPreview, workspaceId]);
 
 	// Derive the effective provider: explicit override takes precedence, then the global default
-	const agentOptions = useMemo<TaskAgentPickerAgentOption[]>(() => {
-		const selectableAgentIdSet = selectableAgentIds ? new Set(selectableAgentIds) : null;
-		const catalog = getRuntimeLaunchSupportedAgentCatalog().filter(
-			(agent) => !selectableAgentIdSet || selectableAgentIdSet.has(agent.id),
-		);
-		const installedByAgentId = new Map(
-			(agents ?? EMPTY_AGENT_DEFINITIONS).map((agent) => [agent.id, agent.installed]),
-		);
-		// 安装状态来自后端检测；尚未加载或未知的 Agent 不作未安装处理。
-		const resolveInstalled = (id: RuntimeAgentId): boolean | null => installedByAgentId.get(id) ?? null;
-		const defaultAgentEntry = resolvedDefaultAgentId
-			? (catalog.find((a) => a.id === resolvedDefaultAgentId) ?? null)
-			: null;
-		const firstLabel = defaultAgentEntry
-			? defaultAgentEntry.label
-			: peerInstanceDefaultAgentOwnerDisplayName
-				? `${peerInstanceDefaultAgentOwnerDisplayName} 默认`
-				: "Default";
-		return [
-			{
-				value: "",
-				label: firstLabel,
-				installed: defaultAgentEntry ? resolveInstalled(defaultAgentEntry.id) : null,
-			},
-			// 远端项目保留全部可启动 Agent（含对端当前默认），允许显式钉选与切回跟随对端默认；
-			// 本机项目维持原有去重（首颗按钮即代表默认 Agent）。
-			...catalog
-				.filter((agent) => isPeerWorkspace || agent.id !== resolvedDefaultAgentId)
-				.map((agent) => ({ value: agent.id, label: agent.label, installed: resolveInstalled(agent.id) })),
-		];
-	}, [agents, isPeerWorkspace, peerInstanceDefaultAgentOwnerDisplayName, resolvedDefaultAgentId, selectableAgentIds]);
+	const agentOptions = useMemo(
+		() =>
+			buildTaskAgentOptions({
+				agents,
+				selectableAgentIds,
+				defaultAgentId: resolvedDefaultAgentId,
+				peerInstanceDefaultAgentOwnerDisplayName,
+			}),
+		[agents, peerInstanceDefaultAgentOwnerDisplayName, resolvedDefaultAgentId, selectableAgentIds],
+	);
 
 	// 切换项目的首次渲染发生在 effect 重新读取目录之前，不能把前一项目的目录交给当前草稿校验。
 	const scopedCatalog =
@@ -433,7 +413,50 @@ export function useTaskAgentModelPicker({
 	};
 }
 
+export function buildTaskAgentOptions({
+	agents,
+	selectableAgentIds,
+	defaultAgentId: resolvedDefaultAgentId,
+	peerInstanceDefaultAgentOwnerDisplayName,
+	includeFixedDefault = false,
+}: Pick<
+	UseTaskAgentModelPickerInput,
+	"agents" | "selectableAgentIds" | "defaultAgentId" | "peerInstanceDefaultAgentOwnerDisplayName"
+> & { includeFixedDefault?: boolean }): TaskAgentPickerAgentOption[] {
+	const selectableAgentIdSet = selectableAgentIds ? new Set(selectableAgentIds) : null;
+	const catalog = getRuntimeLaunchSupportedAgentCatalog().filter(
+		(agent) => !selectableAgentIdSet || selectableAgentIdSet.has(agent.id),
+	);
+	const installedByAgentId = new Map((agents ?? EMPTY_AGENT_DEFINITIONS).map((agent) => [agent.id, agent.installed]));
+	// 安装状态来自后端检测；尚未加载或未知的 Agent 不作未安装处理。
+	const resolveInstalled = (id: RuntimeAgentId): boolean | null => installedByAgentId.get(id) ?? null;
+	const defaultAgentEntry = resolvedDefaultAgentId
+		? (catalog.find((a) => a.id === resolvedDefaultAgentId) ?? null)
+		: null;
+	const firstLabel = defaultAgentEntry
+		? defaultAgentEntry.label
+		: peerInstanceDefaultAgentOwnerDisplayName
+			? `${peerInstanceDefaultAgentOwnerDisplayName} 默认`
+			: "Default";
+	return [
+		{
+			value: "",
+			label: firstLabel,
+			installed: defaultAgentEntry ? resolveInstalled(defaultAgentEntry.id) : null,
+		},
+		// 远端项目保留全部可启动 Agent（含对端当前默认），允许显式钉选与切回跟随对端默认；
+		// 本机新建项目维持原有去重（首颗按钮即代表默认 Agent）。
+		...catalog
+			.filter(
+				(agent) =>
+					includeFixedDefault || peerInstanceDefaultAgentOwnerDisplayName || agent.id !== resolvedDefaultAgentId,
+			)
+			.map((agent) => ({ value: agent.id, label: agent.label, installed: resolveInstalled(agent.id) })),
+	];
+}
+
 export function TaskAgentModelPicker({
+	showStartupAgentLabels = false,
 	renderControls,
 	agentId,
 	onAgentIdChange,
@@ -447,6 +470,7 @@ export function TaskAgentModelPicker({
 	peerInstanceDefaultAgentOwnerDisplayName,
 	peerInstanceInstalledAgentIds,
 }: {
+	showStartupAgentLabels?: boolean;
 	renderControls?: (controls: { agentSelection: ReactNode; modelSelection: ReactNode }) => ReactNode;
 	agentId: RuntimeAgentId | undefined;
 	onAgentIdChange: (value: RuntimeAgentId | undefined) => void;
@@ -561,11 +585,13 @@ export function TaskAgentModelPicker({
 		[effectiveAgentId, onTerminalAgentModelOverrideSettingsChange],
 	);
 
-	const selectedAgentSummaryLabel = formatSelectedTaskAgentSummaryLabel({
-		agentId,
-		defaultAgentId,
-		peerInstanceDefaultAgentOwnerDisplayName,
-	});
+	const selectedAgentSummaryLabel = showStartupAgentLabels
+		? formatBacklogStartupAgent(agentId ?? null, resolvedDefaultAgentId)
+		: formatSelectedTaskAgentSummaryLabel({
+				agentId,
+				defaultAgentId,
+				peerInstanceDefaultAgentOwnerDisplayName,
+			});
 	const peerInstalledAgentIdSet = useMemo(
 		() => (peerInstanceInstalledAgentIds != null ? new Set(peerInstanceInstalledAgentIds) : null),
 		[peerInstanceInstalledAgentIds],
@@ -575,7 +601,9 @@ export function TaskAgentModelPicker({
 		<>
 			<div className="flex flex-col gap-1">
 				<div className="flex items-center justify-between gap-2">
-					<span className="text-[11px] text-text-secondary">Agent</span>
+					<span className="text-[11px] text-text-secondary">
+						{showStartupAgentLabels ? "启动 Agent" : "Agent"}
+					</span>
 					<span
 						className="truncate text-[11px] text-text-primary"
 						data-testid="task-agent-picker-selected-summary"
@@ -583,7 +611,11 @@ export function TaskAgentModelPicker({
 						{selectedAgentSummaryLabel}
 					</span>
 				</div>
-				<div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Agent">
+				<div
+					className="flex flex-wrap items-center gap-1.5"
+					role="group"
+					aria-label={showStartupAgentLabels ? "启动 Agent" : "Agent"}
+				>
 					{agentOptions.map((option) => {
 						const iconAgentId = (option.value || resolvedDefaultAgentId || undefined) as
 							| RuntimeAgentId
@@ -592,7 +624,7 @@ export function TaskAgentModelPicker({
 						const AgentIcon = agentVisual.Icon;
 						const isSelectedAgentOption =
 							option.value === ""
-								? isPeerWorkspace
+								? isPeerWorkspace || showStartupAgentLabels
 									? agentId === undefined
 									: agentId === undefined ||
 										(resolvedDefaultAgentId != null && agentId === resolvedDefaultAgentId)
@@ -606,13 +638,18 @@ export function TaskAgentModelPicker({
 							peerInstalledAgentIdSet !== null &&
 							iconAgentId !== undefined &&
 							!peerInstalledAgentIdSet.has(iconAgentId);
-						const agentButtonAccessibleName = option.value
-							? option.label
-							: isPeerWorkspace
-								? resolvedPeerDefaultAgentEntry
-									? `${resolvedPeerDefaultAgentEntry.label} (${peerInstanceDefaultAgentOwnerDisplayName} default agent)`
-									: `${peerInstanceDefaultAgentOwnerDisplayName} default agent (unknown)`
-								: `${option.label} (default agent)`;
+						const agentButtonAccessibleName = showStartupAgentLabels
+							? formatBacklogStartupAgent(
+									(option.value || null) as RuntimeAgentId | null,
+									resolvedDefaultAgentId,
+								).replace(/^默认/, "跟随默认")
+							: option.value
+								? option.label
+								: isPeerWorkspace
+									? resolvedPeerDefaultAgentEntry
+										? `${resolvedPeerDefaultAgentEntry.label} (${peerInstanceDefaultAgentOwnerDisplayName} default agent)`
+										: `${peerInstanceDefaultAgentOwnerDisplayName} default agent (unknown)`
+									: `${option.label} (default agent)`;
 						const agentButtonTooltip = isNotInstalled
 							? `${option.label} · not installed — click to open the install guide`
 							: isPeerDefaultPill
@@ -630,7 +667,7 @@ export function TaskAgentModelPicker({
 									aria-label={agentButtonAccessibleName}
 									aria-pressed={isSelectedAgentOption}
 									className={cn(
-										isPeerDefaultPill
+										isPeerDefaultPill || showStartupAgentLabels
 											? "inline-flex h-8 items-center justify-center gap-1.5 rounded-md border px-2 transition-colors focus:outline-none focus:ring-2 focus:ring-border-focus focus:ring-offset-1 focus:ring-offset-surface-0"
 											: "inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-border-focus focus:ring-offset-1 focus:ring-offset-surface-0",
 										// isNotInstalled takes precedence over isSelectedAgentOption: a not-installed
@@ -656,7 +693,15 @@ export function TaskAgentModelPicker({
 										handleAgentIconSelection(option.value, isSelectedAgentOption);
 									}}
 								>
-									{isPeerDefaultPill ? (
+									{showStartupAgentLabels ? (
+										<>
+											<AgentIcon size={14} className={agentVisual.className} />
+											<span className="text-[11px] font-medium">{agentButtonAccessibleName}</span>
+											{isPeerNotDetectedHint && (
+												<span className="text-[10px] text-text-tertiary">未检测到</span>
+											)}
+										</>
+									) : isPeerDefaultPill ? (
 										resolvedPeerDefaultAgentEntry ? (
 											<>
 												<AgentIcon size={16} className={agentVisual.className} />

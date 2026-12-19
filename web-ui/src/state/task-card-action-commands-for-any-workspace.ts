@@ -28,6 +28,7 @@ import type {
 	RuntimeTaskCardActionSetTaskInitiativeMembershipResponse,
 	RuntimeTaskCardActionSetTaskPinboardPinStateResponse,
 	RuntimeTaskCardActionStartAgentSessionResponse,
+	RuntimeTaskCardActionUpdateFieldValuesRequest,
 	RuntimeTaskCardActionUpdateFieldValuesResponse,
 	RuntimeTaskCardFieldValuePatch,
 	TaskPinboardPinRevisitWithinMs,
@@ -93,6 +94,7 @@ export async function updateTaskCardFieldValuesThroughRuntime(input: {
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
 	taskCardFieldValuePatch: RuntimeTaskCardFieldValuePatch;
+	expectedStartupFields?: RuntimeTaskCardActionUpdateFieldValuesRequest["expectedStartupFields"];
 	currentProjectBoardForOptimisticOverlay?: BoardData;
 	optimisticBoardTransformation?: (board: BoardData) => { board: BoardData; updated: boolean };
 	boardMutationInitiator?: WebUiBoardMutationInitiator;
@@ -125,6 +127,7 @@ export async function updateTaskCardFieldValuesThroughRuntime(input: {
 				...(input.expectedTaskIncarnationCreatedAtEpochMs !== undefined
 					? { expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs }
 					: {}),
+				...(input.expectedStartupFields ? { expectedStartupFields: input.expectedStartupFields } : {}),
 				taskCardFieldUpdate: {
 					taskCardFieldUpdateInputKind: "three_state_task_card_field_value_patch",
 					taskCardFieldValuePatch: input.taskCardFieldValuePatch,

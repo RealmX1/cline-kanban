@@ -4,6 +4,7 @@ import type { RuntimeBoardData } from "../../src/core/api-contract";
 import {
 	addTaskToColumn,
 	deleteTasksFromBoard,
+	incompatibleTaskStartupSettings,
 	moveTaskToColumn,
 	reorderTaskWithinBoardColumn,
 	updateTask,
@@ -19,6 +20,26 @@ function createBoard(): RuntimeBoardData {
 		],
 	};
 }
+
+it.each([null, undefined])("所属设备默认 Agent 为 %s 时没有清除模型、推理档或旧绑定的依据", (agentId) => {
+	const settings = {
+		terminalAgentModelOverrideSettings: { agentId: "codex" as const, modelId: "chosen-model" },
+		codexReasoningEffortOverride: "high",
+		parentSessionId: "11111111-2222-4333-8444-555555555555",
+	};
+	expect(incompatibleTaskStartupSettings(agentId, settings)).toEqual({
+		clearModel: false,
+		clearEffort: false,
+		clearSession: false,
+		hasConflict: false,
+	});
+	expect(incompatibleTaskStartupSettings("claude", settings)).toEqual({
+		clearModel: true,
+		clearEffort: true,
+		clearSession: true,
+		hasConflict: true,
+	});
+});
 
 describe("deleteTasksFromBoard", () => {
 	it("独立简介在创建与字段更新时持久保留，不覆盖原始需求", () => {

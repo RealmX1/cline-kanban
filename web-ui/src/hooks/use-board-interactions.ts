@@ -794,9 +794,14 @@ export function useBoardInteractions({
 				void startTaskCardAgentSessionInCurrentProject(selection.card);
 				return;
 			}
-			if (selection.column.id !== "backlog") {
+			if (
+				selection.column.id !== "backlog" ||
+				!isTaskCardMainSessionNeverSuccessfullyLaunched(
+					selection.card,
+					resolveMainTaskConversationSessionSummary(selection.card, sessions),
+				)
+			)
 				return;
-			}
 			maybeRequestNotificationPermissionForTaskStart();
 			void startBacklogTaskImmediately(selection.card);
 		},
@@ -809,7 +814,7 @@ export function useBoardInteractions({
 
 	const handleStartAllBacklogTasks = useCallback(
 		(taskIds?: string[]) => {
-			const { board } = latestBoardInteractionStateRef.current;
+			const { board, sessions } = latestBoardInteractionStateRef.current;
 			const requestedTaskIds =
 				taskIds ??
 				board.columns
@@ -835,6 +840,10 @@ export function useBoardInteractions({
 				if (
 					!selection ||
 					selection.column.id !== "backlog" ||
+					!isTaskCardMainSessionNeverSuccessfullyLaunched(
+						selection.card,
+						resolveMainTaskConversationSessionSummary(selection.card, sessions),
+					) ||
 					isTaskCardDisplayedOutsideItsStage(selection.card) ||
 					isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card)
 				) {

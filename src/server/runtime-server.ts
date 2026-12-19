@@ -2471,6 +2471,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const createTaskCardActions = (workspaceApi: RuntimeTrpcContext["workspaceApi"]) =>
 		createTaskCardActionApi({
 			runtimeApi,
+			loadScopedRuntimeConfig: deps.workspaceRegistry.loadScopedRuntimeConfig,
 			workspaceApi,
 			broadcastRuntimeWorkspaceStateUpdated: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
 			broadcastRuntimeProjectsUpdated: deps.runtimeStateHub.broadcastRuntimeProjectsUpdated,

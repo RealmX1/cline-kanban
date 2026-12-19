@@ -22,6 +22,7 @@ import type {
 import { isTaskCardMovedOutToPeerInstance } from "./peer-task-claim-contract";
 import {
 	hasActiveBackgroundWorkEvidence,
+	hasAgentSessionSummaryPriorConversationEvidence,
 	isParkedAwaitingDispatchedBackgroundWork,
 	resolveSessionFacets,
 } from "./session-activity";
@@ -33,6 +34,7 @@ import { resolveMainTaskConversationSessionId } from "./task-main-conversation-s
 // 2.8 MB），每 150ms 一次的 projects_updated 广播不可能每次重新解析；workspace-registry 按文件 mtime 缓存，
 // 缓存里只留这几个字段（见 persisted-task-session-facts-cache-for-unloaded-projects.ts）。
 export interface TaskSessionFactsForCrossProjectTaskViews {
+	hasPriorConversation?: boolean;
 	agentSessionHasNoEstablishedAcpConnection?: boolean;
 	automaticAgentFailureContinuation?: RuntimeTaskSessionSummary["automaticAgentFailureContinuation"];
 	agentConversationPromptSubmissionAcceptance?: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"];
@@ -123,6 +125,7 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 		lastMainAgentConversationModelRequestDispatchObservation:
 			summary.lastMainAgentConversationModelRequestDispatchObservation ?? null,
 		agentProcessStartedAt: summary.startedAt,
+		hasPriorConversation: hasAgentSessionSummaryPriorConversationEvidence(summary),
 		turnOwner: facets.turnOwner,
 		liveness: facets.liveness,
 		userTurnKind: facets.userTurnKind,

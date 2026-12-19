@@ -1,5 +1,6 @@
 import {
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	resolveMainTaskConversationSessionSummary,
 } from "@runtime-session-activity";
 import type { TaskCardBusinessProps } from "@/components/task-card-body";
@@ -99,6 +100,12 @@ export function buildTaskCardBusinessProps({
 	const isWithheldByPeerTransfer = isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card);
 	const isShelved = card.taskShelvingState?.isShelved === true || isWithheldByPeerTransfer;
 	const isBacklog = columnId === "backlog";
+	const mainSummary = taskSessions
+		? (resolveMainTaskConversationSessionSummary(card, taskSessions) ?? undefined)
+		: sessionSummary;
+	const canStartBacklog =
+		isBacklog && !isWithheldByPeerTransfer && isTaskCardMainSessionNeverSuccessfullyLaunched(card, mainSummary);
+	const canEditBacklog = canStartBacklog && !isShelved;
 	const isInProgress = columnId === "in_progress";
 	const isReview = columnId === "review";
 	const isValidation = columnId === "validation";
@@ -109,9 +116,7 @@ export function buildTaskCardBusinessProps({
 	return {
 		card,
 		columnId,
-		sessionSummary: taskSessions
-			? (resolveMainTaskConversationSessionSummary(card, taskSessions) ?? undefined)
-			: sessionSummary,
+		sessionSummary: mainSummary,
 		taskConversationSessionActivityObservations:
 			taskConversationSessionActivityObservations ??
 			collectStableTaskConversationSessionActivityPresentationObservations(
@@ -127,7 +132,7 @@ export function buildTaskCardBusinessProps({
 		// 也允许就地启动带交接材料的新主会话；「已有活会话时不显示启动按钮」由卡体自己再判一层。
 		onStart:
 			!isWithheldByPeerTransfer &&
-			(isBacklog ||
+			(canStartBacklog ||
 				(isInProgress && !isShelved) ||
 				((isReview || isValidation) &&
 					!isShelved &&
@@ -145,7 +150,7 @@ export function buildTaskCardBusinessProps({
 		onCancelAutomaticAction: handlers.onCancelAutomaticTaskAction,
 		// 迁移进行中与已迁出的卡运行时拒绝改字段、置顶也会被整板保存改回：不给入口。
 		onSaveTitle: isWithheldByPeerTransfer ? undefined : handlers.onSaveTitle,
-		onOpenTaskEditor: isBacklog && !isWithheldByPeerTransfer ? handlers.onEditTask : undefined,
+		onOpenTaskEditor: canEditBacklog ? handlers.onEditTask : undefined,
 		onRequestPinToTaskPinboard: isWithheldByPeerTransfer ? undefined : handlers.onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard: isWithheldByPeerTransfer ? undefined : handlers.onUnpinFromTaskPinboard,
 		initiatives: handlers.initiatives,
@@ -158,6 +163,6 @@ export function buildTaskCardBusinessProps({
 		workspacePath,
 		resolveTaskWorkspaceAbsoluteDirectoryPath: handlers.resolveTaskWorkspaceAbsoluteDirectoryPath,
 		defaultAgentId,
-		onClick: isBacklog && !isWithheldByPeerTransfer ? handlers.onEditTask : onActivateCard,
+		onClick: canEditBacklog ? handlers.onEditTask : onActivateCard,
 	};
 }

@@ -38,7 +38,7 @@ export interface CrossProjectRecentlyActiveTaskSwitcherHostContextValue {
 	onOpenTaskInProject: OpenTaskInProject;
 	// 普通 Backlog 在 Focus View 之上原地打开编辑对话框，项目和焦点任务不变。
 	// 缺省（单测宿主）时 backlog 行退回 onOpenTaskInProject。
-	onOpenBacklogTaskEditorInProject?: (workspaceId: string, taskId: string) => void;
+	onOpenBacklogTaskEditorInProject?: (workspaceId: string, taskId: string, createdAt?: number) => void;
 	// 面板顶部「Create task (c)」：Board Scope 建卡框（带目标项目字段，默认上下文项目）。缺省时不显示按钮。
 	onRequestCreateTaskInBoardScope?: () => void;
 	// 当前项目的卡沿用浏览器既有链路（打开置顶原因对话框 → setBoard → saveState）；其他项目的卡由面板自己走

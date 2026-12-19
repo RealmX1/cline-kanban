@@ -11,9 +11,12 @@ import type {
 	BacklogTaskCardBatchStartSelectionContextValue,
 	BacklogTaskCardBatchStartSelectionGroup,
 } from "@/components/backlog-task-card-batch-start-selection";
-import { describeSameRepositoryMemberProjectAccess } from "@/hooks/use-viewing-system-entry-source";
+
 import type { RuntimeProjectSummary } from "@/runtime/types";
-import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
+import {
+	canOperateProjectTasks,
+	isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer,
+} from "@/utils/peer-task-claim-card-presentation";
 import { resolveOwningKanbanInstanceDeviceOfProject } from "@/utils/same-repository-projects-across-kanban-instances";
 
 // 多选发起的选择状态（见 components/backlog-task-card-batch-start-selection.tsx）。由 App 唯一持有，统一任务视图的
@@ -37,6 +40,7 @@ interface SelectableBacklogTaskEntry {
 function isStartableBacklogTaskEntry({ workspaceId, entry }: CrossProjectTaskSwitcherEntryInProject): boolean {
 	return (
 		entry.columnId === "backlog" &&
+		!entry.backlogTaskHasLaunchHistory &&
 		!entry.taskShelvingState?.isShelved &&
 		!isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) &&
 		!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(entry) &&
@@ -102,7 +106,7 @@ export function useBacklogTaskCardBatchStartSelectionState(input: {
 			for (const entryInProject of section.entries) {
 				if (!isStartableBacklogTaskEntry(entryInProject)) continue;
 				const project = projectById.get(entryInProject.workspaceId);
-				if (!project || describeSameRepositoryMemberProjectAccess(project).isReadOnly) continue;
+				if (!project || !canOperateProjectTasks(project.id, project)) continue;
 				map.set(buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId), {
 					entryInProject,
 					project,

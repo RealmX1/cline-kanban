@@ -1718,7 +1718,9 @@ describe("ViewingSystemPanel", () => {
 		const host = makeHost({
 			projects: [
 				makeProject("project-a", []),
-				makeProject("project-b", [makeEntry("backlog-task", { columnId: "backlog" })]),
+				makeProject("project-b", [
+					makeEntry("backlog-task", { columnId: "backlog", agentId: "claude", backlogTaskAgentId: "codex" }),
+				]),
 			],
 			onOpenBacklogTaskEditorInProject: vi.fn(),
 		});
@@ -1742,7 +1744,12 @@ describe("ViewingSystemPanel", () => {
 				?.click(),
 		);
 
-		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith("project-b", "backlog-task");
+		expect(section("remaining").textContent).toContain("固定 · Codex");
+		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
+			"project-b",
+			"backlog-task",
+			NOW_MS - 60 * 60_000,
+		);
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalled();
 	});
 
@@ -2395,7 +2402,11 @@ describe("ViewingSystemPanel", () => {
 			vi.advanceTimersByTime(400);
 		});
 		act(() => clickTaskCardBodyTitle(queryRow("remaining", "backlog-task")));
-		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith("project-b", "backlog-task");
+		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
+			"project-b",
+			"backlog-task",
+			NOW_MS - 60 * 60_000,
+		);
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalledWith("project-b", "backlog-task");
 
 		// 固定展开的卡同样：单击立即打开；双击不进改标题（改标题走铅笔）。
@@ -2900,7 +2911,11 @@ describe("ViewingSystemPanel", () => {
 			expect(host.onOpenTaskInProject).toHaveBeenLastCalledWith("project-b", "review-pinned");
 
 			act(() => rowButtonOf("pinned", "backlog-pinned")?.click());
-			expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith("project-b", "backlog-pinned");
+			expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
+				"project-b",
+				"backlog-pinned",
+				NOW_MS - 60 * 60_000,
+			);
 			expect(host.onOpenTaskInProject).not.toHaveBeenCalledWith("project-b", "backlog-pinned");
 		});
 

@@ -351,6 +351,12 @@ function createTaskImage(id: string, data: string, overrides: Partial<TaskImage>
 }
 
 interface HookSnapshot {
+	editTaskAgentId: RuntimeAgentId | undefined;
+	setEditTaskAgentId: (value: RuntimeAgentId | undefined) => void;
+	editTaskTerminalAgentModelOverrideSettings: RuntimeTaskTerminalAgentModelOverrideSettings | undefined;
+	setEditTaskTerminalAgentModelOverrideSettings: (
+		value: RuntimeTaskTerminalAgentModelOverrideSettings | undefined,
+	) => void;
 	board: BoardData;
 	selectedTaskId: string | null;
 	// 与 App 同算法：会被保存的 board 叠上在途卡片命令的 overlay（服务端命令的结果在广播回灌前只在这里可见）。
@@ -485,6 +491,10 @@ function HookHarness({
 			newTaskCodexReasoningEffortOverride: editor.newTaskCodexReasoningEffortOverride,
 			setNewTaskCodexReasoningEffortOverride: editor.setNewTaskCodexReasoningEffortOverride,
 			editTaskCodexReasoningEffortOverride: editor.editTaskCodexReasoningEffortOverride,
+			editTaskAgentId: editor.editTaskAgentId,
+			setEditTaskAgentId: editor.setEditTaskAgentId,
+			editTaskTerminalAgentModelOverrideSettings: editor.editTaskTerminalAgentModelOverrideSettings,
+			setEditTaskTerminalAgentModelOverrideSettings: editor.setEditTaskTerminalAgentModelOverrideSettings,
 			setEditTaskCodexReasoningEffortOverride: editor.setEditTaskCodexReasoningEffortOverride,
 			newTaskImages: editor.newTaskImages,
 			newTaskStartInPlanMode: editor.newTaskStartInPlanMode,
@@ -561,6 +571,8 @@ function HookHarness({
 		editor.editTaskName,
 		editor.editTaskImages,
 		editor.editTaskAgentSessionInitialization,
+		editor.editTaskAgentId,
+		editor.editTaskTerminalAgentModelOverrideSettings,
 		editor.editTaskConversationMode,
 		editor.editTaskStartInPlanMode,
 		editor.editTaskWorktreeMode,
@@ -1385,7 +1397,12 @@ describe("useTaskEditor", () => {
 	it("keeps the submitted edits as a draft and does not start when the runtime rejects the save", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
 		const queueTaskStartAfterEdit = vi.fn();
-		const task = createTask("task-1", "Initial prompt", 1);
+		const task = createTask("task-1", "Initial prompt", 1, {
+			agentId: "codex",
+			codexReasoningEffortOverride: "high",
+			terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "gpt" },
+			parentSessionId: "11111111-2222-4333-8444-555555555555",
+		});
 		updateTaskCardFieldValuesInWorkspaceMock.mockImplementationOnce(async () => {
 			throw new Error('Task "task-1" was not found');
 		});
@@ -1406,6 +1423,12 @@ describe("useTaskEditor", () => {
 		});
 		await act(async () => {
 			requireSnapshot(latestSnapshot).setEditTaskPrompt("Edits that must not be lost");
+			const editor = requireSnapshot(latestSnapshot);
+			expect(editor.editTaskAgentSessionInitialization?.sourceAgentId).toBe("codex");
+			editor.setEditTaskAgentId(undefined);
+			editor.setEditTaskAgentSessionInitialization(undefined);
+			editor.setEditTaskTerminalAgentModelOverrideSettings(undefined);
+			editor.setEditTaskCodexReasoningEffortOverride(undefined);
 			requireSnapshot(latestSnapshot).setEditTaskName("[FIX]不能丢失的名称草稿");
 		});
 		await act(async () => {
@@ -1419,6 +1442,111 @@ describe("useTaskEditor", () => {
 		});
 		expect(requireSnapshot(latestSnapshot).editTaskPrompt).toBe("Edits that must not be lost");
 		expect(requireSnapshot(latestSnapshot).editTaskName).toBe("[FIX]不能丢失的名称草稿");
+		const editor = requireSnapshot(latestSnapshot);
+		expect(editor.editTaskAgentId).toBeUndefined();
+		expect(editor.editTaskAgentSessionInitialization).toBeUndefined();
+		expect(editor.editTaskTerminalAgentModelOverrideSettings).toBeUndefined();
+		expect(editor.editTaskCodexReasoningEffortOverride).toBeUndefined();
+		const patch =
+			updateTaskCardFieldValuesInWorkspaceMock.mock.calls.at(-1)?.[1].taskCardFieldUpdate.taskCardFieldValuePatch;
+		expect(patch).toMatchObject({
+			agentId: null,
+			terminalAgentModelOverrideSettings: null,
+			taskAgentSessionInitialization: null,
+			codexReasoningEffortOverride: null,
+		});
+		expect(patch).not.toHaveProperty("taskAgentPermissionMode");
+	});
+
+	it.each(["follow", "switch"] as const)("旧草稿保留收紧的权限，%s 保存失败后重开仍按原卡差异提交", async (action) => {
+		const sourceSessionId = "11111111-2222-4333-8444-555555555555";
+		const task = createTask("task-1", "原卡正文", 1, {
+			agentId: "codex",
+			parentSessionId: sourceSessionId,
+			terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "chosen-model" },
+			codexReasoningEffortOverride: "high",
+		});
+		// 旧稿没有新版的权限选择标记和启动设置原值，卡片上的模型和 Fork 是后来添加的。
+		saveTaskEditDraft("project-1", {
+			taskId: task.id,
+			prompt: "旧稿正文",
+			images: [],
+			startInPlanMode: false,
+			branchRef: "main",
+			autoReviewEnabled: false,
+			autoReviewMode: "commit",
+			taskAgentPermissionMode: "ask_for_every_tool_use",
+			codexReasoningEffortOverride: "high",
+			savedAt: 100,
+		});
+		let latest: HookSnapshot | null = null;
+		const start = vi.fn();
+		await act(async () =>
+			root.render(
+				<HookHarness
+					initialBoard={createBoard([task])}
+					queueTaskStartAfterEdit={start}
+					onSnapshot={(snapshot) => {
+						latest = snapshot;
+					}}
+				/>,
+			),
+		);
+		await act(async () => requireSnapshot(latest).handleOpenEditTask(task));
+		const editor = requireSnapshot(latest);
+		expect(editor.editTaskAgentSessionInitialization?.sourceSessionId).toBe(sourceSessionId);
+		expect(editor.editTaskTerminalAgentModelOverrideSettings?.modelId).toBe("chosen-model");
+		await act(async () => {
+			if (action === "follow") editor.setEditTaskAgentId(undefined);
+			else {
+				editor.setEditTaskAgentId("claude");
+				editor.setEditTaskTerminalAgentModelOverrideSettings(undefined);
+				editor.setEditTaskAgentSessionInitialization(undefined);
+				editor.setEditTaskCodexReasoningEffortOverride(undefined);
+			}
+		});
+		for (const attempt of [1, 2]) {
+			updateTaskCardFieldValuesInWorkspaceMock.mockRejectedValueOnce(new Error("保存失败"));
+			await act(async () => {
+				requireSnapshot(latest).handleSaveAndStartEditedTask();
+			});
+			expect(start).not.toHaveBeenCalled();
+			expect(updateTaskCardFieldValuesInWorkspaceMock).toHaveBeenCalledTimes(attempt);
+			const request = updateTaskCardFieldValuesInWorkspaceMock.mock.calls.at(-1)?.[1];
+			const patch = request?.taskCardFieldUpdate.taskCardFieldValuePatch;
+			expect(patch).toMatchObject({
+				taskAgentPermissionMode: "ask_for_every_tool_use",
+				prompt: "旧稿正文",
+				agentId: action === "follow" ? null : "claude",
+			});
+			if (action === "follow") {
+				for (const key of [
+					"terminalAgentModelOverrideSettings",
+					"taskAgentSessionInitialization",
+					"codexReasoningEffortOverride",
+				])
+					expect(patch).not.toHaveProperty(key);
+			} else {
+				expect(patch).toMatchObject({
+					terminalAgentModelOverrideSettings: null,
+					taskAgentSessionInitialization: null,
+					codexReasoningEffortOverride: null,
+				});
+				expect(request).toMatchObject({
+					expectedStartupFields: {
+						agentId: "codex",
+						taskAgentSessionInitialization: { sourceSessionId },
+						terminalAgentModelOverrideSettings: { modelId: "chosen-model" },
+						codexReasoningEffortOverride: "high",
+					},
+				});
+			}
+			await act(async () => requireSnapshot(latest).handleOpenEditTask(task));
+			expect(requireSnapshot(latest).editTaskPrompt).toBe("旧稿正文");
+			expect(requireSnapshot(latest).editTaskAgentSessionInitialization?.sourceSessionId).toBe(
+				action === "follow" ? sourceSessionId : undefined,
+			);
+		}
 	});
 
 	it("saves edited worktree mode and agent session initialization", async () => {
@@ -1492,6 +1620,7 @@ describe("useTaskEditor", () => {
 				taskCardFieldUpdate: expect.objectContaining({
 					taskCardFieldValuePatch: { taskAgentSessionInitialization: null },
 				}),
+				expectedStartupFields: expect.objectContaining({ taskAgentSessionInitialization: updatedInitialization }),
 			}),
 		);
 	});

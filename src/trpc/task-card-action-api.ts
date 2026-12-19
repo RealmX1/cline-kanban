@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { setTimeout as waitForProcessExit } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { TRPCError } from "@trpc/server";
 import { submittedPromptSha256 } from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 import { fingerprintBacklogTaskStartReadinessInput } from "../backlog-task-start-readiness/backlog-task-start-readiness-evidence";
@@ -64,6 +65,7 @@ import {
 import { projectTaskBoardAfterAcceptedMainConversationInput } from "../core/task-board-accepted-agent-conversation-input";
 import {
 	deleteTasksFromBoard,
+	incompatibleTaskStartupSettings,
 	moveTaskToColumn,
 	reorderTaskWithinBoardColumn,
 	updateTask,
@@ -183,6 +185,9 @@ import {
 // 会话与 worktree 的执行期失败不抛错，回传在响应里；只有「请求本身不成立」（卡不存在、所在列不允许）才抛 TRPCError。
 
 export interface CreateTaskCardActionApiDependencies {
+	loadScopedRuntimeConfig?: (
+		scope: RuntimeTrpcWorkspaceScope,
+	) => Promise<{ selectedAgentId: RuntimeBoardCard["agentId"] }>;
 	// 与同一请求上下文里交给路由的是同一个实例（runtime-server.ts 的 createTrpcContext 里提成局部变量后注入）。
 	runtimeApi: Pick<
 		RuntimeTrpcContext["runtimeApi"],
@@ -3485,89 +3490,164 @@ export function createTaskCardActionApi(
 			return { taskCardSnapshotAfterAction: renamed.value };
 		},
 
-		// 不进按卡串行器：纯 board 字段编辑在 board 锁内对最新卡片合并，与进行中的启动 / 移入 Done 不冲突；
-		// 排在一次慢启动（建 worktree 可达十几秒）后面只会让改名、置顶显得卡顿。
-		// EXPERIMENT_NODE: 改字段 / 置顶是否也进按卡串行器（换「启动途中改的 prompt 不会被这次启动读到」的确定性，代价是编辑卡顿）。
+		// 只让编辑器切换 Agent 与启动共用按卡串行器，普通字段编辑和 CLI 仍只取 board 锁。
 		updateTaskCardFieldValues: async (workspaceScope, input, kanbanRequestOriginActorEvidence) => {
-			await recoverPendingBacklogTaskProjectTransfers(workspaceScope.workspaceId);
-			const update = await mutateWorkspaceState<RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries>(
-				workspaceScope.workspacePath,
-				await resolveIntent(
-					"update_task_card_field_values",
-					kanbanRequestOriginActorEvidence,
-					input.boardMutationInitiator,
-					[input.taskId],
-				),
-				(state) => {
-					const found = findTaskCardWithBoardColumnOrThrowNotFound(
-						state.board,
-						input.taskId,
-						workspaceScope.workspacePath,
-						input.expectedTaskIncarnationCreatedAtEpochMs,
-					);
-					if (
-						input.expectedTaskIncarnationCreatedAtEpochMs !== undefined &&
-						found.taskCard.createdAt !== input.expectedTaskIncarnationCreatedAtEpochMs
-					)
-						throw new TRPCError({ code: "CONFLICT", message: "任务身份已变化，未写入编辑内容。" });
-					assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
-					if (
-						input.taskCardFieldUpdate.taskCardFieldUpdateInputKind === "three_state_task_card_field_value_patch"
-					) {
-						const binding = input.taskCardFieldUpdate.taskCardFieldValuePatch.externalWorkflowRunBinding;
-						if (binding)
-							runPureTaskBoardMutationRejectingInvalidInputAsBadRequest(() =>
-								validateExternalWorkflowRunBindingUpdate(
-									found.taskCard,
-									binding,
+			const changingStartupAgent =
+				input.taskCardFieldUpdate.taskCardFieldUpdateInputKind === "three_state_task_card_field_value_patch" &&
+				input.taskCardFieldUpdate.taskCardFieldValuePatch.agentId !== undefined;
+			const applyUpdate = async () => {
+				const defaultAgentId =
+					input.taskCardFieldUpdate.taskCardFieldUpdateInputKind === "three_state_task_card_field_value_patch" &&
+					input.taskCardFieldUpdate.taskCardFieldValuePatch.agentId === null
+						? (await deps.loadScopedRuntimeConfig?.(workspaceScope))?.selectedAgentId
+						: undefined;
+				const update = await mutateWorkspaceState<RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries>(
+					workspaceScope.workspacePath,
+					await resolveIntent(
+						"update_task_card_field_values",
+						kanbanRequestOriginActorEvidence,
+						input.boardMutationInitiator,
+						[input.taskId],
+					),
+					(state) => {
+						const found = findTaskCardWithBoardColumnOrThrowNotFound(
+							state.board,
+							input.taskId,
+							workspaceScope.workspacePath,
+							input.expectedTaskIncarnationCreatedAtEpochMs,
+						);
+						if (
+							input.expectedTaskIncarnationCreatedAtEpochMs !== undefined &&
+							found.taskCard.createdAt !== input.expectedTaskIncarnationCreatedAtEpochMs
+						)
+							throw new TRPCError({ code: "CONFLICT", message: "任务身份已变化，未写入编辑内容。" });
+						assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
+						if (
+							input.taskCardFieldUpdate.taskCardFieldUpdateInputKind ===
+							"three_state_task_card_field_value_patch"
+						) {
+							const patch = input.taskCardFieldUpdate.taskCardFieldValuePatch;
+							for (const key of [
+								"taskAgentSessionInitialization",
+								"terminalAgentModelOverrideSettings",
+								"codexReasoningEffortOverride",
+							] as const) {
+								const expected = input.expectedStartupFields?.[key];
+								if (
+									patch[key] === null &&
+									expected !== undefined &&
+									!isDeepStrictEqual(found.taskCard[key] ?? null, expected)
+								)
+									throw new TRPCError({
+										code: "CONFLICT",
+										message: "要清除的模型、推理档或会话绑定已变化，请重新打开卡片核对。",
+									});
+							}
+							if (changingStartupAgent) {
+								const mainSessionId = resolveMainTaskConversationSessionId(found.taskCard);
+								const summary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 									workspaceScope.workspaceId,
-									input.expectedTaskIncarnationCreatedAtEpochMs,
+									mainSessionId,
+								);
+								if (
+									input.expectedTaskIncarnationCreatedAtEpochMs === undefined ||
+									found.boardColumnId !== "backlog" ||
+									!isTaskCardMainSessionNeverSuccessfullyLaunched(
+										found.taskCard,
+										state.sessions[mainSessionId],
+									) ||
+									!isTaskCardMainSessionNeverSuccessfullyLaunched(found.taskCard, summary)
+								) {
+									throw new TRPCError({
+										code: "PRECONDITION_FAILED",
+										message: "只能为确认身份且从未成功启动的 Backlog 任务切换启动 Agent。请刷新后重试。",
+									});
+								}
+							}
+							const binding = input.taskCardFieldUpdate.taskCardFieldValuePatch.externalWorkflowRunBinding;
+							if (binding)
+								runPureTaskBoardMutationRejectingInvalidInputAsBadRequest(() =>
+									validateExternalWorkflowRunBindingUpdate(
+										found.taskCard,
+										binding,
+										workspaceScope.workspaceId,
+										input.expectedTaskIncarnationCreatedAtEpochMs,
+									),
+								);
+						}
+						const expected = input.expectedTaskTitleAndPromptForAiNameBackfill;
+						if (
+							expected &&
+							(found.taskCard.title !== expected.title || found.taskCard.prompt !== expected.prompt)
+						) {
+							return {
+								board: state.board,
+								value: buildTaskCardSnapshot(
+									workspaceScope,
+									found,
+									resolveMainTaskConversationSessionSummaryForTaskId(
+										state.board,
+										state.sessions,
+										input.taskId,
+									),
+									state.sessions,
 								),
-							);
-					}
-					const expected = input.expectedTaskTitleAndPromptForAiNameBackfill;
-					if (expected && (found.taskCard.title !== expected.title || found.taskCard.prompt !== expected.prompt)) {
+								save: false,
+							};
+						}
+						// 与卡片**最新**现值合并：updateTask 里非三态的字段漏传会被复位，所以必须在同一把锁内回填。
+						const updated = runPureTaskBoardMutationRejectingInvalidInputAsBadRequest(() =>
+							updateTask(
+								state.board,
+								input.taskId,
+								resolveRuntimeUpdateTaskInputFromTaskCardFieldUpdateAgainstLatestTaskCard(
+									found.taskCard,
+									input.taskCardFieldUpdate,
+								),
+							),
+						);
+						if (!updated.updated || !updated.task) {
+							throw new TRPCError({
+								code: "BAD_REQUEST",
+								message: `Task "${input.taskId}" could not be updated.`,
+							});
+						}
+						if (
+							changingStartupAgent &&
+							incompatibleTaskStartupSettings(updated.task.agentId ?? defaultAgentId, updated.task).hasConflict
+						)
+							throw new TRPCError({
+								code: "CONFLICT",
+								message: "启动 Agent 和最新模型、推理档或会话绑定不兼容，请重新打开卡片核对。",
+							});
+						if (
+							input.taskCardFieldUpdate.taskCardFieldUpdateInputKind ===
+								"three_state_task_card_field_value_patch" &&
+							found.boardColumnId === "backlog" &&
+							!updated.task.prompt.trim() &&
+							!updated.task.taskAgentSessionInitialization &&
+							!updated.task.parentSessionId &&
+							(input.taskCardFieldUpdate.taskCardFieldValuePatch.prompt !== undefined ||
+								input.taskCardFieldUpdate.taskCardFieldValuePatch.taskAgentSessionInitialization === null)
+						)
+							throw new TRPCError({ code: "BAD_REQUEST", message: "解除会话绑定后请填写任务正文。" });
 						return {
-							board: state.board,
+							board: updated.board,
 							value: buildTaskCardSnapshot(
 								workspaceScope,
-								found,
+								{ taskCard: updated.task, boardColumnId: found.boardColumnId },
 								resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId),
 								state.sessions,
 							),
-							save: false,
 						};
-					}
-					// 与卡片**最新**现值合并：updateTask 里非三态的字段漏传会被复位，所以必须在同一把锁内回填。
-					const updated = runPureTaskBoardMutationRejectingInvalidInputAsBadRequest(() =>
-						updateTask(
-							state.board,
-							input.taskId,
-							resolveRuntimeUpdateTaskInputFromTaskCardFieldUpdateAgainstLatestTaskCard(
-								found.taskCard,
-								input.taskCardFieldUpdate,
-							),
-						),
-					);
-					if (!updated.updated || !updated.task) {
-						throw new TRPCError({
-							code: "BAD_REQUEST",
-							message: `Task "${input.taskId}" could not be updated.`,
-						});
-					}
-					return {
-						board: updated.board,
-						value: buildTaskCardSnapshot(
-							workspaceScope,
-							{ taskCard: updated.task, boardColumnId: found.boardColumnId },
-							resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId),
-							state.sessions,
-						),
-					};
-				},
-			);
-			broadcastWorkspaceStateUpdatedWhenBoardWasSaved(workspaceScope, update.saved);
-			return { taskCardSnapshotAfterAction: update.value };
+					},
+				);
+				broadcastWorkspaceStateUpdatedWhenBoardWasSaved(workspaceScope, update.saved);
+				return { taskCardSnapshotAfterAction: update.value };
+			};
+			if (changingStartupAgent) return await runSeriallyForTaskCards(workspaceScope, [input.taskId], applyUpdate);
+			await recoverPendingBacklogTaskProjectTransfers(workspaceScope.workspaceId);
+			return await applyUpdate();
 		},
 
 		applyTaskStickerEntryMutation: async (workspaceScope, input, evidence) =>
