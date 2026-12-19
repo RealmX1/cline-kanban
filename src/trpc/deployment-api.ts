@@ -5,7 +5,6 @@
 // completePostDeployVerificationMoveToDone 负责、CLI 走 taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree；
 // 本层不触碰 board.json。
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import type {
 	RuntimeConfirmVerificationCompleteRequest,
 	RuntimeConfirmVerificationCompleteResponse,
@@ -23,18 +22,13 @@ import type {
 	RuntimeUpdateVerificationChecklistRequest,
 	RuntimeUpdateVerificationChecklistResponse,
 } from "../core/api-contract";
-import { parsePostDeployVerificationState } from "../core/api-validation";
 import { isLocalInterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { GetRelationNeighborhoodSummaryResponse } from "../core/work-unit-relation-read-api-contract";
-import {
-	backfillDeferredNaturalUsageObservationRecordsMissingForClosedPostDeployVerificationTasks,
-	isChecklistOfPostDeployVerificationTaskFullyChecked,
-} from "../deployment/post-deploy-verification-closure-application";
+import { isChecklistOfPostDeployVerificationTaskFullyChecked } from "../deployment/post-deploy-verification-closure-application";
 import { listPostDeployVerificationDeferredNaturalUsageObservationRecords } from "../deployment/post-deploy-verification-deferred-natural-usage-observation-records";
 import { isPostDeployVerificationTaskClosed } from "../deployment/post-deploy-verification-deployment-group-task-assembly";
 import { resolveTaskPostDeployVerificationEntryNavigationTargetsFromSnapshot } from "../deployment/post-deploy-verification-entry-navigation-targets";
 import type {
-	ComputeTaskDeploymentAttributionsForDeploymentGroup,
 	ConsumePendingConfirmationFailureReason,
 	ReconcileGroupBoardTask,
 } from "../deployment/post-deploy-verification-state";
@@ -42,13 +36,12 @@ import {
 	applyVerificationRunResult,
 	computeRequiredAcknowledgementsForColumn,
 	consumePendingConfirmationAndMarkVerified,
+	findActiveDeploymentGroupOfWorkspace,
 	findPostDeployVerificationTaskFollowingCarriedForwardChain,
-	getActiveGroup,
-	getLegacyGuidedVerificationStatePath,
-	getPostDeployVerificationStatePath,
 	markTaskVerified,
-	reconcileGroup,
-	reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups,
+	mutatePostDeployVerificationState,
+	readPostDeployVerificationStateSnapshot,
+	refreshVerificationTasksWithinStateLock,
 	setPendingConfirmation,
 	setVerificationRunState,
 	updateTaskChecklist,
@@ -59,16 +52,13 @@ import {
 	summarizePostDeployVerificationWorkspace,
 } from "../deployment/post-deploy-verification-workspace-overview";
 import { summarizeWorkspacesHavingPostDeployVerificationDeploymentGroupsFromStateSnapshot } from "../deployment/post-deploy-verification-workspaces-having-deployment-groups-summarization";
-import { computeTaskDeploymentAttributionsAgainstDeployment } from "../deployment/task-deployment-attribution-from-commit-integration-provenance";
 import { waitWithinVerificationExecutionAbsoluteRpcDeadline } from "../deployment/verification-execution-absolute-rpc-deadline";
 import { verificationExecutionDefinitionFingerprint } from "../deployment/verification-execution-definition-fingerprint";
-import { reconcileVerificationExecutionAttempts } from "../deployment/verification-execution-recovery";
 import {
 	buildVerificationExecutionRecoveryRunSnapshot,
 	runVerificationScript,
 	toRunSnapshot,
 } from "../deployment/verification-script-runner";
-import { logDeploymentDiagnosticWarning } from "../diagnostics/deployment-diagnostics-logger";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
 
 // pendingConfirmation token 有效期（plan Grilling #8：一次性 + 短期过期）。
@@ -85,53 +75,6 @@ export interface CreateDeploymentApiDependencies {
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
-}
-
-function isEnoentError(error: unknown): boolean {
-	return (
-		typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ENOENT"
-	);
-}
-
-// 只读快照：直接读盘 + schema 校验。ENOENT（尚无 state）与损坏都降级为空组 —— 损坏文件的隔离 + 重建由
-// state 模块的写路径（mutate 骨架 / getActiveGroup）负责，查询侧不重复实现隔离逻辑。
-async function readPostDeployVerificationStateSnapshot(
-	throwOnReadFailure = false,
-): Promise<RuntimePostDeployVerificationState> {
-	try {
-		let raw: string;
-		try {
-			raw = await readFile(getPostDeployVerificationStatePath(), "utf8");
-		} catch (error) {
-			if (!isEnoentError(error)) throw error;
-			raw = await readFile(getLegacyGuidedVerificationStatePath(), "utf8");
-		}
-		return parsePostDeployVerificationState(JSON.parse(raw));
-	} catch (error) {
-		if (!isEnoentError(error)) {
-			if (throwOnReadFailure) throw error;
-			logDeploymentDiagnosticWarning(
-				`[deployment-api] 读取 post-deploy-verification-state 失败，降级为空组：${errorMessage(error)}`,
-			);
-		}
-		return { deploymentGroups: [] };
-	}
-}
-
-// 对账补算部署归属：用该 workspace 的仓库（部署的 source checkout 与 workspace 仓库共享对象库）起 git。
-function buildTaskDeploymentAttributionComputerForWorkspace(
-	scope: RuntimeTrpcWorkspaceScope,
-	nowIso: string,
-): ComputeTaskDeploymentAttributionsForDeploymentGroup {
-	return async ({ targetDeploymentGroup, retainedEarlierDeploymentGroupsInAscendingOrder, taskIds }) =>
-		await computeTaskDeploymentAttributionsAgainstDeployment({
-			workspaceId: scope.workspaceId,
-			repositoryPath: scope.workspacePath,
-			targetDeployment: targetDeploymentGroup,
-			retainedEarlierDeploymentsInAscendingOrder: retainedEarlierDeploymentGroupsInAscendingOrder,
-			taskIds,
-			nowIso,
-		});
 }
 
 function truncateAgentResponsePreview(text: string): string {
@@ -212,48 +155,10 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeGetPostDeployVerificationStateRequest,
 		): Promise<RuntimeGetPostDeployVerificationStateResponse> => {
-			const nowIso = new Date().toISOString();
-			await reconcileVerificationExecutionAttempts(scope.workspaceId, {
-				readCurrentTaskIncarnationCreatedAtEpochMs: async (workspaceId, taskId) => {
-					if (workspaceId !== scope.workspaceId) return null;
-					const task = (await deps.loadBoardTasksForWorkspace(scope)).find((entry) => entry.taskId === taskId);
-					if (task && task.taskIncarnationCreatedAtEpochMs === undefined)
-						throw new Error("当前任务实例 createdAt 暂不可读");
-					return task?.taskIncarnationCreatedAtEpochMs ?? null;
-				},
-			});
-			// active 组选取顺带触发 state 模块的损坏隔离 + 过期 token GC（读时经 mutate 骨架）。
-			const activeGroup = await getActiveGroup(scope.workspaceId, nowIso);
-			const boardTasks = await deps.loadBoardTasksForWorkspace(scope);
-			if (activeGroup) {
-				// 每次轮询对当前组做双向 reconcile：新进 validation 任务动态加入 + 悬挂任务标 droppedReason（plan 数据流）。
-				await reconcileGroup({
-					deploymentId: activeGroup.deploymentId,
-					workspaceId: scope.workspaceId,
-					currentBoardTasks: boardTasks,
-					nowIso,
-					computeTaskDeploymentAttributionsForDeploymentGroup: buildTaskDeploymentAttributionComputerForWorkspace(
-						scope,
-						nowIso,
-					),
-				});
-			}
-			// CLI 已授权、已移入 Done、却没来得及写 verifiedAt 的在途完成记录：跨该 workspace 全部组（含已被新部署折叠的组）补写，
-			// 不论有无活跃组——所属组被折叠后 reconcileGroup 不再触达它（RVF-002）。
-			await reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups({
-				workspaceId: scope.workspaceId,
-				currentBoardTasks: boardTasks,
-				nowIso,
-			});
-			// getActiveGroup 已确保盘上为合法 JSON，可安全直读全量并按当前 workspaceId 过滤。
-			const snapshot = await readPostDeployVerificationStateSnapshot();
+			const snapshot = await readPostDeployVerificationStateSnapshot(true);
 			const workspaceGroups = snapshot.deploymentGroups.filter((group) => group.workspaceId === scope.workspaceId);
-			// 带原因结案时锁外写待观察记录失败的，按结案快照补写（结案已引用记录 id，结案路径不会再重试）。不抛错。
-			await backfillDeferredNaturalUsageObservationRecordsMissingForClosedPostDeployVerificationTasks(
-				workspaceGroups,
-				nowIso,
-			);
-			const activeDeploymentId = activeGroup?.deploymentId ?? null;
+			const activeDeploymentId =
+				findActiveDeploymentGroupOfWorkspace(snapshot, scope.workspaceId)?.deploymentId ?? null;
 			const deploymentGroups = input.activeOnly
 				? workspaceGroups.filter((group) => group.deploymentId === activeDeploymentId)
 				: workspaceGroups;
@@ -378,6 +283,36 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 			});
 		},
 
+		prepareVerificationCompletion: async (scope, input) => {
+			const nowIso = new Date().toISOString();
+			return await mutatePostDeployVerificationState(
+				nowIso,
+				async (state) => {
+					const group = findActiveDeploymentGroupOfWorkspace(state, scope.workspaceId);
+					const card = (await deps.loadBoardTasksForWorkspace(scope)).find((card) => card.taskId === input.taskId);
+					if (!card) return { ok: false, task: null, error: "任务未在看板上，请重新确认" };
+					if (group && card.columnId !== "trash")
+						await refreshVerificationTasksWithinStateLock(state, group, [card], nowIso, "target");
+					const found = findPostDeployVerificationTaskFollowingCarriedForwardChain(
+						state,
+						input.deploymentId,
+						input.taskId,
+					);
+					if (
+						!found ||
+						found.group.workspaceId !== scope.workspaceId ||
+						found.group !== group ||
+						(found.task.taskIncarnationCreatedAtEpochMs !== undefined &&
+							found.task.taskIncarnationCreatedAtEpochMs !== card.taskIncarnationCreatedAtEpochMs)
+					)
+						return { ok: false, task: null, error: taskNotFoundMessage(input.deploymentId, input.taskId) };
+					return { ok: true, task: found.task };
+				},
+				undefined,
+				true,
+			);
+		},
+
 		requestVerificationComplete: async (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeRequestVerificationCompleteRequest,
@@ -389,20 +324,13 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 				return { needsConfirmation: false, error: `任务未在看板上：taskId=${input.taskId}（可能已删除）` };
 			}
 
-			const snapshot = await readPostDeployVerificationStateSnapshot();
-			const group = snapshot.deploymentGroups.find((entry) => entry.deploymentId === input.deploymentId);
-			if (!group || group.workspaceId !== scope.workspaceId) {
-				return { needsConfirmation: false, error: `部署组未找到：deploymentId=${input.deploymentId}` };
-			}
-			// 面板手里的 deploymentId 可能是新部署建组之前的旧组：按延续链读任务的最新副本（token 也会写到那里，RVF-002）。
-			const task = findPostDeployVerificationTaskFollowingCarriedForwardChain(
-				snapshot,
-				input.deploymentId,
-				input.taskId,
-			)?.task;
-			if (!task) {
-				return { needsConfirmation: false, error: taskNotFoundMessage(input.deploymentId, input.taskId) };
-			}
+			const prepared = await api.prepareVerificationCompletion(scope, input);
+			const task = prepared.task;
+			if (!prepared.ok || !task)
+				return {
+					needsConfirmation: false,
+					error: prepared.error ?? taskNotFoundMessage(input.deploymentId, input.taskId),
+				};
 			if (task.droppedReason !== null) {
 				return { needsConfirmation: false, error: `任务已从本次部署核对中移除（${task.droppedReason}）` };
 			}
@@ -429,6 +357,7 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 				input.taskId,
 				{ token, expiresAtIso, requiredAcknowledgements, columnIdAtIssuance: currentColumn },
 				nowIso,
+				task,
 			);
 			if (!persisted.ok) {
 				return { needsConfirmation: false, error: persisted.error ?? "发放确认 token 失败" };
@@ -535,6 +464,7 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 					confirmedAcknowledgements: [...input.confirmedAcknowledgements],
 				},
 				input.uncheckedChecklistItemClosureReasons ?? [],
+				() => deps.loadBoardTasksForWorkspace(scope),
 			);
 			return { ok: marked.ok, task: marked.task, ...(marked.error ? { error: marked.error } : {}) };
 		},
@@ -549,7 +479,7 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 		}),
 
 		// All projects 视图挑 PDV 面板绑定哪个 workspace 用：纯读快照，不 reconcile、不加锁（写路径是原子写，
-		// 读到的总是某一版完整文件）；对账仍由面板绑定后那个 workspace 的 getPostDeployVerificationState 轮询负责。
+		// 读到的总是某一版完整文件）；对账由运行时后台独立执行。
 		listWorkspacesHavingPostDeployVerificationDeploymentGroups:
 			async (): Promise<RuntimeListWorkspacesHavingPostDeployVerificationDeploymentGroupsResponse> => ({
 				workspacesHavingPostDeployVerificationDeploymentGroups:

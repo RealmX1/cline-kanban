@@ -1746,6 +1746,10 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeRunPostDeployVerificationItemRequest,
 		) => Promise<RuntimeRunPostDeployVerificationItemResponse>;
+		prepareVerificationCompletion: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeRequestVerificationCompleteRequest,
+		) => Promise<RuntimeUpdateVerificationChecklistResponse>;
 		requestVerificationComplete: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeRequestVerificationCompleteRequest,
@@ -4827,6 +4831,10 @@ const runtimeApplicationDeploymentProcedureRouter = t.router({
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.deploymentApi.runPostDeployVerificationItem(ctx.workspaceScope, input);
 		}),
+	prepareVerificationCompletion: workspaceProcedure
+		.input(runtimeRequestVerificationCompleteRequestSchema)
+		.output(runtimeUpdateVerificationChecklistResponseSchema)
+		.mutation(async ({ ctx, input }) => ctx.deploymentApi.prepareVerificationCompletion(ctx.workspaceScope, input)),
 	requestVerificationComplete: workspaceProcedure
 		.input(runtimeRequestVerificationCompleteRequestSchema)
 		.output(runtimeRequestVerificationCompleteResponseSchema)

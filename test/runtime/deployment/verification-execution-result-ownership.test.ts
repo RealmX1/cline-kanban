@@ -137,7 +137,9 @@ describe("执行结果身份与结案门禁", () => {
 			deploymentId: fixture.deploymentId,
 			workspaceId: fixture.workspaceId,
 			nowIso: new Date().toISOString(),
-			currentBoardTasks: [{ taskId: fixture.taskId, columnId: "validation", taskIncarnationCreatedAtEpochMs: 124 }],
+			loadCurrentBoardTasks: async () => [
+				{ taskId: fixture.taskId, columnId: "validation", taskIncarnationCreatedAtEpochMs: 124 },
+			],
 		});
 		expect(
 			(await readVerificationExecutionAttempt(fixture.attempt.verificationExecutionAttemptId)).cancellationIntent,

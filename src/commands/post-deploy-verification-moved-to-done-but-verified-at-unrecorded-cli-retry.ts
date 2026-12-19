@@ -129,7 +129,7 @@ export function decideKanbanCliRetryForTaskMovedToDoneButVerifiedAtUnrecorded(in
 			retryAllowed: false,
 			error: `Task is already in done, but its in-flight completion record expired at ${inFlightCompletionRecord.expiresAtIso}; its verification can no longer be recorded from the CLI.${
 				inFlightCompletionRecord.kanbanCliCompletionAuthorizedBeforeMoveIntoDone
-					? " Because this completion was already authorized before the move, the Kanban runtime records it on its own the next time it loads post-deploy verification state for this project (for example, when the Web UI post-deploy verification panel polls it); `kanban deployment verification-state` only reads the state file and does not trigger that."
+					? " Because this completion was already authorized before the move, the Kanban runtime records it on its own during background reconciliation after the grace period, even with no browser open; `kanban deployment verification-state` only reads the state file and does not trigger that."
 					: ""
 			}`,
 		};
@@ -142,6 +142,7 @@ export function decideKanbanCliRetryForTaskMovedToDoneButVerifiedAtUnrecorded(in
 	}
 	const recordedAcknowledgements = inFlightCompletionRecord.requiredAcknowledgements;
 	const recordedUncheckedChecklistItemClosureReasons =
+		task.doneEntryClosureAuthorizationInFlight?.uncheckedChecklistItemClosureReasons ??
 		inFlightCompletionRecord.kanbanCliCompletionAuthorizedBeforeMoveIntoDone?.uncheckedChecklistItemClosureReasons ??
 		[];
 	// 原因只认移列前写下的那份：调用方不再用命令行原因校验这条补记路径，否则带原因结案的任务照提示重跑必然报缺原因。

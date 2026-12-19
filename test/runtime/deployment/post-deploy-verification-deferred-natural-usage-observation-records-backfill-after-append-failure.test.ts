@@ -13,6 +13,7 @@ import {
 	listPostDeployVerificationDeferredNaturalUsageObservationRecords,
 } from "../../../src/deployment/post-deploy-verification-deferred-natural-usage-observation-records";
 import { buildPostDeployVerificationTaskFieldsAddedForDeploymentAttributionAndClosureWithDefaults } from "../../../src/deployment/post-deploy-verification-deployment-group-task-assembly";
+import { reconcilePostDeployVerification } from "../../../src/deployment/post-deploy-verification-recovery";
 import {
 	getPostDeployVerificationStatePath,
 	markTaskVerified,
@@ -136,6 +137,15 @@ describe.sequential("带原因结案后写待观察记录失败，由 runtime �
 			readClosedTask("t1")?.postDeployVerificationClosure?.deferredNaturalUsageObservationRecordIds ?? [];
 		expect(referencedRecordIds).toHaveLength(1);
 
+		// 同号新实例先入组，旧结案快照仍须保留到后台补写成功。
+		await reconcilePostDeployVerification(
+			async () => [
+				{ taskId: "t1", columnId: "validation", taskIncarnationCreatedAtEpochMs: Date.parse(NOW_ISO) + 1 },
+			],
+			LATER_POLL_ISO,
+			new Set([WORKSPACE_ID]),
+		);
+		expect(readClosedTask("t1")?.postDeployVerificationClosure).toBeNull();
 		// 失败解除，但结案路径不会再 append：记录仍然缺失。
 		rmSync(deferredRecordsPath, { recursive: true, force: true });
 		expect(await listPostDeployVerificationDeferredNaturalUsageObservationRecords({}, NOW_ISO)).toEqual([]);
@@ -146,6 +156,12 @@ describe.sequential("带原因结案后写待观察记录失败，由 runtime �
 		});
 		await deploymentApi.getPostDeployVerificationState({ workspaceId: WORKSPACE_ID, workspacePath: "/tmp/ws-1" }, {});
 
+		expect(await listPostDeployVerificationDeferredNaturalUsageObservationRecords({}, NOW_ISO)).toEqual([]);
+		const scan = () =>
+			reconcilePostDeployVerification(async () => {
+				throw new Error("读板失败不影响补写");
+			}, LATER_POLL_ISO);
+		await scan();
 		const backfilledRecords = await listPostDeployVerificationDeferredNaturalUsageObservationRecords(
 			{ workspaceId: WORKSPACE_ID },
 			LATER_POLL_ISO,
@@ -164,7 +180,8 @@ describe.sequential("带原因结案后写待观察记录失败，由 runtime �
 			}),
 		]);
 
-		// 幂等：再轮询一次不重复追加。
+		// 幂等：再扫描一次不重复追加。
+		await scan();
 		await deploymentApi.getPostDeployVerificationState(
 			{ workspaceId: WORKSPACE_ID, workspacePath: "/tmp/ws-1" },
 			{ activeOnly: true },

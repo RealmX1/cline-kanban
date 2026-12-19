@@ -25,7 +25,11 @@ import {
 import {
 	findActiveDeploymentGroupOfWorkspace,
 	mutatePostDeployVerificationState,
-	readPostDeployVerificationStateCorruptionTolerant,
+	type ReconcileGroupBoardTask,
+	readPostDeployVerificationStateSnapshot,
+	refreshVerificationTasksWithinStateLock,
+	validationMembership,
+	verificationTaskIncarnationChanged,
 } from "./post-deploy-verification-state";
 
 // 「移入 Done」的 Post-Deploy Verification 门禁（2026-10-11 用户选定：所有进 Done 的入口统一拦截，服务端是唯一判据）。
@@ -133,6 +137,8 @@ export async function authorizePostDeployVerificationDoneEntryBeforeMovingTaskCa
 	workspaceId: string;
 	taskId: string;
 	boardColumnIdOfTaskCardBeforeMove: RuntimeBoardColumnId;
+	taskIncarnationCreatedAtEpochMs?: number;
+	loadCurrentBoardTasks?: () => Promise<ReconcileGroupBoardTask[]>;
 	postDeployVerificationDoneEntryClosure: RuntimePostDeployVerificationDoneEntryClosureRequest | undefined;
 	postDeployVerificationCompletionPath: RuntimePostDeployVerificationCompletionPath;
 	nowIso: string;
@@ -142,16 +148,26 @@ export async function authorizePostDeployVerificationDoneEntryBeforeMovingTaskCa
 			postDeployVerificationDoneEntryGateDecision: "task_not_subject_to_post_deploy_verification_done_entry_gate",
 		};
 	}
-	// 不受门禁的任务（绝大多数移列）不进状态锁、不写盘：先无锁读一眼。
-	const preReadState = await readPostDeployVerificationStateCorruptionTolerant(input.nowIso);
-	if (!findPostDeployVerificationTaskSubjectToDoneEntryGate(preReadState, input.workspaceId, input.taskId)) {
-		return {
-			postDeployVerificationDoneEntryGateDecision: "task_not_subject_to_post_deploy_verification_done_entry_gate",
-		};
-	}
 	return await mutatePostDeployVerificationState(
 		input.nowIso,
-		(state): AuthorizePostDeployVerificationDoneEntryResult => {
+		async (state): Promise<AuthorizePostDeployVerificationDoneEntryResult> => {
+			const group = findActiveDeploymentGroupOfWorkspace(state, input.workspaceId);
+			if (group) {
+				const card = input.loadCurrentBoardTasks
+					? (await input.loadCurrentBoardTasks()).find((entry) => entry.taskId === input.taskId)
+					: {
+							taskId: input.taskId,
+							columnId: input.boardColumnIdOfTaskCardBeforeMove,
+							taskIncarnationCreatedAtEpochMs: input.taskIncarnationCreatedAtEpochMs,
+						};
+				if (
+					!card ||
+					card.columnId !== input.boardColumnIdOfTaskCardBeforeMove ||
+					card.taskIncarnationCreatedAtEpochMs !== input.taskIncarnationCreatedAtEpochMs
+				)
+					throw new Error("核对期间任务实例或列已变化，请重试");
+				await refreshVerificationTasksWithinStateLock(state, group, [card], input.nowIso, "target");
+			}
 			const subject = findPostDeployVerificationTaskSubjectToDoneEntryGate(state, input.workspaceId, input.taskId);
 			if (!subject) {
 				return {
@@ -209,6 +225,8 @@ export async function authorizePostDeployVerificationDoneEntryBeforeMovingTaskCa
 				anticipatedPostDeployVerificationClosureOutcome,
 			};
 		},
+		undefined,
+		true,
 	);
 }
 
@@ -296,12 +314,12 @@ export async function finalizePostDeployVerificationClosureAfterTaskCardMovedInt
  * 的在途授权的（见 isPostDeployVerificationTaskCarryingVerifiedUnexpiredDoneEntryAuthorization）。普通待确认 token 不算：
  * requestVerificationComplete 在清单未全勾、原因还没给时也会发放它，认它就等于放未给原因的卡进 Done。浏览器现有的所有
  * 移入 Done 路径（含 PDV 面板完成流）都走 taskCardAction 门禁，不依赖「token + 整板保存先移列」。
- * 只读快照、不加锁（在 board 锁内调用，不能再取 PDV 状态锁以免锁嵌套）；读不出时宁可不挡（返回空集），
- * 由对账把漏网的标成 moved_out_manually 并告警。
+ * 只读快照、不加锁（在 board 锁内调用，不能再取 PDV 状态锁以免锁嵌套）；读取失败时保留原列。
  */
 export async function listTaskIdsBlockedFromEnteringDoneWithoutPostDeployVerificationClosure(input: {
 	workspaceId: string;
 	taskIdsNewlyEnteringDone: readonly string[];
+	loadCurrentBoardTasks?: () => Promise<ReconcileGroupBoardTask[]>;
 	nowIso: string;
 }): Promise<Set<string>> {
 	const blockedTaskIds = new Set<string>();
@@ -309,14 +327,29 @@ export async function listTaskIdsBlockedFromEnteringDoneWithoutPostDeployVerific
 		return blockedTaskIds;
 	}
 	let state: RuntimePostDeployVerificationState;
+	let cards: ReconcileGroupBoardTask[] = [];
 	try {
-		state = await readPostDeployVerificationStateCorruptionTolerant(input.nowIso);
+		state = await readPostDeployVerificationStateSnapshot(true);
+		if (findActiveDeploymentGroupOfWorkspace(state, input.workspaceId))
+			cards = (await input.loadCurrentBoardTasks?.()) ?? [];
 	} catch {
-		return blockedTaskIds;
+		return new Set(input.taskIdsNewlyEnteringDone);
 	}
+	const group = findActiveDeploymentGroupOfWorkspace(state, input.workspaceId);
 	const nowMs = Date.parse(input.nowIso);
 	for (const taskId of input.taskIdsNewlyEnteringDone) {
 		const subject = findPostDeployVerificationTaskSubjectToDoneEntryGate(state, input.workspaceId, taskId);
+		const card = cards.find((entry) => entry.taskId === taskId);
+		const task = group?.tasks.find((entry) => entry.taskId === taskId);
+		if (
+			group &&
+			card &&
+			(!task || verificationTaskIncarnationChanged(task, card.taskIncarnationCreatedAtEpochMs, group))
+		) {
+			const membership = validationMembership(state, group, card, undefined);
+			if (membership.deploymentIds.length && !membership.exited) blockedTaskIds.add(taskId);
+			continue;
+		}
 		if (
 			subject &&
 			!isPostDeployVerificationTaskCarryingVerifiedUnexpiredDoneEntryAuthorization(subject.task, nowMs)
