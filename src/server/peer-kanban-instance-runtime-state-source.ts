@@ -465,12 +465,26 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		if (clearedStaleUnread) {
 			emitPeerUnreadHandoffTasksUpdatedIfChanged();
 		}
+		const previousSummaries = new Map(projectSummaries.map((summary) => [summary.id, summary]));
 		projectSummaries = pairedPeerIdsInOrder.flatMap((peerId) => {
 			const catalog = catalogByPeerId.get(peerId);
 			if (!catalog) return [];
 			const record = pairedPeerRecordByPeerId.get(peerId);
 			const activeStateTransport = resolveActiveStateTransportForPeer(peerId, catalog.reachability.status);
-			return toProjectSummaries(catalog, record, activeStateTransport);
+			const summaries = toProjectSummaries(catalog, record, activeStateTransport);
+			if (catalog.reachability.status === "reachable") return summaries;
+			// 只展示同一授权存续期间的最后记录。撤权或协议错误立即丢弃，重连后以新目录为准。
+			for (const summary of summaries) {
+				const previous = previousSummaries.get(summary.id);
+				if (
+					catalog.reachability.status === "unreachable" &&
+					previous?.owningPeerKanbanInstance?.grantId === catalog.peer.grantId &&
+					previous?.mainlineTestTrainWarnings
+				) {
+					summary.mainlineTestTrainWarnings = previous.mainlineTestTrainWarnings;
+				} else delete summary.mainlineTestTrainWarnings;
+			}
+			return summaries;
 		});
 		publishLiveObservationsToRegistry();
 		const fingerprint = fingerprintIgnoringReadTimes(projectSummaries);

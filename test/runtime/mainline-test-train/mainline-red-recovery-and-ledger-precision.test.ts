@@ -1049,7 +1049,7 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 		expect(incrementalFullSuiteLedgerSchema.safeParse(baseLedger).success).toBe(true);
 	});
 
-	it("回归 10 & 11：宿主闸门 train_recovery 优先级与合并防饿死、wait-events 落盘、Git 第一父链债务与 c04e3 默认保留", async () => {
+	it("回归 10 & 11：宿主闸门 train_recovery 优先级与合并防饿死、wait-events 落盘、Git 第一父链债务与 繁忙时正常入队", async () => {
 		const gateDir = createTrackedTempDir("gate-train-recovery-");
 		const order: string[] = [];
 
@@ -1234,7 +1234,7 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 			},
 		});
 
-		// 默认 allowBusyRecoveryOverride=false 完整保留 c04e3 活跃任务数门槛
+		// 旧版忙时开关无论启用与否均不再阻塞入队
 		const defaultBusy = await evaluateMainlineTrainDispatchEligibility({
 			repositoryPath: repo.repositoryPath,
 			targetCommitSha: shaY,
@@ -1246,10 +1246,10 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 			deps: { observeRunningTasks: busyRunningTasks, sampleHostIdle: idleGateHost },
 		});
 		expect(defaultBusy.deltaEvaluationReason).toBe("pending_coverage_debt");
-		expect(defaultBusy.eligible).toBe(false);
-		expect(defaultBusy.deferReason).toBe("too_many_running_tasks");
+		expect(defaultBusy.eligible).toBe(true);
+		expect(defaultBusy.deferReason).toBeNull();
 
-		// 显式开启 allowBusyRecoveryOverride=true 时按受控例外 recovery_override 放行
+		// 旧配置仍可读取
 		const optInBusy = await evaluateMainlineTrainDispatchEligibility({
 			repositoryPath: repo.repositoryPath,
 			targetCommitSha: shaY,
@@ -1262,7 +1262,7 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 			deps: { observeRunningTasks: busyRunningTasks, sampleHostIdle: idleGateHost },
 		});
 		expect(optInBusy.eligible).toBe(true);
-		expect(optInBusy.mode).toBe("recovery_override");
+		expect(optInBusy.mode).toBe("resource_queue");
 	});
 
 	it("RVF 回归补全：stdout 含 canary 标题不误杀、闸门忙时恢复入队、--allow-defer-when-train-red 硬门禁、缺失运行记录不误判绿灯、畸形等待事件安全跳过", async () => {

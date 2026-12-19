@@ -8,6 +8,7 @@ import {
 	backlogTaskCreationRepositoryBaselineSchema,
 	backlogTaskStartReadinessReviewSchema,
 } from "./backlog-task-start-readiness-contract";
+import { mainlineTestTrainWarningSchema } from "./mainline-test-train-warning-contract";
 
 export * from "./backlog-task-start-readiness-contract";
 
@@ -2938,6 +2939,7 @@ export const publicMainConfirmationSchema = publicMainScopeSchema.omit({ gitDire
 export type PublicMainConfirmation = z.infer<typeof publicMainConfirmationSchema>;
 
 export const runtimeProjectSummarySchema = z.object({
+	mainlineTestTrainWarnings: z.array(mainlineTestTrainWarningSchema).max(32).optional(),
 	publicMainConfirmationRevision: z.string().optional(),
 	recentPublicMainPublications: z
 		.array(

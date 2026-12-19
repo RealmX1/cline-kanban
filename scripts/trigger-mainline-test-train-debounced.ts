@@ -2,7 +2,6 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-
 import {
 	type IdleDispatchPolicy,
 	mainlineTestTrainPolicyFileSchema,
@@ -12,13 +11,17 @@ import {
 	resolveCanonicalMainRepositoryRoot,
 	runDebouncedMainlineTestTrainTrigger,
 } from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
+import { writeMainlineTestTrainWarning } from "../src/mainline-test-train/mainline-test-train-warning";
 import { resolveMainlineTestTrainRepoStateDirectory } from "../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	formatNativeRuntimeAbiFailureMessage,
 	probeExternalNodeExecutableAbi,
 	probeNativeRuntimeAbiCompatibility,
 } from "../src/mainline-test-train/native-runtime-abi-guard";
-import { resolveGitCommonDirectory } from "../src/validation-cache/shared-validation-receipt-store";
+import {
+	computeValidationRuntimeEnvironment,
+	resolveGitCommonDirectory,
+} from "../src/validation-cache/shared-validation-receipt-store";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
 
 interface TriggerCliArgs {
@@ -251,8 +254,20 @@ async function main(): Promise<void> {
 		}
 	}
 
+	const warn = async (reason: "environment_blocked" | "stalled") => {
+		if (!args.dryRun && !args.dispatchRecordedFailureOnly)
+			await writeMainlineTestTrainWarning({
+				gitCommonDirectory,
+				baseRef: args.baseRef,
+				platformKey: computeValidationRuntimeEnvironment(canonicalRepoRoot, { dependencyScope: "root" })
+					.platformKey,
+				pending: true,
+				reason,
+			}).catch(() => {});
+	};
 	const abiProbe = probeNativeRuntimeAbiCompatibility();
 	if (!abiProbe.compatible) {
+		await warn("environment_blocked");
 		process.stderr.write(formatNativeRuntimeAbiFailureMessage("train:trigger", abiProbe));
 		process.exit(2);
 	}
@@ -261,7 +276,11 @@ async function main(): Promise<void> {
 	const effectiveDebounceSeconds = args.debounceSeconds ?? policyDefaults.debounceSeconds;
 	const effectiveMaxDebounceSeconds = args.maxDebounceSeconds ?? policyDefaults.maxDebounceSeconds;
 
-	if (args.detached && !args.dryRun) {
+	// launchd 同一标签不会重入，将长任务交给独立进程组，下一轮巡检仍可监督并接纳新目标。
+	if (
+		(args.detached || (args.reason === "launchd-watchpaths" && !process.env.KANBAN_TRAIN_TRIGGER_WORKER)) &&
+		!args.dryRun
+	) {
 		const repoStateDir = resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory });
 		const logsDir = join(repoStateDir, "logs");
 		mkdirSync(logsDir, { recursive: true });
@@ -272,7 +291,7 @@ async function main(): Promise<void> {
 		const forwardedArgs = process.argv.slice(2).filter((token) => token !== "--detached");
 		const child = spawn(process.execPath, ["--import", "tsx", detachedScriptPath, ...forwardedArgs], {
 			cwd: canonicalRepoRoot,
-			env: buildEnvWithPreferredNodeBin(process.execPath),
+			env: { ...buildEnvWithPreferredNodeBin(process.execPath), KANBAN_TRAIN_TRIGGER_WORKER: "1" },
 			detached: true,
 			stdio: ["ignore", logFd, logFd],
 		});
@@ -310,8 +329,10 @@ async function main(): Promise<void> {
 		idleDispatchPolicy: policyDefaults.idleDispatchPolicy,
 		env: buildEnvWithPreferredNodeBin(process.execPath),
 	});
+	if (result.outcome === "base_ref_unresolvable") await warn("stalled");
 	process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 	if (
+		result.outcome === "interrupted" ||
 		result.outcome === "completed_failed" ||
 		result.outcome === "already_running_wait_exhausted" ||
 		result.outcome === "environment_blocked" ||

@@ -4,7 +4,7 @@
 // 推送被拒（别的设备先推了）时先取远端、合并，再重推，最多三轮。
 
 import { runGit } from "../workspace/git-utils";
-import { resolveVerifiedCoordinationRemote } from "./coordination";
+import { resolveVerifiedCoordinationRemote, verifiedCoordinationPushUrl } from "./coordination";
 import { createNonInteractiveGitEnv, isConcurrentRefUpdateRejection, readRefOid } from "./git-refs";
 
 const NETWORK_TIMEOUT_MS = 30_000;
@@ -86,6 +86,8 @@ async function fetchRemoteNotes(repoPath: string, remote: string, notesRef: stri
 			"fetch",
 			"--no-tags",
 			"--no-write-fetch-head",
+			"--no-recurse-submodules",
+			"--refmap=",
 			"--",
 			remote,
 			`+${notesRef}:${trackingRef}`,
@@ -175,7 +177,7 @@ export async function syncNotesWithCoordinationRemote(input: {
 					"--no-verify",
 					`--force-with-lease=${input.notesRef}:${remoteOid ?? ""}`,
 					"--",
-					remote,
+					await verifiedCoordinationPushUrl(input.repoPath, remote),
 					`${localOid}:${input.notesRef}`,
 				],
 				{ env: createNonInteractiveGitEnv(), timeoutMs: NETWORK_TIMEOUT_MS },

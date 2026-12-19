@@ -12,6 +12,7 @@ import { readCrossDeviceSyncConfig } from "./config";
 import {
 	claimRedCommit,
 	type DeployReadyComputation,
+	isCommitInPublicBase,
 	type MonotonicPublishResult,
 	publishGreenWatermark,
 	type RedClaimResult,
@@ -24,6 +25,19 @@ import { writeGreenAttestation } from "./deploy-impact";
 import { resolveRepositoryGitIdentity } from "./git-refs";
 import { GREEN_ATTESTATION_NOTES_REF, syncNotesWithCoordinationRemote } from "./notes";
 import { requirePublicCommitIfEnabled } from "./public-first";
+import {
+	attachStrictGreenProof,
+	republishStrictGreenProof,
+	type StrictTrainEvidence,
+	stageStrictGreenProof,
+} from "./train-proofs";
+
+export {
+	type ConditionalTrainDecision,
+	publishConditionalTrainDecision,
+	readVerifiedConditionalTrainDecision,
+	readVerifiedRemoteTrainGreen,
+} from "./train-proofs";
 
 const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 20_000;
@@ -41,6 +55,7 @@ export async function readLocalInstanceIdentity(): Promise<LocalInstanceIdentity
 }
 
 export type TrainGreenPublication =
+	| { outcome: "invalid_evidence" }
 	| { outcome: "public_base_unverified" }
 	| { outcome: "not_configured" }
 	| {
@@ -62,14 +77,19 @@ export async function publishTrainGreenAcrossDevices(input: {
 	commitOid: string;
 	trainRunId: string | null;
 	verifiedAtIso: string;
+	strictEvidence?: StrictTrainEvidence;
 }): Promise<TrainGreenPublication> {
 	if (!(await readCrossDeviceSyncConfig(input.repoPath)).coordinationRemote) return { outcome: "not_configured" };
+	const identity = await readLocalInstanceIdentity();
+	const proof = await stageStrictGreenProof(input, identity?.instanceId ?? null).catch(() => null);
+	if (input.strictEvidence && !proof) return { outcome: "invalid_evidence" };
 	try {
 		await requirePublicCommitIfEnabled(input.repoPath, input.commitOid, input.baseRef);
+		if (!(await isCommitInPublicBase(input.repoPath, input.baseRef, input.commitOid)))
+			return { outcome: "public_base_unverified" };
 	} catch {
 		return { outcome: "public_base_unverified" };
 	}
-	const identity = await readLocalInstanceIdentity();
 	let attestationNotes: { outcome: string; detail: string | null };
 	try {
 		await writeGreenAttestation({
@@ -82,6 +102,7 @@ export async function publishTrainGreenAcrossDevices(input: {
 				verifiedAtIso: input.verifiedAtIso,
 			},
 		});
+		if (proof) await attachStrictGreenProof(input.repoPath, proof);
 		attestationNotes = await syncNotesWithCoordinationRemote({
 			repoPath: input.repoPath,
 			notesRef: GREEN_ATTESTATION_NOTES_REF,
@@ -142,6 +163,7 @@ export async function republishLocalTrainGreenWatermarks(input: {
 		});
 		result.greenByPlatformKey[platformKey] = published.outcome;
 		if (published.outcome === "published" || published.outcome === "already_at_or_beyond") {
+			await republishStrictGreenProof({ ...input, platformKey }, watermark).catch(() => undefined);
 			coveredGreens.push({ platformKey, commitOid: watermark.lastGreenCommitSha });
 		}
 	}

@@ -33,6 +33,7 @@ const purposeLabels = {
 	task_lookup_candidate_explanation: "查卡 · 解释",
 	task_lookup_conversation: "查卡 · 对话",
 	task_indexing_support_relation_analysis: "关系分析",
+	mainline_train_failure_assessment: "列车故障评估",
 	backlog_task_start_readiness_assessment: "启动复核",
 	independent_task_creation_draft_generation: "独立任务草稿",
 	notification_assessment: "通知判断与摘要",

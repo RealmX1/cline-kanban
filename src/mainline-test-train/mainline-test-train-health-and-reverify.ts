@@ -47,9 +47,9 @@ export const redRecoveryPolicySchema = z.object({
 	zeroOfTwoReverifyCooldownSeconds: z.number().int().nonnegative().default(600),
 	zeroOfTwoMaxAttemptsPerSnapshot: z.number().int().nonnegative().default(1),
 	enableTrainRecoveryHostPriority: z.boolean().default(true),
-	// 显式独立的 c04e3 忙时例外开关，默认关闭；开启时仅对高可信修复（AST 闭包/基建/显式 hint）在 load1m<=阈值时豁免 maxRunningTasks
-	allowBusyRecoveryOverride: z.boolean().default(false),
-	busyRecoveryMaxNormalizedLoad1m: z.number().positive().default(0.85),
+	// 显式独立的 c04e3 忙时例外开关，旧配置只读兼容，不再参与准入
+	allowBusyRecoveryOverride: z.boolean().optional(),
+	busyRecoveryMaxNormalizedLoad1m: z.number().optional(),
 });
 export type RedRecoveryPolicy = z.infer<typeof redRecoveryPolicySchema>;
 export type RedRecoveryPolicyInput = z.input<typeof redRecoveryPolicySchema>;
@@ -59,8 +59,6 @@ export const DEFAULT_RED_RECOVERY_POLICY: Readonly<RedRecoveryPolicy> = {
 	zeroOfTwoReverifyCooldownSeconds: 600,
 	zeroOfTwoMaxAttemptsPerSnapshot: 1,
 	enableTrainRecoveryHostPriority: true,
-	allowBusyRecoveryOverride: false,
-	busyRecoveryMaxNormalizedLoad1m: 0.85,
 };
 
 export function resolveRedRecoveryPolicy(input?: RedRecoveryPolicyInput | RedRecoveryPolicy | null): RedRecoveryPolicy {
@@ -971,7 +969,7 @@ export interface MainlineHealthAssessment {
 		sinceFixLandedHours: number | null;
 	};
 	recoveryEligibility: {
-		signalStrength: "none" | "strong_fix_landed" | "weak_verified_0_of_2_same_tree";
+		signalStrength: "none" | "strong_fix_landed" | "weak_verified_0_of_2_same_tree" | "bounded_clean_recheck";
 		eligibleForPriorityReverify: boolean;
 		bypassAlreadyFailedRecorded: boolean;
 		bypassMinimalDelta: boolean;
@@ -1005,6 +1003,7 @@ export function deriveMainlineHealthAssessment(options: {
 	fixSignalEvidence?: StrongFixSignalEvidence | null;
 	reverifyBudgetEntry?: ReverifyBudgetEntry | null;
 	reverifyBudgetCorrupted?: boolean;
+	verifiedRemoteForFailedTarget?: boolean;
 	redRecoveryPolicy?: RedRecoveryPolicyInput | RedRecoveryPolicy | null;
 	nowMs?: number;
 }): MainlineHealthAssessment {
@@ -1424,6 +1423,24 @@ export function deriveMainlineHealthAssessment(options: {
 		};
 	}
 
+	// 历史 canary 误红和本机红、异机绿的冲突只能触发干净复验，不改写失败事实和采纳资格。
+	const legacyInterruption =
+		normalizedFailingFiles.length === 0 &&
+		failedStages.length > 0 &&
+		failedStages.every(
+			(stage) =>
+				stage.stage === "root-tests" &&
+				stage.receiptPath === null &&
+				stage.errorSummary?.includes("canaryDrifted=true"),
+		);
+	const cleanRecheck = Boolean(
+		(legacyInterruption || options.verifiedRemoteForFailedTarget) &&
+			sameTreeAsFailedRun &&
+			!awaitsFirstTriage &&
+			latestFailureKind !== "failed_triage_pending" &&
+			!budgetExhausted &&
+			cooldownRemainingSeconds === 0,
+	);
 	// 新提交已前移但未命中强修复信号：若存在待覆盖债务仍豁免 minimal_delta，避免小步修复被吞噬
 	const movedPastFailedRun =
 		Boolean(options.currentBaseCommitSha) && options.currentBaseCommitSha !== latestRun.targetCommitSha;
@@ -1459,17 +1476,19 @@ export function deriveMainlineHealthAssessment(options: {
 			sinceFixLandedHours: null,
 		},
 		recoveryEligibility: {
-			signalStrength: "none",
-			eligibleForPriorityReverify: false,
-			bypassAlreadyFailedRecorded: awaitsFirstTriage,
-			bypassMinimalDelta: awaitsFirstTriage || (movedPastFailedRun && hasPendingCoverageDebt),
-			shouldUseTrainRecoveryPriority: false,
+			signalStrength: cleanRecheck ? "bounded_clean_recheck" : "none",
+			eligibleForPriorityReverify: cleanRecheck,
+			bypassAlreadyFailedRecorded: cleanRecheck || awaitsFirstTriage,
+			bypassMinimalDelta: cleanRecheck || awaitsFirstTriage || (movedPastFailedRun && hasPendingCoverageDebt),
+			shouldUseTrainRecoveryPriority: cleanRecheck && policy.enableTrainRecoveryHostPriority,
 			cooldownRemainingSeconds: 0,
-			reason: awaitsFirstTriage
-				? AWAITS_FIRST_TRIAGE_REASON
-				: movedPastFailedRun
-					? "new_commits_without_strong_fix_signal"
-					: "red_snapshot_awaiting_fix",
+			reason: cleanRecheck
+				? "bounded_clean_recheck"
+				: awaitsFirstTriage
+					? AWAITS_FIRST_TRIAGE_REASON
+					: movedPastFailedRun
+						? "new_commits_without_strong_fix_signal"
+						: "red_snapshot_awaiting_fix",
 		},
 	};
 }

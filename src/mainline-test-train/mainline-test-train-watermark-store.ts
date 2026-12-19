@@ -505,13 +505,29 @@ export function terminateOwnActiveTrainStageProcessGroupSync(options: {
 	} catch {
 		return;
 	}
-	if (record.runId !== options.runId) return;
+	if (record.runId !== options.runId || record.pgid !== record.pid || !record.processStartedAt) return;
+	const ownsLeader = () => {
+		const owner = spawnSync("ps", ["-p", String(record.pid), "-o", "ppid=,pgid=,lstart="], {
+			encoding: "utf8",
+			timeout: 5000,
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/u.exec(owner.stdout?.trim() ?? "");
+		return (
+			owner.status === 0 &&
+			match &&
+			Number(match[1]) === process.pid &&
+			Number(match[2]) === record.pgid &&
+			match[3] === record.processStartedAt
+		);
+	};
+	if (!ownsLeader()) return;
 	const graceDeadline = Date.now() + (options.graceMs ?? 2_000);
 	try {
 		process.kill(-record.pgid, "SIGTERM");
 		while (hasRunningProcessInGroup(record.pgid) && Date.now() < graceDeadline)
 			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-		if (hasRunningProcessInGroup(record.pgid)) process.kill(-record.pgid, "SIGKILL");
+		if (hasRunningProcessInGroup(record.pgid) && ownsLeader()) process.kill(-record.pgid, "SIGKILL");
 	} catch {
 		// 进程组已全部退出
 	}

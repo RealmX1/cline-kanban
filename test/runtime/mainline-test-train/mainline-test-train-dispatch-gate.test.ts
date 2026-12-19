@@ -778,7 +778,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 			};
 		}
 
-		it("微增量与纯文档场景直接短路返回 deferred_minimal_delta，且不触发活跃任务统计与 1.5s CPU 采样", async () => {
+		it("微增量发车、纯文档跳过，且不触发活跃任务统计与 1.5s CPU 采样", async () => {
 			let runningTasksCalled = 0;
 			let hostSampleCalled = 0;
 
@@ -842,9 +842,9 @@ describe("mainline-test-train-dispatch-gate", () => {
 					},
 				},
 			});
-			expect(minimalRes.eligible).toBe(false);
-			expect(minimalRes.deferReason).toBe("minimal_delta");
-			expect(minimalRes.triggerDeferOutcome).toBe("deferred_minimal_delta");
+			expect(minimalRes.eligible).toBe(true);
+			expect(minimalRes.deferReason).toBeNull();
+			expect(minimalRes.triggerDeferOutcome).toBeNull();
 			expect(runningTasksCalled).toBe(0);
 			expect(hostSampleCalled).toBe(0);
 		});
@@ -925,295 +925,36 @@ describe("mainline-test-train-dispatch-gate", () => {
 					},
 				});
 				expect(res.eligible, testCase.name).toBe(true);
-				expect(res.mode, testCase.name).toBe("idle_opportunistic");
+				expect(res.mode, testCase.name).toBe("resource_queue");
 				expect(res.deltaEvaluationReason, testCase.name).toBe(testCase.expectedReason);
 			}
 		});
 
-		it("活跃任务过多、负载偏高、CPU 空闲不足、测试闸门占槽或工作区索引不可用时准确延后", async () => {
-			// 工作区不可用 fail-closed 且跳过 1.5s CPU 采样
-			let hostSampled = false;
-			const unavailableRes = await evaluateMainlineTrainDispatchEligibility({
+		it.each([
+			{},
+			{ firstParentCommitCount: 8 },
+			{ ageSinceLastGreenHours: 48 },
+			{ recoveryFromFailedLatestRun: true },
+			{ isColdStart: true },
+		])("自动调度不读取工作区、CPU 或瞬时闸门占用 %j", async (delta) => {
+			const result = await evaluateMainlineTrainDispatchEligibility({
 				repositoryPath: "/tmp/repo",
 				targetCommitSha: COMMIT_HEAD,
 				watermark: makeWatermark(),
 				latestRun: null,
 				policy: TEST_POLICY,
 				deps: {
-					measureDelta: () => makeDelta(),
-					observeRunningTasks: async () => ({
-						status: "unavailable",
-						runtimeHome: "/tmp/home",
-						workspaceCount: 0,
-						runningTaskCount: null,
-						runningSessions: [],
-						excludedStalePidCount: 0,
-						excludedTrashCount: 0,
-						excludedShellTerminalCount: 0,
-						unavailableReason: "index corrupted",
-					}),
+					measureDelta: () => makeDelta(delta),
+					observeRunningTasks: async () => {
+						throw new Error("不应观察会话");
+					},
 					sampleHostIdle: async () => {
-						hostSampled = true;
-						return makeIdleHost();
+						throw new Error("不应采样");
 					},
 				},
 			});
-			expect(unavailableRes.eligible).toBe(false);
-			expect(unavailableRes.triggerDeferOutcome).toBe("deferred_running_tasks_unavailable");
-			expect(hostSampled).toBe(false);
-
-			// 活跃任务 3 > 2
-			const tooManyTasks = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () => makeDelta(),
-					observeRunningTasks: async () => makeRunning(3),
-					sampleHostIdle: async () => makeIdleHost(),
-				},
-			});
-			expect(tooManyTasks.eligible).toBe(false);
-			expect(tooManyTasks.deferReason).toBe("too_many_running_tasks");
-			expect(tooManyTasks.triggerDeferOutcome).toBe("deferred_host_busy");
-
-			// 测试闸门繁忙
-			const gateBusy = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () => makeDelta(),
-					observeRunningTasks: async () => makeRunning(0),
-					sampleHostIdle: async () => makeIdleHost({ testGate: makeGateActivity(true) }),
-				},
-			});
-			expect(gateBusy.eligible).toBe(false);
-			expect(gateBusy.deferReason).toBe("host_test_gate_busy");
-
-			// CPU 空闲率不足与负载偏高
-			const cpuBusy = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () => makeDelta(),
-					observeRunningTasks: async () => makeRunning(1),
-					sampleHostIdle: async () => makeIdleHost({ normalizedLoad1m: 0.45, cpuIdlePercent: 50 }),
-				},
-			});
-			expect(cpuBusy.eligible).toBe(false);
-			expect(cpuBusy.blockingReasons).toEqual(["host_load_too_high", "cpu_not_idle_enough"]);
+			expect(result).toMatchObject({ eligible: true, mode: "resource_queue", runningTasks: null, hostIdle: null });
 		});
-
-		it("紧急代码积压（>=8 commits 或 >=24h）在 load1m<=0.85 且闸门空闲时进入 backlog_override；超载或闸门忙时仍拦截", async () => {
-			// 1) >=8 commits + 活跃任务 5 + CPU 40% + load1m=0.80 + 闸门空闲 => backlog_override 放行
-			const commitBacklog = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () =>
-						makeDelta({ firstParentCommitCount: 8, codeChangedFileCount: 2, codeChangedLines: 20 }),
-					observeRunningTasks: async () => makeRunning(5),
-					sampleHostIdle: async () =>
-						makeIdleHost({ normalizedLoad1m: 0.8, normalizedLoad5m: 0.7, cpuIdlePercent: 40 }),
-				},
-			});
-			expect(commitBacklog.eligible).toBe(true);
-			expect(commitBacklog.mode).toBe("backlog_override");
-
-			// 2) 1 小代码提交但距上次绿灯 25 小时 => 突破微增量且进入 backlog_override
-			const staleCode = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () =>
-						makeDelta({
-							firstParentCommitCount: 1,
-							changedFileCount: 1,
-							codeChangedFileCount: 1,
-							codeChangedLines: 5,
-							ageSinceLastGreenHours: 25,
-						}),
-					observeRunningTasks: async () => makeRunning(4),
-					sampleHostIdle: async () =>
-						makeIdleHost({ normalizedLoad1m: 0.75, normalizedLoad5m: 0.65, cpuIdlePercent: 45 }),
-				},
-			});
-			expect(staleCode.eligible).toBe(true);
-			expect(staleCode.mode).toBe("backlog_override");
-			expect(staleCode.deltaEvaluationReason).toBe("stale_green_watermark");
-
-			// 3) 积压达到保底但 load1m > 0.85 => 仍拦截
-			const overloaded = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () => makeDelta({ firstParentCommitCount: 12 }),
-					observeRunningTasks: async () => makeRunning(5),
-					sampleHostIdle: async () => makeIdleHost({ normalizedLoad1m: 0.92, cpuIdlePercent: 20 }),
-				},
-			});
-			expect(overloaded.eligible).toBe(false);
-			expect(overloaded.triggerDeferOutcome).toBe("deferred_host_busy");
-
-			// 4) 积压达到保底但测试闸门繁忙 => 仍拦截
-			const gateBusy = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () => makeDelta({ firstParentCommitCount: 12 }),
-					observeRunningTasks: async () => makeRunning(0),
-					sampleHostIdle: async () => makeIdleHost({ testGate: makeGateActivity(true) }),
-				},
-			});
-			expect(gateBusy.eligible).toBe(false);
-			expect(gateBusy.deferReason).toBe("host_test_gate_busy");
-
-			// 5) 无代码改动（0 代码文件）时，即便距上次绿灯超 24h 且环境漂移或祖先断裂，绝不触发忙时 backlog_override
-			const envDriftNoCodeBusy = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () =>
-						makeDelta({
-							baselineCommitSha: COMMIT_HEAD,
-							environmentChangedSinceWatermark: true,
-							firstParentCommitCount: 0,
-							changedFileCount: 0,
-							codeChangedFileCount: 0,
-							codeChangedLines: 0,
-							ageSinceLastGreenHours: 48,
-						}),
-					observeRunningTasks: async () => makeRunning(7),
-					sampleHostIdle: async () =>
-						makeIdleHost({ normalizedLoad1m: 0.7, normalizedLoad5m: 0.7, cpuIdlePercent: 20 }),
-				},
-			});
-			expect(envDriftNoCodeBusy.eligible).toBe(false);
-			expect(envDriftNoCodeBusy.urgentBacklogQualified).toBe(false);
-			expect(envDriftNoCodeBusy.triggerDeferOutcome).toBe("deferred_host_busy");
-
-			const brokenAncestryBusy = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () =>
-						makeDelta({
-							ancestryIntact: false,
-							firstParentCommitCount: 0,
-							changedFileCount: 0,
-							codeChangedFileCount: 0,
-							codeChangedLines: 0,
-							ageSinceLastGreenHours: 48,
-						}),
-					observeRunningTasks: async () => makeRunning(7),
-					sampleHostIdle: async () =>
-						makeIdleHost({ normalizedLoad1m: 0.7, normalizedLoad5m: 0.7, cpuIdlePercent: 20 }),
-				},
-			});
-			expect(brokenAncestryBusy.eligible).toBe(false);
-			expect(brokenAncestryBusy.urgentBacklogQualified).toBe(false);
-			expect(brokenAncestryBusy.triggerDeferOutcome).toBe("deferred_host_busy");
-
-			// 6) 即使策略关闭普通闲时的 requireHostTestGateIdle=false，忙时 backlog_override 仍强制要求宿主机测试闸门空闲
-			const relaxedIdleGateBusy = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				idlePolicy: { ...DEFAULT_IDLE_DISPATCH_POLICY, requireHostTestGateIdle: false },
-				deps: {
-					measureDelta: () => makeDelta({ firstParentCommitCount: 12 }),
-					observeRunningTasks: async () => makeRunning(5),
-					sampleHostIdle: async () =>
-						makeIdleHost({ normalizedLoad1m: 0.6, cpuIdlePercent: 40, testGate: makeGateActivity(true) }),
-				},
-			});
-			expect(relaxedIdleGateBusy.eligible).toBe(false);
-			expect(relaxedIdleGateBusy.deferReason).toBe("host_test_gate_busy");
-
-			// 7) recoveryFromFailedLatestRun（如主线回退到历史绿灯提交以解除红灯）：闲时放行，忙时不抢跑
-			const recoveryIdle = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_BASE,
-				watermark: makeWatermark(),
-				latestRun: makeLatestRun({ status: "failed" }),
-				policy: TEST_POLICY,
-				deps: {
-					measureDelta: () =>
-						makeDelta({
-							targetCommitSha: COMMIT_BASE,
-							baselineCommitSha: COMMIT_BASE,
-							recoveryFromFailedLatestRun: true,
-							firstParentCommitCount: 0,
-							changedFileCount: 0,
-							codeChangedFileCount: 0,
-							codeChangedLines: 0,
-						}),
-					observeRunningTasks: async () => makeRunning(1),
-					sampleHostIdle: async () => makeIdleHost(),
-				},
-			});
-			expect(recoveryIdle.eligible).toBe(true);
-			expect(recoveryIdle.mode).toBe("idle_opportunistic");
-			expect(recoveryIdle.deltaEvaluationReason).toBe("recovery_from_failed_latest_run");
-
-			// 8) 即使关闭普通纯文档抑制（skipDocsOnlyDelta=false），0 代码文件的纯文档提交在忙时也绝不触发 backlog_override
-			const docsNotUrgentWhenSkipDisabled = await evaluateMainlineTrainDispatchEligibility({
-				repositoryPath: "/tmp/repo",
-				targetCommitSha: COMMIT_HEAD,
-				watermark: makeWatermark(),
-				latestRun: null,
-				policy: TEST_POLICY,
-				idlePolicy: { ...DEFAULT_IDLE_DISPATCH_POLICY, skipDocsOnlyDelta: false },
-				deps: {
-					measureDelta: () =>
-						makeDelta({
-							firstParentCommitCount: 10,
-							changedFileCount: 5,
-							codeChangedFileCount: 0,
-							totalChangedLines: 300,
-							codeChangedLines: 0,
-							docsOnly: true,
-							environmentChangedSinceWatermark: true,
-							ageSinceLastGreenHours: 48,
-						}),
-					observeRunningTasks: async () => makeRunning(7),
-					sampleHostIdle: async () =>
-						makeIdleHost({ normalizedLoad1m: 0.6, normalizedLoad5m: 0.6, cpuIdlePercent: 30 }),
-				},
-			});
-			expect(docsNotUrgentWhenSkipDisabled.eligible).toBe(false);
-			expect(docsNotUrgentWhenSkipDisabled.urgentBacklogQualified).toBe(false);
-			expect(docsNotUrgentWhenSkipDisabled.triggerDeferOutcome).toBe("deferred_host_busy");
-		});
-
 		it("ignoreIdleGate=true 直接 manual_bypass 且默认跳过全部采样；includeTelemetryWhenBypassed 时补齐诊断指标", async () => {
 			let sampled = 0;
 			const fastBypass = await evaluateMainlineTrainDispatchEligibility({

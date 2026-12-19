@@ -86,12 +86,12 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 | 数据 | 权威远端 |
 | --- | --- |
 | `main` | 公开 origin |
-| 绿水位、deploy-ready、红灯认领（`refs/kanban-coordination/*`） | 私有伴生仓 |
+| 绿水位、条件采纳、deploy-ready、红灯认领（`refs/kanban-coordination/*`） | 私有伴生仓 |
 | 部署影响声明 `refs/notes/kanban/deploy-impact`、判绿证明 `refs/notes/kanban/green-attestations` | 私有伴生仓 |
 | 失败记录 issue | 私有伴生仓的 GitHub Issues（认领里只存链接，以后换 Linear 成本很低） |
 | task 分支、WIP 备份 | 私有伴生仓 `refs/backups/<设备>/*`，**不再推公开 origin** |
 
-- 推私有仓之前一律经 `git-private-backup-mirror.ts` 的 fail-closed 可见性门禁：只有私有仓库或本机路径放行。核验覆盖全部 push 地址，进程内缓存 60 秒，任一 push/fetch 地址变化即重新核验；开失败记录 issue 只用核验过的私有 GitHub 仓，fetch 与 push 指向不同仓时不开。
+- 协调仓的所有读取地址和推送地址须指向同一个已核验的 GitHub 私有仓，或同一本机路径，并与公开仓分离。访问前通过 `git-private-backup-mirror.ts` 核对私有可见性。推送时重新核对，直接使用已固定的地址，遇到二次地址重写、目标切换或无法确认私有时停止。开失败记录 issue 仅使用已核验的私有 GitHub 仓。允许 Git 通过 pushInsteadOf 将 HTTPS 推送改为同一私仓的 SSH 地址，该规则只作用于推送。并行读取同一地址时可共用尚未结束的可见性检查，写入始终单独核验。
 - 私有仓只承载协调数据，不是第二个代码来源：绿水位只发布已进入公开远端 main（本机 remote-tracking）的提交，deploy-ready 指向公开 main 之外的提交时不跟进。
 - 私有仓不可达或门禁拒绝时，结果按「未知」处理：认领状态未知时，先延后再按本机放行；deploy-ready 未知时，不派发跟进部署。
 - 外部贡献者的 PR 直接合进公开仓的 main，各设备经定时 ff-only 拉取拿到。
@@ -145,6 +145,16 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
 - 测试列车：
   - 判绿时写判绿证明 notes，并推进绿水位与 deploy-ready（`train-integration.ts`，接在 runner 写水位之后）。
   - 派修复前过认领门（新建修复卡、补启已建未启动的卡、回派原任务三条路径都过）：他人持有时延后，记为 `deferred_claimed_by_other_device`，不计入重试次数（触发器写回同样保留）。认领状态未知时先延后两次再放行。本机持有的认领还没有 issue 时，建卡后在私有仓开失败记录 issue。
+
+### 跨设备复用测试结论
+
+严格绿证和条件采纳只信任指定私仓中的写入者。设备配对仅用于看板展示，不赋予证据写入权限。授予协调仓写权限前应确认对方能按相同标准出具列车结论。不要将个人远端地址、收据本机路径、日志或凭据写入证明。
+
+**严格绿证**　A 机把完整的列车结果另存为 `strict-train-green` 记录，和旧版判绿声明共用 green-attestations notes。证据包括基准分支、平台、运行编号、提交、树、内容清单摘要、策略文件对象 ID、根和 Web 依赖环境摘要、完整通过阶段（含生产包浏览器验收）及时间。环境摘要绑定完整 Node 版本、ABI、锁文件与实际安装元数据。若当时离线或提交尚未进入公开主线，定时补推会检查本机留存的证明与水位是否对应。仅有旧水位或旧版判绿声明时不能推导出完整证明。
+
+B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平台的 green ref 和证明到临时引用。校验公开基线归属、目标祖先关系、提交与树、策略、平台及两套实际环境。同平台、同提交有多份证明时，先按完整环境和策略筛选，再取其中最新一份。只有完全覆盖目标的证据才可免发同一趟车。祖先证据仅作为待测增量的起点。遇到本机最新真实失败时以本机事实为准。结果不写入本机绿灯槽位，不生成本地部署收据。查状态和 dry-run 只展示最近 60 秒内绑定相同地址的核验快照，正式准入须在线重新核验。核验超时、缺证或地址异常时只按本地证据判断。私有可见性探测与证据抓取分别有 10 秒进程超时，读取结束前清理临时引用。临时断网期间只读展示仍可使用有效期内的快照，确认远端撤回证明后清除快照。
+
+**条件采纳**　独立引用为 `refs/kanban-coordination/<base>/conditional/<platform>`。每次写入以旧值为前提，提交仅含 `decision.json`，父提交保留前一结论。采纳只适用于同一目标提交、同一环境和指定的失败证据，最长 24 小时。撤销必须逐字段匹配原决定。同一提交撤销后不得重开。并发写入未成功时保留已有决定，禁止强制覆盖。读取只认私仓在线结果，断网、超时、过期或撤销立即失去采纳资格。不能据此发绿证、解除红灯认领、推进 deploy-ready 或许可发布。实际交回还须由独立仓库内的执行器完成落地前复核，联调前保持保守门禁。
 
 ## 部署影响（`deploy-impact.ts`）
 
