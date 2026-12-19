@@ -216,7 +216,7 @@ async function save(name, value, targetDirectory=directory) {
 function nativeGeneration(pid) {
  if(!materials.superviseProcessGroup)return {};
  try {
-  if(process.platform==='linux'){const value=readFileSync('/proc/'+pid+'/stat','utf8');const ticks=value.slice(value.lastIndexOf(')')+2).split(/\s+/)[19];return ticks?{nativeProcessGenerationIdentity:'linux:'+ticks,observedParentProcessPid:Number(value.slice(value.lastIndexOf(')')+2).split(/\s+/)[1]),observedProcessGroupPid:Number(value.slice(value.lastIndexOf(')')+2).split(/\s+/)[2])}:{};}
+  if(process.platform==='linux'){const value=readFileSync('/proc/'+pid+'/stat','utf8');const fields=value.slice(value.lastIndexOf(')')+2).split(/\s+/);return fields[19]?{nativeProcessGenerationIdentity:'linux:'+fields[19],observedParentProcessPid:Number(fields[1]),observedProcessGroupPid:Number(fields[2]),processIsZombie:/^[ZX]/.test(fields[0])}:{};}
   if(materials.darwinOriginalParentGenerationProbePath){const row=JSON.parse(execFileSync(materials.darwinOriginalParentGenerationProbePath,['',String(pid)],{encoding:'utf8',timeout:5000}))[0];return row?.processUniqueIdentity?{nativeProcessGenerationIdentity:'darwin_unique_process_id:'+row.processUniqueIdentity}:{};}
  }catch{}return {};
 }
@@ -258,13 +258,15 @@ if(owner.pid===process.pid) {
   }catch(error){containmentPreparationError=String(error);cancelled=true;}
  }
  let nativeQueryFailureObservations=[];
- function readOriginalParentGenerations(entries) {
+ function readOriginalParentGenerations(entries,{passive=false}={}) {
   if(!materials.darwinOriginalParentGenerationProbePath)return new Map();
-  try {return new Map(JSON.parse(execFileSync(materials.darwinOriginalParentGenerationProbePath,['',...entries.map(entry=>String(entry.pid))],{encoding:'utf8',timeout:5000,maxBuffer:32*1024*1024})).map(entry=>[entry.pid,entry]));}catch(error){nativeQueryFailureObservations.push({query:'darwin_native_process_generations',pidCount:entries.length,code:error.code??null,status:error.status??null,signal:error.signal??null});nativeQueryFailureObservations=nativeQueryFailureObservations.slice(-3);return new Map();}
+  try {return new Map(JSON.parse(execFileSync(materials.darwinOriginalParentGenerationProbePath,['',...entries.map(entry=>String(entry.pid))],{encoding:'utf8',timeout:5000,maxBuffer:32*1024*1024})).map(entry=>[entry.pid,entry]));}catch(error){if(passive)return new Map();nativeQueryFailureObservations.push({query:'darwin_native_process_generations',pidCount:entries.length,code:error.code??null,status:error.status??null,signal:error.signal??null});nativeQueryFailureObservations=nativeQueryFailureObservations.slice(-3);return new Map();}
  }
- function readDarwinNativeProcessSnapshot() {
+ function readDarwinNativeProcessSnapshot(token='') {
   if(!materials.darwinOriginalParentGenerationProbePath)throw new Error('Darwin 原生进程快照尚不可用');
-  const snapshot=JSON.parse(execFileSync(materials.darwinOriginalParentGenerationProbePath,['','--snapshot'],{encoding:'utf8',timeout:5000,maxBuffer:32*1024*1024}));
+  let snapshot;
+  try{snapshot=JSON.parse(execFileSync(materials.darwinOriginalParentGenerationProbePath,[token,'--snapshot'],{encoding:'utf8',timeout:5000,maxBuffer:32*1024*1024}));}
+  catch(error){if(token)error.snapshotPhase='subtree_rescan';throw error;}
   // snapshotComplete 汇总所有系统 PID 的原生精度；缺证逐行处理，不把无关 PID 缺证当作枚举失败。
   return snapshot.processes.filter(entry=>entry.pid!==snapshot.queryProcessPid).map(entry=>({...entry,parent:entry.parentProcessPid,startAndCommand:entry.processStartIdentity??'native process observation',...(entry.processUniqueIdentity?{nativeProcessGenerationIdentity:'darwin_unique_process_id:'+entry.processUniqueIdentity}:{})}));
  }
@@ -302,7 +304,7 @@ if(owner.pid===process.pid) {
   }
   frozenBaselineDescendantPids.add(process.pid);let added=true;
   while(added){added=false;for(const entry of baseline)if(frozenBaselineDescendantPids.has(entry.parent)&&!frozenBaselineDescendantPids.has(entry.pid)){frozenBaselineDescendantPids.add(entry.pid);added=true;}}
-  for(const entry of readOriginalParentGenerations(baseline).values())if(!frozenBaselineDescendantPids.has(entry.pid))unrelatedOriginalParentVersions.add(entry.processIdVersion);
+  for(const entry of readOriginalParentGenerations(baseline).values())if(entry.processUniqueIdentity && entry.processIdVersion!==undefined && !frozenBaselineDescendantPids.has(entry.pid))unrelatedOriginalParentVersions.add(entry.processIdVersion);
   return {launchNonce:nonce,systemBootIdentity:materials.systemBootIdentity,pidNamespaceIdentity,capturedAtEpochMs:Date.now(),ancestorEvidenceComplete:frozenDispatchAncestorEvidenceComplete,ancestorProcesses:baseline.filter(entry=>frozenDispatchAncestorPids.has(entry.pid)).map(({pid,parent,nativeProcessGenerationIdentity})=>({pid,parent,nativeProcessGenerationIdentity})),baselineDescendantProcesses:baseline.filter(entry=>frozenBaselineDescendantPids.has(entry.pid)).map(({pid,parent,nativeProcessGenerationIdentity})=>({pid,parent,nativeProcessGenerationIdentity}))};
  }
  function readProcessGroupSnapshot() {
@@ -314,6 +316,19 @@ if(owner.pid===process.pid) {
    return processGroupSnapshotMatches.map(match=>({pid:Number(match[1]),processGroupPid:Number(match[2]),processIsZombie:/^[ZX]/.test(match[3])})).filter(entry=>entry.pid!==query.pid);
   }
   catch(error){throw Object.assign(error,{processSnapshotQuery:'process_group_snapshot'});}
+ }
+ // 只在固定快照内部传播已证出生来源。nonce 优先，缺少精确代际或父版本不参与传播。
+ function extendUnrelatedParentVersions(observations) {
+  let changed=true;
+  while(changed) {
+   changed=false;
+   for(const row of observations.values()) {
+    if(!row.processUniqueIdentity || row.pid===process.pid || owned.has(row.pid) || row.hasExecutionOwnershipToken===true ||
+       row.processIdVersion===undefined || row.originalParentProcessIdVersion===undefined ||
+       !unrelatedOriginalParentVersions.has(row.originalParentProcessIdVersion) || unrelatedOriginalParentVersions.has(row.processIdVersion))continue;
+    unrelatedOriginalParentVersions.add(row.processIdVersion);changed=true;
+   }
+  }
  }
  async function collect(allowImmediateLateProcessAbsenceSubtreeRescan=true) {
   nativeQueryFailureObservations=[];
@@ -336,20 +351,34 @@ if(owner.pid===process.pid) {
   }
   if(materials.superviseProcessGroup) {
    const candidates=entries.filter(entry=>entry.pid!==process.pid && !hasSameProcessGeneration(entry,beforeDispatchProcesses.get(entry.pid)));
-   try {
-    const environments=await readNativeProcessExecutionEnvironmentOwnership(candidates.map(entry=>entry.pid),nonce);
-    const previousEntries=new Map(entries.map(entry=>[entry.pid,entry])); entries=processEntries();
-    currentDarwinParentGenerations=readOriginalParentGenerations(entries);
-    const independentDescendants=independentBaselineDescendants(entries);
-    const nativeGenerations=new Map(entries.filter(entry=>entry.nativeProcessGenerationIdentity && entry.originalParentProcessIdVersion!==undefined).map(entry=>[entry.pid,entry]));for(const [pid,row] of currentDarwinParentGenerations)if(row.processUniqueIdentity)nativeGenerations.set(pid,row); for(const native of nativeGenerations.values())originalParentGenerationByPid.set(native.pid,native.originalParentProcessIdVersion); const unrelatedPids=new Set(); let unrelatedAdded=true;
-    while(unrelatedAdded){unrelatedAdded=false;for(const entry of nativeGenerations.values())if(entry.pid!==process.pid&&!unrelatedPids.has(entry.pid)&&unrelatedOriginalParentVersions.has(entry.originalParentProcessIdVersion)){unrelatedPids.add(entry.pid);unrelatedOriginalParentVersions.add(entry.processIdVersion);unrelatedAdded=true;}}
-    for(const entry of entries){
-     if(entry.pid===process.pid || hasSameProcessGeneration(entry,beforeDispatchProcesses.get(entry.pid)))continue;
-     const origin=hasSameProcessGeneration(entry,previousEntries.get(entry.pid))?environments.get(entry.pid):undefined;
-     if(origin?.hasExecutionOwnershipToken===true && entry.nativeProcessGenerationIdentity)rememberOwned({pid:entry.pid,startAndCommand:entry.startAndCommand,nativeProcessGenerationIdentity:entry.nativeProcessGenerationIdentity});
-     else if(!independentDescendants.has(entry.pid)&&!unrelatedPids.has(entry.pid) && !hasSameProcessGeneration(entry,owned.get(entry.pid)) && !origin?.outsideCurrentUser && !origin?.launchedByServiceManager){unprovenOwnershipPids.add(entry.pid);unprovenOwnershipReasons.set(entry.pid,origin?.hasExecutionOwnershipToken===false?'original_parent_lineage_not_proven':'native_environment_or_process_generation_unavailable');}
-    }
-   } catch { unprovenOwnershipPids.add(-1); }
+   // 第二次进程枚举失败同样交由外层登记查询错误，供被动观察核验恢复。
+   const environments=await readNativeProcessExecutionEnvironmentOwnership(candidates.map(entry=>entry.pid),nonce);
+   const previousEntries=new Map(entries.map(entry=>[entry.pid,entry]));
+   try{entries=processEntries();}catch(error){throw Object.assign(error,{snapshotPhase:'after_environment'});}
+   // 两次枚举之间新出现的进程只按固定 PID 批量补查一次，不能把旧代际的环境用于新进程。
+   const currentCandidates=entries.filter(entry=>entry.pid!==process.pid && !hasSameProcessGeneration(entry,beforeDispatchProcesses.get(entry.pid)));
+   const origins=new Map();
+   if(process.platform==='darwin') {
+    const missing=currentCandidates.filter(entry=>entry.nativeProcessGenerationIdentity && !hasSameProcessGeneration(entry,previousEntries.get(entry.pid)));
+    if(missing.length)for(const [pid,row] of await readNativeProcessExecutionEnvironmentOwnership(missing.map(entry=>entry.pid),nonce))environments.set(pid,row);
+   }
+   for(const entry of currentCandidates) {
+    const origin=environments.get(entry.pid);
+    if(process.platform==='darwin' ? !origin?.processUniqueIdentity || origin.processUniqueIdentity!==entry.processUniqueIdentity : !hasSameProcessGeneration(entry,previousEntries.get(entry.pid)))continue;
+    origins.set(entry.pid,origin);
+    if(origin?.hasExecutionOwnershipToken===true && entry.nativeProcessGenerationIdentity)rememberOwned({pid:entry.pid,startAndCommand:entry.startAndCommand,nativeProcessGenerationIdentity:entry.nativeProcessGenerationIdentity});
+   }
+   currentDarwinParentGenerations=readOriginalParentGenerations(entries);
+   // 先确认带 nonce 的进程，再传播独立来源，避免把清空环境并已脱组的后代一并排除。
+   if(process.platform==='darwin')extendUnrelatedParentVersions(origins);
+   const independentDescendants=independentBaselineDescendants(entries);
+   for(const entry of currentCandidates) {
+    const origin=origins.get(entry.pid);
+    if(entry.originalParentProcessIdVersion!==undefined)originalParentGenerationByPid.set(entry.pid,entry.originalParentProcessIdVersion);
+    if(hasSameProcessGeneration(entry,owned.get(entry.pid)))continue;
+    const unrelated=origin && (independentDescendants.has(entry.pid) || unrelatedOriginalParentVersions.has(origin.originalParentProcessIdVersion) || origin.outsideCurrentUser || origin.launchedByServiceManager);
+    if(!unrelated){unprovenOwnershipPids.add(entry.pid);unprovenOwnershipReasons.set(entry.pid,origin?.hasExecutionOwnershipToken===false?'original_parent_lineage_not_proven':'native_environment_or_process_generation_unavailable');}
+   }
   }
   let lateProcessAbsenceRequiresSubtreeRescan=false;
   const groupMembers=new Set(); const lateNativeSnapshotPids=new Set(); const zombies=new Set(entries.filter(entry=>entry.processIsZombie).map(entry=>entry.pid));
@@ -360,17 +389,17 @@ if(owner.pid===process.pid) {
     const processGroupSnapshot=readProcessGroupSnapshot();const currentProcessGroupSnapshotPids=new Set(processGroupSnapshot.map(entry=>entry.pid));
     // 原生枚举后已退出的 PID 由随后完整 ps 进程表补证；表内缺精度进程继续保持未知。
     entries=entries.filter(entry=>currentProcessGroupSnapshotPids.has(entry.pid));
-    for(const pid of unprovenOwnershipPids)if(pid>0&&!currentProcessGroupSnapshotPids.has(pid))unprovenOwnershipPids.delete(pid);
+    for(const pid of unprovenOwnershipPids)if(!currentProcessGroupSnapshotPids.has(pid))unprovenOwnershipPids.delete(pid);
     // 对固定的一批迟到 PID 补查原生身份，避免整机持续新建进程让整表刷新永远追不上。
     const nativeSnapshotPids=new Set(entries.map(entry=>entry.pid));
     const lateProcessRows=processGroupSnapshot.filter(entry=>!entry.processIsZombie&&!nativeSnapshotPids.has(entry.pid));
     const lateNativeObservations=lateProcessRows.length?await readNativeProcessExecutionEnvironmentOwnership(lateProcessRows.map(entry=>entry.pid),nonce):new Map();
-    let unrelatedAdded=true;while(unrelatedAdded){unrelatedAdded=false;for(const native of lateNativeObservations.values())if(native.processUniqueIdentity&&native.hasExecutionOwnershipToken!==true&&unrelatedOriginalParentVersions.has(native.originalParentProcessIdVersion)&&!unrelatedOriginalParentVersions.has(native.processIdVersion)){unrelatedOriginalParentVersions.add(native.processIdVersion);unrelatedAdded=true;}}
+    extendUnrelatedParentVersions(lateNativeObservations);
     for(const row of lateProcessRows){
      lateNativeSnapshotPids.add(row.pid);
      const native=lateNativeObservations.get(row.pid);
-     // PID 消失不能排除其后代；完整补查只立即执行一次，再遇竞态仍保留未知并走既有恢复预算。
-     if(native?.nativeProcessNoLongerExists===true&&allowImmediateLateProcessAbsenceSubtreeRescan){lateProcessAbsenceRequiresSubtreeRescan=true;continue;}
+     // 只有原生探针确认消失才触发子树复查。权限不足、缺行和代际冲突仍走缺证路径。
+     if(native?.nativeProcessNoLongerExists===true){lateProcessAbsenceRequiresSubtreeRescan=true;continue;}
      const entry={...row,...native,parent:native?.parentProcessPid??-1,startAndCommand:native?.processStartIdentity??'unavailable',...(native?.processUniqueIdentity?{nativeProcessGenerationIdentity:'darwin_unique_process_id:'+native.processUniqueIdentity}:{})};
      entries.push(entry);
      if(native?.processIsZombie)zombies.add(row.pid);
@@ -382,12 +411,37 @@ if(owner.pid===process.pid) {
     for(const entry of processGroupSnapshot)if(entry.processIsZombie)zombies.add(entry.pid);else if(entry.processGroupPid===process.pid && entry.pid!==process.pid&&!lateNativeSnapshotPids.has(entry.pid))groupMembers.add(entry.pid);
    }
   }
-  if(lateProcessAbsenceRequiresSubtreeRescan)return collect(false);
+  if(lateProcessAbsenceRequiresSubtreeRescan && allowImmediateLateProcessAbsenceSubtreeRescan)return collect(false);
   const parents=new Set(entries.filter(entry=>!zombies.has(entry.pid)&&(groupMembers.has(entry.pid)||hasSameProcessGeneration(entry,owned.get(entry.pid)))).map(entry=>entry.pid)); if(linuxKernelContainmentVerified&&!linuxKernelContainmentContinuityLost)parents.add(process.pid); let changed=true;
   while(changed){changed=false;for(const entry of entries)if(entry.pid!==process.pid && !lateNativeSnapshotPids.has(entry.pid) && parents.has(entry.parent)&&!parents.has(entry.pid)){const parent=entries.find(candidate=>candidate.pid===entry.parent);const current=currentParentGeneration(entry);const currentParent=currentParentGeneration(parent);if(!materials.superviseProcessGroup || (current?.generation===entry.nativeProcessGenerationIdentity && current?.parent===entry.parent && currentParent?.generation===parent?.nativeProcessGenerationIdentity && entry.nativeProcessGenerationIdentity && parent?.nativeProcessGenerationIdentity)){parents.add(entry.pid);changed=true;}}}
   for(const entry of entries)if(entry.pid!==process.pid&&parents.has(entry.pid)&&(!materials.superviseProcessGroup||entry.nativeProcessGenerationIdentity))rememberOwned({pid:entry.pid,startAndCommand:entry.startAndCommand,...(entry.nativeProcessGenerationIdentity?{nativeProcessGenerationIdentity:entry.nativeProcessGenerationIdentity}:{})});
   for(const entry of entries)if(materials.superviseProcessGroup && parents.has(entry.pid)&&!entry.nativeProcessGenerationIdentity){unprovenOwnershipPids.add(entry.pid);unprovenOwnershipReasons.set(entry.pid,'precise_native_process_generation_unavailable');}
   if(linuxKernelContainmentVerified&&!linuxKernelContainmentContinuityLost)for(const pid of [...unprovenOwnershipPids])if(!parents.has(pid)&&!hasSameProcessGeneration(entries.find(entry=>entry.pid===pid),owned.get(pid)))unprovenOwnershipPids.delete(pid);
+  if(lateProcessAbsenceRequiresSubtreeRescan) {
+   // 第二轮迟到 PID 也已消失。仅再枚举一次原生快照，覆盖重挂和脱组后代，不再追逐下一张 ps 表。
+   // 此次核验只能增加疑点，不能用旧 PGID、父关系或旧 PID 的代际为新进程授权。
+   const observed=new Map(entries.map(entry=>[entry.pid,entry]));
+   const finalSnapshot=new Map(readDarwinNativeProcessSnapshot(nonce).map(entry=>[entry.pid,entry]));
+   if(!hasSameProcessGeneration(finalSnapshot.get(process.pid),observed.get(process.pid)))throw new Error('末次原生快照缺少可核验的监管器身份');
+   extendUnrelatedParentVersions(finalSnapshot);
+   for(const entry of finalSnapshot.values()) {
+    const prior=observed.get(entry.pid);
+    // ps 已识别的僵尸在 libproc 可能是 ESRCH。末次才出现的僵尸仍可能在枚举后留下新后代。
+    if(zombies.has(entry.pid) && (entry.nativeProcessNoLongerExists===true || (entry.processIsZombie && hasSameProcessGeneration(entry,prior))))continue;
+    if(hasSameProcessGeneration(entry,prior) && !zombies.has(entry.pid) &&
+       (entry.hasExecutionOwnershipToken!==true || hasSameProcessGeneration(entry,owned.get(entry.pid))))continue;
+    if(!prior && !owned.has(entry.pid) && entry.nativeProcessGenerationIdentity && entry.hasExecutionOwnershipToken!==true &&
+       (entry.outsideCurrentUser || hasSameProcessGeneration(entry,beforeDispatchProcesses.get(entry.pid)) ||
+        (entry.originalParentProcessIdVersion!==undefined && unrelatedOriginalParentVersions.has(entry.originalParentProcessIdVersion))))continue;
+    observed.set(entry.pid,entry);
+    parents.delete(entry.pid);zombies.delete(entry.pid);
+    if(entry.originalParentProcessIdVersion!==undefined)originalParentGenerationByPid.set(entry.pid,entry.originalParentProcessIdVersion);
+    else originalParentGenerationByPid.delete(entry.pid);
+    unprovenOwnershipPids.add(entry.pid);
+    unprovenOwnershipReasons.set(entry.pid,'process_generation_unproven_after_subtree_rescan');
+   }
+   entries=[...observed.values()];
+  }
   nativeOwnershipUnproven=[...unprovenOwnershipPids].some(pid=>!zombies.has(pid)&&(!parents.has(pid)||unprovenOwnershipReasons.get(pid)==='precise_native_process_generation_unavailable'));
   unprovenOwnershipProcesses=entries.filter(entry=>unprovenOwnershipPids.has(entry.pid)&&!zombies.has(entry.pid)&&(!parents.has(entry.pid)||unprovenOwnershipReasons.get(entry.pid)==='precise_native_process_generation_unavailable')).map(entry=>({pid:entry.pid,parentProcessPid:entry.parent,processStartIdentity:entry.startAndCommand.match(/^\S+\s+\S+\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4}/)?.[0]??'unreadable',nativeProcessGenerationIdentity:entry.nativeProcessGenerationIdentity,originalParentProcessGenerationIdentity:originalParentGenerationByPid.has(entry.pid)?'darwin_parent_id_version:'+originalParentGenerationByPid.get(entry.pid):undefined,reason:unprovenOwnershipReasons.get(entry.pid)??'native_process_snapshot_incomplete'}));
   lastProcessSnapshot=new Map(entries.filter(entry=>!zombies.has(entry.pid)).map(entry=>[entry.pid,entry]));
@@ -399,12 +453,27 @@ if(owner.pid===process.pid) {
  const postScriptRecoveryBudgetFile='post-script-ownership-recovery-budget-'+nonce+'.json';
  const postScriptRecoveryEvidenceFingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
  function postScriptOwnershipSemanticEvidence(settled){return {settled,cancelled,timedOut,ownedHistoryRevision,unproven:unprovenOwnershipProcesses.map(entry=>[entry.pid,entry.nativeProcessGenerationIdentity??null,entry.originalParentProcessGenerationIdentity??null,entry.reason]).sort((a,b)=>a[0]-b[0])};}
+ // 耗尽后才复核上一次失败的查询。成功是新证据；若完整收集再次失败，下一次以新失败为准。
+ function failedSnapshotQueryRecovered(){
+  if(postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount<3)return false;
+  const failure=nativeQueryFailureObservations.find(entry=>entry.query==='complete_process_snapshot'||entry.query==='process_group_snapshot');
+  if(!failure)return false;
+  try {
+   if(failure.query==='process_group_snapshot')readProcessGroupSnapshot();
+   else if(failure.phase==='subtree_rescan')readDarwinNativeProcessSnapshot(nonce);
+   else processEntries();
+   return true;
+  }catch{return false;}
+ }
  function observeKnownPostScriptProcessEvidence(){
   const entries=[...new Map([...lastProcessSnapshot.values()].filter(entry=>owned.has(entry.pid)).concat(unprovenOwnershipProcesses).map(entry=>[entry.pid,entry])).values()];
-  const native=process.platform==='darwin'?readOriginalParentGenerations(entries):new Map();
-  const snapshotAvailability=[];
-  for(const query of ['complete_process_snapshot','process_group_snapshot'])if(nativeQueryFailureObservations.some(entry=>entry.query===query)){try{if(query==='process_group_snapshot')readProcessGroupSnapshot();else processEntries();snapshotAvailability.push([query,'available']);}catch{snapshotAvailability.push([query,'unreadable']);}}
-  return postScriptRecoveryEvidenceFingerprint({snapshotAvailability,processes:entries.map(entry=>{const current=process.platform==='darwin'?native.get(entry.pid):nativeGeneration(entry.pid);return [entry.pid,current?.processUniqueIdentity??current?.nativeProcessGenerationIdentity??null,current?.originalParentProcessIdVersion??null,current?.parentProcessPid??current?.observedParentProcessPid??null];}).sort((a,b)=>a[0]-b[0])});
+  const native=process.platform==='darwin'?readOriginalParentGenerations(entries,{passive:true}):new Map();
+  return postScriptRecoveryEvidenceFingerprint({processes:entries.map(entry=>{
+   const current=process.platform==='darwin'?native.get(entry.pid):nativeGeneration(entry.pid);
+   return [entry.pid,current?.processUniqueIdentity??current?.nativeProcessGenerationIdentity??null,current?.originalParentProcessIdVersion??null,
+    current?.parentProcessPid??current?.observedParentProcessPid??null,current?.nativeProcessNoLongerExists??null,current?.processIsZombie??null,
+    current?.nativeProcessSnapshotUnproven??null,current?.outsideCurrentUser??null];
+  }).sort((a,b)=>a[0]-b[0])});
  }
  async function savePostScriptRecoveryBudget(){await save(postScriptRecoveryBudgetFile,{launchNonce:nonce,...postScriptOwnershipRecoveryBudget,lastPassiveProcessEvidenceFingerprint});}
  function terminate() {
@@ -501,7 +570,7 @@ if(owner.pid===process.pid) {
     if(semanticFingerprint===postScriptOwnershipRecoveryBudget.evidenceFingerprint && Date.now()<nextPassiveProcessEvidenceObservationAtEpochMs){await new Promise(resolve=>setTimeout(resolve,200));continue;}
     nextPassiveProcessEvidenceObservationAtEpochMs=Date.now()+ownershipObservationIntervalMs;
     const passiveFingerprint=observeKnownPostScriptProcessEvidence();
-    if(semanticFingerprint!==postScriptOwnershipRecoveryBudget.evidenceFingerprint || passiveFingerprint!==lastPassiveProcessEvidenceFingerprint){postScriptOwnershipRecoveryBudget={evidenceFingerprint:semanticFingerprint,unchangedEvidenceProbeCount:0,nextActiveProbeAtEpochMs:0};lastPassiveProcessEvidenceFingerprint=passiveFingerprint;await savePostScriptRecoveryBudget();}
+    if(semanticFingerprint!==postScriptOwnershipRecoveryBudget.evidenceFingerprint || passiveFingerprint!==lastPassiveProcessEvidenceFingerprint || failedSnapshotQueryRecovered()){postScriptOwnershipRecoveryBudget={evidenceFingerprint:semanticFingerprint,unchangedEvidenceProbeCount:0,nextActiveProbeAtEpochMs:0};lastPassiveProcessEvidenceFingerprint=passiveFingerprint;await savePostScriptRecoveryBudget();}
     if(postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount>=3 || Date.now()<postScriptOwnershipRecoveryBudget.nextActiveProbeAtEpochMs) {
      await save('supervisor-progress-'+nonce+'.json',{launchNonce:nonce,status:cancelled?'cancelling':'running',...settled,timedOut,nativeOwnershipUnproven,unprovenOwnershipProcesses,ownedProcesses:ownedProcessHistory(),postScriptOwnershipRecoveryBudget,nativeQueryFailureObservations,updatedAtEpochMs:Date.now()});
      const delayUntilEvidenceObservation=Date.now()<materials.deadlineAtEpochMs?Math.min(ownershipObservationIntervalMs,Math.max(1,materials.deadlineAtEpochMs-Date.now())):ownershipObservationIntervalMs;
@@ -510,7 +579,7 @@ if(owner.pid===process.pid) {
     postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount++;postScriptOwnershipRecoveryBudget.nextActiveProbeAtEpochMs=Date.now()+ownershipObservationIntervalMs;await savePostScriptRecoveryBudget();
    }
    let liveOwnedSnapshot=[];
-   try{liveOwnedSnapshot=await collect();}catch(error){const query=error.processSnapshotQuery??'complete_process_snapshot';nativeOwnershipUnproven=true;unprovenOwnershipProcesses=[{pid:process.pid,processStartIdentity:'unavailable',reason:query+'_unavailable'}];nativeQueryFailureObservations=[{query,code:error.code??null,status:error.status??null}];}
+   try{liveOwnedSnapshot=await collect();}catch(error){const query=error.processSnapshotQuery??'complete_process_snapshot';nativeOwnershipUnproven=true;unprovenOwnershipProcesses=[{pid:process.pid,processStartIdentity:'unavailable',reason:query+'_unavailable'}];nativeQueryFailureObservations=[{query,phase:error.snapshotPhase,code:error.code??null,status:error.status??null}];}
    if(materials.superviseProcessGroup && !lastProcessSnapshot.get(process.pid)?.nativeProcessGenerationIdentity) {
     nativeOwnershipUnproven=true;
     unprovenOwnershipProcesses.push({pid:process.pid,processStartIdentity:'unavailable',reason:'supervisor_precise_native_process_generation_unavailable'});
