@@ -25,7 +25,7 @@
 - [`terminal-io.md`](./terminal-io.md)——output-reaction 框架、持久终端 visibility 协议，以及 PTY/argv 特殊字符安全。
 - [`agent-harness-kimi.md`](./agent-harness-kimi.md)——Kimi Code 终端 harness 接入（延迟 prompt 注入、TOML hooks、预置 home）。
 - [`agent-harness-omp-acp.md`](./agent-harness-omp-acp.md)——oh-my-pi（omp）ACP 传输层及其协议坑。
-- [`orchestrated-task-standing-authorization.md`](./orchestrated-task-standing-authorization.md)——编排任务名下的卡免逐次询问提交、合入与本机部署：登记、核对、撤销。
+- [`orchestrated-task-standing-authorization.md`](./orchestrated-task-standing-authorization.md)——编排任务名下的卡如何登记、核对及撤销合入本机 main 和本机部署的长期授权。
 - [`agent-context-management.md`](./agent-context-management.md)——如何编写、分诊与维护 agent 上下文文件（AGENTS.md / CLAUDE.md / rules / skills）。
 - [工程实践检索与采用记录](./engineering-practices/README.md)——从问题找一手资料，按来源或代码位置反查采用理由与验证结果。
 

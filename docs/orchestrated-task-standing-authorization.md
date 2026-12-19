@@ -1,6 +1,8 @@
 # 编排卡的长期授权
 
-用户可以一次性同意：某个编排任务名下的卡，提交、合入本机 main 和本机部署不再逐次询问。同意登记在本仓的 git config 里，每台设备各自登记。没有登记，或任何一项对不上，就照常停下来问用户。
+用户可以为某个编排任务名下的卡一次性授权合入本机 main 和本机部署。每台设备在本仓的 git config 里分别登记。没有登记，或任何一项对不上，就照常停下来问用户。
+
+本卡范围内的本地提交按 [AGENTS.md](../AGENTS.md) 的正常工作流处理，无需查这份登记。
 
 登记只替代「再问一次用户」。简化 RVF、验证、部署后验证登记和部署流程自己的检查照做。
 
@@ -11,7 +13,7 @@
 | 键 | 内容 |
 | --- | --- |
 | `orchestratorTask` | `<实例 ID>/<workspaceId>/<任务 ID>@<createdAt>`。实例 ID 取自 `kanban instance show`，`createdAt` 取自 `task get` |
-| `actions` | 获准的动作，逗号分隔：`commit`、`land-on-local-main`、`local-deploy-and-required-rollback` |
+| `actions` | 获准的动作有 `land-on-local-main` 和 `local-deploy-and-required-rollback`，用逗号分隔。既有登记中的 `commit` 可忽略。 |
 | `userQuote`（可多条） | `<UTC 时间> <agent>:<会话 ID>#<消息 ID> 「<用户原话>」`；回答的是某个提问时，附提问的消息 ID 和大意 |
 | `namedTask`（可多条） | 不是编排任务创建、但用户同意纳入的卡，格式同 `orchestratorTask` |
 | `registeredOn` | 登记日期 |
@@ -26,7 +28,7 @@
 
 ## 动手前核对
 
-提交、合入、部署，每做一项之前都重新核对一遍，不沿用之前的结论。
+合入本机 main 和本机部署分别核对，不沿用之前的结论。
 
 1. **读登记**。没有输出就是没有授权。
 
@@ -55,7 +57,7 @@
 
 ## 授权到哪里为止
 
-- **提交与合入**：只提交本卡的改动，只合入本机 main。仓库启用了 Public-first（`kanban.crossDeviceSync.publicFirst`）时，交回 main 就是发布到公开 origin，不在本登记范围内：照该协议另行取得这一次的发布授权。默认不另弹窗，配置了网页确认或独立签名时仍须满足该要求，见[跨设备同步](./cross-device-git-sync.md)。
+- **合入**仅限本机 main。仓库启用了 Public-first（`kanban.crossDeviceSync.publicFirst`）时，交回 main 就是发布到公开 origin，须按[跨设备同步](./cross-device-git-sync.md)另行取得这一次的发布授权。默认不另弹窗，配置了网页确认或独立签名时仍须满足该要求。
 - **本机部署**：走 [local deploy 标准入口](./local-redeployment-standard-entry-and-offline-recovery.md)，候选是本机 main 上已包含本卡提交的提交。请求里的 `authorization.userRequestQuote` 照抄登记的原话，`sourceReference` 写登记小节名和来源会话、消息 ID。必要的回退也在内。
 - **不包括**：删除、对外发布、推送到远端、中断无法跨重启保留的会话。这些照各自的规则办。
 
