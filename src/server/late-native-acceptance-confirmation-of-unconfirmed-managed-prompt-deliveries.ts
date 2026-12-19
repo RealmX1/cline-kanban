@@ -38,32 +38,22 @@ function injectionReference(entry: QueuedTaskPromptDeliveryEntry) {
 		: entry.managedDelivery?.injectionLedgerReference;
 }
 
-// Claude 的普通输入没有投递 ID。即使只有一个失败候选，已确认或仍在途的同文投递也可能拥有该事件。
+// Claude 的普通输入没有投递 ID。同一会话的同文投递只要观察窗重叠就不补证，不按代际或先后消歧。
 // 只在发现可补证的事件后检查，不在每次转录更新时读取归档。
 export async function canAttributeLateClaudeInput(
 	workspaceId: string,
 	entry: QueuedTaskPromptDeliveryEntry,
-	acceptedAtMs: number,
 ): Promise<boolean> {
 	const link = injectionReference(entry);
 	const budget = MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS;
+	const start = entry.lastAttemptedAt ?? entry.enqueuedAt;
+	const end = start + budget;
 	const hot = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[entry.taskId] ?? [];
 	const competes = (other: QueuedTaskPromptDeliveryEntry) => {
 		if (other.queueEntryId === entry.queueEntryId || !other.deliveryAttemptCount) return false;
-		const target = other.managedDelivery?.targetNativeSessionId;
-		const incarnation =
-			other.managedDelivery?.targetRuntimeSessionIncarnationId ?? other.claimedForSessionIncarnationId;
-		const expected = entry.managedDelivery;
-		if (target && expected?.targetNativeSessionId && target !== expected.targetNativeSessionId) return false;
-		if (
-			incarnation &&
-			expected?.targetRuntimeSessionIncarnationId &&
-			incarnation !== expected.targetRuntimeSessionIncarnationId
-		)
-			return false;
 		return (
-			(other.lastAttemptedAt ?? other.enqueuedAt) <= acceptedAtMs &&
-			(other.settledAt === null || other.settledAt + budget >= acceptedAtMs) &&
+			(other.lastAttemptedAt ?? other.enqueuedAt) <= end &&
+			(other.settledAt === null || other.settledAt + budget >= start) &&
 			areSubmittedPromptTextsEqualForReceiptConfirmation(other.text, entry.text, { agentId: "claude" })
 		);
 	};
@@ -71,7 +61,7 @@ export async function canAttributeLateClaudeInput(
 	const history = await readQueuedTaskPromptDeliveryHistoryPage({ workspaceId, taskId: entry.taskId, limit: 256 });
 	if (
 		history.records.some(({ entry: archived }) => competes(archived)) ||
-		(history.nextCursor && history.nextCursor.beforeSettledAt + budget >= acceptedAtMs)
+		(history.nextCursor && history.nextCursor.beforeSettledAt + budget >= start)
 	)
 		return false;
 	const records = await readTaskMessageInjectionLedger(
@@ -89,9 +79,9 @@ export async function canAttributeLateClaudeInput(
 			(other.attempt_id == null || other.attempt_id === entry.taskId) &&
 			other.idempotency_key !== link?.idempotencyKey &&
 			other.prompt_sha256 === digest &&
-			Date.parse(other.created_at) <= acceptedAtMs &&
+			Date.parse(other.created_at) <= end &&
 			(other.terminal_delivery_status === "accepted_pending_submit_confirmation" ||
-				Date.parse(other.terminal_delivery_status_updated_at) + budget >= acceptedAtMs),
+				Date.parse(other.terminal_delivery_status_updated_at) + budget >= start),
 	);
 }
 
@@ -257,8 +247,7 @@ export async function confirmUnconfirmedManagedPromptDeliveryFromLateNativeAccep
 		MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
 	);
 	if (!entry || (input.expectedDeliveryId && input.expectedDeliveryId !== entry.queueEntryId)) return null;
-	if (input.agentId === "claude" && !(await canAttributeLateClaudeInput(input.workspaceId, entry, input.acceptedAtMs)))
-		return null;
+	if (input.agentId === "claude" && !(await canAttributeLateClaudeInput(input.workspaceId, entry))) return null;
 	if (input.mayAttribute && !input.mayAttribute()) return null;
 	const changed = await settleManagedTaskPromptDelivery({
 		workspaceId: input.workspaceId,

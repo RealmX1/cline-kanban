@@ -11,6 +11,7 @@ import {
 	collectInjectionLedgerUpdatesForQueueSnapshotTransition,
 } from "../../../src/core/queued-programmatic-injection-ledger-receipt-mirroring";
 import type { TaskCommandExecutionRecord } from "../../../src/core/task-command-execution-contract";
+import * as injectionLedger from "../../../src/core/task-message-injection-ledger";
 import {
 	createPendingTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
@@ -228,7 +229,9 @@ describe("迟到改判的判据", () => {
 		"revoked",
 		"attributed",
 		"legacy",
+		"later_same_window",
 		"human",
+		"human_after_restart",
 	] as const;
 	it.each(recoveryScenarios)("Claude 所属结果历史补证 %s", async (scenario) => {
 		const workspaceId = "workspace",
@@ -285,20 +288,21 @@ describe("迟到改判的判据", () => {
 				taskId: sessionId,
 				queueEntryId: resultId,
 			});
-		if (scenario === "legacy") {
+		if (scenario === "legacy" || scenario === "later_same_window") {
+			const created = scenario === "legacy" ? record.created_at : new Date(Date.now() + 2_000).toISOString();
 			await withTaskMessageInjectionLedgerLock(ledgerPath, async (records) => ({
-				records: [...records, { ...record, idempotency_key: "legacy", attempt_id: undefined }],
+				records: [...records, { ...record, idempotency_key: "legacy", attempt_id: undefined, created_at: created }],
 				result: null,
 			}));
 		}
-		if (scenario === "human") {
+		if (scenario === "human" || scenario === "human_after_restart") {
 			const other = await beginManagedTaskPromptDelivery({
 				workspaceId,
 				taskId: sessionId,
 				workspaceTaskId: taskId,
 				text: ` ${text}\n`,
 				origin: { messageType: "human_message" },
-				summary,
+				summary: scenario === "human" ? summary : { ...summary, runtimeSessionIncarnationId: "incarnation-2" },
 			});
 			await other.handle.settle({ status: "delivered_and_submit_confirmed", reason: null });
 		}
@@ -332,6 +336,20 @@ describe("迟到改判的判据", () => {
 		} as TaskCommandExecutionRecord;
 		const expected = scenario === "hot" || scenario === "archived";
 		const attribution = { mayAttribute: () => scenario !== "attributed", remember: vi.fn() };
+		if (scenario === "archived") {
+			const write = vi.spyOn(injectionLedger, "recordTaskMessageLateConfirmedTerminalDeliveryOutcome");
+			try {
+				write.mockRejectedValueOnce(new Error("账本暂不可写"));
+				expect(await reconcileOwnedCommandResultPromptDelivery(execution, () => summary, attribution)).toBe(
+					"unknown",
+				);
+				expect((await readTaskMessageInjectionLedger(ledgerPath))[0]?.terminal_delivery_status).toBe(
+					"delivery_failed",
+				);
+			} finally {
+				write.mockRestore();
+			}
+		}
 		for (let i = 0; i < 2; i++) {
 			expect(await reconcileOwnedCommandResultPromptDelivery(execution, () => summary, attribution)).toBe(
 				expected ? "native_accepted" : "unknown",

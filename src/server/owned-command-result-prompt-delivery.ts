@@ -329,9 +329,10 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 			status,
 			confirmedAtIso: new Date(acceptedAt).toISOString(),
 			nowIso: new Date().toISOString(),
-		});
+		}).catch(() => null);
 		// 热队列的镜像可能已写入，归档补证则需要在这里写。重入仍以原执行的实际账本为准。
 		return (
+			result !== null &&
 			result.outcome !== "unknown_idempotency_key" &&
 			isOwnedCommandResultInjectionBoundToExecution(result.record, record) &&
 			result.record.terminal_delivery_status === status
@@ -362,6 +363,8 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 		record.revokedAtEpochMs === null &&
 		isTaskMessageInjectionRecordLateConfirmable(entry)
 	) {
+		if (summary?.agentId === "claude" && managed && !(await canAttributeLateClaudeInput(record.workspaceId, managed)))
+			return "unknown";
 		return (await persistLateAcceptance(managedAcceptedStatus, recoveredAt)) ? "native_accepted" : "unknown";
 	}
 	if (
@@ -376,7 +379,7 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 		const observed = await readOwnedClaudeResultAcceptance(managed, summary).catch(() => null);
 		if (
 			!observed?.eventId ||
-			!(await canAttributeLateClaudeInput(record.workspaceId, managed, observed.observedAtMs)) ||
+			!(await canAttributeLateClaudeInput(record.workspaceId, managed)) ||
 			(attribution && !attribution.mayAttribute(observed.eventId))
 		)
 			return "unknown";
@@ -398,7 +401,7 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 			expectedRegisteredEntry: managed,
 			acceptedAtEpochMs: observed.observedAtMs,
 			receipt: { status, reason: null },
-		});
+		}).catch(() => false);
 		if (!settled) return "unknown";
 		attribution?.remember(observed.eventId);
 		return (await persistLateAcceptance(status, observed.observedAtMs)) ? "native_accepted" : "unknown";
