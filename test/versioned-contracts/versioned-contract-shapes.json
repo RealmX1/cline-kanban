@@ -116,6 +116,11 @@
 		"version": 1,
 		"shapeSha256": "b3c657c52bd122b8e70f145002bfc3e0e1f134a4519aa2759bb08544ce58e9bc"
 	},
+	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
+		"version": 1,
+		"shapeSha256": "a6f6cf2dffa34b38d3cccc4fa6daf2f67251cdcc0b0ffa61b343f3785dd88bc3",
+		"compatibleChangeReason": "格式尚未发布、真实存储从未写入；本次只新增可选字段与记录类型（原话引文依据、覆盖记录的接续转录、裁决记录的拦住原因、锁文件 token），旧记录照常读"
+	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "896cb3106c77f78e794f54a290a96ceeb3f9c5adb5c743a750b9f0b581ef7c42"

@@ -2462,7 +2462,7 @@ function resolvePromptInput(input: { prompt?: string; promptFile?: string }): Pr
 	throw new Error("task message requires --prompt-file or --prompt.");
 }
 
-async function sendTaskMessageCommand(input: {
+export async function sendTaskMessageCommand(input: {
 	cwd: string;
 	taskId: string;
 	projectPath?: string;
