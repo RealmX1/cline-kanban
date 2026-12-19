@@ -92,12 +92,14 @@ import { createKanbanCliDeployFollowTaskDispatcher } from "../cross-device-sync/
 import { createCrossDevicePeriodicRefreshService } from "../cross-device-sync/periodic-refresh";
 import { createDailyWorkProgressStatisticsCollector } from "../daily-work-progress-statistics/daily-work-progress-statistics-collector";
 import { createDailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
+import { createVerificationBoardReader } from "../deployment/post-deploy-verification-board-history";
 import {
 	authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone,
 	finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone,
 	listTaskIdsBlockedFromEnteringDoneWithoutPostDeployVerificationClosure,
 	revokePostDeployVerificationDoneEntryAuthorizationAfterMoveIntoDoneFailed,
 } from "../deployment/post-deploy-verification-done-entry-gate";
+import { startPostDeployVerificationRecovery } from "../deployment/post-deploy-verification-recovery";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
 import { startVerificationExecutionRecoveryLifecycle } from "../deployment/verification-execution-recovery";
 import { startEventLoopDelayMonitor } from "../diagnostics/event-loop-delay-monitor";
@@ -466,6 +468,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			return false;
 		}
 	};
+	let postDeployVerificationRecovery: ReturnType<typeof startPostDeployVerificationRecovery> | undefined;
 	let verificationExecutionRecoveryLifecycle: ReturnType<typeof startVerificationExecutionRecoveryLifecycle> | null =
 		null;
 	// ACP 的接受证据由所属服务持有；启动补证也必须读实际 transport。
@@ -522,6 +525,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// 工作单元间关系账本：注册后本进程每一次 board 写入先过账本（dd2db 1a）。账本打不开时 board 只读。
 	const activatedInterWorkUnitRelationLedgerLiveCapture =
 		await activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture();
+	const readVerificationBoard = createVerificationBoardReader(
+		activatedInterWorkUnitRelationLedgerLiveCapture.ledgerClient,
+	);
 	if (process.platform !== "win32") {
 		try {
 			process.env.KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH = ensureRuntimeBoundKanbanCliExecutable({
@@ -1698,8 +1704,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// taskCardAction.* 的按卡串行器：必须是 runtime 级单例——api 对象按请求新建，串行器若也按请求新建就串不住任何东西。
 	const taskCardActionPerTaskCommandSerializer = createTaskCardActionPerTaskCommandSerializer();
 	// 整板保存的 Post-Deploy Verification 门禁兜底（浏览器 / 旧 bundle 的 saveState 不能把受门禁、未结案的卡带进 Done）。
-	registerWorkspaceBoardSaveStatePostDeployVerificationDoneEntryGuard(
-		listTaskIdsBlockedFromEnteringDoneWithoutPostDeployVerificationClosure,
+	registerWorkspaceBoardSaveStatePostDeployVerificationDoneEntryGuard((input) =>
+		listTaskIdsBlockedFromEnteringDoneWithoutPostDeployVerificationClosure({
+			...input,
+			loadCurrentBoardTasks: () => readVerificationBoard(input.workspaceId),
+		}),
 	);
 	// 跨项目切换面板「其他项目」行的 git 元数据缓存：同理必须是 runtime 级单例，多个标签页的轮询才能在这里去重。
 	const crossProjectTaskWorktreeGitMetadataCache = createCrossProjectTaskWorktreeGitMetadataCache({
@@ -2487,7 +2496,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			},
 			// 所有进 Done 的入口共用的 Post-Deploy Verification 门禁（未勾项必须带原因）。
 			postDeployVerificationDoneEntryGate: {
-				authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone,
+				authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone: (input) =>
+					authorizePostDeployVerificationDoneEntryBeforeMovingTaskCardIntoDone({
+						...input,
+						loadCurrentBoardTasks: () => readVerificationBoard(input.workspaceId),
+					}),
 				finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone,
 				revokePostDeployVerificationDoneEntryAuthorizationAfterMoveIntoDoneFailed,
 			},
@@ -2867,17 +2880,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					deps.agentSessionPtyHostHookSpool?.drainPendingHookSpoolEntriesBeforeDirectHookIngest,
 			}),
 			deploymentApi: createDeploymentApi({
-				// 看板当前列快照：直读该 workspace 的 board.json，摊平 columns×cards → (taskId, columnId)。
-				loadBoardTasksForWorkspace: async (scope) => {
-					const board = await loadWorkspaceBoardById(scope.workspaceId, { requireCompleteRead: true });
-					return board.columns.flatMap((column) =>
-						column.cards.map((card) => ({
-							taskId: card.id,
-							columnId: column.id,
-							taskIncarnationCreatedAtEpochMs: card.createdAt,
-						})),
-					);
-				},
+				loadBoardTasksForWorkspace: (scope) => readVerificationBoard(scope.workspaceId),
 				// 确认框 agent response 按 agent 类型分源（plan Grilling #5）。
 				loadTaskAgentResponsePreview: async (scope, taskId) => {
 					const board = await loadWorkspaceBoardById(scope.workspaceId);
@@ -3577,6 +3580,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// 同时调用各关闭入口：同步部分先关准入闸，不让排空期间又起创建、交接、结案恢复或查卡作业。
 		runtimeOwnedBackgroundServicesShutdown ??= Promise.all([
 			recoverableHookReviewLifecycleEventDeliveries.close(),
+			postDeployVerificationRecovery?.stop() ?? Promise.resolve(),
 			verificationExecutionRecoveryLifecycle?.stop() ?? Promise.resolve(),
 			runtimeApi.closeTaskConversationSessionOperations(),
 			taskClosureRecoveryMonitor.close(),
@@ -3702,9 +3706,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	taskLookupConversationApi.start();
 	queuedTaskPromptDeliveryDispatcher.start();
 	taskCommandExecutionApi.startRecovery();
+	postDeployVerificationRecovery = startPostDeployVerificationRecovery(readVerificationBoard);
 	verificationExecutionRecoveryLifecycle = startVerificationExecutionRecoveryLifecycle({
 		readCurrentTaskIncarnationCreatedAtEpochMs: async (workspaceId, taskId) => {
-			const board = await loadWorkspaceBoardById(workspaceId, { requireCompleteRead: true });
+			const board = await loadWorkspaceBoardById(workspaceId, {
+				requireCompleteRead: true,
+				requireExistingBoard: true,
+			});
 			return board.columns.flatMap((column) => column.cards).find((card) => card.id === taskId)?.createdAt ?? null;
 		},
 	});

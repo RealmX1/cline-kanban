@@ -1,4 +1,4 @@
-import { access, mkdir, realpath, rm } from "node:fs/promises";
+import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { logDeploymentDiagnosticWarning } from "../diagnostics/deployment-diagnostics-logger";
 import { getRuntimeHomePath } from "../state/workspace-state";
@@ -32,8 +32,7 @@ export async function ensureVerificationAssetsDir(verificationId: string): Promi
 // 自动脚本以 assetsDir 为 cwd 运行，目录缺失必然 spawn 失败，该定义不应再被 seed 进新组。
 export async function verificationAssetsDirExists(verificationId: string): Promise<boolean> {
 	try {
-		await access(getVerificationAssetsDir(verificationId));
-		return true;
+		return (await stat(getVerificationAssetsDir(verificationId))).isDirectory();
 	} catch {
 		return false;
 	}

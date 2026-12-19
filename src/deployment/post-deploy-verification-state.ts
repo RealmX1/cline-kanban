@@ -133,6 +133,37 @@ export async function migrateLegacyPostDeployVerificationStateFileIfNeeded(): Pr
 	}
 }
 
+function isEnoentError(error: unknown): boolean {
+	return (
+		typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ENOENT"
+	);
+}
+
+// 只读快照：直接读盘 + schema 校验。ENOENT（尚无 state）与损坏都降级为空组 —— 损坏文件的隔离 + 重建由
+// state 模块的写路径（mutate 骨架 / getActiveGroup）负责，查询侧不重复实现隔离逻辑。
+export async function readPostDeployVerificationStateSnapshot(
+	throwOnReadFailure = false,
+): Promise<RuntimePostDeployVerificationState> {
+	try {
+		let raw: string;
+		try {
+			raw = await readFile(getPostDeployVerificationStatePath(), "utf8");
+		} catch (error) {
+			if (!isEnoentError(error)) throw error;
+			raw = await readFile(getLegacyGuidedVerificationStatePath(), "utf8");
+		}
+		return parsePostDeployVerificationState(JSON.parse(raw));
+	} catch (error) {
+		if (!isEnoentError(error)) {
+			if (throwOnReadFailure) throw error;
+			logDeploymentDiagnosticWarning(
+				`[deployment-api] 读取 post-deploy-verification-state 失败，降级为空组：${errorMessage(error)}`,
+			);
+		}
+		return { deploymentGroups: [] };
+	}
+}
+
 // 损坏 JSON 不 throw：把损坏文件改名隔离（.corrupt-<调用方传入时间戳>），降级为空组重建并 warn。
 // 隔离后原路径消失 → 下次读为 ENOENT → 空组，无需另写空文件。
 export async function readPostDeployVerificationStateCorruptionTolerant(
@@ -218,7 +249,9 @@ function normalizeStateForPersistence(
 	const merged = [...retainedFolded, ...activeGroups].sort(
 		(left, right) => Date.parse(left.deployedAtIso) - Date.parse(right.deployedAtIso),
 	);
-	return { deploymentGroups: merged };
+	const retainedIds = new Set(merged.map((group) => group.deploymentId));
+	const supersededClosedTasks = state.supersededClosedTasks?.filter((entry) => retainedIds.has(entry.deploymentId));
+	return { deploymentGroups: merged, ...(supersededClosedTasks?.length ? { supersededClosedTasks } : {}) };
 }
 
 // 通用 read-modify-write 骨架：全程持锁；mutator 就地改 state 并返回结果。
@@ -229,13 +262,18 @@ export async function mutatePostDeployVerificationState<ResultType>(
 	nowIso: string,
 	mutator: (state: RuntimePostDeployVerificationState) => ResultType | Promise<ResultType>,
 	touchedDeploymentId?: string,
+	strictSnapshot = true,
 ): Promise<ResultType> {
 	return await lockedFileSystem.withLock(getPostDeployVerificationStateLockRequest(), async () =>
 		withVerificationExecutionAdmissionLock(async () => {
-			const state = await readPostDeployVerificationStateCorruptionTolerant(nowIso);
+			const state = strictSnapshot
+				? await readPostDeployVerificationStateSnapshot(true)
+				: await readPostDeployVerificationStateCorruptionTolerant(nowIso);
+			const original = strictSnapshot ? JSON.stringify(state) : null;
 			await migrateLegacyRunningVerificationExecutionsWithinStateLock(state, nowIso);
 			const result = await mutator(state);
 			const normalized = normalizeStateForPersistence(state, nowIso, touchedDeploymentId);
+			if (original !== null && JSON.stringify(normalized) === original) return result;
 			// 先保存失效意图，后替换公共状态；丢失引用不能使仍存活的旧执行重新获准派发。
 			for (const attempt of await listVerificationExecutionAttempts()) {
 				if (attempt.launchStage === "terminal" || attempt.deploymentId === "standalone-verification") continue;
@@ -376,7 +414,13 @@ export function findPostDeployVerificationTaskFollowingCarriedForwardChain(
 		const nextGroup = findGroup(state, found.task.carriedForwardIntoDeploymentId);
 		const nextTask = nextGroup?.tasks.find((task) => task.taskId === taskId) ?? null;
 		// 只读展示的副本不是延续（旧版 record 曾把它也标成延续目标），结案不能落在它上面。
-		if (!nextGroup || !nextTask || nextTask.includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded) {
+		if (
+			!nextGroup ||
+			!nextTask ||
+			nextGroup.workspaceId !== startGroup.workspaceId ||
+			verificationTaskIncarnationChanged(found.task, nextTask.taskIncarnationCreatedAtEpochMs, found.group) ||
+			nextTask.includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded
+		) {
 			break;
 		}
 		visitedDeploymentIds.add(nextGroup.deploymentId);
@@ -421,6 +465,7 @@ export interface CreateDeploymentGroupInput {
 	expectedCurrentDeployedSourceCommit?: string | null;
 	expectedCurrentDeploymentId?: string | null;
 	assertDeploymentRuntimeStillCurrent?: () => Promise<void>;
+	loadCurrentBoardTasks?: () => Promise<ReconcileGroupBoardTask[]>;
 	// 调用方在 state 锁外组装好的任务条目；其中延续来的那些在锁内还会按旧副本的当前状态重新落定（见下）。
 	tasks: RuntimePostDeployVerificationTask[];
 	// 延续来的任务 → 调用方无锁预读时那份旧副本所在组的 deploymentId（RVF-002）。锁内沿延续链找到旧副本的当前状态，
@@ -450,7 +495,7 @@ export async function createDeploymentGroup(
 	};
 
 	return await lockedFileSystem.withLock(getPostDeployVerificationStateLockRequest(), async () => {
-		const state = await readPostDeployVerificationStateCorruptionTolerant(nowIso);
+		const state = await readPostDeployVerificationStateSnapshot(true);
 		const currentMarker = await readDeployMarker({ requireValid: input.expectedCurrentDeploymentId !== undefined });
 		const existingGroup = state.deploymentGroups.find((group) => group.deploymentId === input.deploymentId);
 		if (existingGroup) {
@@ -489,20 +534,70 @@ export async function createDeploymentGroup(
 			throw new Error("部署前驱已变化，不能覆盖其他执行的登记");
 		}
 		await input.assertDeploymentRuntimeStillCurrent?.();
+		const previousActive = findActiveDeploymentGroupOfWorkspace(state, input.workspaceId);
 		const tasksOfNewGroup: RuntimePostDeployVerificationTask[] = [];
-		for (const taskAssembledFromUnlockedPreRead of input.tasks) {
+		// 预读时不在候选中的卡也可能刚入组。按最新看板延续，不能让一份授权同时留在折叠组与活跃组。
+		const candidates = [...input.tasks];
+		const candidateIds = new Set(candidates.map((task) => task.taskId));
+		const missing =
+			previousActive?.tasks.filter(
+				(task) => !candidateIds.has(task.taskId) && isPostDeployVerificationTaskAwaitingVerification(task),
+			) ?? [];
+		if (previousActive && missing.length) {
+			const current = await input.loadCurrentBoardTasks?.();
+			for (const previous of missing) {
+				const card = current?.find((entry) => entry.taskId === previous.taskId);
+				if (
+					current &&
+					(!card ||
+						card.columnId === "trash" ||
+						card.columnId === "backlog" ||
+						verificationTaskIncarnationChanged(previous, card.taskIncarnationCreatedAtEpochMs, previousActive))
+				)
+					continue;
+				if (
+					!current &&
+					!previous.doneEntryClosureAuthorizationInFlight &&
+					!previous.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone
+				)
+					continue;
+				candidates.push(
+					assemblePostDeployVerificationTaskForDeploymentGroup({
+						taskId: previous.taskId,
+						taskIncarnationCreatedAtEpochMs: card?.taskIncarnationCreatedAtEpochMs,
+						columnIdAtMatch: card?.columnId ?? previous.columnIdAtMatch,
+						inclusionReason: previous.inclusionReason,
+						deploymentId: input.deploymentId,
+						unclosedTaskCarriedForwardFromPreviousActiveGroup: previous,
+						authoredChecklistItems: [],
+						taskDeploymentAttributionComputation: null,
+						includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded: false,
+					}).task,
+				);
+			}
+		}
+		for (const taskAssembledFromUnlockedPreRead of candidates) {
 			const previousActiveGroupDeploymentId =
 				input.previousActiveGroupDeploymentIdObservedByUnlockedPreReadByCarriedForwardTaskId?.get(
 					taskAssembledFromUnlockedPreRead.taskId,
 				);
+			// 预读之后才进入旧组的任务也可能已获授权。锁内取回同实例的进度，只有实际搬走的副本才标记延续。
+			const previous = previousActive?.tasks.find((task) => task.taskId === taskAssembledFromUnlockedPreRead.taskId);
 			const previousCopyCurrentWithinStateLock =
-				previousActiveGroupDeploymentId === undefined
-					? null
-					: (findPostDeployVerificationTaskFollowingCarriedForwardChain(
-							state,
-							previousActiveGroupDeploymentId,
-							taskAssembledFromUnlockedPreRead.taskId,
-						)?.task ?? null);
+				previousActive &&
+				previous &&
+				!taskAssembledFromUnlockedPreRead.includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded &&
+				!verificationTaskIncarnationChanged(
+					previous,
+					taskAssembledFromUnlockedPreRead.taskIncarnationCreatedAtEpochMs,
+					previousActive,
+				) &&
+				(previousActiveGroupDeploymentId !== undefined ||
+					isPostDeployVerificationTaskAwaitingVerification(previous) ||
+					(previous.postDeployVerificationClosure &&
+						Date.parse(previous.postDeployVerificationClosure.closedAtIso) >= Date.parse(nowIso)))
+					? previous
+					: null;
 			if (previousCopyCurrentWithinStateLock === null) {
 				tasksOfNewGroup.push(taskAssembledFromUnlockedPreRead);
 				continue;
@@ -515,6 +610,7 @@ export async function createDeploymentGroup(
 			switch (reconciled.carriedForwardTaskReconciliationOutcome) {
 				case "carried_forward_with_previous_copy_current_progress_and_in_flight_closure":
 					// 在途的授权 / token / CLI 完成记录已随副本搬进新组：旧副本不再持有，免得对账在两份上各结案一次。
+					previousCopyCurrentWithinStateLock.carriedForwardIntoDeploymentId = input.deploymentId;
 					previousCopyCurrentWithinStateLock.pendingConfirmation = null;
 					previousCopyCurrentWithinStateLock.doneEntryClosureAuthorizationInFlight = null;
 					tasksOfNewGroup.push(reconciled.task);
@@ -536,24 +632,8 @@ export async function createDeploymentGroup(
 			foldedAtIso: null,
 			tasks: tasksOfNewGroup,
 		};
-		// 只算新组里等核对的副本：只读展示（记录部署时已在 Done）不是延续，旧副本若还有在途结案要留在原处由对账补完，
-		// 标成「已延续」会让按延续链定位的结案写到只读副本上。
-		const taskIdsAwaitingVerificationInNewGroup = new Set(
-			group.tasks.filter(isPostDeployVerificationTaskAwaitingVerification).map((task) => task.taskId),
-		);
 		for (const existing of state.deploymentGroups) {
-			if (existing.workspaceId === input.workspaceId && existing.foldedAtIso === null) {
-				existing.foldedAtIso = nowIso;
-				// 被延续进新组的未结案任务：历史组里标记「已延续」，面板与计数不再把这份旧副本当待核对。
-				for (const task of existing.tasks) {
-					if (
-						taskIdsAwaitingVerificationInNewGroup.has(task.taskId) &&
-						isPostDeployVerificationTaskAwaitingVerification(task)
-					) {
-						task.carriedForwardIntoDeploymentId = input.deploymentId;
-					}
-				}
-			}
+			if (existing.workspaceId === input.workspaceId && existing.foldedAtIso === null) existing.foldedAtIso = nowIso;
 		}
 		state.deploymentGroups.push(group);
 		const normalized = normalizeStateForPersistence(state, nowIso);
@@ -572,8 +652,11 @@ export async function getActiveGroup(
 	workspaceId: string,
 	nowIso: string,
 ): Promise<RuntimePostDeployVerificationDeploymentGroup | null> {
-	return await mutatePostDeployVerificationState(nowIso, (state) =>
-		findActiveDeploymentGroupOfWorkspace(state, workspaceId),
+	return await mutatePostDeployVerificationState(
+		nowIso,
+		(state) => findActiveDeploymentGroupOfWorkspace(state, workspaceId),
+		undefined,
+		false,
 	);
 }
 
@@ -675,21 +758,21 @@ export async function setVerificationRunState(
 				input.taskId,
 			);
 			const task = found?.task;
-			if (!task) {
+			if (!found || !task) {
 				return { ok: false, task: null, error: taskNotFoundError(input.deploymentId, input.taskId) };
 			}
 			if (
 				(input.workspaceId && found?.group.workspaceId !== input.workspaceId) ||
 				isPostDeployVerificationTaskClosed(task) ||
 				task.droppedReason !== null ||
-				task.pendingConfirmation !== null ||
+				task.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone !== undefined ||
 				task.doneEntryClosureAuthorizationInFlight !== null
 			) {
 				return { ok: false, task, error: "验证条目已结案、失效或正在结案，不能启动脚本" };
 			}
 			if (input.taskIncarnationCreatedAtEpochMs === undefined)
 				return { ok: false, task, error: "当前任务实例 createdAt 暂不可核验，未派发脚本" };
-			reconcileVerificationTaskIncarnationWithinStateLock(task, input.taskIncarnationCreatedAtEpochMs);
+			reconcileVerificationTaskIncarnationWithinStateLock(task, input.taskIncarnationCreatedAtEpochMs, found.group);
 			const item = task.checklist.find((entry) => entry.id === input.itemId);
 			if (!item) {
 				return { ok: false, task, error: `checklist 项未找到：${input.itemId}` };
@@ -775,11 +858,11 @@ export async function applyVerificationRunResultWithinStateLock(
 		: input.currentTaskIncarnationCreatedAtEpochMs;
 	const found = findPostDeployVerificationTaskFollowingCarriedForwardChain(state, input.deploymentId, input.taskId);
 	const task = found?.task;
-	if (!task) {
+	if (!found || !task) {
 		return { ok: false, task: null, error: taskNotFoundError(input.deploymentId, input.taskId) };
 	}
 	if (currentTaskIncarnationCreatedAtEpochMs !== undefined && currentTaskIncarnationCreatedAtEpochMs !== null) {
-		reconcileVerificationTaskIncarnationWithinStateLock(task, currentTaskIncarnationCreatedAtEpochMs);
+		reconcileVerificationTaskIncarnationWithinStateLock(task, currentTaskIncarnationCreatedAtEpochMs, found.group);
 	}
 	const item = task.checklist.find((entry) => entry.id === input.itemId);
 	if (!item) {
@@ -788,7 +871,7 @@ export async function applyVerificationRunResultWithinStateLock(
 	if (
 		isPostDeployVerificationTaskClosed(task) ||
 		task.droppedReason !== null ||
-		task.pendingConfirmation !== null ||
+		task.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone !== undefined ||
 		task.doneEntryClosureAuthorizationInFlight !== null ||
 		item.run?.status !== "running" ||
 		!input.run.verificationExecutionAttemptId ||
@@ -840,9 +923,13 @@ export async function applyVerificationRunResultWithinStateLock(
 export function reconcileVerificationTaskIncarnationWithinStateLock(
 	task: RuntimePostDeployVerificationTask,
 	currentCreatedAt: number,
+	group: RuntimePostDeployVerificationDeploymentGroup,
 ): void {
 	if (isPostDeployVerificationTaskClosed(task)) return;
-	if (task.taskIncarnationCreatedAtEpochMs === undefined) {
+	if (
+		task.taskIncarnationCreatedAtEpochMs === undefined &&
+		!verificationTaskIncarnationChanged(task, currentCreatedAt, group)
+	) {
 		// 旧 running 的未知历史不能倒填为当前卡片实例。
 		if (!task.checklist.some((item) => item.run?.status === "running"))
 			task.taskIncarnationCreatedAtEpochMs = currentCreatedAt;
@@ -903,18 +990,44 @@ export async function setPendingConfirmation(
 	taskId: string,
 	pendingConfirmation: RuntimePostDeployVerificationPendingConfirmation,
 	nowIso: string,
+	expectedTask?: RuntimePostDeployVerificationTask,
 ): Promise<PostDeployVerificationTaskMutationResult> {
 	return await mutatePostDeployVerificationState(
 		nowIso,
-		(state) => {
-			const task = findPostDeployVerificationTaskFollowingCarriedForwardChain(state, deploymentId, taskId)?.task;
-			if (!task) {
+		async (state) => {
+			const found = findPostDeployVerificationTaskFollowingCarriedForwardChain(state, deploymentId, taskId);
+			if (!found) {
 				return { ok: false, task: null, error: taskNotFoundError(deploymentId, taskId) };
 			}
+			const { group, task } = found;
+			if (expectedTask && pendingConfirmation.kanbanCliCompletionAuthorizedBeforeMoveIntoDone) {
+				// CLI 在网络往返后才落授权。再读一次定义，避免普通 token 刚校正过的清单已被新注册替换。
+				if (group.foldedAtIso || !isPostDeployVerificationTaskAwaitingVerification(task))
+					return { ok: false, task, error: "部署组已切换或任务不再等待核对，请重试" };
+				await refreshVerificationTasksWithinStateLock(
+					state,
+					group,
+					[
+						{
+							taskId,
+							columnId: pendingConfirmation.columnIdAtIssuance,
+							taskIncarnationCreatedAtEpochMs: task.taskIncarnationCreatedAtEpochMs,
+						},
+					],
+					nowIso,
+					"target",
+				);
+			}
+			if (
+				expectedTask &&
+				!isDeepStrictEqual(JSON.parse(JSON.stringify(expectedTask)), JSON.parse(JSON.stringify(task)))
+			)
+				return { ok: false, task, error: "核对清单或任务实例已变化，请重新确认" };
 			task.pendingConfirmation = pendingConfirmation;
 			return { ok: true, task };
 		},
 		deploymentId,
+		true,
 	);
 }
 
@@ -1066,11 +1179,12 @@ export async function markTaskVerified(
 		confirmedAcknowledgements: [],
 	},
 	uncheckedChecklistItemClosureReasons: RuntimePostDeployVerificationUncheckedChecklistItemClosureReason[] = [],
+	loadCurrentBoardTasks?: () => Promise<ReconcileGroupBoardTask[]>,
 ): Promise<PostDeployVerificationTaskMutationResult> {
 	let closedWithinStateLock: PostDeployVerificationTaskClosedWithinStateLock | null = null;
 	const result = await mutatePostDeployVerificationState(
 		nowIso,
-		(state): PostDeployVerificationTaskMutationResult => {
+		async (state): Promise<PostDeployVerificationTaskMutationResult> => {
 			// 沿延续链结案在最新副本上（RVF-002）：CLI 手里的 deploymentId 可能是建新组之前的旧组；门禁已在活跃组副本上结案时
 			// 这里是幂等命中，否则会在折叠旧副本上再结案一次（账本只追加，两条结案事件撤不掉）。
 			const found = findPostDeployVerificationTaskFollowingCarriedForwardChain(state, deploymentId, taskId);
@@ -1081,9 +1195,44 @@ export async function markTaskVerified(
 			if (isPostDeployVerificationTaskClosed(task)) {
 				return { ok: true, task };
 			}
+			if (loadCurrentBoardTasks) {
+				const card = (await loadCurrentBoardTasks()).find((entry) => entry.taskId === taskId);
+				if (
+					!card ||
+					card.columnId !== "trash" ||
+					verificationTaskIncarnationChanged(task, card.taskIncarnationCreatedAtEpochMs, group) ||
+					!isPostDeployVerificationTaskAwaitingVerification(task) ||
+					(!task.doneEntryClosureAuthorizationInFlight &&
+						!task.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone)
+				)
+					return { ok: false, task, error: "任务实例、Done 列或在途授权已变化，不能补记结案" };
+			}
+			// 门禁授权记录实际移列请求。CLI 先前留下的提议只能在没有门禁授权时用于补记。
+			const gate = task.doneEntryClosureAuthorizationInFlight;
+			const cli = task.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone;
+			const evidence = gate
+				? {
+						postDeployVerificationCompletionPath:
+							gate.postDeployVerificationCompletionPath as RuntimePostDeployVerificationCompletionPath,
+						confirmedAcknowledgements: gate.confirmedAcknowledgements,
+						confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag:
+							gate.confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag ?? false,
+					}
+				: cli
+					? {
+							...completionEvidence,
+							confirmedAcknowledgements: task.pendingConfirmation?.requiredAcknowledgements ?? [],
+							confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag:
+								readConfirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlagOfKanbanCliCompletionAuthorization(
+									cli,
+								),
+						}
+					: completionEvidence;
 			const fullyChecked = isChecklistOfPostDeployVerificationTaskFullyChecked(task);
 			const resolution = resolveUncheckedChecklistItemClosureReasonsForPostDeployVerificationTask(task, {
-				uncheckedChecklistItemClosureReasons,
+				uncheckedChecklistItemClosureReasons:
+					gate?.uncheckedChecklistItemClosureReasons ??
+					(cli ? (cli.uncheckedChecklistItemClosureReasons ?? []) : uncheckedChecklistItemClosureReasons),
 			});
 			if (!fullyChecked && !resolution.uncheckedChecklistItemClosureReasonsCoverAllUncheckedItems) {
 				return {
@@ -1105,13 +1254,13 @@ export async function markTaskVerified(
 							? resolution.resolvedReasons
 							: [],
 					confirmedAcknowledgements: [
-						...completionEvidence.confirmedAcknowledgements,
+						...evidence.confirmedAcknowledgements,
 					] as RuntimePostDeployVerificationAcknowledgement[],
-					postDeployVerificationCompletionPath: completionEvidence.postDeployVerificationCompletionPath,
+					postDeployVerificationCompletionPath: evidence.postDeployVerificationCompletionPath,
 				},
 				{ workspaceId: group.workspaceId, nowIso },
 			);
-			closedWithinStateLock = buildClosedWithinStateLock(group, task, completionEvidence);
+			closedWithinStateLock = buildClosedWithinStateLock(group, task, evidence);
 			return { ok: true, task };
 		},
 		deploymentId,
@@ -1122,7 +1271,29 @@ export async function markTaskVerified(
 	return result;
 }
 
+export interface VerificationColumnChange {
+	occurredAt: number;
+	columnId: RuntimeBoardColumnId;
+	fromValidation?: boolean;
+}
+
+/** 旧版建组时未持久化 createdAt。卡片晚于已有部署记录创建，不能将旧核对证据追认给它。 */
+export function verificationTaskIncarnationChanged(
+	task: RuntimePostDeployVerificationTask,
+	currentCreatedAt: number | undefined,
+	group: RuntimePostDeployVerificationDeploymentGroup,
+): boolean {
+	if (currentCreatedAt === undefined) return false;
+	if (task.taskIncarnationCreatedAtEpochMs !== undefined)
+		return task.taskIncarnationCreatedAtEpochMs !== currentCreatedAt;
+	const deployedAt = Date.parse(group.deployedAtIso);
+	if (!Number.isFinite(deployedAt)) throw new Error("无法核实旧任务实例，部署时间无效");
+	return currentCreatedAt > deployedAt;
+}
+
 export interface ReconcileGroupBoardTask {
+	/** 仅当前卡片实例的已提交列变化，按提交顺序排列。 */
+	columnChanges?: readonly VerificationColumnChange[];
 	taskId: string;
 	taskIncarnationCreatedAtEpochMs?: number;
 	columnId: RuntimeBoardColumnId;
@@ -1139,13 +1310,15 @@ export type ComputeTaskDeploymentAttributionsForDeploymentGroup = (
 	input: ComputeTaskDeploymentAttributionsForDeploymentGroupInput,
 ) => Promise<Map<string, TaskDeploymentAttributionComputation>>;
 
-export interface ReconcileGroupInput {
-	deploymentId: string;
-	// 该组所属 workspace（用于给新进 validation 任务 materialize authored 验证定义）。
+interface ReconcileWorkspaceInput {
 	workspaceId: string;
-	// 当前看板上该 workspace 的任务快照；缺席某 taskId 即视为已删除。
-	currentBoardTasks: ReconcileGroupBoardTask[];
 	nowIso: string;
+	// 必须返回完整看板，缺席即视为删除。读取失败应抛错。
+	loadCurrentBoardTasks: () => Promise<ReconcileGroupBoardTask[]>;
+}
+
+export interface ReconcileGroupInput extends ReconcileWorkspaceInput {
+	deploymentId: string;
 	// 由 runtime 注入（要用 workspace 的仓库路径起 git）；缺省 = 本轮不补算归属。
 	computeTaskDeploymentAttributionsForDeploymentGroup?: ComputeTaskDeploymentAttributionsForDeploymentGroup;
 }
@@ -1201,151 +1374,220 @@ function applyTaskDeploymentAttributionComputation(
 	}
 }
 
-/**
- * 双向 reconcile 当前组（plan「任务纳入规则」）：
- *  - 方向一：组内未结案任务已从看板删除 → droppedReason="task_deleted"；移回 backlog → "moved_out_manually"；
- *    出现在 Done 却没有结案也没有在途授权（门禁之外的绕过，正常不可达）→ 同样标 "moved_out_manually" 并告警。
- *  - 方向二：deploy 后新进 validation 列的任务动态加入本组（inclusionReason="validation_column"）。
- *  - 补算归属：未算过的、以及第三区里过了重算间隔的未结案任务（git 在 state 锁外跑，见 computeTaskDeploymentAttributionsForDeploymentGroup）。
- *  - 补 authored 项：晚于建组注册的验证定义合并进未结案任务；有 authored 项后去掉未勾的通用兜底项。
- * 在途授权（CLI 的、门禁的）的补完不在这里：所属组被新部署折叠后就不再走本函数，
- * 补完由 reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups 跨该 workspace 全部组进行。
- * 只由 runtime 调用。找不到组返回 null。
- */
+// 已落组的只读、已结案和已移除副本是边界。只补缺失的 Validation 入组，不能让更早的事件复活它们。
+// 若建组前漏处理了短暂入组，按保留部署的顺序延续到当前组。Backlog / Done 结束本组资格。
+export function validationMembership(
+	state: RuntimePostDeployVerificationState,
+	group: RuntimePostDeployVerificationDeploymentGroup,
+	card: ReconcileGroupBoardTask,
+	existing: RuntimePostDeployVerificationTask | undefined,
+): { deploymentIds: string[]; exited: boolean } {
+	const changes = card.columnChanges ?? [];
+	const since = Date.parse(group.deployedAtIso);
+	if (!Number.isFinite(since)) throw new Error("无法核实入组历史，部署时间无效");
+	const ids: string[] = [];
+	if (!existing && changes.some((change) => change.columnId === "validation" && change.occurredAt < since)) {
+		for (const earlier of listRetainedEarlierDeploymentGroupsOfWorkspaceInAscendingOrder(state, group)) {
+			if (!earlier.foldedAtIso) continue;
+			const from = Date.parse(earlier.deployedAtIso);
+			const until = Date.parse(earlier.foldedAtIso);
+			const copy = earlier.tasks.find((task) => task.taskId === card.taskId);
+			if (copy && !verificationTaskIncarnationChanged(copy, card.taskIncarnationCreatedAtEpochMs, earlier)) {
+				ids.length = 0;
+				if (!isPostDeployVerificationTaskAwaitingVerification(copy)) continue;
+				ids.push(earlier.deploymentId);
+			}
+			for (const change of changes) {
+				if (change.occurredAt < from || change.occurredAt >= until) continue;
+				if ((change.columnId === "backlog" || change.columnId === "trash") && ids.length) {
+					ids.length = 0;
+					break;
+				}
+				if (change.columnId === "validation" && !ids.length) ids.push(earlier.deploymentId);
+			}
+			if (ids.length && ids.at(-1) !== earlier.deploymentId) ids.push(earlier.deploymentId);
+		}
+	}
+	// 晚入组的卡可能先在 Backlog 创建。重复扫描不能把首次进入 Validation 前的 Backlog 误当成退出。
+	const first = changes.find((change) => change.occurredAt >= since);
+	const joinedLate =
+		existing?.inclusionReason === "validation_column" &&
+		existing.deploymentIdsRecordedWhileTaskAwaitingVerification.length <= 1 &&
+		first &&
+		!first.fromValidation &&
+		changes.some((change) => change.columnId === "validation" && change.occurredAt >= since);
+	if ((existing && !joinedLate) || ids.length) ids.push(group.deploymentId);
+	for (const change of changes) {
+		if (change.occurredAt < since) continue;
+		if (change.columnId === "validation") {
+			if (!ids.length) ids.push(group.deploymentId);
+		} else if (
+			ids.length &&
+			(change.columnId === "backlog" || (change.columnId === "trash" && card.columnId !== "trash"))
+		) {
+			return { deploymentIds: ids, exited: true };
+		}
+	}
+	if (card.columnId === "validation" && !ids.length) ids.push(group.deploymentId);
+	return { deploymentIds: ids, exited: false };
+}
+
+/** 单卡授权和后台全组对账共用，单卡模式绝不把未读取的卡当成已删除。调用方已持有状态锁和脚本准入锁。 */
+export async function refreshVerificationTasksWithinStateLock(
+	state: RuntimePostDeployVerificationState,
+	group: RuntimePostDeployVerificationDeploymentGroup,
+	cards: ReconcileGroupBoardTask[],
+	nowIso: string,
+	scope: "target" | "workspace",
+): Promise<void> {
+	const tasks = new Map(group.tasks.map((task) => [task.taskId, task]));
+	const current = new Set(cards.map((card) => card.taskId));
+	if (scope === "workspace") {
+		for (const task of group.tasks) {
+			if (!current.has(task.taskId) && isPostDeployVerificationTaskAwaitingVerification(task)) {
+				task.droppedReason = "task_deleted";
+				task.pendingConfirmation = null;
+				task.doneEntryClosureAuthorizationInFlight = null;
+			}
+		}
+	}
+	const refresh: RuntimePostDeployVerificationTask[] = [];
+	for (const card of cards) {
+		const task = tasks.get(card.taskId);
+		const replaced = task && verificationTaskIncarnationChanged(task, card.taskIncarnationCreatedAtEpochMs, group);
+		if (task && !replaced && !isPostDeployVerificationTaskAwaitingVerification(task)) continue;
+		const membership = validationMembership(state, group, card, replaced ? undefined : task);
+		let member = task;
+		if (!task || replaced) {
+			if (!membership.deploymentIds.length) {
+				if (task && isPostDeployVerificationTaskAwaitingVerification(task)) {
+					task.droppedReason = "task_deleted";
+					task.pendingConfirmation = null;
+					task.doneEntryClosureAuthorizationInFlight = null;
+				}
+				continue;
+			}
+			member = assemblePostDeployVerificationTaskForDeploymentGroup({
+				taskId: card.taskId,
+				taskIncarnationCreatedAtEpochMs: card.taskIncarnationCreatedAtEpochMs,
+				columnIdAtMatch: "validation",
+				inclusionReason: "validation_column",
+				deploymentId: group.deploymentId,
+				unclosedTaskCarriedForwardFromPreviousActiveGroup: null,
+				authoredChecklistItems: [],
+				taskDeploymentAttributionComputation: null,
+				includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded: false,
+			}).task;
+			member.deploymentIdsRecordedWhileTaskAwaitingVerification = membership.deploymentIds;
+			if (task) {
+				if (isPostDeployVerificationTaskClosed(task)) {
+					state.supersededClosedTasks ??= [];
+					state.supersededClosedTasks.push({ deploymentId: group.deploymentId, task });
+				}
+				group.tasks[group.tasks.indexOf(task)] = member;
+			} else group.tasks.push(member);
+		}
+		if (!member) continue;
+		if (card.taskIncarnationCreatedAtEpochMs !== undefined)
+			reconcileVerificationTaskIncarnationWithinStateLock(member, card.taskIncarnationCreatedAtEpochMs, group);
+		if (card.columnId !== "trash") {
+			const nowMs = Date.parse(nowIso);
+			if (
+				member.doneEntryClosureAuthorizationInFlight &&
+				isExpired(member.doneEntryClosureAuthorizationInFlight.expiresAtIso, nowMs)
+			)
+				member.doneEntryClosureAuthorizationInFlight = null;
+			if (member.pendingConfirmation && isExpired(member.pendingConfirmation.expiresAtIso, nowMs))
+				member.pendingConfirmation = null;
+		}
+		// 只有已核验的授权冻结清单。普通 token 仍允许旧客户端在移入 Done 后完成握手。
+		const inFlight =
+			member.doneEntryClosureAuthorizationInFlight !== null ||
+			member.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone !== undefined;
+		if (inFlight) continue;
+		if (card.columnId === "trash" && member.pendingConfirmation) continue;
+		if (membership.exited || card.columnId === "backlog" || card.columnId === "trash") {
+			member.droppedReason = "moved_out_manually";
+			if (card.columnId === "trash")
+				logDeploymentDiagnosticWarning(
+					`[post-deploy-verification-state] 任务 ${member.taskId} 未经 Post-Deploy Verification 结案就出现在 Done，已标记 moved_out_manually`,
+				);
+			continue;
+		}
+		refresh.push(member);
+	}
+	if (!refresh.length) return;
+	const authored = await materializeAuthoredVerificationItemsForWorkspaceTasks(
+		group.workspaceId,
+		refresh.map((task) => task.taskId),
+		nowIso,
+		{ withinAdmissionLock: true, requireAssets: scope === "target" },
+	);
+	for (const task of refresh)
+		mergeAuthoredChecklistItemsAndReconcileGenericManualSmokeTestItem(
+			task.checklist,
+			authored.get(task.taskId) ?? [],
+		);
+}
+
+/** Git 查询只在后台周期运行，锁内重新读取当前看板，丢弃换组或同号换代前的归属结果。 */
 export async function reconcileGroup(
 	input: ReconcileGroupInput,
 ): Promise<RuntimePostDeployVerificationDeploymentGroup | null> {
-	// authored 定义与归属都在 state 锁外预取（前者取 authored 定义文件的独立锁，后者起 git），同步的 mutator 内只做合并。
-	// 预读组成员用锁外只读快照即可：快照后并发新加入的任务最多本轮没补齐，下一轮对账补上；mutator 内按 id 去重。
-	const preReadState = await readPostDeployVerificationStateCorruptionTolerant(input.nowIso);
-	const preReadGroup = findGroup(preReadState, input.deploymentId);
-	if (!preReadGroup) {
-		return null;
-	}
-	const nowMs = Date.parse(input.nowIso);
-	const taskIdsAlreadyInGroup = new Set(preReadGroup.tasks.map((task) => task.taskId));
-	const validationTaskIdsJoiningGroup = input.currentBoardTasks
-		.filter((boardTask) => boardTask.columnId === "validation" && !taskIdsAlreadyInGroup.has(boardTask.taskId))
-		.map((boardTask) => boardTask.taskId);
-	const taskIdsAwaitingVerificationInGroup = preReadGroup.tasks
-		.filter(isPostDeployVerificationTaskAwaitingVerification)
-		.map((task) => task.taskId);
-	const authoredItemsByTaskId = await materializeAuthoredVerificationItemsForWorkspaceTasks(
-		input.workspaceId,
-		[...taskIdsAwaitingVerificationInGroup, ...validationTaskIdsJoiningGroup],
-		input.nowIso,
-	);
-	const taskIdsDueForAttribution = [
-		...preReadGroup.tasks
-			.filter(
-				(task) =>
-					isPostDeployVerificationTaskAwaitingVerification(task) &&
-					isTaskDeploymentAttributionDueForRecompute(task, nowMs),
-			)
-			.map((task) => task.taskId),
-		...validationTaskIdsJoiningGroup,
-	];
-	let attributionComputationsByTaskId = new Map<string, TaskDeploymentAttributionComputation>();
-	if (input.computeTaskDeploymentAttributionsForDeploymentGroup && taskIdsDueForAttribution.length > 0) {
-		try {
-			attributionComputationsByTaskId = await input.computeTaskDeploymentAttributionsForDeploymentGroup({
-				targetDeploymentGroup: preReadGroup,
-				retainedEarlierDeploymentGroupsInAscendingOrder:
-					listRetainedEarlierDeploymentGroupsOfWorkspaceInAscendingOrder(preReadState, preReadGroup),
-				taskIds: taskIdsDueForAttribution,
-			});
-		} catch (error) {
-			logDeploymentDiagnosticWarning(
-				`[post-deploy-verification-state] 补算部署归属失败 deploymentId=${input.deploymentId}：${errorMessage(error)}`,
-			);
+	const due = new Map<string, number | undefined>();
+	let computations: Map<string, TaskDeploymentAttributionComputation> | undefined;
+	if (input.computeTaskDeploymentAttributionsForDeploymentGroup) {
+		const state = await readPostDeployVerificationStateSnapshot(true);
+		const group = findActiveDeploymentGroupOfWorkspace(state, input.workspaceId);
+		if (!group || group.deploymentId !== input.deploymentId) return null;
+		const nowMs = Date.parse(input.nowIso);
+		const previousTasks = new Map(group.tasks.map((task) => [task.taskId, task]));
+		for (const card of await input.loadCurrentBoardTasks()) {
+			const task = previousTasks.get(card.taskId);
+			const needsAttribution = task
+				? isPostDeployVerificationTaskAwaitingVerification(task) &&
+					isTaskDeploymentAttributionDueForRecompute(task, nowMs)
+				: card.columnId === "validation";
+			if (needsAttribution) due.set(card.taskId, card.taskIncarnationCreatedAtEpochMs);
+		}
+		if (due.size) {
+			try {
+				computations = await input.computeTaskDeploymentAttributionsForDeploymentGroup({
+					targetDeploymentGroup: group,
+					retainedEarlierDeploymentGroupsInAscendingOrder:
+						listRetainedEarlierDeploymentGroupsOfWorkspaceInAscendingOrder(state, group),
+					taskIds: [...due.keys()],
+				});
+			} catch (error) {
+				logDeploymentDiagnosticWarning(
+					`[post-deploy-verification-state] 补算部署归属失败 deploymentId=${input.deploymentId}：${errorMessage(error)}`,
+				);
+			}
 		}
 	}
 	return await mutatePostDeployVerificationState(
 		input.nowIso,
-		(state) => {
-			const group = findGroup(state, input.deploymentId);
-			if (!group) {
-				return null;
-			}
-			const columnByTaskId = new Map(
-				input.currentBoardTasks.map((boardTask) => [boardTask.taskId, boardTask.columnId]),
-			);
-
+		async (state) => {
+			const group = findActiveDeploymentGroupOfWorkspace(state, input.workspaceId);
+			if (!group || group.deploymentId !== input.deploymentId) return null;
+			const cards = await input.loadCurrentBoardTasks();
+			await refreshVerificationTasksWithinStateLock(state, group, cards, input.nowIso, "workspace");
+			if (!computations) return group;
 			for (const task of group.tasks) {
-				const currentIncarnation = input.currentBoardTasks.find(
-					(entry) => entry.taskId === task.taskId,
-				)?.taskIncarnationCreatedAtEpochMs;
-				if (currentIncarnation !== undefined)
-					reconcileVerificationTaskIncarnationWithinStateLock(task, currentIncarnation);
-
-				if (!isPostDeployVerificationTaskAwaitingVerification(task)) {
-					continue;
-				}
-				const currentColumn = columnByTaskId.get(task.taskId);
-				if (currentColumn === undefined) {
-					task.droppedReason = "task_deleted";
-					continue;
-				}
-				// confirmation 在途（pendingConfirmation !== null）= Web 已「先移入 trash、正要 confirm」，不算手动移出（finding #3）；
-				// CLI 已授权的在途完成记录、门禁写下的在途授权同理：卡在 trash 时等跨组补完结案，不在这里标手动移出。
-				const closureInFlight =
-					task.pendingConfirmation !== null || task.doneEntryClosureAuthorizationInFlight !== null;
-				if (currentColumn === "backlog" && !closureInFlight) {
-					task.droppedReason = "moved_out_manually";
-					continue;
-				}
-				if (currentColumn === "trash" && !closureInFlight) {
-					task.droppedReason = "moved_out_manually";
-					logDeploymentDiagnosticWarning(
-						`[post-deploy-verification-state] 任务 ${task.taskId} 未经 Post-Deploy Verification 结案就出现在 Done（门禁之外的路径，如旧版客户端），已标记 moved_out_manually`,
-					);
-					continue;
-				}
-				// 结案在途（已授权、正等结案写盘）：checklist 必须保持授权时的样子，不再合并新项、不补兜底项——否则授权里的原因
-				// 会不再覆盖全部未勾项，补完时被判缺原因。
-				if (closureInFlight || currentColumn === "trash") {
-					continue;
-				}
-				const computation = attributionComputationsByTaskId.get(task.taskId);
-				if (computation) {
+				const computation = computations.get(task.taskId);
+				if (
+					computation &&
+					isPostDeployVerificationTaskAwaitingVerification(task) &&
+					due.has(task.taskId) &&
+					task.taskIncarnationCreatedAtEpochMs === due.get(task.taskId)
+				)
 					applyTaskDeploymentAttributionComputation(task, computation);
-				}
-				mergeAuthoredChecklistItemsAndReconcileGenericManualSmokeTestItem(
-					task.checklist,
-					authoredItemsByTaskId.get(task.taskId) ?? [],
-				);
-			}
-
-			const existingTaskIds = new Set(group.tasks.map((task) => task.taskId));
-			for (const boardTask of input.currentBoardTasks) {
-				if (boardTask.columnId !== "validation" || existingTaskIds.has(boardTask.taskId)) {
-					continue;
-				}
-				group.tasks.push(
-					assemblePostDeployVerificationTaskForDeploymentGroup({
-						taskId: boardTask.taskId,
-						taskIncarnationCreatedAtEpochMs: boardTask.taskIncarnationCreatedAtEpochMs,
-						columnIdAtMatch: boardTask.columnId,
-						inclusionReason: "validation_column",
-						deploymentId: group.deploymentId,
-						unclosedTaskCarriedForwardFromPreviousActiveGroup: null,
-						authoredChecklistItems: authoredItemsByTaskId.get(boardTask.taskId) ?? [],
-						taskDeploymentAttributionComputation: attributionComputationsByTaskId.get(boardTask.taskId) ?? null,
-						includedAsReadOnlyBecauseTaskAlreadyInDoneColumnWhenDeploymentRecorded: false,
-					}).task,
-				);
 			}
 			return group;
 		},
 		input.deploymentId,
+		true,
 	);
-}
-
-export interface ReconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroupsInput {
-	workspaceId: string;
-	// 当前看板上该 workspace 的任务快照；缺席某 taskId 即视为卡已不在看板。
-	currentBoardTasks: ReconcileGroupBoardTask[];
-	nowIso: string;
 }
 
 /**
@@ -1358,72 +1600,149 @@ export interface ReconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWor
  * 没有原因的未勾项、证明不了任何结局时，标 moved_out_manually 并清掉记录（卡已在 Done，不收尾就永远卡在待核对）。
  * 记录已过期、卡却不在 Done（移列从没成功）或已不在看板 → 清掉记录。普通待确认 token（无授权标记）一律不碰。
  * 锁外按 runtime 对账记账（取该任务所在组的 workspace / 部署信息）、写待观察记录并跑自动清理。
- * 由 runtime 的 getPostDeployVerificationState 每次轮询调用（不论有无活跃组）；只由 runtime 调用。
+ * 由运行时独立扫描调用，不依赖活跃组或客户端。
  */
 export async function reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups(
-	input: ReconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroupsInput,
+	input: ReconcileWorkspaceInput,
 ): Promise<void> {
 	const nowMs = Date.parse(input.nowIso);
-	const columnByTaskId = new Map(input.currentBoardTasks.map((boardTask) => [boardTask.taskId, boardTask.columnId]));
 	const tasksClosedByRuntimeFinalizingAuthorizationsLeftInFlight: PostDeployVerificationTaskClosedWithinStateLock[] =
 		[];
 	const isAuthorizationPastGrace = (authorizedAtIso: string, graceMs: number): boolean => {
 		const authorizedAtMs = Date.parse(authorizedAtIso);
 		return Number.isFinite(authorizedAtMs) && nowMs - authorizedAtMs >= graceMs;
 	};
-	await mutatePostDeployVerificationState(input.nowIso, (state) => {
-		// mutate 的裁剪豁免只覆盖一个 deploymentId：本次写盘就会被历史组封顶裁掉的折叠组，改动会随整组一起丢失，
-		// 照样补写就会在锁外记下盘上并不存在的结案。这类组整组消失、不留滞留记录，直接跳过。
-		const foldedDeploymentIdsSurvivingRetentionTrim = new Set(
-			selectFoldedDeploymentGroupsSurvivingRetentionTrim(state.deploymentGroups).map((group) => group.deploymentId),
-		);
-		for (const group of state.deploymentGroups) {
-			if (group.workspaceId !== input.workspaceId) {
-				continue;
-			}
-			if (group.foldedAtIso !== null && !foldedDeploymentIdsSurvivingRetentionTrim.has(group.deploymentId)) {
-				continue;
-			}
-			for (const task of group.tasks) {
-				if (isPostDeployVerificationTaskClosed(task)) {
+	await mutatePostDeployVerificationState(
+		input.nowIso,
+		async (state) => {
+			const cards = await input.loadCurrentBoardTasks();
+			const board = new Map(cards.map((card) => [card.taskId, card]));
+			// mutate 的裁剪豁免只覆盖一个 deploymentId：本次写盘就会被历史组封顶裁掉的折叠组，改动会随整组一起丢失，
+			// 照样补写就会在锁外记下盘上并不存在的结案。这类组整组消失、不留滞留记录，直接跳过。
+			const foldedDeploymentIdsSurvivingRetentionTrim = new Set(
+				selectFoldedDeploymentGroupsSurvivingRetentionTrim(state.deploymentGroups).map(
+					(group) => group.deploymentId,
+				),
+			);
+			for (const group of state.deploymentGroups) {
+				if (group.workspaceId !== input.workspaceId) {
 					continue;
 				}
-				const currentColumn = columnByTaskId.get(task.taskId);
-				const doneEntryAuthorization = task.doneEntryClosureAuthorizationInFlight;
-				if (doneEntryAuthorization) {
+				if (group.foldedAtIso !== null && !foldedDeploymentIdsSurvivingRetentionTrim.has(group.deploymentId)) {
+					continue;
+				}
+				for (const task of group.tasks) {
+					if (!isPostDeployVerificationTaskAwaitingVerification(task)) continue;
+					const card = board.get(task.taskId);
+					const authorizedAt =
+						task.doneEntryClosureAuthorizationInFlight?.authorizedAtIso ??
+						task.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone?.authorizedAtIso;
+					if (!authorizedAt) continue;
+					if (
+						card &&
+						(task.taskIncarnationCreatedAtEpochMs !== undefined
+							? task.taskIncarnationCreatedAtEpochMs !== card.taskIncarnationCreatedAtEpochMs
+							: card.taskIncarnationCreatedAtEpochMs !== undefined &&
+								(card.taskIncarnationCreatedAtEpochMs > Date.parse(authorizedAt) ||
+									verificationTaskIncarnationChanged(task, card.taskIncarnationCreatedAtEpochMs, group)))
+					) {
+						task.doneEntryClosureAuthorizationInFlight = null;
+						if (task.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone)
+							task.pendingConfirmation = null;
+						continue;
+					}
+					const currentColumn = card?.columnId;
+					const doneEntryAuthorization = task.doneEntryClosureAuthorizationInFlight;
+					if (doneEntryAuthorization) {
+						if (
+							currentColumn === "trash" &&
+							isAuthorizationPastGrace(
+								doneEntryAuthorization.authorizedAtIso,
+								DONE_ENTRY_CLOSURE_AUTHORIZED_BUT_LEFT_IN_FLIGHT_RUNTIME_FINALIZATION_GRACE_MS,
+							)
+						) {
+							// 结局按当前 checklist 重新核验（授权后 checklist 仍可被改）；证明不了就按「未经结案进 Done」收尾。
+							const provableClosure = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
+								task,
+								doneEntryAuthorization.uncheckedChecklistItemClosureReasons,
+							);
+							if (!provableClosure.postDeployVerificationClosureProvableFromCurrentChecklist) {
+								markPostDeployVerificationTaskEnteredDoneWithoutProvableClosureWithinStateLock(task, {
+									workspaceId: group.workspaceId,
+									uncheckedChecklistItemsMissingClosureReason:
+										provableClosure.uncheckedChecklistItemsMissingClosureReason,
+									inFlightAuthorizationKindForDiagnostics: "门禁写下的在途授权",
+								});
+								continue;
+							}
+							// 授权由 CLI 完成动词发起（门禁据 CLI 在途完成记录推导）时，补完也记成「替 CLI 补完」，与改动前同一路径值。
+							const completionPath: RuntimePostDeployVerificationCompletionPath =
+								doneEntryAuthorization.postDeployVerificationCompletionPath ===
+								"kanban_cli_post_deploy_verification_completion_verb"
+									? "kanban_runtime_reconciliation_finalizing_kanban_cli_completion_authorized_but_left_in_flight"
+									: "kanban_runtime_reconciliation_finalizing_done_entry_closure_authorized_but_left_in_flight";
+							applyPostDeployVerificationClosureToTaskWithinStateLock(
+								task,
+								{
+									postDeployVerificationClosureOutcome: provableClosure.postDeployVerificationClosureOutcome,
+									uncheckedChecklistItemClosureReasons: provableClosure.uncheckedChecklistItemClosureReasons,
+									confirmedAcknowledgements: doneEntryAuthorization.confirmedAcknowledgements,
+									postDeployVerificationCompletionPath: completionPath,
+								},
+								{ workspaceId: group.workspaceId, nowIso: input.nowIso },
+							);
+							tasksClosedByRuntimeFinalizingAuthorizationsLeftInFlight.push(
+								buildClosedWithinStateLock(group, task, {
+									postDeployVerificationCompletionPath: completionPath,
+									confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag:
+										doneEntryAuthorization.confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag ??
+										false,
+									confirmedAcknowledgements: [...doneEntryAuthorization.confirmedAcknowledgements],
+								}),
+							);
+							continue;
+						}
+						if (currentColumn === "trash") continue;
+						if (isExpired(doneEntryAuthorization.expiresAtIso, nowMs)) {
+							task.doneEntryClosureAuthorizationInFlight = null;
+						}
+					}
+					const inFlightCompletionRecord = task.pendingConfirmation;
+					const kanbanCliCompletionAuthorization =
+						inFlightCompletionRecord?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone;
+					if (!inFlightCompletionRecord || !kanbanCliCompletionAuthorization) {
+						continue;
+					}
 					if (
 						currentColumn === "trash" &&
 						isAuthorizationPastGrace(
-							doneEntryAuthorization.authorizedAtIso,
-							DONE_ENTRY_CLOSURE_AUTHORIZED_BUT_LEFT_IN_FLIGHT_RUNTIME_FINALIZATION_GRACE_MS,
+							kanbanCliCompletionAuthorization.authorizedAtIso,
+							KANBAN_CLI_COMPLETION_AUTHORIZED_BUT_LEFT_IN_FLIGHT_RUNTIME_FINALIZATION_GRACE_MS,
 						)
 					) {
-						// 结局按当前 checklist 重新核验（授权后 checklist 仍可被改）；证明不了就按「未经结案进 Done」收尾。
 						const provableClosure = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
 							task,
-							doneEntryAuthorization.uncheckedChecklistItemClosureReasons,
+							kanbanCliCompletionAuthorization.uncheckedChecklistItemClosureReasons ?? [],
 						);
+						// 授权里的原因已不覆盖当前未勾项（授权后有人取消勾选 / 增项）：卡已在 Done、记录不会再按过期清，
+						// 跳过就会让任务永远卡在待核对——按「未经结案进 Done」确定收尾。
 						if (!provableClosure.postDeployVerificationClosureProvableFromCurrentChecklist) {
 							markPostDeployVerificationTaskEnteredDoneWithoutProvableClosureWithinStateLock(task, {
 								workspaceId: group.workspaceId,
 								uncheckedChecklistItemsMissingClosureReason:
 									provableClosure.uncheckedChecklistItemsMissingClosureReason,
-								inFlightAuthorizationKindForDiagnostics: "门禁写下的在途授权",
+								inFlightAuthorizationKindForDiagnostics: "CLI 完成动词写下的在途完成记录",
 							});
 							continue;
 						}
-						// 授权由 CLI 完成动词发起（门禁据 CLI 在途完成记录推导）时，补完也记成「替 CLI 补完」，与改动前同一路径值。
 						const completionPath: RuntimePostDeployVerificationCompletionPath =
-							doneEntryAuthorization.postDeployVerificationCompletionPath ===
-							"kanban_cli_post_deploy_verification_completion_verb"
-								? "kanban_runtime_reconciliation_finalizing_kanban_cli_completion_authorized_but_left_in_flight"
-								: "kanban_runtime_reconciliation_finalizing_done_entry_closure_authorized_but_left_in_flight";
+							"kanban_runtime_reconciliation_finalizing_kanban_cli_completion_authorized_but_left_in_flight";
 						applyPostDeployVerificationClosureToTaskWithinStateLock(
 							task,
 							{
 								postDeployVerificationClosureOutcome: provableClosure.postDeployVerificationClosureOutcome,
 								uncheckedChecklistItemClosureReasons: provableClosure.uncheckedChecklistItemClosureReasons,
-								confirmedAcknowledgements: doneEntryAuthorization.confirmedAcknowledgements,
+								confirmedAcknowledgements: [...inFlightCompletionRecord.requiredAcknowledgements],
 								postDeployVerificationCompletionPath: completionPath,
 							},
 							{ workspaceId: group.workspaceId, nowIso: input.nowIso },
@@ -1432,75 +1751,23 @@ export async function reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcro
 							buildClosedWithinStateLock(group, task, {
 								postDeployVerificationCompletionPath: completionPath,
 								confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag:
-									doneEntryAuthorization.confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag ??
-									false,
-								confirmedAcknowledgements: [...doneEntryAuthorization.confirmedAcknowledgements],
+									readConfirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlagOfKanbanCliCompletionAuthorization(
+										kanbanCliCompletionAuthorization,
+									),
+								confirmedAcknowledgements: [...inFlightCompletionRecord.requiredAcknowledgements],
 							}),
 						);
 						continue;
 					}
-					if (currentColumn !== "trash" && isExpired(doneEntryAuthorization.expiresAtIso, nowMs)) {
-						task.doneEntryClosureAuthorizationInFlight = null;
+					if (currentColumn !== "trash" && isExpired(inFlightCompletionRecord.expiresAtIso, nowMs)) {
+						task.pendingConfirmation = null;
 					}
-				}
-				const inFlightCompletionRecord = task.pendingConfirmation;
-				const kanbanCliCompletionAuthorization =
-					inFlightCompletionRecord?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone;
-				if (!inFlightCompletionRecord || !kanbanCliCompletionAuthorization) {
-					continue;
-				}
-				if (
-					currentColumn === "trash" &&
-					isAuthorizationPastGrace(
-						kanbanCliCompletionAuthorization.authorizedAtIso,
-						KANBAN_CLI_COMPLETION_AUTHORIZED_BUT_LEFT_IN_FLIGHT_RUNTIME_FINALIZATION_GRACE_MS,
-					)
-				) {
-					const provableClosure = resolvePostDeployVerificationClosureProvableFromCurrentChecklist(
-						task,
-						kanbanCliCompletionAuthorization.uncheckedChecklistItemClosureReasons ?? [],
-					);
-					// 授权里的原因已不覆盖当前未勾项（授权后有人取消勾选 / 增项）：卡已在 Done、记录不会再按过期清，
-					// 跳过就会让任务永远卡在待核对——按「未经结案进 Done」确定收尾。
-					if (!provableClosure.postDeployVerificationClosureProvableFromCurrentChecklist) {
-						markPostDeployVerificationTaskEnteredDoneWithoutProvableClosureWithinStateLock(task, {
-							workspaceId: group.workspaceId,
-							uncheckedChecklistItemsMissingClosureReason:
-								provableClosure.uncheckedChecklistItemsMissingClosureReason,
-							inFlightAuthorizationKindForDiagnostics: "CLI 完成动词写下的在途完成记录",
-						});
-						continue;
-					}
-					const completionPath: RuntimePostDeployVerificationCompletionPath =
-						"kanban_runtime_reconciliation_finalizing_kanban_cli_completion_authorized_but_left_in_flight";
-					applyPostDeployVerificationClosureToTaskWithinStateLock(
-						task,
-						{
-							postDeployVerificationClosureOutcome: provableClosure.postDeployVerificationClosureOutcome,
-							uncheckedChecklistItemClosureReasons: provableClosure.uncheckedChecklistItemClosureReasons,
-							confirmedAcknowledgements: [...inFlightCompletionRecord.requiredAcknowledgements],
-							postDeployVerificationCompletionPath: completionPath,
-						},
-						{ workspaceId: group.workspaceId, nowIso: input.nowIso },
-					);
-					tasksClosedByRuntimeFinalizingAuthorizationsLeftInFlight.push(
-						buildClosedWithinStateLock(group, task, {
-							postDeployVerificationCompletionPath: completionPath,
-							confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag:
-								readConfirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlagOfKanbanCliCompletionAuthorization(
-									kanbanCliCompletionAuthorization,
-								),
-							confirmedAcknowledgements: [...inFlightCompletionRecord.requiredAcknowledgements],
-						}),
-					);
-					continue;
-				}
-				if (currentColumn !== "trash" && isExpired(inFlightCompletionRecord.expiresAtIso, nowMs)) {
-					task.pendingConfirmation = null;
 				}
 			}
-		}
-	});
+		},
+		undefined,
+		true,
+	);
 	for (const closedWithinStateLock of tasksClosedByRuntimeFinalizingAuthorizationsLeftInFlight) {
 		await runPostDeployVerificationClosureSideEffectsOutsideStateLock(closedWithinStateLock, input.nowIso);
 	}

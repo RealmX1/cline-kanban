@@ -31,7 +31,7 @@ import {
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import {
 	findActiveDeploymentGroupOfWorkspace,
-	readPostDeployVerificationStateCorruptionTolerant,
+	readPostDeployVerificationStateSnapshot,
 } from "../deployment/post-deploy-verification-state";
 import { readAgentRaisedPendingUserDecisions } from "../state/agent-raised-pending-user-decision-store";
 import { readExploratoryFindingEntries } from "../state/exploratory-findings-store";
@@ -346,9 +346,7 @@ export async function buildTaskLongRunningProgressSnapshot(
 					guardSourceRead("Codex 原生计划", { snapshot: null, unavailableReason: "读取 Codex 转录异常（未知）" }),
 				)
 			: Promise.resolve({ snapshot: null, unavailableReason: null }),
-		readPostDeployVerificationStateCorruptionTolerant(String(nowEpochMs)).catch(
-			guardSourceRead("部署后验证记录", null),
-		),
+		readPostDeployVerificationStateSnapshot(true).catch(guardSourceRead("部署后验证记录", null)),
 		new TaskVisualizationArtifactStore()
 			.list(deps.workspaceId, card.id)
 			.catch(guardSourceRead<TaskVisualizationArtifact[]>("任务可视化", [])),
