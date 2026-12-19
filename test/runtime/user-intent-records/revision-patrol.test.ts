@@ -13,7 +13,12 @@ import {
 	normalizeDeliveryBodyLikeParsedUtterance,
 	parseUserInputsWithSessionContextCore,
 } from "../../../src/user-intent-records/kanban-host-access";
-import { createRecordsStorage, type RecordsStorage } from "../../../src/user-intent-records/records-storage";
+import {
+	appendRecordLines,
+	createRecordsStorage,
+	type RecordsStorage,
+	recordsPaths,
+} from "../../../src/user-intent-records/records-storage";
 import { patrolDecisionRevisions } from "../../../src/user-intent-records/revision-patrol";
 import { declareTaskDecisionDependencies } from "../../../src/user-intent-records/task-decision-dependencies";
 import { writeGateMode } from "../../../src/user-intent-records/tool-call-gate";
@@ -78,6 +83,13 @@ interface FakeState {
 	sent: { text: string; idempotencyKey: string }[];
 	deliveryReport: HostMessageDeliveryReport | null;
 	sendResult: HostMessageDeliveryReport;
+	/** 对话被搬到另一份转录里接着进行时，接续的那份的内容。 */
+	continuedTranscript?: string | null;
+	mainSessionStartedAt?: number;
+	/** 这张卡的一个侧会话的转录最近改动的时间；不填表示没有侧会话。 */
+	sideSessionTranscriptModifiedAtMs?: number;
+	/** 转录文件在，但内容读不出来。 */
+	transcriptContentUnreadable?: boolean;
 }
 const ACCEPTED: HostMessageDeliveryReport = {
 	outcome: "still_queued",
@@ -115,6 +127,15 @@ function toJsonl(records: unknown[]): string {
 	return `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
 }
 
+const CONTINUED_TRANSCRIPT_PATH = "/fixture/card-continued.jsonl";
+const SIDE_TRANSCRIPT_PATH = "/fixture/card-side.jsonl";
+const SIDE_TRANSCRIPT = toJsonl([
+	userRecord("eeeeeeee-0000-4000-8000-0000000000bb", "2026-11-21T00:02:00.000Z", "侧会话里的一句话。"),
+]);
+function transcriptOf(state: FakeState, session: HostSession): string | null {
+	return session.transcriptPath === CONTINUED_TRANSCRIPT_PATH ? (state.continuedTranscript ?? null) : state.transcript;
+}
+
 function fakeHost(state: FakeState): UserIntentHostAccess {
 	const session: HostSession = {
 		workspaceId: "ws",
@@ -124,25 +145,44 @@ function fakeHost(state: FakeState): UserIntentHostAccess {
 		nativeSessionId: CARD_SESSION,
 		transcriptPath: "/fixture/card.jsonl",
 	};
+	const sideSession: HostSession = {
+		...session,
+		kanbanSessionId: "t0001-side",
+		nativeSessionId: "77777777-7777-4777-8777-777777777777",
+		transcriptPath: SIDE_TRANSCRIPT_PATH,
+	};
 	return {
 		deviceLabel: async () => "device-a",
 		listWorkspaces: async () => [{ workspaceId: "ws", repoPath: "/fixture/repo" }],
 		listTaskCards: async () => [state.card],
-		listSessions: async () => [session],
-		statTranscript: async () =>
-			state.transcript === null
-				? null
-				: { sizeBytes: state.transcript.length, modifiedAtMs: state.transcriptModifiedAtMs },
-		readTranscript: async () =>
-			state.transcript === null
+		listSessions: async () =>
+			state.sideSessionTranscriptModifiedAtMs === undefined ? [session] : [session, sideSession],
+		liveSessionStartedAt: async (_, sessionId) =>
+			sessionId === CARD.mainSessionId ? (state.mainSessionStartedAt ?? null) : null,
+		statTranscript: async (asked) => {
+			if (asked.transcriptPath === SIDE_TRANSCRIPT_PATH)
+				return { sizeBytes: SIDE_TRANSCRIPT.length, modifiedAtMs: state.sideSessionTranscriptModifiedAtMs ?? 0 };
+			const text = transcriptOf(state, asked);
+			return text === null ? null : { sizeBytes: text.length, modifiedAtMs: state.transcriptModifiedAtMs };
+		},
+		readTranscript: async (asked) => {
+			if (asked.transcriptPath === SIDE_TRANSCRIPT_PATH)
+				return {
+					status: "read",
+					jsonlText: SIDE_TRANSCRIPT,
+					sizeBytes: SIDE_TRANSCRIPT.length,
+					modifiedAtMs: state.sideSessionTranscriptModifiedAtMs ?? 0,
+				};
+			if (state.transcriptContentUnreadable) return { status: "unreadable", reason: "转录太大" };
+			const text = transcriptOf(state, asked);
+			return text === null
 				? { status: "unreadable", reason: "转录文件不在了" }
-				: {
-						status: "read",
-						jsonlText: state.transcript,
-						sizeBytes: state.transcript.length,
-						modifiedAtMs: state.transcriptModifiedAtMs,
-					},
-		followContinuation: async () => null,
+				: { status: "read", jsonlText: text, sizeBytes: text.length, modifiedAtMs: state.transcriptModifiedAtMs };
+		},
+		followContinuation: async (asked) =>
+			state.continuedTranscript && asked.transcriptPath !== CONTINUED_TRANSCRIPT_PATH
+				? { nativeSessionId: "88888888-8888-4888-8888-888888888888", transcriptPath: CONTINUED_TRANSCRIPT_PATH }
+				: null,
 		parsingVersions: () => ({ parserVersion: "p1", redactionPolicyVersion: "test" }),
 		supportsAgent: (agent) => agent === "claude",
 		parseTranscript: parseUserInputsWithSessionContextCore,
@@ -262,22 +302,34 @@ it("看板拿到对方 agent 原生的接受证据：不用在转录里找到标
 	expect(state.sent).toHaveLength(1);
 });
 
-it("对方会话不在：确实没写进去的才重发，最多再发两次，之后留一条看得见的待处理", async () => {
+it("对方会话不在：没写进去的不反复重发；它的会话有了新动静才重发，最多再发两次", async () => {
 	await dispatchThenRevise();
 	const failed: HostMessageDeliveryReport = {
 		outcome: "definitely_failed",
 		detail: "delivery_failed（no_active_terminal_session）",
 	};
 	const state = newState({ deliveryReport: failed });
-	for (let round = 0; round < 5; round += 1) {
+	// 会话一直不在：巡检多少轮都只有第一次那一发，次数不会被白白用完。
+	for (let round = 0; round < 4; round += 1) {
 		clock = new Date(clock.getTime() + 60_000);
+		await patrol(state);
+	}
+	expect(state.sent).toHaveLength(1);
+	const waiting = await patrol(state);
+	expect(waiting.changes[0]?.notification).toMatchObject({ state: "not_delivered", sendAttempts: 1 });
+	expect(waiting.openPendingItems).toHaveLength(1);
+	expect(waiting.openPendingItems[0]?.occurrenceCount).toBeGreaterThan(1);
+	// 它的会话又有了动静（转录在上次发送之后改过）：这时才重发。每次重发都要有新的动静，一共最多三次。
+	for (let round = 0; round < 4; round += 1) {
+		clock = new Date(clock.getTime() + 60_000);
+		state.transcriptModifiedAtMs = clock.getTime() - 1_000;
+		await patrol(state);
 		await patrol(state);
 	}
 	expect(state.sent.map((entry) => entry.idempotencyKey.replace(/^.*-(\d)$/u, "$1"))).toEqual(["1", "2", "3"]);
 	const report = await patrol(state);
 	expect(report.changes[0]?.notification).toMatchObject({ state: "not_delivered", sendAttempts: 3 });
-	expect(report.openPendingItems).toHaveLength(1);
-	expect(report.openPendingItems[0]?.occurrenceCount).toBeGreaterThan(1);
+	expect(report.changes[0]?.notification?.detail).toContain("不再重发");
 	// 说不准写没写进去的失败不重发，免得同一条通知出现好几次。
 	const uncertain = newState({
 		deliveryReport: {
@@ -319,13 +371,13 @@ it("没启动过的卡不发；启动之后补发。已经结束的卡不通知�
 	expect(elsewhere.openPendingItems.map((item) => item.summary)).toEqual([expect.stringContaining("本机拦不住")]);
 });
 
-it("通知的字样出现在 agent 的话里、或出现在通知创建之前，都不算读到", async () => {
+it("通知的字样只出现在 agent 的话里不算读到；发出之后对方转录读不到时写未知，不重发", async () => {
 	await dispatchThenRevise();
 	const state = newState();
 	await patrol(state);
 	const message = state.sent[0]?.text ?? "";
 	state.transcript = toJsonl([
-		userRecord("eeeeeeee-0000-4000-8000-000000000001", "2026-11-20T09:00:00.000Z", message),
+		userRecord("eeeeeeee-0000-4000-8000-000000000001", "2026-11-20T09:00:00.000Z", "开始做导出。"),
 		assistantRecord("a-1", "2026-11-21T00:01:00.000Z", message),
 	]);
 	state.transcriptModifiedAtMs = Date.parse("2026-11-21T00:01:00.000Z");
@@ -333,11 +385,61 @@ it("通知的字样出现在 agent 的话里、或出现在通知创建之前，
 	expect(report.changes[0]?.notification).toMatchObject({ state: "sent_awaiting_readback" });
 	// 对方转录读不到时写未知，不当成没送到去重发。
 	state.transcript = null;
-	state.deliveryReport = { outcome: "definitely_failed", detail: "delivery_failed（no_active_terminal_session）" };
+	state.deliveryReport = { outcome: "possibly_delivered", detail: "回执不明" };
 	const unknown = await patrol(state);
 	expect(unknown.changes[0]?.notification).toMatchObject({ state: "unknown" });
 	expect(state.sent).toHaveLength(1);
 	expect(unknown.openPendingItems[0]).toMatchObject({ confidence: "拿不准" });
+});
+
+it("发送当场失败：立刻记成没送到并落成待处理条目，不显示成「已发出」", async () => {
+	await dispatchThenRevise();
+	const refused: HostMessageDeliveryReport = { outcome: "definitely_failed", detail: "看板没有接下这条消息" };
+	const state = newState({ sendResult: refused, deliveryReport: null });
+	const first = await patrol(state);
+	expect(first.changes[0]?.notification).toMatchObject({ state: "not_delivered", sendAttempts: 1 });
+	expect(first.changes[0]?.notification?.detail).toContain("发送失败");
+	expect(first.openPendingItems).toHaveLength(1);
+	// 之后对方会话没有新动静：不重发。
+	clock = new Date(clock.getTime() + 60_000);
+	const second = await patrol(state);
+	expect(state.sent).toHaveLength(1);
+	expect(second.changes[0]?.notification).toMatchObject({ state: "not_delivered", sendAttempts: 1 });
+});
+
+it("对方的会话记录还读不到（刚启动、还没有转录）：第一次通知照样发", async () => {
+	await dispatchThenRevise();
+	const state = newState({ transcript: null });
+	const report = await patrol(state);
+	expect(state.sent).toHaveLength(1);
+	expect(report.changes[0]?.notification).toMatchObject({ sendAttempts: 1 });
+});
+
+it("几个巡检同时跑：同一次改口只有一条通知，同一次发送只算一次", async () => {
+	await dispatchThenRevise();
+	const state = newState();
+	await Promise.all([patrol(state), patrol(state), patrol(state)]);
+	// 各自都可能调了发送，但用的是同一个幂等键，看板只会投一次。
+	expect(new Set(state.sent.map((entry) => entry.idempotencyKey)).size).toBe(1);
+	const report = await patrol(state);
+	expect(report.changes).toHaveLength(1);
+	expect(report.changes[0]?.notification).toMatchObject({ sendAttempts: 1 });
+	expect(state.sent.every((entry) => entry.text === state.sent[0]?.text)).toBe(true);
+});
+
+it("通知写进了接续的那份转录、落盘时间比通知创建略早一点：都算读到", async () => {
+	await dispatchThenRevise();
+	const state = newState();
+	await patrol(state);
+	const message = state.sent[0]?.text ?? "";
+	// 对话已经搬到另一份转录里，通知进的是接续的那份。
+	state.continuedTranscript = toJsonl([
+		userRecord("eeeeeeee-0000-4000-8000-0000000000aa", "2026-11-21T00:00:30.000Z", message),
+	]);
+	// 文件系统的修改时间只精确到秒，可能显得比通知的创建时间早。
+	state.transcriptModifiedAtMs = clock.getTime() - 900;
+	const report = await patrol(state);
+	expect(report.changes[0]?.notification).toMatchObject({ state: "read_in_recipient_session" });
 });
 
 it("只看不发时什么都不写；拦截开关不在「拦」会被报出来", async () => {
@@ -350,4 +452,117 @@ it("只看不发时什么都不写；拦截开关不在「拦」会被报出来"
 	const report = await patrol(state);
 	expect(report.gateMode).toBe("record_only");
 	expect(report.openPendingItems.map((item) => item.mergeKey)).toContain("gate-mode:record_only");
+});
+
+it("发送说不准受理了没有：当场查看板的投递记录，查得到就不算失败，免得换个键重发一遍", async () => {
+	await dispatchThenRevise();
+	// 消息其实已经进了看板的队列，只是发送命令没拿到回话。
+	const uncertain: HostMessageDeliveryReport = { outcome: "unknown", detail: "看板没有回话" };
+	const state = newState({ sendResult: uncertain, deliveryReport: ACCEPTED });
+	const first = await patrol(state);
+	expect(first.changes[0]?.notification).toMatchObject({ state: "sent_awaiting_readback", sendAttempts: 1 });
+	// 之后几轮都只等，不重发。
+	for (let round = 0; round < 3; round += 1) {
+		clock = new Date(clock.getTime() + 60_000);
+		state.transcriptModifiedAtMs = clock.getTime();
+		await patrol(state);
+	}
+	expect(state.sent).toHaveLength(1);
+});
+
+it("发送说不准、看板里也确实没有这次发送的记录：当场记成没送到", async () => {
+	await dispatchThenRevise();
+	const state = newState({ sendResult: { outcome: "unknown", detail: "看板没有回话" }, deliveryReport: null });
+	const first = await patrol(state);
+	expect(first.changes[0]?.notification).toMatchObject({ state: "not_delivered", sendAttempts: 1 });
+	expect(first.openPendingItems).toHaveLength(1);
+});
+
+it("主会话一直不在、只有侧会话有动静：不算「对方现在在了」，不重发", async () => {
+	await dispatchThenRevise();
+	const failed: HostMessageDeliveryReport = {
+		outcome: "definitely_failed",
+		detail: "delivery_failed（no_active_terminal_session）",
+	};
+	const state = newState({ deliveryReport: failed, sideSessionTranscriptModifiedAtMs: clock.getTime() });
+	for (let round = 0; round < 4; round += 1) {
+		clock = new Date(clock.getTime() + 60_000);
+		state.sideSessionTranscriptModifiedAtMs = clock.getTime();
+		await patrol(state);
+	}
+	expect(state.sent).toHaveLength(1);
+	// 看板记着主会话的进程在了（刚重新启动、还没写过转录）：这时重发。
+	state.mainSessionStartedAt = clock.getTime();
+	clock = new Date(clock.getTime() + 60_000);
+	await patrol(state);
+	expect(state.sent).toHaveLength(2);
+});
+
+it("看板说送达了、对方的转录在却读不出内容：写未知，不说成「读不到这条通知」", async () => {
+	await dispatchThenRevise();
+	const state = newState();
+	await patrol(state);
+	state.deliveryReport = { outcome: "reported_delivered", detail: "delivered" };
+	state.transcriptContentUnreadable = true;
+	state.transcriptModifiedAtMs = clock.getTime() + 1_000;
+	clock = new Date(clock.getTime() + 60_000);
+	const report = await patrol(state);
+	expect(report.changes[0]?.notification).toMatchObject({ state: "unknown" });
+	expect(state.sent).toHaveLength(1);
+});
+
+it("「查不出来而拦住」的待处理条目：最近一天不再发生之后自动关闭", async () => {
+	await dispatchThenRevise();
+	const state = newState();
+	await appendRecordLines(recordsPaths.gateVerdicts(directory), [
+		{
+			v: 1,
+			recordType: "gate_verdict",
+			at: clock.toISOString(),
+			taskId: "t0001",
+			commandKind: "commit",
+			mode: "block",
+			outcome: "blocked",
+			blockReason: "depended_decision_state_unknown",
+			pendingReferences: [],
+			elapsedMs: 3,
+			error: "依据登记的记录里有读不懂的行",
+		},
+	]);
+	const reported = await patrol(state);
+	expect(reported.openPendingItems.map((item) => item.mergeKey)).toContain("gate-unknown-state-blocks");
+	clock = new Date(clock.getTime() + 50 * 60 * 60_000);
+	const later = await patrol(state);
+	expect(later.openPendingItems.map((item) => item.mergeKey)).not.toContain("gate-unknown-state-blocks");
+});
+
+it("主会话转录缺失时，侧会话可读不能证明没到。明确失败后，主会话重启就能重发一次", async () => {
+	await dispatchThenRevise();
+	const state = newState({
+		transcript: null,
+		sideSessionTranscriptModifiedAtMs: clock.getTime(),
+		mainSessionStartedAt: clock.getTime() - 1,
+	});
+	await patrol(state);
+	state.deliveryReport = { outcome: "reported_delivered", detail: "delivered" };
+	expect((await patrol(state)).changes[0]?.notification?.state).toBe("unknown");
+	state.deliveryReport = { outcome: "definitely_failed", detail: "failed" };
+	expect((await patrol(state)).changes[0]?.notification?.state).toBe("not_delivered");
+	expect(state.sent).toHaveLength(1);
+	clock = new Date(clock.getTime() + 60_000);
+	state.mainSessionStartedAt = clock.getTime() - 1;
+	await patrol(state);
+	await patrol(state);
+	expect(state.sent).toHaveLength(2);
+});
+
+it("主会话一直在线但发送被拒，同一次启动不会消耗重发机会", async () => {
+	await dispatchThenRevise();
+	const state = newState({
+		mainSessionStartedAt: clock.getTime() - 1,
+		sendResult: { outcome: "definitely_failed", detail: "发送失败" },
+		deliveryReport: null,
+	});
+	for (let round = 0; round < 4; round += 1) await patrol(state);
+	expect(state.sent).toHaveLength(1);
 });

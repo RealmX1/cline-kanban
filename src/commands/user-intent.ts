@@ -14,6 +14,7 @@ import {
 	type DecisionQuote,
 	type DecisionStrength,
 	type DecisionVersionView,
+	findUndistilledUtterances,
 	loadDecisionLedger,
 	parseDecisionReference,
 	proposeDecision,
@@ -34,19 +35,28 @@ import { rejectFreeTextCarryingQuotaInformation } from "../user-intent-records/q
 import {
 	createRecordsStorage,
 	ensureRecordsRoot,
+	isPlainRecord,
 	type RecordsStorage,
+	readJsonFileIfPresent,
 	readRecordLines,
 	recordsPaths,
 	resolveUserIntentRecordsRootDirectory,
+	USER_INTENT_RECORDS_FORMAT_VERSION,
 } from "../user-intent-records/records-storage";
-import { type PatrolReport, patrolDecisionRevisions } from "../user-intent-records/revision-patrol";
+import {
+	type PatrolReport,
+	patrolDecisionRevisions,
+	resolveDependentCardStandings,
+} from "../user-intent-records/revision-patrol";
 import {
 	answerDecisionChange,
 	answerWhoDependsOnDecision,
 	DECISION_CHANGE_ANSWERS,
 	declareTaskDecisionDependencies,
+	describeUtteranceQuoteDependency,
 	findPendingDecisionChanges,
 	loadTaskDecisionDependencies,
+	prepareTaskUtteranceQuoteDependencies,
 } from "../user-intent-records/task-decision-dependencies";
 import {
 	evaluateToolCallGate,
@@ -72,6 +82,7 @@ import {
 	loadUtteranceIndex,
 	searchUtterances,
 	type UtteranceRecord,
+	userWrittenWholeText,
 	verifyQuoteAgainstUtterance,
 } from "../user-intent-records/utterance-index";
 import { createRuntimeTrpcClient, printJson, sendTaskMessageCommand, toTaskMessageCommandResult } from "./task";
@@ -82,8 +93,24 @@ const NOTIFICATION_MAX_WAIT_FOR_AGENT_IDLE_MS = 6 * 60 * 60_000;
 // 命令行有硬超时，收录的时间预算不能超过这个数；没追平就再跑一次，每次都会接着上次往下看。
 const MAXIMUM_COLLECTION_TIME_BUDGET_MS = 25_000;
 
-function openStorage(): RecordsStorage {
-	return createRecordsStorage(resolveUserIntentRecordsRootDirectory(process.env));
+/**
+ * 每条命令都先核对记录目录的格式版本：以后格式升级了，旧命令不能硬读硬写。
+ * 会写记录的命令顺带建目录、收紧权限、写下格式版本；只读的命令（查询、只看不发的巡检）什么都不建不改，
+ * 目录还不存在时照常回答「查不到」。
+ */
+async function openStorage(access: "read_write" | "read_only" = "read_write"): Promise<RecordsStorage> {
+	const storage = createRecordsStorage(resolveUserIntentRecordsRootDirectory(process.env));
+	if (access === "read_write") {
+		await ensureRecordsRoot(storage);
+		return storage;
+	}
+	const existing = await readJsonFileIfPresent(recordsPaths.formatVersion(storage.rootDirectory));
+	const found = existing === null ? null : isPlainRecord(existing) ? existing.formatVersion : undefined;
+	if (found !== null && found !== USER_INTENT_RECORDS_FORMAT_VERSION)
+		throw new Error(
+			`原话与决定的存储格式版本是 ${String(found)}，本程序只认 ${USER_INTENT_RECORDS_FORMAT_VERSION}：${storage.rootDirectory}`,
+		);
+	return storage;
 }
 
 function describeNativeAcceptance(
@@ -127,7 +154,8 @@ function createHost(): UserIntentHostAccess {
 					nativeAcceptance: describeNativeAcceptance(result.native_acceptance),
 				};
 			} catch (error) {
-				return { outcome: "definitely_failed", detail: `看板没有受理：${toErrorMessage(error)}` };
+				// 抛错不说明消息没进队列（可能已经登记、只是回执没读到）。按说不准报，巡检会当场去查投递记录。
+				return { outcome: "unknown", detail: `看板没有回话：${toErrorMessage(error)}` };
 			}
 		},
 	});
@@ -156,6 +184,12 @@ async function runUserIntentCommand(options: { json?: boolean }, handler: () => 
 		else process.stderr.write(`没有做成（${code}）：${toErrorMessage(error)}\n`);
 		process.exitCode = 1;
 	}
+}
+
+/** 会落盘、以后查得出来的备注（关闭说明、改开关的原因）同样不能带额度信息。 */
+function requireFreeTextWithoutQuotaInformation(text: string): void {
+	const rejection = rejectFreeTextCarryingQuotaInformation(text, createHost().rejectTextCarryingQuotaInformation);
+	if (rejection) throw new UserIntentRecordsError("content_rejected", rejection);
 }
 
 function collectRepeatable(value: string, previous: string[]): string[] {
@@ -218,6 +252,72 @@ async function collectBeforeReading(
 	return await collectUtterances({ storage, host, timeBudgetMs: clampTimeBudget(options.timeBudgetMs) });
 }
 
+const DEFAULT_UNDISTILLED_UTTERANCES_SHOWN = 5;
+
+/** 查询决定的命令共用的选项：先收录一遍，结果末尾附上还没提炼的最新原话。 */
+function addDecisionQueryOptions(command: Command): Command {
+	return command
+		.option("--no-collect", "Skip the collection pass.")
+		.option("--time-budget-ms <ms>", "Collection time budget.")
+		.option(
+			"--undistilled-limit <n>",
+			`How many of the newest not-yet-distilled utterances to append (default ${DEFAULT_UNDISTILLED_UTTERANCES_SHOWN}; 0 to omit).`,
+		);
+}
+
+interface DecisionQueryOptions {
+	collect?: boolean;
+	timeBudgetMs?: string;
+	undistilledLimit?: string;
+	json?: boolean;
+}
+
+/**
+ * 查询决定前先做一次增量收录，再找出还没提炼成决定的最新原话。
+ * 用户刚改口、还没人登记新版本时，台账仍答「仍是当前版本」；这段是唯一的提醒。
+ */
+async function readDecisionQueryContext(storage: RecordsStorage, options: DecisionQueryOptions) {
+	// 参数写错要报错，不能和「收录失败」混在一起被吞掉。
+	if (options.collect !== false) clampTimeBudget(options.timeBudgetMs);
+	let collectionFailure: string | null = null;
+	const collection = await collectBeforeReading(storage, createHost(), options).catch((error: unknown) => {
+		collectionFailure = toErrorMessage(error);
+		return null;
+	});
+	const index = await loadUtteranceIndex(storage);
+	const limit =
+		options.undistilledLimit === undefined ? DEFAULT_UNDISTILLED_UTTERANCES_SHOWN : Number(options.undistilledLimit);
+	if (!Number.isInteger(limit) || limit < 0) throw new Error("--undistilled-limit 要是不小于 0 的整数。");
+	const undistilled = await findUndistilledUtterances(storage, index.utterances, limit);
+	const lines: string[] = [];
+	if (collection === null && options.collect !== false)
+		lines.push("【注意】这次没能先收录最新的原话，下面的结果可能不含刚说的话。");
+	else if (collection) lines.push(...describeCollection(collection));
+	const tail: string[] = [];
+	if (undistilled.total > 0 && limit > 0)
+		tail.push(
+			"",
+			`还没提炼成决定的原话有 ${undistilled.total} 条，最新的 ${undistilled.latest.length} 条如下。它们可能改了上面的决定，采用前先读：`,
+			...undistilled.latest.map(describeUtterance),
+		);
+	else if (undistilled.total > 0) tail.push("", `还没提炼成决定的原话有 ${undistilled.total} 条。`);
+	return {
+		utterances: index.utterances,
+		headLines: lines,
+		tailLines: tail,
+		undistilledJson: { total: undistilled.total, latest: undistilled.latest },
+		// 程序调用方靠它分清「没有新原话」和「没收录成、没追平」：后两种情况下结果可能不含刚说的话。
+		collectionJson: {
+			attempted: options.collect !== false,
+			caughtUp: collection ? collection.caughtUp : false,
+			sessionsNotCaughtUp: collection ? collection.sessionsNotCaughtUp : null,
+			sessionsNotRead: collection?.notRead.length ?? null,
+			workspacesNotListed: collection?.workspacesNotListed.map((entry) => entry.workspaceId) ?? null,
+			failure: collectionFailure,
+		},
+	};
+}
+
 function describeUtterance(utterance: UtteranceRecord): string {
 	const flags: string[] = [utterance.channel];
 	if (utterance.kind === "option_answer") flags.push("选项作答");
@@ -271,7 +371,12 @@ async function readQuotes(options: QuoteOptions, utterances: readonly UtteranceR
 	for (const reference of options.quoteWhole) {
 		const utterance = findUtteranceByReference(utterances, reference);
 		if (!utterance) throw new UserIntentRecordsError("utterance_not_in_index", `原话索引里没有这条：${reference}`);
-		quotes.push({ source: "utterance_index", utteranceId: utterance.utteranceId, quoteText: utterance.text });
+		// 整条＝用户在这条消息里写的全部；消息里夹着的程序片段不算，带着它核不过。
+		quotes.push({
+			source: "utterance_index",
+			utteranceId: utterance.utteranceId,
+			quoteText: userWrittenWholeText(utterance),
+		});
 	}
 	for (const entry of options.quote) {
 		const separator = entry.indexOf("=");
@@ -337,6 +442,14 @@ const NOTIFICATION_STATE_LABELS = {
 	unknown: "未知",
 } as const;
 
+const DEPENDENT_CARD_STANDING_LABELS = {
+	in_flight: "在途",
+	done: "卡已结束",
+	not_on_board: "卡已不在看板上",
+	on_other_device: "执行在别的设备上",
+	unknown: "现在的状态查不到",
+} as const;
+
 const CARD_STANDING_LABELS = {
 	in_flight: "在途",
 	done: "卡已结束，不通知",
@@ -378,51 +491,71 @@ export function registerUserIntentCommand(program: Command): void {
 		)
 		.option("--time-budget-ms <ms>", `Time budget (max ${MAXIMUM_COLLECTION_TIME_BUDGET_MS}).`)
 		.option("--transcript <path>", "Also collect this transcript file, even if Kanban never registered it.")
-		.option("--agent <agent>", "Agent of --transcript: claude or codex.")
+		// 不叫 --agent：顶层命令有一个同名的旧兼容选项，会把它吃掉，子命令永远拿不到值。
+		.option("--transcript-agent <agent>", "Agent of --transcript: claude or codex.")
 		.option("--json", "Print structured output.")
-		.action(async (options: { timeBudgetMs?: string; transcript?: string; agent?: string; json?: boolean }) => {
-			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				const host = createHost();
-				if (options.transcript && !options.agent) throw new Error("--transcript 要同时给 --agent。");
-				let additionalSessions: Parameters<typeof collectUtterances>[0]["additionalSessions"];
-				if (options.transcript && options.agent) {
-					const jsonlText = await readFile(options.transcript, "utf8");
-					const parsed = host.parseTranscript(options.agent, jsonlText, options.transcript);
-					if (!parsed?.nativeSessionId)
-						throw new UserIntentRecordsError(
-							"transcript_not_recognized",
-							"认不出这份转录：要么不是这种 agent 的转录，要么里面没写会话 ID。",
-						);
-					additionalSessions = [
-						{
+		.action(
+			async (rawOptions: {
+				timeBudgetMs?: string;
+				transcript?: string;
+				transcriptAgent?: string;
+				json?: boolean;
+			}) => {
+				const options = { ...rawOptions, agent: rawOptions.transcriptAgent };
+				await runUserIntentCommand(options, async () => {
+					const storage = await openStorage();
+					const host = createHost();
+					if (options.transcript && !options.agent)
+						throw new Error("--transcript 要同时给 --transcript-agent（claude 或 codex）。");
+					let additionalSessions: Parameters<typeof collectUtterances>[0]["additionalSessions"];
+					if (options.transcript && options.agent) {
+						// 经宿主的读取器读：Codex 的转录可能已经压缩成 .jsonl.zst。
+						const read = await host.readTranscript({
 							workspaceId: null,
 							kanbanSessionId: null,
 							task: null,
 							agent: options.agent,
-							nativeSessionId: parsed.nativeSessionId,
+							nativeSessionId: "",
 							transcriptPath: options.transcript,
-						},
-					];
-				}
-				const report = await collectUtterances({
-					storage,
-					host,
-					timeBudgetMs: clampTimeBudget(options.timeBudgetMs),
-					additionalSessions,
+						});
+						if (read.status !== "read")
+							throw new UserIntentRecordsError("transcript_unreadable", `读不到这份转录：${read.reason}`);
+						const parsed = host.parseTranscript(options.agent, read.jsonlText, options.transcript);
+						if (!parsed?.nativeSessionId)
+							throw new UserIntentRecordsError(
+								"transcript_not_recognized",
+								"认不出这份转录：要么不是这种 agent 的转录，要么里面没写会话 ID。",
+							);
+						additionalSessions = [
+							{
+								workspaceId: null,
+								kanbanSessionId: null,
+								task: null,
+								agent: options.agent,
+								nativeSessionId: parsed.nativeSessionId,
+								transcriptPath: options.transcript,
+							},
+						];
+					}
+					const report = await collectUtterances({
+						storage,
+						host,
+						timeBudgetMs: clampTimeBudget(options.timeBudgetMs),
+						additionalSessions,
+					});
+					return {
+						json: { report },
+						text: [
+							...describeCollection(report),
+							`看了 ${report.sessionsLookedAt} 个会话（共知道 ${report.sessionsKnown} 个）：新收 ${report.utterancesAdded} 条，重新分类 ${report.utterancesReclassified} 条，撤销 ${report.utterancesRetracted} 条。`,
+							report.notRead.length > 0
+								? `有 ${report.notRead.length} 个会话没读到，用 kanban user-intent coverage 看是哪些、为什么。`
+								: "这次看的会话都读到了。",
+						].join("\n"),
+					};
 				});
-				return {
-					json: { report },
-					text: [
-						...describeCollection(report),
-						`看了 ${report.sessionsLookedAt} 个会话（共知道 ${report.sessionsKnown} 个）：新收 ${report.utterancesAdded} 条，重新分类 ${report.utterancesReclassified} 条，撤销 ${report.utterancesRetracted} 条。`,
-						report.notRead.length > 0
-							? `有 ${report.notRead.length} 个会话没读到，用 kanban user-intent coverage 看是哪些、为什么。`
-							: "这次看的会话都读到了。",
-					].join("\n"),
-				};
-			});
-		});
+			},
+		);
 
 	userIntent
 		.command("coverage")
@@ -431,7 +564,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { all?: boolean; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const coverage = await readUtteranceCoverage(openStorage());
+				const coverage = await readUtteranceCoverage(await openStorage("read_only"));
 				const sessions = Object.values(coverage.sessions);
 				const counts = new Map<string, number>();
 				for (const session of sessions) counts.set(session.status, (counts.get(session.status) ?? 0) + 1);
@@ -486,7 +619,7 @@ export function registerUserIntentCommand(program: Command): void {
 				json?: boolean;
 			}) => {
 				await runUserIntentCommand(options, async () => {
-					const storage = openStorage();
+					const storage = await openStorage(options.collect === false ? "read_only" : "read_write");
 					const collection = await collectBeforeReading(storage, createHost(), options);
 					const index = await loadUtteranceIndex(storage);
 					const results = searchUtterances(index.utterances, {
@@ -533,7 +666,7 @@ export function registerUserIntentCommand(program: Command): void {
 				json?: boolean;
 			}) => {
 				await runUserIntentCommand(options, async () => {
-					const storage = openStorage();
+					const storage = await openStorage(options.collect === false ? "read_only" : "read_write");
 					const collection = await collectBeforeReading(storage, createHost(), options);
 					const index = await loadUtteranceIndex(storage);
 					const quoteText = await readTextOption(options.quote, options.quoteFile, "quote");
@@ -629,7 +762,7 @@ export function registerUserIntentCommand(program: Command): void {
 			),
 	).action(async (options: ProposalOptions) => {
 		await runUserIntentCommand(options, async () => {
-			const storage = openStorage();
+			const storage = await openStorage();
 			const host = createHost();
 			const proposal = await readProposal(options, storage, host);
 			const reference = await proposeDecision(storage, proposal.utterances, proposal.input);
@@ -664,7 +797,7 @@ export function registerUserIntentCommand(program: Command): void {
 		await runUserIntentCommand(options, async () => {
 			if (options.reason !== "changed" && options.reason !== "corrected")
 				throw new Error("--reason 只能是 changed 或 corrected。");
-			const storage = openStorage();
+			const storage = await openStorage();
 			const host = createHost();
 			const proposal = await readProposal(options, storage, host);
 			const reference = await reviseDecision(storage, proposal.utterances, {
@@ -709,7 +842,7 @@ export function registerUserIntentCommand(program: Command): void {
 				await runUserIntentCommand(options, async () => {
 					const reference = parseDecisionReference(options.reference);
 					if (!reference) throw new Error("引用要写全，形如 D-7k2m@2。");
-					const storage = openStorage();
+					const storage = await openStorage();
 					const host = createHost();
 					const collection = await collectBeforeReading(storage, host, options);
 					const index = await loadUtteranceIndex(storage);
@@ -722,20 +855,32 @@ export function registerUserIntentCommand(program: Command): void {
 					// 用户打字回的话确认的是什么，由程序到转录里找它回答的那条 agent 消息，不听调用方转述。
 					let repliedToAssistantMessage: { messageId: string; text: string } | null = null;
 					if (utterance.kind !== "option_answer") {
-						const jsonlText = await readFile(utterance.transcript.path, "utf8").catch(() => null);
-						repliedToAssistantMessage = jsonlText
-							? host.findAssistantTextBeforeUserMessage(
-									utterance.agent,
-									jsonlText,
-									utterance.transcript.path,
-									utterance.messageId,
-								)
-							: null;
+						// 经宿主的读取器读（Codex 的转录可能已压缩或搬走）。读不到要明说，不能报成「那条消息里没有这个引用」。
+						const read = await host.readTranscript({
+							workspaceId: utterance.kanbanTask?.workspaceId ?? null,
+							kanbanSessionId: utterance.kanbanTask?.conversationSessionId ?? null,
+							task: null,
+							agent: utterance.agent,
+							nativeSessionId: utterance.nativeSessionId,
+							transcriptPath: utterance.transcript.path,
+						});
+						if (read.status !== "read")
+							throw new UserIntentRecordsError(
+								"transcript_unreadable",
+								`读不到这句话所在的转录（${read.reason}），没法核对它回答的是哪条消息。`,
+							);
+						repliedToAssistantMessage = host.findAssistantTextBeforeUserMessage(
+							utterance.agent,
+							read.jsonlText,
+							utterance.transcript.path,
+							utterance.messageId,
+						);
 					}
 					await confirmDecisionVersion(storage, index.utterances, {
 						reference,
 						utteranceId: utterance.utteranceId,
-						quoteText: options.quote ?? utterance.text,
+						quoteText: options.quote ?? userWrittenWholeText(utterance),
+						rejectFreeText: host.rejectTextCarryingQuotaInformation,
 						repliedToAssistantMessage,
 						recordedBy: recordedByInvokingSession(),
 					});
@@ -775,7 +920,7 @@ export function registerUserIntentCommand(program: Command): void {
 				json?: boolean;
 			}) => {
 				await runUserIntentCommand(options, async () => {
-					const storage = openStorage();
+					const storage = await openStorage();
 					const host = createHost();
 					const collection = await collectBeforeReading(storage, host, options);
 					const index = await loadUtteranceIndex(storage);
@@ -788,7 +933,8 @@ export function registerUserIntentCommand(program: Command): void {
 					await withdrawDecision(storage, index.utterances, {
 						decisionId: options.decision.trim(),
 						utteranceId: utterance.utteranceId,
-						quoteText: options.quote ?? utterance.text,
+						quoteText: options.quote ?? userWrittenWholeText(utterance),
+						rejectFreeText: host.rejectTextCarryingQuotaInformation,
 						recordedBy: recordedByInvokingSession(),
 					});
 					const patrolLines = await patrolAfterDecisionChange(storage, host);
@@ -805,17 +951,17 @@ export function registerUserIntentCommand(program: Command): void {
 			},
 		);
 
-	decision
-		.command("standing")
+	addDecisionQueryOptions(decision.command("standing"))
 		.description(
 			"Does this reference still stand? Answers: current, superseded (and by what), withdrawn, or no such decision.",
 		)
 		.argument("<reference>", "Full reference, e.g. D-7k2m@2.")
 		.option("--json", "Print structured output.")
-		.action(async (reference: string, options: { json?: boolean }) => {
+		.action(async (reference: string, options: DecisionQueryOptions) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				const ledger = await loadDecisionLedger(storage, (await loadUtteranceIndex(storage)).utterances);
+				const storage = await openStorage(options.collect === false ? "read_only" : "read_write");
+				const context = await readDecisionQueryContext(storage, options);
+				const ledger = await loadDecisionLedger(storage, context.utterances);
 				const standing = answerDecisionReferenceStanding(ledger, reference);
 				const text =
 					standing.answer === "仍是当前版本"
@@ -825,52 +971,77 @@ export function registerUserIntentCommand(program: Command): void {
 							: standing.answer === "已撤回"
 								? `${standing.reference}：已撤回`
 								: `查不到：${standing.detail}`;
-				return { json: { standing }, text };
+				return {
+					json: { standing, undistilledUtterances: context.undistilledJson, collection: context.collectionJson },
+					text: [...context.headLines, text, ...context.tailLines].join("\n"),
+				};
 			});
 		});
 
-	decision
-		.command("show")
+	addDecisionQueryOptions(decision.command("show"))
 		.description("Show a decision: current text, status, the user's words it rests on and where they were said.")
 		.argument("<id>", "Decision id, e.g. D-7k2m.")
 		.option("--history", "Also show earlier versions.")
 		.option("--json", "Print structured output.")
-		.action(async (id: string, options: { history?: boolean; json?: boolean }) => {
+		.action(async (id: string, options: DecisionQueryOptions & { history?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				const ledger = await loadDecisionLedger(storage, (await loadUtteranceIndex(storage)).utterances);
+				const storage = await openStorage(options.collect === false ? "read_only" : "read_write");
+				const context = await readDecisionQueryContext(storage, options);
+				const ledger = await loadDecisionLedger(storage, context.utterances);
 				const decisionId = parseDecisionReference(id)?.decisionId ?? id.trim();
 				const answer = answerCurrentDecision(ledger, decisionId);
-				if (!answer) return { json: { found: false }, text: `查不到：没有编号 ${decisionId}。`, exitCode: 2 };
+				if (!answer)
+					return {
+						json: {
+							found: false,
+							undistilledUtterances: context.undistilledJson,
+							collection: context.collectionJson,
+						},
+						text: [...context.headLines, `查不到：没有编号 ${decisionId}。`, ...context.tailLines].join("\n"),
+						exitCode: 2,
+					};
 				const versions = options.history ? [...answer.decision.versions].reverse() : [answer.current];
 				return {
-					json: { found: true, decision: answer.decision },
+					json: {
+						found: true,
+						decision: answer.decision,
+						undistilledUtterances: context.undistilledJson,
+						collection: context.collectionJson,
+					},
 					text: [
+						...context.headLines,
 						...(answer.decision.withdrawal
 							? [`${decisionId} 已撤回：${answer.decision.withdrawal.quote.sourceQuote}`]
 							: []),
 						...versions.flatMap(describeVersion),
+						...context.tailLines,
 					].join("\n"),
 				};
 			});
 		});
 
-	decision
-		.command("list")
+	addDecisionQueryOptions(decision.command("list"))
 		.description("List decisions with their current version and status.")
 		.option("--status <status>", "Only this status: 未核对 | 有效 | 已被取代 | 已撤回.")
 		.option("--json", "Print structured output.")
-		.action(async (options: { status?: string; json?: boolean }) => {
+		.action(async (options: DecisionQueryOptions & { status?: string }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				const ledger = await loadDecisionLedger(storage, (await loadUtteranceIndex(storage)).utterances);
+				const storage = await openStorage(options.collect === false ? "read_only" : "read_write");
+				const context = await readDecisionQueryContext(storage, options);
+				const ledger = await loadDecisionLedger(storage, context.utterances);
 				const rows = ledger.decisions.flatMap((entry) => {
 					const current = entry.versions[entry.currentVersion - 1];
 					return current && (!options.status || current.status === options.status) ? [current] : [];
 				});
 				return {
-					json: { decisions: rows, skippedChangeRecordCount: ledger.skippedChangeRecordCount },
+					json: {
+						decisions: rows,
+						skippedChangeRecordCount: ledger.skippedChangeRecordCount,
+						undistilledUtterances: context.undistilledJson,
+						collection: context.collectionJson,
+					},
 					text: [
+						...context.headLines,
 						...(ledger.skippedChangeRecordCount > 0
 							? [`【注意】变更记录里有 ${ledger.skippedChangeRecordCount} 行读不懂，没有算进来。`]
 							: []),
@@ -882,33 +1053,51 @@ export function registerUserIntentCommand(program: Command): void {
 											`${row.reference}　${row.status}　${DECISION_STRENGTH_LABELS[row.strength]}　${row.content.replace(/\s+/gu, " ").slice(0, 80)}`,
 									)
 									.join("\n"),
+						...context.tailLines,
 					].join("\n"),
 				};
 			});
 		});
 
-	decision
-		.command("dependents")
+	addDecisionQueryOptions(decision.command("dependents"))
 		.description("Which tasks depend on this decision, and on which version.")
 		.argument("<id>", "Decision id.")
 		.option("--json", "Print structured output.")
-		.action(async (id: string, options: { json?: boolean }) => {
+		.action(async (id: string, options: DecisionQueryOptions) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
+				const storage = await openStorage(options.collect === false ? "read_only" : "read_write");
+				const context = await readDecisionQueryContext(storage, options);
 				const decisionId = parseDecisionReference(id)?.decisionId ?? id.trim();
 				const dependencies = await loadTaskDecisionDependencies(storage);
-				const dependents = answerWhoDependsOnDecision(dependencies.dependencies, decisionId);
+				const registered = answerWhoDependsOnDecision(dependencies.dependencies, decisionId);
+				// 在途与否对着看板现查：登记是历史，卡可能早就结束或删掉了。
+				const standings = await resolveDependentCardStandings(
+					createHost(),
+					registered.map((dependent) => dependent.task),
+				);
+				const dependents = registered.map((dependent, index) => ({
+					...dependent,
+					cardStanding: standings[index] ?? "unknown",
+				}));
 				return {
-					json: { decisionId, dependents },
-					text:
+					json: {
+						decisionId,
+						dependents,
+						undistilledUtterances: context.undistilledJson,
+						collection: context.collectionJson,
+					},
+					text: [
+						...context.headLines,
 						dependents.length === 0
 							? `查不到：没有卡登记过依据 ${decisionId}。`
 							: dependents
 									.map(
 										(dependent) =>
-											`卡 ${dependent.task.taskId}（项目 ${dependent.task.workspaceId}）依据 ${decisionId}@${dependent.version}`,
+											`卡 ${dependent.task.taskId}（项目 ${dependent.task.workspaceId}，${DEPENDENT_CARD_STANDING_LABELS[dependent.cardStanding]}）依据 ${decisionId}@${dependent.version}`,
 									)
 									.join("\n"),
+						...context.tailLines,
+					].join("\n"),
 				};
 			});
 		});
@@ -919,8 +1108,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				await ensureRecordsRoot(storage);
+				const storage = await openStorage();
 				const ledger = await rebuildDecisionLedgerFile(storage, (await loadUtteranceIndex(storage)).utterances);
 				return {
 					json: {
@@ -939,30 +1127,138 @@ export function registerUserIntentCommand(program: Command): void {
 		.description(
 			"Record which decisions a task is being done under. Register before dispatching the task; references must be current.",
 		)
-		.requiredOption("--on <references>", "Comma-separated full references, e.g. D-7k2m@2,D-3xq8@1.")
+		.option("--on <references>", "Comma-separated full references, e.g. D-7k2m@2,D-3xq8@1.")
+		.option(
+			"--on-utterance <reference[=text]>",
+			"A requirement with no decision behind it: quote the user's words directly (whole utterance, or a piece after '='). Repeatable.",
+			collectRepeatable,
+			[],
+		)
+		.option("--hide-quotes", "Verify the quoted words as usual but never display their text.")
 		.option("--task-id <id>", "The task; defaults to the invoking task.")
 		.option("--project-path <path>", "The task's project, when the id alone is ambiguous.")
 		.option("--json", "Print structured output.")
-		.action(async (options: { on: string; taskId?: string; projectPath?: string; json?: boolean }) => {
+		.action(
+			async (options: {
+				on?: string;
+				onUtterance: string[];
+				hideQuotes?: boolean;
+				taskId?: string;
+				projectPath?: string;
+				json?: boolean;
+			}) => {
+				await runUserIntentCommand(options, async () => {
+					const storage = await openStorage();
+					const host = createHost();
+					const { card } = await resolveTaskCard(host, options);
+					const task = { workspaceId: card.workspaceId, taskId: card.taskId, taskCreatedAt: card.taskCreatedAt };
+					const references = (options.on ?? "")
+						.split(",")
+						.map((reference) => reference.trim())
+						.filter(Boolean);
+					if (references.length === 0 && options.onUtterance.length === 0)
+						throw new Error("要给 --on（决定的引用）或 --on-utterance（用户原话），至少一个。");
+					// 没有对应决定的要求登记成原话引文，不硬凑一条决定。先核验引文，再写任何东西。
+					let quotedWords: string[] = [];
+					let writeQuotedWords: () => Promise<void> = async () => {};
+					if (options.onUtterance.length > 0) {
+						await collectBeforeReading(storage, host, {}).catch(() => null);
+						const index = await loadUtteranceIndex(storage);
+						const quotes = options.onUtterance.map((entry) => {
+							const separator = entry.indexOf("=");
+							const reference = separator > 0 ? entry.slice(0, separator) : entry;
+							const utterance = findUtteranceByReference(index.utterances, reference);
+							if (!utterance)
+								throw new UserIntentRecordsError("utterance_not_in_index", `原话索引里没有这条：${reference}`);
+							return {
+								utteranceId: utterance.utteranceId,
+								quoteText: separator > 0 ? entry.slice(separator + 1) : userWrittenWholeText(utterance),
+								hidden: options.hideQuotes === true,
+							};
+						});
+						// 这里只核验，不写；决定那一半也通过之后再一起落盘，免得一半写进去、一半失败。
+						const prepared = prepareTaskUtteranceQuoteDependencies(
+							storage,
+							index.utterances,
+							task,
+							quotes,
+							(text) => rejectFreeTextCarryingQuotaInformation(text, host.rejectTextCarryingQuotaInformation),
+						);
+						quotedWords = prepared.shown;
+						writeQuotedWords = prepared.write;
+					}
+					// 能不能当依据只看版本是不是当前的，不需要原话索引。
+					const declared =
+						references.length > 0
+							? await declareTaskDecisionDependencies(
+									storage,
+									async () => await loadDecisionLedger(storage, []),
+									task,
+									references,
+								)
+							: [];
+					await writeQuotedWords();
+					return {
+						json: { taskId: card.taskId, dependsOn: declared, dependsOnUtterances: quotedWords },
+						text: [
+							...(declared.length > 0
+								? [
+										`卡 ${card.taskId} 的依据已登记：${declared.join("、")}。这些决定出新版本或被撤回时，它的提交、推送、公开交回和本机部署会被拦下，直到它答复。`,
+									]
+								: []),
+							...(quotedWords.length > 0
+								? [
+										`卡 ${card.taskId} 依据的原话已登记（原话不会变，不参与拦截）：`,
+										...quotedWords.map((line) => `  ${line}`),
+									]
+								: []),
+						].join("\n"),
+					};
+				});
+			},
+		);
+
+	userIntent
+		.command("dependencies")
+		.description(
+			"What a task is being done under: the decisions (and whether they still stand) and the quoted words.",
+		)
+		.option("--task-id <id>", "The task; defaults to the invoking task.")
+		.option("--project-path <path>", "The task's project, when the id alone is ambiguous.")
+		.option("--json", "Print structured output.")
+		.action(async (options: { taskId?: string; projectPath?: string; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				await ensureRecordsRoot(storage);
+				const storage = await openStorage("read_only");
 				const { card } = await resolveTaskCard(createHost(), options);
-				const references = options.on
-					.split(",")
-					.map((reference) => reference.trim())
-					.filter(Boolean);
-				// 能不能当依据只看版本是不是当前的，不需要原话索引。
-				const ledger = await loadDecisionLedger(storage, []);
-				const declared = await declareTaskDecisionDependencies(
-					storage,
-					ledger,
-					{ workspaceId: card.workspaceId, taskId: card.taskId, taskCreatedAt: card.taskCreatedAt },
-					references,
-				);
+				const ofThisCard = <T extends { task: { taskId: string; taskCreatedAt: number } }>(entry: T) =>
+					entry.task.taskId === card.taskId && entry.task.taskCreatedAt === card.taskCreatedAt;
+				const index = await loadUtteranceIndex(storage);
+				const ledger = await loadDecisionLedger(storage, index.utterances);
+				const loaded = await loadTaskDecisionDependencies(storage);
+				const decisions = loaded.dependencies.filter(ofThisCard).map((dependency) => {
+					const reference = `${dependency.decisionId}@${dependency.version}`;
+					return { reference, standing: answerDecisionReferenceStanding(ledger, reference) };
+				});
+				const quotes = loaded.quoteDependencies
+					.filter(ofThisCard)
+					.map((dependency) => describeUtteranceQuoteDependency(dependency, index.utterances));
 				return {
-					json: { taskId: card.taskId, dependsOn: declared },
-					text: `卡 ${card.taskId} 的依据已登记：${declared.join("、")}。这些决定出新版本或被撤回时，它的提交、推送、公开交回和本机部署会被拦下，直到它答复。`,
+					json: { taskId: card.taskId, decisions, quotedWords: quotes },
+					text:
+						decisions.length === 0 && quotes.length === 0
+							? `查不到：卡 ${card.taskId} 没有登记过依据。`
+							: [
+									...decisions.map(({ reference, standing }) =>
+										standing.answer === "已被取代"
+											? `${reference}：已被 ${standing.currentReference} 取代，待这张卡答复`
+											: standing.answer === "已撤回"
+												? `${reference}：已撤回，待这张卡答复`
+												: standing.answer === "仍是当前版本"
+													? `${reference}：仍是当前版本（状态：${standing.status}）`
+													: `${reference}：查不到这条决定`,
+									),
+									...quotes.map((line) => `原话：${line}`),
+								].join("\n"),
 				};
 			});
 		});
@@ -995,7 +1291,7 @@ export function registerUserIntentCommand(program: Command): void {
 				await runUserIntentCommand(options, async () => {
 					if (!(DECISION_CHANGE_ANSWERS as readonly string[]).includes(options.answer))
 						throw new Error(`--answer 只能是：${DECISION_CHANGE_ANSWERS.join("、")}`);
-					const storage = openStorage();
+					const storage = await openStorage();
 					const host = createHost();
 					const { card } = await resolveTaskCard(host, options);
 					const rejection = rejectFreeTextCarryingQuotaInformation(
@@ -1032,8 +1328,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { dryRun?: boolean; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				await ensureRecordsRoot(storage);
+				const storage = await openStorage(options.dryRun ? "read_only" : "read_write");
 				const report = await patrolDecisionRevisions({
 					storage,
 					host: createHost(),
@@ -1051,7 +1346,9 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { all?: boolean; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const items = (await loadPendingItems(openStorage())).filter((item) => options.all || !item.closure);
+				const items = (await loadPendingItems(await openStorage("read_only"))).filter(
+					(item) => options.all || !item.closure,
+				);
 				return {
 					json: { items },
 					text: items.length === 0 ? "没有待处理的条目。" : items.flatMap(describePendingItem).join("\n"),
@@ -1069,7 +1366,8 @@ export function registerUserIntentCommand(program: Command): void {
 			await runUserIntentCommand(options, async () => {
 				if (!(PENDING_ITEM_CLOSURE_BASES as readonly string[]).includes(options.basis))
 					throw new Error(`--basis 只能是：${PENDING_ITEM_CLOSURE_BASES.join("、")}`);
-				const storage = openStorage();
+				const storage = await openStorage();
+				requireFreeTextWithoutQuotaInformation(options.note);
 				if (!(await loadPendingItems(storage)).some((item) => item.itemId === options.item && !item.closure))
 					throw new UserIntentRecordsError("no_such_open_item", `没有这条未关闭的条目：${options.item}`);
 				await closePendingItem(storage, {
@@ -1092,7 +1390,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { limit: string; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
+				const storage = await openStorage("read_only");
 				const mode = await readGateMode(storage.rootDirectory);
 				const read = await readRecordLines(recordsPaths.gateVerdicts(storage.rootDirectory));
 				const recent = read.records.slice(-(Number(options.limit) || 20));
@@ -1120,8 +1418,8 @@ export function registerUserIntentCommand(program: Command): void {
 		.action(async (mode: string, options: { reason: string; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
 				if (!(GATE_MODES as readonly string[]).includes(mode)) throw new Error(`只能是：${GATE_MODES.join("、")}`);
-				const storage = openStorage();
-				await ensureRecordsRoot(storage);
+				const storage = await openStorage();
+				requireFreeTextWithoutQuotaInformation(options.reason);
 				await writeGateMode(
 					storage.rootDirectory,
 					mode as GateMode,
@@ -1144,7 +1442,7 @@ export function registerUserIntentCommand(program: Command): void {
 			await runUserIntentCommand(options, async () => {
 				if (!(GATED_COMMAND_KINDS as readonly string[]).includes(options.kind))
 					throw new Error(`--kind 只能是：${GATED_COMMAND_KINDS.join("、")}`);
-				const storage = openStorage();
+				const storage = await openStorage("read_only");
 				const host = createHost();
 				const taskId = options.taskId?.trim() || process.env.KANBAN_TASK_ID?.trim() || null;
 				const verdict = await evaluateToolCallGate({
@@ -1178,7 +1476,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { failWhenAny?: boolean; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
+				const storage = await openStorage("read_only");
 				const host = createHost();
 				const ledger = await loadDecisionLedger(storage, []);
 				const dependencies = await loadTaskDecisionDependencies(storage);
@@ -1229,8 +1527,7 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const storage = openStorage();
-				await ensureRecordsRoot(storage);
+				const storage = await openStorage("read_only");
 				const index = await loadUtteranceIndex(storage);
 				const ledger = await loadDecisionLedger(storage, index.utterances);
 				const dependencies = await loadTaskDecisionDependencies(storage);

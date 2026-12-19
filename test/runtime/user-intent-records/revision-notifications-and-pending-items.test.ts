@@ -141,7 +141,7 @@ it("对方会话不在时不发；读不到对方转录的写未知，不算通�
 	expect(
 		decideNotificationPatrolStep(
 			attempts(1),
-			observe({ markerInRecipientSession: "unknown", lastDeliveryOutcome: "definitely_failed" }),
+			observe({ markerInRecipientSession: "unknown", lastDeliveryOutcome: "reported_delivered" }),
 		),
 	).toMatchObject({ state: "unknown", action: "none" });
 });

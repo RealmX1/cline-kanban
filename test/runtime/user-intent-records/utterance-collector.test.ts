@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -13,7 +13,11 @@ import {
 	normalizeDeliveryBodyLikeParsedUtterance,
 	parseUserInputsWithSessionContextCore,
 } from "../../../src/user-intent-records/kanban-host-access";
-import { createRecordsStorage, type RecordsStorage } from "../../../src/user-intent-records/records-storage";
+import {
+	createRecordsStorage,
+	type RecordsStorage,
+	recordsPaths,
+} from "../../../src/user-intent-records/records-storage";
 import { collectUtterances, readUtteranceCoverage } from "../../../src/user-intent-records/utterance-collector";
 import { loadUtteranceIndex, verifyQuoteAgainstUtterance } from "../../../src/user-intent-records/utterance-index";
 
@@ -30,6 +34,16 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	await rm(directory, { recursive: true, force: true });
+});
+
+it("读索引不创建目录，也不改变已有目录的权限", async () => {
+	const path = recordsPaths.utteranceDirectory(directory);
+	expect((await loadUtteranceIndex(storage)).utterances).toEqual([]);
+	await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+	await mkdir(path, { mode: 0o500 });
+	const before = await stat(path);
+	expect((await loadUtteranceIndex(storage)).utterances).toEqual([]);
+	expect((await stat(path)).mode).toBe(before.mode);
 });
 
 const WORKSPACE = { workspaceId: "ws", repoPath: "/fixture/repo" };
@@ -187,6 +201,7 @@ function fakeHost(state: FakeHostState): UserIntentHostAccess {
 		listWorkspaces: async () => [WORKSPACE],
 		listTaskCards: async () => [CARD],
 		listSessions: async () => state.sessions,
+		liveSessionStartedAt: async () => null,
 		statTranscript: async (session) => {
 			const transcript = state.transcripts.get(session.transcriptPath ?? "");
 			return transcript && "text" in transcript
@@ -519,4 +534,105 @@ it("对话被搬到另一份转录里接着进行时，接续的那份也收", a
 	const report = await collect(state);
 	expect(report).toMatchObject({ sessionsLookedAt: 2, utterancesAdded: 7 });
 	expect((await utterancesByText()).get("搬走之后说的话。")?.kanbanTask).toMatchObject({ taskId: "t0001" });
+});
+
+it("来源会话早就收过、之后才出现分叉会话：副本里的程序消息照样对着来源会话的登记排除", async () => {
+	const forkSessionId = "77777777-7777-4777-8777-777777777777";
+	const state = newState();
+	// 第一轮只有主会话。
+	await collect(state);
+	expect((await utterancesByText()).has(PROGRAM_QUEUED_MESSAGE)).toBe(false);
+	// 之后才分叉出一个侧会话：带着主会话的历史副本（含那条程序消息），主会话的转录没有再变。
+	state.sessions = [
+		mainSession(),
+		mainSession({
+			kanbanSessionId: "t0001-fork",
+			nativeSessionId: forkSessionId,
+			transcriptPath: "/fixture/fork.jsonl",
+		}),
+	];
+	state.deliveries = [
+		...MAIN_DELIVERIES,
+		deliveryRecord({
+			kanbanSessionId: "t0001-fork",
+			messageType: "session_startup",
+			text: "分叉之后的开场。",
+			registeredAt: "2026-11-20T10:30:00.000Z",
+		}),
+	];
+	state.transcripts.set("/fixture/fork.jsonl", {
+		text: toJsonl([
+			userRecord(
+				"aaaaaaaa-0000-4000-8000-000000000002",
+				forkSessionId,
+				"2026-11-20T10:01:00.000Z",
+				"表名改用复数。",
+			),
+			assistantRecord("f-1", "2026-11-20T10:01:05.000Z"),
+			queuedCommand(
+				"aaaaaaaa-0000-4000-8000-000000000004",
+				forkSessionId,
+				"2026-11-20T10:01:20.000Z",
+				PROGRAM_QUEUED_MESSAGE,
+			),
+			assistantRecord("f-2", "2026-11-20T10:01:30.000Z"),
+			userRecord(
+				"cccccccc-0000-4000-8000-000000000001",
+				forkSessionId,
+				"2026-11-20T11:00:00.000Z",
+				"分叉之后才说的话。",
+			),
+		]),
+		modifiedAtMs: 500,
+	});
+	state.transcriptReads = [];
+	await collect(state);
+	// 主会话没变，不重读；但它名下的登记拿来对了。
+	expect(state.transcriptReads).toEqual(["/fixture/fork.jsonl"]);
+	const byText = await utterancesByText();
+	expect(byText.has(PROGRAM_QUEUED_MESSAGE)).toBe(false);
+	expect(byText.has("分叉之后才说的话。")).toBe(true);
+	expect((await readUtteranceCoverage(storage)).sessions[`claude:${forkSessionId}`]?.excludedCounts).toMatchObject({
+		carried_over_from_other_session: 1,
+	});
+});
+
+it("对话搬走之后，新消息只写进接续的那份：原来那份没变，接续的那份照样接着收", async () => {
+	const continuedSessionId = "88888888-8888-4888-8888-888888888888";
+	const state = newState();
+	state.continuations.set("/fixture/main.jsonl", {
+		nativeSessionId: continuedSessionId,
+		transcriptPath: "/fixture/continued.jsonl",
+	});
+	const firstMessage = userRecord(
+		"dddddddd-0000-4000-8000-000000000001",
+		continuedSessionId,
+		"2026-11-20T12:00:00.000Z",
+		"搬走之后说的话。",
+	);
+	state.transcripts.set("/fixture/continued.jsonl", { text: toJsonl([firstMessage]), modifiedAtMs: 3000 });
+	await collect(state);
+	// 看板登记的还是原来那个会话；之后的消息只进接续的那份。
+	state.transcripts.set("/fixture/continued.jsonl", {
+		text: toJsonl([
+			firstMessage,
+			assistantRecord("c-1", "2026-11-20T12:00:05.000Z"),
+			userRecord(
+				"dddddddd-0000-4000-8000-000000000002",
+				continuedSessionId,
+				"2026-11-20T12:10:00.000Z",
+				"搬走之后又说的一句。",
+			),
+		]),
+		modifiedAtMs: 4000,
+	});
+	state.transcriptReads = [];
+	const report = await collect(state);
+	expect(state.transcriptReads).toEqual(["/fixture/continued.jsonl"]);
+	expect(report).toMatchObject({ utterancesAdded: 1 });
+	expect((await utterancesByText()).has("搬走之后又说的一句。")).toBe(true);
+	// 都没变时，两份都不重读。
+	state.transcriptReads = [];
+	await collect(state);
+	expect(state.transcriptReads).toEqual([]);
 });

@@ -1,6 +1,9 @@
 import { expect, it } from "vitest";
 import { parseTranscriptToSessionExtractionTrace } from "../../../src/agent-session-history/session-context-core-transcript-bridge";
-import { parseUserInputsWithSessionContextCore } from "../../../src/user-intent-records/kanban-host-access";
+import {
+	findAssistantTextBeforeUserMessageWithSessionContextCore,
+	parseUserInputsWithSessionContextCore,
+} from "../../../src/user-intent-records/kanban-host-access";
 
 function toJsonl(records: unknown[]): string {
 	return `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
@@ -110,4 +113,39 @@ it("经 Claude 原生收件箱送达的程序消息来源是 peer：两种落盘
 	expect(inputs?.inputs.map((input) => (input.kind === "prompt" ? input.text : input.kind))).toEqual([
 		"先把迁移脚本的草稿写出来。",
 	]);
+});
+
+it("用户回的是紧挨在前的那一条 agent 的话：更早提到某条决定的那条不算，中间隔着别的用户消息也不算", () => {
+	const user = (uuid: string, timestamp: string, content: string) => ({
+		type: "user",
+		uuid,
+		sessionId: SESSION_ID,
+		isSidechain: false,
+		promptSource: "typed",
+		origin: { kind: "human" },
+		timestamp,
+		message: { role: "user", content },
+	});
+	const assistant = (uuid: string, timestamp: string, text: string) => ({
+		type: "assistant",
+		uuid,
+		timestamp,
+		message: { id: `msg_${uuid}`, content: [{ type: "text", text }] },
+	});
+	const transcript = toJsonl([
+		user("11111111-0000-4000-8000-000000000001", "2026-11-20T10:00:00Z", "开始吧。"),
+		assistant("a-1", "2026-11-20T10:00:05Z", "D-7k2m@1 是导出用流式，这条我先记下。"),
+		assistant("a-2", "2026-11-20T10:00:10Z", "另外一件事：现在把旧表删掉，可以吗？"),
+		user("11111111-0000-4000-8000-000000000002", "2026-11-20T10:01:00Z", "可"),
+		assistant("a-3", "2026-11-20T10:01:05Z", "D-7k2m@1 按这样做，可以吗？"),
+		user("11111111-0000-4000-8000-000000000003", "2026-11-20T10:02:00Z", "等一下，先说说日志。"),
+		user("11111111-0000-4000-8000-000000000004", "2026-11-20T10:02:30Z", "可"),
+	]);
+	const before = (messageId: string) =>
+		findAssistantTextBeforeUserMessageWithSessionContextCore("claude", transcript, "/fixture/t.jsonl", messageId);
+	// 第一个「可」回答的是删旧表，不是更早那条里提到的决定。
+	expect(before("11111111-0000-4000-8000-000000000002")?.text).toBe("另外一件事：现在把旧表删掉，可以吗？");
+	expect(before("11111111-0000-4000-8000-000000000003")?.text).toBe("D-7k2m@1 按这样做，可以吗？");
+	// 第二个「可」前面隔着用户自己的另一条消息：说不清回答的是哪条，不给。
+	expect(before("11111111-0000-4000-8000-000000000004")).toBeNull();
 });

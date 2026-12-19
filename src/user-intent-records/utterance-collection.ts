@@ -6,10 +6,11 @@ import {
 	sha256Hex,
 	type UtteranceRecord,
 	type UtteranceSpan,
+	userWrittenWholeText,
 } from "./utterance-index";
 
 /** 分类规则的版本。规则变了就加一，收录器会把所有会话重看一遍。 */
-export const UTTERANCE_CLASSIFIER_VERSION = 3;
+export const UTTERANCE_CLASSIFIER_VERSION = 5;
 
 export interface ParsedInputSegment {
 	origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";
@@ -39,6 +40,13 @@ export type ParsedUserInput =
 			messageId: string;
 			utteredAt: string | null;
 			question: { text: string; header: string | null; options: string[]; selected: string[]; note: string | null };
+			/**
+			 * 作答是包在一条用户消息里送进来的（Codex 的异步提问）时，那条消息的原文。
+			 * 同样的包装谁都能发，所以要拿它去对投递登记；同步提问的作答没有这层，为 null 或不填。
+			 */
+			wrapperText?: string | null;
+			/** 包在消息里的作答，同一份转录里找不找得到它回答的那次提问。同步提问恒为 true 或不填。 */
+			questionCallFound?: boolean;
 			startLine: number;
 	  };
 
@@ -70,6 +78,11 @@ export interface SessionClassificationContext {
 	nativeSessionId: string;
 	transcriptPath: string;
 	kanbanTask: UtteranceRecord["kanbanTask"];
+	/**
+	 * 是不是看板起的会话。卡被删掉之后 `kanbanTask` 为空，但它仍是看板会话，
+	 * 「早于投递登记、来历说不清的不收」照样适用。不填时按有没有所属卡判断。
+	 */
+	isKanbanSession?: boolean;
 	deliveries: readonly DeliveryRecordForClassification[];
 	/**
 	 * 同一个项目里别的会话的投递登记，按整条正文索引。分叉出来的会话（侧会话、换过的主会话）带着来源会话的历史副本，
@@ -99,6 +112,7 @@ export const UTTERANCE_EXCLUSION_REASONS = [
 	"matched_program_delivery",
 	"carried_over_from_other_session",
 	"task_created_by_agent",
+	"option_answer_without_question",
 	"origin_unknown_before_delivery_registry",
 	"contains_quota_information",
 	"empty",
@@ -261,6 +275,25 @@ function isBeforeDeliveryRegistry(messageAt: string | null, earliestRegisteredAt
 	return Date.parse(messageAt) < Date.parse(earliestRegisteredAt);
 }
 
+/** 整条消息是不是程序投递的：对着本会话的登记，以及别的会话带过来的副本。 */
+function isProgramDeliveredWholeMessage(
+	text: string,
+	utteredAt: string | null,
+	context: SessionClassificationContext,
+): boolean {
+	const trimmed = text.trim();
+	for (const delivery of context.deliveries) {
+		if (!isWithinDeliveryWindow(utteredAt, delivery.registeredAt)) continue;
+		if (delivery.normalizedBody !== trimmed) continue;
+		if (rangeKindOfDelivery(delivery, context.taskCreatedByHumanUser) === "program_delivered") return true;
+	}
+	for (const delivery of context.otherSessionDeliveriesByBody?.get(trimmed) ?? []) {
+		if (!mayBeCarriedOverCopy(utteredAt, context.sessionStartedAt ?? null, delivery)) continue;
+		if (rangeKindOfOtherSessionDelivery(delivery) === "program_delivered") return true;
+	}
+	return false;
+}
+
 export function classifySessionUserInputs(
 	inputs: readonly ParsedUserInput[],
 	context: SessionClassificationContext,
@@ -299,7 +332,32 @@ export function classifySessionUserInputs(
 				exclude("empty");
 				continue;
 			}
-			if (context.rejectUtteranceText(`${input.question.text}\n${text}`)) {
+			if (input.questionCallFound === false) {
+				// 只有包装、找不到对应的提问：同形的文字程序转发、历史材料里都可能出现，不能当用户选过。
+				exclude("option_answer_without_question");
+				continue;
+			}
+			if (input.wrapperText && isProgramDeliveredWholeMessage(input.wrapperText, input.utteredAt, context)) {
+				exclude("matched_program_delivery");
+				continue;
+			}
+			// 题头和没选的选项也要过：查询会把整道题带出来。
+			const everythingShown = [
+				input.question.text,
+				input.question.header ?? "",
+				...input.question.options,
+				text,
+			].join("\n");
+			// 扫描器只查主题词附近的数字。长选项可能把答案挤出范围，逐个与题面和题头配对。
+			const responses = [...input.question.options, ...input.question.selected, input.question.note ?? ""];
+			const questionParts = [input.question.text, input.question.header ?? ""].filter(Boolean);
+			if (
+				context.rejectUtteranceText(everythingShown) ||
+				context.rejectUtteranceText(everythingShown.replace(/[\r\n]+/gu, " ")) ||
+				questionParts.some((part) =>
+					responses.some((answer) => context.rejectUtteranceText(`${part} ${answer}`.replace(/[\r\n]+/gu, " "))),
+				)
+			) {
 				exclude("contains_quota_information");
 				continue;
 			}
@@ -372,14 +430,19 @@ export function classifySessionUserInputs(
 			!matchedDelivery &&
 			(context.harnessMarksPastedContent ? !hasTextOutside(text, spans, "pasted_or_composed") : true);
 		if (
-			context.kanbanTask &&
+			(context.isKanbanSession ?? context.kanbanTask !== null) &&
 			everythingIsUnattributedPaste &&
 			isBeforeDeliveryRegistry(input.utteredAt, context.earliestDeliveryRegisteredAt)
 		) {
 			exclude("origin_unknown_before_delivery_registry");
 			continue;
 		}
-		if (context.rejectUtteranceText(text)) {
+		// 去掉程序片段后形成的整句也能当引文，必须按最终文字再查一次。
+		if (
+			context.rejectUtteranceText(text) ||
+			(spans.some((span) => span.kind === "program_delivered") &&
+				context.rejectUtteranceText(userWrittenWholeText({ text, spans })))
+		) {
 			exclude("contains_quota_information");
 			continue;
 		}

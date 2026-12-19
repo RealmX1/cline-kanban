@@ -106,8 +106,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "556405c825af76dda2123a90525b21da426b182c2bf79b415f5c89c0d708e7be",
-		"compatibleChangeReason": "这个格式还没有随任何版本发布，不存在旧版本的读写方。这次只增不改：收录统计多一种排除原因，决定的引文多一个可选的隐藏标记。"
+		"shapeSha256": "a6f6cf2dffa34b38d3cccc4fa6daf2f67251cdcc0b0ffa61b343f3785dd88bc3",
+		"compatibleChangeReason": "格式尚未发布、真实存储从未写入；本次只新增可选字段与记录类型（原话引文依据、覆盖记录的接续转录、裁决记录的拦住原因、锁文件 token），旧记录照常读"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

@@ -2,6 +2,7 @@
 // 台账是重放它的结果，删掉可以重建，编号和版本不变。约定见 docs/user-utterances-and-decision-ledger.md。
 import { randomInt } from "node:crypto";
 import { z } from "zod";
+import { NEUTRAL_WORDING_HINT } from "./quota-status-talk";
 import {
 	appendRecordLines,
 	type RecordsStorage,
@@ -260,6 +261,52 @@ function viewQuote(quote: DecisionQuote, utterances: readonly UtteranceRecord[])
  * 重放变更记录得到台账。引文在这里对着原话索引重新核验，所以一条原话后来被判定不是用户亲手输入、
  * 从索引撤销之后，靠它才「有效」的决定会回到「未核对」。
  */
+/**
+ * 哪些决定有一次新版本或撤回的记录没被采信（跳号、重号、读不懂），而且之后没有再出过被采信的版本。
+ * 这些决定现在的版本说不准。给拦截用：依据它们的卡按拦住处理，直到有人重新修订一次。
+ * 看不出属于哪条决定的记录单独计数。确认记录不影响版本，不算。
+ */
+export function findDecisionsWithUnappliedChange(changeRecords: readonly Record<string, unknown>[]): {
+	decisionIds: Set<string>;
+	unattributableRecordCount: number;
+} {
+	const versionCounts = new Map<string, number>();
+	const withdrawn = new Set<string>();
+	const decisionIds = new Set<string>();
+	let unattributableRecordCount = 0;
+	for (const raw of changeRecords) {
+		const parsed = decisionChangeRecordSchema.safeParse(raw);
+		if (!parsed.success) {
+			if (raw.recordType === "decision_confirmation") continue;
+			if (typeof raw.decisionId !== "string" || !DECISION_ID_PATTERN.test(raw.decisionId))
+				unattributableRecordCount += 1;
+			else if (!withdrawn.has(raw.decisionId)) decisionIds.add(raw.decisionId);
+			continue;
+		}
+		const record = parsed.data;
+		const count = versionCounts.get(record.decisionId) ?? 0;
+		if (record.recordType === "decision_version") {
+			// 撤回是终态，之后的冲突版本不能让已撤回的决定重新变成状态未知。
+			if (withdrawn.has(record.decisionId)) continue;
+			if (record.version !== count + 1) {
+				decisionIds.add(record.decisionId);
+				continue;
+			}
+			versionCounts.set(record.decisionId, count + 1);
+			decisionIds.delete(record.decisionId);
+		} else if (record.recordType === "decision_withdrawal") {
+			// 撤回了两遍不算：结果一样。撤回一条不存在的决定算。
+			if (withdrawn.has(record.decisionId)) continue;
+			if (count === 0) decisionIds.add(record.decisionId);
+			else {
+				withdrawn.add(record.decisionId);
+				decisionIds.delete(record.decisionId);
+			}
+		}
+	}
+	return { decisionIds, unattributableRecordCount };
+}
+
 export function projectDecisionLedger(
 	changeRecords: readonly Record<string, unknown>[],
 	utterances: readonly UtteranceRecord[],
@@ -388,7 +435,13 @@ function resolveVersionStatus(input: {
 		return { status: "有效", statusBasis: "内容就是用户键入的整条原话" };
 	if (verifiedQuotes.some((quote) => quote.selectedOptions?.some((option) => option.trim() === content)))
 		return { status: "有效", statusBasis: "内容就是用户亲自选的选项" };
-	const verifiedConfirmations = input.confirmations.filter((confirmation) => confirmation.quote.verified);
+	// 重放时再把一道关：截出来的半句、粘贴来的话不算确认（登记时已拒绝，这里防的是记录被改过或规则变严之前写下的）。
+	const verifiedConfirmations = input.confirmations.filter(
+		(confirmation) =>
+			confirmation.quote.verified &&
+			confirmation.quote.isWholeUtterance &&
+			(confirmation.quote.grade === "typed" || confirmation.quote.selectedOptions !== null),
+	);
 	if (verifiedConfirmations.some((confirmation) => confirmation.sharedWithOtherDecisionCount === 0))
 		return { status: "有效", statusBasis: "有一条用户确认，回答的正是这个引用" };
 	if (verifiedConfirmations.length > 0)
@@ -405,8 +458,77 @@ export async function loadDecisionLedger(
 	return { ...ledger, skippedChangeRecordCount: ledger.skippedChangeRecordCount + read.unreadableLineCount };
 }
 
+export interface UndistilledUtterances {
+	/** 还没提炼的原话一共多少条（不含谈额度状况、不输出的那些）。 */
+	total: number;
+	/** 其中最新的几条，新的在前。 */
+	latest: UtteranceRecord[];
+}
+
+/**
+ * 还没提炼成决定的最新原话。每个会话各有一条提炼水位：这个会话里被决定引用过的最晚那句话。
+ * 水位之后说的话还没有人看过要不要出新版本，查询决定时要一并带上：用户刚改口、还没人登记时，
+ * 台账答「仍是当前版本」，只有这些话能提醒调用方。
+ */
+export async function findUndistilledUtterances(
+	storage: RecordsStorage,
+	utterances: readonly UtteranceRecord[],
+	limit: number,
+): Promise<UndistilledUtterances> {
+	const read = await readRecordLines(recordsPaths.decisionChanges(storage.rootDirectory));
+	const quotedUtteranceIds = new Set<string>();
+	for (const raw of read.records) {
+		const parsed = decisionChangeRecordSchema.safeParse(raw);
+		if (!parsed.success) continue;
+		const quotes = parsed.data.recordType === "decision_version" ? parsed.data.quotes : [parsed.data.quote];
+		for (const quote of quotes) {
+			if (quote.source !== "utterance_index") continue;
+			quotedUtteranceIds.add(
+				findUtteranceByReference(utterances, quote.utteranceId)?.utteranceId ?? quote.utteranceId,
+			);
+		}
+	}
+	const sessionKeyOf = (utterance: UtteranceRecord) => `${utterance.agent}:${utterance.nativeSessionId}`;
+	// 时间按数值比：同一时刻有的带毫秒、有的不带，按字符串比会排错先后。
+	const timeOf = (utterance: UtteranceRecord): number | null => {
+		const parsed = utterance.utteredAt ? Date.parse(utterance.utteredAt) : Number.NaN;
+		return Number.isFinite(parsed) ? parsed : null;
+	};
+	const watermarkBySession = new Map<string, number>();
+	for (const utterance of utterances) {
+		const time = timeOf(utterance);
+		if (!quotedUtteranceIds.has(utterance.utteranceId) || time === null) continue;
+		const key = sessionKeyOf(utterance);
+		const watermark = watermarkBySession.get(key);
+		if (watermark === undefined || time > watermark) watermarkBySession.set(key, time);
+	}
+	const undistilled = utterances.filter((utterance) => {
+		if (quotedUtteranceIds.has(utterance.utteranceId) || isUtteranceWithheldFromOutput(utterance)) return false;
+		const watermark = watermarkBySession.get(sessionKeyOf(utterance));
+		const time = timeOf(utterance);
+		// 没有时间的话排不了先后，按没提炼算。与水位同一时刻、自己没被引用的也算：
+		// 一次作答拆出的几道题时间相同，引用了第一道不等于看过第二道。
+		return watermark === undefined || time === null || time >= watermark;
+	});
+	undistilled.sort((left, right) => (timeOf(right) ?? 0) - (timeOf(left) ?? 0));
+	return { total: undistilled.length, latest: undistilled.slice(0, Math.max(0, limit)) };
+}
+
 /** 把台账写成一份可读的文件。它只是重放结果，任何时候删掉都可以用这个函数重建。 */
+/**
+ * 从变更记录重建可读的台账文件。在变更记录的写锁里做：不加锁的话，它读到旧记录、别的进程写了新版本并重建、
+ * 它最后才写文件，台账文件就退回旧的了（变更记录本身不受影响）。
+ */
 export async function rebuildDecisionLedgerFile(
+	storage: RecordsStorage,
+	utterances: readonly UtteranceRecord[],
+): Promise<DecisionLedger> {
+	return await storage.withFileLock(recordsPaths.decisionChanges(storage.rootDirectory), async () =>
+		rebuildDecisionLedgerFileWhileHoldingLock(storage, utterances),
+	);
+}
+
+async function rebuildDecisionLedgerFileWhileHoldingLock(
 	storage: RecordsStorage,
 	utterances: readonly UtteranceRecord[],
 ): Promise<DecisionLedger> {
@@ -426,15 +548,56 @@ function generateDecisionId(usedIds: ReadonlySet<string>): string {
 	throw new UserIntentRecordsError("decision_id_space_exhausted", "四位决定编号发不出新的了。");
 }
 
-function requireVerifiedQuotes(quotes: readonly DecisionQuote[], utterances: readonly UtteranceRecord[]): void {
-	for (const quote of quotes) {
-		if (quote.source !== "utterance_index") continue;
-		const view = viewQuote(quote, utterances);
+/**
+ * 核验引文，并把出处换成索引里那条原话的完整编号再落盘。
+ * 调用方可以只给消息号；不归一化的话，同一句话在两条记录里写法不同，
+ * 「同一句话不能确认多条决定」就对不上，以后索引里出现同名的短号时重建也会找错。
+ */
+function requireVerifiedQuotes<Quote extends DecisionQuote>(
+	quotes: readonly Quote[],
+	utterances: readonly UtteranceRecord[],
+	/**
+	 * 出自谈额度状况的原话、又没要求隐藏的引文怎么办。提议和修订时拒绝并提示（登记的人还要另想内容的措辞）；
+	 * 确认和撤回时直接按隐藏记：这两种只是在引用用户的话，不能因为用户同一句里顺带提了额度就确认不了、撤回不了。
+	 */
+	whenQuoteMustBeHidden: "reject" | "hide" = "reject",
+	rejectFreeText?: FreeTextRejectionCheck,
+): Quote[] {
+	return quotes.map((quote) => {
+		if (quote.source !== "utterance_index") return quote;
+		// 旧索引的文字可能没按当前规则扫描过，确认和撤回要核对最终引文。
+		const checked = rejectFreeText?.(quote.quoteText) ? { ...quote, hidden: true as const } : quote;
+		const view = viewQuote(checked, utterances);
 		if (!view.verified)
 			throw new UserIntentRecordsError(
 				"quote_not_verified",
 				`引文核验不通过（${view.unverifiedReason}）：${quote.utteranceId} 「${view.hidden ? HIDDEN_QUOTE_PLACEHOLDER : quote.quoteText}」`,
 			);
+		// 出自谈额度状况的原话的引文显示时一律隐藏；登记时没要求隐藏的直接拒绝，免得登记的人以为它会显示。
+		const mustBeHidden = view.hidden && quote.hidden !== true;
+		if (mustBeHidden && whenQuoteMustBeHidden === "reject")
+			throw new UserIntentRecordsError(
+				"content_rejected",
+				`这段引文出自一条谈到额度或用量状况的原话，不能显示。${NEUTRAL_WORDING_HINT}`,
+			);
+		const utterance = findUtteranceByReference(utterances, quote.utteranceId);
+		return {
+			...quote,
+			...(utterance ? { utteranceId: utterance.utteranceId } : {}),
+			...(mustBeHidden ? { hidden: true as const } : {}),
+		};
+	});
+}
+
+/** 文字里有没有逐字出现这个引用。`D-7k2m@1` 不能被 `D-7k2m@10` 里的前缀冒充。 */
+export function textMentionsDecisionReference(text: string, referenceText: string): boolean {
+	let from = 0;
+	for (;;) {
+		const at = text.indexOf(referenceText, from);
+		if (at === -1) return false;
+		const next = text.charAt(at + referenceText.length);
+		if (!/[0-9]/u.test(next)) return true;
+		from = at + 1;
 	}
 }
 
@@ -451,9 +614,10 @@ async function appendDecisionChange<T>(
 		for (const record of read.records) if (typeof record.decisionId === "string") usedIds.add(record.decisionId);
 		const built = build(projectDecisionLedger(read.records, utterances), usedIds);
 		await appendRecordLines(changesPath, [built.record]);
+		// 可读的台账文件在同一把锁里重建：放到锁外的话，先写完记录的进程可能后写文件，把较新的台账盖成旧的。
+		await rebuildDecisionLedgerFileWhileHoldingLock(storage, utterances);
 		return built.result;
 	});
-	await rebuildDecisionLedgerFile(storage, utterances);
 	return result;
 }
 
@@ -501,7 +665,7 @@ export async function proposeDecision(
 	input: ProposeDecisionInput,
 ): Promise<DecisionReference> {
 	requireProposalShape(input);
-	requireVerifiedQuotes(input.quotes, utterances);
+	const quotes = requireVerifiedQuotes(input.quotes, utterances);
 	return await appendDecisionChange(storage, utterances, (_ledger, usedIds) => {
 		const decisionId = generateDecisionId(usedIds);
 		return {
@@ -512,7 +676,7 @@ export async function proposeDecision(
 				version: 1,
 				content: input.content.trim(),
 				strength: input.strength,
-				quotes: [...input.quotes],
+				quotes,
 				reason: "first_issue",
 				recordedBy: input.recordedBy,
 				recordedAt: storage.now().toISOString(),
@@ -529,7 +693,7 @@ export async function reviseDecision(
 	input: ProposeDecisionInput & { decisionId: string; reason: "user_changed_decision" | "user_corrected_meaning" },
 ): Promise<DecisionReference> {
 	requireProposalShape(input);
-	requireVerifiedQuotes(input.quotes, utterances);
+	const quotes = requireVerifiedQuotes(input.quotes, utterances);
 	return await appendDecisionChange(storage, utterances, (ledger) => {
 		const decision = requireDecision(ledger, input.decisionId);
 		const version = decision.currentVersion + 1;
@@ -541,7 +705,7 @@ export async function reviseDecision(
 				version,
 				content: input.content.trim(),
 				strength: input.strength,
-				quotes: [...input.quotes],
+				quotes,
 				reason: input.reason,
 				recordedBy: input.recordedBy,
 				recordedAt: storage.now().toISOString(),
@@ -564,26 +728,45 @@ export async function confirmDecisionVersion(
 		reference: DecisionReference;
 		utteranceId: string;
 		quoteText: string;
+		rejectFreeText?: FreeTextRejectionCheck;
 		repliedToAssistantMessage: { messageId: string; text: string } | null;
 		recordedBy: DecisionChangeRecordedBy;
 	},
 ): Promise<void> {
-	const quote = { source: "utterance_index" as const, utteranceId: input.utteranceId, quoteText: input.quoteText };
-	requireVerifiedQuotes([quote], utterances);
+	const [quote] = requireVerifiedQuotes(
+		[{ source: "utterance_index" as const, utteranceId: input.utteranceId, quoteText: input.quoteText }],
+		utterances,
+		"hide",
+		input.rejectFreeText,
+	);
+	if (!quote) throw new UserIntentRecordsError("quote_required", "确认必须带用户的原话。");
 	const referenceText = formatDecisionReference(input.reference);
 	const utterance = findUtteranceByReference(utterances, input.utteranceId);
+	// 确认必须引用用户的整条话：「不可以，这条不对」截出「可以」来就成了相反的意思。
+	// 打字回的还必须是键入的；整段粘贴进来的「可以」来历说不清，不算确认。
+	const confirming = viewQuote(quote, utterances);
+	if (!confirming.isWholeUtterance)
+		throw new UserIntentRecordsError(
+			"confirmation_must_quote_whole_utterance",
+			"确认要引用用户的整条话，不能截取其中一段。",
+		);
+	if (utterance?.kind !== "option_answer" && confirming.grade !== "typed")
+		throw new UserIntentRecordsError("confirmation_must_be_typed", "这句话是粘贴或拼成的，不能当作用户的确认。");
 	let repliedTo: { kind: "structured_question" } | { kind: "assistant_message"; messageId: string };
 	if (utterance?.kind === "option_answer") {
 		const question = utterance.question;
 		const shown = [question?.text ?? "", question?.header ?? "", ...(question?.options ?? [])].join("\n");
-		if (!shown.includes(referenceText))
+		if (!textMentionsDecisionReference(shown, referenceText))
 			throw new UserIntentRecordsError(
 				"confirmation_not_about_this_reference",
 				`这道选项题的题面和选项里没有出现 ${referenceText}，不能当作对它的确认。`,
 			);
 		repliedTo = { kind: "structured_question" };
 	} else {
-		if (!input.repliedToAssistantMessage?.text.includes(referenceText))
+		if (
+			!input.repliedToAssistantMessage ||
+			!textMentionsDecisionReference(input.repliedToAssistantMessage.text, referenceText)
+		)
 			throw new UserIntentRecordsError(
 				"confirmation_not_about_this_reference",
 				`用户这句话回答的那条消息里没有出现 ${referenceText}，不能当作对它的确认。`,
@@ -617,10 +800,21 @@ export async function confirmDecisionVersion(
 export async function withdrawDecision(
 	storage: RecordsStorage,
 	utterances: readonly UtteranceRecord[],
-	input: { decisionId: string; utteranceId: string; quoteText: string; recordedBy: DecisionChangeRecordedBy },
+	input: {
+		decisionId: string;
+		utteranceId: string;
+		quoteText: string;
+		recordedBy: DecisionChangeRecordedBy;
+		rejectFreeText?: FreeTextRejectionCheck;
+	},
 ): Promise<void> {
-	const quote = { source: "utterance_index" as const, utteranceId: input.utteranceId, quoteText: input.quoteText };
-	requireVerifiedQuotes([quote], utterances);
+	const [quote] = requireVerifiedQuotes(
+		[{ source: "utterance_index" as const, utteranceId: input.utteranceId, quoteText: input.quoteText }],
+		utterances,
+		"hide",
+		input.rejectFreeText,
+	);
+	if (!quote) throw new UserIntentRecordsError("quote_required", "撤回必须带用户的原话。");
 	await appendDecisionChange(storage, utterances, (ledger) => {
 		const decision = requireDecision(ledger, input.decisionId);
 		return {

@@ -84,6 +84,7 @@ it("Codex 异步提问的作答收成逐题的回答：选了给出的选项算�
 						questions: [
 							{ title: "导出用哪种方式？", options: ["流式", "分页"] },
 							{ title: "默认每页多少条？", options: ["五十", "一百"] },
+							{ title: "备注？" },
 						],
 					}),
 				},
@@ -95,7 +96,11 @@ it("Codex 异步提问的作答收成逐题的回答：选了给出的选项算�
 			),
 			userMessage(
 				"msg_b",
-				reply([{ answer: "两百，页面上能改", question: "默认每页多少条？", index: 1 }]),
+				reply([
+					{ answer: "两百，页面上能改", question: "默认每页多少条？", index: 1 },
+					{ answer: "按月", question: "备注？", index: 2 },
+					{ answer: "流式", question: "不相符的题面？", index: 0 },
+				]),
 				"2026-11-20T10:02:05.000Z",
 			),
 		]),
@@ -128,7 +133,14 @@ it("Codex 异步提问的作答收成逐题的回答：选了给出的选项算�
 				note: "两百，页面上能改",
 			},
 		],
+		[
+			"option_answer",
+			"structured_question",
+			"call_1/q3",
+			{ text: "备注？", header: null, options: [], selected: [], note: "按月" },
+		],
 	]);
+	expect(result.excludedCounts).toEqual({ option_answer_without_question: 1 });
 	// 程序包的那层 JSON 不进原话正文。
 	expect(result.utterances.some((utterance) => utterance.text.includes("send_user_message_question_reply"))).toBe(
 		false,

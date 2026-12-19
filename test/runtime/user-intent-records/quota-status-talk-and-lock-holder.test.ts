@@ -69,6 +69,9 @@ it("谈到额度剩余状况的话认得出；只提规则、不谈状况的不�
 		"额度信息不给干活的 agent。",
 		"额度或用量信息不进任何条目。",
 		"其余的照原计划做；另外写一条关于额度的规则。",
+		// 「其余」「超时」不是在说多少，这些是正常的规则。
+		"额度信息不给其余的 agent。",
+		"接口的 rate limit 超时要重试三次。",
 		"导出改成分页。",
 	])
 		expect(talksAboutQuotaRemainingStatus(text), text).toBe(false);
@@ -203,6 +206,22 @@ it("规则可以登记、状况不显示：内容用中性措辞，引文照常�
 			strength: "stated_on_its_own",
 			quotes: [
 				{ source: "utterance_index", utteranceId: ruleWithStatus.utteranceId, quoteText: ruleWithStatus.text },
+			],
+			recordedBy,
+			rejectFreeText,
+		}),
+	).rejects.toThrow(/--hide-quotes/u);
+	// 只截了后半句（这半句本身不谈状况）、又没要求隐藏：这段引文显示时会被隐藏，登记时就拒绝并提示。
+	await expect(
+		proposeDecision(storage, index, {
+			content: "资源状况一类的信息不写给干活的 agent。",
+			strength: "stated_on_its_own",
+			quotes: [
+				{
+					source: "utterance_index",
+					utteranceId: ruleWithStatus.utteranceId,
+					quoteText: "以后额度的事一律不要写给干活的 agent。",
+				},
 			],
 			recordedBy,
 			rejectFreeText,

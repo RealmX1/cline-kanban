@@ -2,9 +2,10 @@
 // 「额度不多了」这种只说状况、不带数字的话它认不出来；这里补一道，只看本模块自己的输出，不改扫描器。
 
 const QUOTA_SUBJECT_PATTERN =
-	/额度|配额|限额|用量|quota|usage\s+limit|rate\s*limit|weekly\s+limit|session\s+limit|credits?\b|token\s*余量/iu;
+	/额度|配额|限额|用量|周限|月限|周余|月余|重置券|quota|usage\s+limit|rate\s*limit|weekly\s+limit|session\s+limit|credits?\b|token\s*余量/iu;
 const REMAINING_STATUS_PATTERN =
-	/剩|余|不多|不够|不足|用完|用光|耗尽|见底|快没|没了|紧张|吃紧|超|上限|到顶|重置|恢复|reset|left\b|remain|r[au]n(?:ning)?\s+(?:out|low)|exhaust|hit\b|reached|exceed/iu;
+	/剩|(?<!其)余|不多|不够|不足|用完|用光|耗尽|见底|快没|没了|紧张|吃紧|超(?!时)|上限|到顶|重置|恢复|reset|left\b|remain|r[au]n(?:ning)?\s+(?:out|low)|exhaust|hit\b|reached|exceed/iu;
+// 「其余」「超时」不是在说多少：「额度信息不给其余的 agent」「rate limit 超时要重试」是正常的规则，不能挡。
 const SENTENCE_BOUNDARY_PATTERN = /[。！？!?；;\n]+/u;
 
 /**
@@ -15,6 +16,17 @@ export function talksAboutQuotaRemainingStatus(text: string): boolean {
 	return text
 		.split(SENTENCE_BOUNDARY_PATTERN)
 		.some((sentence) => QUOTA_SUBJECT_PATTERN.test(sentence) && REMAINING_STATUS_PATTERN.test(sentence));
+}
+
+/**
+ * 一问一答要合起来看：题面问「额度怎么样」、答案是「不多了」，分开看哪一句都不算，合起来就是在说状况。
+ * 所以一道选项题的各部分（题面、题头、选项、作答、附言）里，只要有一处提到额度这类东西、有一处说到多少，就算。
+ */
+export function questionAndAnswerTalkAboutQuotaRemainingStatus(parts: readonly string[]): boolean {
+	return (
+		parts.some((part) => QUOTA_SUBJECT_PATTERN.test(part)) &&
+		parts.some((part) => REMAINING_STATUS_PATTERN.test(part))
+	);
 }
 
 /** 规则可以登记，具体状况不行：被拒时告诉对方怎么改，不只说不行。 */

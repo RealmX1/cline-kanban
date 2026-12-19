@@ -16,6 +16,14 @@ import {
 	recordsPaths,
 	writeEmptyMarkerFile,
 } from "./records-storage";
+import {
+	findUtteranceByReference,
+	formatUtteranceSourceQuote,
+	HIDDEN_QUOTE_PLACEHOLDER,
+	isUtteranceWithheldFromOutput,
+	type UtteranceRecord,
+	verifyQuoteAgainstUtterance,
+} from "./utterance-index";
 
 /**
  * 卡号可能重用，所以认卡用「卡号＋建卡时间」。项目 ID 只作参考：
@@ -53,8 +61,24 @@ const dependencyAnsweredRecordSchema = z.object({
 	answeredAt: z.string(),
 });
 
+/**
+ * 没有对应决定的要求：直接登记成一段用户原话的引文，不硬凑一条决定。
+ * 它没有版本，不会变，所以不参与拦截；只是让人查得到这张卡是照哪句话做的。
+ */
+const utteranceQuoteDependencyDeclaredRecordSchema = z.object({
+	v: z.literal(1),
+	recordType: z.literal("utterance_quote_dependency_declared"),
+	task: dependentTaskSchema,
+	utteranceId: z.string().min(1),
+	quoteText: z.string().min(1),
+	/** 引文不显示（照常核验过）。 */
+	hidden: z.literal(true).optional(),
+	declaredAt: z.string(),
+});
+
 const dependencyRecordSchema = z.discriminatedUnion("recordType", [
 	dependencyDeclaredRecordSchema,
+	utteranceQuoteDependencyDeclaredRecordSchema,
 	dependencyAnsweredRecordSchema,
 ]);
 export type TaskDecisionDependencyRecord = z.infer<typeof dependencyRecordSchema>;
@@ -73,43 +97,120 @@ export function isSameDependentTask(
 	return left.taskId === right.taskId && left.taskCreatedAt === right.taskCreatedAt;
 }
 
-export function projectTaskDecisionDependencies(records: readonly Record<string, unknown>[]): {
+export interface TaskUtteranceQuoteDependency {
+	task: DependentTask;
+	utteranceId: string;
+	quoteText: string;
+	hidden: boolean;
+}
+
+export interface TaskDecisionDependencyProjection {
 	dependencies: TaskDecisionDependency[];
+	quoteDependencies: TaskUtteranceQuoteDependency[];
 	skippedRecordCount: number;
-} {
+	/**
+	 * 最近一条记录没被采信的「卡号、建卡时间、决定」：这张卡对这条决定的依据现在说不准。
+	 * 之后同一对又有被采信的记录时不再算。给拦截用：说不准的按拦住处理。
+	 */
+	unsettledTaskDecisionPairs: { taskId: string; taskCreatedAt: number; decisionId: string }[];
+	/** 没被采信、又看不出是哪张卡哪条决定的记录数。 */
+	unattributableRecordCount: number;
+}
+
+export function projectTaskDecisionDependencies(
+	records: readonly Record<string, unknown>[],
+): TaskDecisionDependencyProjection {
 	const dependencies: TaskDecisionDependency[] = [];
+	const quoteDependencies: TaskUtteranceQuoteDependency[] = [];
 	let skippedRecordCount = 0;
+	let unattributableRecordCount = 0;
+	const unsettled = new Map<string, TaskDecisionDependencyProjection["unsettledTaskDecisionPairs"][number]>();
+	const pairKey = (task: DependentTask, decisionId: string) =>
+		JSON.stringify([task.taskId, task.taskCreatedAt, decisionId]);
+	const appliedAnswers = new Set<string>();
+	const markUnsettled = (task: DependentTask, decisionId: string) => {
+		unsettled.set(pairKey(task, decisionId), { taskId: task.taskId, taskCreatedAt: task.taskCreatedAt, decisionId });
+	};
 	for (const raw of records) {
 		const parsed = dependencyRecordSchema.safeParse(raw);
 		if (!parsed.success) {
 			skippedRecordCount += 1;
+			// 读得出是哪张卡哪条决定的，只让这一对说不准；读不出的单独计数。原话引文的记录不参与拦截，坏了不算。
+			const task = dependentTaskSchema.safeParse(raw.task);
+			if (raw.recordType === "utterance_quote_dependency_declared" && task.success) continue;
+			if (task.success && typeof raw.decisionId === "string" && raw.decisionId)
+				markUnsettled(task.data, raw.decisionId);
+			else unattributableRecordCount += 1;
 			continue;
 		}
 		const record = parsed.data;
+		if (record.recordType === "utterance_quote_dependency_declared") {
+			const known = quoteDependencies.find(
+				(dependency) =>
+					isSameDependentTask(dependency.task, record.task) &&
+					dependency.utteranceId === record.utteranceId &&
+					dependency.quoteText === record.quoteText,
+			);
+			// 隐藏只进不退：同一段引文后来补登记成隐藏的，从此不显示。
+			if (known) known.hidden = known.hidden || record.hidden === true;
+			else
+				quoteDependencies.push({
+					task: record.task,
+					utteranceId: record.utteranceId,
+					quoteText: record.quoteText,
+					hidden: record.hidden === true,
+				});
+			continue;
+		}
+		const key = pairKey(record.task, record.decisionId);
 		const index = dependencies.findIndex(
 			(dependency) =>
 				dependency.decisionId === record.decisionId && isSameDependentTask(dependency.task, record.task),
 		);
 		if (record.recordType === "dependency_declared") {
-			const next = { task: record.task, decisionId: record.decisionId, version: record.version };
-			if (index === -1) dependencies.push(next);
-			else dependencies[index] = next;
+			// 已经登记过这条决定的卡，再登记一次不改它依据的版本：依据从旧版本换到新版本只有答复这一条路。
+			// 否则被拦的卡（或补登记的编排方）重新登记一下新版本，就把「新决定影响不影响你」这个问题跳过去了。
+			if (index === -1) {
+				dependencies.push({ task: record.task, decisionId: record.decisionId, version: record.version });
+				unsettled.delete(key);
+			} else if (dependencies[index]?.version !== record.version) {
+				skippedRecordCount += 1;
+				markUnsettled(record.task, record.decisionId);
+			}
 			continue;
 		}
+		// 只有已采信过的同一次版本变化才是重复答复。孤立的撤回答复不能证明这张卡没有依据。
+		const answerKey = JSON.stringify([key, record.fromVersion, record.toVersion]);
+		if (appliedAnswers.has(answerKey)) continue;
 		const existing = dependencies[index];
-		if (!existing || existing.version !== record.fromVersion) {
+		if (
+			!existing ||
+			existing.version !== record.fromVersion ||
+			(record.toVersion !== null && record.toVersion <= record.fromVersion)
+		) {
 			skippedRecordCount += 1;
+			markUnsettled(record.task, record.decisionId);
 			continue;
 		}
+		appliedAnswers.add(answerKey);
 		if (record.toVersion === null) dependencies.splice(index, 1);
 		else dependencies[index] = { ...existing, version: record.toVersion };
+		unsettled.delete(key);
 	}
-	return { dependencies, skippedRecordCount };
+	return {
+		dependencies,
+		quoteDependencies,
+		skippedRecordCount,
+		unsettledTaskDecisionPairs: [...unsettled.values()],
+		unattributableRecordCount,
+	};
 }
 
-export async function loadTaskDecisionDependencies(
-	storage: RecordsStorage,
-): Promise<{ dependencies: TaskDecisionDependency[]; skippedRecordCount: number }> {
+export async function loadTaskDecisionDependencies(storage: RecordsStorage): Promise<{
+	dependencies: TaskDecisionDependency[];
+	quoteDependencies: TaskUtteranceQuoteDependency[];
+	skippedRecordCount: number;
+}> {
 	const read = await readRecordLines(recordsPaths.taskDecisionDependencies(storage.rootDirectory));
 	const projected = projectTaskDecisionDependencies(read.records);
 	return { ...projected, skippedRecordCount: projected.skippedRecordCount + read.unreadableLineCount };
@@ -123,37 +224,136 @@ export async function hasTaskIdDeclaredAnyDependency(rootDirectory: string, task
 	return await fileExists(recordsPaths.gateTaskMarker(rootDirectory, taskId));
 }
 
-/** 给卡登记依据。引用必须写全、必须是这条决定的当前版本；已撤回的不能当依据。 */
+/**
+ * 给卡登记依据。引用必须写全、必须是这条决定的当前版本；已撤回的不能当依据。
+ * 这张卡已经依据这条决定的旧版本、还没答复时拒绝：要由卡自己答复，不能用重新登记代替。
+ * 台账可以直接给，也可以给一个读取函数：读取函数在写锁里调用，拿到的是此刻的台账。
+ */
 export async function declareTaskDecisionDependencies(
 	storage: RecordsStorage,
-	ledger: DecisionLedger,
+	ledgerOrLoader: DecisionLedger | (() => Promise<DecisionLedger>),
 	task: DependentTask,
 	referenceTexts: readonly string[],
 ): Promise<string[]> {
+	// 没有要登记的就什么都不写：标记只在确有依据记录时才存在，拦截靠这一点认出「记录丢了」。
+	if (referenceTexts.length === 0) return [];
+	const dependenciesPath = recordsPaths.taskDecisionDependencies(storage.rootDirectory);
+	return await storage.withFileLock(dependenciesPath, async () => {
+		const ledger = typeof ledgerOrLoader === "function" ? await ledgerOrLoader() : ledgerOrLoader;
+		const existing = projectTaskDecisionDependencies(
+			(await readRecordLines(dependenciesPath)).records,
+		).dependencies.filter((dependency) => isSameDependentTask(dependency.task, task));
+		const records: TaskDecisionDependencyRecord[] = [];
+		const declared: string[] = [];
+		for (const referenceText of referenceTexts) {
+			const standing = answerDecisionReferenceStanding(ledger, referenceText);
+			const reference = parseDecisionReference(referenceText);
+			if (!reference || standing.answer !== "仍是当前版本")
+				throw new UserIntentRecordsError(
+					"dependency_reference_not_current",
+					`不能登记为依据：${referenceText}（${standing.answer}${"detail" in standing ? `，${standing.detail}` : ""}）`,
+				);
+			const already = existing.find((dependency) => dependency.decisionId === reference.decisionId);
+			if (already && already.version !== reference.version)
+				throw new UserIntentRecordsError(
+					"dependency_change_not_answered",
+					`卡 ${task.taskId} 依据的 ${formatDecisionReference(already)} 已经变了，还没有答复。要由这张卡自己答复（user-intent answer），答复后它的依据自动换到新版本；不能用重新登记代替答复。`,
+				);
+			declared.push(formatDecisionReference(reference));
+			// 同一个版本再登记一次是空操作。
+			if (already) continue;
+			records.push({
+				v: 1,
+				recordType: "dependency_declared",
+				task,
+				decisionId: reference.decisionId,
+				version: reference.version,
+				declaredAt: storage.now().toISOString(),
+			});
+		}
+		// 先放标记再写记录：拦截只在标记存在时才去读记录，反过来会有一小段时间漏查。
+		await writeEmptyMarkerFile(recordsPaths.gateTaskMarker(storage.rootDirectory, task.taskId));
+		if (records.length > 0) await appendRecordLines(dependenciesPath, records);
+		return declared;
+	});
+}
+
+/**
+ * 没有对应决定的要求，登记成原话引文。引文必须是索引里那条原话的精确片段。
+ * 返回给人看的出处；隐藏的（或出自谈额度状况的原话的）只显示占位。
+ */
+export async function declareTaskUtteranceQuoteDependencies(
+	storage: RecordsStorage,
+	utterances: readonly UtteranceRecord[],
+	task: DependentTask,
+	quotes: readonly { utteranceId: string; quoteText: string; hidden?: boolean }[],
+	rejectFreeText: (text: string) => string | null,
+): Promise<string[]> {
+	const prepared = prepareTaskUtteranceQuoteDependencies(storage, utterances, task, quotes, rejectFreeText);
+	await prepared.write();
+	return prepared.shown;
+}
+
+/**
+ * 同上，但分成两步：先核验（不通过就抛错，什么都不写），拿到 `write` 之后再落盘。
+ * 一次命令里同时登记决定和原话时用：两边都核验过了再写，不会一半写进去、一半失败。
+ */
+export function prepareTaskUtteranceQuoteDependencies(
+	storage: RecordsStorage,
+	utterances: readonly UtteranceRecord[],
+	task: DependentTask,
+	quotes: readonly { utteranceId: string; quoteText: string; hidden?: boolean }[],
+	rejectFreeText: (text: string) => string | null,
+): { shown: string[]; write: () => Promise<void> } {
 	const records: TaskDecisionDependencyRecord[] = [];
-	for (const referenceText of referenceTexts) {
-		const standing = answerDecisionReferenceStanding(ledger, referenceText);
-		const reference = parseDecisionReference(referenceText);
-		if (!reference || standing.answer !== "仍是当前版本")
+	const shown: string[] = [];
+	for (const quote of quotes) {
+		const utterance = findUtteranceByReference(utterances, quote.utteranceId);
+		const verification = verifyQuoteAgainstUtterance(utterance, quote.quoteText);
+		const hidden = quote.hidden === true || (utterance !== null && isUtteranceWithheldFromOutput(utterance));
+		if (!verification.verified)
 			throw new UserIntentRecordsError(
-				"dependency_reference_not_current",
-				`不能登记为依据：${referenceText}（${standing.answer}${"detail" in standing ? `，${standing.detail}` : ""}）`,
+				"quote_not_verified",
+				`引文核验不通过（${verification.failure}）：${quote.utteranceId} 「${hidden ? HIDDEN_QUOTE_PLACEHOLDER : quote.quoteText}」`,
 			);
+		if (!hidden) {
+			const rejection = rejectFreeText(quote.quoteText);
+			if (rejection) throw new UserIntentRecordsError("content_rejected", rejection);
+		}
 		records.push({
 			v: 1,
-			recordType: "dependency_declared",
+			recordType: "utterance_quote_dependency_declared",
 			task,
-			decisionId: reference.decisionId,
-			version: reference.version,
+			utteranceId: verification.utterance.utteranceId,
+			quoteText: quote.quoteText,
+			...(hidden ? { hidden: true as const } : {}),
 			declaredAt: storage.now().toISOString(),
 		});
+		shown.push(
+			formatUtteranceSourceQuote(verification.utterance, hidden ? HIDDEN_QUOTE_PLACEHOLDER : quote.quoteText),
+		);
 	}
-	// 先放标记再写记录：拦截只在标记存在时才去读记录，反过来会有一小段时间漏查。
-	await writeEmptyMarkerFile(recordsPaths.gateTaskMarker(storage.rootDirectory, task.taskId));
-	await appendRecordLines(recordsPaths.taskDecisionDependencies(storage.rootDirectory), records);
-	return records.map((record) =>
-		record.recordType === "dependency_declared" ? formatDecisionReference(record) : record.decisionId,
-	);
+	const dependenciesPath = recordsPaths.taskDecisionDependencies(storage.rootDirectory);
+	return {
+		shown,
+		write: async () => {
+			if (records.length === 0) return;
+			await storage.withFileLock(dependenciesPath, async () => {
+				await appendRecordLines(dependenciesPath, records);
+			});
+		},
+	};
+}
+
+/** 给人看的原话引文依据：隐藏的、出自谈额度状况的原话的，只显示占位。 */
+export function describeUtteranceQuoteDependency(
+	dependency: TaskUtteranceQuoteDependency,
+	utterances: readonly UtteranceRecord[],
+): string {
+	const utterance = findUtteranceByReference(utterances, dependency.utteranceId);
+	const hidden = dependency.hidden || (utterance !== null && isUtteranceWithheldFromOutput(utterance));
+	const shown = hidden ? HIDDEN_QUOTE_PLACEHOLDER : dependency.quoteText;
+	return utterance ? formatUtteranceSourceQuote(utterance, shown) : `${dependency.utteranceId} 「${shown}」`;
 }
 
 export interface PendingDecisionChange {

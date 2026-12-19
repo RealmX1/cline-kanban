@@ -1,7 +1,7 @@
 // 改口通知：一条决定出了新版本或被撤回后，告诉依赖旧版本的卡。只追加。
 // 「通知到」以对方会话里读得到为准：正文带一个唯一标记，巡检到对方转录的用户消息里找这个标记。
 // 发送命令返回成功不算；通知到没到也不影响拦截。
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
 	AGENT_FACING_KANBAN_COMMAND_PREFIX,
@@ -93,6 +93,8 @@ export function projectRevisionNotifications(records: readonly Record<string, un
 		if (!parsed.success) continue;
 		const record = parsed.data;
 		if (record.recordType === "notification_created") {
+			// 两个巡检同时发现同一次变更，会各写一条编号相同的创建记录；后一条不能把已有的发送记录清掉。
+			if (byId.has(record.notificationId)) continue;
 			byId.set(record.notificationId, {
 				notificationId: record.notificationId,
 				task: record.task,
@@ -110,16 +112,33 @@ export function projectRevisionNotifications(records: readonly Record<string, un
 		const notification = byId.get(record.notificationId);
 		if (!notification) continue;
 		if (record.recordType === "notification_send_attempted") {
-			notification.sendAttempts.push({
-				idempotencyKey: record.idempotencyKey,
-				attemptedAt: record.attemptedAt,
-				accepted: record.accepted,
-				detail: record.detail,
-			});
+			// 同一个幂等键是同一次发送（看板按键去重）：并发的巡检各记一笔时只算一次，免得把重发次数提前用完。
+			const sameSend = notification.sendAttempts.find((attempt) => attempt.idempotencyKey === record.idempotencyKey);
+			if (sameSend) {
+				// 两笔说法不一时信「发出去了」的那笔。
+				if (record.accepted && !sameSend.accepted) {
+					sameSend.accepted = true;
+					sameSend.detail = record.detail;
+				}
+			} else {
+				notification.sendAttempts.push({
+					idempotencyKey: record.idempotencyKey,
+					attemptedAt: record.attemptedAt,
+					accepted: record.accepted,
+					detail: record.detail,
+				});
+			}
 			// 已经在对方会话里读到的不再被后来的发送记录改回去。
 			if (notification.state !== "read_in_recipient_session") {
-				notification.state = "sent_awaiting_readback";
-				notification.stateDetail = "已发出，等在对方会话里读到";
+				const lastAttempt = notification.sendAttempts.at(-1);
+				if (lastAttempt?.accepted === false) {
+					// 看板当场就说没发成：这不是「已发出」，要立刻让人看见。
+					notification.state = "not_delivered";
+					notification.stateDetail = `发送失败：${lastAttempt.detail}`;
+				} else {
+					notification.state = "sent_awaiting_readback";
+					notification.stateDetail = "已发出，等在对方会话里读到";
+				}
 				notification.stateObservedAt = record.attemptedAt;
 			}
 			continue;
@@ -172,7 +191,8 @@ export function buildMissingNotifications(
 		created.push({
 			v: 1,
 			recordType: "notification_created",
-			notificationId: `N-${randomBytes(5).toString("hex")}`,
+			// 编号由「哪张卡、哪次变更」算出来：两个巡检同时建，建出来的是同一条，不会给同一次改口发两条通知。
+			notificationId: `N-${createHash("sha256").update(key, "utf8").digest("hex").slice(0, 10)}`,
 			task: change.task,
 			decisionId: change.decisionId,
 			dependedReference: change.dependedReference,
@@ -221,13 +241,16 @@ export function formatRevisionNotificationMessage(
 export const MAXIMUM_NOTIFICATION_SEND_ATTEMPTS = 3;
 
 export interface NotificationPatrolObservation {
-	/** 对方转录里、通知创建之后的用户消息中有没有这个标记；转录读不到时为 "unknown"。 */
+	/** 在对方转录的用户消息中查找标记。按文件修改时间筛选转录，无法回读时为 "unknown"。 */
 	markerInRecipientSession: { found: true; messageLocator: string } | { found: false } | "unknown";
 	/** 看板对最近一次发送的说法；还没发过时为 null。 */
 	lastDeliveryOutcome: KanbanDeliveryOutcome | null;
 	/** 看板对最近一次发送拿到的原生接受证据（通道和原生事件编号）；没有时为 null。 */
 	nativeAcceptance: string | null;
-	/** 对方此刻能不能收程序消息（会话活着、没被用户停下、不是没启动的卡）；查不到时为 "unknown"。 */
+	/**
+	 * 对方此刻能不能收程序消息；查不到时为 "unknown"。
+	 * 没启动过的卡不能；上次发送当场失败之后，要看到对方会话又有了动静才算「现在在了」。
+	 */
 	recipientCanReceiveNow: boolean | "unknown";
 }
 
@@ -256,8 +279,9 @@ export function decideNotificationPatrolStep(
 			action: "none",
 		};
 	const attempts = notification.sendAttempts.length;
-	if (marker === "unknown")
-		return { state: "unknown", detail: "读不到对方的会话记录，不知道到没到；不重发", action: "none" };
+	// 一次都没发过的先发：对方的会话记录读不读得到，只影响之后能不能确认它读到了，不该拦住第一次发送
+	// （刚启动还没有转录的卡、别的 agent 的卡都读不到记录）。
+	const lastAttempt = notification.sendAttempts.at(-1);
 	if (attempts === 0) {
 		if (observation.recipientCanReceiveNow === true)
 			return { state: "sent_awaiting_readback", detail: "第一次发送", action: "send" };
@@ -270,7 +294,14 @@ export function decideNotificationPatrolStep(
 			action: "none",
 		};
 	}
-	const outcome = observation.lastDeliveryOutcome ?? "unknown";
+	// 上次发送当场就失败了（看板没接下这条消息）：这次查不到它的投递记录也是「确实没到」。
+	const outcome =
+		lastAttempt?.accepted === false && (observation.lastDeliveryOutcome ?? "unknown") === "unknown"
+			? "definitely_failed"
+			: (observation.lastDeliveryOutcome ?? "unknown");
+	// 明确没写进去的消息无需靠转录证明失败。其余情况读不到转录就不能推断没送到。
+	if (marker === "unknown" && outcome !== "definitely_failed")
+		return { state: "unknown", detail: "已发出，但读不到对方的会话记录，不知道到没到；不重发", action: "none" };
 	if (outcome === "still_queued")
 		return { state: "sent_awaiting_readback", detail: "在看板队列里等对方空闲", action: "none" };
 	if (outcome === "possibly_delivered" || outcome === "unknown")
@@ -285,5 +316,9 @@ export function decideNotificationPatrolStep(
 		return { state: "not_delivered", detail: `发了 ${attempts} 次都没到，不再重发`, action: "none" };
 	if (observation.recipientCanReceiveNow === true)
 		return { state: "sent_awaiting_readback", detail: `上次确实没到，第 ${attempts + 1} 次发送`, action: "send" };
-	return { state: "not_delivered", detail: "上次没到，对方会话现在不在，等它在了再发", action: "none" };
+	return {
+		state: "not_delivered",
+		detail: `上次没到${lastAttempt?.accepted === false ? `（${lastAttempt.detail}）` : ""}，对方会话还没有新的动静，等它在了再发`,
+		action: "none",
+	};
 }

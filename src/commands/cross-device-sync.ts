@@ -129,20 +129,32 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					if (mode === "cancel" && options.candidate)
 						return syncTask(path, { mode, candidate: options.candidate });
 					if (mode === "absorb" || mode === "prepare") {
+						// 拿主线锁之前先认出是哪张卡：认卡要问运行时、批量解析路径，没有时限，不能放进锁里。
+						// 认不出时不查：prepare 原来不要求绑定任务，这里不因此多一个失败原因；但在输出里说一声。
+						const preparing =
+							mode === "prepare"
+								? await resolvePublicationTask(path).catch((error: unknown) => ({
+										unidentified: error instanceof Error ? error.message : String(error),
+									}))
+								: null;
+						const preparingTask = preparing && "taskId" in preparing ? preparing : null;
 						const prepared = await syncTask(
 							path,
 							{ mode },
 							undefined,
-							mode === "prepare"
-								? async () => {
-										// 认不出是哪张卡时不查：prepare 原来不要求绑定任务，这里不因此多一个失败原因。
-										const preparing = await resolvePublicationTask(path).catch(() => null);
-										return preparing ? refusePublicationWhileDependedDecisionChanged(preparing) : null;
-									}
-								: undefined,
+							// 锁里只跑这一道带时限的只读检查。
+							preparingTask ? () => refusePublicationWhileDependedDecisionChanged(preparingTask) : undefined,
 						);
-						if (prepared.outcome !== "integrated" && prepared.outcome !== "absorbed") return prepared;
-						return refreshPublicationNotice(path, prepared);
+						const result =
+							prepared.outcome !== "integrated" && prepared.outcome !== "absorbed"
+								? prepared
+								: await refreshPublicationNotice(path, prepared);
+						return preparing && "unidentified" in preparing
+							? {
+									...result,
+									dependedDecisionCheck: `没认出是哪张卡，没有做依据检查（${preparing.unidentified}）`,
+								}
+							: result;
 					}
 					if (mode !== "publish" || !options.validated)
 						throw new Error("仅允许 absorb、prepare、指定候选的 cancel 或带验证和授权的 publish。");

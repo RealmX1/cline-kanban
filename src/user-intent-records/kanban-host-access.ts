@@ -14,6 +14,7 @@ import type { QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
 import { resolveManagedTaskPromptDeliveryMetadata } from "../core/managed-task-prompt-delivery";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
+import { resolveSessionFacets } from "../core/session-activity";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import {
 	findTaskMessageInjectionRecord,
@@ -122,6 +123,11 @@ export function parseUserInputsWithSessionContextCore(
 							selected: pickedOffered ? [reply.answerText] : [],
 							note: pickedOffered ? null : reply.answerText,
 						},
+						// 这层包装是一条普通的用户消息，谁都能发出同形的文字：带上原文去对投递登记，
+						// 并标明同一份转录里有没有它回答的那次提问。
+						wrapperText: item.text,
+						// 自由输入题没有选项，是否对上原提问由解析包单独核对。
+						questionCallFound: reply.askedQuestionFound === true,
 						startLine: item.sourceSpan.startLine,
 					});
 				});
@@ -168,7 +174,7 @@ export function parseUserInputsWithSessionContextCore(
 				messageId: `${item.sourceSpan.sourceLocator}/plan-rejection-followup`,
 				utteredAt: item.timestampIso,
 				text: item.followupInstructionText,
-				segments: null,
+				segments: item.followupInstructionSegments ?? null,
 				midTurn: false,
 				declaredProgrammatic: false,
 				harnessExpanded: false,
@@ -192,18 +198,26 @@ export function findAssistantTextBeforeUserMessageWithSessionContextCore(
 		sanitizationOptions: { keepClaudeMidTurnQueuedCommands: true },
 	});
 	if (!trace) return null;
-	let assistantTexts: string[] = [];
-	let lastAssistantLocator = "";
+	// 只认紧挨在用户这句话之前的那一条 agent 文字。更早的 agent 文字不算：
+	// 前一条提到某条决定、最后一条问的是别的事，用户回「可」回答的是最后那条。
+	// 中间隔着别的用户输入（另一条消息、选项作答、计划的批准或驳回）时也不算。
+	let lastAssistant: { messageId: string; text: string } | null = null;
 	for (const item of trace.canonicalItems) {
 		if (item.kind === "assistant_message") {
-			assistantTexts.push(item.text);
-			lastAssistantLocator = item.sourceSpan.sourceLocator;
+			lastAssistant = { messageId: item.sourceSpan.sourceLocator, text: item.text };
+			continue;
+		}
+		if (
+			item.kind === "structured_user_decision" ||
+			item.kind === "plan_lifecycle_event" ||
+			item.kind === "tool_rejection_event"
+		) {
+			lastAssistant = null;
 			continue;
 		}
 		if (item.kind !== "user_prompt") continue;
-		if ((item.nativeMessageId ?? item.sourceSpan.sourceLocator) === messageId)
-			return assistantTexts.length > 0 ? { messageId: lastAssistantLocator, text: assistantTexts.join("\n") } : null;
-		assistantTexts = [];
+		if ((item.nativeMessageId ?? item.sourceSpan.sourceLocator) === messageId) return lastAssistant;
+		lastAssistant = null;
 	}
 	return null;
 }
@@ -318,6 +332,11 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 				});
 			}
 			return [...sessions.values()];
+		},
+
+		async liveSessionStartedAt(workspaceId, sessionId) {
+			const summary = (await loadPersistedWorkspaceSessionsById(workspaceId))[sessionId];
+			return summary && resolveSessionFacets(summary).liveness === "live" ? (summary.startedAt ?? null) : null;
 		},
 
 		async statTranscript(session) {

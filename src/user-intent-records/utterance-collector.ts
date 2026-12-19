@@ -47,6 +47,11 @@ export interface SessionCoverage {
 	excludedCounts: Partial<Record<UtteranceExclusionReason, number>>;
 	/** 这次有东西没判断成（原因写在 reason 里），下次收录要重看，即使转录没变。 */
 	needsRecheck: boolean;
+	/**
+	 * 对话被搬到另一份转录里接着进行时，接续的那一份。记下来是因为之后新消息只写进接续的那份，
+	 * 原来这份不再变；不记的话，原来这份「没变」被跳过，接续的那份就再也没人看了。
+	 */
+	continuation?: { nativeSessionId: string; transcriptPath: string } | null;
 	checkedAt: string;
 }
 
@@ -173,11 +178,19 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 	const workItems: WorkItem[] = [];
 	const seenKeys = new Set<string>();
 	const pendingCoverage = new Map<string, SessionCoverage>();
+	// 每个项目里知道的全部看板会话。比对投递登记时要拿全：分叉出来的会话带着来源会话的历史副本，
+	// 来源会话这一轮没变、不用重看，它名下的登记照样要拿来对。
+	const knownKanbanSessionIdsByWorkspaceId = new Map<string, Set<string>>();
 	const considerSession = async (session: HostSession, workspace: HostWorkspace | null, card: HostTaskCard | null) => {
 		const key = sessionCoverageKey(session);
 		if (seenKeys.has(key)) return;
 		seenKeys.add(key);
 		report.sessionsKnown += 1;
+		if (session.workspaceId && session.kanbanSessionId) {
+			const known = knownKanbanSessionIdsByWorkspaceId.get(session.workspaceId) ?? new Set<string>();
+			known.add(session.kanbanSessionId);
+			knownKanbanSessionIdsByWorkspaceId.set(session.workspaceId, known);
+		}
 		const previous = coverage.sessions[key];
 		if (!host.supportsAgent(session.agent)) {
 			if (previous?.status !== "unsupported_agent")
@@ -198,7 +211,20 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			previous.parserVersion === versions.parserVersion &&
 			previous.redactionPolicyVersion === versions.redactionPolicyVersion &&
 			previous.classifierVersion === UTTERANCE_CLASSIFIER_VERSION;
-		if (unchanged) return;
+		if (unchanged) {
+			// 这份没变，但对话可能早就搬到接续的那份里了：接续的那份照样要看有没有新消息。
+			if (previous.continuation && previous.continuation.transcriptPath !== session.transcriptPath)
+				await considerSession(
+					{
+						...session,
+						nativeSessionId: previous.continuation.nativeSessionId,
+						transcriptPath: previous.continuation.transcriptPath,
+					},
+					workspace,
+					card,
+				);
+			return;
+		}
 		// 转录一直读不到、且情况没变的，不必每次都重试到底：照旧记着原因即可。
 		if (previous?.status === "unreadable" && stats === null && previous.transcriptPath === session.transcriptPath) {
 			report.notRead.push({
@@ -400,10 +426,9 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		let otherSessionDeliveriesByBody: ReadonlyMap<string, readonly DeliveryRecordForClassification[]> | undefined;
 		let earliestDeliveryRegisteredAt: string | null = null;
 		if (item.session.workspaceId) {
-			const workspaceSessionIds = workItems
-				.filter((other) => other.session.workspaceId === item.session.workspaceId && other.session.kanbanSessionId)
-				.map((other) => other.session.kanbanSessionId as string);
-			const loaded = await loadWorkspaceDeliveries(item.session.workspaceId, [...new Set(workspaceSessionIds)]);
+			const loaded = await loadWorkspaceDeliveries(item.session.workspaceId, [
+				...(knownKanbanSessionIdsByWorkspaceId.get(item.session.workspaceId) ?? []),
+			]);
 			if (loaded.unreadableReason) {
 				// 登记读不出来时分不清哪些是程序发的，宁可这次不收。
 				markNotRead("delivery_registry_unreadable", loaded.unreadableReason);
@@ -455,6 +480,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 							conversationSessionId: item.session.kanbanSessionId,
 						}
 					: null,
+			isKanbanSession: item.session.kanbanSessionId !== null,
 			deliveries,
 			otherSessionDeliveriesByBody,
 			sessionStartedAt,
@@ -510,6 +536,10 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			report.utterancesRetracted += 1;
 		}
 
+		// 对话被搬到另一份转录里接着进行时，记下接续的那份，并把它也排进来。
+		const continuation = await host.followContinuation(item.session);
+		const continuedElsewhere =
+			continuation && continuation.transcriptPath !== item.session.transcriptPath ? continuation : null;
 		pendingCoverage.set(key, {
 			...base,
 			nativeSessionId,
@@ -524,15 +554,14 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			excludedCounts: classified.excludedCounts,
 			needsRecheck: creatorUnknown,
 			reason: creatorUnknown ? "建卡的是谁查不到，建卡时的首条消息这次没收" : null,
+			continuation: continuedElsewhere,
 		});
 
-		// 对话被搬到另一份转录里接着进行时，把接续的那份也排进来。
-		const continuation = await host.followContinuation(item.session);
-		if (continuation && continuation.transcriptPath !== item.session.transcriptPath) {
+		if (continuedElsewhere) {
 			const continued: HostSession = {
 				...item.session,
-				nativeSessionId: continuation.nativeSessionId,
-				transcriptPath: continuation.transcriptPath,
+				nativeSessionId: continuedElsewhere.nativeSessionId,
+				transcriptPath: continuedElsewhere.transcriptPath,
 			};
 			if (!seenKeys.has(sessionCoverageKey(continued))) {
 				seenKeys.add(sessionCoverageKey(continued));

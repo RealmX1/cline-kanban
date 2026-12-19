@@ -2,9 +2,9 @@
 // 不是工具调用前的事件、不是 Claude 或 Codex、没有卡号、命令不是要拦的那几种，都立刻返回。
 // 这个文件会被打进轻量 hook 入口，只引用轻的东西：不引用看板的状态读写模块。
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
-import { isPlainRecord, resolveUserIntentRecordsRootDirectory } from "./records-storage";
+import { isPlainRecord, readJsonFileIfPresent, resolveUserIntentRecordsRootDirectory } from "./records-storage";
 import {
 	evaluateToolCallGate,
 	evaluateToolCallGateWithinTimeLimit,
@@ -24,8 +24,32 @@ export function getPersistedBoardFilePathForGate(workspaceId: string): string {
 }
 
 /**
- * 这张卡的建卡时间，用来排除「卡号被新卡重用」。建卡时间建卡后不变，所以直接读落盘的看板文件就够，
- * 不需要与会话文件对齐的一致读。读不到返回 null（调用方按出错处理：放行并记下来）。
+ * 看板的快照日志文件名，与 board.json 在同一目录。与 src/state/workspace-state-snapshot-storage.ts 里的一致
+ * （有单测对着它核对）；在这里另写一遍的原因同上：那个模块连着带锁的文件系统和 SQLite，不能进 hook 入口。
+ */
+export const WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME_FOR_GATE = "workspace-state-snapshot-commit.json";
+
+/** 在看板正文里找这张卡。找到返回建卡时间（没有这个字段返回 null）；没有这张卡返回 undefined。 */
+function findTaskCreatedAtInBoard(board: unknown, taskId: string): number | null | undefined {
+	if (!isPlainRecord(board) || !Array.isArray(board.columns)) return undefined;
+	for (const column of board.columns) {
+		if (!isPlainRecord(column) || !Array.isArray(column.cards)) continue;
+		for (const card of column.cards)
+			if (isPlainRecord(card) && card.id === taskId)
+				return typeof card.createdAt === "number" ? card.createdAt : null;
+	}
+	return undefined;
+}
+
+/**
+ * 这张卡的建卡时间，用来排除「卡号被新卡重用」。读不到返回 null 或抛错；这一步只在确认卡登记过依据之后才走到，
+ * 调用方一律按「查不出来」拦住。
+ *
+ * board.json 是「已提交快照」的投影：看板先把新状态整份写进快照日志，再重放到 board.json，最后删掉日志
+ * （见 docs/filesystem-kernel-write-locks-and-workspace-state-snapshot-commits.md）。所以日志在的时候以日志里的
+ * 看板正文为准——卡刚建好、投影还没完成时 board.json 里没有它；卡号刚被新卡重用时 board.json 里还是旧卡。
+ * 日志不在，说明此前提交的状态都已经重放完，读 board.json 就够。建卡时间建卡后不变，不需要与会话文件对齐的一致读。
+ * 这里只读、不替看板补做重放。
  */
 export async function readTaskCreatedAtFromPersistedBoard(
 	workspaceId: string,
@@ -34,15 +58,16 @@ export async function readTaskCreatedAtFromPersistedBoard(
 ): Promise<number | null> {
 	// 别的设备上的项目带「实例~项目」形式的 ID，不能拼进本机路径。
 	if (!workspaceId || /[~/\\]|^\.+$/u.test(workspaceId)) return null;
-	const board: unknown = JSON.parse(await readFile(resolveBoardFilePath(workspaceId), "utf8"));
-	if (!isPlainRecord(board) || !Array.isArray(board.columns)) return null;
-	for (const column of board.columns) {
-		if (!isPlainRecord(column) || !Array.isArray(column.cards)) continue;
-		for (const card of column.cards)
-			if (isPlainRecord(card) && card.id === taskId)
-				return typeof card.createdAt === "number" ? card.createdAt : null;
+	const boardFilePath = resolveBoardFilePath(workspaceId);
+	const snapshotCommitFilePath = join(dirname(boardFilePath), WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME_FOR_GATE);
+	const commit = await readJsonFileIfPresent(snapshotCommitFilePath);
+	if (commit !== null) {
+		if (!isPlainRecord(commit) || commit.workspaceId !== workspaceId || typeof commit.boardJsonText !== "string")
+			throw new Error("看板的快照日志读不懂，无法确认这张卡的建卡时间");
+		return findTaskCreatedAtInBoard(JSON.parse(commit.boardJsonText) as unknown, taskId) ?? null;
 	}
-	return null;
+	const board: unknown = JSON.parse(await readFile(boardFilePath, "utf8"));
+	return findTaskCreatedAtInBoard(board, taskId) ?? null;
 }
 
 function readHookEventName(payload: Record<string, unknown>, optionHookEventName: string | undefined): string {
@@ -65,7 +90,8 @@ export interface ToolCallGateHookInput {
 
 /**
  * 要拒绝这次工具调用时，返回写到 hook 标准输出的 JSON；放行时返回 null。
- * 这里出的任何错都放行：hook 出错不能让 agent 的每条命令都跑不了。已登记依据的卡的出错会留在裁决记录里。
+ * hook 自己出的错（读不懂输入之类）都放行：hook 出错不能让 agent 的每条命令都跑不了。
+ * 已确认登记过依据的卡查不出依据有没有变时不在此列：那由 evaluateToolCallGate 裁决为拦住，照常拒绝。
  */
 export async function resolveToolCallGateHookDenialJson(input: ToolCallGateHookInput): Promise<string | null> {
 	try {
@@ -106,7 +132,7 @@ const PUBLICATION_CHECK_TIME_LIMIT_MS = 2_000;
 /**
  * 公开交回命令自己做的同一道检查。hook 只看得见 agent 直接敲的命令；
  * 经脚本或技能执行入口发起的交回不过 hook，要靠这里。
- * 返回拒绝的话（与 hook 给的是同一段），或 null 放行；任何出错都放行。
+ * 返回拒绝的话（与 hook 给的是同一段），或 null 放行。超时放行；登记过依据但查不出依据有没有变的照常拒绝。
  */
 export async function resolvePublicationRefusalForTask(input: {
 	workspaceId: string;

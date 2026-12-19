@@ -6,10 +6,10 @@ import { createHash } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import { talksAboutQuotaRemainingStatus } from "./quota-status-talk";
+import { questionAndAnswerTalkAboutQuotaRemainingStatus, talksAboutQuotaRemainingStatus } from "./quota-status-talk";
 import {
 	appendRecordLines,
-	ensureRecordsDirectory,
+	isMissingFileError,
 	type RecordsStorage,
 	readRecordLines,
 	recordsPaths,
@@ -106,9 +106,11 @@ export function buildUtteranceId(input: { agent: string; nativeSessionId: string
 	return `${input.agent}:${input.nativeSessionId}#${input.messageId}`;
 }
 
-// Claude 的消息 ID 是 UUID，Codex 的是 `msg_<UUID>`。
+// Claude 的消息 ID 是 UUID，Codex 的是 `msg_<UUID>`；选项作答和驳回计划时附的话的 ID 是
+// 「工具调用号或消息 ID」加一段后缀（`/q2`、`/plan-rejection-followup`），工具调用号（`toolu_…`、`call_…`）也全局唯一。
+// 后缀要算进去：同一次提问里两道题答了同一个字，时间和正文都一样，只有题号不同。
 const GLOBALLY_UNIQUE_MESSAGE_ID_PATTERN =
-	/^(?:[a-z]+_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+	/^(?:(?:[a-z]+_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?:toolu|call)_[A-Za-z0-9_-]{8,})(?:\/[a-z0-9-]+)?$/u;
 
 /**
  * 消息 ID 全局唯一（UUID 之类）时按 ID 去重；只在会话内唯一（如行号）时按「时间＋正文摘要」去重，
@@ -152,8 +154,13 @@ function yearMonthOf(isoTime: string | null, fallback: Date): string {
  */
 export async function loadUtteranceIndex(storage: RecordsStorage): Promise<UtteranceIndexSnapshot> {
 	const directory = recordsPaths.utteranceDirectory(storage.rootDirectory);
-	await ensureRecordsDirectory(directory);
-	const fileNames = (await readdir(directory)).filter((name) => name.endsWith(".jsonl")).sort();
+	let fileNames: string[];
+	try {
+		fileNames = (await readdir(directory)).filter((name) => name.endsWith(".jsonl")).sort();
+	} catch (error) {
+		if (!isMissingFileError(error)) throw error;
+		return { utterances: [], retractedUtteranceIds: new Set(), unreadableLineCount: 0 };
+	}
 	const byId = new Map<string, UtteranceRecord>();
 	const latestRetractionAtById = new Map<string, string>();
 	let unreadableLineCount = 0;
@@ -232,7 +239,22 @@ export interface UtteranceSearchQuery {
  * 可以当引文（照常逐字核验），但引文的文字不显示。按正文现算，不落盘：判断规则改了不用重新收录。
  */
 export function isUtteranceWithheldFromOutput(utterance: UtteranceRecord): boolean {
-	return talksAboutQuotaRemainingStatus(`${utterance.question?.text ?? ""}\n${utterance.text}`);
+	// 选项题连题头、没选的选项和附言一起看：查询会把整道题带出来，哪一处谈到都不能输出。
+	// 一问一答合起来看：题面问额度怎么样、选的是「不多了」，分开看都不算。
+	const question = utterance.question;
+	if (!question)
+		return (
+			talksAboutQuotaRemainingStatus(utterance.text) ||
+			(utterance.spans.some((span) => span.kind === "program_delivered") &&
+				talksAboutQuotaRemainingStatus(userWrittenWholeText(utterance)))
+		);
+	return questionAndAnswerTalkAboutQuotaRemainingStatus([
+		question.text,
+		question.header ?? "",
+		...question.options,
+		question.note ?? "",
+		utterance.text,
+	]);
 }
 
 /** 引文不显示时，出处里代替引文文字的字样。 */
@@ -314,14 +336,22 @@ function overlapsSpan(spans: readonly UtteranceSpan[], kind: UtteranceSpanKind, 
 }
 
 /**
- * 引文必须是原话的精确片段：逐字符比对，不折叠空白、不分大小写、不纠正标点。
+ * 用户在这条消息里写的全部内容：去掉程序投递的片段，首尾空白不计。
+ * 引用「整条原话」时用它，不要直接拿 `text`：`text` 里可能夹着程序片段，带着它的引文核不过。
+ */
+export function userWrittenWholeText(utterance: Pick<UtteranceRecord, "text" | "spans">): string {
+	return removeSpans(utterance.text, utterance.spans, "program_delivered").trim();
+}
+
+/**
+ * 引文必须是原话的精确片段：逐字符比对，区分大小写，保留空白和标点。
  * 同一段文字在原话里出现多次时取最好的一处：先要不碰程序投递的片段，其次优先全在键入部分的。
  */
 export function verifyQuoteAgainstUtterance(utterance: UtteranceRecord | null, quoteText: string): QuoteVerification {
 	if (!utterance) return { verified: false, failure: "utterance_not_in_index", utterance: null };
 	if (!quoteText) return { verified: false, failure: "quote_is_empty", utterance };
 	// 消息里混有程序投递的片段时，「整条」指去掉这些片段后用户写的全部内容。
-	const userWrittenText = removeSpans(utterance.text, utterance.spans, "program_delivered").trim();
+	const userWrittenText = userWrittenWholeText(utterance);
 	const isWholeUtterance = quoteText.trim() === userWrittenText && userWrittenText.length > 0;
 	let searchFrom = 0;
 	let foundAny = false;
@@ -339,6 +369,25 @@ export function verifyQuoteAgainstUtterance(utterance: UtteranceRecord | null, q
 	}
 	if (pastedOccurrence)
 		return { verified: true, utterance, ...pastedOccurrence, grade: "pasted_or_composed", isWholeUtterance };
+	// 用户的话被程序片段隔成前后两截时，「整条」在正文里不是连着的一段，上面的逐字查找找不到它
+	// （或只在程序片段里碰巧找到同样的字）。这时引文要与用户写的全部内容一字不差，才当整条认。
+	const programSpans = utterance.spans.filter((span) => span.kind === "program_delivered");
+	if (programSpans.length > 0 && userWrittenText.length > 0 && quoteText === userWrittenText) {
+		const touchesPasted = utterance.spans.some(
+			(span) =>
+				span.kind === "pasted_or_composed" &&
+				!programSpans.some((program) => program.start <= span.start && span.end <= program.end),
+		);
+		return {
+			verified: true,
+			utterance,
+			// 这种引文在正文里没有连续的位置：给的是整条消息的范围，中间夹着的程序片段不属于引文。
+			start: 0,
+			end: utterance.text.length,
+			grade: touchesPasted ? "pasted_or_composed" : "typed",
+			isWholeUtterance: true,
+		};
+	}
 	return {
 		verified: false,
 		failure: foundAny ? "quote_overlaps_program_delivered_content" : "quote_text_not_found_in_utterance",

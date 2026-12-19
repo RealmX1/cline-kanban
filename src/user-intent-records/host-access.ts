@@ -91,6 +91,8 @@ export interface UserIntentHostAccess {
 	listTaskCards(workspaceId: string): Promise<HostTaskCard[]>;
 	/** 这个项目登记过的全部会话，含卡片换过主会话之后留下的旧会话和侧会话。 */
 	listSessions(workspaceId: string): Promise<HostSession[]>;
+	/** 主会话活进程的启动时间。刚启动时可能还没有原生会话身份或转录。 */
+	liveSessionStartedAt(workspaceId: string, sessionId: string): Promise<number | null>;
 	statTranscript(session: HostSession): Promise<HostTranscriptStat | null>;
 	readTranscript(session: HostSession): Promise<HostTranscriptRead>;
 	/** 对话被搬到另一份转录里接着进行时，返回接续的那一份；没有时为 null。 */
@@ -101,8 +103,8 @@ export interface UserIntentHostAccess {
 	/** 解析一份转录里的用户输入。不支持的 agent 返回 null。 */
 	parseTranscript(agent: string, jsonlText: string, transcriptPath: string): HostParsedTranscript | null;
 	/**
-	 * 用户这条消息回答的是 agent 的哪些话：同一份转录里，紧挨在它之前、上一条用户输入之后的 agent 文字。
-	 * 找不到这条消息时返回 null。
+	 * 用户这条消息回答的是 agent 的哪句话：同一份转录里紧挨在它之前的那一条 agent 文字。
+	 * 中间隔着别的用户输入、或找不到这条消息时返回 null。
 	 */
 	findAssistantTextBeforeUserMessage(
 		agent: string,

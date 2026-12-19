@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../../../src/core/runtime-bound-kanban-cli-executable";
 import { getPersistedWorkspaceBoardFilePathById } from "../../../src/state/workspace-state";
+import {
+	createWorkspaceStateSnapshotCommit,
+	WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME,
+} from "../../../src/state/workspace-state-snapshot-storage";
 import { loadDecisionLedger, proposeDecision, reviseDecision } from "../../../src/user-intent-records/decision-ledger";
 import {
 	AGENT_FACING_KANBAN_COMMAND_PREFIX,
@@ -22,6 +26,7 @@ import {
 	readTaskCreatedAtFromPersistedBoard,
 	resolvePublicationRefusalForTask,
 	resolveToolCallGateHookDenialJson,
+	WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME_FOR_GATE,
 } from "../../../src/user-intent-records/tool-call-gate-hook";
 import { sha256Hex, type UtteranceRecord } from "../../../src/user-intent-records/utterance-index";
 
@@ -129,10 +134,44 @@ it("写给 agent 的命令前缀与看板自己的约定一致", () => {
 	expect(AGENT_FACING_KANBAN_COMMAND_PREFIX).toBe(RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX);
 });
 
-it("看板文件的位置与看板自己的写法一致", () => {
+it("看板文件的位置、快照日志的文件名与看板自己的写法一致", () => {
 	expect(getPersistedBoardFilePathForGate("some-workspace")).toBe(
 		getPersistedWorkspaceBoardFilePathById("some-workspace"),
 	);
+	expect(WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME_FOR_GATE).toBe(WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME);
+});
+
+it("建卡时间以快照日志为准：卡刚建好、还没重放进 board.json 时也读得到；日志读不懂时不退回去读旧文件", async () => {
+	const resolveBoardFilePath = (workspaceId: string) => join(directory, "boards", workspaceId, "board.json");
+	const read = (taskId: string) => readTaskCreatedAtFromPersistedBoard("ws", taskId, resolveBoardFilePath);
+	expect(await read("t0001")).toBe(TASK.taskCreatedAt);
+	expect(await read("t0002")).toBeNull();
+	// 看板提交了新状态（新建了 t0002；t0001 的卡号被一张新卡重用），还没重放到 board.json。
+	const snapshotCommitFilePath = join(directory, "boards", "ws", WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME);
+	const commit = createWorkspaceStateSnapshotCommit({
+		workspaceId: "ws",
+		boardJsonText: JSON.stringify({
+			columns: [
+				{
+					id: "backlog",
+					cards: [
+						{ id: "t0002", createdAt: 1_800_000_000_000 },
+						{ id: "t0001", createdAt: 1_800_000_000_001 },
+					],
+				},
+			],
+		}),
+		sessionsJsonText: "{}",
+		meta: { revision: 2, updatedAt: 1_800_000_000_002 },
+	});
+	await writeFile(snapshotCommitFilePath, JSON.stringify(commit));
+	expect(await read("t0002")).toBe(1_800_000_000_000);
+	expect(await read("t0001")).toBe(1_800_000_000_001);
+	expect(await read("t0009")).toBeNull();
+	await writeFile(snapshotCommitFilePath, JSON.stringify({ ...commit, workspaceId: "another" }));
+	await expect(read("t0001")).rejects.toThrow("快照日志读不懂");
+	await writeFile(snapshotCommitFilePath, "{半截");
+	await expect(read("t0001")).rejects.toThrow();
 });
 
 it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有那一个问题和答复命令；答复后放行", async () => {
@@ -163,7 +202,7 @@ it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有那�
 it("不相干的调用在读任何记录之前就放行，也不留裁决记录", async () => {
 	await dispatchThenRevise();
 	expect(await hook({ command: "git status && npm run check:task" })).toBeNull();
-	expect(await hook({ command: 'grep -rn "git commit" docs' })).toBeNull();
+	expect(await hook({ command: "git log --oneline -3 && git diff --stat" })).toBeNull();
 	expect(await hook({ event: "PostToolUse" })).toBeNull();
 	expect(await hook({ agent: "kimi" })).toBeNull();
 	expect(await hook({ agent: undefined as unknown as string, taskId: null })).toBeNull();
@@ -175,14 +214,35 @@ it("不相干的调用在读任何记录之前就放行，也不留裁决记录"
 	expect((await readRecordLines(recordsPaths.gateVerdicts(storage.rootDirectory))).records).toEqual([]);
 });
 
-it("读不到这张卡的建卡时间时放行，并在裁决记录里留下出错原因", async () => {
+it("读不到这张卡的建卡时间时不放行：拒绝的话只让它把情况报上去，裁决记录里留下原因", async () => {
 	await dispatchThenRevise();
-	expect(await hook({ workspaceId: "missing" })).toBeNull();
-	expect(await hook({ workspaceId: "other~ws" })).toBeNull();
+	const denied = await hook({ workspaceId: "missing" });
+	const reason = (
+		JSON.parse(denied ?? "{}") as {
+			hookSpecificOutput?: { permissionDecision: string; permissionDecisionReason: string };
+		}
+	).hookSpecificOutput;
+	expect(reason?.permissionDecision).toBe("deny");
+	expect(reason?.permissionDecisionReason).toContain("查不出它们有没有变");
+	expect(reason?.permissionDecisionReason).toContain("请告诉编排方或用户");
+	expect(reason?.permissionDecisionReason).not.toContain("user-intent answer");
+	expect(await hook({ workspaceId: "other~ws" })).not.toBeNull();
 	const verdicts = (await readRecordLines(recordsPaths.gateVerdicts(storage.rootDirectory))).records;
-	expect(verdicts.map((record) => record.outcome)).toEqual(["error_allowed", "error_allowed"]);
+	expect(verdicts.map((record) => [record.outcome, record.blockReason])).toEqual([
+		["blocked", "depended_decision_state_unknown"],
+		["blocked", "depended_decision_state_unknown"],
+	]);
 	expect(String(verdicts[0]?.error)).toContain("ENOENT");
 	expect(await readTaskCreatedAtFromPersistedBoard("../ws", "t0001")).toBeNull();
+});
+
+it("引号里只是提到提交字样的命令也按要拦的算：依据已变、还没答复的卡照样先被提示去答复", async () => {
+	await dispatchThenRevise();
+	expect(await hook({ command: 'grep -rn "git commit" docs' })).not.toBeNull();
+	expect(await hook({ command: "# Let's commit\ngit commit -m x" })).not.toBeNull();
+	expect(await hook({ agent: "codex", command: ["git", "-c", "user.name=X", "commit", "-m", "msg"] })).not.toBeNull();
+	// 没登记过依据的卡不受影响。
+	expect(await hook({ taskId: "t0002", command: 'grep -rn "git commit" docs' })).toBeNull();
 });
 
 it("没登记过依据的卡走不到读看板文件那一步", async () => {
@@ -207,7 +267,7 @@ it("没登记过依据的卡走不到读看板文件那一步", async () => {
 	expect(boardReads).toBe(0);
 });
 
-it("公开交回命令自己做的检查：依据变了的卡被拒，答复后放行；别的卡、读不到看板时都放行", async () => {
+it("公开交回命令自己做的检查：依据变了的卡被拒，答复后放行；别的卡放行；读不到看板时不放行", async () => {
 	const decisionId = await dispatchThenRevise();
 	const check = (taskId: string, workspaceId = "ws") =>
 		resolvePublicationRefusalForTask({
@@ -220,7 +280,7 @@ it("公开交回命令自己做的检查：依据变了的卡被拒，答复后�
 	expect(refusal).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代`);
 	expect(refusal).toContain("user-intent answer --decision");
 	expect(await check("t0002")).toBeNull();
-	expect(await check("t0001", "missing")).toBeNull();
+	expect(await check("t0001", "missing")).toContain("查不出它们有没有变");
 	await answerDecisionChange(storage, () => loadDecisionLedger(storage, UTTERANCES), {
 		task: TASK,
 		decisionId,
@@ -232,7 +292,7 @@ it("公开交回命令自己做的检查：依据变了的卡被拒，答复后�
 	const verdicts = (await readRecordLines(recordsPaths.gateVerdicts(storage.rootDirectory))).records;
 	expect(verdicts.map((record) => [record.commandKind, record.outcome])).toEqual([
 		["publish", "blocked"],
-		["publish", "error_allowed"],
+		["publish", "blocked"],
 		["publish", "allowed"],
 	]);
 });
