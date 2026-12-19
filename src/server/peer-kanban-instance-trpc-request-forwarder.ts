@@ -751,8 +751,8 @@ function parseJsonOrReject(text: string, description: string): unknown {
 }
 
 export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
-	isVerifiedBrowserForHandover?: (request: IncomingMessage) => Promise<boolean>;
 	isVerifiedBrowserForPublicMainConfirmation?: (request: IncomingMessage) => Promise<boolean>;
+	isVerifiedBrowserForHandover?: (request: IncomingMessage) => Promise<boolean>;
 	verifyWebUiPageLoadRequestOriginNonce: (
 		request: IncomingMessage,
 	) => KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
