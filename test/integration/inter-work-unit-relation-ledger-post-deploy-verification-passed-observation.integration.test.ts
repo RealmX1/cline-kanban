@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -49,6 +49,7 @@ describe("inter-work-unit relation ledger post-deploy verification passed observ
 		const sandbox = createTempDir("kanban-post-deploy-verification-passed-observation-");
 		const previousHome = process.env.HOME;
 		process.env.HOME = sandbox.path;
+		vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", join(sandbox.path, "ledger"));
 		const deploymentId = randomUUID();
 		const state: RuntimePostDeployVerificationState = {
 			deploymentGroups: [
@@ -68,7 +69,18 @@ describe("inter-work-unit relation ledger post-deploy verification passed observ
 							checklist: [],
 							verifiedAt: null,
 							boardMovedToDoneAt: null,
-							pendingConfirmation: null,
+							taskIncarnationCreatedAtEpochMs: 123,
+							pendingConfirmation: {
+								token: randomUUID(),
+								columnIdAtIssuance: "review",
+								expiresAtIso: new Date(Date.now() + 900_000).toISOString(),
+								requiredAcknowledgements: ["skip_validation"],
+								kanbanCliCompletionAuthorizedBeforeMoveIntoDone: {
+									authorizedAtIso: new Date().toISOString(),
+									confirmationTokenHandshakeSkippedByKanbanCliBreakGlassForceFlag: true,
+									uncheckedChecklistItemClosureReasons: [],
+								},
+							},
 							droppedReason: null,
 							...buildPostDeployVerificationTaskFieldsAddedForDeploymentAttributionAndClosureWithDefaults(),
 						},
@@ -82,8 +94,12 @@ describe("inter-work-unit relation ledger post-deploy verification passed observ
 		const activatedLiveCapture = activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture();
 		try {
 			// CLI 完成动词在 CLI 进程里核对、移列后，经这个 runtime 入口写 verifiedAt。
+			let currentCreatedAt: number | null = null;
 			const deploymentApi = createDeploymentApi({
-				loadBoardTasksForWorkspace: async () => [],
+				loadBoardTasksForWorkspace: async () =>
+					currentCreatedAt === null
+						? []
+						: [{ taskId: "p0001", columnId: "trash", taskIncarnationCreatedAtEpochMs: currentCreatedAt }],
 				loadTaskAgentResponsePreview: async () => null,
 			});
 			const markedFromAnotherWorkspace =
@@ -97,16 +113,24 @@ describe("inter-work-unit relation ledger post-deploy verification passed observ
 					},
 				);
 			expect(markedFromAnotherWorkspace.ok).toBe(false);
-			const marked = await deploymentApi.markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone(
-				{ workspaceId: "workspace-post-deploy-verification", workspacePath: "/tmp/repo" },
-				{
-					deploymentId,
-					taskId: "p0001",
-					forcedCompletionWithoutAllVerificationsPassed: true,
-					confirmedAcknowledgements: ["skip_validation"],
-				},
-			);
+			const recordCompletion = () =>
+				deploymentApi.markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone(
+					{ workspaceId: "workspace-post-deploy-verification", workspacePath: "/tmp/repo" },
+					{
+						deploymentId,
+						taskId: "p0001",
+						forcedCompletionWithoutAllVerificationsPassed: true,
+						confirmedAcknowledgements: ["skip_validation"],
+					},
+				);
+			// 卡缺失或同号换代都不能消费旧授权；只有同一实例在 Done 才能首次通过。
+			expect((await recordCompletion()).ok).toBe(false);
+			currentCreatedAt = 456;
+			expect((await recordCompletion()).ok).toBe(false);
+			currentCreatedAt = 123;
+			const marked = await recordCompletion();
 			expect(marked.ok).toBe(true);
+			expect(marked.task?.verifiedAt).toBeTruthy();
 			const verifiedAt = marked.task?.verifiedAt;
 			expect((await markTaskVerified(deploymentId, "p0001", "2026-06-02T00:00:00.000Z")).ok).toBe(true);
 
@@ -136,6 +160,7 @@ describe("inter-work-unit relation ledger post-deploy verification passed observ
 			registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
+			vi.unstubAllEnvs();
 			sandbox.cleanup();
 		}
 		// 用例超时覆盖：账本提交等待 15s + 激活与停用 Worker。
@@ -145,6 +170,7 @@ describe("inter-work-unit relation ledger post-deploy verification passed observ
 		const sandbox = createTempDir("kanban-post-deploy-verification-passed-observation-drain-");
 		const previousHome = process.env.HOME;
 		process.env.HOME = sandbox.path;
+		vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", join(sandbox.path, "ledger"));
 		const olderActivatedLiveCapture = activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture();
 		let newerActivatedLiveCapture: ReturnType<
 			typeof activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture
@@ -240,6 +266,7 @@ describe("inter-work-unit relation ledger post-deploy verification passed observ
 			registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
+			vi.unstubAllEnvs();
 			sandbox.cleanup();
 		}
 	});

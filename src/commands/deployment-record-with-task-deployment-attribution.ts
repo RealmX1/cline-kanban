@@ -21,6 +21,7 @@ import {
 import {
 	createDeploymentGroup,
 	findActiveDeploymentGroupOfWorkspace,
+	verificationTaskIncarnationChanged,
 } from "../deployment/post-deploy-verification-state";
 import {
 	computeTaskDeploymentAttributionsAgainstDeployment,
@@ -211,11 +212,13 @@ async function recordDeploymentFromValidatedSource(
 			throw new Error("部署前驱已变化且原登记未查得；保留未知，不覆盖他人部署或另建一组");
 		}
 	}
-	const board = await loadWorkspaceBoardById(workspace.workspaceId);
+	const board = await loadWorkspaceBoardById(workspace.workspaceId, { requireCompleteRead: true });
+	const createdAtByTaskId = new Map<string, number>();
 	const columnIdByTaskId = new Map<string, RuntimeBoardColumnId>();
 	for (const column of board.columns) {
 		for (const card of column.cards) {
 			columnIdByTaskId.set(card.id, column.id);
+			createdAtByTaskId.set(card.id, card.createdAt);
 		}
 	}
 	const previousActiveGroup = findActiveDeploymentGroupOfWorkspace(state, workspace.workspaceId);
@@ -242,6 +245,12 @@ async function recordDeploymentFromValidatedSource(
 		const currentColumnId = columnIdByTaskId.get(previousTask.taskId);
 		if (
 			!isPostDeployVerificationTaskAwaitingVerification(previousTask) ||
+			(previousActiveGroup &&
+				verificationTaskIncarnationChanged(
+					previousTask,
+					createdAtByTaskId.get(previousTask.taskId),
+					previousActiveGroup,
+				)) ||
 			currentColumnId === undefined ||
 			currentColumnId === "trash" ||
 			currentColumnId === "backlog"
@@ -305,6 +314,7 @@ async function recordDeploymentFromValidatedSource(
 	const groupTasks: RuntimePostDeployVerificationTask[] = candidates.map((candidate) => {
 		const assembled = assemblePostDeployVerificationTaskForDeploymentGroup({
 			...candidate,
+			taskIncarnationCreatedAtEpochMs: createdAtByTaskId.get(candidate.taskId),
 			deploymentId,
 			authoredChecklistItems: authoredItemsByTaskId.get(candidate.taskId) ?? [],
 			taskDeploymentAttributionComputation: attributionComputationsByTaskId.get(candidate.taskId) ?? null,
@@ -340,6 +350,19 @@ async function recordDeploymentFromValidatedSource(
 					? () => assertRecordedDeploymentRuntimeGeneration(executionDirectory, boundExecution.manifest)
 					: undefined,
 			tasks: groupTasks,
+			loadCurrentBoardTasks: async () => {
+				const latest = await loadWorkspaceBoardById(workspace.workspaceId, {
+					requireCompleteRead: true,
+					requireExistingBoard: true,
+				});
+				return latest.columns.flatMap((column) =>
+					column.cards.map((card) => ({
+						taskId: card.id,
+						columnId: column.id,
+						taskIncarnationCreatedAtEpochMs: card.createdAt,
+					})),
+				);
+			},
 			previousActiveGroupDeploymentIdObservedByUnlockedPreReadByCarriedForwardTaskId,
 		},
 		nowIso,
