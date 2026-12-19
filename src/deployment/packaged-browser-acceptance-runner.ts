@@ -179,6 +179,8 @@ export function buildIsolatedPackagedRuntimeEnvironment(input: {
 		KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_DISABLED: "1",
 		KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT: join(homeDirectory, "claude-account-usage"),
 		KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT: join(homeDirectory, "task-incident-archive"),
+		KANBAN_DISPATCHED_WORK_MONITORING_STORAGE_ROOT: join(homeDirectory, "dispatched-work-monitoring"),
+		KANBAN_DISPATCHED_WORK_MONITORING_DISABLED: "1",
 		KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR: join(homeDirectory, "runtime-logs"),
 		KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR: join(homeDirectory, "diagnostic-journals"),
 		KANBAN_SHARED_VALIDATION_RECEIPTS: "off",

@@ -111,6 +111,7 @@ import { createTaskAgentConversationModelTokenUsageJournalMonitor } from "../dia
 import { createTaskAttributedProcessTreeResourceSampler } from "../diagnostics/task-attributed-process-tree-resource-sampler";
 import { createTaskWorktreeDiskUsageMeasurementMonitor } from "../diagnostics/task-worktree-disk-usage-measurement-monitor";
 import { logTuiFreezeError } from "../diagnostics/tui-freeze-logger";
+import { createDispatchedWorkMonitoringService } from "../dispatched-work-monitoring/monitoring-service";
 import { translateExplorationThreadGraphMaintenanceOutcome } from "../exploration-thread-graph/exploration-thread-graph-maintenance-outcome-translation";
 import { createExplorationThreadGraphMaintenanceTrigger } from "../exploration-thread-graph/exploration-thread-graph-maintenance-trigger";
 import { loadExplorationThreadGraphProjection } from "../exploration-thread-graph/exploration-thread-graph-projection-loader";
@@ -801,6 +802,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 		return Array.from(summariesByTaskId.values());
 	};
+	// 派出工作的监控：只读的规则循环，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
+	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
+		listLiveSessionSummaries: listProjectRuntimeSessionSummaries,
+		getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+		listPublicationConfirmationsAwaitingClick: (workspaceId) =>
+			deps.workspaceRegistry.publicMainConfirmations?.list(workspaceId) ?? [],
+		warn: deps.warn,
+	});
 	let stopSystemLoadAndRuntimeStatusSampler: (() => void) | undefined;
 	// 「停止生成响应后固定宽限期」回收调度器。放在这里是因为三种 transport 的服务持有者都在本作用域：
 	// listProjectRuntimeSessionSummaries 已经把三条 summary 流合并成一个查询面，正是陈旧定时器防护
@@ -2766,6 +2775,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				? dailyWorkProgressStatisticsService
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
+			dispatchedWorkMonitoringApi: dispatchedWorkMonitoringService.api,
 			deviceUsageApi: {
 				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
 				readLocal: readDeviceUsage,
@@ -3592,6 +3602,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskLookupConversationApi.close(),
 			dailyWorkProgressStatisticsService.close(),
 			crossDevicePeriodicRefreshService.close(),
+			dispatchedWorkMonitoringService.stop(),
 			Promise.resolve().then(() => {
 				unregisterClaudeAccountUsageMonitorSessionSummaryObserver?.();
 				return claudeAccountUsageMonitorService.close();
@@ -3737,6 +3748,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	dailyWorkProgressStatisticsService.start();
 	crossDevicePeriodicRefreshService.start();
 	claudeAccountUsageMonitorService.start();
+	dispatchedWorkMonitoringService.start();
 
 	return {
 		url,
