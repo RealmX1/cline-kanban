@@ -825,6 +825,7 @@ export function createTaskCardActionApi(
 			workspaceId: workspaceScope.workspaceId,
 			taskId: input.taskId,
 			boardColumnIdOfTaskCardBeforeMove: boardColumnIdBeforeMove,
+			taskIncarnationCreatedAtEpochMs: foundBeforeAuthorization?.taskCard.createdAt,
 			postDeployVerificationDoneEntryClosure: input.postDeployVerificationDoneEntryClosure,
 			postDeployVerificationCompletionPath:
 				"kanban_runtime_task_card_action_move_into_done_through_post_deploy_verification_done_entry_gate",

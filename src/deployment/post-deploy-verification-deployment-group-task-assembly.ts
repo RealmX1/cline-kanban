@@ -189,12 +189,11 @@ export function assemblePostDeployVerificationTaskForDeploymentGroup(
 		appendedAuthoredItemCount,
 		task: {
 			taskId: input.taskId,
-			...((carried ? carried.taskIncarnationCreatedAtEpochMs : input.taskIncarnationCreatedAtEpochMs) === undefined
+			...((carried?.taskIncarnationCreatedAtEpochMs ?? input.taskIncarnationCreatedAtEpochMs) === undefined
 				? {}
 				: {
-						taskIncarnationCreatedAtEpochMs: carried
-							? carried.taskIncarnationCreatedAtEpochMs
-							: input.taskIncarnationCreatedAtEpochMs,
+						taskIncarnationCreatedAtEpochMs:
+							carried?.taskIncarnationCreatedAtEpochMs ?? input.taskIncarnationCreatedAtEpochMs,
 					}),
 			...(carried?.postDeployVerificationTaskInstanceId
 				? { postDeployVerificationTaskInstanceId: carried.postDeployVerificationTaskInstanceId }
@@ -293,7 +292,8 @@ export function reconcileCarriedForwardDeploymentGroupTaskAgainstPreviousCopyWit
 	}
 
 	const closureInFlight =
-		previous.pendingConfirmation !== null || previous.doneEntryClosureAuthorizationInFlight !== null;
+		previous.pendingConfirmation?.kanbanCliCompletionAuthorizedBeforeMoveIntoDone !== undefined ||
+		previous.doneEntryClosureAuthorizationInFlight !== null;
 	const checklist = structuredClone(previous.checklist);
 	if (!closureInFlight) {
 		// 组装时已按最新注册刷新过定义字段的 authored 项：同 id 只刷新定义、保留旧副本当前的勾选与运行结果；新 id 追加。
@@ -309,7 +309,8 @@ export function reconcileCarriedForwardDeploymentGroupTaskAgainstPreviousCopyWit
 			"carried_forward_with_previous_copy_current_progress_and_in_flight_closure",
 		task: {
 			...assembled,
-			taskIncarnationCreatedAtEpochMs: previous.taskIncarnationCreatedAtEpochMs,
+			taskIncarnationCreatedAtEpochMs:
+				previous.taskIncarnationCreatedAtEpochMs ?? assembled.taskIncarnationCreatedAtEpochMs,
 			...(previous.postDeployVerificationTaskInstanceId
 				? { postDeployVerificationTaskInstanceId: previous.postDeployVerificationTaskInstanceId }
 				: {}),

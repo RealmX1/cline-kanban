@@ -17,7 +17,7 @@ import {
 	applyVerificationRunResultWithinStateLock,
 	findPostDeployVerificationTaskFollowingCarriedForwardChain,
 	mutatePostDeployVerificationState,
-	readPostDeployVerificationStateCorruptionTolerant,
+	readPostDeployVerificationStateSnapshot,
 	reconcileVerificationTaskIncarnationWithinStateLock,
 } from "./post-deploy-verification-state";
 import {
@@ -327,7 +327,7 @@ export async function reconcileVerificationExecutionAttempts(
 	deps: VerificationExecutionRecoveryDependencies = {},
 ): Promise<void> {
 	const nowIso = new Date().toISOString();
-	let snapshot = await readPostDeployVerificationStateCorruptionTolerant(nowIso);
+	let snapshot = await readPostDeployVerificationStateSnapshot(true);
 	if (
 		snapshot.deploymentGroups.some((group) =>
 			group.tasks.some((task) =>
@@ -336,7 +336,7 @@ export async function reconcileVerificationExecutionAttempts(
 		)
 	) {
 		await mutatePostDeployVerificationState(nowIso, () => undefined);
-		snapshot = await readPostDeployVerificationStateCorruptionTolerant(nowIso);
+		snapshot = await readPostDeployVerificationStateSnapshot(true);
 	}
 	const publicRunningAttempts = new Map<string, RuntimePostDeployVerificationRun>();
 	for (const group of snapshot.deploymentGroups)
@@ -416,7 +416,11 @@ export async function reconcileVerificationExecutionAttempts(
 					currentTaskIncarnationCreatedAtEpochMs !== null &&
 					currentTaskIncarnationCreatedAtEpochMs !== undefined
 				)
-					reconcileVerificationTaskIncarnationWithinStateLock(found.task, currentTaskIncarnationCreatedAtEpochMs);
+					reconcileVerificationTaskIncarnationWithinStateLock(
+						found.task,
+						currentTaskIncarnationCreatedAtEpochMs,
+						found.group,
+					);
 				if (!found || !item || item.run?.verificationExecutionAttemptId !== attempt.verificationExecutionAttemptId)
 					continue;
 				if (
