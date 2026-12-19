@@ -16,6 +16,7 @@ import {
 	HOST_TEST_LOW_PRIORITY_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
+	normalizeTestColorEnvironment,
 	readCanaryStructuredOutcome,
 	STAGED_FULL_ROOT_TEST_PROJECTS,
 } from "../../test/utilities/host-test-resource-concurrency-gate";
@@ -1066,6 +1067,8 @@ export async function runMainlineTestTrain(options: {
 			[HOST_TEST_LOW_PRIORITY_ENV_VAR]: "1",
 			[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 		};
+		// 历史候选使用它自己的测试入口，可能还没有清理颜色变量。
+		normalizeTestColorEnvironment(childEnv);
 		if (options.resourcePriority === "train_recovery") {
 			childEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR] = "train_recovery";
 		} else {

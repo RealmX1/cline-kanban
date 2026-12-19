@@ -9,6 +9,7 @@ import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration
 import {
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_LOW_PRIORITY_ENV_VAR,
+	normalizeTestColorEnvironment,
 } from "../../test/utilities/host-test-resource-concurrency-gate";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "../core/peer-task-claim-contract";
 import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
@@ -322,9 +323,11 @@ async function runProcessCollectingOutput(
 			settled = true;
 			resolvePromise(outcome);
 		};
+		const env = { ...process.env, ...envOverrides };
+		normalizeTestColorEnvironment(env);
 		const child = spawn(command, args, {
 			cwd,
-			env: { ...process.env, ...envOverrides },
+			env,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		child.stdout?.on("data", (chunk: Buffer) => {

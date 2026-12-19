@@ -57,6 +57,7 @@ import {
 	type HostTestResourcePool,
 	isProcessAlive,
 	isVitestWatchMode,
+	normalizeTestColorEnvironment,
 	readCanaryStructuredOutcome,
 	resolveExplicitHostTestResourcePoolOverride,
 	STAGED_FULL_ROOT_TEST_PROJECTS,
@@ -1239,14 +1240,16 @@ async function main(): Promise<void> {
 	const startedAtIso = new Date().toISOString();
 
 	try {
+		const childEnv = buildChildEnvironment({
+			heavySlotExclusive: slot.pool === "heavy-test" && !slot.bypassed,
+			allowFullSuite: plan.allowFullSuite,
+		});
+		if (mode.startsWith("web:test")) normalizeTestColorEnvironment(childEnv);
 		const completion = await spawnCommandWithOptionalReceiptTee({
 			command: plan.command,
 			args: plan.args,
 			cwd: plan.cwd,
-			env: buildChildEnvironment({
-				heavySlotExclusive: slot.pool === "heavy-test" && !slot.bypassed,
-				allowFullSuite: plan.allowFullSuite,
-			}),
+			env: childEnv,
 			onSpawn: (childPid) => {
 				slot.updateChildProcess(childPid);
 				plan.onChildSpawn(childPid);

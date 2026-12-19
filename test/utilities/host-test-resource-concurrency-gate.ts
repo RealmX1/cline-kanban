@@ -137,6 +137,17 @@ export const HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR = "KANBAN_RVF_REVIEWER_SESSI
 export const HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR = "KANBAN_ALLOW_FULL_TEST_SUITE";
 export const HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR = "KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID";
 
+// 看板 PTY 强制彩色，Codex 命令又设置 NO_COLOR。两者并存时 Node 查询颜色深度会向 stderr 写警告。
+// 只清理测试子进程的环境副本。FORCE_COLOR 即使设为 "0"，Vitest 也会因变量存在而强制输出颜色。
+export function normalizeTestColorEnvironment(env: NodeJS.ProcessEnv): void {
+	delete env.FORCE_COLOR;
+	delete env.NO_COLOR;
+	delete env.NODE_DISABLE_COLORS;
+	delete env.CLICOLOR;
+	delete env.CLICOLOR_FORCE;
+	delete env.COLORTERM;
+}
+
 export const STAGED_FULL_ROOT_TEST_PROJECTS = [
 	"precommit-safe",
 	"runtime-integration-parallel",

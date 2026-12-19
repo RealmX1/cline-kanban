@@ -31,6 +31,7 @@ import {
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
 	isVitestWatchMode,
+	normalizeTestColorEnvironment,
 	resolveExplicitHostTestResourcePoolOverride,
 	resolveExplicitHostTestResourcePriority,
 	resolveVitestResourcePriority,
@@ -344,6 +345,7 @@ function createIsolatedChildTestEnvironment(
 		mkdirSync(directoryPath, { recursive: true });
 	}
 	const environmentVariables = createGitEnvironmentWithoutInheritedRepositoryLocationVariables();
+	normalizeTestColorEnvironment(environmentVariables);
 	delete environmentVariables.TMUX;
 	delete environmentVariables.TMUX_PANE;
 	delete environmentVariables[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR];
