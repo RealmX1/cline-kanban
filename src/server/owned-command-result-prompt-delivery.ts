@@ -1,4 +1,14 @@
-import type { InjectionLedgerTerminalDeliveryReceipt, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { stat } from "node:fs/promises";
+import {
+	parseTranscriptJsonRecord,
+	readBoundedJsonLines,
+} from "../agent-session-history/bounded-agent-transcript-reader";
+import { parseNativeAgentConversationTranscriptActivity } from "../agent-session-history/native-agent-conversation-transcript-activity";
+import type {
+	InjectionLedgerTerminalDeliveryReceipt,
+	QueuedTaskPromptDeliveryEntry,
+	RuntimeTaskSessionSummary,
+} from "../core/api-contract";
 import { injectionLedgerTerminalDeliveryReceiptSchema } from "../core/api-contract";
 import {
 	getMatchingCodexNativePromptHistoricalAcceptance,
@@ -6,19 +16,24 @@ import {
 	isOwnedCommandResultDefinitelyUnsubmittedAcrossTransports,
 	isOwnedCommandResultInjectionBoundToExecution,
 } from "../core/codex-native-prompt-delivery-journal";
+import { selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance } from "../core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
 import {
 	createPendingTaskMessageInjectionRecord,
 	findTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
+	isTaskMessageInjectionRecordLateConfirmable,
 	readTaskMessageInjectionLedger,
+	recordTaskMessageLateConfirmedTerminalDeliveryOutcome,
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
 import {
 	beginManagedTaskPromptDelivery,
+	MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
 	settleManagedTaskPromptDelivery,
 } from "../state/managed-task-prompt-delivery-coordinator";
+import { findQueuedTaskPromptDeliveryHistoryRecord } from "../state/queued-task-prompt-delivery-history-archive";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
 import type { TaskCommandExecutionDependencies } from "../task-command-execution/task-command-execution-service";
@@ -164,6 +179,69 @@ export async function readOwnedCommandResultReadinessTimeoutObservedAtEpochMs(
 	return timeout ? Date.parse(timeout.observedAtIso) : null;
 }
 
+// 旧的已确认输入可能早于观察器基线，也可能已离开尾窗。仅在所属执行的有界恢复轮次读取，
+// 严格限制原生会话、投递代际和实际接受时间。截断或同文歧义时不以“最后一次”猜测。
+// 不调用实时输入漏斗，绝不触发新回合、交接或其它执行的等待解除。
+export async function readOwnedClaudeResultAcceptance(
+	entry: QueuedTaskPromptDeliveryEntry,
+	summary: RuntimeTaskSessionSummary,
+) {
+	const identity = summary.agentNativeConversationSessionIdentity;
+	const incarnation = summary.runtimeSessionIncarnationId;
+	if (
+		summary.agentId !== "claude" ||
+		identity?.sourceAgentId !== "claude" ||
+		!identity.transcriptPath ||
+		!incarnation ||
+		entry.managedDelivery?.targetRuntimeSessionIncarnationId !== incarnation ||
+		entry.managedDelivery.targetNativeSessionId !== identity.nativeSessionId ||
+		entry.deliveryState !== "settled_failed"
+	)
+		return null;
+	const path = identity.transcriptPath;
+	const before = await stat(path);
+	const budget = 32 * 1024 * 1024;
+	if (!before.isFile() || before.size > budget) return null;
+	const { lines, transcriptWasTruncated } = await readBoundedJsonLines(path, before.size, budget, "claude");
+	if (transcriptWasTruncated) return null;
+	let match = null;
+	for (const line of lines) {
+		const record = parseTranscriptJsonRecord(line);
+		if (
+			!record ||
+			record.sessionId !== identity.nativeSessionId ||
+			(record.type !== "user" && record.type !== "attachment")
+		)
+			continue;
+		const event = parseNativeAgentConversationTranscriptActivity({ identity, record, serializedRecord: line });
+		if (
+			!event?.submittedPromptText ||
+			event.activityKind !== "accepted_user_input" ||
+			!selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance(
+				[entry],
+				{
+					runtimeSessionIncarnationId: incarnation,
+					nativeSessionId: identity.nativeSessionId,
+					acceptedAtMs: event.observedAtMs,
+					submittedPromptText: event.submittedPromptText,
+					agentId: "claude",
+				},
+				MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
+			)
+		)
+			continue;
+		if (match) return null;
+		match = event;
+	}
+	const after = await stat(path);
+	return before.dev === after.dev &&
+		before.ino === after.ino &&
+		before.size === after.size &&
+		before.mtimeMs === after.mtimeMs
+		? match
+		: null;
+}
+
 export async function reconcileOwnedCommandResultPromptDelivery(
 	record: TaskCommandExecutionRecord,
 	getSummary: (conversationSessionId: string) => RuntimeTaskSessionSummary | null,
@@ -179,9 +257,19 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 			acceptance.submittedPromptSha256 === record.resultDelivery.textSha256)
 	)
 		return "native_accepted";
-	const managed = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(record.workspaceId)).entriesByTaskId[
-		record.originatingConversationSessionId
-	]?.find((entry) => entry.queueEntryId === record.resultDelivery?.resultId);
+	const hot =
+		(await readWorkspaceQueuedTaskPromptDeliverySnapshot(record.workspaceId)).entriesByTaskId[
+			record.originatingConversationSessionId
+		] ?? [];
+	const managed =
+		hot.find((entry) => entry.queueEntryId === record.resultDelivery?.resultId) ??
+		(
+			await findQueuedTaskPromptDeliveryHistoryRecord(
+				record.workspaceId,
+				record.originatingConversationSessionId,
+				record.resultDelivery.resultId,
+			)
+		)?.entry;
 	const managedReceipt =
 		managed?.text === record.resultDelivery.text &&
 		managed.workspaceTaskId === record.taskId &&
@@ -211,10 +299,67 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 	if (
 		entry.terminal_delivery_status === "delivered_and_submit_confirmed" ||
 		entry.terminal_delivery_status === "delivered_queued_behind_active_agent_turn" ||
-		getMatchingCodexNativePromptHistoricalAcceptance(entry.codex_native_prompt_delivery_operation)
+		getMatchingCodexNativePromptHistoricalAcceptance(entry.codex_native_prompt_delivery_operation) ||
+		(entry.codex_native_prompt_delivery_operation?.sendPhase === "native_accepted" &&
+			entry.codex_native_prompt_delivery_operation.ownedToolOutput?.accepted)
 	)
 		return "native_accepted";
 	if (isOwnedCommandResultDefinitelyUnsubmittedAcrossTransports(entry)) return "known_not_submitted";
+	if (
+		summary?.agentId === "claude" &&
+		managed &&
+		managedReceipt?.status === "delivery_failed" &&
+		record.revokedAtEpochMs === null &&
+		record.resultDelivery.state === "submission_unknown" &&
+		isTaskMessageInjectionRecordLateConfirmable(entry) &&
+		managed.taskId === record.originatingConversationSessionId
+	) {
+		const observed = await readOwnedClaudeResultAcceptance(managed, summary).catch(() => null);
+		if (!observed) return "unknown";
+		const current = getSummary(record.originatingConversationSessionId);
+		if (
+			current?.runtimeSessionIncarnationId !== summary.runtimeSessionIncarnationId ||
+			current?.agentNativeConversationSessionIdentity?.nativeSessionId !== record.originatingNativeSessionId ||
+			current.agentNativeConversationSessionIdentity.transcriptPath !==
+				summary.agentNativeConversationSessionIdentity?.transcriptPath
+		)
+			return "unknown";
+		const records = await readTaskMessageInjectionLedger(ledgerPath);
+		if (
+			records.some(
+				(other) =>
+					other.task_id === record.taskId &&
+					other.attempt_id === record.originatingConversationSessionId &&
+					other.idempotency_key !== resultId &&
+					other.prompt_sha256 === entry?.prompt_sha256 &&
+					Date.parse(other.created_at) <= observed.observedAtMs &&
+					Date.parse(other.terminal_delivery_status_updated_at) +
+						MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS >=
+						observed.observedAtMs,
+			)
+		)
+			return "unknown";
+		const status = observed.acceptedNativeAgentTurnIsInProgress
+			? "delivered_queued_behind_active_agent_turn"
+			: "delivered_and_submit_confirmed";
+		const settled = await settleManagedTaskPromptDelivery({
+			workspaceId: record.workspaceId,
+			taskId: record.originatingConversationSessionId,
+			deliveryId: resultId,
+			expectedRegisteredEntry: managed,
+			receipt: { status, reason: null },
+		});
+		if (!settled) return "unknown";
+		await recordTaskMessageLateConfirmedTerminalDeliveryOutcome({
+			ledgerPath,
+			taskId: record.taskId,
+			idempotencyKey: resultId,
+			status,
+			confirmedAtIso: new Date(observed.observedAtMs).toISOString(),
+			nowIso: new Date().toISOString(),
+		});
+		return "native_accepted";
+	}
 	if (
 		entry.codex_native_prompt_delivery_operation &&
 		entry.codex_native_prompt_delivery_operation.sendPhase !== "registered"
@@ -222,12 +367,15 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 		await reconcileWorkspaceCodexNativePromptDeliveryAcceptances({
 			workspaceId: record.workspaceId,
 			ledgerPath,
+			idempotencyKey: resultId,
 			getSummary,
 		});
 		entry = await readInjection();
 		if (
 			isOwnedCommandResultInjectionBoundToExecution(entry, record) &&
-			getMatchingCodexNativePromptHistoricalAcceptance(entry.codex_native_prompt_delivery_operation)
+			(getMatchingCodexNativePromptHistoricalAcceptance(entry.codex_native_prompt_delivery_operation) ||
+				(entry.codex_native_prompt_delivery_operation?.sendPhase === "native_accepted" &&
+					entry.codex_native_prompt_delivery_operation.ownedToolOutput?.accepted))
 		)
 			return "native_accepted";
 	}

@@ -25,7 +25,10 @@ import {
 } from "../core/task-message-injection-ledger";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
-import { findQueuedTaskPromptDeliveryHistoryRecord } from "./queued-task-prompt-delivery-history-archive";
+import {
+	appendQueuedTaskPromptDeliveryHistoryRecords,
+	findQueuedTaskPromptDeliveryHistoryRecord,
+} from "./queued-task-prompt-delivery-history-archive";
 import {
 	computeQueuedTaskPromptDeliveryTextSha256,
 	getTaskEntries,
@@ -265,7 +268,31 @@ export async function settleManagedTaskPromptDelivery(input: {
 		: null;
 	const { result: changedAnyEntry } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		input.workspaceId,
-		(current) => {
+		async (current) => {
+			// 迟到证据可能在热记录已归档后才到。仍在同一把锁下核对原意图，只追加改判，不复活条目。
+			if (
+				expectedIdentity &&
+				input.receipt.status.startsWith("delivered_") &&
+				!getTaskEntries(current, input.taskId).some((entry) => entry.queueEntryId === input.deliveryId)
+			) {
+				const archived = await findQueuedTaskPromptDeliveryHistoryRecord(
+					input.workspaceId,
+					input.taskId,
+					input.deliveryId,
+				);
+				if (
+					!archived ||
+					archived.archiveReason === "discarded_with_task" ||
+					!isManagedTaskPromptDeliveryAwaitingLateConfirmation(archived.entry) ||
+					buildManagedTaskPromptDeliveryReceiptReconciliationIdentity(archived.entry) !== expectedIdentity
+				)
+					return { next: current, result: false };
+				const entry = applyManagedTaskPromptDeliveryTerminalReceipt(archived.entry, input.receipt, nowEpochMs);
+				await appendQueuedTaskPromptDeliveryHistoryRecords(input.workspaceId, [
+					{ ...archived, archivedAt: nowEpochMs, entry },
+				]);
+				return { next: current, result: true };
+			}
 			let changed = false;
 			const entries = getTaskEntries(current, input.taskId).map((entry) => {
 				if (
@@ -430,7 +457,9 @@ export async function reconcileManagedTaskPromptDeliveryReceipts(
 		if (ownedCommandResultReadinessTimeoutReceipt && operation) {
 			const nativeAcceptance = getMatchingCodexNativePromptHistoricalAcceptance(operation);
 			let receipt: InjectionLedgerTerminalDeliveryReceipt | undefined;
-			if (nativeAcceptance) {
+			if (operation.sendPhase === "native_accepted" && operation.ownedToolOutput?.accepted) {
+				receipt = { status: "delivered_and_submit_confirmed", reason: null };
+			} else if (nativeAcceptance) {
 				receipt = {
 					status: "delivered_and_submit_confirmed",
 					reason: null,

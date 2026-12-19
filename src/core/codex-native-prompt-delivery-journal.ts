@@ -22,6 +22,7 @@ export interface CodexNativePromptDeliveryLedgerBinding {
 export interface CodexNativePromptDeliveryJournalState {
 	clientUserMessageId: string;
 	requestMayHaveBeenSent: boolean;
+	ownedToolOutputNamespace?: string;
 	previousTurnId: string | null;
 	returnedTurnId: string | null;
 	acceptanceHistoryQueryProgress?: CodexNativePromptAcceptanceHistoryQueryProgress;
@@ -37,7 +38,8 @@ export interface CodexNativePromptDeliveryJournal {
 		text: string;
 		historicalPromptSha256?: string;
 	}) => Promise<CodexNativePromptDeliveryJournalState>;
-	recordRequestIntent: (previousTurnId: string | null) => Promise<void>;
+	recordRequestIntent: (previousTurnId: string | null, ownedToolOutputNamespace?: string) => Promise<void>;
+	recordToolOutputAcceptance?: (namespace: string, nativeTurnId: string, nativeItemId: string) => Promise<void>;
 	recordTerminalPtyWriteIntent: () => Promise<void>;
 	recordRequestInvoked: () => Promise<void>;
 	recordRequestNotInvoked?: () => Promise<void>;
@@ -150,11 +152,18 @@ export function createCodexNativePromptDeliveryJournal(
 			};
 		});
 	const updateExisting = async (
-		change: (current: CodexNativePromptDeliveryOperation, settled: boolean) => CodexNativePromptDeliveryOperation,
+		change: (
+			current: CodexNativePromptDeliveryOperation,
+			settled: boolean,
+			record: TaskMessageInjectionRecord,
+		) => CodexNativePromptDeliveryOperation,
 	): Promise<void> => {
-		await mutate((current, settled) => {
+		await mutate((current, settled, record) => {
 			if (!current) throw new Error("原生发送尚未持久登记");
-			return { next: { ...change(current, settled), updatedAtIso: new Date().toISOString() }, result: undefined };
+			return {
+				next: { ...change(current, settled, record), updatedAtIso: new Date().toISOString() },
+				result: undefined,
+			};
 		});
 	};
 	return {
@@ -229,6 +238,7 @@ export function createCodexNativePromptDeliveryJournal(
 					next,
 					result: {
 						clientUserMessageId: next.clientUserMessageId,
+						...(next.ownedToolOutput ? { ownedToolOutputNamespace: next.ownedToolOutput.namespace } : {}),
 						requestMayHaveBeenSent:
 							next.sendPhase !== "registered" || (settled && !mayRegisterAfterInitialContention),
 						previousTurnId: next.previousTurnId,
@@ -239,11 +249,18 @@ export function createCodexNativePromptDeliveryJournal(
 					},
 				};
 			}),
-		recordRequestIntent: async (previousTurnId) =>
-			updateExisting((current, settled) => {
+		recordRequestIntent: async (previousTurnId, namespace) =>
+			updateExisting((current, settled, record) => {
+				if (namespace && record.source !== "owned_command_execution_result")
+					throw new Error("只有所属命令结果可发送工具输出");
 				if (settled || current.sendPhase !== "registered" || current.actualSendAttemptCount >= 3)
 					throw new Error("原生发送已尝试或执行资格已终止，只允许补证");
-				return { ...current, sendPhase: "request_intent_persisted", previousTurnId };
+				return {
+					...current,
+					sendPhase: "request_intent_persisted",
+					previousTurnId,
+					...(namespace ? { ownedToolOutput: { namespace } } : {}),
+				};
 			}),
 		recordRequestInvoked: async () =>
 			updateExisting((current) => {
@@ -258,14 +275,31 @@ export function createCodexNativePromptDeliveryJournal(
 			updateExisting((current) => {
 				if (current.sendPhase !== "request_intent_persisted" || current.actualSendAttemptCount !== 0)
 					throw new Error("原生请求可能已发出，不能恢复发送资格");
-				return { ...current, sendPhase: "registered", previousTurnId: null };
+				return { ...current, sendPhase: "registered", previousTurnId: null, ownedToolOutput: undefined };
 			}),
 		recordReturnedTurn: async (returnedTurnId) => updateExisting((current) => ({ ...current, returnedTurnId })),
 		recordAcceptanceHistoryQueryProgress: async (acceptanceHistoryQueryProgress) =>
 			updateExisting((current) => ({ ...current, acceptanceHistoryQueryProgress })),
+		recordToolOutputAcceptance: async (namespace, nativeTurnId, nativeItemId) =>
+			updateExisting((current, _settled, record) => {
+				if (
+					record.source !== "owned_command_execution_result" ||
+					current.ownedToolOutput?.namespace !== namespace ||
+					current.sendPhase === "registered" ||
+					(current.returnedTurnId && current.returnedTurnId !== nativeTurnId)
+				)
+					throw new Error("工具输出未匹配本次原生发送身份");
+				return {
+					...current,
+					sendPhase: "native_accepted",
+					acceptanceHistoryQueryProgress: undefined,
+					ownedToolOutput: { namespace, accepted: { nativeItemId, nativeTurnId } },
+				};
+			}),
 		recordAcceptance: async (evidence) =>
 			updateExisting((current) => {
 				if (
+					current.ownedToolOutput ||
 					evidence.nativeSessionId !== current.nativeSessionId ||
 					evidence.clientUserMessageId !== current.clientUserMessageId
 				)

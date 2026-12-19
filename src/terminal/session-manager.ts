@@ -294,6 +294,7 @@ import {
 	describeClaudeCodeResumeTargetTranscriptMissingRefusal,
 	type inspectClaudeCodeResumeTargetTranscriptPresence,
 } from "./claude-code-resume-target-transcript-presence-preflight";
+import { deliverClaudeInboxMessage } from "./claude-inbox-delivery";
 import {
 	hasClaudeInteractivePrompt,
 	hasClaudeStartupUiRendered,
@@ -727,6 +728,7 @@ interface ProgrammaticDeliveryInputBoxContentionReading {
 interface TaskChatInputDeliveryAttemptPlan {
 	taskId: string;
 	text: string;
+	allowClaudeInbox: boolean;
 	codexNativeClientUserMessageId: string;
 	codexNativeDeliveryLedgerBinding: CodexNativePromptDeliveryLedgerBinding | null;
 	// 等 TUI 就绪的绝对截止时刻；两条让路预算都以它为起点再加各自的上限。
@@ -1851,6 +1853,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 	>();
 	private readonly antigravityStartupEvidenceScheduled = new WeakSet<ActiveProcessState>();
 	private readonly antigravityWorkspaceTrustAttentionReported = new WeakSet<ActiveProcessState>();
+	private readonly claudeInboxByProcess = new WeakMap<
+		ActiveProcessState,
+		{ nativeSessionId: string; inbox: NonNullable<RuntimeAgentNativeConversationSessionIdentity["claudeInbox"]> }
+	>();
 	private readonly pendingTaskChatInputDeliveryPlanByActiveProcess = new WeakMap<
 		ActiveProcessState,
 		TaskChatInputDeliveryAttemptPlan
@@ -3401,6 +3407,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			requiresCodexStartupPromptReady?: boolean;
 			validateBeforeTerminalWrite?: TaskChatDeliveryWriteValidator;
 			idempotencyKey?: string | null;
+			allowClaudeInbox?: boolean;
 			codexNativeDeliveryLedgerBinding?: CodexNativePromptDeliveryLedgerBinding;
 			onDeliveryOutcome?: TaskChatInputDeliveryOutcomeObserver;
 			// 争用策略与抢占执行者，见 TaskChatInputDeliveryAttemptPlan。默认不抢占：
@@ -3478,6 +3485,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const plan: TaskChatInputDeliveryAttemptPlan = {
 			taskId,
 			text,
+			allowClaudeInbox: options?.allowClaudeInbox === true,
 			codexNativeClientUserMessageId: randomUUID(),
 			codexNativeDeliveryLedgerBinding: options?.codexNativeDeliveryLedgerBinding ?? null,
 			owningCommandExecutionId: options?.owningCommandExecutionId ?? null,
@@ -3642,6 +3650,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		}
 		if (this.settleProgrammaticDeliveryRefusedByTaskExecutionFence(taskId, currentActive)) return;
+		if (
+			currentEntry.summary.agentId === "claude" &&
+			plan.allowClaudeInbox &&
+			deferWhileUserTurn &&
+			currentActive.deferredStartupPromptText === null &&
+			!text.trimStart().startsWith("/") &&
+			(await this.tryDeliverClaudeInbox(plan, currentEntry, currentActive))
+		)
+			return;
 		if (
 			currentEntry.summary.agentId === "codex" &&
 			!plan.requiresCodexStartupPromptReady &&
@@ -3848,6 +3865,98 @@ export class TerminalSessionManager implements TerminalSessionService {
 		active.taskChatInputDeliveryTimer = timer;
 	}
 
+	private async tryDeliverClaudeInbox(
+		plan: TaskChatInputDeliveryAttemptPlan,
+		entry: SessionEntry,
+		active: ActiveProcessState,
+	): Promise<boolean> {
+		const endpoint = this.claudeInboxByProcess.get(active);
+		const identity = entry.summary.agentNativeConversationSessionIdentity;
+		const receipt = active.programmaticDeliveryReceipt;
+		const binding = plan.codexNativeDeliveryLedgerBinding;
+		const request = entry.restartRequest?.kind === "task" ? entry.restartRequest.request : null;
+		// 未知权限与绕过审批模式都会有暂扣风险。保持原策略，不改用户的 crossSessionInbound。
+		if (
+			!endpoint ||
+			!receipt ||
+			!binding ||
+			!request?.workspaceId ||
+			!identity?.transcriptPath ||
+			identity.nativeSessionId !== endpoint.nativeSessionId ||
+			identity.sourceAgentId !== "claude" ||
+			(request.taskAgentPermissionMode !== "ask_for_every_tool_use" &&
+				request.taskAgentPermissionMode !== "auto_approve_file_edits_only") ||
+			plan.owningCommandExecutionId ||
+			entry.summary.awaitingDispatchedBackgroundWork ||
+			entry.summary.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover
+		)
+			return false;
+		const isCurrent = () =>
+			this.entries.get(plan.taskId)?.active === active &&
+			active.programmaticDeliveryReceipt === receipt &&
+			active.taskChatInputDeliveryGeneration === plan.generation &&
+			this.claudeInboxByProcess.get(active) === endpoint &&
+			entry.summary.runtimeSessionIncarnationId === endpoint.inbox.incarnation &&
+			entry.summary.pid === endpoint.inbox.pid &&
+			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId === identity.nativeSessionId &&
+			entry.summary.agentNativeConversationSessionIdentity.transcriptPath === identity.transcriptPath;
+		const result = await deliverClaudeInboxMessage({
+			binding,
+			inbox: endpoint.inbox,
+			taskId: plan.taskId,
+			nativeSessionId: identity.nativeSessionId,
+			transcriptPath: identity.transcriptPath,
+			text: plan.text,
+			isCurrent,
+			validate: async () => {
+				if (
+					plan.validateBeforeTerminalWrite &&
+					!(await this.validateProgrammaticDeliveryImmediatelyBeforeTerminalWrite(
+						plan.taskId,
+						active,
+						plan.validateBeforeTerminalWrite,
+						isCurrent,
+					))
+				)
+					return false;
+				const kind = resolveSessionFacets(entry.summary).userTurnKind;
+				return (
+					!this.programmaticInputDeliveryEligibilityRevokedForRuntimeHandover &&
+					!this.resolveTaskExecutionFenceOfSession(plan.taskId) &&
+					(!kind || !MODAL_USER_DECISION_TURN_KINDS.has(kind)) &&
+					!entry.summary.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover &&
+					!entry.summary.awaitingDispatchedBackgroundWork
+				);
+			},
+			onWrite: () => {
+				receipt.phase = "awaiting_claude_inbox_confirmation";
+			},
+		});
+		if (active.programmaticDeliveryReceipt !== receipt) return true;
+		if (result === "unavailable" && isCurrent()) return false;
+		if (result === "accepted" || result === "queued") {
+			settleOwnedProgrammaticDeliveryReceipt(
+				active,
+				receipt,
+				result === "queued" ? "delivered_queued_behind_active_agent_turn" : "delivered_and_submit_confirmed",
+				null,
+			);
+		} else {
+			settleOwnedProgrammaticDeliveryReceipt(
+				active,
+				receipt,
+				"delivery_failed",
+				result === "cancelled" ? "cancelled_before_delivery" : "submit_confirmation_budget_exhausted",
+				undefined,
+				result === "cancelled"
+					? "Claude 收件前资格已变更。"
+					: "Claude 原生收件未获接受证据，可能被暂扣，请勿重发。",
+			);
+		}
+		this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
+		return true;
+	}
+
 	private async tryDeliverCodexNativePromptPreservingComposer(
 		plan: TaskChatInputDeliveryAttemptPlan,
 		entry: SessionEntry,
@@ -3898,6 +4007,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			workspaceId,
 			text: plan.text,
 			clientUserMessageId: plan.codexNativeClientUserMessageId,
+			...(ownedResultWriteValidator ? { ownedCommandResult: true } : {}),
 			...(plan.codexNativeDeliveryLedgerBinding
 				? { deliveryJournal: createCodexNativePromptDeliveryJournal(plan.codexNativeDeliveryLedgerBinding) }
 				: {}),
@@ -3963,6 +4073,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 				undefined,
 				ownedResultWriteRejection,
 			);
+			this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
+			return true;
+		}
+		if (result.status === "tool_output_confirmed" && ownedResultWriteValidator) {
+			// 工具项已在持久 journal 中核验。不能登记成原生用户输入或独立回合。
+			settleActiveProgrammaticDelivery(active, "delivered_and_submit_confirmed", null);
 			this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
 			return true;
 		}
@@ -12884,6 +13000,21 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return null;
 		}
 		const previousIdentity = entry.summary.agentNativeConversationSessionIdentity;
+		if (identity.claudeInbox) {
+			const { claudeInbox, ...publicIdentity } = identity;
+			if (
+				entry.active &&
+				entry.summary.agentId === "claude" &&
+				identity.sourceAgentId === "claude" &&
+				claudeInbox.pid === entry.active.session.pid &&
+				claudeInbox.incarnation === entry.summary.runtimeSessionIncarnationId
+			)
+				this.claudeInboxByProcess.set(entry.active, {
+					nativeSessionId: identity.nativeSessionId,
+					inbox: claudeInbox,
+				});
+			identity = publicIdentity;
+		}
 		if (
 			previousIdentity?.sourceAgentId === identity.sourceAgentId &&
 			identity.observedAt < previousIdentity.observedAt

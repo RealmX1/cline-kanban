@@ -364,7 +364,7 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 		return respond({ ok: true }, await readRecord(ledgerPath, taskId, owningInstanceLedgerIdempotencyKey));
 	}
 
-	const checkpoint = summary.latestTurnCheckpoint ?? null;
+	// 即时摘要上的回退点可能属于上一轮，不能归到本次程序消息。
 	const immediateStatus = chatResponse.terminalDelivery?.status ?? "accepted_pending_submit_confirmation";
 	if (isTaskMessageTerminalDeliveryStatusSettled(immediateStatus)) {
 		await recordTaskMessageTerminalDeliveryOutcome({
@@ -379,23 +379,7 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 			...(chatResponse.terminalDelivery?.codexNativePromptDeliveryEvidence
 				? { codexNativePromptDeliveryEvidence: chatResponse.terminalDelivery.codexNativePromptDeliveryEvidence }
 				: {}),
-			...(checkpoint ? { turnId: String(checkpoint.turn), checkpointId: checkpoint.ref } : {}),
 			nowIso: new Date().toISOString(),
-		});
-	} else if (checkpoint) {
-		await withTaskMessageInjectionLedgerLock<null>(ledgerPath, async (records) => {
-			const current = findTaskMessageInjectionRecord(records, taskId, owningInstanceLedgerIdempotencyKey);
-			if (!current || isTaskMessageTerminalDeliveryStatusSettled(current.terminal_delivery_status)) {
-				return { result: null };
-			}
-			return {
-				records: records.map((record) =>
-					record === current
-						? { ...current, turn_id: String(checkpoint.turn), checkpoint_id: checkpoint.ref }
-						: record,
-				),
-				result: null,
-			};
 		});
 	}
 	return respond({ ok: true }, await readRecord(ledgerPath, taskId, owningInstanceLedgerIdempotencyKey));

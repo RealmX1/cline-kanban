@@ -25,6 +25,7 @@ import type {
 	RuntimeAgentRaisedUserQuestionResolvedInAgentTerminalPayload,
 } from "../core/api-contract";
 import {
+	isAntigravityQuestionTrackingRecord,
 	isValidAntigravityTranscriptRecordShape,
 	parseAntigravityTranscriptRecordTimestampMs,
 	resolveVerifiedAntigravityNativeTranscriptPath,
@@ -131,7 +132,7 @@ function projectAntigravityUserQuestionTranscriptRecordsWithDiagnostics(
 	let hasUnextractableAskQuestion = false;
 
 	for (const record of records) {
-		if (!record || !isValidAntigravityTranscriptRecordShape(record) || record.isSidechain === true) continue;
+		if (!record || !isAntigravityQuestionTrackingRecord(record)) continue;
 		const stepIndex = record.step_index as number;
 		const recordObservedAtMs = parseAntigravityTranscriptRecordTimestampMs(record);
 		const hasValidObservedAtMs = Number.isFinite(recordObservedAtMs) && recordObservedAtMs > 0;

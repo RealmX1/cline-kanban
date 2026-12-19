@@ -454,6 +454,7 @@ export function parseTaskChatSendRequest(value: unknown): RuntimeTaskChatSendReq
 	if (!taskId) {
 		throw new Error("Task chat taskId cannot be empty.");
 	}
+	// 程序消息先在账本冻结原文和摘要。这里只用 trim 判空，变更任一字符都会令写前核验拒绝。
 	const text = parsed.text.trim();
 	const hasImages = Boolean(parsed.images && parsed.images.length > 0);
 	if (!text && !hasImages) {
@@ -462,7 +463,7 @@ export function parseTaskChatSendRequest(value: unknown): RuntimeTaskChatSendReq
 	return {
 		...parsed,
 		taskId,
-		text,
+		text: parsed.idempotencyKey?.trim() || parsed.promptSha256?.trim() ? parsed.text : text,
 		source: parsed.source?.trim() || undefined,
 		idempotencyKey: parsed.idempotencyKey?.trim() || undefined,
 		promptSha256: parsed.promptSha256?.trim() || undefined,

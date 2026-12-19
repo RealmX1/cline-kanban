@@ -55,6 +55,72 @@ function genericStepLine(input: {
 }
 
 describe("Antigravity 原生转录问答恢复、历史构造与文件变更缓存", () => {
+	it.each([11, 12, 13])("SDK 在步骤 %i 追加输入不会解除待答或占用回答步骤", (stepIndex) => {
+		const question = plannerAskQuestionLine({
+			stepIndex: 10,
+			leadingToolNames: ["read_file"],
+			questions: [{ question: "保留旧配置吗？", options: ["保留", "重建"] }],
+		});
+		const message = {
+			step_index: stepIndex,
+			type: "USER_INPUT",
+			source: "SYSTEM_SDK",
+			status: "DONE",
+			created_at: "2026-12-16T10:00:01Z",
+			content: "附加上下文",
+		};
+		const baseline = createAntigravityTranscriptTailStepTracker();
+		baseline.observe(JSON.parse(question));
+		const first = baseline.finalize();
+		if (!first) throw new Error("缺少待答问题基线");
+		const incremental = createAntigravityTranscriptTailStepTracker({
+			...first,
+			trackedPendingAskQuestions: first.pendingAskQuestionBatch,
+		});
+		incremental.observe(message);
+		expect(incremental.finalize()).toMatchObject({
+			pendingAskQuestion: { expectedAnswerStepIndex: 12 },
+			highestStepIndex: 10,
+			highestTurnProgressionStepIndex: 10,
+			observedStepIndices: [10],
+		});
+
+		const lines = [question, JSON.stringify(message)];
+		expect(projectAntigravityUserQuestionTranscriptLines(lines, sessionId)[0]?.resolution).toBeNull();
+		const answer = genericStepLine({ stepIndex: 12, status: "DONE", content: "A1: 保留" });
+		incremental.observe(JSON.parse(answer));
+		expect(incremental.finalize()?.pendingAskQuestion).toBeNull();
+		const answered = projectAntigravityUserQuestionTranscriptLines([...lines, answer], sessionId);
+		expect(answered[0]?.resolution?.resolutionKind).toBe("answered_in_agent_terminal");
+	});
+
+	it("反向补读 SDK 输入仍保留提问，随后用户显式发起新回合才中断待答", () => {
+		const question = plannerAskQuestionLine({
+			stepIndex: 10,
+			questions: [{ question: "继续吗？", options: ["继续", "暂停"] }],
+		});
+		const input = {
+			step_index: 11,
+			type: "USER_INPUT",
+			source: "SYSTEM_SDK",
+			status: "DONE",
+			created_at: "2026-12-16T10:00:01Z",
+			content: "继续",
+		};
+		const tracker = createAntigravityTranscriptTailStepTracker();
+		tracker.observe(input, { order: "reverse_backfill" });
+		tracker.observe(JSON.parse(question), { order: "reverse_backfill" });
+		expect(tracker.finalize()?.pendingAskQuestion?.stepIndex).toBe(10);
+
+		const explicit = { ...input, source: "USER_EXPLICIT", step_index: 12 };
+		tracker.observe(explicit);
+		expect(tracker.finalize()?.pendingAskQuestion).toBeNull();
+		const lines = [question, JSON.stringify(input), JSON.stringify(explicit)];
+		expect(projectAntigravityUserQuestionTranscriptLines(lines, sessionId)[0]?.resolution?.resolutionKind).toBe(
+			"interrupted_without_answer",
+		);
+	});
+
 	it("支持并行 tool_calls 精确对位（stepIndex + 1 + toolCallIndex）与多轮问答历史投影", () => {
 		const lines = [
 			plannerAskQuestionLine({
@@ -180,17 +246,31 @@ describe("Antigravity 原生转录问答恢复、历史构造与文件变更缓�
 			expect(first).toBe(second);
 			expect(first.exchanges[0]?.resolution).toBeNull();
 
+			const injected = JSON.stringify({
+				step_index: 3,
+				source: "SYSTEM_SDK",
+				type: "USER_INPUT",
+				status: "DONE",
+				created_at: "2026-12-16T12:00:01Z",
+				content: "A1: 好",
+			});
+			await writeFile(transcriptPath, `${questionLine}\n${injected}\n`, "utf8");
+			const pending = await cachedRecover({ sessionId, transcriptPath, homeDirectoryPath: tempHome });
+			expect(pending).not.toBe(first);
+			expect(pending.coverage).toBe("complete");
+			expect(pending.exchanges[0]?.resolution).toBeNull();
+
 			const answerLine = genericStepLine({
 				stepIndex: 3,
 				status: "DONE",
 				content: "Completed At: 2026-12-16T12:01:00Z\nA1: 好",
 			});
-			await writeFile(transcriptPath, `${questionLine}\n${answerLine}\n`, "utf8");
+			await writeFile(transcriptPath, `${questionLine}\n${injected}\n${answerLine}\n`, "utf8");
 
-			const third = await cachedRecover({ sessionId, transcriptPath, homeDirectoryPath: tempHome });
-			expect(third).not.toBe(first);
-			expect(third.coverage).toBe("complete");
-			expect(third.exchanges[0]?.resolution?.resolutionKind).toBe("answered_in_agent_terminal");
+			const answered = await cachedRecover({ sessionId, transcriptPath, homeDirectoryPath: tempHome });
+			expect(answered).not.toBe(pending);
+			expect(answered.coverage).toBe("complete");
+			expect(answered.exchanges[0]?.resolution?.resolutionKind).toBe("answered_in_agent_terminal");
 		} finally {
 			await rm(tempHome, { recursive: true, force: true });
 		}

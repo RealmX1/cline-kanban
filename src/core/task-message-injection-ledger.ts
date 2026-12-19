@@ -19,6 +19,7 @@ import { isRetiredRvfAutomaticMessageSource } from "./retired-rvf-automatic-mess
 // 写一次即定，只差这一个上界。
 
 import { join } from "node:path";
+import { z } from "zod";
 import {
 	measureDailyWorkProgressSynchronousStage,
 	readUtf8FileWithDailyWorkProgressCostObservation,
@@ -67,7 +68,7 @@ export const TASK_MESSAGE_TERMINAL_DELIVERY_FAILURE_REASONS = [
 	"runtime_restarted_before_confirmation",
 	// ↓ 以下两个由 **agent 空闲门**（prompt queue 层）判出，终端投递永远不会产生它们。两者都意味着「确定没送达、
 	// 没有任何残留」：条目从未交给终端投递。名字以 agent_ 开头，与终端门（开发者输入争用）那一侧的原因区分开。
-	// 到调用方给的等待上限为止 agent 一直没空闲（在生成 / park 等后台 / 等模态决定 / 会话不在 / 恢复中 / 单飞槽被占）。
+	// 到等待上限仍未出队，可能是前项阻塞、模态、会话不在或本轮已交出过消息。
 	"agent_never_became_idle_before_queued_delivery_deadline",
 	// 入队即被拒：该 task 或整个 workspace 的非终态排队条目已达上限。
 	"agent_idle_gated_delivery_queue_capacity_exhausted",
@@ -85,7 +86,17 @@ const LEGACY_STATUS_MIRROR: Record<TaskMessageTerminalDeliveryStatus, string> = 
 	delivery_failed: "failed",
 };
 
+const claudeInboxDeliverySchema = z.object({
+	messageId: z.string().uuid(),
+	nativeSessionId: z.string().min(1),
+	runtimeSessionIncarnationId: z.string().min(1),
+	senderPid: z.number().int().positive(),
+	nativeEventId: z.string().min(1).optional(),
+	queuedBehindTurn: z.boolean().optional(),
+});
+
 export interface TaskMessageInjectionRecord {
+	claude_inbox_delivery?: z.infer<typeof claudeInboxDeliverySchema>;
 	nativeCompactionAwareConfirmation?: unknown;
 	task_id: string;
 	// 新请求总是记录受理时解析的真实目标会话；旧记录缺省时保持原样，不推断历史主会话。
@@ -177,11 +188,20 @@ const POSSIBLY_DELIVERED_TERMINAL_DELIVERY_FAILURE_REASONS: ReadonlySet<TaskMess
 export function isTaskMessageInjectionRecordPossiblyDelivered(
 	record: Pick<
 		TaskMessageInjectionRecord,
-		"terminal_delivery_status" | "terminal_delivery_failure_reason" | "submission_may_have_started"
+		| "terminal_delivery_status"
+		| "terminal_delivery_failure_reason"
+		| "submission_may_have_started"
+		| "claude_inbox_delivery"
+		| "codex_native_prompt_delivery_operation"
 	>,
 ): boolean {
 	const reason = record.terminal_delivery_failure_reason;
 	if (record.terminal_delivery_status !== "delivery_failed" || reason === undefined) return false;
+	// 旧原因保留，只有持久写前意图可证明一次被取代或断开的发送可能已发生。
+	if (reason === "superseded_by_later_delivery" || reason === "session_ended_before_delivery") {
+		const operation = record.codex_native_prompt_delivery_operation;
+		return !!record.claude_inbox_delivery || (!!operation && operation.sendPhase !== "registered");
+	}
 	// 独立原生回合的失败也会在提交前（预检）判出，只有记着「提交可能已开始」的才可能已送达。
 	if (
 		reason === "native_independent_user_turn_capability_unavailable" ||
@@ -241,6 +261,9 @@ function normalizeLegacyRecord(record: Record<string, unknown>): TaskMessageInje
 		message_id: String(record.message_id),
 		...(typeof record.turn_id === "string" ? { turn_id: record.turn_id } : {}),
 		...(typeof record.checkpoint_id === "string" ? { checkpoint_id: record.checkpoint_id } : {}),
+		...(record.claude_inbox_delivery === undefined
+			? {}
+			: { claude_inbox_delivery: claudeInboxDeliverySchema.parse(record.claude_inbox_delivery) }),
 		...(isCodexNativePromptDeliveryEvidence(record.codex_native_prompt_delivery_evidence)
 			? { codex_native_prompt_delivery_evidence: record.codex_native_prompt_delivery_evidence }
 			: {}),
@@ -482,6 +505,7 @@ export async function recordTaskMessageLateConfirmedTerminalDeliveryOutcome(inpu
 			if (
 				existing.terminal_delivery_status !== "delivery_failed" ||
 				existing.late_delivery_confirmation !== undefined ||
+				(existing.claude_inbox_delivery !== undefined && !existing.claude_inbox_delivery.nativeEventId) ||
 				existing.terminal_delivery_failure_reason === undefined ||
 				!LATE_CONFIRMABLE_TERMINAL_DELIVERY_FAILURE_REASONS.has(existing.terminal_delivery_failure_reason)
 			)

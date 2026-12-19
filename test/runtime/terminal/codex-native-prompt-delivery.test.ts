@@ -11,6 +11,7 @@ import {
 	runtimeTaskSessionSummarySchema,
 	type WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../../../src/core/api-contract";
+import { parseTaskChatSendRequest } from "../../../src/core/api-validation";
 import { createCodexNativePromptDeliveryJournal } from "../../../src/core/codex-native-prompt-delivery-journal";
 import {
 	createPendingTaskMessageInjectionRecord,
@@ -101,6 +102,7 @@ function installNativeResponses(
 		submitThrowsAfterAcceptance?: boolean;
 		neverAccepted?: boolean;
 		echoClientMessageId?: boolean;
+		clientId?: string;
 		nativeMessageContent?: { type: string; text?: string }[];
 	} = {},
 ) {
@@ -120,6 +122,7 @@ function installNativeResponses(
 										{
 											id: options.echoClientMessageId ? CLIENT_MESSAGE_ID : "native-user-2",
 											type: "userMessage",
+											clientId: options.clientId,
 											content: options.nativeMessageContent ?? [{ type: "text", text: PROMPT }],
 										},
 									],
@@ -216,6 +219,118 @@ describe("Codex 原生投递保留 composer", () => {
 		expect(input.onRequestAttempted).toHaveBeenCalledOnce();
 	});
 
+	it.each([
+		[CLIENT_MESSAGE_ID, true, "confirmed"],
+		["another-client", false, "unconfirmed"],
+	] as const)(
+		"以原生 clientId %s 匹配，丢回包或同文冲突时不重发",
+		async (clientId, submitThrowsAfterAcceptance, status) => {
+			installNativeResponses({ clientId, submitThrowsAfterAcceptance });
+			expect((await deliverCodexNativePromptWithoutChangingComposer(createInput())).status).toBe(status);
+			expect(mocks.request.mock.calls.filter(([method]) => method === "turn/start")).toHaveLength(1);
+		},
+	);
+
+	it("即时或排队程序消息保留已登记的首尾空白，空白消息仍无效", () => {
+		for (const text of [PROMPT, "  带前缀\r\n", " /help "]) {
+			const input = {
+				taskId: "conversation-1",
+				text,
+				idempotencyKey: CLIENT_MESSAGE_ID,
+				source: "agent",
+				promptSha256: createHash("sha256").update(text).digest("hex"),
+			};
+			expect(parseTaskChatSendRequest(input).text).toBe(text);
+			expect(() => parseTaskChatSendRequest({ ...input, text: " \n" })).toThrow();
+		}
+	});
+
+	it.each(["correct", "wrong_namespace", "wrong_body", "user_only"] as const)(
+		"原生工具结果的独立接受证据 %s",
+		async (scenario) => {
+			const directory = await mkdtemp(join(tmpdir(), "owned-tool-output-"));
+			const ledgerPath = getTaskMessageInjectionLedgerPath(directory);
+			const binding = { ledgerPath, ledgerTaskId: "card", idempotencyKey: "result" };
+			try {
+				await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({
+					records: [
+						createPendingTaskMessageInjectionRecord({
+							taskId: "card",
+							attemptId: "conversation-1",
+							source: "owned_command_execution_result",
+							idempotencyKey: "result",
+							promptSha256: createHash("sha256").update(PROMPT).digest("hex"),
+							nowIso: new Date().toISOString(),
+						}),
+					],
+					result: null,
+				}));
+				mocks.connect.mockImplementation(async (operation) =>
+					operation({ request: mocks.request, verifiedStandaloneToolOutput: true }),
+				);
+				const original = mocks.request.getMockImplementation();
+				let payload: Record<string, unknown> | undefined;
+				mocks.request.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+					if (method === "turn/start") {
+						payload = params;
+						throw new Error("工具输出请求写出后断开");
+					}
+					if (method === "thread/turns/list") {
+						const tool = payload?.toolOutput as Record<string, unknown> | undefined;
+						return {
+							nextCursor: null,
+							data: [
+								{
+									id: "active",
+									status: "inProgress",
+									items: tool
+										? [
+												scenario === "user_only"
+													? {
+															type: "userMessage",
+															id: CLIENT_MESSAGE_ID,
+															content: [{ type: "text", text: PROMPT }],
+														}
+													: {
+															type: "functionCallOutput",
+															id: "tool-item",
+															name: tool.name,
+															namespace: scenario === "wrong_namespace" ? "other" : tool.namespace,
+															output: scenario === "wrong_body" ? "other" : tool.output,
+														},
+											]
+										: [],
+								},
+							],
+						};
+					}
+					return original?.(method, params);
+				});
+				const deliver = () =>
+					deliverCodexNativePromptWithoutChangingComposer(
+						createInput({
+							ownedCommandResult: true,
+							deliveryJournal: createCodexNativePromptDeliveryJournal(binding),
+							confirmationBudgetMs: 500,
+						}),
+					);
+				expect((await deliver()).status).toBe(scenario === "correct" ? "tool_output_confirmed" : "unconfirmed");
+				expect(payload).toMatchObject({ input: [], toolOutput: { name: "kanban_command_result", output: PROMPT } });
+				expect(payload).not.toHaveProperty("turnTrigger");
+				const operation = (await readTaskMessageInjectionLedger(ledgerPath))[0]
+					?.codex_native_prompt_delivery_operation;
+				expect(operation?.historicalAcceptanceEvidence).toBeUndefined();
+				expect(operation?.ownedToolOutput?.accepted?.nativeItemId).toBe(
+					scenario === "correct" ? "tool-item" : undefined,
+				);
+				await deliver();
+				expect(mocks.request.mock.calls.filter(([m]) => m === "turn/start")).toHaveLength(1);
+			} finally {
+				await rm(directory, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("所属结果发送前失败后恢复控制端会实际发起一次原生请求", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "owned-result-native-retry-"));
 		const ledgerPath = getTaskMessageInjectionLedgerPath(directory);
@@ -244,6 +359,13 @@ describe("Codex 原生投递保留 composer", () => {
 				status: "delivery_failed",
 				failureReason: "human_terminal_contention_timeout",
 				nowIso: new Date().toISOString(),
+			});
+			// 持久意图证明未写，旧页游标即使循环也不应阻塞首次提交。
+			const original = mocks.request.getMockImplementation();
+			mocks.request.mockImplementation(async (method, ...args) => {
+				const result = await original?.(method, ...args);
+				if (method === "thread/turns/list") return { ...result, nextCursor: "older" };
+				return result;
 			});
 			const restored = createInput({ deliveryJournal: createCodexNativePromptDeliveryJournal(binding) });
 			expect((await deliverCodexNativePromptWithoutChangingComposer(restored)).status).toBe("confirmed");
