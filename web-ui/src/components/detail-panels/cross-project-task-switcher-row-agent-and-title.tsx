@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 
 import { getAgentVisual } from "@/components/agent-visual";
 import { cn } from "@/components/ui/cn";
@@ -11,9 +11,11 @@ import type { RuntimeAgentId } from "@/runtime/types";
 export function CrossProjectTaskSwitcherRowAgentAndTitle({
 	agentId,
 	title,
+	trailingStatus,
 }: {
 	agentId: RuntimeAgentId | null;
 	title: string;
+	trailingStatus?: ReactNode;
 }): ReactElement {
 	const visual = getAgentVisual(agentId);
 	return (
@@ -25,6 +27,7 @@ export function CrossProjectTaskSwitcherRowAgentAndTitle({
 			>
 				{title}
 			</span>
+			{trailingStatus}
 		</span>
 	);
 }

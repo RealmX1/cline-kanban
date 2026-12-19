@@ -33,6 +33,7 @@ import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-secti
 import { useCrossProjectTaskSwitcherFocusedTaskVisibility } from "@/hooks/use-cross-project-task-switcher-focused-task-visibility";
 import { useCrossProjectTaskSwitcherRowHoverExpansionInPlace } from "@/hooks/use-cross-project-task-switcher-row-hover-expansion-in-place";
 import { useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScrollContainers } from "@/hooks/use-cross-project-task-switcher-section-row-rendering-shared-across-scroll-containers";
+import { useFocusViewCardPosition } from "@/hooks/use-focus-view-card-position";
 import { useFocusViewGroupSectionNavigation } from "@/hooks/use-focus-view-group-section-navigation";
 import { useStageHeaderPinLayout } from "@/hooks/use-stage-header-pin-layout";
 import type { RuntimeAgentId } from "@/runtime/types";
@@ -235,6 +236,15 @@ export function ViewingSystemPanel({
 		focusedCardCloneHeightPx: focusedCardCloneBounds.height,
 		sectionElementAttributeName: "data-focus-view-group-section-id",
 		focusedCardPinState: focusedTaskPinState,
+	});
+	useFocusViewCardPosition({
+		panelRef: panelRootContainerRef,
+		scrollRootRef: focusedTaskSourceSection === "pinned" ? pinnedScrollContainerRef : panelScrollContainerRef,
+		model,
+		isEntryKeptExpandedInList,
+		anchorSelector: focusedTaskVisibility.focusedTaskScrollAnchorSelector,
+		sourceSection:
+			focusedTaskSelection && headerPinLayout.focusedCardRailEdge === "hidden" ? focusedTaskSourceSection : null,
 	});
 	const { collapseRowExpandedInPlaceByHover: collapseFocusedTaskStickyHoverExpansion } =
 		rowHoverExpansionOfFocusedTaskStickyScrollContainer;

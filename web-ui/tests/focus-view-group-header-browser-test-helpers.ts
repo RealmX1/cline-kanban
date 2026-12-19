@@ -11,6 +11,7 @@ export async function openIsolatedFocusViewCompactGroupHeadersBrowserHarness(
 		usesGroupBoundaryFixtures?: boolean;
 		usesPinnedFixtures?: boolean;
 		usesFullToolbarControls?: boolean;
+		usesRunningToolFixture?: boolean;
 		panelWidthPx?: number;
 	} = {},
 ) {
@@ -31,6 +32,7 @@ export async function openIsolatedFocusViewCompactGroupHeadersBrowserHarness(
 	if (options.usesGroupBoundaryFixtures) browserHarnessQueryParameters.set("group-boundary-fixtures", "true");
 	if (options.usesPinnedFixtures) browserHarnessQueryParameters.set("pinned-fixtures", "true");
 	if (options.usesFullToolbarControls) browserHarnessQueryParameters.set("toolbar-controls", "true");
+	if (options.usesRunningToolFixture) browserHarnessQueryParameters.set("running-tool", "true");
 	if (options.panelWidthPx !== undefined)
 		browserHarnessQueryParameters.set("panel-width", String(options.panelWidthPx));
 	await page.goto(`/isolated-compact-focus-headers?${browserHarnessQueryParameters}`);

@@ -202,7 +202,7 @@ function ViewingSystemSectionFrame({
 					onPointerDownCapture={sectionScrollContainerBinding?.onSectionColumnPointerDownCapture}
 					className={cn(
 						"flex flex-col gap-0.5 px-0.5 pb-1.5 empty:hidden",
-						hasOwnBoundedScrollArea && "min-h-0 overflow-y-auto overscroll-contain",
+						hasOwnBoundedScrollArea && "min-h-0 overflow-y-auto overscroll-contain [overflow-anchor:none]",
 					)}
 					{...(hasOwnBoundedScrollArea ? { [VIEWING_SYSTEM_SCROLL_ROOT_ATTRIBUTE]: "" } : {})}
 				>
