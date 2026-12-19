@@ -137,13 +137,10 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 			(summary.agentConversationPromptSubmissionAcceptance?.attemptedAtMs ?? 0)
 			? { codexNativeTurnVerificationPending: summary.codexNativeTurnVerificationPending }
 			: {}),
-		...(stoppedMainTurnOwnedCommandExecutionIds
-			? {
-					stoppedMainTurnOwnedCommandExecutionIds,
-					nativeSessionId: summary.agentNativeConversationSessionIdentity?.nativeSessionId,
-					ownedBackgroundWaitRuntimeSessionIncarnationId: parkedTurnCompletion?.runtimeSessionIncarnationId,
-				}
-			: {}),
+		// 主会话尚未停轮时也要区分正在交接的通知与旧会话遗留的未提交记录。
+		nativeSessionId: summary.agentNativeConversationSessionIdentity?.nativeSessionId,
+		ownedBackgroundWaitRuntimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? undefined,
+		...(stoppedMainTurnOwnedCommandExecutionIds ? { stoppedMainTurnOwnedCommandExecutionIds } : {}),
 	};
 }
 

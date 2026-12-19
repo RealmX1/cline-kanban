@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES,
 	MAX_RECENT_CODEX_NATIVE_ACTIVITY_TURNS,
 	readNativeAgentConversationActivity,
 } from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
@@ -872,6 +873,60 @@ describe("有界原生活动增量读取", () => {
 			{ eventId: "claude:native:this-incarnation", observedAtMs: Date.parse("2026-10-22T10:00:00Z") },
 		]);
 	});
+	it("Claude 超长工具结果跨过读取窗口后仍逐条确认后续输入，不重放基线或把行尾当成输入", async () => {
+		const { path, target } = await fixture("claude");
+		const input = { workspaceId: "workspace", summary: target, observedAtMs: baselineAtMs };
+		const line = (id: string) => `${JSON.stringify(claudeUser(id))}\n`;
+		await writeFile(path, line("previous"));
+		let result = await readNativeAgentConversationActivity({ ...input, cursor: null });
+		const budget = MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES;
+		const tool = {
+			type: "user",
+			message: { role: "user", content: [{ type: "tool_result", content: "x".repeat(357106) }] },
+		};
+		await appendFile(path, `${line("first")}${JSON.stringify(tool)}\n${line("second")}${"x".repeat(2 * budget)}`);
+		const observed: string[] = [];
+		const drain = async () => {
+			for (let index = 0; index < 12; index++) {
+				result = await readNativeAgentConversationActivity({ ...input, cursor: result?.cursor ?? null });
+				for (const event of result?.events ?? [])
+					if (event.activityKind === "accepted_user_input" && event.eventId) observed.push(event.eventId);
+				if (!result?.moreAppendedTranscriptBytesRemain) return;
+			}
+			throw new Error("转录增量读取停滞");
+		};
+		await drain();
+		expect(observed).toEqual(["claude:native:first", "claude:native:second"]);
+		await appendFile(path, line("invalid-suffix") + line("third"));
+		await drain();
+		await drain();
+		expect(observed).toEqual(["claude:native:first", "claude:native:second", "claude:native:third"]);
+	});
+
+	it("超长行跨轮时只凭持久化偏移继续，不接受嵌在行尾的伪输入，也不吃掉正常半行", async () => {
+		const { path, target } = await fixture("claude");
+		const input = { workspaceId: "workspace", summary: target, observedAtMs: baselineAtMs };
+		const baseline = await readNativeAgentConversationActivity({ ...input, cursor: null });
+		const line = JSON.stringify(claudeUser("actual"));
+		await appendFile(
+			path,
+			`${"x".repeat(8 * 1024 * 1024)}${JSON.stringify(claudeUser("suffix"))}\n${line.slice(0, 30)}`,
+		);
+		const page = await readNativeAgentConversationActivity({ ...input, cursor: baseline?.cursor ?? null });
+		expect(page?.moreAppendedTranscriptBytesRemain).toBe(true);
+		if (page?.cursor?.transport !== "transcript") throw new Error("缺少转录游标");
+		const { fileIdentity, nextByteOffset, baselineAtMs: base } = page.cursor;
+		expect(nextByteOffset).toBeGreaterThan(0);
+		const partial = await readNativeAgentConversationActivity({
+			...input,
+			cursor: { transport: "transcript", fileIdentity, nextByteOffset, baselineAtMs: base, seenEventIds: [] },
+		});
+		expect(partial?.events).toEqual([]);
+		await appendFile(path, `${line.slice(30)}\n`);
+		const end = await readNativeAgentConversationActivity({ ...input, cursor: partial?.cursor ?? null });
+		expect(end?.events.map((e) => e.eventId)).toEqual(["claude:native:actual"]);
+	});
+
 	it("Claude 回合中途的真人排队输入（queued_command）按回合进行中的接受输入报告", async () => {
 		const { path, target } = await fixture("claude");
 		const initial = await readNativeAgentConversationActivity({

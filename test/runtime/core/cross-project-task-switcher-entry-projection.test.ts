@@ -13,6 +13,7 @@ import { estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn }
 import {
 	collectCrossProjectTaskSwitcherEntriesFromBoard,
 	collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries,
+	type OwnedBackgroundWorkWaitingProjectionExecution,
 } from "../../../src/core/cross-project-task-switcher-entry-projection";
 import {
 	collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts,
@@ -104,12 +105,7 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 			launchState: "running",
 			businessDisposition: "machine_evidence_pending",
 		} as const;
-		const project = (
-			record: Omit<typeof execution, "originatingNativeSessionId" | "originatingRuntimeSessionIncarnationId"> & {
-				originatingNativeSessionId: string;
-				originatingRuntimeSessionIncarnationId: string;
-			},
-		) =>
+		const project = (record: OwnedBackgroundWorkWaitingProjectionExecution) =>
 			collectCrossProjectTaskSwitcherEntriesFromBoard({
 				board: makeBoard({ in_progress: [card] }),
 				sessionFactsByTaskId: new Map([[card.id, facts]]),
@@ -118,6 +114,21 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 				nowMs: NOW_MS,
 				activityHorizonMs: HORIZON_MS,
 			})[0];
+		expect(
+			project({ ...execution, businessDisposition: "agent_review_ready" })?.ownedBackgroundWorkWaitingStatus,
+		).toBe("waiting_for_result_continuation");
+		expect(
+			project({ ...execution, businessDisposition: "cancelled" })?.ownedBackgroundWorkWaitingStatus,
+		).toBeUndefined();
+		expect(project({ ...execution, businessDisposition: null })?.ownedBackgroundWorkWaitingStatus).toBe(
+			"background_execution_running",
+		);
+		expect(
+			project({ ...execution, launchState: "exited", businessDisposition: null })?.ownedBackgroundWorkWaitingStatus,
+		).toBe("waiting_for_machine_evidence");
+		expect(
+			project({ ...execution, businessDisposition: "agent_judgment_required" })?.ownedBackgroundWorkWaitingStatus,
+		).toBe("waiting_for_result_continuation");
 		expect(project(execution)?.ownedBackgroundWorkWaitingStatus).toBe("waiting_for_machine_evidence");
 		expect(
 			project({ ...execution, originatingNativeSessionId: "previous-native" })?.ownedBackgroundWorkWaitingStatus,

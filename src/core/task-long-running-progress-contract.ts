@@ -190,6 +190,8 @@ export type TaskCommandExecutionStructuredProgressSnapshot = z.infer<
 
 export const runtimeProjectedTaskCommandExecutionSchema = z.object({
 	executionId: z.string(),
+	// 旧端缺省时保持展开。已生成结果的命令仍可能保留 running 启动记录。
+	activity: z.enum(["active", "waiting_for_result", "waiting_for_evidence", "history", "unknown"]).optional(),
 	label: z.string(),
 	targetDeviceLabel: z.string().nullable(),
 	launchState: z.enum(["registered", "launching", "running", "exited", "unknown"]),
@@ -217,6 +219,7 @@ export const runtimeProjectedTaskCommandExecutionSchema = z.object({
 			state: z.enum(["known_not_submitted", "submission_unknown", "native_accepted"]),
 			attemptCount: z.number().int().nonnegative(),
 			awaitingTransportReceipt: z.boolean(),
+			confirmationTimedOut: z.boolean().optional(),
 		})
 		.nullable(),
 	revokedAtEpochMs: z.number().nullable(),

@@ -405,7 +405,6 @@ export interface CreateRuntimeApiDependencies {
 	getScopedAcpTaskSessionService: (scope: RuntimeTrpcWorkspaceScope) => Promise<AcpTaskSessionService>;
 	peekScopedTerminalManager?: (scope: RuntimeTrpcWorkspaceScope) => TerminalSessionManager | null;
 	peekScopedAcpTaskSessionService?: (scope: RuntimeTrpcWorkspaceScope) => AcpTaskSessionService | null;
-	getLocalInstanceDisplayName?: () => string | null;
 	resolveInteractiveShellCommand: () => { binary: string; args: string[] };
 	runCommand: (command: string, cwd: string) => Promise<RuntimeCommandRunResponse>;
 	broadcastTaskChatCleared?: (workspaceId: string, taskId: string) => void;
@@ -1869,7 +1868,6 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				allWorkspaceSessions: mergedSessions,
 				taskId: card.id,
 				expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs,
-				localInstanceDisplayName: deps.getLocalInstanceDisplayName?.() ?? null,
 				workUnitRelationReadApi: options?.workUnitRelationReadApi,
 			});
 			if (!snapshot) {
