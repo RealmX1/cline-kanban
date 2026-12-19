@@ -50,6 +50,7 @@ import {
 	encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
 } from "../core/kanban-cli-invocation-environment-actor-claims";
+import { OUTBOUND_MESSAGE_ID_HEADER, OUTBOUND_MESSAGE_WARNING_HEADER } from "../core/outbound-task-message-headers";
 import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "../core/peer-kanban-instance-ingress-procedure-classification";
 import {
 	buildPeerKanbanInstanceQualifiedWorkspaceId,
@@ -303,9 +304,25 @@ function resolveTaskCommandTarget(input: TaskCommandTarget, commandName: string)
 	throw new Error(`${commandName} requires either --task-id or --column.`);
 }
 
+interface OutboundRequest {
+	id?: string;
+	warning?: string;
+}
+function outboxWarning(code: string | null) {
+	if (code === "timeout") return "本机记账超时，尚未确认记录完整，请按原键核对。";
+	return code === "recovered"
+		? "本机发送记录文件损坏，已保留原件并新建，历史可能有缺口。"
+		: code
+			? "本次发送记录未能完整写入本机账本，请按原键核对。"
+			: undefined;
+}
 export function createRuntimeTrpcClient(
 	workspaceId: string | null,
-	clientOptions: { retryWhileKanbanRuntimeRestarts?: boolean; requestTimeoutMs?: number } = {},
+	clientOptions: {
+		retryWhileKanbanRuntimeRestarts?: boolean;
+		requestTimeoutMs?: number;
+		outbound?: OutboundRequest;
+	} = {},
 ): TRPCClient<RuntimeAppRouter> {
 	const trpcTimeoutMs = clientOptions.requestTimeoutMs ?? resolveCliTrpcTimeoutMs();
 	const createLink = (workspaceIdHeaderValue: string | null) =>
@@ -313,6 +330,7 @@ export function createRuntimeTrpcClient(
 			url: buildKanbanRuntimeUrl("/api/trpc"),
 			headers: () => ({
 				...(workspaceIdHeaderValue ? { "x-kanban-workspace-id": workspaceIdHeaderValue } : {}),
+				...(clientOptions.outbound?.id ? { [OUTBOUND_MESSAGE_ID_HEADER]: clientOptions.outbound.id } : {}),
 				// dd2db 1a：每个 CLI 请求都带调用环境行动者声明，由 runtime 解析出是哪个工作单元发起的。
 				[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME]:
 					encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
@@ -328,7 +346,13 @@ export function createRuntimeTrpcClient(
 				const send = async () => {
 					const runtimeFetch = await getRuntimeFetch();
 					const signal = mergeAbortSignals(options?.signal, AbortSignal.timeout(trpcTimeoutMs));
-					return runtimeFetch(url, { ...options, signal });
+					const response = await runtimeFetch(url, { ...options, signal });
+					const outbound = clientOptions.outbound;
+					if (outbound) {
+						outbound.id = response.headers.get(OUTBOUND_MESSAGE_ID_HEADER) ?? outbound.id;
+						outbound.warning ??= outboxWarning(response.headers.get(OUTBOUND_MESSAGE_WARNING_HEADER));
+					}
+					return response;
 				};
 				return clientOptions.retryWhileKanbanRuntimeRestarts === false
 					? send()
@@ -2359,18 +2383,24 @@ function hashPrompt(prompt: string): string {
 	return createHash("sha256").update(prompt, "utf8").digest("hex");
 }
 
-export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
+function resolveTaskMessageNativeAcceptance(
+	record: TaskMessageInjectionRecord,
+): TaskMessageCommandResult["native_acceptance"] {
 	const operation = record.codex_native_prompt_delivery_operation;
 	const accepted = operation?.sendPhase === "native_accepted" ? operation : null;
 	const nativeUser = record.codex_native_prompt_delivery_evidence ?? accepted?.historicalAcceptanceEvidence;
 	// 保留原终态。补证已成立时同时给出原生接受事实，不再建议检查后重投。
-	const nativeAcceptance: TaskMessageCommandResult["native_acceptance"] = record.claude_inbox_delivery?.nativeEventId
+	return record.claude_inbox_delivery?.nativeEventId
 		? { channel: "claude_inbox", native_event_id: record.claude_inbox_delivery.nativeEventId }
 		: accepted?.ownedToolOutput?.accepted
 			? { channel: "codex_tool_output", native_event_id: accepted.ownedToolOutput.accepted.nativeItemId }
 			: nativeUser
 				? { channel: "codex_turn_start", native_event_id: nativeUser.nativeUserMessageId }
 				: undefined;
+}
+
+export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
+	const nativeAcceptance = resolveTaskMessageNativeAcceptance(record);
 	return {
 		...(nativeAcceptance ? { native_acceptance: nativeAcceptance } : {}),
 		ok: true,
@@ -2462,7 +2492,9 @@ function resolvePromptInput(input: { prompt?: string; promptFile?: string }): Pr
 	throw new Error("task message requires --prompt-file or --prompt.");
 }
 
+type UnpairedMessage = { instance: string; project: string; error: unknown; expectedCreatedAt?: number };
 async function sendTaskMessageCommand(input: {
+	unpaired?: UnpairedMessage;
 	cwd: string;
 	taskId: string;
 	projectPath?: string;
@@ -2502,12 +2534,32 @@ async function sendTaskMessageCommand(input: {
 		throw new Error("task message prompt cannot be empty.");
 	}
 	const promptSha256 = hashPrompt(prompt);
+	if (input.requiredNativeIndependentUserTurnSessionId && (input.unpaired || getActivePeerInstanceTaskTarget()))
+		throw new Error("--require-native-independent-user-turn-for-session 只能用于本机任务。");
+	if (input.unpaired) {
+		const { instance, project, error } = input.unpaired;
+		const status = await createRuntimeTrpcClient(null)
+			.peerInstanceAccess.recordUnpairedTaskMessage.mutate({
+				instanceId: instance,
+				workspaceId: project,
+				expectedCreatedAt: input.unpaired.expectedCreatedAt,
+				maxWaitForAgentIdleMs: agentIdleGate?.maxWaitForAgentIdleMs,
+				taskId,
+				idempotencyKey,
+				attemptId,
+				promptSha256,
+				byteLength: Buffer.byteLength(prompt),
+			})
+			.catch(() => "unavailable");
+		throw new Error(
+			[toErrorMessage(error), status === "ok" ? null : outboxWarning(status)].filter(Boolean).join(" "),
+		);
+	}
 	const peerInstanceTarget = getActivePeerInstanceTaskTarget();
 	if (peerInstanceTarget) {
-		if (input.requiredNativeIndependentUserTurnSessionId) {
-			throw new Error("--require-native-independent-user-turn-for-session 只能用于本机任务。");
-		}
+		const outbound: OutboundRequest = {};
 		return (await sendTaskMessageToPeerInstanceTask({
+			outbound,
 			peerInstanceTarget,
 			taskId,
 			source,
@@ -2518,6 +2570,9 @@ async function sendTaskMessageCommand(input: {
 			agentIdleGate: agentIdleGate ? { maxWaitForAgentIdleMs: agentIdleGate.maxWaitForAgentIdleMs } : null,
 			waitForTerminalStatus: input.waitForTerminalStatus ?? false,
 			waitTimeoutMs: input.waitTimeoutMs,
+		}).catch((error: unknown) => {
+			if (outbound.warning) throw new Error(`${toErrorMessage(error)} ${outbound.warning}`);
+			throw error;
 		})) as TaskMessageCommandResult;
 	}
 	if (!input.projectPath?.trim()) throw new Error("task message requires --project-path.");
@@ -2802,10 +2857,11 @@ async function readPeerInstanceTaskMessageStatus(
 	taskId: string,
 	idempotencyKey: string,
 	signal?: AbortSignal,
+	outbound?: OutboundRequest,
 ) {
-	return await createRuntimeTrpcClient(
-		peerInstanceTarget.qualifiedWorkspaceId,
-	).runtime.getPeerInstanceOriginatedTaskMessageStatus.query({ taskId, idempotencyKey }, signal ? { signal } : {});
+	return await createRuntimeTrpcClient(peerInstanceTarget.qualifiedWorkspaceId, {
+		outbound,
+	}).runtime.getPeerInstanceOriginatedTaskMessageStatus.query({ taskId, idempotencyKey }, signal ? { signal } : {});
 }
 
 // 跨实例命令的每一次网络往返都必须落在 CLI 硬超时之内：被硬超时杀掉时 stdout 一个字节都没有，
@@ -2844,6 +2900,7 @@ function isPeerInstanceWriteOutcomeUnconfirmed(error: unknown): boolean {
 }
 
 async function sendTaskMessageToPeerInstanceTask(input: {
+	outbound: OutboundRequest;
 	peerInstanceTarget: ActivePeerInstanceTaskTarget;
 	taskId: string;
 	source: string;
@@ -2856,7 +2913,8 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 	waitTimeoutMs?: number;
 }): Promise<JsonRecord> {
 	const deadline = createPeerInstanceCommandDeadline();
-	const client = createRuntimeTrpcClient(input.peerInstanceTarget.qualifiedWorkspaceId);
+	const { outbound } = input;
+	const client = createRuntimeTrpcClient(input.peerInstanceTarget.qualifiedWorkspaceId, { outbound });
 	const request = {
 		taskId: input.taskId,
 		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
@@ -2871,7 +2929,7 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 		new Error(
 			`这条消息的投递结果未确认（${detail}）：所属实例「${input.peerInstanceTarget.owningInstance.displayName}」可能已经受理。` +
 				`请用 kanban task --instance … message-status --task-id ${input.taskId} --idempotency-key ${input.idempotencyKey} 按原键查询；` +
-				"用同一个键重发也只会得到同一条消息。",
+				"请勿换键重发，重新配对后同键也不能保证去重。",
 		);
 	const deliver = async (signal: AbortSignal | null) => {
 		if (!signal) throw resultUnconfirmed("CLI 剩余时间不够再发一次请求");
@@ -2885,6 +2943,7 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 		response = await deliver(deadline.signal());
 	} catch (deliveryError) {
 		if (!isPeerInstanceWriteOutcomeUnconfirmed(deliveryError)) throw deliveryError;
+		if (!outbound.id) throw resultUnconfirmed("无法核对首次实际使用的配对授权");
 		// 请求发出后结果不明，所属实例可能已经受理：先按原请求身份查结果，再决定是否重发。
 		// 查到记录就直接用它；确认没有记录才用同一个键重发一次（所属实例按键去重，重发不会变成第二条消息）。
 		const statusSignal = deadline.signal();
@@ -2894,6 +2953,7 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 					input.taskId,
 					input.idempotencyKey,
 					statusSignal,
+					outbound,
 				).catch(() => null)
 			: null;
 		if (afterFailure === null) throw resultUnconfirmed(toErrorMessage(deliveryError));
@@ -2920,7 +2980,9 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 			isTaskMessageTerminalDeliveryStatusSettled(
 				record.terminal_delivery_status as TaskMessageTerminalDeliveryStatus,
 			);
+		let polls = 0;
 		while (
+			polls++ < 60 &&
 			!isSettled(latest.record) &&
 			waitUntilEpochMs - Date.now() >
 				TASK_MESSAGE_TERMINAL_STATUS_POLL_INTERVAL_MS + PEER_INSTANCE_COMMAND_MINIMUM_USEFUL_REQUEST_BUDGET_MS
@@ -2933,17 +2995,21 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 					input.taskId,
 					input.idempotencyKey,
 					AbortSignal.timeout(Math.max(1, Math.floor(waitUntilEpochMs - Date.now()))),
-				).catch(() => null)) ?? latest;
+					outbound,
+				).catch((error: unknown) => {
+					const code = (error as { data?: { code?: string } } | null)?.data?.code;
+					if (code === "UNAUTHORIZED" || code === "FORBIDDEN" || code === "PRECONDITION_FAILED")
+						throw resultUnconfirmed(toErrorMessage(error));
+					return null;
+				})) ?? latest;
 		}
 	}
-	return toPeerInstanceTaskMessageCommandResult(
-		input.peerInstanceTarget,
-		input.idempotencyKey,
-		latest,
-		response
+	return toPeerInstanceTaskMessageCommandResult(input.peerInstanceTarget, input.idempotencyKey, latest, {
+		...(outbound.warning ? { outboxWarning: outbound.warning } : {}),
+		...(response
 			? { deliveredMessageOriginLine: response.deliveredMessageOriginLine }
-			: { reconciledByOriginalRequestIdentityAfterTransportFailure: true },
-	);
+			: { reconciledByOriginalRequestIdentityAfterTransportFailure: true }),
+	});
 }
 
 async function readTaskMessageStatusCommand(input: {
@@ -2975,6 +3041,7 @@ interface TaskMessageCancelCommandResult extends JsonRecord {
 	task_id: string;
 	idempotency_key: string;
 	cancel_result: TaskMessageCancelResultValue;
+	native_acceptance?: TaskMessageCommandResult["native_acceptance"];
 	terminal_delivery_status: TaskMessageTerminalDeliveryStatus;
 	terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
 	submission_may_have_started?: true;
@@ -3080,16 +3147,20 @@ export function buildTaskMessageCancelResult(input: {
 	runtimeCancelResult: RuntimeTaskChatDeliveryCancelResult | null;
 }): TaskMessageCancelCommandResult {
 	const { record } = input;
+	const nativeAcceptance = resolveTaskMessageNativeAcceptance(record);
 	return {
 		ok: true,
 		task_id: record.task_id,
 		idempotency_key: record.idempotency_key,
-		cancel_result: resolveTaskMessageCancelResultValue(record, input.runtimeCancelResult),
+		cancel_result: nativeAcceptance
+			? "already_delivered"
+			: resolveTaskMessageCancelResultValue(record, input.runtimeCancelResult),
+		...(nativeAcceptance ? { native_acceptance: nativeAcceptance } : {}),
 		terminal_delivery_status: record.terminal_delivery_status,
 		...(record.terminal_delivery_failure_reason
 			? { terminal_delivery_failure_reason: record.terminal_delivery_failure_reason }
 			: {}),
-		...(isTaskMessageInjectionRecordPossiblyDelivered(record)
+		...(!nativeAcceptance && isTaskMessageInjectionRecordPossiblyDelivered(record)
 			? {
 					submission_may_have_started: true as const,
 					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
@@ -3141,6 +3212,7 @@ async function runTaskCommand(handler: () => Promise<JsonRecord>): Promise<void>
 }
 
 export function registerTaskCommand(program: Command): void {
+	let unpaired: UnpairedMessage | undefined;
 	const task = program.command("task").alias("tasks").description("Manage Kanban board tasks from the CLI.");
 	task
 		.option("--instance <name|id>", "把命令指向另一个已配对实例（显示名或持久实例 ID）；须同时给出 --project。")
@@ -3150,6 +3222,7 @@ export function registerTaskCommand(program: Command): void {
 			"仅与 --instance 一起使用：目标卡的创建时间（task get 输出的 createdAt）。写命令交给所属实例核对，同号任务被删除重建后不会写到新卡上。",
 		)
 		.hook("preAction", async (_taskCommand, actionCommand) => {
+			unpaired = undefined;
 			const subcommandNames: string[] = [];
 			for (let command: Command | null = actionCommand; command && command !== task; command = command.parent) {
 				subcommandNames.unshift(command.name());
@@ -3158,6 +3231,9 @@ export function registerTaskCommand(program: Command): void {
 				await activatePeerInstanceTaskTargetFromCommandOptions({
 					options: task.opts<{ instance?: string; project?: string; expectTaskIncarnation?: string }>(),
 					taskSubcommandPath: subcommandNames.join(" "),
+					onUnpairedMessage: (target) => {
+						unpaired = target;
+					},
 					subcommandLocalProjectPath: actionCommand.opts<{ projectPath?: string }>().projectPath,
 					subcommandTaskIdOptionValueSource: actionCommand.getOptionValueSource("taskId"),
 					listPairedPeers: async () =>
@@ -4216,6 +4292,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				await runTaskCommand(
 					async () =>
 						await sendTaskMessageCommand({
+							unpaired,
 							cwd: process.cwd(),
 							projectPath: options.projectPath,
 							taskId: options.taskId,
@@ -4242,6 +4319,21 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				);
 			},
 		);
+
+	task
+		.command("message-outbox")
+		.description("列出本机发往其他实例的程序消息与最近回执，只读本机记录。")
+		.option("--unresolved", "仅显示尚无送达证据的消息，含已受理、失败和未知。")
+		.option("--limit <n>", "最多列出多少行，默认全部，最多 2000。")
+		.action(async (options: { limit?: string; unresolved?: boolean }) => {
+			await runTaskCommand(async () => ({
+				ok: true,
+				...(await createRuntimeTrpcClient(null).peerInstanceAccess.listOutboundTaskMessages.query({
+					unresolved: options.unresolved,
+					limit: options.limit ? parsePositiveIntegerOption(options.limit, "--limit") : undefined,
+				})),
+			}));
+		});
 
 	task
 		.command("message-status")

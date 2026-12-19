@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
@@ -122,6 +122,10 @@ async function startIsolatedInstance(packagedCli?: string): Promise<IsolatedInst
 	}
 	Object.assign(environment, {
 		PATH: `${fakeAgentDirectory}:${dirname(process.execPath)}:/usr/bin:/bin`,
+		KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(
+			fixture.isolatedHomeDirectoryPath,
+			"isolated-relations",
+		),
 		CLAUDE_CONFIG_DIR: join(fixture.isolatedHomeDirectoryPath, "isolated-claude-home"),
 		KANBAN_RUNTIME_HOST: "127.0.0.1",
 		KANBAN_RUNTIME_PORT: String(runtimePort),
@@ -258,12 +262,19 @@ async function seedLocalBacklogCardWithChosenTaskId(instance: IsolatedInstance, 
 async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	const proceduresWhoseNextResponseIsDropped = new Set<string>();
 	const droppedResponses: string[] = [];
+	const calls: string[] = [];
+	const interrupt = new Set<string>();
 	const server = createHttpServer((request, response) => {
 		const chunks: Buffer[] = [];
 		request.on("data", (chunk: Buffer) => chunks.push(chunk));
 		request.on("end", () => {
 			void (async () => {
 				const procedurePath = new URL(request.url ?? "/", "http://proxy").pathname.replace("/api/trpc/", "");
+				calls.push(procedurePath);
+				if (interrupt.delete(procedurePath)) {
+					request.socket.destroy();
+					return;
+				}
 				const headers: Record<string, string> = {};
 				for (const [name, value] of Object.entries(request.headers)) {
 					if (value === undefined || ["host", "connection", "content-length"].includes(name)) continue;
@@ -293,6 +304,8 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	if (!address || typeof address === "string") throw new Error("代理没有拿到端口");
 	return {
 		url: `http://127.0.0.1:${address.port}`,
+		calls,
+		interrupt,
 		dropNextResponseOf: (procedurePath: string) => proceduresWhoseNextResponseIsDropped.add(procedurePath),
 		droppedResponses,
 	};
@@ -1261,19 +1274,19 @@ describe(
 			);
 			expect(started.json.ok, JSON.stringify(started.json)).toBe(true);
 			const marker = `跨实例回执丢失回归-${randomUUID()}`;
-			const sendRemoteMessage = () =>
+			const sendRemoteMessage = (key = "lost-receipt-message-key", text = marker, target = remoteTarget) =>
 				accessor.cli(
 					"task",
 					"message",
-					...remoteTarget,
+					...target,
 					"--task-id",
 					owningTaskId,
 					"--source",
 					"peer-integration-test",
 					"--idempotency-key",
-					"lost-receipt-message-key",
+					key,
 					"--prompt",
-					marker,
+					text,
 				);
 			proxy.dropNextResponseOf("runtime.deliverPeerInstanceOriginatedTaskMessage");
 			const deliveredDespiteLostReceipt = await sendRemoteMessage();
@@ -1284,6 +1297,70 @@ describe(
 			const resent = await sendRemoteMessage();
 			expect(resent.json.ok, JSON.stringify(resent.json)).toBe(true);
 			expect(resent.json.owningInstanceLedgerIdempotencyKey).toBe(`peer:${forwardGrantId}:lost-receipt-message-key`);
+			const outbox = async (...args: string[]) => (await accessor.cli("task", "message-outbox", ...args)).json;
+			const sendProcedure = "runtime.deliverPeerInstanceOriginatedTaskMessage";
+			const rows = await outbox();
+			expect(rows).toMatchObject({
+				ok: true,
+				coverage: "ok",
+				total: 2,
+				items: [
+					{ instanceId: owningInstanceId, grantId: forwardGrantId, requests: 1 },
+					{ instanceId: owningInstanceId, grantId: forwardGrantId, requests: 1 },
+				],
+			});
+			expect(JSON.stringify(rows)).not.toContain(marker);
+			proxy.dropNextResponseOf(sendProcedure);
+			await sendRemoteMessage("lost-receipt-message-key", "other-body");
+			expect(await outbox("--unresolved", "--limit", "1")).toMatchObject({
+				items: [{ status: "unknown", reason: "ambiguous" }],
+			});
+			const before = proxy.calls.filter((path) => path === sendProcedure).length;
+			proxy.interrupt.add(sendProcedure);
+			const retried = await sendRemoteMessage("lost-before-send");
+			expect(retried.json.ok, JSON.stringify(retried.json)).toBe(true);
+			expect(proxy.calls.filter((path) => path === sendProcedure)).toHaveLength(before + 2);
+			expect(await outbox("--limit", "1")).toMatchObject({ total: 4, items: [{ requests: 2 }] });
+			await sendRemoteMessage("unpaired", marker, [
+				"--instance",
+				"fixture-missing",
+				"--project",
+				SHARED_PROJECT_DIRECTORY_NAME,
+			]);
+			expect(await outbox("--limit", "1")).toMatchObject({
+				total: 5,
+				items: [{ status: "unknown", reason: "unpaired", requests: 0 }],
+			});
+			const file = join(
+				accessor.isolatedHomeDirectoryPath,
+				".cline",
+				"kanban",
+				"peer-kanban-instance-access",
+				"outbound-task-messages.json",
+			);
+			expect(await readFile(file, "utf8")).not.toContain(marker);
+			await writeFile(file, "{");
+			expect(await outbox()).toMatchObject({ coverage: "unavailable" });
+			expect(await readFile(file, "utf8")).toBe("{");
+			expect((await sendRemoteMessage("after-corrupt")).json).toMatchObject({
+				ok: true,
+				outboxWarning: expect.any(String),
+			});
+			expect(await outbox()).toMatchObject({ coverage: "gap", recoveredAt: expect.any(Number), total: 1 });
+			// 用目录占住文件路径，即使用高权限运行也无法写入。原有的同键重试不能由观察文件决定。
+			const backup = `${file}.backup`;
+			await rename(file, backup);
+			await mkdir(file);
+			try {
+				const sent = proxy.calls.filter((name) => name === sendProcedure).length;
+				proxy.interrupt.add(sendProcedure);
+				const retry = await sendRemoteMessage("unwritable #=key");
+				expect(retry.json).toMatchObject({ ok: true, outboxWarning: expect.any(String) });
+				expect(proxy.calls.filter((name) => name === sendProcedure)).toHaveLength(sent + 2);
+			} finally {
+				await rmdir(file);
+				await rename(backup, file);
+			}
 			// 记录在所属实例的账本里，不在来访实例本机那张同号卡的账本里。
 			const owningLedgerRecord = await owning.cli(
 				"task",
@@ -1429,6 +1506,8 @@ describe(
 			const revokedForward = await owning.cli("instance", "grant", "revoke", "--grant-id", forwardGrantId);
 			expect(revokedForward.exitCode, JSON.stringify(revokedForward.json)).toBe(0);
 			expect((await accessor.cli("task", "list", ...remoteTarget)).json.ok).toBe(false);
+			expect((await sendRemoteMessage("after-revoke")).json.ok).toBe(false);
+			expect(await outbox("--limit", "1")).toMatchObject({ items: [{ status: "unknown", reason: "revoked" }] });
 			const reverseListAfter = await owning.cli("task", "list", ...reverseTarget);
 			expect((reverseListAfter.json as TaskListing).tasks.map((task) => task.id).sort()).toEqual(
 				[accessorOwnTaskId, owningTaskId].sort(),

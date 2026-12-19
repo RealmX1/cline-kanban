@@ -1151,9 +1151,12 @@ describe("出队引擎 × 程序化排队投递", () => {
 
 	it.each([
 		"human_terminal_contention_timeout",
+		"terminal_input_box_contended_but_unstashable",
+		"terminal_prompt_readiness_timeout",
+		"agent_awaiting_user_decision_timeout",
 		"cancelled_before_delivery",
 		"submit_confirmation_budget_exhausted",
-	] as const)("无浏览器交棒后，队首 %s 只在确认未写时放行后项", async (reason) => {
+	] as const)("无浏览器交棒后，队首 %s 只有单条写前取消才立即让位", async (reason) => {
 		const subject = harness({
 			sendBehavior: (request) =>
 				request.idempotencyKey === KEY
@@ -1166,9 +1169,16 @@ describe("出队引擎 × 程序化排队投递", () => {
 		expect(subject.sends).toHaveLength(0);
 		subject.observe(stoppedSummary(1));
 		await subject.dispatcher.whenIdle();
-		expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual(
-			reason === "submit_confirmation_budget_exhausted" ? [KEY] : [KEY, "second-key"],
-		);
+		await subject.dispatcher.runFallbackSweep();
+		await subject.dispatcher.whenIdle();
+		if (reason !== "cancelled_before_delivery") {
+			expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual([KEY]);
+			expect(await readStates()).toEqual(["settled_failed", "queued"]);
+			subject.observe(generatingSummary(2));
+			subject.observe(stoppedSummary(2));
+			await subject.dispatcher.whenIdle();
+		}
+		expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual([KEY, "second-key"]);
 	});
 
 	it("没有浏览器时按交棒边沿发送，含空格与换行的程序正文逐字保留", async () => {

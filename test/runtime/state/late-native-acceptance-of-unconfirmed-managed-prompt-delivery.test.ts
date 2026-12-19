@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { QueuedTaskPromptDeliveryEntry, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { createCodexNativePromptDeliveryJournal } from "../../../src/core/codex-native-prompt-delivery-journal";
 import { selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance } from "../../../src/core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
 import {
 	buildQueuedProgrammaticInjectionQueueEntryId,
 	collectInjectionLedgerUpdatesForQueueSnapshotTransition,
 } from "../../../src/core/queued-programmatic-injection-ledger-receipt-mirroring";
 import type { TaskCommandExecutionRecord } from "../../../src/core/task-command-execution-contract";
+import * as injectionLedger from "../../../src/core/task-message-injection-ledger";
 import {
 	createPendingTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
@@ -92,7 +94,7 @@ function unconfirmedEntry(overrides: Partial<QueuedTaskPromptDeliveryEntry> = {}
 }
 
 describe("迟到改判的判据", () => {
-	it.each(["one", "two", "attributed", "peer"] as const)(
+	it.each(["one", "two", "attributed", "peer", "delivered", "archived_human"] as const)(
 		"Claude 完整基线只认未归属的唯一消息 %s",
 		async (scenario) => {
 			const workspaceId = "workspace",
@@ -149,6 +151,22 @@ describe("迟到改判的判据", () => {
 				failureReason: "submit_confirmation_budget_exhausted",
 				nowIso: new Date().toISOString(),
 			});
+			if (scenario === "delivered" || scenario === "archived_human") {
+				const other = await beginManagedTaskPromptDelivery({
+					workspaceId,
+					taskId,
+					text: `${text}\n`,
+					origin: { messageType: "human_message" },
+					summary,
+				});
+				await other.handle.settle({ status: "delivered_and_submit_confirmed", reason: null });
+				if (scenario === "archived_human")
+					await mutateWorkspaceQueuedTaskPromptDeliveries(workspaceId, {
+						kind: "dismiss_settled_queued_prompt_delivery",
+						taskId,
+						queueEntryId: other.entry.queueEntryId,
+					});
+			}
 			const event = {
 				eventId: "evt",
 				activityKind: "accepted_user_input" as const,
@@ -201,110 +219,172 @@ describe("迟到改判的判据", () => {
 			);
 		},
 	);
-	it.each(["hot", "archived", "ambiguous", "other_session", "other_incarnation", "late", "revoked"] as const)(
-		"Claude 所属结果历史补证 %s",
-		async (scenario) => {
-			const workspaceId = "workspace",
-				taskId = "board-task",
-				sessionId = "session-1",
-				resultId = "command-execution-result-a";
-			const transcriptPath = join(isolatedRuntimeHome.path, "native-1.jsonl");
-			const summary = {
+	const recoveryScenarios = [
+		"hot",
+		"archived",
+		"ambiguous",
+		"other_session",
+		"other_incarnation",
+		"late",
+		"revoked",
+		"attributed",
+		"legacy",
+		"later_same_window",
+		"human",
+		"human_after_restart",
+	] as const;
+	it.each(recoveryScenarios)("Claude 所属结果历史补证 %s", async (scenario) => {
+		const workspaceId = "workspace",
+			taskId = "board-task",
+			sessionId = "session-1",
+			resultId = "command-execution-result-a";
+		const transcriptPath = join(isolatedRuntimeHome.path, "native-1.jsonl");
+		const summary = {
+			taskId: sessionId,
+			agentId: "claude",
+			runtimeSessionIncarnationId: "incarnation-1",
+			agentNativeConversationSessionIdentity: {
+				nativeSessionId: "native-1",
+				sourceAgentId: "claude",
+				transcriptPath,
+				observedAt: 1,
+			},
+		} as RuntimeTaskSessionSummary;
+		const text = "仅此执行的结果",
+			textSha256 = createHash("sha256").update(text).digest("hex");
+		const ledgerPath = getTaskMessageInjectionLedgerPath(join(isolatedRuntimeHome.path, "workspaces", workspaceId));
+		const record = createPendingTaskMessageInjectionRecord({
+			taskId,
+			attemptId: sessionId,
+			source: "owned_command_execution_result",
+			idempotencyKey: resultId,
+			promptSha256: textSha256,
+			nowIso: new Date().toISOString(),
+		});
+		await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({ records: [record], result: null }));
+		const { handle } = await beginManagedTaskPromptDelivery({
+			workspaceId,
+			taskId: sessionId,
+			workspaceTaskId: taskId,
+			injectionLedgerTaskId: taskId,
+			deliveryRequestId: resultId,
+			idempotencyKey: resultId,
+			text,
+			origin: { messageType: "programmatic_injection" },
+			summary,
+		});
+		await handle.settle({ status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" });
+		await recordTaskMessageTerminalDeliveryOutcome({
+			ledgerPath,
+			taskId,
+			idempotencyKey: resultId,
+			status: "delivery_failed",
+			failureReason: "submit_confirmation_budget_exhausted",
+			nowIso: new Date().toISOString(),
+		});
+		if (scenario === "archived")
+			await mutateWorkspaceQueuedTaskPromptDeliveries(workspaceId, {
+				kind: "dismiss_settled_queued_prompt_delivery",
 				taskId: sessionId,
-				agentId: "claude",
-				runtimeSessionIncarnationId: "incarnation-1",
-				agentNativeConversationSessionIdentity: {
-					nativeSessionId: "native-1",
-					sourceAgentId: "claude",
-					transcriptPath,
-					observedAt: 1,
-				},
-			} as RuntimeTaskSessionSummary;
-			const text = "仅此执行的结果",
-				textSha256 = createHash("sha256").update(text).digest("hex");
-			const ledgerPath = getTaskMessageInjectionLedgerPath(
-				join(isolatedRuntimeHome.path, "workspaces", workspaceId),
-			);
-			const record = createPendingTaskMessageInjectionRecord({
-				taskId,
-				attemptId: sessionId,
-				source: "owned_command_execution_result",
-				idempotencyKey: resultId,
-				promptSha256: textSha256,
-				nowIso: new Date().toISOString(),
+				queueEntryId: resultId,
 			});
-			await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({ records: [record], result: null }));
-			const { handle } = await beginManagedTaskPromptDelivery({
+		if (scenario === "legacy" || scenario === "later_same_window") {
+			const created = scenario === "legacy" ? record.created_at : new Date(Date.now() + 2_000).toISOString();
+			await withTaskMessageInjectionLedgerLock(ledgerPath, async (records) => ({
+				records: [...records, { ...record, idempotency_key: "legacy", attempt_id: undefined, created_at: created }],
+				result: null,
+			}));
+		}
+		if (scenario === "human" || scenario === "human_after_restart") {
+			const other = await beginManagedTaskPromptDelivery({
 				workspaceId,
 				taskId: sessionId,
 				workspaceTaskId: taskId,
-				injectionLedgerTaskId: taskId,
-				deliveryRequestId: resultId,
-				idempotencyKey: resultId,
-				text,
-				origin: { messageType: "programmatic_injection" },
-				summary,
+				text: ` ${text}\n`,
+				origin: { messageType: "human_message" },
+				summary: scenario === "human" ? summary : { ...summary, runtimeSessionIncarnationId: "incarnation-2" },
 			});
-			await handle.settle({ status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" });
-			await recordTaskMessageTerminalDeliveryOutcome({
-				ledgerPath,
-				taskId,
-				idempotencyKey: resultId,
-				status: "delivery_failed",
-				failureReason: "submit_confirmation_budget_exhausted",
-				nowIso: new Date().toISOString(),
-			});
-			if (scenario === "archived")
-				await mutateWorkspaceQueuedTaskPromptDeliveries(workspaceId, {
-					kind: "dismiss_settled_queued_prompt_delivery",
-					taskId: sessionId,
-					queueEntryId: resultId,
-				});
-			const raw = {
-				type: "attachment",
-				uuid: "accepted",
-				sessionId: scenario === "other_session" ? "another" : "native-1",
-				timestamp: new Date(Date.now() + (scenario === "late" ? BUDGET_MS + 1000 : 1)).toISOString(),
-				attachment: {
-					type: "queued_command",
-					origin: { kind: "human" },
-					humanTurn: true,
-					commandMode: "prompt",
-					prompt: text,
-				},
-			};
-			await writeFile(
-				transcriptPath,
-				`${[raw, ...(scenario === "ambiguous" ? [{ ...raw, uuid: "other" }] : [])]
-					.map((x) => JSON.stringify(x))
-					.join("\n")}\n`,
-			);
-			if (scenario === "other_incarnation") summary.runtimeSessionIncarnationId = "new-incarnation";
-			const execution = {
-				taskId,
-				workspaceId,
-				originatingNativeSessionId: "native-1",
-				originatingConversationSessionId: sessionId,
-				revokedAtEpochMs: scenario === "revoked" ? Date.now() : null,
-				resultDelivery: { text, textSha256, resultId, state: "submission_unknown" },
-			} as TaskCommandExecutionRecord;
-			const expected = scenario === "hot" || scenario === "archived";
-			for (let i = 0; i < 2; i++)
-				expect(await reconcileOwnedCommandResultPromptDelivery(execution, () => summary)).toBe(
-					expected ? "native_accepted" : "unknown",
+			await other.handle.settle({ status: "delivered_and_submit_confirmed", reason: null });
+		}
+		const raw = {
+			type: "attachment",
+			uuid: "accepted",
+			sessionId: scenario === "other_session" ? "another" : "native-1",
+			timestamp: new Date(Date.now() + (scenario === "late" ? BUDGET_MS + 1000 : 1000)).toISOString(),
+			attachment: {
+				type: "queued_command",
+				origin: { kind: "human" },
+				humanTurn: true,
+				commandMode: "prompt",
+				prompt: text,
+			},
+		};
+		await writeFile(
+			transcriptPath,
+			`${[raw, ...(scenario === "ambiguous" ? [{ ...raw, uuid: "other" }] : [])]
+				.map((x) => JSON.stringify(x))
+				.join("\n")}\n`,
+		);
+		if (scenario === "other_incarnation") summary.runtimeSessionIncarnationId = "new-incarnation";
+		const execution = {
+			taskId,
+			workspaceId,
+			originatingNativeSessionId: "native-1",
+			originatingConversationSessionId: sessionId,
+			revokedAtEpochMs: scenario === "revoked" ? Date.now() : null,
+			resultDelivery: { text, textSha256, resultId, state: "submission_unknown" },
+		} as TaskCommandExecutionRecord;
+		const expected = scenario === "hot" || scenario === "archived";
+		const attribution = { mayAttribute: () => scenario !== "attributed", remember: vi.fn() };
+		if (scenario === "archived") {
+			const write = vi.spyOn(injectionLedger, "recordTaskMessageLateConfirmedTerminalDeliveryOutcome");
+			try {
+				write.mockRejectedValueOnce(new Error("账本暂不可写"));
+				expect(await reconcileOwnedCommandResultPromptDelivery(execution, () => summary, attribution)).toBe(
+					"unknown",
 				);
-			const hot = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[sessionId]?.[0];
-			if (scenario === "archived") expect(hot).toBeUndefined();
-			const entry =
-				hot ?? (await findQueuedTaskPromptDeliveryHistoryRecord(workspaceId, sessionId, resultId))?.entry;
-			expect(entry?.deliveryState).toBe(expected ? "settled_delivered" : "settled_failed");
-			const [result] = await readTaskMessageInjectionLedger(ledgerPath);
-			expect(result?.terminal_delivery_status).toBe(
-				expected ? "delivered_queued_behind_active_agent_turn" : "delivery_failed",
+				expect((await readTaskMessageInjectionLedger(ledgerPath))[0]?.terminal_delivery_status).toBe(
+					"delivery_failed",
+				);
+			} finally {
+				write.mockRestore();
+			}
+		}
+		for (let i = 0; i < 2; i++) {
+			expect(await reconcileOwnedCommandResultPromptDelivery(execution, () => summary, attribution)).toBe(
+				expected ? "native_accepted" : "unknown",
 			);
-			expect(Boolean(result?.late_delivery_confirmation)).toBe(expected);
-		},
-	);
+			// 模拟 Queue 已追加更正而镜像前退出。重入须凭已保存的接受时间补齐账本。
+			if (expected && i === 0) {
+				await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({
+					records: [
+						{
+							...record,
+							terminal_delivery_status: "delivery_failed",
+							terminal_delivery_failure_reason: "submit_confirmation_budget_exhausted",
+						},
+					],
+					result: null,
+				}));
+			}
+		}
+		expect(attribution.remember).toHaveBeenCalledTimes(expected ? 1 : 0);
+		const hot = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[sessionId]?.find(
+			(candidate) => candidate.queueEntryId === resultId,
+		);
+		if (scenario === "archived") expect(hot).toBeUndefined();
+		const entry = hot ?? (await findQueuedTaskPromptDeliveryHistoryRecord(workspaceId, sessionId, resultId))?.entry;
+		expect(entry?.deliveryState).toBe(expected ? "settled_delivered" : "settled_failed");
+		const [result] = await readTaskMessageInjectionLedger(ledgerPath);
+		expect(result?.terminal_delivery_status).toBe(
+			expected ? "delivered_queued_behind_active_agent_turn" : "delivery_failed",
+		);
+		expect(Boolean(result?.late_delivery_confirmation)).toBe(expected);
+		if (expected) {
+			expect(entry?.managedDelivery?.recoveredTerminalReceiptAtEpochMs).toBe(Date.parse(raw.timestamp));
+			expect(result?.late_delivery_confirmation?.confirmed_at).toBe(raw.timestamp);
+		}
+	});
 	it("正文相同、时间在观察期内、同代同会话的唯一条目被选中", () => {
 		const entry = unconfirmedEntry();
 		expect(selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance([entry], ACCEPTANCE, BUDGET_MS)).toBe(
@@ -357,6 +437,119 @@ describe("迟到改判的判据", () => {
 });
 
 describe("迟到改判写入 Queue 与注入账本", () => {
+	it.each(["hot", "archived", "tool", "invoked", "revoked"] as const)(
+		"Codex 所属结果退回 PTY 后，重入只为本次终端写入补齐迟到回执（%s）",
+		async (scenario) => {
+			const workspaceId = "workspace",
+				taskId = "board-task",
+				sessionId = "session-1",
+				nativeSessionId = "thread",
+				resultId = "command-execution-result-pty",
+				text = "隔离终端结果",
+				textSha256 = createHash("sha256").update(text).digest("hex");
+			const summary = {
+				taskId: sessionId,
+				agentId: "codex",
+				runtimeSessionIncarnationId: "incarnation-1",
+				agentNativeConversationSessionIdentity: {
+					nativeSessionId,
+					sourceAgentId: "codex",
+					transcriptPath: null,
+					observedAt: 1,
+				},
+			} as RuntimeTaskSessionSummary;
+			const execution = {
+				taskId,
+				workspaceId,
+				originatingNativeSessionId: nativeSessionId,
+				originatingConversationSessionId: sessionId,
+				revokedAtEpochMs: scenario === "revoked" ? Date.now() : null,
+				worktreeIdentity: { realPath: "/isolated-repo" },
+				resultDelivery: { text, textSha256, resultId, state: "submission_unknown" },
+			} as TaskCommandExecutionRecord;
+			const ledgerPath = getTaskMessageInjectionLedgerPath(
+				join(isolatedRuntimeHome.path, "workspaces", workspaceId),
+			);
+			const record = createPendingTaskMessageInjectionRecord({
+				taskId,
+				attemptId: sessionId,
+				source: "owned_command_execution_result",
+				idempotencyKey: resultId,
+				promptSha256: textSha256,
+				nowIso: new Date().toISOString(),
+			});
+			await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({ records: [record], result: null }));
+			const { handle } = await beginManagedTaskPromptDelivery({
+				workspaceId,
+				taskId: sessionId,
+				workspaceTaskId: taskId,
+				injectionLedgerTaskId: taskId,
+				deliveryRequestId: resultId,
+				idempotencyKey: resultId,
+				text,
+				origin: { messageType: "programmatic_injection" },
+				summary,
+			});
+			const journal = createCodexNativePromptDeliveryJournal({
+				ledgerPath,
+				ledgerTaskId: taskId,
+				idempotencyKey: resultId,
+			});
+			await journal.prepare({
+				workspaceId,
+				conversationSessionId: sessionId,
+				nativeSessionId,
+				workingDirectoryPath: execution.worktreeIdentity.realPath,
+				clientUserMessageId: "client",
+				text,
+			});
+			if (scenario === "tool") await journal.recordRequestIntent(null, "kanban_client");
+			else if (scenario === "invoked") {
+				await journal.recordRequestIntent(null);
+				await journal.recordRequestInvoked();
+			} else await journal.recordTerminalPtyWriteIntent();
+			await handle.settle({ status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" });
+			await recordTaskMessageTerminalDeliveryOutcome({
+				ledgerPath,
+				taskId,
+				idempotencyKey: resultId,
+				status: "delivery_failed",
+				failureReason: "submit_confirmation_budget_exhausted",
+				nowIso: new Date().toISOString(),
+			});
+			const records = await readTaskMessageInjectionLedger(ledgerPath);
+			const acceptedAtMs = Date.now();
+			expect(
+				await confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance({
+					workspaceId,
+					conversationSessionId: sessionId,
+					runtimeSessionIncarnationId: "incarnation-1",
+					nativeSessionId,
+					agentId: "codex",
+					acceptedAtMs,
+					submittedPromptText: text,
+				}),
+			).not.toBeNull();
+			if (scenario === "archived")
+				await mutateWorkspaceQueuedTaskPromptDeliveries(workspaceId, {
+					kind: "dismiss_settled_queued_prompt_delivery",
+					taskId: sessionId,
+					queueEntryId: resultId,
+				});
+			// 模拟 Queue 已写入而镜像未写入，原生工具请求不能凭普通输入补证。
+			await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({ records, result: null }));
+			const expected = scenario === "hot" || scenario === "archived";
+			expect(await reconcileOwnedCommandResultPromptDelivery(execution, () => null)).toBe(
+				expected ? "native_accepted" : "unknown",
+			);
+			const [result] = await readTaskMessageInjectionLedger(ledgerPath);
+			expect(result.terminal_delivery_status).toBe(expected ? "delivered_and_submit_confirmed" : "delivery_failed");
+			expect(result.late_delivery_confirmation?.confirmed_at).toBe(
+				expected ? new Date(acceptedAtMs).toISOString() : undefined,
+			);
+		},
+	);
+
 	it("Queue 条目改判送达并保留原失败回执", async () => {
 		const { handle } = await beginManagedTaskPromptDelivery({
 			workspaceId: "workspace",

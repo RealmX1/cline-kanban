@@ -29,6 +29,28 @@ function buildRecord(
 }
 
 describe("message-cancel 回执：只有确认进入 agent 才算 already_delivered", () => {
+	it("原生补证后查询与取消均承认接受，保留原失败审计", () => {
+		const record = buildRecord("delivery_failed", "submit_confirmation_budget_exhausted");
+		record.claude_inbox_delivery = {
+			nativeSessionId: "session",
+			messageId: "27a46854-1ab1-4324-beb7-9f5ec7218d29",
+			runtimeSessionIncarnationId: "incarnation",
+			senderPid: 123,
+			nativeEventId: "event",
+		};
+		const receipt = toTaskMessageCommandResult(record);
+		const cancelled = buildTaskMessageCancelResult({ record, runtimeCancelResult: "no_pending_delivery" });
+		expect(receipt.native_acceptance).toEqual({ channel: "claude_inbox", native_event_id: "event" });
+		expect(cancelled).toMatchObject({
+			cancel_result: "already_delivered",
+			terminal_delivery_status: "delivery_failed",
+			terminal_delivery_failure_reason: "submit_confirmation_budget_exhausted",
+			native_acceptance: receipt.native_acceptance,
+		});
+		expect(cancelled.submission_may_have_started).toBeUndefined();
+		expect(cancelled.next_action).toBeUndefined();
+	});
+
 	it("已落定为 delivery_failed{no_active_terminal_session} 时不谎报已送达", () => {
 		expect(
 			buildTaskMessageCancelResult({
