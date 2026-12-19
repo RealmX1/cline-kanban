@@ -70,6 +70,7 @@ import {
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import { prepareLocalRedeploymentRepairContinuation } from "./local-redeployment-repair-continuation";
+import { LocalRedeploymentFullValidationFailure } from "./local-redeployment-reverified-train";
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "./local-redeployment-runtime-restart-acceptance";
 import {
 	executeStandardLocalRedeploymentStage,
@@ -384,6 +385,7 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 					if (targetBudget?.blockingFailure?.sourcePath)
 						await validateFrozenLocalRedeploymentBackupCopyIdentity(directory);
 					const evidence = await observeStandardLocalRedeploymentRecoveryEvidence(directory);
+					if (evidence.recoveryEvidenceReady) await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 					const attemptNumber = (targetBudget?.attempts.length ?? 0) + 1;
 					if (
 						!(await reserveLocalDeploymentTargetStageAttempt({
@@ -438,10 +440,13 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 					disposition,
 					deploymentExecutionId: executionId,
 					requestSha256,
-					nextAction:
-						error instanceof LocalRedeploymentQualityFailure
-							? "Agent 在原部署授权内修复并提交 deployment-repair 分支，通过 prepare-redeployment --repair-of-execution-directory 与 --deployment-branch 固定新候选继续部署；原失败保留，不跳过检查。"
-							: null,
+					nextAction: revoked
+						? null
+						: error instanceof LocalRedeploymentFullValidationFailure && error.stage === "candidate_bootstrap"
+							? "保留失败原件和私有候选，核实是否为主线列车失败。修复原因后，同提交同环境重新运行完整列车。取得更新的有效绿灯后，在原授权内用包含恢复逻辑的已验证打包执行器，以新执行 ID 和 previousDeploymentExecution 绑定本次执行，重新检查同提交或后继。"
+							: error instanceof LocalRedeploymentQualityFailure
+								? "Agent 在原部署授权内修复并提交 deployment-repair 分支，通过 prepare-redeployment --repair-of-execution-directory 与 --deployment-branch 固定新候选继续部署；原失败保留，不跳过检查。"
+								: null,
 					error: String(error),
 					recovery:
 						disposition === "machine_evidence_pending"

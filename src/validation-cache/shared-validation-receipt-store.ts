@@ -973,6 +973,8 @@ export type LatestConclusiveSharedValidationReceipt =
  */
 export async function lookupLatestConclusiveSharedValidationReceipt(options: {
 	storeRootDirectory?: string;
+	/** 指定复验来源时，只跳过其他来源的已核验绿灯。任何更新的失败或损坏仍优先阻断。 */
+	requiredPassingProducer?: SharedValidationReceipt["producerKind"];
 	env?: NodeJS.ProcessEnv;
 	repositoryPath: string;
 	commitRef?: string;
@@ -1115,7 +1117,13 @@ export async function lookupLatestConclusiveSharedValidationReceipt(options: {
 			right.receiptId.localeCompare(left.receiptId),
 	);
 
-	const latest = observedRecords[0];
+	const latest = observedRecords.find(
+		(record) =>
+			!options.requiredPassingProducer ||
+			record.status !== "passed" ||
+			!record.verifiedMatch ||
+			record.verifiedMatch.receipt.producerKind === options.requiredPassingProducer,
+	);
 	if (!latest) return null;
 	if (latest.status === "failed" && latest.receipt) {
 		return { status: "failed", receipt: latest.receipt, receiptPath: latest.receiptPath };
