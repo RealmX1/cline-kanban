@@ -44,7 +44,10 @@ import {
 	decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue,
 	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
-import { PEER_PUBLIC_MAIN_BROWSER_HEADER } from "../core/peer-kanban-instance-ingress-procedure-classification";
+import {
+	PEER_HANDOVER_BROWSER_HEADER,
+	PEER_PUBLIC_MAIN_BROWSER_HEADER,
+} from "../core/peer-kanban-instance-ingress-procedure-classification";
 import {
 	BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME,
 	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
@@ -2761,6 +2764,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			peerVerifiedPublicMainBrowser:
 				peerKanbanInstanceAccessorPrincipal?.permissionLevel === "act_as_user" &&
 				req.headers[PEER_PUBLIC_MAIN_BROWSER_HEADER] === "1",
+			peerVerifiedHandoverBrowser:
+				peerKanbanInstanceAccessorPrincipal?.permissionLevel === "act_as_user" &&
+				req.headers[PEER_HANDOVER_BROWSER_HEADER] === "1",
 			quotaObserverCapabilityTokenAuthorized,
 			webUiPageLoadRequestOriginNonceBrowserSessionBound,
 			hasVerifiedBrowserUiSessionCookie,
@@ -3259,6 +3265,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						{
 							visualizationContent,
 							isVerifiedBrowserForPublicMainConfirmation: async (request) =>
+								isVerifiedHumanBrowserSession(await createTrpcContext(request)),
+							isVerifiedBrowserForHandover: async (request) =>
 								isVerifiedHumanBrowserSession(await createTrpcContext(request)),
 							verifyWebUiPageLoadRequestOriginNonce: (request) =>
 								verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(

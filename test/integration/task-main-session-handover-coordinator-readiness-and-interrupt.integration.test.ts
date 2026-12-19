@@ -625,6 +625,90 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			);
 		}));
 
+	it.each(["wait_until_ready", "interrupt_blocking_sessions"] as const)(
+		"已受理 %s 可中断新增的阻塞，旧确认不覆盖新输入，也不创建第二个目标",
+		async (strategy) =>
+			fixture(async (f) => {
+				const id = f.source.taskId;
+				const c = f.create();
+				const initial = await c.request(f.scope, { ...request, busySessionHandoverStrategy: strategy });
+				expect(initial.blockingConversationSessions).toEqual([]);
+				f.live[id] = mergeSummaryWithFacets(
+					{
+						...f.source,
+						pid: 123,
+						runtimeSessionIncarnationId: "busy-main",
+						agentResponseGenerationTurnSequence: 1,
+					},
+					{ turnOwner: "agent", liveness: "live", userTurnKind: null },
+				);
+				f.liveProcessSessionIds.add(id);
+				const stopped = vi.fn(async (sessionId: string) => {
+					f.liveProcessSessionIds.delete(sessionId);
+					f.live[sessionId] = mergeSummaryWithFacets(
+						{ ...f.live[sessionId], pid: null },
+						{ turnOwner: "user", liveness: "exited", userTurnKind: "review" },
+					);
+				});
+				f.manager.forceStopTaskSession = stopped;
+				await c.sweep();
+				const accepted = await c.getStatus(f.scope, { taskId: id });
+				const input = {
+					taskId: id,
+					expectedHandoverId: request.requestId,
+					expectedTaskIncarnationCreatedAtEpochMs: 1,
+					confirmedInterruptionFingerprints:
+						accepted.blockingConversationSessions?.map((entry) => entry.interruptionFingerprint ?? "") ?? [],
+				};
+				expect(input.confirmedInterruptionFingerprints).toHaveLength(1);
+				await expect(c.interrupt(f.scope, { ...input, expectedHandoverId: "other" })).rejects.toMatchObject({
+					code: "CONFLICT",
+				});
+				f.live[id] = {
+					...f.live[id],
+					agentResponseGenerationTurnSequence: (f.live[id].agentResponseGenerationTurnSequence ?? 0) + 1,
+				};
+				await expect(c.interrupt(f.scope, input)).rejects.toMatchObject({ code: "CONFLICT" });
+				expect(stopped).not.toHaveBeenCalled();
+				const latest = await c.getStatus(f.scope, { taskId: id });
+				input.confirmedInterruptionFingerprints =
+					latest.blockingConversationSessions?.map((entry) => entry.interruptionFingerprint ?? "") ?? [];
+				await Promise.all([c.interrupt(f.scope, input), c.interrupt(f.scope, input)]);
+				await c.sweep();
+				await c.sweep();
+				expect(stopped).toHaveBeenCalledExactlyOnceWith(id);
+				expect(f.startTaskSession).toHaveBeenCalledOnce();
+				expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
+				expect((await c.getStatus(f.scope, { taskId: id })).record).toMatchObject({
+					handoverId: request.requestId,
+					targetTaskConversationSessionId: accepted.record?.targetTaskConversationSessionId,
+					status: "awaiting_user_message",
+				});
+			}),
+	);
+
+	it("受理回执不等待整板广播，空闲时没有阻塞会话，广播失败不影响接任", async () =>
+		fixture(async (f) => {
+			let released = false;
+			let release!: () => void;
+			f.broadcastState
+				.mockImplementationOnce(
+					() =>
+						new Promise<void>((resolve) => {
+							release = resolve;
+							released = true;
+						}),
+				)
+				.mockRejectedValue(new Error("广播失败"));
+			const c = f.create();
+			const response = await c.request(f.scope, request);
+			expect(response.blockingConversationSessions).toEqual([]);
+			await vi.waitFor(() => expect(released).toBe(true));
+			release();
+			await c.sweep();
+			expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
+		}));
+
 	it("预览分别解释生成、明确待答与状态待核验", async () =>
 		fixture(async (f) => {
 			const coordinator = f.create();

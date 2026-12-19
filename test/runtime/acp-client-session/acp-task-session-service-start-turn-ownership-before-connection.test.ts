@@ -304,6 +304,74 @@ function createIdentityTestConnection(sessionId: string) {
 	};
 }
 describe("ACP 原生身份恢复", () => {
+	it.each(["matches", "wrong_task", "wrong_identity", "rejected", "handover_rejected"])(
+		"冷恢复接任者只在同一身份与归属下向启动门禁提供旧身份 %s",
+		async (mode) => {
+			const { service, emittedSummaries } = startServiceWithSummaryRecorder();
+			const persisted = createDefaultAcpSummary(TASK_ID, "omp");
+			persisted.workspacePath = "/workspace/task-1";
+			persisted.taskConversationSessionMetadata = {
+				workspaceTaskId: mode === "wrong_task" ? "other" : "host",
+				taskConversationSessionRole: "main",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			};
+			const identity = {
+				sourceAgentId: "omp" as const,
+				nativeSessionId: "original",
+				transcriptPath: null,
+				observedAt: 1,
+			};
+			persisted.agentNativeConversationSessionIdentity = {
+				...identity,
+				nativeSessionId: mode === "wrong_identity" ? "other" : "original",
+			};
+			const pending = createPendingTaskConnection();
+			const started = service.startTaskSession(
+				buildStartRequest({
+					workspaceTaskId: "host",
+					prompt: "",
+					observedAgentNativeConversationSessionIdentity: identity,
+					persistedTaskSessionSummaryForProgressRestoration: persisted,
+					priorAgentConversationResumption: { resumptionCause: "main_session_handover_existing_target_resume" },
+					beforeAgentProcessLaunch: async () => {
+						if (mode === "rejected") throw new Error("已取消交接");
+					},
+					revalidateExistingMainSessionHandoverTargetBeforeLaunch: async () => {
+						throw new Error("已取消交接");
+					},
+				}),
+			);
+			const summary = service.getSummary(TASK_ID);
+			expect(summary?.agentNativeConversationSessionIdentity).toEqual(
+				mode === "matches" || mode.endsWith("rejected") ? identity : undefined,
+			);
+			expect(summary?.startedAt).toBeNull();
+			expect(emittedSummaries).toHaveLength(0);
+			if (mode.endsWith("rejected")) {
+				await vi.waitFor(() =>
+					expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce(),
+				);
+				const launch = acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0];
+				const gate =
+					mode === "rejected"
+						? launch.beforeAgentProcessLaunch
+						: launch.revalidateExistingMainSessionHandoverTargetBeforeLaunch;
+				const rejection = await gate().catch((error: unknown) => error);
+				pending.settleAsFailed(rejection);
+				await expect(started).rejects.toThrow("已取消交接");
+				expect(service.getSummary(TASK_ID)).toBeNull();
+				return;
+			}
+			pending.settleAsEstablished(createIdentityTestConnection("original"));
+			await started;
+			await service.stopTaskSession(TASK_ID);
+		},
+	);
+
 	it.each(["native-original", "native-replaced"])(
 		"重建 ACP 服务后在首次广播前恢复进展，续跑原生身份=%s",
 		async (nativeSessionId) => {

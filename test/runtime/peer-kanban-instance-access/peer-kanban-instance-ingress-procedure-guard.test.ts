@@ -716,6 +716,85 @@ describe("对端入口的 procedure 守卫", () => {
 		}
 	});
 
+	it("已验证的视同本人网页可中断已确认的交接，拒绝缺证、错配和低权限", async () => {
+		const context = contextFor(principal("act_as_user"));
+		context.requestedWorkspaceId = "ws-1";
+		context.workspaceScope = { workspaceId: "ws-1", workspacePath: "/repo" };
+		const interrupt = vi.fn().mockResolvedValue({ record: null });
+		const request = vi.fn().mockResolvedValue({ record: null });
+		context.taskMainSessionHandoverApi = {
+			interrupt,
+			request,
+		} as unknown as RuntimeTrpcContext["taskMainSessionHandoverApi"];
+		const local = { ...context, peerKanbanInstanceAccessorPrincipal: null };
+		const localInput = {
+			taskId: "task-1",
+			expectedTaskIncarnationCreatedAtEpochMs: 1,
+			confirmedInterruptionFingerprints: ["seen"],
+		};
+		expect(
+			await rejectionCodeOf(
+				callProcedure(local, "runtime.interruptTaskMainSessionHandover", {
+					...localInput,
+					expectedHandoverId: "original",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(local, "runtime.requestTaskMainSessionHandover", {
+					...localInput,
+					expectedMainTaskConversationSessionId: "task-1",
+					requestId: "11111111-1111-4111-8111-111111111111",
+					destination: { kind: "new_codex_session" },
+					busySessionHandoverStrategy: "interrupt_blocking_sessions",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		const origin = {
+			originPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+			originKanbanInstanceDisplayName: "Mac",
+			peerKanbanInstanceAccessGrantId: "grant-under-test",
+			actorAsResolvedByOriginKanbanInstance: {
+				kanbanActorKind:
+					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation" as const,
+			},
+		};
+		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = origin;
+		const common = {
+			taskId: "task-1",
+			expectedTaskIncarnationCreatedAtEpochMs: 1,
+			confirmedInterruptionFingerprints: ["fingerprint"],
+		};
+		const invoke = () =>
+			callProcedure(context, "runtime.interruptTaskMainSessionHandover", {
+				...common,
+				expectedHandoverId: "hand-1",
+			});
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		context.peerVerifiedHandoverBrowser = true;
+		for (const principalValue of [principal("operate"), principal("act_as_user", { grantId: "other" })]) {
+			context.peerKanbanInstanceAccessorPrincipal = principalValue;
+			expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		}
+		context.peerKanbanInstanceAccessorPrincipal = principal("act_as_user");
+		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = {
+			...origin,
+			actorAsResolvedByOriginKanbanInstance: null,
+		};
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		context.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin = origin;
+		await invoke();
+		expect(interrupt).toHaveBeenCalledOnce();
+		await callProcedure(context, "runtime.requestTaskMainSessionHandover", {
+			...common,
+			requestId: "11111111-1111-4111-8111-111111111111",
+			expectedMainTaskConversationSessionId: "task-1",
+			destination: { kind: "new_codex_session" },
+			busySessionHandoverStrategy: "interrupt_blocking_sessions",
+		});
+		expect(request.mock.calls[0]?.[1]).toMatchObject({ busySessionHandoverStrategy: "interrupt_blocking_sessions" });
+	});
 	it("跨实例 requestTaskMainSessionHandover 拒绝自定义提示词/主机路径/强杀策略，并给备注标注来源设备；retry 强制禁强杀", async () => {
 		const requestSpy = vi.fn(async (_scope: unknown, _input: unknown, _evidence: unknown) => ({ record: null }));
 		const retrySpy = vi.fn(async (_scope: unknown, _input: unknown, _evidence: unknown) => ({ record: null }));
