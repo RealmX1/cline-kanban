@@ -136,6 +136,7 @@ import {
 	readLocalDeviceUsage,
 } from "../peer-kanban-instance-access/device-account-usage";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
+import { startOutboundMessageChecks } from "../peer-kanban-instance-access/outbound-task-message-reconciliation";
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
@@ -482,6 +483,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// 此刻可能正有在途投递，全扫会把它们判成不可纠正的假失败（见清扫模块头注）。
 	// 不 await 阻塞启动——清扫是纠偏动作，不是服务可用性的前置条件。启动之后仍按超期判据持续清扫：
 	// runtime 活着期间也会冒出没人收敛的 pending（见清扫模块头注）。
+	const stopOutboundMessageChecks = startOutboundMessageChecks();
 	const stalePendingTaskMessageInjectionSweepsForRuntimeLifetime =
 		startStalePendingTaskMessageInjectionSweepsForRuntimeLifetime({
 			sweepAllWorkspacesOnce: () =>
@@ -3556,6 +3558,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const stopStartingNewBackgroundWork = (preserveAlreadyStartedQueueDispatches = false) => {
 		clearInterval(workspaceLifecycleOperationRecoveryTimer);
 		clearInterval(conversationSessionRecoveryTimer);
+		stopOutboundMessageChecks();
 		stalePendingTaskMessageInjectionSweepsForRuntimeLifetime.stop();
 		stopObservingPendingUserDecisionAnswerDeliveryChanges();
 		agentSessionIdleCompactionScheduler.stop();

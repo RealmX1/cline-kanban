@@ -30,6 +30,25 @@ const activate = (
 	});
 
 describe("kanban task --instance 的目标解析", () => {
+	it("只有列表确实缺少目标才记未配对，列表故障和重名直接报错", async () => {
+		const missing: string[] = [];
+		const call = (listPairedPeers: () => Promise<PairedPeerKanbanInstanceSummary[]>) =>
+			activatePeerInstanceTaskTargetFromCommandOptions({
+				options: { instance: "ws-b", project: "p" },
+				taskSubcommandPath: "message",
+				listPairedPeers,
+				onUnpairedMessage: ({ instance }) => missing.push(instance),
+			});
+		await expect(
+			call(async () => {
+				throw new Error("unavailable");
+			}),
+		).rejects.toThrow("unavailable");
+		await expect(call(async () => [...peers, ...peers])).rejects.toThrow("改用实例 ID");
+		expect(missing).toEqual([]);
+		await call(async () => []);
+		expect(missing).toEqual(["ws-b"]);
+	});
 	it("--project-path 与 --instance 同给时拒绝，不悄悄忽略其中一个", async () => {
 		await expect(
 			activate("message", { instance: "ws-b", project: "p" }, { subcommandLocalProjectPath: "/repo" }),
