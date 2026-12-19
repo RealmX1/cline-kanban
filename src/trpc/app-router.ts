@@ -940,7 +940,10 @@ import type { FileExchangeService } from "../file-exchange/file-exchange-service
 import type { IndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveKanbanActorFromRequestOriginEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
-import { createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
+import {
+	createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles,
+	resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance,
+} from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { issueKanbanWebUiPageLoadRequestOriginNonce } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work-unit-relation-ledger/web-ui-board-mutation-initiator-annotation-pairing-with-board-diff-occurrences";
 import { testKanbanModelProviderConnection } from "../model-provider-access/kanban-model-provider-connectivity-test";
@@ -963,6 +966,13 @@ import {
 	revokeIssuedPeerKanbanInstanceAccessGrant,
 	setIssuedPeerKanbanInstanceAccessGrantPermissionLevel,
 } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import {
+	createOutboundMessage,
+	createOutboundRecorder,
+	listOutboundTaskMessages,
+	outboundListOptions,
+	outboundMessageIntent,
+} from "../peer-kanban-instance-access/outbound-task-messages";
 import {
 	listPairedPeerKanbanInstances,
 	removePairedPeerKanbanInstance,
@@ -4631,6 +4641,23 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 				grants.map((grant) => grant.grantId),
 			).catch(() => ({}));
 			return { grants, latestAccessAtEpochMsByGrantId };
+		}),
+	listOutboundTaskMessages: localInstanceAdministrationProcedure
+		.input(outboundListOptions.optional())
+		.query(({ input }) => listOutboundTaskMessages(input)),
+	recordUnpairedTaskMessage: localInstanceAdministrationProcedure
+		.input(outboundMessageIntent)
+		.mutation(async ({ input, ctx }) => {
+			const origin = await resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance(
+				ctx.kanbanRequestOriginActorEvidence,
+			).catch(() => null);
+			const record = createOutboundRecorder();
+			return record((entries) => {
+				entries.unshift(
+					createOutboundMessage(input, null, origin?.resolvedKanbanActor ?? null, crypto.randomUUID()),
+				);
+				return true;
+			});
 		}),
 	listIngressAccessLog: localInstanceAdministrationProcedure
 		.input(

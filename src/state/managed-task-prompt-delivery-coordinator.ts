@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
+	CodexNativePromptDeliveryOperation,
 	InjectionLedgerTerminalDeliveryReceipt,
 	ManagedTaskPromptDeliveryMetadata,
 	ManagedTaskPromptDeliveryOrigin,
@@ -46,13 +47,25 @@ import { getWorkspaceDirectoryPath } from "./workspace-state";
 // 即时发送的观察预算大于现有 transport 的最坏收敛预算；它不是等待空闲的期限。
 export const MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS = 5 * 60_000;
 
-function isManagedTaskPromptDeliveryAwaitingLateConfirmation(entry: QueuedTaskPromptDeliveryEntry): boolean {
+interface ManagedDeliveryRecoveryEvidence {
+	ownedCommandResultReadinessTimeoutReceipt?: InjectionLedgerTerminalDeliveryReceipt;
+	ownedToolOutput?: CodexNativePromptDeliveryOperation["ownedToolOutput"];
+	acceptedAtEpochMs?: number;
+}
+
+function isManagedTaskPromptDeliveryAwaitingLateConfirmation(
+	entry: QueuedTaskPromptDeliveryEntry,
+	recovery: ManagedDeliveryRecoveryEvidence,
+): boolean {
 	if (entry.deliveryState !== "settled_failed") return false;
 	const reason = entry.managedDelivery?.terminalDeliveryReceipt?.reason;
 	return (
 		reason === "runtime_restarted_before_confirmation" ||
 		reason === "submit_confirmation_budget_exhausted" ||
 		reason === "codex_native_prompt_delivery_unconfirmed" ||
+		// 只有本次工具项的原生接受记录能推翻取代或断开，普通正文和未确认的写入意图不够。
+		(!!recovery.ownedToolOutput?.accepted &&
+			(reason === "superseded_by_later_delivery" || reason === "session_ended_before_delivery")) ||
 		entry.managedDelivery?.terminalDeliveryReceipt == null ||
 		entry.managedDelivery.terminalDeliveryReceipt.nativePromptSubmissionNotStartedEvidence != null
 	);
@@ -198,16 +211,17 @@ function applyManagedTaskPromptDeliveryTerminalReceipt(
 	entry: QueuedTaskPromptDeliveryEntry,
 	receipt: InjectionLedgerTerminalDeliveryReceipt,
 	nowEpochMs: number,
-	failureNote?: string,
-	ownedCommandResultReadinessTimeoutReceipt?: InjectionLedgerTerminalDeliveryReceipt,
+	failureNote: string | undefined,
+	recovery: ManagedDeliveryRecoveryEvidence,
 ): QueuedTaskPromptDeliveryEntry {
+	const { ownedCommandResultReadinessTimeoutReceipt, acceptedAtEpochMs } = recovery;
 	const managedDelivery = entry.managedDelivery;
 	if (!managedDelivery) return entry;
 	const delivered = receipt.status !== "delivery_failed";
 	const cancelled = receipt.reason === "cancelled_before_delivery";
 	const previousReceipt = managedDelivery.terminalDeliveryReceipt;
 	const nonTerminal = isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState);
-	const awaitingLateConfirmation = isManagedTaskPromptDeliveryAwaitingLateConfirmation(entry);
+	const awaitingLateConfirmation = isManagedTaskPromptDeliveryAwaitingLateConfirmation(entry, recovery);
 	const recoversOwnedReadinessTimeout =
 		ownedCommandResultReadinessTimeoutReceipt &&
 		(delivered || cancelled) &&
@@ -240,7 +254,7 @@ function applyManagedTaskPromptDeliveryTerminalReceipt(
 			terminalDeliveryReceipt: receipt,
 			...(recoversPreviousReceipt
 				? {
-						recoveredTerminalReceiptAtEpochMs: nowEpochMs,
+						recoveredTerminalReceiptAtEpochMs: acceptedAtEpochMs ?? nowEpochMs,
 						previousUnconfirmedTerminalDeliveryReceipt: recoveredFromReceipt,
 						previousUnconfirmedDeliveryFailureNote:
 							recoveredFromReceipt === previousReceipt
@@ -252,15 +266,16 @@ function applyManagedTaskPromptDeliveryTerminalReceipt(
 	};
 }
 
-export async function settleManagedTaskPromptDelivery(input: {
-	workspaceId: string;
-	taskId: string;
-	deliveryId: string;
-	receipt: InjectionLedgerTerminalDeliveryReceipt;
-	failureNote?: string;
-	ownedCommandResultReadinessTimeoutReceipt?: InjectionLedgerTerminalDeliveryReceipt;
-	expectedRegisteredEntry?: QueuedTaskPromptDeliveryEntry;
-}): Promise<boolean> {
+export async function settleManagedTaskPromptDelivery(
+	input: {
+		workspaceId: string;
+		taskId: string;
+		deliveryId: string;
+		receipt: InjectionLedgerTerminalDeliveryReceipt;
+		failureNote?: string;
+		expectedRegisteredEntry?: QueuedTaskPromptDeliveryEntry;
+	} & ManagedDeliveryRecoveryEvidence,
+): Promise<boolean> {
 	if (input.receipt.status === "accepted_pending_submit_confirmation") return false;
 	const nowEpochMs = Date.now();
 	const expectedIdentity = input.expectedRegisteredEntry
@@ -283,11 +298,19 @@ export async function settleManagedTaskPromptDelivery(input: {
 				if (
 					!archived ||
 					archived.archiveReason === "discarded_with_task" ||
-					!isManagedTaskPromptDeliveryAwaitingLateConfirmation(archived.entry) ||
+					archived.entry.deliveryState !== "settled_failed" ||
 					buildManagedTaskPromptDeliveryReceiptReconciliationIdentity(archived.entry) !== expectedIdentity
 				)
 					return { next: current, result: false };
-				const entry = applyManagedTaskPromptDeliveryTerminalReceipt(archived.entry, input.receipt, nowEpochMs);
+				const entry = applyManagedTaskPromptDeliveryTerminalReceipt(
+					archived.entry,
+					input.receipt,
+					nowEpochMs,
+					input.failureNote,
+					input,
+				);
+				// 与热队列共用同一补证判据，拒绝时不追加空更正。
+				if (entry === archived.entry) return { next: current, result: false };
 				await appendQueuedTaskPromptDeliveryHistoryRecords(input.workspaceId, [
 					{ ...archived, archivedAt: nowEpochMs, entry },
 				]);
@@ -306,7 +329,7 @@ export async function settleManagedTaskPromptDelivery(input: {
 					input.receipt,
 					nowEpochMs,
 					input.failureNote,
-					input.ownedCommandResultReadinessTimeoutReceipt,
+					input,
 				);
 				if (updated !== entry) changed = true;
 				return updated;
@@ -419,10 +442,7 @@ export async function reconcileManagedTaskPromptDeliveryReceipts(
 		: [];
 	const receiptsByDeliveryIdentity = new Map<
 		string,
-		{
-			receipt: InjectionLedgerTerminalDeliveryReceipt;
-			ownedCommandResultReadinessTimeoutReceipt?: InjectionLedgerTerminalDeliveryReceipt;
-		}
+		ManagedDeliveryRecoveryEvidence & { receipt: InjectionLedgerTerminalDeliveryReceipt }
 	>();
 	let ownedCommandExecutions: ReturnType<typeof readTaskCommandExecutionsForObservation> | undefined;
 	for (const entry of candidates) {
@@ -443,7 +463,8 @@ export async function reconcileManagedTaskPromptDeliveryReceipts(
 					)
 				: null;
 		const operation = record?.codex_native_prompt_delivery_operation;
-		const ownedCommandResultReadinessTimeoutReceipt =
+		const matchesOwnedResult =
+			record?.source === "owned_command_execution_result" &&
 			operation?.workspaceId === workspaceId &&
 			operation.conversationSessionId === entry.taskId &&
 			operation.nativeSessionId === entry.managedDelivery?.targetNativeSessionId &&
@@ -451,15 +472,23 @@ export async function reconcileManagedTaskPromptDeliveryReceipts(
 			reference !== undefined &&
 			entry.workspaceTaskId === reference.taskId &&
 			entry.queueEntryId === reference.idempotencyKey &&
-			entry.dispatchIdempotencyKey === reference.idempotencyKey
-				? getOwnedCommandResultReadinessTimeout(record)?.receipt
-				: undefined;
+			entry.dispatchIdempotencyKey === reference.idempotencyKey;
+		const ownedCommandResultReadinessTimeoutReceipt = matchesOwnedResult
+			? getOwnedCommandResultReadinessTimeout(record)?.receipt
+			: undefined;
+		// 工具项由原生 journal 核实。先前未经历终端就绪超时的发送也可能在确认窗后才取得证据。
+		if (matchesOwnedResult && operation.sendPhase === "native_accepted" && operation.ownedToolOutput?.accepted) {
+			receiptsByDeliveryIdentity.set(buildManagedTaskPromptDeliveryReceiptReconciliationIdentity(entry), {
+				receipt: { status: "delivered_and_submit_confirmed", reason: null },
+				ownedCommandResultReadinessTimeoutReceipt,
+				ownedToolOutput: operation.ownedToolOutput,
+			});
+			continue;
+		}
 		if (ownedCommandResultReadinessTimeoutReceipt && operation) {
 			const nativeAcceptance = getMatchingCodexNativePromptHistoricalAcceptance(operation);
 			let receipt: InjectionLedgerTerminalDeliveryReceipt | undefined;
-			if (operation.sendPhase === "native_accepted" && operation.ownedToolOutput?.accepted) {
-				receipt = { status: "delivered_and_submit_confirmed", reason: null };
-			} else if (nativeAcceptance) {
+			if (nativeAcceptance) {
 				receipt = {
 					status: "delivered_and_submit_confirmed",
 					reason: null,
@@ -557,7 +586,7 @@ export async function reconcileManagedTaskPromptDeliveryReceipts(
 							recovered.receipt.reason === "cancelled_before_delivery"
 								? undefined
 								: "未能核实消息送达，保留原始记录。",
-							recovered.ownedCommandResultReadinessTimeoutReceipt,
+							recovered,
 						);
 						if (updated !== entry) changed = true;
 						return updated;
