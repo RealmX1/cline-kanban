@@ -1149,6 +1149,40 @@ describe("出队引擎 × 程序化排队投递", () => {
 		expect((await readLedgerRecord())?.agent_idle_gate_passed_at).toBeUndefined();
 	});
 
+	it.each([
+		"human_terminal_contention_timeout",
+		"cancelled_before_delivery",
+		"submit_confirmation_budget_exhausted",
+	] as const)("无浏览器交棒后，队首 %s 只在确认未写时放行后项", async (reason) => {
+		const subject = harness({
+			sendBehavior: (request) =>
+				request.idempotencyKey === KEY
+					? { ok: true, summary: null, terminalDelivery: { status: "delivery_failed", reason } }
+					: deliveredImmediately(request),
+		});
+		subject.observe(generatingSummary(1));
+		await subject.enqueueProgrammatic();
+		await subject.enqueueProgrammatic(60000, true, "second-key", undefined, "第二条消息");
+		expect(subject.sends).toHaveLength(0);
+		subject.observe(stoppedSummary(1));
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual(
+			reason === "submit_confirmation_budget_exhausted" ? [KEY] : [KEY, "second-key"],
+		);
+	});
+
+	it("没有浏览器时按交棒边沿发送，含空格与换行的程序正文逐字保留", async () => {
+		const subject = harness();
+		subject.observe(generatingSummary(1));
+		const text = "  审阅结果\r\n请核对。\n";
+		await subject.enqueueProgrammatic(60000, true, KEY, undefined, text);
+		expect(subject.sends).toHaveLength(0);
+		subject.observe(stoppedSummary(1));
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends.map((s) => s.request.text)).toEqual([text]);
+		expect(await readStates()).toEqual(["settled_delivered"]);
+	});
+
 	it("③ 交出之后终端门判了可重试失败 ⇒ 一次定终身：不回队首、下一轮不再发，账本拿到真实原因", async () => {
 		const subject = harness({ sendBehavior: acceptedPendingPtyConfirmation });
 		subject.observe(stoppedSummary(1));
@@ -1285,6 +1319,7 @@ describe("出队引擎 × 程序化排队投递", () => {
 			terminal_delivery_status: "delivery_failed",
 			terminal_delivery_failure_reason: "agent_never_became_idle_before_queued_delivery_deadline",
 		});
+		expect((await readLedgerRecord())?.terminal_delivery_failure_detail).toContain("agent_still_generating");
 		// 过期之后 agent 再停下也不会发——不是「到点照粘」。
 		subject.observe(stoppedSummary(1));
 		await subject.dispatcher.whenIdle();
@@ -2103,7 +2138,8 @@ it("文件尾换行与首尾空白的投递，用实际发送正文识别已摄�
 	await harness.enqueueProgrammatic(60_000, false, KEY, "native", "  \n边界正文\n  ");
 	await vi.waitFor(() => expect(harness.sends).toHaveLength(1));
 	const sent = harness.sends[0];
-	expect(sent.request.text).toBe("边界正文");
+	// 日志按未裁剪的输入计算摘要，校验与实际发送必须逐字一致。
+	expect(sent.request.text).toBe("  \n边界正文\n  ");
 	turns = [
 		...turns,
 		{

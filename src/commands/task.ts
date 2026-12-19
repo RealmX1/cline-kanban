@@ -2299,6 +2299,8 @@ interface TaskMessageCommandResult extends JsonRecord {
 	terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
 	terminal_delivery_failure_detail?: string;
 	terminal_delivery_status_updated_at: string;
+	claude_inbox_delivery?: TaskMessageInjectionRecord["claude_inbox_delivery"];
+	native_acceptance?: { channel: "claude_inbox" | "codex_tool_output" | "codex_turn_start"; native_event_id: string };
 	codex_native_prompt_delivery_evidence?: TaskMessageInjectionRecord["codex_native_prompt_delivery_evidence"];
 	codex_native_prompt_delivery_operation?: TaskMessageInjectionRecord["codex_native_prompt_delivery_operation"];
 	attempt_id?: string;
@@ -2358,12 +2360,25 @@ function hashPrompt(prompt: string): string {
 }
 
 export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
+	const operation = record.codex_native_prompt_delivery_operation;
+	const accepted = operation?.sendPhase === "native_accepted" ? operation : null;
+	const nativeUser = record.codex_native_prompt_delivery_evidence ?? accepted?.historicalAcceptanceEvidence;
+	// 保留原终态。补证已成立时同时给出原生接受事实，不再建议检查后重投。
+	const nativeAcceptance: TaskMessageCommandResult["native_acceptance"] = record.claude_inbox_delivery?.nativeEventId
+		? { channel: "claude_inbox", native_event_id: record.claude_inbox_delivery.nativeEventId }
+		: accepted?.ownedToolOutput?.accepted
+			? { channel: "codex_tool_output", native_event_id: accepted.ownedToolOutput.accepted.nativeItemId }
+			: nativeUser
+				? { channel: "codex_turn_start", native_event_id: nativeUser.nativeUserMessageId }
+				: undefined;
 	return {
+		...(nativeAcceptance ? { native_acceptance: nativeAcceptance } : {}),
 		ok: true,
 		task_id: record.task_id,
 		idempotency_key: record.idempotency_key,
 		message_id: record.message_id,
 		terminal_delivery_status: record.terminal_delivery_status,
+		...(record.claude_inbox_delivery ? { claude_inbox_delivery: record.claude_inbox_delivery } : {}),
 		...(record.terminal_delivery_failure_detail
 			? { terminal_delivery_failure_detail: record.terminal_delivery_failure_detail }
 			: {}),
@@ -2398,7 +2413,7 @@ export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): 
 					agent_idle_gate_passed_at: record.agent_idle_gate_passed_at ?? null,
 				}
 			: {}),
-		...(isTaskMessageInjectionRecordPossiblyDelivered(record)
+		...(!nativeAcceptance && isTaskMessageInjectionRecordPossiblyDelivered(record)
 			? {
 					submission_may_have_started: true as const,
 					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
@@ -2659,7 +2674,7 @@ async function sendTaskMessageCommand(input: {
 
 	// runtime 给了即时终态（Cline SDK 通道摄入即确认）就当场落定；给的是 pending 则原样保留，
 	// 由 runtime 在确认链跑完后就地改写——这正是「CLI 已退出不再意味着状态不会变」的那一步。
-	const checkpoint = summary.latestTurnCheckpoint ?? null;
+	// summary 中最近的 checkpoint 可能属于前一轮。只有另有明确关联证据时才登记本条的回退点。
 	const immediateStatus = chatResponse.terminalDelivery?.status ?? "accepted_pending_submit_confirmation";
 	if (isTaskMessageTerminalDeliveryStatusSettled(immediateStatus)) {
 		await recordTaskMessageTerminalDeliveryOutcome({
@@ -2674,25 +2689,7 @@ async function sendTaskMessageCommand(input: {
 			...(chatResponse.terminalDelivery?.codexNativePromptDeliveryEvidence
 				? { codexNativePromptDeliveryEvidence: chatResponse.terminalDelivery.codexNativePromptDeliveryEvidence }
 				: {}),
-			...(checkpoint ? { turnId: String(checkpoint.turn), checkpointId: checkpoint.ref } : {}),
 			nowIso: new Date().toISOString(),
-		});
-	} else if (checkpoint) {
-		// 仍 pending，但 turn/checkpoint 已知：先补上，别等终态才写（RVF 可能马上就要用）。
-		await withTaskMessageInjectionLedgerLock<null>(ledgerPath, async (records) => {
-			const current = findTaskMessageInjectionRecord(records, taskId, idempotencyKey);
-			if (!current || isTaskMessageTerminalDeliveryStatusSettled(current.terminal_delivery_status)) {
-				return { result: null };
-			}
-			const withCheckpoint: TaskMessageInjectionRecord = {
-				...current,
-				turn_id: String(checkpoint.turn),
-				checkpoint_id: checkpoint.ref,
-			};
-			return {
-				records: records.map((record) => (record === current ? withCheckpoint : record)),
-				result: null,
-			};
 		});
 	}
 
@@ -4199,7 +4196,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		)
 		.option(
 			"--max-wait-for-agent-idle-ms <ms>",
-			"With --deliver-when-agent-idle: give up after this many milliseconds (at most 86400000) without the agent becoming idle, settling the receipt as delivery_failed{agent_never_became_idle_before_queued_delivery_deadline}.",
+			"With --deliver-when-agent-idle: expire after this many milliseconds (at most 86400000) without dispatch. Check terminal_delivery_failure_detail for the observed blocker.",
 		)
 		.action(
 			async (options: {

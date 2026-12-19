@@ -113,7 +113,10 @@ function createDeps() {
 						content: request.text,
 						createdAt: 1,
 					},
-					summary: session("0030c"),
+					summary: {
+						...session("0030c"),
+						latestTurnCheckpoint: { turn: 3, ref: "refs/old", commit: "abc", createdAt: 1 },
+					},
 					terminalDelivery: { status: "accepted_pending_submit_confirmation" as const },
 				};
 			},
@@ -162,6 +165,7 @@ describe("所属实例受理跨实例消息", () => {
 		const first = await deliver(deps, "看一下这个失败的测试");
 		const retried = await deliver(deps, "看一下这个失败的测试");
 		expect(first.ok && retried.ok).toBe(true);
+		expect(first.record?.checkpoint_id).toBeUndefined();
 		expect(sentRequests).toHaveLength(1);
 		expect(sentRequests[0]?.text).toBe("【跨实例消息｜来自 M2】\n\n看一下这个失败的测试");
 		expect(first.owningInstanceLedgerIdempotencyKey).toBe("peer:grant-1:message-key-1");

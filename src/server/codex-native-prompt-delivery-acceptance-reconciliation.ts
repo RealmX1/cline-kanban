@@ -49,7 +49,8 @@ export async function reconcileWorkspaceCodexNativePromptDeliveryAcceptances(inp
 			!operation ||
 			operation.workspaceId !== input.workspaceId ||
 			operation.sendPhase === "registered" ||
-			operation.historicalAcceptanceEvidence
+			operation.historicalAcceptanceEvidence ||
+			operation.ownedToolOutput?.accepted
 		)
 			continue;
 		if (confirmedCount + unknownCount >= 4) break;
@@ -117,9 +118,10 @@ export async function reconcileWorkspaceCodexNativePromptDeliveryAcceptances(inp
 				throw new Error("原生接受补证禁止发送请求");
 			},
 		});
-		await rememberObservation(result.status === "confirmed" ? "confirmed" : "unknown");
+		const confirmed = result.status === "confirmed" || result.status === "tool_output_confirmed";
+		await rememberObservation(confirmed ? "confirmed" : "unknown");
 		if (result.status === "confirmed") publishAutomaticContinuationHistory(true);
-		if (result.status === "confirmed") confirmedCount += 1;
+		if (confirmed) confirmedCount += 1;
 		else unknownCount += 1;
 	}
 	return { confirmedCount, unknownCount };

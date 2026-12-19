@@ -1,22 +1,194 @@
 // 迟到改判的 IO 接线：原生接受输入应用之后，若它没有被任何实时回执认领，就在本会话的 Queue 里找唯一一条
 // 「可能已送达」的投递，把它改判为送达（经既有的 settleManagedTaskPromptDelivery 迟到路径，保留原失败回执；
 // 注入账本由队列写盘后的镜像同步）。判据见 src/core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery.ts。
-import type { QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
+
+import { createHash } from "node:crypto";
+import type { NativeAgentConversationTranscriptActivityObservation } from "../agent-session-history/native-agent-conversation-transcript-activity";
+import type {
+	QueuedTaskPromptDeliveryEntry,
+	RuntimeTaskSessionSummary,
+	WorkspaceQueuedTaskPromptDeliverySnapshot,
+} from "../core/api-contract";
 import {
 	type LateNativeAcceptanceOfManagedPromptDelivery,
 	selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance,
 } from "../core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
+import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
+import {
+	findTaskMessageInjectionRecord,
+	getTaskMessageInjectionLedgerPath,
+	isTaskMessageInjectionRecordLateConfirmable,
+	readTaskMessageInjectionLedger,
+	withTaskMessageInjectionLedgerLock,
+} from "../core/task-message-injection-ledger";
 import {
 	MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
 	settleManagedTaskPromptDelivery,
 } from "../state/managed-task-prompt-delivery-coordinator";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
+import { getWorkspaceDirectoryPath } from "../state/workspace-state";
+import { readLateClaudeInboxAcceptance } from "../terminal/claude-inbox-delivery";
+
+function injectionReference(entry: QueuedTaskPromptDeliveryEntry) {
+	const link = entry.programmaticInjectionLedgerReceiptLink;
+	return link
+		? { taskId: link.injectionLedgerTaskId ?? entry.taskId, idempotencyKey: link.injectionLedgerIdempotencyKey }
+		: entry.managedDelivery?.injectionLedgerReference;
+}
+
+// 暂扣后用户放行时，原生 peer 可能晚于实时确认窗口。只接受同代、原发送者的带标识记录。
+export async function reconcileLateClaudeInboxDeliveries(
+	workspaceId: string,
+	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
+	getSummary: (taskId: string) => RuntimeTaskSessionSummary | null,
+	now: number,
+) {
+	const candidates = Object.values(snapshot.entriesByTaskId)
+		.flat()
+		.filter(
+			(entry) =>
+				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				entry.deliveryState === "settled_failed" &&
+				injectionReference(entry) &&
+				now - (entry.lastAttemptedAt ?? entry.enqueuedAt) <=
+					MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS &&
+				getSummary(entry.taskId)?.agentId === "claude",
+		);
+	if (!candidates.length) return snapshot;
+	const path = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceId));
+	const ledger = await readTaskMessageInjectionLedger(path);
+	let changed = false;
+	for (const entry of candidates) {
+		const ref = injectionReference(entry);
+		if (!ref) continue;
+		const record = findTaskMessageInjectionRecord(ledger, ref.taskId, ref.idempotencyKey);
+		const peer = record?.claude_inbox_delivery;
+		const summary = getSummary(entry.taskId);
+		const identity = summary?.agentNativeConversationSessionIdentity;
+		if (
+			!record ||
+			!peer ||
+			record.attempt_id !== entry.taskId ||
+			!isTaskMessageInjectionRecordLateConfirmable(record) ||
+			!identity?.transcriptPath ||
+			identity.sourceAgentId !== "claude" ||
+			identity.nativeSessionId !== peer.nativeSessionId ||
+			summary?.runtimeSessionIncarnationId !== peer.runtimeSessionIncarnationId ||
+			createHash("sha256").update(entry.text).digest("hex") !== record.prompt_sha256
+		)
+			continue;
+		const accepted = peer.nativeEventId
+			? peer
+			: await readLateClaudeInboxAcceptance({ ...peer, path: identity.transcriptPath, text: entry.text }).catch(
+					() => null,
+				);
+		const latest = getSummary(entry.taskId);
+		if (
+			!accepted?.nativeEventId ||
+			latest?.runtimeSessionIncarnationId !== peer.runtimeSessionIncarnationId ||
+			latest.agentNativeConversationSessionIdentity?.nativeSessionId !== peer.nativeSessionId ||
+			latest.agentNativeConversationSessionIdentity.transcriptPath !== identity.transcriptPath
+		)
+			continue;
+		if (!peer.nativeEventId) {
+			const saved = await withTaskMessageInjectionLedgerLock(path, async (records) => {
+				const current = findTaskMessageInjectionRecord(records, ref.taskId, ref.idempotencyKey);
+				if (
+					!current ||
+					current.claude_inbox_delivery?.messageId !== peer.messageId ||
+					!isTaskMessageInjectionRecordLateConfirmable(current)
+				)
+					return { result: false };
+				return {
+					records: records.map((r) =>
+						r === current ? { ...r, claude_inbox_delivery: { ...peer, ...accepted } } : r,
+					),
+					result: true,
+				};
+			});
+			if (!saved) continue;
+		}
+		if (
+			await settleManagedTaskPromptDelivery({
+				workspaceId,
+				taskId: entry.taskId,
+				deliveryId: entry.queueEntryId,
+				expectedRegisteredEntry: entry,
+				receipt: {
+					status: accepted.queuedBehindTurn
+						? "delivered_queued_behind_active_agent_turn"
+						: "delivered_and_submit_confirmed",
+					reason: null,
+				},
+			})
+		)
+			changed = true;
+	}
+	return changed ? readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId) : snapshot;
+}
+
+// 历史基线只供补证。要求原生身份、代际和接受事件双向唯一，不能将一次接受分给两条同文投递。
+export async function confirmManagedDeliveriesFromCompleteClaudeBaseline(input: {
+	workspaceId: string;
+	conversationSessionId: string;
+	runtimeSessionIncarnationId: string;
+	nativeSessionId: string;
+	events: readonly NativeAgentConversationTranscriptActivityObservation[];
+	mayAttribute: (eventId: string) => boolean;
+	remember: (eventId: string) => void;
+}) {
+	const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(input.workspaceId);
+	const entries = snapshot.entriesByTaskId[input.conversationSessionId] ?? [];
+	if (!entries.some((e) => e.deliveryState === "settled_failed")) return;
+	const candidates = new Map<string, NativeAgentConversationTranscriptActivityObservation | null>();
+	for (const event of input.events) {
+		if (
+			event.activityKind !== "accepted_user_input" ||
+			!event.submittedPromptText ||
+			event.nativeSessionId !== input.nativeSessionId
+		)
+			continue;
+		const entry = selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance(
+			entries,
+			{
+				...input,
+				acceptedAtMs: event.observedAtMs,
+				submittedPromptText: event.submittedPromptText,
+				agentId: "claude",
+			},
+			MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
+		);
+		if (
+			!entry ||
+			entry.managedDelivery?.targetRuntimeSessionIncarnationId !== input.runtimeSessionIncarnationId ||
+			entry.managedDelivery?.targetNativeSessionId !== input.nativeSessionId
+		)
+			continue;
+		candidates.set(entry.queueEntryId, candidates.has(entry.queueEntryId) ? null : event);
+	}
+	for (const [id, event] of candidates) {
+		const eventId = event?.eventId;
+		if (!eventId || !event?.submittedPromptText || !input.mayAttribute(eventId)) continue;
+		const result = await confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance({
+			...input,
+			acceptedAtMs: event.observedAtMs,
+			submittedPromptText: event.submittedPromptText,
+			acceptedNativeAgentTurnIsInProgress: event.acceptedNativeAgentTurnIsInProgress,
+			agentId: "claude",
+			expectedDeliveryId: id,
+			mayAttribute: () => input.mayAttribute(eventId),
+		});
+		if (result) input.remember(eventId);
+	}
+}
 
 export async function confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance(
 	input: LateNativeAcceptanceOfManagedPromptDelivery & {
 		workspaceId: string;
 		conversationSessionId: string;
 		acceptedNativeAgentTurnIsInProgress?: boolean;
+		expectedDeliveryId?: string;
+		mayAttribute?: () => boolean;
 	},
 ): Promise<QueuedTaskPromptDeliveryEntry | null> {
 	const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(input.workspaceId);
@@ -25,7 +197,17 @@ export async function confirmUnconfirmedManagedPromptDeliveryFromLateNativeAccep
 		input,
 		MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
 	);
-	if (!entry) return null;
+	if (!entry || (input.expectedDeliveryId && input.expectedDeliveryId !== entry.queueEntryId)) return null;
+	const link = injectionReference(entry);
+	if (link && input.agentId === "claude") {
+		const records = await readTaskMessageInjectionLedger(
+			getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(input.workspaceId)),
+		);
+		// inbox 收件必须有 peer 身份，真人同文永远不能代领。
+		const record = findTaskMessageInjectionRecord(records, link.taskId, link.idempotencyKey);
+		if (!record || record.claude_inbox_delivery) return null;
+	}
+	if (input.mayAttribute && !input.mayAttribute()) return null;
 	const changed = await settleManagedTaskPromptDelivery({
 		workspaceId: input.workspaceId,
 		taskId: input.conversationSessionId,

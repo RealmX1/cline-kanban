@@ -113,6 +113,7 @@ import {
 	type TaskChatInputDeliveryOutcomeObserver,
 } from "../terminal/session-manager";
 import type { RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
+import { reconcileLateClaudeInboxDeliveries } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
 import { createNativeIndependentUserTurnBeforeSubmissionValidator } from "./native-independent-user-turn-before-submission-validator";
 
 // 发送出口的 source 标记。带 source 即被统一发送出口判为「后台自动注入」（deferWhileUserTurn=true），
@@ -387,7 +388,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				programmaticInjectionDeadlineTimerByWorkspaceId.delete(workspaceId);
 				void track(
 					(async () => {
-						const settled = await settleExpiredQueuedTaskPromptDeliveries({ workspaceId, nowEpochMs: now() });
+						const settled = await expireWaitingEntries(workspaceId, now());
 						await commitSnapshotAndBroadcast(workspaceId, settled);
 					})(),
 				).catch((error: unknown) => {
@@ -496,6 +497,22 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			? "session_report_execution_qualification_pending"
 			: null);
 
+	const expireWaitingEntries = (workspaceId: string, nowEpochMs: number) =>
+		settleExpiredQueuedTaskPromptDeliveries({
+			workspaceId,
+			nowEpochMs,
+			describeDispatchBlock: (entry) => {
+				const summary = deps.getTaskSessionSummary(workspaceId, entry.taskId);
+				const reason = resolveBlockReasonForEntry(workspaceId, entry, summary);
+				if (reason) return reason;
+				const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
+				if (!turnKey) return "no_turn_boundary";
+				return handedOffAtTurnKeyByTaskKey.get(buildTaskKey(workspaceId, entry.taskId)) === turnKey
+					? "already_dispatched_this_turn"
+					: null;
+			},
+		});
+
 	const buildProjectedEntriesByTaskId = async (
 		workspaceId: string,
 		snapshotOverride?: WorkspaceQueuedTaskPromptDeliverySnapshot,
@@ -558,11 +575,29 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		projectionRebroadcastTimerByWorkspaceId.set(workspaceId, timer);
 	};
 
+	// 队首过期或被外部撤下时可能没有新的交棒事件。用旧快照的持久状态识别换头，
+	// 避免按当前时间先过滤掉旧队首，导致下一条等到兜底扫描时也已过期。
 	const commitSnapshotAndBroadcast = async (
 		workspaceId: string,
 		snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
 	): Promise<void> => {
+		const previous = cachedSnapshotByWorkspaceId.get(workspaceId);
 		rememberSnapshot(workspaceId, snapshot);
+		if (previous && previous !== snapshot) {
+			for (const [taskId, entries] of Object.entries(previous.entriesByTaskId)) {
+				const oldHead = entries.find((entry) => isQueuedTaskPromptDeliveryAwaitingDispatch(entry, -Infinity));
+				if (!oldHead) continue;
+				if (
+					oldHead.expiresAt > now() &&
+					snapshot.entriesByTaskId[taskId]?.some(
+						(entry) => entry.queueEntryId === oldHead.queueEntryId && entry.deliveryState !== "cancelled",
+					)
+				)
+					continue;
+				const next = listAwaitingDispatchEntries(snapshot, taskId, now())[0];
+				if (next && next.queueEntryId !== oldHead.queueEntryId) requestDispatchAttempt(workspaceId, taskId);
+			}
+		}
 		await broadcastProjectionIfChanged(workspaceId);
 	};
 
@@ -643,7 +678,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		queueEntryIds: readonly string[],
 		settlement: QueuedTaskPromptDeliverySettlement,
 		isCurrentTransportAttemptActive?: () => boolean,
-	): Promise<void> => {
+	) => {
 		const snapshot = await settleQueuedTaskPromptDelivery({
 			workspaceId,
 			taskId,
@@ -653,6 +688,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			nowEpochMs: now(),
 		});
 		await commitSnapshotAndBroadcast(workspaceId, snapshot);
+		return snapshot;
 	};
 
 	// 在单飞尝试内执行：先落盘一次尝试（锁内复核预算），再经 runtime-api 唤醒，最后补写结果。唤醒成功后新活体
@@ -1042,8 +1078,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			}
 		};
 
-		const settleCurrentTransportAttempt = (settlement: QueuedTaskPromptDeliverySettlement) =>
-			settleHandedOffRun(
+		const settleCurrentTransportAttempt = async (settlement: QueuedTaskPromptDeliverySettlement) => {
+			const settled = await settleHandedOffRun(
 				workspaceId,
 				taskId,
 				claimedQueueEntryIds,
@@ -1057,6 +1093,32 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				},
 				() => !stopped,
 			);
+			// 仅在本次程序投递已持久落定且确定没有写入时让出本轮，绝不重投旧条目。
+			const receipt = settlement.terminalDeliveryReceiptForInjectionLedger;
+			const final = settled.entriesByTaskId[taskId]?.find(
+				(entry) => entry.queueEntryId === claimedHead.queueEntryId,
+			);
+			if (
+				!stopped &&
+				claimedQueueEntryIds.length === 1 &&
+				isQueuedTaskPromptDeliveryProgrammaticInjection(claimedHead) &&
+				final?.dispatchIdempotencyKey === dispatchIdempotencyKey &&
+				final.claimedForSessionIncarnationId === sessionIncarnationId &&
+				(final.deliveryState === "settled_failed" || final.deliveryState === "cancelled") &&
+				receipt?.status === "delivery_failed" &&
+				receipt.submissionMayHaveStarted !== true &&
+				final.programmaticInjectionLedgerReceiptLink?.settledTerminalDeliveryReceipt?.reason === receipt.reason &&
+				(receipt.reason === "terminal_input_box_contended_but_unstashable" ||
+					receipt.reason === "human_terminal_contention_timeout" ||
+					receipt.reason === "agent_awaiting_user_decision_timeout" ||
+					receipt.reason === "terminal_prompt_readiness_timeout" ||
+					receipt.reason === "cancelled_before_delivery") &&
+				handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey
+			) {
+				handedOffAtTurnKeyByTaskKey.delete(taskKey);
+				requestDispatchAttempt(workspaceId, taskId);
+			}
+		};
 		handedOffAtTurnKeyByTaskKey.set(taskKey, turnKey);
 		const waiter = createProgrammaticTerminalDeliveryOutcomeWaiter();
 		const dispatchedText = buildMergedQueuedTaskPromptDeliveryText(claimed.claimedEntries);
@@ -1253,6 +1315,12 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				// 绕过缓存重读：兜底 sweep 的另一半职责就是捡回别的进程对队列文件的改动。
 				let snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
 				snapshot = await reconcileManagedTaskPromptDeliveryReceipts(workspaceId, snapshot, now());
+				snapshot = await reconcileLateClaudeInboxDeliveries(
+					workspaceId,
+					snapshot,
+					(taskId) => deps.getTaskSessionSummary(workspaceId, taskId),
+					now(),
+				);
 				// 截止定时器之外的第二道：别的进程排进来、本进程没机会对准定时器的程序化条目，到点在这里写盘收敛。
 				const sweepNowEpochMs = now();
 				const hasProgrammaticInjectionPastDeadline = Object.values(snapshot.entriesByTaskId).some((entries) =>
@@ -1265,7 +1333,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					),
 				);
 				if (hasProgrammaticInjectionPastDeadline) {
-					snapshot = await settleExpiredQueuedTaskPromptDeliveries({ workspaceId, nowEpochMs: sweepNowEpochMs });
+					snapshot = await expireWaitingEntries(workspaceId, sweepNowEpochMs);
 				}
 				await commitSnapshotAndBroadcast(workspaceId, snapshot);
 				await reconcileInjectionLedgerWithSettledProgrammaticInjections({ workspaceId, snapshot });

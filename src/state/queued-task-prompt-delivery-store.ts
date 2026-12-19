@@ -330,10 +330,17 @@ function settleExpiredQueuedTaskPromptDeliveryEntry(
 export function withExpiredQueuedEntriesSettled(
 	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
 	nowEpochMs: number,
+	describeDispatchBlock?: (entry: QueuedTaskPromptDeliveryEntry) => string | null,
 ): WorkspaceQueuedTaskPromptDeliverySnapshot {
 	let changed = false;
 	const entriesByTaskId: Record<string, QueuedTaskPromptDeliveryEntry[]> = {};
 	for (const [taskId, entries] of Object.entries(snapshot.entriesByTaskId)) {
+		const head = entries.find(
+			(entry) =>
+				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
+				isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
+		);
 		entriesByTaskId[taskId] = entries.map((entry) => {
 			if (isRetiredRvfAutomaticQueuedDelivery(entry)) return entry;
 			if (
@@ -341,7 +348,16 @@ export function withExpiredQueuedEntriesSettled(
 				nowEpochMs >= entry.expiresAt
 			) {
 				changed = true;
-				return settleExpiredQueuedTaskPromptDeliveryEntry(entry, nowEpochMs);
+				const expired = settleExpiredQueuedTaskPromptDeliveryEntry(entry, nowEpochMs);
+				if (!isQueuedTaskPromptDeliveryProgrammaticInjection(entry) || expired.lastDeliveryFailureNote)
+					return expired;
+				const reason = head && head !== entry ? "waiting_behind_earlier_entry" : describeDispatchBlock?.(entry);
+				return {
+					...expired,
+					lastDeliveryFailureNote: reason
+						? `排队到期，结算时观察到的阻塞原因为 ${reason}。`
+						: "排队到期，未记录可确认的阻塞原因。",
+				};
 			}
 			return entry;
 		});
@@ -1564,12 +1580,16 @@ export async function settleQueuedTaskPromptDeliveriesStrandedByRuntimeRestart(i
 // （精确定时器）与每次兜底 sweep 调它。
 export async function settleExpiredQueuedTaskPromptDeliveries(input: {
 	workspaceId: string;
+	describeDispatchBlock?: (entry: QueuedTaskPromptDeliveryEntry) => string | null;
 	nowEpochMs?: number;
 }): Promise<WorkspaceQueuedTaskPromptDeliverySnapshot> {
 	const nowEpochMs = input.nowEpochMs ?? Date.now();
 	const { snapshot } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		input.workspaceId,
-		(current) => ({ next: withExpiredQueuedEntriesSettled(current, nowEpochMs), result: null }),
+		(current) => ({
+			next: withExpiredQueuedEntriesSettled(current, nowEpochMs, input.describeDispatchBlock),
+			result: null,
+		}),
 		nowEpochMs,
 		"settle-expired",
 	);

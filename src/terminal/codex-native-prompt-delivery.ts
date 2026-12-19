@@ -25,6 +25,10 @@ const loadedPageSchema = z.object({ data: z.array(z.string()), nextCursor: z.str
 const nativeMessageSchema = z.object({
 	id: z.string().min(1),
 	type: z.string(),
+	clientId: z.string().nullish(),
+	name: z.unknown(),
+	namespace: z.unknown(),
+	output: z.unknown(),
 	content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
 });
 const nativeTurnsPageSchema = z.object({
@@ -65,6 +69,7 @@ async function canonicalWorkingDirectory(path: string): Promise<string> {
 
 export type CodexNativePromptDeliveryResult =
 	| { status: "confirmed"; evidence: CodexNativePromptDeliveryEvidence }
+	| { status: "tool_output_confirmed"; nativeTurnId: string; nativeItemId: string }
 	| { status: "unavailable" | "not_ready" | "cancelled" }
 	| { status: "unconfirmed" };
 
@@ -83,6 +88,7 @@ export interface CodexNativePromptDeliveryInput {
 	onNativeTurnStarted?: (nativeTurnId: string) => Promise<void>;
 	previouslySubmitted?: { predecessorNativeTurnId: string | null; nativeTurnId: string | null };
 	deliveryJournal?: CodexNativePromptDeliveryJournal;
+	ownedCommandResult?: boolean;
 	reconcileAcceptanceOnly?: boolean;
 	expectedHistoricalPromptSha256?: string;
 	historicalNativeConversation?: { nativeSessionId: string; workingDirectoryPath: string };
@@ -162,22 +168,40 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 				itemsView: "full",
 			}),
 		);
+	let toolNamespace = persisted?.ownedToolOutputNamespace;
+	const matchesBody = (body: string) =>
+		input.expectedHistoricalPromptSha256
+			? createHash("sha256").update(body).digest("hex") === input.expectedHistoricalPromptSha256
+			: body === input.text;
 	const findAcceptance = (turns: z.infer<typeof nativeTurnsPageSchema>["data"]) => {
 		for (const turn of turns) {
 			for (const item of turn.items) {
+				if (toolNamespace) {
+					if (
+						item.type === "functionCallOutput" &&
+						item.name === "kanban_command_result" &&
+						item.namespace === toolNamespace &&
+						typeof item.output === "string" &&
+						matchesBody(item.output) &&
+						(!returnedTurnId || returnedTurnId === turn.id)
+					)
+						return { status: "tool_output_confirmed" as const, nativeItemId: item.id, nativeTurnId: turn.id };
+					continue;
+				}
 				const content = item.content ?? [];
 				if (
 					item.type !== "userMessage" ||
 					!content.length ||
 					content.some((part) => !["text", "input_text"].includes(part.type) || part.text === undefined) ||
-					(input.expectedHistoricalPromptSha256
-						? createHash("sha256")
-								.update(content.map((part) => part.text).join(""))
-								.digest("hex") !== input.expectedHistoricalPromptSha256
-						: content.map((part) => part.text).join("") !== input.text)
+					!matchesBody(content.map((part) => part.text).join(""))
 				)
 					continue;
-				if (item.id !== clientUserMessageId && !(returnedTurnId === turn.id && turn.id !== previousTurnId))
+				// 新版的原生 item.id 和客户端 clientId 是两个身份。明确冲突时，即使同回合有同文也不能认领。
+				if (
+					item.clientId != null
+						? item.clientId !== clientUserMessageId
+						: item.id !== clientUserMessageId && !(returnedTurnId === turn.id && turn.id !== previousTurnId)
+				)
 					continue;
 				return {
 					clientUserMessageId,
@@ -201,7 +225,10 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 				page = await readTurnsPage(port, cursor);
 			} catch (error) {
 				if (!input.isCurrent()) return { evidence: null, latestTurns, complete: false };
-				if (!requestAttempted) throw error;
+				if (!requestAttempted) {
+					if (persisted) return { evidence: null, latestTurns, complete: false };
+					throw error;
+				}
 				// cursor 可能在原生历史变更后失效；只重置查询进度，当前结果仍是未知。
 				await rememberAcceptanceHistoryQueryProgress({
 					nextCursor: null,
@@ -215,9 +242,21 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 			if (cursor === null) latestTurns = page.data;
 			const evidence = findAcceptance(page.data);
 			if (evidence) {
-				await input.deliveryJournal?.recordAcceptance(evidence);
+				if (evidence.status === "tool_output_confirmed") {
+					if (!toolNamespace || !input.deliveryJournal?.recordToolOutputAcceptance)
+						return { evidence: null, latestTurns, complete: false };
+					await input.deliveryJournal.recordToolOutputAcceptance(
+						toolNamespace,
+						evidence.nativeTurnId,
+						evidence.nativeItemId,
+					);
+				} else await input.deliveryJournal?.recordAcceptance(evidence);
 				return { evidence, latestTurns, complete: true };
 			}
+			// 仅持久 journal 能证明本次意图从未调用。发送前只需最新页判活和前驱，
+			// 已有写入可能、重启补证或没有 journal 的调用仍按完整分页去重。
+			if (!requestAttempted && persisted && !input.reconcileAcceptanceOnly && page.data.length > 0)
+				return { evidence: null, latestTurns, complete: true };
 			if (cursor !== null) seen.add(createHash("sha256").update(cursor).digest("hex"));
 			cursor = page.nextCursor;
 			if (cursor !== null && seen.has(createHash("sha256").update(cursor).digest("hex"))) {
@@ -271,10 +310,22 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 					if (!requestAttempted) {
 						const queried = await queryAcceptance(port);
 						const alreadyAccepted = queried.evidence;
-						if (alreadyAccepted && input.isCurrent()) return { status: "confirmed", evidence: alreadyAccepted };
-						if (!queried.complete || input.reconcileAcceptanceOnly) return { status: "unconfirmed" };
+						if (alreadyAccepted && input.isCurrent())
+							return alreadyAccepted.status === "tool_output_confirmed"
+								? alreadyAccepted
+								: { status: "confirmed", evidence: alreadyAccepted };
+						if (input.reconcileAcceptanceOnly) return { status: "unconfirmed" };
+						if (!queried.complete) return { status: persisted ? "not_ready" : "unconfirmed" };
 						const turns = queried.latestTurns;
-						if (turns.some((turn) => turn.status === "inProgress")) return { status: "not_ready" };
+						if (
+							input.ownedCommandResult &&
+							port.verifiedStandaloneToolOutput &&
+							persisted &&
+							input.deliveryJournal?.recordToolOutputAcceptance
+						)
+							toolNamespace = `kanban_${clientUserMessageId.replaceAll("-", "")}`;
+						if (!toolNamespace && turns.some((turn) => turn.status === "inProgress"))
+							return { status: "not_ready" };
 						previousTurnId = turns[0]?.id ?? null;
 						if (!input.isCurrent() || !(await input.beforeSubmit()) || !input.isCurrent())
 							return { status: "cancelled" };
@@ -282,7 +333,8 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 						currentDeliveryPhaseDeadlineEpochMs = now() + (input.confirmationBudgetMs ?? CONFIRMATION_BUDGET_MS);
 						// 一旦开始调用，超时、断线、协议错误都只能读回核对。绝不重发，也不切回 PTY。
 						requestAttempted = true;
-						await input.deliveryJournal?.recordRequestIntent(previousTurnId);
+						if (toolNamespace) await input.deliveryJournal?.recordRequestIntent(previousTurnId, toolNamespace);
+						else await input.deliveryJournal?.recordRequestIntent(previousTurnId);
 						if (!input.isCurrent()) return { status: "unconfirmed" };
 						await input.onRequestAttempted({ predecessorNativeTurnId: previousTurnId });
 						if (!input.isCurrent()) return { status: "unconfirmed" };
@@ -302,13 +354,26 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 						}
 						try {
 							const pendingResponse = port
-								.request("turn/start", {
-									threadId: nativeSessionId,
-									// 声明由独立 UserMessage 开启；token 与账本仍保留程序化来源。
-									turnTrigger: "user",
-									clientUserMessageId,
-									input: [{ type: "text", text: input.text, text_elements: [] }],
-								})
+								.request(
+									"turn/start",
+									toolNamespace
+										? {
+												threadId: nativeSessionId,
+												input: [],
+												toolOutput: {
+													name: "kanban_command_result",
+													namespace: toolNamespace,
+													output: input.text,
+												},
+											}
+										: {
+												threadId: nativeSessionId,
+												// 声明由独立 UserMessage 开启；token 与账本仍保留程序化来源。
+												turnTrigger: "user",
+												clientUserMessageId,
+												input: [{ type: "text", text: input.text, text_elements: [] }],
+											},
+								)
 								.then(
 									(response) => ({ response }),
 									() => ({ response: null }),
@@ -330,7 +395,8 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 							: undefined;
 						needsOneAcceptanceRead = false;
 						const evidence = (await queryAcceptance(port, observationDeadlineEpochMs)).evidence;
-						if (evidence && input.isCurrent()) return { status: "confirmed", evidence };
+						if (evidence && input.isCurrent())
+							return evidence.status === "tool_output_confirmed" ? evidence : { status: "confirmed", evidence };
 						await waitMilliseconds(CONFIRMATION_RECHECK_MS);
 					}
 					return { status: "unconfirmed" };

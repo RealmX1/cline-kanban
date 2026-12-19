@@ -2225,6 +2225,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					record.resultDelivery.resultId,
 				);
 				submissionEvidence = {
+					// 老版本从未查过完整 Claude 结果。即使转录静止也给未知结果一次补证机会。
+					...(summary?.agentId === "claude" ? { ownedResultTranscriptReconciliationVersion: 1 } : {}),
 					sendPhase: entry?.codex_native_prompt_delivery_operation?.sendPhase,
 					acceptance: entry?.codex_native_prompt_delivery_operation?.historicalAcceptanceEvidence,
 					receipt: entry?.terminal_delivery_status,

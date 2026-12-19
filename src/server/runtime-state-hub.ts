@@ -121,7 +121,10 @@ import {
 import { createAgentSessionResponseGenerationStopObserver } from "./agent-session-response-generation-stop-observer";
 import { reconcileAntigravityUserQuestionTranscriptForTask } from "./antigravity-user-question-transcript-reconciliation";
 import { readCodexReplacedQuestionSelectorEvidence } from "./codex-user-question-transcript-reconciliation";
-import { confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
+import {
+	confirmManagedDeliveriesFromCompleteClaudeBaseline,
+	confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance,
+} from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
 import { createNativeAgentConversationActivityObserver } from "./native-agent-conversation-activity-observer";
 import {
 	type PeerKanbanInstanceRuntimeStateSource,
@@ -629,17 +632,34 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			acceptedUserInputs,
 			baselineCoversWholeIncarnation,
 		) => {
-			terminalManagersByWorkspaceId
-				.get(observation.workspaceId)
-				?.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished?.(
-					observation.conversationSessionId,
-					{
-						runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
-						nativeSessionId: observation.nativeSessionId,
-						acceptedUserInputs,
-						baselineCoversWholeIncarnation,
-					},
-				);
+			const manager = terminalManagersByWorkspaceId.get(observation.workspaceId);
+			manager?.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished?.(
+				observation.conversationSessionId,
+				{
+					runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+					nativeSessionId: observation.nativeSessionId,
+					acceptedUserInputs,
+					baselineCoversWholeIncarnation,
+				},
+			);
+			const taskId = observation.conversationSessionId;
+			if (!baselineCoversWholeIncarnation || manager?.getSummary(taskId)?.agentId !== "claude") return;
+			void confirmManagedDeliveriesFromCompleteClaudeBaseline({
+				...observation,
+				events: acceptedUserInputs,
+				mayAttribute: (eventId) => {
+					const summary = manager.getSummary(taskId);
+					return (
+						summary?.runtimeSessionIncarnationId === observation.runtimeSessionIncarnationId &&
+						summary.agentNativeConversationSessionIdentity?.nativeSessionId === observation.nativeSessionId &&
+						manager.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(taskId, eventId) === false
+					);
+				},
+				remember: (eventId) =>
+					manager.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(taskId, eventId),
+			}).catch(() =>
+				logAgentSessionRetentionWarning(`historical-native-acceptance-reconciliation-failed taskId=${taskId}`),
+			);
 		},
 		onPromptSubmissionAcceptanceReconciliation: (sessionId, workspaceId, result) => {
 			terminalManagersByWorkspaceId
