@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts } from "../../../src/core/in-progress-task-detail-projection";
 import { resolveTaskCardMovedOutTerminalState } from "../../../src/core/peer-task-claim-contract";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../../../src/core/task-peer-instance-ownership-transfer-execution-gate";
 import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { upsertPairedPeerKanbanInstance } from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { recordRuntimePeerKanbanInstanceLiveObservation } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
@@ -17,6 +18,7 @@ import {
 } from "../../../src/peer-kanban-instance-access/peer-task-claim/peer-task-claim-record-store";
 import { createPeerTaskClaimService } from "../../../src/peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import { readTaskCanonicalPlanStoreIndex } from "../../../src/peer-kanban-instance-access/peer-task-native-conversation/peer-task-claude-plans-transfer";
+import { peerTaskReleaseJournalStoreFor } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-journal";
 import {
 	createPeerTaskReleaseService,
 	type PeerTaskReleaseService,
@@ -185,14 +187,17 @@ async function setupDoneAndTombstoneHarness() {
 		},
 	};
 
-	const claim = createPeerTaskClaimService({
-		broadcastRuntimeWorkspaceStateUpdated: () => undefined,
-		warn: () => undefined,
-		pollIntervalMs: 20,
-		heartbeatIntervalMs: 60_000,
-		readLocalPersistentKanbanInstanceId: async () => LOCAL_PEER_INSTANCE_ID,
-		createPeerClient: () => fakeClient as unknown as TRPCClient<RuntimeAppRouter>,
-	});
+	const createClaim = () =>
+		createPeerTaskClaimService({
+			broadcastRuntimeWorkspaceStateUpdated: () => undefined,
+			warn: () => undefined,
+			terminalSyncRetryMinuteMs: 100,
+			pollIntervalMs: 20,
+			heartbeatIntervalMs: 60_000,
+			readLocalPersistentKanbanInstanceId: async () => LOCAL_PEER_INSTANCE_ID,
+			createPeerClient: () => fakeClient as unknown as TRPCClient<RuntimeAppRouter>,
+		});
+	let claim = createClaim();
 	openServices.push(claim);
 	claim.startRecovery();
 
@@ -203,7 +208,16 @@ async function setupDoneAndTombstoneHarness() {
 		targetScope,
 		sourceInstanceId,
 		release,
-		claim,
+		get claim() {
+			return claim;
+		},
+		restartClaim: async () => {
+			await claim.close();
+			openServices.splice(openServices.indexOf(claim), 1);
+			claim = createClaim();
+			openServices.push(claim);
+			claim.startRecovery();
+		},
 		setSyncOnline: (online: boolean) => {
 			syncOnline = online;
 		},
@@ -213,8 +227,8 @@ async function setupDoneAndTombstoneHarness() {
 	};
 }
 
-// 含真实 Git 工作树创建与 5 次串联 waitFor（每次 20s，合计 100s），外层预算须闭合覆盖全部内部等待与 Git/清理耗时。
-describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵卡）", { timeout: 120_000 }, () => {
+// 含真实 Git 工作树创建与串联 waitFor（每次 20s），外层预算须闭合覆盖全部内部等待与 Git/清理耗时。
+describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵卡）", { timeout: 180_000 }, () => {
 	it("Done 只读归档无工作树、不依赖 baseRef、脱敏 archiveDirectory，且 Claude 无工作树只读导入无 ENOENT", async () => {
 		const env = await setupDoneAndTombstoneHarness();
 		const taskId = "don01";
@@ -500,6 +514,20 @@ describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵�
 		);
 		expect(inProgressProjection.some((item) => item.taskId === "9ab17" || item.taskId === "1af11")).toBe(false);
 
+		// 原项目找不到该代卡时（例如已经迁移），手动追补不得产生永久删除通知。
+		const first = activeRecords.r1;
+		if (!first || first.targetTaskIncarnationCreatedAtEpochMs === null) throw new Error("缺少第一张认领卡");
+		await mutatePeerTaskClaimRecord(first.claimId, (current) => ({
+			next: current && { ...current, reservedTargetTaskId: "other" },
+			result: undefined,
+		}));
+		expect((await env.claim.syncTerminalStatesToSources({ claimIds: [first.claimId] })).results).toEqual([]);
+		expect((await readPeerTaskClaimRecord(first.claimId))?.terminalStateSync).toBeNull();
+		await mutatePeerTaskClaimRecord(first.claimId, (current) => ({
+			next: current && { ...current, reservedTargetTaskId: first.reservedTargetTaskId },
+			result: undefined,
+		}));
+
 		// 场景 1：A 在线时 B 将 9ab17 结案进入 Done
 		await env.claim.notifyClaimedTaskReachedTerminalState({
 			workspaceId: env.targetScope.workspaceId,
@@ -508,6 +536,7 @@ describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵�
 			terminalKind: "done",
 			closureOutcome: "delivery_accepted",
 			closureReason: "已验收合入",
+			closedAtEpochMs: 100,
 		});
 
 		const sourceStateAfterDone = await waitFor(
@@ -531,6 +560,34 @@ describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵�
 		);
 		expect(syncedRecord1?.terminalStateSync?.state).toBe("synced");
 
+		// 重开后同一卡再次结案，离线期间的重复、较旧通知不应盖掉最新版本。
+		env.setSyncOnline(false);
+		for (const closedAtEpochMs of [200, 300, 300, 200]) {
+			await env.claim.notifyClaimedTaskReachedTerminalState({
+				workspaceId: first.target.workspaceId,
+				taskId: first.reservedTargetTaskId,
+				taskIncarnationCreatedAtEpochMs: first.targetTaskIncarnationCreatedAtEpochMs,
+				terminalKind: "done",
+				closureReason: String(closedAtEpochMs),
+				closedAtEpochMs,
+			});
+		}
+		env.setSyncOnline(true);
+		await env.claim.syncTerminalStatesToSources({ claimIds: [first.claimId] });
+		await waitFor(
+			() => readPeerTaskClaimRecord(first.claimId),
+			(r) => r?.terminalStateSync?.state === "synced" && r.terminalStateSync.closedAtEpochMs === 300,
+			"重开后第二次 Done 到达来源",
+		);
+		const closedAgain = (await loadWorkspaceState(env.sourceScope.workspacePath)).board.columns
+			.find((column) => column.id === "trash")
+			?.cards.find((card) => card.id === first.sourceTask.taskId);
+		if (!closedAgain) throw new Error("缺少再次结案的墓碑");
+		expect(resolveTaskCardMovedOutTerminalState(closedAgain)).toMatchObject({
+			closedAtEpochMs: 300,
+			closureReason: "300",
+		});
+
 		// 场景 2：A 断连时 B 永久删除 1af11 → 先入 pending 队列 → A 重连后补发同步
 		env.setSyncOnline(false);
 		await env.claim.notifyClaimedTaskReachedTerminalState({
@@ -546,18 +603,32 @@ describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵�
 		);
 		expect(pendingRecord2?.terminalStateSync?.terminalKind).toBe("permanently_deleted");
 
-		// A 恢复可达并触发 syncTerminalStatesToSources
+		// 无网页、无可达事件、无手动操作。A 已写入但应答丢失时，再次发送同一版本应得到幂等回执。
+		const responses: string[] = [];
+		env.setTerminalSyncInterceptor(async (_input, proceed) => {
+			const response = await proceed();
+			responses.push(response.outcome);
+			if (responses.length === 1) throw unreachableError();
+			return response;
+		});
 		env.setSyncOnline(true);
-		const syncBatch = await env.claim.syncTerminalStatesToSources({ claimIds: [claim2.claimId] });
-		expect(syncBatch.results).toHaveLength(1);
-		expect(syncBatch.results[0]?.outcome).toBe("synced");
+		await waitFor(
+			() => readPeerTaskClaimRecord(claim2.claimId),
+			(r) => r?.terminalStateSync?.state === "synced",
+			"未观测到离线或重连也补发，回执丢失后再次确认",
+		);
+		expect(responses).toEqual(["synced", "already_synced"]);
+		env.setTerminalSyncInterceptor(null);
 
 		const sourceStateAfterDelete = await loadWorkspaceState(env.sourceScope.workspacePath);
 		const card2InTrash = sourceStateAfterDelete.board.columns
 			.find((c) => c.id === "trash")
 			?.cards.find((c) => c.id === "1af11");
-		expect(card2InTrash).toBeDefined();
-		expect(resolveTaskCardMovedOutTerminalState(card2InTrash!)?.terminalKind).toBe("permanently_deleted");
+		if (!card2InTrash) throw new Error("来源墓碑不在 Done");
+		expect(resolveTaskCardMovedOutTerminalState(card2InTrash)?.terminalKind).toBe("permanently_deleted");
+		expect(resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card2InTrash)?.reasonCode).toBe(
+			"task_moved_out_to_peer_instance",
+		);
 		expect(
 			sourceStateAfterDelete.board.columns.find((c) => c.id === "review")?.cards.some((c) => c.id === "1af11"),
 		).toBe(false);
@@ -586,6 +657,89 @@ describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵�
 		);
 		expect(lateDoneRes.outcome).toBe("already_synced");
 		expect(lateDoneRes.claimedTaskTerminalState?.terminalKind).toBe("permanently_deleted");
+
+		// A 的恢复扫描先读到了旧 Done，拿到写卡锁时日志与墓碑已是删除。不得将旧快照写回。
+		const journal = peerTaskReleaseJournalStoreFor(env.sourceScope.workspaceId);
+		const stale = structuredClone(await journal.read());
+		const staleTerminal = stale.releases.find((item) => item.claimId === claim2.claimId)?.claimedTaskTerminalState;
+		if (!staleTerminal) throw new Error("缺少已写入的删除终态");
+		const origin = {
+			originPersistentKanbanInstanceId: LOCAL_PEER_INSTANCE_ID,
+			originKanbanInstanceDisplayName: "Target-M2",
+			peerKanbanInstanceAccessGrantId: GRANT_ID,
+			actorAsResolvedByOriginKanbanInstance: null,
+		};
+		const notification = {
+			claimId: claim2.claimId,
+			sourceTask: pendingRecord2!.sourceTask,
+			claimedTaskOnPeerInstance: staleTerminal.claimedTaskOnPeerInstance,
+			terminalKind: "permanently_deleted" as const,
+			observedAtEpochMs: staleTerminal.observedAtEpochMs + 1,
+		};
+		expect(
+			(
+				await env.release.syncClaimedTaskTerminalState(env.sourceScope, origin, {
+					...notification,
+					claimId: randomUUID(),
+				})
+			).outcome,
+		).toBe("not_found");
+		expect(
+			(
+				await env.release.syncClaimedTaskTerminalState(env.sourceScope, origin, {
+					...notification,
+					sourceTask: { ...notification.sourceTask, taskIncarnationCreatedAtEpochMs: 1 },
+				})
+			).outcome,
+		).toBe("rejected");
+		expect(
+			(
+				await env.release.syncClaimedTaskTerminalState(
+					env.sourceScope,
+					{
+						...origin,
+						peerKanbanInstanceAccessGrantId: "repaired",
+					},
+					{ ...notification, observedAtEpochMs: staleTerminal.observedAtEpochMs },
+				)
+			).outcome,
+		).toBe("already_synced");
+		staleTerminal.terminalKind = "done";
+		const read = vi.spyOn(journal, "read").mockResolvedValueOnce(stale);
+		try {
+			await env.release.recoverPending();
+			expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
+		} finally {
+			read.mockRestore();
+		}
+		const recovered = (await loadWorkspaceState(env.sourceScope.workspacePath)).board.columns
+			.find((column) => column.id === "trash")
+			?.cards.find((card) => card.id === "1af11");
+		if (!recovered) throw new Error("恢复后找不到来源墓碑");
+		expect(resolveTaskCardMovedOutTerminalState(recovered)?.terminalKind).toBe("permanently_deleted");
+
+		// 模拟 B 在持久化 pending 后退出。新服务启动时 A 仍不可达，随后只恢复通信。
+		env.setSyncOnline(false);
+		const pendingDelete = pendingRecord2?.terminalStateSync;
+		if (!pendingDelete) throw new Error("缺少待同步删除记录");
+		await mutatePeerTaskClaimRecord(claim2.claimId, (current) => ({
+			next: current ? { ...current, terminalStateSync: { ...pendingDelete, lastAttemptAtEpochMs: null } } : null,
+			result: undefined,
+		}));
+		await env.restartClaim();
+		await waitFor(
+			() => readPeerTaskClaimRecord(claim2.claimId),
+			(r) => r?.terminalStateSync?.state === "pending" && r.terminalStateSync.lastAttemptAtEpochMs !== null,
+			"B 重启后第一轮补发仍离线",
+		);
+		env.setSyncOnline(true);
+		await waitFor(
+			() => readPeerTaskClaimRecord(claim2.claimId),
+			(r) => r?.terminalStateSync?.state === "synced",
+			"启动补发失败也能继续重试",
+		);
+		const manual = await env.claim.syncTerminalStatesToSources({ claimIds: [claim2.claimId] });
+		expect(manual.results[0]?.outcome).toBe("already_synced");
 
 		// RVF 复审 FR6：在途旧 done 请求迟到抛出网络错误时，绝不能把已同步的 permanently_deleted 改回 pending
 		let rejectStaleDone!: (error: Error) => void;

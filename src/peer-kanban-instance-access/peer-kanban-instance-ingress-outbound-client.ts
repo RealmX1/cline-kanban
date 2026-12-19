@@ -31,6 +31,8 @@ export interface PeerKanbanInstanceIngressEndpoint {
 	persistentKanbanInstanceId?: string;
 	// 可选的代次守卫：当请求在途期间对端端点配置已更新时返回 false，避免旧端点的迟到 401 误删新端点的离线看板缓存。
 	shouldObserveAccessTokenRejection?: () => boolean;
+	// 终态投递需要识别代理返回的拒绝，即使正文不是合法 tRPC 信封。
+	preserveHttpRejectionStatus?: boolean;
 	// 端到端 TLS 固定指纹（64 位小写 hex）；非空时强制走 https:// 并验证证书 DER SHA-256。
 	tlsCertificateSha256Fingerprint?: string | null;
 	// 仅用于诊断与多端点归因的可选标识。
@@ -82,8 +84,11 @@ export function createPeerKanbanInstanceIngressTrpcClient(
 					}
 					if (!response.ok) {
 						const ingressRejectionMessage = await readIngressLevelRejectionMessage(response);
-						if (ingressRejectionMessage !== null) {
-							throw new PeerKanbanInstanceIngressRejectedRequestError(response.status, ingressRejectionMessage);
+						if (ingressRejectionMessage !== null || endpoint.preserveHttpRejectionStatus) {
+							throw new PeerKanbanInstanceIngressRejectedRequestError(
+								response.status,
+								ingressRejectionMessage ?? "入口拒绝请求。",
+							);
 						}
 					}
 					return response;
@@ -126,6 +131,16 @@ async function readIngressLevelRejectionMessage(response: Response): Promise<str
 	} catch {
 		return null;
 	}
+}
+
+export function isTransientPeerIngressRejection(error: unknown): boolean {
+	const status =
+		findErrorInCauseChain(error, PeerKanbanInstanceIngressRejectedRequestError)?.httpStatus ??
+		(error as { data?: { httpStatus?: unknown } } | null)?.data?.httpStatus;
+	return (
+		typeof status === "number" &&
+		(status === 408 || status === 429 || (status >= 500 && status < 600 && status !== 501))
+	);
 }
 
 function findErrorInCauseChain<T extends Error>(error: unknown, errorClass: new (...args: never[]) => T): T | null {
