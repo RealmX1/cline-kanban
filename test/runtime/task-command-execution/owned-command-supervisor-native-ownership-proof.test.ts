@@ -17,6 +17,15 @@ it.each([
 	"darwin_incomplete_process_group_snapshot",
 	"legacy_zombie_descendant",
 	"native_snapshot_failure_budget_recovers",
+	"second_snapshot_failure_budget_recovers",
+	"second_snapshot_failure_budget_recovers_late",
+	"second_snapshot_failure_budget_recovers_twice",
+	"darwin_nonce_parent_leaves_unproven_descendant",
+	"darwin_nonce_parent_between_snapshots",
+	"persistent_snapshot_failure_budget",
+	"linux_unproven_zombie_after_budget",
+	"darwin_unproven_disappears_after_budget",
+	"darwin_unproven_zombie_after_budget",
 	"process_group_snapshot_failure_budget_recovers",
 	"process_group_snapshot_failure_budget_recovers_after_timeout",
 	"darwin_spawn_failure_without_pid",
@@ -37,6 +46,21 @@ it.each([
 	"darwin_repeated_late_owned_process",
 	"darwin_repeated_late_unproven_processes",
 	"darwin_repeated_late_processes_exit_before_native_probe",
+	"darwin_repeated_late_processes_exit_before_native_probe_nonzero_exit",
+	"darwin_repeated_late_processes_exit_before_native_probe_after_timeout",
+	"darwin_repeated_late_processes_exit_before_native_probe_independent_child",
+	"darwin_repeated_late_processes_exit_before_native_probe_independent_grandchild",
+	"darwin_repeated_late_processes_exit_before_native_probe_ps_zombie",
+	"darwin_repeated_late_processes_exit_before_native_probe_known_zombie",
+	"darwin_rescan_live_nonce_from_baseline",
+	"darwin_rescan_live_cross_user_conflict",
+	"darwin_rescan_live_zombie_parent",
+	"darwin_rescan_prior_generation_reused",
+	"darwin_rescan_live_process_group_descendant",
+	"darwin_rescan_live_detached_descendant",
+	"darwin_rescan_permission_denied",
+	"darwin_rescan_generation_conflict",
+	"darwin_rescan_reused_pid",
 	"darwin_late_parent_exits_with_live_process_group_descendant",
 	"darwin_late_parent_exits_with_live_detached_descendant",
 	"darwin_repeated_late_processes_native_lookup_permission_denied",
@@ -64,7 +88,17 @@ it.each([
 		const kernelContainmentRequired = scenario.startsWith("linux_kernel_");
 		const processGroupSnapshotFailure = scenario.startsWith("process_group_snapshot_failure");
 		const spawnFailureWithoutPid = scenario.includes("spawn_failure_without_pid");
-		const lateParentLeavesLiveDescendant = scenario.startsWith("darwin_late_parent_exits_with_live_");
+		const rescan = scenario.startsWith("darwin_rescan_");
+		const lateParentLeavesLiveDescendant =
+			scenario.startsWith("darwin_late_parent_exits_with_live_") || scenario.startsWith("darwin_rescan_live_");
+		const lateChurn = scenario.startsWith("darwin_repeated_late_processes_exit_before_native_probe");
+		const passiveRecovery =
+			scenario.startsWith("darwin_unproven_") || scenario === "linux_unproven_zombie_after_budget";
+		const secondSnapshotFailure = scenario.startsWith("second_snapshot_failure_budget_recovers");
+		const repeatedFailure = scenario.endsWith("recovers_twice");
+		const recoveryCycle = repeatedFailure || scenario.endsWith("recovers_late") ? 8 : 5;
+		const nonceParent = scenario.startsWith("darwin_nonce_parent_");
+		const persistentFailure = scenario === "persistent_snapshot_failure_budget";
 		const materialsFile = join(sandbox.path, "materials.json");
 		await writeFile(
 			materialsFile,
@@ -78,13 +112,16 @@ it.each([
 				superviseProcessGroup: !legacy,
 				preventRedispatch: true,
 				postProcessExitCleanupCommand: lateParentLeavesLiveDescendant ? ["isolated-cleanup-command"] : undefined,
-				deadlineAtEpochMs: scenario.endsWith("after_timeout")
-					? 12_000
-					: retiredOwnedCount !== null ||
-							scenario.includes("snapshot_failure") ||
-							scenario.includes("precision_budget")
-						? 120_000
-						: 12_000,
+				deadlineAtEpochMs:
+					passiveRecovery || secondSnapshotFailure || persistentFailure
+						? 240_000
+						: scenario.endsWith("after_timeout")
+							? 12_000
+							: retiredOwnedCount !== null ||
+									scenario.includes("snapshot_failure") ||
+									scenario.includes("precision_budget")
+								? 120_000
+								: 12_000,
 				darwinOriginalParentGenerationProbePath: linux ? null : "native-probe",
 				linuxKernelChildSubreaperContainmentRequired: kernelContainmentRequired,
 				linuxKernelChildSubreaperContainmentAddonPath: "native-containment-addon",
@@ -149,6 +186,8 @@ it.each([
 				});
 		if (
 			scenario.startsWith("darwin_repeated_late_") ||
+			rescan ||
+			nonceParent ||
 			scenario === "darwin_late_group_pid_reused_by_unrelated_process"
 		)
 			processes.set(401, {
@@ -170,6 +209,9 @@ it.each([
 		let lateGroupPidAwaitingNativeReuse = false;
 		let lateGroupPidAlreadyReused = false;
 		let lateParentSpawned = false;
+		let lateParentsObserved = 0;
+		let environmentRead = false;
+		let activeCollections = 0;
 		let cleanupDispatchCount = 0;
 		const regularQueryCountsByCycle = new Map<number, { ps: number; native: number }>();
 		let unchangedProgressWriteCount = 0;
@@ -178,7 +220,7 @@ it.each([
 			const entry = processes.get(pid);
 			if (!entry) throw Object.assign(new Error("进程已退出"), { code: "ENOENT" });
 			const fields = Array.from({ length: 20 }, () => "0");
-			fields[0] = "S";
+			fields[0] = entry.zombie ? "Z" : "S";
 			fields[1] = String(entry.parent);
 			fields[2] = String(entry.group);
 			fields[19] = String(entry.version);
@@ -197,8 +239,8 @@ it.each([
 			].join(String.fromCharCode(0));
 		};
 		function simulatedProcessGroupSnapshot(): string {
-			if (lateParentLeavesLiveDescendant && cycle === 1 && !lateParentSpawned) {
-				lateParentSpawned = true;
+			if ((lateParentLeavesLiveDescendant || rescan) && cycle === 1 && !lateParentSpawned) {
+				lateParentSpawned = !rescan || ++lateParentsObserved === 2;
 				processes.set(4001, {
 					parent: 1,
 					group: 900,
@@ -223,7 +265,7 @@ it.each([
 				});
 				lateGroupPidAwaitingNativeReuse = true;
 			}
-			if (scenario.startsWith("darwin_repeated_late_") && cycle >= 1 && now < 12_000) {
+			if (scenario.startsWith("darwin_repeated_late_") && cycle >= 1 && (lateChurn || now < 12_000)) {
 				const pid = scenario.endsWith("owned_process") ? 301 : 4000 + processGroupSnapshotQueryCount;
 				processes.set(pid, {
 					parent: scenario.endsWith("owned_process") ? 1 : 401,
@@ -257,7 +299,7 @@ it.each([
 			processGroupSnapshotQueryCount++;
 			if (scenario === "darwin_malformed_process_group_snapshot" && cycle >= 1) return "unreadable row";
 			if (scenario === "darwin_incomplete_process_group_snapshot" && cycle >= 1) return "1 1 S\n";
-			if (processGroupSnapshotFailure && cycle <= 4)
+			if ((processGroupSnapshotFailure && cycle <= 4) || (persistentFailure && cycle >= 1))
 				throw Object.assign(new Error("故障注入：进程组快照暂时不可读"), { status: 1 });
 			return [...processes]
 				.map(([pid, entry]) => `${pid} ${entry.group} ${entry.zombie ? "Z" : "S"}`)
@@ -373,6 +415,31 @@ it.each([
 							lateGroupPidAwaitingNativeReuse = false;
 						}
 						nativeProbeCallCount++;
+						if (persistentFailure && cycle >= 1) {
+							if (args[0] === "nonce") activeCollections++;
+							if (args[1] !== "--snapshot" && args[0] === "") throw new Error("原生代际不可用");
+						}
+						if (secondSnapshotFailure && cycle >= 1 && cycle < recoveryCycle) {
+							if (args[0] === "nonce" && !args.includes("900")) environmentRead = true;
+							if (args[1] === "--snapshot" && (environmentRead || (!repeatedFailure && cycle >= 5))) {
+								environmentRead = false;
+								throw Object.assign(new Error("故障注入：环境查询后的快照不可读"), { code: "EACCES" });
+							}
+						}
+						if (
+							scenario.endsWith("between_snapshots") &&
+							cycle === 1 &&
+							args[0] === "nonce" &&
+							!processes.has(302)
+						)
+							processes.set(302, {
+								parent: 401,
+								group: 302,
+								version: 1302,
+								originalParentVersion: 1401,
+								hasNonce: true,
+								startAndCommand: "nonce-child",
+							});
 						if (
 							scenario === "native_snapshot_failure_budget_recovers" &&
 							args[1] === "--snapshot" &&
@@ -388,21 +455,84 @@ it.each([
 						const rows = (args[1] === "--snapshot" ? [...processes.keys()] : args.slice(1).map(Number)).flatMap<
 							Record<string, unknown>
 						>((pid) => {
-							if (lateParentLeavesLiveDescendant && args[0] === "nonce" && pid === 4001) {
-								processes.set(6001, {
-									parent: 1,
-									group: scenario.endsWith("detached_descendant") ? 6001 : 900,
-									version: 7001,
-									originalParentVersion: 5001,
-									hasNonce: inheritedNonce,
-									startAndCommand: "Wed Oct 28 12:00:03 2026 still-running-owned-descendant",
-								});
+							if (
+								(rescan || lateParentLeavesLiveDescendant) &&
+								args[0] === "nonce" &&
+								args[1] !== "--snapshot" &&
+								pid === 4001 &&
+								cycle === 1
+							) {
 								processes.delete(pid);
+								if (lateParentSpawned)
+									processes.set(
+										scenario.endsWith("reused_pid")
+											? pid
+											: scenario.endsWith("generation_reused")
+												? 401
+												: 6001,
+										{
+											parent: scenario.endsWith("nonce_from_baseline") ? 401 : 1,
+											group: scenario.endsWith("process_group_descendant") ? 900 : 6001,
+											version: 7001,
+											originalParentVersion: scenario.endsWith("nonce_from_baseline") ? 1401 : 5001,
+											hasNonce: lateParentLeavesLiveDescendant && inheritedNonce,
+											preciseIdentityUnavailable:
+												scenario.endsWith("permission_denied") || scenario.endsWith("generation_conflict"),
+											startAndCommand: "Wed Oct 28 12:00:03 2026 still-running-owned-descendant",
+										},
+									);
 								return [{ pid, nativeProcessSnapshotUnproven: true, nativeProcessNoLongerExists: true }];
 							}
-							if (args[0] === "nonce" && pid >= 4000 && scenario.startsWith("darwin_repeated_late_processes_")) {
-								const absent = scenario.endsWith("exit_before_native_probe");
+							if (args[1] === "--snapshot" && cycle === 1 && pid === 6001) {
+								if (scenario.endsWith("cross_user_conflict"))
+									return [
+										{
+											pid,
+											outsideCurrentUser: true,
+											nativeProcessSnapshotUnproven: true,
+											nativeProcessNoLongerExists: false,
+										},
+									];
+								// 枚举 PID 后才派生 6001，探针只来得及观察其刚退出的父进程。
+								if (scenario.endsWith("zombie_parent"))
+									return [
+										{
+											pid: 6002,
+											processUniqueIdentity: "7002",
+											processIsZombie: true,
+											originalParentProcessIdVersion: 5001,
+										},
+									];
+							}
+							if (
+								args[0] === "nonce" &&
+								args[1] !== "--snapshot" &&
+								pid >= 4000 &&
+								scenario.startsWith("darwin_repeated_late_processes_")
+							) {
+								const absent = lateChurn;
 								if (absent) processes.delete(pid);
+								if (scenario.includes("independent_") && processGroupSnapshotQueryCount === 3) {
+									// 末次原生核验才可见，但出生来源是派发前的独立父代。
+									processes.set(302, {
+										parent: 401,
+										group: 302,
+										version: 1302,
+										originalParentVersion: 1401,
+										hasNonce: false,
+										startAndCommand: "Wed Oct 28 12:00:03 2026 unrelated-child",
+									});
+									if (scenario.endsWith("grandchild")) {
+										processes.set(303, {
+											parent: -1,
+											group: 303,
+											version: 1303,
+											originalParentVersion: 1302,
+											hasNonce: false,
+											startAndCommand: "unrelated-grandchild",
+										});
+									}
+								}
 								return [
 									{
 										pid,
@@ -417,6 +547,30 @@ it.each([
 								];
 							}
 							const entry = processes.get(pid);
+							if (scenario.endsWith("ps_zombie") && pid === 301)
+								return [
+									{
+										pid,
+										parentProcessPid: -1,
+										processIsZombie: false,
+										nativeProcessNoLongerExists: true,
+										nativeProcessSnapshotUnproven: true,
+									},
+								];
+							if (
+								scenario === "darwin_unproven_disappears_after_budget" &&
+								pid === 301 &&
+								args[1] !== "--snapshot"
+							) {
+								return [
+									{
+										pid,
+										parentProcessPid: -1,
+										nativeProcessSnapshotUnproven: true,
+										nativeProcessNoLongerExists: !entry,
+									},
+								];
+							}
 							return entry
 								? [
 										{
@@ -428,8 +582,10 @@ it.each([
 											processIdVersion: entry.version,
 											originalParentProcessIdVersion: entry.originalParentVersion,
 											outsideCurrentUser: entry.outsideCurrentUser === true,
-											processIsZombie: entry.zombie === true,
-											hasExecutionOwnershipToken: entry.hasNonce,
+											processIsZombie:
+												entry.zombie === true ||
+												(scenario.endsWith("generation_conflict") && pid === 6001 && cycle === 1),
+											hasExecutionOwnershipToken: args[0] === "nonce" ? entry.hasNonce : null,
 										},
 									]
 								: [];
@@ -484,7 +640,22 @@ it.each([
 				},
 				setTimeout: (callback: () => void, delayMs?: number) => {
 					cycle++;
+					environmentRead = false;
 					now += Math.max(scenario.includes("budget") ? 15_000 : 1000, delayMs ?? 0);
+					if (cycle === 1 && lateChurn && scenario.endsWith("after_timeout")) now = 12_000;
+					if (cycle === 5 && (passiveRecovery || secondSnapshotFailure)) {
+						const progress = JSON.parse(
+							readFileSync(join(sandbox.path, "supervisor-progress-nonce.json"), "utf8"),
+						);
+						expect(progress.postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount).toBe(3);
+						if (secondSnapshotFailure)
+							expect(progress.nativeQueryFailureObservations).toMatchObject([
+								{ query: "complete_process_snapshot", code: "EACCES" },
+							]);
+						const candidate = processes.get(301);
+						if (scenario.includes("zombie") && candidate) candidate.zombie = true;
+						else processes.delete(301);
+					}
 					if (cycle === 5 && processGroupSnapshotFailure) {
 						const budget = JSON.parse(
 							readFileSync(join(sandbox.path, "post-script-ownership-recovery-budget-nonce.json"), "utf8"),
@@ -501,6 +672,34 @@ it.each([
 						if (owner) owner.preciseIdentityUnavailable = false;
 					}
 					if (cycle === 1) {
+						if (scenario.endsWith("ps_zombie") || scenario.endsWith("known_zombie"))
+							processes.set(301, {
+								parent: 1,
+								group: 301,
+								version: 1301,
+								originalParentVersion: 1201,
+								hasNonce: false,
+								zombie: true,
+								startAndCommand: "zombie",
+							});
+						if (scenario.endsWith("leaves_unproven_descendant")) {
+							processes.set(302, {
+								parent: 401,
+								group: 302,
+								version: 1302,
+								originalParentVersion: 1401,
+								hasNonce: true,
+								startAndCommand: "nonce-child",
+							});
+							processes.set(303, {
+								parent: 1,
+								group: 303,
+								version: 1303,
+								originalParentVersion: 1302,
+								hasNonce: false,
+								startAndCommand: "detached-child",
+							});
+						}
 						if (scenario === "darwin_unrelated_native_precision_unavailable") {
 							expect(
 								JSON.parse(readFileSync(join(sandbox.path, "supervisor-progress-nonce.json"), "utf8"))
@@ -513,14 +712,14 @@ it.each([
 							if (reused) processes.set(201, { ...reused, preciseIdentityUnavailable: true, hasNonce: false });
 						} else processes.delete(201);
 						if (!spawnFailureWithoutPid) child.emit("exit", scenario.endsWith("nonzero_exit") ? 3 : 0);
-						if (scenario === "darwin_current_native_snapshot_precision_unavailable")
-							processes.set(401, {
-								parent: -1,
+						if (scenario === "darwin_current_native_snapshot_precision_unavailable" || passiveRecovery)
+							processes.set(passiveRecovery ? 301 : 401, {
+								parent: linux ? 1 : -1,
 								group: 401,
 								version: 1401,
 								originalParentVersion: 99999,
 								hasNonce: false,
-								preciseIdentityUnavailable: true,
+								preciseIdentityUnavailable: !scenario.includes("zombie"),
 								startAndCommand: "Wed Oct 28 12:00:02 2026 current-process-without-native-precision",
 							});
 						if (retiredOwnedCount !== null)
@@ -570,6 +769,9 @@ it.each([
 			{ timeout: 1000 },
 		);
 		if (
+			persistentFailure ||
+			scenario.endsWith("leaves_unproven_descendant") ||
+			(rescan && !lateParentLeavesLiveDescendant) ||
 			[
 				"unproven_orphan",
 				"darwin_missing_precision_after_dispatch",
@@ -617,12 +819,45 @@ it.each([
 			expect(cycle).toBe(1);
 			expect(signals).toEqual([]);
 		}
-		if (scenario === "darwin_repeated_late_processes_exit_before_native_probe") {
-			expect(progress.status).toBe("cancelled");
-			expect(progress.timedOut).toBe(true);
+		if (lateChurn) {
+			if (scenario.includes("independent_")) expect(processes.has(302)).toBe(true);
+			if (scenario.endsWith("grandchild")) expect(processes.has(303)).toBe(true);
+			const timedOut = scenario.endsWith("after_timeout");
+			expect(progress.status).toBe(timedOut ? "cancelled" : "exited");
+			expect(progress.returncode).toBe(scenario.endsWith("nonzero_exit") ? 3 : 0);
+			expect(progress.timedOut).toBe(timedOut);
 			expect(progress.nativeOwnershipUnproven).toBe(false);
-			expect(cycle).toBeGreaterThanOrEqual(2);
+			expect(cycle).toBe(1);
+			expect(dispatchCount).toBe(1);
 			expect(signals).toEqual([]);
+		}
+		if (rescan || lateChurn) {
+			expect(fullProcessSnapshotCycles.filter((cycle) => cycle === 1).length).toBeLessThanOrEqual(5);
+			expect(regularQueryCountsByCycle.get(1)?.ps).toBe(2);
+			expect(dispatchCount).toBe(1);
+			if (rescan && !lateParentLeavesLiveDescendant) {
+				expect(progress.nativeOwnershipUnproven).toBe(true);
+				expect(signals).toEqual([]);
+				expect(cleanupDispatchCount).toBe(0);
+			}
+		}
+		if (passiveRecovery || secondSnapshotFailure) {
+			expect(cycle).toBe(recoveryCycle);
+			expect(fullProcessSnapshotCycles.some((round) => round >= 5 && round < recoveryCycle)).toBe(repeatedFailure);
+			expect(progress.status).toBe("exited");
+			expect(progress.timedOut).toBe(false);
+			expect(dispatchCount).toBe(1);
+			expect(signals).toEqual([]);
+		}
+		if (nonceParent) {
+			expect(signals).toContain(302);
+			expect(signals).not.toContain(303);
+			expect(dispatchCount).toBe(1);
+			if (scenario.endsWith("leaves_unproven_descendant")) {
+				expect(progress.unprovenOwnershipProcesses).toEqual(
+					expect.arrayContaining([expect.objectContaining({ pid: 303 })]),
+				);
+			} else expect(progress.status).toBe("cancelled");
 		}
 		if (lateParentLeavesLiveDescendant) {
 			expect(signals).toContain(6001);
@@ -669,7 +904,11 @@ it.each([
 			expect(signals).toEqual([]);
 			if (scenario.includes("precision_budget")) expect(cycle).toBeGreaterThanOrEqual(5);
 		}
-		if (scenario.includes("snapshot_failure")) {
+		if (persistentFailure) {
+			expect(activeCollections).toBe(4);
+			expect(progress.postScriptOwnershipRecoveryBudget.unchangedEvidenceProbeCount).toBe(3);
+			expect(progress.nativeQueryFailureObservations[0].query).toBe("process_group_snapshot");
+		} else if (scenario.includes("snapshot_failure")) {
 			expect(progress.status).toBe(scenario.endsWith("after_timeout") ? "cancelled" : "exited");
 			expect(progress.nativeOwnershipUnproven).toBe(false);
 			expect(signals).toEqual([]);
