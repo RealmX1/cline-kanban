@@ -113,6 +113,7 @@ export * from "./post-deploy-verification-done-entry-closure-contract.js";
 export type {
 	NormalizedTaskMainSessionHandoverMaterialSelection,
 	TaskMainSessionHandoverAgentId,
+	TaskMainSessionHandoverInterruptRequest,
 	TaskMainSessionHandoverMaterial,
 	TaskMainSessionHandoverMaterialSelection,
 	TaskMainSessionHandoverPrepareResponse,

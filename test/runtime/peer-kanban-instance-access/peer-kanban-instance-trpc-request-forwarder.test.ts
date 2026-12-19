@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createTaskConversationHistoryCacheStore } from "../../../src/agent-session-history/task-conversation-history-cache-store";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
 import { decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue } from "../../../src/core/peer-kanban-instance-forwarded-request-origin-actor";
-import { PEER_PUBLIC_MAIN_BROWSER_HEADER } from "../../../src/core/peer-kanban-instance-ingress-procedure-classification";
+import {
+	PEER_HANDOVER_BROWSER_HEADER,
+	PEER_PUBLIC_MAIN_BROWSER_HEADER,
+} from "../../../src/core/peer-kanban-instance-ingress-procedure-classification";
 import { taskCreationOriginSchema } from "../../../src/core/task-creation-origin-contract";
 import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../../../src/inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
@@ -144,6 +147,28 @@ async function scenario(
 const qualified = `${OWNER}~cline-kanban`;
 
 describe("聚合方的 tRPC 转发", () => {
+	it.each([true, false])("交接专用证明由本机核验生成，不透传来访头（verified=%s）", async (verified) => {
+		const { call, ownerRequests } = await scenario({
+			nonceStatus: "verified",
+			extraDependencies: { isVerifiedBrowserForHandover: async () => verified },
+		});
+		for (const method of [
+			"prepareTaskMainSessionHandover",
+			"getTaskMainSessionHandoverStatus",
+			"requestTaskMainSessionHandover",
+			"interruptTaskMainSessionHandover",
+		]) {
+			const writing = method.startsWith("request") || method.startsWith("interrupt");
+			await call(`/api/trpc/runtime.${method}`, {
+				workspaceId: qualified,
+				headers: { [PEER_HANDOVER_BROWSER_HEADER]: "1", "content-type": "application/json" },
+				...(writing ? { method: "POST", body: "{}" } : {}),
+			});
+			expect(ownerRequests.at(-1)?.headers[PEER_HANDOVER_BROWSER_HEADER]).toBe(verified ? "1" : undefined);
+		}
+		expect(ownerRequests).toHaveLength(4);
+	});
+
 	it.each(["listPublicMainConfirmations", "decidePublicMainConfirmation"])(
 		"公开确认 %s 仅转发经本机验证的网页 POST，不能借用来访请求提供的验证标记",
 		async (procedure) => {

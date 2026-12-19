@@ -819,6 +819,7 @@ import {
 } from "../core/task-lookup-conversation-contract";
 import type {
 	TaskMainSessionHandoverCancelRequest,
+	TaskMainSessionHandoverInterruptRequest,
 	TaskMainSessionHandoverPrepareResponse,
 	TaskMainSessionHandoverRecord,
 	TaskMainSessionHandoverRecoverWithNewCodexSessionRequest,
@@ -828,6 +829,7 @@ import type {
 } from "../core/task-main-session-handover-contract";
 import {
 	taskMainSessionHandoverCancelRequestSchema,
+	taskMainSessionHandoverInterruptRequestSchema,
 	taskMainSessionHandoverPrepareRequestSchema,
 	taskMainSessionHandoverPrepareResponseSchema,
 	taskMainSessionHandoverRecoverWithNewAgentSessionRequestSchema,
@@ -1083,7 +1085,12 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
-		) => Promise<{ record: TaskMainSessionHandoverRecord | null }>;
+		) => Promise<TaskMainSessionHandoverStatusResponse>;
+		interrupt: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: TaskMainSessionHandoverInterruptRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
+		) => Promise<TaskMainSessionHandoverStatusResponse>;
 		getStatus: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: { taskId: string },
@@ -1116,6 +1123,7 @@ export interface RuntimeTrpcContext {
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
 	peerVerifiedPublicMainBrowser?: boolean;
+	peerVerifiedHandoverBrowser?: boolean;
 	// Quota-Blind 防线 L3（f5026）：仅当请求携带与运行时内存能力令牌匹配的 x-kanban-quota-observer-token（或 Bearer）时为 true。
 	// 该令牌仅授予门控只读配额投影（subscriptionQuota.getGatedForecast），不授予诊断或写权限。
 	quotaObserverCapabilityTokenAuthorized?: boolean;
@@ -2088,6 +2096,22 @@ function doesRequestCarryWorkingAgentActorClaims(ctx: RuntimeTrpcContext): boole
 	);
 }
 
+function canInterruptHandover(ctx: RuntimeTrpcContext, writing = false) {
+	const peer = ctx.peerKanbanInstanceAccessorPrincipal;
+	const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+	if (!peer) return !origin && isVerifiedHumanBrowserSession(ctx);
+	return (
+		peer.permissionLevel === "act_as_user" &&
+		ctx.peerVerifiedHandoverBrowser === true &&
+		origin !== undefined &&
+		origin.originPersistentKanbanInstanceId === peer.accessorPersistentKanbanInstanceId &&
+		origin.peerKanbanInstanceAccessGrantId === peer.grantId &&
+		(!writing ||
+			origin.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind ===
+				"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation")
+	);
+}
+
 export function isVerifiedHumanBrowserSession(ctx: RuntimeTrpcContext): boolean {
 	return (
 		!ctx.peerKanbanInstanceAccessorPrincipal &&
@@ -2749,7 +2773,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(taskMainSessionHandoverPrepareResponseSchema)
 		.query(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.prepare(ctx.workspaceScope, input);
+			return ctx.taskMainSessionHandoverApi
+				.prepare(ctx.workspaceScope, input)
+				.then((result) => ({ ...result, canInterruptBlockingSessions: canInterruptHandover(ctx) }));
 		}),
 	requestTaskMainSessionHandover: workspaceProcedure
 		.input(taskMainSessionHandoverRequestSchema)
@@ -2757,10 +2783,23 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (
+				input.busySessionHandoverStrategy === "interrupt_blocking_sessions" &&
+				(!canInterruptHandover(ctx, true) ||
+					!input.confirmedInterruptionFingerprints ||
+					input.expectedTaskIncarnationCreatedAtEpochMs === undefined)
+			) {
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "强制交接需要已核验的看板网页及当前阻塞会话确认。",
+				});
+			}
 			let effectiveInput = input;
+			if (ctx.peerKanbanInstanceAccessorPrincipal && !peerOrigin)
+				throw new TRPCError({ code: "FORBIDDEN", message: "无法核实交接请求的来源设备。" });
 			if (peerOrigin) {
 				// 跨实例 operate 边界：禁止覆盖默认只读汇报提示词、禁止传入所属主机文件路径、
-				// 禁止强杀活跃会话，且附带给接任 Agent 的补充上下文备注必须标明跨设备来源。
+				// 强制中断仅允许已验证的视同本人网页，补充说明须标明来源。
 				if (input.customReportPromptBody !== undefined) {
 					throw new TRPCError({
 						code: "FORBIDDEN",
@@ -2773,16 +2812,10 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 						message: "跨实例主会话交接不允许指定所属主机文件路径（additionalPlanReferencePaths）。",
 					});
 				}
-				if (input.busySessionHandoverStrategy === "interrupt_blocking_sessions") {
-					throw new TRPCError({
-						code: "FORBIDDEN",
-						message: "跨实例主会话交接不允许强制中断活跃会话（interrupt_blocking_sessions）。",
-					});
-				}
 				const trimmedUserContextNotes = input.userContextNotes.trim();
 				effectiveInput = {
 					...input,
-					busySessionHandoverStrategy: "wait_until_ready",
+					busySessionHandoverStrategy: input.busySessionHandoverStrategy ?? "wait_until_ready",
 					// userContextNotes 写入 HANDOVER.md 供接任 Agent 阅读，不是终端斜杠命令，必须无条件前置来源设备行。
 					userContextNotes: trimmedUserContextNotes
 						? `${buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(peerOrigin).originLine}\n\n${input.userContextNotes}`
@@ -2795,12 +2828,27 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),
+	interruptTaskMainSessionHandover: workspaceProcedure
+		.input(taskMainSessionHandoverInterruptRequestSchema)
+		.output(taskMainSessionHandoverStatusResponseSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			if (!canInterruptHandover(ctx, true))
+				throw new TRPCError({ code: "FORBIDDEN", message: "当前设备不能强制交接。" });
+			return ctx.taskMainSessionHandoverApi.interrupt(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
+		}),
 	getTaskMainSessionHandoverStatus: workspaceProcedure
 		.input(taskMainSessionHandoverPrepareRequestSchema)
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.query(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.getStatus(ctx.workspaceScope, input);
+			return ctx.taskMainSessionHandoverApi
+				.getStatus(ctx.workspaceScope, input)
+				.then((result) => ({ ...result, canInterruptBlockingSessions: canInterruptHandover(ctx) }));
 		}),
 	cancelTaskMainSessionHandover: workspaceProcedure
 		.input(taskMainSessionHandoverCancelRequestSchema)
@@ -2817,7 +2865,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			return ctx.taskMainSessionHandoverApi.retry(
 				ctx.workspaceScope,
-				peerOrigin ? { ...input, forbidInterruptBlockingSessions: true } : input,
+				peerOrigin || !canInterruptHandover(ctx, true)
+					? { ...input, forbidInterruptBlockingSessions: true }
+					: input,
 				ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),

@@ -38,6 +38,7 @@ const peerRuntimeDirect = (minimumPermissionLevel: PeerKanbanInstanceAccessPermi
 export const PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH = "peerInstanceAccess.handshakeWithOwningInstance";
 
 // 由已配对的转发服务在核实浏览器会话后生成。旧版的通用行动者转述本身不证明通过此检查。
+export const PEER_HANDOVER_BROWSER_HEADER = "x-kanban-peer-handover-verified-browser";
 export const PEER_PUBLIC_MAIN_BROWSER_HEADER = "x-kanban-peer-public-main-verified-browser";
 
 // 协议号与本实例不一致的来访实例仍可调用的 procedure：握手（用来发现不兼容）与项目目录（界面据此列出并标注）。
@@ -149,6 +150,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.cancelTaskChatTurn": operate(),
 	"runtime.exitCodexTaskConversationSessionPlanMode": operate(),
 	"runtime.requestTaskMainSessionHandover": operate(),
+	"runtime.interruptTaskMainSessionHandover": actAsUser(),
 	"runtime.cancelTaskMainSessionHandover": operate(),
 	"runtime.retryTaskMainSessionHandover": operate(),
 	// prompt 库与未保存的编辑草稿是所属用户的工作内容，不属于「只读查看看板」：读它们与改卡片同档。

@@ -420,9 +420,26 @@ export const taskMainSessionHandoverRetryRequestSchema = z.object({
 	forbidInterruptBlockingSessions: z.boolean().optional(),
 });
 export type TaskMainSessionHandoverRetryRequest = z.infer<typeof taskMainSessionHandoverRetryRequestSchema>;
+const handoverBlockers = z.array(
+	z.object({
+		taskConversationSessionId: z.string(),
+		reason: z.enum(["generating", "awaiting_explicit_user_decision", "awaiting_state_verification"]),
+		description: z.string(),
+		interruptionFingerprint: z.string().optional(),
+	}),
+);
+const confirmedInterruptionFingerprints = z.array(z.string().min(1)).min(1).max(2);
+export const taskMainSessionHandoverInterruptRequestSchema = z.object({
+	taskId: z.string().min(1),
+	expectedTaskIncarnationCreatedAtEpochMs: z.number(),
+	expectedHandoverId: z.string().min(1),
+	confirmedInterruptionFingerprints,
+});
+export type TaskMainSessionHandoverInterruptRequest = z.infer<typeof taskMainSessionHandoverInterruptRequestSchema>;
 export const taskMainSessionHandoverRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),
+	confirmedInterruptionFingerprints: confirmedInterruptionFingerprints.optional(),
 	expectedMainTaskConversationSessionId: z.string().min(1),
 	requestId: z.string().uuid(),
 	destination: taskMainSessionHandoverDestinationSchema,
@@ -476,15 +493,8 @@ export const taskMainSessionHandoverPrepareResponseSchema = z.object({
 		)
 		.optional(),
 	busyTaskConversationSessionIds: z.array(z.string()),
-	blockingConversationSessions: z
-		.array(
-			z.object({
-				taskConversationSessionId: z.string(),
-				reason: z.enum(["generating", "awaiting_explicit_user_decision", "awaiting_state_verification"]),
-				description: z.string(),
-			}),
-		)
-		.optional(),
+	blockingConversationSessions: handoverBlockers.optional(),
+	canInterruptBlockingSessions: z.boolean().optional(),
 	targetAgentCapabilities: z
 		.array(
 			z.object({
@@ -510,6 +520,8 @@ export type TaskMainSessionHandoverPrepareResponse = z.infer<typeof taskMainSess
 
 export const taskMainSessionHandoverStatusResponseSchema = z.object({
 	record: taskMainSessionHandoverRecordSchema.nullable(),
+	blockingConversationSessions: handoverBlockers.optional(),
+	canInterruptBlockingSessions: z.boolean().optional(),
 	recoveryAvailability: z
 		.object({
 			canRetryUndeliveredReport: z.boolean(),

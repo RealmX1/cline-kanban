@@ -24,6 +24,7 @@ import {
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
 import {
 	isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId,
+	PEER_HANDOVER_BROWSER_HEADER,
 	PEER_PUBLIC_MAIN_BROWSER_HEADER,
 	resolvePeerKanbanInstanceIngressProcedureClassification,
 } from "../core/peer-kanban-instance-ingress-procedure-classification";
@@ -750,6 +751,7 @@ function parseJsonOrReject(text: string, description: string): unknown {
 }
 
 export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
+	isVerifiedBrowserForHandover?: (request: IncomingMessage) => Promise<boolean>;
 	isVerifiedBrowserForPublicMainConfirmation?: (request: IncomingMessage) => Promise<boolean>;
 	verifyWebUiPageLoadRequestOriginNonce: (
 		request: IncomingMessage,
@@ -842,6 +844,18 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 			);
 		}
+		// 强制交接走独立请求。仅本机已核验的网页可获得转发证明，不透传下游同名头。
+		const handoverBrowserRequest =
+			!isBatch &&
+			procedurePaths.length === 1 &&
+			[
+				"runtime.requestTaskMainSessionHandover",
+				"runtime.interruptTaskMainSessionHandover",
+				"runtime.prepareTaskMainSessionHandover",
+				"runtime.getTaskMainSessionHandoverStatus",
+			].includes(procedurePaths[0]) &&
+			nonceStatus === "verified" &&
+			(await dependencies.isVerifiedBrowserForHandover?.(request));
 		const publicMainBrowserRequest = procedurePaths.some(
 			(path) =>
 				path === "workspace.listPublicMainConfirmations" || path === "workspace.decidePublicMainConfirmation",
@@ -990,6 +1004,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 						PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 					),
 					"x-kanban-workspace-id": target.workspaceId,
+					...(handoverBrowserRequest ? { [PEER_HANDOVER_BROWSER_HEADER]: "1" } : {}),
 					...(publicMainBrowserRequest ? { [PEER_PUBLIC_MAIN_BROWSER_HEADER]: "1" } : {}),
 					// 允许 Node fetch 协商 gzip/br 压缩（响应经 .text() 自动解压后再在本机改写并交给本机压缩层），显著降低大看板传输耗时。
 					...(upstreamBody === undefined ? {} : { "content-type": "application/json" }),

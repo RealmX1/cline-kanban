@@ -418,7 +418,8 @@ export class AcpTaskSessionService {
 			request.taskId,
 			request.workspaceTaskId ?? request.taskConversationSessionMetadata?.workspaceTaskId,
 		);
-		const entry = this.registry.ensureEntry(request.taskId, request.agentId);
+		const priorEntry = this.registry.getEntry(request.taskId);
+		const entry = priorEntry ?? this.registry.ensureEntry(request.taskId, request.agentId);
 		if (this.connectionRuntime.getConnection(request.taskId)) return cloneAcpSummary(entry.summary);
 		const hadPreviousStartRequest = this.latestStartRequestByTaskId.has(request.taskId);
 		const previousStartRequest = this.latestStartRequestByTaskId.get(request.taskId);
@@ -444,6 +445,35 @@ export class AcpTaskSessionService {
 		const persistedProgressSummary = request.persistedTaskSessionSummaryForProgressRestoration;
 		const priorSummary = entry.summary.sessionSystemPromptSnapshot ? entry.summary : persistedProgressSummary;
 		const shouldResumeWithoutResendingPrompt = isPriorAgentConversationResumptionRequested(request);
+		// 冷启动时旧 ACP 摘要由终端管理器水合。交接接任者在启动门禁内还需按原生身份复核，
+		// 只恢复已核对的旧归属，不提前发布新进程、代际或回合。
+		let provisionalSummary = priorEntry ? undefined : entry.summary;
+		const identity = request.observedAgentNativeConversationSessionIdentity;
+		if (
+			!priorEntry &&
+			request.beforeAgentProcessLaunch &&
+			shouldResumeWithoutResendingPrompt &&
+			persistedProgressSummary?.taskId === request.taskId &&
+			persistedProgressSummary.sessionTransport === "acp_stdio_subprocess" &&
+			persistedProgressSummary.agentId === request.agentId &&
+			persistedProgressSummary.workspacePath === request.cwd &&
+			identity?.sourceAgentId === request.agentId &&
+			persistedProgressSummary.agentNativeConversationSessionIdentity?.sourceAgentId === identity.sourceAgentId &&
+			persistedProgressSummary.agentNativeConversationSessionIdentity.nativeSessionId === identity.nativeSessionId &&
+			request.workspaceTaskId &&
+			persistedProgressSummary.taskConversationSessionMetadata?.taskConversationSessionRole === "main" &&
+			persistedProgressSummary.taskConversationSessionMetadata.workspaceTaskId === request.workspaceTaskId
+		) {
+			entry.summary = {
+				...entry.summary,
+				workspacePath: persistedProgressSummary.workspacePath,
+				agentNativeConversationSessionIdentity: persistedProgressSummary.agentNativeConversationSessionIdentity,
+				taskConversationSessionMetadata: persistedProgressSummary.taskConversationSessionMetadata,
+				taskConversationMode: persistedProgressSummary.taskConversationMode,
+			};
+			provisionalSummary = entry.summary;
+		}
+
 		const isForkingMainContext =
 			!shouldResumeWithoutResendingPrompt &&
 			Boolean(request.taskConversationSessionContextForkSourceNativeSessionId);
@@ -670,7 +700,20 @@ export class AcpTaskSessionService {
 						}
 					: undefined,
 				revalidateExistingMainSessionHandoverTargetBeforeLaunch:
-					request.revalidateExistingMainSessionHandoverTargetBeforeLaunch,
+					request.revalidateExistingMainSessionHandoverTargetBeforeLaunch
+						? async () => {
+								// 同一回调也会在进程已创建后、session/load 之前调用。只给启动前拒绝附加未启动证明。
+								try {
+									await request.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
+								} catch (error) {
+									if (hasCommittedOptimisticLaunchState) throw error;
+									throw new PreLaunchGateRejectedError(
+										error instanceof Error ? error.message : String(error),
+										{ cause: error },
+									);
+								}
+							}
+						: undefined,
 				isRuntimeSessionIncarnationCurrent: isCurrentLaunch,
 				taskId: request.taskId,
 				runtimeSessionIncarnationId,
@@ -792,6 +835,8 @@ export class AcpTaskSessionService {
 			// 启动前门禁拦截且 100% 确认未创建 ACP 子进程：未曾写入乐观消息与启动中摘要，
 			// 仅还原 latestStartRequestByTaskId 并原样重抛，不标 failed/error 也不覆盖并发改名。
 			if (error instanceof PreLaunchGateRejectedError) {
+				if (entry.summary === provisionalSummary && !hasCommittedOptimisticLaunchState)
+					this.registry.deleteEntry(request.taskId);
 				restorePreviousStartRequest();
 				throw error;
 			}
