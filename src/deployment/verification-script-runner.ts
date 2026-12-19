@@ -336,6 +336,8 @@ async function launchAndObserveVerificationScript(
 				deadlineAtEpochMs: attempt.deadlineAtEpochMs,
 				preventRedispatch: true,
 				superviseProcessGroup: true,
+				// 仅 Vitest 冻结短间隔，避免隔离验收把等待进程归属补证误判为脚本超时。
+				ownershipObservationIntervalMsForTests: 500,
 				outputTailMaxChars: RUNNING_OUTPUT_BUFFER_MAX_CHARS,
 				environment: {
 					KANBAN_RUNTIME_HOST: getKanbanRuntimeHost(),

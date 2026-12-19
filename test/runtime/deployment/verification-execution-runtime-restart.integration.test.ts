@@ -132,6 +132,7 @@ function spawnIsolatedRuntimeHost(source: string) {
 				USERPROFILE: sandbox.path,
 				CODEX_HOME: sandbox.path,
 				CODEX_SQLITE_HOME: sandbox.path,
+				VITEST: process.env.VITEST,
 				NODE_ENV: "production",
 			},
 			stdio: ["ignore", "pipe", "pipe"],
@@ -221,6 +222,12 @@ describe("独立监督跨 runtime 进程恢复", { timeout: 360_000 }, () => {
 		await writeFile(releasePath, "release");
 		const [attempt] = await listVerificationExecutionAttempts();
 		if (!attempt) throw new Error("未持久化 attempt");
+		const attemptId = attempt.verificationExecutionAttemptId;
+		const materials = await readFile(
+			join(verificationExecutionAttemptDirectory(attemptId), `launch-materials-${attemptId}.json`),
+			"utf8",
+		);
+		expect(JSON.parse(materials).ownershipObservationIntervalMsForTests).toBe(500);
 		let lastSupervisorProgress: unknown;
 		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
 			context,
