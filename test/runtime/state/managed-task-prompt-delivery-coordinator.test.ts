@@ -7,18 +7,22 @@ import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { createCodexNativePromptDeliveryJournal } from "../../../src/core/codex-native-prompt-delivery-journal";
 import { isQueuedTaskPromptDeliveryAwaitingDispatch } from "../../../src/core/queued-task-prompt-delivery-dispatch-eligibility";
 import { buildRuntimeQueuedTaskPromptDeliveryProjection } from "../../../src/core/queued-task-prompt-delivery-projection";
+import type { TaskCommandExecutionRecord } from "../../../src/core/task-command-execution-contract";
 import {
 	createPendingTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
 	recordTaskMessageTerminalDeliveryOutcome,
 	withTaskMessageInjectionLedgerLock,
 } from "../../../src/core/task-message-injection-ledger";
+import { reconcileOwnedCommandResultPromptDelivery } from "../../../src/server/owned-command-result-prompt-delivery";
 import {
 	beginManagedTaskPromptDelivery,
 	observeManagedTaskPromptDeliveryChanges,
 	reconcileManagedTaskPromptDeliveryReceipts,
+	settleManagedTaskPromptDelivery,
 	settleManagedTaskPromptDeliveryWithoutBlocking,
 } from "../../../src/state/managed-task-prompt-delivery-coordinator";
+import { findQueuedTaskPromptDeliveryHistoryRecord } from "../../../src/state/queued-task-prompt-delivery-history-archive";
 import {
 	claimNextQueuedTaskPromptDeliveryRunForDispatch,
 	computeQueuedTaskPromptDeliveryTextSha256,
@@ -66,6 +70,47 @@ afterEach(async () => {
 });
 
 describe("所有主动投递使用统一记录", () => {
+	it.each(["manual", "programmatic"] as const)("Codex 出队只为已登记的程序消息绑定原生账本（%s）", async (kind) => {
+		const terminal = {
+			getSummary: () => ({ ...summary, agentId: "codex" }),
+			submitTaskChatInputWhenReady: vi.fn(() => summary),
+		};
+		const onSettled = vi.fn();
+		const result = await sendTaskChatMessageAcrossSessionTransports(
+			{
+				getScopedTerminalManager: async () => terminal as unknown as TerminalSessionManager,
+				getScopedAcpTaskSessionService: async () =>
+					({ getSummary: () => null }) as unknown as AcpTaskSessionService,
+				loadScopedRuntimeConfig: async () => ({}) as never,
+				programmaticTerminalDeliveryReceiptPersistenceOwner: "queued_task_prompt_delivery_store",
+				programmaticInjectionLedgerTaskId: kind === "manual" ? undefined : "board-task",
+				onProgrammaticTerminalDeliverySettled: onSettled,
+			},
+			{ workspaceId: "workspace", workspacePath: "/isolated-repo" },
+			{
+				taskId: summary.taskId,
+				text: "待发送",
+				idempotencyKey: "dispatch-key",
+				source: kind === "manual" ? "kanban_prompt_queue" : "cli",
+			},
+		);
+		expect(result.ok).toBe(true);
+		expect(terminal.submitTaskChatInputWhenReady).toHaveBeenCalledOnce();
+		const options = vi.mocked(terminal.submitTaskChatInputWhenReady).mock.calls[0];
+		expect(options).toEqual([
+			summary.taskId,
+			"待发送",
+			expect.objectContaining({ idempotencyKey: "dispatch-key", onDeliveryOutcome: expect.any(Function) }),
+		]);
+		if (kind === "manual") {
+			expect(options.at(-1)).not.toHaveProperty("codexNativeDeliveryLedgerBinding");
+		} else {
+			expect(options.at(-1)).toMatchObject({
+				codexNativeDeliveryLedgerBinding: { ledgerTaskId: "board-task", idempotencyKey: "dispatch-key" },
+			});
+		}
+	});
+
 	// 4c0ba：断线的浏览器可能隔很久才用同一标识重试，那时原记录已归档。
 	it("真人消息的记录归档后，同一标识再来仍认出是同一条，不再登记也不再排队", async () => {
 		const registration = {
@@ -143,6 +188,139 @@ describe("所有主动投递使用统一记录", () => {
 				terminalDeliveryReceipt: { status: "delivery_failed", reason: "cancelled_before_delivery", failureNote },
 			},
 		});
+	});
+
+	it.each([
+		["matched", "codex_native_prompt_delivery_unconfirmed"],
+		["other_session", "codex_native_prompt_delivery_unconfirmed"],
+		["wrong_source", "codex_native_prompt_delivery_unconfirmed"],
+		["archived", "codex_native_prompt_delivery_unconfirmed"],
+		["archived_timeout", "terminal_prompt_readiness_timeout"],
+		["archived_superseded", "superseded_by_later_delivery"],
+		["session_ended", "session_ended_before_delivery"],
+	] as const)("Codex 工具结果可凭已核验的原生证据恢复 Queue（%s）", async (scenario, reason) => {
+		const workspaceId = "workspace";
+		const resultId = "tool-result";
+		const taskId = "board-task";
+		const nativeSessionId = "tool-thread";
+		const { entry, handle } = await beginManagedTaskPromptDelivery({
+			workspaceId,
+			taskId: summary.taskId,
+			workspaceTaskId: taskId,
+			text: "工具结果",
+			origin: { messageType: "programmatic_injection" },
+			idempotencyKey: resultId,
+			deliveryRequestId: resultId,
+			injectionLedgerTaskId: taskId,
+			summary: {
+				...summary,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "codex",
+					nativeSessionId: scenario === "other_session" ? "different" : nativeSessionId,
+					transcriptPath: null,
+					observedAt: 1,
+				},
+			},
+		});
+		const ledgerPath = getTaskMessageInjectionLedgerPath(join(isolatedRuntimeHome.path, "workspaces", workspaceId));
+		const record = createPendingTaskMessageInjectionRecord({
+			taskId,
+			attemptId: entry.taskId,
+			source: "owned_command_execution_result",
+			idempotencyKey: resultId,
+			promptSha256: computeQueuedTaskPromptDeliveryTextSha256(entry.text),
+			nowIso: new Date().toISOString(),
+		});
+		await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({ records: [record], result: null }));
+		const journal = createCodexNativePromptDeliveryJournal({
+			ledgerPath,
+			ledgerTaskId: taskId,
+			idempotencyKey: resultId,
+		});
+		await journal.prepare({
+			workspaceId,
+			conversationSessionId: entry.taskId,
+			nativeSessionId,
+			workingDirectoryPath: "/isolated-repo",
+			clientUserMessageId: "tool-client",
+			text: entry.text,
+		});
+		const fail = async () => {
+			await handle.settle({ status: "delivery_failed", reason });
+			await recordTaskMessageTerminalDeliveryOutcome({
+				ledgerPath,
+				taskId,
+				idempotencyKey: resultId,
+				status: "delivery_failed",
+				failureReason: reason,
+				nowIso: new Date().toISOString(),
+			});
+		};
+		if (scenario === "archived_timeout") await fail();
+		await journal.recordRequestIntent(null, "kanban_toolclient");
+		await journal.recordRequestInvoked();
+		if (scenario !== "archived_timeout") await fail();
+		const archive = scenario.startsWith("archived");
+		if (archive) {
+			await mutateWorkspaceQueuedTaskPromptDeliveries(workspaceId, {
+				kind: "dismiss_settled_queued_prompt_delivery",
+				taskId: entry.taskId,
+				queueEntryId: resultId,
+			});
+			if (scenario !== "archived") {
+				// 仅凭一般的送达回执不能覆盖超时或取代。
+				expect(
+					await settleManagedTaskPromptDelivery({
+						workspaceId,
+						taskId: entry.taskId,
+						deliveryId: resultId,
+						expectedRegisteredEntry: entry,
+						receipt: { status: "delivered_and_submit_confirmed", reason: null },
+					}),
+				).toBe(false);
+			}
+		}
+		await journal.recordToolOutputAcceptance?.("kanban_toolclient", "turn", "item");
+		if (archive) {
+			const execution = {
+				taskId,
+				workspaceId,
+				originatingNativeSessionId: nativeSessionId,
+				originatingConversationSessionId: entry.taskId,
+				worktreeIdentity: { realPath: summary.workspacePath },
+				resultDelivery: {
+					text: entry.text,
+					textSha256: record.prompt_sha256,
+					resultId,
+					state: "submission_unknown",
+				},
+			} as TaskCommandExecutionRecord;
+			expect(await reconcileOwnedCommandResultPromptDelivery(execution, () => null)).toBe("native_accepted");
+			const archived = await findQueuedTaskPromptDeliveryHistoryRecord(workspaceId, entry.taskId, resultId);
+			expect(archived?.entry.deliveryState).toBe("settled_delivered");
+			expect(archived?.entry.managedDelivery?.previousUnconfirmedTerminalDeliveryReceipt?.reason).toBe(reason);
+			expect(
+				(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[entry.taskId] ?? [],
+			).toHaveLength(0);
+			return;
+		}
+		if (scenario === "wrong_source") {
+			await withTaskMessageInjectionLedgerLock(ledgerPath, async (records) => ({
+				records: records.map((r) => ({ ...r, source: "cli" })),
+				result: null,
+			}));
+		}
+		const snapshot = await reconcileManagedTaskPromptDeliveryReceipts(
+			workspaceId,
+			await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId),
+		);
+		const [settled] = snapshot.entriesByTaskId[entry.taskId];
+		const accepted = scenario === "matched" || scenario === "session_ended";
+		expect(settled.deliveryState).toBe(accepted ? "settled_delivered" : "settled_failed");
+		if (accepted) {
+			expect(settled.managedDelivery?.previousUnconfirmedTerminalDeliveryReceipt?.reason).toBe(reason);
+			expect(settled.managedDelivery?.terminalDeliveryReceipt?.codexNativePromptDeliveryEvidence).toBeUndefined();
+		}
 	});
 
 	it.each(["matching", "queue_receipt_missing", "different_native_session"] as const)(

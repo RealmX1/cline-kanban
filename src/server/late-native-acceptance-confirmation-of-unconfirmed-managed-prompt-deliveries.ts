@@ -14,6 +14,7 @@ import {
 	selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance,
 } from "../core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
 import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
+import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../core/submitted-prompt-text-receipt-equality";
 import {
 	findTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
@@ -25,6 +26,7 @@ import {
 	MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
 	settleManagedTaskPromptDelivery,
 } from "../state/managed-task-prompt-delivery-coordinator";
+import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
 import { readLateClaudeInboxAcceptance } from "../terminal/claude-inbox-delivery";
@@ -34,6 +36,63 @@ function injectionReference(entry: QueuedTaskPromptDeliveryEntry) {
 	return link
 		? { taskId: link.injectionLedgerTaskId ?? entry.taskId, idempotencyKey: link.injectionLedgerIdempotencyKey }
 		: entry.managedDelivery?.injectionLedgerReference;
+}
+
+// Claude 的普通输入没有投递 ID。即使只有一个失败候选，已确认或仍在途的同文投递也可能拥有该事件。
+// 只在发现可补证的事件后检查，不在每次转录更新时读取归档。
+export async function canAttributeLateClaudeInput(
+	workspaceId: string,
+	entry: QueuedTaskPromptDeliveryEntry,
+	acceptedAtMs: number,
+): Promise<boolean> {
+	const link = injectionReference(entry);
+	const budget = MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS;
+	const hot = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[entry.taskId] ?? [];
+	const competes = (other: QueuedTaskPromptDeliveryEntry) => {
+		if (other.queueEntryId === entry.queueEntryId || !other.deliveryAttemptCount) return false;
+		const target = other.managedDelivery?.targetNativeSessionId;
+		const incarnation =
+			other.managedDelivery?.targetRuntimeSessionIncarnationId ?? other.claimedForSessionIncarnationId;
+		const expected = entry.managedDelivery;
+		if (target && expected?.targetNativeSessionId && target !== expected.targetNativeSessionId) return false;
+		if (
+			incarnation &&
+			expected?.targetRuntimeSessionIncarnationId &&
+			incarnation !== expected.targetRuntimeSessionIncarnationId
+		)
+			return false;
+		return (
+			(other.lastAttemptedAt ?? other.enqueuedAt) <= acceptedAtMs &&
+			(other.settledAt === null || other.settledAt + budget >= acceptedAtMs) &&
+			areSubmittedPromptTextsEqualForReceiptConfirmation(other.text, entry.text, { agentId: "claude" })
+		);
+	};
+	if (hot.some(competes)) return false;
+	const history = await readQueuedTaskPromptDeliveryHistoryPage({ workspaceId, taskId: entry.taskId, limit: 256 });
+	if (
+		history.records.some(({ entry: archived }) => competes(archived)) ||
+		(history.nextCursor && history.nextCursor.beforeSettledAt + budget >= acceptedAtMs)
+	)
+		return false;
+	const records = await readTaskMessageInjectionLedger(
+		getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceId)),
+	);
+	const digest = createHash("sha256").update(entry.text).digest("hex");
+	if (link) {
+		const record = findTaskMessageInjectionRecord(records, link.taskId, link.idempotencyKey);
+		// inbox 收件必须有 peer 身份，真人同文永远不能代领。
+		if (!record || record.claude_inbox_delivery || record.prompt_sha256 !== digest) return false;
+	}
+	return !records.some(
+		(other) =>
+			other.task_id === (link?.taskId ?? entry.workspaceTaskId ?? entry.taskId) &&
+			(other.attempt_id == null || other.attempt_id === entry.taskId) &&
+			other.idempotency_key !== link?.idempotencyKey &&
+			other.prompt_sha256 === digest &&
+			Date.parse(other.created_at) <= acceptedAtMs &&
+			(other.terminal_delivery_status === "accepted_pending_submit_confirmation" ||
+				Date.parse(other.terminal_delivery_status_updated_at) + budget >= acceptedAtMs),
+	);
 }
 
 // 暂扣后用户放行时，原生 peer 可能晚于实时确认窗口。只接受同代、原发送者的带标识记录。
@@ -198,20 +257,14 @@ export async function confirmUnconfirmedManagedPromptDeliveryFromLateNativeAccep
 		MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS,
 	);
 	if (!entry || (input.expectedDeliveryId && input.expectedDeliveryId !== entry.queueEntryId)) return null;
-	const link = injectionReference(entry);
-	if (link && input.agentId === "claude") {
-		const records = await readTaskMessageInjectionLedger(
-			getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(input.workspaceId)),
-		);
-		// inbox 收件必须有 peer 身份，真人同文永远不能代领。
-		const record = findTaskMessageInjectionRecord(records, link.taskId, link.idempotencyKey);
-		if (!record || record.claude_inbox_delivery) return null;
-	}
+	if (input.agentId === "claude" && !(await canAttributeLateClaudeInput(input.workspaceId, entry, input.acceptedAtMs)))
+		return null;
 	if (input.mayAttribute && !input.mayAttribute()) return null;
 	const changed = await settleManagedTaskPromptDelivery({
 		workspaceId: input.workspaceId,
 		taskId: input.conversationSessionId,
 		deliveryId: entry.queueEntryId,
+		acceptedAtEpochMs: input.acceptedAtMs,
 		receipt: {
 			status:
 				input.acceptedNativeAgentTurnIsInProgress === true

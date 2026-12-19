@@ -2190,10 +2190,21 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				warn: deps.warn,
 			});
 		},
-		reconcileDelivery: (record) =>
-			reconcileOwnedCommandResultPromptDelivery(record, (sessionId) =>
-				findRuntimeSessionSummary(record.workspaceId, sessionId),
-			),
+		reconcileDelivery: (record) => {
+			const manager = deps.workspaceRegistry.getTerminalManagerForWorkspace(record.workspaceId);
+			const sessionId = record.originatingConversationSessionId;
+			return reconcileOwnedCommandResultPromptDelivery(
+				record,
+				(id) => findRuntimeSessionSummary(record.workspaceId, id),
+				{
+					mayAttribute: (eventId) =>
+						manager?.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(sessionId, eventId) ===
+						false,
+					remember: (eventId) =>
+						manager?.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(sessionId, eventId),
+				},
+			);
+		},
 		readReadinessTimeoutObservedAtEpochMs: readOwnedCommandResultReadinessTimeoutObservedAtEpochMs,
 		readDeliveryRecoveryEvidenceSha256: async (record, purpose) => {
 			const summary = findRuntimeSessionSummary(record.workspaceId, record.originatingConversationSessionId);

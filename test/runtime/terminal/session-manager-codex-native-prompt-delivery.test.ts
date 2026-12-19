@@ -6,6 +6,7 @@ import { AcpTaskSessionService } from "../../../src/acp-client-session/acp-task-
 import { USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET } from "../../../src/config/user-interface-preferences-shared-across-browser-origins";
 import { runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
 import * as nativeDeliveryJournal from "../../../src/core/codex-native-prompt-delivery-journal";
+import { mergeSummaryWithFacets } from "../../../src/core/session-activity";
 import {
 	getTaskMessageInjectionLedgerPath,
 	readTaskMessageInjectionLedger,
@@ -131,6 +132,74 @@ function installSession(manager: TerminalSessionManager, draft = "HUMAN_DRAFT") 
 }
 
 describe("session manager 的 Codex 原生投递", () => {
+	it.each(["running", "completed", "history", "prior_handoff", "handoff", "modal", "another_owner"] as const)(
+		"工具结果只为本次新发解除守卫，独立判定是否仍在运行（%s）",
+		async (scenario) => {
+			const manager = new TerminalSessionManager({
+				deliverCodexNativePromptWithoutChangingComposer: async (input) => {
+					expect(input.ownedCommandResult).toBe(true);
+					const handoff = () => {
+						entry.summary.lastAgentConversationUserHandoffObservation = {
+							observedAtMs: Date.now(),
+							turnSequence: 1,
+							signalConfidence: "harness_turn_complete",
+						};
+					};
+					if (scenario !== "history") {
+						await input.onRequestAttempted();
+						if (scenario === "prior_handoff") handoff();
+						expect(input.mayInvokeNativeTurnStartRequest?.()).toBe(true);
+					}
+					if (scenario === "modal") {
+						entry.summary = mergeSummaryWithFacets(entry.summary, {
+							turnOwner: "user",
+							liveness: "live",
+							userTurnKind: "question",
+						});
+					}
+					if (scenario === "handoff") handoff();
+					return {
+						status: "tool_output_confirmed",
+						nativeTurnId: "turn",
+						nativeItemId: "item",
+						currentTurnInProgress: scenario !== "completed",
+					};
+				},
+			});
+			const { entry, active, write } = installSession(manager);
+			active.suppressSubstantiveOutputUntilContinues = true;
+			entry.summary.restorationContinuationGuardState =
+				"restored_agent_conversation_waiting_for_explicit_user_input";
+			if (scenario === "another_owner") {
+				entry.summary.awaitingDispatchedBackgroundWork = {
+					sinceMs: Date.now(),
+					owningCommandExecutionIds: ["owner", "another"],
+				};
+			}
+			const outcome = vi.fn();
+			manager.submitTaskChatInputWhenReady("conversation-1", "本次执行结果", {
+				owningCommandExecutionId: "owner",
+				validateBeforeTerminalWrite: async () => {},
+				onDeliveryOutcome: outcome,
+			});
+			await vi.advanceTimersByTimeAsync(1_500);
+			const summary = manager.getSummary("conversation-1");
+			expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ status: "delivered_and_submit_confirmed" }));
+			expect(summary?.restorationContinuationGuardState).toBe(
+				scenario === "history" ? "restored_agent_conversation_waiting_for_explicit_user_input" : "inactive",
+			);
+			expect(active.suppressSubstantiveOutputUntilContinues).toBe(scenario === "history");
+			expect(summary?.agentConversationPromptSubmissionAcceptance?.status).not.toBe("accepted");
+			if (scenario === "modal") expect(summary?.userTurnKind).toBe("question");
+			if (scenario === "another_owner") {
+				expect(summary?.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds).toEqual(["another"]);
+			}
+			const running = scenario === "running" || scenario === "another_owner" || scenario === "prior_handoff";
+			expect(summary?.turnOwner).toBe(running ? "agent" : "user");
+			expect(write).not.toHaveBeenCalled();
+		},
+	);
+
 	it.each([
 		"two_owned_results",
 		"timeout_then_restart",
@@ -517,6 +586,8 @@ describe("session manager 的 Codex 原生投递", () => {
 		const manager = new TerminalSessionManager({
 			deliverCodexNativePromptWithoutChangingComposer: async (input) => {
 				await nativePreparation;
+				expect(input.clientUserMessageIdIsFresh).toBe(true);
+				expect(input.deliveryJournal).toBeUndefined();
 				if (!(await input.beforeSubmit())) return { status: "cancelled" };
 				nativeWrite();
 				return {

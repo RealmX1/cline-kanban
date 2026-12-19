@@ -2359,18 +2359,24 @@ function hashPrompt(prompt: string): string {
 	return createHash("sha256").update(prompt, "utf8").digest("hex");
 }
 
-export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
+function resolveTaskMessageNativeAcceptance(
+	record: TaskMessageInjectionRecord,
+): TaskMessageCommandResult["native_acceptance"] {
 	const operation = record.codex_native_prompt_delivery_operation;
 	const accepted = operation?.sendPhase === "native_accepted" ? operation : null;
 	const nativeUser = record.codex_native_prompt_delivery_evidence ?? accepted?.historicalAcceptanceEvidence;
 	// 保留原终态。补证已成立时同时给出原生接受事实，不再建议检查后重投。
-	const nativeAcceptance: TaskMessageCommandResult["native_acceptance"] = record.claude_inbox_delivery?.nativeEventId
+	return record.claude_inbox_delivery?.nativeEventId
 		? { channel: "claude_inbox", native_event_id: record.claude_inbox_delivery.nativeEventId }
 		: accepted?.ownedToolOutput?.accepted
 			? { channel: "codex_tool_output", native_event_id: accepted.ownedToolOutput.accepted.nativeItemId }
 			: nativeUser
 				? { channel: "codex_turn_start", native_event_id: nativeUser.nativeUserMessageId }
 				: undefined;
+}
+
+export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
+	const nativeAcceptance = resolveTaskMessageNativeAcceptance(record);
 	return {
 		...(nativeAcceptance ? { native_acceptance: nativeAcceptance } : {}),
 		ok: true,
@@ -2975,6 +2981,7 @@ interface TaskMessageCancelCommandResult extends JsonRecord {
 	task_id: string;
 	idempotency_key: string;
 	cancel_result: TaskMessageCancelResultValue;
+	native_acceptance?: TaskMessageCommandResult["native_acceptance"];
 	terminal_delivery_status: TaskMessageTerminalDeliveryStatus;
 	terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
 	submission_may_have_started?: true;
@@ -3080,16 +3087,20 @@ export function buildTaskMessageCancelResult(input: {
 	runtimeCancelResult: RuntimeTaskChatDeliveryCancelResult | null;
 }): TaskMessageCancelCommandResult {
 	const { record } = input;
+	const nativeAcceptance = resolveTaskMessageNativeAcceptance(record);
 	return {
 		ok: true,
 		task_id: record.task_id,
 		idempotency_key: record.idempotency_key,
-		cancel_result: resolveTaskMessageCancelResultValue(record, input.runtimeCancelResult),
+		cancel_result: nativeAcceptance
+			? "already_delivered"
+			: resolveTaskMessageCancelResultValue(record, input.runtimeCancelResult),
+		...(nativeAcceptance ? { native_acceptance: nativeAcceptance } : {}),
 		terminal_delivery_status: record.terminal_delivery_status,
 		...(record.terminal_delivery_failure_reason
 			? { terminal_delivery_failure_reason: record.terminal_delivery_failure_reason }
 			: {}),
-		...(isTaskMessageInjectionRecordPossiblyDelivered(record)
+		...(!nativeAcceptance && isTaskMessageInjectionRecordPossiblyDelivered(record)
 			? {
 					submission_may_have_started: true as const,
 					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
