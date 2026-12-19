@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { readAppendedCompleteJsonLines } from "agent-conversation-exploration-thread-graph/harness-claude-code";
 import { z } from "zod";
 import { withRunningCodexAppServerControlSocketConnection } from "../codex-native-session-protocol/codex-app-server-request-connection";
@@ -27,6 +27,7 @@ import {
 	parseTranscriptJsonRecord,
 	readBoundedJsonLines,
 	readCompleteJsonLinesBackwards,
+	splitCompleteJsonLines,
 } from "./bounded-agent-transcript-reader";
 import {
 	type CodexCurrentNativeTurnToolActivityReadCursor,
@@ -139,6 +140,48 @@ export interface ReadNativeAgentConversationActivityInput {
 
 function rememberEventIds(ids: Iterable<string>): string[] {
 	return [...new Set(ids)].slice(-MAX_REMEMBERED_NATIVE_ACTIVITY_EVENT_IDS);
+}
+
+// Claude 工具结果会超过单次解析窗口。跨过超长行时只找换行，不拼接或解析大正文，
+// 每轮最多扫描 8 MiB。上一个字节即行边界证据，自动续跑只保存偏移也能安全继续。
+async function readClaudeActivityLines(path: string, offset: number, size: number, signal?: AbortSignal) {
+	const budget = MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES;
+	let completeLines: string[] = [];
+	let nextByteOffset = offset;
+	if (offset < size) {
+		const file = await open(path, "r");
+		try {
+			const buffer = Buffer.allocUnsafe(Math.min(budget, size - offset) + 1);
+			const scanLimit = Math.min(size, offset + 8 * 1024 * 1024);
+			while (nextByteOffset < scanLimit) {
+				signal?.throwIfAborted();
+				const prefix = nextByteOffset > 0 ? 1 : 0;
+				const length = Math.min(budget, scanLimit - nextByteOffset);
+				const { bytesRead } = await file.read(buffer, 0, length + prefix, nextByteOffset - prefix);
+				if (bytesRead < length + prefix) return null;
+				const bytes = buffer.subarray(prefix, bytesRead);
+				const skipping = prefix > 0 && buffer[0] !== 0x0a;
+				const end = bytes.lastIndexOf(0x0a);
+				if (end >= 0) {
+					const start = skipping ? bytes.indexOf(0x0a) + 1 : 0;
+					completeLines = splitCompleteJsonLines(bytes.subarray(start, end + 1), "file_start");
+					nextByteOffset += end + 1;
+					break;
+				}
+				// 正常半行留在行首等下次追加，绝不把超长行尾部误当成新的输入。
+				if (!skipping && length < budget) break;
+				nextByteOffset += length;
+			}
+		} finally {
+			await file.close();
+		}
+	}
+	return {
+		completeLines,
+		nextByteOffset,
+		appendedBytesRemainBeyondIncrementalReadBudget:
+			nextByteOffset < size && (nextByteOffset > offset || size - offset > budget),
+	};
 }
 
 export async function readExactNativeTranscriptActivity(
@@ -307,14 +350,18 @@ export async function readExactNativeTranscriptActivity(
 				: {}),
 		};
 	}
-	const appended = await readAppendedCompleteJsonLines(
-		path,
-		cursor.nextByteOffset,
-		MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES,
-	);
-	if (appended.fileWasTruncated) return null;
+	const appended =
+		identity.sourceAgentId === "claude"
+			? await readClaudeActivityLines(path, cursor.nextByteOffset, metadata.size, input.signal)
+			: await readAppendedCompleteJsonLines(
+					path,
+					cursor.nextByteOffset,
+					MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES,
+				);
+	if (!appended || ("fileWasTruncated" in appended && appended.fileWasTruncated)) return null;
 	const latestMetadata = await stat(path);
-	if (`${latestMetadata.dev}:${latestMetadata.ino}` !== fileIdentity) return null;
+	if (`${latestMetadata.dev}:${latestMetadata.ino}` !== fileIdentity || latestMetadata.size < appended.nextByteOffset)
+		return null;
 	if (
 		identity.sourceAgentId === "antigravity" &&
 		appended.appendedBytesRemainBeyondIncrementalReadBudget &&

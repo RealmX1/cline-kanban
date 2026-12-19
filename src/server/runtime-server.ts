@@ -2015,7 +2015,6 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		getScopedAcpTaskSessionService,
 		peekScopedTerminalManager: (scope) => deps.workspaceRegistry.getTerminalManagerForWorkspace(scope.workspaceId),
 		peekScopedAcpTaskSessionService: (scope) => acpTaskSessionServiceByWorkspaceId.get(scope.workspaceId) ?? null,
-		getLocalInstanceDisplayName: () => persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
 		resolveInteractiveShellCommand: deps.resolveInteractiveShellCommand,
 		runCommand: deps.runCommand,
 		broadcastTaskChatCleared: deps.runtimeStateHub.broadcastTaskChatCleared,

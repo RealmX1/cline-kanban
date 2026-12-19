@@ -337,7 +337,33 @@ function BackgroundExecutionCard({
 	execution: RuntimeProjectedTaskCommandExecution;
 	nowMs: number;
 }) {
-	const isRevoked = execution.revokedAtEpochMs !== null;
+	const cancelled = execution.revokedAtEpochMs !== null || execution.businessDisposition === "cancelled";
+	const delivery = execution.resultDelivery;
+	const receiptLabel = !delivery
+		? null
+		: delivery.state === "native_accepted"
+			? "已确认接收"
+			: delivery.awaitingTransportReceipt
+				? "等待接收回执"
+				: delivery.state === "submission_unknown"
+					? "接收未确认"
+					: "尚未提交";
+	const launchLabel = {
+		registered: "已登记",
+		launching: "正在启动",
+		running: "执行中",
+		exited: "进程已退出",
+		unknown: "启动状态未知",
+	}[execution.launchState];
+	const statusLabel = cancelled
+		? "已取消"
+		: execution.businessDisposition === "agent_review_ready"
+			? "结果已就绪"
+			: execution.businessDisposition === "machine_evidence_pending"
+				? "等待机器证据"
+				: execution.businessDisposition === "agent_judgment_required"
+					? "等待 Agent 决策"
+					: launchLabel;
 	const hasRetryInfo =
 		execution.retry.attemptsUsed > 0 ||
 		execution.retry.maxAttempts !== null ||
@@ -352,35 +378,28 @@ function BackgroundExecutionCard({
 			<div className="flex flex-wrap items-center justify-between gap-1.5">
 				<div className="flex min-w-0 items-center gap-1.5">
 					<span className="truncate font-medium text-text-primary">{execution.label}</span>
-					<span className="rounded bg-surface-3 px-1 py-0.5 text-[10px] text-text-secondary">
-						{execution.targetDeviceLabel ?? "设备未知"}
-					</span>
-				</div>
-				<div className="flex items-center gap-1 text-[10px]">
-					{isRevoked ? (
-						<span className="rounded bg-status-red/15 px-1.5 py-0.5 text-status-red">已撤销</span>
-					) : (
-						<span className="rounded bg-surface-3 px-1.5 py-0.5 text-text-secondary">
-							{execution.launchState}
-						</span>
-					)}
-					{execution.businessDisposition ? (
-						<span className="rounded bg-status-purple/15 px-1.5 py-0.5 text-status-purple">
-							{execution.businessDisposition}
+					{execution.targetDeviceLabel ? (
+						<span className="rounded bg-surface-3 px-1 py-0.5 text-[10px] text-text-secondary">
+							{execution.targetDeviceLabel}
 						</span>
 					) : null}
 				</div>
+				<span className="rounded bg-surface-3 px-1.5 py-0.5 text-[10px] text-text-secondary">{statusLabel}</span>
 			</div>
 
 			<dl className="mt-1.5 grid grid-cols-1 gap-x-3 gap-y-1 text-[11px] sm:grid-cols-2">
-				<div className="flex gap-1">
-					<dt className="shrink-0 text-text-tertiary">阶段：</dt>
-					<dd className="min-w-0 break-words text-text-primary">{execution.stage ?? "未知"}</dd>
-				</div>
-				<div className="flex gap-1">
-					<dt className="shrink-0 text-text-tertiary">等待对象：</dt>
-					<dd className="min-w-0 break-words text-text-secondary">{execution.waitingOn ?? "未知 / 无"}</dd>
-				</div>
+				{!cancelled && execution.stage !== statusLabel ? (
+					<div className="flex gap-1">
+						<dt className="shrink-0 text-text-tertiary">阶段：</dt>
+						<dd className="min-w-0 break-words text-text-primary">{execution.stage ?? "未知"}</dd>
+					</div>
+				) : null}
+				{!cancelled && execution.waitingOn ? (
+					<div className="flex gap-1">
+						<dt className="shrink-0 text-text-tertiary">等待对象：</dt>
+						<dd className="min-w-0 break-words text-text-secondary">{execution.waitingOn}</dd>
+					</div>
+				) : null}
 				<div className="flex gap-1">
 					<dt className="shrink-0 text-text-tertiary">开始 / 真实进展：</dt>
 					<dd className="min-w-0 text-text-secondary">
@@ -400,7 +419,7 @@ function BackgroundExecutionCard({
 				</div>
 			</dl>
 
-			{execution.blockingReason ? (
+			{!cancelled && execution.blockingReason ? (
 				<div className="mt-1.5 flex items-start gap-1 rounded bg-status-red/10 px-2 py-1 text-[11px] text-status-red">
 					<ShieldAlert size={12} className="mt-0.5 shrink-0" />
 					<span className="break-words">阻塞原因：{execution.blockingReason}</span>
@@ -418,13 +437,17 @@ function BackgroundExecutionCard({
 			) : null}
 
 			<div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-				<span className="text-text-secondary">
-					<span className="text-text-tertiary">下一步：</span>
-					{execution.nextStep ?? "未知"}
-				</span>
-				{execution.resultDelivery ? (
-					<span className="text-text-tertiary">
-						交回：{execution.resultDelivery.state}（尝试 {execution.resultDelivery.attemptCount}）
+				{execution.nextStep && execution.activity !== "history" ? (
+					<span className="text-text-secondary">
+						<span className="text-text-tertiary">下一步：</span>
+						{execution.nextStep}
+					</span>
+				) : null}
+				{delivery && !cancelled ? (
+					<span
+						className={execution.activity === "waiting_for_result" ? "text-status-orange" : "text-text-tertiary"}
+					>
+						结果通知：{receiptLabel}（尝试 {delivery.attemptCount} 次）
 					</span>
 				) : null}
 			</div>
@@ -622,6 +645,9 @@ export function TaskLongRunningProgressContent({
 	const nativePlan = snapshot.nativePlan;
 	const nativeCompletedCount = nativePlan.entries.filter((entry) => entry.status === "completed").length;
 	const evidence = snapshot.verifiedEvidence;
+	const currentExecutions = snapshot.backgroundExecutions.filter((exec) => exec.activity !== "history");
+	const history = snapshot.backgroundExecutions.filter((exec) => exec.activity === "history");
+	const waitingCount = currentExecutions.filter((exec) => exec.activity === "waiting_for_result").length;
 	const hasAnyEvidence =
 		evidence.pdvItems.length > 0 ||
 		evidence.externalWorkflow !== null ||
@@ -861,10 +887,23 @@ export function TaskLongRunningProgressContent({
 							<div className="flex items-center gap-1.5 text-[11px] font-semibold text-text-secondary">
 								<FolderGit2 size={12} />
 								<span>所属后台命令执行（{snapshot.backgroundExecutions.length}）</span>
+								{waitingCount > 0 ? (
+									<span className="text-status-orange">{waitingCount} 项等待结果接续</span>
+								) : null}
 							</div>
-							{snapshot.backgroundExecutions.map((exec) => (
+							{currentExecutions.map((exec) => (
 								<BackgroundExecutionCard key={exec.executionId} execution={exec} nowMs={nowMs} />
 							))}
+							{history.length > 0 ? (
+								<details className="space-y-1.5">
+									<summary className="cursor-pointer text-[11px] text-text-secondary">
+										历史执行（{history.length}）
+									</summary>
+									{history.map((exec) => (
+										<BackgroundExecutionCard key={exec.executionId} execution={exec} nowMs={nowMs} />
+									))}
+								</details>
+							) : null}
 						</div>
 					) : null}
 				</section>

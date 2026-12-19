@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { extractClaudeTodoWriteEntriesFromHookPayload } from "../../src/commands/hooks";
 import type {
 	RuntimeBoardData,
@@ -20,6 +20,7 @@ import {
 	resolveNativePlanSnapshotForDisplay,
 } from "../../src/core/task-long-running-progress-projection";
 import { buildTaskLongRunningProgressSnapshot } from "../../src/server/task-long-running-progress-aggregator";
+import * as executionStore from "../../src/task-command-execution/task-command-execution-store";
 import {
 	readCodexRolloutLatestNativePlanResult,
 	readCodexRolloutLatestNativePlanSnapshot,
@@ -408,6 +409,173 @@ describe("task-long-running-progress-projection", () => {
 		}
 	});
 
+	it("只统计停轮后还在等待的三份结果，保留全部记录且不把退出码和本机名解释为候选与设备", async () => {
+		const board: RuntimeBoardData = {
+			columns: [
+				{
+					id: "in_progress",
+					title: "In Progress",
+					cards: [
+						{
+							id: "ca6d3",
+							title: "单机验证",
+							prompt: "test",
+							startInPlanMode: false,
+							baseRef: "main",
+							createdAt: 1000,
+							updatedAt: 2000,
+						},
+					],
+				},
+			],
+		};
+		const records = Array.from({ length: 8 }, (_, index) =>
+			makeBaseCommandExecution({
+				executionId: `11111111-1111-4111-8111-11111111111${index}`,
+				businessDisposition: index === 7 ? "cancelled" : "agent_review_ready",
+				progress: index === 6 ? { build: "0" } : null,
+				revokedAtEpochMs: index === 7 ? 20000 : null,
+				resultDelivery:
+					index === 7
+						? null
+						: {
+								stage: "final_agent_review",
+								producerNoticeId: null,
+								resultId: String(index),
+								text: "通知",
+								textSha256: "hash",
+								state:
+									index === 6 ? "native_accepted" : index === 0 ? "known_not_submitted" : "submission_unknown",
+								attemptCount: 1,
+								attemptId: null,
+								awaitingTransportReceipt: false,
+								lastPreflightFailureEvidenceSha256: null,
+								unchangedPreflightRetryCount: 0,
+								retryPreflightNotBeforeEpochMs: null,
+								reconciliationAttemptCount: 2,
+								lastReconciliationEvidenceSha256: null,
+								nextReconciliationAtEpochMs: null,
+								nativeReceipt: index === 1 ? { reason: "submit_confirmation_budget_exhausted" } : null,
+							},
+			}),
+		);
+		const summary = makeBaseSummary({
+			agentResponseGenerationTurnSequence: 5,
+			awaitingDispatchedBackgroundWork: {
+				sinceMs: 10000,
+				owningCommandExecutionIds: records.slice(0, 3).map((r) => r.executionId),
+			},
+			parkedMainAgentTurnCompletion: { runtimeSessionIncarnationId: "inc-1", turnSequence: 5, observedAtMs: 25000 },
+		});
+		const read = vi.spyOn(executionStore, "readTaskCommandExecutionsForObservation").mockResolvedValue(records);
+		try {
+			const snapshot = await buildTaskLongRunningProgressSnapshot({
+				workspaceId: "non-existent-test-ws-id",
+				board,
+				summary,
+				taskId: "ca6d3",
+			});
+			expect(snapshot?.parallelDevices).toEqual([]);
+			expect(snapshot?.digest).toMatchObject({ bg: 3, dv: 0 });
+			expect(snapshot?.liveStatus.waitingOn).toBe("结果通知接收确认超时");
+			expect(snapshot?.backgroundExecutions.map((exec) => exec.activity)).toEqual([
+				"waiting_for_result",
+				"waiting_for_result",
+				"waiting_for_result",
+				"history",
+				"history",
+				"history",
+				"history",
+				"history",
+			]);
+			expect(snapshot?.backgroundExecutions[6]?.versionOrSummary).toBeNull();
+			expect(snapshot?.backgroundExecutions[7]).toMatchObject({ stage: "已取消", blockingReason: null });
+			expect(projectTaskCommandExecutionProgress(makeBaseCommandExecution({ ...records[0] })).activity).toBe(
+				"active",
+			);
+			expect(
+				projectTaskCommandExecutionProgress(
+					makeBaseCommandExecution({ ...records[6], businessDisposition: "agent_judgment_required" }),
+				).activity,
+			).toBe("history");
+			const legacy = projectTaskCommandExecutionProgress(makeBaseCommandExecution());
+			expect(
+				buildTaskLongRunningProgressDigest({ backgroundExecutions: [{ ...legacy, activity: undefined }] }).bg,
+			).toBe(1);
+			read.mockResolvedValue([
+				makeBaseCommandExecution({
+					...records[0],
+					businessDisposition: null,
+					launchState: "exited",
+					resultDelivery: null,
+					progress: { targetDeviceLabel: "out" },
+				}),
+				makeBaseCommandExecution({
+					...records[1],
+					businessDisposition: "agent_judgment_required",
+					progress: { structuredProgressSnapshot: { targetDeviceLabel: "wait", blockingReason: "需核对" } },
+				}),
+			]);
+			const pending = await buildTaskLongRunningProgressSnapshot({
+				workspaceId: "non-existent-test-ws-id",
+				board,
+				summary,
+				taskId: "ca6d3",
+			});
+			expect(pending?.parallelDevices).toMatchObject([{ status: "unknown" }, { status: "blocked" }]);
+			expect(pending?.backgroundExecutions.map((item) => item.activity)).toEqual([
+				"waiting_for_evidence",
+				"waiting_for_result",
+			]);
+			expect(pending?.digest).toMatchObject({ bg: 2, s: "blocked", u: true });
+			expect(pending?.liveStatus.blockingReason).toBe("需核对");
+			const request = { workspaceId: "non-existent-test-ws-id", board, summary, taskId: "ca6d3" };
+			const unsent = makeBaseCommandExecution({
+				...records[0],
+				executionId: "other",
+				progress: { targetDeviceLabel: "peer" },
+			});
+			read.mockResolvedValue([
+				unsent,
+				makeBaseCommandExecution({ ...records[2] }),
+				makeBaseCommandExecution({ ...records[1] }),
+			]);
+			const mixed = await buildTaskLongRunningProgressSnapshot(request);
+			expect(mixed?.liveStatus.waitingOn).toBe("结果通知接收确认超时");
+			expect(mixed?.digest).toMatchObject({ bg: 3, h: "结果通知接收确认超时" });
+			read.mockResolvedValue([unsent]);
+			const replaced = await buildTaskLongRunningProgressSnapshot({
+				...request,
+				summary: makeBaseSummary({ agentNativeConversationSessionIdentity: null }),
+			});
+			expect(replaced?.digest.bg).toBe(0);
+			expect(replaced?.parallelDevices).toEqual([]);
+			const done = await buildTaskLongRunningProgressSnapshot({
+				...request,
+				board: { columns: board.columns.map((column) => ({ ...column, id: "trash" as const })) },
+			});
+			expect(done?.digest.bg).toBe(0);
+			expect(done?.liveStatus.waitingOn).toBeNull();
+			read.mockResolvedValue([
+				makeBaseCommandExecution({
+					progress: { targetDeviceLabel: "ws-a", candidateSourceCommit: "a".repeat(40) },
+				}),
+				makeBaseCommandExecution({ ...records[7], progress: { targetDeviceLabel: "ws-b" } }),
+			]);
+			const explicit = await buildTaskLongRunningProgressSnapshot({
+				workspaceId: "non-existent-test-ws-id",
+				board,
+				summary,
+				taskId: "ca6d3",
+			});
+			expect(explicit?.parallelDevices).toMatchObject([
+				{ deviceLabel: "ws-a", versionOrSummary: "候选:aaaaaaaaaa", status: "running" },
+			]);
+		} finally {
+			read.mockRestore();
+		}
+	});
+
 	it("reports plan_review modal turn as waiting and exposes taskCardUpdatedAt in aggregator snapshot", async () => {
 		const board: RuntimeBoardData = {
 			columns: [
@@ -439,7 +607,6 @@ describe("task-long-running-progress-projection", () => {
 			board,
 			summary: planReviewSummary,
 			taskId: "ca6d3",
-			localInstanceDisplayName: "M2-Max MBP",
 		});
 		expect(snapshot).not.toBeNull();
 		expect(snapshot?.taskCardUpdatedAt).toBe(98765);

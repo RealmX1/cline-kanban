@@ -25,7 +25,10 @@ import {
 import {
 	buildTaskLongRunningProgressDigest,
 	hasMeaningfulTaskLongRunningProgressDigest,
+	hasTaskCommandResult,
 	projectTaskCommandExecutionProgress,
+	resolveProgressDeviceLabel,
+	selectPrimaryExecution,
 } from "./task-long-running-progress-projection";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
@@ -93,34 +96,51 @@ export type OwnedBackgroundWorkWaitingProjectionExecution = Pick<
 	| "businessDisposition"
 >;
 
+export function resolveCommandDeliveryOwnership(
+	card: RuntimeBoardCard,
+	mainSessionId: string,
+	facts: TaskSessionFactsForCrossProjectTaskViews | undefined,
+	executionId: string,
+	record: OwnedBackgroundWorkWaitingProjectionExecution,
+): "waiting" | "current" | "other" {
+	if (
+		!facts ||
+		record.taskId !== card.id ||
+		record.taskIncarnationCreatedAtEpochMs !== card.createdAt ||
+		record.originatingConversationSessionId !== mainSessionId ||
+		record.originatingNativeSessionId !== facts.nativeSessionId ||
+		(record.requiresOriginatingSessionBinding &&
+			record.originatingRuntimeSessionIncarnationId !== facts.ownedBackgroundWaitRuntimeSessionIncarnationId)
+	)
+		return "other";
+	return facts.turnOwner === "agent" &&
+		facts.isParkedAwaitingDispatchedBackgroundWork &&
+		facts.stoppedMainTurnOwnedCommandExecutionIds?.includes(executionId) &&
+		record.parkOwned &&
+		record.revokedAtEpochMs === null &&
+		record.businessDisposition !== "cancelled"
+		? "waiting"
+		: "current";
+}
+
 export function resolveOwnedBackgroundWorkWaitingStatus(
 	card: RuntimeBoardCard,
 	mainSessionId: string,
 	facts: TaskSessionFactsForCrossProjectTaskViews | undefined,
 	executionsById: ReadonlyMap<string, OwnedBackgroundWorkWaitingProjectionExecution> | undefined,
 ): RuntimeOwnedBackgroundWorkWaitingStatus | undefined {
-	if (facts?.turnOwner !== "agent" || !facts.isParkedAwaitingDispatchedBackgroundWork) return undefined;
-	const ownedExecutions = (facts.stoppedMainTurnOwnedCommandExecutionIds ?? [])
-		.map((executionId) => executionsById?.get(executionId))
-		.filter(
-			(record): record is OwnedBackgroundWorkWaitingProjectionExecution =>
-				record != null &&
-				record.taskId === card.id &&
-				record.taskIncarnationCreatedAtEpochMs === card.createdAt &&
-				record.originatingConversationSessionId === mainSessionId &&
-				record.originatingNativeSessionId === facts.nativeSessionId &&
-				(!record.requiresOriginatingSessionBinding ||
-					record.originatingRuntimeSessionIncarnationId ===
-						facts.ownedBackgroundWaitRuntimeSessionIncarnationId) &&
-				record.parkOwned &&
-				record.revokedAtEpochMs === null,
-		);
-	if (ownedExecutions.some((record) => record.businessDisposition === "machine_evidence_pending"))
+	const ownedExecutions = (facts?.stoppedMainTurnOwnedCommandExecutionIds ?? []).flatMap((id) => {
+		const record = executionsById?.get(id);
+		return record && resolveCommandDeliveryOwnership(card, mainSessionId, facts, id, record) === "waiting"
+			? [record]
+			: [];
+	});
+	const pending = ownedExecutions.filter((record) => !hasTaskCommandResult(record.businessDisposition));
+	if (pending.some((record) => record.businessDisposition === "machine_evidence_pending"))
 		return "waiting_for_machine_evidence";
-	if (ownedExecutions.some((record) => record.launchState === "running" || record.launchState === "launching"))
+	if (pending.some((record) => record.launchState === "running" || record.launchState === "launching"))
 		return "background_execution_running";
-	if (ownedExecutions.some((record) => record.launchState === "unknown" || record.launchState === "registered"))
-		return "waiting_for_machine_evidence";
+	if (pending.length > 0) return "waiting_for_machine_evidence";
 	if (ownedExecutions.length > 0) return "waiting_for_result_continuation";
 	return undefined;
 }
@@ -198,10 +218,22 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 									"specification" in record &&
 									"createdAtEpochMs" in record,
 							)
-							.map((record) => projectTaskCommandExecutionProgress(record));
+							.map((record) =>
+								projectTaskCommandExecutionProgress(
+									record,
+									resolveCommandDeliveryOwnership(
+										card,
+										mainSessionId,
+										mainSessionFacts,
+										record.executionId,
+										record,
+									),
+								),
+							);
 			const deviceLabels = new Set<string>();
 			for (const exec of taskProjectedExecutions) {
-				if (exec.targetDeviceLabel) deviceLabels.add(exec.targetDeviceLabel);
+				const label = resolveProgressDeviceLabel(exec);
+				if (label) deviceLabels.add(label);
 			}
 			for (const phase of card.taskDeliveryObjectivePhases ?? []) {
 				if (phase.status !== "active") continue;
@@ -229,6 +261,7 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 						: ownedBackgroundWorkWaitingStatus === "waiting_for_machine_evidence"
 							? "waiting"
 							: "none";
+			const primary = selectPrimaryExecution(taskProjectedExecutions);
 			const blockingHeadline = autoContBlocked
 				? (autoCont?.blockingReason ?? "自动续跑受阻")
 				: autoContRetrying
@@ -241,13 +274,15 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 								? "等待计划确认"
 								: mainSessionFacts?.userTurnKind === "needs_input"
 									? "等待用户输入"
-									: ownedBackgroundWorkWaitingStatus === "waiting_for_machine_evidence"
-										? "等待机器证据"
-										: ownedBackgroundWorkWaitingStatus === "background_execution_running"
-											? "后台执行中"
-											: ownedBackgroundWorkWaitingStatus === "waiting_for_result_continuation"
-												? "等待结果接续"
-												: null;
+									: (primary?.blockingReason ??
+										primary?.waitingOn ??
+										(ownedBackgroundWorkWaitingStatus === "waiting_for_machine_evidence"
+											? "等待机器证据"
+											: ownedBackgroundWorkWaitingStatus === "background_execution_running"
+												? "后台执行中"
+												: ownedBackgroundWorkWaitingStatus === "waiting_for_result_continuation"
+													? "等待结果接续"
+													: null));
 			const progressDigest = buildTaskLongRunningProgressDigest({
 				deliveryObjectivePhases: card.taskDeliveryObjectivePhases,
 				backgroundExecutions: taskProjectedExecutions,

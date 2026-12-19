@@ -16,6 +16,8 @@ import type {
 	TaskCommandExecutionRecord,
 	TaskVisualizationArtifact,
 } from "../core/api-contract";
+import { resolveCommandDeliveryOwnership } from "../core/cross-project-task-switcher-entry-projection";
+import { extractTaskSessionFactsForCrossProjectTaskViews } from "../core/in-progress-task-detail-projection";
 import { buildPeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { resolveSessionFacets } from "../core/session-activity";
 import {
@@ -23,6 +25,8 @@ import {
 	partitionAgentWorkProgressEntriesByTurn,
 	projectTaskCommandExecutionProgress,
 	resolveNativePlanSnapshotForDisplay,
+	resolveProgressDeviceLabel,
+	selectPrimaryExecution,
 } from "../core/task-long-running-progress-projection";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import {
@@ -44,7 +48,6 @@ export interface BuildTaskLongRunningProgressSnapshotDependencies {
 	allWorkspaceSessions?: Readonly<Record<string, RuntimeTaskSessionSummary>>;
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
-	localInstanceDisplayName?: string | null;
 	workUnitRelationReadApi?: Pick<
 		ReturnType<typeof createWorkUnitRelationReadApi>,
 		"getDirectlyRelatedTaskPreviewPage"
@@ -167,7 +170,6 @@ function summarizeHandoverAndRecovery(
 function buildParallelDeviceEntries(input: {
 	executions: readonly RuntimeProjectedTaskCommandExecution[];
 	card: RuntimeBoardCard;
-	localInstanceDisplayName: string | null;
 	relatedTasks: Array<{
 		deviceKey: string;
 		deviceLabel: string;
@@ -184,25 +186,26 @@ function buildParallelDeviceEntries(input: {
 	const seenExecDevices = new Set<string>();
 
 	for (const exec of input.executions) {
-		const deviceLabel = exec.targetDeviceLabel ?? input.localInstanceDisplayName ?? "本机（设备名未知）";
+		const deviceLabel = resolveProgressDeviceLabel(exec);
+		if (!deviceLabel) continue;
 		const deviceKey = `exec:${exec.executionId}:${deviceLabel}`;
 		seenExecDevices.add(deviceLabel);
 		// 严格遵循「退出码/exited 不等于业务完成」：只有明确的 businessDisposition === "agent_review_ready" 才标 completed，
 		// 裸 exited 无业务结果或结果缺失必须标 unknown，避免向用户渲染绿色「已就绪」假象。
-		const status: RuntimeTaskParallelDeviceProgressEntry["status"] =
-			exec.revokedAtEpochMs !== null || exec.businessDisposition === "cancelled"
-				? "blocked"
-				: exec.blockingReason
-					? "blocked"
-					: exec.businessDisposition === "agent_review_ready"
-						? "completed"
-						: exec.businessDisposition === "machine_evidence_pending" ||
-								exec.businessDisposition === "agent_judgment_required" ||
-								exec.resultDelivery?.awaitingTransportReceipt
-							? "waiting"
-							: exec.launchState === "running" || exec.launchState === "launching"
-								? "running"
-								: "unknown";
+		const status: RuntimeTaskParallelDeviceProgressEntry["status"] = exec.blockingReason
+			? "blocked"
+			: exec.activity === "waiting_for_result" ||
+					exec.resultDelivery?.awaitingTransportReceipt ||
+					exec.resultDelivery?.state === "known_not_submitted"
+				? "waiting"
+				: exec.businessDisposition === "agent_review_ready"
+					? "completed"
+					: exec.businessDisposition === "machine_evidence_pending" ||
+							exec.businessDisposition === "agent_judgment_required"
+						? "waiting"
+						: exec.launchState === "running" || exec.launchState === "launching"
+							? "running"
+							: "unknown";
 		const retrySummary =
 			exec.retry.attemptsUsed > 0 || exec.retry.maxAttempts !== null || exec.retry.nextRetryAtEpochMs !== null
 				? `重试 ${exec.retry.attemptsUsed}${exec.retry.maxAttempts !== null ? `/${exec.retry.maxAttempts}` : ""}${exec.retry.observationStatus === "unknown" ? " · 观察未知" : ""}`
@@ -379,9 +382,17 @@ export async function buildTaskLongRunningProgressSnapshot(
 				right.updatedAtEpochMs - left.updatedAtEpochMs,
 		);
 
+	const mainConversationSessionId = resolveMainTaskConversationSessionId(card);
+	const mainFacts =
+		summary?.taskId === mainConversationSessionId && columnId !== "trash"
+			? extractTaskSessionFactsForCrossProjectTaskViews(summary)
+			: undefined;
 	const projectedExecutions: RuntimeProjectedTaskCommandExecution[] = await Promise.all(
 		matchingExecutions.map(async (record: TaskCommandExecutionRecord) => {
-			const projected = projectTaskCommandExecutionProgress(record);
+			const projected = projectTaskCommandExecutionProgress(
+				record,
+				resolveCommandDeliveryOwnership(card, mainConversationSessionId, mainFacts, record.executionId, record),
+			);
 			const checkedLinks = await Promise.all(projected.evidenceLinks.map(resolveEvidenceLinkReadability));
 			return { ...projected, evidenceLinks: checkedLinks };
 		}),
@@ -425,7 +436,6 @@ export async function buildTaskLongRunningProgressSnapshot(
 		: null;
 
 	// Findings 归属：覆盖本卡 ID、当前主会话 ID 及同卡所有侧会话/探索分支，排除已归档/被取代条目，按 updatedAt 倒序取最新 6 条。
-	const mainConversationSessionId = resolveMainTaskConversationSessionId(card);
 	const ownedSessionIds = new Set<string>([card.id, mainConversationSessionId]);
 	if (deps.allWorkspaceSessions) {
 		for (const [sessionId, sessionSummary] of Object.entries(deps.allWorkspaceSessions)) {
@@ -524,7 +534,6 @@ export async function buildTaskLongRunningProgressSnapshot(
 	const parallelDevices = buildParallelDeviceEntries({
 		executions: projectedExecutions,
 		card,
-		localInstanceDisplayName: deps.localInstanceDisplayName ?? null,
 		relatedTasks: relatedPeerTasks,
 	});
 
@@ -556,14 +565,7 @@ export async function buildTaskLongRunningProgressSnapshot(
 				autoCont.phase === "sending" ||
 				autoCont.phase === "reconciling_acceptance"),
 	);
-	const activeRunningExec = projectedExecutions.find(
-		(exec: RuntimeProjectedTaskCommandExecution) =>
-			exec.revokedAtEpochMs === null &&
-			(exec.launchState === "running" ||
-				exec.launchState === "launching" ||
-				exec.businessDisposition === "machine_evidence_pending" ||
-				exec.resultDelivery?.awaitingTransportReceipt),
-	);
+	const activeRunningExec = selectPrimaryExecution(projectedExecutions);
 
 	if (openDecisionsForTask.length > 0) {
 		const firstDecision = openDecisionsForTask[0];
@@ -626,7 +628,7 @@ export async function buildTaskLongRunningProgressSnapshot(
 		blockingReason = needsRestartConfirm
 			? (DISPATCH_BLOCK_REASON_LABELS.awaiting_restart_reconfirmation ?? "重启后等待确认")
 			: "等待当前回合或前置条件满足后投递";
-	} else if (summary?.awaitingDispatchedBackgroundWork) {
+	} else if (columnId !== "trash" && facets.turnOwner === "agent" && summary?.awaitingDispatchedBackgroundWork) {
 		blockingSeverity = "waiting";
 		waitingOn = summary.awaitingDispatchedBackgroundWork.label ?? "已派发后台任务";
 	} else if (externalWorkflow?.waitingReason) {
@@ -663,7 +665,7 @@ export async function buildTaskLongRunningProgressSnapshot(
 		hasUnknownData:
 			hasDegradedSources ||
 			Boolean(codexRolloutResult.unavailableReason) ||
-			projectedExecutions.some((item: RuntimeProjectedTaskCommandExecution) => item.unknownFields.length > 0) ||
+			projectedExecutions.some((item) => item.activity !== "history" && item.unknownFields.length > 0) ||
 			parallelDevices.some((item) => item.status === "unknown" || item.status === "offline"),
 	});
 

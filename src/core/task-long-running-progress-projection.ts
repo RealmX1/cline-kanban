@@ -122,7 +122,7 @@ function deriveLocalDeploymentAdapterFields(record: TaskCommandExecutionRecord):
 		readTrimmedString(progress, ["stage", "currentStage", "sourceValidation"]) ??
 		(acceptedStages.length > 0 ? `已确认阶段：${acceptedStages.at(-1)}` : null) ??
 		(record.businessDisposition === "agent_review_ready"
-			? "结果已就绪，待审阅"
+			? "结果已就绪"
 			: record.businessDisposition === "agent_judgment_required"
 				? "等待 Agent 决策"
 				: record.businessDisposition === "machine_evidence_pending"
@@ -162,8 +162,7 @@ function deriveLocalDeploymentAdapterFields(record: TaskCommandExecutionRecord):
 		readTrimmedString(opSourceValidation, ["blockingReason"]) ??
 		(preflightBlockingReasons.length > 0 ? preflightBlockingReasons.join("；") : null) ??
 		readTrimmedString(operationalProgress, ["blockingReason", "currentBlocker", "blocker"]) ??
-		readTrimmedString(recovery, ["reason", "blockingReason", "missingEvidence"]) ??
-		(record.revokedAtEpochMs !== null ? "已被显式停止/撤销" : null);
+		readTrimmedString(recovery, ["reason", "blockingReason", "missingEvidence"]);
 
 	const nextStep =
 		readTrimmedString(progress, ["nextAction", "nextStep"]) ??
@@ -177,8 +176,7 @@ function deriveLocalDeploymentAdapterFields(record: TaskCommandExecutionRecord):
 		readTrimmedString(progress, ["targetDeviceLabel", "targetHost"]);
 
 	const candidateCommit =
-		readTrimmedString(analysis, ["candidateSourceCommit"]) ??
-		readTrimmedString(progress, ["candidateSourceCommit", "build"]);
+		readTrimmedString(analysis, ["candidateSourceCommit"]) ?? readTrimmedString(progress, ["candidateSourceCommit"]);
 	const sourceValidationStatus =
 		readTrimmedString(opSourceValidation, ["status"]) ?? readTrimmedString(progress, ["sourceValidation"]);
 	const versionParts = [
@@ -249,8 +247,74 @@ function deriveLocalDeploymentAdapterFields(record: TaskCommandExecutionRecord):
 	};
 }
 
+export function hasTaskCommandResult(disposition: TaskCommandExecutionRecord["businessDisposition"]): boolean {
+	return disposition === "agent_review_ready" || disposition === "agent_judgment_required";
+}
+
+export function resolveProgressDeviceLabel(exec: RuntimeProjectedTaskCommandExecution) {
+	if (exec.revokedAtEpochMs !== null || exec.businessDisposition === "cancelled") return null;
+	if (exec.activity === "history" && exec.resultDelivery && exec.resultDelivery.state !== "native_accepted")
+		return null;
+	return exec.targetDeviceLabel;
+}
+
+function executionPriority(exec: RuntimeProjectedTaskCommandExecution): number {
+	if (exec.blockingReason) return 0;
+	if (exec.activity === "waiting_for_result") {
+		if (exec.resultDelivery?.confirmationTimedOut) return 1;
+		if (exec.resultDelivery?.state === "submission_unknown" && !exec.resultDelivery.awaitingTransportReceipt)
+			return 2;
+		return 3;
+	}
+	return exec.activity === "waiting_for_evidence" ? 4 : 5;
+}
+
+// 列表和详情读取顺序不同，优先展示阻塞和接收异常，同一优先级展示最近更新的记录。
+export function selectPrimaryExecution(executions: readonly RuntimeProjectedTaskCommandExecution[]) {
+	return executions
+		.filter(isActiveExecution)
+		.sort(
+			(a, b) =>
+				executionPriority(a) - executionPriority(b) ||
+				b.updatedAtEpochMs - a.updatedAtEpochMs ||
+				a.executionId.localeCompare(b.executionId),
+		)[0];
+}
+
+function isActiveExecution(execution: RuntimeProjectedTaskCommandExecution) {
+	const activity = execution.activity ?? resolveExecutionActivity(execution, "current");
+	return activity !== "history" && activity !== "unknown";
+}
+
+function resolveExecutionActivity(
+	record: Pick<
+		RuntimeProjectedTaskCommandExecution,
+		"businessDisposition" | "revokedAtEpochMs" | "launchState" | "resultDelivery"
+	>,
+	ownership: "waiting" | "current" | "other",
+): NonNullable<RuntimeProjectedTaskCommandExecution["activity"]> {
+	if (record.revokedAtEpochMs !== null || record.businessDisposition === "cancelled") return "history";
+	if (hasTaskCommandResult(record.businessDisposition)) {
+		if (ownership === "waiting") return "waiting_for_result";
+		if (ownership === "other") return "history";
+		return record.resultDelivery?.awaitingTransportReceipt || record.resultDelivery?.state === "known_not_submitted"
+			? "active"
+			: "history";
+	}
+	if (
+		record.launchState === "running" ||
+		record.launchState === "launching" ||
+		record.launchState === "registered" ||
+		record.businessDisposition === "machine_evidence_pending" ||
+		record.resultDelivery?.awaitingTransportReceipt
+	)
+		return "active";
+	return ownership === "waiting" ? "waiting_for_evidence" : "unknown";
+}
+
 export function projectTaskCommandExecutionProgress(
 	record: TaskCommandExecutionRecord,
+	ownership: "waiting" | "current" | "other" = "current",
 ): RuntimeProjectedTaskCommandExecution {
 	const progressObj = asRecord(record.progress);
 	const structuredParse = taskCommandExecutionStructuredProgressSnapshotSchema.safeParse(
@@ -259,10 +323,25 @@ export function projectTaskCommandExecutionProgress(
 	const structured = structuredParse.success ? structuredParse.data : null;
 	const adapted = deriveLocalDeploymentAdapterFields(record);
 
-	const stage = structured?.stage ?? adapted.stage;
+	const activity = resolveExecutionActivity(record, ownership);
+	const confirmationTimedOut =
+		record.resultDelivery?.state === "submission_unknown" &&
+		!record.resultDelivery.awaitingTransportReceipt &&
+		record.resultDelivery.nativeReceipt?.reason === "submit_confirmation_budget_exhausted";
+	const cancelled = record.revokedAtEpochMs !== null || record.businessDisposition === "cancelled";
+	const stage = cancelled ? "已取消" : (structured?.stage ?? adapted.stage);
 	const lastProgressAtEpochMs = structured?.lastProgressAtEpochMs ?? adapted.lastProgressAtEpochMs;
-	const waitingOn = structured?.waitingOn ?? adapted.waitingOn;
-	const blockingReason = structured?.blockingReason ?? adapted.blockingReason;
+	let waitingOn = structured?.waitingOn ?? adapted.waitingOn;
+	if (activity === "history") waitingOn = null;
+	else if (activity === "waiting_for_evidence") waitingOn = "等待机器证据";
+	else if (activity === "waiting_for_result") {
+		waitingOn = confirmationTimedOut
+			? "结果通知接收确认超时"
+			: record.resultDelivery?.state === "submission_unknown" && !record.resultDelivery.awaitingTransportReceipt
+				? "结果通知接收未确认"
+				: "等待结果接续";
+	} else if (record.resultDelivery?.state === "known_not_submitted") waitingOn ??= "结果通知尚未提交";
+	const blockingReason = activity === "history" ? null : (structured?.blockingReason ?? adapted.blockingReason);
 	const nextStep = structured?.nextStep ?? adapted.nextStep;
 	const targetDeviceLabel = structured?.targetDeviceLabel ?? adapted.targetDeviceLabel;
 	const versionOrSummary = structured?.versionOrSummary ?? adapted.versionOrSummary;
@@ -292,6 +371,7 @@ export function projectTaskCommandExecutionProgress(
 	if (stage === null) unknownFields.push("stage");
 	if (lastProgressAtEpochMs === null) unknownFields.push("lastProgressAt");
 	if (
+		activity !== "history" &&
 		waitingOn === null &&
 		(record.launchState === "running" || record.businessDisposition === "machine_evidence_pending")
 	) {
@@ -303,6 +383,7 @@ export function projectTaskCommandExecutionProgress(
 
 	return {
 		executionId: record.executionId,
+		activity,
 		label: record.specification.label,
 		targetDeviceLabel,
 		launchState: record.launchState,
@@ -331,6 +412,7 @@ export function projectTaskCommandExecutionProgress(
 					state: record.resultDelivery.state,
 					attemptCount: record.resultDelivery.attemptCount,
 					awaitingTransportReceipt: record.resultDelivery.awaitingTransportReceipt,
+					...(confirmationTimedOut ? { confirmationTimedOut: true } : {}),
 				}
 			: null,
 		revokedAtEpochMs: record.revokedAtEpochMs,
@@ -656,17 +738,13 @@ export function buildTaskLongRunningProgressDigest(input: {
 	}
 
 	const executions = input.backgroundExecutions ?? [];
-	const activeExecutions = executions.filter(
-		(execution) =>
-			execution.revokedAtEpochMs === null &&
-			(execution.launchState === "running" ||
-				execution.launchState === "launching" ||
-				execution.launchState === "registered" ||
-				execution.businessDisposition === "machine_evidence_pending" ||
-				execution.resultDelivery?.awaitingTransportReceipt === true),
-	);
+	const activeExecutions = executions.filter(isActiveExecution);
 	for (const execution of activeExecutions) {
-		if (execution.unknownFields.length > 0 || execution.launchState === "unknown") {
+		if (
+			execution.activity === "waiting_for_evidence" ||
+			execution.unknownFields.length > 0 ||
+			execution.launchState === "unknown"
+		) {
 			hasUnknown = true;
 		}
 	}
@@ -674,9 +752,9 @@ export function buildTaskLongRunningProgressDigest(input: {
 	let severity: RuntimeTaskProgressBlockingSeverity = input.blockingSeverity ?? "none";
 	let headline = input.blockingHeadline?.trim() || null;
 
-	if (severity === "none" && activeObjBlocked > 0) {
+	if ((severity === "none" || severity === "waiting") && activeObjBlocked > 0) {
 		severity = "blocked";
-		if (!headline) {
+		if (!headline || input.blockingSeverity === "waiting") {
 			const firstBlocked = phases
 				.filter((phase) => phase.status === "active")
 				.flatMap((phase) => phase.objectives)
@@ -684,17 +762,14 @@ export function buildTaskLongRunningProgressDigest(input: {
 			headline = firstBlocked ? `阻塞：${firstBlocked.title}` : `有 ${activeObjBlocked} 项阻塞目标`;
 		}
 	}
-	if (severity === "none" && activeExecutions.length > 0) {
-		const firstBlockedExec = activeExecutions.find((execution) => execution.blockingReason);
-		if (firstBlockedExec?.blockingReason) {
+	if ((severity === "none" || severity === "waiting") && activeExecutions.length > 0) {
+		const primary = selectPrimaryExecution(activeExecutions);
+		if (primary?.blockingReason) {
 			severity = "blocked";
-			headline = `阻塞：${firstBlockedExec.blockingReason}`;
-		} else {
+			headline = `阻塞：${primary.blockingReason}`;
+		} else if (primary) {
 			severity = "waiting";
-			const primary = activeExecutions[0];
-			if (!headline && primary) {
-				headline = primary.stage ?? primary.label;
-			}
+			headline ??= primary.waitingOn ?? primary.stage ?? primary.label;
 		}
 	}
 

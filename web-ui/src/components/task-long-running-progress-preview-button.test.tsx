@@ -388,6 +388,54 @@ describe("TaskLongRunningProgressPreviewButton, Panel & Content", () => {
 		expect(fetchSnapshotMock).toHaveBeenCalledTimes(1);
 	});
 
+	it("单机任务优先列出当前等待，已取消和其他历史记录默认折叠", () => {
+		const base = makeSnapshot().backgroundExecutions[0];
+		if (!base) throw new Error("缺少后台命令样例");
+		const snapshot = makeSnapshot({
+			parallelDevices: [],
+			backgroundExecutions: Array.from({ length: 8 }, (_, index) => ({
+				...base,
+				executionId: String(index),
+				label: `验证 ${index}`,
+				targetDeviceLabel: null,
+				businessDisposition: index === 7 ? "cancelled" : "agent_review_ready",
+				activity: index < 3 ? "waiting_for_result" : "history",
+				blockingReason: null,
+				waitingOn: null,
+				resultDelivery: {
+					stage: "final_agent_review",
+					state: "submission_unknown",
+					awaitingTransportReceipt: false,
+					attemptCount: 1,
+				},
+			})),
+		});
+		act(() =>
+			root.render(
+				<TaskLongRunningProgressContent
+					snapshot={snapshot}
+					loading={false}
+					refreshing={false}
+					errorKind={null}
+					errorMessage={null}
+					staleAfterRefreshError={false}
+					surface="card_popover"
+					onRefresh={() => {}}
+				/>,
+			),
+		);
+		const section = container.querySelector('[data-progress-section="background-and-devices"]');
+		expect(section?.querySelector("[data-parallel-devices-matrix]")).toBeNull();
+		expect(section?.textContent).toContain("3 项等待结果接续");
+		expect(section?.textContent).toContain("接收未确认");
+		expect(section?.textContent).not.toContain("执行中");
+		const history = section?.querySelector("details");
+		expect(history?.open).toBe(false);
+		expect(history?.querySelectorAll("[data-background-execution-id]")).toHaveLength(5);
+		expect(history?.textContent).toContain("已取消");
+		expect(history?.textContent).not.toContain("受阻");
+	});
+
 	it("renders explicit peer protocol incompatible and mobile stacked layouts", async () => {
 		await act(async () => {
 			root.render(
