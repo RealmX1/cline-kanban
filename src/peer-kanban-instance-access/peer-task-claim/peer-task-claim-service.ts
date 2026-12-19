@@ -200,6 +200,7 @@ import {
 	scanLocalGitRepositoriesUnderDiscoveryRoots,
 	selectUniqueOriginMatchedRepository,
 } from "./peer-task-claim-target-repository-discovery";
+import { createPeerTaskClaimTerminalStateSync } from "./peer-task-claim-terminal-state-sync";
 
 // 来访实例 B 的认领作业：驱动所属实例 A 的迁出（request → 等冻结 → 下载材料 → 本机物化与回读 → commit → 激活）。
 // 每一步先写记录再做下一步，全部幂等；runtime 每次启动都恢复未结束的认领。
@@ -304,6 +305,8 @@ export interface PeerTaskClaimServiceDependencies {
 	// 测试注入：复制之后与来源对账的退避（缺省 1 分钟起、最长 5 分钟）。
 	copyReconciliationInitialDelayMs?: number;
 	copyReconciliationMaximumDelayMs?: number;
+	// 只由已激活卡的终态补发使用。测试可缩短退避时钟，不影响认领租约。
+	terminalSyncRetryMinuteMs?: number;
 	// 在本机找来源仓库的副本（目标项目候选）：搜索根按这个 home 与平台推（测试注入隔离目录）。
 	localRepositoryDiscoveryHomeDirectoryPath?: () => string;
 	localRepositoryDiscoveryPlatform?: NodeJS.Platform;
@@ -2259,6 +2262,21 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		return null;
 	};
 
+	const findClaimedDoneCard = (
+		board: Awaited<ReturnType<typeof loadWorkspaceBoardById>> | null,
+		record: PeerTaskClaimRecord,
+	) =>
+		board?.columns
+			.find((column) => column.id === "trash")
+			?.cards.find(
+				(card) =>
+					card.id === record.reservedTargetTaskId &&
+					card.createdAt === record.targetTaskIncarnationCreatedAtEpochMs &&
+					card.taskPeerInstanceOwnershipTransfer?.role === "claimed_from_peer_instance" &&
+					card.taskPeerInstanceOwnershipTransfer.phase === "active" &&
+					card.taskPeerInstanceOwnershipTransfer.claimId === record.claimId,
+			);
+
 	// 来源确认迁出：复制卡转为正常认领。会话与附属存储在复制时已经导入，创始来源导入事件也已按同一幂等键写过。
 	// 卡已经是转好的认领卡（上次写卡之后、记录收口之前进程退出）时不再写卡，只把记录收口。
 	const upgradeCopiedClaimAfterSourceRelease = async (record: PeerTaskClaimRecord): Promise<null> => {
@@ -2309,42 +2327,20 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		if (upgraded) void acknowledgeSource(upgraded);
 		if (upgraded)
 			void sourceAssertedRelationImporter.schedule(upgraded.sourcePeerInstance.persistentKanbanInstanceId);
-		// 如果本机卡在升级为正式认领前就已经进入 Done 或被永久删除，随即追补 B→A 墓碑终态同步（D3）。
+		// 只补有看板证据的 Done。卡可能已迁移，不能把原项目缺卡当作永久删除。
 		if (upgraded && upgraded.targetTaskIncarnationCreatedAtEpochMs !== null) {
 			const boardAfterUpgrade = await loadWorkspaceBoardById(upgraded.target.workspaceId).catch(() => null);
-			if (boardAfterUpgrade) {
-				let foundColumn: RuntimeBoardColumnId | null = null;
-				let foundCard: RuntimeBoardCard | null = null;
-				for (const column of boardAfterUpgrade.columns) {
-					const matched = column.cards.find(
-						(candidate) =>
-							candidate.id === upgraded.reservedTargetTaskId &&
-							candidate.createdAt === upgraded.targetTaskIncarnationCreatedAtEpochMs,
-					);
-					if (matched) {
-						foundColumn = column.id;
-						foundCard = matched;
-						break;
-					}
-				}
-				if (foundColumn === "trash" && foundCard) {
-					void notifyClaimedTaskReachedTerminalState({
-						workspaceId: upgraded.target.workspaceId,
-						taskId: upgraded.reservedTargetTaskId,
-						taskIncarnationCreatedAtEpochMs: upgraded.targetTaskIncarnationCreatedAtEpochMs,
-						terminalKind: "done",
-						closureOutcome: foundCard.taskClosureSummary?.details.outcome ?? null,
-						closureReason: foundCard.taskClosureSummary?.details.reason ?? null,
-						closedAtEpochMs: foundCard.taskClosureSummary?.recordedAtEpochMs ?? now(),
-					}).catch(() => undefined);
-				} else if (!foundCard) {
-					void notifyClaimedTaskReachedTerminalState({
-						workspaceId: upgraded.target.workspaceId,
-						taskId: upgraded.reservedTargetTaskId,
-						taskIncarnationCreatedAtEpochMs: upgraded.targetTaskIncarnationCreatedAtEpochMs,
-						terminalKind: "permanently_deleted",
-					}).catch(() => undefined);
-				}
+			const foundCard = findClaimedDoneCard(boardAfterUpgrade, upgraded);
+			if (foundCard) {
+				void notifyClaimedTaskReachedTerminalState({
+					workspaceId: upgraded.target.workspaceId,
+					taskId: upgraded.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: upgraded.targetTaskIncarnationCreatedAtEpochMs,
+					terminalKind: "done",
+					closureOutcome: foundCard.taskClosureSummary?.details.outcome ?? null,
+					closureReason: foundCard.taskClosureSummary?.details.reason ?? null,
+					closedAtEpochMs: foundCard.taskClosureSummary?.recordedAtEpochMs ?? null,
+				}).catch(() => undefined);
 			}
 		}
 		return null;
@@ -4075,185 +4071,59 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		});
 
 	// ── B→A 墓碑终态同步（D3 推荐方案）────────────────────────────────────────────────────
-	const syncTerminalStateForClaimRecord = async (
+	const terminalSync = createPeerTaskClaimTerminalStateSync({
+		now,
+		warn: deps.warn,
+		createPeerClient: deps.createPeerClient,
+		retryMinuteMs: deps.terminalSyncRetryMinuteMs,
+	});
+
+	const enqueueTerminalState = async (
 		record: PeerTaskClaimRecord,
-	): Promise<PeerTaskClaimSyncTerminalStatesToSourcesResponse["results"][number]> => {
-		const sync = record.terminalStateSync;
-		if (!sync || record.targetTaskIncarnationCreatedAtEpochMs === null) {
-			return {
-				claimId: record.claimId,
-				targetTaskId: record.reservedTargetTaskId,
-				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
-				outcome: "rejected",
-				message: "认领记录尚未记录待同步的终态。",
-			};
-		}
-		if (sync.state === "synced") {
-			return {
-				claimId: record.claimId,
-				targetTaskId: record.reservedTargetTaskId,
-				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
-				outcome: "already_synced",
-				message: "终态已同步至来源实例。",
-			};
-		}
-		const paired = await findPairedPeerKanbanInstanceRecordWithAccessToken(
-			record.sourcePeerInstance.persistentKanbanInstanceId,
-		);
-		if (!paired) {
-			await update(record.claimId, (latest) => ({
-				terminalStateSync: latest.terminalStateSync
-					? {
-							...latest.terminalStateSync,
-							lastAttemptAtEpochMs: now(),
-							message: "来源实例尚未配对，待配对并上线后自动同步终态。",
-						}
-					: null,
-			}));
-			return {
-				claimId: record.claimId,
-				targetTaskId: record.reservedTargetTaskId,
-				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
-				outcome: "deferred_unreachable",
-				message: "来源实例尚未配对，已保留待同步。",
-			};
-		}
-		const sentTerminalKind = sync.terminalKind;
-		const sentObservedAtEpochMs = sync.observedAtEpochMs;
-		try {
-			const client = await sourceClientOf(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
-			const preview = await client.taskPeerRelease.preview.query({
-				taskIds: [record.sourceTask.taskId],
-				prerequisiteHaveCommits: [],
-			});
-			if (preview.terminalStateSyncSupported !== true) {
-				await update(record.claimId, (latest) => {
-					if (
-						!latest.terminalStateSync ||
-						latest.terminalStateSync.terminalKind !== sentTerminalKind ||
-						latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs ||
-						latest.terminalStateSync.state === "synced"
-					) {
-						return {};
-					}
-					return {
-						terminalStateSync: {
-							...latest.terminalStateSync,
-							state: "unsupported_by_source",
-							lastAttemptAtEpochMs: now(),
-							message: "来源实例版本尚未支持墓碑终态同步。",
-						},
-					};
-				});
-				return {
-					claimId: record.claimId,
-					targetTaskId: record.reservedTargetTaskId,
-					sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
-					outcome: "unsupported_by_source",
-					message: "来源实例版本尚未支持墓碑终态同步。",
-				};
-			}
-			const response = await client.taskPeerRelease.syncClaimedTaskTerminalState.mutate({
-				claimId: record.claimId,
-				sourceTask: record.sourceTask,
-				claimedTaskOnPeerInstance: {
-					workspaceId: record.target.workspaceId,
-					taskId: record.reservedTargetTaskId,
-					taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+		input: {
+			terminalKind: TaskPeerClaimedTaskTerminalKind;
+			closureOutcome?: TaskClosureOutcome | null;
+			closureReason?: string | null;
+			closedAtEpochMs?: number | null;
+		},
+		historical = false,
+	) =>
+		await mutatePeerTaskClaimRecord<PeerTaskClaimRecord | null>(record.claimId, (latest) => {
+			if (
+				!latest ||
+				latest.phase !== "active" ||
+				latest.target.workspaceId !== record.target.workspaceId ||
+				latest.reservedTargetTaskId !== record.reservedTargetTaskId ||
+				latest.targetTaskIncarnationCreatedAtEpochMs !== record.targetTaskIncarnationCreatedAtEpochMs
+			)
+				return { next: null, result: null };
+			// 手动历史扫描只填空。重开后再次结案保留同一卡代次，按结案时间区分重复事件与新版本。
+			const previous = latest.terminalStateSync;
+			if (
+				previous &&
+				(historical ||
+					previous.terminalKind === "permanently_deleted" ||
+					(input.terminalKind === "done" && (input.closedAtEpochMs ?? -1) <= (previous.closedAtEpochMs ?? -1)))
+			)
+				return { next: null, result: historical ? latest : null };
+			const timestamp = now();
+			const next: PeerTaskClaimRecord = {
+				...latest,
+				updatedAtEpochMs: timestamp,
+				terminalStateSync: {
+					state: "pending",
+					terminalKind: input.terminalKind,
+					observedAtEpochMs: previous ? Math.max(timestamp, previous.observedAtEpochMs + 1) : timestamp,
+					closureOutcome: input.closureOutcome ?? null,
+					closureReason: input.closureReason ?? null,
+					closedAtEpochMs: input.closedAtEpochMs ?? null,
+					lastAttemptAtEpochMs: null,
+					syncedAtEpochMs: null,
+					message: null,
 				},
-				terminalKind: sentTerminalKind,
-				observedAtEpochMs: sentObservedAtEpochMs,
-				...(sync.closureOutcome !== null ? { closureOutcome: sync.closureOutcome } : {}),
-				...(sync.closureReason !== null ? { closureReason: sync.closureReason } : {}),
-				...(sync.closedAtEpochMs !== null ? { closedAtEpochMs: sync.closedAtEpochMs } : {}),
-			});
-			if (response.outcome === "synced" || response.outcome === "already_synced") {
-				await update(record.claimId, (latest) => {
-					// 防止并发乱序：若在途期间记录已更新为更高优先级的终态（例如 done 发出后紧接着被永久删除），
-					// 绝不把更新后的 pending 终态误标为 synced。
-					if (
-						!latest.terminalStateSync ||
-						latest.terminalStateSync.terminalKind !== sentTerminalKind ||
-						latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs
-					) {
-						return {};
-					}
-					return {
-						terminalStateSync: {
-							...latest.terminalStateSync,
-							state: "synced",
-							lastAttemptAtEpochMs: now(),
-							syncedAtEpochMs: now(),
-							message: response.movedSourceTombstoneToDone
-								? "已同步终态并将来源旧卡墓碑移入 Done。"
-								: "已同步终态至来源实例。",
-						},
-					};
-				});
-				return {
-					claimId: record.claimId,
-					targetTaskId: record.reservedTargetTaskId,
-					sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
-					outcome: response.outcome,
-					message: response.movedSourceTombstoneToDone
-						? "已同步终态并将来源旧卡墓碑移入 Done。"
-						: "终态已同步至来源实例。",
-				};
-			}
-			await update(record.claimId, (latest) => {
-				if (
-					!latest.terminalStateSync ||
-					latest.terminalStateSync.terminalKind !== sentTerminalKind ||
-					latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs
-				) {
-					return {};
-				}
-				return {
-					terminalStateSync: {
-						...latest.terminalStateSync,
-						state: response.outcome === "not_found" ? "stopped" : "pending",
-						lastAttemptAtEpochMs: now(),
-						message: response.message ?? `来源返回 ${response.outcome}。`,
-					},
-				};
-			});
-			return {
-				claimId: record.claimId,
-				targetTaskId: record.reservedTargetTaskId,
-				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
-				outcome: response.outcome,
-				message: response.message ?? `来源返回 ${response.outcome}。`,
 			};
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			await update(record.claimId, (latest) => {
-				// 防止迟到的旧请求超时/断连错误把已推进的新终态或已同步终态回退为 pending。
-				if (
-					!latest.terminalStateSync ||
-					latest.terminalStateSync.terminalKind !== sentTerminalKind ||
-					latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs ||
-					latest.terminalStateSync.state === "synced"
-				) {
-					return {};
-				}
-				return {
-					terminalStateSync: {
-						...latest.terminalStateSync,
-						state: "pending",
-						lastAttemptAtEpochMs: now(),
-						message: `来源暂不可达，待重连后自动补同步：${message}`,
-					},
-				};
-			});
-			return {
-				claimId: record.claimId,
-				targetTaskId: record.reservedTargetTaskId,
-				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
-				outcome: "deferred_unreachable",
-				message: `来源暂不可达，待重连后自动补同步：${message}`,
-			};
-		}
-	};
+			return { next, result: next };
+		});
 
 	const notifyClaimedTaskReachedTerminalState = async (input: {
 		workspaceId: string;
@@ -4273,33 +4143,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				record.targetTaskIncarnationCreatedAtEpochMs === input.taskIncarnationCreatedAtEpochMs,
 		);
 		if (!matched) return;
-		const updated = await update(matched.claimId, (latest) => {
-			if (
-				(latest.terminalStateSync?.terminalKind === "permanently_deleted" && input.terminalKind === "done") ||
-				(latest.terminalStateSync?.state === "synced" &&
-					latest.terminalStateSync.terminalKind === input.terminalKind)
-			) {
-				return {};
-			}
-			return {
-				terminalStateSync: {
-					state: "pending",
-					terminalKind: input.terminalKind,
-					observedAtEpochMs: now(),
-					closureOutcome: input.closureOutcome ?? null,
-					closureReason: input.closureReason ?? null,
-					closedAtEpochMs: input.closedAtEpochMs ?? null,
-					lastAttemptAtEpochMs: null,
-					syncedAtEpochMs: null,
-					message: null,
-				},
-			};
-		});
-		if (updated && updated.terminalStateSync?.state === "pending") {
-			void syncTerminalStateForClaimRecord(updated).catch((error: unknown) =>
-				deps.warn(`[peer-task-claim] 终态异步同步失败 claim=${updated.claimId} ${String(error)}`),
-			);
-		}
+		const updated = await enqueueTerminalState(matched, input);
+		if (updated) void terminalSync.send(updated);
 	};
 
 	const syncTerminalStatesToSources = async (
@@ -4340,58 +4185,25 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				continue;
 			}
 			if (!current.terminalStateSync) {
-				// 扫描历史已结案或已删除的认领卡（如 9ab17 / 1af11），自动发现并追补同步。
+				// 仅凭原项目缺卡不能区别删除、迁移或尚未读到。历史扫描只能补录同一认领的 Done。
 				const board = await loadBoardCached(current.target.workspaceId);
 				if (!board) continue;
-				let foundColumn: RuntimeBoardColumnId | null = null;
-				let foundCard: RuntimeBoardCard | null = null;
-				for (const column of board.columns) {
-					const candidate = column.cards.find(
-						(item) =>
-							item.id === current.reservedTargetTaskId &&
-							item.createdAt === current.targetTaskIncarnationCreatedAtEpochMs,
-					);
-					if (candidate) {
-						foundColumn = column.id;
-						foundCard = candidate;
-						break;
-					}
-				}
-				if (foundColumn === "trash" && foundCard) {
-					current =
-						(await update(current.claimId, () => ({
-							terminalStateSync: {
-								state: "pending",
-								terminalKind: "done",
-								observedAtEpochMs: now(),
-								closureOutcome: foundCard.taskClosureSummary?.details.outcome ?? null,
-								closureReason: foundCard.taskClosureSummary?.details.reason ?? null,
-								closedAtEpochMs: foundCard.taskClosureSummary?.recordedAtEpochMs ?? now(),
-								lastAttemptAtEpochMs: null,
-								syncedAtEpochMs: null,
-								message: null,
-							},
-						}))) ?? current;
-				} else if (!foundCard) {
-					current =
-						(await update(current.claimId, () => ({
-							terminalStateSync: {
-								state: "pending",
-								terminalKind: "permanently_deleted",
-								observedAtEpochMs: now(),
-								closureOutcome: null,
-								closureReason: null,
-								closedAtEpochMs: null,
-								lastAttemptAtEpochMs: null,
-								syncedAtEpochMs: null,
-								message: null,
-							},
-						}))) ?? current;
-				} else {
-					continue;
-				}
+				const foundCard = findClaimedDoneCard(board, current);
+				if (!foundCard) continue;
+				const queued = await enqueueTerminalState(
+					current,
+					{
+						terminalKind: "done",
+						closureOutcome: foundCard.taskClosureSummary?.details.outcome,
+						closureReason: foundCard.taskClosureSummary?.details.reason,
+						closedAtEpochMs: foundCard.taskClosureSummary?.recordedAtEpochMs ?? null,
+					},
+					true,
+				);
+				if (!queued) continue;
+				current = queued;
 			}
-			results.push(await syncTerminalStateForClaimRecord(current));
+			results.push(await terminalSync.send(current, true));
 		}
 		return { results };
 	};
@@ -4828,7 +4640,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					startJob(record.claimId);
 				}
 				if (record.phase === "active" && record.terminalStateSync?.state === "pending") {
-					void syncTerminalStateForClaimRecord(record).catch(() => undefined);
+					void terminalSync.send(record);
 				}
 			}
 		})().catch(() => undefined);
@@ -4883,7 +4695,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				if (record.phase === "active" && record.sourceAcknowledgedAtEpochMs === null)
 					void acknowledgeSource(record);
 				if (record.phase === "active" && record.terminalStateSync?.state === "pending")
-					void syncTerminalStateForClaimRecord(record).catch(() => undefined);
+					void terminalSync.send(record);
 			}
 		}
 		for (const sourcePersistentKanbanInstanceId of sourceInstanceIdsWithUnsettledRelationImport)
@@ -4939,6 +4751,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 
 	const close = async () => {
 		closed = true;
+		terminalSync.close();
 		for (const wake of [...wakeSleepingJobs]) wake();
 		for (const { timer } of resumeTimersByClaimId.values()) clearTimeout(timer);
 		resumeTimersByClaimId.clear();

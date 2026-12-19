@@ -263,5 +263,7 @@ kanban task release-cancel --claim-id <id> [--project-path <A 上的项目>]   #
   - 抽离 Claude（L4）、Codex（L3）、Fallback（L1）与已退役 Cline（L0），统一 `HarnessNativeConversationDivergedError` 异常层次、per-adapter 会话 ID 校验、附属资产 `auxiliaryArtifactSpecs`、在线一致快照导出、Done 无工作树只读导入与独立非看板会话枚举插槽，为 Wave 2b（Antigravity L3/L4、Kimi L1/L2）提供稳定扩展边界。
 - **Done 只读归档与 B→A 墓碑终态同步**：
   - 支持离线/在线 `done_read_only_archive` 轻量归档（脱敏源机绝对路径，不建工作树、不检 `baseRef`，落入 `trash` 直接复用 Done 只读工作台）；
-  - B 上已认领卡进入 Done 或永久删除（以及复制卡升级后发现已结案/已删除）时持久排队调用 A 侧 `taskPeerRelease.syncClaimedTaskTerminalState`（`peerRuntimeDirect("operate")`），在锁内写入 `claimedTaskTerminalState` 并将 A 侧 `released` 墓碑卡底层列移入 `trash`（严守 I4 保留原工作树与 refs），同时在 `countTasksByColumn`、`collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts`、`kanban task list`（默认隐藏，新增 `--include-moved-out`）、`CardDetailView` 与 `MovedOutNotice` 中全面消除旧设备的 Review 幽灵卡。
-  - CLI：`kanban task claim-sync-tombstones`。
+  - B 上已认领卡进入 Done 或永久删除（以及复制卡升级后发现已结案）时持久排队调用 A 侧 `taskPeerRelease.syncClaimedTaskTerminalState`（`peerRuntimeDirect("operate")`），在锁内写入 `claimedTaskTerminalState` 并将 A 侧 `released` 墓碑卡底层列移入 `trash`（严守 I4 保留原工作树与 refs），同时在 `countTasksByColumn`、`collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts`、`kanban task list`（默认隐藏，新增 `--include-moved-out`）、`CardDetailView` 与 `MovedOutNotice` 中全面消除旧设备的 Review 幽灵卡。
+  - **无人开页时的补发**。B 的运行时只接管已激活认领中持久化为 `pending` 的终态。首发和启动恢复立即尝试，通信失败后按 1、2、4、8、16、30 分钟退避，每轮向下随机浮动最多 10%，封顶后持续尝试。每轮从配对记录解析当前有效端点，未配对时只复查本机配对。终态重试不主动探测备用地址。如果仅备用地址可用，需等既有路由机制切换或当前地址恢复。观察到来源重新可达可提前唤醒。同一版本共用在途请求，永久删除可越过在途 Done。复制认领的租约和对账节奏不变。
+  - B 持续运行且无唤醒事件时，从上一次失败完成到下轮尝试最多约 30 分钟，另计能力预检和请求耗时。休眠可能延长等待。拒绝访问、归属不符、来源找不到记录或不支持协议时停止周期重试，问题解决后可用 `kanban task claim-sync-tombstones` 手动追补。
+  - 卡片保存到终态入队之间若进程退出，不能保证自动找回。手动追补没有终态记录的历史卡时只补同一认领、同一代次且仍在 Done 的卡。迁移也可能导致原项目缺卡，因此手动追补和复制卡升级都不凭缺卡推断永久删除。重开后的新结案按结案时间区分，旧 Done 回执不会覆盖新结案或永久删除。
