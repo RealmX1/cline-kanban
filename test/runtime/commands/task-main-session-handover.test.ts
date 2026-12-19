@@ -365,6 +365,24 @@ describe("main-session-handover CLI 子命令族", () => {
 			"--existing-session-id",
 		],
 		[
+			"按原题交接只能由本实例真人网页发起",
+			[
+				"--task-id",
+				"t1",
+				"--expected-main-session-id",
+				"s1",
+				"--request-id",
+				VALID_UUID,
+				"--agent-id",
+				"codex",
+				"--context-inheritance-mode",
+				"fresh_context_with_initial_prompt",
+				"--start-in-plan-mode",
+				"true",
+			],
+			"--context-inheritance-mode",
+		],
+		[
 			"既有 peer 携带 --context-inheritance-mode",
 			[
 				"--task-id",

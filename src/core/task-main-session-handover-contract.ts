@@ -21,11 +21,19 @@ export const taskMainSessionHandoverExistingPeerAgentIdSchema = z.enum([
 ]);
 export const taskMainSessionHandoverContextInheritanceModeSchema = z.enum([
 	"fresh_context_with_handover_material",
+	"fresh_context_with_initial_prompt",
 	"fork_complete_native_conversation",
 ]);
 export type TaskMainSessionHandoverContextInheritanceMode = z.infer<
 	typeof taskMainSessionHandoverContextInheritanceModeSchema
 >;
+
+// 旧客户端可能在已有会话上附带新建选项，沿用忽略行为。原题草稿必须明确指定新目标。
+const ignoredExistingTargetContextMode = z
+	.unknown()
+	.refine((mode) => mode !== "fresh_context_with_initial_prompt", "按原题交接必须新建会话。")
+	.transform(() => undefined)
+	.optional();
 
 export const taskMainSessionHandoverDestinationSchema = z.discriminatedUnion("kind", [
 	z.object({
@@ -35,17 +43,30 @@ export const taskMainSessionHandoverDestinationSchema = z.discriminatedUnion("ki
 	}),
 	z.object({
 		kind: z.literal("new_codex_session"),
-		contextInheritanceMode: taskMainSessionHandoverContextInheritanceModeSchema.optional(),
+		contextInheritanceMode: taskMainSessionHandoverContextInheritanceModeSchema
+			.exclude(["fresh_context_with_initial_prompt"])
+			.optional(),
 	}),
-	z.object({ kind: z.literal("existing_codex_session"), taskConversationSessionId: z.string().min(1) }),
+	z.object({
+		kind: z.literal("existing_codex_session"),
+		contextInheritanceMode: ignoredExistingTargetContextMode,
+		taskConversationSessionId: z.string().min(1),
+	}),
 	z.object({
 		kind: z.literal("existing_agent_session"),
+		contextInheritanceMode: ignoredExistingTargetContextMode,
 		agentId: taskMainSessionHandoverExistingPeerAgentIdSchema,
 		taskConversationSessionId: z.string().min(1),
 	}),
 ]);
 
 export type TaskMainSessionHandoverDestination = z.infer<typeof taskMainSessionHandoverDestinationSchema>;
+export function isInitialPromptHandover(destination: TaskMainSessionHandoverDestination): boolean {
+	return (
+		destination.kind === "new_agent_session" &&
+		destination.contextInheritanceMode === "fresh_context_with_initial_prompt"
+	);
+}
 export function resolveTaskMainSessionHandoverTargetAgentId(
 	destination: TaskMainSessionHandoverDestination,
 ): TaskMainSessionHandoverAgentId {
@@ -335,9 +356,18 @@ const taskMainSessionHandoverSessionInterruptionSchema = z.object({
 	lastError: z.string().nullable(),
 });
 
+const initialPromptVersionSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+
 // 正文写持久交接目录；卡片只保存小型控制记录，以免热路径反复广播整份 transcript。
-export const taskMainSessionHandoverRecordSchema = z.object({
+const handoverRecordSchema = z.object({
 	handoverId: z.string(),
+	initialPromptSnapshot: z
+		.object({
+			version: initialPromptVersionSchema,
+			taskCreatedAt: z.number(),
+			workspacePath: z.string().min(1),
+		})
+		.optional(),
 	sourceTaskConversationSessionId: z.string(),
 	targetTaskConversationSessionId: z.string(),
 	destination: taskMainSessionHandoverDestinationSchema,
@@ -405,10 +435,15 @@ export const taskMainSessionHandoverRecordSchema = z.object({
 		.optional(),
 	failureHistory: z.array(z.object({ occurredAt: z.number(), message: z.string() })).optional(),
 });
+export const taskMainSessionHandoverRecordSchema = handoverRecordSchema.extend({
+	// 重新交接只在等待切主期间保留一层。取消等待应恢复原暂停，不能放行自动操作。
+	previousInitialPromptWait: handoverRecordSchema.optional(),
+});
 export type TaskMainSessionHandoverRecord = z.infer<typeof taskMainSessionHandoverRecordSchema>;
 
 export const taskMainSessionHandoverPrepareRequestSchema = z.object({ taskId: z.string().min(1) });
 export const taskMainSessionHandoverCancelRequestSchema = z.object({
+	finishInitialPromptWait: z.literal(true).optional(),
 	taskId: z.string().min(1),
 	expectedHandoverId: z.string().min(1).optional(),
 });
@@ -436,24 +471,40 @@ export const taskMainSessionHandoverInterruptRequestSchema = z.object({
 	confirmedInterruptionFingerprints,
 });
 export type TaskMainSessionHandoverInterruptRequest = z.infer<typeof taskMainSessionHandoverInterruptRequestSchema>;
-export const taskMainSessionHandoverRequestSchema = z.object({
-	taskId: z.string().min(1),
-	expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),
-	confirmedInterruptionFingerprints: confirmedInterruptionFingerprints.optional(),
-	expectedMainTaskConversationSessionId: z.string().min(1),
-	requestId: z.string().uuid(),
-	destination: taskMainSessionHandoverDestinationSchema,
-	busySessionHandoverStrategy: taskMainSessionHandoverBusySessionStrategySchema.optional(),
-	// 省略时向后兼容既有调用方，按 send_handover_report 处理。
-	handoverPromptMode: taskMainSessionHandoverPromptModeSchema.optional(),
-	materialSelection: taskMainSessionHandoverMaterialSelectionSchema.optional(),
-	customReportPromptBody: z.string().optional(),
-	includeCodexPlanPrefix: z.boolean().optional(),
-	startNewTargetInPlanMode: z.boolean().optional(),
-	modelId: z.string().trim().min(1).optional(),
-	userContextNotes: z.string().default(""),
-	additionalPlanReferencePaths: z.array(z.string().min(1)).default([]),
-});
+export const taskMainSessionHandoverRequestSchema = z
+	.object({
+		taskId: z.string().min(1),
+		expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),
+		confirmedInterruptionFingerprints: confirmedInterruptionFingerprints.optional(),
+		expectedMainTaskConversationSessionId: z.string().min(1),
+		requestId: z.string().uuid(),
+		expectedInitialPromptVersion: initialPromptVersionSchema.optional(),
+		destination: taskMainSessionHandoverDestinationSchema,
+		busySessionHandoverStrategy: taskMainSessionHandoverBusySessionStrategySchema.optional(),
+		// 省略时向后兼容既有调用方，按 send_handover_report 处理。
+		handoverPromptMode: taskMainSessionHandoverPromptModeSchema.optional(),
+		materialSelection: taskMainSessionHandoverMaterialSelectionSchema.optional(),
+		customReportPromptBody: z.string().optional(),
+		includeCodexPlanPrefix: z.boolean().optional(),
+		startNewTargetInPlanMode: z.boolean().optional(),
+		modelId: z.string().trim().min(1).optional(),
+		userContextNotes: z.string().default(""),
+		additionalPlanReferencePaths: z.array(z.string().min(1)).default([]),
+	})
+	.refine(
+		(input) =>
+			isInitialPromptHandover(input.destination)
+				? input.expectedInitialPromptVersion !== undefined &&
+					input.expectedTaskIncarnationCreatedAtEpochMs !== undefined &&
+					input.handoverPromptMode === undefined &&
+					input.customReportPromptBody === undefined &&
+					input.includeCodexPlanPrefix === undefined &&
+					input.materialSelection === undefined &&
+					!input.userContextNotes &&
+					!input.additionalPlanReferencePaths.length
+				: input.expectedInitialPromptVersion === undefined,
+		"按原题交接需要本次预览，且不能附加材料或汇报设置。",
+	);
 export type TaskMainSessionHandoverRequest = z.infer<typeof taskMainSessionHandoverRequestSchema>;
 
 export const taskMainSessionHandoverRecoverWithNewAgentSessionRequestSchema = z.object({
@@ -479,6 +530,14 @@ export const taskMainSessionHandoverRecoveryReceiptSchema =
 
 export const taskMainSessionHandoverPrepareResponseSchema = z.object({
 	material: taskMainSessionHandoverMaterialSchema,
+	initialPromptPreview: z
+		.object({
+			version: initialPromptVersionSchema,
+			taskCreatedAt: z.number(),
+			startInPlanMode: z.boolean(),
+			imageNames: z.array(z.string()),
+		})
+		.optional(),
 	mainTaskConversationSessionId: z.string(),
 	codexPeerTaskConversationSessionIds: z.array(z.string()),
 	existingPeerCandidates: z
@@ -501,6 +560,8 @@ export const taskMainSessionHandoverPrepareResponseSchema = z.object({
 				agentId: taskMainSessionHandoverAgentIdSchema,
 				label: z.string(),
 				installationStatus: z.enum(["installed", "not_installed", "unknown"]),
+				initialPromptPermissionMode: z.string().optional(),
+				initialPromptUnavailableReason: z.string().optional(),
 				supportsModelOverride: z.boolean().optional(),
 				completeNativeConversationForkAvailability: z.object({
 					available: z.boolean(),
@@ -519,6 +580,7 @@ export const taskMainSessionHandoverPrepareResponseSchema = z.object({
 export type TaskMainSessionHandoverPrepareResponse = z.infer<typeof taskMainSessionHandoverPrepareResponseSchema>;
 
 export const taskMainSessionHandoverStatusResponseSchema = z.object({
+	canFinishInitialPromptWait: z.boolean().optional(),
 	record: taskMainSessionHandoverRecordSchema.nullable(),
 	blockingConversationSessions: handoverBlockers.optional(),
 	canInterruptBlockingSessions: z.boolean().optional(),

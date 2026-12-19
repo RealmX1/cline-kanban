@@ -187,6 +187,16 @@ export async function applyClaudeOrOmpSystemPromptOptions(
 		if (plan.snapshot) plan.snapshot.suppressesClaudeDefaultAppend = true;
 		return false;
 	}
+	if (harness === "omp" && plan.requiresNativeAppend && plan.guidance) {
+		// 显式追加参数覆盖 APPEND_SYSTEM.md，合并原生追加文件以保留原工作区指导。
+		const text = ompFiles?.append ? `${await readFile(ompFiles.append, "utf8")}\n\n${plan.guidance}` : plan.guidance;
+		const option = "--append-system-prompt";
+		insertSystemPromptArguments(args, option, await writeSystemPromptLaunchFile(harness, ".md", text));
+		if (ompFiles?.append && plan.snapshot)
+			plan.snapshot.nativeAppend = systemPromptHandedToHarness(`Oh My Pi 原生文件 ${ompFiles.append}`, null);
+		recordSystemPromptAppend(plan, option, plan.guidance);
+		return true;
+	}
 	if (ompFiles?.append) {
 		const source = `Oh My Pi 原生文件 ${ompFiles.append}`;
 		if (plan.usesCustomGuidance) {

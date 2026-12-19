@@ -1,4 +1,6 @@
 import type { RuntimeTaskConversationSessionMetadata } from "../core/api-contract";
+import { isInitialPromptHandover } from "../core/task-main-session-handover-contract";
+import { isTaskMainSessionHandoverPausedByExplicitStop } from "../server/task-main-session-handover-start-eligibility";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "./workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { loadWorkspaceBoardById, mutateWorkspaceState } from "./workspace-state";
 
@@ -9,6 +11,9 @@ export async function completeTaskMainSessionHandoverAfterUserMessage(input: {
 	taskConversationSessionId: string;
 	promptText: string | undefined;
 	expectedHandoverId?: string;
+	// 仅聊天入口可携带发送前读到的 Stop 版本，迟到的首发回执或原生 hook 不解除暂停。
+	explicitlyContinuesStopAt?: number;
+	hasAcceptedImages?: boolean;
 	// 接受证据读取跨 await 时，由调用方在持久化锁内复核仍是同一原生活体。
 	isAcceptedConversationIdentityStillCurrent?: () => boolean;
 	onTaskConversationSessionMetadataChanged?: (
@@ -16,7 +21,7 @@ export async function completeTaskMainSessionHandoverAfterUserMessage(input: {
 		metadata: RuntimeTaskConversationSessionMetadata,
 	) => void;
 }): Promise<RuntimeTaskConversationSessionMetadata | null> {
-	if (!input.promptText?.trim() || input.promptText.includes("KANBAN_MAIN_SESSION_HANDOVER_REPORT:")) return null;
+	if (!input.promptText?.trim() && !input.hasAcceptedImages) return null;
 	const board = await loadWorkspaceBoardById(input.workspaceId);
 	const card = board.columns
 		.flatMap((column) => column.cards)
@@ -24,6 +29,10 @@ export async function completeTaskMainSessionHandoverAfterUserMessage(input: {
 			(entry) =>
 				entry.mainTaskConversationSessionId === input.taskConversationSessionId &&
 				entry.taskMainSessionHandover &&
+				(isInitialPromptHandover(entry.taskMainSessionHandover.destination)
+					? entry.taskMainSessionHandover.status === "awaiting_user_message" ||
+						input.explicitlyContinuesStopAt !== undefined
+					: !!input.promptText?.trim() && !input.promptText.includes("KANBAN_MAIN_SESSION_HANDOVER_REPORT:")) &&
 				(input.expectedHandoverId === undefined ||
 					entry.taskMainSessionHandover.handoverId === input.expectedHandoverId) &&
 				["report_delivery_pending", "awaiting_user_message", "failed"].includes(
@@ -47,6 +56,11 @@ export async function completeTaskMainSessionHandoverAfterUserMessage(input: {
 			if (
 				input.isAcceptedConversationIdentityStillCurrent?.() === false ||
 				!currentHandover ||
+				(isInitialPromptHandover(currentHandover.destination) &&
+					currentHandover.status !== "awaiting_user_message" &&
+					(!isTaskMainSessionHandoverPausedByExplicitStop(currentHandover) ||
+						input.expectedHandoverId !== currentHandover.handoverId ||
+						input.explicitlyContinuesStopAt !== currentHandover.updatedAt)) ||
 				currentHandover.handoverId !== card.taskMainSessionHandover?.handoverId ||
 				currentCard.mainTaskConversationSessionId !== input.taskConversationSessionId ||
 				!["report_delivery_pending", "awaiting_user_message", "failed"].includes(currentHandover.status)
@@ -64,7 +78,11 @@ export async function completeTaskMainSessionHandoverAfterUserMessage(input: {
 										...entry,
 										taskMainSessionHandover: {
 											...currentHandover,
-											status: "completed" as const,
+											status:
+												isInitialPromptHandover(currentHandover.destination) &&
+												isTaskMainSessionHandoverPausedByExplicitStop(currentHandover)
+													? ("cancelled" as const)
+													: ("completed" as const),
 											automaticRecovery: undefined,
 											errorMessage: null,
 											updatedAt: Date.now(),

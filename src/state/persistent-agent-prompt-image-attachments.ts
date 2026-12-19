@@ -17,6 +17,27 @@ function attachmentDirectoryPath() {
 	return join(getRuntimeHomePath(), "persistent-agent-prompt-image-attachments");
 }
 
+export function resolvePersistentAgentPromptImageAttachment(
+	image: RuntimeTaskImage,
+): AgentPromptImageAttachmentReference {
+	const extension = IMAGE_EXTENSION_BY_MIME_TYPE[image.mimeType];
+	const imageBytes = Buffer.from(image.data, "base64");
+	if (
+		!extension ||
+		!imageBytes.length ||
+		imageBytes.length > 20 * 1024 * 1024 ||
+		imageBytes.toString("base64") !== image.data
+	)
+		throw new Error("图片格式无效或超过 20MB 限额。");
+	const imageAttachmentId = createHash("sha256").update(image.mimeType).update(imageBytes).digest("hex");
+	return {
+		imageAttachmentId,
+		imageFilePath: join(attachmentDirectoryPath(), `${imageAttachmentId}${extension}`),
+		imageMimeType: image.mimeType,
+		imageDisplayName: image.name ?? "参考图片",
+	};
+}
+
 export async function savePersistentAgentPromptImageAttachments(
 	images: RuntimeTaskImage[],
 ): Promise<AgentPromptImageAttachmentReference[]> {
@@ -24,17 +45,8 @@ export async function savePersistentAgentPromptImageAttachments(
 	await mkdir(directoryPath, { recursive: true, mode: 0o700 });
 	return await Promise.all(
 		images.map(async (image) => {
-			const extension = IMAGE_EXTENSION_BY_MIME_TYPE[image.mimeType];
-			const imageBytes = Buffer.from(image.data, "base64");
-			if (
-				!extension ||
-				!imageBytes.length ||
-				imageBytes.length > 20 * 1024 * 1024 ||
-				imageBytes.toString("base64") !== image.data
-			)
-				throw new Error("图片格式无效或超过 20MB 限额。");
-			const imageAttachmentId = createHash("sha256").update(image.mimeType).update(imageBytes).digest("hex");
-			const imageFilePath = join(directoryPath, `${imageAttachmentId}${extension}`);
+			const reference = resolvePersistentAgentPromptImageAttachment(image);
+			const { imageAttachmentId, imageFilePath } = reference;
 			// 内容寻址只写同一内容；先写图片再写元数据，返回时引用已可跨重启读取。
 			const metadataFilePath = join(directoryPath, `${imageAttachmentId}.json`);
 			await lockedFileSystem.withLock({ path: metadataFilePath }, async () => {
@@ -44,19 +56,14 @@ export async function savePersistentAgentPromptImageAttachments(
 				} catch (error) {
 					if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 				}
-				await writeFile(imageFilePath, imageBytes, { mode: 0o600 });
+				await writeFile(imageFilePath, Buffer.from(image.data, "base64"), { mode: 0o600 });
 				await lockedFileSystem.writeJsonFileAtomic(
 					metadataFilePath,
 					{ ...image, id: imageAttachmentId },
 					{ lock: null },
 				);
 			});
-			return {
-				imageAttachmentId,
-				imageFilePath,
-				imageMimeType: image.mimeType,
-				imageDisplayName: image.name ?? "参考图片",
-			};
+			return reference;
 		}),
 	);
 }

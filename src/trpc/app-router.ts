@@ -828,6 +828,7 @@ import type {
 	TaskMainSessionHandoverStatusResponse,
 } from "../core/task-main-session-handover-contract";
 import {
+	isInitialPromptHandover,
 	taskMainSessionHandoverCancelRequestSchema,
 	taskMainSessionHandoverInterruptRequestSchema,
 	taskMainSessionHandoverPrepareRequestSchema,
@@ -1084,16 +1085,19 @@ export interface RuntimeTrpcContext {
 		prepare: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: { taskId: string },
+			verifiedLocalBrowser?: boolean,
 		) => Promise<TaskMainSessionHandoverPrepareResponse>;
 		request: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser?: boolean,
 		) => Promise<TaskMainSessionHandoverStatusResponse>;
 		interrupt: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverInterruptRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser?: boolean,
 		) => Promise<TaskMainSessionHandoverStatusResponse>;
 		getStatus: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -1113,11 +1117,13 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverCancelRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser?: boolean,
 		) => Promise<{ record: TaskMainSessionHandoverRecord | null }>;
 		retry: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: TaskMainSessionHandoverRetryRequest,
 			evidence?: KanbanRequestOriginActorEvidence,
+			verifiedLocalBrowser?: boolean,
 		) => Promise<{ record: TaskMainSessionHandoverRecord | null }>;
 	};
 	requestedWorkspaceId: string | null;
@@ -2104,6 +2110,10 @@ function doesRequestCarryWorkingAgentActorClaims(ctx: RuntimeTrpcContext): boole
 	);
 }
 
+function canStartInitialPromptHandover(ctx: RuntimeTrpcContext) {
+	return !ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin && isVerifiedHumanBrowserSession(ctx);
+}
+
 function canInterruptHandover(ctx: RuntimeTrpcContext, writing = false) {
 	const peer = ctx.peerKanbanInstanceAccessorPrincipal;
 	const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
@@ -2782,7 +2792,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.query(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
 			return ctx.taskMainSessionHandoverApi
-				.prepare(ctx.workspaceScope, input)
+				.prepare(ctx.workspaceScope, input, canStartInitialPromptHandover(ctx))
 				.then((result) => ({ ...result, canInterruptBlockingSessions: canInterruptHandover(ctx) }));
 		}),
 	requestTaskMainSessionHandover: workspaceProcedure
@@ -2791,6 +2801,8 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (isInitialPromptHandover(input.destination) && !canStartInitialPromptHandover(ctx))
+				throw new TRPCError({ code: "FORBIDDEN", message: "仅本实例真人网页可按原题交接。" });
 			if (
 				input.busySessionHandoverStrategy === "interrupt_blocking_sessions" &&
 				(!canInterruptHandover(ctx, true) ||
@@ -2834,6 +2846,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				ctx.workspaceScope,
 				effectiveInput,
 				ctx.kanbanRequestOriginActorEvidence,
+				canStartInitialPromptHandover(ctx),
 			);
 		}),
 	interruptTaskMainSessionHandover: workspaceProcedure
@@ -2847,6 +2860,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				ctx.workspaceScope,
 				input,
 				ctx.kanbanRequestOriginActorEvidence,
+				canStartInitialPromptHandover(ctx),
 			);
 		}),
 	getTaskMainSessionHandoverStatus: workspaceProcedure
@@ -2854,16 +2868,44 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.query(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi
-				.getStatus(ctx.workspaceScope, input)
-				.then((result) => ({ ...result, canInterruptBlockingSessions: canInterruptHandover(ctx) }));
+			return ctx.taskMainSessionHandoverApi.getStatus(ctx.workspaceScope, input).then((result) => {
+				if (
+					result.record &&
+					isInitialPromptHandover(result.record.destination) &&
+					!canStartInitialPromptHandover(ctx)
+				)
+					return {
+						...result,
+						canInterruptBlockingSessions: false,
+						recoveryAvailability: result.recoveryAvailability && {
+							...result.recoveryAvailability,
+							canRetryUndeliveredReport: false,
+							blockReason: "仅本实例真人网页可处理原题交接。",
+						},
+					};
+				return {
+					...result,
+					canInterruptBlockingSessions: canInterruptHandover(ctx),
+					canFinishInitialPromptWait:
+						result.record?.status === "awaiting_user_message" &&
+						isInitialPromptHandover(result.record.destination) &&
+						canStartInitialPromptHandover(ctx),
+				};
+			});
 		}),
 	cancelTaskMainSessionHandover: workspaceProcedure
 		.input(taskMainSessionHandoverCancelRequestSchema)
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.cancel(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
+			if (input.finishInitialPromptWait && !canStartInitialPromptHandover(ctx))
+				throw new TRPCError({ code: "FORBIDDEN", message: "仅本实例真人网页可解除原题交接暂停。" });
+			return ctx.taskMainSessionHandoverApi.cancel(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+				canStartInitialPromptHandover(ctx),
+			);
 		}),
 	retryTaskMainSessionHandover: workspaceProcedure
 		.input(taskMainSessionHandoverRetryRequestSchema)
@@ -2877,6 +2919,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 					? { ...input, forbidInterruptBlockingSessions: true }
 					: input,
 				ctx.kanbanRequestOriginActorEvidence,
+				canStartInitialPromptHandover(ctx),
 			);
 		}),
 	recoverTaskMainSessionHandoverWithNewAgentSession: workspaceProcedure
@@ -3241,6 +3284,8 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
+			if (input.source === "task_main_session_handover")
+				throw new TRPCError({ code: "FORBIDDEN", message: "交接首发仅允许由运行时投递。" });
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			let request = input;
 			if (peerOrigin) {

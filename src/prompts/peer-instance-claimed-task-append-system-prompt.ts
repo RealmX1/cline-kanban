@@ -11,6 +11,7 @@
 import { isHomeAgentSessionId } from "../core/home-agent-session";
 import type { PeerTaskFreshMainSessionHandover } from "../core/peer-task-claim-local-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { isInitialPromptHandover } from "../core/task-main-session-handover-contract";
 import { readPeerTaskClaimRecord } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-record-store";
 import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 import { resolveAppendSystemPromptCommandPrefix } from "./append-system-prompt";
@@ -91,6 +92,13 @@ export async function resolvePeerInstanceClaimedTaskAppendSystemPrompt(input: {
 				};
 		} else {
 			const mainSessionId = resolveMainTaskConversationSessionId(card);
+			// 原题接任者与认领当时的首次启动不同，不能把来源报告作为系统指导带入。
+			const handover = card.taskMainSessionHandover;
+			if (
+				handover?.targetTaskConversationSessionId === input.taskConversationSessionId &&
+				isInitialPromptHandover(handover.destination)
+			)
+				return null;
 			// 全新会话第一次跑起来之后，主会话就有了本机的原生身份；之后再全新启动不再重复这份交接。
 			if (
 				transfer.mainSessionContinuation === "fresh_session" &&
