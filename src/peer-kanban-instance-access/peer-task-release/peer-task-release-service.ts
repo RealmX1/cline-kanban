@@ -205,8 +205,8 @@ function findCardWithColumn(
 	return null;
 }
 
-// http(s) 的用户名常是令牌（https://<token>@host），连同口令一起去掉；ssh 等协议的用户名是登录账号（ssh://git@host），
-// 不是凭据，去掉它认领方克隆时会以本机默认用户名登录而认证失败——只去口令。
+// HTTP(S) 地址里的用户名可能是访问令牌，须与密码一并移除。
+// SSH 等协议依赖用户名选择登录账号，删除它会退回本机默认账号，因此只移除密码。
 export function stripCredentialsFromRemoteUrl(url: string): string {
 	try {
 		const parsed = new URL(url);
@@ -2831,23 +2831,29 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		return await withTaskClosureLifecycleLocks(scope.workspaceId, [input.sourceTask.taskId], async () =>
 			peerTaskReleaseJournalStoreFor(scope.workspaceId).mutate<PeerTaskReleaseSyncClaimedTaskTerminalStateResponse>(
 				async (current) => {
-					const latest =
-						current.releases.find((candidate) => candidate.releaseKey === preferredReleaseKey) ??
-						current.releases.find(
-							(candidate) =>
-								candidate.phase === "released" &&
-								candidate.claimingPeerInstance.persistentKanbanInstanceId ===
-									origin.originPersistentKanbanInstanceId &&
-								candidate.sourceTask.taskId === input.sourceTask.taskId &&
-								candidate.sourceTask.taskIncarnationCreatedAtEpochMs ===
-									input.sourceTask.taskIncarnationCreatedAtEpochMs,
-						);
+					// 换 grant 仍可按同一持久实例与 claimId 找回，不能仅凭同号卡认领别的迁出记录。
+					const latest = current.releases.find((candidate) => candidate.releaseKey === preferredReleaseKey);
 					if (!latest) {
 						return {
 							document: null,
 							result: {
 								outcome: "not_found",
 								message: "来源实例上找不到对应的已迁出记录。",
+								movedSourceTombstoneToDone: false,
+								claimedTaskTerminalState: null,
+							},
+						};
+					}
+					if (
+						latest.claimingPeerInstance.persistentKanbanInstanceId !== origin.originPersistentKanbanInstanceId ||
+						latest.sourceTask.taskId !== input.sourceTask.taskId ||
+						latest.sourceTask.taskIncarnationCreatedAtEpochMs !== input.sourceTask.taskIncarnationCreatedAtEpochMs
+					) {
+						return {
+							document: null,
+							result: {
+								outcome: "rejected",
+								message: "终态同步携带的实例或来源卡身份与迁出记录不一致。",
 								movedSourceTombstoneToDone: false,
 								claimedTaskTerminalState: null,
 							},
@@ -2929,7 +2935,9 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 						(found.columnId === "trash" &&
 							found.card.taskPeerInstanceOwnershipTransfer?.role === "releasing_to_peer_instance" &&
 							found.card.taskPeerInstanceOwnershipTransfer.claimedTaskTerminalState?.terminalKind ===
-								terminalState.terminalKind);
+								terminalState.terminalKind &&
+							found.card.taskPeerInstanceOwnershipTransfer.claimedTaskTerminalState.observedAtEpochMs ===
+								terminalState.observedAtEpochMs);
 					if (alreadySameRecord && cardAlreadyInTrashWithTerminalState) {
 						return {
 							document: null,
@@ -3088,7 +3096,11 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 
 	// ── 启动恢复与租约 ──────────────────────────────────────────────────────────────
 
-	const reconcileCardWithRecord = async (scope: PeerTaskReleaseWorkspaceScope, record: PeerTaskReleaseRecord) => {
+	const reconcileCardWithRecord = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		record: PeerTaskReleaseRecord,
+		locked = false,
+	): Promise<void> => {
 		const board = await loadWorkspaceBoardById(scope.workspaceId);
 		const found = findCardWithColumn(board, record.sourceTask.taskId);
 		if (!found || found.card.createdAt !== record.sourceTask.taskIncarnationCreatedAtEpochMs) return;
@@ -3103,7 +3115,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			record.claimedTaskTerminalState !== null &&
 			(found.columnId !== "trash" ||
 				transfer?.role !== "releasing_to_peer_instance" ||
-				transfer.claimedTaskTerminalState?.terminalKind !== record.claimedTaskTerminalState.terminalKind);
+				transfer.claimedTaskTerminalState?.terminalKind !== record.claimedTaskTerminalState.terminalKind ||
+				transfer.claimedTaskTerminalState.observedAtEpochMs !== record.claimedTaskTerminalState.observedAtEpochMs);
 		if (
 			transfer?.role === "releasing_to_peer_instance" &&
 			transfer.claimId === record.claimId &&
@@ -3117,15 +3130,22 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			transfer?.role === "copied_from_peer_instance_without_release_evidence" ||
 			(transfer?.role === "claimed_from_peer_instance" && transfer.phase === "active");
 		if (transfer && transfer.claimId !== record.claimId && !transferIsExecutableLeftover) return;
-		await withTaskClosureLifecycleLocks(scope.workspaceId, [record.sourceTask.taskId], async () =>
-			writeCardTransfer(
-				scope,
-				record,
-				releasingTransferOf(record, phase),
-				transfer?.claimId ?? null,
-				"peer_task_release_recovered",
-				needsTerminalStateOrTrashSync ? { moveReleasedTombstoneToTrash: true } : undefined,
-			),
+		if (!locked) {
+			// 只在确需修复时重读。启动扫描至取得锁之间可能已收到更高优先级的删除通知。
+			await withTaskClosureLifecycleLocks(scope.workspaceId, [record.sourceTask.taskId], async () => {
+				const journal = await peerTaskReleaseJournalStoreFor(scope.workspaceId).read();
+				const latest = journal.releases.find((item) => item.releaseKey === record.releaseKey);
+				if (latest) await reconcileCardWithRecord(scope, latest, true);
+			});
+			return;
+		}
+		await writeCardTransfer(
+			scope,
+			record,
+			releasingTransferOf(record, phase),
+			transfer?.claimId ?? null,
+			"peer_task_release_recovered",
+			needsTerminalStateOrTrashSync ? { moveReleasedTombstoneToTrash: true } : undefined,
 		);
 	};
 
