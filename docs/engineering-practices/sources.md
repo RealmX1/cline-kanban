@@ -38,6 +38,12 @@
 
 其学习命令和读取工具依赖 Hermes 环境。提炼后的笔记仍需能回到原文，重复读取也无法证明实践有效。
 
+## anthropic · Anthropic / Claude Code
+
+**主流 Harness 怎样用事件流与确定性管道替代 LLM 轮询？** [Claude Code Tools Reference](https://code.claude.com/docs/en/tools-reference.md) 的 Monitor tool 章节与 [Scheduled Tasks](https://code.claude.com/docs/en/scheduled-tasks.md)（2026-12-19 核对）介绍后台事件流监听、Channels 推送、5 分钟 Prompt Cache TTL 对定时轮询的成本影响，以及会话恢复不重启后台监控的边界；[Effective Harnesses for Long-Running Agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents) 讨论用确定性管道承载长周期状态与交接。
+
+具体工具名、超时上限（如 Monitor 最长 30 分钟）和恢复限制绑定 Claude Code，迁移到其他 Harness 时需对齐其原生后台原语或外部持久监督器。
+
 ## 扩充
 
 新增来源或明显扩大既有覆盖前，先给用户看一手入口、要解决的问题、相比现有条目增加的内容与局限，获认可后再收录。既有范围内可随研究补章节、时间码和更正。保持短名稳定，清单单独提交。
