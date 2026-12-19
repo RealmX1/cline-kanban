@@ -18,6 +18,7 @@ import {
 import {
 	getPersistedBoardFilePathForGate,
 	readTaskCreatedAtFromPersistedBoard,
+	resolvePublicationRefusalForTask,
 	resolveToolCallGateHookDenialJson,
 } from "../../../src/user-intent-records/tool-call-gate-hook";
 import { sha256Hex, type UtteranceRecord } from "../../../src/user-intent-records/utterance-index";
@@ -198,4 +199,34 @@ it("没登记过依据的卡走不到读看板文件那一步", async () => {
 	});
 	expect(denial).toBeNull();
 	expect(boardReads).toBe(0);
+});
+
+it("公开交回命令自己做的检查：依据变了的卡被拒，答复后放行；别的卡、读不到看板时都放行", async () => {
+	const decisionId = await dispatchThenRevise();
+	const check = (taskId: string, workspaceId = "ws") =>
+		resolvePublicationRefusalForTask({
+			workspaceId,
+			taskId,
+			environment: { [USER_INTENT_RECORDS_STORAGE_ROOT_ENVIRONMENT_VARIABLE]: storage.rootDirectory },
+			resolveBoardFilePath: (id) => join(directory, "boards", id, "board.json"),
+		});
+	const refusal = await check("t0001");
+	expect(refusal).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代`);
+	expect(refusal).toContain("kanban user-intent answer");
+	expect(await check("t0002")).toBeNull();
+	expect(await check("t0001", "missing")).toBeNull();
+	await answerDecisionChange(storage, () => loadDecisionLedger(storage, UTTERANCES), {
+		task: TASK,
+		decisionId,
+		answering: { kind: "version", reference: `${decisionId}@2` },
+		answer: "not_affected",
+		explanation: "这张卡没用到导出。",
+	});
+	expect(await check("t0001")).toBeNull();
+	const verdicts = (await readRecordLines(recordsPaths.gateVerdicts(storage.rootDirectory))).records;
+	expect(verdicts.map((record) => [record.commandKind, record.outcome])).toEqual([
+		["publish", "blocked"],
+		["publish", "error_allowed"],
+		["publish", "allowed"],
+	]);
 });

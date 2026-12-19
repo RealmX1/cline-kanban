@@ -219,6 +219,8 @@ export interface NotificationPatrolObservation {
 	markerInRecipientSession: { found: true; messageLocator: string } | { found: false } | "unknown";
 	/** 看板对最近一次发送的说法；还没发过时为 null。 */
 	lastDeliveryOutcome: KanbanDeliveryOutcome | null;
+	/** 看板对最近一次发送拿到的原生接受证据（通道和原生事件编号）；没有时为 null。 */
+	nativeAcceptance: string | null;
 	/** 对方此刻能不能收程序消息（会话活着、没被用户停下、不是没启动的卡）；查不到时为 "unknown"。 */
 	recipientCanReceiveNow: boolean | "unknown";
 }
@@ -240,6 +242,13 @@ export function decideNotificationPatrolStep(
 	const marker = observation.markerInRecipientSession;
 	if (marker !== "unknown" && marker.found)
 		return { state: "read_in_recipient_session", detail: marker.messageLocator, action: "none" };
+	// 看板有对方 agent 原生的接受证据时同样算读到：走原生收件箱的消息不是用户消息，转录里按用户消息找不到。
+	if (observation.nativeAcceptance)
+		return {
+			state: "read_in_recipient_session",
+			detail: `看板的原生接受证据：${observation.nativeAcceptance}`,
+			action: "none",
+		};
 	const attempts = notification.sendAttempts.length;
 	if (marker === "unknown")
 		return { state: "unknown", detail: "读不到对方的会话记录，不知道到没到；不重发", action: "none" };

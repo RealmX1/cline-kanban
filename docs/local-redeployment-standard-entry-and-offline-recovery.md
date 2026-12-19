@@ -4,6 +4,8 @@
 
 ## 请求与启动
 
+发起前先运行 `kanban user-intent deploy-check`：它列出本机「依据的决定变了、还没答复」的卡，这些卡按旧决定做的改动可能已经在候选里。列表不空时先看这些卡要不要改，再决定部不部署；执行器本身不查这一项 → [原话与决定](./user-utterances-and-decision-ledger.md)。
+
 已安装的独立 `local-deployment-execution.js` 接受以下数据合同。身份、路径、实际服务 Node 与授权来源均取本次现场；每次新部署分配新 UUID，恢复复用原目录。
 
 ```json

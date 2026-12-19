@@ -217,17 +217,25 @@ export async function patrolDecisionRevisions(request: PatrolRequest): Promise<P
 			const records: RevisionNotificationRecord[] = [];
 			try {
 				const lastAttempt = notification.sendAttempts.at(-1);
+				const lastDelivery: { outcome: KanbanDeliveryOutcome; nativeAcceptance: string | null } | null = lastAttempt
+					? await host
+							.readProgramMessageDelivery({
+								workspace: card.workspace,
+								taskId: card.card.taskId,
+								idempotencyKey: lastAttempt.idempotencyKey,
+							})
+							.then(
+								(report) => ({
+									outcome: toKanbanDeliveryOutcome(report),
+									nativeAcceptance: report?.nativeAcceptance ?? null,
+								}),
+								() => ({ outcome: "unknown" as const, nativeAcceptance: null }),
+							)
+					: null;
 				const observation: NotificationPatrolObservation = {
 					markerInRecipientSession: await findMarkerInRecipientSessions(host, card, notification),
-					lastDeliveryOutcome: lastAttempt
-						? await host
-								.readProgramMessageDelivery({
-									workspace: card.workspace,
-									taskId: card.card.taskId,
-									idempotencyKey: lastAttempt.idempotencyKey,
-								})
-								.then(toKanbanDeliveryOutcome, () => "unknown" as const)
-						: null,
+					lastDeliveryOutcome: lastDelivery?.outcome ?? null,
+					nativeAcceptance: lastDelivery?.nativeAcceptance ?? null,
 					// 没启动过的卡收不了消息；其余的交给看板判断（被回收的会话它会唤醒，用户停下的它会报失败）。
 					recipientCanReceiveNow: card.card.columnId !== "backlog",
 				};

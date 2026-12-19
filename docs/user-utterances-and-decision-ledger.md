@@ -117,7 +117,7 @@ kanban user-intent depend --task-id <卡号> --project-path <主仓库> --on D-7
 ## 改口能追上
 
 1. `decision revise` 或 `decision withdraw` 之后，程序立刻找出还依赖旧版本的在途卡（卡在看板上、不在 Done 列），给每张卡发一条通知。
-2. 通知到没到，**以对方会话里读得到为准**。通知正文带一个唯一标记，巡检到对方转录的用户消息里找它；发送命令返回成功不算。状态有四种：已发出待回读、读到了、没送到、未知。
+2. 通知到没到，**以对方会话里读得到为准**，发送命令返回成功不算。两种证据算读到：看板拿到了对方 agent 原生的接受证据（`kanban task message-status` 里的 `native_acceptance`，带通道和原生事件编号）；或者通知正文里的唯一标记出现在对方转录里、通知创建之后的用户消息中。状态有四种：已发出待回读、读到了、没送到、未知。
 3. 只有看板明确说「没写进对方输入框」时才重发，最多再发两次。还在排队或说不准的只等不发，免得同一条通知出现好几次。
 4. 没送到的、对方会话不在的、读不到对方转录的，落成待处理条目：`kanban user-intent pending`。
 5. 通知不影响拦截：没通知到的卡照样被拦。
@@ -132,7 +132,9 @@ kanban user-intent depend --task-id <卡号> --project-path <主仓库> --on D-7
 - 公开交回：`kanban cross-device-sync sync-task prepare|publish`
 - 本机部署入口：部署执行器的 `redeploy`、`prepare-redeployment`、`start-redeployment`
 
-拦截挂在 agent 的工具调用 hook 上，只对 Claude 和 Codex 生效。被拦的卡只需回答一个问题：新的决定影响不影响你，影响的话怎么改。
+拦截挂在 agent 的工具调用 hook 上，只对 Claude 和 Codex 生效。公开交回命令自己再查一次（`prepare` 返回前、`publish` 推送前）：经脚本或技能执行入口发起的交回不过 hook，靠这一道。这次检查跑在主线锁里，两秒内没查完就放行并留下记录。
+
+被拦的卡只需回答一个问题：新的决定影响不影响你，影响的话怎么改。
 
 ```bash
 kanban user-intent answer --decision D-7k2m --answering D-7k2m@3 \
@@ -143,7 +145,7 @@ kanban user-intent answer --decision D-7k2m --answering D-7k2m@3 \
 
 ### 边界，写在明处
 
-- 只认字面上直接执行的命令。包在 `sh -c "…"`、脚本文件或别名里的认不出来；引号里的字样不算。
+- hook 只认字面上直接执行的命令。包在 `sh -c "…"`、脚本文件或别名里的认不出来；引号里的字样不算。公开交回有命令自己的检查兜底，提交、推送和部署没有。
 - hook 出错时放行，并在裁决记录里留下原因；巡检会把「最近出过错并放行」报成待处理条目。
 - 开关三档，`kanban user-intent gate set <档> --reason <原因>`：`block`（默认，拦）、`record_only`（只记不拦）、`off`（不拦不记）。不在 `block` 时巡检会报出来。
 - 执行在别的设备上的卡，本机拦不住，巡检会标出来。
@@ -162,6 +164,7 @@ kanban user-intent deploy-check
 ## 已知缺口
 
 - 别的 agent（Kimi、OMP、Cursor 等）的会话不收，也不拦。
+- 经 Claude 原生收件箱送达的程序消息不是用户消息（来源是 peer），解析时就不产出，不用对投递登记。看板还没拿到原生接受证据的那一小段时间里，这类通知会显示成「没送到」，下次巡检改正。
 - 看板外的会话要手动指定转录才收。
 - 分辨程序投递靠看板的投递登记。看板把一条程序消息登记成「人写的消息」时（调用方没有声明来源），这里跟着认错。
 - 看板的投递归档开始之前的消息，对不上登记：键入的照收，整条粘贴的不收。

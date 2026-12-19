@@ -72,7 +72,7 @@ import {
 	type UtteranceRecord,
 	verifyQuoteAgainstUtterance,
 } from "../user-intent-records/utterance-index";
-import { createRuntimeTrpcClient, printJson, sendTaskMessageCommand } from "./task";
+import { createRuntimeTrpcClient, printJson, sendTaskMessageCommand, toTaskMessageCommandResult } from "./task";
 
 const NOTIFICATION_SOURCE = "user-intent-records";
 // 对方正忙时在看板队列里最多等这么久；等不到就由巡检记成没送到。
@@ -84,8 +84,17 @@ function openStorage(): RecordsStorage {
 	return createRecordsStorage(resolveUserIntentRecordsRootDirectory(process.env));
 }
 
+function describeNativeAcceptance(
+	acceptance: ReturnType<typeof toTaskMessageCommandResult>["native_acceptance"],
+): string | null {
+	return acceptance ? `${acceptance.channel}#${acceptance.native_event_id}` : null;
+}
+
 function createHost(): UserIntentHostAccess {
 	return createKanbanHostAccess({
+		// 有没有原生接受证据，用看板消息命令自己的口径，不另写一套。
+		describeNativeAcceptance: (record) =>
+			describeNativeAcceptance(toTaskMessageCommandResult(record).native_acceptance),
 		async queryTaskCreatorCategory(card) {
 			const response = await createRuntimeTrpcClient(card.workspaceId).workUnit.getTaskCreationOrigin.query({
 				taskId: card.taskId,
@@ -113,6 +122,7 @@ function createHost(): UserIntentHostAccess {
 					// 当场的结果只说明看板受理了没有；到没到由巡检之后去查。
 					outcome: result.terminal_delivery_status === "delivery_failed" ? "unknown" : "still_queued",
 					detail: reason ? `${result.terminal_delivery_status}（${reason}）` : result.terminal_delivery_status,
+					nativeAcceptance: describeNativeAcceptance(result.native_acceptance),
 				};
 			} catch (error) {
 				return { outcome: "definitely_failed", detail: `看板没有受理：${toErrorMessage(error)}` };

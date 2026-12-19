@@ -209,7 +209,14 @@ export function findAssistantTextBeforeUserMessageWithSessionContextCore(
 }
 
 /** 看板注入账本里的一条记录，换成这个模块认的说法。能不能重发照看板自己的口径。 */
-export function toHostMessageDeliveryReport(record: TaskMessageInjectionRecord): HostMessageDeliveryReport {
+export function toHostMessageDeliveryReport(
+	record: TaskMessageInjectionRecord,
+	nativeAcceptance: string | null = null,
+): HostMessageDeliveryReport {
+	return { ...classifyInjectionRecordDelivery(record), nativeAcceptance };
+}
+
+function classifyInjectionRecordDelivery(record: TaskMessageInjectionRecord): HostMessageDeliveryReport {
 	const detail = record.terminal_delivery_failure_reason
 		? `${record.terminal_delivery_status}（${record.terminal_delivery_failure_reason}）`
 		: record.terminal_delivery_status;
@@ -234,14 +241,16 @@ export function normalizeDeliveryBodyLikeParsedUtterance(text: string): string {
 	return redactSecrets(text.replace(/\r\n?/gu, "\n")).text.trim();
 }
 
-export type KanbanHostAccessDependencies = Pick<
-	UserIntentHostAccess,
-	"queryTaskCreatorCategory" | "sendProgramMessage"
->;
+export interface KanbanHostAccessDependencies
+	extends Pick<UserIntentHostAccess, "queryTaskCreatorCategory" | "sendProgramMessage"> {
+	/** 看板对这条注入记录有没有原生的接受证据；口径用看板消息命令自己的，由命令层传进来。 */
+	describeNativeAcceptance(record: TaskMessageInjectionRecord): string | null;
+}
 
 export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencies): UserIntentHostAccess {
 	return {
-		...dependencies,
+		queryTaskCreatorCategory: dependencies.queryTaskCreatorCategory,
+		sendProgramMessage: dependencies.sendProgramMessage,
 
 		async deviceLabel() {
 			const identity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(() => null);
@@ -418,7 +427,7 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 				getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(input.workspace.workspaceId)),
 			);
 			const record = findTaskMessageInjectionRecord(records, input.taskId, input.idempotencyKey);
-			return record ? toHostMessageDeliveryReport(record) : null;
+			return record ? toHostMessageDeliveryReport(record, dependencies.describeNativeAcceptance(record)) : null;
 		},
 
 		rejectTextCarryingQuotaInformation(text) {

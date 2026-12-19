@@ -54,6 +54,7 @@ function observe(overrides: Partial<NotificationPatrolObservation>): Notificatio
 	return {
 		markerInRecipientSession: { found: false },
 		lastDeliveryOutcome: null,
+		nativeAcceptance: null,
 		recipientCanReceiveNow: true,
 		...overrides,
 	};
@@ -94,6 +95,22 @@ it("发送命令返回成功不算通知到：只有在对方会话里读到标�
 			}),
 		),
 	).toEqual({ state: "read_in_recipient_session", detail: "claude:s#m", action: "none" });
+});
+
+it("看板有对方 agent 原生的接受证据时算读到，哪怕转录里按用户消息找不到、甚至转录读不到", () => {
+	const accepted = { lastDeliveryOutcome: "reported_delivered", nativeAcceptance: "claude_inbox#evt-1" } as const;
+	expect(decideNotificationPatrolStep(attempts(1), observe(accepted))).toEqual({
+		state: "read_in_recipient_session",
+		detail: "看板的原生接受证据：claude_inbox#evt-1",
+		action: "none",
+	});
+	expect(
+		decideNotificationPatrolStep(attempts(1), observe({ ...accepted, markerInRecipientSession: "unknown" })).state,
+	).toBe("read_in_recipient_session");
+	// 没有原生证据时照旧：看板说送达不算数。
+	expect(decideNotificationPatrolStep(attempts(1), observe({ lastDeliveryOutcome: "reported_delivered" })).state).toBe(
+		"not_delivered",
+	);
 });
 
 it("重发只在上次确实没到、对方现在在的时候；最多再发两次", () => {

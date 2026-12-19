@@ -5,9 +5,14 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { isPlainRecord, resolveUserIntentRecordsRootDirectory } from "./records-storage";
-import { evaluateToolCallGate, matchGatedCommand, readCommandFromToolInput } from "./tool-call-gate";
+import {
+	evaluateToolCallGate,
+	evaluateToolCallGateWithinTimeLimit,
+	matchGatedCommand,
+	readCommandFromToolInput,
+} from "./tool-call-gate";
 
-/** 只对这两种 agent 生效：它们的 hook 能在工具执行前拒绝一次调用，且拒绝的写法实测过。 */
+/** 只对这两种 agent 生效：它们的 hook 能在工具执行前拒绝一次调用。 */
 const AGENTS_WHOSE_HOOK_CAN_DENY: readonly string[] = ["claude", "codex"];
 
 /**
@@ -90,6 +95,39 @@ export async function resolveToolCallGateHookDenialJson(input: ToolCallGateHookI
 				permissionDecisionReason: verdict.message,
 			},
 		});
+	} catch {
+		return null;
+	}
+}
+
+/** 公开交回在主线锁里做这次检查，不能让别的卡等：两秒内没查完就放行，并留下一条裁决记录。 */
+const PUBLICATION_CHECK_TIME_LIMIT_MS = 2_000;
+
+/**
+ * 公开交回命令自己做的同一道检查。hook 只看得见 agent 直接敲的命令；
+ * 经脚本或技能执行入口发起的交回不过 hook，要靠这里。
+ * 返回拒绝的话（与 hook 给的是同一段），或 null 放行；任何出错都放行。
+ */
+export async function resolvePublicationRefusalForTask(input: {
+	workspaceId: string;
+	taskId: string;
+	environment: NodeJS.ProcessEnv;
+	now?: () => Date;
+	resolveBoardFilePath?: (workspaceId: string) => string;
+}): Promise<string | null> {
+	try {
+		const verdict = await evaluateToolCallGateWithinTimeLimit(
+			{
+				rootDirectory: resolveUserIntentRecordsRootDirectory(input.environment),
+				taskId: input.taskId,
+				commandKind: "publish",
+				resolveTaskCreatedAt: () =>
+					readTaskCreatedAtFromPersistedBoard(input.workspaceId, input.taskId, input.resolveBoardFilePath),
+				now: input.now ?? (() => new Date()),
+			},
+			PUBLICATION_CHECK_TIME_LIMIT_MS,
+		);
+		return verdict.outcome === "blocked" ? verdict.message : null;
 	} catch {
 		return null;
 	}

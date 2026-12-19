@@ -243,6 +243,25 @@ it("看板说送达了、对方会话里却读不到：记成没送到，落成�
 	expect(after.openPendingItems).toEqual([]);
 });
 
+it("看板拿到对方 agent 原生的接受证据：不用在转录里找到标记也算读到，不落待处理条目", async () => {
+	await dispatchThenRevise();
+	const state = newState();
+	await patrol(state);
+	state.deliveryReport = {
+		outcome: "reported_delivered",
+		detail: "delivered_and_submit_confirmed",
+		nativeAcceptance: "claude_inbox#evt-1",
+	};
+	clock = new Date("2026-11-21T00:10:00.000Z");
+	const report = await patrol(state);
+	expect(report.changes[0]?.notification).toMatchObject({
+		state: "read_in_recipient_session",
+		detail: "看板的原生接受证据：claude_inbox#evt-1",
+	});
+	expect(report.openPendingItems).toEqual([]);
+	expect(state.sent).toHaveLength(1);
+});
+
 it("对方会话不在：确实没写进去的才重发，最多再发两次，之后留一条看得见的待处理", async () => {
 	await dispatchThenRevise();
 	const failed: HostMessageDeliveryReport = {

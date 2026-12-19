@@ -77,6 +77,11 @@ export interface HostMessageDeliveryReport {
 	outcome: "still_queued" | "reported_delivered" | "possibly_delivered" | "definitely_failed" | "unknown";
 	/** 看板的状态和失败原因原文，给人看。 */
 	detail: string;
+	/**
+	 * 看板拿到的对方 agent 原生的接受证据（通道和原生事件编号）。有它就算对方会话里读到了，
+	 * 不必再去转录里找；没有时不填。
+	 */
+	nativeAcceptance?: string | null;
 }
 
 export interface UserIntentHostAccess {
