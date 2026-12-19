@@ -52,10 +52,8 @@ export async function reconcilePostDeployVerification(
 				),
 		);
 		if (!active && !hasAuthorizations) continue;
-		const loadCurrentBoardTasks = () => readBoard(workspaceId);
+		const input = { workspaceId, loadCurrentBoardTasks: () => readBoard(workspaceId), nowIso };
 		try {
-			const currentBoardTasks = await loadCurrentBoardTasks();
-			const input = { workspaceId, currentBoardTasks, loadCurrentBoardTasks, nowIso };
 			if (hasAuthorizations)
 				await reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups(input);
 			if (!active) continue;

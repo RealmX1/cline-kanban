@@ -92,7 +92,7 @@ describe.sequential("reconcileGroup authored 合并", () => {
 		const group = await reconcileGroup({
 			deploymentId,
 			workspaceId: "ws-1",
-			currentBoardTasks: [{ taskId: newValidationTaskId, columnId: "validation" }],
+			loadCurrentBoardTasks: async () => [{ taskId: newValidationTaskId, columnId: "validation" }],
 			nowIso: NOW_ISO,
 		});
 
@@ -158,7 +158,7 @@ describe.sequential("reconcileGroup authored 合并", () => {
 		const group = await reconcileGroup({
 			deploymentId,
 			workspaceId: "ws-1",
-			currentBoardTasks: [{ taskId: alreadyInGroupTaskId, columnId: "validation" }],
+			loadCurrentBoardTasks: async () => [{ taskId: alreadyInGroupTaskId, columnId: "validation" }],
 			nowIso: NOW_ISO,
 		});
 
@@ -229,7 +229,7 @@ describe.sequential("reconcileGroup authored 合并", () => {
 		const group = await reconcileGroup({
 			deploymentId,
 			workspaceId: "ws-1",
-			currentBoardTasks: [{ taskId, columnId: "validation" }],
+			loadCurrentBoardTasks: async () => [{ taskId, columnId: "validation" }],
 			nowIso: NOW_ISO,
 		});
 

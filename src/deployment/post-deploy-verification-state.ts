@@ -1310,14 +1310,15 @@ export type ComputeTaskDeploymentAttributionsForDeploymentGroup = (
 	input: ComputeTaskDeploymentAttributionsForDeploymentGroupInput,
 ) => Promise<Map<string, TaskDeploymentAttributionComputation>>;
 
-export interface ReconcileGroupInput {
-	deploymentId: string;
-	// 该组所属 workspace（用于给新进 validation 任务 materialize authored 验证定义）。
+interface ReconcileWorkspaceInput {
 	workspaceId: string;
-	// 当前看板上该 workspace 的任务快照；缺席某 taskId 即视为已删除。
-	currentBoardTasks: ReconcileGroupBoardTask[];
-	loadCurrentBoardTasks?: () => Promise<ReconcileGroupBoardTask[]>;
 	nowIso: string;
+	// 必须返回完整看板，缺席即视为删除。读取失败应抛错。
+	loadCurrentBoardTasks: () => Promise<ReconcileGroupBoardTask[]>;
+}
+
+export interface ReconcileGroupInput extends ReconcileWorkspaceInput {
+	deploymentId: string;
 	// 由 runtime 注入（要用 workspace 的仓库路径起 git）；缺省 = 本轮不补算归属。
 	computeTaskDeploymentAttributionsForDeploymentGroup?: ComputeTaskDeploymentAttributionsForDeploymentGroup;
 }
@@ -1533,36 +1534,35 @@ export async function refreshVerificationTasksWithinStateLock(
 export async function reconcileGroup(
 	input: ReconcileGroupInput,
 ): Promise<RuntimePostDeployVerificationDeploymentGroup | null> {
-	const preReadState = await readPostDeployVerificationStateSnapshot(true);
-	const preReadGroup = findActiveDeploymentGroupOfWorkspace(preReadState, input.workspaceId);
-	if (!preReadGroup || preReadGroup.deploymentId !== input.deploymentId) return null;
-	const nowMs = Date.parse(input.nowIso);
-	const previousTasks = new Map(preReadGroup.tasks.map((task) => [task.taskId, task]));
-	const incarnation = new Map(
-		input.currentBoardTasks.map((card) => [card.taskId, card.taskIncarnationCreatedAtEpochMs]),
-	);
-	const taskIdsDueForAttribution = input.currentBoardTasks
-		.filter((card) => {
+	const due = new Map<string, number | undefined>();
+	let computations: Map<string, TaskDeploymentAttributionComputation> | undefined;
+	if (input.computeTaskDeploymentAttributionsForDeploymentGroup) {
+		const state = await readPostDeployVerificationStateSnapshot(true);
+		const group = findActiveDeploymentGroupOfWorkspace(state, input.workspaceId);
+		if (!group || group.deploymentId !== input.deploymentId) return null;
+		const nowMs = Date.parse(input.nowIso);
+		const previousTasks = new Map(group.tasks.map((task) => [task.taskId, task]));
+		for (const card of await input.loadCurrentBoardTasks()) {
 			const task = previousTasks.get(card.taskId);
-			return task
+			const needsAttribution = task
 				? isPostDeployVerificationTaskAwaitingVerification(task) &&
-						isTaskDeploymentAttributionDueForRecompute(task, nowMs)
+					isTaskDeploymentAttributionDueForRecompute(task, nowMs)
 				: card.columnId === "validation";
-		})
-		.map((card) => card.taskId);
-	let attributionComputationsByTaskId = new Map<string, TaskDeploymentAttributionComputation>();
-	if (input.computeTaskDeploymentAttributionsForDeploymentGroup && taskIdsDueForAttribution.length > 0) {
-		try {
-			attributionComputationsByTaskId = await input.computeTaskDeploymentAttributionsForDeploymentGroup({
-				targetDeploymentGroup: preReadGroup,
-				retainedEarlierDeploymentGroupsInAscendingOrder:
-					listRetainedEarlierDeploymentGroupsOfWorkspaceInAscendingOrder(preReadState, preReadGroup),
-				taskIds: taskIdsDueForAttribution,
-			});
-		} catch (error) {
-			logDeploymentDiagnosticWarning(
-				`[post-deploy-verification-state] 补算部署归属失败 deploymentId=${input.deploymentId}：${errorMessage(error)}`,
-			);
+			if (needsAttribution) due.set(card.taskId, card.taskIncarnationCreatedAtEpochMs);
+		}
+		if (due.size) {
+			try {
+				computations = await input.computeTaskDeploymentAttributionsForDeploymentGroup({
+					targetDeploymentGroup: group,
+					retainedEarlierDeploymentGroupsInAscendingOrder:
+						listRetainedEarlierDeploymentGroupsOfWorkspaceInAscendingOrder(state, group),
+					taskIds: [...due.keys()],
+				});
+			} catch (error) {
+				logDeploymentDiagnosticWarning(
+					`[post-deploy-verification-state] 补算部署归属失败 deploymentId=${input.deploymentId}：${errorMessage(error)}`,
+				);
+			}
 		}
 	}
 	return await mutatePostDeployVerificationState(
@@ -1570,14 +1570,16 @@ export async function reconcileGroup(
 		async (state) => {
 			const group = findActiveDeploymentGroupOfWorkspace(state, input.workspaceId);
 			if (!group || group.deploymentId !== input.deploymentId) return null;
-			const cards = (await input.loadCurrentBoardTasks?.()) ?? input.currentBoardTasks;
+			const cards = await input.loadCurrentBoardTasks();
 			await refreshVerificationTasksWithinStateLock(state, group, cards, input.nowIso, "workspace");
+			if (!computations) return group;
 			for (const task of group.tasks) {
-				const computation = attributionComputationsByTaskId.get(task.taskId);
+				const computation = computations.get(task.taskId);
 				if (
 					computation &&
 					isPostDeployVerificationTaskAwaitingVerification(task) &&
-					task.taskIncarnationCreatedAtEpochMs === incarnation.get(task.taskId)
+					due.has(task.taskId) &&
+					task.taskIncarnationCreatedAtEpochMs === due.get(task.taskId)
 				)
 					applyTaskDeploymentAttributionComputation(task, computation);
 			}
@@ -1586,14 +1588,6 @@ export async function reconcileGroup(
 		input.deploymentId,
 		true,
 	);
-}
-
-export interface ReconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroupsInput {
-	workspaceId: string;
-	// 当前看板上该 workspace 的任务快照；缺席某 taskId 即视为卡已不在看板。
-	currentBoardTasks: ReconcileGroupBoardTask[];
-	loadCurrentBoardTasks?: () => Promise<ReconcileGroupBoardTask[]>;
-	nowIso: string;
 }
 
 /**
@@ -1609,7 +1603,7 @@ export interface ReconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWor
  * 由运行时独立扫描调用，不依赖活跃组或客户端。
  */
 export async function reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups(
-	input: ReconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroupsInput,
+	input: ReconcileWorkspaceInput,
 ): Promise<void> {
 	const nowMs = Date.parse(input.nowIso);
 	const tasksClosedByRuntimeFinalizingAuthorizationsLeftInFlight: PostDeployVerificationTaskClosedWithinStateLock[] =
@@ -1621,7 +1615,7 @@ export async function reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcro
 	await mutatePostDeployVerificationState(
 		input.nowIso,
 		async (state) => {
-			const cards = (await input.loadCurrentBoardTasks?.()) ?? input.currentBoardTasks;
+			const cards = await input.loadCurrentBoardTasks();
 			const board = new Map(cards.map((card) => [card.taskId, card]));
 			// mutate 的裁剪豁免只覆盖一个 deploymentId：本次写盘就会被历史组封顶裁掉的折叠组，改动会随整组一起丢失，
 			// 照样补写就会在锁外记下盘上并不存在的结案。这类组整组消失、不留滞留记录，直接跳过。

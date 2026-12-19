@@ -839,7 +839,12 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 			},
 		];
 		for (let i = 0; i < 2; i++)
-			await reconcileGroup({ workspaceId: WORKSPACE_ID, deploymentId, nowIso: NOW_ISO, currentBoardTasks });
+			await reconcileGroup({
+				workspaceId: WORKSPACE_ID,
+				deploymentId,
+				nowIso: NOW_ISO,
+				loadCurrentBoardTasks: async () => currentBoardTasks,
+			});
 		expect(readTask("t1")?.droppedReason).toBeNull();
 	});
 
@@ -1056,7 +1061,7 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 		await reconcileGroup({
 			deploymentId: newDeploymentId,
 			workspaceId: WORKSPACE_ID,
-			currentBoardTasks: [{ taskId: "t1", columnId: "trash" }],
+			loadCurrentBoardTasks: async () => [{ taskId: "t1", columnId: "trash" }],
 			nowIso: NEW_DEPLOYMENT_RECORDED_AT_ISO,
 		});
 		expect(readTaskInDeployment(newDeploymentId, "t1")?.droppedReason).toBeNull();
@@ -1122,7 +1127,7 @@ describe.sequential("Post-Deploy Verification 移入 Done 门禁与结案", () =
 		await reconcileGroup({
 			deploymentId: newDeploymentId,
 			workspaceId: WORKSPACE_ID,
-			currentBoardTasks: [
+			loadCurrentBoardTasks: async () => [
 				{ taskId: "shipped-in-new-deployment", columnId: "trash" },
 				{ taskId: "shipped-in-earlier-deployment", columnId: "trash" },
 			],

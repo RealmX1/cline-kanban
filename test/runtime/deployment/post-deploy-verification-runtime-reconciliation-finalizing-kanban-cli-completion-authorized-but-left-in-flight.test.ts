@@ -195,13 +195,13 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			await reconcileGroup({
 				deploymentId: input.activeDeploymentId,
 				workspaceId: "ws-1",
-				currentBoardTasks: input.currentBoardTasks,
+				loadCurrentBoardTasks: async () => input.currentBoardTasks,
 				nowIso: NOW_ISO,
 			});
 		}
 		await reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups({
 			workspaceId: "ws-1",
-			currentBoardTasks: input.currentBoardTasks,
+			loadCurrentBoardTasks: async () => input.currentBoardTasks,
 			nowIso: NOW_ISO,
 		});
 	}
@@ -226,8 +226,10 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 				{ columnId: "review", occurredAt: createdAt + 2000 },
 			],
 		};
-		const scan = () => reconcilePostDeployVerification(async () => [card], NOW_ISO);
-		await scan();
+		const readBoard = vi.fn(async () => [card]);
+		await reconcilePostDeployVerification(readBoard, NOW_ISO, new Set(["ws-1"]));
+		expect(readBoard).toHaveBeenCalledTimes(1);
+		const scan = () => reconcilePostDeployVerification(readBoard, NOW_ISO);
 		await scan();
 		expect(readTaskInDeploymentGroup(second, "late")).toMatchObject({
 			droppedReason: null,
@@ -732,12 +734,13 @@ describe.sequential("runtime finalization of authorized Kanban CLI completions l
 			workspacePath: "/tmp/ws-1",
 		});
 		expect(recordedPostDeployVerificationPassedObservations).toEqual([]);
+		const readBoard = vi.fn(async () => [
+			{ taskId: "authorized-in-done-seen-by-runtime-poll", columnId: "trash" as const },
+		]);
 		for (let pass = 0; pass < 2; pass++) {
-			await reconcilePostDeployVerification(
-				async () => [{ taskId: "authorized-in-done-seen-by-runtime-poll", columnId: "trash" }],
-				new Date(realNowMs).toISOString(),
-			);
+			await reconcilePostDeployVerification(readBoard, new Date(realNowMs).toISOString());
 		}
+		expect(readBoard).toHaveBeenCalledTimes(1);
 		const finalizedTask = (
 			await deploymentApi.getPostDeployVerificationState({ workspaceId: "ws-1", workspacePath: "/tmp/ws-1" }, {})
 		).deploymentGroups

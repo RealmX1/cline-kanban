@@ -789,7 +789,7 @@ describe.sequential("post-deploy-verification-state", () => {
 		await reconcileGroup({
 			deploymentId,
 			workspaceId: "ws-1",
-			currentBoardTasks: [
+			loadCurrentBoardTasks: async () => [
 				{ taskId: "review-kept", columnId: "review" },
 				{ taskId: "moved-trash", columnId: "trash" },
 				{ taskId: "confirming", columnId: "trash" },
