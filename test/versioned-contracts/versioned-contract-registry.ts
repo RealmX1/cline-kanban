@@ -449,6 +449,12 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "INCREMENTAL_LEDGER_SCHEMA_VERSION",
+		sources: [
+			{ file: "src/validation-cache/incremental-full-suite-ledger.ts", roots: ["incrementalFullSuiteLedgerSchema"] },
+		],
+	},
+	{
 		// 「原话与决定」的本机记录：目录布局和每一类只追加记录的形状。
 		versionConstant: "USER_INTENT_RECORDS_FORMAT_VERSION",
 		sources: [
@@ -463,12 +469,6 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 			{ file: "src/user-intent-records/pending-items.ts", roots: ["pendingItemRecordSchema"] },
 			{ file: "src/user-intent-records/utterance-collector.ts", roots: ["UtteranceCoverageFile"] },
 			{ file: "src/user-intent-records/utterance-collection.ts", roots: ["UtteranceExclusionReason"] },
-		],
-	},
-	{
-		versionConstant: "INCREMENTAL_LEDGER_SCHEMA_VERSION",
-		sources: [
-			{ file: "src/validation-cache/incremental-full-suite-ledger.ts", roots: ["incrementalFullSuiteLedgerSchema"] },
 		],
 	},
 ];
