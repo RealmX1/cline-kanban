@@ -701,7 +701,10 @@ export function useTaskConversationHistory(input: {
 						capturedAtEpochMs: nextCapturedAt,
 						lastSyncedAtEpochMs: now,
 						snapshotHeadCursor: nextSnapshotHeadCursor,
-						cachedDeferredBodyCount: sameIdentity ? current.cachedDeferredBodyCount : 0,
+						cachedDeferredBodyCount:
+							sameIdentity && nextSnapshotLineageId === current.snapshotLineageId
+								? current.cachedDeferredBodyCount
+								: 0,
 					};
 					persistStateToL1(nextState);
 					return nextState;

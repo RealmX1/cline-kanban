@@ -364,6 +364,62 @@ describe("只读历史分页、SWR 缓存与离线按需加载", () => {
 		expect(captured.snapshotHeadCursor).toBe("head-v2");
 	});
 
+	it.each(["project", "peer12345678~remote"])(
+		"%s 重开文档时用真实回复整体替换旧版 Claude 缓存",
+		async (workspaceId) => {
+			fetchPage.mockResolvedValueOnce({
+				...page("内部请求副本", "旧分页"),
+				snapshotHeadCursor: "old-claude",
+				detailLevel: "skeleton",
+			});
+			const reader = <Harness workspaceId={workspaceId} stable detailLevel="skeleton" />;
+			await act(async () => root.render(reader));
+			await act(async () => root.render(null));
+			fetchPage.mockResolvedValueOnce({
+				...page("压缩前最后回复", "新分页"),
+				snapshotHeadCursor: "new-claude",
+				detailLevel: "skeleton",
+				deltaMode: "reset_required",
+			});
+			await act(async () => root.render(reader));
+			expect(fetchPage).toHaveBeenLastCalledWith(
+				workspaceId,
+				expect.objectContaining({ afterSnapshotCursor: "old-claude" }),
+				expect.anything(),
+			);
+			expect(container.textContent).toBe("压缩前最后回复");
+			expect(captured.page?.nextCursor).toBe("新分页");
+			expect(captured.snapshotHeadCursor).toBe("new-claude");
+		},
+	);
+
+	it.each(["reset_required", "full_page"] as const)(
+		"%s 替换磁盘旧缓存时清除旧前缀、游标和已下载正文计数",
+		async (deltaMode) => {
+			const old = { id: '["main",null]:100:0', role: "assistant", content: "相同回复", createdAt: 1 };
+			readCached.mockResolvedValueOnce({
+				...page("相同回复", "old-page"),
+				messages: [{ ...old, id: "copy", content: "内部请求副本" }, old],
+				cachedDeferredBodyCount: 1,
+				snapshotHeadCursor: deltaMode === "reset_required" ? "old-head" : null,
+				capturedAtEpochMs: 10,
+				lastSyncedAtEpochMs: 10,
+			});
+			fetchPage.mockResolvedValueOnce({
+				...page("相同回复", "new-page"),
+				messages: [{ ...old, id: `claude-v2:${old.id}` }],
+				snapshotHeadCursor: "new-head",
+				detailLevel: "skeleton",
+				deltaMode,
+			});
+			await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" />));
+			expect(readCached).toHaveBeenCalledTimes(1);
+			expect(container.textContent).toBe("相同回复");
+			expect(captured.page?.nextCursor).toBe("new-page");
+			expect(captured.cachedDeferredBodyCount).toBe(0);
+		},
+	);
+
 	it("支持单飞按需加载正文与断点续传式增量下载完整离线缓存", async () => {
 		const locator1 = { messageId: "t1", segmentThreadId: null, byteOffset: 100, subIndex: 0 };
 		const locator2 = { messageId: "t2", segmentThreadId: null, byteOffset: 200, subIndex: 0 };

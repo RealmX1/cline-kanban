@@ -75,6 +75,28 @@ const MAXIMUM_CONTENT_SUMMARY_CHARS = 140;
 const TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
 const MAXIMUM_TRANSCRIPT_RECORD_BYTES = 8 * 1024 * 1024;
 const MAXIMUM_TRANSCRIPT_PAGE_READ_BYTES = 16 * 1024 * 1024;
+// 游标失效触发旧快照重读。消息 ID 也区分投影版本，防止无游标首读按重叠消息拼回旧缓存。
+function historyProjectionVersion(agentId: string): string {
+	return agentId === "claude" ? "claude-v2:" : "";
+}
+
+function readHistoryBranchNode(agentId: string, record: Record<string, unknown>) {
+	if (agentId === "omp" && "parentId" in record && typeof record.id === "string") {
+		return { id: record.id, parentId: typeof record.parentId === "string" ? record.parentId : null };
+	}
+	if (agentId !== "claude" || typeof record.uuid !== "string" || !("parentUuid" in record)) return null;
+	if (record.type === "system" && record.subtype === "compact_boundary" && record.parentUuid === null) {
+		// 压缩会另起物理根。保留段尾指向压缩前的主链，logicalParentUuid 有时指向未落盘节点。
+		const metadata = readTranscriptRecord(record.compactMetadata);
+		const tail = readTranscriptRecord(metadata?.preservedSegment)?.tailUuid;
+		const parentId = [tail, record.logicalParentUuid].find(
+			(value): value is string => typeof value === "string" && !!value.trim() && value !== record.uuid,
+		);
+		return { id: record.uuid, parentId: parentId ?? null, missingCompactParent: !parentId };
+	}
+	return { id: record.uuid, parentId: typeof record.parentUuid === "string" ? record.parentUuid : null };
+}
+
 const snapshotFilesSchema = z
 	.array(z.object({ segmentThreadId: z.string().nullable(), filePrefix: nativeTranscriptFilePrefixSnapshotSchema }))
 	.min(1)
@@ -290,6 +312,14 @@ function projectNativeHistoryRecord(
 	const payload = readTranscriptRecord(record.payload) ?? record;
 	const rawMessage = readTranscriptRecord(payload.message) ?? payload;
 	const message = agentId === "cursor" ? { ...rawMessage, role: payload.role } : rawMessage;
+	// Claude 的 api-request-blob 等内部记录也带有 message。只投影对话行，压缩摘要仅用于串联父链。
+	if (
+		agentId === "claude" &&
+		((record.type !== "user" && record.type !== "assistant") ||
+			record.isCompactSummary === true ||
+			message.isCompactSummary === true)
+	)
+		return [];
 	const rawTimestamp = record.timestamp ?? record.created_at ?? message.timestamp;
 	const timestamp = typeof rawTimestamp === "number" ? rawTimestamp : Date.parse(String(rawTimestamp ?? ""));
 	const nativeMessageId = [record.uuid, message.id, payload.id].find(
@@ -321,7 +351,7 @@ function projectNativeHistoryRecord(
 				? `${contentSummary.slice(0, MAXIMUM_CONTENT_SUMMARY_CHARS - 1)}…`
 				: contentSummary;
 		messages.push({
-			id: `${conversationSessionId}:${byteOffset}:${messages.length}`,
+			id: `${historyProjectionVersion(agentId)}${conversationSessionId}:${byteOffset}:${messages.length}`,
 			role,
 			content,
 			createdAt: Number.isFinite(timestamp) ? timestamp : 0,
@@ -1022,6 +1052,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 		const usesCodexLogicalCursor =
 			identity.sourceAgentId === "codex" && (!decodedCursor || decodedCursor.internalVersion === 2);
 		const sourceRevision = createHash("sha256")
+			.update(historyProjectionVersion(identity.sourceAgentId))
 			.update(
 				JSON.stringify(
 					usesCodexLogicalCursor
@@ -1250,44 +1281,40 @@ async function loadTaskConversationHistoryPageFromSummary(
 									"identity_mismatch",
 								);
 							}
-							const parentField =
-								identity.sourceAgentId === "claude"
-									? "parentUuid"
-									: identity.sourceAgentId === "omp"
-										? "parentId"
-										: null;
 							const selectedFlags = appendedRecords.map(() => true);
 							let nextBranchTrackingEnabled = requestedHeadCursor.branchTrackingEnabled;
 							let nextTailRecordId = requestedHeadCursor.tailRecordId;
 							let branchResetRequired = false;
-							if (parentField && appendedRecords.length > 0) {
+							if (identity.sourceAgentId === "claude" || identity.sourceAgentId === "omp") {
 								let localBranchTracking = false;
 								let localExpectedAncestor: string | null = null;
 								let localNewTailId: string | null = null;
 								for (let index = appendedRecords.length - 1; index >= 0; index -= 1) {
 									const entry = appendedRecords[index];
 									if (!entry) continue;
-									const recordId = identity.sourceAgentId === "claude" ? entry.record.uuid : entry.record.id;
-									if (parentField in entry.record && typeof recordId === "string") {
-										if (localBranchTracking && localExpectedAncestor !== recordId) {
+									const node = readHistoryBranchNode(identity.sourceAgentId, entry.record);
+									if (!node) {
+										if (identity.sourceAgentId === "claude" && localBranchTracking)
 											selectedFlags[index] = false;
-											continue;
-										}
-										if (!localBranchTracking) {
-											localNewTailId = recordId;
-											localBranchTracking = true;
-										}
-										localExpectedAncestor =
-											typeof entry.record[parentField] === "string"
-												? String(entry.record[parentField])
-												: null;
+										continue;
 									}
+									if (localBranchTracking && localExpectedAncestor !== node.id) {
+										selectedFlags[index] = false;
+										continue;
+									}
+									if (!localBranchTracking) {
+										localNewTailId = node.id;
+										localBranchTracking = true;
+									}
+									localExpectedAncestor = node.parentId;
+									if (node.missingCompactParent) branchResetRequired = true;
 								}
 								if (localBranchTracking) {
-									if (
-										requestedHeadCursor.branchTrackingEnabled &&
-										localExpectedAncestor !== requestedHeadCursor.tailRecordId
-									) {
+									// 从无树字段的旧历史切换到 Claude 树时，重读以移除无法证明属于新根的旧消息。
+									const canAppend = requestedHeadCursor.branchTrackingEnabled
+										? localExpectedAncestor === requestedHeadCursor.tailRecordId
+										: identity.sourceAgentId !== "claude";
+									if (!canAppend) {
 										branchResetRequired = true;
 									} else {
 										nextBranchTrackingEnabled = true;
@@ -1534,6 +1561,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 		const newestEntriesFirst: BackwardScanEntryWithCursorSnapshot[] = [];
 		let collectedRawMessageCount = 0;
 		let notice: string | null = null;
+		let missingCompactParent = false;
 		let primaryMessageCount = 0;
 		let accumulatedResponseBytes = 0;
 		let backwardSeenToolInTurn = false;
@@ -1570,17 +1598,22 @@ async function loadTaskConversationHistoryPageFromSummary(
 				)
 			)
 				return buildUnavailableTaskConversationHistoryPage("原生会话身份与记录不匹配。");
-			const parentField =
-				identity.sourceAgentId === "claude" ? "parentUuid" : identity.sourceAgentId === "omp" ? "parentId" : null;
-			const recordId = identity.sourceAgentId === "claude" ? record.uuid : record.id;
-			if (parentField && parentField in record && typeof recordId === "string") {
-				if (cursor.branchTrackingEnabled && cursor.expectedAncestorRecordId !== recordId) continue;
+			const node = readHistoryBranchNode(identity.sourceAgentId, record);
+			// 进入树分支后，无树字段的旧记录不能证明属于该分支，包括根节点之前的消息。
+			if (!node && identity.sourceAgentId === "claude" && cursor.branchTrackingEnabled) continue;
+			if (node) {
+				if (cursor.branchTrackingEnabled && cursor.expectedAncestorRecordId !== node.id) continue;
 				if (!cursor.branchTrackingEnabled && !decodedCursor && selectedSegmentThreadId === null) {
 					newestBranchTrackingEnabled = true;
-					newestTailRecordId = recordId;
+					newestTailRecordId = node.id;
 				}
 				cursor.branchTrackingEnabled = true;
-				cursor.expectedAncestorRecordId = typeof record[parentField] === "string" ? record[parentField] : null;
+				cursor.expectedAncestorRecordId = node.parentId;
+				if (node.missingCompactParent) {
+					missingCompactParent = true;
+					cursor.beforeByteOffset = 0;
+					break;
+				}
 			}
 			const projected = projectNativeHistoryRecord(
 				record,
@@ -1855,6 +1888,8 @@ async function loadTaskConversationHistoryPageFromSummary(
 			}
 		}
 		// 仅在剪枝稳定且真正触及分段头（beforeByteOffset === 0）后才计算祖先/父分段缺失提示，避免残留失实告警。
+		if (cursor.beforeByteOffset === 0 && missingCompactParent)
+			notice = "压缩前的会话记录不可核实，已展示可确认的内容。";
 		if (cursor.beforeByteOffset === 0 && cursor.branchTrackingEnabled && cursor.expectedAncestorRecordId !== null)
 			notice = "会话分支的部分祖先记录不可用，已展示可确认的内容。";
 		if (
@@ -2074,6 +2109,7 @@ async function loadTaskConversationHistoryMessageBodiesFromSummary(
 		const usesStableSnapshot = true;
 		const usesCodexLogicalCursor = identity.sourceAgentId === "codex";
 		const sourceRevision = createHash("sha256")
+			.update(historyProjectionVersion(identity.sourceAgentId))
 			.update(
 				JSON.stringify(
 					usesCodexLogicalCursor
