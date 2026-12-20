@@ -54,16 +54,19 @@ const SESSION_ACTIVITY_DIMENSION_HINT = "Only known for the current project — 
  * task id（或敲了它的片段）却看到 "No matching tasks"，会以为任务根本不存在（过滤刻意不为 ID 命中豁免）。
  */
 function resolveEmptyResultsMessage({
+	isLookingUpTaskId,
 	isBrowsingAllTasksWithoutQuery,
 	semanticSearchStatus,
 	taskIdMatchedResultCountHiddenByFilters,
 	resultCountExcludedBecauseSessionActivityIsNotObservable,
 }: {
+	isLookingUpTaskId: boolean;
 	isBrowsingAllTasksWithoutQuery: boolean;
 	semanticSearchStatus: TaskBoardSemanticSearchStatus;
 	taskIdMatchedResultCountHiddenByFilters: number;
 	resultCountExcludedBecauseSessionActivityIsNotObservable: number;
 }): string {
+	if (isLookingUpTaskId) return "Searching…";
 	if (taskIdMatchedResultCountHiddenByFilters > 0) {
 		return "Task ID matched, but the task is filtered out";
 	}
@@ -115,6 +118,7 @@ export function TaskSpotlightSearchDialog({
 		includeOtherDevices,
 		setIncludeOtherDevices,
 		unavailableDeviceNames,
+		isLookingUpTaskId,
 		isTaskLookupUnavailable,
 		crossProjectStatus,
 		isSearchActive,
@@ -484,13 +488,14 @@ export function TaskSpotlightSearchDialog({
 						<div role="status" className="border-b border-border px-3.5 py-1.5 text-xs text-text-tertiary">
 							{hasOtherDevices && includeOtherDevices ? (
 								<>
-									{includeOtherProjects ? "其它设备" : "同仓设备"}仅检索已加载的
+									{includeOtherProjects ? "其它设备" : "同仓设备"}支持按完整 ID 查找，已加载的摘要可搜
 									{mode === "semantic" || matchedTextFieldScope === "prompt_only"
 										? "任务 ID"
 										: "任务 ID 和标题"}
-									。{filterSelection.lastModifiedWindow !== "any" ? "已排除修改时间未知的摘要。" : null}
+									。{isLookingUpTaskId ? "正在查找完整 ID…" : null}
+									{filterSelection.lastModifiedWindow !== "any" ? "已排除修改时间未知的摘要。" : null}
 									{unavailableDeviceNames.length
-										? `${unavailableDeviceNames.join("、")} 部分或全部项目不可用。`
+										? `${unavailableDeviceNames.join("、")} 部分或全部项目不可用，结果可能不完整。`
 										: null}
 								</>
 							) : null}
@@ -553,6 +558,7 @@ export function TaskSpotlightSearchDialog({
 						{results.length === 0 ? (
 							<div className="flex h-full min-h-[120px] items-center justify-center px-4 py-8 text-center text-xs text-text-tertiary">
 								{resolveEmptyResultsMessage({
+									isLookingUpTaskId,
 									isBrowsingAllTasksWithoutQuery,
 									semanticSearchStatus,
 									taskIdMatchedResultCountHiddenByFilters,

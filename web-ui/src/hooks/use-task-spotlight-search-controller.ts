@@ -6,6 +6,7 @@ import {
 import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId as isPeerProject } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
+import { isCompleteShortTaskIdShapedText } from "@runtime-task-id";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	type CardSessionActivity,
@@ -19,6 +20,7 @@ import {
 	type TaskSpotlightSearchResultRowFieldVisibility,
 } from "@/components/task-spotlight-search-result-row-field-visibility";
 import type { OpenTaskInProject } from "@/hooks/use-cross-project-task-open-in-project";
+import { useSpotlightTaskIdLookup } from "@/hooks/use-spotlight-task-id-lookup";
 import { useTaskSpotlightSearchActiveResultIndex } from "@/hooks/use-task-spotlight-search-active-result-index";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
@@ -179,6 +181,7 @@ export interface TaskSpotlightSearchController {
 	hasOtherDevices: boolean;
 	unavailableDeviceNames: string[];
 	isTaskLookupUnavailable: boolean;
+	isLookingUpTaskId: boolean;
 	includeOtherProjects: boolean;
 	setIncludeOtherProjects: (value: boolean) => void;
 	crossProjectStatus: TaskSpotlightCrossProjectStatus;
@@ -352,10 +355,10 @@ export function useTaskSpotlightSearchController({
 	crossProjectWorkspaceId,
 	crossProjectExcludeProjectIds,
 	onOpenTaskInProject,
-	projects,
-	entriesInProjects,
+	projects: catalog,
+	entriesInProjects: loadedEntries,
 	localPersistentKanbanInstanceId,
-	peerClaimEvidence,
+	peerClaimEvidence: loadedEvidence,
 }: UseTaskSpotlightSearchControllerInput): TaskSpotlightSearchController {
 	const [isOpen, setIsOpen] = useState(false);
 	const [query, setQuery] = useState("");
@@ -366,6 +369,21 @@ export function useTaskSpotlightSearchController({
 	const [filterSelection, setFilterSelection] = useState<TaskFilterSelection>(EMPTY_TASK_FILTER_SELECTION);
 	const [includeOtherProjects, setIncludeOtherProjects] = useState(false);
 	const [includeOtherDevices, setIncludeOtherDevices] = useState(true);
+	const normalizedQuery = normalizeSearchQuery(query).toLowerCase();
+	const normalizedId =
+		isOpen && includeOtherDevices && isCompleteShortTaskIdShapedText(normalizedQuery) ? normalizedQuery : "";
+	const { projects, entriesInProjects, peerClaimEvidence, pending, unavailable } = useSpotlightTaskIdLookup({
+		query: normalizedId,
+		projects: catalog,
+		entriesInProjects: loadedEntries,
+		peerClaimEvidence: loadedEvidence,
+		localPersistentKanbanInstanceId,
+		currentProjectId,
+		board,
+		isCurrentProjectBoardHydrated,
+		includeOtherProjects,
+		selectedProjectIds: filterSelection.selectedProjectIds,
+	});
 	const taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance = peerClaimEvidence.sourceKeys;
 	const byId = useMemo(() => new Map(projects.map((project) => [project.id, project])), [projects]);
 	const current = currentProjectId ? byId.get(currentProjectId) : undefined;
@@ -531,6 +549,7 @@ export function useTaskSpotlightSearchController({
 	const deviceIndex = useMemo(() => {
 		if (!isOpen) return null;
 		return buildSpotlightDeviceIndex({
+			exactTaskId: normalizedId,
 			projects,
 			entriesInProjects,
 			localPersistentKanbanInstanceId,
@@ -545,6 +564,7 @@ export function useTaskSpotlightSearchController({
 			previous: previousSummaries.current,
 		});
 	}, [
+		normalizedId,
 		isOpen,
 		projects,
 		entriesInProjects,
@@ -768,6 +788,9 @@ export function useTaskSpotlightSearchController({
 		setActiveIndex,
 		moveActive,
 	} = useTaskSpotlightSearchActiveResultIndex({
+		exactTaskId: normalizedId,
+		lookupHasResults: entriesInProjects !== loadedEntries,
+
 		results,
 		isBrowsingAllTasksWithoutQuery,
 		resultOrderingIntentSignature: [
@@ -872,8 +895,9 @@ export function useTaskSpotlightSearchController({
 		toggleFieldVisibility,
 		includeOtherDevices,
 		setIncludeOtherDevices,
-		hasOtherDevices: projects.some((project) => !!project.owningPeerKanbanInstance),
-		unavailableDeviceNames: deviceIndex?.unavailableDeviceNames ?? [],
+		hasOtherDevices: catalog.some((project) => !!project.owningPeerKanbanInstance),
+		isLookingUpTaskId: pending,
+		unavailableDeviceNames: [...new Set([...(deviceIndex?.unavailableDeviceNames ?? []), ...unavailable])],
 		isTaskLookupUnavailable:
 			!!(currentProjectId && isPeerProject(currentProjectId)) ||
 			[...filterSelection.selectedProjectIds].some(isPeerProject),
