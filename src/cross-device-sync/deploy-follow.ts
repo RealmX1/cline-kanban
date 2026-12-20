@@ -7,6 +7,7 @@
 
 import { runGit } from "../workspace/git-utils";
 import { CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION, readCrossDeviceSyncConfig } from "./config";
+import { checkDeploymentAuthorization } from "./configuration-requirements";
 import { isCommitInPublicBase, readTrackedDeployReady } from "./coordination";
 import { type DeployImpactCategory, planDeployBatch } from "./deploy-impact";
 import { classifyCommitRelation } from "./git-refs";
@@ -172,6 +173,10 @@ export async function evaluateDeployFollow(input: {
 	}
 	if (!config.autoDeployAuthorizationQuote) {
 		evaluation.dispatch = { outcome: "disabled", reason: "开启了 autoDeploy 但没有登记用户授权原话" };
+		return evaluation;
+	}
+	if ((await checkDeploymentAuthorization(input.repoPath, true).catch(() => null))?.status !== "verified") {
+		evaluation.dispatch = { outcome: "disabled", reason: "无法确认本机授权登记" };
 		return evaluation;
 	}
 	if (!input.dispatchFollowTask) {
