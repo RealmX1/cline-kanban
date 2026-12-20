@@ -15,6 +15,7 @@
     "scripts/profile-vitest-slow-files.ts",
     "scripts/run-incremental-full-check.ts",
     "scripts/run-mainline-test-train.ts",
+    "scripts/compare-mainline-test-train.ts",
     "scripts/run-packaged-browser-acceptance.ts",
     "scripts/plan-base-branch-sync-validation.ts",
     "scripts/run-handback-assessment.ts",

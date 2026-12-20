@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fileSystemPromises from "node:fs/promises";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -84,6 +85,201 @@ function claudeMessage(uuid: string, parentUuid: string | null, role: "user" | "
 		message: { role, content },
 	};
 }
+
+describe("Claude 文档阅读跨压缩历史", () => {
+	const requestCopy = {
+		type: "api-request-blob",
+		sessionId: "native",
+		message: { role: "assistant", content: [{ type: "text", text: "内部请求副本" }] },
+	};
+	function compact(uuid: string, logicalParentUuid: string | null, tailUuid?: string) {
+		return [
+			{
+				type: "system",
+				subtype: "compact_boundary",
+				sessionId: "native",
+				uuid,
+				parentUuid: null,
+				logicalParentUuid,
+				compactMetadata: tailUuid && {
+					preservedSegment: { headUuid: tailUuid, tailUuid, anchorUuid: `${uuid}-summary` },
+					preservedMessages: { uuids: [tailUuid] },
+				},
+			},
+			{ type: "attachment", uuid: `${uuid}-file`, parentUuid: uuid, sessionId: "native" },
+			{
+				...claudeMessage(`${uuid}-summary`, `${uuid}-file`, "user", "内部压缩摘要"),
+				isCompactSummary: true,
+			},
+		];
+	}
+
+	it("跨两次压缩和分页找回最后回复，忽略请求副本、摘要、侧链和已回退回答", async () => {
+		const { input } = await fixture("claude", [
+			claudeMessage("u", null, "user", "最初提问"),
+			claudeMessage("a", "u", "assistant", "早期回复"),
+			...compact("first", "a"),
+			claudeMessage("u2", "first-summary", "user", "后续提问"),
+			claudeMessage("old", "u2", "assistant", "已回退"),
+			claudeMessage("last", "u2", "assistant", [{ type: "text", text: "最后回复" }]),
+			requestCopy,
+			...compact("second", "not-in-file", "last"),
+			{ ...claudeMessage("side", null, "assistant", "侧链"), isSidechain: true },
+			requestCopy,
+		]);
+		const request = { ...input.request, detailLevel: "skeleton" as const, primaryMessageLimit: 2 };
+		const page = await loadTaskConversationHistoryPage({ ...input, request });
+		expect(page.messages.map((m) => m.content)).toEqual(["后续提问", "最后回复"]);
+		expect(page.nextCursor).toBeTruthy();
+		const older = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, cursor: page.nextCursor },
+		});
+		expect(older.messages.map((m) => m.content)).toEqual(["最初提问", "早期回复"]);
+		const full = await loadTaskConversationHistoryPage(input);
+		expect(full.availability).toBe("available");
+		expect(full.messages.map((m) => m.content)).toEqual(["最初提问", "早期回复", "后续提问", "最后回复"]);
+	});
+
+	it("仅追加压缩和请求副本时保持原回复，随后直接增量展示新问答", async () => {
+		const { input, path } = await fixture("claude", [claudeMessage("a", null, "assistant", "最后回复")]);
+		const request = { ...input.request, detailLevel: "skeleton" as const };
+		const page = await loadTaskConversationHistoryPage({ ...input, request });
+		const records = [...compact("compact", null, "a"), requestCopy];
+		await appendFile(path, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+		const delta = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, afterSnapshotCursor: page.snapshotHeadCursor },
+		});
+		expect(delta.deltaMode).toBe("incremental_append");
+		expect(delta.messages).toEqual([]);
+		await appendFile(path, `${JSON.stringify(claudeMessage("new", "compact-summary", "user", "继续"))}\n`);
+		const next = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, afterSnapshotCursor: delta.snapshotHeadCursor },
+		});
+		expect(next.deltaMode).toBe("incremental_append");
+		expect(next.messages.map((m) => m.content)).toEqual(["继续"]);
+	});
+
+	it.each(["absent", null])("压缩前父节点不可核实（%s）时提示缺失，不猜测相邻分支", async (parent) => {
+		const { input } = await fixture("claude", [
+			{ type: "assistant", sessionId: "native", message: { role: "assistant", content: "未绑定到父链" } },
+			claudeMessage("discarded", null, "assistant", "其他分支"),
+			...compact("c", parent),
+			claudeMessage("new", "c-summary", "assistant", "可核实回复"),
+		]);
+		const page = await loadTaskConversationHistoryPage(input);
+		expect(page.messages.map((m) => m.content)).toEqual(["可核实回复"]);
+		expect(page.availability).toBe("partially_available");
+		expect(page.notice).toBeTruthy();
+		expect(page.nextCursor).toBeNull();
+	});
+
+	it("只有请求元数据的旧快照遇到缺失的压缩父节点时重新核实来源", async () => {
+		const { input, path } = await fixture("claude", [requestCopy]);
+		const request = { ...input.request, detailLevel: "skeleton" as const };
+		const first = await loadTaskConversationHistoryPage({ ...input, request });
+		expect(first.snapshotHeadCursor).toBeTruthy();
+		const records = [...compact("c", "missing"), claudeMessage("a", "c-summary", "assistant", "新回复")];
+		await appendFile(path, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+		const next = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, afterSnapshotCursor: first.snapshotHeadCursor },
+		});
+		expect(next.deltaMode).toBe("reset_required");
+		expect(next.availability).toBe("partially_available");
+		expect(next.messages.map((m) => m.content)).toEqual(["新回复"]);
+	});
+
+	it("纯旧格式仍可读，新增独立树根后首读和增量均排除根之前的旧消息", async () => {
+		const legacy = { type: "assistant", sessionId: "native", message: { role: "assistant", content: "旧消息" } };
+		const { input, path } = await fixture("claude", [legacy]);
+		const request = { ...input.request, detailLevel: "skeleton" as const };
+		const first = await loadTaskConversationHistoryPage({ ...input, request });
+		expect(first.messages.map((m) => m.content)).toEqual(["旧消息"]);
+		const records = [legacy, claudeMessage("root", null, "user", "当前分支")];
+		await appendFile(path, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`);
+		const next = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, afterSnapshotCursor: first.snapshotHeadCursor },
+		});
+		expect(next.deltaMode).toBe("reset_required");
+		expect(next.messages.map((m) => m.content)).toEqual(["当前分支"]);
+		const fresh = await loadTaskConversationHistoryPage({ ...input, request });
+		expect(fresh.messages).toEqual(next.messages);
+	});
+
+	it("工具拒绝提升成主消息后只在真正翻到压缩断点的一页提示缺失", async () => {
+		const { input } = await fixture("claude", [
+			...compact("c", null),
+			...["one", "two"].flatMap((id) => [
+				claudeMessage(id, id === "one" ? "c-summary" : "one-result", "assistant", [
+					{ type: "tool_use", id, name: "Bash", input: { command: "pwd" } },
+				]),
+				claudeMessage(`${id}-result`, id, "user", [
+					{
+						type: "tool_result",
+						tool_use_id: id,
+						is_error: true,
+						content: "The user doesn't want to proceed with this tool use. The tool use was rejected.",
+					},
+				]),
+			]),
+		]);
+		const request = { ...input.request, detailLevel: "skeleton" as const, primaryMessageLimit: 1 };
+		const first = await loadTaskConversationHistoryPage({ ...input, request });
+		expect(first.nextCursor).toBeTruthy();
+		expect(first.notice).toBeNull();
+		const last = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, cursor: first.nextCursor },
+		});
+		expect(last.availability).toBe("partially_available");
+		expect(last.nextCursor).toBeNull();
+	});
+
+	it("旧版 Claude 快照即使原件未变也必须重置，旧分页和正文定位均失效", async () => {
+		const { input, summary, path } = await fixture("claude", [
+			claudeMessage("u", null, "user", "提问"),
+			claudeMessage("a", "u", "assistant", "真实回答"),
+			requestCopy,
+		]);
+		const request = { ...input.request, detailLevel: "skeleton" as const, primaryMessageLimit: 1 };
+		const page = await loadTaskConversationHistoryPage({ ...input, request });
+		if (!page.snapshotHeadCursor || !page.nextCursor) throw new Error("缺少游标");
+		const sourceRevision = createHash("sha256")
+			.update(
+				JSON.stringify([card.id, card.createdAt, summary.taskId, summary.workspacePath, "claude", "native", path]),
+			)
+			.digest("hex");
+		const legacy = (cursor: string) =>
+			Buffer.from(
+				JSON.stringify({ ...JSON.parse(Buffer.from(cursor, "base64url").toString()), sourceRevision }),
+			).toString("base64url");
+		const snapshotHeadCursor = legacy(page.snapshotHeadCursor);
+		const fresh = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, afterSnapshotCursor: snapshotHeadCursor },
+		});
+		expect(fresh.deltaMode).toBe("reset_required");
+		expect(fresh.messages.map((m) => m.content)).toEqual(["真实回答"]);
+		const older = await loadTaskConversationHistoryPage({
+			...input,
+			request: { ...request, cursor: legacy(page.nextCursor) },
+		});
+		expect(older.unavailabilityReason).toBe("snapshot_invalid");
+		const bodies = await loadTaskConversationHistoryMessageBodies({
+			...input,
+			request: {
+				...input.request,
+				snapshotHeadCursor,
+				locators: [{ messageId: "legacy", byteOffset: 0, subIndex: 0, segmentThreadId: null }],
+			},
+		});
+		expect(bodies.unavailabilityReason).toBe("snapshot_invalid");
+	});
+});
 
 it("保留 Claude 原生计划回执的完整正文和精确文件来源", async () => {
 	const assistant = claudeMessage("a", null, "assistant", [

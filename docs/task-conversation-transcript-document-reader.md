@@ -14,6 +14,10 @@
 
 响应继续区分 `available`、`partially_available`、`unavailable`；不可用时通过 `unavailabilityReason` 区分 `binding_pending`、`source_unavailable`、`identity_mismatch`、`snapshot_invalid`，提示保留具体原因。刷新或分页失败保留已加载内容。
 
+Claude 的文档历史沿当前分支回溯。遇到父节点为空的压缩边界时，优先追踪保留段尾 `compactMetadata.preservedSegment.tailUuid`，缺少该字段时使用 `logicalParentUuid`。若指定的段尾未落盘，保留缺失提示，避免改接其他分支。压缩摘要参与串联，但不展示正文。内部 API 请求副本不作为对话消息。旧版 Claude 缓存在首次在线刷新时重新加载。
+
+文档保留原生用户和助手消息及其工具过程。回合中途的排队输入若仅记成 `queued_command` 附件，可能来自真人或程序投递，文档仍不将其作为用户发言展示。
+
 ## 阅读交互
 
 - 首次打开读取最新快照。临时返回终端时保留组件、快照、位置、搜索和展开状态。切项目或会话时隔离请求代际，拒绝迟到响应。

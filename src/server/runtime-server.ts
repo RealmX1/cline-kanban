@@ -88,6 +88,7 @@ import {
 } from "../core/task-message-injection-ledger";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
+import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
 import { createKanbanCliDeployFollowTaskDispatcher } from "../cross-device-sync/deploy-follow-cli-dispatch";
 import { createCrossDevicePeriodicRefreshService } from "../cross-device-sync/periodic-refresh";
 import { createDailyWorkProgressStatisticsCollector } from "../daily-work-progress-statistics/daily-work-progress-statistics-collector";
@@ -602,6 +603,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const crossDevicePeriodicRefreshService = createCrossDevicePeriodicRefreshService({
 		listRepositories: () => listWorkspaceIndexEntries(),
 		readDeployedOid: readCurrentDeployedSourceCommitOfWorkspace,
+		checkConfiguration: async (repo, workspaceId, groupIds) => {
+			const state = await refreshConfiguration(repo, workspaceId, groupIds);
+			return state
+				? [state.coordination, state.autoDeploy]
+						.filter((item) => item.gap || item.status === "unreachable")
+						.map((item) => item.reason)
+						.join("；") || null
+				: null;
+		},
 		dispatchDeployFollowTask: createKanbanCliDeployFollowTaskDispatcher(),
 		warn: deps.warn,
 	});

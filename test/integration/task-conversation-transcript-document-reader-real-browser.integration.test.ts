@@ -140,10 +140,18 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 				title: "转录阅读测试",
 				prompt: "全屏和未连接的终端仍能阅读转录",
 			});
+			const { taskId: claudeId } = await client(workspaceId).workspace.addBacklogTask.mutate({
+				title: "Claude 压缩后阅读",
+				prompt: "保留压缩前的回复",
+			});
 			const state = await client(workspaceId).workspace.getState.query();
-			const message = (text: string) => ({
+			const message = (text: string, role: "user" | "assistant" = "assistant") => ({
 				type: "response_item",
-				payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] },
+				payload: {
+					type: "message",
+					role,
+					content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+				},
 			});
 			const summaries: RuntimeTaskSessionSummary[] = [];
 			for (const sessionId of [taskId, `${taskId}-side`]) {
@@ -152,8 +160,12 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 					transcriptPath,
 					`${[
 						{ type: "session_meta", payload: { id: sessionId, source: "cli" } },
-						...Array.from({ length: 140 }, (_, index) =>
-							message(`终端画面之外的历史 ${sessionId} ${index}\n\n${"这段内容来自已持久化转录。".repeat(8)}`),
+						// 用真实问答划分回合。工具调用之前的连续助手消息会被归为同一回合的过程说明。
+						...Array.from({ length: 139 }, (_, index) =>
+							message(
+								`终端画面之外的历史 ${sessionId} ${index}\n\n${"这段内容来自已持久化转录。".repeat(8)}`,
+								index % 2 === 0 ? "user" : "assistant",
+							),
 						),
 						{
 							type: "response_item",
@@ -168,6 +180,7 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 							type: "response_item",
 							payload: { type: "reasoning", summary: [{ type: "summary_text", text: "已有可读推理" }] },
 						},
+						message(`终端画面之外的历史 ${sessionId} 139`),
 					]
 						.map((record) => JSON.stringify(record))
 						.join("\n")}\n`,
@@ -215,6 +228,59 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 				state.sessions[sessionId] = summary;
 				summaries.push(summary);
 			}
+			const claudePath = join(fixture.fixtureRootDirectoryPath, `${claudeId}.jsonl`);
+			const claudeRecords = [
+				{
+					type: "user",
+					uuid: "u",
+					parentUuid: null,
+					promptSource: "typed",
+					message: { role: "user", content: "我的问题" },
+				},
+				{
+					type: "assistant",
+					uuid: "a",
+					parentUuid: "u",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "压缩前的最后一条回复" }],
+						stop_reason: "end_turn",
+					},
+				},
+				{ type: "api-request-blob", message: { role: "assistant", content: "内部请求副本" } },
+				{
+					type: "system",
+					subtype: "compact_boundary",
+					uuid: "c",
+					parentUuid: null,
+					compactMetadata: { preservedSegment: { headUuid: "u", tailUuid: "a", anchorUuid: "s" } },
+				},
+				{
+					type: "user",
+					uuid: "s",
+					parentUuid: "c",
+					isCompactSummary: true,
+					message: { role: "user", content: "内部压缩摘要" },
+				},
+			];
+			writeFileSync(
+				claudePath,
+				`${claudeRecords.map((record) => JSON.stringify({ ...record, sessionId: claudeId })).join("\n")}\n`,
+			);
+			const mainSummary = summaries[0];
+			if (!mainSummary) throw new Error("缺少主会话样例");
+			state.sessions[claudeId] = {
+				...mainSummary,
+				taskId: claudeId,
+				agentId: "claude",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "claude",
+					nativeSessionId: claudeId,
+					transcriptPath: claudePath,
+					observedAt: 1,
+				},
+			};
+			summaries.push(state.sessions[claudeId]);
 			await client(workspaceId).workspace.saveState.mutate({
 				board: state.board,
 				sessions: state.sessions,
@@ -239,6 +305,7 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 			for (const [index, viewport] of [
 				{ width: 1440, height: 1000 },
 				{ width: 390, height: 844 },
+				{ width: 1440, height: 1000 },
 			].entries()) {
 				const summary = summaries[index];
 				if (!summary?.agentNativeConversationSessionIdentity?.transcriptPath)
@@ -285,6 +352,16 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 				await page.getByRole("button", { name: "以文档阅读会话记录", exact: true }).click();
 				const reader = page.getByRole("region", { name: "会话转录文档" });
 				await reader.locator('[data-history-message-role="assistant"]').first().waitFor();
+				if (summary.agentId === "claude") {
+					const content = await reader.innerText();
+					expect(content).toContain("我的问题");
+					expect(content).toContain("压缩前的最后一条回复");
+					expect(content).not.toContain("内部请求副本");
+					expect(content).not.toContain("内部压缩摘要");
+					expect(errors).toEqual([]);
+					await page.close();
+					continue;
+				}
 				expect(await reader.textContent()).toContain(`终端画面之外的历史 ${summary.taskId}`);
 				// 二阶分组：先展开一级过程组（包含 exec_command 与 reasoning），再展开二级工具项
 				const activityGroupButton = reader.locator("[data-activity-group-key] button").first();
@@ -343,10 +420,10 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 						.querySelector("[data-task-conversation-transcript-document-reader]")
 						?.textContent?.includes("追加后刷新才出现"),
 				);
-				const bottomGap = await scroller.evaluate(
-					(element) => element.scrollHeight - element.scrollTop - element.clientHeight,
+				// 重开时的后台增量同步可能先展示新消息，等显式刷新完成滚动后再核对位置。
+				await observe("文档刷新后滚至最新回复", () =>
+					scroller.evaluate((element) => element.scrollHeight - element.scrollTop - element.clientHeight <= 2),
 				);
-				expect(bottomGap).toBeLessThanOrEqual(2);
 				if (viewport.width < 768) {
 					const previousScrollTop = await scroller.evaluate((element) => element.scrollTop);
 					await page.getByRole("button", { name: "向上滚动，长按加速", exact: true }).click();

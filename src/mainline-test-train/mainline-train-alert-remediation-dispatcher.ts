@@ -671,7 +671,7 @@ export async function dispatchMainlineTrainAlertRemediation(
 	});
 
 	// 跨设备红灯认领门（见 src/cross-device-sync/train-integration.ts）：他人持有时延后且不耗重试次数；
-	// 状态未知时按已延后次数决定。返回 deferred 时调用方直接交回该记录。
+	// 状态未知时只延后派修，次数用于观察。返回 deferred 时调用方直接交回该记录。
 	const runRemediationClaimGate = async (params: {
 		action: string;
 		idempotencyKey: string | null;
