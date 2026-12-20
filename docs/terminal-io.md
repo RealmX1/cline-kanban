@@ -161,7 +161,7 @@ Ctrl+S 暂存语义。连续可信空框读数可以解除删除至空后残留�
 | Harness | 已有路径 | 下一步需要的证据 |
 |---|---|---|
 | Codex | 当前 TUI 的 App Server 支持普通消息和受控工具结果 | [续接后清空上下文的权限变化已复现](runbooks/codex-plan-mode-exit-recovery.md#批准计划并清空上下文后反复要求确认)。需验证修复可同时保留沙箱、审批策略与接收方 |
-| Claude Code | 符合启动权限和身份条件的 TUI 可通过 inbox 接收 peer 消息 | [免确认会话的子进程投递已做隔离对照](runbooks/prompt-submission-acceptance-reconciliation.md#claude-code-免确认会话的隔离对照)。需验证看板来源、去重和恢复 |
+| Claude Code | inbox 默认关闭，沿用终端投递和草稿保护 | [免确认会话的子进程投递已做隔离对照](runbooks/prompt-submission-acceptance-reconciliation.md#claude-code-免确认会话的隔离对照)。需验证看板来源、去重和恢复 |
 | Antigravity | 仍由 PTY 启动与续接。已隔离验证独立 ACP 会话 | 共享服务能否向同一活跃 TUI 投递并取得原生接受证据。新会话另验串行投递和重启后的实际权限 |
 | OMP | 可选 TUI 或 ACP，当前 ACP 请求在忙时拒绝并发提交 | 区分 Follow-up 入队、实际接受、撤销和中断后的处理 |
 

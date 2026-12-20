@@ -69,7 +69,7 @@ async function canonicalWorkingDirectory(path: string): Promise<string> {
 
 export type CodexNativePromptDeliveryResult =
 	| { status: "confirmed"; evidence: CodexNativePromptDeliveryEvidence }
-	| { status: "tool_output_confirmed"; nativeTurnId: string; nativeItemId: string }
+	| { status: "tool_output_confirmed"; nativeTurnId: string; nativeItemId: string; currentTurnInProgress: boolean }
 	| { status: "unavailable" | "not_ready" | "cancelled" }
 	| { status: "unconfirmed" };
 
@@ -78,6 +78,8 @@ export interface CodexNativePromptDeliveryInput {
 	workspaceId: string;
 	text: string;
 	clientUserMessageId: string;
+	/** 本次投递新分配，尚未尝试原生写入。复用旧 ID 或补证时不能凭此跳过历史。 */
+	clientUserMessageIdIsFresh?: boolean;
 	isCurrent: () => boolean;
 	beforeSubmit: () => Promise<boolean>;
 	validateImmediatelyBeforeNativeTurnStartRequest?: () => Promise<boolean>;
@@ -145,6 +147,10 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 		input.waitMilliseconds ?? ((milliseconds) => new Promise((resolveWait) => setTimeout(resolveWait, milliseconds)));
 	const clientUserMessageId = persisted?.clientUserMessageId ?? input.clientUserMessageId;
 	let requestAttempted = Boolean(persisted?.requestMayHaveBeenSent) || input.previouslySubmitted !== undefined;
+	const freshSubmission =
+		!requestAttempted &&
+		!input.reconcileAcceptanceOnly &&
+		(persisted !== undefined || input.clientUserMessageIdIsFresh === true);
 	let returnedTurnId: string | null = persisted?.returnedTurnId ?? input.previouslySubmitted?.nativeTurnId ?? null;
 	let previousTurnId: string | null =
 		persisted?.previousTurnId ?? input.previouslySubmitted?.predecessorNativeTurnId ?? null;
@@ -173,7 +179,7 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 		input.expectedHistoricalPromptSha256
 			? createHash("sha256").update(body).digest("hex") === input.expectedHistoricalPromptSha256
 			: body === input.text;
-	const findAcceptance = (turns: z.infer<typeof nativeTurnsPageSchema>["data"]) => {
+	const findAcceptance = (turns: z.infer<typeof nativeTurnsPageSchema>["data"], latestPage: boolean) => {
 		for (const turn of turns) {
 			for (const item of turn.items) {
 				if (toolNamespace) {
@@ -185,7 +191,12 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 						matchesBody(item.output) &&
 						(!returnedTurnId || returnedTurnId === turn.id)
 					)
-						return { status: "tool_output_confirmed" as const, nativeItemId: item.id, nativeTurnId: turn.id };
+						return {
+							status: "tool_output_confirmed" as const,
+							nativeItemId: item.id,
+							nativeTurnId: turn.id,
+							currentTurnInProgress: latestPage && turn === turns[0] && turn.status === "inProgress",
+						};
 					continue;
 				}
 				const content = item.content ?? [];
@@ -226,7 +237,7 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 			} catch (error) {
 				if (!input.isCurrent()) return { evidence: null, latestTurns, complete: false };
 				if (!requestAttempted) {
-					if (persisted) return { evidence: null, latestTurns, complete: false };
+					if (persisted || freshSubmission) return { evidence: null, latestTurns, complete: false };
 					throw error;
 				}
 				// cursor 可能在原生历史变更后失效；只重置查询进度，当前结果仍是未知。
@@ -240,7 +251,7 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 			if (!input.isCurrent()) return { evidence: null, latestTurns, complete: false };
 			queriedPageCount += 1;
 			if (cursor === null) latestTurns = page.data;
-			const evidence = findAcceptance(page.data);
+			const evidence = findAcceptance(page.data, cursor === null);
 			if (evidence) {
 				if (evidence.status === "tool_output_confirmed") {
 					if (!toolNamespace || !input.deliveryJournal?.recordToolOutputAcceptance)
@@ -253,9 +264,9 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 				} else await input.deliveryJournal?.recordAcceptance(evidence);
 				return { evidence, latestTurns, complete: true };
 			}
-			// 仅持久 journal 能证明本次意图从未调用。发送前只需最新页判活和前驱，
-			// 已有写入可能、重启补证或没有 journal 的调用仍按完整分页去重。
-			if (!requestAttempted && persisted && !input.reconcileAcceptanceOnly && page.data.length > 0)
+			// 未写的 journal 或本次人工投递新分配的 ID 只需最新页判活和定位前驱。
+			// 调用后仍须完整分页核验，旧 ID 和历史补证也不能跳页。
+			if (!requestAttempted && freshSubmission && page.data.length > 0)
 				return { evidence: null, latestTurns, complete: true };
 			if (cursor !== null) seen.add(createHash("sha256").update(cursor).digest("hex"));
 			cursor = page.nextCursor;
@@ -315,7 +326,7 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 								? alreadyAccepted
 								: { status: "confirmed", evidence: alreadyAccepted };
 						if (input.reconcileAcceptanceOnly) return { status: "unconfirmed" };
-						if (!queried.complete) return { status: persisted ? "not_ready" : "unconfirmed" };
+						if (!queried.complete) return { status: freshSubmission ? "not_ready" : "unconfirmed" };
 						const turns = queried.latestTurns;
 						if (
 							input.ownedCommandResult &&
