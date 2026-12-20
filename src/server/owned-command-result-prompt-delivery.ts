@@ -26,6 +26,7 @@ import {
 	isTaskMessageInjectionRecordLateConfirmable,
 	readTaskMessageInjectionLedger,
 	recordTaskMessageLateConfirmedTerminalDeliveryOutcome,
+	type TaskMessageInjectionRecord,
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
 import {
@@ -43,6 +44,7 @@ import {
 	sendTaskChatMessageAcrossSessionTransports,
 } from "../trpc/task-chat-message-send-across-session-transports";
 import { reconcileWorkspaceCodexNativePromptDeliveryAcceptances } from "./codex-native-prompt-delivery-acceptance-reconciliation";
+import { canAttributeLateClaudeInput } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
 
 export async function deliverOwnedCommandResultToActiveSession(input: {
 	record: TaskCommandExecutionRecord;
@@ -245,6 +247,7 @@ export async function readOwnedClaudeResultAcceptance(
 export async function reconcileOwnedCommandResultPromptDelivery(
 	record: TaskCommandExecutionRecord,
 	getSummary: (conversationSessionId: string) => RuntimeTaskSessionSummary | null,
+	attribution?: { mayAttribute: (eventId: string) => boolean; remember: (eventId: string) => void },
 ): Promise<"native_accepted" | "known_not_submitted" | "unknown"> {
 	if (!record.resultDelivery) return "unknown";
 	const summary = getSummary(record.originatingConversationSessionId);
@@ -278,11 +281,13 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 		managed.managedDelivery.injectionLedgerReference.idempotencyKey === record.resultDelivery.resultId
 			? managed.managedDelivery.terminalDeliveryReceipt
 			: null;
-	if (
+	const recoveredAt = managed?.managedDelivery?.recoveredTerminalReceiptAtEpochMs;
+	const managedAcceptedStatus =
 		managedReceipt?.status === "delivered_and_submit_confirmed" ||
 		managedReceipt?.status === "delivered_queued_behind_active_agent_turn"
-	)
-		return "native_accepted";
+			? managedReceipt.status
+			: undefined;
+	if (managedAcceptedStatus && recoveredAt === undefined) return "native_accepted";
 	const notStarted = managedReceipt?.nativePromptSubmissionNotStartedEvidence;
 	if (
 		notStarted?.clientUserMessageId === record.resultDelivery.resultId &&
@@ -296,15 +301,72 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 		findTaskMessageInjectionRecord(await readTaskMessageInjectionLedger(ledgerPath), record.taskId, resultId);
 	let entry = await readInjection();
 	if (!isOwnedCommandResultInjectionBoundToExecution(entry, record)) return "unknown";
+	// 后台结果可能已从热队列移出。仅处理已按执行归属核对的工具项，不把它转为用户输入。
+	const reconcileAcceptedToolOutput = async (injection: TaskMessageInjectionRecord) => {
+		const operation = injection.codex_native_prompt_delivery_operation;
+		if (operation?.sendPhase !== "native_accepted" || !operation.ownedToolOutput?.accepted) return false;
+		if (managed && managedReceipt?.status === "delivery_failed") {
+			await settleManagedTaskPromptDelivery({
+				workspaceId: record.workspaceId,
+				taskId: record.originatingConversationSessionId,
+				deliveryId: resultId,
+				expectedRegisteredEntry: managed,
+				receipt: { status: "delivered_and_submit_confirmed", reason: null },
+				ownedCommandResultReadinessTimeoutReceipt: getOwnedCommandResultReadinessTimeout(injection)?.receipt,
+				ownedToolOutput: operation.ownedToolOutput,
+			});
+		}
+		return true;
+	};
+	const persistLateAcceptance = async (
+		status: "delivered_and_submit_confirmed" | "delivered_queued_behind_active_agent_turn",
+		acceptedAt: number,
+	) => {
+		const result = await recordTaskMessageLateConfirmedTerminalDeliveryOutcome({
+			ledgerPath,
+			taskId: record.taskId,
+			idempotencyKey: resultId,
+			status,
+			confirmedAtIso: new Date(acceptedAt).toISOString(),
+			nowIso: new Date().toISOString(),
+		}).catch(() => null);
+		// 热队列的镜像可能已写入，归档补证则需要在这里写。重入仍以原执行的实际账本为准。
+		return (
+			result !== null &&
+			result.outcome !== "unknown_idempotency_key" &&
+			isOwnedCommandResultInjectionBoundToExecution(result.record, record) &&
+			result.record.terminal_delivery_status === status
+		);
+	};
 	if (
+		(await reconcileAcceptedToolOutput(entry)) ||
 		entry.terminal_delivery_status === "delivered_and_submit_confirmed" ||
 		entry.terminal_delivery_status === "delivered_queued_behind_active_agent_turn" ||
-		getMatchingCodexNativePromptHistoricalAcceptance(entry.codex_native_prompt_delivery_operation) ||
-		(entry.codex_native_prompt_delivery_operation?.sendPhase === "native_accepted" &&
-			entry.codex_native_prompt_delivery_operation.ownedToolOutput?.accepted)
+		getMatchingCodexNativePromptHistoricalAcceptance(entry.codex_native_prompt_delivery_operation)
 	)
 		return "native_accepted";
 	if (isOwnedCommandResultDefinitelyUnsubmittedAcrossTransports(entry)) return "known_not_submitted";
+	// Codex 退回 PTY 也会持久化写入意图。仅允许已核对归属的 Queue 迟到回执补齐镜像，
+	// 工具项或已调用的原生请求仍须核对自己的原生证据。
+	const operation = entry.codex_native_prompt_delivery_operation;
+	const mayBeTerminalWrite =
+		!operation ||
+		(operation.sendPhase === "request_intent_persisted" &&
+			operation.actualSendAttemptCount === 0 &&
+			operation.previousTurnId === null &&
+			operation.returnedTurnId === null &&
+			!operation.ownedToolOutput);
+	if (
+		managedAcceptedStatus &&
+		recoveredAt !== undefined &&
+		mayBeTerminalWrite &&
+		record.revokedAtEpochMs === null &&
+		isTaskMessageInjectionRecordLateConfirmable(entry)
+	) {
+		if (summary?.agentId === "claude" && managed && !(await canAttributeLateClaudeInput(record.workspaceId, managed)))
+			return "unknown";
+		return (await persistLateAcceptance(managedAcceptedStatus, recoveredAt)) ? "native_accepted" : "unknown";
+	}
 	if (
 		summary?.agentId === "claude" &&
 		managed &&
@@ -315,28 +377,18 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 		managed.taskId === record.originatingConversationSessionId
 	) {
 		const observed = await readOwnedClaudeResultAcceptance(managed, summary).catch(() => null);
-		if (!observed) return "unknown";
+		if (
+			!observed?.eventId ||
+			!(await canAttributeLateClaudeInput(record.workspaceId, managed)) ||
+			(attribution && !attribution.mayAttribute(observed.eventId))
+		)
+			return "unknown";
 		const current = getSummary(record.originatingConversationSessionId);
 		if (
 			current?.runtimeSessionIncarnationId !== summary.runtimeSessionIncarnationId ||
 			current?.agentNativeConversationSessionIdentity?.nativeSessionId !== record.originatingNativeSessionId ||
 			current.agentNativeConversationSessionIdentity.transcriptPath !==
 				summary.agentNativeConversationSessionIdentity?.transcriptPath
-		)
-			return "unknown";
-		const records = await readTaskMessageInjectionLedger(ledgerPath);
-		if (
-			records.some(
-				(other) =>
-					other.task_id === record.taskId &&
-					other.attempt_id === record.originatingConversationSessionId &&
-					other.idempotency_key !== resultId &&
-					other.prompt_sha256 === entry?.prompt_sha256 &&
-					Date.parse(other.created_at) <= observed.observedAtMs &&
-					Date.parse(other.terminal_delivery_status_updated_at) +
-						MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS >=
-						observed.observedAtMs,
-			)
 		)
 			return "unknown";
 		const status = observed.acceptedNativeAgentTurnIsInProgress
@@ -347,18 +399,12 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 			taskId: record.originatingConversationSessionId,
 			deliveryId: resultId,
 			expectedRegisteredEntry: managed,
+			acceptedAtEpochMs: observed.observedAtMs,
 			receipt: { status, reason: null },
-		});
+		}).catch(() => false);
 		if (!settled) return "unknown";
-		await recordTaskMessageLateConfirmedTerminalDeliveryOutcome({
-			ledgerPath,
-			taskId: record.taskId,
-			idempotencyKey: resultId,
-			status,
-			confirmedAtIso: new Date(observed.observedAtMs).toISOString(),
-			nowIso: new Date().toISOString(),
-		});
-		return "native_accepted";
+		attribution?.remember(observed.eventId);
+		return (await persistLateAcceptance(status, observed.observedAtMs)) ? "native_accepted" : "unknown";
 	}
 	if (
 		entry.codex_native_prompt_delivery_operation &&
@@ -374,8 +420,7 @@ export async function reconcileOwnedCommandResultPromptDelivery(
 		if (
 			isOwnedCommandResultInjectionBoundToExecution(entry, record) &&
 			(getMatchingCodexNativePromptHistoricalAcceptance(entry.codex_native_prompt_delivery_operation) ||
-				(entry.codex_native_prompt_delivery_operation?.sendPhase === "native_accepted" &&
-					entry.codex_native_prompt_delivery_operation.ownedToolOutput?.accepted))
+				(await reconcileAcceptedToolOutput(entry)))
 		)
 			return "native_accepted";
 	}

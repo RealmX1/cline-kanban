@@ -294,7 +294,7 @@ import {
 	describeClaudeCodeResumeTargetTranscriptMissingRefusal,
 	type inspectClaudeCodeResumeTargetTranscriptPresence,
 } from "./claude-code-resume-target-transcript-presence-preflight";
-import { deliverClaudeInboxMessage } from "./claude-inbox-delivery";
+import { CLAUDE_INBOX_DELIVERY_ENABLED, deliverClaudeInboxMessage } from "./claude-inbox-delivery";
 import {
 	hasClaudeInteractivePrompt,
 	hasClaudeStartupUiRendered,
@@ -3485,7 +3485,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const plan: TaskChatInputDeliveryAttemptPlan = {
 			taskId,
 			text,
-			allowClaudeInbox: options?.allowClaudeInbox === true,
+			allowClaudeInbox: CLAUDE_INBOX_DELIVERY_ENABLED && options?.allowClaudeInbox === true,
 			codexNativeClientUserMessageId: randomUUID(),
 			codexNativeDeliveryLedgerBinding: options?.codexNativeDeliveryLedgerBinding ?? null,
 			owningCommandExecutionId: options?.owningCommandExecutionId ?? null,
@@ -3994,6 +3994,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const capturedHumanInputAt = active.lastUserInputAt;
 		const receipt = active.programmaticDeliveryReceipt;
 		const ownedResultWriteValidator = plan.owningCommandExecutionId ? plan.validateBeforeTerminalWrite : null;
+		let handoffAtRequest: number | null | undefined;
 		const composerStillAllowsSubmission = () =>
 			active.lastUserInputAt === capturedHumanInputAt &&
 			!this.isCodexDraftStashBlockingProgrammaticDelivery(plan.taskId) &&
@@ -4010,7 +4011,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			...(ownedResultWriteValidator ? { ownedCommandResult: true } : {}),
 			...(plan.codexNativeDeliveryLedgerBinding
 				? { deliveryJournal: createCodexNativePromptDeliveryJournal(plan.codexNativeDeliveryLedgerBinding) }
-				: {}),
+				: { clientUserMessageIdIsFresh: true }),
 			isCurrent: bindingStillMatches,
 			beforeSubmit: async () => {
 				// 尚未提交的原生注入让暂存先完成；不得因这段短暂互斥把待发消息结算成失败。
@@ -4046,7 +4047,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 								return false;
 							}
 						},
-						mayInvokeNativeTurnStartRequest: composerStillAllowsSubmission,
+						mayInvokeNativeTurnStartRequest: () => {
+							if (!composerStillAllowsSubmission()) return false;
+							// 预检期间上一轮也可能交棒，只比较实际发出请求后的变化。
+							handoffAtRequest = entry.summary.lastAgentConversationUserHandoffObservation?.observedAtMs ?? null;
+							return true;
+						},
 					}
 				: {}),
 			onRequestAttempted: async (_observation) => {
@@ -4077,8 +4083,27 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return true;
 		}
 		if (result.status === "tool_output_confirmed" && ownedResultWriteValidator) {
-			// 工具项已在持久 journal 中核验。不能登记成原生用户输入或独立回合。
-			settleActiveProgrammaticDelivery(active, "delivered_and_submit_confirmed", null);
+			// 独立工具结果不触发 UserPromptSubmit。本次新发被接受即已续跑，快速完成也解除守卫。
+			// 是否仍在运行单独判断。其他执行的等待由回执按执行 ID 保留。
+			const facets = resolveSessionFacets(entry.summary);
+			if (
+				handoffAtRequest !== undefined &&
+				receipt?.phase === "awaiting_codex_native_acceptance_confirmation" &&
+				bindingStillMatches() &&
+				facets.liveness === "live"
+			) {
+				clearResumeSubstantiveGuard(active);
+				if (
+					result.currentTurnInProgress &&
+					facets.turnOwner === "user" &&
+					facets.userTurnKind === "review" &&
+					!entry.summary.awaitingDispatchedBackgroundWork?.hasUnownedBackgroundWorkWait &&
+					(entry.summary.lastAgentConversationUserHandoffObservation?.observedAtMs ?? null) === handoffAtRequest
+				)
+					this.transitionToRunning(plan.taskId);
+				this.disarmRestorationContinuationGuard(plan.taskId);
+			}
+			settleOwnedProgrammaticDeliveryReceipt(active, receipt, "delivered_and_submit_confirmed", null);
 			this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
 			return true;
 		}
@@ -13003,6 +13028,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (identity.claudeInbox) {
 			const { claudeInbox, ...publicIdentity } = identity;
 			if (
+				CLAUDE_INBOX_DELIVERY_ENABLED &&
 				entry.active &&
 				entry.summary.agentId === "claude" &&
 				identity.sourceAgentId === "claude" &&

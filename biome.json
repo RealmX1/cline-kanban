@@ -185,6 +185,7 @@
 		},
 		{
 			"includes": [
+				"src/peer-kanban-instance-access/outbound-task-*.ts",
 				"src/prompts/**/*.ts",
 				"src/terminal/agent-session-adapters.ts",
 				"src/terminal/kanban-pty-child-process-terminal-environment.ts",

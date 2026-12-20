@@ -107,6 +107,7 @@ import {
 } from "../state/queued-task-prompt-delivery-store";
 import { updateQueuedTaskPromptNativeIndependentUserTurnQueryRecovery } from "../state/queued-task-prompt-native-independent-user-turn-query-recovery";
 import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
+import { CLAUDE_INBOX_DELIVERY_ENABLED } from "../terminal/claude-inbox-delivery";
 import {
 	TASK_CHAT_INPUT_DELIVERY_WORST_CASE_SETTLEMENT_BUDGET_MS,
 	type TaskChatInputDeliveryOutcome,
@@ -1093,7 +1094,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				},
 				() => !stopped,
 			);
-			// 仅在本次程序投递已持久落定且确定没有写入时让出本轮，绝不重投旧条目。
+			// 草稿争用、模态待答和就绪超时可能持续影响整队。只有单条写前取消可在本轮让位。
 			const receipt = settlement.terminalDeliveryReceiptForInjectionLedger;
 			const final = settled.entriesByTaskId[taskId]?.find(
 				(entry) => entry.queueEntryId === claimedHead.queueEntryId,
@@ -1108,11 +1109,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				receipt?.status === "delivery_failed" &&
 				receipt.submissionMayHaveStarted !== true &&
 				final.programmaticInjectionLedgerReceiptLink?.settledTerminalDeliveryReceipt?.reason === receipt.reason &&
-				(receipt.reason === "terminal_input_box_contended_but_unstashable" ||
-					receipt.reason === "human_terminal_contention_timeout" ||
-					receipt.reason === "agent_awaiting_user_decision_timeout" ||
-					receipt.reason === "terminal_prompt_readiness_timeout" ||
-					receipt.reason === "cancelled_before_delivery") &&
+				receipt.reason === "cancelled_before_delivery" &&
 				handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey
 			) {
 				handedOffAtTurnKeyByTaskKey.delete(taskKey);
@@ -1151,7 +1148,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					idempotencyKey: dispatchIdempotencyKey,
 				},
 				waiter.observer,
-				programmaticInjectionLink?.injectionLedgerTaskId,
+				// 旧的程序队列有 link 但未单列账本任务 ID，仍须用原任务查证；人工队列才没有 link。
+				programmaticInjectionLink ? (programmaticInjectionLink.injectionLedgerTaskId ?? taskId) : undefined,
 				async (phase) => {
 					await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite();
 					await validateNativeIndependentUserTurnBeforeTerminalWrite?.(phase);
@@ -1315,12 +1313,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				// 绕过缓存重读：兜底 sweep 的另一半职责就是捡回别的进程对队列文件的改动。
 				let snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
 				snapshot = await reconcileManagedTaskPromptDeliveryReceipts(workspaceId, snapshot, now());
-				snapshot = await reconcileLateClaudeInboxDeliveries(
-					workspaceId,
-					snapshot,
-					(taskId) => deps.getTaskSessionSummary(workspaceId, taskId),
-					now(),
-				);
+				if (CLAUDE_INBOX_DELIVERY_ENABLED) {
+					snapshot = await reconcileLateClaudeInboxDeliveries(
+						workspaceId,
+						snapshot,
+						(taskId) => deps.getTaskSessionSummary(workspaceId, taskId),
+						now(),
+					);
+				}
 				// 截止定时器之外的第二道：别的进程排进来、本进程没机会对准定时器的程序化条目，到点在这里写盘收敛。
 				const sweepNowEpochMs = now();
 				const hasProgrammaticInjectionPastDeadline = Object.values(snapshot.entriesByTaskId).some((entries) =>
