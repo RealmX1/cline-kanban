@@ -2,11 +2,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import { publicMainRef } from "../src/cross-device-sync/public-first";
 import { readVerifiedConditionalTrainDecision } from "../src/cross-device-sync/train-integration";
 import {
 	type AffectedChecksJsonPlanInput,
 	computePolicySha256,
+	computeUnbudgetedSafetyImpactSet,
+	type HandbackScope,
 	mainlineTestTrainPolicyFileSchema,
 	planBaseBranchSyncValidation,
 	resolveWebUiRuntimeSharedDependencyGraph,
@@ -50,7 +53,8 @@ import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
 } from "../src/validation-cache/shared-validation-receipt-store";
-import { writeJsonAtomically } from "../src/validation-cache/validation-cache-io";
+import { runReadOnlyGit, writeJsonAtomically } from "../src/validation-cache/validation-cache-io";
+import { createTemporaryValidationWorktree } from "../src/validation-cache/validation-worktree";
 
 interface PlannerCliArgs {
 	help: boolean;
@@ -65,10 +69,11 @@ interface PlannerCliArgs {
 	allowDeferWhenTrainRed: boolean;
 	allowBootstrapTrigger: boolean;
 	json: boolean;
+	handbackScope?: boolean;
 }
 
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/plan-base-branch-sync-validation.ts [--base-ref main] [--write-plan <path>] [--ledger <id>] [--npm-executable <path>] [--repair-incremental] [--force-non-incremental-full] [--require-full] [--high-semantic-conflict] [--allow-defer-when-train-red] [--allow-bootstrap-trigger] [--json]\n";
+	"用法：node --import tsx scripts/plan-base-branch-sync-validation.ts [--base-ref main] [--write-plan <path>] [--ledger <id>] [--npm-executable <path>] [--repair-incremental] [--force-non-incremental-full] [--require-full] [--high-semantic-conflict] [--allow-defer-when-train-red] [--allow-bootstrap-trigger] [--json] [--handback-scope]\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const next = argv[index + 1]?.trim();
@@ -139,6 +144,8 @@ export function parsePlannerCliArgs(argv: readonly string[]): PlannerCliArgs {
 			parsed.allowDeferWhenTrainRed = true;
 		} else if (token === "--allow-bootstrap-trigger") {
 			parsed.allowBootstrapTrigger = true;
+		} else if (token === "--handback-scope") {
+			parsed.handbackScope = true;
 		} else if (token === "--json") {
 			parsed.json = true;
 		} else {
@@ -290,6 +297,60 @@ export function inlineValidationWait(route: string, missing: MissingFullTestSuit
 	};
 }
 
+// 只在显式请求时执行。失败留在未知态，常规 v1 规划和验证范围不变。
+export function hasUnenumeratedWebImpact(
+	root: string,
+	affected: AffectedChecksJsonPlanInput,
+	webRuntimePaths: string[],
+) {
+	if (affected.webTestMode === "full") return false;
+	const inputs = new Set(
+		affected.webRelatedInputFiles.map((input) =>
+			relative(root, resolve(root, "web-ui", input)).replaceAll("\\", "/"),
+		),
+	);
+	return webRuntimePaths.some((file) => affected.webTestMode === "skip" || !inputs.has(file));
+}
+
+export function baselineWebInputs(root: string, inputs: readonly string[], added: Set<string>) {
+	return inputs.filter((input) => !added.has(relative(root, resolve(root, "web-ui", input)).replaceAll("\\", "/")));
+}
+
+function enumerateWebTests(root: string, base: string, affected: AffectedChecksJsonPlanInput) {
+	const script = join(root, "web-ui", "scripts", "list-handback-tests.mjs");
+	const files = z.array(z.string().regex(/^web-ui\/src\/(?!.*\.\.\/).+\.test\.tsx?$/u));
+	const read = (repo: string, inputs: readonly string[]) =>
+		z.strictObject({ all: files.min(1), affected: files }).parse(
+			JSON.parse(
+				execFileSync(process.execPath, [script, ...inputs], {
+					cwd: join(repo, "web-ui"),
+					encoding: "utf8",
+					timeout: 120_000,
+					maxBuffer: 8 * 1024 * 1024,
+				}),
+			),
+		);
+	const inputs = affected.webRelatedInputFiles;
+	const current = read(root, inputs);
+	if (affected.webTestMode === "full") return { ...current, affected: current.all };
+	if (affected.webTestMode === "skip") return { ...current, affected: [] };
+	if (!inputs.length) throw new Error("缺少 Web 相关输入");
+	const added = new Set(
+		runReadOnlyGit(root, ["diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", base, "HEAD"]).split("\0"),
+	);
+	const baselineInputs = baselineWebInputs(root, inputs, added);
+	if (!baselineInputs.length) return current;
+	const baseline = createTemporaryValidationWorktree(root, resolveGitCommonDirectory(root), base);
+	let previous: typeof current;
+	try {
+		previous = read(baseline.path, baselineInputs);
+	} finally {
+		baseline.remove();
+	}
+	if (existsSync(baseline.path)) throw new Error("隔离树清理失败");
+	return { all: current.all, affected: [...new Set([...previous.affected, ...current.affected])].sort() };
+}
+
 async function main(): Promise<void> {
 	const args = parsePlannerCliArgs(process.argv.slice(2));
 	if (args.help) {
@@ -342,6 +403,24 @@ async function main(): Promise<void> {
 	// 前后双采候选快照（含策略文件 SHA 与完整 porcelain 行），防止规划期间 HEAD/baseRef/工作树/策略切换导致影响面分析失配
 	const snapshotBefore = await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
 	const affectedPlan = invokeAffectedChecksJsonPlan(repoRoot, snapshotBefore.fixedBaseCommitSha ?? args.baseRef);
+	let allWebTests: string[] = [];
+	const scopeUnknown: string[] = [];
+	if (args.handbackScope) {
+		if (!args.json || args.writePlanPath) throw new Error("--handback-scope 只用于 --json 诊断");
+		const base = snapshotBefore.fixedBaseCommitSha;
+		if (!base || snapshotBefore.dirtyPaths.length) scopeUnknown.push("dirty_or_missing_base");
+		else {
+			if (runReadOnlyGit(repoRoot, ["diff", "--no-renames", "--diff-filter=DT", "--name-only", base, "HEAD"]).trim())
+				scopeUnknown.push("deleted_or_type_changed_input");
+			try {
+				const inventory = enumerateWebTests(repoRoot, base, affectedPlan);
+				allWebTests = inventory.all;
+				affectedPlan.enumeratedWebTests = inventory.affected;
+			} catch {
+				scopeUnknown.push("web_inventory_unavailable");
+			}
+		}
+	}
 	const webRuntimeGraph = resolveWebUiRuntimeSharedDependencyGraph(repoRoot);
 	const snapshotAfter = await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
 	assertCandidateSnapshotsMatch(snapshotBefore, snapshotAfter);
@@ -543,7 +622,44 @@ async function main(): Promise<void> {
 	}
 
 	if (args.json) {
-		process.stdout.write(`${JSON.stringify({ ...decision, failureAssessment: assessment }, null, 2)}\n`);
+		let handbackScope: HandbackScope | undefined;
+		if (args.handbackScope) {
+			const safety = computeUnbudgetedSafetyImpactSet(affectedPlan, {
+				repositoryRootPath: repoRoot,
+				allLiveRootTestFiles: collectAllLiveRootTestFiles(repoRoot),
+			});
+			const dim = decision.dimensions;
+			if (hasUnenumeratedWebImpact(repoRoot, affectedPlan, decision.matchedWebRuntimePaths))
+				scopeUnknown.push("web_runtime_scope_unenumerated");
+			const blockers = decision.reasons.filter((reason) => /^dim[2345]:/u.test(reason));
+			if (
+				!policy.enabled ||
+				detailedState.corruptedReason ||
+				trainOutage === "integrity" ||
+				!affectedPlan.changedFiles.length
+			)
+				blockers.push("missing_or_invalid_scope");
+			if ((latestRun?.status === "failed" || verifiedConditionalDecision) && !decision.conditionalValidationPreview)
+				blockers.push("unresolved_train_failure");
+			handbackScope = {
+				changedFiles: [...affectedPlan.changedFiles].sort(),
+				allWebTests,
+				requiredAffectedTests: [
+					...new Set([
+						...safety.allImpactedTestFiles,
+						...(dim.dimension2ChangeRisk.contractFastGateMatches.length
+							? (policy.contractFastGateRequiredTests ?? [])
+							: []),
+					]),
+				].sort(),
+				unknownReasons: [...scopeUnknown, ...safety.unknownReasons],
+				blockers,
+			};
+			if (handbackScope.unknownReasons.length || blockers.length) delete decision.conditionalValidationPreview;
+		}
+		process.stdout.write(
+			`${JSON.stringify({ ...decision, handbackScope, failureAssessment: assessment }, null, 2)}\n`,
+		);
 		return;
 	}
 

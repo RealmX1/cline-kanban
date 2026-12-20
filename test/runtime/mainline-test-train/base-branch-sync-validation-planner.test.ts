@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseLaunchdCliArgs } from "../../../scripts/install-mainline-test-train-launchd";
-import { inlineValidationWait, parsePlannerCliArgs } from "../../../scripts/plan-base-branch-sync-validation";
+import {
+	hasUnenumeratedWebImpact,
+	inlineValidationWait,
+	parsePlannerCliArgs,
+} from "../../../scripts/plan-base-branch-sync-validation";
 import { parseTier1ContractGateArgs } from "../../../scripts/run-sync-tier1-with-contract-guards";
 import {
 	type AffectedChecksJsonPlanInput,
@@ -137,6 +141,17 @@ function makeReadiness(overrides: Partial<TrainProducerReadinessObservation> = {
 }
 
 describe("base-branch-sync-validation-planner", () => {
+	it("任何 Web 运行时输入漏枚举均需补证，包括资源和 related 混合改动", () => {
+		const related = makeAffectedPlan({
+			webTestMode: "related",
+			webRelatedInputFiles: ["src/a.ts", "../src/shared.ts"],
+		});
+		expect(hasUnenumeratedWebImpact("/repo", related, ["web-ui/src/a.ts", "src/shared.ts"])).toBe(false);
+		expect(hasUnenumeratedWebImpact("/repo", related, ["web-ui/src/a.ts", "web-ui/public/a.svg"])).toBe(true);
+		expect(hasUnenumeratedWebImpact("/repo", makeAffectedPlan({ webTestMode: "skip" }), ["web-ui/src/x.json"])).toBe(
+			true,
+		);
+	});
 	it("extractWebUiVitestRuntimeAliasPaths 覆盖多行尾逗号别名且排除纯类型 app-router", () => {
 		const vitestText = readFileSync(resolve(process.cwd(), "web-ui", "vitest.config.ts"), "utf8");
 		const aliases = extractWebUiVitestRuntimeAliasPaths(vitestText);

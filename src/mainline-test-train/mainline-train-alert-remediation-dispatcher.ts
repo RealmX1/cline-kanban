@@ -548,7 +548,7 @@ function extractMessageDeliveryFailureDetail(payload: Record<string, unknown>): 
 	);
 }
 
-function evaluateTaskMessagePreflightGuard(
+export function evaluateTaskMessagePreflightGuard(
 	taskContext: TaskOwnershipExecutionContext | null,
 	taskId: string,
 ): { blocked: false } | { blocked: true; retryable: boolean; reason: string } {
