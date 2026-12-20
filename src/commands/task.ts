@@ -2493,7 +2493,7 @@ function resolvePromptInput(input: { prompt?: string; promptFile?: string }): Pr
 }
 
 type UnpairedMessage = { instance: string; project: string; error: unknown; expectedCreatedAt?: number };
-async function sendTaskMessageCommand(input: {
+export async function sendTaskMessageCommand(input: {
 	unpaired?: UnpairedMessage;
 	cwd: string;
 	taskId: string;
