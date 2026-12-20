@@ -115,6 +115,7 @@ export interface MainlineTrainStageExecutionInput {
 }
 
 export interface MainlineTrainStageExecutionOutput {
+	completedRootProjects?: readonly string[];
 	exitCode: number;
 	stdout: string;
 	stderr: string;
@@ -140,6 +141,7 @@ export interface MainlineTrainPackagedBrowserAcceptanceInput {
 	sourceIdentity: PackagedBrowserAcceptanceSourceIdentity;
 	ephemeralBuildRootDirectory: string;
 	receiptStoreDirectory?: string;
+	disableReuse?: boolean;
 	targetRuntimePlatform: {
 		osPlatform: string;
 		cpuArch: string;
@@ -674,6 +676,7 @@ async function executeStagedRootTestsStage(
 
 		return {
 			exitCode: finalExitCode,
+			completedRootProjects: STAGED_FULL_ROOT_TEST_PROJECTS.slice(0, completedSegments),
 			stdout: combinedStdout,
 			stderr: combinedStderr,
 			durationMs: Date.now() - startedAt,
@@ -786,13 +789,15 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 
 	// 构建前先按干净源码树 + 目标平台 ABI + 同用例指纹检查是否已有全绿实测回执（含跨来源失败拦截），命中则 0 秒跳过打包与验收。
 	const expectedSpecFingerprintSha256 = await computePackagedBrowserSpecFingerprintSha256(harnessRepoRoot);
-	const preBuildReuse = await discoverPreBuildReusableTrainReceiptBySourceTree({
-		sourceIdentity: input.sourceIdentity,
-		expectedSpecFingerprintSha256,
-		targetRuntimePlatform: input.targetRuntimePlatform,
-		storeDirectory: input.receiptStoreDirectory,
-		env: input.env,
-	});
+	const preBuildReuse = input.disableReuse
+		? null
+		: await discoverPreBuildReusableTrainReceiptBySourceTree({
+				sourceIdentity: input.sourceIdentity,
+				expectedSpecFingerprintSha256,
+				targetRuntimePlatform: input.targetRuntimePlatform,
+				storeDirectory: input.receiptStoreDirectory,
+				env: input.env,
+			});
 	if (preBuildReuse) {
 		return {
 			receipt: preBuildReuse.receipt,
@@ -854,6 +859,7 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 		"--receipt-out",
 		receiptOutPath,
 		...(input.receiptStoreDirectory ? ["--receipt-store-dir", input.receiptStoreDirectory] : []),
+		...(input.disableReuse ? ["--no-reuse"] : []),
 	];
 	const cliResult = await spawnStageChildProcess({
 		stage: "packaged-browser-acceptance",
@@ -902,6 +908,8 @@ export async function runMainlineTestTrain(options: {
 	repositoryPath: string;
 	baseRef?: string;
 	targetCommitRef?: string;
+	/** 仅供一次性隔离仓库做冷对照。临时水位用于锁内复跑，不允许与公开主线或协调仓交互。 */
+	isolatedComparison?: boolean;
 	/**
 	 * 部署候选的独立检出目录。提供后，仅当本趟既能推进水位、收据又能被该候选直接复用时才执行；
 	 * 否则立即返回 `not_eligible`，避免部署白等一趟用不上的全量。
@@ -954,7 +962,16 @@ export async function runMainlineTestTrain(options: {
 	const startedAtMs = Date.now();
 	const startedAtIso = new Date(startedAtMs).toISOString();
 	const launchdRuntime = inspectLaunchdRuntimeMetadata({ env });
-	const publicRef = await publicMainRef(repositoryPath, baseRef);
+	if (
+		options.isolatedComparison &&
+		(!options.stateRootDirectory ||
+			!options.receiptStoreRootDirectory ||
+			!options.packagedBrowserAcceptanceReceiptStoreDir ||
+			!options.targetCommitRef ||
+			runGit(repositoryPath, ["remote"], env).trim())
+	)
+		throw new Error("对照执行需要独立状态、收据与无远端的临时仓库");
+	const publicRef = options.isolatedComparison ? null : await publicMainRef(repositoryPath, baseRef);
 	const publicTip = publicRef ? await fetchPublicMain(repositoryPath, publicRef) : null;
 	if (publicRef && !publicTip) throw new Error("无法核实远端列车基线。");
 	const targetRef = options.targetCommitRef ?? publicTip ?? `refs/heads/${baseRef}`;
@@ -1174,6 +1191,7 @@ export async function runMainlineTestTrain(options: {
 			const lookupSubtreeScopes: ValidationSubtreeScope[] =
 				def.suiteScope === "web:test" ? ["web-ui-subtree", "full-tree"] : [def.subtreeScope];
 			const reusedAcrossScopes =
+				!options.isolatedComparison &&
 				receiptSafety.allowed &&
 				computeIsolatedEnv(stageScope).environmentKeySha256 === baselineEnv.environmentKeySha256
 					? await lookupLatestPassedSharedValidationReceiptAcrossScopes({
@@ -1401,6 +1419,7 @@ export async function runMainlineTestTrain(options: {
 					},
 					ephemeralBuildRootDirectory,
 					receiptStoreDirectory: options.packagedBrowserAcceptanceReceiptStoreDir,
+					disableReuse: options.isolatedComparison,
 					targetRuntimePlatform: {
 						osPlatform: baselineEnvByScope.root.osPlatform,
 						cpuArch: baselineEnvByScope.root.cpuArch,
@@ -1409,6 +1428,10 @@ export async function runMainlineTestTrain(options: {
 					env: childEnv,
 					...stageLifecycle,
 				});
+				if (options.isolatedComparison && (browserResult.reusedLayerA || browserResult.reusedLayerB)) {
+					interrupted = true;
+					throw new Error("对照禁止复用浏览器收据");
+				}
 				const browserPassed = browserResult.receipt.overallStatus === "passed";
 				const browserReused = browserResult.reusedLayerA && browserResult.reusedLayerB;
 				const stageDurationMs = Date.now() - browserStageStartedAt;
@@ -1705,7 +1728,7 @@ export async function runMainlineTestTrain(options: {
 		const superseded =
 			status !== "aborted" && (!published || aggregatedWatermarks.latestRunIdByPlatform[platformKey] !== runId);
 		const crossDeviceGreenPublication =
-			!anyFailed && coversAllRequiredStages && !superseded
+			!options.isolatedComparison && !anyFailed && coversAllRequiredStages && !superseded
 				? await publishTrainGreenAcrossDevices({
 						repoPath: repositoryPath,
 						baseRef,
