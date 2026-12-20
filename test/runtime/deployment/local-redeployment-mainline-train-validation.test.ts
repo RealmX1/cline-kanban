@@ -333,6 +333,12 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 			"private_validation",
 			"Chromium",
 		],
+		[
+			"只有主仓依赖不一致（部署自己的全量用候选的独立依赖）",
+			{ outcome: "environment_blocked", missingHostTools: [{ tool: "node_modules", reason: "主仓依赖不一致" }] },
+			"private_validation",
+			"主仓依赖不一致",
+		],
 		["崩溃无结果", "", "private_validation", "未返回可读结果"],
 		[
 			"验证了其他提交",

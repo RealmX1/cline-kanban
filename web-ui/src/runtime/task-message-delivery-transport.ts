@@ -80,16 +80,27 @@ const FAILURE_REASON_WORDING: Record<string, string> = {
 	no_active_terminal_session: "会话没有在运行",
 	session_ended_before_delivery: "会话在消息送达前结束了",
 	cancelled_before_delivery: "已取消，没有送达",
-	human_terminal_contention_timeout:
-		"终端输入框里有没提交的内容，为避免混在一起没有写入。在终端里发出它或按 Ctrl+C 清掉，再重新发送",
-	terminal_input_box_contended_but_unstashable: "终端输入框里有内容且无法先存起来，为避免混在一起没有写入",
+	human_terminal_contention_timeout: "终端有人在操作，消息没有写入",
+	terminal_input_box_contended_but_unstashable: "无法安全写入终端输入框，消息没有写入",
 	terminal_prompt_readiness_timeout: "会话一直没有准备好接收输入",
 	agent_awaiting_user_decision_timeout: "agent 一直在等你回答问题，消息没有写入",
 	superseded_by_later_delivery: "被之后的另一条消息取代，没有写入",
 };
 
-function describeFailure(reason: string | null | undefined, note: string | null | undefined): string {
-	return (reason ? FAILURE_REASON_WORDING[reason] : undefined) ?? note ?? reason ?? "没有送达，原因未知";
+function describeFailure(
+	reason: string | null | undefined,
+	receiptNote: string | null | undefined,
+	fallback?: string | null,
+): string {
+	// 争用回执细分草稿、来源不明和读不到框。旧队列的通用英文兜底不覆盖中文原因。
+	if (
+		(reason === "human_terminal_contention_timeout" || reason === "terminal_input_box_contended_but_unstashable") &&
+		receiptNote?.trim()
+	)
+		return receiptNote;
+	return (
+		(reason ? FAILURE_REASON_WORDING[reason] : undefined) ?? receiptNote ?? fallback ?? reason ?? "没有送达，原因未知"
+	);
 }
 
 const POSSIBLY_DELIVERED_EXPLANATION = "已交给会话，但没有取得 agent 收到的证据。请先在会话里看看有没有出现。";
@@ -107,6 +118,7 @@ export function classifyTaskMessageDeliveryProjection(
 						status: "not_delivered",
 						reason: describeFailure(
 							projection.managedDelivery?.terminalDeliveryReceipt?.reason,
+							projection.managedDelivery?.terminalDeliveryReceipt?.failureNote,
 							projection.lastDeliveryFailureNote,
 						),
 					};
@@ -174,7 +186,10 @@ async function sendImmediately(request: TaskMessageDeliveryRequest): Promise<Tas
 		if (possiblyDelivered) return { status: "possibly_delivered", reason: POSSIBLY_DELIVERED_EXPLANATION };
 		// 唤醒失败等情况下答复正文比通用原因更具体。
 		const genericReason = response.error === "Task chat session is not running." ? null : response.error;
-		return { status: "refused", reason: genericReason ?? describeFailure(receipt?.reason, response.error) };
+		return {
+			status: "refused",
+			reason: genericReason ?? describeFailure(receipt?.reason, receipt?.failureNote, response.error),
+		};
 	} catch (error) {
 		return isRequestRejectedByRuntime(error) ? { status: "refused", reason: error.message } : { status: "no_answer" };
 	}

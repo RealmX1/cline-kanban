@@ -37,6 +37,7 @@ import {
 } from "../core/task-message-injection-ledger";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
+import { isTerminalInputBoxContention, TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../core/terminal-input-box-contention";
 import { publicMainRef } from "../cross-device-sync/public-first";
 import { readDeployMarker } from "../deployment/deploy-marker";
 import { readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
@@ -236,6 +237,11 @@ export function toObservedDelivery(workspaceId: string, record: TaskMessageInjec
 		status: waitingForAgentIdle ? "waiting_for_agent_idle" : record.terminal_delivery_status,
 		failureReason: record.terminal_delivery_failure_reason ?? null,
 		failureDetail: redactTextCarryingQuotaInformation(record.terminal_delivery_failure_detail?.trim() || null),
+		inputBoxBlocker: isTerminalInputBoxContention(record.terminal_delivery_failure_reason)
+			? record.terminal_delivery_failure_detail === TERMINAL_INPUT_BOX_FAILURE_NOTES.draft
+				? "draft"
+				: "unverified"
+			: undefined,
 		possiblyDelivered: isTaskMessageInjectionRecordPossiblyDelivered(record),
 		nativelyAccepted: hasNativeAcceptanceEvidence(record),
 		lateConfirmed: record.late_delivery_confirmation !== undefined,

@@ -4,9 +4,11 @@ import {
 	CLAUDE_TERMINAL_INPUT_BOX_GRAMMAR,
 	locateTerminalInputBox,
 	measureTerminalDisplayColumnWidth,
+	readClaudeComposerForDelivery,
 	readTerminalInputBox,
 	type TerminalScreenSnapshot,
 } from "../../../src/terminal/terminal-input-box-reader";
+import { TerminalStateMirror } from "../../../src/terminal/terminal-state-mirror";
 
 // 真机实测语法（Claude Code v2.1.227，2026-08-11，cols=100；v2.1.289 上边框可嵌 agent 名，见对应 describe）。
 // 这些常数是**外部契约**，会随 Claude 版本漂移——本套件的作用是让漂移在 CI 里炸出来，
@@ -17,6 +19,37 @@ const PROMPT_PREFIX = "❯ "; // ❯ + NBSP（**不是**普通空格）
 const CONTINUATION_INDENT = "  ";
 // TUI 自折宽度 = cols - 左缩进 2 - 右留白 2。实测 392 字符单行拆成 96×4 + 8。
 const CONTENT_WIDTH = COLUMN_COUNT - 4;
+
+describe("Claude Code 2.1.353 占位提示", () => {
+	it.each([
+		["失焦", "\x1b[2mTry something", "placeholder"],
+		["聚焦", "\x1b[7mT\x1b[27;2mry something", "placeholder"],
+		["中文宽光标", "\x1b[7m继\x1b[27;2m续处理", "placeholder"],
+		["经典样式", "\x1b[7mT\x1b[27;2mry\x1b[22m \x1b[2msomething", "placeholder"],
+		["首词单字", "\x1b[7mI\x1b[27m \x1b[2mneed help", "placeholder"],
+		["宽字符间空格", "\x1b[7m看\x1b[27m \x1b[2m这个\x1b[22m \x1b[2mPR", "placeholder"],
+		["首字后夹正文", "\x1b[7m看\x1b[27m 草稿 \x1b[2mPR", "unverified_text"],
+		["单字草稿与远处的提示", "\x1b[7m看\x1b[27m          \x1b[2mPR", "unverified_text"],
+		["词间留白过长", "\x1b[2mTry\x1b[22m  \x1b[2msomething", "unverified_text"],
+		["普通首字加补全", "T\x1b[2mry something", "unverified_text"],
+		["夹正文", "\x1b[7mT\x1b[27;2mry\x1b[22m x\x1b[2msomething", "unverified_text"],
+		["草稿光标在行首", "\x1b[7mT\x1b[27mry something", "unverified_text"],
+		["只剩光标", "\x1b[7mT", "unverified_text"],
+		["多行文字", "\x1b[2mTry\r\n  something", "unverified_text"],
+	])("%s", async (_name, content, expected) => {
+		const mirror = new TerminalStateMirror(100, 8);
+		try {
+			mirror.applyOutput(
+				Buffer.from(`${BOUNDARY_LINE}\r\n${PROMPT_PREFIX}${content}\x1b[0m\r\n${BOUNDARY_LINE}\x1b[2;3H`),
+			);
+			const snapshot = await mirror.getScreenSnapshot({ includeDimmedTextColumnRanges: true });
+			const reading = readTerminalInputBox(snapshot, CLAUDE_TERMINAL_INPUT_BOX_GRAMMAR);
+			expect(readClaudeComposerForDelivery(snapshot, reading)).toBe(expected);
+		} finally {
+			mirror.dispose();
+		}
+	});
+});
 
 function screen(lines: string[], columnCount = COLUMN_COUNT): TerminalScreenSnapshot {
 	return {

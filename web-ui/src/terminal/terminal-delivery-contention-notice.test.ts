@@ -58,5 +58,7 @@ describe("describeTerminalDeliveryContention", () => {
 			waitingForHumanBecauseAutomaticPreemptionIsUnavailable: true,
 		});
 		expect(notice?.headline).toBe("有 2 条程序化投递正在等这个终端");
+		expect(notice?.detail).not.toContain("清空");
+		expect(notice?.shouldOfferStashAndYieldAction).toBe(false);
 	});
 });

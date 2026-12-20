@@ -605,7 +605,9 @@ export async function buildTaskLongRunningProgressSnapshot(
 	} else if (summary?.terminalDeliveryContention) {
 		blockingSeverity = "warning";
 		waitingOn = "终端输入框空闲";
-		blockingReason = "程序化消息投递被人工输入框草稿暂挂";
+		blockingReason = summary.terminalDeliveryContention.inputBoxHasUncommittedText
+			? "程序化消息投递被人工输入框草稿暂挂"
+			: "正在等待终端输入框可安全写入";
 	} else if (activeRunningExec) {
 		waitingOn = activeRunningExec.waitingOn ?? `后台执行：${activeRunningExec.label}`;
 		blockingReason = activeRunningExec.blockingReason;

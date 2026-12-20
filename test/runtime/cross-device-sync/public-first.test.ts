@@ -444,6 +444,27 @@ describe("Public-first v1", () => {
 			}),
 		).rejects.toThrow(/未获确认/);
 	}, 30000);
+	it("发布前检查拒绝时：prepare 不留待发布候选，publish 不推送；放行后照常交回", async () => {
+		const { a, origin, ref, initial } = await setup();
+		const tip = commit(a, "gated");
+		const refuse = async () => "这张卡依据的决定变了，先答复。";
+		await expect(syncTask(a.repositoryPath, { mode: "prepare" }, undefined, refuse)).rejects.toThrow(/先答复/);
+		await assertNoPendingPublication(a.repositoryPath, ref);
+		const approved = await prepare(a);
+		let checks = 0;
+		await expect(
+			syncTask(a.repositoryPath, approved, undefined, async () => {
+				checks += 1;
+				return refuse();
+			}),
+		).rejects.toThrow(/先答复/);
+		expect(checks).toBe(1);
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(initial);
+		// 候选还在，答复之后不用重新准备。
+		await expect(assertNoPendingPublication(a.repositoryPath, ref)).rejects.toThrow(/待发布/);
+		expect((await syncTask(a.repositoryPath, approved, undefined, async () => null)).outcome).toBe("integrated");
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(tip);
+	}, 30000);
 
 	it("verifyBoundPublicationTaskEnvironment 在缺 KANBAN_HOOK_WORKSPACE_ID 时兼容匹配 KANBAN_PROJECT_PATH 且保持严格 fail-closed", async () => {
 		const { a } = await setup();

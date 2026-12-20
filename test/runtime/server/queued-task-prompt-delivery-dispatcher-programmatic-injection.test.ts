@@ -217,7 +217,7 @@ function createUnifiedTaskChatTransportDependencies(input: {
 			},
 			listMessages: () => [],
 		}),
-		loadScopedRuntimeConfig: async () => ({}),
+		loadScopedRuntimeConfig: async () => ({ programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled: true }),
 	} as unknown as SendTaskChatMessageAcrossSessionTransportsDependencies;
 }
 
@@ -448,6 +448,26 @@ async function transferUnsubmittedQueueEntryToCurrentRuntime() {
 }
 
 describe("真实统一出口的原生 journal 绑定与终态回执归属", () => {
+	it.each([false, true])("Claude 排队消息按注入归属保护草稿，程序投递=%s", async (programmatic) => {
+		const observeTerminalSubmissionOptions = vi.fn();
+		await sendTaskChatMessageAcrossSessionTransports(
+			{
+				...createUnifiedTaskChatTransportDependencies({
+					transport: "pty",
+					getSummary: () => stoppedSummary(1),
+					observeTerminalSubmissionOptions,
+				}),
+				programmaticTerminalDeliveryReceiptPersistenceOwner: "queued_task_prompt_delivery_store",
+				programmaticInjectionLedgerTaskId: programmatic ? TASK_ID : undefined,
+			},
+			{ workspaceId: WORKSPACE_ID, workspacePath: "/isolated" },
+			{ taskId: TASK_ID, text: "排队正文", source: "kanban_prompt_queue", idempotencyKey: KEY },
+		);
+		expect(observeTerminalSubmissionOptions).toHaveBeenCalledWith(
+			expect.objectContaining({ mayAutoStashAbsentHumanInputBox: !programmatic }),
+		);
+	});
+
 	it.each(["task_chat_transport", "queued_task_prompt_delivery_store"] as const)(
 		"%s 都按原始宿主卡绑定 journal，仅终态所有者直接回写账本",
 		async (receiptPersistenceOwner) => {
@@ -1151,9 +1171,12 @@ describe("出队引擎 × 程序化排队投递", () => {
 
 	it.each([
 		"human_terminal_contention_timeout",
+		"terminal_input_box_contended_but_unstashable",
+		"terminal_prompt_readiness_timeout",
+		"agent_awaiting_user_decision_timeout",
 		"cancelled_before_delivery",
 		"submit_confirmation_budget_exhausted",
-	] as const)("无浏览器交棒后，队首 %s 只在确认未写时放行后项", async (reason) => {
+	] as const)("无浏览器交棒后，队首 %s 只有单条写前取消才立即让位", async (reason) => {
 		const subject = harness({
 			sendBehavior: (request) =>
 				request.idempotencyKey === KEY
@@ -1166,9 +1189,44 @@ describe("出队引擎 × 程序化排队投递", () => {
 		expect(subject.sends).toHaveLength(0);
 		subject.observe(stoppedSummary(1));
 		await subject.dispatcher.whenIdle();
-		expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual(
-			reason === "submit_confirmation_budget_exhausted" ? [KEY] : [KEY, "second-key"],
-		);
+		await subject.dispatcher.runFallbackSweep();
+		await subject.dispatcher.whenIdle();
+		if (reason !== "cancelled_before_delivery") {
+			expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual([KEY]);
+			expect(await readStates()).toEqual(["settled_failed", "queued"]);
+			subject.observe(generatingSummary(2));
+			subject.observe(stoppedSummary(2));
+			await subject.dispatcher.whenIdle();
+		}
+		expect(subject.sends.map((s) => s.request.idempotencyKey)).toEqual([KEY, "second-key"]);
+	});
+
+	it("Claude 输入来源存疑时发送方账本与收件队列保留同一原因和原消息", async () => {
+		const failureNote = "无法区分终端界面提示和未发送的草稿，消息没有写入。";
+		const subject = harness({
+			sendBehavior: () => ({
+				ok: true,
+				summary: null,
+				terminalDelivery: {
+					status: "delivery_failed",
+					reason: "terminal_input_box_contended_but_unstashable",
+					failureNote,
+				},
+			}),
+		});
+		subject.observe(generatingSummary(1));
+		await subject.enqueueProgrammatic(60000, true, KEY, undefined, "交接材料");
+		subject.observe(stoppedSummary(1));
+		await subject.dispatcher.whenIdle();
+		expect(await readLedgerRecord()).toMatchObject({
+			terminal_delivery_status: "delivery_failed",
+			terminal_delivery_failure_detail: failureNote,
+		});
+		expect(await readWorkspaceQueuedTaskDeliveryEntry()).toMatchObject({
+			deliveryState: "settled_failed",
+			lastDeliveryFailureNote: failureNote,
+			text: "交接材料",
+		});
 	});
 
 	it("没有浏览器时按交棒边沿发送，含空格与换行的程序正文逐字保留", async () => {
