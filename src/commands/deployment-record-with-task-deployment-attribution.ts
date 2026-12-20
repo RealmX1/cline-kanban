@@ -8,6 +8,7 @@ import type {
 	RuntimePostDeployVerificationTask,
 	RuntimePostDeployVerificationTaskDeploymentAttributionZone,
 } from "../core/api-contract";
+import { recordConfigurationDeployment } from "../cross-device-sync/configuration-delivery";
 import { materializeAuthoredVerificationItemsForWorkspaceTasks } from "../deployment/authored-verification-definitions";
 import { readDeployMarker } from "../deployment/deploy-marker";
 import { readLocalDeploymentExecution } from "../deployment/local-deployment-execution";
@@ -126,6 +127,17 @@ export async function recordDeploymentWithTaskDeploymentAttribution(
 			},
 			existing.deployedAtIso,
 		);
+	}
+	if (manifest.schemaVersion === 2 && manifest.previousDeploymentId !== undefined) {
+		await recordConfigurationDeployment(
+			target.repoPath,
+			manifest.workspaceId,
+			manifest.executionId,
+			manifest.candidateSourceCommit,
+			executionDirectory,
+		).catch(() => {
+			process.stderr.write("配置核验登记待重试，部署结果保留。\n");
+		});
 	}
 	return receipt;
 }
