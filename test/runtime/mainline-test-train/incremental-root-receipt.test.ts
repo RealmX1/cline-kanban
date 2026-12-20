@@ -76,7 +76,13 @@ if (process.env.FIXTURE_MODE === "static") writeFileSync("new-wip", "preserve");
 		join(main, "package.json"),
 		JSON.stringify({
 			type: "module",
-			scripts: { "test:policy": `node --import tsx "${policy}" && node policy.mjs` },
+			scripts: {
+				lint: "node policy.mjs",
+				typecheck: "node policy.mjs",
+				"web:typecheck": "node policy.mjs",
+				"web:test:full": "node web.mjs",
+				"test:policy": `node --import tsx "${policy}" && node policy.mjs`,
+			},
 		}),
 	);
 	writeFileSync(
@@ -122,6 +128,29 @@ it("default-proof", async () => {
 });
 `,
 	);
+	const webTest = "web-ui/src/utils/format-compact-elapsed.test.ts";
+	writeFileSync(
+		join(main, "web.mjs"),
+		`
+import {writeFileSync,appendFileSync} from "node:fs";
+appendFileSync(${JSON.stringify(events)}, "web\\n");
+writeFileSync(process.env.KANBAN_HANDBACK_REPORT,JSON.stringify({complete:true,files:[{
+	file:${JSON.stringify(webTest)},passed:1,total:2,failures:[{test:"f".repeat(64),line:14,column:4,error:"a".repeat(64),
+	source:"8be249b586590a98e5b1962fa80fbdab05299a0da58e73b5fa2635b641cfbaae"}]
+}]}));
+process.exitCode=1;
+`,
+	);
+	writeFileSync(
+		join(main, "capture.mts"),
+		`
+import {runIncrementalFullCheckCli} from ${JSON.stringify(resolve("scripts/run-incremental-full-check.ts"))};
+const coverage={rootFiles:[],webFiles:[${JSON.stringify(webTest)}],segments:[],
+ completed:process.env.RESUME_WEB ? new Set([${JSON.stringify(webTest)}]):undefined};
+process.exitCode=await runIncrementalFullCheckCli(["--ledger","fixture"],coverage);
+process.stdout.write(JSON.stringify(coverage.segments.map(s=>s.name)));
+`,
+	);
 	const candidate = repo.commitAllRepositoryFilesAtDate({
 		message: "candidate",
 		authorAndCommitterIsoDate: "2026-12-01T00:00:00Z",
@@ -138,7 +167,7 @@ it("default-proof", async () => {
 			[
 				"--import",
 				"tsx",
-				resolve("scripts/run-incremental-full-check.ts"),
+				mode === "capture" ? resolve(task, "capture.mts") : resolve("scripts/run-incremental-full-check.ts"),
 				"--ledger",
 				"fixture",
 				"--skip-static",
@@ -221,6 +250,32 @@ it("审核席仍拒绝进入增量全量 CLI，早于账本与隔离工作树创
 
 // 夹具真实调用全量入口，审核席只验证上面的拦截行为。
 describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享收据", { timeout: 60_000 }, () => {
+	it("交回采证遇已审查 Web 断言失败仍跑完根分段，退出 1 且不签发通过收据", async () => {
+		const f = createFixture();
+		const { status, output } = await f.check("capture");
+		expect(status, output).toBe(1);
+		expect(output).toContain(
+			'["lint","typecheck","web:typecheck","test:policy","packaged","web:test","precommit-safe","runtime-integration-serial"]',
+		);
+		expect(f.events().map((item) => item.split("|")[0])).toEqual([
+			"collect",
+			"packaged",
+			"web",
+			"default",
+			"collect",
+		]);
+		expect((await f.ledger())?.roundHistory.at(-1)?.allPassed).toBe(false);
+		expect(output).not.toContain("已签发整树共享验证收据");
+	});
+	it("补齐已失败 Web 后的根分段仍先跑打包态，默认根测试在隔离树执行", async () => {
+		const f = createFixture(true);
+		const { status, output } = await f.check("capture", { RESUME_WEB: "1" });
+		expect(status, output).toBe(0);
+		expect(f.events().map((event) => event.split("|")[0])).toEqual(["collect", "packaged", "default", "collect"]);
+		expect(f.events()[2]).toMatch(/\|false$/u);
+		expect(output).not.toContain("已签发整树共享验证收据");
+		expect((await f.ledger())?.roundHistory.at(-1)?.allPassed).toBe(false);
+	});
 	it("原树实跑打包态，隔离默认套件签发收据，列车在同树异提交复用且不启动根测试", async () => {
 		const f = createFixture();
 		// 工作树须位于列车同级的测试目录，且 canary 入口会比较 argv 与模块真实路径。

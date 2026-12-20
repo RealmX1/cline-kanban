@@ -32,6 +32,12 @@
 	"incrementalFullValidationCommand": "npm run check:full:incremental",
 	"fullSuiteBaselineMinutes": 15,
 	"supportedTrainPlatforms": ["darwin-arm64"],
+	"handbackReviewPathGlobs": [
+		"test/mainline-test-train-policy.json",
+		"scripts/run-resource-gated-command.ts",
+		"scripts/run-incremental-full-check.ts",
+		"src/cross-device-sync/task-sync.ts"
+	],
 	"contractFastGatePathGlobs": ["src/core/api-contract.ts", "src/core/*-contract.ts", "src/trpc/app-router.ts"],
 	"contractFastGateRequiredTests": [
 		"test/runtime/peer-kanban-instance-access/peer-kanban-instance-ingress-procedure-guard.test.ts",
@@ -59,6 +65,10 @@
 		"scripts/run-mainline-test-train.ts",
 		"scripts/compare-mainline-test-train.ts",
 		"scripts/plan-base-branch-sync-validation.ts",
+		"scripts/run-handback-assessment.ts",
+		"web-ui/scripts/list-handback-tests.mjs",
+		"test/output-mode/handback-evidence-reporter.ts",
+		"test/mainline-test-train-policy.json",
 		"scripts/run-sync-tier1-with-contract-guards.ts",
 		"scripts/trigger-mainline-test-train-debounced.ts",
 		"scripts/install-mainline-test-train-launchd.ts",
