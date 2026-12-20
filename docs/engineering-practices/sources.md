@@ -40,9 +40,9 @@
 
 ## anthropic · Anthropic / Claude Code
 
-**主流 Harness 怎样用事件流与确定性管道替代 LLM 轮询？** [Claude Code Tools Reference](https://code.claude.com/docs/en/tools-reference.md) 的 Monitor tool 章节与 [Scheduled Tasks](https://code.claude.com/docs/en/scheduled-tasks.md)（2026-12-19 核对）介绍后台事件流监听、Channels 推送、5 分钟 Prompt Cache TTL 对定时轮询的成本影响，以及会话恢复不重启后台监控的边界；[Effective Harnesses for Long-Running Agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents) 讨论用确定性管道承载长周期状态与交接。
+**主流 Harness 怎样用事件流与长运行交接减少 LLM 轮询？** [Claude Code Tools Reference](https://code.claude.com/docs/en/tools-reference.md) 的 Monitor tool 章节、[Scheduled Tasks](https://code.claude.com/docs/en/scheduled-tasks.md)（2026-12-19 核对）与 [Prompt Caching](https://code.claude.com/docs/en/prompt-caching.md#which-ttl-each-request-gets)（2026-12-20 核对）介绍后台事件流监听、Channels 推送、不同 Prompt Cache TTL 下的定时节拍权衡，以及会话恢复不重启后台监控的边界；[Effective Harnesses for Long-Running Agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)（2026-12-19 核对）介绍通过初始化 Agent、进度文件与 git 历史衔接跨窗口长运行工作。
 
-具体工具名、超时上限（如 Monitor 最长 30 分钟）和恢复限制绑定 Claude Code，迁移到其他 Harness 时需对齐其原生后台原语或外部持久监督器。
+具体工具名、超时上限（如 Monitor 默认 5 分钟、最长 30 分钟）和恢复限制绑定 Claude Code，迁移到其他 Harness 时需对齐其原生后台原语或外部持久监督器。
 
 ## 扩充
 
