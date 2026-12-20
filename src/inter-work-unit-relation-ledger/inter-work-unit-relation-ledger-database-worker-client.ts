@@ -126,6 +126,19 @@ export class InterWorkUnitRelationLedgerUnavailableError extends Error {
 	}
 }
 
+// better-sqlite3 的 SqliteError 跨线程后可能只剩可枚举的 code，不能假设收到的一定是 Error。
+function describeLedgerWorkerFailure(error: unknown): string {
+	if (typeof error === "string" && error.trim()) return error;
+	if (error && typeof error === "object") {
+		if ("message" in error && typeof error.message === "string" && error.message.trim()) return error.message;
+		const code = "code" in error ? error.code : undefined;
+		if ((typeof code === "string" && code.trim()) || Number.isFinite(code)) {
+			return `Inter-work-unit relation ledger worker failed with code ${code}`;
+		}
+	}
+	return "Inter-work-unit relation ledger worker failed without an error message";
+}
+
 export class InterWorkUnitRelationLedgerDatabaseWorkerClient {
 	private worker: Worker | null = null;
 	private readonly pendingRequestsByRequestId = new Map<
@@ -164,9 +177,11 @@ export class InterWorkUnitRelationLedgerDatabaseWorkerClient {
 					if (this.pendingRequestsByRequestId.size === 0) worker.unref();
 				},
 			);
-			const failAllPendingRequests = (error: Error) => {
+			const failAllPendingRequests = (error: unknown) => {
 				if (this.worker !== worker) return;
-				const unavailableError = new InterWorkUnitRelationLedgerUnavailableError(error.message);
+				const unavailableError = new InterWorkUnitRelationLedgerUnavailableError(
+					describeLedgerWorkerFailure(error),
+				);
 				for (const pendingRequest of this.pendingRequestsByRequestId.values())
 					pendingRequest.reject(unavailableError);
 				this.pendingRequestsByRequestId.clear();

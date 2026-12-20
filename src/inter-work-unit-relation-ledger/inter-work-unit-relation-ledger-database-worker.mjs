@@ -3,21 +3,40 @@
 import { chmodSync, mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
 
 const INTER_WORK_UNIT_RELATION_LEDGER_SCHEMA_VERSION = 1;
+const BUSY_TIMEOUT_MS = 10_000;
 
 mkdirSync(workerData.directory, { recursive: true, mode: 0o700 });
 const databasePath = join(workerData.directory, "inter-work-unit-relation-ledger.sqlite");
-const database = new Database(databasePath);
+const database = new Database(databasePath, { timeout: BUSY_TIMEOUT_MS });
 chmodSync(databasePath, 0o600);
 if (database.pragma("user_version", { simple: true }) > INTER_WORK_UNIT_RELATION_LEDGER_SCHEMA_VERSION) {
 	throw new Error("Inter-work-unit relation ledger schema is newer than this runtime");
 }
 // 多个 runtime 实例共用同一个库：WAL + busy_timeout + IMMEDIATE 事务串行写。
-database.pragma("busy_timeout = 10000");
-database.pragma("journal_mode = WAL");
+// 首次切换 WAL 时读锁升级可能绕过 SQLite 的忙等待。重试与 SQLite 共用同一预算，包括 WAL 恢复的扩展忙码。
+const walDeadline = performance.now() + BUSY_TIMEOUT_MS;
+for (;;) {
+	try {
+		database.pragma("journal_mode = WAL");
+		break;
+	} catch (error) {
+		if (!/^SQLITE_BUSY(?:_|$)/.test(error?.code)) throw error;
+		const remainingMs = walDeadline - performance.now();
+		if (remainingMs <= 0) {
+			throw new Error(`Failed to enable ledger WAL (${error.code}): ${error.message}`, { cause: error });
+		}
+		await delay(Math.min(25, remainingMs));
+		// 最后一次退避可能已用尽预算，此时只尝试立即获取锁。
+		const retryTimeoutMs = Math.max(0, Math.floor(walDeadline - performance.now()));
+		database.pragma(`busy_timeout = ${retryTimeoutMs}`);
+	}
+}
+database.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
 database.pragma("synchronous = FULL");
 database.exec(`
  CREATE TABLE IF NOT EXISTS inter_work_unit_relation_ledger_events (
@@ -273,7 +292,7 @@ function compactHistoricalTerminalBatchSnapshots() {
 			nextAttemptAtEpochMs: Date.now() + nextAttemptDelayMs,
 		} });
 	} finally {
-		database.pragma("busy_timeout = 10000");
+		database.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
 	}
 	terminalSnapshotCompactionTimer = setTimeout(compactHistoricalTerminalBatchSnapshots, nextAttemptDelayMs);
 	terminalSnapshotCompactionTimer.unref();
