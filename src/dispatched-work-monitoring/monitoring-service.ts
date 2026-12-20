@@ -1,13 +1,19 @@
 // 把适配层、规则循环与存储装在一起的工厂。
 // 运行时只需要在启动处创建它、start()，在关闭处 stop()，并把 api 放进 tRPC 上下文。
 
+import { realpathSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
 import {
 	createKanbanMonitoringObserver,
+	hasPatrolPeers,
 	type KanbanObservationAdapterDependencies,
+	type PatrolReads,
 	readKanbanRuntimeProcessInstanceId,
 	readKanbanRuntimeProcessLiveness,
 	readLastLocalDeploymentAt,
+	readLocalPatrolCards,
+	readPeerPatrolCards,
 } from "./kanban-observation-adapter";
 import {
 	type DispatchedWorkMonitoringApi,
@@ -21,7 +27,13 @@ import {
 	MONITOR_SELF_RULE_ID,
 	type MonitoringLoop,
 } from "./monitoring-loop";
-import { createDispatchedWorkMonitoringStore, type DispatchedWorkMonitoringStore } from "./monitoring-store";
+import {
+	createDispatchedWorkMonitoringStore,
+	DISPATCHED_WORK_MONITORING_STORAGE_ROOT_ENV,
+	type DispatchedWorkMonitoringStore,
+} from "./monitoring-store";
+import { type CreatorMessage, deliverNotifications, showSystemNotification } from "./notifications";
+import { createPatrol, storageFinding } from "./patrol";
 import { MONITORING_RULES } from "./rules";
 import { averageDetectionDelayMs, summarizeTickDurations } from "./scorecard";
 
@@ -35,6 +47,13 @@ const RULE_SUMMARY_BY_ID: ReadonlyMap<string, string> = new Map([
 ]);
 const SELF_RULE_IDS: ReadonlySet<string> = new Set([MONITOR_SELF_RULE_ID, MONITOR_COVERAGE_RULE_ID]);
 
+function usesAccountHome() {
+	try {
+		return realpathSync(homedir()) === realpathSync(userInfo().homedir);
+	} catch {
+		return false;
+	}
+}
 function isMonitoringDisabledByEnvironment(): boolean {
 	return process.env[DISPATCHED_WORK_MONITORING_DISABLED_ENV]?.trim() === "1";
 }
@@ -48,16 +67,82 @@ export interface DispatchedWorkMonitoringService {
 }
 
 export function createDispatchedWorkMonitoringService(
-	deps: KanbanObservationAdapterDependencies & {
-		warn?: (message: string) => void;
-		store?: DispatchedWorkMonitoringStore;
-	},
+	deps: KanbanObservationAdapterDependencies &
+		Partial<PatrolReads> & {
+			enqueue?: (message: CreatorMessage) => Promise<void>;
+			warn?: (message: string) => void;
+			store?: DispatchedWorkMonitoringStore;
+		},
 ): DispatchedWorkMonitoringService {
 	const store = deps.store ?? createDispatchedWorkMonitoringStore();
+	const runtimeProcessInstanceId = readKanbanRuntimeProcessInstanceId();
+	const { readHistory, readGit, enqueue } = deps;
+	const warn = (message: string) => deps.warn?.(`[dispatched-work-monitoring] ${message}`);
+	let stopped = false;
+	let stopping = false;
+	let notificationFailureSince: number | null = null;
+	const owns = async () =>
+		!stopped && (await store.readHeartbeat())?.runtimeProcessInstanceId === runtimeProcessInstanceId;
+	const patrol =
+		readHistory &&
+		readGit &&
+		enqueue &&
+		usesAccountHome() &&
+		!process.env[DISPATCHED_WORK_MONITORING_STORAGE_ROOT_ENV]?.trim()
+			? createPatrol({
+					directory: store.directory,
+					hasPeers: hasPatrolPeers,
+					owns,
+					warn,
+					collect: async (o, signal) => {
+						// 对端读慢不应使本机巡查失败，保留未核实的对端记录。
+						const peerSignal = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
+						const missing = { cards: [], gaps: ["unknown"], active: [] };
+						const [local, peer] = await Promise.all([
+							readLocalPatrolCards(o, { readHistory, readGit }, signal),
+							Promise.race([
+								readPeerPatrolCards(peerSignal).catch(() => missing),
+								new Promise<typeof missing>((resolve) =>
+									peerSignal.addEventListener("abort", () => resolve(missing), { once: true }),
+								),
+							]),
+						]);
+						return { cards: [...local, ...peer.cards], gaps: peer.gaps, active: peer.active };
+					},
+				})
+			: null;
+	let delivery: Promise<void> | undefined;
 	const loop = createDispatchedWorkMonitoringLoop({
+		patrolFindings: patrol
+			? async (o) => {
+					const result = await patrol.read(o);
+					if (notificationFailureSince !== null)
+						result.findings.push(storageFinding("notifications.json", notificationFailureSince));
+					return result;
+				}
+			: undefined,
+		onObservation:
+			patrol && enqueue
+				? (o, items) => {
+						void patrol.tick(o, items);
+						if (!delivery && !stopped)
+							delivery = deliverNotifications(store.directory, o, items, {
+								owns: async () => !stopping && (await owns()),
+								enqueue,
+								alert: showSystemNotification,
+								onStateFailure: (failed) => {
+									notificationFailureSince = failed ? (notificationFailureSince ?? o.observedAt) : null;
+								},
+							})
+								.catch(() => warn("通知状态或投递出口不可用，请查看监控条目。"))
+								.finally(() => {
+									delivery = undefined;
+								});
+					}
+				: undefined,
 		observe: createKanbanMonitoringObserver(deps),
 		store,
-		runtimeProcessInstanceId: readKanbanRuntimeProcessInstanceId(),
+		runtimeProcessInstanceId,
 		readLastDeploymentAt: readLastLocalDeploymentAt,
 		readRuntimeProcessLiveness: readKanbanRuntimeProcessLiveness,
 		warn: deps.warn ? (message) => deps.warn?.(`[dispatched-work-monitoring] ${message}`) : undefined,
@@ -99,11 +184,9 @@ export function createDispatchedWorkMonitoringService(
 			const [scorecard, items] = await Promise.all([loop.getScorecard(), loop.listPendingItems()]);
 			const unresolvedCountByRuleId = new Map<string, number>();
 			for (const item of items) {
-				if (item.status !== "closed" && item.source.kind === "rule") {
-					unresolvedCountByRuleId.set(
-						item.source.ruleId,
-						(unresolvedCountByRuleId.get(item.source.ruleId) ?? 0) + 1,
-					);
+				if (item.status !== "closed") {
+					const id = item.source.kind === "patrol" ? "patrol" : item.source.ruleId;
+					unresolvedCountByRuleId.set(id, (unresolvedCountByRuleId.get(id) ?? 0) + 1);
 				}
 			}
 			// 没报过的规则也列出来：一条规则从没报过，本身就是成绩单上的一行。
@@ -120,7 +203,15 @@ export function createDispatchedWorkMonitoringService(
 							score?.originIncidentCode ??
 							definition?.originIncidentCode ??
 							(SELF_RULE_IDS.has(ruleId) ? MONITOR_SELF_ORIGIN_INCIDENT_CODE : "unknown"),
-						summary: RULE_SUMMARY_BY_ID.get(ruleId) ?? "（这条规则已不在当前版本里）",
+						summary:
+							ruleId === "monitor_storage"
+								? "巡查或通知状态不可用。"
+								: (RULE_SUMMARY_BY_ID.get(ruleId) ??
+									(ruleId === "patrol"
+										? "巡查发现未交代的工作或无人承接的等待。"
+										: ruleId === "patrol_failure"
+											? "巡查失败或读不到对端。"
+											: "（这条规则已不在当前版本里）")),
 						reportedCount: score?.reportedCount ?? 0,
 						confirmedRealCount: score?.confirmedRealCount ?? 0,
 						falseAlarmCount: score?.falseAlarmCount ?? 0,
@@ -167,6 +258,11 @@ export function createDispatchedWorkMonitoringService(
 			}
 			loop.start();
 		},
-		stop: () => loop.stop(),
+		stop: async () => {
+			stopping = true;
+			await patrol?.stop();
+			stopped = true;
+			await loop.stop();
+		},
 	};
 }

@@ -69,7 +69,7 @@ type InjectionLedgerPreflightOutcome =
 export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 	deps: AgentIdleGatedProgrammaticTaskChatMessageQueueDependencies,
 	workspaceId: string,
-	request: RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest,
+	request: RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest & { expectedTaskCreatedAt?: number },
 	// 只供 runtime 进程内的调用方使用，不在 tRPC 契约上。
 	serverInternalOptions: { queueDisplaySourceLabel?: string } = {},
 ): Promise<RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponse> {
@@ -103,6 +103,11 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				addressedConversationSession?.taskId === taskId &&
 				candidate.id === addressedConversationSession.taskConversationSessionMetadata?.workspaceTaskId,
 		);
+	if (
+		request.expectedTaskCreatedAt !== undefined &&
+		(card?.createdAt !== request.expectedTaskCreatedAt || card.id !== taskId)
+	)
+		return { ok: false, error: "创建方任务代次已变化。" };
 	const requestedConversationSessionId = request.attemptId?.trim() || undefined;
 	const destinationSummary = card
 		? resolveTaskChatMessageTargetConversationSessionSummary(

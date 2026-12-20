@@ -715,3 +715,22 @@ describe("cancelProgrammaticTaskChatMessageStillAwaitingAgentIdle", () => {
 		expect(await readEntries()).toHaveLength(1);
 	});
 });
+
+it("监控摘要锁定创建方任务代次和侧会话，同一键只登记一次", async () => {
+	const session = "creator-side";
+	testWorkspaceState.sessions[session] = createSessionSummary(session, TASK_ID);
+	const { deps } = createDeps();
+	const message = request({ source: "dispatched_work_monitor", attemptId: session, expectedTaskCreatedAt: NOW - 1 });
+	const enqueue = () => enqueueAgentIdleGatedProgrammaticTaskChatMessage(deps, WORKSPACE_ID, message);
+	expect(await enqueue()).toMatchObject({ ok: false });
+	expect(await readEntries()).toHaveLength(0);
+	message.expectedTaskCreatedAt = NOW;
+	expect(await enqueue()).toMatchObject({ ok: true, injectionLedgerRecordDisposition: "created" });
+	expect(await enqueue()).toMatchObject({ ok: true, injectionLedgerRecordDisposition: "already_existed" });
+	expect(await readLedgerRecord()).toMatchObject({
+		task_id: TASK_ID,
+		attempt_id: session,
+		source: "dispatched_work_monitor",
+	});
+	expect((await readWorkspaceQueuedTaskPromptDeliverySnapshot(WORKSPACE_ID)).entriesByTaskId[session]).toHaveLength(1);
+});

@@ -13,12 +13,21 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import pLimit from "p-limit";
 import { probePersistedAgentTranscriptModelIdentityForAgentNativeConversationSession } from "../agent-session-history/persisted-agent-transcript-last-conversation-model-probe";
 import {
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "../core/agent-conversation-activity-observation";
-import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../core/api-contract";
+import type {
+	RuntimeBoardCard,
+	RuntimeCrossProjectTaskSwitcherEntry,
+	RuntimeTaskConversationHistoryPageRequest,
+	RuntimeTaskConversationHistoryPageResponse,
+	RuntimeTaskSessionSummary,
+	RuntimeTaskWorkspaceGitStatusesResponse,
+} from "../core/api-contract";
+import { buildPeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
 import {
@@ -29,6 +38,7 @@ import {
 } from "../core/session-activity";
 import type { TaskCreationOrigin } from "../core/task-creation-origin-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { resolveTaskMainSessionHandoverTargetAgentId } from "../core/task-main-session-handover-contract";
 import {
 	getTaskMessageInjectionLedgerPath,
 	isTaskMessageInjectionRecordPossiblyDelivered,
@@ -38,10 +48,19 @@ import {
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import { isTerminalInputBoxContention, TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../core/terminal-input-box-contention";
+import { listTrackedRedClaims } from "../cross-device-sync/coordination";
 import { publicMainRef } from "../cross-device-sync/public-first";
 import { readDeployMarker } from "../deployment/deploy-marker";
 import { readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
+import { listOutboundTaskMessages } from "../peer-kanban-instance-access/outbound-task-messages";
+import {
+	buildOutboundEndpointFromPairedPeerRecord,
+	listPairedPeerKanbanInstanceRecordsWithAccessToken,
+	listPairedPeerKanbanInstances,
+} from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import { performPeerKanbanInstanceIngressHandshakeAsAccessor } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import { createPeerKanbanInstanceIngressTrpcClient } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { hasExplicitUserStopObservationForSession } from "../state/programmatic-review-explicit-user-stop-observations";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshotWithReadStatus } from "../state/queued-task-prompt-delivery-store";
@@ -64,6 +83,7 @@ import {
 } from "../trpc/work-unit-relation-read-api";
 import { runGit } from "../workspace/git-utils";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
+import { safeForMonitoring } from "./monitoring-store";
 import type {
 	MonitoringObservation,
 	ObservationGap,
@@ -72,11 +92,13 @@ import type {
 	ObservedDelivery,
 	ObservedExpectedModelRegistration,
 	ObservedModel,
+	ObservedOutbound,
 	ObservedPendingPublication,
 	ObservedSession,
 	ObservedStartupPrompt,
 	ObservedTask,
 	ObservedTaskCreator,
+	PatrolCard,
 } from "./observation";
 
 const MINUTE_MS = 60_000;
@@ -160,10 +182,22 @@ export function interpretTaskCreationOrigin(origin: TaskCreationOrigin): Resolve
 			creator = { kind: "user" };
 		} else if (origin.creator?.creatorCategory === "agent") {
 			const source = origin.derivationSource?.derivedFromWorkUnit;
+			const session = origin.derivationSourceConversationSession;
+			const trusted =
+				origin.creationOriginSource === "owning_kanban_instance_ledger" &&
+				origin.derivationSource?.declaredByOtherKanbanInstanceUnverified === false &&
+				(session?.verification === "recorded_by_kanban_runtime" ||
+					session?.verification === "declared_session_observed_in_source_work_unit");
 			if (source?.workUnitType === "kanban_board_card") {
 				creator = {
 					kind: "task",
-					workspaceId: source.workspaceId,
+					...(trusted && session?.kanbanTaskConversationSessionId
+						? {
+								conversationSessionId: session.kanbanTaskConversationSessionId,
+								conversationSessionRole: session.conversationSessionRole,
+							}
+						: {}),
+					workspaceId: origin.derivationSource?.derivedFromKanbanBoardCardCurrentWorkspaceId ?? source.workspaceId,
 					taskId: source.taskId,
 					taskCreatedAt: source.taskIncarnationCreatedAtEpochMs,
 				};
@@ -236,7 +270,11 @@ export function toObservedDelivery(workspaceId: string, record: TaskMessageInjec
 		contentDigest: record.prompt_sha256 || null,
 		status: waitingForAgentIdle ? "waiting_for_agent_idle" : record.terminal_delivery_status,
 		failureReason: record.terminal_delivery_failure_reason ?? null,
-		failureDetail: redactTextCarryingQuotaInformation(record.terminal_delivery_failure_detail?.trim() || null),
+		failureDetail: isTerminalInputBoxContention(record.terminal_delivery_failure_reason)
+			? (Object.values(TERMINAL_INPUT_BOX_FAILURE_NOTES).find(
+					(note) => note === record.terminal_delivery_failure_detail,
+				) ?? null)
+			: redactTextCarryingQuotaInformation(record.terminal_delivery_failure_detail?.trim() || null),
 		inputBoxBlocker: isTerminalInputBoxContention(record.terminal_delivery_failure_reason)
 			? record.terminal_delivery_failure_detail === TERMINAL_INPUT_BOX_FAILURE_NOTES.draft
 				? "draft"
@@ -433,6 +471,8 @@ export function createKanbanMonitoringObserver(
 	});
 
 	let cachedInstanceId: string | null = null;
+	// 发件箱保留 30 天的损失标记，只有标记新增的这一拍构成新的观察缺口。
+	let lastOutboxReadAt = now() - MINUTE_MS;
 	const creationOriginCache = new Map<string, { origin: ResolvedCreationOrigin; resolvedAt: number }>();
 	const modelCache = new Map<string, { sessionKey: string; model: ObservedModel; probedAt: number }>();
 	const modelProbeFailedCacheKeys = new Set<string>();
@@ -484,7 +524,9 @@ export function createKanbanMonitoringObserver(
 		if (
 			cached &&
 			!cached.origin.readFailed &&
-			(cached.origin.creator.kind !== "unknown" || now() - cached.resolvedAt < UNRESOLVED_CREATOR_RETRY_MS)
+			(cached.origin.creator.kind === "user" ||
+				(cached.origin.creator.kind === "task" && cached.origin.creator.conversationSessionId) ||
+				now() - cached.resolvedAt < UNRESOLVED_CREATOR_RETRY_MS)
 		) {
 			return cached.origin;
 		}
@@ -627,7 +669,8 @@ export function createKanbanMonitoringObserver(
 				const firstSeen = firstSeenFinishedAtByExecutionId.get(record.executionId) ?? observedAt;
 				firstSeenFinishedAtByExecutionId.set(record.executionId, firstSeen);
 				const reportedFinishedAt = parseIsoTime(record.progress?.finishedAt);
-				finishedAt = reportedFinishedAt === null ? firstSeen : Math.min(reportedFinishedAt, firstSeen);
+				// 最后更新时间只能作上界，防止重启把多日前的结果当作刚产生。
+				finishedAt = Math.min(firstSeen, reportedFinishedAt ?? record.updatedAtEpochMs);
 			}
 			return {
 				workspaceId,
@@ -635,6 +678,7 @@ export function createKanbanMonitoringObserver(
 				executionId: record.executionId,
 				finished,
 				finishedAt,
+				cancelled: record.businessDisposition === "cancelled" || record.revokedAtEpochMs !== null,
 				resultDelivery: record.resultDelivery?.state ?? "not_attempted",
 				parkOwned: record.parkOwned,
 			};
@@ -831,17 +875,12 @@ export function createKanbanMonitoringObserver(
 
 		// 用户按 Stop 之后会话是什么样子取决于当时轮到谁：轮到 agent 时按，回合记成「被中断」；
 		// 轮到用户时按，进程退出、回合类型不变。所以只要会话已结束或上一回合以报错、中断收场，都要查。
-		let explicitlyStopped: boolean | "unknown" = false;
-		if (endedOrBroken) {
-			if (input.explicitStopSessionIds === null) {
-				explicitlyStopped = "unknown";
-			} else if (input.explicitStopSessionIds.has(summary.taskId) || input.explicitStopSessionIds.has(card.id)) {
-				explicitlyStopped = true;
-			} else {
-				explicitlyStopped = await hasExplicitUserStopObservationForSession({ workspaceId, summary }).catch(
-					() => "unknown" as const,
-				);
-			}
+		// 整卡 Stop 会标记每条会话，显式重启只清除重启的那条。交接后卡号可能仍是前主会话的 Stop 标记。
+		let explicitlyStopped: boolean | "unknown" = input.explicitStopSessionIds?.has(summary.taskId) ?? "unknown";
+		if (endedOrBroken && explicitlyStopped === false) {
+			explicitlyStopped = await hasExplicitUserStopObservationForSession({ workspaceId, summary }).catch(
+				() => "unknown" as const,
+			);
 		}
 
 		const acceptance = summary.agentConversationPromptSubmissionAcceptance ?? null;
@@ -886,6 +925,7 @@ export function createKanbanMonitoringObserver(
 				? (summary.awaitingDispatchedBackgroundWork?.owningCommandExecutionIds ?? [])
 				: null,
 			progressEntries: (summary.agentWorkProgressEntries ?? []).map((entry) => ({
+				text: entry.progressText,
 				outcome: entry.outcome,
 				recordedAt: entry.recordedAt,
 			})),
@@ -1015,6 +1055,14 @@ export function createKanbanMonitoringObserver(
 			} catch {
 				explicitStopSessionIds = null;
 			}
+			const stoppedByTask = new Map<string, string[]>();
+			for (const sessionId of explicitStopSessionIds ?? []) {
+				const summary = liveSessionById.get(sessionId) ?? persistedSessions[sessionId];
+				const ownerId = summary?.taskConversationSessionMetadata?.workspaceTaskId ?? sessionId;
+				const stopped = stoppedByTask.get(ownerId) ?? [];
+				stopped.push(sessionId);
+				stoppedByTask.set(ownerId, stopped);
+			}
 
 			let startupPromptsByIncarnationId: Map<string, ObservedStartupPrompt> | null = null;
 			try {
@@ -1028,6 +1076,7 @@ export function createKanbanMonitoringObserver(
 
 			let tasksTruncated = false;
 			let creationOriginReadFailed = false;
+			let stopReadFailed = explicitStopSessionIds === null;
 			for (const { card, column } of inFlightCards) {
 				if (outOfTime()) {
 					tasksTruncated = true;
@@ -1036,6 +1085,13 @@ export function createKanbanMonitoringObserver(
 				// 卡已经绑定了新的主会话时只看它：旧会话的状态不能冒充现在的主会话。
 				const summary = resolveSessionSummary(resolveMainTaskConversationSessionId(card));
 				const agentId = summary?.agentId ?? card.agentId ?? null;
+				const handover = card.taskMainSessionHandover;
+				const currentHandover =
+					handover &&
+					handover.targetTaskConversationSessionId === summary?.taskId &&
+					resolveTaskMainSessionHandoverTargetAgentId(handover.destination) === agentId
+						? { modelId: handover.modelId ?? null }
+						: undefined;
 				const creationOrigin = await resolveCreationOrigin(workspaceId, repoPath, card);
 				if (creationOrigin.readFailed) {
 					creationOriginReadFailed = true;
@@ -1051,6 +1107,18 @@ export function createKanbanMonitoringObserver(
 							: cardModelId === "" || cardModelId === "default"
 								? null
 								: cardModelId;
+				const session = summary
+					? await buildSession({
+							workspaceId,
+							repoPath,
+							card,
+							summary,
+							explicitStopSessionIds,
+							startupPromptsByIncarnationId,
+							observedAt,
+						})
+					: null;
+				if (session?.explicitlyStopped === "unknown") stopReadFailed = true;
 				tasks.push({
 					workspaceId,
 					taskId: card.id,
@@ -1058,6 +1126,8 @@ export function createKanbanMonitoringObserver(
 					column,
 					agentId,
 					creator: creationOrigin.creator,
+					stoppedSessionIds: explicitStopSessionIds === null ? null : (stoppedByTask.get(card.id) ?? []),
+					handover: currentHandover,
 					requestedModel,
 					requestedModelSource:
 						creationOrigin.modelRequest.state === "unknown"
@@ -1070,19 +1140,10 @@ export function createKanbanMonitoringObserver(
 					requestedReasoningEffort: agentId === "codex" ? card.codexReasoningEffortOverride?.trim() || null : null,
 					ownershipTransfer:
 						resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card) !== null ? "in_transfer" : "none",
-					session: summary
-						? await buildSession({
-								workspaceId,
-								repoPath,
-								card,
-								summary,
-								explicitStopSessionIds,
-								startupPromptsByIncarnationId,
-								observedAt,
-							})
-						: null,
+					session,
 				});
 			}
+			if (stopReadFailed) addGap("tasks", workspaceId, "部分会话的显式 Stop 记录不可读。");
 			if (creationOriginReadFailed) {
 				addGap("creation_origins", workspaceId, "有的卡读不到是谁建的、建卡时请求了什么模型");
 			}
@@ -1150,7 +1211,49 @@ export function createKanbanMonitoringObserver(
 			evictUntouched(firstSeenPendingAtByCandidateKey, touchedKeys.pendingCandidate);
 		}
 
+		const outbound = await listOutboundTaskMessages({}, { includeReadStatus: true }).catch(() => null);
+		if (!outbound || outbound.coverage === "unavailable") {
+			addGap("deliveries", "outbound", "本拍读不到跨设备发件记录。");
+		} else {
+			if (outbound.coverage === "gap") {
+				const { truncatedAt, recoveredAt, missedAt } = outbound;
+				if (outbound.partial || (!truncatedAt && !recoveredAt && !missedAt))
+					addGap("deliveries", "outbound", "本拍有损坏的跨设备发件记录，仅读到部分条目。");
+				if (truncatedAt && truncatedAt > lastOutboxReadAt)
+					addGap("deliveries", "outbound", "跨设备发件记录超过保留上限，早期条目已截断。");
+				if (recoveredAt && recoveredAt > lastOutboxReadAt)
+					addGap("deliveries", "outbound", "跨设备发件记录刚从损坏中恢复，部分条目可能缺失。");
+				if (missedAt && missedAt > lastOutboxReadAt) addGap("deliveries", "outbound", "有新的跨设备发件未能记账。");
+			}
+			lastOutboxReadAt = Math.max(
+				observedAt,
+				outbound.truncatedAt ?? 0,
+				outbound.recoveredAt ?? 0,
+				outbound.missedAt ?? 0,
+			);
+		}
 		return {
+			// 后发成功可核销早先的失败，不能只读 unresolved。只投影规则需要的字段，排除授权标识和原始 key。
+			outbound: outbound?.items
+				.filter((row) => !row.redacted)
+				.map(
+					(row): ObservedOutbound => ({
+						id: row.id,
+						instanceId: row.instanceId,
+						workspaceId: row.workspaceId,
+						taskId: row.taskId,
+						attemptId: row.attemptId,
+						expectedCreatedAt: row.expectedCreatedAt,
+						sender: row.sender,
+						actorHash: row.actorHash,
+						promptSha256: row.promptSha256,
+						preparedAt: row.preparedAt,
+						updatedAt: row.updatedAt,
+						status: row.status,
+						failure: row.failure,
+						failureDetail: row.failureDetail,
+					}),
+				),
 			observedAt,
 			instanceId,
 			projectPathByWorkspaceId,
@@ -1162,4 +1265,326 @@ export function createKanbanMonitoringObserver(
 			gaps,
 		};
 	};
+}
+
+type Scope = { workspaceId: string; workspacePath: string };
+export type PatrolReads = {
+	readHistory: (
+		scope: Scope,
+		input: RuntimeTaskConversationHistoryPageRequest,
+	) => Promise<RuntimeTaskConversationHistoryPageResponse>;
+	readGit: (scope: Scope, taskIds: string[]) => Promise<RuntimeTaskWorkspaceGitStatusesResponse>;
+};
+function assistantTail(page: RuntimeTaskConversationHistoryPageResponse | null, createdAt: number) {
+	if (
+		!page ||
+		page.availability === "unavailable" ||
+		(page.taskIncarnationCreatedAtEpochMs != null && page.taskIncarnationCreatedAtEpochMs !== createdAt)
+	)
+		return undefined;
+	const last = [...page.messages].reverse().find((m) => m.role === "assistant" || m.role === "user");
+	return last?.role === "assistant" && last.createdAt >= createdAt ? last : undefined;
+}
+
+// 任一字段可疑时整张卡只保留结构化事实。先检查原文，避免截短后丢失判定依据。
+function patrolText(
+	page: RuntimeTaskConversationHistoryPageResponse | null,
+	createdAt: number,
+	outcome?: string,
+	text?: string,
+) {
+	const reply = assistantTail(page, createdAt);
+	if (!safeForMonitoring(text ?? "") || !safeForMonitoring(reply?.content ?? "")) return { redacted: true };
+	return {
+		assistant: reply?.content.slice(-600),
+		assistantAt: reply?.createdAt,
+		progress: outcome && text ? `${text.slice(-200)} [${outcome}]` : undefined,
+	};
+}
+
+function waitingForPatrol(session: Pick<ObservedSession, "liveness" | "turnOwner">) {
+	return (
+		(session.turnOwner === "user" && session.liveness === "live") ||
+		session.liveness === "exited" ||
+		session.liveness === "failed" ||
+		session.liveness === "interrupted"
+	);
+}
+
+// 与 cross-device-sync 查看认领时一致，主仓检出的分支优先。分离 HEAD 时沿用默认基线。
+async function readPatrolClaims(workspacePath: string) {
+	const head = await runGit(workspacePath, ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+		timeoutMs: GIT_READ_TIMEOUT_MS,
+	});
+	return listTrackedRedClaims(workspacePath, head.ok && head.stdout.trim() ? head.stdout.trim() : "main");
+}
+
+export async function readLocalPatrolCards(o: MonitoringObservation, deps: PatrolReads, signal: AbortSignal) {
+	const result: PatrolCard[] = [];
+	for (const [workspaceId, workspacePath] of Object.entries(o.projectPathByWorkspaceId)) {
+		const tasks = o.tasks.filter(
+			(t) =>
+				t.workspaceId === workspaceId &&
+				t.session &&
+				waitingForPatrol(t.session) &&
+				!t.session.automaticRecoveryPending &&
+				t.session.explicitlyStopped === false &&
+				t.ownershipTransfer === "none",
+		);
+		if (!tasks.length) continue;
+		signal.throwIfAborted();
+		const scope = { workspaceId, workspacePath };
+		const [git, claims] = await Promise.all([
+			deps
+				.readGit(
+					scope,
+					tasks.map((t) => t.taskId),
+				)
+				.catch(() => null),
+			readPatrolClaims(workspacePath).catch(() => null),
+		]);
+		for (const t of tasks) {
+			signal.throwIfAborted();
+			const s = t.session;
+			if (!s) continue;
+			const history = await deps
+				.readHistory(scope, {
+					workspaceTaskId: t.taskId,
+					taskConversationSessionId: s.conversationSessionId,
+					primaryMessageLimit: 4,
+					detailLevel: "full",
+				})
+				.catch(() => null);
+			signal.throwIfAborted();
+			const progress = s.progressEntries.at(-1);
+			result.push({
+				workspaceId,
+				taskId: t.taskId,
+				createdAt: t.taskCreatedAt,
+				sessionId: s.conversationSessionId,
+				column: t.column,
+				turnOwner: s.turnOwner,
+				liveness: s.liveness,
+				background: o.gaps.some((g) => g.workspaceId === workspaceId && g.scope === "executions")
+					? null
+					: o.executions.filter((e) => e.workspaceId === workspaceId && e.taskId === t.taskId && !e.finished)
+							.length,
+				stopped: false,
+				...patrolText(history, t.taskCreatedAt, progress?.outcome, progress?.text),
+				gitAhead: git?.taskWorkspaceGitStatuses[t.taskId]?.commitsAheadOfBaseRef ?? null,
+				claims: claims
+					?.filter((c) => c.status === "claimed")
+					.slice(0, 8)
+					.map((c) => ({
+						sha: c.redCommitSha,
+						status: c.leaseExpiresAtEpochMs > o.observedAt ? "claimed" : "expired",
+					})),
+			});
+		}
+	}
+	return result;
+}
+
+export async function hasPatrolPeers(): Promise<boolean> {
+	// 只读配对目录，不握手。目录本身不可读时让采集器记录缺口。
+	return listPairedPeerKanbanInstances().then(
+		(peers) => peers.length > 0,
+		() => true,
+	);
+}
+
+type PatrolPeerClient = ReturnType<typeof createPeerKanbanInstanceIngressTrpcClient>;
+
+async function readPeerWaitingCard(
+	client: PatrolPeerClient,
+	sessionClient: PatrolPeerClient,
+	card: RuntimeCrossProjectTaskSwitcherEntry,
+	sessionId: string,
+	workspaceId: string,
+	qualifiedId: string,
+	signal: AbortSignal,
+): Promise<PatrolCard | "active" | null> {
+	signal.throwIfAborted();
+	const { taskId, createdAt, columnId } = card;
+	// getTaskConversationSession 同时提供该会话的 Stop 标记和历史，无需再单独拉一页转录。
+	const [p, session] = await Promise.all([
+		client.runtime.getTaskLongRunningProgressSnapshot.query(
+			{ taskId, expectedTaskIncarnationCreatedAtEpochMs: createdAt },
+			{ signal },
+		),
+		sessionClient.runtime.getTaskConversationSession.query(
+			{ taskId, taskConversationSessionId: sessionId },
+			{ signal },
+		),
+	]);
+	signal.throwIfAborted();
+	if (
+		p.workspaceId !== workspaceId ||
+		p.taskId !== taskId ||
+		p.taskIncarnationCreatedAtEpochMs !== createdAt ||
+		p.freshness.status !== "live" ||
+		p.taskColumn !== columnId ||
+		session.summary?.taskId !== sessionId ||
+		session.taskConversationSessionExplicitlyStopped === undefined ||
+		(session.history.taskIncarnationCreatedAtEpochMs != null &&
+			session.history.taskIncarnationCreatedAtEpochMs !== createdAt)
+	)
+		throw new Error("对端归属、时效或停止状态无法核实");
+	if (session.taskConversationSessionExplicitlyStopped || p.liveStatus.liveness === "none") return null;
+	if (!waitingForPatrol(p.liveStatus)) return "active";
+	const progress = p.turnProgress.currentTurnEntries.at(-1) ?? p.turnProgress.earlierEntries.at(-1);
+	return {
+		workspaceId: qualifiedId,
+		taskId,
+		createdAt,
+		sessionId,
+		column: columnId,
+		turnOwner: p.liveStatus.turnOwner,
+		liveness: p.liveStatus.liveness,
+		stopped: false,
+		...patrolText(session.history, createdAt, progress?.outcome, progress?.progressText),
+		gitAhead: null,
+		background: p.backgroundExecutions.filter((e) => e.activity !== "history" && e.launchState !== "exited").length,
+	};
+}
+
+// 只走对端只读白名单。实例限定的 workspaceId 只用来标记材料，从不传给本机存储。
+export async function readPeerPatrolCards(
+	parent: AbortSignal,
+): Promise<{ cards: PatrolCard[]; gaps: string[]; active?: string[] }> {
+	parent.throwIfAborted();
+	const records = await listPairedPeerKanbanInstanceRecordsWithAccessToken().catch(() => null);
+	if (!records) return { cards: [], gaps: ["unknown"] };
+	const cards: PatrolCard[] = [];
+	const active: string[] = [];
+	const pending = new Set(records.map((r) => r.persistentKanbanInstanceId));
+	const gaps = new Set<string>();
+	const requestTimeoutMs = 3000;
+	// 对端的总预算独立于本机。项目和卡片的并发上限由所有对端共享。
+	const signal = AbortSignal.any([parent, AbortSignal.timeout(20_000)]);
+	const projects = pLimit(3);
+	const tasks = pLimit(4);
+	const peers = pLimit(2);
+	const collect = peers.map(records, async (record) => {
+		const { persistentKanbanInstanceId } = record;
+		const fail = () => {
+			gaps.add(persistentKanbanInstanceId);
+		};
+		try {
+			signal.throwIfAborted();
+			const endpoint = buildOutboundEndpointFromPairedPeerRecord(record);
+			const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor(endpoint, {
+				requestTimeoutMs,
+				signal,
+			});
+			if (handshake.owningPersistentKanbanInstanceId !== persistentKanbanInstanceId) throw new Error("实例不匹配");
+			const catalog = createPeerKanbanInstanceIngressTrpcClient(endpoint, { requestTimeoutMs }).projects;
+			// 取全部时段的卡片摘要，避免按最近活动时间截断长期等待，也避免读取整板题面与会话。
+			const snapshot = await catalog.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon.query(
+				{ activityHorizon: "all_time" },
+				{ signal },
+			);
+			if (snapshot.activityHorizonMs !== null) throw new Error("对端未返回全部时间范围");
+			// 全时段查询可能用空数组表示单项目读取失败。空项目需补读有完整性标记的入口核实。
+			const empty = snapshot.projects.filter((p) => p.crossProjectTaskSwitcherEntries.length === 0);
+			if (empty.length) {
+				const check = await catalog.getAllProjectsTaskGroupQuerySnapshot
+					.query({ recentDays: 7 }, { signal })
+					.catch(() => null);
+				if (
+					empty.some(
+						(p) =>
+							!check?.projects.some(
+								(q) =>
+									q.workspaceId === p.workspaceId &&
+									q.taskEntriesReadStatus === "complete" &&
+									q.crossProjectTaskSwitcherEntries.length === 0,
+							),
+					)
+				)
+					fail();
+			}
+			await projects.map(snapshot.projects, async ({ workspaceId, crossProjectTaskSwitcherEntries }) => {
+				if (signal.aborted || !/^[a-z0-9-]+$/u.test(workspaceId)) return fail();
+				const qualifiedId = buildPeerKanbanInstanceQualifiedWorkspaceId({
+					persistentKanbanInstanceId,
+					workspaceId,
+				});
+				const waiting: { card: RuntimeCrossProjectTaskSwitcherEntry; sessionId: string; key: string }[] = [];
+				for (const card of crossProjectTaskSwitcherEntries) {
+					if (
+						!["in_progress", "review", "validation"].includes(card.columnId) ||
+						isTaskCardShelved(card) ||
+						resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card) ||
+						card.liveness === "none"
+					)
+						continue;
+					const sessionId = card.taskConversationSessionActivityObservations?.find(
+						(s) => s.role === "main",
+					)?.sessionId;
+					if (!sessionId) {
+						fail();
+						continue;
+					}
+					const key = JSON.stringify([qualifiedId, card.taskId, card.createdAt, sessionId]);
+					// 忙碌和自动续跑只保留未核销承诺的归属，不占用模型巡查名额。
+					if (
+						!waitingForPatrol(card) ||
+						isAutomaticAgentFailureContinuationWaiting(card.automaticAgentFailureContinuation)
+					)
+						active.push(key);
+					else waiting.push({ card, sessionId, key });
+				}
+				if (!waiting.length) return;
+				const scoped = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+				const client = createPeerKanbanInstanceIngressTrpcClient(endpoint, { workspaceId, requestTimeoutMs });
+				// 精确 Stop 只能由详情入口证明，该接口没有历史条数参数，单独给大页传输预留时间。
+				const sessionClient = createPeerKanbanInstanceIngressTrpcClient(endpoint, {
+					workspaceId,
+					requestTimeoutMs: 8_000,
+				});
+				const git = await client.workspace.getTaskWorkspaceGitStatuses
+					.query({ taskIds: waiting.map(({ card }) => card.taskId) }, { signal: scoped })
+					.catch(() => {
+						fail();
+						return null;
+					});
+				await tasks.map(waiting, async ({ card, sessionId, key }) => {
+					try {
+						const result = await readPeerWaitingCard(
+							client,
+							sessionClient,
+							card,
+							sessionId,
+							workspaceId,
+							qualifiedId,
+							scoped,
+						);
+						if (result === "active") active.push(key);
+						else if (result) {
+							result.gitAhead = git?.taskWorkspaceGitStatuses[result.taskId]?.commitsAheadOfBaseRef ?? null;
+							cards.push(result);
+						}
+					} catch {
+						fail();
+					}
+				});
+			});
+		} catch {
+			fail();
+		} finally {
+			pending.delete(persistentKanbanInstanceId);
+		}
+	});
+	await Promise.race([
+		collect,
+		new Promise<void>((resolve) => {
+			if (signal.aborted) resolve();
+			else signal.addEventListener("abort", () => resolve(), { once: true });
+		}),
+	]);
+	parent.throwIfAborted();
+	// 并行响应先后不应改变巡查的轮转顺序。
+	cards.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId) || a.taskId.localeCompare(b.taskId));
+	return { cards, gaps: [...new Set([...gaps, ...pending])], ...(active.length ? { active } : {}) };
 }

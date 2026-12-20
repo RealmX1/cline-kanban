@@ -192,7 +192,10 @@ export const outboundListOptions = z.object({
 	unresolved: z.boolean().optional(),
 	limit: z.number().int().min(1).max(MAX_ROWS).optional(),
 });
-export async function listOutboundTaskMessages(input: z.infer<typeof outboundListOptions> = {}) {
+export async function listOutboundTaskMessages(
+	input: z.infer<typeof outboundListOptions> = {},
+	internal?: { includeReadStatus: true },
+) {
 	const options = outboundListOptions.parse(input);
 	const doc = await read().catch(() => null);
 	const now = Date.now();
@@ -205,6 +208,8 @@ export async function listOutboundTaskMessages(input: z.infer<typeof outboundLis
 	const truncatedAt = recent(doc?.truncatedAt);
 	return {
 		coverage: !doc ? "unavailable" : doc.partial || missedAt || recoveredAt || truncatedAt ? "gap" : "ok",
+		// 只供本机监控分辨「这一拍仍有坏行」与历史丢失，保持现有 CLI 和对外查询不变。
+		...(internal?.includeReadStatus ? { partial: doc?.partial === true } : {}),
 		missedAt,
 		recoveredAt,
 		truncatedAt,

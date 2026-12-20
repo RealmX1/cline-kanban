@@ -1428,7 +1428,7 @@ export interface RuntimeTrpcContext {
 		// （见 src/trpc/agent-idle-gated-programmatic-task-chat-message-enqueue.ts）。只给 CLI 用，浏览器不调。
 		enqueueAgentIdleGatedProgrammaticTaskChatMessage: (
 			scope: RuntimeTrpcWorkspaceScope,
-			input: RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest,
+			input: RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest & { expectedTaskCreatedAt?: number },
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
 		) => Promise<RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponse>;
 		getWorkspaceTaskEditDrafts: (

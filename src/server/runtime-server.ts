@@ -804,9 +804,22 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 		return Array.from(summariesByTaskId.values());
 	};
-	// 派出工作的监控：只读的规则循环，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
+	// 派出工作的监控：规则循环与通知，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
 	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
 		listLiveSessionSummaries: listProjectRuntimeSessionSummaries,
+		enqueue: async ({ workspaceId, createdAt, ...message }) => {
+			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
+			if (!workspacePath) throw new Error("创建方项目不可用");
+			const result = await runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
+				{ workspaceId, workspacePath },
+				{ ...message, expectedTaskCreatedAt: createdAt },
+				{ decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" } },
+			);
+			if (!result.ok) throw new Error("创建方通知未确认入队");
+		},
+		readHistory: (scope, input) =>
+			runtimeApi.getTaskConversationHistoryPage(scope, input, { skipHistoryCacheWriteThrough: true }),
+		readGit: (scope, taskIds) => createWorkspaceControlApi().loadTaskWorkspaceGitStatuses(scope, { taskIds }),
 		getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 		listPublicationConfirmationsAwaitingClick: (workspaceId) =>
 			deps.workspaceRegistry.publicMainConfirmations?.list(workspaceId) ?? [],
