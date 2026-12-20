@@ -60,7 +60,7 @@ export async function assertNoPendingPublication(path: string, ref: string) {
 	}
 }
 
-async function integrate(path: string, head: string, base: string) {
+async function computeIntegratedCandidate(path: string, head: string, base: string) {
 	// 已经吸收过主线的旧任务也必须保证主线第一父链连续。
 	const alreadyMerged = await contains(path, head, base);
 	if (
@@ -76,7 +76,7 @@ async function integrate(path: string, head: string, base: string) {
 		])) === ""
 	)
 		return head;
-	// 不使用 stash，不把暂存区写进合并提交。先在对象库合并，冲突时工作树原封不动。
+	// 不使用 stash，不把暂存区写进合并提交。先在对象库合并，冲突或检查未通过时工作树与 HEAD 原封不动。
 	let next = base;
 	if (!(await contains(path, base, head))) {
 		const tree = alreadyMerged
@@ -84,9 +84,19 @@ async function integrate(path: string, head: string, base: string) {
 			: await git(path, ["merge-tree", "--write-tree", base, head]);
 		next = await git(path, ["commit-tree", tree, "-p", base, "-p", head, "-m", "Merge task with origin/main"]);
 	}
+	return next;
+}
+
+async function advanceHeadToIntegratedCandidate(path: string, head: string, next: string) {
 	if ((await readRefOid(path, "HEAD")) !== head) throw new Error("任务 HEAD 在整合期间发生了变化。");
+	if (next === head) return next;
 	await git(path, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", next]);
 	return next;
+}
+
+async function integrate(path: string, head: string, base: string) {
+	const next = await computeIntegratedCandidate(path, head, base);
+	return advanceHeadToIntegratedCandidate(path, head, next);
 }
 
 // 签名方独立持有私钥。确认值使用原样的 ASCII 十六进制文本，不带换行。
@@ -166,7 +176,7 @@ async function syncLocked(
 		return { outcome: "absorbed" as const, candidate: await integrate(path, head, base), base, noticeRecorded };
 	}
 	if (await git(path, ["status", "--porcelain=v1"])) throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
-	const candidate = base && action.mode === "prepare" ? await integrate(path, head, base) : head;
+	const candidate = base && action.mode === "prepare" ? await computeIntegratedCandidate(path, head, base) : head;
 	const pending = `${prefix}${base ?? "offline"}/${candidate}`;
 	if (!base) {
 		await git(path, ["update-ref", pending, candidate]);
@@ -174,12 +184,16 @@ async function syncLocked(
 	}
 	if (!(await contains(path, candidate, base))) throw new Error("远端已前进，须重新 prepare、验证并授权。");
 	if (await git(path, ["status", "--porcelain=v1"])) throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
+	// 先对对象库中的完整候选做内容与历史扫描，通过后再前移 HEAD，避免检查拦截时污染工作树 HEAD。
 	const commits = await inspectPublication(path, base, candidate);
 	const approval = publicationDigest(ref, base, candidate);
 	const approvalMode = await publicationApprovalMode(path);
 	if (action.mode === "prepare") {
 		const refusal = await refusePublication?.();
 		if (refusal) throw new Error(refusal);
+		await advanceHeadToIntegratedCandidate(path, head, candidate);
+		if (await git(path, ["status", "--porcelain=v1"]))
+			throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
 		await git(path, ["update-ref", pending, candidate]);
 		return { outcome: "pending" as const, base, candidate, commits, approval, approvalMode };
 	}

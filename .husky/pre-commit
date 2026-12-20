@@ -50,4 +50,12 @@ for gate in $STATIC_GATES; do
 	esac
 done
 
+if git config --local --get-all kanban.crossDeviceSync.publicFirst >/dev/null 2>&1; then
+	echo "Running Public-first staged publication check..."
+	if ! node --import tsx scripts/check-public-first-staged.ts; then
+		echo "Public-first staged publication check failed."
+		exit 1
+	fi
+fi
+
 echo "Pre-commit checks passed."
