@@ -409,7 +409,7 @@ function reclassifyDescendantOfRememberedProcess(
 // src/terminal/hook-runtime-context.ts 的 createHookRuntimeEnv），两类 id 不可混用：
 //   - 会话自身 id（= summary.taskId；by-the-way 会话有独立 id）：KANBAN_TASK_CONVERSATION_SESSION_ID、
 //     KANBAN_ATTEMPT_ID / CLINE_KANBAN_ATTEMPT_ID（同值，与 KANBAN_TASK_ID 同一次注入），
-//     KANBAN_HOOK_TASK_ID（只在带 workspaceId 启动时由 adapter 另行注入）；
+//     KANBAN_HOOK_TASK_ID（带 workspaceId 启动时由 taskContextEnv 与 adapter 统一注入）；
 //   - 宿主卡片 id（workspaceTaskId ?? taskId）：KANBAN_TASK_ID / CLINE_KANBAN_TASK_ID。
 // 会话 id 优先取与 KANBAN_TASK_ID 同一次注入的键，保证两者出自同一个会话；都缺时才退回 KANBAN_TASK_ID。
 const KANBAN_ENVIRONMENT_SESSION_TASK_ID_VARIABLE_NAMES_IN_PREFERENCE_ORDER = [
