@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { computeReverifySnapshotKey } from "../../../src/mainline-test-train/mainline-test-train-health-and-reverify";
 import {
 	defaultStageExecutor,
 	prepareIsolatedTrainWorktree,
@@ -24,6 +25,7 @@ import {
 	resolveMainlineTestTrainRepoStateDirectory,
 	writePlatformMainlineTrainWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { trainRetry } from "../../../src/mainline-test-train/train-supervision";
 import {
 	computeValidationRuntimeEnvironment,
 	discoverReusableSharedValidationReceiptPathsForCandidate,
@@ -450,6 +452,84 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		).toBeNull();
 	});
 
+	it("主仓已装依赖与目标提交的锁文件不一致时不跑任何阶段，也不留红灯；主仓补装后立即恢复验证", async () => {
+		const { fixture, repo, root, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const corePackageAt = (commit: string) => ({
+			"node_modules/core": { version: "0.1.0", resolved: `git+ssh://git@example.com/core.git#${commit}` },
+		});
+		const install = (checkoutPath: string, commit: string) => {
+			mkdirSync(join(checkoutPath, "node_modules", "core"), { recursive: true });
+			writeFileSync(
+				join(checkoutPath, "node_modules", ".package-lock.json"),
+				JSON.stringify({ lockfileVersion: 3, packages: corePackageAt(commit) }),
+			);
+		};
+		writeFileSync(
+			join(root, "package-lock.json"),
+			JSON.stringify({ lockfileVersion: 3, packages: corePackageAt("060f74f3e339") }),
+		);
+		const target = repo.commitAllRepositoryFilesAtDate({
+			message: "bump git dependency",
+			authorAndCommitterIsoDate: "2026-12-10T02:20:00Z",
+		});
+		const { worktreePath: taskWorktree } = repo.createLinkedWorktree({
+			worktreeDirectoryName: "task",
+			branchName: "task",
+			startPoint: target,
+		});
+		install(root, "8411d7d6abd8");
+		install(taskWorktree, "060f74f3e339");
+		const gitCommonDirectory = resolveGitCommonDirectory(root);
+		const env = defaultTrainEnv(fixture);
+		let executed = 0;
+		const run = (repositoryPath: string) =>
+			runMainlineTestTrain({
+				env,
+				repositoryPath,
+				baseRef: "main",
+				stateRootDirectory: stateRoot,
+				receiptStoreRootDirectory: receiptRoot,
+				stageExecutor: async () => {
+					executed += 1;
+					return { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 1 };
+				},
+			});
+		// 与触发器相同：按主仓当前依赖计算快照键，命中即处于退避。
+		const retryForMainCheckout = () => {
+			const { platformKey, environmentKeySha256 } = computeValidationRuntimeEnvironment(root);
+			const scope = { gitCommonDirectory, platformKey, baseRef: "main", stateRootDirectory: stateRoot, env };
+			return trainRetry(
+				scope,
+				computeReverifySnapshotKey({
+					...scope,
+					targetTreeOid: repo.runGit(["rev-parse", `${target}^{tree}`]).stdout.trim(),
+					rootEnvironmentKeySha256: environmentKeySha256,
+					webEnvironmentKeySha256: computeValidationRuntimeEnvironment(root, { dependencyScope: "web" })
+						.environmentKeySha256,
+				}),
+			);
+		};
+
+		expect(await run(taskWorktree)).toMatchObject({
+			outcome: "environment_blocked",
+			targetCommitSha: target,
+			missingHostTools: [{ tool: "node_modules", reason: expect.stringContaining("已装 8411d7d6，需要 060f74f3") }],
+		});
+		expect(executed).toBe(0);
+		expect(existsSync(receiptRoot)).toBe(false);
+		const repoStateDirectory = resolveMainlineTestTrainRepoStateDirectory({
+			gitCommonDirectory,
+			stateRootDirectory: stateRoot,
+		});
+		expect(existsSync(join(repoStateDirectory, "runs"))).toBe(false);
+		expect(await retryForMainCheckout()).toMatchObject({ kind: "environment_blocked" });
+
+		install(root, "060f74f3e339");
+		expect(await retryForMainCheckout()).toBeNull();
+		expect((await run(root)).outcome).toBe("passed");
+		expect(executed).toBeGreaterThan(0);
+	});
+
 	it("共享收据损坏时，部署准备器要求该项重跑，不复用别处更早的绿灯", async () => {
 		const { fixture, root, commit1, receiptRoot } = createTrainRepoFixture();
 		const recordWebTest = (subtreeScope: "full-tree" | "web-ui-subtree", minute: string) =>
@@ -749,9 +829,8 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 			).outcome,
 		).toBe("passed");
 		expect(
-			(await readMainlineTrainWatermarks({ gitCommonDirectory, baseRef: "main", stateRootDirectory: stateRoot }))
-				?.watermarksByPlatform,
-		).toEqual({});
+			await readMainlineTrainWatermarks({ gitCommonDirectory, baseRef: "main", stateRootDirectory: stateRoot }),
+		).toBeNull();
 
 		// 2. onFailureInsideLock 持有单飞锁
 		let lockHeld = false;
@@ -873,7 +952,7 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 				return { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 5 };
 			},
 		});
-		expect(bounceRun.outcome).toBe("failed");
+		expect(bounceRun.outcome).toBe("aborted");
 
 		// 5. 孤儿进程组回收在升级 SIGKILL 前二次核验 leader 启动时间
 		const platformKey = "darwin-arm64-node22";
@@ -1300,8 +1379,8 @@ process.exit(exitCode);
 			receiptStoreRootDirectory: driftFixture.receiptRoot,
 			env: fakeEnv,
 		});
-		expect(driftRun.outcome).toBe("failed");
-		if (driftRun.outcome === "failed") {
+		expect(driftRun.outcome).toBe("aborted");
+		if (driftRun.outcome === "aborted") {
 			expect(driftRun.runRecord.receiptPaths["root-tests"]).toBeUndefined();
 			expect(driftRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(driftRun.runRecord.stages[0]?.errorSummary).toContain("工作树漂移");
@@ -1361,8 +1440,8 @@ process.exit(exitCode);
 			receiptStoreRootDirectory: signalFixture.receiptRoot,
 			env: fakeEnv,
 		});
-		expect(signalRun.outcome).toBe("failed");
-		if (signalRun.outcome === "failed") {
+		expect(signalRun.outcome).toBe("aborted");
+		if (signalRun.outcome === "aborted") {
 			expect(signalRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(signalRun.runRecord.receiptPaths["root-tests"]).toBeUndefined();
 		}
@@ -1393,8 +1472,8 @@ process.exit(exitCode);
 			receiptStoreRootDirectory: slotDriftFixture.receiptRoot,
 			env: fakeEnv,
 		});
-		expect(slotDriftRun.outcome).toBe("failed");
-		if (slotDriftRun.outcome === "failed") {
+		expect(slotDriftRun.outcome).toBe("aborted");
+		if (slotDriftRun.outcome === "aborted") {
 			expect(slotDriftRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(slotDriftRun.runRecord.stages[0]?.errorSummary).toContain("持槽基线核验失败");
 		}
@@ -1421,8 +1500,8 @@ process.exit(exitCode);
 			receiptStoreRootDirectory: missingReportFixture.receiptRoot,
 			env: fakeEnv,
 		});
-		expect(missingReportRun.outcome).toBe("failed");
-		if (missingReportRun.outcome === "failed") {
+		expect(missingReportRun.outcome).toBe("aborted");
+		if (missingReportRun.outcome === "aborted") {
 			expect(missingReportRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(missingReportRun.runRecord.stages[0]?.errorSummary).toContain("缺少或无法解析 Vitest JSON 报告");
 		}
@@ -1557,8 +1636,8 @@ process.exit(exitCode);
 			receiptStoreRootDirectory: sneakyReportFixture.receiptRoot,
 			env: fakeEnv,
 		});
-		expect(sneakyRootRun.outcome).toBe("failed");
-		if (sneakyRootRun.outcome === "failed") {
+		expect(sneakyRootRun.outcome).toBe("aborted");
+		if (sneakyRootRun.outcome === "aborted") {
 			expect(sneakyRootRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(sneakyRootRun.runRecord.stages[0]?.errorSummary).toContain("失败标记或异常条目");
 		}
@@ -1570,8 +1649,8 @@ process.exit(exitCode);
 			receiptStoreRootDirectory: sneakyReportFixture.receiptRoot,
 			env: fakeEnv,
 		});
-		expect(sneakyWebRun.outcome).toBe("failed");
-		if (sneakyWebRun.outcome === "failed") {
+		expect(sneakyWebRun.outcome).toBe("aborted");
+		if (sneakyWebRun.outcome === "aborted") {
 			expect(sneakyWebRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(sneakyWebRun.runRecord.stages[0]?.errorSummary).toContain("失败标记或异常条目");
 		}
@@ -1601,13 +1680,36 @@ process.exit(exitCode);
 			receiptStoreRootDirectory: canaryConflictFixture.receiptRoot,
 			env: fakeEnv,
 		});
-		expect(canaryConflictRun.outcome).toBe("failed");
-		if (canaryConflictRun.outcome === "failed") {
+		expect(canaryConflictRun.outcome).toBe("aborted");
+		if (canaryConflictRun.outcome === "aborted") {
 			expect(canaryConflictRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(canaryConflictRun.runRecord.stages[0]?.errorSummary).toContain("canary 记录非零退出");
 		}
 		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
 
+		// 取证不可用仍拒签，但不得伪造篡改证据或业务红灯。
+		const unavailable = createTrainRepoFixture();
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 1,
+						canaryOutcome: { canaryDrifted: true, mutationCategories: ["evidence-unavailable"] },
+					},
+				},
+			}),
+		);
+		const missingEvidence = await runMainlineTestTrain({
+			repositoryPath: unavailable.root,
+			stateRootDirectory: unavailable.stateRoot,
+			receiptStoreRootDirectory: unavailable.receiptRoot,
+			env: fakeEnv,
+			stages: ["root-tests"],
+		});
+		expect(missingEvidence.outcome).toBe("aborted");
+		if ("runRecord" in missingEvidence) expect(missingEvidence.runRecord.receiptPaths).toEqual({});
+		writeFileSync(invocationsLogPath, "");
 		// 13. 进入 canary 前失败（如 test:policy 违规返回 1，未生成 canary 结果文件）：保留真实错误诊断输出
 		const preCanaryFailFixture = createTrainRepoFixture();
 		writeFileSync(invocationsLogPath, "");
@@ -1636,6 +1738,8 @@ process.exit(exitCode);
 		});
 		expect(preCanaryFailRun.outcome).toBe("failed");
 		if (preCanaryFailRun.outcome === "failed") {
+			expect(preCanaryFailRun.interrupted).toBe(false);
+			expect(preCanaryFailRun.completeCoverage).toBe(false);
 			expect(preCanaryFailRun.runRecord.stages[0]?.receiptPath).toBeNull();
 			expect(preCanaryFailRun.runRecord.stages[0]?.errorSummary).toContain(
 				"policy-violation: test/foo.test.ts:42 forbidden git init",

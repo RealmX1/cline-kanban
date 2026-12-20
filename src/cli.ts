@@ -21,6 +21,7 @@ import { registerQuotaObserverCommand } from "./commands/quota-observer";
 import { registerRuntimeCommand } from "./commands/runtime";
 import { registerSupportCommand } from "./commands/support";
 import { registerTaskCommand } from "./commands/task";
+import { registerUserIntentCommand } from "./commands/user-intent";
 import { registerVerificationCommand } from "./commands/verification";
 import { registerWorkUnitCommand } from "./commands/work-unit";
 import { loadGlobalRuntimeConfig, loadRuntimeConfig } from "./config/runtime-config";
@@ -973,6 +974,7 @@ function createProgram(invocationArgs: string[]): Command {
 	registerCrossDeviceSyncCommand(program);
 	registerSupportCommand(program);
 	registerWorkUnitCommand(program);
+	registerUserIntentCommand(program);
 	registerHooksCommand(program);
 	registerExploratoryCommand(program);
 	registerDeploymentCommand(program);

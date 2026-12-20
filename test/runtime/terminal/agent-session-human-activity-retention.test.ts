@@ -120,7 +120,7 @@ function renderAntigravityScreen(bodyLines: string[], cursorRow: number, cursorC
 }
 
 function renderClaudeEmptyScreen(): string {
-	return `\x1b[2J\x1b[H${CLAUDE_BORDER}\r\n❯\u00a0\r\n${CLAUDE_BORDER}`;
+	return `\x1b[2J\x1b[H${CLAUDE_BORDER}\r\n❯\u00a0\r\n${CLAUDE_BORDER}\x1b[2;3H`;
 }
 
 function emitAntigravityStatus(

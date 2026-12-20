@@ -1,16 +1,19 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveDeclaringWorkspaceId } from "../../../src/commands/cross-device-sync";
 import {
 	claimRedCommit,
 	fetchAllCoordinationRefs,
+	hasCoordinationUrlRewrite,
 	listTrackedRedClaims,
 	publishGreenWatermark,
 	readTrackedDeployReady,
 	recomputeAndPublishDeployReady,
 	resolveRedClaimsCoveredByGreen,
+	resolveVerifiedCoordinationRemote,
 	updateRedClaimIssueUrl,
+	verifiedCoordinationPushUrl,
 } from "../../../src/cross-device-sync/coordination";
 import {
 	classifyDeployImpact,
@@ -23,15 +26,40 @@ import {
 	appendNoteLine,
 	DEPLOY_IMPACT_NOTES_REF,
 	fetchNotesToTrackingRef,
+	GREEN_ATTESTATION_NOTES_REF,
 	listAnnotatedCommitOids,
 	syncNotesWithCoordinationRemote,
 	toRemoteTrackingNotesRef,
 } from "../../../src/cross-device-sync/notes";
-import { republishLocalTrainGreenWatermarks } from "../../../src/cross-device-sync/train-integration";
+import {
+	type ConditionalTrainDecision,
+	publishConditionalTrainDecision,
+	publishTrainGreenAcrossDevices,
+	readVerifiedConditionalTrainDecision,
+	readVerifiedRemoteTrainGreen,
+	republishLocalTrainGreenWatermarks,
+} from "../../../src/cross-device-sync/train-integration";
+import {
+	computePolicySha256,
+	mainlineTestTrainPolicyFileSchema,
+	planBaseBranchSyncValidation,
+} from "../../../src/mainline-test-train/base-branch-sync-validation-planner";
+import {
+	effectiveTrainWatermark,
+	matchesRemoteWebEvidence,
+} from "../../../src/mainline-test-train/effective-train-watermark";
+import { runDebouncedMainlineTestTrainTrigger } from "../../../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import {
 	MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR,
+	type MainlineTrainRunRecord,
+	mainlineTrainStageNameSchema,
 	writePlatformMainlineTrainWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import {
+	captureCleanCandidateTreeSnapshot,
+	computeValidationRuntimeEnvironment,
+} from "../../../src/validation-cache/shared-validation-receipt-store";
+import * as visibility from "../../../src/workspace/git-private-backup-mirror";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
@@ -498,5 +526,367 @@ describe("cross-device-sync 部署影响 notes 与部署计划", () => {
 		expect(plan.firstBlockingStepIndex).toBe(0);
 		expect(plan.splitBoundaryGreen).toBe(false);
 		expect(plan.autoDeployableTargetOid).toBeNull();
+	});
+});
+
+function trainProofDevices() {
+	const pair = createTwoDevicesWithCoordinationRemote();
+	const { deviceA, deviceB, fixture } = pair;
+	vi.stubEnv(MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR, join(fixture.fixtureRootDirectoryPath, "train-state"));
+	const targetCommitSha = commitFiles(
+		deviceA,
+		{
+			".gitignore": "node_modules/\n",
+			"package-lock.json": "{}",
+			"web-ui/package-lock.json": "{}",
+			"web-ui/package.json": "{}",
+			"test/mainline-test-train-policy.json": readFileSync(
+				join(process.cwd(), "test", "mainline-test-train-policy.json"),
+				"utf8",
+			),
+		},
+		"lock",
+	);
+	deviceA.runGit(["push", "origin", "main"]);
+	deviceB.runGit(["fetch", "origin"]);
+	deviceB.runGit(["reset", "--hard", "origin/main"]);
+	for (const device of [deviceA, deviceB]) {
+		for (const scope of ["", "web-ui"]) {
+			const dir = join(device.repositoryPath, scope, "node_modules");
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(join(dir, ".package-lock.json"), "{}");
+		}
+	}
+	const root = computeValidationRuntimeEnvironment(deviceA.repositoryPath);
+	const web = computeValidationRuntimeEnvironment(deviceA.repositoryPath, { dependencyScope: "web" });
+	const snapshot = captureCleanCandidateTreeSnapshot(deviceA.repositoryPath);
+	const strictEvidence = {
+		treeOid: snapshot.treeOid,
+		contentManifestSha256: snapshot.contentManifestSha256,
+		rootEnvironmentKeySha256: root.environmentKeySha256,
+		webEnvironmentKeySha256: web.environmentKeySha256,
+		stages: mainlineTrainStageNameSchema.options.map((stage) => ({
+			stage,
+			status: "passed" as const,
+			durationMs: 10,
+			exitCode: 0,
+			receiptPath: "/private",
+			failingTestFiles: [],
+			errorSummary: null,
+		})),
+	};
+	const base = { targetCommitSha, baseRef: "main", platformKey: root.platformKey };
+	const a = { ...base, repoPath: deviceA.repositoryPath };
+	const b = { ...base, repoPath: deviceB.repositoryPath };
+	const publication = {
+		...a,
+		strictEvidence,
+		verifiedAtIso: new Date().toISOString(),
+		trainRunId: "train-1",
+		commitOid: targetCommitSha,
+	};
+	return { ...pair, a, b, publication };
+}
+
+describe("私仓列车证据回读", { timeout: 60_000 }, () => {
+	afterEach(() => vi.unstubAllEnvs());
+
+	it("A 的整轮严格证据可在 B 使用。环境变化或撤回 notes 后不使用缓存或本机 notes", async () => {
+		const { publication, b, privateRemote, deviceB, publicRemote, c0 } = trainProofDevices();
+		expect((await publishTrainGreenAcrossDevices(publication)).outcome).toBe("attempted");
+		const expected = {
+			lastGreenCommitSha: b.targetCommitSha,
+			lastGreenTreeOid: publication.strictEvidence.treeOid,
+			lastGreenContentManifestSha256: publication.strictEvidence.contentManifestSha256,
+			receiptPaths: {},
+		};
+		expect(await readVerifiedRemoteTrainGreen(b)).toMatchObject(expected);
+		expect(await readVerifiedRemoteTrainGreen({ ...b, cachedOnly: true })).toMatchObject(expected);
+		expect(await readVerifiedRemoteTrainGreen({ ...b, targetCommitSha: c0 })).toBeNull();
+		expect(await readVerifiedRemoteTrainGreen({ ...b, platformKey: "other" })).toBeNull();
+		const metadata = join(deviceB.repositoryPath, "web-ui", "node_modules", ".package-lock.json");
+		writeFileSync(metadata, "changed");
+		expect(await readVerifiedRemoteTrainGreen(b)).toBeNull();
+		writeFileSync(metadata, "{}");
+		// 环境恢复后也不能复活上一次在线核验已否定的旧展示快照。
+		expect(await readVerifiedRemoteTrainGreen({ ...b, cachedOnly: true })).toBeNull();
+		expect(await readVerifiedRemoteTrainGreen(b)).toMatchObject(expected);
+		await syncNotesWithCoordinationRemote({
+			repoPath: b.repoPath,
+			notesRef: GREEN_ATTESTATION_NOTES_REF,
+			push: false,
+		});
+		privateRemote.runGit(["update-ref", "-d", GREEN_ATTESTATION_NOTES_REF]);
+		expect(await readVerifiedRemoteTrainGreen(b)).toBeNull();
+		expect(await readVerifiedRemoteTrainGreen({ ...b, cachedOnly: true })).toBeNull();
+		expect(publicRemote.runGit(["for-each-ref", "refs/notes", "refs/kanban-coordination"]).stdout.trim()).toBe("");
+	});
+
+	it("同平台较新的异环境证明不能遮蔽旧的匹配证明，临时引用在返回前回收", async () => {
+		const { publication, b, deviceB } = trainProofDevices();
+		const original = { ...publication, verifiedAtIso: new Date(Date.now() - 10000).toISOString() };
+		expect((await publishTrainGreenAcrossDevices(original)).outcome).toBe("attempted");
+		const other = {
+			...publication,
+			trainRunId: "other",
+			strictEvidence: { ...publication.strictEvidence, webEnvironmentKeySha256: "f".repeat(64) },
+		};
+		expect((await publishTrainGreenAcrossDevices(other)).outcome).toBe("attempted");
+		expect((await readVerifiedRemoteTrainGreen(b))?.trainRunId).toBe(original.trainRunId);
+		expect(deviceB.runGit(["for-each-ref", "refs/kanban-fetch", "refs/notes/kanban-fetch"]).stdout.trim()).toBe("");
+	});
+
+	it("允许 Git 将 HTTPS 推送地址重写为同一仓的 SSH，仍拒绝二次改写 push 地址", () => {
+		const fetch = "https://github.com/example/coordination.git";
+		const sshPrefix = "git@github.com:";
+		const push = `${sshPrefix}example/coordination.git`;
+		const rules = "url.ssh://git@github.com/.pushinsteadof\nhttps://github.com/\0";
+		expect(hasCoordinationUrlRewrite(rules, fetch, push)).toBe(false);
+		expect(hasCoordinationUrlRewrite(rules, fetch, fetch)).toBe(true);
+		expect(hasCoordinationUrlRewrite(rules.replace("pushinsteadof", "insteadof"), fetch, push)).toBe(true);
+		expect(
+			hasCoordinationUrlRewrite(
+				`${rules}url.ssh://git@elsewhere.invalid/.pushinsteadof\n${sshPrefix}\0`,
+				fetch,
+				push,
+			),
+		).toBe(true);
+	});
+
+	it("并发读取共享在途可见性探测，写入仍需独立复核，探测完成后不缓存权限", async () => {
+		const { deviceB, privateRemote } = createTwoDevicesWithCoordinationRemote();
+		const repo = deviceB.repositoryPath;
+		const real = visibility.inspectGitBackupRemoteVisibility;
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const spy = vi
+			.spyOn(visibility, "inspectGitBackupRemoteVisibility")
+			.mockImplementationOnce(async (input) => {
+				await gate;
+				return real(input);
+			})
+			.mockRejectedValueOnce(new Error("权限已撤销"));
+		const reads = Promise.all([resolveVerifiedCoordinationRemote(repo), resolveVerifiedCoordinationRemote(repo)]);
+		try {
+			await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+			await expect(verifiedCoordinationPushUrl(repo, privateRemote.repositoryPath)).rejects.toThrow("权限已撤销");
+			release();
+			await expect(reads).resolves.toEqual([privateRemote.repositoryPath, privateRemote.repositoryPath]);
+			await resolveVerifiedCoordinationRemote(repo);
+			expect(spy).toHaveBeenCalledTimes(3);
+		} finally {
+			release();
+			spy.mockRestore();
+		}
+	});
+
+	it("B 启动自动触发器和规划交回时消费 A 的绿证，保留本机业务失败与平台边界", async () => {
+		const { publication, b, deviceB } = trainProofDevices();
+		expect((await publishTrainGreenAcrossDevices(publication)).outcome).toBe("attempted");
+		const repositoryPath = b.repoPath;
+		const executeTrain = vi.fn(async (): Promise<never> => {
+			throw new Error("同目标已覆盖");
+		});
+		const result = await runDebouncedMainlineTestTrainTrigger({
+			repositoryPath,
+			baseRef: b.baseRef,
+			debounceSeconds: 0,
+			maxDebounceSeconds: 0,
+			deps: { executeTrain },
+		});
+		expect(result).toMatchObject({ outcome: "already_green", runsExecuted: 0, lastRunId: publication.trainRunId });
+		expect(executeTrain).not.toHaveBeenCalled();
+		const scope = { ...b, repositoryPath, watermark: null, latestRun: null };
+		const watermark = await effectiveTrainWatermark(scope);
+		expect(watermark?.trainRunId).toBe(publication.trainRunId);
+		if (!watermark) throw new Error("缺少 A 的绿证");
+		expect(matchesRemoteWebEvidence(watermark, publication.strictEvidence.webEnvironmentKeySha256)).toBe(true);
+		expect(matchesRemoteWebEvidence({ ...watermark }, publication.strictEvidence.webEnvironmentKeySha256)).toBe(
+			false,
+		);
+		expect(await effectiveTrainWatermark({ ...scope, platformKey: "other" })).toBeNull();
+		const failure: MainlineTrainRunRecord = {
+			schemaVersion: 1,
+			runId: "train-red-b",
+			baseRef: b.baseRef,
+			gitCommonDirectory: join(repositoryPath, ".git"),
+			platformKey: b.platformKey,
+			environmentKeySha256: watermark.environmentKeySha256,
+			previousWatermarkCommitSha: null,
+			targetCommitSha: b.targetCommitSha,
+			targetTreeOid: watermark.lastGreenTreeOid,
+			batchedCommitShas: [b.targetCommitSha],
+			status: "failed",
+			startedAtIso: publication.verifiedAtIso,
+			concludedAtIso: publication.verifiedAtIso,
+			stages: [],
+			failingTestFiles: ["test/sample.test.ts"],
+			receiptPaths: {},
+			triageReportPath: null,
+		};
+		expect(await effectiveTrainWatermark({ ...scope, latestRun: failure })).toBeNull();
+		deviceB.runGit(["checkout", "-b", "task-b"]);
+		const changedPath = "src/commands/local-example.ts";
+		const head = commitFiles(deviceB, { [changedPath]: "export const answer=42;\n" }, "task");
+		const rawPolicy = readFileSync(join(process.cwd(), "test", "mainline-test-train-policy.json"), "utf8");
+		const decision = planBaseBranchSyncValidation({
+			policy: mainlineTestTrainPolicyFileSchema.parse(JSON.parse(rawPolicy)),
+			policySha256: computePolicySha256(rawPolicy),
+			affectedPlan: {
+				changedFiles: [changedPath],
+				runWebTypecheck: false,
+				webSkipReason: "backend only",
+				webTestMode: "skip",
+				webRelatedInputFiles: [],
+				rootRelatedInputFiles: [],
+				explicitPrecommitTestFiles: [],
+				precommitTestMode: "related",
+				selectedPrecommitTestFiles: [],
+				truncatedPrecommitOverflowFiles: [],
+				totalAffectedPrecommitCount: 0,
+				maxPrecommitFiles: 60,
+				selectedIntegrationTestFiles: [],
+				truncatedIntegrationOverflowFiles: [],
+				highBlastRadiusMatches: [],
+				platformSpecificMatches: [],
+				policyEnabled: true,
+			},
+			candidateBinding: {
+				baseRef: b.baseRef,
+				fixedBaseCommitSha: b.targetCommitSha,
+				candidateHeadSha: head,
+				candidateTreeOid: deviceB.runGit(["rev-parse", "HEAD^{tree}"]).stdout.trim(),
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: {
+				platformKey: b.platformKey,
+				osPlatform: watermark.osPlatform,
+				cpuArch: watermark.cpuArch,
+				watermark,
+				latestRun: null,
+				activeTrainLockPresent: false,
+				launchdAgentLoaded: true,
+				allowBootstrapTrigger: false,
+				allowDeferWhenTrainRed: false,
+			},
+			webRuntimeDirectEntryPaths: ["src/core/api-contract.ts"],
+			npmExecutablePath: "/opt/node/bin/npm",
+		});
+		expect(decision.dimensions.dimension1TrainOperational.status).toBe("ready_green");
+		expect(decision.route).toBe("defer_heavy_to_train");
+	});
+
+	it("先在本地判绿，公开主线随后才推进时可补推严格证据。策略更改后不复用祖先", async () => {
+		const { publication, a, b, deviceA, deviceB, privateRemote } = trainProofDevices();
+		const commitOid = commitFiles(deviceA, { "src/example.ts": "export const x=1;\n" }, "offline");
+		const snapshot = captureCleanCandidateTreeSnapshot(a.repoPath);
+		const strictEvidence = {
+			...publication.strictEvidence,
+			treeOid: snapshot.treeOid,
+			contentManifestSha256: snapshot.contentManifestSha256,
+		};
+		expect((await publishTrainGreenAcrossDevices({ ...publication, commitOid, strictEvidence })).outcome).toBe(
+			"public_base_unverified",
+		);
+		expect(privateRemote.runGit(["for-each-ref"]).stdout.trim()).toBe("");
+		const root = computeValidationRuntimeEnvironment(a.repoPath);
+		await writePlatformMainlineTrainWatermark({
+			gitCommonDirectory: deviceA.runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.trim(),
+			baseRef: a.baseRef,
+			platformKey: a.platformKey,
+			watermark: {
+				platformKey: a.platformKey,
+				osPlatform: root.osPlatform,
+				cpuArch: root.cpuArch,
+				nodeVersion: root.nodeVersion,
+				environmentKeySha256: root.environmentKeySha256,
+				lastGreenCommitSha: commitOid,
+				lastGreenTreeOid: snapshot.treeOid,
+				lastGreenContentManifestSha256: snapshot.contentManifestSha256,
+				verifiedAtIso: publication.verifiedAtIso,
+				trainRunId: publication.trainRunId,
+				receiptPaths: {},
+			},
+			latestRunId: publication.trainRunId,
+			updatedAtIso: publication.verifiedAtIso,
+		});
+		deviceA.runGit(["push", "origin", "main"]);
+		deviceB.runGit(["fetch", "origin"]);
+		expect((await republishLocalTrainGreenWatermarks(a)).greenByPlatformKey[a.platformKey]).toBe("published");
+		expect(await readVerifiedRemoteTrainGreen({ ...b, targetCommitSha: commitOid })).toMatchObject({
+			lastGreenCommitSha: commitOid,
+		});
+		deviceB.runGit(["reset", "--hard", "origin/main"]);
+		const next = commitFiles(deviceB, { "docs.md": "hi" }, "next");
+		expect(await readVerifiedRemoteTrainGreen({ ...b, targetCommitSha: next })).toMatchObject({
+			lastGreenCommitSha: commitOid,
+		});
+		const changed = commitFiles(deviceB, { "test/mainline-test-train-policy.json": "{}" }, "policy");
+		expect(await readVerifiedRemoteTrainGreen({ ...b, targetCommitSha: changed })).toBeNull();
+	});
+
+	it("未验证的地址组合、缺少浏览器阶段或只有旧判绿声明时不复用", async () => {
+		const { publication, deviceB, publicRemote, a, b } = trainProofDevices();
+		const { strictEvidence, ...legacy } = publication;
+		expect(
+			(
+				await publishTrainGreenAcrossDevices({
+					...publication,
+					strictEvidence: { ...strictEvidence, stages: strictEvidence.stages.slice(0, -1) },
+				})
+			).outcome,
+		).toBe("invalid_evidence");
+		expect((await publishTrainGreenAcrossDevices(legacy)).outcome).toBe("attempted");
+		expect(await readVerifiedRemoteTrainGreen(b)).toBeNull();
+		expect((await publishTrainGreenAcrossDevices(publication)).outcome).toBe("attempted");
+		expect(await readVerifiedRemoteTrainGreen(b)).not.toBeNull();
+		deviceB.runGit(["config", "remote.kanban-private.pushurl", publicRemote.repositoryPath]);
+		expect(await readVerifiedRemoteTrainGreen(b)).toBeNull();
+		expect(await readVerifiedRemoteTrainGreen({ ...b, cachedOnly: true })).toBeNull();
+		expect(
+			(
+				await syncNotesWithCoordinationRemote({
+					repoPath: b.repoPath,
+					notesRef: GREEN_ATTESTATION_NOTES_REF,
+					push: true,
+				})
+			).outcome,
+		).toBe("unknown");
+		expect((await publishGreenWatermark({ ...b, commitOid: a.targetCommitSha })).outcome).toBe("unknown");
+		expect(publicRemote.runGit(["for-each-ref", "refs/notes", "refs/kanban-coordination"]).stdout.trim()).toBe("");
+	});
+
+	it("条件采纳不发绿证，不更新部署与认领，必须在线回读，撤销后迟到结论不能复活", async () => {
+		const { publication, privateRemote, a, b, c0 } = trainProofDevices();
+		const { strictEvidence: e } = publication;
+		const issuedAtMs = Date.now();
+		const decision: ConditionalTrainDecision = {
+			runId: "train-a",
+			targetCommitSha: a.targetCommitSha,
+			targetTreeOid: e.treeOid,
+			rootEnvironmentKeySha256: e.rootEnvironmentKeySha256,
+			webEnvironmentKeySha256: e.webEnvironmentKeySha256,
+			failureFingerprint: "b".repeat(64),
+			failedTestFiles: ["test/sample.test.ts"],
+			severity: "warning",
+			issuedAtMs,
+			expiresAtMs: issuedAtMs + 60_000,
+			revoked: false,
+		};
+		expect(await publishConditionalTrainDecision({ ...a, decision })).toBe(true);
+		expect(await readVerifiedConditionalTrainDecision(b)).toEqual(decision);
+		expect(await readVerifiedConditionalTrainDecision({ ...b, cachedOnly: true })).toBeNull();
+		expect(await readVerifiedConditionalTrainDecision({ ...b, targetCommitSha: c0 })).toBeNull();
+		expect(await readVerifiedRemoteTrainGreen(b)).toBeNull();
+		expect(privateRemote.runGit(["for-each-ref", "--format=%(refname)"]).stdout.trim()).toBe(
+			`refs/kanban-coordination/main/conditional/${a.platformKey}`,
+		);
+		expect(await publishConditionalTrainDecision({ ...a, decision: { ...decision, revoked: true } })).toBe(true);
+		expect(await readVerifiedConditionalTrainDecision(b)).toBeNull();
+		expect(await publishConditionalTrainDecision({ ...a, decision })).toBe(false);
+		expect(await readVerifiedConditionalTrainDecision(b)).toBeNull();
 	});
 });

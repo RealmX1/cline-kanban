@@ -83,7 +83,11 @@ const trainOutputSchema = z.discriminatedUnion("outcome", [
 		outcome: z.literal("environment_blocked"),
 		missingHostTools: z.array(z.object({ tool: z.string(), reason: z.string() })),
 	}),
-	z.object({ outcome: z.enum(["passed", "already_green", "failed"]), runId: z.string(), targetCommitSha: z.string() }),
+	z.object({
+		outcome: z.enum(["passed", "already_green", "failed", "aborted"]),
+		runId: z.string(),
+		targetCommitSha: z.string(),
+	}),
 ]);
 
 export async function readMainlineTrainValidationRecord(
@@ -479,10 +483,12 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 				`列车未返回可读结果（退出码 ${attempt.exitCode}），原件 ${attempt.outputDirectory}`,
 			);
 		const output = parsed.data;
+		if (output.outcome === "aborted") return await usePrivateValidation("列车中断，未取得可信全量验证结论");
 		if (output.outcome === "not_eligible") return await usePrivateValidation(output.reason);
 		if (output.outcome === "environment_blocked") {
-			// 只缺 Chromium 时仅影响列车的浏览器验收；部署自己的全量不依赖它，浏览器门禁另有既有策略。
-			const blocking = output.missingHostTools.filter(({ tool }) => tool !== "chromium");
+			// 缺 Chromium 仅影响列车的浏览器验收，主仓依赖不一致仅影响软链主仓依赖的列车；
+			// 部署自己的全量两者都不依赖，浏览器门禁另有既有策略。
+			const blocking = output.missingHostTools.filter(({ tool }) => tool !== "chromium" && tool !== "node_modules");
 			const reason = (blocking.length > 0 ? blocking : output.missingHostTools)
 				.map((tool) => tool.reason)
 				.join("；");

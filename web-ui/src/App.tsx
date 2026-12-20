@@ -36,6 +36,7 @@ import {
 	KanbanInstanceDeviceLabelProvider,
 	useLocalKanbanInstanceDisplayName,
 } from "@/components/kanban-instance-device-label";
+import { MainlineTestTrainWarningBanner } from "@/components/mainline-test-train-warning-banner";
 import {
 	type NonModalFloatingFormWindowHost,
 	useNonModalFloatingFormWindowHost,
@@ -2500,6 +2501,7 @@ export default function App(): ReactElement {
 							}
 						/>
 					</div>
+					<MainlineTestTrainWarningBanner projects={projects} currentProjectId={currentProjectId} />
 					{showBoardConnectionStatus ? (
 						<div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-sm text-text-primary">
 							<span role="status">{boardConnectionStatus}</span>

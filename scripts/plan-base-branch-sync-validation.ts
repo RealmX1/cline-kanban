@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { publicMainRef } from "../src/cross-device-sync/public-first";
-
+import { readVerifiedConditionalTrainDecision } from "../src/cross-device-sync/train-integration";
 import {
 	type AffectedChecksJsonPlanInput,
 	computePolicySha256,
@@ -11,6 +11,7 @@ import {
 	planBaseBranchSyncValidation,
 	resolveWebUiRuntimeSharedDependencyGraph,
 } from "../src/mainline-test-train/base-branch-sync-validation-planner";
+import { effectiveTrainWatermark } from "../src/mainline-test-train/effective-train-watermark";
 import {
 	hasLiveMainlineTrainOrCoordinatorOwner,
 	isLaunchdMainlineTrainAgentLoaded,
@@ -28,6 +29,7 @@ import {
 	inspectLaunchdRuntimeMetadata,
 	readMainlineTrainRunTelemetrySidecar,
 } from "../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
+import { writeMainlineTestTrainWarning } from "../src/mainline-test-train/mainline-test-train-warning";
 import { readPlatformMainlineTrainStateDetailed } from "../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	formatNativeRuntimeAbiFailureMessage,
@@ -35,6 +37,15 @@ import {
 	probeNativeRuntimeAbiCompatibility,
 	resolveSiblingNpmPath,
 } from "../src/mainline-test-train/native-runtime-abi-guard";
+import {
+	readTrainFailureAssessment,
+	readTrainFailureExecution,
+} from "../src/mainline-test-train/train-failure-assessment";
+import { readTrainOutage } from "../src/mainline-test-train/train-supervision";
+import {
+	findMissingFullTestSuiteHostTools,
+	type MissingFullTestSuiteHostTool,
+} from "../src/validation-cache/full-test-suite-host-tool-preflight";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
@@ -268,6 +279,17 @@ function invokeAffectedChecksJsonPlan(repoRoot: string, baseRef: string): Affect
 	return JSON.parse(stdout) as AffectedChecksJsonPlanInput;
 }
 
+export function inlineValidationWait(route: string, missing: MissingFullTestSuiteHostTool[], nowMs = Date.now()) {
+	if (route !== "inline_full_before_handback" || missing.length === 0) return null;
+	return {
+		route: "waiting_for_environment",
+		validationPlan: null,
+		missingTools: missing.map((tool) => tool.tool),
+		detail: "交回前全量检查所需的宿主工具不可用，恢复后请重新规划。",
+		retryAfterMs: nowMs + 300_000,
+	};
+}
+
 async function main(): Promise<void> {
 	const args = parsePlannerCliArgs(process.argv.slice(2));
 	if (args.help) {
@@ -327,17 +349,51 @@ async function main(): Promise<void> {
 	const policy = mainlineTestTrainPolicyFileSchema.parse(JSON.parse(snapshotAfter.rawPolicyText));
 	const policySha256 = snapshotAfter.policySha256;
 
+	const observedAtMs = Date.now();
 	const detailedState = await readPlatformMainlineTrainStateDetailed({
 		gitCommonDirectory,
 		baseRef: args.baseRef,
 		platformKey: runtimeEnv.platformKey,
 	});
-	const watermark = detailedState.slot.kind === "valid" ? detailedState.slot.value.watermark : null;
+	const localWatermark = detailedState.slot.kind === "valid" ? detailedState.slot.value.watermark : null;
 	const latestRun = detailedState.latestRun?.kind === "valid" ? detailedState.latestRun.value : null;
 	const latestRunTelemetry = latestRun
 		? await readMainlineTrainRunTelemetrySidecar({ gitCommonDirectory, runId: latestRun.runId })
 		: null;
+	const assessment = latestRun ? await readTrainFailureAssessment({ runRecord: latestRun }) : null;
+	const latestFailureExecution = latestRun ? await readTrainFailureExecution({ runRecord: latestRun }) : null;
 	const latestTriageReport = latestRun ? await readTriageReportForRunStrict(latestRun) : null;
+	const scope = { baseRef: args.baseRef, platformKey: runtimeEnv.platformKey };
+	const target = snapshotAfter.fixedBaseCommitSha;
+	const [watermark, conditional, trainOutage] = await Promise.all([
+		target && !detailedState.corruptedReason
+			? effectiveTrainWatermark({
+					...scope,
+					repositoryPath: mainRepositoryRoot,
+					targetCommitSha: target,
+					watermark: localWatermark,
+					latestRun,
+				})
+			: localWatermark,
+		target && !detailedState.corruptedReason
+			? readVerifiedConditionalTrainDecision({ ...scope, repoPath: mainRepositoryRoot, targetCommitSha: target })
+			: null,
+		readTrainOutage({ ...scope, gitCommonDirectory }),
+	]);
+	// 远端决定不可抹消本机不同失败，迟到的建议不能覆盖后来的严格绿证。
+	const verifiedConditionalDecision =
+		conditional &&
+		(latestRun?.status === "failed" ||
+			!watermark ||
+			watermark.lastGreenCommitSha !== target ||
+			Date.parse(watermark.verifiedAtIso) < conditional.issuedAtMs)
+			? conditional
+			: null;
+	// 私仓核验有网络等待。若此时运行、候选或策略已有变化，拒绝写出旧绑定。
+	const refreshed = await readPlatformMainlineTrainStateDetailed({ gitCommonDirectory, ...scope });
+	if (JSON.stringify(detailedState) !== JSON.stringify(refreshed))
+		throw new Error("核验期间列车状态已更新，请重新规划。");
+	assertCandidateSnapshotsMatch(snapshotAfter, await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath));
 	const fixedBaseTreeOid = snapshotAfter.fixedBaseCommitSha
 		? runGitCaptureOptional(mainRepositoryRoot, [
 				"rev-parse",
@@ -419,6 +475,10 @@ async function main(): Promise<void> {
 			dirtyPaths: snapshotAfter.dirtyPaths,
 		},
 		trainReadiness: {
+			trainOutage,
+			verifiedConditionalDecision,
+			latestFailureExecution,
+			latestTriageReport,
 			platformKey: runtimeEnv.platformKey,
 			osPlatform: runtimeEnv.osPlatform,
 			cpuArch: runtimeEnv.cpuArch,
@@ -443,12 +503,47 @@ async function main(): Promise<void> {
 		forceNonIncrementalFull: args.forceNonIncrementalFull,
 	});
 
+	// 仅真正准备生成交回计划时报告平台级降级。单卡高风险、显式全量和归因中的失败都不触发。
+	const operational = decision.dimensions.dimension1TrainOperational;
+	const fallback = [
+		"policy_disabled",
+		"state_corrupted",
+		"no_producer_configured",
+		"candidate_base_unresolved",
+		"stale_train_watermark",
+	].includes(operational.status);
+	if (args.writePlanPath && !trainOutage && (fallback || operational.ok)) {
+		await writeMainlineTestTrainWarning({
+			...scope,
+			gitCommonDirectory,
+			targetCommit: target ?? undefined,
+			producer: "planner",
+			pending: false,
+			reason: fallback ? "fallback" : undefined,
+			observedAtMs,
+		}).catch(() => decision.warnings.push("全局降级告警更新失败，请核对列车状态目录。"));
+	}
+
+	// launchd 的环境可能与本次交回不同，只有本机交回实际缺工具时才停止生成计划。
+	const waiting = inlineValidationWait(
+		decision.route,
+		decision.route === "inline_full_before_handback"
+			? findMissingFullTestSuiteHostTools({ repositoryPath: repoRoot })
+			: [],
+	);
+	if (waiting) {
+		if (args.json) process.stdout.write(`${JSON.stringify(waiting)}\n`);
+		else process.stderr.write(`[sync:plan-validation] ${waiting.detail} ${waiting.missingTools.join(", ")}\n`);
+		process.exitCode = 2;
+		return;
+	}
+
 	if (args.writePlanPath) {
 		await writeJsonAtomically(resolve(args.writePlanPath), decision.validationPlan);
 	}
 
 	if (args.json) {
-		process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
+		process.stdout.write(`${JSON.stringify({ ...decision, failureAssessment: assessment }, null, 2)}\n`);
 		return;
 	}
 
@@ -458,6 +553,9 @@ async function main(): Promise<void> {
 			`  baseRef=${args.baseRef} fixedBase=${snapshotAfter.fixedBaseCommitSha?.slice(0, 9) ?? "null"} candidateTree=${snapshotAfter.candidateTreeOid?.slice(0, 9) ?? "null"} dirty=${snapshotAfter.dirtyPaths.length > 0}`,
 			`  webTypecheckAffected=${decision.webTypecheckAffected} webRuntimeAffected=${decision.webRuntimeAffected} checkTaskEntersHeavyTestPool=${decision.checkTaskEntersHeavyTestPool}`,
 			`  recommendedRequiredValidationCoverage: ${decision.recommendedRequiredValidationCoverage.join(", ")}`,
+			...(assessment
+				? [`  列车评估级别 ${assessment.severity}，详见 --json failureAssessment，建议无放行权限。`]
+				: []),
 			...decision.reasons.map((reason) => `  - ${reason}`),
 			...decision.warnings.map((warning) => `  ! ${warning}`),
 			`  recommendedSyncFlags (WS3): ${decision.recommendedSyncFlags.join(" ")}`,

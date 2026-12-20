@@ -9,12 +9,12 @@ description: 运行基线集中测试列车（Mainline Test Train），推进按
 
 ## 1. 运行列车、防抖触发与查看水位/告警
 
-始终使用 Node 22（与共享 `node_modules` 的原生 ABI 一致），通过单飞列车入口推进当前平台水位（不阻塞并行任务卡走 `medium-test` / `light-test` 的 `web:test` 与 `check:task`）：
+始终使用 Node 22（与共享 `node_modules` 的原生 ABI 一致），通过列车入口推进当前平台水位（不阻塞并行任务卡走 `medium-test` / `light-test` 的 `web:test` 与 `check:task`）：
 
 ```bash
 npm run train:status                         # 只读查看当前平台水位、最近运行记录与 latestAlert（含 remediationDispatch 派单状态）
 npm run train:run                            # 在独立只读 detached worktree 合批验证 main 并推进水位；失败时自动执行排抖与归因
-npm run train:trigger -- --detached          # 单飞防抖触发（90s/300s 合并），失败落盘 latest-alert 后自动触发选项 A 幂等处置调度
+npm run train:trigger -- --detached          # 防抖触发（90s/300s 合并），失败落盘 latest-alert 后自动触发选项 A 幂等处置调度
 npm run train:trigger -- --force-rerun-failed # 红灯期显式覆盖 already_failed_recorded 短路强制重跑
 npm run train:run -- --target-commit <40 位 SHA>        # 精确验证 main 链上的指定提交；早于水位的提交不会改写水位
 npm run train:trigger -- --dispatch-recorded-failure-only # 只为当前提交已记录的失败补告警与派修，不启动新列车
@@ -22,8 +22,9 @@ npm run train:triage                         # 对最近一趟失败（或 --run
 npm run train:launchd -- status              # 检查本机 LaunchAgent 自动触发代理安装与运行状态
 ```
 
-- **单飞保证**：若同仓同平台已有存活列车在跑，`train:run` 返回 `already_running` 并直接退出，不叠加并发负载；`train:trigger` 经防抖协调器与 `already_failed_recorded` 短路防红灯期无限重跑风暴，变绿后自动关闭陈旧 `open` 告警。
-- **环境故障**：缺 Python 3.11+、tmux 或 Playwright Chromium 时返回 `environment_blocked`（退出码 3），不写失败记录、不派修；补齐工具后重跑。
+- **在途检查**　先看 `train:status` 的 supervision。前车未结束时允许新目标相隔至少 30 分钟在第二槽运行，受限重试例外；重型测试仍串行。超过半小时本身不说明进程卡死。
+- **中断与分级**　仅有环境或证据中断时保留上次可信结论，查看 aborted 运行与重试时间。遇到真实篡改先隔离核实。assessment 是风险建议，严禁用其替代严格绿证、部署收据和交回门禁。恢复后核对项目警告已消除。
+- **环境故障**：缺 Python 3.11+、tmux 或 Playwright Chromium，或主仓已装依赖与目标提交的锁文件不一致时，返回 `environment_blocked`（退出码 3），不写失败记录、不派修；按 `missingHostTools` 的原因补齐后重跑。
 - **0 秒复用**：相同 `treeOid` 与平台环境自动复用 `SharedValidationReceiptStore`；纯后端改动自动复用 `web-ui-subtree`（含 `@runtime-*` 传递依赖摘要）收据，无需重复跑前端全量。
 - **部署复用**：列车落盘的 `cline-kanban-shared-validation-receipt` 会被 `local-redeployment` 自动发现并在 `prepare-source-validation-with-evidence-reuse.mjs` 中密码学校验后 0 秒复用。
 

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { toTaskMessageCommandResult } from "../../../src/commands/task";
 import { buildUnavailableTaskCreationOrigin } from "../../../src/core/task-creation-origin-contract";
+import { TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../../../src/core/terminal-input-box-contention";
 import {
 	hasNativeAcceptanceEvidence,
 	interpretTaskCreationOrigin,
@@ -406,6 +407,21 @@ describe("把看板的记录翻译成观察", () => {
 				toTaskMessageCommandResult(record).native_acceptance !== undefined,
 			);
 		}
+	});
+
+	it.each([
+		[undefined, "unverified"],
+		[TERMINAL_INPUT_BOX_FAILURE_NOTES.unverified, "unverified"],
+		[TERMINAL_INPUT_BOX_FAILURE_NOTES.draft, "draft"],
+	] as const)("争用记录只有输入侧有证据才报草稿（%s）", (detail, expected) => {
+		const observed = toObservedDelivery(
+			"demo-workspace",
+			ledgerRecord({
+				terminal_delivery_failure_reason: "terminal_input_box_contended_but_unstashable",
+				terminal_delivery_failure_detail: detail,
+			}),
+		);
+		expect(observed?.inputBoxBlocker).toBe(expected);
 	});
 
 	it("投递记录：还在等对方空闲的单独标出来；看板认为可能已送达的照它的判断", () => {

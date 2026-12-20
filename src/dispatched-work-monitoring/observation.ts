@@ -142,6 +142,8 @@ export interface ObservedDelivery {
 	failureReason: string | null;
 	/** 看板写下的失败说明（给人看的一句话）；没有为 null。 */
 	failureDetail: string | null;
+	/** 有输入侧证据的草稿与其余无法安全写入的情况分开，历史机器码不能证明存在草稿。 */
+	inputBoxBlocker?: "draft" | "unverified";
 	/**
 	 * 看板自己的判断：这条失败的消息有没有可能其实已经写进了对方会话。规则不重判：
 	 * 为 true 按「不知道到没到」报，为 false 按「确定没到」报。

@@ -233,6 +233,7 @@ export interface CreateRuntimeStateHubDependencies {
 		WorkspaceRegistry,
 		| "resolveWorkspaceForStream"
 		| "buildProjectsPayloadUsingCachedRuntimeProjectAvailability"
+		| "refreshMainlineTestTrainWarnings"
 		| "buildWorkspaceStateSnapshot"
 	>;
 	// 跨实例统一看板：其他已配对实例的项目与看板来源。不注入则没有远端项目（单测与不需要它的调用方）。
@@ -1556,6 +1557,27 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				.catch(() => {});
 		}
 	};
+
+	// 即便项目没有会话活动，配对设备仍须及时看到停摆与恢复。只在告警投影变化时构建项目广播。
+	let trainWarningRevision = 0;
+	let refreshingTrainWarnings = false;
+	const trainWarningTimer = setInterval(() => {
+		if (refreshingTrainWarnings || (!runtimeStateClients.size && !peerStateStreamClients.size)) return;
+		const refresh = deps.workspaceRegistry.refreshMainlineTestTrainWarnings;
+		if (!refresh) return;
+		refreshingTrainWarnings = true;
+		void refresh()
+			.then(async (revision) => {
+				if (revision === trainWarningRevision) return;
+				await broadcastRuntimeProjectsUpdated(null);
+				trainWarningRevision = revision;
+			})
+			.catch(() => undefined)
+			.finally(() => {
+				refreshingTrainWarnings = false;
+			});
+	}, 30_000);
+	trainWarningTimer.unref();
 
 	const flushTaskSessionSummaries = (workspaceId: string) => {
 		const pending = pendingTaskSessionSummariesByWorkspaceId.get(workspaceId);
@@ -3888,6 +3910,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 		},
 		close: async () => {
+			clearInterval(trainWarningTimer);
 			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
 			peerKanbanInstanceStatePollTimer = null;
 			if (peerKanbanInstanceStreamIdleDeactivationTimer) clearTimeout(peerKanbanInstanceStreamIdleDeactivationTimer);

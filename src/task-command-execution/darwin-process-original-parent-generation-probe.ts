@@ -26,10 +26,8 @@ struct DarwinProcessUniqueIdentity {
 };
 _Static_assert(sizeof(struct DarwinProcessUniqueIdentity)==56,"unexpected native identity layout");
 const int DARWIN_PROCESS_UNIQUE_IDENTITY_FLAVOR=17;
-int environment_ownership(int pid,const char *token) {
- int limit_query[2]={CTL_KERN,KERN_ARGMAX},limit=0; size_t limit_size=sizeof(limit);
- if(sysctl(limit_query,2,&limit,&limit_size,NULL,0)!=0 || limit<=0)return -1;
- char *bytes=malloc((size_t)limit); if(!bytes)return -1;
+int environment_ownership(int pid,const char *token,char *bytes,size_t limit) {
+ if(!bytes)return -1;
  int query[3]={CTL_KERN,KERN_PROCARGS2,pid},result=-1,argument_count=0; size_t length=(size_t)limit;
  if(sysctl(query,3,bytes,&length,NULL,0)!=0 || length<sizeof(int))goto finish;
  memcpy(&argument_count,bytes,sizeof(argument_count)); if(argument_count<1)goto finish;
@@ -41,9 +39,9 @@ int environment_ownership(int pid,const char *token) {
   if((size_t)(boundary-cursor)==key_length+token_length && memcmp(cursor,key,key_length)==0 && memcmp(cursor+key_length,token,token_length)==0){result=1;goto finish;}
   cursor=boundary+1;
  }
- finish:free(bytes);return result;
+ finish:return result;
 }
-int emit_coherent_native_process_generation_and_origin_observation(int pid,const char *token,int written,int *complete) {
+int emit_coherent_native_process_generation_and_origin_observation(int pid,const char *token,int written,int *complete,char *bytes,size_t limit) {
  struct DarwinProcessUniqueIdentity identity,after;memset(&identity,0,sizeof(identity));memset(&after,0,sizeof(after));
  struct proc_bsdinfo info;memset(&info,0,sizeof(info));
  errno=0;
@@ -52,7 +50,7 @@ int emit_coherent_native_process_generation_and_origin_observation(int pid,const
  errno=0;
  int info_known=proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&info,sizeof(info))==sizeof(info);
  int info_errno=info_known?0:errno;
- int has_token=token[0]?environment_ownership(pid,token):-1;
+ int has_token=token[0]?environment_ownership(pid,token,bytes,limit):-1;
  errno=0;
  int after_known=proc_pidinfo(pid,DARWIN_PROCESS_UNIQUE_IDENTITY_FLAVOR,0,&after,sizeof(after))==sizeof(after);
  int after_errno=after_known?0:errno;
@@ -75,7 +73,11 @@ int main(int argc,char **argv) {
   printf("{\"queryProcessPid\":%d,\"processes\":[",getpid());
  }else printf("[");
  int entries=snapshot?count:argc-2;
- for(int index=0;index<entries;index++) {int pid=snapshot?pids[index]:atoi(argv[index+2]);if(pid>0)written=emit_coherent_native_process_generation_and_origin_observation(pid,argv[1],written,&complete);}
+ // 带执行标记的快照在同一次探针调用内复用缓冲，每行只解析本次 sysctl 返回的长度。
+ int limit_query[2]={CTL_KERN,KERN_ARGMAX},limit=0;size_t limit_size=sizeof(limit);char *bytes=NULL;
+ if(entries>0 && argv[1][0] && sysctl(limit_query,2,&limit,&limit_size,NULL,0)==0 && limit>0)bytes=malloc((size_t)limit);
+ for(int index=0;index<entries;index++) {int pid=snapshot?pids[index]:atoi(argv[index+2]);if(pid>0)written=emit_coherent_native_process_generation_and_origin_observation(pid,argv[1],written,&complete,bytes,(size_t)limit);}
+ free(bytes);
  if(snapshot){printf("],\"snapshotComplete\":%s}\n",complete?"true":"false");free(pids);}else printf("]\n");
  return 0;
 }

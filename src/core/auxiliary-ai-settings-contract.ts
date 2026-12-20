@@ -8,6 +8,7 @@ export const auxiliaryAiPurposes = [
 	"task_lookup_candidate_explanation",
 	"task_lookup_conversation",
 	"task_indexing_support_relation_analysis",
+	"mainline_train_failure_assessment",
 	"backlog_task_start_readiness_assessment",
 	"independent_task_creation_draft_generation",
 	"notification_assessment",

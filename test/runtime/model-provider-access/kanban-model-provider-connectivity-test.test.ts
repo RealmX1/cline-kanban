@@ -35,8 +35,8 @@ vi.mock("../../../src/model-provider-access/model-provider-usage-record", () => 
 }));
 
 // 假 key：只用于断言它不会出现在响应、usage 记录或错误文案中。
-const FAKE_API_KEY = "sk-fake-connectivity-probe-key-a1b2";
-const UPSTREAM_SECRET_ECHO = "sk-SHOULD_NOT_LEAK-upstream-echo";
+const FAKE_API_KEY = "demo-provider-a1b2";
+const UPSTREAM_SECRET_ECHO = "demo-upstream-echo";
 
 let storage: ReturnType<typeof createTempDir>;
 beforeEach(() => {
@@ -541,6 +541,7 @@ describe("testKanbanModelProviderConnection", () => {
 		"task_lookup_candidate_explanation",
 		"task_lookup_conversation",
 		"task_indexing_support_relation_analysis",
+		"mainline_train_failure_assessment",
 		"backlog_task_start_readiness_assessment",
 		"independent_task_creation_draft_generation",
 		"notification_assessment",

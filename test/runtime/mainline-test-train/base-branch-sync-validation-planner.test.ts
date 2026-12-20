@@ -1,10 +1,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseLaunchdCliArgs } from "../../../scripts/install-mainline-test-train-launchd";
-import { parsePlannerCliArgs } from "../../../scripts/plan-base-branch-sync-validation";
+import { inlineValidationWait, parsePlannerCliArgs } from "../../../scripts/plan-base-branch-sync-validation";
 import { parseTier1ContractGateArgs } from "../../../scripts/run-sync-tier1-with-contract-guards";
 import {
 	type AffectedChecksJsonPlanInput,
@@ -26,10 +25,18 @@ import {
 	resolveWebUiRuntimeSharedDependencyGraph,
 	type TrainProducerReadinessObservation,
 } from "../../../src/mainline-test-train/base-branch-sync-validation-planner";
+import { monitorAiTriageAndAttributionReportSchema } from "../../../src/mainline-test-train/mainline-failure-triage-and-attribution";
+import { deriveMainlineHealthAssessment } from "../../../src/mainline-test-train/mainline-test-train-health-and-reverify";
 import type {
 	MainlineTrainRunRecord,
 	PlatformGreenWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { mainlineTrainStageNameSchema } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import {
+	captureFailureExecution,
+	evaluateTrainFailure,
+	matchesFailureDecision,
+} from "../../../src/mainline-test-train/train-failure-assessment";
 
 const BASE_COMMIT = "1111111111111111111111111111111111111111";
 const HEAD_COMMIT = "2222222222222222222222222222222222222222";
@@ -517,6 +524,21 @@ describe("base-branch-sync-validation-planner", () => {
 		expect(badTimestamp.route).toBe("inline_full_before_handback");
 		expect(badTimestamp.dimensions.dimension1TrainOperational.status).toBe("stale_train_watermark");
 
+		const oldWatermark = makeWatermark({ lastGreenCommitSha: HEAD_COMMIT_2, verifiedAtIso: "2025-01-01T00:00:00Z" });
+		for (const ancestryIntact of [true, false]) {
+			const mainlineHealth = deriveMainlineHealthAssessment({
+				currentBaseCommitSha: BASE_COMMIT,
+				currentBaseTreeOid: TREE_OID,
+				watermark: oldWatermark,
+				latestRun: null,
+				pendingCoverage: { ancestryIntact, pendingCommitCount: 1, pendingCommitShasPreview: [BASE_COMMIT] },
+			});
+			const old = planBaseBranchSyncValidation({
+				...commonBase,
+				trainReadiness: makeReadiness({ watermark: oldWatermark, mainlineHealth }),
+			});
+			expect(old.route).toBe(ancestryIntact ? "defer_heavy_to_train" : "inline_full_before_handback");
+		}
 		// 4) fixedBaseCommitSha 为 null -> fail-closed
 		const unresolvedBase = planBaseBranchSyncValidation({
 			...commonBase,
@@ -529,14 +551,306 @@ describe("base-branch-sync-validation-planner", () => {
 		expect(unresolvedBase.route).toBe("inline_full_before_handback");
 		expect(unresolvedBase.dimensions.dimension1TrainOperational.status).toBe("candidate_base_unresolved");
 
-		// 5) 列车红灯在 --allow-defer-when-train-red 时允许覆盖
+		// 5) 缺少严格 0/2 证据时，显式标志也不能覆盖列车红灯
 		const redOverridden = planBaseBranchSyncValidation({
 			...commonBase,
 			trainReadiness: makeReadiness({ latestRun: makeFailedRun(), allowDeferWhenTrainRed: true }),
 		});
-		expect(redOverridden.route).toBe("defer_heavy_to_train");
+		expect(redOverridden.route).toBe("inline_full_before_handback");
+		const interrupted = planBaseBranchSyncValidation({
+			...commonBase,
+			trainReadiness: makeReadiness({ latestRun: makeFailedRun({ status: "aborted" }) }),
+		});
+		expect(interrupted.route).toBe("defer_heavy_to_train");
+		for (const trainOutage of ["stalled", "integrity", "environment_blocked"] as const) {
+			const blocked = planBaseBranchSyncValidation({
+				...commonBase,
+				trainReadiness: makeReadiness({ trainOutage }),
+			});
+			expect(blocked.route).toBe("inline_full_before_handback");
+			expect(blocked.dimensions.dimension1TrainOperational.status).toBe("train_unavailable");
+		}
 	});
 
+	it("停摆时独立全量也缺工具才输出无可执行计划的等待态", () => {
+		const missing = [{ tool: "tmux" as const, reason: "not found" }];
+		expect(inlineValidationWait("defer_heavy_to_train", missing)).toBeNull();
+		expect(inlineValidationWait("inline_full_before_handback", [])).toBeNull();
+		expect(inlineValidationWait("inline_full_before_handback", missing, 1000)).toMatchObject({
+			route: "waiting_for_environment",
+			validationPlan: null,
+			retryAfterMs: 301000,
+			missingTools: ["tmux"],
+		});
+	});
+	it("限时采纳仅生成候选绑定与未截断范围预览，外部联调前保留 v1", async () => {
+		const testFile = "test/runtime/notification-speech-technical-text-to-spoken-form.test.ts";
+		const stageNames = mainlineTrainStageNameSchema.options;
+		const run = makeFailedRun({
+			targetCommitSha: BASE_COMMIT,
+			failingTestFiles: [testFile],
+			stages: stageNames.map((stage) => ({
+				stage,
+				status: stage === "root-tests" ? "failed" : "passed",
+				durationMs: 10,
+				exitCode: stage === "root-tests" ? 1 : 0,
+				receiptPath: null,
+				failingTestFiles: stage === "root-tests" ? [testFile] : [],
+				errorSummary: "do-not-forward-logs",
+			})),
+		});
+		const report = monitorAiTriageAndAttributionReportSchema.parse({
+			schemaVersion: 1,
+			runId: run.runId,
+			targetCommitSha: BASE_COMMIT,
+			previousWatermarkCommitSha: BASE_COMMIT,
+			batchedCommitShas: run.batchedCommitShas,
+			isolationTriages: [
+				{
+					testFile,
+					wasParallelIntegrationTest: false,
+					isolatedRunCount: 2,
+					isolatedFailureCount: 2,
+					verdict: "deterministic_regression",
+					suggestMoveToSerialList: false,
+					sampleErrorExcerpt: "private-failure-log",
+				},
+			],
+			firstBadCommitSha: null,
+			bisectSteps: [],
+			attribution: null,
+			failureCategory: "flake_or_cross_file_pollution",
+			remediationAction: "escalate_to_user",
+			remediationReason: "需要隔离",
+			taskMessageDispatchPlan: null,
+			createdAtIso: run.concludedAtIso,
+		});
+		const advice = {
+			severity: "warning",
+			reason: "发现复现失败",
+			followup: "独立修复",
+			recommendation: "accept_disjoint",
+			evidenceReferences: ["test-0"],
+		} as const;
+		const request = vi.fn(async () => ({ ...advice, evidenceReferences: ["test-0"] }));
+		const options = {
+			repositoryPath: "/tmp/repo",
+			runRecord: run,
+			completeCoverage: true,
+			webEnvironmentKeySha256: SHA256_B,
+			report,
+			request,
+		};
+		expect((await evaluateTrainFailure({ ...options, completeCoverage: false })).decision).toBeNull();
+		expect((await evaluateTrainFailure({ ...options, report: null })).decision).toBeNull();
+		expect(
+			(await evaluateTrainFailure({ ...options, runRecord: { ...run, status: "aborted" } })).decision,
+		).toBeNull();
+		for (const protectedFile of [
+			"test/runtime/model-provider-access/task-assistance-provider-diagnostic-redaction.test.ts",
+			"test/runtime/workspace/path-sandbox.test.ts",
+		]) {
+			const protectedRun = {
+				...run,
+				failingTestFiles: [protectedFile],
+				stages: run.stages.map((stage) =>
+					stage.stage === "root-tests" ? { ...stage, failingTestFiles: [protectedFile] } : stage,
+				),
+			};
+			const protectedReport = {
+				...report,
+				isolationTriages: report.isolationTriages.map((item) => ({ ...item, testFile: protectedFile })),
+			};
+			expect(
+				await evaluateTrainFailure({ ...options, runRecord: protectedRun, report: protectedReport }),
+			).toMatchObject({ severity: "critical", decision: null });
+		}
+		expect(request).not.toHaveBeenCalled();
+		const ordinaryFile = "test/runtime/new-unclassified.test.ts";
+		const ordinary = await evaluateTrainFailure({
+			...options,
+			runRecord: {
+				...run,
+				failingTestFiles: [ordinaryFile],
+				stages: run.stages.map((stage) =>
+					stage.stage === "root-tests" ? { ...stage, failingTestFiles: [ordinaryFile] } : stage,
+				),
+			},
+			report: {
+				...report,
+				isolationTriages: report.isolationTriages.map((item) => ({ ...item, testFile: ordinaryFile })),
+			},
+		});
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(ordinary).toMatchObject({
+			severity: "error",
+			reason: advice.reason,
+			followup: advice.followup,
+			decision: null,
+		});
+		request.mockClear();
+		const { decision } = await evaluateTrainFailure(options);
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(request.mock.calls)).not.toMatch(/private-failure-log|do-not-forward-logs/u);
+		if (!decision) throw Error("缺少限时建议");
+		expect(decision.severity).toBe("error");
+		const peerRun = { ...run, runId: "train-peer-2", gitCommonDirectory: "/other/repo/.git" };
+		const peerReport = { ...report, runId: peerRun.runId };
+		const peer = await evaluateTrainFailure({ ...options, runRecord: peerRun, report: peerReport });
+		expect(peer.decision?.failureFingerprint).toBe(decision.failureFingerprint);
+		const execution = captureFailureExecution(options, report);
+		const peerExecution = captureFailureExecution({ ...options, runRecord: peerRun }, peerReport);
+		expect(matchesFailureDecision(peerRun, peerReport, decision, peerExecution)).toBe(true);
+		expect(matchesFailureDecision(peerRun, peerReport, decision, execution)).toBe(false);
+		const otherWebOptions = { ...options, webEnvironmentKeySha256: SHA256_A };
+		const otherWeb = await evaluateTrainFailure(otherWebOptions);
+		if (!otherWeb.decision) throw Error("缺少另一环境签发的建议");
+		expect(matchesFailureDecision(peerRun, peerReport, otherWeb.decision, peerExecution)).toBe(false);
+		expect(
+			matchesFailureDecision(run, report, otherWeb.decision, captureFailureExecution(otherWebOptions, report)),
+		).toBe(true);
+		expect(captureFailureExecution({ ...options, completeCoverage: false }, report)).toBeNull();
+		expect(
+			matchesFailureDecision(peerRun, peerReport, { ...decision, webEnvironmentKeySha256: SHA256_A }, peerExecution),
+		).toBe(false);
+		expect(
+			matchesFailureDecision(
+				peerRun,
+				{
+					...peerReport,
+					isolationTriages: peerReport.isolationTriages.map((item) => ({
+						...item,
+						isolatedFailureCount: 1,
+						verdict: "intermittent_flake",
+					})),
+				},
+				decision,
+				peerExecution,
+			),
+		).toBe(false);
+		expect(matchesFailureDecision(run, report, decision, execution)).toBe(true);
+		expect(matchesFailureDecision(run, report, { ...decision, failureFingerprint: SHA256_A }, execution)).toBe(false);
+		expect((await evaluateTrainFailure({ ...options, request: async () => null })).decision).toBeNull();
+		expect(
+			(
+				await evaluateTrainFailure({
+					...options,
+					request: async () => ({ ...advice, evidenceReferences: ["wrong"] }),
+				})
+			).decision,
+		).toBeNull();
+		const base = {
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			npmExecutablePath: "/opt/node22/bin/npm",
+			trainReadiness: makeReadiness({
+				latestRun: run,
+				nowMs: decision.issuedAtMs,
+				verifiedConditionalDecision: decision,
+				latestTriageReport: report,
+				latestFailureExecution: execution,
+			}),
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["docs/notes.md"],
+				truncatedPrecommitOverflowFiles: ["test/runtime/extra.test.ts"],
+			}),
+		};
+		const result = planBaseBranchSyncValidation(base);
+		expect(
+			planBaseBranchSyncValidation({
+				...base,
+				trainReadiness: {
+					...base.trainReadiness,
+					latestRun: peerRun,
+					latestFailureExecution: peerExecution,
+					latestTriageReport: peerReport,
+				},
+			}).conditionalValidationPreview,
+		).toEqual(result.conditionalValidationPreview);
+		expect(
+			planBaseBranchSyncValidation({
+				...base,
+				trainReadiness: {
+					...base.trainReadiness,
+					latestRun: null,
+					verifiedConditionalDecision: {
+						...decision,
+						failedTestFiles: ["test/runtime/workspace/path-sandbox.test.ts"],
+					},
+				},
+			}).conditionalValidationPreview,
+		).toBeUndefined();
+		const incompleteRuns: MainlineTrainRunRecord[] = [
+			{ ...run, status: "aborted" },
+			{ ...run, stages: run.stages.slice(0, -1) },
+			{
+				...run,
+				stages: run.stages.map((stage) => (stage.stage === "root-tests" ? { ...stage, exitCode: 143 } : stage)),
+			},
+			{
+				...run,
+				stages: run.stages.map((stage) =>
+					stage.stage === "packaged-browser-acceptance" ? { ...stage, status: "skipped" } : stage,
+				),
+			},
+			...run.stages
+				.filter((stage) => stage.stage !== "root-tests")
+				.map((failing) => ({
+					...run,
+					stages: run.stages.map((stage) =>
+						stage === failing ? { ...stage, status: "failed" as const, exitCode: 1 } : stage,
+					),
+				})),
+		];
+		for (const latestRun of incompleteRuns) {
+			expect(
+				planBaseBranchSyncValidation({ ...base, trainReadiness: { ...base.trainReadiness, latestRun } })
+					.conditionalValidationPreview,
+			).toBeUndefined();
+		}
+		for (const invalid of [
+			{ latestFailureExecution: null },
+			{ latestFailureExecution: peerExecution },
+			{ latestTriageReport: null },
+			{ latestTriageReport: peerReport },
+			{
+				latestTriageReport: {
+					...report,
+					isolationTriages: report.isolationTriages.map((item) => ({ ...item, hadInfraOrSignalFailure: true })),
+				},
+			},
+			{ verifiedConditionalDecision: otherWeb.decision },
+		]) {
+			expect(
+				planBaseBranchSyncValidation({ ...base, trainReadiness: { ...base.trainReadiness, ...invalid } })
+					.conditionalValidationPreview,
+			).toBeUndefined();
+		}
+		expect(result.route).toBe("inline_full_before_handback");
+		expect(result.validationPlan.schemaVersion).toBe(1);
+		expect(result.validationPlan).not.toHaveProperty("preLandMainlineHealthGate");
+		expect(result.conditionalValidationPreview?.preLandMainlineHealthGate.requiredAffectedTests).toContain(
+			"test/runtime/extra.test.ts",
+		);
+		for (const change of [
+			{ requireFull: true },
+			{ highSemanticConflict: true },
+			{ candidateBinding: { ...base.candidateBinding, worktreeDirty: true } },
+			{ trainReadiness: { ...base.trainReadiness, nowMs: decision.expiresAtMs } },
+			{ trainReadiness: { ...base.trainReadiness, verifiedConditionalDecision: { ...decision, revoked: true } } },
+			{ affectedPlan: { ...base.affectedPlan, truncatedIntegrationOverflowFiles: [testFile] } },
+			{ affectedPlan: { ...base.affectedPlan, changedFiles: ["unmapped.data"] } },
+		])
+			expect(planBaseBranchSyncValidation({ ...base, ...change }).conditionalValidationPreview).toBeUndefined();
+	});
 	it("维度 5 与 CLI 严格参数校验：跨平台路径回落，未知参数/缺值抛错，--help 正常解析", () => {
 		const platformGap = planBaseBranchSyncValidation({
 			policy: REAL_POLICY,
@@ -714,10 +1028,10 @@ describe("base-branch-sync-validation-planner", () => {
 		});
 		const resolvedPartial = resolveIdleDispatchPolicy(partialPolicy);
 		expect(resolvedPartial.enabled).toBe(true);
-		expect(resolvedPartial.maxRunningTasks).toBe(1);
-		expect(resolvedPartial.minCpuIdlePercent).toBe(75);
+		expect(resolvedPartial).not.toHaveProperty("maxRunningTasks");
+		expect(resolvedPartial).not.toHaveProperty("minCpuIdlePercent");
 		expect(resolvedPartial.launchdStartIntervalSeconds).toBe(180);
-		expect(resolvedPartial.maxNormalizedLoad1m).toBe(DEFAULT_IDLE_DISPATCH_POLICY.maxNormalizedLoad1m);
+		expect(resolvedPartial).not.toHaveProperty("maxNormalizedLoad1m");
 
 		const emptyDir = mkdtempSync(join(tmpdir(), "idle-policy-missing-"));
 		tempDirs.push(emptyDir);
@@ -737,7 +1051,7 @@ describe("base-branch-sync-validation-planner", () => {
 			JSON.stringify({
 				schemaVersion: 1,
 				enabled: true,
-				idleDispatchPolicy: { enabled: false, maxNormalizedLoad1m: -1 },
+				idleDispatchPolicy: { enabled: false, launchdStartIntervalSeconds: -1 },
 			}),
 			"utf8",
 		);

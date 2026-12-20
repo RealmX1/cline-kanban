@@ -115,7 +115,19 @@ async function verifyPublicationApproval(path: string, approval: string, signatu
 	}
 }
 
-async function syncLocked(path: string, ref: string, action: SyncAction, confirmed?: string) {
+/**
+ * 候选即将公开前的最后一道检查：返回拒绝的原因，或 null 放行。
+ * 它跑在主线锁里，调用方必须自己限时，出错时返回 null。
+ */
+export type PublicationRefusalCheck = () => Promise<string | null>;
+
+async function syncLocked(
+	path: string,
+	ref: string,
+	action: SyncAction,
+	confirmed?: string,
+	refusePublication?: PublicationRefusalCheck,
+) {
 	const occupied = await describeIndependentBackupRouteOccupancy(path);
 	if (occupied) throw new Error(occupied);
 	const branch = await runGit(path, ["symbolic-ref", "-q", "HEAD"]);
@@ -177,6 +189,8 @@ async function syncLocked(path: string, ref: string, action: SyncAction, confirm
 	const approval = publicationDigest(ref, base, candidate);
 	const approvalMode = await publicationApprovalMode(path);
 	if (action.mode === "prepare") {
+		const refusal = await refusePublication?.();
+		if (refusal) throw new Error(refusal);
 		await advanceHeadToIntegratedCandidate(path, head, candidate);
 		if (await git(path, ["status", "--porcelain=v1"]))
 			throw new Error("已保留修改。请先处理工作树改动，再验证并交回。");
@@ -200,6 +214,8 @@ async function syncLocked(path: string, ref: string, action: SyncAction, confirm
 		(await git(path, ["status", "--porcelain=v1"]))
 	)
 		throw new Error("交回期间项目、工作树或候选发生变化。");
+	const refusal = await refusePublication?.();
+	if (refusal) throw new Error(refusal);
 	const { url } = await publicDestination(path, ref);
 	// 租约只用于 CAS，前面已用不可变对象证明 base 是 candidate 的祖先。
 	const pushed = await runGit(
@@ -250,6 +266,7 @@ export async function syncTask(
 		approval: string;
 		gitDirectoryHash: string;
 	}) => Promise<boolean>,
+	refusePublication?: PublicationRefusalCheck,
 ) {
 	const ref = await publicMainRef(path);
 	if (!ref) throw new Error("当前项目未启用 Public-first v1。");
@@ -257,7 +274,8 @@ export async function syncTask(
 		const deadline = Date.now() + (confirmed ? 60_000 : 0);
 		do {
 			const lock = await tryAcquireBaseRefLock({ repoPath: path, baseRef: "main", ownerLabel: "public-first" });
-			if (lock.acquired) return syncLocked(path, ref, action, confirmed).finally(() => lock.lock.release());
+			if (lock.acquired)
+				return syncLocked(path, ref, action, confirmed, refusePublication).finally(() => lock.lock.release());
 			if (Date.now() >= deadline) throw new Error("主线操作进行中，请稍后重试。");
 			await delay(1000);
 		} while (Date.now() < deadline);

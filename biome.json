@@ -127,6 +127,30 @@
 			}
 		},
 		{
+			"includes": ["src/user-intent-records/**/*.ts", "!src/user-intent-records/kanban-host-access.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["@clinebot/*", "@clinebot/*/**"],
+										"message": "Cline SDK 已退役，禁止重新引入其依赖。"
+									},
+									{
+										"group": ["../**", "!../state", "!../state/runtime-home-path"],
+										"message": "原话与决定模块只经 kanban-host-access.ts 读看板，其余文件不直接引用看板的模块（hook 入口用到的 state/runtime-home-path 除外）。"
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
 			"includes": ["src/commands/quota-observer.ts"],
 			"linter": {
 				"rules": {
@@ -162,6 +186,7 @@
 		},
 		{
 			"includes": [
+				"src/peer-kanban-instance-access/outbound-task-*.ts",
 				"src/prompts/**/*.ts",
 				"src/terminal/agent-session-adapters.ts",
 				"src/terminal/kanban-pty-child-process-terminal-environment.ts",

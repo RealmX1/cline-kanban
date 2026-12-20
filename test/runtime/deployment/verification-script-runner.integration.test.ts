@@ -3,10 +3,14 @@ import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
 
+import type { RuntimePostDeployVerificationRun } from "../../../src/core/api-contract";
 import { ensureVerificationAssetsDir } from "../../../src/deployment/verification-assets";
-import { readVerificationExecutionAttempt } from "../../../src/deployment/verification-execution-attempt-store";
+import {
+	readVerificationExecutionAttempt,
+	verificationExecutionAttemptDirectory,
+} from "../../../src/deployment/verification-execution-attempt-store";
 import {
 	readVerificationExecutionTerminalRun,
 	readVerificationSupervisorProgress,
@@ -15,13 +19,16 @@ import {
 import { LockedFileSystem } from "../../../src/fs/locked-file-system";
 import { prepareDarwinProcessOriginalParentGenerationProbe } from "../../../src/task-command-execution/darwin-process-original-parent-generation-probe";
 import { readProcessIdentity } from "../../../src/task-command-execution/task-command-execution-supervisor";
+import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { createTempDir } from "../../utilities/temp-dir";
 import { cleanupIsolatedVerificationExecutionAttempts } from "./verification-execution-isolated-runtime-fixture";
 
-describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
+// 最长链为脚本 30s + RPC 5s + 终态补证 120s，另留准备与清理余量。
+describe.sequential("verification-script-runner", { timeout: 180_000 }, () => {
 	let precompiledProbeSandbox: ReturnType<typeof createTempDir> | null = null;
 	let precompiledProbeDirectoryPath: string | null = null;
 	let sandbox: ReturnType<typeof createTempDir>;
+	let descendantCleanup: (() => Promise<void>) | undefined;
 	let previousHome: string | undefined;
 	let previousUserProfile: string | undefined;
 
@@ -69,19 +76,27 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 	});
 
 	afterEach(async () => {
-		await cleanupIsolatedVerificationExecutionAttempts();
-		if (previousHome === undefined) {
-			delete process.env.HOME;
-		} else {
-			process.env.HOME = previousHome;
+		try {
+			try {
+				await cleanupIsolatedVerificationExecutionAttempts();
+			} finally {
+				await descendantCleanup?.();
+			}
+		} finally {
+			descendantCleanup = undefined;
+			if (previousHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = previousHome;
+			}
+			if (previousUserProfile === undefined) {
+				delete process.env.USERPROFILE;
+			} else {
+				process.env.USERPROFILE = previousUserProfile;
+			}
+			vi.unstubAllEnvs();
+			sandbox.cleanup();
 		}
-		if (previousUserProfile === undefined) {
-			delete process.env.USERPROFILE;
-		} else {
-			process.env.USERPROFILE = previousUserProfile;
-		}
-		vi.unstubAllEnvs();
-		sandbox.cleanup();
 	});
 
 	const FIXED_START = "2026-06-01T00:00:00.000Z";
@@ -92,65 +107,154 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 		writeFileSync(join(dir, filename), contents, "utf8");
 	}
 
-	async function waitForDescendantWritesAndOutcome(
-		descendantWritesPath: string,
-		pendingOutcome: ReturnType<typeof runVerificationScript>,
-	) {
-		const [readiness, outcome] = await Promise.allSettled([
-			vi.waitFor(() => expect(existsSync(descendantWritesPath)).toBe(true), { timeout: 25_000 }),
-			pendingOutcome,
-		]);
-		if (outcome.status === "rejected") throw outcome.reason;
-		if (readiness.status === "rejected") {
-			throw new Error(`后代未写入；outcome=${JSON.stringify(outcome.value)}`, { cause: readiness.reason });
+	// 直接读原件以保留查询失败诊断。公共进度 schema 会剔除这些字段。
+	function describeProgress(attemptId: string | undefined) {
+		if (!attemptId) return "尚未收到脚本执行回执";
+		try {
+			const path = join(verificationExecutionAttemptDirectory(attemptId), `supervisor-progress-${attemptId}.json`);
+			const {
+				launchNonce,
+				status,
+				timedOut,
+				returncode,
+				signal,
+				unprovenOwnershipProcesses,
+				postScriptOwnershipRecoveryBudget,
+				nativeQueryFailureObservations,
+			} = JSON.parse(readFileSync(path, "utf8"));
+			return JSON.stringify({
+				attemptId,
+				launchNonce,
+				status,
+				timedOut,
+				returncode,
+				signal,
+				unprovenOwnershipProcesses,
+				postScriptOwnershipRecoveryBudget,
+				nativeQueryFailureObservations,
+			});
+		} catch (error) {
+			return `attempt ${attemptId} 进度不可读，${String(error)}`;
 		}
-		return outcome.value;
 	}
 
-	async function confirmTimedOutAfterOutcome(outcome: Awaited<ReturnType<typeof runVerificationScript>>) {
-		if (outcome.status === "running") {
+	async function runAndConfirm(
+		context: TestContext,
+		verificationId: string,
+		script: Parameters<typeof runVerificationScript>[0]["script"],
+		expected: "passed" | "failed" | "timed_out",
+		descendantWritesPath?: string,
+	) {
+		let attemptId: string | undefined;
+		let stopped = false;
+		const diagnostics = { describeLastObservedStateForFailureMessage: () => describeProgress(attemptId) };
+		async function observe() {
+			const outcome = await runVerificationScript({
+				verificationId,
+				script,
+				startedAtIso: FIXED_START,
+				finishedAtIsoProvider: () => FIXED_FINISH,
+			});
+			attemptId = outcome.verificationExecutionAttemptId;
+			if (outcome.status !== "running") {
+				expect(outcome.status, describeProgress(attemptId)).toBe(expected);
+				return outcome;
+			}
 			expect(outcome.recoveryObservation?.reason).toBe("awaiting_exit_confirmation");
-			const attemptId = outcome.verificationExecutionAttemptId;
 			if (!attemptId) throw new Error("running 结果缺少 attempt ID");
 			const attempt = await readVerificationExecutionAttempt(attemptId);
-			await vi.waitFor(
-				async () => {
-					const progress = await readVerificationSupervisorProgress(attempt);
-					expect(progress?.status).toBe("cancelled");
-					expect(progress?.timedOut).toBe(true);
+			expect(attempt.verificationExecutionAttemptId).toBe(attemptId);
+			expect(attempt.verificationId).toBe(verificationId);
+			expect(attempt.postDeployVerificationTaskInstanceId).toBe(outcome.postDeployVerificationTaskInstanceId);
+			const receipt: { run?: RuntimePostDeployVerificationRun | null } = {};
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: `验证脚本同一次执行 ${attemptId} 的终结回执`,
+					softDeadlineMsExpectedOnUncontendedHost: 30_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 120_000,
 				},
-				{ timeout: 30_000 },
+				async () => {
+					if (stopped) throw new Error("后代就绪等待已失败");
+					receipt.run = await readVerificationExecutionTerminalRun(
+						await readVerificationExecutionAttempt(attempt.verificationExecutionAttemptId),
+						() => FIXED_FINISH,
+					);
+					return receipt.run !== null;
+				},
+				diagnostics,
 			);
-			const terminal = await readVerificationExecutionTerminalRun(
-				await readVerificationExecutionAttempt(attemptId),
-				() => FIXED_FINISH,
-			);
-			expect(terminal?.status).toBe("timed_out");
-		} else {
-			expect(outcome.status).toBe("timed_out");
+			const { run } = receipt;
+			if (!run) throw new Error("缺少终结回执");
+			expect(run.status, describeProgress(attemptId)).toBe(expected);
+			expect(run.verificationExecutionAttemptId).toBe(attemptId);
+			if (expected === "timed_out") {
+				expect(await readVerificationSupervisorProgress(attempt)).toMatchObject({
+					status: "cancelled",
+					timedOut: true,
+				});
+			}
+			return run;
+		}
+		if (!descendantWritesPath) return observe();
+		// 任一侧失败即中止另一侧轮询，等在途观察结束后才能恢复 HOME 并清理测试目录。
+		const observation = observe().finally(() => {
+			stopped = true;
+		});
+		const readiness = waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "验证脚本后代首次写入",
+				softDeadlineMsExpectedOnUncontendedHost: 25_000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 100_000,
+			},
+			() => {
+				if (existsSync(descendantWritesPath)) return true;
+				if (stopped) throw new Error(`验证执行已终结但后代未写入，${describeProgress(attemptId)}`);
+				return false;
+			},
+			diagnostics,
+		);
+		try {
+			const [outcome] = await Promise.all([observation, readiness]);
+			return outcome;
+		} catch (error) {
+			stopped = true;
+			await Promise.allSettled([observation, readiness]);
+			throw error;
 		}
 	}
 
-	async function confirmDescendantStoppedAfterOutcome(
-		outcome: Awaited<ReturnType<typeof runVerificationScript>>,
-		descendantPidPath: string,
-	) {
-		await confirmTimedOutAfterOutcome(outcome);
+	async function confirmDescendantStopped(descendantPidPath: string) {
 		const descendantPid = Number(readFileSync(descendantPidPath, "utf8"));
 		expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
 		expect(await readProcessIdentity(descendantPid)).toBeNull();
 	}
 
-	it("exit 0 → passed，捕获 stdout，注入 KANBAN_VERIFICATION_ID", async () => {
+	async function cleanupDescendant(descendantPidPath: string, descendantWritesPath: string) {
+		if (!existsSync(descendantPidPath)) return;
+		const pid = Number(readFileSync(descendantPidPath, "utf8"));
+		if (!Number.isSafeInteger(pid) || pid <= 0) return;
+		// PID 可能已复用，只清理命令行仍指向本次隔离写入路径的后代。
+		if ((await readProcessIdentity(pid))?.startAndCommand.includes(descendantWritesPath)) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+			}
+		}
+	}
+
+	it("exit 0 → passed，捕获 stdout，注入 KANBAN_VERIFICATION_ID", async (context) => {
 		const verificationId = randomUUID();
 		await writeScript(verificationId, "run.sh", 'echo "hello from $KANBAN_VERIFICATION_ID"\nexit 0\n');
 
-		const outcome = await runVerificationScript({
+		const outcome = await runAndConfirm(
+			context,
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
-			startedAtIso: FIXED_START,
-			finishedAtIsoProvider: () => FIXED_FINISH,
-		});
+			{ entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
+			"passed",
+		);
 
 		expect(outcome.status).toBe("passed");
 		expect(outcome.exitCode).toBe(0);
@@ -159,23 +263,23 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 		expect(outcome.finishedAtIso).toBe(FIXED_FINISH);
 	});
 
-	it("exit 非 0 → failed，捕获 stderr", async () => {
+	it("exit 非 0 → failed，捕获 stderr", async (context) => {
 		const verificationId = randomUUID();
 		await writeScript(verificationId, "run.sh", 'echo "boom" 1>&2\nexit 3\n');
 
-		const outcome = await runVerificationScript({
+		const outcome = await runAndConfirm(
+			context,
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
-			startedAtIso: FIXED_START,
-			finishedAtIsoProvider: () => FIXED_FINISH,
-		});
+			{ entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
+			"failed",
+		);
 
 		expect(outcome.status).toBe("failed");
 		expect(outcome.exitCode).toBe(3);
 		expect(outcome.outputExcerpt).toContain("boom");
 	});
 
-	it("超过 timeout → timed_out", async () => {
+	it("超过 timeout → timed_out", async (context) => {
 		const verificationId = randomUUID();
 		const scriptStartedPath = join(sandbox.path, "short-timeout-script-started.txt");
 		await writeScript(
@@ -184,18 +288,17 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 			`require('node:fs').writeFileSync(${JSON.stringify(scriptStartedPath)},'started');setInterval(()=>{},1000)`,
 		);
 
-		const outcome = await runVerificationScript({
+		await runAndConfirm(
+			context,
 			verificationId,
-			script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
-			startedAtIso: FIXED_START,
-			finishedAtIsoProvider: () => FIXED_FINISH,
-		});
+			{ entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
+			"timed_out",
+		);
 
-		await confirmTimedOutAfterOutcome(outcome);
 		expect(readFileSync(scriptStartedPath, "utf8")).toBe("started");
 	});
 
-	it("超时返回前确认孙进程停止写入", async () => {
+	it("超时返回前确认孙进程停止写入", async (context) => {
 		const verificationId = randomUUID();
 		const descendantPidPath = join(sandbox.path, "verification-descendant-pid.txt");
 		const descendantWritesPath = join(sandbox.path, "verification-descendant-writes.txt");
@@ -205,30 +308,21 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 			"run.js",
 			`const child=require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendantSource)}],{stdio:'ignore'});require('node:fs').writeFileSync(${JSON.stringify(descendantPidPath)},String(child.pid));setInterval(()=>{},1000)`,
 		);
-		try {
-			const pendingOutcome = runVerificationScript({
-				verificationId,
-				script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
-				startedAtIso: FIXED_START,
-				finishedAtIsoProvider: () => FIXED_FINISH,
-			});
-			const outcome = await waitForDescendantWritesAndOutcome(descendantWritesPath, pendingOutcome);
-			await confirmDescendantStoppedAfterOutcome(outcome, descendantPidPath);
-			const writesAfterConfirmedExit = readFileSync(descendantWritesPath, "utf8");
-			await delay(200);
-			expect(readFileSync(descendantWritesPath, "utf8")).toBe(writesAfterConfirmedExit);
-		} finally {
-			if (existsSync(descendantPidPath)) {
-				try {
-					process.kill(Number(readFileSync(descendantPidPath, "utf8")), "SIGKILL");
-				} catch {
-					// 孙进程已由监督者确认退出。
-				}
-			}
-		}
+		descendantCleanup = () => cleanupDescendant(descendantPidPath, descendantWritesPath);
+		await runAndConfirm(
+			context,
+			verificationId,
+			{ entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
+			"timed_out",
+			descendantWritesPath,
+		);
+		await confirmDescendantStopped(descendantPidPath);
+		const writesAfterConfirmedExit = readFileSync(descendantWritesPath, "utf8");
+		await delay(200);
+		expect(readFileSync(descendantWritesPath, "utf8")).toBe(writesAfterConfirmedExit);
 	});
 
-	it("快速双重脱组的孙进程在超时后停止写入", async () => {
+	it("快速双重脱组的孙进程在超时后停止写入", async (context) => {
 		const verificationId = randomUUID();
 		const descendantPidPath = join(sandbox.path, "detached-verification-descendant-pid.txt");
 		const descendantWritesPath = join(sandbox.path, "detached-verification-descendant-writes.txt");
@@ -239,40 +333,30 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 			"run.js",
 			`require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(intermediateSource)}],{detached:true,stdio:'ignore'}).unref()`,
 		);
-		try {
-			const pendingOutcome = runVerificationScript({
-				verificationId,
-				script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
-				startedAtIso: FIXED_START,
-				finishedAtIsoProvider: () => FIXED_FINISH,
-			});
-			// 两级脱组也包含进程冷启动；先观察目标后代，再核对超时后的停止写入。
-			const outcome = await waitForDescendantWritesAndOutcome(descendantWritesPath, pendingOutcome);
-			await confirmDescendantStoppedAfterOutcome(outcome, descendantPidPath);
-			const writesAfterConfirmedExit = readFileSync(descendantWritesPath, "utf8");
-			await delay(200);
-			expect(readFileSync(descendantWritesPath, "utf8")).toBe(writesAfterConfirmedExit);
-		} finally {
-			if (existsSync(descendantPidPath)) {
-				try {
-					process.kill(Number(readFileSync(descendantPidPath, "utf8")), "SIGKILL");
-				} catch {
-					/* 已确认退出。 */
-				}
-			}
-		}
+		descendantCleanup = () => cleanupDescendant(descendantPidPath, descendantWritesPath);
+		await runAndConfirm(
+			context,
+			verificationId,
+			{ entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
+			"timed_out",
+			descendantWritesPath,
+		);
+		await confirmDescendantStopped(descendantPidPath);
+		const writesAfterConfirmedExit = readFileSync(descendantWritesPath, "utf8");
+		await delay(200);
+		expect(readFileSync(descendantWritesPath, "utf8")).toBe(writesAfterConfirmedExit);
 	});
 
-	it("node 解释器运行 .js 入口", async () => {
+	it("node 解释器运行 .js 入口", async (context) => {
 		const verificationId = randomUUID();
 		await writeScript(verificationId, "run.js", 'console.log("from node"); process.exit(0);\n');
 
-		const outcome = await runVerificationScript({
+		const outcome = await runAndConfirm(
+			context,
 			verificationId,
-			script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 30_000 },
-			startedAtIso: FIXED_START,
-			finishedAtIsoProvider: () => FIXED_FINISH,
-		});
+			{ entrypoint: "run.js", interpreter: "node", timeoutMs: 30_000 },
+			"passed",
+		);
 
 		expect(outcome.status).toBe("passed");
 		expect(outcome.outputExcerpt).toContain("from node");
@@ -337,7 +421,7 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 		expect(existsSync(escapeMarkerPath)).toBe(false);
 	});
 
-	it("高输出脚本：运行期缓冲被裁剪，摘录仍保留尾部且总长有界", async () => {
+	it("高输出脚本：运行期缓冲被裁剪，摘录仍保留尾部且总长有界", async (context) => {
 		const verificationId = randomUUID();
 		// 输出远超运行期缓冲上限（2×4000），末尾输出一个可断言的哨兵行。
 		await writeScript(
@@ -346,12 +430,12 @@ describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 			'for i in $(seq 1 2000); do echo "line-$i-padding-padding-padding-padding"; done\necho "FINAL-TAIL-SENTINEL"\nexit 0\n',
 		);
 
-		const outcome = await runVerificationScript({
+		const outcome = await runAndConfirm(
+			context,
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
-			startedAtIso: FIXED_START,
-			finishedAtIsoProvider: () => FIXED_FINISH,
-		});
+			{ entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
+			"passed",
+		);
 
 		expect(outcome.status).toBe("passed");
 		expect(outcome.outputExcerpt).toContain("已截断");

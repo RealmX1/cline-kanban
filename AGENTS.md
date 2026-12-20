@@ -39,8 +39,8 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 ```
 
 - `npm test` 是 `test:guarded`（AST 策略 + mutation canary + 宿主并发闸门），**禁直接 `npx vitest`**。日常优先 `check:task` / `test:affected`；`KANBAN_TASK_ID` 会话默认拦无文件过滤的全量套件（确需全量用 `check:full`/`test:full`/`web:test:full`），RVF 审核席（`KANBAN_RVF_REVIEWER_SESSION=1`）硬禁全量。默认紧凑输出（`KANBAN_TEST_OUTPUT=compact`，查通过日志用 `full`）。web-ui：`npm run web:test` / `npm --prefix web-ui run e2e`；桌面壳：`npm --prefix packages/desktop run typecheck|test`。分档细则见 `test/README.md` 与 `docs/mainline-test-train-and-resource-gated-testing.md`。
-- **构建/装依赖前先查软链 realpath**：任务 worktree 可能将 `dist`、`web-ui/dist`、`node_modules` 软链到主仓。验证构建前须隔离两处 `dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`；装依赖前先移除 `node_modules` 软链（`npm ci` 会沿软链清空主仓）。
-- **主仓 `node_modules` 不随快进更新**：把改动 `package.json`/lockfile（根/`web-ui`/`packages/desktop`）的提交合进本机 main 的一方，随即在主仓跑增量 `npm install`（不用 `npm ci`）并核对 lockfile 未改写；同步 main 发现落后时有授权就去主仓补装，否则在任务目录独立安装并汇报。
+- **构建/装依赖前先查软链 realpath**：验证构建前须隔离 `dist`、`web-ui/dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。装依赖前逐层检查 `node_modules`、包级目录（含 `@scope`）、`.bin` 及其入口，先移除指向工作树外的软链（`npm install` 可沿链改写主仓依赖，`npm ci` 可清空主仓依赖）。
+- **主仓 `node_modules` 不随快进更新**：把改动 `package.json`/lockfile（根/`web-ui`/`packages/desktop`）的提交合进本机 main 的一方，随即在主仓跑增量 `npm install`（不用 `npm ci`）并核对 lockfile 未改写；同步 main 发现落后时有授权就去主仓补装，否则在任务目录独立安装并汇报。同版本号的 Git 依赖换 SHA 时，直接增量安装可能只更新隐藏锁文件、不换包内容，列车的依赖预检也认不出。须先确认安装授权与软链归属，将该包及其对应的 `.bin` 入口移至工作树外备份，再增量安装、核对锁文件与入口执行权限并复测，失败还原，通过后清理备份。
 - 测试隔离：真实 git 测试只经 `test/git-repository-mutation-safety/isolated-git-test-workspace-fixture.ts`；tmux 测试只经 `isolated-test-owned-tmux-server.ts`（禁 `kill-server`，派生 env 须清 `TMUX/TMUX_PANE`）；runtime 子进程在 `afterEach` 显式回收；计时/资源阈值按 `test/README.md` 用两档等待，不用宿主 CPU 争用放过失败。
 - pre-commit（husky）为纯静态：`biome check --staged`；涉 `test/` TS 跑 `test:policy`；涉根代码/配置跑 `typecheck`。
 
@@ -123,6 +123,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 | `docs/subscription-quota-observability-and-quota-blind-isolation.md` | 订阅配额预测、1.5–2× 抗噪滞回、单主去重、Webhook 与五层 Quota-Blind 隔离 |
 | `docs/post-deploy-verification-script-execution-attempt-supervision.md` | PDV 自动脚本 attempt 监督与无浏览器恢复 |
 | `docs/task-conversation-transcript-document-reader.md` / `docs/automatic-agent-failure-continuation.md` | 文档阅读持久转录、网络/容量自动续跑 |
+| `docs/user-utterances-and-decision-ledger.md` | 用户原话索引、决定编号与版本、派活依据、改口通知与提交部署前拦截（内容私密，不进提交） |
 | `docs/prompt-library-agent-input-focus-handoff.md` | Prompt/Command 填入聚焦与手机页签交接 |
 | `docs/agent-harness-kimi.md` / `docs/agent-harness-omp-acp.md` / `docs/agent-harness-cursor.md` | Kimi、OMP(ACP)、Cursor 接入差异与坑 |
 | `docs/runbooks/` / `docs/adr/` / `docs/post-mortems/` / `.plan/docs/` | 跨层 runbook、ADR、事故复盘与大型历史计划 |

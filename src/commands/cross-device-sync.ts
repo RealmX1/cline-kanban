@@ -46,6 +46,7 @@ import { readLocalInstanceIdentity } from "../cross-device-sync/train-integratio
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
 import { listWorkspaceIndexEntries } from "../state/workspace-state";
 import { KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
+import { resolvePublicationRefusalForTask } from "../user-intent-records/tool-call-gate-hook";
 import {
 	assertGitBackupTargetVisibilityAllowed,
 	inspectGitBackupRemoteVisibility,
@@ -139,9 +140,32 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					if (mode === "cancel" && options.candidate)
 						return syncTask(path, { mode, candidate: options.candidate });
 					if (mode === "absorb" || mode === "prepare") {
-						const prepared = await syncTask(path, { mode });
-						if (prepared.outcome !== "integrated" && prepared.outcome !== "absorbed") return prepared;
-						return refreshPublicationNotice(path, prepared);
+						// 拿主线锁之前先认出是哪张卡：认卡要问运行时、批量解析路径，没有时限，不能放进锁里。
+						// 认不出时不查：prepare 原来不要求绑定任务，这里不因此多一个失败原因；但在输出里说一声。
+						const preparing =
+							mode === "prepare"
+								? await resolvePublicationTask(path).catch((error: unknown) => ({
+										unidentified: error instanceof Error ? error.message : String(error),
+									}))
+								: null;
+						const preparingTask = preparing && "taskId" in preparing ? preparing : null;
+						const prepared = await syncTask(
+							path,
+							{ mode },
+							undefined,
+							// 锁里只跑这一道带时限的只读检查。
+							preparingTask ? () => refusePublicationWhileDependedDecisionChanged(preparingTask) : undefined,
+						);
+						const result =
+							prepared.outcome !== "integrated" && prepared.outcome !== "absorbed"
+								? prepared
+								: await refreshPublicationNotice(path, prepared);
+						return preparing && "unidentified" in preparing
+							? {
+									...result,
+									dependedDecisionCheck: `没认出是哪张卡，没有做依据检查（${preparing.unidentified}）`,
+								}
+							: result;
 					}
 					if (mode !== "publish" || !options.validated)
 						throw new Error("仅允许 absorb、prepare、指定候选的 cancel 或带验证和授权的 publish。");
@@ -174,6 +198,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							}
 							return false;
 						},
+						() => refusePublicationWhileDependedDecisionChanged(task),
 					);
 					return result.outcome === "integrated" ? refreshPublicationNotice(path, result, task) : result;
 				}),
@@ -566,6 +591,11 @@ async function refreshPublicationNotice<T extends { noticeRecorded?: boolean }>(
 	if (!result.noticeRecorded) return { ...result, notificationStatus: "unconfirmed" };
 	const live = await checkPublicationTask(path, true, task).catch(() => null);
 	return { ...result, notificationStatus: live ? "recorded" : "refresh_pending" };
+}
+
+/** 这张卡依据的决定变了、还没答复时，不让它的提交公开（见 docs/user-utterances-and-decision-ledger.md）。 */
+function refusePublicationWhileDependedDecisionChanged(task: { taskId: string; workspaceId: string }) {
+	return resolvePublicationRefusalForTask({ ...task, environment: process.env });
 }
 
 async function checkPublicationTask(path: string, refresh = false, task?: { taskId: string; workspaceId: string }) {

@@ -51,7 +51,13 @@ function catalogSnapshotPath(persistentKanbanInstanceId: string): string {
 }
 
 export function keepOnlyProjectLevelFieldsOfPeerProjectSummary(project: RuntimeProjectSummary): RuntimeProjectSummary {
-	const { publicMainConfirmationRevision: _revision, recentPublicMainPublications: _published, ...catalog } = project;
+	// 列车告警仅留在当前配对的内存中，避免撤权后从离线快照重新显示。
+	const {
+		mainlineTestTrainWarnings: _warnings,
+		publicMainConfirmationRevision: _revision,
+		recentPublicMainPublications: _published,
+		...catalog
+	} = project;
 	return { ...catalog, inProgressTaskDetails: [], crossProjectTaskSwitcherEntries: [] };
 }
 
@@ -108,6 +114,13 @@ export function qualifyProjectSummariesFromOwningKanbanInstance(
 ): RuntimeProjectSummary[] {
 	return projects.map((project) => ({
 		...qualifyBareWorkspaceIdsFromOwningKanbanInstance(project, owningPersistentKanbanInstanceId),
+		...(project.mainlineTestTrainWarnings !== undefined
+			? {
+					mainlineTestTrainWarnings: runtimeProjectSummarySchema.shape.mainlineTestTrainWarnings.safeParse(
+						project.mainlineTestTrainWarnings,
+					).data,
+				}
+			: {}),
 		id: buildPeerKanbanInstanceQualifiedWorkspaceId({
 			persistentKanbanInstanceId: owningPersistentKanbanInstanceId,
 			workspaceId: project.id,

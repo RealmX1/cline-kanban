@@ -339,6 +339,11 @@ const savedClineOauthConfig = {
 	],
 } as unknown as RuntimeConfigResponse;
 
+const exampleLanguageKey = "test-language-only";
+const exampleSpeechKey = "test-speech-only";
+const exampleReplacementKey = "test-only-replacement";
+const exampleOtherProviderKey = "sk-ant-zz99";
+
 describe("RuntimeSettingsDialog", () => {
 	let container: HTMLDivElement;
 	let root: Root;
@@ -1058,14 +1063,14 @@ describe("RuntimeSettingsDialog", () => {
 		await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
 		await changeInput("显示名称", "独立的语言服务", "语言模型");
 		await changeInput("Base URL", "https://example.com/v1", "语言模型");
-		await changeInput("API Key", "test-language-only", "语言模型");
+		await changeInput("API Key", exampleLanguageKey, "语言模型");
 		await selectValue("Provider 类型", "speech");
 		expect(Array.from(providerSelect("TTS")?.options ?? []).map((option) => option.textContent)).toEqual([
 			"我的语音服务 · saved-tts",
 		]);
 		await act(async () => findButtonByText(document.body, "添加TTS Provider")?.click());
 		await changeInput("显示名称", "独立的语音服务", "TTS");
-		await changeInput("API Key", "test-speech-only", "TTS");
+		await changeInput("API Key", exampleSpeechKey, "TTS");
 		const speechProtocol = Array.from(
 			providerSelect("TTS")?.closest("fieldset")?.querySelectorAll("select") ?? [],
 		).find((select) => select.value === "deepinfra");
@@ -1074,7 +1079,7 @@ describe("RuntimeSettingsDialog", () => {
 		expect(providerSelect("语言模型")?.value).toBe("2");
 		expect(providerSelect("语言模型")?.closest("fieldset")?.querySelector('input[type="password"]')).toHaveProperty(
 			"value",
-			"test-language-only",
+			exampleLanguageKey,
 		);
 		const allIds = Array.from(document.querySelectorAll("[id]")).map((element) => element.id);
 		expect(new Set(allIds).size).toBe(allIds.length);
@@ -1082,13 +1087,13 @@ describe("RuntimeSettingsDialog", () => {
 		expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
 			expect.objectContaining({
 				profile: expect.objectContaining({ providerProtocol: "openai_compatible", displayName: "独立的语言服务" }),
-				apiKey: "test-language-only",
+				apiKey: exampleLanguageKey,
 			}),
 		);
 		expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
 			expect.objectContaining({
 				profile: expect.objectContaining({ providerProtocol: "deepinfra", displayName: "独立的语音服务" }),
-				apiKey: "test-speech-only",
+				apiKey: exampleSpeechKey,
 			}),
 		);
 	});
@@ -1163,7 +1168,7 @@ describe("RuntimeSettingsDialog", () => {
 			});
 			await renderSettings();
 			await startReplacingSavedKey();
-			await changeInput("API Key", "sk-ant-test-only-zz99", "语言模型");
+			await changeInput("API Key", exampleOtherProviderKey, "语言模型");
 			expect(languageEditor()?.querySelector("[data-provider-key-prefix-warning]")?.textContent).toContain(
 				"sk-ant-",
 			);
@@ -1172,7 +1177,7 @@ describe("RuntimeSettingsDialog", () => {
 			expect(target?.getAttribute("data-provider-overwrite-target")).toBe("keychain-text");
 			expect(target?.textContent).toContain("…a1b2 → …zz99");
 			expect(target?.textContent).toContain("https://api.deepseek.com/v1");
-			expect(target?.textContent).not.toContain("sk-ant-test-only-zz99");
+			expect(target?.textContent).not.toContain(exampleOtherProviderKey);
 			expect(document.activeElement?.textContent).toBe("取消");
 			await act(async () => findButtonByText(document.body, "取消")?.click());
 			expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
@@ -1180,7 +1185,7 @@ describe("RuntimeSettingsDialog", () => {
 			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
 			await confirmOverwrite();
 			expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
-				expect.objectContaining({ apiKey: "sk-ant-test-only-zz99" }),
+				expect.objectContaining({ apiKey: exampleOtherProviderKey }),
 			);
 			expect(languageEditor()?.querySelector("[data-provider-saved-credential]")?.textContent).toContain(
 				"已存 …zz99",
@@ -1191,7 +1196,7 @@ describe("RuntimeSettingsDialog", () => {
 			const onOpenChange = vi.fn();
 			await renderSettings(true, onOpenChange);
 			await startReplacingSavedKey();
-			await changeInput("API Key", "sk-test-only-window-save", "语言模型");
+			await changeInput("API Key", "example-save", "语言模型");
 			await act(async () => findButtonByText(document.body, "Save")?.click());
 			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain("…a1b2 → …save");
 			await act(async () => findButtonByText(document.body, "取消")?.click());
@@ -1219,7 +1224,7 @@ describe("RuntimeSettingsDialog", () => {
 				"已存 key · 钥匙串已锁定或不可读",
 			);
 			await startReplacingSavedKey();
-			await changeInput("API Key", "sk-test-only-locked-4321", "语言模型");
+			await changeInput("API Key", "example-4321", "语言模型");
 			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
 			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain(
 				"已存 key（钥匙串不可读，无法显示尾号） → …4321",
@@ -1303,7 +1308,7 @@ describe("RuntimeSettingsDialog", () => {
 			mockSingleProvider(environmentTextProvider);
 			await renderSettings();
 			await selectCredentialSource("system_credential_store");
-			await changeInput("API Key", "sk-test-only-after-switch-8888", "语言模型");
+			await changeInput("API Key", "example-8888", "语言模型");
 			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
 			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain(
 				"钥匙串中保留的旧 key（无法显示尾号） → …8888",
@@ -1346,7 +1351,7 @@ describe("RuntimeSettingsDialog", () => {
 			notificationSettingsMocks.saveSettings.mockRejectedValueOnce(new Error("设置写入失败"));
 			const onOpenChange = vi.fn();
 			await renderSettings(true, onOpenChange);
-			await changeInput("API Key", "sk-test-only-first-aaaa", "语言模型");
+			await changeInput("API Key", "example-aaaa", "语言模型");
 			await changeInput("延期兜底", "15");
 			await act(async () => findButtonByText(document.body, "Save")?.click());
 			expect(onOpenChange).not.toHaveBeenCalled();
@@ -1356,7 +1361,7 @@ describe("RuntimeSettingsDialog", () => {
 			);
 			expect(languageEditor()?.querySelector('input[type="password"]')).toBeNull();
 			await startReplacingSavedKey();
-			await changeInput("API Key", "sk-test-only-second-bbbb", "语言模型");
+			await changeInput("API Key", "example-bbbb", "语言模型");
 			await act(async () => findButtonByText(document.body, "Save")?.click());
 			expect(document.querySelector("[data-provider-overwrite-target]")?.textContent).toContain("…aaaa → …bbbb");
 			await act(async () => findButtonByText(document.body, "取消")?.click());
@@ -1390,7 +1395,7 @@ describe("RuntimeSettingsDialog", () => {
 			await act(async () => findButtonByText(document.body, "测试连接")?.click());
 			expect(runStateText()).toContain("连接正常");
 			await startReplacingSavedKey();
-			await changeInput("API Key", "sk-test-only-cancel-cccc", "语言模型");
+			await changeInput("API Key", "example-cccc", "语言模型");
 			expect(runStateText()).toContain("之前的测试结果已失效");
 			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
 			await act(async () => findButtonByText(document.body, "取消")?.click());
@@ -1404,7 +1409,7 @@ describe("RuntimeSettingsDialog", () => {
 			await startReplacingSavedKey();
 			await changeInput("API Key", "   ", "语言模型");
 			expect(languageEditor()?.textContent).not.toContain("新密钥待保存");
-			await changeInput("API Key", "      sk-ant-test-only", "语言模型");
+			await changeInput("API Key", "      sk-ant-only", "语言模型");
 			expect(languageEditor()?.querySelector("[data-provider-key-prefix-warning]")?.textContent).toContain(
 				"sk-ant-",
 			);
@@ -1491,7 +1496,7 @@ describe("RuntimeSettingsDialog", () => {
 			}));
 			await renderSettings();
 			await changeInput("Base URL", "https://other.example.com/v1", "语言模型");
-			await changeInput("API Key", "sk-test-only-new-dddd", "语言模型");
+			await changeInput("API Key", "example-dddd", "语言模型");
 			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
 			expect(notificationSettingsMocks.testProvider).toHaveBeenCalledTimes(1);
 		});
@@ -1540,7 +1545,7 @@ describe("RuntimeSettingsDialog", () => {
 			expect(runStateText()).toContain("连接正常");
 			expect(findButtonByText(document.body, "测试连接")?.disabled).toBe(false);
 			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
-			await changeInput("API Key", "sk-test-only-real", "语言模型");
+			await changeInput("API Key", "example-real", "语言模型");
 			await changeInput("API Key", "", "语言模型");
 			expect(findButtonByText(document.body, "保存此 Provider")?.disabled).toBe(true);
 		});
@@ -1697,6 +1702,7 @@ describe("RuntimeSettingsDialog", () => {
 			"task_lookup_candidate_explanation",
 			"task_lookup_conversation",
 			"task_indexing_support_relation_analysis",
+			"mainline_train_failure_assessment",
 			"backlog_task_start_readiness_assessment",
 			"independent_task_creation_draft_generation",
 			"notification_assessment",
@@ -1997,13 +2003,13 @@ describe("RuntimeSettingsDialog", () => {
 		expect(notificationSettingsMocks.previewSpeech).toHaveBeenCalledTimes(1);
 		expect(notificationSettingsMocks.saveSettings).not.toHaveBeenCalled();
 		await startReplacingSavedKey();
-		await changeInput("API Key", "test-only-replacement");
+		await changeInput("API Key", exampleReplacementKey);
 		await selectValue("Provider 类型", "language_model");
 		await selectValue("编辑语言模型 provider", "0");
 		await changeInput("显示名称", "新的文本服务名称");
 		await selectValue("Provider 类型", "speech");
 		await selectValue("编辑TTS provider", "1");
-		expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("test-only-replacement");
+		expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe(exampleReplacementKey);
 		const language = document.querySelector<HTMLSelectElement>("#notification-intelligence-selection-5");
 		if (!language) throw new Error("缺少语言选择");
 		await act(async () => {
@@ -2017,7 +2023,7 @@ describe("RuntimeSettingsDialog", () => {
 		await confirmOverwrite();
 		expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledTimes(2);
 		expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
-			expect.objectContaining({ apiKey: "test-only-replacement" }),
+			expect.objectContaining({ apiKey: exampleReplacementKey }),
 		);
 		expect(notificationSettingsMocks.saveSettings).toHaveBeenCalledWith(
 			expect.objectContaining({ summaryLanguage: "en-US" }),

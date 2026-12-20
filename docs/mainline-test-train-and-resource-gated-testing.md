@@ -77,10 +77,10 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 诚实区分 `direct-full-tree`（仅 0 结转直通时签发共享收据）与 `incremental-composite`（复合证明口径，不冒充单树直通收据）。
    - 交回前直通全量若仅因 `dist/cli.js` 在场受阻，先在原工作树单独跑由打包产物触发的串行用例，须有实际通过的断言。再在同一提交的临时 detached 工作树执行默认根套件，按列车规则挂接依赖，不挂接 dist。原树保留静态检查、Web 测试和账本归属。打包态补测不计入默认套件的通过数或收据日志，失败、中断或漂移均阻止签发。新增随本地打包产物自动启用的用例时须同步更新补测范围。
    - 候选脏、存在 opt-in 开关、隔离失败或依赖及测试清单不等价时，仍在原树执行检查并输出拒签原因。只有默认套件通过验证才能按整树和环境指纹供列车复用。主线红灯期间的交回前检查要求保持不变。
-3. **单飞基线集中测试列车与分平台水位（`src/mainline-test-train/`、`scripts/run-mainline-test-train.ts`）**：
+3. **基线集中测试列车与分平台水位（`src/mainline-test-train/`、`scripts/run-mainline-test-train.ts`）**：
    - 入口：`npm run train:run` / `npm run train:status` / `npm run train:triage`（独立 producer，可直接运行或交由通用 `task command-execution` 托管，不在 Kanban 运行时内置调度器）；
-   - 进程级单飞锁防同仓同平台并发起多趟列车；在独立只读 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>`）合批验证 `main`，不污染主工作区及任何任务 worktree；
-   - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），同提交再次运行 0 秒返回 `already_green`；失败时在释放单飞锁前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
+   - 执行槽锁隔离新旧目标；在独立 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>[-overlap]`）合批验证 `main`，不污染主工作区及任何任务 worktree；
+   - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），同提交再次运行 0 秒返回 `already_green`；失败时在释放执行槽前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
 4. **Monitor AI 2/2 排抖、多源归因、选项 A 自动处置调度与冷却补派（`src/mainline-test-train/mainline-failure-triage-and-attribution.ts`、`src/mainline-test-train/mainline-train-alert-remediation-dispatcher.ts`、`.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`）**：
    - 隔离复跑失败文件 2 次：`0/2` 判定疑似抖动/跨文件污染（若位于 `runtime-integration-parallel` 给出迁入 `test/runtime-integration-serial-files.ts` 建议，禁止错怪无辜提交）、`1/2` 判定偶发抖动、`2/2` 进入隔离 worktree `git bisect` 二分定位 `firstBadCommitSha`；
    - 责任归因按「跨机 `Kanban-Origin-*` commit trailer → 本机 `task-commit-integration-provenance.json`（先精确 SHA 再 `stablePatchId`）→ 本机本工作区任务写下的部署影响声明（git notes）→ `commit_only`」依次解析；首坏提交带入的全部声明写进归因报告旁的 `<runId>.deploy-impact.json` 与修复任务，认定条件见 `docs/cross-device-git-sync.md`；
@@ -90,7 +90,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
      - `escalate_to_user`：显式 `Stop` 卡、搁置/非活跃列卡、跨机远端深层回归、跨文件污染/抖动或状态不可读时，不自动建卡或派修，落盘清晰 `escalated` 升级回执防静默丢失与风暴。
 5. **多机 / 多 Kanban 实例边界**：每台物理机各自运行本地并发闸门与本机列车；跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`，异构 OS 平台路径由 `platformSpecificPathGlobs` 路由到对应平台验证或 CI 兜底。
 
-## 4. Phase 2.1：契约快门分层、确定性验证规划器与单飞防抖 Producer 闭环
+## 4. Phase 2.1：契约快门分层、确定性验证规划器与防抖 Producer 闭环
 
 针对多任务并行 `base-branch-sync` 普遍落入 `inline_full_before_handback`、纯后端契约改动陪跑 `web:test:full`、以及无常驻 Producer 导致列车空转的问题，Phase 2.1 补齐以下能力：
 
@@ -105,24 +105,22 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 如实报告 `checkTaskEntersHeavyTestPool` 及命中的 `RUNTIME_INTEGRATION_SERIAL_FILES`；落入 `inline_full_before_handback` 时默认优先推荐带稳定 `--ledger` 的 `npm run check:full:incremental`（纯后端附 `--skip-web`），与 `base-branch-sync` 漂移 Fail-Fast 配合消除快路径活锁。
 3. **原生运行时 ABI 实探护栏（`src/mainline-test-train/native-runtime-abi-guard.ts`）**：
    - `sync:plan-validation`、`train:run`、`train:triage`、`train:trigger` 启动前统一校验 `engines.node >= 22` 并通过 `new Database(":memory:")` 实探 `better-sqlite3`（不硬编码 ABI 127），错配即以退出码 `2` fail-closed 并提示本机可用 Node 22 路径；`train:status` 只读不阻断并输出 `runtimeCompatibility` 与跨平台水位提示。
-4. **单飞防抖基线测试列车触发器与 `launchd` 运维（`npm run train:trigger` / `npm run train:launchd`）**：
+4. **防抖基线测试列车触发器与 `launchd` 运维（`npm run train:trigger` / `npm run train:launchd`）**：
    - `src/mainline-test-train/run-mainline-test-train-with-auto-triage.ts` 抽离共享执行入口，供 CLI 与防抖触发器共用（完整保留 `onFailureInsideLock` 2/2 排抖、provenance 与 fail-closed Stop 核验）。
-   - `src/mainline-test-train/mainline-test-train-debounced-trigger.ts` 复用 `acquireSqliteKernelLock`（`.lock.sqlite` OS 内核锁 + 只读 `.owner.json` 侧车）、入口 `<50ms` 含 `environmentKeySha256` 的 `already_green` 短路、90s 静默 / 300s 封顶防抖、`already_running` 有界退避跟进、`requestGeneration` + 释锁后双重复检防关闭窗口 TOCTOU、以及按 `<baseRefHash>-<platformKey>` 隔离的 `latest-alert` 持久化（含向下兼容的可选 `remediationDispatch` 派单回执）。列车失败写入 `open` 告警并在释锁后以独立 `alert-dispatch` 单飞锁执行一次选项 A 幂等自动处置并将回执原子写回 `latest-alert`（失败不影响列车状态落盘）；后续 `launchd` 巡检命中 `already_failed_recorded` 时，对已终态（`dispatched`/`reused_existing`/`escalated`/`skipped_disabled`）告警零锁 `<50ms` 短路，仅对上次 `failed`（如 Kanban 运行时临时离线）且满足 `attemptCount < maxRetryAttempts` 并超过 `retryCooldownMinutes` 冷却期的告警执行一次轻量补派（不重跑昂贵列车），由 `test/mainline-test-train-policy.json` 的 `alertRemediationDispatch` 统一控制；`npm run train:status` 同步输出只读 `latestAlert` 字段便于运维秒级观测。
-   - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、Node 22 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与默认 `StartInterval=300`（每 5 分钟轻量巡检捕获空闲窗，可经策略 `idleDispatchPolicy.launchdStartIntervalSeconds` 或 `--start-interval` 覆盖）的 LaunchAgent plist。
+   - `src/mainline-test-train/mainline-test-train-debounced-trigger.ts` 复用 `acquireSqliteKernelLock`（`.lock.sqlite` OS 内核锁 + 只读 `.owner.json` 侧车）、入口 含 `environmentKeySha256` 的 `already_green` 短路、90s 静默 / 300s 封顶防抖、`already_running` 有界退避跟进、`requestGeneration` + 释锁后双重复检防关闭窗口 TOCTOU、以及按 `<baseRefHash>-<platformKey>` 隔离的 `latest-alert` 持久化（含向下兼容的可选 `remediationDispatch` 派单回执）。列车失败写入 `open` 告警并在释锁后以独立 `alert-dispatch` 单飞锁执行一次选项 A 幂等自动处置并将回执原子写回 `latest-alert`（失败不影响列车状态落盘）；后续 `launchd` 巡检命中 `already_failed_recorded` 时，对已终态（`dispatched`/`reused_existing`/`escalated`/`skipped_disabled`）告警短路，仅对上次 `failed`（如 Kanban 运行时临时离线）且满足 `attemptCount < maxRetryAttempts` 并超过 `retryCooldownMinutes` 冷却期的告警执行一次轻量补派（不重跑昂贵列车），由 `test/mainline-test-train-policy.json` 的 `alertRemediationDispatch` 统一控制；`npm run train:status` 同步输出只读 `latestAlert` 字段便于运维秒级观测。
+   - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、Node 22 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与默认 `StartInterval=300`（每 5 分钟检查待验目标和恢复条件，可经策略 `idleDispatchPolicy.launchdStartIntervalSeconds` 或 `--start-interval` 覆盖）的 LaunchAgent plist。
 
-## 5. Phase 2.2：系统空闲、活跃任务与距上次发车新增量三元准入调度
+## 5. 发车、并发和中断恢复
 
-为避免在多任务高负载期强行发车引发超时假红与资源抢占，同时在系统明显空闲时主动刷新绿灯水位并抑制纯文档或极微小改动无谓发车，防抖触发链路统一接入三元准入评估（`src/mainline-test-train/mainline-test-train-dispatch-gate.ts`）：
+**发车。** 触发器静默 90 秒合批，最迟 300 秒复读目标。排队前有新合入就重新核对当前主线，实际检出后按固定提交执行。当前目标和环境已有严格绿证、没有有效改动或只改未被测试消费的说明文档时跳过。AGENTS.md、技能、测试依赖与高风险路径不按普通文档跳过。单个小修复也可发车。旧策略中任务数、CPU、系统负载、最小行数和忙时开关不再参与准入。短窗防抖、Nice 和真实的宿主资源队列继续生效。恢复列车按 `train_recovery` 排队，不能绕过槽数限制。
 
-1. **策略契约（`test/mainline-test-train-policy.json` -> `idleDispatchPolicy`）**：
-   - 可选嵌套配置块（缺省或损坏时 fail-closed 回落安全默认并保持闲时门控开启，100% 兼容旧策略文件）。
-   - 12 核默认基线：`maxRunningTasks = 2`、`maxNormalizedLoad1m = 0.35`、`maxNormalizedLoad5m = 0.40`、`minCpuIdlePercent = 65`（1.5s 原生 `os.cpus()` 双点采样）、`requireHostTestGateIdle = true`；微增量抑制：`skipDocsOnlyDelta = true`，未触及 `highBlastRadiusPathGlobs` / `contractFastGatePathGlobs` / `platformSpecificPathGlobs` 且同时满足 `firstParentCommitCount < 2 && codeChangedFileCount < 3 && codeChangedLines < 40` 时暂不发车；紧急代码积压保底：`urgentBacklogMinCommits = 8` 或距上次绿灯超 `maxStaleTrainAgeHours`（24h）且 `normalizedLoad1m <= 0.85` 且测试闸门空闲（纯文档改动不触发保底）。
-2. **零写盘只读探针与短路次序**：
-   - **先算新增量**：优先以当前平台绿灯水位 `watermark.lastGreenCommitSha` 为基准（确保多轮微改动累积终将达标发车），无水位回退 `latestRun.targetCommitSha` 并标记首次冷启动；rebase/reset 导致祖先断裂或同 SHA 环境漂移保守放行；微增量与纯文档改动直接返回 `deferred_minimal_delta`，跳过 1.5s CPU 采样，且不推进 `lastConsumedGeneration`、不写 `latest-alert`、不进 90s 等待。
-   - **再统计全项目真实活跃代理会话**：只读遍历 `~/.cline/kanban/workspaces/index.json`（缺失=0，损坏 fail-closed 返回 `deferred_running_tasks_unavailable`），经 `readRegisteredWorkspaceBoardAndSessionsReadOnly`（零锁零写盘且识别未投影快照日志）与 `resolveSessionFacets` 统计 `turnOwner === "agent" && liveness === "live"`，排除 `trash` 结案卡、详情/首页用户终端与已退出/僵尸/复用 PID 残留，计入活跃主/侧/主页代理会话。
-   - **最后核验宿主空闲度与四池测试闸门**：`inspectHostTestResourceGateActivity` 零 `.gate-mutex` 扫描四池活槽与活排队并剔除僵尸记录；放行模式区分 `idle_opportunistic`、`backlog_override` 与人工逃生口 `manual_bypass`（`npm run train:trigger -- --ignore-idle-gate`）。防抖等待结束后进入执行前会再次复核准入，防等待期间宿主转忙。
-3. **可观测性**：
-   - `npm run train:status` 增补只读 `dispatchReadiness` 字段，`npm run train:trigger -- --dry-run` 完整输出活跃任务数、宿主 load/CPU 空闲率、测试闸门状态、距上次发车增量与实时准入判定。
+**在途。** launchd 拉起独立进程组后退出，保留下一次巡检。正常运行由脚本推进。相同目标合并，前车仍在途时，新目标至少间隔 30 分钟，同仓同平台最多两趟重叠。同一目标只有前车确已停滞时才能提前接替，前车失去发布资格，其他目标重试也须遵守间距，仍须有可用执行槽。前车已结束则沿用正常防抖。每个执行槽独占检出目录、进程组记录和归因过程，旧协议锁持有者未退出时不启用第二槽。发布用短锁复读最新运行，迟到结果保留在 runs，不能覆盖新提交。过期进程只在归属和启动时间均可确认时清理。
+
+**证据。** 关联工作树的 common/config 由 Git 解析。仅豁免常规分支跟踪、用户姓名邮箱与部署跟进游标。远端地址和映射、未知键、执行语义、授权和专属 config.worktree 仍受保护。主工作树仍校验完整本地配置。HEAD、index、工作区内容或证据采集异常均拒签。真实业务失败记录为 failed。仅有信号、环境变化、报告缺失或 Canary 漂移时记录 aborted，不改平台槽位，不派业务修复。若干净分段先有可证失败，后续中断仍保留该失败，证据不全时禁止条件采纳。自动触发按树和根/Web 环境绑定，依次等待 5、15、30 分钟，之后每小时探测。
+
+**状态。** `train:status` 查看 supervision、assessment 与 dispatchReadiness。运行中每两分钟更新心跳。待验且连续错过三次 5 分钟巡检、结案停滞、连续中断、工具缺失和持续 30 分钟的业务失败分别告警。阶段进展预算与心跳分开，检出 15 分钟、测试 120 分钟、归因 180 分钟、发布 10 分钟、结案 5 分钟。先看停在哪一步并检查工具和进程归属，勿盲杀前车。恢复后按新观察消警。Kanban 运行时只读项目告警快照，利用项目状态流通知已授权配对设备，离线显示最后观察，撤权隐藏。桌面和手机共用折叠横幅。
+
+**回读与交回。** 见[私仓严格证据](cross-device-git-sync.md#跨设备复用测试结论)与[条件采纳接口](mainline-train-conditional-assessment.md)。远端绿证仅在匹配平台、环境、策略与公开提交链时消费，不能替代部署收据或抹除本机失败。落后水位可验证祖先时，超过 24 小时只提示补验。条件采纳由辅助模型在证据完整且风险允许时建议，交回门禁按分仓约定联调后启用。现行执行计划保留 v1 安全边界。
 
 ## 6. 生产包真实浏览器验收与共享回执契约（Task 22928）
 
@@ -134,7 +132,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 2. **一处验证、多方复用、绝不虚报**：
    - 普通任务卡 `check:task` 不跑生产包构建与浏览器验收。
    - **GitHub Actions（`.github/workflows/test.yml`）**：Ubuntu 与 macOS 双矩阵在 `npm run build` 后缓存并安装 Chromium 执行一次，上传结构化回执 artifact。
-   - **主线测试列车（`train:run`）**：在既有 5 阶段源码测试全绿后运行第 6 阶段 `packaged-browser-acceptance`，使用 `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY` 与 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 在工作树外隔离构建生产包（绝不污染工作树或触发 `root-tests` 的无 `dist/cli.js` 禁令），验收完毕立即清理临时构建目录，通过后才推进平台水位并写入 `receiptPaths["packaged-browser-acceptance"]`。
+   - **主线测试列车（`train:run`）**：在既有 5 阶段源码测试完成且证据可信时运行第 6 阶段 `packaged-browser-acceptance`，使用 `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY` 与 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 在工作树外隔离构建生产包（绝不污染工作树或触发 `root-tests` 的无 `dist/cli.js` 禁令），验收完毕立即清理临时构建目录，通过后才推进平台水位并写入 `receiptPaths["packaged-browser-acceptance"]`。
    - **缺浏览器或沙箱阻断 fail-closed**：返回结构化 `environment_blocked` 与原因码（`sandbox_blocked` / `playwright_package_missing` / `browser_binary_missing` / `browser_launch_unsupported`）并以非零码退出，绝不把跳过记为通过；同键存在更新的 `failed` 回执时阻断复用旧 `passed`。
    - 本机回执池位于 `~/.cline/kanban-test-ephemeral/packaged-browser-acceptance-receipts/<webUiRuntimeAssetsSha256>/<receiptId>.json`（`KANBAN_PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_STORE_DIR` 可覆盖），契约预留 `machineId` 与 `issuerAttestation` 槽位供异机列车（4f4f3）与多机发布（dd5b7）直接复用。
 
@@ -145,10 +143,10 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 扩展可观测性与复验预算全部写入独立 sidecar：`runs/<runId>.telemetry.json`（记录 `triageStatus`、失败发布/归因起止时间、launchd `ProcessType`/`LowPriorityIO`/`Nice`/plist sha256 与宿主闸门等待摘要）与 `reverify-budget-<baseRefHash>-<platformKey>.json`；
    - `readPlatformMainlineTrainStateDetailed` 区分 `missing` 与 `corrupted`（含 `latestRunId` 悬挂引用），规划器遇损坏一律 fail-closed 返回 `dim1:state_corrupted` 并回落内联全量，绝不滑入冷启动。
 2. **失败立即发布、四维纯函数健康视图与单飞复验解锁**
-   - 列车阶段一失败立即写入平台槽位 `latestRunId` 并在 telemetry sidecar 标记 `triageStatus=pending`，不再等待 37–85 分钟锁内归因结束才对外暴露红灯；
+   - 列车完成可信失败判定后立即写入平台槽位 `latestRunId` 并在 telemetry sidecar 标记 `triageStatus=pending`，不再等待 37–85 分钟锁内归因结束才对外暴露红灯；
    - `deriveMainlineHealthAssessment` 作为规划器、发车器与 `train:status` 共用的单一纯函数四维派生器（最新失败事实、确定性回归范围、严格 `0/2` 完整性校验、以及直接由 Git `rev-list --first-parent <lastGreen>..HEAD` 派生的待验提交债务，拆出 `lastGreenAgeHours` / `redDurationHours` / `sinceFixLandedHours`）；
    - 强修复信号（失败测试文件及其 AST 正向被测源码闭包、测试/环境基建或 launchd plist 变更、显式 `reverify-for-run:` trailer）与经严格校验的同树 `0/2` 单次受限复验（冷却 + Write-Ahead 预算状态机 `eligible→reserved→started→passed|failed|interrupted`）均受控透传 `train_recovery` 优先级至 `heavy-test` 与 `medium-test`（与 `high` 合并计入防饿死计数，序为 `high > train_recovery > normal`）；
-   - `c04e3` 闲时门槛默认完整保留；`redRecoveryPolicy.allowBusyRecoveryOverride` 为显式独立的默认关闭开关。
+   - 同提交异机绿证与本机失败冲突或历史 Canary 误红时，仅允许受冷却和预算约束的复验。
 3. **单一显式非导入依赖映射、安全子批次与红灯影子评估**
    - `src/validation-cache/non-import-root-test-dependencies.ts` 统一维护非 TS 资产的根测试消费者（修复 `AGENTS.md` / `docs/agent-guidance/**` 旧 `.md` 漏测，映射 `.agents/.claude/.codex` 已登记路径，并对 `web-ui/src/**` 与 `web-ui/vite.config.ts` 执行 ~25 个浏览器集成子集精确失活以保留 ~800+ 纯后端根测试结转；`web-ui/package*.json`、`biome.json`、`serial-files.ts`、`affected-integration-test-mapping.ts` 保持 L1 全局失活）；
    - `scripts/run-incremental-full-check.ts` 对 `runtime-integration-serial`（10 文件/批）与大批次 `runtime-integration-parallel`（24 文件/批）切分确定性子批次，显式锁死 `heavy-test` + `normal` 优先级并执行完整结构化 mutation canary 校验；`SIGTERM` 中止保留已完成子批次且不污染 `priorityFailedFiles`；历史轮次自动归档至 `.archive.jsonl`；
@@ -161,7 +159,7 @@ main 上的全量测试只由列车执行一次，本地部署按共享收据消
 
 - **指定提交**：`train:run -- --target-commit <40 位 SHA>` 精确验证该提交。水位只沿 `baseRef` 前进：目标早于当前水位、不在链上，或更新的提交已有失败记录时，仍得出结论并落运行记录，但平台槽位（水位与 `latestRunId`）保持不变。旧水位因历史改写而脱离 `baseRef` 时允许重建。
 - **部署候选模式**：部署附带 `--deployment-candidate-checkout <绝对路径>`；候选自带的列车与触发器脚本须同时支持该参数和 `--expected-base-commit`，否则部署自行验证。候选不能推进水位、独立安装的依赖与主仓不一致，或主仓原生依赖无法在部署所用的 Node 中加载时，列车立即返回 `not_eligible`，不跑任何阶段。
-- **宿主工具预检**：目标源码含对应测试时要求 Python 3.11+、tmux 与可启动的 Playwright Chromium（`npx --prefix web-ui playwright install chromium`）。缺失返回 `environment_blocked`（退出码 3），不写运行记录、收据、水位或告警。安装后重新触发即可。部署改为自行执行全量前也做 Python 与 tmux 检查；只缺 Chromium 时部署改为自行执行，不因此停下。
+- **宿主工具预检**：目标源码含对应测试时要求 Python 3.11+、tmux 与可启动的 Playwright Chromium（`npx --prefix web-ui playwright install chromium`）。缺失返回 `environment_blocked`（退出码 3），不写运行记录、收据或水位，自动触发器写环境告警。安装后重新触发即可。列车还会比对主仓（根与 `web-ui`）已装依赖与目标提交的锁文件，不一致时同样返回 `environment_blocked`，列出包名和补装命令。验证依赖不同的历史提交时也会停下，因为列车只用主仓的依赖。部署遇到这种情况改为自行执行。该比对只看 npm 的安装元数据和包目录是否存在；git 依赖换了提交但版本号不变时，直接 `npm install` 可能只更新元数据、不换包内容，比对也就认不出，补装步骤见 `AGENTS.md`「主仓 `node_modules` 不随快进更新」。部署改为自行执行全量前也做 Python 与 tmux 检查；只缺 Chromium 时部署改为自行执行，不因此停下。
 - **上线后（`fast_then_background`）**：后台 worker 先查收据，再同步运行列车；列车被占用时最多等 30 分钟。失败由列车归因，并以 `train:trigger -- --dispatch-recorded-failure-only` 派修；该模式只处理 `baseRef` 当前提交上已记录的失败，绝不启动新列车；部署另传 `--expected-base-commit`，main 已前进时不派修。已有的失败收据由列车签发时（收据的 `producerKind` 与 `producerRunId`），部署等那趟列车归因结束再确认处理方；该提交从未归因时重跑列车补上；由前序部署或手动检查得出的失败仍交给部署会话。原部署会话只收到一条注明处理方的通知；根测试通过但列车其他阶段失败时也会通知。
 - **上线前（`full_before_publication`）**：缺根测试结论时先以 `--no-triage` 运行列车，随后的源码验证直接采用收据。真实失败照常阻断发布并由部署会话修复；列车被占用时立即改由部署自行验证，恢复执行后沿用该决定。
 - **结论以收据为准**：列车跑完但没有根测试收据时（例如停在更早阶段），仍执行部署自己的全量。

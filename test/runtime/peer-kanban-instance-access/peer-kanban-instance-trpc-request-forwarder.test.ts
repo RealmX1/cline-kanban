@@ -1,15 +1,21 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { type AddressInfo, createServer as createNetServer } from "node:net";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTaskConversationHistoryCacheStore } from "../../../src/agent-session-history/task-conversation-history-cache-store";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
+import {
+	OUTBOUND_MESSAGE_ID_HEADER,
+	OUTBOUND_MESSAGE_WARNING_HEADER,
+} from "../../../src/core/outbound-task-message-headers";
 import { decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue } from "../../../src/core/peer-kanban-instance-forwarded-request-origin-actor";
 import {
 	PEER_HANDOVER_BROWSER_HEADER,
 	PEER_PUBLIC_MAIN_BROWSER_HEADER,
 } from "../../../src/core/peer-kanban-instance-ingress-procedure-classification";
 import { taskCreationOriginSchema } from "../../../src/core/task-creation-origin-contract";
+import { lockedFileSystem } from "../../../src/fs/locked-file-system";
 import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../../../src/inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import type { TaskCardCreationOnOtherKanbanInstanceConfirmation } from "../../../src/inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
@@ -22,6 +28,7 @@ import {
 	forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified,
 	type PeerKanbanInstanceTrpcRequestForwardingDependencies,
 } from "../../../src/server/peer-kanban-instance-trpc-request-forwarder";
+import { judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { createTempDir } from "../../utilities/temp-dir";
 
 const OWNER = "bbbbbbbbbbbb";
@@ -139,7 +146,12 @@ async function scenario(
 				...(requestInit.headers as Record<string, string> | undefined),
 			},
 		});
-		return { status: response.status, body: (await response.json()) as unknown, handledByForwarder };
+		return {
+			headers: response.headers,
+			status: response.status,
+			body: (await response.json()) as unknown,
+			handledByForwarder,
+		};
 	};
 	return { call, ownerRequests };
 }
@@ -147,6 +159,55 @@ async function scenario(
 const qualified = `${OWNER}~cline-kanban`;
 
 describe("聚合方的 tRPC 转发", () => {
+	it("持有发送账锁时约一秒内仍发出且提示，实际授权指纹阻断换授权重试", async (testContext) => {
+		const home = createTempDir();
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", join(home.path, "relations"));
+		try {
+			const { call, ownerRequests } = await scenario();
+			const file = join(home.path, ".cline", "kanban", "peer-kanban-instance-access", "outbound-task-messages.json");
+			const release = await lockedFileSystem.acquireLock({ type: "file", path: file });
+			try {
+				const send = (headers: Record<string, string>) =>
+					call("/api/trpc/runtime.deliverPeerInstanceOriginatedTaskMessage", {
+						method: "POST",
+						workspaceId: qualified,
+						headers,
+						body: JSON.stringify({
+							taskId: "abcde",
+							source: "fixture",
+							idempotencyKey: "a #=b",
+							promptSha256: "a".repeat(64),
+							text: "fixture",
+						}),
+					});
+				const start = performance.now();
+				const result = await send({});
+				await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+					testContext,
+					{
+						waitedForDescription: "账本锁争用时本地转发端完成转发",
+						softDeadlineMsExpectedOnUncontendedHost: 1000,
+						hardDeadlineMsOnlyExplainedByRealHangOrRegression: 4000,
+					},
+					performance.now() - start,
+				);
+				expect(result.status).toBe(200);
+				expect(result.headers.get(OUTBOUND_MESSAGE_WARNING_HEADER)).toBe("unavailable");
+				const header = result.headers.get(OUTBOUND_MESSAGE_ID_HEADER);
+				expect(header).toBeTruthy();
+				expect((await send({ [OUTBOUND_MESSAGE_ID_HEADER]: String(header) })).status).toBe(200);
+				expect((await send({ [OUTBOUND_MESSAGE_ID_HEADER]: `${header?.split(".")[0]}.other` })).status).toBe(412);
+				expect(ownerRequests).toHaveLength(2);
+				expect(ownerRequests[0]?.headers[OUTBOUND_MESSAGE_ID_HEADER]).toBeUndefined();
+			} finally {
+				await release();
+			}
+		} finally {
+			vi.unstubAllEnvs();
+			home.cleanup();
+		}
+	});
 	it.each([true, false])("交接专用证明由本机核验生成，不透传来访头（verified=%s）", async (verified) => {
 		const { call, ownerRequests } = await scenario({
 			nonceStatus: "verified",

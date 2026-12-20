@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -170,6 +170,130 @@ describe.sequential("invoking repository mutation canary", () => {
 		}
 	});
 
+	it("分离 HEAD 的列车运行时允许其他工作树更新共享跟踪信息，主仓仍按文件校验", async () => {
+		const { gitFixture, repository } = createCommittedCanaryRepository("concurrent-updates");
+		try {
+			const { worktreePath } = repository.createLinkedWorktree({
+				worktreeDirectoryName: "train",
+				branchName: "train",
+			});
+			repository.runGit(["switch", "--detach"], { workingDirectoryPath: worktreePath });
+			const main = captureInvokingRepositoryEvidenceSnapshot(repository.repositoryPath);
+			const train = captureInvokingRepositoryEvidenceSnapshot(worktreePath);
+			expect(train.symbolicHead).toBeNull();
+			expect(main.indexFilePath).not.toBe(train.indexFilePath);
+			expect(main.localConfigFilePath).toBe(train.localConfigFilePath);
+			const metadata = [
+				'\n[Branch "another.task"]',
+				"Remote = origin",
+				"merge = refs/heads/main",
+				'[kanban "crossDeviceSync"]',
+				"lastDeployFollowDispatchedFor = updated\n",
+			].join("\n");
+			const result = await runCommandWithInvokingRepositoryMutationCanary({
+				invokingDirectoryPath: worktreePath,
+				command: process.execPath,
+				arguments: [
+					"-e",
+					'require("node:fs").appendFileSync(process.argv[1],process.argv[2])',
+					main.localConfigFilePath,
+					metadata,
+				],
+			});
+			expect(result.exitCode).toBe(0);
+			expect(result.mutationCategories).toEqual([]);
+			expect(
+				compareInvokingRepositoryEvidenceSnapshots(
+					main,
+					captureInvokingRepositoryEvidenceSnapshot(repository.repositoryPath),
+				),
+			).toEqual(["local-config"]);
+			const mutation = await runCommandWithInvokingRepositoryMutationCanary({
+				invokingDirectoryPath: worktreePath,
+				command: process.execPath,
+				arguments: [
+					"-e",
+					'require("node:fs").appendFileSync(process.argv[1],process.argv[2])',
+					main.localConfigFilePath,
+					'\n[filter "private-name"]\nclean = private-command\n',
+				],
+			});
+			expect(mutation.exitCode).toBe(1);
+			expect(mutation.mutationCategories).toEqual(["local-config"]);
+			const diagnostic = readFileSync(mutation.diagnosticReportPath ?? "", "utf8");
+			expect(JSON.parse(diagnostic).changedConfigurationAreas).toEqual(["common/config:filter"]);
+			expect(diagnostic).not.toMatch(/private-name|private-command/u);
+		} finally {
+			gitFixture.cleanup();
+		}
+	});
+
+	it("linked worktree 仍保护共享 hooks、过滤器、授权、include 和专属配置的增删改", () => {
+		const { gitFixture, repository } = createCommittedCanaryRepository("shared-sensitive");
+		try {
+			const { worktreePath } = repository.createLinkedWorktree({
+				worktreeDirectoryName: "train",
+				branchName: "train",
+			});
+			repository.runGit(["config", "extensions.worktreeConfig", "true"]);
+			const snapshot = () => captureInvokingRepositoryEvidenceSnapshot(worktreePath);
+			let previous = snapshot();
+			const verify = () => {
+				const next = snapshot();
+				expect(compareInvokingRepositoryEvidenceSnapshots(previous, next)).toEqual(["local-config"]);
+				previous = next;
+			};
+			const includePath = join(repository.repositoryPath, "include.cfg");
+			writeFileSync(includePath, "[core]\nignoreCase = false\n");
+			for (const [key, value] of [
+				["remote.origin.url", repository.repositoryPath],
+				["remote.kanban-private.url", repository.repositoryPath],
+				["remote.kanban-private.pushurl", repository.repositoryPath],
+				["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+				["CoRe.HooksPath", repository.repositoryPath],
+				["filter.secret.clean", "private"],
+				["kanban.crossDeviceSync.autoDeploy", "true"],
+				["include.path", includePath],
+			] as const) {
+				repository.runGit(["config", key, value]);
+				verify();
+			}
+			writeFileSync(includePath, "[core]\nignoreCase = true\n");
+			verify();
+			const path = join(previous.absoluteGitDirectoryPath, "config.worktree");
+			writeFileSync(path, '[branch "task"]\nremote = origin\n');
+			verify();
+			writeFileSync(path, '[branch "task"]\nremote = other\n');
+			verify();
+			unlinkSync(path);
+			verify();
+		} finally {
+			gitFixture.cleanup();
+		}
+	});
+
+	it("共享配置噪音不能掩盖分离工作树中真实的 HEAD、index 和文件篡改", () => {
+		const { gitFixture, repository } = createCommittedCanaryRepository("train-mutation");
+		try {
+			const { worktreePath } = repository.createLinkedWorktree({
+				worktreeDirectoryName: "train",
+				branchName: "train",
+			});
+			repository.runGit(["switch", "--detach"], { workingDirectoryPath: worktreePath });
+			const before = captureInvokingRepositoryEvidenceSnapshot(worktreePath);
+			repository.runGit(["config", "branch.other.remote", "origin"]);
+			writeFileSync(join(worktreePath, "README.md"), "changed");
+			repository.runGit(["add", "README.md"], { workingDirectoryPath: worktreePath });
+			repository.runGit(["commit", "--quiet", "-m", "tamper"], { workingDirectoryPath: worktreePath });
+			writeFileSync(join(worktreePath, "extra.txt"), "untracked");
+			expect(
+				compareInvokingRepositoryEvidenceSnapshots(before, captureInvokingRepositoryEvidenceSnapshot(worktreePath)),
+			).toEqual(["head-oid", "index", "working-tree-status"]);
+		} finally {
+			gitFixture.cleanup();
+		}
+	});
+
 	it("分别识别 config、HEAD、index 和 working tree 漂移", () => {
 		const mutationCases = [
 			{
@@ -326,7 +450,7 @@ describe.sequential("invoking repository mutation canary", () => {
 				arguments: ["-e", 'require("node:fs").unlinkSync(".git/config")'],
 			});
 			expect(result.exitCode).toBe(1);
-			expect(result.mutationCategories).toContain("git-directory-identity");
+			expect(result.mutationCategories).toEqual(["evidence-unavailable"]);
 			expect(result.diagnosticReportPath).not.toBeNull();
 			expect(existsSync(result.diagnosticReportPath ?? "")).toBe(true);
 		} finally {

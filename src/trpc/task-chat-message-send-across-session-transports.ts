@@ -40,6 +40,7 @@ import {
 import { getThisRuntimeProcessInstanceId } from "../state/runtime-process-instance-heartbeat-registry";
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
 import { recordTaskIncidentEvents } from "../task-incident-event-archive/task-incident-event-recording";
+import { CLAUDE_INBOX_DELIVERY_ENABLED } from "../terminal/claude-inbox-delivery";
 import type { TaskChatInputDeliveryOutcomeObserver, TerminalSessionManager } from "../terminal/session-manager";
 import { stashTaskTerminalInputBoxIntoPromptLibrary } from "../terminal/stash-task-terminal-input-box-into-prompt-library";
 import { runGit } from "../workspace/git-utils";
@@ -397,10 +398,12 @@ async function sendTaskChatMessageThroughSelectedTransport(
 		// runtime 在投递落定（或失败）后就地改写同一条记录——CLI 早已退出，这是唯一能把
 		// 「pending → 终态」补上的地方。写账本失败不阻断会话：启动清扫会兜底判失败。
 		const injectionIdempotencyKey = body.idempotencyKey ?? null;
-		// 原生 journal 定位独立于终态回执托管权；排队投递同样须在原生发送前持久化意图。
-		const injectionLedgerPath = injectionIdempotencyKey
-			? getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceScope.workspaceId))
-			: null;
+		// 人工排队也有本次调度的 key，但没有程序注入账本。保留取消键和 Queue 的回执观察者。
+		const injectionLedgerPath =
+			injectionIdempotencyKey &&
+			(transportPersistsProgrammaticTerminalDeliveryReceipt || deps.programmaticInjectionLedgerTaskId)
+				? getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceScope.workspaceId))
+				: null;
 		const observesProgrammaticDeliveryOutcome =
 			(transportPersistsProgrammaticTerminalDeliveryReceipt && injectionLedgerPath != null) ||
 			deps.onProgrammaticTerminalDeliverySettled != null;
@@ -439,11 +442,16 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				},
 			};
 		}
+		// 人工排队也有 source。只有绑定注入账本的队列项是程序消息，不能单凭显示来源判断。
+		const programmaticMessage = transportPersistsProgrammaticTerminalDeliveryReceipt
+			? body.source != null
+			: deps.programmaticInjectionLedgerTaskId != null;
 		const terminalSummary = terminalManager.submitTaskChatInputWhenReady(body.taskId, body.text, {
 			deferWhileUserTurn: body.source != null && body.source !== "task_main_session_handover",
-			...(terminalAgentId === "claude" &&
+			...(CLAUDE_INBOX_DELIVERY_ENABLED &&
+			terminalAgentId === "claude" &&
 			body.source &&
-			injectionIdempotencyKey &&
+			injectionLedgerPath &&
 			!deps.owningCommandExecutionId &&
 			![
 				"task_main_session_handover",
@@ -468,6 +476,8 @@ async function sendTaskChatMessageThroughSelectedTransport(
 					}
 				: {}),
 			mayAutoStashAbsentHumanInputBox:
+				// Claude 程序消息（含主会话交接）只等框空，离席也不能用 Ctrl+S 搬走草稿。
+				!(terminalAgentId === "claude" && programmaticMessage) &&
 				!deps.preserveExistingComposerDraft &&
 				contentionPolicyConfig.programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled,
 			preemptivelyStashHumanInputBox: async (taskId) => {

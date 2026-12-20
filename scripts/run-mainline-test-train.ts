@@ -2,8 +2,8 @@ import { existsSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { publicMainRef } from "../src/cross-device-sync/public-first";
-
 import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
+import { effectiveTrainWatermark } from "../src/mainline-test-train/effective-train-watermark";
 import {
 	readPersistedProvenanceSnapshotStrict,
 	triageAndAttributeMainlineFailure,
@@ -24,8 +24,6 @@ import {
 	type HostSystemIdleSnapshot,
 	type LocalKanbanRunningTasksObservation,
 	type MainlineTrainDispatchEligibilityResult,
-	observeLocalKanbanRunningTasks,
-	sampleHostSystemIdleSnapshot,
 } from "../src/mainline-test-train/mainline-test-train-dispatch-gate";
 import {
 	collectPendingFirstParentCoverage,
@@ -68,6 +66,8 @@ import {
 	runMainlineTestTrainWithAutoTriage,
 } from "../src/mainline-test-train/run-mainline-test-train-with-auto-triage";
 import { terminateOwnDescendantProcessesSync } from "../src/mainline-test-train/terminate-own-descendant-processes";
+import { readTrainFailureAssessment } from "../src/mainline-test-train/train-failure-assessment";
+import { readTrainSupervision } from "../src/mainline-test-train/train-supervision";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
@@ -227,11 +227,8 @@ export async function buildTrainStatusDispatchReadiness(input: {
 				return commitSha && treeOid ? { commitSha, treeOid } : null;
 			})();
 	if (!resolvedSnapshot) {
-		const runningTasks = await observeLocalKanbanRunningTasks({ env: input.env });
-		const hostIdle = await sampleHostSystemIdleSnapshot({
-			sampleDurationMs: policy?.idleDispatchPolicy?.cpuSampleDurationMs ?? 1500,
-			env: input.env,
-		});
+		const runningTasks = null;
+		const hostIdle = null;
 		return {
 			available: false,
 			baseRefCommitSha: null,
@@ -430,7 +427,7 @@ async function main(): Promise<void> {
 		const latestAlertRecord = await readMainlineTrainAlertRecord(triggerPaths.alertFilePath);
 		const latestAlert = buildTrainStatusLatestAlertSummary(latestAlertRecord, triggerPaths.alertFilePath);
 		const persistedTriggerState = await readTriggerState(triggerPaths.stateFilePath);
-		const currentPlatformWatermark =
+		const localWatermark =
 			detailedState.slot.kind === "valid"
 				? detailedState.slot.value.watermark
 				: (watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null);
@@ -442,6 +439,18 @@ async function main(): Promise<void> {
 					["rev-parse", "--verify", `refs/heads/${args.baseRef}^{commit}`],
 					process.env,
 				) ?? tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${args.baseRef}^{commit}`], process.env));
+		const currentPlatformWatermark =
+			observedBaseCommitSha && !detailedState.corruptedReason
+				? await effectiveTrainWatermark({
+						repositoryPath: canonicalRepoRoot,
+						baseRef: args.baseRef,
+						platformKey: runtimeEnv.platformKey,
+						targetCommitSha: observedBaseCommitSha,
+						watermark: localWatermark,
+						latestRun,
+						cachedOnly: true,
+					})
+				: localWatermark;
 		const observedBaseTreeOid = observedBaseCommitSha
 			? tryRunGit(canonicalRepoRoot, ["rev-parse", "--verify", `${observedBaseCommitSha}^{tree}`], process.env)
 			: null;
@@ -519,6 +528,12 @@ async function main(): Promise<void> {
 					platformKey: runtimeEnv.platformKey,
 					baseRef: args.baseRef,
 					runtimeCompatibility: abiProbe,
+					supervision: await readTrainSupervision({
+						gitCommonDirectory,
+						platformKey: runtimeEnv.platformKey,
+						baseRef: args.baseRef,
+					}).catch(() => ({ outage: "integrity" })),
+					assessment: latestRun ? await readTrainFailureAssessment({ runRecord: latestRun }) : null,
 					watermark: currentPlatformWatermark,
 					allPlatformWatermarks: watermarks?.watermarksByPlatform ?? {},
 					...(otherPlatformKeys.length > 0 && !currentPlatformWatermark
@@ -666,6 +681,11 @@ async function main(): Promise<void> {
 				platformKey: runtimeEnv.platformKey,
 				runId: ownRunId,
 			});
+			terminateOwnActiveTrainStageProcessGroupSync({
+				gitCommonDirectory,
+				platformKey: `${runtimeEnv.platformKey}-overlap`,
+				runId: ownRunId,
+			});
 			markOwnPendingTriageSkippedSync({ gitCommonDirectory, runId: ownRunId });
 			rmSync(
 				join(resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory }), "ephemeral-builds", ownRunId),
@@ -718,7 +738,7 @@ async function main(): Promise<void> {
 		)}\n`,
 	);
 
-	if (result.outcome === "failed") {
+	if (result.outcome === "failed" || result.outcome === "aborted") {
 		process.exit(1);
 	}
 }

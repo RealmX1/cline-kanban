@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-
 import {
 	parseLaunchdCliArgs,
 	renderMainlineTrainLaunchdPlistXml,
@@ -14,6 +14,7 @@ import {
 import {
 	buildEnvWithPreferredNodeBin,
 	parseTriggerCliArgs,
+	shouldDetachTrainTrigger,
 } from "../../../scripts/trigger-mainline-test-train-debounced";
 import { DEFAULT_IDLE_DISPATCH_POLICY } from "../../../src/mainline-test-train/base-branch-sync-validation-planner";
 import {
@@ -35,8 +36,13 @@ import type {
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
 import { DEFERRED_CLAIMED_BY_OTHER_DEVICE_DELIVERY_STATUS } from "../../../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
 import type { RunMainlineTestTrainWithAutoTriageOutput } from "../../../src/mainline-test-train/run-mainline-test-train-with-auto-triage";
-import { resolveGitCommonDirectory } from "../../../src/validation-cache/shared-validation-receipt-store";
+import {
+	evaluateSharedValidationReceiptSafetyGate,
+	resolveGitCommonDirectory,
+} from "../../../src/validation-cache/shared-validation-receipt-store";
 import { writeJsonAtomically } from "../../../src/validation-cache/validation-cache-io";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { isRvfReviewerSession } from "../../utilities/host-test-resource-concurrency-gate";
 
 const COMMIT_A = "1111111111111111111111111111111111111111";
 const COMMIT_B = "2222222222222222222222222222222222222222";
@@ -600,6 +606,42 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(dispatched).toBe(1);
 	});
 
+	it("可信失败之后又中断，重发请求留在待办但下轮巡检须遵守退避", async () => {
+		const stateRootDirectory = createTempStateDir();
+		const output = makeTrainOutput("failed", COMMIT_A, TREE_A, "mixed");
+		if (!("runRecord" in output.result)) throw new Error("缺运行记录");
+		output.result.interrupted = true;
+		const record = output.result.runRecord;
+		let executions = 0;
+		const trigger = (forceRerunFailed: boolean) =>
+			runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				stateRootDirectory,
+				debounceSeconds: 0,
+				ignoreIdleGate: true,
+				forceRerunFailed,
+				deps: {
+					readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+					readRuntimeEnvironment: () => ({
+						platformKey: "darwin-arm64-node22",
+						environmentKeySha256: ENV_KEY_1,
+						webEnvironmentKeySha256: null,
+					}),
+					readWatermark: async () => null,
+					readLatestRun: async () => (executions ? record : null),
+					executeTrain: async () => {
+						executions++;
+						return output;
+					},
+				},
+			});
+		expect(await trigger(true)).toMatchObject({ outcome: "interrupted", lastRunId: "mixed" });
+		expect(await trigger(false)).toMatchObject({ outcome: "retry_backoff", runsExecuted: 0 });
+		expect(executions).toBe(1);
+		expect(await trigger(true)).toMatchObject({ outcome: "interrupted" });
+		expect(executions).toBe(2);
+	});
 	it("同一提交跑红但从未归因时，重跑一次补上归因，而不是直接升级给用户", async () => {
 		const failedOutput = makeTrainOutput("failed", COMMIT_A, TREE_A, "run-without-triage");
 		const failedRecord = "runRecord" in failedOutput.result ? failedOutput.result.runRecord : null;
@@ -827,6 +869,70 @@ describe("mainline-test-train-debounced-trigger", () => {
 		}
 	});
 
+	it("launchd 只派生一次，Node 重启保留 worker 身份，列车和派修进程不继承", () => {
+		const args = parseTriggerCliArgs(["--reason", "launchd-watchpaths"]);
+		const first = buildEnvWithPreferredNodeBin(process.execPath, {}, shouldDetachTrainTrigger(args, false));
+		expect(first.KANBAN_TRAIN_TRIGGER_WORKER).toBe("1");
+		const reexec = buildEnvWithPreferredNodeBin(process.execPath, first, true);
+		expect(reexec.KANBAN_TRAIN_TRIGGER_WORKER).toBe("1");
+		expect(shouldDetachTrainTrigger(args, reexec.KANBAN_TRAIN_TRIGGER_WORKER === "1")).toBe(false);
+		expect(shouldDetachTrainTrigger({ ...args, detached: true }, true)).toBe(false);
+		expect(shouldDetachTrainTrigger({ ...args, dryRun: true }, false)).toBe(false);
+		expect(buildEnvWithPreferredNodeBin(process.execPath, reexec)).not.toHaveProperty("KANBAN_TRAIN_TRIGGER_WORKER");
+	});
+	it("launchd worker 入口消费内部标志，不污染根测试收据与后代进程", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const { repositoryPath, commitAllRepositoryFilesAtDate } = fixture.createNonBareRepository({
+			repositoryDirectoryName: "worker",
+		});
+		writeFileSync(join(repositoryPath, "package.json"), "{}");
+		commitAllRepositoryFilesAtDate({ message: "worker fixture", authorAndCommitterIsoDate: "2026-12-19T00:00:00Z" });
+		const env = fixture.createIsolatedChildProcessEnvironment(
+			{
+				KANBAN_TRAIN_TRIGGER_WORKER: "1",
+				KANBAN_MAINLINE_TEST_TRAIN_STATE_DIR: join(fixture.fixtureRootDirectoryPath, "train-state"),
+			},
+			{ independentPtyHostLaunchIsExcluded: true },
+		);
+		const gate = (worker: string) =>
+			evaluateSharedValidationReceiptSafetyGate({
+				repositoryPath,
+				suiteScope: "root-tests",
+				env: { KANBAN_TRAIN_TRIGGER_WORKER: worker },
+			});
+		expect(gate("1")).toMatchObject({ allowed: false, reason: "opt_in_env:KANBAN_TRAIN_TRIGGER_WORKER" });
+		// 只观察真实 CLI 子进程退出时的单个标志，不修改 Vitest 进程的环境，也不执行列车。
+		const observer = join(fixture.fixtureRootDirectoryPath, "observe.mjs");
+		const marker = join(fixture.fixtureRootDirectoryPath, "worker.txt");
+		writeFileSync(
+			observer,
+			`import {writeFileSync} from "node:fs";process.once("exit",()=>writeFileSync(${JSON.stringify(marker)}, process.env.KANBAN_TRAIN_TRIGGER_WORKER ?? ""));`,
+		);
+		const output = spawnSync(
+			process.execPath,
+			[
+				"--import",
+				join(process.cwd(), "node_modules/tsx/dist/loader.mjs"),
+				"--import",
+				observer,
+				join(process.cwd(), "scripts/trigger-mainline-test-train-debounced.ts"),
+				"--dry-run",
+				"--reason",
+				"launchd-watchpaths",
+			],
+			{ cwd: repositoryPath, env, encoding: "utf8", timeout: 30000, stdio: "pipe" },
+		);
+		if (isRvfReviewerSession(env)) {
+			expect(output.status).toBe(2);
+			expect(output.stderr).toContain("KANBAN_RVF_REVIEWER_SESSION=1");
+		} else {
+			expect(output.status, output.stderr).toBe(0);
+			expect(JSON.parse(output.stdout)).toMatchObject({ outcome: "dry_run_would_schedule" });
+		}
+		const observed = readFileSync(marker, "utf8");
+		expect(observed).toBe("");
+		expect(gate(observed).allowed).toBe(true);
+	}, 40000);
 	it("launchd plist 渲染与 CLI 参数严格解析均符合契约", () => {
 		const xml = renderMainlineTrainLaunchdPlistXml({
 			label: "com.realmx1.cline-kanban-mainline-test-train",
