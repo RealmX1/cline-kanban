@@ -57,6 +57,7 @@
 		"scripts/run-affected-checks.ts",
 		"scripts/run-incremental-full-check.ts",
 		"scripts/run-mainline-test-train.ts",
+		"scripts/compare-mainline-test-train.ts",
 		"scripts/plan-base-branch-sync-validation.ts",
 		"scripts/run-sync-tier1-with-contract-guards.ts",
 		"scripts/trigger-mainline-test-train-debounced.ts",
