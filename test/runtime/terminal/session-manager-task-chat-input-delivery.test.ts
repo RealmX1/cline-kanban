@@ -45,6 +45,7 @@ import type {
 	NativeAgentConversationActivityReadResult,
 	ReadNativeAgentConversationActivityInput,
 } from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
+import * as nativeActivity from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { resolveQueuedPromptDispatchBlockReason } from "../../../src/core/queued-task-prompt-delivery-dispatch-eligibility";
 import { applySessionFacets, isNotifiableUserTurn, resolveSessionFacets } from "../../../src/core/session-activity";
@@ -89,12 +90,11 @@ function createMockPtySession(pid: number, request: MockSpawnRequest) {
 	};
 }
 
-// 纯净的 Claude 输入框就绪信号（无连接错误文案，避免触发 connection-drop episode 干扰投递）。
-const CLAUDE_READY_PROMPT = "╭──────────────────────╮\n│ > │\n╰──────────────────────╯";
+// 结构判定和占用判断必须读到同一个当前输入框。
+const CLAUDE_READY_PROMPT = ["─".repeat(80), "❯\u00a0", "─".repeat(80)].join("\n");
 
-// 结构就绪判定（terminal-input-box-reader）读的是 buffer 行，不是 serialize 出来的字符串。
-// fake 按同一契约从视口文本派生行快照。注意本套件的提示符 fixture 用的是**旧版** `╭` / `>` 画法，
-// 结构判定对它不命中 → 判定继续落到下面的正则通道，既有用例语义原样保持。
+const CLAUDE_READY_SCREEN = `${CLAUDE_READY_PROMPT.replaceAll("\n", "\r\n")}\u001b[2;3H`;
+
 function toScreenSnapshot(viewportText: string, columnCount = 80) {
 	const lines = viewportText.split("\n").map((text) => ({
 		text,
@@ -116,7 +116,8 @@ function toScreenSnapshot(viewportText: string, columnCount = 80) {
 	return {
 		lines,
 		columnCount,
-		...(cursorRow >= 0 ? { cursorRow, cursorColumn: 2 } : {}),
+		cursorRow: cursorRow >= 0 ? cursorRow : lines.findIndex((line) => line.text.startsWith("❯")),
+		cursorColumn: 2,
 	};
 }
 
@@ -1297,7 +1298,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		const session = getSession();
 		const write = (session as NonNullable<typeof session>).write;
 
-		(session as NonNullable<typeof session>).triggerData(CLAUDE_READY_PROMPT);
+		(session as NonNullable<typeof session>).triggerData(CLAUDE_READY_SCREEN);
 		const accepted = manager.submitTaskChatInputWhenReady("task-deliver-ready", "继续 RVF");
 		expect(accepted).not.toBeNull();
 		// 沉降期内不立即写（这正是修复点：避免 Stop 后 TUI 重绘态下立即写导致 CR 被吞）。
@@ -1308,6 +1309,119 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(write).toHaveBeenCalledWith("SUBMIT[继续 RVF]");
 
 		manager.stopTaskSession("task-deliver-ready");
+	});
+
+	it("Claude 2.1.353 新终端首屏只有淡色提示，首次交接不需按键即可提交", async () => {
+		const getSession = spawnManagerWithSession(2101);
+		const manager = new TerminalSessionManager();
+		const taskId = "fresh-claude";
+		await startSession(manager, taskId);
+		const session = getSession();
+		if (!session) throw new Error("缺少测试终端");
+		// 实屏输入区域的 ANSI 回放，提示符不带 dim，光标回到首个正文单元格。
+		const rule = "─".repeat(80);
+		session.triggerData(`${rule}\r\n❯\u00a0\u001b[2mTry "how do I log an error?"\u001b[22m\r\n${rule}\u001b[2;3H`);
+		const text = "KANBAN_MAIN_SESSION_HANDOVER_REPORT:test:report:0\n请读取 HANDOVER.md";
+		manager.submitTaskChatInputWhenReady(taskId, text, { validateBeforeTerminalWrite: async () => {} });
+		await vi.advanceTimersByTimeAsync(SETTLE_MS + PASTE_INGESTION_MAX_WAIT_MS);
+		expect(session.write.mock.calls).toEqual([[`SUBMIT[${text}]`], ["\r"]]);
+		manager.stopTaskSession(taskId);
+	});
+
+	it.each([
+		"baseline",
+		"live",
+		"read_error",
+		"open_missing",
+		"other_path",
+		"resume",
+		"initial",
+		"partial",
+		"duplicate",
+		"old",
+		"different",
+		"attributed",
+	])("Claude 首次 CR 前转录不存在时仍须确证本代唯一新输入（%s）", async (scenario) => {
+		const getSession = spawnManagerWithSession(2102);
+		const manager = new TerminalSessionManager();
+		const taskId = "claude-before-transcript";
+		const transcriptPath = "/isolated/first.jsonl";
+		const nativeSessionId = "first";
+		if (scenario === "resume")
+			prepareAgentLaunchMock.mockResolvedValueOnce({
+				binary: "claude",
+				args: [],
+				env: {},
+				resumesPriorAgentConversation: true,
+			});
+		const read = vi.spyOn(nativeActivity, "readNativeAgentConversationActivity").mockRejectedValue(
+			Object.assign(new Error("stat"), {
+				code: scenario === "read_error" ? "EACCES" : "ENOENT",
+				syscall: scenario === "open_missing" ? "open" : "stat",
+				path: scenario === "other_path" ? "/other" : transcriptPath,
+			}),
+		);
+		try {
+			await manager.startTaskSession({
+				taskId,
+				agentId: "claude",
+				binary: "claude",
+				args: [],
+				cwd: "/isolated",
+				prompt: scenario === "initial" ? "initial" : "",
+			});
+			const summary = manager.applyAgentNativeConversationSessionIdentity(taskId, {
+				nativeSessionId,
+				sourceAgentId: "claude",
+				transcriptPath,
+				observedAt: Date.now(),
+			});
+			const runtimeSessionIncarnationId = summary?.runtimeSessionIncarnationId;
+			if (!runtimeSessionIncarnationId) throw new Error("缺少会话代际");
+			getSession()?.triggerData(CLAUDE_READY_SCREEN);
+			const onDeliveryOutcome = vi.fn();
+			manager.submitTaskChatInputWhenReady(taskId, "交接材料", { onDeliveryOutcome });
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + PASTE_INGESTION_MAX_WAIT_MS);
+			expect(getSession()?.write).toHaveBeenLastCalledWith("\r");
+			expect(read).toHaveBeenCalled();
+			const event = {
+				eventId: "claude:first:new",
+				observedAtMs: Date.now() - (scenario === "old" ? 2000 : 0),
+				submittedPromptText: scenario === "different" ? "别的内容" : "交接材料",
+			};
+			if (scenario === "attributed")
+				manager.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, event.eventId);
+			if (scenario === "live")
+				manager.confirmAcceptedAgentConversationInput(taskId, {
+					runtimeSessionIncarnationId,
+					nativeSessionId,
+					...event,
+				});
+			else
+				manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(taskId, {
+					runtimeSessionIncarnationId,
+					nativeSessionId,
+					baselineCoversWholeIncarnation: scenario !== "partial",
+					acceptedUserInputs: scenario === "duplicate" ? [event, { ...event, eventId: "another" }] : [event],
+				});
+			if (scenario === "different" || scenario === "partial" || scenario === "duplicate")
+				manager.confirmAcceptedAgentConversationInput(taskId, {
+					runtimeSessionIncarnationId,
+					nativeSessionId,
+					eventId: "claude:first:later",
+					observedAtMs: Date.now(),
+					submittedPromptText: "交接材料",
+				});
+			if (scenario === "baseline" || scenario === "live")
+				expect(onDeliveryOutcome).toHaveBeenCalledExactlyOnceWith({
+					status: "delivered_and_submit_confirmed",
+					reason: null,
+				});
+			else expect(onDeliveryOutcome).not.toHaveBeenCalled();
+		} finally {
+			read.mockRestore();
+			manager.stopTaskSession(taskId);
+		}
 	});
 
 	it("起初未就绪、之后变就绪：仅在变就绪后的轮询写入", async () => {
@@ -1326,7 +1440,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(write).not.toHaveBeenCalled();
 
 		// 现在渲染出输入框 → 下一次轮询命中就绪。
-		(session as NonNullable<typeof session>).triggerData(CLAUDE_READY_PROMPT);
+		(session as NonNullable<typeof session>).triggerData(CLAUDE_READY_SCREEN);
 		await vi.advanceTimersByTimeAsync(RECHECK_MS);
 		expect(write).toHaveBeenCalledTimes(1);
 		expect(write).toHaveBeenCalledWith("SUBMIT[继续 RVF]");
@@ -1780,7 +1894,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 			agentId: "claude",
 			state: "running",
 		} as unknown as RuntimeTaskSessionSummary;
-		// 受控 mirror：getViewportSnapshot（就绪判定实际 await 的方法）返回一个直到我们放行才 resolve
+		// 受控 mirror：getScreenSnapshot（就绪判定实际 await 的方法）返回一个直到我们放行才 resolve
 		// 的 promise，模拟「旧 attempt 卡在 await 中」。
 		let releaseFirstSnapshot: (() => void) | null = null;
 		let snapshotCalls = 0;
@@ -1799,9 +1913,8 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 			},
 			terminalStateMirror: {
 				getSnapshot: async () => ({ snapshot: CLAUDE_READY_PROMPT, cols: 80, rows: 24 }),
-				// 旧画法 fixture 上结构判定不命中，故挂起点仍落在 getViewportSnapshot（本用例的模拟对象）。
-				getScreenSnapshot: async () => toScreenSnapshot(CLAUDE_READY_PROMPT),
-				getViewportSnapshot: async () => {
+				getViewportSnapshot: async () => ({ snapshot: CLAUDE_READY_PROMPT, cols: 80, rows: 24 }),
+				getScreenSnapshot: async () => {
 					snapshotCalls += 1;
 					if (snapshotCalls === 1) {
 						// 第一次（旧投递的 attempt）：挂起，直到测试放行——期间安排第二次投递取代它。
@@ -1809,7 +1922,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 							releaseFirstSnapshot = resolve;
 						});
 					}
-					return { snapshot: CLAUDE_READY_PROMPT, cols: 80, rows: 24 };
+					return toScreenSnapshot(CLAUDE_READY_PROMPT);
 				},
 			},
 			listenerIdCounter: 1,
@@ -1923,7 +2036,13 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		}
 		expect(preemptiveStashCalls).toBe(0);
 		expect(write).not.toHaveBeenCalled();
-		expect(outcomes).toEqual([{ status: "delivery_failed", reason: "human_terminal_contention_timeout" }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivery_failed",
+				reason: "human_terminal_contention_timeout",
+				failureNote: expect.stringContaining("尚未提交的输入"),
+			},
+		]);
 		// 收尾后不再有人在等这个框，挂起可见性必须随之消失。
 		expect(entry.summary.terminalDeliveryContention ?? null).toBeNull();
 	});
@@ -2123,7 +2242,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 			Date.now(),
 		);
 		const { write } = installFakeClaudeEntry(manager, "task-contention-never-preempt", {
-			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			mirrorSnapshot: CLAUDE_READY_PROMPT.replace("❯\u00a0", "❯ 未发的草稿"),
 			state: "running",
 			lastUserInputAt: Date.now() - HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS - 1_000,
 			inputBoxOccupancyTracker: trackerWithAbandonedSentence,
@@ -2146,7 +2265,11 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(outcomes).toEqual([
 			// 人不在场 ⇒ 原因码不是 human_terminal_contention_timeout（那一条的语义是「人正在这个终端上
 			// 干活，本轮别重投」）。这里没有任何人在等，是机器这侧拿不下这个框，故可择机重投。
-			{ status: "delivery_failed", reason: "terminal_input_box_contended_but_unstashable" },
+			{
+				status: "delivery_failed",
+				reason: "terminal_input_box_contended_but_unstashable",
+				failureNote: expect.stringContaining("尚未提交的输入"),
+			},
 		]);
 	});
 
@@ -2244,7 +2367,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 			Date.now(),
 		);
 		const { write } = installFakeClaudeEntry(manager, "task-contention-deterministic-decline", {
-			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			mirrorSnapshot: CLAUDE_READY_PROMPT.replace("❯\u00a0", "❯ 未发的草稿"),
 			state: "running",
 			// 人不在场 ⇒ 允许抢占，于是每一拍都会真的调一次执行者。
 			lastUserInputAt: Date.now() - HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS - 1_000,
@@ -2267,7 +2390,13 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		await vi.advanceTimersByTimeAsync(SETTLE_MS + RECHECK_MS * 5);
 		expect(preemptiveStashCalls).toBe(6);
 		expect(write).not.toHaveBeenCalled();
-		expect(outcomes).toEqual([{ status: "delivery_failed", reason: "terminal_input_box_contended_but_unstashable" }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivery_failed",
+				reason: "terminal_input_box_contended_but_unstashable",
+				failureNote: expect.stringContaining("尚未提交的输入"),
+			},
+		]);
 
 		// 收尾之后不再重探：定时器真的停了，而不是继续空转到预算耗尽。
 		await vi.advanceTimersByTimeAsync(DEADLINE_PLUS_MAX_YIELD_MS);
@@ -2287,7 +2416,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 			Date.now(),
 		);
 		installFakeClaudeEntry(manager, "task-contention-stash-already-in-flight", {
-			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			mirrorSnapshot: CLAUDE_READY_PROMPT.replace("❯\u00a0", "❯ 未发的草稿"),
 			state: "running",
 			lastUserInputAt: Date.now() - HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS - 1_000,
 			inputBoxOccupancyTracker: trackerLatchedNonEmpty,
@@ -2312,7 +2441,13 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 
 		// 预算真的耗尽时才诚实收尾。
 		await vi.advanceTimersByTimeAsync(DEADLINE_PLUS_MAX_YIELD_MS);
-		expect(outcomes).toEqual([{ status: "delivery_failed", reason: "terminal_input_box_contended_but_unstashable" }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivery_failed",
+				reason: "terminal_input_box_contended_but_unstashable",
+				failureNote: expect.stringContaining("尚未提交的输入"),
+			},
+		]);
 	});
 
 	// 反面：outcome 在变说明撞的不是同一堵墙（库锁竞争、换代这类真瞬态），此时快速收尾是错的——
@@ -2326,7 +2461,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 			Date.now(),
 		);
 		installFakeClaudeEntry(manager, "task-contention-alternating-decline", {
-			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			mirrorSnapshot: CLAUDE_READY_PROMPT.replace("❯\u00a0", "❯ 未发的草稿"),
 			state: "running",
 			lastUserInputAt: Date.now() - HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS - 1_000,
 			inputBoxOccupancyTracker: trackerLatchedNonEmpty,
@@ -2351,7 +2486,13 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(outcomes).toEqual([]);
 
 		await vi.advanceTimersByTimeAsync(DEADLINE_PLUS_MAX_YIELD_MS);
-		expect(outcomes).toEqual([{ status: "delivery_failed", reason: "terminal_input_box_contended_but_unstashable" }]);
+		expect(outcomes).toEqual([
+			{
+				status: "delivery_failed",
+				reason: "terminal_input_box_contended_but_unstashable",
+				failureNote: expect.stringContaining("尚未提交的输入"),
+			},
+		]);
 	});
 
 	it("有还原不了的粘贴时降级为挂起：绝不为投递成功率去赌一段还原不了的人类输入", async () => {
@@ -2367,7 +2508,7 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		}
 		expect(trackerWithUnrecoverablePaste.unrecoverablePasteCount).toBeGreaterThan(0);
 		const { write } = installFakeClaudeEntry(manager, "task-contention-unrecoverable", {
-			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			mirrorSnapshot: CLAUDE_READY_PROMPT.replace("❯\u00a0", "❯ 未发的草稿"),
 			state: "running",
 			lastUserInputAt: Date.now() - HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS - 1_000,
 			inputBoxOccupancyTracker: trackerWithUnrecoverablePaste,
@@ -2390,7 +2531,11 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(outcomes).toEqual([
 			// 人不在场 ⇒ 原因码不是 human_terminal_contention_timeout（那一条的语义是「人正在这个终端上
 			// 干活，本轮别重投」）。这里没有任何人在等，是机器这侧拿不下这个框，故可择机重投。
-			{ status: "delivery_failed", reason: "terminal_input_box_contended_but_unstashable" },
+			{
+				status: "delivery_failed",
+				reason: "terminal_input_box_contended_but_unstashable",
+				failureNote: expect.stringContaining("尚未提交的输入"),
+			},
 		]);
 	});
 
@@ -2429,7 +2574,11 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		expect(outcomes).toEqual([
 			// 人不在场 ⇒ 原因码不是 human_terminal_contention_timeout（那一条的语义是「人正在这个终端上
 			// 干活，本轮别重投」）。这里没有任何人在等，是机器这侧拿不下这个框，故可择机重投。
-			{ status: "delivery_failed", reason: "terminal_input_box_contended_but_unstashable" },
+			{
+				status: "delivery_failed",
+				reason: "terminal_input_box_contended_but_unstashable",
+				failureNote: "无法区分终端界面提示和未发送的草稿，消息没有写入。",
+			},
 		]);
 	});
 
@@ -2473,45 +2622,121 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		};
 		(manager as unknown as { entries: Map<string, typeof entry> }).entries.set("task-codex-no-box-grammar", entry);
 
-		manager.submitTaskChatInputWhenReady("task-codex-no-box-grammar", "继续 RVF");
+		const onDeliveryOutcome = vi.fn();
+		manager.submitTaskChatInputWhenReady("task-codex-no-box-grammar", "继续 RVF", { onDeliveryOutcome });
 		await vi.advanceTimersByTimeAsync(SETTLE_MS);
 		expect(write).not.toHaveBeenCalled();
 		expect(entry.summary).toMatchObject({
 			terminalDeliveryContention: { waitingForHumanBecauseAutomaticPreemptionIsUnavailable: true },
 		});
-	});
-
-	it("屏上有字但输入侧接得上人（该会话收到过人类字节）→ 判为 agent 自绘的空框占位提示，照常投递", async () => {
-		// Claude 偶发在空框里渲染 `Try "..."`。它恰好出现在 followup 的目标态（agent 完工、框空），
-		// 若被当成人类内容，每一条 followup 都会挂到预算耗尽——比修复前更差。
-		const manager = new TerminalSessionManager();
-		const boundary = "─".repeat(80);
-		const viewportWithPlaceholderHint = [
-			"  ⏺ 上一轮 agent 输出",
-			boundary,
-			'❯ Try "edit session-manager.ts to..."',
-			boundary,
-			"  ⏸ manual mode on",
-		].join("\n");
-		// 这条 PTY 收到过人类字节（且已提交）：输入侧接得上人，它说「框里没有未提交内容」就可信。
-		const trackerThatHasSeenHuman = createTerminalInputBoxOccupancyTrackerState();
-		recordTerminalInputBytesIntoOccupancyTracker(
-			trackerThatHasSeenHuman,
-			Buffer.from("已经提交掉的一句\r", "utf8"),
-			Date.now(),
+		await vi.advanceTimersByTimeAsync(DEADLINE_PLUS_MAX_YIELD_MS + RECHECK_MS);
+		expect(onDeliveryOutcome).toHaveBeenCalledWith(
+			expect.objectContaining({
+				reason: "terminal_input_box_contended_but_unstashable",
+				failureNote: "无法可靠读取终端输入框，消息没有写入。",
+			}),
 		);
-		const { write } = installFakeClaudeEntry(manager, "task-contention-placeholder", {
-			mirrorSnapshot: viewportWithPlaceholderHint,
-			state: "running",
-			lastUserInputAt: null,
-			inputBoxOccupancyTracker: trackerThatHasSeenHuman,
-		});
-
-		manager.submitTaskChatInputWhenReady("task-contention-placeholder", "继续 RVF");
-		await vi.advanceTimersByTimeAsync(SETTLE_MS);
-		expect(write).toHaveBeenCalledTimes(1);
-		expect(write).toHaveBeenCalledWith("SUBMIT[继续 RVF]");
 	});
+
+	it.each([false, true])("全段淡色的动态建议允许首条消息投递，曾经输入过=%s", async (seenHuman) => {
+		const manager = new TerminalSessionManager();
+		const tracker = createTerminalInputBoxOccupancyTrackerState();
+		if (seenHuman) recordTerminalInputBytesIntoOccupancyTracker(tracker, Buffer.from("已提交\r"), Date.now());
+		const taskId = "task-contention-placeholder";
+		const { write, entry } = installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "awaiting_review",
+			reviewReason: "hook",
+			inputBoxOccupancyTracker: tracker,
+		});
+		const screen = toScreenSnapshot(CLAUDE_READY_PROMPT);
+		screen.lines[0].text = `${"─".repeat(69)} my-agent ─`;
+		screen.lines[1].text = `❯\u00a0建议 ABC${" ".repeat(70)}`;
+		screen.lines[1].dimmedTextColumnRanges = [[2, 10]];
+		entry.terminalStateMirror.getScreenSnapshot = async () => screen;
+		const onDeliveryOutcome = vi.fn();
+		manager.submitTaskChatInputWhenReady(taskId, "继续", { deferWhileUserTurn: true, onDeliveryOutcome });
+		await vi.advanceTimersByTimeAsync(SETTLE_MS);
+		expect(write).toHaveBeenCalledExactlyOnceWith("SUBMIT[继续]");
+		await vi.advanceTimersByTimeAsync(PASTE_INGESTION_MAX_WAIT_MS);
+		expect(onDeliveryOutcome).not.toHaveBeenCalled();
+		confirmCorrespondingNativeInput(manager, taskId, "继续");
+		expect(onDeliveryOutcome).toHaveBeenCalledExactlyOnceWith({
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+		});
+	});
+
+	it("写前校验期间的人工输入尚未回显，也必须作废之前的空框读数", async () => {
+		const manager = new TerminalSessionManager();
+		const taskId = "input-during-validation";
+		const { write } = installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "running",
+		});
+		const validate = vi.fn(async () => {
+			manager.writeInput(taskId, Buffer.from("半行"));
+		});
+		const onDeliveryOutcome = vi.fn();
+		manager.submitTaskChatInputWhenReady(taskId, "交接", {
+			validateBeforeTerminalWrite: validate,
+			onDeliveryOutcome,
+		});
+		await vi.advanceTimersByTimeAsync(SETTLE_MS + RECHECK_MS);
+		expect(validate).toHaveBeenCalledTimes(1);
+		expect(write).toHaveBeenCalledTimes(1);
+		expect(String(write.mock.calls[0][0])).toBe("半行");
+		manager.submitTaskChatInputWhenReady(taskId, "后续投递");
+		expect(onDeliveryOutcome).toHaveBeenCalledExactlyOnceWith({
+			status: "delivery_failed",
+			reason: "superseded_by_later_delivery",
+			submissionMayHaveStarted: false,
+		});
+	});
+
+	it.each(["draft", "mixed", "unknown", "moved", "folded", "wrap", "tracked", "changed"])(
+		"Claude 不能确证空框时保留草稿，不写入或暂存（%s）",
+		async (scenario) => {
+			const manager = new TerminalSessionManager();
+			const taskId = "task-uncertain";
+			const tracker = createTerminalInputBoxOccupancyTrackerState();
+			recordTerminalInputBytesIntoOccupancyTracker(
+				tracker,
+				Buffer.from(scenario === "tracked" ? "写到一半" : "已提交\r"),
+				Date.now(),
+			);
+			const { write, entry } = installFakeClaudeEntry(manager, taskId, {
+				mirrorSnapshot: CLAUDE_READY_PROMPT,
+				state: "awaiting_review",
+				inputBoxOccupancyTracker: tracker,
+			});
+			const screen = toScreenSnapshot(CLAUDE_READY_PROMPT);
+			const text = scenario === "folded" ? "[Pasted text #1 +11 lines]" : 'Try "how do I log an error?"';
+			screen.lines[1].text = `❯\u00a0${text}`.padEnd(80);
+			screen.lines[1].dimmedTextColumnRanges =
+				scenario === "draft" ? [] : scenario === "mixed" ? [[3, 30]] : [[2, 2 + text.length]];
+			if (scenario === "unknown") Reflect.deleteProperty(screen.lines[1], "dimmedTextColumnRanges");
+			if (scenario === "moved") screen.cursorColumn++;
+			if (scenario === "wrap")
+				screen.lines.splice(2, 0, { text: "  draft", isWrapped: false, dimmedTextColumnRanges: [] });
+			entry.terminalStateMirror.getScreenSnapshot = async () => screen;
+			const original = screen.lines[1].text;
+			const validate = vi.fn(async () => {
+				if (scenario === "changed") screen.lines[1].dimmedTextColumnRanges = [];
+			});
+			const stash = vi.fn(async () => "stashed_into_prompt_library" as const);
+			manager.submitTaskChatInputWhenReady(taskId, "交接", {
+				validateBeforeTerminalWrite: validate,
+				mayAutoStashAbsentHumanInputBox: false,
+				preemptivelyStashHumanInputBox: stash,
+			});
+			await vi.advanceTimersByTimeAsync(DEADLINE_PLUS_MAX_YIELD_MS + RECHECK_MS);
+			expect(write).not.toHaveBeenCalled();
+			expect(stash).not.toHaveBeenCalled();
+			expect(validate).toHaveBeenCalledTimes(scenario === "changed" ? 1 : 0);
+			expect(screen.lines[1].text).toBe(original);
+		},
+	);
 
 	// 形态 2 的合成复现台：伪 PTY 按实测规则建模「CR 与 `ESC[201~` 同一次 write 到达即被吞」。
 	// 修复前（框架与 CR 拼在同一次 write）本用例必红：submittedTexts 恒为空——粘贴进了框，但没提交。
@@ -3341,6 +3566,7 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 		expect(outcomes).toEqual([]);
 
 		// 输入框出现 → 投递照常写入（证明它确实还活着，判它失败即撒谎）。
+		entry.terminalStateMirror.getScreenSnapshot = async () => toScreenSnapshot(CLAUDE_READY_PROMPT);
 		entry.terminalStateMirror.getViewportSnapshot = async () => ({
 			snapshot: CLAUDE_READY_PROMPT,
 			cols: 80,

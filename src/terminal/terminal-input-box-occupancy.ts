@@ -33,7 +33,7 @@
 
 import { StringDecoder } from "node:string_decoder";
 
-import type { TerminalInputBoxReading } from "./terminal-input-box-reader";
+import type { readClaudeComposerForDelivery, TerminalInputBoxReading } from "./terminal-input-box-reader";
 
 // ── 输入字节语义（真机实测，Claude Code v2.1.227）────────────────────────────────
 //
@@ -125,10 +125,7 @@ export interface TerminalInputBoxOccupancyTrackerState {
 	// 这条 PTY 一生中有没有从 writeInput 收到过哪怕一个人类字节。**不随提交 / 清空复位**——它衡量的
 	// 不是「框里有什么」，而是「输入侧这只眼睛到底接没接上人」。
 	//
-	// 用途只有一个，见 resolveProgrammaticDeliveryInputBoxContention：区分「屏上有字但输入侧说空」的
-	// 两种成因。为 true ⇒ 人类确实经本运行时打过字，那么此刻这段屏上文本最可能是 agent 自绘的空框占位
-	// 提示（Claude 实测偶发 `Try "..."`）；为 false ⇒ 输入侧压根没接上人（用户只经 tmux / 原生终端直连
-	// 这条 PTY），必须采信读屏。
+	// Claude 不凭历史按键推断当前框空。首条提交的转录缺失证据只对没有过人工输入的新进程有效。
 	hasEverObservedHumanInputBytesFromWriteInput: boolean;
 	pasteLedger: TerminalInputBoxPasteLedgerEntry[];
 	// 本次组合里载荷已被丢弃（超上限）的粘贴条数。>0 意味着「无损暂存」的前提不成立——
@@ -553,11 +550,9 @@ export interface TerminalInputBoxOccupancy {
 	inputSideByteTrackingHasKnownEmptyBaselineForCurrentComposition: boolean;
 	// 读屏那一路的结论；null = 当前屏上定位不到输入框（TUI 尚未渲染或正被全屏输出覆盖）。
 	//
-	// ⚠️ 已知假阳性：Claude 偶发在空框里渲染占位提示（`Try "..."`），此时读屏会报「非空」。
-	// 它进入保守的并之后会让投递持续让路——这不会退化成 2026-08-08 那种静默挂起，因为争用挂起
-	// 有预算，耗尽即转 `delivery_failed{human_terminal_contention_timeout}`，调用方可择机重投。
-	// 两路结论分开暴露，就是为了让争用策略能按场景决定要不要采信这一路，而不是被并死。
+	// Claude 的原始读数包含占位字。只在投递判断中另看同帧的样式和光标证据。
 	screenReadingSaysNonEmpty: boolean | null;
+	claudeComposerForDelivery?: ReturnType<typeof readClaudeComposerForDelivery>;
 	// 仅在读屏同时采集了 dim 区间时填充：true 表示输入框内存在非 dim 的可见字符，
 	// 可将 Claude 的 dim 占位提示与真实未发草稿区分开。
 	screenReadingHasNonDimmedContent?: boolean | null;
@@ -680,15 +675,15 @@ export function reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReadi
 // 单纯取「保守的并」在这里不成立：followup 投递的目标态恰恰是「agent 完工、框空」，而那正是占位
 // 提示最可能出现的时刻——并死的结果是每一条 followup 都让路到预算耗尽、诚实地失败，比修复前更差。
 //
-// 所以分歧时（输入侧说空、读屏说有）要问的不是「信谁」，而是「输入侧这只眼睛此刻可不可信」：
-// 它在这条 PTY 上收到过人类字节，就说明人是经本运行时打字的，那么这段屏上文本最可能是 agent 自己
-// 画的；它一个字节都没收到过，才是真瞎，必须采信读屏。
+// Claude 只看当前帧证据。过去经本运行时输入过，仍可能在 tmux 里另起草稿。
+// 其他终端保留历史按键判据。
 export type ProgrammaticDeliveryInputBoxContentionVerdict =
 	// 框是空的（或屏上那点东西已被判定为 agent 自绘）：可以写。
 	| "input_box_clear_for_programmatic_delivery"
 	// 人类有尚未提交的内容，且是输入侧亲眼所见：真争用，进入分层策略（挂起可见 / 自动暂存抢占）。
 	| "human_uncommitted_input_present"
-	// 屏上有字，但一个字节都没经过本运行时，且输入侧从未见过这条 PTY 的人类输入 —— 无从判断那是
+	| "input_box_unreadable_while_input_side_tracking_is_blind"
+	// 屏上有字，但本次组合未得到输入侧佐证 —— 无从判断那是
 	// 人打的还是 agent 画的。绝不写（可能插进人类的行），也绝不抢占（抢占要入库，而把 agent 的 UI
 	// 文案当用户资产存进库更糟）：只挂起，到预算耗尽诚实失败。
 	| "screen_text_uncorroborated_while_input_side_tracking_is_blind";
@@ -699,6 +694,15 @@ export function resolveProgrammaticDeliveryInputBoxContention(args: {
 }): ProgrammaticDeliveryInputBoxContentionVerdict {
 	if (args.occupancy.inputSideByteTrackingSaysNonEmpty) {
 		return "human_uncommitted_input_present";
+	}
+	switch (args.occupancy.claudeComposerForDelivery) {
+		case "empty":
+		case "placeholder":
+			return "input_box_clear_for_programmatic_delivery";
+		case "unreadable":
+			return "input_box_unreadable_while_input_side_tracking_is_blind";
+		case "unverified_text":
+			return "screen_text_uncorroborated_while_input_side_tracking_is_blind";
 	}
 	if (args.occupancy.screenReadingSaysNonEmpty !== true) {
 		return "input_box_clear_for_programmatic_delivery";

@@ -13,8 +13,7 @@ export interface TerminalDeliveryContentionNotice {
 	headline: string;
 	// 接下来会发生什么：要么等用户自己让路，要么运行时稍后自动暂存放行。
 	detail: string;
-	// 是否值得把「暂存我的输入并放行」这个动作摆出来。恒为 true —— 即便运行时随后会自动抢占，
-	// 用户此刻主动让路仍然更快、也更符合他的本意（他看见了这条提示，说明他就在跟前）。
+	// 只有确认存在未提交输入时才提示暂存。
 	shouldOfferStashAndYieldAction: boolean;
 }
 
@@ -44,9 +43,11 @@ export function describeTerminalDeliveryContention(
 			: `有 ${contention.pendingProgrammaticDeliveryCount} 条程序化投递`;
 	return {
 		headline: describeTerminalDeliveryContentionHeadline(contention, pendingDeliveryPhrase),
-		detail: contention.waitingForHumanBecauseAutomaticPreemptionIsUnavailable
-			? "在你提交、清空输入框、或点下面这个按钮之前，它不会被自动放行；等待预算耗尽后这条投递会诚实地报失败（可重投）。"
-			: "你若一直不动，运行时稍后会把这段未提交的内容无损暂存进 Prompt Library 再放行；现在点按钮可以立刻让路。",
-		shouldOfferStashAndYieldAction: true,
+		detail: !contention.inputBoxHasUncommittedText
+			? "暂时无法判断输入框能否安全写入，系统会继续检查。"
+			: contention.waitingForHumanBecauseAutomaticPreemptionIsUnavailable
+				? "在你提交、清空输入框、或点下面这个按钮之前，它不会被自动放行；等待预算耗尽后这条投递会诚实地报失败（可重投）。"
+				: "你若一直不动，运行时稍后会把这段未提交的内容无损暂存进 Prompt Library 再放行；现在点按钮可以立刻让路。",
+		shouldOfferStashAndYieldAction: contention.inputBoxHasUncommittedText,
 	};
 }

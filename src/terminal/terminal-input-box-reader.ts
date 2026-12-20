@@ -32,10 +32,7 @@
 //
 // 3. **空框不一定是空的。** Claude 有时在空框里渲染占位提示（如
 //    `❯ Try "edit session-manager.ts to..."`），且**出现与否不确定**：同一命令、同一 cwd，
-//    一次探针拍到、随后 6 次连拍 12 秒都没有。占位提示的单元格属性因此无法可靠采样，
-//    「按 dim 属性识别占位提示」不可靠。
-//    ⇒ **本模块不承担判空职责**。判空由输入侧字节跟踪（terminal-input-box-occupancy.ts）负责，
-//      本模块只负责「框在哪、框里的文本是什么」。两者在 resolveTerminalInputBoxOccupancy 汇合。
+//    2.1.353 的聚焦和失焦样式见 readClaudeComposerForDelivery。原始读框仍保留全部文本。
 //
 // ## 真机实测补充：上边框嵌入 agent 名（Claude Code v2.1.289，2026-10-05）
 //
@@ -184,6 +181,10 @@ export interface TerminalScreenSnapshot {
 	columnCount: number;
 	cursorRow?: number;
 	cursorColumn?: number;
+	// 光标下反显字符的实际列宽。仅带样式的读屏采集，不从光标位置反推反显。
+	inverseCursorCellWidth?: number;
+	// 光标所在行右侧是否有常规亮度的非空白字符，按真实单元格判定，不用字符串下标代替列号。
+	hasNonDimmedTextAfterCursor?: boolean;
 }
 
 export interface TerminalInputBoxGrammar {
@@ -370,6 +371,46 @@ export function readTerminalInputBox(
 		text: logicalLines.join("\n"),
 		softWrapJoinCount,
 	};
+}
+
+// Claude Code 2.1.353 的 Try 提示和动态建议均把光标放在正文起点。失焦时整段 dim，
+// 聚焦时首字可由反显光标覆盖，其后仍须有可见的 dim 字符。只用于程序投递，不改暂存原文。
+export function readClaudeComposerForDelivery(
+	snapshot: TerminalScreenSnapshot | null,
+	reading: TerminalInputBoxReading | null,
+): "empty" | "placeholder" | "unverified_text" | "unreadable" {
+	if (!snapshot || !reading) return "unreadable";
+	const { topBoundaryLineIndex, bottomBoundaryLineIndex } = reading.location;
+	const row = topBoundaryLineIndex + 1;
+	const line = snapshot.lines[row];
+	const start = CLAUDE_TERMINAL_INPUT_BOX_GRAMMAR.continuationIndentWidth;
+	if (
+		!line ||
+		line.isWrapped ||
+		bottomBoundaryLineIndex !== row + 1 ||
+		snapshot.cursorRow !== row ||
+		snapshot.cursorColumn !== start
+	) {
+		return reading.text ? "unverified_text" : "unreadable";
+	}
+	if (!reading.text) return "empty";
+	const ranges = line.dimmedTextColumnRanges;
+	// translateToString(false) 保留了行尾填充。由右向左数 ASCII 空格即可得到真实终端列，
+	// 无需猜测宽字符、组合字符和 emoji 在当前 xterm 版本中的宽度。
+	const end = snapshot.columnCount - (line.text.match(/ *$/u)?.[0].length ?? 0);
+	const cursorWidth = snapshot.inverseCursorCellWidth ?? 0;
+	if (!ranges?.length || /^\s|\[(?:Pasted text|Image) #\d+/u.test(reading.text)) return "unverified_text";
+	const firstDimmed = ranges[0][0];
+	if (firstDimmed !== start && (cursorWidth <= 0 || firstDimmed < start + cursorWidth)) return "unverified_text";
+	if (firstDimmed >= end || ranges.at(-1)?.[1] !== end) return "unverified_text";
+	// 经典模式的词间空格可能不带 dim。只接受单列空格，不能把远处的界面文字接到反显单字上。
+	let previousEnd = start + cursorWidth;
+	for (const [from, to] of ranges) {
+		if (from > previousEnd && (from - previousEnd !== 1 || snapshot.hasNonDimmedTextAfterCursor !== false))
+			return "unverified_text";
+		previousEnd = to;
+	}
+	return "placeholder";
 }
 
 // 检查已定位输入框内部是否包含至少一个非 dim 的可见字符，用于把 Claude 的 dim 占位提示与

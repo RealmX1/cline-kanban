@@ -38,6 +38,33 @@ beforeEach(() => {
 });
 
 describe("投递状态与撤回结果的判定", () => {
+	it.each(["无法区分终端界面提示和未发送的草稿，消息没有写入。", undefined])(
+		"争用优先显示回执详情，旧队列用中文兜底（%s）",
+		async (failureNote) => {
+			pushed.projections = [
+				{
+					...projection("settled_failed"),
+					lastDeliveryFailureNote: "The terminal input box held unsent text that could not be set aside.",
+					managedDelivery: {
+						messageType: "human_message",
+						deliveryStrategy: "immediate",
+						sourceLabel: null,
+						imageAttachmentCount: 0,
+						terminalDeliveryReceipt: {
+							status: "delivery_failed",
+							reason: "terminal_input_box_contended_but_unstashable",
+							failureNote,
+						},
+					},
+				},
+			];
+			expect(await taskMessageDeliveryTransport.readStatus(request, { trustPushedProgress: true })).toEqual({
+				status: "not_delivered",
+				reason: failureNote ?? "无法安全写入终端输入框，消息没有写入",
+			});
+		},
+	);
+
 	it.each([
 		{ label: "条目已标成取消", response: queueWith(projection("cancelled")), expected: "cancelled" },
 		{ label: "条目已不在热记录里", response: queueWith(), expected: "unconfirmed" },

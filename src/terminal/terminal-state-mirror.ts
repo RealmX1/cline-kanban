@@ -255,13 +255,17 @@ export class TerminalStateMirror {
 	private readScreen(includeDimmedTextColumnRanges: boolean): TerminalScreenSnapshot {
 		const buffer = this.terminal.buffer.active;
 		const lines: TerminalScreenLineSnapshot[] = [];
+		let hasNonDimmedTextAfterCursor = false;
 		for (let rowOffset = 0; rowOffset < this.terminal.rows; rowOffset += 1) {
 			const line = buffer.getLine(buffer.baseY + rowOffset);
 			const dimmedTextColumnRanges: [number, number][] = [];
 			if (includeDimmedTextColumnRanges && line) {
 				let dimmedRangeStart: number | null = null;
 				for (let column = 0; column <= this.terminal.cols; column += 1) {
-					const dimmed = column < this.terminal.cols && Boolean(line.getCell(column)?.isDim());
+					const cell = column < this.terminal.cols ? line.getCell(column) : undefined;
+					const dimmed = Boolean(cell?.isDim());
+					if (rowOffset === buffer.cursorY && column > buffer.cursorX && !dimmed && cell?.getChars().trim())
+						hasNonDimmedTextAfterCursor = true;
 					if (dimmed && dimmedRangeStart === null) dimmedRangeStart = column;
 					if (!dimmed && dimmedRangeStart !== null) {
 						dimmedTextColumnRanges.push([dimmedRangeStart, column]);
@@ -277,7 +281,17 @@ export class TerminalStateMirror {
 				...(includeDimmedTextColumnRanges ? { dimmedTextColumnRanges } : {}),
 			});
 		}
-		return { lines, columnCount: this.terminal.cols, cursorRow: buffer.cursorY, cursorColumn: buffer.cursorX };
+		const cursor = includeDimmedTextColumnRanges
+			? buffer.getLine(buffer.baseY + buffer.cursorY)?.getCell(buffer.cursorX)
+			: undefined;
+		return {
+			lines,
+			columnCount: this.terminal.cols,
+			cursorRow: buffer.cursorY,
+			cursorColumn: buffer.cursorX,
+			...(cursor ? { hasNonDimmedTextAfterCursor } : {}),
+			...(cursor?.isInverse() && !cursor.isDim() ? { inverseCursorCellWidth: cursor.getWidth() } : {}),
+		};
 	}
 
 	dispose(): void {

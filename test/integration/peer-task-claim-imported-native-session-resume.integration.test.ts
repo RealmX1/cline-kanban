@@ -92,19 +92,20 @@ const runHook = (eventName, extra) => {
 		}
 	}
 };
+const readyScreen = 'Claude Code\r\n────────────────────────────────────────\r\n❯\u00a0\x1b[7mT\x1b[27;2mry "explain this code"\x1b[22m\r\n────────────────────────────────────────\x1b[1A\r\x1b[2C';
 const runTurn = (text) => {
 	appendTranscript({ type: "user", promptSource: "typed", message: { role: "user", content: text } });
 	runHook("UserPromptSubmit", { prompt: text });
 	appendTranscript({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "已收到：" + text }] } });
 	runHook("Stop", { stop_hook_active: false });
-	process.stdout.write("\n❯ ");
+	process.stdout.write("\r\n" + readyScreen);
 };
 if (!fs.existsSync(transcriptPath)) appendTranscript({ type: "summary", summary: "fake claude conversation" });
 // 真实 claude 启动要几秒；首轮稍等再跑，免得接受证据早于 Kanban 登记这条首条消息的投递。
 setTimeout(() => {
 	runHook("SessionStart", { source: resumedSessionId ? "resume" : "startup" });
 	// Kanban 按 Claude 的启动画面与输入框提示判断就绪，之后才往 PTY 投递消息。
-	process.stdout.write("Claude Code\n❯ ");
+	process.stdout.write(readyScreen);
 	if (prompt) setTimeout(() => runTurn(prompt), 1500);
 }, 1000);
 let pending = "";

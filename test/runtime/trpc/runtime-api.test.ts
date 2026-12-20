@@ -1403,6 +1403,62 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			}
 		});
 
+		it("Claude 待答校验后仍被挡在首次写入前，保留草稿并按未提交处理", async () => {
+			const { terminalManager, workspaceScope, api } = createColdRuntimeFixture("pty_terminal");
+			const summary = createSummary({
+				agentId: "claude",
+				sessionTransport: "pty_terminal",
+				runtimeSessionIncarnationId: "current",
+			});
+			vi.spyOn(terminalManager, "getSummary").mockReturnValue(summary);
+			vi.spyOn(terminalManager, "resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery").mockResolvedValue(
+				true,
+			);
+			const submit = vi
+				.spyOn(terminalManager, "submitTaskChatInputWhenReady")
+				.mockImplementation((_id, _text, options) => {
+					void options?.validateBeforeTerminalWrite?.("before_first_transport_write").then(() =>
+						options.onDeliveryOutcome?.({
+							status: "delivery_failed",
+							reason: "superseded_by_later_delivery",
+							submissionMayHaveStarted: false,
+						}),
+					);
+					return summary;
+				});
+			const decisionId = "claude-pending";
+			try {
+				await recordAgentRaisedPendingUserDecision(workspaceScope.workspaceId, {
+					workspaceId: workspaceScope.workspaceId,
+					taskId: summary.taskId,
+					decisionId,
+					agentId: "claude",
+					sessionTransport: "pty_terminal",
+					decisionKind: "ordinary_user_question",
+					questionMarkdown: "继续吗？",
+					options: [],
+					allowsFreeformAnswer: true,
+					askedAt: 1,
+					graceDeadlineAt: null,
+					originRuntimeSessionIncarnationId: "previous",
+					originTurnSequence: 1,
+					sourceHarnessSignal: "claude:AskUserQuestion",
+				});
+				await api.answerAgentRaisedPendingUserDecision(workspaceScope, {
+					decisionId,
+					selectedOptionIds: [],
+					freeformText: "继续",
+				});
+				expect(submit.mock.calls[0]?.[2]?.mayAutoStashAbsentHumanInputBox).toBe(false);
+				expect(
+					(await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId))[0]?.answerDeliveryState,
+				).toBe("delivery_failed");
+			} finally {
+				terminalManager.markInterruptedAndStopAll();
+				rmSync(`/tmp/kanban-workspaces/${workspaceScope.workspaceId}`, { recursive: true, force: true });
+			}
+		});
+
 		it.each([
 			{ sessionTransport: "pty_terminal", isCurrentMain: false, isLegacyMain: false },
 			{ sessionTransport: "acp_stdio_subprocess", isCurrentMain: false, isLegacyMain: false },
@@ -3946,8 +4002,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		// 注入）→ deferWhileUserTurn=true：遇 agent 正等用户拍板的模态时让位挂起、不打断（Fix B）。
 		// 带 idempotencyKey → 同时登记诚实回执：runtime 在投递落定后经 onDeliveryOutcome 回写注入账本，
 		// 这是「CLI 已退出不再意味着状态不会变」的接线点。
-		// 争用分层：策略取自配置（默认 auto = 允许在人不在场时自动暂存抢占），抢占执行者就是
-		// Ctrl+S 那条暂存链路本身（只是 origin 标成「被程序化投递抢占」）。
+		// 即使配置允许自动暂存，Claude 程序消息也必须原地保留草稿。
 		expect(terminalManager.submitTaskChatInputWhenReady).toHaveBeenCalledWith("task-1", "please continue", {
 			deferWhileUserTurn: true,
 			idempotencyKey: "rvf-run-1",
@@ -3958,7 +4013,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				requestOriginRuntimeProcessInstanceId: expect.any(String),
 			},
 			onDeliveryOutcome: expect.any(Function),
-			mayAutoStashAbsentHumanInputBox: true,
+			mayAutoStashAbsentHumanInputBox: agentId !== "claude",
 			preemptivelyStashHumanInputBox: expect.any(Function),
 		});
 		expect(response.summary).toEqual(summary);
@@ -5101,9 +5156,7 @@ describe("createRuntimeApi stashTerminalInputBoxToPromptLibrary", () => {
 			{
 				taskId: "task-1",
 				text: "继续 RVF",
-				source: "review-validate-fix",
-				idempotencyKey: "rvf-contention-1",
-				promptSha256: "abc123",
+				// 没有后台 source 的用户主动发送仍遵循暂存配置。
 			},
 			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
 		);

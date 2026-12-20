@@ -13,6 +13,7 @@ import {
 	TASK_MESSAGE_TERMINAL_DELIVERY_FAILURE_REASONS,
 	TASK_MESSAGE_TERMINAL_DELIVERY_STATUSES,
 } from "../core/task-message-injection-ledger";
+import { isTerminalInputBoxContention, TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../core/terminal-input-box-contention";
 import {
 	claimOutboundChecks,
 	delivered,
@@ -46,6 +47,10 @@ const receiptSchema = z.object({
 	terminal_delivery_status_updated_at: z.string().transform(Date.parse).pipe(z.number().finite()),
 	terminal_delivery_status: z.enum(TASK_MESSAGE_TERMINAL_DELIVERY_STATUSES),
 	terminal_delivery_failure_reason: z.enum(TASK_MESSAGE_TERMINAL_DELIVERY_FAILURE_REASONS).optional(),
+	terminal_delivery_failure_detail: z
+		.enum(Object.values(TERMINAL_INPUT_BOX_FAILURE_NOTES))
+		.optional()
+		.catch(undefined),
 	submission_may_have_started: z.boolean().optional(),
 	claude_inbox_delivery: z.object({ nativeEventId: z.string().min(1).optional() }).optional(),
 	codex_native_prompt_delivery_evidence: codexNativePromptDeliveryEvidenceSchema.optional(),
@@ -127,6 +132,10 @@ export function applyReceipt(
 	row.remoteUpdatedAt = r.terminal_delivery_status_updated_at;
 	row.remoteStatus = r.terminal_delivery_status;
 	row.failure = r.terminal_delivery_failure_reason;
+	row.failureDetail =
+		row.remoteStatus === "delivery_failed" && isTerminalInputBoxContention(row.failure)
+			? r.terminal_delivery_failure_detail
+			: undefined;
 	row.updatedAt = Date.now();
 	// 补充读卡暂时失败，保留回执字段和上次本机判定，下一轮仍可核实。
 	if (cardCreatedAt === null) {

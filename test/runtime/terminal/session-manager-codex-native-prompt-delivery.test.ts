@@ -1193,10 +1193,15 @@ describe("session manager 的 Codex 原生投递", () => {
 			const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
 			const { entry, active, write } = installSession(manager, "");
 			entry.summary.agentId = "claude";
-			entry.terminalStateMirror.getViewportSnapshot = async () => ({
-				snapshot: "╭──────────────────────╮\n│ > │\n╰──────────────────────╯",
-				cols: 80,
-				rows: 24,
+			entry.terminalStateMirror.getScreenSnapshot = async () => ({
+				columnCount: 80,
+				cursorRow: 1,
+				cursorColumn: 2,
+				lines: ["─".repeat(80), "❯\u00a0", "─".repeat(80)].map((text) => ({
+					text,
+					isWrapped: false,
+					dimmedTextColumnRanges: [],
+				})),
 			});
 			Object.assign(active, {
 				workspaceTrustBuffer: null,

@@ -131,6 +131,31 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			expect(unexpectedTransportAccess).not.toHaveBeenCalled();
 		}));
 
+	it("交接到 Claude 时把输入框保护原因保留在交接状态和发送账本", async () =>
+		fixture(async (f) => {
+			const failureNote = "无法区分终端界面提示和未发送的草稿，消息没有写入。";
+			f.sendTaskChatMessage.mockResolvedValueOnce({
+				ok: true,
+				summary: null,
+				terminalDelivery: {
+					status: "delivery_failed",
+					reason: "terminal_input_box_contended_but_unstashable",
+					failureNote,
+				},
+			});
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: { kind: "new_agent_session", agentId: "claude" },
+			});
+			await coordinator.sweep();
+			await coordinator.sweep();
+			expect((await readReportDeliveryLedger(f))[0]?.terminal_delivery_failure_detail).toBe(failureNote);
+			expect((await coordinator.getStatus(f.scope, { taskId: "task-1" })).record?.errorMessage).toContain(
+				failureNote,
+			);
+		}));
+
 	it.each([false, true])(
 		"明确未提交回执允许保留失败账本并安全重试（重启=%s）",
 		async (restart) =>

@@ -228,6 +228,7 @@ import {
 	resolveTaskChatMessageTargetConversationSessionSummary,
 } from "../core/task-main-conversation-session-binding";
 import { getTaskMessageInjectionLedgerPath } from "../core/task-message-injection-ledger";
+import { isTerminalInputBoxContention } from "../core/terminal-input-box-contention";
 import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import type { TaskSessionStartOrigin } from "../diagnostics/pty-session-spawn-attribution-probe";
@@ -4037,8 +4038,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								throw new Error(CLINE_AGENT_RETIRED_EXECUTION_ERROR);
 							// 终端 agent：submitTaskChatInputWhenReady 要求 entry.active 存在，故必须在
 							// ensureTaskSessionReadyForDelivery 之后调用（见交付顺序注释）。
-							// 与 RVF followup 那条路径一样交出争用能力：这条投递同样绝不能插进人类打了一半的那一行，
-							// 而人不在场时把那半句无损暂存进 Prompt Library 再放行，对用户严格更好。
+							// Claude 的待答投递与程序消息一样，必须保留输入框里的草稿。
 							// durable 待答答案只有在 base 的诚实回执确认提交后才标 delivered；同步 summary 只代表
 							// 「已受理」。任何就绪超时、会话退出、被取代或提交确认失败都会结算 false，保留重试资格。
 							const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
@@ -4339,6 +4339,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								validateBeforeTerminalWrite: persistPreSubmissionPositionBeforeTerminalWrite,
 								onDeliveryOutcome: settleTerminalDeliveryOutcome,
 								mayAutoStashAbsentHumanInputBox:
+									decisionAgentId !== "claude" &&
+									liveTerminalSummary?.agentId !== "claude" &&
 									contentionPolicyConfig.programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled,
 								preemptivelyStashHumanInputBox: async (contendedTaskId) => {
 									const stash = await stashTaskTerminalInputBoxIntoPromptLibraryForWorkspaceScope({
@@ -4362,9 +4364,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							const outcome = await terminalDeliveryOutcome;
 							return {
 								...outcome,
-								// 写入守卫曾放行，只代表允许尝试。通道确认写入前取消时，可以重试。
+								// 写入守卫放行后仍会复读输入框。争用或取消都发生在首个字节写出之前。
 								submissionMayHaveStarted:
-									outcome.reason !== "cancelled_before_delivery" && terminalSubmissionWasAuthorized,
+									outcome.submissionMayHaveStarted ??
+									(terminalSubmissionWasAuthorized &&
+										outcome.reason !== "cancelled_before_delivery" &&
+										!isTerminalInputBoxContention(outcome.reason)),
 								...(terminalWriteValidationFailure
 									? { failureNote: String(terminalWriteValidationFailure) }
 									: {}),

@@ -19,6 +19,7 @@ import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { Browser, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { nodeScriptHeader } from "../utilities/node-script-header";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -49,7 +50,7 @@ it.skipIf(!packagedCliPath).each([
 					sessionTransport,
 					withoutInitialUserMessage,
 					"task_collaborator",
-					undefined,
+					mainAgentId !== collaborationAgentId && withoutInitialUserMessage ? "started_from_scratch" : undefined,
 				] as const,
 		),
 	),
@@ -106,6 +107,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const agent = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
+if (agent === 'claude' && args[0] === 'agents' && args.includes('--json')) { process.stdout.write('[]\n'); process.exit(0); }
 if (args.includes('--version')) { process.stdout.write(agent + ' 2.1.200\n'); process.exit(0); }
 if (args.includes('--mode') && args.includes('rpc')) {
  require('node:readline').createInterface({ input: process.stdin }).on('line', line => { const command = JSON.parse(line); if (command.type === 'get_state') { process.stdout.write(JSON.stringify({ id: command.id, type: 'response', command: 'get_state', success: true, data: { model: { provider: 'fixture', id: 'default-model' } } }) + '\n'); } });
@@ -178,6 +180,12 @@ if (args.includes('acp')) {
  const sourceId = args[args.indexOf(selector) + 1];
  const shouldFork = args.includes('--fork') || args.includes('fork') || args.includes('--fork-session');
  const record = shouldFork ? forkNative(sourceId) : (args.includes('--resume') || args.includes('resume')) ? readNative(args[args.indexOf(args.includes('resume') ? 'resume' : '--resume') + 1]) : freshNative();
+ if (agent === 'claude') {
+  const directory = path.join(process.env.HOME, '.claude', 'projects', fs.realpathSync(process.cwd()).replace(/[^a-zA-Z0-9]/gu, '-'));
+  fs.mkdirSync(directory, {recursive: true});
+  const transcript = path.join(directory, record.nativeSessionId + '.jsonl');
+  if (!fs.existsSync(transcript)) fs.writeFileSync(transcript, JSON.stringify({ type:'summary', sessionId:record.nativeSessionId, summary:'isolated session' }) + '\n');
+ }
  const modelIndex = args.indexOf('--model'); if (modelIndex >= 0) record.model = args[modelIndex + 1];
  const acceptPrompt = text => {
   const submittedText = text.trim();
@@ -188,7 +196,7 @@ if (args.includes('acp')) {
  saveNative(record); saveLaunch(record);
  const initialPrompt = args.find(argument => argument.includes('主会话工作') || argument.includes('实现协作部分'));
  if (initialPrompt) acceptPrompt(initialPrompt);
- process.stdout.write(agent === 'codex' ? 'OpenAI Codex\n› \x1b[2mAsk Codex to do anything\x1b[0m\r\x1b[2C' : 'Claude Code\n❯ ');
+ process.stdout.write(agent === 'codex' ? 'OpenAI Codex\n› \x1b[2mAsk Codex to do anything\x1b[0m\r\x1b[2C' : 'Claude Code\r\n────────────────────────────────────────\r\n❯\u00a0\x1b[7mT\x1b[27;2mry "explain this code"\x1b[22m\r\n────────────────────────────────────────\x1b[1A\r\x1b[2C');
  if (process.stdin.isTTY) process.stdin.setRawMode(true);
  let input = '';
  process.stdin.resume(); process.stdin.on('data', chunk => {
@@ -222,6 +230,7 @@ setInterval(() => {}, 1000);
 		Object.assign(environment, {
 			PATH: `${fakeAgentBinaryDirectory}:${dirname(process.execPath)}:/usr/bin:/bin`,
 			KANBAN_RUNTIME_PORT: String(port),
+			KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(fixture.isolatedHomeDirectoryPath, "relations"),
 		});
 		const shutdownHook = join(sourcePath, "test/integration/shutdown-ipc-hook.cjs");
 		const startRuntime = async () => {
@@ -247,6 +256,7 @@ setInterval(() => {}, 1000);
 			await waitForRuntimeServerStartupBannerOrSigkillChild(child);
 			return child;
 		};
+		await registerExistingProjectInIsolatedFixtureHome(fixture, repository.repositoryPath);
 		let runtime = await startRuntime();
 		let browser: Browser | undefined;
 		let stopTestTaskSessions: (() => Promise<unknown>) | undefined;
@@ -281,11 +291,15 @@ setInterval(() => {}, 1000);
 				),
 			);
 			let createdTaskOutput = "";
+			let createdTaskError = "";
+			createTaskProcess.stderr?.on("data", (chunk) => {
+				createdTaskError += String(chunk);
+			});
 			createTaskProcess.stdout?.on("data", (chunk) => {
 				createdTaskOutput += String(chunk);
 			});
 			expect(await waitForChildProcessExit(createTaskProcess, 45_000)).toBe(true);
-			expect(createTaskProcess.exitCode).toBe(0);
+			expect(createTaskProcess.exitCode, createdTaskError.slice(-1200)).toBe(0);
 			const taskId = (JSON.parse(createdTaskOutput) as { task: { id: string } }).task.id;
 			const origin = `http://127.0.0.1:${port}`;
 			const client = (workspaceId?: string) =>
@@ -307,25 +321,20 @@ setInterval(() => {}, 1000);
 			const backlog = state.board.columns.find((column) => column.id === "backlog");
 			const card = backlog?.cards.find((candidate) => candidate.id === taskId);
 			if (!backlog || !card) throw new Error("隔离主卡片不存在");
-			backlog.cards = backlog.cards.filter((candidate) => candidate.id !== taskId);
+
 			card.startInPlanMode = false;
 			card.taskAgentPermissionMode = "bypass_all_permission_prompts";
-			state.board.columns.find((column) => column.id === "in_progress")?.cards.push(card);
+			if (mainAgentId === "omp") card.ompAgentSessionTransport = sessionTransport;
 			await scoped.workspace.saveState.mutate({
 				board: state.board,
 				sessions: state.sessions,
 				expectedRevision: state.revision,
 			});
-			let mainStarted = await scoped.runtime.startTaskSession.mutate({
-				taskId,
-				agentId: mainAgentId,
-				prompt: "主会话工作",
-				baseRef: card.baseRef,
-				worktreeMode: "inplace",
-				startInPlanMode: false,
-				requestedAgentSessionTransport: sessionTransport,
-			});
-			expect(mainStarted.ok).toBe(true);
+			const started = await scoped.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress.mutate({ taskId });
+			expect(started.agentSessionStartOutcome, started.agentSessionStartFailureMessage ?? "").toBe(
+				"agent_session_started",
+			);
+			let mainSummary = started.startedAgentSessionSummary;
 			await expect
 				.poll(() => {
 					const filename = join(repository.repositoryPath, `launch-${taskId}.json`);
@@ -404,7 +413,7 @@ setInterval(() => {}, 1000);
 			await page.goto(`${origin}/${workspaceId}?task=${taskId}`);
 			const onboarding = page.getByRole("dialog").filter({ hasText: "Get started" });
 			await onboarding.waitFor({ state: "visible" });
-			await onboarding.getByRole("button", { name: "Close", exact: true }).click();
+			await onboarding.getByRole("button", { name: "关闭填写窗口", exact: true }).click();
 			await openSessionsModule();
 			await page
 				.getByRole("button", { name: "新建会话", exact: true })
@@ -582,7 +591,7 @@ setInterval(() => {}, 1000);
 				expect(persistedBeforeFirstInput?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(
 					identity.nativeSessionId,
 				);
-				mainStarted = await scoped.runtime.startTaskSession.mutate({
+				const mainStarted = await scoped.runtime.startTaskSession.mutate({
 					taskId,
 					agentId: mainAgentId,
 					prompt: "",
@@ -592,6 +601,7 @@ setInterval(() => {}, 1000);
 					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 				expect(mainStarted.ok, JSON.stringify(mainStarted)).toBe(true);
+				mainSummary = mainStarted.summary;
 				const resumed = await scoped.runtime.startTaskSession.mutate({
 					taskId: sideSessionId,
 					workspaceTaskId: taskId,
@@ -792,7 +802,7 @@ setInterval(() => {}, 1000);
 				)
 				.toBe(nextAnswerHandoff?.observedAtMs);
 			await mainSessionButton.click();
-			const mainPid = mainStarted.summary?.pid;
+			const mainPid = mainSummary?.pid;
 			const restartSideSession = async () => {
 				if (sessionTransport === "pty_terminal")
 					return await scoped.runtime.refreshTaskTerminal.mutate({ taskId: sideSessionId, cols: 100, rows: 30 });

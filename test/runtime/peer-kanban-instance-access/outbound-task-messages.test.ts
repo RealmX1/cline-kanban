@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../../../src/core/terminal-input-box-contention";
 import { lockedFileSystem } from "../../../src/fs/locked-file-system";
 import {
 	applyReceipt,
@@ -80,6 +81,22 @@ describe("跨实例发送观察", () => {
 		mergeQuery([next], next, success, time + 1);
 		expect(next).toMatchObject({ status: "unknown", reason: "replaced", nextCheckAt: null });
 	});
+	it.each([...Object.values(TERMINAL_INPUT_BOX_FAILURE_NOTES), "fixture-secret"])(
+		"只保留固定的输入框失败说明 %s",
+		(detail) => {
+			const item = row();
+			applyReceipt(
+				item,
+				answer("delivery_failed", {
+					terminal_delivery_failure_reason: "terminal_input_box_contended_but_unstashable",
+					terminal_delivery_failure_detail: detail,
+				}),
+			);
+			expect(item.status).toBe("failed");
+			expect(item.failureDetail).toBe(detail === "fixture-secret" ? undefined : detail);
+			expect(JSON.stringify(item)).not.toContain("fixture-secret");
+		},
+	);
 	it("受理、未知、迟到接受事实同时间戳合并，仅投影固定字段", () => {
 		const item = row();
 		applyReceipt(item, answer("accepted_pending_submit_confirmation"));

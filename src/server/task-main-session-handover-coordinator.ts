@@ -91,6 +91,7 @@ import {
 	resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock,
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { isTerminalInputBoxContention } from "../core/terminal-input-box-contention";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
@@ -1998,6 +1999,12 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					!liveDeliveryKeys.has(reportDeliveryKey(record)) ||
 					record.reportAcceptanceProbe !== undefined
 				) {
+					if (
+						delivery?.terminal_delivery_status === "delivery_failed" &&
+						isTerminalInputBoxContention(delivery.terminal_delivery_failure_reason) &&
+						delivery.terminal_delivery_failure_detail
+					)
+						throw new Error(delivery.terminal_delivery_failure_detail);
 					const target = (await loadState(scope)).sessions[record.targetTaskConversationSessionId];
 					if (record.reportAcceptanceProbe && target) {
 						if (!resumingFailedRecord) {
@@ -2418,6 +2425,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						idempotencyKey: reportDeliveryKey(record),
 						status: sent.terminalDelivery.status,
 						failureReason: sent.terminalDelivery.reason ?? undefined,
+						failureDetail: sent.terminalDelivery.failureNote,
 						nowIso: new Date().toISOString(),
 					});
 				if (!sent.ok) throw new Error(sent.error ?? "交接汇报投递失败。");

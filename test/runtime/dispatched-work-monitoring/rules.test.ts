@@ -2,6 +2,7 @@
 // 同时放进评审指出的反例，确认规则不在正常情况上报警。
 
 import { describe, expect, it } from "vitest";
+import { TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../../../src/core/terminal-input-box-contention";
 import type { MonitoringObservation } from "../../../src/dispatched-work-monitoring/observation";
 import {
 	doesObservedModelSatisfyRequestedModel,
@@ -292,10 +293,30 @@ describe("消息没送到", () => {
 		});
 	});
 
+	it.each([null, TERMINAL_INPUT_BOX_FAILURE_NOTES.unverified, TERMINAL_INPUT_BOX_FAILURE_NOTES.unreadable])(
+		"存疑占用不归因于用户草稿（%s）",
+		(failureDetail) => {
+			const blocked = buildDelivery({
+				status: "delivery_failed",
+				failureReason: "terminal_input_box_contended_but_unstashable",
+				failureDetail,
+				inputBoxBlocker: "unverified",
+			});
+			const [finding] = evaluate(
+				buildObservation({ tasks: [buildTask()], deliveries: [blocked] }),
+				"message_not_delivered",
+			);
+			expect(finding?.waitingOn).toBeNull();
+			expect(finding?.headline).toContain(failureDetail ?? "无法安全写入");
+			expect(finding?.suggestedNextStep).not.toContain("清掉");
+		},
+	);
+
 	it("输入框里有没发出的字把消息挡住：报成等用户处理，不升成要决定，也不建议覆盖", () => {
 		const blocked = buildDelivery({
 			status: "delivery_failed",
 			failureReason: "terminal_input_box_contended_but_unstashable",
+			inputBoxBlocker: "draft",
 			statusUpdatedAt: NOW - 2 * HOUR,
 		});
 		const findings = evaluate(
@@ -918,7 +939,10 @@ describe("评审指出的反例", () => {
 			)[0];
 
 		// 后一条被输入框里没发的字挡住。
-		const thenDraft = evaluateWithLater({ failureReason: "terminal_input_box_contended_but_unstashable" });
+		const thenDraft = evaluateWithLater({
+			failureReason: "terminal_input_box_contended_but_unstashable",
+			inputBoxBlocker: "draft",
+		});
 		expect(thenDraft).toMatchObject({
 			confidence: "unsure",
 			occurrenceKey: "later",
@@ -960,6 +984,7 @@ describe("评审指出的反例", () => {
 						idempotencyKey: "draft",
 						contentDigest: "digest-b",
 						failureReason: "terminal_input_box_contended_but_unstashable",
+						inputBoxBlocker: "draft",
 						statusUpdatedAt: NOW - MINUTE,
 					}),
 				],

@@ -136,7 +136,7 @@ if (agent === 'codex' && sessionId !== process.env.KANBAN_TASK_ID && process.env
 const simulatesUnconfirmedFirstReport = agent === 'codex' && fs.existsSync(firstFailedSessionFile) && fs.readFileSync(firstFailedSessionFile, 'utf8') === sessionId;
 let startupReady = !simulatesUnconfirmedFirstReport;
 let failureExitScheduled = false;
-process.stdout.write(startupReady ? (agent === 'codex' ? 'OpenAI Codex\nmodel: gpt-test\n› \x1b[2m输入消息\x1b[22m\r\x1b[2C' : 'Claude Code\n❯ ') : 'OpenAI Codex\nmodel: loading\n› ');
+process.stdout.write(startupReady ? (agent === 'codex' ? 'OpenAI Codex\nmodel: gpt-test\n› \x1b[2m输入消息\x1b[22m\r\x1b[2C' : 'Claude Code\r\n────────────────────────────────────────\r\n❯\u00a0\x1b[7mT\x1b[27;2mry "explain this code"\x1b[22m\r\n────────────────────────────────────────\x1b[1A\r\x1b[2C') : 'OpenAI Codex\nmodel: loading\n› ');
 if (!startupReady) setTimeout(() => {
  startupReady = true;
  process.stdout.write('\x1b[2J\x1b[HOpenAI Codex\nmodel: gpt-test\n› \x1b[2m输入消息\x1b[22m\r\x1b[2C');

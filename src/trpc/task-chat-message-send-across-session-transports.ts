@@ -442,6 +442,10 @@ async function sendTaskChatMessageThroughSelectedTransport(
 				},
 			};
 		}
+		// 人工排队也有 source。只有绑定注入账本的队列项是程序消息，不能单凭显示来源判断。
+		const programmaticMessage = transportPersistsProgrammaticTerminalDeliveryReceipt
+			? body.source != null
+			: deps.programmaticInjectionLedgerTaskId != null;
 		const terminalSummary = terminalManager.submitTaskChatInputWhenReady(body.taskId, body.text, {
 			deferWhileUserTurn: body.source != null && body.source !== "task_main_session_handover",
 			...(CLAUDE_INBOX_DELIVERY_ENABLED &&
@@ -472,6 +476,8 @@ async function sendTaskChatMessageThroughSelectedTransport(
 					}
 				: {}),
 			mayAutoStashAbsentHumanInputBox:
+				// Claude 程序消息（含主会话交接）只等框空，离席也不能用 Ctrl+S 搬走草稿。
+				!(terminalAgentId === "claude" && programmaticMessage) &&
 				!deps.preserveExistingComposerDraft &&
 				contentionPolicyConfig.programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled,
 			preemptivelyStashHumanInputBox: async (taskId) => {

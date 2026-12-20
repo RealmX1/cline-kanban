@@ -217,6 +217,7 @@ import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 	type TaskPeerInstanceOwnershipTransferExecutionBlock,
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../core/terminal-input-box-contention";
 import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
 import {
 	logAgentSessionRetentionInfo,
@@ -418,6 +419,7 @@ import {
 	CLAUDE_TERMINAL_INPUT_BOX_GRAMMAR,
 	hasNonDimmedTerminalInputBoxContent,
 	locateTerminalInputBox,
+	readClaudeComposerForDelivery,
 	readTerminalInputBox,
 	type TerminalInputBoxGrammar,
 } from "./terminal-input-box-reader";
@@ -705,21 +707,11 @@ export type ProgrammaticDeliveryPreemptiveInputBoxStashHandler = (
 	taskId: string,
 ) => Promise<TerminalInputBoxStashOutcome>;
 
-// manager 在纯判据函数 resolveProgrammaticDeliveryInputBoxContention 的三个结论之外多出来的一个：
-// 「这一帧根本读不出框，而输入侧同时是瞎的」。它进不了那个纯函数，因为判据来自 manager 独有的会话
-// 状态（hasEverLocatedTerminalInputBoxOnScreen——该纯函数拿到的 occupancy 里没有、也不该有这条
-// 「这条会话的读屏一贯管不管用」的历史）。行为与 screen_text_uncorroborated_… 完全一致（挂起、
-// 绝不抢占），单列一个名字只为让日志说的是实话：那一条说的是「屏上有字但佐证不了」，这一条说的是
-// 「屏上什么都读不到」，两者的补救方向不同。
-type TaskChatInputDeliveryContentionVerdict =
-	| ProgrammaticDeliveryInputBoxContentionVerdict
-	| "input_box_unreadable_while_input_side_tracking_is_blind";
-
 // 一次读框得到的争用结论 + 抢占前置条件。unrecoverablePasteCount 必须与 verdict 同批取回：
 // 分两次读会读到两个时刻的框，可能出现「按 A 时刻判定可抢占、却把 B 时刻多出来的一段不可还原粘贴
 // 一起清掉」。
 interface ProgrammaticDeliveryInputBoxContentionReading {
-	verdict: TaskChatInputDeliveryContentionVerdict;
+	verdict: ProgrammaticDeliveryInputBoxContentionVerdict;
 	unrecoverablePasteCount: number;
 }
 
@@ -1798,6 +1790,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		ActiveProcessState,
 		Set<string>
 	>();
+	// 仅本进程新开的空会话有一次机会证明转录尚未创建。接管、续跑和已有输入都不能继承。
+	private readonly freshClaudeSessionsBeforeFirstSubmission = new WeakSet<ActiveProcessState>();
 	// 写前游标、正文与完整身份确认后的原提交时间；只在对应原生输入已有真实响应时估计缓存。
 	private readonly promptCacheRequestSubmissionReferenceByActiveProcess = new WeakMap<
 		ActiveProcessState,
@@ -3454,6 +3448,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		)
 			this.unparkTaskSession(taskId);
 		if (options?.onDeliveryOutcome || options?.owningCommandExecutionId) {
+			const rechecksClaudeInputAfterValidation =
+				entry.summary.agentId === "claude" && !!options.validateBeforeTerminalWrite;
 			const receipt: PendingProgrammaticDeliveryReceipt = {
 				idempotencyKey: options.idempotencyKey ?? null,
 				phase: "awaiting_readiness",
@@ -3475,7 +3471,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 							);
 						}
 					}
-					options.onDeliveryOutcome?.(outcome);
+					// 写前验证通过后可能因复读争用而重排。只有本次回执知道是否仍停在首写之前。
+					options.onDeliveryOutcome?.(
+						rechecksClaudeInputAfterValidation &&
+							receipt.phase === "awaiting_readiness" &&
+							outcome.status === "delivery_failed"
+							? { ...outcome, submissionMayHaveStarted: false }
+							: outcome,
+					);
 				},
 			};
 			active.programmaticDeliveryReceipt = receipt;
@@ -3695,6 +3698,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 「刚敲完回车把消息提交了」（框已空，此刻正是最该投的时机）与「打了一半停下来想」（框非空，
 		// 一个字节都不能写进去）。旧判据把前者也当成让路对象，白等 8 秒；又在预算耗尽后对后者强写，
 		// 把 paste 插进人类没写完的那一行。
+		const isClaude = currentEntry.summary.agentId === "claude";
+		const humanInputAtRead = this.humanTerminalInputMutationSequenceNumbersByActiveProcess.get(currentActive);
 		const contention = await this.resolveProgrammaticDeliveryInputBoxContentionForTask(taskId, currentActive);
 		// 读框要排进镜像 operationQueue，这段 await 同样跨宏任务：与上面的就绪判定 await 一样复查会话与代际。
 		const entryAfterContentionRead = this.entries.get(taskId);
@@ -3717,12 +3722,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		}
 		if (
-			entryAfterContentionRead.summary.agentId === "codex" &&
+			(isClaude || entryAfterContentionRead.summary.agentId === "codex") &&
 			contention?.verdict !== "input_box_clear_for_programmatic_delivery"
 		) {
-			// Codex 没有 Claude 的 Ctrl+S 暂存语义；回退只能等确证空框，不能自动抢占草稿。
+			// 缺少可信读数时只能等待。Claude 的主动程序消息在 transport 入口禁用自动暂存。
 			await this.holdOrPreemptContendedTerminalInputBox(
-				{ ...plan, mayAutoStashAbsentHumanInputBox: false },
+				isClaude ? plan : { ...plan, mayAutoStashAbsentHumanInputBox: false },
 				entryAfterContentionRead,
 				currentActive,
 				contention ?? {
@@ -3746,6 +3751,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			))
 		)
 			return;
+		// 外部校验可能跨磁盘 IO。再读一帧拦下直连输入，序号补上尚未回显的按键。
+		const latest =
+			isClaude && plan.validateBeforeTerminalWrite
+				? await this.resolveProgrammaticDeliveryInputBoxContentionForTask(taskId, currentActive)
+				: contention;
 		if (
 			this.entries.get(taskId)?.active !== currentActive ||
 			currentActive.taskChatInputDeliveryGeneration !== generation
@@ -3755,7 +3765,21 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.scheduleTaskChatInputDeliveryRecheck(plan, currentActive);
 			return;
 		}
-		// 框是空的（或读框拿不到结论）：本条投递不再挂在争用上，清掉挂起可见性再写。
+		if (
+			isClaude &&
+			(latest?.verdict !== "input_box_clear_for_programmatic_delivery" ||
+				this.humanTerminalInputMutationSequenceNumbersByActiveProcess.get(currentActive) !== humanInputAtRead)
+		) {
+			await this.holdOrPreemptContendedTerminalInputBox(
+				plan,
+				currentEntry,
+				currentActive,
+				latest && latest.verdict !== "input_box_clear_for_programmatic_delivery"
+					? latest
+					: { verdict: "input_box_unreadable_while_input_side_tracking_is_blind", unrecoverablePasteCount: 0 },
+			);
+			return;
+		}
 		this.publishTaskChatInputDeliveryContentionVisibility(taskId, null);
 		// 程序化投递的是一条**已提交的用户轮**（task-chat 手动发送 / 后台任务消息），语义上等价于用户在
 		// 终端里手敲提交，故与 writeInput 一样解除 resume substantive guard——此后 agent 的新产出才重新
@@ -4155,11 +4179,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			contention.unrecoverablePasteCount === 0;
 		this.publishTaskChatInputDeliveryContentionVisibility(taskId, {
 			pendingProgrammaticDeliveryCount: 1,
-			// 「框里有未提交内容」是一句关于框的**断言**，只在真读到东西时才配说。
-			// input_box_unreadable_… 这一格恰恰是「读不到框」，说 true 就是拿一句我们没有证据的话去
-			// 解释挂起；置 false 时 UI 退回不谈内容的那句「有 N 条程序化投递正在等这个终端」（见
-			// web-ui/src/terminal/terminal-delivery-contention-notice.ts），仍然看得见、但不撒谎。
-			inputBoxHasUncommittedText: contention.verdict !== "input_box_unreadable_while_input_side_tracking_is_blind",
+			// 没有输入侧证据时，不把来源不明的界面文字说成用户草稿。
+			inputBoxHasUncommittedText: contention.verdict === "human_uncommitted_input_present",
 			waitingForHumanBecauseAutomaticPreemptionIsUnavailable: !mayPreemptRightNow,
 		});
 		if (now() >= deadlineAt + TASK_CHAT_INPUT_DELIVERY_MAX_HUMAN_CONTENTION_YIELD_MS) {
@@ -4173,7 +4194,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 			const contentionTimeoutReason: TerminalDeliveryFailureReason = humanIsPresentAtThisTerminal
 				? "human_terminal_contention_timeout"
 				: "terminal_input_box_contended_but_unstashable";
-			settleActiveProgrammaticDelivery(active, "delivery_failed", contentionTimeoutReason);
+			const failureNote =
+				contention.verdict === "human_uncommitted_input_present"
+					? TERMINAL_INPUT_BOX_FAILURE_NOTES.draft
+					: contention.verdict === "screen_text_uncorroborated_while_input_side_tracking_is_blind"
+						? TERMINAL_INPUT_BOX_FAILURE_NOTES.unverified
+						: TERMINAL_INPUT_BOX_FAILURE_NOTES.unreadable;
+			settleActiveProgrammaticDelivery(active, "delivery_failed", contentionTimeoutReason, undefined, failureNote);
 			this.publishTaskChatInputDeliveryContentionVisibility(taskId, null);
 			logTuiFreezeError(
 				`[tui-freeze] task-chat-input-delivery-abandoned taskId=${taskId} ` +
@@ -4263,7 +4290,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (plan.consecutivePreemptionDeclineCount >= MAX_CONSECUTIVE_IDENTICAL_PREEMPTION_DECLINES_BEFORE_SETTLING) {
 				// 连续同一 outcome ⇒ 撞的是同一堵墙，再等下去不会有别的结果。当场诚实收尾，
 				// 把剩下的几十秒预算还给调用方（它可能正带着 --wait-for-terminal-status 在等）。
-				settleActiveProgrammaticDelivery(active, "delivery_failed", "terminal_input_box_contended_but_unstashable");
+				settleActiveProgrammaticDelivery(
+					active,
+					"delivery_failed",
+					"terminal_input_box_contended_but_unstashable",
+					undefined,
+					TERMINAL_INPUT_BOX_FAILURE_NOTES.draft,
+				);
 				this.publishTaskChatInputDeliveryContentionVisibility(taskId, null);
 				logTuiFreezeError(
 					`[tui-freeze] task-chat-input-delivery-abandoned taskId=${taskId} ` +
@@ -4324,19 +4357,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				unrecoverablePasteCount: occupancy.unrecoverablePasteCount,
 			};
 		}
-		// 两只眼睛此刻**同时**闭着的那一格：读屏这一帧给不出结论（screenReadingSaysNonEmpty === null），
-		// 而输入侧从未在这条 PTY 上见过人类字节 ⇒ 我们对这个框一无所知，「空」只是默认值而不是观测。
-		// 若此刻放行，经 tmux / 原生终端直连同一 PTY 打进去的半行就会被 paste 接在后面。
-		//
-		// 收紧只敢用在**曾经读得出框**的会话上（hasEverLocatedTerminalInputBoxOnScreen）。这一格必须
-		// 与「该 agent 根本没建模输入框语法」严格分开：kimi / droid 的读屏恒为 null，把它们一并
-		// 判成争用，等于让它们的每一条程序化投递都挂到预算耗尽、100% 以
-		// human_terminal_contention_timeout 收场——比本轮修复前更差。对它们，输入侧字节跟踪本就是判空
-		// 的唯一且有效的主力，照旧放行。
-		// 反过来，读得出框的会话（claude）在这一帧读不出，只可能是 TUI 正在重绘 / 框被全屏输出盖住这类
-		// 瞬态：挂起 1.5s 后重探即恢复，让路预算（deadline + 15s）也在兜底，不会变成静默挂起。
+		// Claude 由本帧结构和样式判定。其他终端保持原有的不可读保护。
 		if (
 			!occupancy.inputSideByteTrackingSaysNonEmpty &&
+			occupancy.claudeComposerForDelivery === undefined &&
 			occupancy.screenReadingSaysNonEmpty === null &&
 			active.hasEverLocatedTerminalInputBoxOnScreen &&
 			!inputSideByteTrackingHasEverObservedHumanBytes
@@ -4730,6 +4754,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		}
 		const receiptBeforeSubmit = resolveTerminalSubmissionProgrammaticDeliveryReceipt(active);
+		const firstClaudeSubmission = this.freshClaudeSessionsBeforeFirstSubmission.delete(active);
 		const nativeIdentityBeforeSubmit = buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(
 			entry.summary,
 		);
@@ -4772,12 +4797,30 @@ export class TerminalSessionManager implements TerminalSessionService {
 					return;
 				}
 				receiptBeforeSubmit.nativeConversationActivityCursorImmediatelyBeforeSubmit = baseline?.cursor ?? null;
-			} catch {
+			} catch (error) {
 				if (!isOriginalSubmitTargetStillCurrent()) {
 					rejectObsoleteSubmitTarget();
 					return;
 				}
 				receiptBeforeSubmit.nativeConversationActivityCursorImmediatelyBeforeSubmit = null;
+				// 2.1.353 在首条输入落盘前只有 SessionStart 绑定。仅 stat 本身报告该文件不存在
+				// 能证明没有旧前驱；打开失败、读到半截、路径或原生身份不明都不能作此推断。
+				const identity = entry.summary.agentNativeConversationSessionIdentity;
+				const fileError = error as NodeJS.ErrnoException;
+				if (
+					firstClaudeSubmission &&
+					!active.inputBoxOccupancyTracker.hasEverObservedHumanInputBytesFromWriteInput &&
+					identity?.sourceAgentId === "claude" &&
+					identity.nativeSessionId &&
+					identity.transcriptPath &&
+					(identity.identityEstablishmentMethod === undefined ||
+						identity.identityEstablishmentMethod === "observed_from_agent_hook_extension_or_acp_handshake") &&
+					identity.observedAt >= (entry.summary.startedAt ?? Number.POSITIVE_INFINITY) &&
+					fileError?.code === "ENOENT" &&
+					fileError.syscall === "stat" &&
+					fileError.path === identity.transcriptPath
+				)
+					receiptBeforeSubmit.claudeTranscriptAbsentBeforeFirstSubmit = true;
 			}
 		}
 
@@ -7929,6 +7972,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return cloneSummary(entry.summary);
 		}
 		entry.active = active;
+		if (
+			request.agentId === "claude" &&
+			!hasInitialUserContent &&
+			!isPriorAgentConversationResumptionRequested(request) &&
+			!launch.resumesPriorAgentConversation &&
+			!request.taskAgentSessionInitialization &&
+			!request.taskConversationSessionContextForkSourceNativeSessionId
+		)
+			this.freshClaudeSessionsBeforeFirstSubmission.add(active);
 		this.nativeInputReadyStartupDiagnosticContextByActiveProcess.set(active, {
 			workspaceId: request.workspaceId ?? "(unknown)",
 			runtimeSessionIncarnationId,
@@ -9878,6 +9930,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 				? await mirror.getScreenSnapshot({ includeDimmedTextColumnRanges: true })
 				: null;
 		const inputBoxReading = screen && boxGrammar ? readTerminalInputBox(screen, boxGrammar) : null;
+		const claudeComposerForDelivery =
+			entry.summary.agentId === "claude" ? readClaudeComposerForDelivery(screen, inputBoxReading) : undefined;
 		const composerOccupancy =
 			screen && entry.summary.agentId === "codex"
 				? readCodexTerminalComposerOccupancy(screen)
@@ -9913,8 +9967,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				// 情况下输入侧闩是对的（框里确实有他未提交的组合），复位之后程序化投递会把 paste 接在
 				// 那段空白后面一并提交掉。真正空的框读回来就是空串（terminal-input-box-reader 的
 				// 「空框读成空文本」用例钉着这一点，真机探针也复核过 textLength=0）。
-				screenReadingSaysInputBoxIsEmpty:
-					(inputBoxReading !== null && inputBoxReading.text.length === 0) || composerOccupancy === "empty",
+				screenReadingSaysInputBoxIsEmpty: claudeComposerForDelivery === "empty" || composerOccupancy === "empty",
 				humanIsAbsentFromThisTerminal,
 				screenReadingDistinguishesWhitespaceFromEmpty: readsDimmedComposer,
 			})
@@ -9933,6 +9986,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!readsDimmedComposer) {
 			return {
 				...occupancy,
+				claudeComposerForDelivery,
 				screenReadingHasNonDimmedContent:
 					screen && inputBoxReading && boxGrammar
 						? hasNonDimmedTerminalInputBoxContent(screen, inputBoxReading, boxGrammar)
@@ -12357,7 +12411,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 		input: {
 			runtimeSessionIncarnationId: string;
 			nativeSessionId: string;
-			acceptedUserInputs: readonly { eventId?: string; observedAtMs: number; submittedPromptText?: string }[];
+			acceptedUserInputs: readonly {
+				eventId?: string;
+				observedAtMs: number;
+				submittedPromptText?: string;
+				acceptedNativeAgentTurnIsInProgress?: boolean;
+			}[];
 			// 基线窗口未覆盖本代全部记录时，只能证明「存在」（启动首发），不能证明「唯一」（卡片候选）。
 			baselineCoversWholeIncarnation?: boolean;
 		},
@@ -12375,8 +12434,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 				? alignEpochMsFloorToAntigravitySecondPrecision(rawIncarnationStartedAtMs)
 				: rawIncarnationStartedAtMs;
 		const acceptedUserInputs = input.acceptedUserInputs.filter(
-			(accepted): accepted is { eventId: string; observedAtMs: number; submittedPromptText?: string } =>
-				typeof accepted.eventId === "string" && accepted.observedAtMs >= incarnationStartedAtMs,
+			(
+				accepted,
+			): accepted is {
+				eventId: string;
+				observedAtMs: number;
+				submittedPromptText?: string;
+				acceptedNativeAgentTurnIsInProgress?: boolean;
+			} => typeof accepted.eventId === "string" && accepted.observedAtMs >= incarnationStartedAtMs,
 		);
 		if (acceptedUserInputs.some((accepted) => this.recordDeferredSystemPromptAcceptance(entry, accepted)))
 			this.emitSummary(entry.summary);
@@ -12414,12 +12479,20 @@ export class TerminalSessionManager implements TerminalSessionService {
 				buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(entry.summary)
 		) {
 			// 与实时确认路径保持同一前驱不变量：必须排除写 CR 前已见过的旧消息与已认领/已消费事件；
-			// 仅允许 Antigravity 空框首次绑定新对话时豁免写前游标。
+			// Claude 首次提交才建转录时，要求基线覆盖整代且仅有这一条原生输入。
 			const capturedNativeCursor = pendingReceipt.nativeConversationActivityCursorImmediatelyBeforeSubmit;
 			const hasTrustedPredecessorCursor = capturedNativeCursor !== null && capturedNativeCursor !== undefined;
 			const allowsEmptyComposerFirstConversation =
 				pendingReceipt.attachedToFirstObservedAntigravityConversation === true;
-			if (hasTrustedPredecessorCursor || allowsEmptyComposerFirstConversation) {
+			const firstClaudeInput =
+				pendingReceipt.claudeTranscriptAbsentBeforeFirstSubmit &&
+				input.baselineCoversWholeIncarnation === true &&
+				input.acceptedUserInputs.length === 1 &&
+				!this.recentlyAcceptedAgentConversationInputEventIdentitiesByActiveProcess.has(entry.active);
+			// 有了首批输入，缺失文件这份证据便已用过，即使它们与投递不匹配也不能让后来的同文输入冒领。
+			if (pendingReceipt.claudeTranscriptAbsentBeforeFirstSubmit && input.acceptedUserInputs.length)
+				pendingReceipt.claudeTranscriptAbsentBeforeFirstSubmit = false;
+			if (hasTrustedPredecessorCursor || allowsEmptyComposerFirstConversation || firstClaudeInput) {
 				const rawSubmittedAtMs = pendingReceipt.firstSubmitCarriageReturnAtEpochMs;
 				const effectiveSubmittedAtMs =
 					entry.summary.agentId === "antigravity"
@@ -12461,7 +12534,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 					settleOwnedProgrammaticDeliveryReceipt(
 						entry.active,
 						pendingReceipt,
-						pendingReceipt.queuedBehindActiveAgentTurn
+						pendingReceipt.queuedBehindActiveAgentTurn ||
+							(entry.summary.agentId === "claude" &&
+								matchingReceiptAcceptance.acceptedNativeAgentTurnIsInProgress)
 							? "delivered_queued_behind_active_agent_turn"
 							: "delivered_and_submit_confirmed",
 						null,
@@ -12716,7 +12791,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			(capturedNativeCursor !== null &&
 				capturedNativeCursor !== undefined &&
 				!capturedNativeCursor.seenEventIds.includes(input.eventId)) ||
-			receipt?.attachedToFirstObservedAntigravityConversation === true;
+			receipt?.attachedToFirstObservedAntigravityConversation === true ||
+			// 观察器有时先读到只有元数据的转录，第一条输入会走实时路径。
+			(receipt?.claudeTranscriptAbsentBeforeFirstSubmit === true &&
+				input.acceptanceEvidenceKind !== "agent_lifecycle_hook_event" &&
+				!this.recentlyAcceptedAgentConversationInputEventIdentitiesByActiveProcess.has(entry.active) &&
+				!this.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, input.eventId));
 		const nativePromptMatchesReceipt = areSubmittedPromptTextsEqualForReceiptConfirmation(
 			input.submittedPromptText,
 			receipt?.promptText,

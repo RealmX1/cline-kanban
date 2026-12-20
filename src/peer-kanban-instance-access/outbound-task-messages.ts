@@ -8,6 +8,7 @@ import {
 	TASK_MESSAGE_TERMINAL_DELIVERY_FAILURE_REASONS,
 	TASK_MESSAGE_TERMINAL_DELIVERY_STATUSES,
 } from "../core/task-message-injection-ledger";
+import { TERMINAL_INPUT_BOX_FAILURE_NOTES } from "../core/terminal-input-box-contention";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "./peer-kanban-instance-access-json-document-store";
 
@@ -80,6 +81,8 @@ const rowSchema = outboundMessageIntent.extend({
 		.optional(),
 	remoteStatus: z.enum(TASK_MESSAGE_TERMINAL_DELIVERY_STATUSES).optional(),
 	failure: z.enum(TASK_MESSAGE_TERMINAL_DELIVERY_FAILURE_REASONS).optional(),
+	// 只保留本机认识的固定说明。未知版本文案和任意远端文本均不落盘。
+	failureDetail: z.enum(Object.values(TERMINAL_INPUT_BOX_FAILURE_NOTES)).optional().catch(undefined),
 	nativeAcceptance: z.enum(["claude_inbox", "codex_turn_start", "codex_tool_output"]).optional(),
 	remoteSha256: sha.optional(),
 	remoteCreatedAt: z.number().optional(),

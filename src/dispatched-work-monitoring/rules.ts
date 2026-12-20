@@ -540,7 +540,6 @@ export const OWNED_COMMAND_EXECUTION_RESULT_DELIVERY_SOURCE = "owned_command_exe
  * 「被后来的投递取代」不在此列：终端的投递槽是所有来源共用的，取代它的可能是别人的消息，发送方并不知情。
  */
 const DELIVERY_FAILURE_REASONS_BY_SENDER_CHOICE: ReadonlySet<string> = new Set(["cancelled_before_delivery"]);
-const DELIVERY_BLOCKED_BY_DRAFT_FAILURE_REASON = "terminal_input_box_contended_but_unstashable";
 
 /**
  * 这次失败能不能说「确定没到」。只问看板自己的判断，规则不按失败原因重判一遍：
@@ -707,7 +706,9 @@ const messageNotDeliveredRule: MonitoringRule = {
 				);
 				const allProvenNotWritten = possiblyDeliveredFailures.length === 0;
 				const possiblyHeld = possiblyHeldFailures.length > 0;
-				const blockedByDraft = lastFailure.failureReason === DELIVERY_BLOCKED_BY_DRAFT_FAILURE_REASON;
+				const inputBoxBlocked = lastFailure.inputBoxBlocker !== undefined;
+				const blockedByDraft = lastFailure.inputBoxBlocker === "draft";
+				const inputBoxNote = lastFailure.failureDetail ?? "当时无法安全写入终端输入框。";
 				// 证据带上最新的一条；结论是按另一条定的时，把那一条也带上，免得结论和证据对不上。
 				const decisiveFailure = possiblyHeldFailures.at(-1) ?? possiblyDeliveredFailures.at(-1) ?? lastFailure;
 				const draftNote = "它的输入框里有没发出的字，系统不会覆盖，需要有人打开这张卡把字发出去或清掉。";
@@ -725,8 +726,8 @@ const messageNotDeliveredRule: MonitoringRule = {
 							? `「${source}」发给这张卡的消息没有得到送达确认，可能已经到了，也可能没到`
 							: blockedByDraft
 								? `「${source}」发给这张卡的消息进不去：它的输入框里有没发出的字，系统不会覆盖`
-								: `「${source}」发给这张卡的消息没有进会话`,
-					// 不升成「要决定」：账本里的失败只证明当时框里有字，证明不了现在还在，监控也给不出推荐答案。
+								: `「${source}」发给这张卡的消息没有进会话${inputBoxBlocked ? `。${inputBoxNote}` : ""}`,
+					// 历史争用码本身不能证明框里有人留下的草稿。
 					category: "inform",
 					confidence: allProvenNotWritten ? "certain" : "unsure",
 					earliestSignAt: firstFailure.statusUpdatedAt,

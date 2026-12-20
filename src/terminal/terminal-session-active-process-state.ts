@@ -210,6 +210,8 @@ export interface PendingProgrammaticDeliveryReceipt {
 	nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn?: string;
 	// 仅用于 Antigravity 空输入框首次粘贴并由 agy 分配首个原生对话 ID 时的确认接续（此时写 CR 前尚无原生游标）。
 	attachedToFirstObservedAntigravityConversation?: boolean;
+	// Claude 空白新会话在第一次提交时才创建转录。只记首次 CR 前对绑定路径的明确缺失证据。
+	claudeTranscriptAbsentBeforeFirstSubmit?: boolean;
 	// 写CR前固定原生消息前驱；相同正文的历史接受不能冒领本次投递。
 	nativeConversationActivityCursorImmediatelyBeforeSubmit?: NativeAgentConversationActivityReadCursor | null;
 	// 取消要认的 key；用户发起的发送没有 key（不写账本），恒 null。
@@ -238,6 +240,7 @@ export interface PendingProgrammaticDeliveryReceipt {
 export interface TaskChatInputDeliveryOutcome {
 	status: TerminalDeliveryStatus;
 	reason: TerminalDeliveryFailureReason | null;
+	submissionMayHaveStarted?: boolean;
 	failureNote?: string;
 	codexNativePromptDeliveryEvidence?: CodexNativePromptDeliveryEvidence;
 }

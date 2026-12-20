@@ -1266,7 +1266,7 @@ export const runtimeTaskTerminalDeliveryContentionSchema = z.object({
 	// 整个 sidecar 为 null，而不是这里写 0）。保留计数形态是给「有几条在等」留位置，也让 UI 文案
 	// 不必依赖「sidecar 存在即恰好一条」这个当前实现细节。
 	pendingProgrammaticDeliveryCount: z.number().int().nonnegative(),
-	// 挂起的原因：输入框里有人类尚未提交的内容（含「屏上有字但一个字节都没经过本运行时」那种存疑占用）。
+	// 仅在输入侧观察到未提交的内容时为真。只读到来源不明的文字时不推断是人的草稿。
 	inputBoxHasUncommittedText: z.boolean(),
 	// 这次挂起是否**不会**被自动抢占放行（人在场 / 策略关掉了自动抢占 / 框里有还原不了的粘贴）。
 	// UI 据此决定措辞与是否摆出「暂存我的输入并放行」：为 true 时，用户不动手就真的只会等到预算耗尽、
