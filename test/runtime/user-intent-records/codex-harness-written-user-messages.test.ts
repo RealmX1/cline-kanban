@@ -60,6 +60,24 @@ it("Codex 把技能名展开成的技能正文不是用户的话；用户自己�
 	expect(result.excludedCounts).toEqual({ harness_expanded_content: 1 });
 });
 
+it.each(["response_item", "event_msg"])(
+	"Codex 双写技能展开消息（%s 在前）时，去重后仍保留原生消息 ID 和展开标记",
+	(first) => {
+		const timestamp = "2026-11-20T10:00:10.000Z";
+		const text =
+			"<skill>\n<name>example-skill</name>\n<path>/workspace/skills/example/SKILL.md</path>\n步骤一。\n</skill>";
+		const response = userMessage("msg_skill", text, timestamp);
+		const event = { timestamp, type: "event_msg", payload: { type: "user_message", message: text } };
+		const messages = first === "response_item" ? [response, event] : [event, response];
+		const parsed = parseUserInputsWithSessionContextCore(
+			"codex",
+			jsonl([SESSION_META, ...messages]),
+			"/fixture/rollout.jsonl",
+		);
+		expect(parsed?.inputs).toMatchObject([{ kind: "prompt", messageId: "msg_skill", harnessExpanded: true }]);
+	},
+);
+
 it("Codex 异步提问的作答收成逐题的回答：选了给出的选项算选择，自己写的算附言", () => {
 	const reply = (entries: { answer: string; question: string; index: number }[]) =>
 		`<send_user_message_question_reply>\n${JSON.stringify(
