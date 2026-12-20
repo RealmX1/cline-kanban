@@ -2308,7 +2308,8 @@ describe("TaskEditorDialog interactions", () => {
 			),
 		);
 
-		// 水合尚未返回前，将目标项目从 project-b 改选为另一本机项目 project-a
+		// 先让正文框完成首帧自动聚焦，避免它在项目下拉框打开后抢走焦点。此时草稿仍未水合。
+		await act(() => new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve())));
 		const projectTrigger = Array.from(document.body.querySelectorAll("button")).find((button) =>
 			button.textContent?.includes("项目 B"),
 		);
