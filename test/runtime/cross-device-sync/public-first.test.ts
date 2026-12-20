@@ -397,6 +397,44 @@ describe("Public-first v1", () => {
 		a.runGit(["config", "--add", mode, "prompt"]);
 		await expect(publicationApprovalMode(a.repositoryPath)).rejects.toThrow(/重复/);
 	}, 30000);
+	it("确认后才复核交回条件，等待期间撤销不触发推送", async () => {
+		const { a, origin, initial } = await setup();
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		a.runGit(["config", "kanban.crossDeviceSync.publicationApproval", "prompt"]);
+		const tip = commit(a, "feature");
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		const events: string[] = [];
+		await expect(
+			syncTask(
+				a.repositoryPath,
+				{
+					mode: "publish",
+					validated: tip,
+					handbackRecheck: {
+						expectedDigest: "a".repeat(64),
+						readCurrent: async () => {
+							events.push("recheck");
+							return {
+								previewOnly: true,
+								decision: null,
+								disposition: "blocked",
+								reason: "revoked",
+								originalExitCode: 1,
+								trackingMarker: "test",
+								failures: [],
+							};
+						},
+					},
+				},
+				async () => {
+					events.push("confirm");
+					return true;
+				},
+			),
+		).rejects.toThrow(/交回条件/);
+		expect(events).toEqual(["confirm", "recheck"]);
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(initial);
+	}, 30000);
 	it("弹窗等待期间远端抢先推进，旧确认不能用于新候选", async () => {
 		const { a, b, origin } = await setup();
 		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);

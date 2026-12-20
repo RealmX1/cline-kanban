@@ -11,11 +11,30 @@ import { inspectPublication } from "./publication-check";
 import { recordPublicMainNotice } from "./publication-notices";
 import { refreshLocalBaseFromPublicRemote } from "./refresh";
 
+// 发布层只核对适配器复核后的区间、时效和原决定摘要，不依赖测试 runner。
+interface HandbackRecheck {
+	expectedDigest: string;
+	readCurrent: () => Promise<{
+		previewOnly: boolean;
+		decision: {
+			candidateBinding: { fixedBaseCommitSha: string | null; candidateHeadSha: string | null };
+			issuedAtMs: number;
+			expiresAtMs: number;
+		} | null;
+	}>;
+}
 type SyncAction =
 	| { mode: "absorb" }
 	| { mode: "prepare" }
 	| { mode: "cancel"; candidate: string }
-	| { mode: "publish"; validated: string; approvePublication?: string; expectedApprovalMode?: string };
+	| {
+			mode: "publish";
+			validated: string;
+			approvePublication?: string;
+			expectedApprovalMode?: string;
+			// 由受信任的执行适配器提供。尚未协商新能力的 CLI 不接收条件发布参数。
+			handbackRecheck?: HandbackRecheck;
+	  };
 
 async function git(path: string, args: string[]) {
 	const result = await runGit(path, ["-c", "core.hooksPath=/dev/null", ...args], { env: publicGitEnv() });
@@ -207,6 +226,26 @@ async function syncLocked(
 	)
 		throw new Error("请先 prepare，核对全部待公开历史并提供对应的验证 SHA 和发布授权。");
 	if (approvalMode === "prompt" && !confirmed) return { outcome: "confirm" as const, base, candidate, approval };
+	let expiresAtMs: number | undefined;
+	// 人工确认可能跨越整个有效期。锁内只消费再次核验的同一决定，预览永远没有发布权限。
+	if (action.handbackRecheck) {
+		const current = await action.handbackRecheck.readCurrent();
+		const decision = current.decision;
+		if (
+			!decision ||
+			digest(JSON.stringify(decision)) !== action.handbackRecheck.expectedDigest ||
+			decision.candidateBinding.fixedBaseCommitSha !== base ||
+			decision.candidateBinding.candidateHeadSha !== candidate ||
+			!Number.isSafeInteger(decision.issuedAtMs) ||
+			!Number.isSafeInteger(decision.expiresAtMs) ||
+			decision.expiresAtMs - decision.issuedAtMs > 86_400_000 ||
+			decision.issuedAtMs > Date.now() ||
+			decision.expiresAtMs <= Date.now() ||
+			current.previewOnly !== false
+		)
+			throw new Error("交回条件已变化或仅有预览，禁止发布。");
+		expiresAtMs = decision.expiresAtMs;
+	}
 	if (
 		(await publicationApprovalMode(path)) !== approvalMode ||
 		(await publicMainRef(path)) !== ref ||
@@ -217,6 +256,7 @@ async function syncLocked(
 	const refusal = await refusePublication?.();
 	if (refusal) throw new Error(refusal);
 	const { url } = await publicDestination(path, ref);
+	if (action.handbackRecheck && (!expiresAtMs || expiresAtMs <= Date.now())) throw new Error("交回条件已过期");
 	// 租约只用于 CAS，前面已用不可变对象证明 base 是 candidate 的祖先。
 	const pushed = await runGit(
 		path,

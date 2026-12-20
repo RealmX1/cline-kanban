@@ -132,6 +132,29 @@ async function requestAdvice(evidence: Evidence, runId: string): Promise<Advice 
 	return result.status === "completed" ? result.parsedJsonObject : null;
 }
 
+// 调用方已核验全部断言、双次隔离与基线对照。模型只收到与列车相同的受限字段。
+export async function requestHandbackAdvice(
+	files: string[],
+	runId: string,
+	request: typeof requestAdvice = requestAdvice,
+) {
+	if (!files.length || files.length > 64 || !files.every(isReviewedPresentationTest)) return null;
+	const evidence: Evidence = files.map((testFile, i) => ({
+		evidenceId: `test-${i}`,
+		testFile,
+		isolatedFailures: 0,
+		parallelIntegration: false,
+		verdict: "suspected_flake_or_cross_file_pollution",
+	}));
+	try {
+		const advice = adviceSchema.parse(await request(evidence, runId));
+		verifyAdvice(evidence, advice);
+		return { severity: advice.severity, recommendation: advice.recommendation };
+	} catch {
+		return null;
+	}
+}
+
 function fingerprint(run: MainlineTrainRunRecord, evidence: Evidence, webEnvironmentKeySha256: string): string {
 	return createHash("sha256")
 		.update(
