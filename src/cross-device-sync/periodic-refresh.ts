@@ -5,6 +5,7 @@
 // - 仓库关掉 `kanban.crossDeviceSync.autoRefresh` 时不拉；
 // - 任何异常只记一条告警，不影响下一轮，也不影响 runtime 其他服务。
 
+import pLimit from "p-limit";
 import { isCrossDeviceAutoRefreshDisabledByEnvironment, readCrossDeviceSyncConfig } from "./config";
 import { fetchAllCoordinationRefs } from "./coordination";
 import { type DeployFollowEvaluation, type DeployFollowTaskDispatcher, evaluateDeployFollow } from "./deploy-follow";
@@ -115,6 +116,7 @@ export interface CrossDevicePeriodicRefreshService {
 
 export function createCrossDevicePeriodicRefreshService(deps: {
 	listRepositories: () => Promise<Array<{ workspaceId: string; repoPath: string }>>;
+	checkConfiguration?: (repo: string, workspaceId: string, groupIds: string[]) => Promise<string | null>;
 	onRecord?: (record: CrossDeviceRefreshRecord) => void;
 	/** 读该项目当前部署的源提交（跟进 deploy-ready 用）；不提供时不评估跟进部署。 */
 	readDeployedOid?: (workspaceId: string) => Promise<string | null>;
@@ -125,6 +127,7 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 	initialDelayMs?: number;
 }): CrossDevicePeriodicRefreshService {
 	const latestRecordByWorkspaceId = new Map<string, CrossDeviceRefreshRecord>();
+	const configurationAlerts = new Map<string, string | null>();
 	const lastAlertByWorkspaceId = new Map<string, string | null>();
 	let inFlightRound: Promise<CrossDeviceRefreshRecord[]> | null = null;
 	let initialTimer: NodeJS.Timeout | null = null;
@@ -150,6 +153,8 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 			group.push({ ...repository, isMainWorktree: identity.isMainWorktree });
 			groups.set(identity.commonDirectory, group);
 		}
+		const checks: Promise<void>[] = [];
+		const limit = pLimit(2);
 		for (const group of groups.values()) {
 			if (closed) break;
 			const anchor = group.find((member) => member.isMainWorktree) ?? group[0];
@@ -188,6 +193,22 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 				}
 			} catch (error) {
 				record.error = error instanceof Error ? error.message : String(error);
+			} finally {
+				const check = deps.checkConfiguration;
+				if (check)
+					checks.push(
+						limit(async () => {
+							if (closed) return;
+							const warning = await check(
+								repoPath,
+								workspaceId,
+								group.map((member) => member.workspaceId),
+							).catch(() => "配置状态暂不可查");
+							if (warning && configurationAlerts.get(workspaceId) !== warning)
+								deps.warn(`跨设备配置 ${workspaceId}：${warning}`);
+							configurationAlerts.set(workspaceId, warning);
+						}),
+					);
 			}
 			const alert = record.error ? `跨设备同步 ${repoPath} 异常：${record.error}` : describeRecordAlert(record);
 			if (alert && lastAlertByWorkspaceId.get(workspaceId) !== alert) {
@@ -198,6 +219,7 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 			records.push(record);
 			deps.onRecord?.(record);
 		}
+		await Promise.all(checks);
 		return records;
 	};
 

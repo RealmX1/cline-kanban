@@ -9,6 +9,7 @@ import { readMainlineTrainWatermarks } from "../mainline-test-train/mainline-tes
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { createGitHubCliJsonOutputEnvironment } from "../workspace/git-private-backup-mirror";
 import { readCrossDeviceSyncConfig } from "./config";
+import { isCoordinationPilot, readConfigurationPolicy } from "./configuration-policy";
 import {
 	claimRedCommit,
 	type DeployReadyComputation,
@@ -189,10 +190,10 @@ export type RemediationClaimGate =
 
 /**
  * 派修复前的跨设备认领门（按平台区分）：
- * - 未配置协调远端或本机还没有实例身份：直接放行（单设备行为不变）；
+ * - 显式要求跨机协调时只凭有效认领派修，其他项目保留原单机退化策略；
  * - 本机认领成功或本来就由本机持有（续租）：放行；
  * - 他人持有且在租约内：延后；
- * - 协调远端不可达或门禁拒绝（状态未知）：先延后，连续超过上限后按本机放行。
+ * - 已配置协调远端时，认领未知只延后本次派修；超时不授予执行资格。
  */
 export async function evaluateRemediationClaimGate(input: {
 	repoPath: string;
@@ -200,13 +201,24 @@ export async function evaluateRemediationClaimGate(input: {
 	platformKey: string;
 	redCommitSha: string;
 	previousUnknownDeferrals: number;
+	/** 兼容旧调用方，重试次数不授予派修资格。 */
 	maxUnknownDeferrals?: number;
 }): Promise<RemediationClaimGate> {
+	const deferred = (reason: string): RemediationClaimGate => ({
+		decision: "defer",
+		claim: { outcome: "unknown", reason },
+		note: reason,
+	});
+	const policy = await readConfigurationPolicy(input.repoPath).catch(() => false as const);
+	if (policy === false) return deferred("无法核验本机项目配置，仅暂停自动派修");
+	const required = policy ? Boolean(policy.coordination) : await isCoordinationPilot(input.repoPath).catch(() => true);
 	if (!(await readCrossDeviceSyncConfig(input.repoPath)).coordinationRemote) {
+		if (required) return deferred("缺少必需的协调远端，仅暂停自动派修");
 		return { decision: "proceed", claim: null, note: "未配置协调远端，按单设备处理" };
 	}
 	const identity = await readLocalInstanceIdentity();
-	if (!identity) return { decision: "proceed", claim: null, note: "本机尚无持久实例身份，按单设备处理" };
+	if (!identity) return deferred("缺少持久实例身份，仅暂停自动派修");
+
 	const claim = await claimRedCommit({
 		repoPath: input.repoPath,
 		baseRef: input.baseRef,
@@ -228,14 +240,6 @@ export async function evaluateRemediationClaimGate(input: {
 			decision: "defer",
 			claim,
 			note: `${input.platformKey} 上红提交 ${input.redCommitSha} 已由 ${holder} 认领修复，租约至 ${new Date(claim.claim.leaseExpiresAtEpochMs).toISOString()}`,
-		};
-	}
-	const maxUnknownDeferrals = input.maxUnknownDeferrals ?? 2;
-	if (input.previousUnknownDeferrals >= maxUnknownDeferrals) {
-		return {
-			decision: "proceed",
-			claim,
-			note: `认领状态连续未知 ${input.previousUnknownDeferrals} 次，按本机放行：${claim.reason}`,
 		};
 	}
 	return { decision: "defer", claim, note: `认领状态未知，先延后：${claim.reason}` };

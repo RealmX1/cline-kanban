@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-
 import {
 	type KanbanCliCommandExecutionInput,
 	type KanbanCliCommandExecutionOutput,
@@ -26,6 +25,7 @@ import {
 	shouldRetryFailedAlertRemediationDispatch,
 } from "../../../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
 import type { DeployImpactEvidence } from "../../../src/mainline-test-train/triage-deploy-impact-evidence";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 const COMMIT_TARGET = "1111111111111111111111111111111111111111";
 const COMMIT_FIRST_BAD = "2222222222222222222222222222222222222222";
@@ -253,13 +253,17 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 	});
 
 	it("dispatch_back_to_active_task：区分已确认送达与待确认排队，执行派单前 Stop/围栏/Done 预检并剥离行动者环境变量", async () => {
+		const { repositoryPath } = createIsolatedGitTestWorkspaceFixture().createNonBareRepository({
+			repositoryDirectoryName: "single-device",
+			initialBranchName: "main",
+		});
 		const report = makeReport();
 		const alert = makeAlert();
 		const capturedCalls: KanbanCliCommandExecutionInput[] = [];
 
 		// 1) 已确认送达终态 + 验证子进程 env 已剥离 KANBAN_TASK_ID / Harness 会话变量（防污染只追加关系账本）
 		const confirmedResult = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {
@@ -306,7 +310,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 			"task",
 			"message",
 			"--project-path",
-			FAKE_REPO_ROOT,
+			repositoryPath,
 			"--task-id",
 			"task-abc12",
 			"--source",
@@ -333,7 +337,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 
 		// 2) 空闲排队受理（accepted_pending_submit_confirmation）诚实保留为非终态（dispatchedAtIso=null），后续可冷却对账
 		const pendingResult = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -359,7 +363,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 
 		// 3) 缺失 terminal_delivery_status -> fail-closed，绝不盲目当成成功
 		const missingStatusResult = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -378,7 +382,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		// 4) 派单前实时只读预检拦截 Stop / Done / 跨机围栏 -> 0 次调用 task message，防止塞入 1 小时幽灵排队消息
 		let blockedCliCalls = 0;
 		const preflightStopBlocked = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -405,7 +409,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		expect(blockedCliCalls).toBe(0);
 
 		const preflightDoneBlocked = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -432,7 +436,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 
 		// 5) CLI 响应侧同样严格尊重 Stop / 跨机围栏 / Done 返回的 delivery_failed
 		const stopRejected = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -459,7 +463,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		expect(stopRejected.errorSummary).toContain("explicitly_stopped");
 
 		const fencedRejected = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -484,6 +488,10 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 	});
 
 	it("auto_fix_in_isolated_worktree：--include-moved-out 去重、preview 指纹建卡、in_progress/丢ID半途启动恢复与跨机迁出复用", async () => {
+		const { repositoryPath } = createIsolatedGitTestWorkspaceFixture().createNonBareRepository({
+			repositoryDirectoryName: "single-device",
+			initialBranchName: "main",
+		});
 		const tempDir = createTempDir();
 		const reportPath = join(tempDir, "triage-autofix.json");
 		const report = makeReport({
@@ -512,7 +520,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		// 1) 无已有未结案卡 -> list(--include-moved-out) -> preview -> create -> start
 		const calls: KanbanCliCommandExecutionInput[] = [];
 		const created = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			env: {},
 			deps: {
@@ -564,7 +572,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 
 		expect(created.status).toBe("dispatched");
 		expect(created.targetTaskId).toBe("mon-fix-99");
-		expect(calls[0]?.args).toEqual(["task", "list", "--project-path", FAKE_REPO_ROOT, "--include-moved-out"]);
+		expect(calls[0]?.args).toEqual(["task", "list", "--project-path", repositoryPath, "--include-moved-out"]);
 		const createArgs = calls[2]?.args ?? [];
 		expect(createArgs[createArgs.indexOf("--base-ref") + 1]).toBe("main");
 		expect(createArgs[createArgs.indexOf("--start-in-plan-mode") + 1]).toBe("false");
@@ -580,7 +588,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		// 2) 已迁出至对端实例（真实 role/phase 契约 & 经只读 resolveLocalTaskContext 识别无字段墓碑卡）-> 直接复用不补启
 		const movedOutCalls: string[][] = [];
 		const movedOutReused = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -636,7 +644,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		// 2b) 用户已搁置（Shelved）的同指纹 backlog 卡（哪怕上次失败且 targetTaskId=null）-> 绝不调 task start 擅自解除搁置
 		const shelvedCalls: string[][] = [];
 		const shelvedReused = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert: {
 				...alert,
 				remediationDispatch: {
@@ -722,7 +730,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		// 2d) 补启前 resolveLocalTaskContext 返回 null -> 按 fail-closed 暂缓补启，绝不绕过 Stop/搁置/围栏直接调 task start
 		const nullCtxCalls: string[][] = [];
 		const nullCtxResult = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert,
 			triageReport: report,
 			env: {},
@@ -759,7 +767,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		// 3) 真实半途失败场景 A：task start 先把卡移入 in_progress 后首次 spawn 失败（落盘 liveness=failed, startedAt=null, pid=null）
 		const inProgressRetryCalls: string[][] = [];
 		const recoveredInProgress = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert: {
 				...alert,
 				remediationDispatch: {
@@ -828,7 +836,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 		// 4) 真实半途失败场景 B：task create 超时落盘但返回 targetTaskId=null，下次补派命中 backlog 无会话卡自动补调 task start
 		const createTimeoutRetryCalls: string[][] = [];
 		const recoveredCreateTimeout = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert: {
 				...alert,
 				remediationDispatch: {
@@ -882,7 +890,7 @@ describe("mainline-train-alert-remediation-dispatcher", () => {
 
 		// 5) 补启若收到 agent_session_has_prior_conversation -> 优雅识别为 reused_existing，不报错死循环
 		const priorConvResult = await dispatchMainlineTrainAlertRemediation({
-			canonicalRepositoryPath: FAKE_REPO_ROOT,
+			canonicalRepositoryPath: repositoryPath,
 			alert: {
 				...alert,
 				remediationDispatch: {

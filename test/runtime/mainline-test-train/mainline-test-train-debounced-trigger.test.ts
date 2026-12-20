@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	parseLaunchdCliArgs,
 	renderMainlineTrainLaunchdPlistXml,
@@ -2188,9 +2188,21 @@ describe("mainline-test-train-debounced-trigger", () => {
 	});
 
 	it("RVF 回归：train:run 手动跑红无告警自动补建派单，同提交重跑切换 runId 不中断冷却补派，pending 排队可冷却对账收敛", async () => {
+		// 单机补派场景不得继承调用仓库或宿主机的协调配置。
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		vi.stubEnv("GIT_CONFIG_GLOBAL", "/dev/null");
+		vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+		vi.stubEnv("GIT_CONFIG_COUNT", "0");
+		vi.stubEnv("GIT_CONFIG_PARAMETERS", undefined);
+		const { repositoryPath } = createIsolatedGitTestWorkspaceFixture().createNonBareRepository({
+			repositoryDirectoryName: "manual-red",
+			initialBranchName: "main",
+		});
 		const stateDir = createTempStateDir();
 		const paths = resolveDebouncedTriggerPaths({
-			gitCommonDirectory: resolveGitCommonDirectory(process.cwd()),
+			gitCommonDirectory: resolveGitCommonDirectory(repositoryPath),
 			baseRef: "main",
 			platformKey: "darwin-arm64-node22",
 			stateRootDirectory: stateDir,
@@ -2229,7 +2241,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 		const manualFailedRun: MainlineTrainRunRecord = {
 			schemaVersion: 1,
 			runId: "run-manual-red-1",
-			gitCommonDirectory: resolveGitCommonDirectory(process.cwd()),
+			gitCommonDirectory: resolveGitCommonDirectory(repositoryPath),
 			baseRef: "main",
 			platformKey: "darwin-arm64-node22",
 			environmentKeySha256: ENV_KEY_1,
@@ -2254,7 +2266,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 
 		const runInspection = () =>
 			runDebouncedMainlineTestTrainTrigger({
-				repositoryPath: process.cwd(),
+				repositoryPath,
 				baseRef: "main",
 				stateRootDirectory: stateDir,
 				debounceSeconds: 0,
