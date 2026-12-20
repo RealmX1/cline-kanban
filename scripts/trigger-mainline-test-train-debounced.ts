@@ -189,18 +189,28 @@ function readPolicyTriggerDefaults(repoRoot: string): {
 export function buildEnvWithPreferredNodeBin(
 	nodeExecutablePath: string,
 	baseEnv: NodeJS.ProcessEnv = process.env,
+	worker = false,
 ): NodeJS.ProcessEnv {
 	const binDir = dirname(resolve(nodeExecutablePath));
 	const existingPath = baseEnv.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 	const existingEntries = existingPath.split(delimiter).filter(Boolean);
 	const nextPath = existingEntries[0] === binDir ? existingPath : [binDir, ...existingEntries].join(delimiter);
-	return {
-		...baseEnv,
-		PATH: nextPath,
-	};
+	const childEnv: NodeJS.ProcessEnv = { ...baseEnv, PATH: nextPath };
+	if (worker) childEnv.KANBAN_TRAIN_TRIGGER_WORKER = "1";
+	else delete childEnv.KANBAN_TRAIN_TRIGGER_WORKER;
+	return childEnv;
+}
+export function shouldDetachTrainTrigger(
+	args: Pick<TriggerCliArgs, "detached" | "dryRun" | "reason">,
+	isWorker: boolean,
+) {
+	return !args.dryRun && !isWorker && (args.detached || args.reason === "launchd-watchpaths");
 }
 
 async function main(): Promise<void> {
+	// 只让触发器自身的 re-exec 和 detached 子入口看到防重入标志。收据门禁及后续派修 CLI 都可能直接继承 process.env。
+	const isWorker = process.env.KANBAN_TRAIN_TRIGGER_WORKER === "1";
+	delete process.env.KANBAN_TRAIN_TRIGGER_WORKER;
 	const args = parseTriggerCliArgs(process.argv.slice(2));
 	if (args.help) {
 		process.stdout.write(USAGE_TEXT);
@@ -246,7 +256,7 @@ async function main(): Promise<void> {
 				["--import", "tsx", fileURLToPath(import.meta.url), ...stripNodeExeArgs(process.argv.slice(2))],
 				{
 					cwd: canonicalRepoRoot,
-					env: buildEnvWithPreferredNodeBin(targetNodePath),
+					env: buildEnvWithPreferredNodeBin(targetNodePath, process.env, isWorker),
 					stdio: "inherit",
 				},
 			);
@@ -277,10 +287,7 @@ async function main(): Promise<void> {
 	const effectiveMaxDebounceSeconds = args.maxDebounceSeconds ?? policyDefaults.maxDebounceSeconds;
 
 	// launchd 同一标签不会重入，将长任务交给独立进程组，下一轮巡检仍可监督并接纳新目标。
-	if (
-		(args.detached || (args.reason === "launchd-watchpaths" && !process.env.KANBAN_TRAIN_TRIGGER_WORKER)) &&
-		!args.dryRun
-	) {
+	if (shouldDetachTrainTrigger(args, isWorker)) {
 		const repoStateDir = resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory });
 		const logsDir = join(repoStateDir, "logs");
 		mkdirSync(logsDir, { recursive: true });
@@ -291,7 +298,7 @@ async function main(): Promise<void> {
 		const forwardedArgs = process.argv.slice(2).filter((token) => token !== "--detached");
 		const child = spawn(process.execPath, ["--import", "tsx", detachedScriptPath, ...forwardedArgs], {
 			cwd: canonicalRepoRoot,
-			env: { ...buildEnvWithPreferredNodeBin(process.execPath), KANBAN_TRAIN_TRIGGER_WORKER: "1" },
+			env: buildEnvWithPreferredNodeBin(process.execPath, process.env, true),
 			detached: true,
 			stdio: ["ignore", logFd, logFd],
 		});
