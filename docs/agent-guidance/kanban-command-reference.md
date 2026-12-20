@@ -30,6 +30,14 @@ jq '{id:.task.id,title:.task.title,column:.task.column,session:.task.session,wor
 
 其他常见替代：读取文件尾部用 `tail -n 80 <日志>`；找文件用 `rg --files`；JSON 字段筛选用 `jq`；现有精确 RVF 历史用 `task rvf-history`。不要为统计读写直接修改看板 JSON，也不要用自写轮询替代已有投递状态或持久等待入口。`jq` 并非 Kanban 的安装依赖，缺失时按当前环境选择工具。
 
+### 程序化等待，禁止 LLM 手动轮询
+
+等待长耗时测试、构建、代码评审或外部排他锁时，不要通过反复 1–5 分钟短超时 `poll` 或定时 `schedule` 把中间态不断交回模型再手动续等（既污染上下文、放大读取开销，在适用 5 分钟 Prompt Cache TTL 的场景下还可能触发长上下文反复重算）。按场景分层选用确定性等待：
+
+1. **跨重启或长周期作业**：优先使用 `task command-execution`（启动时已自动登记带归属的等待并由独立持久监督进程接管，**切勿**再手动调用 `task park`，否则额外的无归属等待会阻断结果回递；`task park` 仅用于非 `command-execution` 托管的通用后台作业）。
+2. **会话内中长程等待**：下沉到单次确定性 watcher，只在完成或异常时唤醒模型——Codex 用单次高 `yield_time_ms` 的 `exec` 循环；Antigravity CLI 用异步后台 `run_command` watcher 借原生完成通知唤醒（勿用 `schedule` 定时器自查）；Claude Code 用 `Monitor` 工具（默认 5 分钟、最长 30 分钟 deadline，长作业须显式设置时限）或后台命令完成通知。
+3. **watcher 的循环节拍与 4 个退出条件**：循环内须带合理休眠间隔（如 15–60 秒，禁 0ms 忙等），并在满足以下任一退出条件时交还模型判断：① 正常结束或目标锁释放；② 日志匹配明确失败签名（如 `FAIL`、`×`、`error TS`、`ERROR:`）；③ 进程失活或输出文件 mtime 停滞超阈值；④ 硬超时兜底。详见 `docs/engineering-practices/records/avoid-llm-polling.md`。
+
 确需多步校验、跨来源分析或实验时保留脚本，给它自解释名称，写到持久位置并用短命令复用。是否提炼为新原生命令，要看重复目标、使用机会及可保留的身份和授权门禁；不把一次性业务逻辑塞进通用 CLI。比较收益时同时记录准备文件次数、代码字符数、工具调用数、修正次数和最终目标是否完成。
 
 ## 工作分流参考

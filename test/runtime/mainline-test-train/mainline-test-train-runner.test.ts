@@ -143,6 +143,29 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		return report.sourceValidationCheckResults;
 	}
 
+	it("对照使用临时仓，拒绝缺少隔离目录，重复验证不复用旧收据且不发布跨机绿证", async () => {
+		const { fixture, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const options = {
+			repositoryPath: root,
+			env: defaultTrainEnv(fixture),
+			targetCommitRef: commit1,
+			isolatedComparison: true,
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async () => ({ exitCode: 0, stdout: "ok", stderr: "", durationMs: 1 }),
+		};
+		await expect(runMainlineTestTrain(options)).rejects.toThrow(/独立状态/);
+		for (let round = 0; round < 2; round++) {
+			const result = await runMainlineTestTrain({
+				...options,
+				packagedBrowserAcceptanceReceiptStoreDir: join(stateRoot, "browser"),
+			});
+			expect(result.outcome).toBe("passed");
+			if (result.outcome !== "passed") return;
+			expect(result.crossDeviceGreenPublication).toBeUndefined();
+			expect(result.runRecord.stages.map((row) => row.status)).toEqual(Array(5).fill("passed"));
+		}
+	});
 	it("多提交合批推进水位、同提交 0 秒短路、纯后端新提交 0 秒复用 web:test 且失败时不推进水位", async () => {
 		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
 		const env = defaultTrainEnv(fixture);

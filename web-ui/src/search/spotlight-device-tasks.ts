@@ -19,7 +19,10 @@ import {
 	isProjectReadableForTaskDiscovery,
 	isTaskCardFencedByPeerInstanceOwnershipTransfer,
 } from "@/utils/peer-task-claim-card-presentation";
-import { groupProjectsBySameRepositoryAcrossKanbanInstances } from "@/utils/same-repository-projects-across-kanban-instances";
+import {
+	groupProjectsBySameRepositoryAcrossKanbanInstances,
+	resolveCrossDeviceRepositoryIdentityKeyOfProject,
+} from "@/utils/same-repository-projects-across-kanban-instances";
 
 export interface SpotlightDeviceSource {
 	projects: readonly RuntimeProjectSummary[];
@@ -75,7 +78,21 @@ function fromEntry(
 	});
 }
 
+export function spotlightProjectsInScope(
+	projects: readonly RuntimeProjectSummary[],
+	currentProjectId: string | null,
+	includeOtherProjects: boolean,
+) {
+	if (includeOtherProjects) return projects;
+	return (
+		groupProjectsBySameRepositoryAcrossKanbanInstances(projects).find((group) =>
+			group.members.some((member) => member.id === currentProjectId),
+		)?.members ?? []
+	);
+}
+
 export function buildSpotlightDeviceIndex({
+	exactTaskId,
 	projects,
 	entriesInProjects,
 	localPersistentKanbanInstanceId,
@@ -89,6 +106,7 @@ export function buildSpotlightDeviceIndex({
 	includeOtherDevices,
 	previous,
 }: SpotlightDeviceSource & {
+	exactTaskId?: string;
 	currentProjectId: string | null;
 	hydratedBoard: BoardData | null;
 	currentProjectName: string | null;
@@ -100,15 +118,11 @@ export function buildSpotlightDeviceIndex({
 }) {
 	const readable = projects.filter(isProjectReadableForTaskDiscovery);
 	const byId = new Map(readable.map((project) => [project.id, project]));
-	const group = groupProjectsBySameRepositoryAcrossKanbanInstances(readable).find((group) =>
-		group.members.some((member) => member.id === currentProjectId),
-	);
+	const currentProject = projects.find((p) => p.id === currentProjectId);
+	const repository = currentProject && resolveCrossDeviceRepositoryIdentityKeyOfProject(currentProject);
 	const scope = new Set([currentProjectId]);
-	if (includeOtherProjects) {
-		for (const project of readable)
-			if (includeOtherDevices || !project.owningPeerKanbanInstance) scope.add(project.id);
-	} else if (includeOtherDevices) {
-		for (const member of group?.members ?? []) scope.add(member.id);
+	for (const project of spotlightProjectsInScope(readable, currentProjectId, includeOtherProjects)) {
+		if (includeOtherDevices || (includeOtherProjects && !project.owningPeerKanbanInstance)) scope.add(project.id);
 	}
 
 	const { sourceKeys, successors } = peerClaimEvidence;
@@ -119,13 +133,14 @@ export function buildSpotlightDeviceIndex({
 	const documents = [...fullDocuments];
 	const progress = new Map<TaskBoardSearchDocument, number>();
 	const unavailable = new Set<string>();
-	const visibleGroup = includeOtherProjects
-		? projects
-		: (groupProjectsBySameRepositoryAcrossKanbanInstances(projects).find((group) =>
-				group.members.some((member) => member.id === currentProjectId),
-			)?.members ?? []);
-	for (const project of visibleGroup)
-		if (project.owningPeerKanbanInstance && !byId.has(project.id))
+	for (const project of projects)
+		if (
+			project.owningPeerKanbanInstance &&
+			!byId.has(project.id) &&
+			(includeOtherProjects ||
+				project.id === currentProjectId ||
+				(repository && resolveCrossDeviceRepositoryIdentityKeyOfProject(project) === repository))
+		)
 			unavailable.add(project.owningPeerKanbanInstance.displayName);
 	for (const document of fullDocuments) candidates.set(spotlightDocumentKey(document), { document });
 	for (const item of entriesInProjects) {
@@ -140,7 +155,9 @@ export function buildSpotlightDeviceIndex({
 			continue;
 		}
 		// 仅为范围内的对端或明确的迁移关系补摘要。本机跨项目全文仍由原索引提供。
-		const inSummaryScope = scope.has(workspaceId) && (project.owningPeerKanbanInstance || !includeOtherProjects);
+		const inSummaryScope =
+			scope.has(workspaceId) &&
+			(project.owningPeerKanbanInstance || !includeOtherProjects || entry.taskId === exactTaskId);
 		if (!inSummaryScope && !transfer && !sourceKeys.has(key)) continue;
 		if (!includeOtherDevices && project.owningPeerKanbanInstance && workspaceId !== currentProjectId) continue;
 		const document = fromEntry(item, previous.get(key));
@@ -392,6 +409,7 @@ export function resolveSpotlightAliasMatches(
 				? result
 				: {
 						...result,
+						matchedAliasTaskId: original.taskId,
 						document,
 						matchSources: actual
 							? orderMatchSources(new Set([...result.matchSources, ...actual.matchSources]))

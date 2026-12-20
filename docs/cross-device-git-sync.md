@@ -95,7 +95,7 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 
 - 协调仓的所有读取地址和推送地址须指向同一个已核验的 GitHub 私有仓，或同一本机路径，并与公开仓分离。访问前通过 `git-private-backup-mirror.ts` 核对私有可见性。推送时重新核对，直接使用已固定的地址，遇到二次地址重写、目标切换或无法确认私有时停止。开失败记录 issue 仅使用已核验的私有 GitHub 仓。允许 Git 通过 pushInsteadOf 将 HTTPS 推送改为同一私仓的 SSH 地址，该规则只作用于推送。并行读取同一地址时可共用尚未结束的可见性检查，写入始终单独核验。
 - 私有仓只承载协调数据，不是第二个代码来源：绿水位只发布已进入公开远端 main（本机 remote-tracking）的提交，deploy-ready 指向公开 main 之外的提交时不跟进。
-- 私有仓不可达或门禁拒绝时，结果按「未知」处理：认领状态未知时，先延后再按本机放行；deploy-ready 未知时，不派发跟进部署。
+- 私有仓不可达或门禁拒绝时，结果按「未知」处理：认领状态未知时，仅暂停相关自动派修，认领恢复后复查；deploy-ready 未知时，不派发跟进部署。
 - 外部贡献者的 PR 直接合进公开仓的 main，各设备经定时 ff-only 拉取拿到。
 
 ## 配置（按仓库，存于本机 git config）
@@ -146,7 +146,7 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
   - 本机已持有时再次认领会续租；只有持有者能写回 issue 链接。
 - 测试列车：
   - 判绿时写判绿证明 notes，并推进绿水位与 deploy-ready（`train-integration.ts`，接在 runner 写水位之后）。
-  - 派修复前过认领门（新建修复卡、补启已建未启动的卡、回派原任务三条路径都过）：他人持有时延后，记为 `deferred_claimed_by_other_device`，不计入重试次数（触发器写回同样保留）。认领状态未知时先延后两次再放行。本机持有的认领还没有 issue 时，建卡后在私有仓开失败记录 issue。
+  - 派修复前过认领门（新建修复卡、补启已建未启动的卡、回派原任务三条路径都过）：他人持有时延后，记为 `deferred_claimed_by_other_device`，不计入重试次数（触发器写回同样保留）。认领状态未知时保持延后，不按超时放行。本机持有的认领还没有 issue 时，建卡后在私有仓开失败记录 issue。
 
 ### 跨设备复用测试结论
 
@@ -208,3 +208,36 @@ B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平�
 - triage 与去重 agent：复用稳定的 cache 前缀，按纪元重建。
 - 经私有仓存储转发的 task 迁移：现有 peer 认领是 B→A 单向发起，冻结与围栏需要 B 能连到 A。
 - Kanban 看板状态的跨设备同步。
+
+## 随交付核对逐机配置
+
+交回前确认新增能力是否依赖设备现场。维护 `src/cross-device-sync/configuration-requirements.ts` 的内置要求、修订、来源、检测、降级边界和验收。评审检查旧版升级、跳版及撤回。部署影响声明理由中引用要求编号和修订，存在额外阻塞才加 `other`。候选产物自带完整要求，私仓 notes 只补充来源。
+
+### 设备加入及授权
+
+每台设备分别确认适用角色。已有本仓唯一明确绑定的试点设备沿用原有配置，逐次核对全部实际地址、GitHub 名称和私有性。新增或自动补配前还需本机独立登记预期仓库 ID。Public-first 只说明公开主线交回方式。试点要求随版本分发，适用于启用 Public-first 且 origin 对应 GitHub RealmX1/cline-kanban 的设备。既无登记也无已有绑定时提示核对角色，暂停自动派修和未核验的私仓访问。其他项目可以显式加入，没有协调需求和远端的单机仍能派修。只要已配置协调仓，未知认领均不得超时放行。用 `kanban instance show` 核对持久实例 ID，用不带启用参数的 `kanban cross-device-sync public-first --repo <主仓>` 核对 origin 指纹。目标机用户在主仓本地 Git 配置 `kanban.crossDeviceSync.configurationPolicy` 登记单个 JSON 值。以下为格式示意，不能照搬设备间的值。
+
+```json
+{
+  "instanceId": "<本机持久实例 ID>",
+  "originFingerprint": "<本机 origin 64 位摘要>",
+  "coordination": {
+    "remote": "<本机已存在的远端名>",
+    "repositoryId": "<用户独立确认的 GitHub 仓库节点 ID>"
+  },
+  "requestAutoDeploy": false
+}
+```
+
+- 只写 `"coordination": {}` 表示需要协调但尚待人工绑定，缺配期间暂停本机自动派修。补齐占位登记时先填写预期远端和仓库 ID，再使用 setup。显式登记中省略该字段表示不要求跨机派修。登记前独立确认目标私仓归属，逐机用 `gh repo view <owner/repo> --json nameWithOwner,id,isPrivate,visibility` 回读，拒绝猜测、复制凭据或使用他机的身份和核验结果。
+- 默认只检测。用户明确批准一次补缺时才在 coordination 中增加 `repairCommit` 指定完整目标 SHA。该授权限当前实例、项目、指定私仓和部署版本。仅在已有远端验证通过时补缺失的协调键和部署影响 notes 跟随规则。既有值冲突、Git 读失败、地址异常和私有性不明时保留现场。启用绑定后原有周期协调会同步 notes 和水位，确认授权时须涵盖这一影响。
+- `requestAutoDeploy` 仅表达需求。真实开关与用户原话仍由用户按本机规则单独登记，禁止代填。关闭且无需求时不适用。
+- 标准部署准备时按冻结执行器可识别的规则写入只读预检结果 `configuration-preflight.json`。登记后由已部署运行时下一次周期刷新独立复查，运行入口摘要、部署 ID 和版本同时匹配才有补缺资格。关闭自动拉取时只读本地，不进行网络探测及补配。本地齐全且尚未联网核验时只提示，不新建缺口。用 `kanban cross-device-sync configuration-recheck --repo <主仓>` 显式在线核验并更新本机记录，不补配。回退后旧候选写入资格失效，保留本地配置和回执，不自动删除共享配置。确需撤回时核对最近补缺记录、授权和当前值，由负责人逐项处理。
+- 本地记录按持久实例和 Git 共享目录隔离。运行时刷新会合并同仓工作树。分诊、交接在登记主仓执行。未登记或离线时看不到当前证据，记录最后时间和待复查原因，不能以缓存判当前完成。
+
+### 例外移交与复查
+
+1. 目标机执行 `kanban cross-device-sync configuration-status --repo <主仓>` 查看状态、部署、原因、最近补缺和未结缺口。可用 `--all-projects` 汇总本机登记项目，`--probe` 显式在线只读核对，不改持久状态。只有 verified 表示该项现场通过。pending 需要处理，unreachable 需要重查，已验证设备连续两次不可达转入待办，not_applicable 需要有适用性依据。写权限在真实操作前另行核验。
+2. 原任务可以自行跟进。需要目标机接手时先核对已有卡和当前授权。仅经授权在目标机用 `kanban cross-device-sync configuration-triage --repo <主仓> --requirement coordination --key <gap.key>` 复用本机分诊。可能创建 Backlog，不启动 Agent。相同缺口仅重试原请求，结果未知时不要换键。跨实例沿用已有任务消息和身份核对，不能同时从多台设备发起建卡。
+3. 接手方确认承担责任后用 `kanban cross-device-sync configuration-accept --repo <主仓> --requirement coordination --key <gap.key> --owner <负责人或完整卡引用> --evidence <承接凭据引用> --next-check <复查条件>` 留下回执。自动部署项使用 autoDeploy。只存脱敏引用。承接既不增加权限也不改变核验状态。离线时由已经确认承接的维护任务保存目标、要求和上线复查条件，恢复后核对同一缺口；没有承接方时原任务保留协调责任，可暂停等待。
+4. 原任务引用回执并按现有 PDV 门禁逐项交代未验项目后可以结束。接手人负责复查，现场通过或要求撤销时关闭缺口。重现另开一轮。配置通过不直接解除红灯，只凭同平台覆盖证据消警。协调不可用时正常执行本地测试和归因，其他设备可继续认领；人工接管须另有排他依据。

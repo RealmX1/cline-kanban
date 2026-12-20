@@ -53,6 +53,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **禁盲读截断输出文件**：命令输出被截断落盘 `.system_generated/steps/*/output.txt` 时，**禁止**整文件 `read_file`；应改写命令加过滤/上限重跑，或仅提取少量目标行。
 - **内联脚本聚合封顶**：排查用 shell / Python 脚本必须先统计聚合、把 stdout 封顶在 ≤3 KB，禁止直接打印原始大 JSON、整份 diff 或转录全文。
 - **CLI 优先紧凑模式**：日常查询直接用 `kanban` 默认紧凑输出与 `task list --summary`；仅排查被省略的原始诊断字段时再加 `--verbose` 或 `--include-prompt-structure`。
+- **程序化等待，禁 LLM 手动轮询**：等长测试/构建/评审/锁释放禁短超时反复 poll 或定时 schedule 空转；跨重启走 `task command-execution`，会话内用原生后台 watcher 或长 `yield_time_ms` 确定性循环（仅完成/报错/停滞/超时交还模型）→ `docs/engineering-practices/records/avoid-llm-polling.md`。
 
 ---
 

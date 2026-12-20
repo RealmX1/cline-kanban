@@ -1,15 +1,30 @@
 // `kanban cross-device-sync …`：跨设备 git 同步的查看、立即拉取与按仓库配置（见 src/cross-device-sync/）。
-// 只操作目标仓库的 git refs 与 git config，不写看板状态。
+// 配置分诊仅通过已注册项目的 runtime procedure 操作看板。
 
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { Command } from "commander";
 import {
 	CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION,
 	parseDeployReadyPlatforms,
 	readCrossDeviceSyncConfig,
 } from "../cross-device-sync/config";
+import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
 import {
+	configValues,
+	isCoordinationPilot,
+	policyKey,
+	readConfigurationPolicy,
+	verifyExpectedRepository,
+} from "../cross-device-sync/configuration-policy";
+import { configurationRequirements, inspectRequirements } from "../cross-device-sync/configuration-requirements";
+import {
+	configurationTarget,
+	handleConfigurationGap,
+	readConfigurationStatus,
+} from "../cross-device-sync/configuration-status";
+import {
+	coordinationEndpoint,
 	fetchAllCoordinationRefs,
 	isCommitInPublicBase,
 	listTrackedRedClaims,
@@ -44,7 +59,7 @@ import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote }
 import { syncTask } from "../cross-device-sync/task-sync";
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
-import { listWorkspaceIndexEntries } from "../state/workspace-state";
+import { listWorkspaceIndexEntries, loadWorkspaceContext } from "../state/workspace-state";
 import { KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
 import { resolvePublicationRefusalForTask } from "../user-intent-records/tool-call-gate-hook";
 import {
@@ -223,6 +238,116 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		);
 
 	command
+		.command("configuration-status")
+		.description("查看本机配置要求与最近核验记录。--probe 只读联网检查，不写入或派卡。")
+		.option("--repo <path>")
+		.option("--all-projects")
+		.option("--probe")
+		.action(async (options: { repo?: string; allProjects?: boolean; probe?: boolean }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const projects = [];
+				const roots = new Map<string, string>();
+				for (const repo of await resolveTargetRepositoryPaths(options)) {
+					const identity = await resolveRepositoryGitIdentity(repo).catch(() => null);
+					const key = identity?.commonDirectory ?? repo;
+					if (!roots.has(key) || identity?.isMainWorktree) roots.set(key, repo);
+				}
+				for (const repo of roots.values()) {
+					try {
+						const target = await configurationTarget(repo);
+
+						const status = await readConfigurationStatus(target);
+						projects.push({
+							repo,
+							instanceId: target.instanceId,
+							project: target.project,
+							status,
+							probe: options.probe ? await inspectRequirements(repo, true) : undefined,
+						});
+					} catch {
+						projects.push({
+							repo,
+							status: null,
+							reason: "本机身份或核验记录不可读",
+							probe: options.probe ? await inspectRequirements(repo, true) : undefined,
+						});
+					}
+				}
+				return { requirements: configurationRequirements, projects };
+			}),
+		);
+	command
+		.command("configuration-recheck")
+		.description("在已登记主仓在线复查并更新配置状态，不改配置或派卡。")
+		.requiredOption("--repo <path>")
+		.action(async (options: { repo: string }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const repo = resolve(options.repo);
+				const workspace = await loadWorkspaceContext(repo, { autoCreateIfMissing: false });
+				if (
+					(await realpath(repo)) !== (await realpath(workspace.repoPath)) ||
+					!(await configurationTarget(repo)).isMainWorktree
+				)
+					throw new Error("请在已登记主仓复查");
+				const target = await configurationTarget(repo);
+				const groupIds = [workspace.workspaceId];
+				for (const entry of await listWorkspaceIndexEntries()) {
+					const identity = await resolveRepositoryGitIdentity(entry.repoPath).catch(() => null);
+					if (identity?.commonDirectory === target.commonDirectory) groupIds.push(entry.workspaceId);
+				}
+				return { status: await refreshConfiguration(repo, workspace.workspaceId, groupIds, true) };
+			}),
+		);
+	const gapCommand = (name: string) =>
+		command
+			.command(name)
+			.requiredOption("--repo <path>", "已注册主仓")
+			.requiredOption("--requirement <name>", "coordination 或 autoDeploy")
+			.requiredOption("--key <key>", "最新未结缺口的完整键");
+	type GapOptions = { repo: string; requirement: string; key: string };
+	async function gapTarget(options: GapOptions) {
+		const id = options.requirement;
+		if (id !== "autoDeploy" && id !== "coordination") throw new Error("未知配置要求");
+		const repo = resolve(options.repo);
+		const workspace = await loadWorkspaceContext(repo, { autoCreateIfMissing: false });
+		const target = await configurationTarget(repo);
+		if (!target.isMainWorktree || (await realpath(workspace.repoPath)) !== (await realpath(repo)))
+			throw new Error("请使用已登记主仓");
+		return [target, workspace.workspaceId, id, options.key] as const;
+	}
+	gapCommand("configuration-triage")
+		.description("经授权在目标机分诊，可能关联旧卡或新建 Backlog，不启动 Agent。")
+		.action(async (options: GapOptions) =>
+			runCrossDeviceSyncCommand(async () => {
+				const args = await gapTarget(options);
+				return {
+					gap: await handleConfigurationGap(...args, {
+						triage: async (item) => {
+							const result = await createRuntimeTrpcClient(args[1]).support.triageIncomingWorkItem.mutate(item);
+							const taskId = result.linked_task_id ?? result.created_task_id;
+							if (!taskId) throw new Error("缺少接收卡回执，按原键对账");
+							return taskId;
+						},
+					}),
+				};
+			}),
+		);
+	gapCommand("configuration-accept")
+		.description("承接人记录明确接手的回执，不授予操作权限或标记验收。")
+		.requiredOption("--owner <owner>", "负责人或目标卡完整引用")
+		.requiredOption("--evidence <reference>", "接手回执引用，不含授权内容")
+		.requiredOption("--next-check <condition>", "复查条件")
+		.action(async (options: GapOptions & { owner: string; evidence: string; nextCheck: string }) =>
+			runCrossDeviceSyncCommand(async () => ({
+				gap: await handleConfigurationGap(...(await gapTarget(options)), {
+					owner: options.owner,
+					evidence: options.evidence,
+					nextCheck: options.nextCheck,
+				}),
+			})),
+		);
+
+	command
 		.command("status")
 		.description("只读查看本机 base 与上次 fetch 到的公开远端的关系及同步配置（不联网）。")
 		.option("--repo <path>", "目标仓库目录，默认当前目录。")
@@ -309,9 +434,9 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					);
 					if (
 						(publishBaseOnLanding || (options.publicRemote && options.publicRemote !== "origin")) &&
-						(await publicMainRef(repoPath))
+						((await publicMainRef(repoPath)) || (await configValues(repoPath, policyKey, true)).length > 0)
 					)
-						throw new Error("请先完成 Public-first 回退核验。不能更换 origin 或开启旧技能发布。");
+						throw new Error("请先核对 Public-first 和本机项目登记。不能更换 origin 或开启旧技能发布。");
 					const updates: Array<[string, string]> = [];
 					for (const [flag, remoteName] of [
 						["--public-remote", options.publicRemote],
@@ -324,6 +449,11 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					}
 					let coordinationRemoteVisibility = null;
 					if (options.coordinationRemote !== undefined) {
+						const policy = await readConfigurationPolicy(repoPath);
+						if (policy?.coordination || (!policy && (await isCoordinationPilot(repoPath)))) {
+							const endpoint = await coordinationEndpoint(repoPath, options.coordinationRemote);
+							await verifyExpectedRepository(repoPath, endpoint.remote, endpoint.fetchUrl);
+						}
 						const inspection = await inspectGitBackupRemoteVisibility({
 							repoPath,
 							remote: options.coordinationRemote,
@@ -617,19 +747,50 @@ async function checkPublicationTask(path: string, refresh = false, task?: { task
 	return binding;
 }
 
-async function resolvePublicationTask(path: string) {
-	const taskId = process.env.KANBAN_TASK_ID?.trim();
-	const boundWorkspaceId = process.env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim();
-	const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
-	if (taskId || boundWorkspaceId) {
-		if (
-			!taskId ||
-			boundWorkspaceId !== workspaceId ||
-			(await realpath(getTaskWorktreePath(repoPath, taskId))) !== (await realpath(path))
-		)
-			throw new Error("公开交回必须绑定当前任务的独立工作树。");
-		return { taskId, workspaceId };
+export async function verifyBoundPublicationTaskEnvironment(input: {
+	path: string;
+	repoPath: string;
+	workspaceId: string;
+	env?: NodeJS.ProcessEnv;
+}): Promise<{ taskId: string; workspaceId: string } | null> {
+	const env = input.env ?? process.env;
+	const taskId = env.KANBAN_TASK_ID?.trim();
+	const boundWorkspaceId = env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim();
+	const boundProjectPath = env.KANBAN_PROJECT_PATH?.trim();
+	if (!taskId && !boundWorkspaceId && !boundProjectPath) return null;
+	const canonicalRepoPath = await realpath(input.repoPath).catch(() => null);
+	const workspaceIdMatches = !boundWorkspaceId || boundWorkspaceId === input.workspaceId;
+	let projectPathMatches = true;
+	if (boundProjectPath) {
+		if (!isAbsolute(boundProjectPath)) {
+			projectPathMatches = false;
+		} else {
+			const canonicalBoundProject = await realpath(boundProjectPath).catch(() => null);
+			projectPathMatches = Boolean(
+				canonicalBoundProject && canonicalRepoPath && canonicalBoundProject === canonicalRepoPath,
+			);
+		}
 	}
+	const expectedWorktreePath = taskId
+		? await realpath(getTaskWorktreePath(input.repoPath, taskId)).catch(() => null)
+		: null;
+	if (
+		!taskId ||
+		!(boundWorkspaceId || boundProjectPath) ||
+		!workspaceIdMatches ||
+		!projectPathMatches ||
+		!expectedWorktreePath ||
+		expectedWorktreePath !== (await realpath(input.path))
+	) {
+		throw new Error("公开交回必须绑定当前任务的独立工作树。");
+	}
+	return { taskId, workspaceId: input.workspaceId };
+}
+
+async function resolvePublicationTask(path: string) {
+	const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
+	const bound = await verifyBoundPublicationTaskEnvironment({ path, repoPath, workspaceId });
+	if (bound) return bound;
 	// 人工终端没有 Agent 环境。按已登记卡片的规范路径匹配，不能只用目录名推断身份。
 	const state = await createRuntimeTrpcClient(workspaceId, {
 		requestTimeoutMs: 3_000,

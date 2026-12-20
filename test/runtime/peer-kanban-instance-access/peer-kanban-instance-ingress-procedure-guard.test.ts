@@ -187,6 +187,26 @@ describe("公开主线的待审明细与决定", () => {
 		expect(context.broadcastPublicMainConfirmations).not.toHaveBeenCalled();
 		expect(await caller.checkPublicMainTask({ ...binding, refresh: true })).toBe(true);
 		expect(context.broadcastPublicMainConfirmations).toHaveBeenCalledOnce();
+		// 存量未注入 KANBAN_HOOK_WORKSPACE_ID 的会话凭匹配的绝对 KANBAN_PROJECT_PATH 可通过，缺失、相对路径或双声明冲突均拒绝。
+		delete env.KANBAN_HOOK_WORKSPACE_ID;
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_PROJECT_PATH = ".";
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_PROJECT_PATH = "/nonexistent/other-workspace";
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_PROJECT_PATH = context.workspaceScope?.workspacePath ?? "";
+		expect(await invoke()).toBe(true);
+		// 仅带 KANBAN_PROJECT_PATH 而缺 KANBAN_TASK_ID 时必须拒绝，不回退到当前目录。
+		delete env.KANBAN_TASK_ID;
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_TASK_ID = scope.taskId;
+		// 双项目声明冲突：工作区 ID 错配或项目路径错配均拒绝。
+		env.KANBAN_HOOK_WORKSPACE_ID = "other-workspace";
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		env.KANBAN_HOOK_WORKSPACE_ID = workspace.workspaceId;
+		env.KANBAN_PROJECT_PATH = "/nonexistent/other-workspace";
+		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
+		delete env.KANBAN_PROJECT_PATH;
 		env.KANBAN_TASK_ID = "other";
 		expect(await rejectionCodeOf(invoke())).toBe("FORBIDDEN");
 		env.KANBAN_TASK_ID = scope.taskId;

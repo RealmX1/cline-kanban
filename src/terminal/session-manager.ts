@@ -359,6 +359,7 @@ import {
 	createIdleHarnessBackgroundSessionReclaimWatchState,
 	type HarnessBackgroundSessionReclaimWatchState,
 } from "./harness-background-session-reclaim-watch-after-unsafe-resume-refusal";
+import { KANBAN_HOOK_TASK_ID_ENV, KANBAN_HOOK_WORKSPACE_ID_ENV } from "./hook-runtime-context";
 import { buildTerminalEnvironment } from "./kanban-pty-child-process-terminal-environment";
 import {
 	evaluateKanbanWorkspaceTrustDecisionSync,
@@ -7469,6 +7470,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			KANBAN_TASK_CONVERSATION_SESSION_ID: request.taskId,
 			KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
 			CLINE_KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
+			...(request.workspaceId
+				? {
+						[KANBAN_HOOK_TASK_ID_ENV]: request.taskId,
+						[KANBAN_HOOK_WORKSPACE_ID_ENV]: request.workspaceId,
+					}
+				: {}),
 			...(scratchDirectoryPath ? { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } : {}),
 			...(fileExchangeDirs
 				? {

@@ -316,6 +316,27 @@ describe("TerminalSessionManager auto-restart", () => {
 			KANBAN_PROJECT_PATH: "/tmp/project",
 			CLINE_KANBAN_PROJECT_PATH: "/tmp/project",
 		});
+
+		await manager.startTaskSession({
+			taskId: "side-session-1",
+			workspaceTaskId: "task-rvf",
+			workspaceId: "workspace-1",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: "/tmp/worktrees/task-rvf",
+			projectPath: "/tmp/project",
+			prompt: "Check side session env",
+		});
+
+		const sideSpawnRequest = ptySessionSpawnMock.mock.calls[1]?.[0] as MockSpawnRequest | undefined;
+		expect(sideSpawnRequest?.env).toMatchObject({
+			KANBAN_TASK_ID: "task-rvf",
+			KANBAN_ATTEMPT_ID: "side-session-1",
+			KANBAN_TASK_CONVERSATION_SESSION_ID: "side-session-1",
+			KANBAN_HOOK_TASK_ID: "side-session-1",
+			KANBAN_HOOK_WORKSPACE_ID: "workspace-1",
+		});
 	});
 
 	it("sends deferred Codex startup input when the prompt marker appears", async () => {
