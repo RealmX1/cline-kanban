@@ -1,7 +1,8 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { verifyBoundPublicationTaskEnvironment } from "../../../src/commands/cross-device-sync";
 import {
 	enablePublicFirst,
 	fetchPublicMain,
@@ -14,6 +15,7 @@ import { recentPublicMainNotices } from "../../../src/cross-device-sync/publicat
 import { assertNoPendingPublication, syncTask } from "../../../src/cross-device-sync/task-sync";
 import { resolveEffectiveTaskBaseRef } from "../../../src/workspace/effective-task-base-ref-resolution";
 import { runGitSyncAction } from "../../../src/workspace/git-sync";
+import { getTaskWorktreePath } from "../../../src/workspace/task-worktree";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
@@ -442,4 +444,116 @@ describe("Public-first v1", () => {
 			}),
 		).rejects.toThrow(/未获确认/);
 	}, 30000);
+
+	it("verifyBoundPublicationTaskEnvironment 在缺 KANBAN_HOOK_WORKSPACE_ID 时兼容匹配 KANBAN_PROJECT_PATH 且保持严格 fail-closed", async () => {
+		const { a } = await setup();
+		const taskId = "404cb";
+		const taskWorktree = getTaskWorktreePath(a.repositoryPath, taskId);
+		mkdirSync(taskWorktree, { recursive: true });
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {},
+			}),
+		).resolves.toBeNull();
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_TASK_ID: taskId,
+					KANBAN_HOOK_WORKSPACE_ID: "ws-a",
+				},
+			}),
+		).resolves.toEqual({ taskId, workspaceId: "ws-a" });
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_TASK_ID: taskId,
+					KANBAN_PROJECT_PATH: a.repositoryPath,
+				},
+			}),
+		).resolves.toEqual({ taskId, workspaceId: "ws-a" });
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_TASK_ID: taskId,
+					KANBAN_HOOK_WORKSPACE_ID: "other-ws",
+					KANBAN_PROJECT_PATH: a.repositoryPath,
+				},
+			}),
+		).rejects.toThrow(/独立工作树/);
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_TASK_ID: taskId,
+					KANBAN_HOOK_WORKSPACE_ID: "ws-a",
+					KANBAN_PROJECT_PATH: "/nonexistent/other-repo",
+				},
+			}),
+		).rejects.toThrow(/独立工作树/);
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_PROJECT_PATH: a.repositoryPath,
+				},
+			}),
+		).rejects.toThrow(/独立工作树/);
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_TASK_ID: taskId,
+					KANBAN_PROJECT_PATH: ".",
+				},
+			}),
+		).rejects.toThrow(/独立工作树/);
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: taskWorktree,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_TASK_ID: taskId,
+				},
+			}),
+		).rejects.toThrow(/独立工作树/);
+
+		await expect(
+			verifyBoundPublicationTaskEnvironment({
+				path: a.repositoryPath,
+				repoPath: a.repositoryPath,
+				workspaceId: "ws-a",
+				env: {
+					KANBAN_TASK_ID: taskId,
+					KANBAN_PROJECT_PATH: a.repositoryPath,
+				},
+			}),
+		).rejects.toThrow(/独立工作树/);
+	});
 });

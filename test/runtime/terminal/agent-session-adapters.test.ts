@@ -115,6 +115,33 @@ it.each([
 	},
 );
 
+it("injects KANBAN_HOOK_WORKSPACE_ID and KANBAN_HOOK_TASK_ID for Antigravity launches with workspaceId", async () => {
+	const withWorkspace = await prepareAgentLaunch({
+		taskId: "agy-hook-env",
+		workspaceId: "cline-kanban",
+		agentId: "antigravity",
+		args: [],
+		cwd: setupTempHome(),
+		prompt: "Check hook env.",
+		startInPlanMode: false,
+	});
+	expect(withWorkspace.env).toMatchObject({
+		KANBAN_HOOK_TASK_ID: "agy-hook-env",
+		KANBAN_HOOK_WORKSPACE_ID: "cline-kanban",
+	});
+
+	const withoutWorkspace = await prepareAgentLaunch({
+		taskId: "agy-no-workspace",
+		agentId: "antigravity",
+		args: [],
+		cwd: setupTempHome(),
+		prompt: "Check no hook env.",
+		startInPlanMode: false,
+	});
+	expect(withoutWorkspace.env?.KANBAN_HOOK_TASK_ID).toBeUndefined();
+	expect(withoutWorkspace.env?.KANBAN_HOOK_WORKSPACE_ID).toBeUndefined();
+});
+
 it("delivers Antigravity startup prompt via deferred PTY paste when explicit --mode=plan or settings.agentMode=plan is passed", async () => {
 	const viaExplicitMode = await prepareAgentLaunch({
 		taskId: "agy-explicit-plan",

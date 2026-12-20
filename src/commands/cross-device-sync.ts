@@ -2,7 +2,7 @@
 // 只操作目标仓库的 git refs 与 git config，不写看板状态。
 
 import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import type { Command } from "commander";
 import {
 	CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION,
@@ -558,19 +558,50 @@ async function checkPublicationTask(path: string, refresh = false, task?: { task
 	return binding;
 }
 
-async function resolvePublicationTask(path: string) {
-	const taskId = process.env.KANBAN_TASK_ID?.trim();
-	const boundWorkspaceId = process.env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim();
-	const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
-	if (taskId || boundWorkspaceId) {
-		if (
-			!taskId ||
-			boundWorkspaceId !== workspaceId ||
-			(await realpath(getTaskWorktreePath(repoPath, taskId))) !== (await realpath(path))
-		)
-			throw new Error("公开交回必须绑定当前任务的独立工作树。");
-		return { taskId, workspaceId };
+export async function verifyBoundPublicationTaskEnvironment(input: {
+	path: string;
+	repoPath: string;
+	workspaceId: string;
+	env?: NodeJS.ProcessEnv;
+}): Promise<{ taskId: string; workspaceId: string } | null> {
+	const env = input.env ?? process.env;
+	const taskId = env.KANBAN_TASK_ID?.trim();
+	const boundWorkspaceId = env[KANBAN_HOOK_WORKSPACE_ID_ENV]?.trim();
+	const boundProjectPath = env.KANBAN_PROJECT_PATH?.trim();
+	if (!taskId && !boundWorkspaceId && !boundProjectPath) return null;
+	const canonicalRepoPath = await realpath(input.repoPath).catch(() => null);
+	const workspaceIdMatches = !boundWorkspaceId || boundWorkspaceId === input.workspaceId;
+	let projectPathMatches = true;
+	if (boundProjectPath) {
+		if (!isAbsolute(boundProjectPath)) {
+			projectPathMatches = false;
+		} else {
+			const canonicalBoundProject = await realpath(boundProjectPath).catch(() => null);
+			projectPathMatches = Boolean(
+				canonicalBoundProject && canonicalRepoPath && canonicalBoundProject === canonicalRepoPath,
+			);
+		}
 	}
+	const expectedWorktreePath = taskId
+		? await realpath(getTaskWorktreePath(input.repoPath, taskId)).catch(() => null)
+		: null;
+	if (
+		!taskId ||
+		!(boundWorkspaceId || boundProjectPath) ||
+		!workspaceIdMatches ||
+		!projectPathMatches ||
+		!expectedWorktreePath ||
+		expectedWorktreePath !== (await realpath(input.path))
+	) {
+		throw new Error("公开交回必须绑定当前任务的独立工作树。");
+	}
+	return { taskId, workspaceId: input.workspaceId };
+}
+
+async function resolvePublicationTask(path: string) {
+	const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
+	const bound = await verifyBoundPublicationTaskEnvironment({ path, repoPath, workspaceId });
+	if (bound) return bound;
 	// 人工终端没有 Agent 环境。按已登记卡片的规范路径匹配，不能只用目录名推断身份。
 	const state = await createRuntimeTrpcClient(workspaceId, {
 		requestTimeoutMs: 3_000,

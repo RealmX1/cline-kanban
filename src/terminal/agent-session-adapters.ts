@@ -2238,10 +2238,14 @@ const antigravityAdapter: AgentSessionAdapter = {
 			mergedArguments.explicitDangerouslySkipPermissionsState === null
 		)
 			managedPrefixArgs.push("--dangerously-skip-permissions");
-		const antigravityLaunchEnv = resolveAntigravityAutoCompactOverrideEnv({
-			requestEnv: input.env,
-			policy: input.antigravityAutoCompactOverridePolicy,
-		});
+		const hooks = resolveHookContext(input);
+		const antigravityLaunchEnv: Record<string, string | undefined> = {
+			...(hooks ? createHookRuntimeEnv({ taskId: hooks.taskId, workspaceId: hooks.workspaceId }) : {}),
+			...resolveAntigravityAutoCompactOverrideEnv({
+				requestEnv: input.env,
+				policy: input.antigravityAutoCompactOverridePolicy,
+			}),
+		};
 		const baseArgs = [...managedPrefixArgs, ...mergedArguments.passthroughArgs];
 		if (explicitAdditionalSelection) {
 			return { args: baseArgs, env: antigravityLaunchEnv, resumesPriorAgentConversation: true };

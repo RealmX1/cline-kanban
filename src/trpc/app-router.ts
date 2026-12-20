@@ -3642,7 +3642,7 @@ const publicMainBrowserProcedure = workspaceProcedure.use(({ ctx, next }) => {
 	return next();
 });
 
-const publicMainCliProcedure = workspaceProcedure.use(({ ctx, next }) => {
+const publicMainCliProcedure = workspaceProcedure.use(async ({ ctx, next }) => {
 	const cli = ctx.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader;
 	if (
 		ctx.peerKanbanInstanceAccessorPrincipal ||
@@ -3651,10 +3651,28 @@ const publicMainCliProcedure = workspaceProcedure.use(({ ctx, next }) => {
 		cli.cliActorClaimsRequestHeaderStatus !== "present"
 	)
 		throw new TRPCError({ code: "FORBIDDEN", message: "仅支持所属实例的 CLI 发起和领取公开确认。" });
-	const { KANBAN_TASK_ID: taskId, KANBAN_HOOK_WORKSPACE_ID: workspaceId } =
-		cli.claims.claimedEnvironmentVariableValuesByName;
-	if ((taskId || workspaceId) && (!taskId || workspaceId !== ctx.workspaceScope.workspaceId))
-		throw new TRPCError({ code: "FORBIDDEN", message: "请核对任务 CLI 的项目绑定。" });
+	const {
+		KANBAN_TASK_ID: taskId,
+		KANBAN_HOOK_WORKSPACE_ID: workspaceId,
+		KANBAN_PROJECT_PATH: claimedProjectPath,
+	} = cli.claims.claimedEnvironmentVariableValuesByName;
+	if (taskId || workspaceId || claimedProjectPath) {
+		const workspaceIdMatches = !workspaceId || workspaceId === ctx.workspaceScope.workspaceId;
+		let projectPathMatches = true;
+		if (claimedProjectPath) {
+			if (!isAbsolute(claimedProjectPath)) {
+				projectPathMatches = false;
+			} else {
+				const canonicalClaimed = await realpath(claimedProjectPath).catch(() => null);
+				const canonicalWorkspace = await realpath(ctx.workspaceScope.workspacePath).catch(() => null);
+				projectPathMatches = Boolean(
+					canonicalClaimed && canonicalWorkspace && canonicalClaimed === canonicalWorkspace,
+				);
+			}
+		}
+		if (!taskId || !(workspaceId || claimedProjectPath) || !workspaceIdMatches || !projectPathMatches)
+			throw new TRPCError({ code: "FORBIDDEN", message: "请核对任务 CLI 的项目绑定。" });
+	}
 	return next({ ctx: { boundTaskId: taskId, cliWorkingDirectory: cli.claims.invokingProcessWorkingDirectory } });
 });
 
