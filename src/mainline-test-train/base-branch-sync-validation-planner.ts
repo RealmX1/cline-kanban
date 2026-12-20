@@ -200,6 +200,8 @@ export interface AffectedChecksJsonPlanInput {
 	webSkipReason: string | null;
 	webTestMode: "skip" | "related" | "full";
 	webRelatedInputFiles: readonly string[];
+	// 仅在交回采证时由 Vitest 的真实 related 图枚举。
+	enumeratedWebTests?: readonly string[];
 	rootRelatedInputFiles: readonly string[];
 	explicitPrecommitTestFiles: readonly string[];
 	precommitTestMode: "skip" | "related" | "budgeted-explicit";
@@ -345,6 +347,14 @@ export interface ConditionalValidationPreview {
 	};
 }
 
+export interface HandbackScope {
+	changedFiles: string[];
+	requiredAffectedTests: string[];
+	allWebTests: string[];
+	unknownReasons: string[];
+	blockers: string[];
+}
+
 export interface BaseBranchSyncValidationPlanDecision {
 	conditionalValidationPreview?: ConditionalValidationPreview;
 	route: ValidationRoutingRoute;
@@ -435,7 +445,9 @@ export function computeUnbudgetedSafetyImpactSet(
 		}
 	}
 
-	if (affectedPlan.webTestMode === "full") {
+	if (affectedPlan.enumeratedWebTests) {
+		for (const test of affectedPlan.enumeratedWebTests) impacted.add(test);
+	} else if (affectedPlan.webTestMode === "full") {
 		unknownReasons.push("web_test_mode_full_unenumerated");
 	} else if (affectedPlan.webTestMode === "related") {
 		for (const webInput of affectedPlan.webRelatedInputFiles) {
