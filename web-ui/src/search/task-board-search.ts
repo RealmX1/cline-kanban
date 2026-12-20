@@ -95,6 +95,8 @@ export interface TaskBoardSearchResult {
 	// taskId 内被 ID 检索对上的字符下标，供 ID 徽标高亮。只由 task-id-match-search.ts 写入，
 	// 其余 producer（direct / fuzzy / semantic / 浏览态）一律不带——故为可选。
 	taskIdMatchCharacterPositions?: ReadonlySet<number>;
+	/** 接续卡沿用来源号命中时，不把原 ID 的高亮套到新 ID。 */
+	matchedAliasTaskId?: string;
 }
 
 export function normalizeSearchQuery(query: string): string {
