@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { computeReverifySnapshotKey } from "../../../src/mainline-test-train/mainline-test-train-health-and-reverify";
 import {
 	defaultStageExecutor,
 	prepareIsolatedTrainWorktree,
@@ -24,6 +25,7 @@ import {
 	resolveMainlineTestTrainRepoStateDirectory,
 	writePlatformMainlineTrainWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { trainRetry } from "../../../src/mainline-test-train/train-supervision";
 import {
 	computeValidationRuntimeEnvironment,
 	discoverReusableSharedValidationReceiptPathsForCandidate,
@@ -448,6 +450,84 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 				stateRootDirectory: stateRoot,
 			}),
 		).toBeNull();
+	});
+
+	it("主仓已装依赖与目标提交的锁文件不一致时不跑任何阶段，也不留红灯；主仓补装后立即恢复验证", async () => {
+		const { fixture, repo, root, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const corePackageAt = (commit: string) => ({
+			"node_modules/core": { version: "0.1.0", resolved: `git+ssh://git@example.com/core.git#${commit}` },
+		});
+		const install = (checkoutPath: string, commit: string) => {
+			mkdirSync(join(checkoutPath, "node_modules", "core"), { recursive: true });
+			writeFileSync(
+				join(checkoutPath, "node_modules", ".package-lock.json"),
+				JSON.stringify({ lockfileVersion: 3, packages: corePackageAt(commit) }),
+			);
+		};
+		writeFileSync(
+			join(root, "package-lock.json"),
+			JSON.stringify({ lockfileVersion: 3, packages: corePackageAt("060f74f3e339") }),
+		);
+		const target = repo.commitAllRepositoryFilesAtDate({
+			message: "bump git dependency",
+			authorAndCommitterIsoDate: "2026-12-10T02:20:00Z",
+		});
+		const { worktreePath: taskWorktree } = repo.createLinkedWorktree({
+			worktreeDirectoryName: "task",
+			branchName: "task",
+			startPoint: target,
+		});
+		install(root, "8411d7d6abd8");
+		install(taskWorktree, "060f74f3e339");
+		const gitCommonDirectory = resolveGitCommonDirectory(root);
+		const env = defaultTrainEnv(fixture);
+		let executed = 0;
+		const run = (repositoryPath: string) =>
+			runMainlineTestTrain({
+				env,
+				repositoryPath,
+				baseRef: "main",
+				stateRootDirectory: stateRoot,
+				receiptStoreRootDirectory: receiptRoot,
+				stageExecutor: async () => {
+					executed += 1;
+					return { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 1 };
+				},
+			});
+		// 与触发器相同：按主仓当前依赖计算快照键，命中即处于退避。
+		const retryForMainCheckout = () => {
+			const { platformKey, environmentKeySha256 } = computeValidationRuntimeEnvironment(root);
+			const scope = { gitCommonDirectory, platformKey, baseRef: "main", stateRootDirectory: stateRoot, env };
+			return trainRetry(
+				scope,
+				computeReverifySnapshotKey({
+					...scope,
+					targetTreeOid: repo.runGit(["rev-parse", `${target}^{tree}`]).stdout.trim(),
+					rootEnvironmentKeySha256: environmentKeySha256,
+					webEnvironmentKeySha256: computeValidationRuntimeEnvironment(root, { dependencyScope: "web" })
+						.environmentKeySha256,
+				}),
+			);
+		};
+
+		expect(await run(taskWorktree)).toMatchObject({
+			outcome: "environment_blocked",
+			targetCommitSha: target,
+			missingHostTools: [{ tool: "node_modules", reason: expect.stringContaining("已装 8411d7d6，需要 060f74f3") }],
+		});
+		expect(executed).toBe(0);
+		expect(existsSync(receiptRoot)).toBe(false);
+		const repoStateDirectory = resolveMainlineTestTrainRepoStateDirectory({
+			gitCommonDirectory,
+			stateRootDirectory: stateRoot,
+		});
+		expect(existsSync(join(repoStateDirectory, "runs"))).toBe(false);
+		expect(await retryForMainCheckout()).toMatchObject({ kind: "environment_blocked" });
+
+		install(root, "060f74f3e339");
+		expect(await retryForMainCheckout()).toBeNull();
+		expect((await run(root)).outcome).toBe("passed");
+		expect(executed).toBeGreaterThan(0);
 	});
 
 	it("共享收据损坏时，部署准备器要求该项重跑，不复用别处更早的绿灯", async () => {

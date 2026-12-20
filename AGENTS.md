@@ -40,7 +40,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 
 - `npm test` 是 `test:guarded`（AST 策略 + mutation canary + 宿主并发闸门），**禁直接 `npx vitest`**。日常优先 `check:task` / `test:affected`；`KANBAN_TASK_ID` 会话默认拦无文件过滤的全量套件（确需全量用 `check:full`/`test:full`/`web:test:full`），RVF 审核席（`KANBAN_RVF_REVIEWER_SESSION=1`）硬禁全量。默认紧凑输出（`KANBAN_TEST_OUTPUT=compact`，查通过日志用 `full`）。web-ui：`npm run web:test` / `npm --prefix web-ui run e2e`；桌面壳：`npm --prefix packages/desktop run typecheck|test`。分档细则见 `test/README.md` 与 `docs/mainline-test-train-and-resource-gated-testing.md`。
 - **构建/装依赖前先查软链 realpath**：验证构建前须隔离 `dist`、`web-ui/dist` 并设 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`。装依赖前逐层检查 `node_modules`、包级目录（含 `@scope`）、`.bin` 及其入口，先移除指向工作树外的软链（`npm install` 可沿链改写主仓依赖，`npm ci` 可清空主仓依赖）。
-- **主仓 `node_modules` 不随快进更新**：把改动 `package.json`/lockfile（根/`web-ui`/`packages/desktop`）的提交合进本机 main 的一方，随即在主仓跑增量 `npm install`（不用 `npm ci`）并核对 lockfile 未改写；同步 main 发现落后时有授权就去主仓补装，否则在任务目录独立安装并汇报。
+- **主仓 `node_modules` 不随快进更新**：把改动 `package.json`/lockfile（根/`web-ui`/`packages/desktop`）的提交合进本机 main 的一方，随即在主仓跑增量 `npm install`（不用 `npm ci`；版本号不变的 git 依赖须先移走其包目录，否则只改元数据、不换内容）并核对 lockfile 未改写；同步 main 发现落后时有授权就去主仓补装，否则在任务目录独立安装并汇报。
 - 测试隔离：真实 git 测试只经 `test/git-repository-mutation-safety/isolated-git-test-workspace-fixture.ts`；tmux 测试只经 `isolated-test-owned-tmux-server.ts`（禁 `kill-server`，派生 env 须清 `TMUX/TMUX_PANE`）；runtime 子进程在 `afterEach` 显式回收；计时/资源阈值按 `test/README.md` 用两档等待，不用宿主 CPU 争用放过失败。
 - pre-commit（husky）为纯静态：`biome check --staged`；涉 `test/` TS 跑 `test:policy`；涉根代码/配置跑 `typecheck`。
 

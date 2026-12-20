@@ -38,6 +38,7 @@ import {
 	resolvePackagedBrowserHarnessRepositoryRoot,
 } from "../validation-cache/core-commit-validation-suite-catalog";
 import {
+	findInstalledDependencyLockfileMismatches,
 	findMissingFullTestSuiteHostTools,
 	type MissingFullTestSuiteHostTool,
 } from "../validation-cache/full-test-suite-host-tool-preflight";
@@ -63,7 +64,7 @@ import {
 	type ValidationSubtreeScope,
 } from "../validation-cache/shared-validation-receipt-store";
 import { runGit, tryRunGit } from "../validation-cache/validation-cache-io";
-import { linkValidationDependencies } from "../validation-cache/validation-worktree";
+import { linkValidationDependencies, resolveValidationDependencySource } from "../validation-cache/validation-worktree";
 import { computeReverifySnapshotKey } from "./mainline-test-train-health-and-reverify";
 import {
 	inspectLaunchdRuntimeMetadata,
@@ -155,7 +156,7 @@ export type MainlineTrainPackagedBrowserAcceptanceExecutor = (
 
 export type RunMainlineTestTrainResult =
 	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null; preconditionAborted?: boolean }
-	/** 宿主缺少测试必需工具：未执行任何阶段，不写运行记录、收据或水位。 */
+	/** 宿主缺少测试必需工具，或主仓依赖与目标提交的锁文件不一致：未执行任何阶段，不写运行记录、收据或水位。 */
 	| { outcome: "environment_blocked"; targetCommitSha: string; missingHostTools: MissingFullTestSuiteHostTool[] }
 	/** 仅部署候选模式：本趟结论无法推进水位或无法被候选复用，未执行任何阶段，由部署自行验证。 */
 	| { outcome: "not_eligible"; targetCommitSha: string; reason: string }
@@ -986,15 +987,17 @@ export async function runMainlineTestTrain(options: {
 	try {
 		const recordHealth = async (kind: "green" | "failed" | "interrupted" | "environment_blocked" | "integrity") => {
 			if (options.stages || targetCommitSha !== baseRefCommitSha) return;
+			// 触发器始终按主仓计算快照键；从自带依赖的工作树启动时也须一致，否则主仓补装后会误命中本次退避。
+			const environmentSourcePath = resolveValidationDependencySource(repositoryPath, gitCommonDirectory);
 			const snapshot = computeReverifySnapshotKey({
 				...scope,
 				targetTreeOid,
-				rootEnvironmentKeySha256: computeValidationRuntimeEnvironment(repositoryPath, {
+				rootEnvironmentKeySha256: computeValidationRuntimeEnvironment(environmentSourcePath, {
 					...options.environmentOverrides,
 					dependencyScope: "root",
 				}).environmentKeySha256,
-				webEnvironmentKeySha256: existsSync(join(repositoryPath, "web-ui", "package.json"))
-					? computeValidationRuntimeEnvironment(repositoryPath, {
+				webEnvironmentKeySha256: existsSync(join(environmentSourcePath, "web-ui", "package.json"))
+					? computeValidationRuntimeEnvironment(environmentSourcePath, {
 							...options.environmentOverrides,
 							dependencyScope: "web",
 						}).environmentKeySha256
@@ -1084,7 +1087,10 @@ export async function runMainlineTestTrain(options: {
 			hasPackagedBrowserAcceptanceHarness(isolatedWorktreePath);
 		const shouldRunPackagedBrowserStage =
 			requiresPackagedBrowserStage && (!selectedSet || selectedSet.has("packaged-browser-acceptance"));
-		const missingHostTools = findMissingFullTestSuiteHostTools({ repositoryPath: isolatedWorktreePath, env });
+		const missingHostTools = [
+			...findMissingFullTestSuiteHostTools({ repositoryPath: isolatedWorktreePath, env }),
+			...findInstalledDependencyLockfileMismatches(isolatedWorktreePath),
+		];
 		if (shouldRunPackagedBrowserStage && !options.packagedBrowserAcceptanceExecutor) {
 			// 浏览器验收排在耗时的根测试之后，缺 Chromium 必须在开跑前发现，否则会白跑全量并留下假红灯。
 			const browserPreflight = await preflightPackagedBrowserEnvironment({
