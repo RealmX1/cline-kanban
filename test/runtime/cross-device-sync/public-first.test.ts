@@ -654,6 +654,16 @@ describe("Public-first v1", () => {
 		const candidate = commit(a, file, edited);
 		await expect(inspectPublication(a.repositoryPath, base, candidate)).resolves.toEqual([candidate]);
 	}, 30000);
+	it("在子目录预检时仍检查全部暂存内容，不受 diff.relative 配置影响", async () => {
+		const { a } = await setup();
+		a.runGit(["config", "diff.relative", "true"]);
+		mkdirSync(join(a.repositoryPath, "nested"));
+		writeFileSync(join(a.repositoryPath, "outside.ts"), ["const password", '"FixtureValue";\n'].join(" = "));
+		a.runGit(["add", "outside.ts"]);
+		await expect(inspectStagedPublication(join(a.repositoryPath, "nested"))).rejects.toMatchObject({
+			diagnostics: [{ field: "staged_blob", path: "outside.ts", line: 1 }],
+		});
+	}, 30000);
 	it("跨行诊断先区分新增与存量再截断，同一命中复制后不能再标作存量", async () => {
 		const { a } = await setup();
 		const file = "config.txt";
@@ -679,6 +689,18 @@ describe("Public-first v1", () => {
 		a.runGit(["commit", "-m", "remove legacy plan"]);
 		const okPrepared = await prepare(a);
 		expect((await syncTask(a.repositoryPath, okPrepared)).outcome).toBe("integrated");
+
+		// 公开主线已经删掉的历史路径，其他任务合并该删除或自己再删一次都不受影响。
+		b.runGit(["fetch", "origin"]);
+		const publicTip = b.runGit(["rev-parse", "origin/main"]).stdout.trim();
+		b.runGit(["rm", ".plan/old-note.md"]);
+		await expect(inspectStagedPublication(b.repositoryPath, { base: publicTip })).resolves.toMatchObject({
+			checkedFiles: 0,
+		});
+		b.runGit(["commit", "-m", "remove legacy plan again"]);
+		const sameDeletion = b.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		await expect(inspectPublication(b.repositoryPath, publicTip, sameDeletion)).resolves.toEqual([sameDeletion]);
+		b.runGit(["reset", "--hard", "HEAD^1"]);
 
 		// 远端已前进；任务 b 引入敏感提交后调用 prepare 失败：HEAD 不被污染，且诊断 commit 指向真实任务提交而非悬空合并提交。
 		const blockedSecret = "blocked-head-token-123";

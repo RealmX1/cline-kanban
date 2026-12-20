@@ -268,7 +268,7 @@ export function scanHeuristicMatches(text: string, sourceCode: boolean): Heurist
 		const rawLine = rawLines[index] ?? "";
 		const ruleId = findLineHeuristicRule(rawLine, contentLines[index] ?? rawLine, sourceCode);
 		if (!ruleId) continue;
-		// 本机路径的值都在行内，且大量存在于既有测试与文档，只要求命中行原样保留。
+		// 本机路径的值通常都在行内，且大量存在于既有测试与文档，只要求命中行原样保留。
 		const reuseKey = ruleId === "home_path" ? `line:${rawLine}` : nearbyContentAt(index);
 		hits.push({ line: index + 1, ruleId, matchedText: rawLine, reuseKey });
 	}
@@ -515,9 +515,9 @@ async function inspectDiffPath(options: {
 	const isInternalPath = internalPath.test(path);
 	const pathRule = findFirstMetadataOrPathRule(path, secrets);
 	if (!isInternalPath && !pathRule) return;
+	// 删除不会公开新内容。未公开提交里新增后再删的路径，会在新增它的那笔提交上拦下。
+	if (isDeleted) return;
 	const existedOnBase = base !== null && (await publicPathExists(repoPath, base, path));
-	// 仅允许删除“已在固定公开基线中存在”的历史路径；新增、修改或中间提交引入后再删均须拦截。
-	if (isDeleted && existedOnBase) return;
 	if (isInternalPath) {
 		// 仅在路径文本自身未命中敏感规则时回传路径定位，避免泄露含凭据/私人地址的路径名。
 		const safePath = pathRule ? undefined : path;
@@ -672,7 +672,18 @@ export async function inspectStagedPublication(
 	const indexEnv = await stagedGitEnv(repoPath);
 	const rawDiff = await inspectGit(
 		repoPath,
-		["diff", "--cached", "--no-ext-diff", "--raw", "--no-abbrev", "--no-renames", "-z"],
+		// 用户的 diff 展示配置不得缩小检查范围：始终列出全仓路径，包括子模块。
+		[
+			"diff",
+			"--cached",
+			"--no-ext-diff",
+			"--no-relative",
+			"--ignore-submodules=none",
+			"--raw",
+			"--no-abbrev",
+			"--no-renames",
+			"-z",
+		],
 		indexEnv,
 	);
 	if (!rawDiff) return { enabled: true, checkedFiles: 0, base };
@@ -728,17 +739,15 @@ export async function inspectLocalPublicationCandidate(
 	const ref = await publicMainRef(repoPath);
 	if (!ref) return { enabled: false, base: null, checkedCommits: 0, checkedStagedFiles: 0 };
 	const base = await readRefOidOffline(repoPath, ref);
-	let checkedStagedFiles = 0;
-	if (options?.includeStaged) {
-		const staged = await inspectStagedPublication(repoPath, { base });
-		checkedStagedFiles = staged.checkedFiles;
-	}
 	if (!base) {
 		throw new PublicationCheckError(
 			"本地尚无固定公开基线缓存，无法离线核对未公开提交链，请先联网刷新或执行 prepare。",
 			[{ field: "repository", ruleId: "unreadable_candidate" }],
 		);
 	}
+	const checkedStagedFiles = options?.includeStaged
+		? (await inspectStagedPublication(repoPath, { base })).checkedFiles
+		: 0;
 	const commits = await inspectPublication(repoPath, base, "HEAD");
 	return { enabled: true, base, checkedCommits: commits.length, checkedStagedFiles };
 }
