@@ -1,4 +1,5 @@
 import { collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries } from "@runtime-cross-project-task-switcher-entry-projection";
+import { TRPCClientError } from "@trpc/client";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,12 +9,15 @@ import {
 	type UseTaskSpotlightSearchControllerInput,
 	useTaskSpotlightSearchController,
 } from "@/hooks/use-task-spotlight-search-controller";
+import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import type { RuntimeProjectSummary, RuntimeTaskSessionSummary } from "@/runtime/types";
 import { buildTaskBoardSearchDocuments, type TaskBoardSearchDocument } from "@/search/task-board-search";
 import { createTaskBoardSemanticSearchIndex } from "@/search/task-board-semantic-search";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 import { collectPeerClaimEvidenceInProjectCatalog } from "@/utils/peer-task-claim-card-presentation";
 
+vi.mock("@/runtime/task-card-action-query", () => ({ readTaskCardWithBoardColumnInWorkspace: vi.fn() }));
+const readCard = vi.mocked(readTaskCardWithBoardColumnInWorkspace);
 // direct 模式不触碰语义索引，mock 掉以避免加载 TensorFlow vendor。
 vi.mock("@/search/task-board-semantic-search", () => ({
 	createTaskBoardSemanticSearchIndex: vi.fn(async () => ({ findResults: async () => [] })),
@@ -223,6 +227,8 @@ describe("useTaskSpotlightSearchController", () => {
 			root.unmount();
 		});
 		container.remove();
+		vi.useRealTimers();
+		readCard.mockReset();
 		vi.restoreAllMocks();
 		if (previousActEnvironment === undefined) {
 			delete (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
@@ -283,6 +289,400 @@ describe("useTaskSpotlightSearchController", () => {
 			...overrides,
 		};
 	}
+
+	function found(taskCard: BoardCard, workspaceId = "proj-a") {
+		return {
+			taskCardLookupOutcome: "task_card_found_on_workspace_board" as const,
+			taskCardSnapshot: {
+				workspaceId,
+				taskCard,
+				boardColumnIdContainingTaskCard: "validation" as const,
+				taskSessionSummaryLiveInRuntimeProcessMemory: null,
+				taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
+			},
+		};
+	}
+	async function advance(ms = 300) {
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(ms);
+		});
+	}
+
+	it("All Projects 补查摘要外旧卡，完整 ID 优先于本机正文引用，保留项目和代次", async () => {
+		vi.useFakeTimers();
+		const props = baseProps({
+			...deviceProps({ count: 0, unrelatedRepo: true }),
+			isBoardScopeAllProjectsSelected: true,
+		});
+		props.board.columns[0]!.cards.push(card("c2c61", "引用", "涉及 049a5"));
+		readCard.mockResolvedValue(found(card("049a5", "远端旧卡", "私有正文")));
+		const { get, rerender } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery(" 049A5 "));
+		expect(get().results.map((row) => row.document.taskId)).toEqual(["c2c61"]);
+		await advance();
+		rerender({ ...props, projects: [...props.projects] });
+		await advance();
+		expect(readCard).toHaveBeenCalledTimes(1);
+		expect(readCard).toHaveBeenCalledWith(remoteId, "049a5", undefined, expect.anything());
+		expect(get().results.map((row) => row.document.taskId)).toEqual(["049a5", "c2c61"]);
+		expect(get().results[0]!.document).toMatchObject({ projectId: remoteId, prompt: "", columnId: "validation" });
+		expect(get().activeIndex).toBe(0);
+		act(() => get().openActiveResult());
+		expect(props.onOpenTaskInProject).toHaveBeenCalledWith(remoteId, "049a5", 1);
+	});
+
+	it("本机及不同设备同号独立保留，部分拒绝不吞掉成功设备，不泄露错误正文", async () => {
+		vi.useFakeTimers();
+		const props = baseProps({
+			...deviceProps({ count: 0, sourcePhase: "stale" }),
+			isBoardScopeAllProjectsSelected: true,
+		});
+		const peer = props.projects[1]!;
+		const other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+		props.projects = [
+			...props.projects,
+			{
+				...peer,
+				id: `${other}~proj-a`,
+				owningPeerKanbanInstance: {
+					...peer.owningPeerKanbanInstance!,
+					persistentKanbanInstanceId: other,
+					displayName: "不可读",
+				},
+			},
+		];
+		readCard.mockImplementation(async (id) => {
+			if (id !== remoteId) throw new Error("敏感内容");
+			return found(card("cbdba", "独立同号", ""));
+		});
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		await advance();
+		expect(get().results.map((r) => r.document.projectId)).toEqual(["proj-a", remoteId]);
+		expect(get().unavailableDeviceNames).toEqual(["不可读"]);
+	});
+
+	it("仅补查范围内未加载的完整 ID，快速改写、关闭设备与撤权立即隔离迟到响应", async () => {
+		vi.useFakeTimers();
+		const props = baseProps(deviceProps({ unrelatedRepo: true, count: 0 }));
+		let finishFirst!: (response: ReturnType<typeof found>) => void;
+		const first = new Promise<ReturnType<typeof found>>((resolve) => {
+			finishFirst = resolve;
+		});
+		readCard.mockReturnValueOnce(first).mockResolvedValue(found(card("50b0b", "第二张", "")));
+		const { get, rerender } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		await advance();
+		act(() => get().setIncludeOtherProjects(true));
+		act(() => get().setQuery("049a"));
+		await advance();
+		expect(readCard).not.toHaveBeenCalled();
+		act(() => get().setQuery("049a5"));
+		await advance();
+		act(() => get().setQuery("50b0b"));
+		expect(readCard.mock.calls[0]?.[3]?.aborted).toBe(true);
+		await advance();
+		finishFirst(found(card("049a5", "第一张", "")));
+		await advance();
+		expect(get().results.map((row) => row.document.taskId)).toEqual(["50b0b"]);
+		act(() => get().setIncludeOtherDevices(false));
+		expect(get().results).toHaveLength(0);
+		await advance();
+		expect(readCard).toHaveBeenCalledTimes(2);
+		act(() => get().setIncludeOtherDevices(true));
+		await advance();
+		expect(get().results).toHaveLength(1);
+		rerender(baseProps(deviceProps({ access: "access_denied", count: 0 })));
+		expect(get().results).toHaveLength(0);
+		expect(get().unavailableDeviceNames).toEqual(["ws-a"]);
+	});
+
+	it("已加载和项目过滤排除的对端均不读，按单项目与全项目切换丢弃结果", async () => {
+		vi.useFakeTimers();
+		const { get } = renderController(
+			baseProps({ ...deviceProps({ unrelatedRepo: true }), isBoardScopeAllProjectsSelected: true }),
+		);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		await advance();
+		act(() => get().setFilterSelection({ ...get().filterSelection, selectedProjectIds: new Set(["proj-a"]) }));
+		act(() => get().setQuery("a0401"));
+		await advance();
+		expect(readCard).not.toHaveBeenCalled();
+		readCard.mockResolvedValue(found(card("a0401", "对端旧卡", "")));
+		act(() => get().setFilterSelection({ ...get().filterSelection, selectedProjectIds: new Set() }));
+		await advance();
+		expect(get().results).toHaveLength(1);
+		act(() => get().setIncludeOtherProjects(false));
+		expect(get().results).toHaveLength(0);
+	});
+
+	it.each([true, false])("按原号补换号接续卡，限定目标筛选 %s", async (filterTarget) => {
+		vi.useFakeTimers();
+		const props = baseProps({
+			...deviceProps({ count: 0, targetId: "ab123", unrelatedRepo: true }),
+			isBoardScopeAllProjectsSelected: filterTarget,
+		});
+		const task = {
+			...card("ab123", "接续卡", ""),
+			createdAt: 9,
+			taskPeerInstanceOwnershipTransfer: deviceProps({ targetId: "ab123" }).entriesInProjects![0]!.entry
+				.taskPeerInstanceOwnershipTransfer,
+		};
+		readCard.mockImplementation(async (_, id) =>
+			id === "cbdba"
+				? { taskCardLookupOutcome: "task_card_not_found_on_workspace_board", lookedUpTaskId: id }
+				: found(task),
+		);
+		const { get } = renderController(props);
+		act(() => get().open());
+		if (filterTarget)
+			act(() => get().setFilterSelection({ ...get().filterSelection, selectedProjectIds: new Set([remoteId]) }));
+		act(() => get().setQuery("cbdba"));
+		await advance();
+		expect(readCard).toHaveBeenCalledWith(remoteId, "ab123", 9, expect.anything());
+		expect(get().results.map((row) => row.document.taskId)).toEqual(["ab123"]);
+		act(() => get().openActiveResult());
+		expect(props.onOpenTaskInProject).toHaveBeenCalledWith(remoteId, "ab123", 9);
+	});
+
+	it("仅拒绝本次读取的 403 不隐藏整台设备，换查询仍可重试", async () => {
+		vi.useFakeTimers();
+		const props = baseProps(deviceProps({ count: 0 }));
+		readCard
+			.mockRejectedValueOnce(new TRPCClientError("forbidden", { meta: { response: { status: 403 } } }))
+			.mockResolvedValue(found(card("50b0b", "第二张", "")));
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		await advance();
+		expect(get().unavailableDeviceNames).toEqual(["ws-a"]);
+		act(() => get().setQuery("50b0b"));
+		await advance();
+		expect(get().results.map((r) => r.document.taskId)).toEqual(["50b0b"]);
+	});
+	it("目录确认重配对后可恢复原查询，撤权提示不跨范围", async () => {
+		vi.useFakeTimers();
+		const props = baseProps({
+			...deviceProps({ count: 0, unrelatedRepo: true }),
+			isBoardScopeAllProjectsSelected: true,
+		});
+		readCard
+			.mockRejectedValueOnce(new TRPCClientError("revoked", { meta: { response: { status: 401 } } }))
+			.mockResolvedValue(found(card("049a5", "恢复", "")));
+		const { get, rerender } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		await advance();
+		expect(get().unavailableDeviceNames).toEqual(["ws-a"]);
+		act(() => get().setIncludeOtherProjects(false));
+		expect(get().unavailableDeviceNames).toEqual([]);
+		act(() => get().setIncludeOtherProjects(true));
+		await advance();
+		expect(readCard).toHaveBeenCalledTimes(1);
+		const peer = props.projects[1]!;
+		rerender({
+			...props,
+			projects: [
+				props.projects[0]!,
+				{
+					...peer,
+					owningPeerKanbanInstance: { ...peer.owningPeerKanbanInstance!, lastSuccessfulReadAtEpochMs: 1001 },
+				},
+			],
+		});
+		await advance();
+		expect(get().results.map((r) => r.document.taskId)).toEqual(["049a5"]);
+		expect(get().unavailableDeviceNames).toEqual([]);
+	});
+	it("整板先到取消在途读取并提升精确命中，之后不误报超时", async () => {
+		vi.useFakeTimers();
+		const props = baseProps(deviceProps({ count: 0 }));
+		props.board.columns[0]!.cards.push(card("c2c61", "引用", "049a5"));
+		readCard.mockReturnValue(new Promise(() => {}));
+		const { get, rerender } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		await advance();
+		expect(get().results[0]?.document.taskId).toBe("c2c61");
+		rerender({
+			...props,
+			entriesInProjects: deviceProps({ arrival: "independent", targetId: "049a5" }).entriesInProjects!,
+		});
+		expect(readCard.mock.calls[0]?.[3]?.aborted).toBe(true);
+		await advance(13000);
+		expect(get().unavailableDeviceNames).toEqual([]);
+		expect(get().results[get().activeIndex]?.document.taskId).toBe("049a5");
+	});
+	it("本机失效的重复登记不掩盖离线同仓设备", () => {
+		const props = baseProps(deviceProps({ access: "unreachable", count: 0 }));
+		props.projects = [
+			...props.projects,
+			{
+				...props.projects[0]!,
+				id: "broken",
+				availability: { status: "unavailable", reason: "project_path_missing" },
+			},
+		];
+		const { get } = renderController(props);
+		act(() => get().open());
+		expect(get().unavailableDeviceNames).toEqual(["ws-a"]);
+	});
+
+	it("四个慢项目不阻塞另一台设备，同一张卡进入摘要后保留其余请求", async () => {
+		vi.useFakeTimers();
+		const props = baseProps({ ...deviceProps({ count: 0 }), isBoardScopeAllProjectsSelected: true });
+		const slow = "slowdevice01";
+		const peer = props.projects[1]!;
+		props.projects = [
+			props.projects[0]!,
+			...Array.from({ length: 4 }, (_, n) => ({
+				...peer,
+				id: `${slow}~slow${n}`,
+				owningPeerKanbanInstance: {
+					...peer.owningPeerKanbanInstance!,
+					displayName: "慢设备",
+					persistentKanbanInstanceId: slow,
+				},
+			})),
+			...Array.from({ length: 4 }, (_, n) => ({ ...peer, id: `${peerId}~fast${n}` })),
+			peer,
+		];
+		readCard.mockImplementation((workspace) =>
+			workspace === remoteId
+				? Promise.resolve(found(card("049a5", "可读卡", "")))
+				: workspace.startsWith(peerId)
+					? Promise.resolve({
+							taskCardLookupOutcome: "task_card_not_found_on_workspace_board",
+							lookedUpTaskId: "049a5",
+						})
+					: new Promise(() => {}),
+		);
+		const { get, rerender } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		await advance();
+		expect(get().results.map((r) => r.document.projectId)).toEqual([remoteId]);
+		const entry = deviceProps({ arrival: "independent", targetId: "049a5" }).entriesInProjects![0]!;
+		rerender({ ...props, entriesInProjects: [{ ...entry, workspaceId: `${slow}~slow0` }] });
+		await advance(13000);
+		expect(get().results.map((r) => r.document.projectId)).toContain(remoteId);
+		expect(get().unavailableDeviceNames).toEqual(["慢设备"]);
+		expect(readCard.mock.calls.filter(([id]) => id === remoteId)).toHaveLength(1);
+	});
+	it("其它设备撤权同时隐藏该设备不同项目已加载的结果，改写查询不能恢复旧标题", async () => {
+		vi.useFakeTimers();
+		const props = baseProps({
+			...deviceProps({ sourcePhase: "stale", arrival: "independent", targetId: "049a5" }),
+			isBoardScopeAllProjectsSelected: true,
+		});
+		props.projects = [
+			...props.projects,
+			{ ...props.projects[1]!, id: `${peerId}~another`, crossProjectTaskSwitcherEntries: [] },
+		];
+		readCard.mockRejectedValue(new TRPCClientError("private", { meta: { response: { status: 401 } } }));
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		expect(get().results).toHaveLength(1);
+		await advance();
+		expect(get().results).toHaveLength(0);
+		expect(get().unavailableDeviceNames).toEqual(["ws-a"]);
+		act(() => get().setQuery("接续卡标题"));
+		expect(get().results).toHaveLength(0);
+	});
+
+	it("换号接续已换代时保留目标项目的独立同号命中", async () => {
+		vi.useFakeTimers();
+		const props = baseProps(deviceProps({ count: 0, targetId: "ab123" }));
+		readCard.mockImplementation(async (_, id) => {
+			if (id === "ab123")
+				throw new TRPCClientError("conflict", {
+					result: { error: { message: "conflict", code: -32009, data: { code: "CONFLICT" } } },
+				});
+			return found(card(id, "独立同号", ""));
+		});
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("cbdba"));
+		await advance();
+		expect(get().results.map((row) => row.document.projectId)).toContain(remoteId);
+		expect(get().unavailableDeviceNames).toEqual([]);
+	});
+	it("远端项目单仓可补本机旧卡，忽略失效重复登记，关闭其它设备后只看当前项目", async () => {
+		vi.useFakeTimers();
+		const props = baseProps({ ...deviceProps({ count: 0 }), currentProjectId: remoteId, board: createBoard() });
+		props.projects = [
+			...props.projects,
+			{
+				...props.projects[0]!,
+				id: "broken",
+				availability: { status: "unavailable", reason: "project_path_missing" },
+			},
+		];
+		readCard.mockResolvedValue(found(card("049a5", "本机旧卡", "")));
+		const { get, rerender } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		await advance();
+		expect(readCard).toHaveBeenCalledWith("proj-a", "049a5", undefined, expect.anything());
+		expect(get().results.map((row) => row.document.projectId)).toEqual(["proj-a"]);
+		const entry = deviceProps({ arrival: "independent", targetId: "049a5" }).entriesInProjects![0]!;
+		rerender({ ...props, entriesInProjects: [{ ...entry, workspaceId: "proj-a" }] });
+		act(() => get().setIncludeOtherDevices(false));
+		expect(get().results).toHaveLength(0);
+	});
+	it("补查继承会话 Agent 与活动时间，保留主动选择的本机引用", async () => {
+		vi.useFakeTimers();
+		const props = baseProps(deviceProps({ count: 0 }));
+		props.board.columns[0]!.cards.push(card("c2c61", "引用", "049a5"));
+		const response = found(card("049a5", "旧卡", ""));
+		readCard.mockResolvedValue({
+			...response,
+			taskCardSnapshot: {
+				...response.taskCardSnapshot,
+				taskSessionSummaryPersistedInWorkspaceSessionsFile: {
+					...sessionSummaryWithAgentConversationProgress("049a5", 1000),
+					agentId: "codex",
+				},
+			},
+		});
+		const { get } = renderController(props);
+		act(() => get().open());
+		act(() => get().setQuery("049a5"));
+		act(() => get().setActiveIndex(0));
+		await advance();
+		expect(get().results[get().activeIndex]?.document.taskId).toBe("c2c61");
+		expect(get().resolveResultRowDisplayContext(get().results[0]!.document)).toMatchObject({
+			effectiveAgentId: "codex",
+			agentConversationProgressAtEpochMs: 1000,
+		});
+	});
+
+	it("超时停止等待，错项目快照不展示，明确未命中不报故障", async () => {
+		vi.useFakeTimers();
+		readCard
+			.mockReturnValueOnce(new Promise(() => {}))
+			.mockResolvedValueOnce(found(card("a0401", "越界", ""), "other"))
+			.mockResolvedValueOnce({
+				taskCardLookupOutcome: "task_card_not_found_on_workspace_board",
+				lookedUpTaskId: "50b0b",
+			});
+		const { get } = renderController(baseProps(deviceProps({ count: 0 })));
+		act(() => get().open());
+		for (const id of ["049a5", "a0401", "50b0b"]) {
+			act(() => get().setQuery(id));
+			await advance();
+			await advance(13000);
+			expect(get().isLookingUpTaskId).toBe(false);
+			expect(get().results).toHaveLength(0);
+			expect(get().unavailableDeviceNames).toEqual(id === "50b0b" ? [] : ["ws-a"]);
+		}
+		expect(readCard.mock.calls[0]?.[3]?.aborted).toBe(true);
+	});
 
 	/** 把 stage 维度设成「只要这几个 stage」。空集 = 不按 stage 收窄（见 task-filter-selection 的统一约定）。 */
 	function selectOnlyStages(get: () => TaskSpotlightSearchController, columnIds: readonly BoardColumnId[]): void {

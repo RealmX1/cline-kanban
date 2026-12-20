@@ -52,6 +52,7 @@ function createControllerStub(overrides: Partial<TaskSpotlightSearchController> 
 		setIncludeOtherDevices: () => {},
 		hasOtherDevices: false,
 		unavailableDeviceNames: [],
+		isLookingUpTaskId: false,
 		isTaskLookupUnavailable: false,
 		includeOtherProjects: false,
 		setIncludeOtherProjects: () => {},
@@ -128,6 +129,11 @@ function registerDialogTestHarness(): {
 
 describe("TaskSpotlightSearchDialog viewport adaptation", () => {
 	const { renderDialog } = registerDialogTestHarness();
+	it("补查期间空列表不提前宣告无命中", async () => {
+		await renderDialog({ query: "049a5", isSearchActive: true, isLookingUpTaskId: true, hasOtherDevices: true });
+		expect(queryDialogContent()?.textContent).toContain("Searching…");
+		expect(queryDialogContent()?.textContent).not.toContain("No matching tasks");
+	});
 	it("设备开关独立，显示摘要范围和部分不可用状态", async () => {
 		const setIncludeOtherDevices = vi.fn();
 		await renderDialog({ hasOtherDevices: true, unavailableDeviceNames: ["ws-a"], setIncludeOtherDevices });
