@@ -85,6 +85,13 @@ describe("Public-first v1", () => {
 		const approvedB = await prepare(b);
 		await expect(syncTask(a.repositoryPath, { ...approvedA, approvePublication: "wrong" })).rejects.toThrow(/授权/);
 		expect((await syncTask(a.repositoryPath, approvedA)).outcome).toBe("integrated");
+		const staleQualification = vi.fn(() => {
+			throw new Error("旧资格已失效");
+		});
+		expect(
+			(await syncTask(a.repositoryPath, { ...approvedA, recheckTaskValidation: staleQualification })).outcome,
+		).toBe("integrated");
+		expect(staleQualification).not.toHaveBeenCalled();
 		await expect(syncTask(b.repositoryPath, approvedB)).rejects.toThrow(/重新 prepare/);
 		await expect(assertNoPendingPublication(b.repositoryPath, ref)).rejects.toThrow(/待发布/);
 		const approved = await prepare(b);
@@ -433,6 +440,26 @@ describe("Public-first v1", () => {
 			),
 		).rejects.toThrow(/交回条件/);
 		expect(events).toEqual(["confirm", "recheck"]);
+		const recheckTaskValidation = vi.fn((): void => {
+			events.push("validation");
+			throw new Error("任务资格已撤销");
+		});
+		const noPrompt = vi.fn(async () => true);
+		await expect(
+			syncTask(a.repositoryPath, { mode: "publish", validated: tip, recheckTaskValidation }, noPrompt),
+		).rejects.toThrow(/资格已撤销/u);
+		expect(noPrompt).not.toHaveBeenCalled();
+		recheckTaskValidation.mockImplementationOnce(() => {
+			events.push("preflight");
+		});
+		await expect(
+			syncTask(a.repositoryPath, { mode: "publish", validated: tip, recheckTaskValidation }, async () => {
+				events.push("confirm");
+				return true;
+			}),
+		).rejects.toThrow(/资格已撤销/u);
+		expect(recheckTaskValidation).toHaveBeenCalledWith(initial, tip);
+		expect(events.slice(-2)).toEqual(["confirm", "validation"]);
 		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(initial);
 	}, 30000);
 	it("弹窗等待期间远端抢先推进，旧确认不能用于新候选", async () => {

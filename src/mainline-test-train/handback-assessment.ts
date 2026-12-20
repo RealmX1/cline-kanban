@@ -202,6 +202,13 @@ export function evaluateHandback(
 			}
 		}
 	}
+	// 补证中断不能掩盖在此之前已确认的复现或其他硬失败。
+	const reasons = failures.map((f) => checkProbes(f, evidence));
+	const hard = reasons.find(
+		(reason) =>
+			reason && !["missing_probes", "invalid_probe", "baseline_not_reproduced", "interrupted"].includes(reason),
+	);
+	if (hard) return result("blocked", hard);
 	if (interrupted || evidence.exitCode === 2 || evidence.exitCode >= 126) return result("retry", "interrupted");
 	const passed = new Set(actual.filter((f) => f.total > 0 && f.passed === f.total && !f.skipped).map((f) => f.file));
 	const inactive = new Set(
@@ -237,12 +244,6 @@ export function evaluateHandback(
 	if (!failures.length && (!train || plan.source === "candidate")) return result("passed", "strict_checks_passed");
 	if (failures.length) {
 		if (evidence.probes.length > failures.length) return result("blocked", "unexpected_probes");
-		const reasons = failures.map((f) => checkProbes(f, evidence));
-		const hard = reasons.find(
-			(reason) =>
-				reason && !["missing_probes", "invalid_probe", "baseline_not_reproduced", "interrupted"].includes(reason),
-		);
-		if (hard) return result("blocked", hard);
 		for (const reason of reasons) {
 			if (reason === "interrupted") return result("retry", reason);
 			if (reason === "missing_probes" || reason === "invalid_probe" || reason === "baseline_not_reproduced")

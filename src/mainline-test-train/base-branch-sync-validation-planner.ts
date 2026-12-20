@@ -3,7 +3,10 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 import { z } from "zod";
-import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
+import {
+	DEFAULT_MAX_AFFECTED_INTEGRATION_FILES,
+	globMatchesRelativePath,
+} from "../../test/affected-integration-test-mapping";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration-serial-files";
 import type { ConditionalTrainDecision } from "../cross-device-sync/train-integration";
 import {
@@ -18,6 +21,7 @@ import {
 import type { MonitorAiTriageAndAttributionReport } from "./mainline-failure-triage-and-attribution";
 import { type MainlineHealthAssessment, redRecoveryPolicySchema } from "./mainline-test-train-health-and-reverify";
 import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-test-train-watermark-store";
+import { TASK_VALIDATION_CAPABILITY, type TaskValidationAssessment } from "./task-validation-reuse";
 import { isReviewedPresentationTest } from "./train-conditional-scope";
 import { type FailureExecutionEvidence, matchesFailureDecision } from "./train-failure-assessment";
 
@@ -101,6 +105,7 @@ export const mainlineTestTrainPolicyFileSchema = z.object({
 	contractFastGatePathGlobs: z.array(z.string()).optional(),
 	contractFastGateRequiredTests: z.array(z.string()).optional(),
 	highBlastRadiusPathGlobs: z.array(z.string()).optional(),
+	handbackReviewPathGlobs: z.array(z.string()).optional(),
 	platformSpecificPathGlobs: z.array(z.string()).optional(),
 	alertRemediationDispatch: alertRemediationDispatchPolicySchema.optional(),
 	idleDispatchPolicy: idleDispatchPolicySchema.optional(),
@@ -232,11 +237,20 @@ export interface BaseBranchSyncValidationCommandSpec {
 	coverage: string[];
 }
 
-export interface BaseBranchSyncValidationPlanDocument {
-	schemaVersion: 1;
+export type BaseBranchSyncValidationPlanDocument = {
 	candidateBinding: ValidationPlanCandidateBinding;
 	commands: BaseBranchSyncValidationCommandSpec[];
-}
+} & (
+	| { schemaVersion: 1 }
+	| {
+			schemaVersion: 2;
+			requiredExecutorCapabilities: [typeof TASK_VALIDATION_CAPABILITY];
+			taskValidation: TaskValidationAssessment;
+			validationScope: "full" | "affected";
+			postHandback: "mainline_train" | "train_on_recovery" | "none";
+			remainingImpact?: { unknownReasons: string[]; deferredCount: number };
+	  }
+);
 
 export interface TrainProducerReadinessObservation {
 	trainOutage?: "stalled" | "environment_blocked" | "integrity" | null;
@@ -258,6 +272,9 @@ export interface TrainProducerReadinessObservation {
 }
 
 export interface SyncValidationPlanningInput {
+	taskValidation?: TaskValidationAssessment;
+	mainlineDelta?: AffectedChecksJsonPlanInput;
+	mainlineDeletions?: boolean;
 	policy: MainlineTestTrainPolicyFile;
 	policySha256: string;
 	affectedPlan: AffectedChecksJsonPlanInput;
@@ -737,12 +754,24 @@ function parseNpmScriptCommand(rawCommand: string | undefined, fallbackScript: s
  * 纯函数：按 5 维适用性决策矩阵生成确定性 base-branch-sync validation-plan.json 与推荐执行参数。
  */
 export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput): BaseBranchSyncValidationPlanDecision {
-	const { policy, affectedPlan, trainReadiness } = input;
+	const { policy, affectedPlan, trainReadiness, taskValidation } = input;
 	const changedFiles = [...new Set(affectedPlan.changedFiles.map(normalizeRepoRelativePath).filter(Boolean))].sort();
 	const candidateBinding: ValidationPlanCandidateBinding = {
 		...input.candidateBinding,
 		policySha256: input.policySha256,
 	};
+	if (
+		taskValidation &&
+		(candidateBinding.baseRef !== "main" ||
+			candidateBinding.worktreeDirty ||
+			candidateBinding.dirtyPaths.length ||
+			taskValidation.snapshot.base !== candidateBinding.fixedBaseCommitSha ||
+			taskValidation.snapshot.candidate !== candidateBinding.candidateHeadSha ||
+			taskValidation.snapshot.tree !== candidateBinding.candidateTreeOid ||
+			taskValidation.policySha256 !== candidateBinding.policySha256 ||
+			!changedFiles.length)
+	)
+		throw new Error("交回资格与当前任务、基线或策略不符");
 
 	const highBlastRadiusGlobs = policy.highBlastRadiusPathGlobs ?? [];
 	const contractFastGateGlobs = policy.contractFastGatePathGlobs ?? [];
@@ -755,20 +784,21 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	);
 	const contractFastGateMatches = changedFiles.filter(
 		(file) =>
-			!highBlastRadiusMatches.includes(file) &&
+			(taskValidation || !highBlastRadiusMatches.includes(file)) &&
 			contractFastGateGlobs.some((glob) => globMatchesRelativePath(glob, file)),
 	);
 	const platformSpecificMatches = changedFiles.filter((file) =>
 		platformSpecificGlobs.some((glob) => globMatchesRelativePath(glob, file)),
 	);
 
+	const hasWebSupplement = taskValidation?.supplementalTests.some((file) => file.startsWith("web-ui/")) ?? false;
 	const webTypecheckAffected = affectedPlan.runWebTypecheck;
 	const webRuntimeEval = evaluateWebRuntimeAffected({
 		changedFiles,
 		webRuntimeDirectEntryPaths: input.webRuntimeDirectEntryPaths,
 		webRuntimeDependencyGraph: input.webRuntimeDependencyGraph,
 	});
-	const webRuntimeAffected = webRuntimeEval.webRuntimeAffected;
+	const webRuntimeAffected = webRuntimeEval.webRuntimeAffected || hasWebSupplement;
 
 	const matchedSerialIntegrationFiles = affectedPlan.selectedIntegrationTestFiles
 		.map(normalizeRepoRelativePath)
@@ -787,6 +817,12 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	const nowMs = trainReadiness.nowMs ?? Date.now();
 	const maxStaleHours = policy.maxStaleTrainAgeHours ?? 24;
 	const watermark = trainReadiness.watermark;
+	const verifiedAt = watermark ? Date.parse(watermark.verifiedAtIso) : nowMs;
+	const watermarkBehindBase = !!watermark && watermark.lastGreenCommitSha !== candidateBinding.fixedBaseCommitSha;
+	const staleExceeded = nowMs - verifiedAt > maxStaleHours * 3_600_000;
+	const ancestryIntact = trainReadiness.mainlineHealth?.greenWatermarkAndPendingCoverage.ancestryIntact;
+	const missingAncestry =
+		watermarkBehindBase && (ancestryIntact === false || (staleExceeded && ancestryIntact !== true));
 	const latestRun = trainReadiness.latestRun;
 	const conditional = trainReadiness.verifiedConditionalDecision;
 	const producerAvailable = trainReadiness.launchdAgentLoaded || trainReadiness.allowBootstrapTrigger;
@@ -867,19 +903,14 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 		};
 		warnings.push("首次冷启动列车尚无前序绿灯基线，若首趟列车红灯则无法自动 git bisect，需人工/常规归因。");
 	} else {
-		const parsedVerifiedAtMs = Date.parse(watermark.verifiedAtIso);
-		const watermarkBehindBase = watermark.lastGreenCommitSha !== candidateBinding.fixedBaseCommitSha;
-		if (!Number.isFinite(parsedVerifiedAtMs)) {
+		if (!Number.isFinite(verifiedAt)) {
 			dim1 = {
 				ok: false,
 				status: "stale_train_watermark",
 				detail: `当前平台水位 verifiedAtIso=${watermark.verifiedAtIso} 无法解析，按 fail-closed 回落 inline_full_before_handback。`,
 			};
 		} else {
-			const watermarkAgeMs = Math.max(0, nowMs - parsedVerifiedAtMs);
-			const staleExceeded = watermarkAgeMs > maxStaleHours * 3_600_000;
-			const ancestryIntact = trainReadiness.mainlineHealth?.greenWatermarkAndPendingCoverage.ancestryIntact;
-			if (watermarkBehindBase && (ancestryIntact === false || (staleExceeded && ancestryIntact !== true))) {
+			if (missingAncestry) {
 				dim1 = {
 					ok: false,
 					status: "stale_train_watermark",
@@ -951,8 +982,42 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 				};
 
 	const reasons: string[] = [];
-	if (!dim1.ok) reasons.push(`dim1:${dim1.status}:${dim1.detail}`);
-	if (dim2.tier === "high_blast_radius") {
+	// 已完成当前任务版本所需的全量后，单纯生产者暂时停摆不再使这项义务重开。
+	// 缺少生产者、完整性故障、真实失败和显式当前树要求不能用旧全量遮蔽。
+	const priorCoverage = taskValidation?.priorCoverage;
+	const fulfilled =
+		taskValidation?.outcome === "reuse" &&
+		!!priorCoverage &&
+		(priorCoverage.includes("root-full-tests") || priorCoverage.includes("root-full-tests-incremental")) &&
+		(!webRuntimeAffected || priorCoverage.includes("web:test:full")) &&
+		(!webTypecheckAffected || priorCoverage.includes("web:typecheck"));
+	const pendingRecovery =
+		dim1.status === "train_unavailable" &&
+		Number.isFinite(verifiedAt) &&
+		!missingAncestry &&
+		(trainReadiness.trainOutage === "stalled" || trainReadiness.trainOutage === "environment_blocked") &&
+		trainReadiness.launchdAgentLoaded &&
+		latestRun?.status !== "failed" &&
+		!conditional &&
+		dim5.covered;
+	if (!dim1.ok && !(fulfilled && pendingRecovery)) reasons.push(`dim1:${dim1.status}:${dim1.detail}`);
+	if (pendingRecovery && fulfilled) warnings.push("本任务已完成一次全量。整合树仍需在主线列车恢复后补验。");
+	if (taskValidation) {
+		const hints = changedFiles.filter((file) =>
+			policy.handbackReviewPathGlobs?.some((glob) => globMatchesRelativePath(glob, file)),
+		);
+		if (hints.length) warnings.push(`请核查是否需前置全量，路径仅供参考：${hints.join(", ")}`);
+		const { review, outcome } = taskValidation;
+		if (review && !(fulfilled && review.candidate === taskValidation.testedSnapshot?.candidate)) {
+			if (review.candidate !== candidateBinding.candidateHeadSha)
+				throw new Error("已采纳建议的候选已变更，请核实适用性并更新或撤回原裁决");
+			reasons.push(`review:full:${review.reason}`);
+		}
+		if (outcome === "revalidate" || (outcome === "reuse" && !fulfilled))
+			warnings.push(
+				`原全量不适用，按当前风险重新规划（${outcome === "reuse" ? "coverage_changed" : taskValidation.reason}）。`,
+			);
+	} else if (dim2.tier === "high_blast_radius") {
 		reasons.push(`dim2:high_blast_radius:命中高爆破路径 ${highBlastRadiusMatches.join(", ")}`);
 	}
 	if (dim3.highRisk) reasons.push(`dim3:high_semantic_conflict:${dim3.detail}`);
@@ -963,23 +1028,24 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 
 	const npmExe = input.npmExecutablePath;
 	const commands: BaseBranchSyncValidationCommandSpec[] = [];
+	let remainingImpact: { unknownReasons: string[]; deferredCount: number } | undefined;
 
 	if (route === "defer_heavy_to_train") {
+		const needsGuards = contractFastGateMatches.length > 0;
 		reasons.push(
-			dim2.tier === "contract_fast_gate"
+			needsGuards
 				? `defer_heavy_to_train:命中 contractFastGatePathGlobs（${contractFastGateMatches.join(", ")}），执行 check:task + 契约护栏单测，重型全量交由单飞防抖列车合批验证。`
-				: "defer_heavy_to_train:5 维条件全部满足，执行轻量受影响检查 check:task，重型全量交由单飞防抖列车合批验证。",
+				: "defer_heavy_to_train:执行受影响检查 check:task，整合后的全量交由主线列车合批验证。",
 		);
 
 		const alreadyCoveredPrecommit = new Set<string>(
 			affectedPlan.selectedPrecommitTestFiles.map(normalizeRepoRelativePath),
 		);
-		const missingContractGuards =
-			dim2.tier === "contract_fast_gate"
-				? contractFastGateRequiredTests
-						.map(normalizeRepoRelativePath)
-						.filter((testFile) => !alreadyCoveredPrecommit.has(testFile))
-				: [];
+		const missingContractGuards = needsGuards
+			? contractFastGateRequiredTests
+					.map(normalizeRepoRelativePath)
+					.filter((testFile) => !alreadyCoveredPrecommit.has(testFile))
+			: [];
 
 		const tier1NpmArgs = parseNpmScriptCommand(policy.tier1Command, "check:task");
 		const isDefaultTier1CheckTask =
@@ -1021,15 +1087,11 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 							"typecheck",
 							...(webTypecheckAffected ? ["web:typecheck"] : []),
 							"affected-tests",
-							...(dim2.tier === "contract_fast_gate" && missingContractGuards.length === 0
-								? ["contract-fast-gate-guards"]
-								: []),
+							...(needsGuards && missingContractGuards.length === 0 ? ["contract-fast-gate-guards"] : []),
 						]
 					: [
 							"affected-tests",
-							...(dim2.tier === "contract_fast_gate" && missingContractGuards.length === 0
-								? ["contract-fast-gate-guards"]
-								: []),
+							...(needsGuards && missingContractGuards.length === 0 ? ["contract-fast-gate-guards"] : []),
 						],
 			});
 
@@ -1041,6 +1103,45 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 					name: "contract-fast-gate-guard-tests",
 					argv: [npmExe, "run", "test:guarded", "--", "--project", "precommit-safe", ...missingContractGuards],
 					coverage: ["contract-fast-gate-guards"],
+				});
+			}
+		}
+		if (taskValidation) {
+			const supplemental = new Set(taskValidation.supplementalTests);
+			const overflow = [
+				...affectedPlan.truncatedPrecommitOverflowFiles,
+				...affectedPlan.truncatedIntegrationOverflowFiles,
+			];
+			if (overflow.length && taskValidation.outcome === "reuse") {
+				if (!input.mainlineDelta) throw new Error("缺少主线改动的影响集");
+				const affectedByMain = computeUnbudgetedSafetyImpactSet(input.mainlineDelta, {
+					allLiveRootTestFiles: input.allLiveRootTestFiles,
+					repositoryRootPath: input.worktreeRootPath,
+				});
+				const shared = new Set([...affectedByMain.allImpactedTestFiles, ...input.mainlineDelta.changedFiles]);
+				const overlap = overflow.filter((test) => shared.has(test) && !supplemental.has(test));
+				const selected = overlap.slice(0, DEFAULT_MAX_AFFECTED_INTEGRATION_FILES);
+				for (const test of selected) supplemental.add(test);
+				const unknownReasons = [...affectedByMain.unknownReasons];
+				if (input.mainlineDeletions) unknownReasons.push("deleted_or_type_changed_input");
+				const deferredCount = overlap.length - selected.length;
+				if (unknownReasons.length || deferredCount) {
+					remainingImpact = { unknownReasons, deferredCount };
+					warnings.push(
+						`主线与本卡共同影响的预算外测试补跑 ${selected.length} 项，余 ${deferredCount} 项。影响未明 ${unknownReasons.length} 项，交列车补验，不能按零交集处理。`,
+					);
+				}
+			}
+			for (const web of [false, true]) {
+				const tests = [...supplemental].filter((file) => file.startsWith("web-ui/") === web).sort();
+				if (!tests.length) continue;
+				const name = web ? "integration-web-tests" : "integration-root-tests";
+				commands.push({
+					name,
+					argv: web
+						? [npmExe, "run", "web:test", "--", ...tests.map((file) => file.slice(7))]
+						: [npmExe, "test", "--", ...tests],
+					coverage: [name],
 				});
 			}
 		}
@@ -1092,8 +1193,11 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 
 	const recommendedRequiredValidationCoverage = [...new Set(commands.flatMap((cmd) => cmd.coverage))];
 
-	const recommendedSyncFlags =
-		route === "inline_full_before_handback"
+	const recommendedSyncFlags = taskValidation
+		? route === "inline_full_before_handback"
+			? ["--serialize-heavy-handback", "--heavy-handback-wait-timeout-seconds", "60"]
+			: []
+		: route === "inline_full_before_handback"
 			? [
 					"--abort-validation-on-base-drift",
 					"--abort-on-base-drift-max-elapsed-seconds",
@@ -1106,7 +1210,8 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 
 	const npmBinDir = dirname(npmExe);
 	const recommendedPostHandbackAction =
-		route === "defer_heavy_to_train" && !trainReadiness.launchdAgentLoaded
+		(route === "defer_heavy_to_train" || (taskValidation && dim1.ok && dim5.covered)) &&
+		!trainReadiness.launchdAgentLoaded
 			? `PATH="${npmBinDir}:$PATH" "${npmExe}" run train:trigger -- --base-ref ${candidateBinding.baseRef} --detached --reason base-branch-sync-handback`
 			: null;
 
@@ -1168,6 +1273,7 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 
 	let conditionalValidationPreview: ConditionalValidationPreview | undefined;
 	if (
+		!taskValidation &&
 		conditional &&
 		dim1.status === "train_red" &&
 		dim2.tier !== "high_blast_radius" &&
@@ -1254,10 +1360,21 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 			dimension4UserProofRequirement: dim4,
 			dimension5PlatformCoverage: dim5,
 		},
-		validationPlan: {
-			schemaVersion: 1,
-			candidateBinding,
-			commands,
-		},
+		validationPlan: taskValidation
+			? {
+					schemaVersion: 2,
+					requiredExecutorCapabilities: [TASK_VALIDATION_CAPABILITY],
+					taskValidation,
+					validationScope: route === "inline_full_before_handback" ? "full" : "affected",
+					postHandback: pendingRecovery
+						? "train_on_recovery"
+						: dim1.ok && dim5.covered
+							? "mainline_train"
+							: "none",
+					...(remainingImpact ? { remainingImpact } : {}),
+					candidateBinding,
+					commands,
+				}
+			: { schemaVersion: 1, candidateBinding, commands },
 	};
 }

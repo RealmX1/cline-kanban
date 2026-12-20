@@ -1073,3 +1073,162 @@ describe("base-branch-sync-validation-planner", () => {
 		expect(readIdleDispatchPolicyFromRepo(invalidFieldDir).enabled).toBe(true);
 	});
 });
+
+describe("任务验证资格与首次范围", () => {
+	const eligibility = {
+		context: `operation/${SHA256_A}`,
+		snapshot: { base: BASE_COMMIT, candidate: HEAD_COMMIT, tree: TREE_OID },
+		environmentSha256: SHA256_B,
+		policySha256: REAL_POLICY_SHA,
+		outcome: "initial" as const,
+		reason: "no_prior_full",
+		supplementalTests: [],
+	};
+	const input = {
+		policy: REAL_POLICY,
+		policySha256: REAL_POLICY_SHA,
+		affectedPlan: makeAffectedPlan({
+			changedFiles: ["scripts/run-incremental-full-check.ts", "src/trpc/app-router.ts"],
+		}),
+		candidateBinding: {
+			baseRef: "main",
+			fixedBaseCommitSha: BASE_COMMIT,
+			candidateHeadSha: HEAD_COMMIT,
+			candidateTreeOid: TREE_OID,
+			worktreeDirty: false,
+			dirtyPaths: [],
+		},
+		trainReadiness: makeReadiness(),
+		npmExecutablePath: "/node/npm",
+		taskValidation: eligibility,
+	};
+	it("旧端保留原强度，新端即使契约与高扇出重合也运行契约护栏", () => {
+		const legacy = planBaseBranchSyncValidation({ ...input, taskValidation: undefined });
+		expect(legacy.route).toBe("inline_full_before_handback");
+		expect(legacy.validationPlan.schemaVersion).toBe(1);
+		const current = planBaseBranchSyncValidation({
+			...input,
+			policy: { ...REAL_POLICY, highBlastRadiusPathGlobs: ["src/trpc/app-router.ts"] },
+		});
+		expect(current.route).toBe("defer_heavy_to_train");
+		expect(current.validationPlan).toMatchObject({
+			schemaVersion: 2,
+			requiredExecutorCapabilities: ["task_validation_reuse_v1"],
+			validationScope: "affected",
+			postHandback: "mainline_train",
+		});
+		expect(current.validationPlan.commands[0]?.argv).toEqual(
+			expect.arrayContaining(REAL_POLICY.contractFastGateRequiredTests ?? []),
+		);
+		expect(current.warnings.join(" ")).toContain("路径仅供参考");
+		expect(current.recommendedSyncFlags).toEqual([]);
+		expect(current.conditionalValidationPreview).toBeUndefined();
+	});
+	it("仅采用当前快照已采纳的具体建议，缺席与过期不会强制全量", () => {
+		const decide = (candidate: string) =>
+			planBaseBranchSyncValidation({
+				...input,
+				taskValidation: { ...eligibility, review: { candidate, reason: "运行器切换时现有专项不能发现漏跑" } },
+			});
+		expect(() => decide(HEAD_COMMIT_2)).toThrow(/更新或撤回/u);
+		const current = decide(HEAD_COMMIT);
+		expect(current.route).toBe("inline_full_before_handback");
+		expect(current.reasons[0]).toMatch(/^review:full:/u);
+		expect(current.recommendedSyncFlags).not.toContain("--abort-validation-on-base-drift");
+		expect(current.recommendedSyncFlags).toContain("--serialize-heavy-handback");
+		expect(planBaseBranchSyncValidation(input).route).toBe("defer_heavy_to_train");
+	});
+	it("主线前进不转写覆盖，保留当前专项和硬约束", () => {
+		const reused = {
+			...input,
+			taskValidation: {
+				...eligibility,
+				outcome: "reuse" as const,
+				priorCoverage: ["root-full-tests", "web:typecheck", "web:test:full"],
+				supplementalTests: ["test/state.test.ts", "web-ui/src/a.test.tsx"],
+			},
+		};
+		const decision = planBaseBranchSyncValidation(reused);
+		expect(decision.route).toBe("defer_heavy_to_train");
+		expect(decision.validationPlan.commands.slice(-2).map((c) => c.argv)).toEqual([
+			["/node/npm", "test", "--", "test/state.test.ts"],
+			["/node/npm", "run", "web:test", "--", "src/a.test.tsx"],
+		]);
+		expect(decision.recommendedRequiredValidationCoverage).not.toContain("root-full-tests");
+		const overlap = planBaseBranchSyncValidation({
+			...reused,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/task.ts"],
+				truncatedPrecommitOverflowFiles: ["test/shared.test.ts", "test/other.test.ts"],
+			}),
+			mainlineDelta: makeAffectedPlan({
+				changedFiles: ["src/parallel.ts"],
+				truncatedPrecommitOverflowFiles: ["test/shared.test.ts"],
+			}),
+		});
+		const targeted = overlap.validationPlan.commands.flatMap((c) => c.argv);
+		expect(targeted).toContain("test/shared.test.ts");
+		expect(targeted).not.toContain("test/other.test.ts");
+		const shared = Array.from({ length: 23 }, (_, i) => `test/shared-${i}.test.ts`);
+		const limited = planBaseBranchSyncValidation({
+			...reused,
+			affectedPlan: makeAffectedPlan({ changedFiles: ["src/task.ts"], truncatedPrecommitOverflowFiles: shared }),
+			mainlineDelta: makeAffectedPlan({ changedFiles: ["unmapped.conf"], truncatedPrecommitOverflowFiles: shared }),
+		});
+		expect(limited.validationPlan).toMatchObject({
+			remainingImpact: { unknownReasons: ["unmapped_or_outside_known_roots:unmapped.conf"], deferredCount: 3 },
+		});
+		expect(limited.validationPlan.commands.flatMap((c) => c.argv)).not.toContain(shared.at(-1));
+		expect(
+			planBaseBranchSyncValidation({ ...input, taskValidation: { ...eligibility, outcome: "revalidate" } }).route,
+		).toBe("defer_heavy_to_train");
+		expect(
+			planBaseBranchSyncValidation({ ...reused, trainReadiness: makeReadiness({ trainOutage: "stalled" }) })
+				.validationPlan,
+		).toMatchObject({ validationScope: "affected", postHandback: "train_on_recovery" });
+		for (const delta of [
+			{ requireFull: true },
+			{ highSemanticConflict: true },
+			{ trainReadiness: makeReadiness({ trainOutage: "stalled", latestRun: makeFailedRun() }) },
+			{ trainReadiness: makeReadiness({ trainOutage: "integrity" }) },
+			{
+				trainReadiness: makeReadiness({
+					trainOutage: "stalled",
+					watermark: makeWatermark({ verifiedAtIso: "invalid" }),
+				}),
+			},
+			{
+				trainReadiness: makeReadiness({
+					trainOutage: "stalled",
+					watermark: makeWatermark({ lastGreenCommitSha: HEAD_COMMIT_2, verifiedAtIso: "2020-01-01T00:00:00Z" }),
+				}),
+			},
+			{ trainReadiness: makeReadiness({ latestRun: makeFailedRun() }) },
+			{ trainReadiness: makeReadiness({ stateIntegrityCorruptedReason: "invalid" }) },
+			{ trainReadiness: makeReadiness({ launchdAgentLoaded: false }) },
+			{ affectedPlan: makeAffectedPlan({ changedFiles: ["packages/desktop/foo.ts"] }) },
+			{
+				trainReadiness: makeReadiness({ trainOutage: "stalled" }),
+				taskValidation: { ...reused.taskValidation, priorCoverage: ["root-full-tests"] },
+				affectedPlan: makeAffectedPlan({ changedFiles: ["web-ui/src/foo.ts"], runWebTypecheck: true }),
+			},
+		])
+			expect(planBaseBranchSyncValidation({ ...reused, ...delta }).route).toBe("inline_full_before_handback");
+		expect(() => planBaseBranchSyncValidation({ ...reused, policySha256: SHA256_B })).toThrow(/不符/u);
+		expect(() =>
+			planBaseBranchSyncValidation({
+				...reused,
+				candidateBinding: { ...input.candidateBinding, worktreeDirty: true },
+			}),
+		).toThrow(/不符/u);
+	});
+	it("资格上下文与失败例外互斥，不识别的能力不可默默退回", () => {
+		expect(parsePlannerCliArgs(["--capabilities"]).capabilities).toBe(true);
+		expect(parsePlannerCliArgs([`--handback-context=${eligibility.context}`]).handbackContext).toBe(
+			eligibility.context,
+		);
+		for (const flag of ["--handback-scope", "--allow-defer-when-train-red", "--capabilities", "--base-ref=topic"]) {
+			expect(() => parsePlannerCliArgs(["--handback-context", eligibility.context, flag])).toThrow();
+		}
+	});
+});

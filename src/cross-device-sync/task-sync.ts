@@ -34,6 +34,7 @@ type SyncAction =
 			expectedApprovalMode?: string;
 			// 由受信任的执行适配器提供。尚未协商新能力的 CLI 不接收条件发布参数。
 			handbackRecheck?: HandbackRecheck;
+			recheckTaskValidation?: (base: string, candidate: string) => void;
 	  };
 
 async function git(path: string, args: string[]) {
@@ -225,7 +226,10 @@ async function syncLocked(
 		!current.some((entry) => entry.name === pending && entry.oid === candidate)
 	)
 		throw new Error("请先 prepare，核对全部待公开历史并提供对应的验证 SHA 和发布授权。");
-	if (approvalMode === "prompt" && !confirmed) return { outcome: "confirm" as const, base, candidate, approval };
+	if (approvalMode === "prompt" && !confirmed) {
+		action.recheckTaskValidation?.(base, candidate);
+		return { outcome: "confirm" as const, base, candidate, approval };
+	}
 	let expiresAtMs: number | undefined;
 	// 人工确认可能跨越整个有效期。锁内只消费再次核验的同一决定，预览永远没有发布权限。
 	if (action.handbackRecheck) {
@@ -257,6 +261,7 @@ async function syncLocked(
 	if (refusal) throw new Error(refusal);
 	const { url } = await publicDestination(path, ref);
 	if (action.handbackRecheck && (!expiresAtMs || expiresAtMs <= Date.now())) throw new Error("交回条件已过期");
+	action.recheckTaskValidation?.(base, candidate);
 	// 租约只用于 CAS，前面已用不可变对象证明 base 是 candidate 的祖先。
 	const pushed = await runGit(
 		path,

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { baselineWebInputs, parsePlannerCliArgs } from "../../../scripts/plan-base-branch-sync-validation";
+import { externalTrackerId, hasRequiredWebInventory, regressionPath } from "../../../scripts/run-handback-assessment";
 import {
 	evaluateHandback,
 	type HandbackPlan,
@@ -28,6 +29,7 @@ import {
 } from "../../../src/mainline-test-train/handback-history";
 import { evaluateTaskMessagePreflightGuard } from "../../../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
 import { requestHandbackAdvice } from "../../../src/mainline-test-train/train-failure-assessment";
+import { linkValidationDependencies } from "../../../src/validation-cache/validation-worktree";
 
 const file = "web-ui/src/utils/format-compact-elapsed.test.ts";
 const guard = "test/runtime/example.test.ts";
@@ -133,6 +135,91 @@ function withTrain(plan: HandbackPlan) {
 	};
 }
 describe("交回失败评估", () => {
+	it("任务隔离复验使用任务独立安装，列车仍默认使用主仓，双方均排除 dist", () => {
+		const dir = mkdtempSync(join(tmpdir(), "handback-deps-"));
+		try {
+			const task = join(dir, "task");
+			const main = join(dir, "main");
+			for (const root of [task, main]) {
+				for (const path of ["node_modules", "web-ui/node_modules", "dist"])
+					mkdirSync(join(root, path), { recursive: true });
+				writeFileSync(join(root, "dist/cli.js"), "packaged");
+			}
+			const probe = join(dir, "probe");
+			const train = join(dir, "train");
+			linkValidationDependencies(task, join(main, ".git"), probe, "task");
+			linkValidationDependencies(task, join(main, ".git"), train);
+			for (const [path, source] of [
+				[probe, task],
+				[train, main],
+			]) {
+				for (const name of ["node_modules", "web-ui/node_modules"])
+					expect(realpathSync(join(path, name))).toBe(realpathSync(join(source, name)));
+				expect(existsSync(join(path, "dist/cli.js"))).toBe(false);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	it("只在固定基线后的单链归因，允许主线为整合提交第一父，分叉时不猜测", () => {
+		expect(regressionPath("b", "c", "a b\nc a")).toEqual(["a", "c"]);
+		expect(regressionPath("b", "h", "a b\nc a\nh b c\n")).toEqual(["a", "c", "h"]);
+		expect(regressionPath("b", "h", "a older\nc a\nh b c")).toEqual([]);
+		expect(regressionPath("b", "h", "a b\nc b\nh b c")).toEqual([]);
+	});
+	it("先排除已结案、已删除和交回本卡，再核对跟踪标记唯一性", () => {
+		const marker = "[handback-failure:key]";
+		const history = ["done", "trash"].map((id) => ({ id, cards: [{ id, prompt: marker }] }));
+		const active = { id: "in_progress", cards: [{ id: "self", prompt: marker }] };
+		const tracker = { id: "review", cards: [{ id: "fix", prompt: "", taskDescription: marker }] };
+		expect(externalTrackerId([...history, active], "self", marker)).toBeNull();
+		expect(externalTrackerId([...history, active, tracker], "self", marker)).toBe("fix");
+		active.cards.push({ id: "second", prompt: marker });
+		expect(externalTrackerId([active, tracker], "self", marker)).toBeNull();
+	});
+	it("纯中断可重新采证，漂移前的真实失败保留但不可补证", () => {
+		const dir = mkdtempSync(join(tmpdir(), "handback-drift-"));
+		try {
+			const { plan, evidence } = fixture();
+			const drift = { name: "collection_invalidated", signal: null, exitCode: 2, files: null };
+			const retry = saveObservations(dir, "candidate", [], plan, {
+				...evidence,
+				exitCode: 2,
+				segments: [drift],
+				probes: [],
+				advice: null,
+			});
+			expect(() => readObservations(dir, retry)).toThrow(/重新 collect/);
+			requireNewHandback(dir, handbackSubject(plan));
+			evidence.segments.push(drift);
+			const digest = saveObservations(dir, "candidate", [], plan, evidence);
+			expect(() => readObservations(dir, digest)).toThrow(/禁止补证/);
+			expect(() => requireNewHandback(dir, handbackSubject(plan))).toThrow(/已有记录/);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	it("补证再次中断仍保留首次失败，拒绝反复抽样", () => {
+		const dir = mkdtempSync(join(tmpdir(), "handback-once-"));
+		try {
+			const { plan, evidence } = fixture();
+			evidence.advice = null;
+			const digest = saveObservations(dir, "candidate", [], plan, evidence);
+			const delta = {
+				segments: [{ name: "supplement_interrupted", signal: "SIGTERM", exitCode: 2, files: null }],
+				probes: [],
+				advice: null,
+			};
+			saveSupplement(dir, digest, delta);
+			const record = readObservations(dir, digest);
+			expect(record.originalExitCode).toBe(1);
+			expect(evaluateHandback(plan, record.evidence, now, true).disposition).toBe("retry");
+			expect(() => saveSupplement(dir, digest, delta)).toThrow();
+			expect(() => requireNewHandback(dir, handbackSubject(plan))).toThrow(/已有记录/);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 	it.each(["typecheck", "web:typecheck"])("%s 诊断退出 2 必须阻断并保留失败索引", (name) => {
 		const { plan, evidence } = fixture();
 		evidence.exitCode = 2;
@@ -198,8 +285,21 @@ describe("交回失败评估", () => {
 		evidence.probes[0].baseline[0].signal = "SIGTERM";
 		evidence.probes[0].candidate[0] = fail();
 		expect(evaluateHandback(plan, evidence, now, true).reason).toBe("intermittent_flake");
+		evidence.segments.push({ name: "supplement_interrupted", signal: "SIGTERM", exitCode: 2, files: null });
+		expect(evaluateHandback(plan, evidence, now, true).reason).toBe("intermittent_flake");
+		evidence.probes[0].candidate[1] = fail();
+		expect(evaluateHandback(plan, evidence, now, true).reason).toBe("deterministic_regression");
 		evidence.probes[0].candidate[0].files = null;
 		expect(evaluateHandback(plan, evidence, now, true).disposition).toBe("blocked");
+	});
+	it("后端无 Web 影响才可跳过 Web 清单，Web 必跑项和运行时不可省略", () => {
+		const { plan } = fixture();
+		const scope = { ...plan.scope, allWebTests: [], requiredAffectedTests: ["test/a.test.ts"] };
+		expect(hasRequiredWebInventory(scope, false)).toBe(true);
+		expect(hasRequiredWebInventory(scope, true)).toBe(false);
+		expect(hasRequiredWebInventory({ ...scope, requiredAffectedTests: ["web-ui/src/a.test.tsx"] }, false)).toBe(
+			false,
+		);
 	});
 	it("完整候选实测通过无需借用列车建议，跟踪卡不能是交回本卡", () => {
 		const { plan, evidence, pass } = fixture();

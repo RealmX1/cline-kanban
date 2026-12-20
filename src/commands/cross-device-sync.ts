@@ -59,6 +59,11 @@ import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote }
 import { syncTask } from "../cross-device-sync/task-sync";
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
+import {
+	assessTaskValidation,
+	prepareTaskValidationRecheck,
+	TASK_VALIDATION_CAPABILITY,
+} from "../mainline-test-train/task-validation-reuse";
 import { listWorkspaceIndexEntries, loadWorkspaceContext } from "../state/workspace-state";
 import { KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
 import { resolvePublicationRefusalForTask } from "../user-intent-records/tool-call-gate-hook";
@@ -102,6 +107,16 @@ function parseBooleanOption(raw: string | undefined, optionName: string): boolea
 	throw new Error(`${optionName} 只接受 true 或 false。`);
 }
 
+async function resolveSyncWorktree(repo?: string) {
+	const cwd = resolve(repo ?? process.cwd());
+	const root = await runGit(cwd, ["rev-parse", "--show-toplevel"], { env: publicGitEnv() });
+	if (!root.ok || !root.stdout) throw new Error("无法定位任务工作树。");
+	const path = await realpath(root.stdout);
+	const identity = await resolveRepositoryGitIdentity(path);
+	if (!identity || identity.isMainWorktree) throw new Error("sync-task 只允许在独立任务工作树中运行。");
+	return path;
+}
+
 export function registerCrossDeviceSyncCommand(program: Command): void {
 	const command = program
 		.command("cross-device-sync")
@@ -127,6 +142,25 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 			}),
 		);
 	command
+		.command("handback-validation")
+		.description("只读核对当前绑定任务的交回验证范围。不会执行验证或发布。")
+		.option("--capabilities", "列出支持的范围复核能力")
+		.option("--repo <path>")
+		.option("--context <operationId/sha256>")
+		.action(async (options: { capabilities?: boolean; repo?: string; context?: string }) =>
+			runCrossDeviceSyncCommand(async () => {
+				if (options.capabilities && !options.context) return { capabilities: [TASK_VALIDATION_CAPABILITY] };
+				if (options.capabilities || !options.context) throw new Error("请单独指定 --capabilities 或 --context");
+				const path = await resolveSyncWorktree(options.repo);
+				const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
+				const bound = await verifyBoundPublicationTaskEnvironment({ path, workspaceId, repoPath });
+				if (!bound) throw new Error("验证资格复核必须绑定任务会话");
+				const taskValidation = await assessTaskValidation(path, bound.taskId, options.context);
+				return { taskValidation, assessmentSha256: digest(JSON.stringify(taskValidation)) };
+			}),
+		);
+
+	command
 		.command("sync-task <mode>")
 		.description("任务工作树中吸收（absorb）、准备交回（prepare）或发布经验证和授权的提交（publish）。")
 		.option("--repo <path>")
@@ -134,6 +168,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		.option("--expected-approval-mode <mode>", "仅在项目配置仍与 prepare 一致时发布")
 		.option("--approve-publication <signature>", "对 prepare 返回的 approval 作出的 SHA-256 发布签名（Base64）")
 		.option("--candidate <sha>", "cancel 归档指定待发布候选，保留原始对象")
+		.option("--task-validation <operationId/contextSha256/assessmentSha256>", "publish 追加验证资格复核")
 		.action(
 			async (
 				mode: string,
@@ -143,15 +178,16 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					approvePublication?: string;
 					expectedApprovalMode?: string;
 					candidate?: string;
+					taskValidation?: string;
 				},
 			) =>
 				runCrossDeviceSyncCommand(async () => {
-					const cwd = resolve(options.repo ?? process.cwd());
-					const root = await runGit(cwd, ["rev-parse", "--show-toplevel"], { env: publicGitEnv() });
-					if (!root.ok || !root.stdout) throw new Error("无法定位任务工作树。");
-					const path = await realpath(root.stdout);
-					const identity = await resolveRepositoryGitIdentity(path);
-					if (!identity || identity.isMainWorktree) throw new Error("sync-task 只允许在独立任务工作树中运行。");
+					if (
+						options.taskValidation !== undefined &&
+						(mode !== "publish" || !options.taskValidation || !process.env.KANBAN_TASK_ID)
+					)
+						throw new Error("任务验证复核只用于绑定会话的 publish");
+					const path = await resolveSyncWorktree(options.repo);
 					if (mode === "cancel" && options.candidate)
 						return syncTask(path, { mode, candidate: options.candidate });
 					if (mode === "absorb" || mode === "prepare") {
@@ -192,6 +228,14 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							validated: options.validated,
 							approvePublication: options.approvePublication,
 							expectedApprovalMode: options.expectedApprovalMode,
+							// 远端已包含目标时只对账，不要求复活原资格。任何实际发布仍须通过复核。
+							recheckTaskValidation: options.taskValidation
+								? await prepareTaskValidationRecheck(path, task.taskId, options.taskValidation).catch(
+										(error: unknown) => () => {
+											throw error;
+										},
+									)
+								: undefined,
 						},
 						async (scope) => {
 							const { taskId, workspaceId } = task;

@@ -28,6 +28,14 @@ export function requireNewHandback(dir: string, subject: string) {
 		throw new Error(`同一候选已有记录，请复核原始摘要 ${JSON.parse(readFileSync(index, "utf8"))}`);
 }
 
+// 信号或基础设施中断前已有真实非零时，保留首次失败索引，禁止重采覆盖。
+export function isInterruptedCollectionOnly(evidence: Observations) {
+	return (
+		(evidence.exitCode === 2 || evidence.exitCode >= 126) &&
+		!evidence.segments.some((s) => s.exitCode !== 0 && !isHandbackInterruption(s))
+	);
+}
+
 export function saveObservations(
 	dir: string,
 	source: "candidate" | "train",
@@ -39,10 +47,7 @@ export function saveObservations(
 	const record = { source, flags, plan, evidence, subject };
 	const digest = evidenceDigest(record);
 	writeOnce(join(dir, `${digest}.json`), record);
-	// 纯中断可以重试。一旦有真实非零，后续中断不能把它覆盖。
-	const interrupted = evidence.exitCode === 2 || evidence.exitCode >= 126;
-	if (!interrupted || evidence.segments.some((s) => s.exitCode !== 0 && !isHandbackInterruption(s)))
-		writeOnce(join(dir, `${subject}.first`), digest);
+	if (!isInterruptedCollectionOnly(evidence)) writeOnce(join(dir, `${subject}.first`), digest);
 	return digest;
 }
 
@@ -58,6 +63,9 @@ export function readObservations(dir: string, digest: string) {
 			subject: z.string().regex(/^[a-f0-9]{64}$/u),
 		})
 		.parse(raw);
+	if (isInterruptedCollectionOnly(record.evidence)) throw new Error("纯中断摘要仅供追溯，请恢复环境后重新 collect");
+	if (record.evidence.segments.some((s) => s.name === "collection_invalidated"))
+		throw new Error("采证结束时未能核实候选，保留原始失败，禁止补证与条件交回");
 	if (JSON.parse(readFileSync(join(dir, `${record.subject}.first`), "utf8")) !== digest)
 		throw new Error("未能核对原始交回回执");
 	if (existsSync(join(dir, `${record.subject}.revoked`))) throw new Error("决定已撤销");

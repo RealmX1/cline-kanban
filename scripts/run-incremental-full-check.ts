@@ -801,7 +801,7 @@ export async function runIncrementalFullCheckCli(
 			controller.signal.throwIfAborted();
 			try {
 				// 主仓可能处于不同提交，只预检安装元数据。建树后再比较包含候选 lockfile 的完整指纹。
-				const source = resolveValidationDependencySource(repoRoot, gitCommonDirectory);
+				const source = coverage ? repoRoot : resolveValidationDependencySource(repoRoot, gitCommonDirectory);
 				if (source !== repoRoot) {
 					const installed = computeValidationRuntimeEnvironment(source, { dependencyScope: rootDependencyScope });
 					if (
@@ -811,7 +811,12 @@ export async function runIncrementalFullCheckCli(
 					)
 						throw new Error("dependency_environment_mismatch:installed_metadata");
 				}
-				isolated = createTemporaryValidationWorktree(repoRoot, gitCommonDirectory, currentSnapshot.commitSha);
+				isolated = createTemporaryValidationWorktree(
+					repoRoot,
+					gitCommonDirectory,
+					currentSnapshot.commitSha,
+					coverage ? "task" : "train",
+				);
 				await setImmediate();
 				controller.signal.throwIfAborted();
 				cleanBaseline = verifyIsolatedRootCandidate({
