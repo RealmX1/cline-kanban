@@ -1,6 +1,6 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyBoundPublicationTaskEnvironment } from "../../../src/commands/cross-device-sync";
 import {
@@ -11,6 +11,12 @@ import {
 	requirePublicCommitIfEnabled,
 } from "../../../src/cross-device-sync/public-first";
 import { PublicMainConfirmations, publicationApprovalMode } from "../../../src/cross-device-sync/publication-approval";
+import {
+	inspectLocalPublicationCandidate,
+	inspectPublication,
+	inspectStagedPublication,
+	PublicationCheckError,
+} from "../../../src/cross-device-sync/publication-check";
 import { recentPublicMainNotices } from "../../../src/cross-device-sync/publication-notices";
 import { assertNoPendingPublication, syncTask } from "../../../src/cross-device-sync/task-sync";
 import { resolveEffectiveTaskBaseRef } from "../../../src/workspace/effective-task-base-ref-resolution";
@@ -24,7 +30,9 @@ import {
 afterEach(() => vi.unstubAllEnvs());
 const signer = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 function commit(repo: IsolatedGitTestRepository, name: string, text = name, message = name) {
-	writeFileSync(join(repo.repositoryPath, name), text);
+	const fullPath = join(repo.repositoryPath, name);
+	mkdirSync(dirname(fullPath), { recursive: true });
+	writeFileSync(fullPath, text);
 	return repo.commitAllRepositoryFilesAtDate({ message, authorAndCommitterIsoDate: "2026-12-17T00:00:00Z" });
 }
 async function setup() {
@@ -502,6 +510,385 @@ describe("Public-first v1", () => {
 		await expect(assertNoPendingPublication(a.repositoryPath, ref)).rejects.toThrow(/待发布/);
 		expect((await syncTask(a.repositoryPath, approved, undefined, async () => null)).outcome).toBe("integrated");
 		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(tip);
+	}, 30000);
+	it("附近内容未变的存量启发式命中可复用，新增/编辑/跨行/高危令牌均拦截且不泄露正文", async () => {
+		const { a } = await setup();
+		const exampleUrl = ["https://", "user", "@example.com/path"].join("");
+		const docHome = ["", "Users", "someone", "workspace"].join("/");
+		const templateToken = ["token", ": ", '"{{base_ref}}"'].join("");
+		const hardToken = ["ghp", "_", "AbCdEfGhIjKlMnOpQr"].join("");
+		// 命中处前后 10 行内的改动不能复用，隔开后再改。
+		const gap = "\n".repeat(12);
+		commit(a, "src/service.ts", `// ${exampleUrl}\n${gap}export const ok = 1;\n`);
+		commit(a, "docs/guide.md", `# Guide\npath: ${docHome}\n`);
+		commit(a, "src/template.ts", `export const item = { ${templateToken} };\n${gap}export const extra = false;\n`);
+		commit(a, "src/hard.ts", `export const bad = "${hardToken}";\n`);
+		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+
+		// 修改无关行：存量注释示例 URL、文档路径、模板键值行均原样未动，且源码调用赋值放行。
+		commit(
+			a,
+			"src/service.ts",
+			[
+				`// ${exampleUrl}`,
+				`${gap}export const ok = 2;`,
+				"export async function read(h: string) {",
+				`\tconst ${["access", "Token"].join("")} = extractBearer(h);`,
+				`\tconst ${["sec", "ret"].join("")} = await readSecret(h);`,
+				`\treturn [${["access", "Token"].join("")}, ${["sec", "ret"].join("")}];`,
+				"}",
+				"",
+			].join("\n"),
+		);
+		commit(a, "docs/guide.md", `# Guide\npath: ${docHome}\nnew paragraph\n`);
+		commit(a, "src/template.ts", `export const item = { ${templateToken} };\n${gap}export const extra = true;\n`);
+		const prepared = await prepare(a);
+		expect((await syncTask(a.repositoryPath, prepared)).outcome).toBe("integrated");
+
+		// 在已有干净文件中新增 Tier A 高危令牌：拦截且 preexistingOnBase 必须为 false。
+		const cleanAddedHardCommit = commit(
+			a,
+			"src/service.ts",
+			`// ${exampleUrl}\nexport const leak = "${hardToken}";\n`,
+		);
+		let cleanHardCaught: unknown;
+		try {
+			await syncTask(a.repositoryPath, { mode: "prepare" });
+		} catch (error) {
+			cleanHardCaught = error;
+		}
+		expect(cleanHardCaught).toBeInstanceOf(PublicationCheckError);
+		expect((cleanHardCaught as PublicationCheckError).diagnostics[0]).toMatchObject({
+			commit: cleanAddedHardCommit,
+			field: "blob",
+			path: "src/service.ts",
+			line: 2,
+			ruleId: "private_key_or_token_prefix",
+			preexistingOnBase: false,
+		});
+		a.runGit(["reset", "--hard", "HEAD^1"]);
+
+		// Tier A 高危令牌前缀即使已存在于基线，修改无关行仍强制拦截，且错误/诊断中绝不泄露令牌正文。
+		const hardCommit = commit(a, "src/hard.ts", `export const bad = "${hardToken}";\nexport const touched = 1;\n`);
+		let caught: unknown;
+		try {
+			await syncTask(a.repositoryPath, { mode: "prepare" });
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(PublicationCheckError);
+		const hardErr = caught as PublicationCheckError;
+		expect(hardErr.code).toBe("PUBLICATION_CHECK_BLOCKED");
+		expect(hardErr.message).not.toContain(hardToken);
+		expect(JSON.stringify(hardErr.diagnostics)).not.toContain(hardToken);
+		expect(hardErr.diagnostics[0]).toMatchObject({
+			commit: hardCommit,
+			field: "blob",
+			path: "src/hard.ts",
+			line: 1,
+			ruleId: "private_key_or_token_prefix",
+			preexistingOnBase: true,
+		});
+
+		// 跨行键值赋值不可借逐行复用绕过。
+		a.runGit(["reset", "--hard", "HEAD^1"]);
+		const multiSecret = "never-expose-multiline";
+		commit(
+			a,
+			"src/template.ts",
+			`export const item = { ${templateToken} };\nexport const leaked = {\n\t${["tok", "en"].join("")}:\n\t\t"${multiSecret}",\n};\n`,
+		);
+		let multiCaught: unknown;
+		try {
+			await syncTask(a.repositoryPath, { mode: "prepare" });
+		} catch (error) {
+			multiCaught = error;
+		}
+		expect(multiCaught).toBeInstanceOf(PublicationCheckError);
+		expect((multiCaught as PublicationCheckError).message).not.toContain(multiSecret);
+		expect((multiCaught as PublicationCheckError).diagnostics[0]).toMatchObject({
+			path: "src/template.ts",
+			ruleId: "credential_assignment_or_bearer",
+		});
+
+		// 组合正则与同规则内部重叠边界：基线含双 Bearer 同行命中时，紧接下一行新增凭据值仍须拦截且 preexistingOnBase 为 false。
+		a.runGit(["reset", "--hard", "HEAD^1"]);
+		const overlapHeader = `${["pass", "word"].join("")}: "${["Bea", "rer"].join("")} ${["Bea", "rer"].join("")}`;
+		commit(a, "config/auth.yaml", `${overlapHeader}\n  placeholder"\n`);
+		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+		const overlapSecret = "RealMultiLineBearer99";
+		commit(a, "config/auth.yaml", `${overlapHeader}\n  ${overlapSecret}"\n`);
+		let overlapCaught: unknown;
+		try {
+			await syncTask(a.repositoryPath, { mode: "prepare" });
+		} catch (error) {
+			overlapCaught = error;
+		}
+		expect(overlapCaught).toBeInstanceOf(PublicationCheckError);
+		expect((overlapCaught as PublicationCheckError).message).not.toContain(overlapSecret);
+		expect((overlapCaught as PublicationCheckError).diagnostics[0]).toMatchObject({
+			path: "config/auth.yaml",
+			ruleId: "credential_assignment_or_bearer",
+			preexistingOnBase: false,
+		});
+
+		// 替换已有高危令牌文件为新令牌时，preexistingOnBase 必须为 false。
+		a.runGit(["reset", "--hard", "HEAD^1"]);
+		const replacedHardToken = ["ghp", "_", "ZyXwVuTsRqPoNmLkJi"].join("");
+		commit(a, "src/hard.ts", `export const bad = "${hardToken}";\nexport const added = "${replacedHardToken}";\n`);
+		let replacedHardCaught: unknown;
+		try {
+			await syncTask(a.repositoryPath, { mode: "prepare" });
+		} catch (error) {
+			replacedHardCaught = error;
+		}
+		expect(replacedHardCaught).toBeInstanceOf(PublicationCheckError);
+		expect((replacedHardCaught as PublicationCheckError).diagnostics[0]).toMatchObject({
+			path: "src/hard.ts",
+			line: 2,
+			ruleId: "private_key_or_token_prefix",
+			preexistingOnBase: false,
+		});
+	}, 30000);
+	// 各种写法的完整清单在 publication-content-reuse.test.ts，这里只核对两条真实检查路径。
+	it.each([
+		["字符串续行", "const password", ' = "demo\\\n', '";', "credential_assignment_or_bearer"],
+		["带身份的网址续行", "const header", ' = "https://user:demo' + '@" +\n  "', '";', "url_with_userinfo"],
+	])(
+		"暂存区与提交区间都拦截%s的改动，诊断不含正文",
+		async (_, key, opening, closing, ruleId) => {
+			const { a } = await setup();
+			const file = "example.ts";
+			const content = (value: string) => `${key}${opening}${value}${closing}\n`;
+			const base = commit(a, file, content("Placeholder"));
+			const replacement = "ChangedFixtureValue";
+			writeFileSync(join(a.repositoryPath, file), content(replacement));
+			a.runGit(["add", file]);
+
+			const checkBlocked = async (check: Promise<unknown>, field: string, commit?: string) => {
+				const error = await check.catch((cause: unknown) => cause);
+				if (!(error instanceof PublicationCheckError)) throw new Error("预检未拦截续行");
+				expect(error.diagnostics).toEqual([
+					{ commit, field, path: file, line: 1, ruleId, preexistingOnBase: true },
+				]);
+				expect(error.message).not.toContain(replacement);
+				expect(error.message).not.toContain("demo");
+			};
+			await checkBlocked(inspectStagedPublication(a.repositoryPath, { base }), "staged_blob");
+			const candidate = commit(a, file, content(replacement));
+			await checkBlocked(inspectPublication(a.repositoryPath, base, candidate), "blob", candidate);
+		},
+		30000,
+	);
+	it("存量命中附近未改时，暂存区与提交区间都放行", async () => {
+		const { a } = await setup();
+		const file = "example.ts";
+		const example = [["const password", '"sampleValue";'].join(" = "), "\n".repeat(12)].join("\n");
+		const base = commit(a, file, `${example}export const unrelated = 1;\n`);
+		const edited = `${example}export const unrelated = 2;\n`;
+		writeFileSync(join(a.repositoryPath, file), edited);
+		a.runGit(["add", file]);
+		await expect(inspectStagedPublication(a.repositoryPath, { base })).resolves.toMatchObject({ checkedFiles: 1 });
+		const candidate = commit(a, file, edited);
+		await expect(inspectPublication(a.repositoryPath, base, candidate)).resolves.toEqual([candidate]);
+	}, 30000);
+	it("在子目录预检时仍检查全部暂存内容，不受 diff.relative 配置影响", async () => {
+		const { a } = await setup();
+		a.runGit(["config", "diff.relative", "true"]);
+		mkdirSync(join(a.repositoryPath, "nested"));
+		writeFileSync(join(a.repositoryPath, "outside.ts"), ["const password", '"FixtureValue";\n'].join(" = "));
+		a.runGit(["add", "outside.ts"]);
+		await expect(inspectStagedPublication(join(a.repositoryPath, "nested"))).rejects.toMatchObject({
+			diagnostics: [{ field: "staged_blob", path: "outside.ts", line: 1 }],
+		});
+	}, 30000);
+	it("跨行诊断先区分新增与存量再截断，同一命中复制后不能再标作存量", async () => {
+		const { a } = await setup();
+		const file = "config.txt";
+		const example = ["password", '  "demoValue"'].join(":\n");
+		const lines = Array.from({ length: 20 }, () => example);
+		const base = commit(a, file, lines.join("\n"));
+		const candidate = commit(a, file, [...lines, example].join("\n"));
+		const error = await inspectPublication(a.repositoryPath, base, candidate).catch((cause: unknown) => cause);
+		if (!(error instanceof PublicationCheckError)) throw new Error("预检未拦截复制");
+		expect(error.diagnostics).toHaveLength(20);
+		expect(error.diagnostics[0]).toMatchObject({ line: 41, preexistingOnBase: false });
+		expect(error.diagnostics[1]).toMatchObject({ line: 1, preexistingOnBase: true });
+	}, 30000);
+	it("允许删除固定基线既有内部路径，但拦截新增后再删；prepare 被拦时不前移 HEAD 且归因到真实提交", async () => {
+		const { a, b } = await setup();
+		commit(a, ".plan/old-note.md", "legacy plan");
+		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+		b.runGit(["fetch", "origin"]);
+		b.runGit(["reset", "--hard", "origin/main"]);
+
+		// 合法删除基线已有的 .plan 文件。
+		a.runGit(["rm", ".plan/old-note.md"]);
+		a.runGit(["commit", "-m", "remove legacy plan"]);
+		const okPrepared = await prepare(a);
+		expect((await syncTask(a.repositoryPath, okPrepared)).outcome).toBe("integrated");
+
+		// 公开主线已经删掉的历史路径，其他任务合并该删除或自己再删一次都不受影响。
+		b.runGit(["fetch", "origin"]);
+		const publicTip = b.runGit(["rev-parse", "origin/main"]).stdout.trim();
+		b.runGit(["rm", ".plan/old-note.md"]);
+		await expect(inspectStagedPublication(b.repositoryPath, { base: publicTip })).resolves.toMatchObject({
+			checkedFiles: 0,
+		});
+		b.runGit(["commit", "-m", "remove legacy plan again"]);
+		const sameDeletion = b.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		await expect(inspectPublication(b.repositoryPath, publicTip, sameDeletion)).resolves.toEqual([sameDeletion]);
+		b.runGit(["reset", "--hard", "HEAD^1"]);
+
+		// 远端已前进；任务 b 引入敏感提交后调用 prepare 失败：HEAD 不被污染，且诊断 commit 指向真实任务提交而非悬空合并提交。
+		const blockedSecret = "blocked-head-token-123";
+		const bHeadBefore = commit(b, "leak.txt", `${["tok", "en"].join("")}=${blockedSecret}`);
+		let bCaught: unknown;
+		try {
+			await syncTask(b.repositoryPath, { mode: "prepare" });
+		} catch (error) {
+			bCaught = error;
+		}
+		expect(bCaught).toBeInstanceOf(PublicationCheckError);
+		expect((bCaught as PublicationCheckError).diagnostics[0]).toMatchObject({
+			commit: bHeadBefore,
+			field: "blob",
+			path: "leak.txt",
+			line: 1,
+			ruleId: "credential_assignment_or_bearer",
+		});
+		expect(b.runGit(["rev-parse", "HEAD"]).stdout.trim()).toBe(bHeadBefore);
+
+		// 内容检查通过、发布前检查拒绝时，HEAD 同样不前移到整合候选。
+		b.runGit(["reset", "--hard", "HEAD^1"]);
+		const gated = commit(b, "gated");
+		const refuse = async () => "先答复。";
+		await expect(syncTask(b.repositoryPath, { mode: "prepare" }, undefined, refuse)).rejects.toThrow(/先答复/);
+		expect(b.runGit(["rev-parse", "HEAD"]).stdout.trim()).toBe(gated);
+
+		// 中间提交新增 .plan 文件再删除仍被拦截，并给出安全路径定位。
+		b.runGit(["reset", "--hard", "HEAD^1"]);
+		commit(b, ".plan/new-secret.md", "new plan");
+		b.runGit(["rm", ".plan/new-secret.md"]);
+		b.runGit(["commit", "-m", "remove new plan"]);
+		let planCaught: unknown;
+		try {
+			await syncTask(b.repositoryPath, { mode: "prepare" });
+		} catch (error) {
+			planCaught = error;
+		}
+		expect(planCaught).toBeInstanceOf(PublicationCheckError);
+		expect((planCaught as PublicationCheckError).diagnostics[0]).toMatchObject({
+			field: "path",
+			path: ".plan/new-secret.md",
+			ruleId: "internal_path",
+			preexistingOnBase: false,
+		});
+	}, 30000);
+	it("离线 check-publication 预检遵守 GIT_INDEX_FILE、git var 实际身份、无基线缓存 fail-closed 及无效 UTF-8 定位", async () => {
+		const { a } = await setup();
+		const docHome = ["", "Users", "someone", "workspace"].join("/");
+		commit(a, "docs/note.md", `# Note\n${docHome}\n`);
+		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+
+		// 尚无本地 public-first 基线缓存时，离线提交链自检必须 fail-closed 报错。
+		await expect(inspectLocalPublicationCandidate(a.repositoryPath)).rejects.toMatchObject({
+			code: "PUBLICATION_CHECK_BLOCKED",
+			diagnostics: [{ field: "repository", ruleId: "unreadable_candidate" }],
+		});
+
+		// 刷新本地 public-first 基线缓存。
+		const ref = await publicMainRef(a.repositoryPath);
+		if (!ref) throw new Error("missing ref");
+		await fetchPublicMain(a.repositoryPath, ref);
+
+		// 改动无关行并暂存：放行。
+		writeFileSync(join(a.repositoryPath, "docs/note.md"), `# Note\n${docHome}\nadded line\n`);
+		a.runGit(["add", "docs/note.md"]);
+		expect(await inspectStagedPublication(a.repositoryPath)).toMatchObject({ enabled: true, checkedFiles: 1 });
+
+		// 暂存新增敏感内容：提交前即拦截且不泄露正文。
+		const stagedSecret = "staged-secret-value-99";
+		writeFileSync(join(a.repositoryPath, "new-secret.txt"), `${["pass", "word"].join("")}="${stagedSecret}"\n`);
+		a.runGit(["add", "new-secret.txt"]);
+		let stagedErr: unknown;
+		try {
+			await inspectStagedPublication(a.repositoryPath);
+		} catch (error) {
+			stagedErr = error;
+		}
+		expect(stagedErr).toBeInstanceOf(PublicationCheckError);
+		expect((stagedErr as PublicationCheckError).message).not.toContain(stagedSecret);
+		expect((stagedErr as PublicationCheckError).diagnostics[0]).toMatchObject({
+			field: "staged_blob",
+			path: "new-secret.txt",
+			line: 1,
+			ruleId: "credential_assignment_or_bearer",
+		});
+
+		// 局部恢复单项环境变量的辅助函数，避免调用 vi.unstubAllEnvs() 提前破坏 setup() 的 HOME 隔离。
+		const withSingleEnv = async <T>(key: string, value: string, fn: () => Promise<T>): Promise<T> => {
+			const previous = process.env[key];
+			process.env[key] = value;
+			try {
+				return await fn();
+			} finally {
+				if (previous === undefined) delete process.env[key];
+				else process.env[key] = previous;
+			}
+		};
+
+		// 将包含敏感文件的索引拷贝为临时 GIT_INDEX_FILE，清空默认索引后验证预检遵守 GIT_INDEX_FILE。
+		const altIndex = join(a.repositoryPath, ".git", "tmp-precommit-index");
+		copyFileSync(join(a.repositoryPath, ".git", "index"), altIndex);
+		a.runGit(["reset", "HEAD", "new-secret.txt"]);
+		await withSingleEnv("GIT_INDEX_FILE", altIndex, async () => {
+			await expect(inspectStagedPublication(a.repositoryPath)).rejects.toMatchObject({
+				code: "PUBLICATION_CHECK_BLOCKED",
+				diagnostics: [{ field: "staged_blob", path: "new-secret.txt", ruleId: "credential_assignment_or_bearer" }],
+			});
+		});
+
+		// 验证指向目标仓库 git-dir 内但不存在的 GIT_INDEX_FILE 必须 fail-closed，而非空索引静默放行。
+		await withSingleEnv("GIT_INDEX_FILE", join(a.repositoryPath, ".git", "missing-index"), async () => {
+			await expect(inspectStagedPublication(a.repositoryPath)).rejects.toMatchObject({
+				code: "PUBLICATION_CHECK_BLOCKED",
+				diagnostics: [{ field: "staged_path", ruleId: "unreadable_candidate" }],
+			});
+		});
+
+		// 验证无效 UTF-8 暂存文件返回精确文件路径与 staged_blob 定位。
+		writeFileSync(join(a.repositoryPath, "invalid-utf8.dat"), Buffer.from([0xff, 0xfe, 0x41]));
+		a.runGit(["add", "invalid-utf8.dat"]);
+		await expect(inspectStagedPublication(a.repositoryPath)).rejects.toMatchObject({
+			code: "PUBLICATION_CHECK_BLOCKED",
+			diagnostics: [{ field: "staged_blob", path: "invalid-utf8.dat", ruleId: "unreadable_candidate" }],
+		});
+		a.runGit(["reset", "HEAD", "invalid-utf8.dat"]);
+
+		// 验证 GIT_AUTHOR_EMAIL / GIT_COMMITTER_EMAIL 环境变量覆盖生效（通过 git var 核验）。
+		const nonPublicEmail = ["personal", "corp.example"].join("@");
+		await withSingleEnv("GIT_AUTHOR_EMAIL", nonPublicEmail, async () => {
+			await expect(inspectStagedPublication(a.repositoryPath)).rejects.toMatchObject({
+				code: "PUBLICATION_CHECK_BLOCKED",
+				diagnostics: [{ field: "author_config", ruleId: "author_or_committer_identity" }],
+			});
+		});
+
+		// 验证 user.email 非法配置拦截。
+		a.runGit(["config", "user.email", nonPublicEmail]);
+		await expect(inspectStagedPublication(a.repositoryPath)).rejects.toMatchObject({
+			code: "PUBLICATION_CHECK_BLOCKED",
+			diagnostics: [{ field: "author_config", ruleId: "author_or_committer_identity" }],
+		});
+		a.runGit(["config", "user.email", "fixture@example.invalid"]);
+
+		// 离线提交链预检通过。
+		expect(await inspectLocalPublicationCandidate(a.repositoryPath, { includeStaged: true })).toMatchObject({
+			enabled: true,
+			checkedCommits: 0,
+			checkedStagedFiles: 1,
+		});
 	}, 30000);
 
 	it("verifyBoundPublicationTaskEnvironment 在缺 KANBAN_HOOK_WORKSPACE_ID 时兼容匹配 KANBAN_PROJECT_PATH 且保持严格 fail-closed", async () => {

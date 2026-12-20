@@ -50,6 +50,11 @@ import {
 	publicGitEnv,
 	publicMainRef,
 } from "../cross-device-sync/public-first";
+import {
+	inspectLocalPublicationCandidate,
+	inspectStagedPublication,
+	PublicationCheckError,
+} from "../cross-device-sync/publication-check";
 import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote } from "../cross-device-sync/refresh";
 import { syncTask } from "../cross-device-sync/task-sync";
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
@@ -70,9 +75,15 @@ async function runCrossDeviceSyncCommand(run: () => Promise<unknown>): Promise<v
 		const result = await run();
 		process.stdout.write(`${JSON.stringify({ ok: true, ...(result as object) }, null, 2)}\n`);
 	} catch (error) {
-		process.stdout.write(
-			`${JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) })}\n`,
-		);
+		const payload: Record<string, unknown> = {
+			ok: false,
+			error: error instanceof Error ? error.message : String(error),
+		};
+		if (error instanceof PublicationCheckError) {
+			payload.code = error.code;
+			payload.diagnostics = error.diagnostics;
+		}
+		process.stdout.write(`${JSON.stringify(payload)}\n`);
 		process.exitCode = 1;
 	}
 }
@@ -206,6 +217,24 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					);
 					return result.outcome === "integrated" ? refreshPublicationNotice(path, result, task) : result;
 				}),
+		);
+
+	command
+		.command("check-publication")
+		.description(
+			"离线只读预检：使用本机缓存的公开基线核对暂存区和/或未公开提交链（不联网、不加锁、不输出敏感正文）。",
+		)
+		.option("--repo <path>", "目标仓库目录，默认当前目录。")
+		.option("--staged", "仅核对作者邮箱与暂存区改动（适合 pre-commit）。", false)
+		.option("--include-staged", "在扫描未公开提交链的同时核对暂存区。", false)
+		.action(async (options: { repo?: string; staged?: boolean; includeStaged?: boolean }) =>
+			runCrossDeviceSyncCommand(async () => {
+				const repoPath = resolve(options.repo ?? process.cwd());
+				if (options.staged) {
+					return inspectStagedPublication(repoPath);
+				}
+				return inspectLocalPublicationCandidate(repoPath, { includeStaged: Boolean(options.includeStaged) });
+			}),
 		);
 
 	command
