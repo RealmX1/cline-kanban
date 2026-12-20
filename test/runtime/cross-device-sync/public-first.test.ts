@@ -1,8 +1,10 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { verifyBoundPublicationTaskEnvironment } from "../../../src/commands/cross-device-sync";
+import * as baseRefLock from "../../../src/cross-device-sync/base-ref-lock";
 import {
 	enablePublicFirst,
 	fetchPublicMain,
@@ -27,6 +29,7 @@ import {
 	type IsolatedGitTestRepository,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
+vi.mock("node:timers/promises", { spy: true });
 afterEach(() => vi.unstubAllEnvs());
 const signer = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 function commit(repo: IsolatedGitTestRepository, name: string, text = name, message = name) {
@@ -76,7 +79,170 @@ async function prepare(repo: IsolatedGitTestRepository) {
 		approvePublication: sign("sha256", Buffer.from(result.approval), signer.privateKey).toString("base64"),
 	};
 }
+
+async function holdMainLock(repo: IsolatedGitTestRepository) {
+	const attempt = await baseRefLock.tryAcquireBaseRefLock({
+		repoPath: repo.repositoryPath,
+		baseRef: "main",
+		ownerLabel: "busy",
+	});
+	if (!attempt.acquired) throw new Error("expected lock");
+	return attempt.lock;
+}
+
+// 让同仓另一张卡在 prepare 锁内启动发布，观察到真实的争锁失败后才放行。
+async function publishDuringPrepare(
+	repo: IsolatedGitTestRepository,
+	publish: () => ReturnType<typeof syncTask>,
+	whileWaiting?: () => void,
+) {
+	const { worktreePath } = repo.createLinkedWorktree({ worktreeDirectoryName: "next", branchName: "next" });
+	writeFileSync(join(worktreePath, "next.txt"), "next");
+	repo.commitAllRepositoryFilesAtDate({
+		workingDirectoryPath: worktreePath,
+		message: "next",
+		authorAndCommitterIsoDate: "2026-12-18T00:00:00Z",
+	});
+	let publication: ReturnType<typeof syncTask> | undefined;
+	const waitForContention = async () => {
+		const attempts = vi.spyOn(baseRefLock, "tryAcquireBaseRefLock");
+		try {
+			publication = publish();
+			await Promise.race([
+				publication.then(() => {
+					throw new Error("prepare 仍持有锁时发布已完成");
+				}),
+				vi.waitFor(() => expect(attempts).toHaveResolvedWith(expect.objectContaining({ acquired: false })), {
+					timeout: 5000,
+				}),
+			]);
+			whileWaiting?.();
+			return null;
+		} finally {
+			attempts.mockRestore();
+		}
+	};
+	try {
+		const next = await syncTask(worktreePath, { mode: "prepare" }, undefined, waitForContention);
+		expect(next.outcome).toBe("pending");
+	} catch (error) {
+		// prepare 已释放锁。等发布退出，避免隔离仓库清理与未完成的 Git 操作交错。
+		await publication?.catch(() => undefined);
+		throw error;
+	}
+	return publication;
+}
+
 describe("Public-first v1", () => {
+	it("发布等锁直到同仓另一张卡准备完成，复核原候选后发布", async () => {
+		const { a, origin, initial } = await setup();
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		const tip = commit(a, "ready");
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		const recheckTaskValidation = vi.fn();
+		const result = await publishDuringPrepare(a, () =>
+			syncTask(a.repositoryPath, { mode: "publish", validated: tip, recheckTaskValidation }),
+		);
+		expect(result).toMatchObject({ outcome: "integrated", candidate: tip });
+		expect(recheckTaskValidation).toHaveBeenCalledExactlyOnceWith(initial, tip);
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(tip);
+	}, 30000);
+
+	it("发布等锁期间远端前进，拒绝旧候选并保留待发布记录", async () => {
+		const { a, b, origin, ref } = await setup();
+		commit(a, "ready");
+		const approved = await prepare(a);
+		const other = commit(b, "remote");
+		await expect(
+			publishDuringPrepare(
+				a,
+				() => syncTask(a.repositoryPath, approved),
+				() => {
+					b.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+				},
+			),
+		).rejects.toThrow(/重新 prepare/);
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(other);
+		await expect(assertNoPendingPublication(a.repositoryPath, ref)).rejects.toThrow(/待发布/);
+	}, 30000);
+
+	it("发布等锁期间交回决定被撤销，拿锁后仍须复核", async () => {
+		const { a, origin, initial } = await setup();
+		commit(a, "ready");
+		const approved = await prepare(a);
+		const readCurrent = vi.fn(async () => ({ previewOnly: false, decision: null }));
+		const handbackRecheck = { expectedDigest: "a".repeat(64), readCurrent };
+		await expect(
+			publishDuringPrepare(
+				a,
+				() => syncTask(a.repositoryPath, { ...approved, handbackRecheck }),
+				() => expect(readCurrent).not.toHaveBeenCalled(),
+			),
+		).rejects.toThrow(/交回条件已变化/);
+		expect(readCurrent).toHaveBeenCalledOnce();
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(initial);
+	}, 30000);
+
+	it("发布等锁满 10 秒即超时，其他操作立即拒绝，不抢锁也不丢候选", async () => {
+		const { a, origin, initial, ref } = await setup();
+		commit(a, "ready");
+		const approved = await prepare(a);
+		const held = await holdMainLock(a);
+		const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+		const sleep = vi.mocked(delay).mockImplementation(async (ms = 0) => {
+			clock.mockReturnValue(performance.now() + ms);
+		});
+		try {
+			for (const mode of ["prepare", "absorb", "cancel"] as const) {
+				await expect(syncTask(a.repositoryPath, { mode, candidate: approved.validated })).rejects.toThrow(
+					/主线操作进行中/,
+				);
+			}
+			expect(performance.now()).toBe(0);
+			await expect(syncTask(a.repositoryPath, approved)).rejects.toThrow(/主线锁等待超时.*重试发布/);
+			expect(performance.now()).toBe(10_000);
+			expect(readFileSync(join(held.lockDirectoryPath, "owner-token"), "utf8").trim()).toBe(held.ownerToken);
+		} finally {
+			clock.mockRestore();
+			sleep.mockReset();
+			await held.release();
+		}
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(initial);
+		await expect(assertNoPendingPublication(a.repositoryPath, ref)).rejects.toThrow(/待发布/);
+	}, 30000);
+
+	it("发布等锁最后一秒内释放也能进入网页确认，确认后重新等锁最多 60 秒", async () => {
+		const { a, origin, initial } = await setup();
+		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
+		a.runGit(["config", "kanban.crossDeviceSync.publicationApproval", "prompt"]);
+		const tip = commit(a, "ready");
+		await syncTask(a.repositoryPath, { mode: "prepare" });
+		let held = await holdMainLock(a);
+		const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+		const sleep = vi.mocked(delay).mockImplementation(async (ms = 0) => {
+			const wake = performance.now() + ms;
+			if (wake === 10_000) await held.release();
+			clock.mockReturnValue(wake);
+		});
+		const confirm = vi.fn(async () => {
+			expect(performance.now()).toBe(10_000);
+			held = await holdMainLock(a);
+			return true;
+		});
+		try {
+			await expect(syncTask(a.repositoryPath, { mode: "publish", validated: tip }, confirm)).rejects.toThrow(
+				/主线锁等待超时.*重新核对公开范围/,
+			);
+			expect(confirm).toHaveBeenCalledOnce();
+			expect(performance.now()).toBe(70_000);
+		} finally {
+			clock.mockRestore();
+			sleep.mockReset();
+			await held.release();
+		}
+		expect(origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(initial);
+	}, 30000);
+
 	it("并发交回只推进获准候选，落败端重新整合后保留双方 SHA", async () => {
 		const { a, b, origin, ref } = await setup();
 		const first = commit(a, "a.txt");

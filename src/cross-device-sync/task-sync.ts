@@ -316,15 +316,22 @@ export async function syncTask(
 	const ref = await publicMainRef(path);
 	if (!ref) throw new Error("当前项目未启用 Public-first v1。");
 	const run = async (confirmed?: string) => {
-		const deadline = Date.now() + (confirmed ? 60_000 : 0);
-		do {
+		// 验证结束时下一张卡可能正在 prepare。只等发布所需的锁，拿到后仍从头复核。
+		const waitMs = confirmed ? 60_000 : action.mode === "publish" ? 10_000 : 0;
+		const deadline = performance.now() + waitMs;
+		// 每次等待结束都再尝试一次，覆盖最后一段等待期间释放的锁。
+		while (true) {
 			const lock = await tryAcquireBaseRefLock({ repoPath: path, baseRef: "main", ownerLabel: "public-first" });
 			if (lock.acquired)
 				return syncLocked(path, ref, action, confirmed, refusePublication).finally(() => lock.lock.release());
-			if (Date.now() >= deadline) throw new Error("主线操作进行中，请稍后重试。");
-			await delay(1000);
-		} while (Date.now() < deadline);
-		throw new Error("主线锁等待超时，请重新核对公开范围。");
+			if (!waitMs) throw new Error("主线操作进行中，请稍后重试。");
+			const remaining = deadline - performance.now();
+			if (remaining <= 0) break;
+			await delay(Math.min(1000, Math.ceil(remaining)));
+		}
+		throw new Error(
+			confirmed ? "主线锁等待超时，请重新核对公开范围。" : "主线锁等待超时，已保留原候选，请稍后重试发布。",
+		);
 	};
 	let result = await run();
 	if (result.outcome === "confirm") {
