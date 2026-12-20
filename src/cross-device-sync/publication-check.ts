@@ -57,19 +57,19 @@ const homePath = /(?:\/Users\/|\/home\/|[a-z]:[\\/]Users[\\/])[^/\\\s]+/i;
 // Tier A（高危确定性秘密）：修改文件后绝不做基线逐行豁免。
 const privateKeyOrTokenPrefix =
 	/-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA|xox[baprs]-)[a-z\d_-]{12,}/i;
-// Tier B（启发式规则）：在固定公开基线同路径、同模式文件中逐行原样保留且计数不增时可复用；任何新增、编辑、复制或跨行匹配均须拦截。
+// Tier B 仅复用同路径同模式、原样保留且计数不增的行。凭据和带身份的网址还须确认值在本行结束。
 // 拆分为独立正则分别扫描，避免组合正则（|）的 matchAll 消费重叠掩盖紧邻的跨行凭据。
 const credentialAssignment =
-	/\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)["']?\s*(?:[:=]\s*["'][^\s"'$]{4,}|=\s*[a-z\d+/_-]{8,}|:\s*(?=[a-z\d+/_-]*[\d+/-])[a-z\d+/_-]{8,})/i;
+	/\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)["']?\s*(?:[:=]\s*(["'])[^\s"'$]{4,}|=\s*[a-z\d+/_-]{8,}|:\s*(?=[a-z\d+/_-]*[\d+/-])[a-z\d+/_-]{8,})/i;
 const bearerToken = /\bBearer\s+[\w./+-]{8,}/i;
 const nonCodeCredentialAssignment =
 	/\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)\s*:\s*[a-z\d+/_-]{8,}/i;
 const urlWithUserinfo = /https?:\/\/[^/\s]+@/i;
 const nonAllowlistedEmail =
 	/\b(?!git@github\.com\b|noreply@anthropic\.com\b)[\w.+-]+@(?!users\.noreply\.github\.com\b|[\w.-]*\.invalid\b|example\.(?:com|org|net)\b)[\w.-]+\.[a-z]{2,}\b/i;
-// 源码调用的函数名不是硬编码凭据值，函数实参与字符串字面量仍须完整检查。
+// 只对明确结束、无参数或只传标识符的简单调用忽略函数名，不能掩盖字面量实参或续行。
 const sourceCodeFunctionCallAssignment =
-	/^([ \t]*(?:const|let|var)[ \t]+)(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)([ \t]*=[ \t]*(?:await[ \t]+)?[a-z_$][\w$]*[ \t]*\()/gim;
+	/^([ \t]*(?:const|let|var)[ \t]+)(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)([ \t]*=[ \t]*(?:await[ \t]+)?[a-z_$][\w$]*[ \t]*\([ \t]*(?:[a-z_$][\w$]*)?[ \t]*\)[ \t]*;)/gim;
 const publicCommitIdentityHeader =
 	/<[^<>\s@]+@(?:users\.noreply\.github\.com|example\.(?:com|org|net)|[\w.-]+\.invalid)> \d+ [+-]\d{4}$/i;
 
@@ -187,14 +187,58 @@ function findLineHeuristicRule(
 
 interface HeuristicScanResult {
 	multiLineHits: Array<{ line: number; ruleId: PublicationCheckRuleId; matchedText: string }>;
-	singleLineHits: Array<{ line: number; rawLine: string; ruleId: PublicationCheckRuleId }>;
+	singleLineHits: Array<{ line: number; rawLine: string; ruleId: PublicationCheckRuleId; reusable: boolean }>;
+}
+
+// 正则只需匹配凭据前缀即可拦截。允许复用时则须能确认值在本行结束，不能只比较首行。
+function credentialEndsOnLine(
+	match: RegExpExecArray,
+	ruleId: PublicationCheckRuleId,
+	lineStart: number,
+	sourceCode: boolean,
+): boolean {
+	// 对超长行不做无界的前缀回扫。无法确认语境时宁可不豁免。
+	if (match.index - lineStart > 1024) return false;
+	const prefix = match.input.slice(lineStart, match.index);
+	let tail = match.input.slice(match.index + match[0].length);
+	const url = ruleId === "url_with_userinfo";
+	const header = /^Bearer\s/i.test(match[0]);
+	if (url && (!/^[\w.-]+/.test(tail) || match[0].includes("$"))) return false;
+	// 只认直接赋值中的请求头与网址，不把数组元素、拼接片段或函数实参当作独立值。
+	const quote =
+		match[1] ?? (url || header ? /[:=][ \t]*(["'`])(?:Authorization:[ \t]*)?$/i.exec(prefix)?.[1] : undefined);
+	if (/"""|'''/u.test(prefix) || (prefix.includes("`") && quote !== "`")) return false;
+	if (quote) {
+		// 值可能含空格或填充符。遇转义、换行或无法确认的引号时保守拦截。
+		const closing = tail.search(/["'`$\\\r\n\u2028\u2029]/);
+		if (match[0].endsWith("\\") || closing < 0 || tail[closing] !== quote) return false;
+		tail = tail.slice(closing + 1);
+		// 分隔符后必须确实结束本行，不能跟随拼接、取属性或复合赋值。
+		if (/^[ \t]*[)}\]]*[,;][ \t]*(?:\r?\n|$)/.test(tail)) return true;
+		if (/^[ \t\r\n]*$/.test(tail)) return true;
+	} else if (url) {
+		// 注释中的完整示例网址可保留，缺主机、续行或表达式均不作此豁免。
+		return /^\s*\/\//.test(prefix) && /^[\w.-]+(?::\d+)?(?:\/[^\s\\+"'`]*)?[ \t]*(?:\r?\n|$)/.test(tail);
+	} else if (sourceCode && !header && /^[ \t]*(?:const|let|var)[ \t]+$/.test(prefix)) {
+		// 仅允许逐字保留已结束的简单调用，例如读取成员、多个参数或链式编码。新增行仍完整检查。
+		return /^\([\w$., \t]*\)(?:\.\w+\((?:"\w+"|'\w+')?\))*;[ \t]*(?:\r?\n|$)/.test(tail);
+	}
+	// 重叠扫描还会从 access-token 或 auth-token 的 token 处命中。
+	const indent = /^([ \t]*)(?:access-|auth-)?$/i.exec(prefix)?.[1];
+	if (header || url || indent === undefined) return false;
+	if (/^[ \t\r\n]*$/.test(tail)) return true;
+	// 只承认同级或外层的明确 YAML 键，不能把 Base64 的填充或纯量中的冒号当作新键。
+	if (sourceCode || !/^[\w-]+[ \t]*:[ \t]+/.test(match[0])) return false;
+	const nextKey = /^[ \t]*\r?\n(?:[ \t]*\r?\n)*([ \t]*)[\w.-]+[ \t]*:[ \t]+\S/.exec(tail);
+	return nextKey !== null && indent.startsWith(nextKey[1] ?? "");
 }
 
 function scanHeuristicMatches(text: string, sourceCode: boolean): HeuristicScanResult {
 	const content = sourceCode ? text.replace(sourceCodeFunctionCallAssignment, "$1$2") : text;
 	const multiLineHits: Array<{ line: number; ruleId: PublicationCheckRuleId; matchedText: string }> = [];
 	const seenMultiLineKeys = new Set<string>();
-	const multiLineRegexes: Array<{ regex: RegExp; target: string; ruleId: PublicationCheckRuleId }> = [
+	const incompleteLines = new Set<number>();
+	const credentialRules: Array<{ regex: RegExp; target: string; ruleId: PublicationCheckRuleId }> = [
 		{
 			regex: new RegExp(credentialAssignment.source, "gi"),
 			target: content,
@@ -205,40 +249,48 @@ function scanHeuristicMatches(text: string, sourceCode: boolean): HeuristicScanR
 			target: content,
 			ruleId: "credential_assignment_or_bearer",
 		},
+		{ regex: new RegExp(urlWithUserinfo.source, "gi"), target: content, ruleId: "url_with_userinfo" },
 	];
 	if (!sourceCode) {
-		multiLineRegexes.push({
+		credentialRules.push({
 			regex: new RegExp(nonCodeCredentialAssignment.source, "gi"),
 			target: text,
 			ruleId: "credential_assignment_or_bearer",
 		});
 	}
-	for (const { regex, target, ruleId } of multiLineRegexes) {
+	for (const { regex, target, ruleId } of credentialRules) {
 		// 使用 lastIndex = match.index + 1 重叠推进，杜绝同规则内部前序单行匹配吞噬紧邻跨行凭据。
+		let line = 1;
+		let lineStart = 0;
+		let newline = target.indexOf("\n");
 		let match = regex.exec(target);
 		while (match !== null) {
+			while (newline >= 0 && newline < match.index) {
+				line++;
+				lineStart = newline + 1;
+				newline = target.indexOf("\n", lineStart);
+			}
 			if (match[0].includes("\n")) {
-				const line = lineNumberAtIndex(target, match.index);
 				const key = `${line}:${ruleId}:${match[0]}`;
 				if (!seenMultiLineKeys.has(key)) {
 					seenMultiLineKeys.add(key);
 					multiLineHits.push({ line, ruleId, matchedText: match[0] });
-					if (multiLineHits.length >= MAX_DIAGNOSTICS) break;
 				}
+			} else if (!incompleteLines.has(line) && !credentialEndsOnLine(match, ruleId, lineStart, sourceCode)) {
+				incompleteLines.add(line);
 			}
 			regex.lastIndex = match.index + 1;
 			match = regex.exec(target);
 		}
-		if (multiLineHits.length >= MAX_DIAGNOSTICS) break;
 	}
 	const rawLines = text.split("\n");
 	const contentLines = content.split("\n");
-	const singleLineHits: Array<{ line: number; rawLine: string; ruleId: PublicationCheckRuleId }> = [];
+	const singleLineHits: HeuristicScanResult["singleLineHits"] = [];
 	for (let index = 0; index < rawLines.length; index++) {
 		const rawLine = rawLines[index] ?? "";
 		const processedLine = contentLines[index] ?? rawLine;
 		const ruleId = findLineHeuristicRule(rawLine, processedLine, sourceCode);
-		if (ruleId) singleLineHits.push({ line: index + 1, rawLine, ruleId });
+		if (ruleId) singleLineHits.push({ line: index + 1, rawLine, ruleId, reusable: !incompleteLines.has(index + 1) });
 	}
 	return { multiLineHits, singleLineHits };
 }
@@ -326,7 +378,7 @@ async function collectPrivateRemoteSecrets(repoPath: string): Promise<string[]> 
 	return secrets;
 }
 
-// 仅在固定公开基线同路径同模式文件中逐行原样保留且出现次数不增时复用存量启发式命中行。
+// 存量标记描述命中行是否已公开。凭据不完整时，即使首行已公开也必须拦截。
 function collectUnexemptedHeuristicDiagnostics(options: {
 	beforeText: string | null;
 	afterScan: HeuristicScanResult;
@@ -336,42 +388,47 @@ function collectUnexemptedHeuristicDiagnostics(options: {
 	path: string;
 }): PublicationCheckDiagnostic[] {
 	const { beforeText, afterScan, sourceCode, commit, field, path } = options;
-	const baselineLineCounts = new Map<string, number>();
-	if (beforeText !== null) {
-		const beforeScan = scanHeuristicMatches(beforeText, sourceCode);
-		for (const hit of beforeScan.singleLineHits) {
-			baselineLineCounts.set(hit.rawLine, (baselineLineCounts.get(hit.rawLine) ?? 0) + 1);
-		}
+	const before = beforeText === null ? null : scanHeuristicMatches(beforeText, sourceCode);
+	const baselineLines = new Map<string, { total: number; reusable: number }>();
+	for (const hit of before?.singleLineHits ?? []) {
+		const counts = baselineLines.get(hit.rawLine) ?? { total: 0, reusable: 0 };
+		counts.total++;
+		if (hit.reusable) counts.reusable++;
+		baselineLines.set(hit.rawLine, counts);
+	}
+	const baselineMatches = new Map<string, number>();
+	for (const hit of before?.multiLineHits ?? []) {
+		baselineMatches.set(hit.matchedText, (baselineMatches.get(hit.matchedText) ?? 0) + 1);
 	}
 	const diagnostics: PublicationCheckDiagnostic[] = [];
-	// 跨行匹配按精准命中片段核对是否原样存在于基线，优先报告新增跨行凭据。
-	const sortedMultiLineHits = [...afterScan.multiLineHits]
-		.map((hit) => ({
-			...hit,
-			preexistingOnBase: beforeText?.includes(hit.matchedText) ?? false,
-		}))
-		.sort((left, right) => Number(left.preexistingOnBase) - Number(right.preexistingOnBase));
-	for (const hit of sortedMultiLineHits) {
+	for (const hit of afterScan.multiLineHits) {
+		const available = baselineMatches.get(hit.matchedText) ?? 0;
+		if (available > 0) baselineMatches.set(hit.matchedText, available - 1);
 		diagnostics.push({
 			commit,
 			field,
 			path,
 			line: hit.line,
 			ruleId: hit.ruleId,
-			preexistingOnBase: hit.preexistingOnBase,
+			preexistingOnBase: available > 0,
 		});
-		if (diagnostics.length >= MAX_DIAGNOSTICS) return diagnostics;
 	}
 	for (const hit of afterScan.singleLineHits) {
-		const available = baselineLineCounts.get(hit.rawLine);
-		if (available && available > 0) {
-			baselineLineCounts.set(hit.rawLine, available - 1);
-			continue;
+		const counts = baselineLines.get(hit.rawLine);
+		const preexistingOnBase = Boolean(counts && counts.total > 0);
+		if (counts && counts.total > 0) {
+			counts.total--;
+			if (hit.reusable && counts.reusable > 0) {
+				counts.reusable--;
+				continue;
+			}
 		}
-		diagnostics.push({ commit, field, path, line: hit.line, ruleId: hit.ruleId, preexistingOnBase: false });
-		if (diagnostics.length >= MAX_DIAGNOSTICS) return diagnostics;
+		diagnostics.push({ commit, field, path, line: hit.line, ruleId: hit.ruleId, preexistingOnBase });
 	}
-	return diagnostics;
+	// 先区分新增与存量再截断，避免文件开头的大量存量命中掩盖后续新增内容。
+	return diagnostics
+		.sort((left, right) => Number(left.preexistingOnBase) - Number(right.preexistingOnBase))
+		.slice(0, MAX_DIAGNOSTICS);
 }
 
 async function readTrustedBaselineBlobText(

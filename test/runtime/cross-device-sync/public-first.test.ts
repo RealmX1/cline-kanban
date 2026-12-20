@@ -12,6 +12,7 @@ import {
 import { PublicMainConfirmations, publicationApprovalMode } from "../../../src/cross-device-sync/publication-approval";
 import {
 	inspectLocalPublicationCandidate,
+	inspectPublication,
 	inspectStagedPublication,
 	PublicationCheckError,
 } from "../../../src/cross-device-sync/publication-check";
@@ -585,6 +586,135 @@ describe("Public-first v1", () => {
 			ruleId: "private_key_or_token_prefix",
 			preexistingOnBase: false,
 		});
+	}, 30000);
+	it.each([
+		["字符串续行", "ts", "const password", ' = "demo\\\n', '";'],
+		["未闭合引号", "yaml", "password", ': "demo\n  ', '"'],
+		["转义引号", "ts", "const password", ' = "demo\\"\\\n', '";'],
+		["值在下一行", "ts", "const password", ' =\n  "', '";'],
+		["行尾拼接", "ts", "const password", ' = "demo" +\n  "', '";'],
+		["下一行拼接", "ts", "const password", ' = "demo"\n  + "', '";'],
+		["无引号续行", "properties", "password", "=demoValue\\\n  ", ""],
+		["折叠纯量", "yaml", "password", ": demoValue\n  ", ""],
+		["同一行第二处赋值", "ts", "const password", ' = "demo"; const secret' + ' = "demo\\\n', '";'],
+		["Bearer 拼接", "ts", "const header", ' = "Bearer ' + 'demoValue" +\n  "', '";'],
+		["前缀相邻字面量", "py", "connect(password", '="demoValue"\n  f"', '")'],
+		["宏拼接", "cpp", "password", ' = "demoValue"\n PREFIX "', '";'],
+		["混合引号", "sh", "password", '=demoValue"\n', '"'],
+		["Bearer 请求头续行", "ts", "const header", " = `Authorization: Bearer " + "demoValue\n", "`;"],
+		["Bearer 括号后拼接", "ts", "const header", ' = (\n"Bearer ' + 'demoValue"\n) + "', '";'],
+		["复合赋值", "ts", "let password", ' = "demo"; password +=\n  "', '";'],
+		["带用户信息的网址续行", "ts", "const header", ' = "https://user:demo' + '@" +\n  "', '";'],
+		["数组拼接", "ts", "const header", ' = ["Bearer ' + 'demoValue",\n "', '"].join("");'],
+		["网址缺主机", "ts", "const header", ' = ["https://user:demo' + '@",\n "', '"].join("");'],
+		["带填充符的续行", "txt", "secret", "=demoValue\n", "=="],
+		["无空格冒号续行", "yaml", "    password", ": demoValue\n  v2:", ","],
+		["外层模板续行", "ts", "const payload", " = `password" + '="demoValue";\n', "`;"],
+	])(
+		"凭据的%s不能借首行未变获得豁免",
+		async (_, extension, key, opening, closing) => {
+			const { a } = await setup();
+			const file = `example.${extension}`;
+			const content = (value: string) => `${key}${opening}${value}${closing}\n`;
+			const base = commit(a, file, content("Placeholder"));
+			const replacement = "ChangedFixtureValue";
+			writeFileSync(join(a.repositoryPath, file), content(replacement));
+			a.runGit(["add", file]);
+
+			const checkBlocked = async (check: Promise<unknown>, field: string, commit?: string) => {
+				const error = await check.catch((cause: unknown) => cause);
+				expect(error).toBeInstanceOf(PublicationCheckError);
+				if (!(error instanceof PublicationCheckError)) throw new Error("预检未拦截续行");
+				expect(error.diagnostics[0]).toMatchObject({
+					commit,
+					field,
+					path: file,
+					line: opening.startsWith(" = (") ? 2 : 1,
+					ruleId: opening.includes("https://") ? "url_with_userinfo" : "credential_assignment_or_bearer",
+				});
+				const report = error.message + JSON.stringify(error.diagnostics);
+				expect(report).not.toContain(replacement);
+				expect(report).not.toContain("demo");
+			};
+			await checkBlocked(inspectStagedPublication(a.repositoryPath, { base }), "staged_blob");
+			const candidate = commit(a, file, content(replacement));
+			await checkBlocked(inspectPublication(a.repositoryPath, base, candidate), "blob", candidate);
+		},
+		30000,
+	);
+	it("完整的存量凭据示例行仍可复用，修改无关行不影响暂存与区间检查", async () => {
+		const { a } = await setup();
+		const file = "example.ts";
+		const example = [
+			["const password", '"sampleValue";'].join(" = "),
+			["const secret", '"replace me";'].join(" = "),
+			['const header = "Authorization: Bearer', 'demoValue==";'].join(" "),
+			["const token", "extractSessionTokenFromCookie(req.headers.cookie);"].join(" = "),
+			["const accessToken", "detectComposerToken(value, cursorIndex);"].join(" = "),
+			["const authToken", 'randomBytes(32).toString("hex");'].join(" = "),
+		].join("\n");
+		const base = commit(a, file, `${example}\n`);
+		const edited = `${example}\nexport const unrelated = 42;\n`;
+		writeFileSync(join(a.repositoryPath, file), edited);
+		a.runGit(["add", file]);
+		await expect(inspectStagedPublication(a.repositoryPath, { base })).resolves.toMatchObject({ checkedFiles: 1 });
+		const candidate = commit(a, file, edited);
+		await expect(inspectPublication(a.repositoryPath, base, candidate)).resolves.toEqual([candidate]);
+	}, 30000);
+	it("同级配置键能终止完整凭据，连字符键的重叠匹配不误拦", async () => {
+		const { a } = await setup();
+		const file = "example.yaml";
+		const existing = ["  access-token", "demoValue"].join(": ");
+		const base = commit(a, file, `config:\n${existing}\n  host: old\n`);
+		const candidate = commit(a, file, `config:\n${existing}\n  host: new\n`);
+		await expect(inspectPublication(a.repositoryPath, base, candidate)).resolves.toEqual([candidate]);
+	}, 30000);
+	it.each([
+		["前向拼接", 'value +\n  "Bearer ' + 'demoValue";'],
+		["插值", ["`Bearer ", "demoValue$", "{value}`;"].join("")],
+	])(
+		"不能豁免依赖上一行的%s",
+		async (_, expression) => {
+			const { a } = await setup();
+			const file = "header.ts";
+			const content = (value: string) => `const value = "${value}";\nconst header = ${expression}\n`;
+			const base = commit(a, file, content("placeholder"));
+			const candidate = commit(a, file, content("ChangedFixtureValue"));
+			await expect(inspectPublication(a.repositoryPath, base, candidate)).rejects.toMatchObject({
+				code: "PUBLICATION_CHECK_BLOCKED",
+			});
+		},
+		30000,
+	);
+	it("调用中新增字面量实参仍拦截，诊断优先报告新增凭据并标记未改的存量行", async () => {
+		const { a } = await setup();
+		const file = "example.ts";
+		const existing = ["const password", '"demo" +\n "placeholder";'].join(" = ");
+		const base = commit(a, file, existing);
+		const added = ["const secret", 'decodeSecret("FixtureArgument");'].join(" = ");
+		const edited = `${existing}\n${added}\n`;
+		writeFileSync(join(a.repositoryPath, file), edited);
+		a.runGit(["add", file]);
+		const diagnostics = [
+			{ line: 3, preexistingOnBase: false },
+			{ line: 1, preexistingOnBase: true },
+		];
+		await expect(inspectStagedPublication(a.repositoryPath, { base })).rejects.toMatchObject({ diagnostics });
+		const candidate = commit(a, file, edited);
+		await expect(inspectPublication(a.repositoryPath, base, candidate)).rejects.toMatchObject({ diagnostics });
+	}, 30000);
+	it("跨行诊断先区分新增与存量再截断，同一命中复制后不能再标作存量", async () => {
+		const { a } = await setup();
+		const file = "config.txt";
+		const example = ["password", '  "demoValue"'].join(":\n");
+		const lines = Array.from({ length: 20 }, () => example);
+		const base = commit(a, file, lines.join("\n"));
+		const candidate = commit(a, file, [...lines, example].join("\n"));
+		const error = await inspectPublication(a.repositoryPath, base, candidate).catch((cause: unknown) => cause);
+		if (!(error instanceof PublicationCheckError)) throw new Error("预检未拦截复制");
+		expect(error.diagnostics).toHaveLength(20);
+		expect(error.diagnostics[0]).toMatchObject({ line: 41, preexistingOnBase: false });
+		expect(error.diagnostics[1]).toMatchObject({ line: 1, preexistingOnBase: true });
 	}, 30000);
 	it("允许删除固定基线既有内部路径，但拦截新增后再删；prepare 被拦时不前移 HEAD 且归因到真实提交", async () => {
 		const { a, b } = await setup();
