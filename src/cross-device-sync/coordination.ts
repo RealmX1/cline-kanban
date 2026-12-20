@@ -22,6 +22,7 @@ import {
 } from "../workspace/git-private-backup-mirror";
 import { runGit } from "../workspace/git-utils";
 import { readCrossDeviceSyncConfig } from "./config";
+import { configValues, remoteKey, verifyExpectedRepository } from "./configuration-policy";
 import { createNonInteractiveGitEnv, isAncestor, isConcurrentRefUpdateRejection, readRefOid } from "./git-refs";
 import { publicDestination, publicGitEnv, publicMainRef, requirePublicCommitIfEnabled } from "./public-first";
 
@@ -86,8 +87,9 @@ export function hasCoordinationUrlRewrite(rules: string, fetchUrl: string, pushU
 }
 
 /** 只读核对地址，用于只展示缓存的命令。发起网络操作前还必须重新核验私有可见性。 */
-export async function coordinationEndpoint(repoPath: string) {
+export async function coordinationEndpoint(repoPath: string, candidate?: string) {
 	const config = await readCrossDeviceSyncConfig(repoPath);
+	if (candidate) config.coordinationRemote = candidate;
 	if (!config.coordinationRemote) {
 		throw new CoordinationUnavailableError("not_configured", "未配置 kanban.crossDeviceSync.coordinationRemote");
 	}
@@ -140,6 +142,12 @@ async function verifyCoordinationRemote(
 	const { remote, fetchUrl, pushUrl, pushUrls } = endpoint ?? (await coordinationEndpoint(repoPath));
 	let inspection: GitBackupRemoteVisibilityInspection;
 	try {
+		if (
+			(await verifyExpectedRepository(repoPath, remote, fetchUrl)) &&
+			JSON.stringify(await configValues(repoPath, remoteKey)) !== JSON.stringify([remote])
+		) {
+			throw new Error("协调仓配置已变化或存在多值");
+		}
 		inspection = await inspectGitBackupRemoteVisibility({ repoPath, remote });
 		if (JSON.stringify(pushUrls) !== JSON.stringify(inspection.resolvedPushUrls))
 			throw new Error("协调仓核验时地址已变更");

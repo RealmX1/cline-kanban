@@ -80,8 +80,14 @@ function readSyncTaskOperands(argv: readonly string[]): string[] {
 export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv): number {
 	const runtimeCommandIndex = argv.indexOf("runtime");
 	let fallback = isTaskIndexingSupportTriageInvocation(argv) ? 240_000 : DEFAULT_CLI_HARD_TIMEOUT_MS;
+
 	if (argv.includes("cross-device-sync")) {
 		const [command, subcommand, mode] = readSyncTaskOperands(argv);
+		if (
+			command === "cross-device-sync" &&
+			(subcommand === "configuration-recheck" || (subcommand === "configuration-status" && argv.includes("--probe")))
+		)
+			fallback = 240_000;
 		if (command === "cross-device-sync" && subcommand === "sync-task") {
 			fallback = mode === "publish" ? 24 * 60 * 60_000 + 600_000 : 300_000;
 		}
@@ -113,6 +119,8 @@ export function resolveCliTrpcTimeoutMs(argv: readonly string[] = process.argv):
 }
 
 function isTaskIndexingSupportTriageInvocation(argv: readonly string[]): boolean {
+	const [command, subcommand] = readSyncTaskOperands(argv);
+	if (command === "cross-device-sync" && subcommand === "configuration-triage") return true;
 	const index = argv.indexOf("support");
 	return index >= 0 && argv[index + 1] === "triage-incoming-work-item";
 }

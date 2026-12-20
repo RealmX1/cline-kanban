@@ -11,13 +11,18 @@ import {
 	authorizedUnretainableSessionHandoverSchema,
 } from "../core/api-contract";
 import { getRuntimeFetch } from "../core/runtime-endpoint";
+import { inspectRequirements } from "../cross-device-sync/configuration-requirements";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
 	liveRuntimeAcceptsPlannedHandoverRestartWithAuthorizedUnretainableSessions,
 	plannedRedeploymentHandoverDispatch,
 } from "../server/authorized-unretainable-session-handover";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
-import { loadPersistedWorkspaceSessionsById, readRegisteredWorkspaceRawSnapshot } from "../state/workspace-state";
+import {
+	loadPersistedWorkspaceSessionsById,
+	readRegisteredWorkspaceRawSnapshot,
+	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
+} from "../state/workspace-state";
 import { assertTaskClosureStorageProtocolCompatibleWithDistribution } from "../task-closure/task-closure-storage-protocol-compatibility";
 import {
 	readProcessIdentity,
@@ -1895,6 +1900,15 @@ export async function executeStandardLocalRedeploymentStage(
 				.candidateDistributionSha256 !== manifest.candidateDistributionSha256
 		)
 			throw new Error("候选产物变化");
+		await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(manifest.workspaceId)
+			.then(async (target) => {
+				if (target && target.workspaceId === manifest.workspaceId)
+					await writeLocalRedeploymentJson(join(directory, "configuration-preflight.json"), {
+						candidate: manifest.candidateSourceCommit,
+						...(await inspectRequirements(target.repoPath, false)),
+					});
+			})
+			.catch(() => undefined);
 		if (
 			!request.versionedRelease &&
 			(usesBackgroundSourceValidation(request) || requiresPackagedBrowserAcceptanceGate)
