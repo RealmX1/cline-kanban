@@ -33,13 +33,17 @@ export function resolveValidationDependencySource(sourceRepositoryPath: string, 
 	return existsSync(join(mainCheckout, "node_modules")) ? mainCheckout : sourceRepositoryPath;
 }
 
-/** 列车与交回前检查使用同一依赖来源，均不挂接 dist 或测试输出。 */
+/** 默认使用列车依赖。交回隔离复验显式沿用被测任务安装，均不挂接 dist 或测试输出。 */
 export function linkValidationDependencies(
 	sourceRepositoryPath: string,
 	gitCommonDirectory: string,
 	worktreePath: string,
+	source: "train" | "task" = "train",
 ): void {
-	const dependencySourceRepo = resolveValidationDependencySource(sourceRepositoryPath, gitCommonDirectory);
+	const dependencySourceRepo =
+		source === "task"
+			? sourceRepositoryPath
+			: resolveValidationDependencySource(sourceRepositoryPath, gitCommonDirectory);
 	ensureValidDependencySymlink(dependencySourceRepo, worktreePath, "node_modules");
 	ensureValidDependencySymlink(dependencySourceRepo, worktreePath, join("web-ui", "node_modules"));
 }
@@ -49,6 +53,7 @@ export function createTemporaryValidationWorktree(
 	sourceRepositoryPath: string,
 	gitCommonDirectory: string,
 	commitSha: string,
+	source: "train" | "task" = "train",
 ) {
 	// 诊断用例拒绝在系统临时目录中创建证据。沿用列车同级测试目录，并为 canary 展开路径别名。
 	const parent = join(
@@ -76,7 +81,7 @@ export function createTemporaryValidationWorktree(
 	};
 	try {
 		runGit(sourceRepositoryPath, ["worktree", "add", "--detach", path, commitSha]);
-		linkValidationDependencies(sourceRepositoryPath, gitCommonDirectory, path);
+		linkValidationDependencies(sourceRepositoryPath, gitCommonDirectory, path, source);
 		return { path, remove };
 	} catch (error) {
 		remove();

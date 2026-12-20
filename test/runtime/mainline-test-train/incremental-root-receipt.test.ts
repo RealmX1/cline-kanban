@@ -268,7 +268,7 @@ describe.skipIf(isRvfReviewerSession(process.env))("交回前的根测试共享�
 		expect(output).not.toContain("已签发整树共享验证收据");
 	});
 	it("补齐已失败 Web 后的根分段仍先跑打包态，默认根测试在隔离树执行", async () => {
-		const f = createFixture();
+		const f = createFixture(true);
 		const { status, output } = await f.check("capture", { RESUME_WEB: "1" });
 		expect(status, output).toBe(0);
 		expect(f.events().map((event) => event.split("|")[0])).toEqual(["collect", "packaged", "default", "collect"]);

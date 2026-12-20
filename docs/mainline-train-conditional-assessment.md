@@ -25,7 +25,7 @@
 执行 `npm run sync:plan-validation -- --base-ref main --json`。面向程序直接调用 `node --import tsx scripts/plan-base-branch-sync-validation.ts --base-ref main --json`。读取结果前先检查退出码。
 
 - `failureAssessment` 是最近本机失败的诊断，缺失为 null。模型文本只供阅读，不能作为命令、资格或授权。时间到期前也可能已撤销。
-- `validationPlan` 是唯一可执行文档，维持 v1。`--write-plan` 只会写入它。显式红灯覆盖仍要求严格的 0/2 健康证据。
+- `validationPlan` 是唯一可执行文档，默认维持 v1。`--write-plan` 只会写入它。显式红灯覆盖仍要求严格的 0/2 健康证据。
 - `conditionalValidationPreview` 是外部联调样例，无 commands，禁止当作执行计划。仅在私有协调仓在线核验同平台、同基线、同环境的有效建议后输出。候选须洁净、范围明确且与失败不相交。强制全量、高风险、语义冲突、平台缺口、范围未知均阻断。未启用新门禁之前，即使预览存在，交回也按原计划执行。
 - 单次中断不关闭快路径。落后水位仅因超过了时间门槛，在祖先关系完整且生产者健康时继续补验。列车停摆后若独立全量也缺少 Python 或 tmux，返回 `route=waiting_for_environment`、`validationPlan=null`、`missingTools`、`retryAfterMs`（建议重试的 Unix 毫秒时间点），退出码 2，不写计划。必须在重新规划成功后使用新文件，禁止沿用历史输出。Node ABI 预检失败则直接退出 2，诊断见 stderr。
 
@@ -75,6 +75,31 @@
 
 collect 保留命令退出码，末行 JSON 输出原件 digest、判定、原因和 trackingMarker。诊断原件位于当前工作树绝对 git-dir 的 handback-assessments 目录。联调时把标记精确关联至一张不同于当前任务的本机活跃修复卡的描述或原始需求，复用同问题已有卡。无授权时不得自行派修。复核按工作树真实路径匹配唯一登记的任务，拒绝本卡自跟踪。复核使用列车的 Stop、搁置、执行列与迁出围栏检查。排队回执不代表已送达。未查到唯一责任卡时保持待补证。
 
-recheck 的退出码 0 表示当前检查严格通过或条件预览成立，须分别读取 disposition 和 decision。两种结果均不授权发布。两类来源分别要求 `train_conditional_acceptance_v1` 与 `candidate_failure_acceptance_v1`。同时出现时两端均须满足。时限自采证开始最长 24 小时，并受原列车决定更早的失效时间限制。重新执行 recheck 不续期。补证仍使用打包态隔离、资源闸门和 canary 双重核对，复合命令中断时原件保留信号退出码，补齐后另按首次真实质量失败判定。候选预览只在生成它的本地工作树复核，不上传私有数据。
+recheck 的退出码 0 表示当前检查严格通过或条件预览成立，须分别读取 disposition 和 decision。两种结果均不授权发布。两类来源分别要求 `train_conditional_acceptance_v1` 与 `candidate_failure_acceptance_v1`。同时出现时两端均须满足。时限自采证开始最长 24 小时，并受原列车决定更早的失效时间限制。重新执行 recheck 不续期。只有纯中断才能直接重采。原件已有真实失败时，补证若再次中断则保留事实，停止条件采纳，不能重复抽样。补证仍使用打包态隔离、资源闸门和 canary 双重核对，复合命令中断时原件保留信号退出码，补齐后另按首次真实质量失败判定。候选预览只在生成它的本地工作树复核，不上传私有数据。
 
 my-ai-setup 后续须在验证开始前完成能力协商，保留原始非零回执，先于 argv 筛选核对同候选的所有失败，并绑定实际操作、历史验证原件摘要和当前授权。新旧执行器不能混用条件决定。落地锁内和 Public-first 确认后须重新核验同一决定及固定区间。项目侧发布检查拒绝所有 previewOnly 结果，当前 CLI 不提供条件发布开关。独立的公开内容检查、用户改口检查、发布授权和远端 CAS 仍然生效。
+
+## 任务验证资格与主线前进
+
+Public-first 的新计划单独协商 `task_validation_reuse_v1`。只处理严格成功和首次验证范围。它不包含两项失败例外。没有协商的调用继续使用上面的 v1，已进入 v2 的操作不得因缺证、执行失败或未知能力改用 v1。未通过执行器联合验收前不在已安装技能启用。
+
+| 依据 | 当前计划 |
+| --- | --- |
+| 列车可接收且平台覆盖 | 跑固定基线上的 `check:task`，契约命中时补齐护栏。高扇出表继续分配测试预算和保护失败评估。只有 handbackReviewPathGlobs 提示考虑全量 |
+| 已采纳且对应候选的独立审核建议 | 交回前全量。主 Agent 在原决策点核实，可依证据驳回并在审核记录保留理由。缺席、迟到、无行动项分开留在审核记录。未采纳则不传，不等补席。已采纳且尚未履行的旧裁决须重核后更新或撤回 |
+| 用户要求当前树全量、当前语义高危、平台缺口、无生产者、未解决红灯或状态损坏 | 保留各自的硬约束，全量不能补齐未覆盖的平台或授权 |
+| 曾严格通过，主线前进或 CAS 抢先 | 重新整合、复核后跑新树相关检查。保留语义复核要求的专项。再补两侧共同影响的预算溢出测试，自动补跑上限沿用集成测试预算（20 个）。其余数量和未知影响原因列入 remainingImpact，整合后的实际全量归主线列车，不能据此声称零交集 |
+| 已加载的生产者暂时停摆或环境故障，且无已知失败、平台或完整性缺口 | 首次仍需全量。已验证的同一任务版本可沿用，postHandback 为 train_on_recovery，恢复后须补验整合树 |
+| 任务内容或提交链变化、人工解冲突、策略或关键验证环境变化、缺必要 Web 覆盖 | 原证明不再承担前置全量，按当前风险重判。主线与任务改到同一普通文件不同段时，以 Git 内置只读三方合并精确重放，冲突或无法重放时不沿用 |
+| 新失败、纯中断、证据缺口或撤销 | 本协议不生成放行结果。执行器先分别处理质量失败、可重试中断、补证或撤销，不得通过换参数、操作或清空上下文抹除原始非零 |
+
+### 执行器接口
+
+1. 启动前分别用项目规划器的 `--capabilities` 和实例绑定 CLI 的 `cross-device-sync handback-validation --capabilities` 查能力。执行器自身也须支持该能力。三方不齐时新操作沿用严格入口。诊断、预览和异机冷对照都不能提供验证回执。
+2. 执行器先核验跨操作失败历史、进程组、当前用户要求、实际覆盖、命令及环境指纹、日志和证据归属。用任务绝对 git-dir 下的 `base-branch-sync/durable-operations/<operationId>/handback/` 保存上下文。按文件原始字节 SHA-256 命名 `<摘要>.json`，原子更新 `current.json` 为对应摘要的 JSON 字符串。新失败、Stop、改口或不再适用时先撤销活动上下文，可追加 `<摘要>.revoked`。废弃历史资格追加 `<原计划摘要>.plan.revoked`。写入者和跨操作历史由执行器负责。
+3. 上下文为严格 JSON。必填字段为 `schemaVersion=1`、`capability=task_validation_reuse_v1`、`operationId`、`taskId`、`base`、`candidate`、`tree`、`history`。三个 Git 标识使用完整 SHA。history 只有 clear 进入规划，failed、interrupted、unknown、revoked 须先处理。可选 `review={candidate,reason}` 只传主 Agent 采纳的本候选具体前置理由，最长 500 字，不传原报告。只吸收的操作不适用。
+4. 规划器加 `--base-ref main --handback-context <操作号>/<摘要>`。成功后唯一可执行文档仍为 validationPlan，保留 candidateBinding、commands，版本为 2，必需能力为上述单项。validationScope 指当前应执行 full 或 affected，postHandback 指明列车分工，taskValidation 单列历史适用性。**执行器须执行当前计划并核实覆盖，即使历史适用性是 reuse。** 禁止将历史 coverage 并入当前树，禁止仅因主线前进中止重型命令。
+5. 保留原全量计划的原始字节为 `<原计划摘要>.plan.json`。跨操作沿用时传 `priorFull={operationId,planSha256,records:[{commandId,sha256}]}`，按原命令顺序指向原操作 `commands/<commandId>/current-tree-validation.json` 与对应 command.json。仅接受本仓标准完整检查命令和真实零退出。新候选须有已核实的 `integration={reviewedTree,tests}`，绑定本轮整合树，tests 为需要追加的仓内根或 Web 单测路径，无需追加时为空数组。同一候选原地恢复无需再次整合。发生吸收时父链只允许逐轮主线在前、上一候选在后的合并，补丁标识或干净合并本身不足。
+6. 执行器在验证前与临交回调用绑定 CLI 的 `cross-device-sync handback-validation --context <操作号>/<摘要>`，比对返回的 taskValidation 与计划，记录 assessmentSha256。实际公开交回还须向原 `sync-task publish` 传 `--task-validation <操作号>/<摘要>/<assessmentSha256>`。CLI 在锁外核对提交链，确认后锁内复核区间、环境、原件和撤销。远端已包含候选时仅核实原交回事实，无需复活旧资格。此参数只增加拒绝条件，不替代当前验证、授权、用户改口、敏感信息、目标身份、远端 CAS 或确认。授权变化由执行器在等待期间同步使活动上下文失效。旧端不得省略该参数继续 v2。
+
+本协议的输出不能处理旧非零或签发条件交回、主线绿水位、部署凭证。失败证据继续使用独立的采证、补证和撤销协议。双来源失败必须分别核实，任何一项缺失都不能靠任务资格补齐。

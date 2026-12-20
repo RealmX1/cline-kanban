@@ -1954,9 +1954,11 @@ function parseCliOptions(argv: readonly string[]): {
 	return { mode, baseRef, jsonPlanOnly, maxPrecommitFiles };
 }
 
-async function main(): Promise<void> {
-	const cli = parseCliOptions(process.argv.slice(2));
-	const repositoryRootPath = resolveRepositoryRootDirectory();
+export function planChangedFiles(
+	repositoryRootPath: string,
+	changedFiles: readonly string[],
+	maxPrecommitFiles: number | null = null,
+) {
 	const webUiTsconfigPath = join(repositoryRootPath, "web-ui", "tsconfig.json");
 	const webUiSharedRuntimeDependencyGraph = existsSync(webUiTsconfigPath)
 		? resolveWebUiSharedRuntimeDependencyGraph(readFileSync(webUiTsconfigPath, "utf8"), repositoryRootPath)
@@ -1967,10 +1969,8 @@ async function main(): Promise<void> {
 		: undefined;
 	const policy = readMainlineTestTrainPolicy(repositoryRootPath);
 	const allIntegrationTestFiles = collectIntegrationTestFiles(repositoryRootPath);
-	const changedFilesResolution = resolveChangedFilesInWorktreeWithStatus(repositoryRootPath, cli.baseRef);
-	const changedFiles = changedFilesResolution.changedFiles;
 	const effectiveMaxPrecommitFiles = resolveMaxAffectedPrecommitFiles({
-		cliMaxPrecommitFiles: cli.maxPrecommitFiles,
+		cliMaxPrecommitFiles: maxPrecommitFiles,
 		policy,
 	});
 	const needsRootReverseGraph =
@@ -2005,7 +2005,7 @@ async function main(): Promise<void> {
 		}
 	}
 
-	const plan = analyzeAffectedChecksPlan({
+	return analyzeAffectedChecksPlan({
 		changedFiles,
 		webUiSharedRuntimeDependencyGraph,
 		webUiRuntimeDependencyGraph,
@@ -2016,8 +2016,15 @@ async function main(): Promise<void> {
 		allIntegrationTestFiles,
 		maxPrecommitFiles: effectiveMaxPrecommitFiles,
 	});
+}
 
+async function main(): Promise<void> {
+	const cli = parseCliOptions(process.argv.slice(2));
+	const repositoryRootPath = resolveRepositoryRootDirectory();
+	const changedFilesResolution = resolveChangedFilesInWorktreeWithStatus(repositoryRootPath, cli.baseRef);
+	const plan = planChangedFiles(repositoryRootPath, changedFilesResolution.changedFiles, cli.maxPrecommitFiles);
 	if (cli.jsonPlanOnly) {
+		if (changedFilesResolution.degraded) throw new Error("Git 影响范围不完整，无法生成交回计划");
 		process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
 		return;
 	}
@@ -2035,7 +2042,7 @@ async function main(): Promise<void> {
 	);
 	if (plan.highBlastRadiusMatches.length > 0) {
 		process.stdout.write(
-			`[check:task] ⚠ 命中高扇出路径：${plan.highBlastRadiusMatches.join(", ")}（落地主干前建议全量验证）\n`,
+			`[check:task] 高扇出路径影响测试选取：${plan.highBlastRadiusMatches.join(", ")}。交回范围由同步规划器判定。\n`,
 		);
 	}
 	if (plan.platformSpecificMatches.length > 0) {

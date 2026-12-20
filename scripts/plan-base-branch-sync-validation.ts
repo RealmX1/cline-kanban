@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -40,6 +40,7 @@ import {
 	probeNativeRuntimeAbiCompatibility,
 	resolveSiblingNpmPath,
 } from "../src/mainline-test-train/native-runtime-abi-guard";
+import { assessTaskValidation, TASK_VALIDATION_CAPABILITY } from "../src/mainline-test-train/task-validation-reuse";
 import {
 	readTrainFailureAssessment,
 	readTrainFailureExecution,
@@ -55,6 +56,7 @@ import {
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { runReadOnlyGit, writeJsonAtomically } from "../src/validation-cache/validation-cache-io";
 import { createTemporaryValidationWorktree } from "../src/validation-cache/validation-worktree";
+import { planChangedFiles } from "./run-affected-checks";
 
 interface PlannerCliArgs {
 	help: boolean;
@@ -70,10 +72,12 @@ interface PlannerCliArgs {
 	allowBootstrapTrigger: boolean;
 	json: boolean;
 	handbackScope?: boolean;
+	handbackContext?: string;
+	capabilities?: boolean;
 }
 
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/plan-base-branch-sync-validation.ts [--base-ref main] [--write-plan <path>] [--ledger <id>] [--npm-executable <path>] [--repair-incremental] [--force-non-incremental-full] [--require-full] [--high-semantic-conflict] [--allow-defer-when-train-red] [--allow-bootstrap-trigger] [--json] [--handback-scope]\n";
+	"用法：node --import tsx scripts/plan-base-branch-sync-validation.ts [--base-ref main] [--write-plan <path>] [--ledger <id>] [--npm-executable <path>] [--repair-incremental] [--force-non-incremental-full] [--require-full] [--high-semantic-conflict] [--allow-defer-when-train-red] [--allow-bootstrap-trigger] [--json] [--handback-scope | --handback-context <operationId/sha256>] 或单独 --capabilities\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const next = argv[index + 1]?.trim();
@@ -144,6 +148,15 @@ export function parsePlannerCliArgs(argv: readonly string[]): PlannerCliArgs {
 			parsed.allowDeferWhenTrainRed = true;
 		} else if (token === "--allow-bootstrap-trigger") {
 			parsed.allowBootstrapTrigger = true;
+		} else if (token === "--capabilities") {
+			parsed.capabilities = true;
+		} else if (token === "--handback-context" || token.startsWith("--handback-context=")) {
+			if (parsed.handbackContext) throw new Error("不能重复指定交回上下文");
+			parsed.handbackContext =
+				token === "--handback-context"
+					? requireNextValue(argv, index++, token)
+					: token.slice("--handback-context=".length).trim();
+			if (!parsed.handbackContext) throw new Error("交回上下文不能为空");
 		} else if (token === "--handback-scope") {
 			parsed.handbackScope = true;
 		} else if (token === "--json") {
@@ -152,6 +165,9 @@ export function parsePlannerCliArgs(argv: readonly string[]): PlannerCliArgs {
 			throw new Error(`未知或不支持的参数：${token}（如需查看用法请传 --help）`);
 		}
 	}
+	if (parsed.capabilities && argv.length !== 1) throw new Error("能力探测需单独运行");
+	if (parsed.handbackContext && (parsed.handbackScope || parsed.baseRef !== "main" || parsed.allowDeferWhenTrainRed))
+		throw new Error("交回资格仅适用于 main，不能同时申请失败例外或诊断");
 	return parsed;
 }
 
@@ -162,6 +178,7 @@ function createCleanGitEnv(): NodeJS.ProcessEnv {
 		cleaned[key] = value;
 	}
 	cleaned.GIT_OPTIONAL_LOCKS = "0";
+	cleaned.GIT_NO_REPLACE_OBJECTS = "1";
 	return cleaned;
 }
 
@@ -333,14 +350,13 @@ function enumerateWebTests(root: string, base: string, affected: AffectedChecksJ
 	const inputs = affected.webRelatedInputFiles;
 	const current = read(root, inputs);
 	if (affected.webTestMode === "full") return { ...current, affected: current.all };
-	if (affected.webTestMode === "skip") return { ...current, affected: [] };
 	if (!inputs.length) throw new Error("缺少 Web 相关输入");
 	const added = new Set(
 		runReadOnlyGit(root, ["diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", base, "HEAD"]).split("\0"),
 	);
 	const baselineInputs = baselineWebInputs(root, inputs, added);
 	if (!baselineInputs.length) return current;
-	const baseline = createTemporaryValidationWorktree(root, resolveGitCommonDirectory(root), base);
+	const baseline = createTemporaryValidationWorktree(root, resolveGitCommonDirectory(root), base, "task");
 	let previous: typeof current;
 	try {
 		previous = read(baseline.path, baselineInputs);
@@ -353,6 +369,10 @@ function enumerateWebTests(root: string, base: string, affected: AffectedChecksJ
 
 async function main(): Promise<void> {
 	const args = parsePlannerCliArgs(process.argv.slice(2));
+	if (args.capabilities) {
+		process.stdout.write(`${JSON.stringify({ capabilities: [TASK_VALIDATION_CAPABILITY] })}\n`);
+		return;
+	}
 	if (args.help) {
 		process.stdout.write(USAGE_TEXT);
 		return;
@@ -364,7 +384,7 @@ async function main(): Promise<void> {
 		process.exit(2);
 	}
 
-	const repoRoot = resolve(process.cwd());
+	const repoRoot = realpathSync(runReadOnlyGit(process.cwd(), ["rev-parse", "--show-toplevel"]).trimEnd());
 	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
 
 	let npmExecutablePath: string;
@@ -409,9 +429,11 @@ async function main(): Promise<void> {
 		if (!args.json || args.writePlanPath) throw new Error("--handback-scope 只用于 --json 诊断");
 		const base = snapshotBefore.fixedBaseCommitSha;
 		if (!base || snapshotBefore.dirtyPaths.length) scopeUnknown.push("dirty_or_missing_base");
-		else {
-			if (runReadOnlyGit(repoRoot, ["diff", "--no-renames", "--diff-filter=DT", "--name-only", base, "HEAD"]).trim())
-				scopeUnknown.push("deleted_or_type_changed_input");
+		else if (
+			runReadOnlyGit(repoRoot, ["diff", "--no-renames", "--diff-filter=DT", "--name-only", base, "HEAD"]).trim()
+		)
+			scopeUnknown.push("deleted_or_type_changed_input");
+		else if (affectedPlan.webTestMode !== "skip") {
 			try {
 				const inventory = enumerateWebTests(repoRoot, base, affectedPlan);
 				allWebTests = inventory.all;
@@ -541,7 +563,43 @@ async function main(): Promise<void> {
 		expectedBaseRef: args.baseRef,
 	});
 
+	const taskValidation = args.handbackContext
+		? await assessTaskValidation(repoRoot, process.env.KANBAN_TASK_ID ?? "", args.handbackContext)
+		: undefined;
+	// 仅有预算溢出才需再算一次主线影响。用独立区间，不能把任务本身一起计入。
+	let mainlineDelta: AffectedChecksJsonPlanInput | undefined;
+	let mainlineDeletions = false;
+	if (
+		taskValidation?.testedSnapshot &&
+		(affectedPlan.truncatedPrecommitOverflowFiles.length || affectedPlan.truncatedIntegrationOverflowFiles.length)
+	) {
+		const paths = runReadOnlyGit(repoRoot, [
+			"--no-replace-objects",
+			"diff",
+			"--name-only",
+			"--no-renames",
+			"-z",
+			taskValidation.testedSnapshot.base,
+			taskValidation.snapshot.base,
+		])
+			.split("\0")
+			.filter(Boolean);
+		mainlineDelta = planChangedFiles(repoRoot, paths);
+		mainlineDeletions = !!runReadOnlyGit(repoRoot, [
+			"--no-replace-objects",
+			"diff",
+			"--no-renames",
+			"--diff-filter=DT",
+			"--name-only",
+			"-z",
+			taskValidation.testedSnapshot.base,
+			taskValidation.snapshot.base,
+		]);
+	}
 	const decision = planBaseBranchSyncValidation({
+		mainlineDeletions,
+		mainlineDelta,
+		taskValidation,
 		policy,
 		policySha256,
 		affectedPlan,
@@ -617,6 +675,8 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	if (taskValidation)
+		assertCandidateSnapshotsMatch(snapshotAfter, await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath));
 	if (args.writePlanPath) {
 		await writeJsonAtomically(resolve(args.writePlanPath), decision.validationPlan);
 	}
@@ -631,7 +691,11 @@ async function main(): Promise<void> {
 			const dim = decision.dimensions;
 			if (hasUnenumeratedWebImpact(repoRoot, affectedPlan, decision.matchedWebRuntimePaths))
 				scopeUnknown.push("web_runtime_scope_unenumerated");
-			const blockers = decision.reasons.filter((reason) => /^dim[2345]:/u.test(reason));
+			const blockers: string[] = [];
+			if (dim.dimension2ChangeRisk.highBlastRadiusMatches.length) blockers.push("high_blast_radius");
+			if (dim.dimension3SemanticConflictRisk.highRisk) blockers.push("high_semantic_conflict");
+			if (dim.dimension4UserProofRequirement.requireFull) blockers.push("require_full");
+			if (!dim.dimension5PlatformCoverage.covered) blockers.push("platform_gap");
 			if (
 				!policy.enabled ||
 				detailedState.corruptedReason ||

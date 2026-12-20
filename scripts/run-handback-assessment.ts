@@ -24,6 +24,7 @@ import {
 } from "../src/mainline-test-train/handback-evidence";
 import {
 	handbackSubject,
+	isInterruptedCollectionOnly,
 	mergeSupplement,
 	readObservations,
 	requireNewHandback,
@@ -73,6 +74,13 @@ function environments(root: string) {
 	};
 }
 
+export function hasRequiredWebInventory(scope: HandbackScope, webRuntimeAffected: boolean) {
+	return (
+		scope.allWebTests.length > 0 ||
+		(!webRuntimeAffected && !scope.requiredAffectedTests.some((file) => file.startsWith("web-ui/")))
+	);
+}
+
 function freezePlan(root: string, source: "train" | "candidate", flags: string[], strictResult = false): HandbackPlan {
 	if (
 		flags.some(
@@ -102,7 +110,7 @@ function freezePlan(root: string, source: "train" | "candidate", flags: string[]
 		binding.candidateTreeOid !== snapshot.treeOid ||
 		binding.worktreeDirty ||
 		!scope ||
-		!scope.allWebTests.length ||
+		!hasRequiredWebInventory(scope, decision.webRuntimeAffected) ||
 		scope.blockers.length ||
 		scope.unknownReasons.length ||
 		(!strictResult && decision.route !== "inline_full_before_handback") ||
@@ -175,6 +183,39 @@ async function supplement(root: string, plan: HandbackPlan, segments: HandbackSe
 	return 0;
 }
 
+async function withIsolatedCandidate<T>(
+	root: string,
+	plan: HandbackPlan,
+	commit: string,
+	run: (path: string) => Promise<T>,
+) {
+	const isolated = createTemporaryValidationWorktree(root, resolveGitCommonDirectory(root), commit, "task");
+	const verify = () => {
+		const snapshot = captureCleanCandidateTreeSnapshot(isolated.path);
+		const env = environments(isolated.path);
+		if (
+			snapshot.commitSha !== commit ||
+			(commit === plan.binding.candidateHeadSha && snapshot.contentManifestSha256 !== plan.manifest) ||
+			!evaluateSharedValidationReceiptSafetyGate({ suiteScope: "root-tests", repositoryPath: isolated.path })
+				.allowed ||
+			env.rootEnvironment !== plan.rootEnvironment ||
+			env.webEnvironment !== plan.webEnvironment ||
+			findInstalledDependencyLockfileMismatches(isolated.path).length
+		)
+			throw new Error("隔离环境不匹配");
+	};
+	let result: T;
+	try {
+		verify();
+		result = await run(isolated.path);
+		verify();
+	} finally {
+		isolated.remove();
+	}
+	if (existsSync(isolated.path)) throw new Error("临时工作树未清理");
+	return result;
+}
+
 async function probe(
 	root: string,
 	plan: HandbackPlan,
@@ -191,27 +232,7 @@ async function probe(
 			const prior = existing[attemptNumber - 1];
 			if (prior) return { passed: prior.exitCode === 0, errorExcerpt: null };
 			signal.throwIfAborted();
-			const isolated = createTemporaryValidationWorktree(root, resolveGitCommonDirectory(root), commit);
-			const verify = () => {
-				const snapshot = captureCleanCandidateTreeSnapshot(isolated.path);
-				const env = environments(isolated.path);
-				if (
-					snapshot.commitSha !== commit ||
-					env.rootEnvironment !== plan.rootEnvironment ||
-					env.webEnvironment !== plan.webEnvironment ||
-					findInstalledDependencyLockfileMismatches(isolated.path).length
-				)
-					throw new Error("隔离环境不匹配");
-			};
-			let segment: HandbackSegment;
-			try {
-				verify();
-				segment = await runFiles(isolated.path, [file], signal);
-				verify();
-			} finally {
-				isolated.remove();
-			}
-			if (existsSync(isolated.path)) throw new Error("临时工作树未清理");
+			const segment = await withIsolatedCandidate(root, plan, commit, (path) => runFiles(path, [file], signal));
 			segments.push(segment);
 			return {
 				passed: segment.exitCode === 0,
@@ -222,11 +243,26 @@ async function probe(
 	});
 }
 
+export function externalTrackerId(
+	columns: readonly {
+		id: string;
+		cards: readonly { id: string; prompt: string; taskDescription?: string | null }[];
+	}[],
+	owner: string,
+	marker: string,
+) {
+	const matches = columns
+		.filter((column) => column.id !== "done" && column.id !== "trash")
+		.flatMap((column) => column.cards)
+		.filter((card) => card.id !== owner && (card.taskDescription?.includes(marker) || card.prompt.includes(marker)));
+	return matches.length === 1 ? matches[0].id : null;
+}
+
 // 仅复用已经登记且仍可执行的跟踪卡。队列受理、派修提示或本地文本不能代替权威卡片。
 async function findTracker(root: string, marker: string, baseRef: string) {
 	const workspace = await resolveCanonicalKanbanWorkspace(root, resolveGitCommonDirectory(root), null);
 	if (workspace.status !== "found") return null;
-	const board = await loadWorkspaceBoardById(workspace.workspace.workspaceId);
+	const board = await loadWorkspaceBoardById(workspace.workspace.workspaceId, { requireCompleteRead: true });
 	const owners = board?.columns
 		.filter((c) => c.id !== "trash")
 		.flatMap((c) => c.cards)
@@ -240,11 +276,8 @@ async function findTracker(root: string, marker: string, baseRef: string) {
 			return existsSync(path) && realpathSync(path) === realpathSync(root);
 		});
 	if (owners?.length !== 1) return null;
-	const matches = board?.columns
-		.flatMap((column) => column.cards)
-		.filter((card) => card.taskDescription?.includes(marker) || card.prompt.includes(marker));
-	if (matches?.length !== 1 || matches[0].id === owners[0].id) return null;
-	const id = matches[0].id;
+	const id = externalTrackerId(board.columns, owners[0].id, marker);
+	if (!id) return null;
 	const context = await createReadOnlyLocalTaskContextResolver(workspace)(id);
 	return evaluateTaskMessagePreflightGuard(context, id).blocked ? null : id;
 }
@@ -277,33 +310,47 @@ async function main([mode, source, ...args]: string[]) {
 				const initial = evaluateHandback(plan, evidence, Date.now(), false);
 				if (!["missing_probes", "missing_advice", "interrupted"].includes(initial.reason))
 					throw new Error("当前结论不可追加补证");
+				if (record.source === "train" && evidence.segments.some(isHandbackInterruption))
+					throw new Error("列车补验中断且已有真实失败，禁止缩减原计划");
 				const controller = new AbortController();
 				const cancel = (signal: NodeJS.Signals) => controller.abort(signal);
 				process.on("SIGINT", cancel);
 				process.on("SIGTERM", cancel);
 				const delta: Supplement = { segments: [], probes: [], advice: null };
+				let interruption: Error | undefined;
 				try {
 					await completeEvidence(root, plan, evidence, delta, controller.signal);
 					controller.signal.throwIfAborted();
 					if (evidence.planDigest !== evidenceDigest(freezePlan(root, record.source, record.flags)))
 						throw new Error("补证期间候选或基线变化");
 				} catch (error) {
+					interruption = error instanceof Error ? error : new Error(String(error));
 					delta.segments.push({
 						name: "supplement_interrupted",
 						exitCode: 2,
 						signal: controller.signal.reason ?? null,
 						files: null,
 					});
-					throw error;
 				} finally {
 					process.off("SIGINT", cancel);
 					process.off("SIGTERM", cancel);
+				}
+				// 一次补证耗尽后，即使再中断也必须保留已完成探针和新失败，不允许换参数反复抽样。
+				process.exitCode = record.originalExitCode;
+				try {
 					const merged = saveSupplement(dir, source, delta);
-					process.exitCode = record.originalExitCode;
 					process.stdout.write(
 						`${JSON.stringify({ ...previewHandback(plan, merged, Date.now(), null), originalExitCode: record.originalExitCode })}\n`,
 					);
+				} catch (error) {
+					if (interruption)
+						throw new AggregateError(
+							[interruption, error],
+							`补证中断（${interruption.message}），记录失败（${String(error)}）`,
+						);
+					throw error;
 				}
+				if (interruption) throw new Error(`补证中断且机会已用尽，禁止条件交回（${interruption.message}）`);
 			} finally {
 				await lock.release();
 			}
@@ -332,6 +379,20 @@ async function main([mode, source, ...args]: string[]) {
 	} finally {
 		await lock.release();
 	}
+}
+
+// 只在固定基线往后的单链上二分。允许末端的 Public-first 整合提交，拒绝把分叉历史拉平归因。
+export function regressionPath(base: string, head: string, history: string) {
+	const commits: string[] = [];
+	let previous = base;
+	for (const row of history.trim().split("\n")) {
+		const [commit, ...parents] = row.split(" ");
+		const integration = commit === head && parents.length === 2 && parents[0] === base && parents[1] === previous;
+		if (!integration && (parents.length !== 1 || parents[0] !== previous)) return [];
+		commits.push(commit);
+		previous = commit;
+	}
+	return previous === head ? commits : [];
 }
 
 // 只有固定基线确为前序绿水位、两次对照均通过、候选两次复现同一断言时才给出归因线索。
@@ -365,11 +426,13 @@ async function diagnoseRegression(root: string, plan: HandbackPlan, evidence: Ob
 		green.environmentKeySha256 !== plan.rootEnvironment
 	)
 		return;
-	const commits = runReadOnlyGit(root, ["rev-list", "--first-parent", "--reverse", `${base}..${head}`])
-		.trim()
-		.split("\n");
-	if (commits.at(-1) !== head || runReadOnlyGit(root, ["rev-parse", `${commits[0]}^1`]).trim() !== base) return;
-	const isolated = createTemporaryValidationWorktree(root, gitCommonDirectory, head);
+	const commits = regressionPath(
+		base,
+		head,
+		runReadOnlyGit(root, ["rev-list", "--parents", "--topo-order", "--reverse", `${base}..${head}`]),
+	);
+	if (!commits.length) return;
+	const isolated = createTemporaryValidationWorktree(root, gitCommonDirectory, head, "task");
 	try {
 		const diagnosis = await bisectFirstBadCommitInIsolatedWorktree({
 			isolatedWorktreePath: isolated.path,
@@ -417,7 +480,6 @@ async function completeEvidence(
 		);
 		const missing = [...plan.rootFiles, ...plan.webFiles].filter((f) => !done.has(f));
 		if (missing.length) {
-			if (plan.source !== "candidate") throw new Error("补验失败不得缩减原计划");
 			const observed: HandbackCoverage = {
 				completed: done,
 				rootFiles: plan.rootFiles,
@@ -494,15 +556,22 @@ async function collect(root: string, dir: string, source: "candidate" | "train",
 	const cancel = (signal: NodeJS.Signals) => controller.abort(signal);
 	process.on("SIGINT", cancel);
 	process.on("SIGTERM", cancel);
+	let checkingFinalBinding = false;
 	try {
 		const ledger = `handback-${randomUUID()}`;
-		evidence.exitCode =
-			source === "train"
-				? await supplement(root, plan, evidence.segments, controller.signal)
-				: await runIncrementalFullCheckCli(
-						["--ledger", ledger, ...(plan.webFiles.length ? [] : ["--skip-web"])],
-						coverage,
-					);
+		if (source === "train") {
+			const head = plan.binding.candidateHeadSha;
+			if (!head) throw new Error("缺少固定候选");
+			const run = (path: string) => supplement(path, plan, evidence.segments, controller.signal);
+			evidence.exitCode = hasPackagedDistributionArtifact(root)
+				? await withIsolatedCandidate(root, plan, head, run)
+				: await run(root);
+		} else {
+			evidence.exitCode = await runIncrementalFullCheckCli(
+				["--ledger", ledger, ...(plan.webFiles.length ? [] : ["--skip-web"])],
+				coverage,
+			);
+		}
 		controller.signal.throwIfAborted();
 		const delta: Supplement = { segments: [], probes: evidence.probes, advice: null };
 		if (evaluateHandback(plan, evidence, Date.now(), false).reason === "missing_probes") {
@@ -518,11 +587,12 @@ async function collect(root: string, dir: string, source: "candidate" | "train",
 			delete plan.train;
 			evidence.planDigest = evidenceDigest(plan);
 		}
+		checkingFinalBinding = true;
 		if (evidence.planDigest !== evidenceDigest(freezePlan(root, source, args, strictResult)))
 			throw new Error("验证期间基线、候选或覆盖范围变化");
 	} catch (error) {
 		evidence.segments.push({
-			name: "collection_interrupted",
+			name: checkingFinalBinding ? "collection_invalidated" : "collection_interrupted",
 			exitCode: 2,
 			signal: controller.signal.reason ?? null,
 			files: null,
@@ -534,7 +604,9 @@ async function collect(root: string, dir: string, source: "candidate" | "train",
 		process.off("SIGTERM", cancel);
 		const digest = saveObservations(dir, source, args, plan, evidence);
 		const preview = previewHandback(plan, evidence, Date.now(), null);
-		process.stdout.write(`${JSON.stringify({ digest, ...preview })}\n`);
+		process.stdout.write(
+			`${JSON.stringify({ digest, ...preview, retryCollection: isInterruptedCollectionOnly(evidence) })}\n`,
+		);
 		process.exitCode = evidence.exitCode;
 	}
 }
