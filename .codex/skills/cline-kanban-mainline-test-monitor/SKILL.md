@@ -24,7 +24,7 @@ npm run train:launchd -- status              # 检查本机 LaunchAgent 自动�
 
 - **在途检查**　先看 `train:status` 的 supervision。前车未结束时允许新目标相隔至少 30 分钟在第二槽运行，受限重试例外；重型测试仍串行。超过半小时本身不说明进程卡死。
 - **中断与分级**　仅有环境或证据中断时保留上次可信结论，查看 aborted 运行与重试时间。遇到真实篡改先隔离核实。assessment 是风险建议，严禁用其替代严格绿证、部署收据和交回门禁。恢复后核对项目警告已消除。
-- **环境故障**：缺 Python 3.11+、tmux 或 Playwright Chromium 时返回 `environment_blocked`（退出码 3），不写失败记录、不派修；补齐工具后重跑。
+- **环境故障**：缺 Python 3.11+、tmux 或 Playwright Chromium，或主仓已装依赖与目标提交的锁文件不一致时，返回 `environment_blocked`（退出码 3），不写失败记录、不派修；按 `missingHostTools` 的原因补齐后重跑。
 - **0 秒复用**：相同 `treeOid` 与平台环境自动复用 `SharedValidationReceiptStore`；纯后端改动自动复用 `web-ui-subtree`（含 `@runtime-*` 传递依赖摘要）收据，无需重复跑前端全量。
 - **部署复用**：列车落盘的 `cline-kanban-shared-validation-receipt` 会被 `local-redeployment` 自动发现并在 `prepare-source-validation-with-evidence-reuse.mjs` 中密码学校验后 0 秒复用。
 
