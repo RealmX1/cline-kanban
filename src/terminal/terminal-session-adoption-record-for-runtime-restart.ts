@@ -67,6 +67,7 @@ export const ACTIVE_PROCESS_STATE_FIELD_DISPOSITION_ACROSS_RUNTIME_RESTART = {
 	// 新 runtime 里是新的一「代」：上一个 runtime 发给 API 调用方的令牌随进程一起失效。
 	terminalSessionIncarnationToken: "reset_on_adoption",
 	terminalSessionIncarnationSpawnedAtEpochMs: "taken_from_agent_session_pty_host",
+	establishedProgressInThisIncarnation: "carried_in_adoption_record",
 	antigravityNativeConversationObserved: "carried_in_adoption_record",
 	antigravityLastTerminalState: "carried_in_adoption_record",
 	antigravityNativeBackgroundWorkObservation: "carried_in_adoption_record",
@@ -148,6 +149,9 @@ export function captureActiveProcessStateFieldsCarriedInAdoptionRecord(
 		interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds:
 			active.interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds,
 		hasEverLocatedTerminalInputBoxOnScreen: active.hasEverLocatedTerminalInputBoxOnScreen,
+		...(active.establishedProgressInThisIncarnation !== undefined
+			? { establishedProgressInThisIncarnation: active.establishedProgressInThisIncarnation }
+			: {}),
 		antigravityNativeConversationObserved: active.antigravityNativeConversationObserved,
 		antigravityLastTerminalState: active.antigravityLastTerminalState,
 		antigravityNativeBackgroundWorkObservation: active.antigravityNativeBackgroundWorkObservation

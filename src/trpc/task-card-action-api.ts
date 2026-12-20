@@ -1561,20 +1561,36 @@ export function createTaskCardActionApi(
 				};
 				// 原启动已核对完成（phase started）后，显式放弃旧对话的 start 是一次新的显式开局，不再受原复核记录约束：
 				// 原记录的受理时间早于用户为放弃旧对话而做的 Stop，沿用它会被判成「原启动意图已撤销」。
-				// 原启动还在核验中时照旧等证据，免得与那次启动并发地再投一遍 Initial Prompt。
-				if (
-					input.discardPriorAgentConversationAndStartFresh &&
-					readinessOperation?.agentProcessLaunchMayHaveBegunAtEpochMs &&
-					readinessOperation.review.phase === "started"
-				)
-					readinessOperation = null;
+				// 若原启动停留在核验中（如 Antigravity 登录卡住后退出、始终未留下原生会话 ID 与回执），只要原会话进程
+				// 已不在运行且未交接过主会话，显式 --discard-prior-conversation 也必须能打破「resume 拒绝 + start 永等核验」的死结；
+				// 但不提前把磁盘记录改写成 started，而是推迟到真实 spawn 边界才接管并继续走回执确认，防止前置/worktree/spawn 失败污染状态。
+				let staleUnconfirmedReadinessToReplace: BacklogTaskStartReadinessOperation | null = null;
+				let originalStaleReadinessSnapshotBeforeReplacement: BacklogTaskStartReadinessOperation | null = null;
 				if (readinessOperation?.agentProcessLaunchMayHaveBegunAtEpochMs) {
 					const launchSessionId = readinessOperation.launchingSessionSnapshot?.taskId ?? input.taskId;
 					const session = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 						workspaceScope.workspaceId,
 						launchSessionId,
 					);
-					if (
+					const isLaunchSessionLiveOrStarting = Boolean(
+						session && ["live", "starting", "retrying"].includes(resolveSessionFacets(session).liveness),
+					);
+					if (input.discardPriorAgentConversationAndStartFresh) {
+						if (initialFound.taskCard.mainTaskConversationSessionId)
+							throw new TRPCError({
+								code: "PRECONDITION_FAILED",
+								message: `任务 ${input.taskId} 交接过主会话（当前主会话 ${initialFound.taskCard.mainTaskConversationSessionId}），--discard-prior-conversation 不能用 Initial Prompt 替换它；请在界面处理该会话。`,
+							});
+						if (isLaunchSessionLiveOrStarting)
+							throw new TRPCError({
+								code: "PRECONDITION_FAILED",
+								message: `任务 ${input.taskId} 的主会话仍在运行或启动中；要放弃它的对话，先在界面停止该会话，再用 --discard-prior-conversation 全新开局。`,
+							});
+						if (readinessOperation.review.phase !== "started") {
+							staleUnconfirmedReadinessToReplace = readinessOperation;
+						}
+						readinessOperation = null;
+					} else if (
 						readinessOperation.review.phase === "started" ||
 						(await observeBacklogTaskInitialLaunchReceipt(readinessOperation, session, [
 							initialState.sessions[launchSessionId],
@@ -1591,13 +1607,15 @@ export function createTaskCardActionApi(
 							...(await respondWithoutStarting()),
 							agentSessionStartOutcome: "agent_session_already_in_agent_turn_so_start_was_skipped",
 						};
+					} else {
+						readinessOperation.review.phase = "waiting_for_evidence";
+						readinessOperation.review.summary = isLaunchSessionLiveOrStarting
+							? "原启动可能已执行，正在核验原会话与持久启动事实，避免重复发送 Initial Prompt。"
+							: "原启动已尝试过，但会话已结束且未留下原生会话 ID 或首发回执；为避免重复发送 Initial Prompt，普通 start 已拦下。请先确认原启动未实际执行，再用 --discard-prior-conversation（或在界面终端提示条点「用原 prompt 全新开局」）重新开局。";
+						await writeBacklogTaskStartReadinessOperation(readinessOperation);
+						await publishStartOperationReview(initialFound.taskCard, readinessOperation);
+						return await respondWithoutStarting();
 					}
-					readinessOperation.review.phase = "waiting_for_evidence";
-					readinessOperation.review.summary =
-						"原启动可能已执行，正在核验原会话与持久启动事实，避免重复发送 Initial Prompt。";
-					await writeBacklogTaskStartReadinessOperation(readinessOperation);
-					await publishStartOperationReview(initialFound.taskCard, readinessOperation);
-					return await respondWithoutStarting();
 				}
 				// start 只启动从没成功启动过的任务（判据与浏览器 handleStartTask 共用）。in_progress 卡的主会话已有既往
 				// 对话（认领导入、崩溃 / 退出、runtime 重启后）时拒绝，绝不以 Initial Prompt 全新开局：新进程的 SessionStart
@@ -1635,7 +1653,7 @@ export function createTaskCardActionApi(
 					);
 					if (
 						liveMainSessionSummary &&
-						resolveSessionFacets(liveMainSessionSummary).liveness === "live" &&
+						["live", "starting", "retrying"].includes(resolveSessionFacets(liveMainSessionSummary).liveness) &&
 						resolveSessionFacets(liveMainSessionSummary).turnOwner !== "agent"
 					)
 						throw new TRPCError({
@@ -2032,32 +2050,89 @@ export function createTaskCardActionApi(
 									throw error;
 								}
 							}
-						: beforeAgentProcessLaunch
-							? async (_launchingSummary, launchContext) => {
+						: staleUnconfirmedReadinessToReplace
+							? async (launchingSummary, launchContext) => {
 									if (launchContext?.beforeNativeForkPreparation) return;
-									await beforeAgentProcessLaunch();
+									originalStaleReadinessSnapshotBeforeReplacement = structuredClone(
+										staleUnconfirmedReadinessToReplace,
+									);
+									staleUnconfirmedReadinessToReplace.review.phase = "launching";
+									staleUnconfirmedReadinessToReplace.review.summary =
+										"已按显式要求放弃原未确认启动，正在以 Initial Prompt 重新开局。";
+									staleUnconfirmedReadinessToReplace.review.updatedAtEpochMs = Date.now();
+									staleUnconfirmedReadinessToReplace.startRequested = true;
+									staleUnconfirmedReadinessToReplace.acceptedAtEpochMs = Date.now();
+									staleUnconfirmedReadinessToReplace.acceptedStartRequest = input;
+									staleUnconfirmedReadinessToReplace.laterGenerationWithoutStartObserved = undefined;
+									staleUnconfirmedReadinessToReplace.launchingSessionSnapshot = launchingSummary;
+									const rawInitialPromptText = (
+										buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? ""
+									).trim();
+									const handedStartupPromptText =
+										launchContext?.startupPromptTextAsHandedToAgent?.trim() ?? "";
+									staleUnconfirmedReadinessToReplace.launchedWithoutInitialPrompt =
+										!rawInitialPromptText && !handedStartupPromptText;
+									staleUnconfirmedReadinessToReplace.initialPromptSha256 = rawInitialPromptText
+										? submittedPromptSha256(rawInitialPromptText)
+										: null;
+									staleUnconfirmedReadinessToReplace.handedInitialPromptSha256 = handedStartupPromptText
+										? submittedPromptSha256(handedStartupPromptText)
+										: null;
+									staleUnconfirmedReadinessToReplace.agentProcessLaunchMayHaveBegunAtEpochMs = Date.now();
+									staleUnconfirmedReadinessToReplace.agentProcessLaunchConfirmedAtEpochMs = undefined;
+									try {
+										await writeBacklogTaskStartReadinessOperation(staleUnconfirmedReadinessToReplace);
+										await beforeAgentProcessLaunch?.();
+										readinessOperation = staleUnconfirmedReadinessToReplace;
+									} catch (error) {
+										if (originalStaleReadinessSnapshotBeforeReplacement) {
+											await writeBacklogTaskStartReadinessOperation(
+												originalStaleReadinessSnapshotBeforeReplacement,
+											);
+										}
+										throw error;
+									}
 								}
-							: undefined,
-					readinessOperation?.review.operationId,
+							: beforeAgentProcessLaunch
+								? async (_launchingSummary, launchContext) => {
+										if (launchContext?.beforeNativeForkPreparation) return;
+										await beforeAgentProcessLaunch();
+									}
+								: undefined,
+					readinessOperation?.review.operationId ?? staleUnconfirmedReadinessToReplace?.review.operationId,
 				);
 				if (!started.ok) {
-					if (readinessOperation && started.agentProcessConfirmedNotSpawned) {
-						clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
-					}
 					if (
-						readinessOperation &&
-						!["stopped", "invalidated"].includes(readinessOperation.review.phase) &&
-						readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs === null
+						staleUnconfirmedReadinessToReplace &&
+						originalStaleReadinessSnapshotBeforeReplacement &&
+						started.agentProcessConfirmedNotSpawned
 					) {
-						try {
-							const afterStartFailure = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
-								workspaceScope,
-								input.taskId,
-								initialFound.taskCard.createdAt,
-							);
-							await revalidateReadiness(afterStartFailure.taskCard, afterStartFailure.boardColumnId);
-						} catch {
-							/* 补证保留具体的 Stop 或失效状态。 */
+						// 本次显式重开在 spawn 前就失败：恢复原未确认启动快照，既不擦除防重投护栏，也不置为 invalidated 触发后台重跑。
+						await writeBacklogTaskStartReadinessOperation(originalStaleReadinessSnapshotBeforeReplacement);
+						await publishStartOperationReview(
+							foundAfterMovement.taskCard,
+							originalStaleReadinessSnapshotBeforeReplacement,
+						);
+						readinessOperation = null;
+					} else {
+						if (readinessOperation && started.agentProcessConfirmedNotSpawned) {
+							clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
+						}
+						if (
+							readinessOperation &&
+							!["stopped", "invalidated"].includes(readinessOperation.review.phase) &&
+							readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs === null
+						) {
+							try {
+								const afterStartFailure = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
+									workspaceScope,
+									input.taskId,
+									initialFound.taskCard.createdAt,
+								);
+								await revalidateReadiness(afterStartFailure.taskCard, afterStartFailure.boardColumnId);
+							} catch {
+								/* 补证保留具体的 Stop 或失效状态。 */
+							}
 						}
 					}
 					return await buildResponse({

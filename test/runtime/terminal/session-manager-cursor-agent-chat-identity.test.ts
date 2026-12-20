@@ -192,8 +192,8 @@ describe("TerminalSessionManager Cursor chat identity", () => {
 		await manager.startTaskSession(cursorStartRequest());
 		const firstChatId = manager.getSummary(TASK_ID)?.agentNativeConversationSessionIdentity?.nativeSessionId;
 
-		// 崩溃后的自动重启拿原始 prompt 全新重跑（首次退避 0ms）。
-		spawnedSessions[0]?.triggerExit(1);
+		// 信号崩溃后的自动重启拿原始 prompt 全新重跑（首次退避 0ms；启动期非零应用错误码 1..127 会直接停手保报错）。
+		spawnedSessions[0]?.triggerExit(137);
 		await vi.waitFor(() => expect(ptySessionSpawnMock).toHaveBeenCalledTimes(2));
 
 		const secondChatId = manager.getSummary(TASK_ID)?.agentNativeConversationSessionIdentity?.nativeSessionId;

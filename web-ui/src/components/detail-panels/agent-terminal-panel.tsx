@@ -148,6 +148,7 @@ export interface AgentTerminalPanelProps {
 	isCommitLoading?: boolean;
 	isOpenPrLoading?: boolean;
 	taskColumnId?: string;
+	isTaskShelved?: boolean;
 	onMoveToTrash?: () => void;
 	isMoveToTrashLoading?: boolean;
 	onMoveToValidation?: () => void;
@@ -851,6 +852,7 @@ function AgentTerminalPanelLayout({
 	isCommitLoading = false,
 	isOpenPrLoading = false,
 	taskColumnId = "in_progress",
+	isTaskShelved = false,
 	onMoveToTrash,
 	isMoveToTrashLoading = false,
 	onMoveToValidation,
@@ -1853,6 +1855,8 @@ function AgentTerminalPanelLayout({
 				<AgentNativeConversationPersistenceRecoveryNotice
 					summary={summary}
 					workspaceId={workspaceId}
+					taskColumnId={taskColumnId}
+					isTaskShelved={isTaskShelved}
 					originalTaskPromptForFreshStart={originalTaskPromptForFreshStart}
 					isRestartingAgentSession={isRefreshing}
 					onStartFreshAgentSessionWithOriginalTaskPrompt={onStartFreshAgentSessionWithOriginalTaskPrompt}

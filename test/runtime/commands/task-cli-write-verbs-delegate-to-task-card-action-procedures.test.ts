@@ -103,7 +103,10 @@ vi.mock("../../../src/workspace/turn-checkpoints.js", () => ({
 	},
 }));
 
-function createTaskCardSnapshot(boardColumnIdContainingTaskCard: string, taskCard = harness.deletedInProgressTaskCard) {
+function createTaskCardSnapshot(
+	boardColumnIdContainingTaskCard: string,
+	taskCard: Record<string, unknown> = harness.deletedInProgressTaskCard,
+) {
 	return {
 		taskCard,
 		boardColumnIdContainingTaskCard,
@@ -485,6 +488,56 @@ describe("kanban task 写动词只调 taskCardAction.* 一次", () => {
 		const failed = await runKanbanTaskCommand(["start", "--task-id", "task-1"]);
 		expect(failed.exitCode).toBe(1);
 		expect(failed.output).toMatchObject({ ok: false, error: expect.stringContaining("spawn exploded") });
+	});
+
+	it("task start 停在 readiness pending 时保留服务端原因与下一步命令（37431）", async () => {
+		harness.responsesByProcedureName.startTaskCardAgentSessionMovingItIntoInProgress = {
+			boardColumnIdOfTaskCardBeforeAction: "in_progress",
+			taskCardWasMovedIntoInProgressColumnByThisAction: false,
+			agentSessionStartOutcome: "backlog_task_start_readiness_review_pending",
+			agentSessionStartFailureMessage:
+				"原启动已尝试过，但会话已结束且未留下原生会话 ID 或首发回执；普通 start 已拦下。",
+			ensuredTaskWorktreeWarningMessage: null,
+			startedAgentSessionSummary: null,
+			taskCardSnapshotAfterAction: createTaskCardSnapshot("in_progress"),
+		};
+		const pending = await runKanbanTaskCommand(["start", "--task-id", "task-1"]);
+		expect(pending.exitCode).toBeUndefined();
+		expect(pending.output).toMatchObject({
+			ok: true,
+			started: false,
+			startRequested: true,
+			reason: "backlog_task_start_readiness_review_pending",
+			message: expect.stringContaining("会话已结束且未留下原生会话 ID"),
+			next_action: expect.stringContaining("--discard-prior-conversation"),
+		});
+
+		// conditions_not_met 时不误导用户跑 --discard-prior-conversation。
+		harness.responsesByProcedureName.startTaskCardAgentSessionMovingItIntoInProgress = {
+			boardColumnIdOfTaskCardBeforeAction: "in_progress",
+			taskCardWasMovedIntoInProgressColumnByThisAction: false,
+			agentSessionStartOutcome: "backlog_task_start_readiness_review_pending",
+			agentSessionStartFailureMessage: "开启条件尚未满足。",
+			ensuredTaskWorktreeWarningMessage: null,
+			startedAgentSessionSummary: null,
+			taskCardSnapshotAfterAction: createTaskCardSnapshot("in_progress", {
+				...harness.deletedInProgressTaskCard,
+				backlogTaskStartReadinessReview: {
+					operationId: "op-1",
+					phase: "conditions_not_met",
+					summary: "开启条件尚未满足。",
+					updatedAtEpochMs: 1,
+				},
+			}),
+		};
+		const unmet = await runKanbanTaskCommand(["start", "--task-id", "task-1"]);
+		expect(unmet.output).toMatchObject({
+			ok: true,
+			started: false,
+			reason: "backlog_task_start_readiness_review_pending",
+			message: "开启条件尚未满足。",
+		});
+		expect((unmet.output as Record<string, unknown>).next_action).toBeUndefined();
 	});
 
 	it("task update：把原始参数原样交给 runtime 在锁内合并，输出用盘上会话摘要", async () => {
