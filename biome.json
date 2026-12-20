@@ -32,6 +32,7 @@
 			"scripts/compare-mainline-test-train.ts",
 			"scripts/run-packaged-browser-acceptance.ts",
 			"scripts/plan-base-branch-sync-validation.ts",
+			"scripts/run-handback-assessment.ts",
 			"scripts/run-sync-tier1-with-contract-guards.ts",
 			"scripts/trigger-mainline-test-train-debounced.ts",
 			"scripts/install-mainline-test-train-launchd.ts",
