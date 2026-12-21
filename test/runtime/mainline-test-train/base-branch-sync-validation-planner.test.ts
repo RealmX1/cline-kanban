@@ -1018,7 +1018,11 @@ describe("base-branch-sync-validation-planner", () => {
 			readFileSync(resolve(process.cwd(), "test", "mainline-test-train-policy.json"), "utf8"),
 		);
 		const repoPolicy = mainlineTestTrainPolicyFileSchema.parse(repoPolicyRaw);
-		expect(resolveIdleDispatchPolicy(repoPolicy)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+		expect(resolveIdleDispatchPolicy(repoPolicy)).toEqual({
+			...DEFAULT_IDLE_DISPATCH_POLICY,
+			minimumEffectiveCommits: 5,
+			maxWaitMinutes: 120,
+		});
 
 		const legacyPolicy = mainlineTestTrainPolicyFileSchema.parse({ schemaVersion: 1, enabled: true });
 		expect(legacyPolicy.idleDispatchPolicy).toBeUndefined();

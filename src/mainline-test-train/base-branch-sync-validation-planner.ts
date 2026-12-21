@@ -67,6 +67,8 @@ export const DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS: readonly string[] = [
 
 export const idleDispatchPolicySchema = z.object({
 	enabled: z.boolean().default(true),
+	minimumEffectiveCommits: z.number().int().positive().optional(),
+	maxWaitMinutes: z.number().int().positive().optional(),
 	skipDocsOnlyDelta: z.boolean().default(true),
 	nonCodePathGlobs: z.array(z.string()).default([...DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS]),
 	launchdStartIntervalSeconds: z.number().int().min(60).default(300),

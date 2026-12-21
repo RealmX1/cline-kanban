@@ -88,7 +88,13 @@ import {
 	resolveCanonicalKanbanWorkspace,
 	runMainlineTestTrainWithAutoTriage,
 } from "./run-mainline-test-train-with-auto-triage";
-import { inspectTrainSupervisor, mayUseSecondCoordinator, observeTrainOutcome, trainRetry } from "./train-supervision";
+import {
+	inspectTrainSupervisor,
+	mayUseSecondCoordinator,
+	observeTrainOutcome,
+	pendingBatchSince,
+	trainRetry,
+} from "./train-supervision";
 import { resolveCanonicalMainRepositoryRoot } from "./train-workspace";
 
 export const MAINLINE_TRAIN_LAUNCHD_LABEL = "com.realmx1.cline-kanban-mainline-test-train";
@@ -1778,6 +1784,8 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						params.health?.recoveryEligibility.eligibleForPriorityReverify)),
 		);
 		const evalOptions: EvaluateMainlineTrainDispatchEligibilityOptions = {
+			batchClock: (commits, at, baseline) =>
+				pendingBatchSince(supervision, commits, at, baseline, monitor && !params.effectiveIgnoreIdleGate),
 			repositoryPath: canonicalRepoRoot,
 			targetCommitSha: params.snapshot.commitSha,
 			watermark: params.watermark,
