@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:assets": "vite build",
     "preview": "vite preview",
     "lint": "biome lint .",
     "typecheck": "tsc --noEmit",

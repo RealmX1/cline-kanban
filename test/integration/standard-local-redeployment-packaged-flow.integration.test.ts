@@ -17,8 +17,8 @@ import {
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { type BuildOptions, build } from "esbuild";
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME } from "../../src/deployment/local-redeployment-preparation";
 import {
 	cancelOwnedCommandProcesses,
@@ -33,12 +33,53 @@ import {
 	waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
 
-// false 分支（非 root）串联全部 vi.waitFor 合计 510s（含 3×10s 监督者重启与收尾轮询）及多次 esbuild/CLI 调用，外层须闭合覆盖。
+// false 分支（非 root）串联全部 vi.waitFor 合计 510s（含 3×10s 监督者重启与收尾轮询）及多次 CLI 调用，外层须闭合覆盖。
 describe("标准重部署打包入口全程隔离验收", { timeout: 600_000 }, () => {
+	const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+	// 两个分支只共享从同一份源码生成的字符串。每次仍独立写入、执行和清理自己的部署目录。
+	let executorSource: string;
+	let deploymentCliSource: string;
+	beforeAll(async () => {
+		const options = {
+			write: false,
+			bundle: true,
+			platform: "node",
+			format: "esm",
+			target: "node22",
+			external: ["better-sqlite3", "node-pty", "@napi-rs/keyring", "sharp"],
+			banner: {
+				js: 'import { createRequire as bundledRequire } from "node:module"; const require = bundledRequire(import.meta.url);',
+			},
+			logLevel: "silent",
+		} satisfies BuildOptions;
+		const executor = await build({
+			...options,
+			entryPoints: [join(repositoryRoot, "src/deployment/local-deployment-execution-command-line.ts")],
+		});
+		const cli = await build({
+			...options,
+			stdin: {
+				contents: `import { Command } from 'commander';
+import { registerDeploymentCommand } from './src/commands/deployment';
+import { loadWorkspaceContext } from './src/state/workspace-state';
+if (process.argv[2] === 'register-isolated-project') {
+process.stdout.write(JSON.stringify(await loadWorkspaceContext(process.argv[3])));
+} else {
+const program = new Command(); registerDeploymentCommand(program); await program.parseAsync(process.argv);
+}`,
+				resolveDir: repositoryRoot,
+				loader: "ts",
+			},
+		});
+		const [executorFile] = executor.outputFiles;
+		const [cliFile] = cli.outputFiles;
+		if (!executorFile || !cliFile) throw new Error("隔离部署入口编译未生成产物");
+		executorSource = executorFile.text;
+		deploymentCliSource = cliFile.text;
+	});
 	const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 	afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
 	it.for([false, true])("隔离部署与分支修复接续=%s", async (repairAfterQualityFailure, testContext) => {
-		const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 		const outputRoot = join(repositoryRoot, "test-results", "standard-redeployment");
 		await mkdir(outputRoot, { recursive: true });
 		const fixture = createIsolatedGitTestWorkspaceFixture({
@@ -58,44 +99,9 @@ describe("标准重部署打包入口全程隔离验收", { timeout: 600_000 }, 
 		const npm = await realpath(join(dirname(process.execPath), "npm"));
 		await symlink(npm, join(binaryDirectory, "npm"));
 		const executable = join(executionDirectory, "compiled-deployment-executor.mjs");
-		await build({
-			entryPoints: [join(repositoryRoot, "src/deployment/local-deployment-execution-command-line.ts")],
-			outfile: executable,
-			bundle: true,
-			platform: "node",
-			format: "esm",
-			target: "node22",
-			external: ["better-sqlite3", "node-pty", "@napi-rs/keyring", "sharp"],
-			banner: {
-				js: 'import { createRequire as bundledRequire } from "node:module"; const require = bundledRequire(import.meta.url);',
-			},
-			logLevel: "silent",
-		});
 		const deploymentCli = join(repository.repositoryPath, "deployment-cli-for-fixture.mjs");
-		await build({
-			stdin: {
-				contents: `import { Command } from 'commander';
-import { registerDeploymentCommand } from './src/commands/deployment';
-import { loadWorkspaceContext } from './src/state/workspace-state';
-if (process.argv[2] === 'register-isolated-project') {
-process.stdout.write(JSON.stringify(await loadWorkspaceContext(process.argv[3])));
-} else {
-const program = new Command(); registerDeploymentCommand(program); await program.parseAsync(process.argv);
-}`,
-				resolveDir: repositoryRoot,
-				loader: "ts",
-			},
-			outfile: deploymentCli,
-			bundle: true,
-			platform: "node",
-			format: "esm",
-			target: "node22",
-			external: ["better-sqlite3", "node-pty", "@napi-rs/keyring", "sharp"],
-			banner: {
-				js: 'import { createRequire as bundledRequire } from "node:module"; const require = bundledRequire(import.meta.url);',
-			},
-			logLevel: "silent",
-		});
+		await writeFile(executable, executorSource);
+		await writeFile(deploymentCli, deploymentCliSource);
 		for (const dependency of ["better-sqlite3", "bindings", "file-uri-to-path"])
 			await cp(
 				await realpath(join(repositoryRoot, "node_modules", dependency)),

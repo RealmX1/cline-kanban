@@ -84,16 +84,8 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				delete f.live[peer.taskId];
 				f.live["task-1"] = f.source;
 				const recovered = f.create();
-				recovered.start();
-				await vi.waitFor(
-					async () => {
-						await recovered.sweep();
-						expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-							"awaiting_user_message",
-						);
-					},
-					{ timeout: 10_000 },
-				);
+				await f.startAndWaitForRecovery(recovered);
+				await recovered.sweep();
 				const record = (await recovered.getStatus(f.scope, { taskId: "task-1" })).record;
 				expect(record?.status, record?.errorMessage ?? undefined).toBe("awaiting_user_message");
 				expect(f.live[peer.taskId]?.taskConversationMode).toBe("exploratory");
@@ -230,14 +222,8 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 					userTurnKind: "review",
 				});
 				const recovered = f.create();
-				recovered.start();
-				await vi.waitFor(
-					async () => {
-						await recovered.sweep();
-						expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
-					},
-					{ timeout: 5000 },
-				);
+				await f.startAndWaitForRecovery(recovered);
+				expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
 				expect(f.startTaskSession).not.toHaveBeenCalled();
 			}),
 	);
@@ -445,15 +431,10 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			}));
 			f.advanceRecoveryClock(15_000);
 			const recovered = f.create();
-			recovered.start();
-			await vi.waitFor(
-				async () => {
-					await recovered.sweep();
-					expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-						"awaiting_user_message",
-					);
-				},
-				{ timeout: 10_000 },
+			await f.startAndWaitForRecovery(recovered);
+			await recovered.sweep();
+			expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
+				"awaiting_user_message",
 			);
 			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
 			expect(f.startTaskSession).not.toHaveBeenCalled();
@@ -479,15 +460,10 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
 			f.advanceRecoveryClock(15_000);
 			const recovered = f.create();
-			recovered.start();
-			await vi.waitFor(
-				async () => {
-					await recovered.sweep();
-					expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-						"awaiting_user_message",
-					);
-				},
-				{ timeout: 10_000 },
+			await f.startAndWaitForRecovery(recovered);
+			await recovered.sweep();
+			expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
+				"awaiting_user_message",
 			);
 			expect(f.startTaskSession).toHaveBeenCalledTimes(2);
 			for (const [, input] of f.startTaskSession.mock.calls)
@@ -1204,14 +1180,15 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 
 				f.advanceRecoveryClock(20_000);
 				const coordinator = f.create();
-				coordinator.start();
+				await f.startAndWaitForRecovery(coordinator);
+				// 此处要验证后台定时器自行完成投递，不能手动驱动第二轮。
 				await vi.waitFor(
 					async () => {
 						expect((await coordinator.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
 							"awaiting_user_message",
 						);
 					},
-					{ timeout: 10_000 },
+					{ timeout: 10_000, interval: 100 },
 				);
 
 				const after = await loadWorkspaceState(f.scope.workspacePath);

@@ -1145,7 +1145,12 @@ export async function runIncrementalFullCheckCli(
 				(file) => !coverage?.completed?.has(file),
 			);
 			if (remainingFiles.length === 0) continue;
-			const subBatches = splitFilesIntoDeterministicSubBatches(project, remainingFiles);
+			const subBatches = splitFilesIntoDeterministicSubBatches(project, remainingFiles, {
+				history:
+					previousLedger?.environmentKeySha256 === runtimeEnv.environmentKeySha256
+						? previousLedger.fileRecordsByPath
+						: undefined,
+			});
 			const isSingleFullProjectBatch =
 				subBatches.length === 1 && remainingFiles.length === allTestFilesByProject[project].length;
 			for (let batchIdx = 0; batchIdx < subBatches.length; batchIdx++) {

@@ -194,6 +194,31 @@ describe("isolated Git test workspace fixture", () => {
 		expect(repository.runGit(["remote"]).stdout).toBe("");
 	});
 
+	it("每次重读全部本地路径配置，保留多值、空白及换行边界", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "configuration-paths" });
+		const localRemote = join(fixture.fixtureRootDirectoryPath, "本地 remote\n第二行 ");
+		mkdirSync(localRemote);
+		repository.runGit(["config", "Core.HooksPath", ""]);
+		repository.runGit(["config", "Remote.MixedCase.URL", localRemote]);
+		const config = join(repository.repositoryPath, ".git", "config");
+		const original = readFileSync(config, "utf8");
+		try {
+			for (const extra of [
+				"[Core]\n HooksPath = /\n HooksPath = .",
+				"[Core]\n WorkTree = /\n WorkTree = ..",
+				'[Remote "MixedCase"]\n URL = /',
+			]) {
+				writeFileSync(config, `${original}\n${extra}\n`);
+				expect(() => repository.runGit(["remote"])).toThrow(/escaped isolated Git fixture root/);
+			}
+			writeFileSync(config, `${original}\n[core]\n hooksPath\n`);
+			expect(() => repository.runGit(["remote"])).toThrow(/configuration has no value/);
+		} finally {
+			writeFileSync(config, original);
+		}
+	});
+
 	it("拒绝通过 Git shell alias 绕过 fixture 的命令边界", () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "alias-containment-repository" });

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { resolveCodexTaskReasoningEffortSelection } from "@/hooks/codex-task-reasoning-effort-selection";
 import type { RuntimeTerminalAgentModelSelectionOptionsResponse } from "@/runtime/types";
