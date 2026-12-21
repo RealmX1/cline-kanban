@@ -17,6 +17,7 @@ import {
 import { isReviewedPresentationTest } from "./train-conditional-scope";
 
 const DAY = 86_400_000;
+export const FAILURE_CAPABILITIES = ["train_conditional_acceptance_v1", "candidate_failure_acceptance_v1"] as const;
 const serial = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
 export function handbackProject(file: string) {
 	if (file.startsWith("web-ui/")) return "web:test";
@@ -40,6 +41,7 @@ export interface HandbackPlan {
 	inactiveIntegrations?: string[];
 	source?: "train" | "candidate";
 	taskId?: string;
+	operationId?: string;
 	train?: ConditionalValidationPreview;
 }
 
@@ -138,7 +140,7 @@ export function evaluateHandback(
 	if (!scope.changedFiles.length || scope.unknownReasons.length) return result("needs_evidence", "unknown_impact");
 	if (nowMs < evidence.startedAtMs || nowMs - evidence.startedAtMs >= DAY) return result("blocked", "expired");
 	const impact = new Set([...scope.changedFiles, ...scope.requiredAffectedTests]);
-	if (train && (plan.source !== "candidate" || evidence.exitCode !== 0)) {
+	if (train && (plan.operationId || plan.source !== "candidate" || evidence.exitCode !== 0)) {
 		const gate = train.preLandMainlineHealthGate;
 		const d = gate.decision;
 		if (
@@ -241,7 +243,8 @@ export function evaluateHandback(
 	)
 		return result("needs_evidence", "incomplete_coverage");
 	if (evidence.exitCode !== Number(failures.length > 0)) return result("blocked", "conflicting_exit");
-	if (!failures.length && (!train || plan.source === "candidate")) return result("passed", "strict_checks_passed");
+	if (!failures.length && (!train || (plan.source === "candidate" && !plan.operationId)))
+		return result("passed", "strict_checks_passed");
 	if (failures.length) {
 		if (evidence.probes.length > failures.length) return result("blocked", "unexpected_probes");
 		for (const reason of reasons) {
@@ -258,6 +261,19 @@ export function evaluateHandback(
 	return result("conditional_preview", "known_disjoint_failure");
 }
 
+export function handbackIssue(plan: HandbackPlan, failures: FileEvidence[], startedAtMs: number) {
+	const train = plan.train?.preLandMainlineHealthGate.decision;
+	const issue = evidenceDigest([
+		plan.platformKey,
+		train?.failedTestFiles.slice().sort(),
+		failures.flatMap(failureSignatures).sort(),
+	]);
+	return {
+		trackingMarker: `[handback-failure:${issue}]`,
+		expiresAtMs: Math.min(startedAtMs + DAY, train?.expiresAtMs ?? Infinity),
+	};
+}
+
 export function previewHandback(
 	plan: HandbackPlan,
 	evidence: Observations,
@@ -266,16 +282,12 @@ export function previewHandback(
 ) {
 	const assessment = evaluateHandback(plan, evidence, nowMs, !!trackingTaskId && trackingTaskId !== plan.taskId);
 	const train = plan.train?.preLandMainlineHealthGate.decision;
-	const issue = evidenceDigest([
-		plan.platformKey,
-		train?.failedTestFiles.slice().sort(),
-		assessment.failures.flatMap(failureSignatures).sort(),
-	]);
+	const { trackingMarker, expiresAtMs } = handbackIssue(plan, assessment.failures, evidence.startedAtMs);
 	return {
 		...assessment,
 		previewOnly: true,
 		originalExitCode: evidence.exitCode,
-		trackingMarker: `[handback-failure:${issue}]`,
+		trackingMarker,
 		decision:
 			assessment.disposition === "conditional_preview"
 				? {
@@ -289,7 +301,7 @@ export function previewHandback(
 						evidenceDigest: evidenceDigest(evidence),
 						trackingTaskId,
 						issuedAtMs: evidence.startedAtMs,
-						expiresAtMs: Math.min(evidence.startedAtMs + DAY, train?.expiresAtMs ?? Infinity),
+						expiresAtMs,
 					}
 				: null,
 	};

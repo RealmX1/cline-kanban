@@ -914,7 +914,7 @@ export async function runIncrementalFullCheckCli(
 			) {
 				integrity.batchInvalidated = true;
 				integrity.effectiveExitCode ||= 1;
-				integrity.reason = "交回分段报告与真实运行结果不一致";
+				integrity.reason ??= "交回分段报告与真实运行结果不一致";
 			}
 			if (integrity.abortedBySignal || integrity.batchInvalidated) {
 				if (observed) observed.files = null;

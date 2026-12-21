@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,8 +6,7 @@ import { baselineWebInputs, parsePlannerCliArgs } from "../../../scripts/plan-ba
 import { externalTrackerId, hasRequiredWebInventory, regressionPath } from "../../../scripts/run-handback-assessment";
 import {
 	evaluateHandback,
-	type HandbackPlan,
-	type Observations,
+	handbackIssue,
 	observationsSchema,
 	previewHandback,
 } from "../../../src/mainline-test-train/handback-assessment";
@@ -16,8 +14,6 @@ import {
 	canContinueAfterFailure,
 	captureHandbackSegment,
 	evidenceDigest,
-	type FileEvidence,
-	type HandbackSegment,
 } from "../../../src/mainline-test-train/handback-evidence";
 import {
 	handbackSubject,
@@ -31,110 +27,14 @@ import { evaluateTaskMessagePreflightGuard } from "../../../src/mainline-test-tr
 import { requestHandbackAdvice } from "../../../src/mainline-test-train/train-failure-assessment";
 import { linkValidationDependencies } from "../../../src/validation-cache/validation-worktree";
 
-const file = "web-ui/src/utils/format-compact-elapsed.test.ts";
-const guard = "test/runtime/example.test.ts";
-const now = 10000;
-function fixture() {
-	const plan: HandbackPlan = {
-		binding: {
-			baseRef: "main",
-			fixedBaseCommitSha: "a".repeat(40),
-			candidateHeadSha: "b".repeat(40),
-			candidateTreeOid: "c".repeat(40),
-			policySha256: "d".repeat(64),
-			dirtyPaths: [],
-			worktreeDirty: false,
-		},
-		scope: {
-			requiredAffectedTests: [guard],
-			allWebTests: [file],
-			changedFiles: ["src/example.ts"],
-			blockers: [],
-			unknownReasons: [],
-		},
-		platformKey: "mac",
-		rootEnvironment: "e".repeat(64),
-		webEnvironment: "f".repeat(64),
-		baseTree: "d".repeat(40),
-		manifest: "a".repeat(64),
-		rootFiles: [guard],
-		webFiles: [file],
-		packaged: false,
-	};
-	const red: FileEvidence = {
-		file,
-		passed: 1,
-		total: 2,
-		failures: [
-			{
-				line: 14,
-				column: 2,
-				test: "f".repeat(64),
-				error: "c".repeat(64),
-				source: createHash("sha256").update(readFileSync(file)).digest("hex"),
-			},
-		],
-	};
-	const segment = (f: FileEvidence): HandbackSegment => ({
-		name: "web:test",
-		exitCode: Number(!!f.failures.length),
-		signal: null,
-		files: [structuredClone(f)],
-	});
-	const pass = () => segment({ ...red, passed: 2, failures: [] });
-	const evidence: Observations = {
-		schemaVersion: 1,
-		kind: "handback-observations",
-		planDigest: evidenceDigest(plan),
-		startedAtMs: now - 1,
-		exitCode: 1,
-		segments: [
-			...["lint", "typecheck", "web:typecheck", "test:policy"].map((name) => ({
-				name,
-				exitCode: 0,
-				signal: null,
-				files: [],
-			})),
-			segment(red),
-			{
-				name: "precommit-safe",
-				exitCode: 0,
-				signal: null,
-				files: [{ file: guard, total: 1, passed: 1, failures: [] }],
-			},
-		],
-		probes: [{ file, candidate: [pass(), pass()], baseline: [pass(), segment(red)] }],
-		advice: { severity: "warning", recommendation: "accept_disjoint" },
-	};
-	return { plan, evidence, red, pass, fail: () => segment(red) };
-}
+import { file, fixture, now, withTrain } from "./handback-fixture";
 
-function withTrain(plan: HandbackPlan) {
-	plan.train = {
-		schemaVersion: 2,
-		requiredExecutorCapabilities: ["train_conditional_acceptance_v1"],
-		candidateBinding: plan.binding,
-		preLandMainlineHealthGate: {
-			mode: "train_conditional_acceptance_v1",
-			platformKey: plan.platformKey,
-			requiredAffectedTests: [guard],
-			decision: {
-				runId: "train-x",
-				targetCommitSha: "a".repeat(40),
-				targetTreeOid: plan.baseTree,
-				rootEnvironmentKeySha256: plan.rootEnvironment,
-				webEnvironmentKeySha256: plan.webEnvironment,
-				failureFingerprint: "b".repeat(64),
-				failedTestFiles: [file],
-				severity: "error",
-				issuedAtMs: now - 100,
-				expiresAtMs: now + 100,
-				revoked: false,
-			},
-		},
-	};
-}
 describe("交回失败评估", () => {
+	it("断言字段重排不改变跟踪标记", () => {
+		const { plan, evidence, red } = fixture();
+		const restored = observationsSchema.parse(evidence);
+		expect(handbackIssue(plan, [red], now)).toEqual(handbackIssue(plan, restored.segments[4].files ?? [], now));
+	});
 	it("任务隔离复验使用任务独立安装，列车仍默认使用主仓，双方均排除 dist", () => {
 		const dir = mkdtempSync(join(tmpdir(), "handback-deps-"));
 		try {

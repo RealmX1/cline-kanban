@@ -15,6 +15,7 @@ import {
 	resolveWebUiRuntimeSharedDependencyGraph,
 } from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import { effectiveTrainWatermark } from "../src/mainline-test-train/effective-train-watermark";
+import { FAILURE_CAPABILITIES } from "../src/mainline-test-train/handback-assessment";
 import {
 	hasLiveMainlineTrainOrCoordinatorOwner,
 	isLaunchdMainlineTrainAgentLoaded,
@@ -56,7 +57,7 @@ import {
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { runReadOnlyGit, writeJsonAtomically } from "../src/validation-cache/validation-cache-io";
 import { createTemporaryValidationWorktree } from "../src/validation-cache/validation-worktree";
-import { planChangedFiles } from "./run-affected-checks";
+import { analyzeAlwaysSkippedTestFile, planChangedFiles } from "./run-affected-checks";
 
 interface PlannerCliArgs {
 	help: boolean;
@@ -370,7 +371,9 @@ function enumerateWebTests(root: string, base: string, affected: AffectedChecksJ
 async function main(): Promise<void> {
 	const args = parsePlannerCliArgs(process.argv.slice(2));
 	if (args.capabilities) {
-		process.stdout.write(`${JSON.stringify({ capabilities: [TASK_VALIDATION_CAPABILITY] })}\n`);
+		process.stdout.write(
+			`${JSON.stringify({ capabilities: [TASK_VALIDATION_CAPABILITY, ...FAILURE_CAPABILITIES] })}\n`,
+		);
 		return;
 	}
 	if (args.help) {
@@ -683,10 +686,12 @@ async function main(): Promise<void> {
 
 	if (args.json) {
 		let handbackScope: HandbackScope | undefined;
+		let handbackInventory: { allRoot: string[]; inactiveIntegrations: string[] } | undefined;
 		if (args.handbackScope) {
+			const allRoot = collectAllLiveRootTestFiles(repoRoot);
 			const safety = computeUnbudgetedSafetyImpactSet(affectedPlan, {
 				repositoryRootPath: repoRoot,
-				allLiveRootTestFiles: collectAllLiveRootTestFiles(repoRoot),
+				allLiveRootTestFiles: allRoot,
 			});
 			const dim = decision.dimensions;
 			if (hasUnenumeratedWebImpact(repoRoot, affectedPlan, decision.matchedWebRuntimePaths))
@@ -719,10 +724,20 @@ async function main(): Promise<void> {
 				unknownReasons: [...scopeUnknown, ...safety.unknownReasons],
 				blockers,
 			};
+			handbackInventory = {
+				allRoot,
+				inactiveIntegrations: handbackScope.requiredAffectedTests.filter(
+					(f) =>
+						f.endsWith(".integration.test.ts") &&
+						allRoot.includes(f) &&
+						!affectedPlan.changedFiles.includes(f) &&
+						analyzeAlwaysSkippedTestFile(f, readFileSync(join(repoRoot, f), "utf8")).alwaysSkipped,
+				),
+			};
 			if (handbackScope.unknownReasons.length || blockers.length) delete decision.conditionalValidationPreview;
 		}
 		process.stdout.write(
-			`${JSON.stringify({ ...decision, handbackScope, failureAssessment: assessment }, null, 2)}\n`,
+			`${JSON.stringify({ ...decision, handbackScope, handbackInventory, failureAssessment: assessment }, null, 2)}\n`,
 		);
 		return;
 	}
