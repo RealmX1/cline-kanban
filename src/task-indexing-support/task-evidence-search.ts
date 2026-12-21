@@ -1,0 +1,167 @@
+import pLimit from "p-limit";
+import type { RuntimeProjectSummary } from "../core/api-contract";
+import { deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl } from "../core/git-remote-repository-identity";
+import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import {
+	type EvidenceQuery,
+	type EvidenceResult,
+	type TaskEvidenceSearch,
+	type WorkspaceEvidence,
+	workspaceEvidenceSchema,
+} from "../core/task-evidence-search-contract";
+import {
+	buildOutboundEndpointFromPairedPeerRecord,
+	listPairedPeerKanbanInstanceRecordsWithAccessToken,
+} from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import {
+	classifyPeerKanbanInstanceIngressRequestFailure,
+	createPeerKanbanInstanceIngressTrpcClient,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import { readPeerKanbanInstanceProjectCatalog } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
+import { evidenceRelevance } from "./task-evidence-index";
+
+type Project = Pick<RuntimeProjectSummary, "id" | "name" | "gitRemoteOriginUrl">;
+type Search = (workspaceId: string, query: EvidenceQuery, deadline?: number) => Promise<WorkspaceEvidence>;
+interface Member {
+	project: Project;
+	device: string;
+	instance: string;
+	search: Search | null;
+	reason?: string;
+}
+
+export function selectEvidenceMembers<T extends Pick<Member, "project" | "instance">>(
+	members: T[],
+	workspaceId?: string,
+) {
+	if (!workspaceId) return members;
+	const anchor = members.find((m) => m.project.id === workspaceId);
+	if (!anchor) throw new Error("找不到指定项目，未扩大搜索范围");
+	const identity = deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl(anchor.project.gitRemoteOriginUrl);
+	if (!identity) return [anchor];
+	const same = members.filter(
+		(m) => deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl(m.project.gitRemoteOriginUrl) === identity,
+	);
+	const unique = (member: T) => same.filter((m) => m.instance === member.instance).length === 1;
+	return unique(anchor) ? same.filter(unique) : [anchor];
+}
+
+export async function searchTaskEvidence(
+	input: TaskEvidenceSearch,
+	local: Project[],
+	search: Search,
+): Promise<EvidenceResult> {
+	const deadline = Date.now() + 90_000;
+	const gaps: string[] = [];
+	const members: Member[] = local.map((project) => ({ project, device: "本机", instance: "local", search }));
+	const peers = await listPairedPeerKanbanInstanceRecordsWithAccessToken().catch(() => {
+		gaps.push("配对设备目录不可读");
+		return [];
+	});
+	await Promise.all(
+		peers.map(async (peer) => {
+			const catalog = await readPeerKanbanInstanceProjectCatalog(peer, { requestTimeoutMs: 4000 }).catch(() => null);
+			const current = catalog?.reachability.status === "reachable" && !catalog.projectsAreFromLastSuccessfulRead;
+			if (!current)
+				gaps.push(
+					`${peer.displayName} · ${catalog?.reachability.status === "access_denied" ? "access_denied" : catalog?.projectsAreFromLastSuccessfulRead ? "离线，仅有旧目录" : (catalog?.reachability.status ?? "目录不可读")}`,
+				);
+			if (!catalog || catalog.reachability.status === "access_denied") return;
+			const access = catalog.owningInstanceAdvertisedAccess;
+			const supported = current && access?.peerProtocolVersionCompatible && access.supportsTaskEvidenceSearch;
+			for (const project of catalog.projects) {
+				const qualified = parsePeerKanbanInstanceQualifiedWorkspaceId(project.id);
+				if (!qualified || qualified.persistentKanbanInstanceId !== peer.persistentKanbanInstanceId) continue;
+				members.push({
+					project,
+					device: catalog.peer.displayName,
+					instance: qualified.persistentKanbanInstanceId,
+					reason: !current ? "设备离线，不使用旧命中" : "对端未声明会话检索能力或协议不兼容",
+					search: supported
+						? async (_, query) => {
+								const client = createPeerKanbanInstanceIngressTrpcClient(
+									buildOutboundEndpointFromPairedPeerRecord(peer),
+									{
+										workspaceId: qualified.workspaceId,
+										requestTimeoutMs: Math.max(1, Math.min(deadline - Date.now(), 55000)),
+									},
+								);
+								return workspaceEvidenceSchema.parse(
+									await client.runtime.searchWorkspaceEvidence.mutate(query),
+								);
+							}
+						: null,
+				});
+			}
+		}),
+	);
+	if (input.workspaceId && !members.some((m) => m.project.id === input.workspaceId))
+		return {
+			scope: "same_repository",
+			includeToolOutput: input.includeToolOutput,
+			gaps: [...gaps, "找不到指定项目，未扩大范围"],
+			coverage: [],
+			hits: [],
+		};
+	const targets = selectEvidenceMembers(members, input.workspaceId);
+	if (!input.allProjects) {
+		const anchor = targets[0];
+		const origin = deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl(anchor.project.gitRemoteOriginUrl);
+		if (!origin) gaps.push("当前项目缺少可核验的网络仓库来源，仅搜索指定工作区");
+		else if (
+			members.some(
+				(m) =>
+					!targets.includes(m) &&
+					deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl(m.project.gitRemoteOriginUrl) === origin,
+			)
+		)
+			gaps.push("同一设备存在多个同源副本，未自动合并");
+	}
+	const limit = pLimit(4);
+	const query = { query: input.query, includeToolOutput: input.includeToolOutput, limit: input.limit };
+	const results = await Promise.all(
+		targets.map((member) =>
+			limit(async () => {
+				const workspaceId = member.project.id;
+				let reason = member.reason;
+				let result: WorkspaceEvidence | undefined;
+				if (Date.now() >= deadline) reason = "查询超时，未覆盖此项目";
+				else if (member.search) {
+					try {
+						result = await member.search(workspaceId, query, deadline);
+					} catch (error) {
+						reason =
+							member.instance === "local"
+								? "本地项目读取失败"
+								: classifyPeerKanbanInstanceIngressRequestFailure(error).reasonCode;
+					}
+				}
+				const { hits, ...coverage } = result ?? {
+					hits: [],
+					cards: 0,
+					sessions: 0,
+					indexed: 0,
+					gaps: [reason ?? "不可用"],
+				};
+				return {
+					coverage: { ...coverage, workspaceId, project: member.project.name, device: member.device },
+					hits: hits.map((hit, rank) => ({
+						...hit,
+						workspaceId,
+						score: (hit.exact ? 1 : evidenceRelevance(input.query, hit.excerpt)) / (60 + rank + 1),
+					})),
+				};
+			}),
+		),
+	);
+	const hits = results
+		.flatMap((r) => r.hits)
+		.sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || b.timestamp - a.timestamp);
+	return {
+		scope: input.allProjects ? "all_projects" : "same_repository",
+		includeToolOutput: query.includeToolOutput,
+		gaps,
+		coverage: results.map((r) => r.coverage),
+		hits: hits.slice(0, input.limit),
+	};
+}

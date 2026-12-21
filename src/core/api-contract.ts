@@ -2990,6 +2990,7 @@ export const runtimeProjectSummarySchema = z.object({
 			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
 			supportsTaskVisualizationRead: z.boolean().optional(),
+			supportsTaskEvidenceSearch: z.boolean().optional(),
 			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
 			defaultAgentId: runtimeAgentIdSchema.nullable().optional(),
 			installedAgentIds: z.array(runtimeAgentIdSchema).optional(),

@@ -1,3 +1,13 @@
+import {
+	type EvidenceQuery,
+	type EvidenceResult,
+	evidenceQuerySchema,
+	evidenceResultSchema,
+	type TaskEvidenceSearch,
+	taskEvidenceSearchSchema,
+	type WorkspaceEvidence,
+	workspaceEvidenceSchema,
+} from "../core/task-evidence-search-contract";
 // Defines the typed TRPC boundary between the browser and the local runtime.
 // Keep request and response contracts plus workspace-scoped procedures here,
 // and delegate domain behavior to runtime-api.ts and lower-level services.
@@ -1101,6 +1111,8 @@ export interface RuntimeTrpcContext {
 	// 跨实例认领：来访实例侧的认领作业（本机 CLI 与界面只调它，由它去调所属实例）。
 	peerTaskClaimApi?: PeerTaskClaimService;
 	taskLookupConversationApi?: TaskLookupConversationService;
+	searchTaskEvidence?: (input: TaskEvidenceSearch) => Promise<EvidenceResult>;
+	searchWorkspaceEvidence?: (workspaceId: string, input: EvidenceQuery) => Promise<WorkspaceEvidence>;
 	taskIndexingSupportApi?: TaskIndexingSupportRuntimeService;
 	independentTaskCreationApi?: IndependentTaskCreationService;
 	taskMainSessionHandoverApi?: {
@@ -2018,11 +2030,12 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			failureCode: string | null,
 			resultData: unknown = null,
 		) => {
-			// 账号活动核对与公开确认列表虽然经由 POST 读取，均不写入用户决定。
+			// 会话检索、账号活动核对与公开确认列表经 POST 只读，不登记为写操作。
 			if (
 				type !== "mutation" ||
 				path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH ||
 				path === "deviceUsagePeer.checkClaudeActivity" ||
+				path === "runtime.searchWorkspaceEvidence" ||
 				path === "workspace.listPublicMainConfirmations"
 			)
 				return;
@@ -2667,6 +2680,14 @@ const runtimeApplicationSupportProcedureRouter = t.router({
 		.input(runtimeReadAgentPromptImageAttachmentsRequestSchema)
 		.output(z.array(runtimeTaskImageSchema))
 		.query(({ input }) => readPersistentAgentPromptImageAttachments(input.imageAttachmentIds)),
+	searchTaskEvidence: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(taskEvidenceSearchSchema)
+		.output(evidenceResultSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.searchTaskEvidence || ctx.peerKanbanInstanceAccessorPrincipal)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			return ctx.searchTaskEvidence(input);
+		}),
 	createTaskLookupConversation: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(createTaskLookupConversationRequestSchema)
 		.output(taskLookupConversationSchema)
@@ -3312,6 +3333,13 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskChatMessagesResponseSchema)
 		.query(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.getTaskChatMessages(ctx.workspaceScope, input);
+		}),
+	searchWorkspaceEvidence: workspaceProcedure
+		.input(evidenceQuerySchema)
+		.output(workspaceEvidenceSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.searchWorkspaceEvidence) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return ctx.searchWorkspaceEvidence(ctx.workspaceScope.workspaceId, input);
 		}),
 	getTaskConversationHistoryPage: workspaceProcedure
 		.input(runtimeTaskConversationHistoryPageRequestSchema)

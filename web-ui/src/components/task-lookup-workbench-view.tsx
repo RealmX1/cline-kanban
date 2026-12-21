@@ -19,6 +19,7 @@ import { useResizeDrag } from "@/resize/use-resize-drag";
 import type { TaskLookupCandidate } from "@/runtime/task-lookup-conversation-query";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import { useJsonLocalStorageValue } from "@/utils/react-use";
+import { TaskEvidenceSearchPanel } from "./task-evidence-search-panel";
 
 type TaskLookupWorkbenchModule = "query_history" | "candidate_details" | "query_scope_and_executor";
 const MODULE_LABELS: Record<TaskLookupWorkbenchModule, string> = {
@@ -63,14 +64,18 @@ function TaskLookupExecutorSettings({ controller }: { controller: TaskLookupWork
 }
 
 export function TaskLookupWorkbenchView({
+	workspaceId = null,
+	includeAllProjectsByDefault = false,
 	controller,
 	projects,
 	onOpenTask,
 	returnLabel = "返回任务",
 }: {
+	workspaceId?: string | null;
+	includeAllProjectsByDefault?: boolean;
 	controller: TaskLookupWorkbenchController;
 	projects: readonly { id: string; name: string }[];
-	onOpenTask: (projectId: string, taskId: string) => void;
+	onOpenTask: (projectId: string, taskId: string, createdAt?: number) => void;
 	returnLabel?: string;
 }) {
 	const isMobile = useIsMobile();
@@ -84,6 +89,7 @@ export function TaskLookupWorkbenchView({
 		LocalStorageKey.TaskLookupWorkbenchSlotRatio,
 		0.5,
 	);
+	const [showSearch, setShowSearch] = useState(false);
 	const [mobilePanel, setMobilePanel] = useState<"conversation" | TaskLookupWorkbenchModule>("conversation");
 	const [previewRequestKey, setPreviewRequestKey] = useState(0);
 	const [isPreparingQuestionImages, setIsPreparingQuestionImages] = useState(false);
@@ -503,8 +509,27 @@ export function TaskLookupWorkbenchView({
 				<span className="min-w-0 truncate text-sm font-medium">
 					AI 查卡{controller.conversation ? ` · ${controller.conversation.title}` : ""}
 				</span>
+				<Button onClick={() => setShowSearch((value) => !value)}>{showSearch ? "返回 AI 查卡" : "搜会话"}</Button>
 			</header>
-			{isMobile ? (
+			<TaskEvidenceSearchPanel
+				key={JSON.stringify([workspaceId, includeAllProjectsByDefault])}
+				hidden={!showSearch}
+				workspaceId={workspaceId}
+				projectName={projects.find((project) => project.id === workspaceId)?.name}
+				includeAllProjectsByDefault={includeAllProjectsByDefault}
+				onOpenTask={(project, id, createdAt) => {
+					controller.close();
+					onOpenTask(project, id, createdAt);
+				}}
+				draftUnavailable={controller.isPending || controller.isLoading || isPreparingQuestionImages}
+				onAddToDraft={(citation) => {
+					const draft = controller.draftQuestion;
+					controller.setDraftQuestion(draft ? `${draft}\n\n${citation}` : citation);
+					setMobilePanel("conversation");
+					setShowSearch(false);
+				}}
+			/>
+			{showSearch ? null : isMobile ? (
 				<>
 					<nav aria-label="查卡工作台页签" className="flex shrink-0 overflow-x-auto border-b border-border">
 						{(["conversation", ...Object.keys(MODULE_LABELS)] as const).map((panel) => (

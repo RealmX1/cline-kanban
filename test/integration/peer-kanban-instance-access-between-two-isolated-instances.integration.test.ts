@@ -858,8 +858,22 @@ describe(
 				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
+				supportsTaskEvidenceSearch: true,
 				defaultAgentId: "claude",
 				installedAgentIds: expect.arrayContaining(["claude"]),
+			});
+			const evidence = await accessor.cli("task", "search", "来访实例改的标题", "--all-projects");
+			expect(evidence.json).toMatchObject({
+				ok: true,
+				scope: "all_projects",
+				includeToolOutput: false,
+				hits: expect.arrayContaining([
+					expect.objectContaining({
+						taskId: owningTaskId,
+						workspaceId: `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`,
+						kind: "overview",
+					}),
+				]),
 			});
 			const createFromWebUi = async (idempotencyKey: string) =>
 				(

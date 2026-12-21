@@ -761,6 +761,8 @@ export default function App(): ReactElement {
 	};
 	const taskLookupWorkbenchContent = taskLookupWorkbench.isOpen ? (
 		<TaskLookupWorkbenchView
+			workspaceId={currentProjectId}
+			includeAllProjectsByDefault={isBoardScopeAllProjectsSelected}
 			controller={taskLookupWorkbench}
 			projects={projects}
 			onOpenTask={handleOpenTaskInProject}
