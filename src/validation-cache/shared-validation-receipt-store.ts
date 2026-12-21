@@ -399,6 +399,15 @@ function computeFileSha256OrNull(filePath: string): string | null {
 	}
 }
 
+export function validationPlatformKey(
+	osPlatform: string = process.platform,
+	cpuArch: string = process.arch,
+	nodeVersion: string = process.version,
+) {
+	const nodeMajor = /^v?(\d+)/u.exec(nodeVersion)?.[1] ?? nodeVersion;
+	return `${osPlatform}-${cpuArch}-node${nodeMajor}`;
+}
+
 export function computeValidationRuntimeEnvironment(
 	repositoryPath: string,
 	overrides?: {
@@ -414,8 +423,7 @@ export function computeValidationRuntimeEnvironment(
 	const nodeVersion = overrides?.nodeVersion ?? process.version;
 	const nodeModulesAbi = overrides?.nodeModulesAbi ?? process.versions.modules;
 	const dependencyScope = overrides?.dependencyScope ?? "root";
-	const nodeMajor = /^v?(\d+)/u.exec(nodeVersion)?.[1] ?? nodeVersion;
-	const platformKey = `${osPlatform}-${cpuArch}-node${nodeMajor}`;
+	const platformKey = validationPlatformKey(osPlatform, cpuArch, nodeVersion);
 
 	const rootLockfileSha256 = computeFileSha256OrNull(join(repositoryPath, "package-lock.json"));
 	const webLockfileSha256 = computeFileSha256OrNull(join(repositoryPath, "web-ui", "package-lock.json"));

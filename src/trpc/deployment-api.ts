@@ -24,6 +24,7 @@ import type {
 } from "../core/api-contract";
 import { isLocalInterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { GetRelationNeighborhoodSummaryResponse } from "../core/work-unit-relation-read-api-contract";
+import { readLocalDeploymentStatus } from "../deployment/local-deployment-status";
 import { isChecklistOfPostDeployVerificationTaskFullyChecked } from "../deployment/post-deploy-verification-closure-application";
 import { listPostDeployVerificationDeferredNaturalUsageObservationRecords } from "../deployment/post-deploy-verification-deferred-natural-usage-observation-records";
 import { isPostDeployVerificationTaskClosed } from "../deployment/post-deploy-verification-deployment-group-task-assembly";
@@ -102,6 +103,7 @@ function describeConsumeFailure(reason: ConsumePendingConfirmationFailureReason 
 
 export function createDeploymentApi(deps: CreateDeploymentApiDependencies): RuntimeTrpcContext["deploymentApi"] {
 	const api: RuntimeTrpcContext["deploymentApi"] = {
+		getLocalDeploymentStatus: readLocalDeploymentStatus,
 		getPostDeployVerificationWorkspaceOverview: async (scope) => {
 			const state = await api.getPostDeployVerificationState(scope, {});
 			return summarizePostDeployVerificationWorkspace(state.deploymentGroups, state.activeDeploymentId);

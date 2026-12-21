@@ -98,7 +98,7 @@ function collectInformationItemsShown(host: HTMLElement): string[] {
 	if (host.querySelector("[data-task-created-at-pill]")) shown.push("created-at-pill");
 	if (host.querySelector("[data-agent-response-generation-stopped-pill]")) shown.push("stopped-pill");
 	if (host.querySelector("[data-last-conversation-progress-pill]")) shown.push("progress-pill");
-	if (host.querySelector("[data-task-pinboard-pinned-marker]")) shown.push("pinned-marker");
+	if (host.querySelector("[data-task-card-corner-status-indicator=pinned]")) shown.push("pinned-marker");
 	if (host.querySelector("[data-task-directory]")) shown.push("directory");
 	if (host.textContent?.includes("Fix cache anchor for restored sessions")) shown.push("title");
 	if (host.textContent?.includes("Cancel")) shown.push("cancel-automatic-action");
@@ -301,10 +301,13 @@ describe("TaskCardBody 的视觉密度", () => {
 		expect(host.querySelector(".-left-2")).toBeNull();
 		expect(host.querySelector(".kb-board-card-surface")?.className).not.toContain("border-border-bright");
 		const metadataRow = host.querySelector("[data-task-card-compact-metadata-row]");
-		expect(metadataRow?.querySelector("[data-task-created-at-pill]")?.textContent).toBe("3d");
+		expect(metadataRow?.querySelector("[data-task-created-at-pill]")?.textContent).toBe("3.0d");
 		expect(metadataRow?.querySelector("[data-agent-response-generation-stopped-pill]")).toBeNull();
 		expect(metadataRow?.querySelector("[data-last-conversation-progress-pill]")).not.toBeNull();
-		expect(metadataRow?.querySelector("[data-task-pinboard-pinned-marker]")).not.toBeNull();
+		expect(metadataRow?.querySelector("[data-task-card-corner-status-indicator=pinned]")).toBeNull();
+		expect(
+			host.querySelector("[data-task-card-corner-status-indicator=pinned]")?.getAttribute("data-task-card-corner"),
+		).toBe("topLeft");
 		expect(metadataRow?.hasAttribute("data-task-directory")).toBe(true);
 		const cancelButton = [...host.querySelectorAll("button")].find((button) =>
 			button.textContent?.includes("Cancel"),

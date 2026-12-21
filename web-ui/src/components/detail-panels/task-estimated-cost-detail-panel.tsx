@@ -35,65 +35,6 @@ function formatSessionCostValue(costUsd: number | null, unpricedTokens: number, 
 	return `${isLowerBound ? "≥" : ""}${formatEstimatedCostUsdCompact(costUsd)}`;
 }
 
-/**
- * 看板顶部快捷窗口选择器：无需打开任务详情即可全局切换卡片的近期成本统计窗口。
- */
-export function TaskEstimatedCostWindowSelectorPopover(): ReactElement {
-	const windowPreference = useTaskEstimatedCostWindowPreference();
-	const currentLabel = windowPreference === "off" ? "总计" : formatTaskEstimatedCostWindowShortLabel(windowPreference);
-	return (
-		<Popover.Root>
-			<Popover.Trigger asChild>
-				<button
-					type="button"
-					data-task-estimated-cost-window-selector-trigger=""
-					aria-label={`卡片成本窗口：${currentLabel}`}
-					title="切换 Task Card 近期估算成本窗口（默认 1 小时）"
-					className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm px-1.5 text-xs text-text-secondary tabular-nums hover:bg-surface-2 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
-				>
-					<Coins size={13} className="shrink-0" />
-					<span className="max-[769px]:hidden">{currentLabel}</span>
-				</button>
-			</Popover.Trigger>
-			<Popover.Portal>
-				<Popover.Content
-					aria-label="卡片近期成本统计窗口"
-					align="end"
-					sideOffset={4}
-					data-mobile-focus-view-idle-collapse-suspension=""
-					className="z-50 w-56 rounded-md border border-border-bright bg-surface-1 p-2.5 text-xs text-text-primary shadow-lg"
-				>
-					<div className="space-y-2">
-						<div className="font-medium text-text-primary">卡片近期成本窗口</div>
-						<div role="group" aria-label="切换卡片近期成本窗口" className="grid grid-cols-3 gap-1">
-							{TASK_ESTIMATED_COST_WINDOW_OPTIONS.map((option) => {
-								const isSelected = windowPreference === option.value;
-								return (
-									<button
-										key={String(option.value)}
-										type="button"
-										onClick={() => setTaskEstimatedCostWindowPreference(option.value)}
-										aria-pressed={isSelected}
-										className={cn(
-											"rounded-sm px-2 py-1 text-[11px] transition-colors",
-											isSelected
-												? "bg-accent font-medium text-surface-0"
-												: "bg-surface-2 text-text-secondary hover:text-text-primary",
-										)}
-									>
-										{option.shortLabel}
-									</button>
-								);
-							})}
-						</div>
-						<p className="text-[11px] text-text-tertiary">作用于全部项目卡片药丸与详情拆解。</p>
-					</div>
-				</Popover.Content>
-			</Popover.Portal>
-		</Popover.Root>
-	);
-}
-
 export function TaskEstimatedCostDetailPanel({
 	workspaceId,
 	taskCardId,

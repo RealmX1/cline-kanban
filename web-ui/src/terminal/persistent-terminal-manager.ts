@@ -53,11 +53,7 @@ import {
 	stashTerminalInputBoxToPromptLibrary,
 } from "@/terminal/terminal-input-box-stash-shortcut";
 import { createKanbanTerminalOptions } from "@/terminal/terminal-options";
-import {
-	appendTerminalHeuristicText,
-	hasInterruptAcknowledgement,
-	hasLikelyShellPrompt,
-} from "@/terminal/terminal-prompt-heuristics";
+import { appendTerminalHeuristicText, hasLikelyShellPrompt } from "@/terminal/terminal-prompt-heuristics";
 import {
 	extractTerminalScrollbackTranscriptLogicalLines,
 	hasTerminalScrollbackTranscriptContent,
@@ -84,7 +80,6 @@ function terminalOutputDemandExperimentEnabled(strategy: "hidden_page" | "inacti
 }
 const SHIFT_ENTER_SEQUENCE = "\n";
 const RESIZE_DEBOUNCE_MS = 50;
-const INTERRUPT_IDLE_SETTLE_MS = 250;
 const TERMINAL_RECONNECT_INITIAL_DELAY_MS = 250;
 const TERMINAL_RECONNECT_MAX_DELAY_MS = 5_000;
 // EXPERIMENT_NODE: 连接连续健康 5 秒后清零重连退避，后续按真实弱网体验校准稳定窗口。
@@ -135,7 +130,7 @@ interface PersistentTerminalSubscriber {
 	onConnectionReady?: (taskId: string) => void;
 	onLastError?: (message: string | null) => void;
 	onSummary?: (summary: RuntimeTaskSessionSummary) => void;
-	onOutputText?: (text: string) => void;
+	onOutputText?: (text: string, parsedWriteSequence?: number) => void;
 	onSearchOpenRequested?: () => void;
 	onSearchResults?: (results: TerminalSearchResultState) => void;
 	/** 用户是否已把视口从最新输出处滚开 —— 驱动「跳到最新」按钮的显隐。 */
@@ -374,6 +369,8 @@ class PersistentTerminal {
 	} | null = null;
 	private outputAcknowledgementTimer: ReturnType<typeof setTimeout> | null = null;
 	private terminalWriteQueue: Promise<void> = Promise.resolve();
+	// 排队时编号。开始等待提示符之前已经收到的输出，即使稍后才解析，也不能证明 Shell 已返回。
+	private outputWriteSequence = 0;
 	// 写队列的代次。discardStalledTerminalWriteQueue 换得掉 terminalWriteQueue 这个「队尾指针」，却取消不了
 	// 已经排在旧链上、正等着前驱 write 回调的那些 link——而写队列卡死最常见的成因（xterm 写缓冲积压、
 	// rAF/setTimeout 被节流）恰恰会稍后解冻，把整条旧链排空。每次入队记下当时的代次，执行体里发现代次
@@ -1106,10 +1103,10 @@ class PersistentTerminal {
 		}
 	}
 
-	private notifyOutputText(text: string): void {
+	private notifyOutputText(text: string, parsedWriteSequence?: number): void {
 		this.markTerminalContentPresent();
 		for (const subscriber of this.subscribers) {
-			subscriber.onOutputText?.(text);
+			subscriber.onOutputText?.(text, parsedWriteSequence);
 		}
 	}
 
@@ -1368,6 +1365,7 @@ class PersistentTerminal {
 	): Promise<void> {
 		const ackBytes = options.ackBytes ?? 0;
 		const notifyText = options.notifyText ?? null;
+		const writeSequence = notifyText ? ++this.outputWriteSequence : undefined;
 		const enqueuedAt = performance.now();
 		const generationAtEnqueue = this.discardedTerminalWriteQueueGeneration;
 		const controlSocketAtEnqueue = this.controlSocket;
@@ -1417,7 +1415,7 @@ class PersistentTerminal {
 								this.slowFlushLogged = false;
 							}
 							if (notifyText) {
-								this.notifyOutputText(notifyText);
+								this.notifyOutputText(notifyText, writeSequence);
 							}
 							this.keepScrolledToBottom(shouldKeepScrolledToBottom);
 							resolve();
@@ -2106,6 +2104,10 @@ class PersistentTerminal {
 		this.terminal.focus();
 	}
 
+	isReadyForInput(): boolean {
+		return this.connectionReady && this.canSendTerminalInputToCurrentSession();
+	}
+
 	input(text: string): boolean {
 		if (!this.canSendTerminalInputToCurrentSession()) {
 			return false;
@@ -2245,18 +2247,28 @@ class PersistentTerminal {
 		this.requestSnapshotResync();
 	}
 
-	waitForLikelyPrompt(timeoutMs: number): Promise<boolean> {
+	private readShellPromptBeforeCursor(): string | null {
+		const current = this.terminal.buffer.active;
+		if (current.type !== "normal") return null;
+		const line = current.getLine(current.baseY + current.cursorY);
+		const prefix = line?.translateToString(false, 0, current.cursorX);
+		return prefix && hasLikelyShellPrompt(prefix) ? prefix : null;
+	}
+
+	waitForLikelyPrompt(timeoutMs: number, acceptCurrentPrompt = false): Promise<boolean> {
 		if (timeoutMs <= 0) {
 			return Promise.resolve(false);
 		}
+
+		// 新终端的提示符可能已随首份快照到达。中断旧进程时必须等待新输出，不能复用旧行或仅凭 ^C 回显发送。
+		if (acceptCurrentPrompt && this.readShellPromptBeforeCursor()) return Promise.resolve(true);
+		const previousWriteSequence = this.outputWriteSequence;
 
 		this.continuousOutputObservationCount += 1;
 		this.updateOutputDemandForVisibility();
 		return new Promise((resolve) => {
 			let buffer = "";
-			let sawInterruptAcknowledgement = false;
 			let settled = false;
-			let idleTimer: number | null = null;
 
 			const cleanup = (result: boolean) => {
 				if (settled) {
@@ -2264,38 +2276,20 @@ class PersistentTerminal {
 				}
 				settled = true;
 				window.clearTimeout(timeoutId);
-				if (idleTimer !== null) {
-					window.clearTimeout(idleTimer);
-				}
 				unsubscribe();
 				this.continuousOutputObservationCount -= 1;
 				this.updateOutputDemandForVisibility();
 				resolve(result);
 			};
 
-			const scheduleIdleCompletion = () => {
-				if (!sawInterruptAcknowledgement) {
-					return;
-				}
-				if (idleTimer !== null) {
-					window.clearTimeout(idleTimer);
-				}
-				idleTimer = window.setTimeout(() => {
-					cleanup(true);
-				}, INTERRUPT_IDLE_SETTLE_MS);
-			};
-
 			const unsubscribe = this.subscribe({
-				onOutputText: (text) => {
+				onOutputText: (text, parsedWriteSequence) => {
+					if (parsedWriteSequence === undefined || parsedWriteSequence <= previousWriteSequence) return;
 					buffer = appendTerminalHeuristicText(buffer, text);
-					if (hasLikelyShellPrompt(buffer)) {
-						cleanup(true);
-						return;
-					}
-					if (hasInterruptAcknowledgement(buffer)) {
-						sawInterruptAcknowledgement = true;
-					}
-					scheduleIdleCompletion();
+					// zsh RPROMPT 绘制右侧文本后把光标移回左提示符后方。以解析后的光标位置为准，
+					// 同时要求本次新输出确实打印过该提示符，避免仅移动光标或中断回显命中旧行。
+					const prompt = this.readShellPromptBeforeCursor();
+					if (prompt && buffer.includes(prompt)) cleanup(true);
 				},
 			});
 

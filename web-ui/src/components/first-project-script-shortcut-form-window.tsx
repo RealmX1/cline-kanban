@@ -94,6 +94,7 @@ function FirstProjectScriptShortcutForm({
 	const [newShortcutIcon, setNewShortcutIcon] = useState<RuntimeShortcutPickerIconId>("play");
 	const [newShortcutLabel, setNewShortcutLabel] = useState("Run");
 	const [newShortcutCommand, setNewShortcutCommand] = useState("");
+	const [newShortcutDescription, setNewShortcutDescription] = useState("");
 	const canSaveNewShortcut = newShortcutCommand.trim().length > 0;
 	const handleSaveFirstShortcut = async () => {
 		if (!onCreateFirstShortcut || !canSaveNewShortcut || isCreateShortcutSaving) {
@@ -105,6 +106,7 @@ function FirstProjectScriptShortcutForm({
 			const result = await onCreateFirstShortcut({
 				label: newShortcutLabel.trim(),
 				command: newShortcutCommand.trim(),
+				description: newShortcutDescription.trim() || undefined,
 				icon: newShortcutIcon,
 			});
 			if (!result.ok) {
@@ -125,6 +127,7 @@ function FirstProjectScriptShortcutForm({
 			setNewShortcutIcon("play");
 			setNewShortcutLabel("Run");
 			setNewShortcutCommand("");
+			setNewShortcutDescription("");
 		}
 	}, [open]);
 	const handlePrimaryActionKeyDown = useFormPrimaryActionSubmitKeyboardShortcut({
@@ -169,6 +172,14 @@ function FirstProjectScriptShortcutForm({
 						placeholder="npm run dev"
 						disabled={isCreateShortcutSaving}
 						className="h-8 w-full rounded-md border border-border bg-surface-2 px-2 text-xs text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none disabled:opacity-60"
+					/>
+					<input
+						value={newShortcutDescription}
+						onChange={(event) => setNewShortcutDescription(event.target.value)}
+						aria-label="快捷命令用途"
+						placeholder="用途说明（可选）"
+						disabled={isCreateShortcutSaving}
+						className="col-span-2 col-start-2 h-8 w-full rounded-md border border-border bg-surface-2 px-2 text-xs text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none disabled:opacity-60"
 					/>
 				</div>
 				{createShortcutError ? (
