@@ -9,7 +9,8 @@
 	},
 	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "d8190a4d2f211a88e11a0dbcd664c497a37d90d72f4d61464af38dc2202c25a8"
+		"shapeSha256": "214bfe69b9013e518ce2b4277b5b25e87e35e1e1212f610f97d5e7791f8cb33b",
+		"compatibleChangeReason": "存档增可选撰写记录，旧档沿用 composed，缺证不升级。旧端读取忽略该字段，但旧提交接口不接新字段，回滚后同号重试须先核对原记录。"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,

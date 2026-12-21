@@ -7,6 +7,11 @@ import { previewStorage, safeForPreview } from "../../../src/chief-of-staff/boar
 import { ConversationService, conversationSchema, submission } from "../../../src/chief-of-staff/conversation";
 import { openPreviewThread, previewModel } from "../../../src/chief-of-staff/native";
 import { type BrowserRecord, collectBrowserRecord } from "../../../src/user-intent-records/browser-records";
+import {
+	answerCurrentDecision,
+	loadDecisionLedger,
+	proposeDecision,
+} from "../../../src/user-intent-records/decision-ledger";
 import { createRecordsStorage, ensureRecordsRoot } from "../../../src/user-intent-records/records-storage";
 import { loadUtteranceIndex, verifyQuoteAgainstUtterance } from "../../../src/user-intent-records/utterance-index";
 
@@ -86,6 +91,7 @@ it("只有当前回合能停止，拒绝并发另启，下一轮不受迟到停�
 	await service.submit(input, "b");
 	await expect(service.submit({ ...input, inputId: randomUUID() }, "b")).rejects.toThrow("进行");
 	await vi.waitFor(async () => expect((await service.snapshot(input.inputId)).turnId).toBe("active"));
+	expect(() => service.stop(input.inputId)).toThrow();
 	expect(() => service.stop(input.inputId, "older")).toThrow();
 	service.stop(input.inputId, "active");
 	await vi.waitFor(async () => expect((await service.snapshot(input.inputId)).inputStatus).toBe("interrupted"));
@@ -359,4 +365,101 @@ it("启动通知落盘瞬态失败后仍保留原生身份，查询不会重开"
 	const loaded = await previewStorage(root);
 	expect(loaded.state.threadId).toBe(thread);
 	expect(loaded.state.messages.at(-1)?.turnId).toBe("lost");
+});
+
+const cleanHistory = { edits: 3, pasted: false, dropped: false, programmatic: false };
+it.each([
+	["纯键入", "typed", cleanHistory, true],
+	["输入法组字", "ime", cleanHistory, true],
+	["听写", "unknown", cleanHistory, true],
+	["粘贴后继续修改", "typed", { ...cleanHistory, pasted: true }, false],
+	["拖入", "typed", { ...cleanHistory, dropped: true }, false],
+	["程序填入", "typed", { ...cleanHistory, programmatic: true }, false],
+	["只有来源提示", "typed", undefined, false],
+	["来源提示与撰写记录冲突", "pasted", cleanHistory, false],
+] as const)("%s 经保存、重开与原话核验后决定分量正确", async (_name, inputEvidence, draftHistory, wholeTyped) => {
+	const { board, state, save } = await previewStorage(root);
+	const service = new ConversationService(board, { run: async () => "已收到" }, state, save);
+	const text = "每周一发送测试周报。";
+	const input = submission.parse({ inputId: randomUUID(), text, inputEvidence, draftHistory });
+	await service.submit(input, "owner");
+	await service.close();
+	const restored = await previewStorage(root);
+	const entry = restored.state.messages[0];
+	expect(entry?.draftHistory).toEqual(draftHistory);
+	expect(entry?.composed).toBe(!wholeTyped);
+	const resumed = new ConversationService(restored.board, { run: vi.fn() }, restored.state, restored.save);
+	await resumed.submit(input, "owner");
+	await expect(resumed.submit({ ...input, draftHistory: { ...cleanHistory, edits: 5 } }, "owner")).rejects.toThrow(
+		"不同",
+	);
+	const storage = createRecordsStorage(join(root, "intent"));
+	const { utterances } = await loadUtteranceIndex(storage);
+	const originals = utterances.filter((u) => u.text === text);
+	expect(originals).toHaveLength(1);
+	const utterance = originals[0];
+	expect(verifyQuoteAgainstUtterance(utterance, text)).toMatchObject({
+		verified: true,
+		grade: wholeTyped ? "typed" : "pasted_or_composed",
+	});
+	async function status(content: string, strength: "stated_on_its_own" | "batch_approval") {
+		const ref = await proposeDecision(storage, utterances, {
+			content,
+			strength,
+			quotes: [{ source: "utterance_index", utteranceId: utterance.utteranceId, quoteText: content }],
+			recordedBy: null,
+		});
+		const ledger = await loadDecisionLedger(storage, utterances);
+		return answerCurrentDecision(ledger, ref.decisionId)?.current.status;
+	}
+	expect(await status(text, "stated_on_its_own")).toBe(wholeTyped ? "有效" : "未核对");
+	expect(await status("测试周报", "stated_on_its_own")).toBe("未核对");
+	expect(await status(text, "batch_approval")).toBe("未核对");
+});
+
+it("撰写证据不接受缺项和空记录", () => {
+	const plain = { inputId: randomUUID(), text: "草稿", inputEvidence: "typed" };
+	for (const draftHistory of [{}, { ...cleanHistory, edits: 0 }, { ...cleanHistory, pasted: undefined }]) {
+		expect(submission.safeParse({ ...plain, draftHistory }).success).toBe(false);
+	}
+});
+
+it("只在连接前能按输入号单独停止，终态确认不启动模型", async () => {
+	const { board, state, save } = await previewStorage(root);
+	let release = () => {};
+	const wait = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const driver = { run: vi.fn() };
+	const service = new ConversationService({ ...board, record: async () => wait }, driver, state, save);
+	const input = submission.parse({ inputId: randomUUID(), text: "暂停" });
+	await service.submit(input, "b");
+	expect(() => service.stop(input.inputId, "不存在的回合")).toThrow();
+	const stopped = service.stop(input.inputId);
+	release();
+	expect((await stopped)?.inputStatus).toBe("interrupted_before_start");
+	expect(driver.run).not.toHaveBeenCalled();
+});
+
+it("新提交严格校验证据，存档只取已知字段，等价证据重放不依赖键顺序", async () => {
+	const { board, state, save } = await previewStorage(root);
+	const input = {
+		inputId: randomUUID(),
+		text: "次序测试",
+		inputEvidence: "typed" as const,
+		draftHistory: { ...cleanHistory, future: true },
+	};
+	expect(submission.safeParse(input).success).toBe(false);
+	const restored = conversationSchema.parse({
+		...state,
+		messages: [{ ...input, recordedAt: 1, browserSessionId: "b", composed: false, inputStatus: "completed" }],
+	});
+	expect(restored.messages[0]?.draftHistory).toEqual(cleanHistory);
+	const driver = { run: vi.fn() };
+	const service = new ConversationService(board, driver, restored, save);
+	await service.submit(
+		{ ...input, draftHistory: { pasted: false, dropped: false, programmatic: false, edits: 3 } },
+		"b",
+	);
+	expect(driver.run).not.toHaveBeenCalled();
 });

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { BoardPort } from "./board-port";
 
@@ -9,12 +10,21 @@ const reference = z.object({
 });
 const conflict = z.object({ conflictId: z.string(), revision: z.string(), partId: z.string().optional() });
 const inputEvidence = z.enum(["typed", "composed", "unknown", "pasted", "template", "ime", "mixed"]);
+// 仅记录本次撰写的累计来源，不采集逐键内容。旧客户端和无法追溯的草稿没有此记录。
+const draftHistory = z.object({
+	edits: z.number().int().positive(),
+	pasted: z.boolean(),
+	dropped: z.boolean(),
+	programmatic: z.boolean(),
+});
+export type DraftHistory = z.infer<typeof draftHistory>;
 const entry = z
 	.object({
 		inputId: z.string().uuid(),
 		text: z.string(),
 		composed: z.boolean(),
 		inputEvidence: inputEvidence.optional(),
+		draftHistory: draftHistory.optional(),
 		recordedAt: z.number(),
 		browserSessionId: z.string(),
 		turnId: z.string().optional(),
@@ -52,6 +62,7 @@ export const submission = z
 			.max(6000)
 			.refine((t) => t.trim().length > 0),
 		inputEvidence: inputEvidence.default("unknown"),
+		draftHistory: draftHistory.strict().optional(),
 	})
 	.strict();
 export interface Opening {
@@ -163,16 +174,23 @@ export class ConversationService {
 		if (existing) {
 			if (
 				existing.text !== input.text ||
-				(existing.inputEvidence ?? (existing.composed ? "unknown" : "typed")) !== input.inputEvidence
+				(existing.inputEvidence ?? (existing.composed ? "unknown" : "typed")) !== input.inputEvidence ||
+				!isDeepStrictEqual(existing.draftHistory, input.draftHistory)
 			)
 				throw new ConversationError("同一输入编号的内容不同");
 			return;
 		}
 		if (this.active || this.accepting) throw new ConversationError("上一轮仍在进行，请稍后再发");
-		// 浏览器提供的输入方式只能作为线索，单凭它无法证明是整条键入。
+		// 本人会话由 HTTP 入口验证。听写和输入法与键入同级，旧来源标记只可降级。
+		const history = input.draftHistory;
 		const message: Exchange = {
 			...input,
-			composed: true,
+			composed:
+				!history ||
+				history.pasted ||
+				history.dropped ||
+				history.programmatic ||
+				["pasted", "template", "mixed", "composed"].includes(input.inputEvidence),
 			browserSessionId,
 			recordedAt: Date.now(),
 			inputStatus: "received",
@@ -240,7 +258,8 @@ export class ConversationService {
 		if (
 			!this.active ||
 			last?.inputId !== inputId ||
-			(turnId !== undefined && last.turnId !== turnId) ||
+			last.turnId !== turnId ||
+			(last.inputStatus === "running" && !turnId) ||
 			!["received", "running"].includes(last.inputStatus)
 		)
 			throw new ConversationError("这一轮已结束或当前回合已变化");

@@ -1,4 +1,4 @@
-import type { ConversationService } from "@chief-conversation";
+import type { ConversationService, DraftHistory } from "@chief-conversation";
 import {
 	ArrowUp,
 	BookOpenText,
@@ -23,13 +23,100 @@ interface QuoteResult {
 	source: string;
 }
 type Pending = {
+	draftHistory?: DraftHistory;
 	inputId: string;
 	text: string;
 	inputEvidence: "typed" | "pasted" | "template" | "mixed" | "ime" | "unknown";
 };
 const pendingKey = "chief-preview-pending";
 class RejectedInput extends Error {}
-const draftKey = "chief-preview-draft";
+const legacyKey = "chief-preview-draft";
+const draftKey = "chief-preview-draft-v2";
+type Draft = { text: string; history?: DraftHistory; usedIme?: boolean };
+
+function emptyDraft(): Draft {
+	return { text: "", history: { edits: 0, pasted: false, dropped: false, programmatic: false } };
+}
+
+function readDraft(): Draft {
+	for (const store of [sessionStorage, localStorage]) {
+		const raw = store.getItem(draftKey);
+		if (raw) {
+			try {
+				const draft = JSON.parse(raw);
+				if (typeof draft?.text === "string") {
+					if (!draft.text) return emptyDraft();
+					const h = draft.history;
+					if (
+						h &&
+						Number.isSafeInteger(h.edits) &&
+						h.edits > 0 &&
+						typeof h.pasted === "boolean" &&
+						typeof h.dropped === "boolean" &&
+						typeof h.programmatic === "boolean"
+					)
+						return {
+							text: draft.text,
+							history: { edits: h.edits, pasted: h.pasted, dropped: h.dropped, programmatic: h.programmatic },
+							usedIme: draft.usedIme === true,
+						};
+					return { text: draft.text };
+				}
+			} catch {
+				/* 无法还原撰写来源时保留旧文字，不凭推断升级。 */
+			}
+		}
+		const legacy = store.getItem(legacyKey);
+		if (legacy !== null) return legacy ? { text: legacy } : emptyDraft();
+	}
+	return emptyDraft();
+}
+
+function saveDraft(draft: Draft) {
+	const raw = JSON.stringify(draft);
+	for (const store of [sessionStorage, localStorage]) {
+		store.setItem(draftKey, raw);
+		store.removeItem(legacyKey);
+	}
+}
+
+function inputSource({ history, usedIme }: Draft): Pending["inputEvidence"] {
+	if (!history) return "unknown";
+	if (history.pasted || history.dropped) return history.edits === 1 && history.pasted ? "pasted" : "mixed";
+	if (history.programmatic) return history.edits === 1 ? "template" : "mixed";
+	return usedIme ? "ime" : "typed";
+}
+
+const keyboardEdits = new Set([
+	"insertText",
+	"insertLineBreak",
+	"insertParagraph",
+	"insertCompositionText",
+	"insertFromComposition",
+	"insertFromDictation",
+]);
+type Transfer = "paste" | "drop";
+
+function updateDraft(previous: Draft, value: string, inputType: string, transfer?: Transfer): Draft {
+	if (!value) return emptyDraft();
+	// 浏览器的撤销栈可能越过清空、切换和发送边界，不能用当前记录替历史内容作证。
+	const history = previous.history;
+	if (!history || inputType === "historyUndo" || inputType === "historyRedo") return { text: value };
+	const paste = transfer === "paste" || inputType.startsWith("insertFromPaste") || inputType === "insertFromYank";
+	const drop = transfer === "drop" || inputType === "insertFromDrop";
+	const keyboard = keyboardEdits.has(inputType) || inputType.startsWith("delete");
+	if (!keyboard && !paste && !drop && inputType !== "programmatic") return { text: value };
+	return {
+		text: value,
+		usedIme: previous.usedIme || inputType === "insertCompositionText" || inputType === "insertFromComposition",
+		history: {
+			edits: history.edits + 1,
+			pasted: history.pasted || paste,
+			dropped: history.dropped || drop,
+			programmatic: history.programmatic || inputType === "programmatic",
+		},
+	};
+}
 
 async function request<T>(body: object): Promise<T> {
 	const response = await fetch("/api", {
@@ -156,15 +243,38 @@ export function ConversationPanel() {
 	const [notFound, setNotFound] = useState(false);
 	const [online, setOnline] = useState(false);
 	const [open, setOpen] = useState(false);
-	const [text, setText] = useState(() => sessionStorage.getItem(draftKey) ?? localStorage.getItem(draftKey) ?? "");
+	const [draft, setDraft] = useState(readDraft);
+	const { text } = draft;
 	const [unconfirmed, setUnconfirmed] = useState(() => sessionStorage.getItem(pendingKey));
 	const [posting, setPosting] = useState(false);
 	const [error, setError] = useState("");
-	const evidence = useRef<Pending["inputEvidence"]>(text ? "unknown" : "typed");
+	const currentDraft = useRef(draft);
+	const transfer = useRef<{ kind: Transfer } | null>(null);
+	const ime = useRef(false);
 	const bottom = useRef<HTMLDivElement>(null);
 	const field = useRef<HTMLTextAreaElement>(null);
 	const serial = useRef(0);
 	const inFlight = useRef(false);
+	const confirmDraft = useCallback((sent: string) => {
+		sessionStorage.removeItem(pendingKey);
+		setUnconfirmed(null);
+		if (currentDraft.current.text !== sent) return;
+		for (const store of [sessionStorage, localStorage]) {
+			const raw = store.getItem(draftKey);
+			if (raw) {
+				try {
+					if (JSON.parse(raw)?.text === sent) store.removeItem(draftKey);
+				} catch {
+					/* 保留读不出的另一份草稿。 */
+				}
+			}
+			if (store.getItem(legacyKey) === sent) store.removeItem(legacyKey);
+		}
+		transfer.current = null;
+		ime.current = false;
+		currentDraft.current = emptyDraft();
+		setDraft(currentDraft.current);
+	}, []);
 	const refresh = useCallback(async () => {
 		const generation = ++serial.current;
 		try {
@@ -173,14 +283,9 @@ export function ConversationPanel() {
 			if (generation === serial.current) {
 				const prior = sessionStorage.getItem(pendingKey);
 				setNotFound(!inFlight.current && !!prior && expected === prior && data.inputStatus === "not_found");
-				if (prior && data.messages.some((m) => m.inputId === prior)) {
-					sessionStorage.removeItem(pendingKey);
-					setUnconfirmed(null);
-					sessionStorage.removeItem(draftKey);
-					if (localStorage.getItem(draftKey) === data.messages.find((m) => m.inputId === prior)?.text)
-						localStorage.removeItem(draftKey);
-					setText("");
-					evidence.current = "typed";
+				const accepted = prior ? data.messages.find((m) => m.inputId === prior) : undefined;
+				if (accepted) {
+					confirmDraft(accepted.text);
 					setError("");
 				}
 				setState(data);
@@ -192,7 +297,7 @@ export function ConversationPanel() {
 				setNotFound(false);
 			}
 		}
-	}, []);
+	}, [confirmDraft]);
 	useEffect(() => {
 		const events = new EventSource("/events");
 		events.onmessage = () => void refresh();
@@ -209,15 +314,46 @@ export function ConversationPanel() {
 	useEffect(() => {
 		if (state?.cursor) bottom.current?.scrollIntoView({ block: "end" });
 	}, [state?.cursor]);
-	function edit(value: string) {
-		sessionStorage.setItem(draftKey, value);
-		localStorage.setItem(draftKey, value);
-		setText(value);
-		if (!value) evidence.current = "typed";
+	function markTransfer(kind: Transfer, data: DataTransfer | undefined) {
+		if (
+			posting ||
+			unconfirmed ||
+			!data ||
+			!["text/plain", "text/uri-list", "text/html"].some((type) => data.getData(type))
+		)
+			return;
+		// 同一次默认插入以外的事件（例如取消、非文字拖放）不计入下次输入。
+		const pending = { kind };
+		transfer.current = pending;
+		setTimeout(() => {
+			if (transfer.current === pending) transfer.current = null;
+		}, 0);
+	}
+	function edit(value: string, inputType = "programmatic") {
+		if (!value || inputType === "programmatic") ime.current = false;
+		const next = updateDraft(currentDraft.current, value, inputType, transfer.current?.kind);
+		transfer.current = null;
+		currentDraft.current = next;
+		saveDraft(next);
+		setDraft(next);
 	}
 	async function send() {
-		if (sessionStorage.getItem(pendingKey) || posting || !online || !state?.writable || busy || !text.trim()) return;
-		const input: Pending = { inputId: crypto.randomUUID(), text, inputEvidence: evidence.current };
+		const draftToSend = currentDraft.current;
+		if (
+			sessionStorage.getItem(pendingKey) ||
+			posting ||
+			!online ||
+			!state?.writable ||
+			busy ||
+			!draftToSend.text.trim()
+		)
+			return;
+		const input: Pending = {
+			inputId: crypto.randomUUID(),
+			text: draftToSend.text,
+			inputEvidence: inputSource(draftToSend),
+			draftHistory: draftToSend.history,
+		};
 		setError("");
 		inFlight.current = true;
 		setNotFound(false);
@@ -226,16 +362,14 @@ export function ConversationPanel() {
 		setUnconfirmed(input.inputId);
 		try {
 			await request<Snapshot>({ action: "send", input });
-			sessionStorage.removeItem(pendingKey);
-			setUnconfirmed(null);
-			edit("");
+			confirmDraft(input.text);
 		} catch (reason) {
 			const result = await request<Snapshot>({ action: "snapshot", inputId: input.inputId }).catch(() => null);
-			if (result?.messages.some((m) => m.inputId === input.inputId) || reason instanceof RejectedInput) {
+			if (result?.messages.some((m) => m.inputId === input.inputId)) confirmDraft(input.text);
+			else if (reason instanceof RejectedInput) {
 				sessionStorage.removeItem(pendingKey);
 				setUnconfirmed(null);
-				if (reason instanceof RejectedInput) setError(reason.message);
-				else edit("");
+				setError(reason.message);
 			}
 		} finally {
 			inFlight.current = false;
@@ -295,10 +429,9 @@ export function ConversationPanel() {
 											key={q}
 											onClick={() => {
 												edit(q);
-												evidence.current = "template";
 												field.current?.focus();
 											}}
-											disabled={posting || !!text}
+											disabled={posting || !!unconfirmed || !!text}
 											className="flex items-center gap-3 rounded-full border border-border-bright px-4 py-2.5 text-sm hover:bg-surface-2 disabled:opacity-50"
 										>
 											{q}
@@ -399,16 +532,26 @@ export function ConversationPanel() {
 							className="max-h-48 w-full resize-none bg-transparent px-1.5 py-1 text-base outline-none placeholder:text-text-secondary"
 							placeholder="写一条模拟消息…"
 							value={text}
-							onPaste={() => {
-								evidence.current = text ? "mixed" : "pasted";
-							}}
-							onDrop={() => {
-								evidence.current = text ? "mixed" : "pasted";
+							onPaste={(e) => markTransfer("paste", e.clipboardData)}
+							onDrop={(e) => markTransfer("drop", e.dataTransfer)}
+							onBlur={() => {
+								ime.current = false;
 							}}
 							onCompositionStart={() => {
-								if (evidence.current === "typed") evidence.current = "ime";
+								ime.current = true;
 							}}
-							onChange={(e) => edit(e.target.value)}
+							onCompositionEnd={() => {
+								ime.current = false;
+							}}
+							onChange={(e) => {
+								const event = e.nativeEvent as InputEvent;
+								const composing = ime.current || event.isComposing;
+								const inputType = event.inputType || "";
+								edit(
+									e.target.value,
+									composing && inputType === "insertText" ? "insertCompositionText" : inputType,
+								);
+							}}
 							onKeyDown={(e) => {
 								if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
 									e.preventDefault();
