@@ -1,13 +1,24 @@
 // 执行器负责核验命令、日志、内容、进程组和跨操作失败历史。项目端独立核对候选、
 // 原件归属、任务差异和环境。这里只裁决是否还需前置全量，不签发任何通过或发布证明。
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { z } from "zod";
 import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
 import { publicMainRef } from "../cross-device-sync/public-first";
 import { computeValidationRuntimeEnvironment } from "../validation-cache/shared-validation-receipt-store";
 import { runReadOnlyGit } from "../validation-cache/validation-cache-io";
+import {
+	artifactExists,
+	assertActive,
+	hash,
+	oid,
+	operationId,
+	readArtifact,
+	sha,
+	snapshot,
+	verifyOperation,
+} from "./handback-operation";
 
 export const TASK_VALIDATION_CAPABILITY = "task_validation_reuse_v1";
 // 这些输入只影响历史全量的可比性，不决定首次验证强度。
@@ -35,10 +46,6 @@ const validationInputs = [
 	"web-ui/vitest.*",
 	"web-ui/tsconfig*.json",
 ];
-const operationId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u);
-const oid = z.string().regex(/^[0-9a-f]{40}$/u);
-const sha = z.string().regex(/^[0-9a-f]{64}$/u);
-const snapshot = z.strictObject({ base: oid, candidate: oid, tree: oid });
 const priorFull = z.strictObject({
 	operationId,
 	planSha256: sha,
@@ -79,25 +86,8 @@ export interface TaskValidationAssessment {
 	testedSnapshot?: Snapshot;
 }
 
-function hash(bytes: Buffer | string) {
-	return createHash("sha256").update(bytes).digest("hex");
-}
-
-function readArtifact(path: string, originalDigest?: string): unknown {
-	if (realpathSync(path) !== path || !statSync(path).isFile() || statSync(path).size > 1024 * 1024)
-		throw new Error("交回原件位置或大小异常");
-	const bytes = readFileSync(path);
-	if (originalDigest && hash(bytes) !== originalDigest) throw new Error("交回原件摘要不符");
-	return JSON.parse(bytes.toString("utf8"));
-}
-
 function git(root: string, ...args: string[]) {
 	return runReadOnlyGit(root, ["--no-replace-objects", ...args]).trimEnd();
-}
-
-function assertActive(file: string, digest: string) {
-	if (readArtifact(join(dirname(file), "current.json")) !== digest || existsSync(`${file}.revoked`))
-		throw new Error("交回上下文已撤销或过期，须先处置");
 }
 
 // 同文件不同段会改变两端 blob。只对同模式普通文件重放 Git 内置的文本三方合并，
@@ -205,7 +195,7 @@ const recordSchema = z.object({
 	sourceCommandRecordSha256: sha,
 });
 function checkFullRecords(dir: string, sessionId: string, taskId: string, root: string, prior: PriorFull) {
-	if (existsSync(join(dir, "handback", `${prior.planSha256}.plan.revoked`))) throw new Error("历史全量资格已撤销");
+	if (artifactExists(join(dir, "handback", `${prior.planSha256}.plan.revoked`))) throw new Error("历史全量资格已撤销");
 	const original = fullPlan.parse(
 		readArtifact(join(dir, "handback", `${prior.planSha256}.plan.json`), prior.planSha256),
 	);
@@ -279,21 +269,6 @@ function checkFullRecords(dir: string, sessionId: string, taskId: string, root: 
 	if (manifests.size !== 1 || (!coverage.has("root-full-tests") && !coverage.has("root-full-tests-incremental")))
 		throw new Error("没有同一内容的完整根验证");
 	return { coverage, tested };
-}
-
-function verifyOperation(dir: string, id: string, taskId: string, root: string, ref: string) {
-	const state = z
-		.object({
-			operationId: z.literal(id),
-			taskId: z.literal(taskId),
-			sessionId: z.string().min(1),
-			worktree: z.literal(root),
-			baseRef: z.literal("main"),
-			publicIntent: z.literal("AUTO_ROUTE_FROM_TOPOLOGY"),
-			publicProtocol: z.literal(`v1:${ref.split("/")[2]}`),
-		})
-		.parse(readArtifact(join(dir, id, "operation-state.json")));
-	return state.sessionId;
 }
 
 export async function assessTaskValidation(

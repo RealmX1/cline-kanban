@@ -899,6 +899,7 @@ export async function runIncrementalFullCheckCli(
 			const observed = coverage?.segments.at(-1);
 			if (
 				observed &&
+				!integrity.abortedBySignal &&
 				(!observed.files ||
 					!batchResult.vitestJsonParsedOk ||
 					batchResult.vitestJsonReportIndicatesFailure !== (batchResult.exitCode !== 0) ||
@@ -914,7 +915,7 @@ export async function runIncrementalFullCheckCli(
 			) {
 				integrity.batchInvalidated = true;
 				integrity.effectiveExitCode ||= 1;
-				integrity.reason = "交回分段报告与真实运行结果不一致";
+				integrity.reason = [integrity.reason, "交回分段报告与真实运行结果不一致"].filter(Boolean).join("，");
 			}
 			if (integrity.abortedBySignal || integrity.batchInvalidated) {
 				if (observed) observed.files = null;

@@ -44,8 +44,9 @@ async function buildPackagedCli(fixture: IsolatedGitTestWorkspaceFixture): Promi
 	const packagedCliEntrypoint = join(packageDirectory, "cli.js");
 	await writeFile(join(packageDirectory, "package.json"), JSON.stringify({ type: "module" }));
 	// 与生产构建相同的真实 CLI 入口、bundle、原生 external 与 CJS shim；不替换命令或 runtime。
-	await build({
+	const { metafile } = await build({
 		entryPoints: [resolve("src/cli.ts")],
+		metafile: true,
 		outfile: packagedCliEntrypoint,
 		bundle: true,
 		format: "esm",
@@ -57,6 +58,13 @@ async function buildPackagedCli(fixture: IsolatedGitTestWorkspaceFixture): Promi
 			js: 'import { createRequire as __kanban_createRequire } from "node:module"; const require = __kanban_createRequire(import.meta.url);',
 		},
 	});
+	expect(
+		Object.keys(metafile.inputs).filter(
+			(name) =>
+				/(?:^|\/)typescript\/lib\/typescript\.js$/u.test(name) ||
+				name.endsWith("/run-test-projects-with-invoking-repository-mutation-canary.ts"),
+		),
+	).toEqual([]);
 	return packagedCliEntrypoint;
 }
 
@@ -115,6 +123,27 @@ async function runPackagedCli(input: {
 }
 
 describe("真实打包 CLI 的异步异常传播", { timeout: packagedCliTestTimeoutMs }, () => {
+	it("交回能力探测在打包 CLI 中能独立启动", async (testContext) => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const packagedCliEntrypoint = await buildPackagedCli(fixture);
+		const result = await runPackagedCli({
+			testContext,
+			fixture,
+			packagedCliEntrypoint,
+			projectPath: fixture.fixtureRootDirectoryPath,
+			args: ["cross-device-sync", "handback-validation", "--capabilities"],
+		});
+		expect(result.exitCode, result.stderr).toBe(0);
+		expect(JSON.parse(result.stdout)).toMatchObject({
+			ok: true,
+			capabilities: expect.arrayContaining([
+				"task_validation_reuse_v1",
+				"train_conditional_acceptance_v1",
+				"candidate_failure_acceptance_v1",
+			]),
+		});
+	});
+
 	it("未注册项目的消息状态命令保留错误正文并以 1 退出", async (testContext) => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const packagedCliEntrypoint = await buildPackagedCli(fixture);

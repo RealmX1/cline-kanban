@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import ts from "typescript";
+import type { Node } from "typescript";
 import { z } from "zod";
 import {
 	DEFAULT_MAX_AFFECTED_INTEGRATION_FILES,
@@ -24,6 +24,7 @@ import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-
 import { TASK_VALIDATION_CAPABILITY, type TaskValidationAssessment } from "./task-validation-reuse";
 import { isReviewedPresentationTest } from "./train-conditional-scope";
 import { type FailureExecutionEvidence, matchesFailureDecision } from "./train-failure-assessment";
+import { loadValidationTypeScript } from "./validation-typescript";
 
 const SERIAL_INTEGRATION_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
 
@@ -534,7 +535,11 @@ export function resolveLocalImportTarget(
 /**
  * 使用 TypeScript AST 提取非纯类型的本地相对导入/再导出（过滤 import type / export type 以及全为 type 的具名导入）。
  */
-export function collectRuntimeLocalImportSpecifiersFromSource(sourcePath: string, sourceText: string): string[] {
+export function collectRuntimeLocalImportSpecifiersFromSource(
+	sourcePath: string,
+	sourceText: string,
+	ts = loadValidationTypeScript(),
+): string[] {
 	const scriptKind = sourcePath.endsWith(".tsx")
 		? ts.ScriptKind.TSX
 		: sourcePath.endsWith(".jsx")
@@ -543,7 +548,7 @@ export function collectRuntimeLocalImportSpecifiersFromSource(sourcePath: string
 	const sourceFile = ts.createSourceFile(sourcePath, sourceText, ts.ScriptTarget.Latest, false, scriptKind);
 	const specifiers = new Set<string>();
 
-	const visit = (node: ts.Node): void => {
+	const visit = (node: Node): void => {
 		if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
 			const clause = node.importClause;
 			if (!clause) {
@@ -606,7 +611,10 @@ export function extractWebUiVitestRuntimeAliasPaths(vitestConfigText: string): s
 	return [...discovered].sort();
 }
 
-function collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath: string): string[] {
+function collectDirectRelativeRootImportsFromWebUiSrc(
+	repositoryRootPath: string,
+	ts: ReturnType<typeof loadValidationTypeScript>,
+): string[] {
 	const webUiSrcDir = join(repositoryRootPath, "web-ui", "src");
 	if (!existsSync(webUiSrcDir)) return [];
 	const discovered = new Set<string>();
@@ -620,7 +628,7 @@ function collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath: string
 				const sourceText = readFileSync(entryPath, "utf8");
 				if (!sourceText.includes("../")) continue;
 				const repoRelFile = normalizeRepoRelativePath(relative(repositoryRootPath, entryPath));
-				for (const specifier of collectRuntimeLocalImportSpecifiersFromSource(entryPath, sourceText)) {
+				for (const specifier of collectRuntimeLocalImportSpecifiersFromSource(entryPath, sourceText, ts)) {
 					if (!specifier.startsWith("..")) continue;
 					const target = resolveLocalImportTarget(repoRelFile, specifier, repositoryRootPath);
 					if (target && (target.startsWith("src/") || target.startsWith("test/"))) {
@@ -647,7 +655,8 @@ export function resolveWebUiRuntimeSharedDependencyGraph(repositoryRootPath: str
 	const aliasEntries = existsSync(vitestConfigPath)
 		? extractWebUiVitestRuntimeAliasPaths(readFileSync(vitestConfigPath, "utf8"))
 		: [];
-	const directRelativeEntries = collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath);
+	const ts = loadValidationTypeScript(repositoryRootPath);
+	const directRelativeEntries = collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath, ts);
 	const directEntryPaths = [...new Set([...aliasEntries, ...directRelativeEntries, ...WEB_UI_SHARED_SOURCE_FILES])]
 		.filter((entry) => entry !== "src/trpc/app-router.ts")
 		.sort();
@@ -665,7 +674,7 @@ export function resolveWebUiRuntimeSharedDependencyGraph(repositoryRootPath: str
 		}
 		const sourceText = readFileSync(absolutePath, "utf8");
 		const targets = new Set<string>();
-		for (const specifier of collectRuntimeLocalImportSpecifiersFromSource(absolutePath, sourceText)) {
+		for (const specifier of collectRuntimeLocalImportSpecifiersFromSource(absolutePath, sourceText, ts)) {
 			const target = resolveLocalImportTarget(repoRelFile, specifier, repositoryRootPath);
 			if (target && target !== "src/trpc/app-router.ts") targets.add(target);
 		}
