@@ -3,10 +3,14 @@ import {
 	isRuntimeAgentSessionSummaryRenderedAsConversationPanel,
 } from "@runtime-agent-catalog";
 import { collectTaskConversationSessionActivityObservations } from "@runtime-agent-conversation-activity-observation";
-import { buildCrossProjectTaskSwitcherEntryKey } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import {
+	buildCrossProjectTaskSwitcherEntryKey,
+	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
+} from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	deriveSessionRecentEffectiveActivityDisplayLiveness,
 	doesConversationSessionBelongToTask,
+	isAutomaticAgentFailureContinuationWaiting,
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
@@ -442,7 +446,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 		readOnly: Boolean(historicalContext) || isOwnedByReadOnlyOrDisconnectedPeerInstance,
 	});
 
-	const rawSessionActivity = useMemo(() => deriveCardSessionActivity(sessionSummary), [sessionSummary]);
+	const recoveryNowMs = useSharedFineClockTimestampMs(
+		isAutomaticAgentFailureContinuationWaiting(sessionSummary?.automaticAgentFailureContinuation),
+	);
+	const rawSessionActivity = useMemo(
+		() => deriveCardSessionActivity(sessionSummary, recoveryNowMs),
+		[sessionSummary, recoveryNowMs],
+	);
 	const lastSessionActivityRef = useRef<CardSessionActivity | null>(null);
 	const lastSessionActivityCardIdRef = useRef<string | null>(null);
 	if (lastSessionActivityCardIdRef.current !== card.id) {
@@ -607,7 +617,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 		(onSaveTitle != null || onOpenTaskEditor != null) && !isPassiveFocusedTaskCardCopy && !isEditingTitle;
 	// 「已置顶」由 pinnedToTaskPinboardAt 的存在表达（见 state/task-pinboard-pinning.ts），没有冗余布尔。
 	const isPinnedToTaskPinboard = card.pinnedToTaskPinboardAt !== undefined;
-	// hover 动作组里那颗按钮：图标表示**动作**（要做什么），至于「这张卡已置顶」的常驻提示走顶部摘要，
+	// hover 动作组里那颗按钮：图标表示**动作**（要做什么），至于「这张卡已置顶」的常驻提示走卡片角标，
 	// 因为动作组在非 hover 态是 opacity-0，只靠它的话浏览原 stage 时根本看不出哪张卡被置顶了。
 	const taskPinboardToggle = useMemo(() => {
 		if (isPinnedToTaskPinboard) {
@@ -616,7 +626,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 			}
 			return {
 				isPinned: true,
-				tooltip: "Unpin from pinboard",
+				tooltip: card.taskPinboardPinReason
+					? `Unpin from pinboard · ${card.taskPinboardPinReason}`
+					: "Unpin from pinboard",
 				ariaLabel: "Unpin task from pinboard",
 				activate: () => onUnpinFromTaskPinboard(card.id),
 			};
@@ -630,7 +642,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 			ariaLabel: "Pin task to pinboard",
 			activate: () => onRequestPinToTaskPinboard(card.id),
 		};
-	}, [card.id, isPinnedToTaskPinboard, onRequestPinToTaskPinboard, onUnpinFromTaskPinboard]);
+	}, [
+		card.id,
+		card.taskPinboardPinReason,
+		isPinnedToTaskPinboard,
+		onRequestPinToTaskPinboard,
+		onUnpinFromTaskPinboard,
+	]);
 	const availableInitiatives = (initiatives ?? []).filter(
 		(initiative) => initiative.archivedAt === null || initiative.initiativeId === card.taskInitiativeId,
 	);
@@ -823,35 +841,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 				showLeadingSeparator={!crossProjectTaskSwitcherRowElements?.summaryMetadata}
 			/>
 		);
-	const pinnedMarkerOrTaskPinboardStageLabel = (
-		<>
-			{card.taskShelvingState?.isShelved ? (
-				<span className="text-xs text-text-secondary">{columnId ? resolveBoardColumnTitle(columnId) : ""}</span>
-			) : null}
-			{isPinnedToTaskPinboard ? (
-				<>
-					<span className="text-text-tertiary">·</span>
-					<Tooltip
-						content={
-							card.taskPinboardPinReason
-								? `Pinned to pinboard · ${card.taskPinboardPinReason}`
-								: "Pinned to pinboard"
-						}
-					>
-						<span
-							data-task-pinboard-pinned-marker=""
-							className={cn(
-								"inline-flex shrink-0 items-center",
-								isTrashCard ? "text-text-tertiary" : "text-accent",
-							)}
-						>
-							<Pin size={8} className="shrink-0" />
-						</span>
-					</Tooltip>
-				</>
-			) : null}
-		</>
-	);
+	const shelvedStageLabel = card.taskShelvingState?.isShelved ? (
+		<span className="text-xs text-text-secondary">{columnId ? resolveBoardColumnTitle(columnId) : ""}</span>
+	) : null;
 
 	// 「机器在等」的三种徽标（parked / 程序化投递等输入框 / 排队 prompt）。内容与判据两种密度一致，
 	// 紧凑密度只是缩成行内小标签。
@@ -1163,8 +1155,14 @@ export const TaskCardBody = memo(function TaskCardBody(
 				}
 				data-task-card-owning-kanban-instance={isOwnedByAnotherKanbanInstance ? "peer" : undefined}
 			>
-				{isCrossProjectTaskSwitcherRowCopy || historicalSnapshot ? null : (
+				{isCrossProjectTaskSwitcherRowCopy ||
+				historicalSnapshot ||
+				isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(card) ? null : (
 					<TaskCardCornerStatusIndicatorsFromRuntimeState
+						taskConversationSessionActivityObservations={sessionActivityObservations}
+						createdAt={card.createdAt}
+						isPinned={isPinnedToTaskPinboard}
+						pinReason={card.taskPinboardPinReason}
 						taskId={card.id}
 						workspaceId={taskWorkspaceId ?? null}
 						columnId={columnId}
@@ -1189,7 +1187,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 									{elapsedTimePills}
 									{estimatedCostPill}
 									{resourceUsagePill}
-									{pinnedMarkerOrTaskPinboardStageLabel}
+									{shelvedStageLabel}
 								</>
 							}
 						/>

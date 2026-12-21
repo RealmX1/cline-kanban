@@ -469,6 +469,28 @@ describe.sequential("runtime-config auto agent selection", () => {
 		}
 	});
 
+	it("兼容无说明的快捷命令，并保存、修改和清空用途说明", async () => {
+		const { path: home, cleanup: cleanupHome } = createTempDir("kanban-home-shortcut-description-");
+		const { path: project, cleanup: cleanupProject } = createTempDir("kanban-project-shortcut-description-");
+		const shortcut = { label: "Run", command: "npm start" };
+		try {
+			await withTemporaryEnv({ home }, async () => {
+				await updateRuntimeConfig(project, { shortcuts: [shortcut] });
+				expect((await loadRuntimeConfig(project)).shortcuts).toEqual([shortcut]);
+				for (const description of [" 项目启动 ", "本地打包预览", " "]) {
+					const request = runtimeConfigSaveRequestSchema.parse({ shortcuts: [{ ...shortcut, description }] });
+					await updateRuntimeConfig(project, { shortcuts: request.shortcuts });
+					expect((await loadRuntimeConfig(project)).shortcuts).toEqual([
+						{ ...shortcut, description: description.trim() || undefined },
+					]);
+				}
+			});
+		} finally {
+			cleanupProject();
+			cleanupHome();
+		}
+	});
+
 	it("removes the project config file when the last shortcut is deleted", async () => {
 		const { path: tempHome, cleanup: cleanupHome } = createTempDir("kanban-home-runtime-config-remove-last-");
 		const { path: tempProject, cleanup: cleanupProject } = createTempDir(

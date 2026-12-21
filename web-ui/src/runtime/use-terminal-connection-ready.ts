@@ -2,7 +2,7 @@ import { useCallback, useRef } from "react";
 
 export interface UseTerminalConnectionReadyResult {
 	markConnectionReady: (taskId: string) => void;
-	prepareWaitForConnection: (taskId: string, timeoutMs?: number) => () => Promise<void>;
+	prepareWaitForConnection: (taskId: string, timeoutMs?: number) => (signal?: AbortSignal) => Promise<boolean>;
 }
 
 export function useTerminalConnectionReady(): UseTerminalConnectionReadyResult {
@@ -14,23 +14,23 @@ export function useTerminalConnectionReady(): UseTerminalConnectionReadyResult {
 	}, []);
 
 	const waitForConnectionSince = useCallback(
-		async (taskId: string, previousToken: number, timeoutMs = 2500): Promise<void> => {
+		async (taskId: string, previousToken: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> => {
 			if (typeof window === "undefined") {
-				return;
+				return false;
 			}
-			await new Promise<void>((resolve) => {
+			return new Promise<boolean>((resolve) => {
 				const startedAt = Date.now();
 				const poll = () => {
+					if (signal?.aborted || Date.now() - startedAt >= timeoutMs) {
+						resolve(false);
+						return;
+					}
 					const currentToken = connectionTokenByTaskIdRef.current[taskId] ?? 0;
 					if (currentToken > previousToken) {
-						resolve();
+						resolve(true);
 						return;
 					}
-					if (Date.now() - startedAt >= timeoutMs) {
-						resolve();
-						return;
-					}
-					window.setTimeout(poll, 40);
+					window.setTimeout(poll, Math.min(40, timeoutMs - (Date.now() - startedAt)));
 				};
 				poll();
 			});
@@ -41,9 +41,7 @@ export function useTerminalConnectionReady(): UseTerminalConnectionReadyResult {
 	const prepareWaitForConnection = useCallback(
 		(taskId: string, timeoutMs = 2500) => {
 			const previousToken = connectionTokenByTaskIdRef.current[taskId] ?? 0;
-			return async () => {
-				await waitForConnectionSince(taskId, previousToken, timeoutMs);
-			};
+			return (signal?: AbortSignal) => waitForConnectionSince(taskId, previousToken, timeoutMs, signal);
 		},
 		[waitForConnectionSince],
 	);

@@ -449,6 +449,9 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 					return { ok: true };
 				}
 			}
+			if (options?.requireTerminalInputSuccess) {
+				return { ok: false, message: "终端已断开，未发送输入。" };
+			}
 			if (!currentProjectId) {
 				return { ok: false, message: "No project selected." };
 			}

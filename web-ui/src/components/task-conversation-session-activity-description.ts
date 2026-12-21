@@ -59,11 +59,12 @@ function formatActivityAndHandoffLines(
 	activity: RuntimeLastEffectiveAgentConversationActivityObservation | null,
 	handoff: RuntimeLastAgentConversationUserHandoffObservation | null | undefined,
 	nowMs: number,
+	fractionDigits: 0 | 1,
 ): string[] {
 	const lines: string[] = [];
 	if (activity) {
 		lines.push(
-			`推进 · ${formatCompactElapsedSince(activity.observedAtMs, nowMs)} · ${new Date(activity.observedAtMs).toLocaleString()}`,
+			`推进 · ${formatCompactElapsedSince(activity.observedAtMs, nowMs, fractionDigits)} · ${new Date(activity.observedAtMs).toLocaleString()}`,
 		);
 		lines.push(`${ACTIVITY_KIND_LABEL[activity.activityKind]} · 证据：${activity.evidenceKind}`);
 	} else {
@@ -71,7 +72,7 @@ function formatActivityAndHandoffLines(
 	}
 	if (handoff) {
 		lines.push(
-			`交回用户 · ${formatCompactElapsedSince(handoff.observedAtMs, nowMs)} · ${new Date(handoff.observedAtMs).toLocaleString()}`,
+			`交回用户 · ${formatCompactElapsedSince(handoff.observedAtMs, nowMs, fractionDigits)} · ${new Date(handoff.observedAtMs).toLocaleString()}`,
 		);
 	}
 	return lines;
@@ -94,7 +95,7 @@ export function describeTaskConversationSessionActivityObservations(
 	const sections: string[] = [];
 	if (aggregated && (observations.length > 1 || aggregated.sourceRole !== "main")) {
 		sections.push(
-			`综合推进 · ${formatCompactElapsedSince(aggregated.observation.observedAtMs, nowMs)} · ${new Date(aggregated.observation.observedAtMs).toLocaleString()} · 来自${SESSION_ROLE_LABEL[aggregated.sourceRole]}`,
+			`综合推进 · ${formatCompactElapsedSince(aggregated.observation.observedAtMs, nowMs, 1)} · ${new Date(aggregated.observation.observedAtMs).toLocaleString()} · 来自${SESSION_ROLE_LABEL[aggregated.sourceRole]}`,
 		);
 	}
 	for (const {
@@ -116,7 +117,7 @@ export function describeTaskConversationSessionActivityObservations(
 					? (options?.fallbackMainHandoff ?? null)
 					: null;
 		const identity = `${SESSION_ROLE_LABEL[role]} · ${agentId ?? "Agent 未知"} · ${sessionId}`;
-		sections.push([identity, ...formatActivityAndHandoffLines(activity, handoff, nowMs)].join("\n"));
+		sections.push([identity, ...formatActivityAndHandoffLines(activity, handoff, nowMs, 1)].join("\n"));
 	}
 	return sections.join("\n\n");
 }
@@ -135,9 +136,9 @@ export function describeSingleTaskConversationSessionTimeMetadata(
 		>
 	>,
 	nowMs: number,
-	options?: { hideHandoff?: boolean },
+	options?: { hideHandoff?: boolean; fractionDigits?: 0 | 1 },
 ): string {
 	const activity = resolveLastEffectiveAgentConversationActivityObservation(summary);
 	const handoff = options?.hideHandoff ? null : resolveLastAgentConversationUserHandoffObservation(summary);
-	return formatActivityAndHandoffLines(activity, handoff, nowMs).join("\n");
+	return formatActivityAndHandoffLines(activity, handoff, nowMs, options?.fractionDigits ?? 0).join("\n");
 }

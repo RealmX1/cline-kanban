@@ -48,10 +48,10 @@ export function TopBarPeerKanbanInstanceStatusControl({
 
 	const buttonLabel =
 		topBarStatusSummary.totalPeerCount === 0
-			? "互联"
+			? ""
 			: topBarStatusSummary.overallTone === "error"
-				? `互联 · 异常`
-				: `互联 · ${topBarStatusSummary.reachablePeerCount}/${topBarStatusSummary.totalPeerCount}`;
+				? "异常"
+				: `${topBarStatusSummary.reachablePeerCount}/${topBarStatusSummary.totalPeerCount}`;
 
 	const handleRecheck = async (peerId: string) => {
 		setBusyPeerId(peerId);
@@ -176,6 +176,7 @@ export function TopBarPeerKanbanInstanceStatusControl({
 							</span>
 						}
 						aria-label="跨实例互联状态与管理"
+						title="跨实例互联状态与管理"
 						data-testid="top-bar-peer-instance-status-trigger"
 						data-verification-anchor="top-bar-peer-instance-status-control"
 						className={cn(
@@ -185,7 +186,7 @@ export function TopBarPeerKanbanInstanceStatusControl({
 							topBarStatusSummary.overallTone === "error" && "text-status-red",
 						)}
 					>
-						{!isMobile ? <span className="whitespace-nowrap">{buttonLabel}</span> : null}
+						{!isMobile && buttonLabel ? <span className="whitespace-nowrap">{buttonLabel}</span> : null}
 					</Button>
 				</Popover.Trigger>
 				<Popover.Portal>

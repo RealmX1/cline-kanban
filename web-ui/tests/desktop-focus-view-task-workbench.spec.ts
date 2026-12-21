@@ -13,7 +13,14 @@ async function openWorkbench(page: Page, width: number, height: number, scenario
 		const url = new URL(socket.url());
 		if (url.pathname === "/api/terminal/io") terminalConnections++;
 		if (url.pathname === "/api/terminal/control")
-			socket.send(JSON.stringify({ type: "restore", cols: 60, rows: 24, snapshot: "隔离工作台终端\r\n> " }));
+			socket.send(
+				JSON.stringify({
+					type: "restore",
+					cols: 60,
+					rows: 24,
+					snapshot: scenario.includes("empty_terminal") ? "" : "隔离工作台终端\r\n> ",
+				}),
+			);
 	});
 	await page.route("**/isolated-desktop-task-workbench*", (route) =>
 		route.fulfill({
@@ -34,7 +41,106 @@ async function openWorkbench(page: Page, width: number, height: number, scenario
 	return () => terminalConnections;
 }
 
+test("矮屏下长消息编辑区和空终端恢复操作均可点击", async ({ page }) => {
+	await openWorkbench(page, 390, 400, "empty_terminal&column=review");
+	const restart = page.getByRole("button", { name: "Restart terminal session", exact: true });
+	const composer = page.getByTestId("task-message-composer");
+	await expect(composer).toHaveAttribute("data-expanded", "true");
+	await expect(restart).toBeVisible();
+	const assertRecoveryIsAccessible = async () => {
+		await restart.scrollIntoViewIfNeeded();
+		const button = (await restart.boundingBox())!;
+		expect(button.y + button.height).toBeLessThanOrEqual((await composer.boundingBox())!.y);
+		await restart.click({ trial: true });
+	};
+	await assertRecoveryIsAccessible();
+	await composer.getByRole("button", { name: "放大输入区" }).click();
+	await assertRecoveryIsAccessible();
+});
+
+test("手机分屏长消息让出滚动目标按钮，切到仅摘要再返回保留收起状态", async ({ page }) => {
+	await openWorkbench(page, 390, 850, "compact&column=review");
+	const composer = page.getByTestId("task-message-composer");
+	const split = page.locator("[data-terminal-context-split-toggle]");
+	await split.click();
+	const toggle = page.locator("[data-mobile-split-scroll-target-toggle]");
+	await expect(toggle).toBeVisible();
+	await composer.getByRole("button", { name: "放大输入区" }).click();
+	const box = (await composer.boundingBox())!;
+	expect(box.x + box.width).toBeLessThanOrEqual((await toggle.boundingBox())!.x);
+	await toggle.click();
+	await composer.getByRole("button", { name: "收起输入栏" }).click();
+	await page.locator("[data-context-pane-solo-button]").click();
+	await expect(page.locator('[data-terminal-pane-view-mode="context_only"]')).toBeVisible();
+	await split.click();
+	await expect(page.locator('[data-terminal-live-split-pane] [data-testid="task-message-composer"]')).toHaveAttribute(
+		"data-expanded",
+		"false",
+	);
+});
+
 for (const width of [320, 390, 1440]) {
+	test(`${width}px 长消息覆盖实时终端且不改变终端行列和尺寸`, async ({ page }) => {
+		const connections = await openWorkbench(page, width, 850, "compact&column=review");
+		const terminal = page.locator(".kb-terminal-container");
+		const composer = page.getByTestId("task-message-composer");
+		const editor = composer.getByRole("textbox", { name: "给这个会话写消息" });
+		await expect(editor).toBeVisible();
+		await expect(editor).not.toBeFocused();
+		const beforeConnections = connections();
+		const geometry = async () => ({
+			rect: await terminal.boundingBox(),
+			grid: await page.evaluate(() =>
+				(window as unknown as { readWorkbenchTerminalGeometry(): number[] }).readWorkbenchTerminalGeometry(),
+			),
+		});
+		const before = await geometry();
+		expect(before.grid[0]).toBeGreaterThan(0);
+		expect(before.grid[1]).toBeGreaterThan(0);
+		const box = (await composer.boundingBox())!;
+		const textBox = (await editor.boundingBox())!;
+		expect(box.height).toBeLessThanOrEqual(width < 769 ? 96 : 64);
+		expect(box.y).toBeGreaterThanOrEqual(before.rect!.y);
+		expect(box.y + box.height).toBeLessThanOrEqual(before.rect!.y + before.rect!.height + 1);
+		for (const name of ["收起输入栏", "放大输入区", "本轮结束后发", "发送"]) {
+			const button = (await composer.getByRole("button", { name, exact: true }).boundingBox())!;
+			expect(button.x).toBeGreaterThanOrEqual(textBox.x + textBox.width);
+			expect(button.y + button.height).toBeLessThanOrEqual(textBox.y + textBox.height);
+		}
+		const actions = page.getByRole("button", { name: "任务操作", exact: true });
+		expect(box.x + box.width).toBeLessThanOrEqual((await actions.boundingBox())!.x);
+		if (width < 769) {
+			const controls = page.getByRole("button", { name: "展开下方按键栏" });
+			expect(box.x + box.width).toBeLessThanOrEqual((await controls.boundingBox())!.x);
+		}
+		await editor.fill("保留未发送的草稿");
+		const sync = composer.getByRole("status");
+		await expect(sync).toBeVisible();
+		expect(
+			await sync.evaluate((label) => {
+				const rect = label.getBoundingClientRect();
+				return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)?.tagName;
+			}),
+		).toBe("TEXTAREA");
+		await page.screenshot({ path: test.info().outputPath(`composer-${width}.png`) });
+		await composer.getByRole("button", { name: "放大输入区" }).click();
+		expect((await editor.boundingBox())!.height).toBeGreaterThan(textBox.height);
+		expect(await geometry()).toEqual(before);
+		await editor.press("Escape");
+		await expect(editor).toHaveCount(0);
+		expect(await geometry()).toEqual(before);
+		await composer.getByRole("button", { name: "写长消息" }).click();
+		await expect(editor).toBeFocused();
+		await expect(editor).toHaveValue("保留未发送的草稿");
+		await terminal.click({ position: { x: 15, y: 15 } });
+		await expect(editor).toHaveCount(0);
+		await composer.getByRole("button", { name: "写长消息" }).click();
+		await terminal.locator(".xterm-helper-textarea").press("a");
+		await expect(editor).toHaveCount(0);
+		expect(await geometry()).toEqual(before);
+		expect(connections()).toBe(beforeConnections);
+	});
+
 	for (const panel of ["terminal", "chat", "history"]) {
 		test(`${width}px ${panel} 项目入口截断长名称且保留工具和会话内容`, async ({ page }) => {
 			const scenario = panel === "chat" ? "acp" : panel === "history" ? "column=trash" : "column=review";

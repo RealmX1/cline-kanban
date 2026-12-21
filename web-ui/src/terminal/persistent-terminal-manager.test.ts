@@ -1469,6 +1469,56 @@ describe("persistent-terminal-manager", () => {
 			return terminal;
 		}
 
+		it.each([false, true])("光标从 zsh RPROMPT 返回左提示符后识别就绪，新开终端 %s", async (fresh) => {
+			vi.useFakeTimers();
+			nativeTerminalParserControl.enabled = true;
+			const terminal = mountedTerminal("__home_terminal__");
+			dispatchRestoreToNewest("启动中");
+			await vi.advanceTimersByTimeAsync(30);
+			const ready = terminal.waitForLikelyPrompt(3000, fresh);
+			const io = findNewestTerminalSocket("io");
+			dispatchSocketMessage(io, "\r\n\x1b[32mhost\x1b[>4;");
+			dispatchSocketMessage(io, "2m ~/repo % \x1b[0m\x1b[40C12:34\x1b[45D\x1b[?2004h");
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(await ready).toBe(true);
+		});
+
+		it("复用终端时排队中的旧提示符、移动光标和中断字节不能解除等待", async () => {
+			vi.useFakeTimers();
+			nativeTerminalParserControl.enabled = true;
+			const terminal = mountedTerminal("__home_terminal__");
+			dispatchRestoreToNewest("启动中");
+			await vi.advanceTimersByTimeAsync(30);
+			const io = findNewestTerminalSocket("io");
+			dispatchSocketMessage(io, "\r\nold % ");
+			const ready = terminal.waitForLikelyPrompt(3000, false);
+			await vi.advanceTimersByTimeAsync(30);
+			dispatchSocketMessage(io, "^C\x1b[2D\x03\x1b[>4;2m");
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(await ready).toBe(false);
+		});
+
+		it("新终端可识别快照中的提示符，复用终端不能将旧提示符或单独的 ^C 当作就绪", async () => {
+			vi.useFakeTimers();
+			nativeTerminalParserControl.enabled = true;
+			const terminal = mountedTerminal("__home_terminal__");
+			expect(terminal.isReadyForInput()).toBe(false);
+			dispatchRestoreToNewest("host ~/repo ❯ ");
+			await vi.advanceTimersByTimeAsync(30);
+			expect(terminal.isReadyForInput()).toBe(true);
+			const firstPrompt = terminal.waitForLikelyPrompt(3000, true);
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(await firstPrompt).toBe(true);
+			const ignoredInterrupt = terminal.waitForLikelyPrompt(3000);
+			dispatchSocketMessage(findNewestTerminalSocket("io"), "^C");
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(await ignoredInterrupt).toBe(false);
+			const returnedPrompt = terminal.waitForLikelyPrompt(3000);
+			dispatchSocketMessage(findNewestTerminalSocket("io"), "\r\nuser@host $ ");
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(await returnedPrompt).toBe(true);
+		});
+
 		it.each([
 			{ label: "普通 shell", previousOutput: "\x1b[?1049h\x1b[?1000h过期全屏", snapshot: "当前 shell> " },
 			{

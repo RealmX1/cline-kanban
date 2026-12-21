@@ -16,6 +16,7 @@ export function areRuntimeProjectShortcutsEqual(
 		if (
 			leftItem.label !== rightItem.label ||
 			leftItem.command !== rightItem.command ||
+			(leftItem.description ?? "") !== (rightItem.description ?? "") ||
 			(leftItem.icon ?? "") !== (rightItem.icon ?? "")
 		) {
 			return false;

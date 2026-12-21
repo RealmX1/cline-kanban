@@ -190,10 +190,6 @@ vi.mock("@runtime-agent-catalog", () => ({
 	]),
 }));
 
-vi.mock("@runtime-shortcuts", () => ({
-	areRuntimeProjectShortcutsEqual: vi.fn(() => true),
-}));
-
 vi.mock("@/components/shared/cline-setup-section", () => ({
 	ClineSetupSection: ({ onSaved }: { onSaved?: () => void }) => {
 		clineSetupSectionOnSavedRef.onSaved = onSaved ?? null;
@@ -446,6 +442,34 @@ describe("RuntimeSettingsDialog", () => {
 			select.dispatchEvent(new Event("change", { bubbles: true }));
 		});
 	}
+	it("只修改用途说明也可保存，保留项目快捷命令及其他条目", async () => {
+		const run = { label: "Run", command: "npm start", description: "原有说明", icon: "play" };
+		const dev = { label: "Dev", command: "npm run dev" };
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig, shortcuts: [run, dev] }}
+					onOpenChange={vi.fn()}
+				/>,
+			),
+		);
+		const input = document.querySelector<HTMLInputElement>('input[aria-label="Run 快捷命令用途"]');
+		if (!input) throw new Error("找不到快捷命令用途说明");
+		expect(input.value).toBe("原有说明");
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(true);
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "本地预览");
+			input.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({ shortcuts: [{ ...run, description: "本地预览" }, dev] }),
+		);
+	});
+
 	it("待命保留时间默认60分钟，修改后标记未保存并统一保存", async () => {
 		await renderSettings();
 		expect(document.querySelector<HTMLInputElement>('input[aria-label="会话待命保留时间"]')?.value).toBe("60");

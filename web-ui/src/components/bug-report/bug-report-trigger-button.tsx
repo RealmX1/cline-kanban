@@ -1,4 +1,4 @@
-import { MessageSquareWarning } from "lucide-react";
+import { Bug } from "lucide-react";
 import { type ReactElement, useCallback, useState } from "react";
 
 import { BugReportDialog } from "@/components/bug-report/bug-report-dialog";
@@ -49,7 +49,7 @@ export function BugReportTriggerButton({
 				<Button
 					variant="ghost"
 					size="sm"
-					icon={isCapturing ? <Spinner size={16} /> : <MessageSquareWarning size={16} />}
+					icon={isCapturing ? <Spinner size={16} /> : <Bug size={16} className="text-status-red" />}
 					onClick={() => void handleOpen()}
 					disabled={isCapturing}
 					aria-label="Report a bug"

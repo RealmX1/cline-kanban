@@ -291,9 +291,28 @@ describe("TaskCardBody 的渲染角色", () => {
 			const host = renderCardBody({ card, renderRole });
 			expect(host.querySelector("[data-task-pinboard-pin-reason]")).toBeNull();
 			expect(host.querySelector("[data-task-pinboard-stage-label]")).toBeNull();
-			expect(host.querySelector("[data-task-pinboard-pinned-marker]")).not.toBeNull();
+			const pin = host.querySelector("[data-task-card-corner-status-indicator=pinned]");
+			if (renderRole === FULLY_INTERACTIVE_RENDER_ROLE)
+				expect(pin?.getAttribute("aria-label")).toBe("已置顶 · blocked on review");
+			else expect(pin).toBeNull(); // 跨项目展开卡由行外框绘制角标。
 		}
-		expect(renderCardBody({}).querySelector("[data-task-pinboard-pinned-marker]")).toBeNull();
+		expect(renderCardBody({}).querySelector("[data-task-card-corner-status-indicator=pinned]")).toBeNull();
+	});
+
+	it("已迁出卡片不再显示旧置顶、未读或运行角标", () => {
+		const card = createCard({
+			pinnedToTaskPinboardAt: 5_000,
+			taskPeerInstanceOwnershipTransfer: {
+				role: "releasing_to_peer_instance",
+				claimId: "22222222-2222-4222-8222-222222222222",
+				claimingPeerInstance: { persistentKanbanInstanceId: "m2instance01", displayName: "M2", grantId: "g" },
+				phase: "released",
+				busyStrategy: "wait_until_ready",
+				requestedAtEpochMs: 5_000,
+				lastChangedAtEpochMs: 5_000,
+			},
+		});
+		expect(renderCardBody({ card }).querySelector("[data-task-card-corner]")).toBeNull();
 	});
 
 	it("未置顶时 pin 按钮走「请求置顶」，已置顶时走「取消置顶」", () => {

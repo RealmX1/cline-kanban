@@ -7,7 +7,7 @@ import {
 } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { TaskCardCornerStatusIndicatorsFromRuntimeState } from "@/components/task-card-corner-status-indicators-from-runtime-state";
 import { useViewingSystemModel } from "@/hooks/use-viewing-system-model";
-import type { RuntimeNotificationFeedEntry, RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { RuntimeNotificationFeedEntry, RuntimeProjectSummary, RuntimeTaskSessionSummary } from "@/runtime/types";
 
 const nowMs = Date.now();
 const runningSummary: RuntimeTaskSessionSummary = {
@@ -86,9 +86,10 @@ function renderNotifications(
 	projectAVisitedAt: number | null,
 	summary: RuntimeTaskSessionSummary,
 	usesSectionsModel: boolean,
+	projects: RuntimeProjectSummary[] = [],
 ) {
 	const host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
-		projects: [],
+		projects,
 		notificationLogByWorkspaceId: {
 			"project-a": [notification("project-a", projectAVisitedAt)],
 			"project-b": [notification("project-b", null)],
@@ -105,6 +106,8 @@ function renderNotifications(
 		root.render(
 			<NotificationProjectionHost host={host} usesSectionsModel={usesSectionsModel}>
 				<TaskCardCornerStatusIndicatorsFromRuntimeState
+					createdAt={nowMs}
+					isPinned={false}
 					taskId="same-id"
 					workspaceId={null}
 					columnId="in_progress"
@@ -157,6 +160,8 @@ it.each([true, false])(
 				root.render(
 					<NotificationProjectionHost host={host} usesSectionsModel={usesSectionsModel}>
 						<TaskCardCornerStatusIndicatorsFromRuntimeState
+							createdAt={nowMs}
+							isPinned={false}
 							taskId="remote-task-1"
 							workspaceId={remoteWorkspaceId}
 							columnId="review"
@@ -172,5 +177,63 @@ it.each([true, false])(
 
 		renderPeer([]);
 		expect(container.querySelector('[data-task-card-corner-status-indicator="unread_handoff"]')).toBeNull();
+	},
+);
+
+it("静默超过 15 分钟显示橙点，可信有效活动可恢复运行状态", () => {
+	const quiet = { ...runningSummary, startedAt: nowMs - 20 * 60_000 };
+	renderNotifications(null, quiet, true);
+	expect(container.querySelector('[data-task-card-corner-status-indicator="running_quiet"]')).not.toBeNull();
+	renderNotifications(
+		null,
+		{
+			...quiet,
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: nowMs,
+				evidenceKind: "persisted_agent_transcript",
+				activityKind: "agent_output",
+			},
+		},
+		true,
+	);
+	expect(container.querySelector('[data-task-card-corner-status-indicator="running"]')).not.toBeNull();
+});
+
+it.each(["background_execution_running", "waiting_for_machine_evidence", "waiting_for_result_continuation"] as const)(
+	"%s：有会话摘要时同代投影中的所属后台等待也排除运行角标，跨项目或代次不串卡",
+	(ownedBackgroundWorkWaitingStatus) => {
+		const project = (id: string, createdAt: number): RuntimeProjectSummary => ({
+			id,
+			name: id,
+			path: `/isolated/${id}`,
+			availability: { status: "available" },
+			taskCounts: { backlog: 0, in_progress: 1, review: 0, validation: 0, trash: 0 },
+			inProgressTaskDetails: [],
+			crossProjectTaskSwitcherEntries: [
+				{
+					taskId: "same-id",
+					title: "等待后台",
+					agentId: "codex",
+					createdAt,
+					columnId: "in_progress",
+					turnOwner: "agent",
+					liveness: "live",
+					userTurnKind: null,
+					lastOutputAt: null,
+					lastSubstantiveOutputAt: null,
+					isParkedAwaitingDispatchedBackgroundWork: true,
+					ownedBackgroundWorkWaitingStatus,
+					taskDescriptionLastUpdatedAt: createdAt,
+					lastOpenedByUserAt: null,
+					pinnedToTaskPinboardAt: null,
+					taskPinboardPinReason: null,
+				},
+			],
+		});
+		renderNotifications(null, runningSummary, true, [project("project-b", nowMs), project("project-a", nowMs - 1)]);
+		expect(container.querySelector('[data-task-card-corner-status-indicator="running"]')).not.toBeNull();
+		renderNotifications(null, runningSummary, true, [project("project-a", nowMs)]);
+		expect(container.querySelector('[data-task-card-corner-status-indicator="running"]')).toBeNull();
+		expect(container.querySelector('[data-task-card-corner-status-indicator="unread_handoff"]')).not.toBeNull();
 	},
 );
