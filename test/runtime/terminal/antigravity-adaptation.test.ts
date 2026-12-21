@@ -1747,11 +1747,10 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				})}\n`,
 				"utf8",
 			);
-			for (let i = 0; i < 60; i++) {
-				if (observedAcceptedPrompts.length > 0) break;
-				await new Promise((resolve) => setTimeout(resolve, 50));
-			}
-			expect(observedAcceptedPrompts).toContain("文件监听唤醒捕获的新输入");
+			// macOS 目录通知可能晚于 3 秒。仍要求在 15 秒元数据兜底前由真实监听自动接受，不能主动补读。
+			await vi.waitFor(() => expect(observedAcceptedPrompts).toContain("文件监听唤醒捕获的新输入"), {
+				timeout: 10_000,
+			});
 		} finally {
 			activityObserver.dispose();
 		}
@@ -1819,7 +1818,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		} finally {
 			progressObserver.dispose();
 		}
-	});
+	}, 25_000);
 
 	it("支持 Peer 会话原生 ACP 复刻、beforeAgentProcessLaunch 前置门控、spawn 即刻盖章、就绪前崩溃续投首条消息与打开失败保留子 ID", async (context) => {
 		const home = createIsolatedHome();
