@@ -3,13 +3,16 @@ import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { readMonitorState, safeForMonitoring, saveMonitorState } from "./monitoring-store";
-import type { MonitoringObservation, ObservedDelivery } from "./observation";
+import {
+	type MonitoringObservation,
+	type ObservedDelivery,
+	MONITORING_NOTIFICATION_SOURCE as source,
+} from "./observation";
 import type { PendingItem } from "./pending-item";
 
 const minute = 60_000;
 const creatorWindow = 30 * minute;
 const userWindow = 10 * minute;
-const source = "dispatched_work_monitor";
 const file = "notifications.json";
 const lastStateWarning = new Map<string, number>();
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -28,6 +31,10 @@ const batch = z.object({
 	text: z.string(),
 	// 缺省是仅预写，尚无调用结果。true 表示已受理，false 表示调用报错且未知是否入账。
 	submitted: z.boolean().optional(),
+	// 只保留已经核对过的离线未写入回执，避免原会话恢复前账本回看窗口先到期。
+	deferredAt: z.number().optional(),
+	// 合并退回事项与新事项时，只继承各自已经用过的次数。
+	priorAttempts: z.record(z.string(), z.number().int().min(1).max(2)).optional(),
 });
 const schema = z.object({
 	since: z.number(),
@@ -69,7 +76,12 @@ function summary(item: PendingItem) {
 		message_not_delivered: item.confidence === "certain" ? "消息未送达" : "消息投递待核实，请勿直接重发",
 		first_input_not_accepted: "首轮输入未接受",
 		model_or_effort_mismatch: "执行设置与约定不同",
-		session_gone_while_in_progress: "会话中断",
+		session_gone_while_in_progress:
+			item.facts.variant === "reclaimed_while_waiting_for_user"
+				? "会话已回收，卡仍在进行中"
+				: item.facts.variant === "exited_while_waiting_for_user"
+					? "会话已退出，卡仍在进行中"
+					: "会话中断",
 		shown_running_but_idle: "显示在跑但很久没活动",
 		publication_pending: "发布仍在等待",
 		monitor_self: "监控出现断档",
@@ -145,10 +157,11 @@ function resolveRecipient(o: MonitoringObservation, item: PendingItem) {
 	);
 	if (!owner || owner.ownershipTransfer !== "none") return null;
 	// 交接前的主会话仍属于宿主卡，但不能改投继任者或唤醒退下的会话。侧会话单独看 Stop。
-	if (c.conversationSessionRole === "main" && owner.session?.conversationSessionId !== c.conversationSessionId)
+	if (owner.session?.conversationSessionId === c.conversationSessionId) {
+		if (owner.session.liveness !== "live" || owner.session.explicitlyStopped !== false) return null;
+	} else if (c.conversationSessionRole !== "side" || !owner.liveSideSessionIds?.includes(c.conversationSessionId)) {
 		return null;
-	if (owner.session?.conversationSessionId === c.conversationSessionId && owner.session.explicitlyStopped !== false)
-		return null;
+	}
 	if (
 		owner.stoppedSessionIds === undefined
 			? owner.session?.explicitlyStopped !== false
@@ -195,8 +208,8 @@ function planNotifications(o: MonitoringObservation, items: readonly PendingItem
 	// 首条及时送达，随后半小时内同一收件会话的新事件合并到下一份摘要。失败重试也占一次窗口。
 	const recent = new Map(Object.entries(state.lastDispatch ?? {}).filter(([, at]) => now - at < creatorWindow));
 	const send: z.infer<typeof batch>[] = [];
+	const deferred = new Map<string, Map<string, number>>();
 	state.batches = state.batches.filter((b) => {
-		if (now - b.at > 25 * 60 * minute) return false;
 		const d = o.deliveries.find(
 			(row) =>
 				row.workspaceId === b.to.workspaceId && row.targetTaskId === b.to.taskId && row.idempotencyKey === b.key,
@@ -208,10 +221,20 @@ function planNotifications(o: MonitoringObservation, items: readonly PendingItem
 			if (d.targetConversationSessionId !== b.to.attemptId || d.source !== source || d.contentDigest !== sha(b.text))
 				return false;
 			b.submitted = true;
-			if (d.status === "accepted_pending_submit_confirmation" || d.status === "waiting_for_agent_idle") return true;
+			b.deferredAt = undefined;
+			if (d.status === "accepted_pending_submit_confirmation" || d.status === "waiting_for_agent_idle")
+				return now - b.at <= 25 * 60 * minute;
 			if (!mayRetry(d)) return false;
-		} else if (b.submitted) return true;
+			if (d.failureReason === "session_ended_before_delivery") b.deferredAt = d.statusUpdatedAt;
+		}
+		if (b.deferredAt === undefined) {
+			if (now - b.at > 25 * 60 * minute) return false;
+			if (!d && b.submitted) return true;
+		}
 		const key = sha(JSON.stringify(b.to));
+		// 退回的旧摘要与离线期间的新事项共用下一次窗口，不让新事项抢在重试冷却结束之前单发。
+		if (b.deferredAt !== undefined && now - b.deferredAt < creatorWindow)
+			recent.set(key, Math.max(recent.get(key) ?? b.at, b.deferredAt));
 		if (
 			(recent.has(key) && !(resume && recent.get(key) === b.at)) ||
 			(!resume && now - Math.max(d?.statusUpdatedAt ?? b.at, b.at) < creatorWindow) ||
@@ -220,12 +243,25 @@ function planNotifications(o: MonitoringObservation, items: readonly PendingItem
 			return true;
 
 		// 读不全时保留整批。恢复后逐项核实创建方、Stop、交接与归属，明确消失的行才可裁掉。
-		const events = b.events.filter((e) => unresolved.has(e) || (!active.has(e) && o.gaps.length > 0));
+		const attempts = (e: string) => b.attempt + (b.priorAttempts?.[e] ?? 0);
+		const events = b.events.filter(
+			(e) =>
+				((!d && b.deferredAt === undefined) || attempts(e) < 3) &&
+				(unresolved.has(e) || (!active.has(e) && o.gaps.length > 0)),
+		);
 		if (events.length === 0) return false;
+		if (b.deferredAt !== undefined) {
+			// 两小时的队列期限内可能有多批同时退回。先归入收件会话，稍后和新事项一起选取。
+			const pending = deferred.get(key) ?? new Map<string, number>();
+			for (const event of events) pending.set(event, attempts(event));
+			deferred.set(key, pending);
+			b.events = events;
+			return true;
+		}
 		const lines = groups.get(key)?.lines;
 		const current = events.flatMap((event) => lines?.get(event) ?? []);
 		if (current.length !== events.length) return true;
-		// 同键必须同文。缺账本时即使一部分事项已解决，也只补排原快照，不把剩余事项换键发送。
+		// 同键必须同文。没有明确未写入的回执时，即使一部分事项已解决，也只补排原快照。
 		const text = d ? digestText(current) : b.text;
 		if (!safeForMonitoring(text)) return true;
 		if (d) {
@@ -241,19 +277,48 @@ function planNotifications(o: MonitoringObservation, items: readonly PendingItem
 		recent.set(key, now);
 		return true;
 	});
+	const requeued = new Set<string>();
 	for (const [key, { to, lines }] of groups) {
 		if (recent.has(key)) continue;
-		const entries = [...lines].filter(([e]) => !seenCreator.has(e)).slice(0, 60);
+		const pending = deferred.get(key);
+		const entries = [...lines]
+			.filter(([e]) => pending?.has(e) || !seenCreator.has(e))
+			.sort(([a], [b]) => Number(!!pending?.has(b)) - Number(!!pending?.has(a)))
+			.slice(0, 60);
 		if (!entries.length) continue;
 		const events = entries.map(([id]) => id);
 		const text = digestText(entries.map(([, line]) => line));
 		if (!safeForMonitoring(text)) continue;
-		const b = { to, events, key: `monitor-${sha(JSON.stringify([to, events]))}`, attempt: 1, at: now, text };
+		const priorAttempts: Record<string, number> = {};
+		for (const event of events) {
+			const count = pending?.get(event);
+			if (count) {
+				priorAttempts[event] = count;
+				requeued.add(event);
+			}
+		}
+		const retry = Object.keys(priorAttempts).length > 0;
+		const identity = retry ? [to, events, priorAttempts] : [to, events];
+		const b = {
+			to,
+			events,
+			key: `monitor-${sha(JSON.stringify(identity))}`,
+			attempt: 1,
+			at: now,
+			text,
+			...(retry ? { priorAttempts } : {}),
+		};
 		state.batches.push(b);
 		send.push(b);
 		recent.set(key, now);
 		for (const e of events) seenCreator.add(e);
 	}
+	if (requeued.size)
+		state.batches = state.batches.filter((b) => {
+			if (b.deferredAt === undefined) return true;
+			b.events = b.events.filter((e) => !requeued.has(e));
+			return b.events.length > 0;
+		});
 	state.lastDispatch = Object.fromEntries(recent);
 	let alert: string | undefined;
 	if (alerts.size && (state.lastAlert === null || now - state.lastAlert >= userWindow)) {

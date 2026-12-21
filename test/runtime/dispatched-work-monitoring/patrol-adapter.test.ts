@@ -222,13 +222,31 @@ it("交接后只看当前主会话的 Stop，记录读不到时保持任务观�
 				latestUserMessagePreview: null,
 			},
 		});
+		const side = runtimeTaskSessionSummarySchema.parse({
+			...summary,
+			taskId: "live-side",
+			taskConversationSessionMetadata: {
+				...summary.taskConversationSessionMetadata,
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "started_from_scratch",
+			},
+		});
+		const exitedSide = runtimeTaskSessionSummarySchema.parse({
+			...side,
+			taskId: "exited-side",
+			pid: null,
+			liveness: "exited",
+			turnOwner: "user",
+			userTurnKind: "review",
+		});
 		const observe = createKanbanMonitoringObserver({
-			listLiveSessionSummaries: () => [summary],
+			listLiveSessionSummaries: () => [summary, side, exitedSide],
 			getWorkspacePathById: () => temp.path,
 			now: () => NOW,
 		});
 		const fresh = await observe(NOW + MINUTE);
 		expect(fresh.tasks[0]).toMatchObject({
+			liveSideSessionIds: ["live-side"],
 			stoppedSessionIds: ["previous"],
 			handover: { modelId: null },
 			session: { explicitlyStopped: false },
@@ -240,6 +258,68 @@ it("交接后只看当前主会话的 Stop，记录读不到时保持任务观�
 		const missing = await observe(NOW + MINUTE);
 		expect(missing.tasks[0]).toMatchObject({ stoppedSessionIds: null, session: { explicitlyStopped: "unknown" } });
 		expect(missing.gaps).toContainEqual(expect.objectContaining({ scope: "tasks", workspaceId: WORKSPACE }));
+	} finally {
+		temp.cleanup();
+	}
+});
+
+it("PTY host 补记根进程已空闲回收即可识别，等待超时和回收失败除外", async () => {
+	const temp = createTempDir("monitor-reclamation-");
+	try {
+		io.directory.mockReturnValue(temp.path);
+		io.workspaces.mockResolvedValue([{ workspaceId: WORKSPACE, repoPath: temp.path }]);
+		io.board.mockResolvedValue({
+			board: { columns: [{ id: "in_progress", cards: [{ id: "card", createdAt: NOW - HOUR }] }] },
+			sessions: {},
+		});
+		io.outbox.mockResolvedValue({ coverage: "ok", items: [] });
+		io.head.mockResolvedValue({ ok: true, stdout: "" });
+		io.stops.mockResolvedValue({ explicitlyStoppedSessionIds: [] });
+		const runtimeSessionIncarnationId = "b5272125-5141-40fb-83b8-669e5379ed73";
+		const outcome = {
+			runtimeSessionIncarnationId,
+			sessionTransport: "pty_terminal",
+			reclamationTrigger: "response_generation_grace_period_expired",
+			attemptedAt: NOW - MINUTE,
+			completedAt: NOW - MINUTE,
+			rootProcessExitConfirmed: true,
+			descendantProcessesExitConfirmed: false,
+			survivingDescendantPids: [],
+			usedForcefulEscalation: false,
+			releasedResources: ["pty"],
+			failureReason: null,
+			nextRetryAt: null,
+		};
+		for (const [fields, expected] of [
+			[{}, true],
+			[{ descendantProcessesExitConfirmed: true }, true],
+			[{ reclamationTrigger: "park_abandoned" }, false],
+			[{ survivingDescendantPids: [456] }, false],
+			[{ rootProcessExitConfirmed: false }, false],
+		] as const) {
+			const summary = runtimeTaskSessionSummarySchema.parse({
+				taskId: "card",
+				agentId: "claude",
+				workspacePath: temp.path,
+				startedAt: NOW - HOUR,
+				updatedAt: NOW,
+				lastOutputAt: NOW - MINUTE,
+				pid: null,
+				exitCode: 143,
+				reviewReason: null,
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+				runtimeSessionIncarnationId,
+				agentSessionRuntimeReclamationOutcome: { ...outcome, ...fields },
+			});
+			const observe = createKanbanMonitoringObserver({
+				listLiveSessionSummaries: () => [summary],
+				getWorkspacePathById: () => temp.path,
+				now: () => NOW,
+			});
+			expect((await observe(NOW + MINUTE)).tasks[0]?.session?.reclaimedAfterIdle).toBe(expected);
+		}
 	} finally {
 		temp.cleanup();
 	}

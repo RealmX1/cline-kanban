@@ -478,7 +478,7 @@ describe("会话断了或不在了", () => {
 		}
 	});
 
-	it("退出之后回合一律归用户：不靠「退出时轮到谁」判断，而看它是怎么结束的", () => {
+	it("交棒后正常回收，即使主会话因摘要前移后仍在进行中，也不连锁报警", () => {
 		// 退出码 143 既可能是崩溃也可能是空闲回收；区别在回合是以报错结束，还是正常交棒之后被回收。
 		const reclaimed = buildSession({
 			liveness: "exited",
@@ -487,18 +487,41 @@ describe("会话断了或不在了", () => {
 			reclaimedAt: NOW - 2 * HOUR,
 			summaryUpdatedAt: NOW - 2 * HOUR,
 		});
-		const findings = evaluate(
-			buildObservation({ tasks: [buildTask({ session: reclaimed })] }),
-			"session_gone_while_in_progress",
-		);
-		expect(findings[0]).toMatchObject({
-			confidence: "likely",
-			waitingOn: { party: "user" },
-			facts: { variant: "reclaimed_while_waiting_for_user", exitCode: 143 },
+		const tasks = [buildTask({ session: reclaimed })];
+		const monitor = buildDelivery({ source: "dispatched_work_monitor", statusUpdatedAt: NOW - HOUR });
+		for (const deliveries of [
+			[],
+			[monitor],
+			[{ ...monitor, status: "waiting_for_agent_idle" as const }],
+			[{ ...monitor, status: "delivery_failed" as const, failureReason: "session_ended_before_delivery" }],
+		]) {
+			expect(evaluate(buildObservation({ tasks, deliveries }), "session_gone_while_in_progress")).toEqual([]);
+		}
+		const skipped = buildDelivery({
+			...monitor,
+			status: "delivery_failed",
+			failureReason: "session_ended_before_delivery",
 		});
+		expect(evaluate(buildObservation({ tasks, deliveries: [skipped] }), "message_not_delivered")).toEqual([]);
+		expect(
+			evaluate(
+				buildObservation({ tasks, deliveries: [{ ...skipped, possiblyDelivered: true }] }),
+				"message_not_delivered",
+			),
+		).toHaveLength(1);
+		// 同样的退出码，报错、搁置后台工作到期和没有回收证据的退出各自保留原判据。
+		for (const session of [
+			{ ...reclaimed, userTurnKind: "error" as const },
+			{ ...reclaimed, reclaimedAfterIdle: false },
+			{ ...reclaimed, reclaimedAt: null, reclaimedAfterIdle: false },
+		]) {
+			expect(
+				evaluate(buildObservation({ tasks: [buildTask({ session })] }), "session_gone_while_in_progress"),
+			).toHaveLength(1);
+		}
 	});
 
-	it("空闲回收而卡还在进行中：派出来的活要报（没有任何未达消息也报）；用户自己的卡只在有消息等着时报", () => {
+	it("空闲回收而卡还在进行中：派出来和用户自己的卡都只在有其他消息等着时报", () => {
 		const reclaimed = buildSession({
 			liveness: "exited",
 			reclaimedAt: NOW - 2 * HOUR,
@@ -511,9 +534,17 @@ describe("会话断了或不在了", () => {
 			createdAt: NOW - HOUR,
 			statusUpdatedAt: NOW - HOUR,
 		});
-		expect(
-			evaluate(buildObservation({ tasks: [ownCard], deliveries: [queued] }), "session_gone_while_in_progress"),
-		).toHaveLength(1);
+		for (const task of [ownCard, buildTask({ session: reclaimed })]) {
+			expect(
+				evaluate(buildObservation({ tasks: [task], deliveries: [queued] }), "session_gone_while_in_progress"),
+			).toMatchObject([
+				{
+					confidence: "likely",
+					waitingOn: { party: "user" },
+					facts: { variant: "reclaimed_while_waiting_for_user" },
+				},
+			]);
+		}
 		// 已经移到 Review 的卡，显示与实际一致，不报。
 		expect(
 			evaluate(
