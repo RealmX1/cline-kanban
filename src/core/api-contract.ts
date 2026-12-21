@@ -4475,6 +4475,7 @@ export type RuntimeRecordTaskOpenedByUserResponse = z.infer<typeof runtimeRecord
 // 限定 ID（`<实例>~<ws>`）与未知 ID 一律忽略，绝不解析或拼路径。
 export const RUNTIME_CROSS_PROJECT_TASK_SWITCHER_EXTENDED_ACTIVITY_HORIZON_REQUEST_MAXIMUM_WORKSPACE_ID_COUNT = 500;
 export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema = z.object({
+	remoteWorkspaceIds: z.array(z.string().min(1)).max(500).optional(),
 	activityHorizon: z.enum(["last_30_days", "all_time"]).optional(),
 	workspaceIds: z
 		.array(z.string().min(1))
@@ -4487,6 +4488,7 @@ export type RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonR
 	typeof runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema
 >;
 export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema = z.object({
+	incomplete: z.boolean().optional(),
 	// null 表示「全部」。
 	activityHorizonMs: z.number().nullable(),
 	projects: z.array(

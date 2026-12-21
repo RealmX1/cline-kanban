@@ -23,6 +23,7 @@ const GROUPING_MODE_LABELS: Record<ViewingSystemGroupingMode, { text: string; sh
 		shortText: "Stage",
 		title: "按任务阶段分组：Backlog / In Progress / Review / Validation / Done",
 	},
+	topic_grouping: { text: "Topic", shortText: "Topic", title: "按话题查看任务状态和跨组关系" },
 	action_grouping: {
 		text: "Action",
 		shortText: "Action",
@@ -140,7 +141,7 @@ export function ViewingSystemViewControls({
 							label="分组"
 							value={groupingMode}
 							onChange={setGroupingMode}
-							options={(["task_stage_grouping", "action_grouping"] as const).map((value) => ({
+							options={(["task_stage_grouping", "action_grouping", "topic_grouping"] as const).map((value) => ({
 								value,
 								text: GROUPING_MODE_LABELS[value].text,
 								title: GROUPING_MODE_LABELS[value].title,
@@ -172,7 +173,7 @@ export function ViewingSystemViewControls({
 							) : null}
 						</div>
 						<SegmentedChoice
-							label="排序（阶段与 Recent）"
+							label="排序（阶段、话题与 Recent）"
 							value={timeOrderedSectionOrderingMode}
 							onChange={setTimeOrderedSectionOrderingMode}
 							options={(

@@ -841,6 +841,13 @@ import {
 } from "../core/task-main-session-handover-contract";
 import { taskRvfHistoryRequestSchema, taskRvfHistoryResponseSchema } from "../core/task-rvf-history-contract";
 import {
+	taskTopicSnapshotSchema,
+	topicCommandSchema,
+	topicCorrectionSchema,
+	topicSourceSchema,
+	topicViewSchema,
+} from "../core/task-topics-contract";
+import {
 	taskVisualizationListRequestSchema,
 	taskVisualizationListResponseSchema,
 	taskVisualizationListRevisionsRequestSchema,
@@ -967,6 +974,7 @@ import {
 	readArchivedNotificationAudio,
 	synthesizeNotificationSpeech,
 } from "../notifications/notification-speech-synthesis";
+import { extendHistoryWithPeerEntries } from "../peer-kanban-instance-access/extended-activity-horizon";
 import {
 	listIssuedPeerKanbanInstanceAccessGrants,
 	revokeIssuedPeerKanbanInstanceAccessGrant,
@@ -1065,6 +1073,14 @@ import type { TaskEditorCreationSubmissionService } from "../task-editor-creatio
 import type { TaskFileDownloadContents } from "../task-file-downloads/task-file-download-service";
 import type { TaskIndexingSupportRuntimeService } from "../task-indexing-support/task-indexing-support-runtime-service";
 import type { TaskLookupConversationService } from "../task-indexing-support/task-lookup-conversation-service";
+import { purgePeer as purgeTopicPeer } from "../task-topics/peers";
+import {
+	correctShared,
+	command as runTopicCommand,
+	shareLocal,
+	shareSnapshot,
+	topicView,
+} from "../task-topics/runtime";
 import type { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import { runGit } from "../workspace/git-utils";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
@@ -4539,7 +4555,9 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 			.input(runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema.optional())
 			.output(runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema)
 			.query(async ({ ctx, input }) => {
-				return await ctx.projectsApi.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon(input);
+				const local = await ctx.projectsApi.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon(input);
+				if (ctx.peerKanbanInstanceAccessorPrincipal || !input?.remoteWorkspaceIds?.length) return local;
+				return extendHistoryWithPeerEntries(local, input);
 			}),
 	// 跨项目切换面板：其他项目任务 worktree 的 git 元数据（ahead/behind、未提交改动），面板可见时按需轮询。
 	// 非 workspace-scoped：按 input 里每条的 workspaceId 读；服务端按键缓存并用 fs-stat 门控。
@@ -4883,6 +4901,7 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			const { accessToken: _accessToken, ...peer } = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
 			const removed = await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId);
 			ctx.forgetPeerVisualizationContent?.(peer.persistentKanbanInstanceId);
+			await purgeTopicPeer(peer.persistentKanbanInstanceId);
 			clearRuntimePeerKanbanInstanceTracking(peer.persistentKanbanInstanceId);
 			disconnectLivePeerTerminalForwardingsForPeer(peer.persistentKanbanInstanceId, "已移除该所属实例的配对关系。");
 			await removePeerKanbanInstanceProjectCatalogSnapshot(peer.persistentKanbanInstanceId).catch(() => undefined);
@@ -5896,6 +5915,28 @@ const runtimeApplicationSubscriptionQuotaProcedureRouter = t.router({
 		}),
 });
 
+const taskTopicsRouter = t.router({
+	snapshot: localInstanceAdministrationProcedure.output(topicViewSchema).query(() => topicView()),
+	update: localInstanceAdministrationProcedure.input(topicCommandSchema).mutation(async ({ ctx, input }) => {
+		assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, true);
+		await runTopicCommand(input);
+		return { accepted: true };
+	}),
+});
+const taskTopicsPeerRouter = t.router({
+	readLocal: peerKanbanInstanceIngressGuardedBaseProcedure
+		.output(topicSourceSchema)
+		.query(({ ctx }) => shareLocal(ctx.peerKanbanInstanceAccessorPrincipal)),
+	readSnapshot: peerKanbanInstanceIngressGuardedBaseProcedure
+		.output(taskTopicSnapshotSchema)
+		.query(({ ctx }) => shareSnapshot(ctx.peerKanbanInstanceAccessorPrincipal)),
+	correct: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(topicCorrectionSchema)
+		.mutation(async ({ ctx, input }) => {
+			await correctShared(ctx.peerKanbanInstanceAccessorPrincipal, input);
+			return { accepted: true };
+		}),
+});
 const deviceUsageRouter = t.router({
 	getOverview: quotaHumanOperatorAdminProcedure.output(deviceUsageOverviewSchema).query(({ ctx }) => {
 		if (!ctx.deviceUsageApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
@@ -5971,6 +6012,8 @@ type RuntimeAppRouterProcedureRecord = {
 	peerTaskClaim: typeof runtimeApplicationPeerTaskClaimProcedureRouter;
 	subscriptionQuota: typeof runtimeApplicationSubscriptionQuotaProcedureRouter;
 	subscriptionQuotaPeer: typeof runtimeApplicationSubscriptionQuotaPeerProcedureRouter;
+	taskTopics: typeof taskTopicsRouter;
+	taskTopicsPeer: typeof taskTopicsPeerRouter;
 	deviceUsage: typeof deviceUsageRouter;
 	deviceUsagePeer: typeof deviceUsagePeerRouter;
 };
@@ -6006,6 +6049,8 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	peerTaskClaim: runtimeApplicationPeerTaskClaimProcedureRouter,
 	subscriptionQuota: runtimeApplicationSubscriptionQuotaProcedureRouter,
 	subscriptionQuotaPeer: runtimeApplicationSubscriptionQuotaPeerProcedureRouter,
+	taskTopics: taskTopicsRouter,
+	taskTopicsPeer: taskTopicsPeerRouter,
 	deviceUsage: deviceUsageRouter,
 	deviceUsagePeer: deviceUsagePeerRouter,
 };
