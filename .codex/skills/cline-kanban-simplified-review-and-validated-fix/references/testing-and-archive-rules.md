@@ -19,5 +19,6 @@
 
 - 归档到本机持久目录：`~/.local/share/cline-kanban/task-archives/<taskId>-<简述>/rvf-<日期>/`。
 - **必须包含**：整个 `$R`（各席 `invocation-*.stdout` 先 gzip 压缩）、整合稿与发现表、必有的 `report-to-user.md`。
+- 有[首报后追加](after-review.md)时，使用持久的本轮目录。普通席只压缩 `seats/` 内已结束的输出。独立的 `follow-up/` 由追加进程在各席结束后自行压缩 stdout，保留截止记录和迟到结果。不得移动、截断或清除活跃目录。
 - **禁止放入**：整仓拷贝、全量测试日志（仅留汇总行和失败段）、commit/sync/deploy 材料、构建缓存。
 - 原文含本机绝对路径，**不得入仓库**；仓库内确需记录时只写去掉本机路径的摘要。

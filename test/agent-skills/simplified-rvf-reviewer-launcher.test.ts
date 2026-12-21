@@ -80,8 +80,20 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(
 appendFileSync(join(controlDirectory, name + ".calls.jsonl"), JSON.stringify({ args, cwd: process.cwd(), env }) + "\\n");
 const valueAfter = (flag) => { const index = args.indexOf(flag); return index >= 0 ? args[index + 1] : null; };
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+const supplement = scenario === "multi" ? "PERF a:1 重复读盘\\nWATCH b:2 峰值内存随版本增长\\nVALUE c:3 可去掉一层状态" : scenario === "auxiliary" ? "- **FULL**：共享筛选覆盖不足" : ["advice", "late", "drift"].includes(scenario) ? "FULL source.txt:1 共享筛选漏选，局部和列车均无法覆盖" : scenario === "none" ? "NONE" : null;
+if (scenario === "timeout") await new Promise((resolve) => setTimeout(resolve, 30_000));
+if (scenario === "late") {
+	const round = process.env.RVF_STUB_ROUND;
+	const run = (...args) => execFileSync(process.execPath, [process.env.RVF_STUB_LAUNCHER, ...args, "--round-dir", round], { encoding: "utf8" });
+	writeFileSync(join(controlDirectory, "cutoff.json"), run("supplement-summary", "--close", "--json"));
+	try {
+		run("supplement", "--exclude-model", "gpt-6.3-astra");
+	} catch (err) {
+		writeFileSync(join(controlDirectory, "duplicate.txt"), err.stderr);
+	}
+}
 if (name === "codex") {
-	const threadId = args[1] === "resume" ? args.at(-2) : "codex-thread-1";
+	const threadId = scenario === "mismatch" ? "unexpected" : args[1] === "resume" ? args.at(-2) : "codex-thread-1";
 	const requestedModel = valueAfter("-m") ?? "gpt-6.3-astra";
 	const effortConfig = args.find((entry, index) => index > 0 && args[index - 1] === "-c" && entry.startsWith("model_reasoning_effort="));
 	const requestedEffort = effortConfig?.match(/model_reasoning_effort="([^"]+)"/)?.[1] ?? "ultra";
@@ -92,7 +104,7 @@ if (name === "codex") {
 	mkdirSync(directory, { recursive: true });
 	writeFileSync(join(directory, "rollout-2026-12-01T00-00-00-" + threadId + ".jsonl"), JSON.stringify({ type: "turn_context", payload: { model: requestedModel, effort: requestedEffort } }) + "\\n");
 	if (scenario === "transient-error") out({ type: "error", message: "Reconnecting... 1/5 (rate limit)" });
-	const message = scenario === "short-401" ? "未发现问题。已核对 401 Unauthorized 与 quota 处理。" : "事件流里的最后一条消息";
+	const message = supplement ?? (scenario === "short-401" ? "未发现问题。已核对 401 Unauthorized 与 quota 处理。" : "事件流里的最后一条消息");
 	if (scenario === "auth-failed") {
 		out({ type: "turn.failed", error: { message: "unexpected status 401 Unauthorized" } });
 		writeFileSync(valueAfter("-o"), "");
@@ -104,15 +116,15 @@ if (name === "codex") {
 } else if (name === "agy") {
 	const conversationId = valueAfter("--conversation") ?? "agy-conversation-1";
 	const resumed = args.includes("--conversation");
-	out({ event: "init", conversation_id: conversationId, init: { model: valueAfter("--model") } });
+	out({ event: "init", conversation_id: conversationId, init: { model: scenario === "drift" ? "gemini-4-helium-high" : valueAfter("--model") } });
 	if (scenario === "denied-partial" || scenario === "denied-quota") {
 		const commandLine = scenario === "denied-quota" ? "sed -n 1,5p quota-notes.md" : "sed -n 1,5p source.txt";
 		out({ event: "step_update", step_update: { conversation_id: conversationId, state: "ERROR", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: commandLine }, error: { type: "TOOL_ERROR", message: "permission check failed: user denied permission to run command" } } } });
 	}
-	const response = scenario === "ok" ? "Antigravity 报告" : scenario === "denied-partial" ? "我先看一下 diff。" : "";
+	const response = scenario === "empty-fence" ? "\\x60\\x60\\x60text\\n  \\n\\x60\\x60\\x60" : scenario === "third" ? "NONE。" : supplement ?? (scenario === "ok" ? "Antigravity 报告" : scenario === "denied-partial" ? "我先看一下 diff。" : "");
 	const denied = scenario === "denied" || scenario === "denied-partial" || scenario === "denied-quota" ? { denied_actions: [{ action: "command", display_name: "Bash" }] } : {};
 	const status = scenario === "object-error" ? { status: "ERROR", error: { code: 5, message: "boom" } } : { status: "SUCCESS" };
-	const usage = resumed ? { input_tokens: 5000, cache_read_tokens: 4000, output_tokens: 300 } : { input_tokens: 2000, cache_read_tokens: 1500, output_tokens: 70 };
+	const usage = scenario === "third" ? {input_tokens:5100,cache_read_tokens:4070,output_tokens:310} : scenario === "multi" ? {input_tokens:100,cache_read_tokens:2} : resumed ? { input_tokens: 5000, cache_read_tokens: 4000, output_tokens: 300 } : { input_tokens: 2000, cache_read_tokens: 1500, output_tokens: 70 };
 	out({ event: "result", result: { conversation_id: conversationId, response, usage, ...status, ...denied } });
 } else if (name === "claude") {
 	const sessionId = valueAfter("--session-id") ?? valueAfter("--resume");
@@ -129,11 +141,14 @@ if (name === "codex") {
 		type: "result",
 		subtype: "success",
 		is_error: quota,
-		result: quota ? "You've hit your weekly limit · resets 8pm (America/Los_Angeles)" : "Claude 报告",
+		result: supplement ?? (quota ? "You've hit your weekly limit · resets 8pm (America/Los_Angeles)" : "Claude 报告"),
 		session_id: sessionId,
-		total_cost_usd: quota ? 0 : 1.25,
+		total_cost_usd: quota ? 0 : args.includes("--resume") ? 1.5 : 1.25,
 		usage: { input_tokens: 10, cache_creation_input_tokens: 90, cache_read_input_tokens: 900, output_tokens: 40 },
-		modelUsage: quota ? {} : { [requestedModel]: { costUSD: 1.25 } },
+		modelUsage: quota ? {} : {
+			[requestedModel]: {costUSD: 1.25, outputTokens: scenario === "unknown-baseline" ? undefined : args.includes("--resume") ? 80 : 40},
+			...(scenario === "auxiliary" ? { "claude-haiku-4-5": {costUSD: 0.01, outputTokens: 5} } : {})
+		},
 	});
 	if (quota) process.exitCode = 1;
 }
@@ -243,6 +258,8 @@ function createLauncherHarness(fixture: IsolatedGitTestWorkspaceFixture): Launch
 		...inheritedIdentity,
 		PATH: `${binDirectoryPath}${delimiter}${process.env.PATH ?? ""}`,
 		RVF_STUB_CONTROL_DIRECTORY: controlDirectoryPath,
+		RVF_STUB_LAUNCHER: launcherScriptPath,
+		RVF_STUB_ROUND: roundDirectoryPath,
 		CODEX_HOME: codexHomePath,
 		KANBAN_RVF_REVIEWER_PREFERENCES_PATH: preferencesPath,
 		KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-cache.json"),
@@ -325,6 +342,304 @@ function snapshot(harness: LauncherHarness, worktreePath: string, label: string,
 		from,
 	]);
 }
+
+function setupReview() {
+	const fixture = createIsolatedGitTestWorkspaceFixture();
+	onTestFinished(() => fixture.cleanup());
+	const harness = createLauncherHarness(fixture);
+	writeFileSync(join(harness.worktreePath, "source.txt"), "原快照\n");
+	const review = snapshot(harness, harness.worktreePath, "review", "HEAD");
+	expect(review.status).toBe(0);
+	const { snapshotCommit } = JSON.parse(review.stdout) as { snapshotCommit: string };
+	const round = harness.roundDirectoryPath;
+	return {
+		harness,
+		round,
+		snapshotCommit,
+		ask: (...extra: string[]) =>
+			harness.runLauncher(["supplement", "--round-dir", round, "--exclude-model", "gemini-4-carbon-high", ...extra]),
+		summary: (...extra: string[]) => {
+			const result = harness.runLauncher(["supplement-summary", "--round-dir", round, "--json", ...extra]);
+			expect(result.stderr).toBe("");
+			return JSON.parse(result.stdout) as {
+				seats: { seatName: string; status: string; late: boolean }[];
+				closedAt: number | null;
+			};
+		},
+	};
+}
+
+describe("简化 RVF 首报后独立追加", () => {
+	it("三种宿主各续接一次，冻结首报与首审统计，保留独立用量和异构来源", () => {
+		const { harness, round, ask, summary, snapshotCommit } = setupReview();
+		const seats = ["codex", "agy", "claude"];
+		expect(summary()).toMatchObject({ status: "absent" });
+		for (const seat of seats) {
+			expect(launchSeat(harness, seat).status).toBe(0);
+			const prompt = harness.readCalls(seat)[0]?.args.at(-1);
+			expect(prompt).toContain("请独立审核一项工作。");
+			expect(prompt).not.toMatch(/FULL|WATCH|NONE|首报|合回后列车/);
+			harness.setScenario(seat, seat === "claude" ? "none" : "advice");
+		}
+		const readOriginals = () =>
+			seats.flatMap((seat) =>
+				["meta.json", "report.md", "prompt.md", "invocation-1.stdout"].map((file) =>
+					readFileSync(join(round, "seats", seat, file), "utf8"),
+				),
+			);
+		const originals = readOriginals();
+		const before = readSummary(harness);
+		expect(harness.runLauncher(["resume", "--seat-dir", join(round, "seats", "codex")]).stderr).toContain("禁止覆盖");
+		const asked = ask();
+		expect(asked.stderr).toBe("");
+		expect(asked.status).toBe(0);
+		expect(ask("--topics", "validation").status).toBe(2);
+		expect(readOriginals()).toEqual(originals);
+		expect(readSummary(harness)).toEqual(before);
+		for (const seat of seats) {
+			const calls = harness.readCalls(seat);
+			expect(calls).toHaveLength(2);
+			expect(calls[1]?.args).toContain(harness.readMeta(seat).nativeSessionId);
+			expect(calls[1]?.env.KANBAN_RVF_REVIEWER_SESSION).toBe("1");
+			expect(calls[1]?.args.at(-1)).toContain("VALUE");
+			expect(calls[1]?.args.at(-1)).not.toMatch(/完整报告|source.txt|主 Agent|运行环境说明/);
+			expect(existsSync(join(round, "follow-up", seat, "invocation-1.stdout.gz"))).toBe(true);
+		}
+		expect(harness.readCalls("codex")[1]?.args).toContain('sandbox_mode="read-only"');
+		expect(harness.readCalls("claude")[1]?.args).not.toContain("--tools");
+		expect(harness.readCalls("claude")[1]?.args).toContain("dontAsk");
+		expect(JSON.parse(readFileSync(join(round, "follow-up", "agy", "agy-settings.json"), "utf8"))).toMatchObject({
+			permissions: { allow: [] },
+		});
+		expect(summary("--close")).toMatchObject({
+			snapshotCommit,
+			adviceSessions: 2,
+			adviceFamilies: 2,
+			fixStatus: "unknown",
+			seats: [
+				{
+					seatName: "agy",
+					status: "advice",
+					late: false,
+					usage: { inputTokens: 5500, cachedInputTokens: 2500, outputTokens: 230 },
+				},
+				{ seatName: "claude", status: "none", costUsd: 0.25 },
+				{ seatName: "codex", status: "advice", family: "codex:astra", usage: { inputTokens: 1000 } },
+			],
+		});
+		writeFileSync(join(harness.worktreePath, "source.txt"), "修复后的候选\n");
+		expect(snapshot(harness, harness.worktreePath, "fix", snapshotCommit).status).toBe(0);
+		expect(summary()).toMatchObject({ snapshotCommit, fixStatus: "changed" });
+	}, 60_000);
+
+	it("完整专题保留可行动的各条增量，累计量回退与缺失不补零", () => {
+		const { harness, ask, summary } = setupReview();
+		expect(launchSeat(harness, "agy").status).toBe(0);
+		harness.setScenario("agy", "multi");
+		expect(ask().status).toBe(0);
+		expect(summary()).toMatchObject({
+			seats: [
+				{
+					status: "advice",
+					items: [{ tag: "PERF" }, { tag: "WATCH" }, { tag: "VALUE" }],
+					usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null },
+				},
+			],
+		});
+	}, 60_000);
+
+	it("后台启动前已经截止，不能再派发", () => {
+		const { harness, ask, summary } = setupReview();
+		expect(launchSeat(harness, "agy").status).toBe(0);
+		const closed = summary("--close");
+		expect(closed).toMatchObject({ status: "absent", closedAt: expect.any(Number) });
+		expect(summary("--close")).toEqual(closed);
+		expect(ask().status).toBe(2);
+		expect(harness.readCalls("agy")).toHaveLength(1);
+	}, 60_000);
+
+	it("运行中可关闭采纳窗口，重复调用不二次派发，迟到意见独立留存", () => {
+		const { harness, round, ask, summary } = setupReview();
+		expect(launchSeat(harness, "agy").status).toBe(0);
+		harness.setScenario("agy", "late");
+		expect(ask("--topics", "validation").status).toBe(0);
+		expect(harness.readCalls("agy")).toHaveLength(2);
+		expect(harness.readCalls("agy")[1]?.args.at(-1)).not.toMatch(/PERF|WATCH|VALUE/);
+		const cutoff = JSON.parse(readFileSync(join(harness.controlDirectoryPath, "cutoff.json"), "utf8")) as {
+			closedAt: number;
+		};
+		expect(cutoff).toMatchObject({ seats: [{ status: "running" }] });
+		expect(readFileSync(join(harness.controlDirectoryPath, "duplicate.txt"), "utf8")).toContain("不重复调用");
+		expect(summary("--close")).toMatchObject({
+			closedAt: cutoff.closedAt,
+			adviceSessions: 0,
+			adviceFamilies: 0,
+			seats: [{ status: "advice", late: true }],
+		});
+		expect(readFileSync(join(round, "follow-up", "agy", "reply.md"), "utf8")).toContain("FULL");
+	}, 60_000);
+
+	it("拒权、异会话、额度耗尽不污染首审或不可用缓存", () => {
+		const { harness, ask, summary } = setupReview();
+		for (const seat of ["agy", "claude", "codex"]) expect(launchSeat(harness, seat).status).toBe(0);
+		harness.setScenario("agy", "denied-partial");
+		harness.setScenario("claude", "quota");
+		harness.setScenario("codex", "mismatch");
+		const before = readSummary(harness);
+		expect(ask().status).toBe(0);
+		expect(summary()).toMatchObject({
+			adviceSessions: 0,
+			seats: [
+				{ status: "interrupted" },
+				{ status: "unavailable", observedModels: null },
+				{ status: "identity_mismatch" },
+			],
+		});
+		expect(readSummary(harness)).toEqual(before);
+		expect(launchSeat(harness, "claude", ["--seat-name", "claude-new"]).status).toBe(1);
+		expect(harness.readCalls("claude")).toHaveLength(3);
+	}, 60_000);
+
+	it("按原生会话去重，同一家族两席只算一家，缺 ID、同族自审、未解析均不投票", () => {
+		const { harness, ask, summary } = setupReview();
+		for (const name of ["agy", "agy-b", "agy-copy", "agy-missing"])
+			expect(launchSeat(harness, "agy", ["--seat-name", name]).status).toBe(0);
+		harness.writeMeta("agy-b", { ...harness.readMeta("agy-b"), nativeSessionId: "agy-session-2" });
+		harness.writeMeta("agy-missing", { ...harness.readMeta("agy-missing"), nativeSessionId: null });
+		expect(launchSeat(harness, "claude").status).toBe(0);
+		expect(launchSeat(harness, "codex").status).toBe(0);
+		harness.setScenario("agy", "advice");
+		expect(ask("--exclude-model", "gpt-6.3-astra").status).toBe(0);
+		expect(harness.readCalls("agy")).toHaveLength(6);
+		expect(harness.readCalls("codex")).toHaveLength(1);
+		expect(summary()).toMatchObject({
+			adviceSessions: 2,
+			adviceFamilies: 1,
+			seats: [
+				{ status: "advice" },
+				{ status: "advice" },
+				{ status: "duplicate" },
+				{ status: "missing_id" },
+				{ status: "unparsed" },
+				{ status: "self_excluded" },
+			],
+		});
+	}, 60_000);
+
+	it("首审中断恢复后用末次基线，Claude 累计回执只计本次模型和费用", () => {
+		const { harness, round, ask, summary } = setupReview();
+		harness.setScenario("agy", "denied");
+		expect(launchSeat(harness, "agy").status).toBe(1);
+		harness.setScenario("agy", "ok");
+		expect(harness.runLauncher(["resume", "--seat-dir", join(round, "seats", "agy")]).status).toBe(0);
+		harness.setScenario("agy", "third");
+		harness.setScenario("claude", "auxiliary");
+		expect(launchSeat(harness, "claude").status).toBe(0);
+		expect(ask().status).toBe(0);
+		expect(summary()).toMatchObject({
+			adviceSessions: 1,
+			adviceFamilies: 1,
+			seats: [
+				{ status: "none", usage: { inputTokens: 170, cachedInputTokens: 70, outputTokens: 10 } },
+				{ status: "advice", costUsd: 0.25, family: "claude:opus", items: [{ tag: "FULL" }] },
+			],
+		});
+	}, 60_000);
+
+	it("快照不可靠、首审中断、本机禁用、续接模型漂移各自留证", () => {
+		const { harness, round, ask, summary } = setupReview();
+		expect(ask().stderr).toContain("没有首审席位");
+		expect(launchSeat(harness, "claude").status).toBe(0);
+		writeFileSync(harness.preferencesPath, JSON.stringify({ disabledSeats: ["claude"] }));
+		expect(launchSeat(harness, "codex").status).toBe(0);
+		harness.writeMeta("codex", { ...harness.readMeta("codex"), worktreeChangedDuringRun: true });
+		harness.setScenario("agy", "denied");
+		expect(launchSeat(harness, "agy", ["--seat-name", "first"]).status).toBe(1);
+		harness.setScenario("agy", "ok");
+		expect(launchSeat(harness, "agy").status).toBe(0);
+		harness.setScenario("agy", "drift");
+		expect(ask().status).toBe(0);
+		expect(summary()).toMatchObject({
+			adviceSessions: 0,
+			seats: [
+				{ status: "model_mismatch" },
+				{ status: "disabled" },
+				{ status: "snapshot_mismatch" },
+				{ status: "interrupted" },
+			],
+		});
+		expect(harness.readCalls("claude")).toHaveLength(1);
+		expect(harness.readCalls("codex")).toHaveLength(1);
+		const fix = join(round, "fix-review");
+		mkdirSync(fix);
+		expect(
+			harness.runLauncher(["supplement", "--round-dir", fix, "--exclude-model", "gpt-6.3-astra"]).stderr,
+		).toContain("修复复审");
+	}, 60_000);
+
+	it("失联不重派，格式不符时汇总仍提示核对原文", () => {
+		const { harness, round, ask, summary } = setupReview();
+		expect(launchSeat(harness, "claude").status).toBe(0);
+		expect(ask().status).toBe(0);
+		const text = harness.runLauncher(["supplement-summary", "--round-dir", round]).stdout;
+		expect(text).toContain("reply.md");
+		expect(text).toContain("Claude 报告");
+		const path = join(round, "follow-up", "manifest.json");
+		const manifest = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify({ ...manifest, pid: null, seats: [{ seatName: "lost" }] }));
+		expect(summary()).toMatchObject({ seats: [{ status: "interrupted" }] });
+		expect(ask().status).toBe(2);
+		expect(harness.readCalls("claude")).toHaveLength(2);
+	}, 60_000);
+
+	it("空围栏和 Claude 旧多模型用量缺证都不产生有效意见", () => {
+		const { harness, ask, summary } = setupReview();
+		expect(launchSeat(harness, "agy").status).toBe(0);
+		harness.setScenario("agy", "empty-fence");
+		harness.setScenario("claude", "unknown-baseline");
+		expect(launchSeat(harness, "claude").status).toBe(0);
+		harness.setScenario("claude", "auxiliary");
+		expect(ask().status).toBe(0);
+		expect(summary()).toMatchObject({
+			adviceSessions: 0,
+			adviceFamilies: 0,
+			seats: [
+				{ status: "unparsed", preview: expect.stringContaining("text") },
+				{ status: "model_unknown", observedModels: null },
+			],
+		});
+	}, 60_000);
+
+	it("已占位但尚未冻结时保留原状态，关窗后未派的席位不算迟到", () => {
+		const { round, summary } = setupReview();
+		const directory = join(round, "follow-up");
+		mkdirSync(directory);
+		expect(summary("--close")).toMatchObject({ status: "not_frozen" });
+		expect(summary()).toMatchObject({ status: "not_frozen" });
+		mkdirSync(join(directory, "agy"));
+		writeFileSync(join(directory, "manifest.json"), JSON.stringify({ seats: [{ seatName: "agy" }] }));
+		writeFileSync(
+			join(directory, "agy", "result.json"),
+			JSON.stringify({ status: "closed", finishedAt: Date.now() }),
+		);
+		expect(summary()).toMatchObject({ seats: [{ status: "closed", late: false }] });
+	});
+
+	it("首审仍在运行时拒发，追加超时不改交付，不重派", () => {
+		const { harness, round, ask, summary } = setupReview();
+		expect(launchSeat(harness, "claude").status).toBe(0);
+		const meta = harness.readMeta("claude");
+		harness.writeMeta("claude", { ...meta, status: "running" });
+		expect(ask().status).toBe(2);
+		expect(existsSync(join(round, "follow-up"))).toBe(false);
+		harness.writeMeta("claude", meta);
+		harness.setScenario("claude", "timeout");
+		expect(ask("--timeout-ms", "150").status).toBe(0);
+		expect(summary()).toMatchObject({ adviceSessions: 0, seats: [{ status: "timeout" }] });
+		expect(harness.readMeta("claude")).toEqual(meta);
+		expect(ask().status).toBe(2);
+	}, 60_000);
+});
 
 describe("简化 RVF 审核席位启动器", () => {
 	it("三席按固定模型与参数启动，清掉仓库认定的全部身份变量，并从输出里取回会话、实测模型和报告", () => {

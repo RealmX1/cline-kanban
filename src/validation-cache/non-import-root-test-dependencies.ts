@@ -47,6 +47,7 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 			".codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md",
 			".codex/skills/cline-kanban-simplified-review-and-validated-fix/references/**",
 			".codex/skills/cline-kanban-simplified-review-and-validated-fix/scripts/launch-rvf-reviewer.mjs",
+			".codex/skills/cline-kanban-simplified-review-and-validated-fix/scripts/review-supplement.mjs",
 		],
 		testFiles: [
 			"test/agent-skills/simplified-rvf-reviewer-launcher.test.ts",

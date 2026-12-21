@@ -8,6 +8,8 @@
 //            [--exclude-model <model>] [--claude-permission-mode <mode>] [--recheck-justification <text>]
 //            [--force-recheck-seat] [--dry-run]
 //   resume   --seat-dir <dir> [--message-file <file>] [--dry-run]
+//   supplement --round-dir <dir> --exclude-model <model> [--topics all|validation] [--timeout-ms <ms>]（放后台）
+//   supplement-summary --round-dir <dir> [--close] [--json]
 //   summary  --round-dir <dir> [--min-delivered <n>] [--json]
 //   seats    [--exclude-model <model>] [--force-recheck-seat] [--json]
 //
@@ -37,6 +39,8 @@ import {
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { runSupplement, runSupplementSummary } from "./review-supplement.mjs";
 
 const META_SCHEMA_VERSION = 1;
 const SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION = 1;
@@ -1205,6 +1209,7 @@ export function buildSeatInvocation({
 	const resolvedModel = model === undefined ? profile.model : model;
 	const resolvedEffort = effort === undefined ? profile.effort : effort;
 	const body = asPositionalText(text);
+	const supplement = kind === "supplement";
 	if (seat === "codex") {
 		const shared = [
 			...(resolvedModel ? ["-m", resolvedModel] : []),
@@ -1215,13 +1220,21 @@ export function buildSeatInvocation({
 			"-o",
 			lastMessagePath,
 		];
-		const promptWithNote = `${body}\n\n${CODEX_ENVIRONMENT_NOTE}`;
+		const promptWithNote = supplement ? body : `${body}\n\n${CODEX_ENVIRONMENT_NOTE}`;
 		const command = codexCommand || "codex";
 		return kind === "launch"
 			? { command, args: ["exec", ...shared, "-s", "workspace-write", "-C", worktreePath, promptWithNote] }
 			: {
 					command,
-					args: ["exec", "resume", ...shared, "-c", 'sandbox_mode="workspace-write"', sessionId, promptWithNote],
+					args: [
+						"exec",
+						"resume",
+						...shared,
+						"-c",
+						supplement ? 'sandbox_mode="read-only"' : 'sandbox_mode="workspace-write"',
+						sessionId,
+						promptWithNote,
+					],
 				};
 	}
 	if (seat === "agy") {
@@ -1237,7 +1250,14 @@ export function buildSeatInvocation({
 		const session = kind === "launch" ? [] : ["--conversation", sessionId];
 		return {
 			command: "agy",
-			args: [...session, ...shared, "--output-format", "stream-json", "-p", `${body}\n\n${ANTIGRAVITY_ENVIRONMENT_NOTE}`],
+			args: [
+				...session,
+				...shared,
+				"--output-format",
+				"stream-json",
+				"-p",
+				supplement ? body : `${body}\n\n${ANTIGRAVITY_ENVIRONMENT_NOTE}`,
+			],
 		};
 	}
 	if (seat === "claude") {
@@ -1252,7 +1272,8 @@ export function buildSeatInvocation({
 				"--effort",
 				resolvedEffort,
 				"--permission-mode",
-				claudePermissionMode,
+				// 工具定义在缓存前缀中。保留定义，关闭自动放行，提示中禁止调用工具。
+				supplement ? "dontAsk" : claudePermissionMode,
 				"--output-format",
 				"json",
 				body,
@@ -1375,6 +1396,7 @@ export function parseSeatOutput(seat, stdoutText, lastMessageText) {
 		if (final.is_error === true || (final.subtype && final.subtype !== "success")) {
 			result.cliError = result.reportText || toText(final.subtype) || "is_error";
 		}
+		result.modelUsage = final.modelUsage;
 		const models = Object.entries(final.modelUsage ?? {})
 			.sort(([, left], [, right]) => (right?.costUSD ?? 0) - (left?.costUSD ?? 0))
 			.map(([model]) => model);
@@ -1774,8 +1796,7 @@ function readInvocationOutput(seatDirectoryPath, index) {
 	return { stdoutText: read("stdout"), stderrText: read("stderr"), lastMessageText: read("last-message.md") };
 }
 
-async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
-	const index = meta.invocations.length + 1;
+function prepareInvocation(seatDirectoryPath, meta, kind, text, environment, index) {
 	const stdoutPath = join(seatDirectoryPath, `invocation-${index}.stdout`);
 	const stderrPath = join(seatDirectoryPath, `invocation-${index}.stderr`);
 	const lastMessagePath = join(seatDirectoryPath, `invocation-${index}.last-message.md`);
@@ -1783,10 +1804,9 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 		// 续接时也按当前规则重写，旧会话能拿到新增的许可。
 		const userSettingsPath = join(environment.HOME || homedir(), ".gemini", "antigravity-cli", "settings.json");
 		const userSettingsText = existsSync(userSettingsPath) ? readFileSync(userSettingsPath, "utf8") : null;
-		writeFileSync(
-			join(seatDirectoryPath, "agy-settings.json"),
-			`${JSON.stringify(buildAntigravitySessionSettings(userSettingsText, meta.worktree), null, "\t")}\n`,
-		);
+		const settings = buildAntigravitySessionSettings(userSettingsText, meta.worktree);
+		if (kind === "supplement") settings.permissions.allow = [];
+		writeFileSync(join(seatDirectoryPath, "agy-settings.json"), `${JSON.stringify(settings, null, "\t")}\n`);
 	}
 	const { command, args } = buildSeatInvocation({
 		seat: meta.seat,
@@ -1797,10 +1817,67 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 		lastMessagePath,
 		agySettingsPath: join(seatDirectoryPath, "agy-settings.json"),
 		claudePermissionMode: meta.claudePermissionMode,
-		model: meta.requestedModel,
+		model:
+			meta.requestedModel ?? (kind === "supplement" ? (observedIdentity(meta.observedModels)?.raw ?? null) : null),
 		effort: meta.requestedEffort,
 		codexCommand: meta.seat === "codex" ? (resolvePreferredCodexCommand(environment) ?? "codex") : undefined,
 	});
+	return { command, args, stdoutPath, stderrPath };
+}
+
+// 普通审核不设时限。追加单独建进程组，只清理本次调用及其派生进程。
+async function runSeatProcess({ command, args, stdoutPath, stderrPath }, cwd, environment, onSpawn, timeoutMs) {
+	const stdoutFd = openSync(stdoutPath, "w");
+	let stderrFd;
+	try {
+		stderrFd = openSync(stderrPath, "w");
+		return await new Promise((resolveOutcome) => {
+			const detached = Boolean(timeoutMs) && process.platform !== "win32";
+			const child = spawn(command, args, { cwd, env: environment, detached, stdio: ["ignore", stdoutFd, stderrFd] });
+			const forward = (signal) => {
+				if (!detached || !child.pid) return child.kill(signal);
+				try {
+					process.kill(-child.pid, signal);
+				} catch (error) {
+					if (error.code !== "ESRCH") child.kill(signal);
+				}
+			};
+			let force;
+			let timedOut = false;
+			let settled = false;
+			const timer =
+				timeoutMs &&
+				setTimeout(() => {
+					timedOut = true;
+					forward("SIGTERM");
+					force = setTimeout(() => forward("SIGKILL"), 1000);
+				}, timeoutMs);
+			const settle = (value) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				clearTimeout(force);
+				if (timedOut && detached) forward("SIGKILL");
+				process.off("SIGINT", forward);
+				process.off("SIGTERM", forward);
+				resolveOutcome({ ...value, timedOut });
+			};
+			process.on("SIGINT", forward);
+			process.on("SIGTERM", forward);
+			child.on("error", (error) => settle({ exitCode: null, signal: null, spawnError: error.message }));
+			child.on("close", (exitCode, signal) => settle({ exitCode, signal, spawnError: null }));
+			onSpawn?.(child.pid ?? null);
+		});
+	} finally {
+		closeSync(stdoutFd);
+		if (stderrFd !== undefined) closeSync(stderrFd);
+	}
+}
+
+async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
+	const index = meta.invocations.length + 1;
+	const invocation = prepareInvocation(seatDirectoryPath, meta, kind, text, environment, index);
+	const { command, args } = invocation;
 	const record = {
 		kind,
 		index,
@@ -1822,28 +1899,10 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 	meta.statusReason = null;
 	writeMeta(seatDirectoryPath, meta);
 
-	const stdoutFd = openSync(stdoutPath, "w");
-	const stderrFd = openSync(stderrPath, "w");
-	const outcome = await new Promise((resolveOutcome) => {
-		const child = spawn(command, args, { cwd: meta.worktree, env: environment, stdio: ["ignore", stdoutFd, stderrFd] });
-		const forward = (signal) => child.kill(signal);
-		let settled = false;
-		const settle = (value) => {
-			if (settled) return;
-			settled = true;
-			process.off("SIGINT", forward);
-			process.off("SIGTERM", forward);
-			resolveOutcome(value);
-		};
-		record.pid = child.pid ?? null;
+	const outcome = await runSeatProcess(invocation, meta.worktree, environment, (pid) => {
+		record.pid = pid;
 		writeMeta(seatDirectoryPath, meta);
-		process.on("SIGINT", forward);
-		process.on("SIGTERM", forward);
-		child.on("error", (error) => settle({ exitCode: null, signal: null, spawnError: error.message }));
-		child.on("close", (exitCode, signal) => settle({ exitCode, signal, spawnError: null }));
 	});
-	closeSync(stdoutFd);
-	closeSync(stderrFd);
 
 	record.finishedAt = new Date().toISOString();
 	record.exitCode = outcome.exitCode;
@@ -2164,6 +2223,8 @@ function recoverAbandonedInvocation(seatDirectoryPath, meta, environment) {
 async function runResume(options) {
 	const seatDirectoryPath = resolve(requireOption(options, "seat-dir"));
 	const meta = readMeta(seatDirectoryPath);
+	if (meta.status === "delivered" || existsSync(join(seatDirectoryPath, "report.md")))
+		throw new Error("首报已交付，禁止覆盖。补充判断用 supplement");
 	const running = meta.invocations.at(-1);
 	if (meta.status === "running" && isProcessAlive(running?.pid)) {
 		throw new Error(`该席仍在运行（pid ${running.pid}），等它结束再续接`);
@@ -2192,6 +2253,165 @@ async function runResume(options) {
 		return 0;
 	}
 	return runInvocation(seatDirectoryPath, meta, "resume", messageText, environment);
+}
+
+function cumulativeDelta(value, base) {
+	return Number.isFinite(value) && Number.isFinite(base) && value >= base ? value - base : null;
+}
+
+// Claude 的 modelUsage 含历史辅助模型。多模型回执仅认本次新增输出，无法归因时不猜测家族。
+function claudeSupplementModels(directory, meta, parsed) {
+	if (!parsed.observedModels || parsed.observedModels.length === 1) return parsed.observedModels;
+	const path = join(directory, "..", "seats", meta.seatName, "invocation-" + meta.invocations.length + ".stdout");
+	try {
+		const stdout = existsSync(path) ? readFileSync(path, "utf8") : gunzipSync(readFileSync(path + ".gz")).toString();
+		const baseline = parseSeatOutput("claude", stdout, "").modelUsage;
+		if (!baseline) return null;
+		const active = [];
+		for (const [name, usage] of Object.entries(parsed.modelUsage)) {
+			const previous = Object.hasOwn(baseline, name) ? baseline[name]?.outputTokens : 0;
+			const delta = cumulativeDelta(usage.outputTokens, previous);
+			if (delta === null) return null;
+			if (delta > 0) active.push(name);
+		}
+		return active.length ? active : null;
+	} catch {
+		return null;
+	}
+}
+
+function supplementUsage(meta, usage) {
+	if (!usage || !meta.usageIsCumulativeAcrossInvocations) return usage;
+	const previous = meta.invocations.at(-1)?.usage;
+	return Object.fromEntries(
+		Object.entries(usage).map(([field, value]) => {
+			const base = previous?.[field];
+			return [field, cumulativeDelta(value, base)];
+		}),
+	);
+}
+
+function observedIdentity(models) {
+	// rollout 的 effort 是展示后缀，不属于模型家族。多模型回执不能证明来自哪一家。
+	if (models?.length !== 1) return null;
+	return parseModelIdentity(models[0].replace(/ \([^)]+\)$/, ""));
+}
+
+function freezeSupplementSeats(round, review, environment, excluded) {
+	const directory = join(round, "seats");
+	if (!existsSync(directory)) return [];
+	const seen = new Set();
+	const { disabledSeats } = readReviewerPreferences(environment);
+	return readdirSync(directory)
+		.sort()
+		.filter((name) => existsSync(join(directory, name, "meta.json")))
+		.map((name) => {
+			const path = join(directory, name);
+			const meta = readMeta(path);
+			if (!/^[a-z0-9-]+$/.test(name) || name !== meta.seatName || !Object.hasOwn(SEAT_PROFILES, meta.seat)) {
+				throw new Error("首审席位目录与元数据不符");
+			}
+			if (meta.status === "running") throw new Error("仍有首审运行中，请完成首审后再追加");
+			const report = join(path, "report.md");
+			const identity = observedIdentity(meta.observedModels);
+			const model = identity?.raw ?? meta.requestedModel;
+			const entry = {
+				seatName: name,
+				seat: meta.seat,
+				nativeSessionId: meta.nativeSessionId,
+				model,
+				originalStatus: meta.status,
+				baselineUsage: meta.invocations.at(-1)?.usage ?? null,
+				baselineCostUsd: meta.invocations.at(-1)?.costUsd ?? null,
+			};
+			if (meta.status !== "delivered")
+				return { entry: { ...entry, status: meta.status, reason: meta.statusReason } };
+			if (!existsSync(report) || !statSync(report).size) return { entry: { ...entry, status: "missing_report" } };
+			entry.reportSha256 = createHash("sha256").update(readFileSync(report)).digest("hex");
+			const key = `${meta.seat}:${meta.nativeSessionId}`;
+			let status;
+			if (
+				meta.worktreeChangedDuringRun ||
+				meta.worktree !== review.worktree ||
+				!(Date.parse(review.createdAt) <= Date.parse(meta.invocations[0]?.startedAt))
+			)
+				status = "snapshot_mismatch";
+			else if (!meta.nativeSessionId?.trim()) status = "missing_id";
+			else if (seen.has(key)) status = "duplicate";
+			else if (
+				doesModelMatchExclusion(meta.seat, model, excluded) ||
+				(meta.seat === excluded.seat && !parseModelIdentity(model)?.family)
+			)
+				status = "self_excluded";
+			else if (Object.hasOwn(disabledSeats, meta.seat)) status = "disabled";
+			else if (
+				meta.seat === "codex"
+					? !resolvePreferredCodexCommand(environment)
+					: !isCommandAvailableOnPath(meta.seat, environment)
+			)
+				status = "unavailable";
+			else if (
+				readActiveSeatUnavailableCacheForRequestedModel(meta.seat, environment, Date.now(), {
+					requestedModel: meta.requestedModel,
+					inferredDefaultModel: meta.seat === "codex" ? probeCodexModels(environment).inferredDefaultModel : null,
+				})
+			)
+				status = "unavailable";
+			if (status) return { entry: { ...entry, status } };
+			seen.add(key);
+			return { entry, meta };
+		});
+}
+
+async function invokeSupplement(path, meta, prompt, timeoutMs, environment, excluded) {
+	const invocation = prepareInvocation(path, meta, "supplement", prompt, environment, 1);
+	const outcome = await runSeatProcess(invocation, meta.worktree, environment, undefined, timeoutMs);
+	const { stdoutText, stderrText, lastMessageText } = readInvocationOutput(path, 1);
+	const parsed = parseSeatOutput(meta.seat, stdoutText, lastMessageText);
+
+	const classified = classifySeatOutcome({ ...outcome, parsed, stderrText });
+	if (classified.status === "delivered" && meta.seat === "codex" && parsed.sessionId === meta.nativeSessionId) {
+		const times = meta.invocations.flatMap((record) => [record.startedAt, record.finishedAt]).filter(Boolean);
+		parsed.observedModels = readCodexObservedModel(parsed.sessionId, times, environment);
+	}
+	if (classified.status === "delivered" && meta.seat === "claude" && parsed.sessionId === meta.nativeSessionId)
+		parsed.observedModels = claudeSupplementModels(dirname(path), meta, parsed);
+	const original = observedIdentity(meta.observedModels) ?? parseModelIdentity(meta.requestedModel);
+	const observed = observedIdentity(parsed.observedModels);
+	const sameSession = parsed.sessionId === meta.nativeSessionId;
+	let verdict = classified;
+	if (outcome.timedOut) verdict = { status: "timeout" };
+	else if (classified.status === "delivered") {
+		if (!sameSession) verdict = { status: "identity_mismatch" };
+		else if (!observed?.family) verdict = { status: "model_unknown" };
+		else if (doesModelMatchExclusion(meta.seat, observed.raw, excluded)) verdict = { status: "self_excluded" };
+		else if (
+			observed?.family &&
+			original?.family &&
+			(observed.seat !== original.seat || observed.family !== original.family)
+		)
+			verdict = { status: "model_mismatch" };
+	}
+	const result = {
+		reportText: parsed.reportText,
+		...verdict,
+		observedModels: parsed.observedModels,
+		family: observed?.family ? `${observed.seat}:${observed.family}` : null,
+		usage: !sameSession && meta.usageIsCumulativeAcrossInvocations ? null : supplementUsage(meta, parsed.usage),
+		costUsd:
+			meta.seat === "claude" && sameSession
+				? cumulativeDelta(parsed.costUsd, meta.invocations.at(-1)?.costUsd)
+				: null,
+		exitCode: outcome.exitCode,
+		signal: outcome.signal,
+	};
+	try {
+		writeFileSync(invocation.stdoutPath + ".gz", gzipSync(stdoutText));
+		rmSync(invocation.stdoutPath);
+	} catch (error) {
+		result.archiveWarning = String(error);
+	}
+	return result;
 }
 
 // 有调用缺用量时，已知部分只是下限（lowerBound）；全部未知时为 null。unknown 不记作 0。
@@ -2802,6 +3022,8 @@ const SUBCOMMAND_OPTIONS = {
 		flags: ["dry-run", "force-recheck-seat"],
 	},
 	resume: { values: ["seat-dir", "message-file"], flags: ["dry-run"] },
+	supplement: { values: ["round-dir", "exclude-model", "topics", "timeout-ms"], flags: [] },
+	"supplement-summary": { values: ["round-dir"], flags: ["json", "close"] },
 	summary: { values: ["round-dir", "min-delivered"], flags: ["json"] },
 	seats: { values: ["exclude-model"], flags: ["json", "force-recheck-seat"] },
 };
@@ -2809,7 +3031,10 @@ const SUBCOMMAND_OPTIONS = {
 export function parseArguments(argv) {
 	const [subcommand, ...rest] = argv;
 	const spec = SUBCOMMAND_OPTIONS[subcommand];
-	if (!spec) throw new Error("用法：launch-rvf-reviewer.mjs <snapshot|launch|resume|summary|seats> …（见文件开头）");
+	if (!spec)
+		throw new Error(
+			"用法：launch-rvf-reviewer.mjs <snapshot|launch|resume|summary|seats|supplement|supplement-summary> …（见文件开头）",
+		);
 	const options = {};
 	for (let index = 0; index < rest.length; index += 1) {
 		const token = rest[index];
@@ -2833,6 +3058,21 @@ async function main() {
 	if (subcommand === "snapshot") return runSnapshot(options);
 	if (subcommand === "launch") return runLaunch(options);
 	if (subcommand === "resume") return runResume(options);
+	if (subcommand === "supplement-summary")
+		return runSupplementSummary(realpathSync(requireOption(options, "round-dir")), options, isProcessAlive);
+	if (subcommand === "supplement") {
+		const round = realpathSync(requireOption(options, "round-dir"));
+		if (FIX_REVIEW_ROUND_DIR_PATTERN.test(basename(round))) throw new Error("不能对修复复审追加");
+		const excluded = observedIdentity([requireOption(options, "exclude-model")]);
+		if (!excluded) throw new Error("请指定主模型");
+		const { environment } = buildReviewerEnvironment(process.env);
+		return runSupplement(
+			round,
+			options,
+			(review) => freezeSupplementSeats(round, review, environment, excluded),
+			(path, meta, prompt, timeoutMs) => invokeSupplement(path, meta, prompt, timeoutMs, environment, excluded),
+		);
+	}
 	if (subcommand === "seats") return runSeats(options);
 	return runSummary(options);
 }

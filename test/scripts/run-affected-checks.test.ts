@@ -130,22 +130,27 @@ describe("run-affected-checks", () => {
 		expect(plan.highBlastRadiusMatches).toEqual(["src/core/api-contract.ts"]);
 	});
 
-	it("改动 .codex/skills RVF 启动器时命中对应显式单测，且显式非法 --base 立即报错", () => {
-		const plan = analyzeAffectedChecksPlan({
-			changedFiles: [
-				".codex/skills/cline-kanban-simplified-review-and-validated-fix/scripts/launch-rvf-reviewer.mjs",
-			],
-			webUiSharedRuntimePaths: [],
-			policy: SAMPLE_POLICY,
-			allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
-		});
-		expect(plan.explicitPrecommitTestFiles).toContain("test/agent-skills/simplified-rvf-reviewer-launcher.test.ts");
-		expect(plan.explicitPrecommitTestFiles).toContain("test/scripts/launch-rvf-reviewer-availability-cache.test.ts");
+	it.each(["launch-rvf-reviewer.mjs", "review-supplement.mjs"])(
+		"改动 RVF %s 时命中对应显式单测，且显式非法 --base 立即报错",
+		(script) => {
+			const plan = analyzeAffectedChecksPlan({
+				changedFiles: [`.codex/skills/cline-kanban-simplified-review-and-validated-fix/scripts/${script}`],
+				webUiSharedRuntimePaths: [],
+				policy: SAMPLE_POLICY,
+				allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+			});
+			expect(plan.explicitPrecommitTestFiles).toContain(
+				"test/agent-skills/simplified-rvf-reviewer-launcher.test.ts",
+			);
+			expect(plan.explicitPrecommitTestFiles).toContain(
+				"test/scripts/launch-rvf-reviewer-availability-cache.test.ts",
+			);
 
-		expect(() => resolveChangedFilesInWorktree(process.cwd(), "refs/heads/non-existent-base-ref-6c6b5")).toThrow(
-			/Git 变更探测命令失败/u,
-		);
-	});
+			expect(() => resolveChangedFilesInWorktree(process.cwd(), "refs/heads/non-existent-base-ref-6c6b5")).toThrow(
+				/Git 变更探测命令失败/u,
+			);
+		},
+	);
 
 	it("isIncrementalTscDisabled 正确识别 --incremental=false 与环境变量开关", () => {
 		expect(isIncrementalTscDisabled([], {})).toBe(false);
