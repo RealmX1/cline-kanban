@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { platform, userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { setTimeout as waitBeforeLockAcquisitionRetry } from "node:timers/promises";
 import Database from "better-sqlite3";
 import type { LockOptions } from "proper-lockfile";
 import {
@@ -61,6 +60,7 @@ export interface DirectoryLockRequest extends BaseLockRequest {
 export type LockRequest = FileLockRequest | DirectoryLockRequest;
 
 interface NormalizedLockRequest {
+	lockfilePath: string;
 	canonicalLockPath: string;
 	databasePath: string;
 	retries: NonNullable<LockOptions["retries"]>;
@@ -127,6 +127,21 @@ function foldCanonicalFilesystemKernelWriteLockPath(canonicalLockPath: string): 
 	throw new Error("锁路径的 Unicode 归一化未能稳定，已拒绝取锁。");
 }
 
+// 同进程释放时通知最早的等待者，避免连续的新写入反复占用退避间隙。
+// 通知额外尝试一次 BEGIN IMMEDIATE，其他进程释放仍靠原有的有界退避发现。
+const lockWaitersByDatabasePath = new Map<string, Set<() => void>>();
+
+function tryBeginWrite(database: Database.Database): boolean {
+	try {
+		database.exec("BEGIN IMMEDIATE");
+		return true;
+	} catch (error) {
+		const code = (error as { code?: string }).code;
+		if (code !== "SQLITE_BUSY" && code !== "SQLITE_LOCKED") throw error;
+		return false;
+	}
+}
+
 async function acquireNormalizedKernelWriteLock(request: NormalizedLockRequest): Promise<() => Promise<void>> {
 	const explicitRetryDelays = Array.isArray(request.retries)
 		? request.retries.slice().sort((a, b) => a - b)
@@ -143,44 +158,75 @@ async function acquireNormalizedKernelWriteLock(request: NormalizedLockRequest):
 	if (retryOptions.forever || !Number.isFinite(retryCount) || retryCount < 0)
 		throw new Error("文件锁重试必须使用有限的非负预算。");
 	const database = new Database(request.databasePath, { timeout: 0 });
+	let wake: (() => void) | undefined;
+	let handOff = false;
+	const notify = () => wake?.();
 	try {
 		for (let attempt = 0; ; attempt += 1) {
-			try {
-				database.exec("BEGIN IMMEDIATE");
-				break;
-			} catch (error) {
-				const code = (error as { code?: string }).code;
-				if (code !== "SQLITE_BUSY" && code !== "SQLITE_LOCKED") throw error;
-				if (attempt >= retryCount || performance.now() - startedAtMs >= (retryOptions.maxRetryTime ?? Infinity))
-					throw Object.assign(new Error(`文件锁等待预算耗尽：${request.canonicalLockPath}`), { code: "ELOCKED" });
-				const randomFactor = retryOptions.randomize ? 1 + Math.random() : 1;
-				const delay =
-					explicitRetryDelays?.[attempt] ??
-					Math.min(
-						Math.round(randomFactor * (retryOptions.minTimeout ?? 1_000) * (retryOptions.factor ?? 2) ** attempt),
-						retryOptions.maxTimeout ?? Number.MAX_SAFE_INTEGER,
-					);
-				if (!Number.isFinite(delay) || delay < 0 || delay > 2_147_483_647)
-					throw new Error("文件锁退避时长超出有限计时器预算。");
-				await waitBeforeLockAcquisitionRetry(
-					Math.min(
-						delay,
-						Math.max(0, (retryOptions.maxRetryTime ?? Infinity) - (performance.now() - startedAtMs)),
-					),
-					undefined,
-					{ ref: !retryOptions.unref },
+			// 入队顺序以路径规范化完成为准。外部释放没有通知，后到者和短定时器也不能插队。
+			const head = lockWaitersByDatabasePath.get(request.databasePath)?.values().next().value;
+			if ((!head || head === notify) && tryBeginWrite(database)) break;
+			if (attempt >= retryCount || performance.now() - startedAtMs >= (retryOptions.maxRetryTime ?? Infinity))
+				throw Object.assign(new Error(`文件锁等待预算耗尽：${request.canonicalLockPath}`), {
+					code: "ELOCKED",
+					lockfilePath: request.lockfilePath,
+				});
+			const randomFactor = retryOptions.randomize ? 1 + Math.random() : 1;
+			const delay =
+				explicitRetryDelays?.[attempt] ??
+				Math.min(
+					Math.round(randomFactor * (retryOptions.minTimeout ?? 1_000) * (retryOptions.factor ?? 2) ** attempt),
+					retryOptions.maxTimeout ?? Number.MAX_SAFE_INTEGER,
 				);
+			if (!Number.isFinite(delay) || delay < 0 || delay > 2_147_483_647)
+				throw new Error("文件锁退避时长超出有限计时器预算。");
+			const waitMs = Math.min(
+				delay,
+				Math.max(0, (retryOptions.maxRetryTime ?? Infinity) - (performance.now() - startedAtMs)),
+			);
+			let waiters = lockWaitersByDatabasePath.get(request.databasePath);
+			if (!waiters) {
+				waiters = new Set();
+				lockWaitersByDatabasePath.set(request.databasePath, waiters);
 			}
+			// 重试同一个请求时保留排队位置。
+			waiters.add(notify);
+			const acquired = await new Promise<boolean>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					wake = undefined;
+					resolve(false);
+				}, waitMs);
+				if (retryOptions.unref) timer.unref();
+				wake = () => {
+					// 通知只提供一次额外机会。外部进程抢先时保留原定时器和重试次数。
+					try {
+						if (!tryBeginWrite(database)) return;
+						resolve(true);
+					} catch (error) {
+						handOff = true;
+						reject(error);
+					}
+					clearTimeout(timer);
+					wake = undefined;
+				};
+			});
+			if (acquired) break;
 		}
 	} catch (error) {
 		database.close();
 		throw error;
+	} finally {
+		const waiters = lockWaitersByDatabasePath.get(request.databasePath);
+		if (waiters?.delete(notify) && waiters.size === 0) lockWaitersByDatabasePath.delete(request.databasePath);
+		else if (handOff) waiters?.values().next().value?.();
 	}
 	return async () => {
+		if (!database.open) return;
 		try {
 			if (database.inTransaction) database.exec("ROLLBACK");
 		} finally {
 			database.close();
+			lockWaitersByDatabasePath.get(request.databasePath)?.values().next().value?.();
 		}
 	};
 }
@@ -273,6 +319,7 @@ export class LockedFileSystem {
 		if (testLockRoot !== undefined && (await canonicalizeLockPath(databasePath, true)) !== databasePath)
 			throw new Error("测试文件锁数据库不能使用软链。");
 		return {
+			lockfilePath: lockPath,
 			canonicalLockPath,
 			databasePath,
 			retries: request.retries ?? DEFAULT_LOCK_ACQUISITION_RETRY_SCHEDULE_COVERING_STALE_THRESHOLD,

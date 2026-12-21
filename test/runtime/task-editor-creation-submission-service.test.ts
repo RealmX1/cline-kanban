@@ -16,11 +16,14 @@ import {
 	taskEditorCreationSubmissionRequestSchema,
 } from "../../src/core/task-editor-creation-submission-contract";
 import { TaskIncarnationIdentityConflictError } from "../../src/core/task-incarnation-identity-conflict-error";
+import { LockedFileSystem, lockedFileSystem } from "../../src/fs/locked-file-system";
 import type { KanbanRequestOriginActorEvidence } from "../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { buildInterWorkUnitRelationWorkUnitKey } from "../../src/inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
 import * as liveRelationProjection from "../../src/inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { createEmptyRecordedInterWorkUnitRelationProjectionState } from "../../src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events";
+import { writeDuplicateProjectConsolidationControl } from "../../src/state/duplicate-project-consolidation-status";
 import {
+	getWorkspaceDirectoryLockRequest,
 	loadPersistedWorkspaceStateById,
 	loadWorkspaceContext,
 	loadWorkspaceState,
@@ -49,11 +52,17 @@ const characteristics = {
 const services: ReturnType<typeof createTaskEditorCreationSubmissionService>[] = [];
 afterEach(async () => {
 	for (const service of services.splice(0)) await service.close();
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });
 
-async function scenario() {
+async function scenario(isolateLocks = false) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
+	if (isolateLocks) {
+		const isolated = await LockedFileSystem.forIsolatedTestDirectory(fixture.isolatedHomeDirectoryPath);
+		vi.spyOn(lockedFileSystem, "acquireLock").mockImplementation(isolated.acquireLock.bind(isolated));
+		vi.spyOn(lockedFileSystem, "withLocks").mockImplementation(isolated.withLocks.bind(isolated));
+	}
 	vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
 	vi.stubEnv("CODEX_HOME", join(fixture.isolatedHomeDirectoryPath, "isolated-codex-configuration"));
 	vi.stubEnv("CODEX_SQLITE_HOME", join(fixture.isolatedHomeDirectoryPath, "isolated-codex-storage"));
@@ -426,6 +435,153 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 		finishRelations();
 		await test.service.settle();
 		expect(test.start).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["解锁", "Stop", "换世", "其它锁", "项目合并", "取锁前合并", "超时后合并"])(
+		"保存连续三次锁超时后，仅在原工作区恢复可写且仍有资格时接续原提交：%s",
+		async (kind) => {
+			const test = await scenario(true);
+			const merged = kind.endsWith("合并");
+			const request = test.request("busy1", merged);
+			if (merged) {
+				const lookup = test.resolveIdentity.getMockImplementation();
+				if (!lookup) throw new Error("缺少身份查询");
+				test.resolveIdentity.mockImplementation(async (id, card) =>
+					id === test.source.workspaceId ? null : lookup(id, card),
+				);
+			}
+			const consolidate = () =>
+				writeDuplicateProjectConsolidationControl({
+					schemaVersion: 1,
+					operationId: randomUUID(),
+					sourceWorkspaceId: test.source.workspaceId,
+					targetWorkspaceId: test.target.workspaceId,
+					sourceRepositoryPath: test.source.workspacePath,
+					targetRepositoryPath: test.target.workspacePath,
+					status: "completed",
+					tasks: [],
+				});
+			if (kind === "项目合并") await consolidate();
+			const lock = getWorkspaceDirectoryLockRequest(
+				kind === "其它锁" || merged ? test.target.workspaceId : test.source.workspaceId,
+			);
+			const sourceLock = getWorkspaceDirectoryLockRequest(test.source.workspaceId);
+			const releaseSource =
+				kind === "取锁前合并" || kind === "超时后合并" ? await lockedFileSystem.acquireLock(sourceLock) : undefined;
+			const release = await lockedFileSystem.acquireLock(lock);
+			try {
+				for (let attempt = 0; attempt < 3; attempt++) {
+					test.persist.mockImplementationOnce(async () => {
+						if (attempt === 2 && kind === "取锁前合并") await consolidate();
+						const actualLock = releaseSource && (attempt < 2 || kind === "超时后合并") ? sourceLock : lock;
+						try {
+							await lockedFileSystem.withLock({ ...actualLock, retries: 0 }, async () => undefined);
+							throw new Error("预期锁争用");
+						} finally {
+							if (attempt === 2 && kind === "超时后合并") await consolidate();
+						}
+					});
+				}
+				await test.service.submit(test.source, request, evidence);
+				await test.service.settle();
+				await releaseSource?.();
+				if (merged)
+					expect(
+						(await readTaskEditorCreationSubmission(test.source.workspaceId, request.submissionId))
+							?.waitingForLockInWorkspaceId,
+					).toBe(kind === "超时后合并" ? test.source.workspaceId : test.target.workspaceId);
+				await test.service.sweep();
+				await test.service.settle();
+				expect(test.persist).toHaveBeenCalledTimes(3);
+				expect((await test.service.getStatus(test.source, request))?.phase).toBe("waiting_for_dependency");
+			} finally {
+				await releaseSource?.();
+				await release();
+			}
+			if (kind === "Stop")
+				await recordTaskEditorCreationExplicitStop(
+					test.source.workspaceId,
+					request.newTaskCard.id,
+					request.newTaskCard.createdAt,
+				);
+			if (kind === "换世")
+				test.resolveIdentity.mockResolvedValue({
+					workspaceId: test.source.workspaceId,
+					taskIncarnationCreatedAtEpochMs: request.newTaskCard.createdAt + 1,
+					permanentlyRemoved: false,
+					workspaceIdsUsedByTaskIncarnation: [],
+				});
+			for (let sweep = 0; sweep < 2; sweep++) {
+				await test.service.sweep();
+				await test.service.settle();
+			}
+			const resumed = kind === "解锁" || merged;
+			if (merged) {
+				expect(test.applyRelations).toHaveBeenCalledWith(
+					expect.objectContaining({
+						workUnit: expect.objectContaining({
+							kanbanBoardCard: expect.objectContaining({ workspaceId: test.target.workspaceId }),
+						}),
+					}),
+					expect.objectContaining({ submissionId: request.submissionId }),
+				);
+				expect(test.start.mock.calls[0]?.[0]).toEqual(test.target);
+			}
+			expect(test.persist).toHaveBeenCalledTimes(resumed ? 4 : 3);
+			expect(test.start).toHaveBeenCalledTimes(resumed ? 1 : 0);
+			expect((await test.service.getStatus(test.source, request))?.phase).toBe(
+				resumed
+					? "completed"
+					: kind === "Stop"
+						? "stopped"
+						: kind === "换世"
+							? "identity_conflict"
+							: "waiting_for_dependency",
+			);
+			if (resumed) {
+				expect(test.start.mock.calls[0]?.[1]).toMatchObject(request.newTaskCard);
+			}
+		},
+	);
+
+	it("仅在启动门禁前恢复移列锁超时，已可能启动时不重发 Initial Prompt", async () => {
+		const test = await scenario(true);
+		const request = test.request("busy2", false);
+		const lock = getWorkspaceDirectoryLockRequest(test.source.workspaceId);
+		const launch = vi.fn();
+		test.start.mockImplementation(async (_scope, _card, _record, beforeLaunch) => {
+			await lockedFileSystem.withLock({ ...lock, retries: 0 }, async () => undefined);
+			await beforeLaunch();
+			launch();
+			throw Object.assign(new Error("启动回执不确定"), { code: "ELOCKED", lockfilePath: lock.lockfilePath });
+		});
+
+		let releaseHolder: (() => Promise<void>) | undefined;
+		const persist = test.persist.getMockImplementation();
+		if (!persist) throw new Error("缺少保存实现");
+		test.persist.mockImplementationOnce(async (...args) => {
+			const result = await persist(...args);
+			releaseHolder = await lockedFileSystem.acquireLock(lock);
+			return result;
+		});
+		try {
+			await test.service.submit(test.source, request, evidence);
+			await test.service.settle();
+			await test.service.sweep();
+			await test.service.settle();
+			expect(test.start).toHaveBeenCalledTimes(3);
+			expect(launch).not.toHaveBeenCalled();
+		} finally {
+			await releaseHolder?.();
+		}
+		for (let sweep = 0; sweep < 2; sweep++) {
+			await test.service.sweep();
+			await test.service.settle();
+		}
+		expect(test.persist).toHaveBeenCalledTimes(1);
+		expect(test.start).toHaveBeenCalledTimes(4);
+		expect(launch).toHaveBeenCalledTimes(1);
+		expect((await test.service.getStatus(test.source, request))?.phase).toBe("waiting_for_evidence");
 	});
 	it("三次失败后等待条件变化，依赖恢复及新运行时自动接续", async () => {
 		const test = await scenario();
