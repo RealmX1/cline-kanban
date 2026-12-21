@@ -99,6 +99,8 @@ export interface TaskSessionAutoRestartDecisionInput {
 	exitCode?: number | null;
 	// 本代进程在退出前是否已建立原生会话身份或产生可信对话活动（为 true 说明已越过启动初始化阶段）。
 	previousIncarnationEstablishedProgressBeforeExit?: boolean;
+	// 缺少独立子身份时，由协作 fork 的恢复流程等待补证或明确拒绝续接，仍受退避和次数上限约束。
+	forkChildIdentityMissing?: boolean;
 	consecutiveFailedFastExitAutoRestartCount: number;
 	// 两个窗口都必须由调用方先按 AUTO_RESTART_ROLLING_HOUR_WINDOW_MS 裁剪过（用 pruneAutoRestart…）。
 	recentAutoRestartTimestampsForThisTaskWithinRollingHour: readonly number[];
@@ -158,6 +160,7 @@ export function deriveTaskSessionAutoRestartDecision(
 	if (
 		!previousIncarnationCountsAsHealthy &&
 		!input.previousIncarnationEstablishedProgressBeforeExit &&
+		!input.forkChildIdentityMissing &&
 		isImmediateStartupErrorExitCode(input.exitCode)
 	) {
 		return {
@@ -226,7 +229,7 @@ export function describeTaskSessionAutoRestartCircuitBreak(
 		? `最后一次退出前的输出：「${lastNonEmptyTerminalOutputLineBeforeExit}」。`
 		: "";
 	const undispatchedPromptSentence = hasUndispatchedAntigravitySeededStartupPrompt
-		? "首条消息尚未投递；排除成因并重启会话后请继续发送。"
+		? "首条消息尚未投递。排除成因后请手动续接原会话，确认投递情况再决定是否补发。"
 		: "";
 	const refreshSentence =
 		"刷新终端会用同样的启动参数再试一次；若退出原因是确定性的（参数错误、要续的会话不存在之类），刷新同样会失败，需先排除成因。";

@@ -1840,6 +1840,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 			"22222222-3333-4444-8555-666666666665",
 			"22222222-3333-4444-8555-666666666666",
 			"22222222-3333-4444-8555-666666666667",
+			"22222222-3333-4444-8555-666666666668",
 		];
 		writeFileSync(
 			fakeAgyPath,
@@ -2096,7 +2097,7 @@ rl.on("close", () => process.exit(0));
 		await waitForWrite(procForkPrompt);
 		expect(procForkPrompt.writes.join("")).toContain("沿用主会话结论补写测试");
 
-		// 4c. 连续两次在就绪前极早崩溃：自动重启直接续接子 ID，且第三代仍保留 --mode=plan 与首条消息
+		// 4c. 首代已复刻出子 ID，可以自动续接；第二代只有旧 ID，按 37431 的规则无本代进展即报错须熔断。
 		const earlyCrashSummary = await manager.startTaskSession({
 			taskId: "peer-early-crash",
 			agentId: "antigravity",
@@ -2135,26 +2136,61 @@ rl.on("close", () => process.exit(0));
 		expect(procAfterCrash1?.request.args).toContain("--conversation");
 		expect(procAfterCrash1?.request.args).toContain(FORKED_CHILD_IDS[3]);
 		expect(procAfterCrash1?.request.args).toContain("--mode=plan");
-		// 第二次在就绪前崩溃，第三代仍须保留 --mode=plan 与首条待发消息
 		procAfterCrash1.emitExit(1);
 		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
 			context,
 			{
-				waitedForDescription: "等待 Antigravity 复刻会话第二次就绪前崩溃后自动重启",
+				waitedForDescription: "等待 Antigravity 复刻续接在就绪前报错后熔断",
 				softDeadlineMsExpectedOnUncontendedHost: 4_000,
 				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 12_000,
 			},
-			() => spawned.length >= 4,
+			() => manager.getSummary("peer-early-crash")?.warningMessage?.includes("已停止自动重启") === true,
 		);
+		expect(spawned).toHaveLength(3);
+		const halted = manager.getSummary("peer-early-crash");
+		expect(halted?.warningMessage).toContain("首条消息尚未投递");
+		expect(halted?.warningMessage).toContain("手动续接");
+		expect(halted?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[3]);
+		expect(procBeforeCrash1.writes).toEqual([]);
+		expect(procAfterCrash1.writes).toEqual([]);
+		const manualResume = {
+			taskId: "peer-early-crash",
+			agentId: "antigravity" as const,
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "",
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		};
+		await manager.refreshTaskTerminal(manualResume);
+		expect(spawned).toHaveLength(4);
 		expect(readForkCount()).toBe(4);
 		const procAfterCrash2 = spawned[3];
 		expect(procAfterCrash2?.request.args).toContain("--conversation");
 		expect(procAfterCrash2?.request.args).toContain(FORKED_CHILD_IDS[3]);
-		expect(procAfterCrash2?.request.args).toContain("--mode=plan");
+		expect(procAfterCrash2.request.args).toContain("--mode=plan");
+		expect(procAfterCrash2.writes).toEqual([]);
 		const incAfterCrash2 = manager.getSummary("peer-early-crash")?.runtimeSessionIncarnationId ?? "";
 		procAfterCrash2.emitOutput(`\u001b]0;kanban-agy ${incAfterCrash2} idle ${FORKED_CHILD_IDS[3]}\u0007`);
 		await waitForWrite(procAfterCrash2);
 		expect(procAfterCrash2.writes.join("")).toContain("就绪前崩溃绝不丢失的首条消息");
+		// 已送出的首条消息和 Plan 起步设置不随下一次手动续接重放。
+		await manager.refreshTaskTerminal(manualResume);
+		expect(readForkCount()).toBe(4);
+		const resumedAfterDelivery = spawned[4];
+		expect(resumedAfterDelivery.request.args).toContain(FORKED_CHILD_IDS[3]);
+		expect(resumedAfterDelivery.request.args).not.toContain("--mode=plan");
+		const resumedIncarnation = manager.getSummary("peer-early-crash")?.runtimeSessionIncarnationId;
+		vi.useFakeTimers();
+		try {
+			resumedAfterDelivery.emitOutput(`\u001b]0;kanban-agy ${resumedIncarnation} idle ${FORKED_CHILD_IDS[3]}\u0007`);
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(resumedAfterDelivery.writes).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
 		detachEarlyCrashListener?.();
 
 		// 4d. 若 agy 打开复刻子会话失败并回落空输入框 idle -，停止延迟投递、显示复刻专用警告，并保留已落盘的子 ID
@@ -2184,6 +2220,21 @@ rl.on("close", () => process.exit(0));
 		const summaryAfterFailedOpen = manager.getSummary("peer-open-fallback");
 		expect(summaryAfterFailedOpen?.warningMessage).toContain("无法打开复刻后的 Antigravity 子会话");
 		expect(summaryAfterFailedOpen?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[4]);
+		const detachFailedOpen = manager.attach("peer-open-fallback", {});
+		const spawnCountBeforeExit = spawned.length;
+		procFailedOpen.emitExit(1);
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待复刻子会话打开失败后异常退出并熔断",
+				softDeadlineMsExpectedOnUncontendedHost: 2_000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => manager.getSummary("peer-open-fallback")?.warningMessage?.includes("已停止自动重启") === true,
+		);
+		expect(spawned).toHaveLength(spawnCountBeforeExit);
+		expect(manager.getSummary("peer-open-fallback")?.warningMessage).toContain("无法打开复刻后的 Antigravity 子会话");
+		detachFailedOpen?.();
 
 		// 4e. 独立任务经 taskAgentSessionInitialization (fork_existing_session) 在空 prompt 与非空 prompt 下均调用原生 session/fork
 		const initializedForkEmptyLaunch = await prepareAgentLaunch({
@@ -2226,6 +2277,34 @@ rl.on("close", () => process.exit(0));
 		expect(initializedForkWithPromptLaunch.antigravityForkedChildConversationId).toBe(FORKED_CHILD_IDS[6]);
 		expect(initializedForkWithPromptLaunch.args).toContain("--mode=plan");
 		expect(initializedForkWithPromptLaunch.deferredStartupPromptText).toContain("继续独立任务实现");
+
+		// 无监听者不能自动重启，仍要为同一子会话的手动续接保留未投递的首条消息。
+		const unattendedTaskId = "peer-without-listener";
+		await manager.startTaskSession({
+			taskId: unattendedTaskId,
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "后台复刻的首条消息",
+			startInPlanMode: true,
+			taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+		});
+		const unattendedSpawnCount = spawned.length;
+		spawned[unattendedSpawnCount - 1].emitExit(1);
+		expect(manager.getSummary(unattendedTaskId)?.warningMessage).toContain("手动续接");
+		expect(spawned).toHaveLength(unattendedSpawnCount);
+		const resumed = await manager.refreshTaskTerminal({ ...manualResume, taskId: unattendedTaskId });
+		expect(spawned).toHaveLength(unattendedSpawnCount + 1);
+		const unattended = spawned[spawned.length - 1];
+		expect(readForkCount()).toBe(8);
+		expect(unattended.request.args).toContain(FORKED_CHILD_IDS[7]);
+		expect(unattended.request.args).toContain("--mode=plan");
+		unattended.emitOutput(
+			`\u001b]0;kanban-agy ${resumed.runtimeSessionIncarnationId} idle ${FORKED_CHILD_IDS[7]}\u0007`,
+		);
+		await waitForWrite(unattended);
+		expect(unattended.writes.join("")).toContain("后台复刻的首条消息");
 	}, 25_000);
 
 	it("按四层优先级注入或清除 AGY_CLI_AUTO_COMPACT_OVERRIDE，并覆盖新开/续跑/大提示词/重启分支", async () => {

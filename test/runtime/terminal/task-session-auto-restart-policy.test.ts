@@ -20,6 +20,7 @@ const HEALTHY_LIFETIME_MS = MINIMUM_PTY_LIFETIME_TO_COUNT_AS_HEALTHY_TASK_SESSIO
 function decide(overrides: {
 	previousIncarnationLifetimeMs?: number | null;
 	exitCode?: number | null;
+	forkChildIdentityMissing?: boolean;
 	consecutiveFailedFastExitAutoRestartCount?: number;
 	perTaskRestartCountWithinRollingHour?: number;
 	allTasksFastExitRestartCountWithinRollingHour?: number;
@@ -27,6 +28,7 @@ function decide(overrides: {
 	return deriveTaskSessionAutoRestartDecision({
 		previousIncarnationLifetimeMs: overrides.previousIncarnationLifetimeMs ?? FAST_EXIT_LIFETIME_MS,
 		exitCode: overrides.exitCode,
+		forkChildIdentityMissing: overrides.forkChildIdentityMissing,
 		consecutiveFailedFastExitAutoRestartCount: overrides.consecutiveFailedFastExitAutoRestartCount ?? 0,
 		recentAutoRestartTimestampsForThisTaskWithinRollingHour: new Array(
 			overrides.perTaskRestartCountWithinRollingHour ?? 0,
@@ -197,6 +199,24 @@ describe("task session auto-restart policy", () => {
 			),
 		).toBe(false);
 	});
+	it("缺少 fork 子身份时保留身份恢复路径，但仍执行快退退避和熔断上限", () => {
+		const exit = { exitCode: 1, forkChildIdentityMissing: true };
+		expect(decide({ ...exit, consecutiveFailedFastExitAutoRestartCount: 1 })).toMatchObject({
+			kind: "restart_after_backoff",
+			backoffMs: 1_000,
+		});
+		expect(
+			decide({
+				...exit,
+				consecutiveFailedFastExitAutoRestartCount:
+					MAX_CONSECUTIVE_FAILED_FAST_EXIT_AUTO_RESTARTS_BEFORE_CIRCUIT_BREAK,
+			}),
+		).toMatchObject({
+			kind: "circuit_broken",
+			circuitBreakReason: "consecutive_fast_exit_auto_restarts_exhausted",
+		});
+	});
+
 	it("immediately circuit-breaks a non-zero application error exit during startup without restarting", () => {
 		expect(isImmediateStartupErrorExitCode(1)).toBe(true);
 		expect(isImmediateStartupErrorExitCode(2)).toBe(true);
