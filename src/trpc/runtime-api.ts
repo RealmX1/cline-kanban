@@ -5239,7 +5239,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								if (!resumeRequest) return { ok: false, summary: null, error: "协作会话的宿主任务不存在。" };
 								const resumed = await runtimeApi.startTaskSession(
 									workspaceScope,
-									resumeRequest,
+									// 冷恢复也要区分真人消息唤醒与手动续接，否则复刻首发会和新消息抢同一输入框。
+									resumeRequest.agentId === "antigravity"
+										? withReclaimedTaskSessionDeliveryWakeCause(
+												resumeRequest,
+												"pending_user_decision_answer_delivery_wake",
+											)
+										: resumeRequest,
 									undefined,
 									undefined,
 									explicitlyResumesStoppedHandover

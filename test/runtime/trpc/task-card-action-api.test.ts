@@ -244,6 +244,12 @@ vi.mock("../../../src/state/discard-task-edit-drafts-for-tasks-removed-from-boar
 	},
 }));
 
+vi.mock("../../../src/state/antigravity-pending-fork-prompt", () => ({
+	discardAntigravityForkPromptsForDeletedTasks: async (workspaceId: string, taskIds: readonly string[]) => {
+		harness.callOrder.push(`discardAntigravityForkPrompts:${workspaceId}:${taskIds.join(",")}`);
+	},
+}));
+
 vi.mock("../../../src/state/queued-task-prompt-delivery-store.js", () => ({
 	discardQueuedTaskPromptDeliveriesForTasks: async (input: { taskIds: readonly string[] }) => {
 		harness.callOrder.push(`discardQueuedTaskPromptDeliveries:${input.taskIds.join(",")}`);
@@ -2467,6 +2473,7 @@ describe("taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup", () 
 			"verifyRecoverableArchive",
 			"boardWrite:kanban_cli_task_delete",
 			"discardTaskEditDrafts:task-1",
+			"discardAntigravityForkPrompts:workspace-b:task-1",
 			"discardQueuedTaskPromptDeliveries:task-1",
 			"notifyQueuedTaskPromptDeliveryDispatcher",
 			"deleteWorktree:task-1:branch",

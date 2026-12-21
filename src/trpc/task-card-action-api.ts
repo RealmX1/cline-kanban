@@ -116,6 +116,7 @@ import type {
 	KanbanRequestOriginActorEvidence,
 } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
+import { discardAntigravityForkPromptsForDeletedTasks } from "../state/antigravity-pending-fork-prompt";
 import {
 	recoverPendingBacklogTaskProjectTransfers,
 	transferNeverStartedBacklogTaskToProject,
@@ -3399,6 +3400,7 @@ export function createTaskCardActionApi(
 
 					// 任务本体没了之后，它的编辑草稿与落败副本再也没有可以认领的地方——界面上连打开它的入口都不存在了。
 					await discardTaskEditDraftsForDeletedTasks(workspaceScope.workspaceId, deletedTaskIds);
+					await discardAntigravityForkPromptsForDeletedTasks(workspaceScope.workspaceId, deletedTaskIds);
 					// 排队 prompt 同理，而且更要紧：它们是待执行的机器动作，不是资产。留着只会在同 id 的任务被恢复时突然发射。
 					// 丢完立刻通知 runtime 里的出队引擎重读并重发投影，不等下一次兜底 sweep。失败只记不抛：条目 24h 后自然过期。
 					try {
