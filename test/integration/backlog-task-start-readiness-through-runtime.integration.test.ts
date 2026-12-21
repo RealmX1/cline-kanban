@@ -864,6 +864,104 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect(h.launches[1]).toBe(h.launches[0]);
 	});
 
+	it("原启动退出后未留原生会话 ID 卡在 waiting_for_evidence 时：普通 start 给出真实原因，显式放弃旧对话打破死结且活会话不放行（37431）", async () => {
+		const h = await createHarness();
+		const card = await h.add("Antigravity 死结回归");
+		h.delayInitialPromptAcceptance();
+		const launch = (discardPriorAgentConversationAndStartFresh?: true) =>
+			h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({
+				taskId: card.id,
+				...(discardPriorAgentConversationAndStartFresh ? { discardPriorAgentConversationAndStartFresh } : {}),
+			});
+		expect((await launch()).agentSessionStartOutcome).toBe("agent_session_started");
+		// 模拟 Antigravity 在启动登录阶段卡住、无原生会话 ID/回执，复核记录滞留在 waiting_for_evidence。
+		const currentLive = h.sessions.get(card.id);
+		expect(currentLive).toBeDefined();
+		if (!currentLive) return;
+		const stuckLiveSummary = {
+			...currentLive,
+			agentId: "antigravity" as const,
+			state: "awaiting_review" as const,
+			turnOwner: "user" as const,
+			liveness: "live" as const,
+			userTurnKind: "needs_input" as const,
+			reviewReason: "attention" as const,
+			agentNativeConversationSessionIdentity: null,
+			agentConversationPromptSubmissionAcceptance: null,
+		};
+		h.sessions.set(card.id, stuckLiveSummary);
+		await h.persistCurrentSessionSummary(stuckLiveSummary);
+		const staleRecord = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		expect(staleRecord).not.toBeNull();
+		if (!staleRecord) return;
+		staleRecord.review.phase = "waiting_for_evidence";
+		staleRecord.startRequested = true;
+		staleRecord.laterGenerationWithoutStartObserved = true;
+		const originalLaunchMayHaveBegunAt = staleRecord.agentProcessLaunchMayHaveBegunAtEpochMs;
+		staleRecord.launchingSessionSnapshot = {
+			...stuckLiveSummary,
+			state: "idle",
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+			pid: null,
+			startedAt: null,
+		};
+		await writeBacklogTaskStartReadinessOperation(staleRecord);
+
+		// 1) 原会话仍在运行中（如 Antigravity 卡在登录认证、无原生会话 ID/回执）时，显式 --discard-prior-conversation 明确报 PRECONDITION_FAILED。
+		await expect(launch(true)).rejects.toMatchObject({
+			code: "PRECONDITION_FAILED",
+			message: expect.stringContaining("仍在运行或启动中"),
+		});
+		expect(h.launches).toHaveLength(1);
+
+		// 2) 原会话已退出且无原生 ID：普通 start 仍拦下，但如实说明已结束并指引 --discard-prior-conversation。
+		h.sessions.delete(card.id);
+		await h.persistCurrentSessionSummary({
+			...stuckLiveSummary,
+			state: "idle",
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+			pid: null,
+			startedAt: null,
+			reviewReason: null,
+		});
+		const held = await launch();
+		expect(held.agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
+		expect(held.agentSessionStartFailureMessage).toContain("会话已结束且未留下原生会话 ID");
+		expect(held.agentSessionStartFailureMessage).toContain("--discard-prior-conversation");
+		expect(h.launches).toHaveLength(1);
+
+		// 3) 显式 --discard-prior-conversation 若本次 spawn 失败，必须恢复原未确认启动快照：
+		// 既不污染成 started，也不抹掉原启动时间戳（普通 start 仍被拦截防重投），且下次显式重开仍可继续。
+		h.rejectNextSpawn();
+		const failedDiscard = await launch(true);
+		expect(failedDiscard.agentSessionStartOutcome).toBe("agent_session_start_failed");
+		expect(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt)).toMatchObject({
+			agentProcessLaunchMayHaveBegunAtEpochMs: originalLaunchMayHaveBegunAt,
+			review: { phase: "waiting_for_evidence" },
+		});
+		const stillHeldAfterSpawnFailure = await launch();
+		expect(stillHeldAfterSpawnFailure.agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
+		expect(h.launches).toHaveLength(1);
+
+		// 4) 显式 --discard-prior-conversation 打破死结，清除旧换代标记 laterGenerationWithoutStartObserved 并追踪新启动。
+		const restarted = await launch(true);
+		expect(restarted.agentSessionStartOutcome).toBe("agent_session_started");
+		expect(h.launches).toHaveLength(2);
+		const recordAfterRestart = await readBacklogTaskStartReadinessOperation(
+			h.scope.workspaceId,
+			card.id,
+			card.createdAt,
+		);
+		expect(recordAfterRestart).toMatchObject({
+			agentProcessLaunchMayHaveBegunAtEpochMs: expect.any(Number),
+		});
+		expect(recordAfterRestart?.laterGenerationWithoutStartObserved).toBeUndefined();
+	});
+
 	it("进程明确未创建时清除可能已启动标记，显式重试可启动", async () => {
 		const h = await createHarness();
 		const card = await h.add("允许明确失败后重试");

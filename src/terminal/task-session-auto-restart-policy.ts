@@ -78,14 +78,29 @@ export function doesTaskSessionStartOriginCountAsHumanInterventionClearingAutoRe
 }
 
 export type TaskSessionAutoRestartCircuitBreakReason =
+	| "immediate_startup_error_exit"
 	| "consecutive_fast_exit_auto_restarts_exhausted"
 	| "per_task_rolling_hour_auto_restart_cap_reached"
 	| "all_tasks_rolling_hour_fast_exit_auto_restart_cap_reached";
+
+// 进程以非零应用/启动错误码（1..127）退出：包含 126（无法执行）与 127（找不到命令），
+// 排除正常退出（0）、无退出码（null）以及 POSIX 信号终止（128+N，如 129/130/137/143）。
+// 仅在会话尚未活过健康启动门槛且本代尚未建立原生会话/产出可信活动时视作「启动即失败」，
+// 用于立即停手并保留报错，避免 0ms 退避清屏闪烁，同时不误伤已建连短会话的自愈。
+export function isImmediateStartupErrorExitCode(exitCode: number | null | undefined): boolean {
+	return typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode >= 1 && exitCode <= 127;
+}
 
 export interface TaskSessionAutoRestartDecisionInput {
 	// 刚退出的那一代活了多久。null = 无从判断（该代从未装载完成），按**不健康**处理：
 	// 一条连装载都没走完就死掉的会话，正是最该被计入失败的那种。
 	previousIncarnationLifetimeMs: number | null;
+	// 刚退出那一代的进程退出码；未提供时保持与既有调用兼容。
+	exitCode?: number | null;
+	// 本代进程在退出前是否已建立原生会话身份或产生可信对话活动（为 true 说明已越过启动初始化阶段）。
+	previousIncarnationEstablishedProgressBeforeExit?: boolean;
+	// 缺少独立子身份时，由协作 fork 的恢复流程等待补证或明确拒绝续接，仍受退避和次数上限约束。
+	forkChildIdentityMissing?: boolean;
 	consecutiveFailedFastExitAutoRestartCount: number;
 	// 两个窗口都必须由调用方先按 AUTO_RESTART_ROLLING_HOUR_WINDOW_MS 裁剪过（用 pruneAutoRestart…）。
 	recentAutoRestartTimestampsForThisTaskWithinRollingHour: readonly number[];
@@ -139,6 +154,23 @@ export function deriveTaskSessionAutoRestartDecision(
 		? Math.max(0, input.consecutiveFailedFastExitAutoRestartCount - 1)
 		: input.consecutiveFailedFastExitAutoRestartCount + 1;
 
+	// 启动后未达健康时长、且本代尚未建立原生会话/可信对话活动即以非零错误码（1..127）退出
+	// （如网络/认证/账号路由/配置错误、命令缺失导致退出码 1/126/127）：
+	// 立即停手不自动重启，让终端停在原始报错上，不以 0ms 退避清屏反复闪烁。
+	if (
+		!previousIncarnationCountsAsHealthy &&
+		!input.previousIncarnationEstablishedProgressBeforeExit &&
+		!input.forkChildIdentityMissing &&
+		isImmediateStartupErrorExitCode(input.exitCode)
+	) {
+		return {
+			kind: "circuit_broken",
+			circuitBreakReason: "immediate_startup_error_exit",
+			previousIncarnationCountsAsHealthy,
+			nextConsecutiveFailedFastExitAutoRestartCount,
+		};
+	}
+
 	// 顺序有讲究：两道小时上限排在连续计数之前判。它们与存活时长无关，是慢环唯一的兜底，
 	// 而慢环恰恰永远走不到连续计数那一格。
 	if (
@@ -190,19 +222,26 @@ export function deriveTaskSessionAutoRestartDecision(
 export function describeTaskSessionAutoRestartCircuitBreak(
 	reason: TaskSessionAutoRestartCircuitBreakReason,
 	lastNonEmptyTerminalOutputLineBeforeExit: string | null = null,
+	exitCode: number | null = null,
+	hasUndispatchedAntigravitySeededStartupPrompt = false,
 ): string {
 	const lastOutputSentence = lastNonEmptyTerminalOutputLineBeforeExit
 		? `最后一次退出前的输出：「${lastNonEmptyTerminalOutputLineBeforeExit}」。`
 		: "";
+	const undispatchedPromptSentence = hasUndispatchedAntigravitySeededStartupPrompt
+		? "首条消息尚未投递。排除成因后请手动续接原会话，确认投递情况再决定是否补发。"
+		: "";
 	const refreshSentence =
 		"刷新终端会用同样的启动参数再试一次；若退出原因是确定性的（参数错误、要续的会话不存在之类），刷新同样会失败，需先排除成因。";
 	switch (reason) {
+		case "immediate_startup_error_exit":
+			return `会话启动后立即异常退出${exitCode !== null ? `（退出码 ${exitCode}）` : ""}，已停止自动重启以保留上方报错。${lastOutputSentence}${undispatchedPromptSentence}${refreshSentence}`;
 		case "consecutive_fast_exit_auto_restarts_exhausted":
-			return `会话连续 ${MAX_CONSECUTIVE_FAILED_FAST_EXIT_AUTO_RESTARTS_BEFORE_CIRCUIT_BREAK} 次启动后都在 ${Math.round(MINIMUM_PTY_LIFETIME_TO_COUNT_AS_HEALTHY_TASK_SESSION_START_MS / 1000)} 秒内退出，已停止自动重启。${lastOutputSentence}${refreshSentence}`;
+			return `会话连续 ${MAX_CONSECUTIVE_FAILED_FAST_EXIT_AUTO_RESTARTS_BEFORE_CIRCUIT_BREAK} 次启动后都在 ${Math.round(MINIMUM_PTY_LIFETIME_TO_COUNT_AS_HEALTHY_TASK_SESSION_START_MS / 1000)} 秒内退出，已停止自动重启。${lastOutputSentence}${undispatchedPromptSentence}${refreshSentence}`;
 		case "per_task_rolling_hour_auto_restart_cap_reached":
-			return `该任务一小时内已自动重启 ${MAX_AUTO_RESTARTS_PER_TASK_PER_ROLLING_HOUR} 次，已停止自动重启。${lastOutputSentence}${refreshSentence}`;
+			return `该任务一小时内已自动重启 ${MAX_AUTO_RESTARTS_PER_TASK_PER_ROLLING_HOUR} 次，已停止自动重启。${lastOutputSentence}${undispatchedPromptSentence}${refreshSentence}`;
 		case "all_tasks_rolling_hour_fast_exit_auto_restart_cap_reached":
-			return `本进程一小时内的秒退自动重启已达 ${MAX_FAST_EXIT_AUTO_RESTARTS_ACROSS_ALL_TASKS_PER_ROLLING_HOUR} 次，已停止自动重启。${lastOutputSentence}${refreshSentence}`;
+			return `本进程一小时内的秒退自动重启已达 ${MAX_FAST_EXIT_AUTO_RESTARTS_ACROSS_ALL_TASKS_PER_ROLLING_HOUR} 次，已停止自动重启。${lastOutputSentence}${undispatchedPromptSentence}${refreshSentence}`;
 	}
 }
 

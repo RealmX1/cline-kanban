@@ -190,6 +190,7 @@ export async function moveTaskCardBetweenNonTrashColumnsThroughRuntime(input: {
 // --- 启动：backlog / in_progress → in_progress，服务端先移列再 ensure worktree、再起会话 ---
 export async function startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime(input: {
 	skipTaskProjectAssignmentPreflight?: boolean;
+	discardPriorAgentConversationAndStartFresh?: true;
 	overrideUnmetBacklogTaskStartConditions?: { operationId: string; reason: string };
 	workspaceId: string;
 	taskId: string;
@@ -266,6 +267,9 @@ export async function startTaskCardAgentSessionMovingItIntoInProgressThroughRunt
 			startTaskCardAgentSessionMovingItIntoInProgressInWorkspace(input.workspaceId, {
 				taskId: input.taskId,
 				overrideUnmetBacklogTaskStartConditions: input.overrideUnmetBacklogTaskStartConditions,
+				...(input.discardPriorAgentConversationAndStartFresh
+					? { discardPriorAgentConversationAndStartFresh: true as const }
+					: {}),
 				...(input.expectedTaskIncarnationCreatedAtEpochMs !== undefined
 					? { expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs }
 					: {}),

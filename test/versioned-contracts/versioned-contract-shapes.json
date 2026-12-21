@@ -114,7 +114,8 @@
 	},
 	"src/terminal/terminal-session-adoption-record-for-runtime-restart.ts#TERMINAL_SESSION_ADOPTION_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "b3c657c52bd122b8e70f145002bfc3e0e1f134a4519aa2759bb08544ce58e9bc"
+		"shapeSha256": "518b3200ade089111cf6e10c6e038b4808d1ed0de5e5e25648bc738b947cac35",
+		"compatibleChangeReason": "新增可选字段 establishedProgressInThisIncarnation，旧版读取时忽略、重写时省略，新版缺省按无可信进展处理，接管会话不会自动重启。"
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,

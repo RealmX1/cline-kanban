@@ -2275,11 +2275,18 @@ export function CardDetailView({
 			terminalBackgroundColor={terminalThemeColors.surfacePrimary}
 			cursorColor={terminalThemeColors.textPrimary}
 			taskColumnId={selection.column.id}
-			// 「用原 prompt 全新开局」只给主会话：侧问会话的 prompt 不在卡片上。
-			originalTaskPromptForFreshStart={isMainTaskConversationSessionSelected ? selection.card.prompt : null}
+			isTaskShelved={selection.card.taskShelvingState?.isShelved === true}
+			// 「用原 prompt 全新开局」只给未交接过主会话的主会话：侧问会话的 prompt 不在卡片上，
+			// 已交接过主会话的卡（如 77040）再按卡片 ID 启动会被重定向，不应提供全新开局按钮。
+			originalTaskPromptForFreshStart={
+				isMainTaskConversationSessionSelected && !selection.card.mainTaskConversationSessionId
+					? selection.card.prompt
+					: null
+			}
 			onStartFreshAgentSessionWithOriginalTaskPrompt={
 				!isTaskExecutionWriteDisabled &&
 				isMainTaskConversationSessionSelected &&
+				!selection.card.mainTaskConversationSessionId &&
 				onStartFreshTaskSessionWithOriginalPrompt
 					? () => onStartFreshTaskSessionWithOriginalPrompt(selection.card.id)
 					: undefined
