@@ -5914,6 +5914,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			hasEverLocatedTerminalInputBoxOnScreen: carriedFields?.hasEverLocatedTerminalInputBoxOnScreen ?? false,
 			terminalSessionIncarnationToken: randomUUID(),
 			terminalSessionIncarnationSpawnedAtEpochMs: adoptionCandidate.spawnedAtEpochMs,
+			establishedProgressInThisIncarnation: carriedFields?.establishedProgressInThisIncarnation === true,
 			...(antigravityIncarnation
 				? {
 						antigravityNativeConversationObserved:
@@ -6832,11 +6833,33 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (request.agentId === "antigravity" && isPriorAgentConversationResumptionRequested(request)) {
 			const identity = entry.summary.agentNativeConversationSessionIdentity;
 			if (identity?.sourceAgentId !== "antigravity" || !isAntigravityConversationId(identity.nativeSessionId)) {
-				this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(
-					entry,
-					request,
-					"无法续接 Antigravity：此任务尚无可用的原生会话 ID。可从看板为此任务启动新会话。",
-				);
+				if (entry.active !== null) {
+					this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(
+						entry,
+						request,
+						"无法续接 Antigravity：当前会话仍在运行，但尚未建立原生会话 ID。请先在终端完成登录或等待对话建立后再刷新。",
+					);
+				}
+				const metadata = entry.summary.taskConversationSessionMetadata;
+				const workspaceTaskId = metadata?.workspaceTaskId ?? request.workspaceTaskId ?? request.taskId;
+				const isTaskPrimarySession =
+					workspaceTaskId === request.taskId &&
+					metadata?.taskConversationSessionRole !== "task_collaborator" &&
+					metadata?.taskConversationSessionRole !== "by_the_way" &&
+					!metadata?.taskAutomationSuspendedForMainSessionHandover;
+				const message = isTaskPrimarySession
+					? `无法续接 Antigravity：此任务尚无可用的原生会话 ID（上次启动可能未完成登录或未建立对话，刷新终端也无法续接）。请先确认原启动未实际执行，再在 In Progress 列的终端上方提示条点「用原 prompt 全新开局」，或在命令行确认后于 In Progress 列执行 \`kanban task start --task-id ${workspaceTaskId} --discard-prior-conversation\`。`
+					: "无法续接 Antigravity：此会话尚无可用的原生会话 ID（上次启动可能未建立对话，刷新终端也无法续接）。请核查原生会话，或在看板新建协作会话。";
+				this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(entry, request, message, {
+					agentNativeConversationPersistenceObservation: {
+						persistenceStatus: "conversation_never_established_in_agent_native_store",
+						nativeSessionId: null,
+						workingDirectoryPath: request.cwd,
+						suspectedBlockingCause:
+							entry.summary.agentNativeConversationPersistenceObservation?.suspectedBlockingCause ?? null,
+						observedAt: now(),
+					},
+				});
 			}
 		}
 		return resolveAgentConversationSessionResumeAddressing({
@@ -8574,6 +8597,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			seededConversationId && emptyComposerReady && !active.antigravityNativeConversationObserved,
 		);
 		if (status.nativeSessionId) {
+			const isResumedSession =
+				entry.restartRequest?.kind === "task" &&
+				isPriorAgentConversationResumptionRequested(entry.restartRequest.request);
+			if (previousNativeSessionId === null && !isResumedSession) {
+				active.establishedProgressInThisIncarnation = true;
+			}
 			if (!active.antigravityNativeConversationObserved) {
 				active.antigravityNativeConversationObserved = true;
 				this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
@@ -8585,7 +8614,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (
 				previousIdentity?.nativeSessionId !== status.nativeSessionId ||
 				previousIdentity.sourceAgentId !== "antigravity" ||
-				previousIdentity.transcriptPath !== nextTranscriptPath
+				previousIdentity.transcriptPath !== nextTranscriptPath ||
+				before.agentNativeConversationPersistenceObservation !== null
 			) {
 				updateSummary(entry, {
 					agentNativeConversationSessionIdentity: {
@@ -8594,6 +8624,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 						transcriptPath: nextTranscriptPath,
 						observedAt: now(),
 					},
+					...(before.agentNativeConversationPersistenceObservation
+						? { agentNativeConversationPersistenceObservation: null }
+						: {}),
 				});
 			}
 			// 空输入框首次发出粘贴提交后，agy 才会分配 conversation_id。把等待确认的回执重绑到这个新分配的
@@ -9006,7 +9039,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 会话仍被标为 parked。auto-restart 已在上方的门禁处被 parked / wasSuppressed 守卫拦下。
 		this.unparkTaskSession(taskId);
 		if (isEligibleForAutoRestart) {
-			this.scheduleAutoRestart(currentEntry, previousIncarnationLifetimeMs);
+			this.scheduleAutoRestart(
+				currentEntry,
+				previousIncarnationLifetimeMs,
+				event.exitCode,
+				currentActive.establishedProgressInThisIncarnation === true,
+			);
 		}
 
 		const cleanupFn = currentActive.onSessionCleanup;
@@ -12169,6 +12207,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 						evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate" as const,
 					}
 				: nativeAgentResponse?.nativeAgentResponsePromptCacheReferenceObservation;
+		if (entry.active && observation.observedAtMs >= entry.active.terminalSessionIncarnationSpawnedAtEpochMs) {
+			entry.active.establishedProgressInThisIncarnation = true;
+		}
 		const summary = updateSummary(
 			entry,
 			recordEffectiveAgentConversationActivityPatch(
@@ -13163,9 +13204,26 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.codexModelCapacityErrorDetectorByActiveProcess.delete(active);
 			this.codexModelCapacityErrorInspectionInFlightByActiveProcess.delete(active);
 		}
+		const isResumedSession =
+			entry.restartRequest?.kind === "task" &&
+			isPriorAgentConversationResumptionRequested(entry.restartRequest.request);
+		const isNewlyEstablishedIdentityInThisNonResumedIncarnation =
+			entry.active !== null &&
+			!isResumedSession &&
+			identity.observedAt >= entry.active.terminalSessionIncarnationSpawnedAtEpochMs &&
+			identity.identityEstablishmentMethod !== "kanban_assigned_before_agent_launch" &&
+			(!previousIdentity || previousIdentity.nativeSessionId !== identity.nativeSessionId);
+		if (isNewlyEstablishedIdentityInThisNonResumedIncarnation && entry.active) {
+			entry.active.establishedProgressInThisIncarnation = true;
+		}
 		const summary = updateSummary(
 			entry,
-			{ agentNativeConversationSessionIdentity: identity },
+			{
+				agentNativeConversationSessionIdentity: identity,
+				...(entry.summary.agentNativeConversationPersistenceObservation
+					? { agentNativeConversationPersistenceObservation: null }
+					: {}),
+			},
 			entry.summary.updatedAt,
 		);
 		if (entry.active) {
@@ -14427,7 +14485,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 		entry.pendingAutoRestartBackoffTimer = null;
 	}
 
-	private scheduleAutoRestart(entry: SessionEntry, previousIncarnationLifetimeMs: number | null): void {
+	private scheduleAutoRestart(
+		entry: SessionEntry,
+		previousIncarnationLifetimeMs: number | null,
+		exitCode: number | null = null,
+		previousIncarnationEstablishedProgressBeforeExit = false,
+	): void {
 		if (entry.pendingAutoRestart || entry.pendingAutoRestartBackoffTimer) {
 			return;
 		}
@@ -14447,6 +14510,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 
 		const decision = deriveTaskSessionAutoRestartDecision({
 			previousIncarnationLifetimeMs,
+			exitCode,
+			previousIncarnationEstablishedProgressBeforeExit,
 			consecutiveFailedFastExitAutoRestartCount: entry.consecutiveFailedFastExitAutoRestartCount,
 			recentAutoRestartTimestampsForThisTaskWithinRollingHour: entry.recentAutoRestartTimestampsWithinRollingHour,
 			recentFastExitAutoRestartTimestampsAcrossAllTasksWithinRollingHour:
@@ -14470,11 +14535,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 		});
 
 		if (decision.kind === "circuit_broken") {
+			const hasUndispatchedAntigravitySeededStartupPrompt =
+				entry.pendingAntigravitySeededStartupPromptForAutoRestart !== null;
 			entry.pendingAntigravitySeededStartupPromptForAutoRestart = null;
 			logTuiFreezeError(
-				`[tui-freeze] auto-restart-circuit-broken taskId=${entry.summary.taskId} agentId=${entry.summary.agentId ?? "(none)"} reason=${decision.circuitBreakReason} consecutiveFastExits=${decision.nextConsecutiveFailedFastExitAutoRestartCount} perTaskRestartsThisHour=${entry.recentAutoRestartTimestampsWithinRollingHour.length}`,
+				`[tui-freeze] auto-restart-circuit-broken taskId=${entry.summary.taskId} agentId=${entry.summary.agentId ?? "(none)"} reason=${decision.circuitBreakReason} exitCode=${exitCode ?? "null"} consecutiveFastExits=${decision.nextConsecutiveFailedFastExitAutoRestartCount} perTaskRestartsThisHour=${entry.recentAutoRestartTimestampsWithinRollingHour.length}`,
 			);
-			void this.publishAutoRestartCircuitBreak(entry, decision.circuitBreakReason).catch(() => {});
+			void this.publishAutoRestartCircuitBreak(
+				entry,
+				decision.circuitBreakReason,
+				exitCode,
+				hasUndispatchedAntigravitySeededStartupPrompt,
+			).catch(() => {});
 			return;
 		}
 
@@ -14505,13 +14577,27 @@ export class TerminalSessionManager implements TerminalSessionService {
 	private async publishAutoRestartCircuitBreak(
 		entry: SessionEntry,
 		circuitBreakReason: TaskSessionAutoRestartCircuitBreakReason,
+		exitCode: number | null = null,
+		hasUndispatchedAntigravitySeededStartupPrompt = false,
 	): Promise<void> {
-		const screenSnapshot = await entry.terminalStateMirror?.getScreenSnapshot().catch(() => null);
+		const expectedMirror = entry.terminalStateMirror;
+		const expectedIncarnationId = entry.summary.runtimeSessionIncarnationId;
+		const screenSnapshot = await expectedMirror?.getScreenSnapshot().catch(() => null);
+		// await 期间若已有并发手动刷新/重启拉起新一代或替换了镜像，绝不把旧一代的熔断警告写到新会话上。
+		if (
+			entry.active !== null ||
+			entry.terminalStateMirror !== expectedMirror ||
+			entry.summary.runtimeSessionIncarnationId !== expectedIncarnationId
+		) {
+			return;
+		}
 		const message = describeTaskSessionAutoRestartCircuitBreak(
 			circuitBreakReason,
 			screenSnapshot
 				? selectLastNonEmptyAgentTerminalOutputLine(screenSnapshot.lines.map((line) => line.text))
 				: null,
+			exitCode,
+			hasUndispatchedAntigravitySeededStartupPrompt,
 		);
 		const summary = updateSummary(entry, { warningMessage: message });
 		const output = Buffer.from(`\r\n[kanban] ${message}\r\n`, "utf8");

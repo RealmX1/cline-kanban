@@ -5,6 +5,7 @@ import {
 	deriveTaskSessionAutoRestartDecision,
 	describeTaskSessionAutoRestartCircuitBreak,
 	doesTaskSessionStartOriginCountAsHumanInterventionClearingAutoRestartCircuitBreak,
+	isImmediateStartupErrorExitCode,
 	MAX_AUTO_RESTARTS_PER_TASK_PER_ROLLING_HOUR,
 	MAX_CONSECUTIVE_FAILED_FAST_EXIT_AUTO_RESTARTS_BEFORE_CIRCUIT_BREAK,
 	MAX_FAST_EXIT_AUTO_RESTARTS_ACROSS_ALL_TASKS_PER_ROLLING_HOUR,
@@ -18,12 +19,14 @@ const HEALTHY_LIFETIME_MS = MINIMUM_PTY_LIFETIME_TO_COUNT_AS_HEALTHY_TASK_SESSIO
 
 function decide(overrides: {
 	previousIncarnationLifetimeMs?: number | null;
+	exitCode?: number | null;
 	consecutiveFailedFastExitAutoRestartCount?: number;
 	perTaskRestartCountWithinRollingHour?: number;
 	allTasksFastExitRestartCountWithinRollingHour?: number;
 }) {
 	return deriveTaskSessionAutoRestartDecision({
 		previousIncarnationLifetimeMs: overrides.previousIncarnationLifetimeMs ?? FAST_EXIT_LIFETIME_MS,
+		exitCode: overrides.exitCode,
 		consecutiveFailedFastExitAutoRestartCount: overrides.consecutiveFailedFastExitAutoRestartCount ?? 0,
 		recentAutoRestartTimestampsForThisTaskWithinRollingHour: new Array(
 			overrides.perTaskRestartCountWithinRollingHour ?? 0,
@@ -194,9 +197,76 @@ describe("task session auto-restart policy", () => {
 			),
 		).toBe(false);
 	});
+	it("immediately circuit-breaks a non-zero application error exit during startup without restarting", () => {
+		expect(isImmediateStartupErrorExitCode(1)).toBe(true);
+		expect(isImmediateStartupErrorExitCode(2)).toBe(true);
+		expect(isImmediateStartupErrorExitCode(126)).toBe(true);
+		expect(isImmediateStartupErrorExitCode(127)).toBe(true);
+		expect(isImmediateStartupErrorExitCode(0)).toBe(false);
+		expect(isImmediateStartupErrorExitCode(null)).toBe(false);
+		expect(isImmediateStartupErrorExitCode(128)).toBe(false);
+		expect(isImmediateStartupErrorExitCode(130)).toBe(false);
+		expect(isImmediateStartupErrorExitCode(143)).toBe(false);
+
+		const startupFailure = decide({
+			previousIncarnationLifetimeMs: 6_500,
+			exitCode: 1,
+			consecutiveFailedFastExitAutoRestartCount: 0,
+		});
+		expect(startupFailure).toMatchObject({
+			kind: "circuit_broken",
+			circuitBreakReason: "immediate_startup_error_exit",
+			previousIncarnationCountsAsHealthy: false,
+		});
+
+		// 本代已建立原生会话身份或产生可信对话活动后（即使不到 30 秒），退出码 1 仍按常规自愈策略恢复，不误伤。
+		const crashedAfterEstablishingProgress = deriveTaskSessionAutoRestartDecision({
+			previousIncarnationLifetimeMs: 6_500,
+			exitCode: 1,
+			previousIncarnationEstablishedProgressBeforeExit: true,
+			consecutiveFailedFastExitAutoRestartCount: 0,
+			recentAutoRestartTimestampsForThisTaskWithinRollingHour: [],
+			recentFastExitAutoRestartTimestampsAcrossAllTasksWithinRollingHour: [],
+		});
+		expect(crashedAfterEstablishingProgress).toMatchObject({
+			kind: "restart_after_backoff",
+			backoffMs: 0,
+		});
+
+		// 活过健康门后才报退出码 1（运行期崩溃）仍按原有策略恢复，不误伤。
+		const midSessionFailure = decide({
+			previousIncarnationLifetimeMs: HEALTHY_LIFETIME_MS,
+			exitCode: 1,
+			consecutiveFailedFastExitAutoRestartCount: 0,
+		});
+		expect(midSessionFailure).toMatchObject({
+			kind: "restart_after_backoff",
+			previousIncarnationCountsAsHealthy: true,
+		});
+
+		// 信号终止（如 130/137）或正常退出（0）仍走快退退避，而非直接判启动报错。
+		expect(decide({ previousIncarnationLifetimeMs: 1_000, exitCode: 130 }).kind).toBe("restart_after_backoff");
+		expect(decide({ previousIncarnationLifetimeMs: 1_000, exitCode: 0 }).kind).toBe("restart_after_backoff");
+	});
 });
 
 describe("task session auto-restart circuit break message", () => {
+	it("describes immediate startup error exit with exit code, last output line, and undispatched prompt hint", () => {
+		const message = describeTaskSessionAutoRestartCircuitBreak(
+			"immediate_startup_error_exit",
+			selectLastNonEmptyAgentTerminalOutputLine([
+				"[kanban] 终端会话已重新启动。",
+				"Error: account/read failed: workspace routing discovery failed (code -32603)",
+				"[kanban] session exited with code 1",
+			]),
+			1,
+			true,
+		);
+		expect(message).toContain("启动后立即异常退出（退出码 1）");
+		expect(message).toContain("已停止自动重启");
+		expect(message).toContain("首条消息尚未投递");
+		expect(message).toContain("Error: account/read failed: workspace routing discovery failed (code -32603)");
+	});
 	it("quotes the agent's last output line and says honestly what a refresh does instead of only telling the user to refresh", () => {
 		// 8ef28 / aa23d 的现场：每一代 cursor-agent --continue 都输出这一行就 exit 1。旧文案只说「请手动刷新终端」，
 		// 而刷新走的是同一条 --continue。

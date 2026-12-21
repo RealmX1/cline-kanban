@@ -41,6 +41,9 @@ function createMockPtySession(pid: number, request: MockSpawnRequest) {
 		stop: vi.fn(),
 		hasExited: vi.fn(() => false),
 		wasInterrupted: vi.fn(() => false),
+		triggerData: (chunk: string | Buffer) => {
+			request.onData?.(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8"));
+		},
 		triggerExit: (exitCode: number | null) => {
 			request.onExit?.({ exitCode });
 		},
@@ -82,9 +85,10 @@ describe("auto-restart circuit breaker", () => {
 		vi.useRealTimers();
 	});
 
-	// 每一代都在装载后立刻退出 ⇒ 存活时长恒为 0，全部记作 fast exit。
-	async function crashNewestIncarnationAndSettleBackoff(backoffMs: number): Promise<void> {
-		spawnedSessions[spawnedSessions.length - 1]?.triggerExit(1);
+	// 每一代都在装载后立刻因信号退出 ⇒ 存活时长恒为 0，全部记作 fast exit（验证 5 轮退避与熔断曲线；
+	// 启动期非零应用错误码如 exit 1 会直接首轮熔断，由独立回归用例覆盖）。
+	async function crashNewestIncarnationAndSettleBackoff(backoffMs: number, exitCode = 137): Promise<void> {
+		spawnedSessions[spawnedSessions.length - 1]?.triggerExit(exitCode);
 		await vi.advanceTimersByTimeAsync(backoffMs);
 	}
 
@@ -203,7 +207,7 @@ describe("auto-restart circuit breaker", () => {
 		await manager.startTaskSession(startTaskSessionRequest());
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
 
-		spawnedSessions[0]?.triggerExit(1);
+		spawnedSessions[0]?.triggerExit(137);
 		manager.stopTaskSession("task-1");
 		await vi.advanceTimersByTimeAsync(60_000);
 
@@ -235,7 +239,7 @@ describe("auto-restart circuit breaker", () => {
 
 		// 第二次秒退 ⇒ 退避 1 秒。退避在途时 entry.active 是 null（上一条已死、新的还没起），
 		// 所以停止入口的取消动作必须排在它自己的「没有活会话就早退」之前，否则永远碰不到这个计时器。
-		spawnedSessions[1]?.triggerExit(1);
+		spawnedSessions[1]?.triggerExit(137);
 		manager.stopTaskSession("task-1");
 		await vi.advanceTimersByTimeAsync(60_000);
 
@@ -247,12 +251,177 @@ describe("auto-restart circuit breaker", () => {
 		manager.attach("task-1", { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
 		await manager.startTaskSession(startTaskSessionRequest());
 		await crashNewestIncarnationAndSettleBackoff(0);
-		spawnedSessions[1]?.triggerExit(1);
+		spawnedSessions[1]?.triggerExit(137);
 
 		// manager 都要没了，几秒后再拉起一条会话只会留下一条没人管的 PTY。
 		manager.dispose();
 		await vi.advanceTimersByTimeAsync(60_000);
 
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("会话启动后立即以非零错误码退出时立即停止自动重启，保留终端报错不闪烁，仍允许人工刷新重试", async () => {
+		const manager = new TerminalSessionManager();
+		const outputs: string[] = [];
+		manager.attach("task-1", {
+			onState: vi.fn(),
+			onOutput: (chunk) => outputs.push(chunk.toString("utf8")),
+			onExit: vi.fn(),
+		});
+		try {
+			// 先将原生会话 ID 记在旧一代摘要上（模拟 dbe09 续接已有对话时在启动期即崩溃，本代未产生新进展）。
+			manager.hydrateFromRecord({
+				"task-1": {
+					taskId: "task-1",
+					state: "idle",
+					agentId: "codex",
+					workspacePath: "/tmp/task-1",
+					pid: null,
+					startedAt: Date.now() - 60_000,
+					updatedAt: Date.now() - 60_000,
+					lastOutputAt: null,
+					reviewReason: null,
+					exitCode: null,
+					lastHookAt: null,
+					latestHookActivity: null,
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "codex",
+						nativeSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+						transcriptPath: "/isolated-codex-session/recorded-native-session.jsonl",
+						observedAt: Date.now() - 60_000,
+					},
+				},
+			});
+			await manager.startTaskSession({
+				...startTaskSessionRequest(),
+				agentId: "codex",
+				binary: "codex",
+				prompt: "",
+				priorAgentConversationResumption: { resumptionCause: "explicit_task_main_agent_session_resume" },
+			});
+			expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
+
+			// 即使本代启动期 SessionStart hook 再次复述原有原生会话 ID，也不算本代已建立有效进展，
+			// 随后的启动期应用错误退出仍必须立即熔断，不得以 0ms 退避重启闪烁。
+			manager.applyAgentNativeConversationSessionIdentity("task-1", {
+				sourceAgentId: "codex",
+				nativeSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				transcriptPath: "/isolated-codex-session/recorded-native-session.jsonl",
+				observedAt: Date.now() + 100,
+			});
+
+			const errorLine =
+				"Error: account/read failed: account/read failed: workspace routing discovery failed (code -32603)";
+			spawnedSessions[0]?.triggerData(`${errorLine}\r\n`);
+			await vi.advanceTimersByTimeAsync(5_000);
+			spawnedSessions[0]?.triggerExit(1);
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			// 启动即报错退出不得自动拉起第二代，也不会输出「终端会话已重新启动」覆盖现场。
+			expect(ptySessionSpawnMock).toHaveBeenCalledTimes(1);
+			expect(outputs.join("")).not.toContain("终端会话已重新启动");
+			const warning = manager.getSummary("task-1")?.warningMessage ?? "";
+			expect(warning).toContain("启动后立即异常退出（退出码 1）");
+			expect(warning).toContain("已停止自动重启");
+			expect(warning).toContain(errorLine);
+
+			const restoreSnapshot = await manager.getRestoreSnapshot("task-1");
+			expect(restoreSnapshot?.snapshot).toContain(errorLine);
+			expect(restoreSnapshot?.snapshot).toContain("已停止自动重启");
+
+			// 人工刷新终端仍可重新尝试启动。
+			await manager.refreshTaskTerminal({
+				...startTaskSessionRequest(),
+				agentId: "codex",
+				binary: "codex",
+				prompt: "",
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			});
+			expect(ptySessionSpawnMock).toHaveBeenCalledTimes(2);
+		} finally {
+			manager.dispose();
+		}
+	});
+
+	it("Antigravity 缺少原生会话 ID 被拒绝续接时：已退出会话写持久化观测并区分主/侧会话文案；活会话刷新不误写且拿到 ID 后自动清理", async () => {
+		const manager = new TerminalSessionManager();
+		try {
+			await expect(
+				manager.startTaskSession({
+					taskId: "task-agy-no-id",
+					agentId: "antigravity",
+					binary: "agy",
+					args: [],
+					cwd: "/tmp/task-agy-no-id",
+					prompt: "",
+					priorAgentConversationResumption: { resumptionCause: "explicit_task_main_agent_session_resume" },
+				}),
+			).rejects.toThrow("无法续接 Antigravity");
+
+			const primarySummary = manager.getSummary("task-agy-no-id");
+			expect(primarySummary?.warningMessage).toContain("--discard-prior-conversation");
+			expect(primarySummary?.warningMessage).toContain("用原 prompt 全新开局");
+			expect(primarySummary?.warningMessage).not.toContain("从既有 Antigravity 对话迁入");
+			expect(primarySummary?.agentNativeConversationPersistenceObservation).toMatchObject({
+				persistenceStatus: "conversation_never_established_in_agent_native_store",
+				nativeSessionId: null,
+				workingDirectoryPath: "/tmp/task-agy-no-id",
+			});
+
+			// 后续拿到有效原生会话 ID 时必须自动清除残留的「对话从未建立」观测。
+			manager.applyAgentNativeConversationSessionIdentity("task-agy-no-id", {
+				sourceAgentId: "antigravity",
+				nativeSessionId: "11111111-2222-4333-8444-555555555555",
+				transcriptPath: "/tmp/transcript.jsonl",
+				observedAt: Date.now(),
+			});
+			expect(manager.getSummary("task-agy-no-id")?.agentNativeConversationPersistenceObservation).toBeNull();
+
+			// 侧会话 / 已交接主会话不提示 --discard-prior-conversation。
+			await expect(
+				manager.startTaskSession({
+					taskId: "task-conversation-session-handed-over",
+					workspaceTaskId: "task-77040",
+					agentId: "antigravity",
+					binary: "agy",
+					args: [],
+					cwd: "/tmp/task-77040",
+					prompt: "",
+					priorAgentConversationResumption: { resumptionCause: "explicit_task_main_agent_session_resume" },
+				}),
+			).rejects.toThrow("无法续接 Antigravity");
+
+			const sideSummary = manager.getSummary("task-conversation-session-handed-over");
+			expect(sideSummary?.warningMessage).not.toContain("--discard-prior-conversation");
+			expect(sideSummary?.warningMessage).not.toContain("用原 prompt 全新开局");
+			expect(sideSummary?.agentNativeConversationPersistenceObservation).toMatchObject({
+				persistenceStatus: "conversation_never_established_in_agent_native_store",
+				nativeSessionId: null,
+			});
+
+			// 仍在运行且尚未拿到原生 ID 的活会话被点刷新时，不误写 conversation_never_established 观测。
+			await manager.startTaskSession({
+				taskId: "task-agy-live",
+				agentId: "antigravity",
+				binary: "agy",
+				args: [],
+				cwd: "/tmp/task-agy-live",
+				prompt: "initial prompt",
+			});
+			await expect(
+				manager.refreshTaskTerminal({
+					taskId: "task-agy-live",
+					agentId: "antigravity",
+					binary: "agy",
+					args: [],
+					cwd: "/tmp/task-agy-live",
+					prompt: "",
+					priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+				}),
+			).rejects.toThrow("当前会话仍在运行");
+			expect(manager.getSummary("task-agy-live")?.agentNativeConversationPersistenceObservation ?? null).toBeNull();
+		} finally {
+			manager.dispose();
+		}
 	});
 });
