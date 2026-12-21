@@ -25,6 +25,10 @@ vi.mock("@/runtime/cross-project-recently-active-task-switcher-query", () => ({
 	fetchCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon: fetchExtendedActivityHorizonEntries,
 }));
 
+const loadTopics = vi.hoisted(() => vi.fn());
+vi.mock("@/runtime/trpc-client", () => ({
+	getRuntimeTrpcClient: () => ({ taskTopics: { snapshot: { query: loadTopics } } }),
+}));
 const NOW_MS = Date.now();
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -150,6 +154,40 @@ describe("useViewingSystemModel", () => {
 		expect(model.groupingMode).toBe("task_stage_grouping");
 	});
 
+	it("话题组联动聚焦与折叠，保持原代次，筛选不会请求重新归组", async () => {
+		loadTopics.mockResolvedValue({
+			revision: 1,
+			localId: "host",
+			topics: [{ id: "x", name: "认领" }],
+			members: [
+				{
+					instanceId: "host",
+					workspaceId: "project-a",
+					taskId: "a-review",
+					createdAt: NOW_MS - 40 * DAY_MS,
+					primary: "x",
+				},
+				{ instanceId: "host", workspaceId: "project-b", taskId: "b-running", createdAt: 1, primary: "x" },
+			],
+		});
+		await render();
+		expect(loadTopics).not.toHaveBeenCalled();
+		await act(async () => model.setGroupingMode("topic_grouping"));
+		const groups = findViewingSystemSection(model.sections, "topics")?.entryGroups;
+		expect(groups?.map((g) => [g.title, g.entries.length])).toEqual([
+			["认领", 1],
+			["未归组", 3],
+		]);
+		act(() => model.topicMap?.show("x"));
+		expect(model.topicMap?.selected).toBe("x");
+		act(() => model.topicMap?.toggle("x"));
+		expect(taskIdsIn(model, "topics")).toContain("project-a:a-review");
+		expect(model.collapsedTopicEntries?.has("project-a:a-review")).toBe(true);
+		act(() => model.setExcludedWorkspaceIds(["project-b"]));
+		expect(loadTopics).toHaveBeenCalledTimes(1);
+		act(() => model.topicMap?.hide());
+		expect(model.topicMap?.open).toBe(false);
+	});
 	it("liveRunningTaskSummary 汇总当前范围的真实运行数、安静运行数与中途打断数", async () => {
 		const nowMs = Date.now();
 		projects = [
@@ -330,6 +368,7 @@ describe("useViewingSystemModel", () => {
 		expect(fetchExtendedActivityHorizonEntries).toHaveBeenLastCalledWith("project-a", {
 			activityHorizon: "last_30_days",
 			workspaceIds: undefined,
+			remoteWorkspaceIds: ["peer~remote"],
 			omitsEntriesWithinBroadcastActivityScope: true,
 		});
 		expect(model.extendedActivityHorizonLoadState).toBe("loaded");

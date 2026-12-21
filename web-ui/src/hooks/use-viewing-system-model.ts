@@ -26,6 +26,7 @@ import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-secti
 import { useRecentTaskWorktreeChangesFilter } from "@/hooks/use-recent-task-worktree-changes-filter";
 import type { SameRepositoryMemberBoardReadStatus } from "@/hooks/use-same-repository-member-boards-read-from-runtime";
 import type { SelectedBoardOrSingleProjectScope } from "@/hooks/use-selected-board-or-single-project-scope";
+import { type TopicMapModel, useTopicMap } from "@/hooks/use-topic-map";
 import {
 	useViewingSystemActivityWindow,
 	useViewingSystemExcludedWorkspaceIds,
@@ -121,6 +122,8 @@ export function summarizeLiveRunningTasksInViewingSystemSections(
 }
 
 export interface ViewingSystemModel {
+	collapsedTopicEntries?: ReadonlySet<string>;
+	topicMap?: TopicMapModel;
 	selectedScope: SelectedBoardOrSingleProjectScope;
 	// 范围内的项目（已排除不可用的）：所有项目 = 全部已登记项目；单项目 = 当前项目所在的同源组。
 	scopeWorkspaceIds: readonly string[];
@@ -294,6 +297,7 @@ interface ViewingSystemDisplayOrderLock {
 // 时间排序分区与 Pinned 的 Initiative / revisit 动态排序都受顺序锁约束。
 const TIME_ORDERED_SECTION_IDS: ReadonlySet<ViewingSystemSectionId> = new Set([
 	"pinned",
+	"topics",
 	"remaining",
 	"backlog",
 	"in_progress",
@@ -302,6 +306,10 @@ const TIME_ORDERED_SECTION_IDS: ReadonlySet<ViewingSystemSectionId> = new Set([
 	"trash",
 ]);
 
+function lockKey(sectionId: ViewingSystemSectionId, row: CrossProjectTaskSwitcherEntryInProject) {
+	const key = buildCrossProjectTaskSwitcherEntryKey(row.workspaceId, row.entry.taskId);
+	return sectionId === "topics" ? `topics/${key}` : key;
+}
 function entryKeysOf(section: ViewingSystemSection): string[] {
 	return section.entries.map(({ workspaceId, entry }) =>
 		buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId),
@@ -329,10 +337,7 @@ export function applyViewingSystemDisplayOrderLock(
 			const group = currentGroupsById.get(groupId) ?? lock.entryGroupPresentationById?.[groupId];
 			if (!group) return [];
 			const groupEntries = entries.filter(
-				(entryInProject) =>
-					lock.entryGroupIdByEntryKey?.[
-						buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId)
-					] === groupId,
+				(entryInProject) => lock.entryGroupIdByEntryKey?.[lockKey(section.id, entryInProject)] === groupId,
 			);
 			return groupEntries.length > 0
 				? [
@@ -345,7 +350,7 @@ export function applyViewingSystemDisplayOrderLock(
 				: [];
 		});
 		const newEntries = entries.filter((entryInProject) => {
-			const key = buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId);
+			const key = lockKey(section.id, entryInProject);
 			return lock.entryGroupIdByEntryKey?.[key] === undefined;
 		});
 		const entryGroups = [
@@ -444,6 +449,7 @@ export function useViewingSystemModel({
 	memberBoardReadStatusByWorkspaceId?: ReadonlyMap<string, SameRepositoryMemberBoardReadStatus>;
 }): ViewingSystemModel {
 	const { groupingMode, setGroupingMode } = useViewingSystemGroupingMode(selectedScope);
+	const topicMap = useTopicMap(isActive && groupingMode === "topic_grouping");
 	const { activityWindow, setActivityWindow } = useViewingSystemActivityWindow();
 	const { timeOrderedSectionOrderingMode, setTimeOrderedSectionOrderingMode } =
 		useViewingSystemTimeOrderedSectionOrderingMode();
@@ -488,7 +494,7 @@ export function useViewingSystemModel({
 		[scopeWorkspaceIds, excludedWorkspaceIds],
 	);
 
-	// 扩展快照：时间窗不是 7 天时按需拉取本机的范围内项目（远端项目的旧任务不在本机，按目录条目显示）。
+	// 扩展快照按需拉取范围内的本机项目和已授权远端项目。
 	// 键 = (时间窗, 本机范围成员)；切换后立即重拉，旧响应作废。
 	const localScopeWorkspaceIds = useMemo(() => {
 		const localWorkspaceIdSet = new Set(
@@ -496,14 +502,25 @@ export function useViewingSystemModel({
 		);
 		return scopeWorkspaceIds.filter((workspaceId) => localWorkspaceIdSet.has(workspaceId));
 	}, [projects, scopeWorkspaceIds]);
-	// 单项目范围里没有本机成员（同源组全在其他设备上）时没有可查的本机项目：不发空查询。
+	const remoteScopeWorkspaceIds = useMemo(
+		() =>
+			scopeWorkspaceIds.filter(
+				(id) =>
+					id.includes("~") &&
+					projects.some((p) => p.id === id && p.owningPeerKanbanInstance?.reachabilityStatus === "reachable"),
+			),
+		[scopeWorkspaceIds, projects],
+	);
 	const extendedActivityHorizonRequestKey =
 		activityWindow === "last_7_days" ||
-		(selectedScope !== "board_scope_all_projects" && localScopeWorkspaceIds.length === 0)
+		(selectedScope !== "board_scope_all_projects" &&
+			localScopeWorkspaceIds.length === 0 &&
+			remoteScopeWorkspaceIds.length === 0)
 			? null
 			: JSON.stringify([
 					activityWindow,
 					selectedScope === "board_scope_all_projects" ? null : localScopeWorkspaceIds,
+					remoteScopeWorkspaceIds,
 				]);
 	const [entriesWithinExtendedActivityHorizon, setEntriesWithinExtendedActivityHorizon] = useState<{
 		requestKey: string;
@@ -527,11 +544,12 @@ export function useViewingSystemModel({
 				activityHorizon: activityWindow === "all_time" ? "all_time" : "last_30_days",
 				workspaceIds: selectedScope === "board_scope_all_projects" ? undefined : [...localScopeWorkspaceIds],
 				omitsEntriesWithinBroadcastActivityScope: true,
+				...(remoteScopeWorkspaceIds.length ? { remoteWorkspaceIds: remoteScopeWorkspaceIds } : {}),
 			})
 				.then((response) => {
 					if (fetchSequenceNumber !== latestExtendedActivityHorizonFetchSequenceNumberRef.current) return;
 					setEntriesWithinExtendedActivityHorizon({ requestKey, response });
-					setExtendedActivityHorizonFetchState(null);
+					setExtendedActivityHorizonFetchState(response.incomplete ? { requestKey, state: "failed" } : null);
 				})
 				.catch(() => {
 					if (fetchSequenceNumber !== latestExtendedActivityHorizonFetchSequenceNumberRef.current) return;
@@ -547,6 +565,7 @@ export function useViewingSystemModel({
 			extendedActivityHorizonRequestKey,
 			isActive,
 			localScopeWorkspaceIds,
+			remoteScopeWorkspaceIds,
 			selectedScope,
 		],
 	);
@@ -613,6 +632,7 @@ export function useViewingSystemModel({
 	const sectionsBeforeRecentWorktreeChangesFilter = useMemo(
 		() =>
 			groupViewingSystemEntries({
+				topicForEntry: topicMap.topicForEntry,
 				groupingMode,
 				entriesInProjects: selectViewingSystemEntriesWithinScopeAndActivityWindow({
 					entriesInProjects,
@@ -634,6 +654,7 @@ export function useViewingSystemModel({
 			displayNameByPeerKanbanInstanceId,
 			entriesInProjects,
 			excludedWorkspaceIds,
+			topicMap.topicForEntry,
 			groupingMode,
 			localPersistentKanbanInstanceId,
 			nowMs,
@@ -695,12 +716,22 @@ export function useViewingSystemModel({
 	]);
 	const [displayOrderLock, setDisplayOrderLock] = useState<ViewingSystemDisplayOrderLock | null>(null);
 	const activeDisplayOrderLockReasonsRef = useRef(new Set<ViewingSystemDisplayOrderLockReason>());
-	const sections = useMemo(
+	const lockedSections = useMemo(
 		() => applyViewingSystemDisplayOrderLock(liveSections, displayOrderLock, displayOrderConfigurationKey),
 		[liveSections, displayOrderLock, displayOrderConfigurationKey],
 	);
-	const latestSectionsRef = useRef(sections);
-	latestSectionsRef.current = sections;
+	const sections = lockedSections;
+	const collapsedTopicEntries = useMemo(() => {
+		const keys = new Set<string>();
+		for (const group of sections.find((s) => s.id === "topics")?.entryGroups ?? [])
+			if (topicMap.collapsed.has(group.id)) {
+				for (const row of group.entries)
+					keys.add(buildCrossProjectTaskSwitcherEntryKey(row.workspaceId, row.entry.taskId));
+			}
+		return keys;
+	}, [sections, topicMap.collapsed]);
+	const latestSectionsRef = useRef(lockedSections);
+	latestSectionsRef.current = lockedSections;
 	const captureDisplayOrderLock = useCallback(
 		(): ViewingSystemDisplayOrderLock => ({
 			configurationKey: displayOrderConfigurationKey,
@@ -717,10 +748,7 @@ export function useViewingSystemModel({
 			entryGroupIdByEntryKey: Object.fromEntries(
 				latestSectionsRef.current.flatMap((section) =>
 					(section.entryGroups ?? []).flatMap((group) =>
-						group.entries.map((entryInProject) => [
-							buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId),
-							group.id,
-						]),
+						group.entries.map((entryInProject) => [lockKey(section.id, entryInProject), group.id]),
 					),
 				),
 			),
@@ -818,6 +846,8 @@ export function useViewingSystemModel({
 	return {
 		selectedScope,
 		scopeWorkspaceIds,
+		collapsedTopicEntries,
+		topicMap: groupingMode === "topic_grouping" ? topicMap : undefined,
 		showsProjectName: scopeWorkspaceIds.length > 1,
 		scopeIdentity,
 		entriesInProjects,

@@ -344,7 +344,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		() =>
 			collectViewingSystemEntriesNeedingWorktreeGitMetadata(
 				sectionsAfterRecentWorktreeChangesFilter,
-				{ isSectionExpanded, showsAllPinnedEntries },
+				{ isSectionExpanded, showsAllPinnedEntries, collapsedTopicEntries: model.collapsedTopicEntries },
 				sectionBlockPresentation,
 				{
 					renderedRowCountBySectionId,
@@ -356,6 +356,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 			),
 		[
 			sectionsAfterRecentWorktreeChangesFilter,
+			model.collapsedTopicEntries,
 			sectionsBeforeRecentWorktreeChangesFilter,
 			isSectionExpanded,
 			showsAllPinnedEntries,

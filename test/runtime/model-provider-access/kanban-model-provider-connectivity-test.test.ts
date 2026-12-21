@@ -536,6 +536,7 @@ describe("testKanbanModelProviderConnection", () => {
 	const allPurposes = [
 		"task_name_suggestion",
 		"conversation_session_naming",
+		"task_topic_classification",
 		"task_project_assignment_analysis",
 		"task_lookup_candidate_recall",
 		"task_lookup_candidate_explanation",

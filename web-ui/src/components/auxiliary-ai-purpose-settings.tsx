@@ -28,6 +28,7 @@ function describeRouteProviderCredential(
 const purposeLabels = {
 	task_name_suggestion: "任务起名",
 	conversation_session_naming: "协作会话起名",
+	task_topic_classification: "任务话题",
 	task_project_assignment_analysis: "项目归属",
 	task_lookup_candidate_recall: "查卡 · 召回",
 	task_lookup_candidate_explanation: "查卡 · 解释",

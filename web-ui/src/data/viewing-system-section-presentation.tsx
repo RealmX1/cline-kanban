@@ -176,6 +176,12 @@ function stageSectionPresentation(
 }
 
 export const VIEWING_SYSTEM_SECTION_PRESENTATION: Record<ViewingSystemSectionId, ViewingSystemSectionPresentation> = {
+	topics: {
+		...stageSectionPresentation("话题", "in_progress"),
+		icon: <Activity size={13} className="text-accent" />,
+		rowsShowStageLabel: true,
+		emptyText: "当前筛选下没有任务",
+	},
 	pinned: {
 		title: "Pinned",
 		icon: <Pin size={13} className="text-accent" />,

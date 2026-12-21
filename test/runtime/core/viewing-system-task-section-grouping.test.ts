@@ -519,3 +519,29 @@ describe("Pinned 的 revisit 与 Initiative 分组", () => {
 		expect(pinned?.entryGroups?.[0]?.title).toContain("Unavailable initiative");
 	});
 });
+describe("按工作话题分组", () => {
+	it("跨阶段跨项目仅保留一个主行，Pinned 单独复制，未归组置底", () => {
+		const input = [
+			inProject("a", makeEntry("a", { pinnedToTaskPinboardAt: 1 })),
+			inProject("b", makeEntry("b", { columnId: "trash", lastConversationProgressObservation: progressAt(20) })),
+			inProject("b", makeEntry("c", { lastConversationProgressObservation: progressAt(30) })),
+			inProject("b", makeEntry("d", { lastConversationProgressObservation: progressAt(40) })),
+		];
+		const sections = groupViewingSystemEntries({
+			groupingMode: "topic_grouping",
+			nowMs: NOW_MS,
+			entriesInProjects: input,
+			activityHorizonMs: null,
+			timeOrderedSectionOrderingMode: "most_recent_conversation_progress_only",
+			topicForEntry: ({ entry }) =>
+				entry.taskId === "d" ? undefined : { id: entry.taskId === "c" ? "y" : "x", title: "工作线" },
+		});
+		expect(keysOf(sections, "topics")).toEqual(["b:c", "b:b", "a:a", "b:d"]);
+		expect(keysOf(sections, "pinned")).toEqual(["a:a"]);
+		expect(findViewingSystemSection(sections, "topics")?.entryGroups?.map((g) => g.id)).toEqual([
+			"y",
+			"x",
+			"unassigned",
+		]);
+	});
+});

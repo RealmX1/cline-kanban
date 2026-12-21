@@ -13,8 +13,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "ceb455e85a5e8cf6a38528830374c618466466cd5d56f73db5b57c9093a08cb7",
-		"compatibleChangeReason": "握手和项目目录新增可选的可视化读取能力。旧端可忽略，新端在缺省时不发送可视化查询。保留主线的可选设备用量字段与 Antigravity 采样状态，readLocal 缺省仍只读快照，原有读写与协议号不变。"
+		"shapeSha256": "34bf27d6bf68c5362b3e4daa13e8de480d69a018c92d8eb8dc3d38a43945a097",
+		"compatibleChangeReason": "话题握手能力 supportsTaskTopics 是可选字段。旧端忽略新增字段，新端仅在对端明确声明能力且已有双向参与授权时调用独立话题接口。既有读写协议保持兼容。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
