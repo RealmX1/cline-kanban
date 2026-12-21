@@ -11,6 +11,7 @@ window.__vite_plugin_react_preamble_installed__ = true;
 </script><script type="module">
 import React from '/node_modules/.vite/deps/react.js';
 import ReactDOMClient from '/node_modules/.vite/deps/react-dom_client.js';
+import { LocalDeploymentStatus } from '/src/components/local-deployment-status.tsx';
 import { TopBar } from '/src/components/top-bar.tsx';
 import { BugReportTriggerButton } from '/src/components/bug-report/bug-report-trigger-button.tsx';
 import { PostDeployVerificationController } from '/src/components/post-deploy-verification/post-deploy-verification-controller.tsx';
@@ -24,6 +25,8 @@ function Fixture() {
  const verification = usePostDeployVerification('isolated-browser-fixture');
  return h(TooltipProvider, null,
   h(TopBar, { openTargetOptions: [], selectedOpenTargetId:'vscode', onSelectOpenTarget() {}, onOpenWorkspace() {}, canOpenWorkspace:false, isOpeningWorkspace:false,
+   localDeploymentStatus:h(LocalDeploymentStatus, {projects:[{id:'another',gitRemoteOriginUrl:'https://github.com/RealmX1/cline-kanban.git'},{id:'fixture', gitRemoteOriginUrl:'https://github.com/RealmX1/cline-kanban.git'}]}),
+   shortcuts:[{label:"Run",command:"npm run dogfood",description:"构建并启动打包版"}], onRunShortcut(){}, workspaceHint:'example-workspace', runtimeHint:'test-runtime', onOpenSettings() {}, onToggleTaskLookupWorkbench() {},
    onToggleSidebar() {}, onBack() {}, workspacePath:'/fixture/cline-kanban', onOpenTaskSpotlightSearch() {}, onToggleTerminal() {},
    onToggleTaskChangesSidebar() {}, onToggleFindings() {}, onToggleBetweenBoardScopeAllProjectsAndSingleProjectScope() {},
    postDeployVerificationPendingCount:verification.pendingVerificationTaskCount, onOpenPostDeployVerification:()=>verification.setCollapsed(false),
@@ -73,14 +76,25 @@ async function mountIsolatedFixture(page: Page, historyOnly = false) {
 		return route.fulfill({
 			json: procedures.map((procedure) => ({
 				result: {
-					data: procedure.endsWith("getPostDeployVerificationWorkspaceOverview")
-						? overview
-						: {
-								status: "changed",
-								deploymentId: deploymentGroup.deploymentId,
-								contentVersion: "fixture-version",
-								deploymentGroup,
-							},
+					data: procedure.endsWith("getLocalDeploymentStatus")
+						? {
+								packageVersion: "0.1.68",
+								platformKey: "darwin-arm64-node22",
+								deployment:
+									route.request().headers()["x-kanban-workspace-id"] === "another"
+										? null
+										: { commit: "a".repeat(40), deployedAtIso: "2026-10-01T00:00:00.000Z" },
+								green: { commit: "b".repeat(40), verifiedAtIso: "2026-10-03T00:00:00.000Z" },
+								distance: { ahead: 0, behind: 12 },
+							}
+						: procedure.endsWith("getPostDeployVerificationWorkspaceOverview")
+							? overview
+							: {
+									status: "changed",
+									deploymentId: deploymentGroup.deploymentId,
+									contentVersion: "fixture-version",
+									deploymentGroup,
+								},
 				},
 			})),
 		});
@@ -101,6 +115,7 @@ for (const viewport of [
 		await page.setViewportSize(viewport);
 		await mountIsolatedFixture(page);
 		const verification = page.getByTestId("open-post-deploy-verification-button");
+		await expect(page.getByTestId("open-bug-report-button").locator("svg.lucide-bug.text-status-red")).toBeVisible();
 		await expect(verification.locator("svg.lucide-clipboard-check")).toBeVisible();
 		await expect(page.getByRole("button", { name: /配置提醒/ })).toHaveCount(0);
 		await page.screenshot({ path: test.info().outputPath(`top-bar-distinct-icons-${viewport.width}.png`) });
@@ -164,4 +179,61 @@ test("仅历史记录仍能从顶部唯一入口访问", async ({ page }) => {
 	await mountIsolatedFixture(page, true);
 	await page.getByTestId("open-post-deploy-verification-button").click();
 	await expect(page.getByLabel("折叠 Post-Deploy Verification 面板")).toBeVisible();
+});
+
+test("窄桌面顶栏可双向翻页，Tab 自动露出操作，部署信息不随操作滚动", async ({ page }) => {
+	await page.setViewportSize({ width: 800, height: 640 });
+	await mountIsolatedFixture(page);
+	const bar = page.locator(".kb-top-bar");
+	await expect(bar).toHaveCSS("height", "40px");
+	const status = page.getByRole("button", { name: /本机 Kanban 部署与 main 绿水位 · 落后 12/ });
+	await expect(status).toBeInViewport({ ratio: 1 });
+	const right = page.getByRole("button", { name: "向右查看顶栏操作" });
+	const left = page.getByRole("button", { name: "向左查看顶栏操作" });
+	await expect(left).toBeDisabled();
+	await bar.getByRole("button", { name: "Run", exact: true }).hover();
+	await expect(page.getByRole("tooltip")).toContainText("npm run dogfood");
+	await expect(page.getByRole("tooltip")).toContainText("Ctrl+C");
+	if (await left.isEnabled()) await left.click();
+	await right.click();
+	await expect(left).toBeEnabled();
+	const settings = page.getByTestId("open-settings-button");
+	await settings.focus();
+	await expect(settings).toBeInViewport({ ratio: 1 });
+	await left.click();
+	await page.getByRole("button", { name: "切换 AI 查卡工作台" }).focus();
+	await expect(page.getByRole("button", { name: "切换 AI 查卡工作台" })).toBeInViewport({ ratio: 1 });
+	await status.click();
+	await expect(page.getByLabel("本机部署详情")).toContainText("darwin-arm64-node22");
+	await expect(page.getByLabel("复制运行中的部署 SHA")).toContainText("a".repeat(40));
+	await expect(page.getByLabel("复制main 绿水位 SHA")).toContainText("b".repeat(40));
+	await page.keyboard.press("Escape");
+	await page.setViewportSize({ width: 1920, height: 800 });
+	await expect(right).toHaveCount(0);
+	await expect(settings).toBeInViewport({ ratio: 1 });
+	await expect(status).toContainText("aaaaaaa");
+});
+
+test("项目侧栏拉宽只剩 200px 时导航和操作都能在栏内滚动抵达", async ({ page }) => {
+	await page.setViewportSize({ width: 800, height: 640 });
+	await mountIsolatedFixture(page);
+	const bar = page.locator(".kb-top-bar");
+	await page.getByRole("button", { name: /本机 Kanban 部署与 main 绿水位 · 落后 12/ }).click();
+	await bar.evaluate((el) => {
+		el.style.width = "200px";
+		el.style.marginLeft = "600px";
+	});
+	const strip = bar.locator("[data-top-bar-scroll]");
+	await expect(strip.getByRole("button", { name: "Back to board" })).toBeVisible();
+	await expect(page.getByLabel("本机部署详情")).toBeVisible();
+	await page.keyboard.press("Escape");
+	await expect(page.getByRole("button", { name: "向右查看顶栏操作" })).toBeInViewport({ ratio: 1 });
+	const settings = page.getByTestId("open-settings-button");
+	await settings.focus();
+	await expect(settings).toBeInViewport({ ratio: 1 });
+	const back = bar.getByRole("button", { name: "Back to board" });
+	await back.focus();
+	await expect(back).toBeInViewport({ ratio: 1 });
+	await expect(bar).toHaveCSS("height", "40px");
+	expect(await bar.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
 });

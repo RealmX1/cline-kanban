@@ -239,7 +239,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			'[data-testid="top-bar-peer-instance-status-trigger"]',
 		) as HTMLButtonElement | null;
 		expect(trigger).not.toBeNull();
-		expect(trigger?.textContent).toContain("互联");
+		expect(trigger?.textContent).not.toContain("互联");
 
 		await act(async () => {
 			trigger?.click();

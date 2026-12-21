@@ -439,6 +439,11 @@ async function mountCardMetadataHarness(page: Page, queryString = "") {
 	page.on("pageerror", (error) => pageErrors.push(error.message));
 	// 所有请求都与真实运行时隔离；快照不可用场景也只验证真实兜底 UI。
 	await page.route("**/api/**", (route) => route.abort());
+	if (queryString.includes("corners")) {
+		await page.route("**/api/trpc/workUnit.getTaskCreatorCategories?*", (route) =>
+			route.fulfill({ json: { result: { data: ["human_user"] } } }),
+		);
+	}
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/isolated-task-card-layout*", (route) =>
 		route.fulfill({
@@ -484,7 +489,7 @@ for (const width of [1280, 768, 390, 360]) {
 			]) {
 				await expect(host.getByRole("button", { name: "部署覆盖：2/5 个已知提交" })).toBeVisible();
 				const creationTimePill = host.locator("[data-task-created-at-pill]:visible");
-				await expect(creationTimePill).toHaveText("1m");
+				await expect(creationTimePill).toHaveText("1.0m");
 				await expect(creationTimePill).toHaveAttribute("title", taskCreatedAtTooltipContent);
 				const creationTimeBox = await visibleBox(creationTimePill);
 				expect(creationTimeBox.x).toBeGreaterThanOrEqual(0);
@@ -553,8 +558,11 @@ for (const width of [1280, 768, 390, 360]) {
 			const initialUnreadDot = await visibleBox(unreadDot);
 			const initialRow = await visibleBox(row);
 			expect(Math.abs(initialMetadata.x - initialRow.x - 8)).toBeLessThan(1);
-			expect(initialRunningDot.x).toBeLessThan(initialRow.x);
-			expect(initialUnreadDot.x + initialUnreadDot.width).toBeGreaterThan(initialRow.x + initialRow.width);
+			expect(initialRunningDot.x + initialRunningDot.width).toBeCloseTo(initialRow.x + initialRow.width);
+			expect(
+				Math.abs(initialRunningDot.y + initialRunningDot.height - initialRow.y - initialRow.height),
+			).toBeLessThan(1);
+			expect(initialUnreadDot.x + initialUnreadDot.width).toBeCloseTo(initialRow.x + initialRow.width);
 
 			await row.hover({ position: { x: 45, y: 14 } });
 			await expect(row).toHaveAttribute(
@@ -564,7 +572,6 @@ for (const width of [1280, 768, 390, 360]) {
 			for (const [locator, before] of [
 				[title, initialTitle],
 				[metadata, initialMetadata],
-				[runningDot, initialRunningDot],
 				[unreadDot, initialUnreadDot],
 			] as const) {
 				const after = await visibleBox(locator);
@@ -572,6 +579,13 @@ for (const width of [1280, 768, 390, 360]) {
 				expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(1);
 				if (locator === metadata) expect(Math.abs(after.width - before.width)).toBeLessThanOrEqual(1);
 			}
+			const floatingCard = await visibleBox(
+				row.locator("[data-cross-project-task-switcher-hover-floating-card]:visible > div"),
+			);
+			const expandedRunningDot = await visibleBox(runningDot);
+			expect(
+				Math.abs(expandedRunningDot.y + expandedRunningDot.height - floatingCard.y - floatingCard.height),
+			).toBeLessThan(1);
 			for (let index = 0; index < metadataGroupSelectors.length; index++) {
 				const after = await visibleBox(row.locator(`${metadataGroupSelectors[index]}:visible`));
 				for (const dimension of ["x", "y", "width", "height"] as const)
@@ -646,7 +660,7 @@ for (const width of [1280, 768, 390, 360]) {
 			await page.getByRole("button", { name: "切换运行状态", exact: true }).click();
 			await expect(runningDot).toHaveCount(0);
 			await expect(unreadDot).toHaveCount(1);
-			await expect(row.locator("[data-task-created-at-pill]:visible")).toHaveText("1m");
+			await expect(row.locator("[data-task-created-at-pill]:visible")).toHaveText("1.0m");
 			await expect(row.locator("[data-task-created-at-pill]:visible")).toHaveAttribute(
 				"title",
 				taskCreatedAtTooltipContent,
@@ -674,7 +688,7 @@ for (const width of [1280, 768, 390, 360]) {
 				"data-cross-project-task-switcher-row-in-place-expansion-state",
 				"compact_row",
 			);
-			await expect(row.locator("[data-task-created-at-pill]:visible")).toHaveText("1m");
+			await expect(row.locator("[data-task-created-at-pill]:visible")).toHaveText("1.0m");
 			await row.getByRole("button", { name: /^打开任务：/ }).click({
 				position: { x: 10, y: 10 },
 			});
@@ -693,3 +707,83 @@ for (const width of [1280, 768, 390, 360]) {
 		});
 	}
 }
+
+test("卡片四角贴边、上下不越界，交换和关闭所有角标不影响卡片与相邻卡几何", async ({ page }) => {
+	await page.setViewportSize({ width: 800, height: 1300 });
+	const errors = await mountCardMetadataHarness(page, "corners&cardWidth=240");
+	const cards = page.locator("[data-cross-project-task-switcher-task-id], .kb-board-card-surface:visible");
+	await expect(cards).toHaveCount(3);
+	const geometry = () =>
+		cards.evaluateAll((elements) => elements.map((element) => element.getBoundingClientRect().toJSON()));
+	await expect(page.locator("[data-task-card-corner]:visible")).toHaveCount(12);
+	const before = await geometry();
+	for (const card of await cards.all()) {
+		const bounds = await visibleBox(card);
+		for (const [marker, corner] of [
+			["pinned", "topLeft"],
+			["manual", "bottomLeft"],
+			["running", "bottomRight"],
+			["unread_handoff", "topRight"],
+		]) {
+			const badge = card.locator(`[data-task-card-corner-status-indicator="${marker}"]:visible`);
+			await expect(badge).toHaveAttribute("data-task-card-corner", corner);
+			await expect(badge).toHaveCSS("pointer-events", "none");
+			const box = await visibleBox(badge);
+			expect(box.y).toBeGreaterThanOrEqual(bounds.y);
+			expect(box.y + box.height).toBeLessThanOrEqual(bounds.y + bounds.height);
+			expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+			expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+			const offset = corner.endsWith("Left") ? box.x - bounds.x : bounds.x + bounds.width - box.x - box.width;
+			expect(offset).toBeLessThanOrEqual(1);
+		}
+	}
+	await page.getByLabel("右上角标").selectOption("pinned");
+	await page.getByLabel("右下角标").selectOption("manual");
+	for (const host of await page.locator("[data-layout-host], [data-layout-host] .overflow-y-auto").all()) {
+		expect(await host.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
+	}
+	for (const badge of await page
+		.locator('[data-task-card-corner="topRight"]:visible, [data-task-card-corner="bottomRight"]:visible')
+		.all()) {
+		await expect(badge).toBeInViewport({ ratio: 1 });
+	}
+	await page.getByRole("button", { name: "恢复默认角标" }).click();
+	await page.getByLabel("左上角标").selectOption("manual");
+	await expect(page.getByLabel("左下角标")).toHaveValue("pinned");
+	for (const corner of ["左上", "右上", "左下", "右下"]) {
+		await page.getByLabel(`${corner}角标`).selectOption("off");
+	}
+	await expect(page.locator("[data-task-card-corner]:visible")).toHaveCount(0);
+	expect(await geometry()).toEqual(before);
+	await mountCardMetadataHarness(page, "corners&cardWidth=240");
+	await expect(page.getByLabel("左上角标")).toHaveValue("off");
+	await page.getByRole("button", { name: "恢复默认角标" }).click();
+	await expect(page.locator("[data-task-card-corner]:visible")).toHaveCount(12);
+	expect(errors).toEqual([]);
+});
+
+test("Backlog 精简行悬停及勾选时，复选框位于两枚左侧角标之间，不移动卡面", async ({ page }) => {
+	await page.setViewportSize({ width: 800, height: 1400 });
+	const errors = await mountCardMetadataHarness(page, "corners&backlog&cardWidth=220");
+	const row = page.locator("[data-cross-project-task-switcher-task-id]");
+	const checkbox = row.locator("[data-backlog-task-card-batch-start-selection]:visible");
+	const pin = row.locator('[data-task-card-corner="topLeft"]:visible');
+	const manual = row.locator('[data-task-card-corner="bottomLeft"]:visible');
+	await expect(manual).toBeVisible();
+	const before = await visibleBox(row);
+	await page.clock.install();
+	await page.clock.pauseAt(new Date(Date.now() + 1000));
+	await checkbox.hover();
+	await expect(checkbox).toHaveCSS("opacity", "1");
+	const box = await visibleBox(checkbox);
+	const top = await visibleBox(pin);
+	expect(box.y).toBeGreaterThanOrEqual(top.y + top.height);
+	expect(box.y + box.height).toBeLessThanOrEqual((await visibleBox(manual)).y);
+	await checkbox.check();
+	await page.mouse.move(0, 0);
+	await expect(checkbox).toBeChecked();
+	await expect(checkbox).toHaveCSS("opacity", "1");
+	expect(await visibleBox(checkbox)).toEqual(box);
+	expect(await visibleBox(row)).toEqual(before);
+	expect(errors).toEqual([]);
+});

@@ -4849,6 +4849,7 @@ export type RuntimeTaskContextQueryResponse = z.infer<typeof runtimeTaskContextQ
 export const runtimeProjectShortcutSchema = z.object({
 	label: z.string(),
 	command: z.string(),
+	description: z.string().optional(),
 	icon: z.string().optional(),
 });
 export type RuntimeProjectShortcut = z.infer<typeof runtimeProjectShortcutSchema>;
@@ -8044,6 +8045,16 @@ export type RuntimeConfirmAgentRaisedPendingUserDecisionAnswerHandledResponse = 
 //   Verified            = 某任务针对某次 Deployment 的 checklist 全部勾选（verifiedAt，非 fullyValidatedAt）
 // 定位键统一 (deploymentId, taskId)：同一 taskId 可同时存在于多个 Deployment 组。
 // ==========================================================================
+
+const deploymentCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+export const localDeploymentStatusSchema = z.object({
+	packageVersion: z.string(),
+	platformKey: z.string(),
+	deployment: z.object({ commit: deploymentCommitSchema, deployedAtIso: z.string() }).nullable(),
+	green: z.object({ commit: deploymentCommitSchema, verifiedAtIso: z.string() }).nullable(),
+	distance: z.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() }).nullable(),
+});
+export type LocalDeploymentStatusSnapshot = z.infer<typeof localDeploymentStatusSchema>;
 
 // ~/.cline/kanban/last-deployed-source-commit.json（plan 1a）。
 // deploymentId 由 `kanban deployment record` 生成的 uuid，是 post-deploy-verification-state

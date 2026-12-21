@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTerminalPanels } from "@/hooks/use-terminal-panels";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import { useTerminalConnectionReady } from "@/runtime/use-terminal-connection-ready";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import type { CardSelection } from "@/types";
 
@@ -25,6 +26,9 @@ vi.mock("@/terminal/terminal-geometry-registry", () => ({
 }));
 
 interface HookSnapshot {
+	prepareTerminalForShortcut: ReturnType<typeof useTerminalPanels>["prepareTerminalForShortcut"];
+	prepareWaitForConnection: ReturnType<typeof useTerminalConnectionReady>["prepareWaitForConnection"];
+	isHomeTerminalOpen: boolean;
 	collapseDetailTerminal: ReturnType<typeof useTerminalPanels>["collapseDetailTerminal"];
 	collapseHomeTerminal: ReturnType<typeof useTerminalPanels>["collapseHomeTerminal"];
 	detailTerminalPaneHeight: number | undefined;
@@ -99,6 +103,7 @@ function HookHarness({
 	onSnapshot: (snapshot: HookSnapshot) => void;
 	selectedCard: CardSelection | null;
 }): null {
+	const { prepareWaitForConnection } = useTerminalConnectionReady();
 	const result = useTerminalPanels({
 		currentProjectId: "project-1",
 		selectedCard,
@@ -110,6 +115,9 @@ function HookHarness({
 
 	useEffect(() => {
 		onSnapshot({
+			prepareTerminalForShortcut: result.prepareTerminalForShortcut,
+			prepareWaitForConnection,
+			isHomeTerminalOpen: result.isHomeTerminalOpen,
 			collapseDetailTerminal: result.collapseDetailTerminal,
 			collapseHomeTerminal: result.collapseHomeTerminal,
 			detailTerminalPaneHeight: result.detailTerminalPaneHeight,
@@ -123,6 +131,9 @@ function HookHarness({
 		});
 	}, [
 		onSnapshot,
+		result.prepareTerminalForShortcut,
+		prepareWaitForConnection,
+		result.isHomeTerminalOpen,
 		result.collapseDetailTerminal,
 		result.collapseHomeTerminal,
 		result.detailTerminalPaneHeight,
@@ -184,6 +195,7 @@ describe("useTerminalPanels", () => {
 	});
 
 	afterEach(() => {
+		vi.useRealTimers();
 		act(() => {
 			root.unmount();
 		});
@@ -194,6 +206,66 @@ describe("useTerminalPanels", () => {
 			(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
 				previousActEnvironment;
 		}
+	});
+
+	it.each(["首页", "详情"])("%s 快捷命令启动失败、连接超时或取消时撤回新开面板，保留已开面板", async (scope) => {
+		vi.useFakeTimers();
+		let snapshot!: HookSnapshot;
+		await act(async () =>
+			root.render(
+				<HookHarness
+					selectedCard={scope === "首页" ? null : createSelection("task-a")}
+					onSnapshot={(value) => {
+						snapshot = value;
+					}}
+				/>,
+			),
+		);
+		const isOpen = () => (scope === "首页" ? snapshot.isHomeTerminalOpen : snapshot.isDetailTerminalOpen);
+		const start = (controller: AbortController, ready = false) =>
+			snapshot.prepareTerminalForShortcut({
+				signal: controller.signal,
+				onConnecting: vi.fn(),
+				prepareWaitForTerminalConnectionReady: ready ? () => async () => true : snapshot.prepareWaitForConnection,
+			});
+		startShellSessionMutateMock.mockResolvedValueOnce({ ok: false, error: "启动失败" });
+		await act(async () => {
+			expect(await start(new AbortController())).toMatchObject({ ok: false, message: "启动失败" });
+		});
+		expect(isOpen()).toBe(false);
+		await act(async () => {
+			const noConnection = start(new AbortController());
+			await vi.advanceTimersByTimeAsync(2500);
+			expect(await noConnection).toMatchObject({ ok: false, message: expect.stringContaining("连接超时") });
+		});
+		expect(isOpen()).toBe(false);
+		let finish!: (value: { ok: boolean }) => void;
+		startShellSessionMutateMock.mockReturnValueOnce(
+			new Promise((resolve) => {
+				finish = resolve;
+			}),
+		);
+		const controller = new AbortController();
+		let pending!: ReturnType<typeof start>;
+		await act(async () => {
+			pending = start(controller);
+		});
+		expect(isOpen()).toBe(true);
+		act(() => controller.abort());
+		expect(isOpen()).toBe(false);
+		await act(async () => {
+			expect((await start(new AbortController(), true)).ok).toBe(true);
+		});
+		expect(isOpen()).toBe(true);
+		await act(async () => {
+			finish({ ok: false });
+			await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+		});
+		startShellSessionMutateMock.mockResolvedValueOnce({ ok: false, error: "复用失败" });
+		await act(async () => {
+			expect(await start(new AbortController())).toMatchObject({ ok: false, message: "复用失败" });
+		});
+		expect(isOpen()).toBe(true);
 	});
 
 	it("tracks detail terminal visibility per task selection", async () => {

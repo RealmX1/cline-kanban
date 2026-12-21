@@ -28,6 +28,11 @@ describe("terminal prompt heuristics", () => {
 		expect(hasLikelyShellPrompt(sanitized)).toBe(true);
 	});
 
+	it("过滤扩展 CSI 及跨数据块的参数字节", () => {
+		const text = appendTerminalHeuristicText("host\x1b[>4;", "2m % \x1b[<1u\x1b[=0;1u\x1b[?2004h");
+		expect(text).toBe("host % ");
+	});
+
 	it("keeps only the recent tail of heuristic text", () => {
 		const largePrefix = "x".repeat(5000);
 		const buffer = appendTerminalHeuristicText(largePrefix, "PS C:\\repo> ");

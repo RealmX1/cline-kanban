@@ -29,13 +29,13 @@ import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-vis
 import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
 import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { FocusViewCrossProjectTaskOpenInTransitShell } from "@/components/detail-panels/focus-view-cross-project-task-open-in-transit-shell";
-import { TaskEstimatedCostWindowSelectorPopover } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import { FindingsView } from "@/components/findings/findings-view";
 import { GitHistoryView } from "@/components/git-history-view";
 import {
 	KanbanInstanceDeviceLabelProvider,
 	useLocalKanbanInstanceDisplayName,
 } from "@/components/kanban-instance-device-label";
+import { LocalDeploymentStatus } from "@/components/local-deployment-status";
 import { MainlineTestTrainWarningBanner } from "@/components/mainline-test-train-warning-banner";
 import {
 	type NonModalFloatingFormWindowHost,
@@ -1402,9 +1402,17 @@ export default function App(): ReactElement {
 		taskChatMessagesByTaskId,
 		isHomeSidebarAgentSectionCurrentlyVisible,
 	});
-	const { runningShortcutLabel, handleSelectShortcutLabel, handleRunShortcut, handleCreateShortcut } =
+	const { runningShortcutStage, handleSelectShortcutLabel, handleRunShortcut, handleCreateShortcut } =
 		useShortcutActions({
 			currentProjectId: projectRuntimeWorkspaceId,
+			selectedTaskId: selectedCard?.card.id,
+			reopenTerminal: selectedCard
+				? isDetailTerminalOpen
+					? undefined
+					: handleToggleDetailTerminal
+				: isHomeTerminalOpen
+					? undefined
+					: handleToggleHomeTerminal,
 			selectedShortcutLabel: runtimeProjectConfig?.selectedShortcutLabel,
 			shortcuts,
 			refreshRuntimeProjectConfig,
@@ -2384,11 +2392,9 @@ export default function App(): ReactElement {
 					>
 						<TopBar
 							workspaceId={projectRuntimeWorkspaceId}
+							localDeploymentStatus={<LocalDeploymentStatus projects={projects} />}
 							dailyWorkProgressSummaryControl={
-								<div className="inline-flex items-center gap-0.5">
-									<DailyWorkProgressSummaryButton progress={dailyWorkProgressStatistics} />
-									<TaskEstimatedCostWindowSelectorPopover />
-								</div>
+								<DailyWorkProgressSummaryButton progress={dailyWorkProgressStatistics} />
 							}
 							onOpenPermanentlyDeletedTaskHistory={
 								!isFocusViewChromeShown || mobileFocusViewControls.isEnabled
@@ -2483,7 +2489,7 @@ export default function App(): ReactElement {
 							shortcuts={shortcuts}
 							selectedShortcutLabel={selectedShortcutLabel}
 							onSelectShortcutLabel={handleSelectShortcutLabel}
-							runningShortcutLabel={runningShortcutLabel}
+							runningShortcutStage={runningShortcutStage}
 							onRunShortcut={handleRunShortcut}
 							onCreateFirstShortcut={projectRuntimeWorkspaceId ? handleCreateShortcut : undefined}
 							openTargetOptions={openTargetOptions}

@@ -2,11 +2,13 @@
   "shortcuts": [
     {
       "label": "Run",
+      "description": "构建当前工作区并启动打包版 Kanban，用于验证实际运行效果。",
       "command": "npm run dogfood",
       "icon": "play"
     },
     {
       "label": "Dev (full stack)",
+      "description": "启动 Kanban 运行时与 Vite 开发服务器，支持源码监听和页面热更新。缺少依赖时会自动安装。",
       "command": "node scripts/dev-full.mjs",
       "icon": "play"
     }

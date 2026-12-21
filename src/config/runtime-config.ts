@@ -274,6 +274,7 @@ function normalizeShortcut(shortcut: RuntimeProjectShortcut): RuntimeProjectShor
 
 	const label = typeof shortcut.label === "string" ? shortcut.label.trim() : "";
 	const command = typeof shortcut.command === "string" ? shortcut.command.trim() : "";
+	const description = typeof shortcut.description === "string" ? shortcut.description.trim() : "";
 	const icon = typeof shortcut.icon === "string" ? shortcut.icon.trim() : "";
 
 	if (!label || !command) {
@@ -283,6 +284,7 @@ function normalizeShortcut(shortcut: RuntimeProjectShortcut): RuntimeProjectShor
 	return {
 		label,
 		command,
+		...(description ? { description } : {}),
 		icon: icon || undefined,
 	};
 }

@@ -3,10 +3,12 @@ import type { TerminalScrollbackTranscriptLogicalLine } from "@/terminal/termina
 export interface TerminalController {
 	input: (text: string) => boolean;
 	paste: (text: string) => boolean;
-	waitForLikelyPrompt?: (timeoutMs: number) => Promise<boolean>;
+	isReadyForInput?: () => boolean;
+	waitForLikelyPrompt?: (timeoutMs: number, acceptCurrentPrompt?: boolean) => Promise<boolean>;
 	readScrollbackTranscript?: () => TerminalScrollbackTranscriptLogicalLine[];
 	hasScrollbackTranscriptContent?: () => boolean;
 	scrollToLatest?: () => void;
+	focus?: () => void;
 	scrollByMouseWheelLines?: (lineDelta: number) => boolean;
 }
 
@@ -16,12 +18,16 @@ export function getTerminalController(taskId: string): TerminalController | null
 	return controllersByTaskId.get(taskId) ?? null;
 }
 
-export async function waitForTerminalLikelyPrompt(taskId: string, timeoutMs: number): Promise<boolean> {
+export async function waitForTerminalLikelyPrompt(
+	taskId: string,
+	timeoutMs: number,
+	acceptCurrentPrompt = false,
+): Promise<boolean> {
 	const controller = getTerminalController(taskId);
 	if (!controller?.waitForLikelyPrompt) {
 		return false;
 	}
-	return await controller.waitForLikelyPrompt(timeoutMs);
+	return await controller.waitForLikelyPrompt(timeoutMs, acceptCurrentPrompt);
 }
 
 /**

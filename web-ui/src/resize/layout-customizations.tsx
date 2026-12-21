@@ -1,6 +1,11 @@
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { showAppToast } from "@/components/app-toaster";
+import {
+	DEFAULT_CARD_CORNER_LAYOUT,
+	TaskCardCornerLayoutContext,
+	useTaskCardCornerLayoutState,
+} from "@/resize/task-card-corner-layout";
 import { resetLayoutCustomizationLocalStorageItems } from "@/storage/local-storage-store";
 
 interface LayoutCustomizationsContextValue {
@@ -20,9 +25,11 @@ export function LayoutCustomizationsProvider({
 	onResetSidebarVisibilityLayoutCustomizations?: () => void;
 }): React.ReactElement {
 	const [layoutResetNonce, setLayoutResetNonce] = useState(0);
+	const corners = useTaskCardCornerLayoutState();
 
 	const resetLayoutCustomizations = useCallback(() => {
 		resetLayoutCustomizationLocalStorageItems();
+		corners.setLayout(DEFAULT_CARD_CORNER_LAYOUT);
 		onResetBottomTerminalLayoutCustomizations();
 		onResetSidebarVisibilityLayoutCustomizations?.();
 		setLayoutResetNonce((current) => current + 1);
@@ -34,7 +41,7 @@ export function LayoutCustomizationsProvider({
 			},
 			"layout-reset",
 		);
-	}, [onResetBottomTerminalLayoutCustomizations, onResetSidebarVisibilityLayoutCustomizations]);
+	}, [corners.setLayout, onResetBottomTerminalLayoutCustomizations, onResetSidebarVisibilityLayoutCustomizations]);
 
 	const value = useMemo(
 		() => ({
@@ -44,7 +51,11 @@ export function LayoutCustomizationsProvider({
 		[layoutResetNonce, resetLayoutCustomizations],
 	);
 
-	return <LayoutCustomizationsContext.Provider value={value}>{children}</LayoutCustomizationsContext.Provider>;
+	return (
+		<LayoutCustomizationsContext.Provider value={value}>
+			<TaskCardCornerLayoutContext.Provider value={corners}>{children}</TaskCardCornerLayoutContext.Provider>
+		</LayoutCustomizationsContext.Provider>
+	);
 }
 
 export function useLayoutCustomizations(): LayoutCustomizationsContextValue {

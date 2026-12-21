@@ -35,7 +35,10 @@ import {
 } from "../inter-work-unit-relation-ledger/permanently-deleted-task-history";
 import type { RecordedInterWorkUnitRelationProjectionState } from "../inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events";
 import type { RecordedInterWorkUnitRelationProjectionReader } from "../inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-kept-caught-up-with-ledger";
-import { assembleTaskCreationOriginOfKanbanBoardCardIdentity } from "../inter-work-unit-relation-ledger/task-creation-origin-projection";
+import {
+	assembleTaskCreationOriginOfKanbanBoardCardIdentity,
+	findKanbanBoardCardIdentityForTaskCreationOrigin,
+} from "../inter-work-unit-relation-ledger/task-creation-origin-projection";
 import {
 	assembleRecordedRelationNeighborhoodSummaryOfWorkUnit,
 	buildKanbanBoardCardIdentityResolutionCandidates,
@@ -278,6 +281,21 @@ export function createWorkUnitRelationReadApi(
 	return {
 		getTaskCreationOrigin: (workspaceScope, input) =>
 			readTaskCreationOriginWithoutFailing(deps, workspaceScope, input),
+		getTaskCreatorCategories: ({ workspaceId }, { tasks }) =>
+			readProjectionTranslatingLedgerUnavailability(deps, ({ projectionState }) =>
+				tasks.map(({ taskId, createdAt }) => {
+					const identity = findKanbanBoardCardIdentityForTaskCreationOrigin(projectionState, {
+						workUnitType: "kanban_board_card",
+						workspaceId,
+						taskId,
+						taskIncarnationCreatedAtEpochMs: createdAt,
+					});
+					const origin = assembleTaskCreationOriginOfKanbanBoardCardIdentity(projectionState, identity, {
+						localKanbanInstance: null,
+					});
+					return origin.recordState === "recorded" ? (origin.creator?.creatorCategory ?? null) : null;
+				}),
+			),
 		getDirectlyRelatedTaskPreviewPage: async (input) => {
 			const lookupKanbanInstanceDisplayName = buildKanbanInstanceDisplayNameLookup(
 				await readKanbanInstanceIdentitiesWithoutFailing(deps),

@@ -1,5 +1,5 @@
 import type { TaskMessageDraftKey } from "@runtime-contract";
-import { act, type ReactElement } from "react";
+import { act, type ReactElement, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
@@ -64,7 +64,41 @@ describe("任务页长消息输入栏", () => {
 		return event;
 	};
 
-	it("默认收起；写过的内容收起后仍能看到；Esc 只收起输入栏", async () => {
+	it("浮层每次进卡展开但不抢焦点，收起保留草稿，点击恢复才聚焦", async () => {
+		const target = createTarget();
+		function Overlay() {
+			const [isExpanded, onExpandedChange] = useState(true);
+			return (
+				<TaskMessageComposer
+					target={target}
+					isAgentTurnRunning
+					terminalOverlay={{ isExpanded, onExpandedChange }}
+				/>
+			);
+		}
+		await render(<Overlay key="first" />);
+		expect(textarea()).not.toBeNull();
+		expect(document.activeElement).not.toBe(textarea());
+		await type("写到一半");
+		await act(async () => findButton("收起输入栏")?.click());
+		expect(textarea()).toBeNull();
+		await render(<Overlay key="first" />);
+		expect(textarea()).toBeNull();
+		await expand();
+		expect(document.activeElement).toBe(textarea());
+		expect(textarea()?.value).toBe("写到一半");
+		await press({ key: "Escape", isComposing: true });
+		expect(textarea()).not.toBeNull();
+		await press({ key: "Escape" });
+		expect(textarea()).toBeNull();
+		await render(<Overlay key="second" />);
+		expect(textarea()?.value).toBe("写到一半");
+		const send = vi.spyOn(taskMessageDraftDelivery, "send").mockReturnValue(true);
+		await act(async () => findButton("本轮结束后发")?.click());
+		expect(send).toHaveBeenCalledExactlyOnceWith(expect.anything(), "after_agent_turn");
+	});
+
+	it("行内入口默认收起；写过的内容收起后仍能看到；Esc 只收起输入栏", async () => {
 		const target = createTarget();
 		await render(<TaskMessageComposer target={target} isAgentTurnRunning={false} />);
 		expect(textarea()).toBeNull();

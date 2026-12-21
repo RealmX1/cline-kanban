@@ -61,6 +61,7 @@ export function TaskActivityElapsedTimePills({
 				)
 			: describeSingleTaskConversationSessionTimeMetadata(task, nowMs, {
 					hideHandoff: hideFallbackSingleSessionHandoff,
+					fractionDigits: 1,
 				});
 	return (
 		<span className="inline-flex max-w-full flex-wrap items-center gap-1.5 text-[10px] leading-none text-text-secondary">
@@ -71,7 +72,7 @@ export function TaskActivityElapsedTimePills({
 					className="pointer-events-auto inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap"
 				>
 					<Clock size={10} className="shrink-0" />
-					{formatCompactElapsedSince(task.createdAt, nowMs)}
+					{formatCompactElapsedSince(task.createdAt, nowMs, 1)}
 				</span>
 			</Tooltip>
 			<Tooltip content={<span className="whitespace-pre-line">{description}</span>}>
@@ -86,7 +87,7 @@ export function TaskActivityElapsedTimePills({
 					data-aggregated-progress-source-role={aggregatedActivity?.sourceRole}
 				>
 					<MessagesSquare size={10} className="shrink-0" />
-					{activity ? formatCompactElapsedSince(activity.observedAtMs, nowMs) : "活动未知"}
+					{activity ? formatCompactElapsedSince(activity.observedAtMs, nowMs, 1) : "活动未知"}
 				</span>
 			</Tooltip>
 		</span>
