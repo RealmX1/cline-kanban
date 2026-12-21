@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import {
 	appendFileSync,
 	chmodSync,
@@ -9,7 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -69,6 +70,9 @@ import {
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { nodeScriptHeader } from "../../utilities/node-script-header";
+
+// 仅让测试能观察实际创建的目录 watcher，不替换文件系统行为。
+vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
 
 vi.mock("../../../src/diagnostics/task-session-start-diagnostics-logger", async (importOriginal) => ({
 	...(await importOriginal<typeof TaskSessionStartDiagnosticsModule>()),
@@ -1731,9 +1735,32 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				return true;
 			},
 		});
+		const watch = vi.spyOn(fs, "watch");
 		try {
 			await activityObserver.observeTaskSessionSummary("ws-f09", liveWatchedSummary, () => liveWatchedSummary);
+			// F09 只验证目录监听。隔离转录仅此一个观察器，移除低频 stat 兜底，避免等待期间
+			// 它先接受输入并关闭原 watcher。生产环境 15 秒兜底的恢复另有专门用例。
+			fs.unwatchFile(watchedTranscriptPath);
+			// macOS 的 watch 返回时原生监听不一定就绪。先用无关文件确认同一 watcher 能收到通知。
+			const directory = dirname(watchedTranscriptPath);
+			const watcher = watch.mock.results[watch.mock.calls.findIndex(([path]) => path === directory)];
+			if (watcher?.type !== "return") throw new Error("未挂载 Antigravity 转录监听");
+			const marker = "listener-readiness-probe.txt";
+			let ready = false;
+			let transcriptNotified = false;
+			watcher.value.on("change", (_event, filename) => {
+				if (filename?.toString() === marker) ready = true;
+				if (filename?.toString() === basename(watchedTranscriptPath)) transcriptNotified = true;
+			});
+			await vi.waitFor(
+				() => {
+					if (!ready) appendFileSync(join(directory, marker), ".");
+					expect(ready).toBe(true);
+				},
+				{ timeout: 25_000, interval: 500 },
+			);
 			expect(observedAcceptedPrompts).toEqual([]);
+			transcriptNotified = false;
 			observerNowMs = baseTimeMs + 10_500;
 			appendFileSync(
 				watchedTranscriptPath,
@@ -1747,11 +1774,16 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				})}\n`,
 				"utf8",
 			);
-			// macOS 目录通知可能晚于 3 秒。仍要求在 15 秒元数据兜底前由真实监听自动接受，不能主动补读。
-			await vi.waitFor(() => expect(observedAcceptedPrompts).toContain("文件监听唤醒捕获的新输入"), {
-				timeout: 10_000,
-			});
+			// 同时要求实际转录事件和接受回调，不手动补读。
+			await vi.waitFor(
+				() => {
+					expect(transcriptNotified).toBe(true);
+					expect(observedAcceptedPrompts).toContain("文件监听唤醒捕获的新输入");
+				},
+				{ timeout: 25_000 },
+			);
 		} finally {
+			watch.mockRestore();
 			activityObserver.dispose();
 		}
 
@@ -1818,7 +1850,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		} finally {
 			progressObserver.dispose();
 		}
-	}, 25_000);
+	}, 65_000);
 
 	it("支持 Peer 会话原生 ACP 复刻、beforeAgentProcessLaunch 前置门控、spawn 即刻盖章、就绪前崩溃续投首条消息与打开失败保留子 ID", async (context) => {
 		const home = createIsolatedHome();
