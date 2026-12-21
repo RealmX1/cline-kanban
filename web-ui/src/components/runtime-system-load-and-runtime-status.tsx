@@ -48,6 +48,7 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 					size="sm"
 					icon={<Activity size={16} aria-hidden="true" />}
 					aria-label="查看系统负载与运行状态"
+					title="系统负载与运行状态"
 					data-verification-anchor="runtime-system-load-and-runtime-status"
 					className={cn(
 						"shrink-0 tabular-nums",
@@ -56,8 +57,8 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 					)}
 				>
 					{!isMobile ? (
-						<span className="whitespace-nowrap">
-							系统<span className="hidden xl:inline"> · CPU {cpu}</span>
+						<span className="hidden whitespace-nowrap xl:inline">
+							<span>CPU {cpu}</span>
 							<span className="hidden 2xl:inline"> · 内存 {memory}</span>
 							{isStale ? " · 数据已过期" : ""}
 						</span>

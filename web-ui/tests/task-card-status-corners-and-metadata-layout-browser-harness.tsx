@@ -1,9 +1,12 @@
 import { useRef, useState } from "react";
+import { BacklogTaskCardBatchStartSelectionProvider } from "../src/components/backlog-task-card-batch-start-selection";
 import { createRoot } from "react-dom/client";
 import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { CrossProjectRecentlyActiveTaskSwitcherTaskRow } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-task-row";
 import { CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { KanbanInstanceDeviceLabelProvider } from "../src/components/kanban-instance-device-label";
+import { TaskCardCornerLayoutSettings } from "../src/components/task-card-corner-layout-settings";
+import { LayoutCustomizationsProvider } from "../src/resize/layout-customizations";
 import { TaskCardBody } from "../src/components/task-card-body";
 import { TaskCardBodyVisualDensityProvider } from "../src/components/task-card-body-visual-density-context";
 import { TooltipProvider } from "../src/components/ui/tooltip";
@@ -21,6 +24,7 @@ import "../src/styles/globals.css";
 
 const nowMs = Date.now();
 const layoutParameters = new URLSearchParams(location.search);
+const withCorners = layoutParameters.has("corners");
 const cardWidth = Number(layoutParameters.get("cardWidth") ?? 280);
 const usesLargeStatistics = layoutParameters.has("largeStatistics");
 const promptCacheWarmthEstimate = layoutParameters.has("compactedContext") ? {
@@ -102,6 +106,7 @@ setTaskWorkspaceSnapshot({
 });
 
 function Harness() {
+	const [selected, setSelected] = useState(false);
 	const [isRunning, setIsRunning] = useState(true);
 	const [hasUnread, setHasUnread] = useState(true);
 	const [isKeptExpanded, setIsKeptExpanded] = useState(false);
@@ -112,6 +117,7 @@ function Harness() {
 	const hover = useCrossProjectTaskSwitcherRowHoverExpansionInPlace({ panelScrollContainerRef: panelRef });
 	const card: BoardCard = {
 		id: "layout-task",
+		pinnedToTaskPinboardAt: withCorners ? nowMs : undefined,
 		title: hasLongMetadata ? "很长的任务标题：展开后最多显示三行，并且所有元信息始终保持在标题上方，标题仅向下增加内容，无需重新阅读 Project、base branch、dirty 与时间药丸" : "统一布局的任务标题",
 		prompt: "隔离的卡片布局验证",
 		agentId: "codex",
@@ -167,7 +173,7 @@ function Harness() {
 		lastOpenedByUserAt: null,
 		isParkedAwaitingDispatchedBackgroundWork: false,
 		lastSubstantiveOutputAt: nowMs,
-		pinnedToTaskPinboardAt: null,
+		pinnedToTaskPinboardAt: card.pinnedToTaskPinboardAt ?? null,
 		taskPinboardPinReason: null,
 		agentResponseGenerationStopped: null,
 		lastConversationProgressObservation: null,
@@ -191,6 +197,14 @@ function Harness() {
 	};
 	return (
 		<TooltipProvider>
+		<BacklogTaskCardBatchStartSelectionProvider value={withCorners && isBacklogTask ? {
+			selectableTaskCardKeys: new Set([`${activeWorkspaceId}:layout-task`]),
+			selectedTaskCardKeys: new Set(selected ? [`${activeWorkspaceId}:layout-task`] : []),
+			toggleTaskCardSelection: () => setSelected((current) => !current),
+			clearSelection: () => setSelected(false),
+			selectedTaskCardGroups: [],
+			requestStartSelectedTaskCards: () => {},
+		} : null}>
 			<KanbanInstanceDeviceLabelProvider projects={harnessProjects}>
 				<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
 					value={{
@@ -222,6 +236,7 @@ function Harness() {
 					}}
 				>
 					<div className="min-h-screen bg-surface-0 p-6 text-text-primary">
+						{withCorners ? <TaskCardCornerLayoutSettings /> : null}
 						<div className="mb-8 flex flex-wrap gap-4">
 							<button type="button" onClick={() => setIsRunning((value) => !value)}>
 								切换运行状态
@@ -276,10 +291,10 @@ function Harness() {
 								模拟部署回滚
 							</button>
 						</div>
-						<div className="flex flex-wrap items-start gap-8">
-							<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="all-projects">
+						<div className={withCorners ? "flex flex-col items-start" : "flex flex-wrap items-start gap-8"}>
+							<section className={withCorners ? "overflow-y-auto" : undefined} style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="all-projects">
 								<h2 className="mb-6">All Projects</h2>
-								<div ref={panelRef} className="relative p-2" {...hover.panelPointerHandlers}>
+								<div ref={panelRef} className={withCorners ? "relative overflow-y-auto px-0.5" : "relative p-2"} {...hover.panelPointerHandlers}>
 									<CrossProjectRecentlyActiveTaskSwitcherTaskRow
 										entryInProject={entryInProject}
 										sectionId="remaining"
@@ -328,7 +343,7 @@ function Harness() {
 									/>
 								</div>
 							</section>
-							<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="focused-copy">
+							<section className={withCorners ? "overflow-y-auto" : undefined} style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="focused-copy">
 								<h2 className="mb-6">Focus View 焦点副本</h2>
 								<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
 									<TaskCardBody
@@ -341,7 +356,7 @@ function Harness() {
 									/>
 								</TaskCardBodyVisualDensityProvider>
 							</section>
-							<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="standard-board">
+							<section className={withCorners ? "overflow-y-auto" : undefined} style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="standard-board">
 								<h2 className="mb-6">标准卡片</h2>
 								<TaskCardBody
 									card={card}
@@ -357,10 +372,11 @@ function Harness() {
 					</div>
 				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
 			</KanbanInstanceDeviceLabelProvider>
+		</BacklogTaskCardBatchStartSelectionProvider>
 		</TooltipProvider>
 	);
 }
 
 const mountElement = document.createElement("div");
 document.body.appendChild(mountElement);
-createRoot(mountElement).render(<Harness />);
+createRoot(mountElement).render(<LayoutCustomizationsProvider onResetBottomTerminalLayoutCustomizations={() => {}}><Harness /></LayoutCustomizationsProvider>);

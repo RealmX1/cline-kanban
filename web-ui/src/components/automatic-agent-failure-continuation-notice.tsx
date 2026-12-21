@@ -44,7 +44,7 @@ export function AutomaticAgentFailureContinuationNotice({
 			className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-secondary"
 			data-automatic-agent-failure-continuation={recovery.phase}
 		>
-			<span className="min-w-0 break-words">{describeAutomaticAgentFailureContinuation(recovery, nowMs)}</span>
+			<span className="min-w-0 break-words">{describeAutomaticAgentFailureContinuation(recovery, nowMs, 1)}</span>
 			<Button
 				size="xs"
 				variant="ghost"

@@ -141,6 +141,9 @@ it.skipIf(!packagedCliPath)(
 			});
 			await desktop.goto(taskUrl(workspaceId, "aaaa1"));
 			await composer(desktop).waitFor();
+			expect(await composer(desktop).getAttribute("data-expanded")).toBe("true");
+			measurements.expandedHeightPx = (await composer(desktop).boundingBox())?.height;
+			await composer(desktop).getByRole("button", { name: "收起输入栏" }).click();
 			expect(await composer(desktop).getAttribute("data-expanded")).toBe("false");
 			measurements.collapsedHeightPx = (await composer(desktop).boundingBox())?.height;
 
@@ -186,7 +189,7 @@ it.skipIf(!packagedCliPath)(
 			await desktopContext.setOffline(false);
 			await expect.poll(() => serverText("aaaa1"), { timeout: 30_000 }).toBe("断网之前写的。断网时接着写的。");
 			await desktop.reload();
-			await composer(desktop).getByText("断网之前写的。断网时接着写的。").waitFor();
+			await expect.poll(() => editor(desktop).inputValue()).toBe("断网之前写的。断网时接着写的。");
 
 			// 切到另一张卡（另一个项目）：那张卡是空的；回来仍在。
 			await desktop.goto(taskUrl(otherWorkspaceId, "bbbb2"));
@@ -197,7 +200,7 @@ it.skipIf(!packagedCliPath)(
 			await desktop.getByTestId("task-message-recovery-menu-trigger").first().click();
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-recovery-menu.png") });
 			await desktop.getByTestId("task-message-recovery-menu").getByText("整理发布说明").click();
-			await composer(desktop).getByText("断网之前写的。断网时接着写的。").waitFor();
+			await expect.poll(() => editor(desktop).inputValue()).toBe("断网之前写的。断网时接着写的。");
 
 			// 手机是另一台设备：看到同一份草稿，接着写，电脑随后也能看到。
 			const { page: mobile } = await openDevice({
@@ -207,13 +210,13 @@ it.skipIf(!packagedCliPath)(
 				isMobile: true,
 			});
 			await mobile.goto(taskUrl(workspaceId, "aaaa1"));
-			await composer(mobile).getByText("断网之前写的。断网时接着写的。").waitFor();
+			await expect.poll(() => editor(mobile).inputValue()).toBe("断网之前写的。断网时接着写的。");
 			await expandComposer(mobile);
 			await editor(mobile).fill("断网之前写的。断网时接着写的。手机上补了一句。");
 			await expect.poll(() => serverText("aaaa1")).toContain("手机上补了一句");
 			await mobile.screenshot({ path: join(evidenceDirectory, "mobile-composer.png") });
 			await desktop.evaluate("window.dispatchEvent(new Event('focus'))");
-			await composer(desktop).getByText("手机上补了一句").waitFor();
+			await expect.poll(() => editor(desktop).inputValue()).toContain("手机上补了一句");
 
 			// 两边同时改：都保留，选择后才写入。
 			await expandComposer(desktop);
@@ -263,7 +266,7 @@ it.skipIf(!packagedCliPath)(
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-terminal-occupied.png") });
 			// 运行时最多等终端框约 75 秒，到点如实判为没写入。
 			await expect.poll(() => editor(desktop).inputValue(), { timeout: 120_000 }).toBe("来自输入栏的消息");
-			await composer(desktop).getByText("为避免混在一起没有写入").waitFor();
+			await composer(desktop).getByRole("status").filter({ hasText: "消息没有写入" }).waitFor();
 			await desktop.screenshot({ path: join(evidenceDirectory, "desktop-returned-to-draft.png") });
 			expect(timesReceived(projectPath, "来自输入栏的消息")).toBe(0);
 			await writeToTerminal("\x03");

@@ -8,6 +8,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const args = process.argv.slice(2);
+if (args[0] === "agents" && args.includes("--json")) {
+	process.stdout.write("[]\n");
+	process.exit(0);
+}
 if (args.includes("--version") || !process.env.KANBAN_TASK_CONVERSATION_SESSION_ID) {
 	process.stdout.write("2.1.200 (Claude Code)\n");
 	process.exit(0);
@@ -53,13 +57,16 @@ const appendTranscript = (role, text) =>
 		})}\n`,
 	);
 
-const boundary = "\u2500".repeat(60);
 const history = ["Claude Code（合成）", `会话 ${sessionId.slice(0, 8)}${args.includes("--resume") ? " · 已续接" : ""}`];
 let composition = "";
-const redraw = () =>
+const redraw = () => {
+	// 下边框不换行，回上一行才是提示符。按当前 PTY 宽度画框，避免折行改变光标位置。
+	const boundary = "\u2500".repeat(Math.max(1, Math.min(60, (process.stdout.columns || 80) - 1)));
 	process.stdout.write(
-		`\x1b[2J\x1b[H${[...history.slice(-14), "", boundary, `\u276f\u00a0${composition}`, boundary].join("\r\n")}\x1b[2A\r\x1b[${composition.length + 2}C`,
+		`\x1b[2J\x1b[H${[...history.slice(-14), "", boundary, `\u276f\u00a0${composition}`, boundary].join("\r\n")}\x1b[1A\r\x1b[${composition.length + 2}C`,
 	);
+};
+process.stdout.on("resize", redraw);
 const submit = (text) => {
 	composition = "";
 	if (!text.trim()) return redraw();

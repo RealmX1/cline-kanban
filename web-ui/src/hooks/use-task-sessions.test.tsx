@@ -200,6 +200,29 @@ describe("useTaskSessions", () => {
 		},
 	);
 
+	it("快捷命令的终端输入失败不向运行时回落发送", async () => {
+		let snapshot!: HookSnapshot;
+		await act(async () =>
+			root.render(
+				<HookHarness
+					onSnapshot={(value) => {
+						snapshot = value;
+					}}
+				/>,
+			),
+		);
+		const unregister = registerTerminalController("task-1", { input: () => false, paste: () => false });
+		try {
+			const result = await snapshot.sendTaskSessionInput("task-1", "npm start", {
+				requireTerminalInputSuccess: true,
+			});
+			expect(result.ok).toBe(false);
+			expect(sendTaskSessionInputMutateMock).not.toHaveBeenCalled();
+		} finally {
+			unregister();
+		}
+	});
+
 	it("后台程序化粘贴在未挂载终端时仍由运行时投递", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
 		await act(async () => {

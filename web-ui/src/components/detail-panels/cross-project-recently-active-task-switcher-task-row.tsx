@@ -181,11 +181,11 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			)
 		: null;
 	const revisitLastAttentionText = revisitState
-		? formatCompactElapsedSince(revisitState.lastAttentionAt, nowMs) === "now"
+		? formatCompactElapsedSince(revisitState.lastAttentionAt, nowMs, 1) === "now"
 			? entry.lastOpenedByUserAt !== null && entry.lastOpenedByUserAt >= (entry.pinnedToTaskPinboardAt ?? 0)
 				? "刚刚打开"
 				: "刚刚置顶"
-			: `${formatCompactElapsedSince(revisitState.lastAttentionAt, nowMs)}未打开`
+			: `${formatCompactElapsedSince(revisitState.lastAttentionAt, nowMs, 1)}未打开`
 		: null;
 	// 多选发起：可启动的 Backlog 行左侧有复选框，按住 Shift / ⌘ / Ctrl 点行也是勾选（不打开编辑器）。
 	const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId);
@@ -203,6 +203,18 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	const isEntryRunning = !isShownAsMovedOutToPeerInstance && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs);
 	const runningQuietState = isEntryRunning ? resolveRunningTaskEntryQuietState(entry, nowMs) : null;
 	const isAgentRunningQuiet = runningQuietState?.isQuiet === true;
+	const cornerIndicators = !isShownAsMovedOutToPeerInstance ? (
+		<TaskCardCornerStatusIndicators
+			workspaceId={workspaceId}
+			taskId={entry.taskId}
+			createdAt={entry.createdAt}
+			isPinned={isPinned}
+			pinReason={entry.taskPinboardPinReason}
+			isAgentRunning={isEntryRunning}
+			isAgentQuiet={isAgentRunningQuiet}
+			hasUnreadHandoffNotification={isUnreadHandoff}
+		/>
+	) : null;
 	const legalBackgroundWorkNotice =
 		isEntryRunning && runningQuietState?.waitingOnLegalBackgroundWork
 			? describeActiveLegalBackgroundWorkNotice(entry)
@@ -283,13 +295,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			{...rowHoverExpansionTriggerProps}
 		>
 			{/* 普通形态角标跟随行，悬浮形态跟随浮层卡体。已迁出卡（只读墓碑）不显示运行与未读角标：执行已在另一台实例上。 */}
-			{!isHoverFloatingCardVisible && !isShownAsMovedOutToPeerInstance ? (
-				<TaskCardCornerStatusIndicators
-					isAgentRunning={isEntryRunning}
-					isAgentQuiet={isAgentRunningQuiet}
-					hasUnreadHandoffNotification={isUnreadHandoff}
-				/>
-			) : null}
+			{!isHoverFloatingCardVisible && cornerIndicators}
 			{inPlaceExpansionState === "kept_expanded_in_list" ? null : (
 				<div
 					ref={attachCompactRowPlaceholder}
@@ -345,7 +351,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							<BacklogTaskCardBatchStartSelectionCheckbox
 								taskCardKey={entryKey}
 								taskCardTitle={entry.title}
-								className="absolute left-1.5 top-1 z-[1] mt-0"
+								className="absolute left-1.5 top-1/2 -translate-y-1/2 z-[1] mt-0!"
 							/>
 						) : null}
 						<div className="pointer-events-none relative [@media(hover:none),(pointer:coarse)]:pr-11">
@@ -397,6 +403,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									{describeAutomaticAgentFailureContinuation(
 										entry.automaticAgentFailureContinuation,
 										automaticRecoveryClockNowMs,
+										1,
 									)}
 								</span>
 							) : entry.turnOwner === "agent" && entry.liveness === "retrying" ? (
@@ -412,7 +419,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									data-task-card-running-quiet-notice=""
 									title="超过 15 分钟无有效对话推进，且未观测到在途后台脚本、子代理或挂起任务，可能停滞或等待输入"
 								>
-									{`静默 ${formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs)}`}
+									{`静默 ${formatCompactElapsedSince(nowMs - runningQuietState.quietForMs, nowMs, 1)}`}
 								</span>
 							) : null}
 							{isEntryInterruptedMidWork ? (
@@ -534,7 +541,13 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								className={isPinned ? "text-accent" : undefined}
 								onClick={onTogglePinnedToTaskPinboard}
 								aria-label={isPinned ? "Unpin from Pinboard" : "Pin to Pinboard"}
-								title={isPinned ? "Unpin from Pinboard" : "Pin to Pinboard"}
+								title={
+									isPinned
+										? entry.taskPinboardPinReason
+											? `Unpin from Pinboard · ${entry.taskPinboardPinReason}`
+											: "Unpin from Pinboard"
+										: "Pin to Pinboard"
+								}
 							/>
 						)}
 						{onKeepExpandedInListAsFullTaskCard ? (
@@ -568,13 +581,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								(isFocused ? "bg-surface-3 ring-border-focus" : "bg-surface-2 ring-border"),
 						)}
 					>
-						{isHoverFloatingCardVisible && !isShownAsMovedOutToPeerInstance ? (
-							<TaskCardCornerStatusIndicators
-								isAgentRunning={isEntryRunning}
-								isAgentQuiet={isAgentRunningQuiet}
-								hasUnreadHandoffNotification={isUnreadHandoff}
-							/>
-						) : null}
+						{isHoverFloatingCardVisible && cornerIndicators}
 						{fullTaskCard}
 					</div>
 				</div>

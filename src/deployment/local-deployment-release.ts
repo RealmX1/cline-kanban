@@ -17,7 +17,7 @@ import {
 	rm,
 	writeFile,
 } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 
@@ -343,6 +343,16 @@ export async function sealLocalDeploymentRelease(input: {
 	} finally {
 		await rm(staging, { recursive: true, force: true });
 	}
+}
+
+/** 读取启动器已经核验过的不可变发布目录。只用于展示来源，不替代发布和回滚时的完整验证。 */
+export async function readLoadedReleaseCommit(entrypoint: string, entrypointSha256: string) {
+	const directory = dirname(dirname(entrypoint));
+	if (join(directory, "dist", "cli.js") !== entrypoint) return null;
+	const seal = await readOptionalJson(join(directory, sealFilename), releaseSealSchema);
+	if (!seal || digest(JSON.stringify(seal)) !== basename(directory) || seal.entrypointSha256 !== entrypointSha256)
+		return null;
+	return seal.sourceCommit;
 }
 
 export async function verifyLocalDeploymentRelease(

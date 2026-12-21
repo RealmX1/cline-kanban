@@ -34,7 +34,7 @@ export function BacklogTaskDescriptionLastUpdatedPill({
 				className="inline-flex items-center gap-0.5 text-[10px] leading-none text-text-secondary"
 			>
 				<PencilLine size={8} className="shrink-0" />
-				{formatCompactElapsedSince(taskDescriptionLastUpdatedAt, elapsedNowMs)}
+				{formatCompactElapsedSince(taskDescriptionLastUpdatedAt, elapsedNowMs, 1)}
 			</span>
 		</Tooltip>
 	);

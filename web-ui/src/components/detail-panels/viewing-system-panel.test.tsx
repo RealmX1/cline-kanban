@@ -686,7 +686,7 @@ describe("ViewingSystemPanel", () => {
 		);
 		expect(row?.textContent).toContain("已迁到「M2」");
 		// 已迁出卡不进 Pinboard：迁出前的置顶图标不显示；执行已在另一台实例上，角上的运行角标也不显示。
-		expect(row?.querySelector("[data-cross-project-task-switcher-row-pinned-marker]")).toBeNull();
+		expect(row?.querySelector("[data-task-card-corner-status-indicator=pinned]")).toBeNull();
 		expect(row?.querySelector("[data-task-card-corner-status-indicator]")).toBeNull();
 		expect(
 			queryTaskCardElementIncludingPortalledActionToolbars(row ?? document, '[aria-label="Pin to Pinboard"]'),
@@ -981,7 +981,7 @@ describe("ViewingSystemPanel", () => {
 			"[data-cross-project-task-switcher-row-in-place-expansion-state]",
 		)!;
 		// RVF-4: 热缓存倒计时药丸正常展示。
-		expect(fallback.textContent).toMatch(/5\dm|4\dm/);
+		expect(fallback.textContent).toMatch(/[45]\d\.\dm/);
 
 		// RVF-6: 缩略行浮动操作栏可把滚轮事件转发到下方主列表滚动容器。
 		const listScrollContainer = container.querySelector<HTMLElement>("[data-task-card-column-scroll-container]")!;
@@ -1282,7 +1282,7 @@ describe("ViewingSystemPanel", () => {
 		expect(section("running").textContent).toContain("Running1");
 		expect(rowTaskIds(section("running"))).toEqual([]);
 		expect(rowTaskIds(section("prompt-cache-warm"))).toEqual(["warm"]);
-		expect(section("prompt-cache-warm").textContent).toMatch(/4\dm|5\dm/);
+		expect(section("prompt-cache-warm").textContent).toMatch(/[45]\d\.\dm/);
 		expect(rowTaskIds(section("pinned"))).toEqual(["recent"]);
 		expect(rowTaskIds(section("remaining"))).toEqual(["recent"]);
 		// 焦点任务高亮。
@@ -1735,7 +1735,7 @@ describe("ViewingSystemPanel", () => {
 			container.querySelector(
 				'[data-cross-project-task-switcher-task-id="backlog-task"] [data-backlog-task-description-last-updated-pill]',
 			)?.textContent,
-		).toBe("1m");
+		).toMatch(/^1\.\dm$/);
 		act(() =>
 			section("remaining")
 				.querySelector<HTMLButtonElement>(
@@ -2081,7 +2081,7 @@ describe("ViewingSystemPanel", () => {
 		);
 		expect(
 			keptExpandedRow
-				?.querySelector("[data-task-card-corner-status-indicator]")
+				?.querySelector("[data-task-card-corner-status-indicator=unread_handoff]")
 				?.getAttribute("data-task-card-corner-status-indicator"),
 		).toBe("unread_handoff");
 		expect(unavailableFallback?.textContent).toContain("Loading task…");
@@ -2378,7 +2378,7 @@ describe("ViewingSystemPanel", () => {
 		});
 		expect(
 			queryRow("running", "running-pinned")
-				?.querySelector("[data-task-card-corner-status-indicator]")
+				?.querySelector("[data-task-card-corner-status-indicator=running]")
 				?.getAttribute("data-task-card-corner-status-indicator"),
 		).toBe("running");
 
@@ -3234,7 +3234,7 @@ describe("ViewingSystemPanel", () => {
 		).toBe("后台任务运行中 (1)");
 		expect(bgRow?.textContent).not.toContain("静默");
 		const quietRow = container.querySelector('[data-cross-project-task-switcher-task-id="quiet-run"]');
-		expect(quietRow?.textContent).toContain("静默 25m");
+		expect(quietRow?.textContent).toMatch(/静默 25\.\dm/);
 
 		// 中途打断独立落入 Interrupted 分区，绝不进缓存仍热分区。
 		const interruptedSection = container.querySelector<HTMLElement>(
