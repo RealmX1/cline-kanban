@@ -25,7 +25,14 @@ export const EXPLICIT_USER_WAIT_TURN_KINDS: ReadonlySet<ObservedUserTurnKind> = 
 ]);
 
 export type ObservedTaskCreator =
-	| { kind: "task"; workspaceId: string; taskId: string; taskCreatedAt: number | null }
+	| {
+			kind: "task";
+			workspaceId: string;
+			taskId: string;
+			taskCreatedAt: number | null;
+			conversationSessionId?: string;
+			conversationSessionRole?: "main" | "side" | "unknown";
+	  }
 	| { kind: "user" }
 	| { kind: "unknown" };
 
@@ -34,6 +41,7 @@ export type ObservedModel = { state: "observed"; modelId: string } | { state: "u
 export type ObservedReasoningEffort = { state: "observed"; effort: string } | { state: "unknown"; reason: string };
 
 export interface ObservedProgressEntry {
+	text?: string;
 	outcome: "in_progress" | "completed" | "abandoned" | "outcome_unknown";
 	recordedAt: number;
 }
@@ -92,6 +100,8 @@ export interface ObservedSession {
 }
 
 export interface ObservedTask {
+	stoppedSessionIds?: readonly string[] | null;
+	handover?: { modelId: string | null };
 	workspaceId: string;
 	taskId: string;
 	taskCreatedAt: number;
@@ -166,6 +176,7 @@ export interface ObservedCommandExecution {
 	workspaceId: string;
 	taskId: string;
 	executionId: string;
+	cancelled?: boolean;
 	/** 已有最终结果（含已取消）。还在等机器证据的中间态不算。 */
 	finished: boolean;
 	/** 结果产生的时刻；未结束或读不到为 null。 */
@@ -218,7 +229,25 @@ export interface ObservationGap {
 	reason: string;
 }
 
+export interface ObservedOutbound {
+	actorHash?: string;
+	id: string;
+	instanceId: string;
+	workspaceId: string;
+	taskId: string;
+	expectedCreatedAt?: number;
+	attemptId?: string;
+	sender?: { workspaceId: string; taskId: string; createdAt: number };
+	promptSha256: string;
+	preparedAt: number;
+	updatedAt: number;
+	status: string;
+	failureDetail?: string;
+	failure?: string;
+}
+
 export interface MonitoringObservation {
+	outbound?: readonly ObservedOutbound[];
 	observedAt: number;
 	/** 本机持久实例 ID；读不到为 null。 */
 	instanceId: string | null;
@@ -231,4 +260,23 @@ export interface MonitoringObservation {
 	expectedModels: readonly ObservedExpectedModelRegistration[];
 	/** 这一拍没读到的范围：相关条目不会因为「没再看到」而被关闭。 */
 	gaps: readonly ObservationGap[];
+}
+
+// 巡查只消费投影，不向进程交出访问看板的能力。
+export interface PatrolCard {
+	redacted?: boolean;
+	assistantAt?: number;
+	stopped?: boolean;
+	workspaceId: string;
+	taskId: string;
+	createdAt: number;
+	sessionId: string;
+	turnOwner: ObservedTurnOwner;
+	liveness: ObservedLiveness;
+	column: string;
+	background: number | null;
+	progress?: string;
+	assistant?: string;
+	gitAhead: number | null;
+	claims?: { sha: string; status: string }[];
 }

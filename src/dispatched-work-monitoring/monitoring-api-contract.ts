@@ -45,8 +45,8 @@ const observationGapSchema = z.object({
 });
 
 export const monitoringStatusResponseSchema = z.object({
-	/** observe：只出条目，不提醒、不重发、不续接。 */
-	mode: z.literal("observe"),
+	/** 隔离环境默认仅观察。 */
+	mode: z.enum(["observe", "notify"]),
 	/** 循环是否启用。被总开关关掉时为 false：这时下面的数字都停在原地，没有人在看。 */
 	enabled: z.boolean(),
 	runtimeProcessInstanceId: z.string(),
@@ -129,7 +129,8 @@ export function filterPendingItemsForListing(
 		.filter((item) => {
 			if (request.status === "unresolved" && item.status === "closed") return false;
 			if (request.status === "closed" && item.status !== "closed") return false;
-			if (request.ruleId && !(item.source.kind === "rule" && item.source.ruleId === request.ruleId)) return false;
+			if (request.ruleId && (item.source.kind === "rule" ? item.source.ruleId : "patrol") !== request.ruleId)
+				return false;
 			if (request.workspaceId && item.subject.workspaceId !== request.workspaceId) return false;
 			if (request.taskId && item.subject.taskId !== request.taskId) return false;
 			return true;

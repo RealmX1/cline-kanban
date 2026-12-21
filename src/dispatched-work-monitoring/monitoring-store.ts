@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { PENDING_ITEM_FORMAT_VERSION, type PendingItem, pendingItemSchema } from "./pending-item";
@@ -246,4 +247,45 @@ export function createDispatchedWorkMonitoringStore(
 			}
 		},
 	};
+}
+
+// 巡查及通知状态独立于每分钟的规则投影。写之前再检查序列化后的最终内容。
+// 读到损坏的发件状态时停止发件，不能按空队列重新发送。
+export async function readMonitorState<T>(
+	directory: string,
+	name: string,
+	schema: z.ZodType<T>,
+	initial: T,
+): Promise<T> {
+	try {
+		return schema.parse(JSON.parse(await readFile(join(directory, name), "utf8")));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return initial;
+		throw error;
+	}
+}
+
+export async function saveMonitorState(directory: string, name: string, value: unknown): Promise<void> {
+	if (!safeForMonitoring(JSON.stringify(value))) throw new Error("监控内容未通过检查");
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	await lockedFileSystem.writeJsonFileAtomic(join(directory, name), value, { lock: null, fileMode: 0o600 });
+}
+
+export function safeForMonitoring(value: string) {
+	const plain = value
+		.replace(/\\+u([0-9a-f]{4})/giu, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+		.normalize("NFKC")
+		.replace(/[\u200B-\u200D\uFEFF]/gu, "");
+	// 技术标识符、通过率不是账户信号。额度/用量提示即使没写数字也不能放行。
+	if (!scanOutboundWorkingAgentPromptForQuotaLeakage(plain).allowed) return false;
+	const text = plain.replace(/[\s\u00a0]+/gu, " ");
+	const notices = [
+		/insufficient[_ -](?:quota|credits?)|(?:quota|usage|tokens?|credits?)[_ -](?:cap|exceeded|limit|exhausted)|out of (?:extra )?(?:quota|credits?|usage|tokens?)/iu,
+		/额度|配额|用量|限额|账单|余额|(?:本[周月日]|会话|订阅|小时).{0,8}上限/iu,
+		/(?:已用|用完|用掉|消耗|剩余|重置).{0,10}(?:\d+\s*%|\d+点|积分|令牌)|\d+\s*%.{0,12}(?:可用|剩余|已用|重置)/iu,
+		/usedPercent|rate[-_ ]?limit|context window|(?:hit|reached|exceeded).{0,25}\blimit\b|(?:weekly|monthly|daily|session|subscription|5[- ]?hour)\s+(?:cap|window|limit)|limit\s+(?:reached|exceeded)/iu,
+		/\b(?:quota|usage|tokens?|credits?)\b["':= ]*(?:[\d%]|spent|limit|remaining|left|used|resets?|exhausted)/iu,
+		/\d[\d.,]*\s*(?:tokens?|credits?|%\s*(?:remaining|used|left))|\b(?:remaining|used|resets?).{0,8}\d+%|token_count|input_tokens|output_tokens/iu,
+	];
+	return !notices.some((rule) => rule.test(text));
 }

@@ -452,3 +452,8 @@ describe("把看板的记录翻译成观察", () => {
 		expect(toObservedDelivery("demo-workspace", ledgerRecord({ source: leaking }))?.source).toBe(redacted);
 	});
 });
+
+it("巡查条目可用 --rule patrol 检索", () => {
+	const item = buildItem({ source: { kind: "patrol", patrolRunId: "example" } });
+	expect(filterPendingItemsForListing([item], { ruleId: "patrol" })).toMatchObject({ totalCount: 1, items: [item] });
+});

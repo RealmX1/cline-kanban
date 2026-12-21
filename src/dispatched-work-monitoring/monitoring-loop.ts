@@ -1,7 +1,7 @@
 // 监控的规则循环：每一拍读一次观察、跑一遍规则、把发现并进条目、更新成绩单、写心跳。
 //
 // 它由运行时启动（运行时由系统保活），不活在任何 agent 会话里。几条硬性要求：
-// - 只读。这一档（observe）只出条目，不提醒、不重发、不续接。
+// - 规则落盘后，只有持有心跳的实例可以触发通知和巡查。
 // - 单飞、有时限：上一拍没跑完就跳过这一拍并计数；观察超时就放弃这一拍并计数。
 // - 循环里的任何异常都吞掉并计数，绝不影响运行时。
 // - 自己也被盯：每拍写心跳；启动时或两拍之间发现断档，就报一条「这段时间没在看」，并尽量写明原因。
@@ -74,7 +74,7 @@ const BLIND_INTERVAL_CAUSE_TEXT: Record<BlindIntervalCause, string> = {
 };
 
 export interface MonitoringLoopStatus {
-	mode: "observe";
+	mode: "observe" | "notify";
 	runtimeProcessInstanceId: string;
 	loopStartedAt: number;
 	tickIntervalMs: number;
@@ -106,6 +106,8 @@ export interface MonitoringLoopDependencies {
 	warn?: (message: string) => void;
 	now?: () => number;
 	rules?: readonly MonitoringRule[];
+	onObservation?: (o: MonitoringObservation, items: readonly PendingItem[]) => void;
+	patrolFindings?: (o: MonitoringObservation) => Promise<{ findings: RuleFinding[]; readable: boolean }>;
 	createItemId?: () => string;
 	tickIntervalMs?: number;
 	observationBudgetMs?: number;
@@ -513,6 +515,19 @@ export function createDispatchedWorkMonitoringLoop(deps: MonitoringLoopDependenc
 
 			const evaluatedRules: EvaluatedRule[] = [...SELF_EVALUATED_RULES];
 			if (observation) {
+				if (deps.patrolFindings) {
+					const patrol = await deps.patrolFindings(observation);
+					for (const ruleId of ["patrol", "patrol_failure", "monitor_storage"]) {
+						evaluatedRules.push({
+							ruleId,
+							originIncidentCode: "hourly-patrol",
+							requiredScopes: ruleId === "patrol" ? ["tasks"] : [],
+							succeeded: ruleId === "monitor_storage" || patrol.readable,
+							absenceClosePolicy: { kind: "consecutive_ticks", ticks: 2 },
+						});
+					}
+					findings.push(...patrol.findings);
+				}
 				for (const rule of rules) {
 					let succeeded = true;
 					try {
@@ -602,6 +617,7 @@ export function createDispatchedWorkMonitoringLoop(deps: MonitoringLoopDependenc
 				lastKnownInstanceId = observation.instanceId;
 				lastObservationGaps = observation.gaps;
 				lastObservedTaskCount = observation.tasks.length;
+				deps.onObservation?.(observation, nextItems);
 			} else {
 				// 没读完的一拍：上一拍的缺口已经过时，留着会让人以为只有那几处没读到。
 				lastObservationGaps = [];
@@ -773,7 +789,7 @@ export function createDispatchedWorkMonitoringLoop(deps: MonitoringLoopDependenc
 		},
 		getStatus() {
 			return {
-				mode: "observe",
+				mode: deps.onObservation ? "notify" : "observe",
 				runtimeProcessInstanceId: me,
 				loopStartedAt,
 				tickIntervalMs,
@@ -832,7 +848,7 @@ export function createDispatchedWorkMonitoringLoop(deps: MonitoringLoopDependenc
 				recordVerdict(
 					nextScorecard,
 					judged.event,
-					existing.source.kind === "rule" ? existing.source.originIncidentCode : "patrol",
+					existing.source.kind === "rule" ? existing.source.originIncidentCode : "hourly-patrol",
 				);
 				// 先写盘再改内存：写盘失败时这次判定等于没发生，调用方会收到错误，可以原样重试。
 				await deps.store.appendEvents([{ ...judged.event, item: judged.item }], at);

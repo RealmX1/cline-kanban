@@ -76,7 +76,7 @@ export interface ReconcileResult {
 }
 
 function ruleIdOf(item: PendingItem): string | null {
-	return item.source.kind === "rule" ? item.source.ruleId : null;
+	return item.source.kind === "rule" ? item.source.ruleId : "patrol";
 }
 
 function withoutLastObservedAt(item: PendingItem): string {
@@ -155,7 +155,10 @@ export function reconcileFindingsIntoPendingItems(input: ReconcileInput): Reconc
 				id: input.createItemId(),
 				...findingFields(finding),
 				subject,
-				source: { kind: "rule", ruleId: finding.ruleId, originIncidentCode: rule.originIncidentCode },
+				source:
+					finding.ruleId === "patrol" && typeof finding.facts.patrolRunId === "string"
+						? { kind: "patrol", patrolRunId: finding.facts.patrolRunId }
+						: { kind: "rule", ruleId: finding.ruleId, originIncidentCode: rule.originIncidentCode },
 				firstDetectedAt: now,
 				detectedAt: now,
 				earliestSignAt: finding.earliestSignAt,
@@ -215,6 +218,10 @@ export function reconcileFindingsIntoPendingItems(input: ReconcileInput): Reconc
 			items[existingIndex] = {
 				...existing,
 				...findingFields(finding),
+				source:
+					existing.source.kind === "patrol" && typeof finding.facts.patrolRunId === "string"
+						? { kind: "patrol", patrolRunId: finding.facts.patrolRunId }
+						: existing.source,
 				subject,
 				status: "open",
 				closure: null,
@@ -249,6 +256,10 @@ export function reconcileFindingsIntoPendingItems(input: ReconcileInput): Reconc
 		items[existingIndex] = {
 			...existing,
 			...findingFields(finding),
+			source:
+				existing.source.kind === "patrol" && typeof finding.facts.patrolRunId === "string"
+					? { kind: "patrol", patrolRunId: finding.facts.patrolRunId }
+					: existing.source,
 			subject,
 			status: existing.status === "unknown" ? "open" : existing.status,
 			lastObservedAt: now,
@@ -297,7 +308,10 @@ export function reconcileFindingsIntoPendingItems(input: ReconcileInput): Reconc
 		const unreadable = input.gaps.some(
 			(gap) =>
 				rule.requiredScopes.includes(gap.scope) &&
-				(subjectWorkspaceId === null || gap.workspaceId === subjectWorkspaceId || gap.scope === "expected_models"),
+				(subjectWorkspaceId === null ||
+					gap.workspaceId === subjectWorkspaceId ||
+					gap.scope === "expected_models" ||
+					(gap.workspaceId === "outbound" && item.facts.variant === "outbound")),
 		);
 		if (unreadable) {
 			if (item.status === "open") {

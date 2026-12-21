@@ -343,6 +343,7 @@ const modelOrEffortMismatchRule: MonitoringRule = {
 			if (
 				task.creator.kind === "task" &&
 				task.agentId !== null &&
+				!task.handover &&
 				task.agentExplicitlyRequested === false &&
 				isExpectedModelRegistrationReadable(task.creator.workspaceId)
 			) {
@@ -376,20 +377,21 @@ const modelOrEffortMismatchRule: MonitoringRule = {
 			}
 			if (session.observedModel.state === "observed") {
 				const observedModelId = session.observedModel.modelId;
-				if (task.requestedModel !== null) {
-					if (!doesObservedModelSatisfyRequestedModel(task.requestedModel, observedModelId)) {
+				const model = task.handover ? task.handover.modelId : task.requestedModel;
+				if (model !== null) {
+					if (!doesObservedModelSatisfyRequestedModel(model, observedModelId)) {
 						findings.push({
 							...baseFinding(task),
 							ruleId: "model_or_effort_mismatch",
 							mergeKey: `model_or_effort_mismatch:model:${taskMergeKey(task)}`,
 							occurrenceKey: `${occurrenceKey}:${observedModelId}`,
 							reportOnlyOncePerMergeKey: false,
-							headline: `这张卡建卡时指定的模型是 ${task.requestedModel}，实际跑的是 ${observedModelId}`,
+							headline: `这张卡${task.handover ? "交接" : "建卡"}时指定的模型是 ${model}，实际跑的是 ${observedModelId}`,
 							category: "inform",
 							// 建卡记录没标明是显式请求，或者只能读卡片现在的值（可能被改过）：把握降一档。
 							confidence:
-								task.requestedModelSource === "creation_record" &&
-								looksLikeFullModelIdentifier(task.requestedModel)
+								(task.handover || task.requestedModelSource === "creation_record") &&
+								looksLikeFullModelIdentifier(model)
 									? "certain"
 									: "likely",
 							earliestSignAt: session.startedAt,
@@ -400,13 +402,14 @@ const modelOrEffortMismatchRule: MonitoringRule = {
 							decision: null,
 							facts: {
 								variant: "explicit_request_mismatch",
-								requestedModel: task.requestedModel,
-								requestedModelSource: task.requestedModelSource,
+								requestedModel: model,
+								requestedModelSource: task.handover ? "handover" : task.requestedModelSource,
 								observedModel: observedModelId,
 							},
 						});
 					}
 				} else if (
+					!task.handover &&
 					task.creator.kind === "task" &&
 					task.agentId !== null &&
 					isExpectedModelRegistrationReadable(task.creator.workspaceId)
@@ -675,6 +678,90 @@ function collectDeliveryGroups(observation: MonitoringObservation): DeliveryGrou
 	return groups;
 }
 
+// 发端留账已经按对端回执判过一次，unknown 不能推断未写入。不要联网补查投递队列。
+function outboundFailures(o: MonitoringObservation): RuleFinding[] {
+	const groups = new Map<string, NonNullable<MonitoringObservation["outbound"]>[number][]>();
+	for (const row of o.outbound ?? []) {
+		if (row.failure === "cancelled_before_delivery") continue;
+		const key = JSON.stringify([
+			row.sender?.workspaceId,
+			row.sender?.taskId,
+			row.sender?.createdAt,
+			row.sender ? null : (row.actorHash ?? row.id),
+			row.instanceId,
+			row.workspaceId,
+			row.taskId,
+			row.expectedCreatedAt,
+			row.attemptId,
+			row.promptSha256,
+		]);
+		const entries = groups.get(key) ?? [];
+		entries.push(row);
+		groups.set(key, entries);
+	}
+	const result: RuleFinding[] = [];
+	for (const [key, entries] of groups) {
+		const sorted = entries.sort((a, b) => a.preparedAt - b.preparedAt);
+		const lastDelivered = sorted.reduce(
+			(i, e, n) => (["delivered", "queued", "native_accepted"].includes(e.status) ? n : i),
+			-1,
+		);
+		const failures = sorted
+			.slice(lastDelivered + 1)
+			.filter(
+				(e) =>
+					(e.status === "failed" || e.status === "unknown") &&
+					o.observedAt - e.updatedAt <= MONITORING_RULE_THRESHOLDS.deliveryFailureLookbackMs,
+			);
+		const last = failures.at(-1);
+		if (!last) continue;
+		const task = o.tasks.find(
+			(t) =>
+				t.workspaceId === last.sender?.workspaceId &&
+				t.taskId === last.sender.taskId &&
+				t.taskCreatedAt === last.sender.createdAt,
+		);
+		const certain = failures.every((e) => e.status === "failed");
+		result.push({
+			...(task
+				? baseFinding(task)
+				: {
+						workspaceId: last.sender?.workspaceId ?? null,
+						taskId: last.sender?.taskId ?? null,
+						taskCreatedAt: last.sender?.createdAt ?? null,
+						conversationSessionId: null,
+					}),
+			ruleId: "message_not_delivered",
+			mergeKey: `message_not_delivered:outbound:${key}`,
+			occurrenceKey: last.id,
+			reportOnlyOncePerMergeKey: false,
+			headline: `发往 ${last.instanceId} 的 ${last.taskId} 的跨设备消息${certain ? "没有送达" : "结果未知，请勿重发"}`,
+			category: "inform",
+			confidence: certain ? "certain" : "unsure",
+			earliestSignAt: failures[0]?.updatedAt ?? last.updatedAt,
+			occurrenceSignAt: last.updatedAt,
+			agesOutAt: last.updatedAt + MONITORING_RULE_THRESHOLDS.deliveryFailureLookbackMs,
+			evidence: task
+				? compact([taskGetEvidence(o, task)])
+				: [
+						{
+							kind: "command",
+							locator: "kanban monitoring items list --rule message_not_delivered --verbose",
+							note: "核对发件记录编号和目标设备",
+						},
+					],
+			suggestedNextStep: certain
+				? (last.failureDetail ?? "请核实对端状态，由发送方决定如何处理。")
+				: "先核实对端会话，不要直接重发。",
+			suggestsNewTask: false,
+			waitingOn: null,
+			decision: null,
+			facts: { variant: "outbound", unresolvedFailureCount: failures.length, record: last.id },
+		});
+	}
+	return result;
+}
+
 const messageNotDeliveredRule: MonitoringRule = {
 	id: "message_not_delivered",
 	originIncidentCode: "programmatic-messages-silently-undelivered",
@@ -685,6 +772,7 @@ const messageNotDeliveredRule: MonitoringRule = {
 		const now = observation.observedAt;
 		const taskByKey = new Map(observation.tasks.map((task) => [`${task.workspaceId}:${task.taskId}`, task]));
 
+		findings.push(...outboundFailures(observation));
 		for (const group of collectDeliveryGroups(observation)) {
 			const { task, source } = group;
 			const subject = {
@@ -711,6 +799,8 @@ const messageNotDeliveredRule: MonitoringRule = {
 				const inputBoxNote = lastFailure.failureDetail ?? "当时无法安全写入终端输入框。";
 				// 证据带上最新的一条；结论是按另一条定的时，把那一条也带上，免得结论和证据对不上。
 				const decisiveFailure = possiblyHeldFailures.at(-1) ?? possiblyDeliveredFailures.at(-1) ?? lastFailure;
+				const uncertainInputNote =
+					inputBoxBlocked && !blockedByDraft ? "另请核对终端界面和输入框，不要覆盖输入。" : "";
 				const draftNote = "它的输入框里有没发出的字，系统不会覆盖，需要有人打开这张卡把字发出去或清掉。";
 				findings.push({
 					...subject,
@@ -740,12 +830,14 @@ const messageNotDeliveredRule: MonitoringRule = {
 						taskGetEvidence(observation, task),
 					]),
 					suggestedNextStep: possiblyHeld
-						? `不要重发。等对方放行，或读对方会话确认到没到。${blockedByDraft ? `另外，${draftNote}` : ""}`
+						? `不要重发。等对方放行，或读对方会话确认到没到。${blockedByDraft ? `另外，${draftNote}` : uncertainInputNote}`
 						: !allProvenNotWritten
-							? `先读对方会话确认到没到，不要直接重发，以免重复。${blockedByDraft ? `另外，${draftNote}` : ""}`
+							? `先读对方会话确认到没到，不要直接重发，以免重复。${blockedByDraft ? `另外，${draftNote}` : uncertainInputNote}`
 							: blockedByDraft
 								? "需要有人打开这张卡，把输入框里的字发出去或清掉（监控不会覆盖它）；之后由发送方决定是否重发。"
-								: "告诉发送方这条没到；发送方仍需要的话换一个 key 再发一次。",
+								: inputBoxBlocked
+									? "先检查终端界面和输入框，无法确认有没有草稿。不要清空或覆盖输入，再由发送方决定是否重发。"
+									: "告诉发送方这条没到；发送方仍需要的话换一个 key 再发一次。",
 					suggestsNewTask: false,
 					waitingOn: blockedByDraft ? { party: "user", workspaceId: null, taskId: null } : null,
 					decision: null,
@@ -879,6 +971,7 @@ const messageNotDeliveredRule: MonitoringRule = {
 				.filter(
 					(execution) =>
 						execution.finished &&
+						!execution.cancelled &&
 						execution.finishedAt !== null &&
 						(execution.resultDelivery === "submission_unknown" ||
 							execution.resultDelivery === "known_not_submitted") &&
