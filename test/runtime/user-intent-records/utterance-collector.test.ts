@@ -17,6 +17,7 @@ import {
 	createRecordsStorage,
 	type RecordsStorage,
 	recordsPaths,
+	writeJsonFileAtomic,
 } from "../../../src/user-intent-records/records-storage";
 import { collectUtterances, readUtteranceCoverage } from "../../../src/user-intent-records/utterance-collector";
 import { loadUtteranceIndex, verifyQuoteAgainstUtterance } from "../../../src/user-intent-records/utterance-index";
@@ -173,6 +174,8 @@ const MAIN_DELIVERIES: HostDeliveryRecord[] = [
 ];
 
 interface FakeHostState {
+	initialPrompt?: string;
+	fromIndependentTaskDraft?: boolean;
 	sessions: HostSession[];
 	transcripts: Map<string, { text: string; modifiedAtMs: number } | { unreadable: string }>;
 	deliveries: HostDeliveryRecord[];
@@ -199,7 +202,9 @@ function fakeHost(state: FakeHostState): UserIntentHostAccess {
 	return {
 		deviceLabel: async () => "device-a",
 		listWorkspaces: async () => [WORKSPACE],
-		listTaskCards: async () => [CARD],
+		listTaskCards: async () => [
+			{ ...CARD, initialPrompt: state.initialPrompt, fromIndependentTaskDraft: state.fromIndependentTaskDraft },
+		],
 		listSessions: async () => state.sessions,
 		liveSessionStartedAt: async () => null,
 		statTranscript: async (session) => {
@@ -492,6 +497,111 @@ it("建卡的是 agent：建卡时的首条消息不算用户的话", async () =
 	expect((await readUtteranceCoverage(storage)).sessions[`claude:${MAIN_SESSION_ID}`]?.excludedCounts).toMatchObject({
 		task_created_by_agent: 1,
 	});
+});
+
+const COLOR_PROMPT = "样例输出\n\u001b[32m完成\u001b[0m";
+const RECORDED_PROMPT = "样例输出\n[32m完成[0m";
+
+function startupState(creator: TaskCreatorCategoryAnswer | null, withDelivery = true) {
+	const text = toJsonl([
+		userRecord("opening", MAIN_SESSION_ID, "2026-11-20T10:00:00.000Z", RECORDED_PROMPT),
+		assistantRecord("a-1", "2026-11-20T10:00:05.000Z"),
+		userRecord("follow-up", MAIN_SESSION_ID, "2026-11-20T10:01:00.000Z", "另外检查导入。"),
+	]);
+	return newState({
+		creator,
+		initialPrompt: withDelivery ? undefined : COLOR_PROMPT,
+		deliveries: withDelivery
+			? [deliveryRecord({ messageType: "session_startup", text: `/plan ${COLOR_PROMPT}` })]
+			: [],
+		transcripts: new Map([["/fixture/main.jsonl", { text, modifiedAtMs: 1000 }]]),
+	});
+}
+
+it.each(["agent", "kanban_system_on_behalf", "undeterminable", "human_user"] as const)(
+	"转录吞掉 ESC 后仍按建卡来源 %s 判断，后续用户消息照收",
+	async (creator) => {
+		await collect(startupState(creator));
+		const byText = await utterancesByText();
+		expect(byText.get("另外检查导入。")?.channel).toBe("terminal");
+		if (creator === "human_user")
+			expect(byText.get(RECORDED_PROMPT)).toMatchObject({ channel: "kanban_task_creation", spans: [] });
+		else expect(byText.has(RECORDED_PROMPT)).toBe(false);
+	},
+);
+
+it("缺少启动登记时按同代卡题面核对开场，不把迁入前的旧对话算作建卡", async () => {
+	const state = startupState("kanban_system_on_behalf", false);
+	await collect(state);
+	expect([...(await utterancesByText()).keys()]).toEqual(["另外检查导入。"]);
+	state.transcripts.set("/fixture/main.jsonl", {
+		text: toJsonl([userRecord("before", MAIN_SESSION_ID, "2022-01-02T10:00:00.000Z", RECORDED_PROMPT)]),
+		modifiedAtMs: 2000,
+	});
+	await collect(state);
+	expect((await utterancesByText()).get(RECORDED_PROMPT)?.channel).toBe("terminal");
+});
+
+it("分叉有自己的开场登记，仍排除缺登记的主会话题面副本", async () => {
+	const state = startupState("agent", false);
+	state.sessions = [mainSession({ kanbanSessionId: "side" })];
+	state.deliveries = [deliveryRecord({ kanbanSessionId: "side", messageType: "session_startup", text: "另一项工作" })];
+	await collect(state);
+	expect([...(await utterancesByText()).keys()]).toEqual(["另外检查导入。"]);
+});
+
+it("独立任务表单的人工提交不能证明模型生成的题面由用户键入", async () => {
+	const state = { ...startupState(null), fromIndependentTaskDraft: true };
+	await collect({ ...state, deliveries: [] });
+	state.parserVersion = "p2";
+	expect(await collect(state)).toMatchObject({ utterancesRetracted: 1 });
+	expect([...(await utterancesByText()).keys()]).toEqual(["另外检查导入。"]);
+	expect(await collect(state)).toMatchObject({ sessionsLookedAt: 0 });
+});
+
+it("卡已删除但会话留有原代次时，按旧身份核实来源并撤销误收", async () => {
+	const state = startupState("agent");
+	await collect({ ...state, deliveries: [] });
+	state.parserVersion = "p2";
+	const host = fakeHost(state);
+	host.listTaskCards = async () => [];
+	host.queryTaskCreatorCategory = async (identity) => {
+		expect(identity).toEqual({
+			workspaceId: CARD.workspaceId,
+			taskId: CARD.taskId,
+			taskCreatedAt: CARD.taskCreatedAt,
+		});
+		return "agent";
+	};
+	expect(await collectUtterances({ storage, host, timeBudgetMs: null })).toMatchObject({ utterancesRetracted: 1 });
+	expect([...(await utterancesByText()).keys()]).toEqual(["另外检查导入。"]);
+});
+
+it.each([true, false])("有启动登记 %s，建卡人暂不可查时保留旧版当作终端输入的人工题面", async (withDelivery) => {
+	const state = startupState(null, withDelivery);
+	await collect({ ...state, initialPrompt: undefined, deliveries: [] });
+	state.parserVersion = "p2";
+	expect(await collect(state)).toMatchObject({ utterancesRetracted: 0 });
+	expect((await utterancesByText()).get(RECORDED_PROMPT)?.channel).toBe("terminal");
+	state.creator = "human_user";
+	expect(await collect(state)).toMatchObject({ utterancesReclassified: 1, utterancesRetracted: 0 });
+	expect((await utterancesByText()).get(RECORDED_PROMPT)?.channel).toBe("kanban_task_creation");
+});
+
+it("旧版误收为终端键入的程序题面，转录未变也重看，只追加一次撤销", async () => {
+	const state = startupState("undeterminable");
+	// 在独立目录造一份旧版的收录结果。之后仅改变规则版本，转录的大小和时间戳保持原样。
+	await collect({ ...state, deliveries: [], initialPrompt: undefined });
+	const old = (await utterancesByText()).get(RECORDED_PROMPT);
+	expect(old?.channel).toBe("terminal");
+	const coverage = await readUtteranceCoverage(storage);
+	for (const session of Object.values(coverage.sessions)) session.classifierVersion = 5;
+	await writeJsonFileAtomic(recordsPaths.utteranceCoverage(directory), coverage);
+	expect(await collect(state)).toMatchObject({ sessionsLookedAt: 1, utterancesRetracted: 1, utterancesAdded: 0 });
+	const index = await loadUtteranceIndex(storage);
+	expect([...index.retractedUtteranceIds]).toEqual([old?.utteranceId]);
+	expect(index.utterances.map((entry) => entry.text)).toEqual(["另外检查导入。"]);
+	expect(await collect(state)).toMatchObject({ sessionsLookedAt: 0, utterancesRetracted: 0 });
 });
 
 it("查不到建卡人时不下结论：首条消息这次不收，也不撤销以前收的，查到之后补上", async () => {

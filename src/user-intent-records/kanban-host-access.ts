@@ -24,6 +24,7 @@ import {
 	readTaskMessageInjectionLedger,
 	type TaskMessageInjectionRecord,
 } from "../core/task-message-injection-ledger";
+import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
 import { readDailyWorkProgressStatisticsStore } from "../daily-work-progress-statistics/daily-work-progress-statistics-store";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
@@ -284,6 +285,8 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 						workspaceId,
 						taskId: card.id,
 						taskCreatedAt: card.createdAt,
+						initialPrompt: buildTaskSessionStartRequestFromBoardCard(card).prompt,
+						fromIndependentTaskDraft: !!card.independentTaskCreationProvenance,
 						columnId: column.id,
 						isShelved: card.taskShelvingState?.isShelved === true,
 						executionOnOtherDevice: isTaskCardMovedOutToPeerInstance(card),

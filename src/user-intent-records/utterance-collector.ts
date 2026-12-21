@@ -13,6 +13,7 @@ import {
 	classifySessionUserInputs,
 	type DeliveryRecordForClassification,
 	indexOtherSessionDeliveriesByBody,
+	matchesTaskPrompt,
 	UTTERANCE_CLASSIFIER_VERSION,
 	type UtteranceExclusionReason,
 } from "./utterance-collection";
@@ -450,17 +451,25 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		// 建卡时的首条消息算不算用户的话，要看建卡的是谁。查不到时这次不收它、也不撤销以前收的，下次重看。
 		let taskCreatedByHumanUser = false;
 		let creatorUnknown = false;
-		if (deliveries.some((delivery) => delivery.messageType === "session_startup")) {
-			if (!item.card) creatorUnknown = true;
-			else {
-				const cardKey = `${item.card.workspaceId}\n${item.card.taskId}\n${item.card.taskCreatedAt}`;
+		const hasStartup = deliveries.some((delivery) => delivery.messageType === "session_startup");
+		// 侧会话可以有自己的启动登记，同时继承主会话缺登记的开场。两份证据各自核对。
+		const first = parsed.inputs[0];
+		const firstInputMatchesTaskPrompt =
+			!!item.card?.initialPrompt &&
+			!!first &&
+			matchesTaskPrompt(first, host.normalizeDeliveryBody(item.card.initialPrompt), item.card.taskCreatedAt);
+		if (hasStartup || firstInputMatchesTaskPrompt) {
+			// 删卡后每日统计有时仍记着卡号及代次，照原身份查账本，不借用同号新卡。
+			const { workspaceId, task, kanbanSessionId } = item.session;
+			if (!task || !workspaceId) creatorUnknown = true;
+			else if (kanbanSessionId === task.taskId && !item.card?.fromIndependentTaskDraft) {
+				const cardKey = `${workspaceId}\n${task.taskId}\n${task.taskCreatedAt}`;
 				let category: string | null = taskCreatorCategoryByCardKey[cardKey] ?? null;
 				if (!category) {
-					category = await host.queryTaskCreatorCategory(item.card).catch(() => null);
+					category = await host.queryTaskCreatorCategory({ workspaceId, ...task }).catch(() => null);
 					if (category) taskCreatorCategoryByCardKey[cardKey] = category;
 				}
-				// 只有卡片建卡时的那个会话（会话号就是卡号），首条消息才是建卡时写的；后来另开的侧会话不算。
-				taskCreatedByHumanUser = category === "human_user" && item.session.kanbanSessionId === item.card.taskId;
+				taskCreatedByHumanUser = category === "human_user";
 				creatorUnknown = category === null;
 			}
 		}
@@ -482,6 +491,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 					: null,
 			isKanbanSession: item.session.kanbanSessionId !== null,
 			deliveries,
+			firstInputMatchesTaskPrompt,
 			otherSessionDeliveriesByBody,
 			sessionStartedAt,
 			taskCreatedByHumanUser,
@@ -517,12 +527,15 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			report.utterancesAdded += 1;
 		}
 		const sessionKey = sessionCoverageKey({ agent: item.session.agent, nativeSessionId });
-		// 查不到建卡人时，只有以前收下的「建卡时的首条消息」不下结论；其余不再产出的照常撤销。
-		const noLongerProduced = [...(utteranceIdsBySession.get(sessionKey) ?? [])].filter(
-			(utteranceId) =>
-				!producedIds.has(utteranceId) &&
-				!(creatorUnknown && utteranceById.get(utteranceId)?.channel === "kanban_task_creation"),
-		);
+		// 建卡人暂时查不到，旧版认成普通终端键入的题面也等下次再判。其他消息照常对账。
+		const noLongerProduced = [...(utteranceIdsBySession.get(sessionKey) ?? [])].filter((utteranceId) => {
+			if (producedIds.has(utteranceId)) return false;
+			const previous = utteranceById.get(utteranceId);
+			if (!creatorUnknown || !previous) return true;
+			return (
+				previous.channel !== "kanban_task_creation" && !classified.excludedStartupMessageIds.has(previous.messageId)
+			);
+		});
 		await appendUtterances(storage, toAppend);
 		for (const utterance of toAppend) rememberUtterance(utterance);
 		for (const utteranceId of noLongerProduced) {
