@@ -1628,18 +1628,42 @@ async function startTask(input: {
 				}
 			: undefined,
 	});
-	if (started.agentSessionStartOutcome === "backlog_task_start_readiness_review_pending")
+	if (started.agentSessionStartOutcome === "backlog_task_start_readiness_review_pending") {
+		const snapshot = started.taskCardSnapshotAfterAction;
+		const liveMainSession = snapshot.taskSessionSummaryLiveInRuntimeProcessMemory;
+		const isLiveOrStarting = Boolean(
+			liveMainSession && ["live", "starting", "retrying"].includes(resolveSessionFacets(liveMainSession).liveness),
+		);
+		const readinessReview = snapshot.taskCard.backlogTaskStartReadinessReview;
+		const message = started.agentSessionStartFailureMessage ?? readinessReview?.summary ?? "启动前复核尚未通过。";
+		const isStaleWaitingForEvidenceWithoutLiveLaunch =
+			snapshot.boardColumnIdContainingTaskCard !== "backlog" &&
+			!snapshot.taskCard.taskShelvingState?.isShelved &&
+			!isLiveOrStarting &&
+			!snapshot.taskCard.mainTaskConversationSessionId &&
+			(readinessReview === undefined || readinessReview.phase === "waiting_for_evidence");
+		const nextAction = isStaleWaitingForEvidenceWithoutLiveLaunch
+			? `若已确认原启动未实际执行且无原生会话可续接，可用 \`${describeTaskCliCommandForSameTarget("start", input.taskId, input.projectPath)} --discard-prior-conversation\` 以 Initial Prompt 全新开局${
+					snapshot.boardColumnIdContainingTaskCard === "in_progress"
+						? ""
+						: "（start 只在 In Progress 列执行，请先在界面把任务移回 In Progress，再执行该命令或在终端提示条点「用原 prompt 全新开局」）"
+				}。`
+			: undefined;
 		return {
 			ok: true,
 			started: false,
 			startRequested: true,
+			reason: "backlog_task_start_readiness_review_pending",
+			message,
+			...(nextAction ? { next_action: nextAction } : {}),
 			task: formatTaskRecordWithSessionSummary(
-				started.taskCardSnapshotAfterAction.taskCard,
-				started.taskCardSnapshotAfterAction.boardColumnIdContainingTaskCard,
-				started.taskCardSnapshotAfterAction.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+				snapshot.taskCard,
+				snapshot.boardColumnIdContainingTaskCard,
+				snapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile,
 			),
-			readinessReview: started.taskCardSnapshotAfterAction.taskCard.backlogTaskStartReadinessReview,
+			readinessReview,
 		};
+	}
 	// in_progress 卡已有既往对话：runtime 拒绝以 Initial Prompt 全新开局。以失败退出，带上续接命令。
 	if (started.agentSessionStartOutcome === "agent_session_has_prior_conversation_so_fresh_start_was_refused")
 		return {

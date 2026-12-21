@@ -1,4 +1,4 @@
-// 「这段对话没有落进 agent 自己的会话存储」的终端面板提示条（目前只有 Cursor 会产出这类观测）。
+// 「这段对话没有落进 agent 自己的会话存储」的终端面板提示条（Cursor 持久化看门狗 / 续跑预检，以及 Antigravity 缺少原生会话 ID 续跑拒绝均会产出这类观测）。
 //
 // 两种形态：
 //   - 首轮未在启动窗口内落盘（会话还活着）：说明原因；若认出了 Workspace Trust 对话框，告诉人去终端里应答。
@@ -36,6 +36,8 @@ function summarizeTaskPromptForAgentSessionSearch(taskPrompt: string): string {
 interface AgentNativeConversationPersistenceRecoveryNoticeProps {
 	summary: RuntimeTaskSessionSummary | null;
 	workspaceId: string | null;
+	taskColumnId?: string;
+	isTaskShelved?: boolean;
 	originalTaskPromptForFreshStart: string | null;
 	isRestartingAgentSession: boolean;
 	onStartFreshAgentSessionWithOriginalTaskPrompt?: () => Promise<void>;
@@ -60,12 +62,15 @@ export function AgentNativeConversationPersistenceRecoveryNotice(
 function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession({
 	summary,
 	workspaceId,
+	taskColumnId,
+	isTaskShelved = false,
 	originalTaskPromptForFreshStart,
 	isRestartingAgentSession,
 	onStartFreshAgentSessionWithOriginalTaskPrompt,
 	onAdoptExistingAgentConversationAndResume,
 }: AgentNativeConversationPersistenceRecoveryNoticeProps): ReactElement | null {
 	const [isFreshStartConfirmOpen, setIsFreshStartConfirmOpen] = useState(false);
+	const [isStartingFreshSession, setIsStartingFreshSession] = useState(false);
 	const [isAdoptDialogOpen, setIsAdoptDialogOpen] = useState(false);
 	const [selectedAgentConversationToAdopt, setSelectedAgentConversationToAdopt] = useState<
 		RuntimeTaskAgentSessionInitialization | undefined
@@ -92,10 +97,17 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 		);
 	}
 
-	const canStartFreshWithOriginalTaskPrompt =
+	const hasFreshStartHandlerAndPrompt =
 		onStartFreshAgentSessionWithOriginalTaskPrompt !== undefined &&
 		originalTaskPromptForFreshStart !== null &&
 		originalTaskPromptForFreshStart.trim().length > 0;
+	const isTaskInColumnSupportingFreshStart =
+		taskColumnId === undefined || taskColumnId === "backlog" || taskColumnId === "in_progress";
+	const canStartFreshWithOriginalTaskPrompt =
+		hasFreshStartHandlerAndPrompt && isTaskInColumnSupportingFreshStart && !isTaskShelved;
+	// 后端迁入既有对话目前仅支持由 Kanban 预先分配原生 ID 的 Cursor；对其他 agent 不展示必会报错的迁入按钮。
+	const canAdoptExistingAgentConversation = summary?.agentId === "cursor";
+	const isRecoveryActionInFlight = isRestartingAgentSession || isStartingFreshSession;
 	return (
 		<div className="flex flex-col gap-2 border-t border-status-orange/30 bg-status-orange/10 px-3 py-2 text-[12px]">
 			<div className="flex items-start gap-2 text-status-orange">
@@ -104,30 +116,41 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 					这段对话从未在 agent 的会话存储里建立
 					{waitingOnWorkspaceTrustDialog ? "（当时停在了 Workspace Trust 对话框）" : ""}
 					，没有东西可以续跑——刷新终端也一样。
+					{hasFreshStartHandlerAndPrompt && isTaskShelved
+						? "任务当前已搁置；请先取消搁置，再点「用原 prompt 全新开局」。"
+						: hasFreshStartHandlerAndPrompt && !isTaskInColumnSupportingFreshStart
+							? "任务当前不在 In Progress 列；请先将其移回 In Progress，再点「用原 prompt 全新开局」。"
+							: !canStartFreshWithOriginalTaskPrompt && !canAdoptExistingAgentConversation
+								? "此会话无法直接按原 prompt 重开；请核查原生会话，或在看板新建协作会话。"
+								: null}
 				</span>
 			</div>
-			<div className="flex flex-wrap gap-2">
-				{canStartFreshWithOriginalTaskPrompt ? (
-					<Button
-						size="sm"
-						variant="default"
-						disabled={isRestartingAgentSession}
-						onClick={() => setIsFreshStartConfirmOpen(true)}
-					>
-						<Play size={12} />
-						<span className="ml-1.5">用原 prompt 全新开局</span>
-					</Button>
-				) : null}
-				<Button
-					size="sm"
-					variant="default"
-					disabled={isRestartingAgentSession}
-					onClick={() => setIsAdoptDialogOpen(true)}
-				>
-					{isRestartingAgentSession ? <Spinner size={12} /> : <History size={12} />}
-					<span className="ml-1.5">从既有 {summary?.agentId === "cursor" ? "Cursor " : ""}对话迁入…</span>
-				</Button>
-			</div>
+			{canStartFreshWithOriginalTaskPrompt || canAdoptExistingAgentConversation ? (
+				<div className="flex flex-wrap gap-2">
+					{canStartFreshWithOriginalTaskPrompt ? (
+						<Button
+							size="sm"
+							variant="default"
+							disabled={isRecoveryActionInFlight}
+							onClick={() => setIsFreshStartConfirmOpen(true)}
+						>
+							{isStartingFreshSession ? <Spinner size={12} /> : <Play size={12} />}
+							<span className="ml-1.5">{isStartingFreshSession ? "正在全新开局…" : "用原 prompt 全新开局"}</span>
+						</Button>
+					) : null}
+					{canAdoptExistingAgentConversation ? (
+						<Button
+							size="sm"
+							variant="default"
+							disabled={isRecoveryActionInFlight}
+							onClick={() => setIsAdoptDialogOpen(true)}
+						>
+							{isRestartingAgentSession ? <Spinner size={12} /> : <History size={12} />}
+							<span className="ml-1.5">从既有 Cursor 对话迁入…</span>
+						</Button>
+					) : null}
+				</div>
+			) : null}
 			<AlertDialog
 				open={isFreshStartConfirmOpen}
 				onOpenChange={(isOpen) => {
@@ -156,9 +179,16 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 					<AlertDialogAction asChild>
 						<Button
 							variant="primary"
+							disabled={isRecoveryActionInFlight}
 							onClick={() => {
 								setIsFreshStartConfirmOpen(false);
-								void onStartFreshAgentSessionWithOriginalTaskPrompt?.();
+								if (!onStartFreshAgentSessionWithOriginalTaskPrompt) {
+									return;
+								}
+								setIsStartingFreshSession(true);
+								void onStartFreshAgentSessionWithOriginalTaskPrompt().finally(() => {
+									setIsStartingFreshSession(false);
+								});
 							}}
 						>
 							全新开局

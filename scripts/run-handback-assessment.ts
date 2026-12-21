@@ -1,13 +1,19 @@
-// 交回联调入口，独立于 v1 的执行和成功收据。只写本工作树的诊断证据，不创建任务、不执行交回。
-import { execFileSync } from "node:child_process";
+// 采证与交回分别执行。旧 collect 永远只供诊断，正式 execute 必须先锁定计划。
+import {
+	collectionPlan,
+	environments,
+	freezeOperationPlan,
+	freezePlan,
+} from "../src/mainline-test-train/handback-plan";
+import { findTracker } from "../src/mainline-test-train/handback-tracking";
+
+export { hasRequiredWebInventory } from "../src/mainline-test-train/handback-plan";
+export { externalTrackerId } from "../src/mainline-test-train/handback-tracking";
+
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type {
-	BaseBranchSyncValidationPlanDecision,
-	HandbackScope,
-} from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import {
 	evaluateHandback,
 	type HandbackPlan,
@@ -39,17 +45,10 @@ import {
 	triageFailingTestFilesTwoOfTwo,
 } from "../src/mainline-test-train/mainline-failure-triage-and-attribution";
 import { readPlatformMainlineTrainStateDetailed } from "../src/mainline-test-train/mainline-test-train-watermark-store";
-import { evaluateTaskMessagePreflightGuard } from "../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
-import {
-	createReadOnlyLocalTaskContextResolver,
-	resolveCanonicalKanbanWorkspace,
-} from "../src/mainline-test-train/run-mainline-test-train-with-auto-triage";
 import { requestHandbackAdvice } from "../src/mainline-test-train/train-failure-assessment";
-import { loadWorkspaceBoardById } from "../src/state/workspace-state";
 import { findInstalledDependencyLockfileMismatches } from "../src/validation-cache/full-test-suite-host-tool-preflight";
 import {
 	captureCleanCandidateTreeSnapshot,
-	computeValidationRuntimeEnvironment,
 	evaluateSharedValidationReceiptSafetyGate,
 	hasPackagedDistributionArtifact,
 	resolveGitCommonDirectory,
@@ -57,102 +56,7 @@ import {
 import { acquireSqliteKernelLock } from "../src/validation-cache/sqlite-kernel-lock";
 import { runReadOnlyGit } from "../src/validation-cache/validation-cache-io";
 import { createTemporaryValidationWorktree } from "../src/validation-cache/validation-worktree";
-import { getTaskWorktreePath } from "../src/workspace/task-worktree";
-import { analyzeAlwaysSkippedTestFile } from "./run-affected-checks";
-import {
-	collectAllRootTestFilesByProject,
-	runCommandStreaming,
-	runIncrementalFullCheckCli,
-} from "./run-incremental-full-check";
-
-function environments(root: string) {
-	const runtime = computeValidationRuntimeEnvironment(root, { dependencyScope: "root" });
-	return {
-		rootEnvironment: runtime.environmentKeySha256,
-		platformKey: runtime.platformKey,
-		webEnvironment: computeValidationRuntimeEnvironment(root, { dependencyScope: "web" }).environmentKeySha256,
-	};
-}
-
-export function hasRequiredWebInventory(scope: HandbackScope, webRuntimeAffected: boolean) {
-	return (
-		scope.allWebTests.length > 0 ||
-		(!webRuntimeAffected && !scope.requiredAffectedTests.some((file) => file.startsWith("web-ui/")))
-	);
-}
-
-function freezePlan(root: string, source: "train" | "candidate", flags: string[], strictResult = false): HandbackPlan {
-	if (
-		flags.some(
-			(f) =>
-				!["--require-full", "--high-semantic-conflict"].includes(f) &&
-				!/^--base-ref=[a-zA-Z0-9][a-zA-Z0-9_./-]*$/u.test(f),
-		)
-	)
-		throw new Error("仅允许传入原始基线、全量及语义约束");
-	const safety = evaluateSharedValidationReceiptSafetyGate({ suiteScope: "root-tests", repositoryPath: root });
-	if (!safety.allowed && safety.reason !== "packaged_dist_present") throw new Error("交回采证环境不适用");
-	const snapshot = captureCleanCandidateTreeSnapshot(root);
-	const decision: BaseBranchSyncValidationPlanDecision & { handbackScope: HandbackScope } = JSON.parse(
-		execFileSync(
-			process.execPath,
-			["--import", "tsx", "scripts/plan-base-branch-sync-validation.ts", "--json", "--handback-scope", ...flags],
-			{ cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
-		),
-	);
-	const { handbackScope: scope, conditionalValidationPreview: train } = decision;
-	const binding = decision.validationPlan.candidateBinding;
-	if (strictResult && source === "candidate")
-		scope.blockers = scope.blockers.filter((reason) => reason !== "unresolved_train_failure");
-	if (
-		!binding.fixedBaseCommitSha ||
-		binding.candidateHeadSha !== snapshot.commitSha ||
-		binding.candidateTreeOid !== snapshot.treeOid ||
-		binding.worktreeDirty ||
-		!scope ||
-		!hasRequiredWebInventory(scope, decision.webRuntimeAffected) ||
-		scope.blockers.length ||
-		scope.unknownReasons.length ||
-		(!strictResult && decision.route !== "inline_full_before_handback") ||
-		(source === "train" && !train)
-	) {
-		throw new Error(
-			`无可评估范围，沿用原验证计划 ${[...(scope?.blockers ?? []), ...(scope?.unknownReasons ?? [])].join(",")}`,
-		);
-	}
-	runReadOnlyGit(root, ["merge-base", "--is-ancestor", binding.fixedBaseCommitSha, "HEAD"]);
-	const baseTree = runReadOnlyGit(root, ["rev-parse", `${binding.fixedBaseCommitSha}^{tree}`]).trim();
-	const allRoot = Object.values(collectAllRootTestFilesByProject(root)).flat().sort();
-	if (scope.requiredAffectedTests.some((f) => !allRoot.includes(f) && !scope.allWebTests.includes(f)))
-		throw new Error("存在无法核实的必跑文件");
-	const rootFiles = source === "train" ? scope.requiredAffectedTests.filter((f) => !f.startsWith("web-ui/")) : allRoot;
-	const webFiles =
-		source === "train"
-			? scope.requiredAffectedTests.filter((f) => f.startsWith("web-ui/"))
-			: decision.webRuntimeAffected
-				? scope.allWebTests
-				: [];
-	const inactiveIntegrations = scope.requiredAffectedTests.filter(
-		(f) =>
-			f.endsWith(".integration.test.ts") &&
-			!scope.changedFiles.includes(f) &&
-			analyzeAlwaysSkippedTestFile(f, readFileSync(join(root, f), "utf8")).alwaysSkipped,
-	);
-	return {
-		source,
-
-		inactiveIntegrations,
-		binding,
-		scope,
-		...environments(root),
-		manifest: snapshot.contentManifestSha256,
-		baseTree,
-		rootFiles,
-		webFiles,
-		packaged: source === "candidate" && hasPackagedDistributionArtifact(root),
-		...(train && !strictResult ? { train } : {}),
-	};
-}
+import { runCommandStreaming, runIncrementalFullCheckCli } from "./run-incremental-full-check";
 
 async function runFiles(root: string, files: string[], signal: AbortSignal) {
 	const project = handbackProject(files[0]);
@@ -243,43 +147,24 @@ async function probe(
 	});
 }
 
-export function externalTrackerId(
-	columns: readonly {
-		id: string;
-		cards: readonly { id: string; prompt: string; taskDescription?: string | null }[];
-	}[],
-	owner: string,
-	marker: string,
+export function collectionReceipt(
+	plan: HandbackPlan,
+	evidence: Observations,
+	digest: string,
+	originalExitCode: number,
 ) {
-	const matches = columns
-		.filter((column) => column.id !== "done" && column.id !== "trash")
-		.flatMap((column) => column.cards)
-		.filter((card) => card.id !== owner && (card.taskDescription?.includes(marker) || card.prompt.includes(marker)));
-	return matches.length === 1 ? matches[0].id : null;
+	const preview = previewHandback(plan, evidence, Date.now(), null);
+	const { disposition, reason, trackingMarker } = preview;
+	return {
+		digest,
+		...(plan.operationId ? { disposition, reason, trackingMarker } : preview),
+		originalExitCode,
+		retryCollection: isInterruptedCollectionOnly(evidence),
+	};
 }
 
-// 仅复用已经登记且仍可执行的跟踪卡。队列受理、派修提示或本地文本不能代替权威卡片。
-async function findTracker(root: string, marker: string, baseRef: string) {
-	const workspace = await resolveCanonicalKanbanWorkspace(root, resolveGitCommonDirectory(root), null);
-	if (workspace.status !== "found") return null;
-	const board = await loadWorkspaceBoardById(workspace.workspace.workspaceId, { requireCompleteRead: true });
-	const owners = board?.columns
-		.filter((c) => c.id !== "trash")
-		.flatMap((c) => c.cards)
-		.filter((card) => {
-			if (
-				card.worktreeMode === "inplace" ||
-				(card.baseRef ?? "main").replace(/^refs\/heads\//u, "") !== baseRef.replace(/^refs\/heads\//u, "")
-			)
-				return false;
-			const path = getTaskWorktreePath(workspace.workspace.repoPath, card.id);
-			return existsSync(path) && realpathSync(path) === realpathSync(root);
-		});
-	if (owners?.length !== 1) return null;
-	const id = externalTrackerId(board.columns, owners[0].id, marker);
-	if (!id) return null;
-	const context = await createReadOnlyLocalTaskContextResolver(workspace)(id);
-	return evaluateTaskMessagePreflightGuard(context, id).blocked ? null : id;
+function writeReceipt(plan: HandbackPlan, evidence: Observations, digest: string, originalExitCode: number) {
+	process.stdout.write(`\n${JSON.stringify(collectionReceipt(plan, evidence, digest, originalExitCode))}\n`);
 }
 
 async function main([mode, source, ...args]: string[]) {
@@ -290,12 +175,22 @@ async function main([mode, source, ...args]: string[]) {
 		if (mode === "revoke") return revokeHandback(dir, source);
 		const record = readObservations(dir, source);
 		const evidence = record.evidence;
-		const plan = freezePlan(
-			root,
-			record.source,
-			record.flags,
-			record.source === "candidate" && evidence.exitCode === 0,
-		);
+		const recompute = () =>
+			record.plan.operationId
+				? freezeOperationPlan(
+						root,
+						record.source,
+						record.plan.operationId,
+						process.env.KANBAN_TASK_ID ?? "",
+						"recheck",
+					)
+				: freezePlan(
+						root,
+						record.source,
+						record.flags,
+						record.source === "candidate" && evidence.exitCode === 0 ? "diagnostic_pass" : "start",
+					);
+		const plan = await recompute();
 		if (
 			evidence.planDigest !== evidenceDigest(plan) ||
 			record.subject !== handbackSubject(plan) ||
@@ -321,8 +216,7 @@ async function main([mode, source, ...args]: string[]) {
 				try {
 					await completeEvidence(root, plan, evidence, delta, controller.signal);
 					controller.signal.throwIfAborted();
-					if (evidence.planDigest !== evidenceDigest(freezePlan(root, record.source, record.flags)))
-						throw new Error("补证期间候选或基线变化");
+					if (evidence.planDigest !== evidenceDigest(await recompute())) throw new Error("补证期间候选或基线变化");
 				} catch (error) {
 					interruption = error instanceof Error ? error : new Error(String(error));
 					delta.segments.push({
@@ -339,9 +233,7 @@ async function main([mode, source, ...args]: string[]) {
 				process.exitCode = record.originalExitCode;
 				try {
 					const merged = saveSupplement(dir, source, delta);
-					process.stdout.write(
-						`${JSON.stringify({ ...previewHandback(plan, merged, Date.now(), null), originalExitCode: record.originalExitCode })}\n`,
-					);
+					writeReceipt(plan, merged, source, record.originalExitCode);
 				} catch (error) {
 					if (interruption)
 						throw new AggregateError(
@@ -365,9 +257,24 @@ async function main([mode, source, ...args]: string[]) {
 		process.exitCode = preview.decision || preview.disposition === "passed" ? 0 : 2;
 		return;
 	}
-	if (mode !== "collect" || (source !== "train" && source !== "candidate"))
-		throw new Error("用法：collect train|candidate 或 complete|recheck|revoke <摘要>");
-	const plan = freezePlan(root, source, args);
+	if (!["collect", "plan", "execute"].includes(mode) || (source !== "train" && source !== "candidate"))
+		throw new Error(
+			"用法：plan train|candidate <操作号>、执行冻结计划、collect train|candidate 或 complete|recheck|revoke <摘要>",
+		);
+	let plan: HandbackPlan;
+	if (mode === "collect") plan = freezePlan(root, source, args);
+	else {
+		if (args.includes("--require-full") || args.includes("--high-semantic-conflict"))
+			throw new Error("严格全量或高语义风险禁止条件交回");
+		if (args.length !== (mode === "plan" ? 1 : 2)) throw new Error("须使用原操作和计划");
+		const bound = await freezeOperationPlan(root, source, args[0], process.env.KANBAN_TASK_ID ?? "");
+		if (mode === "plan") {
+			process.stdout.write(`${JSON.stringify({ validationPlan: collectionPlan(bound) })}\n`);
+			return;
+		}
+		if (args[1] !== evidenceDigest(bound)) throw new Error("正式采证计划已变化");
+		plan = bound;
+	}
 	if (findInstalledDependencyLockfileMismatches(root).length) throw new Error("依赖未就绪");
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const subject = handbackSubject(plan);
@@ -375,7 +282,7 @@ async function main([mode, source, ...args]: string[]) {
 	if (!lock.acquired) throw new Error("同一候选采证中");
 	try {
 		requireNewHandback(dir, subject);
-		await collect(root, dir, source, args, plan);
+		await collect(root, dir, source, mode === "collect" ? args : [], plan);
 	} finally {
 		await lock.release();
 	}
@@ -536,6 +443,18 @@ async function completeEvidence(
 		);
 }
 
+// 受控中断只允许用同一原件补齐一次。已确认的区间或内容漂移仍使原件失效。
+function plannerSignal(error: unknown) {
+	if (!(error instanceof Error) || !("signal" in error)) return null;
+	return error.signal === "SIGTERM" || error.signal === "SIGINT" || error.signal === "SIGKILL" ? error.signal : null;
+}
+export function collectionFailureSegment(checkingFinalBinding: boolean, error: unknown, aborted: boolean) {
+	const timedOut = error instanceof Error && "code" in error && error.code === "ETIMEDOUT";
+	return checkingFinalBinding && !aborted && !timedOut && !plannerSignal(error)
+		? "collection_invalidated"
+		: "collection_interrupted";
+}
+
 async function collect(root: string, dir: string, source: "candidate" | "train", args: string[], plan: HandbackPlan) {
 	const evidence: Observations = {
 		schemaVersion: 1,
@@ -582,19 +501,21 @@ async function collect(root: string, dir: string, source: "candidate" | "train",
 			);
 		}
 		controller.signal.throwIfAborted();
-		const strictResult = source === "candidate" && evidence.exitCode === 0;
+		const strictResult = !plan.operationId && source === "candidate" && evidence.exitCode === 0;
 		if (strictResult) {
 			delete plan.train;
 			evidence.planDigest = evidenceDigest(plan);
 		}
 		checkingFinalBinding = true;
-		if (evidence.planDigest !== evidenceDigest(freezePlan(root, source, args, strictResult)))
-			throw new Error("验证期间基线、候选或覆盖范围变化");
+		const current = plan.operationId
+			? await freezeOperationPlan(root, source, plan.operationId, process.env.KANBAN_TASK_ID ?? "", "recheck")
+			: freezePlan(root, source, args, strictResult ? "diagnostic_pass" : "start");
+		if (evidence.planDigest !== evidenceDigest(current)) throw new Error("验证期间基线、候选或覆盖范围变化");
 	} catch (error) {
 		evidence.segments.push({
-			name: checkingFinalBinding ? "collection_invalidated" : "collection_interrupted",
+			name: collectionFailureSegment(checkingFinalBinding, error, controller.signal.aborted),
 			exitCode: 2,
-			signal: controller.signal.reason ?? null,
+			signal: controller.signal.reason ?? plannerSignal(error),
 			files: null,
 		});
 		evidence.exitCode ||= 2;
@@ -603,10 +524,7 @@ async function collect(root: string, dir: string, source: "candidate" | "train",
 		process.off("SIGINT", cancel);
 		process.off("SIGTERM", cancel);
 		const digest = saveObservations(dir, source, args, plan, evidence);
-		const preview = previewHandback(plan, evidence, Date.now(), null);
-		process.stdout.write(
-			`${JSON.stringify({ digest, ...preview, retryCollection: isInterruptedCollectionOnly(evidence) })}\n`,
-		);
+		writeReceipt(plan, evidence, digest, evidence.exitCode);
 		process.exitCode = evidence.exitCode;
 	}
 }

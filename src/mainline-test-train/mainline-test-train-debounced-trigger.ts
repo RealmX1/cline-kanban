@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { publicMainRef } from "../cross-device-sync/public-first";
 import { readVerifiedRemoteTrainGreen } from "../cross-device-sync/train-integration";
@@ -95,6 +95,7 @@ import {
 	pendingBatchSince,
 	trainRetry,
 } from "./train-supervision";
+import { resolveCanonicalMainRepositoryRoot } from "./train-workspace";
 
 export const MAINLINE_TRAIN_LAUNCHD_LABEL = "com.realmx1.cline-kanban-mainline-test-train";
 
@@ -296,9 +297,7 @@ function isDeferredDispatchOutcome(outcome: DebouncedTrainTriggerResult["outcome
 	);
 }
 
-export function resolveCanonicalMainRepositoryRoot(repoRoot: string, gitCommonDirectory: string): string {
-	return basename(gitCommonDirectory) === ".git" ? dirname(gitCommonDirectory) : resolve(repoRoot);
-}
+export { resolveCanonicalMainRepositoryRoot } from "./train-workspace";
 
 export function computeSafeBaseRefHash(baseRef: string): string {
 	const safe = baseRef.replace(/[^a-zA-Z0-9._-]/gu, "_").slice(0, 32);

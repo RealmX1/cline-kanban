@@ -155,6 +155,8 @@ export interface ActiveProcessState {
 	// 失明，而那正是「反复陈旧化 → 前端自动续跑」这类成环形态的样子。本字段与 active 同生共死，结构上
 	// 不存在 null。何况 summary.startedAt 是给 UI 的展示字段，它的含义将来若被改动，不该静默改掉熔断判定。
 	terminalSessionIncarnationSpawnedAtEpochMs: number;
+	// 本代进程启动后是否已观测到可信进展（本代上报原生会话身份或本代可信对话活动），用于区分启动期即失败与建连后瞬时崩溃。
+	establishedProgressInThisIncarnation?: boolean;
 	// Records whether this PTY has already opened a native conversation.
 	antigravityNativeConversationObserved?: boolean;
 	// Records the most recent OSC title terminal state reported by agy (e.g. initializing, idle, working).

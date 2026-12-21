@@ -17,9 +17,11 @@ import { createTempDir } from "../../utilities/temp-dir";
 import {
 	buildDelivery,
 	buildExecution,
+	buildFinding,
 	buildObservation,
 	buildSession,
 	buildTask,
+	createInMemoryMonitoringStore,
 	HOUR,
 	MINUTE,
 	NOW,
@@ -32,12 +34,13 @@ beforeEach(() => {
 	tmp = createTempDir();
 });
 afterEach(() => tmp.cleanup());
-const creator = { ...ORCHESTRATOR, conversationSessionId: "side" };
+const creator = { ...ORCHESTRATOR, conversationSessionId: "side", conversationSessionRole: "side" } as const;
 const child = buildTask({ creator });
 const parent = buildTask({
 	taskId: creator.taskId,
 	taskCreatedAt: creator.taskCreatedAt,
 	creator: { kind: "user" },
+	liveSideSessionIds: ["side"],
 	session: buildSession({ conversationSessionId: creator.taskId, reclaimedAt: NOW - MINUTE, liveness: "exited" }),
 });
 const receipt = (m: CreatorMessage, at: number, overrides: Partial<ObservedDelivery> = {}) =>
@@ -300,7 +303,82 @@ it("首轮已被接受，第二次尚未确认时不会把首发误报为超时"
 		),
 	).toEqual([]);
 });
-it("采样间崩溃与空闲回收分别记录，换代后持续崩溃只向创建方合并通报，不启动会话", async () => {
+it("Review 创建方已退出，巡查完成摘要和半小时后的发布提醒均不入队，之后也没有中断条目", async () => {
+	const owner = buildTask({
+		...parent,
+		column: "review",
+		creator: { ...ORCHESTRATOR, taskId: "upstream" },
+	});
+	const tasks = [
+		buildTask({ creator: { ...creator, conversationSessionId: creator.taskId, conversationSessionRole: "main" } }),
+		owner,
+	];
+	const enqueue = vi.fn(async (_message: CreatorMessage) => {});
+	const alert = vi.fn(async (_text: string) => {});
+	let now = NOW;
+	const observe = () =>
+		buildObservation({
+			observedAt: now,
+			tasks,
+			pendingPublications:
+				now < NOW + 30 * MINUTE
+					? []
+					: [
+							{
+								workspaceId: WORKSPACE,
+								taskId: child.taskId,
+								candidateCommit: "a".repeat(40),
+								pendingSinceAt: NOW + 25 * MINUTE,
+								waitingFor: "web_confirmation",
+							},
+						],
+		});
+	const loop = createDispatchedWorkMonitoringLoop({
+		store: createInMemoryMonitoringStore(),
+		runtimeProcessInstanceId: "isolated",
+		now: () => now,
+		observe: async () => observe(),
+		patrolFindings: async () => ({
+			readable: true,
+			findings: [buildFinding({ ruleId: "patrol", facts: { variant: "done", patrolRunId: "run" } })],
+		}),
+	});
+	try {
+		for (let minute = 0; minute <= 105; minute++) {
+			now = NOW + minute * MINUTE;
+			expect(await loop.tickNow()).toBe("completed");
+			const items = await loop.listPendingItems();
+			expect(
+				items.some((i) => i.source.kind === "rule" && i.source.ruleId === "session_gone_while_in_progress"),
+			).toBe(false);
+			await deliverNotifications(tmp.path, observe(), items, { enqueue, alert });
+		}
+		expect(enqueue).not.toHaveBeenCalled();
+		expect(alert).toHaveBeenCalledTimes(2);
+		expect(alert).toHaveBeenCalledWith(expect.stringContaining("可能已完成"));
+		expect(alert).toHaveBeenCalledWith(expect.stringContaining("发布仍在等待"));
+		// 模拟旧版投递已使卡片前移，交棒后网页未移回，随后运行时正常回收。
+		owner.column = "in_progress";
+		owner.session = buildSession({ conversationSessionId: creator.taskId });
+		for (let minute = 106; minute <= 180; minute++) {
+			now = NOW + minute * MINUTE;
+			if (minute === 166) {
+				owner.session = buildSession({
+					conversationSessionId: creator.taskId,
+					liveness: "exited",
+					reclaimedAt: now,
+					exitCode: 143,
+				});
+			}
+			expect(await loop.tickNow()).toBe("completed");
+		}
+		expect((await loop.listPendingItems()).filter((i) => i.subject.taskId === owner.taskId)).toEqual([]);
+	} finally {
+		await loop.stop();
+	}
+});
+
+it("采样间崩溃仍通报创建方，正常空闲回收不混入中断摘要", async () => {
 	const store = createDispatchedWorkMonitoringStore(tmp.path);
 	const send = vi.fn(async (_m: CreatorMessage) => {});
 	const channels = { enqueue: send, alert: vi.fn(async () => {}) };
@@ -340,9 +418,8 @@ it("采样间崩溃与空闲回收分别记录，换代后持续崩溃只向创�
 		];
 		await loop.tickNow();
 		const items = await loop.listPendingItems();
-		expect(items.map((i) => i.facts.variant)).toEqual(
-			expect.arrayContaining(["ended_in_error", "reclaimed_while_waiting_for_user"]),
-		);
+		expect(items.map((i) => i.facts.variant)).toContain("ended_in_error");
+		expect(items.map((i) => i.facts.variant)).not.toContain("reclaimed_while_waiting_for_user");
 		await deliverNotifications(tmp.path, observe(), items, channels);
 	}
 	expect(send.mock.calls.length).toBeGreaterThan(0);

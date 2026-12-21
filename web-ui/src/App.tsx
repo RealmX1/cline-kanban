@@ -175,6 +175,7 @@ import {
 	prunePendingTaskCardCommandBoardOverlayEntriesSatisfiedByBoard,
 	usePendingTaskCardCommandBoardOverlayEntries,
 } from "@/stores/pending-task-card-command-board-overlay-store";
+import { beginTaskAgentSessionStartRequestInFlight } from "@/stores/task-agent-session-start-request-in-flight-store";
 import { writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab } from "@/stores/workspace-metadata-probe-scope-declaration-inputs-of-browser-tab-store";
 import {
 	getTaskWorkspaceInfo,
@@ -454,7 +455,6 @@ export default function App(): ReactElement {
 	}, [runtimeProjectConfig?.selectedShortcutLabel, shortcuts]);
 	const {
 		upsertSession,
-		startTaskSession,
 		createTaskConversationSession,
 		actOnAutomaticFailureContinuation,
 		continueConnectionRetrySessions,
@@ -1419,21 +1419,74 @@ export default function App(): ReactElement {
 		[],
 	);
 
-	// 终端面板上「对话从未建立」的出路之一：以卡片原 prompt 全新开局（服务端会为这次开局分配新的原生会话 id）。
+	// 终端面板上「对话从未建立」的出路之一：以卡片原 prompt 全新开局（走 taskCardAction 并显式带
+	// discardPriorAgentConversationAndStartFresh，才能打破停在 waiting_for_evidence 的死结并避免直调 runtime 被拒）。
 	// 面板只在人确认过 prompt 预览之后才调到这里。
 	const handleStartFreshTaskSessionWithOriginalPrompt = useCallback(
 		async (taskId: string) => {
+			if (!projectRuntimeWorkspaceId) {
+				notifyError("No active project workspace.");
+				return;
+			}
 			const selection = findCardSelection(board, taskId);
 			if (!selection) {
 				notifyError("Card not found in the workspace board.");
 				return;
 			}
-			const result = await startTaskSession(selection.card);
-			if (!result.ok) {
-				notifyError(result.message);
+			if (selection.column.id !== "backlog" && selection.column.id !== "in_progress") {
+				notifyError(
+					"全新开局只在 In Progress 列执行；请先将此任务移回 In Progress，再点「用原 prompt 全新开局」。",
+				);
+				return;
+			}
+			const startRequestInFlight = beginTaskAgentSessionStartRequestInFlight(
+				projectRuntimeWorkspaceId,
+				selection.card.id,
+			);
+			try {
+				const result = await startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime({
+					workspaceId: projectRuntimeWorkspaceId,
+					taskId: selection.card.id,
+					expectedTaskIncarnationCreatedAtEpochMs: selection.card.createdAt,
+					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(
+						selection.card.id,
+					),
+					discardPriorAgentConversationAndStartFresh: true,
+					skipTaskProjectAssignmentPreflight: true,
+					currentProjectBoardForOptimisticOverlay: board,
+				});
+				if (
+					result.taskCardActionCommandExecutionOutcome ===
+					"rejected_because_another_command_is_in_flight_for_task_card"
+				) {
+					return;
+				}
+				if (result.taskCardActionCommandExecutionOutcome === "command_failed") {
+					notifyError(result.commandFailureMessage);
+					return;
+				}
+				const { response } = result;
+				if (response.ensuredTaskWorktreeWarningMessage) {
+					showAppToast({
+						intent: "warning",
+						icon: "warning-sign",
+						message: response.ensuredTaskWorktreeWarningMessage,
+						timeout: 7000,
+					});
+				}
+				if (
+					response.agentSessionStartOutcome === "backlog_task_start_readiness_review_pending" ||
+					response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
+					response.agentSessionStartOutcome === "agent_session_start_failed" ||
+					response.agentSessionStartOutcome === "agent_session_has_prior_conversation_so_fresh_start_was_refused"
+				) {
+					notifyError(response.agentSessionStartFailureMessage ?? "Could not start task session.");
+				}
+			} finally {
+				startRequestInFlight.finish();
 			}
 		},
-		[board, startTaskSession],
+		[board, projectRuntimeWorkspaceId],
 	);
 
 	const { flushPendingWorkspaceStatePersistImmediately } = useWorkspacePersistence({

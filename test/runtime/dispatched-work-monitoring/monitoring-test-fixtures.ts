@@ -44,6 +44,7 @@ export function buildSession(overrides: Partial<ObservedSession> = {}): Observed
 		acceptance: { state: "accepted", pendingSinceAt: NOW - 3 * HOUR, belongsToCurrentIncarnation: true },
 		startupPrompt: { state: "accepted", registeredAt: NOW - 3 * HOUR },
 		reclaimedAt: null,
+		reclaimedAfterIdle: overrides.reclaimedAt != null,
 		endedSinceAt: null,
 		automaticRecoveryPending: false,
 		explicitlyStopped: false,

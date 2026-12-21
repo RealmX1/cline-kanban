@@ -65,6 +65,10 @@ function readSyncTaskOperands(argv: readonly string[]): string[] {
 		"--expected-approval-mode",
 		"--approve-publication",
 		"--candidate",
+		"--task-validation",
+		"--handback-assessment",
+		"--failure-context",
+		"--context",
 	]);
 	const operands: string[] = [];
 	const start = argv[0] === process.execPath || argv[0] === "node" ? 2 : 0;
@@ -88,6 +92,12 @@ export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv):
 			(subcommand === "configuration-recheck" || (subcommand === "configuration-status" && argv.includes("--probe")))
 		)
 			fallback = 240_000;
+		if (
+			command === "cross-device-sync" &&
+			subcommand === "handback-validation" &&
+			argv.some((a) => a === "--failure-context" || a.startsWith("--failure-context="))
+		)
+			fallback = argv.includes("--locked") ? 5_000 : 180_000;
 		if (command === "cross-device-sync" && subcommand === "sync-task") {
 			fallback = mode === "publish" ? 24 * 60 * 60_000 + 600_000 : 300_000;
 		}

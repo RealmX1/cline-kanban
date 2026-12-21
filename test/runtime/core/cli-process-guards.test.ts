@@ -19,6 +19,8 @@ describe("cli-process-guards", () => {
 			{ args: ["publish", "--repo", "task", "--validated", "abc"] },
 			{ args: ["--repo", "task", "publish", "--validated", "abc"] },
 			{ args: ["--repo=task", "--validated", "abc", "--expected-approval-mode=prompt", "publish"] },
+			{ args: ["--task-validation", "op/a/b", "publish"] },
+			{ args: ["--handback-assessment", "op/a/b", "publish"] },
 			{ args: ["--validated=abc", "--", "publish"] },
 		])("按位置参数识别发布模式 $args", ({ args }) => {
 			vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
@@ -26,6 +28,17 @@ describe("cli-process-guards", () => {
 				const expected = 24 * 60 * 60_000 + 600_000;
 				expect(resolveCliHardTimeoutMs([...sync, ...args])).toBe(expected);
 				expect(resolveCliHardTimeoutMs(["node", "kanban", "--port", "3484", ...sync, ...args])).toBe(expected);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		});
+		it("正式复核在锁外有独立预算，锁内不重规划", () => {
+			vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
+			try {
+				const args = ["cross-device-sync", "handback-validation"];
+				expect(resolveCliHardTimeoutMs([...args, "--failure-context", "op/key"])).toBe(180000);
+				expect(resolveCliHardTimeoutMs([...args, "--failure-context=op/key", "--locked"])).toBe(5000);
+				expect(resolveCliHardTimeoutMs([...args, "--capabilities"])).toBe(35000);
 			} finally {
 				vi.unstubAllEnvs();
 			}

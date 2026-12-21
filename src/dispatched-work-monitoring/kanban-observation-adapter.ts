@@ -916,6 +916,13 @@ export function createKanbanMonitoringObserver(
 				: null,
 			startupPrompt: (incarnationId && input.startupPromptsByIncarnationId?.get(incarnationId)) || null,
 			reclaimedAt,
+			// PTY host 在运行时缺席期间回收只确认根进程，不逐个复核后代。这里不授予重启资格。
+			reclaimedAfterIdle:
+				reclaimedAt !== null &&
+				reclamation?.reclamationTrigger === "response_generation_grace_period_expired" &&
+				reclamation.completedAt !== null &&
+				reclamation.survivingDescendantPids.length === 0 &&
+				reclamation.failureReason === null,
 			endedSinceAt,
 			automaticRecoveryPending:
 				facets.liveness === "retrying" ||
@@ -1034,6 +1041,20 @@ export function createKanbanMonitoringObserver(
 			const liveSessionById = new Map(
 				deps.listLiveSessionSummaries(workspaceId).map((summary) => [summary.taskId, summary]),
 			);
+			// 主会话有独立的完整观察。侧会话仅取运行时确认活着的 ID，盘上旧快照不能证明存活。
+			const liveSidesByTask = new Map<string, string[]>();
+			for (const summary of liveSessionById.values()) {
+				const metadata = summary.taskConversationSessionMetadata;
+				if (
+					!metadata ||
+					metadata.taskConversationSessionRole === "main" ||
+					resolveSessionFacets(summary).liveness !== "live"
+				)
+					continue;
+				const ids = liveSidesByTask.get(metadata.workspaceTaskId) ?? [];
+				ids.push(summary.taskId);
+				liveSidesByTask.set(metadata.workspaceTaskId, ids);
+			}
 			const resolveSessionSummary = (conversationSessionId: string): RuntimeTaskSessionSummary | null => {
 				const persisted = persistedSessions[conversationSessionId];
 				return (
@@ -1127,6 +1148,7 @@ export function createKanbanMonitoringObserver(
 					agentId,
 					creator: creationOrigin.creator,
 					stoppedSessionIds: explicitStopSessionIds === null ? null : (stoppedByTask.get(card.id) ?? []),
+					liveSideSessionIds: liveSidesByTask.get(card.id) ?? [],
 					handover: currentHandover,
 					requestedModel,
 					requestedModelSource:

@@ -329,6 +329,7 @@ function createHarness(
 			idempotencyKey = KEY,
 			requiredNativeIndependentUserTurnSessionId?: string,
 			text = "后台工作完成通知",
+			source = "background-work-completion",
 		) {
 			const response = await enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				{
@@ -340,7 +341,7 @@ function createHarness(
 				{
 					taskId: TASK_ID,
 					text,
-					source: "background-work-completion",
+					source,
 					idempotencyKey,
 					promptSha256: "sha-1",
 					maxWaitForAgentIdleMs,
@@ -2252,6 +2253,75 @@ describe("被看板空闲回收的会话：程序化队首唤醒后投递", () =
 		return (await readWorkspaceQueuedTaskPromptDeliverySnapshot(WORKSPACE_ID)).entriesByTaskId[TASK_ID]?.[0]
 			?.reclaimedAgentSessionWakeAttempts;
 	}
+
+	it("监控摘要入队后被回收：不唤醒，记未投递，后续普通消息仍可唤醒", async () => {
+		const wake = vi.fn(async () => ({ outcome: "woken" as const }));
+		const subject = harness({ wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake });
+		subject.observe(generatingSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		expect(await readStates()).toEqual(["queued"]);
+		subject.observe(cleanlyReclaimedSummary());
+		await subject.dispatcher.whenIdle();
+		expect(wake).not.toHaveBeenCalled();
+		expect(subject.sends).toHaveLength(0);
+		expect(await readLedgerRecord()).toMatchObject({
+			terminal_delivery_status: "delivery_failed",
+			terminal_delivery_failure_reason: "session_ended_before_delivery",
+		});
+		await subject.enqueueProgrammatic(60_000, true, "ordinary");
+		expect(wake).toHaveBeenCalledOnce();
+	});
+
+	it("模态待答回收没有新的交棒，监控队首也要立即让位", async () => {
+		const subject = harness();
+		const question = stoppedSummary(1, { userTurnKind: "question" });
+		subject.observe(question);
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		subject.observe(question);
+		await subject.dispatcher.whenIdle();
+		expect(await readStates()).toEqual(["queued"]);
+		subject.observe({ ...cleanlyReclaimedSummary(), userTurnKind: "question" });
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends).toHaveLength(0);
+		expect((await readLedgerRecord())?.terminal_delivery_failure_reason).toBe("session_ended_before_delivery");
+	});
+
+	it("认领监控摘要后发前复核发现回收，立即退场", async () => {
+		const subject = harness({
+			onProjectedQueueChanged: (_workspaceId, projected) => {
+				if (projected[TASK_ID]?.[0]?.deliveryState === "claimed_for_dispatch")
+					subject.observe(cleanlyReclaimedSummary());
+			},
+		});
+		subject.observe(stoppedSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		expect(subject.sends).toHaveLength(0);
+		expect((await readLedgerRecord())?.terminal_delivery_failure_reason).toBe("session_ended_before_delivery");
+	});
+
+	it.each(["pty", "acp"] as const)("%s 接手监控摘要后，实际写入前退出也按离线退回", async (transport) => {
+		const subject = harness({
+			unifiedTaskChatTransport: transport,
+			onProjectedQueueChanged: (_workspaceId, projected) => {
+				if (projected[TASK_ID]?.[0]?.deliveryState === "handed_to_transport")
+					subject.observe(cleanlyReclaimedSummary());
+			},
+		});
+		subject.observe(stoppedSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		expect((await readLedgerRecord())?.terminal_delivery_failure_reason).toBe("session_ended_before_delivery");
+	});
+
+	it("创建会话活着时，监控摘要照常等到空闲投递", async () => {
+		const subject = harness();
+		subject.observe(generatingSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		expect(subject.sends).toHaveLength(0);
+		subject.observe(stoppedSummary(1));
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends).toHaveLength(1);
+		expect((await readLedgerRecord())?.terminal_delivery_status).toBe("delivered_and_submit_confirmed");
+	});
 
 	it("唤醒一次，新活体恢复后不等真人开口即投递，用的是调用方的 key", async () => {
 		let subject: ReturnType<typeof harness> | null = null;

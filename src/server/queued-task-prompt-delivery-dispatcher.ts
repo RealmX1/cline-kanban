@@ -89,7 +89,11 @@ import {
 	routeQueuedTaskPromptDeliveryTerminalOutcome,
 } from "../core/queued-task-prompt-delivery-outcome-routing";
 import { buildRuntimeQueuedTaskPromptDeliveryProjectionsByTaskId } from "../core/queued-task-prompt-delivery-projection";
-import type { InactivityReclaimedTaskSessionProgrammaticWakeOutcome } from "../core/session-activity";
+import {
+	type InactivityReclaimedTaskSessionProgrammaticWakeOutcome,
+	resolveSessionFacets,
+} from "../core/session-activity";
+import { MONITORING_NOTIFICATION_SOURCE } from "../dispatched-work-monitoring/observation";
 import { reconcileManagedTaskPromptDeliveryReceipts } from "../state/managed-task-prompt-delivery-coordinator";
 import { reconcileInjectionLedgerWithSettledProgrammaticInjections } from "../state/mirror-queued-programmatic-injection-outcomes-into-injection-ledger";
 import {
@@ -129,6 +133,19 @@ const PROGRAMMATIC_TERMINAL_DELIVERY_OUTCOME_WAIT_MARGIN_MS = 30_000;
 
 // 会话状态变化导致阻塞原因变化时重发投影的去抖窗口：agent 回合期间 summary 以 50ms 攒批刷新。
 const PROJECTION_REBROADCAST_DEBOUNCE_MS = 150;
+
+function isOfflineMonitoringRecipient(entry: QueuedTaskPromptDeliveryEntry, summary: RuntimeTaskSessionSummary | null) {
+	return (
+		entry.programmaticInjectionLedgerReceiptLink?.injectionSource === MONITORING_NOTIFICATION_SOURCE &&
+		(!summary || resolveSessionFacets(summary).liveness !== "live")
+	);
+}
+
+const offlineMonitoringSettlement: QueuedTaskPromptDeliverySettlement = {
+	outcome: "terminal_failure",
+	failureNote: "创建会话已不在线，工作监控不会唤醒它。",
+	terminalDeliveryReceiptForInjectionLedger: { status: "delivery_failed", reason: "session_ended_before_delivery" },
+};
 
 // 程序化条目截止定时器在截止时刻之后再多等这一点才去收敛：过期判据是 `now >= expiresAt`，定时器偶尔会早到
 // 一两毫秒，早到的那一次什么都收敛不了、又不会再有下一次。
@@ -678,7 +695,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		taskId: string,
 		queueEntryIds: readonly string[],
 		settlement: QueuedTaskPromptDeliverySettlement,
-		isCurrentTransportAttemptActive?: () => boolean,
+		isCurrentTransportAttemptActive?: (entry: QueuedTaskPromptDeliveryEntry) => boolean,
 	) => {
 		const snapshot = await settleQueuedTaskPromptDelivery({
 			workspaceId,
@@ -765,6 +782,35 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
 		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 		const headEntry = awaitingEntries[0];
+		// 观察之后、排队期间都可能回收。监控摘要不能触发下面任一唤醒路径，也不能挡住后面的普通消息。
+		// 明确记为未写入，监控可在原会话恢复后按原有重试窗口重新核对。
+		if (headEntry && isOfflineMonitoringRecipient(headEntry, summary)) {
+			// 待答、交接等阻塞原因可能遮住退出。仍须尊重托管归属、迁移围栏与重启确认。
+			const reason = resolveBlockReasonForEntry(workspaceId, headEntry, summary);
+			const liveness = summary && resolveSessionFacets(summary).liveness;
+			if (
+				reason === "queued_under_another_live_kanban_runtime_instance" ||
+				reason === "task_execution_fenced_by_peer_instance_ownership_transfer" ||
+				reason === "awaiting_human_reconfirmation_after_runtime_restart" ||
+				liveness === "starting" ||
+				liveness === "retrying"
+			)
+				return;
+			const settled = await settleHandedOffRun(
+				workspaceId,
+				taskId,
+				[headEntry.queueEntryId],
+				offlineMonitoringSettlement,
+				(entry) =>
+					!stopped &&
+					!newDispatchAttemptsArePausedForRuntimeHandover &&
+					entry.deliveryState === "queued" &&
+					entry.custodianRuntimeProcessInstanceId === headEntry.custodianRuntimeProcessInstanceId,
+			);
+			const next = listAwaitingDispatchEntries(settled, taskId, now())[0];
+			if (next && next.queueEntryId !== headEntry.queueEntryId) requestDispatchAttempt(workspaceId, taskId);
+			return;
+		}
 		// 没有运行代际（还没有「轮」）的会话里，只有认领导入、本机尚未首次启动的主会话值得为程序化队首唤醒。
 		// 先做不读盘的判断（从没启动过的卡排了空闲投递时，每次派发都会走到这里），最后才读卡核对认领记录。
 		if (summary !== null && turnKey === null && headEntry !== undefined) {
@@ -995,6 +1041,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				nowEpochMs: now(),
 			});
 			await commitSnapshotAndBroadcast(workspaceId, released);
+			if (isOfflineMonitoringRecipient(claimedHead, deps.getTaskSessionSummary(workspaceId, taskId)))
+				requestDispatchAttempt(workspaceId, taskId);
 			return;
 		}
 
@@ -1044,7 +1092,10 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 
-		const validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite = async (): Promise<void> => {
+		let blockedOfflineBeforeWrite = false;
+		const validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite: TaskChatDeliveryWriteValidator = async (
+			phase,
+		) => {
 			if (!(await refreshReportExecutionQualification(workspaceId, claimedHead)))
 				throw new Error("侧会话回报目标的任务执行资格已改变，未写入。");
 			if (stopped) throw new Error("运行时已停止投递，未继续写入终端。");
@@ -1060,6 +1111,10 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			)
 				throw new Error("排队投递已取消或失效，未继续写入终端。");
 			const latest = deps.getTaskSessionSummary(workspaceId, taskId);
+			if (phase !== "after_transport_write" && isOfflineMonitoringRecipient(claimedHead, latest)) {
+				blockedOfflineBeforeWrite = true;
+				throw new Error("监控摘要写入前创建会话已退出。");
+			}
 			if (
 				!latest ||
 				latest.runtimeSessionIncarnationId !== summaryAtSend.runtimeSessionIncarnationId ||
@@ -1079,7 +1134,17 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			}
 		};
 
-		const settleCurrentTransportAttempt = async (settlement: QueuedTaskPromptDeliverySettlement) => {
+		const settleCurrentTransportAttempt = async (outcome: QueuedTaskPromptDeliverySettlement) => {
+			// PTY 将写前校验拦截记为取消，ACP 可能只回未受理。人工取消和可能已写入的回执不能重投。
+			const result = outcome.terminalDeliveryReceiptForInjectionLedger;
+			const deferred =
+				result?.status === "delivery_failed" &&
+				!result.submissionMayHaveStarted &&
+				((result.reason === "cancelled_before_delivery" && blockedOfflineBeforeWrite) ||
+					(result.reason === "no_active_terminal_session" &&
+						(blockedOfflineBeforeWrite ||
+							isOfflineMonitoringRecipient(claimedHead, deps.getTaskSessionSummary(workspaceId, taskId)))));
+			const settlement = deferred ? offlineMonitoringSettlement : outcome;
 			const settled = await settleHandedOffRun(
 				workspaceId,
 				taskId,
@@ -1094,7 +1159,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				},
 				() => !stopped,
 			);
-			// 草稿争用、模态待答和就绪超时可能持续影响整队。只有单条写前取消可在本轮让位。
+			// 草稿争用、模态待答和就绪超时可能持续影响整队。单条写前取消或监控离线退回可以让位。
 			const receipt = settlement.terminalDeliveryReceiptForInjectionLedger;
 			const final = settled.entriesByTaskId[taskId]?.find(
 				(entry) => entry.queueEntryId === claimedHead.queueEntryId,
@@ -1109,7 +1174,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				receipt?.status === "delivery_failed" &&
 				receipt.submissionMayHaveStarted !== true &&
 				final.programmaticInjectionLedgerReceiptLink?.settledTerminalDeliveryReceipt?.reason === receipt.reason &&
-				receipt.reason === "cancelled_before_delivery" &&
+				(receipt.reason === "cancelled_before_delivery" || deferred) &&
 				handedOffAtTurnKeyByTaskKey.get(taskKey) === turnKey
 			) {
 				handedOffAtTurnKeyByTaskKey.delete(taskKey);
@@ -1151,9 +1216,9 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				// 旧的程序队列有 link 但未单列账本任务 ID，仍须用原任务查证；人工队列才没有 link。
 				programmaticInjectionLink ? (programmaticInjectionLink.injectionLedgerTaskId ?? taskId) : undefined,
 				async (phase) => {
-					await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite();
+					await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite(phase);
 					await validateNativeIndependentUserTurnBeforeTerminalWrite?.(phase);
-					await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite();
+					await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite(phase);
 				},
 			);
 		} catch (error) {
@@ -1291,6 +1356,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		const headBlockReason = resolveBlockReasonForEntry(workspaceId, head, summary);
+		// 用户回合内被回收时没有新的交棒，模态待答甚至不会改变阻塞原因。
+		if (isOfflineMonitoringRecipient(head, summary)) requestDispatchAttempt(workspaceId, summary.taskId);
 		const previousHeadBlockReason = lastObservedHeadBlockReasonByTaskKey.get(taskKey);
 		if (previousHeadBlockReason !== headBlockReason) {
 			lastObservedHeadBlockReasonByTaskKey.set(taskKey, headBlockReason);
