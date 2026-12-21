@@ -11,6 +11,10 @@ export interface HostTaskCard {
 	workspaceId: string;
 	taskId: string;
 	taskCreatedAt: number;
+	/** 用于核对同代卡的开场消息，不写入收录进度。 */
+	initialPrompt?: string;
+	/** 独立任务草稿可能由模型生成，卡片没有保留是否手改过题面的证据。 */
+	fromIndependentTaskDraft?: boolean;
 	/** 看板的列：backlog、in_progress、review、validation、trash（trash 就是 Done）。 */
 	columnId: string;
 	isShelved: boolean;
@@ -116,7 +120,9 @@ export interface UserIntentHostAccess {
 	normalizeDeliveryBody(text: string): string;
 	listDeliveries(workspaceId: string, kanbanSessionIds: readonly string[]): Promise<HostDeliveryRead>;
 	/** 建卡的是谁；查不到时为 null。 */
-	queryTaskCreatorCategory(card: HostTaskCard): Promise<TaskCreatorCategoryAnswer | null>;
+	queryTaskCreatorCategory(
+		card: Pick<HostTaskCard, "workspaceId" | "taskId" | "taskCreatedAt">,
+	): Promise<TaskCreatorCategoryAnswer | null>;
 	/** 正文里有没有额度或用量信息；有则返回原因，没有返回 null。 */
 	rejectTextCarryingQuotaInformation(text: string): string | null;
 	sendProgramMessage(input: {

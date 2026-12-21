@@ -4,6 +4,7 @@ import {
 	classifySessionUserInputs,
 	type DeliveryRecordForClassification,
 	indexOtherSessionDeliveriesByBody,
+	matchesTaskPrompt,
 	type ParsedUserInput,
 	type SessionClassificationContext,
 } from "../../../src/user-intent-records/utterance-collection";
@@ -223,6 +224,93 @@ it("建卡时的首条消息：建卡人是用户才收；自带程序声明的�
 			context({ rejectUtteranceText: (text) => (text.includes("额度") ? "含额度信息" : null) }),
 		).excludedCounts,
 	).toEqual({ contains_quota_information: 1 });
+});
+
+it("程序题面既能按原样匹配，也能按去掉命令和 ESC 的转录匹配，分叉副本同样排除", () => {
+	const body = "示例任务的运行结果如下，日志中含有样式控制符。\n\u001b[36m示例\u001b[0m";
+	const opening = delivery({ messageType: "session_startup", normalizedBody: `/plan ${body}` });
+	const visible = body.replaceAll("\u001b", "");
+	const inputs = [prompt({ text: body }), prompt({ text: visible, messageId: "without-esc" })];
+	expect(classifySessionUserInputs(inputs, context({ deliveries: [opening] })).utterances).toEqual([]);
+	const copy = classifySessionUserInputs(
+		inputs,
+		context({ otherSessionDeliveriesByBody: indexOtherSessionDeliveriesByBody([opening]) }),
+	);
+	expect(copy.excludedCounts).toEqual({ carried_over_from_other_session: 2 });
+	const typed = "请保留示例。";
+	const mixed = classifySessionUserInputs([prompt({ text: typed + visible })], context({ deliveries: [opening] }));
+	expect(mixed.utterances.map(userWrittenWholeText)).toEqual([typed]);
+});
+
+it("投递归档缺失时只排除带完整固定声明的会话回报，保留用户讨论或引用它的话", () => {
+	const report =
+		"来自会话 task-conversation-session-11111111-2222-4333-8444-555555555555 的 Agent 回报（程序化消息，不代表真人批准）：\n\n示例文件已生成。";
+	const result = classifySessionUserInputs(
+		[
+			prompt({ text: report }),
+			prompt({ messageId: "crlf", text: ` \n${report.replaceAll("\n", "\r\n")}` }),
+			prompt({ messageId: "quote", text: `我看到的是下面这条：\n${report}` }),
+			prompt({ messageId: "similar", text: "来自会话 t1234 的 Agent 回报怎么查？" }),
+		],
+		context({ earliestDeliveryRegisteredAt: null }),
+	);
+	expect(result.excludedCounts).toEqual({ declared_programmatic: 2 });
+	expect(result.utterances.map((entry) => entry.messageId)).toEqual(["quote", "similar"]);
+});
+
+it("带图题面核对正文，路径头和启动前复核修订不能当引文", () => {
+	const body = "绘制图表";
+	const header = "Attached reference images:\r\n1. /fixture/example.png\r\n\r\nTask:\r\n";
+	const revision = "\n\n## 启动前复核修订\n来源：开启复核 example\n已完成导入。";
+	for (const suffix of ["", revision]) {
+		const text = header + (body + suffix).replaceAll("\n", "\r\n");
+		const input = prompt({ text });
+		const deliveries = [delivery({ messageType: "session_startup", normalizedBody: body + suffix })];
+		expect(matchesTaskPrompt(input, body + suffix, Date.parse("2026-11-20T10:00:00.720Z"))).toBe(true);
+		expect(classifySessionUserInputs([input], context({ deliveries })).utterances).toEqual([]);
+		const human = classifySessionUserInputs([input], context({ deliveries, taskCreatedByHumanUser: true }));
+		expect(human.utterances.map(userWrittenWholeText)).toEqual([body]);
+	}
+});
+
+it("无时间戳仍核对题面，允许转录去掉超链接控制字符，普通换行和制表符不能忽略", () => {
+	const input = prompt({ text: "样例\r\n]8示例\t输出", utteredAt: null });
+	expect(matchesTaskPrompt(input, "样例\n\u001b]8示例\u0007\t输出", 1000)).toBe(true);
+	expect(matchesTaskPrompt(input, "样例\n]8示例输出", 1000)).toBe(false);
+});
+
+it("用户点击提交的自动诊断表单不整篇算作建卡键入", () => {
+	const text = "## Bug 描述\n示例故障\n\n### 环境信息（自动采集）\n- App 版本: example";
+	const deliveries = [delivery({ messageType: "session_startup", normalizedBody: text })];
+	const result = classifySessionUserInputs([prompt({ text })], context({ deliveries, taskCreatedByHumanUser: true }));
+	expect(result.utterances).toEqual([]);
+});
+
+it("计划模式下带图登记和分叉转录可能只一侧保留 /plan，人工题面不引用路径", () => {
+	const body = "按附件对齐示例中的两个标题，保留当前配色。";
+	const header = "Attached reference images:\n1. /fixture/sample.png\n\nTask:\n";
+	const opening = delivery({ messageType: "session_startup", normalizedBody: `/plan ${header}${body}` });
+	for (const command of ["", "/plan "]) {
+		const input = prompt({ text: `${command}${header}${body}`.replaceAll("\n", "\r\n") });
+		const own = context({ deliveries: [opening] });
+		expect(classifySessionUserInputs([input], own).utterances).toEqual([]);
+		const human = classifySessionUserInputs([input], { ...own, taskCreatedByHumanUser: true });
+		expect(human.utterances.map(userWrittenWholeText)).toEqual([body]);
+		const copy = context({ otherSessionDeliveriesByBody: indexOtherSessionDeliveriesByBody([opening]) });
+		expect(classifySessionUserInputs([input], copy).utterances).toEqual([]);
+	}
+});
+
+it("后来发送的子串不会盖过启动登记，计划模式的核对跟进草稿不收", () => {
+	const snippet = "这是表单里的合成示例项目描述";
+	const text = `/plan 请根据以下来源背景和补充需求开展后续工作，先核查真实表现，不预设存在故障。\n\n## 来源\n\n${snippet}\n\n## 选中的核对项（创建草稿时的快照）\n\n示例`;
+	const deliveries = [
+		delivery({ messageType: "human_message", normalizedBody: snippet }),
+		delivery({ messageType: "session_startup", normalizedBody: text }),
+	];
+	expect(
+		classifySessionUserInputs([prompt({ text })], context({ deliveries, taskCreatedByHumanUser: true })).utterances,
+	).toEqual([]);
 });
 
 it("很短的程序正文只在整条消息就是它时才算对上；登记时间离得太远的不算", () => {
