@@ -668,6 +668,9 @@ describe("对端入口的 procedure 守卫", () => {
 
 	it("实例级只读 procedure 不接受带限定项目 ID 的浏览器转发", () => {
 		for (const path of [
+			"taskTopicsPeer.readLocal",
+			"taskTopicsPeer.readSnapshot",
+			"taskTopicsPeer.correct",
 			"deviceUsagePeer.readLocal",
 			"deviceUsagePeer.checkClaudeActivity",
 			"deviceUsage.getOverview",
