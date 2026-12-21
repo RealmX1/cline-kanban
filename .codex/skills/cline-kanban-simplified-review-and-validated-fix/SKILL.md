@@ -5,7 +5,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 
 # 简化 RVF：独立审核 → 核实并修复 → 修复复审
 
-**以本机 main 为准**：读主仓（`git rev-parse --path-format=absolute --git-common-dir` 父目录），worktree 副本可能旧。`$L` 指主仓 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/scripts/launch-rvf-reviewer.mjs`，`$R` 指本轮临时目录。
+**以本机 main 为准**：读主仓（`git rev-parse --path-format=absolute --git-common-dir` 父目录），worktree 副本可能旧。`$L` 指主仓 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/scripts/launch-rvf-reviewer.mjs`，`$R` 指本轮独立目录。
 
 ## 何时用 / 跳过
 
@@ -13,7 +13,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 
 ## 1. 快照与材料
 
-- 先过 `npm run check:task` 再打快照派审，不与审核并行跑全量检查；快照后至审核结束不改工作树。
+- 先过 `npm run check:task` 再打快照派审，不与审核并行跑全量检查；快照后至普通首审结束不改工作树。可直接以本轮私有归档目录作为 `$R`，避免后台写入时搬移。
 - 打快照：`node "$L" snapshot --worktree <工作树> --round-dir "$R" --label review --from <起点>`（首轮 `git merge-base <baseRef> HEAD`，后续轮用上轮 `snapshotCommit`；跨轮回落见 [testing-and-archive-rules.md](references/testing-and-archive-rules.md)）。
 - **只给原文**：Initial Prompt（`task get-current-task` 存文件）、用户答复原文、批准方案路径。**禁给**摘要、改动清单、主 agent/上轮结论、时间压力或引导语。
 
@@ -29,6 +29,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 ## 3. 整合与 4. 核实修复
 
 - 等全席交付或确认不可用再汇总，保留原报告。发现表：`编号｜来源及位置｜严重度｜判定｜依据｜修复｜测试`，附注/沿用设计/未覆盖/不成立全入表。
+- **此时才考虑一次可选追加**。验证强度存疑、有资源风险或方案取舍明显时，依[首报后试点](references/after-review.md)后台并行追加，立即继续核实和修复。首审材料和提示完全不变，追加不计交付数、不补派、不等齐；修复复审不追加。
 - **先核实再修**：复现/读代码/写失败测试；Codex 沙箱 EPERM/SQLite 锁与未检 E2E 须沙箱外复现或说明取舍。可派 subagent（给原文与整合稿，并行划清文件归属）。
 - 成立项必修或说明权衡；新发现单列；仅范围/取舍/偏离需求上报用户。修复附测试，先 `npm run check:task` + 定向回归；溢出与列车见 [testing-and-archive-rules.md](references/testing-and-archive-rules.md)。
 
@@ -38,5 +39,6 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 - 派一席审修复 diff：默认 `agy`（若主 Agent 同为 `agy` 默认家族则用 `--seat agy --profile backup --seat-name agy-carbon` 异家族对照；若主模型为 Carbon 则用默认 Neon），不可用降级 `claude` 或 `codex` 当代席位（并发/安全可加派 `codex`；不回退上一代模型），`--round-dir "$R/fix-review"`（`--min-delivered 1`），只给原文（可附保留项纯事实清单）。复审发现同样按 3–4 步整合核实处理。默认只复审一层，不索要通过/不通过；追加复查须确认值得并传 `--recheck-justification "<依据>"`。
 - 修复改变了部署影响（新增协议/schema/依赖/CLI 入口等）时，按 PDV authoring Step 7 追加声明（`declare-impact` 只增不减）。
 - **派审时与结束时各记一条 Kanban progress**。同步 `main` 按真实授权执行。
+- 已追加的轮次在最终裁量时用 `node "$L" supplement-summary --round-dir "$R" --close` 读已有意见。按当前候选逐项核实，缺证不投票，确证严重问题及时处理。普通首报统计单列。
 - 汇报首段固定：派出/交付席数与模型；发现/成立/修复数；审核区间（`fromCommit..snapshotCommit`）；修复复审席位、结果及之后是否有未审核改动；随后写修复、未修理由、待定项与归档路径。
 - 归档至 `~/.local/share/cline-kanban/task-archives/<taskId>-<简述>/rvf-<日期>/`（stdout 先 gzip，必含 `report-to-user.md`，详则见 [testing-and-archive-rules.md](references/testing-and-archive-rules.md)）。
