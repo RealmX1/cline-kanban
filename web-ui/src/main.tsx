@@ -3,6 +3,7 @@ import { Toaster } from "sonner";
 
 import App from "@/App";
 import { AppErrorBoundary } from "@/components/app-error-boundary";
+import { CockpitPage } from "@/components/cockpit/page";
 import { PasscodeGateProvider } from "@/components/passcode-gate";
 import { TaskVisualizationPreviewPage } from "@/components/task-visualization-preview-page";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -46,6 +47,8 @@ ReactDOM.createRoot(root).render(
 					<ExpandedForegroundViewProvider>
 						{window.location.pathname === "/task-visualization-preview" ? (
 							<TaskVisualizationPreviewPage />
+						) : new URLSearchParams(window.location.search).get("view") === "cockpit" ? (
+							<CockpitPage />
 						) : (
 							<App />
 						)}

@@ -46,7 +46,8 @@
 	},
 	"src/dispatched-work-monitoring/pending-item.ts#PENDING_ITEM_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "b9a0d164e6bd9bb6cc947a88498ba4285247a7e04ff8c4d36ae67e508d518354"
+		"shapeSha256": "c34246fdaf7097b9af296c1ffcae32ac13fd28b5e07d0963e0e593f73872497f",
+		"compatibleChangeReason": "关闭后重开时新增可选 reopenedGeneration，原有字段和监控内部编号不变。旧条目可缺省，新字段被旧读取器忽略，旧链接仍须按发生与版本核验。"
 	},
 	"src/dispatched-work-monitoring/scorecard.ts#SCORECARD_FORMAT_VERSION": {
 		"version": 1,

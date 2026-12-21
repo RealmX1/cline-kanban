@@ -380,8 +380,9 @@ function capDecisions(records: PersistedAgentRaisedPendingUserDecision[]): Persi
 
 export async function readAgentRaisedPendingUserDecisions(
 	workspaceId: string,
+	options: { requireCompleteRead?: boolean } = {},
 ): Promise<PersistedAgentRaisedPendingUserDecision[]> {
-	return await readRawDecisions(workspaceId);
+	return await readRawDecisions(workspaceId, options.requireCompleteRead);
 }
 
 export async function readAllAgentRaisedPendingUserDecisions(): Promise<

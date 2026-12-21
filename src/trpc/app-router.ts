@@ -19,6 +19,7 @@ import {
 	systemPromptSettingsSchema,
 } from "../core/agent-system-prompt-contract";
 import type {
+	CockpitService,
 	QueuedTaskPromptDeliveryEntry,
 	RuntimeAddBacklogTaskRequest,
 	RuntimeAddBacklogTaskResponse,
@@ -251,6 +252,11 @@ import type {
 } from "../core/api-contract";
 import {
 	authorizedUnretainableSessionHandoverSchema,
+	cockpitItemSchema,
+	cockpitListSchema,
+	cockpitReadSchema,
+	cockpitSummarySchema,
+	cockpitTargetSchema,
 	globalMarkdownDraftCreateInputSchema,
 	globalMarkdownDraftDeleteInputSchema,
 	globalMarkdownDraftDeleteResultSchema,
@@ -1117,6 +1123,7 @@ export interface RuntimeTrpcContext {
 		ClaudeAccountUsageMonitorService,
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
+	cockpit?: CockpitService;
 	dispatchedWorkMonitoringApi?: DispatchedWorkMonitoringApi;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	forgetPeerVisualizationContent?: (peerId: string, keep?: { grantId: string; addedAtEpochMs: number }) => void;
@@ -2483,7 +2490,33 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 		}),
 });
 
-// 派出工作的监控：查询为主。条目里不含额度或用量，任务 agent（例如编排方）可以读。
+const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+	if (
+		!isVerifiedHumanBrowserSession(ctx) ||
+		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin ||
+		ctx.requestedWorkspaceId ||
+		ctx.browserViewingPeerKanbanInstanceProjectId
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "请在本实例看板页面打开驾驶舱。" });
+	if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "驾驶舱暂不可用。" });
+	return next({ ctx: { cockpit: ctx.cockpit } });
+});
+// 私有查询使用 POST，避免目标及证据引用进入请求 URL。
+const cockpitRouter = t.router({
+	getInboxBadgeSummary: cockpitProcedure
+		.output(cockpitSummarySchema)
+		.mutation(({ ctx }) => ctx.cockpit.getInboxBadgeSummary()),
+	listItems: cockpitProcedure
+		.input(cockpitReadSchema)
+		.output(cockpitListSchema)
+		.mutation(({ ctx, input }) => ctx.cockpit.listItems(input)),
+	getItem: cockpitProcedure
+		.input(cockpitTargetSchema)
+		.output(cockpitItemSchema.nullable())
+		.mutation(({ ctx, input }) => ctx.cockpit.getItem(input)),
+});
+
+// 派出工作的监控：查询为主，任务 agent 可读。
 const requireDispatchedWorkMonitoringApi = (ctx: RuntimeTrpcContext): DispatchedWorkMonitoringApi => {
 	if (!ctx.dispatchedWorkMonitoringApi) {
 		throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "派出工作的监控尚未就绪" });
@@ -6012,6 +6045,7 @@ type RuntimeAppRouterProcedureRecord = {
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
 	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
+	cockpit: typeof cockpitRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
 	support: typeof runtimeApplicationSupportProcedureRouter;
@@ -6046,6 +6080,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	taskCommandExecution: runtimeApplicationTaskCommandExecutionProcedureRouter,
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
 	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,
+	cockpit: cockpitRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,
 	support: runtimeApplicationSupportProcedureRouter,

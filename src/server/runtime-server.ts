@@ -17,6 +17,7 @@ import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
+import { collectItems, createCockpitService } from "../cockpit/service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
 import { IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES } from "../core/agent-idle-context-compaction-policy";
 import type {
@@ -819,6 +820,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return Array.from(summariesByTaskId.values());
 	};
 	// 派出工作的监控：规则循环与通知，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
+	const cockpit = createCockpitService(() => collectItems(listProjectRuntimeSessionSummaries));
 	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
 		listLiveSessionSummaries: listProjectRuntimeSessionSummaries,
 		enqueue: async ({ workspaceId, createdAt, ...message }) => {
@@ -2824,6 +2826,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				? dailyWorkProgressStatisticsService
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
+			cockpit,
 			dispatchedWorkMonitoringApi: dispatchedWorkMonitoringService.api,
 			deviceUsageApi: {
 				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
@@ -3192,6 +3195,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			// ── Passcode gate (remote mode only) ──────────────────────────────
 			const passcodeActive = isRemoteMode && isPasscodeEnabled();
 			if (pathname === "/api/passcode/status") {
+				// 独立页面不连接全量状态流。Vite 直达和运行时重启后，也经原有浏览器来源检查恢复本机页面会话。
+				if (
+					!passcodeActive &&
+					req.method === "GET" &&
+					hasBrowserRequestOriginHeaders(req.headers) &&
+					isTrustedBrowserOriginForQuotaControlPlane(req) &&
+					!hasValidLocalBrowserUiSessionCookie(req.headers.cookie)
+				)
+					res.appendHeader("Set-Cookie", buildLocalBrowserUiSessionSetCookieHeader(tlsConfig !== null));
 				if (passcodeActive) {
 					const token = extractSessionTokenFromCookie(req.headers.cookie);
 					const authenticated = token !== null && validateSession(token);

@@ -226,7 +226,7 @@
 			}
 		},
 		{
-			"includes": ["src/dispatched-work-monitoring/**/*.ts"],
+			"includes": ["src/dispatched-work-monitoring/**/*.ts", "src/cockpit/**/*.ts"],
 			"linter": {
 				"rules": {
 					"style": {

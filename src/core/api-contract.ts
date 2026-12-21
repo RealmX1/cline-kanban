@@ -8,6 +8,7 @@ import {
 	backlogTaskCreationRepositoryBaselineSchema,
 	backlogTaskStartReadinessReviewSchema,
 } from "./backlog-task-start-readiness-contract";
+import { type CockpitList, type CockpitRead, type CockpitTarget, cockpitRowSchema } from "./cockpit-contract";
 import { mainlineTestTrainWarningSchema } from "./mainline-test-train-warning-contract";
 
 export * from "./backlog-task-start-readiness-contract";
@@ -7797,6 +7798,8 @@ export const runtimeHookIngestResponseSchema = z.object({
 });
 export type RuntimeHookIngestResponse = z.infer<typeof runtimeHookIngestResponseSchema>;
 
+export * from "./cockpit-contract";
+
 // ── 待答用户决策的读写契约（会话被回收后仍能重现并作答）─────────────────────────────────
 // decisionKind 刻意只有两种、**没有 plan_review**：计划审批不做 carry-forward。
 export const runtimePendingUserDecisionQuestionAnswerDraftSchema = z.object({
@@ -7817,6 +7820,41 @@ export const runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema = z.object({
 export type RuntimeAgentRaisedPendingUserDecisionAnswerDraft = z.infer<
 	typeof runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema
 >;
+
+export const cockpitItemSchema = cockpitRowSchema.extend({
+	sourceRef: z.object({
+		instanceId: z.string().nullable(),
+		kind: z.string(),
+		sourceId: z.string(),
+		version: z.string(),
+		workspaceId: z.string().optional(),
+		taskId: z.string().optional(),
+		taskCreatedAt: z.number().optional(),
+		conversationSessionId: z.string().optional(),
+	}),
+	sourceStatus: z.string(),
+	observedAt: z.number(),
+	askedAt: z.number().optional(),
+	firstDetectedAt: z.number().nullable(),
+	earliestSignAt: z.number().nullable(),
+	questionId: z.string().nullable(),
+	question: z.string().nullable(),
+	recommendation: z.string().nullable(),
+	risk: z.string().nullable(),
+	confidence: z.string().nullable(),
+	nextStep: z.string().nullable(),
+	evidence: z.array(z.object({ partId: z.string(), label: z.string(), text: z.string() })),
+	capabilities: z.array(z.string()),
+	handling: z.string().nullable(),
+	orderedQuestions: z.array(runtimeAgentRaisedDecisionQuestionSchema),
+});
+export type CockpitItem = z.infer<typeof cockpitItemSchema>;
+
+export interface CockpitService {
+	getInboxBadgeSummary(): Promise<Pick<CockpitList, "counts" | "complete" | "version">>;
+	listItems(request: CockpitRead): Promise<CockpitList>;
+	getItem(target: CockpitTarget): Promise<CockpitItem | null>;
+}
 
 export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({
 	nativeToolCallOutcome: z.enum(["interrupted_without_answer", "failed_without_answer"]).optional(),

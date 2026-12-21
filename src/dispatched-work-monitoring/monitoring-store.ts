@@ -79,6 +79,19 @@ export function prunePendingItemsForProjection(items: readonly PendingItem[], no
 	return [...unresolved, ...closedNewestFirst.slice(0, closedBudget)];
 }
 
+/** 面向只读页面。未初始化和确实为空不同，损坏时不能触发写者的保全逻辑。 */
+export async function readMonitoringProjection(
+	directory = getDispatchedWorkMonitoringDirectory(),
+): Promise<PendingItem[] | null> {
+	try {
+		return pendingItemsFileSchema.parse(JSON.parse(await readFile(join(directory, "pending-items.json"), "utf8")))
+			.items;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+}
+
 function eventLogFileName(at: number): string {
 	const date = new Date(at);
 	const month = String(date.getUTCMonth() + 1).padStart(2, "0");
