@@ -38,6 +38,7 @@ const recordSchema = z.object({
 		})
 		.nullable(),
 	agentProcessLaunchMayHaveBegun: z.boolean(),
+	waitingForLockInWorkspaceId: z.string().optional(),
 	lastAttemptRuntimeInstanceId: z.string().nullable(),
 	lastRecoveryConditionFingerprint: z.string().nullable(),
 	failureHistory: z.array(z.object({ occurredAtEpochMs: z.number(), message: z.string() })),
