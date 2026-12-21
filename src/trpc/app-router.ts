@@ -911,6 +911,8 @@ import type { PublicMainConfirmations } from "../cross-device-sync/publication-a
 import type { DailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
 import { collectDiagnosticRetentionProcessCounters } from "../diagnostics/diagnostic-retention-process-counters";
 import {
+	addMonitoringSupervisionSubscriptionRequestSchema,
+	addMonitoringSupervisionSubscriptionResponseSchema,
 	type DispatchedWorkMonitoringApi,
 	getMonitoringPendingItemRequestSchema,
 	getMonitoringPendingItemResponseSchema,
@@ -918,8 +920,12 @@ import {
 	judgeMonitoringPendingItemResponseSchema,
 	listMonitoringPendingItemsRequestSchema,
 	listMonitoringPendingItemsResponseSchema,
+	listMonitoringSupervisionSubscriptionsRequestSchema,
+	listMonitoringSupervisionSubscriptionsResponseSchema,
 	monitoringScorecardResponseSchema,
 	monitoringStatusResponseSchema,
+	removeMonitoringSupervisionSubscriptionRequestSchema,
+	removeMonitoringSupervisionSubscriptionResponseSchema,
 } from "../dispatched-work-monitoring/monitoring-api-contract";
 import {
 	fileExchangeInspectRequestSchema,
@@ -2469,11 +2475,30 @@ const runtimeApplicationDispatchedWorkMonitoringProcedureRouter = t.router({
 	getScorecard: localInstanceAdministrationProcedure
 		.output(monitoringScorecardResponseSchema)
 		.query(async ({ ctx }) => await requireDispatchedWorkMonitoringApi(ctx).getScorecard()),
-	// 唯一的写动作：给一条发现判真假。只改监控自己的条目与成绩单，不碰卡片、会话或投递。
+	// 给一条发现判真假：只改监控自己的条目与成绩单，不碰卡片、会话或投递。
 	judgePendingItem: localInstanceAdministrationProcedure
 		.input(judgeMonitoringPendingItemRequestSchema)
 		.output(judgeMonitoringPendingItemResponseSchema)
 		.mutation(async ({ ctx, input }) => await requireDispatchedWorkMonitoringApi(ctx).judgePendingItem(input)),
+	listSupervisionSubscriptions: localInstanceAdministrationProcedure
+		.input(listMonitoringSupervisionSubscriptionsRequestSchema.optional())
+		.output(listMonitoringSupervisionSubscriptionsResponseSchema)
+		.query(
+			async ({ ctx, input }) =>
+				await requireDispatchedWorkMonitoringApi(ctx).listSupervisionSubscriptions(input ?? {}),
+		),
+	addSupervisionSubscription: localInstanceAdministrationProcedure
+		.input(addMonitoringSupervisionSubscriptionRequestSchema)
+		.output(addMonitoringSupervisionSubscriptionResponseSchema)
+		.mutation(
+			async ({ ctx, input }) => await requireDispatchedWorkMonitoringApi(ctx).addSupervisionSubscription(input),
+		),
+	removeSupervisionSubscription: localInstanceAdministrationProcedure
+		.input(removeMonitoringSupervisionSubscriptionRequestSchema)
+		.output(removeMonitoringSupervisionSubscriptionResponseSchema)
+		.mutation(
+			async ({ ctx, input }) => await requireDispatchedWorkMonitoringApi(ctx).removeSupervisionSubscription(input),
+		),
 });
 
 const runtimeApplicationClaudeAccountUsageMonitorProcedureRouter = t.router({

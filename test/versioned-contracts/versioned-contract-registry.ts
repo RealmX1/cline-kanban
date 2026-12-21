@@ -467,6 +467,15 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		sources: [{ file: "src/dispatched-work-monitoring/scorecard.ts", roots: ["monitoringScorecardSchema"] }],
 	},
 	{
+		versionConstant: "MONITORING_SUBSCRIPTIONS_FORMAT_VERSION",
+		sources: [
+			{
+				file: "src/dispatched-work-monitoring/subscriptions.ts",
+				roots: ["MONITORING_SUBSCRIPTIONS_FORMAT_VERSION", "monitoringSubscriptionsFileSchema"],
+			},
+		],
+	},
+	{
 		versionConstant: "INCREMENTAL_LEDGER_SCHEMA_VERSION",
 		sources: [
 			{ file: "src/validation-cache/incremental-full-suite-ledger.ts", roots: ["incrementalFullSuiteLedgerSchema"] },

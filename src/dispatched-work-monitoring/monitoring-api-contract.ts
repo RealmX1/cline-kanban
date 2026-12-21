@@ -2,6 +2,7 @@
 
 import { z } from "zod";
 import { type PendingItem, pendingItemSchema } from "./pending-item";
+import { type MonitoringSupervisionSubscription, monitoringSupervisionSubscriptionSchema } from "./subscriptions";
 
 export const DISPATCHED_WORK_MONITORING_PENDING_ITEM_LIST_LIMIT_MAX = 500;
 
@@ -37,6 +38,111 @@ export const judgeMonitoringPendingItemRequestSchema = z.object({
 export type JudgeMonitoringPendingItemRequest = z.input<typeof judgeMonitoringPendingItemRequestSchema>;
 export const judgeMonitoringPendingItemResponseSchema = z.object({ item: pendingItemSchema.nullable() });
 export type JudgeMonitoringPendingItemResponse = z.infer<typeof judgeMonitoringPendingItemResponseSchema>;
+
+export const listMonitoringSupervisionSubscriptionsRequestSchema = z.object({
+	recipientWorkspaceId: z.string().min(1).optional(),
+	recipientProjectPath: z.string().min(1).optional(),
+	recipientTaskId: z.string().min(1).optional(),
+	recipientConversationSessionId: z.string().min(1).optional(),
+	targetWorkspaceId: z.string().min(1).optional(),
+	targetProjectPath: z.string().min(1).optional(),
+	targetTaskId: z.string().min(1).optional(),
+	scopeKind: z.enum(["task", "created_by_task"]).optional(),
+});
+export type ListMonitoringSupervisionSubscriptionsRequest = z.input<
+	typeof listMonitoringSupervisionSubscriptionsRequestSchema
+>;
+export const listMonitoringSupervisionSubscriptionsResponseSchema = z.object({
+	subscriptions: z.array(monitoringSupervisionSubscriptionSchema),
+});
+export type ListMonitoringSupervisionSubscriptionsResponse = z.infer<
+	typeof listMonitoringSupervisionSubscriptionsResponseSchema
+>;
+
+export const addMonitoringSupervisionSubscriptionRequestSchema = z.object({
+	recipient: z.object({
+		workspaceId: z.string().min(1).optional(),
+		projectPath: z.string().min(1).optional(),
+		taskId: z.string().min(1),
+		conversationSessionId: z.string().min(1),
+		expectedTaskCreatedAt: z.number().int().nonnegative().optional(),
+	}),
+	scope: z.discriminatedUnion("kind", [
+		z.object({
+			kind: z.literal("task"),
+			workspaceId: z.string().min(1).optional(),
+			projectPath: z.string().min(1).optional(),
+			taskId: z.string().min(1),
+			expectedTaskCreatedAt: z.number().int().nonnegative().optional(),
+		}),
+		z.object({
+			kind: z.literal("created_by_task"),
+			creatorWorkspaceId: z.string().min(1).optional(),
+			creatorProjectPath: z.string().min(1).optional(),
+			creatorTaskId: z.string().min(1),
+			expectedCreatorTaskCreatedAt: z.number().int().nonnegative().optional(),
+			creatorConversationSessionId: z.string().min(1).optional(),
+			targetWorkspaceId: z.string().min(1).optional(),
+			targetProjectPath: z.string().min(1).optional(),
+		}),
+	]),
+	note: z.string().max(200).nullable().default(null),
+});
+export type AddMonitoringSupervisionSubscriptionRequest = z.input<
+	typeof addMonitoringSupervisionSubscriptionRequestSchema
+>;
+export const addMonitoringSupervisionSubscriptionResponseSchema = z.object({
+	subscription: monitoringSupervisionSubscriptionSchema,
+	created: z.boolean(),
+});
+export type AddMonitoringSupervisionSubscriptionResponse = z.infer<
+	typeof addMonitoringSupervisionSubscriptionResponseSchema
+>;
+
+export const removeMonitoringSupervisionSubscriptionRequestSchema = z.union([
+	z.object({
+		id: z.string().min(1),
+	}),
+	z.object({
+		recipient: z.object({
+			workspaceId: z.string().min(1).optional(),
+			projectPath: z.string().min(1).optional(),
+			taskId: z.string().min(1),
+			conversationSessionId: z.string().min(1),
+		}),
+		allForRecipient: z.literal(true).optional(),
+		scope: z
+			.discriminatedUnion("kind", [
+				z.object({
+					kind: z.literal("task"),
+					workspaceId: z.string().min(1).optional(),
+					projectPath: z.string().min(1).optional(),
+					taskId: z.string().min(1),
+				}),
+				z.object({
+					kind: z.literal("created_by_task"),
+					creatorWorkspaceId: z.string().min(1).optional(),
+					creatorProjectPath: z.string().min(1).optional(),
+					creatorTaskId: z.string().min(1),
+					creatorConversationSessionId: z.string().min(1).optional(),
+					targetWorkspaceId: z.string().min(1).optional(),
+					targetProjectPath: z.string().min(1).optional(),
+				}),
+			])
+			.optional(),
+	}),
+]);
+export type RemoveMonitoringSupervisionSubscriptionRequest = z.input<
+	typeof removeMonitoringSupervisionSubscriptionRequestSchema
+>;
+export const removeMonitoringSupervisionSubscriptionResponseSchema = z.object({
+	removedCount: z.number().int().nonnegative(),
+	removedSubscriptions: z.array(monitoringSupervisionSubscriptionSchema),
+});
+export type RemoveMonitoringSupervisionSubscriptionResponse = z.infer<
+	typeof removeMonitoringSupervisionSubscriptionResponseSchema
+>;
+export type { MonitoringSupervisionSubscription };
 
 const observationGapSchema = z.object({
 	scope: z.enum(["tasks", "deliveries", "executions", "publications", "expected_models", "creation_origins"]),
@@ -116,8 +222,20 @@ export interface DispatchedWorkMonitoringApi {
 	listPendingItems(input: ListMonitoringPendingItemsRequest): Promise<ListMonitoringPendingItemsResponse>;
 	getPendingItem(input: { id: string }): Promise<GetMonitoringPendingItemResponse>;
 	getScorecard(): Promise<MonitoringScorecardResponse>;
-	/** 唯一的写动作，只改监控自己的条目与成绩单，不碰任何卡片或会话。 */
+	/** 给一条发现判真假，只改监控自己的条目与成绩单，不碰任何卡片或会话。 */
 	judgePendingItem(input: JudgeMonitoringPendingItemRequest): Promise<JudgeMonitoringPendingItemResponse>;
+	/** 查询显式登记的监督订阅。 */
+	listSupervisionSubscriptions(
+		input: ListMonitoringSupervisionSubscriptionsRequest,
+	): Promise<ListMonitoringSupervisionSubscriptionsResponse>;
+	/** 显式登记监督订阅（只改监控自己的订阅文件，不自动为其他会话订阅）。 */
+	addSupervisionSubscription(
+		input: AddMonitoringSupervisionSubscriptionRequest,
+	): Promise<AddMonitoringSupervisionSubscriptionResponse>;
+	/** 取消显式监督订阅，并触发排队中未发出摘要的前置拦截。 */
+	removeSupervisionSubscription(
+		input: RemoveMonitoringSupervisionSubscriptionRequest,
+	): Promise<RemoveMonitoringSupervisionSubscriptionResponse>;
 }
 
 export function filterPendingItemsForListing(

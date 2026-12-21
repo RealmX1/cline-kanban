@@ -7,6 +7,12 @@
 /** 监控摘要只投活会话。投递队列和规则都按账本来源识别，不能从正文推断。 */
 export const MONITORING_NOTIFICATION_SOURCE = "dispatched_work_monitor";
 
+/** 队列写入前因监督订阅失效/取消而拦截监控摘要时镜像进账本的固定说明，用于与人工取消严格区分。 */
+export const MONITORING_UNSUBSCRIBED_CANCELLATION_FAILURE_NOTE = "工作监控监督订阅已取消或资格失效，未投递该摘要。";
+
+/** 投递前复核监控摘要资格的四态结果：deferred 表示订阅有效但收件方暂停（搁置/Stop），indeterminate 表示暂时读不到状态。 */
+export type MonitoringDeliveryAuthorizationVerdict = "authorized" | "unauthorized" | "deferred" | "indeterminate";
+
 export type ObservedTurnOwner = "agent" | "user" | null;
 export type ObservedLiveness = "none" | "starting" | "live" | "retrying" | "exited" | "failed" | "interrupted";
 export type ObservedUserTurnKind =
@@ -35,6 +41,8 @@ export type ObservedTaskCreator =
 			taskCreatedAt: number | null;
 			conversationSessionId?: string;
 			conversationSessionRole?: "main" | "side" | "unknown";
+			/** 建卡来源并非本机关系账本核实记录（如跨实例未核实声明）时为 true。 */
+			originUnverified?: boolean;
 	  }
 	| { kind: "user" }
 	| { kind: "unknown" };

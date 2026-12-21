@@ -13,6 +13,10 @@ import type { ObservedDelivery, PatrolCard } from "../../../src/dispatched-work-
 import { createPatrol, patrolCardKey, patrolMaterial } from "../../../src/dispatched-work-monitoring/patrol";
 import { validateReport } from "../../../src/dispatched-work-monitoring/patrol-report";
 import { MONITORING_RULES } from "../../../src/dispatched-work-monitoring/rules";
+import {
+	MONITORING_SUBSCRIPTIONS_FORMAT_VERSION,
+	saveMonitoringSubscriptions,
+} from "../../../src/dispatched-work-monitoring/subscriptions";
 import { createTempDir } from "../../utilities/temp-dir";
 import {
 	buildDelivery,
@@ -57,8 +61,36 @@ const receipt = (m: CreatorMessage, at: number, overrides: Partial<ObservedDeliv
 		...overrides,
 	});
 
+async function subscribeCreatorSide(directory: string, subscribedAt: number = NOW - HOUR) {
+	await saveMonitoringSubscriptions(directory, {
+		formatVersion: MONITORING_SUBSCRIPTIONS_FORMAT_VERSION,
+		subscriptions: [
+			{
+				id: "sub-creator-side",
+				recipient: {
+					workspaceId: creator.workspaceId,
+					taskId: creator.taskId,
+					taskCreatedAt: creator.taskCreatedAt,
+					conversationSessionId: creator.conversationSessionId,
+					conversationSessionRole: "side",
+				},
+				scope: {
+					kind: "created_by_task",
+					creatorWorkspaceId: creator.workspaceId,
+					creatorTaskId: creator.taskId,
+					creatorTaskCreatedAt: creator.taskCreatedAt,
+					creatorConversationSessionId: creator.conversationSessionId,
+				},
+				subscribedAt,
+				note: null,
+			},
+		],
+	});
+}
+
 async function replay() {
 	const store = createDispatchedWorkMonitoringStore(tmp.path);
+	await subscribeCreatorSide(tmp.path);
 	const events: CreatorMessage[] = [];
 	const alerts: string[] = [];
 	const channels = {
@@ -378,8 +410,9 @@ it("Review 创建方已退出，巡查完成摘要和半小时后的发布提醒
 	}
 });
 
-it("采样间崩溃仍通报创建方，正常空闲回收不混入中断摘要", async () => {
+it("采样间崩溃仍通报已显式监督的会话，正常空闲回收不混入中断摘要", async () => {
 	const store = createDispatchedWorkMonitoringStore(tmp.path);
+	await subscribeCreatorSide(tmp.path, NOW - 2 * HOUR);
 	const send = vi.fn(async (_m: CreatorMessage) => {});
 	const channels = { enqueue: send, alert: vi.fn(async () => {}) };
 	let now = NOW - HOUR;
