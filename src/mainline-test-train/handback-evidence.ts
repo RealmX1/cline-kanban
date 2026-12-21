@@ -61,7 +61,12 @@ export function exactFiles(actual: string[], expected: string[]) {
 }
 
 export function failureSignatures(file: FileEvidence) {
-	return file.failures.map((f) => evidenceDigest([file.file, "assertion", f])).sort();
+	// 与 reporter 经 schema 读取后的字段顺序一致，跨语言回读、补证不改变跟踪标记。
+	return file.failures
+		.map(({ test, line, column, error, source }) =>
+			evidenceDigest([file.file, "assertion", { test, line, column, error, source }]),
+		)
+		.sort();
 }
 
 export function reviewedFailure(file: FileEvidence) {

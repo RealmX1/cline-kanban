@@ -59,6 +59,8 @@ import { inspectLocalBaseAgainstPublicRemote, refreshLocalBaseFromPublicRemote }
 import { syncTask } from "../cross-device-sync/task-sync";
 import { readLocalInstanceIdentity } from "../cross-device-sync/train-integration";
 import { readCurrentDeployedSourceCommitOfWorkspace } from "../deployment/task-commit-coverage-in-current-deployment";
+import { FAILURE_CAPABILITIES } from "../mainline-test-train/handback-assessment";
+import { assessHandback, prepareHandbackRecheck } from "../mainline-test-train/handback-validation";
 import {
 	assessTaskValidation,
 	prepareTaskValidationRecheck,
@@ -143,21 +145,42 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		);
 	command
 		.command("handback-validation")
-		.description("只读核对当前绑定任务的交回验证范围。不会执行验证或发布。")
+		.description("只读核对当前任务的验证范围或独立失败处置。不会执行验证或发布。")
 		.option("--capabilities", "列出支持的范围复核能力")
 		.option("--repo <path>")
 		.option("--context <operationId/sha256>")
-		.action(async (options: { capabilities?: boolean; repo?: string; context?: string }) =>
-			runCrossDeviceSyncCommand(async () => {
-				if (options.capabilities && !options.context) return { capabilities: [TASK_VALIDATION_CAPABILITY] };
-				if (options.capabilities || !options.context) throw new Error("请单独指定 --capabilities 或 --context");
-				const path = await resolveSyncWorktree(options.repo);
-				const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
-				const bound = await verifyBoundPublicationTaskEnvironment({ path, workspaceId, repoPath });
-				if (!bound) throw new Error("验证资格复核必须绑定任务会话");
-				const taskValidation = await assessTaskValidation(path, bound.taskId, options.context);
-				return { taskValidation, assessmentSha256: digest(JSON.stringify(taskValidation)) };
-			}),
+		.option("--failure-context <operationId/sha256>")
+		.option("--locked", "本地落地锁内只复核已登记的决定")
+		.action(
+			async (options: {
+				capabilities?: boolean;
+				repo?: string;
+				context?: string;
+				failureContext?: string;
+				locked?: boolean;
+			}) =>
+				runCrossDeviceSyncCommand(async () => {
+					if (
+						[options.capabilities, options.context, options.failureContext].filter((v) => v !== undefined)
+							.length !== 1
+					)
+						throw new Error("请单独指定 --capabilities、--context 或 --failure-context");
+					if (options.locked && !options.failureContext) throw new Error("--locked 仅适用于本地失败处置复核");
+					if (options.capabilities)
+						return {
+							localFailureRecheck: true,
+							capabilities: [TASK_VALIDATION_CAPABILITY, ...FAILURE_CAPABILITIES],
+						};
+					const path = await resolveSyncWorktree(options.repo);
+					const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
+					const bound = await verifyBoundPublicationTaskEnvironment({ path, workspaceId, repoPath });
+					if (!bound) throw new Error("验证资格复核必须绑定任务会话");
+					if (options.failureContext)
+						return assessHandback(path, bound.taskId, options.failureContext, options.locked);
+					if (!options.context) throw new Error("复核上下文不能为空");
+					const taskValidation = await assessTaskValidation(path, bound.taskId, options.context);
+					return { taskValidation, assessmentSha256: digest(JSON.stringify(taskValidation)) };
+				}),
 		);
 
 	command
@@ -169,6 +192,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		.option("--approve-publication <signature>", "对 prepare 返回的 approval 作出的 SHA-256 发布签名（Base64）")
 		.option("--candidate <sha>", "cancel 归档指定待发布候选，保留原始对象")
 		.option("--task-validation <operationId/contextSha256/assessmentSha256>", "publish 追加验证资格复核")
+		.option("--handback-assessment <operationId/contextSha256/assessmentSha256>", "publish 追加正式失败处置复核")
 		.action(
 			async (
 				mode: string,
@@ -179,12 +203,17 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					expectedApprovalMode?: string;
 					candidate?: string;
 					taskValidation?: string;
+					handbackAssessment?: string;
 				},
 			) =>
 				runCrossDeviceSyncCommand(async () => {
+					if (options.taskValidation !== undefined && options.handbackAssessment !== undefined)
+						throw new Error("资格复核与失败处置不得同时使用");
 					if (
-						options.taskValidation !== undefined &&
-						(mode !== "publish" || !options.taskValidation || !process.env.KANBAN_TASK_ID)
+						(options.taskValidation !== undefined || options.handbackAssessment !== undefined) &&
+						(mode !== "publish" ||
+							!process.env.KANBAN_TASK_ID ||
+							!(options.taskValidation || options.handbackAssessment))
 					)
 						throw new Error("任务验证复核只用于绑定会话的 publish");
 					const path = await resolveSyncWorktree(options.repo);
@@ -229,6 +258,11 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							approvePublication: options.approvePublication,
 							expectedApprovalMode: options.expectedApprovalMode,
 							// 远端已包含目标时只对账，不要求复活原资格。任何实际发布仍须通过复核。
+							handbackRecheck: options.handbackAssessment
+								? await prepareHandbackRecheck(path, task.taskId, options.handbackAssessment).catch(
+										(error: unknown) => (error instanceof Error ? error : new Error("无法核验交回决定")),
+									)
+								: undefined,
 							recheckTaskValidation: options.taskValidation
 								? await prepareTaskValidationRecheck(path, task.taskId, options.taskValidation).catch(
 										(error: unknown) => () => {
