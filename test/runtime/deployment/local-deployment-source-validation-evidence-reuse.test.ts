@@ -64,11 +64,12 @@ function createValidationFixture() {
 		message: "固定隔离候选",
 		authorAndCommitterIsoDate: "2026-11-04T00:00:00Z",
 	});
-	const tree = repository.runGit(["rev-parse", "HEAD^{tree}"]).stdout.trim();
-	const gitCommonDirectory = resolve(
-		sourceCheckoutPath,
-		repository.runGit(["rev-parse", "--git-common-dir"]).stdout.trim(),
-	);
+	const [commonDir, tree] = repository
+		.runGit(["rev-parse", "--git-common-dir", "HEAD^{tree}"])
+		.stdout.trimEnd()
+		.split("\n");
+	if (!commonDir || !tree) throw new Error("缺少 Git 公共目录或候选树");
+	const gitCommonDirectory = resolve(sourceCheckoutPath, commonDir);
 	const runtimeHomeDirectoryPath = join(fixture.fixtureRootDirectoryPath, "isolated-runtime-home");
 	const output = join(fixture.fixtureRootDirectoryPath, "deployment-source-validation");
 	const planPath = join(fixture.fixtureRootDirectoryPath, "frozen-validation-plan.json");

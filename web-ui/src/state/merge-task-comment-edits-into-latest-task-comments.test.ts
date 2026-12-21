@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { expect, it } from "vitest";
 import { mergeTaskCommentEditsIntoLatestTaskComments } from "./merge-task-comment-edits-into-latest-task-comments";
 

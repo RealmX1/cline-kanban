@@ -63,7 +63,7 @@ import {
 	type ValidationRuntimeEnvironment,
 	type ValidationSubtreeScope,
 } from "../validation-cache/shared-validation-receipt-store";
-import { runGit, tryRunGit } from "../validation-cache/validation-cache-io";
+import { runGit, tryRunGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
 import { linkValidationDependencies, resolveValidationDependencySource } from "../validation-cache/validation-worktree";
 import { computeReverifySnapshotKey } from "./mainline-test-train-health-and-reverify";
 import {
@@ -93,9 +93,11 @@ import {
 	writePlatformMainlineTrainWatermark,
 } from "./mainline-test-train-watermark-store";
 import { probeExternalNodeExecutableAbi } from "./native-runtime-abi-guard";
+import { measureStage, type StageMetrics } from "./stage-performance";
 import { isRetiredTrain, observeTrainOutcome, registerTrain, withTrainStateLock } from "./train-supervision";
 
 export interface MainlineTrainStageExecutionInput {
+	reuseRootPolicy?: boolean;
 	stage: MainlineTrainStageName;
 	worktreePath: string;
 	argv: readonly string[];
@@ -110,6 +112,7 @@ export interface MainlineTrainStageExecutionInput {
 		nodeVersion?: string;
 		nodeModulesAbi?: string;
 	};
+	metrics?: StageMetrics[];
 	onStageProcessStarted?: (pid: number) => void;
 	onStageProcessExited?: () => void;
 }
@@ -136,6 +139,7 @@ export type MainlineTrainStageExecutor = (
 ) => Promise<MainlineTrainStageExecutionOutput>;
 
 export interface MainlineTrainPackagedBrowserAcceptanceInput {
+	validatedWebTypes?: boolean;
 	worktreePath: string;
 	runId: string;
 	sourceIdentity: PackagedBrowserAcceptanceSourceIdentity;
@@ -148,6 +152,7 @@ export interface MainlineTrainPackagedBrowserAcceptanceInput {
 		nodeModulesAbi: string;
 	};
 	env: NodeJS.ProcessEnv;
+	metrics?: StageMetrics[];
 	onStageProcessStarted?: (pid: number) => void;
 	onStageProcessExited?: () => void;
 }
@@ -312,10 +317,13 @@ function formatFocusedSegmentFailureExcerpt(
 }
 
 function spawnStageChildProcess(options: {
+	segment?: string;
+	reportPath?: string;
 	stage: MainlineTrainStageName;
 	worktreePath: string;
 	argv: readonly string[];
 	env: NodeJS.ProcessEnv;
+	metrics?: StageMetrics[];
 	onStageProcessStarted?: (pid: number) => void;
 	onStageProcessExited?: () => void;
 }): Promise<{ exitCode: number; stdout: string; stderr: string }> {
@@ -326,7 +334,11 @@ function spawnStageChildProcess(options: {
 	return new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolvePromise, rejectPromise) => {
 		let stdout = "";
 		let stderr = "";
-		const child = spawn(command, options.argv.slice(1), {
+		const measurement = options.metrics
+			? measureStage(options.segment ?? options.stage, options.argv, options.metrics, options.reportPath)
+			: undefined;
+		const argv = measurement?.argv ?? options.argv;
+		const child = spawn(argv[0], argv.slice(1), {
 			cwd: options.worktreePath,
 			env: options.env,
 			detached: process.platform !== "win32",
@@ -341,10 +353,12 @@ function spawnStageChildProcess(options: {
 				} catch {
 					// 忽略已退出
 				}
+				measurement?.finish();
 				rejectPromise(registerError);
 				return;
 			}
 		}
+		if (child.pid) measurement?.start(child.pid);
 		child.stdout?.on("data", (chunk: Buffer) => {
 			stdout += chunk.toString("utf8");
 		});
@@ -357,6 +371,7 @@ function spawnStageChildProcess(options: {
 			} catch {
 				// 忽略清理异常
 			}
+			measurement?.finish();
 			rejectPromise(error);
 		});
 		child.on("close", (code, signal) => {
@@ -365,6 +380,7 @@ function spawnStageChildProcess(options: {
 			} catch {
 				// 忽略清理异常
 			}
+			measurement?.finish();
 			const signalNum =
 				signal && signal in osConstants.signals
 					? osConstants.signals[signal as keyof typeof osConstants.signals]
@@ -389,6 +405,81 @@ export class TrainBuildFailure extends Error {}
 function isAbortingSegmentExitCode(exitCode: number): boolean {
 	// 2=全量护栏/参数拦截，126..255=命令不可执行/未找到或信号终止；遇此类退出立即中止后续分段。
 	return exitCode === 2 || exitCode >= 126;
+}
+
+// 历史候选、入口变动或证据缺失一律沿用候选自己的常规构建和策略检查。
+function candidateScripts(root: string): Record<string, string> {
+	try {
+		return JSON.parse(readFileSync(join(root, "package.json"), "utf8")).scripts ?? {};
+	} catch {
+		return {};
+	}
+}
+
+export function supportsTrainBuild(root: string) {
+	const scripts = candidateScripts(root);
+	const web = candidateScripts(join(root, "web-ui"));
+	return (
+		scripts.prebuild === "node scripts/verify-notification-archive-native-runtime.mjs" &&
+		scripts.build === "npm run web:build && node scripts/build.mjs" &&
+		scripts["web:build"] === "npm --prefix web-ui run build" &&
+		scripts["web:typecheck"] === "node --import tsx scripts/run-resource-gated-command.ts web:typecheck --" &&
+		web["build:assets"] === "vite build" &&
+		web.build === "tsc --noEmit && vite build" &&
+		web.typecheck === "tsc --noEmit" &&
+		!scripts.postbuild &&
+		!scripts["prebuild:train"] &&
+		!scripts["postbuild:train"] &&
+		!web["prebuild:assets"] &&
+		!web["postbuild:assets"] &&
+		!web.prebuild &&
+		!web.postbuild &&
+		!scripts["preweb:build"] &&
+		!scripts["postweb:build"] &&
+		scripts["build:train"] === "npm run prebuild && npm --prefix web-ui run build:assets && node scripts/build.mjs"
+	);
+}
+
+export function rootProjectCommand(
+	input: MainlineTrainStageExecutionInput,
+	command: string,
+	completed: number,
+	packaged: boolean,
+) {
+	const normal = [command, "run", "test:full", "--"];
+	if (
+		!completed ||
+		packaged ||
+		input.env[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR] !== "1" ||
+		!input.reuseRootPolicy ||
+		!input.expectedCommitSha ||
+		command !== "npm"
+	)
+		return normal;
+	const canary = "test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary.ts";
+	const scripts = candidateScripts(input.worktreePath);
+	// 第一段已通过候选的策略检查，后续仅在同一份干净快照和标准入口下直连带闸门的 canary。
+	if (
+		scripts["test:full"] !== "node --import tsx scripts/run-resource-gated-command.ts test:full --" ||
+		scripts["test:guarded"] !== `npm run test:policy && node --import tsx ${canary} -- vitest run` ||
+		scripts["test:policy"] !==
+			"node --import tsx test/git-repository-mutation-safety/verify-test-git-repository-mutation-safety-policy.ts" ||
+		[
+			"pretest:full",
+			"posttest:full",
+			"pretest:guarded",
+			"posttest:guarded",
+			"pretest:policy",
+			"posttest:policy",
+		].some((key) => scripts[key])
+	)
+		return normal;
+	return ["node", "--import", "tsx", join(input.worktreePath, canary), "--", "vitest", "run"];
+}
+
+function reporterArgs(input: MainlineTrainStageExecutionInput) {
+	const reporter = join(input.worktreePath, "scripts", "train-vitest-reporter.ts");
+	return input.metrics && existsSync(reporter) ? [`--reporter=${reporter}`] : [];
 }
 
 function formatStagedSegmentOutput(projectName: string, content: string): string {
@@ -496,21 +587,22 @@ async function executeStagedRootTestsStage(
 			}
 
 			const segmentArgv = [
-				command,
-				"run",
-				"test:full",
-				"--",
+				...rootProjectCommand(input, command, completedSegments, baselineHasPackagedArtifact),
 				"--project",
 				projectName,
 				"--reporter=default",
 				"--reporter=json",
+				...reporterArgs(input),
 				`--outputFile=${segmentJsonReportPath}`,
 			];
 			const segmentResult = await spawnStageChildProcess({
 				stage: input.stage,
 				worktreePath: input.worktreePath,
 				argv: segmentArgv,
+				segment: projectName,
+				reportPath: segmentJsonReportPath,
 				env: segmentEnv,
+				metrics: input.metrics,
 				onStageProcessStarted: input.onStageProcessStarted,
 				onStageProcessExited: input.onStageProcessExited,
 			});
@@ -718,6 +810,7 @@ export async function defaultStageExecutor(
 						"--",
 						"--reporter=default",
 						"--reporter=json",
+						...reporterArgs(input),
 						`--outputFile=${jsonReportPath}`,
 					]
 				: [...input.argv];
@@ -726,7 +819,9 @@ export async function defaultStageExecutor(
 			stage: input.stage,
 			worktreePath: input.worktreePath,
 			argv: effectiveArgv,
+			reportPath: jsonReportPath ?? undefined,
 			env: input.env,
+			metrics: input.metrics,
 			onStageProcessStarted: input.onStageProcessStarted,
 			onStageProcessExited: input.onStageProcessExited,
 		});
@@ -820,8 +915,10 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 	const buildResult = await spawnStageChildProcess({
 		stage: "packaged-browser-acceptance",
 		worktreePath: input.worktreePath,
-		argv: ["npm", "run", "build"],
+		argv: ["npm", "run", input.validatedWebTypes && supportsTrainBuild(input.worktreePath) ? "build:train" : "build"],
+		segment: "build",
 		env: buildEnv,
+		metrics: input.metrics,
 		onStageProcessStarted: input.onStageProcessStarted,
 		onStageProcessExited: input.onStageProcessExited,
 	});
@@ -869,6 +966,7 @@ async function defaultPackagedBrowserAcceptanceExecutor(
 			...input.env,
 			KANBAN_PACKAGED_BROWSER_INHERIT_PROCESS_GROUP: "1",
 		},
+		metrics: input.metrics,
 		onStageProcessStarted: input.onStageProcessStarted,
 		onStageProcessExited: input.onStageProcessExited,
 	});
@@ -988,7 +1086,11 @@ export async function runMainlineTestTrain(options: {
 	const executionKey = lockResult.key;
 	const executionScope = { ...scope, platformKey: executionKey, runId };
 	let watchdog: NodeJS.Timeout | undefined;
+	const metrics: StageMetrics[] = [];
+	const retriedStages: string[] = [];
+	let browserReuse: { layerA: boolean; layerB: boolean } | null = null;
 	const stageLifecycle = {
+		metrics: options.isolatedComparison ? undefined : metrics,
 		onStageProcessStarted: (pid: number) => {
 			recordActiveTrainStageProcessGroupSync({ ...executionScope, pgid: pid, pid });
 			void lockResult.progress("stage").catch(() => {});
@@ -1226,6 +1328,7 @@ export async function runMainlineTestTrain(options: {
 				const beforeEnv = computeIsolatedEnv(stageScope);
 				const stageStartedAtIso = new Date().toISOString();
 				const execOutput = await executor({
+					reuseRootPolicy: !options.isolatedComparison,
 					stage: def.suiteScope,
 					worktreePath: isolatedWorktreePath,
 					argv: def.argv,
@@ -1257,6 +1360,7 @@ export async function runMainlineTestTrain(options: {
 				!attempt.execOutput.abortedNonConclusive &&
 				attempt.beforeEnv.environmentKeySha256 !== attempt.afterEnv.environmentKeySha256
 			) {
+				retriedStages.push(def.suiteScope);
 				attempt = await runStageOnce();
 			}
 			const { beforeEnv, afterEnv, stageStartedAtIso, stageConcludedAtIso, execOutput } = attempt;
@@ -1420,6 +1524,16 @@ export async function runMainlineTestTrain(options: {
 					ephemeralBuildRootDirectory,
 					receiptStoreDirectory: options.packagedBrowserAcceptanceReceiptStoreDir,
 					disableReuse: options.isolatedComparison,
+					validatedWebTypes:
+						!options.isolatedComparison &&
+						!options.stages &&
+						!anyFailed &&
+						stageOutcomes.some(
+							(s) => s.stage === "web:typecheck" && (s.status === "passed" || s.status === "reused"),
+						) &&
+						computeIsolatedEnv("web").environmentKeySha256 === baselineEnvByScope.web.environmentKeySha256 &&
+						captureCleanCandidateTreeSnapshot(isolatedWorktreePath, targetCommitSha, env)
+							.contentManifestSha256 === candidateSnapshot.contentManifestSha256,
 					targetRuntimePlatform: {
 						osPlatform: baselineEnvByScope.root.osPlatform,
 						cpuArch: baselineEnvByScope.root.cpuArch,
@@ -1433,6 +1547,7 @@ export async function runMainlineTestTrain(options: {
 					throw new Error("对照禁止复用浏览器收据");
 				}
 				const browserPassed = browserResult.receipt.overallStatus === "passed";
+				browserReuse = { layerA: browserResult.reusedLayerA, layerB: browserResult.reusedLayerB };
 				const browserReused = browserResult.reusedLayerA && browserResult.reusedLayerB;
 				const stageDurationMs = Date.now() - browserStageStartedAt;
 				if (!browserReused) allReused = false;
@@ -1583,6 +1698,17 @@ export async function runMainlineTestTrain(options: {
 			hostGateWaitSummary = { totalWaitedMs: 0, eventCount: 0, byPool: {} };
 		}
 
+		if (metrics.length) {
+			await writeJsonAtomically(join(repoStateDir, "performance", `${runId}.json`), {
+				schemaVersion: 1,
+				runId,
+				metrics,
+				retriedStages,
+				browserReuse,
+			}).catch(() => {
+				/* 诊断失败不影响验证结果。 */
+			});
+		}
 		const willRunTriage = verifiedFailure && !interrupted && Boolean(options.onFailureInsideLock);
 		const failurePublishedAtIso = verifiedFailure ? new Date().toISOString() : null;
 

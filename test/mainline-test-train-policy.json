@@ -65,6 +65,7 @@
 		"scripts/run-affected-checks.ts",
 		"scripts/run-incremental-full-check.ts",
 		"scripts/run-mainline-test-train.ts",
+		"scripts/train-vitest-reporter.ts",
 		"scripts/compare-mainline-test-train.ts",
 		"scripts/plan-base-branch-sync-validation.ts",
 		"scripts/run-handback-assessment.ts",

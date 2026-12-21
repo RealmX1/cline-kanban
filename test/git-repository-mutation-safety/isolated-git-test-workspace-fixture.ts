@@ -297,25 +297,30 @@ export function createIsolatedGitTestWorkspaceFixture(
 			if (line.startsWith("worktree ")) assertPotentialPathInsideFixture(line.slice(9), "Registered Git worktree");
 		}
 
-		for (const [configurationName, basePath] of [
-			["core.worktree", gitDirectoryPath],
-			["core.hooksPath", repositoryPath],
-		] as const) {
-			const configuredPath = executeGit({
-				arguments_: ["config", "--local", "--get", configurationName],
-				workingDirectoryPath: repositoryPath,
-				expectedExitCodes: [0, 1],
-			}).stdout.trim();
-			if (configuredPath) assertPotentialPathInsideFixture(resolve(basePath, configuredPath), configurationName);
-		}
-
-		const remoteConfiguration = executeGit({
-			arguments_: ["config", "--local", "--get-regexp", "^remote\\..*\\.url$"],
+		// 每次检查都重读本地配置。Git 将节名和变量名转为小写，--null 保留多值、路径空白与换行。
+		const configuration = executeGit({
+			arguments_: [
+				"config",
+				"--local",
+				"--null",
+				"--get-regexp",
+				"^(core\\.(worktree|hookspath)|remote\\..*\\.url)$",
+			],
 			workingDirectoryPath: repositoryPath,
 			expectedExitCodes: [0, 1],
 		}).stdout;
-		for (const line of remoteConfiguration.split("\n").filter(Boolean)) {
-			assertRemoteUrlInsideFixture(repositoryPath, line.slice(line.search(/\s/u)).trim());
+		for (const record of configuration.split("\0")) {
+			if (!record) continue;
+			const separator = record.indexOf("\n");
+			if (separator < 0) throw new Error("Git path configuration has no value");
+			const key = record.slice(0, separator);
+			const value = record.slice(separator + 1);
+			if (key === "core.worktree" || key === "core.hookspath") {
+				const basePath = key === "core.worktree" ? gitDirectoryPath : repositoryPath;
+				if (value) assertPotentialPathInsideFixture(resolve(basePath, value), key);
+			} else {
+				assertRemoteUrlInsideFixture(repositoryPath, value);
+			}
 		}
 
 		const alternatesPath = join(commonDirectoryPath, "objects", "info", "alternates");

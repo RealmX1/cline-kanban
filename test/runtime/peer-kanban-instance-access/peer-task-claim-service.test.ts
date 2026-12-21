@@ -297,8 +297,6 @@ async function harness(
 	});
 	await writeFile(join(target.repositoryPath, "target.txt"), "本机\n");
 	target.commitAllRepositoryFilesAtDate({ message: "本机仓库", authorAndCommitterIsoDate: "2026-01-02T00:00:00Z" });
-	await loadWorkspaceState(source.repositoryPath);
-	await loadWorkspaceState(target.repositoryPath);
 	const sourceScope = {
 		workspaceId: (await loadWorkspaceContext(source.repositoryPath)).workspaceId,
 		workspacePath: source.repositoryPath,

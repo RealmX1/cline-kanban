@@ -58,6 +58,7 @@ export function parseTopProcessIdAndPhysicalFootprintOutput(topOutput: string): 
 // 非 darwin 或读取失败时返回空表：footprint 是补充口径，拿不到不影响 RSS 主采样。
 export async function readDarwinPhysicalFootprintBytesForProcessIds(
 	processIds: readonly number[],
+	signal?: AbortSignal,
 ): Promise<Map<number, number>> {
 	if (process.platform !== "darwin" || processIds.length === 0) {
 		return new Map();
@@ -66,7 +67,7 @@ export async function readDarwinPhysicalFootprintBytesForProcessIds(
 		const { stdout } = await execFileAsync(
 			"top",
 			["-l", "1", "-stats", "pid,mem", ...processIds.flatMap((processId) => ["-pid", String(processId)])],
-			{ timeout: TOP_FOOTPRINT_READ_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
+			{ signal, timeout: TOP_FOOTPRINT_READ_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 },
 		);
 		return parseTopProcessIdAndPhysicalFootprintOutput(stdout);
 	} catch {

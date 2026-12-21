@@ -6,9 +6,11 @@ import { loadavg } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { createTRPCProxyClient, httpLink } from "@trpc/client";
 import { afterEach, describe, expect, it } from "vitest";
+import type { TaskCreateResolvedSettings } from "../../src/commands/task-create-effective-settings-resolution";
 import { runtimeCreationResolvedSettingsSchema } from "../../src/core/api-contract";
-import { loadWorkspaceContext } from "../../src/state/workspace-state";
+import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 
 import {
 	createIsolatedGitTestWorkspaceFixture,
@@ -23,6 +25,7 @@ import {
 	type LoadSensitiveWallClockTwoTierDeadline,
 	waitForConditionWithinLoadSensitiveTwoTierDeadline,
 } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -380,20 +383,6 @@ async function readProcessRssKb(pid: number): Promise<number | null> {
 	}
 }
 
-async function bootstrapWorkspaceOnDisk(options: {
-	projectPath: string;
-	gitFixture: IsolatedGitTestWorkspaceFixture;
-}): Promise<string> {
-	const port = String(await getAvailablePort());
-	const serverProcess = await startRuntimeServerForProject({
-		projectPath: options.projectPath,
-		gitFixture: options.gitFixture,
-		port,
-	});
-	await stopRuntimeServer(serverProcess);
-	return port;
-}
-
 interface ChildProcessResidentSetSizeSample {
 	// 发起这次 ps 的时刻（performance.now()）：晚于锚点发起的采样一定反映锚点之后的状态。
 	sampleStartedAtMs: number;
@@ -467,14 +456,7 @@ async function startRuntimeServerForProject(options: {
 	port: string;
 }): Promise<ChildProcess> {
 	// 项目登记属于测试准备；普通启动不再隐式新增项目。
-	const previousHome = process.env.HOME;
-	process.env.HOME = options.gitFixture.isolatedHomeDirectoryPath;
-	try {
-		await loadWorkspaceContext(options.projectPath);
-	} finally {
-		if (previousHome === undefined) delete process.env.HOME;
-		else process.env.HOME = previousHome;
-	}
+	await registerExistingProjectInIsolatedFixtureHome(options.gitFixture, options.projectPath);
 	const env = createCliChildProcessEnvironmentWithPinnedTimeouts(options.gitFixture, {
 		KANBAN_RUNTIME_PORT: options.port,
 	});
@@ -882,9 +864,13 @@ const CLI_RESIDENT_SET_SIZE_ABSOLUTE_AFTER_FIRST_REQUEST_TWO_TIER_THRESHOLD: Res
 	hardThresholdKbOnlyExplainedByRealRegression: 768 * 1024,
 };
 
-// 本组最大：12 次 task create 按默认两档计，最后一次 task list 按更宽的软档补足。
+// 本组最大：建卡与列表各冷启动一次 CLI，额外预算覆盖运行时批量准备其余卡片。
 const CLI_SUBPROCESS_EXIT_GUARANTEES_TEST_TIMEOUT_MS =
-	computeTaskCommandExitTestTimeoutMs({ runtimeColdStartCount: 1, cliChildProcessSpawnCount: 12 }) +
+	computeTaskCommandExitTestTimeoutMs({
+		runtimeColdStartCount: 1,
+		cliChildProcessSpawnCount: 1,
+		additionalTestBodyTimeoutBudgetMs: 30_000,
+	}) +
 	TASK_LIST_ACROSS_TWELVE_TASKS_EXIT_FROM_SPAWN_TWO_TIER_DEADLINE.softDeadlineMsExpectedOnUncontendedHost * 2;
 
 describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARANTEES_TEST_TIMEOUT_MS }, () => {
@@ -908,23 +894,53 @@ describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARAN
 			});
 
 			try {
-				for (let index = 0; index < 12; index += 1) {
-					const created = await runCliCommandAndCollectOutput({
-						testContext,
-						args: [
-							"task",
-							"create",
-							"--start-in-plan-mode",
-							"false",
-							"--prompt",
-							`Create CLI list-all fixture task ${index + 1}`,
-							"--project-path",
-							projectPath,
-						],
-						cwd: projectPath,
-						env,
-					});
-					expect(created.exitCode).toBe(0);
+				const created = await runCliCommandAndCollectOutput({
+					testContext,
+					args: [
+						"task",
+						"create",
+						"--start-in-plan-mode",
+						"false",
+						"--prompt",
+						"Create CLI list-all fixture task 1",
+						"--project-path",
+						projectPath,
+					],
+					cwd: projectPath,
+					env,
+				});
+				expect(created.exitCode).toBe(0);
+
+				// 保留一次真实 CLI 建卡及 settings 解析，其余 11 张沿同一个 runtime 建卡入口准备。
+				const { resolvedSettings } = JSON.parse(created.stdout) as { resolvedSettings: TaskCreateResolvedSettings };
+				const resolvedStartupSettings = runtimeCreationResolvedSettingsSchema.parse(resolvedSettings);
+				const workspaceId = resolvedSettings.workspaceId.value;
+				if (!workspaceId) throw new Error("CLI 建卡未返回已登记的工作区");
+				const client = createTRPCProxyClient<RuntimeAppRouter>({
+					links: [
+						httpLink({
+							url: `http://127.0.0.1:${port}/api/trpc`,
+							headers: { "x-kanban-workspace-id": workspaceId },
+						}),
+					],
+				});
+				const signal = AbortSignal.timeout(30_000);
+				for (let index = 1; index < 12; index += 1) {
+					await client.workspace.applyKanbanCliTaskBoardMutation.mutate(
+						{
+							kanbanCliTaskBoardMutationKind: "create_backlog_task_card",
+							backlogTaskCardFieldValuesResolvedByKanbanCli: {
+								prompt: `Create CLI list-all fixture task ${index + 1}`,
+								resolvedStartupSettings,
+								startInPlanMode: resolvedStartupSettings.startInPlanMode.value,
+								taskAgentPermissionMode: resolvedStartupSettings.requestedTaskAgentPermissionMode.value,
+								baseRef: resolvedSettings.baseRef.value,
+								ompAgentSessionTransportForNewTasks: resolvedSettings.ompAgentSessionTransportForNewTasks.value,
+								workspaceDefaultAgentIdForNewTasks: resolvedStartupSettings.effectiveAgentId.value,
+							},
+						},
+						{ signal },
+					);
 				}
 
 				const listed = await runCliCommandAndCollectOutput({
@@ -971,7 +987,7 @@ describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARAN
 		}
 	});
 
-	// 必须先 bootstrap：未注册的项目会在连网之前就以「not added to Kanban yet」exit 1，用例会空转通过。
+	// 必须先在隔离 HOME 登记项目：未注册的项目会在连网之前就以「not added to Kanban yet」exit 1，用例会空转通过。
 	it("exits when the runtime server is unreachable", async (testContext) => {
 		const integrationFixture = createTaskCommandExitIntegrationFixture();
 		const repository = integrationFixture.createRepository("project-cli-unreachable");
@@ -980,10 +996,7 @@ describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARAN
 		try {
 			writeFileSync(join(projectPath, "README.md"), "# CLI Unreachable Runtime Test\n", "utf8");
 			commitAllRepositoryFiles(repository, projectPath, "init");
-			await bootstrapWorkspaceOnDisk({
-				projectPath,
-				gitFixture: integrationFixture.gitFixture,
-			});
+			await registerExistingProjectInIsolatedFixtureHome(integrationFixture.gitFixture, projectPath);
 
 			const deadPort = String(await getAvailablePort());
 			const env = withCliGuardTimeouts(
@@ -1018,10 +1031,7 @@ describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARAN
 		try {
 			writeFileSync(join(projectPath, "README.md"), "# CLI Hanging Runtime Test\n", "utf8");
 			commitAllRepositoryFiles(repository, projectPath, "init");
-			await bootstrapWorkspaceOnDisk({
-				projectPath,
-				gitFixture: integrationFixture.gitFixture,
-			});
+			await registerExistingProjectInIsolatedFixtureHome(integrationFixture.gitFixture, projectPath);
 
 			const started = await startHangingHttpServer();
 			hangingServer = started.server;
@@ -1066,10 +1076,7 @@ describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARAN
 			try {
 				writeFileSync(join(projectPath, "README.md"), "# CLI TRPC Margin Test\n", "utf8");
 				commitAllRepositoryFiles(repository, projectPath, "init");
-				await bootstrapWorkspaceOnDisk({
-					projectPath,
-					gitFixture: integrationFixture.gitFixture,
-				});
+				await registerExistingProjectInIsolatedFixtureHome(integrationFixture.gitFixture, projectPath);
 
 				const started = await startHangingHttpServer();
 				hangingServer = started.server;
@@ -1111,10 +1118,7 @@ describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARAN
 		try {
 			writeFileSync(join(projectPath, "README.md"), "# CLI Hard Timeout Test\n", "utf8");
 			commitAllRepositoryFiles(repository, projectPath, "init");
-			await bootstrapWorkspaceOnDisk({
-				projectPath,
-				gitFixture: integrationFixture.gitFixture,
-			});
+			await registerExistingProjectInIsolatedFixtureHome(integrationFixture.gitFixture, projectPath);
 
 			const started = await startHangingHttpServer();
 			hangingServer = started.server;
@@ -1167,10 +1171,7 @@ describe("CLI subprocess exit guarantees", { timeout: CLI_SUBPROCESS_EXIT_GUARAN
 		try {
 			writeFileSync(join(projectPath, "README.md"), "# CLI RSS Guard Test\n", "utf8");
 			commitAllRepositoryFiles(repository, projectPath, "init");
-			await bootstrapWorkspaceOnDisk({
-				projectPath,
-				gitFixture: integrationFixture.gitFixture,
-			});
+			await registerExistingProjectInIsolatedFixtureHome(integrationFixture.gitFixture, projectPath);
 
 			const started = await startHangingHttpServer();
 			hangingServer = started.server;

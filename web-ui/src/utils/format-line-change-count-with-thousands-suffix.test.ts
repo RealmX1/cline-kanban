@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { formatLineChangeCountWithThousandsSuffix } from "./format-line-change-count-with-thousands-suffix";
 

@@ -27,6 +27,8 @@
 			"scripts/run-resource-gated-command.ts",
 			"scripts/run-affected-checks.ts",
 			"scripts/profile-vitest-slow-files.ts",
+			"scripts/train-profile.ts",
+			"scripts/train-vitest-reporter.ts",
 			"scripts/run-incremental-full-check.ts",
 			"scripts/run-mainline-test-train.ts",
 			"scripts/compare-mainline-test-train.ts",

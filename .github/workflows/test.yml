@@ -67,7 +67,7 @@ jobs:
         run: npm ci --prefix packages/desktop
 
       - name: Build
-        run: npm run build
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm run build
 
       - name: Compute Playwright version for browser cache
         id: playwright-version
@@ -99,7 +99,7 @@ jobs:
         run: npx --prefix web-ui playwright install-deps chromium
 
       - name: Packaged browser acceptance
-        run: npm run verify:packaged-browser -- --dist-dir dist --producer github-actions --producer-run-id "${{ github.run_id }}-${{ github.run_attempt }}" --receipt-out "${{ runner.temp }}/packaged-browser-acceptance-receipt-${{ runner.os }}-${{ runner.arch }}.json"
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm run verify:packaged-browser -- --dist-dir dist --producer github-actions --producer-run-id "${{ github.run_id }}-${{ github.run_attempt }}" --receipt-out "${{ runner.temp }}/packaged-browser-acceptance-receipt-${{ runner.os }}-${{ runner.arch }}.json"
 
       - name: Upload packaged browser acceptance receipt
         if: always()
@@ -110,19 +110,19 @@ jobs:
           if-no-files-found: ignore
 
       - name: Lint
-        run: npm run lint
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm run lint
 
       - name: Typecheck
-        run: npm run typecheck
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm run typecheck
 
       - name: Root tests
-        run: npm test
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm test
 
       - name: Web UI tests
-        run: npm --prefix web-ui run test
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm --prefix web-ui run test
 
       - name: packages/desktop typecheck
-        run: npm --prefix packages/desktop run typecheck
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm --prefix packages/desktop run typecheck
 
       - name: packages/desktop tests
-        run: npm --prefix packages/desktop test
+        run: ${{ runner.os == 'macOS' && '/usr/bin/time -lp' || '' }} npm --prefix packages/desktop test
