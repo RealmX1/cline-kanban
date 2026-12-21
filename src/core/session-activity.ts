@@ -1387,6 +1387,7 @@ export function isAutomaticAgentFailureContinuationWaiting(
 export function describeAutomaticAgentFailureContinuation(
 	record: RuntimeTaskSessionSummary["automaticAgentFailureContinuation"],
 	nowMs = Date.now(),
+	secondsFractionDigits: 0 | 1 = 0,
 ): string {
 	if (!record) return "等待自动恢复";
 	const reason = record.reason === "model_capacity" ? "容量不足" : "网络中断";
@@ -1420,8 +1421,8 @@ export function describeAutomaticAgentFailureContinuation(
 	if (record.blockingReason && reasons[record.blockingReason]) return `${reason}，${reasons[record.blockingReason]}`;
 	if (record.phase === "reconciling_acceptance") return `${reason}，正在核对原生接受`;
 	const seconds =
-		record.nextCheckAtMs === null ? null : Math.max(0, Math.ceil((record.nextCheckAtMs - nowMs) / 1_000));
+		record.nextCheckAtMs === null ? null : Math.max(0, Math.ceil((record.nextCheckAtMs - nowMs) / 100) / 10);
 	return seconds === null || seconds === 0
 		? `${reason}，正在核验恢复条件`
-		: `${reason}，${seconds} 秒后${record.phase === "waiting_backoff" ? "重试" : "核验"}`;
+		: `${reason}，${secondsFractionDigits ? seconds.toFixed(1) : Math.ceil(seconds)} 秒后${record.phase === "waiting_backoff" ? "重试" : "核验"}`;
 }

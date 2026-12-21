@@ -649,6 +649,6 @@ describe("ViewingSystemHomePage", () => {
 			'[data-testid="cross-project-task-switcher-section-validation"]',
 		);
 		expect(validationColumn?.textContent).toContain("· 1 live");
-		expect(validationColumn?.textContent).toContain("静默 20m");
+		expect(validationColumn?.textContent).toContain("静默 20.0m");
 	});
 });

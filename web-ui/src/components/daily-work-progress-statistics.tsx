@@ -5,8 +5,6 @@ import {
 import {
 	ArrowUpRight,
 	CheckCheck,
-	ChevronDown,
-	Coins,
 	ListChecks,
 	MessagesSquare,
 	Send,
@@ -21,7 +19,6 @@ import {
 } from "@/components/daily-work-progress-token-usage";
 import {
 	DailyWorkProgressTokenUsageHeatmap,
-	formatDailyWorkProgressCostUsd,
 	formatDailyWorkProgressTokenCount,
 } from "@/components/daily-work-progress-token-usage-heatmap";
 import { cn } from "@/components/ui/cn";
@@ -63,7 +60,7 @@ const METRIC_PRESENTATION = {
 >;
 const STAGE_CHANGE_METRICS: RuntimeDailyWorkProgressMetric[] = ["entered_validation", "entered_done"];
 const PROMPT_METRIC: RuntimeDailyWorkProgressMetric = "human_prompt";
-const ALL_METRICS: RuntimeDailyWorkProgressMetric[] = [...STAGE_CHANGE_METRICS, PROMPT_METRIC];
+const ALL_METRICS: RuntimeDailyWorkProgressMetric[] = [PROMPT_METRIC, "entered_done", "entered_validation"];
 const WORK_DAY_START_OPTIONS = listDailyWorkProgressWorkDayStartMinuteOptions();
 const formatCount = (value: number) => value.toLocaleString("zh-CN");
 
@@ -141,52 +138,32 @@ export function DailyWorkProgressSummaryButton({ progress }: { progress: DailyWo
 				progress.isExpanded && "bg-surface-3 text-text-primary",
 			)}
 		>
-			<TrendingUp size={14} aria-hidden="true" />
-			<span className="hidden 2xl:inline">今日</span>
-			{readyTokenSummary ? (
-				<>
-					<span
-						data-summary-part="token-usage"
-						className="hidden items-center gap-1 lg:inline-flex"
-						title={`今日 token 总量 · 等效 API 价格 ${formatDailyWorkProgressCostUsd(readyTokenSummary.today.estimatedCostUsd)}${readyTokenSummary.today.unpricedTokens > 0 ? " 起" : ""}（价目 ${readyTokenSummary.priceSnapshot.asOfDate}）`}
-					>
-						<Coins size={12} className="text-accent" aria-hidden="true" />
-						<span className="font-mono tabular-nums">
-							{formatDailyWorkProgressTokenCount(readyTokenSummary.today.totalTokens)}
-						</span>
-						<span className="hidden font-mono tabular-nums text-text-tertiary 2xl:inline">
-							{formatDailyWorkProgressCostUsd(readyTokenSummary.today.estimatedCostUsd)}
-							{readyTokenSummary.today.unpricedTokens > 0 ? " 起" : ""}
-						</span>
-					</span>
-					<span className="hidden h-3 w-px bg-border lg:inline-block" aria-hidden="true" />
-				</>
-			) : null}
+			<span
+				data-summary-part="token-usage"
+				className="inline-flex items-center gap-1 whitespace-nowrap font-mono tabular-nums"
+			>
+				<TrendingUp size={14} className="text-accent" aria-hidden="true" />
+				{readyTokenSummary
+					? formatDailyWorkProgressTokenCount(readyTokenSummary.today.totalTokens)
+					: progress.tokenUsage.summary || progress.tokenUsage.error
+						? "—"
+						: "…"}{" "}
+				tok
+			</span>
 			{progress.summary ? (
-				ALL_METRICS.map((key) => {
-					const metric = progress.summary?.metrics.find((metric) => metric.metric === key);
-					const presentation = METRIC_PRESENTATION[key];
-					const Icon = presentation.icon;
-					return (
-						<span
-							key={key}
-							data-summary-part={key}
-							className="inline-flex items-center gap-1"
-							title={presentation.label}
-						>
-							<Icon size={12} className={presentation.color} aria-hidden="true" />
-							<span className="font-mono tabular-nums">{formatCount(metric?.value ?? 0)}</span>
-						</span>
-					);
-				})
-			) : (
-				<span>{progress.error ? "暂不可用" : "…"}</span>
-			)}
-			<ChevronDown
-				size={12}
-				className={cn("transition-transform motion-reduce:transition-none", progress.isExpanded && "rotate-180")}
-				aria-hidden="true"
-			/>
+				<span className="hidden flex-col text-[10px] leading-[11px] tabular-nums lg:flex">
+					{ALL_METRICS.map((key) => {
+						const metric = progress.summary?.metrics.find((metric) => metric.metric === key);
+						const { icon: Icon, label, color } = METRIC_PRESENTATION[key];
+						return (
+							<span key={key} data-summary-part={key} className="inline-flex items-center gap-1" title={label}>
+								<Icon size={10} className={color} aria-hidden="true" />
+								{formatCount(metric?.value ?? 0)}
+							</span>
+						);
+					})}
+				</span>
+			) : null}
 		</button>
 	);
 }

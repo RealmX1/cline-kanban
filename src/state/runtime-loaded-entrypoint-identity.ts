@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 function resolveRuntimePath(path: string | undefined): string | null {
 	if (!path) return null;
@@ -20,6 +21,18 @@ export const RUNTIME_LOADED_ENTRYPOINT_SHA256: string | null = (() => {
 	if (!entrypoint) return null;
 	try {
 		return createHash("sha256").update(readFileSync(entrypoint)).digest("hex");
+	} catch {
+		return null;
+	}
+})();
+
+// 只有前端变化时 CLI 可以字节相同。保留启动时含资源指纹的网页入口，不能用后来覆盖的文件补证。
+export const RUNTIME_LOADED_WEB_INDEX_SHA256 = (() => {
+	if (!RUNTIME_LOADED_ENTRYPOINT_PATH) return null;
+	try {
+		return createHash("sha256")
+			.update(readFileSync(join(dirname(RUNTIME_LOADED_ENTRYPOINT_PATH), "web-ui", "index.html")))
+			.digest("hex");
 	} catch {
 		return null;
 	}

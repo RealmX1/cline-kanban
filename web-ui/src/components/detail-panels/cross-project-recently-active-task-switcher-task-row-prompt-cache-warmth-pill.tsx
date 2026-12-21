@@ -16,11 +16,10 @@ function formatPromptCacheWarmthRemainingDuration(remainingMs: number): string {
 	if (remainingMs < MINUTE_MS) {
 		return "<1m";
 	}
-	const remainingMinutes = Math.floor(remainingMs / MINUTE_MS);
-	if (remainingMinutes < 60) {
-		return `${remainingMinutes}m`;
-	}
-	return `${Math.floor(remainingMinutes / 60)}h${String(remainingMinutes % 60).padStart(2, "0")}m`;
+	// 剩余时长向下截到一位，避免四舍五入高估仍可复用的时间。
+	const inHours = remainingMs >= 60 * MINUTE_MS;
+	const unit = inHours ? 60 * MINUTE_MS : MINUTE_MS;
+	return `${(Math.floor((remainingMs * 10) / unit) / 10).toFixed(1)}${inHours ? "h" : "m"}`;
 }
 
 const PROMPT_CACHE_WARMTH_ANCHOR_SOURCE_DESCRIPTION: Record<

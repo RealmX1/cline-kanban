@@ -76,8 +76,10 @@ vi.mock("@/runtime/trpc-client", () => ({
 }));
 vi.mock("@/components/app-toaster", () => ({ showAppToast: mockShowAppToast }));
 
+const shellControllerFocus = vi.hoisted(() => ({ current: null as (() => void) | null }));
 vi.mock("@/terminal/use-persistent-terminal-session", () => ({
-	usePersistentTerminalSession: () => {
+	usePersistentTerminalSession: ({ onControllerFocus }: { onControllerFocus: () => void }) => {
+		shellControllerFocus.current = onControllerFocus;
 		const [isSearchOpen, setIsSearchOpen] = useState(false);
 		return {
 			containerRef: { current: null },
@@ -651,6 +653,27 @@ describe("AgentTerminalPanel", () => {
 		).toBe(true);
 	});
 
+	it.each(["__home_terminal__", "__detail_terminal__:task-1"])("查看输出先关闭 %s 的阅读遮罩再聚焦", (taskId) => {
+		mockReadScrollbackTranscript.mockReturnValue([createTranscriptLogicalLine("旧快照", 0)]);
+		act(() =>
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel taskId={taskId} workspaceId="workspace-1" summary={null} />
+				</TooltipProvider>,
+			),
+		);
+		act(() => container.querySelector<HTMLButtonElement>('[aria-label="以文档阅读会话记录"]')?.click());
+		const reader = container.querySelector('[aria-label="筛选终端输出"]');
+		expect(reader).not.toBeNull();
+		expect(reader?.closest(".hidden")).toBeNull();
+		mockFocusTerminalInputAfterShortcutInsertion.mockImplementationOnce(() => {
+			expect(!reader?.isConnected || Boolean(reader.closest(".hidden"))).toBe(true);
+			return true;
+		});
+		act(() => shellControllerFocus.current?.());
+		expect(mockFocusTerminalInputAfterShortcutInsertion).toHaveBeenCalledOnce();
+	});
+
 	it("普通 shell 保留终端缓冲区阅读", () => {
 		mockReadScrollbackTranscript.mockReturnValue([createTranscriptLogicalLine("shell 输出", 0)]);
 		act(() =>
@@ -666,6 +689,45 @@ describe("AgentTerminalPanel", () => {
 		expect(container.querySelector("[data-task-conversation-transcript-document-reader]")).toBeNull();
 	});
 
+	it("同一任务切换文档和终端保留长消息收起状态，切到别的任务再回来才重新展开", () => {
+		const open = (taskId: string) =>
+			act(() => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId={taskId}
+							workspaceId="workspace-1"
+							summary={createSummary("codex", taskId)}
+							messageComposer={{
+								target: {
+									workspaceId: "workspace-1",
+									taskId,
+									conversationSessionId: taskId,
+									taskCreatedAtEpochMs: 1,
+									taskTitle: "长消息查看状态",
+								},
+								isAgentTurnRunning: true,
+							}}
+						/>
+					</TooltipProvider>,
+				);
+			});
+		const click = (name: string) =>
+			act(() => container.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!.click());
+		const overlay = () =>
+			container.querySelector('[data-terminal-live-split-pane] [data-testid="task-message-composer"]');
+		open("task-1");
+		click("收起输入栏");
+		click("以文档阅读会话记录");
+		expect(overlay()).toBeNull();
+		click("返回实时终端");
+		expect(overlay()?.getAttribute("data-expanded")).toBe("false");
+		open("task-2");
+		expect(overlay()?.getAttribute("data-expanded")).toBe("true");
+		open("task-1");
+		expect(overlay()?.getAttribute("data-expanded")).toBe("true");
+	});
+
 	it("快捷输入聚焦在 context_only 态自动退回 split 露出终端输入，split 态保持对开不强关", () => {
 		const shortcutInputFocusHandleRef = createRef<AgentInputShortcutInsertionFocusHandle>();
 		act(() => {
@@ -675,14 +737,29 @@ describe("AgentTerminalPanel", () => {
 						taskId="task-1"
 						workspaceId="workspace-1"
 						summary={createSummary("codex")}
+						messageComposer={{
+							target: {
+								workspaceId: "workspace-1",
+								taskId: "task-1",
+								conversationSessionId: "task-1",
+								taskCreatedAtEpochMs: 1,
+								taskTitle: "终端输入测试",
+							},
+							isAgentTurnRunning: false,
+						}}
 						shortcutInputFocusHandleRef={shortcutInputFocusHandleRef}
 					/>
 				</TooltipProvider>,
 			);
 		});
+		const overlay = () =>
+			container.querySelector('[data-terminal-live-split-pane] [data-testid="task-message-composer"]');
+		expect(overlay()?.getAttribute("data-expanded")).toBe("true");
 		act(() => {
 			container.querySelector<HTMLButtonElement>('[aria-label="以文档阅读会话记录"]')?.click();
 		});
+		expect(overlay()).toBeNull();
+		expect(container.querySelectorAll('[data-testid="task-message-composer"]')).toHaveLength(1);
 		expect(
 			container.querySelector("[data-terminal-pane-view-mode]")?.getAttribute("data-terminal-pane-view-mode"),
 		).toBe("context_only");
@@ -701,6 +778,7 @@ describe("AgentTerminalPanel", () => {
 			expect(shortcutInputFocusHandleRef.current?.focusAgentInputAfterShortcutInsertion()).toBe(true);
 		});
 		expect(mockFocusTerminalInputAfterShortcutInsertion).toHaveBeenCalledOnce();
+		expect(overlay()?.getAttribute("data-expanded")).toBe("false");
 		// 已在 split 态时再次快捷插入：保持 split 不强制关闭摘要对照
 		act(() => {
 			expect(shortcutInputFocusHandleRef.current?.focusAgentInputAfterShortcutInsertion()).toBe(true);

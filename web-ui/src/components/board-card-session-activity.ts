@@ -133,7 +133,10 @@ export function isCardCreditLimitError(summary: RuntimeTaskSessionSummary | unde
 	return summary.latestHookActivity?.notificationType === "credit_limit";
 }
 
-export function deriveCardSessionActivity(summary: RuntimeTaskSessionSummary | undefined): CardSessionActivity | null {
+export function deriveCardSessionActivity(
+	summary: RuntimeTaskSessionSummary | undefined,
+	nowMs = Date.now(),
+): CardSessionActivity | null {
 	if (!summary) {
 		return null;
 	}
@@ -151,7 +154,7 @@ export function deriveCardSessionActivity(summary: RuntimeTaskSessionSummary | u
 	)
 		return {
 			dotColor: SESSION_ACTIVITY_COLOR.warning,
-			text: describeAutomaticAgentFailureContinuation(summary.automaticAgentFailureContinuation),
+			text: describeAutomaticAgentFailureContinuation(summary.automaticAgentFailureContinuation, nowMs, 1),
 		};
 	if (summary.connectionRetry?.status === "retrying") {
 		const attempts = summary.connectionRetry.retryCount;

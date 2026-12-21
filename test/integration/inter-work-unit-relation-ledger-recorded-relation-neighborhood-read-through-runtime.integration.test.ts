@@ -138,6 +138,30 @@ describe("recorded inter-work-unit relation neighborhood read through the runtim
 					value: null,
 				}));
 				const scope = { workspaceId, workspacePath: repoPath };
+				await mutateWorkspaceState(
+					repositoryPath,
+					{
+						taskMutationIntentKind: "test_manual_task_creation",
+						resolvedKanbanActor: { kanbanActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce" },
+					},
+					(state) => ({
+						board: boardWithBacklogCards([
+							createCard("m0001", "Manual", 3_000),
+							...(state.board.columns[0]?.cards ?? []),
+						]),
+						value: null,
+					}),
+				);
+				await expect(
+					workUnitRelationReadApi.getTaskCreatorCategories(scope, {
+						tasks: [
+							{ taskId: "m0001", createdAt: 3_000 },
+							{ taskId: "m0001", createdAt: 3_001 },
+							{ taskId: "c0001", createdAt: 2_000 },
+							{ taskId: "p0001", createdAt: PARENT_CARD_CREATED_AT },
+						],
+					}),
+				).resolves.toEqual(["human_user", null, "agent", null]);
 				const ordinaryOrigin = await workUnitRelationReadApi.getTaskCreationOrigin(scope, { taskId: "c0001" });
 				expect(ordinaryOrigin.taskCreationOrigin).toMatchObject({
 					resolvedStartupSettings,

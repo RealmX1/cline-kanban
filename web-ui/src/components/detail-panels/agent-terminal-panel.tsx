@@ -56,6 +56,10 @@ import { TerminalMouseWheelScrollButtons } from "@/components/detail-panels/term
 import { TerminalScrollToLatestButton } from "@/components/detail-panels/terminal-scroll-to-latest-button";
 import { TerminalScrollbackTranscriptReaderPanel } from "@/components/detail-panels/terminal-scrollback-transcript-reader-panel";
 import { TerminalVirtualKeyInputBar } from "@/components/detail-panels/terminal-virtual-key-input-bar";
+import {
+	TaskMessageComposer,
+	type TaskMessageComposerProps,
+} from "@/components/task-message-draft/task-message-composer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import {
@@ -85,6 +89,7 @@ import {
 } from "@/resize/terminal-context-split-layout";
 import { useResizeDrag } from "@/resize/use-resize-drag";
 import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "@/runtime/types";
+import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
 import {
 	type TaskAgentSessionStartRequestInFlightPhase,
 	useTaskAgentSessionStartRequestInFlightPhase,
@@ -141,6 +146,7 @@ export interface AgentTerminalPanelProps {
 	workspaceId: string | null;
 	terminalEnabled?: boolean;
 	disableTerminalInput?: boolean;
+	messageComposer?: TaskMessageComposerProps | null;
 	summary: RuntimeTaskSessionSummary | null;
 	onSummary?: (summary: RuntimeTaskSessionSummary) => void;
 	onCommit?: () => void;
@@ -842,6 +848,8 @@ function TerminalSearchBar({
 }
 
 function AgentTerminalPanelLayout({
+	messageComposer,
+	composerCollapseRef,
 	taskId,
 	taskIncarnationCreatedAtEpochMs = null,
 	workspaceId,
@@ -893,7 +901,20 @@ function AgentTerminalPanelLayout({
 	onStartFreshAgentSessionWithOriginalTaskPrompt,
 	taskOverview = null,
 	sessionControls,
-}: AgentTerminalPanelProps & { sessionControls: AgentTerminalSessionControls }): ReactElement {
+}: AgentTerminalPanelProps & {
+	sessionControls: AgentTerminalSessionControls;
+	composerCollapseRef: MutableRefObject<(() => void) | null>;
+}): ReactElement {
+	// 仅摘要模式会卸载浮层。收起选择归当前任务视图，切换阅读模式保留，切卡后清掉。
+	const composerTaskKey = messageComposer
+		? JSON.stringify([workspaceId, messageComposer.target.taskId, messageComposer.target.taskCreatedAtEpochMs])
+		: null;
+	const [collapsedComposerTaskKey, setCollapsedComposerTaskKey] = useState<string | null>(null);
+	if (collapsedComposerTaskKey !== null && collapsedComposerTaskKey !== composerTaskKey) {
+		setCollapsedComposerTaskKey(null);
+	}
+	const revealTerminalInput = useCallback(() => setCollapsedComposerTaskKey(composerTaskKey), [composerTaskKey]);
+	useImperativeHandle(composerCollapseRef, () => revealTerminalInput, [revealTerminalInput]);
 	const {
 		containerRef,
 		lastError,
@@ -1266,10 +1287,11 @@ function AgentTerminalPanelLayout({
 						setTerminalPaneViewMode((current) => (current === "context_only" ? "split" : current));
 					});
 				}
+				revealTerminalInput();
 				return focusTerminalInputAfterShortcutInsertion();
 			},
 		}),
-		[focusTerminalInputAfterShortcutInsertion, isSyntheticShellSession, setTerminalPaneViewMode],
+		[focusTerminalInputAfterShortcutInsertion, isSyntheticShellSession, setTerminalPaneViewMode, revealTerminalInput],
 	);
 	const showVirtualKeyInputBar = isMobile && !isSyntheticShellSession;
 	const mobileControls = useSharedMobileFocusViewCollapsibleControls();
@@ -1638,6 +1660,7 @@ function AgentTerminalPanelLayout({
 			) : null}
 		</div>
 	);
+	const hasTaskActions = Boolean((showMoveToTrash && onMoveToTrash) || (showMoveToValidation && onMoveToValidation));
 	const taskActionsMenu = (
 		<TaskTerminalActionsMenu
 			key={JSON.stringify([workspaceId, taskId, taskColumnId, summary?.runtimeSessionIncarnationId])}
@@ -2079,18 +2102,15 @@ function AgentTerminalPanelLayout({
 						<div
 							ref={containerRef}
 							className="kb-terminal-container"
+							onPointerDownCapture={revealTerminalInput}
+							onKeyDownCapture={(event) => {
+								if (!event.altKey && !event.metaKey && !["Shift", "Control"].includes(event.key))
+									revealTerminalInput();
+							}}
+							onPasteCapture={revealTerminalInput}
+							onCompositionStartCapture={revealTerminalInput}
 							style={{ height: "100%", width: "100%", background: terminalBackgroundColor }}
 						/>
-						{(
-							isSyntheticShellSession
-								? isSyntheticTranscriptReaderOpen
-								: terminalPaneViewMode === "context_only"
-						) ? null : (
-							<TerminalScrollToLatestButton
-								isScrolledAwayFromLatest={isScrolledAwayFromLatest}
-								onScrollToLatest={scrollTerminalToLatest}
-							/>
-						)}
 						{isSyntheticShellSession &&
 						(isSyntheticTranscriptReaderOpen || openedTranscriptReaderIdentity === transcriptReaderIdentity) ? (
 							<div className={cn("absolute inset-0 z-10", isSyntheticTranscriptReaderOpen ? "flex" : "hidden")}>
@@ -2101,15 +2121,53 @@ function AgentTerminalPanelLayout({
 								/>
 							</div>
 						) : null}
-						{showEmptyTerminalRecoveryState ? (
-							<div className="absolute inset-0 z-10 flex items-center justify-center p-6">
-								<AgentTerminalEmptySessionRecoveryNotice
-									cause={emptyTerminalSessionCause}
-									canRefresh={canRefresh}
-									isRefreshing={isRefreshing}
-									onRefreshTerminal={refreshTerminal}
-									onStartTaskAgentSessionWithTaskPrompt={onStartTaskAgentSessionWithTaskPrompt}
-								/>
+						{!isSyntheticTranscriptReaderOpen && terminalPaneViewMode !== "context_only" ? (
+							// 挂在实时终端的视口内，绝对定位的内容不参与 xterm 尺寸计算，分屏时也不会覆盖摘要。
+							<div
+								className={cn(
+									"pointer-events-none absolute z-10 flex flex-col justify-end",
+									showEmptyTerminalRecoveryState ? "top-0" : "max-h-[85%]",
+									messageComposer
+										? "bottom-[max(0.25rem,env(safe-area-inset-bottom))] left-1"
+										: "bottom-0 inset-x-0",
+									messageComposer && (hasTaskActions ? "right-28" : "right-1"),
+									messageComposer &&
+										(terminalPaneViewMode === "split" && !lowerKeysExpanded
+											? "max-[769px]:right-[calc(4.25rem+env(safe-area-inset-right))]"
+											: "max-[769px]:right-[calc(3.5rem+env(safe-area-inset-right))]"),
+								)}
+							>
+								{showEmptyTerminalRecoveryState ? (
+									// 空终端操作和编辑框共享浮层高度，矮屏或放大编辑时可单独滚动到恢复按钮。
+									<div className="pointer-events-auto min-h-[50%] flex-1 overflow-y-auto p-2">
+										<div className="flex min-h-full items-center justify-center">
+											<AgentTerminalEmptySessionRecoveryNotice
+												cause={emptyTerminalSessionCause}
+												canRefresh={canRefresh}
+												isRefreshing={isRefreshing}
+												onRefreshTerminal={refreshTerminal}
+												onStartTaskAgentSessionWithTaskPrompt={onStartTaskAgentSessionWithTaskPrompt}
+											/>
+										</div>
+									</div>
+								) : null}
+								<div className="relative shrink-0">
+									<TerminalScrollToLatestButton
+										isScrolledAwayFromLatest={isScrolledAwayFromLatest}
+										onScrollToLatest={scrollTerminalToLatest}
+									/>
+								</div>
+								{messageComposer ? (
+									<TaskMessageComposer
+										key={serializeTaskMessageDraftKey(messageComposer.target)}
+										{...messageComposer}
+										terminalOverlay={{
+											isExpanded: collapsedComposerTaskKey !== composerTaskKey,
+											onExpandedChange: (expanded) =>
+												setCollapsedComposerTaskKey(expanded ? null : composerTaskKey),
+										}}
+									/>
+								) : null}
 							</div>
 						) : null}
 					</div>
@@ -2146,7 +2204,7 @@ function AgentTerminalPanelLayout({
 									onClick={() =>
 										setLastTouchedSplitPane((current) => (current === "context" ? "terminal" : "context"))
 									}
-									className="inline-flex h-8 items-center justify-center rounded-md border border-border-bright bg-surface-2/90 px-2 text-[11px] font-medium text-text-primary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent"
+									className="inline-flex h-8 w-14 items-center justify-center rounded-md border border-border-bright bg-surface-2/90 text-[11px] font-medium text-text-primary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent"
 								>
 									{effectiveMobileScrollTarget === "context" ? "滚摘要" : "滚终端"}
 								</button>
@@ -2183,6 +2241,9 @@ function AgentTerminalPanelLayout({
 					onScrollByMouseWheelLines={scrollByMouseWheelLines}
 					scrollInteractionIdentity={scrollInteractionIdentity}
 				/>
+			) : null}
+			{messageComposer && terminalPaneViewMode === "context_only" ? (
+				<TaskMessageComposer key={serializeTaskMessageDraftKey(messageComposer.target)} {...messageComposer} />
 			) : null}
 			{!headerInformationContent && cancelAutomaticActionLabel && onCancelAutomaticAction ? (
 				<Button variant="default" onClick={onCancelAutomaticAction}>
@@ -2262,6 +2323,17 @@ function AgentTerminalPanelLayout({
 }
 
 export function AgentTerminalPanel(props: AgentTerminalPanelProps): ReactElement {
+	const composerCollapseRef = useRef<(() => void) | null>(null);
+	const focusHandle = useRef<AgentInputShortcutInsertionFocusHandle>(null);
+	// 快捷命令「查看输出」与 Prompt 填入共用布局层的焦点交接，先关闭遮挡终端的阅读层。
+	useImperativeHandle(
+		props.shortcutInputFocusHandleRef,
+		() => ({
+			focusAgentInputAfterShortcutInsertion: () =>
+				focusHandle.current?.focusAgentInputAfterShortcutInsertion() ?? false,
+		}),
+		[],
+	);
 	// enabled gates whether this panel should keep a live persistent terminal connection.
 	// We disable it for non-active task contexts so backlog and trash views do not keep extra websocket sockets open.
 	const sessionControls = usePersistentTerminalSession({
@@ -2271,6 +2343,8 @@ export function AgentTerminalPanel(props: AgentTerminalPanelProps): ReactElement
 		disableTerminalInput: props.disableTerminalInput ?? false,
 		onSummary: props.onSummary,
 		onConnectionReady: props.onConnectionReady,
+		onControllerInput: () => composerCollapseRef.current?.(),
+		onControllerFocus: () => focusHandle.current?.focusAgentInputAfterShortcutInsertion(),
 		autoFocus: props.autoFocus,
 		agentEntryKeyboardFocusRequestKey: props.agentEntryKeyboardFocusRequestKey,
 		isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView:
@@ -2281,5 +2355,12 @@ export function AgentTerminalPanel(props: AgentTerminalPanelProps): ReactElement
 		cursorColor: props.cursorColor ?? "var(--color-text-primary)",
 	});
 
-	return <AgentTerminalPanelLayout {...props} sessionControls={sessionControls} />;
+	return (
+		<AgentTerminalPanelLayout
+			{...props}
+			shortcutInputFocusHandleRef={focusHandle}
+			sessionControls={sessionControls}
+			composerCollapseRef={composerCollapseRef}
+		/>
+	);
 }

@@ -1,7 +1,7 @@
 const ESC = "\\u001b";
 const BEL = "\\u0007";
 
-const CSI_ESCAPE_PATTERN = new RegExp(`${ESC}\\[[0-9;?]*[ -/]*[@-~]`, "g");
+const CSI_ESCAPE_PATTERN = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
 const OSC_ESCAPE_PATTERN = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, "g");
 const SINGLE_ESCAPE_PATTERN = new RegExp(`${ESC}[@-Z\\\\-_]`, "g");
 const INTERRUPT_ACK_PATTERN = /(?:\^C|keyboardinterrupt|terminated|canceled|cancelled|aborted|interrupt)/i;
@@ -22,7 +22,7 @@ export function sanitizeTerminalHeuristicText(text: string): string {
 }
 
 export function appendTerminalHeuristicText(buffer: string, chunk: string): string {
-	const combined = `${buffer}${sanitizeTerminalHeuristicText(chunk)}`;
+	const combined = sanitizeTerminalHeuristicText(buffer + chunk);
 	return combined.length > MAX_HEURISTIC_BUFFER_CHARS ? combined.slice(-MAX_HEURISTIC_BUFFER_CHARS) : combined;
 }
 

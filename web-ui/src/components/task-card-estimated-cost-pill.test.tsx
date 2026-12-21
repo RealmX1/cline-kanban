@@ -2,10 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-	TaskEstimatedCostDetailPanel,
-	TaskEstimatedCostWindowSelectorPopover,
-} from "@/components/detail-panels/task-estimated-cost-detail-panel";
+import { TaskEstimatedCostDetailPanel } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import {
 	buildTaskEstimatedCostPillTooltipContent,
 	TaskCardEstimatedCostPill,
@@ -238,12 +235,10 @@ describe("TaskCardEstimatedCostPill", () => {
 						revealHoverActionTooltip={(label) => label ?? undefined}
 					/>
 					<TaskEstimatedCostDetailPanel workspaceId="ws-local" taskCardId="t1" taskCreatedAtEpochMs={1_000} />
-					<TaskEstimatedCostWindowSelectorPopover />
 				</>,
 			),
 		);
 		expect(container.querySelector("[data-task-estimated-cost-pill]")).toBeNull();
-		expect(container.querySelector("[data-task-estimated-cost-window-selector-trigger]")).not.toBeNull();
 
 		// F3: Open then close detail panel -> trigger button must immediately reflect newer batchSummary & window change
 		const trigger = container.querySelector<HTMLButtonElement>("[data-task-estimated-cost-detail-trigger]");

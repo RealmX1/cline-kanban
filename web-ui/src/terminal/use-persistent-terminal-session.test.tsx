@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getTerminalThemeColors, saveThemeId } from "@/hooks/use-theme";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { TerminalController } from "@/terminal/terminal-controller-registry";
 import { usePersistentTerminalSession } from "@/terminal/use-persistent-terminal-session";
 
 const ensurePersistentTerminalMock = vi.hoisted(() => vi.fn());
@@ -56,6 +57,8 @@ function HookHarness({
 	enabled = true,
 	onSummary,
 	onConnectionReady,
+	onControllerInput,
+	onControllerFocus,
 }: {
 	taskId: string;
 	workspaceId: string | null;
@@ -63,6 +66,8 @@ function HookHarness({
 	enabled?: boolean;
 	onSummary?: (summary: RuntimeTaskSessionSummary) => void;
 	onConnectionReady?: (taskId: string) => void;
+	onControllerInput?: () => void;
+	onControllerFocus?: () => void;
 }) {
 	const {
 		containerRef,
@@ -81,6 +86,8 @@ function HookHarness({
 		enabled,
 		onSummary,
 		onConnectionReady,
+		onControllerInput,
+		onControllerFocus,
 		sessionStartedAt,
 		terminalBackgroundColor: "terminal-background",
 		cursorColor: "cursor-color",
@@ -134,6 +141,41 @@ describe("usePersistentTerminalSession", () => {
 		container = document.createElement("div");
 		document.body.appendChild(container);
 		root = createRoot(container);
+	});
+
+	it("无焦点交接回调时直接聚焦终端，有回调时不绕过面板阅读模式", () => {
+		const terminal = createPersistentTerminalMock();
+		ensurePersistentTerminalMock.mockReturnValue(terminal);
+		act(() => root.render(<HookHarness taskId="task-1" workspaceId="ws" sessionStartedAt={1} />));
+		const controller: TerminalController | undefined = registerTerminalControllerMock.mock.calls[0]?.[1];
+		if (!controller) throw new Error("未注册终端控制器");
+		controller.focus?.();
+		expect(terminal.focus).toHaveBeenCalledOnce();
+		const reveal = vi.fn();
+		act(() =>
+			root.render(<HookHarness taskId="task-1" workspaceId="ws" sessionStartedAt={1} onControllerFocus={reveal} />),
+		);
+		controller.focus?.();
+		expect(reveal).toHaveBeenCalledOnce();
+		expect(terminal.focus).toHaveBeenCalledOnce();
+	});
+
+	it("只在虚拟按键或快捷粘贴被接受时让出原生输入区，滚动和失败不触发", () => {
+		const terminal = createPersistentTerminalMock();
+		ensurePersistentTerminalMock.mockReturnValue(terminal);
+		const reveal = vi.fn();
+		act(() =>
+			root.render(<HookHarness taskId="task-1" workspaceId="ws" sessionStartedAt={1} onControllerInput={reveal} />),
+		);
+		const controller: TerminalController | undefined = registerTerminalControllerMock.mock.calls[0]?.[1];
+		if (!controller) throw new Error("未注册终端控制器");
+		controller.scrollToLatest?.();
+		terminal.paste.mockReturnValueOnce(false);
+		expect(controller.paste("被拒绝")).toBe(false);
+		expect(reveal).not.toHaveBeenCalled();
+		expect(controller.input("\r")).toBe(true);
+		expect(controller.paste("快捷粘贴")).toBe(true);
+		expect(reveal).toHaveBeenCalledTimes(2);
 	});
 
 	it("重复点击不重复提交，旧任务的迟到失败不会覆盖当前任务的重启进度", async () => {

@@ -19,6 +19,9 @@ interface UsePersistentTerminalSessionInput {
 	disableTerminalInput?: boolean;
 	onSummary?: (summary: RuntimeTaskSessionSummary) => void;
 	onConnectionReady?: (taskId: string) => void;
+	// 虚拟按键、快捷填入等绕过 xterm DOM 的输入也要露出原生输入框。
+	onControllerInput?: () => void;
+	onControllerFocus?: () => void;
 	autoFocus?: boolean;
 	// 递增即表示「请把键盘焦点接过去」。key 不变就不重跑；请求到达时终端可能还没挂上，
 	// 此时请求保持挂起、待终端就绪再兑现。
@@ -82,6 +85,8 @@ export function usePersistentTerminalSession({
 	disableTerminalInput = false,
 	onSummary,
 	onConnectionReady,
+	onControllerInput,
+	onControllerFocus,
 	autoFocus = false,
 	agentEntryKeyboardFocusRequestKey,
 	isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView = false,
@@ -105,9 +110,13 @@ export function usePersistentTerminalSession({
 	const callbackRef = useRef<{
 		onSummary?: (summary: RuntimeTaskSessionSummary) => void;
 		onConnectionReady?: (taskId: string) => void;
+		onControllerInput?: () => void;
+		onControllerFocus?: () => void;
 	}>({
 		onSummary,
 		onConnectionReady,
+		onControllerInput,
+		onControllerFocus,
 	});
 	const previousSessionRef = useRef<{
 		workspaceId: string;
@@ -128,6 +137,8 @@ export function usePersistentTerminalSession({
 	callbackRef.current = {
 		onSummary,
 		onConnectionReady,
+		onControllerInput,
+		onControllerFocus,
 	};
 
 	const resetTerminalSearchState = useCallback(() => {
@@ -301,13 +312,25 @@ export function usePersistentTerminalSession({
 	}, [agentEntryKeyboardFocusRequestKey, enabled]);
 
 	useEffect(() => {
+		const submit = (method: "input" | "paste", text: string) => {
+			const accepted = terminalRef.current?.[method](text) ?? false;
+			if (accepted) callbackRef.current.onControllerInput?.();
+			return accepted;
+		};
 		return registerTerminalController(taskId, {
-			input: (text) => terminalRef.current?.input(text) ?? false,
-			paste: (text) => terminalRef.current?.paste(text) ?? false,
-			waitForLikelyPrompt: async (timeoutMs) => await (terminalRef.current?.waitForLikelyPrompt(timeoutMs) ?? false),
+			input: (text) => submit("input", text),
+			paste: (text) => submit("paste", text),
+			isReadyForInput: () => terminalRef.current?.isReadyForInput() ?? false,
+			waitForLikelyPrompt: async (timeoutMs, acceptCurrentPrompt) =>
+				await (terminalRef.current?.waitForLikelyPrompt(timeoutMs, acceptCurrentPrompt) ?? false),
 			readScrollbackTranscript: () => terminalRef.current?.readScrollbackTranscript() ?? [],
 			hasScrollbackTranscriptContent: () => terminalRef.current?.hasScrollbackTranscriptContent() ?? false,
 			scrollToLatest: () => terminalRef.current?.scrollToLatest(),
+			focus: () => {
+				const onFocus = callbackRef.current.onControllerFocus;
+				if (onFocus) onFocus();
+				else terminalRef.current?.focus();
+			},
 			scrollByMouseWheelLines: (lineDelta) => terminalRef.current?.scrollByMouseWheelLines(lineDelta) ?? false,
 		});
 	}, [taskId]);

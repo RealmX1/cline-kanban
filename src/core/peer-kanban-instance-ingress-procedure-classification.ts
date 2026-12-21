@@ -107,6 +107,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"conversationTree.getConversationSessionTurnProjection": read(),
 	// 10d58：任务创始来源。不含 grant ID 等本机专属信息；来访方据此在自己的界面里显示另一台设备上这张卡的来历。
 	"workUnit.getTaskCreationOrigin": read(),
+	"workUnit.getTaskCreatorCategories": read(),
 	// 直接关联任务预览分页（含其他实例工作单元）：只读查询，由转发层把指向本机实例的跨端条目重定位为本机表达。
 	"workUnit.getDirectlyRelatedTaskPreviewPage": read(),
 	// 查自己发过的消息、建过的卡的结果：只读，且只查得到本 grant 名下的记录。

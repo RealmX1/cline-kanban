@@ -1997,6 +1997,28 @@ export function CardDetailView({
 				: isTaskMessageComposerColumn || isSelectedConversationSessionLive
 					? null
 					: "任务还没开始，启动后才能发送";
+	// ACP 直接使用聊天面板的输入框。可写 TUI 的草稿覆盖实时终端，其他面板保持行内找回入口。
+	const messageComposer =
+		messageDraftTarget &&
+		effectiveTaskConversationSessionAgentId !== "cline" &&
+		(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled)
+			? {
+					target: messageDraftTarget,
+					sendBlockedReason: messageSendBlockedReason,
+					isShownOnlyWithUnsentContent: isDoneTaskReadOnly || !isTaskMessageComposerColumn,
+					isAgentTurnRunning:
+						owningPeerKanbanInstance === null &&
+						activeTaskConversationSessionSummary !== null &&
+						resolveSessionFacets(activeTaskConversationSessionSummary).turnOwner === "agent" &&
+						resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "live",
+					terminalInputBoxOccupiedNotice: activeTaskConversationSessionSummary?.terminalDeliveryContention
+						?.inputBoxHasUncommittedText
+						? "终端输入框里有还没提交的内容，先不写入，免得混在一起。可以在终端里发出它，或按 Ctrl+C 清掉"
+						: null,
+				}
+			: null;
+	const showsTerminalOverlay =
+		isTaskTerminalEnabled && !isTaskExecutionWriteDisabled && !showAgentConversationChatPanel;
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -2189,6 +2211,7 @@ export function CardDetailView({
 			shortcutInputFocusHandleRef={terminalShortcutInputFocusHandleRef}
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}
+			messageComposer={showsTerminalOverlay ? messageComposer : null}
 			isVisible={
 				!taskLookupWorkbenchContent &&
 				(isMobile
@@ -2367,27 +2390,8 @@ export function CardDetailView({
 					onSelectConversationSession={setSelectedTaskConversationSessionId}
 				/>
 			) : null}
-			{/* ACP 会话面板自带输入框，用的是同一份草稿；其余形态（终端、只读转录、已结案、其他设备暂时不可写）在这里给输入栏。 */}
-			{messageDraftTarget &&
-			effectiveTaskConversationSessionAgentId !== "cline" &&
-			(isDoneTaskReadOnly || !showAgentConversationChatPanel || isPeerInstanceWriteDisabled) ? (
-				<TaskMessageComposer
-					key={serializeTaskMessageDraftKey(messageDraftTarget)}
-					target={messageDraftTarget}
-					sendBlockedReason={messageSendBlockedReason}
-					isShownOnlyWithUnsentContent={isDoneTaskReadOnly || !isTaskMessageComposerColumn}
-					isAgentTurnRunning={
-						owningPeerKanbanInstance === null &&
-						activeTaskConversationSessionSummary !== null &&
-						resolveSessionFacets(activeTaskConversationSessionSummary).turnOwner === "agent" &&
-						resolveSessionFacets(activeTaskConversationSessionSummary).liveness === "live"
-					}
-					terminalInputBoxOccupiedNotice={
-						activeTaskConversationSessionSummary?.terminalDeliveryContention?.inputBoxHasUncommittedText
-							? "终端输入框里有还没提交的内容，先不写入，免得混在一起。可以在终端里发出它，或按 Ctrl+C 清掉"
-							: null
-					}
-				/>
+			{messageComposer && !showsTerminalOverlay ? (
+				<TaskMessageComposer key={serializeTaskMessageDraftKey(messageComposer.target)} {...messageComposer} />
 			) : null}
 		</div>
 	);

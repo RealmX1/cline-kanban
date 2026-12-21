@@ -114,14 +114,14 @@ describe("跨项目精简行的创建时间", () => {
 		renderElapsedTimePills(task);
 		expect(container.querySelector("[data-agent-response-generation-stopped-pill]")).toBeNull();
 		const progress = container.querySelector<HTMLElement>("[data-last-conversation-progress-pill]");
-		expect(progress?.textContent).toBe("10m");
+		expect(progress?.textContent).toBe("10.0m");
 		expect(progress?.title).not.toContain("交回用户");
 		renderElapsedTimePills(task, NOW_MS + 10 * 60_000);
-		expect(container.querySelector("[data-last-conversation-progress-pill]")?.textContent).toBe("20m");
+		expect(container.querySelector("[data-last-conversation-progress-pill]")?.textContent).toBe("20.0m");
 	});
 	it("活动未知时仍显示创建时长，并提供准确创建时间", () => {
 		const creationTimePill = renderElapsedTimePills();
-		expect(creationTimePill?.textContent).toBe("3d");
+		expect(creationTimePill?.textContent).toBe("3.0d");
 		expect(creationTimePill?.title).toBe(`创建于 · ${new Date(CREATED_AT_MS).toLocaleString()}`);
 		expect(creationTimePill?.querySelector(".lucide-clock")).not.toBeNull();
 		expect(container.querySelector("[data-task-conversation-session-activity-details]")?.textContent).toBe(
@@ -130,7 +130,7 @@ describe("跨项目精简行的创建时间", () => {
 	});
 
 	it("创建时长随时钟更新，独立于活动时间、交棒和提交待确认状态", () => {
-		expect(renderElapsedTimePills()?.textContent).toBe("3d");
+		expect(renderElapsedTimePills()?.textContent).toBe("3.0d");
 		const creationTimePill = renderElapsedTimePills(
 			{
 				turnOwner: "agent",
@@ -147,9 +147,9 @@ describe("跨项目精简行的创建时间", () => {
 			},
 			NOW_MS + DAY_MS,
 		);
-		expect(creationTimePill?.textContent).toBe("4d");
+		expect(creationTimePill?.textContent).toBe("4.0d");
 		expect(creationTimePill?.title).toBe(`创建于 · ${new Date(CREATED_AT_MS).toLocaleString()}`);
-		expect(container.querySelector("[data-last-conversation-progress-pill]")?.textContent).toBe("1m");
+		expect(container.querySelector("[data-last-conversation-progress-pill]")?.textContent).toBe("1.0m");
 		expect(container.querySelector("[role=status]")?.textContent).toBe("提交待确认");
 	});
 
@@ -203,17 +203,17 @@ describe("跨项目精简行的创建时间", () => {
 				},
 			],
 		});
-		expect(creationTimePill?.textContent).toBe("3d");
+		expect(creationTimePill?.textContent).toBe("3.0d");
 		expect(container.querySelector("[data-agent-response-generation-stopped-pill]")).toBeNull();
 		const progress = container.querySelector<HTMLElement>("[data-last-conversation-progress-pill]");
-		expect(progress?.textContent).toBe("2m");
+		expect(progress?.textContent).toBe("2.0m");
 		expect(progress?.getAttribute("data-aggregated-progress-source-role")).toBe("task_collaborator");
-		expect(progress?.title).toContain("综合推进 · 2m");
+		expect(progress?.title).toContain("综合推进 · 2.0m");
 		expect(progress?.title).toContain("来自协作会话（peer）");
 		expect(progress?.title).toContain("主对话 · codex · main-1");
-		expect(progress?.title).toContain("交回用户 · 3h");
+		expect(progress?.title).toContain("交回用户 · 3.0h");
 		expect(progress?.title).toContain("协作会话（peer） · claude · peer-1");
-		expect(progress?.title).toContain("交回用户 · 1m");
+		expect(progress?.title).toContain("交回用户 · 1.0m");
 	});
 
 	it("交接期间按 sessionId 与显式 null 严格隔离交棒回退，且 Tooltip 过滤非可信 TUI 猜测", () => {
@@ -359,7 +359,7 @@ describe("跨项目精简行的创建时间", () => {
 			],
 		});
 		const progress = container.querySelector<HTMLElement>("[data-last-conversation-progress-pill]");
-		expect(progress?.textContent).toBe("2m");
-		expect(progress?.title).toContain("交回用户 · 5m");
+		expect(progress?.textContent).toBe("2.0m");
+		expect(progress?.title).toContain("交回用户 · 5.0m");
 	});
 });

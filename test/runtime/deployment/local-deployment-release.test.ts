@@ -8,6 +8,7 @@ import { fingerprintLocalDeploymentDistribution } from "../../../src/deployment/
 import { proveLocalDeploymentProcessChanged } from "../../../src/deployment/local-deployment-process-identity";
 import {
 	acceptLocalDeploymentActiveRelease,
+	readLoadedReleaseCommit,
 	readLocalDeploymentAcceptedRelease,
 	readLocalDeploymentActiveRelease,
 	rollbackLocalDeploymentActiveRelease,
@@ -83,6 +84,15 @@ async function prepareTestReleaseRoot() {
 }
 
 describe("版本化本地发布的持久切换", () => {
+	it("顶栏只采信进程实际加载的发布目录与入口", async () => {
+		const { releaseRootDirectoryPath: root } = await prepareTestReleaseRoot();
+		const node = join(root, "fixture-node");
+		await writeFile(node, "node");
+		const release = await makeTestRelease(root, node, "webA");
+		const entry = join(root, "releases", release.releaseId, "dist", "cli.js");
+		expect(await readLoadedReleaseCommit(entry, release.entrypointSha256)).toBe(hash("webA").slice(0, 40));
+		expect(await readLoadedReleaseCommit(entry, hash("changed"))).toBeNull();
+	});
 	it("只接受本次写前意图对应的发布代际，并隔绝 A→B→A 时迟到的执行", async () => {
 		const { releaseRootDirectoryPath, execution } = await prepareTestReleaseRoot();
 		const node = join(releaseRootDirectoryPath, "fixture-node");

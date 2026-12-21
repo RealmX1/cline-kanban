@@ -257,6 +257,8 @@ import {
 	globalMarkdownDraftSchema,
 	globalMarkdownDraftUpdateInputSchema,
 	globalMarkdownDraftUpdateResultSchema,
+	type LocalDeploymentStatusSnapshot,
+	localDeploymentStatusSchema,
 	type PublicMainScope,
 	publicMainConfirmationSchema,
 	publicMainScopeSchema,
@@ -778,8 +780,12 @@ import {
 import {
 	type GetTaskCreationOriginRequest,
 	type GetTaskCreationOriginResponse,
+	type GetTaskCreatorCategoriesRequest,
+	type GetTaskCreatorCategoriesResponse,
 	getTaskCreationOriginRequestSchema,
 	getTaskCreationOriginResponseSchema,
+	getTaskCreatorCategoriesRequestSchema,
+	getTaskCreatorCategoriesResponseSchema,
 } from "../core/task-creation-origin-contract";
 import {
 	taskEditorCreationSubmissionLookupSchema,
@@ -1766,6 +1772,10 @@ export interface RuntimeTrpcContext {
 		ingest: (input: RuntimeHookIngestRequest) => Promise<RuntimeHookIngestResponse>;
 	};
 	deploymentApi: {
+		getLocalDeploymentStatus: (
+			scope: RuntimeTrpcWorkspaceScope,
+			refresh?: boolean,
+		) => Promise<LocalDeploymentStatusSnapshot>;
 		getPostDeployVerificationWorkspaceOverview: (
 			scope: RuntimeTrpcWorkspaceScope,
 		) => Promise<RuntimePostDeployVerificationWorkspaceOverview>;
@@ -1852,6 +1862,10 @@ export interface RuntimeTrpcContext {
 			workspaceScope: RuntimeTrpcWorkspaceScope,
 			input: GetTaskCreationOriginRequest,
 		) => Promise<GetTaskCreationOriginResponse>;
+		getTaskCreatorCategories: (
+			workspaceScope: RuntimeTrpcWorkspaceScope,
+			input: GetTaskCreatorCategoriesRequest,
+		) => Promise<GetTaskCreatorCategoriesResponse>;
 	};
 	// dd2db 1b：记录型关系的展示偏好（静音）。只在 Web UI、要求已校验的页面 nonce。
 	workUnitRelationPresentationPreferenceApi: {
@@ -2882,6 +2896,10 @@ function projectRuntimeTaskSessionActionResponse<Response extends { summary: Run
 }
 
 const runtimeApplicationRuntimeProcedureRouter = t.router({
+	getLocalDeploymentStatus: workspaceProcedure
+		.input(z.object({ refresh: z.boolean() }).optional())
+		.output(localDeploymentStatusSchema)
+		.query(({ ctx, input }) => ctx.deploymentApi.getLocalDeploymentStatus(ctx.workspaceScope, input?.refresh)),
 	prepareTaskMainSessionHandover: workspaceProcedure
 		.input(taskMainSessionHandoverPrepareRequestSchema)
 		.output(taskMainSessionHandoverPrepareResponseSchema)
@@ -5046,6 +5064,10 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 					!ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin && input.includeSourceRequest,
 			});
 		}),
+	getTaskCreatorCategories: workspaceProcedure
+		.input(getTaskCreatorCategoriesRequestSchema)
+		.output(getTaskCreatorCategoriesResponseSchema)
+		.query(({ ctx, input }) => ctx.workUnitRelationReadApi.getTaskCreatorCategories(ctx.workspaceScope, input)),
 	setRecordedRelationPresentationMutePreference: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(setRecordedRelationPresentationMutePreferenceRequestSchema)
 		.output(setRecordedRelationPresentationMutePreferenceResponseSchema)

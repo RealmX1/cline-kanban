@@ -180,6 +180,11 @@ test("真实 xterm 普通历史滚动、TUI 鼠标滚轮协议及长按停止", 
 	await expect(latest).toBeHidden();
 	await page.getByRole("button", { name: upLabel }).tap();
 	await expect(latest).toBeVisible();
+	const composer = page.getByTestId("task-message-composer");
+	await expect(composer).toHaveAttribute("data-expanded", "true");
+	const latestBox = (await latest.boundingBox())!;
+	expect(latestBox.y + latestBox.height).toBeLessThanOrEqual((await composer.boundingBox())!.y);
+	await latest.tap({ trial: true });
 	// 保留真实 xterm 与生产滚轮入口，只替换 WS 对端，验证 SGR 上下滚轮字节。
 	fixture.ioSockets.get("mobile-scroll-task-1")!.send("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[H移动端 TUI");
 	await page.waitForTimeout(150);

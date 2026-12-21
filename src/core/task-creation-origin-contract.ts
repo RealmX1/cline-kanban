@@ -210,6 +210,20 @@ export const getTaskCreationOriginRequestSchema = z.object({
 });
 export type GetTaskCreationOriginRequest = z.infer<typeof getTaskCreationOriginRequestSchema>;
 
+// 卡片角标按所属 workspace 合并读取。结果与请求一一对应，缺少创始来源时留空，不携带来源原文。
+export const TASK_CREATOR_CATEGORY_BATCH_LIMIT = 64;
+export const getTaskCreatorCategoriesRequestSchema = z.object({
+	tasks: z
+		.array(z.object({ taskId: z.string().trim().min(1), createdAt: z.number() }))
+		.min(1)
+		.max(TASK_CREATOR_CATEGORY_BATCH_LIMIT),
+});
+export const getTaskCreatorCategoriesResponseSchema = z
+	.array(z.enum(TASK_CREATOR_CATEGORIES).nullable())
+	.max(TASK_CREATOR_CATEGORY_BATCH_LIMIT);
+export type GetTaskCreatorCategoriesRequest = z.infer<typeof getTaskCreatorCategoriesRequestSchema>;
+export type GetTaskCreatorCategoriesResponse = z.infer<typeof getTaskCreatorCategoriesResponseSchema>;
+
 export const kanbanInstanceIdentityForTaskCreationOriginSchema = z.object({
 	persistentKanbanInstanceId: z.string(),
 	displayName: z.string(),
