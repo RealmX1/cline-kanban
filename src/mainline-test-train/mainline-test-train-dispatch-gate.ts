@@ -136,6 +136,9 @@ export interface DeltaSinceLastTrainMeasurement {
 	environmentChangedSinceWatermark: boolean;
 	recoveryFromFailedLatestRun: boolean;
 	firstParentCommitCount: number;
+	effectiveCommitCount?: number;
+	pendingCommitShas?: string[];
+	pendingSinceMs?: number | null;
 	changedFileCount: number;
 	codeChangedFileCount: number;
 	totalChangedLines: number;
@@ -196,6 +199,8 @@ export type MainlineTrainDeltaEvaluationReason =
 	| "urgent_backlog_commits"
 	| "stale_green_watermark"
 	| "sufficient_delta"
+	| "insufficient_effective_commits"
+	| "max_wait_elapsed"
 	| "no_new_commits"
 	| "docs_only_delta"
 	| "minimal_delta";
@@ -231,6 +236,7 @@ export interface EvaluateMainlineTrainDispatchEligibilityOptions {
 	> | null;
 	idlePolicy?: IdleDispatchPolicyInput | IdleDispatchPolicy;
 	redRecoveryPolicy?: RedRecoveryPolicyInput | RedRecoveryPolicy;
+	batchClock?: (commits: string[], now: number, baseline: string | null) => Promise<number>;
 	ignoreIdleGate?: boolean;
 	environmentChangedSinceWatermark?: boolean;
 	recoveryFromFailedLatestRun?: boolean;
@@ -782,9 +788,45 @@ export function parseGitDiffNumstatZ(stdout: string): ParsedNumstatEntry[] {
 	return entries;
 }
 
-/**
- * 度量距上次发车（优先当前平台绿灯水位，缺失时回退 latestRun）的提交与代码新增量。
- */
+// NUL 分隔路径，额外的空字段标记提交起点。一次读完整区间，避免逐提交调用 Git。
+function effectiveCommits(
+	runGit: typeof defaultRunGit,
+	repo: string,
+	range: string,
+	isEffective: (path: string) => boolean,
+): string[] | null {
+	const result = runGit(
+		[
+			"log",
+			"--no-show-signature",
+			"--no-notes",
+			"--no-merges",
+			"--no-renames",
+			"--name-only",
+			"-z",
+			"--format=%x00%H",
+			range,
+			"--",
+		],
+		repo,
+	);
+	if (result.status !== 0) return null;
+	const commits: string[] = [];
+	const fields = result.stdout.split("\0");
+	let commit: string | null = null;
+	for (let i = 0; i < fields.length - 1; i++) {
+		if (!fields[i]) {
+			commit = fields[++i];
+			if (!/^[a-f0-9]{40}$/u.test(commit)) return null;
+		} else if (commit !== null && isEffective(normalizeRepoRelativePath(fields[i].replace(/^\n/u, "")))) {
+			commits.push(commit);
+			commit = null;
+		}
+	}
+	return commits;
+}
+
+/** 优先以当前平台绿水位为基准，缺失时回退到 latestRun。 */
 export function measureDeltaSinceLastTrain(options: MeasureDeltaSinceLastTrainOptions): DeltaSinceLastTrainMeasurement {
 	const nowMs = options.nowMs ?? Date.now();
 	const runGit = options.deps?.runGit ?? defaultRunGit;
@@ -938,6 +980,11 @@ export function measureDeltaSinceLastTrain(options: MeasureDeltaSinceLastTrainOp
 		...(options.policy?.platformSpecificPathGlobs ?? []),
 	];
 	const nonCodePathGlobs = idlePolicy.nonCodePathGlobs;
+	const isElevatedRiskPath = (path: string) => elevatedRiskGlobs.some((glob) => globMatchesRelativePath(glob, path));
+	const isDocsOnlyPath = (path: string) =>
+		isPureUnconsumedMarkdownDoc(path) &&
+		!DOMAIN_INTEGRATION_TEST_RULES.some((rule) => rule.sourcePrefixes.some((prefix) => path.startsWith(prefix))) &&
+		nonCodePathGlobs.some((glob) => globMatchesRelativePath(glob, path));
 
 	const uniqueFiles = new Map<string, { addedLines: number; deletedLines: number }>();
 	for (const entry of numstatEntries) {
@@ -962,18 +1009,11 @@ export function measureDeltaSinceLastTrain(options: MeasureDeltaSinceLastTrainOp
 	for (const [filePath, counts] of uniqueFiles.entries()) {
 		const lineDelta = counts.addedLines + counts.deletedLines;
 		totalChangedLines += lineDelta;
-		const isElevatedRisk = elevatedRiskGlobs.some((glob) => globMatchesRelativePath(glob, filePath));
+		const isElevatedRisk = isElevatedRiskPath(filePath);
 		if (isElevatedRisk && elevatedRiskMatchedFiles.length < MAX_ELEVATED_RISK_FILES_REPORTED) {
 			elevatedRiskMatchedFiles.push(filePath);
 		}
-		const isNonCode =
-			!isElevatedRisk &&
-			isPureUnconsumedMarkdownDoc(filePath) &&
-			!DOMAIN_INTEGRATION_TEST_RULES.some((rule) =>
-				rule.sourcePrefixes.some((prefix) => filePath.startsWith(prefix)),
-			) &&
-			nonCodePathGlobs.some((glob) => globMatchesRelativePath(glob, filePath));
-		if (!isNonCode) {
+		if (isElevatedRisk || !isDocsOnlyPath(filePath)) {
 			codeChangedFileCount += 1;
 			codeChangedLines += lineDelta;
 		}
@@ -982,6 +1022,19 @@ export function measureDeltaSinceLastTrain(options: MeasureDeltaSinceLastTrainOp
 	const changedFileCount = uniqueFiles.size;
 	const touchesElevatedRiskPath = elevatedRiskMatchedFiles.length > 0;
 	const docsOnly = changedFileCount > 0 && codeChangedFileCount === 0 && !touchesElevatedRiskPath;
+	const minimum = idlePolicy.minimumEffectiveCommits ?? 1;
+	let commits: string[] | null = [];
+	if (minimum > 1 && changedFileCount && !(idlePolicy.skipDocsOnlyDelta && docsOnly)) {
+		// 只计仍在净差异中的有效路径，跳过空提交、说明文档及已完全撤销的文件。
+		commits = effectiveCommits(
+			runGit,
+			options.repositoryPath,
+			range,
+			(path) =>
+				uniqueFiles.has(path) &&
+				(!idlePolicy.skipDocsOnlyDelta || isElevatedRiskPath(path) || !isDocsOnlyPath(path)),
+		);
+	}
 
 	return {
 		targetCommitSha: options.targetCommitSha,
@@ -992,6 +1045,12 @@ export function measureDeltaSinceLastTrain(options: MeasureDeltaSinceLastTrainOp
 		environmentChangedSinceWatermark,
 		recoveryFromFailedLatestRun,
 		firstParentCommitCount: parsedCount,
+		...(minimum > 1
+			? {
+					effectiveCommitCount: commits?.length,
+					pendingCommitShas: commits && commits.length < minimum ? commits : undefined,
+				}
+			: {}),
 		changedFileCount,
 		codeChangedFileCount,
 		totalChangedLines,
@@ -1014,7 +1073,9 @@ function classifyDeltaQualification(
 	delta: DeltaSinceLastTrainMeasurement,
 	policy: IdleDispatchPolicy,
 	hasPendingCoverageDebt: boolean,
+	nowMs: number,
 ): DeltaQualificationDecision {
+	const minimum = policy.minimumEffectiveCommits ?? 1;
 	let reason: MainlineTrainDeltaEvaluationReason;
 	if (delta.isColdStart) reason = "cold_start";
 	else if (!delta.ancestryIntact) reason = "ancestry_broken";
@@ -1025,9 +1086,18 @@ function classifyDeltaQualification(
 	else if (hasPendingCoverageDebt) reason = "pending_coverage_debt";
 	else if (policy.skipDocsOnlyDelta && delta.docsOnly) reason = "docs_only_delta";
 	else if (delta.changedFileCount === 0) reason = "minimal_delta";
-	else reason = "sufficient_delta";
+	else if (minimum > 1 && delta.effectiveCommitCount !== undefined && delta.effectiveCommitCount < minimum) {
+		reason =
+			delta.pendingSinceMs != null && nowMs - delta.pendingSinceMs >= (policy.maxWaitMinutes ?? 120) * 60_000
+				? "max_wait_elapsed"
+				: "insufficient_effective_commits";
+	} else reason = "sufficient_delta";
 	const deferReason =
-		reason === "docs_only_delta" || reason === "no_new_commits" || reason === "minimal_delta" ? reason : null;
+		reason === "insufficient_effective_commits"
+			? "minimal_delta"
+			: reason === "docs_only_delta" || reason === "no_new_commits" || reason === "minimal_delta"
+				? reason
+				: null;
 	return { sufficient: !deferReason, reason, deferReason, urgentBacklogQualified: false };
 }
 
@@ -1036,6 +1106,7 @@ export async function evaluateMainlineTrainDispatchEligibility(
 	options: EvaluateMainlineTrainDispatchEligibilityOptions,
 ): Promise<MainlineTrainDispatchEligibilityResult> {
 	const appliedPolicy = resolveIdleDispatchPolicy(options.idlePolicy ?? options.policy?.idleDispatchPolicy);
+	if ((appliedPolicy.minimumEffectiveCommits ?? 1) > 1) appliedPolicy.maxWaitMinutes ??= 120;
 	const maxStaleTrainAgeHours = options.policy?.maxStaleTrainAgeHours ?? 24;
 	const hasPendingCoverageDebt = Boolean(options.hasPendingCoverageDebt);
 	const measureDelta = options.deps?.measureDelta ?? measureDeltaSinceLastTrain;
@@ -1056,7 +1127,17 @@ export async function evaluateMainlineTrainDispatchEligibility(
 	const bypass = options.ignoreIdleGate || !appliedPolicy.enabled;
 	const diagnostic = Boolean(bypass && options.includeTelemetryWhenBypassed);
 	const delta = bypass && !diagnostic ? null : runMeasureDelta();
-	const decision = delta ? classifyDeltaQualification(delta, appliedPolicy, hasPendingCoverageDebt) : null;
+	const nowMs = options.nowMs ?? Date.now();
+	if (delta?.pendingCommitShas && !delta.isColdStart && delta.baselineCommitSha) {
+		const pending = delta.changedFileCount > 0 && !(appliedPolicy.skipDocsOnlyDelta && delta.docsOnly);
+		const since = await options.batchClock?.(
+			delta.pendingCommitShas,
+			nowMs,
+			pending ? delta.baselineCommitSha : null,
+		);
+		delta.pendingSinceMs = pending ? (since ?? delta.pendingSinceMs ?? nowMs) : null;
+	}
+	const decision = delta ? classifyDeltaQualification(delta, appliedPolicy, hasPendingCoverageDebt, nowMs) : null;
 	const deferReason = bypass ? null : (decision?.deferReason ?? null);
 	return {
 		eligible: !deferReason,
