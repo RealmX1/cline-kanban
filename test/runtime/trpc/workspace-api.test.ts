@@ -30,6 +30,10 @@ const workspaceChangesMocks = vi.hoisted(() => ({
 
 const orphanedDraftCleanupMocks = vi.hoisted(() => ({
 	discardTaskEditDraftsForTasksRemovedFromBoard: vi.fn(),
+	discardAntigravityForkPromptsForDeletedTasks: vi.fn(),
+}));
+vi.mock("../../../src/state/antigravity-pending-fork-prompt", () => ({
+	discardAntigravityForkPromptsForDeletedTasks: orphanedDraftCleanupMocks.discardAntigravityForkPromptsForDeletedTasks,
 }));
 
 const turnCheckpointMocks = vi.hoisted(() => ({
@@ -348,6 +352,10 @@ describe("createWorkspaceApi saveState", () => {
 		);
 
 		expect(turnCheckpointMocks.deleteAllTaskTurnCheckpointRefs).toHaveBeenCalledTimes(1);
+		expect(orphanedDraftCleanupMocks.discardAntigravityForkPromptsForDeletedTasks).toHaveBeenCalledWith(
+			"workspace-1",
+			[removedTaskId],
+		);
 		expect(turnCheckpointMocks.deleteAllTaskTurnCheckpointRefs).toHaveBeenCalledWith({
 			cwd: "/tmp/repo",
 			taskId: removedTaskId,

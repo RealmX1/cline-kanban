@@ -1,6 +1,7 @@
 import {
 	appendFileSync,
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -38,13 +39,25 @@ import {
 	taskMainSessionHandoverExistingPeerAgentIdSchema,
 } from "../../../src/core/task-main-session-handover-contract";
 import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
+import { stopActiveTerminalAndAcpRuntimeSessionsForWorkspace } from "../../../src/server/active-runtime-session-shutdown";
 import { createNativeAgentConversationActivityObserver } from "../../../src/server/native-agent-conversation-activity-observer";
 import { createPersistedAgentTranscriptConversationProgressObserver } from "../../../src/server/persisted-agent-transcript-conversation-progress-observer";
+import { persistSafelyStoppedRuntimeSessionsByWorkspaceId } from "../../../src/server/safely-stopped-runtime-session-persistence";
 import { fingerprintTaskMainSessionHandoverRecoveryEvidence } from "../../../src/server/task-main-session-handover-automatic-recovery";
 import { queryTaskMainSessionHandoverReportAcceptance } from "../../../src/server/task-main-session-handover-report-acceptance";
+import {
+	discardAntigravityForkPromptsForDeletedTasks,
+	pendingForkPromptHint,
+	restoreAntigravityForkPrompt,
+	retainAntigravityForkPrompt,
+} from "../../../src/state/antigravity-pending-fork-prompt";
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../../src/state/capture-task-main-session-handover-report-native-identity";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
-import { loadWorkspaceState, mutateWorkspaceState } from "../../../src/state/workspace-state";
+import {
+	loadPersistedWorkspaceSessionsById,
+	loadWorkspaceState,
+	mutateWorkspaceState,
+} from "../../../src/state/workspace-state";
 import {
 	ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY,
 	prepareAgentLaunch,
@@ -1961,8 +1974,16 @@ rl.on("close", () => process.exit(0));
 
 		// 4. TerminalSessionManager 全生命周期
 		const { spawned, spawner } = createFakePtyEnvironment();
-		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
-		managersToDispose.push(manager);
+		const workspaceId = "test-agy-fork";
+		const createManager = () => {
+			const instance = new TerminalSessionManager({
+				hostedTerminalPtyProcessSpawner: spawner,
+				automaticFailureContinuationWorkspaceId: workspaceId,
+			});
+			managersToDispose.push(instance);
+			return instance;
+		};
+		const manager = createManager();
 		const waitForWrite = async (proc: (typeof spawned)[number]) => {
 			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
 				context,
@@ -2114,7 +2135,7 @@ rl.on("close", () => process.exit(0));
 				parentTaskConversationSessionId: "host-task",
 				mainSessionOriginTurnNumber: null,
 				mainSessionOriginUserMessagePreview: null,
-				latestUserMessagePreview: "就绪前崩溃绝不丢失的首条消息",
+				latestUserMessagePreview: "就绪前崩溃…",
 			},
 		});
 		expect(readForkCount()).toBe(4);
@@ -2153,6 +2174,46 @@ rl.on("close", () => process.exit(0));
 		expect(halted?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[3]);
 		expect(procBeforeCrash1.writes).toEqual([]);
 		expect(procAfterCrash1.writes).toEqual([]);
+		if (!halted?.agentNativeConversationSessionIdentity) throw new Error("缺少熔断后的复刻子会话身份");
+		expect(JSON.stringify(halted)).not.toContain("绝不丢失的首条消息");
+		// 子 ID 不匹配与升级前仅有内存的记录，都不能承诺或触发续投。
+		for (const record of [
+			{
+				...halted,
+				agentNativeConversationSessionIdentity: {
+					...halted.agentNativeConversationSessionIdentity,
+					nativeSessionId: FORKED_CHILD_IDS[2],
+				},
+			},
+			{
+				...halted,
+				taskId: "legacy-session",
+				runtimeSessionIncarnationId: "old-incarnation",
+				warningMessage:
+					"已停止自动重启。首条消息尚未投递。手动续接原来的子会话时会尝试发送内存中的待发消息，请确认投递情况后再决定是否补发。",
+			},
+		]) {
+			const unavailable = createManager();
+			unavailable.hydrateFromRecord({ [record.taskId]: record });
+			expect(unavailable.getSummary(record.taskId)?.warningMessage).toContain("未能恢复待发原文");
+			expect((await unavailable.getRestoreSnapshot(record.taskId))?.snapshot).toContain("请手动补发");
+		}
+		// 异常重启可能只留下第一代的活进程摘要，此时也能凭同一子 ID 找回第二代留下的消息。
+		const previousGeneration = createManager();
+		previousGeneration.hydrateFromRecord({ [earlyCrashSummary.taskId]: earlyCrashSummary });
+		expect(previousGeneration.getSummary(halted.taskId)?.warningMessage).toContain("首条消息尚未投递");
+		const restartRuntime = async (previous: TerminalSessionManager) => {
+			const summary = previous.getSummary("peer-early-crash");
+			if (!summary) throw new Error("缺少复刻子会话摘要");
+			if (summary.pid !== null) previous.markInterruptedAndStopAll();
+			await persistSafelyStoppedRuntimeSessionsByWorkspaceId(workspaceId, [summary]);
+			const restored = createManager();
+			restored.hydrateFromRecord(await loadPersistedWorkspaceSessionsById(workspaceId));
+			return restored;
+		};
+		const restarted = await restartRuntime(manager);
+		expect(restarted.getSummary("peer-early-crash")?.warningMessage).toBe(halted?.warningMessage);
+		expect((await restarted.getRestoreSnapshot("peer-early-crash"))?.snapshot).toContain("首条消息尚未投递");
 		const manualResume = {
 			taskId: "peer-early-crash",
 			agentId: "antigravity" as const,
@@ -2164,25 +2225,54 @@ rl.on("close", () => process.exit(0));
 				"user_requested_agent_session_restart",
 			),
 		};
-		await manager.refreshTaskTerminal(manualResume);
+		await restarted.refreshTaskTerminal(
+			{
+				...manualResume,
+				priorAgentConversationResumption: createPriorAgentConversationResumption(
+					"stale_reclaimed_session_auto_resume_on_user_visit",
+				),
+			},
+			"stale_session_client_auto_resume",
+		);
+		expect(spawned).toHaveLength(3);
+		// 续接在 spawn 前被拒，记录仍可跨重启重试。
+		await expect(
+			restarted.refreshTaskTerminal({
+				...manualResume,
+				beforeAgentProcessLaunch: async () => {
+					throw new Error("复刻续接门禁拒绝");
+				},
+			}),
+		).rejects.toThrow(/复刻续接门禁拒绝/);
+		const beforeReady = await restartRuntime(restarted);
+		await beforeReady.refreshTaskTerminal(manualResume);
 		expect(spawned).toHaveLength(4);
+		// 新 PTY 已装载，输入框尚未就绪时再次停机。
+		const retry = await restartRuntime(beforeReady);
+		expect(spawned[3].writes).toEqual([]);
+		expect(retry.getSummary(halted.taskId)?.warningMessage).toContain("首条消息尚未投递");
+		await retry.refreshTaskTerminal(manualResume);
 		expect(readForkCount()).toBe(4);
-		const procAfterCrash2 = spawned[3];
+		const procAfterCrash2 = spawned[4];
 		expect(procAfterCrash2?.request.args).toContain("--conversation");
 		expect(procAfterCrash2?.request.args).toContain(FORKED_CHILD_IDS[3]);
 		expect(procAfterCrash2.request.args).toContain("--mode=plan");
 		expect(procAfterCrash2.writes).toEqual([]);
-		const incAfterCrash2 = manager.getSummary("peer-early-crash")?.runtimeSessionIncarnationId ?? "";
+		const incAfterCrash2 = retry.getSummary("peer-early-crash")?.runtimeSessionIncarnationId ?? "";
 		procAfterCrash2.emitOutput(`\u001b]0;kanban-agy ${incAfterCrash2} idle ${FORKED_CHILD_IDS[3]}\u0007`);
 		await waitForWrite(procAfterCrash2);
-		expect(procAfterCrash2.writes.join("")).toContain("就绪前崩溃绝不丢失的首条消息");
+		expect(procAfterCrash2.writes.join("").match(/就绪前崩溃绝不丢失的首条消息/g)).toHaveLength(1);
+		const stale = createManager();
+		stale.hydrateFromRecord({ [halted.taskId]: halted });
+		expect(stale.getSummary(halted.taskId)?.warningMessage).toContain("未能恢复待发原文");
 		// 已送出的首条消息和 Plan 起步设置不随下一次手动续接重放。
-		await manager.refreshTaskTerminal(manualResume);
+		const afterDelivery = await restartRuntime(retry);
+		await afterDelivery.refreshTaskTerminal(manualResume);
 		expect(readForkCount()).toBe(4);
-		const resumedAfterDelivery = spawned[4];
+		const resumedAfterDelivery = spawned[5];
 		expect(resumedAfterDelivery.request.args).toContain(FORKED_CHILD_IDS[3]);
 		expect(resumedAfterDelivery.request.args).not.toContain("--mode=plan");
-		const resumedIncarnation = manager.getSummary("peer-early-crash")?.runtimeSessionIncarnationId;
+		const resumedIncarnation = afterDelivery.getSummary("peer-early-crash")?.runtimeSessionIncarnationId;
 		vi.useFakeTimers();
 		try {
 			resumedAfterDelivery.emitOutput(`\u001b]0;kanban-agy ${resumedIncarnation} idle ${FORKED_CHILD_IDS[3]}\u0007`);
@@ -2192,6 +2282,12 @@ rl.on("close", () => process.exit(0));
 			vi.useRealTimers();
 		}
 		detachEarlyCrashListener?.();
+		// 另一个运行时已消费记录。旧读者不能再投递，也不能永久卡住手动续接。
+		await expect(previousGeneration.refreshTaskTerminal(manualResume)).rejects.toThrow(/已停止本次投递/);
+		expect(spawned.at(-1)?.writes).toEqual([]);
+		expect(previousGeneration.getSummary(halted.taskId)?.warningMessage).toContain("再次手动续接将不补发");
+		await previousGeneration.refreshTaskTerminal(manualResume);
+		expect(spawned.at(-1)?.request.args).not.toContain("--mode=plan");
 
 		// 4d. 若 agy 打开复刻子会话失败并回落空输入框 idle -，停止延迟投递、显示复刻专用警告，并保留已落盘的子 ID
 		const failedOpenSummary = await manager.startTaskSession({
@@ -2293,6 +2389,7 @@ rl.on("close", () => process.exit(0));
 		const unattendedSpawnCount = spawned.length;
 		spawned[unattendedSpawnCount - 1].emitExit(1);
 		expect(manager.getSummary(unattendedTaskId)?.warningMessage).toContain("手动续接");
+		expect((await manager.getRestoreSnapshot(unattendedTaskId))?.snapshot).toContain("首条消息尚未投递");
 		expect(spawned).toHaveLength(unattendedSpawnCount);
 		const resumed = await manager.refreshTaskTerminal({ ...manualResume, taskId: unattendedTaskId });
 		expect(spawned).toHaveLength(unattendedSpawnCount + 1);
@@ -2305,6 +2402,44 @@ rl.on("close", () => process.exit(0));
 		);
 		await waitForWrite(unattended);
 		expect(unattended.writes.join("")).toContain("后台复刻的首条消息");
+
+		// 原文只归所属工作区和宿主卡，永久删卡清理，写盘失败明确降级为内存。
+		const prompt = {
+			purpose: "fork" as const,
+			conversationId: FORKED_CHILD_IDS[3],
+			promptText: "待发原文",
+			startInPlanMode: false,
+		};
+		const pending = retainAntigravityForkPrompt(workspaceId, halted, prompt);
+		if (!pending.filePath) throw new Error("缺少持久记录");
+		expect(restoreAntigravityForkPrompt(workspaceId, halted)?.pending?.prompt).toEqual(prompt);
+		expect(restoreAntigravityForkPrompt("other", halted)?.pending).toBeUndefined();
+		writeFileSync(pending.filePath, "{");
+		expect(restoreAntigravityForkPrompt(workspaceId, halted)?.hint).toContain("未能恢复待发原文");
+		expect(restoreAntigravityForkPrompt(workspaceId, { ...halted, warningMessage: null })).toBeUndefined();
+		await discardAntigravityForkPromptsForDeletedTasks(workspaceId, ["host-task"]);
+		expect(restoreAntigravityForkPrompt(workspaceId, halted)?.pending).toBeUndefined();
+		const storageRoot = dirname(dirname(pending.filePath));
+		expect(existsSync(storageRoot)).toBe(false);
+		retainAntigravityForkPrompt(workspaceId, halted, prompt);
+		const shutdownFailure = createManager();
+		shutdownFailure.hydrateFromRecord({ [halted.taskId]: halted });
+		await shutdownFailure.refreshTaskTerminal(manualResume);
+		expect(existsSync(storageRoot)).toBe(false);
+		mkdirSync(storageRoot);
+		writeFileSync(dirname(pending.filePath), "阻止重新创建目录");
+		const stopped = await stopActiveTerminalAndAcpRuntimeSessionsForWorkspace({
+			terminalManager: shutdownFailure,
+			acpTaskSessionService: null,
+		});
+		expect(stopped.runtimeSessionSummariesForSafePersistence[0].warningMessage).toContain("未能恢复待发原文");
+		const fallback = retainAntigravityForkPrompt(workspaceId, halted, prompt);
+		expect(fallback.prompt).toEqual(prompt);
+		const warningMessage = pendingForkPromptHint(fallback);
+		expect(warningMessage).toContain("保存失败");
+		expect(restoreAntigravityForkPrompt(workspaceId, { ...halted, warningMessage })?.hint).toContain(
+			"未能恢复待发原文",
+		);
 	}, 25_000);
 
 	it("按四层优先级注入或清除 AGY_CLI_AUTO_COMPACT_OVERRIDE，并覆盖新开/续跑/大提示词/重启分支", async () => {

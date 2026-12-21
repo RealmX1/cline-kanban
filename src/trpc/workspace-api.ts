@@ -35,6 +35,7 @@ import type { KanbanActorResolutionLookups } from "../inter-work-unit-relation-l
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { recordFactObservedByActiveKanbanRuntimeWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { createTaskWorkspaceGitStatusQueryCache } from "../server/task-workspace-git-status-query-cache";
+import { discardAntigravityForkPromptsForDeletedTasks } from "../state/antigravity-pending-fork-prompt";
 import {
 	collectTaskIdsRemovedFromBoard,
 	discardTaskEditDraftsForTasksRemovedFromBoard,
@@ -147,6 +148,8 @@ async function discardQueuedTaskPromptDeliveriesForTasksRemovedFromSavedBoard(
 	if (removedTaskIds.length === 0) {
 		return;
 	}
+	// 复刻首发独立存储，仅共用永久删卡的差集。
+	await discardAntigravityForkPromptsForDeletedTasks(workspaceId, removedTaskIds);
 	try {
 		const snapshot = await discardQueuedTaskPromptDeliveriesForTasks({ workspaceId, taskIds: removedTaskIds });
 		onQueueRewritten?.(workspaceId, snapshot);

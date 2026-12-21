@@ -1114,6 +1114,47 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			return { persisted, terminalManager, acpService, workspaceScope, api, spawnPty };
 		}
 
+		it("真人新消息唤醒冷恢复的 Antigravity 协作会话时，不按手动续接带回旧首发", async () => {
+			const { persisted, terminalManager, workspaceScope, api } = createColdRuntimeFixture("pty_terminal");
+			const metadata = persisted.taskConversationSessionMetadata;
+			if (!metadata?.taskConversationSessionLaunchSettings) throw new Error("缺少协作会话启动快照");
+			const fork = createCollaborationSummary({
+				agentId: "antigravity",
+				sessionTransport: "pty_terminal",
+				pid: null,
+				taskConversationSessionMetadata: {
+					...metadata,
+					taskConversationSessionContextSource: "forked_from_main_current_turn",
+					taskConversationSessionLaunchSettings: {
+						sessionTransport: "pty_terminal",
+						taskAgentPermissionMode: "ask_for_every_tool_use",
+					},
+				},
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: "11111111-2222-4333-8444-555555555555",
+					transcriptPath: null,
+					observedAt: 1,
+				},
+			});
+			terminalManager.hydrateFromRecord({ [fork.taskId]: fork });
+			agentRegistryMocks.resolveAgentCommand.mockReturnValue({ agentId: "antigravity", binary: "agy", args: [] });
+			const start = vi.spyOn(terminalManager, "startTaskSession").mockResolvedValue({ ...fork, pid: 4321 });
+			vi.spyOn(terminalManager, "submitTaskChatInputWhenReady").mockReturnValue(fork);
+			const sent = await api.sendTaskChatMessage(
+				workspaceScope,
+				{ taskId: fork.taskId, text: "独立的新消息" },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+			);
+			expect(sent.ok).toBe(true);
+			expect(start).toHaveBeenCalledWith(
+				expect.objectContaining({
+					priorAgentConversationResumption: { resumptionCause: "pending_user_decision_answer_delivery_wake" },
+				}),
+				"resume_reclaimed_task_session_for_pending_user_decision_answer_delivery",
+			);
+		});
+
 		it.each([undefined, "max"])("冷恢复保留会话自己的推理选择 %s，不套用宿主覆盖", async (effort) => {
 			const { persisted, terminalManager, workspaceScope, api } = createColdRuntimeFixture(
 				"pty_terminal",
