@@ -52,6 +52,10 @@
 		"version": 1,
 		"shapeSha256": "98a2e0b721f3f78f2f743707081a5edde718e50146fa5d02607d680d62930293"
 	},
+	"src/dispatched-work-monitoring/subscriptions.ts#MONITORING_SUBSCRIPTIONS_FORMAT_VERSION": {
+		"version": 1,
+		"shapeSha256": "4a18e48803a8792ea07c099ebda95c4ef76a03d42a765d7168d3bf2ff9131518"
+	},
 	"src/file-exchange/file-exchange-contract.ts#FILE_EXCHANGE_MANIFEST_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "564e470ac8cbaae1b159b7e492e8b9c7627043961233a6367b38dc69165818d5"

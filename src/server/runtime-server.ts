@@ -833,6 +833,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 		listPublicationConfirmationsAwaitingClick: (workspaceId) =>
 			deps.workspaceRegistry.publicMainConfirmations?.list(workspaceId) ?? [],
+		onSubscriptionsRemoved: (recipients) => {
+			for (const recipient of recipients) {
+				queuedTaskPromptDeliveryDispatcher.requestDispatchAttempt(
+					recipient.workspaceId,
+					recipient.conversationSessionId,
+				);
+			}
+		},
 		warn: deps.warn,
 	});
 	let stopSystemLoadAndRuntimeStatusSampler: (() => void) | undefined;
@@ -1193,6 +1201,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 	});
 	const queuedTaskPromptDeliveryDispatcher = createQueuedTaskPromptDeliveryDispatcher({
+		isMonitoringDeliveryAuthorized: (input) => dispatchedWorkMonitoringService.isDeliveryAuthorized(input),
 		isTaskConversationSessionReportExecutionAllowed: async (workspaceId, origin) => {
 			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
 			return workspacePath

@@ -183,9 +183,11 @@ export function interpretTaskCreationOrigin(origin: TaskCreationOrigin): Resolve
 		} else if (origin.creator?.creatorCategory === "agent") {
 			const source = origin.derivationSource?.derivedFromWorkUnit;
 			const session = origin.derivationSourceConversationSession;
-			const trusted =
+			const originVerified =
 				origin.creationOriginSource === "owning_kanban_instance_ledger" &&
-				origin.derivationSource?.declaredByOtherKanbanInstanceUnverified === false &&
+				origin.derivationSource?.declaredByOtherKanbanInstanceUnverified === false;
+			const trusted =
+				originVerified &&
 				(session?.verification === "recorded_by_kanban_runtime" ||
 					session?.verification === "declared_session_observed_in_source_work_unit");
 			if (source?.workUnitType === "kanban_board_card") {
@@ -197,6 +199,7 @@ export function interpretTaskCreationOrigin(origin: TaskCreationOrigin): Resolve
 								conversationSessionRole: session.conversationSessionRole,
 							}
 						: {}),
+					...(!originVerified ? { originUnverified: true } : {}),
 					workspaceId: origin.derivationSource?.derivedFromKanbanBoardCardCurrentWorkspaceId ?? source.workspaceId,
 					taskId: source.taskId,
 					taskCreatedAt: source.taskIncarnationCreatedAtEpochMs,
@@ -1609,4 +1612,222 @@ export async function readPeerPatrolCards(
 	// 并行响应先后不应改变巡查的轮转顺序。
 	cards.sort((a, b) => a.workspaceId.localeCompare(b.workspaceId) || a.taskId.localeCompare(b.taskId));
 	return { cards, gaps: [...new Set([...gaps, ...pending])], ...(active.length ? { active } : {}) };
+}
+
+export interface ResolvedSupervisionWorkspace {
+	workspaceId: string;
+	repoPath: string;
+}
+
+export interface ResolvedSupervisionTask {
+	workspaceId: string;
+	taskId: string;
+	taskCreatedAt: number;
+}
+
+export interface ResolvedSupervisionSession extends ResolvedSupervisionTask {
+	conversationSessionId: string;
+	conversationSessionRole: "main" | "side";
+}
+
+export interface SupervisionEntityResolver {
+	resolveWorkspace(locator: { workspaceId?: string; projectPath?: string }): Promise<ResolvedSupervisionWorkspace>;
+	resolveTask(locator: {
+		workspaceId?: string;
+		projectPath?: string;
+		taskId: string;
+		expectedTaskCreatedAt?: number;
+	}): Promise<ResolvedSupervisionTask>;
+	resolveTaskSession(locator: {
+		workspaceId?: string;
+		projectPath?: string;
+		taskId: string;
+		conversationSessionId: string;
+		expectedTaskCreatedAt?: number;
+	}): Promise<ResolvedSupervisionSession>;
+	/** 写入终端前复核监督方卡片与会话当前是否仍具接收资格：区分永久失效（删卡/代次/交接/迁出）与可逆暂停（搁置/Stop/暂移出列）。 */
+	checkRecipientEligibility?(recipient: {
+		workspaceId: string;
+		taskId: string;
+		taskCreatedAt: number;
+		conversationSessionId: string;
+		conversationSessionRole: "main" | "side";
+	}): Promise<"eligible" | "deferred" | "ineligible" | "indeterminate">;
+}
+
+/** 只读解析已登记的本机项目、任务代次和会话角色；绝不隐式新增项目或修改任何看板文件。 */
+export function createKanbanSupervisionEntityResolver(deps: {
+	listLiveSessionSummaries: (workspaceId: string) => RuntimeTaskSessionSummary[];
+	getWorkspacePathById: (workspaceId: string) => string | null;
+}): SupervisionEntityResolver {
+	const normalizePath = async (rawPath: string): Promise<string> => {
+		const absolute = resolve(rawPath);
+		return await realpath(absolute).catch(() => absolute);
+	};
+
+	const resolveWorkspace: SupervisionEntityResolver["resolveWorkspace"] = async (locator) => {
+		const workspaceId = locator.workspaceId?.trim();
+		const projectPath = locator.projectPath?.trim();
+		if (workspaceId?.includes("~")) {
+			throw new Error("监控订阅只支持本机项目，不接受跨实例限定项目 ID。");
+		}
+		const entries = await listWorkspaceIndexEntries();
+		if (workspaceId) {
+			const entry = entries.find((candidate) => candidate.workspaceId === workspaceId);
+			const repoPath = entry?.repoPath ?? deps.getWorkspacePathById(workspaceId);
+			if (!repoPath) {
+				throw new Error(`未找到已登记的本机项目：${workspaceId}。`);
+			}
+			return { workspaceId, repoPath };
+		}
+		if (!projectPath) {
+			throw new Error("缺少项目定位：请提供 workspaceId 或 projectPath。");
+		}
+		const normalizedRequested = await normalizePath(projectPath);
+		for (const entry of entries) {
+			if ((await normalizePath(entry.repoPath)) === normalizedRequested) {
+				return { workspaceId: entry.workspaceId, repoPath: entry.repoPath };
+			}
+		}
+		throw new Error(`项目尚未登记在本机看板中，无法建立监控订阅：${projectPath}。`);
+	};
+
+	const loadCardAndSessions = async (workspaceId: string, taskId: string, expectedTaskCreatedAt?: number) => {
+		const snapshot = await readRegisteredWorkspaceBoardAndSessionsReadOnly(getRuntimeHomePath(), workspaceId);
+		if (!snapshot.board) {
+			throw new Error(`项目 ${workspaceId} 的看板快照不可用，无法核对任务 ${taskId}。`);
+		}
+		const card = snapshot.board.columns
+			.flatMap((column) => column.cards)
+			.find((candidate) => candidate.id === taskId);
+		if (!card) {
+			throw new Error(`项目 ${workspaceId} 中未找到任务 ${taskId}。`);
+		}
+		if (expectedTaskCreatedAt !== undefined && card.createdAt !== expectedTaskCreatedAt) {
+			throw new Error(`任务 ${taskId} 的创建代次不匹配（期望 ${expectedTaskCreatedAt}，实际 ${card.createdAt}）。`);
+		}
+		return { card, persistedSessions: snapshot.sessions };
+	};
+
+	return {
+		resolveWorkspace,
+		async resolveTask(locator) {
+			const workspace = await resolveWorkspace(locator);
+			const { card } = await loadCardAndSessions(
+				workspace.workspaceId,
+				locator.taskId,
+				locator.expectedTaskCreatedAt,
+			);
+			return {
+				workspaceId: workspace.workspaceId,
+				taskId: card.id,
+				taskCreatedAt: card.createdAt,
+			};
+		},
+		async resolveTaskSession(locator) {
+			const workspace = await resolveWorkspace(locator);
+			const { card, persistedSessions } = await loadCardAndSessions(
+				workspace.workspaceId,
+				locator.taskId,
+				locator.expectedTaskCreatedAt,
+			);
+			const mainSessionId = resolveMainTaskConversationSessionId(card);
+			if (locator.conversationSessionId === mainSessionId) {
+				return {
+					workspaceId: workspace.workspaceId,
+					taskId: card.id,
+					taskCreatedAt: card.createdAt,
+					conversationSessionId: mainSessionId,
+					conversationSessionRole: "main",
+				};
+			}
+			const liveSummary = deps
+				.listLiveSessionSummaries(workspace.workspaceId)
+				.find((summary) => summary.taskId === locator.conversationSessionId);
+			const summary = liveSummary ?? persistedSessions[locator.conversationSessionId] ?? null;
+			const metadata = summary?.taskConversationSessionMetadata;
+			if (metadata && metadata.workspaceTaskId === card.id && metadata.taskConversationSessionRole !== "main") {
+				return {
+					workspaceId: workspace.workspaceId,
+					taskId: card.id,
+					taskCreatedAt: card.createdAt,
+					conversationSessionId: locator.conversationSessionId,
+					conversationSessionRole: "side",
+				};
+			}
+			throw new Error(`会话 ${locator.conversationSessionId} 不是任务 ${card.id} 的当前主会话或已登记侧会话。`);
+		},
+		async checkRecipientEligibility(recipient) {
+			if (recipient.workspaceId.includes("~")) return "ineligible";
+			let snapshot: Awaited<ReturnType<typeof readRegisteredWorkspaceBoardAndSessionsReadOnly>>;
+			try {
+				snapshot = await readRegisteredWorkspaceBoardAndSessionsReadOnly(
+					getRuntimeHomePath(),
+					recipient.workspaceId,
+				);
+			} catch {
+				return "indeterminate";
+			}
+			if (!snapshot.board) return "indeterminate";
+			let foundCard: RuntimeBoardCard | null = null;
+			let foundColumnId: string | null = null;
+			for (const column of snapshot.board.columns) {
+				const matched = column.cards.find((candidate) => candidate.id === recipient.taskId);
+				if (matched) {
+					foundCard = matched;
+					foundColumnId = column.id;
+					break;
+				}
+			}
+			if (!foundCard || foundCard.createdAt !== recipient.taskCreatedAt) return "ineligible";
+			if (isTaskCardMovedOutToPeerInstance(foundCard)) return "ineligible";
+			if (resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(foundCard) !== null) return "ineligible";
+			const mainSessionId = resolveMainTaskConversationSessionId(foundCard);
+			if (recipient.conversationSessionRole === "main") {
+				if (mainSessionId !== recipient.conversationSessionId) return "ineligible";
+			} else {
+				if (mainSessionId === recipient.conversationSessionId) return "ineligible";
+				const liveSide = deps
+					.listLiveSessionSummaries(recipient.workspaceId)
+					.find((summary) => summary.taskId === recipient.conversationSessionId);
+				const sideSummary = liveSide ?? snapshot.sessions[recipient.conversationSessionId] ?? null;
+				const sideMeta = sideSummary?.taskConversationSessionMetadata;
+				if (
+					!sideMeta ||
+					sideMeta.workspaceTaskId !== foundCard.id ||
+					sideMeta.taskConversationSessionRole === "main"
+				) {
+					return "ineligible";
+				}
+			}
+			// 卡片已进入 done（已结案）按永久失效处理；backlog 或搁置（shelved）为可逆暂停，走 deferred 保留跨日恢复。
+			if (foundColumnId === "done") return "ineligible";
+			if (foundColumnId !== "in_progress" && foundColumnId !== "review" && foundColumnId !== "validation") {
+				return "deferred";
+			}
+			if (isTaskCardShelved(foundCard)) return "deferred";
+			let workspacePath = deps.getWorkspacePathById(recipient.workspaceId);
+			if (!workspacePath) {
+				try {
+					const entries = await listWorkspaceIndexEntries();
+					workspacePath = entries.find((e) => e.workspaceId === recipient.workspaceId)?.repoPath ?? null;
+				} catch {
+					return "indeterminate";
+				}
+			}
+			if (!workspacePath) return "indeterminate";
+			try {
+				const stopDoc = await createTaskConversationSessionOperationStore().read({
+					workspaceId: recipient.workspaceId,
+					workspacePath,
+				});
+				if (stopDoc.explicitlyStoppedSessionIds.includes(recipient.conversationSessionId)) {
+					return "deferred";
+				}
+			} catch {
+				return "indeterminate";
+			}
+			return "eligible";
+		},
+	};
 }

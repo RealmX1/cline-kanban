@@ -233,6 +233,7 @@ function createHarness(
 			typeof createQueuedTaskPromptDeliveryDispatcher
 		>[0]["onProjectedQueueChanged"];
 		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery?: QueuedTaskPromptDeliveryDispatcherDependencies["wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery"];
+		isMonitoringDeliveryAuthorized?: QueuedTaskPromptDeliveryDispatcherDependencies["isMonitoringDeliveryAuthorized"];
 	} = {},
 ) {
 	testRuntimeHome.runtimeProcessInstanceId =
@@ -256,6 +257,7 @@ function createHarness(
 		resolveWorkspaceScope: (workspaceId) => ({ workspaceId, workspacePath: "/repo" }),
 		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery:
 			options.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery,
+		isMonitoringDeliveryAuthorized: options.isMonitoringDeliveryAuthorized,
 		sendThroughTaskChatTransports: async (
 			_scope,
 			request,
@@ -366,13 +368,13 @@ function createHarness(
 	};
 }
 
-async function readLedgerRecord() {
+async function readLedgerRecord(idempotencyKey: string = KEY) {
 	return findTaskMessageInjectionRecord(
 		await readTaskMessageInjectionLedger(
 			getTaskMessageInjectionLedgerPath(join(testRuntimeHome.path, "workspaces", WORKSPACE_ID)),
 		),
 		TASK_ID,
-		KEY,
+		idempotencyKey,
 	);
 }
 
@@ -2322,6 +2324,94 @@ describe("被看板空闲回收的会话：程序化队首唤醒后投递", () =
 		expect(subject.sends).toHaveLength(1);
 		expect((await readLedgerRecord())?.terminal_delivery_status).toBe("delivered_and_submit_confirmed");
 	});
+
+	it("监控摘要排队等待期间退订：写前立即取消不落终端，后续普通消息照常投递", async () => {
+		let authorized = true;
+		const subject = harness({
+			isMonitoringDeliveryAuthorized: () => authorized,
+		});
+		subject.observe(generatingSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		await subject.enqueueProgrammatic(60_000, true, "ordinary-after-unsub", undefined, "普通跨任务消息");
+		expect(await readStates()).toEqual(["queued", "queued"]);
+		// 退订发生在代理仍忙时：主动清扫会在写入前取消监控条目，不阻塞后续普通消息。
+		authorized = false;
+		subject.dispatcher.requestDispatchAttempt(WORKSPACE_ID, TASK_ID);
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends).toHaveLength(0);
+		expect(await readLedgerRecord(KEY)).toMatchObject({
+			terminal_delivery_status: "delivery_failed",
+			terminal_delivery_failure_reason: "cancelled_before_delivery",
+		});
+		subject.observe(stoppedSummary(1));
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends).toHaveLength(1);
+		expect(subject.sends[0]?.request.idempotencyKey).toBe("ordinary-after-unsub");
+		expect((await readLedgerRecord("ordinary-after-unsub"))?.terminal_delivery_status).toBe(
+			"delivered_and_submit_confirmed",
+		);
+	});
+
+	it.each(["pty", "acp"] as const)("%s 接手监控摘要后，实际写入前退订也会取消且不写入", async (transport) => {
+		let authorized = true;
+		const subject = harness({
+			unifiedTaskChatTransport: transport,
+			isMonitoringDeliveryAuthorized: () => authorized,
+			onProjectedQueueChanged: (_workspaceId, projected) => {
+				if (projected[TASK_ID]?.[0]?.deliveryState === "handed_to_transport") {
+					authorized = false;
+				}
+			},
+		});
+		subject.observe(stoppedSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		expect(await readLedgerRecord(KEY)).toMatchObject({
+			terminal_delivery_status: "delivery_failed",
+			terminal_delivery_failure_reason: "cancelled_before_delivery",
+			terminal_delivery_failure_detail: "工作监控监督订阅已取消或资格失效，未投递该摘要。",
+		});
+	});
+
+	it("监控摘要写前核对暂时不可读（indeterminate）时只暂缓不误取消，恢复可读后照常投递（RVF F11）", async () => {
+		let verdict: "authorized" | "unauthorized" | "deferred" | "indeterminate" = "indeterminate";
+		const subject = harness({
+			isMonitoringDeliveryAuthorized: () => verdict,
+		});
+		subject.observe(stoppedSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "工作监控", "dispatched_work_monitor");
+		expect(subject.sends).toHaveLength(0);
+		expect(await readStates()).toEqual(["queued"]);
+		verdict = "authorized";
+		subject.dispatcher.requestDispatchAttempt(WORKSPACE_ID, TASK_ID);
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends).toHaveLength(1);
+		expect((await readLedgerRecord(KEY))?.terminal_delivery_status).toBe("delivered_and_submit_confirmed");
+	});
+
+	it.each(["pty", "acp"] as const)(
+		"%s 接手监控摘要后，实际写入前遇 indeterminate 或 deferred（搁置/Stop）均按 session_ended_before_delivery 退回而不误判为人工取消（FR1 & FR2）",
+		async (transport) => {
+			for (const transition of ["indeterminate", "deferred"] as const) {
+				let verdict: "authorized" | "unauthorized" | "deferred" | "indeterminate" = "authorized";
+				const key = `${KEY}-${transport}-${transition}`;
+				const subject = harness({
+					unifiedTaskChatTransport: transport,
+					isMonitoringDeliveryAuthorized: () => verdict,
+					onProjectedQueueChanged: (_workspaceId, projected) => {
+						if (projected[TASK_ID]?.some((e) => e.deliveryState === "handed_to_transport")) {
+							verdict = transition;
+						}
+					},
+				});
+				subject.observe(stoppedSummary(1));
+				await subject.enqueueProgrammatic(60_000, true, key, undefined, "工作监控", "dispatched_work_monitor");
+				expect(await readLedgerRecord(key)).toMatchObject({
+					terminal_delivery_status: "delivery_failed",
+					terminal_delivery_failure_reason: "session_ended_before_delivery",
+				});
+			}
+		},
+	);
 
 	it("唤醒一次，新活体恢复后不等真人开口即投递，用的是调用方的 key", async () => {
 		let subject: ReturnType<typeof harness> | null = null;

@@ -93,7 +93,11 @@ import {
 	type InactivityReclaimedTaskSessionProgrammaticWakeOutcome,
 	resolveSessionFacets,
 } from "../core/session-activity";
-import { MONITORING_NOTIFICATION_SOURCE } from "../dispatched-work-monitoring/observation";
+import {
+	MONITORING_NOTIFICATION_SOURCE,
+	MONITORING_UNSUBSCRIBED_CANCELLATION_FAILURE_NOTE,
+	type MonitoringDeliveryAuthorizationVerdict,
+} from "../dispatched-work-monitoring/observation";
 import { reconcileManagedTaskPromptDeliveryReceipts } from "../state/managed-task-prompt-delivery-coordinator";
 import { reconcileInjectionLedgerWithSettledProgrammaticInjections } from "../state/mirror-queued-programmatic-injection-outcomes-into-injection-ledger";
 import {
@@ -134,17 +138,34 @@ const PROGRAMMATIC_TERMINAL_DELIVERY_OUTCOME_WAIT_MARGIN_MS = 30_000;
 // 会话状态变化导致阻塞原因变化时重发投影的去抖窗口：agent 回合期间 summary 以 50ms 攒批刷新。
 const PROJECTION_REBROADCAST_DEBOUNCE_MS = 150;
 
+function isMonitoringNotificationEntry(entry: QueuedTaskPromptDeliveryEntry): boolean {
+	return entry.programmaticInjectionLedgerReceiptLink?.injectionSource === MONITORING_NOTIFICATION_SOURCE;
+}
+
 function isOfflineMonitoringRecipient(entry: QueuedTaskPromptDeliveryEntry, summary: RuntimeTaskSessionSummary | null) {
-	return (
-		entry.programmaticInjectionLedgerReceiptLink?.injectionSource === MONITORING_NOTIFICATION_SOURCE &&
-		(!summary || resolveSessionFacets(summary).liveness !== "live")
-	);
+	return isMonitoringNotificationEntry(entry) && (!summary || resolveSessionFacets(summary).liveness !== "live");
 }
 
 const offlineMonitoringSettlement: QueuedTaskPromptDeliverySettlement = {
 	outcome: "terminal_failure",
-	failureNote: "创建会话已不在线，工作监控不会唤醒它。",
+	failureNote: "监督会话已不在线，工作监控不会唤醒它。",
 	terminalDeliveryReceiptForInjectionLedger: { status: "delivery_failed", reason: "session_ended_before_delivery" },
+};
+
+const deferredMonitoringSettlement: QueuedTaskPromptDeliverySettlement = {
+	outcome: "terminal_failure",
+	failureNote: "监督会话当前处于暂停或暂不可核验状态，工作监控已暂缓本次投递。",
+	terminalDeliveryReceiptForInjectionLedger: { status: "delivery_failed", reason: "session_ended_before_delivery" },
+};
+
+const unsubscribedMonitoringSettlement: QueuedTaskPromptDeliverySettlement = {
+	outcome: "cancelled",
+	failureNote: MONITORING_UNSUBSCRIBED_CANCELLATION_FAILURE_NOTE,
+	terminalDeliveryReceiptForInjectionLedger: {
+		status: "delivery_failed",
+		reason: "cancelled_before_delivery",
+		failureNote: MONITORING_UNSUBSCRIBED_CANCELLATION_FAILURE_NOTE,
+	},
 };
 
 // 程序化条目截止定时器在截止时刻之后再多等这一点才去收敛：过期判据是 `now >= expiresAt`，定时器偶尔会早到
@@ -194,6 +215,12 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		workspaceId: string,
 		summary: RuntimeTaskSessionSummary,
 	) => Promise<boolean>;
+	// 工作监控摘要写入前复核监督订阅资格：退订或资格失效在写入前取消并放行后续队列；暂时不可读则只暂缓不取消。
+	isMonitoringDeliveryAuthorized?: (input: {
+		workspaceId: string;
+		conversationSessionId: string;
+		idempotencyKey: string;
+	}) => Promise<MonitoringDeliveryAuthorizationVerdict | boolean> | MonitoringDeliveryAuthorizationVerdict | boolean;
 	// 既有三 transport 统一发送出口。observer 只在 PTY 分支返回 accepted_pending_submit_confirmation 时
 	// 才会被调用，且恰好一次。
 	sendThroughTaskChatTransports: (
@@ -782,8 +809,58 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
 		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 		const headEntry = awaitingEntries[0];
-		// 观察之后、排队期间都可能回收。监控摘要不能触发下面任一唤醒路径，也不能挡住后面的普通消息。
-		// 明确记为未写入，监控可在原会话恢复后按原有重试窗口重新核对。
+		const checkMonitoringEntryAuthorization = async (
+			entry: QueuedTaskPromptDeliveryEntry,
+		): Promise<MonitoringDeliveryAuthorizationVerdict> => {
+			if (!isMonitoringNotificationEntry(entry) || !deps.isMonitoringDeliveryAuthorized) return "authorized";
+			const idempotencyKey = entry.programmaticInjectionLedgerReceiptLink?.injectionLedgerIdempotencyKey;
+			if (!idempotencyKey) return "unauthorized";
+			try {
+				const verdict = await deps.isMonitoringDeliveryAuthorized({
+					workspaceId,
+					conversationSessionId: taskId,
+					idempotencyKey,
+				});
+				if (typeof verdict === "boolean") return verdict ? "authorized" : "unauthorized";
+				return verdict;
+			} catch {
+				return "indeterminate";
+			}
+		};
+		// 观察之后、排队期间都可能退订、搁置、Stop 或回收：
+		// - unauthorized（退订或永久身份失效）：写前取消并放行后续普通消息；
+		// - deferred（订阅有效但监督卡搁置/Stop/暂移出列）：按未写入退回监控保留跨日恢复与合批，并放行后续普通消息；
+		// - indeterminate（状态暂时不可读）：只暂缓不写入、也不取消；
+		// - 离线会话：不唤醒，按未写入退回监控等待恢复。
+		if (headEntry && isMonitoringNotificationEntry(headEntry)) {
+			const authVerdict = await checkMonitoringEntryAuthorization(headEntry);
+			if (authVerdict === "unauthorized" || authVerdict === "deferred") {
+				const reason = resolveBlockReasonForEntry(workspaceId, headEntry, summary);
+				if (
+					reason === "queued_under_another_live_kanban_runtime_instance" ||
+					reason === "task_execution_fenced_by_peer_instance_ownership_transfer" ||
+					reason === "awaiting_human_reconfirmation_after_runtime_restart"
+				)
+					return;
+				const settled = await settleHandedOffRun(
+					workspaceId,
+					taskId,
+					[headEntry.queueEntryId],
+					authVerdict === "unauthorized" ? unsubscribedMonitoringSettlement : deferredMonitoringSettlement,
+					(entry) =>
+						!stopped &&
+						!newDispatchAttemptsArePausedForRuntimeHandover &&
+						entry.deliveryState === "queued" &&
+						entry.custodianRuntimeProcessInstanceId === headEntry.custodianRuntimeProcessInstanceId,
+				);
+				const next = listAwaitingDispatchEntries(settled, taskId, now())[0];
+				if (next && next.queueEntryId !== headEntry.queueEntryId) requestDispatchAttempt(workspaceId, taskId);
+				return;
+			}
+			if (authVerdict === "indeterminate") {
+				return;
+			}
+		}
 		if (headEntry && isOfflineMonitoringRecipient(headEntry, summary)) {
 			// 待答、交接等阻塞原因可能遮住退出。仍须尊重托管归属、迁移围栏与重启确认。
 			const reason = resolveBlockReasonForEntry(workspaceId, headEntry, summary);
@@ -1027,12 +1104,16 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		// 认领之后、send 之前的陈旧复核：重读 summary，认领说的还是不是这个活体的这一轮、门控是否仍放行。
 		const summaryAtSend = deps.getTaskSessionSummary(workspaceId, taskId);
 		const scope = deps.resolveWorkspaceScope(workspaceId);
+		const claimedMonitoringAuth = isMonitoringNotificationEntry(claimedHead)
+			? await checkMonitoringEntryAuthorization(claimedHead)
+			: "authorized";
 		if (
 			scope === null ||
 			stopped ||
 			summaryAtSend === null ||
 			!isQueuedTaskPromptDeliveryClaimStillCurrentForSession(claimedHead, summaryAtSend) ||
-			resolveBlockReasonForEntry(workspaceId, claimedHead, summaryAtSend) !== null
+			resolveBlockReasonForEntry(workspaceId, claimedHead, summaryAtSend) !== null ||
+			claimedMonitoringAuth !== "authorized"
 		) {
 			const released = await releaseQueuedTaskPromptDeliveryClaim({
 				workspaceId,
@@ -1041,7 +1122,11 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				nowEpochMs: now(),
 			});
 			await commitSnapshotAndBroadcast(workspaceId, released);
-			if (isOfflineMonitoringRecipient(claimedHead, deps.getTaskSessionSummary(workspaceId, taskId)))
+			if (
+				isOfflineMonitoringRecipient(claimedHead, deps.getTaskSessionSummary(workspaceId, taskId)) ||
+				claimedMonitoringAuth === "unauthorized" ||
+				claimedMonitoringAuth === "deferred"
+			)
 				requestDispatchAttempt(workspaceId, taskId);
 			return;
 		}
@@ -1093,6 +1178,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 
 		let blockedOfflineBeforeWrite = false;
+		let blockedUnsubscribedBeforeWrite = false;
+		let blockedDeferredBeforeWrite = false;
 		const validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite: TaskChatDeliveryWriteValidator = async (
 			phase,
 		) => {
@@ -1110,6 +1197,17 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				current.dispatchIdempotencyKey !== dispatchIdempotencyKey
 			)
 				throw new Error("排队投递已取消或失效，未继续写入终端。");
+			if (phase !== "after_transport_write" && isMonitoringNotificationEntry(claimedHead)) {
+				const preWriteAuth = await checkMonitoringEntryAuthorization(claimedHead);
+				if (preWriteAuth === "unauthorized") {
+					blockedUnsubscribedBeforeWrite = true;
+					throw new Error("监控摘要写入前监督订阅已取消或失效。");
+				}
+				if (preWriteAuth === "deferred" || preWriteAuth === "indeterminate") {
+					blockedDeferredBeforeWrite = true;
+					throw new Error("监控摘要写入前监督会话暂停或订阅状态暂不可读，已暂缓写入终端。");
+				}
+			}
 			const latest = deps.getTaskSessionSummary(workspaceId, taskId);
 			if (phase !== "after_transport_write" && isOfflineMonitoringRecipient(claimedHead, latest)) {
 				blockedOfflineBeforeWrite = true;
@@ -1137,14 +1235,36 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const settleCurrentTransportAttempt = async (outcome: QueuedTaskPromptDeliverySettlement) => {
 			// PTY 将写前校验拦截记为取消，ACP 可能只回未受理。人工取消和可能已写入的回执不能重投。
 			const result = outcome.terminalDeliveryReceiptForInjectionLedger;
-			const deferred =
+			const unsubscribedBlocked =
+				blockedUnsubscribedBeforeWrite &&
 				result?.status === "delivery_failed" &&
 				!result.submissionMayHaveStarted &&
-				((result.reason === "cancelled_before_delivery" && blockedOfflineBeforeWrite) ||
-					(result.reason === "no_active_terminal_session" &&
-						(blockedOfflineBeforeWrite ||
-							isOfflineMonitoringRecipient(claimedHead, deps.getTaskSessionSummary(workspaceId, taskId)))));
-			const settlement = deferred ? offlineMonitoringSettlement : outcome;
+				(result.reason === "cancelled_before_delivery" || result.reason === "no_active_terminal_session");
+			const deferredByAuth =
+				!unsubscribedBlocked &&
+				blockedDeferredBeforeWrite &&
+				result?.status === "delivery_failed" &&
+				!result.submissionMayHaveStarted &&
+				(result.reason === "cancelled_before_delivery" || result.reason === "no_active_terminal_session");
+			const deferred =
+				!unsubscribedBlocked &&
+				(deferredByAuth ||
+					(result?.status === "delivery_failed" &&
+						!result.submissionMayHaveStarted &&
+						((result.reason === "cancelled_before_delivery" && blockedOfflineBeforeWrite) ||
+							(result.reason === "no_active_terminal_session" &&
+								(blockedOfflineBeforeWrite ||
+									isOfflineMonitoringRecipient(
+										claimedHead,
+										deps.getTaskSessionSummary(workspaceId, taskId),
+									))))));
+			const settlement = unsubscribedBlocked
+				? unsubscribedMonitoringSettlement
+				: deferredByAuth
+					? deferredMonitoringSettlement
+					: deferred
+						? offlineMonitoringSettlement
+						: outcome;
 			const settled = await settleHandedOffRun(
 				workspaceId,
 				taskId,

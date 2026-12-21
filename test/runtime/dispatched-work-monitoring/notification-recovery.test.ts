@@ -9,6 +9,11 @@ import {
 import type { MonitoringObservation, ObservedDelivery } from "../../../src/dispatched-work-monitoring/observation";
 import type { PendingItem } from "../../../src/dispatched-work-monitoring/pending-item";
 import { reconcileFindingsIntoPendingItems } from "../../../src/dispatched-work-monitoring/reconcile-findings";
+import {
+	MONITORING_SUBSCRIPTIONS_FORMAT_VERSION,
+	type MonitoringSupervisionSubscription,
+	saveMonitoringSubscriptions,
+} from "../../../src/dispatched-work-monitoring/subscriptions";
 import { createTempDir } from "../../utilities/temp-dir";
 import {
 	buildDelivery,
@@ -63,17 +68,72 @@ function item(id: string): PendingItem {
 	return finding;
 }
 
-function scenario() {
+function sideSubscription(subscribedAt: number = NOW): MonitoringSupervisionSubscription {
+	return {
+		id: "sub-side",
+		recipient: {
+			workspaceId: side.workspaceId,
+			taskId: side.taskId,
+			taskCreatedAt: side.taskCreatedAt,
+			conversationSessionId: side.conversationSessionId,
+			conversationSessionRole: "side",
+		},
+		scope: {
+			kind: "created_by_task",
+			creatorWorkspaceId: side.workspaceId,
+			creatorTaskId: side.taskId,
+			creatorTaskCreatedAt: side.taskCreatedAt,
+			creatorConversationSessionId: side.conversationSessionId,
+		},
+		subscribedAt,
+		note: null,
+	};
+}
+
+function mainSubscription(subscribedAt: number = NOW): MonitoringSupervisionSubscription {
+	return {
+		id: "sub-main",
+		recipient: {
+			workspaceId: side.workspaceId,
+			taskId: side.taskId,
+			taskCreatedAt: side.taskCreatedAt,
+			conversationSessionId: side.taskId,
+			conversationSessionRole: "main",
+		},
+		scope: {
+			kind: "created_by_task",
+			creatorWorkspaceId: side.workspaceId,
+			creatorTaskId: side.taskId,
+			creatorTaskCreatedAt: side.taskCreatedAt,
+			creatorConversationSessionId: side.taskId,
+		},
+		subscribedAt,
+		note: null,
+	};
+}
+
+function scenario(subscriptions: readonly MonitoringSupervisionSubscription[] = [sideSubscription()]) {
 	const enqueue = vi.fn(async (_message: CreatorMessage) => {});
 	const alert = vi.fn(async (_text: string) => {});
 	const file = join(tmp.path, "notifications.json");
-	const tick = (
+	let initialized = false;
+	const setSubscriptions = async (next: readonly MonitoringSupervisionSubscription[]) => {
+		initialized = true;
+		await saveMonitoringSubscriptions(tmp.path, {
+			formatVersion: MONITORING_SUBSCRIPTIONS_FORMAT_VERSION,
+			subscriptions: [...next],
+		});
+	};
+	const tick = async (
 		minutes: number,
 		items: readonly PendingItem[] = [item("a")],
 		observation: Partial<MonitoringObservation> = {},
 		options: Partial<NotificationChannels> = {},
-	) =>
-		deliverNotifications(
+	) => {
+		if (!initialized) {
+			await setSubscriptions(subscriptions);
+		}
+		return await deliverNotifications(
 			tmp.path,
 			buildObservation({
 				observedAt: NOW + minutes * MINUTE,
@@ -83,6 +143,7 @@ function scenario() {
 			items,
 			{ enqueue, alert, ...options },
 		);
+	};
 	const receipt = (overrides: Partial<ObservedDelivery> = {}, index = 0) => {
 		const message = enqueue.mock.calls[index]?.[0];
 		if (!message) throw new Error("未尝试投递");
@@ -99,13 +160,13 @@ function scenario() {
 			...overrides,
 		});
 	};
-	return { tick, enqueue, alert, file, receipt };
+	return { tick, enqueue, alert, file, receipt, setSubscriptions };
 }
 
 it.each(["review", "validation", "in_progress"] as const)(
-	"%s 创建方已退出时只通知用户，原主会话恢复后合并仍有效的新事项，不重复已送达的",
+	"%s 显式监督的主会话已退出时只通知用户，原主会话恢复后合并仍有效的新事项，不重复已送达的",
 	async (column) => {
-		const { tick, enqueue, alert, receipt } = scenario();
+		const { tick, enqueue, alert, receipt } = scenario([mainSubscription()]);
 		const main = buildTask({
 			creator: { ...side, conversationSessionId: side.taskId, conversationSessionRole: "main" },
 		});
@@ -367,8 +428,8 @@ it("主会话已 Stop 仍可通知独立侧会话，侧会话 Stop 或状态不�
 	expect(enqueue).toHaveBeenCalledOnce();
 });
 
-it("创建方交接后不再通知已退下的主会话，也不改投继任者", async () => {
-	const { tick, enqueue, receipt } = scenario();
+it("监督方主会话交接后不再通知已退下的主会话，也不改投继任者", async () => {
+	const { tick, enqueue, receipt } = scenario([mainSubscription()]);
 	const main = buildTask({
 		creator: { ...side, conversationSessionId: side.taskId, conversationSessionRole: "main" },
 	});
