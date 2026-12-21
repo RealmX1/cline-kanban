@@ -46,6 +46,7 @@ async function setup(
 		| "local"
 		| "local-train"
 		| "dependency"
+		| "reporter"
 		| "alternate-node" = "candidate",
 ) {
 	const ws = createIsolatedGitTestWorkspaceFixture();
@@ -53,9 +54,14 @@ async function setup(
 	vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", join(ws.fixtureRootDirectoryPath, "ledger"));
 	if (!kind.startsWith("local"))
 		vi.stubEnv("KANBAN_MAINLINE_TEST_TRAIN_STATE_DIR", join(ws.fixtureRootDirectoryPath, "train"));
-	else vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", undefined);
+	else {
+		vi.stubEnv("KANBAN_MAINLINE_TEST_TRAIN_STATE_DIR", undefined);
+		vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", undefined);
+	}
 	const repo = ws.createNonBareRepository({ repositoryDirectoryName: "repo", initialBranchName: "main" });
 	const origin = ws.createBareRepository({ repositoryDirectoryName: "origin.git" });
+	const privateRepo =
+		kind === "local-train" ? ws.createBareRepository({ repositoryDirectoryName: "coord.git" }) : null;
 	const root = realpathSync(repo.repositoryPath);
 	const git = (...args: string[]) => repo.runGit(args).stdout.trim();
 	const commit = (message: string) =>
@@ -64,6 +70,9 @@ async function setup(
 		join(root, "test/mainline-test-train-policy.json"),
 		JSON.stringify({ schemaVersion: 1, enabled: true, highBlastRadiusPathGlobs: ["scripts/**"] }),
 	);
+	if (kind === "reporter") {
+		write(join(root, "web-ui/vitest.config.ts"), 'import "../src/example.js";');
+	}
 	if (kind === "dependency") {
 		write(join(root, "scripts/plan-base-branch-sync-validation.ts"), 'import "../src/policy";');
 		write(join(root, "src/policy.ts"), 'export {a} from "./example";');
@@ -104,9 +113,11 @@ async function setup(
 		},
 	};
 	evidence.startedAtMs = Date.now() - 1000;
-	if (kind === "local-train") {
-		vi.spyOn(coordination, "resolveVerifiedCoordinationRemote").mockResolvedValue(origin.repositoryPath);
-		git("push", "origin", `main:${coordination.coordinationRemoteRef("main", "conditional", plan.platformKey)}`);
+	if (privateRepo) {
+		git("remote", "add", "fixture", privateRepo.repositoryPath);
+		git("config", "kanban.crossDeviceSync.coordinationRemote", "fixture");
+		vi.spyOn(coordination, "resolveVerifiedCoordinationRemote").mockResolvedValue(privateRepo.repositoryPath);
+		git("push", "fixture", `main:${coordination.coordinationRemoteRef("main", "conditional", plan.platformKey)}`);
 	}
 	if (kind === "both" || kind === "train" || kind === "local-train") {
 		withTrain(plan);
@@ -247,7 +258,7 @@ async function setup(
 	};
 	const context = activate();
 	const replan = vi.spyOn(planner, "freezeOperationPlan");
-	if (kind !== "protected" && kind !== "dependency") replan.mockResolvedValue(plan);
+	if (kind !== "protected" && kind !== "dependency" && kind !== "reporter") replan.mockResolvedValue(plan);
 	const tracker = vi.spyOn(tracking, "findTracker").mockResolvedValue(kind === "pass" ? null : "fix");
 	const assess = () => assessHandback(root, taskId, context);
 	const issue = async () => {
@@ -269,6 +280,7 @@ async function setup(
 		recheck,
 		publish,
 		tracker,
+		privateRepo,
 		origin,
 		base,
 		candidate,
@@ -408,6 +420,16 @@ describe("正式交回原件复核", () => {
 		).rejects.toThrow(/决定已撤销/);
 		expect(f.origin.runGit(["rev-parse", "main"]).stdout.trim()).toBe(f.base);
 	}, 30000);
+	it("等锁期间已撤销的决定不触发确认", async () => {
+		const f = await setup();
+		const guard = await f.recheck();
+		const confirm = vi.fn(async () => true);
+		revokeHandback(f.records, f.id);
+		await expect(
+			syncTask(f.root, { mode: "publish", validated: f.candidate, handbackRecheck: guard }, confirm),
+		).rejects.toThrow(/撤销/);
+		expect(confirm).not.toHaveBeenCalled();
+	}, 30000);
 	it("原件、命令、任务、上下文或日志不匹配即拒绝", async () => {
 		const f = await setup();
 		await expect(assessHandback(f.root, "other", f.context)).rejects.toThrow();
@@ -434,8 +456,8 @@ describe("正式交回原件复核", () => {
 			write(f.statePath, JSON.stringify(state));
 			expect((await locked()).assessmentSha256).toBe(issued);
 			expect(f.replan).not.toHaveBeenCalled();
-			if (kind === "local-train") {
-				f.origin.runGit([
+			if (f.privateRepo) {
+				f.privateRepo.runGit([
 					"update-ref",
 					coordination.coordinationRemoteRef("main", "green", f.plan.platformKey),
 					f.base,
@@ -464,7 +486,7 @@ describe("正式交回原件复核", () => {
 		symlinkSync("missing", join(f.dir, "handback", `${key}.decision.revoked`));
 		await expect(f.assess()).rejects.toThrow(/撤销/);
 	}, 30000);
-	it.each(["preview", "protected", "dependency"] as const)(
+	it.each(["preview", "protected", "dependency", "reporter"] as const)(
 		"不允许运行旧预览或自改门禁（%s）",
 		async (kind) => {
 			const f = await setup(kind);

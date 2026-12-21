@@ -443,6 +443,18 @@ async function completeEvidence(
 		);
 }
 
+// 受控中断只允许用同一原件补齐一次。已确认的区间或内容漂移仍使原件失效。
+function plannerSignal(error: unknown) {
+	if (!(error instanceof Error) || !("signal" in error)) return null;
+	return error.signal === "SIGTERM" || error.signal === "SIGINT" || error.signal === "SIGKILL" ? error.signal : null;
+}
+export function collectionFailureSegment(checkingFinalBinding: boolean, error: unknown, aborted: boolean) {
+	const timedOut = error instanceof Error && "code" in error && error.code === "ETIMEDOUT";
+	return checkingFinalBinding && !aborted && !timedOut && !plannerSignal(error)
+		? "collection_invalidated"
+		: "collection_interrupted";
+}
+
 async function collect(root: string, dir: string, source: "candidate" | "train", args: string[], plan: HandbackPlan) {
 	const evidence: Observations = {
 		schemaVersion: 1,
@@ -501,9 +513,9 @@ async function collect(root: string, dir: string, source: "candidate" | "train",
 		if (evidence.planDigest !== evidenceDigest(current)) throw new Error("验证期间基线、候选或覆盖范围变化");
 	} catch (error) {
 		evidence.segments.push({
-			name: checkingFinalBinding ? "collection_invalidated" : "collection_interrupted",
+			name: collectionFailureSegment(checkingFinalBinding, error, controller.signal.aborted),
 			exitCode: 2,
-			signal: controller.signal.reason ?? null,
+			signal: controller.signal.reason ?? plannerSignal(error),
 			files: null,
 		});
 		evidence.exitCode ||= 2;

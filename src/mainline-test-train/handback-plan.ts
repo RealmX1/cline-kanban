@@ -20,6 +20,7 @@ import {
 import { FAILURE_CAPABILITIES, type HandbackPlan } from "./handback-assessment";
 import { evidenceDigest } from "./handback-evidence";
 import { operationId } from "./handback-operation";
+import { loadValidationTypeScript } from "./validation-typescript";
 
 // 不能让正在修改的规划器、策略或发布逻辑判定自身可获豁免。先从固定基线读策略，
 // 再允许工作树内与之相同的入口列举测试、重算影响集和查询在线列车。
@@ -44,18 +45,26 @@ export function checkInputs(root: string, base: string, candidate: string) {
 	)
 		throw new Error("验证策略或受保护项有变更，不能条件交回");
 	// 复用 Web 依赖分析的值导入解析，限制的是自证资格，不改变普通任务测试路由。
+	const ts = loadValidationTypeScript(root);
 	const files = new Set(changed);
 	const pending = new Set([
 		"scripts/run-handback-assessment.ts",
 		"scripts/plan-base-branch-sync-validation.ts",
 		"test/output-mode/handback-evidence-reporter.ts",
 		"web-ui/scripts/list-handback-tests.mjs",
+		"vitest.config.ts",
+		"web-ui/vitest.config.ts",
+		"web-ui/vitest.setup.ts",
+		"test/vitest-setup-diagnostic-event-journal-isolation.ts",
+		"test/git-repository-mutation-safety/verify-test-git-repository-mutation-safety-policy.ts",
+		"test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary.ts",
+		"scripts/run-resource-gated-command.ts",
 	]);
 	for (const file of pending) {
 		if (files.has(file)) throw new Error("改动涉及采证的运行时依赖，不能条件交回");
 		const absolute = join(root, file);
 		if (!existsSync(absolute)) continue;
-		for (const spec of collectRuntimeLocalImportSpecifiersFromSource(file, readFileSync(absolute, "utf8"))) {
+		for (const spec of collectRuntimeLocalImportSpecifiersFromSource(file, readFileSync(absolute, "utf8"), ts)) {
 			const dep =
 				resolveLocalImportTarget(file, spec, root) ??
 				[".js", ".mjs", ".cjs"].map((ext) => resolveLocalImportTarget(file, spec + ext, root)).find(Boolean);

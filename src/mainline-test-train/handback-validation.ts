@@ -6,7 +6,11 @@ import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
-import { coordinationRemoteRef, resolveVerifiedCoordinationRemote } from "../cross-device-sync/coordination";
+import {
+	coordinationEndpoint,
+	coordinationRemoteRef,
+	resolveVerifiedCoordinationRemote,
+} from "../cross-device-sync/coordination";
 import { GREEN_ATTESTATION_NOTES_REF } from "../cross-device-sync/notes";
 import { publicGitEnv, publicMainRef } from "../cross-device-sync/public-first";
 import { readVerifiedConditionalTrainDecision } from "../cross-device-sync/train-integration";
@@ -35,11 +39,11 @@ import {
 } from "./handback-operation";
 import { checkInputs, collectionPlan, environments, freezeOperationPlan, type OperationPlan } from "./handback-plan";
 import { findTracker } from "./handback-tracking";
-import { resolveCanonicalMainRepositoryRoot } from "./mainline-test-train-debounced-trigger";
 import { readTriageReportForRunStrict } from "./mainline-test-train-health-and-reverify";
 import { readPlatformMainlineTrainStateDetailed } from "./mainline-test-train-watermark-store";
 import { matchesFailureDecision, readTrainFailureExecution } from "./train-failure-assessment";
 import { readTrainOutage } from "./train-supervision";
+import { resolveCanonicalMainRepositoryRoot } from "./train-workspace";
 
 const failureContext = snapshot.extend({
 	schemaVersion: z.literal(1),
@@ -150,10 +154,13 @@ function readBound(root: string, ref: string, taskId: string, context: string, l
 		realpathSync(state.environmentPreflight?.runtime?.executable ?? process.execPath) !== realpathSync(node)
 	)
 		throw new Error("采证进程和预检 Node 不匹配");
+	let approvedEndpoint: string | undefined;
 	if (attempt.decisionSha256) {
 		const file = join(dir, "handback", `${attempt.decisionSha256}.decision`);
 		if (artifactExists(`${file}.revoked`)) throw new Error("交回决定已撤销");
-		readArtifact(`${file}.json`, attempt.decisionSha256);
+		const savedDecision = readArtifact(`${file}.json`, attempt.decisionSha256);
+		if (locked && record.plan.train)
+			approvedEndpoint = z.object({ localCoordinationSha256: sha }).parse(savedDecision).localCoordinationSha256;
 	}
 	const extra = join(observations, `${input.digest}.supplement`);
 	if (artifactExists(extra) !== !!attempt.supplement || !!attempt.supplementSha256 !== !!attempt.supplement)
@@ -165,7 +172,7 @@ function readBound(root: string, ref: string, taskId: string, context: string, l
 			throw new Error("补证命令与原件不符");
 	}
 	assertActive(active, key);
-	return { input, sessionId: state.sessionId, plan, record, command, supplement, attempt };
+	return { input, sessionId: state.sessionId, plan, record, command, supplement, attempt, approvedEndpoint };
 }
 
 type Bound = ReturnType<typeof readBound>;
@@ -269,18 +276,24 @@ async function decide(root: string, context: string, plan: OperationPlan, bound:
 
 // 本地落地锁有五秒上限。锁外将线上建议和绿证的引用与已核实内容绑定，
 // 锁内只看同一私仓的引用是否变化，不下载对象或创建临时引用。
-async function trainRefs(root: string, platform: string) {
-	const remote = await resolveVerifiedCoordinationRemote(root);
+async function trainRefs(worktree: string, platform: string, approvedEndpoint?: string) {
+	const root = resolveCanonicalMainRepositoryRoot(worktree, resolveGitCommonDirectory(worktree));
+	// 锁外已核实可见性。锁内先比对登记的地址摘要，绝不联系已切换的目标，也不发起写入。
+	const remote = approvedEndpoint
+		? (await coordinationEndpoint(root)).fetchUrl
+		: await resolveVerifiedCoordinationRemote(root);
+	const endpoint = hash(remote);
+	if (approvedEndpoint && endpoint !== approvedEndpoint) throw new Error("协调仓地址已变化");
 	const conditional = coordinationRemoteRef("main", "conditional", platform);
 	const green = coordinationRemoteRef("main", "green", platform);
 	const result = await runGit(
 		root,
 		["ls-remote", "--refs", "--", remote, conditional, green, GREEN_ATTESTATION_NOTES_REF],
-		{ env: publicGitEnv(), timeoutMs: 2000 },
+		{ env: publicGitEnv(), timeoutMs: approvedEndpoint ? 2000 : 10_000 },
 	);
 	if (!result.ok || !result.stdout.split("\n").some((line) => line.endsWith(`\t${conditional}`)))
 		throw new Error("无法核对当前列车引用");
-	return evidenceDigest([remote, result.stdout.split("\n").sort()]);
+	return { endpoint, refs: evidenceDigest(result.stdout.split("\n").sort()) };
 }
 
 function verifyLockedPlan(root: string, bound: Bound): OperationPlan {
@@ -353,7 +366,9 @@ async function prepare(root: string, taskId: string, context: string, mode: "ass
 		: await freezeOperationPlan(root, bound.record.source, input.operationId, taskId, "recheck");
 	if (plan.taskId !== taskId || plan.operationId !== input.operationId || plan.source !== bound.record.source)
 		throw new Error("原计划归属不符");
+	const { expiresAtMs } = handbackIssue(plan, [], bound.record.evidence.startedAtMs);
 	const assertCurrent = () => {
+		if (expiresAtMs <= Date.now()) throw new Error("交回条件已过期");
 		if (
 			[...logs].some(([path, stamp]) => logStamp(path) !== stamp) ||
 			!isDeepStrictEqual(readBound(root, ref, taskId, context, locked), bound)
@@ -373,10 +388,14 @@ async function prepare(root: string, taskId: string, context: string, mode: "ass
 		}
 		const result = await decide(root, context, plan, bound);
 		await checkTrain(root, plan, publish && !locked);
-		const remote = local && plan.train ? await trainRefs(root, plan.platformKey) : undefined;
-		if (!locked && remote !== remoteBefore) throw new Error("核验期间列车引用变化");
+		const remote = local && plan.train ? await trainRefs(root, plan.platformKey, bound.approvedEndpoint) : undefined;
+		if (!locked && !isDeepStrictEqual(remote, remoteBefore)) throw new Error("核验期间列车引用变化");
 		const decision = local
-			? { ...result, localEvidenceSha256: evidenceDigest([[...logs.values()], remote]) }
+			? {
+					...result,
+					...(remote ? { localCoordinationSha256: remote.endpoint } : {}),
+					localEvidenceSha256: evidenceDigest([[...logs.values()], remote]),
+				}
 			: result;
 		const env = environments(root);
 		if (

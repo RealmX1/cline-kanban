@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
-import ts from "typescript";
+import type { Node } from "typescript";
 import { z } from "zod";
 import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
 import { resolveExplicitNonImportRootTestConsumers } from "../validation-cache/non-import-root-test-dependencies";
@@ -20,6 +20,7 @@ import {
 	type PlatformGreenWatermark,
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "./mainline-test-train-watermark-store";
+import { loadValidationTypeScript } from "./validation-typescript";
 
 export const REVERIFY_BUDGET_SCHEMA_VERSION = 1 as const;
 const REVERIFY_BUDGET_LOCK_RETRY_ATTEMPTS = 100;
@@ -576,7 +577,11 @@ function loadWebUiAliasMap(repoRoot: string): Map<string, string> {
 	return map;
 }
 
-function collectRuntimeLocalAndAliasImportSpecifiers(sourcePath: string, sourceText: string): string[] {
+function collectRuntimeLocalAndAliasImportSpecifiers(
+	sourcePath: string,
+	sourceText: string,
+	ts: ReturnType<typeof loadValidationTypeScript>,
+): string[] {
 	const scriptKind = sourcePath.endsWith(".tsx")
 		? ts.ScriptKind.TSX
 		: sourcePath.endsWith(".jsx")
@@ -589,7 +594,7 @@ function collectRuntimeLocalAndAliasImportSpecifiers(sourcePath: string, sourceT
 			specifiers.add(spec);
 		}
 	};
-	const visit = (node: ts.Node): void => {
+	const visit = (node: Node): void => {
 		if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
 			const clause = node.importClause;
 			if (!clause) {
@@ -659,6 +664,7 @@ export function collectTestedSourceAstClosure(
 	const closure = new Set<string>();
 	const queue: string[] = [];
 	const webUiAliasMap = loadWebUiAliasMap(repositoryPath);
+	const ts = loadValidationTypeScript(repositoryPath);
 	for (const rawFile of failingTestFiles) {
 		const normalized = normalizeRelPath(rawFile);
 		if (!normalized || closure.has(normalized)) continue;
@@ -677,7 +683,7 @@ export function collectTestedSourceAstClosure(
 		} catch {
 			continue;
 		}
-		for (const spec of collectRuntimeLocalAndAliasImportSpecifiers(absPath, sourceText)) {
+		for (const spec of collectRuntimeLocalAndAliasImportSpecifiers(absPath, sourceText, ts)) {
 			const target = resolveTsImportTarget(current, spec, repositoryPath, webUiAliasMap);
 			if (target && !closure.has(target)) {
 				closure.add(target);

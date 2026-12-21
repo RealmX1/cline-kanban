@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { collectionReceipt } from "../../../scripts/run-handback-assessment";
+import { collectionFailureSegment, collectionReceipt } from "../../../scripts/run-handback-assessment";
 import { evidenceDigest } from "../../../src/mainline-test-train/handback-evidence";
 import { freezeOperationPlan } from "../../../src/mainline-test-train/handback-plan";
 import { findTracker } from "../../../src/mainline-test-train/handback-tracking";
@@ -13,6 +13,16 @@ import { fixture } from "./handback-fixture";
 
 afterEach(() => vi.unstubAllEnvs());
 
+it("末次规划超时或收到信号仅允许一次补证，绑定变化不可补签", () => {
+	expect(collectionFailureSegment(true, Object.assign(new Error(), { code: "ETIMEDOUT" }), false)).toBe(
+		"collection_interrupted",
+	);
+	expect(collectionFailureSegment(true, Object.assign(new Error(), { signal: "SIGTERM" }), false)).toBe(
+		"collection_interrupted",
+	);
+	expect(collectionFailureSegment(true, new Error(), true)).toBe("collection_interrupted");
+	expect(collectionFailureSegment(true, new Error("候选变化"), false)).toBe("collection_invalidated");
+});
 it("关联任务树从同一规划清单冻结正式命令，列车恢复后只复核，不改变既有实绩", async () => {
 	const ws = createIsolatedGitTestWorkspaceFixture();
 	const ledger = join(ws.fixtureRootDirectoryPath, "ledger");

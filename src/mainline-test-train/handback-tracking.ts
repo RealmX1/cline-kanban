@@ -3,10 +3,7 @@ import { loadWorkspaceBoardById } from "../state/workspace-state";
 import { resolveGitCommonDirectory } from "../validation-cache/shared-validation-receipt-store";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { evaluateTaskMessagePreflightGuard } from "./mainline-train-alert-remediation-dispatcher";
-import {
-	createReadOnlyLocalTaskContextResolver,
-	resolveCanonicalKanbanWorkspace,
-} from "./run-mainline-test-train-with-auto-triage";
+import { createReadOnlyLocalTaskContextResolver, resolveCanonicalKanbanWorkspace } from "./train-workspace";
 export function externalTrackerId(
 	columns: readonly {
 		id: string;

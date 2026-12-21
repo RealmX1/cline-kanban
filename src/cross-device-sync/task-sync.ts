@@ -229,6 +229,7 @@ async function syncLocked(
 		throw new Error("请先 prepare，核对全部待公开历史并提供对应的验证 SHA 和发布授权。");
 	if (action.handbackRecheck instanceof Error) throw action.handbackRecheck;
 	if (approvalMode === "prompt" && !confirmed) {
+		action.handbackRecheck?.assertCurrent?.();
 		action.recheckTaskValidation?.(base, candidate);
 		return { outcome: "confirm" as const, base, candidate, approval };
 	}
