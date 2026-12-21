@@ -2,7 +2,7 @@
 
 2026-12-01（be8dd）起，看板首页与 Focus View 左栏只有**一套**任务视图。原来的两条管线（单项目的 `KanbanBoard` 阶段列看板、All projects 的跨项目切换面板）合并进这一套，原因是：「范围」这个状态同时决定了取哪些项目和怎么分组，四种组合里有两种用不了；要在两条管线上各补一种，就得按组合分别适配。
 
-现在项目范围与分组模式是两个**平行**的维度，四种组合只是两个参数的取值，不存在某个组合的专属代码。
+现在项目范围与分组模式是两个**平行**的维度，各种组合由两个参数决定，不存在某个组合的专属代码。
 
 ## 铁律
 
@@ -48,15 +48,25 @@
 - `task_stage_grouping`：Pinned（副本）| Backlog | In Progress | Review | Validation | Done | Shelved | 已迁出（`In Progress` / `Review` / `Validation` 分区头按需附加运行数与中断数）。
 - `action_grouping`：Pinned（副本）| Running（活跃在前，超过 15 分钟无有效推进且无合法后台等待者沉底标静默）| 等待自动恢复 | 等待所属后台工作 | Interrupted（工作中途被打断 / 出错，不进 Review 与 Cache warm）| Cache warm · your turn | Recent | Shelved | 已迁出。
 
-两种分组共用的规则：
+- `topic_grouping` 在 Pinned 和 Shelved 之间按具体工作目标列出话题。主话题只列一次，未归组置底。组头按最近推进排列，成员可切换时间排序。选中名称在右侧原地放大，箭头只折叠列表。手机从组头进入地图。点任务标题进入工作台，点省略号可查看判断依据、设置主次话题、排除或恢复自动归组。
+
+三种分组共用以下规则。
 
 - **Pinned 是副本分区**（`membership: "copy_of_main_rows"`），不独占；任务同时出现在它的主分区里。点 Pinned 行打开任务，并把主分区里那一行滚进视野、脉冲高亮。Pinned 内按 Initiative 分组，组头显示成员与 revisit 到期数；扁平显示顺序仍是导航、定位和顺序锁的唯一事实。
 - **Initiative 是跨 project 的单父结构容器**，不是可执行 Task：卡片可选 `taskInitiativeId`，无独立 Stage、会话或 worktree。runtime 级 registry 支持创建、改名、目标描述、归档 / 恢复；归档保留归属且不能接新分配。首版只组织 Pinned，不给 Initiative 独立置顶或向成员继承关注；其他实例只读所属 runtime 给出的摘要。
 - **Shelved 独占**，优先于原 Stage 与 Pinned；保留真实 Stage（`docs/task-shelving-state-and-display-groups.md`）。
-- **已迁出**（`peer_moved_out`）是独立的独占分区，排在 Shelved 之后，默认收起，空时隐藏。「接续卡已激活时，来源卡按已迁出处理」的判据（`collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey`）在 core，两种分组共用。这个分区里的行都按只读墓碑显示与打开（不显示运行与未读角标、不给置顶），包括卡上还没写 released 的推断来源卡：行点击、Alt+↑/↓ 与移入 Validation 后的邻项接续都经 `openViewingSystemRowAsFocusedTask` 以 `read_only_task_detail` 意图打开详情；不带意图的入口（访问历史、搜索）由打开入口查 App 算出的「只以已迁出出现」代次集合，同样打开只读详情，不按整板上的 Backlog 卡开编辑器。
+- **已迁出**（`peer_moved_out`）是独立的独占分区，排在 Shelved 之后，默认收起，空时隐藏。「接续卡已激活时，来源卡按已迁出处理」的判据（`collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey`）在 core，三种分组共用。这个分区里的行都按只读墓碑显示与打开（不显示运行与未读角标、不给置顶），包括卡上还没写 released 的推断来源卡：行点击、Alt+↑/↓ 与移入 Validation 后的邻项接续都经 `openViewingSystemRowAsFocusedTask` 以 `read_only_task_detail` 意图打开详情；不带意图的入口（访问历史、搜索）由打开入口查 App 算出的「只以已迁出出现」代次集合，同样打开只读详情，不按整板上的 Backlog 卡开编辑器。
 - Action 分组包装原有的 `assignCrossProjectTaskSwitcherSections`，各分区语义不变（`docs/context-cross-project-recently-active-task-switcher.md`）。
 
 分组纯函数与渲染器保持完全正交（不含范围 × 分组分支）；仅分组偏好按项目范围分别记忆（All projects 默认 `action_grouping`，单项目默认 `task_stage_grouping`，对应键 `ViewingSystemGroupingModeAllProjects` / `ViewingSystemGroupingModeSingleProject`，各自在 sessionStorage 按标签页独立持久化，localStorage 作新标签页默认值，并兼容旧键 `ViewingSystemGroupingMode` 的迁移读入）。
+
+## 话题库与关系图
+
+全项目、所有历史任务和搁置卡共同参与归组。未启用模型时用中英文分词、词频和直接关系给出本地建议。每张卡最多两个次话题，地图只画一个节点。轮廓表示话题覆盖范围，箭头沿关系主语指向锚点，静音或失效的关系不显示。操作类连线默认关闭。拖动只影响布局。切换筛选和时间窗沿用全库坐标。话题不写回标题、Initiative、阶段或关系账本。
+
+从地图的「归组设置」主动开启 AI 后，运行时每分钟检查变化，至多每批 30 张，使用辅助 AI 的「任务话题」路由。仅把标题、最多 120 字概况、项目名、关系类型与方向、批内索引和话题摘要交给模型。阶段、活跃状态和筛选变化不触发模型重算。调用失败保留上次判断，新任务仍可显示本地建议。人工选择独立保存，恢复自动后采用自动结果。
+
+默认由本机管理。跨设备共享需要双向配对和授权。参与端选固定主机，主机勾选参与端，双方保存后在主机开启 AI。主机从参与端读取轻量材料，参与端只能读取本机与主机的归属和关系，纠正另需操作权限。主机离线时显示最近快照和时间，暂停写入，不自动更换主机。撤销授权或解除配对使旧缓存失效。任务身份含设备、原项目、任务号和创建时刻，认领双方交接记录一致时继承原归属。独立话题库保存在运行时目录下的 `peer-kanban-instance-access/task-topics.json`。
 
 ## Initiative 与 revisit
 
@@ -67,9 +77,9 @@
 
 ## 时间窗与排序
 
-- **时间窗**（`ViewingSystemActivityWindow`）：`last_7_days`（默认）/ `last_30_days` / `all_time`，四种组合同一规则，取代原 Recent 的「Show older」。置顶、搁置、agent 回合中、正在启动的任务无条件进入取景。非 7 天时按需拉扩展快照 `projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon`（不扩大广播），键为（时间窗，本机成员 workspaceIds），随 30 秒 tick 重拉；`workspaceIds` 只与本机索引做精确匹配，限定 ID（`<实例>~<ws>`）直接忽略。View 控件显示快照的加载与重试状态。
+- **时间窗**（`ViewingSystemActivityWindow`）：`last_7_days`（默认）/ `last_30_days` / `all_time`，各分组通用，取代原 Recent 的「Show older」。置顶、搁置、agent 回合中、正在启动的任务无条件进入取景。非 7 天时按需拉扩展快照 `projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon`（不扩大广播），按时间窗及本机和远端成员建立请求键，每 30 秒刷新。可达的远端成员用独立的 `remoteWorkspaceIds`，运行时按实例分发仅含裸 ID 的请求，不递归转发。`workspaceIds` 只与本机索引做精确匹配，限定 ID（`<实例>~<ws>`）直接忽略。View 控件显示快照的加载与重试状态。
 - Action 分组里 Recent 内部那层时间窗判断保留：窗口外的置顶任务只出现在 Pinned，不落进 Recent。
-- **排序**（`timeOrderedSectionOrderingMode`）：默认 `most_recent_conversation_progress_only`（按对话推进倒序；没有推进记录的排末尾，其间按 Description 更新时间倒序；最后按 `(workspaceId, taskId)` 稳定兜底），可切到 `Recently touched`。作用于 Stage 各阶段与 Action 的 Recent；Running、Cache warm、Pinned、Shelved 保持各自的语义排序。存储键是新的 `kanban.viewing-system-time-ordered-section-ordering-mode.v1`，旧 Recent 排序键退役、不迁移。
+- **排序**（`timeOrderedSectionOrderingMode`）：默认 `most_recent_conversation_progress_only`（按对话推进倒序；没有推进记录的排末尾，其间按 Description 更新时间倒序；最后按 `(workspaceId, taskId)` 稳定兜底），可切到 `Recently touched`。作用于 Stage 各阶段、话题成员与 Action 的 Recent；Running、Cache warm、Pinned、Shelved 保持各自的语义排序。存储键是新的 `kanban.viewing-system-time-ordered-section-ordering-mode.v1`，旧 Recent 排序键退役、不迁移。
 
 ## 视图级项目 / 设备筛选
 

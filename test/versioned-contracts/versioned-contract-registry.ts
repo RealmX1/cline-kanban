@@ -73,6 +73,18 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 				file: "src/core/peer-kanban-instance-qualified-workspace-id.ts",
 				roots: ["PERSISTENT_KANBAN_INSTANCE_ID_PATTERN"],
 			},
+			{
+				file: "src/core/inter-work-unit-asserted-relation-kind-registry-contract.ts",
+				roots: ["ASSERTED_INTER_WORK_UNIT_REFERENCE_RELATION_KINDS"],
+			},
+			{
+				file: "src/core/inter-work-unit-recorded-relation-projection-contract.ts",
+				roots: ["RECORDED_INTER_WORK_UNIT_RELATION_KINDS"],
+			},
+			{
+				file: "src/core/task-topics-contract.ts",
+				roots: ["topicSourceSchema", "taskTopicSnapshotSchema", "topicCorrectionSchema"],
+			},
 			{ file: "src/core/peer-kanban-instance-terminal-websocket-close-codes.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-state-stream-contract.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-project-catalog-contract.ts", roots: "all" },

@@ -288,6 +288,14 @@ export function ViewingSystemPanel({
 		) {
 			model.setSectionExpanded(targetSectionId, true);
 		}
+		if (targetSectionId === "topics" && model.topicMap) {
+			const group = model.sections
+				.find((s) => s.id === "topics")
+				?.entryGroups?.find((g) =>
+					g.entries.some((row) => row.workspaceId === targetWorkspaceId && row.entry.taskId === targetTaskId),
+				);
+			if (group && model.topicMap.collapsed.has(group.id)) model.topicMap.toggle(group.id);
+		}
 		groupNavigation.jumpToStageSectionBelowTopRail(targetSectionId);
 		if (typeof window !== "undefined") {
 			window.requestAnimationFrame(() => {

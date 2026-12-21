@@ -23,16 +23,17 @@ import { resolveTaskPinboardPinRevisitState, type TaskPinboardPinRevisitState } 
 //
 //   跨项目条目（唯一数据源）→ 范围过滤 → 项目 / 设备排除 → 时间窗取景 → 分组纯函数 → 通用分区渲染器
 //
-// - 项目范围只做过滤（所有项目 / 当前项目所在的同源组），分组模式只做分区（Task Stage / Action），时间窗只作用于取景。
-// - 四种组合只是参数取值：这里和渲染器都不得出现「某种范围 × 某种分组」的专属分支。
+// - 项目范围只做过滤（所有项目 / 当前项目所在的同源组），分组模式只做分区（Task Stage / Action / Topic），时间窗只作用于取景。
+// - 各组合只用参数表示：这里和渲染器都不得出现「某种范围 × 某种分组」的专属分支。
 // - 分组只产出分区成员与顺序；标题、图标、默认展开等呈现由 web-ui 按分区 ID 声明（同一张表，不按组合分支）。
 //
 // 纯函数，前后端共用（web-ui 经 @runtime-viewing-system-task-section-grouping 引用；CLI 的全项目分组查询复用 Action 分组）。
 
-export type ViewingSystemGroupingMode = "task_stage_grouping" | "action_grouping";
+export type ViewingSystemGroupingMode = "task_stage_grouping" | "action_grouping" | "topic_grouping";
 export const VIEWING_SYSTEM_GROUPING_MODES: readonly ViewingSystemGroupingMode[] = [
 	"task_stage_grouping",
 	"action_grouping",
+	"topic_grouping",
 ];
 
 export type ViewingSystemActivityWindow = "last_7_days" | "last_30_days" | "all_time";
@@ -81,10 +82,11 @@ export const VIEWING_SYSTEM_ACTION_MAIN_SECTION_IDS = [
 ] as const;
 export type ViewingSystemActionMainSectionId = (typeof VIEWING_SYSTEM_ACTION_MAIN_SECTION_IDS)[number];
 
-// 两种分组共用 pinned / shelved / peer_moved_out；Stage 分区直接用列 ID（trash 即 Done），
+// 三种分组共用 pinned / shelved / peer_moved_out；Stage 分区直接用列 ID（trash 即 Done），
 // 这样 `board-column:<id>` 验证锚点与语义色都能直接映射。
 export type ViewingSystemSectionId =
 	| "pinned"
+	| "topics"
 	| ViewingSystemActionMainSectionId
 	| ViewingSystemTaskStageSectionId
 	| "shelved"
@@ -150,6 +152,7 @@ export function selectViewingSystemEntriesWithinScopeAndActivityWindow(input: {
 
 export interface GroupViewingSystemEntriesInput {
 	groupingMode: ViewingSystemGroupingMode;
+	topicForEntry?: (entry: CrossProjectTaskSwitcherEntryInProject) => { id: string; title: string } | undefined;
 	// 已经过范围、排除集与时间窗取景（selectViewingSystemEntriesWithinScopeAndActivityWindow）。
 	entriesInProjects: readonly CrossProjectTaskSwitcherEntryInProject[];
 	nowMs: number;
@@ -245,18 +248,31 @@ function groupEntriesByTaskStage(input: GroupViewingSystemEntriesInput): Viewing
 	}
 	pinnedEntries.sort(compareCrossProjectTaskSwitcherPinnedEntriesByPinnedAtDescendingThenStableKey);
 	shelvedEntries.sort(compareCrossProjectTaskSwitcherShelvedEntriesByLastChangedAtDescendingThenStableKey);
+	const main: ViewingSystemSection[] =
+		input.groupingMode === "topic_grouping"
+			? [
+					{
+						id: "topics",
+						membership: "main_exclusive",
+						entries: sortEntriesByTimeOrderedSectionOrdering(
+							[...entriesByStage.values()].flat(),
+							input.timeOrderedSectionOrderingMode,
+						),
+					},
+				]
+			: VIEWING_SYSTEM_TASK_STAGE_SECTION_IDS.map(
+					(id): ViewingSystemSection => ({
+						id,
+						membership: "main_exclusive",
+						entries: sortEntriesByTimeOrderedSectionOrdering(
+							entriesByStage.get(id) ?? [],
+							input.timeOrderedSectionOrderingMode,
+						),
+					}),
+				);
 	return [
 		{ id: "pinned", membership: "copy_of_main_rows", entries: pinnedEntries },
-		...VIEWING_SYSTEM_TASK_STAGE_SECTION_IDS.map(
-			(stageSectionId): ViewingSystemSection => ({
-				id: stageSectionId,
-				membership: "main_exclusive",
-				entries: sortEntriesByTimeOrderedSectionOrdering(
-					entriesByStage.get(stageSectionId) ?? [],
-					input.timeOrderedSectionOrderingMode,
-				),
-			}),
-		),
+		...main,
 		{ id: "shelved", membership: "main_exclusive", entries: shelvedEntries },
 		{ id: "peer_moved_out", membership: "main_exclusive", entries: movedOutToPeerInstanceEntries },
 	];
@@ -322,9 +338,36 @@ function buildPinnedEntryGroups(entries: readonly ViewingSystemSectionEntry[]): 
 
 // 分组：只做分区与区内排序，输出有序分区列表（含空分区；是否在空时隐藏由呈现声明决定）。
 // 每个分区的条目都按同一条目事实附上缓存估计（见 ViewingSystemSectionEntry.promptCacheWarmthEstimate）。
+function buildTopicGroups(
+	entries: ViewingSystemSectionEntry[],
+	input: GroupViewingSystemEntriesInput,
+): ViewingSystemSectionEntryGroup[] {
+	const groups = new Map<string, ViewingSystemSectionEntryGroup & { entries: ViewingSystemSectionEntry[] }>();
+	const positions = new Map(
+		sortEntriesByTimeOrderedSectionOrdering(entries, "most_recent_conversation_progress_only").map((row, i) => [
+			row.entry,
+			i,
+		]),
+	);
+	for (const row of entries) {
+		const { id, title } = input.topicForEntry?.(row) ?? { id: "unassigned", title: "未归组" };
+		let group = groups.get(id);
+		if (!group) {
+			group = { id, title, entries: [], initiative: null, dueEntryCount: 0 };
+			groups.set(id, group);
+		}
+		group.entries.push(row);
+	}
+	const rank = (group: ViewingSystemSectionEntryGroup) =>
+		group.id === "unassigned"
+			? Infinity
+			: Math.min(...group.entries.map((row) => positions.get(row.entry) ?? Infinity));
+	return [...groups.values()].sort((a, b) => rank(a) - rank(b));
+}
+
 export function groupViewingSystemEntries(input: GroupViewingSystemEntriesInput): ViewingSystemSection[] {
 	const sections =
-		input.groupingMode === "task_stage_grouping" ? groupEntriesByTaskStage(input) : groupEntriesByAction(input);
+		input.groupingMode !== "action_grouping" ? groupEntriesByTaskStage(input) : groupEntriesByAction(input);
 	return sections.map((section) => {
 		const entriesWithAttention = section.entries.map((entryInProject) => ({
 			...entryInProject,
@@ -337,7 +380,7 @@ export function groupViewingSystemEntries(input: GroupViewingSystemEntriesInput)
 				input.nowMs,
 			),
 		}));
-		if (section.id !== "pinned") {
+		if (section.id !== "pinned" && section.id !== "topics") {
 			return {
 				...section,
 				entries: entriesWithAttention.map((entryInProject) =>
@@ -345,7 +388,10 @@ export function groupViewingSystemEntries(input: GroupViewingSystemEntriesInput)
 				),
 			};
 		}
-		const entryGroups = buildPinnedEntryGroups(entriesWithAttention);
+		const entryGroups =
+			section.id === "topics"
+				? buildTopicGroups(entriesWithAttention, input)
+				: buildPinnedEntryGroups(entriesWithAttention);
 		const entries = entryGroups.flatMap((group) => group.entries);
 		return {
 			...section,

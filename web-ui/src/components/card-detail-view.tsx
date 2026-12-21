@@ -2564,6 +2564,15 @@ export function CardDetailView({
 								className="shrink-0"
 								data-mobile-focus-view-detail-tabs=""
 							>
+								{viewingSystemHost?.viewingSystemModel?.topicMap && (
+									<button
+										type="button"
+										className="px-3 py-1 text-sm text-accent"
+										onClick={() => viewingSystemHost.viewingSystemModel?.topicMap?.show()}
+									>
+										话题地图
+									</button>
+								)}
 								<MobileDetailTabBar
 									activeTab={mobileTab}
 									onTabChange={handleMobileTabChange}

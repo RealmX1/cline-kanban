@@ -72,6 +72,7 @@ import { TaskProjectAssignmentPreflightHost } from "@/components/task-project-as
 import { TaskSpotlightSearchDialog } from "@/components/task-spotlight-search-dialog";
 import { TopBar } from "@/components/top-bar";
 import type { TopBarProjectSwitcherState } from "@/components/top-bar-project-switcher/top-bar-project-switcher";
+import { TopicMap } from "@/components/topic-map/map";
 import { Button } from "@/components/ui/button";
 import {
 	AlertDialog,
@@ -670,6 +671,7 @@ export default function App(): ReactElement {
 		},
 		[projects],
 	);
+	const hideTopicMapRef = useRef<() => void>();
 	const {
 		pendingCrossProjectTaskOpen,
 		handleOpenTaskInProject,
@@ -690,7 +692,10 @@ export default function App(): ReactElement {
 		navigationCurrentProjectId,
 		openBacklogTaskEditor: (workspaceId, card) =>
 			openBacklogTaskEditorForCrossProjectTaskOpenRef.current(workspaceId, card),
-		onOrdinaryTaskOpenRequested: () => cancelVisitedTaskHistoryNavigationRef.current(),
+		onOrdinaryTaskOpenRequested: () => {
+			hideTopicMapRef.current?.();
+			cancelVisitedTaskHistoryNavigationRef.current();
+		},
 		floatingFormWindowHost,
 		isTaskCardShownOnlyAsMovedOutToPeerInstance,
 		canEditBacklogTask: (workspaceId, card) =>
@@ -731,6 +736,7 @@ export default function App(): ReactElement {
 		isRuntimeConnected: !isRuntimeDisconnected,
 		openTaskInProjectWithResult: (workspaceId, taskId, createdAt, signal, workspaceIdsUsedByTaskIncarnation) => {
 			closeTaskLookupWorkbenchForHistoryNavigationRef.current();
+			hideTopicMapRef.current?.();
 			return openTaskInProjectWithResult(workspaceId, taskId, createdAt, signal, workspaceIdsUsedByTaskIncarnation);
 		},
 		floatingFormWindowHost,
@@ -1596,6 +1602,10 @@ export default function App(): ReactElement {
 		entriesOverridingProjectSummaryByWorkspaceId,
 		memberBoardReadStatusByWorkspaceId,
 	});
+	hideTopicMapRef.current = viewingSystemModel.topicMap?.hide;
+	useLayoutEffect(() => {
+		hideTopicMapRef.current?.();
+	}, [selectedTaskId, currentProjectId]);
 	const captureSameSectionNeighborFocusNavigationAfterValidationMove =
 		useViewingSystemSameSectionNeighborFocusNavigationAfterValidationMove({
 			currentProjectId,
@@ -2728,7 +2738,16 @@ export default function App(): ReactElement {
 									}
 									isDiffExpanded={isFocusViewDiffExpanded}
 									onDiffExpandedChange={setIsFocusViewDiffExpanded}
-									taskLookupWorkbenchContent={taskLookupWorkbenchContent}
+									taskLookupWorkbenchContent={
+										taskLookupWorkbenchContent ??
+										(viewingSystemModel.topicMap?.open ? (
+											<TopicMap
+												map={viewingSystemModel.topicMap}
+												host={crossProjectRecentlyActiveTaskSwitcherHost}
+												back="工作台"
+											/>
+										) : null)
+									}
 									onOpenPermanentlyDeletedTaskHistory={openPermanentlyDeletedTaskHistory}
 									mobileFocusViewControls={mobileFocusViewControls}
 									onBackToBoard={handleBackFromFocusView}

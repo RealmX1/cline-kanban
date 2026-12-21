@@ -9,6 +9,7 @@ import {
 	deriveAwaitingUserTaskCount,
 	deriveLiveAgentTaskCount,
 } from "@/components/top-bar-project-switcher/project-switcher-session-activity-counts";
+import { TopicMap } from "@/components/topic-map/map";
 import { Button } from "@/components/ui/button";
 import { ViewingSystemProjectDeviceFilter } from "@/components/viewing-system-project-device-filter";
 import { ViewingSystemSectionColumnWithOwnRowHoverExpansion } from "@/components/viewing-system-section-column-with-own-row-hover-expansion";
@@ -163,7 +164,30 @@ export function ViewingSystemHomePage({
 	leadingHeaderAccessory,
 }: ViewingSystemHomePageProps): ReactElement {
 	const isMobile = useIsMobile();
-	requireViewingSystemModel(host);
+	const topics = requireViewingSystemModel(host).topicMap;
+	if (topics)
+		return (
+			<div className="flex min-h-0 min-w-0 flex-1 bg-surface-0">
+				{(!isMobile || !topics.open) && (
+					<div
+						data-testid={isMobile ? "board-scope-all-projects-home-page-stacked-panel-on-mobile" : undefined}
+						className={
+							isMobile
+								? "flex min-w-0 flex-1 flex-col [&_[data-focus-view-group-header]]:text-xs"
+								: "flex w-[clamp(280px,27vw,460px)] flex-col border-r border-border"
+						}
+					>
+						<ViewingSystemPanel
+							sidebarVisibilityButton={leadingHeaderAccessory}
+							host={host}
+							currentProjectTaskCards={currentProjectTaskCards}
+							defaultAgentId={defaultAgentId}
+						/>
+					</div>
+				)}
+				{(!isMobile || topics.open) && <TopicMap map={topics} host={host} back={isMobile ? "列表" : undefined} />}
+			</div>
+		);
 	if (isMobile) {
 		return (
 			<div

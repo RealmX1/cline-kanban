@@ -238,6 +238,8 @@ import { executeTaskAnalysisApi } from "../task-indexing-support/task-analysis-a
 import { createTaskIndexingSupportRuntimeService } from "../task-indexing-support/task-indexing-support-runtime-service";
 import { createTaskLookupConversationService } from "../task-indexing-support/task-lookup-conversation-service";
 import { buildTaskLookupCurrentContextMetadata } from "../task-indexing-support/task-lookup-progressive-context";
+import { purgePeer as purgeTopicPeer } from "../task-topics/peers";
+import { startTopicUpdates } from "../task-topics/runtime";
 import { PeerVisualizationContent } from "../task-visualization-artifacts/peer-visualization-content";
 import { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import { handleTaskVisualizationContentHttpRequest } from "../task-visualization-artifacts/task-visualization-content-http-handler";
@@ -637,9 +639,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			claudeAccountUsageMonitorService.observeKanbanSessionSummaries([{ workspaceId, summary }]);
 		});
 	const visualizationContent = new PeerVisualizationContent();
-	const stopObservingVisualizationAccess = onPeerKanbanInstanceAccessTokenRejected((instanceId) =>
-		visualizationContent.forget(instanceId),
-	);
+	const stopTopicUpdates = startTopicUpdates();
+	const stopObservingVisualizationAccess = onPeerKanbanInstanceAccessTokenRejected((instanceId) => {
+		visualizationContent.forget(instanceId);
+		void purgeTopicPeer(instanceId).catch(() => deps.warn("无法清除话题缓存"));
+	});
 	const taskVisualizationArtifactApi = new TaskVisualizationArtifactService({
 		resolveWorkspaceScope: async (workspaceId) => {
 			const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
@@ -3610,6 +3614,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskClosureRecoveryMonitor.close(),
 			taskEditorCreationSubmissionApi.close(),
 			backlogTaskStartReadinessRecovery.close(),
+			stopTopicUpdates(),
 			stopObservingVisualizationAccess(),
 			taskVisualizationArtifactApi.stop(),
 			Promise.resolve().then(() => fileExchangeApi.stop()),
