@@ -35,6 +35,7 @@ const parent = buildTask({
 	taskCreatedAt: side.taskCreatedAt,
 	creator: { kind: "user" },
 	stoppedSessionIds: [],
+	liveSideSessionIds: ["side"],
 	session: buildSession({ conversationSessionId: side.taskId }),
 });
 
@@ -100,6 +101,107 @@ function scenario() {
 	};
 	return { tick, enqueue, alert, file, receipt };
 }
+
+it.each(["review", "validation", "in_progress"] as const)(
+	"%s 创建方已退出时只通知用户，原主会话恢复后合并仍有效的新事项，不重复已送达的",
+	async (column) => {
+		const { tick, enqueue, alert, receipt } = scenario();
+		const main = buildTask({
+			creator: { ...side, conversationSessionId: side.taskId, conversationSessionRole: "main" },
+		});
+		const owner = { ...parent, column };
+		const tasks = [main, owner];
+		await tick(0, [item("sent")], { tasks });
+		const deliveries = [receipt({ status: "delivered_and_submit_confirmed", failureReason: null })];
+		const exited = {
+			...owner,
+			session: buildSession({ conversationSessionId: side.taskId, liveness: "exited", reclaimedAt: NOW }),
+		};
+		const items = ["sent", "done", "pending", "stale"].map(item);
+		await tick(31, items, { tasks: [main, exited], deliveries });
+		expect(enqueue).toHaveBeenCalledTimes(1);
+		expect(alert).toHaveBeenCalledTimes(2);
+		const open = items.filter((i) => i.id !== "stale");
+		await tick(65, open, { tasks, deliveries });
+		await tick(96, open, { tasks, deliveries });
+		expect(enqueue).toHaveBeenCalledTimes(2);
+		const digest = enqueue.mock.calls[1]?.[0];
+		expect(digest?.attemptId).toBe(side.taskId);
+		expect(digest?.text).toContain("（done）");
+		expect(digest?.text).toContain("（pending）");
+		expect(digest?.text).not.toMatch(/（sent）|（stale）/u);
+		expect(alert).toHaveBeenCalledTimes(2);
+	},
+);
+
+it("只看创建侧会话本身，主会话或其他侧会话存活不能代收，重试也要等它恢复", async () => {
+	const { tick, enqueue, alert, receipt } = scenario();
+	const tasks = [child, { ...parent, liveSideSessionIds: ["other"] }];
+	await tick(0, undefined, { tasks });
+	expect(enqueue).not.toHaveBeenCalled();
+	expect(alert).toHaveBeenCalledOnce();
+	await tick(1);
+	expect(enqueue).toHaveBeenCalledOnce();
+	const deliveries = [receipt({ failureReason: "session_ended_before_delivery" })];
+	await tick(32, undefined, { tasks, deliveries });
+	expect(enqueue).toHaveBeenCalledOnce();
+	await tick(33, undefined, { deliveries });
+	expect(enqueue).toHaveBeenCalledTimes(2);
+	expect(enqueue.mock.calls[1]?.[0].attemptId).toBe("side");
+});
+
+it.each([45, 48 * 60])("排队时退出，%i 分钟后恢复，已证实未写入和离线新增事项一起送", async (minutes) => {
+	const { tick, enqueue, receipt } = scenario();
+	await tick(0, [item("first"), item("closed")]);
+	const deliveries = [receipt({ failureReason: "session_ended_before_delivery", statusUpdatedAt: NOW + 15 * MINUTE })];
+	const items = [item("first"), item("new"), { ...item("closed"), status: "closed" as const }];
+	await tick(15, items, { tasks: [child, { ...parent, liveSideSessionIds: [] }], deliveries });
+	// 从确认未写入算起，30 分钟内不把新事项拆出去单发。
+	await tick(31, items, { deliveries });
+	expect(enqueue).toHaveBeenCalledOnce();
+	await tick(minutes, items, { deliveries: minutes > 26 * 60 ? [] : deliveries });
+	expect(enqueue).toHaveBeenCalledTimes(2);
+	const digest = enqueue.mock.calls[1]?.[0];
+	expect(digest?.text).toContain("（first）");
+	expect(digest?.text).toContain("（new）");
+	expect(digest?.text).not.toContain("（closed）");
+	expect(digest?.idempotencyKey).not.toBe(deliveries[0]?.idempotencyKey);
+	await tick(minutes + 31, items, {
+		deliveries: [receipt({ status: "delivered_and_submit_confirmed", failureReason: null }, 1)],
+	});
+	expect(enqueue).toHaveBeenCalledTimes(2);
+});
+
+it("同一会话两批排队摘要一起退回，恢复时与新事项合并，旧项耗尽次数不扣新项的重试", async () => {
+	const { tick, enqueue, receipt } = scenario();
+	const items = [item("first"), item("second")];
+	const failure = (index: number, minutes: number) =>
+		receipt(
+			{
+				failureReason: "session_ended_before_delivery",
+				statusUpdatedAt: NOW + minutes * MINUTE,
+			},
+			index,
+		);
+	await tick(0, [items[0]]);
+	await tick(31, items, { deliveries: [receipt({ status: "waiting_for_agent_idle", failureReason: null })] });
+	expect(enqueue).toHaveBeenCalledTimes(2);
+	await tick(32, items, {
+		tasks: [child, { ...parent, liveSideSessionIds: [] }],
+		deliveries: [failure(0, 32), failure(1, 32)],
+	});
+	await tick(62, items);
+	expect(enqueue.mock.calls[2]?.[0].text).toMatch(/（first）[\s\S]*（second）/u);
+	items.push(item("fresh"));
+	await tick(92, items, { deliveries: [failure(2, 62)] });
+	expect(enqueue.mock.calls[3]?.[0].text).toContain("（fresh）");
+	await tick(122, items, { deliveries: [failure(3, 92)] });
+	expect(enqueue.mock.calls[4]?.[0].text).toContain("（fresh）");
+	expect(enqueue.mock.calls[4]?.[0].text).not.toMatch(/（first）|（second）/u);
+	await tick(152, items, { deliveries: [failure(4, 122)] });
+	await tick(182, items, { deliveries: [failure(5, 152)] });
+	expect(enqueue).toHaveBeenCalledTimes(6);
+});
 
 it("失去所有权不写入状态，预写后让位由接任者恢复两个出口", async () => {
 	const { tick, enqueue, alert, file } = scenario();

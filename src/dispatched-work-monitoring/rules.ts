@@ -6,6 +6,7 @@
 
 import {
 	EXPLICIT_USER_WAIT_TURN_KINDS,
+	MONITORING_NOTIFICATION_SOURCE,
 	type MonitoringObservation,
 	type ObservationScope,
 	type ObservedCommandExecution,
@@ -650,6 +651,13 @@ function collectDeliveryGroups(observation: MonitoringObservation): DeliveryGrou
 			(delivery) =>
 				delivery.status === "delivery_failed" &&
 				!delivery.nativelyAccepted &&
+				// 创建方离线，摘要按约定退回监控等待。结果不明和其他投递故障仍须记账。
+				!(
+					delivery.source === MONITORING_NOTIFICATION_SOURCE &&
+					delivery.failureReason === "session_ended_before_delivery" &&
+					isDeliveryProvenNotWritten(delivery) &&
+					!delivery.possiblyHeldInRecipientInbox
+				) &&
 				!(
 					delivery.failureReason !== null && DELIVERY_FAILURE_REASONS_BY_SENDER_CHOICE.has(delivery.failureReason)
 				) &&
@@ -1167,7 +1175,7 @@ function isSessionInterruptedMidWork(session: ObservedSession): boolean {
 const sessionGoneWhileInProgressRule: MonitoringRule = {
 	id: "session_gone_while_in_progress",
 	originIncidentCode: "session-ended-while-card-shown-in-progress",
-	summary: "会话干到一半断了（报错、崩溃、被中断），或空闲被回收而卡还显示进行中，等它的人不知道。",
+	summary: "会话干到一半断了，或退出后卡还显示进行中且仍有人等它。正常空闲回收只核对未达消息。",
 	requiredScopes: ["tasks", "deliveries", "creation_origins"],
 	evaluate(observation) {
 		const findings: RuleFinding[] = [];
@@ -1211,17 +1219,17 @@ const sessionGoneWhileInProgressRule: MonitoringRule = {
 					continue;
 				}
 			} else {
-				// 正常交棒之后退出的（多半是空闲回收）本身是常态，只在有人在等它时才报：
-				// 它是别的任务派出来的，或者有程序化消息还没送进去。
+				// 确认正常空闲回收后，建卡关系不能证明仍有人在等。监控自己的摘要也不能成为报警依据。
 				// 「没送进去」与消息规则用同一个口径：发送方取消的、后来重发成功的、发给别的会话的都不算。
 				const hasUndeliveredMessage = deliveryGroups.some(
 					(group) =>
 						group.task === task &&
+						group.source !== MONITORING_NOTIFICATION_SOURCE &&
 						group.targetConversationSessionId === session.conversationSessionId &&
 						(group.waiting.length > 0 ||
 							group.unresolvedFailures.some((delivery) => delivery.statusUpdatedAt >= sinceAt)),
 				);
-				if (!createdByTask && !hasUndeliveredMessage) {
+				if (!hasUndeliveredMessage && (!createdByTask || session.reclaimedAfterIdle)) {
 					continue;
 				}
 				variant =

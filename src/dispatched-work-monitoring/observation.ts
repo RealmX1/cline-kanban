@@ -4,6 +4,9 @@
 //
 // 读不到的事实一律显式写成 unknown，由规则决定不报还是降低把握，不默认当成正常。
 
+/** 监控摘要只投活会话。投递队列和规则都按账本来源识别，不能从正文推断。 */
+export const MONITORING_NOTIFICATION_SOURCE = "dispatched_work_monitor";
+
 export type ObservedTurnOwner = "agent" | "user" | null;
 export type ObservedLiveness = "none" | "starting" | "live" | "retrying" | "exited" | "failed" | "interrupted";
 export type ObservedUserTurnKind =
@@ -82,6 +85,8 @@ export interface ObservedSession {
 	startupPrompt: ObservedStartupPrompt | null;
 	/** 被运行时回收（空闲或兜底到期）的记录；不是回收则为 null。 */
 	reclaimedAt: number | null;
+	/** 确认本代正常空闲回收。后台等待兜底到期或回收失败不算。 */
+	reclaimedAfterIdle: boolean;
 	/**
 	 * 会话「不在了，或上一回合以报错、中断收场」大约从什么时候开始；会话正常时为 null。
 	 * 看板没有记录退出时刻：取会话快照最后一次变化的时刻，并以监控第一次看到它已结束的时刻封顶
@@ -101,6 +106,8 @@ export interface ObservedSession {
 
 export interface ObservedTask {
 	stoppedSessionIds?: readonly string[] | null;
+	/** 只用于核对创建侧会话的投递资格，缺证时不投。 */
+	liveSideSessionIds?: readonly string[];
 	handover?: { modelId: string | null };
 	workspaceId: string;
 	taskId: string;

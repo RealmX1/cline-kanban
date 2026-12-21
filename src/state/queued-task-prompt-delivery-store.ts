@@ -1146,7 +1146,7 @@ export async function settleQueuedTaskPromptDelivery(input: {
 	queueEntryIds: readonly string[];
 	settlement: QueuedTaskPromptDeliverySettlement;
 	// 取锁可能等待；运行时在等待期间停止后，本代尝试不得再结算。与持久托管身份一起在锁内检查。
-	isCurrentTransportAttemptActive?: () => boolean;
+	isCurrentTransportAttemptActive?: (entry: QueuedTaskPromptDeliveryEntry) => boolean;
 	nowEpochMs?: number;
 }): Promise<WorkspaceQueuedTaskPromptDeliverySnapshot> {
 	const nowEpochMs = input.nowEpochMs ?? Date.now();
@@ -1158,7 +1158,7 @@ export async function settleQueuedTaskPromptDelivery(input: {
 				current,
 				input.taskId,
 				getTaskEntries(current, input.taskId).map((entry) => {
-					if (input.isCurrentTransportAttemptActive?.() === false) return entry;
+					if (input.isCurrentTransportAttemptActive?.(entry) === false) return entry;
 					const expectedOwnership = input.settlement.expectedHandedToTransportAttemptOwnership;
 					if (
 						expectedOwnership &&
