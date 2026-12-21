@@ -152,6 +152,36 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 		expect(context.calls("trigger")).toHaveLength(0);
 	});
 
+	it("专机上线后跑红先派修再交接，上线前跑红不唤醒，成功仅交接一次", async () => {
+		const after = createCandidate();
+		after.respond("train", [{ ...concluded("failed"), requestDedicatedFollowup: true }]);
+		after.respond("trigger", [
+			{
+				outcome: "already_failed_recorded",
+				observedBaseSha: CANDIDATE_COMMIT,
+				lastRunId: "train-1",
+				remediationDispatch: { status: "dispatched", targetTaskId: "fix01" },
+			},
+			{},
+		]);
+		await after.run("after_publication");
+		expect(after.readRecord().remediation.status).toBe("dispatched");
+		expect(after.calls("trigger").map((call) => call.argv[0])).toEqual([
+			"--dispatch-recorded-failure-only",
+			"--wake-after-train",
+		]);
+		const before = createCandidate();
+		before.respond("train", [{ ...concluded("failed"), requestDedicatedFollowup: true }]);
+		await before.run("before_publication");
+		expect(before.calls("trigger")).toHaveLength(0);
+		const passed = createCandidate();
+		passed.respond("train", [{ ...concluded("passed"), requestDedicatedFollowup: true }]);
+		passed.respond("trigger", [{}]);
+		await passed.run("after_publication");
+		await passed.run("after_publication");
+		expect(passed.calls("trigger").map((call) => call.argv)).toEqual([["--wake-after-train"]]);
+	});
+
 	it("上线后失败只派修一次；上线前失败不归因也不派修", async () => {
 		const after = createCandidate();
 		after.respond("train", [concluded("failed")]);

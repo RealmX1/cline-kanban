@@ -122,6 +122,24 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 
 **回读与交回。** 见[私仓严格证据](cross-device-git-sync.md#跨设备复用测试结论)与[条件采纳接口](mainline-train-conditional-assessment.md)。远端绿证仅在匹配平台、环境、策略与公开提交链时消费，不能替代部署收据或抹除本机失败。落后水位可验证祖先时，超过 24 小时只提示补验。条件采纳由辅助模型在证据完整且风险允许时建议，交回门禁按分仓约定联调后启用。现行执行计划保留 v1 安全边界。
 
+### 主线专机
+
+在专机的主仓启用。先确认当前主仓已包含专机实现，已登记为运行实例的项目，公开主线使用 Public-first 并开启自动刷新，私有协调仓已逐机核验。对齐其他设备的 Node 22 精确版本、根和 Web 依赖，检查 Python 3.11+、tmux、Chromium。主机需保持用户登录且运行时和 LaunchAgent 可用。切换配置前等在途列车退出，避免测试期间修改 Git 配置。
+
+```sh
+git config --local kanban.mainlineTestTrain.dedicated true
+npm run train:launchd -- install --base-ref main --node-executable "$(command -v node)"
+npm run train:launchd -- status
+npm run train:status
+npm run train:trigger -- --dry-run
+```
+
+已正确加载默认 LaunchAgent 时可跳过安装。只有主仓本地单值开关对 main 生效。核对 `dispatchReadiness` 中 `dedicated=true`、`maxConcurrentRuns=1` 和 `appliedPolicy.minimumEffectiveCommits=1`。试运行和查询不主动刷新主线。关闭用 `git config --local --unset kanban.mainlineTestTrain.dedicated`，后续触发恢复仓库默认策略。无需改动受跟踪策略文件或重装代理。
+
+空闲时沿用运行时 5 分钟刷新和 LaunchAgent 监听、巡检。有待验有效改动即进入资源队列，首趟和接续都无防抖。自动、手动及部署候选列车在本仓同平台共用一个执行名额，停滞仍告警。在途新提交合并到下一趟。完车立即复查已核验公开主线，刷新失败时保留本趟结论并复查已同步的主线，未验的新提交留待下次巡检，实际发车仍须通过原有核验。连续三趟仍有待办时先释放协调锁和处理告警，再唤醒匹配主仓与分支的默认 LaunchAgent。手动列车正常结案也通过该代理唤醒。部署候选由支持交接的部署执行器在结论落盘和适用的派修结束后调用 `train:trigger -- --wake-after-train`，只刷新并唤醒代理。上线前失败由部署会话处理，旧执行器仍由周期巡检接续。已验证目标、同目标失败、环境问题和中断仍按原有规则处理。
+
+真实部署另按[逐机配置与跟进部署](cross-device-git-sync.md)核实当前部署记录及本机用户登记的授权。专机开关不授权部署。验收记录自然触发的目标 SHA、运行 ID、严格绿证、另一台同环境设备的复用结果、deploy-ready 和专机部署执行 ID，核实实际服务版本、健康与活会话接回。完整验收通过后才能单独将普通设备的共享阈值从 5 提高至 10，保留两小时兜底、风险和部署验证。专机出现问题时可单独回退共享阈值。
+
 ## 6. 生产包真实浏览器验收与共享回执契约（Task 22928）
 
 为阻止仅在真实生产构建挂载阶段触发的界面崩溃（如 `bfc8e769a` 的 React #185）穿透源码单测与 HTTP 200 冒烟，引入独立编排入口 `npm run verify:packaged-browser`（`src/deployment/packaged-browser-acceptance-runner.ts`、`scripts/run-packaged-browser-acceptance.ts`）与路径无关的纯数据契约 `PackagedBrowserAcceptanceReceipt v1`（`src/core/packaged-browser-acceptance-receipt-contract.ts`）：
