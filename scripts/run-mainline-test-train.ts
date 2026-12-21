@@ -20,6 +20,7 @@ import {
 	resolveDebouncedTriggerPaths,
 } from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import {
+	type EvaluateMainlineTrainDispatchEligibilityOptions,
 	evaluateMainlineTrainDispatchEligibility,
 	type HostSystemIdleSnapshot,
 	type LocalKanbanRunningTasksObservation,
@@ -67,7 +68,7 @@ import {
 } from "../src/mainline-test-train/run-mainline-test-train-with-auto-triage";
 import { terminateOwnDescendantProcessesSync } from "../src/mainline-test-train/terminate-own-descendant-processes";
 import { readTrainFailureAssessment } from "../src/mainline-test-train/train-failure-assessment";
-import { readTrainSupervision } from "../src/mainline-test-train/train-supervision";
+import { pendingBatchSince, readTrainSupervision } from "../src/mainline-test-train/train-supervision";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
@@ -205,6 +206,7 @@ export async function buildTrainStatusDispatchReadiness(input: {
 	latestRun: MainlineTrainRunRecord | null;
 	latestAlert?: MainlineTrainAlertRecord | null;
 	persistedTriggerState?: DebouncedTriggerState | null;
+	batchClock?: EvaluateMainlineTrainDispatchEligibilityOptions["batchClock"];
 	mainlineHealth?: MainlineHealthAssessment | null;
 	env?: NodeJS.ProcessEnv;
 	deps?: {
@@ -309,6 +311,7 @@ export async function buildTrainStatusDispatchReadiness(input: {
 	);
 	const evaluateEligibility = input.deps?.evaluateDispatchEligibility ?? evaluateMainlineTrainDispatchEligibility;
 	const eligibility = await evaluateEligibility({
+		batchClock: input.batchClock,
 		repositoryPath: input.repositoryPath,
 		targetCommitSha: commitSha,
 		watermark: input.watermark,
@@ -509,6 +512,14 @@ async function main(): Promise<void> {
 			redRecoveryPolicy: repoPolicy?.redRecoveryPolicy,
 		});
 		const dispatchReadiness = await buildTrainStatusDispatchReadiness({
+			batchClock: (commits, at, baseline) =>
+				pendingBatchSince(
+					{ gitCommonDirectory, platformKey: runtimeEnv.platformKey, baseRef: args.baseRef },
+					commits,
+					at,
+					baseline,
+					false,
+				),
 			repositoryPath: canonicalRepoRoot,
 			baseRef: args.baseRef,
 			environmentKeySha256: runtimeEnv.environmentKeySha256,

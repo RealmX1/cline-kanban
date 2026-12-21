@@ -42,6 +42,14 @@ const schema = z.object({
 	latestTarget: z.string().optional(),
 	pendingSince: z.number().optional(),
 	pendingOwner: z.number().optional(),
+	batch: z
+		.object({
+			baseline: z.string().nullable(),
+			checked: z.number(),
+			since: z.number(),
+			observed: z.record(z.string(), z.number()),
+		})
+		.optional(),
 	issue: z
 		.object({
 			kind: z.enum(["interrupted", "environment_blocked", "integrity", "persistent_failure", "stalled"]),
@@ -92,6 +100,33 @@ export async function readTrainOutage(scope: Scope) {
 	} catch {
 		return "integrity" as const;
 	}
+}
+
+// 与发车后的停滞计时分开。只记尚未凑满一批的提交，防止分支开发时间和验证耗时提前触发超时。
+export async function pendingBatchSince(
+	scope: Scope,
+	commits: string[],
+	now: number,
+	baseline: string | null,
+	record: boolean,
+) {
+	const observe = async () => {
+		const state = await readState(scope);
+		const previous = state.batch;
+		const observed = Object.fromEntries(commits.map((sha) => [sha, Math.min(previous?.observed[sha] ?? now, now)]));
+		// 水位不动时整批共用时钟，包括仅合并解冲突的变化。水位推进时只继承未覆盖提交的等待。
+		const since =
+			baseline && previous?.baseline === baseline
+				? Math.min(previous.since, now)
+				: Object.values(observed).reduce((earliest, at) => Math.min(earliest, at), now);
+		if (record && (baseline || previous?.baseline) && (!previous || previous.checked <= now)) {
+			state.batch = { baseline, checked: now, since, observed };
+			await writeJsonAtomically(`${pathFor(scope)}.json`, state);
+		}
+		return since;
+	};
+	// 查询时由外层 supervision 报告损坏，仍展示其余诊断。实际触发不能覆盖损坏现场。
+	return record ? withTrainStateLock(scope, observe) : observe().catch(() => now);
 }
 
 export async function readTrainSupervision(scope: Scope) {
