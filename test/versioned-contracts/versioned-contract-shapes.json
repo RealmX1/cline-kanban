@@ -7,6 +7,10 @@
 		"version": 1,
 		"shapeSha256": "68f3d9b87c964ac8b570e7c09d57e8cd87e6f5d5d19dd613531a3fa4de9d822e"
 	},
+	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "d8190a4d2f211a88e11a0dbcd664c497a37d90d72f4d61464af38dc2202c25a8"
+	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "cb5c18185dcc6bf4ab9bbca3a2b3aaca092f7b0c919d430dd39fd5ff46ccac5e"
@@ -121,10 +125,14 @@
 		"shapeSha256": "518b3200ade089111cf6e10c6e038b4808d1ed0de5e5e25648bc738b947cac35",
 		"compatibleChangeReason": "新增可选字段 establishedProgressInThisIncarnation，旧版读取时忽略、重写时省略，新版缺省按无可信进展处理，接管会话不会自动重启。"
 	},
+	"src/user-intent-records/browser-records.ts#BROWSER_UTTERANCE_SCHEMA_VERSION": {
+		"version": 2,
+		"shapeSha256": "9755ff295cb271e4d4e34af3387a130cf17530bc147c4efd987f437d1ee30446"
+	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "a6f6cf2dffa34b38d3cccc4fa6daf2f67251cdcc0b0ffa61b343f3785dd88bc3",
-		"compatibleChangeReason": "格式尚未发布、真实存储从未写入；本次只新增可选字段与记录类型（原话引文依据、覆盖记录的接续转录、裁决记录的拦住原因、锁文件 token），旧记录照常读"
+		"shapeSha256": "2f6b4d386150e594c16e320361013489ae697ad67e94e645df9563cb678fa0ac",
+		"compatibleChangeReason": "新增独立的浏览器记录文件，未改变旧记录的格式和位置。旧版不读此文件，仍可读写原台账。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

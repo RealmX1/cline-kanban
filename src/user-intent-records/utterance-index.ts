@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { readBrowserUtterances } from "./browser-records";
 import { questionAndAnswerTalkAboutQuotaRemainingStatus, talksAboutQuotaRemainingStatus } from "./quota-status-talk";
 import {
 	appendRecordLines,
@@ -153,17 +154,19 @@ function yearMonthOf(isoTime: string | null, fallback: Date): string {
  * 记录按原话的月份分文件，撤销写在撤销当月的文件里，所以先后只能按记录里的时间比，不能按读到的顺序。
  */
 export async function loadUtteranceIndex(storage: RecordsStorage): Promise<UtteranceIndexSnapshot> {
+	const browser = await readBrowserUtterances(storage);
 	const directory = recordsPaths.utteranceDirectory(storage.rootDirectory);
 	let fileNames: string[];
 	try {
 		fileNames = (await readdir(directory)).filter((name) => name.endsWith(".jsonl")).sort();
 	} catch (error) {
 		if (!isMissingFileError(error)) throw error;
-		return { utterances: [], retractedUtteranceIds: new Set(), unreadableLineCount: 0 };
+		return { ...browser, retractedUtteranceIds: new Set() };
 	}
 	const byId = new Map<string, UtteranceRecord>();
 	const latestRetractionAtById = new Map<string, string>();
-	let unreadableLineCount = 0;
+	for (const row of browser.utterances) byId.set(row.utteranceId, row);
+	let unreadableLineCount = browser.unreadableLineCount;
 	for (const fileName of fileNames) {
 		const read = await readRecordLines(join(directory, fileName));
 		unreadableLineCount += read.unreadableLineCount;

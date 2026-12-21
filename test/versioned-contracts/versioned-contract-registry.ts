@@ -494,6 +494,14 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "CHIEF_CONVERSATION_SCHEMA_VERSION",
+		sources: [{ file: "src/chief-of-staff/conversation.ts", roots: ["conversationSchema"] }],
+	},
+	{
+		versionConstant: "BROWSER_UTTERANCE_SCHEMA_VERSION",
+		sources: [{ file: "src/user-intent-records/browser-records.ts", roots: ["browserRecordSchema"] }],
+	},
+	{
 		// 「原话与决定」的本机记录：目录布局和每一类只追加记录的形状。
 		versionConstant: "USER_INTENT_RECORDS_FORMAT_VERSION",
 		sources: [

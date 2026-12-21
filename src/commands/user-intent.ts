@@ -855,6 +855,11 @@ export function registerUserIntentCommand(program: Command): void {
 					// 用户打字回的话确认的是什么，由程序到转录里找它回答的那条 agent 消息，不听调用方转述。
 					let repliedToAssistantMessage: { messageId: string; text: string } | null = null;
 					if (utterance.kind !== "option_answer") {
+						if (utterance.agent === "browser")
+							throw new UserIntentRecordsError(
+								"browser_confirmation_unavailable",
+								"浏览器输入没有原生对话中的上一条提问，不能用作该项确认。",
+							);
 						// 经宿主的读取器读（Codex 的转录可能已压缩或搬走）。读不到要明说，不能报成「那条消息里没有这个引用」。
 						const read = await host.readTranscript({
 							workspaceId: utterance.kanbanTask?.workspaceId ?? null,
