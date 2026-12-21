@@ -30,6 +30,8 @@ export async function withCodexAppServerRequestConnection<T>(
 		codexSqliteHomeDirectoryPath?: string;
 		codexConversationStorageNativeSessionId?: string;
 		experimentalApi?: boolean;
+		onNotification?: (method: string, params: unknown) => void;
+		onConnectionClosed?: () => void;
 		resolvePreferredBinary?: boolean;
 	},
 	operation: (connection: CodexAppServerRequestPort) => Promise<T>,
@@ -50,7 +52,7 @@ export async function withCodexAppServerRequestConnection<T>(
 				operation,
 			),
 		);
-	// 这是本次操作自己的 stdio 子进程，不连接或停止共享 daemon。它只读取/分支原生历史，绝不 turn/start。
+	// 只管理本次操作的 stdio 子进程，不连接或停止共享 daemon。
 	const sqliteHome = input.codexSqliteHomeDirectoryPath ?? home;
 	const callerEnvironment = input.environment ?? process.env;
 	const environment = {
@@ -95,6 +97,7 @@ export async function withCodexAppServerRequestConnection<T>(
 	let sequence = 0;
 	let closed = false;
 	const rejectPending = (error: Error) => {
+		if (!closed) input.onConnectionClosed?.();
 		closed = true;
 		for (const entry of pending.values()) {
 			clearTimeout(entry.timer);
@@ -129,7 +132,15 @@ export async function withCodexAppServerRequestConnection<T>(
 			rejectInvalidResponseFrame(line);
 			return;
 		}
-		if (typeof parsed !== "object" || parsed === null || !("id" in parsed) || typeof parsed.id !== "number") return;
+		if (typeof parsed !== "object" || parsed === null) return;
+		if (input.onNotification && "method" in parsed && typeof parsed.method === "string") {
+			if ("id" in parsed) {
+				rejectPending(new Error("只读查卡拒绝原生交互请求。"));
+				child.kill();
+			} else input.onNotification(parsed.method, "params" in parsed ? parsed.params : undefined);
+			return;
+		}
+		if (!("id" in parsed) || typeof parsed.id !== "number") return;
 		const entry = pending.get(parsed.id);
 		if (!entry) return;
 		const response = responseSchema.safeParse(parsed);

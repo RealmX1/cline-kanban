@@ -234,6 +234,7 @@ import { recordTaskEditorCreationExplicitStop } from "../task-editor-creation/ta
 import { handleTaskFileDownloadHttpRequest } from "../task-file-downloads/task-file-download-http-handler";
 import { closeDefaultTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
 import { collectTaskIndexingMaterials } from "../task-indexing-support/collect-task-indexing-materials";
+import { createHotTaskLookup } from "../task-indexing-support/hot-task-lookup";
 import { readTaskSessionIntentMaterial } from "../task-indexing-support/read-task-session-intent-material";
 import { executeTaskAnalysisApi } from "../task-indexing-support/task-analysis-api-executor";
 import { createTaskIndexingSupportRuntimeService } from "../task-indexing-support/task-indexing-support-runtime-service";
@@ -2505,6 +2506,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		referenceAssertionWritePort: workUnitRelationAssertionWriteApi,
 	});
 	const taskLookupConversationApi = createTaskLookupConversationService({
+		hotLookup:
+			persistentLocalInstanceIdentity &&
+			process.env.KANBAN_HOT_LOOKUP_INSTANCE_ID === persistentLocalInstanceIdentity.persistentKanbanInstanceId
+				? createHotTaskLookup()
+				: undefined,
 		storageDirectoryPath: join(getRuntimeHomePath(), "task-lookup-conversations"),
 		runtimeProcessInstanceId: runtimeProcessInstanceHeartbeat.runtimeProcessInstanceId,
 		readRuntimeOwnerLiveness: readRuntimeProcessInstanceLiveness,

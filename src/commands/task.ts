@@ -148,6 +148,7 @@ import {
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
 import { registerTaskFileCommands } from "./task-file";
 import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
+import { compactTaskLookupResult } from "./task-lookup-result";
 import { registerTaskMainSessionHandoverCommands } from "./task-main-session-handover";
 import { registerTaskPeerClaimCommands } from "./task-peer-claim";
 import { registerTaskRvfHistoryCommand } from "./task-rvf-history";
@@ -3237,7 +3238,10 @@ async function runTaskCommand(handler: () => Promise<JsonRecord>): Promise<void>
 
 export function registerTaskCommand(program: Command): void {
 	let unpaired: UnpairedMessage | undefined;
-	const task = program.command("task").alias("tasks").description("Manage Kanban board tasks from the CLI.");
+	const task = program
+		.command("task")
+		.alias("tasks")
+		.description("管理看板任务。按意图找旧卡优先用 task lookup 「描述」。");
 	task
 		.option("--instance <name|id>", "把命令指向另一个已配对实例（显示名或持久实例 ID）；须同时给出 --project。")
 		.option("--project <workspaceId>", "所属实例上的项目 ID；只与 --instance 一起使用。")
@@ -3273,6 +3277,55 @@ export function registerTaskCommand(program: Command): void {
 		getActivePeerInstanceTaskTarget()
 			? (await resolveRuntimeWorkspaceRequestTarget(projectPath, process.cwd())).workspaceId
 			: resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd()));
+	task
+		.command("lookup")
+		.description(
+			"按意图找旧卡，返回前五张卡的链接、匹配理由、证据和覆盖缺口。查历史细节再用 conversation-session inspect-history。",
+		)
+		.argument("<question>", "自然语言问题")
+		.option("--hot", "试用本机热索引单轮分身，未连接时回退常规查卡并说明。")
+		.option("--project-path <path>", "已登记的上下文项目路径，默认取当前任务或所在项目。")
+		.action((question: string, options: { hot?: boolean; projectPath?: string }) =>
+			runTaskCommand(async () => {
+				if (!question.trim()) throw new Error("需要非空的查卡问题。");
+				const { workspaceId: contextWorkspaceId } = await resolveRuntimeWorkspace(
+					options.projectPath ?? process.env.KANBAN_PROJECT_PATH,
+					process.cwd(),
+				);
+				const api = createRuntimeTrpcClient(contextWorkspaceId).support;
+				const { conversationId } = await api.createTaskLookupConversation.mutate({
+					contextWorkspaceId,
+					scope: { projectIds: [], columnIds: [] },
+				});
+				const requestId = randomUUID();
+				let conversation = await api.submitTaskLookupTurn.mutate({
+					conversationId,
+					requestId,
+					questionText: question,
+					...(options.hot ? { hotIndex: true as const } : {}),
+				});
+				const deadline = Date.now() + Math.max(0, resolveCliHardTimeoutMs() - process.uptime() * 1000 - 3000);
+				while (true) {
+					const turn = conversation.turns.find((entry) => entry.requestId === requestId);
+					if (!turn) throw new Error("查卡轮次缺失。");
+					if (turn.status !== "running") {
+						const result = turn.result;
+						if (!result || turn.status !== "completed")
+							return { ok: false, conversationId, status: turn.status, error: turn.errorMessage };
+						return compactTaskLookupResult(conversationId, result);
+					}
+					if (Date.now() >= deadline)
+						return {
+							ok: false,
+							status: "running",
+							conversationId,
+							error: "查卡仍在运行，可在网页查卡会话中查看。",
+						};
+					await new Promise((resolve) => setTimeout(resolve, 1000));
+					conversation = await api.getTaskLookupConversation.query({ conversationId });
+				}
+			}),
+		);
 	registerTaskVisualizationCommand(task);
 	registerTaskExternalWorkflowCommands(task, {
 		resolveWorkspace: async (projectPath) =>

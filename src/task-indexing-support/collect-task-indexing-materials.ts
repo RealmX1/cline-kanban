@@ -5,11 +5,16 @@ import {
 	readBoundedJsonLines,
 } from "../agent-session-history/bounded-agent-transcript-reader";
 import { resolveClaudeTranscriptFileForAgentNativeConversationSession } from "../agent-session-history/claude-transcript-file-location-for-resume";
+import { resolveAggregatedTaskConversationActivityObservation } from "../core/agent-conversation-activity-observation";
 import { resolveAgentCurrentWorkPhaseGoalForDisplay } from "../core/agent-current-work-phase-goal";
 import { resolveAgentWorkProgressEntriesForDisplay } from "../core/agent-work-progress";
 import type { RuntimeBoardCard, RuntimeBoardData, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import type { TaskIndexingMaterial, TaskSessionIntentMaterial } from "../core/task-indexing-support-contract";
-import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import {
+	doesConversationSessionBelongToTask,
+	resolveMainTaskConversationSessionId,
+} from "../core/task-main-conversation-session-binding";
 import { deriveProjectDisplayNameFromRepoPath } from "../projects/project-display-name";
 import {
 	listWorkspaceIndexEntries,
@@ -109,6 +114,13 @@ export async function collectTaskIndexingMaterials(input: {
 					// 空占位摘要不覆盖已持久的真实材料。
 					if (summary.startedAt !== null || !summaries.has(summary.taskId)) summaries.set(summary.taskId, summary);
 				}
+				const activity = new Map<string, number>();
+				for (const session of summaries.values()) {
+					const owner = session.taskConversationSessionMetadata?.workspaceTaskId ?? session.taskId;
+					if (!doesConversationSessionBelongToTask(session, owner)) continue;
+					const time = resolveAggregatedTaskConversationActivityObservation(session)?.observation.observedAtMs;
+					if (time) activity.set(owner, Math.max(activity.get(owner) ?? 0, time));
+				}
 				const materials: TaskIndexingMaterial[] = [];
 				for (const column of board.columns)
 					for (const card of column.cards) {
@@ -168,6 +180,10 @@ export async function collectTaskIndexingMaterials(input: {
 							projectName: deriveProjectDisplayNameFromRepoPath(project.repoPath),
 							title: card.title ?? "",
 							prompt: card.prompt,
+							lastActivityAt: Math.max(card.updatedAt, activity.get(card.id) ?? 0),
+							sessionId: resolveMainTaskConversationSessionId(card),
+							nativeSessionId: summary?.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
+							movedOut: isTaskCardMovedOutToPeerInstance(card),
 							...(intent ? { sessionIntent: intent.sessionIntent } : {}),
 							taskDescription: card.taskDescription,
 							latestTaskProgressSummaryText: progress

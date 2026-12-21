@@ -30,6 +30,7 @@ import {
 	getThisRuntimeProcessInstanceId,
 	readRuntimeProcessInstanceLiveness,
 } from "../state/runtime-process-instance-heartbeat-registry";
+import type { createHotTaskLookup } from "./hot-task-lookup";
 import {
 	classifyStatelessAgentFailureReason,
 	StatelessTaskIndexingAgentExecutionError,
@@ -76,6 +77,7 @@ const recallSchema = z.object({
 });
 
 export interface TaskLookupConversationDependencies {
+	hotLookup?: ReturnType<typeof createHotTaskLookup>;
 	storageDirectoryPath: string;
 	runtimeProcessInstanceId?: string;
 	readRuntimeOwnerLiveness?: (runtimeProcessInstanceId: string) => Promise<"live" | "dead" | "unknown">;
@@ -101,6 +103,31 @@ const identityKey = (reference: TaskIndexingMaterial["taskReference"]) =>
 const inScope = (material: TaskIndexingMaterial, scope: TaskLookupScope) =>
 	(scope.projectIds.length === 0 || scope.projectIds.includes(material.taskReference.workspaceId)) &&
 	(scope.columnIds.length === 0 || scope.columnIds.includes(material.columnId));
+
+// 只把能在本轮读取的会话或概况中定位的文本作为引文，模型解释留在匹配理由里。
+function verifiedCandidateQuotes(material: TaskIndexingMaterial, quotes: string[]) {
+	const intent = material.sessionIntent;
+	const sources = [
+		["标题", material.title],
+		["简介（作者未核）", material.taskDescription],
+		["进展", material.latestTaskProgressSummaryText],
+	] as const;
+	const verified = new Set<string>();
+	for (const text of quotes) {
+		const quote = text.trim();
+		if (!quote) continue;
+		const message = intent?.messages.find((item) => item.text.includes(quote));
+		if (intent && message) {
+			verified.add(
+				`会话意图摘录 ${intent.taskConversationSessionId} / ${message.sourceMessageId} · 投影偏移 ${message.text.indexOf(quote)} · ${quote.slice(0, 160)}`,
+			);
+			continue;
+		}
+		const source = sources.find(([, value]) => value?.includes(quote));
+		if (source?.[1]) verified.add(`${source[0]} · 偏移 ${source[1].indexOf(quote)} · ${quote.slice(0, 160)}`);
+	}
+	return [...verified];
+}
 
 export function createTaskLookupConversationService(deps: TaskLookupConversationDependencies) {
 	const runtimeProcessInstanceId = deps.runtimeProcessInstanceId ?? getThisRuntimeProcessInstanceId();
@@ -377,8 +404,51 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				deps.collectMaterials(conversation.contextWorkspaceId, { includeRecapSources: false }),
 			);
 			controller.signal.throwIfAborted();
-			const eligible = collected.materials.filter((material) => inScope(material, turn.scope));
+			const eligible = collected.materials.filter(
+				(material) =>
+					!material.movedOut &&
+					material.taskReference.taskIncarnationCreatedAtEpochMs <= turn.startedAt &&
+					inScope(material, turn.scope),
+			);
 			await setPhase("preparing_context");
+			const hotLookup = deps.hotLookup;
+			if (turn.hotIndex && hotLookup) {
+				await setPhase("recalling_candidates");
+				const { result, execution } = await cancellable(() =>
+					hotLookup.query(
+						eligible,
+						turn.questionText,
+						controller.signal,
+						(refs) =>
+							deps.collectMaterials(conversation.contextWorkspaceId, {
+								includeRecapSources: false,
+								sessionIntentTaskReferences: refs,
+								abortSignal: controller.signal,
+							}),
+						turn.startedAt,
+					),
+				);
+				result.contextCompleteness.push(...collected.missingContextParts);
+				await setPhase("saving_result");
+				await updateTurn((current) => {
+					controller.signal.throwIfAborted();
+					current.executions.push(execution);
+					current.result = result;
+					appendTaskLookupExecutionActivities(current, [
+						{
+							occurredAtEpochMs: Date.now(),
+							phase,
+							eventKind: "query_completed",
+							message: "热索引查询结果已保存",
+						},
+					]);
+					current.status = "completed";
+					current.phase = "finished";
+					current.finishedAt = Date.now();
+					delete current.executionOwnershipWarning;
+				});
+				return;
+			}
 			const settings = await cancellable(() => deps.getExecutorSettings(conversation.contextWorkspaceId));
 			await updateTurn((current) => {
 				if ("agentId" in settings) current.executorSettings = settings;
@@ -856,6 +926,9 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					if (!original) continue;
 					enrichedTaskKeys.add(key);
 					if (
+						material.movedOut ||
+						original.sessionId !== material.sessionId ||
+						original.nativeSessionId !== material.nativeSessionId ||
 						original.title !== material.title ||
 						original.columnId !== material.columnId ||
 						original.taskDescription !== material.taskDescription ||
@@ -1072,6 +1145,16 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				if (
 					!original ||
 					!current ||
+					current.movedOut ||
+					current.taskReference.taskIncarnationCreatedAtEpochMs > turn.startedAt ||
+					original.sessionId !== current.sessionId ||
+					original.nativeSessionId !== current.nativeSessionId ||
+					(current.nativeSessionId !== undefined &&
+						original.sessionIntent &&
+						original.sessionIntent.nativeSessionId !== current.nativeSessionId) ||
+					(current.sessionId &&
+						original.sessionIntent &&
+						original.sessionIntent.taskConversationSessionId !== current.sessionId) ||
 					!inScope(current, turn.scope) ||
 					original.title !== current.title ||
 					original.taskDescription !== current.taskDescription ||
@@ -1081,7 +1164,18 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					throw new Error("候选不存在、超出范围或概况已在检索期间变化，请重新查询。");
 				if (seen.has(key)) throw new Error("模型返回了重复候选，未采用结果。");
 				seen.add(key);
-				return { ...candidate, projectName: current.projectName, title: current.title, columnId: current.columnId };
+				const evidence = verifiedCandidateQuotes(original, candidate.evidence);
+				return {
+					...candidate,
+					evidence,
+					limitations: evidence.length
+						? candidate.limitations
+						: ["未核到逐字引文，请下探会话。", ...candidate.limitations.slice(0, 19)],
+					sessionId: current.sessionId ?? original.sessionIntent?.taskConversationSessionId,
+					projectName: current.projectName,
+					title: current.title,
+					columnId: current.columnId,
+				};
 			});
 			await setPhase("saving_result");
 			await updateTurn((current) => {
@@ -1094,7 +1188,9 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				current.phase = "finished";
 				current.finishedAt = Date.now();
 				current.result = {
-					answerText: answer.answerText,
+					answerText: turn.hotIndex
+						? `本机未连接热索引，已回退至本机常规查卡。\n${answer.answerText.slice(0, 19900)}`
+						: answer.answerText,
 					candidates,
 					contextAsOf: context.asOf,
 					contextCompleteness: context.contextCompleteness,
@@ -1229,6 +1325,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					if (existing) {
 						if (
 							existing.questionText !== input.questionText ||
+							existing.hotIndex !== input.hotIndex ||
 							JSON.stringify(existing.questionImages ?? []) !== JSON.stringify(input.questionImages) ||
 							(input.scope && JSON.stringify(existing.scope) !== JSON.stringify(input.scope))
 						)
@@ -1244,6 +1341,16 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						unowned.finishedAt = Date.now();
 						unowned.errorMessage = "旧轮缺少执行归属，用户已显式结束旧轮并重新提问。";
 					}
+					if (input.hotIndex) {
+						const scope = input.scope ?? current.scope;
+						if (
+							input.questionImages.length ||
+							scope.projectIds.length ||
+							scope.columnIds.length ||
+							current.turns.some((entry) => !entry.hotIndex || entry.status === "completed")
+						)
+							throw new Error("热索引只支持新会话的全项目、全部列纯文本单问。");
+					}
 					if (current.turns.some((turn) => turn.status === "running"))
 						throw new Error("本会话已有正在执行的查询。");
 					newTurnId = randomUUID();
@@ -1253,6 +1360,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						turnId: newTurnId,
 						requestId: input.requestId,
 						questionText: input.questionText,
+						...(input.hotIndex ? { hotIndex: input.hotIndex } : {}),
 						questionImages: input.questionImages,
 						scope: current.scope,
 						status: "running",
@@ -1326,6 +1434,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 			await Promise.allSettled([...pendingConversationWrites]);
 			for (const run of activeRuns.values()) run.controller.abort();
 			await service.waitForIdle();
+			await deps.hotLookup?.close();
 		},
 	};
 	return service;
