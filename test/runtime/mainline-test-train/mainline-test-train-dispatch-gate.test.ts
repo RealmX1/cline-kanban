@@ -24,7 +24,9 @@ import type {
 	MainlineTrainRunRecord,
 	PlatformGreenWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { pendingBatchSince } from "../../../src/mainline-test-train/train-supervision";
 import { WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME } from "../../../src/state/workspace-state-snapshot-storage";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import {
 	ALL_HOST_TEST_RESOURCE_POOLS,
 	type HostTestResourceGateActivitySnapshot,
@@ -727,6 +729,25 @@ describe("mainline-test-train-dispatch-gate", () => {
 	});
 
 	describe("evaluateMainlineTrainDispatchEligibility", () => {
+		const batchPolicy = { minimumEffectiveCommits: 5, maxWaitMinutes: 120 };
+
+		it("合并独有的净变化开始计时，旧观察不能覆盖新批次，绿线推进只保留未完成的提交", async () => {
+			const scope = {
+				gitCommonDirectory: createTempDir("git-clock-"),
+				stateRootDirectory: createTempDir("clock-"),
+				baseRef: "main",
+				platformKey: "darwin-arm64-node22",
+			};
+			const clock = (commits: string[], at: number, base: string | null) =>
+				pendingBatchSince(scope, commits, at, base, true);
+			expect(await clock([], 1, COMMIT_BASE)).toBe(1);
+			expect(await clock([COMMIT_HEAD], 5, COMMIT_BASE)).toBe(1);
+			await clock([], 2, null);
+			expect(await clock([COMMIT_HEAD], 6, COMMIT_RUN)).toBe(5);
+			await clock([], 7, null);
+			expect(await clock([COMMIT_HEAD], 9, COMMIT_RUN)).toBe(9);
+		});
+
 		function makeDelta(overrides?: Partial<DeltaSinceLastTrainMeasurement>): DeltaSinceLastTrainMeasurement {
 			return {
 				targetCommitSha: COMMIT_HEAD,
@@ -778,7 +799,81 @@ describe("mainline-test-train-dispatch-gate", () => {
 			};
 		}
 
-		it("微增量发车、纯文档跳过，且不触发活跃任务统计与 1.5s CPU 采样", async () => {
+		it("合并带入的有效提交逐个计数，等待从首次观察主线有效改动开始，满五次或两小时即可发车", async () => {
+			const fixture = createIsolatedGitTestWorkspaceFixture();
+			const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo", initialBranchName: "main" });
+			const landedAt = Date.parse("2026-12-14T12:00:00Z");
+			const atMinute = (offset: number) => landedAt + offset * 60_000;
+			const commit = (message: string, offset: number) =>
+				repo.commitAllRepositoryFilesAtDate({
+					message,
+					authorAndCommitterIsoDate: new Date(atMinute(offset)).toISOString(),
+				});
+			const changeCode = (value: number, offset: number) => {
+				writeFileSync(join(repo.repositoryPath, "feature.ts"), `export const value = ${value};\n`);
+				return commit(`change ${value}`, offset);
+			};
+			const base = changeCode(0, -720);
+			repo.runGit(["checkout", "-b", "topic"]);
+			changeCode(1, -360);
+			changeCode(2, -350);
+			changeCode(3, -340);
+			repo.runGit(["commit", "--allow-empty", "-m", "empty"]);
+			repo.runGit(["checkout", "main"]);
+			mkdirSync(join(repo.repositoryPath, "docs"));
+			writeFileSync(join(repo.repositoryPath, "docs", "guide.md"), "Guide\n");
+			const docsOnly = commit("docs only", -180);
+			repo.runGit(["merge", "--no-ff", "--no-commit", "topic"]);
+			const merged = commit("merge topic", -150);
+			const fourth = changeCode(4, 30);
+
+			const scope = {
+				gitCommonDirectory: join(repo.repositoryPath, ".git"),
+				stateRootDirectory: createTempDir("batch-"),
+				baseRef: "main",
+				platformKey: "darwin-arm64-node22",
+			};
+			const evaluate = (targetCommitSha: string, minutes: number, record = true) =>
+				evaluateMainlineTrainDispatchEligibility({
+					repositoryPath: repo.repositoryPath,
+					targetCommitSha,
+					watermark: makeWatermark({ lastGreenCommitSha: base }),
+					latestRun: null,
+					policy: TEST_POLICY,
+					idlePolicy: batchPolicy,
+					nowMs: atMinute(minutes),
+					batchClock: (commits, now, baseline) => pendingBatchSince(scope, commits, now, baseline, record),
+				});
+			expect(await evaluate(docsOnly, 0)).toMatchObject({
+				eligible: false,
+				deferReason: "docs_only_delta",
+				delta: { pendingCommitShas: [], pendingSinceMs: null },
+			});
+			expect(await evaluate(merged, -145, false)).toMatchObject({ eligible: false });
+			expect(await evaluate(merged, 0)).toMatchObject({
+				eligible: false,
+				delta: { pendingSinceMs: landedAt, effectiveCommitCount: 3 },
+			});
+			expect(await evaluate(fourth, 119)).toMatchObject({
+				eligible: false,
+				triggerDeferOutcome: "deferred_minimal_delta",
+				deferReason: "minimal_delta",
+				deltaEvaluationReason: "insufficient_effective_commits",
+				delta: { firstParentCommitCount: 3, effectiveCommitCount: 4, pendingSinceMs: landedAt },
+			});
+			expect(await evaluate(fourth, 120, false)).toMatchObject({
+				eligible: true,
+				deltaEvaluationReason: "max_wait_elapsed",
+			});
+			const fifth = changeCode(5, 60);
+			expect(await evaluate(fifth, 60)).toMatchObject({
+				eligible: true,
+				deltaEvaluationReason: "sufficient_delta",
+				delta: { effectiveCommitCount: 5 },
+			});
+		});
+
+		it("旧策略未指定提交数时一次有效改动即可发车，纯文档跳过，均不采样宿主负载", async () => {
 			let runningTasksCalled = 0;
 			let hostSampleCalled = 0;
 
@@ -816,17 +911,21 @@ describe("mainline-test-train-dispatch-gate", () => {
 			expect(runningTasksCalled).toBe(0);
 			expect(hostSampleCalled).toBe(0);
 
-			// 2) 非高风险微增量（1 commit, 2 files, 39 lines 均低于阈值）
+			// 2) 旧策略维持一次有效提交即可发车。
 			const minimalRes = await evaluateMainlineTrainDispatchEligibility({
 				repositoryPath: "/tmp/repo",
 				targetCommitSha: COMMIT_HEAD,
 				watermark: makeWatermark(),
 				latestRun: null,
 				policy: TEST_POLICY,
+				idlePolicy: { enabled: true },
+				nowMs: Date.parse("2026-12-14T00:05:00Z"),
 				deps: {
 					measureDelta: () =>
 						makeDelta({
 							firstParentCommitCount: 1,
+							effectiveCommitCount: 1,
+							pendingSinceMs: Date.parse("2026-12-14T00:04:00Z"),
 							changedFileCount: 2,
 							codeChangedFileCount: 2,
 							totalChangedLines: 39,
@@ -849,7 +948,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 			expect(hostSampleCalled).toBe(0);
 		});
 
-		it("高风险路径、冷启动、祖先断裂、同提交环境漂移以及满足单阈值（>=40行）均突破微增量限制并在闲时放行", async () => {
+		it("高风险路径、红灯恢复、冷启动、祖先断裂及环境漂移可提前发车", async () => {
 			const cases: Array<{ name: string; delta: DeltaSinceLastTrainMeasurement; expectedReason: string }> = [
 				{
 					name: "高风险 1 行改动",
@@ -900,14 +999,9 @@ describe("mainline-test-train-dispatch-gate", () => {
 					expectedReason: "environment_or_receipt_drift",
 				},
 				{
-					name: "单提交 40 行代码改动达标",
-					delta: makeDelta({
-						firstParentCommitCount: 1,
-						changedFileCount: 1,
-						codeChangedFileCount: 1,
-						codeChangedLines: 40,
-					}),
-					expectedReason: "sufficient_delta",
+					name: "红灯恢复",
+					delta: makeDelta({ firstParentCommitCount: 1, recoveryFromFailedLatestRun: true }),
+					expectedReason: "recovery_from_failed_latest_run",
 				},
 			];
 
@@ -918,8 +1012,14 @@ describe("mainline-test-train-dispatch-gate", () => {
 					watermark: testCase.delta.isColdStart ? null : makeWatermark(),
 					latestRun: null,
 					policy: TEST_POLICY,
+					idlePolicy: batchPolicy,
+					nowMs: Date.parse("2026-12-14T00:05:00Z"),
 					deps: {
-						measureDelta: () => testCase.delta,
+						measureDelta: () => ({
+							...testCase.delta,
+							effectiveCommitCount: testCase.delta.firstParentCommitCount,
+							pendingSinceMs: testCase.delta.firstParentCommitCount ? Date.parse("2026-12-14T00:04:00Z") : null,
+						}),
 						observeRunningTasks: async () => makeRunning(2),
 						sampleHostIdle: async () => makeIdleHost(),
 					},
