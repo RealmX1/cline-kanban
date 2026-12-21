@@ -19,7 +19,8 @@ const hasWorkingLocalStorage = (): boolean => {
 	}
 };
 
-if (!hasWorkingLocalStorage()) {
+// Pure logic suites opt into Node and must not inherit jsdom polyfills.
+if (typeof window !== "undefined" && !hasWorkingLocalStorage()) {
 	const store = new Map<string, string>();
 	const storage: Storage = {
 		getItem: (key: string) => store.get(key) ?? null,
@@ -60,11 +61,13 @@ class MockIntersectionObserver implements IntersectionObserver {
 	unobserve(_target: Element): void {}
 }
 
-Object.defineProperty(globalThis, "IntersectionObserver", {
-	writable: true,
-	configurable: true,
-	value: MockIntersectionObserver,
-});
+if (typeof window !== "undefined") {
+	Object.defineProperty(globalThis, "IntersectionObserver", {
+		writable: true,
+		configurable: true,
+		value: MockIntersectionObserver,
+	});
+}
 
 // jsdom does not implement Element.scrollIntoView. Components that keep a keyboard-highlighted
 // row in view call it unconditionally (it always exists in real browsers), and an unhandled

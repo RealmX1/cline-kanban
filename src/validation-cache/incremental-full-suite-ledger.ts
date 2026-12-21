@@ -561,14 +561,18 @@ export async function archiveIncrementalLedgerRounds(options: {
 
 /**
  * 按项目类型将待跑文件切分为独立完成的确定性子批次（不依赖自定义 reporter 或 SIGTERM 抢写）：
- * - precommit-safe 仅 2–3 分钟不切分；
+ * - precommit-safe 不切分，集成套件有历史耗时时优先分散慢文件；
  * - runtime-integration-serial 按 10 文件分批，单批约 4–5 分钟；
  * - runtime-integration-parallel 超过 24 文件时按 24 文件分批。
  */
 export function splitFilesIntoDeterministicSubBatches(
 	project: IncrementalTestProject,
 	files: readonly string[],
-	options?: { serialBatchSize?: number; parallelBatchSize?: number },
+	options?: {
+		serialBatchSize?: number;
+		parallelBatchSize?: number;
+		history?: Readonly<Record<string, Pick<IncrementalTestFileRecord, "durationMs" | "project">>>;
+	},
 ): string[][] {
 	const sorted = [...new Set(files.map(normalizeRepoRelativePath).filter(Boolean))].sort();
 	if (sorted.length === 0) return [];
@@ -578,6 +582,24 @@ export function splitFilesIntoDeterministicSubBatches(
 			? Math.max(1, options?.serialBatchSize ?? INCREMENTAL_SERIAL_SUB_BATCH_SIZE)
 			: Math.max(1, options?.parallelBatchSize ?? INCREMENTAL_PARALLEL_SUB_BATCH_SIZE);
 	if (sorted.length <= batchSize) return [sorted];
+	const weight = (file: string) => {
+		const record = options?.history?.[file];
+		return record?.project === project ? record.durationMs : 0;
+	};
+	if (sorted.some((file) => weight(file) > 0)) {
+		const bins = Array.from({ length: Math.ceil(sorted.length / batchSize) }, () => ({
+			total: 0,
+			files: [] as string[],
+		}));
+		for (const file of sorted.sort((a, b) => weight(b) - weight(a))) {
+			const bin = bins
+				.filter((b) => b.files.length < batchSize)
+				.reduce((a, b) => (b.total < a.total || (b.total === a.total && b.files.length < a.files.length) ? b : a));
+			bin.files.push(file);
+			bin.total += weight(file);
+		}
+		return bins.map((b) => b.files.sort());
+	}
 	const batches: string[][] = [];
 	for (let index = 0; index < sorted.length; index += batchSize) {
 		batches.push(sorted.slice(index, index + batchSize));

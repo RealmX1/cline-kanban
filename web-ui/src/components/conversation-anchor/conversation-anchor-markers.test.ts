@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
 	CONVERSATION_ANCHOR_CHIP_LIMIT_PER_MESSAGE,

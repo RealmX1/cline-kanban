@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import * as fileSystemPromises from "node:fs/promises";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,12 +39,13 @@ import {
 	WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME,
 } from "../../src/state/workspace-state-snapshot-storage";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
-import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+
+vi.mock("node:fs/promises", async (importOriginal) => ({ ...(await importOriginal<typeof fileSystemPromises>()) }));
 
 const childProcesses = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 let fixture: ReturnType<typeof createIsolatedGitTestWorkspaceFixture>;
@@ -765,8 +767,10 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 		});
 	});
 
-	it("重试预算耗尽后不重复写入，文件系统条件恢复后自动接续", async (context) => {
+	it("重试预算耗尽后不重复写入，文件系统条件恢复后自动接续", async () => {
 		await saveInitialSnapshot();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+		const conditionObservation = vi.spyOn(globalThis, "setInterval");
 		let projectionMaySucceed = false;
 		let projectionWriteAttempts = 0;
 		const writeText = lockedFileSystem.writeTextFileAtomic.bind(lockedFileSystem);
@@ -782,36 +786,35 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			value: null,
 		}));
 		await mutateWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, mutation);
-		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-			context,
-			{
-				waitedForDescription: "三次有界投影重试耗尽",
-				softDeadlineMsExpectedOnUncontendedHost: 25_000,
-				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 45_000,
+		// 每次重试都要先完成真实的持锁读写，等到观察器注册才算预算耗尽。
+		await vi.waitFor(
+			async () => {
+				await vi.advanceTimersByTimeAsync(1_000);
+				expect(conditionObservation).toHaveBeenCalledWith(expect.any(Function), 15_000);
 			},
-			() => projectionWriteAttempts === 4,
+			{ timeout: 10_000, interval: 5 },
 		);
-		// 跨过一次条件观察窗口：没有新证据时只能观察，不能再次写入。
-		await new Promise((resolve) => setTimeout(resolve, 16_000));
+		expect(projectionWriteAttempts).toBe(4);
+		// 等本轮真实文件指纹读取结束，再跨过首次重试延迟，无变化时不应重新取锁写入。
+		const observation = vi.spyOn(fileSystemPromises, "stat");
+		const recoveryLock = vi.spyOn(lockedFileSystem, "withLock");
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(observation).toHaveBeenCalledWith(directoryPath, { bigint: true });
+		await Promise.allSettled(observation.mock.results.map(({ value }) => value));
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(recoveryLock).not.toHaveBeenCalled();
 		expect(projectionWriteAttempts).toBe(4);
 		projectionMaySucceed = true;
 		await chmod(directoryPath, 0o700);
-		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-			context,
-			{
-				waitedForDescription: "权限条件变化后自动完成日志投影",
-				softDeadlineMsExpectedOnUncontendedHost: 20_000,
-				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 40_000,
-			},
+		await vi.advanceTimersByTimeAsync(15_000);
+		await vi.waitFor(
 			async () => {
-				try {
-					await stat(join(directoryPath, "workspace-state-snapshot-commit.json"));
-					return false;
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-					throw error;
-				}
+				await vi.advanceTimersByTimeAsync(1_000);
+				await expect(stat(join(directoryPath, WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME))).rejects.toMatchObject({
+					code: "ENOENT",
+				});
 			},
+			{ timeout: 10_000, interval: 5 },
 		);
 		expect(projectionWriteAttempts).toBe(5);
 		expect(mutation).toHaveBeenCalledTimes(1);

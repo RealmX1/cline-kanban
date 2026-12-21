@@ -359,9 +359,8 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				await coordinator.close();
 				f.advanceRecoveryClock(15_000);
 				const resumed = f.create();
-				resumed.start();
-				await vi.waitFor(() => expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2));
-				await resumed.sweep();
+				await f.startAndWaitForRecovery(resumed);
+				expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2);
 				for (let page = 2; page < 12; page += 1) {
 					f.advanceRecoveryClock(14_999);
 					await resumed.sweep();
@@ -408,9 +407,8 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				await coordinator.close();
 				f.advanceRecoveryClock(15_000);
 				const resumed = f.create();
-				resumed.start();
-				await vi.waitFor(() => expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2));
-				await resumed.sweep();
+				await f.startAndWaitForRecovery(resumed);
+				expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2);
 				for (let retry = 0; retry < 10; retry += 1) {
 					f.advanceRecoveryClock(15_000);
 					await resumed.sweep();
@@ -698,6 +696,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			const changePath = join(f.scope.workspacePath, "last-turn-implementation.txt");
 			const checkpoint = (sessionId: string, turn: number, text: string) => {
 				writeFileSync(changePath, text);
+				assert(f.repository);
 				const commit = f.repository.commitAllRepositoryFilesAtDate({
 					message: `${sessionId} 第 ${turn} 轮`,
 					authorAndCommitterIsoDate: "2026-10-18T00:00:00Z",
@@ -775,14 +774,12 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				userTurnKind: "review",
 			});
 			const recovered = f.create();
-			recovered.start();
-			await vi.waitFor(() => expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1), { timeout: 15_000 });
-			await vi.waitFor(async () => {
-				await recovered.sweep();
-				expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-					"awaiting_user_message",
-				);
-			});
+			await f.startAndWaitForRecovery(recovered);
+			await recovered.sweep();
+			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
+			expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
+				"awaiting_user_message",
+			);
 		}));
 
 	it("忙碌时取消不会启动 Codex，原主会话保持绑定", async () =>
