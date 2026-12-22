@@ -173,7 +173,7 @@ export const taskLookupOnceOutputSchema = z.discriminatedUnion("ok", [
 			"查卡模型认证不可用。",
 			"查卡已取消。",
 			"查卡请求超时。",
-			"查卡结果不可用。",
+			"提问含不可转发的状态信息，请仅描述要找的任务。",
 		]),
 	}),
 ]);

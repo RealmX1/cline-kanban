@@ -3,7 +3,7 @@ import pLimit from "p-limit";
 import { isTaskLookupTextSafeForAgent } from "../core/quota-blind-prompt-egress-firewall";
 import type { TaskIndexingMaterial } from "../core/task-indexing-support-contract";
 import type { TaskLookupTurn } from "../core/task-lookup-conversation-contract";
-import { HOT_LOOKUP_MODEL, startHotLookupCodex } from "./hot-task-lookup-codex";
+import { HOT_LOOKUP_MODEL, HotLookupFailure, startHotLookupCodex } from "./hot-task-lookup-codex";
 
 type Material = TaskIndexingMaterial;
 type Host = Pick<Awaited<ReturnType<typeof startHotLookupCodex>>, "ask" | "inject" | "close"> & {
@@ -28,13 +28,19 @@ function terms(text: string) {
 }
 
 // 只把可能混淆的冷标题给分身作范围判定，不发送冷卡正文或可返回的引用键。
-function lookupBoundary(materials: Material[], cards: Map<string, Material>, question: string, askedAt: number) {
+function lookupBoundary(
+	materials: Material[],
+	hidden: Set<Material>,
+	cards: Map<string, Material>,
+	question: string,
+	askedAt: number,
+) {
 	const query = terms(question);
 	// 只有以卡号本身为目标的短问才强制拒答，复杂问题中它可以是后续任务的线索。
 	const requestedId = question
 		.trim()
 		.match(
-			/^(?:(?:请|帮我)?(?:查找|查询|查|打开|找|看|find|show|get)?\s*(?:任务|卡片|卡|task)?\s*)#?([a-z0-9]{3,})[？?。!！]?$/iu,
+			/^(?:(?:请|帮我)?(?:查找|查询|查|打开|找|看|find|show|get)?\s*(?:任务(?:号|卡)?|卡片|卡号|卡|task)?\s*)#?([a-z0-9]{3,})[？?。!！]?$/iu,
 		)?.[1]
 		?.toLowerCase();
 	const frequency = new Map<string, number>();
@@ -49,10 +55,12 @@ function lookupBoundary(materials: Material[], cards: Map<string, Material>, que
 	}
 	const weight = (word: string) => 1 / (frequency.get(word) ?? 1);
 	const hints = cold
+		.filter(({ m }) => !hidden.has(m))
 		.map((item) => ({ ...item, score: item.exact ? Infinity : item.common.reduce((s, w) => s + weight(w), 0) }))
 		.sort((a, b) => b.score - a.score)
 		.slice(0, 16);
 	return {
+		exactHidden: cold.some(({ m }) => hidden.has(m) && m.taskReference.taskId.toLowerCase() === requestedId),
 		exactOutside:
 			Boolean(requestedId) &&
 			cold.some(({ m }) => m.taskReference.taskId.toLowerCase() === requestedId) &&
@@ -125,31 +133,36 @@ export function createHotTaskLookup(start: (signal: AbortSignal) => Promise<Host
 			serial(async () => {
 				const signal = AbortSignal.any([caller, shutdown.signal]);
 				signal.throwIfAborted();
+				if (!isTaskLookupTextSafeForAgent(question))
+					throw new HotLookupFailure("提问含不可转发的状态信息，请仅描述要找的任务。");
 				const asOf = Date.now();
 				const snapshotMaterials = await readMaterials();
 				signal.throwIfAborted();
-				const materials = snapshotMaterials.filter((m) =>
-					isTaskLookupTextSafeForAgent(
-						[
-							m.taskReference.workspaceId,
-							m.taskReference.taskId,
-							m.title,
-							m.prompt,
-							m.taskDescription,
-							m.latestTaskProgressSummaryText,
-						].join("\n"),
+				const hidden = new Set(
+					snapshotMaterials.filter(
+						(m) =>
+							![
+								m.taskReference.workspaceId,
+								m.taskReference.taskId,
+								m.title,
+								m.prompt,
+								m.taskDescription,
+								m.latestTaskProgressSummaryText,
+							].every((field) => !field || isTaskLookupTextSafeForAgent(field)),
 					),
 				);
-				const gaps: string[] = materials.length === snapshotMaterials.length ? [] : ["部分卡片未纳入本次查询。"];
-				if (!isTaskLookupTextSafeForAgent(question)) throw new Error("查卡问题不可用。");
+				const materials = snapshotMaterials.filter((m) => !hidden.has(m));
+				const gaps: string[] = hidden.size ? [`已排除 ${hidden.size} 张内容无法展示的卡。`] : [];
 				const { cards, lines } = hotLookupRows(materials);
-				const boundary = lookupBoundary(materials, cards, question, askedAt);
+				const boundary = lookupBoundary(snapshotMaterials, hidden, cards, question, askedAt);
 				const coverage = `热索引单轮查卡，仅覆盖本机 ${cards.size}/${snapshotMaterials.length} 张卡，不含其他实例、历史全文或前轮对话。`;
 				if (boundary.exactOutside || !cards.size)
 					return {
 						execution: null,
 						result: {
-							answerText: `没找到。目标不在热索引范围内。${coverage}`,
+							answerText: boundary.exactHidden
+								? `这张卡的内容无法展示。${coverage}`
+								: `没找到。目标不在热索引范围内。${coverage}`,
 							candidates: [],
 							contextAsOf: asOf,
 							contextCompleteness: [coverage, ...gaps],

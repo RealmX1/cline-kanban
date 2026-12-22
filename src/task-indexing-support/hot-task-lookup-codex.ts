@@ -151,6 +151,11 @@ export async function startHotLookupCodex(signal?: AbortSignal) {
 					ALL_PROXY: process.env.ALL_PROXY,
 					NO_PROXY: process.env.NO_PROXY,
 					SSL_CERT_FILE: process.env.SSL_CERT_FILE,
+					SSL_CERT_DIR: process.env.SSL_CERT_DIR,
+					http_proxy: process.env.http_proxy,
+					https_proxy: process.env.https_proxy,
+					all_proxy: process.env.all_proxy,
+					no_proxy: process.env.no_proxy,
 					LANG: "en_US.UTF-8",
 				},
 				argumentsBeforeSubcommand: [
@@ -224,7 +229,8 @@ export async function startHotLookupCodex(signal?: AbortSignal) {
 			ask: async (text: string, signal: AbortSignal): Promise<Reply> => {
 				signal.throwIfAborted();
 				let id: string | undefined, turnId: string | undefined;
-				let failed = false;
+				let discard = false;
+				let completed = false;
 				const deadline = AbortSignal.any([signal, AbortSignal.timeout(120000)]);
 				deadline.addEventListener("abort", invalidate, { once: true });
 				try {
@@ -309,6 +315,7 @@ export async function startHotLookupCodex(signal?: AbortSignal) {
 										answers.push(item.text);
 								}
 								if (method === "turn/completed") {
+									completed = true;
 									deadline.removeEventListener("abort", abort);
 									if (event.data.turn?.status !== "completed")
 										throw turnFailure(event.data.turn?.error?.codexErrorInfo);
@@ -327,17 +334,19 @@ export async function startHotLookupCodex(signal?: AbortSignal) {
 					});
 				} catch (error) {
 					notify = undefined;
-					failed = true;
-					if (id && turnId) await cleanup("turn/interrupt", { threadId: id, turnId });
+					const cancelled = signal.aborted;
+					const timedOut = deadline.aborted;
+					discard = !cancelled || !turnId;
+					if (!completed && id && turnId) await cleanup("turn/interrupt", { threadId: id, turnId });
 
-					if (signal.aborted) throw new HotLookupFailure("查卡已取消。");
-					if (deadline.aborted) throw new HotLookupFailure("查卡请求超时。");
+					if (cancelled) throw new HotLookupFailure("查卡已取消。");
+					if (timedOut) throw new HotLookupFailure("查卡请求超时。");
 					throw safeFailure(error);
 				} finally {
 					deadline.removeEventListener("abort", invalidate);
 					notify = undefined;
 					if (id) await cleanup("thread/unsubscribe", { threadId: id });
-					if (failed && (!signal.aborted || !turnId)) invalidate();
+					if (discard) invalidate();
 				}
 			},
 		};

@@ -42,6 +42,8 @@ beforeEach(async () => {
 	const command = join(root, "fixture.cjs");
 	vi.stubEnv("CODEX_HOME", root);
 	vi.stubEnv("HTTPS_PROXY", "http://proxy.invalid");
+	vi.stubEnv("http_proxy", "http://lower.invalid");
+	vi.stubEnv("SSL_CERT_DIR", "fixture-cert-dir");
 	vi.stubEnv("EXTRA_ENV_SHOULD_NOT_PASS", "fixture");
 	await writeFile(join(root, "auth.json"), "fixture");
 	await writeFile(
@@ -62,20 +64,22 @@ beforeEach(async () => {
   const fail=()=>send({id,error:{message:secret}});
   if(fs.existsSync(path.join(root,method.replace("/","-"))))return;
   if(method==="thread/start"){
-   if(!fs.lstatSync(auth).isSymbolicLink()||fs.realpathSync(auth)!==fs.realpathSync(path.join(root,"auth.json"))||process.env.HTTPS_PROXY!=="http://proxy.invalid"||process.env.EXTRA_ENV_SHOULD_NOT_PASS)return fail();
+   if(!fs.lstatSync(auth).isSymbolicLink()||fs.realpathSync(auth)!==fs.realpathSync(path.join(root,"auth.json"))||process.env.HTTPS_PROXY!=="http://proxy.invalid"||process.env.http_proxy!=="http://lower.invalid"||process.env.SSL_CERT_DIR!=="fixture-cert-dir"||process.env.EXTRA_ENV_SHOULD_NOT_PASS)return fail();
    record("owned="+process.env.CODEX_HOME);
    return reply({model,sandbox:{type:"readOnly"},thread:{id:"parent"}});
   }
   if(method==="thread/fork")return reply({model,sandbox:{type:"readOnly"},thread:{id:"child",forkedFromId:"parent"}});
   if(method==="thread/unsubscribe" && /cleanup|quota/.test(q))return fail();
+  if(method==="thread/unsubscribe" && q==="lateCancel")return setTimeout(()=>reply({}),250);
   if(method!=="turn/start")return reply({});
   q=JSON.parse(params.input[0].text).question;
   if(q==="rpc")return fail();
   reply({turn:{id:"one"}});
   const event=(method,extra)=>send({method,params:{threadId:"child",turnId:"one",...extra}});
   if(q==="wait")return;
-  if(q==="quota"||q==="auth")return event("turn/completed",{turn:{id:"one",status:"failed",error:{codexErrorInfo:q==="quota"?"usageLimitExceeded":"unauthorized",message:secret}}});
-  event("item/completed",{item:{type:q==="tool"?"commandExecution":"plan"}});
+  if(q==="quota"||q==="auth"||q==="lateCancel")return event("turn/completed",{turn:{id:"one",status:"failed",error:{codexErrorInfo:q==="quota"?"usageLimitExceeded":"unauthorized",message:secret}}});
+  if(q==="tool")return event("item/started",{item:{type:"commandExecution"}});
+  event("item/completed",{item:{type:"plan"}});
   event("item/completed",{item:{type:"contextCompaction"}});
   event("item/completed",{item:{type:"agentMessage",text:JSON.stringify({verdict:"not_found",matches:[]})}});
   event("turn/completed",{turn:{id:"one",status:"completed"}});
@@ -109,8 +113,18 @@ it.each([
 	await expect(query(q)).rejects.toMatchObject({ message });
 	const calls = await history();
 	expect(calls.filter((x) => x === "turn/start")).toHaveLength(1);
-	if (q !== "rpc") expect(calls.slice(-2)).toEqual(["turn/interrupt", "thread/unsubscribe"]);
+	expect(calls.at(-1)).toBe("thread/unsubscribe");
+	expect(calls.includes("turn/interrupt")).toBe(q === "tool");
 	expect((await query("ok")).result.candidates).toEqual([]);
+	expect((await history()).filter((x) => x === "thread/start")).toHaveLength(2);
+});
+it("失败后退订期间的取消不能让失效宿主继续复用", async () => {
+	const controller = new AbortController();
+	const pending = expect(query("lateCancel", controller.signal)).rejects.toThrow("查卡模型认证不可用。");
+	await vi.waitFor(async () => expect(await history()).toContain("thread/unsubscribe"), { timeout: 5000 });
+	controller.abort();
+	await pending;
+	await query("ok");
 	expect((await history()).filter((x) => x === "thread/start")).toHaveLength(2);
 });
 it("退订异常不覆盖正确结果", async () => {

@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { z } from "zod";
 import { splitAgentPromptImageAttachmentReferences } from "../core/agent-prompt-image-attachment-reference";
 import type { RuntimeTaskImage } from "../core/api-contract";
-import { isTaskLookupOutputSafeForAgent } from "../core/quota-blind-prompt-egress-firewall";
+import {
+	filterTaskLookupResultForAgent,
+	isTaskLookupTextSafeForAgent,
+} from "../core/quota-blind-prompt-egress-firewall";
 import type {
 	SharedTaskIndexingContext,
 	TaskAnalysisContextSettings,
@@ -109,7 +112,7 @@ const inScope = (material: TaskIndexingMaterial, scope: TaskLookupScope) =>
 	(scope.projectIds.length === 0 || scope.projectIds.includes(material.taskReference.workspaceId)) &&
 	(scope.columnIds.length === 0 || scope.columnIds.includes(material.columnId));
 
-// 只把能在本轮读取的会话或概况中定位的文本作为引文，模型解释留在匹配理由里。
+// 保留常规查卡证据，逐字核实的标注出处，其他标为模型转述。
 function annotateCandidateEvidence(material: TaskIndexingMaterial, quotes: string[]) {
 	const intent = material.sessionIntent;
 	const sources = [
@@ -453,7 +456,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						turn.startedAt,
 					),
 				);
-				result.contextCompleteness.unshift(...gaps);
+				result.contextCompleteness = [...new Set([...gaps, ...result.contextCompleteness])];
 				await setPhase("saving_result");
 				await updateTurn((current) => {
 					controller.signal.throwIfAborted();
@@ -1315,6 +1318,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 		executions: [],
 	});
 	const service = {
+		hotIndexEnabled: Boolean(deps.hotLookup),
 		lookupOnce: async (
 			raw: z.input<typeof taskLookupOnceInputSchema>,
 			signal?: AbortSignal,
@@ -1322,6 +1326,8 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 			assertServiceOpen();
 			const input = taskLookupOnceInputSchema.parse(raw);
 			const conversationId = randomUUID();
+			if (!isTaskLookupTextSafeForAgent(input.questionText))
+				return { ok: false, conversationId, error: "提问含不可转发的状态信息，请仅描述要找的任务。" };
 			const scope = { projectIds: [], columnIds: [] };
 			const turn = createTurn(randomUUID(), { ...input, requestId: conversationId, questionImages: [] }, scope);
 			const controller = new AbortController();
@@ -1357,9 +1363,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					});
 					return failure.success ? failure.data : { ok: false, conversationId, error: "查卡执行失败。" };
 				}
-				if (!isTaskLookupOutputSafeForAgent(turn.result))
-					return { ok: false, conversationId, error: "查卡结果不可用。" };
-				return { ok: true, conversationId, result: turn.result };
+				return { ok: true, conversationId, result: filterTaskLookupResultForAgent(turn.result) };
 			} finally {
 				activeRuns.delete(conversationId);
 				clearTimeout(timer);

@@ -150,7 +150,7 @@ import {
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
 import { registerTaskFileCommands } from "./task-file";
 import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
-import { compactTaskLookupResult } from "./task-lookup-result";
+import { compactTaskLookupResult, taskLookupFailureMessage } from "./task-lookup-result";
 import { registerTaskMainSessionHandoverCommands } from "./task-main-session-handover";
 import { registerTaskPeerClaimCommands } from "./task-peer-claim";
 import { registerTaskRvfHistoryCommand } from "./task-rvf-history";
@@ -3227,7 +3227,7 @@ export function registerTaskCommand(program: Command): void {
 	const task = program
 		.command("task")
 		.alias("tasks")
-		.description("管理看板任务。启用热索引后，按意图找旧卡优先用 task lookup --hot。");
+		.description("管理看板任务。用 task lookup --status 确认已启用热索引后，按意图找旧卡优先用 task lookup --hot。");
 	task
 		.option("--instance <name|id>", "把命令指向另一个已配对实例（显示名或持久实例 ID）；须同时给出 --project。")
 		.option("--project <workspaceId>", "所属实例上的项目 ID；只与 --instance 一起使用。")
@@ -3268,17 +3268,27 @@ export function registerTaskCommand(program: Command): void {
 		.description(
 			"一次性查卡，不保留会话。默认调用常规模型，已启用热索引时优先加 --hot。原文用 conversation-session inspect-history 下探。",
 		)
-		.argument("<question>", "自然语言问题")
+		.argument("[question]", "自然语言问题")
+		.option("--status", "只检查本机运行时是否启用热索引，不查询、不调用模型。")
 		.option("--hot", "试用本机热索引单轮分身，未连接时回退常规查卡并说明。")
 		.option("--project-path <path>", "已登记的上下文项目路径，默认取当前任务或所在项目。")
-		.action((question: string, options: { hot?: boolean; projectPath?: string }) =>
+		.action((question: string | undefined, options: { status?: boolean; hot?: boolean; projectPath?: string }) =>
 			runTaskCommand(async () => {
-				if (!question.trim()) return { ok: false, error: "需要非空的查卡问题。" };
+				if (!options.status && !question?.trim()) return { ok: false, error: "需要非空的查卡问题。" };
+				if (options.status && (options.hot || question !== undefined))
+					return { ok: false, error: "请单独使用 --status 检查热索引。" };
+				let contextWorkspaceId: string;
 				try {
-					const { workspaceId: contextWorkspaceId } = await resolveRuntimeWorkspace(
-						options.projectPath ?? process.env.KANBAN_PROJECT_PATH,
-						process.cwd(),
-					);
+					contextWorkspaceId = (
+						await resolveRuntimeWorkspace(options.projectPath ?? process.env.KANBAN_PROJECT_PATH, process.cwd())
+					).workspaceId;
+				} catch {
+					return { ok: false, error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。" };
+				}
+				try {
+					const client = createRuntimeTrpcClient(contextWorkspaceId, { retryWhileKanbanRuntimeRestarts: false });
+					if (options.status)
+						return { ok: true, hotIndexEnabled: (await client.support.taskLookupStatus.query()).hotIndexEnabled };
 					const timeoutMs = Math.floor(
 						Math.min(
 							210000,
@@ -3288,19 +3298,17 @@ export function registerTaskCommand(program: Command): void {
 					);
 					if (timeoutMs < 1) return { ok: false, error: "查卡请求超时。" };
 					const response = taskLookupOnceOutputSchema.parse(
-						await createRuntimeTrpcClient(contextWorkspaceId, {
-							retryWhileKanbanRuntimeRestarts: false,
-						}).support.lookupTaskOnce.mutate({
+						await client.support.lookupTaskOnce.mutate({
 							contextWorkspaceId,
-							questionText: question,
+							questionText: question ?? "",
 							timeoutMs,
 							...(options.hot ? { hotIndex: true as const } : {}),
 						}),
 					);
 					if (!response.ok) return response;
 					return compactTaskLookupResult(response.conversationId, response.result);
-				} catch {
-					return { ok: false, error: "查卡执行失败。" };
+				} catch (error) {
+					return { ok: false, error: taskLookupFailureMessage(error) };
 				}
 			}),
 		);

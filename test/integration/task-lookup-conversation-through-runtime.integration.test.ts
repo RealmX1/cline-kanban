@@ -189,6 +189,7 @@ it("真实 HTTP、共享 Context 与 API 执行器支持多轮查卡、预览和
 		expect(
 			await client.support.getTaskLookupConversation.query({ conversationId: conversation.conversationId }),
 		).toEqual(second);
+		expect(await client.support.taskLookupStatus.query()).toEqual({ hotIndexEnabled: false });
 		await service.close();
 		let selected = "";
 		const hotLookup = createHotTaskLookup(async () => ({
@@ -217,6 +218,28 @@ it("真实 HTTP、共享 Context 与 API 执行器支持多轮查卡、预览和
 			setKanbanRuntimePort(address.port);
 			vi.stubEnv("KANBAN_TASK_ID", "abc12");
 			vi.stubEnv("KANBAN_PROJECT_PATH", projectPath);
+			const missing = new Command();
+			registerTaskCommand(missing);
+			await missing.parseAsync([
+				"node",
+				"kanban",
+				"task",
+				"lookup",
+				"--project-path",
+				fixture.ownedIntegrationProjectsDirectoryPath,
+				"查询",
+			]);
+			expect(JSON.parse(chunks.join(""))).toEqual({
+				ok: false,
+				error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。",
+			});
+			chunks.length = 0;
+			const status = new Command();
+			registerTaskCommand(status);
+			await status.parseAsync(["node", "kanban", "task", "lookup", "--status"]);
+			expect(JSON.parse(chunks.join(""))).toEqual({ ok: true, hotIndexEnabled: true });
+			expect(selected).toBe("");
+			chunks.length = 0;
 			const program = new Command();
 			registerTaskCommand(program);
 			await program.parseAsync(["node", "kanban", "task", "lookup", "--hot", "找支持查卡的其他任务"]);
