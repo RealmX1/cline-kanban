@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ConversationPanel } from "./conversation-panel";
+import { BrowserAccessLost, ConversationPanel, StaleReference } from "./conversation-panel";
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -321,4 +321,232 @@ it("进入已转卡的修订页不会自行提交新版，未确认目标逐台�
 	} finally {
 		HTMLDialogElement.prototype.showModal = show;
 	}
+});
+
+it("嵌入未启用时不打开预览连接，草稿与独立页隔离", async () => {
+	sessionStorage.setItem("chief-preview-draft", "其他输入");
+	const transport = { snapshot: async () => null, wait: vi.fn(), send: vi.fn(), stop: vi.fn() };
+	await act(async () => root.render(<ConversationPanel embedded={transport} />));
+	expect(container.textContent).toContain("对话尚未接入");
+	expect(container.querySelector("textarea")?.value).toBe("");
+	expect(fetch).not.toHaveBeenCalled();
+	expect(transport.wait).not.toHaveBeenCalled();
+});
+
+it("切换详情不换所见引用，发送回执丢失只查原号；定位回原消息", async () => {
+	const reference = { itemRef: { itemId: "sample", occurrenceId: "once", revision: "one" } };
+	const current = { conflictRef: { conflictId: "color", revision: "two", partId: "quote" } };
+	const base = {
+		cursor: 0,
+		generation: "now",
+		messages: [],
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		writable: true,
+		inputStatus: "not_found" as const,
+	};
+	let inputId = "";
+	const transport = {
+		snapshot: vi.fn(async () =>
+			inputId
+				? {
+						...base,
+						cursor: 1,
+						messages: [
+							{
+								...reference,
+								inputId,
+								text: "附件",
+								recordedAt: 1,
+								composed: false,
+								inputStatus: "completed" as const,
+							},
+						],
+					}
+				: base,
+		),
+		wait: vi.fn(() => new Promise<string>(() => {})),
+		send: vi.fn(async (input: { inputId: string }) => {
+			inputId = input.inputId;
+			throw new Error("丢失回执");
+		}),
+		stop: vi.fn(),
+	};
+	const renderReference = vi.fn(() => <span>查看附件</span>);
+	const render = (subject: typeof reference | typeof current, restoreInputId?: string) =>
+		act(async () =>
+			root.render(
+				<ConversationPanel
+					embedded={transport}
+					subject={subject}
+					renderReference={renderReference}
+					restoreInputId={restoreInputId}
+				/>,
+			),
+		);
+	await render(reference);
+	const link = [...container.querySelectorAll("button")].find((b) => b.textContent === "引用当前事项");
+	expect(link).toBeTruthy();
+	act(() => link?.click());
+	const box = container.querySelector("textarea");
+	if (!box) throw new Error("缺输入框");
+	enter(box, "附件");
+	await render(current);
+	expect(container.textContent).toContain("仍引用先前事项");
+	await act(async () => {
+		container.querySelector("form")?.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+	});
+	expect(transport.send).toHaveBeenCalledTimes(1);
+	expect(transport.send).toHaveBeenCalledWith(expect.objectContaining(reference));
+	expect(transport.snapshot).toHaveBeenCalledWith(inputId);
+	expect(renderReference).toHaveBeenCalledWith(expect.objectContaining({ ...reference, inputId }));
+	expect(box.value).toBe("");
+	expect(sessionStorage.getItem("chief-embedded-pending")).toBeNull();
+	const article = container.querySelector("article");
+	if (!article) throw new Error("缺引用消息");
+	article.scrollIntoView = vi.fn();
+	await render(current, inputId);
+	expect(document.activeElement).toBe(article);
+	expect(fetch).not.toHaveBeenCalled();
+});
+
+it("组字确认的回车不触发发送，结束后回车只发一次", async () => {
+	const field = await mountChat();
+	const key = () =>
+		field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+	act(() => {
+		field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+	});
+	enter(field, "合成输入", "insertCompositionText");
+	const sends = () =>
+		vi
+			.mocked(fetch)
+			.mock.calls.filter(
+				([, options]) => typeof options?.body === "string" && JSON.parse(options.body).action === "send",
+			);
+	await act(async () => {
+		key();
+	});
+	expect(sends()).toHaveLength(0);
+	await act(async () => {
+		field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+		key();
+	});
+	expect(sends()).toHaveLength(0);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	await act(async () => {
+		key();
+	});
+	expect(sends()).toHaveLength(1);
+});
+
+it("嵌入长请求原号续等，失效才读快照，撤权清空私有视图，退出取消等待", async () => {
+	const base = {
+		cursor: 1,
+		generation: "a",
+		messages: [
+			{ inputId: "sample", text: "已显示的文字", inputStatus: "completed" as const, recordedAt: 1, composed: false },
+		],
+		opening: { decisions: [], gaps: [], shortTerm: "", longTerm: "", asOf: "now" },
+		inputStatus: "not_found" as const,
+		writable: false,
+		asOf: "now",
+		gaps: ["存储暂停写入"],
+	};
+	let wake: (tag: string) => void = () => {};
+	let count = 0;
+	const snapshot = vi.fn(async () => {
+		if (count) throw new BrowserAccessLost();
+		return base;
+	});
+	const wait = vi.fn(async (tag: string, _signal: AbortSignal) => {
+		if (!count++) {
+			return tag;
+		}
+		return new Promise<string>((resolve) => {
+			wake = resolve;
+		});
+	});
+	vi.useFakeTimers();
+	try {
+		await act(async () =>
+			root.render(<ConversationPanel embedded={{ snapshot, wait, send: vi.fn(), stop: vi.fn() }} />),
+		);
+		expect(container.textContent).toContain("存储暂停写入");
+		expect(container.textContent).toContain("已显示的文字");
+		expect(wait).toHaveBeenCalledTimes(2);
+		expect(snapshot).toHaveBeenCalledTimes(1);
+		await act(async () => {
+			wake("b");
+			await vi.advanceTimersByTimeAsync(1);
+		});
+		expect(snapshot).toHaveBeenCalledTimes(2);
+		expect(container.textContent).not.toContain("已显示的文字");
+		expect(container.textContent).toContain("会话已失效");
+		await act(async () => root.render(null));
+		expect(wait.mock.calls[1]?.[1].aborted).toBe(true);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+it("过期引用不能偷换，解除旧版后正文保留", async () => {
+	const base = {
+		cursor: 0,
+		generation: "a",
+		messages: [],
+		opening: { decisions: [], gaps: [], shortTerm: "", longTerm: "", asOf: "now" },
+		inputStatus: "not_found" as const,
+		writable: true,
+		asOf: "now",
+		gaps: [],
+	};
+	const transport = {
+		snapshot: async () => base,
+		wait: () => new Promise<string>(() => {}),
+		send: async () => {
+			throw new StaleReference("引用已失效");
+		},
+		stop: vi.fn(),
+	};
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={transport}
+				subject={{ conflictRef: { conflictId: "format", revision: "one", partId: "quote" } }}
+			/>,
+		),
+	);
+	act(() => [...container.querySelectorAll("button")].find((el) => el.textContent === "引用当前矛盾")?.click());
+	const field = container.querySelector("textarea");
+	if (!field) throw new Error("没有输入框");
+	enter(field, "这份草稿不能丢");
+	await act(async () => {
+		container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+	});
+	expect(container.textContent).toContain("引用已失效");
+	expect(sessionStorage.getItem("chief-embedded-subject")).toBeNull();
+	expect(field.value).toBe("这份草稿不能丢");
+	expect(field.readOnly).toBe(false);
+});
+
+it("卸载时中止仍在等待的对话长请求", async () => {
+	const wait = vi.fn((_tag: string, _signal: AbortSignal) => new Promise<string>(() => {}));
+	const snapshot = async () => ({
+		cursor: 0,
+		generation: "first",
+		messages: [],
+		opening: { decisions: [], gaps: [], shortTerm: "", longTerm: "", asOf: "now" },
+		inputStatus: "not_found" as const,
+		writable: true,
+		asOf: "now",
+		gaps: [],
+	});
+	await act(async () =>
+		root.render(<ConversationPanel embedded={{ snapshot, wait, send: vi.fn(), stop: vi.fn() }} />),
+	);
+	const signal = wait.mock.calls[0]?.[1];
+	expect(signal?.aborted).toBe(false);
+	await act(async () => root.render(null));
+	expect(signal?.aborted).toBe(true);
 });
