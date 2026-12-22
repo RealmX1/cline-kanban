@@ -288,6 +288,7 @@ describe("部署修复分支接续", () => {
 		const directory = join(root, "fresh");
 		const next = localRedeploymentRequestSchema.parse({
 			...request,
+			sourceValidationProfile: "full_before_publication",
 			executionId: randomUUID(),
 			candidateSourceCommit: await f.commitRepair(),
 			previousDeploymentExecution: { executionId: request.executionId, executionDirectory: parent },

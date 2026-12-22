@@ -130,6 +130,8 @@ export async function completedTrainChecks(
 function recoveryBinding({ request }: FrozenLocalRedeploymentRequest) {
 	return JSON.stringify({
 		...request,
+		// 旧快验失败后新执行必须升级为完整前验，其他授权和环境仍须相同。
+		sourceValidationProfile: undefined,
 		executionId: undefined,
 		candidateSourceCommit: undefined,
 		previousDeploymentExecution: undefined,

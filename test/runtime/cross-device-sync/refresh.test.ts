@@ -293,7 +293,10 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 			publishBaseOnLanding: false,
 			autoDeploy: false,
 			autoDeployAuthorizationQuote: null,
-			deployReadyPlatforms: [],
+			deployReadyPlatforms: ["darwin-arm64-node22"],
+			requiredValidationEnvironments: [],
+			preferredValidationDevice: null,
+			autoDeployIntervalMinutes: 1440,
 		});
 		deviceB.runGit(["config", "kanban.crossDeviceSync.coordinationRemote", "bad name!"]);
 		deviceB.runGit(["config", "kanban.crossDeviceSync.autoRefresh", "false"]);
@@ -305,7 +308,10 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 			publishBaseOnLanding: true,
 			autoDeploy: false,
 			autoDeployAuthorizationQuote: null,
-			deployReadyPlatforms: [],
+			deployReadyPlatforms: ["darwin-arm64-node22"],
+			requiredValidationEnvironments: [],
+			preferredValidationDevice: null,
+			autoDeployIntervalMinutes: 1440,
 		});
 		deviceB.runGit(["config", "--replace-all", "kanban.crossDeviceSync.coordinationRemote", "private"]);
 		expect((await readCrossDeviceSyncConfig(deviceB.repositoryPath)).coordinationRemote).toBe("private");

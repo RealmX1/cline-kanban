@@ -18,6 +18,7 @@ import {
 	runLocalRedeploymentBackgroundValidation,
 	runMainlineTrainBeforePublication,
 	smokeLocalRedeploymentPackagedRelease,
+	verifySourceValidationForPublication,
 	writeLocalRedeploymentBackgroundValidationIntent,
 	writeLocalRedeploymentValidationPlans,
 } from "../../../src/deployment/local-redeployment-validation";
@@ -700,6 +701,16 @@ it("上线前仅在缺根测试结论时启动列车，缺工具时停下而不�
 	expect(doubles.runTrain).not.toHaveBeenCalled();
 
 	decide("missing_check");
+	doubles.runTrain.mockResolvedValueOnce({
+		status: "concluded",
+		trainRunId: "failed-123",
+		trainOutcome: "failed",
+		remediation: null,
+	});
+	await expect(runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath)).rejects.toThrow(
+		"failed-123",
+	);
+	doubles.runTrain.mockClear();
 	doubles.runTrain.mockResolvedValueOnce({ status: "private_validation", reason: "列车正被其他运行占用" });
 	await runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath);
 	expect(doubles.runTrain.mock.calls[0]?.[0].phase).toBe("before_publication");
@@ -753,4 +764,45 @@ it("上线前仅在缺根测试结论时启动列车，缺工具时停下而不�
 	await expect(runMainlineTrainBeforePublication(directory, frozen, sourceValidationPlanPath)).rejects.toThrow(
 		"3.9.6",
 	);
+});
+
+it("发布前重查冻结命令的每一项，未知、缺项、适用失败和损坏计划均阻断", async () => {
+	const { directory, frozen } = fixture();
+	const options = { fast: false };
+	const { sourceValidationPlanPath } = await writeLocalRedeploymentValidationPlans(directory, frozen, options);
+	const plan = JSON.parse(await readFile(sourceValidationPlanPath, "utf8"));
+	const checks = plan.commands.map(({ name }: { name: string }) => ({
+		name,
+		decision: "reused_source_evidence",
+		evidencePath: "/original",
+	}));
+	const report = {
+		candidateSourceCommit: frozen.request.candidateSourceCommit,
+		status: "passed",
+		sourceValidationCheckResults: checks,
+	};
+	const original = join(directory, "source-validation");
+	await mkdir(original);
+	const file = "source-validation-evidence-reuse-report.json";
+	await writeFile(join(original, file), JSON.stringify(report));
+	const check = (decision: string) =>
+		verifySourceValidationForPublication(directory, frozen, options, async (args) => {
+			expect(args).toContain("--inspect-only");
+			expect(args).toContain(join(original, file));
+			await writeFile(
+				join(args[args.indexOf("--output-directory") + 1], file),
+				JSON.stringify({
+					...report,
+					status: "inspection_complete",
+					sourceValidationCheckResults: checks.map((row: { name: string }) =>
+						row.name === "runtime-tests" ? { ...row, decision } : row,
+					),
+				}),
+			);
+		});
+	await expect(check("reused_source_evidence")).resolves.toBeUndefined();
+	for (const decision of ["machine_evidence_pending", "missing_check", "quality_validation_failed"])
+		await expect(check(decision)).rejects.toThrow();
+	await writeFile(sourceValidationPlanPath, "{}");
+	await expect(check("reused_source_evidence")).rejects.toThrow("计划");
 });

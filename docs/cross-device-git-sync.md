@@ -95,7 +95,7 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 | --- | --- | --- | --- |
 | 集成线 `main` | 公开 origin | handback 落地时先条件推送，成功后才算落地 | 新 task 的默认基线 |
 | 绿水位 | 私有伴生仓 `refs/kanban-coordination/<base>/green/<platform>` | 测试列车在该平台判绿，且提交已进入公开 main | 跨设备可见的验证状态 |
-| deploy-ready | 私有伴生仓 `refs/kanban-coordination/<base>/deploy-ready` | 必需平台绿水位的共同祖先前进 | 各设备跟进部署的信号（与 prod 无关） |
+| deploy-ready | 私有伴生仓 `refs/kanban-coordination/<base>/deploy-ready` | 各必需平台对同一提交出具完整证明 | 各设备跟进部署的信号（与 prod 无关） |
 
 这一思路与 Cursor 2026 年初的长程多 agent 实验一致：大家直接写同一个共享分支，接受一个小而稳定的错误率，另外维护一个「绿」分支兜底。
 
@@ -127,7 +127,10 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 | `autoRefresh` | `true` | runtime 是否自动 ff-only 拉取 |
 | `publishBaseOnLanding` | `false` | skill 落地时是否先条件推送公开远端 |
 | `autoDeploy` / `autoDeployAuthorizationQuote` | `false` / 无 | deploy-ready 前进后是否派发「跟进部署」agent 任务；开启时必须登记用户授权原话 |
-| `deployReadyPlatforms` | 空 | deploy-ready 与分批判绿要求的平台（逗号分隔）；为空时用全部平台；写法无效时不推进、不分批（fail-closed） |
+| `deployReadyPlatforms` | darwin-arm64-node22 | 发布必需平台，逗号分隔，独立于设备配对。写法无效时暂停 |
+| `requiredValidationEnvironments` | 空 | 额外固定必需环境，逗号分隔，每项为平台键、根环境 SHA256 和 Web 环境 SHA256，以冒号分隔 |
+| `preferredValidationDevice` | 空 | 验收后指定首选实例 ID。未配置时合格设备竞争 |
+| `autoDeployIntervalMinutes` | 1440 | 每台设备每仓库两次普通自动跟进启动之间的最少分钟数 |
 
 `setup --coordination-remote` 还会把部署影响 notes 加进 `notes.rewriteRef`，让 rebase/amend 带走声明；`setup --auto-deploy false` 会同时撤销登记的授权原话。
 
@@ -163,7 +166,9 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
   - 认领按平台区分：ref 为 `red-claims/<platform>/<redSha>`，只有同一平台判绿覆盖了红提交（红提交是新绿水位的祖先）才标为已解决。
   - 本机已持有时再次认领会续租；只有持有者能写回 issue 链接。
 - 测试列车：
-  - 判绿时写判绿证明 notes，并推进绿水位与 deploy-ready（`train-integration.ts`，接在 runner 写水位之后）。
+  - 配置私仓后，完整列车先在 `refs/kanban-coordination/<base>/train/<platform>/<environment>` 取得 15 分钟执行租约，每两分钟续约。指定首选实例后，其他设备先预留十分钟，覆盖一次巡检和防抖窗口。争用落败后等待巡检，租约到期可接管。断网或无法确认私有性时暂停。结论以同一引用条件写入，丢失代次的旧执行只保留运行记录。
+  - `train:status` 展示本机与最近拉取的各环境差异，含 Node、ABI、根与 Web 锁文件及安装元数据、SQLite 原生模块、Playwright 浏览器清单与策略。只共享版本和摘要。执行记录保留每个环境最近 64 个目标的结果供快速核验，较早记录可沿父提交追溯。
+  - 完整通过的列车写入严格证明并提名原提交。必需平台水位须一致，逐一核验该提交的树、策略、全部阶段、环境与成功执行代次。周期拉取只恢复已完成列车的原始证明和提名。无完整证明的旧水位、共同祖先、同提交在途或未解决失败均不能取得普通自动部署资格。派发和切版前复核，本机验证收据独立校验。
   - 派修复前过认领门（新建修复卡、补启已建未启动的卡、回派原任务三条路径都过）：他人持有时延后，记为 `deferred_claimed_by_other_device`，不计入重试次数（触发器写回同样保留）。认领状态未知时保持延后，不按超时放行。本机持有的认领还没有 issue 时，建卡后在私有仓开失败记录 issue。
 
 ### 跨设备复用测试结论
@@ -185,7 +190,7 @@ B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平�
 | `dependencies` | `package.json`、lockfile | 是 |
 | `session-continuity` | `*WIRE_PROTOCOL_VERSION` 声明行变化，或 hook 协议与 CLI 入口（`src/commands/hook-events/`、`hooks.ts`、`kanban-agent-hook-cli.ts`、`cli.ts`）变化 | 否 |
 | `state-migration` | `*SCHEMA_VERSION`、`*INDEX_VERSION`、`*TABLE_VERSION` 等磁盘版本常量的声明行变化 | 否 |
-| `peer-protocol` | `PEER_*PROTOCOL_VERSION` 声明行变化 | 否 |
+| `peer-protocol` | `PEER_*PROTOCOL_VERSION` 声明行或握手可选能力变化 | 否 |
 | `other` | 程序不判；由 agent 声明并用文字说明 | 否 |
 
 版本常量只认 `const NAME = …` 形式的增删行，比较语句与测试文件不算。
@@ -202,7 +207,7 @@ B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平�
 - **部署计划**：`kanban cross-device-sync deploy-plan` 沿 first-parent 链逐个落地计算有效类别。
   - 有效类别 = 声明 ∪ 分类器，只收紧不放宽。
   - 分歧（分类器有而声明没有，或反之）单列出来，用于改进分类器和收尾提示。
-  - 第一个含不可越过类别的落地之前的提交是分界点。只有分界点包含当前部署、且已有判绿证明（满足 `deployReadyPlatforms`）时，才可以先自动部署到分界点。
+  - 第一个含不可越过类别的落地之前的提交是分界点。分界点包含当前部署且已有判绿证明时，保留历史分批分析结果。普通自动跟进只使用已通过严格证明检查的原目标，不能直接改用分界点。
   - CLI 会先取回两份 notes；取回失败、或终点不在公开远端 base 里时，不给可直接部署的目标，并标为需要复核。
 
 - **用于红灯归因**（`src/mainline-test-train/triage-deploy-impact-evidence.ts`）：列车定位到首坏提交后，读取它带入的全部提交上的声明，写进归因报告旁的附属文件与修复任务。归因报告本身是各工作树共用的冻结格式，不加字段。
@@ -210,11 +215,19 @@ B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平�
   - 其余情形（别的设备、别的项目、混有未声明提交、取不到最新声明）只作线索，不改变处置。
   - 读取时只把远端 notes 取到跟踪 ref，不改本机 notes。
 
+### 长期离线设备
+
+ws-b 保留配对、授权与任务归属。普通部署不向离线端索取即时确认。话题操作每次重连都检查兼容协议、实例身份、配对授权和能力声明。缺少能力的旧端无法接收话题请求。任务认领与执行权交接仍走原有围栏。
+
+分类保留 peer-protocol 风险。旧版话题能力沿用已核验的协议增量、探测代码和旧端回归测试。其他协议变更在落地提交用 `declare-impact --category peer-protocol --peer-compatibility '<JSON>'` 附上复核证据。字段 `guardPath` 为能力探测或隔离实现，`testPath` 为相应兼容性测试，`kind` 为 `optional_capability` 或 `isolated_incompatible`。协议版本变化只能采用后者。复核者负责确认测试覆盖对应风险。程序核对证据文件存在且到候选期间内容未变化，并依赖同候选完整前验。若文件已有变化，可在当前候选提交上重新声明，将 `reviewedLandingOid` 设为复核所覆盖的原落地完整提交号。证据仅适用于这一对候选与落地。缺证时暂停派发及普通发布。同一归属的落地、策略版本、类别与兼容证据均相同则复用已有声明，原始风险仍计入并集。
+
 ## 跟进部署（`deploy-follow.ts`）
 
 - **派发条件**：定时拉取同步协调状态后，比较 deploy-ready 与该项目当前部署的源提交（同一仓库的多个登记目录里任一有部署记录即可）。两份 notes 本轮未同步成功时只评估不派发。
   - 有新版本，且开启了 `autoDeploy` 并登记了授权原话时，经 Kanban CLI 创建并启动一张「跟进部署」任务。
-  - 同一个 deploy-ready 只派发一次，记录在 `lastDeployFollowDispatchedFor`；任务建好但未能启动时如实告警。
+  - 以同一 git common dir 下的 `kanban-deploy-follow.json` 为设备本地记录，读取旧游标、实际部署和原卡对账。按请求 ID 在调用 CLI 前后持久化，确认 CLI 未启动时可重试。建卡结果未知时等待原卡出现，两次完整对账相隔至少两分钟仍缺失时只允许后续新目标。同一前驱的 Stop、搁置和归属变化仍受限，前驱已变化且没有在途命令的历史卡不阻塞新部署。
+  - 发起普通跟进成功后滚动冷却 1440 分钟，可用 `setup --auto-deploy-interval-minutes` 调整。只保留一个更新目标。已启动的候选、前驱和授权固定，自动请求的授权来源必须为 `kanban.crossDeviceSync.autoDeployAuthorizationQuote`。人工部署独立处理。
+  - 用 `kanban cross-device-sync coordination-status --offline` 查看目标、实际版本、冷却时间、阻塞原因及关联任务。启动、执行失败、暂停、切版和验收成功分别记录。执行结果取自受托部署命令，只有结果成功且实际部署匹配才能标记验收通过。
 - **任务内容**：该任务由 agent 执行。
   - 先核对当前部署未变，再按固定区间（`--from <当前部署> --to <deploy-ready>`）读部署计划、按类别处理阻塞项；
   - 再按 `cline-kanban-local-deploy` skill 部署；

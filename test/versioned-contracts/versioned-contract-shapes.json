@@ -60,7 +60,8 @@
 	},
 	"src/cross-device-sync/deploy-impact.ts#DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "b2b397298ef0e584b59e779726e2ac8e4e908ce60a911f1d9b38df57de46ff84"
+		"shapeSha256": "bd6a0216bd6bc7e9e264add63dc4ee1a01c803ea18fd286e53d6ce9f256e45f6",
+		"compatibleChangeReason": "仅增可选分类策略版本和兼容性证据，旧版 z.object 忽略未知字段，新版保留旧声明全部风险和任务归属。无证据时不得据此批准协议升级。"
 	},
 	"src/cross-device-sync/deploy-impact.ts#GREEN_ATTESTATION_SCHEMA_VERSION": {
 		"version": 1,

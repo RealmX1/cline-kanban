@@ -56,7 +56,11 @@ import {
 	classifyLocalRedeploymentStageFailure,
 	validateFrozenLocalRedeploymentBackupCopyIdentity,
 } from "./local-redeployment-failure-recovery-evidence";
-import { cancelPreparedLocalRedeployment, startPreparedLocalRedeployment } from "./local-redeployment-owned-execution";
+import {
+	assertRedeploymentResumePolicy,
+	cancelPreparedLocalRedeployment,
+	startPreparedLocalRedeployment,
+} from "./local-redeployment-owned-execution";
 import {
 	clearLocalRedeploymentFilesystemEvidenceRequests,
 	recordLocalRedeploymentFilesystemEvidenceRequest,
@@ -127,9 +131,22 @@ function printResult(value: unknown): void {
 	process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }
 
-async function runLocalDeploymentExecutionAndWriteBusinessResult(directory: string): Promise<void> {
+async function runLocalDeploymentExecutionAndWriteBusinessResult(
+	directory: string,
+	publishedOnly = false,
+): Promise<void> {
 	const result = await executeLocalDeploymentStages(await assertPersistentExecutionDirectory(directory), {
-		runCommand: runLocalDeploymentCommandPreservingOriginalOutput,
+		runCommand: async (command, context) => {
+			if (publishedOnly && context.stage === "build_publication") {
+				const { manifest } = await readLocalDeploymentExecution(directory);
+				const verify = manifest.stages.find(
+					(stage) => stage.stage === "build_publication",
+				)?.effectVerificationCommand;
+				if (!verify || JSON.stringify(command) !== JSON.stringify(verify))
+					throw new LocalRedeploymentIdentityMismatch("旧清单只允许核实既有发布效果");
+			}
+			return runLocalDeploymentCommandPreservingOriginalOutput(command, context);
+		},
 	});
 	printResult(result);
 	const execution = await readLocalDeploymentExecution(directory);
@@ -378,6 +395,7 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 				const frozen = await readFrozenLocalRedeploymentRequest(directory);
 				executionId = frozen.request.executionId;
 				requestSha256 = frozen.requestSha256;
+				await assertRedeploymentResumePolicy(directory, frozen);
 				if (!existsSync(join(directory, "local-deployment-execution.json"))) {
 					await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 					const targetBudget = await readLocalDeploymentTargetStageRecoveryBudget(
@@ -565,7 +583,20 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 		.command("run")
 		.requiredOption("--execution-directory <path>")
 		.action(async (options: { executionDirectory: string }) => {
-			await runLocalDeploymentExecutionAndWriteBusinessResult(options.executionDirectory);
+			const directory = await assertPersistentExecutionDirectory(options.executionDirectory);
+			const { manifest, observations } = await readLocalDeploymentExecution(directory);
+			// 旧进程可能已发布文件，但尚未来得及记录 effect_verified。只允许核实既有效果，禁止重放切版。
+			const publication = observations.filter((item) => item.stage === "build_publication");
+			const published =
+				publication.some((item) => item.kind === "effect_verified") ||
+				(manifest.schemaVersion === 1 &&
+					publication.some((item) => item.kind === "command_execution_intent_persisted") &&
+					(await verifyLocalDeploymentPublishedFiles(manifest)));
+			if (!published)
+				throw new LocalRedeploymentIdentityMismatch(
+					"旧清单缺少完整前验证据，仅允许已发布版本收尾。新部署请使用 redeploy",
+				);
+			await runLocalDeploymentExecutionAndWriteBusinessResult(directory, true);
 		});
 	program
 		.command("prepare-owned-command")

@@ -67,8 +67,9 @@ export const DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS: readonly string[] = [
 
 export const idleDispatchPolicySchema = z.object({
 	enabled: z.boolean().default(true),
-	minimumEffectiveCommits: z.number().int().positive().optional(),
-	maxWaitMinutes: z.number().int().positive().optional(),
+	minimumEffectiveCommits: z.number().int().positive().default(10),
+	maxWaitMinutes: z.number().int().positive().default(360),
+	minimumIntervalMinutes: z.number().int().nonnegative().default(180),
 	skipDocsOnlyDelta: z.boolean().default(true),
 	nonCodePathGlobs: z.array(z.string()).default([...DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS]),
 	launchdStartIntervalSeconds: z.number().int().min(60).default(300),
@@ -76,12 +77,7 @@ export const idleDispatchPolicySchema = z.object({
 export type IdleDispatchPolicy = z.infer<typeof idleDispatchPolicySchema>;
 export type IdleDispatchPolicyInput = z.input<typeof idleDispatchPolicySchema>;
 
-export const DEFAULT_IDLE_DISPATCH_POLICY: Readonly<IdleDispatchPolicy> = {
-	enabled: true,
-	skipDocsOnlyDelta: true,
-	nonCodePathGlobs: [...DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS],
-	launchdStartIntervalSeconds: 300,
-};
+export const DEFAULT_IDLE_DISPATCH_POLICY: Readonly<IdleDispatchPolicy> = idleDispatchPolicySchema.parse({});
 
 function cloneDefaultIdleDispatchPolicy(): IdleDispatchPolicy {
 	return {
@@ -793,10 +789,8 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 	const highBlastRadiusMatches = changedFiles.filter((file) =>
 		highBlastRadiusGlobs.some((glob) => globMatchesRelativePath(glob, file)),
 	);
-	const contractFastGateMatches = changedFiles.filter(
-		(file) =>
-			(taskValidation || !highBlastRadiusMatches.includes(file)) &&
-			contractFastGateGlobs.some((glob) => globMatchesRelativePath(glob, file)),
+	const contractFastGateMatches = changedFiles.filter((file) =>
+		contractFastGateGlobs.some((glob) => globMatchesRelativePath(glob, file)),
 	);
 	const platformSpecificMatches = changedFiles.filter((file) =>
 		platformSpecificGlobs.some((glob) => globMatchesRelativePath(glob, file)),
@@ -1028,9 +1022,12 @@ export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput)
 			warnings.push(
 				`原全量不适用，按当前风险重新规划（${outcome === "reuse" ? "coverage_changed" : taskValidation.reason}）。`,
 			);
-	} else if (dim2.tier === "high_blast_radius") {
-		reasons.push(`dim2:high_blast_radius:命中高爆破路径 ${highBlastRadiusMatches.join(", ")}`);
+	} else {
+		warnings.push(
+			"未收到 task_validation_reuse_v1 交回上下文，旧执行器无法核验或沿用本任务已有全量与复核裁决，请升级后再使用资格沿用。",
+		);
 	}
+	if (highBlastRadiusMatches.length) warnings.push(`高扇出改动需复核影响范围：${highBlastRadiusMatches.join(", ")}`);
 	if (dim3.highRisk) reasons.push(`dim3:high_semantic_conflict:${dim3.detail}`);
 	if (dim4.requireFull) reasons.push(`dim4:require_full:${dim4.detail}`);
 	if (!dim5.covered) reasons.push(`dim5:platform_gap:${dim5.detail}`);

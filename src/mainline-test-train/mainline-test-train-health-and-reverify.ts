@@ -5,7 +5,6 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import type { Node } from "typescript";
 import { z } from "zod";
-import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
 import { resolveExplicitNonImportRootTestConsumers } from "../validation-cache/non-import-root-test-dependencies";
 import { acquireSqliteKernelLock } from "../validation-cache/sqlite-kernel-lock";
 import { tryRunGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
@@ -28,20 +27,6 @@ const REVERIFY_BUDGET_LOCK_RETRY_DELAY_MS = 25;
 const REVERIFY_RESERVATION_STALE_MS = 5 * 60_000;
 const MAX_RETAINED_REVERIFY_ENTRIES = 32;
 const MAX_PENDING_COMMIT_PREVIEW = 20;
-
-const TEST_OR_ENV_INFRA_STRONG_FIX_GLOBS: readonly string[] = [
-	"test/utilities/**",
-	"test/git-repository-mutation-safety/**",
-	"test/runtime-integration-serial-files.ts",
-	"test/affected-integration-test-mapping.ts",
-	"src/mainline-test-train/**",
-	"src/validation-cache/**",
-	"vitest.config.ts",
-	"package.json",
-	"package-lock.json",
-	"web-ui/package.json",
-	"web-ui/package-lock.json",
-];
 
 export const redRecoveryPolicySchema = z.object({
 	enableZeroOfTwoSingleReverify: z.boolean().default(true),
@@ -696,6 +681,7 @@ export function collectTestedSourceAstClosure(
 }
 
 export interface StrongFixSignalEvidence {
+	fixCommit?: string;
 	matched: boolean;
 	reasons: string[];
 	matchedFiles: string[];
@@ -718,12 +704,13 @@ export function evaluateStrongFixSignalSinceFailedRun(options: {
 	const { failedRun, targetCommitSha, repositoryPath, env } = options;
 	const reasons: string[] = [];
 	const matchedFiles = new Set<string>();
+	let fixCommit: string | undefined;
 	let matchedViaAstClosure = false;
 	let matchedViaInfraOrEnv = false;
 	let matchedViaExplicitHint = false;
 	let fixLandedAtEpochMs: number | null = null;
 
-	// 1) 运行时环境指纹或 launchd plist 关键调度属性变化（即使同提交也构成高可信修复）
+	// 保留环境漂移供诊断。只有关联到失败范围的改动或明确修复声明才可提前复验。
 	if (options.currentRootEnvironmentKeySha256 !== failedRun.environmentKeySha256) {
 		matchedViaInfraOrEnv = true;
 		reasons.push("root_environment_fingerprint_changed");
@@ -756,12 +743,23 @@ export function evaluateStrongFixSignalSinceFailedRun(options: {
 		if (changedFiles.length > 0) {
 			const normalizedFailedTests = failedRun.failingTestFiles.map(normalizeRelPath).filter(Boolean);
 			const failedTestSet = new Set(normalizedFailedTests);
-			const hasNonTestStageFailure = failedRun.stages.some(
-				(stage) => stage.status === "failed" && stage.stage !== "root-tests" && stage.stage !== "web:test",
-			);
-			const hasEmptyFailingFileList = normalizedFailedTests.length === 0;
 			const astClosure = collectTestedSourceAstClosure(repositoryPath, normalizedFailedTests);
+			const diagnostics = failedRun.stages.filter((stage) => stage.status === "failed" && stage.errorSummary);
+			// 非测试阶段没有失败测试列表。只采纳诊断精确点名的路径，避免任意源码、锁文件或工具升级触发复验。
+			let matchedDiagnostic = false;
 			for (const file of changedFiles) {
+				if (
+					diagnostics.some((stage) => {
+						if (stage.stage.startsWith("web:") && !file.startsWith("web-ui/")) return false;
+						const summary = stage.errorSummary?.replaceAll("\\", "/") ?? "";
+						const relative = file.startsWith("web-ui/") && stage.stage.startsWith("web:") ? file.slice(7) : file;
+						const escaped = relative.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+						return new RegExp(`(?:^|[\\s'"\\x60(])${escaped}(?=$|[\\s:'"\\x60(),])`, "u").test(summary);
+					})
+				) {
+					matchedFiles.add(file);
+					matchedDiagnostic = true;
+				}
 				if (astClosure.has(file)) {
 					matchedViaAstClosure = true;
 					matchedFiles.add(file);
@@ -777,34 +775,9 @@ export function evaluateStrongFixSignalSinceFailedRun(options: {
 						matchedFiles.add(file);
 					}
 				}
-				if (TEST_OR_ENV_INFRA_STRONG_FIX_GLOBS.some((glob) => globMatchesRelativePath(glob, file))) {
-					matchedViaInfraOrEnv = true;
-					matchedFiles.add(file);
-				}
-				// 非测试阶段（lint / typecheck / web:typecheck）失败或无单文件明细崩溃时，
-				// 任一代码或配置修复提交（src/scripts/test/web-ui/tsconfig/biome/grit）均视为高可信修复以恢复优先入队资格
-				if (
-					(hasNonTestStageFailure || hasEmptyFailingFileList) &&
-					(file.startsWith("src/") ||
-						file.startsWith("scripts/") ||
-						file.startsWith("test/") ||
-						file.startsWith("web-ui/src/") ||
-						file === "biome.json" ||
-						file.startsWith("grit/") ||
-						file.startsWith("tsconfig"))
-				) {
-					matchedViaAstClosure = true;
-					matchedFiles.add(file);
-				}
 			}
-			if (matchedViaAstClosure) {
-				reasons.push(
-					hasNonTestStageFailure || hasEmptyFailingFileList
-						? "changed_files_may_fix_non_test_or_empty_file_failure"
-						: "changed_files_hit_failing_test_ast_closure",
-				);
-			}
-			if (matchedViaInfraOrEnv && matchedFiles.size > 0) reasons.push("changed_files_hit_test_or_env_infra");
+			if (matchedViaAstClosure) reasons.push("changed_files_hit_failing_test_ast_closure");
+			if (matchedDiagnostic) reasons.push("changed_files_named_by_failed_stage");
 		}
 
 		// 3) 显式修复绑定 trailer：reverify-for-run: <failedRunId>
@@ -814,13 +787,14 @@ export function evaluateStrongFixSignalSinceFailedRun(options: {
 			env,
 		);
 		const escapedRunId = failedRun.runId.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-		const hintRegex = new RegExp(`reverify-for-run\\s*:\\s*${escapedRunId}(?:\\b|$)`, "iu");
+		const hintRegex = new RegExp(`^reverify-for-run[ \\t]*:[ \\t]*${escapedRunId}[ \\t]*$`, "imu");
 		if (logRaw) {
 			for (const entry of logRaw.split("\x1e")) {
 				const trimmed = entry.trim();
 				if (!trimmed) continue;
 				const [sha, ctStr, body] = trimmed.split("\x1f");
 				if (body && hintRegex.test(body)) {
+					fixCommit ??= sha;
 					matchedViaExplicitHint = true;
 					reasons.push(`explicit_reverify_hint:${sha?.slice(0, 9) ?? "commit"}`);
 					const ctSec = Number.parseInt(ctStr ?? "", 10);
@@ -833,13 +807,13 @@ export function evaluateStrongFixSignalSinceFailedRun(options: {
 		}
 
 		// 若命中文件但尚未解析出修复落地时间，取最早命中提交的 committer timestamp
-		if (matchedFiles.size > 0 && fixLandedAtEpochMs === null) {
+		if (matchedFiles.size > 0 && !fixCommit) {
 			const earliestCtRaw = tryRunGit(
 				repositoryPath,
 				[
 					"log",
 					"--reverse",
-					"--format=%ct",
+					"--format=%H %ct",
 					"-n",
 					"1",
 					`${failedRun.targetCommitSha}..${targetCommitSha}`,
@@ -848,15 +822,18 @@ export function evaluateStrongFixSignalSinceFailedRun(options: {
 				],
 				env,
 			);
-			const ctSec = Number.parseInt((earliestCtRaw ?? "").trim(), 10);
+			const [commit, timestamp] = (earliestCtRaw ?? "").trim().split(" ");
+			fixCommit = commit;
+			const ctSec = Number.parseInt(timestamp ?? "", 10);
 			if (Number.isFinite(ctSec) && ctSec > 0) {
 				fixLandedAtEpochMs = ctSec * 1000;
 			}
 		}
 	}
 
-	const matched = matchedViaAstClosure || matchedViaInfraOrEnv || matchedViaExplicitHint;
+	const matched = matchedFiles.size > 0 || matchedViaExplicitHint;
 	return {
+		fixCommit,
 		matched,
 		reasons: [...new Set(reasons)],
 		matchedFiles: [...matchedFiles].sort(),
@@ -975,6 +952,7 @@ export interface MainlineHealthAssessment {
 		sinceFixLandedHours: number | null;
 	};
 	recoveryEligibility: {
+		fixKey?: string;
 		signalStrength: "none" | "strong_fix_landed" | "weak_verified_0_of_2_same_tree" | "bounded_clean_recheck";
 		eligibleForPriorityReverify: boolean;
 		bypassAlreadyFailedRecorded: boolean;
@@ -1271,6 +1249,7 @@ export function deriveMainlineHealthAssessment(options: {
 				sinceFixLandedHours,
 			},
 			recoveryEligibility: {
+				fixKey: `${latestRun.runId}:${fixEvidence.fixCommit || options.currentBaseCommitSha}`,
 				signalStrength: "strong_fix_landed",
 				eligibleForPriorityReverify: true,
 				bypassAlreadyFailedRecorded:
@@ -1447,9 +1426,7 @@ export function deriveMainlineHealthAssessment(options: {
 			!budgetExhausted &&
 			cooldownRemainingSeconds === 0,
 	);
-	// 新提交已前移但未命中强修复信号：若存在待覆盖债务仍豁免 minimal_delta，避免小步修复被吞噬
-	const movedPastFailedRun =
-		Boolean(options.currentBaseCommitSha) && options.currentBaseCommitSha !== latestRun.targetCommitSha;
+	// 红灯后无明确修复证据的积压遵守普通合批。
 	return {
 		stateIntegrity: "ok",
 		corruptedReason: null,
@@ -1485,14 +1462,14 @@ export function deriveMainlineHealthAssessment(options: {
 			signalStrength: cleanRecheck ? "bounded_clean_recheck" : "none",
 			eligibleForPriorityReverify: cleanRecheck,
 			bypassAlreadyFailedRecorded: cleanRecheck || awaitsFirstTriage,
-			bypassMinimalDelta: cleanRecheck || awaitsFirstTriage || (movedPastFailedRun && hasPendingCoverageDebt),
+			bypassMinimalDelta: cleanRecheck || awaitsFirstTriage,
 			shouldUseTrainRecoveryPriority: cleanRecheck && policy.enableTrainRecoveryHostPriority,
 			cooldownRemainingSeconds: 0,
 			reason: cleanRecheck
 				? "bounded_clean_recheck"
 				: awaitsFirstTriage
 					? AWAITS_FIRST_TRIAGE_REASON
-					: movedPastFailedRun
+					: options.currentBaseCommitSha && options.currentBaseCommitSha !== latestRun.targetCommitSha
 						? "new_commits_without_strong_fix_signal"
 						: "red_snapshot_awaiting_fix",
 		},

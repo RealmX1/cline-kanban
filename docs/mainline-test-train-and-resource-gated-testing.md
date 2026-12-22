@@ -112,9 +112,9 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 
 ## 5. 发车、并发和中断恢复
 
-**发车。** 触发器静默 90 秒合批，最迟 300 秒复读目标。排队前有新合入就重新核对当前主线，实际检出后按固定提交执行。当前目标和环境已有严格绿证、没有有效改动或只改未被测试消费的说明文档时跳过。AGENTS.md、技能、测试依赖与高风险路径不按普通文档跳过。普通自动发车从有效绿水位起累计 5 个有效提交（`idleDispatchPolicy.minimumEffectiveCommits`）。逐个计入有实际变动的非合并提交，排除空提交和仅改上述说明文档的提交。发车器首次观察到仍待验证的有效改动满 120 分钟（`maxWaitMinutes`）也可发车，按仓库、主线和平台记录，重启和后续提交不重置，状态查询和试运行不写入计时。红灯恢复、高风险路径以及冷启动、环境漂移和待补覆盖等已有例外可提前发车。查 `train:status` 的 `dispatchReadiness.delta` 可见有效提交数与等待起点。未配置最小提交数的旧策略沿用单次改动可发车的行为。旧策略中任务数、CPU、系统负载、最小行数和忙时开关不再参与准入。短窗防抖、Nice 和真实的宿主资源队列继续生效。恢复列车按 `train_recovery` 排队，不能绕过槽数限制。
+**发车。** 触发器静默 90 秒合批，最迟 300 秒复读目标。排队前有新合入就重新核对当前主线，实际检出后按固定提交执行。当前目标和环境已有严格绿证、没有有效改动或只改未被测试消费的说明文档时跳过。AGENTS.md、技能、测试依赖与高风险路径不按普通文档跳过。普通自动发车从有效绿水位起累计 10 个有效提交（`idleDispatchPolicy.minimumEffectiveCommits`），红灯后从失败提交起累计。逐个计入有实际变动的非合并提交，排除空提交和仅改上述说明文档的提交。首次观察到待验改动满 360 分钟（`maxWaitMinutes`）也可发车，两种情形都要求与上次普通自动发车至少间隔 180 分钟（`minimumIntervalMinutes`）。按仓库、主线和平台记录，重启和后续提交不重置，状态查询和试运行不写入计时。高风险路径、普通待验积压和环境漂移均按普通规则合批。冷启动、祖先断裂、状态损坏或有证据的红灯复验可提前发车。查 `train:status` 的 `dispatchReadiness.delta` 可见有效提交数、等待起点和最早发车时间。旧策略中任务数、CPU、系统负载、最小行数和忙时开关不再参与准入。短窗防抖、Nice 和真实的宿主资源队列继续生效。恢复列车按 `train_recovery` 排队，不能绕过槽数限制。
 
-**在途。** launchd 拉起独立进程组后退出，保留下一次巡检。正常运行由脚本推进。相同目标合并，前车仍在途时，新目标至少间隔 30 分钟，同仓同平台最多两趟重叠。同一目标只有前车确已停滞时才能提前接替，前车失去发布资格，其他目标重试也须遵守间距，仍须有可用执行槽。前车已结束则沿用正常防抖。每个执行槽独占检出目录、进程组记录和归因过程，旧协议锁持有者未退出时不启用第二槽。发布用短锁复读最新运行，迟到结果保留在 runs，不能覆盖新提交。过期进程只在归属和启动时间均可确认时清理。
+**在途。** launchd 拉起独立进程组后退出，保留下一次巡检。正常运行由脚本推进。普通发车等待前车结束，并重新判断最新目标。底层执行槽仍可处理手动或停滞恢复请求，新目标至少间隔 30 分钟，同仓同平台最多两趟重叠。同一目标只有前车确已停滞时才能提前接替，前车失去发布资格，其他目标重试也须遵守间距，仍须有可用执行槽。前车已结束则沿用正常防抖。每个执行槽独占检出目录、进程组记录和归因过程，旧协议锁持有者未退出时不启用第二槽。发布用短锁复读最新运行，迟到结果保留在 runs，不能覆盖新提交。过期进程只在归属和启动时间均可确认时清理。
 
 **证据。** 关联工作树的 common/config 由 Git 解析。仅豁免常规分支跟踪、用户姓名邮箱与部署跟进游标。远端地址和映射、未知键、执行语义、授权和专属 config.worktree 仍受保护。主工作树仍校验完整本地配置。HEAD、index、工作区内容或证据采集异常均拒签。真实业务失败记录为 failed。仅有信号、环境变化、报告缺失或 Canary 漂移时记录 aborted，不改平台槽位，不派业务修复。若干净分段先有可证失败，后续中断仍保留该失败，证据不全时禁止条件采纳。自动触发按树和根/Web 环境绑定，依次等待 5、15、30 分钟，之后每小时探测。
 
@@ -145,7 +145,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 2. **失败立即发布、四维纯函数健康视图与单飞复验解锁**
    - 列车完成可信失败判定后立即写入平台槽位 `latestRunId` 并在 telemetry sidecar 标记 `triageStatus=pending`，不再等待 37–85 分钟锁内归因结束才对外暴露红灯；
    - `deriveMainlineHealthAssessment` 作为规划器、发车器与 `train:status` 共用的单一纯函数四维派生器（最新失败事实、确定性回归范围、严格 `0/2` 完整性校验、以及直接由 Git `rev-list --first-parent <lastGreen>..HEAD` 派生的待验提交债务，拆出 `lastGreenAgeHours` / `redDurationHours` / `sinceFixLandedHours`）；
-   - 强修复信号（失败测试文件及其 AST 正向被测源码闭包、测试/环境基建或 launchd plist 变更、显式 `reverify-for-run:` trailer）与经严格校验的同树 `0/2` 单次受限复验（冷却 + Write-Ahead 预算状态机 `eligible→reserved→started→passed|failed|interrupted`）均受控透传 `train_recovery` 优先级至 `heavy-test` 与 `medium-test`（与 `high` 合并计入防饿死计数，序为 `high > train_recovery > normal`）；
+   - 强修复信号（失败测试文件及其 AST 正向被测源码闭包、已登记的非导入依赖、失败阶段诊断中明确指名的改动文件、显式 `reverify-for-run:` trailer）与经严格校验的同树 `0/2` 单次受限复验（冷却 + Write-Ahead 预算状态机 `eligible→reserved→started→passed|failed|interrupted`）均受控透传 `train_recovery` 优先级至 `heavy-test` 与 `medium-test`（与 `high` 合并计入防饿死计数，序为 `high > train_recovery > normal`）；
    - 同提交异机绿证与本机失败冲突或历史 Canary 误红时，仅允许受冷却和预算约束的复验。
 3. **单一显式非导入依赖映射、安全子批次与红灯影子评估**
    - `src/validation-cache/non-import-root-test-dependencies.ts` 统一维护非 TS 资产的根测试消费者（修复 `AGENTS.md` / `docs/agent-guidance/**` 旧 `.md` 漏测，映射 `.agents/.claude/.codex` 已登记路径，并对 `web-ui/src/**` 与 `web-ui/vite.config.ts` 执行 ~25 个浏览器集成子集精确失活以保留 ~800+ 纯后端根测试结转；`web-ui/package*.json`、`biome.json`、`serial-files.ts`、`affected-integration-test-mapping.ts` 保持 L1 全局失活）；
@@ -191,8 +191,8 @@ main 上的全量测试只由列车执行一次，本地部署按共享收据消
 - **指定提交**：`train:run -- --target-commit <40 位 SHA>` 精确验证该提交。水位只沿 `baseRef` 前进：目标早于当前水位、不在链上，或更新的提交已有失败记录时，仍得出结论并落运行记录，但平台槽位（水位与 `latestRunId`）保持不变。旧水位因历史改写而脱离 `baseRef` 时允许重建。
 - **部署候选模式**：部署附带 `--deployment-candidate-checkout <绝对路径>`；候选自带的列车与触发器脚本须同时支持该参数和 `--expected-base-commit`，否则部署自行验证。候选不能推进水位、独立安装的依赖与主仓不一致，或主仓原生依赖无法在部署所用的 Node 中加载时，列车立即返回 `not_eligible`，不跑任何阶段。
 - **宿主工具预检**：目标源码含对应测试时要求 Python 3.11+、tmux 与可启动的 Playwright Chromium（`npx --prefix web-ui playwright install chromium`）。缺失返回 `environment_blocked`（退出码 3），不写运行记录、收据或水位，自动触发器写环境告警。安装后重新触发即可。列车还会比对主仓（根与 `web-ui`）已装依赖与目标提交的锁文件，不一致时同样返回 `environment_blocked`，列出包名和补装命令。验证依赖不同的历史提交时也会停下，因为列车只用主仓的依赖。部署遇到这种情况改为自行执行。该比对只看 npm 的安装元数据和包目录是否存在；git 依赖换了提交但版本号不变时，直接 `npm install` 可能只更新元数据、不换包内容，比对也就认不出，补装步骤见 `AGENTS.md`「主仓 `node_modules` 不随快进更新」。部署改为自行执行全量前也做 Python 与 tmux 检查；只缺 Chromium 时部署改为自行执行，不因此停下。
-- **上线后（`fast_then_background`）**：后台 worker 先查收据，再同步运行列车；列车被占用时最多等 30 分钟。失败由列车归因，并以 `train:trigger -- --dispatch-recorded-failure-only` 派修；该模式只处理 `baseRef` 当前提交上已记录的失败，绝不启动新列车；部署另传 `--expected-base-commit`，main 已前进时不派修。已有的失败收据由列车签发时（收据的 `producerKind` 与 `producerRunId`），部署等那趟列车归因结束再确认处理方；该提交从未归因时重跑列车补上；由前序部署或手动检查得出的失败仍交给部署会话。原部署会话只收到一条注明处理方的通知；根测试通过但列车其他阶段失败时也会通知。
-- **上线前（`full_before_publication`）**：缺根测试结论时先以 `--no-triage` 运行列车，随后的源码验证直接采用收据。真实失败照常阻断发布并由部署会话修复；列车被占用时立即改由部署自行验证，恢复执行后沿用该决定。
+- **历史已上线版本和一次性紧急授权的上线后补验（`fast_then_background`）**：后台 worker 先查收据，再同步运行列车；列车被占用时最多等 30 分钟。失败由列车归因，并以 `train:trigger -- --dispatch-recorded-failure-only` 派修；该模式只处理 `baseRef` 当前提交上已记录的失败，绝不启动新列车；部署另传 `--expected-base-commit`，main 已前进时不派修。已有的失败收据由列车签发时（收据的 `producerKind` 与 `producerRunId`），部署等那趟列车归因结束再确认处理方；该提交从未归因时重跑列车补上；由前序部署或手动检查得出的失败仍交给部署会话。原部署会话只收到一条注明处理方的通知；根测试通过但列车其他阶段失败时也会通知。
+- **普通发布强制上线前全验（`full_before_publication`）**：缺根测试结论时先以 `--no-triage` 运行列车，随后的源码验证直接采用收据。真实失败照常阻断发布并由部署会话修复；列车被占用时最多等待 30 分钟，超时暂停发布。
 - **结论以收据为准**：列车跑完但没有根测试收据时（例如停在更早阶段），仍执行部署自己的全量。
 - **停止语义**：执行监督器按血缘管理全部后代，所以 Stop 或被新部署取代时，由本次部署启动的列车一起终止；别人启动的列车不受影响。测试阶段被终止不留运行记录；失败公布后、归因途中被终止时，归因状态改记为 `skipped`。
 - **补归因**：同一提交跑红但归因状态为 `skipped`（`--no-triage` 或归因被终止）时，下次 `train:trigger` 会重跑一次并补上归因，已通过的阶段复用收据，不会直接升级给用户。

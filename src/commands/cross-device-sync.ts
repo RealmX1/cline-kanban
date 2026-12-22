@@ -6,7 +6,9 @@ import { isAbsolute, resolve } from "node:path";
 import type { Command } from "commander";
 import {
 	CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION,
+	parseAutoDeployInterval,
 	parseDeployReadyPlatforms,
+	parseRequiredValidationEnvironments,
 	readCrossDeviceSyncConfig,
 } from "../cross-device-sync/config";
 import { refreshConfiguration } from "../cross-device-sync/configuration-delivery";
@@ -30,10 +32,12 @@ import {
 	listTrackedRedClaims,
 	readTrackedDeployReady,
 } from "../cross-device-sync/coordination";
+import { readDeployFollowState } from "../cross-device-sync/deploy-follow-state";
 import {
 	classifyDeployImpact,
 	DEPLOY_IMPACT_CATEGORIES,
 	deployImpactCategorySchema,
+	peerCompatibilitySchema,
 	planDeployBatch,
 	writeDeployImpactDeclaration,
 } from "../cross-device-sync/deploy-impact";
@@ -491,7 +495,13 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 			"--auto-deploy-authorization-quote <quote>",
 			"开启自动部署时登记的用户授权原话（随跟进任务交给 local deploy 请求）。",
 		)
-		.option("--deploy-ready-platforms <list>", "deploy-ready 必需的平台，逗号分隔；空字符串表示任一平台即可。")
+		.option("--deploy-ready-platforms <list>", "deploy-ready 必需的平台，逗号分隔；默认 darwin-arm64-node22。")
+		.option("--auto-deploy-interval-minutes <minutes>", "本机普通自动部署最短间隔，默认 1440 分钟。")
+		.option("--preferred-validation-device <device>", "通过实机验收的首选验证设备 ID，空字符串取消优先。")
+		.option(
+			"--required-validation-environments <list>",
+			"额外要求的验证环境，逗号分隔的 平台:根环境摘要:Web环境摘要。",
+		)
 		.action(
 			async (options: {
 				repo?: string;
@@ -502,6 +512,9 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 				autoDeploy?: string;
 				autoDeployAuthorizationQuote?: string;
 				deployReadyPlatforms?: string;
+				autoDeployIntervalMinutes?: string;
+				preferredValidationDevice?: string;
+				requiredValidationEnvironments?: string;
 			}) =>
 				runCrossDeviceSyncCommand(async () => {
 					const repoPath = resolve(options.repo ?? process.cwd());
@@ -556,6 +569,19 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 						}
 					}
 					if (autoDeploy !== undefined) updates.push(["autoDeploy", String(autoDeploy)]);
+					if (options.autoDeployIntervalMinutes !== undefined) {
+						if (parseAutoDeployInterval(options.autoDeployIntervalMinutes) === null)
+							throw new Error("自动部署间隔应为正整数分钟。");
+						updates.push(["autoDeployIntervalMinutes", options.autoDeployIntervalMinutes]);
+					}
+					if (options.preferredValidationDevice !== undefined) {
+						updates.push(["preferredValidationDevice", options.preferredValidationDevice.trim()]);
+					}
+					if (options.requiredValidationEnvironments !== undefined) {
+						if (parseRequiredValidationEnvironments(options.requiredValidationEnvironments) === null)
+							throw new Error("环境格式应为 平台:根环境摘要:Web环境摘要。");
+						updates.push(["requiredValidationEnvironments", options.requiredValidationEnvironments.trim()]);
+					}
 					if (options.deployReadyPlatforms !== undefined) {
 						if (parseDeployReadyPlatforms(options.deployReadyPlatforms) === null) {
 							throw new Error(
@@ -627,6 +653,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		.requiredOption("--category <category...>", `类别：${DEPLOY_IMPACT_CATEGORIES.join(" | ")}。`)
 		.option("--other-description <text>", "other 类别的具体影响说明。")
 		.option("--reason <text>", "判断依据（可选）。")
+		.option("--peer-compatibility <json>", "协议兼容性复核证据，含 kind、testPath 和 guardPath。只对落地提交生效。")
 		.option("--task-id <id>", "做出声明的任务 ID（可选）。")
 		.option("--workspace-id <id>", "该任务所属的工作区 ID；在该任务自己的会话里运行时自动取得。")
 		.action(
@@ -635,6 +662,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 				commits: string[];
 				category: string[];
 				otherDescription?: string;
+				peerCompatibility?: string;
 				reason?: string;
 				taskId?: string;
 				workspaceId?: string;
@@ -659,6 +687,9 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 						commitOids: [...new Set(commitOids)],
 						categories,
 						otherDescription: options.otherDescription,
+						peerCompatibility: options.peerCompatibility
+							? peerCompatibilitySchema.parse(JSON.parse(options.peerCompatibility))
+							: undefined,
 						reason: options.reason,
 						declaredByInstanceId: identity?.instanceId ?? null,
 						declaredByTaskId: options.taskId ?? null,
@@ -744,6 +775,8 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 						(greens.ok ? greens.stdout.split("\n").filter(Boolean) : []).map((line) => line.split(" ")),
 					),
 					deployReady: await readTrackedDeployReady(repoPath, baseRef),
+					deployedOid: await readDeployedOidOfRepository(repoPath),
+					deployFollow: await readDeployFollowState(repoPath),
 					redClaims: await listTrackedRedClaims(repoPath, baseRef),
 				};
 			}),
