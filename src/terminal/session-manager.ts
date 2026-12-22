@@ -4046,6 +4046,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const capturedHumanInputAt = active.lastUserInputAt;
 		const receipt = active.programmaticDeliveryReceipt;
 		const ownedResultWriteValidator = plan.owningCommandExecutionId ? plan.validateBeforeTerminalWrite : null;
+		// 持有投递互斥的请求应在原生意图落盘后再复核一次。不能当作后台命令结果改变消息语义。
+		const trialValidator = plan.validateBeforeTerminalWrite?.trial ? plan.validateBeforeTerminalWrite : null;
+		const trialFirstWrite = trialValidator && receipt?.phase === "awaiting_readiness";
+		const previousSubmitAt = receipt?.firstSubmitCarriageReturnAtEpochMs;
+		const nativeWriteValidator = ownedResultWriteValidator ?? trialValidator;
+		let releaseTrial = trialValidator?.submitted;
+		const releaseTrialLock = () => {
+			releaseTrial?.();
+			releaseTrial = undefined;
+		};
 		let handoffAtRequest: number | null | undefined;
 		const composerStillAllowsSubmission = () =>
 			active.lastUserInputAt === capturedHumanInputAt &&
@@ -4087,12 +4097,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 					return false;
 				return bindingStillMatches() && composerStillAllowsSubmission();
 			},
-			...(ownedResultWriteValidator
+			...(nativeWriteValidator
 				? {
 						validateImmediatelyBeforeNativeTurnStartRequest: async () => {
 							if (!bindingStillMatches() || !composerStillAllowsSubmission()) return false;
 							try {
-								await ownedResultWriteValidator("before_first_transport_write");
+								await nativeWriteValidator("before_first_transport_write");
 								return true;
 							} catch (error) {
 								ownedResultWriteRejection = error instanceof Error ? error.message : String(error);
@@ -4107,8 +4117,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 						},
 					}
 				: {}),
+			onRequestInvoked: trialValidator ? releaseTrialLock : undefined,
+			onRequestNotInvoked: trialFirstWrite
+				? () => {
+						// 用户输入或草稿暂存可以在写前意图落盘后到来。只有原生端已确认撤回才恢复首写校验。
+						if (
+							!bindingStillMatches() ||
+							active.programmaticDeliveryReceipt !== receipt ||
+							receipt.phase !== "awaiting_codex_native_acceptance_confirmation"
+						)
+							return;
+						receipt.phase = "awaiting_readiness";
+						receipt.firstSubmitCarriageReturnAtEpochMs = previousSubmitAt;
+					}
+				: undefined,
 			onRequestAttempted: async (_observation) => {
-				plan.validateBeforeTerminalWrite?.submitted?.();
+				if (!trialValidator) plan.validateBeforeTerminalWrite?.submitted?.();
 				if (!bindingStillMatches()) return;
 				if (receipt) {
 					receipt.phase = "awaiting_codex_native_acceptance_confirmation";
@@ -4116,7 +4140,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				}
 				this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
 			},
-		});
+		}).finally(releaseTrialLock);
 		if (!isCurrent() || active.programmaticDeliveryReceipt !== receipt) return true;
 		if (!bindingStillMatches()) {
 			settleActiveProgrammaticDelivery(active, "delivery_failed", "codex_native_prompt_delivery_unconfirmed");

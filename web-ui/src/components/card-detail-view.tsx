@@ -27,6 +27,7 @@ import {
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { TrialTaskNotice } from "@/chief-of-staff/trial";
 import { AgentSystemPromptButton } from "@/components/agent-system-prompt-editor";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { showAppToast } from "@/components/app-toaster";
@@ -2446,6 +2447,9 @@ export function CardDetailView({
 					className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-surface-0"
 					data-verification-anchor={taskDetailAnchorKey(selection.card.id)}
 				>
+					{messageDraftTarget && !messageComposer ? (
+						<TrialTaskNotice key={serializeTaskMessageDraftKey(messageDraftTarget)} target={messageDraftTarget} />
+					) : null}
 					{currentProjectId ? (
 						<TaskEditorCreationProgressNotice
 							key={`${currentProjectId}:${selection.card.id}:${selection.card.createdAt}`}

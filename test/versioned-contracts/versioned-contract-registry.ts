@@ -502,6 +502,22 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "CHIEF_TRIAL_SCHEMA_VERSION",
+		untrackedImports: [
+			{
+				names: ["PERSISTENT_KANBAN_INSTANCE_ID_PATTERN", "parseDecisionReference"],
+				reason: "现有持久实例标识与决定编号只用于校验本地选择。",
+			},
+		],
+		sources: [
+			{ file: "src/chair/trial-config.ts", roots: ["operation"] },
+			{ file: "src/chair/trial-owner.ts", roots: "sql-ddl" },
+			{ file: "src/chair/trial-evidence.ts", roots: ["evidenceSchema"] },
+			{ file: "src/chair/trial-evidence-native.ts", roots: ["windowSchema"] },
+			{ file: "src/chair/trial-candidate.ts", roots: ["candidateSchema"] },
+		],
+	},
+	{
 		versionConstant: "CHAIR_SCHEMA_VERSION",
 		sources: [
 			{ file: "src/chair/protocol.ts", roots: ["chairRequest", "receipt"] },

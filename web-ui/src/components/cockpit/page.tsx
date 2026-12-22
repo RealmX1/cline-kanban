@@ -19,6 +19,7 @@ import {
 	TriangleAlert,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { TrialBar } from "@/chief-of-staff/trial";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
@@ -688,6 +689,7 @@ export function CockpitPage() {
 					icon={<RefreshCw size={16} className={busy ? "animate-spin" : ""} />}
 				/>
 			</header>
+			<TrialBar />
 			<div className="mx-auto flex min-h-0 w-full max-w-[1500px] flex-1 flex-col md:px-5 md:pb-5">
 				<div
 					aria-hidden={modal || undefined}

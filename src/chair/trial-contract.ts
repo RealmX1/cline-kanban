@@ -1,0 +1,37 @@
+import { z } from "zod";
+export const trialAction = z
+	.object({
+		action: z.enum(["readOnly", "start", "sign", "freeze", "stop", "end"]),
+		revision: z.string().uuid(),
+		ticket: z.string().max(128).optional(),
+	})
+	.strict();
+export const trialTarget = z
+	.object({
+		workspaceId: z.string().min(1).max(128),
+		taskId: z.string().min(1).max(128),
+		taskCreatedAtEpochMs: z.number().int().positive(),
+	})
+	.strict();
+export type TrialView = {
+	mode: "off" | "readOnly" | "chat" | "paused" | "active" | "ended" | "ending";
+	revision: string;
+	stopRevision: string;
+	title: string;
+	createdAt: number;
+	ticket?: string;
+	basis?: string;
+	reason?: string;
+	busy: boolean;
+	retryFreeze?: boolean;
+	deliveries: string[];
+	reports: string[];
+	candidate: string;
+	received?: boolean;
+};
+
+export interface TrialApi {
+	invalidatePreview(): void;
+	status(session: string, target?: z.infer<typeof trialTarget>): Promise<TrialView | null>;
+	act(session: string, input: z.infer<typeof trialAction>): Promise<TrialView | null>;
+}

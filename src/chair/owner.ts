@@ -18,6 +18,7 @@ import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-t
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { getWorkspaceDirectoryPath, loadWorkspaceBoardById } from "../state/workspace-state";
+import type { AgentIdleGatedProgrammaticTaskChatMessageQueueDependencies } from "../trpc/agent-idle-gated-programmatic-task-chat-message-enqueue";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
 import {
 	answerDecisionReferenceStanding,
@@ -34,9 +35,15 @@ import {
 	resolveUserIntentRecordsRootDirectory,
 	writeEmptyMarkerFile,
 } from "../user-intent-records/records-storage";
+import {
+	appendRevisionNotificationRecords,
+	buildMissingNotifications,
+	formatRevisionNotificationMessage,
+} from "../user-intent-records/revision-notifications";
 import type { DependentTask } from "../user-intent-records/task-decision-dependencies";
 import {
 	declareTaskDecisionDependencies,
+	findPendingDecisionChanges,
 	loadTaskDecisionDependencies,
 } from "../user-intent-records/task-decision-dependencies";
 import { loadUtteranceIndex, sha256Hex } from "../user-intent-records/utterance-index";
@@ -44,6 +51,16 @@ import { type Credential, credential, openDatabase, privateDirectory, RoleAuthor
 import type { LocalAuthority } from "./local";
 
 import { type ChairReceipt, type ChairRequest, receipt } from "./protocol";
+import { type TrialInstallation, TrialOwner, trialSettings } from "./trial-owner";
+export type { TrialOwner, TrialInstallation };
+type WriteContext = Pick<RuntimeTrpcContext, "kanbanRequestOriginActorEvidence"> & {
+	taskCardActionApi: Pick<
+		RuntimeTrpcContext["taskCardActionApi"],
+		"startTaskCardAgentSessionMovingItIntoInProgress" | "updateTaskCardFieldValues"
+	>;
+	runtimeApi: Pick<RuntimeTrpcContext["runtimeApi"], "enqueueAgentIdleGatedProgrammaticTaskChatMessage">;
+	workspaceApi?: RuntimeTrpcContext["workspaceApi"];
+};
 export const chairHeader = "x-kanban-chair-grant";
 const allowedPaths = new Set([
 	"/api/trpc/chair.write",
@@ -63,6 +80,7 @@ export interface ChairAdministration {
 }
 export interface ChairInstallation {
 	workspaceId: string;
+	trial?: TrialInstallation;
 	additionalWorkspaceIds?: readonly string[];
 	// 仅供受信的所属端组合根持有。无网络签发或自助接管入口。
 	ready: (admin: ChairAdministration) => void;
@@ -123,7 +141,8 @@ function settings(card: RuntimeBoardCard) {
 
 export async function installChair(
 	configuration: ChairInstallation,
-	enqueueRevision: (task: DependentTask, text: string, key: string) => Promise<void>,
+	enqueueRevision: (task: DependentTask, text: string, key: string) => Promise<void> | Promise<false | undefined>,
+	queue?: Pick<AgentIdleGatedProgrammaticTaskChatMessageQueueDependencies, "notifyQueueMutated">,
 ) {
 	const identity = await readOrCreatePersistentKanbanInstanceIdentity();
 	const instanceId = identity.persistentKanbanInstanceId;
@@ -136,6 +155,11 @@ export async function installChair(
 	const store = createRecordsStorage(resolveUserIntentRecordsRootDirectory());
 	const journalPath = (workspace: string) =>
 		join(privateDirectory(join(root, sha256Hex(workspace))), "operations.sqlite");
+	if (
+		configuration.trial &&
+		(configuration.trial.task.workspaceId !== configuration.workspaceId || workspaces.size !== 1)
+	)
+		deny();
 	for (const workspace of workspaces) {
 		const journal = journalPath(workspace);
 		const db = openDatabase(journal, true);
@@ -147,6 +171,19 @@ export async function installChair(
 			db.close();
 		}
 	}
+	const trial = configuration.trial
+		? new TrialOwner(
+				configuration.trial,
+				journalPath(configuration.workspaceId),
+				authority,
+				() => authority.current(admin),
+				assertPrompt,
+				queue,
+			)
+		: undefined;
+	const checkTrial = (proof: Credential) => {
+		if (configuration.trial && !configuration.trial.isCurrent(proof.grant)) deny();
+	};
 	configuration.ready({
 		instanceId,
 		current: () => authority.current(admin),
@@ -156,11 +193,14 @@ export async function installChair(
 		revoke: (id) => authority.revoke(admin, id),
 		local(proof, checks) {
 			authority.confirm(proof);
+			checkTrial(proof);
 			const available = async () => {
 				authority.confirm(proof);
+				checkTrial(proof);
 				return checks.ownerAvailable();
 			};
 			const verifyTask = async (id: string, t: DependentTask) => {
+				if (trial && (!trial.matches(t) || !trial.isCurrent(proof.grant))) return false;
 				if (!workspaces.has(t.workspaceId) || !(await available())) return false;
 				const board = await loadWorkspaceBoardById(t.workspaceId, {
 					requireCompleteRead: true,
@@ -176,6 +216,7 @@ export async function installChair(
 								card.createdAt === t.taskCreatedAt &&
 								!card.taskShelvingState?.isShelved &&
 								card.agentId === "codex" &&
+								(!trial || !card.taskPeerInstanceOwnershipTransfer) &&
 								!isTaskCardMovedOutToPeerInstance(card),
 						),
 				);
@@ -208,7 +249,12 @@ export async function installChair(
 						if (!row) deny();
 						const t = { workspaceId, taskId, taskCreatedAt: row.created };
 						if (!(await verifyTask(row.id, t))) deny();
-						await authority.register(proof, () => enqueueRevision(t, text, idempotencyKey));
+						if (trial) {
+							await submitRevision(proof, row.id, t, { id: idempotencyKey, text });
+						} else
+							await authority.register(proof, async () => {
+								await enqueueRevision(t, text, idempotencyKey);
+							});
 						return { outcome: "still_queued", detail: "已入队，等待执行卡接收" };
 					} catch {
 						return { outcome: "unknown", detail: "改口通知未确认，请查原账" };
@@ -223,6 +269,7 @@ export async function installChair(
 				listener: randomUUID(),
 				host,
 				withGrant: async (action) => {
+					checkTrial(proof);
 					// 巡检从登记到发送均须处于有效任期，读事务允许同一任期并行投递。
 					const release = authority.beginDelivery(admin, proof.grant);
 					try {
@@ -253,6 +300,22 @@ export async function installChair(
 		if (index.unreadableLineCount || ledger.skippedChangeRecordCount) conflict();
 		return ledger;
 	};
+	const getExclusiveLedger = async (reference: string) => {
+		const selected = parseDecisionReference(reference);
+		const ledger = await getLedger();
+		const standing = answerDecisionReferenceStanding(ledger, reference);
+		const records = await loadTaskDecisionDependencies(store);
+		if (
+			!trial ||
+			!selected ||
+			standing.answer !== "仍是当前版本" ||
+			standing.status !== "有效" ||
+			records.skippedRecordCount ||
+			records.dependencies.some((d) => d.decisionId === selected.decisionId && !trial.matches(d.task))
+		)
+			conflict();
+		return ledger;
+	};
 	const readBasis = async (workspace: string, taskId: string, created: number, allowEmpty = false) => {
 		const ledger = await getLedger();
 		const stored = await loadTaskDecisionDependencies(store);
@@ -270,6 +333,112 @@ export async function installChair(
 			conflict();
 		return references;
 	};
+	// 改口的收件人仍依赖旧版。每次派送都从当前未答变更重新生成正文，而非允许任意过期依据。
+	async function revision(
+		t: DependentTask,
+		query: { id: string; text: string } | { reference: string; requestId: string },
+	) {
+		const ledger = await getLedger();
+		const stored = await loadTaskDecisionDependencies(store);
+		if (stored.skippedRecordCount || !trial?.matches(t)) conflict();
+		const changes = findPendingDecisionChanges(ledger, stored.dependencies).filter((c) => trial?.matches(c.task));
+		const notification = buildMissingNotifications(changes, [], store.now()).find((n) =>
+			"id" in query ? query.id.startsWith(`user-intent-${n.notificationId}-`) : n.changedTo === query.reference,
+		);
+		if (!notification) conflict();
+		const decision = ledger.decisions.find((d) => d.decisionId === notification.decisionId);
+		const current = decision?.versions[decision.currentVersion - 1];
+		const text = formatRevisionNotificationMessage(
+			notification,
+			current ? `${current.content}\n（这一版的状态：${current.status}）` : null,
+		);
+		if ("id" in query && text !== query.text) conflict();
+		assertPrompt(text);
+		const id =
+			"id" in query
+				? query.id
+				: `user-intent-${notification.notificationId}-trial-${z.string().uuid().parse(query.requestId)}`;
+		const summary = notification.changedTo === "withdrawn" ? "撤回原要求" : `要求已改为 ${current?.content}`;
+		return {
+			id,
+			text,
+			notification,
+			summary,
+			basis: JSON.stringify([notification.dependedReference, notification.changedTo]),
+		};
+	}
+	async function submitRevision(
+		proof: Credential,
+		delegation: string,
+		t: DependentTask,
+		query: { id: string; text: string } | { reference: string; requestId: string },
+	) {
+		if (!trial || !trial.matches(t) || !trial.isCurrent(proof.grant)) deny();
+		const retry = "requestId" in query;
+		if (retry) await getExclusiveLedger(query.reference);
+		const { id, text, notification, summary, basis } = await revision(t, query);
+		await trial.deliveries.assertNew(text);
+		const previous = retry ? await trial.readDeliveries() : [];
+		const db = openDatabase(journalPath(t.workspaceId));
+		try {
+			authority.withGrant(proof, () =>
+				db
+					.transaction(() => {
+						if (!trial.isCurrent(proof.grant)) deny();
+						const row = db
+							.prepare(
+								"SELECT reference FROM delegations d JOIN prelaunch p ON d.id=p.delegation WHERE d.id=? AND task=? AND created=? AND started=1",
+							)
+							.pluck()
+							.get(delegation, t.taskId, t.taskCreatedAt);
+						if (typeof row !== "string" || parseDecisionReference(row)?.decisionId !== notification.decisionId)
+							deny();
+						// 重签不重派。仅在新的明确请求下，按最新未答变更重建通知；不能夹带其他正文或越过未知回执。
+						const prior = db
+							.prepare("SELECT id FROM outgoing WHERE delegation=? AND basis=? AND id LIKE 'user-intent-%'")
+							.pluck()
+							.all(delegation, basis);
+						if (
+							retry
+								? !prior.length ||
+									!prior.every((k) => previous.some((p) => p.deliveryId === k && p.status === "cancelled"))
+								: prior.length > 0
+						)
+							deny();
+						trial.deliveries.reserve(db, id, proof.grant, text, summary);
+						db.prepare("INSERT INTO outgoing VALUES (?,?,?,?,?)").run(
+							id,
+							delegation,
+							proof.grant,
+							sha256Hex(text),
+							basis,
+						);
+					})
+					.immediate(),
+			);
+		} finally {
+			db.close();
+		}
+		const accepted = (await enqueueRevision(t, text, id)) !== false;
+		if (!accepted) await trial.deliveries.rejected(id);
+		if (!trial.isCurrent(proof.grant)) {
+			await trial.deliveries.cancelQueued(proof.grant);
+			deny();
+		}
+		if (retry)
+			await appendRevisionNotificationRecords(store, [
+				{
+					v: 1,
+					recordType: "notification_send_attempted",
+					notificationId: notification.notificationId,
+					idempotencyKey: id,
+					attemptedAt: store.now().toISOString(),
+					accepted,
+					detail: accepted ? "已重新派送改口，等待回读" : "改口未能重新入队",
+				},
+			]);
+		if (!accepted) conflict();
+	}
 	const isManaged = async (workspace: string, taskId: string) => {
 		if (!workspaces.has(workspace)) return false;
 		const db = openDatabase(journalPath(workspace));
@@ -298,6 +467,12 @@ export async function installChair(
 				)
 				.get(id, taskId) as { grant_id: string; created: number; basis: string; digest: string } | undefined;
 			if (!row || row.digest !== sha256Hex(text) || authority.current(admin) !== row.grant_id) return null;
+			if (
+				trial &&
+				(!trial.isCurrent(row.grant_id) ||
+					!trial.matches({ workspaceId: workspace, taskId, taskCreatedAt: row.created }))
+			)
+				return null;
 			const board = await loadWorkspaceBoardById(workspace, {
 				requireCompleteRead: true,
 				requireExistingBoard: true,
@@ -310,6 +485,7 @@ export async function installChair(
 							card.createdAt === row.created &&
 							card.agentId === "codex" &&
 							!card.taskShelvingState?.isShelved &&
+							(!trial || !card.taskPeerInstanceOwnershipTransfer) &&
 							!isTaskCardMovedOutToPeerInstance(card) &&
 							c.id !== "trash" &&
 							c.id !== "backlog",
@@ -317,9 +493,16 @@ export async function installChair(
 				)
 			)
 				return null;
-			const refs = await readBasis(workspace, taskId, row.created);
-			if (JSON.stringify(refs) !== row.basis) return null;
-			return () => authority.beginDelivery(admin, row.grant_id);
+			const basis =
+				trial && id.startsWith("user-intent-")
+					? (await revision({ workspaceId: workspace, taskId, taskCreatedAt: row.created }, { id, text })).basis
+					: JSON.stringify(await readBasis(workspace, taskId, row.created));
+			if (basis !== row.basis || (trial && !trial.isCurrent(row.grant_id))) return null;
+			const acquire = () => {
+				if (trial && !trial.isCurrent(row.grant_id)) deny();
+				return authority.beginDelivery(admin, row.grant_id);
+			};
+			return Object.assign(acquire, { trial: !!trial });
 		} catch (error) {
 			if (error instanceof TRPCError) return null;
 			throw error;
@@ -327,11 +510,11 @@ export async function installChair(
 			db.close();
 		}
 	}
-	const authenticate = (header: unknown) => {
-		const proof = readProof(header);
+	const authorized = (proof: Credential) => {
 		const current = () => {
 			try {
 				authority.confirm(proof);
+				if (trial && !trial.isCurrent(proof.grant)) return false;
 				return true;
 			} catch {
 				return false;
@@ -339,7 +522,12 @@ export async function installChair(
 		};
 		if (!current()) return deny();
 		return {
+			async retryRevision(delegationId: string, reference: string, requestId: string) {
+				if (!current() || !configuration.trial) deny();
+				await submitRevision(proof, delegationId, configuration.trial.task, { reference, requestId });
+			},
 			cockpit(producer?: CockpitWriteGrant): CockpitWriteGrant {
+				if (trial) deny();
 				// 主持者只能呈报矛盾。交回、部署材料还必须持有对应生产方的授权。
 				return {
 					role: producer?.role ?? "chair",
@@ -366,13 +554,10 @@ export async function installChair(
 					},
 				};
 			},
-			async write(
-				ctx: RuntimeTrpcContext,
-				scope: RuntimeTrpcWorkspaceScope,
-				input: ChairRequest,
-			): Promise<ChairReceipt> {
+			async write(ctx: WriteContext, scope: RuntimeTrpcWorkspaceScope, input: ChairRequest): Promise<ChairReceipt> {
 				const workspace = scope.workspaceId;
 				if (!current() || !workspaces.has(workspace) || input.workspaceId !== workspace) deny();
+				trial?.guard(proof, input);
 				const journal = journalPath(workspace);
 				const hash = sha256Hex(JSON.stringify(input));
 				const evidence = { ...ctx.kanbanRequestOriginActorEvidence, verifiedChairOperation: input.operationId };
@@ -385,9 +570,8 @@ export async function installChair(
 					assertPrompt(input.text);
 					if (input.text.startsWith("/")) deny();
 				}
-				// 与撤权竞争同一目标库写锁。持锁期间旧凭证不能变为已吊销，吊销方只有提交后才可报告切换完成。
-				return authority
-					.register(proof, async () => {
+				try {
+					const write = async () => {
 						const log = openDatabase(journal);
 						try {
 							const found = log
@@ -411,6 +595,7 @@ export async function installChair(
 							};
 							if (input.kind === "create") {
 								if (prior || found) conflict();
+								if (!ctx.workspaceApi) deny();
 								if (
 									answerDecisionReferenceStanding(await getLedger(), input.reference).answer !== "仍是当前版本"
 								)
@@ -492,11 +677,12 @@ export async function installChair(
 									!card ||
 									card.createdAt !== input.createdAt ||
 									card.agentId !== "codex" ||
+									(trial && card.taskPeerInstanceOwnershipTransfer) ||
 									isTaskCardMovedOutToPeerInstance(card) ||
 									card.taskShelvingState?.isShelved ||
 									board.columns.some((c) => c.id === "trash" && c.cards.includes(card)) ||
 									(prior.started !== 1 &&
-										settings(card) !== prior.settings &&
+										(trial ? trialSettings(card) : settings(card)) !== prior.settings &&
 										settings(card) !== pending.desired)
 								)
 									conflict();
@@ -617,8 +803,21 @@ export async function installChair(
 								if (!prior.started && !input.references.includes(pending.reference)) conflict();
 								await ensureRecordsRoot(store);
 								await basis(true);
+								if (!current()) deny();
 								if (!found) reserve();
-								await declareTaskDecisionDependencies(store, getLedger, target, input.references);
+								// declare 在依赖文件写锁内调用 loader。预览到落盘之间若已有其他卡引用，不得继续登记。
+								await declareTaskDecisionDependencies(
+									store,
+									trial
+										? async () => {
+												const ledger = await getExclusiveLedger(pending.reference);
+												if (!current()) deny();
+												return ledger;
+											}
+										: getLedger,
+									target,
+									input.references,
+								);
 								const references = await basis();
 								if (!input.references.every((r) => references.includes(r))) conflict();
 								return finish({ ...result, result: "registered", references });
@@ -627,21 +826,32 @@ export async function installChair(
 							if (JSON.stringify([...input.references].sort()) !== JSON.stringify(references)) conflict();
 							if (input.kind === "start") {
 								if (prior.started || found || !references.includes(pending.reference)) conflict();
-								log.transaction(() => {
-									reserve();
-									log.prepare("UPDATE delegations SET started=-1 WHERE id=?").run(input.delegationId);
-								}).immediate();
+								if (trial) await getExclusiveLedger(pending.reference);
+								const reserveStart = () =>
+									log
+										.transaction(() => {
+											trial?.guard(proof, input);
+											reserve();
+											trial?.reserveStart(log, input.operationId);
+											log.prepare("UPDATE delegations SET started=-1 WHERE id=?").run(input.delegationId);
+										})
+										.immediate();
+								if (trial) authority.withGrant(proof, reserveStart);
+								else reserveStart();
 								const started = await ctx.taskCardActionApi.startTaskCardAgentSessionMovingItIntoInProgress(
 									scope,
 									{ taskId: input.taskId, expectedTaskIncarnationCreatedAtEpochMs: input.createdAt },
 									evidence,
 									async () => {
 										await verifyCard();
+										if (trial) await getExclusiveLedger(pending.reference);
+										if (configuration.trial && !(await configuration.trial.hostingReady())) deny();
 										if (JSON.stringify(await basis()) !== JSON.stringify(references)) conflict();
 										if (!current()) deny();
 									},
 								);
 								if (started.agentSessionStartOutcome !== "agent_session_started") conflict();
+								if (!current()) deny();
 								return log
 									.transaction(() => {
 										log.prepare("UPDATE delegations SET started=1 WHERE id=?").run(input.delegationId);
@@ -685,8 +895,11 @@ export async function installChair(
 									conflict();
 								return finish({ ...result, result: "queued", deliveryId });
 							}
+							await trial?.deliveries.assertNew(input.text);
+							if (!current()) deny();
 							log.transaction(() => {
 								reserve();
+								trial?.deliveries.reserve(log, deliveryId, proof.grant, input.text);
 								log.prepare("INSERT INTO outgoing VALUES(?,?,?,?,?)").run(
 									deliveryId,
 									input.delegationId,
@@ -708,19 +921,32 @@ export async function installChair(
 								},
 								evidence,
 							);
-							if (!queued.ok) conflict();
+							if (!queued.ok) {
+								if (trial && !queued.idempotencyConflict) await trial.deliveries.rejected(deliveryId);
+								conflict();
+							}
+							if (trial && !trial.isCurrent(proof.grant)) {
+								await trial.deliveries.cancelQueued(proof.grant);
+								deny();
+							}
 							return finish({ ...result, result: "queued", deliveryId });
 						} finally {
 							log.close();
 						}
-					})
-					.catch((error) => {
-						if (!current()) deny();
-						if (error instanceof TRPCError) throw error;
-						return conflict();
-					});
+					};
+					// 首启可能等候准备度复核和真实进程。在短事务中预留，在按卡串行段内复核任期。
+					return await (trial && input.kind === "start" ? write() : authority.register(proof, write));
+				} catch (error) {
+					if (!current()) deny();
+					if (error instanceof TRPCError) throw error;
+					return conflict();
+				}
 			},
 		};
 	};
-	return { authenticate, isManaged, checkDelivery };
+	const authenticate = (header: unknown) => {
+		if (trial) deny();
+		return authorized(readProof(header));
+	};
+	return { authenticate, authorized, isManaged, checkDelivery, trial };
 }

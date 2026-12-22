@@ -585,6 +585,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 	};
 
 	const runtimeServer = await createRuntimeServer({
+		readPrivateTrial: true,
 		workspaceRegistry,
 		runtimeStateHub: runtimeHub,
 		readRuntimeExitRequestHandler: () => runtimeExitRequestHandler,

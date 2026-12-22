@@ -262,6 +262,8 @@ export async function prepareBacklogTaskStartReadiness(input: {
 	startRequested: boolean;
 	taskEditorCreationStartAcceptedAtEpochMs?: number;
 	authorizeUnshelvingForExplicitBacklogStart?: boolean;
+	/** 所属端已核实旧请求从未触及进程启动。只供本人重签的同一张试用卡使用。 */
+	retryTrialStart?: boolean;
 	publishReview: (review: BacklogTaskStartReadinessReview | undefined) => Promise<void>;
 }) {
 	const { scope, card, request } = input;
@@ -273,6 +275,7 @@ export async function prepareBacklogTaskStartReadiness(input: {
 	const startAuthorizationChanged =
 		input.startRequested &&
 		(!record?.startRequested ||
+			input.retryTrialStart ||
 			(authorizedBacklogUnshelvingLastChangedAt !== undefined &&
 				record.authorizedBacklogUnshelvingLastChangedAt !== authorizedBacklogUnshelvingLastChangedAt));
 	if (

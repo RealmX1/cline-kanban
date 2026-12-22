@@ -17,6 +17,8 @@ import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { allowChairTransport, type ChairInstallation, chairHeader, installChair } from "../chair/owner";
+import { Trial } from "../chair/trial";
+import { findTrial } from "../chair/trial-config";
 import type { ConversationConnection } from "../chief-of-staff/connection";
 import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handling";
@@ -331,7 +333,9 @@ interface DisposeTrackedWorkspaceResult {
 }
 
 export interface CreateRuntimeServerDependencies {
-	/** 只由受信的隔离组合根注入。普通启动不安装主持写能力。 */
+	/** 仅由本机入口读取私有选卡文件，不授予写权。 */
+	readPrivateTrial?: boolean;
+	/** 隔离测试直接注入。 */
 	chair?: ChairInstallation;
 	/** 隔离实例把对话连接交给运行时托管，随运行时关闭。 */
 	chiefConversation?: ConversationConnection;
@@ -832,6 +836,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	};
 	// 派出工作的监控：规则循环与通知，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
 	let authenticateChair: Awaited<ReturnType<typeof installChair>> | undefined;
+	let trial: Trial | undefined;
+	let trialClose: Promise<void> | undefined;
 	const cockpitBackfill = createCockpitBackfill(deps.warn);
 	const cockpit = createCockpitService(
 		(target) => collectItems(listProjectRuntimeSessionSummaries, deps.cockpitProviders, target),
@@ -871,6 +877,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	});
 	const reviewStates = new Map<string, string>();
 	const stopReviewObserver = deps.runtimeStateHub.registerTaskSessionSummaryObserver?.((workspaceId, summary) => {
+		const observed = trial?.installation.trial?.task;
+		if (
+			observed?.workspaceId === workspaceId &&
+			(summary.taskId === observed.taskId ||
+				summary.taskConversationSessionMetadata?.workspaceTaskId === observed.taskId)
+		)
+			trial?.wake();
 		const key = JSON.stringify([workspaceId, summary.taskId]);
 		const fingerprint = JSON.stringify(resolveSessionFacets(summary));
 		if (reviewStates.get(key) !== fingerprint) {
@@ -879,7 +892,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	});
 	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
-		onItemsChanged: cockpit.invalidate,
+		onItemsChanged: () => {
+			cockpit.invalidate();
+			trial?.wake();
+		},
 		listLiveSessionSummaries: listProjectRuntimeSessionSummaries,
 		enqueue: async ({ workspaceId, createdAt, ...message }) => {
 			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
@@ -2600,6 +2616,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		});
 	const createTaskCardActions = (workspaceApi: RuntimeTrpcContext["workspaceApi"]) =>
 		createTaskCardActionApi({
+			assertTrialStart: (workspace, id, op, card) => authenticateChair?.trial?.assertStart(workspace, id, op, card),
 			runtimeApi,
 			loadScopedRuntimeConfig: deps.workspaceRegistry.loadScopedRuntimeConfig,
 			workspaceApi,
@@ -2830,6 +2847,19 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			.find((entry) => entry.id === taskId || resolveMainTaskConversationSessionId(entry) === taskId);
 		if (card) await recordTaskEditorCreationExplicitStop(workspaceId, card.id, card.createdAt);
 	};
+	const taskForTrial = async (workspace: string, id: string) => {
+		const selected = trial?.installation.trial?.task;
+		const live = findRuntimeSessionSummary(workspace, id);
+		if (
+			!selected ||
+			workspace !== selected.workspaceId ||
+			id === selected.taskId ||
+			live?.taskConversationSessionMetadata?.workspaceTaskId
+		)
+			return live?.taskConversationSessionMetadata?.workspaceTaskId ?? id;
+		const sessions = await loadPersistedWorkspaceSessionsById(workspace, { requireCompleteRead: true });
+		return sessions[id]?.taskConversationSessionMetadata?.workspaceTaskId ?? id;
+	};
 	const createTrpcContext = async (
 		req: IncomingMessage,
 		peerKanbanInstanceAccessorPrincipal: PeerKanbanInstanceAccessorPrincipal | null = null,
@@ -2890,11 +2920,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return {
 			chair,
 			isManagedTask: authenticateChair
-				? (workspace, id) =>
-						authenticateChair?.isManaged(
-							workspace,
-							findRuntimeSessionSummary(workspace, id)?.taskConversationSessionMetadata?.workspaceTaskId ?? id,
-						) ?? Promise.resolve(true)
+				? async (workspace, id) =>
+						authenticateChair?.isManaged(workspace, await taskForTrial(workspace, id)) ?? true
 				: undefined,
 			requestedWorkspaceId: scope.requestedWorkspaceId,
 			browserViewingPeerKanbanInstanceProjectId:
@@ -2920,7 +2947,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						}
 					: undefined,
 			onCockpitSourceChange: cockpit.invalidate,
-			chiefConversation: deps.chiefConversation,
+			chiefConversation: trial?.connection ?? deps.chiefConversation,
+			trial,
+			checkTrialMessage: authenticateChair?.trial
+				? async (workspace, id, text) =>
+						authenticateChair?.trial?.assertMessage(workspace, await taskForTrial(workspace, id), text)
+				: undefined,
+			checkTrialRetry: authenticateChair?.trial
+				? (workspace, id, entry) => authenticateChair?.trial?.assertRetry(workspace, id, entry) ?? Promise.resolve()
+				: undefined,
 			cockpitSessionId: webUiPageLoadRequestOriginNonceBrowserSessionBound
 				? createHash("sha256")
 						.update(String(req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]))
@@ -3733,6 +3768,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return httpServerStoppedAcceptingConnections;
 	};
 	const stopStartingNewBackgroundWork = (preserveAlreadyStartedQueueDispatches = false) => {
+		trialClose ??= trial?.close();
 		clearInterval(workspaceLifecycleOperationRecoveryTimer);
 		clearInterval(conversationSessionRecoveryTimer);
 		stopOutboundMessageChecks();
@@ -3773,6 +3809,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			dispatchedWorkMonitoringService.stop(),
 			cockpitBackfill.stop(),
 			deps.chiefConversation?.close(),
+			trialClose ?? trial?.close(),
 			recoveredCockpitAnswers,
 			Promise.resolve().then(() => {
 				stopReviewObserver?.();
@@ -3830,6 +3867,68 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	};
 
 	try {
+		// 监听前先接管已有记录。重启默认没有有效主持，不能让恢复器看见前一任的写权。
+		try {
+			const store = deps.readPrivateTrial && !deps.chair && !deps.chiefConversation ? await findTrial() : undefined;
+			if (store) {
+				const { workspaceId, taskId } = store.selected.task;
+				trial = new Trial(store, {
+					serialize: (run) =>
+						taskCardActionPerTaskCommandSerializer.runTaskCardActionCommandSeriallyForTaskCards(
+							workspaceId,
+							[taskId],
+							run,
+						),
+					live: () => findRuntimeSessionSummary(workspaceId, taskId),
+					liveSummary: (id) => findRuntimeSessionSummary(workspaceId, id),
+					workspacePath: () => deps.workspaceRegistry.getWorkspacePathById(workspaceId),
+					context: () => ({
+						runtimeApi,
+						taskCardActionApi: createTaskCardActions(createWorkspaceControlApi()),
+						kanbanRequestOriginActorEvidence: {
+							decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+						},
+					}),
+				});
+			}
+			const configuredChair = trial?.installation ?? deps.chair;
+			if (configuredChair) {
+				authenticateChair = await installChair(
+					configuredChair,
+					async (task, text, idempotencyKey) => {
+						const workspacePath = deps.workspaceRegistry.getWorkspacePathById(task.workspaceId);
+						if (!workspacePath) return false as const;
+						const result = await runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
+							{ workspaceId: task.workspaceId, workspacePath },
+							{
+								taskId: task.taskId,
+								expectedTaskCreatedAt: task.taskCreatedAt,
+								text,
+								idempotencyKey,
+								source: trial ? "chief_of_staff" : "user-intent",
+								maxWaitForAgentIdleMs: 3600000,
+								promptSha256: createHash("sha256").update(text).digest("hex"),
+							},
+							{
+								decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+								verifiedChairOperation: idempotencyKey,
+							},
+						);
+						if (!result.ok) {
+							if (!result.idempotencyConflict) return false as const;
+							throw new Error("改口通知未确认入队");
+						}
+					},
+					{ notifyQueueMutated: queuedTaskPromptDeliveryDispatcher.notifyQueueMutated },
+				);
+				await trial?.installed(authenticateChair);
+			}
+		} catch (error) {
+			if (deps.chair || !deps.readPrivateTrial) throw error;
+			// 可选试用的私有状态不得阻断普通看板。保留已接通的所属端写保护，绝不复活旧任。
+			trial?.unavailable();
+			deps.warn("助理试用状态暂不可用，已停止试用写入。普通看板继续运行。");
+		}
 		await new Promise<void>((resolveListen, rejectListen) => {
 			server.once("error", rejectListen);
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
@@ -3881,28 +3980,6 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
 		: getKanbanRuntimeOrigin();
 
-	if (deps.chair)
-		authenticateChair = await installChair(deps.chair, async (task, text, idempotencyKey) => {
-			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(task.workspaceId);
-			if (!workspacePath) throw new Error("委托项目不可用");
-			const result = await runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
-				{ workspaceId: task.workspaceId, workspacePath },
-				{
-					taskId: task.taskId,
-					expectedTaskCreatedAt: task.taskCreatedAt,
-					text,
-					idempotencyKey,
-					source: "user-intent",
-					maxWaitForAgentIdleMs: 3600000,
-					promptSha256: createHash("sha256").update(text).digest("hex"),
-				},
-				{
-					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
-					verifiedChairOperation: idempotencyKey,
-				},
-			);
-			if (!result.ok) throw new Error("改口通知未确认入队");
-		});
 	recoveredCockpitAnswers = recoverHandlingRecords()
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);

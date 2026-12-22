@@ -10,6 +10,7 @@ import { z } from "zod";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import { type ChairReceipt, type ChairRequest, receipt as chairReceipt, chairRequest } from "../chair/protocol";
+import { type TrialApi, trialAction, trialTarget } from "../chair/trial-contract";
 import type { ConversationConnection } from "../chief-of-staff/connection";
 import { submission as conversationSubmission } from "../chief-of-staff/conversation";
 import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
@@ -1141,6 +1142,9 @@ export interface RuntimeTrpcContext {
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	isManagedTask?: (workspace: string, taskId: string) => Promise<boolean>;
+	trial?: TrialApi;
+	checkTrialMessage?: (workspace: string, id: string, text: string) => Promise<void>;
+	checkTrialRetry?: (workspace: string, id: string, entry: string) => Promise<void>;
 	chair?: {
 		write(ctx: RuntimeTrpcContext, scope: RuntimeTrpcWorkspaceScope, input: ChairRequest): Promise<ChairReceipt>;
 	};
@@ -2310,9 +2314,11 @@ function assertOutboundWorkingAgentPromptQuotaBlind(
 	}
 }
 
+const trialBlockedMessage = "这张卡现在由助理管，要直接跟它说话，先结束试用。";
 const managedSessionWrites = new Set([
 	"runtime.createTaskConversationSession",
 	"runtime.resumeTaskConversationSession",
+	"runtime.reportTaskConversationSession",
 	"runtime.refreshTaskTerminal",
 	"runtime.sendTaskSessionInput",
 	"runtime.mutateTaskPromptDeliveryQueue",
@@ -2352,10 +2358,20 @@ const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNo
 					(typeof data.idempotencyKey === "string" && data.idempotencyKey.trim().startsWith("chair-"))
 				)
 					throw new TRPCError({ code: "FORBIDDEN" });
-				for (const field of ["taskId", "workspaceTaskId", "conversationSessionId", "attemptId"]) {
-					const id = data[field];
+				const target =
+					path === "runtime.mutateTaskPromptDeliveryQueue" && data.mutation && typeof data.mutation === "object"
+						? (data.mutation as Record<string, unknown>)
+						: data;
+				for (const field of [
+					"taskId",
+					"workspaceTaskId",
+					"conversationSessionId",
+					"targetTaskConversationSessionId",
+					"attemptId",
+				]) {
+					const id = target[field];
 					if (typeof id === "string" && (await ctx.isManagedTask?.(ctx.workspaceScope.workspaceId, id.trim())))
-						throw new TRPCError({ code: "FORBIDDEN" });
+						throw new TRPCError({ code: "FORBIDDEN", message: ctx.trial ? trialBlockedMessage : undefined });
 				}
 			}
 		}
@@ -2562,14 +2578,19 @@ const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }
 });
 async function assertOrdinaryOperation(
 	ctx: RuntimeTrpcContext,
-	input: { taskId: string; source?: string | null; idempotencyKey?: string | null },
+	input: { taskId: string; source?: string | null; idempotencyKey?: string | null; text?: string },
 ) {
 	if (
 		input.source?.trim() === "chief_of_staff" ||
 		input.idempotencyKey?.trim().startsWith("chair-") ||
 		(ctx.workspaceScope && (await ctx.isManagedTask?.(ctx.workspaceScope.workspaceId, input.taskId.trim())))
 	)
-		throw new TRPCError({ code: "FORBIDDEN", message: "受管委托需要主持授权。" });
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: ctx.trial ? trialBlockedMessage : "受管委托需要主持授权。",
+		});
+	if (ctx.workspaceScope && input.text)
+		await ctx.checkTrialMessage?.(ctx.workspaceScope.workspaceId, input.taskId.trim(), input.text);
 }
 const chairRouter = t.router({
 	write: workspaceProcedure
@@ -2608,6 +2629,15 @@ const conversationProcedure = cockpitProcedure.use(({ ctx, next }) => {
 	if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
 	return next({ ctx: { session: ctx.cockpitSessionId } });
 });
+const trialRouter = t.router({
+	status: conversationProcedure
+		.input(z.object({ target: trialTarget.optional() }).strict())
+		.mutation(({ ctx, input }) => ctx.trial?.status(ctx.session, input.target) ?? null),
+	act: conversationProcedure.input(trialAction).mutation(({ ctx, input }) => {
+		if (!ctx.trial) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "本机尚未设置试用" });
+		return ctx.trial.act(ctx.session, input);
+	}),
+});
 const conversationRouter = t.router({
 	snapshot: conversationProcedure
 		.input(z.object({ inputId: z.string().uuid().optional() }).strict())
@@ -2636,7 +2666,9 @@ const conversationRouter = t.router({
 			}
 			return true;
 		};
-		return ctx.chiefConversation.send(input, ctx.session, check);
+		const accepted = await ctx.chiefConversation.send(input, ctx.session, check);
+		ctx.trial?.invalidatePreview();
+		return accepted;
 	}),
 	stop: conversationProcedure
 		.input(z.object({ inputId: z.string().uuid(), turnId: z.string().min(1).max(256).optional() }).strict())
@@ -3626,6 +3658,8 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			await assertOrdinaryOperation(ctx, input);
+			if (input.targetTaskConversationSessionId && input.targetTaskConversationSessionId !== input.taskId)
+				await assertOrdinaryOperation(ctx, { taskId: input.targetTaskConversationSessionId, text: input.text });
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
 			if (input.source === "task_main_session_handover")
 				throw new TRPCError({ code: "FORBIDDEN", message: "交接首发仅允许由运行时投递。" });
@@ -3744,7 +3778,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskPromptDeliveryQueueMutateResponseSchema)
 		.mutation(async ({ ctx, input }) => {
 			if (input.mutation.kind === "enqueue_prompt_for_delivery_after_current_turn") {
+				await assertOrdinaryOperation(ctx, input.mutation);
+				if (input.mutation.workspaceTaskId && input.mutation.workspaceTaskId !== input.mutation.taskId)
+					await assertOrdinaryOperation(ctx, {
+						taskId: input.mutation.workspaceTaskId,
+						text: input.mutation.text,
+					});
 				assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.mutation.text);
+			} else if (input.mutation.kind === "retry_settled_failed_queued_prompt_delivery") {
+				await assertOrdinaryOperation(ctx, input.mutation);
+				await ctx.checkTrialRetry?.(
+					ctx.workspaceScope.workspaceId,
+					input.mutation.taskId,
+					input.mutation.queueEntryId,
+				);
 			}
 			return await ctx.runtimeApi.mutateTaskPromptDeliveryQueue(
 				ctx.workspaceScope,
@@ -6244,6 +6291,7 @@ type RuntimeAppRouterProcedureRecord = {
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
 	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
 	chair: typeof chairRouter;
+	chiefTrial: typeof trialRouter;
 	chiefConversation: typeof conversationRouter;
 	cockpit: typeof cockpitRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
@@ -6281,6 +6329,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
 	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,
 	chair: chairRouter,
+	chiefTrial: trialRouter,
 	chiefConversation: conversationRouter,
 	cockpit: cockpitRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,

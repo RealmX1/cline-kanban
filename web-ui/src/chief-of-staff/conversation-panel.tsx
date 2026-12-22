@@ -690,7 +690,7 @@ export function ConversationPanel({
 			if (generation === serial.current) {
 				const prior = sessionStorage.getItem(pendingKey);
 				setNotFound(!inFlight.current && !!prior && expected === prior && data.inputStatus === "not_found");
-				const accepted = prior ? data.messages.find((m) => m.inputId === prior) : undefined;
+				const accepted = prior ? data.messages.find((m) => !m.program && m.inputId === prior) : undefined;
 				if (accepted) {
 					setReplyTo(undefined);
 					confirmDraft(accepted.text, accepted.inputId);
@@ -792,6 +792,7 @@ export function ConversationPanel({
 			};
 			window.addEventListener("pageshow", show);
 			window.addEventListener("online", resume);
+			window.addEventListener("chief-trial-changed", resume);
 			window.addEventListener("offline", offline);
 			document.addEventListener("visibilitychange", resume);
 			void follow();
@@ -802,6 +803,7 @@ export function ConversationPanel({
 				window.clearTimeout(timer);
 				window.removeEventListener("pageshow", show);
 				window.removeEventListener("online", resume);
+				window.removeEventListener("chief-trial-changed", resume);
 				window.removeEventListener("offline", offline);
 				document.removeEventListener("visibilitychange", resume);
 			};
@@ -817,7 +819,7 @@ export function ConversationPanel({
 		return () => events.close();
 	}, [refresh, embedded]);
 	const current = state?.messages.at(-1);
-	const busy = current?.inputStatus === "received" || current?.inputStatus === "running";
+	const busy = !current?.program && (current?.inputStatus === "received" || current?.inputStatus === "running");
 	const restored = useRef<string | null>(null);
 	const list = useRef<HTMLDivElement>(null);
 	const content = useRef<HTMLDivElement>(null);
@@ -937,7 +939,8 @@ export function ConversationPanel({
 		setUnconfirmed(input.inputId);
 		try {
 			const accepted = embedded ? await embedded.send(input) : await request<Snapshot>({ action: "send", input });
-			if (embedded && !accepted?.messages.some((m) => m.inputId === input.inputId)) throw new Error("未确认接收");
+			if (embedded && !accepted?.messages.some((m) => !m.program && m.inputId === input.inputId))
+				throw new Error("未确认接收");
 			if (sessionStorage.getItem(pendingKey) === input.inputId) setReplyTo(undefined);
 			confirmDraft(input.text, input.inputId);
 		} catch (reason) {
@@ -945,7 +948,7 @@ export function ConversationPanel({
 				? embedded.snapshot(input.inputId)
 				: request<Snapshot>({ action: "snapshot", inputId: input.inputId })
 			).catch(() => null);
-			if (result?.messages.some((m) => m.inputId === input.inputId)) {
+			if (result?.messages.some((m) => !m.program && m.inputId === input.inputId)) {
 				if (sessionStorage.getItem(pendingKey) === input.inputId) setReplyTo(undefined);
 				confirmDraft(input.text, input.inputId);
 			} else if (reason instanceof RejectedInput && sessionStorage.getItem(pendingKey) === input.inputId) {
@@ -1134,9 +1137,15 @@ export function ConversationPanel({
 								key={m.inputId}
 								className="mb-7 min-w-0 text-[15px] leading-7 [overflow-wrap:anywhere]"
 							>
-								<p className="ml-auto w-fit max-w-[90%] rounded-2xl rounded-br-md bg-surface-3 px-4 py-2.5 whitespace-pre-wrap break-words">
-									{m.text}
-								</p>
+								{m.program ? (
+									<p className="border-l border-border-bright pl-3 text-sm text-text-secondary whitespace-pre-wrap break-words">
+										执行卡回报 · {m.text}
+									</p>
+								) : (
+									<p className="ml-auto w-fit max-w-[90%] rounded-2xl rounded-br-md bg-surface-3 px-4 py-2.5 whitespace-pre-wrap break-words">
+										{m.text}
+									</p>
+								)}
 								<div className="mt-5 mb-2 flex items-center gap-2 text-xs text-text-secondary">
 									<Orbit size={16} className="text-orange-300" />
 									Chief of Staff · {clock(m.recordedAt)}
@@ -1169,7 +1178,11 @@ export function ConversationPanel({
 										) : m.inputStatus === "not_recorded" ? (
 											"原话未能保存，未提交给模型"
 										) : m.inputStatus === "interrupted_before_start" ? (
-											"已在连接前停止"
+											m.program ? (
+												"等待补交回报"
+											) : (
+												"已在连接前停止"
+											)
 										) : m.inputStatus === "unknown" ? (
 											"本轮结果未知，未重发"
 										) : m.inputStatus === "interrupted" ? (

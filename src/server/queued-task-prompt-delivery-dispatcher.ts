@@ -233,7 +233,7 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		taskId: string,
 		key: string,
 		text: string,
-	) => Promise<null | (() => () => void)>;
+	) => Promise<null | ((() => () => void) & { trial?: boolean })>;
 	isMonitoringDeliveryAuthorized?: (input: {
 		workspaceId: string;
 		conversationSessionId: string;
@@ -829,6 +829,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const headEntry = awaitingEntries[0];
 		let deliveryLock: (() => void) | undefined;
 		let deliveryFinished = false;
+		let trialDelivery = false;
 		const checkMonitoringEntryAuthorization = async (
 			entry: QueuedTaskPromptDeliveryEntry,
 			final = false,
@@ -848,6 +849,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 						entry.text,
 					);
 					if (!acquire || deliveryFinished) return "unauthorized";
+					trialDelivery = acquire.trial === true;
 					if (final && !deliveryLock) deliveryLock = acquire();
 					return "authorized";
 				} catch {
@@ -1385,11 +1387,13 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			await validateNativeIndependentUserTurnBeforeTerminalWrite?.(phase);
 			await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite(phase);
 		};
-		if (isChairEntry(claimedHead))
+		if (isChairEntry(claimedHead)) {
+			validate.trial = trialDelivery;
 			validate.submitted = () => {
 				deliveryLock?.();
 				deliveryLock = undefined;
 			};
+		}
 		try {
 			let response: RuntimeTaskChatSendResponse;
 			try {
