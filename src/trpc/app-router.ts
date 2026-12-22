@@ -846,6 +846,8 @@ import {
 	taskLookupCandidatePreviewSchema,
 	taskLookupConversationIdentitySchema,
 	taskLookupConversationSchema,
+	taskLookupOnceInputSchema,
+	taskLookupOnceOutputSchema,
 } from "../core/task-lookup-conversation-contract";
 import type {
 	TaskMainSessionHandoverCancelRequest,
@@ -2981,6 +2983,20 @@ const runtimeApplicationSupportProcedureRouter = t.router({
 		.input(runtimeReadAgentPromptImageAttachmentsRequestSchema)
 		.output(z.array(runtimeTaskImageSchema))
 		.query(({ input }) => readPersistentAgentPromptImageAttachments(input.imageAttachmentIds)),
+	taskLookupStatus: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.output(z.object({ hotIndexEnabled: z.boolean() }))
+		.query(({ ctx }) => {
+			if (!ctx.taskLookupConversationApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			return { hotIndexEnabled: ctx.taskLookupConversationApi.hotIndexEnabled };
+		}),
+	lookupTaskOnce: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(taskLookupOnceInputSchema)
+		.output(taskLookupOnceOutputSchema)
+		.mutation(({ ctx, input, signal }) => {
+			if (!ctx.taskLookupConversationApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
+			// lookupOnce 在采集前使用查卡专用规则，拒绝时只返回固定分类。
+			return ctx.taskLookupConversationApi.lookupOnce(input, signal);
+		}),
 	createTaskLookupConversation: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(createTaskLookupConversationRequestSchema)
 		.output(taskLookupConversationSchema)

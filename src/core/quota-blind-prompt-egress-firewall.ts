@@ -1,3 +1,6 @@
+import type { TaskIndexingMaterial } from "./task-indexing-support-contract";
+import type { TaskLookupTurn } from "./task-lookup-conversation-contract";
+
 // Quota-Blind 防线 L4：Orchestrator / 自动化来源 -> Working Agent 出口提示词扫描器。
 // 承接并升级 c815a 实证中的手工正则防火墙，阻断订阅剩余额度、消耗速率、周/月限刷新倒计时、
 // 门槛比值 ρ 与 ResetCredit 等运维信号被误写入 Working Agent 的新任务提示词或排队消息。
@@ -107,4 +110,61 @@ export function formatQuotaBlindPromptEgressRejectionMessage(
 		`Quota-Blind 出口防火墙已拦截发往 Working Agent 的提示词：${summary}。` +
 		"请由编排层将配额节拍转译为纯业务任务调度指令（选卡、优先级、并发或推理档位），不得把订阅配额、消耗速率、重置倒计时或 ResetCredit 信息写入 Working Agent 上下文。"
 	);
+}
+
+// 问题沿用出站提示词防线。只对卡片和结果额外屏蔽容易夹带原生错误的术语。
+export function isTaskLookupQuestionSafeForAgent(text: string): boolean {
+	const normalized = text.replace(/\s+/gu, " ");
+	return (
+		!/you['’]ve hit your (?:(?:session|weekly) )?limit\b/iu.test(normalized) &&
+		scanOutboundWorkingAgentPromptForQuotaLeakage(normalized).allowed
+	);
+}
+
+/** 查卡内容可能引用原生错误。仅用于新索引及工作 Agent 输出，不改写历史。 */
+export function isTaskLookupTextSafeForAgent(text: string): boolean {
+	const normalized = text.replace(/\s+/gu, " ");
+	return (
+		!/usage[ _-]?limit|rate[ _-]?limit[ _-]?exceeded|try again at|quota[ _-]?exceeded|(?:sessionBudget|spendLimit)Exceeded|额度已用尽|已达到使用上限/iu.test(
+			normalized,
+		) && isTaskLookupQuestionSafeForAgent(normalized)
+	);
+}
+
+export function isTaskLookupMaterialSafeForAgent(m: TaskIndexingMaterial): boolean {
+	// 标题和进展可能分别给出主题与读数，完整相邻检查后再做摘录。
+	return isTaskLookupTextSafeForAgent(
+		[
+			m.title,
+			m.latestTaskProgressSummaryText,
+			m.prompt,
+			m.taskDescription,
+			m.taskReference.workspaceId,
+			m.taskReference.taskId,
+		].join("\n"),
+	);
+}
+
+export function hiddenTaskLookupCardsNotice(count: number) {
+	return `有 ${count} 张卡因可能含受限信息未展示。`;
+}
+
+function safeLookupFields(value: unknown): boolean {
+	if (typeof value === "string") return isTaskLookupTextSafeForAgent(value);
+	return !value || typeof value !== "object" || Object.values(value).every(safeLookupFields);
+}
+
+// 服务端和 CLI 都在截断之前检查原字段，不修改持久会话。
+export function filterTaskLookupResultForAgent(result: NonNullable<TaskLookupTurn["result"]>, hidden = 0) {
+	const candidates = result.candidates.filter(safeLookupFields);
+	const omitted = hidden + result.candidates.length - candidates.length;
+	const gaps = result.contextCompleteness.filter(isTaskLookupTextSafeForAgent);
+	if (gaps.length !== result.contextCompleteness.length) gaps.unshift("部分材料说明无法展示。");
+	if (omitted) gaps.unshift(hiddenTaskLookupCardsNotice(omitted));
+	return {
+		...result,
+		candidates,
+		contextCompleteness: gaps,
+		answerText: isTaskLookupTextSafeForAgent(result.answerText) ? result.answerText : "本次查询的摘要无法展示。",
+	};
 }
