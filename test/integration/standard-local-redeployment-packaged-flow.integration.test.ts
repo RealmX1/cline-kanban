@@ -826,6 +826,11 @@ process.stdout.write(receipt);
 							executionDirectory = join(fixture.fixtureRootDirectoryPath, randomUUID());
 							await writeFile(file, JSON.stringify({ ...request, ...variant, executionId: randomUUID() }));
 							const result = await invoke("prepare-redeployment", ["--request-file", file]);
+							if (variant.sourceValidationProfile === "fast_then_background") {
+								expect(result.code).toBe(1);
+								expect(result.stdout + result.stderr).toContain("普通发布必须完整前验");
+								continue;
+							}
 							expect(result.code, result.stderr).toBe(0);
 							expect((await observe()).recoveryEvidenceReady, JSON.stringify(variant)).toBe(false);
 						}
