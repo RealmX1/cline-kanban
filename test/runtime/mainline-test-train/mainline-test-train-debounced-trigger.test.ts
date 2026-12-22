@@ -701,6 +701,46 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect((await trigger("failed")).executed).toBe(0);
 	});
 
+	it("跨机协调延后仅尝试一次，保留待办给下次巡检", async () => {
+		let attempts = 0;
+		const result = await runDebouncedMainlineTestTrainTrigger({
+			repositoryPath: process.cwd(),
+			baseRef: "main",
+			stateRootDirectory: createTempStateDir(),
+			debounceSeconds: 0,
+			deps: {
+				sleep: async () => {
+					throw new Error("跨机等待不得在本轮重试");
+				},
+				readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+				readRuntimeEnvironment: () => ({
+					platformKey: "darwin-arm64-node22",
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => null,
+				readLatestRun: async () => null,
+				executeTrain: async () => {
+					attempts += 1;
+					return {
+						result: { outcome: "already_running", holder: null, coordinationDeferred: "等待专机" },
+						triage: null,
+					};
+				},
+			},
+		});
+		expect(result).toMatchObject({
+			outcome: "deferred_pending_followup",
+			coordinationDeferred: "等待专机",
+			runsExecuted: 0,
+		});
+		expect(attempts).toBe(1);
+		expect(JSON.parse(readFileSync(result.stateFilePath, "utf8"))).toMatchObject({
+			requestGeneration: 1,
+			lastConsumedGeneration: 0,
+		});
+	});
+
 	it("already_running 等待耗尽时不误推进 lastConsumedGeneration，且防抖期分支消失不空转重抢锁", async () => {
 		const stateDir = createTempStateDir();
 		const gitCommonDirectory = resolveGitCommonDirectory(process.cwd());
@@ -822,7 +862,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(trainCalls).toBe(1);
 	});
 
-	it("专机配置仅来自主仓本地单值，状态与试运行均应用一次有效改动阈值", async () => {
+	it("专机只限制并发，状态与试运行沿用共享合批策略和显式配置", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "dedicated" });
 		const key = "kanban.mainlineTestTrain.dedicated";
@@ -840,7 +880,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(status).toMatchObject({
 			dedicated: true,
 			maxConcurrentRuns: 1,
-			appliedPolicy: { minimumEffectiveCommits: 1 },
+			appliedPolicy: { minimumEffectiveCommits: 10, maxWaitMinutes: 360, minimumIntervalMinutes: 180 },
 		});
 		expect(isDedicatedTrain(repo.repositoryPath, "feature")).toBe(false);
 		expect(isDedicatedTrain(repo.repositoryPath, "refs/heads/main")).toBe(true);
@@ -852,7 +892,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 			...input,
 			dryRun: true,
 			stateRootDirectory: createTempStateDir(),
-			idleDispatchPolicy: { minimumEffectiveCommits: 10 },
+			idleDispatchPolicy: { minimumEffectiveCommits: 12 },
 			deps: {
 				...input.deps,
 				refreshAfterTrain: refresh,
@@ -865,10 +905,59 @@ describe("mainline-test-train-debounced-trigger", () => {
 				readLatestRun: async () => null,
 			},
 		});
-		expect(dry.dispatchEligibility?.appliedPolicy.minimumEffectiveCommits).toBe(1);
+		expect(dry.dispatchEligibility?.appliedPolicy.minimumEffectiveCommits).toBe(12);
 		expect(refresh).not.toHaveBeenCalled();
 		repo.runGit(["config", "--local", "--add", key, "false"]);
 		expect(await buildTrainStatusDispatchReadiness(input)).toMatchObject({ dedicated: false, maxConcurrentRuns: 2 });
+	});
+
+	it("专机已建基线时，一个普通提交不会绕过合批门槛", async () => {
+		const repo = createIsolatedGitTestWorkspaceFixture().createNonBareRepository({
+			repositoryDirectoryName: "dedicated-batching",
+			initialBranchName: "main",
+		});
+		repo.runGit(["config", "--local", "kanban.mainlineTestTrain.dedicated", "true"]);
+		const commit = (value: number) => {
+			writeFileSync(join(repo.repositoryPath, "example.ts"), `export const value = ${value};\n`);
+			return repo.commitAllRepositoryFilesAtDate({
+				message: `value ${value}`,
+				authorAndCommitterIsoDate: "2026-12-19T00:00:00Z",
+			});
+		};
+		const watermark = makeWatermark(commit(1), repo.runGit(["rev-parse", "HEAD^{tree}"]).stdout.trim());
+		commit(2);
+		const input = { repositoryPath: repo.repositoryPath, baseRef: "main" };
+		const status = await buildTrainStatusDispatchReadiness({
+			...input,
+			environmentKeySha256: ENV_KEY_1,
+			watermark,
+			latestRun: null,
+		});
+		expect(status).toMatchObject({
+			dedicated: true,
+			maxConcurrentRuns: 1,
+			wouldDispatchNow: false,
+			delta: { effectiveCommitCount: 1 },
+		});
+		const dry = await trigger({
+			...input,
+			stateRootDirectory: createTempStateDir(),
+			dryRun: true,
+			deps: {
+				...FORBID_REAL_CLI_DEPS,
+				readRuntimeEnvironment: () => ({
+					platformKey: watermark.platformKey,
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => watermark,
+				readLatestRun: async () => null,
+			},
+		});
+		expect(dry.dispatchEligibility).toMatchObject({
+			eligible: false,
+			deltaEvaluationReason: "insufficient_effective_commits",
+		});
 	});
 
 	it.each([true, false])("专机完车立即刷新，连续三趟交接待办，刷新失败保留已验证结果（成功 %s）", async (success) => {

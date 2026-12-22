@@ -396,7 +396,7 @@ async function waitUnlessStopped(durationMs: number, shouldStop: () => Promise<b
 /**
  * 让主线列车验证本次部署候选；结论以共享收据为准，调用方须在返回后重新读取收据。
  * - `after_publication`：列车被占用时有界等待；失败后归因并派修。
- * - `before_publication`：被占用时立即改由部署自行验证；失败由当前部署会话处理，不归因、不派修。
+ * - `before_publication`：被占用时有界等待，超时暂停发布；失败由当前部署会话处理，不归因、不派修。
  */
 export async function runMainlineTrainForDeploymentCandidate(options: {
 	directory: string;
@@ -451,7 +451,7 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 	const unusableReason = await findReasonCandidateCannotUseTrain(candidate);
 	if (unusableReason) return await usePrivateValidation(unusableReason);
 
-	const busyDeadline = Date.now() + (phase === "after_publication" ? (options.busyWaitMs ?? TRAIN_BUSY_WAIT_MS) : 0);
+	const busyDeadline = Date.now() + (options.busyWaitMs ?? TRAIN_BUSY_WAIT_MS);
 	await record({ status: "running" });
 	for (;;) {
 		if (await shouldStop()) {
@@ -512,7 +512,12 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 			}
 			return conclusion;
 		}
-		if (Date.now() >= busyDeadline) return await usePrivateValidation("列车正被其他运行占用");
+		if (Date.now() >= busyDeadline) {
+			const reason = "列车正被其他运行占用，等待同一提交的完整验证结论";
+			if (phase === "after_publication") return await usePrivateValidation(reason);
+			await record({ status: "environment_blocked", reason });
+			return { status: "environment_blocked", reason };
+		}
 		const stopped = await waitUnlessStopped(options.busyRetryIntervalMs ?? TRAIN_BUSY_RETRY_INTERVAL_MS, shouldStop);
 		if (!stopped && (await options.hasExistingConclusion?.())) {
 			await record({ status: "existing_conclusion", reason: "等待期间已有同一提交的结论" });

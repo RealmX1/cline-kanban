@@ -2,8 +2,10 @@ import { existsSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { publicMainRef } from "../src/cross-device-sync/public-first";
+import { readVerifiedRemoteTrainGreen } from "../src/cross-device-sync/train-integration";
+import { describeTrainCoordination } from "../src/cross-device-sync/train-lease";
 import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
-import { isDedicatedTrain, refreshAfterTrain, trainDispatchPolicy } from "../src/mainline-test-train/dedicated-train";
+import { isDedicatedTrain, refreshAfterTrain } from "../src/mainline-test-train/dedicated-train";
 import { effectiveTrainWatermark } from "../src/mainline-test-train/effective-train-watermark";
 import {
 	readPersistedProvenanceSnapshotStrict,
@@ -70,7 +72,11 @@ import {
 } from "../src/mainline-test-train/run-mainline-test-train-with-auto-triage";
 import { terminateOwnDescendantProcessesSync } from "../src/mainline-test-train/terminate-own-descendant-processes";
 import { readTrainFailureAssessment } from "../src/mainline-test-train/train-failure-assessment";
-import { pendingBatchSince, readTrainSupervision } from "../src/mainline-test-train/train-supervision";
+import {
+	pendingBatchSince,
+	readDispatchHistory,
+	readTrainSupervision,
+} from "../src/mainline-test-train/train-supervision";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
@@ -210,6 +216,7 @@ export async function buildTrainStatusDispatchReadiness(input: {
 	latestRun: MainlineTrainRunRecord | null;
 	latestAlert?: MainlineTrainAlertRecord | null;
 	persistedTriggerState?: DebouncedTriggerState | null;
+	history?: EvaluateMainlineTrainDispatchEligibilityOptions["history"];
 	batchClock?: EvaluateMainlineTrainDispatchEligibilityOptions["batchClock"];
 	mainlineHealth?: MainlineHealthAssessment | null;
 	env?: NodeJS.ProcessEnv;
@@ -314,18 +321,19 @@ export async function buildTrainStatusDispatchReadiness(input: {
 			input.mainlineHealth?.stateIntegrity === "corrupted" ||
 			(input.latestRun?.status === "failed" &&
 				(input.mainlineHealth?.recoveryEligibility.signalStrength === "strong_fix_landed" ||
-					input.mainlineHealth?.recoveryEligibility.eligibleForPriorityReverify)),
+					input.mainlineHealth?.recoveryEligibility.bypassMinimalDelta)),
 	);
 	const evaluateEligibility = input.deps?.evaluateDispatchEligibility ?? evaluateMainlineTrainDispatchEligibility;
 	const eligibility = await evaluateEligibility({
+		history: input.history,
+		fixKey: input.mainlineHealth?.recoveryEligibility.fixKey,
 		batchClock: input.batchClock,
 		repositoryPath: input.repositoryPath,
 		targetCommitSha: commitSha,
 		watermark: input.watermark,
 		latestRun: input.latestRun,
 		policy,
-		idlePolicy: trainDispatchPolicy(dedicated, policy?.idleDispatchPolicy),
-		ignoreIdleGate: persistedUnconsumedIgnoreIdleGate,
+		ignoreIdleGate: persistedUnconsumedIgnoreIdleGate || persistedUnconsumedForceRerun,
 		environmentChangedSinceWatermark,
 		recoveryFromFailedLatestRun,
 		hasPendingCoverageDebt: Boolean(input.mainlineHealth?.recoveryEligibility.bypassMinimalDelta),
@@ -505,7 +513,18 @@ async function main(): Promise<void> {
 						webEnvironmentKeySha256: webRuntimeEnv?.environmentKeySha256 ?? null,
 					})
 				: null;
+		const otherGreen =
+			latestRun?.status === "failed" && latestRun.targetCommitSha === observedBaseCommitSha
+				? await readVerifiedRemoteTrainGreen({
+						repoPath: canonicalRepoRoot,
+						baseRef: args.baseRef,
+						platformKey: runtimeEnv.platformKey,
+						targetCommitSha: observedBaseCommitSha,
+						cachedOnly: true,
+					}).catch(() => null)
+				: null;
 		const mainlineHealth = deriveMainlineHealthAssessment({
+			verifiedRemoteForFailedTarget: Boolean(otherGreen && otherGreen.lastGreenCommitSha === observedBaseCommitSha),
 			currentBaseCommitSha: observedBaseCommitSha,
 			currentBaseTreeOid: observedBaseTreeOid,
 			watermark: currentPlatformWatermark,
@@ -520,7 +539,20 @@ async function main(): Promise<void> {
 			reverifyBudgetCorrupted: budgetRead.kind === "corrupted",
 			redRecoveryPolicy: repoPolicy?.redRecoveryPolicy,
 		});
+		const coordination = await describeTrainCoordination(canonicalRepoRoot, args.baseRef, runtimeEnv.platformKey);
+		const remote = coordination.devices?.find((item) => !item.differences.length);
+		const localHistory = await readDispatchHistory({
+			gitCommonDirectory,
+			platformKey: runtimeEnv.platformKey,
+			baseRef: args.baseRef,
+		}).catch(() => ({ inFlight: true, lastOrdinaryStart: undefined }));
 		const dispatchReadiness = await buildTrainStatusDispatchReadiness({
+			history: {
+				...localHistory,
+				lastOrdinaryStart:
+					Math.max(localHistory.lastOrdinaryStart ?? 0, remote?.lastOrdinaryStart ?? 0) || undefined,
+				inFlight: localHistory.inFlight || Boolean(remote?.state === "running" && remote.expiresAt > Date.now()),
+			},
 			batchClock: (commits, at, baseline) =>
 				pendingBatchSince(
 					{ gitCommonDirectory, platformKey: runtimeEnv.platformKey, baseRef: args.baseRef },
@@ -548,6 +580,19 @@ async function main(): Promise<void> {
 					platformKey: runtimeEnv.platformKey,
 					baseRef: args.baseRef,
 					runtimeCompatibility: abiProbe,
+					coordination,
+					reuseBlocker:
+						latestRun?.status === "failed"
+							? "本机存在失败记录"
+							: currentPlatformWatermark?.lastGreenCommitSha === observedBaseCommitSha
+								? null
+								: !coordination.configured
+									? "未配置私有协调仓"
+									: coordination.error
+										? coordination.error
+										: !remote
+											? "缺少同环境执行记录或环境指纹不一致"
+											: "当前提交无可核验的完整绿证或快照已过期",
 					supervision: await readTrainSupervision({
 						gitCommonDirectory,
 						platformKey: runtimeEnv.platformKey,

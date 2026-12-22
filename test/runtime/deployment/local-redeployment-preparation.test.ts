@@ -3,6 +3,9 @@ import { join, resolve } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { analyzeLocalDeploymentExecutions } from "../../../src/deployment/local-deployment-execution";
 import { localDeploymentExecutionManifestSchema } from "../../../src/deployment/local-deployment-execution-contract";
+import { admitAndStartLocalRedeployment } from "../../../src/deployment/local-redeployment-admission";
+import * as ownedExecution from "../../../src/deployment/local-redeployment-owned-execution";
+import { assertRedeploymentResumePolicy } from "../../../src/deployment/local-redeployment-owned-execution";
 import {
 	chooseBoundDeploymentValidationProfile,
 	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
@@ -63,19 +66,62 @@ describe("构建前准备标准重部署", () => {
 		};
 		const result = await prepareLocalRedeployment(directory, request, executor);
 		const parsed = localRedeploymentRequestSchema.parse(request);
-		const defaultProfile = chooseBoundDeploymentValidationProfile(parsed, true);
-		expect(defaultProfile.sourceValidationProfile).toBe("fast_then_background");
-		expect(JSON.stringify(localRedeploymentRequestSchema.parse(JSON.parse(JSON.stringify(defaultProfile))))).toBe(
-			JSON.stringify(defaultProfile),
-		);
-		expect(chooseBoundDeploymentValidationProfile(parsed, false)).toBe(parsed);
-		const explicit = { ...parsed, sourceValidationProfile: "full_before_publication" as const };
-		expect(chooseBoundDeploymentValidationProfile(explicit, true)).toBe(explicit);
+		const defaultProfile = chooseBoundDeploymentValidationProfile(parsed);
+		expect(defaultProfile.sourceValidationProfile).toBe("full_before_publication");
+		expect(chooseBoundDeploymentValidationProfile(defaultProfile)).toBe(defaultProfile);
+		const versionedRelease = {
+			releaseRootDirectoryPath: "/releases",
+			storageCompatibilityEvidenceFilePath: "/proof",
+			storageCompatibilityEvidenceSha256: "a".repeat(64),
+		};
+		for (const variant of [parsed, { ...parsed, versionedRelease }]) {
+			expect(chooseBoundDeploymentValidationProfile(variant).sourceValidationProfile).toBe(
+				"full_before_publication",
+			);
+			await expect(
+				prepareLocalRedeployment(
+					directory,
+					{ ...variant, sourceValidationProfile: "fast_then_background" },
+					executor,
+				),
+			).rejects.toThrow("完整前验");
+			expect(() =>
+				chooseBoundDeploymentValidationProfile({
+					...variant,
+					packagedBrowserAcceptancePolicy: { allowHeadlessProtocolFallbackWhenLayerAReused: true },
+				}),
+			).toThrow("真实浏览器");
+		}
+		const prepared = await readFrozenLocalRedeploymentRequest(directory);
+		const start = vi
+			.spyOn(ownedExecution, "startPreparedLocalRedeployment")
+			.mockRejectedValue(new Error("仅测入口，不启动部署"));
+		try {
+			for (const input of [parsed, defaultProfile]) {
+				await expect(admitAndStartLocalRedeployment(directory, input, executor)).rejects.toThrow("仅测入口");
+			}
+			expect(JSON.parse(await readFile(join(directory, "redeployment-admission.json"), "utf8")).requestSha256).toBe(
+				prepared.requestSha256,
+			);
+		} finally {
+			start.mockRestore();
+		}
+		await expect(assertRedeploymentResumePolicy(directory, prepared)).resolves.toBeUndefined();
+		await expect(
+			assertRedeploymentResumePolicy(directory, { ...prepared, request: { ...parsed, versionedRelease } }),
+		).rejects.toThrow("历史版本化");
+		await expect(
+			assertRedeploymentResumePolicy(directory, {
+				...prepared,
+				request: { ...parsed, sourceValidationProfile: "fast_then_background" },
+			}),
+		).rejects.toThrow("完整前验");
 		expect(result.specification.command).toContain("run-redeployment");
 		expect(result.specification.resumeCommand).toEqual(result.specification.command);
 		await expect(readFile(join(repository.repositoryPath, "dist/cli.js"))).rejects.toThrow();
 		expect((await readFrozenLocalRedeploymentRequest(directory)).request).toMatchObject({
 			candidateSourceCommit: commit,
+			sourceValidationProfile: "full_before_publication",
 			previousDeploymentExecution: request.previousDeploymentExecution,
 			sourceValidationEvidenceFilePaths: request.sourceValidationEvidenceFilePaths,
 		});

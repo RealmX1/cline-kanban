@@ -365,8 +365,9 @@ describe("base-branch-sync-validation-planner", () => {
 		expect(customTier1.warnings.some((warning) => warning.includes("requiredValidationCoverage"))).toBe(true);
 	});
 
-	it("重吸收换 HEAD 后默认工作树账本 ID 保持稳定，且高爆破纯后端自动附 --skip-web", () => {
+	it("明确要求全验时重吸收换 HEAD 后默认工作树账本 ID 保持稳定，纯后端附 --skip-web", () => {
 		const round1 = planBaseBranchSyncValidation({
+			requireFull: true,
 			policy: REAL_POLICY,
 			policySha256: REAL_POLICY_SHA,
 			affectedPlan: makeAffectedPlan({
@@ -388,6 +389,7 @@ describe("base-branch-sync-validation-planner", () => {
 			worktreeRootPath: "/tmp/wt-card-1",
 		});
 		const round2 = planBaseBranchSyncValidation({
+			requireFull: true,
 			policy: REAL_POLICY,
 			policySha256: REAL_POLICY_SHA,
 			affectedPlan: makeAffectedPlan({
@@ -426,6 +428,7 @@ describe("base-branch-sync-validation-planner", () => {
 
 	it("高爆破含前端改动生成不带 --skip-web 的增量命令，且命中串行集成测试时如实报告 heavy-test", () => {
 		const webHbr = planBaseBranchSyncValidation({
+			requireFull: true,
 			policy: REAL_POLICY,
 			policySha256: REAL_POLICY_SHA,
 			affectedPlan: makeAffectedPlan({
@@ -1020,8 +1023,9 @@ describe("base-branch-sync-validation-planner", () => {
 		const repoPolicy = mainlineTestTrainPolicyFileSchema.parse(repoPolicyRaw);
 		expect(resolveIdleDispatchPolicy(repoPolicy)).toEqual({
 			...DEFAULT_IDLE_DISPATCH_POLICY,
-			minimumEffectiveCommits: 5,
-			maxWaitMinutes: 120,
+			minimumEffectiveCommits: 10,
+			maxWaitMinutes: 360,
+			minimumIntervalMinutes: 180,
 		});
 
 		const legacyPolicy = mainlineTestTrainPolicyFileSchema.parse({ schemaVersion: 1, enabled: true });
@@ -1106,9 +1110,10 @@ describe("任务验证资格与首次范围", () => {
 		npmExecutablePath: "/node/npm",
 		taskValidation: eligibility,
 	};
-	it("旧端保留原强度，新端即使契约与高扇出重合也运行契约护栏", () => {
+	it("旧端明确告警，契约与高扇出重合也运行契约护栏", () => {
 		const legacy = planBaseBranchSyncValidation({ ...input, taskValidation: undefined });
-		expect(legacy.route).toBe("inline_full_before_handback");
+		expect(legacy.route).toBe("defer_heavy_to_train");
+		expect(legacy.warnings.join(" ")).toContain("task_validation_reuse_v1");
 		expect(legacy.validationPlan.schemaVersion).toBe(1);
 		const current = planBaseBranchSyncValidation({
 			...input,

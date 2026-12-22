@@ -16,8 +16,9 @@
 	},
 	"idleDispatchPolicy": {
 		"enabled": true,
-		"minimumEffectiveCommits": 5,
-		"maxWaitMinutes": 120,
+		"minimumEffectiveCommits": 10,
+		"maxWaitMinutes": 360,
+		"minimumIntervalMinutes": 180,
 		"skipDocsOnlyDelta": true,
 		"nonCodePathGlobs": ["docs/**", "*.md", "**/*.md", "LICENSE", "LICENSE*", "CHANGELOG*", ".plan/**", "man/**"],
 		"launchdStartIntervalSeconds": 300

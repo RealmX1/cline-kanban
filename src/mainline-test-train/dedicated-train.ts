@@ -1,6 +1,5 @@
 import { fetchPublicMain, publicMainRef } from "../cross-device-sync/public-first";
 import { tryRunGit } from "../validation-cache/validation-cache-io";
-import { type IdleDispatchPolicyInput, resolveIdleDispatchPolicy } from "./base-branch-sync-validation-planner";
 
 /** 专机只改变调度。仓库里的测试策略对象仍用于跨机核验严格绿证。 */
 export function isDedicatedTrain(repositoryPath: string, baseRef: string): boolean {
@@ -9,11 +8,6 @@ export function isDedicatedTrain(repositoryPath: string, baseRef: string): boole
 		tryRunGit(repositoryPath, ["config", "--local", "--bool", "--get-all", "kanban.mainlineTestTrain.dedicated"]) ===
 			"true"
 	);
-}
-
-export function trainDispatchPolicy(dedicated: boolean, policy?: IdleDispatchPolicyInput) {
-	const resolved = resolveIdleDispatchPolicy(policy);
-	return dedicated ? { ...resolved, minimumEffectiveCommits: 1 } : resolved;
 }
 
 /** 只前移已核验的公开引用，不触碰主工作树。刷新故障不改写已完成的测试结论。 */

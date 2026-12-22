@@ -29,14 +29,16 @@ import {
 	toRemoteTrackingNotesRef,
 } from "./notes";
 import { digest, publicGitEnv } from "./public-first";
+import { trainEnvironment, trainEnvironmentKey } from "./train-environment";
 
 const oid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u);
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/u);
 const runId = z.string().regex(/^[A-Za-z0-9_.-]{1,160}$/u);
 const environment = { rootEnvironmentKeySha256: sha256, webEnvironmentKeySha256: sha256 };
 const policyStages = mainlineTrainStageNameSchema.options;
-const proofSchema = z.strictObject({
+export const proofSchema = z.strictObject({
 	kind: z.literal("strict-train-green"),
+	trainEnvironmentKey: sha256.optional(),
 	schemaVersion: z.literal(1),
 	baseRef: z.string().min(1),
 	platformKey: z.string().min(1),
@@ -57,6 +59,7 @@ const proofSchema = z.strictObject({
 type Proof = z.infer<typeof proofSchema>;
 
 export interface StrictTrainEvidence {
+	trainEnvironmentKey?: string;
 	treeOid: string;
 	contentManifestSha256: string;
 	rootEnvironmentKeySha256: string;
@@ -76,7 +79,7 @@ async function proofDirectory(input: TrainScope) {
 	);
 }
 
-async function policyOid(repoPath: string, commit: string) {
+export async function policyOid(repoPath: string, commit: string) {
 	const result = await runGit(
 		repoPath,
 		["rev-parse", "--verify", `${oid.parse(commit)}:test/mainline-test-train-policy.json`],
@@ -103,6 +106,7 @@ export async function stageStrictGreenProof(
 	if (!tree.ok || tree.stdout !== e.treeOid || Date.parse(input.verifiedAtIso) > Date.now()) return null;
 	const proof = proofSchema.parse({
 		kind: "strict-train-green",
+		trainEnvironmentKey: e.trainEnvironmentKey,
 		schemaVersion: 1,
 		baseRef: input.baseRef,
 		platformKey: input.platformKey,
@@ -154,14 +158,15 @@ export async function republishStrictGreenProof(input: TrainScope, watermark: Pl
 		proof.commitOid,
 	);
 	const sameProof = (record: unknown) => JSON.stringify(record) === JSON.stringify(proof);
-	if (remoteNotes.some(sameProof)) return;
+	if (remoteNotes.some(sameProof)) return proof;
 	const notes = await readNoteRecords(input.repoPath, GREEN_ATTESTATION_NOTES_REF, proof.commitOid);
 	if (!notes.some(sameProof)) await attachStrictGreenProof(input.repoPath, proof);
-	await syncNotesWithCoordinationRemote({
+	const sync = await syncNotesWithCoordinationRemote({
 		repoPath: input.repoPath,
 		notesRef: GREEN_ATTESTATION_NOTES_REF,
 		push: true,
 	});
+	return sync.outcome === "unknown" ? null : proof;
 }
 
 function installedEnvironment(input: TrainScope) {
@@ -292,6 +297,15 @@ async function loadRemoteGreen(input: ReadScope): Promise<PlatformGreenWatermark
 	const env = installedEnvironment(input);
 	if (!env) return null;
 	// 同一平台键可有多个 Node 补丁版本或安装状态，先匹配完整证据再选最近一次。
+	const policyContents = await runGit(repoPath, ["cat-file", "blob", policy], {
+		env: publicGitEnv(),
+		trimStdout: false,
+	});
+	if (!policyContents.ok) return null;
+	const localKey = trainEnvironmentKey({
+		...trainEnvironment(repoPath, env.root, env.web),
+		policy: digest(policyContents.stdout),
+	});
 	const proof = candidates
 		.filter(
 			(item) =>
@@ -300,6 +314,7 @@ async function loadRemoteGreen(input: ReadScope): Promise<PlatformGreenWatermark
 				item.treeOid === tree &&
 				item.policyOid === policy &&
 				Date.parse(item.verifiedAtIso) <= Date.now() &&
+				item.trainEnvironmentKey === localKey &&
 				matchesEnvironment(env, item),
 		)
 		.sort((a, b) => Date.parse(b.verifiedAtIso) - Date.parse(a.verifiedAtIso))[0];

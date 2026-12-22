@@ -99,7 +99,6 @@ export async function observeLegacyDependencyRecovery(
 		!previous ||
 		!attempt ||
 		request.versionedRelease ||
-		request.sourceValidationProfile !== "fast_then_background" ||
 		budget.stage !== stage ||
 		failure?.classification !== "unclassified_failure" ||
 		failure.logicalResource !== stage ||
@@ -113,7 +112,6 @@ export async function observeLegacyDependencyRecovery(
 	if (
 		!prior ||
 		prior.request.versionedRelease ||
-		prior.request.sourceValidationProfile !== "fast_then_background" ||
 		prior.request.sourceCheckoutPath !== request.sourceCheckoutPath ||
 		prior.request.deploymentNodeBinaryPath !== request.deploymentNodeBinaryPath ||
 		(await realpath(failure.originalErrorReference)) !== failure.originalErrorReference

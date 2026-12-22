@@ -7,6 +7,7 @@ import {
 	assertLocalRedeploymentNotRevoked,
 	assertLocalRedeploymentOwnerStillEligible,
 	canonicalizeLocalRedeploymentRequest,
+	chooseBoundDeploymentValidationProfile,
 	executeLocalRedeploymentFile,
 	localRedeploymentRequestSchema,
 	localRedeploymentSha256,
@@ -78,7 +79,7 @@ export async function prepareLocalRedeploymentRepairContinuation(
 	failedExecutionDirectory = resolve(failedExecutionDirectory);
 	const failed = await readFrozenLocalRedeploymentRequest(failedExecutionDirectory);
 	assertLocalRedeploymentNotRevoked(failedExecutionDirectory);
-	const request = localRedeploymentRequestSchema.parse(raw);
+	const request = chooseBoundDeploymentValidationProfile(localRedeploymentRequestSchema.parse(raw));
 	if (
 		directory === failedExecutionDirectory ||
 		request.executionId === failed.request.executionId ||

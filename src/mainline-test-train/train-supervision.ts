@@ -32,6 +32,7 @@ const flight = z.object({
 	started: z.number(),
 	heartbeat: z.number(),
 	retired: z.boolean().optional(),
+	dispatch: z.object({ at: z.number(), fix: z.string().optional(), snapshot: z.string() }).optional(),
 	phase: z.enum(["checkout", "stage", "triage", "publication", "concluding"]),
 	progress: z.number(),
 });
@@ -39,6 +40,8 @@ const schema = z.object({
 	version: z.literal(1),
 	active: z.array(flight),
 	latestStart: z.number(),
+	lastOrdinaryStart: z.number().optional(),
+	lastFix: z.string().optional(),
 	latestRunId: z.string().optional(),
 	latestTarget: z.string().optional(),
 	pendingSince: z.number().optional(),
@@ -103,7 +106,7 @@ export async function readTrainOutage(scope: Scope) {
 	}
 }
 
-// 与发车后的停滞计时分开。只记尚未凑满一批的提交，防止分支开发时间和验证耗时提前触发超时。
+// 与发车后的停滞计时分开。记录尚未覆盖的提交，防止分支开发时间和验证耗时提前触发超时。
 export async function pendingBatchSince(
 	scope: Scope,
 	commits: string[],
@@ -128,6 +131,59 @@ export async function pendingBatchSince(
 	};
 	// 查询时由外层 supervision 报告损坏，仍展示其余诊断。实际触发不能覆盖损坏现场。
 	return record ? withTrainStateLock(scope, observe) : observe().catch(() => now);
+}
+
+export async function readDispatchHistory(scope: Scope) {
+	const state = await readState(scope);
+	return {
+		lastOrdinaryStart: state.lastOrdinaryStart,
+		lastFix: state.lastFix,
+		inFlight: state.active.some((run) => !run.retired && !expired(run, Date.now())),
+	};
+}
+
+// 放在执行槽中暂存。只有列车给出真实结论才消费发车间隔或修复机会。
+export async function recordDispatchStart(
+	scope: Scope,
+	runId: string,
+	at: number,
+	interval: number,
+	snapshot: string,
+	fix?: string,
+) {
+	return withTrainStateLock(scope, async () => {
+		const state = await readState(scope);
+		const flight = state.active.find((item) => item.runId === runId && !item.retired);
+		if (
+			!flight ||
+			flight.dispatch ||
+			state.active.some((run) => run.runId !== runId && !run.retired && !expired(run, Date.now()))
+		)
+			return false;
+		if (
+			fix
+				? state.lastFix === fix
+				: state.lastOrdinaryStart !== undefined && at < state.lastOrdinaryStart + interval * minute
+		)
+			return false;
+		flight.dispatch = { at, fix, snapshot };
+		await writeJsonAtomically(`${pathFor(scope)}.json`, state);
+		return true;
+	});
+}
+
+function commitDispatch(state: State, run: z.infer<typeof flight>) {
+	if (!run.dispatch || run.retired) return;
+	if (run.dispatch.fix) state.lastFix = run.dispatch.fix;
+	else state.lastOrdinaryStart = Math.max(state.lastOrdinaryStart ?? 0, run.dispatch.at);
+	delete run.dispatch;
+}
+
+// 进程在写槽位后、记结论前退出时按同一 runId 对账，不让中断占用下一次资格。
+async function finishDispatch(scope: Scope, state: State, run: z.infer<typeof flight>) {
+	if (!run.dispatch || run.retired || state.latestRunId !== run.runId) return;
+	if ((await readPlatformMainlineTrainWatermark(scope))?.latestRunId === run.runId) commitDispatch(state, run);
+	else interrupt(state, "interrupted", run.target, run.dispatch.snapshot, Date.now());
 }
 
 export async function readTrainSupervision(scope: Scope) {
@@ -210,6 +266,7 @@ async function reconcileFlights(scope: Scope, state: State) {
 		const lease = await acquireMainlineTestTrainLock({ ...scope, platformKey: run.key, runId: "inspect" });
 		if (lease.acquired) {
 			await lease.release();
+			await finishDispatch(scope, state, run);
 			state.active = state.active.filter((item) => item !== run);
 		}
 	}
@@ -254,6 +311,12 @@ export async function observeTrainOutcome(
 		if (input.runId && (input.kind === "green" || input.kind === "failed" || input.kind === "persistent_failure")) {
 			const slot = await readPlatformMainlineTrainWatermark(scope);
 			if (slot && slot.latestRunId !== input.runId) return;
+		}
+		const execution = state.active.find((item) => item.runId === input.runId);
+		if (execution?.dispatch) {
+			if (input.kind === "green" || input.kind === "failed") commitDispatch(state, execution);
+			else if (input.kind === "interrupted" || input.kind === "integrity" || input.kind === "environment_blocked")
+				delete execution.dispatch;
 		}
 		if (input.kind === "pending" && !state.active.length && !state.issue) {
 			state.pendingSince ??= Date.now();
@@ -342,6 +405,7 @@ export async function registerTrain(scope: Scope, runId: string, target: string,
 				}
 			}
 			// 内核锁已释放但未结案的旧记录不能再占槽。
+			for (const run of state.active) if (free.has(run.key)) await finishDispatch(scope, state, run);
 			state.active = state.active.filter((run) => !free.has(run.key));
 			const dedicated = isDedicatedTrain(scope.gitCommonDirectory, scope.baseRef);
 			const key = keys.find((k) => free.has(k));
@@ -387,6 +451,8 @@ export async function registerTrain(scope: Scope, runId: string, target: string,
 					try {
 						await withTrainStateLock(scope, async () => {
 							const latest = await readState(scope);
+							const run = latest.active.find((item) => item.runId === runId);
+							if (run) await finishDispatch(scope, latest, run);
 							latest.active = latest.active.filter((item) => item.runId !== runId);
 							await save(scope, latest);
 						});

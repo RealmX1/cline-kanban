@@ -321,11 +321,18 @@ describe("部署候选交由主线列车验证", { timeout: 30_000 }, () => {
 		});
 	});
 
-	it("列车被占用：上线前立即自行验证，上线后等待，等到同提交结论时不再重跑", async () => {
+	it("列车被占用：上线前后均等待，前验超时暂停，等到同提交结论时不再重跑", async () => {
 		const busy = { outcome: "already_running", holder: null };
 		const before = createCandidate();
 		before.respond("train", [busy]);
-		expect(await before.run("before_publication")).toMatchObject({ status: "private_validation" });
+		expect(await before.run("before_publication", { hasExistingConclusion: async () => true })).toMatchObject({
+			status: "existing_conclusion",
+		});
+		const timedOut = createCandidate();
+		timedOut.respond("train", [busy]);
+		expect(await timedOut.run("before_publication", { busyWaitMs: 0 })).toMatchObject({
+			status: "environment_blocked",
+		});
 		expect(before.calls("train")).toHaveLength(1);
 
 		const after = createCandidate();

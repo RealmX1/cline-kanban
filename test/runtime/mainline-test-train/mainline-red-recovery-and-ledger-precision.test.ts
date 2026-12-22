@@ -835,6 +835,35 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 		expect(strongSignal.matchedViaAstClosure).toBe(true);
 		expect(strongSignal.matchedFiles).toContain("src/demo-helper.ts");
 		expect(strongSignal.fixLandedAtEpochMs).not.toBeNull();
+		const fromTypecheck = (errorSummary: string, stage: "typecheck" | "web:typecheck" = "typecheck") =>
+			evaluateStrongFixSignalSinceFailedRun({
+				repositoryPath: repo.repositoryPath,
+				failedRun: {
+					...failedRun,
+					failingTestFiles: [],
+					stages: [
+						{
+							stage,
+							status: "failed",
+							exitCode: 2,
+							receiptPath: null,
+							durationMs: 1,
+							failingTestFiles: [],
+							errorSummary,
+						},
+					],
+				},
+				targetCommitSha: fixCommitSha,
+				currentRootEnvironmentKeySha256: failedRun.environmentKeySha256,
+			});
+		expect(fromTypecheck("src/demo-helper.ts(2,3): error TS2322")).toMatchObject({
+			matched: true,
+			fixCommit: fixCommitSha,
+		});
+		expect(fromTypecheck("src/demo-helper.tsx(2,3): error TS2322").matched).toBe(false);
+		expect(fromTypecheck("other/src/demo-helper.ts(2,3): error").matched).toBe(false);
+		expect(fromTypecheck("src/demo-helper.ts(2,3): error", "web:typecheck").matched).toBe(false);
+		expect(fromTypecheck("exitCode=2").matched).toBe(false);
 
 		// C) Write-Ahead 崩溃不重跑：started 态持有人进程死亡后保守转为 interrupted 占预算，拒绝再次预约
 		const crashStateDir = createTrackedTempDir("reverify-crash-");
@@ -1245,9 +1274,9 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 			nowMs: Date.parse("2026-12-15T10:30:00.000Z"),
 			deps: { observeRunningTasks: busyRunningTasks, sampleHostIdle: idleGateHost },
 		});
-		expect(defaultBusy.deltaEvaluationReason).toBe("pending_coverage_debt");
-		expect(defaultBusy.eligible).toBe(true);
-		expect(defaultBusy.deferReason).toBeNull();
+		expect(defaultBusy.deltaEvaluationReason).toBe("docs_only_delta");
+		expect(defaultBusy.eligible).toBe(false);
+		expect(defaultBusy.deferReason).toBe("docs_only_delta");
 
 		// 旧配置仍可读取
 		const optInBusy = await evaluateMainlineTrainDispatchEligibility({
@@ -1261,8 +1290,8 @@ describe("73fbe Phase 0–2：红灯恢复、四维健康、账本精确失活�
 			nowMs: Date.parse("2026-12-15T10:30:00.000Z"),
 			deps: { observeRunningTasks: busyRunningTasks, sampleHostIdle: idleGateHost },
 		});
-		expect(optInBusy.eligible).toBe(true);
-		expect(optInBusy.mode).toBe("resource_queue");
+		expect(optInBusy.eligible).toBe(false);
+		expect(optInBusy.mode).toBeNull();
 	});
 
 	it("RVF 回归补全：stdout 含 canary 标题不误杀、闸门忙时恢复入队、--allow-defer-when-train-red 硬门禁、缺失运行记录不误判绿灯、畸形等待事件安全跳过", async () => {
