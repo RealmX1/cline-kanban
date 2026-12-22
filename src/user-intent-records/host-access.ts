@@ -138,7 +138,7 @@ export interface UserIntentHostAccess {
 	}): Promise<HostMessageDeliveryReport | null>;
 }
 
-/** 驾驶舱私有读取端的消费字段。运行时传入 readCockpitEvidenceByRecordId，不接受页面回执代替。 */
+/** 驾驶舱私有读取端的消费字段，不接受页面回执代替。 */
 export type ReadCockpitEvidence = (recordId: string) => {
 	actor: { kind: "browser"; sessionId: string; instanceId: string | null };
 	question: string | null;
@@ -161,7 +161,15 @@ export type ReadCockpitEvidence = (recordId: string) => {
 		expectedRevision: string;
 		channel: "cockpit" | "conversation";
 	} & (
-		| { kind: "comment"; text: string; partId?: string; parentId?: string; questionId?: string }
+		| {
+				kind: "comment";
+				text: string;
+				partId?: string;
+				parentId?: string;
+				questionId?: string;
+				/** 坐标归驾驶舱原证据，随记录号、所见版本和图片部件定位。 */
+				point?: { x: number; y: number };
+		  }
 		| {
 				kind: "answer";
 				questionId: string;
@@ -171,7 +179,7 @@ export type ReadCockpitEvidence = (recordId: string) => {
 					freeformText: string | null;
 				}[];
 		  }
-		| { kind: "hold" | "resume" | "reschedule" | "cancelUnreceived" }
+		| { kind: "hold" | "resume" | "reschedule" | "acceptAsIs" | "cancelUnreceived" }
 	);
 	answers: readonly {
 		question: string;

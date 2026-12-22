@@ -76,6 +76,7 @@ const browserRecordSchema = z
 			: r.entries.length === 1 && !r.entries[0]?.question,
 	);
 
+export { browserRecordSchema };
 export type BrowserRecord = z.infer<typeof browserRecordSchema>;
 const file = (storage: RecordsStorage) => recordsPaths.browserSubmissions(storage.rootDirectory);
 function digest(value: string) {
