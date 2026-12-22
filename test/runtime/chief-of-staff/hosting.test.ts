@@ -141,3 +141,31 @@ it("保管失败不吊销旧任，锁忙不开接管，写入方拿不到权限�
 	expect(control.writer("one", change)("a", operation)).toBe(42);
 	expect(operation.mock.calls).toEqual([[]]);
 });
+
+it.each(["revoke", "replace"] as const)(
+	"直接从目标授权库核验 %s 后的旧凭证，重开连接也不能同步或异步写入",
+	async (mode) => {
+		const issue = vi.fn();
+		first.replace(admin, "first", randomUUID(), null, issue);
+		const old = issue.mock.calls[0][0];
+		first.accept(old);
+		const reopened = new RoleAuthority(join(root, "a"), "a", admin);
+		const write = vi.fn(() => "written");
+		const save = vi.fn(async () => "saved");
+		expect(reopened.withGrant(old, write)).toBe("written");
+		if (mode === "revoke") first.revoke(admin, old.grant);
+		else first.replace(admin, "next", randomUUID(), old.grant, issue);
+		write.mockClear();
+		for (const target of [reopened, new RoleAuthority(join(root, "a"), "a", admin)]) {
+			expect(() => target.withGrant(old, write)).toThrow("吊销");
+			await expect(target.register(old, save)).rejects.toThrow("吊销");
+		}
+		expect(write).not.toHaveBeenCalled();
+		expect(save).not.toHaveBeenCalled();
+		if (mode === "revoke") first.replace(admin, "next", randomUUID(), null, issue);
+		const next = issue.mock.calls[1][0];
+		first.accept(next);
+		expect(reopened.withGrant(next, write)).toBe("written");
+		expect(await reopened.register(next, save)).toBe("saved");
+	},
+);

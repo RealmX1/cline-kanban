@@ -38,6 +38,7 @@ const LOCK_HEARTBEATS_PER_STALE_PERIOD = 5;
 const LOCK_HOLDER_IDENTITY_JUDGEMENTS_PER_STALE_PERIOD = 4;
 /** setInterval 的上限；超过它 Node 会把间隔改成 1 毫秒。 */
 const LONGEST_TIMER_INTERVAL_MS = 2_147_483_647;
+export class RecordsLockTimeout extends Error {}
 const LOCK_ACQUIRE_TIMEOUT_MS = 15_000;
 const LOCK_RETRY_INTERVAL_MS = 25;
 /** 接管只有几次文件操作；接管闸放了这么久还在，就是建它的进程中途没了。比等锁上限短，等的一方来得及恢复。 */
@@ -450,7 +451,7 @@ export async function withRecordsFileLock<T>(
 		let retriesImmediately = observed === null;
 		if (observed !== null && (await isObservedLockFileStale(observed, Date.now(), judgement)))
 			retriesImmediately = await takeOverStaleLockFile(lockPath, observed);
-		if (Date.now() > deadline) throw new Error(`等不到写锁：${lockPath}`);
+		if (Date.now() > deadline) throw new RecordsLockTimeout(`等不到写锁：${lockPath}`);
 		if (!retriesImmediately) await new Promise((resolve) => setTimeout(resolve, retryIntervalMs));
 	}
 	const heartbeat = startLockFileHeartbeat(lockPath, token, heartbeatIntervalMs);
@@ -473,6 +474,10 @@ export function resolveUserIntentRecordsRootDirectory(environment: NodeJS.Proces
 
 export const recordsPaths = {
 	browserSubmissions: (root: string) => join(root, "browser-submissions.jsonl"),
+	cockpitProgress: (root: string, localKey: string) =>
+		join(root, "cockpit-progress", `${encodeURIComponent(localKey)}.json`),
+	cockpitCursor: (root: string, sourceKey: string) =>
+		join(root, "cockpit-cursors", `${encodeURIComponent(sourceKey)}.json`),
 	formatVersion: (root: string) => join(root, "format-version.json"),
 	utteranceDirectory: (root: string) => join(root, "utterances"),
 	utteranceMonthFile: (root: string, yearMonth: string) => join(root, "utterances", `${yearMonth}.jsonl`),

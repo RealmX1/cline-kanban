@@ -60,9 +60,9 @@ function useDatabase<T>(write: boolean, missing: T, work: (db: Database.Database
 		db.close();
 	}
 }
-export function withRecordLock<T>(run: () => Promise<T>) {
+export function withRecordLock<T>(run: () => Promise<T>, retries?: number) {
 	mkdirSync(handlingDirectory(), { recursive: true, mode: 0o700 });
-	return lockedFileSystem.withLock({ path: file() }, run);
+	return lockedFileSystem.withLock({ path: file(), retries }, run);
 }
 type Stored = { evidence: string; workspace: string | null; committed: number };
 function parse(record: Stored) {

@@ -144,8 +144,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "2f6b4d386150e594c16e320361013489ae697ad67e94e645df9563cb678fa0ac",
-		"compatibleChangeReason": "新增独立的浏览器记录文件，未改变旧记录的格式和位置。旧版不读此文件，仍可读写原台账。"
+		"shapeSha256": "bb22a8efed61e0daa4a62f6fef06cbeaa0e097ce74a513203f4b74af048c2fc0",
+		"compatibleChangeReason": "增加驾驶舱补读的独立游标和进度文件。旧版忽略这两类文件，原话与决定的格式不变。新版从首条开始补读旧库，按所属实例和记录号判重。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

@@ -274,6 +274,7 @@ import {
 	readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
 } from "../trpc/work-unit-relation-read-api";
 import { createWorkspaceApi } from "../trpc/workspace-api";
+import { createCockpitBackfill } from "../user-intent-records/cockpit-backfill";
 import {
 	type ActiveRuntimeSessionShutdownResult,
 	countAcpTaskSessionsInterruptedByRuntimeExit,
@@ -824,6 +825,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return Array.from(summariesByTaskId.values());
 	};
 	// 派出工作的监控：规则循环与通知，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
+	const cockpitBackfill = createCockpitBackfill(deps.warn);
 	const cockpit = createCockpitService(
 		(target) => collectItems(listProjectRuntimeSessionSummaries, deps.cockpitProviders, target),
 		async (workspaceId, input, submission) => {
@@ -836,9 +838,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			);
 		},
 		deps.cockpitProviders,
+		cockpitBackfill.request,
 	);
 	const recentAnswerStates = new Map<string, string>();
-	void recoverHandlingRecords().catch(() => deps.warn("驾驶舱回答索引暂不可核对"));
+	let recoveredCockpitAnswers: Promise<void> | undefined;
 	const stopCockpitObserver = observePendingUserDecisionAnswerDeliveryStateChanges((_workspaceId, records) => {
 		for (const record of records) {
 			const id = record.cockpitAnswer?.receipt.recordId;
@@ -851,6 +854,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			if (recentAnswerStates.get(id) === fingerprint) continue;
 			try {
 				refreshArchivedReceipt(record);
+				cockpitBackfill.request();
 				recentAnswerStates.set(id, fingerprint);
 			} catch {
 				deps.warn("驾驶舱回执暂不可更新");
@@ -3727,6 +3731,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			dailyWorkProgressStatisticsService.close(),
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),
+			cockpitBackfill.stop(),
+			recoveredCockpitAnswers,
 			Promise.resolve().then(() => {
 				stopReviewObserver?.();
 				stopCockpitObserver();
@@ -3833,6 +3839,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const url = activeWorkspaceId
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
 		: getKanbanRuntimeOrigin();
+
+	recoveredCockpitAnswers = recoverHandlingRecords()
+		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
+		.finally(cockpitBackfill.request);
 
 	// 启动即扫一次：账本里存的是绝对到期时刻，故 Kanban 停机期间流逝的时间自然计入，
 	// 重启后能直接把「停机时早就到期」的记录处理掉，不需要任何补偿逻辑。

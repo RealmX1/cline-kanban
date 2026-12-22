@@ -1,5 +1,5 @@
 // 接口 host-access.ts 的真实实现。这个模块里只有本文件直接读看板的状态和复用看板的转录读取；
-// 都是只读调用，发消息与查建卡人两件事由命令层把看板现成的函数传进来。
+// 发消息与查建卡人由命令层传入。驾驶舱确认索引的首次升级由运行时补读时在处理锁内完成。
 import { readFile, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,12 @@ import {
 	statCodexTranscriptReadSource,
 } from "../agent-session-history/codex-transcript-read-source";
 import { parseTranscriptToSessionExtractionTrace } from "../agent-session-history/session-context-core-transcript-bridge";
-import { readCockpitEvidenceByRecordId } from "../cockpit/records";
+import {
+	handlingDirectory,
+	listConfirmedCockpitRecords,
+	readCockpitEvidenceByRecordId,
+	withRecordLock,
+} from "../cockpit/records";
 import type { QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
 import { resolveManagedTaskPromptDeliveryMetadata } from "../core/managed-task-prompt-delivery";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
@@ -55,12 +60,21 @@ import type {
 	UserIntentHostAccess,
 } from "./host-access";
 import { containsQuotaPercentage } from "./quota-status-talk";
-import type { RecordsStorage } from "./records-storage";
+import {
+	ensureRecordsRoot,
+	fileExists,
+	isMissingFileError,
+	RecordsLockTimeout,
+	type RecordsStorage,
+	recordsPaths,
+	writeJsonFileAtomic,
+} from "./records-storage";
 import {
 	KANBAN_DELIVERY_MESSAGE_TYPES,
 	type KanbanDeliveryMessageType,
 	type ParsedUserInput,
 } from "./utterance-collection";
+import { sha256Hex } from "./utterance-index";
 
 /** 第一版只收这两种 agent 的会话：只有它们的转录形状对着真实会话核对过。 */
 export const AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES: readonly string[] = ["claude", "codex"];
@@ -605,5 +619,94 @@ export async function collectCockpitRecord(
 	} catch (error) {
 		if (error instanceof BrowserRecordError) return error.reason;
 		throw error;
+	}
+}
+
+/** 只有不存在才从头读。游标的版本、确认号和记录号都由驾驶舱核对。 */
+async function readCockpitCursor(path: string): Promise<string | null> {
+	let raw: string;
+	try {
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if (isMissingFileError(error)) return null;
+		throw error;
+	}
+	const cursor: unknown = JSON.parse(raw);
+	if (typeof cursor !== "string" || !cursor.length) throw new Error("驾驶舱游标损坏");
+	return cursor;
+}
+
+export class CockpitCollectionBusy extends Error {}
+
+// 进度展示以当前本机运行目录分隔，身份库损坏时也要能读到暂停提示。此路径不作游标。
+export function cockpitProgressPath(storage: RecordsStorage) {
+	return recordsPaths.cockpitProgress(storage.rootDirectory, sha256Hex(getRuntimeHomePath()));
+}
+
+/**
+ * 仅供本机运行时补读。驾驶舱锁只围住取页和可能的首次确认索引升级。
+ * 每条分别持有本机游标锁。原话落盘后若中断，重读同一条时由原话库按记录号判重。
+ */
+export async function collectConfirmedCockpitRecords(
+	storage: RecordsStorage,
+	stopped: () => boolean = () => false,
+	onMissingInstance?: () => void,
+) {
+	const report = { caughtUp: false, collected: 0, duplicate: 0, ignored: 0, missing_instance: 0, filtered: 0 };
+	let failure = "驾驶舱实例身份或补读进度不可读";
+	try {
+		const identity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated();
+		// 本机尚未初始化时也可能已有留中记录。身份建立后允许重读，绝不据此回填旧记录。
+		const source = identity ? `instance:${identity.persistentKanbanInstanceId}` : `directory:${getRuntimeHomePath()}`;
+		const path = recordsPaths.cockpitCursor(storage.rootDirectory, sha256Hex(source));
+		pages: while (!stopped()) {
+			failure = "驾驶舱确认号不连续、游标不匹配或证据不可读";
+			let cursor = await readCockpitCursor(path);
+			if (!(await fileExists(handlingDirectory()))) {
+				if (cursor !== null) throw new Error(failure);
+				report.caughtUp = true;
+				break;
+			}
+			const page = await withRecordLock(async () => listConfirmedCockpitRecords({ afterCursor: cursor }), 0);
+			if (page.records.length) {
+				failure = "原话目录不可用或记录格式不支持";
+				await ensureRecordsRoot(storage);
+			}
+			for (const record of page.records) {
+				if (stopped()) return report;
+				failure = "驾驶舱补读进度不可读";
+				const saved = await storage.withFileLock(path, async () => {
+					if ((await readCockpitCursor(path)) !== cursor) return false;
+					if (stopped()) return false;
+					failure = "驾驶舱本人证据不可用、内容不一致或原话未能保存";
+					const outcome = await collectCockpitRecord(storage, record.recordId);
+					if (outcome === "unavailable" || outcome === "invalid" || outcome === "conflict")
+						throw new Error(failure);
+					failure = "驾驶舱补读游标未能保存";
+					await writeJsonFileAtomic(path, record.cursor);
+					report[outcome]++;
+					if (outcome === "missing_instance" && report.missing_instance === 1) onMissingInstance?.();
+					return true;
+				});
+				if (!saved) continue pages;
+				cursor = record.cursor;
+			}
+			if (!page.hasMore) {
+				report.caughtUp = true;
+				break;
+			}
+		}
+		return report;
+	} catch (error) {
+		// 私有库的解析异常可能带原文，错误出口只返回固定的步骤提示。
+		const code = (error as NodeJS.ErrnoException | null)?.code;
+		if (
+			error instanceof RecordsLockTimeout ||
+			code === "ELOCKED" ||
+			code === "SQLITE_BUSY" ||
+			code === "SQLITE_LOCKED"
+		)
+			throw new CockpitCollectionBusy("驾驶舱或原话库正在写入，稍后从原进度重试。");
+		throw new Error(`${failure}，补读已停止，未越过出错记录。`);
 	}
 }

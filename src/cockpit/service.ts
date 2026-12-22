@@ -314,6 +314,7 @@ export function createCockpitService(
 	load: (target?: CockpitTarget) => Promise<Snapshot>,
 	answerNative?: AnswerNative,
 	providers: CockpitProviders = {},
+	onHandlingSettled?: () => void,
 ) {
 	const events = createInvalidation();
 	const handling = createHandling(load, answerNative);
@@ -382,8 +383,10 @@ export function createCockpitService(
 			if (generation !== version && current === snapshot) current = undefined;
 			return generation;
 		},
-		listRecentHandlingRequests: handling.listRecentHandlingRequests,
-		getHandlingResult: handling.getHandlingResult,
+		// 两个查询也可能将预登记恢复成已确认记录。通知只唤醒本机补读，不转交回执。
+		listRecentHandlingRequests: () => handling.listRecentHandlingRequests().finally(onHandlingSettled),
+		getHandlingResult: (...args: Parameters<typeof handling.getHandlingResult>) =>
+			handling.getHandlingResult(...args).finally(onHandlingSettled),
 		saveDraft: handling.saveDraft,
 		async handleItem(...args: Parameters<typeof handling.handleItem>) {
 			try {
@@ -391,6 +394,7 @@ export function createCockpitService(
 			} finally {
 				current = undefined;
 				events.invalidate();
+				onHandlingSettled?.();
 			}
 		},
 		async listItems(input: CockpitRead): Promise<CockpitList> {

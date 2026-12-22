@@ -3,6 +3,7 @@
 // 读看板只经 src/user-intent-records/kanban-host-access.ts。三问答与检查都是查表，不调用模型。
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
+import { readCockpitProgress } from "../user-intent-records/cockpit-backfill";
 import {
 	answerCurrentDecision,
 	answerDecisionReferenceStanding,
@@ -230,6 +231,17 @@ function clampTimeBudget(value: string | undefined): number {
 	const parsed = value === undefined ? DEFAULT_COLLECTION_TIME_BUDGET_MS : Number(value);
 	if (!Number.isFinite(parsed) || parsed <= 0) throw new Error(`--time-budget-ms 要是正数：${value}`);
 	return Math.min(parsed, MAXIMUM_COLLECTION_TIME_BUDGET_MS);
+}
+
+function describeCockpitProgress(progress: Awaited<ReturnType<typeof readCockpitProgress>>) {
+	if (!progress) return "驾驶舱暂无补读进度。";
+	if (progress.status === "unreadable") return "驾驶舱补读进度不可读。";
+	const state = {
+		caught_up: "已读到当时的末尾",
+		busy: "等待写锁，自动重试中",
+		blocked: "补读已暂停，请核对处理库、原话目录和游标",
+	}[progress.status];
+	return `驾驶舱上次核对时间为 ${progress.checkedAt}，${state}。`;
 }
 
 function describeCollection(report: CollectionReport): string[] {
@@ -564,17 +576,20 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { all?: boolean; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const coverage = await readUtteranceCoverage(await openStorage("read_only"));
+				const storage = await openStorage("read_only");
+				const coverage = await readUtteranceCoverage(storage);
+				const cockpit = await readCockpitProgress(storage);
 				const sessions = Object.values(coverage.sessions);
 				const counts = new Map<string, number>();
 				for (const session of sessions) counts.set(session.status, (counts.get(session.status) ?? 0) + 1);
 				const notRead = sessions.filter((session) => session.status !== "collected" || session.needsRecheck);
 				const shown = options.all ? notRead : notRead.slice(0, 40);
 				return {
-					json: { lastRun: coverage.lastRun, countsByStatus: Object.fromEntries(counts), notRead },
+					json: { lastRun: coverage.lastRun, cockpit, countsByStatus: Object.fromEntries(counts), notRead },
 					text: [
+						describeCockpitProgress(cockpit),
 						coverage.lastRun
-							? `上次收录：${coverage.lastRun.finishedAt}，${coverage.lastRun.caughtUp ? "已追平" : `没追平（还差 ${coverage.lastRun.sessionsNotCaughtUp} 个会话）`}`
+							? `上次收录会话转录的时间为 ${coverage.lastRun.finishedAt}，${coverage.lastRun.caughtUp ? "已追平" : `没追平（还差 ${coverage.lastRun.sessionsNotCaughtUp} 个会话）`}`
 							: "还没有收录过。",
 						`会话 ${sessions.length} 个：读到 ${counts.get("collected") ?? 0}，没读到 ${notRead.length}。`,
 						...shown.map(
@@ -1545,6 +1560,7 @@ export function registerUserIntentCommand(program: Command): void {
 					dependencyCount: dependencies.dependencies.length,
 					gateMode: await readGateMode(storage.rootDirectory),
 					lastCollection: coverage.lastRun,
+					cockpit: await readCockpitProgress(storage),
 					unreadable: {
 						utteranceLines: index.unreadableLineCount,
 						decisionChangeRecords: ledger.skippedChangeRecordCount,
@@ -1556,8 +1572,9 @@ export function registerUserIntentCommand(program: Command): void {
 					text: [
 						`记录目录：${summary.rootDirectory}`,
 						`原话 ${summary.utteranceCount} 条（撤销过 ${summary.retractedUtteranceCount} 条）；决定 ${summary.decisionCount} 条；依据登记 ${summary.dependencyCount} 条；拦截开关 ${summary.gateMode}`,
+						describeCockpitProgress(summary.cockpit),
 						summary.lastCollection
-							? `上次收录 ${summary.lastCollection.finishedAt}，${summary.lastCollection.caughtUp ? "已追平" : "没追平"}`
+							? `上次收录会话转录的时间为 ${summary.lastCollection.finishedAt}，${summary.lastCollection.caughtUp ? "已追平" : "没追平"}`
 							: "还没有收录过",
 						`读不懂的行：原话 ${summary.unreadable.utteranceLines}，决定变更 ${summary.unreadable.decisionChangeRecords}，依据登记 ${summary.unreadable.dependencyRecords}`,
 					].join("\n"),

@@ -521,6 +521,7 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		versionConstant: "USER_INTENT_RECORDS_FORMAT_VERSION",
 		sources: [
 			{ file: "src/user-intent-records/records-storage.ts", roots: ["recordsPaths"] },
+			{ file: "src/user-intent-records/cockpit-backfill.ts", roots: ["progressSchema"] },
 			{
 				file: "src/user-intent-records/utterance-index.ts",
 				roots: ["utteranceRecordSchema", "utteranceRetractionRecordSchema"],
