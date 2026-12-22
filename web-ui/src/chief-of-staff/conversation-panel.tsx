@@ -24,11 +24,14 @@ interface QuoteResult {
 	source: string;
 }
 type Pending = {
+	replyTo?: string;
+	fresh?: boolean;
 	draftHistory?: DraftHistory;
 	inputId: string;
 	text: string;
 	inputEvidence: "typed" | "pasted" | "template" | "mixed" | "ime" | "unknown";
 };
+const movingDraftKey = "chief-preview-moving-draft";
 const pendingKey = "chief-preview-pending";
 class RejectedInput extends Error {}
 const legacyKey = "chief-preview-draft";
@@ -306,8 +309,249 @@ function HostSelector({ status, refresh }: { status: HostingStatus; refresh: () 
 	);
 }
 
+type Message = Snapshot["messages"][number];
+const briefFields = [
+	["title", "卡片名称"],
+	["goal", "目标"],
+	["observations", "观察到的现象"],
+	["decisions", "已定"],
+	["pending", "未定"],
+	["rejected", "已否决"],
+	["acceptance", "完成标准"],
+] as const;
+function CardDialog({
+	state,
+	message,
+	draft,
+	close,
+	submit,
+}: {
+	state: Snapshot;
+	message: Message;
+	draft: string;
+	close: () => void;
+	submit: (brief: Record<string, string> | undefined, take: boolean) => Promise<void>;
+}) {
+	const dialog = useRef<HTMLDialogElement>(null);
+	const h = message.handoff;
+	const recover = !!h && h.phase !== "ready";
+	const [editing, setEditing] = useState(!h);
+	const [verified, setVerified] = useState(false);
+	const [sending, setSending] = useState(false);
+	const [error, setError] = useState("");
+	const [cursor] = useState(state.cursor);
+	const [change] = useState(state.hosting?.change);
+	const changed = cursor !== state.cursor || change !== state.hosting?.change;
+	const local = state.hosting?.host === "本机" && state.hosting.targets.some((t) => t.ready && t.board === "本地看板");
+	const defaults = h?.brief ?? {
+		title: message.topic?.label ?? "",
+		goal: message.text.slice(0, 1500),
+		observations: "",
+		decisions: "",
+		pending: "",
+		rejected: "",
+		acceptance: "",
+	};
+	useEffect(() => {
+		dialog.current?.showModal();
+	}, []);
+	return (
+		<dialog
+			ref={dialog}
+			className="m-auto max-h-[88dvh] w-[min(92vw,32rem)] rounded-2xl border border-border-bright bg-surface-1 p-5 text-sm text-text-primary backdrop:bg-black/60"
+			onCancel={(e) => {
+				e.preventDefault();
+				if (!sending) close();
+			}}
+		>
+			<div className="mb-3 flex items-center gap-3">
+				<h2 className="flex-1 font-semibold">
+					{h?.cardId ? `Backlog · ${h.cardId} · 第 ${h.revision} 版` : "转为未启动卡片"}
+				</h2>
+				<button type="button" disabled={sending} aria-label="关闭卡片" onClick={close}>
+					<X size={18} />
+				</button>
+			</div>
+			<p className="mb-4 text-xs leading-5 text-text-secondary">
+				{recover
+					? "原讨论暂停写入。请核对后续办，沿用原交接号。"
+					: h
+						? "已回主聊。卡片保留原讨论和依据，尚未启动。"
+						: "核对讨论内容。没有的项目可填“无”。原话与出处随卡保存，转卡后回到主聊。"}
+			</p>
+			<form
+				className="space-y-3"
+				onSubmit={async (e) => {
+					e.preventDefault();
+					if (sending || changed || (!editing && !recover)) return;
+					const data = new FormData(e.currentTarget);
+					if (editing && briefFields.some(([name]) => !String(data.get(name) ?? "").trim())) {
+						setError("请填写完整，空项可写无");
+						return;
+					}
+					setSending(true);
+					setError("");
+					try {
+						await submit(
+							editing
+								? Object.fromEntries(briefFields.map(([name]) => [name, String(data.get(name))]))
+								: undefined,
+							data.has("draft"),
+						);
+					} catch (e) {
+						setError(e instanceof RejectedInput ? e.message : "未确认登记，请关闭并重新查看交接状态");
+					} finally {
+						setSending(false);
+					}
+				}}
+			>
+				{briefFields.map(([name, label]) => (
+					<div className="block space-y-1" key={name}>
+						<span className="block text-xs text-text-secondary">{label}</span>
+						{editing ? (
+							<input
+								required
+								aria-label={label}
+								name={name}
+								maxLength={name === "title" ? 80 : 1500}
+								className="w-full rounded-lg border border-border-bright bg-surface-0 px-3 py-2"
+								defaultValue={defaults[name]}
+							/>
+						) : (
+							<span className="block whitespace-pre-wrap break-words">{defaults[name]}</span>
+						)}
+					</div>
+				))}
+				{h?.draft && (
+					<p className="whitespace-pre-wrap break-words rounded-xl bg-surface-3 p-3">
+						{h.conflict ? "草稿冲突，两份均保留" : "随卡草稿 · 未发送"}
+						<br />
+						{h.draft}
+					</p>
+				)}
+				{!h && draft && (
+					<label className="flex items-start gap-2">
+						<input className="mt-1" type="checkbox" name="draft" />
+						把当前未发草稿随这张卡保存
+					</label>
+				)}
+				{(!local || changed || error) && (
+					<p role="alert" className="text-orange-200">
+						{error || (!local ? "本机尚未确认主持权" : "对话或主持权有变化，请关闭重新核对")}
+					</p>
+				)}
+				{recover && h?.failure && (
+					<p role="alert" className="text-orange-200">
+						{h.failure}。无法核实时保持暂停，可关闭后另开干净讨论。
+					</p>
+				)}
+				{h && !editing && !recover && (
+					<div className="flex items-center gap-2">
+						<button
+							type="button"
+							disabled={sending || changed || !local || !state.writable}
+							className="rounded-lg border border-border-bright px-3 py-2"
+							onClick={async () => {
+								setSending(true);
+								setVerified(false);
+								setError("");
+								try {
+									await submit(undefined, false);
+									setVerified(true);
+								} catch (e) {
+									setError(e instanceof RejectedInput ? e.message : "无法核对");
+								} finally {
+									setSending(false);
+								}
+							}}
+						>
+							核对首轮设置
+						</button>
+						{verified && !changed && <span className="text-emerald-200">本次核对一致，未启动</span>}
+					</div>
+				)}
+				{h && !editing && !recover ? (
+					<button
+						type="button"
+						className="rounded-lg border border-border-bright px-3 py-2"
+						key="edit"
+						onClick={(event) => {
+							event.preventDefault();
+							setEditing(true);
+						}}
+					>
+						修订未启动卡
+					</button>
+				) : (
+					<button
+						className="rounded-lg bg-orange-200 px-4 py-2 text-black disabled:opacity-50"
+						type="submit"
+						disabled={!state.writable || sending || !local || changed}
+					>
+						{sending ? "正在核验…" : recover ? "继续登记" : h ? "撤销旧版并重签" : "确认转卡"}
+					</button>
+				)}
+			</form>
+		</dialog>
+	);
+}
+
 export function ConversationPanel() {
 	const [state, setState] = useState<Snapshot>();
+	const [selected, setSelected] = useState<string>();
+	const [replyTo, setReplyTo] = useState<string | undefined>(
+		() => sessionStorage.getItem("chief-preview-reply") ?? undefined,
+	);
+	const fresh = replyTo === "new";
+	useEffect(() => {
+		if (replyTo) sessionStorage.setItem("chief-preview-reply", replyTo);
+		else sessionStorage.removeItem("chief-preview-reply");
+	}, [replyTo]);
+	const selectedMessage = state?.messages.find((m) => m.inputId === selected);
+	const activeTopics = state?.messages.filter((m) => m.topic?.active && m.inputId === m.topic.id && !m.handoff) ?? [];
+	const reply = activeTopics.find((m) => m.inputId === replyTo);
+	const cards = state?.messages.filter((m) => m.handoff) ?? [];
+	async function transferCard(brief: Record<string, string> | undefined, take: boolean) {
+		if (!state || !selectedMessage || !state.hosting || ime.current || unconfirmed || posting)
+			throw new RejectedInput("请先核对输入状态");
+		const before = currentDraft.current;
+		const prior = selectedMessage.handoff;
+		if (take)
+			sessionStorage.setItem(movingDraftKey, JSON.stringify({ id: selectedMessage.inputId, text: before.text }));
+		try {
+			const result = await request<Snapshot>({
+				action: "transfer",
+				input: {
+					topicId: selectedMessage.inputId,
+					cursor: state.cursor,
+					change: state.hosting.change,
+					revision: prior?.revision ?? 0,
+					brief,
+					draft: take ? before.text : undefined,
+				},
+			});
+			const updated = result.messages.find((m) => m.inputId === selectedMessage.inputId)?.handoff;
+			if (updated?.phase === "ready" && !(prior?.phase === "ready" && !brief)) {
+				if (take && !updated.conflict && updated.draft === before.text && currentDraft.current === before)
+					confirmDraft(before.text);
+				if (replyTo === selectedMessage.inputId) setReplyTo(undefined);
+				setSelected(undefined);
+				if (take) sessionStorage.removeItem(movingDraftKey);
+			}
+		} catch (error) {
+			if (take && error instanceof RejectedInput) {
+				const observed = await request<Snapshot>({ action: "snapshot" }).catch(() => null);
+				if (
+					observed &&
+					!observed.messages.some((m) => m.inputId === selectedMessage.inputId && m.handoff?.draft === before.text)
+				)
+					sessionStorage.removeItem(movingDraftKey);
+			}
+			throw error;
+		} finally {
+			await refresh();
+		}
+	}
 	const [expired, setExpired] = useState(false);
 	const [notFound, setNotFound] = useState(false);
 	const [online, setOnline] = useState(false);
@@ -354,8 +598,21 @@ export function ConversationPanel() {
 				setNotFound(!inFlight.current && !!prior && expected === prior && data.inputStatus === "not_found");
 				const accepted = prior ? data.messages.find((m) => m.inputId === prior) : undefined;
 				if (accepted) {
+					setReplyTo(undefined);
 					confirmDraft(accepted.text);
 					setError("");
+				}
+				const moved = sessionStorage.getItem(movingDraftKey);
+				if (moved && !prior && !inFlight.current && !ime.current) {
+					const match = data.messages.find(
+						(m) =>
+							m.handoff?.phase === "ready" && moved === JSON.stringify({ id: m.inputId, text: m.handoff.draft }),
+					);
+					if (match?.handoff) {
+						sessionStorage.removeItem(movingDraftKey);
+						if (!match.handoff.conflict && currentDraft.current.text === match.handoff.draft)
+							confirmDraft(match.handoff.draft);
+					}
 				}
 				setState(data);
 				setOnline(true);
@@ -400,6 +657,7 @@ export function ConversationPanel() {
 	}
 	function edit(value: string, inputType = "programmatic") {
 		if (!value || inputType === "programmatic") ime.current = false;
+		sessionStorage.removeItem(movingDraftKey);
 		const next = updateDraft(currentDraft.current, value, inputType, transfer.current?.kind);
 		transfer.current = null;
 		currentDraft.current = next;
@@ -408,6 +666,10 @@ export function ConversationPanel() {
 	}
 	async function send() {
 		const draftToSend = currentDraft.current;
+		if (replyTo && !reply && !fresh) {
+			setError("原讨论已关闭，请先选择自动接话");
+			return;
+		}
 		if (
 			sessionStorage.getItem(pendingKey) ||
 			posting ||
@@ -420,6 +682,7 @@ export function ConversationPanel() {
 		const input: Pending = {
 			inputId: crypto.randomUUID(),
 			text: draftToSend.text,
+			...(fresh ? { fresh: true } : reply ? { replyTo: reply.inputId } : {}),
 			inputEvidence: inputSource(draftToSend),
 			draftHistory: draftToSend.history,
 		};
@@ -431,11 +694,14 @@ export function ConversationPanel() {
 		setUnconfirmed(input.inputId);
 		try {
 			await request<Snapshot>({ action: "send", input });
+			setReplyTo(undefined);
 			confirmDraft(input.text);
 		} catch (reason) {
 			const result = await request<Snapshot>({ action: "snapshot", inputId: input.inputId }).catch(() => null);
-			if (result?.messages.some((m) => m.inputId === input.inputId)) confirmDraft(input.text);
-			else if (reason instanceof RejectedInput) {
+			if (result?.messages.some((m) => m.inputId === input.inputId)) {
+				setReplyTo(undefined);
+				confirmDraft(input.text);
+			} else if (reason instanceof RejectedInput) {
 				sessionStorage.removeItem(pendingKey);
 				setUnconfirmed(null);
 				setError(reason.message);
@@ -461,6 +727,16 @@ export function ConversationPanel() {
 	return (
 		<div className="relative flex h-dvh overflow-hidden bg-surface-0 text-text-primary">
 			<main className="mx-auto flex min-w-0 flex-1 flex-col">
+				{state && selectedMessage && (
+					<CardDialog
+						key={selectedMessage.inputId}
+						message={selectedMessage}
+						state={state}
+						close={() => setSelected(undefined)}
+						draft={text}
+						submit={transferCard}
+					/>
+				)}
 				<header className="flex h-16 shrink-0 items-center gap-2 border-b border-border px-3 sm:gap-3 sm:px-8">
 					<Orbit className="text-orange-300" strokeWidth={1.6} size={23} />
 					<h1 className="font-semibold tracking-tight">Chief of Staff</h1>
@@ -534,6 +810,21 @@ export function ConversationPanel() {
 								<div className="mt-5 mb-2 flex items-center gap-2 text-xs text-text-secondary">
 									<Orbit size={16} className="text-orange-300" />
 									Chief of Staff · {clock(m.recordedAt)}
+									{m.topic && (
+										<span className="truncate text-orange-200">
+											{m.corrects ? "更正至 " : ""}
+											{m.topic.label}
+										</span>
+									)}
+									{m.handoff && (
+										<button
+											className="shrink-0 underline"
+											type="button"
+											onClick={() => setSelected(m.inputId)}
+										>
+											{m.handoff.phase === "ready" ? `查看卡片 ${m.handoff.cardId}` : "继续登记"}
+										</button>
+									)}
 								</div>
 								{m.reply ? (
 									<p className="whitespace-pre-wrap break-words">{m.reply}</p>
@@ -567,6 +858,73 @@ export function ConversationPanel() {
 					</div>
 				</div>
 				<div className="mx-auto w-full max-w-3xl px-4 pb-5 sm:px-9">
+					{replyTo && !reply && !fresh && state && (
+						<p className="text-xs text-orange-200">先前选择的讨论已关闭，草稿仍在。请选择自动接话或其他讨论。</p>
+					)}
+					{(!!state?.messages.length || !!replyTo) && (
+						<nav
+							aria-label="讨论与卡片"
+							className="mb-2 flex gap-2 overflow-x-auto whitespace-nowrap py-1 text-xs"
+						>
+							{replyTo && (
+								<button
+									className="rounded-full bg-surface-3 px-3 text-orange-200"
+									type="button"
+									onClick={() => setReplyTo(undefined)}
+								>
+									自动接话
+								</button>
+							)}
+							<button
+								className={cn("rounded-full bg-surface-3 px-3", fresh && "text-orange-200")}
+								type="button"
+								aria-pressed={fresh}
+								onClick={() => setReplyTo("new")}
+							>
+								{fresh ? "下条另开讨论" : "另开干净讨论"}
+							</button>
+							{activeTopics.map((m) => (
+								<div key={m.inputId} className="flex items-center rounded-full border border-border-bright">
+									<button
+										type="button"
+										className={cn("px-3 py-2", reply === m ? "text-orange-200" : "text-text-secondary")}
+										aria-pressed={reply === m}
+										onClick={() => {
+											setReplyTo(m.inputId);
+											field.current?.focus();
+										}}
+									>
+										{reply === m ? "接着聊 · " : ""}
+										{m.topic?.label}
+									</button>
+									<button
+										type="button"
+										aria-label={`转卡 · ${m.topic?.label}`}
+										disabled={!m.topic?.complete || !state?.writable || posting || !!unconfirmed}
+										className="border-l border-border-bright px-3 text-orange-200 disabled:opacity-50"
+										onClick={() => setSelected(m.inputId)}
+									>
+										{m.topic?.complete ? "转卡" : "有未完成回合"}
+									</button>
+								</div>
+							))}
+							{cards
+								.slice()
+								.reverse()
+								.map((m) => (
+									<button
+										key={m.inputId}
+										type="button"
+										onClick={() => setSelected(m.inputId)}
+										className="rounded-full border border-border-bright px-3 py-2 text-orange-200"
+									>
+										{m.handoff?.phase === "ready"
+											? `未启动 · ${m.handoff.cardId}`
+											: `待核对 · ${m.topic?.label}`}
+									</button>
+								))}
+						</nav>
+					)}
 					{expired && (
 						<p role="alert" className="mb-3 text-sm text-orange-200">
 							会话已失效，

@@ -12,7 +12,10 @@ import { ConversationError, type ConversationService, submission } from "./conve
 
 import type { Hosting } from "./hosting";
 
+import { requestCard } from "./topics";
+
 const requestSchema = z.discriminatedUnion("action", [
+	z.object({ action: z.literal("transfer"), input: requestCard }).strict(),
 	z.object({ action: z.literal("snapshot"), inputId: z.string().uuid().optional() }).strict(),
 	z.object({ action: z.literal("switchHost"), change: z.string().uuid(), host: z.enum(["本机", "候补机"]) }).strict(),
 	z
@@ -127,6 +130,28 @@ export function createPreviewHandler(
 			}
 			const action = requestSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
 			switch (action.action) {
+				case "transfer": {
+					let status: ReturnType<Hosting["status"]> | undefined;
+					try {
+						status = hosting?.status();
+					} catch {
+						return reply(409, "主持权暂时无法核对");
+					}
+					if (
+						!status ||
+						status.host !== "本机" ||
+						status.change !== action.input.change ||
+						!status.targets.find((t) => t.board === "本地看板")?.ready
+					)
+						return reply(409, "本机未取得该看板主持权");
+					if (
+						!safeForPreview(JSON.stringify(action.input.brief ?? {})) ||
+						!safeForPreview(action.input.draft ?? "")
+					)
+						return reply(422, "交接内容不可转交");
+					await service.transfer(action.input);
+					return reply(200, await service.snapshot());
+				}
 				case "snapshot": {
 					const snapshot = await service.snapshot(action.inputId);
 					let info: ReturnType<Hosting["status"]> | null | undefined;
@@ -141,6 +166,7 @@ export function createPreviewHandler(
 				case "reclaim":
 				case "switchHost":
 				case "retryHosting": {
+					if (service.transferring) return reply(409, "有交接正在登记");
 					if (!hosting) return reply(409, "未接入隔离看板");
 					let result: ReturnType<Hosting["status"]>;
 					try {

@@ -501,8 +501,15 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "CHIEF_BACKLOG_SCHEMA_VERSION",
+		sources: [{ file: "src/chief-of-staff/board-port.ts", roots: "sql-ddl" }],
+	},
+	{
 		versionConstant: "CHIEF_CONVERSATION_SCHEMA_VERSION",
-		sources: [{ file: "src/chief-of-staff/conversation.ts", roots: ["conversationSchema"] }],
+		sources: [
+			{ file: "src/chief-of-staff/conversation.ts", roots: ["conversationSchema"] },
+			{ file: "src/chief-of-staff/topics.ts", roots: ["topic", "brief", "reservation", "requestCard"] },
+		],
 	},
 	{
 		versionConstant: "BROWSER_UTTERANCE_SCHEMA_VERSION",

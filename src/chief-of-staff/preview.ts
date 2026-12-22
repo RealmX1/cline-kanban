@@ -3,12 +3,13 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promise
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { previewStorage } from "./board-port";
+import { isolatedCards, previewStorage } from "./board-port";
 import { createPreviewHandler } from "./browser";
 import { ConversationService } from "./conversation";
 import { lockHost, previewHosting, privateDirectory } from "./hosting";
 import { launchAgent } from "./launch-agent";
-import { previewDriver } from "./native";
+import { previewDriver, previewModel } from "./native";
+import { threadTransfer } from "./thread-transfer";
 
 async function buildPage() {
 	const web = resolve(import.meta.dirname, "../../web-ui");
@@ -52,7 +53,13 @@ if (process.argv.includes("--print-launch-agent")) {
 		const hosting = previewHosting(root);
 		const assets = await buildPage();
 		const { board, state, save } = await previewStorage(root);
-		const service = new ConversationService(board, previewDriver(root), state, save);
+		const service = new ConversationService(
+			board,
+			previewDriver(root),
+			state,
+			save,
+			isolatedCards(root, hosting, threadTransfer(root), previewModel),
+		);
 		await service.recover();
 		const handler = createPreviewHandler(service, board, assets, hosting);
 		const server = createServer((req, res) => {

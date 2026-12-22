@@ -31,7 +31,7 @@ export function privateDirectory(dir: string) {
 	return dir;
 }
 
-function openDatabase(file: string, create = false) {
+export function openDatabase(file: string, create = false): Database.Database {
 	const info = lstatSync(file, { throwIfNoEntry: false });
 	if (info && (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0))
 		throw new Error("主持文件权限不正确");
@@ -170,6 +170,22 @@ export class RoleAuthority {
 	}
 	withGrant<T>(proof: unknown, write: () => T extends PromiseLike<unknown> ? never : T): T {
 		return this.locked<T>(proof, () => write());
+	}
+	// 只给原话和草稿存储的本地写操作使用。等待持久写完成才能确认吊销。
+	async register<T>(proof: unknown, save: () => Promise<T>) {
+		const db = openDatabase(this.file);
+		try {
+			db.exec("BEGIN IMMEDIATE");
+			this.verify(db, proof);
+			const result = await save();
+			db.exec("COMMIT");
+			return result;
+		} catch (error) {
+			if ((error as { code?: string }).code === "SQLITE_BUSY") throw new Error("看板正在写入，请稍后重试");
+			throw error;
+		} finally {
+			db.close();
+		}
 	}
 	accept(proof: Credential) {
 		this.locked(proof, (db) => {
@@ -394,25 +410,40 @@ export class Hosting {
 		return this.status();
 	}
 
+	private access(host: string, change: string, board: string) {
+		const data = this.read();
+		const authority = this.boards.get(board);
+		const target = data.targets.find((t) => t.board === board);
+		if (host !== data.host || change !== data.change || !authority || !target?.ack || !target.proof)
+			throw new Error("未确认主持权，暂停写入");
+		return { authority, proof: this.load(target.proof) };
+	}
 	// 管理器留在浏览器控制面。宿主只取得固定身份、固定任期的写入口。
 	writer(host: string, change: string) {
 		return <T>(board: string, operation: () => T extends PromiseLike<unknown> ? never : T): T => {
-			const data = this.read();
-			const authority = this.boards.get(board);
-			const target = data.targets.find((t) => t.board === board);
-			if (host !== data.host || change !== data.change || !authority || !target?.ack || !target.proof)
-				throw new Error("未确认主持权，暂停写入");
-			return authority.withGrant<T>(this.load(target.proof), operation);
+			const { authority, proof } = this.access(host, change, board);
+			return authority.withGrant<T>(proof, operation);
+		};
+	}
+	registrar(host: string, change: string) {
+		return <T>(board: string, save: () => Promise<T>) => {
+			const { authority, proof } = this.access(host, change, board);
+			return authority.register(proof, save);
 		};
 	}
 }
 
+export const localBoard = "本地看板";
+export const localDirectory = (root: string) => join(root, "targets", "0");
 export function previewHosting(root: string) {
 	const id = createHash("sha256").update(root).digest("hex");
 	const admin = Symbol();
 	return new Hosting(
 		join(root, "admin"),
-		["本地看板", "备用看板"].map((name, i) => new RoleAuthority(join(root, "targets", String(i)), name, admin)),
+		[
+			new RoleAuthority(localDirectory(root), localBoard, admin),
+			new RoleAuthority(join(root, "targets", "1"), "备用看板", admin),
+		],
 		"本机",
 		admin,
 		join(resolve(process.env.CHIEF_PREVIEW_VAULT_ROOT || tmpdir()), `chief-vault-${id}`),
