@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
 import { fulfillIsolatedRuntimeTrpcRequest, readIsolatedRuntimeTrpcRequest } from "./isolated-runtime-trpc-route";
 
@@ -34,19 +33,33 @@ const notice = {
 	deliveryOutcome: "unknown",
 	href: `/?view=cockpit&item=${"b".repeat(32)}&occ=${id}&rev=${id}`,
 };
-async function isolated(page: Page, actions = false, missingInstanceId = false, superseded = false) {
+async function isolated(
+	page: Page,
+	{
+		actions = false,
+		missingInstanceId = false,
+		superseded = false,
+		snapshot = null,
+	}: {
+		actions?: boolean;
+		missingInstanceId?: boolean;
+		superseded?: boolean;
+		snapshot?: object | null;
+	} = {},
+) {
 	let receipt: Record<string, unknown> | undefined;
 	const calls: string[] = [];
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/api/**", async (route) => {
 		if (!route.request().url().includes("/api/trpc/")) {
-			await route.fulfill({ json: { required: false } });
+			await route.fulfill({ json: { required: false, authenticated: true } });
 			return;
 		}
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
 			calls.push(procedure);
-			if (procedure.startsWith("chiefConversation.")) return { result: { data: null } };
+			if (procedure.startsWith("chiefConversation."))
+				return { result: { data: procedure === "chiefConversation.snapshot" ? snapshot : null } };
 			if (actions && procedure === "cockpit.handleItem") {
 				receipt = {
 					...input,
@@ -171,7 +184,7 @@ test("失效深链不自动改成第一件", async ({ page }) => {
 });
 
 test("已保存的评论只提示一次证据缺口，刷新后回执仍有提示", async ({ page }) => {
-	await isolated(page, true, true);
+	await isolated(page, { actions: true, missingInstanceId: true });
 	await page.goto("/?view=cockpit");
 	await page.getByRole("button", { name: "评论整件事" }).click();
 	await page.getByLabel("评论内容").fill("请保留纸样");
@@ -186,7 +199,7 @@ test("已保存的评论只提示一次证据缺口，刷新后回执仍有提�
 });
 
 test("终端接替后，证据缺口只指原提交", async ({ page }) => {
-	await isolated(page, true, true, true);
+	await isolated(page, { actions: true, missingInstanceId: true, superseded: true });
 	await page.goto("/?view=cockpit");
 	await page.getByLabel("哑光纸").check();
 	await page.getByRole("textbox", { name: "第 2 问回答" }).fill("十六开");
@@ -199,7 +212,7 @@ test("终端接替后，证据缺口只指原提交", async ({ page }) => {
 for (const missing of [false, true])
 	test(`手机完整答卷只交一次，刷新后仍可见${missing ? "证据缺口" : "处理结果"}`, async ({ page }) => {
 		await page.setViewportSize({ width: 390, height: 844 });
-		const calls = await isolated(page, true, missing);
+		const calls = await isolated(page, { actions: true, missingInstanceId: missing });
 		const warning = page.getByText("这次回答已记下，但不能作为原话证据", { exact: true });
 		await page.goto("/?view=cockpit");
 		const submit = page.getByRole("button", { name: "提交回答" });
@@ -232,7 +245,7 @@ test("手机核对原图、图上评论、前后对比和强关联", async ({ pa
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/api/**", async (route) => {
 		if (!route.request().url().includes("/api/trpc/")) {
-			await route.fulfill({ json: { required: false } });
+			await route.fulfill({ json: { required: false, authenticated: true } });
 			return;
 		}
 		const req = readIsolatedRuntimeTrpcRequest(route);
@@ -426,7 +439,7 @@ test("从项目内的矛盾锚点核对历史版本并回到当前判断", async
 
 test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载点", async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
-	await isolated(page, true);
+	await isolated(page, { actions: true });
 	await page.goto("/studio?view=cockpit");
 	const field = page.getByRole("textbox", { name: "第 2 问回答" });
 	await field.fill("手工样张");
@@ -434,10 +447,11 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await trigger.click();
 	const panel = page.getByRole("dialog", { name: "助理对话" });
 	await expect(panel).toBeVisible();
-	if (existsSync(new URL("../src/chief-of-staff/cockpit-conversation.tsx", import.meta.url))) {
-		await expect(panel.getByTestId("embedded-conversation")).toHaveCount(1);
-		await expect(panel.getByText("对话尚未接入", { exact: true })).toBeVisible();
-	} else await expect(panel.getByText("当前版本未包含助理对话组件")).toBeVisible();
+	await expect(page.getByRole("banner")).toHaveCount(0);
+	await page.keyboard.press("Tab");
+	await expect(panel.locator(":focus")).toHaveCount(1);
+	await expect(panel.getByTestId("embedded-conversation")).toHaveCount(1);
+	await expect(panel.getByText("对话尚未接入", { exact: true })).toBeVisible();
 	const shell = page.locator("#cockpit-chat");
 	await expect(shell).toHaveCount(1);
 	await shell.evaluate((e) => e.setAttribute("data-mounted", "once"));
@@ -460,4 +474,106 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await trigger.click();
 	await page.getByRole("button", { name: "返回驾驶舱" }).click();
 	await expect(field).toHaveValue("手工样张");
+});
+
+test("从详情返回原消息后，首个按键和整段替换都保留", async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const snapshot = {
+		generation: "original",
+		gaps: [],
+		inputStatus: "not_found",
+		asOf: "now",
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		cursor: 1,
+		writable: true,
+		messages: [
+			{
+				inputId: "00000000-0000-4000-8000-000000000001",
+				text: "核对画册用纸",
+				recordedAt: 100,
+				composed: false,
+				inputStatus: "completed",
+				reply: "请先看打样。",
+				itemRef: { itemId: id, occurrenceId: id, revision: id },
+			},
+		],
+	};
+	await isolated(page, { snapshot });
+	// 本例只有一条已完成的对话。模拟保持长请求，页面关闭时随浏览器上下文释放。
+	await page.route("**/api/trpc/chiefConversation.waitForChange**", () => {});
+	await page.goto(item.href);
+	await page.getByRole("button", { name: "助理对话" }).click();
+	const panel = page.getByRole("dialog", { name: "助理对话" });
+	const message = panel.getByRole("article").filter({ hasText: "核对画册用纸" });
+	const field = panel.getByRole("textbox", { name: "消息" });
+	async function openAndReturn() {
+		await message.getByRole("link", { name: "查看详情" }).click();
+		await expect(panel).toBeHidden();
+		await page.getByRole("button", { name: "返回对话" }).click();
+		await expect(message).toBeFocused();
+	}
+	await openAndReturn();
+	await field.press("a");
+	await expect(field).toHaveValue("a");
+	await openAndReturn();
+	await expect(field).toHaveValue("a");
+	await field.fill("请确认样张");
+	await expect(field).toHaveValue("请确认样张");
+});
+
+test("查询会话失效时遮蔽已展示的问题并停止刷新", async ({ page }) => {
+	await page.clock.install();
+	let reads = 0;
+	await isolated(page);
+	await page.goto(item.href);
+	const heading = page.getByRole("heading", { name: item.headline });
+	await expect(heading).toBeVisible();
+	await page.route("**/api/trpc/**", async (route) => {
+		if (readIsolatedRuntimeTrpcRequest(route).calls.some((call) => call.procedure === "cockpit.listItems")) {
+			reads++;
+			await route.fulfill({ status: 401, json: { error: "session expired" } });
+			return;
+		}
+		await route.fallback();
+	});
+	await page.getByRole("button", { name: "刷新", exact: true }).click();
+	await expect(page.getByRole("alert")).toContainText("会话已失效");
+	await expect(heading).toHaveCount(0);
+	await page.evaluate(() => {
+		window.dispatchEvent(new Event("online"));
+		window.dispatchEvent(new PopStateEvent("popstate"));
+	});
+	await page.clock.fastForward(32_000);
+	await expect(page.getByRole("alert")).toContainText("会话已失效");
+	expect(reads).toBe(1);
+});
+
+test("运行时重启后先恢复本人会话再重读，授权已撤回则停止", async ({ page }) => {
+	await isolated(page);
+	await page.route("**/api/trpc/cockpit.waitForChange**", () => {});
+	let reads = 0;
+	let renewals = 0;
+	let approved = true;
+	await page.route("**/api/passcode/status", async (route) => {
+		renewals++;
+		await route.fulfill({ json: { required: !approved, authenticated: approved } });
+	});
+	await page.route("**/api/trpc/**", async (route) => {
+		if (readIsolatedRuntimeTrpcRequest(route).calls.some((c) => c.procedure === "cockpit.getItem")) {
+			reads++;
+			if (reads === 1) {
+				await route.fulfill({ status: 403, json: { error: "expired browser binding" } });
+				return;
+			}
+		}
+		await route.fallback();
+	});
+	await page.goto(item.href);
+	await expect(page.getByRole("heading", { name: item.headline })).toBeVisible();
+	expect(reads).toBe(2);
+	expect(renewals).toBeGreaterThan(0);
+	approved = false;
+	await page.getByRole("button", { name: "刷新", exact: true }).click();
+	await expect(page.getByRole("alert")).toContainText("会话已失效");
+	expect(reads).toBe(2);
 });

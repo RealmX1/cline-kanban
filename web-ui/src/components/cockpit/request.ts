@@ -1,6 +1,63 @@
 import type { CockpitAction, CockpitItem, CockpitReceipt } from "@runtime-contract";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import { cockpitClient } from "./entry";
+import { cockpitClient, SessionExpired } from "./entry";
+
+export type OnChange = (reason?: "accessLost") => void;
+
+function errorCode(error: unknown) {
+	const data = error instanceof Error && "data" in error ? error.data : null;
+	return data && typeof data === "object" && "code" in data ? data.code : undefined;
+}
+
+function httpStatus(error: unknown) {
+	const meta = error instanceof Error && "meta" in error ? error.meta : null;
+	const response = meta && typeof meta === "object" && "response" in meta ? meta.response : null;
+	return response instanceof Response ? response.status : undefined;
+}
+
+// 口令失效直接拒绝。403 还可能是本机运行时重启后原浏览器会话已不再绑定。
+function mayNeedRenewal(error: unknown) {
+	return errorCode(error) === "FORBIDDEN" || httpStatus(error) === 403;
+}
+
+export function accessLost(error: unknown) {
+	return (
+		error instanceof SessionExpired ||
+		errorCode(error) === "UNAUTHORIZED" ||
+		httpStatus(error) === 401 ||
+		mayNeedRenewal(error)
+	);
+}
+
+type Client = Awaited<ReturnType<typeof cockpitClient>>;
+export async function readCockpit<T>(
+	read: (client: Omit<Client, "saveDraft" | "handleItem">) => Promise<T>,
+	renew = false,
+) {
+	try {
+		return await read(await cockpitClient(renew));
+	} catch (error) {
+		if (renew || !mayNeedRenewal(error)) throw error;
+		return read(await cockpitClient(true));
+	}
+}
+
+// 写入被拒后只用只读接口确认会话能否恢复，不重放写入。
+export async function confirmAccess(error: unknown, changed: OnChange) {
+	if (mayNeedRenewal(error)) {
+		try {
+			await readCockpit((client) => client.getInboxBadgeSummary.mutate(), true);
+			changed();
+			return;
+		} catch (reason) {
+			if (!accessLost(reason)) {
+				changed();
+				return;
+			}
+		}
+	}
+	changed("accessLost");
+}
 
 type State = { busy: boolean; pending?: string; notice: string | CockpitReceipt };
 const idle: State = { busy: false, notice: "" };
@@ -34,12 +91,13 @@ export function requestKey(item: Target) {
 export function hasPendingSubmission(key: string) {
 	const state = states.get(key);
 	return !!(
+		sessionStorage.getItem(key) ||
 		state?.busy ||
 		state?.pending ||
 		(typeof state?.notice === "object" && state.notice.kind === "answer" && state.notice.result !== "cancelled")
 	);
 }
-export function useRequest(item: Target, comment: boolean, enabled: boolean, changed: () => void) {
+export function useRequest(item: Target, comment: boolean, enabled: boolean, changed: OnChange) {
 	const key = requestKey(item) + (comment ? ".comment" : "");
 	const { itemId } = item;
 	const subscribe = useCallback((notify: () => void) => observe(key, notify), [key]);
@@ -50,17 +108,18 @@ export function useRequest(item: Target, comment: boolean, enabled: boolean, cha
 		if (!id) return;
 		update(key, { busy: true, pending: id, notice: "正在核对上次提交" });
 		try {
-			const receipt = await (await cockpitClient()).getHandlingResult.mutate({ itemId, requestId: id });
+			const receipt = await readCockpit((client) => client.getHandlingResult.mutate({ itemId, requestId: id }));
 			if (receipt) {
 				sessionStorage.removeItem(key);
 				update(key, { busy: false, notice: receipt });
 				return receipt;
 			}
 			update(key, { busy: false, pending: id, notice: "没有找到回执，请核对或取消未受理的请求。" });
-		} catch {
+		} catch (error) {
 			update(key, { busy: false, pending: id, notice: "暂时无法核对，原请求已保留。" });
+			if (accessLost(error)) changed("accessLost");
 		}
-	}, [key, itemId]);
+	}, [key, itemId, changed]);
 	useEffect(() => {
 		if (!enabled || states.has(key)) return;
 		void check().then((receipt) => {
@@ -80,29 +139,34 @@ export function useRequest(item: Target, comment: boolean, enabled: boolean, cha
 			update(key, { busy: false, notice: receipt });
 			return receipt;
 		} catch (error) {
-			const data = error instanceof Error && "data" in error ? error.data : null;
-			if (
-				!cancel &&
-				data &&
-				typeof data === "object" &&
-				"code" in data &&
-				["CONFLICT", "FORBIDDEN", "BAD_REQUEST"].includes(String(data.code))
-			) {
+			const code = errorCode(error);
+			if (accessLost(error)) {
+				if (!cancel) sessionStorage.removeItem(key);
+				update(key, {
+					busy: false,
+					pending: cancel ? id : undefined,
+					notice: cancel ? "取消未确认，请核对原回执。" : "本次未受理，请核对连接后再提交。",
+				});
+				await confirmAccess(error, changed);
+			} else if (!cancel && (code === "CONFLICT" || code === "BAD_REQUEST")) {
 				sessionStorage.removeItem(key);
 				update(key, {
 					busy: false,
 					notice:
-						data.code === "BAD_REQUEST"
+						code === "BAD_REQUEST"
 							? "内容或格式暂不支持，请核对后再提交。"
 							: "事项已变化或操作不可用，请核对最新版。",
 				});
 				changed();
-			} else
+			} else {
+				// 取消冲突不代表原请求已受理，也没有封住可能迟到的原请求。
 				update(key, {
 					busy: false,
 					pending: id,
-					notice: cancel ? "仍待核对，不能取消已经受理的操作。" : "提交结果未知，请核对回执。",
+					notice: cancel ? "取消未确认，请核对原回执和最新事项。" : "提交结果未知，请核对回执。",
 				});
+				if (cancel && code === "CONFLICT") changed();
+			}
 		}
 	}
 	return { ...state, check, send };

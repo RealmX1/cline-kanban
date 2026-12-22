@@ -7,9 +7,14 @@ import {
 } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
+export class SessionExpired extends Error {}
+
 export async function cockpitClient(renew = false) {
 	if (renew) {
-		await fetch("/api/passcode/status", { credentials: "same-origin", cache: "no-store" });
+		const status = await fetch("/api/passcode/status", { credentials: "same-origin", cache: "no-store" });
+		if (status.status === 401 || status.status === 403) throw new SessionExpired();
+		if (!status.ok) throw new Error("暂时无法连接看板");
+		if ((await status.json())?.authenticated !== true) throw new SessionExpired();
 	}
 	if (renew || !readNonce()) await issueNonce();
 	return getRuntimeTrpcClient(null).cockpit;

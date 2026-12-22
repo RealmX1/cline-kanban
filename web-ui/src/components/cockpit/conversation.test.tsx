@@ -2,17 +2,18 @@ import type { CockpitAction, CockpitItem } from "@runtime-contract";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { CockpitActions } from "./actions";
+import { CockpitActions, clearAnswerDrafts } from "./actions";
 import { ConversationCard } from "./conversation";
 
 const api = vi.hoisted(() => ({
+	getInboxBadgeSummary: { mutate: vi.fn() },
 	getItem: { mutate: vi.fn() },
 	getConflict: { mutate: vi.fn() },
 	handleItem: { mutate: vi.fn() },
 	saveDraft: { mutate: vi.fn() },
 	getHandlingResult: { mutate: vi.fn() },
 }));
-vi.mock("./entry", () => ({ cockpitClient: async () => api }));
+vi.mock("./entry", async (importOriginal) => ({ ...(await importOriginal<object>()), cockpitClient: async () => api }));
 
 const itemRef = { itemId: "paper", occurrenceId: "issue", questionId: "cover", revision: "r1" };
 const item: CockpitItem = {
@@ -90,8 +91,10 @@ beforeEach(() => {
 afterEach(() => {
 	act(() => root.unmount());
 	container.remove();
+	clearAnswerDrafts();
 	sessionStorage.clear();
 	vi.unstubAllGlobals();
+	vi.useRealTimers();
 	vi.resetAllMocks();
 });
 function submitButtons() {
@@ -172,7 +175,9 @@ it("对话里的引用必须精确匹配，失效后不展示新题或继续作�
 	await act(async () =>
 		root.render(<ConversationCard {...props} generation="three" selected={null} online={false} />),
 	);
-	expect(container.textContent).not.toContain(item.headline);
+	expect(container.textContent).toContain("连接中断");
+	expect(container.textContent).toContain(item.headline);
+	expect(submitButtons()).toHaveLength(0);
 });
 it("矛盾只查原判断与所引段落，保留项目路径和消息号", async () => {
 	const conflictRef = { conflictId: "bound", revision: "r2", partId: "quote" };
@@ -337,4 +342,242 @@ it("告知带等待对象也不催答", async () => {
 	expect(container.textContent).toContain("告知");
 	expect(container.textContent).not.toContain("在等你");
 	expect(submitButtons()).toHaveLength(0);
+});
+
+function click(label: string) {
+	const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent === label);
+	if (!button) throw new Error(`缺少按钮 ${label}`);
+	button.click();
+}
+function editCard(id: string) {
+	const target = { ...item, itemId: id };
+	const reference = { inputId: id, itemRef: { ...itemRef, itemId: id } };
+	return { ...props, selected: target, reference };
+}
+it("离线超过退避时间仍可核对刚填的答卷，重连后补存一次", async () => {
+	vi.useFakeTimers();
+	const view = editCard("offline");
+	api.saveDraft.mutate.mockRejectedValue(new Error("断线"));
+	await act(async () => root.render(<ConversationCard {...view} />));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => root.render(<ConversationCard {...view} online={false} />));
+	await act(async () => vi.advanceTimersByTimeAsync(31_000));
+	expect(container.textContent).toContain("待核对");
+	expect(container.querySelector("input")?.checked).toBe(true);
+	expect(submitButtons()[0]?.disabled).toBe(true);
+	expect(api.saveDraft.mutate).not.toHaveBeenCalled();
+	api.saveDraft.mutate.mockResolvedValue(true);
+	await act(async () => root.render(<ConversationCard {...view} generation="fresh" />));
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(container.querySelector("input")?.checked).toBe(true);
+	expect(api.saveDraft.mutate).toHaveBeenCalledTimes(1);
+	expect(api.handleItem.mutate).not.toHaveBeenCalled();
+});
+it("切换详情复用同一世代，读失败保留同版答卷，核实失效才移除", async () => {
+	const view = editCard("refetch");
+	api.getItem.mutate.mockRejectedValueOnce(new Error("中断")).mockResolvedValueOnce(null);
+	api.saveDraft.mutate.mockResolvedValue(true);
+	await act(async () => root.render(<ConversationCard {...view} />));
+	const original = container.querySelector("input");
+	act(() => original?.click());
+	await act(async () => root.render(<ConversationCard {...view} selected={null} />));
+	expect(api.getItem.mutate).not.toHaveBeenCalled();
+	await act(async () => root.render(<ConversationCard {...view} selected={null} generation="changed" />));
+	expect(container.querySelector("input")).toBe(original);
+	expect(submitButtons()[0]?.disabled).toBe(true);
+	expect(container.textContent).toContain("暂时无法读取引用");
+	await act(async () => click("重试读取"));
+	expect(container.textContent).toContain("原引用不可用");
+	expect(container.querySelector("input")).toBeNull();
+});
+it("收起时补存失败，重挂从共享版本恢复并补存，不重复写两份", async () => {
+	vi.useFakeTimers();
+	const view = editCard("reopen");
+	api.saveDraft.mutate.mockRejectedValueOnce(new Error("网络波动")).mockResolvedValue(true);
+	await act(async () => root.render(<ConversationCard {...view} />));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => root.render(<ConversationCard {...view} expanded={false} />));
+	expect(api.saveDraft.mutate).toHaveBeenCalledTimes(1);
+	await act(async () => vi.advanceTimersByTimeAsync(31_000));
+	await act(async () =>
+		root.render(
+			<>
+				<ConversationCard {...view} />
+				<ConversationCard {...view} />
+			</>,
+		),
+	);
+	expect(container.querySelectorAll("input:checked")).toHaveLength(2);
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(api.saveDraft.mutate).toHaveBeenCalledTimes(2);
+	expect(api.saveDraft.mutate.mock.calls[1]?.[0]).toEqual(api.saveDraft.mutate.mock.calls[0]?.[0]);
+	expect(container.textContent).toContain("已保存草稿");
+});
+it("提交被明确拒绝后继续保存编辑，不自动重新提交", async () => {
+	vi.useFakeTimers();
+	const view = editCard("declined");
+	api.handleItem.mutate.mockRejectedValue(Object.assign(new Error(), { data: { code: "BAD_REQUEST" } }));
+	api.saveDraft.mutate.mockResolvedValue(true);
+	await act(async () => root.render(<ConversationCard {...view} />));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => click("提交回答"));
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(api.handleItem.mutate).toHaveBeenCalledTimes(1);
+	expect(api.saveDraft.mutate).toHaveBeenCalledTimes(1);
+});
+it("取消遇到版本冲突时保留原号并允许查询迟到的回执", async () => {
+	const view = editCard("cancel");
+	const key = "cockpit.request.cancel.issue.r1";
+	sessionStorage.setItem(key, "original");
+	api.getHandlingResult.mutate
+		.mockResolvedValueOnce(null)
+		.mockResolvedValueOnce({ kind: "answer", result: "recorded" });
+	api.handleItem.mutate.mockRejectedValue(Object.assign(new Error(), { data: { code: "CONFLICT" } }));
+	await act(async () => root.render(<ConversationCard {...view} />));
+	await act(async () => click("取消未受理请求"));
+	expect(sessionStorage.getItem(key)).toBe("original");
+	expect(container.textContent).toContain("取消未确认");
+	expect(changed).toHaveBeenCalled();
+	await act(async () => click("核对回执"));
+	expect(api.getHandlingResult.mutate).toHaveBeenLastCalledWith({ itemId: "cancel", requestId: "original" });
+	expect(sessionStorage.getItem(key)).toBeNull();
+	expect(api.handleItem.mutate).toHaveBeenCalledTimes(1);
+});
+it("首次提交被拒绝不设未知号，查询和取消失去权限仅保留原号", async () => {
+	const view = editCard("auth");
+	const key = "cockpit.request.auth.issue.r1";
+	api.handleItem.mutate.mockRejectedValue(Object.assign(new Error(), { data: { code: "UNAUTHORIZED" } }));
+	await act(async () => root.render(<ConversationCard {...view} />));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => click("提交回答"));
+	expect(sessionStorage.getItem(key)).toBeNull();
+	expect(changed).toHaveBeenCalledWith("accessLost");
+	await act(async () => root.render(null));
+	changed.mockClear();
+	sessionStorage.setItem(key, "earlier");
+	api.getHandlingResult.mutate.mockRejectedValue(
+		Object.assign(new Error(), { meta: { response: new Response(null, { status: 401 }) } }),
+	);
+	await act(async () => root.render(<ConversationCard {...view} />));
+	expect(changed).toHaveBeenCalledWith("accessLost");
+	expect(sessionStorage.getItem(key)).toBe("earlier");
+	changed.mockClear();
+	await act(async () => click("取消未受理请求"));
+	expect(changed).toHaveBeenCalledWith("accessLost");
+	expect(sessionStorage.getItem(key)).toBe("earlier");
+});
+it("首屏等待清单不报断线，读取无权限时立即通知页面遮蔽", async () => {
+	const view = editCard("access");
+	await act(async () => root.render(<ConversationCard {...view} online={false} generation="" selected={null} />));
+	expect(container.textContent).not.toContain("连接中断");
+	api.getItem.mutate.mockRejectedValue(Object.assign(new Error(), { data: { code: "FORBIDDEN" } }));
+	await act(async () => root.render(<ConversationCard {...view} selected={null} />));
+	expect(changed).toHaveBeenCalledWith("accessLost");
+	expect(container.textContent).not.toContain(item.headline);
+});
+
+it("原请求结果未知时不补存，确认取消后只恢复草稿保存", async () => {
+	vi.useFakeTimers();
+	const view = editCard("unknown");
+	api.handleItem.mutate
+		.mockRejectedValueOnce(new Error("未收到响应"))
+		.mockResolvedValueOnce({ kind: "cancelUnreceived", result: "cancelled" });
+	api.saveDraft.mutate.mockResolvedValue(true);
+	await act(async () => root.render(<ConversationCard {...view} />));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => click("提交回答"));
+	await act(async () => vi.advanceTimersByTimeAsync(1500));
+	expect(api.saveDraft.mutate).not.toHaveBeenCalled();
+	const original = api.handleItem.mutate.mock.calls[0]?.[0].requestId;
+	await act(async () => click("取消未受理请求"));
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(api.saveDraft.mutate).toHaveBeenCalledOnce();
+	expect(api.handleItem.mutate).toHaveBeenCalledTimes(2);
+	expect(api.handleItem.mutate).toHaveBeenLastCalledWith(
+		expect.objectContaining({ kind: "cancelUnreceived", requestId: original }),
+	);
+	expect(container.querySelector("input")?.checked).toBe(true);
+});
+
+it("答卷另一入口仍在时，写回失败不谎报成功，重连后单次接管", async () => {
+	vi.useFakeTimers();
+	const view = editCard("handover");
+	const both = (online: boolean, first: boolean) => (
+		<>
+			{first && <ConversationCard {...view} online={online} />}
+			<ConversationCard {...view} online={online} />
+		</>
+	);
+	api.saveDraft.mutate.mockRejectedValueOnce(new Error("无法保存")).mockResolvedValue(true);
+	await act(async () => root.render(both(true, true)));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(container.textContent?.match(/暂未保存/g)).toHaveLength(2);
+	await act(async () => root.render(both(false, false)));
+	await act(async () => root.render(both(true, false)));
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(api.saveDraft.mutate).toHaveBeenCalledTimes(2);
+	expect(container.textContent).toContain("已保存草稿");
+	expect(container.querySelector("input")?.checked).toBe(true);
+});
+
+it("先前保存的草稿正常回显，写回失败在折起时补存同一版", async () => {
+	vi.useFakeTimers();
+	const view = editCard("previous");
+	const saved = {
+		...view.selected,
+		draft: {
+			answerDraftEditVersion: 42,
+			savedAt: 100,
+			orderedQuestionAnswers: [{ decisionQuestionId: "type", selectedOptionIds: [], freeformText: null }],
+		},
+	};
+	api.saveDraft.mutate.mockRejectedValueOnce(new Error("无响应")).mockResolvedValue(true);
+	await act(async () => root.render(<ConversationCard {...view} selected={saved} />));
+	expect(container.textContent).not.toContain("其他入口");
+	act(() => container.querySelector("input")?.click());
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	expect(container.textContent).toContain("暂未保存");
+	await act(async () => root.render(<ConversationCard {...view} selected={saved} expanded={false} />));
+	expect(api.saveDraft.mutate).toHaveBeenCalledTimes(2);
+	expect(api.saveDraft.mutate.mock.calls[1]?.[0]).toEqual(api.saveDraft.mutate.mock.calls[0]?.[0]);
+});
+
+it("已保存但响应丢失时，以同版本同内容确认自己的草稿", async () => {
+	vi.useFakeTimers();
+	const view = editCard("reconcile");
+	api.saveDraft.mutate.mockRejectedValueOnce(new Error("断线"));
+	await act(async () => root.render(<ConversationCard {...view} />));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => vi.advanceTimersByTimeAsync(500));
+	const { answerDraftEditVersion, orderedQuestionAnswers } = api.saveDraft.mutate.mock.calls[0]?.[0] ?? {};
+	const saved = { ...view.selected, draft: { answerDraftEditVersion, orderedQuestionAnswers, savedAt: 110 } };
+	await act(async () => root.render(<ConversationCard {...view} selected={saved} />));
+	expect(container.textContent).toContain("已保存草稿");
+	expect(container.textContent).not.toContain("其他入口");
+});
+
+it("改期回执在简版只显示再看时间", async () => {
+	const view = editCard("later");
+	const held = { ...view.selected, section: "held" as const, revisitAt: Date.now() + 60000 };
+	sessionStorage.setItem("cockpit.request.later.issue.r1", "later");
+	api.getHandlingResult.mutate.mockResolvedValue({ kind: "reschedule", result: "recorded" });
+	await act(async () => root.render(<ConversationCard {...view} selected={held} />));
+	expect(container.textContent).toContain(Intl.DateTimeFormat().resolvedOptions().timeZone);
+	expect(container.textContent).not.toContain("已记录");
+});
+
+it("重启后原作答被拒只核实会话，不重投答案", async () => {
+	const view = editCard("restart");
+	api.handleItem.mutate.mockRejectedValue(Object.assign(new Error(), { data: { code: "FORBIDDEN" } }));
+	api.getInboxBadgeSummary.mutate.mockResolvedValue({ complete: true });
+	await act(async () => root.render(<ConversationCard {...view} />));
+	act(() => container.querySelector("input")?.click());
+	await act(async () => click("提交回答"));
+	expect(api.handleItem.mutate).toHaveBeenCalledTimes(1);
+	expect(api.getInboxBadgeSummary.mutate).toHaveBeenCalledOnce();
+	expect(changed).toHaveBeenCalledWith();
+	expect(sessionStorage.getItem("cockpit.request.restart.issue.r1")).toBeNull();
+	expect(container.textContent).toContain("本次未受理");
+	expect(container.querySelector("input")?.checked).toBe(true);
 });

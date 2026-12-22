@@ -9,9 +9,9 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { cockpitClient } from "./entry";
-import { hasPendingSubmission, requestKey, useRequest } from "./request";
+import { accessLost, confirmAccess, hasPendingSubmission, type OnChange, requestKey, useRequest } from "./request";
 
-type ItemProps = { item: CockpitItem; onChange: () => void };
+type ItemProps = { item: CockpitItem; onChange: OnChange };
 function answerTarget(item: CockpitItem) {
 	return {
 		itemId: item.itemId,
@@ -30,123 +30,162 @@ function initialAnswers(item: CockpitItem): Answer[] {
 			},
 	);
 }
-// 同页多个答卷共享最新的编辑内容，只有最后一次编辑所在的表单负责防抖保存。
-type Edit = { version: number; answers: Answer[]; unsaved: boolean };
-type Group = { latest?: Edit; listeners: Set<(edit: Edit) => void>; expiry?: number };
+// 一个修订只保留一份编辑和一次在途保存。切换表单不会重置未保存状态。
+type Edit = { version: number; answers: Answer[]; status: "dirty" | "saved" | "failed" | "conflict" | "remote" };
+type Group = { latest?: Edit; saving?: Edit; listeners: Set<(edit: Edit) => void>; expiry?: number };
 const drafts = new Map<string, Group>();
+
+export function clearAnswerDrafts() {
+	for (const group of drafts.values()) window.clearTimeout(group.expiry);
+	drafts.clear();
+}
+function unsaved(edit: Edit) {
+	return edit.status !== "saved" && edit.status !== "remote";
+}
+function expireSaved(key: string, group: Group) {
+	if (group.listeners.size || (group.latest && unsaved(group.latest))) return;
+	window.clearTimeout(group.expiry);
+	// 快速收起后，服务端快照可能尚未包含刚保存的草稿。
+	group.expiry = window.setTimeout(() => {
+		if (!group.listeners.size && drafts.get(key) === group) drafts.delete(key);
+	}, 10000);
+}
+function publish(group: Group, edit: Edit) {
+	group.latest = edit;
+	for (const receive of group.listeners) receive(edit);
+}
+function sameAnswers(a: Answer[], b: Answer[]) {
+	return (
+		a.length === b.length &&
+		a.every((answer, i) => {
+			const other = b[i];
+			return (
+				!!other &&
+				answer.decisionQuestionId === other.decisionQuestionId &&
+				(answer.freeformText ?? "") === (other.freeformText ?? "") &&
+				answer.selectedOptionIds.length === other.selectedOptionIds.length &&
+				answer.selectedOptionIds.every((id) => other.selectedOptionIds.includes(id))
+			);
+		})
+	);
+}
+
 function Answers({
 	refreshing,
 	item,
 	disabled,
 	onSubmit,
-}: {
-	item: CockpitItem;
+	onChange,
+}: ItemProps & {
 	refreshing: boolean;
 	disabled: boolean;
 	onSubmit: (answers: Answer[]) => void;
 }) {
-	// 同一问题可以同时出现在详情和对话。单选按钮按表单分组，不能互相取消。
 	const formId = useId();
 	const draftKey = requestKey(item);
-	const [answers, setAnswers] = useState(() => drafts.get(draftKey)?.latest?.answers ?? initialAnswers(item));
-	const [draftNotice, setDraftNotice] = useState("");
-	const version = useRef(drafts.get(draftKey)?.latest?.version ?? item.draft?.answerDraftEditVersion ?? 0);
-	const dirty = useRef(false);
+	const [edit, setEdit] = useState(() => drafts.get(draftKey)?.latest);
 	const latest = useRef(item);
 	latest.current = item;
+	const writable = useRef(false);
+	writable.current = !disabled && !refreshing && item.capabilities.includes("answer");
+	const answers = edit?.answers ?? initialAnswers(item);
+	const version = edit?.version ?? 0;
+	const remote = item.draft?.answerDraftEditVersion ?? 0;
+	const draftNotice =
+		edit &&
+		{
+			dirty: "正在保存草稿",
+			failed: "草稿暂未保存，请保留本页。",
+			conflict: "其他页面有更新，提交前请核对。",
+			saved: "已保存草稿",
+			remote: "其他入口已更新草稿",
+		}[edit.status];
+
 	useEffect(() => {
 		const group: Group = drafts.get(draftKey) ?? { listeners: new Set() };
 		window.clearTimeout(group.expiry);
 		drafts.set(draftKey, group);
-		const receive = (edit: Edit) => {
-			if (version.current >= edit.version) return;
-			dirty.current = false;
-			version.current = edit.version;
-			setAnswers(edit.answers);
-			setDraftNotice("已同步本页另一处的编辑");
-		};
-		group.listeners.add(receive);
+		group.listeners.add(setEdit);
+		setEdit(group.latest);
 		return () => {
-			group.listeners.delete(receive);
-			if (group.listeners.size) return;
-			if (!group.latest || hasPendingSubmission(draftKey)) {
-				drafts.delete(draftKey);
-				return;
-			}
-			// 快速折起再展开时，写回或运行时快照可能还没跟上。只在本页短暂保留同一修订。
-			group.expiry = window.setTimeout(() => {
-				if (!group.listeners.size && drafts.get(draftKey) === group) drafts.delete(draftKey);
-			}, 10000);
+			group.listeners.delete(setEdit);
+			expireSaved(draftKey, group);
 		};
 	}, [draftKey]);
+
 	useEffect(() => {
-		const edit = item.draft?.answerDraftEditVersion;
-		if (edit && edit > version.current) {
-			if (dirty.current || drafts.get(draftKey)?.latest?.unsaved) {
-				setDraftNotice("其他页面有更新，提交前请核对。");
+		const group = drafts.get(draftKey);
+		const local = group?.latest;
+		if (!group || !remote || (local && remote < local.version)) return;
+		const incoming = initialAnswers(item);
+		if (local && (unsaved(local) || remote === local.version)) {
+			if (!sameAnswers(incoming, local.answers)) {
+				if (local.status !== "conflict") publish(group, { ...local, status: "conflict" });
 				return;
 			}
-			version.current = edit;
-			const group = drafts.get(draftKey);
-			if (group) group.latest = undefined;
-			setAnswers(initialAnswers(item));
-			setDraftNotice("其他入口已更新草稿");
+			if (remote === local.version && !unsaved(local)) return;
 		}
-	}, [item, draftKey]);
+		publish(group, {
+			version: remote,
+			answers: incoming,
+			status: !local || remote === local.version ? "saved" : "remote",
+		});
+	}, [draftKey, item, remote]);
+
 	useEffect(() => {
-		if (!dirty.current || disabled) return;
-		const editVersion = version.current;
-		let active = true;
-		let started = false;
-		const save = async () => {
-			if (started || hasPendingSubmission(draftKey)) return;
-			started = true;
+		if (!version || disabled || refreshing) return;
+		// 同页另一表单可能在这个计时器触发前已收到结果，失败也不能由旧计时器立即重试。
+		const scheduled = drafts.get(draftKey)?.latest;
+		const save = async (leaving = false) => {
+			const group = drafts.get(draftKey);
+			const current = group?.latest;
+			if (
+				!group ||
+				!current ||
+				!writable.current ||
+				(current !== scheduled && !(leaving && current.status === "failed")) ||
+				current.version !== version ||
+				group.saving === current ||
+				(current.status !== "dirty" && current.status !== "failed") ||
+				hasPendingSubmission(draftKey)
+			)
+				return;
+			group.saving = current;
+			const valid = () => drafts.get(draftKey) === group && group.latest === current;
 			try {
 				const client = await cockpitClient();
-				if (hasPendingSubmission(draftKey) || version.current !== editVersion) return;
+				if (!valid() || !writable.current || hasPendingSubmission(draftKey)) return;
 				const saved = await client.saveDraft.mutate({
 					...answerTarget(latest.current),
-					answerDraftEditVersion: editVersion,
-					orderedQuestionAnswers: answers,
+					answerDraftEditVersion: version,
+					orderedQuestionAnswers: current.answers,
 				});
-				const local = drafts.get(draftKey)?.latest;
-				if (local?.version === editVersion) local.unsaved = !saved;
-				if (active && version.current === editVersion) {
-					dirty.current = !saved;
-					setDraftNotice(saved ? "已保存草稿" : "其他页面有更新，提交前请核对。");
-				}
-			} catch {
-				if (active && version.current === editVersion) setDraftNotice("草稿暂未保存，请保留本页。");
+				if (valid()) publish(group, { ...current, status: saved ? "saved" : "conflict" });
+			} catch (error) {
+				if (valid()) publish(group, { ...current, status: "failed" });
+				if (accessLost(error)) await confirmAccess(error, onChange);
+			} finally {
+				if (group.saving === current) group.saving = undefined;
+				expireSaved(draftKey, group);
 			}
 		};
 		const timer = window.setTimeout(() => void save(), 450);
 		const flush = () => {
-			if (dirty.current && version.current === editVersion) {
-				window.clearTimeout(timer);
-				void save();
-			}
+			window.clearTimeout(timer);
+			void save(true);
 		};
 		window.addEventListener("pagehide", flush);
 		return () => {
-			active = false;
 			window.removeEventListener("pagehide", flush);
-			window.clearTimeout(timer);
-			if (dirty.current && version.current === editVersion && latest.current.capabilities.includes("answer"))
-				void save();
+			flush();
 		};
-	}, [answers, disabled, draftKey]);
+	}, [version, disabled, refreshing, draftKey, onChange]);
+
 	function change(id: string, update: (answer: Answer) => Answer) {
-		dirty.current = true;
-		version.current = Math.max(Date.now(), version.current + 1);
-		setDraftNotice("正在保存草稿");
-		const next = answers.map((a) => (a.decisionQuestionId === id ? update(a) : a));
-		setAnswers(next);
 		const group = drafts.get(draftKey);
-		if (group) {
-			const edit = { version: version.current, answers: next, unsaved: true };
-			group.latest = edit;
-			for (const receive of group.listeners) receive(edit);
-		}
+		if (!group) return;
+		const next = answers.map((a) => (a.decisionQuestionId === id ? update(a) : a));
+		publish(group, { version: Math.max(Date.now(), version + 1, remote + 1), answers: next, status: "dirty" });
 	}
 	const complete = answers.length > 0 && answers.every((a) => a.freeformText?.trim() || a.selectedOptionIds.length);
 	return (
@@ -213,10 +252,7 @@ function Answers({
 					variant="primary"
 					className="min-h-11"
 					disabled={!complete || disabled || refreshing}
-					onClick={() => {
-						dirty.current = false;
-						onSubmit(answers);
-					}}
+					onClick={() => onSubmit(answers)}
 					icon={<CheckCircle2 size={16} />}
 				>
 					提交回答
@@ -294,7 +330,7 @@ export function CockpitActions({
 	const capabilities = item.capabilities ?? [];
 	const [reply, setReply] = useState<CockpitItem["comments"][number]>();
 	const selectedPart = item.evidence.find((e) => e.partId === (reply?.partId ?? part));
-	const disabled = readonly || busy || !!request.pending;
+	const disabled = readonly || answerRequest.busy || !!answerRequest.pending;
 	const commentDisabled = readonly || commentRequest.busy || !!commentRequest.pending;
 	const body = {
 		itemId: item.itemId,
@@ -320,6 +356,12 @@ export function CockpitActions({
 	const held = item.section === "held";
 	function feedback(operation: typeof request) {
 		const { notice, pending, busy } = operation;
+		if (
+			compact &&
+			typeof notice !== "string" &&
+			(notice.kind === "hold" || notice.kind === "resume" || notice.kind === "reschedule")
+		)
+			return null;
 		const message = typeof notice === "string" ? notice : receiptNotice(notice, item);
 		if (!message && !pending) return null;
 		return (
@@ -348,8 +390,13 @@ export function CockpitActions({
 		typeof answerRequest.notice !== "string" &&
 		answerRequest.notice.kind === "answer" &&
 		answerRequest.notice.result !== "cancelled";
+	useEffect(() => {
+		if (answered || item.section === "handled") drafts.delete(requestKey(item));
+	}, [answered, item]);
 	const answer = expanded && !answered && capabilities.includes("answer") && item.questionId && (
 		<Answers
+			key={requestKey(item)}
+			onChange={onChange}
 			refreshing={refreshing}
 			item={item}
 			disabled={disabled}
@@ -540,7 +587,7 @@ export function CockpitActions({
 							/>
 							<Button
 								variant="primary"
-								disabled={disabled || !text.trim()}
+								disabled={commentDisabled || !text.trim()}
 								onClick={() =>
 									void submit({
 										...body,
