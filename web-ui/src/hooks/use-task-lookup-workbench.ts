@@ -190,17 +190,18 @@ export function useTaskLookupWorkbench({
 		[workspaceId, includeAllProjectsByDefault],
 	);
 	const createConversation = useCallback(
-		async (nextScope: TaskLookupScope) => {
+		async (nextScope: TaskLookupScope, carryDraft = true) => {
 			if (!workspaceId) throw new Error("请先选择一个可用项目。");
 			const next = await taskLookupConversationQueries.create({ contextWorkspaceId: workspaceId, scope: nextScope });
 			adoptConversation(next);
-			if (draftQuestionRef.current) saveQuestionDraft(next.conversationId, draftQuestionRef.current);
+			if (!carryDraft) setDraftQuestion("");
+			else if (draftQuestionRef.current) saveQuestionDraft(next.conversationId, draftQuestionRef.current);
 			setSelectedCandidate(null);
 			setCandidatePreview(null);
 			setPreviewError(null);
 			return next;
 		},
-		[workspaceId, adoptConversation],
+		[workspaceId, adoptConversation, setDraftQuestion],
 	);
 	const performAction = useCallback(async (action: () => Promise<void>) => {
 		if (actionPendingRef.current) return;
@@ -217,33 +218,44 @@ export function useTaskLookupWorkbench({
 			setRefreshRequest((value) => value + 1);
 		}
 	}, []);
-	const submitQuestion = useCallback(async () => {
-		const questionText = draftQuestion.trim();
-		if (!questionText) return;
-		const submittedDraftKey = draftKeyRef.current;
-		await performAction(async () => {
-			const active = conversation ?? (await createConversation(scope));
-			const updated = await taskLookupConversationQueries.submit({
-				conversationId: active.conversationId,
-				questionText,
-				requestId: createRandomUuidV4WithInsecureContextFallback(),
-				scope,
+	const submitQuestion = useCallback(
+		async (hotIndex = false) => {
+			const questionText = draftQuestion.trim();
+			if (!questionText) return;
+			const submittedDraftKey = draftKeyRef.current;
+			await performAction(async () => {
+				const active = conversation ?? (await createConversation(scope));
+				const updated = await taskLookupConversationQueries.submit({
+					conversationId: active.conversationId,
+					...(hotIndex ? { hotIndex: true as const } : {}),
+					questionText,
+					requestId: createRandomUuidV4WithInsecureContextFallback(),
+					scope,
+				});
+				adoptConversation(updated);
+				if (draftQuestionRef.current === draftQuestion) setDraftQuestion("");
+				else saveQuestionDraft(updated.conversationId, draftQuestionRef.current);
+				if (submittedDraftKey !== updated.conversationId) saveQuestionDraft(submittedDraftKey, "");
 			});
-			adoptConversation(updated);
-			if (draftQuestionRef.current === draftQuestion) setDraftQuestion("");
-			else saveQuestionDraft(updated.conversationId, draftQuestionRef.current);
-			if (submittedDraftKey !== updated.conversationId) saveQuestionDraft(submittedDraftKey, "");
-		});
-	}, [draftQuestion, scope, conversation, createConversation, performAction, adoptConversation, setDraftQuestion]);
+		},
+		[draftQuestion, scope, conversation, createConversation, performAction, adoptConversation, setDraftQuestion],
+	);
 	const resubmitQuestion = useCallback(
 		async (turn: TaskLookupConversation["turns"][number]) => {
 			if (!conversation) return;
 			await performAction(async () => {
+				const target =
+					turn.hotIndex &&
+					turn.status !== "running" &&
+					conversation.turns.some((t) => t.status === "completed" || !t.hotIndex)
+						? await createConversation(turn.scope, false)
+						: conversation;
 				adoptConversation(
 					await taskLookupConversationQueries.submit({
-						conversationId: conversation.conversationId,
+						conversationId: target.conversationId,
 						requestId: createRandomUuidV4WithInsecureContextFallback(),
 						questionText: turn.questionText,
+						...(turn.hotIndex ? { hotIndex: true as const } : {}),
 						questionImages: turn.questionImages ?? [],
 						scope: turn.scope,
 						...(turn.status === "running" && !turn.owningRuntimeProcessInstanceId
@@ -253,7 +265,7 @@ export function useTaskLookupWorkbench({
 				);
 			});
 		},
-		[conversation, performAction, adoptConversation],
+		[conversation, performAction, adoptConversation, createConversation],
 	);
 	const open = useCallback(
 		(seed?: { questionText: string; scope: TaskLookupScope }) => {
@@ -349,19 +361,7 @@ export function useTaskLookupWorkbench({
 			performAction(async () => {
 				if (conversationId) mergeConversationSnapshot(await taskLookupConversationQueries.cancel(conversationId));
 			}),
-		retryTurn: (turn: TaskLookupConversation["turns"][number]) =>
-			performAction(async () => {
-				if (!conversationId || conversation?.turns.some((entry) => entry.status === "running")) return;
-				mergeConversationSnapshot(
-					await taskLookupConversationQueries.submit({
-						conversationId,
-						questionText: turn.questionText,
-						questionImages: turn.questionImages ?? [],
-						scope: turn.scope,
-						requestId: createRandomUuidV4WithInsecureContextFallback(),
-					}),
-				);
-			}),
+		retryTurn: resubmitQuestion,
 		saveExecutorSettings: (settings: TaskLookupExecutorSettings) =>
 			performAction(async () => {
 				if (contextWorkspaceId)

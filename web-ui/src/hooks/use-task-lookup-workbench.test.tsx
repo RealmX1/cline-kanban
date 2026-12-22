@@ -67,6 +67,53 @@ afterEach(async () => {
 });
 
 describe("查卡进度订阅与迟到响应", () => {
+	it.each(["resubmitQuestion", "retryTurn"] as const)("%s 在新的单轮会话提交，不复制未发草稿", async (action) => {
+		const prev = conversation();
+		const turn: TaskLookupConversation["turns"][number] = {
+			turnId: "t",
+			requestId: "r",
+			scope: prev.scope,
+			hotIndex: true,
+			questionText: "旧卡",
+			status: "completed",
+			phase: "finished",
+			startedAt: 1,
+			finishedAt: 2,
+			result: null,
+			errorMessage: null,
+			executions: [],
+		};
+		prev.turns = [turn];
+		const next = { ...conversation(), conversationId: "d17187a6-38da-4d39-94bb-2f05ed1c6bbe" };
+		queries.get.mockResolvedValue(prev);
+		queries.create.mockResolvedValue(next);
+		queries.submit.mockResolvedValue({ ...next, revision: 2 });
+		await mount();
+		await act(async () => current().setDraftQuestion("保留在旧会话"));
+		queries.get.mockResolvedValue(next);
+		await act(async () => current()[action](turn));
+		expect(current().draftQuestion).toBe("");
+		queries.get.mockResolvedValue(prev);
+		await act(async () => current().selectConversation(prev));
+		expect(current().draftQuestion).toBe("保留在旧会话");
+		expect(queries.submit).toHaveBeenCalledWith(
+			expect.objectContaining({
+				conversationId: next.conversationId,
+				hotIndex: true,
+				questionText: turn.questionText,
+			}),
+		);
+	});
+	it("只有明确选择热索引才发送实验参数", async () => {
+		await mount();
+		queries.submit.mockResolvedValue(conversation(2));
+		await act(async () => current().setDraftQuestion("按意图找卡"));
+		await act(async () => current().submitQuestion(true));
+		expect(queries.submit.mock.calls[0]?.[0]).toMatchObject({ hotIndex: true, questionText: "按意图找卡" });
+		await act(async () => current().setDraftQuestion("常规问题"));
+		await act(async () => current().submitQuestion());
+		expect(queries.submit.mock.calls[1]?.[0]).not.toHaveProperty("hotIndex");
+	});
 	it("历史读取失败不会被当前会话的成功读取清除", async () => {
 		queries.list.mockRejectedValue(new Error("历史文件损坏"));
 		await mount();

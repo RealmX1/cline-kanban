@@ -4,6 +4,12 @@ import { join } from "node:path";
 import { z } from "zod";
 import { splitAgentPromptImageAttachmentReferences } from "../core/agent-prompt-image-attachment-reference";
 import type { RuntimeTaskImage } from "../core/api-contract";
+import {
+	filterTaskLookupResultForAgent,
+	isTaskLookupMaterialSafeForAgent,
+	isTaskLookupQuestionSafeForAgent,
+	isTaskLookupTextSafeForAgent,
+} from "../core/quota-blind-prompt-egress-firewall";
 import type {
 	SharedTaskIndexingContext,
 	TaskAnalysisContextSettings,
@@ -17,8 +23,11 @@ import {
 	type TaskLookupExecutionActivity,
 	type TaskLookupExecutionPhase,
 	type TaskLookupScope,
+	type TaskLookupTurn,
 	taskLookupConversationSchema,
 	taskLookupModelAnswerSchema,
+	taskLookupOnceInputSchema,
+	taskLookupOnceOutputSchema,
 } from "../core/task-lookup-conversation-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
@@ -30,6 +39,8 @@ import {
 	getThisRuntimeProcessInstanceId,
 	readRuntimeProcessInstanceLiveness,
 } from "../state/runtime-process-instance-heartbeat-registry";
+import type { createHotTaskLookup } from "./hot-task-lookup";
+import { HotLookupFailure } from "./hot-task-lookup-codex";
 import {
 	classifyStatelessAgentFailureReason,
 	StatelessTaskIndexingAgentExecutionError,
@@ -76,6 +87,7 @@ const recallSchema = z.object({
 });
 
 export interface TaskLookupConversationDependencies {
+	hotLookup?: ReturnType<typeof createHotTaskLookup>;
 	storageDirectoryPath: string;
 	runtimeProcessInstanceId?: string;
 	readRuntimeOwnerLiveness?: (runtimeProcessInstanceId: string) => Promise<"live" | "dead" | "unknown">;
@@ -101,6 +113,35 @@ const identityKey = (reference: TaskIndexingMaterial["taskReference"]) =>
 const inScope = (material: TaskIndexingMaterial, scope: TaskLookupScope) =>
 	(scope.projectIds.length === 0 || scope.projectIds.includes(material.taskReference.workspaceId)) &&
 	(scope.columnIds.length === 0 || scope.columnIds.includes(material.columnId));
+
+// 保留常规查卡证据，逐字核实的标注出处，其他标为模型转述。
+function annotateCandidateEvidence(material: TaskIndexingMaterial, quotes: string[]) {
+	const intent = material.sessionIntent;
+	const sources = [
+		["标题", material.title],
+		["简介（作者未核）", material.taskDescription],
+		["进展", material.latestTaskProgressSummaryText],
+	] as const;
+	const evidence: string[] = [];
+	for (const text of quotes) {
+		const quote = text.trim();
+		if (!quote) continue;
+		const enough = [...quote].length >= 4;
+		const message = enough && intent?.messages.find((item) => item.text.includes(quote));
+		if (intent && message) {
+			evidence.push(
+				`会话意图摘录 ${intent.taskConversationSessionId} / ${message.sourceMessageId} · 投影偏移 ${message.text.indexOf(quote)} · ${quote}`,
+			);
+			continue;
+		}
+		const source = sources.find(
+			([kind, value]) => (enough || (kind === "标题" && value === quote)) && value?.includes(quote),
+		);
+		if (source?.[1]) evidence.push(`${source[0]} · 偏移 ${source[1].indexOf(quote)} · ${quote}`);
+		else evidence.push(`模型转述 · ${text}`);
+	}
+	return evidence.map((item) => item.slice(0, 4000));
+}
 
 export function createTaskLookupConversationService(deps: TaskLookupConversationDependencies) {
 	const runtimeProcessInstanceId = deps.runtimeProcessInstanceId ?? getThisRuntimeProcessInstanceId();
@@ -310,20 +351,27 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 			pendingConversationWrites.delete(pendingWrite);
 		}
 	};
-	const runTurn = async (conversationId: string, turnId: string, controller: AbortController) => {
+	const runTurn = async (
+		conversationId: string,
+		turnId: string,
+		controller: AbortController,
+		transient?: TaskLookupConversation & { turns: [TaskLookupTurn] },
+	) => {
 		const updateTurn = async (change: (turn: TaskLookupConversation["turns"][number]) => void) =>
-			mutate(conversationId, (conversation) => {
-				const turn = conversation.turns.find((entry) => entry.turnId === turnId);
-				if (
-					!turn ||
-					turn.status !== "running" ||
-					turn.owningRuntimeProcessInstanceId !== runtimeProcessInstanceId
-				) {
-					controller.abort(new Error("查卡轮次状态或执行归属已变化，已停止后续执行。"));
-					return false;
-				}
-				change(turn);
-			});
+			transient
+				? change(transient.turns[0])
+				: mutate(conversationId, (conversation) => {
+						const turn = conversation.turns.find((entry) => entry.turnId === turnId);
+						if (
+							!turn ||
+							turn.status !== "running" ||
+							turn.owningRuntimeProcessInstanceId !== runtimeProcessInstanceId
+						) {
+							controller.abort(new Error("查卡轮次状态或执行归属已变化，已停止后续执行。"));
+							return false;
+						}
+						change(turn);
+					});
 		let phase: TaskLookupExecutionPhase = "collecting_materials";
 		let pendingActivities: TaskLookupExecutionActivity[] = [];
 		let omittedBufferedActivities = 0;
@@ -370,14 +418,72 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 		};
 		try {
 			controller.signal.throwIfAborted();
-			const conversation = await readConversation(conversationId);
+			const conversation = transient ?? (await readConversation(conversationId));
 			const turn = conversation.turns.find((entry) => entry.turnId === turnId);
 			if (!turn) throw new Error("查卡轮次不存在。");
-			const collected = await cancellable(() =>
-				deps.collectMaterials(conversation.contextWorkspaceId, { includeRecapSources: false }),
-			);
-			controller.signal.throwIfAborted();
-			const eligible = collected.materials.filter((material) => inScope(material, turn.scope));
+			const collect = async (refs?: TaskIndexingMaterial["taskReference"][]) =>
+				cancellable(() =>
+					deps.collectMaterials(conversation.contextWorkspaceId, {
+						includeRecapSources: false,
+						sessionIntentTaskReferences: refs,
+						abortSignal: controller.signal,
+					}),
+				);
+			const readScoped = async () => {
+				const all = await collect();
+				const scoped = all.materials.filter(
+					(m) => m.taskReference.taskIncarnationCreatedAtEpochMs <= turn.startedAt && inScope(m, turn.scope),
+				);
+				const eligible = scoped.filter((m) => !m.movedOut);
+				const omitted = scoped.length - eligible.length;
+				return {
+					eligible,
+					missingContextParts: [...(omitted ? [`已排除 ${omitted} 张迁出卡。`] : []), ...all.missingContextParts],
+				};
+			};
+			const hotLookup = deps.hotLookup;
+			if (turn.hotIndex && hotLookup) {
+				await setPhase("recalling_candidates");
+				let gaps: string[] = [];
+				const { result, execution } = await cancellable(() =>
+					hotLookup.query(
+						async () => {
+							const collected = await readScoped();
+							gaps = collected.missingContextParts;
+							return collected.eligible;
+						},
+						turn.questionText,
+						controller.signal,
+						collect,
+						turn.startedAt,
+					),
+				);
+				result.contextCompleteness = [
+					...new Set([...result.contextCompleteness, ...gaps.filter(isTaskLookupTextSafeForAgent)]),
+				];
+				await setPhase("saving_result");
+				await updateTurn((current) => {
+					controller.signal.throwIfAborted();
+					if (execution) current.executions.push(execution);
+					current.result = result;
+					appendTaskLookupExecutionActivities(current, [
+						{
+							occurredAtEpochMs: Date.now(),
+							phase,
+							eventKind: "query_completed",
+							message: "热索引查询结果已保存",
+						},
+					]);
+					current.status = "completed";
+					current.phase = "finished";
+					current.finishedAt = Date.now();
+					delete current.executionOwnershipWarning;
+				});
+				return;
+			}
+			const collected = await readScoped();
+			const eligible = transient ? collected.eligible.filter(isTaskLookupMaterialSafeForAgent) : collected.eligible;
+			const hidden = collected.eligible.length - eligible.length;
 			await setPhase("preparing_context");
 			const settings = await cancellable(() => deps.getExecutorSettings(conversation.contextWorkspaceId));
 			await updateTurn((current) => {
@@ -533,24 +639,25 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					conversationId,
 					`${turnId}-${executionPhase}${executionOrdinal > 1 ? `-batch-${executionOrdinal}` : ""}-input.json`,
 				);
-				await lockedFileSystem.writeJsonFileAtomic(inputSnapshotPath, {
-					instructionVersion: TASK_LOOKUP_INSTRUCTION_VERSION,
-					settings,
-					providerRoutingSettings,
-					purposeConfiguration,
-					instructionText: request.instructionText,
-					stableContextText,
-					sourceContextFingerprint: context.snapshotFingerprint,
-					contextAsOf: context.asOf,
-					allowedTaskReferencesByLookupKey: Object.fromEntries(
-						[...overview.materialsByReferenceKey.entries()].map(([key, material]) => [
-							key,
-							material.taskReference,
-						]),
-					),
-					queryText: request.queryText,
-					questionImages,
-				});
+				if (!transient)
+					await lockedFileSystem.writeJsonFileAtomic(inputSnapshotPath, {
+						instructionVersion: TASK_LOOKUP_INSTRUCTION_VERSION,
+						settings,
+						providerRoutingSettings,
+						purposeConfiguration,
+						instructionText: request.instructionText,
+						stableContextText,
+						sourceContextFingerprint: context.snapshotFingerprint,
+						contextAsOf: context.asOf,
+						allowedTaskReferencesByLookupKey: Object.fromEntries(
+							[...overview.materialsByReferenceKey.entries()].map(([key, material]) => [
+								key,
+								material.taskReference,
+							]),
+						),
+						queryText: request.queryText,
+						questionImages,
+					});
 				const result = await cancellable(() => deps.executeAgent(request));
 				await flushActivities();
 				await updateTurn((current) =>
@@ -566,14 +673,15 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				});
 				validateOutput?.(result.value);
 				const value = outputSchema.parse(result.value);
-				await lockedFileSystem.writeJsonFileAtomic(inputSnapshotPath.replace(/-input\.json$/u, "-result.json"), {
-					instructionVersion: TASK_LOOKUP_INSTRUCTION_VERSION,
-					inputSnapshotSha256: createHash("sha256")
-						.update(prompt.stablePrefix + prompt.query)
-						.digest("hex"),
-					value,
-					usage: result.usage,
-				});
+				if (!transient)
+					await lockedFileSystem.writeJsonFileAtomic(inputSnapshotPath.replace(/-input\.json$/u, "-result.json"), {
+						instructionVersion: TASK_LOOKUP_INSTRUCTION_VERSION,
+						inputSnapshotSha256: createHash("sha256")
+							.update(prompt.stablePrefix + prompt.query)
+							.digest("hex"),
+						value,
+						usage: result.usage,
+					});
 				return value;
 			};
 			const coverage = {
@@ -856,6 +964,9 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					if (!original) continue;
 					enrichedTaskKeys.add(key);
 					if (
+						material.movedOut ||
+						original.sessionId !== material.sessionId ||
+						original.nativeSessionId !== material.nativeSessionId ||
 						original.title !== material.title ||
 						original.columnId !== material.columnId ||
 						original.taskDescription !== material.taskDescription ||
@@ -1072,6 +1183,16 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				if (
 					!original ||
 					!current ||
+					current.movedOut ||
+					current.taskReference.taskIncarnationCreatedAtEpochMs > turn.startedAt ||
+					original.sessionId !== current.sessionId ||
+					original.nativeSessionId !== current.nativeSessionId ||
+					(current.nativeSessionId !== undefined &&
+						original.sessionIntent &&
+						original.sessionIntent.nativeSessionId !== current.nativeSessionId) ||
+					(current.sessionId &&
+						original.sessionIntent &&
+						original.sessionIntent.taskConversationSessionId !== current.sessionId) ||
 					!inScope(current, turn.scope) ||
 					original.title !== current.title ||
 					original.taskDescription !== current.taskDescription ||
@@ -1081,7 +1202,15 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					throw new Error("候选不存在、超出范围或概况已在检索期间变化，请重新查询。");
 				if (seen.has(key)) throw new Error("模型返回了重复候选，未采用结果。");
 				seen.add(key);
-				return { ...candidate, projectName: current.projectName, title: current.title, columnId: current.columnId };
+				const evidence = annotateCandidateEvidence(original, candidate.evidence);
+				return {
+					...candidate,
+					evidence,
+					sessionId: current.sessionId ?? original.sessionIntent?.taskConversationSessionId,
+					projectName: current.projectName,
+					title: current.title,
+					columnId: current.columnId,
+				};
 			});
 			await setPhase("saving_result");
 			await updateTurn((current) => {
@@ -1093,12 +1222,15 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				delete current.executionOwnershipWarning;
 				current.phase = "finished";
 				current.finishedAt = Date.now();
-				current.result = {
-					answerText: answer.answerText,
+				const result = {
+					answerText: turn.hotIndex
+						? `本机未连接热索引，已回退至本机常规查卡。\n${answer.answerText.slice(0, 19900)}`
+						: answer.answerText,
 					candidates,
 					contextAsOf: context.asOf,
 					contextCompleteness: context.contextCompleteness,
 				};
+				current.result = transient ? filterTaskLookupResultForAgent(result, hidden) : result;
 			});
 		} catch (error) {
 			await flushActivities().catch(() => undefined);
@@ -1126,9 +1258,13 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					? closed
 						? "运行时已关闭，本轮查询中断；可显式重新提问。"
 						: "用户已取消本轮查询。"
-					: error instanceof Error
-						? sanitizeStatelessAgentFailureDetail(error.message)
-						: sanitizeStatelessAgentFailureDetail(String(error));
+					: error instanceof HotLookupFailure
+						? error.category
+						: transient || current.hotIndex
+							? "查卡执行失败。"
+							: error instanceof Error
+								? sanitizeStatelessAgentFailureDetail(error.message)
+								: sanitizeStatelessAgentFailureDetail(String(error));
 				current.executionFailureDiagnostic = {
 					reasonCode: controller.signal.aborted
 						? closed
@@ -1154,7 +1290,92 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 			clearTimeout(activityTimer);
 		}
 	};
+	const createTurn = (
+		turnId: string,
+		input: Pick<
+			z.output<typeof submitTaskLookupTurnRequestSchema>,
+			"requestId" | "questionText" | "questionImages" | "hotIndex"
+		>,
+		scope: TaskLookupScope,
+	): TaskLookupTurn => ({
+		turnId,
+		requestId: input.requestId,
+		questionText: input.questionText,
+		...(input.hotIndex ? { hotIndex: input.hotIndex } : {}),
+		questionImages: input.questionImages,
+		scope,
+		status: "running",
+		owningRuntimeProcessInstanceId: runtimeProcessInstanceId,
+		phase: "collecting_materials",
+		phaseStartedAt: Date.now(),
+		lastExecutionActivityAt: Date.now(),
+		executionActivityTimeline: [
+			{
+				occurredAtEpochMs: Date.now(),
+				phase: "collecting_materials",
+				eventKind: "phase_started",
+				message: "查询已受理，开始读取任务材料",
+			},
+		],
+		startedAt: Date.now(),
+		finishedAt: null,
+		result: null,
+		errorMessage: null,
+		executions: [],
+	});
 	const service = {
+		hotIndexEnabled: Boolean(deps.hotLookup),
+		lookupOnce: async (
+			raw: z.input<typeof taskLookupOnceInputSchema>,
+			signal?: AbortSignal,
+		): Promise<z.infer<typeof taskLookupOnceOutputSchema>> => {
+			assertServiceOpen();
+			const input = taskLookupOnceInputSchema.parse(raw);
+			const conversationId = randomUUID();
+			if (!isTaskLookupQuestionSafeForAgent(input.questionText))
+				return { ok: false, conversationId, error: "提问含不可转发的状态信息，请仅描述要找的任务。" };
+			const scope = { projectIds: [], columnIds: [] };
+			const turn = createTurn(randomUUID(), { ...input, requestId: conversationId, questionImages: [] }, scope);
+			const controller = new AbortController();
+			const abort = () => controller.abort();
+			if (signal?.aborted) abort();
+			signal?.addEventListener("abort", abort, { once: true });
+			const timer = setTimeout(abort, input.timeoutMs);
+			try {
+				const promise = runTurn(conversationId, turn.turnId, controller, {
+					conversationId,
+					schemaVersion: 1,
+					contextWorkspaceId: input.contextWorkspaceId,
+					title: "",
+					scope,
+					createdAt: turn.startedAt,
+					updatedAt: turn.startedAt,
+					revision: 1,
+					turns: [turn],
+				});
+				activeRuns.set(conversationId, { controller, promise });
+				await promise;
+				if (controller.signal.aborted)
+					return {
+						ok: false,
+						conversationId,
+						error: signal?.aborted || closed ? "查卡已取消。" : "查卡请求超时。",
+					};
+				if (!turn.result || turn.status !== "completed") {
+					const failure = taskLookupOnceOutputSchema.safeParse({
+						ok: false,
+						conversationId,
+						error: turn.errorMessage,
+					});
+					return failure.success ? failure.data : { ok: false, conversationId, error: "查卡执行失败。" };
+				}
+				return { ok: true, conversationId, result: turn.result };
+			} finally {
+				activeRuns.delete(conversationId);
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", abort);
+			}
+		},
 		start: () => {
 			if (recoveryTimer || closed) return;
 			const recoverAbandonedExecutions = () => {
@@ -1229,6 +1450,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					if (existing) {
 						if (
 							existing.questionText !== input.questionText ||
+							existing.hotIndex !== input.hotIndex ||
 							JSON.stringify(existing.questionImages ?? []) !== JSON.stringify(input.questionImages) ||
 							(input.scope && JSON.stringify(existing.scope) !== JSON.stringify(input.scope))
 						)
@@ -1244,36 +1466,22 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						unowned.finishedAt = Date.now();
 						unowned.errorMessage = "旧轮缺少执行归属，用户已显式结束旧轮并重新提问。";
 					}
+					if (input.hotIndex) {
+						const scope = input.scope ?? current.scope;
+						if (
+							input.questionImages.length ||
+							scope.projectIds.length ||
+							scope.columnIds.length ||
+							current.turns.some((entry) => !entry.hotIndex || entry.status === "completed")
+						)
+							throw new Error("热索引只支持新会话的全项目、全部列纯文本单问。");
+					}
 					if (current.turns.some((turn) => turn.status === "running"))
 						throw new Error("本会话已有正在执行的查询。");
 					newTurnId = randomUUID();
 					if (input.scope) current.scope = input.scope;
 					if (!current.turns.length) current.title = input.questionText.slice(0, 80);
-					current.turns.push({
-						turnId: newTurnId,
-						requestId: input.requestId,
-						questionText: input.questionText,
-						questionImages: input.questionImages,
-						scope: current.scope,
-						status: "running",
-						owningRuntimeProcessInstanceId: runtimeProcessInstanceId,
-						phase: "collecting_materials",
-						phaseStartedAt: Date.now(),
-						lastExecutionActivityAt: Date.now(),
-						executionActivityTimeline: [
-							{
-								occurredAtEpochMs: Date.now(),
-								phase: "collecting_materials",
-								eventKind: "phase_started",
-								message: "查询已受理，开始读取任务材料",
-							},
-						],
-						startedAt: Date.now(),
-						finishedAt: null,
-						result: null,
-						errorMessage: null,
-						executions: [],
-					});
+					current.turns.push(createTurn(newTurnId, input, current.scope));
 				});
 				if (newTurnId) {
 					const controller = new AbortController();
@@ -1326,6 +1534,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 			await Promise.allSettled([...pendingConversationWrites]);
 			for (const run of activeRuns.values()) run.controller.abort();
 			await service.waitForIdle();
+			await deps.hotLookup?.close();
 		},
 	};
 	return service;
