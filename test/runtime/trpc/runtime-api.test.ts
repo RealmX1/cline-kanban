@@ -124,6 +124,11 @@ vi.mock(
 );
 
 vi.mock("../../../src/state/workspace-state.js", () => ({
+	readRegisteredWorkspaceBoardAndSessionsReadOnly: async () => ({
+		kind: "projection",
+		sessions: workspaceStateMocks.loadPersistedConversationSessions(),
+		board: await workspaceStateMocks.loadWorkspaceBoardById(),
+	}),
 	loadPersistedWorkspaceStateById: async () => ({
 		sessions: workspaceStateMocks.loadPersistedConversationSessions(),
 		board: await workspaceStateMocks.loadWorkspaceBoardById(),

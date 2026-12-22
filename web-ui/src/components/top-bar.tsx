@@ -15,6 +15,7 @@ import {
 	Terminal,
 } from "lucide-react";
 import { Fragment, useState } from "react";
+import { CockpitEntry } from "@/components/cockpit/entry";
 import { ConnectionRetryIndicator, type ConnectionRetrySessionView } from "@/components/connection-retry-indicator";
 import { FirstProjectScriptShortcutFormWindow } from "@/components/first-project-script-shortcut-form-window";
 import { GlobalMarkdownDraftEntry } from "@/components/global-markdown-draft-window";
@@ -381,6 +382,7 @@ export function TopBar({
 	const workspaceActions = (
 		<>
 			{!isMobile ? visitedTaskNavigationControl : null}
+			{!isMobile && <CockpitEntry />}
 
 			{onOpenTaskSpotlightSearch ? (
 				<TaskSpotlightSearchTriggerButton
@@ -463,6 +465,7 @@ export function TopBar({
 				isMobile ? "h-11 basis-full flex-none gap-0.5 overflow-x-auto" : "h-10 shrink-0 gap-1.5",
 			)}
 		>
+			{isMobile && <CockpitEntry compact />}
 			{isMobile && onToggleSidebar ? (
 				<Button
 					variant="ghost"

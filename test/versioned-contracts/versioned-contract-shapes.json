@@ -51,7 +51,8 @@
 	},
 	"src/dispatched-work-monitoring/pending-item.ts#PENDING_ITEM_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "b9a0d164e6bd9bb6cc947a88498ba4285247a7e04ff8c4d36ae67e508d518354"
+		"shapeSha256": "c34246fdaf7097b9af296c1ffcae32ac13fd28b5e07d0963e0e593f73872497f",
+		"compatibleChangeReason": "关闭后重开时新增可选 reopenedGeneration，原有字段和监控内部编号不变。旧条目可缺省，新字段被旧读取器忽略，旧链接仍须按发生与版本核验。"
 	},
 	"src/dispatched-work-monitoring/scorecard.ts#SCORECARD_FORMAT_VERSION": {
 		"version": 1,
@@ -95,7 +96,8 @@
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
 		"version": 3,
-		"shapeSha256": "a919689f776f20638e078839c7cd3d3587af521d468b5dc4a806309aad696433"
+		"shapeSha256": "e137cc3d84fa8172d0fab6f910eed41858969f03679015ff9e512e90345def24",
+		"compatibleChangeReason": "本人操作回执增加可选的 missingInstanceId 提示标记，旧记录无需补写。归属始终取原始 actor.instanceId，旧端忽略提示不改变原始证据。"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,

@@ -1,5 +1,6 @@
 import { ArrowLeft, ChevronDown, ChevronUp, PanelTopClose, PanelTopOpen } from "lucide-react";
 import { type ReactNode, type Ref, useEffect, useId, useRef, useState } from "react";
+import { CockpitEntry } from "@/components/cockpit/entry";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { TaskCardBody, type TaskCardBusinessProps } from "@/components/task-card-body";
 import { cn } from "@/components/ui/cn";
@@ -96,6 +97,9 @@ export function MobileFocusedTaskCardHeader({
 						data-mobile-focused-task-session-toolbar-host=""
 					/>
 				) : null}
+				{navigationAndToolsControls && !navigationAndToolsControls.upperNavigationAndToolsExpanded && (
+					<CockpitEntry compact />
+				)}
 				{navigationAndToolsControls ? (
 					<button
 						type="button"

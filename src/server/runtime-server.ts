@@ -17,6 +17,8 @@ import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
+import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handling";
+import { collectItems, createCockpitService } from "../cockpit/service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
 import { IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES } from "../core/agent-idle-context-compaction-policy";
 import type {
@@ -819,7 +821,50 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return Array.from(summariesByTaskId.values());
 	};
 	// 派出工作的监控：规则循环与通知，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
+	const cockpit = createCockpitService(
+		() => collectItems(listProjectRuntimeSessionSummaries),
+		async (workspaceId, input, submission) => {
+			const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
+			if (!scope) throw new Error("项目不可用");
+			return runtimeApi.answerAgentRaisedPendingUserDecision(
+				{ workspaceId: scope.workspaceId, workspacePath: scope.repoPath },
+				input,
+				submission,
+			);
+		},
+	);
+	const recentAnswerStates = new Map<string, string>();
+	void recoverHandlingRecords().catch(() => deps.warn("驾驶舱回答索引暂不可核对"));
+	const stopCockpitObserver = observePendingUserDecisionAnswerDeliveryStateChanges((_workspaceId, records) => {
+		for (const record of records) {
+			const id = record.cockpitAnswer?.receipt.recordId;
+			if (!id) continue;
+			const fingerprint = JSON.stringify([
+				record.answer?.answerSource,
+				record.answerDeliveryState,
+				record.updatedAt,
+			]);
+			if (recentAnswerStates.get(id) === fingerprint) continue;
+			try {
+				refreshArchivedReceipt(record);
+				recentAnswerStates.set(id, fingerprint);
+			} catch {
+				deps.warn("驾驶舱回执暂不可更新");
+			}
+		}
+		cockpit.invalidate();
+	});
+	const reviewStates = new Map<string, string>();
+	const stopReviewObserver = deps.runtimeStateHub.registerTaskSessionSummaryObserver?.((workspaceId, summary) => {
+		const key = JSON.stringify([workspaceId, summary.taskId]);
+		const fingerprint = JSON.stringify(resolveSessionFacets(summary));
+		if (reviewStates.get(key) !== fingerprint) {
+			reviewStates.set(key, fingerprint);
+			cockpit.invalidate();
+		}
+	});
 	const dispatchedWorkMonitoringService = createDispatchedWorkMonitoringService({
+		onItemsChanged: cockpit.invalidate,
 		listLiveSessionSummaries: listProjectRuntimeSessionSummaries,
 		enqueue: async ({ workspaceId, createdAt, ...message }) => {
 			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
@@ -2824,6 +2869,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				? dailyWorkProgressStatisticsService
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
+			cockpit,
+			cockpitSessionId: webUiPageLoadRequestOriginNonceBrowserSessionBound
+				? createHash("sha256")
+						.update(String(req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]))
+						.digest("hex")
+				: undefined,
 			dispatchedWorkMonitoringApi: dispatchedWorkMonitoringService.api,
 			deviceUsageApi: {
 				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
@@ -3192,6 +3243,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			// ── Passcode gate (remote mode only) ──────────────────────────────
 			const passcodeActive = isRemoteMode && isPasscodeEnabled();
 			if (pathname === "/api/passcode/status") {
+				// 独立页面不连接全量状态流。Vite 直达和运行时重启后，也经原有浏览器来源检查恢复本机页面会话。
+				if (
+					!passcodeActive &&
+					req.method === "GET" &&
+					hasBrowserRequestOriginHeaders(req.headers) &&
+					isTrustedBrowserOriginForQuotaControlPlane(req) &&
+					!hasValidLocalBrowserUiSessionCookie(req.headers.cookie)
+				)
+					res.appendHeader("Set-Cookie", buildLocalBrowserUiSessionSetCookieHeader(tlsConfig !== null));
 				if (passcodeActive) {
 					const token = extractSessionTokenFromCookie(req.headers.cookie);
 					const authenticated = token !== null && validateSession(token);
@@ -3655,6 +3715,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),
 			Promise.resolve().then(() => {
+				stopReviewObserver?.();
+				stopCockpitObserver();
+				cockpit.dispose();
 				unregisterClaudeAccountUsageMonitorSessionSummaryObserver?.();
 				return claudeAccountUsageMonitorService.close();
 			}),
