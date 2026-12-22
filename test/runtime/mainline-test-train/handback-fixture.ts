@@ -1,11 +1,27 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { vi } from "vitest";
 import type { HandbackPlan, Observations } from "../../../src/mainline-test-train/handback-assessment";
 import {
 	evidenceDigest,
 	type FileEvidence,
 	type HandbackSegment,
 } from "../../../src/mainline-test-train/handback-evidence";
+import { findActiveOptInRootTestEnvironmentVariables } from "../../../src/validation-cache/shared-validation-receipt-store";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+export function createHandbackWorkspace() {
+	// Git 夹具创建时就会复制环境，须先清掉部署构建目录、Vitest 禁用跨设备自动拉取等非标准开关。
+	for (const key of findActiveOptInRootTestEnvironmentVariables()) vi.stubEnv(key, undefined);
+	const ws = createIsolatedGitTestWorkspaceFixture();
+	const ledger = join(ws.fixtureRootDirectoryPath, "ledger");
+	// 列车状态也按默认路径落在隔离 HOME 下。
+	vi.stubEnv("HOME", ws.isolatedHomeDirectoryPath);
+	vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", ledger);
+	return { ws, ledger };
+}
+
 export const file = "web-ui/src/utils/format-compact-elapsed.test.ts";
 export const guard = "test/runtime/example.test.ts";
 export const now = 10000;
