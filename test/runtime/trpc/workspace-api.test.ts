@@ -820,7 +820,7 @@ describe("createWorkspaceApi ensureWorktree", () => {
 		expect(taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic).not.toHaveBeenCalled();
 	});
 
-	it("Public-first 缓存提醒返回浏览器，只有补丁恢复失败记入任务告警", async () => {
+	it("Remote-first 缓存提醒返回浏览器，只有补丁恢复失败记入任务告警", async () => {
 		incidentRecording.mockClear();
 		const ensured = { ok: true, path: "/tmp/worktree", baseRef: "main", baseCommit: "abc123" };
 		ensureTaskWorktreeMocks.ensureTaskWorktreeIfDoesntExist

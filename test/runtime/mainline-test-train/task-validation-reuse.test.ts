@@ -199,7 +199,7 @@ async function setup(stalled = false) {
 	return { root, ops, git, commit, first, initialPlan, advance, receipt, sha256, current, priorFull };
 }
 
-describe("隔离 Public-first 任务验证资格", () => {
+describe("隔离 Remote-first 任务验证资格", () => {
 	it("连续十次主线前进只规划一次必要全量，原始成功从未成为新树覆盖", async () => {
 		const { root, first, initialPlan, advance, current, receipt, sha256 } = await setup(true);
 		const plans = [initialPlan];

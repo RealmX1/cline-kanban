@@ -1018,7 +1018,7 @@ export async function runMainlineTestTrain(options: {
 	repositoryPath: string;
 	baseRef?: string;
 	targetCommitRef?: string;
-	/** 仅供一次性隔离仓库做冷对照。临时水位用于锁内复跑，不允许与公开主线或协调仓交互。 */
+	/** 仅供一次性隔离仓库做冷对照。临时水位用于锁内复跑，不允许与远端主线或协调仓交互。 */
 	isolatedComparison?: boolean;
 	/**
 	 * 部署候选的独立检出目录。提供后，仅当本趟既能推进水位、收据又能被该候选直接复用时才执行；

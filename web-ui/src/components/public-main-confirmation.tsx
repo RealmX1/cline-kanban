@@ -308,7 +308,7 @@ export function PinnedPublication({ request, onOpen }: { request: Publication; o
 			<Pin size={15} className="shrink-0 text-accent" />
 			<span className="min-w-0 flex-1">
 				<span className="block truncate text-[13px] font-semibold text-text-primary">
-					待确认公开推送 · {request.project}
+					待确认远端推送 · {request.project}
 				</span>
 				<span className="block truncate text-xs text-text-secondary">
 					{request.device} · {request.taskId} · {request.candidate.slice(0, 8)}
@@ -339,13 +339,13 @@ export function PublicMainConfirmationDialog({
 				if (!open && !sending) onDismiss();
 			}}
 		>
-			<DialogHeader title="确认公开推送" icon={<GitMerge size={16} />} />
+			<DialogHeader title="确认远端推送" icon={<GitMerge size={16} />} />
 			<DialogBody className="space-y-3 text-sm">
 				{request ? (
 					<>
 						<DialogDescription className="text-text-primary">
-							将 {request.count} 个提交推送到公开仓库的 <strong>origin/main</strong>
-							。提交内容、说明和作者信息将对所有人可见。
+							将 {request.count} 个提交推送到 <strong>origin/main</strong>
+							。所有有权读取该仓库的人都能看到提交内容、说明和作者信息。若仓库公开，任何人都能查看。
 						</DialogDescription>
 						<div className="space-y-1 rounded-md bg-surface-2 p-3 text-xs">
 							<p className="break-words font-semibold">
@@ -366,7 +366,7 @@ export function PublicMainConfirmationDialog({
 								仅显示前 {request.commits.length} 个提交。请在任务中核对完整提交范围后再确认。
 							</p>
 						)}
-						<ol aria-label="待公开提交" className="space-y-2 break-words">
+						<ol aria-label="待推送提交" className="space-y-2 break-words">
 							{request.commits.map((commit) => (
 								<li key={commit.sha} className="border-t border-border pt-2">
 									<bdi>{commit.title}</bdi>

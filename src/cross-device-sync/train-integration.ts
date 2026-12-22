@@ -69,7 +69,7 @@ export type TrainGreenPublication =
 	  };
 
 /**
- * 列车在某平台判绿后调用：写判绿证明、推绿水位（仅当提交已进入公开 base）、重算 deploy-ready、
+ * 列车在某平台判绿后调用：写判绿证明、推绿水位（仅当提交已进入远端 base）、重算 deploy-ready、
  * 解决同一平台上被覆盖的认领。不抛出。
  */
 export async function publishTrainGreenAcrossDevices(input: {
@@ -144,7 +144,7 @@ export interface LocalTrainGreenRepublication {
 }
 
 /**
- * 补推本机测试列车记录的各平台绿水位（判绿时协调远端不可达、或提交当时还没进入公开 base 的情况），
+ * 补推本机测试列车记录的各平台绿水位（判绿时协调远端不可达、或提交当时还没进入远端 base 的情况），
  * 解决各平台已被覆盖的认领。候选生成仅在完整列车结束后触发。
  */
 export async function republishLocalTrainGreenWatermarks(input: {

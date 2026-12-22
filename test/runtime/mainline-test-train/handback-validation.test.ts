@@ -32,7 +32,7 @@ const taskId = "task";
 const operationId = "operation";
 const commandId = "a".repeat(32);
 
-// 真实隔离的 Public-first 与操作文件。规划结果、测试分段、在线列车和卡片状态为可控样本。
+// 真实隔离的 Remote-first 与操作文件。规划结果、测试分段、在线列车和卡片状态为可控样本。
 async function setup(
 	kind:
 		| "train"

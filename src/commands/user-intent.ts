@@ -456,7 +456,7 @@ function describePatrol(report: PatrolReport): string[] {
 				: CARD_STANDING_LABELS[entry.cardStanding];
 		lines.push(`- 卡 ${entry.change.task.taskId} 依据的 ${entry.change.dependedReference} ${changedTo}；${standing}`);
 	}
-	if (inFlight.length > 0) lines.push("在答复之前，这些卡的提交、推送、公开交回和本机部署会被拦下。");
+	if (inFlight.length > 0) lines.push("在答复之前，这些卡的提交、推送、远端交回和本机部署会被拦下。");
 	if (report.gateMode !== "block") lines.push(`【注意】拦截开关现在是 ${report.gateMode}，不会真的拦。`);
 	for (const problem of report.problems) lines.push(`【没查成】${problem}`);
 	if (report.openPendingItems.length > 0)
@@ -1261,7 +1261,7 @@ export function registerUserIntentCommand(program: Command): void {
 						text: [
 							...(declared.length > 0
 								? [
-										`卡 ${card.taskId} 的依据已登记：${declared.join("、")}。这些决定出新版本或被撤回时，它的提交、推送、公开交回和本机部署会被拦下，直到它答复。`,
+										`卡 ${card.taskId} 的依据已登记：${declared.join("、")}。这些决定出新版本或被撤回时，它的提交、推送、远端交回和本机部署会被拦下，直到它答复。`,
 									]
 								: []),
 							...(quotedWords.length > 0

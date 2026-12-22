@@ -22,7 +22,7 @@ describe("cli-process-guards", () => {
 			vi.unstubAllEnvs();
 		}
 	});
-	describe("公开主线确认等待", () => {
+	describe("远端主线确认等待", () => {
 		const sync = ["cross-device-sync", "sync-task"];
 		it.each([
 			{ args: ["publish", "--repo", "task", "--validated", "abc"] },

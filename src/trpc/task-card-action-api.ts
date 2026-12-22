@@ -2591,7 +2591,7 @@ export function createTaskCardActionApi(
 					} catch (error) {
 						throw new TRPCError({
 							code: "PRECONDITION_FAILED",
-							message: error instanceof Error ? error.message : "无法核实公开交回状态，已暂停结案。",
+							message: error instanceof Error ? error.message : "无法核实远端交回状态，已暂停结案。",
 							cause: error,
 						});
 					}

@@ -231,7 +231,7 @@ describe("聚合方的 tRPC 转发", () => {
 	});
 
 	it.each(["listPublicMainConfirmations", "decidePublicMainConfirmation"])(
-		"公开确认 %s 仅转发经本机验证的网页 POST，不能借用来访请求提供的验证标记",
+		"推送确认 %s 仅转发经本机验证的网页 POST，不能借用来访请求提供的验证标记",
 		async (procedure) => {
 			const path = `/api/trpc/workspace.${procedure}`;
 			const request = {

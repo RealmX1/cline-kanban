@@ -36,7 +36,7 @@ function commitFile(repo: IsolatedGitTestRepository, relativePath: string, conte
 	return repo.commitAllRepositoryFilesAtDate({ message, authorAndCommitterIsoDate: COMMIT_DATE });
 }
 
-/** 两台「设备」共用一个公开 bare 远端，初始时两边 main 相同。 */
+/** 两台「设备」共用一个主线 bare 远端，初始时两边 main 相同。 */
 function createTwoDeviceSetup(): TwoDeviceSetup {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	const publicRemote = fixture.createBareRepository({ repositoryDirectoryName: "public.git" });
@@ -55,8 +55,8 @@ function readHead(repo: IsolatedGitTestRepository, ref = "refs/heads/main"): str
 	return repo.runGit(["rev-parse", ref]).stdout.trim();
 }
 
-describe("cross-device-sync 公开远端 ff-only 拉取", () => {
-	it("Public-first 缺目录或非 Git 目录不会误报未知协议，错误配置拒绝启用", async () => {
+describe("cross-device-sync 主线远端 ff-only 拉取", () => {
+	it("Remote-first 缺目录或非 Git 目录不会误报未知协议，错误配置拒绝启用", async () => {
 		const { fixture, deviceB } = createTwoDeviceSetup();
 		expect(await publicMainRef(join(fixture.fixtureRootDirectoryPath, "missing"))).toBeNull();
 		expect(await publicMainRef(fixture.fixtureRootDirectoryPath)).toBeNull();
@@ -64,7 +64,7 @@ describe("cross-device-sync 公开远端 ff-only 拉取", () => {
 		await expect(publicDestination(deviceB.repositoryPath)).rejects.toThrow(/旧技能/);
 	});
 
-	it("Public-first 慢 fetch 复用并发推进的后继；交回后复用观察，不二次联网", async () => {
+	it("Remote-first 慢 fetch 复用并发推进的后继；交回后复用观察，不二次联网", async () => {
 		const { deviceA, deviceB } = createTwoDeviceSetup();
 		const path = deviceB.repositoryPath;
 		await enablePublicFirst(path, (await publicDestination(path)).fingerprint);

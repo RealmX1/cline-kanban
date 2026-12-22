@@ -141,7 +141,7 @@ function sameTaskDelta(root: string, old: Snapshot, now: Snapshot) {
 	return true;
 }
 
-// Public-first 只吸收的每一跳均为 [新的主线, 上一候选]。同时核对实际路径、模式、
+// Remote-first 只吸收的每一跳均为 [新的主线, 上一候选]。同时核对实际路径、模式、
 // 新旧 blob，不能仅凭 patch-id、合并提交说明或没有文本冲突推定任务版本未变。
 function taskDeltaChanged(root: string, old: Snapshot, now: Snapshot) {
 	if (old.base === now.base) return old.candidate !== now.candidate || old.tree !== now.tree;
@@ -282,7 +282,7 @@ export async function assessTaskValidation(
 	const input = contextSchema.parse(readArtifact(`${file}.json`, digest));
 	const ref = await publicMainRef(root);
 	if (!ref || !taskId || input.operationId !== op || input.taskId !== taskId)
-		throw new Error("需要同一绑定任务的 Public-first 操作");
+		throw new Error("需要同一绑定任务的 Remote-first 操作");
 	verifyOperation(dir, op, taskId, root, ref);
 	assertActive(file, digest);
 	if (input.history !== "clear") throw new Error("历史失败、中断、撤销或缺证须先处置");

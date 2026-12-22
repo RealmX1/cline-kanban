@@ -1,4 +1,4 @@
-// 把本机 base 分支 ff-only 追到公开远端（main 的权威）。runtime 定时拉取、建卡前拉取与 CLI 共用这一个入口。
+// 把本机 base 分支 ff-only 追到主线远端（main 的权威）。runtime 定时拉取、建卡前拉取与 CLI 共用这一个入口。
 //
 // 只做三种安全推进之一，其余一律跳过并说明原因：
 // - 远端与本地相同 / 本地已包含远端（本地领先）：不动；
@@ -173,7 +173,7 @@ export async function refreshLocalBaseFromPublicRemote(input: {
 	/** 进入 base ref 锁 owner token，标明是哪项作业。 */
 	ownerLabel: string;
 	fetchTimeoutMs?: number;
-	/** 交回时刚取得的公开观察；必须可以在本项目的专用引用中复核。 */
+	/** 交回时刚取得的远端观察；必须可以在本项目的专用引用中复核。 */
 	observedPublicTip?: string;
 }): Promise<BaseRefreshResult> {
 	const config = await readCrossDeviceSyncConfig(input.repoPath);
@@ -362,7 +362,7 @@ export interface LocalBaseInspection {
 	checkedOutWorktreePath: string | null;
 }
 
-/** 只读查看本机 base 与上次 fetch 到的公开远端的关系，不联网、不写入。 */
+/** 只读查看本机 base 与上次 fetch 到的主线远端的关系，不联网、不写入。 */
 export async function inspectLocalBaseAgainstPublicRemote(input: {
 	repoPath: string;
 	baseRef?: string;

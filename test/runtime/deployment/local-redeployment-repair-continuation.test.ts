@@ -661,7 +661,7 @@ describe("部署修复分支接续", () => {
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 	}, 30000);
 
-	it("Public-first 未发布的修复不能占用尝试次数，远端接受后从首次开始", async () => {
+	it("Remote-first 未发布的修复不能占用尝试次数，远端接受后从首次开始", async () => {
 		const f = await createFailedDeploymentFixture();
 		const origin = f.fixture.createBareRepository({ repositoryDirectoryName: "public.git" });
 		f.repository.runGit(["remote", "add", "origin", origin.repositoryPath]);

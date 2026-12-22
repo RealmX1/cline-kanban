@@ -1389,7 +1389,7 @@ describe("taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt �
 });
 
 describe("taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree", () => {
-	it("Public-first 显式分支的自动评审不要求进入公开 main", async () => {
+	it("Remote-first 显式分支的自动评审不要求进入远端 main", async () => {
 		seedWorkspace(createBoard({ review: [createCard("release-task", { baseRef: "release/test" })] }));
 		const { api } = createApiForTest();
 		publicationMocks.publicMainRef.mockResolvedValueOnce("public-ref");
@@ -1403,7 +1403,7 @@ describe("taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree
 		);
 		expect(readColumnTaskIds("trash")).toEqual(["release-task"]);
 	});
-	it("Public-first 手动结案在归档与移动之前拒绝仍有待发布提交的任务", async () => {
+	it("Remote-first 手动结案在归档与移动之前拒绝仍有待发布提交的任务", async () => {
 		seedWorkspace(createBoard({ review: [createCard("pending")] }));
 		const { api } = createApiForTest();
 		publicationMocks.publicMainRef.mockResolvedValueOnce("public-ref");

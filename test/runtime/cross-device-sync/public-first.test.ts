@@ -1,4 +1,4 @@
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -133,7 +133,35 @@ async function publishDuringPrepare(
 	return publication;
 }
 
-describe("Public-first v1", () => {
+describe("Remote-first v1", () => {
+	it("按旧版固定引用、待发布路径和签名续接，远端已接收后只对账", async () => {
+		const { a, initial, origin } = await setup();
+		const path = a.repositoryPath;
+		const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+		const ref = `refs/kanban-public-first/${sha(origin.repositoryPath)}/origin/main`;
+		const candidate = commit(a, "legacy-task");
+		const directory = a.runGit(["rev-parse", "--absolute-git-dir"]).stdout.trim();
+		const pending = `refs/kanban-pending/${sha(ref)}/${sha(directory)}/${initial}/${candidate}`;
+		const approval = sha(["kanban-publication-v1", ref, initial, candidate].join("\n"));
+		a.runGit(["update-ref", ref, initial]);
+		a.runGit(["update-ref", pending, candidate]);
+		expect(await resolveEffectiveTaskBaseRef(path, "main")).toMatchObject({
+			effectiveBaseRef: ref,
+			effectiveBaseRefTipCommit: initial,
+		});
+		const action = {
+			mode: "publish" as const,
+			validated: candidate,
+			expectedApprovalMode: "signature",
+			approvePublication: sign("sha256", Buffer.from(approval), signer.privateKey).toString("base64"),
+		};
+		expect(await syncTask(path, action)).toMatchObject({ outcome: "integrated", candidate });
+		expect(a.runGit(["for-each-ref", "refs/kanban-pending"]).stdout).toBe("");
+		expect(a.runGit(["rev-parse", ref]).stdout.trim()).toBe(candidate);
+		expect(await syncTask(path, action)).toMatchObject({ outcome: "integrated", candidate });
+		expect(await recentPublicMainNotices(path)).toEqual([{ candidate, triggeredAt: expect.any(Number) }]);
+	});
+
 	it("发布等锁直到同仓另一张卡准备完成，复核原候选后发布", async () => {
 		const { a, origin, initial } = await setup();
 		a.runGit(["config", "--unset", "kanban.crossDeviceSync.publisherKey"]);
@@ -231,7 +259,7 @@ describe("Public-first v1", () => {
 		});
 		try {
 			await expect(syncTask(a.repositoryPath, { mode: "publish", validated: tip }, confirm)).rejects.toThrow(
-				/主线锁等待超时.*重新核对公开范围/,
+				/主线锁等待超时.*重新核对推送范围/,
 			);
 			expect(confirm).toHaveBeenCalledOnce();
 			expect(performance.now()).toBe(70_000);
@@ -371,7 +399,7 @@ describe("Public-first v1", () => {
 		expect(b.runGit(["rev-parse", `${next.validated}^1`]).stdout.trim()).toBe(tip);
 		expect(b.runGit(["rev-parse", `${next.validated}^2`]).stdout.trim()).toBe(oldHead);
 	}, 30000);
-	it("侧父带回与远端同路径同模式的公开文本，旧测试路径可原样保留", async () => {
+	it("侧父带回与远端同路径同模式的已有文本，旧测试路径可原样保留", async () => {
 		const { a, b } = await setup();
 		const fixture = ["", "Users", "fixture", "project"].join("/");
 		commit(a, "existing.test.ts", fixture);
@@ -380,7 +408,7 @@ describe("Public-first v1", () => {
 		commit(b, "own");
 		b.runGit(["fetch", "origin"]);
 		b.runGit(["merge", "--no-edit", "origin/main"]);
-		// 模拟先吸收公开主线后与另一个旧任务合并，第一父尚未包含已公开文件。
+		// 模拟先吸收远端主线后与另一个旧任务合并，第一父尚未包含远端已有文件。
 		const merged = b.runGit(["rev-parse", "HEAD"]).stdout.trim();
 		b.runGit(["checkout", "--detach", "HEAD^1"]);
 		commit(b, "older");
@@ -390,7 +418,7 @@ describe("Public-first v1", () => {
 		expect((await syncTask(b.repositoryPath, approved)).outcome).toBe("integrated");
 	}, 30000);
 	it.each(["copy", "duplicate", "edit", "mode", "secret", "intermediate"])(
-		"公开夹具不能掩盖未公开的内容或权限变化 %s",
+		"远端夹具不能掩盖新增内容或权限变化 %s",
 		async (action) => {
 			const { a } = await setup();
 			const file = "a.test.ts";
@@ -921,7 +949,7 @@ describe("Public-first v1", () => {
 		const okPrepared = await prepare(a);
 		expect((await syncTask(a.repositoryPath, okPrepared)).outcome).toBe("integrated");
 
-		// 公开主线已经删掉的历史路径，其他任务合并该删除或自己再删一次都不受影响。
+		// 远端主线已经删掉的历史路径，其他任务合并该删除或自己再删一次都不受影响。
 		b.runGit(["fetch", "origin"]);
 		const publicTip = b.runGit(["rev-parse", "origin/main"]).stdout.trim();
 		b.runGit(["rm", ".plan/old-note.md"]);
@@ -984,13 +1012,13 @@ describe("Public-first v1", () => {
 		commit(a, "docs/note.md", `# Note\n${docHome}\n`);
 		a.runGit(["push", "origin", "HEAD:refs/heads/main"]);
 
-		// 尚无本地 public-first 基线缓存时，离线提交链自检必须 fail-closed 报错。
+		// 尚无本地 Remote-first 基线缓存时，离线提交链自检必须 fail-closed 报错。
 		await expect(inspectLocalPublicationCandidate(a.repositoryPath)).rejects.toMatchObject({
 			code: "PUBLICATION_CHECK_BLOCKED",
 			diagnostics: [{ field: "repository", ruleId: "unreadable_candidate" }],
 		});
 
-		// 刷新本地 public-first 基线缓存。
+		// 刷新本地 Remote-first 基线缓存。
 		const ref = await publicMainRef(a.repositoryPath);
 		if (!ref) throw new Error("missing ref");
 		await fetchPublicMain(a.repositoryPath, ref);

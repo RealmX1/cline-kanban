@@ -11,7 +11,7 @@ export async function publicationApprovalMode(path: string) {
 			env: publicGitEnv(),
 		});
 		if (value.exitCode === 1 && !value.stderr && !value.stdout) return null;
-		if (!value.ok || value.stderr) throw new Error("无法核对公开确认配置。");
+		if (!value.ok || value.stderr) throw new Error("无法核对推送确认配置。");
 		return value.stdout.replace(/\n$/, "");
 	};
 	const mode = await read("publicationApproval");
@@ -20,7 +20,7 @@ export async function publicationApprovalMode(path: string) {
 	if (hasKey && (mode === "none" || mode === "prompt"))
 		throw new Error("项目已配置独立发布公钥，不能同时启用非签名模式。");
 	if (mode === "prompt" || mode === "none" || mode === "signature") return mode;
-	throw new Error("公开确认模式无效或重复，请检查项目配置。");
+	throw new Error("推送确认模式无效或重复，请检查项目配置。");
 }
 
 export function publicationDigest(ref: string, base: string, candidate: string) {
@@ -145,7 +145,7 @@ export class PublicMainConfirmations {
 				`refs/kanban-pending/${digest(ref)}/${scope.gitDirectoryHash}/${scope.base}/${scope.candidate}`,
 			)) !== scope.candidate
 		)
-			throw new Error("公开主线或待发布记录已变化，请重新准备。");
+			throw new Error("远端主线或待发布记录已变化，请重新准备。");
 		const { url } = await publicDestination(path, ref);
 		const range = `${scope.base}..${scope.candidate}`;
 		const [count, details] = await Promise.all([
@@ -156,7 +156,7 @@ export class PublicMainConfirmations {
 				{ env: publicGitEnv() },
 			),
 		]);
-		if (!count.ok || !/^[1-9]\d*$/.test(count.stdout) || !details.ok) throw new Error("无法核对公开提交范围。");
+		if (!count.ok || !/^[1-9]\d*$/.test(count.stdout) || !details.ok) throw new Error("无法核对待推送提交范围。");
 		const commits = details.stdout.split("\n").map((line) => {
 			const [sha, author, title] = line.split("\0");
 			if (!sha || !author || title === undefined) throw new Error("无法核对提交摘要。");
@@ -164,7 +164,7 @@ export class PublicMainConfirmations {
 		});
 		const previous = Array.from(this.pending.values()).filter((entry) => entry.workspaceId === workspaceId);
 		if (previous.length >= 20 || previous.some((entry) => entry.item.approval === scope.approval))
-			throw new Error("已有公开确认正在等待，请在看板通知中处理。");
+			throw new Error("已有推送确认正在等待，请在看板通知中处理。");
 		const key = randomUUID();
 		const { gitDirectoryHash: _gitDirectoryHash, ...visible } = scope;
 		const item = {
@@ -209,7 +209,7 @@ export class PublicMainConfirmations {
 		});
 		signal?.removeEventListener("abort", abort);
 		delete waiter.notify;
-		if (this.pending.get(key) !== waiter) throw new Error("公开确认已失效。");
+		if (this.pending.get(key) !== waiter) throw new Error("推送确认已失效。");
 		if (waiter.decision === null) {
 			clearTimeout(waiter.timer);
 			waiter.timer = this.expire(key, 15_000);
