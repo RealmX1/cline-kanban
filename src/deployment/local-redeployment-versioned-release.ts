@@ -165,7 +165,7 @@ export async function readVerifiedVersionedRuntime(
 export async function publishBoundVersionedRelease(input: {
 	directory: string;
 	release: BoundVersionedRelease;
-	assertMayWrite: () => Promise<void>;
+	assertMayWrite: (switching?: boolean) => Promise<void>;
 }) {
 	return switchLocalDeploymentActiveRelease({
 		executionDirectory: input.directory,

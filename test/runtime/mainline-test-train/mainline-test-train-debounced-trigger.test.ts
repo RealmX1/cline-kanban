@@ -695,6 +695,46 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect((await trigger("failed")).executed).toBe(0);
 	});
 
+	it("跨机协调延后仅尝试一次，保留待办给下次巡检", async () => {
+		let attempts = 0;
+		const result = await runDebouncedMainlineTestTrainTrigger({
+			repositoryPath: process.cwd(),
+			baseRef: "main",
+			stateRootDirectory: createTempStateDir(),
+			debounceSeconds: 0,
+			deps: {
+				sleep: async () => {
+					throw new Error("跨机等待不得在本轮重试");
+				},
+				readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+				readRuntimeEnvironment: () => ({
+					platformKey: "darwin-arm64-node22",
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => null,
+				readLatestRun: async () => null,
+				executeTrain: async () => {
+					attempts += 1;
+					return {
+						result: { outcome: "already_running", holder: null, coordinationDeferred: "等待专机" },
+						triage: null,
+					};
+				},
+			},
+		});
+		expect(result).toMatchObject({
+			outcome: "deferred_pending_followup",
+			coordinationDeferred: "等待专机",
+			runsExecuted: 0,
+		});
+		expect(attempts).toBe(1);
+		expect(JSON.parse(readFileSync(result.stateFilePath, "utf8"))).toMatchObject({
+			requestGeneration: 1,
+			lastConsumedGeneration: 0,
+		});
+	});
+
 	it("already_running 等待耗尽时不误推进 lastConsumedGeneration，且防抖期分支消失不空转重抢锁", async () => {
 		const stateDir = createTempStateDir();
 		const gitCommonDirectory = resolveGitCommonDirectory(process.cwd());

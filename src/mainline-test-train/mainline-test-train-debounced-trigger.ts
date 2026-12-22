@@ -93,6 +93,8 @@ import {
 	mayUseSecondCoordinator,
 	observeTrainOutcome,
 	pendingBatchSince,
+	readDispatchHistory,
+	recordDispatchStart,
 	trainRetry,
 } from "./train-supervision";
 import { resolveCanonicalMainRepositoryRoot } from "./train-workspace";
@@ -235,6 +237,9 @@ export interface DebouncedTrainTriggerOptions {
 		cliCommandRunner?: KanbanCliCommandRunner;
 		resolveKanbanCli?: () => KanbanCliResolutionResult;
 		executeTrain?: (input: {
+			targetCommitRef: string;
+			automatic: boolean;
+			ordinaryIntervalMinutes?: number;
 			repositoryPath: string;
 			baseRef: string;
 			workspaceId?: string | null;
@@ -285,6 +290,7 @@ export interface DebouncedTrainTriggerResult {
 	dispatchEligibility?: MainlineTrainDispatchEligibilityResult | null;
 	mainlineHealth?: MainlineHealthAssessment | null;
 	missingHostTools?: MissingFullTestSuiteHostTool[];
+	coordinationDeferred?: string;
 	nextRetryAtMs?: number;
 	stateFilePath: string;
 }
@@ -1629,6 +1635,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				baseRef: input.baseRef,
 				workspaceId: input.workspaceId,
 				autoTriage: true,
+				targetCommitRef: input.targetCommitRef,
+				automatic: input.automatic,
+				ordinaryIntervalMinutes: input.ordinaryIntervalMinutes,
 				resourcePriority: input.resourcePriority,
 				retryTarget: input.retryTarget,
 				onLockAcquiredTargetResolved: input.onLockAcquiredTargetResolved,
@@ -1765,7 +1774,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		includeTelemetryWhenBypassed?: boolean;
 	}): Promise<MainlineTrainDispatchEligibilityResult> => {
 		const repoPolicy = readPolicyForDispatchGate();
-		// 无论当前提交是否等于上次绿灯 SHA，只要根环境或 Web 收据相对绿灯水位发生漂移，均需豁免微增量／纯文档抑制
+		// 环境漂移使证据失效，重新计时合批。
 		const environmentChangedSinceWatermark =
 			params.watermark !== null &&
 			(params.watermark.environmentKeySha256 !== params.runtimeEnv.environmentKeySha256 ||
@@ -1781,9 +1790,11 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				params.health?.stateIntegrity === "corrupted" ||
 				(params.latestRun?.status === "failed" &&
 					(params.health?.recoveryEligibility.signalStrength === "strong_fix_landed" ||
-						params.health?.recoveryEligibility.eligibleForPriorityReverify)),
+						params.health?.recoveryEligibility.bypassMinimalDelta)),
 		);
 		const evalOptions: EvaluateMainlineTrainDispatchEligibilityOptions = {
+			history: await readDispatchHistory(supervision),
+			fixKey: params.health?.recoveryEligibility.fixKey,
 			batchClock: (commits, at, baseline) =>
 				pendingBatchSince(supervision, commits, at, baseline, monitor && !params.effectiveIgnoreIdleGate),
 			repositoryPath: canonicalRepoRoot,
@@ -1793,7 +1804,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			policy: repoPolicy,
 			idlePolicy: options.idleDispatchPolicy ?? repoPolicy?.idleDispatchPolicy,
 			redRecoveryPolicy: options.redRecoveryPolicy ?? repoPolicy?.redRecoveryPolicy,
-			ignoreIdleGate: params.effectiveIgnoreIdleGate,
+			ignoreIdleGate: params.effectiveIgnoreIdleGate || params.effectiveForceRerun,
 			environmentChangedSinceWatermark,
 			recoveryFromFailedLatestRun,
 			hasPendingCoverageDebt: Boolean(params.health?.recoveryEligibility.bypassMinimalDelta),
@@ -2119,6 +2130,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	let lastFreshFailedRunId: string | null = null;
 	let lastOutcome: DebouncedTrainTriggerResult["outcome"] = "completed_already_green";
 	let lastTriage: AutoTriageSummary | null = null;
+	let coordinationDeferred: string | undefined;
 	let missingHostTools: MissingFullTestSuiteHostTool[] = [];
 	let lastAlertPath: string | null = null;
 	let lastDispatchEligibility: MainlineTrainDispatchEligibilityResult | null = entryEligibility;
@@ -2257,7 +2269,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					if (currentTriggerState) {
 						consumedGeneration = Math.max(consumedGeneration, currentTriggerState.requestGeneration);
 					}
-					const effectiveForceRerun = forceRerunFailed || Boolean(currentTriggerState?.forceRerunRequested);
+					const effectiveForceRerun = hasUnconsumedPersistedForceRerun(currentTriggerState);
 					const checkStarted = now();
 					const currentPlatformState = await readPlatformStateStrict(
 						initialRuntimeEnv.platformKey,
@@ -2343,7 +2355,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						}
 					}
 
-					const effectiveIgnoreIdleGate = ignoreIdleGate || Boolean(currentTriggerState?.ignoreIdleGateRequested);
+					const effectiveIgnoreIdleGate = hasUnconsumedPersistedIgnoreIdleGate(currentTriggerState);
 					lastPreRunUsedIgnoreIdleGate = effectiveIgnoreIdleGate;
 					const preRunEligibility = await evaluateDispatchGate({
 						snapshot: latestPreCheckSnapshot,
@@ -2463,13 +2475,27 @@ export async function runDebouncedMainlineTestTrainTrigger(
 							kind,
 						});
 					try {
+						const automatic = !effectiveForceRerun && !effectiveIgnoreIdleGate;
+						const ordinary =
+							automatic &&
+							!activeBudgetReservation &&
+							(preRunEligibility.deltaEvaluationReason === "sufficient_delta" ||
+								preRunEligibility.deltaEvaluationReason === "max_wait_elapsed");
+						const fix =
+							automatic && !ordinary && !activeBudgetReservation
+								? preRunHealth?.recoveryEligibility.fixKey
+								: undefined;
+						const interval = preRunEligibility.appliedPolicy.minimumIntervalMinutes;
 						output = await executeTrain({
+							targetCommitRef: latestPreCheckSnapshot.commitSha,
+							automatic,
+							ordinaryIntervalMinutes: ordinary ? interval : undefined,
 							repositoryPath: canonicalRepoRoot,
 							baseRef: options.baseRef,
 							workspaceId: options.workspaceId,
 							resourcePriority,
 							retryTarget: currentRetry && currentRetry.attempts <= 3 ? currentRetry.target : undefined,
-							...(activeBudgetReservation
+							...(activeBudgetReservation || ordinary || fix
 								? {
 										onLockAcquiredTargetResolved: async ({
 											runId,
@@ -2477,7 +2503,17 @@ export async function runDebouncedMainlineTestTrainTrigger(
 											rootEnvironmentKeySha256,
 											webEnvironmentKeySha256,
 										}) => {
-											if (!activeBudgetReservation) return { proceed: true };
+											if (!activeBudgetReservation)
+												return {
+													proceed: await recordDispatchStart(
+														supervision,
+														runId,
+														now(),
+														interval,
+														currentKey,
+														fix,
+													),
+												};
 											// 拿到真实列车锁后复核目标树与环境指纹仍匹配预留快照；若漂移或预算置 started 失败则拒绝带错误预算继续执行
 											const lockedMatchesReserved =
 												targetTreeOid === latestPreCheckSnapshot.treeOid &&
@@ -2663,6 +2699,13 @@ export async function runDebouncedMainlineTestTrainTrigger(
 							nowMs: now(),
 						}).catch(() => {});
 					}
+					if (output.result.outcome === "already_running" && output.result.coordinationDeferred) {
+						coordinationDeferred = output.result.coordinationDeferred;
+						iterationAbortOutcome = "deferred_pending_followup";
+						lastOutcome = iterationAbortOutcome;
+						deferFollowupBecauseCapReached = true;
+						break;
+					}
 					if (alreadyRunningWaitedMs >= maxAlreadyRunningWaitMs) {
 						trainOutput = null;
 						iterationAbortOutcome = "already_running_wait_exhausted";
@@ -2675,7 +2718,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 
 				if (
 					monitor &&
-					(iterationAbortOutcome === "deferred_minimal_delta" || (verifiedWithoutRun && !verifiedAlreadyGreen))
+					(coordinationDeferred ||
+						iterationAbortOutcome === "deferred_minimal_delta" ||
+						(verifiedWithoutRun && !verifiedAlreadyGreen))
 				) {
 					await observeTrainOutcome(supervision, {
 						kind: "settled",
@@ -2825,7 +2870,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				if (postRunSnapshot) {
 					latestObservedBaseSha = postRunSnapshot.commitSha;
 					const postRuntimeEnv = readCurrentRuntimeEnv();
-					const effectiveForceRerunPostRun = forceRerunFailed || Boolean(postRunState?.forceRerunRequested);
+					const effectiveForceRerunPostRun = hasUnconsumedPersistedForceRerun(postRunState);
 					const postPlatformState = await readPlatformStateStrict(
 						initialRuntimeEnv.platformKey,
 						postRunSnapshot.commitSha,
@@ -2957,7 +3002,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		}
 		latestObservedBaseSha = snapshotAfterUnlock.commitSha;
 		const runtimeEnvAfterUnlock = readCurrentRuntimeEnv();
-		const effectiveForceRerunAfterUnlock = forceRerunFailed || Boolean(stateAfterUnlock?.forceRerunRequested);
+		const effectiveForceRerunAfterUnlock = hasUnconsumedPersistedForceRerun(stateAfterUnlock);
 		const unlockPlatformState = await readPlatformStateStrict(
 			initialRuntimeEnv.platformKey,
 			snapshotAfterUnlock.commitSha,
@@ -3059,6 +3104,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	return {
 		evaluatedAtIso: new Date(now()).toISOString(),
 		outcome: lastOutcome,
+		...(coordinationDeferred ? { coordinationDeferred } : {}),
 		baseRef: options.baseRef,
 		platformKey: initialRuntimeEnv.platformKey,
 		observedBaseSha: latestObservedBaseSha,

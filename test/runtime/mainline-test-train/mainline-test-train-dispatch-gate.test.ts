@@ -24,7 +24,14 @@ import type {
 	MainlineTrainRunRecord,
 	PlatformGreenWatermark,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
-import { pendingBatchSince } from "../../../src/mainline-test-train/train-supervision";
+import {
+	observeTrainOutcome,
+	pendingBatchSince,
+	readDispatchHistory,
+	recordDispatchStart,
+	registerTrain,
+	trainRetry,
+} from "../../../src/mainline-test-train/train-supervision";
 import { WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME } from "../../../src/state/workspace-state-snapshot-storage";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import {
@@ -672,7 +679,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 				repositoryPath: "/tmp/repo",
 				targetCommitSha: COMMIT_HEAD,
 				watermark: makeWatermark({ verifiedAtIso: "2026-12-13T12:00:00.000Z" }),
-				latestRun: makeLatestRun(),
+				latestRun: null,
 				policy: TEST_POLICY,
 				nowMs: Date.parse("2026-12-14T00:00:00.000Z"),
 				deps: { runGit },
@@ -693,7 +700,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 			expect(delta.ageSinceLastGreenHours).toBe(12);
 		});
 
-		it("无绿灯水位时回退 latestRun.targetCommitSha 并标记冷启动；rebase 祖先断裂标 ancestryIntact=false", () => {
+		it("无绿灯水位时仍从失败提交开始下一批；rebase 祖先断裂标 ancestryIntact=false", () => {
 			const deltaCold = measureDeltaSinceLastTrain({
 				repositoryPath: "/tmp/repo",
 				targetCommitSha: COMMIT_HEAD,
@@ -710,7 +717,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 			});
 			expect(deltaCold.baselineSource).toBe("latest_run_fallback");
 			expect(deltaCold.baselineCommitSha).toBe(COMMIT_RUN);
-			expect(deltaCold.isColdStart).toBe(true);
+			expect(deltaCold.isColdStart).toBe(false);
 			expect(deltaCold.ageSinceLastGreenHours).toBeNull();
 
 			const deltaBroken = measureDeltaSinceLastTrain({
@@ -799,6 +806,104 @@ describe("mainline-test-train-dispatch-gate", () => {
 			};
 		}
 
+		it("重启保留普通间隔和复验去重，十提交、六小时和三小时间隔均含边界", async () => {
+			const scope = {
+				gitCommonDirectory: createTempDir("git-interval-"),
+				stateRootDirectory: createTempDir("interval-"),
+				baseRef: "main",
+				platformKey: "darwin-arm64-node22",
+			};
+			const minute = 60_000;
+			const evaluate = async (count: number, at: number, inFlight = false) =>
+				evaluateMainlineTrainDispatchEligibility({
+					repositoryPath: "/tmp/repo",
+					targetCommitSha: COMMIT_HEAD,
+					watermark: makeWatermark(),
+					latestRun: null,
+					nowMs: at * minute,
+					history: { ...(await readDispatchHistory(scope)), inFlight },
+					deps: { measureDelta: () => makeDelta({ effectiveCommitCount: count, pendingSinceMs: 0 }) },
+				});
+			expect((await evaluate(9, 359)).eligible).toBe(false);
+			expect((await evaluate(9, 360)).eligible).toBe(true);
+			expect((await evaluate(10, 1, true)).eligible).toBe(false);
+			expect((await evaluate(10, 1)).eligible).toBe(true);
+			const run = async (id: string, kind: "interrupted" | "green" | "failed", fix?: string) => {
+				const slot = await registerTrain(scope, id, COMMIT_HEAD, false);
+				if (!slot.acquired) throw new Error("未取得隔离执行锁");
+				try {
+					const accepted = await recordDispatchStart(scope, id, minute, 180, "snapshot", fix);
+					if (accepted)
+						await observeTrainOutcome(scope, {
+							target: COMMIT_HEAD,
+							snapshot: "snapshot",
+							started: minute,
+							kind,
+							runId: id,
+						});
+					return accepted;
+				} finally {
+					await slot.release();
+				}
+			};
+			expect(await run("aborted", "interrupted")).toBe(true);
+			expect((await readDispatchHistory(scope)).lastOrdinaryStart).toBeUndefined();
+			expect(await trainRetry(scope, "snapshot")).toMatchObject({ attempts: 1, kind: "interrupted" });
+			expect(await run("first", "green")).toBe(true);
+			expect(await run("aborted-fix", "interrupted", "failure:fix")).toBe(true);
+			expect((await readDispatchHistory(scope)).lastFix).toBeUndefined();
+			expect(await run("fix", "failed", "failure:fix")).toBe(true);
+			expect(await run("duplicate", "green", "failure:fix")).toBe(false);
+			expect(await evaluate(10, 180)).toMatchObject({
+				deferReason: "minimum_interval",
+				delta: { earliestDispatchMs: 181 * minute },
+			});
+			expect((await evaluate(10, 181)).eligible).toBe(true);
+		});
+
+		it("回放 12 月 22 日 00–16 时本机 main 的 11 次快进与 24 个有效提交", async () => {
+			// main reflog c26cab7de..812bf3f9b，各次落地范围单独测量有效提交，时间为 UTC+8。
+			const sample = [
+				["02:15", 3],
+				["02:31", 2],
+				["03:43", 1],
+				["04:16", 2],
+				["06:14", 2],
+				["06:19", 1],
+				["08:56", 3],
+				["09:21", 3],
+				["11:01", 1],
+				["12:16", 4],
+				["14:26", 2],
+			] as const;
+			let count = 0;
+			let first: number | undefined;
+			let lastOrdinaryStart: number | undefined;
+			const dispatched: string[] = [];
+			for (const [time, commits] of sample) {
+				const nowMs = Date.parse(`2026-12-22T${time}:00+08:00`);
+				count += commits;
+				first ??= nowMs;
+				const result = await evaluateMainlineTrainDispatchEligibility({
+					repositoryPath: "/tmp/repo",
+					targetCommitSha: COMMIT_HEAD,
+					watermark: makeWatermark(),
+					latestRun: null,
+					nowMs,
+					history: { lastOrdinaryStart, inFlight: false },
+					deps: { measureDelta: () => makeDelta({ effectiveCommitCount: count, pendingSinceMs: first }) },
+				});
+				if (result.eligible) {
+					dispatched.push(time);
+					count = 0;
+					first = undefined;
+					lastOrdinaryStart = nowMs;
+				}
+			}
+			expect(dispatched).toEqual(["06:14", "12:16"]);
+			expect(count).toBe(2);
+		});
+
 		it("合并带入的有效提交逐个计数，等待从首次观察主线有效改动开始，满五次或两小时即可发车", async () => {
 			const fixture = createIsolatedGitTestWorkspaceFixture();
 			const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo", initialBranchName: "main" });
@@ -873,7 +978,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 			});
 		});
 
-		it("旧策略未指定提交数时一次有效改动即可发车，纯文档跳过，均不采样宿主负载", async () => {
+		it("未指定提交数时按默认策略合批，纯文档跳过，均不采样宿主负载", async () => {
 			let runningTasksCalled = 0;
 			let hostSampleCalled = 0;
 
@@ -911,7 +1016,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 			expect(runningTasksCalled).toBe(0);
 			expect(hostSampleCalled).toBe(0);
 
-			// 2) 旧策略维持一次有效提交即可发车。
+			// 2) 配置缺项保留默认合批。
 			const minimalRes = await evaluateMainlineTrainDispatchEligibility({
 				repositoryPath: "/tmp/repo",
 				targetCommitSha: COMMIT_HEAD,
@@ -941,14 +1046,14 @@ describe("mainline-test-train-dispatch-gate", () => {
 					},
 				},
 			});
-			expect(minimalRes.eligible).toBe(true);
-			expect(minimalRes.deferReason).toBeNull();
-			expect(minimalRes.triggerDeferOutcome).toBeNull();
+			expect(minimalRes.eligible).toBe(false);
+			expect(minimalRes.deferReason).toBe("minimal_delta");
+			expect(minimalRes.triggerDeferOutcome).toBe("deferred_minimal_delta");
 			expect(runningTasksCalled).toBe(0);
 			expect(hostSampleCalled).toBe(0);
 		});
 
-		it("高风险路径、红灯恢复、冷启动、祖先断裂及环境漂移可提前发车", async () => {
+		it("高风险路径与环境漂移合批，修复、冷启动和祖先断裂可以提前发车", async () => {
 			const cases: Array<{ name: string; delta: DeltaSinceLastTrainMeasurement; expectedReason: string }> = [
 				{
 					name: "高风险 1 行改动",
@@ -960,7 +1065,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 						touchesElevatedRiskPath: true,
 						elevatedRiskMatchedFiles: ["package.json"],
 					}),
-					expectedReason: "elevated_risk_path",
+					expectedReason: "insufficient_effective_commits",
 				},
 				{
 					name: "首次冷启动",
@@ -1024,8 +1129,9 @@ describe("mainline-test-train-dispatch-gate", () => {
 						sampleHostIdle: async () => makeIdleHost(),
 					},
 				});
-				expect(res.eligible, testCase.name).toBe(true);
-				expect(res.mode, testCase.name).toBe("resource_queue");
+				const allowed = !testCase.delta.touchesElevatedRiskPath && !testCase.delta.environmentChangedSinceWatermark;
+				expect(res.eligible, testCase.name).toBe(allowed);
+				expect(res.mode, testCase.name).toBe(allowed ? "resource_queue" : null);
 				expect(res.deltaEvaluationReason, testCase.name).toBe(testCase.expectedReason);
 			}
 		});
@@ -1044,7 +1150,7 @@ describe("mainline-test-train-dispatch-gate", () => {
 				latestRun: null,
 				policy: TEST_POLICY,
 				deps: {
-					measureDelta: () => makeDelta(delta),
+					measureDelta: () => makeDelta({ effectiveCommitCount: 10, ...delta }),
 					observeRunningTasks: async () => {
 						throw new Error("不应观察会话");
 					},

@@ -36,7 +36,7 @@
 
 ## 标准调用
 
-新部署使用 [构建前标准入口与离线恢复](local-redeployment-standard-entry-and-offline-recovery.md)，从候选构建前开始托管，并生成 v2 manifest 与标准八阶段动作。以下 v1 调用保留兼容，既有冻结执行不迁移、不重放。
+新部署使用 [构建前标准入口与离线恢复](local-redeployment-standard-entry-and-offline-recovery.md)，从候选构建前开始托管，并生成 v2 manifest 与标准八阶段动作。以下 v1 调用仅作历史记录。当前执行器的旧清单入口只接受已核验发布效果后的收尾，未发布的旧请求应通过标准入口重新准备完整前验。
 
 下列 `DEPLOYMENT_NODE`、`CANDIDATE_EXECUTOR`、`EXECUTION_DIRECTORY` 均指本次已核实的绝对路径，不是 `latest` 指针。
 

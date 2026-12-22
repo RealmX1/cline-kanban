@@ -25,8 +25,15 @@ import {
 	type PackagedBrowserAcceptanceSourceIdentity,
 	packagedBrowserAcceptanceReceiptSchema,
 } from "../core/packaged-browser-acceptance-receipt-contract";
+import { readCrossDeviceSyncConfig } from "../cross-device-sync/config";
 import { fetchPublicMain, publicMainRef } from "../cross-device-sync/public-first";
-import { publishTrainGreenAcrossDevices, type TrainGreenPublication } from "../cross-device-sync/train-integration";
+import { trainEnvironment, trainEnvironmentKey } from "../cross-device-sync/train-environment";
+import {
+	publishTrainGreenAcrossDevices,
+	readLocalInstanceIdentity,
+	type TrainGreenPublication,
+} from "../cross-device-sync/train-integration";
+import { acquireTrainLease } from "../cross-device-sync/train-lease";
 import {
 	preflightPackagedBrowserEnvironment,
 	type RunPackagedBrowserAcceptanceResult,
@@ -162,7 +169,12 @@ export type MainlineTrainPackagedBrowserAcceptanceExecutor = (
 ) => Promise<RunPackagedBrowserAcceptanceResult>;
 
 export type RunMainlineTestTrainResult =
-	| { outcome: "already_running"; holder: MainlineTrainLockOwner | null; preconditionAborted?: boolean }
+	| {
+			outcome: "already_running";
+			holder: MainlineTrainLockOwner | null;
+			preconditionAborted?: boolean;
+			coordinationDeferred?: string;
+	  }
 	/** 宿主缺少测试必需工具，或主仓依赖与目标提交的锁文件不一致：未执行任何阶段，不写运行记录、收据或水位。 */
 	| { outcome: "environment_blocked"; targetCommitSha: string; missingHostTools: MissingFullTestSuiteHostTool[] }
 	/** 仅部署候选模式：本趟结论无法推进水位或无法被候选复用，未执行任何阶段，由部署自行验证。 */
@@ -1027,6 +1039,8 @@ export async function runMainlineTestTrain(options: {
 	stageExecutor?: MainlineTrainStageExecutor;
 	packagedBrowserAcceptanceExecutor?: MainlineTrainPackagedBrowserAcceptanceExecutor;
 	stopOnFirstFailure?: boolean;
+	automatic?: boolean;
+	ordinaryIntervalMinutes?: number;
 	retryTarget?: string;
 	resourcePriority?: "normal" | "train_recovery";
 	onLockAcquiredTargetResolved?: (context: {
@@ -1085,6 +1099,8 @@ export async function runMainlineTestTrain(options: {
 	if (!lockResult.acquired) return { outcome: "already_running", holder: lockResult.holder };
 	const executionKey = lockResult.key;
 	const executionScope = { ...scope, platformKey: executionKey, runId };
+	let environmentKey: string | undefined;
+	let finishLease: ((result: "failed" | "passed" | "aborted") => Promise<boolean | "unknown">) | undefined;
 	let watchdog: NodeJS.Timeout | undefined;
 	const metrics: StageMetrics[] = [];
 	const retriedStages: string[] = [];
@@ -1236,6 +1252,49 @@ export async function runMainlineTestTrain(options: {
 			web: computeIsolatedEnv("web"),
 			desktop: computeIsolatedEnv("desktop"),
 		};
+		if (
+			!options.isolatedComparison &&
+			!options.stages &&
+			(await readCrossDeviceSyncConfig(repositoryPath)).coordinationRemote
+		) {
+			try {
+				const device = (await readLocalInstanceIdentity())?.instanceId;
+				if (!device) throw new Error("无法核实本机列车执行身份");
+				const executionEnvironment = trainEnvironment(
+					isolatedWorktreePath,
+					baselineEnvByScope.root,
+					baselineEnvByScope.web,
+				);
+				environmentKey = trainEnvironmentKey(executionEnvironment);
+				const lease = await acquireTrainLease({
+					repoPath: repositoryPath,
+					baseRef,
+					platformKey,
+					commitOid: targetCommitSha,
+					runId,
+					device,
+					source: options.deploymentCandidateCheckoutPath
+						? "deployment"
+						: options.automatic
+							? "automatic"
+							: "manual",
+					ordinaryIntervalMinutes: options.ordinaryIntervalMinutes,
+					environment: executionEnvironment,
+				});
+				if (!lease.acquired)
+					return { outcome: "already_running", holder: null, coordinationDeferred: lease.reason };
+				finishLease = lease.finish;
+			} catch (error) {
+				await recordHealth("environment_blocked");
+				return {
+					outcome: "environment_blocked",
+					targetCommitSha,
+					missingHostTools: [
+						{ tool: "coordination", reason: error instanceof Error ? error.message : "无法核实跨设备执行资格" },
+					],
+				};
+			}
+		}
 		if (options.onLockAcquiredTargetResolved) {
 			const lockGateResult = await options.onLockAcquiredTargetResolved({
 				runId,
@@ -1614,6 +1673,13 @@ export async function runMainlineTestTrain(options: {
 
 		if (!interrupted) {
 			try {
+				if (
+					environmentKey &&
+					trainEnvironmentKey(
+						trainEnvironment(isolatedWorktreePath, computeIsolatedEnv("root"), computeIsolatedEnv("web")),
+					) !== environmentKey
+				)
+					throw new Error("原生依赖、浏览器或策略发生漂移");
 				const finalSnapshot = captureCleanCandidateTreeSnapshot(isolatedWorktreePath, targetCommitSha, env);
 				if (finalSnapshot.contentManifestSha256 !== candidateSnapshot.contentManifestSha256)
 					throw new Error("整轮列车内容指纹漂移");
@@ -1742,26 +1808,39 @@ export async function runMainlineTestTrain(options: {
 		// 目标不能推进水位时整个槽位都不动：latestRunId 若指向旧提交的运行，触发器会误判 baseRef 当前的红绿状态。
 		const watermarksPath = getPlatformWatermarkSlotFilePath(repoStateDir, baseRef, platformKey);
 		// 发布时复读平台槽位。只比较执行期间变化的指针，不能用旧趟冻结的 base 判定新提交已被改写。
+		const eligibleSlot = async () => {
+			if (await isRetiredTrain(scope, runId)) return false;
+			const live = await readPlatformMainlineTrainWatermark(scope);
+			if (live?.latestRunId !== existingPlatformSlot?.latestRunId && live?.latestRunId) {
+				const other = await readMainlineTrainRunRecord({ ...scope, runId: live.latestRunId });
+				if (
+					!other ||
+					other.targetCommitSha === targetCommitSha ||
+					tryRunGit(
+						repositoryPath,
+						["merge-base", "--is-ancestor", other.targetCommitSha, targetCommitSha],
+						env,
+					) === null
+				)
+					return false;
+			}
+
+			return { live };
+		};
+		const eligible = status !== "aborted" && watermarkCanAdvance && (verifiedFailure || coversAllRequiredStages);
+		// 网络条件写入不占用本机状态锁，前后都核对是否已退位。
+		const mayConclude = eligible && (!finishLease || (await withTrainStateLock(scope, eligibleSlot)));
+		const ownership = finishLease
+			? await finishLease(!mayConclude ? "aborted" : verifiedFailure ? "failed" : "passed")
+			: true;
+		// 共享结论未知时保留本机可证失败，绝不把未确认的绿灯晋升为共享证据。
 		const published =
-			status !== "aborted" &&
-			watermarkCanAdvance &&
-			(verifiedFailure || coversAllRequiredStages) &&
+			mayConclude !== false &&
+			(ownership === true || (ownership === "unknown" && verifiedFailure)) &&
 			(await withTrainStateLock(scope, async () => {
-				if (await isRetiredTrain(scope, runId)) return false;
-				const live = await readPlatformMainlineTrainWatermark(scope);
-				if (live?.latestRunId !== existingPlatformSlot?.latestRunId && live?.latestRunId) {
-					const other = await readMainlineTrainRunRecord({ ...scope, runId: live.latestRunId });
-					if (
-						!other ||
-						other.targetCommitSha === targetCommitSha ||
-						tryRunGit(
-							repositoryPath,
-							["merge-base", "--is-ancestor", other.targetCommitSha, targetCommitSha],
-							env,
-						) === null
-					)
-						return false;
-				}
+				const slot = await eligibleSlot();
+				if (!slot) return false;
+				const { live } = slot;
 				await writePlatformMainlineTrainWatermark({
 					...scope,
 					watermark: verifiedFailure ? (live?.watermark ?? null) : nextWatermark,
@@ -1854,7 +1933,12 @@ export async function runMainlineTestTrain(options: {
 		const superseded =
 			status !== "aborted" && (!published || aggregatedWatermarks.latestRunIdByPlatform[platformKey] !== runId);
 		const crossDeviceGreenPublication =
-			!options.isolatedComparison && !anyFailed && coversAllRequiredStages && !superseded
+			!options.isolatedComparison &&
+			!anyFailed &&
+			coversAllRequiredStages &&
+			!superseded &&
+			published &&
+			ownership === true
 				? await publishTrainGreenAcrossDevices({
 						repoPath: repositoryPath,
 						baseRef,
@@ -1862,6 +1946,7 @@ export async function runMainlineTestTrain(options: {
 						commitOid: targetCommitSha,
 						trainRunId: runId,
 						strictEvidence: {
+							trainEnvironmentKey: environmentKey,
 							treeOid: candidateSnapshot.treeOid,
 							contentManifestSha256: candidateSnapshot.contentManifestSha256,
 							rootEnvironmentKeySha256: baselineEnvByScope.root.environmentKeySha256,
@@ -1890,6 +1975,7 @@ export async function runMainlineTestTrain(options: {
 		};
 	} finally {
 		clearTimeout(watchdog);
+		await finishLease?.("aborted");
 		await lockResult.release();
 	}
 }

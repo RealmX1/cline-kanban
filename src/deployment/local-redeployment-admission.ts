@@ -30,7 +30,8 @@ export async function admitAndStartLocalRedeployment(directory: string, raw: unk
 	const request = await canonicalizeLocalRedeploymentRequest(localRedeploymentRequestSchema.parse(raw));
 	if ((await realpath(request.deploymentNodeBinaryPath)) !== (await realpath(process.execPath)))
 		throw new LocalRedeploymentIdentityMismatch("本次入口须使用绑定服务的 Node");
-	const requestSha256 = localRedeploymentSha256(JSON.stringify(request));
+	const effectiveRequest = chooseBoundDeploymentValidationProfile(request);
+	const requestSha256 = localRedeploymentSha256(JSON.stringify(effectiveRequest));
 	const [executorBytes, preparerBytes] = await Promise.all([
 		readFile(executorPath),
 		readFile(join(dirname(executorPath), LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME)),
@@ -57,15 +58,10 @@ export async function admitAndStartLocalRedeployment(directory: string, raw: unk
 				(await readLocalRedeploymentJson(join(directory, "frozen-redeployment-request.json"))) !== null;
 			if (!existingIntent)
 				await writeLocalRedeploymentJson(intentPath, { ...binding, admittedAtEpochMs: Date.now() });
-			if (!frozenPresent)
-				await prepareLocalRedeployment(directory, request, executorPath, { defaultToBackgroundValidation: true });
+			if (!frozenPresent) await prepareLocalRedeployment(directory, effectiveRequest, executorPath);
 			const frozen = await readFrozenLocalRedeploymentRequest(directory);
-			const effectiveRequest = chooseBoundDeploymentValidationProfile(
-				request,
-				frozen.owner !== null && frozen.request.sourceValidationProfile === "fast_then_background",
-			);
 			if (
-				frozen.requestSha256 !== localRedeploymentSha256(JSON.stringify(effectiveRequest)) ||
+				frozen.requestSha256 !== requestSha256 ||
 				frozen.executorSha256 !== binding.executorSha256 ||
 				frozen.sourceValidationPreparerSha256 !== binding.preparerSha256
 			)

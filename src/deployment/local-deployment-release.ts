@@ -440,7 +440,7 @@ type ReleaseSwitchInput = {
 	releaseRootDirectoryPath: string;
 	expected: LocalDeploymentActiveRelease | null;
 	releaseId: string;
-	assertMayWrite: () => Promise<void> | void;
+	assertMayWrite: (switching?: boolean) => Promise<void> | void;
 };
 
 function samePointer(left: LocalDeploymentActiveRelease | null, right: LocalDeploymentActiveRelease | null): boolean {
@@ -491,7 +491,7 @@ async function changeActiveRelease(
 			},
 		};
 		if (!existing) await writeDurableJson(intentPath, intent);
-		await input.assertMayWrite();
+		await input.assertMayWrite(true);
 		await writeDurableJson(pointerPath, intent.next);
 		return intent.next;
 	});
