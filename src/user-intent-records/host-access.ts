@@ -137,3 +137,46 @@ export interface UserIntentHostAccess {
 		idempotencyKey: string;
 	}): Promise<HostMessageDeliveryReport | null>;
 }
+
+/** 驾驶舱私有读取端的消费字段。运行时传入 readCockpitEvidenceByRecordId，不接受页面回执代替。 */
+export type ReadCockpitEvidence = (recordId: string) => {
+	actor: { kind: "browser"; sessionId: string; instanceId: string | null };
+	question: string | null;
+	receipt: {
+		missingInstanceId?: true;
+		recordId: string;
+		requestId: string;
+		itemId: string;
+		occurrenceId: string;
+		revision: string;
+		channel: "cockpit" | "conversation";
+		kind: string;
+		recordedAt: number;
+		result: string;
+	};
+	action: {
+		requestId: string;
+		itemId: string;
+		occurrenceId: string;
+		expectedRevision: string;
+		channel: "cockpit" | "conversation";
+	} & (
+		| { kind: "comment"; text: string; partId?: string; parentId?: string; questionId?: string }
+		| {
+				kind: "answer";
+				questionId: string;
+				orderedQuestionAnswers: readonly {
+					decisionQuestionId: string;
+					selectedOptionIds: readonly string[];
+					freeformText: string | null;
+				}[];
+		  }
+		| { kind: "hold" | "resume" | "reschedule" | "cancelUnreceived" }
+	);
+	answers: readonly {
+		question: string;
+		options: readonly { optionId: string; label: string }[];
+		labels: readonly string[];
+		text: string | null;
+	}[];
+} | null;

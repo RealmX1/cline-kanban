@@ -2,9 +2,13 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { redactSecrets } from "deterministic-session-context-core/core";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
-import { type BrowserRecord, collectBrowserRecord } from "../user-intent-records/browser-records";
+import {
+	BROWSER_UTTERANCE_SCHEMA_VERSION,
+	type BrowserRecord,
+	collectBrowserRecord,
+} from "../user-intent-records/browser-records";
 import { answerCurrentDecision, loadDecisionLedger, proposeDecision } from "../user-intent-records/decision-ledger";
-import { talksAboutQuotaRemainingStatus } from "../user-intent-records/quota-status-talk";
+import { containsQuotaPercentage, talksAboutQuotaRemainingStatus } from "../user-intent-records/quota-status-talk";
 import {
 	createRecordsStorage,
 	ensureRecordsRoot,
@@ -22,7 +26,7 @@ import { type Conversation, conversationSchema } from "./conversation";
 
 export function safeForPreview(text: string) {
 	return (
-		!/(?:quota|周限|月限|额度|配额|usage limit|weekly limit)[\s\S]{0,100}?\d+(?:[.,]\d+)?\s*%/iu.test(text) &&
+		!containsQuotaPercentage(text) &&
 		scanOutboundWorkingAgentPromptForQuotaLeakage(text).allowed &&
 		scanOutboundWorkingAgentPromptForQuotaLeakage(text.replace(/\s+/gu, " ")).allowed &&
 		!talksAboutQuotaRemainingStatus(text.replace(/\s+/gu, " ")) &&
@@ -93,7 +97,7 @@ export async function previewStorage(root: string) {
 	const board: BoardPort = {
 		async record(m) {
 			await collect({
-				v: 2,
+				v: BROWSER_UTTERANCE_SCHEMA_VERSION,
 				instanceId: "preview",
 				recordId: m.inputId,
 				browserSessionId: m.browserSessionId,

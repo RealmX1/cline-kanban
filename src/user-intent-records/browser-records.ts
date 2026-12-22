@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 
 import { REDACTION_POLICY_VERSION, redactSecrets } from "deterministic-session-context-core/core";
 import { z } from "zod";
-import { questionAndAnswerTalkAboutQuotaRemainingStatus, talksAboutQuotaRemainingStatus } from "./quota-status-talk";
+import {
+	containsQuotaPercentage,
+	questionAndAnswerTalkAboutQuotaRemainingStatus,
+	talksAboutQuotaRemainingStatus,
+} from "./quota-status-talk";
 import {
 	appendRecordLines,
 	ensureRecordsRoot,
@@ -12,11 +16,16 @@ import {
 } from "./records-storage";
 import type { UtteranceRecord } from "./utterance-index";
 
-export const BROWSER_UTTERANCE_SCHEMA_VERSION = 2;
-const id = z.string().trim().min(1).max(256);
+export const BROWSER_UTTERANCE_SCHEMA_VERSION = 3;
+const id = z
+	.string()
+	.max(256)
+	.refine((value) => value.trim().length > 0);
 const question = z
 	.object({
-		decisionQuestionId: id,
+		decisionQuestionId: z.string().refine((value) => !!value.trim()),
+		optionIds: z.array(z.string().min(1)).optional(),
+		selectedOptionIds: z.array(z.string().min(1)).optional(),
 		questionId: id,
 		itemId: id,
 		occurrenceId: id,
@@ -26,10 +35,22 @@ const question = z
 		selected: z.array(z.string()),
 	})
 	.strict()
-	.refine((q) => q.selected.every((label) => q.options.includes(label)));
+	.refine((q) => q.selected.every((label) => !!label.trim() && q.options.includes(label)));
 const browserRecordSchema = z
 	.object({
-		v: z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION),
+		v: z.union([z.literal(2), z.literal(BROWSER_UTTERANCE_SCHEMA_VERSION)]),
+		answerPrompt: z.string().nullable().optional(),
+		commentTarget: z
+			.strictObject({
+				itemId: id,
+				occurrenceId: id,
+				revision: id,
+				partId: id.optional(),
+				parentId: id.optional(),
+				questionId: id.optional(),
+				question: z.string().nullable(),
+			})
+			.optional(),
 		instanceId: id,
 		recordId: id,
 		browserSessionId: id,
@@ -47,6 +68,7 @@ const browserRecordSchema = z
 			.min(1),
 	})
 	.strict()
+	.refine((r) => (r.v === 2 ? !r.commentTarget : (r.kind === "comment") === !!r.commentTarget))
 	.refine((r) =>
 		r.kind === "answer"
 			? r.entries.every((e) => !!e.question) &&
@@ -60,6 +82,41 @@ function digest(value: string) {
 	return createHash("sha256").update(value).digest("hex");
 }
 
+// v2 未保留选项编号、组题面或评论位置。跨版本只比较当时实际保存过的字段。
+function sameSubmission(a: BrowserRecord, b: BrowserRecord) {
+	if (a.v === b.v) return JSON.stringify(a) === JSON.stringify(b);
+	const earlier = (r: BrowserRecord) =>
+		JSON.stringify(r, (key, value) =>
+			["v", "commentTarget", "answerPrompt", "optionIds", "selectedOptionIds"].includes(key) ? undefined : value,
+		);
+	return earlier(a) === earlier(b);
+}
+
+function contentParts(record: BrowserRecord) {
+	const parts = record.entries
+		.flatMap((e) => [e.question?.text, ...(e.question?.options ?? []), e.text])
+		.filter((p): p is string => !!p);
+	if (record.commentTarget?.question) parts.unshift(record.commentTarget.question);
+	if (record.answerPrompt) parts.unshift(record.answerPrompt);
+	return parts;
+}
+function privateQuotaDetails(record: BrowserRecord, parts: string[]) {
+	return (
+		containsQuotaPercentage(parts.join(" ")) ||
+		((record.kind === "answer" || !!record.commentTarget?.question) &&
+			questionAndAnswerTalkAboutQuotaRemainingStatus(parts))
+	);
+}
+
+export class BrowserRecordError extends Error {
+	constructor(
+		readonly reason: "invalid" | "filtered" | "conflict",
+		message: string,
+	) {
+		super(message);
+	}
+}
+
 /** 只接受运行时已验证的操作记录，不能将此入口直接暴露给浏览器或 agent。 */
 export async function collectBrowserRecord(
 	storage: RecordsStorage,
@@ -70,24 +127,28 @@ export async function collectBrowserRecord(
 		rejectText: (text: string) => boolean;
 	},
 ) {
-	const record = browserRecordSchema.parse(input);
+	const validated = browserRecordSchema.safeParse(input);
+	if (!validated.success) throw new BrowserRecordError("invalid", "本人证据格式不符");
+	const record = validated.data;
 	if (evidence.actor !== "verified_browser" || record.browserSessionId !== evidence.sessionId)
-		throw new Error("缺少本人操作证据");
-	const parts = record.entries
-		.flatMap((e) => [e.question?.text, ...(e.question?.options ?? []), e.text])
-		.filter((p): p is string => !!p);
+		throw new BrowserRecordError("invalid", "缺少本人操作证据");
+	const parts = contentParts(record);
 	const body = parts.join("\n");
 	if (
-		(record.kind === "answer" && questionAndAnswerTalkAboutQuotaRemainingStatus(parts)) ||
-		record.entries.some((e) =>
-			e.question?.options.some((opt) => evidence.rejectText(`${e.question?.text} ${opt}`)),
+		privateQuotaDetails(record, parts) ||
+		record.entries.some(
+			(e) =>
+				e.question &&
+				[...e.question.options, e.text].some((opt) =>
+					evidence.rejectText(`${e.question?.text} ${opt}`.replace(/\s+/gu, " ")),
+				),
 		) ||
 		[body, parts.join(" "), body.replace(/\s+/gu, " ")].some(
 			(value) =>
 				evidence.rejectText(value) || talksAboutQuotaRemainingStatus(value) || redactSecrets(value).text !== value,
 		)
 	)
-		throw new Error("内容不适合收录");
+		throw new BrowserRecordError("filtered", "内容不适合收录");
 	await ensureRecordsRoot(storage);
 	const path = file(storage);
 	return storage.withFileLock(path, async () => {
@@ -98,7 +159,7 @@ export async function collectBrowserRecord(
 			if (!check.success) throw new Error("本人记录格式不支持，已暂停写入");
 			const prev = check.data;
 			if (prev.recordId !== record.recordId || prev.instanceId !== record.instanceId) continue;
-			if (JSON.stringify(prev) !== JSON.stringify(record)) throw new Error("记录号对应的内容已变化");
+			if (!sameSubmission(prev, record)) throw new BrowserRecordError("conflict", "记录号对应的内容已变化");
 			return false;
 		}
 		await appendRecordLines(path, [record]);
@@ -126,6 +187,7 @@ export async function readBrowserUtterances(storage: RecordsStorage) {
 			continue;
 		}
 		const r = parsed.data;
+		if (privateQuotaDetails(r, contentParts(r))) continue;
 		const key = digest(JSON.stringify([r.instanceId, r.recordId]));
 		if (seen.has(key)) {
 			unreadableLineCount++;
