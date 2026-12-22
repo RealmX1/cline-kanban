@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { applyHandling, recoverHandlingRecords } from "../../src/cockpit/handling";
 import { identity, monitoringItem, nativeItem } from "../../src/cockpit/projection";
 import {
@@ -223,6 +223,54 @@ async function setupQuestion(register: RegisterIsolatedWorkspace, grouped = fals
 	return { workspaceId, service, countDeliveries: () => deliveries };
 }
 describe.sequential("驾驶舱处理与本人证据", () => {
+	it("完成通知抛错、拒绝或迟迟未完成，都不改变本人回执、查询结果和原始错误", async () =>
+		withIsolatedWorkspaceHome(async () => {
+			const item = monitoringItem(notice(), "home", 111);
+			item.capabilities = ["comment"];
+			const fail = () => {
+				throw new Error("通知失败");
+			};
+			const notify = vi.fn<() => void | Promise<void>>(fail);
+			const service = createCockpitService(async () => ({ items: [item], sources: [] }), undefined, {}, notify);
+			const action = {
+				itemId: item.itemId,
+				occurrenceId: item.occurrenceId,
+				expectedRevision: item.revision,
+				expectedHandlingVersion: item.handlingVersion,
+				channel: "conversation" as const,
+				kind: "comment" as const,
+				requestId: randomUUID(),
+				text: "请核对插图",
+			};
+			try {
+				const receipt = await service.handleItem(action, "browser");
+				expect(receipt.requestId).toBe(action.requestId);
+				const target = { itemId: item.itemId, requestId: action.requestId };
+				notify.mockRejectedValueOnce(new Error("异步通知失败"));
+				expect(await service.getHandlingResult(target)).toEqual(receipt);
+				const order: string[] = [];
+				notify.mockImplementationOnce(
+					() =>
+						new Promise<void>((resolve) => {
+							setImmediate(() => {
+								order.push("通知完成");
+								resolve();
+							});
+						}),
+				);
+				const list = await service.listRecentHandlingRequests();
+				order.push("查询返回");
+				expect(list).toContainEqual(receipt);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(order).toEqual(["查询返回", "通知完成"]);
+				await expect(service.handleItem({ ...action, text: "同号异文" }, "browser")).rejects.toMatchObject({
+					code: "CONFLICT",
+				});
+				expect(notify).toHaveBeenCalledTimes(4);
+			} finally {
+				service.dispose();
+			}
+		}));
 	it("拒绝非本人、带项目头的访问与批量操作", async () => {
 		const service = createCockpitService(async () => ({ items: [], sources: [] }));
 		const { context, client } = browser(service);

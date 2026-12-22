@@ -10,6 +10,7 @@ import {
 	readdir,
 	readFile,
 	realpath,
+	rename,
 	rm,
 	symlink,
 	writeFile,
@@ -19,13 +20,28 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type BuildOptions, build } from "esbuild";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
+import { taskCommandExecutionRecordSchema } from "../../src/core/task-command-execution-contract";
+import { enablePublicFirst, publicDestination } from "../../src/cross-device-sync/public-first";
+import { readLocalDeploymentTargetStageRecoveryBudget } from "../../src/deployment/local-deployment-target-stage-recovery-budget";
 import { LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME } from "../../src/deployment/local-redeployment-preparation";
+import {
+	mainlineTrainStageNameSchema,
+	writeMainlineTrainRunRecord,
+} from "../../src/mainline-test-train/mainline-test-train-watermark-store";
 import {
 	cancelOwnedCommandProcesses,
 	hasSameProcessGeneration,
 	inspectOwnedCommandSupervisor,
 	readProcessIdentity,
 } from "../../src/task-command-execution/task-command-execution-supervisor";
+import { createTaskConversationSessionOperationStore } from "../../src/task-conversation-sessions/task-conversation-session-operation-store";
+import {
+	captureCleanCandidateTreeSnapshot,
+	computeValidationRuntimeEnvironment,
+	findActiveOptInRootTestEnvironmentVariables,
+	recordSharedValidationReceipt,
+} from "../../src/validation-cache/shared-validation-receipt-store";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { createIsolatedTestOwnedTmuxServer } from "../utilities/isolated-test-owned-tmux-server";
 import {
@@ -111,7 +127,10 @@ const program = new Command(); registerDeploymentCommand(program); await program
 	});
 	const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 	afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
-	it.for([false, true])("隔离部署与分支修复接续=%s", async (repairAfterQualityFailure, testContext) => {
+	const cases = [false, true, "cancelled", "cancelled-web"] as const;
+	it.for(cases)("隔离部署与分支修复接续=%s", async (repairAfterQualityFailure, testContext) => {
+		const recoverWeb = repairAfterQualityFailure === "cancelled-web";
+		let expectedEvidence: string[] = [];
 		const outputRoot = join(repositoryRoot, "test-results", "standard-redeployment");
 		await mkdir(outputRoot, { recursive: true });
 		const fixture = createIsolatedGitTestWorkspaceFixture({
@@ -166,8 +185,11 @@ const program = new Command(); registerDeploymentCommand(program); await program
 			scripts: {
 				typecheck: "node --check fixture-cli.mjs",
 				"web:typecheck": "node --check fixture-cli.mjs",
-				test: repairAfterQualityFailure ? "node fixture-source-validation.mjs" : "node --check fixture-cli.mjs",
-				"web:test": "node --check fixture-cli.mjs",
+				test:
+					repairAfterQualityFailure && !recoverWeb
+						? "node fixture-source-validation.mjs"
+						: "node --check fixture-cli.mjs",
+				"web:test": recoverWeb ? "node fixture-source-validation.mjs" : "node --check fixture-cli.mjs",
 				lint: "node --check fixture-cli.mjs",
 				build: "node fixture-build.mjs",
 			},
@@ -410,6 +432,12 @@ process.stdout.write(receipt);
 				expect(currentReference.launchNonce).not.toBe(reference.launchNonce);
 			}
 			const requestFile = join(executionDirectory, "request.json");
+			const sourcePath = recoverWeb
+				? repository.createLinkedWorktree({
+						branchName: "retired-task",
+						worktreeDirectoryName: "retired-task",
+					}).worktreePath
+				: repository.repositoryPath;
 			await writeFile(
 				requestFile,
 				JSON.stringify({
@@ -417,8 +445,16 @@ process.stdout.write(receipt);
 					executionId: "032609d8-7508-4bdc-b202-1d7bd7da8a14",
 					workspaceId,
 					taskId: "external-caller",
-					originatingTaskWorktreePath: repository.repositoryPath,
-					sourceCheckoutPath: repository.repositoryPath,
+					...(typeof repairAfterQualityFailure === "string"
+						? {
+								nonPreservableSessionInterruptionAuthorization: {
+									sourceReference: "test:old-interruption",
+									userRequestQuote: "仅允许旧隔离会话中断",
+								},
+							}
+						: {}),
+					originatingTaskWorktreePath: sourcePath,
+					sourceCheckoutPath: sourcePath,
 					candidateSourceCommit: commit,
 					deploymentNodeBinaryPath: node,
 					distributionDirectoryPath: join(repository.repositoryPath, "dist"),
@@ -491,6 +527,11 @@ process.stdout.write(receipt);
 					join(repository.repositoryPath, "fixture-source-validation.mjs"),
 					"process.stdout.write('隔离源码修复验证通过\\n');\n",
 				);
+				if (repairAfterQualityFailure === "cancelled") {
+					// 新候选修复原失败项，但后续 Web 验证失败，仍不得进入构建发布。
+					packageJson.scripts["web:test"] = 'node -e "process.exitCode=1"';
+					await writeFile(join(repository.repositoryPath, "package.json"), JSON.stringify(packageJson));
+				}
 				commit = repository.commitAllRepositoryFilesAtDate({
 					message: "修复隔离部署验证",
 					authorAndCommitterIsoDate: "2026-11-13T00:01:00Z",
@@ -498,26 +539,431 @@ process.stdout.write(receipt);
 				const originalRequest = JSON.parse(
 					await readFile(join(failedDirectory, "frozen-redeployment-request.json"), "utf8"),
 				).request;
-				executionDirectory = join(fixture.fixtureRootDirectoryPath, "repaired-deployment-artifacts");
-				await mkdir(executionDirectory);
-				const repairedRequestFile = join(executionDirectory, "request.json");
-				await writeFile(
-					repairedRequestFile,
-					JSON.stringify({ ...originalRequest, executionId: randomUUID(), candidateSourceCommit: commit }),
-				);
-				const repairedPreparation = await invoke("prepare-redeployment", [
-					"--request-file",
-					repairedRequestFile,
-					"--repair-of-execution-directory",
-					failedDirectory,
-					"--deployment-branch",
-					repairBranch,
-				]);
-				expect(repairedPreparation.code, repairedPreparation.stdout + repairedPreparation.stderr).toBe(0);
-				expect(JSON.parse(repairedPreparation.stdout).repairContinuation.repairAttemptNumber).toBe(1);
-				expect(await readFile(join(failedDirectory, "owned-command-business-result.json"), "utf8")).toBe(
-					failedResult,
-				);
+				if (typeof repairAfterQualityFailure === "string") {
+					const cancelled = await invoke("cancel-redeployment");
+					expect(cancelled.code, cancelled.stderr).toBe(0);
+					const revoked = join(failedDirectory, "redeployment-revocation.json");
+					const revocation = await readFile(revoked, "utf8");
+					const previous = await readLocalDeploymentTargetStageRecoveryBudget(
+						originalRequest,
+						"candidate_bootstrap",
+					);
+					expect(previous?.attempts).toHaveLength(1);
+					const repairedCommit = commit;
+					if (recoverWeb) {
+						// 模拟旧卡完成后已回收工作树，原命令目录及私有验证原件仍完整。
+						await rename(sourcePath, join(fixture.fixtureRootDirectoryPath, "retired"));
+						await writeFile(join(repository.repositoryPath, "release-note.md"), "更新说明");
+						commit = repository.commitAllRepositoryFilesAtDate({
+							message: "保留前端修复",
+							authorAndCommitterIsoDate: "2026-11-13T00:02:00Z",
+						});
+					}
+					const { worktreePath } = repository.createLinkedWorktree({
+						branchName: "clean-proof",
+						worktreeDirectoryName: "proof",
+					});
+					executionDirectory = join(fixture.fixtureRootDirectoryPath, "independent-recovery");
+					await mkdir(executionDirectory);
+					const taskId = "independent-recovery";
+					for (const name of findActiveOptInRootTestEnvironmentVariables(environment)) delete environment[name];
+					environment.KANBAN_SHARED_VALIDATION_RECEIPTS = "1";
+					environment.KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR = join(runtimeHome, "fixture-receipts");
+					environment.KANBAN_TASK_ID = taskId;
+					environment.KANBAN_TASK_CONVERSATION_SESSION_ID = taskId;
+					const timestamp = Date.now();
+					const card = {
+						createdAt: timestamp,
+						updatedAt: timestamp,
+						prompt: "隔离恢复",
+						baseRef: "main",
+						startInPlanMode: false,
+					};
+					const session = runtimeTaskSessionSummarySchema.parse({
+						taskId,
+						state: "running",
+						agentId: "codex",
+						pid: null,
+						startedAt: timestamp,
+						updatedAt: timestamp,
+						lastOutputAt: null,
+						reviewReason: null,
+						exitCode: null,
+						workspacePath: worktreePath,
+						runtimeSessionIncarnationId: randomUUID(),
+						agentNativeConversationSessionIdentity: {
+							nativeSessionId: randomUUID(),
+							sourceAgentId: "codex",
+							transcriptPath: null,
+							observedAt: timestamp,
+						},
+					});
+					await writeFile(
+						join(registeredWorkspaceDirectory, "board.json"),
+						JSON.stringify({
+							columns: [
+								{ id: "trash", title: "Done", cards: [{ ...card, id: originalRequest.taskId }] },
+								{
+									id: "in_progress",
+									title: "Running",
+									cards: [{ ...card, id: taskId, mainTaskConversationSessionId: taskId }],
+								},
+							],
+						}),
+					);
+					await writeFile(
+						join(registeredWorkspaceDirectory, "sessions.json"),
+						JSON.stringify({ [taskId]: session }),
+					);
+					await writeFile(
+						join(registeredWorkspaceDirectory, "meta.json"),
+						JSON.stringify({ revision: 1, updatedAt: timestamp }),
+					);
+					const request = {
+						...originalRequest,
+						taskId,
+						executionId: randomUUID(),
+						candidateSourceCommit: commit,
+						sourceCheckoutPath: repository.repositoryPath,
+						originatingTaskWorktreePath: worktreePath,
+						recoveryEvidenceCheckoutPath: worktreePath,
+						sourceValidationProfile: "full_before_publication",
+						nonPreservableSessionInterruptionAuthorization: undefined,
+						authorization: { sourceReference: "test:independent", userRequestQuote: "仅授权新隔离执行" },
+					};
+					const file = join(executionDirectory, "request.json");
+					await writeFile(file, JSON.stringify(request));
+					const preparedNext = await invoke("prepare-redeployment", ["--request-file", file]);
+					expect(preparedNext.code, preparedNext.stderr).toBe(0);
+					const observe = async () => {
+						const result = await invoke("observe-redeployment");
+						expect(result.code, result.stderr).toBe(0);
+						return JSON.parse(result.stdout);
+					};
+					expect((await observe()).recoveryEvidenceReady).toBe(false);
+					if (recoverWeb) {
+						const ancestor = repository.createLinkedWorktree({
+							branchName: "web-proof",
+							worktreeDirectoryName: "web-proof",
+							startPoint: repairedCommit,
+						});
+						const webGreen = await writeRecoveryTrain(
+							ancestor.worktreePath,
+							environment,
+							undefined,
+							worktreePath,
+						);
+						expect((await observe()).recoveryEvidenceReady).toBe(true);
+						await recordSharedValidationReceipt({
+							env: environment,
+							repositoryPath: worktreePath,
+							subtreeScope: "full-tree",
+							suiteScope: "web:test",
+							argv: ["npm", "run", "web:test:full"],
+							status: "failed",
+							exitCode: 1,
+							producerKind: "manual-check",
+							startedAtIso: webGreen.startedAtIso,
+							concludedAtIso: webGreen.concludedAtIso,
+							stdoutContent: "同刻红灯",
+							stderrContent: "",
+						});
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						// 公开落地重写了 SHA，列车仍可按相同 Web 指纹明确采用同仓的修复收据。
+						const rewritten = repository
+							.runGit(["commit-tree", webGreen.treeOid, "-m", "同树重写"])
+							.stdout.trim();
+						const rebased = repository.createLinkedWorktree({
+							branchName: "rewritten",
+							worktreeDirectoryName: "rewritten",
+							startPoint: rewritten,
+						});
+						await writeRecoveryTrain(rebased.worktreePath, environment, undefined, worktreePath);
+						const proof = await observe();
+						expect(proof.recoveryEvidenceReady).toBe(true);
+						expectedEvidence = [
+							...(previous?.consumedRecoveryEvidence ?? []),
+							JSON.stringify(["unclassified_failure", "candidate_bootstrap", proof.evidenceSha256]),
+						];
+					} else {
+						await writeRecoveryTrain(worktreePath, environment, new Date(1).toISOString());
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						const green = await writeRecoveryTrain(worktreePath, environment);
+						const ready = await observe();
+						expect(ready.recoveryEvidenceReady, JSON.stringify(ready)).toBe(true);
+						expect(existsSync(join(executionDirectory, "candidate-source-checkout"))).toBe(false);
+						const scope = { workspaceId, workspacePath: repository.repositoryPath };
+						const stops = createTaskConversationSessionOperationStore(
+							join(runtimeHome, "task-conversation-session-operations"),
+						);
+						await stops.recordExplicitStopMarkers(scope, [taskId]);
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						expect(existsSync(join(executionDirectory, "redeployment-revocation.json"))).toBe(false);
+						await stops.clearExplicitStopMarker(scope, taskId);
+						const ownerPath = join(failedDirectory, "source-validation/source-validation-preparation-owner.json");
+						await writeFile(ownerPath, JSON.stringify({ processId: process.pid }), { flag: "wx" });
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await rm(ownerPath);
+						const referencePath = join(failedDirectory, "independent-redeployment-supervisor-reference.json");
+						const referenceBytes = await readFile(referencePath);
+						await writeFile(
+							referencePath,
+							JSON.stringify({
+								...failedReference,
+								launchAttemptCount: 2,
+								previousLaunchNonces: [randomUUID()],
+							}),
+						);
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await writeFile(referencePath, referenceBytes);
+						const records = join(registeredWorkspaceDirectory, "task-command-executions.json");
+						const registration = taskCommandExecutionRecordSchema.parse({
+							...failedReference,
+							workspaceId,
+							taskId: originalRequest.taskId,
+							idempotencyKey: `local-redeployment:${originalRequest.executionId}`,
+							taskIncarnationCreatedAtEpochMs: timestamp,
+							originatingConversationSessionId: originalRequest.taskId,
+							originatingNativeSessionId: randomUUID(),
+							originatingRuntimeSessionIncarnationId: null,
+							worktreeIdentity: { realPath: sourcePath, device: 1, inode: 1, createdAtEpochMs: timestamp },
+							specification: JSON.parse(
+								await readFile(join(failedDirectory, "owned-command-specification.json"), "utf8"),
+							),
+							materialSha256: "f".repeat(64),
+							custodianRuntimeProcessInstanceId: randomUUID(),
+							createdAtEpochMs: timestamp,
+							updatedAtEpochMs: timestamp,
+							launchState: "exited",
+							revokedAtEpochMs: timestamp,
+							revokedLaunchAttemptCount: 1,
+							revokedResultWriteAttemptCount: null,
+							businessDisposition: "agent_review_ready",
+							progress: null,
+							recovery: null,
+							lastRecoveryEvidenceSha256: null,
+							unchangedRecoveryAttemptCount: 0,
+							nextRecoveryAtEpochMs: null,
+							parkOwned: false,
+							logicalResultCount: 1,
+							resultDelivery: null,
+							cancellationObservation: null,
+						});
+						await writeFile(records, JSON.stringify([{ ...registration, launchNonce: randomUUID() }]));
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await writeFile(records, JSON.stringify([registration]));
+						expect(await observe()).toEqual(ready);
+						const priorNonce = randomUUID();
+						const artifactRoot = join(
+							registeredWorkspaceDirectory,
+							"task-command-executions",
+							registration.executionId,
+						);
+						await writeFile(
+							join(artifactRoot, `supervisor-launch-aborted-${priorNonce}.json`),
+							JSON.stringify({
+								launchNonce: priorNonce,
+								phase: "supervisor_spawn_not_invoked",
+							}),
+						);
+						await writeFile(referencePath, JSON.stringify({ ...failedReference, launchNonce: priorNonce }));
+						await writeFile(
+							records,
+							JSON.stringify([{ ...registration, launchAttemptCount: 2, previousLaunchNonces: [priorNonce] }]),
+						);
+						expect(await observe()).toEqual(ready);
+						await rm(referencePath);
+						expect(await observe()).toEqual(ready);
+						await writeFile(referencePath, referenceBytes);
+						const externalLog = join(fixture.fixtureRootDirectoryPath, "copied-standard-result");
+						const oldResult = join(failedDirectory, "owned-command-business-result.json");
+						await rename(oldResult, externalLog);
+						await symlink(externalLog, oldResult);
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await rm(oldResult);
+						await rename(externalLog, oldResult);
+						const sessionsPath = join(registeredWorkspaceDirectory, "sessions.json");
+						const sessions = await readFile(sessionsPath);
+						await writeFile(
+							sessionsPath,
+							JSON.stringify({ [taskId]: { ...session, runtimeSessionIncarnationId: randomUUID() } }),
+						);
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await writeFile(sessionsPath, sessions);
+						const empty = repository.createLinkedWorktree({
+							branchName: "empty-proof",
+							worktreeDirectoryName: "empty-proof",
+							startPoint: originalRequest.candidateSourceCommit,
+						});
+						const workingDirectoryPath = empty.worktreePath;
+						repository.runGit(["commit", "--allow-empty", "-m", "仅更新提交"], { workingDirectoryPath });
+						const emptyCommit = repository.runGit(["rev-parse", "HEAD"], { workingDirectoryPath }).stdout.trim();
+						await writeRecoveryTrain(workingDirectoryPath, environment);
+						const other = fixture.createNonBareRepository({ repositoryDirectoryName: "unrelated" });
+						const unrelated = repository.runGit(["commit-tree", green.treeOid, "-m", "无关根提交"]).stdout.trim();
+						const unrelatedTree = repository.createLinkedWorktree({
+							branchName: "disjoint",
+							worktreeDirectoryName: "disjoint",
+							startPoint: unrelated,
+						});
+						await writeRecoveryTrain(unrelatedTree.worktreePath, environment);
+						const variants = [
+							{ authorization: originalRequest.authorization },
+							{ authorization: originalRequest.nonPreservableSessionInterruptionAuthorization },
+							{
+								nonPreservableSessionInterruptionAuthorization:
+									originalRequest.nonPreservableSessionInterruptionAuthorization,
+							},
+							{ candidateSourceCommit: unrelated, recoveryEvidenceCheckoutPath: unrelatedTree.worktreePath },
+							{ candidateSourceCommit: emptyCommit, recoveryEvidenceCheckoutPath: workingDirectoryPath },
+							{ recoveryEvidenceCheckoutPath: other.repositoryPath },
+							{ recoveryEvidenceCheckoutPath: repository.repositoryPath },
+							{ sourceValidationProfile: "fast_then_background" },
+							{ runtimeIdentity: { ...request.runtimeIdentity, runtimeHost: "localhost" } },
+						];
+						const nextDirectory = executionDirectory;
+						for (const variant of variants) {
+							executionDirectory = join(fixture.fixtureRootDirectoryPath, randomUUID());
+							await writeFile(file, JSON.stringify({ ...request, ...variant, executionId: randomUUID() }));
+							const result = await invoke("prepare-redeployment", ["--request-file", file]);
+							expect(result.code, result.stderr).toBe(0);
+							expect((await observe()).recoveryEvidenceReady, JSON.stringify(variant)).toBe(false);
+						}
+						executionDirectory = nextDirectory;
+						await writeFile(file, JSON.stringify(request));
+						const latestGreen = await writeRecoveryTrain(worktreePath, environment);
+						expect(await observe()).toEqual(ready);
+						const origin = fixture.createBareRepository({ repositoryDirectoryName: "isolated-public.git" });
+						repository.runGit(["remote", "add", "origin", origin.repositoryPath]);
+						repository.runGit(["push", "origin", originalRequest.candidateSourceCommit + ":refs/heads/main"]);
+						await enablePublicFirst(
+							repository.repositoryPath,
+							(await publicDestination(repository.repositoryPath)).fingerprint,
+						);
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						repository.runGit(["push", "origin", "HEAD:refs/heads/main"]);
+						const refreshed = await invoke("prepare-redeployment", ["--request-file", file]);
+						expect(refreshed.code, refreshed.stderr).toBe(0);
+						await writeFile(latestGreen.stdoutPath, "篡改");
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await writeFile(latestGreen.stdoutPath, "隔离列车");
+						expect(await observe()).toEqual(ready);
+						const reportPath = join(
+							failedDirectory,
+							"source-validation/source-validation-evidence-reuse-report.json",
+						);
+						const report = await readFile(reportPath, "utf8");
+						const failed = JSON.parse(report).sourceValidationCheckResults.at(-1);
+						expect(failed.name).toBe("runtime-tests");
+						for (const [path, invalid] of [
+							[failed.stderrPath, "篡改"],
+							[failed.nativeSupervisionPath, "{}"],
+							[reportPath, report.replace(failed.launchToken, randomUUID())],
+							[revoked, revocation.replace("explicit_redeployment_cancel", "persistent_explicit_session_stop")],
+						]) {
+							const saved = await readFile(path);
+							await writeFile(path, invalid);
+							expect((await observe()).recoveryEvidenceReady, path).toBe(false);
+							await writeFile(path, saved);
+						}
+						const publication = join(failedDirectory, "publication-runtime-baseline.json");
+						await writeFile(publication, "{}");
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await rm(publication);
+						const manual = (status: "passed" | "failed") =>
+							recordSharedValidationReceipt({
+								repositoryPath: worktreePath,
+								env: environment,
+								subtreeScope: "full-tree",
+								suiteScope: "root-tests",
+								argv: ["npm", "run", "test"],
+								status,
+								exitCode: status === "passed" ? 0 : 1,
+								producerKind: "manual-check",
+								startedAtIso: new Date().toISOString(),
+								concludedAtIso: new Date().toISOString(),
+								stdoutContent: "独立检查",
+								stderrContent: "",
+							});
+						await manual("passed");
+						expect(await observe()).toEqual(ready);
+						await manual("failed");
+						await manual("passed");
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						await writeRecoveryTrain(worktreePath, environment);
+						expect(await observe()).toEqual(ready);
+						expect(await readLocalDeploymentTargetStageRecoveryBudget(request, "candidate_bootstrap")).toEqual(
+							previous,
+						);
+						const next = await invoke("run-redeployment");
+						expect(next.code, next.stdout + next.stderr).toBe(2);
+						expect(JSON.parse(next.stdout)).toMatchObject({
+							disposition: "agent_review_ready",
+							error: expect.stringContaining("源码验证真实失败"),
+						});
+						const budget = await readLocalDeploymentTargetStageRecoveryBudget(request, "candidate_bootstrap");
+						expect(budget?.attempts).toHaveLength(2);
+						expect(budget?.attempts.at(-1)?.recoveryEvidenceSha256).toBe(ready.evidenceSha256);
+						expect(budget?.blockingFailure?.originalErrorReference).toContain(executionDirectory);
+						const permitPath = join(executionDirectory, "interruption.json");
+						await writeFile(
+							permitPath,
+							JSON.stringify(originalRequest.nonPreservableSessionInterruptionAuthorization),
+						);
+						const rejected = await invoke("authorize-redeployment-session-interruption", [
+							"--authorization-file",
+							permitPath,
+						]);
+						expect(rejected.code).not.toBe(0);
+						expect(rejected.stderr + rejected.stdout).toContain("不能复用已撤销部署的授权来源");
+						await writeFile(
+							permitPath,
+							JSON.stringify({ sourceReference: "test:new-permission", userRequestQuote: "仅授权新隔离会话" }),
+						);
+						expect(
+							(await invoke("authorize-redeployment-session-interruption", ["--authorization-file", permitPath]))
+								.code,
+						).toBe(0);
+						const newReport = JSON.parse(
+							await readFile(
+								join(executionDirectory, "source-validation/source-validation-evidence-reuse-report.json"),
+								"utf8",
+							),
+						);
+						expect(newReport.sourceValidationCheckResults.at(-1)).toMatchObject({
+							name: "web-tests",
+							decision: "quality_validation_failed",
+						});
+						expect((await observe()).recoveryEvidenceReady).toBe(false);
+						expect(await readFile(revoked, "utf8")).toBe(revocation);
+						expect(await readFile(join(failedDirectory, "owned-command-business-result.json"), "utf8")).toBe(
+							failedResult,
+						);
+						expect(await readFile(publishedCli, "utf8")).toBe("旧版隔离入口");
+						return;
+					}
+				} else {
+					executionDirectory = join(fixture.fixtureRootDirectoryPath, "repaired-deployment-artifacts");
+					await mkdir(executionDirectory);
+					const repairedRequestFile = join(executionDirectory, "request.json");
+					await writeFile(
+						repairedRequestFile,
+						JSON.stringify({ ...originalRequest, executionId: randomUUID(), candidateSourceCommit: commit }),
+					);
+					const repairedPreparation = await invoke("prepare-redeployment", [
+						"--request-file",
+						repairedRequestFile,
+						"--repair-of-execution-directory",
+						failedDirectory,
+						"--deployment-branch",
+						repairBranch,
+					]);
+					expect(repairedPreparation.code, repairedPreparation.stdout + repairedPreparation.stderr).toBe(0);
+					expect(JSON.parse(repairedPreparation.stdout).repairContinuation.repairAttemptNumber).toBe(1);
+					expect(await readFile(join(failedDirectory, "owned-command-business-result.json"), "utf8")).toBe(
+						failedResult,
+					);
+				}
 			}
 			if (!repairAfterQualityFailure) {
 				const previousCli = join(repository.repositoryPath, "dist/cli.js");
@@ -547,7 +993,9 @@ process.stdout.write(receipt);
 					{ timeout: 10_000 },
 				);
 			}
-			const executed = await invoke("start-redeployment");
+			const executed = recoverWeb
+				? await invoke("redeploy", ["--request-file", join(executionDirectory, "request.json")])
+				: await invoke("start-redeployment");
 			expect(executed.code, executed.stdout + executed.stderr).toBe(0);
 			if (!repairAfterQualityFailure) {
 				const continuityPath = join(executionDirectory, "session-continuity-preflight.json");
@@ -747,6 +1195,13 @@ process.stdout.write(receipt);
 					).toBe("succeeded"),
 				{ timeout: 100_000, interval: 200 },
 			);
+			if (recoverWeb) {
+				const recovered = JSON.parse(await readFile(join(executionDirectory, "request.json"), "utf8"));
+				const budget = await readLocalDeploymentTargetStageRecoveryBudget(recovered, "candidate_bootstrap");
+				expect(budget?.attempts).toHaveLength(2);
+				expect(budget?.blockingFailure).toBeNull();
+				expect(budget?.consumedRecoveryEvidence).toEqual(expectedEvidence);
+			}
 			expect(await realpath(globalCliLink)).toBe(await realpath(publishedCli));
 			expect(await readFile(join(executionDirectory, "fixture-probes"), "utf8")).toContain(
 				"dependencies\nbrowser\ndependencies\nbrowser\n",
@@ -921,9 +1376,10 @@ process.stdout.write(receipt);
 					? await readProcessIdentity(fixtureRuntime.runtimeProcessId)
 					: null;
 			if (listeningProcess?.startAndCommand.includes(fixture.fixtureRootDirectoryPath))
-				await fetch(`${runtimeUrl}/fixture-shutdown`, { method: "POST", signal: AbortSignal.timeout(1_000) }).catch(
-					() => undefined,
-				);
+				await fetch(`${runtimeUrl}/fixture-shutdown`, {
+					method: "POST",
+					signal: AbortSignal.timeout(1_000),
+				}).catch(() => undefined);
 			isolatedTestOwnedTmuxServer.cleanup();
 			await children.sigkillEveryStillRunningChildProcessAndWaitForExit();
 			if (listeningProcess)
@@ -962,3 +1418,65 @@ process.stdout.write(receipt);
 		}
 	});
 });
+
+async function writeRecoveryTrain(
+	repositoryPath: string,
+	env: NodeJS.ProcessEnv,
+	timestamp = new Date().toISOString(),
+	reusedWebTarget?: string,
+) {
+	const suite = reusedWebTarget ? "web:test" : "root-tests";
+	const runId = randomUUID();
+	const { receipt, receiptPath } = await recordSharedValidationReceipt({
+		env,
+		repositoryPath,
+		subtreeScope: reusedWebTarget ? "web-ui-subtree" : "full-tree",
+		suiteScope: suite,
+		argv: ["npm", "run", reusedWebTarget ? "web:test:full" : "test:full"],
+		status: "passed",
+		exitCode: 0,
+		producerKind: "mainline-test-train",
+		producerRunId: runId,
+		startedAtIso: timestamp,
+		concludedAtIso: timestamp,
+		stdoutContent: "隔离列车",
+		stderrContent: "",
+	});
+	const root = computeValidationRuntimeEnvironment(repositoryPath, { dependencyScope: "root" });
+	const { gitCommonDirectory, startedAtIso, concludedAtIso } = receipt;
+	const { commitSha, treeOid } = reusedWebTarget
+		? captureCleanCandidateTreeSnapshot(reusedWebTarget, "HEAD", env)
+		: receipt;
+	await writeMainlineTrainRunRecord({
+		gitCommonDirectory,
+		env,
+		record: {
+			schemaVersion: 1,
+			runId,
+			gitCommonDirectory,
+			baseRef: "main",
+			platformKey: root.platformKey,
+			environmentKeySha256: root.environmentKeySha256,
+			status: "passed",
+			startedAtIso,
+			concludedAtIso,
+			targetCommitSha: commitSha,
+			targetTreeOid: treeOid,
+			previousWatermarkCommitSha: null,
+			batchedCommitShas: [commitSha],
+			stages: mainlineTrainStageNameSchema.options.map((stage) => ({
+				stage,
+				status: stage === suite && reusedWebTarget ? "reused" : "passed",
+				durationMs: 0,
+				exitCode: 0,
+				receiptPath: stage === suite ? receiptPath : null,
+				failingTestFiles: [],
+				errorSummary: null,
+			})),
+			receiptPaths: { [suite]: receiptPath },
+			failingTestFiles: [],
+			triageReportPath: null,
+		},
+	});
+	return receipt;
+}

@@ -17,8 +17,7 @@ import * as planner from "../../../src/mainline-test-train/handback-plan";
 import * as tracking from "../../../src/mainline-test-train/handback-tracking";
 import { assessHandback, prepareHandbackRecheck } from "../../../src/mainline-test-train/handback-validation";
 import * as supervision from "../../../src/mainline-test-train/train-supervision";
-import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
-import { fixture, withTrain } from "./handback-fixture";
+import { createHandbackWorkspace, fixture, withTrain } from "./handback-fixture";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -49,15 +48,8 @@ async function setup(
 		| "reporter"
 		| "alternate-node" = "candidate",
 ) {
-	const ws = createIsolatedGitTestWorkspaceFixture();
-	vi.stubEnv("HOME", ws.isolatedHomeDirectoryPath);
-	vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", join(ws.fixtureRootDirectoryPath, "ledger"));
-	if (!kind.startsWith("local"))
-		vi.stubEnv("KANBAN_MAINLINE_TEST_TRAIN_STATE_DIR", join(ws.fixtureRootDirectoryPath, "train"));
-	else {
-		vi.stubEnv("KANBAN_MAINLINE_TEST_TRAIN_STATE_DIR", undefined);
-		vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", undefined);
-	}
+	const local = kind.startsWith("local");
+	const { ws } = createHandbackWorkspace();
 	const repo = ws.createNonBareRepository({ repositoryDirectoryName: "repo", initialBranchName: "main" });
 	const origin = ws.createBareRepository({ repositoryDirectoryName: "origin.git" });
 	const privateRepo =
@@ -78,7 +70,6 @@ async function setup(
 		write(join(root, "src/policy.ts"), 'export {a} from "./example";');
 		write(join(root, "src/example.ts"), "export const a=2;");
 	}
-	const local = kind.startsWith("local");
 	const base = commit("base");
 	git("remote", "add", "origin", origin.repositoryPath);
 	git("push", "origin", "main");

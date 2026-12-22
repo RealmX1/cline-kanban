@@ -1,4 +1,6 @@
-import type { ConversationService, DraftHistory } from "@chief-conversation";
+import type { ConversationInput, DraftHistory } from "@chief-conversation";
+import type { RuntimeAppRouter } from "@runtime-trpc";
+import type { inferRouterOutputs } from "@trpc/server";
 import {
 	ArrowUp,
 	BookOpenText,
@@ -12,38 +14,88 @@ import {
 	Square,
 	X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../components/ui/cn";
 
 type HostingStatus = { host: string; change: string; targets: { board: string; ready: boolean; recovery?: string }[] };
-type Snapshot = Awaited<ReturnType<ConversationService["snapshot"]>> & { hosting?: HostingStatus | null };
+export type Snapshot = NonNullable<inferRouterOutputs<RuntimeAppRouter>["chiefConversation"]["snapshot"]> & {
+	hosting?: HostingStatus | null;
+	generation?: string;
+};
 interface QuoteResult {
 	id: string;
 	text: string;
 	at: string | null;
 	source: string;
 }
-type Pending = {
-	replyTo?: string;
-	fresh?: boolean;
-	draftHistory?: DraftHistory;
-	inputId: string;
-	text: string;
-	inputEvidence: "typed" | "pasted" | "template" | "mixed" | "ime" | "unknown";
+type Pending = ConversationInput;
+export type ConversationReference = Pick<Pending, "inputId" | "itemRef" | "conflictRef">;
+type Subject = Omit<ConversationReference, "inputId">;
+export type ReferenceProps = {
+	subject?: Subject | null;
+	renderReference?: (reference: ConversationReference) => ReactNode;
+	restoreInputId?: string | null;
 };
-const movingDraftKey = "chief-preview-moving-draft";
-const pendingKey = "chief-preview-pending";
-class RejectedInput extends Error {}
-const legacyKey = "chief-preview-draft";
-const draftKey = "chief-preview-draft-v2";
+export interface ConversationTransport {
+	snapshot: (inputId?: string) => Promise<Snapshot | null>;
+	wait: (after: string, signal: AbortSignal) => Promise<string | null>;
+	send: (input: Pending) => Promise<Snapshot | null>;
+	stop: (inputId: string, turnId?: string) => Promise<Snapshot | null>;
+}
+export class RejectedInput extends Error {}
+export class BrowserAccessLost extends Error {}
+export class StaleReference extends RejectedInput {}
+const previewKeys = {
+	movingDraftKey: "chief-preview-moving-draft",
+	pendingKey: "chief-preview-pending",
+	legacyKey: "chief-preview-draft",
+	draftKey: "chief-preview-draft-v2",
+	replyKey: "chief-preview-reply",
+};
+const embeddedKeys = {
+	movingDraftKey: "chief-embedded-moving",
+	pendingKey: "chief-embedded-pending",
+	legacyKey: "chief-embedded-draft",
+	draftKey: "chief-embedded-draft-v2",
+	replyKey: "chief-embedded-reply",
+};
+const referenceKey = "chief-embedded-subject";
+function selectedSubject() {
+	try {
+		const data = JSON.parse(sessionStorage.getItem(referenceKey) ?? "null") as Subject | null;
+		if (data && !!data.itemRef !== !!data.conflictRef) return data;
+	} catch {
+		/* 失效记录不拼到下一次发送 */
+	}
+	return null;
+}
+function sameSubject(a: Subject, b?: Subject | null) {
+	if (a.itemRef && b?.itemRef)
+		return (
+			a.itemRef.itemId === b.itemRef.itemId &&
+			a.itemRef.revision === b.itemRef.revision &&
+			a.itemRef.questionId === b.itemRef.questionId &&
+			a.itemRef.occurrenceId === b.itemRef.occurrenceId
+		);
+	return (
+		!!a.conflictRef &&
+		a.conflictRef.conflictId === b?.conflictRef?.conflictId &&
+		a.conflictRef.revision === b.conflictRef.revision &&
+		a.conflictRef.partId === b.conflictRef.partId
+	);
+}
 type Draft = { text: string; history?: DraftHistory; usedIme?: boolean };
 
 function emptyDraft(): Draft {
 	return { text: "", history: { edits: 0, pasted: false, dropped: false, programmatic: false } };
 }
 
-function readDraft(): Draft {
-	for (const store of [sessionStorage, localStorage]) {
+function draftStores(keys: typeof previewKeys) {
+	return keys === previewKeys ? [sessionStorage, localStorage] : [sessionStorage];
+}
+function readDraft(keys: typeof previewKeys): Draft {
+	const { draftKey, legacyKey } = keys;
+	for (const store of draftStores(keys)) {
 		const raw = store.getItem(draftKey);
 		if (raw) {
 			try {
@@ -76,9 +128,10 @@ function readDraft(): Draft {
 	return emptyDraft();
 }
 
-function saveDraft(draft: Draft) {
+function saveDraft(draft: Draft, keys: typeof previewKeys) {
+	const { draftKey, legacyKey } = keys;
 	const raw = JSON.stringify(draft);
-	for (const store of [sessionStorage, localStorage]) {
+	for (const store of draftStores(keys)) {
 		store.setItem(draftKey, raw);
 		store.removeItem(legacyKey);
 	}
@@ -496,21 +549,41 @@ function CardDialog({
 	);
 }
 
-export function ConversationPanel() {
+function scrollPosition(el: HTMLElement) {
+	return { top: el.scrollTop, height: el.scrollHeight, viewport: el.clientHeight };
+}
+
+export function ConversationPanel({
+	embedded,
+	renderReference,
+	subject,
+	restoreInputId,
+}: ReferenceProps & { embedded?: ConversationTransport } = {}) {
+	const keys = embedded ? embeddedKeys : previewKeys;
+	const { draftKey, legacyKey, replyKey, movingDraftKey, pendingKey } = keys;
+	const [linked, setLinked] = useState(() => (embedded ? selectedSubject() : null));
+	const attach = useCallback(
+		(next: Subject | null) => {
+			if (!embedded) return;
+			if (next) sessionStorage.setItem(referenceKey, JSON.stringify(next));
+			else sessionStorage.removeItem(referenceKey);
+			setLinked(next);
+		},
+		[embedded],
+	);
+	const [unavailable, setUnavailable] = useState(false);
 	const [state, setState] = useState<Snapshot>();
 	const [selected, setSelected] = useState<string>();
-	const [replyTo, setReplyTo] = useState<string | undefined>(
-		() => sessionStorage.getItem("chief-preview-reply") ?? undefined,
-	);
+	const [replyTo, setReplyTo] = useState<string | undefined>(() => sessionStorage.getItem(replyKey) ?? undefined);
 	const fresh = replyTo === "new";
 	useEffect(() => {
-		if (replyTo) sessionStorage.setItem("chief-preview-reply", replyTo);
-		else sessionStorage.removeItem("chief-preview-reply");
-	}, [replyTo]);
+		if (replyTo) sessionStorage.setItem(replyKey, replyTo);
+		else sessionStorage.removeItem(replyKey);
+	}, [replyTo, replyKey]);
 	const selectedMessage = state?.messages.find((m) => m.inputId === selected);
 	const activeTopics = state?.messages.filter((m) => m.topic?.active && m.inputId === m.topic.id && !m.handoff) ?? [];
 	const reply = activeTopics.find((m) => m.inputId === replyTo);
-	const cards = state?.messages.filter((m) => m.handoff) ?? [];
+	const cards = embedded ? [] : (state?.messages.filter((m) => m.handoff) ?? []);
 	async function transferCard(brief: Record<string, string> | undefined, take: boolean) {
 		if (!state || !selectedMessage || !state.hosting || ime.current || unconfirmed || posting)
 			throw new RejectedInput("请先核对输入状态");
@@ -556,7 +629,7 @@ export function ConversationPanel() {
 	const [notFound, setNotFound] = useState(false);
 	const [online, setOnline] = useState(false);
 	const [open, setOpen] = useState(false);
-	const [draft, setDraft] = useState(readDraft);
+	const [draft, setDraft] = useState(() => readDraft(keys));
 	const { text } = draft;
 	const [unconfirmed, setUnconfirmed] = useState(() => sessionStorage.getItem(pendingKey));
 	const [posting, setPosting] = useState(false);
@@ -564,42 +637,63 @@ export function ConversationPanel() {
 	const currentDraft = useRef(draft);
 	const transfer = useRef<{ kind: Transfer } | null>(null);
 	const ime = useRef(false);
+	const compositionEnded = useRef(false);
+	const endTimer = useRef<number | undefined>(undefined);
+	useEffect(() => () => window.clearTimeout(endTimer.current), []);
 	const bottom = useRef<HTMLDivElement>(null);
 	const field = useRef<HTMLTextAreaElement>(null);
 	const serial = useRef(0);
 	const inFlight = useRef(false);
-	const confirmDraft = useCallback((sent: string) => {
-		sessionStorage.removeItem(pendingKey);
-		setUnconfirmed(null);
-		if (currentDraft.current.text !== sent) return;
-		for (const store of [sessionStorage, localStorage]) {
-			const raw = store.getItem(draftKey);
-			if (raw) {
-				try {
-					if (JSON.parse(raw)?.text === sent) store.removeItem(draftKey);
-				} catch {
-					/* 保留读不出的另一份草稿。 */
+	const following = useRef(true);
+	const confirmDraft = useCallback(
+		(sent: string, expected?: string) => {
+			if (expected && sessionStorage.getItem(pendingKey) !== expected) return;
+			if (expected) following.current = true;
+			sessionStorage.removeItem(pendingKey);
+			setUnconfirmed(null);
+			attach(null);
+			if (currentDraft.current.text !== sent) return;
+			for (const store of draftStores(keys)) {
+				const raw = store.getItem(draftKey);
+				if (raw) {
+					try {
+						if (JSON.parse(raw)?.text === sent) store.removeItem(draftKey);
+					} catch {
+						/* 保留读不出的另一份草稿。 */
+					}
 				}
+				if (store.getItem(legacyKey) === sent) store.removeItem(legacyKey);
 			}
-			if (store.getItem(legacyKey) === sent) store.removeItem(legacyKey);
-		}
-		transfer.current = null;
-		ime.current = false;
-		currentDraft.current = emptyDraft();
-		setDraft(currentDraft.current);
-	}, []);
+			transfer.current = null;
+			ime.current = false;
+			currentDraft.current = emptyDraft();
+			setDraft(currentDraft.current);
+		},
+		[attach, keys, draftKey, legacyKey, pendingKey],
+	);
 	const refresh = useCallback(async () => {
 		const generation = ++serial.current;
 		try {
 			const expected = sessionStorage.getItem(pendingKey);
-			const data = await request<Snapshot>({ action: "snapshot", inputId: expected ?? undefined });
+			const data = embedded
+				? await embedded.snapshot(expected ?? undefined)
+				: await request<Snapshot>({ action: "snapshot", inputId: expected ?? undefined });
+			if (!data) {
+				if (generation === serial.current) {
+					setOnline(false);
+					setUnavailable(true);
+					setState(undefined);
+					setNotFound(false);
+				}
+				return null;
+			}
 			if (generation === serial.current) {
 				const prior = sessionStorage.getItem(pendingKey);
 				setNotFound(!inFlight.current && !!prior && expected === prior && data.inputStatus === "not_found");
 				const accepted = prior ? data.messages.find((m) => m.inputId === prior) : undefined;
 				if (accepted) {
 					setReplyTo(undefined);
-					confirmDraft(accepted.text);
+					confirmDraft(accepted.text, accepted.inputId);
 					setError("");
 				}
 				const moved = sessionStorage.getItem(movingDraftKey);
@@ -615,16 +709,103 @@ export function ConversationPanel() {
 					}
 				}
 				setState(data);
+				setExpired(false);
+				setUnavailable(false);
 				setOnline(true);
 			}
-		} catch {
+			return data.generation;
+		} catch (cause) {
 			if (generation === serial.current) {
 				setOnline(false);
 				setNotFound(false);
+				if (cause instanceof BrowserAccessLost) {
+					setState(undefined);
+					setExpired(true);
+					return null;
+				}
 			}
 		}
-	}, [confirmDraft]);
+	}, [confirmDraft, embedded, pendingKey, movingDraftKey]);
 	useEffect(() => {
+		if (embedded) {
+			let timer: number | undefined;
+			let retry = 600;
+			let pending: AbortController | undefined;
+			let stopped = false;
+			const schedule = (delay: number) => {
+				if (stopped) return;
+				window.clearTimeout(timer);
+				timer = window.setTimeout(() => void follow(), delay);
+			};
+			async function follow() {
+				if (!embedded || stopped || document.hidden) return;
+				const controller = new AbortController();
+				pending?.abort();
+				pending = controller;
+				const after = await refresh();
+				if (controller.signal.aborted) return;
+				if (after === null) return;
+				if (after) {
+					try {
+						// 长请求超时原号续等；只在变更、重启、重连或重新可见时重取快照。
+						while (!controller.signal.aborted && !document.hidden) {
+							const changed = await embedded.wait(after, controller.signal);
+							if (controller.signal.aborted) return;
+							retry = 600;
+							if (changed !== after) {
+								schedule(0);
+								return;
+							}
+						}
+						return;
+					} catch (cause) {
+						if (controller.signal.aborted) return;
+						setOnline(false);
+						setNotFound(false);
+						if (cause instanceof BrowserAccessLost) {
+							setState(undefined);
+							setExpired(true);
+							schedule(retry);
+							return;
+						}
+					}
+				}
+				schedule(retry);
+				retry = Math.min(15000, retry * 2);
+			}
+			const resume = () => {
+				if (!document.hidden) schedule(0);
+				else {
+					++serial.current;
+					pending?.abort();
+				}
+			};
+			const offline = () => {
+				pending?.abort();
+				++serial.current;
+				setOnline(false);
+				setNotFound(false);
+				schedule(retry);
+			};
+			const show = (event: PageTransitionEvent) => {
+				if (event.persisted) resume();
+			};
+			window.addEventListener("pageshow", show);
+			window.addEventListener("online", resume);
+			window.addEventListener("offline", offline);
+			document.addEventListener("visibilitychange", resume);
+			void follow();
+			return () => {
+				stopped = true;
+				++serial.current;
+				pending?.abort();
+				window.clearTimeout(timer);
+				window.removeEventListener("pageshow", show);
+				window.removeEventListener("online", resume);
+				window.removeEventListener("offline", offline);
+				document.removeEventListener("visibilitychange", resume);
+			};
+		}
 		const events = new EventSource("/events");
 		events.onmessage = () => void refresh();
 		events.onerror = () => {
@@ -634,12 +815,69 @@ export function ConversationPanel() {
 			if (events.readyState === EventSource.CLOSED) setExpired(true);
 		};
 		return () => events.close();
-	}, [refresh]);
+	}, [refresh, embedded]);
 	const current = state?.messages.at(-1);
 	const busy = current?.inputStatus === "received" || current?.inputStatus === "running";
-	useEffect(() => {
-		if (state?.cursor) bottom.current?.scrollIntoView({ block: "end" });
-	}, [state?.cursor]);
+	const restored = useRef<string | null>(null);
+	const list = useRef<HTMLDivElement>(null);
+	const content = useRef<HTMLDivElement>(null);
+	const hidden = useRef(false);
+	const lastPosition = useRef<ReturnType<typeof scrollPosition> | null>(null);
+	// 历史定位只保留到下一条输入，用户主动翻阅则按实际位置跟随。
+	const resumeAfter = useRef<string | undefined>(undefined);
+	useLayoutEffect(() => {
+		if (!restoreInputId) restored.current = null;
+		const region = list.current;
+		const messages = content.current;
+		if (!region || !messages || !state?.cursor) return;
+		if (!embedded) {
+			bottom.current?.scrollIntoView({ block: "end" });
+			return;
+		}
+		const inputId = current?.inputId;
+		const sync = () => {
+			// 抽屉隐藏时无法定位或滚动。等尺寸恢复后再处理同一份快照。
+			if (!region.clientHeight && typeof ResizeObserver !== "undefined") {
+				hidden.current = true;
+				return;
+			}
+			const reopened = hidden.current;
+			hidden.current = false;
+			if (restoreInputId && restored.current !== restoreInputId) {
+				const match = Array.from(region.querySelectorAll<HTMLElement>("article[data-input]")).find(
+					(a) => a.dataset.input === restoreInputId,
+				);
+				if (match) {
+					match.scrollIntoView({ block: "nearest", behavior: "instant" });
+					const position = scrollPosition(region);
+					lastPosition.current = position;
+					following.current =
+						restoreInputId === inputId && position.height - position.viewport - position.top < 32;
+					resumeAfter.current = following.current ? undefined : inputId;
+					match.focus({ preventScroll: true });
+					restored.current = restoreInputId;
+					return;
+				}
+			}
+			if (resumeAfter.current && inputId && inputId !== resumeAfter.current) {
+				resumeAfter.current = undefined;
+				following.current = true;
+			}
+			if (following.current || (!resumeAfter.current && region.scrollHeight <= region.clientHeight)) {
+				following.current = true;
+				region.scrollTop = region.scrollHeight;
+			} else if (reopened && lastPosition.current) {
+				region.scrollTop = lastPosition.current.top;
+			}
+			lastPosition.current = scrollPosition(region);
+		};
+		sync();
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(sync);
+		observer.observe(region);
+		observer.observe(messages);
+		return () => observer.disconnect();
+	}, [state?.cursor, current?.inputId, restoreInputId, embedded]);
 	function markTransfer(kind: Transfer, data: DataTransfer | undefined) {
 		if (
 			posting ||
@@ -661,7 +899,7 @@ export function ConversationPanel() {
 		const next = updateDraft(currentDraft.current, value, inputType, transfer.current?.kind);
 		transfer.current = null;
 		currentDraft.current = next;
-		saveDraft(next);
+		saveDraft(next, keys);
 		setDraft(next);
 	}
 	async function send() {
@@ -681,6 +919,11 @@ export function ConversationPanel() {
 			return;
 		const input: Pending = {
 			inputId: crypto.randomUUID(),
+			...(linked?.itemRef
+				? { itemRef: linked.itemRef }
+				: linked?.conflictRef
+					? { conflictRef: linked.conflictRef }
+					: {}),
 			text: draftToSend.text,
 			...(fresh ? { fresh: true } : reply ? { replyTo: reply.inputId } : {}),
 			inputEvidence: inputSource(draftToSend),
@@ -693,17 +936,22 @@ export function ConversationPanel() {
 		sessionStorage.setItem(pendingKey, input.inputId);
 		setUnconfirmed(input.inputId);
 		try {
-			await request<Snapshot>({ action: "send", input });
-			setReplyTo(undefined);
-			confirmDraft(input.text);
+			const accepted = embedded ? await embedded.send(input) : await request<Snapshot>({ action: "send", input });
+			if (embedded && !accepted?.messages.some((m) => m.inputId === input.inputId)) throw new Error("未确认接收");
+			if (sessionStorage.getItem(pendingKey) === input.inputId) setReplyTo(undefined);
+			confirmDraft(input.text, input.inputId);
 		} catch (reason) {
-			const result = await request<Snapshot>({ action: "snapshot", inputId: input.inputId }).catch(() => null);
+			const result = await (embedded
+				? embedded.snapshot(input.inputId)
+				: request<Snapshot>({ action: "snapshot", inputId: input.inputId })
+			).catch(() => null);
 			if (result?.messages.some((m) => m.inputId === input.inputId)) {
-				setReplyTo(undefined);
-				confirmDraft(input.text);
-			} else if (reason instanceof RejectedInput) {
+				if (sessionStorage.getItem(pendingKey) === input.inputId) setReplyTo(undefined);
+				confirmDraft(input.text, input.inputId);
+			} else if (reason instanceof RejectedInput && sessionStorage.getItem(pendingKey) === input.inputId) {
 				sessionStorage.removeItem(pendingKey);
 				setUnconfirmed(null);
+				if (reason instanceof StaleReference) attach(null);
 				setError(reason.message);
 			}
 		} finally {
@@ -716,8 +964,10 @@ export function ConversationPanel() {
 	async function stop() {
 		if (!current) return;
 		try {
-			const after = await request<Snapshot>({ action: "stop", inputId: current.inputId, turnId: current.turnId });
-			if (!["interrupted", "interrupted_before_start", "completed"].includes(after.inputStatus))
+			const after = embedded
+				? await embedded.stop(current.inputId, current.turnId)
+				: await request<Snapshot>({ action: "stop", inputId: current.inputId, turnId: current.turnId });
+			if (!after || !["interrupted", "interrupted_before_start", "completed"].includes(after.inputStatus))
 				setError("未确认停止，请核对本轮结果");
 		} catch {
 			setError("停止请求未确认，请核对当前回合");
@@ -725,9 +975,15 @@ export function ConversationPanel() {
 		void refresh();
 	}
 	return (
-		<div className="relative flex h-dvh overflow-hidden bg-surface-0 text-text-primary">
+		<div
+			className={cn(
+				"relative flex overflow-hidden bg-surface-0 text-text-primary",
+				embedded ? "h-full min-h-0 w-full min-w-0" : "h-dvh",
+			)}
+			data-testid={embedded ? "embedded-conversation" : undefined}
+		>
 			<main className="mx-auto flex min-w-0 flex-1 flex-col">
-				{state && selectedMessage && (
+				{!embedded && state && selectedMessage && (
 					<CardDialog
 						key={selectedMessage.inputId}
 						message={selectedMessage}
@@ -737,23 +993,59 @@ export function ConversationPanel() {
 						submit={transferCard}
 					/>
 				)}
-				<header className="flex h-16 shrink-0 items-center gap-2 border-b border-border px-3 sm:gap-3 sm:px-8">
+				<header
+					className={cn(
+						"flex shrink-0 items-center gap-2 border-b border-border px-3",
+						embedded ? "h-9 min-[1100px]:h-12" : "h-16 sm:gap-3 sm:px-8",
+					)}
+				>
 					<Orbit className="text-orange-300" strokeWidth={1.6} size={23} />
-					<h1 className="font-semibold tracking-tight">Chief of Staff</h1>
-					<span className="hidden rounded-full border border-border-bright px-2.5 py-1 text-xs text-text-secondary sm:inline">
-						隔离体验
-					</span>
-					{state?.hosting && <HostSelector status={state.hosting} refresh={refresh} />}
+					<h2 className="text-sm font-semibold tracking-tight">
+						{embedded ? (
+							<>
+								<span className="hidden min-[1100px]:inline">助理对话</span>
+								<span className="min-[1100px]:hidden">主聊</span>
+							</>
+						) : (
+							"Chief of Staff"
+						)}
+					</h2>
+					{!embedded && (
+						<span className="hidden rounded-full border border-border-bright px-2.5 py-1 text-xs text-text-secondary sm:inline">
+							隔离体验
+						</span>
+					)}
+					{state?.hosting && (
+						<HostSelector
+							status={state.hosting}
+							refresh={async () => {
+								await refresh();
+							}}
+						/>
+					)}
 					<span className="ml-auto flex items-center gap-1.5 text-xs text-text-secondary">
 						<span
 							className={online ? "size-1.5 rounded-full bg-emerald-300" : "size-1.5 rounded-full bg-orange-300"}
 						/>
-						{online ? "已连接" : "重连中"}
+						{unavailable ? "未接入" : online ? "已连接" : "重连中"}
 					</span>
-					<button type="button" className="p-1 lg:hidden" aria-label="查看开场记录" onClick={() => setOpen(true)}>
-						<BookOpenText size={20} />
-					</button>
+					{!embedded && (
+						<button
+							type="button"
+							className="p-1 lg:hidden"
+							aria-label="查看开场记录"
+							onClick={() => setOpen(true)}
+						>
+							<BookOpenText size={20} />
+						</button>
+					)}
 				</header>
+				{embedded && state && ((!state.writable && !busy) || state.gaps.length > 0) && (
+					<p role="status" className="px-3 py-2 text-xs text-orange-200">
+						{!state.writable && !busy && "对话已暂停写入。"}
+						{state.gaps.join("。")}
+					</p>
+				)}
 				{state?.hosting === null ? (
 					<p role="alert" className="px-4 py-2 text-xs text-orange-200">
 						主持权无法核对，暂停写入
@@ -769,9 +1061,42 @@ export function ConversationPanel() {
 						</p>
 					)
 				)}
-				<div className="min-h-0 flex-1 overflow-y-auto px-5">
-					<div className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
-						{!state?.messages.length && (
+				<div
+					ref={list}
+					onScroll={(e) => {
+						const position = scrollPosition(e.currentTarget);
+						if (!position.viewport || hidden.current) return;
+						const prior = lastPosition.current;
+						lastPosition.current = position;
+						// 程序滚动的延迟事件与简版撑高时的浏览器锚定都不代表用户翻阅。
+						if (
+							prior &&
+							(position.height !== prior.height ||
+								position.viewport !== prior.viewport ||
+								Math.abs(position.top - prior.top) <= 1)
+						)
+							return;
+						resumeAfter.current = undefined;
+						following.current = position.height - position.viewport - position.top < 32;
+					}}
+					className={cn("min-h-0 flex-1 overflow-y-auto", embedded ? "px-3" : "px-5")}
+				>
+					<div ref={content} className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
+						{embedded && !state?.messages.length && (
+							<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
+								<h3 className="text-base font-medium text-text-primary">
+									{unavailable ? "对话尚未接入" : online ? "从这里开始对话" : "正在连接助理…"}
+								</h3>
+								<p>
+									{unavailable
+										? "仍可在驾驶舱查看和处理事项。"
+										: subject
+											? "可以引用当前详情。作答请使用问题下方的选项。"
+											: "写下要讨论的事，或从驾驶舱选择一件事项。"}
+								</p>
+							</div>
+						)}
+						{!embedded && !state?.messages.length && (
 							<div className="my-auto space-y-5 py-6">
 								<div className="flex items-center gap-2 text-sm font-medium text-orange-300">
 									<CircleDot size={15} />
@@ -803,7 +1128,12 @@ export function ConversationPanel() {
 							</div>
 						)}
 						{state?.messages.map((m) => (
-							<article key={m.inputId} className="mb-7 text-[15px] leading-7">
+							<article
+								data-input={m.inputId}
+								tabIndex={-1}
+								key={m.inputId}
+								className="mb-7 min-w-0 text-[15px] leading-7 [overflow-wrap:anywhere]"
+							>
 								<p className="ml-auto w-fit max-w-[90%] rounded-2xl rounded-br-md bg-surface-3 px-4 py-2.5 whitespace-pre-wrap break-words">
 									{m.text}
 								</p>
@@ -816,7 +1146,7 @@ export function ConversationPanel() {
 											{m.topic.label}
 										</span>
 									)}
-									{m.handoff && (
+									{!embedded && m.handoff && (
 										<button
 											className="shrink-0 underline"
 											type="button"
@@ -852,32 +1182,75 @@ export function ConversationPanel() {
 										)}
 									</div>
 								)}
+								{(m.itemRef || m.conflictRef) &&
+									renderReference?.({ inputId: m.inputId, itemRef: m.itemRef, conflictRef: m.conflictRef })}
 							</article>
 						))}
 						<div ref={bottom} />
 					</div>
 				</div>
-				<div className="mx-auto w-full max-w-3xl px-4 pb-5 sm:px-9">
+				<div
+					className={cn(
+						"mx-auto w-full max-w-3xl",
+						embedded ? "shrink-0 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]" : "px-4 pb-5 sm:px-9",
+					)}
+				>
+					{embedded && (subject || linked) && (
+						<div className="mb-2 flex items-center gap-2 text-xs">
+							{linked ? (
+								<>
+									<span className="min-w-0 flex-1 truncate text-orange-200">
+										{sameSubject(linked, subject) ? "已引用当前" : "仍引用先前"}
+										{linked.conflictRef ? "矛盾" : "事项"}
+									</span>
+									<button
+										type="button"
+										disabled={posting || !!unconfirmed}
+										onClick={() => attach(null)}
+										className="rounded-lg px-2 py-2 hover:bg-surface-2"
+									>
+										取消引用
+									</button>
+								</>
+							) : (
+								subject && (
+									<button
+										type="button"
+										className="rounded-full border border-border-bright px-3 py-2 text-orange-200 hover:bg-surface-2"
+										disabled={posting || !!unconfirmed || !online}
+										onClick={() => {
+											attach(subject);
+											field.current?.focus();
+										}}
+									>
+										引用当前{subject.conflictRef ? "矛盾" : "事项"}
+									</button>
+								)
+							)}
+						</div>
+					)}
 					{replyTo && !reply && !fresh && state && (
 						<p className="text-xs text-orange-200">先前选择的讨论已关闭，草稿仍在。请选择自动接话或其他讨论。</p>
 					)}
 					{(!!state?.messages.length || !!replyTo) && (
 						<nav
 							aria-label="讨论与卡片"
-							className="mb-2 flex gap-2 overflow-x-auto whitespace-nowrap py-1 text-xs"
+							className="mb-2 flex min-h-9 gap-2 overflow-x-auto whitespace-nowrap py-1 text-xs"
 						>
 							{replyTo && (
 								<button
 									className="rounded-full bg-surface-3 px-3 text-orange-200"
 									type="button"
+									disabled={posting || !!unconfirmed}
 									onClick={() => setReplyTo(undefined)}
 								>
 									自动接话
 								</button>
 							)}
 							<button
-								className={cn("rounded-full bg-surface-3 px-3", fresh && "text-orange-200")}
+								className={cn("rounded-full bg-surface-3 px-3 py-1.5", fresh && "text-orange-200")}
 								type="button"
+								disabled={posting || !!unconfirmed}
 								aria-pressed={fresh}
 								onClick={() => setReplyTo("new")}
 							>
@@ -888,6 +1261,7 @@ export function ConversationPanel() {
 									<button
 										type="button"
 										className={cn("px-3 py-2", reply === m ? "text-orange-200" : "text-text-secondary")}
+										disabled={posting || !!unconfirmed}
 										aria-pressed={reply === m}
 										onClick={() => {
 											setReplyTo(m.inputId);
@@ -897,15 +1271,17 @@ export function ConversationPanel() {
 										{reply === m ? "接着聊 · " : ""}
 										{m.topic?.label}
 									</button>
-									<button
-										type="button"
-										aria-label={`转卡 · ${m.topic?.label}`}
-										disabled={!m.topic?.complete || !state?.writable || posting || !!unconfirmed}
-										className="border-l border-border-bright px-3 text-orange-200 disabled:opacity-50"
-										onClick={() => setSelected(m.inputId)}
-									>
-										{m.topic?.complete ? "转卡" : "有未完成回合"}
-									</button>
+									{!embedded && (
+										<button
+											type="button"
+											aria-label={`转卡 · ${m.topic?.label}`}
+											disabled={!m.topic?.complete || !state?.writable || posting || !!unconfirmed}
+											className="border-l border-border-bright px-3 text-orange-200 disabled:opacity-50"
+											onClick={() => setSelected(m.inputId)}
+										>
+											{m.topic?.complete ? "转卡" : "有未完成回合"}
+										</button>
+									)}
 								</div>
 							))}
 							{cards
@@ -971,9 +1347,9 @@ export function ConversationPanel() {
 							aria-label="消息"
 							readOnly={posting || !!unconfirmed}
 							maxLength={6000}
-							rows={3}
+							rows={embedded ? 2 : 3}
 							className="max-h-48 w-full resize-none bg-transparent px-1.5 py-1 text-base outline-none placeholder:text-text-secondary"
-							placeholder="写一条模拟消息…"
+							placeholder={embedded ? "写消息…" : "写一条模拟消息…"}
 							value={text}
 							onPaste={(e) => markTransfer("paste", e.clipboardData)}
 							onDrop={(e) => markTransfer("drop", e.dataTransfer)}
@@ -985,6 +1361,12 @@ export function ConversationPanel() {
 							}}
 							onCompositionEnd={() => {
 								ime.current = false;
+								// 部分输入法先结束组字，再把同一次选词的回车交给页面。
+								compositionEnded.current = true;
+								window.clearTimeout(endTimer.current);
+								endTimer.current = window.setTimeout(() => {
+									compositionEnded.current = false;
+								}, 0);
 							}}
 							onChange={(e) => {
 								const event = e.nativeEvent as InputEvent;
@@ -996,7 +1378,14 @@ export function ConversationPanel() {
 								);
 							}}
 							onKeyDown={(e) => {
-								if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+								if (
+									e.key === "Enter" &&
+									!ime.current &&
+									!compositionEnded.current &&
+									!e.shiftKey &&
+									!e.nativeEvent.isComposing &&
+									e.keyCode !== 229
+								) {
 									e.preventDefault();
 									void send();
 								}
@@ -1025,10 +1414,12 @@ export function ConversationPanel() {
 							)}
 						</div>
 					</form>
-					<p className="pt-3 text-center text-xs text-text-secondary">仅使用合成内容 · 不操作真实看板</p>
+					{!embedded && (
+						<p className="pt-3 text-center text-xs text-text-secondary">仅使用合成内容 · 不操作真实看板</p>
+					)}
 				</div>
 			</main>
-			{state && (
+			{state && !embedded && (
 				<div
 					className={cn(
 						open

@@ -191,6 +191,7 @@ export function createPreviewHandler(
 				case "search":
 					return reply(200, await board.search(action.text));
 				case "send":
+					if (action.input.itemRef || action.input.conflictRef) return reply(400, "请在驾驶舱中引用");
 					if (!safeForPreview(action.input.text)) return reply(422, "这条消息含不适合体验环境的内容，未发送");
 					await service.submit(action.input, session.id);
 					return reply(200, await service.snapshot(action.input.inputId));

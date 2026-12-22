@@ -50,9 +50,14 @@ export function safeForPreview(text: string) {
 }
 
 export type { ChairReceipt, ChairRequest, LocalPort, Reading } from "../chair/protocol";
-export async function previewStorage(root: string, instanceId = "preview") {
+export async function previewStorage(
+	root: string,
+	instanceId = "preview",
+	seedExample = true,
+	intentRoot = join(root, "intent"),
+) {
 	const path = join(root, "conversation.json");
-	const storage = createRecordsStorage(join(root, "intent"));
+	const storage = createRecordsStorage(intentRoot);
 	await ensureRecordsRoot(storage);
 	const collect = (record: BrowserRecord) =>
 		collectBrowserRecord(storage, record, {
@@ -63,7 +68,7 @@ export async function previewStorage(root: string, instanceId = "preview") {
 	const sample = "周报只列需要我决定的事项。";
 	const data = await readJsonFileIfPresent(path);
 	// 合成来源只存在于全新体验目录。没有真实的任务或监控接入。
-	if (!data) {
+	if (!data && seedExample) {
 		const source = join(root, "synthetic-example.txt");
 		const at = new Date(Date.UTC(2026, 0, 12)).toISOString();
 		const before = await loadUtteranceIndex(storage);
@@ -133,7 +138,7 @@ export async function previewStorage(root: string, instanceId = "preview") {
 		async opening(messages) {
 			const index = await loadUtteranceIndex(storage);
 			const ledger = await loadDecisionLedger(storage, index.utterances);
-			const gaps = ["仅有隔离体验记录，其他看板和监控未接入"];
+			const gaps = seedExample ? ["仅有隔离体验记录，其他看板和监控未接入"] : [];
 			const incomplete = !!(index.unreadableLineCount || ledger.skippedChangeRecordCount);
 			if (incomplete) gaps.push("部分记录不可读，决定暂不引用");
 			const decisions = incomplete

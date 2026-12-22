@@ -2,19 +2,35 @@ import type { CockpitItem, CockpitOriginal } from "@runtime-contract";
 import { ArrowUpRight, ChevronsLeftRight, FileText, GitBranch } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { cockpitClient } from "./entry";
+import { accessLost, type OnChange, readCockpit } from "./request";
 
 export type Mark = { partId: string; point?: { x: number; y: number } };
 
-export function Original({ item, partId, mark }: { item: CockpitItem; partId: string; mark?: (m: Mark) => void }) {
+export function Original({
+	item,
+	partId,
+	mark,
+	onChange,
+}: {
+	item: CockpitItem;
+	partId: string;
+	mark?: (m: Mark) => void;
+	onChange: OnChange;
+}) {
 	const [preview, setPreview] = useState<CockpitOriginal>();
 	const [busy, setBusy] = useState(false);
 	async function open() {
 		setBusy(true);
 		const { itemId, revision, occurrenceId } = item;
 		try {
-			setPreview(await (await cockpitClient()).getEvidence.mutate({ itemId, revision, occurrenceId, partId }));
-		} catch {
+			setPreview(
+				await readCockpit((client) => client.getEvidence.mutate({ itemId, revision, occurrenceId, partId })),
+			);
+		} catch (error) {
+			if (accessLost(error)) {
+				onChange("accessLost");
+				return;
+			}
 			setPreview({ kind: "unavailable", reason: "unavailable" });
 		} finally {
 			setBusy(false);

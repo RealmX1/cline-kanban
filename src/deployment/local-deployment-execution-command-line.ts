@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { Command } from "commander";
 import { projectCompactDeploymentAnalyzeOutput } from "../commands/cli-compact-output-projection";
 import { taskCommandExecutionSpecificationSchema } from "../core/task-command-execution-contract";
+import { requirePublicCommitIfEnabled } from "../cross-device-sync/public-first";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
 	fingerprintLocalDeploymentDistribution,
@@ -403,7 +404,16 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 					);
 					if (targetBudget?.blockingFailure?.sourcePath)
 						await validateFrozenLocalRedeploymentBackupCopyIdentity(directory);
-					const evidence = await observeStandardLocalRedeploymentRecoveryEvidence(directory);
+					const evidence = await observeStandardLocalRedeploymentStageRecoveryEvidence(
+						directory,
+						"candidate_bootstrap",
+						{ frozen, budget: targetBudget },
+					);
+					if (evidence.revalidateEvidence)
+						await requirePublicCommitIfEnabled(
+							frozen.request.sourceCheckoutPath,
+							frozen.request.candidateSourceCommit,
+						);
 					if (evidence.recoveryEvidenceReady) await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 					const attemptNumber = (targetBudget?.attempts.length ?? 0) + 1;
 					if (
@@ -414,9 +424,11 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 							attemptNumber,
 							recoveryEvidenceSha256: evidence.evidenceSha256,
 							recoveryEvidenceReady: evidence.recoveryEvidenceReady === true,
+							expectedBudget: targetBudget,
+							revalidateEvidence: evidence.revalidateEvidence,
 						}))
 					)
-						throw new Error("目标准备预算已消费，等待相关恢复条件");
+						throw new Error("目标准备预算已变化、恢复证据不足或已消费，等待重新核验");
 					try {
 						await initializeStandardLocalRedeployment(directory);
 					} catch (error) {

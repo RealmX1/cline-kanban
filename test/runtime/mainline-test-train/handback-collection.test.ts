@@ -8,10 +8,17 @@ import { freezeOperationPlan } from "../../../src/mainline-test-train/handback-p
 import { findTracker } from "../../../src/mainline-test-train/handback-tracking";
 import { loadWorkspaceContext } from "../../../src/state/workspace-state";
 import { getTaskWorktreePath } from "../../../src/workspace/task-worktree";
-import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
-import { fixture } from "./handback-fixture";
+import { createHandbackWorkspace, fixture } from "./handback-fixture";
 
 afterEach(() => vi.unstubAllEnvs());
+
+it("交回夹具为进程内复核和采证子进程隔离宿主构建目录", () => {
+	vi.stubEnv("KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY", "/unused/dist");
+	const { ws } = createHandbackWorkspace();
+	const env = ws.createIsolatedChildProcessEnvironment({}, { independentPtyHostLaunchIsExcluded: true });
+	expect(process.env.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY).toBeUndefined();
+	expect(env.KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY).toBeUndefined();
+});
 
 it("末次规划超时或收到信号仅允许一次补证，绑定变化不可补签", () => {
 	expect(collectionFailureSegment(true, Object.assign(new Error(), { code: "ETIMEDOUT" }), false)).toBe(
@@ -24,10 +31,7 @@ it("末次规划超时或收到信号仅允许一次补证，绑定变化不可�
 	expect(collectionFailureSegment(true, new Error("候选变化"), false)).toBe("collection_invalidated");
 });
 it("关联任务树从同一规划清单冻结正式命令，列车恢复后只复核，不改变既有实绩", async () => {
-	const ws = createIsolatedGitTestWorkspaceFixture();
-	const ledger = join(ws.fixtureRootDirectoryPath, "ledger");
-	vi.stubEnv("HOME", ws.isolatedHomeDirectoryPath);
-	vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", ledger);
+	const { ws, ledger } = createHandbackWorkspace();
 	const repo = ws.createNonBareRepository({ repositoryDirectoryName: "repo", initialBranchName: "main" });
 	const taskId = "abcde";
 	const path = getTaskWorktreePath(repo.repositoryPath, taskId);
@@ -95,13 +99,12 @@ it("关联任务树从同一规划清单冻结正式命令，列车恢复后只�
 		route: "inline_full_before_handback",
 	};
 	writeFileSync(scopeFile, JSON.stringify(scope));
-	// 不启动运行时，子进程只读临时 HOME 内的项目。使用标准任务环境，宿主 Vitest 专属开关不下传。
+	// 不启动运行时，子进程只读临时 HOME 内的项目。
 	const env = ws.createIsolatedChildProcessEnvironment({
 		KANBAN_TASK_ID: taskId,
 		KANBAN_HOOK_WORKSPACE_ID: workspace.workspaceId,
 		KANBAN_PROJECT_PATH: repo.repositoryPath,
 		KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: ledger,
-		KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED: undefined,
 	});
 	const run = (...args: string[]) =>
 		spawnSync(
@@ -122,7 +125,6 @@ it("关联任务树从同一规划清单冻结正式命令，列车恢复后只�
 	expect(run("plan", "candidate", "op", "--require-full").status).toBe(2);
 	expect(await findTracker(path, marker, "main", taskId)).toBe("12345");
 	await expect(findTracker(path, marker, "main", "12345")).rejects.toThrow(/归属/);
-	vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", undefined);
 	scope.route = "defer_heavy_to_train";
 	writeFileSync(scopeFile, JSON.stringify(scope));
 	await expect(freezeOperationPlan(path, "candidate", "op", taskId)).rejects.toThrow(/无可评估范围/);

@@ -18,14 +18,16 @@ import {
 	RefreshCw,
 	TriangleAlert,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
-import { CockpitActions } from "./actions";
-import { cockpitClient } from "./entry";
+import { useMedia } from "@/utils/react-use";
+import { CockpitActions, clearAnswerDrafts } from "./actions";
+import { ConversationDock, delivery } from "./conversation";
 import { Context, type Mark, Original } from "./evidence";
+import { accessLost, type OnChange, readCockpit } from "./request";
 
 const sections = {
 	pending: "等你决定",
@@ -47,13 +49,6 @@ const sources = {
 	deployment: "部署",
 	verification: "部署核验",
 	conflict: "已知矛盾",
-};
-const delivery = {
-	not_applicable: "",
-	pending: "待送",
-	delivered: "已送达",
-	not_delivered: "没送到",
-	unknown: "结果未知 · 请勿重发",
 };
 const health = { ok: "可读", partial: "部分可读", uninitialized: "尚未初始化", unavailable: "暂不可读" };
 
@@ -108,14 +103,16 @@ function Delivery({ row }: { row: CockpitRow }) {
 	) : null;
 }
 function Detail({
+	onPartChange,
 	item,
 	onChange,
 	readonly,
 	move,
 }: {
 	move: (href: string) => void;
+	onPartChange: (part: string) => void;
 	item: CockpitItem;
-	onChange: () => void;
+	onChange: OnChange;
 	readonly: boolean;
 }) {
 	const [mark, setMark] = useState<Mark | null>(null);
@@ -195,6 +192,7 @@ function Detail({
 								if (!event.metaKey && !event.ctrlKey) {
 									event.preventDefault();
 									history.replaceState(history.state, "", detailsLink(item, e.partId));
+									onPartChange(e.partId);
 									document.getElementById(`part-${e.partId}`)?.focus();
 								}
 							}}
@@ -221,6 +219,7 @@ function Detail({
 								{e.originalKind && (
 									<Original
 										item={item}
+										onChange={onChange}
 										partId={e.partId}
 										mark={!readonly && item.capabilities.includes("comment") ? setMark : undefined}
 									/>
@@ -277,32 +276,21 @@ function Detail({
 		</article>
 	);
 }
-function Placeholder() {
-	return (
-		<section className="space-y-3 p-5">
-			<h2 className="flex items-center gap-2 font-medium">
-				<MessageCircle size={17} />
-				助理对话
-			</h2>
-			<p className="text-sm text-text-secondary">对话尚未接入</p>
-		</section>
-	);
-}
-
-function RecentReceipts() {
+function RecentReceipts({ onChange }: { onChange: OnChange }) {
 	const [records, setRecords] = useState<CockpitReceipt[]>([]);
 	useEffect(() => {
 		let active = true;
-		void cockpitClient()
-			.then((c) => c.listRecentHandlingRequests.mutate())
+		void readCockpit((c) => c.listRecentHandlingRequests.mutate())
 			.then((r) => {
 				if (active && Array.isArray(r)) setRecords(r);
 			})
-			.catch(() => {});
+			.catch((error) => {
+				if (active && accessLost(error)) onChange("accessLost");
+			});
 		return () => {
 			active = false;
 		};
-	}, []);
+	}, [onChange]);
 	const names = {
 		answer: "回答",
 		hold: "留中",
@@ -358,7 +346,32 @@ function sectionCount(page: CockpitList, section: CockpitList["section"], worksp
 }
 export function CockpitPage() {
 	const mobile = useIsMobile();
-	const [panel, setPanel] = useState<"sources" | "chat" | null>(null);
+	const [sourcesOpen, setSourcesOpen] = useState(false);
+	const wide = useMedia(
+		"(min-width: 1100px)",
+		typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1100px)").matches,
+	);
+	const [chatOpen, setChatOpen] = useState(false);
+	const chatTrigger = useRef<HTMLButtonElement>(null);
+	const [originMessage, setOriginMessage] = useState<string | null>(null);
+	const [restoreInputId, setRestoreInputId] = useState<string | null>(null);
+	const [part, setPart] = useState(() => new URLSearchParams(location.search).get("part"));
+	const detailPane = useRef<HTMLDivElement>(null);
+	const focusOnArrival = useRef(false);
+	useEffect(() => {
+		if (wide) setChatOpen(false);
+	}, [wide]);
+	function closeChat() {
+		setChatOpen(false);
+		setRestoreInputId(null);
+		requestAnimationFrame(() => chatTrigger.current?.focus());
+	}
+	function backToMessage() {
+		setRestoreInputId(originMessage);
+		setOriginMessage(null);
+		if (!wide) setChatOpen(true);
+	}
+
 	const [request, setRequest] = useState<CockpitRead>({});
 	const [page, setPage] = useState<CockpitList | null>(null);
 	const [target, setTarget] = useState(initialTarget);
@@ -372,8 +385,27 @@ export function CockpitPage() {
 	const lastRefresh = useRef(0);
 	const lastOnPage = useRef(false);
 	const [busy, setBusy] = useState(true);
+	const [denied, setDenied] = useState(false);
+	const accessVersion = useRef(0);
+	const changed = useCallback<OnChange>((reason) => {
+		if (reason !== "accessLost") {
+			setChange((n) => n + 1);
+			return;
+		}
+		// 同一会话的任何一处明确拒绝都要遮蔽已读内容，旧请求迟到时不得再显示。
+		accessVersion.current++;
+		clearAnswerDrafts();
+		setDenied(true);
+		setPage(null);
+		setItem(null);
+		setRestoreInputId(null);
+		setSourcesOpen(false);
+		setChatOpen(false);
+		setBusy(false);
+	}, []);
+	useEffect(() => clearAnswerDrafts, []);
 	useEffect(() => {
-		if ((!page?.generation && !offline) || busy) return;
+		if (denied || (!page?.generation && !offline) || busy) return;
 		const controller = new AbortController();
 		const { signal } = controller;
 		let timer: number | undefined;
@@ -386,18 +418,21 @@ export function CockpitPage() {
 		} else if (page) {
 			const subscribe = async () => {
 				try {
-					const client = await cockpitClient();
-					const generation = await client.waitForChange.mutate(
-						{ generation: page.generation },
-						{ signal, context: { sendAsIndependentHttpRequest: true } },
+					const generation = await readCockpit((client) =>
+						client.waitForChange.mutate(
+							{ generation: page.generation },
+							{ signal, context: { sendAsIndependentHttpRequest: true } },
+						),
 					);
 					if (!signal.aborted && !document.hidden && generation === page.generation) {
 						timer = window.setTimeout(() => void subscribe(), 1000);
 						return;
 					}
 					if (!signal.aborted && !document.hidden) timer = window.setTimeout(() => setChange((n) => n + 1), 160);
-				} catch {
-					if (!signal.aborted) setOffline(true);
+				} catch (error) {
+					if (signal.aborted) return;
+					if (accessLost(error)) changed("accessLost");
+					else setOffline(true);
 				}
 			};
 			void subscribe();
@@ -410,59 +445,74 @@ export function CockpitPage() {
 			document.removeEventListener("visibilitychange", recover);
 			window.removeEventListener("online", recover);
 		};
-	}, [page, offline, refresh, busy]);
+	}, [page, offline, refresh, busy, changed, denied]);
 	useEffect(() => {
+		if (denied) return;
 		function sync() {
 			setTarget(initialTarget());
+			setPart(new URLSearchParams(location.search).get("part"));
+			setOriginMessage(null);
 			setRequest({});
 		}
 		window.addEventListener("popstate", sync);
 		return () => window.removeEventListener("popstate", sync);
-	}, []);
+	}, [denied]);
 	useEffect(() => {
+		if (denied) return;
 		let current = true;
+		const access = accessVersion.current;
 		setBusy(true);
 		async function load() {
 			const manual = refresh !== lastRefresh.current;
-			const client = await cockpitClient(manual);
 			const part = new URLSearchParams(location.search).get("part") ?? undefined;
-			const next = await client.listItems.mutate({
-				...request,
-				around: target?.itemId && target.itemId.length <= 160 ? target.itemId : undefined,
-				refresh: manual,
-			});
+			const conflictId = target?.conflictId;
+			const next = await readCockpit(
+				(client) =>
+					client.listItems.mutate({
+						...request,
+						section: conflictId !== undefined ? "conflicts" : request.section,
+						around: target?.itemId && target.itemId.length <= 160 ? target.itemId : undefined,
+						refresh: manual,
+					}),
+				manual,
+			);
+			if (!current || access !== accessVersion.current) return;
 			const conflict =
-				target?.conflictId !== undefined &&
-				/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,159}$/.test(target.conflictId) &&
-				(!target.revision || target.revision.length <= 160) &&
+				conflictId !== undefined &&
+				/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,159}$/.test(conflictId) &&
+				(!target?.revision || target.revision.length <= 160) &&
 				(!part || part.length <= 160)
-					? await client.getConflict.mutate({
-							conflictId: target.conflictId,
-							revision: target.revision,
-							partId: part,
-						})
+					? await readCockpit((client) =>
+							client.getConflict.mutate({
+								conflictId,
+								revision: target?.revision,
+								partId: part,
+							}),
+						)
 					: null;
 			const selected = target ?? (lastOnPage.current ? next.rows.at(-1) : next.rows[0]);
 			const detail =
-				target?.conflictId !== undefined
+				conflictId !== undefined
 					? conflict
 					: selected?.itemId &&
 							[selected.itemId, selected.occurrenceId, selected.revision, target?.questionId].every(
 								(id) => id === undefined || (id.length > 0 && id.length <= 160),
 							)
-						? await client.getItem.mutate({
-								itemId: selected.itemId,
-								questionId: target?.questionId,
-								occurrenceId: selected.occurrenceId,
-								revision: selected.revision,
-							})
+						? await readCockpit((client) =>
+								client.getItem.mutate({
+									itemId: selected.itemId,
+									questionId: target?.questionId,
+									occurrenceId: selected.occurrenceId,
+									revision: selected.revision,
+								}),
+							)
 						: null;
-			if (!current) return;
+			if (!current || access !== accessVersion.current) return;
 			lastOnPage.current = false;
 			lastRefresh.current = refresh;
 			setOffline(false);
 			retry.current = 1000;
-			if ((!target?.itemId || !target.revision) && detail)
+			if (!target?.revision && detail)
 				setTarget({
 					itemId: detail.itemId,
 					occurrenceId: detail.occurrenceId,
@@ -479,13 +529,13 @@ export function CockpitPage() {
 		}
 		void load()
 			.catch((err) => {
-				if (current) {
+				if (current && access === accessVersion.current) {
+					if (accessLost(err)) {
+						changed("accessLost");
+						return;
+					}
 					setOffline(true);
 					setError("暂时无法读取驾驶舱，正在重新连接。");
-					if (err?.data?.code === "FORBIDDEN" || err?.data?.code === "UNAUTHORIZED") {
-						setPage(null);
-						setItem(null);
-					}
 				}
 			})
 			.finally(() => {
@@ -494,13 +544,30 @@ export function CockpitPage() {
 		return () => {
 			current = false;
 		};
-	}, [request, target, refresh, change]);
+	}, [request, target, refresh, change, changed, denied]);
 	const move = (href: string) => {
+		focusOnArrival.current = false;
+		setError("");
 		setShowList(false);
+		setOriginMessage(null);
 		setItem(null);
 		history.replaceState(history.state, "", href);
+		setPart(new URLSearchParams(location.search).get("part"));
 		setTarget(initialTarget());
 	};
+	function openDetail(href: string, inputId: string) {
+		setChatOpen(false);
+		setRestoreInputId(null);
+		setRequest({});
+		move(href);
+		focusOnArrival.current = true;
+		setOriginMessage(inputId);
+	}
+	useEffect(() => {
+		if (!focusOnArrival.current || !originMessage || busy || (!item && !error)) return;
+		focusOnArrival.current = false;
+		if (!part || !document.getElementById(`part-${part}`)) detailPane.current?.focus({ preventScroll: true });
+	}, [originMessage, item, part, error, busy]);
 	const select = (r: CockpitRow) => move(detailsLink(r));
 	function latest() {
 		if (!target) return;
@@ -538,6 +605,8 @@ export function CockpitPage() {
 		}
 	};
 	const openSection = (section: CockpitList["section"], offset = 0) => {
+		setOriginMessage(null);
+		setPart(null);
 		history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
 		setTarget(null);
 		setItem(null);
@@ -548,9 +617,20 @@ export function CockpitPage() {
 			workspaceId: request.workspaceId,
 		});
 	};
+	if (denied)
+		return (
+			<div className="grid h-dvh place-content-center gap-3 p-4" role="alert">
+				会话已失效，请重新连接看板。
+				<Button onClick={() => location.reload()}>重新连接</Button>
+			</div>
+		);
+	const modal = chatOpen && !wide;
 	return (
 		<div className="flex h-dvh flex-col bg-surface-0 text-text-primary">
-			<header className="flex min-h-12 shrink-0 items-center gap-1 border-b border-border bg-surface-1 px-2 md:gap-3 md:px-5">
+			<header
+				aria-hidden={modal || undefined}
+				className="flex min-h-12 shrink-0 items-center gap-1 border-b border-border bg-surface-1 px-2 md:gap-3 md:px-5"
+			>
 				<a
 					href={location.pathname}
 					className="flex size-11 items-center justify-center hover:bg-surface-3"
@@ -591,7 +671,13 @@ export function CockpitPage() {
 					variant="ghost"
 					className="min-h-11 min-w-11 min-[1100px]:hidden"
 					aria-label="助理对话"
-					onClick={() => setPanel("chat")}
+					aria-controls="cockpit-chat"
+					aria-expanded={chatOpen}
+					ref={chatTrigger}
+					onClick={() => {
+						setRestoreInputId(null);
+						setChatOpen(true);
+					}}
 					icon={<MessageCircle size={17} />}
 				/>
 				<Button
@@ -603,7 +689,10 @@ export function CockpitPage() {
 				/>
 			</header>
 			<div className="mx-auto flex min-h-0 w-full max-w-[1500px] flex-1 flex-col md:px-5 md:pb-5">
-				<div className="flex shrink-0 items-center gap-2 px-3 py-1.5 text-sm md:py-4">
+				<div
+					aria-hidden={modal || undefined}
+					className="flex shrink-0 items-center gap-2 px-3 py-1.5 text-sm md:py-4"
+				>
 					{mobile ? (
 						<Button
 							variant="ghost"
@@ -619,7 +708,7 @@ export function CockpitPage() {
 					<button
 						type="button"
 						className={cn("min-h-8 text-xs", page?.complete ? "text-text-secondary" : "text-status-orange")}
-						onClick={() => setPanel("sources")}
+						onClick={() => setSourcesOpen(true)}
 					>
 						{page ? (page.complete ? `${page.counts.pending} 件等你决定` : "部分来源未就绪") : "来源"}
 					</button>
@@ -657,6 +746,7 @@ export function CockpitPage() {
 				<main className="flex min-h-0 flex-1 divide-x divide-border overflow-hidden border-border-bright bg-surface-1 md:rounded-xl md:border">
 					{(!mobile || showList) && (
 						<nav
+							aria-hidden={modal || undefined}
 							aria-label="收件箱"
 							className="w-full shrink-0 space-y-1 overflow-auto p-2 min-[769px]:w-[28%] min-[769px]:max-w-80"
 						>
@@ -666,6 +756,8 @@ export function CockpitPage() {
 									className="w-full rounded bg-surface-2 p-2 text-sm"
 									value={request.workspaceId ?? ""}
 									onChange={(event) => {
+										setOriginMessage(null);
+										setPart(null);
 										setRequest({ section: page.section, workspaceId: event.target.value || undefined });
 										setTarget(null);
 										setItem(null);
@@ -735,7 +827,22 @@ export function CockpitPage() {
 						</nav>
 					)}
 					{(!mobile || !showList) && (
-						<div className="min-w-0 flex-1 overflow-y-auto pb-[env(safe-area-inset-bottom)]" key={item?.href}>
+						<div
+							ref={detailPane}
+							aria-hidden={modal || undefined}
+							tabIndex={-1}
+							className="min-w-0 flex-1 overflow-y-auto pb-[env(safe-area-inset-bottom)] focus:outline-none"
+							key={item?.href}
+						>
+							{originMessage && (
+								<Button
+									className="mx-3 mt-2 min-h-11"
+									onClick={backToMessage}
+									icon={<MessageCircle size={16} />}
+								>
+									返回对话
+								</Button>
+							)}
 							{error && !item ? (
 								<div className="p-6 text-sm" role="alert">
 									{error}{" "}
@@ -754,10 +861,11 @@ export function CockpitPage() {
 							) : item ? (
 								<>
 									<Detail
+										onPartChange={setPart}
 										item={item}
 										move={move}
 										readonly={offline || !!error}
-										onChange={() => setChange((n) => n + 1)}
+										onChange={changed}
 									/>
 								</>
 							) : (
@@ -779,33 +887,30 @@ export function CockpitPage() {
 							)}
 						</div>
 					)}
-					<aside className="hidden w-[24%] max-w-80 min-[1100px]:block">
-						<Placeholder />
-					</aside>
+					<ConversationDock
+						part={part}
+						wide={wide}
+						open={chatOpen}
+						close={closeChat}
+						restoreInputId={restoreInputId}
+						selected={error || (showList && mobile) ? null : item}
+						generation={page ? JSON.stringify([page.generation, lastRefresh.current]) : ""}
+						online={!!page && !offline}
+						openDetail={openDetail}
+						changed={changed}
+					/>
 				</main>
 			</div>
-			<Dialog
-				open={!!panel}
-				onOpenChange={(open) => {
-					if (!open) setPanel(null);
-				}}
-				contentAriaDescribedBy={undefined}
-			>
-				<DialogHeader title={panel === "sources" ? "数据来源" : "对话"} />
+			<Dialog open={sourcesOpen} onOpenChange={setSourcesOpen} contentAriaDescribedBy={undefined}>
+				<DialogHeader title="数据来源" />
 				<DialogBody>
-					{panel === "sources" ? (
-						<>
-							{page?.sources.map((s) => (
-								<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
-									{s.workspaceId} {s.source} · {health[s.status]}{" "}
-									{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
-								</p>
-							))}
-							<RecentReceipts />
-						</>
-					) : (
-						<Placeholder />
-					)}
+					{page?.sources.map((s) => (
+						<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
+							{s.workspaceId} {s.source} · {health[s.status]}{" "}
+							{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
+						</p>
+					))}
+					<RecentReceipts onChange={changed} />
 				</DialogBody>
 			</Dialog>
 		</div>

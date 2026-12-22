@@ -70,7 +70,23 @@
 
 `kanban deployment analyze --execution-directory <持久目录>` 可在准备完成后读取执行身份。启动后沿同一目录呈现源码复用／补跑数、会话阻塞、最近核验时间、重查条件和备份检查点。
 
-## 质量失败后的部署分支修复
+## 已显式撤销的完整前验失败
+
+原执行在 `candidate_bootstrap` 实跑运行时或 Web 的类型检查、测试或源码 lint，确认质量失败后又被显式取消时，保留原执行目录、监督原件和撤销回执。旧卡可以结案。取消本身不解除目标阻塞，旧执行及其授权下的 repair 不能接续。仅有 Stop、引用外部失败、进程退出不明、已经进入发布或证明缺失时均不适用。
+
+1. 另行核对新任务的部署授权、用户决定、候选范围及会话保护。新请求使用新 UUID、新持久目录和当前主会话的任务与工作树。授权原话按实际依据填写，`authorization.sourceReference` 须能追溯本次授权，不能沿用旧来源。长期登记适用时保留登记与原话出处并附本次核对记录。执行器核验来源、归属和持久 Stop，发起方负责确认授权确实覆盖本次动作。中断不可保留的会话须独立授权，不能照搬旧许可。新目录会保留旧授权来源的摘要，后补会话中断许可时也会核对。公开交回另行核对授权。
+2. 固定同仓同目标的严格后继，源码树必须变化。启用 Public-first 时先确认公开 main 已接受该提交。原失败之后，本机完整列车须已在该候选上通过，且能核验原失败项的同环境收据和日志。列车记录必须绑定这次修复提交。若落地时改写了提交编号，只有列车明确复用且检查范围的内容指纹与环境一致的收据才可采信。更新的失败或损坏仍会阻断。仅更新水位、单项重跑或更换执行编号都不够。若原问题只在部署构建目录环境触发，还要在隔离检出设置指向私有输出的 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` 补验对应回归，普通列车收据不证明该环境变量下的行为。
+3. 使用标准请求，显式填 `"sourceValidationProfile": "full_before_publication"`，不填 `previousDeploymentExecution`，不用 repair 参数。默认从 `sourceCheckoutPath` 查证。若主仓已有 `dist/cli.js` 或 HEAD 不匹配，可填 `recoveryEvidenceCheckoutPath`，指向同 Git common-dir、HEAD 为修复提交、依赖与列车匹配且没有打包产物的干净工作树。该目录须在申请预算前可用，保留到准备结束。取证时只读该目录，实际构建仍在新执行的私有检出完成。准备结束后即使回收了取证树，重入或另走原授权下的 repair 仍保留冻结请求中的规范路径。
+4. 在独立目录隔离根及 Web 输出，构建并用打包隔离回归验证包含恢复逻辑的版本。保留同一构建的 `local-deployment-execution.js` 和 `local-redeployment-source-validation-preparer.mjs`。无需先在受阻目标安装新版。获准后从新任务主会话使用实际服务 Node 运行下列命令。
+
+```sh
+"$DEPLOYMENT_NODE" "$VERIFIED_DIST/local-deployment-execution.js" redeploy \
+  --execution-directory "$NEW_EXECUTION_DIRECTORY" --request-file "$NEW_REQUEST_FILE"
+```
+
+观察通过只允许申请一次准备。锁内复核最近失败和原件，派发即消费。准备成功才清除此阶段阻塞，若新检查失败则以新失败继续阻塞。通过 `deployment analyze` 查看新目录的进展。遇到缺证或派发后中断时保留现场，不手改预算、不覆盖旧冻结工具或撤销记录。构建、保全、会话交接及发布检查照常执行。
+
+## 授权仍有效时的部署分支修复
 
 已授权 local deploy 默认覆盖范围内的兼容修复与必要本地提交。质量失败仍交回原 Agent：读取真实报告，在 `deployment-repair/<taskId>-<来源执行短ID>` 分支修复、审阅并提交，然后准备新的固定候选。新请求复制原冻结请求，仅更改 `executionId` 与 `candidateSourceCommit`；服务目标、启动入口、运行目录和原部署授权继续保留。
 

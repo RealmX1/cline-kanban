@@ -10,6 +10,8 @@ import { z } from "zod";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import { type ChairReceipt, type ChairRequest, receipt as chairReceipt, chairRequest } from "../chair/protocol";
+import type { ConversationConnection } from "../chief-of-staff/connection";
+import { submission as conversationSubmission } from "../chief-of-staff/conversation";
 import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import {
@@ -1144,6 +1146,7 @@ export interface RuntimeTrpcContext {
 	};
 	cockpit?: CockpitService;
 	cockpitSessionId?: string;
+	chiefConversation?: ConversationConnection;
 	registerCockpitSource?: (input: CockpitMaterial | CockpitConflict) => Promise<CockpitRegistration>;
 	onCockpitSourceChange?: () => void;
 	dispatchedWorkMonitoringApi?: DispatchedWorkMonitoringApi;
@@ -2599,6 +2602,48 @@ const cockpitProducer = localInstanceAdministrationProcedure.use(({ ctx, next })
 	const register = ctx.registerCockpitSource;
 	if (!register) throw new TRPCError({ code: "FORBIDDEN", message: "生产方尚未授权" });
 	return next({ ctx: { register } });
+});
+// 仅复用本实例本人会话校验。对话服务没有处理事项的写接口。
+const conversationProcedure = cockpitProcedure.use(({ ctx, next }) => {
+	if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+	return next({ ctx: { session: ctx.cockpitSessionId } });
+});
+const conversationRouter = t.router({
+	snapshot: conversationProcedure
+		.input(z.object({ inputId: z.string().uuid().optional() }).strict())
+		.mutation(({ ctx, input }) => ctx.chiefConversation?.snapshot(input.inputId) ?? null),
+	waitForChange: conversationProcedure
+		.input(z.object({ after: z.string().min(1).max(128) }).strict())
+		.mutation(({ ctx, input, signal }) => ctx.chiefConversation?.wait(input.after, signal) ?? null),
+	send: conversationProcedure.input(conversationSubmission).mutation(async ({ ctx, input }) => {
+		if (!ctx.chiefConversation) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+		// 只有引用穿过边界。页面中的题面、答案、授权和详情不进入会话。
+		const check = async () => {
+			if (input.itemRef) {
+				const item = await ctx.cockpit.getItem(input.itemRef);
+				if (
+					!item ||
+					item.source === "conflict" ||
+					item.revision !== input.itemRef.revision ||
+					item.occurrenceId !== input.itemRef.occurrenceId ||
+					(item.questionId ?? undefined) !== input.itemRef.questionId
+				)
+					return false;
+			}
+			if (input.conflictRef) {
+				const item = await ctx.cockpit.getConflict(input.conflictRef);
+				if (!item || item.revision !== input.conflictRef.revision) return false;
+			}
+			return true;
+		};
+		return ctx.chiefConversation.send(input, ctx.session, check);
+	}),
+	stop: conversationProcedure
+		.input(z.object({ inputId: z.string().uuid(), turnId: z.string().min(1).max(256).optional() }).strict())
+		.mutation(({ ctx, input }) => {
+			if (!ctx.chiefConversation) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+			return ctx.chiefConversation.stop(input.inputId, input.turnId);
+		}),
 });
 // 私有查询使用 POST，避免目标及证据引用进入请求 URL。
 const cockpitRouter = t.router({
@@ -6199,6 +6244,7 @@ type RuntimeAppRouterProcedureRecord = {
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
 	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
 	chair: typeof chairRouter;
+	chiefConversation: typeof conversationRouter;
 	cockpit: typeof cockpitRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
@@ -6235,6 +6281,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
 	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,
 	chair: chairRouter,
+	chiefConversation: conversationRouter,
 	cockpit: cockpitRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,

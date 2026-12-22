@@ -68,6 +68,7 @@ import {
 	type LocalDeploymentTargetStageRecoveryBudget,
 	readLocalDeploymentTargetStageRecoveryBudget,
 } from "./local-deployment-target-stage-recovery-budget";
+import { observeCancelledQualityFailure } from "./local-redeployment-cancelled-quality-failure";
 import { verifyEmergencyDeploymentAuthorization } from "./local-redeployment-emergency-authorization";
 import { emergencyPublicationAlreadyApplied } from "./local-redeployment-emergency-recovery";
 import { registerLocalRedeploymentRebuildableArtifact } from "./local-redeployment-failed-attempt-artifact-cleanup";
@@ -155,6 +156,7 @@ export { LocalRedeploymentQualityFailure };
 export function extractLocalDeploymentManifestRequestFields(request: FrozenLocalRedeploymentRequest["request"]) {
 	const {
 		serviceLaunch: _serviceLaunch,
+		recoveryEvidenceCheckoutPath: _recoveryCheckout,
 		sourceValidationEvidenceFilePaths: _sourceEvidence,
 		previousDeploymentExecution: _previousExecution,
 		nonPreservableSessionInterruptionAuthorization: _sessionInterruptionAuthorization,
@@ -2893,15 +2895,18 @@ async function observeInterruptedInPlaceHandoverRecovery(
 export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 	directory: string,
 	activeStage: LocalDeploymentStage | "candidate_bootstrap",
-): Promise<{ evidenceSha256: string; recoveryEvidenceReady: boolean }> {
-	const frozen = await readFrozenLocalRedeploymentRequest(directory);
+	bootstrap?: { frozen: FrozenLocalRedeploymentRequest; budget: LocalDeploymentTargetStageRecoveryBudget | null },
+): Promise<{ evidenceSha256: string; recoveryEvidenceReady: boolean; revalidateEvidence?: () => Promise<boolean> }> {
+	const frozen = bootstrap?.frozen ?? (await readFrozenLocalRedeploymentRequest(directory));
 	const revoked =
 		existsSync(join(directory, "redeployment-revocation.json")) ||
 		existsSync(join(directory, "local-deployment-execution-restriction.json"));
 	if (revoked)
 		return { evidenceSha256: localRedeploymentSha256("persistently_revoked"), recoveryEvidenceReady: false };
 	if (activeStage === "deployment_record") return observeLocalRedeploymentRegistrationRecovery(directory, frozen);
-	const targetBudget = await readLocalDeploymentTargetStageRecoveryBudget(frozen.request, activeStage);
+	const targetBudget = bootstrap
+		? bootstrap.budget
+		: await readLocalDeploymentTargetStageRecoveryBudget(frozen.request, activeStage);
 	const failure = targetBudget?.blockingFailure;
 	if (
 		targetBudget &&
@@ -2918,6 +2923,8 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		if (activeStage === "candidate_bootstrap" && targetBudget) {
 			const train = await observeReverifiedTrain(directory, frozen, targetBudget).catch(() => null);
 			if (train) return train;
+			const repaired = await observeCancelledQualityFailure(directory, frozen, targetBudget);
+			if (repaired) return repaired;
 		}
 		if (activeStage === "candidate_preparation" && targetBudget) {
 			const dependencies = await observeLegacyDependencyRecovery(directory, frozen, targetBudget).catch(() => null);

@@ -23,6 +23,7 @@ import { createTaskConversationSessionOperationStore } from "../task-conversatio
 import { discoverReusableSharedValidationReceiptPathsForCandidate } from "../validation-cache/shared-validation-receipt-store";
 import { localRedeploymentRevocationSchema } from "./local-deployment-execution-contract";
 import { localDeploymentNativeProcessIdentitySchema } from "./local-deployment-process-identity";
+import { resolveCanonicalDeploymentTargetPath } from "./local-deployment-target-stage-recovery-budget";
 import { verifyEmergencyDeploymentAuthorization } from "./local-redeployment-emergency-authorization";
 
 export class LocalRedeploymentIdentityMismatch extends Error {
@@ -54,7 +55,8 @@ const storedSessionInterruptionAuthorizationSchema = z.strictObject({
 	requestSha256: z.string().length(64),
 	authorization: nonPreservableSessionInterruptionAuthorizationSchema,
 });
-const sessionInterruptionAuthorizationFilename = "non-preservable-session-interruption-authorization.json";
+export const sessionInterruptionAuthorizationFilename = "non-preservable-session-interruption-authorization.json";
+const excludedSourcesFilename = "cancelled-deployment-authorization-exclusions.json";
 export const localRedeploymentRequestSchema = z.strictObject({
 	schemaVersion: z.literal(1),
 	executionId: z.uuid(),
@@ -62,6 +64,8 @@ export const localRedeploymentRequestSchema = z.strictObject({
 	taskId: z.string().min(1),
 	originatingTaskWorktreePath: absolutePath,
 	sourceCheckoutPath: absolutePath,
+	/** 仅供准备预算受阻时只读核验列车收据，不能改变构建或发布来源。 */
+	recoveryEvidenceCheckoutPath: absolutePath.optional(),
 	candidateSourceCommit: z.string().regex(/^[a-f0-9]{40}$/u),
 	emergencyAuthorizationUtteranceId: z.string().startsWith("browser:").optional(),
 	sourceValidationProfile: z.enum(["full_before_publication", "fast_then_background"]).optional(),
@@ -194,6 +198,35 @@ export function assertLocalRedeploymentNotRevoked(directory: string): void {
 		if (existsSync(join(directory, name))) throw new Error("本次重部署已有持久撤销或执行限制");
 }
 
+async function readExcludedAuthorizationSources(directory: string, frozen: FrozenLocalRedeploymentRequest) {
+	const previous = await readLocalRedeploymentJson(join(directory, excludedSourcesFilename));
+	if (previous === null) return [];
+	return z
+		.object({ requestSha256: z.literal(frozen.requestSha256), sources: z.array(z.string().regex(/^[0-9a-f]{64}$/u)) })
+		.parse(previous).sources;
+}
+
+// 预算派发前只在新目录留存旧来源的摘要。补授权与此处使用相同文件锁，避免观察后并发补入旧许可。
+export async function excludeCancelledAuthorizationSources(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	sources: string[],
+) {
+	return lockedFileSystem.withLock(
+		{ path: join(directory, "redeployment-session-interruption-authorization") },
+		async () => {
+			const interruption = await readLocalRedeploymentSessionInterruptionAuthorization(directory, frozen);
+			const excluded = [...new Set([...(await readExcludedAuthorizationSources(directory, frozen)), ...sources])];
+			if (interruption && excluded.includes(localRedeploymentSha256(interruption.sourceReference))) return false;
+			await writeLocalRedeploymentJson(join(directory, excludedSourcesFilename), {
+				requestSha256: frozen.requestSha256,
+				sources: excluded,
+			});
+			return true;
+		},
+	);
+}
+
 export async function readLocalRedeploymentSessionInterruptionAuthorization(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
@@ -201,6 +234,12 @@ export async function readLocalRedeploymentSessionInterruptionAuthorization(
 	const stored = await readLocalRedeploymentJson(join(directory, sessionInterruptionAuthorizationFilename));
 	if (stored === null) return frozen.request.nonPreservableSessionInterruptionAuthorization ?? null;
 	const receipt = storedSessionInterruptionAuthorizationSchema.parse(stored);
+	if (
+		(await readExcludedAuthorizationSources(directory, frozen)).includes(
+			localRedeploymentSha256(receipt.authorization.sourceReference),
+		)
+	)
+		throw new LocalRedeploymentIdentityMismatch("不能复用已撤销部署的授权来源");
 	if (receipt.requestSha256 !== frozen.requestSha256)
 		throw new LocalRedeploymentIdentityMismatch("会话中断授权与本次冻结请求不匹配");
 	if (
@@ -221,6 +260,12 @@ export async function authorizeLocalRedeploymentSessionInterruption(directory: s
 			const frozen = await readFrozenLocalRedeploymentRequest(directory);
 			await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 			const previous = await readLocalRedeploymentSessionInterruptionAuthorization(directory, frozen);
+			if (
+				(await readExcludedAuthorizationSources(directory, frozen)).includes(
+					localRedeploymentSha256(authorization.sourceReference),
+				)
+			)
+				throw new LocalRedeploymentIdentityMismatch("不能复用已撤销部署的授权来源");
 			if (previous && JSON.stringify(previous) !== JSON.stringify(authorization))
 				throw new LocalRedeploymentIdentityMismatch("本轮已绑定另一条会话中断授权");
 			assertLocalRedeploymentNotRevoked(directory);
@@ -375,6 +420,7 @@ function optionalPredecessorEvidenceUnavailable(error: unknown): null {
 export async function canonicalizeLocalRedeploymentRequest(
 	parsedRequest: LocalRedeploymentRequest,
 ): Promise<LocalRedeploymentRequest> {
+	const evidenceCheckout = parsedRequest.recoveryEvidenceCheckoutPath;
 	return {
 		...parsedRequest,
 		...(parsedRequest.previousDeploymentExecution
@@ -389,6 +435,12 @@ export async function canonicalizeLocalRedeploymentRequest(
 				}
 			: {}),
 		sourceCheckoutPath: await realpath(parsedRequest.sourceCheckoutPath),
+		// 派发以后取证树可以回收。仅在实际取证时要求该规范目录仍存在。
+		...(evidenceCheckout
+			? {
+					recoveryEvidenceCheckoutPath: await resolveCanonicalDeploymentTargetPath(evidenceCheckout),
+				}
+			: {}),
 		originatingTaskWorktreePath: await realpath(parsedRequest.originatingTaskWorktreePath),
 		distributionDirectoryPath: existsSync(parsedRequest.distributionDirectoryPath)
 			? await realpath(parsedRequest.distributionDirectoryPath)
