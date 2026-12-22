@@ -809,7 +809,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		sessions
 			.command("inspect-history")
 			.description(
-				"先用 task lookup 找旧卡，再只读下探指定会话历史（Level 0 缩略 / Level 1 过程组 / Level 2 单项原文 / 搜索）。",
+				"已启用热索引时可先用 task lookup --hot 找卡。只读下探会话历史（Level 0 缩略 / Level 1 过程组 / Level 2 单项原文 / 搜索）。",
 			),
 	)
 		.requiredOption("--session-id <id>", "同一任务内的精确会话 ID。")

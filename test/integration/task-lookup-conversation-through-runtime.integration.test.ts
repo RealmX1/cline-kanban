@@ -233,6 +233,7 @@ it("真实 HTTP、共享 Context 与 API 执行器支持多轮查卡、预览和
 		expect(new URL(output.cards[0].url).searchParams.get("task")).toBe("def34");
 		expect(output.cards[0].evidence[0]).toContain("支持自然语言查卡");
 		expect(modelFixture.requests).toHaveLength(4);
+		expect((await service.listConversations()).map((c) => c.conversationId)).toEqual([conversation.conversationId]);
 		expect(await loadWorkspaceBoardById(workspace.workspaceId)).toEqual(originalBoard);
 	} finally {
 		await service.close();

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -90,8 +90,140 @@ async function waitForTurn(service: ReturnType<typeof createTaskLookupConversati
 	await service.waitForIdle();
 	return await service.getConversation(conversationId);
 }
+describe("CLI 单问只在内存里执行", () => {
+	const input = { contextWorkspaceId: "project-a", questionText: "查卡" };
+	it.each([true, false])("成功及回退不写会话、模型快照或广播，并报告迁出卡，hot=%s", async (hot) => {
+		const { dependencies, materials } = await setup();
+		const onConversationUpdated = vi.fn();
+		const service = createTaskLookupConversationService({
+			...dependencies,
+			onConversationUpdated,
+			collectMaterials: async () => ({
+				materials: [...materials, { ...material("moved"), movedOut: true }],
+				missingContextParts: [],
+			}),
+		});
+		try {
+			const response = await service.lookupOnce({ ...input, ...(hot ? { hotIndex: true as const } : {}) });
+			if (!response.ok) throw new Error(response.error);
+			expect(response.result.candidates.length).toBe(2);
+			expect(response.result.contextCompleteness).toContain("已排除 1 张迁出卡。");
+			expect(response.result.candidates[0].evidence).toEqual(["模型转述 · 当前任务要求"]);
+			expect(await service.listConversations()).toEqual([]);
+			expect(await readdir(dependencies.storageDirectoryPath)).toEqual([]);
+			expect(onConversationUpdated).not.toHaveBeenCalled();
+		} finally {
+			await service.close();
+		}
+	});
+	it("调用失败只返回固定分类，取消、超时和关闭都不留会话", async () => {
+		const { dependencies } = await setup();
+		const fail = createTaskLookupConversationService({
+			...dependencies,
+			executeAgent: async () => {
+				throw new Error("You've hit your usage limit. Try again at PRIVATE_TIME");
+			},
+		});
+		const error = await fail.lookupOnce(input);
+		expect(error).toMatchObject({ ok: false, error: "查卡执行失败。" });
+		expect(JSON.stringify(error)).not.toContain("PRIVATE_TIME");
+		await fail.close();
+		const waiting = createTaskLookupConversationService({
+			...dependencies,
+			collectMaterials: () => new Promise(() => {}),
+		});
+		const canceled = new AbortController();
+		const first = waiting.lookupOnce(input, canceled.signal);
+		canceled.abort();
+		expect(await first).toMatchObject({ ok: false, error: "查卡已取消。" });
+		expect(await waiting.lookupOnce({ ...input, timeoutMs: 25 })).toMatchObject({
+			ok: false,
+			error: "查卡请求超时。",
+		});
+		const last = waiting.lookupOnce(input);
+		await waiting.close();
+		expect((await last).ok).toBe(false);
+		expect(await readdir(dependencies.storageDirectoryPath)).toEqual([]);
+	});
+	it("截断前阻断卡片和模型结果中的敏感信号", async () => {
+		const { dependencies, materials } = await setup();
+		materials[0].title = `${"标题".repeat(100)}weekly limit 11% remaining`;
+		const response = await createTaskLookupConversationService(dependencies).lookupOnce(input);
+		expect(response).toMatchObject({ ok: false, error: "查卡结果不可用。" });
+		const payload = compactTaskLookupResult("id", {
+			answerText: "正常",
+			candidates: [],
+			contextAsOf: 1,
+			contextCompleteness: ["You've hit your usage limit"],
+		});
+		expect(payload).toEqual({ ok: false, conversationId: "id", error: "查卡结果不可用。" });
+	});
+});
 describe("热索引单问", () => {
-	it.each([true, false])("常规查卡与回退不选晚建卡，不展示无法核对的引文，hot=%s", async (hot) => {
+	it("范围外精确卡号不启动宿主，敏感材料不进索引或冷标题", async () => {
+		const safe = material("aaa11");
+		const blocked = { ...material("bbb22"), title: "synthetic-marker", prompt: "weekly limit 17% remaining" };
+		const cards = [safe, blocked];
+		const start = vi.fn(async () => ({
+			inject: vi.fn(async (_text: string) => {}),
+			ask: vi.fn(async (_text: string) => ({ verdict: "not_found" as const, matches: [] })),
+			close: async () => {},
+		}));
+		const hot = createHotTaskLookup(start);
+		await hot.query(
+			async () => cards,
+			"找旧卡",
+			new AbortController().signal,
+			async () => ({ materials: cards, missingContextParts: [] }),
+		);
+		const host = await start.mock.results[0].value;
+		expect(JSON.stringify([host.inject.mock.calls, host.ask.mock.calls])).not.toContain("synthetic-marker");
+		await hot.close();
+	});
+	it("并发问题等前一分身释放后才读最新材料，单个项目歧义不影响其他项目", async () => {
+		const m = material("red", "alpha");
+		m.taskReference.taskIncarnationCreatedAtEpochMs = 2;
+		const a = { ...m, title: "后续雪莲研究", lastActivityAt: 9 };
+		const b = { ...material("ice", "beta"), title: "雪莲培育研究", lastActivityAt: 8 };
+		const cardSet = [
+			a,
+			b,
+			{ ...material("old", "alpha"), title: "雪莲研究", lastActivityAt: 0 },
+			...Array.from({ length: 1022 }, (_, i) => ({ ...material(String(i)), lastActivityAt: 1 })),
+		];
+		const key = (m: TaskIndexingMaterial) => [...hotLookupRows([m]).cards.keys()][0];
+		const gate = createSynchronizationBarrier(),
+			entered = createSynchronizationBarrier();
+		const ask = vi.fn(async () => {
+			entered.release();
+			await gate.promise;
+			return {
+				verdict: "direct" as const,
+				matches: [
+					{ key: key(a), reason: "甲", quote: "雪莲研究" },
+					{ key: key(b), reason: "乙", quote: "雪莲培育" },
+				],
+			};
+		});
+		const read = vi.fn(async () => cardSet);
+		const hot = createHotTaskLookup(async () => ({ inject: async () => {}, ask, close: async () => {} }));
+		const query = () =>
+			hot.query(read, "最初雪莲研究", new AbortController().signal, async () => ({
+				materials: cardSet,
+				missingContextParts: [],
+			}));
+		const first = query();
+		await entered.promise;
+		const second = query();
+		await Promise.resolve();
+		expect(read).toHaveBeenCalledOnce();
+		gate.release();
+		const pair = await Promise.all([first, second]);
+		for (const item of pair) expect(item.result.candidates.map((c) => c.taskReference.workspaceId)).toEqual(["beta"]);
+		expect(read).toHaveBeenCalledTimes(2);
+		await hot.close();
+	});
+	it.each([true, false])("常规查卡与回退不选晚建卡，保留并标注未核实的证据，hot=%s", async (hot) => {
 		const { dependencies, materials } = await setup();
 		const future = material("later");
 		future.taskReference.taskIncarnationCreatedAtEpochMs = Date.now() + 3600000;
@@ -115,8 +247,7 @@ describe("热索引单问", () => {
 		});
 		const turn = (await waitForTurn(service, conversationId)).turns[0];
 		expect(turn.status).toBe("completed");
-		expect(turn.result?.candidates[0].evidence).toHaveLength(0);
-		expect(turn.result?.candidates[0].limitations[0]).toContain("未核到逐字引文");
+		expect(turn.result?.candidates[0].evidence).toEqual(["模型转述 · 当前任务要求"]);
 		await service.close();
 	});
 	it.each(["main", "native"])("查卡期间换绑 %s，不能向新会话链接旧证据", async (kind) => {
@@ -155,21 +286,32 @@ describe("热索引单问", () => {
 			...Array.from({ length: 1023 }, (_, i) => ({ ...material(String(i)), lastActivityAt: 2 })),
 		];
 		const key = [...hotLookupRows([related]).cards.keys()][0];
-		const hot = createHotTaskLookup(async () => ({
-			inject: async () => {},
-			close: async () => {},
-			ask: async () => ({ verdict: "direct", matches: [{ key, quote: "abc12", reason: "引用" }] }),
+		const ask = vi.fn(async () => ({
+			verdict: "direct" as const,
+			matches: [{ key, quote: "abc12", reason: "引用" }],
 		}));
-		const { result } = await hot.query(materials, "查 abc12", new AbortController().signal, async () => ({
-			materials,
-			missingContextParts: [],
-		}));
+		const hot = createHotTaskLookup(async () => ({ inject: async () => {}, close: async () => {}, ask }));
+		const { result } = await hot.query(
+			async () => materials,
+			"查 abc12",
+			new AbortController().signal,
+			async () => ({
+				materials,
+				missingContextParts: [],
+			}),
+		);
 		expect(result.answerText).toContain("没找到");
 		expect(result.candidates).toEqual([]);
-		const next = await hot.query(materials, "查 abc12 的后续卡", new AbortController().signal, async () => ({
-			materials,
-			missingContextParts: [],
-		}));
+		expect(ask).not.toHaveBeenCalled();
+		const next = await hot.query(
+			async () => materials,
+			"查 abc12 的后续卡",
+			new AbortController().signal,
+			async () => ({
+				materials,
+				missingContextParts: [],
+			}),
+		);
 		expect(next.result.candidates.map((c) => c.taskReference.taskId)).toEqual(["ec345"]);
 		await hot.close();
 	});
@@ -177,7 +319,7 @@ describe("热索引单问", () => {
 		const materials = [material("first"), material("later"), material("third")];
 		const hits = materials.map((m) => ({
 			key: [...hotLookupRows([m]).cards.keys()][0],
-			quote: m.taskReference.taskId === "third" ? " " : "查卡",
+			quote: m.taskReference.taskId === "third" ? " " : "任务查卡",
 			reason: "需求",
 		}));
 		const hot = createHotTaskLookup(async () => ({
@@ -185,14 +327,19 @@ describe("热索引单问", () => {
 			close: async () => {},
 			ask: async () => ({ verdict: "direct", matches: hits }),
 		}));
-		const { result } = await hot.query(materials, "查卡", new AbortController().signal, async () => ({
-			materials: [
-				{ ...materials[0], sessionId: "new" },
-				{ ...materials[1], missingContextParts: ["session_intent_scan_bounded"] },
-				materials[2],
-			],
-			missingContextParts: [],
-		}));
+		const { result } = await hot.query(
+			async () => materials,
+			"查卡",
+			new AbortController().signal,
+			async () => ({
+				materials: [
+					{ ...materials[0], sessionId: "new" },
+					{ ...materials[1], missingContextParts: ["session_intent_scan_bounded"] },
+					materials[2],
+				],
+				missingContextParts: [],
+			}),
+		);
 		expect(result.candidates.map((x) => x.taskReference.taskId)).toEqual(["later"]);
 		expect(result.candidates[0].limitations).toContain("session_intent_scan_bounded");
 		expect(result.contextCompleteness.join(" ")).toMatch(/候选已变化/);
@@ -204,10 +351,15 @@ describe("热索引单问", () => {
 		const start = vi.fn(async () => ({ ask, inject: async () => {}, close: async () => {}, disconnected: false }));
 		const hot = createHotTaskLookup(start);
 		const query = () =>
-			hot.query(materials, "查卡", new AbortController().signal, async () => ({
-				materials,
-				missingContextParts: [],
-			}));
+			hot.query(
+				async () => materials,
+				"查卡",
+				new AbortController().signal,
+				async () => ({
+					materials,
+					missingContextParts: [],
+				}),
+			);
 		ask.mockRejectedValueOnce(new Error("分身失败"));
 		await expect(query()).rejects.toThrow("分身失败");
 		await query();
@@ -239,7 +391,7 @@ describe("热索引单问", () => {
 		const close = vi.fn(async () => {});
 		const hot = createHotTaskLookup(async () => ({ ask, inject, close }));
 		const collect = async () => ({ materials, missingContextParts: [] });
-		const query = (q: string) => hot.query(materials, q, new AbortController().signal, collect);
+		const query = (q: string) => hot.query(async () => materials, q, new AbortController().signal, collect);
 		await query("第一个问题");
 		materials[2].title = "近期改名";
 		const { result } = await query("第二个问题");
@@ -254,10 +406,15 @@ describe("热索引单问", () => {
 		});
 		await expect(query("失效引用")).rejects.toThrow("未知");
 		await expect(
-			hot.query(materials, "已迁出", new AbortController().signal, async () => ({
-				materials: [],
-				missingContextParts: [],
-			})),
+			hot.query(
+				async () => materials,
+				"已迁出",
+				new AbortController().signal,
+				async () => ({
+					materials: [],
+					missingContextParts: [],
+				}),
+			),
 		).rejects.toThrow("候选已变化");
 		await hot.close();
 		expect(close).toHaveBeenCalledOnce();
@@ -270,7 +427,7 @@ describe("热索引单问", () => {
 		};
 		const materials = [old, later];
 		const key = (m: TaskIndexingMaterial) => [...hotLookupRows([m]).cards.keys()][0];
-		const hit = (key: string) => ({ key, quote: "查卡", reason: "原记录" });
+		const hit = (key: string) => ({ key, quote: "任务查卡", reason: "原记录" });
 		const ask = vi.fn(async () => ({
 			verdict: "direct" as const,
 			matches: [hit("unknown"), hit(key(old)), hit(key(later)), hit(key(old))],
@@ -280,7 +437,7 @@ describe("热索引单问", () => {
 			materials,
 			missingContextParts: [],
 		}));
-		const query = () => hot.query(materials, "找旧卡", new AbortController().signal, collect, 1);
+		const query = () => hot.query(async () => materials, "找旧卡", new AbortController().signal, collect, 1);
 		const { result } = await query();
 		expect(result.candidates.map((c) => c.taskReference.taskId)).toEqual(["orig"]);
 		expect(result.contextCompleteness.join(" ")).toContain("未知或重复引用");
@@ -311,16 +468,21 @@ describe("热索引单问", () => {
 			ask: async () => ({
 				verdict: "direct",
 				matches: [
-					{ key, quote: "石榴", reason: "匹配" },
+					{ key, quote: "修改石榴", reason: "匹配" },
 					{ key: [...hotLookupRows([materials[2]]).cards.keys()][0], quote: " ", reason: "不可核验" },
 				],
 			}),
 		}));
 		const query = (question: string) =>
-			hot.query(materials, question, new AbortController().signal, async () => ({
-				materials,
-				missingContextParts: [],
-			}));
+			hot.query(
+				async () => materials,
+				question,
+				new AbortController().signal,
+				async () => ({
+					materials,
+					missingContextParts: [],
+				}),
+			);
 		expect((await query("石榴色系最初的卡")).result.answerText).toContain("没找到");
 		expect((await query("修改石榴色号")).result.candidates[0].taskReference.taskId).toBe("newer");
 		await hot.close();
@@ -336,11 +498,16 @@ describe("热索引单问", () => {
 		const inject = vi.fn(async (_text: string) => {});
 		const ask = vi.fn(async (_question: string) => ({
 			verdict: "outside" as const,
-			matches: [{ key: "wrong", reason: "仅近似", quote: "查卡" }],
+			matches: [{ key: "wrong", reason: "仅近似", quote: "任务查卡" }],
 		}));
 		const hot = createHotTaskLookup(async () => ({ ask, inject, close: async () => {} }));
 		const collect = vi.fn(async () => ({ materials, missingContextParts: [] }));
-		const { result } = await hot.query([...materials, hidden], "原始登山靴", new AbortController().signal, collect);
+		const { result } = await hot.query(
+			async () => [...materials, hidden],
+			"原始登山靴",
+			new AbortController().signal,
+			collect,
+		);
 		expect(inject.mock.calls[0][0]).not.toContain(hidden.title);
 		expect(ask.mock.calls[0][0]).toContain(hidden.title);
 		expect(ask.mock.calls[0][0]).not.toContain(hidden.prompt);
@@ -357,10 +524,15 @@ describe("热索引单问", () => {
 			close: async () => {},
 			ask: async () => ({ verdict: "direct", matches: [{ key, reason: "表面相关", quote: "伪造证据" }] }),
 		}));
-		const { result } = await hot.query(materials, "检索", new AbortController().signal, async () => ({
-			materials,
-			missingContextParts: [],
-		}));
+		const { result } = await hot.query(
+			async () => materials,
+			"检索",
+			new AbortController().signal,
+			async () => ({
+				materials,
+				missingContextParts: [],
+			}),
+		);
 		expect(result.answerText).toContain("没找到");
 		expect(result.candidates).toEqual([]);
 		await hot.close();
@@ -373,7 +545,7 @@ describe("热索引单问", () => {
 			close: async () => {},
 			ask: async () => ({
 				verdict: "direct" as const,
-				matches: [{ key, reason: "相关", quote: "查卡" }],
+				matches: [{ key, reason: "相关", quote: "任务查卡" }],
 				usage: { inputTokens: 8000, cachedInputTokens: 7000, outputTokens: 21 },
 			}),
 		}));
@@ -390,6 +562,7 @@ describe("热索引单问", () => {
 		expect(turn.executions[0].cacheReadTokens).toBe(7000);
 		if (!turn.result) throw new Error("未保存查询结果");
 		const output = compactTaskLookupResult(conversationId, turn.result);
+		if (!output.ok) throw new Error("缺失候选");
 		expect(output.cards[0].url).toContain(`/${output.cards[0].workspaceId}?task=${output.cards[0].taskId}`);
 		expect(output.cards[0].evidence[0]).toContain("查卡");
 		await expect(service.submitTurn(input)).rejects.toThrow("requestId");

@@ -1,11 +1,13 @@
 import { spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { copyFile, mkdir, mkdtemp, rm, stat, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { resolveUserCodexHomeDirectoryPath } from "../codex-conversation-storage/codex-conversation-storage-home";
 import { resolvePreferredCodexBinary } from "../codex-conversation-storage/resolve-preferred-codex-binary";
 import { withCodexAppServerRequestConnection } from "../codex-native-session-protocol/codex-app-server-request-connection";
 import type { CodexAppServerRequestPort } from "../codex-native-session-protocol/codex-native-conversation-history";
+import type { taskLookupOnceOutputSchema } from "../core/task-lookup-conversation-contract";
 
 export const HOT_LOOKUP_MODEL = "gpt-6.3-astra";
 const instructions =
@@ -86,11 +88,26 @@ export async function withHotLookupHome<T>(run: (home: string) => Promise<T>): P
 	}
 }
 
-export async function startHotLookupCodex() {
+export class HotLookupFailure extends Error {
+	constructor(readonly category: Extract<z.infer<typeof taskLookupOnceOutputSchema>, { ok: false }>["error"]) {
+		super(category);
+	}
+}
+
+function safeFailure(error: unknown) {
+	return error instanceof HotLookupFailure ? error : new HotLookupFailure("查卡执行失败。");
+}
+
+function turnFailure(info: unknown) {
+	if (info === "unauthorized" || info === "authenticationFailed") return new HotLookupFailure("查卡模型认证不可用。");
+	return new HotLookupFailure(info ? "查卡模型暂不可用。" : "查卡执行失败。");
+}
+
+export async function startHotLookupCodex(signal?: AbortSignal) {
 	const binary = await resolvePreferredCodexBinary();
 	let disconnected = false;
 	let cwd = "";
-	const source = process.env.CODEX_HOME || join(homedir(), ".codex");
+	const source = resolveUserCodexHomeDirectoryPath();
 	let notify: Notification | undefined;
 	let release: () => void = () => {};
 	const stopped = new Promise<void>((resolve) => {
@@ -100,14 +117,27 @@ export async function startHotLookupCodex() {
 	const connected = new Promise<CodexAppServerRequestPort>((resolve) => {
 		ready = resolve;
 	});
+	const stop = new AbortController();
+	const invalidate = () => {
+		disconnected = true;
+		release();
+		stop.abort();
+	};
+	signal?.throwIfAborted();
+	signal?.addEventListener("abort", invalidate, { once: true });
 	const done = withHotLookupHome(async (home) => {
+		stop.signal.throwIfAborted();
 		cwd = join(home, "empty");
 		await mkdir(cwd);
-		await copyFile(join(source, "auth.json"), join(home, "auth.json"));
+		const auth = join(source, "auth.json");
+		if (!(await stat(auth).catch(() => null))?.isFile())
+			throw new HotLookupFailure("查卡缺少文件登录，不支持仅钥匙串登录。");
+		await symlink(auth, join(home, "auth.json"), "file");
 		await copyFile(join(source, "models_cache.json"), join(home, "models_cache.json")).catch(() => undefined);
 		await withCodexAppServerRequestConnection(
 			{
 				workingDirectory: cwd,
+				signal: stop.signal,
 				binary,
 				resolvePreferredBinary: false,
 				experimentalApi: true,
@@ -116,6 +146,11 @@ export async function startHotLookupCodex() {
 					CODEX_HOME: home,
 					CODEX_SQLITE_HOME: home,
 					PATH: process.env.PATH,
+					HTTPS_PROXY: process.env.HTTPS_PROXY,
+					HTTP_PROXY: process.env.HTTP_PROXY,
+					ALL_PROXY: process.env.ALL_PROXY,
+					NO_PROXY: process.env.NO_PROXY,
+					SSL_CERT_FILE: process.env.SSL_CERT_FILE,
 					LANG: "en_US.UTF-8",
 				},
 				argumentsBeforeSubcommand: [
@@ -143,8 +178,8 @@ export async function startHotLookupCodex() {
 		);
 	});
 	const close = async () => {
-		release();
-		await done;
+		invalidate();
+		await done.catch(() => undefined);
 	};
 	try {
 		const port = await Promise.race([
@@ -154,34 +189,52 @@ export async function startHotLookupCodex() {
 			}),
 		]);
 		const parent = threadSchema.parse(await port.request("thread/start", { ...profile, cwd })).thread.id;
+		const cleanup = async (method: "turn/interrupt" | "thread/unsubscribe", params: Record<string, unknown>) => {
+			if (disconnected) return;
+			// 清理超时只废弃专属进程，不改写已经收到的答案或失败。
+			const timer = setTimeout(invalidate, 500);
+			try {
+				await port.request(method, params);
+			} catch {
+				invalidate();
+			} finally {
+				clearTimeout(timer);
+			}
+		};
 		return {
 			close,
 			get disconnected() {
 				return disconnected;
 			},
-			inject: async (text: string) => {
-				await port.request("thread/inject_items", {
-					threadId: parent,
-					items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }],
-				});
+			inject: async (text: string, abort?: AbortSignal) => {
+				abort?.throwIfAborted();
+				abort?.addEventListener("abort", invalidate, { once: true });
+				try {
+					await port.request("thread/inject_items", {
+						threadId: parent,
+						items: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }],
+					});
+				} catch (error) {
+					invalidate();
+					throw safeFailure(error);
+				} finally {
+					abort?.removeEventListener("abort", invalidate);
+				}
 			},
 			ask: async (text: string, signal: AbortSignal): Promise<Reply> => {
 				signal.throwIfAborted();
-				let id: string;
+				let id: string | undefined, turnId: string | undefined;
+				let failed = false;
+				const deadline = AbortSignal.any([signal, AbortSignal.timeout(120000)]);
+				deadline.addEventListener("abort", invalidate, { once: true });
 				try {
 					const fork = threadSchema.parse(
 						await port.request("thread/fork", { threadId: parent, ephemeral: true, excludeTurns: true }),
 					);
+					if (fork.thread.id === parent || fork.thread.forkedFromId !== parent)
+						throw new HotLookupFailure("查卡执行失败。");
 					id = fork.thread.id;
-					if (id === parent || fork.thread.forkedFromId !== parent) throw new Error("查卡分身来源不匹配。");
-				} catch (error) {
-					// 父线程也可能先于连接失效，本次请求不重发，下次重建。
-					disconnected = true;
-					release();
-					throw error;
-				}
-				try {
-					signal.throwIfAborted();
+					deadline.throwIfAborted();
 					// stdio 同一数据块可能同时包含 turn/start 响应和首批通知。
 					const early: [string, unknown][] = [];
 					notify = (method, params) => early.push([method, params]);
@@ -194,11 +247,12 @@ export async function startHotLookupCodex() {
 							outputSchema: z.toJSONSchema(matches),
 						}),
 					);
-					const deadline = AbortSignal.any([signal, AbortSignal.timeout(120000)]);
+					turnId = turn.id;
+					deadline.removeEventListener("abort", invalidate);
 					return await new Promise<Reply>((resolve, reject) => {
 						let usage: Usage | undefined;
 						const answers: string[] = [];
-						const abort = () => reject(new Error("查卡分身已取消或超时。"));
+						const abort = () => reject(new HotLookupFailure(signal.aborted ? "查卡已取消。" : "查卡请求超时。"));
 						if (deadline.aborted) return abort();
 						deadline.addEventListener("abort", abort, { once: true });
 						notify = (method, params) => {
@@ -220,7 +274,7 @@ export async function startHotLookupCodex() {
 											.object({
 												id: z.string(),
 												status: z.string(),
-												error: z.object({ message: z.string() }).nullish(),
+												error: z.object({ codexErrorInfo: z.unknown().optional() }).nullish(),
 											})
 											.optional(),
 										tokenUsage: z.unknown().optional(),
@@ -233,7 +287,15 @@ export async function startHotLookupCodex() {
 								if (method === "item/completed" || method === "item/started") {
 									const item = z
 										.object({
-											type: z.enum(["userMessage", "reasoning", "agentMessage"]),
+											type: z.enum([
+												"userMessage",
+												"reasoning",
+												"agentMessage",
+												"plan",
+												"contextCompaction",
+												"enteredReviewMode",
+												"exitedReviewMode",
+											]),
 											text: z.string().optional(),
 											phase: z.string().nullish(),
 										})
@@ -249,26 +311,40 @@ export async function startHotLookupCodex() {
 								if (method === "turn/completed") {
 									deadline.removeEventListener("abort", abort);
 									if (event.data.turn?.status !== "completed")
-										throw new Error(event.data.turn?.error?.message ?? "分身调用失败。");
+										throw turnFailure(event.data.turn?.error?.codexErrorInfo);
 									if (answers.length !== 1 || !answers[0]) throw new Error("分身未返回唯一答案。");
 									const result = matches.parse(JSON.parse(answers[0]));
 									if (result.matches.length > 5) throw new Error("分身候选过多。");
+
 									resolve({ ...result, usage });
 								}
 							} catch (error) {
-								reject(error);
+								deadline.removeEventListener("abort", abort);
+								reject(safeFailure(error));
 							}
 						};
 						for (const [method, params] of early) notify(method, params);
 					});
-				} finally {
+				} catch (error) {
 					notify = undefined;
-					await port.request("thread/unsubscribe", { threadId: id });
+					failed = true;
+					if (id && turnId) await cleanup("turn/interrupt", { threadId: id, turnId });
+
+					if (signal.aborted) throw new HotLookupFailure("查卡已取消。");
+					if (deadline.aborted) throw new HotLookupFailure("查卡请求超时。");
+					throw safeFailure(error);
+				} finally {
+					deadline.removeEventListener("abort", invalidate);
+					notify = undefined;
+					if (id) await cleanup("thread/unsubscribe", { threadId: id });
+					if (failed && (!signal.aborted || !turnId)) invalidate();
 				}
 			},
 		};
 	} catch (error) {
 		await close();
-		throw error;
+		throw safeFailure(error);
+	} finally {
+		signal?.removeEventListener("abort", invalidate);
 	}
 }

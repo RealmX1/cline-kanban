@@ -428,6 +428,11 @@ export function TaskLookupWorkbenchView({
 								{turn.result.contextCompleteness.length ? (
 									<details className="text-xs text-text-secondary">
 										<summary>材料完整度与局限</summary>
+										{turn.result.contextCompleteness
+											.filter((part) => /^已排除 \d+ 张迁出卡。$/u.test(part))
+											.map((part) => (
+												<p key={part}>{part}</p>
+											))}
 										<p className="mt-2">
 											部分索引背景材料缺失或被裁剪。可在候选详情核对当前完整要求；材料不足不代表相关功能不存在。
 										</p>

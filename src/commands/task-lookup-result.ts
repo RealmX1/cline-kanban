@@ -1,9 +1,12 @@
+import { isTaskLookupOutputSafeForAgent } from "../core/quota-blind-prompt-egress-firewall";
 import { buildKanbanRuntimeUrl } from "../core/runtime-endpoint";
 import type { TaskLookupTurn } from "../core/task-lookup-conversation-contract";
 
 export function compactTaskLookupResult(conversationId: string, result: NonNullable<TaskLookupTurn["result"]>) {
+	if (!isTaskLookupOutputSafeForAgent(result))
+		return { ok: false as const, conversationId, error: "查卡结果不可用。" };
 	return {
-		ok: true,
+		ok: true as const,
 		conversationId,
 		summary: result.answerText.slice(0, 480),
 		omittedCardCount: Math.max(0, result.candidates.length - 5),

@@ -155,6 +155,28 @@ export const submitTaskLookupTurnRequestSchema = z.object({
 	explicitlyRecoveredUnownedTurnId: z.string().optional(),
 	scope: taskLookupScopeSchema.optional(),
 });
+export const taskLookupOnceInputSchema = submitTaskLookupTurnRequestSchema
+	.pick({ questionText: true, hotIndex: true })
+	.extend({
+		contextWorkspaceId: z.string().trim().min(1),
+		timeoutMs: z.number().int().positive().max(210000).default(210000),
+	});
+export const taskLookupOnceOutputSchema = z.discriminatedUnion("ok", [
+	z.object({ ok: z.literal(true), conversationId: z.string().uuid(), result: taskLookupResultSchema }),
+	z.object({
+		ok: z.literal(false),
+		conversationId: z.string().uuid(),
+		error: z.enum([
+			"查卡模型暂不可用。",
+			"查卡执行失败。",
+			"查卡缺少文件登录，不支持仅钥匙串登录。",
+			"查卡模型认证不可用。",
+			"查卡已取消。",
+			"查卡请求超时。",
+			"查卡结果不可用。",
+		]),
+	}),
+]);
 export const taskLookupConversationIdentitySchema = z.object({ conversationId: z.string().uuid() });
 export const taskLookupCandidatePreviewRequestSchema = taskLookupConversationIdentitySchema.extend({
 	taskReference: kanbanBoardCardWorkUnitQualifiedReferenceSchema,

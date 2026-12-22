@@ -32,6 +32,7 @@ export async function withCodexAppServerRequestConnection<T>(
 		experimentalApi?: boolean;
 		onNotification?: (method: string, params: unknown) => void;
 		onConnectionClosed?: () => void;
+		signal?: AbortSignal;
 		resolvePreferredBinary?: boolean;
 	},
 	operation: (connection: CodexAppServerRequestPort) => Promise<T>,
@@ -84,6 +85,7 @@ export async function withCodexAppServerRequestConnection<T>(
 		"app-server",
 		"--stdio",
 	];
+	input.signal?.throwIfAborted();
 	const child = spawn(binary, nativeLaunchArguments, {
 		cwd: input.workingDirectory,
 		env: environment,
@@ -97,14 +99,21 @@ export async function withCodexAppServerRequestConnection<T>(
 	let sequence = 0;
 	let closed = false;
 	const rejectPending = (error: Error) => {
-		if (!closed) input.onConnectionClosed?.();
+		if (closed) return;
 		closed = true;
 		for (const entry of pending.values()) {
 			clearTimeout(entry.timer);
 			entry.reject(error);
 		}
 		pending.clear();
+		try {
+			input.onConnectionClosed?.();
+		} catch {
+			/* 观察回调不能阻止连接回收。 */
+		}
 	};
+	const abort = () => rejectPending(new Error("Codex 原生操作已取消。"));
+	input.signal?.addEventListener("abort", abort, { once: true });
 	let processClosed = false;
 	const processClose = new Promise<void>((resolveClose) =>
 		child.once("close", (code, signal) => {
@@ -192,6 +201,7 @@ export async function withCodexAppServerRequestConnection<T>(
 		child.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
 		return await operation(connection);
 	} finally {
+		input.signal?.removeEventListener("abort", abort);
 		rejectPending(new Error("Codex 原生操作已结束。"));
 		child.stdout.off("data", acceptStdoutBytes);
 		child.stdout.off("end", acceptStdoutEnd);

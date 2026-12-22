@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import pLimit from "p-limit";
+import { isTaskLookupTextSafeForAgent } from "../core/quota-blind-prompt-egress-firewall";
 import type { TaskIndexingMaterial } from "../core/task-indexing-support-contract";
 import type { TaskLookupTurn } from "../core/task-lookup-conversation-contract";
 import { HOT_LOOKUP_MODEL, startHotLookupCodex } from "./hot-task-lookup-codex";
@@ -43,7 +44,7 @@ function lookupBoundary(materials: Material[], cards: Map<string, Material>, que
 		const title = m.title.slice(0, 64);
 		const common = [...terms(title)].filter((word) => query.has(word));
 		for (const word of common) frequency.set(word, (frequency.get(word) ?? 0) + 1);
-		const exact = query.has(m.taskReference.taskId);
+		const exact = query.has(m.taskReference.taskId.toLowerCase());
 		if (!cards.has(keyOf(m)) && (exact || common.length)) cold.push({ m, title, common, exact });
 	}
 	const weight = (word: string) => 1 / (frequency.get(word) ?? 1);
@@ -54,30 +55,21 @@ function lookupBoundary(materials: Material[], cards: Map<string, Material>, que
 	return {
 		exactOutside:
 			Boolean(requestedId) &&
-			cold.some(({ m }) => m.taskReference.taskId === requestedId) &&
-			![...cards.values()].some((m) => m.taskReference.taskId === requestedId),
+			cold.some(({ m }) => m.taskReference.taskId.toLowerCase() === requestedId) &&
+			![...cards.values()].some((m) => m.taskReference.taskId.toLowerCase() === requestedId),
 		outsideTitles: hints.map(({ m, title }) => [m.taskReference.workspaceId, title, creationDay(m)]),
 		// 追溯源头时，若更早的同项目冷卡也包含罕见主题词，仅凭后续卡不能断定最初来源。
-		ambiguousOrigin(selected: Pick<Material, "taskReference" | "title">[]) {
+		ambiguousOrigin(item: Pick<Material, "taskReference" | "title">) {
 			if (!/\b(original|earliest|initial|first)\b|最早|最初|原先|原始|源头/iu.test(question)) return false;
-			return cold.some(({ m, common }) => {
-				const sameProject = selected.filter(
-					(item) => item.taskReference.workspaceId === m.taskReference.workspaceId,
-				);
-				return (
-					sameProject.length > 0 &&
-					sameProject.every(
-						(item) =>
-							item.taskReference.taskIncarnationCreatedAtEpochMs >
-							m.taskReference.taskIncarnationCreatedAtEpochMs,
-					) &&
+			const title = terms(item.title.slice(0, 64));
+			return cold.some(
+				({ m, common }) =>
+					item.taskReference.workspaceId === m.taskReference.workspaceId &&
+					item.taskReference.taskIncarnationCreatedAtEpochMs > m.taskReference.taskIncarnationCreatedAtEpochMs &&
 					common.some(
-						(w) =>
-							(frequency.get(w) ?? 0) <= Math.max(2, materials.length / 100) &&
-							sameProject.some((item) => terms(item.title.slice(0, 64)).has(w)),
-					)
-				);
-			});
+						(word) => (frequency.get(word) ?? 0) <= Math.max(2, materials.length / 100) && title.has(word),
+					),
+			);
 		},
 	};
 }
@@ -104,8 +96,9 @@ export function hotLookupRows(materials: readonly Material[], limit = 1024, cap 
 	return { cards, lines: new Map(ranked.map((m) => [keyOf(m), JSON.stringify(row(m, cap))])) };
 }
 
-export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupCodex) {
+export function createHotTaskLookup(start: (signal: AbortSignal) => Promise<Host> = startHotLookupCodex) {
 	const serial = pLimit(1);
+	const shutdown = new AbortController();
 	let host: Host | undefined;
 	let base = new Map<string, string>();
 	let prefix = "";
@@ -115,16 +108,53 @@ export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupC
 		const previous = host;
 		host = undefined;
 		base.clear();
-		await previous?.close();
+		await previous?.close().catch(() => undefined);
 	};
 	return {
-		close: () => serial(reset),
-		query: (materials: Material[], question: string, signal: AbortSignal, collect: Collect, askedAt = Date.now()) =>
+		close: () => {
+			shutdown.abort();
+			return serial(reset);
+		},
+		query: (
+			readMaterials: () => Promise<Material[]>,
+			question: string,
+			caller: AbortSignal,
+			collect: Collect,
+			askedAt = Date.now(),
+		) =>
 			serial(async () => {
+				const signal = AbortSignal.any([caller, shutdown.signal]);
 				signal.throwIfAborted();
 				const asOf = Date.now();
+				const snapshotMaterials = await readMaterials();
+				signal.throwIfAborted();
+				const materials = snapshotMaterials.filter((m) =>
+					isTaskLookupTextSafeForAgent(
+						[
+							m.taskReference.workspaceId,
+							m.taskReference.taskId,
+							m.title,
+							m.prompt,
+							m.taskDescription,
+							m.latestTaskProgressSummaryText,
+						].join("\n"),
+					),
+				);
+				const gaps: string[] = materials.length === snapshotMaterials.length ? [] : ["部分卡片未纳入本次查询。"];
+				if (!isTaskLookupTextSafeForAgent(question)) throw new Error("查卡问题不可用。");
 				const { cards, lines } = hotLookupRows(materials);
 				const boundary = lookupBoundary(materials, cards, question, askedAt);
+				const coverage = `热索引单轮查卡，仅覆盖本机 ${cards.size}/${snapshotMaterials.length} 张卡，不含其他实例、历史全文或前轮对话。`;
+				if (boundary.exactOutside || !cards.size)
+					return {
+						execution: null,
+						result: {
+							answerText: `没找到。目标不在热索引范围内。${coverage}`,
+							candidates: [],
+							contextAsOf: asOf,
+							contextCompleteness: [coverage, ...gaps],
+						},
+					};
 				const changes = [...lines].filter(([key, line]) => base.get(key) !== line).map(([, line]) => line);
 				for (const key of base.keys()) if (!lines.has(key)) changes.push(JSON.stringify([key]));
 				// 基线仅在注入成功后推进。小变更相对同一基线重算，问答不会回写。
@@ -137,15 +167,16 @@ export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupC
 						await reset();
 						signal.throwIfAborted();
 						const snapshot = [...lines.values()].join("\n");
-						host = await start();
-						await host.inject(`索引资料\n${snapshot}`);
+						host = await start(signal);
+						signal.throwIfAborted();
+						await host.inject(`索引资料\n${snapshot}`, signal);
 						base = lines;
 						baseSize = Buffer.byteLength(snapshot);
 						appendedSize = 0;
 						prefix = hash(snapshot);
 						delta = "";
 					} else if (changes.length >= 32 || size >= 8192) {
-						await host.inject(`累计变更\n${delta}`);
+						await host.inject(`累计变更\n${delta}`, signal);
 						base = lines;
 						appendedSize += size;
 						prefix = hash(prefix + delta);
@@ -155,7 +186,7 @@ export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupC
 					await reset();
 					throw error;
 				}
-				// 底稿变更失败须重建；单个临时分身失败不污染已确认的父线程。
+				signal.throwIfAborted();
 				const reply = await host.ask(
 					JSON.stringify({
 						changes: delta,
@@ -174,8 +205,7 @@ export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupC
 					cacheReadTokens: reply.usage?.cachedInputTokens,
 					outputTokens: reply.usage?.outputTokens,
 				};
-				const matches = !boundary.exactOutside && reply.verdict === "direct" ? reply.matches : [];
-				const gaps: string[] = [];
+				const matches = reply.verdict === "direct" ? reply.matches : [];
 				const selected = new Map<string, (typeof matches)[number]>();
 				for (const hit of matches) {
 					if (cards.has(hit.key) && !selected.has(hit.key)) selected.set(hit.key, hit);
@@ -214,13 +244,16 @@ export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupC
 						stale++;
 						return [];
 					}
-					if (!quote.trim()) return [];
+					if (!quote.trim() || !isTaskLookupTextSafeForAgent(`${reason}\n${quote}`)) return [];
 					for (const missing of m.missingContextParts)
 						gaps.push(`${m.taskReference.workspaceId}/${m.taskReference.taskId}:${missing}`);
 					const fields = [m.title, m.prompt, m.taskDescription ?? "", m.latestTaskProgressSummaryText ?? ""];
 					const pos = row(m, promptLength)
 						.slice(3, 7)
-						.findIndex((field) => field.includes(quote));
+						.findIndex(
+							(field, index) =>
+								field.includes(quote) && ([...quote.trim()].length >= 4 || (index === 0 && quote === m.title)),
+						);
 					const intent = m.sessionIntent;
 					const original =
 						pos < 0
@@ -255,14 +288,9 @@ export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupC
 				if (stale) gaps.push("部分候选已变化，未采用其证据。");
 				const verified = candidates.filter((candidate) => candidate.evidence.length > 0);
 				if (verified.length < direct.length - stale) gaps.push("已忽略未通过原文核对的摘录。");
-				const ambiguous = boundary.exactOutside || boundary.ambiguousOrigin(verified);
-				const accepted = ambiguous ? [] : verified;
-				const coverage =
-					"热索引单轮查卡，仅覆盖本机 " +
-					cards.size +
-					"/" +
-					materials.length +
-					" 张卡，不含其他实例、历史全文或前轮对话。";
+				const accepted = verified.filter((item) => !boundary.ambiguousOrigin(item));
+				const ambiguous = accepted.length < verified.length;
+				if (ambiguous) gaps.push("部分项目存在更早的范围外候选，无法确认原始任务。");
 				return {
 					execution,
 					result: {

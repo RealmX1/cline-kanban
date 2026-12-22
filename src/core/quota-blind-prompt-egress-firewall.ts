@@ -108,3 +108,19 @@ export function formatQuotaBlindPromptEgressRejectionMessage(
 		"请由编排层将配额节拍转译为纯业务任务调度指令（选卡、优先级、并发或推理档位），不得把订阅配额、消耗速率、重置倒计时或 ResetCredit 信息写入 Working Agent 上下文。"
 	);
 }
+
+/** 查卡内容可能引用原生错误。仅用于新索引及工作 Agent 输出，不改写历史。 */
+export function isTaskLookupTextSafeForAgent(text: string): boolean {
+	const normalized = text.replace(/\s+/gu, " ");
+	return (
+		!/usage[ _-]?limit|rate[ _-]?limit[ _-]?exceeded|try again at|quota[ _-]?exceeded|(?:sessionBudget|spendLimit)Exceeded|额度已用尽|已达到使用上限/iu.test(
+			normalized,
+		) && scanOutboundWorkingAgentPromptForQuotaLeakage(normalized).allowed
+	);
+}
+
+// 扫描原字段，防止 JSON 转义或 CLI 的摘要截断掩盖风险。
+export function isTaskLookupOutputSafeForAgent(value: unknown): boolean {
+	if (typeof value === "string") return isTaskLookupTextSafeForAgent(value);
+	return !value || typeof value !== "object" || Object.values(value).every(isTaskLookupOutputSafeForAgent);
+}
