@@ -494,6 +494,13 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "CHIEF_HOSTING_SCHEMA_VERSION",
+		sources: [
+			{ file: "src/chief-of-staff/hosting.ts", roots: ["binding", "credential", "roster"] },
+			{ file: "src/chief-of-staff/hosting.ts", roots: "sql-ddl" },
+		],
+	},
+	{
 		versionConstant: "CHIEF_CONVERSATION_SCHEMA_VERSION",
 		sources: [{ file: "src/chief-of-staff/conversation.ts", roots: ["conversationSchema"] }],
 	},

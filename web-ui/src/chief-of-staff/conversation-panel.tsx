@@ -15,7 +15,8 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "../components/ui/cn";
 
-type Snapshot = Awaited<ReturnType<ConversationService["snapshot"]>>;
+type HostingStatus = { host: string; change: string; targets: { board: string; ready: boolean; recovery?: string }[] };
+type Snapshot = Awaited<ReturnType<ConversationService["snapshot"]>> & { hosting?: HostingStatus | null };
 interface QuoteResult {
 	id: string;
 	text: string;
@@ -237,6 +238,74 @@ function Context({ opening, onClose }: { opening: Snapshot["opening"]; onClose: 
 	);
 }
 
+function HostSelector({ status, refresh }: { status: HostingStatus; refresh: () => Promise<void> }) {
+	const [pending, setPending] = useState(false);
+	const [failed, setFailed] = useState(false);
+	const next = status.host === "本机" ? "候补机" : "本机";
+	const blocked = status.targets.filter((t) => !t.ready);
+	async function rotate(reclaim?: HostingStatus["targets"][number]) {
+		if (reclaim && !window.confirm(`确认吊销${reclaim.board}当前的主持凭证，将主持权交给${status.host}？`)) return;
+		setPending(true);
+		try {
+			const result = await request<HostingStatus>(
+				reclaim
+					? { action: "reclaim", change: status.change, board: reclaim.board, recovery: reclaim.recovery }
+					: blocked.length
+						? { action: "retryHosting", change: status.change }
+						: { action: "switchHost", change: status.change, host: next },
+			);
+			setFailed(result.targets.some((t) => !t.ready));
+		} catch {
+			setFailed(true);
+		} finally {
+			await refresh();
+			setPending(false);
+		}
+	}
+	return (
+		<details className="relative shrink-0 text-xs">
+			<summary
+				className={cn(
+					"cursor-pointer rounded-lg border border-border-bright px-2 py-1.5",
+					blocked.length ? "text-orange-200" : "text-text-secondary",
+				)}
+			>
+				{blocked.length ? "换任待核对" : `${status.host}主持`}
+			</summary>
+			<section className="fixed left-3 z-20 mt-2 w-56 sm:absolute sm:right-0 sm:left-auto space-y-3 rounded-xl border border-border-bright bg-surface-1 p-4 shadow-xl">
+				<h2 className="font-semibold">隔离体验 · {status.host}</h2>
+				{status.targets.map((t) => (
+					<p key={t.board} className={t.ready ? "text-text-secondary" : "text-orange-200"}>
+						{t.board} · {t.ready ? "已确认" : "未确认，暂停写入"}
+					</p>
+				))}
+				<button
+					className="rounded-lg border border-border-bright px-3 py-2 text-orange-200"
+					disabled={pending}
+					type="button"
+					onClick={() => void rotate()}
+				>
+					{blocked.length ? "重试确认" : `切换到${next}`}
+				</button>
+				{blocked
+					.filter((t) => t.recovery)
+					.map((t) => (
+						<button
+							key={t.board}
+							type="button"
+							disabled={pending}
+							className="block text-orange-200"
+							onClick={() => void rotate(t)}
+						>
+							重新接管{t.board}
+						</button>
+					))}
+				{failed && <p role="alert">操作未确认，请核对各台状态</p>}
+			</section>
+		</details>
+	);
+}
+
 export function ConversationPanel() {
 	const [state, setState] = useState<Snapshot>();
 	const [expired, setExpired] = useState(false);
@@ -392,12 +461,13 @@ export function ConversationPanel() {
 	return (
 		<div className="relative flex h-dvh overflow-hidden bg-surface-0 text-text-primary">
 			<main className="mx-auto flex min-w-0 flex-1 flex-col">
-				<header className="flex h-16 shrink-0 items-center gap-3 border-b border-border px-5 sm:px-8">
+				<header className="flex h-16 shrink-0 items-center gap-2 border-b border-border px-3 sm:gap-3 sm:px-8">
 					<Orbit className="text-orange-300" strokeWidth={1.6} size={23} />
 					<h1 className="font-semibold tracking-tight">Chief of Staff</h1>
-					<span className="rounded-full border border-border-bright px-2.5 py-1 text-xs text-text-secondary">
+					<span className="hidden rounded-full border border-border-bright px-2.5 py-1 text-xs text-text-secondary sm:inline">
 						隔离体验
 					</span>
+					{state?.hosting && <HostSelector status={state.hosting} refresh={refresh} />}
 					<span className="ml-auto flex items-center gap-1.5 text-xs text-text-secondary">
 						<span
 							className={online ? "size-1.5 rounded-full bg-emerald-300" : "size-1.5 rounded-full bg-orange-300"}
@@ -408,6 +478,21 @@ export function ConversationPanel() {
 						<BookOpenText size={20} />
 					</button>
 				</header>
+				{state?.hosting === null ? (
+					<p role="alert" className="px-4 py-2 text-xs text-orange-200">
+						主持权无法核对，暂停写入
+					</p>
+				) : (
+					state?.hosting?.targets.some((t) => !t.ready) && (
+						<p role="alert" className="px-4 py-2 text-xs text-orange-200">
+							{state.hosting.targets
+								.filter((t) => !t.ready)
+								.map((t) => t.board)
+								.join("、")}
+							未确认换任，暂停写入
+						</p>
+					)
+				)}
 				<div className="min-h-0 flex-1 overflow-y-auto px-5">
 					<div className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
 						{!state?.messages.length && (

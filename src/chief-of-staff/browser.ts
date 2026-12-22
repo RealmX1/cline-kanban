@@ -10,8 +10,20 @@ import {
 } from "./board-port";
 import { ConversationError, type ConversationService, submission } from "./conversation";
 
+import type { Hosting } from "./hosting";
+
 const requestSchema = z.discriminatedUnion("action", [
 	z.object({ action: z.literal("snapshot"), inputId: z.string().uuid().optional() }).strict(),
+	z.object({ action: z.literal("switchHost"), change: z.string().uuid(), host: z.enum(["本机", "候补机"]) }).strict(),
+	z
+		.object({
+			action: z.literal("reclaim"),
+			change: z.string().uuid(),
+			board: z.string(),
+			recovery: z.string().length(64),
+		})
+		.strict(),
+	z.object({ action: z.literal("retryHosting"), change: z.string().uuid() }).strict(),
 	z.object({ action: z.literal("search"), text: z.string().max(256) }).strict(),
 	z.object({ action: z.literal("send"), input: submission }).strict(),
 	z.object({ action: z.literal("stop"), inputId: z.string().uuid(), turnId: z.string().min(1).optional() }).strict(),
@@ -22,7 +34,9 @@ export function createPreviewHandler(
 	service: ConversationService,
 	board: BoardPort,
 	assets: Map<string, string | Uint8Array>,
+	hosting?: Hosting,
 ) {
+	const changes = new Set<() => void>();
 	const sessions = new Map<string, { nonce: string; id: string; expires: number }>();
 	const cookieName = `chief_${randomUUID()}`;
 	return async (req: IncomingMessage, res: ServerResponse) => {
@@ -90,10 +104,12 @@ export function createPreviewHandler(
 		if (req.method === "GET" && path === "/events") {
 			res.writeHead(200, { "Content-Type": "text/event-stream" });
 			const notify = () => res.write(`data: ${service.cursor}\n\n`);
+			changes.add(notify);
 			const unsubscribe = service.subscribe(notify);
 			const timer = setTimeout(() => res.end(), session.expires - Date.now());
 			res.once("close", () => {
 				clearTimeout(timer);
+				changes.delete(notify);
 				unsubscribe();
 			});
 			notify();
@@ -111,8 +127,41 @@ export function createPreviewHandler(
 			}
 			const action = requestSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
 			switch (action.action) {
-				case "snapshot":
-					return reply(200, await service.snapshot(action.inputId));
+				case "snapshot": {
+					const snapshot = await service.snapshot(action.inputId);
+					let info: ReturnType<Hosting["status"]> | null | undefined;
+					try {
+						info = hosting?.status();
+					} catch {
+						snapshot.gaps.push("主持权无法核对，暂停写入");
+						info = null;
+					}
+					return reply(200, { ...snapshot, hosting: info });
+				}
+				case "reclaim":
+				case "switchHost":
+				case "retryHosting": {
+					if (!hosting) return reply(409, "未接入隔离看板");
+					let result: ReturnType<Hosting["status"]>;
+					try {
+						result =
+							action.action === "switchHost"
+								? hosting.switchHost(action.change, action.host)
+								: action.action === "reclaim"
+									? hosting.reclaim(action.change, action.board, action.recovery)
+									: hosting.retry(action.change);
+					} catch {
+						return reply(409, "请先刷新核对各台看板的主持权");
+					}
+					for (const notify of changes) {
+						try {
+							notify();
+						} catch {
+							changes.delete(notify);
+						}
+					}
+					return reply(200, result);
+				}
 				case "search":
 					return reply(200, await board.search(action.text));
 				case "send":
