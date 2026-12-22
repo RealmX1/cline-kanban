@@ -94,12 +94,13 @@ function UnavailablePeerKanbanInstanceProject({
 							variant="default"
 							icon={<Network size={15} />}
 							data-testid="unavailable-peer-project-open-management-button"
-							onClick={() =>
+							onClick={(event) => {
+								event.currentTarget.focus({ preventScroll: true });
 								onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
 									expandEndpoints: !accessWasRevoked,
 									highlightReason: accessWasRevoked ? "access_denied" : "disconnected",
-								})
-							}
+								});
+							}}
 						>
 							{accessWasRevoked ? "重新配对 / 管理连接" : "管理连接与端点"}
 						</Button>

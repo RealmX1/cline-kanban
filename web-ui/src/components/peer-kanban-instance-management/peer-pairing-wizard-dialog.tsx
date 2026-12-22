@@ -506,7 +506,7 @@ export function PeerPairingWizardDialog({
 
 	return (
 		<>
-			<Dialog open={open} onOpenChange={requestDialogOpenChange} contentClassName="max-w-2xl">
+			<Dialog open={open} onOpenChange={requestDialogOpenChange} size="reading" expandable>
 				<DialogHeader title="跨实例配对向导" icon={<Link2 size={15} />} />
 				<DialogBody className="space-y-4">
 					{/* 角色切换器（完成结果页前允许切换） */}

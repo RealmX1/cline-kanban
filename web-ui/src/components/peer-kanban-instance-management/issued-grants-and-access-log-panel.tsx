@@ -313,7 +313,10 @@ export function IssuedGrantsAndAccessLogPanel({
 							size="sm"
 							variant="primary"
 							icon={<Plus size={14} />}
-							onClick={() => onOpenPairingWizard("issue")}
+							onClick={(event) => {
+								event.currentTarget.focus({ preventScroll: true });
+								onOpenPairingWizard("issue");
+							}}
 						>
 							签发一次性配对码
 						</Button>

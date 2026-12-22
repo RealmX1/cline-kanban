@@ -367,10 +367,24 @@ export function LocalKanbanInstancePanel({
 						</div>
 					</div>
 					<div className="flex shrink-0 flex-wrap gap-2">
-						<Button size="sm" variant="default" onClick={() => onOpenPairingWizard("issue")}>
+						<Button
+							size="sm"
+							variant="default"
+							onClick={(event) => {
+								event.currentTarget.focus({ preventScroll: true });
+								onOpenPairingWizard("issue");
+							}}
+						>
 							签发配对码（让别人连我）
 						</Button>
-						<Button size="sm" variant="primary" onClick={() => onOpenPairingWizard("pair")}>
+						<Button
+							size="sm"
+							variant="primary"
+							onClick={(event) => {
+								event.currentTarget.focus({ preventScroll: true });
+								onOpenPairingWizard("pair");
+							}}
+						>
 							连接其他设备
 						</Button>
 					</div>

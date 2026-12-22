@@ -2611,7 +2611,8 @@ export default function App(): ReactElement {
 									size="sm"
 									variant="default"
 									data-testid="peer-temporary-disconnect-open-management-button"
-									onClick={() => {
+									onClick={(event) => {
+										event.currentTarget.focus({ preventScroll: true });
 										const peerId =
 											currentUnavailableProject.owningPeerKanbanInstance?.persistentKanbanInstanceId;
 										if (peerId) {

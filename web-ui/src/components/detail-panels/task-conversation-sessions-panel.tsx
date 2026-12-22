@@ -423,7 +423,10 @@ export function TaskConversationSessionsPanel({
 								variant="ghost"
 								size="sm"
 								icon={<FileText size={14} />}
-								onClick={() => setIsOriginalPromptDialogOpen(true)}
+								onClick={(event) => {
+									event.currentTarget.focus({ preventScroll: true });
+									setIsOriginalPromptDialogOpen(true);
+								}}
 								aria-label="View the original prompt for this task"
 								className={cn("absolute bottom-1 right-1", MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
 							/>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
+import { useIsMobile } from "@/hooks/use-is-mobile";
 import {
 	type ArchivedNotificationCandidate,
 	notificationIntelligenceClient,
@@ -15,6 +16,8 @@ export function NotificationArchiveBrowser({
 	grouped: boolean;
 	archiveRefreshSequence?: number;
 }) {
+	const mobile = useIsMobile();
+	const [detailError, setDetailError] = useState(false);
 	const [entries, setEntries] = useState<ArchivedNotificationCandidate[]>([]);
 	const [cursor, setCursor] = useState<number | undefined>();
 	const [nextCursor, setNextCursor] = useState<number | null>(null);
@@ -24,8 +27,9 @@ export function NotificationArchiveBrowser({
 	const [processingStatus, setProcessingStatus] = useState("");
 	const [fromDate, setFromDate] = useState("");
 	const [untilDate, setUntilDate] = useState("");
-	const [detail, setDetail] =
-		useState<Awaited<ReturnType<ReturnType<typeof notificationIntelligenceClient>["getLifecycle"]["query"]>>>(null);
+	const [detail, setDetail] = useState<
+		Awaited<ReturnType<ReturnType<typeof notificationIntelligenceClient>["getLifecycle"]["query"]>> | undefined
+	>(undefined);
 	const [selectedDetailCandidateId, setSelectedDetailCandidateId] = useState<string | null>(null);
 	const [error, setError] = useState("");
 	const [loading, setLoading] = useState(false);
@@ -48,6 +52,9 @@ export function NotificationArchiveBrowser({
 			.then((page) => {
 				if (cancelled) return;
 				setEntries(page.entries);
+				setSelectedDetailCandidateId((previous) =>
+					page.entries.some((item) => item.candidateId === previous) ? previous : null,
+				);
 				setNextCursor(page.nextBeforeSequence);
 				setTotal(page.totalCount);
 			})
@@ -63,7 +70,8 @@ export function NotificationArchiveBrowser({
 	}, [cursor, workspaceId, taskId, processingStatus, fromDate, untilDate, reloadSequence, archiveRefreshSequence]);
 	useEffect(() => {
 		let cancelled = false;
-		setDetail(null);
+		setDetail(undefined);
+		setDetailError(false);
 		if (selectedDetailCandidateId) {
 			void notificationIntelligenceClient()
 				.getLifecycle.query({ candidateId: selectedDetailCandidateId })
@@ -71,13 +79,34 @@ export function NotificationArchiveBrowser({
 					if (!cancelled) setDetail(lifecycle);
 				})
 				.catch(() => {
-					if (!cancelled) setError("读取生命周期失败");
+					if (!cancelled) setDetailError(true);
 				});
 		}
 		return () => {
 			cancelled = true;
 		};
 	}, [selectedDetailCandidateId, reloadSequence, archiveRefreshSequence]);
+	const detailView = selectedDetailCandidateId && (
+		<div className="rounded border border-border p-2">
+			<div className="flex items-center justify-between">
+				<h3 className="text-sm">通知生命周期</h3>
+				<Button size="sm" variant="ghost" onClick={() => setSelectedDetailCandidateId(null)}>
+					关闭详情
+				</Button>
+			</div>
+			{detailError ? (
+				<p role="alert">读取生命周期失败</p>
+			) : detail === null ? (
+				<p role="status">这条通知已无可用的生命周期记录。</p>
+			) : detail === undefined ? (
+				<p role="status">正在读取生命周期…</p>
+			) : (
+				<pre className="kb-history-detail max-h-[62dvh] overflow-auto whitespace-pre-wrap break-all text-xs">
+					{JSON.stringify(detail, null, 2)}
+				</pre>
+			)}
+		</div>
+	);
 	const arrangedEntries = grouped
 		? [...entries].sort(
 				(left, right) =>
@@ -86,7 +115,7 @@ export function NotificationArchiveBrowser({
 			)
 		: entries;
 	return (
-		<div className="space-y-3">
+		<div className="space-y-3 [overflow-wrap:anywhere]">
 			<Button size="sm" variant="ghost" onClick={() => setReloadSequence((sequence) => sequence + 1)}>
 				刷新档案
 			</Button>
@@ -161,93 +190,90 @@ export function NotificationArchiveBrowser({
 			</div>
 			{error && <p role="alert">{error}</p>}
 			{loading && <p role="status">正在读取…</p>}
-			{arrangedEntries.map((entry) => (
-				<article key={entry.candidateId} className="space-y-1 rounded border border-border p-2">
-					<p className="m-0 text-sm font-medium">
-						{entry.repositoryNameSnapshot} · {entry.taskTitleSnapshot}
-					</p>
-					<p className="m-0 whitespace-pre-wrap break-words text-sm">
-						{entry.summaryText || "原始通知信号（没有摘要）"}
-					</p>
-					<p className="m-0 text-xs text-text-secondary">
-						{new Date(entry.triggeredAt).toLocaleString()} · {entry.notificationProcessingStatus} · 面板{" "}
-						{entry.notificationPanelVisibility}
-					</p>
-					<div className="flex gap-2">
-						<Button size="sm" variant="ghost" onClick={() => onFocusTask(entry.workspaceId, entry.taskId)}>
-							打开任务
+			<div className={selectedDetailCandidateId && !mobile ? "grid items-start gap-3 grid-cols-2" : undefined}>
+				<div className="min-w-0 space-y-3">
+					{arrangedEntries.map((entry) => (
+						<article
+							key={entry.candidateId}
+							data-selected={selectedDetailCandidateId === entry.candidateId || undefined}
+							className="data-selected:border-accent space-y-1 rounded border border-border p-2"
+						>
+							<p className="m-0 text-sm font-medium">
+								{entry.repositoryNameSnapshot} · {entry.taskTitleSnapshot}
+							</p>
+							<p className="m-0 whitespace-pre-wrap break-words text-sm">
+								{entry.summaryText || "原始通知信号（没有摘要）"}
+							</p>
+							<p className="m-0 text-xs text-text-secondary">
+								{new Date(entry.triggeredAt).toLocaleString()} · {entry.notificationProcessingStatus} · 面板{" "}
+								{entry.notificationPanelVisibility}
+							</p>
+							<div className="flex flex-wrap gap-2">
+								<Button size="sm" variant="ghost" onClick={() => onFocusTask(entry.workspaceId, entry.taskId)}>
+									打开任务
+								</Button>
+								<Button
+									size="sm"
+									variant="ghost"
+									onClick={() => {
+										setAudioUrl(null);
+										setSelectedDetailCandidateId(entry.candidateId);
+									}}
+								>
+									查看原文与判断过程
+								</Button>
+								{entry.summaryText && (
+									<Button
+										size="sm"
+										variant="ghost"
+										onClick={() => {
+											void notificationIntelligenceClient()
+												.retryArchivedSpeech.mutate({ candidateId: entry.candidateId })
+												.then((audio) => setAudioUrl(`data:${audio.mimeType};base64,${audio.audioBase64}`))
+												.catch((error) => setError(error instanceof Error ? error.message : "合成失败"));
+										}}
+									>
+										重新合成（产生 API 费用）
+									</Button>
+								)}
+								{entry.audioSha256 && (
+									<Button
+										size="sm"
+										variant="ghost"
+										onClick={() => {
+											void notificationIntelligenceClient()
+												.archivedAudio.query({ candidateId: entry.candidateId })
+												.then((audio) => setAudioUrl(`data:${audio.mimeType};base64,${audio.audioBase64}`))
+												.catch(() => setError("归档音频不可读"));
+										}}
+									>
+										播放已保存音频
+									</Button>
+								)}
+							</div>
+							{mobile && selectedDetailCandidateId === entry.candidateId && detailView}
+						</article>
+					))}
+					{audioUrl && (
+						<audio controls autoPlay src={audioUrl} aria-label="归档通知音频">
+							<track kind="captions" />
+						</audio>
+					)}
+					<div className="flex flex-wrap gap-2">
+						<Button variant="default" disabled={cursor === undefined} onClick={() => setCursor(undefined)}>
+							最新一页
 						</Button>
 						<Button
-							size="sm"
-							variant="ghost"
-							onClick={() => {
-								setAudioUrl(null);
-								setSelectedDetailCandidateId(entry.candidateId);
-							}}
+							variant="default"
+							disabled={nextCursor === null || loading}
+							onClick={() => setCursor(nextCursor ?? undefined)}
 						>
-							查看原文与判断过程
-						</Button>
-						{entry.summaryText && (
-							<Button
-								size="sm"
-								variant="ghost"
-								onClick={() => {
-									void notificationIntelligenceClient()
-										.retryArchivedSpeech.mutate({ candidateId: entry.candidateId })
-										.then((audio) => setAudioUrl(`data:${audio.mimeType};base64,${audio.audioBase64}`))
-										.catch((error) => setError(error instanceof Error ? error.message : "合成失败"));
-								}}
-							>
-								重新合成（产生 API 费用）
-							</Button>
-						)}
-						{entry.audioSha256 && (
-							<Button
-								size="sm"
-								variant="ghost"
-								onClick={() => {
-									void notificationIntelligenceClient()
-										.archivedAudio.query({ candidateId: entry.candidateId })
-										.then((audio) => setAudioUrl(`data:${audio.mimeType};base64,${audio.audioBase64}`))
-										.catch(() => setError("归档音频不可读"));
-								}}
-							>
-								播放已保存音频
-							</Button>
-						)}
-					</div>
-				</article>
-			))}
-			{audioUrl && (
-				<audio controls autoPlay src={audioUrl} aria-label="归档通知音频">
-					<track kind="captions" />
-				</audio>
-			)}
-			<div className="flex gap-2">
-				<Button variant="default" disabled={cursor === undefined} onClick={() => setCursor(undefined)}>
-					最新一页
-				</Button>
-				<Button
-					variant="default"
-					disabled={nextCursor === null || loading}
-					onClick={() => setCursor(nextCursor ?? undefined)}
-				>
-					更早记录
-				</Button>
-			</div>
-			{detail && (
-				<div className="rounded border border-border p-2">
-					<div className="flex items-center justify-between">
-						<h3 className="text-sm">通知生命周期</h3>
-						<Button size="sm" variant="ghost" onClick={() => setSelectedDetailCandidateId(null)}>
-							关闭详情
+							更早记录
 						</Button>
 					</div>
-					<pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all text-xs">
-						{JSON.stringify(detail, null, 2)}
-					</pre>
 				</div>
-			)}
+				{!mobile && selectedDetailCandidateId && <aside className="sticky top-0 min-w-0">{detailView}</aside>}
+			</div>
 		</div>
 	);
 }

@@ -1468,7 +1468,7 @@ function RuntimeSettingsDialogForm({
 			contentClassName="!max-w-[780px]"
 		>
 			<DialogHeader title="Settings" icon={<Settings size={16} />} />
-			<div className="flex h-[min(480px,60vh)]">
+			<div className="flex min-h-0 h-[min(760px,70dvh)] flex-auto">
 				<SettingsNav items={navItems} activeId={activeSection} onSelect={handleNavSelect} />
 				<div
 					ref={bodyRef}
@@ -1499,7 +1499,10 @@ function RuntimeSettingsDialogForm({
 								variant="default"
 								icon={<Network size={13} />}
 								data-testid="settings-open-peer-management-button"
-								onClick={onOpenPeerKanbanInstanceManagement}
+								onClick={(event) => {
+									event.currentTarget.focus({ preventScroll: true });
+									onOpenPeerKanbanInstanceManagement();
+								}}
 							>
 								打开跨实例管理面板
 							</Button>

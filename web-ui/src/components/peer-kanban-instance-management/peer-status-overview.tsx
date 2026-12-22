@@ -1,0 +1,297 @@
+import { AlertTriangle, RefreshCw } from "lucide-react";
+import { useMemo, useState } from "react";
+import type { useDeviceUsage } from "@/components/peer-kanban-instance-management/device-account-usage";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
+import { Spinner } from "@/components/ui/spinner";
+import type { PeerKanbanInstanceAdminDataState } from "@/hooks/use-peer-kanban-instance-admin-data";
+import type { PeerKanbanInstanceManagementPanelController } from "@/hooks/use-peer-kanban-instance-management-panel";
+import { recheckPairedPeer, updatePairedPeerEndpoints } from "@/runtime/peer-kanban-instance-admin-query";
+import {
+	describePeerReachabilityFailureReasonCode,
+	formatPeerTimestampRelativeZh,
+	labelForPeerStateTransport,
+	PEER_PERMISSION_LEVEL_METADATA,
+	peerReachabilityTone,
+} from "@/utils/peer-kanban-instance-access-presentation";
+export function useOverviewPeers(
+	adminData: PeerKanbanInstanceAdminDataState,
+	{ topBarStatusSummary }: PeerKanbanInstanceManagementPanelController,
+) {
+	// 总览已拉取到权威列表后（lastRefreshedAtEpochMs !== null），始终以权威列表为准（即使清空为 []），
+	// 并实时叠加 projects 推流里的最新可达性/故障/活跃端点变化，同时并入弹窗打开期间新配对并推流到达的设备，
+	// 避免弹窗打开期间与顶栏指示灯状态脱节。
+	return useMemo(() => {
+		const buildStreamFallbackPeer = (summary: (typeof topBarStatusSummary.peers)[number]) => ({
+			peer: {
+				persistentKanbanInstanceId: summary.persistentKanbanInstanceId,
+				displayName: summary.displayName,
+				ingressBaseUrl: summary.activeIngressEndpointBaseUrl ?? "",
+				ingressEndpoints: [],
+				grantId: summary.grantId ?? "",
+				addedAtEpochMs: 0,
+			},
+			reachabilityStatus: summary.reachabilityStatus,
+			reachabilityFailureReasonCode: summary.reachabilityFailureReasonCode,
+			reachabilityMessage: null,
+			lastSuccessfulReadAtEpochMs: summary.lastSuccessfulReadAtEpochMs,
+			activeIngressEndpointId: summary.activeIngressEndpointId,
+			activeIngressEndpointLabel: summary.activeIngressEndpointLabel,
+			activeIngressEndpointBaseUrl: summary.activeIngressEndpointBaseUrl ?? "",
+			transportSecurityMode: summary.transportSecurityMode ?? "plaintext_http",
+			activeStateTransport: summary.activeStateTransport ?? "disconnected",
+			grantedPermissionLevel: summary.grantedPermissionLevel,
+			acceptsNewTasksFromPeerInstances: null,
+			releasesTasksToPeerInstances: null,
+			peerProtocolVersionCompatible: null,
+			lastObservedRoundTripLatencyMs: null,
+		});
+		const streamByPeerId = new Map(
+			topBarStatusSummary.peers.map((summary) => [summary.persistentKanbanInstanceId, summary]),
+		);
+		if (adminData.lastRefreshedAtEpochMs !== null) {
+			const seenPeerIds = new Set<string>();
+			const mergedExistingPeers = adminData.peers.map((peerStatus) => {
+				seenPeerIds.add(peerStatus.peer.persistentKanbanInstanceId);
+				const streamPeer = streamByPeerId.get(peerStatus.peer.persistentKanbanInstanceId);
+				if (!streamPeer) return peerStatus;
+				return {
+					...peerStatus,
+					reachabilityStatus: streamPeer.reachabilityStatus,
+					reachabilityFailureReasonCode: streamPeer.reachabilityFailureReasonCode,
+					activeIngressEndpointId: streamPeer.activeIngressEndpointId ?? peerStatus.activeIngressEndpointId,
+					activeIngressEndpointLabel:
+						streamPeer.activeIngressEndpointLabel ?? peerStatus.activeIngressEndpointLabel,
+					activeIngressEndpointBaseUrl:
+						streamPeer.activeIngressEndpointBaseUrl ?? peerStatus.activeIngressEndpointBaseUrl,
+					activeStateTransport: streamPeer.activeStateTransport ?? peerStatus.activeStateTransport,
+					grantedPermissionLevel: streamPeer.grantedPermissionLevel ?? peerStatus.grantedPermissionLevel,
+					lastSuccessfulReadAtEpochMs:
+						streamPeer.lastSuccessfulReadAtEpochMs ?? peerStatus.lastSuccessfulReadAtEpochMs,
+				};
+			});
+			const newlyStreamedPeers = topBarStatusSummary.peers
+				.filter((summary) => !seenPeerIds.has(summary.persistentKanbanInstanceId))
+				.map(buildStreamFallbackPeer);
+			return [...mergedExistingPeers, ...newlyStreamedPeers];
+		}
+		return topBarStatusSummary.peers.map(buildStreamFallbackPeer);
+	}, [adminData.lastRefreshedAtEpochMs, adminData.peers, topBarStatusSummary.peers]);
+}
+
+export function PeerStatusOverview({
+	displayedPeers,
+	usage,
+	adminData,
+	controller,
+}: {
+	displayedPeers: ReturnType<typeof useOverviewPeers>;
+	usage: ReturnType<typeof useDeviceUsage>;
+	adminData: PeerKanbanInstanceAdminDataState;
+	controller: PeerKanbanInstanceManagementPanelController;
+}) {
+	const [busyPeerId, setBusyPeerId] = useState<string | null>(null);
+	const [actionError, setActionError] = useState<string | null>(null);
+
+	const handleRecheck = async (peerId: string) => {
+		setBusyPeerId(peerId);
+		setActionError(null);
+		try {
+			await recheckPairedPeer(peerId);
+			await adminData.refreshAll();
+		} catch (error) {
+			setActionError(error instanceof Error ? error.message : String(error));
+		} finally {
+			setBusyPeerId(null);
+		}
+	};
+
+	const handleSwitchToBackupEndpoint = async (peerId: string, backupEndpointId: string) => {
+		setBusyPeerId(peerId);
+		setActionError(null);
+		try {
+			await updatePairedPeerEndpoints({
+				instance: peerId,
+				activeIngressEndpointId: backupEndpointId,
+			});
+			await adminData.refreshAll();
+		} catch (error) {
+			setActionError(error instanceof Error ? error.message : String(error));
+		} finally {
+			setBusyPeerId(null);
+		}
+	};
+
+	const activeListener = adminData.overview?.activeIngressListenerInThisRuntimeProcess ?? null;
+	const configuredListener = adminData.overview?.settings.ingressListener ?? null;
+	const activeIncoming = adminData.overview?.activeIncomingConnections;
+	const totalIncoming = activeIncoming
+		? activeIncoming.stateStreamCount + activeIncoming.terminalCount + activeIncoming.materialStreamCount
+		: 0;
+
+	return (
+		<section
+			className="@container space-y-3 text-xs text-text-primary [overflow-wrap:anywhere]"
+			aria-label="跨实例互联状态"
+		>
+			<div className="mb-1.5 flex items-center justify-between text-[11px] text-text-secondary">
+				<span>已配对设备</span>
+				<span>本机 + {displayedPeers.length} 台</span>
+			</div>
+			<div className="rounded-md border border-border bg-surface-1 px-2.5 py-2">
+				{adminData.isLoading && !adminData.overview ? (
+					<div className="flex items-center gap-2 text-text-secondary">
+						<Spinner size={12} />
+						<span>正在读取本机入口状态…</span>
+					</div>
+				) : adminData.overview ? (
+					<div className="space-y-1">
+						<div className="flex items-center justify-between gap-2">
+							<span className="font-medium text-text-primary">
+								本机：{adminData.overview.identity.displayName}
+							</span>
+							<span
+								className={cn(
+									"rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+									activeListener
+										? "bg-status-green/15 text-status-green"
+										: configuredListener
+											? "bg-status-red/15 text-status-red"
+											: "bg-surface-3 text-text-secondary",
+								)}
+							>
+								{activeListener
+									? `监听 ${activeListener.host}:${activeListener.port}`
+									: configuredListener
+										? "监听失败"
+										: "入口未开启"}
+							</span>
+						</div>
+						<div className="flex items-center justify-between text-[11px] text-text-secondary">
+							<span>
+								{activeListener
+									? activeListener.tls && activeListener.tls.mode !== "none"
+										? "端到端 TLS 已开启"
+										: "明文 HTTP"
+									: "不接受入站连接"}
+							</span>
+							<span>活跃来访：{totalIncoming}</span>
+						</div>
+					</div>
+				) : (
+					<div className="text-text-secondary">本机入口状态暂不可用</div>
+				)}
+			</div>
+			<div className="mt-2.5">
+				{displayedPeers.length === 0 ? (
+					<div className="rounded-md border border-dashed border-border bg-surface-1/60 px-3 py-4 text-center text-[11px] text-text-secondary">
+						尚未配对其他设备，可通过配对向导快速连接或签发配对码。
+					</div>
+				) : (
+					<div className="space-y-2">
+						{displayedPeers.map((peerStatus) => {
+							const peerId = peerStatus.peer.persistentKanbanInstanceId;
+							const diagnosis = describePeerReachabilityFailureReasonCode(
+								peerStatus.reachabilityFailureReasonCode,
+							);
+							const backupEndpoint = (peerStatus.peer.ingressEndpoints ?? []).find(
+								(ep) => ep.id !== peerStatus.activeIngressEndpointId,
+							);
+							const tone = peerReachabilityTone(peerStatus.reachabilityStatus);
+
+							return (
+								<div
+									key={peerId}
+									className="grid items-center gap-2 rounded-md border border-border bg-surface-1 p-3 @2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)]"
+								>
+									<div className="flex items-center justify-between gap-2">
+										<button
+											type="button"
+											className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+											onClick={() => {
+												controller.openPeerDetails(peerId, {
+													expandEndpoints: peerStatus.reachabilityStatus !== "reachable",
+												});
+											}}
+										>
+											<span className="font-medium text-text-primary">{peerStatus.peer.displayName}</span>
+											{peerStatus.grantedPermissionLevel ? (
+												<span className="shrink-0 rounded bg-surface-3 px-1 py-px text-[10px] text-text-secondary">
+													{PEER_PERMISSION_LEVEL_METADATA[peerStatus.grantedPermissionLevel].shortLabel}
+												</span>
+											) : null}
+										</button>
+										<div className="flex shrink-0 items-center gap-1">
+											{peerStatus.reachabilityFailureReasonCode === "local_tunnel_port_not_listening" &&
+											backupEndpoint ? (
+												<Button
+													size="xs"
+													variant="primary"
+													disabled={busyPeerId !== null}
+													onClick={() => void handleSwitchToBackupEndpoint(peerId, backupEndpoint.id)}
+												>
+													切备路
+												</Button>
+											) : null}
+											<Button
+												size="xs"
+												variant="ghost"
+												icon={busyPeerId === peerId ? <Spinner size={11} /> : <RefreshCw size={11} />}
+												disabled={busyPeerId !== null}
+												aria-label={`重检 ${peerStatus.peer.displayName}`}
+												onClick={() => void handleRecheck(peerId)}
+											/>
+										</div>
+									</div>
+									<div className="flex flex-wrap items-center justify-between gap-1 text-xs text-text-secondary">
+										<span className="min-w-0">
+											{labelForPeerStateTransport(peerStatus.activeStateTransport)} ·{" "}
+											{peerStatus.activeIngressEndpointLabel ?? peerStatus.activeIngressEndpointBaseUrl}
+										</span>
+										{peerStatus.lastObservedRoundTripLatencyMs != null ? (
+											<span className="tabular-nums">{peerStatus.lastObservedRoundTripLatencyMs} ms</span>
+										) : null}
+									</div>
+									<div>
+										<span className="text-text-secondary">
+											<span className={cn("rounded border px-1 py-0.5", tone.className)}>{tone.label}</span>{" "}
+											· 最近同步 {formatPeerTimestampRelativeZh(peerStatus.lastSuccessfulReadAtEpochMs)}
+										</span>
+										{peerStatus.reachabilityStatus !== "reachable" && diagnosis ? (
+											<div className="mt-1 flex items-center gap-1 text-[10px] text-status-orange">
+												<AlertTriangle size={10} className="shrink-0" />
+												<span className="min-w-0">{diagnosis.title}</span>
+											</div>
+										) : null}
+									</div>
+								</div>
+							);
+						})}
+					</div>
+				)}
+			</div>
+
+			{actionError ? (
+				<p className="mt-2 text-[11px] text-status-red" role="alert">
+					{actionError}
+				</p>
+			) : null}
+			<h3 className="font-medium text-text-secondary">设备用量</h3>
+			<div className="grid gap-3 @2xl:grid-cols-2 @4xl:grid-cols-3">
+				<div className="min-w-0 rounded-md border border-border bg-surface-2 p-3">
+					<strong>本机{adminData.overview && ` · ${adminData.overview.identity.displayName}`}</strong>
+					{usage.render()}
+				</div>
+				{displayedPeers.map(({ peer }) => (
+					<div
+						key={peer.persistentKanbanInstanceId}
+						className="min-w-0 rounded-md border border-border bg-surface-2 p-3"
+					>
+						<strong>{peer.displayName}</strong>
+						{usage.render(peer.persistentKanbanInstanceId)}
+					</div>
+				))}
+			</div>
+		</section>
+	);
+}

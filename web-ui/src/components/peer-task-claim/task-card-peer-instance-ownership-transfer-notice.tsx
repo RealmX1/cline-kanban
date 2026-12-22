@@ -63,6 +63,7 @@ function NoticeChip({
 			onMouseDown={stop}
 			onClick={(event) => {
 				stop(event);
+				event.currentTarget.focus({ preventScroll: true });
 				onClick();
 			}}
 		>

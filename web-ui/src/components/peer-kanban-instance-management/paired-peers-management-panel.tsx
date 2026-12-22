@@ -16,7 +16,7 @@ import {
 	Unlock,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { useDeviceUsage } from "@/components/peer-kanban-instance-management/device-account-usage";
+import type { useDeviceUsage } from "@/components/peer-kanban-instance-management/device-account-usage";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import {
@@ -59,13 +59,13 @@ import {
 	type PeerIngressEndpointEntry,
 	type PeerInstanceEndpointKind,
 	type PeerInstanceEndpointSelectionMode,
+	peerReachabilityTone,
 } from "@/utils/peer-kanban-instance-access-presentation";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
 
 interface PairedPeersManagementPanelProps {
 	localName?: string;
-	lastRefreshedAt?: number | null;
-	usageEnabled?: boolean;
+	usage: ReturnType<typeof useDeviceUsage>;
 	peers: PairedPeerLiveStatus[];
 	grants: IssuedPeerAccessGrantSummary[];
 	focusTarget: PeerKanbanInstanceManagementFocusTarget | null;
@@ -119,8 +119,7 @@ function generateUniqueEndpointId(existingRows: readonly EndpointDraftRow[], pre
 
 export function PairedPeersManagementPanel({
 	localName,
-	lastRefreshedAt,
-	usageEnabled = true,
+	usage,
 	peers,
 	grants,
 	focusTarget,
@@ -128,7 +127,6 @@ export function PairedPeersManagementPanel({
 	onOpenPairingWizard,
 	onNavigateToGrantsTab,
 }: PairedPeersManagementPanelProps): React.ReactElement {
-	const usage = useDeviceUsage(usageEnabled, peers, lastRefreshedAt ?? null);
 	const [copiedKey, setCopiedKey] = useState<string | null>(null);
 	const [copyError, setCopyError] = useState<string | null>(null);
 	const [recheckingPeerId, setRecheckingPeerId] = useState<string | null>(null);
@@ -419,7 +417,15 @@ export function PairedPeersManagementPanel({
 					<strong className="text-text-primary">本机访问对方（收到的权限）</strong>
 					：这里的权限档位由对方设备签发决定，本机无法单方面提权；如需升级权限，请在对方设备的「已签发授权」中调整或执行升级命令。
 				</div>
-				<Button size="sm" variant="primary" icon={<Plus size={14} />} onClick={() => onOpenPairingWizard("pair")}>
+				<Button
+					size="sm"
+					variant="primary"
+					icon={<Plus size={14} />}
+					onClick={(event) => {
+						event.currentTarget.focus({ preventScroll: true });
+						onOpenPairingWizard("pair");
+					}}
+				>
 					配对新设备
 				</Button>
 			</div>
@@ -434,7 +440,7 @@ export function PairedPeersManagementPanel({
 				<strong>本机{localName ? ` · ${localName}` : ""}</strong>
 				{usage.render()}
 			</div>
-			{usage.dialog}
+
 			{peers.length === 0 ? (
 				<div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border-bright bg-surface-2/60 px-6 py-10 text-center">
 					<MonitorSmartphone size={28} className="text-text-tertiary" />
@@ -442,7 +448,15 @@ export function PairedPeersManagementPanel({
 					<p className="max-w-md text-xs text-text-secondary">
 						在另一台设备上签发一次性配对码后，点击下方按钮输入配对码与入口地址，即可在本机统一看板浏览并协作处理对方项目。
 					</p>
-					<Button size="sm" variant="primary" className="mt-2" onClick={() => onOpenPairingWizard("pair")}>
+					<Button
+						size="sm"
+						variant="primary"
+						className="mt-2"
+						onClick={(event) => {
+							event.currentTarget.focus({ preventScroll: true });
+							onOpenPairingWizard("pair");
+						}}
+					>
 						开始配对新设备
 					</Button>
 				</div>
@@ -469,22 +483,7 @@ export function PairedPeersManagementPanel({
 						const endpoints = peerStatus.peer.ingressEndpoints ?? [];
 						const backupEndpoint = endpoints.find((entry) => entry.id !== peerStatus.activeIngressEndpointId);
 
-						const statusTone =
-							peerStatus.reachabilityStatus === "reachable"
-								? { label: "在线", className: "bg-status-green/15 text-status-green border-status-green/35" }
-								: peerStatus.reachabilityStatus === "access_denied"
-									? { label: "授权被拒", className: "bg-status-red/15 text-status-red border-status-red/35" }
-									: peerStatus.reachabilityStatus === "peer_reported_error"
-										? {
-												label: "安全 / 协议阻断",
-												className: "bg-status-red/15 text-status-red border-status-red/35",
-											}
-										: peerStatus.reachabilityStatus === "unreachable"
-											? {
-													label: "不可达",
-													className: "bg-status-orange/15 text-status-orange border-status-orange/35",
-												}
-											: { label: "待探测", className: "bg-surface-3 text-text-secondary border-border" };
+						const statusTone = peerReachabilityTone(peerStatus.reachabilityStatus);
 
 						const upgradeCommand = buildGrantUpgradeCliCommand(peerStatus.peer.grantId, "act_as_user");
 
@@ -798,7 +797,10 @@ export function PairedPeersManagementPanel({
 														size="xs"
 														variant="primary"
 														icon={<KeyRound size={11} />}
-														onClick={() => onOpenPairingWizard("pair")}
+														onClick={(event) => {
+															event.currentTarget.focus({ preventScroll: true });
+															onOpenPairingWizard("pair");
+														}}
 													>
 														重新配对
 													</Button>
@@ -922,11 +924,11 @@ export function PairedPeersManagementPanel({
 										</div>
 
 										{/* 候选端点列表 */}
-										<div className="space-y-2">
+										<div className="@container space-y-2">
 											{endpointDrafts.map((row, index) => (
 												<div
 													key={row.id}
-													className="grid grid-cols-1 gap-2 rounded-md border border-border bg-surface-2 p-2.5 lg:grid-cols-[auto_1fr_1.4fr_140px_auto]"
+													className="grid grid-cols-1 gap-2 rounded-md border border-border bg-surface-2 p-2.5 @3xl:grid-cols-[auto_minmax(0,1fr)_minmax(0,1.4fr)_140px_auto] [&>input]:min-w-0"
 												>
 													<div className="flex items-center gap-1">
 														<input

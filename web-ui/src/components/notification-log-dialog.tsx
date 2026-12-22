@@ -4,7 +4,7 @@
 //   - grouped_by_task：按 task 分组，组之间按各组最新通知时间降序
 // 底部「全部已读」（范围含 done 组，与本弹窗可见范围一致）+「清空」。
 import { CheckCheck, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { NotificationArchiveBrowser } from "@/components/notification-archive-browser";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -186,6 +186,7 @@ function NotificationHistoryGroupedList({
 
 export function NotificationLogDialog({
 	usePermanentArchive = false,
+	onReturnToBell,
 	open,
 	onOpenChange,
 	groups,
@@ -196,6 +197,7 @@ export function NotificationLogDialog({
 	onClearAll,
 }: {
 	usePermanentArchive?: boolean;
+	onReturnToBell?: () => void;
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	groups: NotificationGroup[];
@@ -236,17 +238,33 @@ export function NotificationLogDialog({
 	const isEmpty = groups.length === 0;
 
 	// 点击条目/组头：未读则先标记整组已读（与铃铛面板的点击语义一致），再跳转并关闭弹窗。
+	const navigating = useRef(false);
 	const handleSelectTask = (workspaceId: string, taskId: string, hasUnvisited: boolean) => {
 		if (hasUnvisited) {
 			onMarkGroupVisited(workspaceId, taskId);
 		}
+		navigating.current = true;
 		onFocusTask(workspaceId, taskId);
 		onOpenChange(false);
 	};
 
 	return (
 		<>
-			<Dialog open={open} onOpenChange={onOpenChange}>
+			<Dialog
+				size="wide"
+				expandable
+				onCloseAutoFocus={
+					onReturnToBell
+						? (event) => {
+								event.preventDefault();
+								if (!navigating.current) onReturnToBell();
+								navigating.current = false;
+							}
+						: undefined
+				}
+				open={open}
+				onOpenChange={onOpenChange}
+			>
 				<DialogHeader title="通知历史">
 					<NotificationHistoryArrangementTabs arrangement={arrangement} onArrangementChange={setArrangement} />
 				</DialogHeader>
@@ -254,7 +272,7 @@ export function NotificationLogDialog({
 					{mutationError && <p role="alert">{mutationError}</p>}
 					{usePermanentArchive ? (
 						<NotificationArchiveBrowser
-							onFocusTask={onFocusTask}
+							onFocusTask={(workspaceId, taskId) => handleSelectTask(workspaceId, taskId, false)}
 							grouped={arrangement === "grouped_by_task"}
 							archiveRefreshSequence={archiveRefreshSequence}
 						/>

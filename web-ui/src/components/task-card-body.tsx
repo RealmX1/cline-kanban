@@ -1432,6 +1432,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 								onMouseDown={stopEvent}
 								onClick={(event) => {
 									stopEvent(event);
+									event.currentTarget.focus({ preventScroll: true });
 									historicalContext.onOpenHistoricalPrompt();
 								}}
 							/>
@@ -1446,7 +1447,10 @@ export const TaskCardBody = memo(function TaskCardBody(
 							touchAdditionalActionTrigger="long_press_primary_button"
 							primaryLabel="查看原始 Prompt"
 							primaryAccessibleLabel="View original prompt"
-							onPrimaryAction={() => setIsPromptViewerOpen(true)}
+							onPrimaryAction={(trigger) => {
+								trigger.focus({ preventScroll: true });
+								setIsPromptViewerOpen(true);
+							}}
 							additionalAction={{
 								label: "复制原始 Prompt",
 								icon: <Copy size={14} />,

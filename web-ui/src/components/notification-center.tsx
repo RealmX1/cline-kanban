@@ -8,7 +8,7 @@
 // 普通通知由 App.tsx 经 useNotificationCenter 下传。公开推送按项目取待确认明细，已读与清空均不影响它。
 import * as RadixPopover from "@radix-ui/react-popover";
 import { Bell, CheckCheck } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { NotificationLogDialog } from "@/components/notification-log-dialog";
 import {
 	topBarNotificationCenterBellTriggerAnchorKey,
@@ -78,6 +78,7 @@ export function NotificationCenter({
 		.sort((a, b) => b.triggeredAt - a.triggeredAt)
 		.slice(0, 3);
 
+	const bellRef = useRef<HTMLButtonElement>(null);
 	const handleFocusGroup = (group: NotificationGroup) => {
 		onMarkGroupVisited(group.workspaceId, group.taskId);
 		onFocusTask(group.workspaceId, group.taskId);
@@ -99,6 +100,7 @@ export function NotificationCenter({
 				<RadixPopover.Trigger asChild>
 					<button
 						type="button"
+						ref={bellRef}
 						{...{ [VERIFICATION_ANCHOR_ATTR]: topBarNotificationCenterBellTriggerAnchorKey() }}
 						aria-label={badge > 0 ? `${badge} 条未读通知` : "通知"}
 						className="relative ml-0.5 inline-flex h-8 w-8 items-center justify-center rounded-md text-text-secondary transition-colors hover:bg-surface-3 hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-border-focus"
@@ -244,6 +246,7 @@ export function NotificationCenter({
 				</RadixPopover.Portal>
 			</RadixPopover.Root>
 			<NotificationLogDialog
+				onReturnToBell={() => bellRef.current?.focus({ preventScroll: true })}
 				usePermanentArchive
 				open={isLogOpen}
 				onOpenChange={setIsLogOpen}
