@@ -85,6 +85,7 @@ const trainOutputSchema = z.discriminatedUnion("outcome", [
 	}),
 	z.object({
 		outcome: z.enum(["passed", "already_green", "failed", "aborted"]),
+		requestDedicatedFollowup: z.boolean().optional(),
 		runId: z.string(),
 		targetCommitSha: z.string(),
 	}),
@@ -499,7 +500,17 @@ export async function runMainlineTrainForDeploymentCandidate(options: {
 		if (output.outcome !== "already_running") {
 			if (output.targetCommitSha !== frozen.request.candidateSourceCommit)
 				return await usePrivateValidation(`列车验证了其他提交 ${output.targetCommitSha}`);
-			return await conclude(output.runId, output.outcome === "failed" ? "failed" : "passed");
+			const conclusion = await conclude(output.runId, output.outcome === "failed" ? "failed" : "passed");
+			// 仅由支持交接的候选请求。上线前的失败由部署会话处理，不能立即触发补归因。
+			if (
+				output.requestDedicatedFollowup &&
+				conclusion.status === "concluded" &&
+				!(phase === "before_publication" && output.outcome === "failed")
+			) {
+				// 接续失败不改变部署原件，LaunchAgent 的定时巡检仍会处理新工作。
+				await run("followup", [triggerScriptRelativePath, "--wake-after-train"], 90_000).catch(() => undefined);
+			}
+			return conclusion;
 		}
 		if (Date.now() >= busyDeadline) return await usePrivateValidation("列车正被其他运行占用");
 		const stopped = await waitUnlessStopped(options.busyRetryIntervalMs ?? TRAIN_BUSY_RETRY_INTERVAL_MS, shouldStop);
