@@ -1,0 +1,283 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { collectBrowserRecord } from "../../../src/user-intent-records/browser-records";
+import type { ReadCockpitEvidence } from "../../../src/user-intent-records/host-access";
+import { collectCockpitRecord } from "../../../src/user-intent-records/kanban-host-access";
+import {
+	createRecordsStorage,
+	type RecordsStorage,
+	readRecordLines,
+	recordsPaths,
+} from "../../../src/user-intent-records/records-storage";
+import { loadUtteranceIndex, verifyQuoteAgainstUtterance } from "../../../src/user-intent-records/utterance-index";
+
+let storage: RecordsStorage;
+beforeEach(async () => {
+	storage = createRecordsStorage(await mkdtemp(join(tmpdir(), "intent-cockpit-")));
+});
+afterEach(async () => {
+	await rm(storage.rootDirectory, { recursive: true, force: true });
+});
+
+const target = { requestId: "request", itemId: "item", occurrenceId: "occurrence", channel: "conversation" as const };
+function example(): NonNullable<ReturnType<ReadCockpitEvidence>> {
+	return {
+		question: "原始问题",
+		receipt: { ...target, recordId: "record", kind: "answer", revision: "r1", recordedAt: 123, result: "recorded" },
+		actor: { kind: "browser", instanceId: "local", sessionId: "browser-session" },
+		action: {
+			...target,
+			kind: "answer",
+			expectedRevision: "r1",
+			questionId: "group",
+			orderedQuestionAnswers: [
+				{ decisionQuestionId: "day", selectedOptionIds: ["next"], freeformText: "记得确认" },
+				{ decisionQuestionId: "note", selectedOptionIds: [], freeformText: "第二问的文字" },
+			],
+		},
+		answers: [
+			{
+				question: "哪天？",
+				options: [
+					{ optionId: "today", label: "今天" },
+					{ optionId: "next", label: "明天" },
+				],
+				labels: ["明天"],
+				text: "记得确认",
+			},
+			{ question: "有什么补充？", options: [], labels: [], text: "第二问的文字" },
+		],
+	};
+}
+it("只按记录号取已提交的本人证据，整组去重，逐题保存原选项及所见版本", async () => {
+	const evidence = example();
+	const read = vi.fn(() => evidence);
+	const collect = () => collectCockpitRecord(storage, "record", read);
+	expect((await Promise.all([collect(), collect()])).sort()).toEqual(["collected", "duplicate"]);
+	expect(read).toHaveBeenCalledWith("record");
+	const { records } = await readRecordLines(recordsPaths.browserSubmissions(storage.rootDirectory));
+	expect(records).toHaveLength(1);
+	expect(records[0]).toMatchObject({
+		instanceId: "local",
+		recordId: "record",
+		recordedAt: 123,
+		channel: "conversation",
+		entries: [
+			{
+				question: {
+					itemId: "item",
+					occurrenceId: "occurrence",
+					revision: "r1",
+					questionId: "group",
+					decisionQuestionId: "day",
+					options: ["今天", "明天"],
+					selected: ["明天"],
+				},
+			},
+			{ question: { decisionQuestionId: "note", selected: [] } },
+		],
+	});
+	const { utterances } = await loadUtteranceIndex(storage);
+	expect(utterances).toHaveLength(2);
+	expect(verifyQuoteAgainstUtterance(utterances[0] ?? null, "明天")).toMatchObject({ verified: true, grade: "typed" });
+	expect(verifyQuoteAgainstUtterance(utterances[1] ?? null, "第二问的文字")).toMatchObject({
+		verified: true,
+		grade: "pasted_or_composed",
+	});
+});
+it("未找到、取消和缺所属实例都不写入原话", async () => {
+	expect(await collectCockpitRecord(storage, "record", () => null)).toBe("unavailable");
+	const evidence = example();
+	const collect = () => collectCockpitRecord(storage, "record", () => evidence);
+	evidence.receipt.missingInstanceId = true;
+	expect(await collect()).toBe("invalid");
+	evidence.actor.instanceId = null;
+	expect(await collect()).toBe("missing_instance");
+	delete evidence.receipt.missingInstanceId;
+	evidence.actor.instanceId = null;
+	expect(await collect()).toBe("missing_instance");
+	evidence.actor.instanceId = "local";
+	evidence.answers = [];
+	for (const kind of ["cancelUnreceived", "resume", "hold", "reschedule"] as const) {
+		evidence.action = { ...target, expectedRevision: "r1", kind };
+		evidence.receipt.kind = kind;
+		evidence.receipt.result = kind === "cancelUnreceived" ? "cancelled" : "recorded";
+		expect(await collect()).toBe("ignored");
+	}
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(0);
+});
+it("只收评论原文，不把评论解释成选择、确认或新决定", async () => {
+	const evidence = example();
+	evidence.action = {
+		...target,
+		kind: "comment",
+		expectedRevision: "r1",
+		text: "稍后再聊",
+		partId: "part",
+		parentId: "parent",
+	};
+	evidence.receipt.kind = "comment";
+	evidence.answers = [];
+	await collectCockpitRecord(storage, "record", () => evidence);
+	const { utterances } = await loadUtteranceIndex(storage);
+	expect(utterances).toHaveLength(1);
+	expect(utterances[0]).toMatchObject({ text: "稍后再聊", kind: "typed", question: null });
+	expect(verifyQuoteAgainstUtterance(utterances[0] ?? null, "稍后再聊")).toMatchObject({
+		verified: true,
+		grade: "pasted_or_composed",
+	});
+	const { records } = await readRecordLines(recordsPaths.browserSubmissions(storage.rootDirectory));
+	expect(records[0]).toMatchObject({
+		commentTarget: {
+			itemId: "item",
+			occurrenceId: "occurrence",
+			revision: "r1",
+			partId: "part",
+			parentId: "parent",
+			question: "原始问题",
+		},
+	});
+	expect((await readRecordLines(recordsPaths.decisionChanges(storage.rootDirectory))).records).toHaveLength(0);
+});
+it("记录、修订、子问或选项不一致时不部分入账", async () => {
+	const collect = (e: ReturnType<typeof example>) => collectCockpitRecord(storage, "record", () => e);
+	const wrong = example();
+	wrong.receipt.revision = "r2";
+	await expect(collect(wrong)).resolves.toBe("invalid");
+	const other = example();
+	other.receipt.recordId = "other";
+	await expect(collect(other)).resolves.toBe("invalid");
+	const incomplete = example();
+	incomplete.answers = incomplete.answers.slice(0, 1);
+	await expect(collect(incomplete)).resolves.toBe("invalid");
+	const altered = example();
+	altered.answers[0].labels = ["今天"];
+	await expect(collect(altered)).resolves.toBe("invalid");
+	const sensitive = example();
+	sensitive.answers[0].options[0].label = "周限还剩多少";
+	await expect(collect(sensitive)).resolves.toBe("filtered");
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(0);
+});
+
+it.each(["recorded", "superseded"])("第一次读取为 %s，终端另答不改变已提交的原话", async (result) => {
+	const e = example();
+	e.receipt.result = result;
+	const collect = () => collectCockpitRecord(storage, "record", () => e);
+	expect(await collect()).toBe("collected");
+	e.receipt.result = "superseded";
+	expect(await collect()).toBe("duplicate");
+	e.answers[0].question = "已换题";
+	expect(await collect()).toBe("conflict");
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(2);
+});
+
+it("保留多选次序，拒绝重复选项号、空选项和无法定位的空题面", async () => {
+	const e = example();
+	const collect = () => collectCockpitRecord(storage, "record", () => e);
+	if (e.action.kind !== "answer") throw new Error("测试数据无效");
+	const q = e.answers[0];
+	q.question = " ";
+	expect(await collect()).toBe("invalid");
+	q.question = "哪天";
+	q.options = [
+		{ optionId: "next", label: "今天" },
+		{ optionId: "next", label: "明天" },
+	];
+	expect(await collect()).toBe("invalid");
+	q.options = [
+		{ optionId: "today", label: " " },
+		{ optionId: "next", label: "明天" },
+	];
+	expect(await collect()).toBe("invalid");
+	q.options = [
+		{ optionId: "today", label: "今天" },
+		{ optionId: "next", label: "明天" },
+	];
+	q.labels = ["明天", "今天"];
+	e.action.orderedQuestionAnswers[0].selectedOptionIds = ["next", "today"];
+	expect(await collect()).toBe("collected");
+	expect((await loadUtteranceIndex(storage)).utterances[0].question?.selected).toEqual(["明天", "今天"]);
+});
+it("核对身份与归属后才区分处理动作。未知读取错误保留给宿主重试", async () => {
+	const e = example();
+	e.action = { ...target, kind: "hold", expectedRevision: "r1" };
+	e.actor.instanceId = null;
+	expect(await collectCockpitRecord(storage, "record", () => e)).toBe("invalid");
+	e.receipt.kind = "hold";
+	expect(await collectCockpitRecord(storage, "other", () => e)).toBe("invalid");
+	await expect(
+		collectCockpitRecord(storage, "record", () => {
+			throw new Error("读取暂不可用");
+		}),
+	).rejects.toThrow("读取暂不可用");
+});
+it("过滤跨行问题、长选项后的附言和评论比例，整条不落盘", async () => {
+	const e = example();
+	const collect = () => collectCockpitRecord(storage, "record", () => e);
+	if (e.action.kind !== "answer") throw new Error("测试数据无效");
+	e.answers[0].question = "周限\n是多少";
+	e.answers[0].options = [
+		{ optionId: "other", label: "很长的选项".repeat(40) },
+		{ optionId: "next", label: "明天" },
+	];
+	e.answers[0].text = "20%";
+	e.action.orderedQuestionAnswers[0].freeformText = "20%";
+	expect(await collect()).toBe("filtered");
+	e.action = { ...target, kind: "comment", expectedRevision: "r1", text: "配额 20%" };
+	e.receipt.kind = "comment";
+	expect(await collect()).toBe("invalid");
+	e.answers = [];
+	expect(await collect()).toBe("filtered");
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(0);
+});
+
+it("同名选项按 ID 记录，重放时保留本人选择", async () => {
+	const e = example();
+	e.answers[0].options = [
+		{ optionId: "today", label: "明天" },
+		{ optionId: "next", label: "明天" },
+	];
+	expect(await collectCockpitRecord(storage, "record", () => e)).toBe("collected");
+	const { records } = await readRecordLines(recordsPaths.browserSubmissions(storage.rootDirectory));
+	expect(records[0]).toMatchObject({
+		answerPrompt: "原始问题",
+		entries: [{ question: { optionIds: ["today", "next"], selectedOptionIds: ["next"] } }, {}],
+	});
+});
+
+it("旧版评论重读只按已有证据比对，既不补造上下文也不重复入账", async () => {
+	await collectBrowserRecord(
+		storage,
+		{
+			v: 2,
+			instanceId: "local",
+			recordId: "record",
+			browserSessionId: "browser-session",
+			recordedAt: 123,
+			channel: "conversation",
+			kind: "comment",
+			entries: [{ text: "此前评论", composed: true }],
+		},
+		{ actor: "verified_browser", sessionId: "browser-session", rejectText: () => false },
+	);
+	const e = example();
+	e.answers = [];
+	e.action = { ...target, kind: "comment", text: "此前评论", expectedRevision: "r1" };
+	e.receipt.kind = "comment";
+	expect(await collectCockpitRecord(storage, "record", () => e)).toBe("duplicate");
+	e.action.text = "修改";
+	expect(await collectCockpitRecord(storage, "record", () => e)).toBe("conflict");
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(1);
+});
+
+it.each(["用量 20%", "80% weekly limit", `限额${"示例".repeat(100)}40％`])(
+	"合并总题与子题检查比例，拒绝 %s",
+	async (title) => {
+		const e = example();
+		e.question = title;
+		expect(await collectCockpitRecord(storage, "record", () => e)).toBe("filtered");
+		expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(0);
+	},
+);

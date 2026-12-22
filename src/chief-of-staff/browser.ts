@@ -1,0 +1,131 @@
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { z } from "zod";
+import {
+	type BoardPort,
+	hasBrowserRequestOriginHeaders,
+	isKanbanWebUiPageLoadRequestOriginNonceBrowserSessionBound,
+	issueKanbanWebUiPageLoadRequestOriginNonce,
+	safeForPreview,
+} from "./board-port";
+import { ConversationError, type ConversationService, submission } from "./conversation";
+
+const requestSchema = z.discriminatedUnion("action", [
+	z.object({ action: z.literal("snapshot"), inputId: z.string().uuid().optional() }).strict(),
+	z.object({ action: z.literal("search"), text: z.string().max(256) }).strict(),
+	z.object({ action: z.literal("send"), input: submission }).strict(),
+	z.object({ action: z.literal("stop"), inputId: z.string().uuid(), turnId: z.string().min(1).optional() }).strict(),
+]);
+
+/** 体验入口只服务同一台机器上的本人浏览器。与正式看板一样，不防同账号进程。 */
+export function createPreviewHandler(
+	service: ConversationService,
+	board: BoardPort,
+	assets: Map<string, string | Uint8Array>,
+) {
+	const sessions = new Map<string, { nonce: string; id: string; expires: number }>();
+	const cookieName = `chief_${randomUUID()}`;
+	return async (req: IncomingMessage, res: ServerResponse) => {
+		const h = req.headers;
+		const host = `127.0.0.1:${req.socket.localPort}`;
+		const origin = `http://${host}`;
+		const reply = (status: number, content: unknown) => {
+			res.writeHead(status, { "Content-Type": "application/json" });
+			res.end(JSON.stringify(content));
+		};
+		res.setHeader("Cache-Control", "no-store");
+		res.setHeader(
+			"Content-Security-Policy",
+			"default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+		);
+		res.setHeader("X-Content-Type-Options", "nosniff");
+		if (
+			h.host !== host ||
+			(h.origin !== undefined && h.origin !== origin) ||
+			h.authorization !== undefined ||
+			Object.keys(h).some((k) => k.startsWith("x-kanban") || k.startsWith("x-cline"))
+		)
+			return reply(403, "请使用本机浏览器打开体验页");
+		const previous = h.cookie
+			?.split(/;\s*/u)
+			.find((c) => c.startsWith(`${cookieName}=`))
+			?.slice(cookieName.length + 1);
+		const path = req.url?.split("?")[0] ?? "";
+		if (req.method === "GET" && path === "/") {
+			if (
+				!hasBrowserRequestOriginHeaders(h) ||
+				h["sec-fetch-mode"] !== "navigate" ||
+				h["sec-fetch-dest"] !== "document"
+			)
+				return reply(403, "请在浏览器中打开");
+			for (const [token, prior] of sessions) if (prior.expires <= Date.now()) sessions.delete(token);
+			const key = previous && sessions.has(previous) ? previous : randomUUID();
+			const current = sessions.get(key);
+			const existing =
+				current && isKanbanWebUiPageLoadRequestOriginNonceBrowserSessionBound(current.nonce) ? current : undefined;
+			const nonce =
+				existing?.nonce ?? issueKanbanWebUiPageLoadRequestOriginNonce({ browserOriginSessionBound: true });
+			if (!existing) sessions.set(key, { nonce, id: randomUUID(), expires: Date.now() + 12 * 3600000 });
+			res.writeHead(200, {
+				"Content-Type": "text/html; charset=utf-8",
+				"Set-Cookie": `${cookieName}=${key}; HttpOnly; Path=/; SameSite=Strict`,
+			});
+			res.end(String(assets.get("/index.html")).replace("__NONCE__", nonce));
+			return;
+		}
+		if (req.method === "GET" && path.startsWith("/assets/") && assets.has(path)) {
+			res.writeHead(200, { "Content-Type": path.endsWith(".js") ? "text/javascript" : "text/css" });
+			res.end(assets.get(path));
+			return;
+		}
+		const key = previous;
+		const session = key ? sessions.get(key) : undefined;
+		if (
+			!session ||
+			session.expires <= Date.now() ||
+			h["sec-fetch-site"] !== "same-origin" ||
+			!isKanbanWebUiPageLoadRequestOriginNonceBrowserSessionBound(session.nonce)
+		)
+			return reply(403, "会话过期，请刷新");
+		if (req.method === "GET" && path === "/events") {
+			res.writeHead(200, { "Content-Type": "text/event-stream" });
+			const notify = () => res.write(`data: ${service.cursor}\n\n`);
+			const unsubscribe = service.subscribe(notify);
+			const timer = setTimeout(() => res.end(), session.expires - Date.now());
+			res.once("close", () => {
+				clearTimeout(timer);
+				unsubscribe();
+			});
+			notify();
+			return;
+		}
+		if (req.method !== "POST" || path !== "/api" || h.origin !== origin || h["x-page-nonce"] !== session.nonce)
+			return reply(403, "需要当前页面");
+		try {
+			let size = 0;
+			const chunks: Buffer[] = [];
+			for await (const data of req) {
+				size += data.length;
+				if (size > 65536) return reply(413, "输入太长");
+				chunks.push(data);
+			}
+			const action = requestSchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+			switch (action.action) {
+				case "snapshot":
+					return reply(200, await service.snapshot(action.inputId));
+				case "search":
+					return reply(200, await board.search(action.text));
+				case "send":
+					if (!safeForPreview(action.input.text)) return reply(422, "这条消息含不适合体验环境的内容，未发送");
+					await service.submit(action.input, session.id);
+					return reply(200, await service.snapshot(action.input.inputId));
+				case "stop":
+					return reply(200, await service.stop(action.inputId, action.turnId));
+			}
+		} catch (error) {
+			if (error instanceof ConversationError) return reply(409, error.message);
+			if (error instanceof SyntaxError || error instanceof z.ZodError) return reply(400, "请求内容无效");
+			return reply(500, "服务暂不可用，请保留输入并核对记录");
+		}
+	};
+}

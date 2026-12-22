@@ -7,6 +7,11 @@
 		"version": 1,
 		"shapeSha256": "68f3d9b87c964ac8b570e7c09d57e8cd87e6f5d5d19dd613531a3fa4de9d822e"
 	},
+	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "214bfe69b9013e518ce2b4277b5b25e87e35e1e1212f610f97d5e7791f8cb33b",
+		"compatibleChangeReason": "存档增可选撰写记录，旧档沿用 composed，缺证不升级。旧端读取忽略该字段，但旧提交接口不接新字段，回滚后同号重试须先核对原记录。"
+	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "cb5c18185dcc6bf4ab9bbca3a2b3aaca092f7b0c919d430dd39fd5ff46ccac5e"
@@ -121,10 +126,15 @@
 		"shapeSha256": "518b3200ade089111cf6e10c6e038b4808d1ed0de5e5e25648bc738b947cac35",
 		"compatibleChangeReason": "新增可选字段 establishedProgressInThisIncarnation，旧版读取时忽略、重写时省略，新版缺省按无可信进展处理，接管会话不会自动重启。"
 	},
+	"src/user-intent-records/browser-records.ts#BROWSER_UTTERANCE_SCHEMA_VERSION": {
+		"version": 3,
+		"shapeSha256": "8f748740566a6204fda1f09cffd73ccdf587a146934544a38d6355600e9fff75",
+		"compatibleChangeReason": "第三版发布前补齐可选的组题面、选项号和评论定位，兼容读取第二版。同号回放只比对早期实际保留的字段。"
+	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "a6f6cf2dffa34b38d3cccc4fa6daf2f67251cdcc0b0ffa61b343f3785dd88bc3",
-		"compatibleChangeReason": "格式尚未发布、真实存储从未写入；本次只新增可选字段与记录类型（原话引文依据、覆盖记录的接续转录、裁决记录的拦住原因、锁文件 token），旧记录照常读"
+		"shapeSha256": "2f6b4d386150e594c16e320361013489ae697ad67e94e645df9563cb678fa0ac",
+		"compatibleChangeReason": "新增独立的浏览器记录文件，未改变旧记录的格式和位置。旧版不读此文件，仍可读写原台账。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

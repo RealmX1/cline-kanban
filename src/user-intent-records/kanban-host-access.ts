@@ -36,6 +36,12 @@ import {
 	loadPersistedWorkspaceSessionsById,
 	loadWorkspaceBoardById,
 } from "../state/workspace-state";
+import {
+	BROWSER_UTTERANCE_SCHEMA_VERSION,
+	type BrowserRecord,
+	BrowserRecordError,
+	collectBrowserRecord,
+} from "./browser-records";
 import type {
 	HostDeliveryRecord,
 	HostMessageDeliveryReport,
@@ -43,8 +49,11 @@ import type {
 	HostSession,
 	HostTaskCard,
 	HostTranscriptRead,
+	ReadCockpitEvidence,
 	UserIntentHostAccess,
 } from "./host-access";
+import { containsQuotaPercentage } from "./quota-status-talk";
+import type { RecordsStorage } from "./records-storage";
 import {
 	KANBAN_DELIVERY_MESSAGE_TYPES,
 	type KanbanDeliveryMessageType,
@@ -457,4 +466,119 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 			return scan.allowed ? null : "含额度或用量信息";
 		},
 	};
+}
+
+/**
+ * 只消费本机运行时已提交的本人证据。读取不到不能推断已取消、未送达或允许重发。
+ * 多问共用一次处理记录，逐题核对后整组交给原话模块去重，不从投递回显补正文。
+ */
+export async function collectCockpitRecord(
+	storage: RecordsStorage,
+	recordId: string,
+	readCockpitEvidenceByRecordId: ReadCockpitEvidence,
+): Promise<
+	"collected" | "duplicate" | "unavailable" | "missing_instance" | "ignored" | "invalid" | "filtered" | "conflict"
+> {
+	const evidence = readCockpitEvidenceByRecordId(recordId);
+	if (!evidence) return "unavailable";
+	const { actor, receipt, action, answers } = evidence;
+	if (
+		actor.kind !== "browser" ||
+		!actor.sessionId.trim() ||
+		receipt.recordId !== recordId ||
+		receipt.requestId !== action.requestId ||
+		receipt.itemId !== action.itemId ||
+		receipt.occurrenceId !== action.occurrenceId ||
+		receipt.revision !== action.expectedRevision ||
+		receipt.kind !== action.kind ||
+		receipt.channel !== action.channel
+	)
+		return "invalid";
+	if (receipt.missingInstanceId && actor.instanceId?.trim()) return "invalid";
+	if (action.kind !== "answer" && action.kind !== "comment") {
+		const expected = action.kind === "cancelUnreceived" ? "cancelled" : "recorded";
+		return !answers.length && receipt.result === expected ? "ignored" : "invalid";
+	}
+	// 被终端答复取代只改变最终采用的答案，不会抹掉本人已提交的那句话。
+	if (receipt.result !== "recorded" && !(action.kind === "answer" && receipt.result === "superseded"))
+		return "invalid";
+	if (receipt.missingInstanceId || !actor.instanceId?.trim()) return "missing_instance";
+	const entries: BrowserRecord["entries"] = [];
+	// 选择依据原始选项核验。当前驾驶舱无自由文字的撰写记录，保留引文，不推断整条键入。
+	if (action.kind === "comment") {
+		if (answers.length) return "invalid";
+		entries.push({ text: action.text, composed: true });
+	} else {
+		if (!answers.length || action.orderedQuestionAnswers.length !== answers.length) return "invalid";
+		for (const [index, question] of answers.entries()) {
+			const given = action.orderedQuestionAnswers[index];
+			const options = new Map(question.options.map((o) => [o.optionId, o.label]));
+			if (
+				!given ||
+				!question.question.trim() ||
+				options.size !== question.options.length ||
+				question.options.some((o) => !o.optionId.trim() || !o.label.trim()) ||
+				given.freeformText !== question.text ||
+				given.selectedOptionIds.length !== question.labels.length ||
+				new Set(given.selectedOptionIds).size !== given.selectedOptionIds.length ||
+				given.selectedOptionIds.some((id, i) => options.get(id) !== question.labels[i])
+			)
+				return "invalid";
+			entries.push({
+				text: question.text ?? "",
+				composed: true,
+				question: {
+					itemId: receipt.itemId,
+					occurrenceId: receipt.occurrenceId,
+					revision: receipt.revision,
+					questionId: action.questionId,
+					decisionQuestionId: given.decisionQuestionId,
+					text: question.question,
+					optionIds: question.options.map((o) => o.optionId),
+					selectedOptionIds: [...given.selectedOptionIds],
+					options: question.options.map((o) => o.label),
+					selected: [...question.labels],
+				},
+			});
+		}
+	}
+	try {
+		const added = await collectBrowserRecord(
+			storage,
+			{
+				v: BROWSER_UTTERANCE_SCHEMA_VERSION,
+				...(action.kind === "answer" ? { answerPrompt: evidence.question } : {}),
+				...(action.kind === "comment"
+					? {
+							commentTarget: {
+								itemId: receipt.itemId,
+								occurrenceId: receipt.occurrenceId,
+								revision: receipt.revision,
+								questionId: action.questionId,
+								partId: action.partId,
+								parentId: action.parentId,
+								question: evidence.question,
+							},
+						}
+					: {}),
+				instanceId: actor.instanceId,
+				recordId,
+				browserSessionId: actor.sessionId,
+				recordedAt: receipt.recordedAt,
+				channel: receipt.channel,
+				kind: action.kind,
+				entries,
+			},
+			{
+				actor: "verified_browser",
+				sessionId: actor.sessionId,
+				rejectText: (text) =>
+					!scanOutboundWorkingAgentPromptForQuotaLeakage(text).allowed || containsQuotaPercentage(text),
+			},
+		);
+		return added ? "collected" : "duplicate";
+	} catch (error) {
+		if (error instanceof BrowserRecordError) return error.reason;
+		throw error;
+	}
 }

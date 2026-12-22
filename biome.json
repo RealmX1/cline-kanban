@@ -44,6 +44,7 @@
 			"web-ui/src/**/*.tsx",
 			"web-ui/tests/**/*.ts",
 			"web-ui/vite.config.ts",
+			"web-ui/chief-preview.config.mjs",
 			"web-ui/vitest.config.ts",
 			"web-ui/playwright.config.ts",
 			"web-ui/playwright.packaged.config.ts",
@@ -352,6 +353,73 @@
 										"message": "Use getRuntimeTrpcClient in components and hooks. Reserve createWorkspaceTrpcClient for the runtime query helpers."
 									}
 								}
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/chief-of-staff/**/*.ts", "!src/chief-of-staff/board-port.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": [
+											"../**",
+											"**/subscription-quota/**",
+											"**/quota-control-plane/**",
+											"@clinebot/*",
+											"@clinebot/*/**",
+											"**/subscription-quota",
+											"**/subscription-quota-contract",
+											"**/quota-control-plane",
+											"**/claude-account-usage-monitor",
+											"**/claude-account-usage-monitor/**",
+											"**/claude-account-usage-monitor-contract",
+											"**/device-account-usage",
+											"**/device-account-usage-contract"
+										],
+										"message": "体验核心只经 board-port 访问看板。"
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/chief-of-staff/board-port.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": [
+											"**/subscription-quota/**",
+											"**/quota-control-plane/**",
+											"@clinebot/*",
+											"@clinebot/*/**",
+											"**/subscription-quota",
+											"**/subscription-quota-contract",
+											"**/quota-control-plane",
+											"**/claude-account-usage-monitor",
+											"**/claude-account-usage-monitor/**",
+											"**/claude-account-usage-monitor-contract",
+											"**/device-account-usage",
+											"**/device-account-usage-contract"
+										],
+										"message": "对话不可读取额度控制面。"
+									}
+								]
 							}
 						}
 					}

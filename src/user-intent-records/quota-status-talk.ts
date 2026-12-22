@@ -44,3 +44,8 @@ export function rejectFreeTextCarryingQuotaInformation(
 	if (scanned) return `${scanned}。${NEUTRAL_WORDING_HINT}`;
 	return talksAboutQuotaRemainingStatus(text) ? QUOTA_STATUS_TALK_REJECTION : null;
 }
+
+/** 浏览器输入中的额度比例，含中间换行的提问与选择。 */
+export function containsQuotaPercentage(text: string) {
+	return QUOTA_SUBJECT_PATTERN.test(text) && /\d\s*[%％]/u.test(text);
+}

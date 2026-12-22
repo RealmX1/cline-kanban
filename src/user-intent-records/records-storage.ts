@@ -472,6 +472,7 @@ export function resolveUserIntentRecordsRootDirectory(environment: NodeJS.Proces
 }
 
 export const recordsPaths = {
+	browserSubmissions: (root: string) => join(root, "browser-submissions.jsonl"),
 	formatVersion: (root: string) => join(root, "format-version.json"),
 	utteranceDirectory: (root: string) => join(root, "utterances"),
 	utteranceMonthFile: (root: string, yearMonth: string) => join(root, "utterances", `${yearMonth}.jsonl`),
@@ -598,7 +599,7 @@ export interface RecordLinesReadResult {
 	unreadableLineCount: number;
 }
 
-export async function readRecordLines(path: string): Promise<RecordLinesReadResult> {
+export async function readRecordLines(path: string, sourceLines?: number[]): Promise<RecordLinesReadResult> {
 	let raw: string;
 	try {
 		raw = await readFile(path, "utf8");
@@ -608,12 +609,14 @@ export async function readRecordLines(path: string): Promise<RecordLinesReadResu
 	}
 	const records: Record<string, unknown>[] = [];
 	let unreadableLineCount = 0;
-	for (const line of raw.split("\n")) {
+	for (const [i, line] of raw.split("\n").entries()) {
 		if (!line.trim()) continue;
 		try {
 			const parsed = JSON.parse(line) as unknown;
-			if (isPlainRecord(parsed)) records.push(parsed);
-			else unreadableLineCount += 1;
+			if (isPlainRecord(parsed)) {
+				records.push(parsed);
+				sourceLines?.push(i + 1);
+			} else unreadableLineCount += 1;
 		} catch {
 			unreadableLineCount += 1;
 		}
