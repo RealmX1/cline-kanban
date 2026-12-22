@@ -54,6 +54,8 @@ export interface PatrolRequest {
 	host: UserIntentHostAccess;
 	/** false 时只看不发（也不记待处理条目）。 */
 	sendNotifications: boolean;
+	/** 隔离的局部巡检只负责指定委托，不结清或代投其余卡的观察。 */
+	targets?: readonly { workspaceId: string; taskId: string; taskCreatedAt: number }[];
 }
 
 const AWAITING_READBACK_BECOMES_VISIBLE_AFTER_MS = 30 * 60_000;
@@ -217,7 +219,16 @@ export async function patrolDecisionRevisions(request: PatrolRequest): Promise<P
 	const ledger = await loadDecisionLedger(storage, index.utterances);
 	const dependencies = await loadTaskDecisionDependencies(storage);
 	const located = await locateCards(host, problems);
-	const allPending = findPendingDecisionChanges(ledger, dependencies.dependencies);
+	const allPending = findPendingDecisionChanges(ledger, dependencies.dependencies).filter(
+		(c) =>
+			!request.targets ||
+			request.targets.some(
+				(t) =>
+					t.taskId === c.task.taskId &&
+					t.taskCreatedAt === c.task.taskCreatedAt &&
+					t.workspaceId === c.task.workspaceId,
+			),
+	);
 	const standingByChange = allPending.map((change) => ({
 		change,
 		located: located.get(`${change.task.taskId}@${change.task.taskCreatedAt}`),
@@ -531,7 +542,24 @@ export async function patrolDecisionRevisions(request: PatrolRequest): Promise<P
 
 	// 这次巡检有没查成的地方时，没再看到的条目不能当成问题消失了。
 	const allItems = request.sendNotifications
-		? await reconcilePendingItems(storage, observations, problems.length === 0 ? PATROL_MERGE_KEY_PREFIXES : [])
+		? await reconcilePendingItems(
+				storage,
+				observations,
+				problems.length
+					? []
+					: request.targets
+						? notifications
+								.filter((n) =>
+									request.targets?.some(
+										(t) =>
+											t.workspaceId === n.task.workspaceId &&
+											t.taskId === n.task.taskId &&
+											t.taskCreatedAt === n.task.taskCreatedAt,
+									),
+								)
+								.map((n) => `revision-notification:${n.notificationId}`)
+						: PATROL_MERGE_KEY_PREFIXES,
+			)
 		: [];
 	return { changes, openPendingItems: allItems.filter((item) => !item.closure), gateMode, problems };
 }

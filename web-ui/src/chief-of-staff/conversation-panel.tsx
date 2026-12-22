@@ -197,7 +197,7 @@ function Context({ opening, onClose }: { opening: Snapshot["opening"]; onClose: 
 				</section>
 				<section>
 					<h3 className="mb-2 text-xs text-text-secondary">短期 · 截至 {clock(opening.asOf)}</h3>
-					<p>{opening.shortTerm}</p>
+					<p className="whitespace-pre-wrap break-words">{opening.shortTerm}</p>
 				</section>
 			</div>
 			<div className="flex items-center gap-2 pt-6 pb-3 font-medium">

@@ -5,11 +5,13 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import type { CockpitWriteGrant } from "../cockpit/registry";
 import type { RuntimeBoardCard } from "../core/api-contract";
+import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
 import {
 	findTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
 	readTaskMessageInjectionLedger,
+	resolveTaskMessageNativeAcceptance,
 } from "../core/task-message-injection-ledger";
 import { readOrCreatePersistentKanbanInstanceIdentity } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
@@ -17,19 +19,29 @@ import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { getWorkspaceDirectoryPath, loadWorkspaceBoardById } from "../state/workspace-state";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
-import { answerDecisionReferenceStanding, loadDecisionLedger } from "../user-intent-records/decision-ledger";
+import {
+	answerDecisionReferenceStanding,
+	loadDecisionLedger,
+	parseDecisionReference,
+} from "../user-intent-records/decision-ledger";
+import { createKanbanHostAccess } from "../user-intent-records/kanban-host-access";
 import { containsQuotaPercentage, talksAboutQuotaRemainingStatus } from "../user-intent-records/quota-status-talk";
 import {
+	appendRecordLines,
 	createRecordsStorage,
 	ensureRecordsRoot,
+	recordsPaths,
 	resolveUserIntentRecordsRootDirectory,
+	writeEmptyMarkerFile,
 } from "../user-intent-records/records-storage";
+import type { DependentTask } from "../user-intent-records/task-decision-dependencies";
 import {
 	declareTaskDecisionDependencies,
 	loadTaskDecisionDependencies,
 } from "../user-intent-records/task-decision-dependencies";
 import { loadUtteranceIndex, sha256Hex } from "../user-intent-records/utterance-index";
 import { type Credential, credential, openDatabase, privateDirectory, RoleAuthority } from "./grant";
+import type { LocalAuthority } from "./local";
 
 import { type ChairReceipt, type ChairRequest, receipt } from "./protocol";
 export const chairHeader = "x-kanban-chair-grant";
@@ -42,6 +54,10 @@ const key = z.string().trim().min(1).max(128);
 export interface ChairAdministration {
 	readonly instanceId: string;
 	current(): string | null;
+	local(
+		proof: Credential,
+		checks: Pick<LocalAuthority, "verifyReporter" | "ownerAvailable" | "readBack" | "readMonitoring">,
+	): LocalAuthority;
 	replace(host: string, previous: string | null, save: (grant: Credential) => void): void;
 	revoke(grantId: string): void;
 }
@@ -105,7 +121,10 @@ function settings(card: RuntimeBoardCard) {
 	);
 }
 
-export async function installChair(configuration: ChairInstallation) {
+export async function installChair(
+	configuration: ChairInstallation,
+	enqueueRevision: (task: DependentTask, text: string, key: string) => Promise<void>,
+) {
 	const identity = await readOrCreatePersistentKanbanInstanceIdentity();
 	const instanceId = identity.persistentKanbanInstanceId;
 	const workspaces = new Set(
@@ -122,7 +141,7 @@ export async function installChair(configuration: ChairInstallation) {
 		const db = openDatabase(journal, true);
 		try {
 			db.exec(
-				"CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT); CREATE TABLE IF NOT EXISTS delegations(id TEXT PRIMARY KEY, task TEXT UNIQUE, created INTEGER, settings TEXT, started INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS outgoing(id TEXT PRIMARY KEY, delegation TEXT NOT NULL, grant_id TEXT NOT NULL, digest TEXT NOT NULL, basis TEXT NOT NULL)",
+				"CREATE TABLE IF NOT EXISTS prelaunch(delegation TEXT PRIMARY KEY, reference TEXT NOT NULL, operation TEXT, desired TEXT); CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT); CREATE TABLE IF NOT EXISTS delegations(id TEXT PRIMARY KEY, task TEXT UNIQUE, created INTEGER, settings TEXT, started INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS outgoing(id TEXT PRIMARY KEY, delegation TEXT NOT NULL, grant_id TEXT NOT NULL, digest TEXT NOT NULL, basis TEXT NOT NULL)",
 			);
 		} finally {
 			db.close();
@@ -135,6 +154,98 @@ export async function installChair(configuration: ChairInstallation) {
 			authority.replace(admin, key.parse(host), randomUUID(), previous, save, true);
 		},
 		revoke: (id) => authority.revoke(admin, id),
+		local(proof, checks) {
+			authority.confirm(proof);
+			const available = async () => {
+				authority.confirm(proof);
+				return checks.ownerAvailable();
+			};
+			const verifyTask = async (id: string, t: DependentTask) => {
+				if (!workspaces.has(t.workspaceId) || !(await available())) return false;
+				const board = await loadWorkspaceBoardById(t.workspaceId, {
+					requireCompleteRead: true,
+					requireExistingBoard: true,
+				});
+				const actual = board.columns.find(
+					(c) =>
+						c.id !== "backlog" &&
+						c.id !== "trash" &&
+						c.cards.some(
+							(card) =>
+								card.id === t.taskId &&
+								card.createdAt === t.taskCreatedAt &&
+								!card.taskShelvingState?.isShelved &&
+								card.agentId === "codex" &&
+								!isTaskCardMovedOutToPeerInstance(card),
+						),
+				);
+				if (!actual) return false;
+				const db = openDatabase(journalPath(t.workspaceId));
+				try {
+					return !!db
+						.prepare("SELECT 1 FROM delegations WHERE id=? AND task=? AND created=? AND started=1")
+						.get(id, t.taskId, t.taskCreatedAt);
+				} finally {
+					db.close();
+				}
+			};
+			const host = createKanbanHostAccess({
+				queryTaskCreatorCategory: async () => null,
+				describeNativeAcceptance: (record) => {
+					const accepted = resolveTaskMessageNativeAcceptance(record);
+					return accepted ? `${accepted.channel}#${accepted.native_event_id}` : null;
+				},
+				sendProgramMessage: async ({ workspace, taskId, text, idempotencyKey }) => {
+					const { workspaceId } = workspace;
+					if (!workspaces.has(workspaceId)) deny();
+					// 改口由原话巡检产生，须允许通知依赖旧版的卡。不能借此发送任意主持消息。
+					assertPrompt(text);
+					const db = openDatabase(journalPath(workspaceId));
+					try {
+						const row = db.prepare("SELECT id,created FROM delegations WHERE task=?").get(taskId) as
+							| { id: string; created: number }
+							| undefined;
+						if (!row) deny();
+						const t = { workspaceId, taskId, taskCreatedAt: row.created };
+						if (!(await verifyTask(row.id, t))) deny();
+						await authority.register(proof, () => enqueueRevision(t, text, idempotencyKey));
+						return { outcome: "still_queued", detail: "已入队，等待执行卡接收" };
+					} catch {
+						return { outcome: "unknown", detail: "改口通知未确认，请查原账" };
+					} finally {
+						db.close();
+					}
+				},
+			});
+			return {
+				instanceId,
+				grantId: proof.grant,
+				listener: randomUUID(),
+				host,
+				withGrant: async (action) => {
+					// 巡检从登记到发送均须处于有效任期，读事务允许同一任期并行投递。
+					const release = authority.beginDelivery(admin, proof.grant);
+					try {
+						return await action();
+					} finally {
+						release();
+					}
+				},
+				readMonitoring: checks.readMonitoring,
+				verifyTask,
+				ownerAvailable: available,
+				verifyReporter: checks.verifyReporter,
+				readBack: checks.readBack,
+				reject(text) {
+					try {
+						assertPrompt(text);
+						return false;
+					} catch {
+						return true;
+					}
+				},
+			};
+		},
 	});
 	const getLedger = async () => {
 		const index = await loadUtteranceIndex(store);
@@ -193,7 +304,16 @@ export async function installChair(configuration: ChairInstallation) {
 			});
 			if (
 				!board.columns.some((c) =>
-					c.cards.some((card) => card.id === taskId && card.createdAt === row.created && card.agentId === "codex"),
+					c.cards.some(
+						(card) =>
+							card.id === taskId &&
+							card.createdAt === row.created &&
+							card.agentId === "codex" &&
+							!card.taskShelvingState?.isShelved &&
+							!isTaskCardMovedOutToPeerInstance(card) &&
+							c.id !== "trash" &&
+							c.id !== "backlog",
+					),
 				)
 			)
 				return null;
@@ -260,6 +380,7 @@ export async function installChair(configuration: ChairInstallation) {
 					assertPrompt(input.title);
 					assertPrompt(input.prompt);
 				}
+				if (input.kind === "reissue") assertPrompt(input.prompt);
 				if (input.kind === "send") {
 					assertPrompt(input.text);
 					if (input.text.startsWith("/")) deny();
@@ -290,6 +411,10 @@ export async function installChair(configuration: ChairInstallation) {
 							};
 							if (input.kind === "create") {
 								if (prior || found) conflict();
+								if (
+									answerDecisionReferenceStanding(await getLedger(), input.reference).answer !== "仍是当前版本"
+								)
+									conflict();
 								const reserved =
 									(await allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable({
 										requestingWorkspaceId: workspace,
@@ -302,6 +427,10 @@ export async function installChair(configuration: ChairInstallation) {
 									conflict();
 								log.transaction(() => {
 									reserve();
+									log.prepare("INSERT INTO prelaunch(delegation,reference) VALUES(?,?)").run(
+										input.delegationId,
+										input.reference,
+									);
 									log.prepare("INSERT INTO delegations(id,task) VALUES(?,?)").run(
 										input.delegationId,
 										reserved,
@@ -343,6 +472,16 @@ export async function installChair(configuration: ChairInstallation) {
 							if (!prior || prior.task !== input.taskId || prior.created !== input.createdAt) conflict();
 							const target = { workspaceId: workspace, taskId: input.taskId, taskCreatedAt: input.createdAt };
 							const result = { taskId: input.taskId, createdAt: input.createdAt };
+							const pending = log
+								.prepare("SELECT * FROM prelaunch WHERE delegation=?")
+								.get(input.delegationId) as
+								| { operation: string | null; desired: string | null; reference: string }
+								| undefined;
+							if (
+								!pending ||
+								(pending.operation && (pending.operation !== input.operationId || input.kind !== "reissue"))
+							)
+								conflict();
 							const verifyCard = async () => {
 								const board = await loadWorkspaceBoardById(workspace, {
 									requireCompleteRead: true,
@@ -353,14 +492,129 @@ export async function installChair(configuration: ChairInstallation) {
 									!card ||
 									card.createdAt !== input.createdAt ||
 									card.agentId !== "codex" ||
-									(prior.started !== 1 && settings(card) !== prior.settings)
+									isTaskCardMovedOutToPeerInstance(card) ||
+									card.taskShelvingState?.isShelved ||
+									board.columns.some((c) => c.id === "trash" && c.cards.includes(card)) ||
+									(prior.started !== 1 &&
+										settings(card) !== prior.settings &&
+										settings(card) !== pending.desired)
 								)
 									conflict();
+								return card;
 							};
 							const basis = (allowEmpty = false) =>
 								readBasis(workspace, input.taskId, input.createdAt, allowEmpty);
-							await verifyCard();
+							const original = await verifyCard();
+							if (input.kind === "reissue") {
+								const from = parseDecisionReference(input.from);
+								const to = parseDecisionReference(input.to);
+								if (
+									(found && !pending.operation) ||
+									pending.reference !== input.from ||
+									prior.started ||
+									!from ||
+									!to ||
+									from.decisionId !== to.decisionId ||
+									to.version <= from.version
+								)
+									conflict();
+								const file = recordsPaths.taskDecisionDependencies(store.rootDirectory);
+								return await store.withFileLock(file, () =>
+									store.withFileLock(recordsPaths.decisionChanges(store.rootDirectory), async () => {
+										const ledger = await getLedger();
+										const stored = await loadTaskDecisionDependencies(store);
+										const previous = stored.dependencies.filter(
+											(d) =>
+												d.task.workspaceId === workspace &&
+												d.task.taskId === target.taskId &&
+												d.task.taskCreatedAt === target.taskCreatedAt,
+										);
+										const registered = previous.find((d) => d.decisionId === from.decisionId);
+										if (
+											stored.skippedRecordCount ||
+											(registered &&
+												registered.version !== from.version &&
+												(!found || registered.version !== to.version)) ||
+											(answerDecisionReferenceStanding(ledger, input.to).answer !== "仍是当前版本" &&
+												!(
+													found &&
+													pending.operation &&
+													answerDecisionReferenceStanding(ledger, input.to).answer === "已被取代"
+												))
+										)
+											conflict();
+										const desired = pending.desired ?? settings({ ...original, prompt: input.prompt });
+										if (!found)
+											log.transaction(() => {
+												reserve();
+												log.prepare("UPDATE prelaunch SET operation=?,desired=? WHERE delegation=?").run(
+													input.operationId,
+													desired,
+													input.delegationId,
+												);
+											}).immediate();
+										// 显式提交启动 Agent 字段，复用所属端按卡串行、锁内核验 Backlog 和两份会话历史的路径。
+										const changed = await ctx.taskCardActionApi.updateTaskCardFieldValues(
+											scope,
+											{
+												taskId: input.taskId,
+												expectedTaskIncarnationCreatedAtEpochMs: input.createdAt,
+												expectedTaskTitleAndPromptForAiNameBackfill: {
+													title: original.title,
+													prompt: original.prompt,
+												},
+												taskCardFieldUpdate: {
+													taskCardFieldUpdateInputKind: "three_state_task_card_field_value_patch",
+													taskCardFieldValuePatch: { agentId: "codex", prompt: input.prompt },
+												},
+											},
+											evidence,
+										);
+										const card = changed.taskCardSnapshotAfterAction.taskCard;
+										if (card.prompt !== input.prompt || settings(card) !== desired) conflict();
+										await writeEmptyMarkerFile(
+											recordsPaths.gateTaskMarker(store.rootDirectory, input.taskId),
+										);
+										if (registered?.version !== to.version)
+											await appendRecordLines(file, [
+												{
+													v: 1,
+													recordType: "dependency_declared",
+													task: target,
+													decisionId: to.decisionId,
+													version: to.version,
+													prelaunch: registered
+														? { fromVersion: from.version, operationId: input.operationId }
+														: undefined,
+													declaredAt: store.now().toISOString(),
+												},
+											]);
+										return log
+											.transaction(() => {
+												log.prepare(
+													"UPDATE prelaunch SET operation=NULL,desired=NULL,reference=? WHERE delegation=?",
+												).run(input.to, input.delegationId);
+												log.prepare("UPDATE delegations SET settings=? WHERE id=?").run(
+													settings(card),
+													input.delegationId,
+												);
+												return finish({
+													...result,
+													result: "reissued",
+													references: [
+														input.to,
+														...previous
+															.filter((r) => r.decisionId !== to.decisionId)
+															.map((r) => `${r.decisionId}@${r.version}`),
+													].sort(),
+												});
+											})
+											.immediate();
+									}),
+								);
+							}
 							if (input.kind === "register") {
+								if (!prior.started && !input.references.includes(pending.reference)) conflict();
 								await ensureRecordsRoot(store);
 								await basis(true);
 								if (!found) reserve();
@@ -370,8 +624,9 @@ export async function installChair(configuration: ChairInstallation) {
 								return finish({ ...result, result: "registered", references });
 							}
 							const references = await basis();
+							if (JSON.stringify([...input.references].sort()) !== JSON.stringify(references)) conflict();
 							if (input.kind === "start") {
-								if (prior.started || found) conflict();
+								if (prior.started || found || !references.includes(pending.reference)) conflict();
 								log.transaction(() => {
 									reserve();
 									log.prepare("UPDATE delegations SET started=-1 WHERE id=?").run(input.delegationId);

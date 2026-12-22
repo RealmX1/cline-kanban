@@ -495,6 +495,13 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "LOCAL_DELEGATION_SCHEMA_VERSION",
+		sources: [
+			{ file: "src/chair/local.ts", roots: ["journal"] },
+			{ file: "src/dispatched-work-monitoring/subscriptions.ts", roots: ["roleSubscriptionSchema"] },
+		],
+	},
+	{
 		versionConstant: "CHAIR_SCHEMA_VERSION",
 		sources: [
 			{ file: "src/chair/protocol.ts", roots: ["chairRequest", "receipt"] },

@@ -3876,7 +3876,28 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
 		: getKanbanRuntimeOrigin();
 
-	if (deps.chair) authenticateChair = await installChair(deps.chair);
+	if (deps.chair)
+		authenticateChair = await installChair(deps.chair, async (task, text, idempotencyKey) => {
+			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(task.workspaceId);
+			if (!workspacePath) throw new Error("委托项目不可用");
+			const result = await runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
+				{ workspaceId: task.workspaceId, workspacePath },
+				{
+					taskId: task.taskId,
+					expectedTaskCreatedAt: task.taskCreatedAt,
+					text,
+					idempotencyKey,
+					source: "user-intent",
+					maxWaitForAgentIdleMs: 3600000,
+					promptSha256: createHash("sha256").update(text).digest("hex"),
+				},
+				{
+					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+					verifiedChairOperation: idempotencyKey,
+				},
+			);
+			if (!result.ok) throw new Error("改口通知未确认入队");
+		});
 	recoveredCockpitAnswers = recoverHandlingRecords()
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);

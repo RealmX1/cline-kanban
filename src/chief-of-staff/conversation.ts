@@ -138,6 +138,7 @@ export class ConversationService {
 		private readonly cards?: CardPort,
 	) {}
 	async recover() {
+		await this.board.recoverInputs?.(this.state.messages);
 		for (const m of this.state.messages) {
 			if (m.inputStatus === "received" || m.inputStatus === "running" || m.inputStatus === "not_recorded") {
 				try {
@@ -270,7 +271,10 @@ export class ConversationService {
 			recordedAt: Date.now(),
 			inputStatus: "received",
 		};
-		const promise = this.update(message);
+		// 本机委托在持久受理前先封住关联交付。未完成核验时保持挂起，重启重放同一输入号。
+		const promise = this.board.reserveInput
+			? this.board.reserveInput(message).then(() => this.update(message))
+			: this.update(message);
 		this.accepting = { inputId: input.inputId, promise };
 		try {
 			await promise;

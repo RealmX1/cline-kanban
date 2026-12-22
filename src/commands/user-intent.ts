@@ -1,6 +1,7 @@
 // `kanban user-intent`：用户原话索引、决定台账、卡的依据登记、改口通知巡检和提交部署前的检查。
 // 记录都在本机的独立目录里（见 docs/user-utterances-and-decision-ledger.md），不经 runtime、不写看板状态；
 // 读看板只经 src/user-intent-records/kanban-host-access.ts。三问答与检查都是查表，不调用模型。
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
 import { readCockpitProgress } from "../user-intent-records/cockpit-backfill";
@@ -114,6 +115,23 @@ async function openStorage(access: "read_write" | "read_only" = "read_write"): P
 	return storage;
 }
 
+async function currentReference(storage: RecordsStorage, id: string) {
+	const index = await loadUtteranceIndex(storage);
+	const ledger = await loadDecisionLedger(storage, index.utterances);
+	const decision = ledger.decisions.find((d) => d.decisionId === id.trim());
+	if (!decision) return;
+	return `${decision.decisionId}@${decision.currentVersion}`;
+}
+function expectedChange(
+	expected: string | undefined,
+	operationId: string | undefined,
+	utteranceId: string | undefined,
+) {
+	if (!expected && !operationId) return;
+	if (!expected || !utteranceId || !parseDecisionReference(expected))
+		throw new Error("条件修订需要完整的预期版本和原话");
+	return { operationId: operationId ?? randomUUID(), expected, sourceId: utteranceId };
+}
 function describeNativeAcceptance(
 	acceptance: ReturnType<typeof toTaskMessageCommandResult>["native_acceptance"],
 ): string | null {
@@ -800,6 +818,8 @@ export function registerUserIntentCommand(program: Command): void {
 	addProposalOptions(
 		decision
 			.command("revise")
+			.option("--expected <reference>", "Require this current version.")
+			.option("--operation-id <uuid>", "Retry an operation with --expected.")
 			.description(
 				"The user changed a decision or corrected its meaning: issue the next version, then notify the tasks that depend on the old one.",
 			)
@@ -808,31 +828,42 @@ export function registerUserIntentCommand(program: Command): void {
 				"--reason <reason>",
 				"changed (the user changed their mind) or corrected (the earlier wording misread them).",
 			),
-	).action(async (options: ProposalOptions & { decision: string; reason: string }) => {
-		await runUserIntentCommand(options, async () => {
-			if (options.reason !== "changed" && options.reason !== "corrected")
-				throw new Error("--reason 只能是 changed 或 corrected。");
-			const storage = await openStorage();
-			const host = createHost();
-			const proposal = await readProposal(options, storage, host);
-			const reference = await reviseDecision(storage, proposal.utterances, {
-				...proposal.input,
-				decisionId: options.decision.trim(),
-				reason: options.reason === "changed" ? "user_changed_decision" : "user_corrected_meaning",
+	).action(
+		async (
+			options: ProposalOptions & { decision: string; reason: string; expected?: string; operationId?: string },
+		) => {
+			await runUserIntentCommand(options, async () => {
+				if (options.reason !== "changed" && options.reason !== "corrected")
+					throw new Error("--reason 只能是 changed 或 corrected。");
+				const storage = await openStorage();
+				const observed = options.expected ? undefined : await currentReference(storage, options.decision);
+				const host = createHost();
+				const proposal = await readProposal(options, storage, host);
+				const reference = await reviseDecision(storage, proposal.utterances, {
+					...proposal.input,
+					observed,
+					change: expectedChange(
+						options.expected,
+						options.operationId,
+						proposal.input.quotes.find((q) => q.source === "utterance_index")?.utteranceId,
+					),
+					decisionId: options.decision.trim(),
+					reason: options.reason === "changed" ? "user_changed_decision" : "user_corrected_meaning",
+				});
+				const ledger = await loadDecisionLedger(storage, proposal.utterances);
+				const patrolLines = await patrolAfterDecisionChange(storage, host);
+				return {
+					json: { reference: `${reference.decisionId}@${reference.version}`, patrol: patrolLines },
+					text: [
+						...(proposal.collection ? describeCollection(proposal.collection) : []),
+						...describeNewVersion(ledger, reference.decisionId),
+						"",
+						...patrolLines,
+					].join("\n"),
+				};
 			});
-			const ledger = await loadDecisionLedger(storage, proposal.utterances);
-			const patrolLines = await patrolAfterDecisionChange(storage, host);
-			return {
-				json: { reference: `${reference.decisionId}@${reference.version}`, patrol: patrolLines },
-				text: [
-					...(proposal.collection ? describeCollection(proposal.collection) : []),
-					...describeNewVersion(ledger, reference.decisionId),
-					"",
-					...patrolLines,
-				].join("\n"),
-			};
-		});
-	});
+		},
+	);
 
 	decision
 		.command("confirm")
@@ -921,6 +952,8 @@ export function registerUserIntentCommand(program: Command): void {
 
 	decision
 		.command("withdraw")
+		.option("--expected <reference>", "Require this current version.")
+		.option("--operation-id <uuid>", "Retry an operation with --expected.")
 		.description(
 			"The user withdrew a decision. Needs the words they withdrew it with; then notifies the tasks that depend on it.",
 		)
@@ -933,6 +966,8 @@ export function registerUserIntentCommand(program: Command): void {
 		.action(
 			async (options: {
 				decision: string;
+				expected?: string;
+				operationId?: string;
 				utterance: string;
 				quote?: string;
 				collect?: boolean;
@@ -941,6 +976,7 @@ export function registerUserIntentCommand(program: Command): void {
 			}) => {
 				await runUserIntentCommand(options, async () => {
 					const storage = await openStorage();
+					const observed = options.expected ? undefined : await currentReference(storage, options.decision);
 					const host = createHost();
 					const collection = await collectBeforeReading(storage, host, options);
 					const index = await loadUtteranceIndex(storage);
@@ -951,6 +987,8 @@ export function registerUserIntentCommand(program: Command): void {
 							`原话索引里没有这条：${options.utterance}`,
 						);
 					await withdrawDecision(storage, index.utterances, {
+						observed,
+						change: expectedChange(options.expected, options.operationId, utterance.utteranceId),
 						decisionId: options.decision.trim(),
 						utteranceId: utterance.utteranceId,
 						quoteText: options.quote ?? userWrittenWholeText(utterance),

@@ -39,6 +39,11 @@ export type DependentTask = z.infer<typeof dependentTaskSchema>;
 const dependencyDeclaredRecordSchema = z.object({
 	v: z.literal(1),
 	recordType: z.literal("dependency_declared"),
+	// 只有所属端在启动串行器内确认从未启动才可重签，保留前版与操作号，不伪造执行者答复。
+	prelaunch: z
+		.object({ fromVersion: z.number().int().positive(), operationId: z.string().uuid() })
+		.strict()
+		.optional(),
 	task: dependentTaskSchema,
 	decisionId: z.string().min(1),
 	version: z.number().int().positive(),
@@ -127,6 +132,7 @@ export function projectTaskDecisionDependencies(
 	const unsettled = new Map<string, TaskDecisionDependencyProjection["unsettledTaskDecisionPairs"][number]>();
 	const pairKey = (task: DependentTask, decisionId: string) =>
 		JSON.stringify([task.taskId, task.taskCreatedAt, decisionId]);
+	const prelaunch = new Map<string, string>();
 	const appliedAnswers = new Set<string>();
 	const markUnsettled = (task: DependentTask, decisionId: string) => {
 		unsettled.set(pairKey(task, decisionId), { taskId: task.taskId, taskCreatedAt: task.taskCreatedAt, decisionId });
@@ -168,7 +174,26 @@ export function projectTaskDecisionDependencies(
 				dependency.decisionId === record.decisionId && isSameDependentTask(dependency.task, record.task),
 		);
 		if (record.recordType === "dependency_declared") {
-			// 已经登记过这条决定的卡，再登记一次不改它依据的版本：依据从旧版本换到新版本只有答复这一条路。
+			if (record.prelaunch) {
+				const repeated = prelaunch.get(record.prelaunch.operationId);
+				const payload = JSON.stringify([key, record.prelaunch.fromVersion, record.version]);
+				if (repeated === payload) continue;
+				if (repeated) {
+					skippedRecordCount++;
+					markUnsettled(record.task, record.decisionId);
+					continue;
+				}
+				const prior = dependencies[index];
+				if (!prior || prior.version !== record.prelaunch.fromVersion || record.version <= prior.version) {
+					skippedRecordCount++;
+					markUnsettled(record.task, record.decisionId);
+				} else {
+					dependencies[index] = { ...prior, version: record.version };
+					prelaunch.set(record.prelaunch.operationId, payload);
+				}
+				continue;
+			}
+			// 普通登记绝不能换版，启动后只有答复这一条路。
 			// 否则被拦的卡（或补登记的编排方）重新登记一下新版本，就把「新决定影响不影响你」这个问题跳过去了。
 			if (index === -1) {
 				dependencies.push({ task: record.task, decisionId: record.decisionId, version: record.version });
@@ -206,6 +231,14 @@ export function projectTaskDecisionDependencies(
 	};
 }
 
+/** 仅供已核对完整投影的交付检查取答复原件。 */
+export async function readAnsweredChanges(storage: RecordsStorage) {
+	const read = await readRecordLines(recordsPaths.taskDecisionDependencies(storage.rootDirectory));
+	if (read.unreadableLineCount) throw new Error("依据记录不完整");
+	return read.records.flatMap((r) =>
+		r.recordType === "dependency_change_answered" ? [dependencyAnsweredRecordSchema.parse(r)] : [],
+	);
+}
 export async function loadTaskDecisionDependencies(storage: RecordsStorage): Promise<{
 	dependencies: TaskDecisionDependency[];
 	quoteDependencies: TaskUtteranceQuoteDependency[];
@@ -421,46 +454,50 @@ export async function answerDecisionChange(
 			"要写一句说明：不受影响的话为什么，受影响的话改了什么。",
 		);
 	const dependenciesPath = recordsPaths.taskDecisionDependencies(storage.rootDirectory);
-	return await storage.withFileLock(dependenciesPath, async () => {
-		const ledger = await loadLedger();
-		const { dependencies } = projectTaskDecisionDependencies((await readRecordLines(dependenciesPath)).records);
-		const pending = findPendingDecisionChanges(
-			ledger,
-			dependencies.filter((dependency) => isSameDependentTask(dependency.task, input.task)),
-		).find((candidate) => candidate.decisionId === input.decisionId);
-		if (!pending)
-			throw new UserIntentRecordsError(
-				"no_pending_decision_change",
-				`这张卡对 ${input.decisionId} 没有待答复的变更。`,
-			);
-		const currentState =
-			pending.change.kind === "superseded" ? `新版本 ${pending.change.currentReference}` : "已撤回";
-		const answeredCurrentState =
-			pending.change.kind === "superseded"
-				? input.answering.kind === "version" && input.answering.reference.trim() === pending.change.currentReference
-				: input.answering.kind === "withdrawn";
-		if (!answeredCurrentState)
-			throw new UserIntentRecordsError(
-				"answer_is_about_an_outdated_state",
-				`${input.decisionId} 现在是「${currentState}」，这次答复答的不是它。请读过现状再答。`,
-			);
-		const from = parseDecisionReference(pending.dependedReference);
-		const to = pending.change.kind === "superseded" ? parseDecisionReference(pending.change.currentReference) : null;
-		if (!from) throw new UserIntentRecordsError("malformed_dependency", "依赖记录里的引用读不懂。");
-		const record: TaskDecisionDependencyRecord = {
-			v: 1,
-			recordType: "dependency_change_answered",
-			task: pending.task,
-			decisionId: input.decisionId,
-			fromVersion: from.version,
-			toVersion: to?.version ?? null,
-			answer: input.answer,
-			explanation: input.explanation.trim(),
-			answeredAt: storage.now().toISOString(),
-		};
-		await appendRecordLines(dependenciesPath, [record]);
-		return { nowDependsOn: to ? formatDecisionReference(to) : null };
-	});
+	return await storage.withFileLock(dependenciesPath, () =>
+		storage.withFileLock(recordsPaths.decisionChanges(storage.rootDirectory), async () => {
+			const ledger = await loadLedger();
+			const { dependencies } = projectTaskDecisionDependencies((await readRecordLines(dependenciesPath)).records);
+			const pending = findPendingDecisionChanges(
+				ledger,
+				dependencies.filter((dependency) => isSameDependentTask(dependency.task, input.task)),
+			).find((candidate) => candidate.decisionId === input.decisionId);
+			if (!pending)
+				throw new UserIntentRecordsError(
+					"no_pending_decision_change",
+					`这张卡对 ${input.decisionId} 没有待答复的变更。`,
+				);
+			const currentState =
+				pending.change.kind === "superseded" ? `新版本 ${pending.change.currentReference}` : "已撤回";
+			const answeredCurrentState =
+				pending.change.kind === "superseded"
+					? input.answering.kind === "version" &&
+						input.answering.reference.trim() === pending.change.currentReference
+					: input.answering.kind === "withdrawn";
+			if (!answeredCurrentState)
+				throw new UserIntentRecordsError(
+					"answer_is_about_an_outdated_state",
+					`${input.decisionId} 现在是「${currentState}」，这次答复答的不是它。请读过现状再答。`,
+				);
+			const from = parseDecisionReference(pending.dependedReference);
+			const to =
+				pending.change.kind === "superseded" ? parseDecisionReference(pending.change.currentReference) : null;
+			if (!from) throw new UserIntentRecordsError("malformed_dependency", "依赖记录里的引用读不懂。");
+			const record: TaskDecisionDependencyRecord = {
+				v: 1,
+				recordType: "dependency_change_answered",
+				task: pending.task,
+				decisionId: input.decisionId,
+				fromVersion: from.version,
+				toVersion: to?.version ?? null,
+				answer: input.answer,
+				explanation: input.explanation.trim(),
+				answeredAt: storage.now().toISOString(),
+			};
+			await appendRecordLines(dependenciesPath, [record]);
+			return { nowDependsOn: to ? formatDecisionReference(to) : null };
+		}),
+	);
 }
 
 /** 问答三：谁在依赖它。列出登记了依赖这条决定的卡和各自依赖的版本；是否在途由调用方对着看板现查。 */

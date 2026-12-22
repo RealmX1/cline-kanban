@@ -49,7 +49,8 @@ export function safeForPreview(text: string) {
 	);
 }
 
-export async function previewStorage(root: string) {
+export type { ChairReceipt, ChairRequest, LocalPort, Reading } from "../chair/protocol";
+export async function previewStorage(root: string, instanceId = "preview") {
 	const path = join(root, "conversation.json");
 	const storage = createRecordsStorage(join(root, "intent"));
 	await ensureRecordsRoot(storage);
@@ -112,7 +113,7 @@ export async function previewStorage(root: string) {
 		async record(m) {
 			await collect({
 				v: BROWSER_UTTERANCE_SCHEMA_VERSION,
-				instanceId: "preview",
+				instanceId,
 				recordId: m.inputId,
 				browserSessionId: m.browserSessionId,
 				recordedAt: m.recordedAt,
@@ -181,6 +182,8 @@ export async function previewStorage(root: string) {
 }
 
 export interface BoardPort {
+	recoverInputs?: (messages: Exchange[]) => Promise<void>;
+	reserveInput?: (message: Exchange) => Promise<void>;
 	opening: (messages: Exchange[]) => Promise<Opening>;
 	record: (message: Exchange) => Promise<void>;
 	search: (text: string) => Promise<{ text: string; at: string | null; id: string; source: string }[]>;

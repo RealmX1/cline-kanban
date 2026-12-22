@@ -11,10 +11,14 @@
 		"version": 1,
 		"shapeSha256": "762d4ccd7e41ad8f3a52d121a1d5e48085f408aad582139ada893c13eedf7456"
 	},
-	"src/chair/protocol.ts#CHAIR_SCHEMA_VERSION": {
+	"src/chair/local.ts#LOCAL_DELEGATION_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "17fcc30427696062272517f5d7dc4eb0591ec3de96ee963ad862f0d3be59c3f4",
-		"compatibleChangeReason": "未发布的受管委托协议补充显式启动配置、预留与出队绑定。"
+		"shapeSha256": "e7550293a1011c134eb8f73182564101e9b2c34ad3d06c05dda24dc44bfe83b2",
+		"compatibleChangeReason": "未发布的隔离演练库，冻结全体卡的版本以核对重新绑定。"
+	},
+	"src/chair/protocol.ts#CHAIR_SCHEMA_VERSION": {
+		"version": 2,
+		"shapeSha256": "b91f9c92d3dcfb80406ffd40c2979e0090543cca2d6677e3d0fb2330b9d2f521"
 	},
 	"src/chief-of-staff/board-port.ts#CHIEF_BACKLOG_SCHEMA_VERSION": {
 		"version": 1,
@@ -148,8 +152,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "bb22a8efed61e0daa4a62f6fef06cbeaa0e097ce74a513203f4b74af048c2fc0",
-		"compatibleChangeReason": "增加驾驶舱补读的独立游标和进度文件。旧版忽略这两类文件，原话与决定的格式不变。新版从首条开始补读旧库，按所属实例和记录号判重。"
+		"shapeSha256": "325fe95f87e296f67e88033c7d98fbfbc7b27250bbffee98f464d07e202b4f7e",
+		"compatibleChangeReason": "决定可选记操作和来源。首启前重签沿用登记记录增加可选出处，旧读取器会把版本不符标为待核实，不能用它解除旧版拦截。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

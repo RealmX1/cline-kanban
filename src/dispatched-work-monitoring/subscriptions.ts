@@ -59,6 +59,19 @@ export const monitoringSupervisionSubscriptionSchema = z.object({
 });
 export type MonitoringSupervisionSubscription = z.infer<typeof monitoringSupervisionSubscriptionSchema>;
 
+// 角色订阅没有监督卡或伪造的会话。只能订一张确切代次的本机任务，按当前有效任期领取。
+export const roleSubscriptionSchema = monitoringSupervisionSubscriptionSchema.extend({
+	recipient: z
+		.object({
+			role: z.literal("chief_of_staff"),
+			instanceId: z.string().min(1),
+			grantId: z.string().uuid(),
+			listener: z.string().uuid(),
+		})
+		.strict(),
+	scope: monitoringSupervisionScopeSchema.options[0],
+});
+export type RoleSubscription = z.infer<typeof roleSubscriptionSchema>;
 export const monitoringSubscriptionsFileSchema = z.object({
 	formatVersion: z.literal(MONITORING_SUBSCRIPTIONS_FORMAT_VERSION),
 	subscriptions: z.array(monitoringSupervisionSubscriptionSchema),
@@ -178,12 +191,15 @@ export function buildBatchEventTargetFromObservedTask(task: ObservedTask, detect
 }
 
 export function doesSubscriptionAuthorizeTarget(
-	sub: MonitoringSupervisionSubscription,
+	sub: MonitoringSupervisionSubscription | RoleSubscription,
 	target: BatchEventTarget,
 ): boolean {
-	if (sub.recipient.workspaceId.includes("~") || target.workspaceId.includes("~")) return false;
-	// 监控绝不提醒当事卡自身，避免自环唤醒。
-	if (sub.recipient.workspaceId === target.workspaceId && sub.recipient.taskId === target.taskId) return false;
+	if (target.workspaceId.includes("~")) return false;
+	if ("workspaceId" in sub.recipient) {
+		if (sub.recipient.workspaceId.includes("~")) return false;
+		// 监控绝不提醒当事卡自身，避免自环唤醒。
+		if (sub.recipient.workspaceId === target.workspaceId && sub.recipient.taskId === target.taskId) return false;
+	}
 	// 只推送订阅生效之后新发现的事项，避免订阅或退订重订时一次补发历史噪音。
 	if (target.detectedAt < sub.subscribedAt) return false;
 	if (sub.scope.kind === "task") {

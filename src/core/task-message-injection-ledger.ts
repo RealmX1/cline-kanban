@@ -725,3 +725,19 @@ export async function sweepStalePendingTaskMessageInjectionsAfterRuntimeRestart(
 		};
 	});
 }
+
+export function resolveTaskMessageNativeAcceptance(
+	record: TaskMessageInjectionRecord,
+): { channel: "claude_inbox" | "codex_tool_output" | "codex_turn_start"; native_event_id: string } | undefined {
+	const operation = record.codex_native_prompt_delivery_operation;
+	const accepted = operation?.sendPhase === "native_accepted" ? operation : null;
+	const nativeUser = record.codex_native_prompt_delivery_evidence ?? accepted?.historicalAcceptanceEvidence;
+	// 保留原终态。补证已成立时同时给出原生接受事实，不再建议检查后重投。
+	return record.claude_inbox_delivery?.nativeEventId
+		? { channel: "claude_inbox", native_event_id: record.claude_inbox_delivery.nativeEventId }
+		: accepted?.ownedToolOutput?.accepted
+			? { channel: "codex_tool_output", native_event_id: accepted.ownedToolOutput.accepted.nativeItemId }
+			: nativeUser
+				? { channel: "codex_turn_start", native_event_id: nativeUser.nativeUserMessageId }
+				: undefined;
+}
