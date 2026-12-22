@@ -549,6 +549,10 @@ function CardDialog({
 	);
 }
 
+function scrollPosition(el: HTMLElement) {
+	return { top: el.scrollTop, height: el.scrollHeight, viewport: el.clientHeight };
+}
+
 export function ConversationPanel({
 	embedded,
 	renderReference,
@@ -640,9 +644,11 @@ export function ConversationPanel({
 	const field = useRef<HTMLTextAreaElement>(null);
 	const serial = useRef(0);
 	const inFlight = useRef(false);
+	const following = useRef(true);
 	const confirmDraft = useCallback(
 		(sent: string, expected?: string) => {
 			if (expected && sessionStorage.getItem(pendingKey) !== expected) return;
+			if (expected) following.current = true;
 			sessionStorage.removeItem(pendingKey);
 			setUnconfirmed(null);
 			attach(null);
@@ -815,7 +821,8 @@ export function ConversationPanel({
 	const restored = useRef<string | null>(null);
 	const list = useRef<HTMLDivElement>(null);
 	const seenCursor = useRef<number | undefined>(undefined);
-	const following = useRef(true);
+	// 定位只影响当前消息。记录当时的末条输入和列表尺寸，区分新输入、旧回合更新与布局变化。
+	const resumeAfter = useRef<{ inputId: string; position: ReturnType<typeof scrollPosition> } | null>(null);
 	useEffect(() => {
 		if (!restoreInputId) restored.current = null;
 		const region = list.current;
@@ -827,16 +834,22 @@ export function ConversationPanel({
 				(a) => a.dataset.input === restoreInputId,
 			);
 			if (match) {
-				match.scrollIntoView({ block: "nearest" });
-				following.current = false;
+				match.scrollIntoView({ block: "nearest", behavior: "instant" });
+				const position = scrollPosition(region);
+				resumeAfter.current = current ? { inputId: current.inputId, position } : null;
+				following.current = position.height - position.viewport - position.top < 32;
 				match.focus({ preventScroll: true });
 				restored.current = restoreInputId;
 				return;
 			}
 		}
+		if (resumeAfter.current && current?.inputId && current.inputId !== resumeAfter.current.inputId) {
+			resumeAfter.current = null;
+			following.current = true;
+		}
 		if (!embedded) bottom.current?.scrollIntoView({ block: "end" });
 		else if (changed && following.current) region.scrollTop = region.scrollHeight;
-	}, [state?.cursor, restoreInputId, embedded]);
+	}, [state?.cursor, current?.inputId, restoreInputId, embedded]);
 	function markTransfer(kind: Transfer, data: DataTransfer | undefined) {
 		if (
 			posting ||
@@ -876,7 +889,6 @@ export function ConversationPanel({
 			!draftToSend.text.trim()
 		)
 			return;
-		following.current = true;
 		const input: Pending = {
 			inputId: crypto.randomUUID(),
 			...(linked?.itemRef
@@ -1024,8 +1036,22 @@ export function ConversationPanel({
 				<div
 					ref={list}
 					onScroll={(e) => {
-						const el = e.currentTarget;
-						following.current = el.scrollHeight - el.clientHeight - el.scrollTop < 32;
+						const position = scrollPosition(e.currentTarget);
+						const restored = resumeAfter.current;
+						if (restored) {
+							const prior = restored.position;
+							// 定位的延迟事件和异步简版撑高时的浏览器锚定，不代表用户翻阅了列表。
+							if (
+								position.height !== prior.height ||
+								position.viewport !== prior.viewport ||
+								Math.abs(position.top - prior.top) <= 1
+							) {
+								restored.position = position;
+								return;
+							}
+							resumeAfter.current = null;
+						}
+						following.current = position.height - position.viewport - position.top < 32;
 					}}
 					className={cn("min-h-0 flex-1 overflow-y-auto", embedded ? "px-3" : "px-5")}
 				>

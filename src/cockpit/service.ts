@@ -314,10 +314,17 @@ export function createCockpitService(
 	load: (target?: CockpitTarget) => Promise<Snapshot>,
 	answerNative?: AnswerNative,
 	providers: CockpitProviders = {},
-	onHandlingSettled?: () => void,
+	onHandlingSettled?: () => void | Promise<void>,
 ) {
 	const events = createInvalidation();
 	const handling = createHandling(load, answerNative);
+	function notifyHandlingSettled(): void {
+		if (!onHandlingSettled) return;
+		// 只调度补读。通知失败不能覆盖原回执或业务错误，未读记录留待下一次唤醒。
+		void Promise.resolve()
+			.then(() => onHandlingSettled())
+			.catch(() => {});
+	}
 	let lastGeneration = "";
 	let observing = false;
 	let wake: ReturnType<typeof setTimeout> | undefined;
@@ -384,9 +391,9 @@ export function createCockpitService(
 			return generation;
 		},
 		// 两个查询也可能将预登记恢复成已确认记录。通知只唤醒本机补读，不转交回执。
-		listRecentHandlingRequests: () => handling.listRecentHandlingRequests().finally(onHandlingSettled),
+		listRecentHandlingRequests: () => handling.listRecentHandlingRequests().finally(notifyHandlingSettled),
 		getHandlingResult: (...args: Parameters<typeof handling.getHandlingResult>) =>
-			handling.getHandlingResult(...args).finally(onHandlingSettled),
+			handling.getHandlingResult(...args).finally(notifyHandlingSettled),
 		saveDraft: handling.saveDraft,
 		async handleItem(...args: Parameters<typeof handling.handleItem>) {
 			try {
@@ -394,7 +401,7 @@ export function createCockpitService(
 			} finally {
 				current = undefined;
 				events.invalidate();
-				onHandlingSettled?.();
+				notifyHandlingSettled();
 			}
 		},
 		async listItems(input: CockpitRead): Promise<CockpitList> {

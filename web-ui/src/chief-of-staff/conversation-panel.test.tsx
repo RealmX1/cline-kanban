@@ -550,3 +550,138 @@ it("卸载时中止仍在等待的对话长请求", async () => {
 	await act(async () => root.render(null));
 	expect(signal?.aborted).toBe(true);
 });
+
+it("返回原消息只定位一次，保留恢复号也跟随新消息，主动上滚后保持阅读位置", async () => {
+	vi.useFakeTimers();
+	try {
+		const entry = (inputId: string) => ({
+			inputId,
+			text: inputId,
+			itemRef: inputId === "first" ? { itemId: "item", revision: "a", occurrenceId: "one" } : undefined,
+			recordedAt: 1,
+			composed: false,
+			inputStatus: "completed" as const,
+		});
+		const messages = [entry("first"), entry("second")];
+		let cursor = 2;
+		let wake: (generation: string) => void = () => {};
+		const transport = {
+			snapshot: async () => ({
+				cursor,
+				generation: String(cursor),
+				messages: [...messages],
+				opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+				gaps: [],
+				asOf: "now",
+				writable: true,
+				inputStatus: "not_found" as const,
+			}),
+			wait: () =>
+				new Promise<string>((resolve) => {
+					wake = resolve;
+				}),
+			send: vi.fn(),
+			stop: vi.fn(),
+		};
+		const render = (restoreInputId?: string) =>
+			act(async () => {
+				root.render(
+					<ConversationPanel
+						embedded={transport}
+						restoreInputId={restoreInputId}
+						renderReference={() => <input aria-label="简版回答" />}
+					/>,
+				);
+			});
+		const update = async (id?: string) => {
+			if (id) messages.push(entry(id));
+			await act(async () => {
+				wake(String(++cursor));
+				await vi.advanceTimersByTimeAsync(1);
+			});
+		};
+		await render();
+		const first = container.querySelector<HTMLElement>('article[data-input="first"]');
+		const list = first?.closest<HTMLElement>(".overflow-y-auto");
+		if (!first || !list) throw new Error("未找到消息列表");
+		let height = 1200;
+		let top = 0;
+		Object.defineProperties(list, {
+			scrollHeight: { get: () => height },
+			clientHeight: { value: 300 },
+			scrollTop: {
+				get: () => top,
+				set: (value: number) => {
+					top = Math.max(0, Math.min(value, height - 300));
+				},
+			},
+		});
+		first.scrollIntoView = vi.fn(() => {
+			list.scrollTop = 75;
+		});
+		await render("first");
+		act(() => {
+			list.dispatchEvent(new Event("scroll"));
+		});
+		expect(list.scrollTop).toBe(75);
+		expect(document.activeElement).toBe(first);
+		// 异步简版撑高，浏览器的滚动锚定不等于用户主动翻阅。
+		height += 49;
+		list.scrollTop = 123.5;
+		act(() => {
+			list.dispatchEvent(new Event("scroll"));
+		});
+		await update();
+		expect(list.scrollTop).toBe(123.5);
+		await update("third");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+		expect(first.scrollIntoView).toHaveBeenCalledTimes(1);
+		list.scrollTop = 130;
+		act(() => {
+			list.dispatchEvent(new Event("scroll"));
+		});
+		await update("fourth");
+		expect(list.scrollTop).toBe(130);
+		await render();
+		await render("first");
+		await render();
+		expect(list.scrollTop).toBe(75);
+		await update("fifth");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+		expect(first.scrollIntoView).toHaveBeenCalledTimes(2);
+		// 目标已可见，无滚动事件时仍能恢复跟随。
+		first.scrollIntoView = vi.fn();
+		list.scrollTop = 80;
+		await render("first");
+		const answer = first.querySelector("input");
+		if (!answer) throw new Error("缺少简版表单");
+		act(() => {
+			answer.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+			answer.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+			list.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaX: 30 }));
+		});
+		await update("sixth");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+		// 如果返回后立即主动上滚，不必等下一条消息才能暂停跟随。
+		await render();
+		await render("first");
+		act(() => {
+			// 不要求滚动条拖动事先派发按键、滚轮或指针事件。
+			list.scrollTop = 57;
+			list.dispatchEvent(new Event("scroll"));
+		});
+		await update("seventh");
+		expect(list.scrollTop).toBe(57);
+		await render();
+		list.scrollTop = list.scrollHeight - list.clientHeight;
+		await render("first");
+		act(() => {
+			list.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 10 }));
+		});
+		height += 100;
+		await update("eighth");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+	} finally {
+		vi.useRealTimers();
+	}
+});
