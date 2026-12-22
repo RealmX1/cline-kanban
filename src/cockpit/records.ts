@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { type CockpitEvidence, cockpitEvidenceSchema, cockpitReceiptSchema } from "../core/cockpit-contract";
+import {
+	type CockpitEvidence,
+	type CockpitReceipt,
+	cockpitEvidenceSchema,
+	cockpitReceiptSchema,
+} from "../core/cockpit-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 
@@ -75,14 +80,26 @@ export function readCockpitEvidenceByRecordId(recordId: string) {
 		return record ? parse(record) : null;
 	});
 }
+// 旧回执没有提示字段。仅依据提交当时的证据派生，读取不能改动历史。
+export function displayReceipt(receipt: CockpitReceipt, actorInstanceId: string | null): CockpitReceipt {
+	const { missingInstanceId: _ignored, ...original } = receipt;
+	if (
+		actorInstanceId === null &&
+		receipt.result !== "cancelled" &&
+		(receipt.kind === "answer" || receipt.kind === "comment")
+	) {
+		return { ...original, missingInstanceId: true };
+	}
+	return original;
+}
 export function recentReceipts() {
 	return useDatabase(false, [], (db) =>
 		db
-			.prepare<[], { receipt: string }>(
-				"SELECT json_extract(evidence,'$.receipt') AS receipt FROM records WHERE committed=1 ORDER BY rowid DESC LIMIT 50",
+			.prepare<[], { receipt: string; instanceId: string | null }>(
+				"SELECT json_extract(evidence,'$.receipt') AS receipt, json_extract(evidence,'$.actor.instanceId') AS instanceId FROM records WHERE committed=1 ORDER BY rowid DESC LIMIT 50",
 			)
 			.all()
-			.map((row) => cockpitReceiptSchema.parse(JSON.parse(row.receipt))),
+			.map((row) => displayReceipt(cockpitReceiptSchema.parse(JSON.parse(row.receipt)), row.instanceId)),
 	);
 }
 // 清单不加载答案正文和历史操作全文。保留每次发生的最新留中操作，证据可按记录号追溯。

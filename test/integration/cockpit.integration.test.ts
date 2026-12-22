@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { applyHandling, recoverHandlingRecords } from "../../src/cockpit/handling";
-import { identity, monitoringItem } from "../../src/cockpit/projection";
+import { identity, monitoringItem, nativeItem } from "../../src/cockpit/projection";
 import {
+	displayReceipt,
 	getRequest,
 	handlingDirectory,
 	readCockpitEvidenceByRecordId,
@@ -17,6 +18,11 @@ import type { CockpitAction, RuntimeTaskSessionSummary } from "../../src/core/ap
 import { cockpitHandleSchema } from "../../src/core/cockpit-contract";
 import { readMonitoringProjection } from "../../src/dispatched-work-monitoring/monitoring-store";
 import { pendingItemSchema } from "../../src/dispatched-work-monitoring/pending-item";
+import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../../src/peer-kanban-instance-access/peer-kanban-instance-access-json-document-store";
+import {
+	readOrCreatePersistentKanbanInstanceIdentity,
+	readPersistentKanbanInstanceIdentityIfAlreadyCreated,
+} from "../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { createAgentRaisedPendingUserDecisionAnswerDelivery } from "../../src/server/agent-raised-pending-user-decision-answer-delivery";
 import {
 	readAgentRaisedPendingUserDecisions,
@@ -25,7 +31,7 @@ import {
 import { getWorkspaceDirectoryPath, saveWorkspaceState } from "../../src/state/workspace-state";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../src/trpc/app-router";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
-import { withIsolatedWorkspaceHome } from "./isolated-workspace-home-fixture";
+import { type RegisterIsolatedWorkspace, withIsolatedWorkspaceHome } from "./isolated-workspace-home-fixture";
 
 function notice() {
 	return pendingItemSchema.parse({
@@ -130,6 +136,91 @@ describe.sequential("驾驶舱严格读取", () => {
 		}));
 });
 
+async function setupQuestion(register: RegisterIsolatedWorkspace, grouped = false) {
+	const { workspaceId, path } = await register("paper");
+	const card = {
+		id: "book",
+		title: "装帧",
+		createdAt: 1,
+		updatedAt: 1,
+		prompt: "试印",
+		baseRef: "main",
+		startInPlanMode: false,
+	};
+	await saveWorkspaceState(path, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+		board: {
+			columns: [
+				{ id: "backlog", title: "Backlog", cards: [] },
+				{ id: "in_progress", title: "In Progress", cards: [card] },
+				{ id: "review", title: "Review", cards: [] },
+				{ id: "validation", title: "Validation", cards: [] },
+				{ id: "trash", title: "Done", cards: [] },
+			],
+		},
+		sessions: {},
+	});
+	await recordAgentRaisedPendingUserDecision(workspaceId, {
+		workspaceId,
+		taskId: "book",
+		decisionId: "paper-1",
+		agentId: "claude",
+		sessionTransport: "pty_terminal",
+		decisionKind: "ordinary_user_question",
+		questionMarkdown: "用哪种纸？",
+		options: [{ optionId: "matte", label: "哑光" }],
+		orderedQuestions: grouped
+			? [
+					{
+						decisionQuestionId: "paper",
+						headerMarkdown: null,
+						questionMarkdown: "用哪种纸？",
+						selectionMode: "single",
+						allowsFreeformAnswer: false,
+						options: [
+							{ optionId: "matte", label: "哑光" },
+							{ optionId: "gloss", label: "亮光" },
+						],
+					},
+					{
+						decisionQuestionId: "proof",
+						headerMarkdown: null,
+						questionMarkdown: "保留哪些样品？",
+						selectionMode: "multiple",
+						allowsFreeformAnswer: true,
+						options: [{ optionId: "cover", label: "封面" }],
+					},
+				]
+			: undefined,
+		allowsFreeformAnswer: false,
+		askedAt: 100,
+		graceDeadlineAt: null,
+		originRuntimeSessionIncarnationId: "original",
+		originTurnSequence: 1,
+		sourceHarnessSignal: "fixture",
+	});
+	let deliveries = 0;
+	const live = {
+		taskId: "book",
+		agentId: "claude",
+		turnOwner: "user",
+		liveness: "live",
+		userTurnKind: "question",
+		runtimeSessionIncarnationId: "original",
+	} as RuntimeTaskSessionSummary;
+	const service = createCockpitService(
+		() => collectItems(() => [live]),
+		async (id, body, evidence) =>
+			createAgentRaisedPendingUserDecisionAnswerDelivery({
+				submission: evidence,
+				ensureTaskSessionReadyForDelivery: async () => true,
+				deliverTaskSessionInput: async () => {
+					deliveries++;
+					return true;
+				},
+			}).answerPendingUserDecision({ ...body, workspaceId: id }),
+	);
+	return { workspaceId, service, countDeliveries: () => deliveries };
+}
 function browser(service: ReturnType<typeof createCockpitService>) {
 	const context = {
 		requestedWorkspaceId: null,
@@ -167,65 +258,7 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 	});
 	it("两端并发评论和留中、到期、刷新、重试与原生整组提交共用同一份证据", async () =>
 		withIsolatedWorkspaceHome(async (register) => {
-			const { workspaceId, path } = await register("paper");
-			const card = {
-				id: "book",
-				title: "装帧",
-				createdAt: 1,
-				updatedAt: 1,
-				prompt: "试印",
-				baseRef: "main",
-				startInPlanMode: false,
-			};
-			await saveWorkspaceState(path, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
-				board: {
-					columns: [
-						{ id: "backlog", title: "Backlog", cards: [] },
-						{ id: "in_progress", title: "In Progress", cards: [card] },
-						{ id: "review", title: "Review", cards: [] },
-						{ id: "validation", title: "Validation", cards: [] },
-						{ id: "trash", title: "Done", cards: [] },
-					],
-				},
-				sessions: {},
-			});
-			await recordAgentRaisedPendingUserDecision(workspaceId, {
-				workspaceId,
-				taskId: "book",
-				decisionId: "paper-1",
-				agentId: "claude",
-				sessionTransport: "pty_terminal",
-				decisionKind: "ordinary_user_question",
-				questionMarkdown: "用哪种纸？",
-				options: [{ optionId: "matte", label: "哑光" }],
-				allowsFreeformAnswer: false,
-				askedAt: 100,
-				graceDeadlineAt: null,
-				originRuntimeSessionIncarnationId: "original",
-				originTurnSequence: 1,
-				sourceHarnessSignal: "fixture",
-			});
-			let deliveries = 0;
-			const live = {
-				taskId: "book",
-				agentId: "claude",
-				turnOwner: "user",
-				liveness: "live",
-				userTurnKind: "question",
-				runtimeSessionIncarnationId: "original",
-			} as RuntimeTaskSessionSummary;
-			const service = createCockpitService(
-				() => collectItems(() => [live]),
-				async (id, body, evidence) =>
-					createAgentRaisedPendingUserDecisionAnswerDelivery({
-						submission: evidence,
-						ensureTaskSessionReadyForDelivery: async () => true,
-						deliverTaskSessionInput: async () => {
-							deliveries++;
-							return true;
-						},
-					}).answerPendingUserDecision({ ...body, workspaceId: id }),
-			);
+			const { workspaceId, service, countDeliveries } = await setupQuestion(register);
 			try {
 				const { client } = browser(service);
 				const initial = await client.listItems({});
@@ -290,6 +323,7 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 						receipt: {
 							...record,
 							recordId: abandonedRecord,
+							missingInstanceId: true,
 							requestId: abandoned,
 							kind: "answer",
 							deliveryOutcome: "pending",
@@ -299,6 +333,10 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 				);
 				await recoverHandlingRecords();
 				expect(getRequest(abandoned)?.evidence.receipt.result).toBe("cancelled");
+				expect(getRequest(abandoned)?.evidence.receipt.missingInstanceId).toBeUndefined();
+				const recovered = (await client.listRecentHandlingRequests()).find((r) => r.requestId === abandoned);
+				expect(recovered?.result).toBe("cancelled");
+				expect(recovered?.missingInstanceId).toBeUndefined();
 				expect(readCockpitEvidenceByRecordId(abandonedRecord)).toBeNull();
 				await expect(client.handleItem({ ...hold, requestId: randomUUID() })).rejects.toThrow();
 				if (!held) throw new Error();
@@ -334,7 +372,7 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 					(await browser(service).client.getHandlingResult({ itemId: item.itemId, requestId: answer.requestId }))
 						?.recordId,
 				).toBe(receipt.recordId);
-				expect(deliveries).toBe(1);
+				expect(countDeliveries()).toBe(1);
 				expect(await client.listRecentHandlingRequests()).toHaveLength(5);
 				const db = new Database(join(handlingDirectory(), "handling.sqlite"));
 				try {
@@ -384,4 +422,193 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 				service.dispose();
 			}
 		}));
+});
+
+describe.sequential("本人操作的所属实例", () => {
+	it("整组答卷校验失败与留中、改期、恢复均不创建身份", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { service, countDeliveries } = await setupQuestion(register, true);
+			try {
+				const { client } = browser(service);
+				const [row] = (await client.listItems({})).rows;
+				if (!row) throw new Error("未取得合成提问");
+				const item = await client.getItem({ itemId: row.itemId });
+				if (!item?.questionId) throw new Error("无问题");
+				const target = {
+					itemId: item.itemId,
+					occurrenceId: item.occurrenceId,
+					questionId: item.questionId,
+					expectedRevision: item.revision,
+					expectedHandlingVersion: item.handlingVersion,
+					channel: "cockpit" as const,
+				};
+				const paper = { decisionQuestionId: "paper", selectedOptionIds: ["matte"], freeformText: null };
+				const proof = { decisionQuestionId: "proof", selectedOptionIds: ["cover"], freeformText: null };
+				for (const answers of [
+					[paper],
+					[paper, { ...proof, selectedOptionIds: [], freeformText: " " }],
+					[{ ...paper, freeformText: "别的纸" }, proof],
+					[{ ...paper, selectedOptionIds: ["matte", "gloss"] }, proof],
+					[paper, { ...proof, selectedOptionIds: ["cover", "cover"] }],
+				]) {
+					await expect(
+						client.handleItem({
+							...target,
+							kind: "answer",
+							requestId: randomUUID(),
+							orderedQuestionAnswers: answers,
+						}),
+					).rejects.toMatchObject({ code: "CONFLICT" });
+				}
+				expect(countDeliveries()).toBe(0);
+				expect(await readPersistentKanbanInstanceIdentityIfAlreadyCreated()).toBeNull();
+				for (const kind of ["hold", "reschedule", "resume"] as const) {
+					const submission = { ...target, requestId: randomUUID() };
+					const receipt = await client.handleItem(
+						kind === "resume"
+							? { ...submission, kind }
+							: { ...submission, kind, revisitAt: Date.now() + 3600000, timeZone: "UTC" },
+					);
+					expect(receipt.missingInstanceId).toBeUndefined();
+					expect(readCockpitEvidenceByRecordId(receipt.recordId)?.actor.instanceId).toBeNull();
+					target.expectedHandlingVersion = receipt.handlingVersion;
+				}
+				expect(await readPersistentKanbanInstanceIdentityIfAlreadyCreated()).toBeNull();
+			} finally {
+				service.dispose();
+			}
+		}));
+
+	it.each(["首次作答", "已有身份", "身份损坏"])("%s，以受理时的正式身份为准，重读和重试不改变归属", async (scenario) =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { workspaceId, service, countDeliveries } = await setupQuestion(register);
+			const { client } = browser(service);
+			try {
+				expect(await readPersistentKanbanInstanceIdentityIfAlreadyCreated()).toBeNull();
+				const initial = await client.listItems({});
+				const row = initial.rows[0];
+				if (!row) throw new Error("缺少合成提问");
+				const item = await client.getItem({ itemId: row.itemId });
+				if (!item?.questionId) throw new Error("缺少问题");
+				expect(item.sourceRef.instanceId).toBeNull();
+				expect(await readPersistentKanbanInstanceIdentityIfAlreadyCreated()).toBeNull();
+				const directory = getPeerKanbanInstanceAccessStorageDirectoryPath();
+				const file = join(directory, "persistent-kanban-instance-identity.json");
+				const existing = scenario === "首次作答" ? null : await readOrCreatePersistentKanbanInstanceIdentity();
+				const invalid = scenario === "身份损坏";
+				if (invalid) {
+					await mkdir(directory, { recursive: true });
+					await writeFile(file, "{");
+				}
+				const request: CockpitAction = {
+					kind: "answer",
+					requestId: randomUUID(),
+					channel: "cockpit",
+					itemId: item.itemId,
+					occurrenceId: item.occurrenceId,
+					expectedRevision: item.revision,
+					expectedHandlingVersion: item.handlingVersion,
+					questionId: item.questionId,
+					orderedQuestionAnswers: [
+						{ decisionQuestionId: "question-0", selectedOptionIds: ["matte"], freeformText: null },
+					],
+				};
+				if (scenario === "首次作答") {
+					await expect(
+						client.handleItem({
+							...request,
+							requestId: randomUUID(),
+							orderedQuestionAnswers: [
+								{ decisionQuestionId: "question-0", selectedOptionIds: ["unknown"], freeformText: null },
+							],
+						}),
+					).rejects.toThrow();
+					await expect(
+						client.handleItem({
+							requestId: randomUUID(),
+							kind: "comment",
+							channel: "cockpit",
+							itemId: item.itemId,
+							occurrenceId: item.occurrenceId,
+							expectedRevision: item.revision,
+							questionId: item.questionId,
+							text: " ",
+						}),
+					).rejects.toThrow();
+					expect(await readPersistentKanbanInstanceIdentityIfAlreadyCreated()).toBeNull();
+				}
+				const receipt = await client.handleItem(request);
+				expect(receipt.result).toBe("recorded");
+				expect(receipt.missingInstanceId).toBe(invalid ? true : undefined);
+				const original = readCockpitEvidenceByRecordId(receipt.recordId);
+				// 旧记录同样没有静态标记，回执按原始证据派生。
+				expect(original?.receipt.missingInstanceId).toBeUndefined();
+				if (invalid) {
+					expect(await readFile(file, "utf8")).toBe("{");
+					expect(original?.actor.instanceId).toBeNull();
+					const input: CockpitAction = {
+						kind: "comment",
+						requestId: randomUUID(),
+						channel: "cockpit",
+						itemId: item.itemId,
+						occurrenceId: item.occurrenceId,
+						expectedRevision: item.revision,
+						questionId: item.questionId,
+						text: "核对纸样",
+					};
+					const comment = await client.handleItem(input);
+					expect(comment.missingInstanceId).toBe(true);
+					expect(readCockpitEvidenceByRecordId(comment.recordId)?.actor.instanceId).toBeNull();
+					// 恢复同一份真实身份之后，只能用于以后的提交。
+					await writeFile(file, JSON.stringify({ schemaVersion: 1, identity: existing }));
+					const next = await client.handleItem({ ...input, requestId: randomUUID(), text: "恢复后核对纸样" });
+					expect(next.missingInstanceId).toBeUndefined();
+					expect(readCockpitEvidenceByRecordId(next.recordId)?.actor.instanceId).toBe(
+						existing?.persistentKanbanInstanceId,
+					);
+					expect(readCockpitEvidenceByRecordId(comment.recordId)?.actor.instanceId).toBeNull();
+					expect(await client.handleItem(input)).toEqual(comment);
+				}
+				const actual = await readPersistentKanbanInstanceIdentityIfAlreadyCreated();
+				expect(actual?.persistentKanbanInstanceId).toBeTruthy();
+				if (existing) expect(actual).toEqual(existing);
+				if (!invalid) expect(original?.actor.instanceId).toBe(actual?.persistentKanbanInstanceId);
+				expect(await client.handleItem(request)).toEqual(receipt);
+				const [saved] = await readAgentRaisedPendingUserDecisions(workspaceId);
+				expect(saved?.cockpitAnswer?.actor.instanceId).toBe(original?.actor.instanceId);
+				if (invalid) {
+					if (!saved?.answer || !original) throw new Error("缺少合成回答");
+					const replaced = nativeItem(
+						{ ...saved, answer: { ...saved.answer, answerSource: "agent_terminal" } },
+						actual?.persistentKanbanInstanceId ?? null,
+						Date.now(),
+					);
+					expect(replaced.handling).toBe("已由终端确答取代，原提交不能作为原话证据");
+					expect(replaced.missingInstanceId).toBeUndefined();
+					expect(
+						displayReceipt({ ...original.receipt, result: "superseded" }, original.actor.instanceId)
+							.missingInstanceId,
+					).toBe(true);
+				}
+				expect(readCockpitEvidenceByRecordId(receipt.recordId)).toEqual(original);
+				expect(countDeliveries()).toBe(1);
+				const reopened = createCockpitService(() => collectItems(() => []));
+				try {
+					const after = await reopened.getItem({ itemId: item.itemId });
+					expect(after?.missingInstanceId).toBe(invalid ? true : undefined);
+					expect(after?.section).toBe("handled");
+					if (invalid) expect(after?.comments[0]?.missingInstanceId).toBe(true);
+					expect(
+						(await reopened.listRecentHandlingRequests()).find((r) => r.recordId === receipt.recordId)
+							?.missingInstanceId,
+					).toBe(invalid ? true : undefined);
+					expect((await reopened.getHandlingResult(request))?.missingInstanceId).toBe(invalid ? true : undefined);
+				} finally {
+					reopened.dispose();
+				}
+			} finally {
+				service.dispose();
+			}
+		}),
+	);
 });

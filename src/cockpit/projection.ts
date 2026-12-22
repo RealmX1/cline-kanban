@@ -87,6 +87,7 @@ export function row(item: CockpitItem): CockpitRow {
 		taskId,
 		taskCreatedAt,
 		conversationSessionId,
+		missingInstanceId: item.missingInstanceId,
 		headline: headline.slice(0, 160),
 		waitingOn,
 		deliveryOutcome,
@@ -254,6 +255,7 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 		taskId,
 		conversationSessionId: taskId,
 		askedAt,
+		missingInstanceId: !confirmed && decision.cockpitAnswer?.actor.instanceId === null ? true : undefined,
 		taskCreatedAt: decision.binding?.taskCreatedAt ?? null,
 		draft: decision.pendingAnswerDraft ?? null,
 		section: answered ? "handled" : decisionKind === "tool_permission_request" ? "review" : "pending",
@@ -277,7 +279,9 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 							: null,
 		handling: confirmed
 			? original
-				? "已由终端确答取代原提交"
+				? decision.cockpitAnswer?.actor.instanceId === null
+					? "已由终端确答取代，原提交不能作为原话证据"
+					: "已由终端确答取代原提交"
 				: "已从终端回答"
 			: decision.answerHandledConfirmation
 				? "本人已确认处理"

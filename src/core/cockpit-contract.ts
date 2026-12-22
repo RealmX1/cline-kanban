@@ -21,6 +21,8 @@ export const cockpitReadSchema = z
 export type CockpitRead = z.input<typeof cockpitReadSchema>;
 
 export const cockpitRowSchema = z.object({
+	// 只看这次提交时的本人证据，不能根据当前实例的身份消除提示。
+	missingInstanceId: z.literal(true).optional(),
 	itemId: key,
 	occurrenceId: key,
 	revision: key,
@@ -107,6 +109,7 @@ export const cockpitHandleSchema = z.discriminatedUnion("kind", [
 export type CockpitAction = z.infer<typeof cockpitHandleSchema>;
 export const cockpitResultRequestSchema = operation.pick({ itemId: true, requestId: true }).strict();
 export const cockpitReceiptSchema = z.object({
+	missingInstanceId: z.literal(true).optional(),
 	recordId: key,
 	requestId: key,
 	itemId: key,
@@ -137,6 +140,7 @@ export const cockpitEvidenceSchema = z.object({
 });
 export type CockpitEvidence = z.infer<typeof cockpitEvidenceSchema>;
 export const cockpitCommentSchema = z.object({
+	missingInstanceId: z.literal(true).optional(),
 	recordId: key,
 	partId: key.nullable(),
 	parentId: key.nullable(),

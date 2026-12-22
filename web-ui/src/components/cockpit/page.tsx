@@ -155,7 +155,7 @@ function Detail({ item, onChange, readonly }: { item: CockpitItem; onChange: () 
 				</p>
 			)}
 			{item.handling && (
-				<p role="status" className="text-status-green">
+				<p role="status" className="text-text-primary">
 					{item.handling}
 				</p>
 			)}
@@ -230,6 +230,7 @@ function RecentReceipts() {
 						: r.result === "superseded"
 							? "已由终端取代"
 							: delivery[r.deliveryOutcome] || "已记录"}
+					{r.missingInstanceId && <span className="text-status-orange"> · 缺少所属实例，不能作为原话证据</span>}
 				</a>
 			))}
 		</details>

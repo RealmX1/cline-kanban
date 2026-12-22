@@ -2,6 +2,7 @@ import type {
 	RuntimePendingUserDecisionQuestionAnswerDraft as Answer,
 	CockpitAction,
 	CockpitItem,
+	CockpitReceipt,
 } from "@runtime-contract";
 import { CalendarClock, CheckCircle2, MessageSquarePlus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -176,6 +177,28 @@ function Answers({
 	);
 }
 
+const answerWarning = "这次回答已记下，但不能作为原话证据";
+const commentWarning = "这条评论已记下，但不能作为原话证据";
+function receiptNotice(receipt: CockpitReceipt, item: CockpitItem) {
+	if (receipt.result === "cancelled") return "未受理，已取消";
+	// 原生确答会更新处理版本。详情已经反映这次取代时，无需再播报原提交。
+	if (
+		receipt.kind === "answer" &&
+		item.section === "handled" &&
+		item.handling &&
+		item.handlingVersion !== receipt.handlingVersion
+	)
+		return null;
+	if (receipt.result === "superseded") {
+		return receipt.missingInstanceId ? "已由终端确答取代，原提交不能作为原话证据" : "已由终端确答取代";
+	}
+	if (!receipt.missingInstanceId) return "已记录";
+	if (receipt.kind === "comment") {
+		return item.comments?.some((c) => c.recordId === receipt.recordId && c.missingInstanceId) ? null : commentWarning;
+	}
+	return item.missingInstanceId ? null : answerWarning;
+}
+
 export function CockpitActions({
 	readonly,
 	item,
@@ -187,7 +210,7 @@ export function CockpitActions({
 	const [text, setText] = useState("");
 	const [time, setTime] = useState("");
 	const [busy, setBusy] = useState(false);
-	const [notice, setNotice] = useState("");
+	const [notice, setNotice] = useState<string | CockpitReceipt>("");
 	const storageKey = `cockpit.request.${item.itemId}.${item.occurrenceId}.${item.revision}`;
 	const [pending, setPending] = useState(() => sessionStorage.getItem(storageKey));
 	useEffect(() => {
@@ -202,13 +225,7 @@ export function CockpitActions({
 				if (receipt) {
 					sessionStorage.removeItem(storageKey);
 					setPending(null);
-					setNotice(
-						receipt.result === "recorded"
-							? "已记录"
-							: receipt.result === "cancelled"
-								? "未受理，已取消"
-								: "已由终端确答取代",
-					);
+					setNotice(receipt);
 				} else setNotice("没有找到回执，请核对或取消未受理的请求。");
 			})
 			.catch(() => {
@@ -234,12 +251,12 @@ export function CockpitActions({
 		sessionStorage.removeItem(storageKey);
 		setPending(null);
 	}
-	function finish(result = "recorded") {
+	function finish(receipt: CockpitReceipt) {
 		clear();
 		setMode(null);
 		closePart();
 		setText("");
-		setNotice(result === "cancelled" ? "未受理，已取消" : result === "superseded" ? "已由终端确答取代" : "已记录");
+		setNotice(receipt);
 		onChange();
 	}
 	async function check() {
@@ -250,7 +267,7 @@ export function CockpitActions({
 				itemId: item.itemId,
 				requestId: pending,
 			});
-			if (result) finish(result.result);
+			if (result) finish(result);
 			else setNotice("尚未查到回执，请稍后核对，不要重复提交。");
 		} catch {
 			setNotice("暂时无法核对，原请求已保留。");
@@ -265,7 +282,7 @@ export function CockpitActions({
 		try {
 			sessionStorage.setItem(storageKey, action.requestId);
 			const receipt = await (await cockpitClient()).handleItem.mutate(action);
-			finish(receipt.result);
+			finish(receipt);
 		} catch (error) {
 			const data = error instanceof Error && "data" in error ? error.data : null;
 			if (
@@ -301,7 +318,7 @@ export function CockpitActions({
 			if (receipt.result === "cancelled") {
 				clear();
 				setNotice("已取消未受理请求，可以重新操作。");
-			} else finish(receipt.result);
+			} else finish(receipt);
 		} catch {
 			setNotice("仍待核对，不能取消已经受理的操作。");
 		} finally {
@@ -312,7 +329,7 @@ export function CockpitActions({
 	const held = item.section === "held";
 	const feedback = (
 		<div className="flex flex-wrap items-center gap-2 text-status-orange" role="status">
-			{notice}
+			{typeof notice === "string" ? notice : receiptNotice(notice, item)}
 			{pending && (
 				<>
 					<Button disabled={readonly || busy} onClick={() => void check()}>
@@ -378,6 +395,11 @@ export function CockpitActions({
 					</Button>
 				)}
 			</div>
+			{item.missingInstanceId && !(typeof notice !== "string" && notice.result === "superseded") && (
+				<p role="status" className="text-status-orange">
+					{answerWarning}
+				</p>
+			)}
 			{!editing && feedback}
 			{item.comments?.map((c) => (
 				<div key={c.recordId} className="rounded-lg bg-surface-2 p-3">
@@ -387,6 +409,7 @@ export function CockpitActions({
 						仅本机
 					</p>
 					<p className="whitespace-pre-wrap">{c.text}</p>
+					{c.missingInstanceId && <p className="text-xs text-status-orange">{commentWarning}</p>}
 				</div>
 			))}
 			<Dialog

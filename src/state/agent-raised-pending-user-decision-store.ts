@@ -636,6 +636,33 @@ export async function saveAgentRaisedPendingUserDecisionAnswerDraft(
 	});
 }
 
+// 驾驶舱在申请持久身份前预检，写端仍须按原生账本中的最新问题复核。
+export function orderedAnswerValidationError(
+	questions: RuntimeAgentRaisedDecisionQuestion[],
+	answers: NonNullable<AgentRaisedPendingUserDecisionAnswer["orderedQuestionAnswers"]>,
+): string | null {
+	if (
+		!questions.length ||
+		answers.length !== questions.length ||
+		new Set(answers.map((a) => a.decisionQuestionId)).size !== questions.length
+	)
+		return "请完整回答每个问题";
+	for (const [index, q] of questions.entries()) {
+		const a = answers[index];
+		if (
+			!a ||
+			q.decisionQuestionId !== a.decisionQuestionId ||
+			(!a.selectedOptionIds.length && !a.freeformText?.trim()) ||
+			(!q.allowsFreeformAnswer && a.freeformText) ||
+			(q.selectionMode === "single" && a.selectedOptionIds.length > 1) ||
+			new Set(a.selectedOptionIds).size !== a.selectedOptionIds.length ||
+			a.selectedOptionIds.some((id) => !q.options.some((o) => o.optionId === id))
+		)
+			return "答案与问题不匹配";
+	}
+	return null;
+}
+
 // 用户给出答案：原子写 answer + answerDeliveryState="answer_recorded"。
 // 调用方**必须**在此之后才去恢复会话与投递（见计划 §7.4 的严格顺序：先作废计时、再动进程）。
 // 已回答过的记录再次调用返回 null，绝不覆盖既有答案（幂等守门的第一道）。
@@ -659,27 +686,10 @@ export async function recordAgentRaisedPendingUserDecisionAnswer(
 			) {
 				const questions = resolveAgentRaisedPendingUserDecisionOrderedQuestions(existing);
 				const answers = answer.orderedQuestionAnswers ?? [
-					{ decisionQuestionId: questions[0]?.decisionQuestionId, ...answer },
+					{ decisionQuestionId: questions[0]?.decisionQuestionId ?? "", ...answer },
 				];
-				if (
-					!questions.length ||
-					answers.length !== questions.length ||
-					new Set(answers.map((a) => a.decisionQuestionId)).size !== questions.length
-				)
-					throw new Error("请完整回答每个问题");
-				questions.forEach((q, index) => {
-					const a = answers[index];
-					if (
-						!a ||
-						q.decisionQuestionId !== a.decisionQuestionId ||
-						(!a.selectedOptionIds.length && !a.freeformText?.trim()) ||
-						(!q.allowsFreeformAnswer && a.freeformText) ||
-						(q.selectionMode === "single" && a.selectedOptionIds.length > 1) ||
-						new Set(a.selectedOptionIds).size !== a.selectedOptionIds.length ||
-						a.selectedOptionIds.some((id) => !q.options.some((o) => o.optionId === id))
-					)
-						throw new Error("答案与问题不匹配");
-				});
+				const error = orderedAnswerValidationError(questions, answers);
+				if (error) throw new Error(error);
 			}
 			await preflight?.(existing);
 			if (submission) {

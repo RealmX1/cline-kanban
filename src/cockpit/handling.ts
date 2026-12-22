@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+	displayReceipt,
 	getRequest,
 	lastExclusiveRequest,
 	pendingAnswerWrites,
@@ -22,10 +23,14 @@ import type {
 	CockpitReceipt,
 	RuntimeAnswerAgentRaisedPendingUserDecisionRequest,
 } from "../core/api-contract";
-
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
+import {
+	readOrCreatePersistentKanbanInstanceIdentity,
+	readPersistentKanbanInstanceIdentityIfAlreadyCreated,
+} from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 
 import {
+	orderedAnswerValidationError,
 	readAgentRaisedPendingUserDecisions,
 	saveAgentRaisedPendingUserDecisionAnswerDraft,
 } from "../state/agent-raised-pending-user-decision-store";
@@ -47,9 +52,10 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 			r.receipt.itemId === item.itemId &&
 			(r.action.kind === "comment" || r.receipt.occurrenceId === item.occurrenceId),
 	);
-	for (const { action, receipt } of relevant) {
+	for (const { action, receipt, actor } of relevant) {
 		if (action.kind === "comment") {
 			item.comments.push({
+				missingInstanceId: actor.instanceId === null ? true : undefined,
 				recordId: receipt.recordId,
 				partId: action.partId ?? null,
 				parentId: action.parentId ?? null,
@@ -105,6 +111,7 @@ export async function recoverHandlingRecords() {
 			)
 				updateReceipt({
 					...stored.evidence.receipt,
+					missingInstanceId: undefined,
 					result: "cancelled",
 					kind: "cancelUnreceived",
 					deliveryOutcome: "not_applicable",
@@ -127,6 +134,37 @@ export function refreshArchivedReceipt(decision: NonNullable<Awaited<ReturnType<
 	const record = getRequest(receipt.requestId);
 	if (record && !isDeepStrictEqual(record.evidence.receipt, receipt)) updateReceipt(receipt);
 }
+
+function validateSubmission(item: CockpitItem, action: Exclude<CockpitAction, { kind: "cancelUnreceived" }>) {
+	if (
+		!item.capabilities.includes(action.kind) ||
+		action.occurrenceId !== item.occurrenceId ||
+		action.expectedRevision !== item.revision ||
+		(action.questionId ?? null) !== item.questionId ||
+		(action.kind !== "comment" && action.expectedHandlingVersion !== item.handlingVersion)
+	)
+		conflict();
+	if (action.kind === "answer" && orderedAnswerValidationError(item.orderedQuestions, action.orderedQuestionAnswers))
+		conflict();
+	if (action.kind === "comment") {
+		if (
+			!action.text.trim() ||
+			(action.partId && !item.evidence.some((e) => e.partId === action.partId)) ||
+			(action.parentId &&
+				!item.comments.some((c) => c.recordId === action.parentId && c.partId === (action.partId ?? null)))
+		)
+			conflict();
+	}
+	if (!scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(action)).allowed)
+		throw new TRPCError({ code: "BAD_REQUEST", message: "内容包含不能在这里保存的信息。" });
+}
+
+// 操作者属于受理这次提交的实例。来源可能属于另一台设备，展示时的只读结果也可能已过期。
+// 只在新提交时取得身份。读写失败不阻止处理，不从任务、来源或进程 ID 推断。
+async function submittingInstanceId() {
+	return (await readOrCreatePersistentKanbanInstanceIdentity().catch(() => null))?.persistentKanbanInstanceId ?? null;
+}
+
 export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, answerNative?: AnswerNative) {
 	async function current(id: string) {
 		const item = (await load()).items.find((i) => i.itemId === id);
@@ -136,20 +174,31 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 	async function lookup(itemId: string, requestId: string): Promise<CockpitReceipt | null> {
 		const record = getRequest(requestId);
 		if (!record || record.evidence.receipt.itemId !== itemId) return null;
-		const { receipt } = record.evidence;
+		const receipt = displayReceipt(record.evidence.receipt, record.evidence.actor.instanceId);
 		if (!record.workspace) return receipt;
 		const decisions = await readAgentRaisedPendingUserDecisions(record.workspace, {
 			requireCompleteRead: true,
 		}).catch(() => null);
 		const decision = decisions?.find((r) => r.cockpitAnswer?.receipt.requestId === requestId);
 		if (!decision) return record.committed ? receipt : null;
-		return nativeReceipt(decision);
+		return displayReceipt(nativeReceipt(decision), record.evidence.actor.instanceId);
 	}
 	async function handleItem(action: CockpitAction, sessionId: string): Promise<CockpitReceipt> {
 		// 先按本人请求号查询，不依赖该事项仍出现在清单。锁只覆盖本机检查和提交，绝不覆盖恢复或投递。
 		await recoverHandlingRecords();
 		const before = lastExclusiveRequest(action.itemId);
 		const candidate = getRequest(action.requestId) ? null : await current(action.itemId);
+
+		// 读取事项期间，另一次提交可能已经取得了同一请求号。重复请求只能使用原记录。
+		let instanceId: string | null = null;
+		if (candidate && action.kind !== "cancelUnreceived" && !getRequest(action.requestId)) {
+			validateSubmission(candidate, action);
+			if (action.kind === "comment") instanceId = await submittingInstanceId();
+			else if (action.kind !== "answer")
+				instanceId =
+					(await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(() => null))
+						?.persistentKanbanInstanceId ?? null;
+		}
 
 		const prepare = async () => {
 			const previous = getRequest(action.requestId);
@@ -187,14 +236,6 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 			}
 			const item = candidate ?? conflict();
 			if (action.kind !== "comment" && lastExclusiveRequest(action.itemId) !== before) conflict();
-			if (
-				!item.capabilities.includes(action.kind) ||
-				action.occurrenceId !== item.occurrenceId ||
-				action.expectedRevision !== item.revision ||
-				(action.questionId ?? null) !== item.questionId ||
-				(action.kind !== "comment" && action.expectedHandlingVersion !== item.handlingVersion)
-			)
-				conflict();
 			const recordedAt = Date.now();
 			if ("revisitAt" in action) {
 				if (action.revisitAt <= recordedAt || action.revisitAt > 8640000000000000) conflict();
@@ -204,17 +245,6 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 					conflict();
 				}
 			}
-			if (action.kind === "comment") {
-				if (
-					!action.text.trim() ||
-					(action.partId && !item.evidence.some((e) => e.partId === action.partId)) ||
-					(action.parentId &&
-						!item.comments.some((c) => c.recordId === action.parentId && c.partId === (action.partId ?? null)))
-				)
-					conflict();
-			}
-			if (!scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(action)).allowed)
-				throw new TRPCError({ code: "BAD_REQUEST", message: "内容包含不能在这里保存的信息。" });
 			const recordId = randomUUID();
 			const receipt: CockpitReceipt = {
 				recordId,
@@ -232,7 +262,7 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 			const evidence: CockpitEvidence = {
 				receipt,
 				action,
-				actor: { sessionId, instanceId: item.sourceRef.instanceId, kind: "browser" },
+				actor: { sessionId, instanceId, kind: "browser" },
 				question: item.question,
 				answers:
 					action.kind === "answer"
@@ -264,6 +294,7 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 				if (!first) conflict();
 				// 以原生账本中同一次原子写入的证据为准，不能从投递函数的 ok 反推提交获胜。
 				return async () => {
+					const submittingId = await submittingInstanceId();
 					await answerNative(
 						native.workspaceId,
 						{
@@ -272,7 +303,7 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 							freeformText: first.freeformText,
 							orderedQuestionAnswers: action.orderedQuestionAnswers,
 						},
-						evidence,
+						{ ...evidence, actor: { ...evidence.actor, instanceId: submittingId } },
 					);
 					const accepted = await lookup(item.itemId, action.requestId);
 					if (!accepted && getRequest(action.requestId))
@@ -284,7 +315,7 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 				};
 			}
 			storeEvidence(evidence);
-			return receipt;
+			return displayReceipt(receipt, evidence.actor.instanceId);
 		};
 		const result = await withRecordLock(prepare);
 		return typeof result === "function" ? result() : result;
