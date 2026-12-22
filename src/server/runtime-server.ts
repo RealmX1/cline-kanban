@@ -18,6 +18,7 @@ import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-r
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handling";
+import { type CockpitProviders, type CockpitWriteGrant, registerSource } from "../cockpit/registry";
 import { collectItems, createCockpitService } from "../cockpit/service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
 import { IDLE_CONTEXT_COMPACTION_HARNESS_CAPABILITIES } from "../core/agent-idle-context-compaction-policy";
@@ -327,6 +328,8 @@ interface DisposeTrackedWorkspaceResult {
 }
 
 export interface CreateRuntimeServerDependencies {
+	cockpitProviders?: CockpitProviders;
+	cockpitWriteGrant?: (request: IncomingMessage) => CockpitWriteGrant | undefined;
 	workspaceRegistry: WorkspaceRegistry;
 	runtimeStateHub: RuntimeStateHub;
 	warn: (message: string) => void;
@@ -822,7 +825,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	};
 	// 派出工作的监控：规则循环与通知，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
 	const cockpit = createCockpitService(
-		() => collectItems(listProjectRuntimeSessionSummaries),
+		(target) => collectItems(listProjectRuntimeSessionSummaries, deps.cockpitProviders, target),
 		async (workspaceId, input, submission) => {
 			const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
 			if (!scope) throw new Error("项目不可用");
@@ -832,6 +835,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				submission,
 			);
 		},
+		deps.cockpitProviders,
 	);
 	const recentAnswerStates = new Map<string, string>();
 	void recoverHandlingRecords().catch(() => deps.warn("驾驶舱回答索引暂不可核对"));
@@ -2870,6 +2874,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				: localCallerDailyWorkProgressStatisticsApi,
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
 			cockpit,
+			registerCockpitSource:
+				deps.cockpitWriteGrant && deps.cockpitProviders
+					? async (input) => {
+							const grant = deps.cockpitWriteGrant?.(req);
+							if (!grant || !deps.cockpitProviders) throw new TRPCError({ code: "FORBIDDEN" });
+							return registerSource(input, grant, deps.cockpitProviders);
+						}
+					: undefined,
+			onCockpitSourceChange: cockpit.invalidate,
 			cockpitSessionId: webUiPageLoadRequestOriginNonceBrowserSessionBound
 				? createHash("sha256")
 						.update(String(req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]))

@@ -10,8 +10,11 @@ import {
 } from "./backlog-task-start-readiness-contract";
 import {
 	type CockpitAction,
+	type CockpitConflictTarget,
 	type CockpitDraft,
 	type CockpitList,
+	type CockpitOriginal,
+	type CockpitOriginalRequest,
 	type CockpitRead,
 	type CockpitReceipt,
 	type CockpitTarget,
@@ -7834,6 +7837,10 @@ export const cockpitItemSchema = cockpitRowSchema.extend({
 	comments: z.array(cockpitCommentSchema),
 	draft: runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema.nullable(),
 	sourceRef: z.object({
+		decisionReferences: z.array(z.string()).optional(),
+		candidate: z.string().optional(),
+		continuedTo: z.string().optional(),
+		deploymentId: z.string().optional(),
 		instanceId: z.string().nullable(),
 		kind: z.string(),
 		sourceId: z.string(),
@@ -7854,7 +7861,28 @@ export const cockpitItemSchema = cockpitRowSchema.extend({
 	risk: z.string().nullable(),
 	confidence: z.string().nullable(),
 	nextStep: z.string().nullable(),
-	evidence: z.array(z.object({ partId: z.string(), label: z.string(), text: z.string() })),
+	evidence: z.array(
+		z.object({
+			partId: z.string(),
+			label: z.string(),
+			text: z.string(),
+			originalKind: z.enum(["text", "png"]).optional(),
+		}),
+	),
+	related: z
+		.array(z.object({ itemId: z.string(), href: z.string(), relation: z.string(), headline: z.string() }))
+		.optional(),
+	comparison: z
+		.object({
+			before: z.string(),
+			after: z.string(),
+			beforeRevision: z.string(),
+			afterRevision: z.string(),
+			previousHref: z.string().optional(),
+		})
+		.optional(),
+	historical: z.boolean().optional(),
+	currentRevision: z.string().optional(),
 	capabilities: z.array(z.string()),
 	handling: z.string().nullable(),
 	orderedQuestions: z.array(runtimeAgentRaisedDecisionQuestionSchema),
@@ -7864,7 +7892,9 @@ export type CockpitItem = z.infer<typeof cockpitItemSchema>;
 export interface CockpitService {
 	getInboxBadgeSummary(): Promise<Pick<CockpitList, "counts" | "complete" | "version">>;
 	listItems(request: CockpitRead): Promise<CockpitList>;
+	getConflict(target: CockpitConflictTarget): Promise<CockpitItem | null>;
 	getItem(target: CockpitTarget): Promise<CockpitItem | null>;
+	getEvidence(input: CockpitOriginalRequest): Promise<CockpitOriginal>;
 	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
 	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
 	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;

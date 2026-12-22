@@ -96,8 +96,8 @@
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
 		"version": 3,
-		"shapeSha256": "e137cc3d84fa8172d0fab6f910eed41858969f03679015ff9e512e90345def24",
-		"compatibleChangeReason": "本人操作回执增加可选的 missingInstanceId 提示标记，旧记录无需补写。归属始终取原始 actor.instanceId，旧端忽略提示不改变原始证据。"
+		"shapeSha256": "e208bbf76cb7a4570fcc9329a4bc8ea94a09e89d9cd4d695c7bd3dc499aa50b4",
+		"compatibleChangeReason": "原生账本内的驾驶舱证据只写普通回答，格式未变。矛盾标注和可选图上位置只存独立处理记录，历史原生回答不需重写。"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,

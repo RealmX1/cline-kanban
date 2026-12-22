@@ -1,8 +1,10 @@
 import pLimit from "p-limit";
 import type {
+	CockpitConflictTarget,
 	CockpitHealth,
 	CockpitItem,
 	CockpitList,
+	CockpitOriginalRequest,
 	CockpitRead,
 	CockpitTarget,
 	RuntimeTaskSessionSummary,
@@ -25,13 +27,23 @@ import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { listWorkspaceIndexEntries, readRegisteredWorkspaceBoardAndSessionsReadOnly } from "../state/workspace-state";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
 import { reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess } from "../terminal/session-manager";
+import { readCockpitDecisions, readCockpitPatrol } from "../user-intent-records/cockpit-projection";
+import { type Cards, decisionItems, patrolItem, readVerification, verificationItems } from "./facts";
 import { type AnswerNative, applyHandling, createHandling, readHandlingRecords } from "./handling";
 import { createInvalidation } from "./invalidation";
 import { identity, monitoringItem, nativeItem, reviewItem, row } from "./projection";
+import { type CockpitProviders, readOriginal, readRegistrations } from "./registry";
 
 type Snapshot = { items: CockpitItem[]; sources: CockpitHealth[] };
 
-export async function collectItems(listLive: (workspaceId: string) => RuntimeTaskSessionSummary[]): Promise<Snapshot> {
+function emptyCounts() {
+	return { pending: 0, held: 0, notice: 0, handled: 0, review: 0, decisions: 0, materials: 0, conflicts: 0 };
+}
+export async function collectItems(
+	listLive: (workspaceId: string) => RuntimeTaskSessionSummary[],
+	providers: CockpitProviders = {},
+	target?: CockpitTarget,
+): Promise<Snapshot> {
 	const items: CockpitItem[] = [];
 	const recordsByItem = new Map<string, Awaited<ReturnType<typeof readHandlingRecords>>>();
 	const sources: CockpitHealth[] = [];
@@ -74,9 +86,17 @@ export async function collectItems(listLive: (workspaceId: string) => RuntimeTas
 					taskCreatedAt: taskCreatedAt ?? undefined,
 					conversationSessionId: conversationSessionId ?? undefined,
 				};
-				item.capabilities.push("comment");
+				const withheld = item.historical && !item.evidence.length;
+				if (!item.historical || (item.source !== "verification" && !withheld)) item.capabilities.push("comment");
 				if (item.section === "pending") item.capabilities.push("hold");
-				applyHandling(item, recordsByItem.get(item.itemId) ?? [], observedAt);
+				if (!withheld)
+					applyHandling(
+						item,
+						(recordsByItem.get(item.itemId) ?? []).filter(
+							(r) => !item.historical || r.receipt.revision === item.revision,
+						),
+						observedAt,
+					);
 				if (!historyReadable) {
 					item.capabilities = [];
 					item.risk = "处理记录不可读，暂不能提交。";
@@ -87,6 +107,15 @@ export async function collectItems(listLive: (workspaceId: string) => RuntimeTas
 				return {
 					...item,
 					headline: "内容受限，请回来源核对",
+					comparison: undefined,
+					related: undefined,
+					sourceStatus: "受限",
+					sourceRef: {
+						...item.sourceRef,
+						decisionReferences: undefined,
+						candidate: undefined,
+						deploymentId: undefined,
+					},
 					draft: null,
 					comments: [],
 					waitingOn: null,
@@ -117,8 +146,16 @@ export async function collectItems(listLive: (workspaceId: string) => RuntimeTas
 		sources.push({ source: "项目目录", workspaceId: null, status: "unavailable", observedAt: null });
 	const registered = new Set(projects?.map((p) => p.workspaceId));
 	const limit = pLimit(4);
+	const owners: Cards = new Map();
+	const unreadable = new Set<string>();
 	const excluded = new Set<string>();
 	await Promise.all([
+		read("决定", null, readCockpitDecisions, (d, now) => decisionItems(d, instanceId, now, target)),
+		read("巡查", null, readCockpitPatrol, (p, now) =>
+			p
+				.filter(({ p }) => !p.subject.workspaceId || registered.has(p.subject.workspaceId))
+				.map((entry) => patrolItem(entry, instanceId, now)),
+		),
 		read(
 			"监控",
 			null,
@@ -136,6 +173,7 @@ export async function collectItems(listLive: (workspaceId: string) => RuntimeTas
 				const view = await readRegisteredWorkspaceBoardAndSessionsReadOnly(getRuntimeHomePath(), workspaceId).catch(
 					() => null,
 				);
+				if (!view) unreadable.add(workspaceId);
 				const live = new Map(listLive(workspaceId).map((s) => [s.taskId, s]));
 				const active = new Set<string>();
 				const stopped = await createTaskConversationSessionOperationStore()
@@ -149,6 +187,7 @@ export async function collectItems(listLive: (workspaceId: string) => RuntimeTas
 
 				for (const { card } of cards)
 					if (isTaskCardMovedOutToPeerInstance(card)) excluded.add(identity(workspaceId, card.id));
+					else owners.set(identity(workspaceId, card.id), { repoPath, taskCreatedAt: card.createdAt });
 				await read(
 					"原生提问",
 					workspaceId,
@@ -238,19 +277,48 @@ export async function collectItems(listLive: (workspaceId: string) => RuntimeTas
 			}),
 		),
 	]);
+	await Promise.all([
+		read("部署核验", null, readVerification, (state, now) => verificationItems(state, instanceId, now, owners)),
+		read(
+			"交回与部署材料",
+			null,
+			() => readRegistrations(false, providers, owners, instanceId, target, projects ? unreadable : null, excluded),
+			(entries) => entries,
+		),
+		read(
+			"已知矛盾",
+			null,
+			() => readRegistrations(true, providers, owners, instanceId, target, projects ? unreadable : null, excluded),
+			(entries) => entries,
+		),
+	]);
+	for (const source of sources) {
+		if (!["监控", "部署核验", "交回与部署材料", "巡查", "已知矛盾"].includes(source.source)) continue;
+		if (projects === null) source.status = "unavailable";
+		else if (unreadable.size && source.status === "ok") source.status = "partial";
+	}
 	sources.sort((a, b) => ((a.workspaceId ?? "") + a.source).localeCompare((b.workspaceId ?? "") + b.source));
 	items.sort(
 		(a, b) =>
-			(a.revisitAt ?? a.askedAt ?? a.detectedAt ?? Infinity) -
-				(b.revisitAt ?? b.askedAt ?? b.detectedAt ?? Infinity) || a.itemId.localeCompare(b.itemId),
+			(a.revisitAt ?? a.askedAt ?? a.detectedAt ?? a.eventAt ?? Infinity) -
+				(b.revisitAt ?? b.askedAt ?? b.detectedAt ?? b.eventAt ?? Infinity) || a.itemId.localeCompare(b.itemId),
 	);
-	return { items: items.filter((i) => !excluded.has(identity(i.workspaceId, i.taskId))), sources };
+	const visible = items.filter(
+		(i) => !excluded.has(identity(i.workspaceId, i.taskId)) && (!i.workspaceId || !unreadable.has(i.workspaceId)),
+	);
+	linkRelated(visible);
+	return { items: visible, sources };
 }
 
-export function createCockpitService(load: () => Promise<Snapshot>, answerNative?: AnswerNative) {
+export function createCockpitService(
+	load: (target?: CockpitTarget) => Promise<Snapshot>,
+	answerNative?: AnswerNative,
+	providers: CockpitProviders = {},
+) {
 	const events = createInvalidation();
 	const handling = createHandling(load, answerNative);
 	let lastGeneration = "";
+	let observing = false;
 	let wake: ReturnType<typeof setTimeout> | undefined;
 	let current: Promise<Awaited<ReturnType<typeof project>>> | undefined;
 	let until = 0;
@@ -266,16 +334,18 @@ export function createCockpitService(load: () => Promise<Snapshot>, answerNative
 			).unref();
 		};
 		if (Number.isFinite(next)) schedule();
-		const counts = { pending: 0, held: 0, notice: 0, handled: 0, review: 0 };
+		const counts = emptyCounts();
 		const rows = items.map((item) => {
 			counts[item.section]++;
 			return row(item);
 		});
 		const summary = {
+			unacknowledgedConflicts: items.filter((i) => i.capabilities.includes("acceptAsIs")).length,
 			counts,
 			complete: sources.every((s) => s.status === "ok" || s.status === "uninitialized"),
 			version: identity(
 				rows,
+				items.map((i) => [i.sourceStatus, i.comments.length, i.evidence.length]),
 				sources.map((s) => [s.source, s.workspaceId, s.status]),
 			),
 		};
@@ -304,9 +374,13 @@ export function createCockpitService(load: () => Promise<Snapshot>, answerNative
 			clearTimeout(wake);
 		},
 		async waitForChange(version: string, signal?: AbortSignal) {
-			const { sources } = await (current ?? get());
+			const snapshot = current ?? get();
+			const { sources } = await snapshot;
 			events.observe(sources.flatMap((s) => (s.workspaceId ? [s.workspaceId] : [])));
-			return events.wait(version, signal);
+			const generation = await events.wait(version, signal);
+			// 多次变化可能合并成一次通知，订阅者收到通知后应重新读取，不能沿用订阅前的快照。
+			if (generation !== version && current === snapshot) current = undefined;
+			return generation;
 		},
 		listRecentHandlingRequests: handling.listRecentHandlingRequests,
 		getHandlingResult: handling.getHandlingResult,
@@ -320,11 +394,22 @@ export function createCockpitService(load: () => Promise<Snapshot>, answerNative
 			}
 		},
 		async listItems(input: CockpitRead): Promise<CockpitList> {
+			// 先观察再读首屏。不能等浏览器发出第一个长请求才监听，否则两次请求之间的追加可能漏掉。
+			if (!observing) {
+				events.observe([]);
+				observing = true;
+				current = undefined;
+			}
 			const generation = events.generation;
 			if (input.refresh) current = undefined;
 			const { rows, sources, summary } = await get();
-			const filtered = input.workspaceId ? rows.filter((r) => r.workspaceId === input.workspaceId) : rows;
-			const counts = { pending: 0, held: 0, notice: 0, handled: 0, review: 0 };
+			events.observe(sources.flatMap((s) => (s.workspaceId ? [s.workspaceId] : [])));
+			const filtered = input.workspaceId
+				? rows.filter(
+						(r) => r.workspaceId === input.workspaceId || r.source === "conflict" || r.source === "decision",
+					)
+				: rows;
+			const counts = emptyCounts();
 			for (const r of filtered) counts[r.section]++;
 			const section = filtered.find((r) => r.itemId === input.around)?.section ?? input.section ?? "pending";
 			const all = filtered.filter((r) => r.section === section);
@@ -358,16 +443,93 @@ export function createCockpitService(load: () => Promise<Snapshot>, answerNative
 				generation,
 			};
 		},
+		getEvidence(input: CockpitOriginalRequest) {
+			return readOriginal(input, providers);
+		},
+		async getConflict({ conflictId, revision, partId }: CockpitConflictTarget) {
+			const row = (await get()).items.find((i) => i.source === "conflict" && i.conflictId === conflictId);
+			if (!row) return null;
+			const item = await this.getItem({ itemId: row.itemId, occurrenceId: row.occurrenceId, revision });
+			if (!item || item.conflictId !== conflictId || (partId && !item.evidence.some((p) => p.partId === partId)))
+				return null;
+			return item;
+		},
 		async getItem(target: CockpitTarget) {
-			return (
-				(await get()).items.find(
-					(i) =>
-						i.itemId === target.itemId &&
-						(!target.questionId || target.questionId === i.questionId) &&
-						(!target.occurrenceId || target.occurrenceId === i.occurrenceId) &&
-						(!target.revision || target.revision === i.revision),
-				) ?? null
-			);
+			const matches = (i: CockpitItem) =>
+				i.itemId === target.itemId &&
+				(!target.questionId || target.questionId === i.questionId) &&
+				(!target.occurrenceId || target.occurrenceId === i.occurrenceId) &&
+				(!target.revision || target.revision === i.revision);
+			const snapshot = await get();
+			const item = snapshot.items.find((i) => i.itemId === target.itemId);
+			if (!item) return null;
+			if (matches(item)) return item;
+			if (!target.revision || !["decision", "deployment", "handback", "conflict"].includes(item.source)) return null;
+			const historical = (await load(target)).items.find(matches);
+			if (!historical) return null;
+			if (historical.sourceRef.candidate) {
+				const matches = [
+					historical,
+					...snapshot.items
+						.filter(
+							(i) => i.itemId !== historical.itemId && i.sourceRef.candidate === historical.sourceRef.candidate,
+						)
+						.map((i) => ({ ...i, related: undefined })),
+				];
+				linkRelated(matches);
+			}
+			return historical;
 		},
 	};
+}
+
+// 只连到同一个带版本的决定，或同一任务代际下的同一候选、部署。标题和文字相似都不算关系。
+function linkRelated(items: CockpitItem[]) {
+	const decisions = new Map(items.filter((i) => i.source === "decision").map((i) => [i.sourceRef.version, i]));
+	const groups = new Map<string, CockpitItem[]>();
+	const verifications = new Map(
+		items
+			.filter((i) => i.source === "verification" && i.taskCreatedAt !== null)
+			.map((i) => [identity(i.workspaceId, i.taskId, i.taskCreatedAt, i.sourceRef.deploymentId), i]),
+	);
+	function link(a: CockpitItem, b: CockpitItem, relation: string) {
+		if (a === b || a.related?.some((r) => r.itemId === b.itemId) || (a.related?.length ?? 0) >= 4) return;
+		a.related ??= [];
+		a.related.push({ itemId: b.itemId, href: b.href, headline: b.headline.slice(0, 120), relation });
+	}
+	for (const item of items) {
+		if (item.source === "patrol" || item.source === "conflict") {
+			for (const ref of item.sourceRef.decisionReferences ?? []) {
+				const d = decisions.get(ref);
+				if (d?.sourceRef.instanceId && d.sourceRef.instanceId === item.sourceRef.instanceId) {
+					link(item, d, `依据 ${ref}`);
+					link(d, item, "引用本版决定");
+				}
+			}
+		}
+		if (!["verification", "handback", "deployment"].includes(item.source) || item.taskCreatedAt === null) continue;
+		if (item.source === "verification" && item.sourceRef.continuedTo) {
+			const next = verifications.get(
+				identity(item.workspaceId, item.taskId, item.taskCreatedAt, item.sourceRef.continuedTo),
+			);
+			if (next) {
+				link(item, next, "核验延续至");
+				link(next, item, "核验延续自");
+			}
+		}
+		const commit = item.sourceRef.candidate;
+		if (!commit || !item.sourceRef.instanceId) continue;
+		const key = identity(item.sourceRef.instanceId, item.workspaceId, item.taskId, item.taskCreatedAt, commit);
+		const group = groups.get(key) ?? [];
+		for (const other of group) {
+			if (other.source === item.source) continue;
+			const sameDeployment = other.source !== "handback" && item.source !== "handback";
+			if (sameDeployment && other.sourceRef.deploymentId !== item.sourceRef.deploymentId) continue;
+			const reason = sameDeployment ? "同次部署" : "同一候选";
+			link(item, other, reason);
+			link(other, item, reason);
+		}
+		if (group.length < 8) group.push(item);
+		groups.set(key, group);
+	}
 }

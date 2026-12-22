@@ -177,6 +177,16 @@ function Answers({
 	);
 }
 
+function commentLink(item: CockpitItem, comment: CockpitItem["comments"][number]) {
+	const params = new URLSearchParams({ view: "cockpit", rev: comment.revision });
+	if (item.conflictId) params.set("conflict", item.conflictId);
+	else {
+		params.set("item", item.itemId);
+		params.set("occ", comment.occurrenceId ?? item.occurrenceId);
+	}
+	if (comment.partId) params.set("part", comment.partId);
+	return `${location.pathname}?${params}`;
+}
 const answerWarning = "这次回答已记下，但不能作为原话证据";
 const commentWarning = "这条评论已记下，但不能作为原话证据";
 function receiptNotice(receipt: CockpitReceipt, item: CockpitItem) {
@@ -200,12 +210,20 @@ function receiptNotice(receipt: CockpitReceipt, item: CockpitItem) {
 }
 
 export function CockpitActions({
+	move,
 	readonly,
 	item,
 	onChange,
 	part,
+	point,
 	closePart,
-}: ItemProps & { readonly: boolean; part: string | null; closePart: () => void }) {
+}: ItemProps & {
+	move: (href: string) => void;
+	readonly: boolean;
+	part: string | null;
+	point?: { x: number; y: number };
+	closePart: () => void;
+}) {
 	const [mode, setMode] = useState<"hold" | "comment" | null>(null);
 	const [text, setText] = useState("");
 	const [time, setTime] = useState("");
@@ -237,7 +255,8 @@ export function CockpitActions({
 	}, [storageKey, item.itemId]);
 	const checking = useRef(false);
 	const capabilities = item.capabilities ?? [];
-	const selectedPart = item.evidence.find((e) => e.partId === part);
+	const [reply, setReply] = useState<CockpitItem["comments"][number]>();
+	const selectedPart = item.evidence.find((e) => e.partId === (reply?.partId ?? part));
 	const disabled = readonly || busy || !!pending;
 	const body = {
 		itemId: item.itemId,
@@ -254,6 +273,7 @@ export function CockpitActions({
 	function finish(receipt: CockpitReceipt) {
 		clear();
 		setMode(null);
+		setReply(undefined);
 		closePart();
 		setText("");
 		setNotice(receipt);
@@ -384,6 +404,15 @@ export function CockpitActions({
 						{held ? "改时间" : "留中"}
 					</Button>
 				)}
+				{capabilities.includes("acceptAsIs") && (
+					<Button
+						className="min-h-11"
+						disabled={disabled}
+						onClick={() => void submit({ ...body, requestId: crypto.randomUUID(), kind: "acceptAsIs" })}
+					>
+						就这样 · 本版不再提醒
+					</Button>
+				)}
 				{capabilities.includes("comment") && (
 					<Button
 						className="min-h-11"
@@ -404,11 +433,49 @@ export function CockpitActions({
 			{item.comments?.map((c) => (
 				<div key={c.recordId} className="rounded-lg bg-surface-2 p-3">
 					<p className="mb-1 text-xs text-text-secondary">
-						{c.revision !== item.revision ? "旧版 · " : ""}
-						{c.partId ? (item.evidence.find((e) => e.partId === c.partId)?.label ?? "原位置不可用") : "整件事"} ·
-						仅本机
+						{c.revision !== item.revision && c.occurrenceId ? (
+							<a
+								className="underline"
+								href={commentLink(item, c)}
+								onClick={(event) => {
+									if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+									event.preventDefault();
+									move(commentLink(item, c));
+								}}
+							>
+								旧版 ·{" "}
+							</a>
+						) : null}
+						{c.seenStatus && c.seenStatus !== item.sourceStatus ? `当时${c.seenStatus} · ` : null}
+						{c.point && `图中 ${Math.round(c.point.x * 100)}%, ${Math.round(c.point.y * 100)}% · `}
+						{c.partId && c.revision !== item.revision
+							? "原件位置"
+							: c.partId
+								? (item.evidence.find((e) => e.partId === c.partId)?.label ?? "原位置不可用")
+								: "整件事"}{" "}
+						· 仅本机
 					</p>
+					{c.parentId && (
+						<blockquote className="mb-1 line-clamp-2 border-l border-border-bright pl-2 text-xs text-text-secondary">
+							回复 · {item.comments.find((x) => x.recordId === c.parentId)?.text ?? "原评论不可用"}
+						</blockquote>
+					)}
 					<p className="whitespace-pre-wrap">{c.text}</p>
+					{c.revision === item.revision &&
+						c.occurrenceId === item.occurrenceId &&
+						capabilities.includes("comment") && (
+							<Button
+								size="sm"
+								variant="ghost"
+								disabled={disabled}
+								onClick={() => {
+									setReply(c);
+									setMode("comment");
+								}}
+							>
+								回复
+							</Button>
+						)}
 					{c.missingInstanceId && <p className="text-xs text-status-orange">{commentWarning}</p>}
 				</div>
 			))}
@@ -417,6 +484,7 @@ export function CockpitActions({
 				onOpenChange={(open) => {
 					if (!open && !busy) {
 						setMode(null);
+						setReply(undefined);
 						closePart();
 					}
 				}}
@@ -424,7 +492,9 @@ export function CockpitActions({
 			>
 				<DialogHeader title={editing === "hold" ? "什么时候再看？" : `评论 · ${selectedPart?.label ?? "整件事"}`} />
 				<DialogBody className="space-y-4">
-					<p className="line-clamp-3 text-sm text-text-secondary">{selectedPart?.text ?? item.headline}</p>
+					<p className="line-clamp-3 text-sm text-text-secondary">
+						{reply?.text ?? selectedPart?.text ?? item.headline}
+					</p>
 					{editing === "hold" ? (
 						<>
 							<input
@@ -455,6 +525,11 @@ export function CockpitActions({
 						</>
 					) : (
 						<>
+							{point && (
+								<p>
+									标在图中 {Math.round(point.x * 100)}%, {Math.round(point.y * 100)}%
+								</p>
+							)}
 							<textarea
 								aria-label="评论内容"
 								className="w-full rounded border border-border-bright bg-surface-0 p-3 text-base"
@@ -472,7 +547,10 @@ export function CockpitActions({
 										kind: "comment",
 										requestId: crypto.randomUUID(),
 										text,
-										partId: part ?? undefined,
+										partId: reply?.partId ?? part ?? undefined,
+										parentId: reply?.recordId,
+										historical: item.historical ? true : undefined,
+										point,
 									})
 								}
 							>

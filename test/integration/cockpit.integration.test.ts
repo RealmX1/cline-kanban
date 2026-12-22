@@ -29,8 +29,9 @@ import {
 	recordAgentRaisedPendingUserDecision,
 } from "../../src/state/agent-raised-pending-user-decision-store";
 import { getWorkspaceDirectoryPath, saveWorkspaceState } from "../../src/state/workspace-state";
-import { type RuntimeTrpcContext, runtimeAppRouter } from "../../src/trpc/app-router";
+import { runtimeAppRouter } from "../../src/trpc/app-router";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
+import { browser } from "./cockpit-browser-fixture";
 import { type RegisterIsolatedWorkspace, withIsolatedWorkspaceHome } from "./isolated-workspace-home-fixture";
 
 function notice() {
@@ -220,24 +221,6 @@ async function setupQuestion(register: RegisterIsolatedWorkspace, grouped = fals
 			}).answerPendingUserDecision({ ...body, workspaceId: id }),
 	);
 	return { workspaceId, service, countDeliveries: () => deliveries };
-}
-function browser(service: ReturnType<typeof createCockpitService>) {
-	const context = {
-		requestedWorkspaceId: null,
-		workspaceScope: null,
-		peerKanbanInstanceAccessorPrincipal: null,
-		kanbanRequestOriginActorEvidence: {
-			decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
-			webUiPageLoadRequestOriginNonceVerificationStatus: "verified",
-		},
-		hasBrowserRequestOriginHeaders: true,
-		hasTrustedBrowserOriginForQuotaControlPlane: true,
-		webUiPageLoadRequestOriginNonceBrowserSessionBound: true,
-		hasVerifiedBrowserUiSessionCookie: true,
-		cockpit: service,
-		cockpitSessionId: "browser",
-	} as unknown as RuntimeTrpcContext;
-	return { context, client: runtimeAppRouter.createCaller(context).cockpit };
 }
 describe.sequential("驾驶舱处理与本人证据", () => {
 	it("拒绝非本人、带项目头的访问与批量操作", async () => {

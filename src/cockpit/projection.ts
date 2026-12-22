@@ -10,7 +10,7 @@ import {
 	resolveAgentRaisedPendingUserDecisionOrderedQuestions,
 } from "../state/agent-raised-pending-user-decision-store";
 
-function base(
+export function base(
 	source: CockpitItem["source"],
 	instanceId: string | null,
 	sourceId: string,
@@ -88,6 +88,8 @@ export function row(item: CockpitItem): CockpitRow {
 		taskCreatedAt,
 		conversationSessionId,
 		missingInstanceId: item.missingInstanceId,
+		conflictId: item.conflictId,
+		eventAt: item.eventAt,
 		headline: headline.slice(0, 160),
 		waitingOn,
 		deliveryOutcome,

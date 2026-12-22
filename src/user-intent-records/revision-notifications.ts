@@ -66,7 +66,7 @@ const observedRecordSchema = z.object({
 	detail: z.string(),
 });
 
-const notificationRecordSchema = z.discriminatedUnion("recordType", [
+export const notificationRecordSchema = z.discriminatedUnion("recordType", [
 	createdRecordSchema,
 	sendAttemptRecordSchema,
 	observedRecordSchema,

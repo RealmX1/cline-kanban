@@ -1,6 +1,15 @@
 import { z } from "zod";
 
-export const cockpitSectionSchema = z.enum(["pending", "held", "notice", "handled", "review"]);
+export const cockpitSectionSchema = z.enum([
+	"pending",
+	"held",
+	"notice",
+	"handled",
+	"review",
+	"decisions",
+	"materials",
+	"conflicts",
+]);
 export const cockpitDeliverySchema = z.enum(["not_applicable", "pending", "delivered", "not_delivered", "unknown"]);
 export type CockpitDelivery = z.infer<typeof cockpitDeliverySchema>;
 const key = z.string().min(1).max(160);
@@ -24,11 +33,23 @@ export const cockpitRowSchema = z.object({
 	// 只看这次提交时的本人证据，不能根据当前实例的身份消除提示。
 	missingInstanceId: z.literal(true).optional(),
 	itemId: key,
+	conflictId: key.optional(),
+	eventAt: z.number().optional(),
 	occurrenceId: key,
 	revision: key,
 	handlingVersion: key,
 	section: cockpitSectionSchema,
-	source: z.enum(["native", "monitor", "review"]),
+	source: z.enum([
+		"native",
+		"monitor",
+		"review",
+		"decision",
+		"patrol",
+		"handback",
+		"deployment",
+		"verification",
+		"conflict",
+	]),
 	workspaceId: z.string().nullable(),
 	taskId: z.string().nullable(),
 	taskCreatedAt: z.number().nullable(),
@@ -49,6 +70,7 @@ export const cockpitHealthSchema = z.object({
 });
 export type CockpitHealth = z.infer<typeof cockpitHealthSchema>;
 export const cockpitSummarySchema = z.object({
+	unacknowledgedConflicts: z.number().optional(),
 	version: key,
 	counts: z.object({
 		pending: z.number(),
@@ -56,6 +78,9 @@ export const cockpitSummarySchema = z.object({
 		notice: z.number(),
 		handled: z.number(),
 		review: z.number(),
+		decisions: z.number(),
+		materials: z.number(),
+		conflicts: z.number(),
 	}),
 	complete: z.boolean(),
 });
@@ -71,6 +96,7 @@ export const cockpitListSchema = cockpitSummarySchema.extend({
 });
 export type CockpitList = z.infer<typeof cockpitListSchema>;
 
+const point = z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) }).strict();
 const operation = z.object({
 	requestId: z.string().uuid(),
 	itemId: key,
@@ -94,6 +120,7 @@ export const cockpitHandleSchema = z.discriminatedUnion("kind", [
 		.strict(),
 	revisit.extend({ kind: z.literal("hold") }).strict(),
 	revisit.extend({ kind: z.literal("reschedule") }).strict(),
+	operation.extend({ kind: z.literal("acceptAsIs") }).strict(),
 	operation.extend({ kind: z.literal("resume") }).strict(),
 	operation.extend({ kind: z.literal("cancelUnreceived") }).strict(),
 	operation
@@ -103,6 +130,8 @@ export const cockpitHandleSchema = z.discriminatedUnion("kind", [
 			text: z.string().min(1).max(12000),
 			partId: key.optional(),
 			parentId: key.optional(),
+			point: point.optional(),
+			historical: z.literal(true).optional(),
 		})
 		.strict(),
 ]);
@@ -116,9 +145,10 @@ export const cockpitReceiptSchema = z.object({
 	occurrenceId: key,
 	revision: key,
 	handlingVersion: key,
-	kind: z.enum(["answer", "comment", "hold", "reschedule", "resume", "cancelUnreceived"]),
+	kind: z.enum(["answer", "comment", "hold", "reschedule", "resume", "acceptAsIs", "cancelUnreceived"]),
 	channel: z.enum(["cockpit", "conversation"]),
 	recordedAt: z.number(),
+	seenStatus: z.string().optional(),
 	result: z.enum(["recorded", "superseded", "cancelled"]),
 	deliveryOutcome: cockpitDeliverySchema,
 });
@@ -144,6 +174,9 @@ export const cockpitCommentSchema = z.object({
 	recordId: key,
 	partId: key.nullable(),
 	parentId: key.nullable(),
+	point: point.optional(),
+	occurrenceId: key.optional(),
+	seenStatus: z.string().optional(),
 	text: z.string(),
 	recordedAt: z.number(),
 	revision: key,
@@ -155,3 +188,102 @@ export const cockpitDraftSchema = cockpitTargetSchema
 	})
 	.strict();
 export type CockpitDraft = z.infer<typeof cockpitDraftSchema>;
+
+// 原件只能从生产方登记的不可变引用读取。客户端不提供文件名、命令或 URL。
+const refId = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,159}$/);
+const timestamp = z.number().int().nonnegative().max(8640000000000000);
+const scope = z.object({ workspaceId: refId, taskId: refId, taskCreatedAt: timestamp }).strict();
+const revisionFields = { operationId: refId, expectedRevision: key.nullable(), instanceId: refId };
+const materialPart = z
+	.object({
+		partId: refId,
+		label: z.string().min(1).max(64),
+		text: z.string().min(1).max(2000),
+		original: z
+			.object({
+				kind: z.enum(["text", "png"]),
+				sourceId: refId,
+				version: refId,
+				sha256: z.string().regex(/^[a-f0-9]{64}$/),
+			})
+			.strict()
+			.optional(),
+	})
+	.strict();
+export const cockpitMaterialSchema = z
+	.object({
+		...revisionFields,
+		...scope.shape,
+		producer: z.enum(["handback", "deployment"]),
+		candidate: z.string().regex(/^[a-f0-9]{40}$/),
+		deploymentId: z.string().uuid().optional(),
+		receiptId: refId,
+		eventAt: timestamp,
+		state: z.enum(["candidate", "confirmed", "revoked"]),
+		conclusion: z.string().min(1).max(400),
+		risks: z.array(z.string().min(1).max(300)).max(10),
+		untested: z.array(z.string().min(1).max(300)).max(10),
+		parts: z.array(materialPart).min(1).max(32),
+	})
+	.strict()
+	.refine(
+		(m) =>
+			(m.producer === "deployment") === !!m.deploymentId &&
+			new Set(m.parts.map((p) => p.partId)).size === m.parts.length,
+	);
+export type CockpitMaterial = z.infer<typeof cockpitMaterialSchema>;
+export const cockpitConflictSchema = z
+	.object({
+		...revisionFields,
+		conflictId: refId,
+		branch: refId,
+		decisionReference: z.string().regex(/^D-[a-z0-9]{4}@[1-9]\d*$/),
+		quoteIndex: z.number().int().nonnegative(),
+		from: timestamp,
+		to: timestamp,
+		timeZone: key.refine((zone) => {
+			try {
+				new Intl.DateTimeFormat("zh-CN", { timeZone: zone });
+				return true;
+			} catch {
+				return false;
+			}
+		}),
+		basis: z.string().min(1).max(400),
+		category: z.enum(["assignment", "direction"]),
+		judgment: z.string().min(1).max(400),
+		reason: z.string().min(1).max(1000),
+		confidence: z.enum(["确定", "多半", "拿不准"]),
+		correction: z.string().min(1).max(400).optional(),
+		delegations: z
+			.array(scope.extend({ sourceId: refId, version: refId }).strict())
+			.min(1)
+			.max(200),
+	})
+	.strict()
+	.refine((c) => c.from < c.to && (c.category !== "assignment" || !!c.correction));
+export type CockpitConflict = z.infer<typeof cockpitConflictSchema>;
+export const cockpitConflictTargetSchema = z
+	.object({ conflictId: refId, revision: key.optional(), partId: key.optional() })
+	.strict();
+export type CockpitConflictTarget = z.infer<typeof cockpitConflictTargetSchema>;
+export const cockpitRegistrationSchema = z.object({
+	itemId: key,
+	occurrenceId: key,
+	revision: key,
+	conflictId: refId.optional(),
+});
+export type CockpitRegistration = z.infer<typeof cockpitRegistrationSchema>;
+export const cockpitOriginalRequestSchema = z
+	.object({ itemId: key, occurrenceId: key, revision: key, partId: key })
+	.strict();
+export type CockpitOriginalRequest = z.infer<typeof cockpitOriginalRequestSchema>;
+export const cockpitOriginalSchema = z.discriminatedUnion("kind", [
+	z.object({ kind: z.literal("text"), text: z.string() }),
+	z.object({ kind: z.literal("png"), base64: z.string() }),
+	z.object({
+		kind: z.literal("unavailable"),
+		reason: z.enum(["unconnected", "missing", "expired", "forbidden", "unavailable"]),
+	}),
+]);
+export type CockpitOriginal = z.infer<typeof cockpitOriginalSchema>;

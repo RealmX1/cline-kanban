@@ -25,9 +25,29 @@ import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { CockpitActions } from "./actions";
 import { cockpitClient } from "./entry";
+import { Context, type Mark, Original } from "./evidence";
 
-const sections = { pending: "等你决定", held: "留中", notice: "告知", handled: "已处理", review: "待核对" };
-const sources = { native: "任务提问", monitor: "监控", review: "Review" };
+const sections = {
+	pending: "等你决定",
+	held: "留中",
+	notice: "告知",
+	handled: "已处理",
+	review: "待核对",
+	decisions: "决定",
+	materials: "核验材料",
+	conflicts: "已知矛盾",
+};
+const sources = {
+	native: "任务提问",
+	monitor: "监控",
+	review: "Review",
+	decision: "决定",
+	patrol: "巡查",
+	handback: "交回",
+	deployment: "部署",
+	verification: "部署核验",
+	conflict: "已知矛盾",
+};
 const delivery = {
 	not_applicable: "",
 	pending: "待送",
@@ -37,8 +57,11 @@ const delivery = {
 };
 const health = { ok: "可读", partial: "部分可读", uninitialized: "尚未初始化", unavailable: "暂不可读" };
 
-function initialTarget(): CockpitTarget | null {
+type Target = CockpitTarget & { conflictId?: string };
+function initialTarget(): Target | null {
 	const p = new URLSearchParams(location.search);
+	if (p.has("conflict"))
+		return { itemId: "", conflictId: p.get("conflict") ?? "", revision: p.get("rev") ?? undefined };
 	return p.has("item")
 		? {
 				questionId: p.get("question") ?? undefined,
@@ -49,6 +72,21 @@ function initialTarget(): CockpitTarget | null {
 		: null;
 }
 
+function EvidenceText({ text }: { text: string }) {
+	return (
+		<span className="whitespace-pre-wrap">
+			{text.split(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/g).map((part, index) =>
+				index % 2 && Number.isFinite(Date.parse(part)) ? (
+					<time key={`${index}-${part}`} title={part} dateTime={part}>
+						{new Date(part).toLocaleString("zh-CN", { hour12: false })}
+					</time>
+				) : (
+					part
+				),
+			)}
+		</span>
+	);
+}
 function detailsLink(row: CockpitRow, partId?: string) {
 	const url = new URL(row.href, location.origin);
 	if (partId) url.searchParams.set("part", partId);
@@ -69,8 +107,18 @@ function Delivery({ row }: { row: CockpitRow }) {
 		</span>
 	) : null;
 }
-function Detail({ item, onChange, readonly }: { item: CockpitItem; onChange: () => void; readonly: boolean }) {
-	const [commentPart, setCommentPart] = useState<string | null>(null);
+function Detail({
+	item,
+	onChange,
+	readonly,
+	move,
+}: {
+	move: (href: string) => void;
+	item: CockpitItem;
+	onChange: () => void;
+	readonly: boolean;
+}) {
+	const [mark, setMark] = useState<Mark | null>(null);
 	const part = new URLSearchParams(location.search).get("part");
 	useEffect(() => {
 		if (part) document.getElementById(`part-${part}`)?.focus();
@@ -81,10 +129,33 @@ function Detail({ item, onChange, readonly }: { item: CockpitItem; onChange: () 
 				<span className="rounded bg-status-blue/10 px-2 py-1 font-medium text-status-blue">
 					{item.waitingOn && item.section === "pending" ? `在等${item.waitingOn}` : sections[item.section]}
 				</span>
-				<span>{[sources[item.source], item.workspaceId, item.taskId].filter(Boolean).join(" · ")}</span>
+				<span>
+					{[
+						sources[item.source] === sections[item.section] ? null : sources[item.source],
+						item.workspaceId,
+						item.taskId,
+					]
+						.filter(Boolean)
+						.join(" · ")}
+				</span>
 				<Delivery row={item} />
 			</div>
 			<h1 className="whitespace-pre-wrap text-lg font-semibold leading-snug md:text-2xl">{item.headline}</h1>
+			{item.historical && (
+				<div className="flex items-center gap-2 text-xs text-text-secondary">
+					<span>
+						{item.capabilities.includes("comment") ? "历史修订" : "只读"} · {item.sourceStatus}
+					</span>
+					{(item.currentRevision || item.source === "decision") && (
+						<Button
+							size="sm"
+							onClick={() => move(`${location.pathname}?view=cockpit&item=${encodeURIComponent(item.itemId)}`)}
+						>
+							查看当前版本
+						</Button>
+					)}
+				</div>
+			)}
 			{item.question && item.question !== item.headline && <p className="whitespace-pre-wrap">{item.question}</p>}
 			{!item.capabilities.includes("answer") &&
 				item.orderedQuestions.map((q) => (
@@ -132,14 +203,36 @@ function Detail({ item, onChange, readonly }: { item: CockpitItem; onChange: () 
 						>
 							{e.label}
 						</a>
-						<div className="flex gap-2 items-start justify-between">
-							<span className="whitespace-pre-wrap">{e.text}</span>
+						<div className="flex min-w-0 gap-2 items-start justify-between">
+							<div className="min-w-0 flex-1">
+								{[
+									"observations",
+									"when",
+									"_receipt",
+									"deployment",
+									"asked",
+									"withdrawal",
+									"notification",
+								].includes(e.partId) ? (
+									<EvidenceText text={e.text} />
+								) : (
+									<span className="whitespace-pre-wrap">{e.text}</span>
+								)}
+								{e.originalKind && (
+									<Original
+										item={item}
+										partId={e.partId}
+										mark={!readonly && item.capabilities.includes("comment") ? setMark : undefined}
+									/>
+								)}
+							</div>
 							{item.capabilities.includes("comment") && (
 								<Button
 									size="sm"
 									variant="ghost"
 									aria-label={`评论${e.label}`}
-									onClick={() => setCommentPart(e.partId)}
+									disabled={readonly}
+									onClick={() => setMark({ partId: e.partId })}
 									icon={<MessageCircle size={16} />}
 								/>
 							)}
@@ -148,6 +241,7 @@ function Detail({ item, onChange, readonly }: { item: CockpitItem; onChange: () 
 				))}
 				{!item.evidence.length && <p className="p-3 text-text-secondary">暂未取得核验材料</p>}
 			</section>
+			<Context item={item} move={move} />
 			{item.nextStep && (
 				<p className="leading-relaxed">
 					{item.section === "notice" ? "告知 · 无需回答　" : ""}
@@ -160,11 +254,13 @@ function Detail({ item, onChange, readonly }: { item: CockpitItem; onChange: () 
 				</p>
 			)}
 			<CockpitActions
+				move={move}
 				readonly={readonly}
 				item={item}
 				onChange={onChange}
-				part={commentPart}
-				closePart={() => setCommentPart(null)}
+				part={mark?.partId ?? null}
+				point={mark?.point}
+				closePart={() => setMark(null)}
 			/>
 			<details className="text-xs leading-6 text-text-secondary">
 				<summary className="cursor-pointer">来源与时间</summary>
@@ -214,6 +310,7 @@ function RecentReceipts() {
 		reschedule: "改期",
 		comment: "评论",
 		cancelUnreceived: "取消",
+		acceptAsIs: "就这样",
 	};
 	return (
 		<details className="mt-3 border-t border-border py-3 text-sm">
@@ -237,9 +334,31 @@ function RecentReceipts() {
 	);
 }
 
+function sectionCount(page: CockpitList, section: CockpitList["section"], workspaceId?: string) {
+	const groups = {
+		decisions: ["决定"],
+		materials: ["交回与部署材料", "部署核验"],
+		conflicts: ["已知矛盾", "处理记录"],
+		pending: ["原生提问", "监控", "处理记录", "停止状态"],
+		notice: ["巡查", "监控"],
+		review: ["巡查", "Review", "原生提问", "监控", "处理记录", "停止状态"],
+		held: ["监控", "原生提问", "处理记录"],
+		handled: ["原生提问", "监控", "巡查"],
+	};
+	const sources = page.sources.filter(
+		(s) =>
+			(!workspaceId || !s.workspaceId || workspaceId === s.workspaceId) &&
+			(groups[section].includes(s.source) || s.source === "项目目录"),
+	);
+	const uncertain = sources.some((s) => s.status === "unavailable" || s.status === "partial");
+	const count = page.counts[section];
+	if (uncertain) return count ? `≥${count}` : "—";
+	if (!count && sources.length && sources.every((s) => s.status === "uninitialized")) return "—";
+	return count;
+}
 export function CockpitPage() {
 	const mobile = useIsMobile();
-	const [panel, setPanel] = useState<"sources" | "conflict" | "chat" | null>(null);
+	const [panel, setPanel] = useState<"sources" | "chat" | null>(null);
 	const [request, setRequest] = useState<CockpitRead>({});
 	const [page, setPage] = useState<CockpitList | null>(null);
 	const [target, setTarget] = useState(initialTarget);
@@ -306,35 +425,55 @@ export function CockpitPage() {
 		async function load() {
 			const manual = refresh !== lastRefresh.current;
 			const client = await cockpitClient(manual);
+			const part = new URLSearchParams(location.search).get("part") ?? undefined;
 			const next = await client.listItems.mutate({
 				...request,
 				around: target?.itemId && target.itemId.length <= 160 ? target.itemId : undefined,
 				refresh: manual,
 			});
-			const selected = target ?? (lastOnPage.current ? next.rows.at(-1) : next.rows[0]);
-			const detail =
-				selected?.itemId &&
-				[selected.itemId, selected.occurrenceId, selected.revision, target?.questionId].every(
-					(id) => id === undefined || (id.length > 0 && id.length <= 160),
-				)
-					? await client.getItem.mutate({
-							itemId: selected.itemId,
-							questionId: target?.questionId,
-							occurrenceId: selected.occurrenceId,
-							revision: selected.revision,
+			const conflict =
+				target?.conflictId !== undefined &&
+				/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,159}$/.test(target.conflictId) &&
+				(!target.revision || target.revision.length <= 160) &&
+				(!part || part.length <= 160)
+					? await client.getConflict.mutate({
+							conflictId: target.conflictId,
+							revision: target.revision,
+							partId: part,
 						})
 					: null;
+			const selected = target ?? (lastOnPage.current ? next.rows.at(-1) : next.rows[0]);
+			const detail =
+				target?.conflictId !== undefined
+					? conflict
+					: selected?.itemId &&
+							[selected.itemId, selected.occurrenceId, selected.revision, target?.questionId].every(
+								(id) => id === undefined || (id.length > 0 && id.length <= 160),
+							)
+						? await client.getItem.mutate({
+								itemId: selected.itemId,
+								questionId: target?.questionId,
+								occurrenceId: selected.occurrenceId,
+								revision: selected.revision,
+							})
+						: null;
 			if (!current) return;
 			lastOnPage.current = false;
 			lastRefresh.current = refresh;
 			setOffline(false);
 			retry.current = 1000;
-			if (!target && detail)
-				setTarget({ itemId: detail.itemId, occurrenceId: detail.occurrenceId, revision: detail.revision });
+			if ((!target?.itemId || !target.revision) && detail)
+				setTarget({
+					itemId: detail.itemId,
+					occurrenceId: detail.occurrenceId,
+					revision: detail.revision,
+					conflictId: detail.conflictId,
+				});
 			setPage(next);
-			setItem((previous) => detail ?? (previous && previous.itemId === target?.itemId ? previous : null));
+			setItem(detail);
 			setError(selected && !detail ? "原位置不可用，事项可能已经更新。" : "");
-			if ((!target || !target.revision) && detail) history.replaceState(history.state, "", detailsLink(detail));
+			if ((!target || !target.revision) && detail)
+				history.replaceState(history.state, "", detailsLink(detail, part));
 			if (target && detail && detail.section !== next.section)
 				setRequest({ section: detail.section, workspaceId: request.workspaceId });
 		}
@@ -356,12 +495,38 @@ export function CockpitPage() {
 			current = false;
 		};
 	}, [request, target, refresh, change]);
-	const select = (r: CockpitRow) => {
+	const move = (href: string) => {
 		setShowList(false);
 		setItem(null);
-		history.replaceState(history.state, "", detailsLink(r));
-		setTarget({ itemId: r.itemId, occurrenceId: r.occurrenceId, revision: r.revision });
+		history.replaceState(history.state, "", href);
+		setTarget(initialTarget());
 	};
+	const select = (r: CockpitRow) => move(detailsLink(r));
+	function latest() {
+		if (!target) return;
+		const p = new URLSearchParams({ view: "cockpit" });
+		if (target.conflictId) p.set("conflict", target.conflictId);
+		else p.set("item", target.itemId);
+		move(`${location.pathname}?${p}`);
+	}
+	const conflictState = page?.sources?.find((s) => s.source === "已知矛盾")?.status;
+	const conflictEmpty =
+		conflictState === "ok"
+			? "暂无有依据的矛盾"
+			: conflictState === "uninitialized"
+				? "已知矛盾尚未接入"
+				: "已知矛盾暂不可读";
+	const status = (name: string) => page?.sources?.find((s) => s.source === name)?.status;
+	const emptySource =
+		page?.section === "decisions" && status("决定") === "unavailable"
+			? "决定暂不可读"
+			: page?.section === "decisions" && status("决定") === "uninitialized"
+				? "尚未登记决定"
+				: page?.section === "materials" && [status("部署核验"), status("交回与部署材料")].includes("unavailable")
+					? "核验材料暂不可完整读取"
+					: page?.section === "materials" && status("交回与部署材料") === "uninitialized"
+						? "材料生产方尚未接入，当前范围暂无部署核验记录"
+						: null;
 	const rows = page?.rows ?? [];
 	const index = rows.findIndex((r) => r.itemId === item?.itemId);
 	const navigate = (delta: number) => {
@@ -376,7 +541,12 @@ export function CockpitPage() {
 		history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
 		setTarget(null);
 		setItem(null);
-		setRequest({ section, offset, version: page?.version, workspaceId: request.workspaceId });
+		setRequest({
+			section,
+			offset,
+			version: page?.version,
+			workspaceId: request.workspaceId,
+		});
 	};
 	return (
 		<div className="flex h-dvh flex-col bg-surface-0 text-text-primary">
@@ -398,10 +568,24 @@ export function CockpitPage() {
 					<ArrowLeft size={18} />
 				</a>
 				<Compass size={19} className="hidden text-status-blue md:block" />
-				<strong className="text-sm">驾驶舱</strong>
+				<strong className="text-sm max-[350px]:hidden">驾驶舱</strong>
 				<span className="flex-1" />
-				<Button variant="ghost" size="sm" onClick={() => setPanel("conflict")} icon={<TriangleAlert size={15} />}>
+				<Button
+					variant="ghost"
+					size="sm"
+					className={cn("min-h-11", !!page?.unacknowledgedConflicts && "text-status-orange")}
+					onClick={() => {
+						openSection("conflicts");
+						setShowList(false);
+					}}
+					icon={<TriangleAlert size={15} />}
+				>
 					已知矛盾
+					{page?.counts?.conflicts
+						? ` · ${page.counts.conflicts}`
+						: conflictState === "unavailable" || conflictState === "partial"
+							? " · 待核对"
+							: ""}
 				</Button>
 				<Button
 					variant="ghost"
@@ -506,7 +690,9 @@ export function CockpitPage() {
 											className="flex min-h-11 w-full items-center justify-between px-3 text-sm font-semibold hover:bg-surface-2"
 										>
 											<span>{sections[section]}</span>
-											<span className="text-text-secondary">{page.counts[section]}</span>
+											<span className="text-text-secondary">
+												{sectionCount(page, section, request.workspaceId)}
+											</span>
 										</button>
 										{section === page.section &&
 											rows.map((r) => (
@@ -553,8 +739,8 @@ export function CockpitPage() {
 							{error && !item ? (
 								<div className="p-6 text-sm" role="alert">
 									{error}{" "}
-									{!offline && (target?.revision || target?.occurrenceId) && (
-										<Button onClick={() => setTarget({ itemId: target.itemId })}>查看当前版本</Button>
+									{!offline && (target?.revision || target?.occurrenceId || target?.conflictId) && (
+										<Button onClick={latest}>查看当前版本</Button>
 									)}{" "}
 									<Button
 										onClick={() => {
@@ -567,22 +753,12 @@ export function CockpitPage() {
 								</div>
 							) : item ? (
 								<>
-									{error && !offline && (
-										<div className="p-3 text-status-orange" role="alert">
-											{error}
-											<Button
-												onClick={() => {
-													if (target) {
-														setItem(null);
-														setTarget({ itemId: target.itemId });
-													}
-												}}
-											>
-												查看当前版本
-											</Button>
-										</div>
-									)}
-									<Detail item={item} readonly={offline || !!error} onChange={() => setChange((n) => n + 1)} />
+									<Detail
+										item={item}
+										move={move}
+										readonly={offline || !!error}
+										onChange={() => setChange((n) => n + 1)}
+									/>
 								</>
 							) : (
 								<div className="grid min-h-60 place-content-center justify-items-center gap-3 p-4 text-sm text-text-secondary">
@@ -590,11 +766,14 @@ export function CockpitPage() {
 									<p>
 										{busy
 											? "读取中…"
-											: page?.complete
-												? page.section === "pending"
-													? "当前没有等你决定的事"
-													: `暂无「${sections[page.section]}」事项`
-												: "已读取的来源中暂无此类事项"}
+											: page?.section === "conflicts"
+												? conflictEmpty
+												: (emptySource ??
+													(page?.complete
+														? page.section === "pending"
+															? "当前没有等你决定的事"
+															: `暂无「${sections[page.section]}」事项`
+														: "已读取的来源中暂无此类事项"))}
 									</p>
 								</div>
 							)}
@@ -612,7 +791,7 @@ export function CockpitPage() {
 				}}
 				contentAriaDescribedBy={undefined}
 			>
-				<DialogHeader title={panel === "sources" ? "数据来源" : panel === "conflict" ? "已知矛盾" : "对话"} />
+				<DialogHeader title={panel === "sources" ? "数据来源" : "对话"} />
 				<DialogBody>
 					{panel === "sources" ? (
 						<>
@@ -624,10 +803,8 @@ export function CockpitPage() {
 							))}
 							<RecentReceipts />
 						</>
-					) : panel === "chat" ? (
-						<Placeholder />
 					) : (
-						"尚未接入"
+						<Placeholder />
 					)}
 				</DialogBody>
 			</Dialog>

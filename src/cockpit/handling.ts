@@ -21,6 +21,7 @@ import type {
 	CockpitEvidence,
 	CockpitItem,
 	CockpitReceipt,
+	CockpitTarget,
 	RuntimeAnswerAgentRaisedPendingUserDecisionRequest,
 } from "../core/api-contract";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
@@ -34,8 +35,8 @@ import {
 	readAgentRaisedPendingUserDecisions,
 	saveAgentRaisedPendingUserDecisionAnswerDraft,
 } from "../state/agent-raised-pending-user-decision-store";
-
 import { identity, nativeItem } from "./projection";
+import { assertRegisteredRevision } from "./registry";
 
 export type AnswerNative = (
 	workspaceId: string,
@@ -58,12 +59,19 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 				missingInstanceId: actor.instanceId === null ? true : undefined,
 				recordId: receipt.recordId,
 				partId: action.partId ?? null,
+				point: action.point,
+				seenStatus: receipt.seenStatus,
+				occurrenceId: receipt.occurrenceId,
 				parentId: action.parentId ?? null,
 				text: action.text,
 				recordedAt: receipt.recordedAt,
 				revision: receipt.revision,
 			});
 		} else if (receipt.revision === item.revision && item.section !== "handled") {
+			if (action.kind === "acceptAsIs" && item.source === "conflict" && !item.historical) {
+				item.handling = "已标注「就这样」，本版不再提醒";
+				item.capabilities = item.capabilities.filter((c) => c !== "acceptAsIs");
+			}
 			item.handlingVersion = receipt.handlingVersion;
 			item.revisitAt = "revisitAt" in action ? action.revisitAt : null;
 		}
@@ -147,11 +155,19 @@ function validateSubmission(item: CockpitItem, action: Exclude<CockpitAction, { 
 	if (action.kind === "answer" && orderedAnswerValidationError(item.orderedQuestions, action.orderedQuestionAnswers))
 		conflict();
 	if (action.kind === "comment") {
+		if (!!action.historical !== !!item.historical) conflict();
 		if (
 			!action.text.trim() ||
+			(action.point && !item.evidence.some((e) => e.partId === action.partId && e.originalKind === "png")) ||
 			(action.partId && !item.evidence.some((e) => e.partId === action.partId)) ||
 			(action.parentId &&
-				!item.comments.some((c) => c.recordId === action.parentId && c.partId === (action.partId ?? null)))
+				!item.comments.some(
+					(c) =>
+						c.recordId === action.parentId &&
+						c.revision === item.revision &&
+						c.occurrenceId === item.occurrenceId &&
+						c.partId === (action.partId ?? null),
+				))
 		)
 			conflict();
 	}
@@ -165,9 +181,12 @@ async function submittingInstanceId() {
 	return (await readOrCreatePersistentKanbanInstanceIdentity().catch(() => null))?.persistentKanbanInstanceId ?? null;
 }
 
-export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, answerNative?: AnswerNative) {
-	async function current(id: string) {
-		const item = (await load()).items.find((i) => i.itemId === id);
+export function createHandling(
+	load: (target?: CockpitTarget) => Promise<{ items: CockpitItem[] }>,
+	answerNative?: AnswerNative,
+) {
+	async function current(id: string, revision?: string) {
+		const item = (await load(revision ? { itemId: id, revision } : undefined)).items.find((i) => i.itemId === id);
 		if (!item) conflict();
 		return item;
 	}
@@ -187,7 +206,14 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 		// 先按本人请求号查询，不依赖该事项仍出现在清单。锁只覆盖本机检查和提交，绝不覆盖恢复或投递。
 		await recoverHandlingRecords();
 		const before = lastExclusiveRequest(action.itemId);
-		const candidate = getRequest(action.requestId) ? null : await current(action.itemId);
+		const candidate = getRequest(action.requestId)
+			? null
+			: await current(
+					action.itemId,
+					action.kind === "cancelUnreceived" || (action.kind === "comment" && action.historical)
+						? action.expectedRevision
+						: undefined,
+				);
 
 		// 读取事项期间，另一次提交可能已经取得了同一请求号。重复请求只能使用原记录。
 		let instanceId: string | null = null;
@@ -235,6 +261,7 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 				return receipt;
 			}
 			const item = candidate ?? conflict();
+			assertRegisteredRevision(item);
 			if (action.kind !== "comment" && lastExclusiveRequest(action.itemId) !== before) conflict();
 			const recordedAt = Date.now();
 			if ("revisitAt" in action) {
@@ -257,6 +284,7 @@ export function createHandling(load: () => Promise<{ items: CockpitItem[] }>, an
 				channel: action.channel,
 				recordedAt,
 				result: "recorded",
+				seenStatus: item.source === "decision" ? item.sourceStatus : undefined,
 				deliveryOutcome: action.kind === "answer" ? "pending" : "not_applicable",
 			};
 			const evidence: CockpitEvidence = {

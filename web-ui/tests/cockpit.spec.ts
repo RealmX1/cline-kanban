@@ -101,7 +101,16 @@ async function isolated(page: Page, actions = false, missingInstanceId = false, 
 			const data =
 				procedure === "cockpit.listItems"
 					? {
-							counts: { pending: 1, held: 0, notice: 1, handled: 0, review: 0 },
+							counts: {
+								pending: 1,
+								held: 0,
+								notice: 1,
+								handled: 0,
+								review: 0,
+								decisions: 0,
+								materials: 0,
+								conflicts: 0,
+							},
 							section,
 							rows,
 							complete: true,
@@ -202,3 +211,210 @@ for (const missing of [false, true])
 		await expect(warning).toHaveCount(missing ? 1 : 0);
 		expect(calls.filter((c) => c === "cockpit.handleItem")).toHaveLength(1);
 	});
+
+test("手机核对原图、图上评论、前后对比和强关联", async ({ page }) => {
+	await page.setViewportSize({ width: 320, height: 640 });
+	let saved: Record<string, unknown> | undefined;
+	const figure = { partId: "paper", label: "试印", text: "核实纸张", originalKind: "png" };
+	const proof = {
+		...item,
+		section: "materials",
+		source: "handback",
+		headline: "校样已交回",
+		capabilities: ["comment"],
+		evidence: [figure],
+		comparison: { before: "蓝色", after: "绿色", beforeRevision: "r1", afterRevision: "r2" },
+		related: [{ itemId: notice.itemId, headline: "装帧核验", relation: "同一候选", href: notice.href }],
+	};
+	await page.routeWebSocket("**/*", () => {});
+	await page.route("**/api/**", async (route) => {
+		if (!route.request().url().includes("/api/trpc/")) {
+			await route.fulfill({ json: { required: false } });
+			return;
+		}
+		const req = readIsolatedRuntimeTrpcRequest(route);
+		const responses = req.calls.map(({ procedure, input }) => {
+			let data: unknown = { kanbanWebUiPageLoadIssuedRequestOriginNonce: "isolated" };
+			if (procedure === "cockpit.listItems")
+				data = {
+					section: "materials",
+					counts: {
+						materials: 1,
+						pending: 0,
+						conflicts: 0,
+						decisions: 0,
+						review: 0,
+						notice: 0,
+						held: 0,
+						handled: 0,
+					},
+					sources: [],
+					rows: [proof],
+					offset: 0,
+					nextOffset: null,
+					complete: true,
+				};
+			if (procedure === "cockpit.getItem") data = { ...proof, comments: saved ? [saved] : [] };
+			if (procedure === "cockpit.getEvidence")
+				data = {
+					kind: "png",
+					base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+				};
+			if (procedure === "cockpit.handleItem") {
+				saved = { ...input, revision: id, recordId: "sample" };
+				data = { ...saved, result: "recorded" };
+			}
+			return { result: { data } };
+		});
+		await fulfillIsolatedRuntimeTrpcRequest(route, req.isBatch, responses);
+	});
+	await page.goto(item.href);
+	await page.getByText("前后对比").click();
+	await expect(page.getByText("蓝色", { exact: true })).toBeVisible();
+	await expect(page.getByRole("link", { name: "装帧核验" })).toHaveAttribute("href", notice.href);
+	await page.getByRole("button", { name: "查看原件" }).click();
+	const image = page.getByRole("img", { name: "核验原图" });
+	await expect(image).toBeVisible();
+	await image.click();
+	await page.getByLabel("评论内容").fill("保留纸样");
+	await page.getByRole("button", { name: /保存评论/ }).click();
+	await expect(page.getByRole("dialog")).toHaveCount(0);
+	await expect(page.getByRole("article").getByText("保留纸样", { exact: true })).toBeVisible();
+	expect(saved).toMatchObject({
+		kind: "comment",
+		expectedRevision: id,
+		partId: "paper",
+		point: { x: expect.closeTo(0.5, 1), y: expect.closeTo(0.5, 1) },
+	});
+	expect(await page.locator("body").evaluate((e) => e.scrollWidth)).toBeLessThanOrEqual(320);
+});
+
+for (const [status, message] of [
+	["ok", "暂无有依据的矛盾"],
+	["unavailable", "已知矛盾暂不可读"],
+	["uninitialized", "已知矛盾尚未接入"],
+] as const) {
+	test(`已知矛盾 · ${message}`, async ({ page }) => {
+		await page.setViewportSize({ width: 320, height: 568 });
+		await isolated(page);
+		await page.route("**/api/trpc/**", async (route) => {
+			const req = readIsolatedRuntimeTrpcRequest(route);
+			if (!req.calls.every((call) => call.procedure === "cockpit.listItems")) return route.fallback();
+			await fulfillIsolatedRuntimeTrpcRequest(
+				route,
+				req.isBatch,
+				req.calls.map(({ input }) => ({
+					result: {
+						data: {
+							section: input.section ?? "pending",
+							counts: {
+								pending: 0,
+								conflicts: 0,
+								decisions: 0,
+								materials: 0,
+								review: 0,
+								notice: 0,
+								held: 0,
+								handled: 0,
+							},
+							rows: [],
+							offset: 0,
+							nextOffset: null,
+							complete: status !== "unavailable",
+							sources: [{ source: "已知矛盾", status }],
+						},
+					},
+				})),
+			);
+		});
+		await page.goto("/?view=cockpit");
+		await page.getByRole("button", { name: "已知矛盾", exact: true }).click();
+		await expect(page.getByText(message)).toBeVisible();
+		expect(await page.locator("body").evaluate((e) => e.scrollWidth)).toBeLessThanOrEqual(320);
+	});
+}
+
+test("从项目内的矛盾锚点核对历史版本并回到当前判断", async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await isolated(page);
+	const current = {
+		...item,
+		conflictId: "copies",
+		source: "conflict",
+		section: "conflicts",
+		headline: "新一版印数核对",
+		href: `/?view=cockpit&conflict=copies&rev=${id}`,
+		comparison: {
+			before: "一册",
+			after: "两册",
+			beforeRevision: "prior",
+			afterRevision: id,
+			previousHref: "/?view=cockpit&conflict=copies&rev=prior",
+		},
+	};
+	const previous = {
+		...current,
+		revision: "prior",
+		href: current.comparison.previousHref,
+		historical: true,
+		currentRevision: id,
+		headline: "原来的印数核对",
+		comparison: undefined,
+	};
+	await page.route("**/api/trpc/**", async (route) => {
+		const req = readIsolatedRuntimeTrpcRequest(route);
+		if (
+			!req.calls.every((call) =>
+				["cockpit.listItems", "cockpit.getConflict", "cockpit.getItem"].includes(call.procedure),
+			)
+		)
+			return route.fallback();
+		await fulfillIsolatedRuntimeTrpcRequest(
+			route,
+			req.isBatch,
+			req.calls.map(({ procedure, input }) => ({
+				result: {
+					data:
+						procedure === "cockpit.listItems"
+							? {
+									section: "conflicts",
+									counts: {
+										pending: 0,
+										conflicts: 1,
+										decisions: 0,
+										materials: 0,
+										notice: 0,
+										review: 0,
+										handled: 0,
+										held: 0,
+									},
+									rows: [current],
+									offset: 0,
+									nextOffset: null,
+									complete: true,
+									sources: [{ source: "已知矛盾", status: "ok" }],
+								}
+							: input.partId === "removed"
+								? null
+								: input.revision === "prior"
+									? previous
+									: current,
+				},
+			})),
+		);
+	});
+	await page.goto("/studio?view=cockpit&conflict=copies&rev=prior&part=removed");
+	await page.getByRole("button", { name: "查看当前版本" }).click();
+	await expect(page.getByRole("heading", { name: current.headline })).toBeVisible();
+	await expect(page).not.toHaveURL(/part=removed/);
+	await page.goto("/studio?view=cockpit&conflict=copies&part=proof");
+	await expect(page.getByRole("heading", { name: current.headline })).toBeVisible();
+	await expect(page.locator("#part-proof")).toBeFocused();
+	await expect(page).toHaveURL(/\/studio\?view=cockpit&conflict=copies&rev=.+&part=proof/);
+	await page.getByText("前后对比").click();
+	await page.getByText("打开上一版").click();
+	await expect(page).toHaveURL(/\/studio\?view=cockpit&conflict=copies&rev=prior/);
+	await expect(page.getByRole("heading", { name: previous.headline })).toBeVisible();
+	await page.getByRole("button", { name: "查看当前版本" }).click();
+	await expect(page.getByRole("heading", { name: current.headline })).toBeVisible();
+});

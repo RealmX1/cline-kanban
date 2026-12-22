@@ -19,7 +19,10 @@ import {
 	systemPromptSettingsSchema,
 } from "../core/agent-system-prompt-contract";
 import type {
+	CockpitConflict,
 	CockpitEvidence,
+	CockpitMaterial,
+	CockpitRegistration,
 	CockpitService,
 	QueuedTaskPromptDeliveryEntry,
 	RuntimeAddBacklogTaskRequest,
@@ -253,12 +256,18 @@ import type {
 } from "../core/api-contract";
 import {
 	authorizedUnretainableSessionHandoverSchema,
+	cockpitConflictSchema,
+	cockpitConflictTargetSchema,
 	cockpitDraftSchema,
 	cockpitHandleSchema,
 	cockpitItemSchema,
 	cockpitListSchema,
+	cockpitMaterialSchema,
+	cockpitOriginalRequestSchema,
+	cockpitOriginalSchema,
 	cockpitReadSchema,
 	cockpitReceiptSchema,
+	cockpitRegistrationSchema,
 	cockpitResultRequestSchema,
 	cockpitSummarySchema,
 	cockpitTargetSchema,
@@ -1130,6 +1139,8 @@ export interface RuntimeTrpcContext {
 	>;
 	cockpit?: CockpitService;
 	cockpitSessionId?: string;
+	registerCockpitSource?: (input: CockpitMaterial | CockpitConflict) => Promise<CockpitRegistration>;
+	onCockpitSourceChange?: () => void;
 	dispatchedWorkMonitoringApi?: DispatchedWorkMonitoringApi;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	forgetPeerVisualizationContent?: (peerId: string, keep?: { grantId: string; addedAtEpochMs: number }) => void;
@@ -2508,8 +2519,51 @@ const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }
 	if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "驾驶舱暂不可用。" });
 	return next({ ctx: { cockpit: ctx.cockpit } });
 });
+const cockpitProducer = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+	if (
+		!ctx.authenticatedViaInternalCliTokenOnly ||
+		doesRequestCarryWorkingAgentActorClaims(ctx) ||
+		ctx.hasBrowserRequestOriginHeaders ||
+		ctx.hasVerifiedBrowserUiSessionCookie ||
+		ctx.requestedWorkspaceId ||
+		ctx.browserViewingPeerKanbanInstanceProjectId ||
+		ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin
+	)
+		throw new TRPCError({ code: "FORBIDDEN" });
+	const register = ctx.registerCockpitSource;
+	if (!register) throw new TRPCError({ code: "FORBIDDEN", message: "生产方尚未授权" });
+	return next({ ctx: { register } });
+});
 // 私有查询使用 POST，避免目标及证据引用进入请求 URL。
 const cockpitRouter = t.router({
+	getConflict: cockpitProcedure
+		.input(cockpitConflictTargetSchema)
+		.output(cockpitItemSchema.nullable())
+		.mutation(({ ctx, input }) => ctx.cockpit.getConflict(input)),
+	listConflicts: cockpitProcedure
+		.input(cockpitReadSchema.pick({ around: true, offset: true, version: true, refresh: true }))
+		.output(cockpitListSchema)
+		.mutation(({ ctx, input }) => ctx.cockpit.listItems({ ...input, section: "conflicts" })),
+	registerMaterial: cockpitProducer
+		.input(cockpitMaterialSchema)
+		.output(cockpitRegistrationSchema)
+		.mutation(async ({ ctx, input }) => {
+			const result = await ctx.register(input);
+			ctx.onCockpitSourceChange?.();
+			return result;
+		}),
+	putConflict: cockpitProducer
+		.input(cockpitConflictSchema)
+		.output(cockpitRegistrationSchema)
+		.mutation(async ({ ctx, input }) => {
+			const result = await ctx.register(input);
+			ctx.onCockpitSourceChange?.();
+			return result;
+		}),
+	getEvidence: cockpitProcedure
+		.input(cockpitOriginalRequestSchema)
+		.output(cockpitOriginalSchema)
+		.mutation(({ ctx, input }) => ctx.cockpit.getEvidence(input)),
 	listRecentHandlingRequests: cockpitProcedure
 		.output(z.array(cockpitReceiptSchema))
 		.mutation(({ ctx }) => ctx.cockpit.listRecentHandlingRequests()),

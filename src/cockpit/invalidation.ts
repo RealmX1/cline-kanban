@@ -2,10 +2,17 @@ import { randomUUID } from "node:crypto";
 import { type FSWatcher, watch } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
+import {
+	getLegacyGuidedVerificationStatePath,
+	getPostDeployVerificationStatePath,
+} from "../deployment/post-deploy-verification-state";
 import { getDispatchedWorkMonitoringDirectory } from "../dispatched-work-monitoring/monitoring-store";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath } from "../state/workspace-state";
+import { decisionFiles } from "../user-intent-records/cockpit-projection";
+import { recordsPaths, resolveUserIntentRecordsRootDirectory } from "../user-intent-records/records-storage";
 import { handlingDirectory } from "./records";
+import { registryPath } from "./registry";
 
 // 只给通过浏览器校验的长请求发失效标识。共享文件观察器，不订阅全量看板 WS。
 export function createInvalidation() {
@@ -26,9 +33,10 @@ export function createInvalidation() {
 	let fingerprint: string | undefined;
 	async function verifyFiles() {
 		const paths = watched;
+		const indexFiles = await decisionFiles().catch(() => []);
 		const version = (
 			await Promise.all(
-				paths.map(async (p) => {
+				[...paths, ...indexFiles].map(async (p) => {
 					const s = await stat(p).catch(() => null);
 					return s ? `${s.ino}.${s.mtimeMs}.${s.size}` : "-";
 				}),
@@ -39,7 +47,11 @@ export function createInvalidation() {
 		fingerprint = version;
 	}
 	function observe(ids: string[]) {
+		const root = resolveUserIntentRecordsRootDirectory();
 		const dirs = new Set([
+			root,
+			recordsPaths.utteranceDirectory(root),
+			getRuntimeHomePath(),
 			getWorkspacesRootPath(),
 			join(getRuntimeHomePath(), "task-conversation-session-operations", "explicit-session-stop-markers"),
 			getDispatchedWorkMonitoringDirectory(),
@@ -54,6 +66,13 @@ export function createInvalidation() {
 					: dir === getWorkspacesRootPath()
 						? join(dir, "index.json")
 						: dir,
+		);
+		paths.push(
+			registryPath(),
+			getPostDeployVerificationStatePath(),
+			getLegacyGuidedVerificationStatePath(),
+			recordsPaths.pendingItems(root),
+			recordsPaths.revisionNotifications(root),
 		);
 		if (JSON.stringify(paths) !== JSON.stringify(watched)) {
 			watched = paths;
@@ -72,6 +91,11 @@ export function createInvalidation() {
 					if (
 						!file ||
 						file === "handling.sqlite" ||
+						file === "sources.sqlite" ||
+						file === "post-deploy-verification-state.json" ||
+						file === "guided-verification-state.json" ||
+						((dir === root || dir === recordsPaths.utteranceDirectory(root)) &&
+							(/\.jsonl$/.test(file) || file === "format-version.json")) ||
 						dir.endsWith("explicit-session-stop-markers") ||
 						/^(board|sessions|workspace-state-snapshot-commit|agent-raised-pending-user-decisions|pending-items|handling|index|workspace-index)\.json$/.test(
 							file,
@@ -102,6 +126,7 @@ export function createInvalidation() {
 				void verifyFiles().then(finish);
 			}, 24000);
 			clients.add(finish);
+			void verifyFiles();
 			signal?.addEventListener("abort", finish, { once: true });
 		});
 	}

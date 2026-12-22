@@ -161,7 +161,14 @@ export type ReadCockpitEvidence = (recordId: string) => {
 		expectedRevision: string;
 		channel: "cockpit" | "conversation";
 	} & (
-		| { kind: "comment"; text: string; partId?: string; parentId?: string; questionId?: string }
+		| {
+				kind: "comment";
+				text: string;
+				partId?: string;
+				parentId?: string;
+				questionId?: string;
+				point?: { x: number; y: number };
+		  }
 		| {
 				kind: "answer";
 				questionId: string;
@@ -171,7 +178,7 @@ export type ReadCockpitEvidence = (recordId: string) => {
 					freeformText: string | null;
 				}[];
 		  }
-		| { kind: "hold" | "resume" | "reschedule" | "cancelUnreceived" }
+		| { kind: "hold" | "resume" | "reschedule" | "cancelUnreceived" | "acceptAsIs" }
 	);
 	answers: readonly {
 		question: string;
