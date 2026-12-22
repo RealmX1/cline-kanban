@@ -116,6 +116,11 @@ import {
 	readLocalRedeploymentSessionInterruptionAuthorization,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
+import {
+	observePublicationPredecessorRecovery,
+	publicationPredecessorChanged,
+	publicationPredecessorIsCurrent,
+} from "./local-redeployment-publication-predecessor";
 import { observeLocalRedeploymentRepairValidationEligibility } from "./local-redeployment-repair-continuation";
 import { observeReverifiedTrain } from "./local-redeployment-reverified-train";
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "./local-redeployment-runtime-restart-acceptance";
@@ -2059,14 +2064,8 @@ export async function executeStandardLocalRedeploymentStage(
 			);
 		};
 		const assertPublicationAllowed = async () => {
-			if (manifest.previousDeploymentId === undefined)
-				throw new LocalRedeploymentIdentityMismatch("缺少发布前驱身份");
-			const now = await readDeployMarker({ requireValid: true });
-			if (
-				(now?.deploymentId ?? null) !== manifest.previousDeploymentId ||
-				(now?.deployedSourceCommit ?? null) !== manifest.previousDeployedSourceCommit
-			)
-				throw new LocalRedeploymentIdentityMismatch("发布前驱登记已变化，旧授权无法覆盖当前目标");
+			if (!(await publicationPredecessorIsCurrent(manifest)))
+				throw new LocalRedeploymentIdentityMismatch(publicationPredecessorChanged);
 			await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 			assertLocalRedeploymentNotRevoked(directory);
 			if (!emergencyApplied)
@@ -2904,6 +2903,19 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 	if (revoked)
 		return { evidenceSha256: localRedeploymentSha256("persistently_revoked"), recoveryEvidenceReady: false };
 	if (activeStage === "deployment_record") return observeLocalRedeploymentRegistrationRecovery(directory, frozen);
+	if (activeStage === "build_publication" && existsSync(join(directory, "local-deployment-execution.json"))) {
+		const { manifest } = await readLocalDeploymentExecution(directory);
+		// 登记不可读时不消耗监督器重试。恢复可读后返回正常阶段指纹，派发前另行判断是否过期。
+		if (
+			manifest.schemaVersion === 2 &&
+			manifest.previousDeploymentId !== undefined &&
+			(await publicationPredecessorIsCurrent(manifest).catch(() => null)) === null
+		)
+			return {
+				evidenceSha256: localRedeploymentSha256("publication_marker_unreadable"),
+				recoveryEvidenceReady: false,
+			};
+	}
 	const targetBudget = bootstrap
 		? bootstrap.budget
 		: await readLocalDeploymentTargetStageRecoveryBudget(frozen.request, activeStage);
@@ -2920,6 +2932,10 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		};
 	}
 	if (failure) {
+		if (activeStage === "build_publication" && targetBudget) {
+			const recovery = await observePublicationPredecessorRecovery(directory, targetBudget);
+			if (recovery) return recovery;
+		}
 		if (activeStage === "candidate_bootstrap" && targetBudget) {
 			const train = await observeReverifiedTrain(directory, frozen, targetBudget).catch(() => null);
 			if (train) return train;

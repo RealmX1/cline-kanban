@@ -37,11 +37,17 @@ import {
 	executeLocalRedeploymentFile,
 	type FrozenLocalRedeploymentRequest,
 	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
+	LocalRedeploymentIdentityMismatch,
 	localRedeploymentSha256,
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
+import {
+	deploymentIdentityAction,
+	publicationPredecessorAction,
+	publicationPredecessorChanged,
+} from "./local-redeployment-publication-predecessor";
 import { backupLocalRedeploymentRuntimeState } from "./local-redeployment-state-preservation";
 
 const copyValidationReceiptName = "backup-copy-identity-isolated-validation.json";
@@ -119,6 +125,10 @@ export async function classifyLocalRedeploymentStageFailure(
 			fields?.code === "WORKSPACE_SNAPSHOT_UNAVAILABLE"
 				? "已登记工作区的当前日志或原始投影通过只读一致性核验"
 				: "当前逻辑资源的访问或空间条件恢复，不使用文件内容、时间或 nonce 刷新预算";
+	} else if (error instanceof LocalRedeploymentIdentityMismatch) {
+		// 其他阶段遗留的机器请求不能把身份冲突降为通用待证。
+		recoveryCondition =
+			error.message === publicationPredecessorChanged ? publicationPredecessorAction : deploymentIdentityAction;
 	} else if (
 		!sourcePath &&
 		(fields?.verificationCheckKey || (await readLocalRedeploymentMachineEvidenceRequests(directory)).length)

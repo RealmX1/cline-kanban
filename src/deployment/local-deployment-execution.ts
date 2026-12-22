@@ -27,7 +27,9 @@ import {
 	localDeploymentExecutionRecordSchema,
 	localDeploymentExecutionRestrictionSchema,
 	localDeploymentIndependentFindingsSchema,
+	stageSucceeded,
 } from "./local-deployment-execution-contract";
+import { commandOriginalProvesProcessWasNotStarted } from "./local-deployment-execution-process";
 import { analyzeLegacyLocalDeploymentExecution } from "./local-deployment-legacy-execution-analysis";
 import { assertLegacyDeploymentRollbackRestored } from "./local-deployment-registration-runtime";
 import {
@@ -42,8 +44,17 @@ import {
 import {
 	type FrozenLocalRedeploymentRequest,
 	LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME,
+	LocalRedeploymentIdentityMismatch,
 	readFrozenLocalRedeploymentRequest,
 } from "./local-redeployment-preparation";
+import {
+	deploymentIdentityAction,
+	observePublicationPredecessorRecovery,
+	provesPublicationPredecessorFailure,
+	publicationPredecessorAction,
+	publicationPredecessorChanged,
+	publicationPredecessorIsCurrent,
+} from "./local-redeployment-publication-predecessor";
 import {
 	readLocalRedeploymentBackgroundValidationStatus,
 	readLocalRedeploymentFullValidationObservation,
@@ -100,58 +111,6 @@ export async function readLocalDeploymentExecutionRestriction(
 ): Promise<LocalDeploymentExecutionRestriction | null> {
 	const restriction = await readJsonIfPresent(join(resolve(directory), EXECUTION_RESTRICTION_FILENAME));
 	return restriction === null ? null : localDeploymentExecutionRestrictionSchema.parse(restriction);
-}
-
-async function commandOriginalProvesProcessWasNotStarted(
-	directory: string,
-	record: LocalDeploymentExecutionRecord,
-	stage: LocalDeploymentStageCommand,
-	attempt: LocalDeploymentObservation,
-): Promise<boolean> {
-	const expectedOutputDirectory = join(
-		resolve(directory),
-		"stage-command-originals",
-		stage.stage,
-		`attempt-${attempt.attemptNumber}`,
-	);
-	if (attempt.commandOutputDirectory !== expectedOutputDirectory) return false;
-	try {
-		const originalPath = join(expectedOutputDirectory, "command-result.json");
-		if (
-			(await realpath(expectedOutputDirectory)) !==
-				join(
-					await realpath(directory),
-					"stage-command-originals",
-					stage.stage,
-					`attempt-${attempt.attemptNumber}`,
-				) ||
-			!(await lstat(originalPath)).isFile()
-		)
-			return false;
-		const parsed = localDeploymentCommandOriginalSchema.safeParse(await readJsonIfPresent(originalPath));
-		if (!parsed.success) return false;
-		const original = parsed.data;
-		if (
-			original.processWasStarted !== false ||
-			original.processId !== null ||
-			original.exitCode !== null ||
-			original.cwd !== record.manifest.sourceCheckoutPath ||
-			original.command.length !== stage.command.length ||
-			!original.command.every((argument, index) => argument === stage.command[index]) ||
-			original.finishedAtEpochMs < original.startedAtEpochMs
-		)
-			return false;
-		const identity = original.attemptIdentity;
-		// 旧版原件以规范尝试目录与意图之后的原生时间绑定；新版另核对执行、阶段和尝试身份。
-		return identity
-			? identity.executionId === record.manifest.executionId &&
-					identity.stage === stage.stage &&
-					identity.attemptNumber === attempt.attemptNumber &&
-					identity.commandOutputDirectory === expectedOutputDirectory
-			: original.startedAtEpochMs >= attempt.observedAtEpochMs;
-	} catch {
-		return false;
-	}
 }
 
 async function withExecutionLock<T>(
@@ -220,15 +179,6 @@ export async function initializeLocalDeploymentExecution(
 		await persistRecord(directory, record, assertLockHeld);
 		return record;
 	});
-}
-
-function stageSucceeded(record: LocalDeploymentExecutionRecord, stage: LocalDeploymentStage): boolean {
-	return record.observations.some(
-		(item) =>
-			item.stage === stage &&
-			(item.kind === "effect_verified" ||
-				(!LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES.has(stage) && item.kind === "command_succeeded")),
-	);
 }
 
 function analysisFingerprint(
@@ -439,13 +389,17 @@ export function summarizeLocalDeploymentExecution(
 			nextCheckAtEpochMs:
 				deploymentOutcome === "machine_evidence_pending" ? Date.now() + READ_ONLY_RECOVERY_CHECK_INTERVAL_MS : null,
 			condition: restriction
-				? `${restriction.reason}（${restriction.sourceReference}）；不自动恢复权限`
+				? restriction.kind === "permission_revoked"
+					? `${restriction.reason}（${restriction.sourceReference}）；不自动恢复权限`
+					: `${restriction.reason}（${restriction.sourceReference}）`
 				: hasQualityValidationFailure
 					? unfinishedStage === "candidate_preparation"
 						? "源码验证真实失败；读取绑定报告和原件，由 Agent 修复或处置，不按机器缺证自动重试"
 						: "后续阶段质量失败已交回；在 deployment-repair 分支修复并提交后，用失败原目录准备新候选。阶段检查会重跑，不按机器缺证自动重试"
 					: hasHumanDecision
-						? "发布身份与授权目标不一致，交回判断；不把这次失败当成源码质量失败，也不按机器缺证自动重试"
+						? unfinishedStage === "build_publication"
+							? `${deploymentIdentityAction}若仅发布前驱已变化，${publicationPredecessorAction}`
+							: deploymentIdentityAction
 						: unfinishedStage
 							? "先核验原动作效果；非重复动作不重发；普通动作只在补证文件或阶段只读语义证据变化后取得新重试预算"
 							: null,
@@ -932,10 +886,12 @@ async function readPreparedLocalRedeploymentAnalysis(
 			condition:
 				deploymentOutcome === "permission_revoked"
 					? "本次执行已有持久撤销"
-					: (preflight?.recoveryCondition ??
-						(blockingFailure.success ? blockingFailure.data.recoveryCondition : null) ??
-						businessResult?.error ??
-						(deploymentOutcome === "prepared" ? "冻结请求已就绪，等待标准入口启动" : null)),
+					: deploymentOutcome === "human_decision_required"
+						? deploymentIdentityAction
+						: (preflight?.recoveryCondition ??
+							(blockingFailure.success ? blockingFailure.data.recoveryCondition : null) ??
+							businessResult?.error ??
+							(deploymentOutcome === "prepared" ? "冻结请求已就绪，等待标准入口启动" : null)),
 		},
 		operationalProgress,
 		metrics: {
@@ -1056,6 +1012,25 @@ function effectMatchesExecution(stdout: string, manifest: LocalDeploymentExecuti
 	}
 }
 
+async function stopForPublicationIdentityMismatch(
+	directory: string,
+	reason = `${publicationPredecessorChanged}。${publicationPredecessorAction}`,
+) {
+	const path = join(resolve(directory), EXECUTION_RESTRICTION_FILENAME);
+	await lockedFileSystem.withLock({ path }, async () => {
+		if (await readLocalDeploymentExecutionRestriction(directory)) return;
+		await lockedFileSystem.writeJsonFileAtomic(
+			path,
+			{
+				kind: "human_decision_required",
+				reason,
+				sourceReference: recordPath(directory),
+			},
+			{ lock: null, durable: true, fileMode: 0o600 },
+		);
+	});
+}
+
 async function executeOneStage(
 	directory: string,
 	record: LocalDeploymentExecutionRecord,
@@ -1064,6 +1039,7 @@ async function executeOneStage(
 		runCommand: LocalDeploymentCommandRunner;
 		readNowEpochMs: () => number;
 		readRuntimeLockCompromise: () => Error | null;
+		releaseRoot?: string;
 	},
 	assertLockHeld: () => void,
 ): Promise<boolean> {
@@ -1098,6 +1074,15 @@ async function executeOneStage(
 	if (await readLocalDeploymentExecutionRestriction(directory)) return false;
 	let readOnlyRecoveryEvidenceSha256: string | null = null;
 	let recoveryEvidenceReady = false;
+	const publication =
+		stage.stage === "build_publication" &&
+		record.manifest.schemaVersion === 2 &&
+		record.manifest.previousDeploymentId !== undefined &&
+		stage.recoveryEvidenceObservationMode === "semantic_observation_only";
+	const publicationBudget = publication
+		? await readLocalDeploymentTargetStageRecoveryBudget(record.manifest, stage.stage)
+		: undefined;
+	let recoveringChangedPredecessor = false;
 	if (stage.readOnlyRecoveryEvidenceObservationCommand) {
 		readOnlyRecoveryEvidenceSha256 = "unavailable";
 		const outputDirectory = join(
@@ -1126,6 +1111,10 @@ async function executeOneStage(
 				/^[a-f0-9]{64}$/u.test(observation.evidenceSha256)
 			) {
 				readOnlyRecoveryEvidenceSha256 = observation.evidenceSha256;
+				recoveringChangedPredecessor =
+					publication &&
+					"publicationPredecessorRecovery" in observation &&
+					observation.publicationPredecessorRecovery === true;
 				recoveryEvidenceReady =
 					"recoveryEvidenceReady" in observation && observation.recoveryEvidenceReady === true;
 			}
@@ -1271,6 +1260,22 @@ async function executeOneStage(
 		if (await readLocalDeploymentExecutionRestriction(directory)) return false;
 		if (deps.readRuntimeLockCompromise() && LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES.has(stage.stage)) return false;
 		const attempt = previousAttempts.length + 1;
+		// 先保留可能已提交动作的效果核验。新派发必须在占用共享预算前重新读取登记。
+		if (publication) {
+			let current: boolean;
+			try {
+				current = await publicationPredecessorIsCurrent(record.manifest);
+			} catch (error) {
+				// 登记损坏保持待证，宿主身份冲突直接交回。两者均不占预算。
+				if (error instanceof LocalRedeploymentIdentityMismatch)
+					await stopForPublicationIdentityMismatch(directory, `${error.message}。${deploymentIdentityAction}`);
+				return false;
+			}
+			if (!current) {
+				await stopForPublicationIdentityMismatch(directory);
+				return false;
+			}
+		}
 		if (
 			stage.recoveryEvidenceObservationMode === "semantic_observation_only" &&
 			!(await reserveLocalDeploymentTargetStageAttempt({
@@ -1281,6 +1286,22 @@ async function executeOneStage(
 				recoveryEvidenceSha256:
 					readOnlyRecoveryEvidenceSha256 === "unavailable" ? null : readOnlyRecoveryEvidenceSha256,
 				recoveryEvidenceReady,
+				expectedBudget: publicationBudget,
+				// 观察来自冻结子进程。只在相同预算快照下复读原件、现网及归属，不能只信传回的 ready。
+				revalidateEvidence: recoveringChangedPredecessor
+					? async () => {
+							if (!publicationBudget) return false;
+							const evidence = await observePublicationPredecessorRecovery(
+								directory,
+								publicationBudget,
+								record.manifest,
+							);
+							return (
+								evidence?.recoveryEvidenceReady === true &&
+								evidence.evidenceSha256 === readOnlyRecoveryEvidenceSha256
+							);
+						}
+					: undefined,
 			}))
 		)
 			return false;
@@ -1387,6 +1408,27 @@ async function executeOneStage(
 				await completeLocalDeploymentTargetStageAttempt(record.manifest, stage.stage);
 			else {
 				const classified = localDeploymentBlockingFailureSchema.safeParse(blockingFailure);
+				if (
+					publication &&
+					humanDecisionRequired &&
+					classified.success &&
+					(await provesPublicationPredecessorFailure(
+						directory,
+						record,
+						attempt,
+						classified.data,
+						deps.releaseRoot,
+					).catch(() => false))
+				) {
+					// 预留会保留先前的阻塞。未验证发布效果时，不能顺带解除其他恢复路径的失败。
+					if (!publicationBudget?.blockingFailure || recoveringChangedPredecessor)
+						await completeLocalDeploymentTargetStageAttempt(record.manifest, stage.stage, {
+							executionDirectory: directory,
+							attemptNumber: attempt,
+						});
+					await stopForPublicationIdentityMismatch(directory);
+					return false;
+				}
 				await recordLocalDeploymentTargetStageFailure({
 					binding: record.manifest,
 					stage: stage.stage,
@@ -1419,6 +1461,9 @@ export async function executeLocalDeploymentStages(
 ): Promise<LocalDeploymentExecutionAnalysis> {
 	const initialRecord = await readLocalDeploymentExecution(directory);
 	const manifest = initialRecord.manifest;
+	// 标准入口只在规范目录冻结发布命令；历史清单仍以当时的原始路径匹配命令原件。
+	if (manifest.schemaVersion === 2 && manifest.previousDeploymentId !== undefined)
+		directory = await realpath(directory);
 	const frozen =
 		manifest.schemaVersion === 2 &&
 		(manifest.previousDeploymentId !== undefined || existsSync(join(directory, "frozen-redeployment-request.json")))
@@ -1473,6 +1518,7 @@ export async function executeLocalDeploymentStages(
 					runCommand: deps.runCommand,
 					readNowEpochMs: deps.readNowEpochMs ?? Date.now,
 					readRuntimeLockCompromise: () => runtimeLockCompromised,
+					releaseRoot,
 				};
 				let restriction = await readLocalDeploymentExecutionRestriction(directory);
 				if (!record.finishedOutcome && !restriction) {

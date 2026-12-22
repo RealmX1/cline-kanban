@@ -23,6 +23,7 @@ import {
 	freezeLocalDeploymentIndependentFindings,
 	initializeLocalDeploymentExecution,
 	readLocalDeploymentExecution,
+	readLocalDeploymentExecutionRestriction,
 	restrictLocalDeploymentExecution,
 } from "./local-deployment-execution";
 import {
@@ -74,6 +75,7 @@ import {
 	readLocalRedeploymentJson,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
+import { deploymentIdentityAction } from "./local-redeployment-publication-predecessor";
 import { prepareLocalRedeploymentRepairContinuation } from "./local-redeployment-repair-continuation";
 import { LocalRedeploymentFullValidationFailure } from "./local-redeployment-reverified-train";
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "./local-redeployment-runtime-restart-acceptance";
@@ -178,7 +180,7 @@ async function runLocalDeploymentExecutionAndWriteBusinessResult(
 				: result.deploymentOutcome === "quality_validation_failed"
 					? "本次核验真实失败；Agent 在原授权内于 deployment-repair 分支修复并提交，再用 prepare-redeployment --repair-of-execution-directory 与 --deployment-branch 准备新候选；保留旧失败，不按机器缺证重试"
 					: result.deploymentOutcome === "human_decision_required"
-						? "发布身份与授权目标不一致，交回判断；不要把这次失败当成源码质量失败去准备修复接续"
+						? result.recovery.condition
 						: "读取绑定原件，完成轻量语义复盘并固化独立发现，再查询既有 Issues；不重复部署",
 			recovery: needsMachineEvidence
 				? {
@@ -457,12 +459,14 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 				await runLocalDeploymentExecutionAndWriteBusinessResult(directory);
 			} catch (error) {
 				await recordLocalRedeploymentFilesystemEvidenceRequest(directory, error);
+				const restriction = await readLocalDeploymentExecutionRestriction(directory).catch(() => null);
 				const revoked =
 					existsSync(join(directory, "redeployment-revocation.json")) ||
-					existsSync(join(directory, "local-deployment-execution-restriction.json"));
+					(restriction?.kind !== "human_decision_required" &&
+						existsSync(join(directory, "local-deployment-execution-restriction.json")));
 				const disposition = revoked
 					? "cancelled"
-					: error instanceof LocalRedeploymentIdentityMismatch
+					: restriction || error instanceof LocalRedeploymentIdentityMismatch
 						? "agent_judgment_required"
 						: error instanceof LocalRedeploymentQualityFailure
 							? "agent_review_ready"
@@ -473,11 +477,13 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 					requestSha256,
 					nextAction: revoked
 						? null
-						: error instanceof LocalRedeploymentFullValidationFailure && error.stage === "candidate_bootstrap"
-							? "保留失败原件和私有候选，核实是否为主线列车失败。修复原因后，同提交同环境重新运行完整列车。取得更新的有效绿灯后，在原授权内用包含恢复逻辑的已验证打包执行器，以新执行 ID 和 previousDeploymentExecution 绑定本次执行，重新检查同提交或后继。"
-							: error instanceof LocalRedeploymentQualityFailure
-								? "Agent 在原部署授权内修复并提交 deployment-repair 分支，通过 prepare-redeployment --repair-of-execution-directory 与 --deployment-branch 固定新候选继续部署；原失败保留，不跳过检查。"
-								: null,
+						: disposition === "agent_judgment_required"
+							? (restriction?.reason ?? deploymentIdentityAction)
+							: error instanceof LocalRedeploymentFullValidationFailure && error.stage === "candidate_bootstrap"
+								? "保留失败原件和私有候选，核实是否为主线列车失败。修复原因后，同提交同环境重新运行完整列车。取得更新的有效绿灯后，在原授权内用包含恢复逻辑的已验证打包执行器，以新执行 ID 和 previousDeploymentExecution 绑定本次执行，重新检查同提交或后继。"
+								: error instanceof LocalRedeploymentQualityFailure
+									? "Agent 在原部署授权内修复并提交 deployment-repair 分支，通过 prepare-redeployment --repair-of-execution-directory 与 --deployment-branch 固定新候选继续部署；原失败保留，不跳过检查。"
+									: null,
 					error: String(error),
 					recovery:
 						disposition === "machine_evidence_pending"

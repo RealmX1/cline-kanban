@@ -360,11 +360,19 @@ export async function recordLocalDeploymentTargetStageFailure(
 export async function completeLocalDeploymentTargetStageAttempt(
 	binding: LocalDeploymentTargetStageBinding,
 	stage: LocalDeploymentRecoveryBudgetStage,
+	expectedAttempt?: Pick<LocalDeploymentTargetStageAttemptInput, "executionDirectory" | "attemptNumber">,
 ): Promise<void> {
 	const { path } = await resolveLocalDeploymentTargetStageRecoveryBudgetLocation(binding, stage);
 	await lockedFileSystem.withLock({ path }, async () => {
 		const budget = await readLocalDeploymentTargetStageRecoveryBudget(binding, stage);
-		if (!budget || budget.attempts.at(-1)?.executionId !== binding.executionId) return;
+		const attempt = budget?.attempts.at(-1);
+		if (!budget || attempt?.executionId !== binding.executionId) return;
+		if (
+			expectedAttempt &&
+			(attempt.attemptNumber !== expectedAttempt.attemptNumber ||
+				attempt.executionDirectory !== resolve(expectedAttempt.executionDirectory))
+		)
+			return;
 		budget.blockingFailure = null;
 		await lockedFileSystem.writeJsonFileAtomic(path, budget, { lock: null, durable: true, fileMode: 0o600 });
 	});
