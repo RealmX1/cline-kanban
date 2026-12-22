@@ -83,7 +83,7 @@ function commitFiles(repo: IsolatedGitTestRepository, files: Record<string, stri
 	return repo.commitAllRepositoryFilesAtDate({ message, authorAndCommitterIsoDate: COMMIT_DATE });
 }
 
-/** 两台设备：共用公开 bare 远端与私有协调 bare 远端，main 相同，均配置好协调远端。 */
+/** 两台设备：共用主线 bare 远端与私有协调 bare 远端，main 相同，均配置好协调远端。 */
 function createTwoDevicesWithCoordinationRemote() {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	const publicRemote = fixture.createBareRepository({ repositoryDirectoryName: "public.git" });
@@ -123,7 +123,7 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect((await publishGreenWatermark({ repoPath: deviceB.repositoryPath, ...base, commitOid: c2 })).outcome).toBe(
 			"published",
 		);
-		// 尚未进入公开 base 的提交（旁支、或本机领先未推送）不发布：私有仓不能成为第二个代码来源。
+		// 尚未进入远端 base 的提交（旁支、或本机领先未推送）不发布：私有仓不能成为第二个代码来源。
 		deviceA.runGit(["checkout", "-b", "side", c0]);
 		const sideCommit = commitFiles(deviceA, { "src/side.ts": "x\n" }, "side");
 		expect(
@@ -245,7 +245,7 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect((await claimBy(winner.device, winner.id, 1_090_002)).outcome).toBe("claimed");
 	});
 
-	it("补推本机列车绿水位：判绿时未进入公开 base 的提交，推送后下一轮仅恢复水位，不创建部署目标", async () => {
+	it("补推本机列车绿水位：判绿时未进入远端 base 的提交，推送后下一轮仅恢复水位，不创建部署目标", async () => {
 		const { fixture, deviceA, privateRemote, c2 } = createTwoDevicesWithCoordinationRemote();
 		vi.stubEnv(MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR, join(fixture.fixtureRootDirectoryPath, "train-state"));
 		const c3 = commitFiles(deviceA, { "src/a.ts": "export const a = 3;\n" }, "c3");
@@ -949,7 +949,7 @@ describe("私仓列车证据回读", { timeout: 60_000 }, () => {
 		expect(decision.route).toBe("defer_heavy_to_train");
 	});
 
-	it("先在本地判绿，公开主线随后才推进时可补推严格证据。策略更改后不复用祖先", async () => {
+	it("先在本地判绿，远端主线随后才推进时可补推严格证据。策略更改后不复用祖先", async () => {
 		const { publication, a, b, deviceA, deviceB, privateRemote } = trainProofDevices();
 		const commitOid = commitFiles(deviceA, { "src/example.ts": "export const x=1;\n" }, "offline");
 		const snapshot = captureCleanCandidateTreeSnapshot(a.repoPath);

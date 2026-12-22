@@ -334,7 +334,7 @@ function verifyLockedPlan(root: string, bound: Bound): OperationPlan {
 async function prepare(root: string, taskId: string, context: string, mode: "assess" | "publish" | "locked") {
 	const ref = (await publicMainRef(root)) ?? "refs/heads/main";
 	const locked = mode === "locked";
-	if (mode === "publish" && ref === "refs/heads/main") throw new Error("公开交回需要 Public-first");
+	if (mode === "publish" && ref === "refs/heads/main") throw new Error("远端交回需要 Remote-first");
 	const bound = readBound(root, ref, taskId, context, locked);
 	const { command, input } = bound;
 	const local = ref === "refs/heads/main";

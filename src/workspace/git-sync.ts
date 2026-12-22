@@ -268,7 +268,7 @@ export async function runGitSyncAction(options: {
 			action: options.action,
 			summary: initialSummary,
 			output: "",
-			error: "Public-first 项目仅允许使用 cross-device-sync sync-task 交回经核验的提交。",
+			error: "Remote-first 项目仅允许使用 cross-device-sync sync-task 交回经核验的提交。",
 		};
 	}
 	if (options.action === "pull" && initialSummary.changedFiles > 0) {

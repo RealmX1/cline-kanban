@@ -142,7 +142,7 @@ export async function checkCoordination(
 		const missing = await missingBindings(repo, remote).catch(() => null);
 		if (!missing) return pending("协调仓配置冲突或不可读，保留本机值");
 		const { fetchUrl } = await coordinationEndpoint(repo, remote).catch(() => ({ fetchUrl: null }));
-		if (!fetchUrl) return pending("远端缺失、地址不一致或未与公开仓隔离");
+		if (!fetchUrl) return pending("远端缺失、地址不一致或未与主线仓隔离");
 		if (!online)
 			return missing.length
 				? pending("存在缺项，等待在线核验后补齐")

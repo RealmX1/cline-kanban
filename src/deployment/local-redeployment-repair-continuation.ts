@@ -429,7 +429,7 @@ export async function prepareLocalRedeploymentRepairContinuation(
 			throw new Error("同一修复执行已绑定不同材料");
 		if (repairAttemptNumber > 3) throw new Error("同一部署授权的三次修复候选预算已用尽，保留原件供 Agent 处置");
 		const prepared = await prepareLocalRedeployment(directory, canonicalRequest, executorPath, {
-			// 仍在整条修复链的同一把锁内。先核对公开候选，未发布或无法核验时不占用三次名额。
+			// 仍在整条修复链的同一把锁内。先核对远端候选，未发布或无法核验时不占用三次名额。
 			reserveRepairAttempt: async () => {
 				assertLocalRedeploymentNotRevoked(rootDirectory);
 				assertLocalRedeploymentNotRevoked(failedExecutionDirectory);

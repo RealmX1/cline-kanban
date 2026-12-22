@@ -618,7 +618,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(tokenUsageRevision, ["token_usage"]),
 		warn: deps.warn,
 	});
-	// 跨设备同步：定时把各已登记项目的本机 base ff-only 追到公开远端（见 src/cross-device-sync/）。
+	// 跨设备同步：定时把各已登记项目的本机 base ff-only 追到主线远端（见 src/cross-device-sync/）。
 	const crossDevicePeriodicRefreshService = createCrossDevicePeriodicRefreshService({
 		listRepositories: () => listWorkspaceIndexEntries(),
 		readDeployedOid: readCurrentDeployedSourceCommitOfWorkspace,

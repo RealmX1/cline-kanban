@@ -106,6 +106,10 @@ async function resolveTargetRepositoryPaths(options: { repo?: string; allProject
 	return [resolve(options.repo ?? process.cwd())];
 }
 
+function collectRemote(value: string, previous: string[] = []): string[] {
+	return [...previous, value];
+}
+
 function parseBooleanOption(raw: string | undefined, optionName: string): boolean | undefined {
 	if (raw === undefined) return undefined;
 	if (raw === "true") return true;
@@ -127,24 +131,32 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 	const command = program
 		.command("cross-device-sync")
 		.description(
-			"跨设备 git 同步：公开远端发布 main、各设备 ff-only 拉取；私有伴生仓承载协调数据。配置存于目标仓库 git config 的 kanban.crossDeviceSync.*。",
+			"跨设备 Git 同步。Remote-first 以 origin/main 为主线，各设备只做快进拉取。协调数据存于私有伴生仓。配置见目标仓库的 kanban.crossDeviceSync.*。",
 		);
 
 	command
-		.command("public-first")
-		.description("核对唯一 origin 地址。仅在旧写入者已停用并获准切换后启用项目协议。")
+		.command("remote-first")
+		.alias("public-first")
+		.description(
+			"核对 Remote-first 的唯一目标 origin/main。公开仓和私有仓均可使用。仅在旧写入者已停用并获准切换后启用，沿用本仓 publicFirst 键。",
+		)
 		.option("--repo <path>")
 		.option("--enable-v1 <fingerprint>", "已核对的目标指纹")
 		.option("--legacy-writers-stopped", "确认已停用旧技能并排空旧客户端和在途交回")
 		.action(async (options: { repo?: string; enableV1?: string; legacyWritersStopped?: boolean }) =>
 			runCrossDeviceSyncCommand(async () => {
 				const path = resolve(options.repo ?? process.cwd());
-				const { fingerprint } = await publicDestination(path);
-				if (options.enableV1) {
+				const current = await publicMainRef(path);
+				const { fingerprint } = await publicDestination(path, current ?? undefined);
+				if (options.enableV1 !== undefined) {
 					if (!options.legacyWritersStopped) throw new Error("须先确认所有设备已停止旧写入。");
 					await enablePublicFirst(path, options.enableV1);
 				}
-				return { fingerprint, protocol: "v1", publicRef: await publicMainRef(path) };
+				return {
+					fingerprint,
+					protocol: "v1",
+					publicRef: options.enableV1 === undefined ? current : await publicMainRef(path),
+				};
 			}),
 		);
 	command
@@ -304,11 +316,11 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 	command
 		.command("check-publication")
 		.description(
-			"离线只读预检：使用本机缓存的公开基线核对暂存区和/或未公开提交链（不联网、不加锁、不输出敏感正文）。",
+			"离线只读预检：使用本机缓存的远端基线核对暂存区和/或未推送提交链（不联网、不加锁、不输出敏感正文）。",
 		)
 		.option("--repo <path>", "目标仓库目录，默认当前目录。")
 		.option("--staged", "仅核对作者邮箱与暂存区改动（适合 pre-commit）。", false)
-		.option("--include-staged", "在扫描未公开提交链的同时核对暂存区。", false)
+		.option("--include-staged", "在扫描未推送提交链的同时核对暂存区。", false)
 		.action(async (options: { repo?: string; staged?: boolean; includeStaged?: boolean }) =>
 			runCrossDeviceSyncCommand(async () => {
 				const repoPath = resolve(options.repo ?? process.cwd());
@@ -431,7 +443,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 
 	command
 		.command("status")
-		.description("只读查看本机 base 与上次 fetch 到的公开远端的关系及同步配置（不联网）。")
+		.description("只读查看本机 base 与上次 fetch 到的主线远端的关系及同步配置（不联网）。")
 		.option("--repo <path>", "目标仓库目录，默认当前目录。")
 		.option("--all-projects", "查看本机全部已登记项目。", false)
 		.option("--base-ref <name>", "要查看的本地分支，默认取仓库当前检出的分支。")
@@ -454,7 +466,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 
 	command
 		.command("refresh")
-		.description("立即把本机 base ff-only 追到公开远端；本地领先、分叉、工作树不干净或锁被占用时只报告不改动。")
+		.description("立即把本机 base ff-only 追到主线远端；本地领先、分叉、工作树不干净或锁被占用时只报告不改动。")
 		.option("--repo <path>", "目标仓库目录，默认当前目录。")
 		.option("--all-projects", "对本机全部已登记项目执行（按仓库配置的 autoRefresh 过滤）。", false)
 		.option("--base-ref <name>", "要追的本地分支，默认取仓库当前检出的分支。")
@@ -486,10 +498,15 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 			"按仓库写入跨设备同步配置（git config，仅本机生效）。设置协调远端前硬核验其为私有仓库或本机路径（fail-closed）。",
 		)
 		.option("--repo <path>", "目标仓库目录，默认当前目录。")
-		.option("--public-remote <name>", "发布 main 的公开远端名（默认 origin）。")
+		.option(
+			"--main-remote <name>",
+			"主线远端名，写入 publicRemote（默认 origin，Remote-first v1 仅支持 origin）。",
+			collectRemote,
+		)
+		.option("--public-remote <name>", "--main-remote 的兼容别名。", collectRemote)
 		.option("--coordination-remote <name>", "私有伴生仓的远端名（须已 git remote add）。")
 		.option("--auto-refresh <true|false>", "是否允许 runtime 自动 ff-only 拉取。")
-		.option("--publish-base-on-landing <true|false>", "base-branch-sync 落地时是否先条件推送公开远端。")
+		.option("--publish-base-on-landing <true|false>", "旧技能落地时是否先条件推送主线远端。Remote-first 须关闭。")
 		.option("--auto-deploy <true|false>", "deploy-ready 前进后是否由 runtime 派发「跟进部署」agent 任务。")
 		.option(
 			"--auto-deploy-authorization-quote <quote>",
@@ -505,7 +522,8 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 		.action(
 			async (options: {
 				repo?: string;
-				publicRemote?: string;
+				mainRemote?: string[];
+				publicRemote?: string[];
 				coordinationRemote?: string;
 				autoRefresh?: string;
 				publishBaseOnLanding?: string;
@@ -518,19 +536,25 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 			}) =>
 				runCrossDeviceSyncCommand(async () => {
 					const repoPath = resolve(options.repo ?? process.cwd());
+					const remotes = new Set([...(options.mainRemote ?? []), ...(options.publicRemote ?? [])]);
+					if (remotes.size > 1)
+						throw new Error("主线远端参数有冲突，请只指定一个远端名（--main-remote 或 --public-remote）。");
+					const mainRemote = options.mainRemote?.[0] ?? options.publicRemote?.[0];
 					const autoRefresh = parseBooleanOption(options.autoRefresh, "--auto-refresh");
 					const publishBaseOnLanding = parseBooleanOption(
 						options.publishBaseOnLanding,
 						"--publish-base-on-landing",
 					);
+					// 目标配置异常时仍须允许单独关闭自动刷新、自动部署和旧技能发布。
+					const current = mainRemote !== undefined || publishBaseOnLanding ? await publicMainRef(repoPath) : null;
 					if (
-						(publishBaseOnLanding || (options.publicRemote && options.publicRemote !== "origin")) &&
-						((await publicMainRef(repoPath)) || (await configValues(repoPath, policyKey, true)).length > 0)
+						(publishBaseOnLanding || (mainRemote !== undefined && mainRemote !== "origin")) &&
+						(current || (await configValues(repoPath, policyKey, true)).length > 0)
 					)
-						throw new Error("请先核对 Public-first 和本机项目登记。不能更换 origin 或开启旧技能发布。");
+						throw new Error("请先核对 Remote-first 和本机项目登记。不能更换 origin 或开启旧技能发布。");
 					const updates: Array<[string, string]> = [];
 					for (const [flag, remoteName] of [
-						["--public-remote", options.publicRemote],
+						[options.mainRemote ? "--main-remote" : "--public-remote", mainRemote],
 						["--coordination-remote", options.coordinationRemote],
 					] as const) {
 						if (remoteName === undefined) continue;
@@ -553,7 +577,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 						coordinationRemoteVisibility = { visibility: inspection.visibility, reason: inspection.reason };
 						updates.push(["coordinationRemote", options.coordinationRemote]);
 					}
-					if (options.publicRemote !== undefined) updates.push(["publicRemote", options.publicRemote]);
+					if (mainRemote !== undefined) updates.push(["publicRemote", mainRemote]);
 					if (autoRefresh !== undefined) updates.push(["autoRefresh", String(autoRefresh)]);
 					const autoDeploy = parseBooleanOption(options.autoDeploy, "--auto-deploy");
 					if (options.autoDeployAuthorizationQuote !== undefined) {
@@ -725,7 +749,7 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					toOid = await readTrackedDeployReady(repoPath, baseRef);
 				}
 				if (!toOid) throw new Error("私有协调仓上还没有 deploy-ready，请用 --to 指定。");
-				// 私有仓不是代码来源：终点必须已进入公开远端 base，否则不给可直接部署的目标。
+				// 协调仓不能作为代码来源：终点必须已进入主线远端 base，否则不给可直接部署的目标。
 				const toInPublicBase = await isCommitInPublicBase(repoPath, baseRef, toOid);
 				const config = await readCrossDeviceSyncConfig(repoPath);
 				// 其他设备的部署影响声明与判绿证明可能还没取回：同步失败时不给可直接部署的目标（fail-closed）。
@@ -834,7 +858,7 @@ async function refreshPublicationNotice<T extends { noticeRecorded?: boolean }>(
 	return { ...result, notificationStatus: live ? "recorded" : "refresh_pending" };
 }
 
-/** 这张卡依据的决定变了、还没答复时，不让它的提交公开（见 docs/user-utterances-and-decision-ledger.md）。 */
+/** 这张卡依据的决定变了、还没答复时，阻止推送它的提交（见 docs/user-utterances-and-decision-ledger.md）。 */
 function refusePublicationWhileDependedDecisionChanged(task: { taskId: string; workspaceId: string }) {
 	return resolvePublicationRefusalForTask({ ...task, environment: process.env });
 }
@@ -893,7 +917,7 @@ export async function verifyBoundPublicationTaskEnvironment(input: {
 		!expectedWorktreePath ||
 		expectedWorktreePath !== (await realpath(input.path))
 	) {
-		throw new Error("公开交回必须绑定当前任务的独立工作树。");
+		throw new Error("远端交回必须绑定当前任务的独立工作树。");
 	}
 	return { taskId, workspaceId: input.workspaceId };
 }

@@ -358,10 +358,10 @@ describe("cross-device-sync 跟进 deploy-ready", () => {
 		const drift = commitFiles(device, { [testPath]: "// changed again" }, "drift");
 		await expect(check(drift)).rejects.toThrow("隔离");
 	});
-	it("deploy-ready 指向尚未进入公开 base 的提交时不跟进", async () => {
+	it("deploy-ready 指向尚未进入远端 base 的提交时不跟进", async () => {
 		const { device, deployed } = await createDeviceWithDeployReady();
 		const unpublished = commitFiles(device, { "src/b.ts": "export const b = 1;\n" }, "unpublished");
-		// 模拟另一台设备把未发布到公开 base 的提交推成了 deploy-ready（快进）。
+		// 模拟另一台设备把未发布到远端 base 的提交推成了 deploy-ready（快进）。
 		device.runGit(["push", "kanban-private", `${unpublished}:refs/kanban-coordination/main/deploy-ready`]);
 		await fetchAllCoordinationRefs(device.repositoryPath);
 		const evaluation = await evaluateDeployFollow({

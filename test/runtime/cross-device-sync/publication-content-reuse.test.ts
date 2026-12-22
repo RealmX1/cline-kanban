@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { findUnexemptedHeuristicHits, scanHeuristicMatches } from "../../../src/cross-device-sync/publication-check";
 
-// 示例凭据自身也会被公开检查扫描，所以在关键词中间插入「·」，使用前再去掉。
+// 示例凭据自身也会被推送检查扫描，所以在关键词中间插入「·」，使用前再去掉。
 const plain = (text: string) => text.replaceAll("·", "");
 const isSourceCode = (extension: string) => /^[cm]?[jt]sx?$/.test(extension);
 // 前后各放一段隔得很远的内容，确认拦截来自附近改动，而不是文件开头或结尾。
@@ -76,7 +76,7 @@ const reportedBypasses: Array<[name: string, extension: string, example: string]
 	["复合赋值写在下一行", "ts", 'let pass·word = "demo";\npass·word +=\n  "@";'],
 ];
 
-describe("公开检查只在附近内容未变时复用存量命中", () => {
+describe("推送检查只在附近内容未变时复用存量命中", () => {
 	// 「@·」是示例网址里的字面 @，其余 @ 是每次替换的位置。
 	const fill = (example: string, value: string) => surround(example.replace(/@(?!·)/g, value));
 

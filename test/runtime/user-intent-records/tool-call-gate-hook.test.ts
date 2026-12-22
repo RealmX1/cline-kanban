@@ -184,7 +184,7 @@ it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有那�
 	expect(output.hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "deny" });
 	expect(output.hookSpecificOutput.permissionDecisionReason).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代`);
 	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("新的决定影响不影响你");
-	// Codex 把命令包在 shell 里、字段形状不同，同样拦得住；推送、公开交回、本机部署也拦。
+	// Codex 把命令包在 shell 里、字段形状不同，同样拦得住；推送、远端交回、本机部署也拦。
 	expect(await hook({ agent: "codex", command: ["bash", "-lc", "git push origin HEAD"] })).not.toBeNull();
 	expect(await hook({ command: "kanban cross-device-sync sync-task publish --validated abc" })).not.toBeNull();
 	expect(await hook({ command: 'node "$EXECUTOR" redeploy --execution-directory /tmp/x' })).not.toBeNull();
@@ -267,7 +267,7 @@ it("没登记过依据的卡走不到读看板文件那一步", async () => {
 	expect(boardReads).toBe(0);
 });
 
-it("公开交回命令自己做的检查：依据变了的卡被拒，答复后放行；别的卡放行；读不到看板时不放行", async () => {
+it("远端交回命令自己做的检查：依据变了的卡被拒，答复后放行；别的卡放行；读不到看板时不放行", async () => {
 	const decisionId = await dispatchThenRevise();
 	const check = (taskId: string, workspaceId = "ws") =>
 		resolvePublicationRefusalForTask({

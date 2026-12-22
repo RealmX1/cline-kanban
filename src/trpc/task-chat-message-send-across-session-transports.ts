@@ -147,8 +147,8 @@ export async function sendTaskChatMessageAcrossSessionTransports(
 				summary: null,
 				error:
 					action === "pr"
-						? "Public-first 项目禁止公开推送任务分支，Open PR 已停用。"
-						: "无法识别 Public-first 任务操作，未投递。",
+						? "Remote-first 项目禁止向 origin 推送任务分支，Open PR 已停用。"
+						: "无法识别 Remote-first 任务操作，未投递。",
 				terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
 			};
 		const { board } = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);

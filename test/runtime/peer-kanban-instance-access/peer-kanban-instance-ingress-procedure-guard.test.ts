@@ -93,7 +93,7 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
-describe("公开主线的待审明细与决定", () => {
+describe("远端主线的待审明细与决定", () => {
 	const decision = { id: "8fdb3f51-4427-40a9-8a0a-720c2d213412", approval: "1".repeat(64), approved: true };
 	const scope = {
 		taskId: "abcde",

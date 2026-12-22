@@ -884,7 +884,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 		});
 		expect(isDedicatedTrain(repo.repositoryPath, "feature")).toBe(false);
 		expect(isDedicatedTrain(repo.repositoryPath, "refs/heads/main")).toBe(true);
-		expect((await refreshAfterTrain(repo.repositoryPath, "main"))?.message).toContain("Public-first");
+		expect((await refreshAfterTrain(repo.repositoryPath, "main"))?.message).toContain("Remote-first");
 		expect(parseTriggerCliArgs(["--wake-after-train"]).wakeAfterTrain).toBe(true);
 		expect(() => parseTriggerCliArgs(["--wake-after-train", "--dry-run"])).toThrow();
 		const refresh = vi.fn(async () => null);

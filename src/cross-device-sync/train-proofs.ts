@@ -88,7 +88,7 @@ export async function policyOid(repoPath: string, commit: string) {
 	return result.ok ? oid.parse(result.stdout) : null;
 }
 
-// 只从实际列车结果生成。离线或公开主线未包含该提交时，先存本机，禁止由旧水位臆造缺失的 Web/浏览器证据。
+// 只从实际列车结果生成。离线或远端主线未包含该提交时，先存本机，禁止由旧水位臆造缺失的 Web/浏览器证据。
 export async function stageStrictGreenProof(
 	input: TrainScope & {
 		trainRunId: string | null;

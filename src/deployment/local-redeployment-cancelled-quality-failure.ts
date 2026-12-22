@@ -514,7 +514,7 @@ async function observe(
 	)
 		return null;
 	await git("merge-base", "--is-ancestor", previous.candidateSourceCommit, commit);
-	// 准备入口已刷新公开引用。独立观察只读该证明，正式派发另在锁外刷新。
+	// 准备入口已刷新远端引用。独立观察只读该证明，正式派发另在锁外刷新。
 	const ref = await publicMainRef(request.sourceCheckoutPath);
 	if (ref) {
 		await publicDestination(request.sourceCheckoutPath, ref);

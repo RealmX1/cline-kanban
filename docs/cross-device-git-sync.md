@@ -1,23 +1,36 @@
-# 跨设备 git 同步：公开 origin 发布 main，私有伴生仓承载协调数据
+# 跨设备 Git 同步与 Remote-first 主线
 
 运行时和 CLI 实现在 `src/cross-device-sync/` 与 `src/commands/cross-device-sync.ts`。旧版外部技能独立发布，不能假定具备本协议。
 
-## Public-first v1（默认关闭）
+## Remote-first v1（默认关闭）
 
-启用前先执行[切换核对](research/remote-first-git-baseline-and-existing-task-compatibility.md)。每台设备单独核对 origin 的读取、推送地址和授权。仓内命令仅处理单一 origin/main。先停用旧发布开关，排空并停用旧客户端、外部同步技能和在途写入，完成历史核查与单独授权。外部技能适配时，单向吸收只调用 absorb，交回走 prepare 和 publish。不得回退到旧本机交回或公开任务分支。
+Remote-first（旧称 Public-first）以 **origin/main** 为任务基线和交回依据。origin 可以是公开仓，也可以是私有仓。启用不会更改仓库可见性或授予推送权限。私有 origin 同样要检查目标身份、全部新增历史、作者、内容和授权。若 origin 公开，推送会让任何人都能读取这些历史。另设私有集成线并单独发布公开版本的方案见 [Private-first](research/private-first-integration.md)。
+
+首次启用前先执行[切换核对](research/remote-first-git-baseline-and-existing-task-compatibility.md)。每台设备单独核对 origin 的读取、推送地址和授权。仓内命令仅处理单一 origin/main。先停用旧发布开关，排空并停用旧客户端、外部同步技能和在途写入，完成历史核查与单独授权。外部技能适配时，单向吸收只调用 absorb，交回走 prepare 和 publish。不得回退到旧本机交回或推送任务分支到主线远端。
 
 在项目目录下使用以下命令。第一行只查看，第二行仅在满足上述切换条件后执行。版本和地址指纹写入仓库本地 `kanban.crossDeviceSync.publicFirst`。远端改名、更换 URL 或添加额外推送地址须暂停并重新核对。
 
 ```sh
-kanban cross-device-sync public-first
-kanban cross-device-sync public-first --enable-v1 <fingerprint> --legacy-writers-stopped
+kanban cross-device-sync remote-first
+kanban cross-device-sync remote-first --enable-v1 <fingerprint> --legacy-writers-stopped
 ```
 
-新建工作树从本次刷新固定的 SHA 检出，专用引用 `refs/kanban-public-first/<指纹>/origin/main` 只接受快进。离线或关闭自动刷新时使用这个缓存并告警，无缓存则暂停。普通 Git fetch 不更新这份证据。卡片仍声明 main，历史归属和账本按有效引用区分。列车、自动结案及部署核实公开候选。保留 Current checkout，人工 main 提交需从单独任务工作树复核。
+新建工作树从本次刷新固定的 SHA 检出，专用引用 `refs/kanban-public-first/<指纹>/origin/main` 只接受快进。离线或关闭自动刷新时使用这个缓存并告警，无缓存则暂停。普通 Git fetch 不更新这份证据。卡片仍声明 main，历史归属和账本按有效引用区分。列车、自动结案及部署核实远端是否已接收候选。保留 Current checkout，人工 main 提交需从单独任务工作树复核。
+
+### 已启用项目与新旧客户端
+
+已有 v1 项目直接沿用原配置和在途操作，无须重新启用、复制引用或重做授权。候选、目标或基线变化时仍须重新核验。旧版 CLI 可继续使用 `public-first`。新版把它作为 `remote-first` 的别名，两者共用启用检查，返回相同的 `fingerprint`、`protocol` 和 `publicRef`。未启用时 `publicRef` 为 null，查询不会开启协议。已启用时，查询也会比对绑定指纹。若地址变化，两个入口均报错。先停写，复核 origin 的读写地址和重写规则，误改则恢复已批准的地址。确需更换目标时按首次切换条件重新核对，勿用新指纹覆盖旧记录。
+
+| 入口或数据 | v1 兼容规则 |
+| --- | --- |
+| 项目开关 | 只认本仓唯一的 `publicFirst=v1:<64 位小写十六进制地址指纹>`。未设置时沿用原基线策略。空值、重复、未知版本或额外空白均暂停。不要手填 `remoteFirst` 或 `remote-first`，新版无论它单独存在还是与旧键同存都拒绝，旧技能看不到它，可能误走本地交回。出现异常先停写，核对旧键、目标和待发布记录，勿删旧键重启。 |
+| 主线远端 | `setup --main-remote` 和旧参数 `--public-remote` 都只写 `publicRemote`，同值合并一次，异值在写入前拒绝。该选项不启用 v1。不要手填 `mainRemote` 或 `main-remote`。解析本仓 main 协议时发现这两种键也会暂停。 |
+| 任务和缓存 | 逻辑分支仍为 main。原专用引用继续绑定地址、离线缓存、归属和列车证据。保留 `refs/kanban-pending/` 和 `refs/kanban-cancelled/`，引用摘要、工作树身份和签名输入不变。主线接收通告沿用 `kanban-public-main-notices.json`。 |
+| 技能和在途交回 | 支持 v1 的 `base-branch-sync` 仍读旧键和专用引用，复用 `publicProtocol`、`publicIntent`、`sync-task` 与 `handback-validation` 的原有字段和证据。恢复时先核实远端是否已包含候选，已接收则只对账。未适配 v1 的旧写入者仍须停用。 |
 
 ### 在任务工作树中交回
 
-只允许从独立任务工作树发起。**所有启用 Public-first 的项目都默认在通过授权和验证后直接推送到 origin/main，无需额外点击。** 已经显式配置弹窗或独立签名时维持原选择。 公开后所有能读这个仓库的人都能看到代码、提交说明和作者信息。拉取、开新任务、单向吸收和各设备部署均不触发这次确认。生产分支、Release 和打标签另行处理。
+只允许从独立任务工作树发起。**所有启用 Remote-first 的项目都默认在通过授权和验证后直接推送到 origin/main，无需额外点击。** 已经显式配置弹窗或独立签名时维持原选择。推送后所有能读这个仓库的人都能看到代码、提交说明和作者信息。拉取、开新任务、单向吸收和各设备部署均不触发这次确认。生产分支、Release 和打标签另行处理。
 
 远端确认已包含新提交后，在本机 Git 共享目录按仓库保留最近三条主线接收通告，只含提交 SHA 和时间，向看板及在线配对设备同步。推送前先经绑定的运行实例核对任务和工作树。断线后重新准备时若远端已包含本任务未结候选，可补记通告。铃铛中展示最近三项，不增加待办、不发起确认或交棒。重复核对同一提交不会再次发布通告。实时刷新失败时返回 `refresh_pending`，下次项目列表刷新仍可读取。本机通告写入失败时返回 `unconfirmed`。两种情况都以 Git 核验结果为准，无需重推。推送成功不代表某台设备已经部署。
 
@@ -25,9 +38,9 @@ kanban cross-device-sync public-first --enable-v1 <fingerprint> --legacy-writers
 
 ### 存量命中何时可复用
 
-修改已有文件时，文件里早已公开的示例凭据不应每次都拦。凭据的真实值可能写在命中行之外，例如续行、拼接或外层多行字符串，所以检查不判断它在哪里结束，只看命中处附近有没有改动。
+修改已有文件时，远端已有的示例凭据不应每次都拦。凭据的真实值可能写在命中行之外，例如续行、拼接或外层多行字符串，所以检查不判断它在哪里结束，只看命中处附近有没有改动。
 
-- **附近的范围**：命中行前后至少各 10 行。命中所在的连续非空行再长也整段算入。范围内有增、删、改就拦截，与固定公开基线完全一致才复用。连同附近内容一起复制，也算新增。
+- **附近的范围**：命中行前后至少各 10 行。命中所在的连续非空行再长也整段算入。范围内有增、删、改就拦截，与固定远端基线完全一致才复用。连同附近内容一起复制，也算新增。
 - **为什么是 10 行**：用仓库现有源码量过，除一处外，命中所在的完整语句都落在同一段连续非空行里，那一处伸出 8 行。取 10 留出余量，再加大只会增加误拦。
 - **本机路径例外**：只要求命中行原样保留、次数不增。这类值通常都在行内，又大量存在于既有测试和文档。
 - **绝不复用**：私钥头、高危令牌前缀、私有仓地址、二进制，以及一处命中本身就跨行的写法。
@@ -68,7 +81,7 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 ```
 
 1. absorb 只吸收，保留原 SHA 和 detached 状态。Git 不能无损快进工作树或存在合并冲突时手动处理，再重试。
-2. prepare 先在对象库构建合并候选并扫描，通过后再前移工作树 HEAD，列出区间、提交和确认摘要；扫描拦截时不污染 HEAD，并只返回不含敏感正文的结构化定位元数据（提交、路径、行号与规则类别）。扫描涵盖中间提交、路径、内容、作者及提交者，无法读取、二进制、私有地址和非公开邮箱等均会拦截。只接受 GitHub noreply 或保留的示例邮箱。固定公开基线中同路径、同模式的相同文本文件可复用。修改已有文件时按上文「存量命中何时可复用」处理。内部路径可以删除，不能新增或修改。未公开提交里新增后再删，仍会在新增的那笔提交上拦下。本地提交前可用 `kanban cross-device-sync check-publication --staged`（或自动触发的 pre-commit 钩子）离线预检暂存区与 `user.email`。规则有误报与漏报可能，须人工审阅完整范围。
+2. prepare 先在对象库构建合并候选并扫描，通过后再前移工作树 HEAD，列出区间、提交和确认摘要；扫描拦截时不污染 HEAD，并只返回不含敏感正文的结构化定位元数据（提交、路径、行号与规则类别）。扫描涵盖中间提交、路径、内容、作者及提交者，无法读取、二进制、私有地址和非公开邮箱等均会拦截。只接受 GitHub noreply 或保留的示例邮箱。固定远端基线中同路径、同模式的相同文本文件可复用。修改已有文件时按上文「存量命中何时可复用」处理。内部路径可以删除，不能新增或修改。未推送提交里新增后再删，仍会在新增的那笔提交上拦下。本地提交前可用 `kanban cross-device-sync check-publication --staged`（或自动触发的 pre-commit 钩子）离线预检暂存区与 `user.email`。规则有误报与漏报可能，须人工审阅完整范围。
 3. 仅在 prompt 模式下，在网页核对目标、区间和验证结果。等待确认时不占用主线锁。人工终端请从已登记的任务工作树或其子目录执行，工作树外的 `--repo` 不能替代发起目录的归属核验。需要长时间等待时，使用能够持续运行的前台或受管后台执行。CLI 自身默认最多等待 24 小时，外层命令超时可提前终止。CLI 失联时会清除请求，运行实例重启后需要重新发起。网页确认只表示决定已交付，最终结果以 CLI 核实的远端包含关系为准。免签模式无需这一步。签名模式需管理员以 `git config --local kanban.crossDeviceSync.publisherKey "$(cat publisher-public.pem)"` 设置 EC 或 RSA 公钥（SPKI PEM），发布命令增加 `--approve-publication <signature>`。由工作 Agent 无法访问私钥的独立发布者核对后签名。approval 为 `kanban-publication-v1`、已绑定的完整远端引用、base、candidate 四行以 LF 连接、无末尾换行的 SHA-256 小写十六进制摘要。签名方应独立重算并比对。对这 64 个 ASCII 字符签名，例如在隔离签名环境执行 `printf %s "$approval" | openssl dgst -sha256 -sign publisher-private.pem | openssl base64 -A`。只把输出的签名交给调用者。
 4. publish 核对已验证的 candidate 和项目确认方式。命令重新检查历史、工作树和目标，证明是快进后以预期旧值为条件只更新 main。远端抢先前进时重新 prepare 并验证，不能复用旧摘要。
 5. 断网时检查 outcome。pending 表示本机 `refs/kanban-pending/` 引用保护候选，保留工作树。重启后在原工作树重新 prepare，若远端已包含提交则直接确认 integrated。若决定不发布或已改写提交，执行 `kanban cross-device-sync sync-task cancel --candidate <完整旧 SHA>`。取消会归档原引用以保留对象。进程意外退出后若仍有本机锁，先核对持有者和在途操作。
@@ -85,47 +98,47 @@ kanban cross-device-sync sync-task publish --validated <candidate> --expected-ap
 
 ### 推送后各机如何更新
 
-公开主线接收后，各机可以各自快进。部署与 Git 交回分开验收。已授权的设备上，由 Agent 核实候选与本机状态后启动标准自动执行器。部署前逐项核对可复用的验证证据，缺少的类型检查、lint、核心运行时、协议集成和 Web 检查由本机补跑。还需验证依赖、打包版本的浏览器行为、会话交接与实际运行状态。完整运行时回归按部署配置在上线前或后台执行，可复用有效的整树收据。不能将一次公开推送、其他机器通过测试或相同的版本号视为所有设备部署成功。见[本机部署与验证](local-redeployment-standard-entry-and-offline-recovery.md)。
+远端主线接收后，各机可以各自快进。部署与 Git 交回分开验收。已授权的设备上，由 Agent 核实候选与本机状态后启动标准自动执行器。部署前逐项核对可复用的验证证据，缺少的类型检查、lint、核心运行时、协议集成和 Web 检查由本机补跑。还需验证依赖、打包版本的浏览器行为、会话交接与实际运行状态。完整运行时回归按部署配置在上线前或后台执行，可复用有效的整树收据。不能将一次远端推送、其他机器通过测试或相同的版本号视为所有设备部署成功。见[本机部署与验证](local-redeployment-standard-entry-and-offline-recovery.md)。
 
 ## 两种工作方式的背景
 
-未开启 Public-first 的项目，旧式 base branch sync 只合进本设备的 local main。多台设备之间要靠手动 push/fetch 才能拿到彼此的提交，main 因此可能不一致。不改走 PR 工作流；改成三条分开的线：
+未开启 Remote-first 的项目，旧式 base branch sync 只合进本设备的 local main。多台设备之间要靠手动 push/fetch 才能拿到彼此的提交，main 因此可能不一致。不改走 PR 工作流；改成三条分开的线：
 
 | 线 | 在哪里 | 何时推进 | 用途 |
 | --- | --- | --- | --- |
-| 集成线 `main` | 公开 origin | handback 落地时先条件推送，成功后才算落地 | 新 task 的默认基线 |
-| 绿水位 | 私有伴生仓 `refs/kanban-coordination/<base>/green/<platform>` | 测试列车在该平台判绿，且提交已进入公开 main | 跨设备可见的验证状态 |
+| 集成线 `main` | origin | handback 落地时先条件推送，成功后才算落地 | 新 task 的默认基线 |
+| 绿水位 | 私有伴生仓 `refs/kanban-coordination/<base>/green/<platform>` | 测试列车在该平台判绿，且提交已进入远端 main | 跨设备可见的验证状态 |
 | deploy-ready | 私有伴生仓 `refs/kanban-coordination/<base>/deploy-ready` | 各必需平台对同一提交出具完整证明 | 各设备跟进部署的信号（与 prod 无关） |
 
 这一思路与 Cursor 2026 年初的长程多 agent 实验一致：大家直接写同一个共享分支，接受一个小而稳定的错误率，另外维护一个「绿」分支兜底。
 
 ## 两个远端的分工
 
-原则：**每类数据只有一个权威远端**。origin 是公开 fork：GitHub 不能按分支限制读取，公开 fork 也不能单独改成私有，所以内部数据放进另建的私有仓（不是 fork）。
+**每类数据只有一个权威远端**。本仓使用公开 fork 作为 origin，内部数据放进独立的私有伴生仓。即便项目的 origin 本身私有，协调仓仍须与主线仓分离。
 
 | 数据 | 权威远端 |
 | --- | --- |
-| `main` | 公开 origin |
+| `main` | origin |
 | 绿水位、条件采纳、deploy-ready、红灯认领（`refs/kanban-coordination/*`） | 私有伴生仓 |
 | 部署影响声明 `refs/notes/kanban/deploy-impact`、判绿证明 `refs/notes/kanban/green-attestations` | 私有伴生仓 |
 | 失败记录 issue | 私有伴生仓的 GitHub Issues（认领里只存链接，以后换 Linear 成本很低） |
-| task 分支、WIP 备份 | 私有伴生仓 `refs/backups/<设备>/*`，**不再推公开 origin** |
+| task 分支、WIP 备份 | 私有伴生仓 `refs/backups/<设备>/*`，**不推送到 origin** |
 
-- 协调仓的所有读取地址和推送地址须指向同一个已核验的 GitHub 私有仓，或同一本机路径，并与公开仓分离。访问前通过 `git-private-backup-mirror.ts` 核对私有可见性。推送时重新核对，直接使用已固定的地址，遇到二次地址重写、目标切换或无法确认私有时停止。开失败记录 issue 仅使用已核验的私有 GitHub 仓。允许 Git 通过 pushInsteadOf 将 HTTPS 推送改为同一私仓的 SSH 地址，该规则只作用于推送。并行读取同一地址时可共用尚未结束的可见性检查，写入始终单独核验。
-- 私有仓只承载协调数据，不是第二个代码来源：绿水位只发布已进入公开远端 main（本机 remote-tracking）的提交，deploy-ready 指向公开 main 之外的提交时不跟进。
-- 私有仓不可达或门禁拒绝时，结果按「未知」处理：认领状态未知时，仅暂停相关自动派修，认领恢复后复查；deploy-ready 未知时，不派发跟进部署。
-- 外部贡献者的 PR 直接合进公开仓的 main，各设备经定时 ff-only 拉取拿到。
+- 协调仓的所有读取地址和推送地址须指向同一个已核验的 GitHub 私有仓，或同一本机路径，并与主线仓分离。访问前通过 `git-private-backup-mirror.ts` 核对私有可见性。推送时重新核对，直接使用已固定的地址，遇到二次地址重写、目标切换或无法确认私有时停止。开失败记录 issue 仅使用已核验的私有 GitHub 仓。允许 Git 通过 pushInsteadOf 将 HTTPS 推送改为同一私仓的 SSH 地址，该规则只作用于推送。并行读取同一地址时可共用尚未结束的可见性检查，写入始终单独核验。
+- 协调仓只承载协调数据。绿水位只发布已进入远端 main 的提交（v1 读专用引用，其他项目读本机远端跟踪引用），deploy-ready 指向远端 main 之外的提交时不跟进。
+- 协调仓不可达或门禁拒绝时，结果按「未知」处理：认领状态未知时，仅暂停相关自动派修，认领恢复后复查；deploy-ready 未知时，不派发跟进部署。
+- 外部贡献者的 PR 直接合进主线仓的 main，各设备经定时 ff-only 拉取拿到。
 
 ## 配置（按仓库，存于本机 git config）
 
-全部键在 `kanban.crossDeviceSync.*` 下，用 `kanban cross-device-sync setup` 写入（`git config` 同样可以）：
+下列常规配置键在 `kanban.crossDeviceSync.*` 下，用 `kanban cross-device-sync setup` 写入。协议键异常时仍可用 `setup --auto-refresh false --auto-deploy false` 关停自动行为。
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
-| `publicRemote` | `origin` | 发布 main 的公开远端 |
+| `publicRemote` | `origin` | 主线远端，对应 `--main-remote`，v1 仅接受 origin |
 | `coordinationRemote` | 无 | 私有伴生仓的远端名；setup 时 fail-closed 核验私有 |
 | `autoRefresh` | `true` | runtime 是否自动 ff-only 拉取 |
-| `publishBaseOnLanding` | `false` | skill 落地时是否先条件推送公开远端 |
+| `publishBaseOnLanding` | `false` | 旧技能落地时是否先条件推送主线远端，启用 Remote-first 前须关闭 |
 | `autoDeploy` / `autoDeployAuthorizationQuote` | `false` / 无 | deploy-ready 前进后是否派发「跟进部署」agent 任务；开启时必须登记用户授权原话 |
 | `deployReadyPlatforms` | darwin-arm64-node22 | 发布必需平台，逗号分隔，独立于设备配对。写法无效时暂停 |
 | `requiredValidationEnvironments` | 空 | 额外固定必需环境，逗号分隔，每项为平台键、根环境 SHA256 和 Web 环境 SHA256，以冒号分隔 |
@@ -149,7 +162,7 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
   - 分叉：只报告，交给 base-branch-sync 吸收。
 - **写入时机**：写入只在与 skill 共用的 base ref 锁内进行。锁是 git common dir 下的 atomic mkdir，runtime 只做非阻塞尝试，绝不等待、绝不偷锁。skill 独立备用路线接管时也跳过。
 - **何时拉**：
-  - runtime 每 5 分钟对已登记项目串行拉一轮（同一 git common dir 只拉一次），同步协调 ref 与两份 notes，并补推本机列车记录的绿水位（判绿当时私有仓不可达、或提交还没进入公开 main 的情况）；
+  - runtime 每 5 分钟对已登记项目串行拉一轮（同一 git common dir 只拉一次），同步协调 ref 与两份 notes，并补推本机列车记录的绿水位（判绿当时私有仓不可达、或提交还没进入远端 main 的情况）；
   - 新建任务工作树前（确认工作树还不存在后、在 setup 锁外）先拉一次，并在后台取回协调 ref（网络超时 8 秒，失败不阻塞）。
   - 跳过、分叉、需要补装依赖、协调同步失败、派发失败等状况写进 runtime 告警日志；同一状况连续出现只告警一次。
   - 测试进程默认用 `KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED=1` 关闭自动拉取。
@@ -175,9 +188,9 @@ kanban cross-device-sync setup --repo <主仓> --coordination-remote kanban-priv
 
 严格绿证和条件采纳只信任指定私仓中的写入者。设备配对仅用于看板展示，不赋予证据写入权限。授予协调仓写权限前应确认对方能按相同标准出具列车结论。不要将个人远端地址、收据本机路径、日志或凭据写入证明。
 
-**严格绿证**　A 机把完整的列车结果另存为 `strict-train-green` 记录，和旧版判绿声明共用 green-attestations notes。证据包括基准分支、平台、运行编号、提交、树、内容清单摘要、策略文件对象 ID、根和 Web 依赖环境摘要、完整通过阶段（含生产包浏览器验收）及时间。环境摘要绑定完整 Node 版本、ABI、锁文件与实际安装元数据。若当时离线或提交尚未进入公开主线，定时补推会检查本机留存的证明与水位是否对应。仅有旧水位或旧版判绿声明时不能推导出完整证明。
+**严格绿证**　A 机把完整的列车结果另存为 `strict-train-green` 记录，和旧版判绿声明共用 green-attestations notes。证据包括基准分支、平台、运行编号、提交、树、内容清单摘要、策略文件对象 ID、根和 Web 依赖环境摘要、完整通过阶段（含生产包浏览器验收）及时间。环境摘要绑定完整 Node 版本、ABI、锁文件与实际安装元数据。若当时离线或提交尚未进入远端主线，定时补推会检查本机留存的证明与水位是否对应。仅有旧水位或旧版判绿声明时不能推导出完整证明。
 
-B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平台的 green ref 和证明到临时引用。校验公开基线归属、目标祖先关系、提交与树、策略、平台及两套实际环境。同平台、同提交有多份证明时，先按完整环境和策略筛选，再取其中最新一份。只有完全覆盖目标的证据才可免发同一趟车。祖先证据仅作为待测增量的起点。遇到本机最新真实失败时以本机事实为准。结果不写入本机绿灯槽位，不生成本地部署收据。查状态和 dry-run 只展示最近 60 秒内绑定相同地址的核验快照，正式准入须在线重新核验。核验超时、缺证或地址异常时只按本地证据判断。私有可见性探测与证据抓取分别有 10 秒进程超时，读取结束前清理临时引用。临时断网期间只读展示仍可使用有效期内的快照，确认远端撤回证明后清除快照。
+B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平台的 green ref 和证明到临时引用。校验远端基线归属、目标祖先关系、提交与树、策略、平台及两套实际环境。同平台、同提交有多份证明时，先按完整环境和策略筛选，再取其中最新一份。只有完全覆盖目标的证据才可免发同一趟车。祖先证据仅作为待测增量的起点。遇到本机最新真实失败时以本机事实为准。结果不写入本机绿灯槽位，不生成本地部署收据。查状态和 dry-run 只展示最近 60 秒内绑定相同地址的核验快照，正式准入须在线重新核验。核验超时、缺证或地址异常时只按本地证据判断。私有可见性探测与证据抓取分别有 10 秒进程超时，读取结束前清理临时引用。临时断网期间只读展示仍可使用有效期内的快照，确认远端撤回证明后清除快照。
 
 **条件采纳**　独立引用为 `refs/kanban-coordination/<base>/conditional/<platform>`。每次写入以旧值为前提，提交仅含 `decision.json`，父提交保留前一结论。采纳只适用于同一目标提交、同一环境和指定的失败证据，最长 24 小时。撤销必须逐字段匹配原决定。同一提交撤销后不得重开。并发写入未成功时保留已有决定，禁止强制覆盖。读取只认私仓在线结果，断网、超时、过期或撤销立即失去采纳资格。不能据此发绿证、解除红灯认领、推进 deploy-ready 或许可发布。实际交回还须由独立仓库内的执行器完成落地前复核，联调前保持保守门禁。
 
@@ -208,7 +221,7 @@ B 机在发车预检或交回规划时，用一次原子 fetch 读取对应平�
   - 有效类别 = 声明 ∪ 分类器，只收紧不放宽。
   - 分歧（分类器有而声明没有，或反之）单列出来，用于改进分类器和收尾提示。
   - 第一个含不可越过类别的落地之前的提交是分界点。分界点包含当前部署且已有判绿证明时，保留历史分批分析结果。普通自动跟进只使用已通过严格证明检查的原目标，不能直接改用分界点。
-  - CLI 会先取回两份 notes；取回失败、或终点不在公开远端 base 里时，不给可直接部署的目标，并标为需要复核。
+  - CLI 会先取回两份 notes；取回失败、或终点不在主线远端 base 里时，不给可直接部署的目标，并标为需要复核。
 
 - **用于红灯归因**（`src/mainline-test-train/triage-deploy-impact-evidence.ts`）：列车定位到首坏提交后，读取它带入的全部提交上的声明，写进归因报告旁的附属文件与修复任务。归因报告本身是各工作树共用的冻结格式，不加字段。
   - 提交 trailer 与本机记录都认不出责任任务时，用声明认定并回派。条件是：声明读全了，带入的非合并提交都有声明，且全部来自本机实例、本工作区的同一任务。
@@ -246,7 +259,7 @@ ws-b 保留配对、授权与任务归属。普通部署不向离线端索取即
 
 ### 设备加入及授权
 
-每台设备分别确认适用角色。已有本仓唯一明确绑定的试点设备沿用原有配置，逐次核对全部实际地址、GitHub 名称和私有性。新增或自动补配前还需本机独立登记预期仓库 ID。Public-first 只说明公开主线交回方式。试点要求随版本分发，适用于启用 Public-first 且 origin 对应 GitHub RealmX1/cline-kanban 的设备。既无登记也无已有绑定时提示核对角色，暂停自动派修和未核验的私仓访问。其他项目可以显式加入，没有协调需求和远端的单机仍能派修。只要已配置协调仓，未知认领均不得超时放行。用 `kanban instance show` 核对持久实例 ID，用不带启用参数的 `kanban cross-device-sync public-first --repo <主仓>` 核对 origin 指纹。目标机用户在主仓本地 Git 配置 `kanban.crossDeviceSync.configurationPolicy` 登记单个 JSON 值。以下为格式示意，不能照搬设备间的值。
+每台设备分别确认适用角色。已有本仓唯一明确绑定的试点设备沿用原有配置，逐次核对全部实际地址、GitHub 名称和私有性。新增或自动补配前还需本机独立登记预期仓库 ID。Remote-first 只决定主线权威来源。试点要求随版本分发，适用于启用 Remote-first 且 origin 对应 GitHub RealmX1/cline-kanban 的设备。既无登记也无已有绑定时提示核对角色，暂停自动派修和未核验的私仓访问。其他项目可以显式加入，没有协调需求和远端的单机仍能派修。只要已配置协调仓，未知认领均不得超时放行。用 `kanban instance show` 核对持久实例 ID，用不带启用参数的 `kanban cross-device-sync remote-first --repo <主仓>` 核对 origin 指纹。目标机用户在主仓本地 Git 配置 `kanban.crossDeviceSync.configurationPolicy` 登记单个 JSON 值。以下为格式示意，不能照搬设备间的值。
 
 ```json
 {
