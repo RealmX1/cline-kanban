@@ -1,0 +1,80 @@
+import { TRPCClientError } from "@trpc/client";
+import {
+	reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime as issueNonce,
+	readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests as readNonce,
+} from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
+import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import {
+	BrowserAccessLost,
+	ConversationPanel,
+	type ConversationTransport,
+	type ReferenceProps,
+	RejectedInput,
+	StaleReference,
+} from "./conversation-panel";
+
+export type { ConversationReference } from "./conversation-panel";
+
+function denied(error: unknown) {
+	if (!(error instanceof TRPCClientError)) return false;
+	const response = error.meta?.response;
+	const status = response instanceof Response ? response.status : undefined;
+	return status === 401 || status === 403 || ["UNAUTHORIZED", "FORBIDDEN"].includes(error.data?.code);
+}
+async function renew() {
+	const status = await fetch("/api/passcode/status", { credentials: "same-origin", cache: "no-store" });
+	if (status.status === 401 || status.status === 403) throw new BrowserAccessLost();
+	if (!status.ok) throw new Error("暂时无法连接看板");
+	const auth = await status.json();
+	if (auth?.authenticated !== true) throw new BrowserAccessLost();
+	try {
+		await issueNonce();
+	} catch (error) {
+		if (denied(error)) throw new BrowserAccessLost();
+		throw error;
+	}
+}
+async function connect<T>(action: (api: ReturnType<typeof getRuntimeTrpcClient>["chiefConversation"]) => Promise<T>) {
+	try {
+		if (!readNonce()) await renew();
+		return await action(getRuntimeTrpcClient(null).chiefConversation);
+	} catch (error) {
+		if (error instanceof TRPCClientError) {
+			if (denied(error)) throw new BrowserAccessLost();
+			if (error.data?.code === "CONFLICT") {
+				if (error.message.startsWith("引用已失效")) throw new StaleReference(error.message);
+				throw new RejectedInput(error.message);
+			}
+			if (error.data?.code === "SERVICE_UNAVAILABLE") throw new RejectedInput("对话服务暂不可用，草稿已保留");
+			if (error.data?.code === "BAD_REQUEST")
+				throw new RejectedInput(
+					error.message === "这条消息不适合发往体验会话" ? error.message : "消息或引用无效，请核对后再发",
+				);
+		}
+		throw error;
+	}
+}
+
+export const cockpitConversationTransport: ConversationTransport = {
+	async snapshot(inputId) {
+		const read = () => connect((api) => api.snapshot.mutate({ inputId }));
+		try {
+			return await read();
+		} catch (error) {
+			// 运行时重启会同时更换本机 Cookie 和页面 nonce。只重试读取，从不重投输入、停止或回答。
+			if (!(error instanceof BrowserAccessLost)) throw error;
+			await renew();
+			return read();
+		}
+	},
+	wait: (after, signal) =>
+		connect((api) =>
+			api.waitForChange.mutate({ after }, { signal, context: { sendAsIndependentHttpRequest: true } }),
+		),
+	send: (input) => connect((api) => api.send.mutate(input)),
+	stop: (inputId, turnId) => connect((api) => api.stop.mutate({ inputId, turnId })),
+};
+
+export function CockpitConversation(props: ReferenceProps) {
+	return <ConversationPanel {...props} embedded={cockpitConversationTransport} />;
+}

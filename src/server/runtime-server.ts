@@ -17,6 +17,7 @@ import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { allowChairTransport, type ChairInstallation, chairHeader, installChair } from "../chair/owner";
+import type { ConversationConnection } from "../chief-of-staff/connection";
 import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handling";
 import { type CockpitProviders, type CockpitWriteGrant, registerSource } from "../cockpit/registry";
@@ -332,6 +333,8 @@ interface DisposeTrackedWorkspaceResult {
 export interface CreateRuntimeServerDependencies {
 	/** 只由受信的隔离组合根注入。普通启动不安装主持写能力。 */
 	chair?: ChairInstallation;
+	/** 隔离实例把对话连接交给运行时托管，随运行时关闭。 */
+	chiefConversation?: ConversationConnection;
 	cockpitProviders?: CockpitProviders;
 	cockpitWriteGrant?: (request: IncomingMessage) => CockpitWriteGrant | undefined;
 	workspaceRegistry: WorkspaceRegistry;
@@ -2917,6 +2920,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						}
 					: undefined,
 			onCockpitSourceChange: cockpit.invalidate,
+			chiefConversation: deps.chiefConversation,
 			cockpitSessionId: webUiPageLoadRequestOriginNonceBrowserSessionBound
 				? createHash("sha256")
 						.update(String(req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]))
@@ -3768,6 +3772,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),
 			cockpitBackfill.stop(),
+			deps.chiefConversation?.close(),
 			recoveredCockpitAnswers,
 			Promise.resolve().then(() => {
 				stopReviewObserver?.();
