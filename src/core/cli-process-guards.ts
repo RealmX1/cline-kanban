@@ -130,6 +130,7 @@ export function resolveCliTrpcTimeoutMs(argv: readonly string[] = process.argv):
 
 function isTaskIndexingSupportTriageInvocation(argv: readonly string[]): boolean {
 	const [command, subcommand] = readSyncTaskOperands(argv);
+	if ((command === "task" || command === "tasks") && subcommand === "lookup") return true;
 	if (command === "cross-device-sync" && subcommand === "configuration-triage") return true;
 	const index = argv.indexOf("support");
 	return index >= 0 && argv[index + 1] === "triage-incoming-work-item";

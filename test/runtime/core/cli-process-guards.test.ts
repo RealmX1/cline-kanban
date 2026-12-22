@@ -13,6 +13,15 @@ import {
 } from "../../../src/core/cli-process-guards";
 
 describe("cli-process-guards", () => {
+	it("查卡使用长预算，其他命令里的同名条件不延长等待", () => {
+		vi.stubEnv("KANBAN_CLI_HARD_TIMEOUT_MS", "");
+		try {
+			expect(resolveCliHardTimeoutMs(["node", "kanban", "task", "lookup", "旧卡"])).toBe(240000);
+			expect(resolveCliHardTimeoutMs(["task", "list", "--query", "lookup"])).toBe(35000);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
 	describe("公开主线确认等待", () => {
 		const sync = ["cross-device-sync", "sync-task"];
 		it.each([

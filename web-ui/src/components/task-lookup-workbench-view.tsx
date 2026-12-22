@@ -1,3 +1,4 @@
+import { splitAgentPromptImageAttachmentReferences } from "@runtime-agent-prompt-image-attachment-reference";
 import { ArrowLeft, ExternalLink, Plus, Search, Send, Square } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { TaskWorkbench } from "@/components/detail-panels/task-workbench";
@@ -468,6 +469,22 @@ export function TaskLookupWorkbenchView({
 					disabled={controller.isPending}
 				/>
 				<div className="flex justify-end gap-2">
+					{!controller.conversation?.turns.length &&
+					!controller.scope.projectIds.length &&
+					!controller.scope.columnIds.length ? (
+						<Button
+							type="button"
+							disabled={
+								primaryActionDisabled ||
+								splitAgentPromptImageAttachmentReferences(controller.draftQuestion).imageAttachmentReferences
+									.length > 0
+							}
+							title="仅单轮纯文本，未连接时回退本机常规查卡"
+							onClick={() => void controller.submitQuestion(true)}
+						>
+							热索引单问（实验）
+						</Button>
+					) : null}
 					{controller.isRunning ? (
 						<Button
 							icon={<Square size={13} />}

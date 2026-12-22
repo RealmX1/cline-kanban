@@ -1,0 +1,283 @@
+import { createHash } from "node:crypto";
+import pLimit from "p-limit";
+import type { TaskIndexingMaterial } from "../core/task-indexing-support-contract";
+import type { TaskLookupTurn } from "../core/task-lookup-conversation-contract";
+import { HOT_LOOKUP_MODEL, startHotLookupCodex } from "./hot-task-lookup-codex";
+
+type Material = TaskIndexingMaterial;
+type Host = Pick<Awaited<ReturnType<typeof startHotLookupCodex>>, "ask" | "inject" | "close"> & {
+	readonly disconnected?: boolean;
+};
+type Collect = (refs: Material["taskReference"][]) => Promise<{ materials: Material[]; missingContextParts: string[] }>;
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const keyOf = ({ taskReference: r }: Material) =>
+	hash(JSON.stringify([r.workspaceId, r.taskId, r.taskIncarnationCreatedAtEpochMs])).slice(0, 12);
+// 本机冻结样本中前 1024 张覆盖 25/27 题，80 字题面和创建日期配置实测总输入约 94k token。
+const promptLength = 80;
+const sources = ["标题", "题面（作者未核）", "简介（作者未核）", "Agent 进展"];
+function creationDay(m: Material) {
+	return new Date(m.taskReference.taskIncarnationCreatedAtEpochMs).toISOString().slice(0, 10);
+}
+
+function terms(text: string) {
+	const normalized = text.toLowerCase();
+	const words = new Set(normalized.match(/[a-z0-9]{3,}/g));
+	for (const match of normalized.matchAll(/(?=([\p{Script=Han}]{2}))/gu)) if (match[1]) words.add(match[1]);
+	return words;
+}
+
+// 只把可能混淆的冷标题给分身作范围判定，不发送冷卡正文或可返回的引用键。
+function lookupBoundary(materials: Material[], cards: Map<string, Material>, question: string, askedAt: number) {
+	const query = terms(question);
+	// 只有以卡号本身为目标的短问才强制拒答，复杂问题中它可以是后续任务的线索。
+	const requestedId = question
+		.trim()
+		.match(
+			/^(?:(?:请|帮我)?(?:查找|查询|查|打开|找|看|find|show|get)?\s*(?:任务|卡片|卡|task)?\s*)#?([a-z0-9]{3,})[？?。!！]?$/iu,
+		)?.[1]
+		?.toLowerCase();
+	const frequency = new Map<string, number>();
+	const cold: Array<{ m: Material; title: string; common: string[]; exact: boolean }> = [];
+	for (const m of materials) {
+		if (m.movedOut || m.taskReference.taskIncarnationCreatedAtEpochMs > askedAt) continue;
+		const title = m.title.slice(0, 64);
+		const common = [...terms(title)].filter((word) => query.has(word));
+		for (const word of common) frequency.set(word, (frequency.get(word) ?? 0) + 1);
+		const exact = query.has(m.taskReference.taskId);
+		if (!cards.has(keyOf(m)) && (exact || common.length)) cold.push({ m, title, common, exact });
+	}
+	const weight = (word: string) => 1 / (frequency.get(word) ?? 1);
+	const hints = cold
+		.map((item) => ({ ...item, score: item.exact ? Infinity : item.common.reduce((s, w) => s + weight(w), 0) }))
+		.sort((a, b) => b.score - a.score)
+		.slice(0, 16);
+	return {
+		exactOutside:
+			Boolean(requestedId) &&
+			cold.some(({ m }) => m.taskReference.taskId === requestedId) &&
+			![...cards.values()].some((m) => m.taskReference.taskId === requestedId),
+		outsideTitles: hints.map(({ m, title }) => [m.taskReference.workspaceId, title, creationDay(m)]),
+		// 追溯源头时，若更早的同项目冷卡也包含罕见主题词，仅凭后续卡不能断定最初来源。
+		ambiguousOrigin(selected: Pick<Material, "taskReference" | "title">[]) {
+			if (!/\b(original|earliest|initial|first)\b|最早|最初|原先|原始|源头/iu.test(question)) return false;
+			return cold.some(({ m, common }) => {
+				const sameProject = selected.filter(
+					(item) => item.taskReference.workspaceId === m.taskReference.workspaceId,
+				);
+				return (
+					sameProject.length > 0 &&
+					sameProject.every(
+						(item) =>
+							item.taskReference.taskIncarnationCreatedAtEpochMs >
+							m.taskReference.taskIncarnationCreatedAtEpochMs,
+					) &&
+					common.some(
+						(w) =>
+							(frequency.get(w) ?? 0) <= Math.max(2, materials.length / 100) &&
+							sameProject.some((item) => terms(item.title.slice(0, 64)).has(w)),
+					)
+				);
+			});
+		},
+	};
+}
+
+function row(m: Material, cap: number) {
+	return [
+		keyOf(m),
+		m.taskReference.workspaceId,
+		m.taskReference.taskId,
+		m.title.slice(0, 64),
+		m.prompt.trim().slice(0, cap),
+		m.taskDescription?.slice(0, 64) ?? "",
+		m.latestTaskProgressSummaryText?.slice(0, 32) ?? "",
+		creationDay(m),
+	];
+}
+export function hotLookupRows(materials: readonly Material[], limit = 1024, cap = promptLength) {
+	const ranked = materials
+		.filter((m) => !m.movedOut)
+		.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) || keyOf(a).localeCompare(keyOf(b)))
+		.slice(0, limit);
+	const cards = new Map(ranked.map((m) => [keyOf(m), m]));
+	if (cards.size !== ranked.length) throw new Error("热索引卡片键冲突。");
+	return { cards, lines: new Map(ranked.map((m) => [keyOf(m), JSON.stringify(row(m, cap))])) };
+}
+
+export function createHotTaskLookup(start: () => Promise<Host> = startHotLookupCodex) {
+	const serial = pLimit(1);
+	let host: Host | undefined;
+	let base = new Map<string, string>();
+	let prefix = "";
+	let baseSize = 0;
+	let appendedSize = 0;
+	const reset = async () => {
+		const previous = host;
+		host = undefined;
+		base.clear();
+		await previous?.close();
+	};
+	return {
+		close: () => serial(reset),
+		query: (materials: Material[], question: string, signal: AbortSignal, collect: Collect, askedAt = Date.now()) =>
+			serial(async () => {
+				signal.throwIfAborted();
+				const asOf = Date.now();
+				const { cards, lines } = hotLookupRows(materials);
+				const boundary = lookupBoundary(materials, cards, question, askedAt);
+				const changes = [...lines].filter(([key, line]) => base.get(key) !== line).map(([, line]) => line);
+				for (const key of base.keys()) if (!lines.has(key)) changes.push(JSON.stringify([key]));
+				// 基线仅在注入成功后推进。小变更相对同一基线重算，问答不会回写。
+				let delta = changes.join("\n");
+				const size = Buffer.byteLength(delta);
+				const started = performance.now();
+
+				try {
+					if (!host || host.disconnected || appendedSize + size > baseSize / 4) {
+						await reset();
+						signal.throwIfAborted();
+						const snapshot = [...lines.values()].join("\n");
+						host = await start();
+						await host.inject(`索引资料\n${snapshot}`);
+						base = lines;
+						baseSize = Buffer.byteLength(snapshot);
+						appendedSize = 0;
+						prefix = hash(snapshot);
+						delta = "";
+					} else if (changes.length >= 32 || size >= 8192) {
+						await host.inject(`累计变更\n${delta}`);
+						base = lines;
+						appendedSize += size;
+						prefix = hash(prefix + delta);
+						delta = "";
+					}
+				} catch (error) {
+					await reset();
+					throw error;
+				}
+				// 底稿变更失败须重建；单个临时分身失败不污染已确认的父线程。
+				const reply = await host.ask(
+					JSON.stringify({
+						changes: delta,
+						outsideTitles: boundary.outsideTitles,
+						askedAt: new Date(askedAt).toISOString(),
+						question,
+					}),
+					signal,
+				);
+				const execution: TaskLookupTurn["executions"][number] = {
+					phase: "recall",
+					elapsedMs: Math.round(performance.now() - started),
+					stablePromptPrefixSha256: prefix,
+					resolvedModelId: HOT_LOOKUP_MODEL,
+					inputTokens: reply.usage?.inputTokens,
+					cacheReadTokens: reply.usage?.cachedInputTokens,
+					outputTokens: reply.usage?.outputTokens,
+				};
+				const matches = !boundary.exactOutside && reply.verdict === "direct" ? reply.matches : [];
+				const gaps: string[] = [];
+				const selected = new Map<string, (typeof matches)[number]>();
+				for (const hit of matches) {
+					if (cards.has(hit.key) && !selected.has(hit.key)) selected.set(hit.key, hit);
+				}
+				if (matches.length && !selected.size) throw new Error("热索引只返回未知或已移除的卡片。");
+				if (matches.length !== selected.size) gaps.push("已忽略未知或重复引用，未按相似标题重新绑定。");
+				const eligible: Material[] = [];
+				for (const key of selected.keys()) {
+					const card = cards.get(key);
+					if (!card || card.taskReference.taskIncarnationCreatedAtEpochMs > askedAt) {
+						selected.delete(key);
+						gaps.push("已排除提问后创建的卡片。");
+					} else eligible.push(card);
+				}
+				signal.throwIfAborted();
+				const direct = [...selected.values()];
+				const fresh = direct.length
+					? await collect(eligible.map((m) => m.taskReference))
+					: { materials: [], missingContextParts: [] };
+				const latest = new Map(fresh.materials.map((m) => [keyOf(m), m]));
+				let stale = 0;
+				const candidates = direct.flatMap(({ key, reason, quote }) => {
+					const m = latest.get(key);
+					if (
+						!m ||
+						m.movedOut ||
+						m.columnId !== cards.get(key)?.columnId ||
+						m.sessionId !== cards.get(key)?.sessionId ||
+						m.nativeSessionId !== cards.get(key)?.nativeSessionId ||
+						(m.nativeSessionId !== undefined &&
+							m.sessionIntent &&
+							m.sessionIntent.nativeSessionId !== m.nativeSessionId) ||
+						(m.sessionId && m.sessionIntent && m.sessionId !== m.sessionIntent.taskConversationSessionId) ||
+						JSON.stringify(row(m, promptLength)) !== lines.get(key)
+					) {
+						stale++;
+						return [];
+					}
+					if (!quote.trim()) return [];
+					for (const missing of m.missingContextParts)
+						gaps.push(`${m.taskReference.workspaceId}/${m.taskReference.taskId}:${missing}`);
+					const fields = [m.title, m.prompt, m.taskDescription ?? "", m.latestTaskProgressSummaryText ?? ""];
+					const pos = row(m, promptLength)
+						.slice(3, 7)
+						.findIndex((field) => field.includes(quote));
+					const intent = m.sessionIntent;
+					const original =
+						pos < 0
+							? undefined
+							: intent?.messages.find((msg) => msg.kind === "user_prompt" && msg.text.includes(quote));
+					const evidence: string[] = [];
+					if (pos >= 0 && fields[pos])
+						evidence.push(`${sources[pos]} · 偏移 ${fields[pos].indexOf(quote)} · ${quote.slice(0, 160)}`);
+					if (original && intent)
+						evidence.push(
+							"用户角色消息（作者未核） " +
+								intent.taskConversationSessionId +
+								" / " +
+								original.sourceMessageId +
+								" · 投影偏移 " +
+								original.text.indexOf(quote) +
+								" · " +
+								quote.slice(0, 160),
+						);
+					return {
+						taskReference: m.taskReference,
+						title: m.title,
+						columnId: m.columnId,
+						projectName: m.projectName,
+						matchingReason: reason.slice(0, 300),
+						evidence,
+						limitations: [...(original ? [] : ["未核到对应会话原话。"]), ...m.missingContextParts.slice(0, 18)],
+						sessionId: m.sessionId,
+					};
+				});
+				if (stale && stale === direct.length) throw new Error("候选已变化，请重新查询。");
+				if (stale) gaps.push("部分候选已变化，未采用其证据。");
+				const verified = candidates.filter((candidate) => candidate.evidence.length > 0);
+				if (verified.length < direct.length - stale) gaps.push("已忽略未通过原文核对的摘录。");
+				const ambiguous = boundary.exactOutside || boundary.ambiguousOrigin(verified);
+				const accepted = ambiguous ? [] : verified;
+				const coverage =
+					"热索引单轮查卡，仅覆盖本机 " +
+					cards.size +
+					"/" +
+					materials.length +
+					" 张卡，不含其他实例、历史全文或前轮对话。";
+				return {
+					execution,
+					result: {
+						answerText: accepted.length
+							? coverage
+							: "没找到。" +
+								(reply.verdict === "outside" || ambiguous
+									? "可能的目标在热索引范围外。"
+									: "范围内缺少直接证据。") +
+								coverage,
+						candidates: accepted,
+						contextAsOf: asOf,
+						contextCompleteness: [coverage, ...new Set(gaps), ...fresh.missingContextParts],
+					},
+				};
+			}),
+	};
+}

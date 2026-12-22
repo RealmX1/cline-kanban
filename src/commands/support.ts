@@ -43,7 +43,9 @@ async function withSupportRuntime(
 }
 
 export function registerSupportCommand(program: Command): void {
-	const support = program.command("support").description("共享任务索引、无状态 Agent 与新工作项关系分诊。");
+	const support = program
+		.command("support")
+		.description("共享任务索引与新工作项关系分诊。按意图找旧卡请先用 kanban task lookup。");
 	support
 		.command("get-task-indexing-context")
 		.description("读取共享 L1–L3 Context，不调用模型、不修改任务。")

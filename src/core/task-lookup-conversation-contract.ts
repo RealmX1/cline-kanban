@@ -61,6 +61,7 @@ export const taskLookupModelAnswerSchema = z.object({
 export const taskLookupResultSchema = taskLookupModelAnswerSchema.extend({
 	candidates: z.array(
 		taskLookupCandidateSchema.extend({
+			sessionId: z.string().optional(),
 			projectName: z.string(),
 			title: z.string(),
 			columnId: z.string(),
@@ -72,6 +73,7 @@ export const taskLookupResultSchema = taskLookupModelAnswerSchema.extend({
 export const taskLookupTurnSchema = z.object({
 	turnId: z.string(),
 	requestId: z.string(),
+	hotIndex: z.literal(true).optional(),
 	questionText: z.string(),
 	questionImages: z.array(runtimeTaskImageSchema).optional(),
 	executionOwnerRuntimeProcessInstanceId: z.string().uuid().nullable().optional(),
@@ -147,6 +149,7 @@ export const createTaskLookupConversationRequestSchema = z.object({
 export const submitTaskLookupTurnRequestSchema = z.object({
 	conversationId: z.string().uuid(),
 	requestId: z.string().min(1).max(200),
+	hotIndex: z.literal(true).optional(),
 	questionText: z.string().trim().min(1).max(100000),
 	questionImages: z.array(runtimeTaskImageSchema).default([]),
 	explicitlyRecoveredUnownedTurnId: z.string().optional(),

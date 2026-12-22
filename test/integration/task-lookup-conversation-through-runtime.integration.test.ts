@@ -3,9 +3,13 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { createTRPCProxyClient, httpBatchLink } from "@trpc/client";
 import { createHTTPHandler } from "@trpc/server/adapters/standalone";
+import { Command } from "commander";
 import { expect, it, vi } from "vitest";
+import { registerTaskCommand } from "../../src/commands/task";
+import { getKanbanRuntimePort, setKanbanRuntimePort } from "../../src/core/runtime-endpoint";
 import { loadWorkspaceBoardById, loadWorkspaceContext, saveWorkspaceState } from "../../src/state/workspace-state";
 import { collectTaskIndexingMaterials } from "../../src/task-indexing-support/collect-task-indexing-materials";
+import { createHotTaskLookup } from "../../src/task-indexing-support/hot-task-lookup";
 import { readTaskSessionIntentMaterial } from "../../src/task-indexing-support/read-task-session-intent-material";
 import { executeTaskAnalysisApi } from "../../src/task-indexing-support/task-analysis-api-executor";
 import {
@@ -185,6 +189,50 @@ it("真实 HTTP、共享 Context 与 API 执行器支持多轮查卡、预览和
 		expect(
 			await client.support.getTaskLookupConversation.query({ conversationId: conversation.conversationId }),
 		).toEqual(second);
+		await service.close();
+		let selected = "";
+		const hotLookup = createHotTaskLookup(async () => ({
+			inject: async (text) => {
+				const rows = text
+					.split("\n")
+					.slice(1)
+					.map((line) => JSON.parse(line));
+				selected = rows.find((row) => row[2] === "def34")[0];
+			},
+			ask: async () => ({
+				verdict: "direct" as const,
+				matches: [{ key: selected, reason: "查询其他任务", quote: "支持自然语言查卡" }],
+			}),
+			close: async () => {},
+		}));
+		service = createTaskLookupConversationService({ ...dependencies, hotLookup });
+		const oldPort = getKanbanRuntimePort();
+		const previousCode = process.exitCode;
+		const chunks: string[] = [];
+		const write = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+			chunks.push(String(chunk));
+			return true;
+		});
+		try {
+			setKanbanRuntimePort(address.port);
+			vi.stubEnv("KANBAN_TASK_ID", "abc12");
+			vi.stubEnv("KANBAN_PROJECT_PATH", projectPath);
+			const program = new Command();
+			registerTaskCommand(program);
+			await program.parseAsync(["node", "kanban", "task", "lookup", "--hot", "找支持查卡的其他任务"]);
+		} finally {
+			write.mockRestore();
+			setKanbanRuntimePort(oldPort);
+			process.exitCode = previousCode;
+		}
+		const output = JSON.parse(chunks.join(""));
+		expect(output).toMatchObject({
+			ok: true,
+			cards: [{ taskId: "def34", sessionId: "def34", workspaceId: workspace.workspaceId }],
+		});
+		expect(new URL(output.cards[0].url).searchParams.get("task")).toBe("def34");
+		expect(output.cards[0].evidence[0]).toContain("支持自然语言查卡");
+		expect(modelFixture.requests).toHaveLength(4);
 		expect(await loadWorkspaceBoardById(workspace.workspaceId)).toEqual(originalBoard);
 	} finally {
 		await service.close();

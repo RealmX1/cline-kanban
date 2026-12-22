@@ -37,6 +37,21 @@ function expectFixtureProcessExited(pid: number) {
 afterEach(() => vi.useRealTimers());
 
 describe("Codex 独享 stdio 请求连接", { timeout: 30_000 }, () => {
+	it("单轮订阅会转发通知，拒绝服务端要求的额外操作，并只报告一次关闭", async () => {
+		const fixture = createFixtureConnectionInput(`
+send({method:"turn/started",params:{threadId:"one"}});
+send({id:request.id,method:"item/tool/call",params:{}});
+`);
+		const onNotification = vi.fn();
+		const onConnectionClosed = vi.fn();
+		await expect(
+			withCodexAppServerRequestConnection({ ...fixture, onNotification, onConnectionClosed }, (port) =>
+				port.request("fixture/start", {}),
+			),
+		).rejects.toThrow("拒绝原生交互");
+		expect(onNotification).toHaveBeenCalledWith("turn/started", { threadId: "one" });
+		expect(onConnectionClosed).toHaveBeenCalledOnce();
+	});
 	it("大响应跨 stdout chunks 保留工具输出内的 Unicode 分隔符，并继续分页", async () => {
 		const fixture = createFixtureConnectionInput(`
 const nextPage = request.params.cursor === 'page-2';
