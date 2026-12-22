@@ -10,6 +10,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -84,8 +85,9 @@ import {
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { nodeScriptHeader } from "../../utilities/node-script-header";
 
-// 仅让测试能观察实际创建的目录 watcher，不替换文件系统行为。
+// 观察目录 watcher 及挂载和变更通知触发的 stat，不替换文件系统行为。
 vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
+vi.mock("node:fs/promises", async (original) => ({ ...(await original<typeof fsPromises>()) }));
 
 vi.mock("../../../src/diagnostics/task-session-start-diagnostics-logger", async (importOriginal) => ({
 	...(await importOriginal<typeof TaskSessionStartDiagnosticsModule>()),
@@ -1559,7 +1561,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		expect(fingerprintAfter).not.toBe(fingerprintBefore);
 	});
 
-	it("F08/F09/F10：交接身份捕获无 binding 返回 false 后可重试、实时观察器文件监听唤醒、持久化推进探针支持存量 transcriptPath: null", async () => {
+	it("F08/F09/F10：交接身份捕获无 binding 返回 false 后可重试、实时观察器文件监听唤醒、持久化推进探针支持存量 transcriptPath: null", async (context) => {
 		const gitFixture = createIsolatedGitTestWorkspaceFixture();
 		gitFixturesToCleanup.push(gitFixture);
 		const home = gitFixture.isolatedHomeDirectoryPath;
@@ -1749,53 +1751,73 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 			},
 		});
 		const watch = vi.spyOn(fs, "watch");
+		const stat = vi.spyOn(fsPromises, "stat");
 		try {
 			await activityObserver.observeTaskSessionSummary("ws-f09", liveWatchedSummary, () => liveWatchedSummary);
-			// F09 只验证目录监听。隔离转录仅此一个观察器，移除低频 stat 兜底，避免等待期间
-			// 它先接受输入并关闭原 watcher。生产环境 15 秒兜底的恢复另有专门用例。
-			fs.unwatchFile(watchedTranscriptPath);
-			// macOS 的 watch 返回时原生监听不一定就绪。先用无关文件确认同一 watcher 能收到通知。
 			const directory = dirname(watchedTranscriptPath);
+			expect(watch).toHaveBeenCalledWith(directory, { persistent: false }, expect.any(Function));
 			const watcher = watch.mock.results[watch.mock.calls.findIndex(([path]) => path === directory)];
 			if (watcher?.type !== "return") throw new Error("未挂载 Antigravity 转录监听");
-			const marker = "listener-readiness-probe.txt";
-			let ready = false;
-			let transcriptNotified = false;
-			watcher.value.on("change", (_event, filename) => {
-				if (filename?.toString() === marker) ready = true;
-				if (filename?.toString() === basename(watchedTranscriptPath)) transcriptNotified = true;
+			let closedBeforeFirstAcceptance = false;
+			watcher.value.once("close", () => {
+				closedBeforeFirstAcceptance = observedAcceptedPrompts.length === 0;
 			});
-			await vi.waitFor(
-				() => {
-					if (!ready) appendFileSync(join(directory, marker), ".");
-					expect(ready).toBe(true);
-				},
-				{ timeout: 25_000, interval: 500 },
-			);
+
+			// 在旧文件上核对目录事件过滤。无文件名时也应检查转录，其他文件则应忽略。
+			const before = stat.mock.calls.length;
+			watcher.value.emit("change", "change", "unrelated.txt");
+			expect(stat).toHaveBeenCalledTimes(before);
+			watcher.value.emit("change", "rename", null);
+			expect(stat).toHaveBeenCalledTimes(before + 1);
+			expect(stat).toHaveBeenLastCalledWith(watchedTranscriptPath);
+			// 等挂载和无文件名通知触发的检查读完旧文件，避免它们代替下一次事件唤醒。
+			for (const [index, [path]] of stat.mock.calls.entries()) {
+				if (path === watchedTranscriptPath) await stat.mock.results[index].value;
+			}
 			expect(observedAcceptedPrompts).toEqual([]);
-			transcriptNotified = false;
-			observerNowMs = baseTimeMs + 10_500;
-			appendFileSync(
-				watchedTranscriptPath,
-				`${JSON.stringify({
-					step_index: 1,
-					source: "USER_EXPLICIT",
-					type: "USER_INPUT",
-					status: "DONE",
-					created_at: "2026-12-04T09:00:10Z",
-					content: "<USER_REQUEST>\n文件监听唤醒捕获的新输入\n</USER_REQUEST>",
-				})}\n`,
-				"utf8",
-			);
-			// 同时要求实际转录事件和接受回调，不手动补读。
-			await vi.waitFor(
-				() => {
-					expect(transcriptNotified).toBe(true);
-					expect(observedAcceptedPrompts).toContain("文件监听唤醒捕获的新输入");
+
+			const appendInput = (step: number, prompt: string) => {
+				observerNowMs = baseTimeMs + (step + 1) * 5_000 + 500;
+				appendFileSync(
+					watchedTranscriptPath,
+					`${JSON.stringify({
+						step_index: step,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						status: "DONE",
+						created_at: new Date(observerNowMs - 500).toISOString(),
+						content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+					})}\n`,
+					"utf8",
+				);
+			};
+
+			// 直接验证已注册的目录回调。低频轮询会关闭并重挂 watcher，不能替它通过这组断言。
+			const first = "文件监听唤醒捕获的新输入";
+			stat.mockClear();
+			appendInput(1, first);
+			watcher.value.emit("change", "change", basename(watchedTranscriptPath));
+			expect(stat).toHaveBeenCalledWith(watchedTranscriptPath);
+			await vi.waitFor(() => expect(observedAcceptedPrompts).toEqual([first]), { timeout: 10_000 });
+			expect(closedBeforeFirstAcceptance).toBe(false);
+
+			// 再静默追加一次，不发模拟事件、不手动补读。macOS 原生通知可能延迟或缺失，
+			// 保留生产观察器的目录监听和 15 秒元数据轮询，验证最终能自动接受输入。
+			const second = "静默追加的下一条输入";
+			appendInput(2, second);
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: "等待 Antigravity 观察器自动接受静默追加的输入",
+					softDeadlineMsExpectedOnUncontendedHost: 25_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 100_000,
 				},
-				{ timeout: 25_000 },
+				() => observedAcceptedPrompts.length >= 2,
+				{ describeLastObservedStateForFailureMessage: () => JSON.stringify(observedAcceptedPrompts) },
 			);
+			expect(observedAcceptedPrompts).toEqual([first, second]);
 		} finally {
+			stat.mockRestore();
 			watch.mockRestore();
 			activityObserver.dispose();
 		}
@@ -1863,7 +1885,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		} finally {
 			progressObserver.dispose();
 		}
-	}, 65_000);
+	}, 135_000);
 
 	it("支持 Peer 会话原生 ACP 复刻、beforeAgentProcessLaunch 前置门控、spawn 即刻盖章、就绪前崩溃续投首条消息与打开失败保留子 ID", async (context) => {
 		const home = createIsolatedHome();
