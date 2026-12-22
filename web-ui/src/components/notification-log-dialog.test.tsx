@@ -273,6 +273,32 @@ describe("NotificationLogDialog", () => {
 		).toBeNull();
 	});
 
+	it("永久档案生命周期为空时退出加载，打开任务并关闭历史窗口", async () => {
+		const onFocusTask = vi.fn(),
+			onOpenChange = vi.fn();
+		archiveRequests.getLifecycle.mockResolvedValueOnce(null);
+		await act(async () =>
+			root.render(
+				<NotificationLogDialog
+					usePermanentArchive
+					open
+					onOpenChange={onOpenChange}
+					groups={[]}
+					entriesSortedByTriggeredAtDescending={[]}
+					onFocusTask={onFocusTask}
+					onMarkGroupVisited={vi.fn()}
+					onMarkAllHistoryVisited={vi.fn()}
+					onClearAll={vi.fn()}
+				/>,
+			),
+		);
+		await act(async () => requireButtonByText("查看原文与判断过程").click());
+		expect(document.body.textContent).toContain("已无可用的生命周期记录");
+		expect(document.body.textContent).not.toContain("正在读取生命周期");
+		await act(async () => requireButtonByText("打开任务").click());
+		expect(onFocusTask).toHaveBeenCalledWith(archivedCandidate.workspaceId, archivedCandidate.taskId);
+		expect(onOpenChange).toHaveBeenCalledWith(false);
+	});
 	it("手动刷新档案也刷新已打开详情，详情读取失败不继续显示旧状态", async () => {
 		await act(async () => {
 			root.render(<PermanentArchiveDialogWithNotificationCenter />);

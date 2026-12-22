@@ -2113,7 +2113,8 @@ export function CardDetailView({
 						size="sm"
 						variant="default"
 						data-testid="peer-readonly-notice-open-management-button"
-						onClick={() =>
+						onClick={(event) => {
+							event.currentTarget.focus({ preventScroll: true });
 							onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
 								expandEndpoints: isPeerInstanceTemporarilyDisconnected,
 								highlightReason: isPeerInstanceTemporarilyDisconnected
@@ -2121,8 +2122,8 @@ export function CardDetailView({
 									: isPeerInstanceProtocolVersionIncompatible
 										? null
 										: "permission_upgrade",
-							})
-						}
+							});
+						}}
 					>
 						管理连接与权限
 					</Button>
@@ -2152,7 +2153,8 @@ export function CardDetailView({
 								size="sm"
 								variant="default"
 								data-testid="peer-permission-notice-open-management-button"
-								onClick={() =>
+								onClick={(event) => {
+									event.currentTarget.focus({ preventScroll: true });
 									onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
 										expandEndpoints: isPeerInstanceTemporarilyDisconnected,
 										highlightReason: isPeerInstanceTemporarilyDisconnected
@@ -2160,8 +2162,8 @@ export function CardDetailView({
 											: isPeerInstanceProtocolVersionIncompatible
 												? null
 												: "permission_upgrade",
-									})
-								}
+									});
+								}}
 							>
 								管理连接与权限
 							</Button>

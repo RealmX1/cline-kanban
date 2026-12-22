@@ -64,7 +64,7 @@ export function PeerTaskClaimSourceDetailsDialog({
 		};
 	}, [claimRecordsAreOnThisInstance, transfer.claimId]);
 	return (
-		<Dialog open onOpenChange={(open) => !open && onClose()}>
+		<Dialog size="reading" expandable open onOpenChange={(open) => !open && onClose()}>
 			<DialogHeader title={transfer.role === "claimed_from_peer_instance" ? "认领来源" : "复制来源"} />
 			<DialogBody>
 				<div className="space-y-3 text-[13px]">
@@ -124,7 +124,7 @@ export function PeerTaskClaimSourceDetailsDialog({
 						) : !relations ? (
 							<p className="text-[12px] text-text-tertiary">正在读取…</p>
 						) : relations.state === "stored" && relations.snapshot ? (
-							<pre className="max-h-60 overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-text-secondary">
+							<pre className="overflow-auto whitespace-pre-wrap rounded bg-surface-2 p-2 text-[11px] text-text-secondary">
 								{relations.snapshot.renderedNeighborhoodSummaryText || "来源卡没有记录到关系。"}
 							</pre>
 						) : (

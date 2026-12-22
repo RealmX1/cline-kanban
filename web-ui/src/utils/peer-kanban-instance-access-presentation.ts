@@ -11,6 +11,23 @@ export type LocalInstancePeerAccessOverview = PeerInstanceAccessOutputs["getLoca
 export type IssuedPeerAccessGrantSummary = PeerInstanceAccessOutputs["listGrants"]["grants"][number];
 export type PeerIngressAccessLogEntry = PeerInstanceAccessOutputs["listIngressAccessLog"]["entries"][number];
 export type PairedPeerLiveStatus = PeerInstanceAccessOutputs["listPairedPeersWithLiveStatus"]["peers"][number];
+export function peerReachabilityTone(status: PairedPeerLiveStatus["reachabilityStatus"]) {
+	return status === "reachable"
+		? { label: "在线", className: "bg-status-green/15 text-status-green border-status-green/35" }
+		: status === "access_denied"
+			? { label: "授权被拒", className: "bg-status-red/15 text-status-red border-status-red/35" }
+			: status === "peer_reported_error"
+				? {
+						label: "安全 / 协议阻断",
+						className: "bg-status-red/15 text-status-red border-status-red/35",
+					}
+				: status === "unreachable"
+					? {
+							label: "不可达",
+							className: "bg-status-orange/15 text-status-orange border-status-orange/35",
+						}
+					: { label: "待探测", className: "bg-surface-3 text-text-secondary border-border" };
+}
 export type PairedPeerSummary = PairedPeerLiveStatus["peer"];
 export type PairedPeerCheckResult = PeerInstanceAccessOutputs["checkPairedPeer"]["check"];
 export type PairedPeerRecheckResponse = PeerInstanceAccessOutputs["recheckPairedPeer"];

@@ -89,7 +89,8 @@ export function TaskOriginalPromptDialog({
 					onClose();
 				}
 			}}
-			contentClassName="max-w-2xl"
+			size="reading"
+			expandable
 		>
 			<DialogHeader title={history ? "历史 Prompt" : "Original prompt"} icon={<FileText size={16} />} />
 			<DialogBody className="flex flex-col gap-3">

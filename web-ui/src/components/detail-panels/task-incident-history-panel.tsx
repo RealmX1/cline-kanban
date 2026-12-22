@@ -1,11 +1,12 @@
 // 任务告警与失败历史：会话告警、异常退出、自动续跑、回收失败、worktree 改动没能恢复等，新到旧。
 // 这些原因在 summary 上都是单槽、toast 几秒就消失；档案把每一次都留下来（见 src/task-incident-event-archive/）。
 // 只读：不提供任何会改变任务状态的操作；Done 卡的只读工作台同样可用。
-import * as Popover from "@radix-ui/react-popover";
+
 import { RotateCw, TriangleAlert } from "lucide-react";
 import { type ReactElement, useEffect, useState } from "react";
-
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
+import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useTaskIncidentHistory } from "@/hooks/use-task-incident-history";
 import type { RuntimeTaskIncidentEvent, RuntimeTaskIncidentEventSeverity } from "@/runtime/types";
 
@@ -35,11 +36,23 @@ const TASK_INCIDENT_SEVERITY_TONE_CLASS: Readonly<Record<RuntimeTaskIncidentEven
 	info: "bg-surface-2 text-text-secondary",
 };
 
-function TaskIncidentHistoryEntryRow({ entry }: { entry: RuntimeTaskIncidentEvent }): ReactElement {
-	const [isDetailsExpanded, setIsDetailsExpanded] = useState(false);
+function TaskIncidentHistoryEntryRow({
+	entry,
+	selected,
+	mobile,
+	onSelect,
+}: {
+	entry: RuntimeTaskIncidentEvent;
+	selected: boolean;
+	mobile: boolean;
+	onSelect: () => void;
+}): ReactElement {
 	const hasDetails = Object.keys(entry.details).length > 0;
 	return (
-		<article className="space-y-1 rounded-md border border-border bg-surface-1 px-2.5 py-2 text-xs">
+		<article
+			data-selected={selected || undefined}
+			className="data-selected:border-accent space-y-1 rounded-md border border-border bg-surface-1 px-2.5 py-2 text-xs"
+		>
 			<header className="flex flex-wrap items-center gap-1.5 text-[11px]">
 				<span className={`rounded px-1.5 py-0.5 font-medium ${TASK_INCIDENT_SEVERITY_TONE_CLASS[entry.severity]}`}>
 					{TASK_INCIDENT_KIND_LABEL[entry.kind] ?? entry.kind}
@@ -59,12 +72,13 @@ function TaskIncidentHistoryEntryRow({ entry }: { entry: RuntimeTaskIncidentEven
 					<button
 						type="button"
 						className="cursor-pointer text-[11px] text-accent-2 hover:underline"
-						onClick={() => setIsDetailsExpanded((value) => !value)}
+						aria-expanded={selected}
+						onClick={onSelect}
 					>
-						{isDetailsExpanded ? "收起详情" : "展开详情"}
+						{selected ? "收起详情" : "展开详情"}
 					</button>
-					{isDetailsExpanded ? (
-						<pre className="max-h-48 overflow-auto rounded bg-surface-2 px-2 py-1 text-[11px] text-text-secondary">
+					{selected && mobile ? (
+						<pre className="whitespace-pre-wrap break-all rounded bg-surface-2 px-2 py-1 text-[11px] text-text-secondary">
 							{JSON.stringify(entry.details, null, 2)}
 						</pre>
 					) : null}
@@ -82,6 +96,7 @@ export function TaskIncidentHistoryPanel({
 	/** 卡片 task ID：侧会话的告警也归到宿主卡片下。 */
 	taskId: string;
 }): ReactElement {
+	const mobile = useIsMobile();
 	const queryIdentity = JSON.stringify([workspaceId, taskId]);
 	const [visibleIdentity, setVisibleIdentity] = useState<string | null>(null);
 	const isVisible = visibleIdentity === queryIdentity;
@@ -89,10 +104,21 @@ export function TaskIncidentHistoryPanel({
 	const { entries, totalCount, hasOlderEntries, errorMessage, isLoading, refresh, loadOlder } = useTaskIncidentHistory(
 		{ workspaceId, taskId, isVisible },
 	);
+	const [selection, setSelection] = useState<{ query: string; id: string } | null>(null);
+	const selected =
+		selection?.query === queryIdentity ? entries?.find((item) => item.eventId === selection.id) : undefined;
 	const countSuffix = totalCount !== null ? `（${totalCount}）` : "";
 	return (
-		<Popover.Root open={isVisible} onOpenChange={(open) => setVisibleIdentity(open ? queryIdentity : null)}>
-			<Popover.Trigger asChild>
+		<Dialog
+			open={isVisible}
+			onOpenChange={(open) => {
+				setVisibleIdentity(open ? queryIdentity : null);
+				if (!open) setSelection(null);
+			}}
+			size="wide"
+			expandable
+			contentLabel="告警与失败记录"
+			trigger={
 				<button
 					type="button"
 					aria-label={isVisible ? "收起告警与失败记录" : "展开告警与失败记录"}
@@ -101,34 +127,42 @@ export function TaskIncidentHistoryPanel({
 					<TriangleAlert size={14} />
 					<span className="max-[769px]:hidden">告警{countSuffix}</span>
 				</button>
-			</Popover.Trigger>
-			<Popover.Portal>
-				<Popover.Content
-					aria-label="告警与失败记录"
-					align="start"
-					sideOffset={4}
-					data-mobile-focus-view-idle-collapse-suspension=""
-					className="z-50 max-h-[min(70dvh,var(--radix-popover-content-available-height))] w-[32rem] max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain rounded-md border border-border-bright bg-surface-1 text-text-primary max-[769px]:[&_button]:min-h-11 max-[769px]:[&_button]:min-w-11"
+			}
+		>
+			<DialogHeader title={`告警与失败记录${countSuffix}`}>
+				<Button
+					variant="ghost"
+					size="xs"
+					icon={<RotateCw size={12} />}
+					disabled={isLoading}
+					onClick={() => void refresh()}
+					aria-label="刷新告警与失败记录"
+				/>
+			</DialogHeader>
+			<DialogBody className="[overflow-wrap:anywhere]">
+				<div
+					className={
+						selected && !mobile ? "grid items-start gap-3 grid-cols-[minmax(0,2fr)_minmax(0,3fr)]" : undefined
+					}
 				>
-					<div className="flex items-center justify-between px-3 py-1 text-xs">
-						<span>告警与失败记录{countSuffix}</span>
-						<Button
-							variant="ghost"
-							size="xs"
-							icon={<RotateCw size={12} />}
-							disabled={isLoading}
-							onClick={() => void refresh()}
-							aria-label="刷新告警与失败记录"
-						/>
-					</div>
-					<div className="space-y-2 border-t border-border px-3 py-2">
+					<div className="space-y-2">
 						{errorMessage ? <p className="text-xs text-status-red">读取失败：{errorMessage}</p> : null}
 						{entries === null ? (
 							<p className="text-xs text-text-secondary">正在读取告警与失败记录…</p>
 						) : entries.length === 0 && !errorMessage ? (
 							<p className="text-xs text-text-secondary">这个任务还没有记录过告警或失败。</p>
 						) : (
-							entries.map((entry) => <TaskIncidentHistoryEntryRow key={entry.eventId} entry={entry} />)
+							entries.map((entry) => (
+								<TaskIncidentHistoryEntryRow
+									key={entry.eventId}
+									entry={entry}
+									mobile={mobile}
+									selected={selected === entry}
+									onSelect={() =>
+										setSelection(selected === entry ? null : { query: queryIdentity, id: entry.eventId })
+									}
+								/>
+							))
 						)}
 						{hasOlderEntries ? (
 							<Button variant="ghost" size="xs" disabled={isLoading} onClick={() => void loadOlder()}>
@@ -136,8 +170,24 @@ export function TaskIncidentHistoryPanel({
 							</Button>
 						) : null}
 					</div>
-				</Popover.Content>
-			</Popover.Portal>
-		</Popover.Root>
+					{selected && !mobile && (
+						<aside className="kb-history-detail sticky top-0 max-h-[70dvh] overflow-auto rounded-md bg-surface-2 p-3">
+							<div className="flex justify-between gap-2">
+								<h3 className="mb-2 text-sm font-medium">
+									{TASK_INCIDENT_KIND_LABEL[selected.kind] ?? selected.kind} ·{" "}
+									{new Date(selected.occurredAt).toLocaleString()}
+								</h3>
+								<Button className="shrink-0" variant="ghost" size="sm" onClick={() => setSelection(null)}>
+									关闭详情
+								</Button>
+							</div>
+							<pre className="whitespace-pre-wrap break-all text-xs">
+								{JSON.stringify(selected.details, null, 2)}
+							</pre>
+						</aside>
+					)}
+				</div>
+			</DialogBody>
+		</Dialog>
 	);
 }

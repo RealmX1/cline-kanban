@@ -1,9 +1,9 @@
-import * as Popover from "@radix-ui/react-popover";
 import { ChevronDown, ChevronUp, History, RotateCw } from "lucide-react";
 import { type ReactElement, useEffect, useState } from "react";
 import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
 import { AgentRaisedUserDecisionQuestionPrompt } from "@/components/detail-panels/agent-raised-user-decision-question-content";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useAgentRaisedUserDecisionHistory } from "@/hooks/use-agent-raised-user-decision-history";
 import type {
 	RuntimeAgentRaisedUserDecisionHistoryEntry,
@@ -100,10 +100,12 @@ function describeAnswerDeliveryState(
 
 function AgentRaisedUserDecisionHistoryEntryCard({
 	entry,
+	initiallyExpanded,
 }: {
 	entry: RuntimeAgentRaisedUserDecisionHistoryEntry;
+	initiallyExpanded: boolean;
 }): ReactElement {
-	const [isQuestionBodyExpanded, setIsQuestionBodyExpanded] = useState(false);
+	const [isQuestionBodyExpanded, setIsQuestionBodyExpanded] = useState(initiallyExpanded);
 	const deliveryDescription = describeAnswerDeliveryState(entry.answerDeliveryState);
 	const resolvedAtAndQuestionWaitedDurationDescription =
 		describeHistoryEntryResolvedAtAndQuestionWaitedDuration(entry);
@@ -216,22 +218,37 @@ export function AgentRaisedUserDecisionHistoryPanel({
 		pendingUserDecisionIdentityForRefresh,
 	});
 	const historyContent = (
-		<div className="max-h-[50vh] space-y-2 overflow-y-auto border-t border-border px-3 py-2">
+		<div
+			className={
+				presentation === "inline"
+					? "max-h-[50vh] space-y-2 overflow-y-auto border-t border-border px-3 py-2"
+					: "mx-auto max-w-3xl space-y-3 [overflow-wrap:anywhere]"
+			}
+		>
 			{historyEntries === null ? (
 				<p className="text-xs text-text-secondary">正在读取问答记录…</p>
 			) : historyEntries.length === 0 ? (
 				<p className="text-xs text-text-secondary">这个任务里还没有已了结的 agent 提问。</p>
 			) : (
 				historyEntries.map((entry) => (
-					<AgentRaisedUserDecisionHistoryEntryCard key={entry.historyEntryId} entry={entry} />
+					<AgentRaisedUserDecisionHistoryEntryCard
+						key={entry.historyEntryId}
+						entry={entry}
+						initiallyExpanded={presentation !== "inline"}
+					/>
 				))
 			)}
 		</div>
 	);
 	if (presentation === "toolbar_popover")
 		return (
-			<Popover.Root open={isHistoryVisible} onOpenChange={setIsHistoryVisible}>
-				<Popover.Trigger asChild>
+			<Dialog
+				open={isHistoryVisible}
+				onOpenChange={setIsHistoryVisible}
+				size="reading"
+				expandable
+				contentLabel="问答记录"
+				trigger={
 					<button
 						type="button"
 						aria-label={isHistoryVisible ? "收起问答记录" : "展开问答记录"}
@@ -240,35 +257,27 @@ export function AgentRaisedUserDecisionHistoryPanel({
 						<History size={14} />
 						<span className="max-[769px]:hidden">问答{historyEntries ? `（${historyEntries.length}）` : ""}</span>
 					</button>
-				</Popover.Trigger>
-				<Popover.Portal>
-					<Popover.Content
-						aria-label="问答记录"
-						align="start"
-						sideOffset={4}
-						data-mobile-focus-view-idle-collapse-suspension=""
-						className="z-50 max-h-[min(70dvh,var(--radix-popover-content-available-height))] w-[32rem] max-w-[calc(100vw-1rem)] overflow-y-auto overscroll-contain rounded-md border border-border-bright bg-surface-1 text-text-primary max-[769px]:[&_button]:min-h-11 max-[769px]:[&_button]:min-w-11"
-					>
-						<div className="flex items-center justify-between px-3 py-1 text-xs">
-							<span>问答记录{historyEntries ? `（${historyEntries.length}）` : ""}</span>
-							<Button
-								variant="ghost"
-								size="xs"
-								icon={<RotateCw size={12} />}
-								disabled={isLoading}
-								onClick={() => void refresh()}
-								aria-label="刷新问答记录"
-							/>
-						</div>
-						{transcriptRecoveryNotice ? (
-							<p role="status" className="px-3 py-2 text-xs text-text-secondary">
-								{transcriptRecoveryNotice}
-							</p>
-						) : null}
-						{historyContent}
-					</Popover.Content>
-				</Popover.Portal>
-			</Popover.Root>
+				}
+			>
+				<DialogHeader title={historyEntries ? `问答记录（${historyEntries.length}）` : "问答记录"}>
+					<Button
+						variant="ghost"
+						size="xs"
+						icon={<RotateCw size={12} />}
+						disabled={isLoading}
+						onClick={() => void refresh()}
+						aria-label="刷新问答记录"
+					/>
+				</DialogHeader>
+				<DialogBody>
+					{transcriptRecoveryNotice ? (
+						<p role="status" className="px-3 py-2 text-xs text-text-secondary">
+							{transcriptRecoveryNotice}
+						</p>
+					) : null}
+					{historyContent}
+				</DialogBody>
+			</Dialog>
 		);
 	return (
 		<section className="shrink-0 border-b border-border" aria-label="问答记录">

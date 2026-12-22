@@ -92,6 +92,25 @@ describe("TaskIncidentHistoryPanel", () => {
 		expect(dialogText).toContain("续跑被拒绝：对话被后台会话占用");
 	});
 
+	it("展开告警详情和原位放大共用同一份数据", async () => {
+		getTaskIncidentHistoryQueryMock.mockResolvedValueOnce({
+			ok: true,
+			entries: [incident({ details: { exitCode: 137 } })],
+			nextBeforeSequence: null,
+			totalCount: 1,
+		});
+		await expand(await renderPanel());
+		const detailButton = [...document.querySelectorAll("button")].find((button) => button.textContent === "展开详情");
+		await act(async () => detailButton?.click());
+		const detail = document.querySelector("aside pre");
+		expect(detail?.textContent).toContain("137");
+		await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="最大化窗口"]')?.click());
+		expect(document.querySelectorAll("pre")).toHaveLength(1);
+		expect(document.querySelector("aside pre")).toBe(detail);
+		expect(getTaskIncidentHistoryQueryMock).toHaveBeenCalledTimes(1);
+		await act(async () => document.querySelector<HTMLButtonElement>("aside button")?.click());
+		expect(document.querySelector("aside")).toBeNull();
+	});
 	it("有更早的记录时可以加载更早一页，并接在后面", async () => {
 		getTaskIncidentHistoryQueryMock
 			.mockResolvedValueOnce({
