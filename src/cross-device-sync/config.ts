@@ -7,7 +7,7 @@
 // - `publishBaseOnLanding`：`true` 时 skill 的 Tier 1 落地先条件推送 publicRemote（见 skill 侧脚本）；runtime 只读展示。
 // - `autoDeploy`：`true` 时 deploy-ready 前进后由 runtime 创建并启动「跟进部署」agent 任务；默认关闭。
 // - `autoDeployAuthorizationQuote`：开启 autoDeploy 时用户登记的授权原话，随跟进任务交给 local deploy 请求。
-// - `deployReadyPlatforms`：逗号分隔的必需平台（如 darwin-arm64-node22）；为空时任一平台的绿水位即可。
+// - `deployReadyPlatforms`：逗号分隔的必需平台（如 darwin-arm64-node22）；为空时仍要求 darwin-arm64-node22。
 //   含不合法的项时整项视为无效（null），deploy-ready 不推进、分批不越过——绝不因拼写错误静默放开平台门禁。
 
 import { stat } from "node:fs/promises";
@@ -32,6 +32,9 @@ export interface CrossDeviceSyncConfig {
 	autoDeployAuthorizationQuote: string | null;
 	/** null 表示配置写法无效（fail-closed）。 */
 	deployReadyPlatforms: string[] | null;
+	requiredValidationEnvironments: string[] | null;
+	preferredValidationDevice: string | null;
+	autoDeployIntervalMinutes: number | null;
 }
 
 /** git config 布尔值按 git 自己的写法解释；读不到或写法不认识时取默认。 */
@@ -66,8 +69,22 @@ const DEFAULT_CONFIG: CrossDeviceSyncConfig = {
 	publishBaseOnLanding: false,
 	autoDeploy: false,
 	autoDeployAuthorizationQuote: null,
-	deployReadyPlatforms: [],
+	deployReadyPlatforms: ["darwin-arm64-node22"],
+	requiredValidationEnvironments: [],
+	preferredValidationDevice: null,
+	autoDeployIntervalMinutes: 1440,
 };
+
+export function parseRequiredValidationEnvironments(raw: string): string[] | null {
+	if (!raw.trim()) return [];
+	const entries = raw.split(",").map((item) => item.trim());
+	return entries.every((item) => /^[A-Za-z0-9._-]+:[0-9a-f]{64}:[0-9a-f]{64}$/u.test(item)) ? entries : null;
+}
+
+export function parseAutoDeployInterval(raw: string): number | null {
+	const minutes = Number(raw);
+	return /^[1-9][0-9]*$/u.test(raw) && Number.isSafeInteger(minutes * 60_000 + Date.now()) ? minutes : null;
+}
 
 export async function readCrossDeviceSyncConfig(repoPath: string): Promise<CrossDeviceSyncConfig> {
 	// 目录不存在时不启动 git（避免进程级 spawn 失败告警），按全默认处理。
@@ -77,7 +94,7 @@ export async function readCrossDeviceSyncConfig(repoPath: string): Promise<Cross
 			() => false,
 		))
 	) {
-		return { ...DEFAULT_CONFIG, deployReadyPlatforms: [] };
+		return { ...DEFAULT_CONFIG };
 	}
 	const listed = await runGit(repoPath, [
 		"config",
@@ -103,6 +120,9 @@ export async function readCrossDeviceSyncConfig(repoPath: string): Promise<Cross
 		publishBaseOnLanding: parseGitConfigBoolean(read("publishBaseOnLanding"), DEFAULT_CONFIG.publishBaseOnLanding),
 		autoDeploy: parseGitConfigBoolean(read("autoDeploy"), DEFAULT_CONFIG.autoDeploy),
 		autoDeployAuthorizationQuote: read("autoDeployAuthorizationQuote")?.trim() || null,
-		deployReadyPlatforms: parseDeployReadyPlatforms(read("deployReadyPlatforms") ?? ""),
+		deployReadyPlatforms: parseDeployReadyPlatforms(read("deployReadyPlatforms")?.trim() || "darwin-arm64-node22"),
+		requiredValidationEnvironments: parseRequiredValidationEnvironments(read("requiredValidationEnvironments") ?? ""),
+		preferredValidationDevice: read("preferredValidationDevice")?.trim() || null,
+		autoDeployIntervalMinutes: parseAutoDeployInterval(read("autoDeployIntervalMinutes") ?? "1440"),
 	};
 }

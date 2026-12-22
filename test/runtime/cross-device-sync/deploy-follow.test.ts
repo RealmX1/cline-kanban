@@ -1,20 +1,35 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, it } from "vitest";
-import {
-	fetchAllCoordinationRefs,
-	publishGreenWatermark,
-	recomputeAndPublishDeployReady,
-} from "../../../src/cross-device-sync/coordination";
+import { describe, expect, it, vi } from "vitest";
+import { runtimeBoardCardSchema } from "../../../src/core/api-contract";
+import { fetchAllCoordinationRefs, publishGreenWatermark } from "../../../src/cross-device-sync/coordination";
 import {
 	buildDeployFollowTaskPrompt,
 	type DeployFollowTaskRequest,
 	evaluateDeployFollow,
 } from "../../../src/cross-device-sync/deploy-follow";
+import * as followHistory from "../../../src/cross-device-sync/deploy-follow-history";
+import { reconcileFollowHistory } from "../../../src/cross-device-sync/deploy-follow-history";
+import {
+	assertDeployFollowAuthorization,
+	followAuthorizationSource,
+	readDeployFollowState,
+} from "../../../src/cross-device-sync/deploy-follow-state";
+import {
+	assertDeployPeerCompatibility,
+	planDeployBatch,
+	readDeployImpactDeclarations,
+	writeDeployImpactDeclaration,
+} from "../../../src/cross-device-sync/deploy-impact";
+import { digest } from "../../../src/cross-device-sync/public-first";
+import { trainDeploymentBlocker } from "../../../src/cross-device-sync/train-lease";
+import * as workspace from "../../../src/state/workspace-state";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+vi.mock("../../../src/cross-device-sync/train-lease", () => ({ trainDeploymentBlocker: vi.fn(async () => null) }));
 
 const COMMIT_DATE = "2026-12-16T00:00:00Z";
 
@@ -44,7 +59,7 @@ async function createDeviceWithDeployReady() {
 		platformKey: "p1",
 		commitOid: next,
 	});
-	await recomputeAndPublishDeployReady({ repoPath: device.repositoryPath, baseRef: "main" });
+	device.runGit(["push", "kanban-private", `${next}:refs/kanban-coordination/main/deploy-ready`]);
 	await fetchAllCoordinationRefs(device.repositoryPath);
 	return { device, deployed, next };
 }
@@ -90,6 +105,257 @@ describe("cross-device-sync 跟进 deploy-ready", () => {
 		expect(prompt).toContain("state-migration 时，不得直接切回旧版本");
 	});
 
+	it("从工作区历史跟进卡核对授权和启动，缺失投影不能视作空看板", async () => {
+		const snapshot = vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly");
+		const scope = [{ workspaceId: "fixture-follow", repoPath: "/fixture" }];
+		try {
+			snapshot.mockResolvedValueOnce({ kind: "projection", board: null, sessions: {}, commitId: null });
+			await expect(followHistory.readFollowHistory(scope)).rejects.toThrow("无法完整读取");
+			const prompt = buildDeployFollowTaskPrompt({
+				repoPath: "/fixture",
+				baseRef: "main",
+				deployedOid: "a".repeat(40),
+				deployReadyOid: "b".repeat(40),
+				authorizationQuote: "本机允许",
+				plan: {
+					stepCount: 1,
+					effectiveCategories: [],
+					requiresAgentReview: false,
+					autoDeployableTargetOid: null,
+					splitBoundaryGreen: null,
+					discrepancyStepCount: 0,
+				},
+			});
+			const card = runtimeBoardCardSchema.parse({
+				id: "old",
+				title: "跟进",
+				prompt,
+				startInPlanMode: false,
+				baseRef: "main",
+				createdAt: 17,
+				updatedAt: 19,
+				mostRecentlyLaunchedAgentSessionAgentId: "codex",
+			});
+			snapshot.mockResolvedValueOnce({
+				kind: "journal",
+				sessions: {},
+				commitId: null,
+				board: { columns: [{ id: "review", title: "Review", cards: [card] }] },
+			});
+			expect(await followHistory.readFollowHistory(scope)).toMatchObject([
+				{ taskId: "old", startedAt: 17, authorizationDigest: digest("本机允许"), closed: false },
+			]);
+		} finally {
+			snapshot.mockRestore();
+		}
+	});
+	it("建卡超时先对账，重复巡检不重派，原请求接回后保留 Stop 与冻结区间", async () => {
+		const { device, deployed, next } = await createDeviceWithDeployReady();
+		const repoPath = device.repositoryPath;
+		device.runGit(["config", "kanban.crossDeviceSync.autoDeploy", "true"]);
+		device.runGit(["config", "kanban.crossDeviceSync.autoDeployAuthorizationQuote", "允许"]);
+		const dispatch = vi.fn(async () => ({ ok: false as const, detail: "timeout" }));
+		const evaluate = () =>
+			evaluateDeployFollow({
+				repoPath,
+				baseRef: "main",
+				readDeployedOid: async () => deployed,
+				dispatchFollowTask: dispatch,
+				notesSynced: true,
+			});
+		expect((await evaluate()).dispatch).toMatchObject({ outcome: "failed" });
+		expect((await evaluate()).dispatch).toMatchObject({ outcome: "disabled" });
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		const state = await readDeployFollowState(repoPath);
+		if (!state?.lastRequest) throw new Error("缺少持久化请求");
+		expect(state.lastRequest.outcome).toBe("create_uncertain");
+		const missing = structuredClone(state);
+		expect(reconcileFollowHistory(missing, [], deployed, 10, true)).toContain("等待对账");
+		expect(reconcileFollowHistory(missing, [], deployed, 120010, true)).toBeNull();
+		expect(missing.lastRequest?.outcome).toBe("missing");
+		const card = {
+			workspaceId: "w",
+			taskId: "t",
+			requestId: state.lastRequest.requestId,
+			target: next,
+			predecessor: deployed,
+			createdAt: 1,
+			startedAt: 2,
+			closed: false,
+			paused: true,
+			execution: null,
+		};
+		expect(reconcileFollowHistory(state, [card], deployed, 5)).toContain("暂停");
+		expect(state.lastRequest).toMatchObject({ taskId: "t", startedAt: 2, outcome: "paused" });
+		expect(
+			reconcileFollowHistory(state, [{ ...card, paused: false, execution: "execution_failed" }], deployed, 7),
+		).toBeTruthy();
+		expect(state.lastRequest.outcome).toBe("execution_failed");
+		expect(reconcileFollowHistory(state, [{ ...card, paused: false }], next, 8)).toBeNull();
+		expect(state.lastStartedAt).toBe(2);
+		expect(reconcileFollowHistory(structuredClone(state), [card], next, 8)).toBeNull();
+		expect(
+			reconcileFollowHistory(structuredClone(state), [{ ...card, execution: "in_flight" }], next, 8),
+		).toBeTruthy();
+		expect(state.lastRequest.outcome).toBe("switched");
+		expect(reconcileFollowHistory(state, [{ ...card, paused: false, execution: "accepted" }], next, 9)).toBeNull();
+		expect(state.lastRequest.outcome).toBe("accepted");
+	});
+
+	it("冲突时不派，启动失败只保留一张卡", async () => {
+		const { device, deployed } = await createDeviceWithDeployReady();
+		const repoPath = device.repositoryPath;
+		device.runGit(["config", "kanban.crossDeviceSync.autoDeploy", "true"]);
+		device.runGit(["config", "kanban.crossDeviceSync.autoDeployAuthorizationQuote", "允许"]);
+		const dispatch = vi.fn<NonNullable<Parameters<typeof evaluateDeployFollow>[0]["dispatchFollowTask"]>>(
+			async () => ({ ok: true, taskId: "t", started: false }),
+		);
+		dispatch.mockResolvedValueOnce({ ok: false, detail: "无法启动 CLI", definitelyNotCreated: true });
+		const evaluate = () =>
+			evaluateDeployFollow({
+				repoPath,
+				baseRef: "main",
+				readDeployedOid: async () => deployed,
+				dispatchFollowTask: dispatch,
+				notesSynced: true,
+			});
+		vi.mocked(trainDeploymentBlocker).mockResolvedValueOnce("本机失败");
+		expect((await evaluate()).dispatch).toMatchObject({ outcome: "disabled", reason: "本机失败" });
+		expect(dispatch).not.toHaveBeenCalled();
+		expect((await evaluate()).dispatch).toMatchObject({ outcome: "failed" });
+		await Promise.all([evaluate(), evaluate()]);
+		expect(dispatch).toHaveBeenCalledTimes(2);
+		expect(await readDeployFollowState(repoPath)).toMatchObject({
+			lastStartedAt: null,
+			lastRequest: { taskId: "t", outcome: "start_failed" },
+		});
+	});
+
+	it("核对旧游标，开始时计入冷却，绑定目标、来源和前驱", async () => {
+		const { device, deployed, next } = await createDeviceWithDeployReady();
+		const repoPath = device.repositoryPath;
+		device.runGit(["config", "kanban.crossDeviceSync.autoDeploy", "true"]);
+		device.runGit(["config", "kanban.crossDeviceSync.autoDeployAuthorizationQuote", "允许"]);
+		device.runGit(["config", "kanban.crossDeviceSync.lastDeployFollowDispatchedFor", deployed]);
+		const dispatch = vi.fn(async () => ({ ok: true as const, taskId: "task", started: true }));
+		const observe = vi.spyOn(followHistory, "readFollowHistory").mockResolvedValue([]);
+		const now = vi.spyOn(Date, "now");
+		try {
+			const evaluate = () =>
+				evaluateDeployFollow({
+					repoPath,
+					baseRef: "main",
+					readDeployedOid: async () => deployed,
+					dispatchFollowTask: dispatch,
+					workspaces: [{ workspaceId: "w", repoPath }],
+					notesSynced: true,
+				});
+			await evaluate();
+			const state = await readDeployFollowState(repoPath);
+			if (!state?.lastStartedAt) throw new Error("缺少启动记录");
+			expect(state.cooldownUntil).toBe(state.lastStartedAt + 86400000);
+			await expect(
+				assertDeployFollowAuthorization({
+					repoPath,
+					workspaceId: "other",
+					taskId: "task",
+					sourceReference: followAuthorizationSource,
+					deployedOid: deployed,
+					candidateOid: next,
+					userRequestQuote: "允许",
+				}),
+			).rejects.toThrow("跟进授权");
+			await expect(
+				assertDeployFollowAuthorization({
+					repoPath,
+					workspaceId: "w",
+					taskId: "task",
+					sourceReference: followAuthorizationSource,
+					deployedOid: deployed,
+					candidateOid: next,
+					userRequestQuote: "允许",
+				}),
+			).resolves.toBe(true);
+			observe.mockResolvedValue([
+				{
+					taskId: "task",
+					workspaceId: "w",
+					target: next,
+					predecessor: deployed,
+					requestId: state.lastRequest?.requestId ?? null,
+					createdAt: state.lastStartedAt,
+					startedAt: state.lastStartedAt,
+					closed: true,
+					paused: false,
+					execution: null,
+				},
+			]);
+			for (const name of ["a", "b"]) {
+				const tip = commitFiles(device, { [`src/${name}.ts`]: name }, name);
+				device.runGit(["push", "origin", "main"]);
+				device.runGit(["push", "kanban-private", `${tip}:refs/kanban-coordination/main/deploy-ready`]);
+				await fetchAllCoordinationRefs(repoPath);
+				expect((await evaluate()).dispatch).toMatchObject({ outcome: "disabled", reason: "自动部署冷却中" });
+				expect(await readDeployFollowState(repoPath)).toMatchObject({
+					pendingOid: tip,
+					lastRequest: { target: next, predecessor: deployed },
+				});
+			}
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			now.mockReturnValue(state.lastStartedAt + 86400000);
+			const pending = (await readDeployFollowState(repoPath))?.pendingOid;
+			expect((await evaluate()).dispatch).toMatchObject({ outcome: "dispatched", started: true });
+			expect((await readDeployFollowState(repoPath))?.lastRequest?.target).toBe(pending);
+			expect(dispatch).toHaveBeenCalledTimes(2);
+		} finally {
+			now.mockRestore();
+			observe.mockRestore();
+		}
+	});
+	it("保留协议分类，重复声明不追加，破坏性升级需要隔离证据和未漂移的测试", async () => {
+		const { device, next } = await createDeviceWithDeployReady();
+		const repoPath = device.repositoryPath;
+		const guardPath = "src/guard.ts",
+			testPath = "test/guard.test.ts";
+		const landing = commitFiles(
+			device,
+			{
+				[guardPath]: "export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION = 2;\n",
+				[testPath]: "// protocol verification",
+			},
+			"peer",
+		);
+		const check = (candidate = landing) => assertDeployPeerCompatibility(repoPath, next, candidate);
+		await expect(check()).rejects.toThrow("隔离");
+		const declaration = { repoPath, commitOids: [landing], categories: ["peer-protocol"] as const };
+		await writeDeployImpactDeclaration({
+			...declaration,
+			peerCompatibility: { kind: "optional_capability", guardPath, testPath },
+		});
+		await expect(check()).rejects.toThrow("隔离");
+		const peerCompatibility = { kind: "isolated_incompatible" as const, guardPath, testPath };
+		await writeDeployImpactDeclaration({ ...declaration, peerCompatibility });
+		await writeDeployImpactDeclaration({ ...declaration, peerCompatibility, reason: "同类复核" });
+		expect(await readDeployImpactDeclarations(repoPath, landing)).toHaveLength(2);
+		expect((await planDeployBatch({ repoPath, fromOid: next, toOid: landing })).effectiveCategories).toContain(
+			"peer-protocol",
+		);
+		await expect(check()).resolves.toBeUndefined();
+		const changed = commitFiles(device, { [testPath]: "// changed" }, "changed");
+		await expect(check(changed)).rejects.toThrow("隔离");
+		await writeDeployImpactDeclaration({
+			...declaration,
+			commitOids: [changed],
+			categories: ["peer-protocol"],
+			peerCompatibility: { ...peerCompatibility, reviewedLandingOid: landing },
+		});
+		await expect(check(changed)).resolves.toBeUndefined();
+		const later = commitFiles(device, { "docs.md": "unrelated" }, "unrelated");
+		await expect(check(later)).resolves.toBeUndefined();
+		await expect(assertDeployPeerCompatibility(repoPath, landing, later)).resolves.toBeUndefined();
+		const drift = commitFiles(device, { [testPath]: "// changed again" }, "drift");
+		await expect(check(drift)).rejects.toThrow("隔离");
+	});
 	it("deploy-ready 指向尚未进入公开 base 的提交时不跟进", async () => {
 		const { device, deployed } = await createDeviceWithDeployReady();
 		const unpublished = commitFiles(device, { "src/b.ts": "export const b = 1;\n" }, "unpublished");

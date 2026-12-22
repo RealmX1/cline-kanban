@@ -55,6 +55,38 @@ describe("标准重部署打包入口全程隔离验收", { timeout: 600_000 }, 
 		const executor = await build({
 			...options,
 			entryPoints: [join(repositoryRoot, "src/deployment/local-deployment-execution-command-line.ts")],
+			// 空依赖夹具只提供静态 HTML 和模拟 CLI。只在本次内存打包替换两项宿主探针，
+			// 核验真实构建输出和调用顺序；生产逻辑不再因候选未声明 Playwright 就跳过门禁。
+			plugins: [
+				{
+					name: "isolated-package-probes",
+					setup(builder) {
+						builder.onResolve({ filter: /^\.\/local-redeployment-validation$/ }, ({ importer }) =>
+							importer.endsWith("/local-redeployment-standard-execution.ts")
+								? { path: "probes", namespace: "fixture" }
+								: null,
+						);
+						builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
+							resolveDir: repositoryRoot,
+							contents: `export * from "./src/deployment/local-redeployment-validation.ts";
+import { appendFile, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fingerprintLocalDeploymentDistribution } from "./src/deployment/local-deployment-distribution-manifest.ts";
+export async function verifyLocalRedeploymentLegacyRuntimeDependencies(directory,frozen) {
+  const lock = await readFile(join(frozen.request.sourceCheckoutPath,"package-lock.json"));
+  if (!lock.equals(await readFile(join(directory,"candidate-source-checkout/package-lock.json")))) throw new Error("夹具主仓锁不一致");
+  await appendFile(join(directory,"fixture-probes"),"dependencies\\n");
+}
+export async function smokeLocalRedeploymentStagedCandidate(directory,frozen,sha,options) {
+  const dist=join(directory,"candidate-source-checkout/dist");
+  if (!options.includeBrowserAcceptance || (await fingerprintLocalDeploymentDistribution(dist)).candidateDistributionSha256!==sha ||
+    !(await readFile(join(dist,"web-ui/index.html"),"utf8")).includes("隔离候选")) throw new Error("夹具生产包验收参数或内容不符");
+  await appendFile(join(directory,"fixture-probes"),"browser\\n");
+}`,
+						}));
+					},
+				},
+			],
 		});
 		const cli = await build({
 			...options,
@@ -716,6 +748,9 @@ process.stdout.write(receipt);
 				{ timeout: 100_000, interval: 200 },
 			);
 			expect(await realpath(globalCliLink)).toBe(await realpath(publishedCli));
+			expect(await readFile(join(executionDirectory, "fixture-probes"), "utf8")).toContain(
+				"dependencies\nbrowser\ndependencies\nbrowser\n",
+			);
 			const publicationCommandOriginals = await readdir(join(executionDirectory, "standard-command-originals"));
 			expect(publicationCommandOriginals.filter((name) => name.startsWith("promote-bound-candidate-"))).toHaveLength(
 				1,

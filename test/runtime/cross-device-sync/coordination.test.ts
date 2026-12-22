@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveDeclaringWorkspaceId } from "../../../src/commands/cross-device-sync";
+import * as coordination from "../../../src/cross-device-sync/coordination";
 import {
 	claimRedCommit,
 	fetchAllCoordinationRefs,
@@ -31,6 +32,7 @@ import {
 	syncNotesWithCoordinationRemote,
 	toRemoteTrackingNotesRef,
 } from "../../../src/cross-device-sync/notes";
+import { trainEnvironment, trainEnvironmentKey } from "../../../src/cross-device-sync/train-environment";
 import {
 	type ConditionalTrainDecision,
 	publishConditionalTrainDecision,
@@ -39,6 +41,11 @@ import {
 	readVerifiedRemoteTrainGreen,
 	republishLocalTrainGreenWatermarks,
 } from "../../../src/cross-device-sync/train-integration";
+import {
+	acquireTrainLease,
+	describeTrainCoordination,
+	trainDeploymentBlocker,
+} from "../../../src/cross-device-sync/train-lease";
 import {
 	computePolicySha256,
 	mainlineTestTrainPolicyFileSchema,
@@ -134,7 +141,7 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect(privateRemote.runGit(["for-each-ref", "refs/heads"]).stdout.trim()).toBe("");
 	});
 
-	it("deploy-ready 取必需平台绿水位的共同祖先：缺必需平台不推进，非必需旧平台不拖住，配置写错 fail-closed", async () => {
+	it("deploy-ready 拒绝未经证明的共同祖先：缺必需平台不推进，非必需旧平台不拖住，配置写错 fail-closed", async () => {
 		const { deviceA, deviceB, c0, c1, c2 } = createTwoDevicesWithCoordinationRemote();
 		await publishGreenWatermark({
 			repoPath: deviceA.repositoryPath,
@@ -166,11 +173,11 @@ describe("cross-device-sync 私有协调 ref", () => {
 		deviceA.runGit(["config", "kanban.crossDeviceSync.deployReadyPlatforms", "p1,p2"]);
 		const computed = await recomputeAndPublishDeployReady({ repoPath: deviceA.repositoryPath, baseRef: "main" });
 		expect(computed.greenByPlatformKey).toEqual({ p1: c2, p2: c1, retired: c0 });
-		expect(computed.candidateOid).toBe(c1);
-		expect(computed.publish?.outcome).toBe("published");
+		expect(computed.candidateOid).toBeNull();
+		expect(computed.publish).toBeNull();
 
 		await fetchAllCoordinationRefs(deviceB.repositoryPath);
-		expect(await readTrackedDeployReady(deviceB.repositoryPath, "main")).toBe(c1);
+		expect(await readTrackedDeployReady(deviceB.repositoryPath, "main")).toBeNull();
 	});
 
 	it("红灯认领：并发只有一方成功；本机重复认领幂等；租约过期可接管；判绿覆盖后标为已解决", async () => {
@@ -238,7 +245,7 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect((await claimBy(winner.device, winner.id, 1_090_002)).outcome).toBe("claimed");
 	});
 
-	it("补推本机列车绿水位：判绿时未进入公开 base 的提交，推送后下一轮补上并重算 deploy-ready", async () => {
+	it("补推本机列车绿水位：判绿时未进入公开 base 的提交，推送后下一轮仅恢复水位，不创建部署目标", async () => {
 		const { fixture, deviceA, privateRemote, c2 } = createTwoDevicesWithCoordinationRemote();
 		vi.stubEnv(MAINLINE_TEST_TRAIN_STATE_DIR_ENV_VAR, join(fixture.fixtureRootDirectoryPath, "train-state"));
 		const c3 = commitFiles(deviceA, { "src/a.ts": "export const a = 3;\n" }, "c3");
@@ -270,13 +277,10 @@ describe("cross-device-sync 私有协调 ref", () => {
 		expect(await republish()).toEqual({ greenByPlatformKey: { p1: "not_in_public_base" }, deployReady: null });
 		deviceA.runGit(["push", "origin", "main"]);
 		expect((await republish()).greenByPlatformKey).toEqual({ p1: "published" });
-		expect(privateRemote.runGit(["rev-parse", "refs/kanban-coordination/main/deploy-ready"]).stdout.trim()).toBe(c3);
-		// 上一次判绿后半段失败（deploy-ready 没推上去）时，下一轮即使绿水位已在远端也会补上。
-		privateRemote.runGit(["update-ref", "-d", "refs/kanban-coordination/main/deploy-ready"]);
-		const healed = await republish();
-		expect(healed.greenByPlatformKey).toEqual({ p1: "already_at_or_beyond" });
-		expect(healed.deployReady?.outcome).toBe("published");
-		expect(privateRemote.runGit(["rev-parse", "refs/kanban-coordination/main/deploy-ready"]).stdout.trim()).toBe(c3);
+		expect(privateRemote.runGit(["for-each-ref", "refs/kanban-coordination/main/deploy-ready"]).stdout.trim()).toBe(
+			"",
+		);
+		expect((await republish()).deployReady).toBeNull();
 		expect(c3).not.toBe(c2);
 	});
 
@@ -561,6 +565,7 @@ function trainProofDevices() {
 	const web = computeValidationRuntimeEnvironment(deviceA.repositoryPath, { dependencyScope: "web" });
 	const snapshot = captureCleanCandidateTreeSnapshot(deviceA.repositoryPath);
 	const strictEvidence = {
+		trainEnvironmentKey: trainEnvironmentKey(trainEnvironment(deviceA.repositoryPath, root, web)),
 		treeOid: snapshot.treeOid,
 		contentManifestSha256: snapshot.contentManifestSha256,
 		rootEnvironmentKeySha256: root.environmentKeySha256,
@@ -591,6 +596,171 @@ function trainProofDevices() {
 describe("私仓列车证据回读", { timeout: 60_000 }, () => {
 	afterEach(() => vi.unstubAllEnvs());
 
+	it("同等环境同时发车只有一个持有者，到期前仍单飞，过期接管拒绝旧代次结论", async () => {
+		const { a, b, publication } = trainProofDevices();
+		let now = Date.now();
+		const environment = trainEnvironment(
+			a.repoPath,
+			computeValidationRuntimeEnvironment(a.repoPath),
+			computeValidationRuntimeEnvironment(a.repoPath, { dependencyScope: "web" }),
+		);
+		const claim = (device: string) =>
+			acquireTrainLease({
+				...publication,
+				repoPath: device === "a" ? a.repoPath : b.repoPath,
+				runId: device,
+				device,
+				environment,
+				source: "automatic",
+				now: () => now,
+			});
+		const results = await Promise.all([claim("a"), claim("b")]);
+		expect(results.filter((r) => r.acquired)).toHaveLength(1);
+		const owner = results.find((r) => r.acquired);
+		if (!owner?.acquired) throw new Error("未取得租约");
+		const rival = results[0]?.acquired ? "b" : "a";
+		now += 14 * 60000;
+		expect((await claim(rival)).acquired).toBe(false);
+		now += 60000;
+		const takeover = await claim(rival);
+		if (!takeover.acquired) throw new Error("接管失败");
+		expect(await owner.finish("passed")).toBe(false);
+		expect(await takeover.finish("failed")).toBe(true);
+		expect(await trainDeploymentBlocker(a.repoPath, a.baseRef, a.targetCommitSha)).toContain("失败");
+		expect((await describeTrainCoordination(a.repoPath, a.baseRef, a.platformKey)).devices?.[0]).toMatchObject({
+			generation: 2,
+			device: rival,
+		});
+	});
+	it("续约和结案遭遇瞬时网络抖动仍可在原代次提交，严格证明按目标策略读取", async () => {
+		const { a, b, publication } = trainProofDevices();
+		const environment = trainEnvironment(
+			a.repoPath,
+			computeValidationRuntimeEnvironment(a.repoPath),
+			computeValidationRuntimeEnvironment(a.repoPath, { dependencyScope: "web" }),
+		);
+		const push = vi.spyOn(coordination, "pushRefWithLease");
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			const lease = await acquireTrainLease({
+				...publication,
+				environment,
+				source: "automatic",
+				device: "a",
+				runId: publication.trainRunId,
+			});
+			if (!lease.acquired) throw new Error("租约缺失");
+			push
+				.mockRejectedValueOnce(new Error("renewal offline"))
+				.mockRejectedValueOnce(new Error("completion offline"));
+			await vi.advanceTimersByTimeAsync(120000);
+			expect(await lease.finish("passed")).toBe(true);
+			expect(push).toHaveBeenCalledTimes(4);
+		} finally {
+			vi.useRealTimers();
+			push.mockRestore();
+		}
+		await publishTrainGreenAcrossDevices(publication);
+		writeFileSync(join(b.repoPath, "test/mainline-test-train-policy.json"), "{}");
+		expect((await readVerifiedRemoteTrainGreen(b))?.trainRunId).toBe(publication.trainRunId);
+	});
+	it("私仓接受结案后回包和立即回读均中断，下次只核对原写入身份", async () => {
+		const { a, publication } = trainProofDevices();
+		const environment = trainEnvironment(
+			a.repoPath,
+			computeValidationRuntimeEnvironment(a.repoPath),
+			computeValidationRuntimeEnvironment(a.repoPath, { dependencyScope: "web" }),
+		);
+		const lease = await acquireTrainLease({
+			...publication,
+			environment,
+			source: "manual",
+			device: "a",
+			runId: publication.trainRunId,
+		});
+		if (!lease.acquired) throw new Error("租约缺失");
+		const original = coordination.pushRefWithLease;
+		const push = vi.spyOn(coordination, "pushRefWithLease").mockImplementationOnce(async (input) => {
+			await original(input);
+			return { outcome: "failed", detail: "timeout" };
+		});
+		const fetch = vi.spyOn(coordination, "fetchSingleCoordinationRef").mockRejectedValueOnce(new Error("offline"));
+		try {
+			expect(await lease.finish("passed")).toBe(true);
+			expect(push).toHaveBeenCalledTimes(1);
+			expect(fetch).toHaveBeenCalledTimes(2);
+		} finally {
+			push.mockRestore();
+			fetch.mockRestore();
+		}
+	});
+	it("首选实例有优先窗口，异环境独立竞争，私仓不可达时不得取得资格", async () => {
+		const { a, b, publication, deviceA, deviceB } = trainProofDevices();
+		const environment = trainEnvironment(
+			a.repoPath,
+			computeValidationRuntimeEnvironment(a.repoPath),
+			computeValidationRuntimeEnvironment(a.repoPath, { dependencyScope: "web" }),
+		);
+		for (const device of [deviceA, deviceB])
+			device.runGit(["config", "kanban.crossDeviceSync.preferredValidationDevice", "a"]);
+		const request = { ...publication, environment, source: "automatic" as const, runId: "preferred", device: "a" };
+		const backup = { ...request, repoPath: b.repoPath, device: "b", runId: "backup" };
+		expect((await acquireTrainLease(backup)).acquired).toBe(false);
+		const primary = await acquireTrainLease(request);
+		if (!primary.acquired) throw new Error("首选设备未取得资格");
+		const alternate = await acquireTrainLease({
+			...request,
+			environment: { ...environment, native: "e".repeat(64) },
+			runId: "other",
+		});
+		if (!alternate.acquired) throw new Error("异环境被误拦");
+		expect(await alternate.finish("aborted")).toBe(true);
+		expect(await primary.finish("aborted")).toBe(true);
+		deviceB.runGit(["remote", "remove", "kanban-private"]);
+		await expect(acquireTrainLease(backup)).rejects.toThrow();
+	});
+	it("严格证明与有效代次共同推进候选，812bf3f9 同候选再验中和后续失败阻止派发", async () => {
+		const { a, b, publication, deviceA, deviceB } = trainProofDevices();
+		for (const device of [deviceA, deviceB])
+			device.runGit(["config", "kanban.crossDeviceSync.deployReadyPlatforms", a.platformKey]);
+		const environment = trainEnvironment(
+			a.repoPath,
+			computeValidationRuntimeEnvironment(a.repoPath),
+			computeValidationRuntimeEnvironment(a.repoPath, { dependencyScope: "web" }),
+		);
+		const first = await acquireTrainLease({
+			...publication,
+			runId: publication.trainRunId,
+			device: "a",
+			environment,
+			source: "automatic",
+			ordinaryIntervalMinutes: 180,
+		});
+		if (!first.acquired) throw new Error("未取得租约");
+		expect(await first.finish("passed")).toBe(true);
+		const result = await publishTrainGreenAcrossDevices(publication);
+		expect(result).toMatchObject({
+			outcome: "attempted",
+			deployReady: { candidateOid: a.targetCommitSha, publish: { outcome: "published" } },
+		});
+		expect(await trainDeploymentBlocker(b.repoPath, b.baseRef, b.targetCommitSha)).toBeNull();
+		deviceB.runGit([
+			"config",
+			"kanban.crossDeviceSync.requiredValidationEnvironments",
+			[b.platformKey, environment.rootKey, "e".repeat(64)].join(":"),
+		]);
+		expect(await trainDeploymentBlocker(b.repoPath, b.baseRef, b.targetCommitSha)).toContain("必需环境");
+		deviceB.runGit(["config", "--unset", "kanban.crossDeviceSync.requiredValidationEnvironments"]);
+		const other = { ...publication, repoPath: b.repoPath, device: "b", environment, runId: "second" };
+		expect((await acquireTrainLease({ ...other, source: "automatic", ordinaryIntervalMinutes: 180 })).acquired).toBe(
+			false,
+		);
+		const recheck = await acquireTrainLease({ ...other, source: "manual" });
+		if (!recheck.acquired) throw new Error("复验未开始");
+		expect(await trainDeploymentBlocker(a.repoPath, a.baseRef, a.targetCommitSha)).toContain("验证中");
+		expect(await recheck.finish("failed")).toBe(true);
+		expect(await trainDeploymentBlocker(a.repoPath, a.baseRef, a.targetCommitSha)).toContain("失败");
+	});
 	it("A 的整轮严格证据可在 B 使用。环境变化或撤回 notes 后不使用缓存或本机 notes", async () => {
 		const { publication, b, privateRemote, deviceB, publicRemote, c0 } = trainProofDevices();
 		expect((await publishTrainGreenAcrossDevices(publication)).outcome).toBe("attempted");

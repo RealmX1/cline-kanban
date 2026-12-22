@@ -36,7 +36,7 @@ async function latestFiles(directory: string) {
 	const latest = new Map<string, number>();
 	for (const name of names) {
 		const match = /^([0-9a-f]{64})-(\d{1,16})\.json$/.exec(name);
-		if (match && Number(match[2]) > (latest.get(match[1]) ?? -1)) latest.set(match[1], Number(match[2]));
+		if (match?.[1] && Number(match[2]) > (latest.get(match[1]) ?? -1)) latest.set(match[1], Number(match[2]));
 	}
 	return latest;
 }

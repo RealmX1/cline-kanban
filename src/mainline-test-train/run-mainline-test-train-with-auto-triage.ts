@@ -34,6 +34,8 @@ export interface RunMainlineTestTrainWithAutoTriageOptions {
 	deploymentCandidateCheckoutPath?: string;
 	workspaceId?: string | null;
 	autoTriage?: boolean;
+	automatic?: boolean;
+	ordinaryIntervalMinutes?: number;
 	retryTarget?: string;
 	resourcePriority?: "normal" | "train_recovery";
 	onLockAcquiredTargetResolved?: (context: {
@@ -114,6 +116,8 @@ export async function runMainlineTestTrainWithAutoTriage(
 		targetCommitRef: options.targetCommitRef,
 		deploymentCandidateCheckoutPath: options.deploymentCandidateCheckoutPath,
 		resourcePriority: options.resourcePriority,
+		automatic: options.automatic,
+		ordinaryIntervalMinutes: options.ordinaryIntervalMinutes,
 		retryTarget: options.retryTarget,
 		onLockAcquiredTargetResolved: options.onLockAcquiredTargetResolved,
 		stateRootDirectory: options.stateRootDirectory,

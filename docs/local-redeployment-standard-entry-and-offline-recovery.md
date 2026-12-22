@@ -49,9 +49,24 @@
 
 标准源码验证计划同时包含运行时与 Web 类型检查、各自测试以及源码 lint。可选字段 `sourceValidationEvidenceFilePaths` 只引用已绑定候选的上游回执或原件。部署使用随执行器冻结的验证工具、逐项核对原命令与候选完整树；读不到的原件直接在私有候选补验，已确认的质量失败禁止继续发布。支持的原件入口见[源码验证证据交接](../.codex/skills/cline-kanban-local-deploy/references/source-validation-evidence-reuse.md)。
 
-`redeploy` 有可信所属会话时默认 `fast_then_background`，将带守卫的核心运行时测试、两套类型检查、lint、Web、私有生产构建和真实启动冒烟置于发布前。保留原地发布时另核对实际主仓依赖锁和四个原生依赖。真实候选运行时必须在隔离冒烟声明支持后台验证呈现。无论 `versionedRelease` 还是原地发布、无论 `fast_then_background` 还是 `full_before_publication`，打包态隔离冒烟（`smokeLocalRedeploymentPackagedRelease` / `smokeLocalRedeploymentStagedCandidate`）均在 `build_publication` 切换前强制核验真实生产包浏览器验收（`PackagedBrowserAcceptanceReceipt v1`）：优先按待切换实际 `dist/` 的 `runtimeDistributionSha256`（排除 `*.map` 的完整可执行产物摘要，支持跨输出目录同平台复用 Layer B）/ `webUiRuntimeAssetsSha256`（排除 `*.map` 的前端运行资产摘要，支持跨平台复用 Layer A）0 秒复用本机回执池或可选字段 `packagedBrowserAcceptanceEvidenceFilePaths` 传入的可信回执；未命中或产物摘要漂移则就地以独立端口与全量隔离环境（含禁用配额后台轮询阻断空 `HOME` 读 Keychain）执行双层浏览器验收，失败或环境不支持默认 fail-closed 抛出 `LocalRedeploymentQualityFailure` 阻断发布切换（仅在请求显式声明 `packagedBrowserAcceptancePolicy.allowHeadlessProtocolFallbackWhenLayerAReused: true` 且 Layer A 精确复用、目标机确无浏览器时允许以无头 HTTP/WS/tRPC 协议冒烟兜底并如实记录 `headless_protocol_fallback`）。无可信所属会话时沿用完整前验，特殊候选也可显式指定 `sourceValidationProfile: "full_before_publication"`。完整验证意图在发布前冻结，部署成功且所属父进程确认退出后由其通用退出回调登记一个独立的后台执行。普通通过静默保存，已上线版本的验证失败走所属结果。`deployment analyze` 分别展示上线登记和 `operationalProgress.backgroundValidation`，后台结果不改变 PDV 或旧上线事实。
+普通请求统一采用 `full_before_publication`。标准入口、独立准备、恢复执行、版本化发布和原地发布均执行同一门禁。省略验证档位会冻结为完整前验，显式快验或要求协议冒烟代替浏览器验收会被拒绝。历史已切版请求的后台验证仍可收尾。尚未切版的旧快验请求须另起完整前验执行。
 
-完整运行时测试优先由主线列车验证本次候选，部署按共享收据采用结论：`fast_then_background` 在上线后运行，`full_before_publication` 在源码验证前运行。候选不在 main 链上、早于水位、依赖与主仓不一致或列车不可用时，由部署执行自己的全量。条件、派修与停止语义见[列车文档](./mainline-test-train-and-resource-gated-testing.md#8-部署候选交由列车验证)。
+根测试优先使用同一候选和环境的可信证据，缺项时由主线列车验证。列车被占用时有界等待并复查收据，等不到结论则暂停。候选不适用列车时由部署补齐全量。类型检查、Web、lint、私有生产构建、实际依赖探针、打包态真实浏览器双层验收和隔离启动冒烟仍在切版前执行。原地发布额外核对主仓依赖锁与原生依赖。可通过 `packagedBrowserAcceptanceEvidenceFilePaths` 提供可信回执。切版前重读原件、核对执行资格、前驱和授权，适用失败或冲突均阻断。见[部署候选列车](./mainline-test-train-and-resource-gated-testing.md#8-部署候选交由列车验证)。
+
+### 一次性人工紧急授权
+
+只有候选直接修复全验流程故障，或用户明确认定其他紧急故障时，才允许推迟根全量。先确定执行 UUID。本人在目标设备的看板页面发送单条完整 JSON 消息，填写下列字段。不得在普通自动跟进中使用，授权原话只保留在私有记录中。
+
+| 字段 | 含义 |
+| --- | --- |
+| `action` | 固定为 `authorize_emergency_deployment` |
+| `instanceId`、`workspaceId`、`taskId` | 目标设备的持久实例 ID、项目和任务 |
+| `executionId`、`candidateSourceCommit` | 单次执行 UUID 与完整候选提交 |
+| `category`、`reason` | `repairs_full_validation` 或 `user_declared_emergency`，另填具体故障原因 |
+| `missingChecks` | 仅允许 `["runtime-tests"]` |
+| `expiresAtEpochMs` | 授权截止时间，Unix 毫秒 |
+
+部署请求额外填写 `emergencyAuthorizationUtteranceId` 指向该条完整浏览器原话 ID，并绑定可接续任务会话。准备与切版时重新查证本人原话、撤销、有效期及全部身份。切版前独占消费授权，消费后即使中断也不允许再次使用。仅当原执行的指针代际或原地发布命令意图与实际产物共同证明已完成切版，才可继续收尾。授权延后的根测试已有失败或在途时，不阻断此次紧急切版，原始失败仍须留档复核。仍需通过可执行的核心和专项测试、生产包浏览器验收、依赖、备份及会话连续性检查。发布前冻结完整验证意图，发布后自动补验。通过 `deployment analyze` 查看 `operationalProgress.backgroundValidation`，失败须跟进并按需回退。补验前不得把已部署事实当作严格绿证。
 
 `kanban deployment analyze --execution-directory <持久目录>` 可在准备完成后读取执行身份。启动后沿同一目录呈现源码复用／补跑数、会话阻塞、最近核验时间、重查条件和备份检查点。
 

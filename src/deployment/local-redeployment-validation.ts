@@ -186,6 +186,47 @@ const sourceValidationReportSchema = z.object({
 	),
 });
 
+/** 切版前独立重读原报告及其命令原件，不能用绿色退出码或空检查清单代替。 */
+export async function verifySourceValidationForPublication(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	options: { fast: boolean; extended?: boolean },
+	inspect: (args: string[]) => Promise<unknown>,
+) {
+	const planPath = join(directory, "frozen-source-validation-plan.json");
+	const expected = createLocalRedeploymentValidationPlans(frozen, options).source;
+	if (JSON.stringify(await readLocalRedeploymentJson(planPath)) !== JSON.stringify(expected))
+		throw new LocalRedeploymentIdentityMismatch("发布前源码验证计划缺失或已变化");
+	const original = join(directory, "source-validation", sourceValidationReportFilename);
+	const report = sourceValidationReportSchema.parse(await readLocalRedeploymentJson(original));
+	if (report.candidateSourceCommit !== frozen.request.candidateSourceCommit || report.status !== "passed")
+		throw new LocalRedeploymentIdentityMismatch("缺少当前候选的源码验证通过结论");
+	const output = await mkdtemp(join(directory, "publication-validation-"));
+	await inspect([
+		...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen, output)),
+		"--validation-plan",
+		planPath,
+		"--source-validation-evidence-file-path",
+		original,
+		"--inspect-only",
+	]);
+	const fresh = sourceValidationReportSchema.parse(
+		await readLocalRedeploymentJson(join(output, sourceValidationReportFilename)),
+	);
+	if (fresh.sourceValidationCheckResults.some((result) => result.decision === "quality_validation_failed"))
+		throw new LocalRedeploymentQualityFailure("发布前重新核验发现当前候选的适用失败");
+	if (
+		fresh.status !== "inspection_complete" ||
+		fresh.candidateSourceCommit !== frozen.request.candidateSourceCommit ||
+		fresh.sourceValidationCheckResults.length !== expected.commands.length ||
+		expected.commands.some(({ name }, i) => {
+			const result = fresh.sourceValidationCheckResults[i];
+			return result?.name !== name || result.decision !== "reused_source_evidence" || !result.evidencePath;
+		})
+	)
+		throw new LocalRedeploymentIdentityMismatch("发布前完整证据缺项、损坏或环境已变化");
+}
+
 async function readBoundRuntimeValidationPlanDigest(directory: string, frozen: FrozenLocalRedeploymentRequest) {
 	const path = join(directory, fullRuntimeValidationPlanFilename);
 	if ((await realpath(path)) !== path) throw new LocalRedeploymentIdentityMismatch("完整验证计划位置变化");
@@ -228,7 +269,12 @@ async function lacksRuntimeTestsConclusionBeforePublication(
 	const report = sourceValidationReportSchema.safeParse(
 		await readLocalRedeploymentJson(join(output, sourceValidationReportFilename)),
 	);
-	if (!report.success || report.data.candidateSourceCommit !== frozen.request.candidateSourceCommit)
+	if (
+		exitError ||
+		!report.success ||
+		report.data.status !== "inspection_complete" ||
+		report.data.candidateSourceCommit !== frozen.request.candidateSourceCommit
+	)
 		throw exitError ?? new LocalRedeploymentIdentityMismatch("上线前的既有验证结论缺少与本次候选绑定的原件");
 	return report.data.sourceValidationCheckResults.some(
 		({ name, decision }) => name === "runtime-tests" && decision === "missing_check",
@@ -265,7 +311,14 @@ export async function runMainlineTrainBeforePublication(
 	const result =
 		previous?.status === "private_validation"
 			? previous
-			: await runMainlineTrainForDeploymentCandidate({ directory, frozen, phase: "before_publication", shouldStop });
+			: await runMainlineTrainForDeploymentCandidate({
+					directory,
+					frozen,
+					phase: "before_publication",
+					shouldStop,
+					hasExistingConclusion: async () =>
+						!(await lacksRuntimeTestsConclusionBeforePublication(directory, frozen, sourceValidationPlanPath)),
+				});
 	// 缺工具时继续自行执行必然失败，还会把环境故障记成该提交的质量失败，所以在此停下等待补齐。
 	const missingToolReason =
 		result.status === "environment_blocked"
@@ -274,7 +327,9 @@ export async function runMainlineTrainBeforePublication(
 				? describeMissingHostToolsForPrivateValidation(directory)
 				: null;
 	await assertNotStopped(result.status === "stopped");
-	if (missingToolReason) throw new Error(`上线前全量验证缺少宿主工具：${missingToolReason}`);
+	if (missingToolReason) throw new Error(`上线前全量验证受阻：${missingToolReason}`);
+	if (result.status === "concluded" && result.trainOutcome === "failed")
+		throw new LocalRedeploymentQualityFailure(`同一候选的完整列车 ${result.trainRunId} 失败，禁止发布`);
 }
 
 /** 部署自己执行全量前的同一份工具检查；返回 null 表示齐备。 */

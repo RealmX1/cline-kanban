@@ -23,6 +23,7 @@ import { createTaskConversationSessionOperationStore } from "../task-conversatio
 import { discoverReusableSharedValidationReceiptPathsForCandidate } from "../validation-cache/shared-validation-receipt-store";
 import { localRedeploymentRevocationSchema } from "./local-deployment-execution-contract";
 import { localDeploymentNativeProcessIdentitySchema } from "./local-deployment-process-identity";
+import { verifyEmergencyDeploymentAuthorization } from "./local-redeployment-emergency-authorization";
 
 export class LocalRedeploymentIdentityMismatch extends Error {
 	override name = "LocalRedeploymentIdentityMismatch";
@@ -62,6 +63,7 @@ export const localRedeploymentRequestSchema = z.strictObject({
 	originatingTaskWorktreePath: absolutePath,
 	sourceCheckoutPath: absolutePath,
 	candidateSourceCommit: z.string().regex(/^[a-f0-9]{40}$/u),
+	emergencyAuthorizationUtteranceId: z.string().startsWith("browser:").optional(),
 	sourceValidationProfile: z.enum(["full_before_publication", "fast_then_background"]).optional(),
 	versionedRelease: z
 		.strictObject({
@@ -394,13 +396,15 @@ export async function canonicalizeLocalRedeploymentRequest(
 	};
 }
 
-export function chooseBoundDeploymentValidationProfile(
-	request: LocalRedeploymentRequest,
-	boundBackgroundAvailable: boolean,
-) {
-	return boundBackgroundAvailable && request.sourceValidationProfile === undefined
-		? localRedeploymentRequestSchema.parse({ ...request, sourceValidationProfile: "fast_then_background" })
-		: request;
+export function chooseBoundDeploymentValidationProfile(request: LocalRedeploymentRequest) {
+	if (request.packagedBrowserAcceptancePolicy?.allowHeadlessProtocolFallbackWhenLayerAReused)
+		throw new LocalRedeploymentIdentityMismatch("发布必须完成真实浏览器验收，不支持协议降级");
+	const expected = request.emergencyAuthorizationUtteranceId ? "fast_then_background" : "full_before_publication";
+	if (request.sourceValidationProfile && request.sourceValidationProfile !== expected)
+		throw new LocalRedeploymentIdentityMismatch("普通发布必须完整前验，fast_then_background 仅限一次性人工紧急授权");
+	return request.sourceValidationProfile
+		? request
+		: localRedeploymentRequestSchema.parse({ ...request, sourceValidationProfile: expected });
 }
 
 export async function prepareLocalRedeployment(
@@ -408,14 +412,15 @@ export async function prepareLocalRedeployment(
 	raw: unknown,
 	executorPath: string,
 	{
-		defaultToBackgroundValidation = false,
 		reserveRepairAttempt,
 	}: {
-		defaultToBackgroundValidation?: boolean;
 		reserveRepairAttempt?: () => Promise<void>;
 	} = {},
 ) {
-	let request = await canonicalizeLocalRedeploymentRequest(localRedeploymentRequestSchema.parse(raw));
+	const request = chooseBoundDeploymentValidationProfile(
+		await canonicalizeLocalRedeploymentRequest(localRedeploymentRequestSchema.parse(raw)),
+	);
+	await verifyEmergencyDeploymentAuthorization(request);
 	if ((await realpath(request.deploymentNodeBinaryPath)) !== (await realpath(process.execPath)))
 		throw new Error("必须使用本次服务绑定的实际 Node 准备重部署");
 	const commit = (
@@ -434,7 +439,8 @@ export async function prepareLocalRedeployment(
 	await mkdir(directory, { recursive: true });
 	return lockedFileSystem.withLock({ path: join(directory, "redeployment-request-preparation") }, async () => {
 		const owner = await readCurrentBoundLocalRedeploymentOwner(request);
-		request = chooseBoundDeploymentValidationProfile(request, defaultToBackgroundValidation && owner !== null);
+		if (request.emergencyAuthorizationUtteranceId && !owner)
+			throw new LocalRedeploymentIdentityMismatch("紧急部署必须绑定可接续完整验证的任务会话");
 		const source = await readFile(executorPath);
 		const sourceValidationPreparer = await readFile(
 			join(dirname(executorPath), LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME),
