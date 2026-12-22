@@ -495,10 +495,24 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
-		versionConstant: "CHIEF_HOSTING_SCHEMA_VERSION",
+		versionConstant: "CHAIR_SCHEMA_VERSION",
 		sources: [
-			{ file: "src/chief-of-staff/hosting.ts", roots: ["binding", "credential", "roster"] },
-			{ file: "src/chief-of-staff/hosting.ts", roots: "sql-ddl" },
+			{ file: "src/chair/protocol.ts", roots: ["chairRequest", "receipt"] },
+			{ file: "src/chair/owner.ts", roots: "sql-ddl" },
+		],
+	},
+	{
+		versionConstant: "CHIEF_HOSTING_SCHEMA_VERSION",
+		untrackedImports: [
+			{
+				names: ["CHIEF_HOSTING_SCHEMA_VERSION", "binding"],
+				reason: "board-port 仅转导出这两个声明，实际定义已在同一契约的 grant.ts 来源中登记。",
+			},
+		],
+		sources: [
+			{ file: "src/chair/grant.ts", roots: ["binding", "credential"] },
+			{ file: "src/chief-of-staff/hosting.ts", roots: ["roster"] },
+			{ file: "src/chair/grant.ts", roots: "sql-ddl" },
 		],
 	},
 	{

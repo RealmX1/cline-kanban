@@ -56,8 +56,17 @@ it("拒绝普通任务、自报角色、异机和失效凭证，换任不可重�
 		expect(() => first.withGrant(candidate, write)).toThrow();
 	expect(() => second.withGrant(proof, write)).toThrow();
 	expect(write).not.toHaveBeenCalled();
+	expect(() => first.withGrant(proof, write)).toThrow("未确认接管");
+	first.accept(proof);
+	const finish = first.beginDelivery(admin, proof.grant);
+	try {
+		expect(() => first.revoke(admin, proof.grant)).toThrow();
+	} finally {
+		finish();
+	}
 	expect(first.withGrant(proof, write)).toBe(true);
 	first.replace(admin, "two", randomUUID(), proof.grant, issue);
+	expect(() => first.beginDelivery(admin, proof.grant)).toThrow();
 	expect(() => first.replace(admin, "one", change, null, issue)).toThrow();
 	expect(() => first.withGrant(proof, write)).toThrow();
 	expect(write).toHaveBeenCalledTimes(1);

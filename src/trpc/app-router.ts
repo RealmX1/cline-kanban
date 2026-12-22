@@ -9,6 +9,7 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
+import { type ChairReceipt, type ChairRequest, receipt as chairReceipt, chairRequest } from "../chair/protocol";
 import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import {
@@ -1137,6 +1138,10 @@ export interface RuntimeTrpcContext {
 		ClaudeAccountUsageMonitorService,
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
+	isManagedTask?: (workspace: string, taskId: string) => Promise<boolean>;
+	chair?: {
+		write(ctx: RuntimeTrpcContext, scope: RuntimeTrpcWorkspaceScope, input: ChairRequest): Promise<ChairReceipt>;
+	};
 	cockpit?: CockpitService;
 	cockpitSessionId?: string;
 	registerCockpitSource?: (input: CockpitMaterial | CockpitConflict) => Promise<CockpitRegistration>;
@@ -2065,6 +2070,8 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 		// 旧看板的独立列表 POST 没有正文。来访与本机读取都须在解析 JSON 前兼容这一种只读请求。
 		const getRawInput =
 			path === "workspace.listPublicMainConfirmations" && ctx.emptyHttpPost ? async () => ({}) : readInput;
+		if (ctx.chair && !["chair.write", "cockpit.registerMaterial", "cockpit.putConflict"].includes(path))
+			throw new TRPCError({ code: "FORBIDDEN" });
 		const principal = ctx.peerKanbanInstanceAccessorPrincipal;
 		if (!principal) return next({ getRawInput });
 		// 来访的写操作一律记进所属实例的来访记录（被拒的尝试也记）：档位管能不能做，标记对所有写操作都生效。
@@ -2300,32 +2307,63 @@ function assertOutboundWorkingAgentPromptQuotaBlind(
 	}
 }
 
-const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(({ ctx, next, path }) => {
-	if (!ctx.requestedWorkspaceId && ctx.browserViewingPeerKanbanInstanceProjectId) {
-		throw new TRPCError({
-			code: "BAD_REQUEST",
-			message: `这个功能暂不支持其他设备上的项目（${path}）；请在项目所属的设备上操作。`,
+const managedSessionWrites = new Set([
+	"runtime.createTaskConversationSession",
+	"runtime.resumeTaskConversationSession",
+	"runtime.refreshTaskTerminal",
+	"runtime.sendTaskSessionInput",
+	"runtime.mutateTaskPromptDeliveryQueue",
+	"runtime.deliverPeerInstanceOriginatedTaskMessage",
+	"taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt",
+	"taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
+]);
+const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(
+	async ({ ctx, next, path, getRawInput }) => {
+		if (!ctx.requestedWorkspaceId && ctx.browserViewingPeerKanbanInstanceProjectId) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: `这个功能暂不支持其他设备上的项目（${path}）；请在项目所属的设备上操作。`,
+			});
+		}
+		if (!ctx.requestedWorkspaceId) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: "Missing workspace scope. Include x-kanban-workspace-id header or workspaceId query parameter.",
+			});
+		}
+		if (!ctx.workspaceScope) {
+			throw new TRPCError({
+				code: "NOT_FOUND",
+				message: `Unknown workspace ID: ${ctx.requestedWorkspaceId}`,
+			});
+		}
+		if (
+			managedSessionWrites.has(path) &&
+			(ctx.isManagedTask || path === "runtime.deliverPeerInstanceOriginatedTaskMessage")
+		) {
+			const input = await getRawInput();
+			if (input && typeof input === "object") {
+				const data = input as Record<string, unknown>;
+				if (
+					(typeof data.source === "string" && data.source.trim() === "chief_of_staff") ||
+					(typeof data.idempotencyKey === "string" && data.idempotencyKey.trim().startsWith("chair-"))
+				)
+					throw new TRPCError({ code: "FORBIDDEN" });
+				for (const field of ["taskId", "workspaceTaskId", "conversationSessionId", "attemptId"]) {
+					const id = data[field];
+					if (typeof id === "string" && (await ctx.isManagedTask?.(ctx.workspaceScope.workspaceId, id.trim())))
+						throw new TRPCError({ code: "FORBIDDEN" });
+				}
+			}
+		}
+		return next({
+			ctx: {
+				...ctx,
+				workspaceScope: ctx.workspaceScope,
+			} satisfies RuntimeTrpcContextWithWorkspaceScope,
 		});
-	}
-	if (!ctx.requestedWorkspaceId) {
-		throw new TRPCError({
-			code: "BAD_REQUEST",
-			message: "Missing workspace scope. Include x-kanban-workspace-id header or workspaceId query parameter.",
-		});
-	}
-	if (!ctx.workspaceScope) {
-		throw new TRPCError({
-			code: "NOT_FOUND",
-			message: `Unknown workspace ID: ${ctx.requestedWorkspaceId}`,
-		});
-	}
-	return next({
-		ctx: {
-			...ctx,
-			workspaceScope: ctx.workspaceScope,
-		} satisfies RuntimeTrpcContextWithWorkspaceScope,
-	});
-});
+	},
+);
 
 const optionalTaskWorkspaceInfoRequestSchema = runtimeTaskWorkspaceInfoRequestSchema.nullable().optional();
 const gitSyncActionInputSchema = z.object({
@@ -2518,6 +2556,34 @@ const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }
 		throw new TRPCError({ code: "FORBIDDEN", message: "请在本实例看板页面打开驾驶舱。" });
 	if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "驾驶舱暂不可用。" });
 	return next({ ctx: { cockpit: ctx.cockpit } });
+});
+async function assertOrdinaryOperation(
+	ctx: RuntimeTrpcContext,
+	input: { taskId: string; source?: string | null; idempotencyKey?: string | null },
+) {
+	if (
+		input.source?.trim() === "chief_of_staff" ||
+		input.idempotencyKey?.trim().startsWith("chair-") ||
+		(ctx.workspaceScope && (await ctx.isManagedTask?.(ctx.workspaceScope.workspaceId, input.taskId.trim())))
+	)
+		throw new TRPCError({ code: "FORBIDDEN", message: "受管委托需要主持授权。" });
+}
+const chairRouter = t.router({
+	write: workspaceProcedure
+		.input(chairRequest)
+		.output(chairReceipt)
+		.mutation(async ({ ctx, input }) => {
+			if (
+				!ctx.chair ||
+				!ctx.authenticatedViaInternalCliTokenOnly ||
+				ctx.hasBrowserRequestOriginHeaders ||
+				ctx.hasVerifiedBrowserUiSessionCookie ||
+				ctx.peerKanbanInstanceAccessorPrincipal ||
+				doesRequestCarryWorkingAgentActorClaims(ctx)
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			return ctx.chair.write(ctx, ctx.workspaceScope, input);
+		}),
 });
 const cockpitProducer = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
 	if (
@@ -3329,6 +3395,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskSessionStartRequestSchema)
 		.output(runtimeTaskSessionStartResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			await assertOrdinaryOperation(ctx, input);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.prompt);
 			const isExplicitStart =
 				!input.taskSessionStartOriginDeclaredByClient ||
@@ -3513,6 +3580,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskChatSendRequestSchema)
 		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			await assertOrdinaryOperation(ctx, input);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
 			if (input.source === "task_main_session_handover")
 				throw new TRPCError({ code: "FORBIDDEN", message: "交接首发仅允许由运行时投递。" });
@@ -3643,6 +3711,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequestSchema)
 		.output(runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			await assertOrdinaryOperation(ctx, input);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
 			return await ctx.runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				ctx.workspaceScope,
@@ -4358,6 +4427,7 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			),
 		)
 		.mutation(async ({ ctx, input }) => {
+			await assertOrdinaryOperation(ctx, input);
 			return await ctx.taskCardActionApi.startTaskCardAgentSessionMovingItIntoInProgress(
 				ctx.workspaceScope,
 				input,
@@ -6128,6 +6198,7 @@ type RuntimeAppRouterProcedureRecord = {
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
 	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
+	chair: typeof chairRouter;
 	cockpit: typeof cockpitRouter;
 	dispatchedWorkMonitoring: typeof runtimeApplicationDispatchedWorkMonitoringProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
@@ -6163,6 +6234,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	taskCommandExecution: runtimeApplicationTaskCommandExecutionProcedureRouter,
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
 	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,
+	chair: chairRouter,
 	cockpit: cockpitRouter,
 	dispatchedWorkMonitoring: runtimeApplicationDispatchedWorkMonitoringProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,

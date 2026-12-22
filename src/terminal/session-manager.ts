@@ -3894,6 +3894,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		await this.writePasteSubmissionWithConfirm(taskId, currentActive, text, {
 			retainsProgrammaticDeliveryReceipt: true,
+			onFirstSubmitCarriageReturnWritten: plan.validateBeforeTerminalWrite?.submitted,
 			validateBeforeTerminalWrite: plan.validateBeforeTerminalWrite,
 		});
 		logTuiFreezeWarning(
@@ -4107,6 +4108,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					}
 				: {}),
 			onRequestAttempted: async (_observation) => {
+				plan.validateBeforeTerminalWrite?.submitted?.();
 				if (!bindingStillMatches()) return;
 				if (receipt) {
 					receipt.phase = "awaiting_codex_native_acceptance_confirmation";

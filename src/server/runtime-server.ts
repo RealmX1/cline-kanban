@@ -16,6 +16,7 @@ import { getTaskConversationHistoryCacheStore } from "../agent-session-history/t
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
+import { allowChairTransport, type ChairInstallation, chairHeader, installChair } from "../chair/owner";
 import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handling";
 import { type CockpitProviders, type CockpitWriteGrant, registerSource } from "../cockpit/registry";
@@ -329,6 +330,8 @@ interface DisposeTrackedWorkspaceResult {
 }
 
 export interface CreateRuntimeServerDependencies {
+	/** 只由受信的隔离组合根注入。普通启动不安装主持写能力。 */
+	chair?: ChairInstallation;
 	cockpitProviders?: CockpitProviders;
 	cockpitWriteGrant?: (request: IncomingMessage) => CockpitWriteGrant | undefined;
 	workspaceRegistry: WorkspaceRegistry;
@@ -825,6 +828,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return Array.from(summariesByTaskId.values());
 	};
 	// 派出工作的监控：规则循环与通知，随运行时启动，不依赖浏览器，也不活在任何 agent 会话里。
+	let authenticateChair: Awaited<ReturnType<typeof installChair>> | undefined;
 	const cockpitBackfill = createCockpitBackfill(deps.warn);
 	const cockpit = createCockpitService(
 		(target) => collectItems(listProjectRuntimeSessionSummaries, deps.cockpitProviders, target),
@@ -1258,6 +1262,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 	});
 	const queuedTaskPromptDeliveryDispatcher = createQueuedTaskPromptDeliveryDispatcher({
+		checkChairDelivery: async (...args) => authenticateChair?.checkDelivery(...args) ?? null,
 		isMonitoringDeliveryAuthorized: (input) => dispatchedWorkMonitoringService.isDeliveryAuthorized(input),
 		isTaskConversationSessionReportExecutionAllowed: async (workspaceId, origin) => {
 			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
@@ -2827,6 +2832,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		peerKanbanInstanceAccessorPrincipal: PeerKanbanInstanceAccessorPrincipal | null = null,
 	): Promise<RuntimeTrpcContext> => {
 		const requestUrl = new URL(req.url ?? "/", "http://localhost");
+		const marked = req.headers[chairHeader] !== undefined;
+		if (marked && (!authenticateChair || peerKanbanInstanceAccessorPrincipal || !allowChairTransport(req)))
+			throw new TRPCError({ code: "FORBIDDEN" });
 		const scope = await resolveWorkspaceScopeFromRequest(req, requestUrl);
 		// taskCardActionApi 与自动收尾复用同一份 runtimeApi 的起停和投递漏斗。
 		const workspaceApi = createWorkspaceControlApi();
@@ -2864,7 +2872,27 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			isKanbanWebUiPageLoadRequestOriginNonceBrowserSessionBound(
 				req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
 			);
+		if (
+			marked &&
+			(!authenticatedViaInternalCliTokenOnly ||
+				requestHasBrowserOriginHeaders ||
+				hasVerifiedBrowserUiSessionCookie ||
+				req.headers.cookie !== undefined ||
+				req.headers[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME] !== undefined ||
+				req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME] !== undefined ||
+				browserViewingPeerKanbanInstanceProjectHeader !== undefined)
+		)
+			throw new TRPCError({ code: "FORBIDDEN" });
+		const chair = marked ? authenticateChair?.authenticate(req.headers[chairHeader]) : undefined;
 		return {
+			chair,
+			isManagedTask: authenticateChair
+				? (workspace, id) =>
+						authenticateChair?.isManaged(
+							workspace,
+							findRuntimeSessionSummary(workspace, id)?.taskConversationSessionMetadata?.workspaceTaskId ?? id,
+						) ?? Promise.resolve(true)
+				: undefined,
 			requestedWorkspaceId: scope.requestedWorkspaceId,
 			browserViewingPeerKanbanInstanceProjectId:
 				!peerKanbanInstanceAccessorPrincipal &&
@@ -2879,10 +2907,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
 			cockpit,
 			registerCockpitSource:
-				deps.cockpitWriteGrant && deps.cockpitProviders
+				(chair || deps.cockpitWriteGrant) && deps.cockpitProviders
 					? async (input) => {
-							const grant = deps.cockpitWriteGrant?.(req);
-							if (!grant || !deps.cockpitProviders) throw new TRPCError({ code: "FORBIDDEN" });
+							const producer = chair && !("producer" in input) ? undefined : deps.cockpitWriteGrant?.(req);
+							const grant = chair ? chair.cockpit(producer) : producer;
+							if (!grant || !deps.cockpitProviders || (deps.chair && !chair && grant.role === "chair"))
+								throw new TRPCError({ code: "FORBIDDEN" });
 							return registerSource(input, grant, deps.cockpitProviders);
 						}
 					: undefined,
@@ -3240,6 +3270,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const tlsConfig = getKanbanRuntimeTls();
 	const requestHandler = withCompressedHttpResponses(async (req: IncomingMessage, res: ServerResponse) => {
 		try {
+			// 专属凭证不能经普通过程、批请求或跨实例转发。即使目标未启用也不能回落到 CLI。
+			if (req.headers[chairHeader] !== undefined && (!authenticateChair || !allowChairTransport(req))) {
+				res.writeHead(403, { "Cache-Control": "no-store" });
+				res.end();
+				return;
+			}
 			// 内容仅凭单产物只读 capability 访问；opaque sandbox 的 Origin:null 不进入控制面门禁。
 			if (
 				await handleTaskVisualizationContentHttpRequest(
@@ -3840,6 +3876,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
 		: getKanbanRuntimeOrigin();
 
+	if (deps.chair) authenticateChair = await installChair(deps.chair);
 	recoveredCockpitAnswers = recoverHandlingRecords()
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);

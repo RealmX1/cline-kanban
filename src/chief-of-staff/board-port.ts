@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { redactSecrets } from "deterministic-session-context-core/core";
+import { openDatabase } from "../chair/grant";
 import { type RuntimeBoardData, runtimeBoardDataSchema, taskMessageDraftSaveRequestSchema } from "../core/api-contract";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
 import { addTaskToColumn, updateTask } from "../core/task-board-mutations";
@@ -33,7 +34,7 @@ import {
 } from "../user-intent-records/utterance-index";
 import type { CardPort, Exchange, Opening } from "./conversation";
 import { CHIEF_CONVERSATION_SCHEMA_VERSION, type Conversation, conversationSchema } from "./conversation";
-import { type Hosting, localBoard, localDirectory, openDatabase } from "./hosting";
+import type { Hosting } from "./hosting";
 import type { threadTransfer } from "./thread-transfer";
 import { ownership, type Reservation } from "./topics";
 
@@ -462,3 +463,16 @@ export function isolatedCards(
 		},
 	};
 }
+
+export {
+	binding,
+	CHIEF_HOSTING_SCHEMA_VERSION,
+	credential,
+	digest,
+	openDatabase,
+	privateDirectory,
+	RoleAuthority,
+} from "../chair/grant";
+
+export const localBoard = "本地看板";
+export const localDirectory = (root: string) => join(root, "targets", "0");

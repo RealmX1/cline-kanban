@@ -50,7 +50,11 @@ export interface CockpitProviders {
 	>;
 }
 // 该能力由受信连接适配器提供，不能从请求体构造。提交前同步复核对应角色 grant、操作与有效期。
-export type CockpitWriteGrant = { role: "handback" | "deployment" | "chair"; isCurrent: (input: Input) => boolean };
+export type CockpitWriteGrant = {
+	role: "handback" | "deployment" | "chair";
+	isCurrent: (input: Input) => boolean;
+	commit?: (write: () => CockpitRegistration) => CockpitRegistration;
+};
 function deny(): never {
 	throw new TRPCError({ code: "FORBIDDEN", message: "生产方、归属或依据无法核实" });
 }
@@ -237,42 +241,41 @@ export async function registerSource(
 	const { source, itemId, occurrenceId } = description(body);
 	const address = material ? { itemId, occurrenceId } : { itemId, occurrenceId, conflictId: body.conflictId };
 	return withRecordLock(async () => {
-		const db = open(true) ?? deny();
-		try {
-			return db
-				.transaction(() => {
-					if (!grant.isCurrent(body)) deny();
-					const existing = db
-						.prepare<[string], Row>("SELECT * FROM sources WHERE operation=?")
-						.get(body.operationId);
-					if (existing) {
-						if (existing.body !== JSON.stringify(body)) changed();
-						return { ...address, revision: existing.revision };
-					}
-					const prior = db
-						.prepare<[string], Row>("SELECT * FROM sources WHERE item=? ORDER BY number DESC LIMIT 1")
-						.get(itemId);
-					if ((prior?.revision ?? null) !== body.expectedRevision) changed();
-					const { operationId, expectedRevision, ...content } = body;
-					const previous = prior ? parse(prior) : null;
-					const same =
-						previous &&
-						identity({ ...previous, operationId: undefined, expectedRevision: undefined }) === identity(content);
-					const revision = same && prior ? prior.revision : identity(itemId, expectedRevision, content);
-					db.prepare("INSERT INTO sources(operation,item,revision,source,body,recorded) VALUES(?,?,?,?,?,?)").run(
-						operationId,
-						itemId,
-						revision,
-						source,
-						JSON.stringify(body),
-						Date.now(),
-					);
-					return { ...address, revision };
-				})
-				.immediate();
-		} finally {
-			db.close();
-		}
+		const commit = () => {
+			const db = open(true) ?? deny();
+			try {
+				return db
+					.transaction(() => {
+						if (!grant.isCurrent(body)) deny();
+						const existing = db
+							.prepare<[string], Row>("SELECT * FROM sources WHERE operation=?")
+							.get(body.operationId);
+						if (existing) {
+							if (existing.body !== JSON.stringify(body)) changed();
+							return { ...address, revision: existing.revision };
+						}
+						const prior = db
+							.prepare<[string], Row>("SELECT * FROM sources WHERE item=? ORDER BY number DESC LIMIT 1")
+							.get(itemId);
+						if ((prior?.revision ?? null) !== body.expectedRevision) changed();
+						const { operationId, expectedRevision, ...content } = body;
+						const previous = prior ? parse(prior) : null;
+						const same =
+							previous &&
+							identity({ ...previous, operationId: undefined, expectedRevision: undefined }) ===
+								identity(content);
+						const revision = same && prior ? prior.revision : identity(itemId, expectedRevision, content);
+						db.prepare(
+							"INSERT INTO sources(operation,item,revision,source,body,recorded) VALUES(?,?,?,?,?,?)",
+						).run(operationId, itemId, revision, source, JSON.stringify(body), Date.now());
+						return { ...address, revision };
+					})
+					.immediate();
+			} finally {
+				db.close();
+			}
+		};
+		return grant.commit ? grant.commit(commit) : commit();
 	});
 }
 

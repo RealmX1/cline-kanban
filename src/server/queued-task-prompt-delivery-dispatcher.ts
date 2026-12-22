@@ -142,6 +142,18 @@ function isMonitoringNotificationEntry(entry: QueuedTaskPromptDeliveryEntry): bo
 	return entry.programmaticInjectionLedgerReceiptLink?.injectionSource === MONITORING_NOTIFICATION_SOURCE;
 }
 
+function isChairEntry(entry: QueuedTaskPromptDeliveryEntry) {
+	return entry.programmaticInjectionLedgerReceiptLink?.injectionSource === "chief_of_staff";
+}
+const invalidChairSettlement: QueuedTaskPromptDeliverySettlement = {
+	outcome: "cancelled",
+	failureNote: "主持任期、委托或依据已变，投递已取消。",
+	terminalDeliveryReceiptForInjectionLedger: {
+		status: "delivery_failed",
+		reason: "cancelled_before_delivery",
+		failureNote: "主持授权已失效。",
+	},
+};
 function isOfflineMonitoringRecipient(entry: QueuedTaskPromptDeliveryEntry, summary: RuntimeTaskSessionSummary | null) {
 	return isMonitoringNotificationEntry(entry) && (!summary || resolveSessionFacets(summary).liveness !== "live");
 }
@@ -216,6 +228,12 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		summary: RuntimeTaskSessionSummary,
 	) => Promise<boolean>;
 	// 工作监控摘要写入前复核监督订阅资格：退订或资格失效在写入前取消并放行后续队列；暂时不可读则只暂缓不取消。
+	checkChairDelivery?: (
+		workspace: string,
+		taskId: string,
+		key: string,
+		text: string,
+	) => Promise<null | (() => () => void)>;
 	isMonitoringDeliveryAuthorized?: (input: {
 		workspaceId: string;
 		conversationSessionId: string;
@@ -809,9 +827,33 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
 		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
 		const headEntry = awaitingEntries[0];
+		let deliveryLock: (() => void) | undefined;
+		let deliveryFinished = false;
 		const checkMonitoringEntryAuthorization = async (
 			entry: QueuedTaskPromptDeliveryEntry,
+			final = false,
 		): Promise<MonitoringDeliveryAuthorizationVerdict> => {
+			if (isChairEntry(entry)) {
+				const link = entry.programmaticInjectionLedgerReceiptLink;
+				const owner =
+					deps.getTaskSessionSummary(workspaceId, taskId)?.taskConversationSessionMetadata?.workspaceTaskId ??
+					taskId;
+				if (!link || !deps.checkChairDelivery || (link.injectionLedgerTaskId ?? taskId) !== owner)
+					return "unauthorized";
+				try {
+					const acquire = await deps.checkChairDelivery(
+						workspaceId,
+						owner,
+						link.injectionLedgerIdempotencyKey,
+						entry.text,
+					);
+					if (!acquire || deliveryFinished) return "unauthorized";
+					if (final && !deliveryLock) deliveryLock = acquire();
+					return "authorized";
+				} catch {
+					return "indeterminate";
+				}
+			}
 			if (!isMonitoringNotificationEntry(entry) || !deps.isMonitoringDeliveryAuthorized) return "authorized";
 			const idempotencyKey = entry.programmaticInjectionLedgerReceiptLink?.injectionLedgerIdempotencyKey;
 			if (!idempotencyKey) return "unauthorized";
@@ -832,7 +874,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		// - deferred（订阅有效但监督卡搁置/Stop/暂移出列）：按未写入退回监控保留跨日恢复与合批，并放行后续普通消息；
 		// - indeterminate（状态暂时不可读）：只暂缓不写入、也不取消；
 		// - 离线会话：不唤醒，按未写入退回监控等待恢复。
-		if (headEntry && isMonitoringNotificationEntry(headEntry)) {
+		if (headEntry && (isMonitoringNotificationEntry(headEntry) || isChairEntry(headEntry))) {
 			const authVerdict = await checkMonitoringEntryAuthorization(headEntry);
 			if (authVerdict === "unauthorized" || authVerdict === "deferred") {
 				const reason = resolveBlockReasonForEntry(workspaceId, headEntry, summary);
@@ -846,7 +888,11 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					workspaceId,
 					taskId,
 					[headEntry.queueEntryId],
-					authVerdict === "unauthorized" ? unsubscribedMonitoringSettlement : deferredMonitoringSettlement,
+					isChairEntry(headEntry)
+						? invalidChairSettlement
+						: authVerdict === "unauthorized"
+							? unsubscribedMonitoringSettlement
+							: deferredMonitoringSettlement,
 					(entry) =>
 						!stopped &&
 						!newDispatchAttemptsArePausedForRuntimeHandover &&
@@ -1104,9 +1150,10 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		// 认领之后、send 之前的陈旧复核：重读 summary，认领说的还是不是这个活体的这一轮、门控是否仍放行。
 		const summaryAtSend = deps.getTaskSessionSummary(workspaceId, taskId);
 		const scope = deps.resolveWorkspaceScope(workspaceId);
-		const claimedMonitoringAuth = isMonitoringNotificationEntry(claimedHead)
-			? await checkMonitoringEntryAuthorization(claimedHead)
-			: "authorized";
+		const claimedMonitoringAuth =
+			isMonitoringNotificationEntry(claimedHead) || isChairEntry(claimedHead)
+				? await checkMonitoringEntryAuthorization(claimedHead)
+				: "authorized";
 		if (
 			scope === null ||
 			stopped ||
@@ -1197,6 +1244,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				current.dispatchIdempotencyKey !== dispatchIdempotencyKey
 			)
 				throw new Error("排队投递已取消或失效，未继续写入终端。");
+			if (isChairEntry(claimedHead) && phase !== "after_transport_write") {
+				const verdict = await checkMonitoringEntryAuthorization(current, phase === "before_first_transport_write");
+				if (!isChairEntry(current) || verdict !== "authorized") {
+					if (verdict === "indeterminate") throw new Error("主持授权暂不可核实，未投递。");
+					blockedUnsubscribedBeforeWrite = true;
+					throw new Error("主持授权或依据已失效，未继续投递。");
+				}
+			}
 			if (phase !== "after_transport_write" && isMonitoringNotificationEntry(claimedHead)) {
 				const preWriteAuth = await checkMonitoringEntryAuthorization(claimedHead);
 				if (preWriteAuth === "unauthorized") {
@@ -1259,7 +1314,9 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 										deps.getTaskSessionSummary(workspaceId, taskId),
 									))))));
 			const settlement = unsubscribedBlocked
-				? unsubscribedMonitoringSettlement
+				? isChairEntry(claimedHead)
+					? invalidChairSettlement
+					: unsubscribedMonitoringSettlement
 				: deferredByAuth
 					? deferredMonitoringSettlement
 					: deferred
@@ -1322,96 +1379,109 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					onSnapshotChanged: (snapshot) => commitSnapshotAndBroadcast(workspaceId, snapshot),
 				})
 			: undefined;
-		let response: RuntimeTaskChatSendResponse;
+		// 主持派送等到真实写入前才占用目标锁。首次提交后释放；异常或超时由 finally 兜底。
+		const validate: TaskChatDeliveryWriteValidator = async (phase) => {
+			await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite(phase);
+			await validateNativeIndependentUserTurnBeforeTerminalWrite?.(phase);
+			await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite(phase);
+		};
+		if (isChairEntry(claimedHead))
+			validate.submitted = () => {
+				deliveryLock?.();
+				deliveryLock = undefined;
+			};
 		try {
-			response = await deps.sendThroughTaskChatTransports(
-				scope,
-				{
-					taskId,
-					text: dispatchedText,
-					source: programmaticInjectionLink?.injectionSource ?? QUEUED_TASK_PROMPT_DELIVERY_CHAT_MESSAGE_SOURCE,
-					idempotencyKey: dispatchIdempotencyKey,
-				},
-				waiter.observer,
-				// 旧的程序队列有 link 但未单列账本任务 ID，仍须用原任务查证；人工队列才没有 link。
-				programmaticInjectionLink ? (programmaticInjectionLink.injectionLedgerTaskId ?? taskId) : undefined,
-				async (phase) => {
-					await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite(phase);
-					await validateNativeIndependentUserTurnBeforeTerminalWrite?.(phase);
-					await validateHandedOffQueueEntryAndSessionBindingBeforeTerminalWrite(phase);
-				},
-			);
-		} catch (error) {
-			if (stopped) return;
-			// 统一出口自己兜住了异常并返回 ok:false；能走到这里说明是出口之外的东西抛了（例：依赖注入的包装层）。
-			// 不知道字节有没有出去 ⇒ 交给人。
-			await settleCurrentTransportAttempt({
-				outcome: "terminal_failure",
-				failureNote: `Sending the queued prompt failed unexpectedly: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-				terminalDeliveryReceiptForInjectionLedger: INJECTION_LEDGER_RECEIPT_WHEN_DELIVERY_OUTCOME_IS_UNKNOWN,
-			});
-			return;
-		}
+			let response: RuntimeTaskChatSendResponse;
+			try {
+				response = await deps.sendThroughTaskChatTransports(
+					scope,
+					{
+						taskId,
+						text: dispatchedText,
+						source: programmaticInjectionLink?.injectionSource ?? QUEUED_TASK_PROMPT_DELIVERY_CHAT_MESSAGE_SOURCE,
+						idempotencyKey: dispatchIdempotencyKey,
+					},
+					waiter.observer,
+					// 旧的程序队列有 link 但未单列账本任务 ID，仍须用原任务查证；人工队列才没有 link。
+					programmaticInjectionLink ? (programmaticInjectionLink.injectionLedgerTaskId ?? taskId) : undefined,
+					validate,
+				);
+			} catch (error) {
+				if (stopped) return;
+				// 统一出口自己兜住了异常并返回 ok:false；能走到这里说明是出口之外的东西抛了（例：依赖注入的包装层）。
+				// 不知道字节有没有出去 ⇒ 交给人。
+				await settleCurrentTransportAttempt({
+					outcome: "terminal_failure",
+					failureNote: `Sending the queued prompt failed unexpectedly: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+					terminalDeliveryReceiptForInjectionLedger: INJECTION_LEDGER_RECEIPT_WHEN_DELIVERY_OUTCOME_IS_UNKNOWN,
+				});
+				return;
+			}
 
-		// 每一个落定点都把「这次投递真实的终端回执」随结算带进 store：程序化条目据此镜像进账本，人排的条目忽略它。
-		if (stopped) return;
-		const terminalDelivery = response.terminalDelivery ?? null;
-		if (terminalDelivery === null) {
-			// 出口在受理之前就回了：ok 只可能是 Cline SDK 的 /clear 这类不走投递的分支；不 ok 则一个字节都没进 agent
-			// ——与 `kanban task message` 在同一情形下落的原因相同（它回退到 no_active_terminal_session）。
-			await settleCurrentTransportAttempt(
-				response.ok
-					? {
-							outcome: "delivered",
-							failureNote: null,
-							terminalDeliveryReceiptForInjectionLedger: {
-								status: "delivered_and_submit_confirmed",
-								reason: null,
+			// 每一个落定点都把「这次投递真实的终端回执」随结算带进 store：程序化条目据此镜像进账本，人排的条目忽略它。
+			if (stopped) return;
+			const terminalDelivery = response.terminalDelivery ?? null;
+			if (terminalDelivery === null) {
+				// 出口在受理之前就回了：ok 只可能是 Cline SDK 的 /clear 这类不走投递的分支；不 ok 则一个字节都没进 agent
+				// ——与 `kanban task message` 在同一情形下落的原因相同（它回退到 no_active_terminal_session）。
+				await settleCurrentTransportAttempt(
+					response.ok
+						? {
+								outcome: "delivered",
+								failureNote: null,
+								terminalDeliveryReceiptForInjectionLedger: {
+									status: "delivered_and_submit_confirmed",
+									reason: null,
+								},
+							}
+						: {
+								...routeQueuedTaskPromptDeliveryRejectedBeforeTransportAccepted(response.error),
+								terminalDeliveryReceiptForInjectionLedger: {
+									status: "delivery_failed",
+									reason: "no_active_terminal_session",
+								},
 							},
+				);
+				return;
+			}
+			if (terminalDelivery.status !== "accepted_pending_submit_confirmation") {
+				await settleCurrentTransportAttempt({
+					...routeQueuedTaskPromptDeliveryTerminalOutcome(terminalDelivery),
+					terminalDeliveryReceiptForInjectionLedger: terminalDelivery,
+				});
+				return;
+			}
+			const settledOutcome = await waiter.waitWithinBudget(
+				nativePredecessorTurnId ? Math.max(0, claimedHead.expiresAt - now()) : 0,
+			);
+			if (stopped) return;
+			await settleCurrentTransportAttempt(
+				settledOutcome === null
+					? {
+							outcome: "terminal_failure",
+							failureNote:
+								"No delivery confirmation arrived within the settlement budget, so the prompt may or may not have been sent.",
+							terminalDeliveryReceiptForInjectionLedger:
+								INJECTION_LEDGER_RECEIPT_WHEN_DELIVERY_OUTCOME_IS_UNKNOWN,
 						}
 					: {
-							...routeQueuedTaskPromptDeliveryRejectedBeforeTransportAccepted(response.error),
+							...routeQueuedTaskPromptDeliveryTerminalOutcome(settledOutcome),
 							terminalDeliveryReceiptForInjectionLedger: {
-								status: "delivery_failed",
-								reason: "no_active_terminal_session",
+								status: settledOutcome.status,
+								reason: settledOutcome.reason,
+								...(settledOutcome.failureNote ? { failureNote: settledOutcome.failureNote } : {}),
+								...(settledOutcome.codexNativePromptDeliveryEvidence
+									? { codexNativePromptDeliveryEvidence: settledOutcome.codexNativePromptDeliveryEvidence }
+									: {}),
 							},
 						},
 			);
-			return;
+		} finally {
+			deliveryFinished = true;
+			deliveryLock?.();
 		}
-		if (terminalDelivery.status !== "accepted_pending_submit_confirmation") {
-			await settleCurrentTransportAttempt({
-				...routeQueuedTaskPromptDeliveryTerminalOutcome(terminalDelivery),
-				terminalDeliveryReceiptForInjectionLedger: terminalDelivery,
-			});
-			return;
-		}
-		const settledOutcome = await waiter.waitWithinBudget(
-			nativePredecessorTurnId ? Math.max(0, claimedHead.expiresAt - now()) : 0,
-		);
-		if (stopped) return;
-		await settleCurrentTransportAttempt(
-			settledOutcome === null
-				? {
-						outcome: "terminal_failure",
-						failureNote:
-							"No delivery confirmation arrived within the settlement budget, so the prompt may or may not have been sent.",
-						terminalDeliveryReceiptForInjectionLedger: INJECTION_LEDGER_RECEIPT_WHEN_DELIVERY_OUTCOME_IS_UNKNOWN,
-					}
-				: {
-						...routeQueuedTaskPromptDeliveryTerminalOutcome(settledOutcome),
-						terminalDeliveryReceiptForInjectionLedger: {
-							status: settledOutcome.status,
-							reason: settledOutcome.reason,
-							...(settledOutcome.failureNote ? { failureNote: settledOutcome.failureNote } : {}),
-							...(settledOutcome.codexNativePromptDeliveryEvidence
-								? { codexNativePromptDeliveryEvidence: settledOutcome.codexNativePromptDeliveryEvidence }
-								: {}),
-						},
-					},
-		);
 	};
 
 	// 每个 task 同一时刻至多一次尝试在跑（内存互斥，与 store 的 durable 认领互斥并联——后者拦得住第二个

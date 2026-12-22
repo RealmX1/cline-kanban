@@ -394,7 +394,7 @@
 			}
 		},
 		{
-			"includes": ["src/chief-of-staff/board-port.ts"],
+			"includes": ["src/chief-of-staff/board-port.ts", "src/chair/**/*.ts"],
 			"linter": {
 				"rules": {
 					"style": {

@@ -7,6 +7,15 @@
 		"version": 1,
 		"shapeSha256": "68f3d9b87c964ac8b570e7c09d57e8cd87e6f5d5d19dd613531a3fa4de9d822e"
 	},
+	"src/chair/grant.ts#CHIEF_HOSTING_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "762d4ccd7e41ad8f3a52d121a1d5e48085f408aad582139ada893c13eedf7456"
+	},
+	"src/chair/protocol.ts#CHAIR_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "17fcc30427696062272517f5d7dc4eb0591ec3de96ee963ad862f0d3be59c3f4",
+		"compatibleChangeReason": "未发布的受管委托协议补充显式启动配置、预留与出队绑定。"
+	},
 	"src/chief-of-staff/board-port.ts#CHIEF_BACKLOG_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "bd75b0055b0a46c66744ce8b25a2f3e15d36ea8f24eaf9198db25c4394ac3d9c"
@@ -15,11 +24,6 @@
 		"version": 2,
 		"shapeSha256": "1fab1769a654505c20d4c6d786c29d9bbba2041ed35ba5e2deae25f744ee97b5",
 		"compatibleChangeReason": "首次登记话题与交接格式，v2 兼读 v1，新存档不能回写给 v1 运行时。"
-	},
-	"src/chief-of-staff/hosting.ts#CHIEF_HOSTING_SCHEMA_VERSION": {
-		"version": 1,
-		"shapeSha256": "203f54742e482dfd4afc50ace495e8b6b7ba9530a4b242cf5aedfe3d90d55370",
-		"compatibleChangeReason": "首版发布前纳入 SQLite 表与索引，结构不变。"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,
