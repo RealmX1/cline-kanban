@@ -3269,7 +3269,7 @@ export function registerTaskCommand(program: Command): void {
 			"一次性查卡，不保留会话。默认调用常规模型，已启用热索引时优先加 --hot。原文用 conversation-session inspect-history 下探。",
 		)
 		.argument("[question]", "自然语言问题")
-		.option("--status", "只检查本机运行时是否启用热索引，不查询、不调用模型。")
+		.option("--status", "只检查本机运行时是否启用热索引，无需登记项目，不调用模型。")
 		.option("--hot", "试用本机热索引单轮分身，未连接时回退常规查卡并说明。")
 		.option("--project-path <path>", "已登记的上下文项目路径，默认取当前任务或所在项目。")
 		.action((question: string | undefined, options: { status?: boolean; hot?: boolean; projectPath?: string }) =>
@@ -3277,17 +3277,22 @@ export function registerTaskCommand(program: Command): void {
 				if (!options.status && !question?.trim()) return { ok: false, error: "需要非空的查卡问题。" };
 				if (options.status && (options.hot || question !== undefined))
 					return { ok: false, error: "请单独使用 --status 检查热索引。" };
-				let contextWorkspaceId: string;
-				try {
-					contextWorkspaceId = (
-						await resolveRuntimeWorkspace(options.projectPath ?? process.env.KANBAN_PROJECT_PATH, process.cwd())
-					).workspaceId;
-				} catch {
-					return { ok: false, error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。" };
+				let contextWorkspaceId: string | null = null;
+				if (!options.status) {
+					try {
+						contextWorkspaceId = (
+							await resolveRuntimeWorkspace(
+								options.projectPath ?? process.env.KANBAN_PROJECT_PATH,
+								process.cwd(),
+							)
+						).workspaceId;
+					} catch {
+						return { ok: false, error: "项目未登记或无法定位，请用 --project-path 指定已登记项目。" };
+					}
 				}
 				try {
 					const client = createRuntimeTrpcClient(contextWorkspaceId, { retryWhileKanbanRuntimeRestarts: false });
-					if (options.status)
+					if (contextWorkspaceId === null)
 						return { ok: true, hotIndexEnabled: (await client.support.taskLookupStatus.query()).hotIndexEnabled };
 					const timeoutMs = Math.floor(
 						Math.min(

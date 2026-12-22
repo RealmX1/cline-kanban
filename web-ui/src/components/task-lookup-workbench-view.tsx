@@ -429,7 +429,9 @@ export function TaskLookupWorkbenchView({
 									<details className="text-xs text-text-secondary">
 										<summary>材料完整度与局限</summary>
 										{turn.result.contextCompleteness
-											.filter((part) => /^已排除 \d+ 张迁出卡。$/u.test(part))
+											.filter((part) =>
+												/^(?:已排除 \d+ 张迁出卡|有 \d+ 张卡因可能含受限信息未展示)。$/u.test(part),
+											)
 											.map((part) => (
 												<p key={part}>{part}</p>
 											))}

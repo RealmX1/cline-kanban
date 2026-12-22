@@ -236,7 +236,15 @@ it("真实 HTTP、共享 Context 与 API 执行器支持多轮查卡、预览和
 			chunks.length = 0;
 			const status = new Command();
 			registerTaskCommand(status);
-			await status.parseAsync(["node", "kanban", "task", "lookup", "--status"]);
+			await status.parseAsync([
+				"node",
+				"kanban",
+				"task",
+				"lookup",
+				"--status",
+				"--project-path",
+				fixture.ownedIntegrationProjectsDirectoryPath,
+			]);
 			expect(JSON.parse(chunks.join(""))).toEqual({ ok: true, hotIndexEnabled: true });
 			expect(selected).toBe("");
 			chunks.length = 0;

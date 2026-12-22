@@ -1,3 +1,4 @@
+import type { TaskIndexingMaterial } from "./task-indexing-support-contract";
 import type { TaskLookupTurn } from "./task-lookup-conversation-contract";
 
 // Quota-Blind 防线 L4：Orchestrator / 自动化来源 -> Working Agent 出口提示词扫描器。
@@ -111,29 +112,41 @@ export function formatQuotaBlindPromptEgressRejectionMessage(
 	);
 }
 
-// 功能名称和界面文案也会写 usage limit。识别具体读数、重置时刻和触顶错误。
-const lookupLimitError =
-	/(?:hit|reached|exceeded) (?:your |the )?(?:usage limit|rate limit|quota)|(?:usage[ _-]?limit|rate[ _-]?limit|quota)[ _-]?(?:exceeded|reached|exhausted)|insufficient_quota|(?:sessionBudget|spendLimit)Exceeded|(?:额度|配额|限额|usage limit)\s*(?:已)?(?:用尽|耗尽|触顶|用完)|已达到使用上限/iu;
-const lookupLimitTopic =
-	/(?:usage|weekly|monthly|rate)[ _-]?(?:limit|cap)|quota|5[- ]?hour|usedPercent|fableWeekly|配额|额度|限额|用量|周余|月余|周限|月限|5\s*(?:小时|h)\s*窗口/iu;
-const lookupLimitReading =
-	/\d+(?:\.\d+)?\s*[%％]|(?:剩余|还剩|已用|已使用|remaining|used|left)\s*(?:额度|配额|quota)?\s*[:：=为]?\s*\d|\d+\s*(?:left|remaining)|ρ\s*=/iu;
-const lookupResetTime =
-	/(?:重置|刷新|倒计时|resets?\b)\s*(?:时间|将于|于|还有|后|在|at|in|on|after|[:：=])?\s*(?:\d|今天|明天|今晚|午夜|周[一二三四五六日]|today|tomorrow|midnight|noon)|(?:\d+\s*(?:小时|分钟|[时点分])|\d{1,2}[:：]\d{2}|明天|今晚|午夜|周[一二三四五六日]).{0,12}(?:重置|刷新)/iu;
+// 问题沿用出站提示词防线。只对卡片和结果额外屏蔽容易夹带原生错误的术语。
+export function isTaskLookupQuestionSafeForAgent(text: string): boolean {
+	const normalized = text.replace(/\s+/gu, " ");
+	return (
+		!/you['’]ve hit your (?:(?:session|weekly) )?limit\b/iu.test(normalized) &&
+		scanOutboundWorkingAgentPromptForQuotaLeakage(normalized).allowed
+	);
+}
 
+/** 查卡内容可能引用原生错误。仅用于新索引及工作 Agent 输出，不改写历史。 */
 export function isTaskLookupTextSafeForAgent(text: string): boolean {
 	const normalized = text.replace(/\s+/gu, " ");
-	if (lookupLimitError.test(normalized) || /try again at\s+(?:\d|today|tomorrow|midnight|noon)/iu.test(normalized))
-		return false;
-	// 卡号、版本和引文偏移也包含数字。只在存在读数或时间表达时拦截额度主题。
-	if (lookupLimitTopic.test(normalized) && (lookupLimitReading.test(normalized) || lookupResetTime.test(normalized)))
-		return false;
-	return scanOutboundWorkingAgentPromptForQuotaLeakage(normalized).violations.every(
-		({ ruleId }) =>
-			(ruleId === "zh_subscription_quota_burn_or_reset" ||
-				ruleId === "subscription_limit_percentage_or_countdown") &&
-			!/临期|过期|浪费|用不完|快到期|burn\s*rate\s*[:=]|pace\s*[:=]/iu.test(normalized),
+	return (
+		!/usage[ _-]?limit|rate[ _-]?limit[ _-]?exceeded|try again at|quota[ _-]?exceeded|(?:sessionBudget|spendLimit)Exceeded|额度已用尽|已达到使用上限/iu.test(
+			normalized,
+		) && isTaskLookupQuestionSafeForAgent(normalized)
 	);
+}
+
+export function isTaskLookupMaterialSafeForAgent(m: TaskIndexingMaterial): boolean {
+	// 标题和进展可能分别给出主题与读数，完整相邻检查后再做摘录。
+	return isTaskLookupTextSafeForAgent(
+		[
+			m.title,
+			m.latestTaskProgressSummaryText,
+			m.prompt,
+			m.taskDescription,
+			m.taskReference.workspaceId,
+			m.taskReference.taskId,
+		].join("\n"),
+	);
+}
+
+export function hiddenTaskLookupCardsNotice(count: number) {
+	return `有 ${count} 张卡因可能含受限信息未展示。`;
 }
 
 function safeLookupFields(value: unknown): boolean {
@@ -142,12 +155,12 @@ function safeLookupFields(value: unknown): boolean {
 }
 
 // 服务端和 CLI 都在截断之前检查原字段，不修改持久会话。
-export function filterTaskLookupResultForAgent(result: NonNullable<TaskLookupTurn["result"]>) {
+export function filterTaskLookupResultForAgent(result: NonNullable<TaskLookupTurn["result"]>, hidden = 0) {
 	const candidates = result.candidates.filter(safeLookupFields);
-	const omitted = result.candidates.length - candidates.length;
+	const omitted = hidden + result.candidates.length - candidates.length;
 	const gaps = result.contextCompleteness.filter(isTaskLookupTextSafeForAgent);
 	if (gaps.length !== result.contextCompleteness.length) gaps.unshift("部分材料说明无法展示。");
-	if (omitted) gaps.unshift(`已隐藏 ${omitted} 张内容无法展示的候选卡。`);
+	if (omitted) gaps.unshift(hiddenTaskLookupCardsNotice(omitted));
 	return {
 		...result,
 		candidates,

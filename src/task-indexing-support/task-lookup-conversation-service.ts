@@ -6,6 +6,8 @@ import { splitAgentPromptImageAttachmentReferences } from "../core/agent-prompt-
 import type { RuntimeTaskImage } from "../core/api-contract";
 import {
 	filterTaskLookupResultForAgent,
+	isTaskLookupMaterialSafeForAgent,
+	isTaskLookupQuestionSafeForAgent,
 	isTaskLookupTextSafeForAgent,
 } from "../core/quota-blind-prompt-egress-firewall";
 import type {
@@ -456,7 +458,9 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						turn.startedAt,
 					),
 				);
-				result.contextCompleteness = [...new Set([...gaps, ...result.contextCompleteness])];
+				result.contextCompleteness = [
+					...new Set([...result.contextCompleteness, ...gaps.filter(isTaskLookupTextSafeForAgent)]),
+				];
 				await setPhase("saving_result");
 				await updateTurn((current) => {
 					controller.signal.throwIfAborted();
@@ -478,7 +482,8 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				return;
 			}
 			const collected = await readScoped();
-			const eligible = collected.eligible;
+			const eligible = transient ? collected.eligible.filter(isTaskLookupMaterialSafeForAgent) : collected.eligible;
+			const hidden = collected.eligible.length - eligible.length;
 			await setPhase("preparing_context");
 			const settings = await cancellable(() => deps.getExecutorSettings(conversation.contextWorkspaceId));
 			await updateTurn((current) => {
@@ -1217,7 +1222,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 				delete current.executionOwnershipWarning;
 				current.phase = "finished";
 				current.finishedAt = Date.now();
-				current.result = {
+				const result = {
 					answerText: turn.hotIndex
 						? `本机未连接热索引，已回退至本机常规查卡。\n${answer.answerText.slice(0, 19900)}`
 						: answer.answerText,
@@ -1225,6 +1230,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					contextAsOf: context.asOf,
 					contextCompleteness: context.contextCompleteness,
 				};
+				current.result = transient ? filterTaskLookupResultForAgent(result, hidden) : result;
 			});
 		} catch (error) {
 			await flushActivities().catch(() => undefined);
@@ -1326,7 +1332,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 			assertServiceOpen();
 			const input = taskLookupOnceInputSchema.parse(raw);
 			const conversationId = randomUUID();
-			if (!isTaskLookupTextSafeForAgent(input.questionText))
+			if (!isTaskLookupQuestionSafeForAgent(input.questionText))
 				return { ok: false, conversationId, error: "提问含不可转发的状态信息，请仅描述要找的任务。" };
 			const scope = { projectIds: [], columnIds: [] };
 			const turn = createTurn(randomUUID(), { ...input, requestId: conversationId, questionImages: [] }, scope);
@@ -1363,7 +1369,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					});
 					return failure.success ? failure.data : { ok: false, conversationId, error: "查卡执行失败。" };
 				}
-				return { ok: true, conversationId, result: filterTaskLookupResultForAgent(turn.result) };
+				return { ok: true, conversationId, result: turn.result };
 			} finally {
 				activeRuns.delete(conversationId);
 				clearTimeout(timer);

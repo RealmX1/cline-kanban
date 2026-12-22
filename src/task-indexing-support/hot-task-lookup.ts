@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import pLimit from "p-limit";
-import { isTaskLookupTextSafeForAgent } from "../core/quota-blind-prompt-egress-firewall";
+import {
+	filterTaskLookupResultForAgent,
+	hiddenTaskLookupCardsNotice,
+	isTaskLookupMaterialSafeForAgent,
+	isTaskLookupQuestionSafeForAgent,
+	isTaskLookupTextSafeForAgent,
+} from "../core/quota-blind-prompt-egress-firewall";
 import type { TaskIndexingMaterial } from "../core/task-indexing-support-contract";
 import type { TaskLookupTurn } from "../core/task-lookup-conversation-contract";
 import { HOT_LOOKUP_MODEL, HotLookupFailure, startHotLookupCodex } from "./hot-task-lookup-codex";
@@ -133,26 +139,15 @@ export function createHotTaskLookup(start: (signal: AbortSignal) => Promise<Host
 			serial(async () => {
 				const signal = AbortSignal.any([caller, shutdown.signal]);
 				signal.throwIfAborted();
-				if (!isTaskLookupTextSafeForAgent(question))
+				if (!isTaskLookupQuestionSafeForAgent(question))
 					throw new HotLookupFailure("提问含不可转发的状态信息，请仅描述要找的任务。");
 				const asOf = Date.now();
 				const snapshotMaterials = await readMaterials();
 				signal.throwIfAborted();
-				const hidden = new Set(
-					snapshotMaterials.filter(
-						(m) =>
-							![
-								m.taskReference.workspaceId,
-								m.taskReference.taskId,
-								m.title,
-								m.prompt,
-								m.taskDescription,
-								m.latestTaskProgressSummaryText,
-							].every((field) => !field || isTaskLookupTextSafeForAgent(field)),
-					),
-				);
+				const hidden = new Set(snapshotMaterials.filter((m) => !isTaskLookupMaterialSafeForAgent(m)));
 				const materials = snapshotMaterials.filter((m) => !hidden.has(m));
-				const gaps: string[] = hidden.size ? [`已排除 ${hidden.size} 张内容无法展示的卡。`] : [];
+				const gaps: string[] = [];
+				let hiddenMatches = 0;
 				const { cards, lines } = hotLookupRows(materials);
 				const boundary = lookupBoundary(snapshotMaterials, hidden, cards, question, askedAt);
 				const coverage = `热索引单轮查卡，仅覆盖本机 ${cards.size}/${snapshotMaterials.length} 张卡，不含其他实例、历史全文或前轮对话。`;
@@ -165,7 +160,9 @@ export function createHotTaskLookup(start: (signal: AbortSignal) => Promise<Host
 								: `没找到。目标不在热索引范围内。${coverage}`,
 							candidates: [],
 							contextAsOf: asOf,
-							contextCompleteness: [coverage, ...gaps],
+							contextCompleteness: hidden.size
+								? [coverage, hiddenTaskLookupCardsNotice(hidden.size)]
+								: [coverage],
 						},
 					};
 				const changes = [...lines].filter(([key, line]) => base.get(key) !== line).map(([, line]) => line);
@@ -257,7 +254,11 @@ export function createHotTaskLookup(start: (signal: AbortSignal) => Promise<Host
 						stale++;
 						return [];
 					}
-					if (!quote.trim() || !isTaskLookupTextSafeForAgent(`${reason}\n${quote}`)) return [];
+					if (!quote.trim()) return [];
+					if (!isTaskLookupTextSafeForAgent(`${reason}\n${quote}`)) {
+						hiddenMatches++;
+						return [];
+					}
 					for (const missing of m.missingContextParts)
 						gaps.push(`${m.taskReference.workspaceId}/${m.taskReference.taskId}:${missing}`);
 					const fields = [m.title, m.prompt, m.taskDescription ?? "", m.latestTaskProgressSummaryText ?? ""];
@@ -300,24 +301,27 @@ export function createHotTaskLookup(start: (signal: AbortSignal) => Promise<Host
 				if (stale && stale === direct.length) throw new Error("候选已变化，请重新查询。");
 				if (stale) gaps.push("部分候选已变化，未采用其证据。");
 				const verified = candidates.filter((candidate) => candidate.evidence.length > 0);
-				if (verified.length < direct.length - stale) gaps.push("已忽略未通过原文核对的摘录。");
+				if (verified.length < direct.length - stale - hiddenMatches) gaps.push("已忽略未通过原文核对的摘录。");
 				const accepted = verified.filter((item) => !boundary.ambiguousOrigin(item));
 				const ambiguous = accepted.length < verified.length;
 				if (ambiguous) gaps.push("部分项目存在更早的范围外候选，无法确认原始任务。");
 				return {
 					execution,
-					result: {
-						answerText: accepted.length
-							? coverage
-							: "没找到。" +
-								(reply.verdict === "outside" || ambiguous
-									? "可能的目标在热索引范围外。"
-									: "范围内缺少直接证据。") +
-								coverage,
-						candidates: accepted,
-						contextAsOf: asOf,
-						contextCompleteness: [coverage, ...new Set(gaps), ...fresh.missingContextParts],
-					},
+					result: filterTaskLookupResultForAgent(
+						{
+							answerText: accepted.length
+								? coverage
+								: "没找到。" +
+									(reply.verdict === "outside" || ambiguous
+										? "可能的目标在热索引范围外。"
+										: "范围内缺少直接证据。") +
+									coverage,
+							candidates: accepted,
+							contextAsOf: asOf,
+							contextCompleteness: [coverage, ...new Set(gaps), ...fresh.missingContextParts],
+						},
+						hidden.size + hiddenMatches,
+					),
 				};
 			}),
 	};

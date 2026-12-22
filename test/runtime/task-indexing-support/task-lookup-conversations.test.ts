@@ -145,52 +145,85 @@ describe("CLI 单问只在内存里执行", () => {
 		expect((await last).ok).toBe(false);
 		expect(await readdir(dependencies.storageDirectoryPath)).toEqual([]);
 	});
-	it("只隐藏含实测状态的候选、摘要和缺口，不影响其他卡，截断前检查", async () => {
-		const { service, materials } = await setup();
-		materials[0].title = `${"标题".repeat(100)}weekly limit 11% remaining`;
-		materials[1].title = "usage limit 提示组件";
-		const response = await service.lookupOnce({ ...input, questionText: "找原来谈 usage limit 的卡" });
+	it.each([true, false])("常规与回退可问相关主题，按卡合并标题与进展，不混入其他卡，hot=%s", async (hot) => {
+		const { dependencies, materials, requests } = await setup();
+		const restricted = [
+			{ ...material("hide1"), title: "usage limit 提示组件" },
+			{
+				...material("hide2"),
+				title: "weekly limit",
+				prompt: "题面".repeat(150),
+				latestTaskProgressSummaryText: "17%",
+			},
+		];
+		materials[1].latestTaskProgressSummaryText = "17%";
+		const service = createTaskLookupConversationService({
+			...dependencies,
+			collectMaterials: async () => ({ materials: [...restricted, ...materials], missingContextParts: [] }),
+		});
+		const response = await service.lookupOnce({
+			...input,
+			questionText: "找原来谈 usage limit 的卡",
+			...(hot ? { hotIndex: true as const } : {}),
+		});
 		if (!response.ok) throw new Error(response.error);
-		expect(response.result.candidates.map((x) => x.title)).toEqual([materials[1].title]);
-		expect(response.result.contextCompleteness).toContain("已隐藏 1 张内容无法展示的候选卡。");
-		const good = {
-			...response.result.candidates[0],
-			matchingReason: "cf014 实现订阅配额重置界面 v2",
-			evidence: ["题面 · 偏移 0 · 说明订阅配额重置界面，键盘可聚焦。"],
-		};
+		expect(requests.join("")).not.toMatch(/hide1|hide2/);
+		expect(response.result.candidates.map((x) => x.title)).toEqual(materials.map((m) => m.title));
+		const payload = compactTaskLookupResult(response.conversationId, response.result);
+		expect(payload.coverageGaps.filter((x) => x.includes("受限信息"))).toEqual(["有 2 张卡因可能含受限信息未展示。"]);
+		await service.close();
+	});
+	it("固定触顶提示只隐藏所在候选，保留正常候选，不截走隐藏数量", async () => {
+		const { service } = await setup();
+		const response = await service.lookupOnce(input);
+		if (!response.ok) throw new Error(response.error);
+		for (const text of [
+			"You've hit your limit · resets 10pm",
+			"You've hit your session limit · resets 3pm",
+			"You've hit your weekly limit · resets 8pm",
+		]) {
+			const payload = compactTaskLookupResult("id", {
+				...response.result,
+				candidates: [{ ...response.result.candidates[0], evidence: [text] }, response.result.candidates[1]],
+				contextCompleteness: Array.from({ length: 10 }, (_, i) => String(i)),
+			});
+			expect(payload.cards.map((c) => c.taskId)).toEqual(["def34"]);
+			expect(payload.coverageGaps[0]).toBe("有 1 张卡因可能含受限信息未展示。");
+			expect(JSON.stringify(payload)).not.toContain(text);
+		}
+		await service.close();
+	});
+	it("输出截断前按卡和单个字段过滤，其他条目保留", async () => {
+		const { service } = await setup();
+		const response = await service.lookupOnce(input);
+		if (!response.ok) throw new Error(response.error);
+		const good = response.result.candidates[0];
 		const payload = compactTaskLookupResult("id", {
 			...response.result,
 			answerText: "You've hit your usage limit",
-			candidates: [{ ...good, evidence: ["usage limit resets at 12:30"] }, good],
-			contextCompleteness: ["正常", "当前额度剩余 25%"],
+			candidates: [{ ...response.result.candidates[1], title: `${"标题".repeat(100)}usage limit 提示组件` }, good],
+			contextCompleteness: ["正常", "weekly limit 25% remaining"],
 		});
 		expect(payload.summary).toContain("无法展示");
 		expect(payload.cards[0].evidence).toEqual(good.evidence);
 		expect(payload.coverageGaps).toContain("正常");
-		expect(payload.cards.map((x) => x.title)).toEqual([materials[1].title]);
-		expect(JSON.stringify(payload)).not.toMatch(/12:30|25%|You've hit/);
+		expect(payload.coverageGaps).toContain("有 1 张卡因可能含受限信息未展示。");
+		expect(payload.cards.map((x) => x.title)).toEqual([good.title]);
+		expect(JSON.stringify(payload)).not.toMatch(/usage limit|25%|You've hit/);
 		await service.close();
 	});
-	it.each([
-		"You've hit your usage limit",
-		"usage limit 42% used",
-		"剩余额度为 38%",
-		"额度明天重置",
-		"usage limit resets at midnight",
-		"订阅配额周一刷新",
-		"剩余额度为 80",
-		"usage limit resets at 10:15",
-		"usageLimitExceeded",
-		"insufficient_quota",
-	])("实际状态在采集前拒绝且不回显 %s", async (questionText) => {
-		const { dependencies } = await setup();
-		const collectMaterials = vi.fn(dependencies.collectMaterials);
-		const service = createTaskLookupConversationService({ ...dependencies, collectMaterials });
-		const response = await service.lookupOnce({ ...input, questionText });
-		expect(response).toMatchObject({ ok: false, error: "提问含不可转发的状态信息，请仅描述要找的任务。" });
-		expect(collectMaterials).not.toHaveBeenCalled();
-		await service.close();
-	});
+	it.each(["weekly limit 42% remaining", "订阅配额周一刷新"])(
+		"实际状态在采集前拒绝且不回显 %s",
+		async (questionText) => {
+			const { dependencies } = await setup();
+			const collectMaterials = vi.fn(dependencies.collectMaterials);
+			const service = createTaskLookupConversationService({ ...dependencies, collectMaterials });
+			const response = await service.lookupOnce({ ...input, questionText });
+			expect(response).toMatchObject({ ok: false, error: "提问含不可转发的状态信息，请仅描述要找的任务。" });
+			expect(collectMaterials).not.toHaveBeenCalled();
+			await service.close();
+		},
+	);
 	it("连接失败、超时与其他错误使用不同的固定提示", () => {
 		const wrapped = (code: string) => new Error("PRIVATE", { cause: Object.assign(new Error("PRIVATE"), { code }) });
 		expect(taskLookupFailureMessage(wrapped("ECONNREFUSED"))).toBe("无法连接看板运行时，请检查是否已启动。");
@@ -230,33 +263,34 @@ describe("热索引单问", () => {
 		expect((await query("查 bbb22 的后续卡")).result.candidates[0].taskReference.taskId).toBe("aaa11");
 		await hot.close();
 	});
-	it("功能主题可进底稿与查询，真实状态不进底稿或冷标题", async () => {
-		const safe = {
-			...material("aaa11"),
-			title: "usage limit 提示功能",
-			taskDescription: "订阅配额重置界面",
-			latestTaskProgressSummaryText: "更新 usage limit 界面",
-		};
-		const blocked = {
-			...material("bbb22"),
-			title: "usage limit synthetic-marker",
-			prompt: "weekly limit 17% remaining",
-		};
-		const cards = [safe, blocked];
+	it("允许按主题提问，受限卡不进底稿或冷标题并说明张数", async () => {
+		const safe = material("aaa11");
+		const cards = [
+			safe,
+			{ ...material("bbb22"), title: "usage limit synthetic-marker" },
+			{
+				...material("ccc33"),
+				title: "weekly limit",
+				prompt: "题面".repeat(150),
+				latestTaskProgressSummaryText: "42%",
+			},
+		];
 		const start = vi.fn(async () => ({
 			inject: vi.fn(async (_text: string) => {}),
 			ask: vi.fn(async (_text: string) => ({ verdict: "not_found" as const, matches: [] })),
 			close: async () => {},
 		}));
 		const hot = createHotTaskLookup(start);
-		await hot.query(
+		const { result } = await hot.query(
 			async () => cards,
-			"找 usage limit 提示功能和订阅配额重置界面",
+			"找 usage limit 提示功能",
 			new AbortController().signal,
 			async () => ({ materials: cards, missingContextParts: [] }),
 		);
 		const host = await start.mock.results[0].value;
-		expect(host.inject.mock.calls[0][0]).toContain("usage limit 提示功能");
+		expect(host.inject.mock.calls[0][0]).toContain("aaa11");
+		expect(host.inject.mock.calls[0][0]).not.toMatch(/bbb22|ccc33|42%/);
+		expect(result.contextCompleteness).toContain("有 2 张卡因可能含受限信息未展示。");
 		expect(host.ask.mock.calls[0][0]).toContain("找 usage limit");
 		expect(JSON.stringify([host.inject.mock.calls, host.ask.mock.calls])).not.toContain("synthetic-marker");
 		await hot.close();
