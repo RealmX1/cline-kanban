@@ -33,7 +33,8 @@ const notice = {
 	deliveryOutcome: "unknown",
 	href: `/?view=cockpit&item=${"b".repeat(32)}&occ=${id}&rev=${id}`,
 };
-async function isolated(page: Page) {
+async function isolated(page: Page, actions = false) {
+	let receipt: Record<string, unknown> | undefined;
 	const calls: string[] = [];
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/api/**", async (route) => {
@@ -44,6 +45,37 @@ async function isolated(page: Page) {
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
 			calls.push(procedure);
+			if (actions && procedure === "cockpit.handleItem") {
+				receipt = input;
+				return { result: { data: { result: "recorded" } } };
+			}
+			if (actions && procedure === "cockpit.getItem")
+				return {
+					result: {
+						data: {
+							...item,
+							questionId: "question",
+							capabilities: receipt ? [] : ["answer", "comment", "hold"],
+							handling: receipt ? "已从驾驶舱回答" : null,
+							orderedQuestions: [
+								{
+									decisionQuestionId: "paper",
+									questionMarkdown: "纸张",
+									selectionMode: "single",
+									allowsFreeformAnswer: false,
+									options: [{ optionId: "matte", label: "哑光纸" }],
+								},
+								{
+									decisionQuestionId: "size",
+									questionMarkdown: "开本",
+									selectionMode: "single",
+									allowsFreeformAnswer: true,
+									options: [],
+								},
+							],
+						},
+					},
+				};
 			const section = input.section ?? "pending";
 			const rows = [item, notice].filter((r) => r.section === section);
 			const data =
@@ -104,4 +136,19 @@ test("失效深链不自动改成第一件", async ({ page }) => {
 	await page.goto(item.href.replace(`rev=${id}`, `rev=${"d".repeat(32)}`));
 	await expect(page.getByRole("alert")).toContainText("原位置不可用");
 	await expect(page.getByRole("article")).toHaveCount(0);
+});
+
+test("手机逐问作答只提交一次完整答卷，刷新仍可看到处理结果", async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const calls = await isolated(page, true);
+	await page.goto("/?view=cockpit");
+	const submit = page.getByRole("button", { name: "提交回答" });
+	await page.getByLabel("哑光纸").check();
+	await expect(submit).toBeDisabled();
+	await page.getByRole("textbox", { name: "第 2 问回答" }).fill("十六开");
+	await submit.click();
+	await expect(page.getByText("已从驾驶舱回答")).toBeVisible();
+	await page.reload();
+	await expect(page.getByText("已从驾驶舱回答")).toBeVisible();
+	expect(calls.filter((c) => c === "cockpit.handleItem")).toHaveLength(1);
 });

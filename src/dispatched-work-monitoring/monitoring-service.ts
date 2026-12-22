@@ -100,6 +100,7 @@ export function createDispatchedWorkMonitoringService(
 			enqueue?: (message: CreatorMessage) => Promise<void>;
 			warn?: (message: string) => void;
 			store?: DispatchedWorkMonitoringStore;
+			onItemsChanged?: () => void;
 			entityResolver?: SupervisionEntityResolver;
 			onSubscriptionsRemoved?: (
 				recipients: readonly { workspaceId: string; conversationSessionId: string }[],
@@ -175,6 +176,7 @@ export function createDispatchedWorkMonitoringService(
 					return result;
 				}
 			: undefined,
+		onItemsChanged: deps.onItemsChanged,
 		onObservation:
 			patrol && enqueue
 				? (o, items) => {

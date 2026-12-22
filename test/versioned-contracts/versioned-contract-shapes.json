@@ -91,7 +91,8 @@
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
 		"version": 3,
-		"shapeSha256": "a919689f776f20638e078839c7cd3d3587af521d468b5dc4a806309aad696433"
+		"shapeSha256": "1e40290693de7d6b37a1717be037c1a69f142425319540141cb6297efcca7cfa",
+		"compatibleChangeReason": "新增可选的提问归属和本人操作证据。旧记录缺归属时只读，旧端可忽略新字段，原生问题及送达结构保持兼容。"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,

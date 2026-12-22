@@ -1,14 +1,14 @@
-import { createHash } from "node:crypto";
+import { identity } from "./records";
+
+export { identity } from "./records";
+
 import type { CockpitDelivery, CockpitItem, CockpitRow, RuntimeBoardCard } from "../core/api-contract";
 import type { PendingItem } from "../dispatched-work-monitoring/pending-item";
+import { isPendingUserDecisionAnswerDefinitelyNotSubmitted } from "../server/agent-raised-pending-user-decision-answer-delivery-reconciliation";
 import {
 	type PersistedAgentRaisedPendingUserDecision as Decision,
 	resolveAgentRaisedPendingUserDecisionOrderedQuestions,
 } from "../state/agent-raised-pending-user-decision-store";
-
-export function identity(...values: unknown[]): string {
-	return createHash("sha256").update(JSON.stringify(values)).digest("hex").slice(0, 32);
-}
 
 function base(
 	source: CockpitItem["source"],
@@ -22,6 +22,8 @@ function base(
 	const occurrenceId = identity(itemId, occurrence);
 	return {
 		source,
+		comments: [],
+		draft: null,
 		sourceRef: { instanceId, kind: source, sourceId, version: revision },
 		itemId,
 		occurrenceId,
@@ -97,6 +99,8 @@ export function row(item: CockpitItem): CockpitRow {
 function monitorDelivery(item: PendingItem): CockpitDelivery {
 	if (item.source.kind !== "rule" || item.source.ruleId !== "message_not_delivered") return "not_applicable";
 	switch (item.facts.variant) {
+		case "outbound":
+			return item.facts.deliveryOutcome === "not_delivered" ? "not_delivered" : "unknown";
 		case "proven_not_written":
 		case "blocked_by_unsent_draft":
 		case "execution_result_not_submitted":
@@ -180,15 +184,15 @@ export function monitoringItem(p: PendingItem, instanceId: string | null, now: n
 		confidence: { certain: "确定", likely: "多半", unsure: "拿不准" }[p.confidence],
 		questionId: needsUser ? item.occurrenceId : null,
 		question: decision?.question ?? null,
-		recommendation: decision?.recommendedAnswer ?? null,
+		recommendation: [decision?.recommendedAnswer, decision?.rationale].filter(Boolean).join(" · ") || null,
 		risk:
-			deliveryOutcome === "unknown"
-				? "结果未知，请勿重发"
-				: p.closure?.basis === "aged_out"
-					? "超出观察窗，是否解决未知"
-					: !reopenedGeneration && occurrenceCount > 1
-						? "历史发生的关闭分界未核实"
-						: (decision?.rationale ?? null),
+			[
+				deliveryOutcome === "unknown" ? "结果未知，请勿重发" : null,
+				p.closure?.basis === "aged_out" ? "超出观察窗，是否解决未知" : null,
+				!reopenedGeneration && occurrenceCount > 1 ? "历史发生的关闭分界未核实" : null,
+			]
+				.filter(Boolean)
+				.join(" · ") || null,
 		detectedAt: p.detectedAt,
 		firstDetectedAt: p.firstDetectedAt,
 		earliestSignAt: p.earliestSignAt,
@@ -225,24 +229,33 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 		instanceId,
 		identity(workspaceId, taskId, decisionId, decision.nativeConversationSessionId, askedAt),
 		decisionId,
-		identity(decisionId, decisionKind, questionMarkdown, questions),
+		identity(decisionId, decision.binding, decisionKind, questionMarkdown, questions),
 		now,
 	);
+	const lastAttempt = decision.answerDeliveryAttempts?.at(-1);
 	const deliveryOutcome: CockpitDelivery =
-		answerDeliveryState === "delivered"
-			? "delivered"
-			: answerDeliveryState === "not_answered"
-				? "not_applicable"
-				: answerDeliveryState === "answer_recorded" || answerDeliveryState === "delivery_in_progress"
-					? "pending"
-					: "unknown";
+		answerDeliveryState === "delivery_failed" &&
+		lastAttempt?.originalReceipt &&
+		isPendingUserDecisionAnswerDefinitelyNotSubmitted(lastAttempt.originalReceipt)
+			? "not_delivered"
+			: answerDeliveryState === "delivered"
+				? "delivered"
+				: answerDeliveryState === "not_answered"
+					? "not_applicable"
+					: answerDeliveryState === "answer_recorded" || answerDeliveryState === "delivery_in_progress"
+						? "pending"
+						: "unknown";
 	const answered = decision.status === "answered";
+	const confirmed = decision.answer?.answerSource === "agent_terminal";
+	const original = decision.cockpitAnswer?.receipt;
 	return {
 		...item,
 		workspaceId,
 		taskId,
 		conversationSessionId: taskId,
 		askedAt,
+		taskCreatedAt: decision.binding?.taskCreatedAt ?? null,
+		draft: decision.pendingAnswerDraft ?? null,
 		section: answered ? "handled" : decisionKind === "tool_permission_request" ? "review" : "pending",
 		questionId: identity(item.itemId, decisionId),
 		question: questionMarkdown,
@@ -257,9 +270,26 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 				? "结果未知，请勿重发"
 				: decisionKind === "tool_permission_request"
 					? "工具许可，请回原处确认。"
-					: "任务代际尚未核实，仅供查看。",
-		handling: decision.answerHandledConfirmation ? "本人已确认处理" : answered ? "已回答" : null,
-		handlingVersion: identity(decision.status, decision.answer?.answeredAt),
+					: !decision.binding
+						? "任务代际尚未核实，仅供查看。"
+						: decision.reclaimedAt && !answered
+							? "提交将尝试恢复原会话。"
+							: null,
+		handling: confirmed
+			? original
+				? "已由终端确答取代原提交"
+				: "已从终端回答"
+			: decision.answerHandledConfirmation
+				? "本人已确认处理"
+				: answered
+					? original?.channel === "conversation"
+						? "已从对话回答"
+						: original
+							? "已从驾驶舱回答"
+							: "已从面板回答"
+					: null,
+		handlingVersion:
+			(!confirmed && original?.handlingVersion) || identity(decision.status, decision.answer?.answeredAt),
 		evidence: [
 			{ partId: "asked", label: "提问时间", text: new Date(askedAt).toISOString() },
 			{ partId: "type", label: "类型", text: decisionKind === "ordinary_user_question" ? "任务提问" : "工具许可" },

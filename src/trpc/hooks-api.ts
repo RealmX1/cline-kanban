@@ -119,6 +119,7 @@ async function recordAgentRaisedPendingUserDecisionFromHookIngest(input: {
 		return;
 	}
 	const shared = {
+		workspaceTaskId: summary.taskConversationSessionMetadata?.workspaceTaskId,
 		taskId,
 		workspaceId,
 		agentId,
@@ -140,7 +141,11 @@ async function recordAgentRaisedPendingUserDecisionFromHookIngest(input: {
 			options: question.options,
 			allowsFreeformAnswer: question.allowsFreeformAnswer,
 			orderedQuestions: question.orderedQuestions,
-			nativeConversationSessionId: question.nativeConversationSessionId,
+			nativeConversationSessionId:
+				question.nativeConversationSessionId ??
+				(summary.agentNativeConversationSessionIdentity?.sourceAgentId === agentId
+					? summary.agentNativeConversationSessionIdentity.nativeSessionId
+					: undefined),
 			sourceHarnessSignal:
 				body.metadata?.source === "codex"
 					? "codex:request_user_input"

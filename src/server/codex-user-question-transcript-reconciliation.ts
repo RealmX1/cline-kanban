@@ -129,6 +129,7 @@ export async function reconcileCodexUserQuestionTranscriptForTask(input: {
 		if (!hasNewerQuestion) {
 			const belongsToCurrentIncarnation = latest.askedAt >= (input.summary?.startedAt ?? Number.POSITIVE_INFINITY);
 			await recordAgentRaisedPendingUserDecision(input.workspaceId, {
+				workspaceTaskId: input.summary?.taskConversationSessionMetadata?.workspaceTaskId,
 				workspaceId: input.workspaceId,
 				taskId: input.taskId,
 				agentId: "codex",

@@ -19,6 +19,7 @@ import {
 	systemPromptSettingsSchema,
 } from "../core/agent-system-prompt-contract";
 import type {
+	CockpitEvidence,
 	CockpitService,
 	QueuedTaskPromptDeliveryEntry,
 	RuntimeAddBacklogTaskRequest,
@@ -252,9 +253,13 @@ import type {
 } from "../core/api-contract";
 import {
 	authorizedUnretainableSessionHandoverSchema,
+	cockpitDraftSchema,
+	cockpitHandleSchema,
 	cockpitItemSchema,
 	cockpitListSchema,
 	cockpitReadSchema,
+	cockpitReceiptSchema,
+	cockpitResultRequestSchema,
 	cockpitSummarySchema,
 	cockpitTargetSchema,
 	globalMarkdownDraftCreateInputSchema,
@@ -1124,6 +1129,7 @@ export interface RuntimeTrpcContext {
 		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	cockpit?: CockpitService;
+	cockpitSessionId?: string;
 	dispatchedWorkMonitoringApi?: DispatchedWorkMonitoringApi;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	forgetPeerVisualizationContent?: (peerId: string, keep?: { grantId: string; addedAtEpochMs: number }) => void;
@@ -1348,6 +1354,7 @@ export interface RuntimeTrpcContext {
 		answerAgentRaisedPendingUserDecision: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeAnswerAgentRaisedPendingUserDecisionRequest,
+			submission?: CockpitEvidence,
 		) => Promise<RuntimeAnswerAgentRaisedPendingUserDecisionResponse>;
 		reconcileAgentRaisedPendingUserDecisionAnswerDelivery: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -2503,6 +2510,28 @@ const cockpitProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }
 });
 // 私有查询使用 POST，避免目标及证据引用进入请求 URL。
 const cockpitRouter = t.router({
+	listRecentHandlingRequests: cockpitProcedure
+		.output(z.array(cockpitReceiptSchema))
+		.mutation(({ ctx }) => ctx.cockpit.listRecentHandlingRequests()),
+	handleItem: cockpitProcedure
+		.input(cockpitHandleSchema)
+		.output(cockpitReceiptSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+			return ctx.cockpit.handleItem(input, ctx.cockpitSessionId);
+		}),
+	getHandlingResult: cockpitProcedure
+		.input(cockpitResultRequestSchema)
+		.output(cockpitReceiptSchema.nullable())
+		.mutation(({ ctx, input }) => ctx.cockpit.getHandlingResult(input)),
+	saveDraft: cockpitProcedure
+		.input(cockpitDraftSchema)
+		.output(z.boolean())
+		.mutation(({ ctx, input }) => ctx.cockpit.saveDraft(input)),
+	waitForChange: cockpitProcedure
+		.input(z.object({ generation: z.string().max(100) }))
+		.output(z.string())
+		.mutation(({ ctx, input, signal }) => ctx.cockpit.waitForChange(input.generation, signal)),
 	getInboxBadgeSummary: cockpitProcedure
 		.output(cockpitSummarySchema)
 		.mutation(({ ctx }) => ctx.cockpit.getInboxBadgeSummary()),

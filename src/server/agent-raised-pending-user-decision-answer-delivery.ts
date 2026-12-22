@@ -10,6 +10,7 @@
 // 幂等由 store 的投递状态机守门：`delivered` 是终态，任何再投递都会被存储层拒绝，
 // 所以「重试」永远不会变成「重复送两次」。
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type {
 	InjectionLedgerTerminalDeliveryReceipt,
 	RuntimeAgentSessionTransport,
@@ -46,7 +47,10 @@ export interface AgentRaisedPendingUserDecisionAnswerTransportReceipt extends In
 	failureExplanation?: string;
 }
 
+import type { CockpitEvidence } from "../core/cockpit-contract";
 export interface AgentRaisedPendingUserDecisionAnswerDeliveryDependencies {
+	submission?: CockpitEvidence;
+	checkTarget?: (decision: PersistedAgentRaisedPendingUserDecision) => Promise<void>;
 	ensureTaskSessionReadyForDelivery: (input: {
 		workspaceId: string;
 		taskId: string;
@@ -160,6 +164,7 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 					failureNote: "无法恢复该任务的 agent 会话运行时",
 				};
 			} else {
+				await dependencies.checkTarget?.(decision);
 				await persistSubmissionContext({ submissionPhase: "submission_may_have_started" });
 				submissionMayHaveStarted = true;
 				result = await dependencies.deliverTaskSessionInput({
@@ -221,7 +226,20 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 				expectedAttemptId: attemptId,
 				updatedAt: now(),
 				lastAnswerDeliveryFailureReason: error instanceof Error ? error.message : String(error),
-				answerDeliveryAttemptPatch: { state, submissionPhase: "settled", nextReconciliationAt: now() + 15_000 },
+				answerDeliveryAttemptPatch: {
+					state,
+					submissionPhase: "settled",
+					nextReconciliationAt: now() + 15_000,
+					...(!submissionMayHaveStarted
+						? {
+								originalReceipt: {
+									status: "delivery_failed" as const,
+									reason: "cancelled_before_delivery" as const,
+									submissionMayHaveStarted: false,
+								},
+							}
+						: {}),
+				},
 			});
 			logAgentSessionRetentionWarning(
 				`pending-user-decision-delivery-unconfirmed workspaceId=${workspaceId} taskId=${decision.taskId}`,
@@ -256,6 +274,19 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 			);
 			if (!existing)
 				return { ok: false, delivered: false, error: `Pending decision "${input.decisionId}" not found` };
+			if (dependencies.submission && (existing.decisionId !== input.decisionId || existing.status !== "pending"))
+				return { ok: false, delivered: false };
+			if (
+				existing.status === "answered" &&
+				existing.binding &&
+				(input.orderedQuestionAnswers?.length || input.freeformText || input.selectedOptionIds.length) &&
+				!(input.orderedQuestionAnswers?.length && existing.answer?.orderedQuestionAnswers
+					? isDeepStrictEqual(input.orderedQuestionAnswers, existing.answer.orderedQuestionAnswers)
+					: !existing.answer?.orderedQuestionAnswers?.length &&
+						isDeepStrictEqual(input.selectedOptionIds, existing.answer?.selectedOptionIds) &&
+						input.freeformText === existing.answer?.freeformText)
+			)
+				return { ok: false, delivered: false, error: "此问题已在其他入口回答，请核对原回答。" };
 			if (existing.status === "answered")
 				return { ok: true, delivered: await attemptDelivery(input.workspaceId, existing) };
 			if (existing.status !== "pending")
@@ -265,14 +296,20 @@ export function createAgentRaisedPendingUserDecisionAnswerDelivery(
 					error: `Pending decision "${input.decisionId}" is ${existing.status}`,
 				};
 			const answeredAt = now();
-			const answered = await recordAgentRaisedPendingUserDecisionAnswer(input.workspaceId, existing.decisionId, {
-				selectedOptionIds: input.selectedOptionIds,
-				freeformText: input.freeformText,
-				...(input.orderedQuestionAnswers ? { orderedQuestionAnswers: input.orderedQuestionAnswers } : {}),
-				answeredAt,
-				answerSource: "kanban_panel",
-			});
-			if (!answered) return { ok: true, delivered: false };
+			const answered = await recordAgentRaisedPendingUserDecisionAnswer(
+				input.workspaceId,
+				existing.decisionId,
+				{
+					selectedOptionIds: input.selectedOptionIds,
+					freeformText: input.freeformText,
+					...(input.orderedQuestionAnswers ? { orderedQuestionAnswers: input.orderedQuestionAnswers } : {}),
+					answeredAt,
+					answerSource: "kanban_panel",
+				},
+				dependencies.submission,
+				dependencies.checkTarget,
+			);
+			if (!answered) return { ok: false, delivered: false, error: "此问题已更新，请刷新" };
 			await supersedeAgentSessionRetentionDeadlinesForTask(input.workspaceId, answered.taskId, answeredAt);
 			return { ok: true, delivered: await attemptDelivery(input.workspaceId, answered) };
 		},

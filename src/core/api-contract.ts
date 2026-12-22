@@ -8,7 +8,16 @@ import {
 	backlogTaskCreationRepositoryBaselineSchema,
 	backlogTaskStartReadinessReviewSchema,
 } from "./backlog-task-start-readiness-contract";
-import { type CockpitList, type CockpitRead, type CockpitTarget, cockpitRowSchema } from "./cockpit-contract";
+import {
+	type CockpitAction,
+	type CockpitDraft,
+	type CockpitList,
+	type CockpitRead,
+	type CockpitReceipt,
+	type CockpitTarget,
+	cockpitCommentSchema,
+	cockpitRowSchema,
+} from "./cockpit-contract";
 import { mainlineTestTrainWarningSchema } from "./mainline-test-train-warning-contract";
 
 export * from "./backlog-task-start-readiness-contract";
@@ -7822,6 +7831,8 @@ export type RuntimeAgentRaisedPendingUserDecisionAnswerDraft = z.infer<
 >;
 
 export const cockpitItemSchema = cockpitRowSchema.extend({
+	comments: z.array(cockpitCommentSchema),
+	draft: runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema.nullable(),
 	sourceRef: z.object({
 		instanceId: z.string().nullable(),
 		kind: z.string(),
@@ -7854,6 +7865,11 @@ export interface CockpitService {
 	getInboxBadgeSummary(): Promise<Pick<CockpitList, "counts" | "complete" | "version">>;
 	listItems(request: CockpitRead): Promise<CockpitList>;
 	getItem(target: CockpitTarget): Promise<CockpitItem | null>;
+	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
+	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
+	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;
+	saveDraft(input: CockpitDraft): Promise<boolean>;
+	waitForChange(version: string, signal?: AbortSignal): Promise<string>;
 }
 
 export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({

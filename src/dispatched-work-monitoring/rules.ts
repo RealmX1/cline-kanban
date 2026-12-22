@@ -764,7 +764,12 @@ function outboundFailures(o: MonitoringObservation): RuleFinding[] {
 			suggestsNewTask: false,
 			waitingOn: null,
 			decision: null,
-			facts: { variant: "outbound", unresolvedFailureCount: failures.length, record: last.id },
+			facts: {
+				variant: "outbound",
+				deliveryOutcome: certain ? "not_delivered" : "unknown",
+				unresolvedFailureCount: failures.length,
+				record: last.id,
+			},
 		});
 	}
 	return result;

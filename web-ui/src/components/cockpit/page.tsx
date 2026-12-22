@@ -1,4 +1,11 @@
-import type { CockpitItem, CockpitList, CockpitRead, CockpitRow, CockpitTarget } from "@runtime-contract";
+import type {
+	CockpitItem,
+	CockpitList,
+	CockpitRead,
+	CockpitReceipt,
+	CockpitRow,
+	CockpitTarget,
+} from "@runtime-contract";
 import {
 	ArrowLeft,
 	ChevronLeft,
@@ -16,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { CockpitActions } from "./actions";
 import { cockpitClient } from "./entry";
 
 const sections = { pending: "等你决定", held: "留中", notice: "告知", handled: "已处理", review: "待核对" };
@@ -32,7 +40,12 @@ const health = { ok: "可读", partial: "部分可读", uninitialized: "尚未�
 function initialTarget(): CockpitTarget | null {
 	const p = new URLSearchParams(location.search);
 	return p.has("item")
-		? { itemId: p.get("item") ?? "", occurrenceId: p.get("occ") ?? undefined, revision: p.get("rev") ?? undefined }
+		? {
+				questionId: p.get("question") ?? undefined,
+				itemId: p.get("item") ?? "",
+				occurrenceId: p.get("occ") ?? undefined,
+				revision: p.get("rev") ?? undefined,
+			}
 		: null;
 }
 
@@ -56,7 +69,8 @@ function Delivery({ row }: { row: CockpitRow }) {
 		</span>
 	) : null;
 }
-function Detail({ item }: { item: CockpitItem }) {
+function Detail({ item, onChange, readonly }: { item: CockpitItem; onChange: () => void; readonly: boolean }) {
+	const [commentPart, setCommentPart] = useState<string | null>(null);
 	const part = new URLSearchParams(location.search).get("part");
 	useEffect(() => {
 		if (part) document.getElementById(`part-${part}`)?.focus();
@@ -72,16 +86,17 @@ function Detail({ item }: { item: CockpitItem }) {
 			</div>
 			<h1 className="whitespace-pre-wrap text-lg font-semibold leading-snug md:text-2xl">{item.headline}</h1>
 			{item.question && item.question !== item.headline && <p className="whitespace-pre-wrap">{item.question}</p>}
-			{item.orderedQuestions.map((q) => (
-				<div className="space-y-1" key={q.decisionQuestionId}>
-					{q.questionMarkdown !== item.headline && <p className="font-medium">{q.questionMarkdown}</p>}
-					{q.options.map((o) => (
-						<p key={o.optionId} className="text-text-secondary">
-							· {o.label} {o.description}
-						</p>
-					))}
-				</div>
-			))}
+			{!item.capabilities.includes("answer") &&
+				item.orderedQuestions.map((q) => (
+					<div className="space-y-1" key={q.decisionQuestionId}>
+						{q.questionMarkdown !== item.headline && <p className="font-medium">{q.questionMarkdown}</p>}
+						{q.options.map((o) => (
+							<p key={o.optionId} className="text-text-secondary">
+								· {o.label} {o.description}
+							</p>
+						))}
+					</div>
+				))}
 			{item.risk && (
 				<p className="flex items-start gap-2 rounded-md bg-status-orange/10 p-3 text-status-orange">
 					<TriangleAlert size={17} className="shrink-0" />
@@ -117,7 +132,18 @@ function Detail({ item }: { item: CockpitItem }) {
 						>
 							{e.label}
 						</a>
-						<span className="whitespace-pre-wrap">{e.text}</span>
+						<div className="flex gap-2 items-start justify-between">
+							<span className="whitespace-pre-wrap">{e.text}</span>
+							{item.capabilities.includes("comment") && (
+								<Button
+									size="sm"
+									variant="ghost"
+									aria-label={`评论${e.label}`}
+									onClick={() => setCommentPart(e.partId)}
+									icon={<MessageCircle size={16} />}
+								/>
+							)}
+						</div>
 					</div>
 				))}
 				{!item.evidence.length && <p className="p-3 text-text-secondary">暂未取得核验材料</p>}
@@ -133,6 +159,13 @@ function Detail({ item }: { item: CockpitItem }) {
 					{item.handling}
 				</p>
 			)}
+			<CockpitActions
+				readonly={readonly}
+				item={item}
+				onChange={onChange}
+				part={commentPart}
+				closePart={() => setCommentPart(null)}
+			/>
 			<details className="text-xs leading-6 text-text-secondary">
 				<summary className="cursor-pointer">来源与时间</summary>
 				<p>
@@ -160,6 +193,49 @@ function Placeholder() {
 	);
 }
 
+function RecentReceipts() {
+	const [records, setRecords] = useState<CockpitReceipt[]>([]);
+	useEffect(() => {
+		let active = true;
+		void cockpitClient()
+			.then((c) => c.listRecentHandlingRequests.mutate())
+			.then((r) => {
+				if (active && Array.isArray(r)) setRecords(r);
+			})
+			.catch(() => {});
+		return () => {
+			active = false;
+		};
+	}, []);
+	const names = {
+		answer: "回答",
+		hold: "留中",
+		resume: "恢复",
+		reschedule: "改期",
+		comment: "评论",
+		cancelUnreceived: "取消",
+	};
+	return (
+		<details className="mt-3 border-t border-border py-3 text-sm">
+			<summary>近期操作回执</summary>
+			{records.map((r) => (
+				<a
+					key={r.recordId}
+					className="block py-2 hover:underline"
+					href={`?view=cockpit&item=${encodeURIComponent(r.itemId)}&occ=${encodeURIComponent(r.occurrenceId)}&rev=${encodeURIComponent(r.revision)}`}
+				>
+					{new Date(r.recordedAt).toLocaleString()} · {names[r.kind]} ·{" "}
+					{r.result === "cancelled"
+						? "未受理"
+						: r.result === "superseded"
+							? "已由终端取代"
+							: delivery[r.deliveryOutcome] || "已记录"}
+				</a>
+			))}
+		</details>
+	);
+}
+
 export function CockpitPage() {
 	const mobile = useIsMobile();
 	const [panel, setPanel] = useState<"sources" | "conflict" | "chat" | null>(null);
@@ -170,9 +246,51 @@ export function CockpitPage() {
 	const [error, setError] = useState("");
 	const [showList, setShowList] = useState(false);
 	const [refresh, setRefresh] = useState(0);
+	const [change, setChange] = useState(0);
+	const [offline, setOffline] = useState(false);
+	const retry = useRef(1000);
 	const lastRefresh = useRef(0);
 	const lastOnPage = useRef(false);
 	const [busy, setBusy] = useState(true);
+	useEffect(() => {
+		if ((!page?.generation && !offline) || busy) return;
+		const controller = new AbortController();
+		const { signal } = controller;
+		let timer: number | undefined;
+		const recover = () => {
+			if (!document.hidden && !signal.aborted) setRefresh((v) => v + 1);
+		};
+		if (offline) {
+			timer = window.setTimeout(recover, retry.current);
+			retry.current = Math.min(30000, retry.current * 2);
+		} else if (page) {
+			const subscribe = async () => {
+				try {
+					const client = await cockpitClient();
+					const generation = await client.waitForChange.mutate(
+						{ generation: page.generation },
+						{ signal, context: { sendAsIndependentHttpRequest: true } },
+					);
+					if (!signal.aborted && !document.hidden && generation === page.generation) {
+						timer = window.setTimeout(() => void subscribe(), 1000);
+						return;
+					}
+					if (!signal.aborted && !document.hidden) timer = window.setTimeout(() => setChange((n) => n + 1), 160);
+				} catch {
+					if (!signal.aborted) setOffline(true);
+				}
+			};
+			void subscribe();
+		}
+		document.addEventListener("visibilitychange", recover);
+		window.addEventListener("online", recover);
+		return () => {
+			controller.abort();
+			window.clearTimeout(timer);
+			document.removeEventListener("visibilitychange", recover);
+			window.removeEventListener("online", recover);
+		};
+	}, [page, offline, refresh, busy]);
 	useEffect(() => {
 		function sync() {
 			setTarget(initialTarget());
@@ -195,11 +313,12 @@ export function CockpitPage() {
 			const selected = target ?? (lastOnPage.current ? next.rows.at(-1) : next.rows[0]);
 			const detail =
 				selected?.itemId &&
-				[selected.itemId, selected.occurrenceId, selected.revision].every(
+				[selected.itemId, selected.occurrenceId, selected.revision, target?.questionId].every(
 					(id) => id === undefined || (id.length > 0 && id.length <= 160),
 				)
 					? await client.getItem.mutate({
 							itemId: selected.itemId,
+							questionId: target?.questionId,
 							occurrenceId: selected.occurrenceId,
 							revision: selected.revision,
 						})
@@ -207,19 +326,26 @@ export function CockpitPage() {
 			if (!current) return;
 			lastOnPage.current = false;
 			lastRefresh.current = refresh;
+			setOffline(false);
+			retry.current = 1000;
+			if (!target && detail)
+				setTarget({ itemId: detail.itemId, occurrenceId: detail.occurrenceId, revision: detail.revision });
 			setPage(next);
-			setItem(detail);
+			setItem((previous) => detail ?? (previous && previous.itemId === target?.itemId ? previous : null));
 			setError(selected && !detail ? "原位置不可用，事项可能已经更新。" : "");
 			if ((!target || !target.revision) && detail) history.replaceState(history.state, "", detailsLink(detail));
 			if (target && detail && detail.section !== next.section)
 				setRequest({ section: detail.section, workspaceId: request.workspaceId });
 		}
 		void load()
-			.catch(() => {
+			.catch((err) => {
 				if (current) {
-					setError("暂时无法读取驾驶舱，请重新连接。");
-					setPage(null);
-					setItem(null);
+					setOffline(true);
+					setError("暂时无法读取驾驶舱，正在重新连接。");
+					if (err?.data?.code === "FORBIDDEN" || err?.data?.code === "UNAUTHORIZED") {
+						setPage(null);
+						setItem(null);
+					}
 				}
 			})
 			.finally(() => {
@@ -228,7 +354,7 @@ export function CockpitPage() {
 		return () => {
 			current = false;
 		};
-	}, [request, target, refresh]);
+	}, [request, target, refresh, change]);
 	const select = (r: CockpitRow) => {
 		setShowList(false);
 		setItem(null);
@@ -338,6 +464,11 @@ export function CockpitPage() {
 						)}
 					</div>
 				</div>
+				{offline && (
+					<p role="alert" className="p-2 text-sm text-status-orange">
+						连接中断，待重新核对
+					</p>
+				)}
 				<main className="flex min-h-0 flex-1 divide-x divide-border overflow-hidden border-border-bright bg-surface-1 md:rounded-xl md:border">
 					{(!mobile || showList) && (
 						<nav
@@ -392,7 +523,8 @@ export function CockpitPage() {
 												>
 													<span className="line-clamp-2">{r.headline}</span>
 													<span className="text-xs text-text-secondary">
-														{r.workspaceId} · {sources[r.source]}
+														{[r.workspaceId, sources[r.source]].filter(Boolean).join(" · ")}
+														{r.revisitAt ? ` · ${new Date(r.revisitAt).toLocaleString()} 再看` : ""}
 													</span>
 													<Delivery row={r} />
 												</button>
@@ -417,10 +549,10 @@ export function CockpitPage() {
 					)}
 					{(!mobile || !showList) && (
 						<div className="min-w-0 flex-1 overflow-y-auto pb-[env(safe-area-inset-bottom)]" key={item?.href}>
-							{error ? (
+							{error && !item ? (
 								<div className="p-6 text-sm" role="alert">
 									{error}{" "}
-									{target?.revision && (
+									{!offline && (target?.revision || target?.occurrenceId) && (
 										<Button onClick={() => setTarget({ itemId: target.itemId })}>查看当前版本</Button>
 									)}{" "}
 									<Button
@@ -433,7 +565,24 @@ export function CockpitPage() {
 									</Button>
 								</div>
 							) : item ? (
-								<Detail item={item} />
+								<>
+									{error && !offline && (
+										<div className="p-3 text-status-orange" role="alert">
+											{error}
+											<Button
+												onClick={() => {
+													if (target) {
+														setItem(null);
+														setTarget({ itemId: target.itemId });
+													}
+												}}
+											>
+												查看当前版本
+											</Button>
+										</div>
+									)}
+									<Detail item={item} readonly={offline || !!error} onChange={() => setChange((n) => n + 1)} />
+								</>
 							) : (
 								<div className="grid min-h-60 place-content-center justify-items-center gap-3 p-4 text-sm text-text-secondary">
 									<Inbox />
@@ -465,12 +614,15 @@ export function CockpitPage() {
 				<DialogHeader title={panel === "sources" ? "数据来源" : panel === "conflict" ? "已知矛盾" : "对话"} />
 				<DialogBody>
 					{panel === "sources" ? (
-						page?.sources.map((s) => (
-							<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
-								{s.workspaceId} {s.source} · {health[s.status]}{" "}
-								{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
-							</p>
-						))
+						<>
+							{page?.sources.map((s) => (
+								<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
+									{s.workspaceId} {s.source} · {health[s.status]}{" "}
+									{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
+								</p>
+							))}
+							<RecentReceipts />
+						</>
 					) : panel === "chat" ? (
 						<Placeholder />
 					) : (
