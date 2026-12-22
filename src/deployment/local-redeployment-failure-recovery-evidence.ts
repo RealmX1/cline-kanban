@@ -418,7 +418,10 @@ function isNonNullJsonObject(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-async function isRecordedProcessDefinitelyExited(processId: unknown, expectedStartIdentity: unknown): Promise<boolean> {
+export async function isRecordedProcessDefinitelyExited(
+	processId: unknown,
+	expectedStartIdentity: unknown,
+): Promise<boolean> {
 	if (!isPositiveInteger(processId)) return false;
 	try {
 		process.kill(processId, 0);
@@ -453,7 +456,7 @@ async function isOptionalRecordedProcessDefinitelyExited(
 	return isRecordedProcessDefinitelyExited(processId, expectedStartIdentity);
 }
 
-function isRecordedProcessGroupDefinitelyExited(processGroupId: unknown): boolean {
+export function isRecordedProcessGroupDefinitelyExited(processGroupId: unknown): boolean {
 	if (!isPositiveInteger(processGroupId)) return false;
 	try {
 		process.kill(-processGroupId, 0);
@@ -463,7 +466,7 @@ function isRecordedProcessGroupDefinitelyExited(processGroupId: unknown): boolea
 	}
 }
 
-async function isSourceValidationPreparationOwnerDefinitelyExited(
+export async function isSourceValidationPreparationOwnerDefinitelyExited(
 	canonicalSourceValidationDir: string,
 ): Promise<boolean> {
 	const expectedOwnerPath = join(canonicalSourceValidationDir, "source-validation-preparation-owner.json");
@@ -619,7 +622,7 @@ function readSingleCommandFlagValue(command: unknown[], flag: string): string | 
 	return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function isBoundSourceValidationCommandOriginal(
+export function isBoundSourceValidationCommandOriginal(
 	originalResult: { requestSha256?: unknown; command?: unknown; cwd?: unknown } | null,
 	originalDirectory: string,
 	canonicalOriginalDirectory: string,

@@ -114,7 +114,7 @@ function runtimeTestsCommand(frozen: FrozenLocalRedeploymentRequest) {
 	};
 }
 
-function createLocalRedeploymentValidationPlans(
+export function createLocalRedeploymentValidationPlans(
 	frozen: FrozenLocalRedeploymentRequest,
 	options: { fast: boolean; extended?: boolean },
 ) {

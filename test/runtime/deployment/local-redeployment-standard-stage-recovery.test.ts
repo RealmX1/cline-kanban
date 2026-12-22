@@ -568,14 +568,20 @@ describe("标准部署当前代际与恢复语义", () => {
 		expect(argumentsWithoutUnverifiedPredecessor).toContain(join(directory, "independent", "validation.json"));
 
 		const unavailableDirectory = join(directory, "unrecorded-predecessor");
+		const alias = join(directory, "checkout-parent-link");
+		await symlink(currentDirectory, alias, "dir");
 		const requestWithUnavailablePredecessor = {
 			...current.request,
+			recoveryEvidenceCheckoutPath: join(alias, "removed-recovery-checkout"),
 			previousDeploymentExecution: {
 				executionId: request.executionId,
 				executionDirectory: unavailableDirectory,
 			},
 		};
 		const canonicalRequest = await canonicalizeLocalRedeploymentRequest(requestWithUnavailablePredecessor);
+		expect(canonicalRequest.recoveryEvidenceCheckoutPath).toBe(
+			join(await realpath(currentDirectory), "removed-recovery-checkout"),
+		);
 		expect(canonicalRequest.previousDeploymentExecution).toEqual(
 			requestWithUnavailablePredecessor.previousDeploymentExecution,
 		);

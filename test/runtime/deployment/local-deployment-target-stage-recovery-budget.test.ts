@@ -7,6 +7,7 @@ import {
 	LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER,
 } from "../../../src/deployment/local-deployment-execution-contract";
 import {
+	completeLocalDeploymentTargetStageAttempt,
 	isClosedLocalDeploymentPreservationCancellation,
 	readLocalDeploymentTargetStageRecoveryBudget,
 	recordLocalDeploymentTargetStageFailure,
@@ -20,6 +21,73 @@ import { observeStandardLocalRedeploymentStageRecoveryEvidence } from "../../../
 import { createTempDir } from "../../utilities/temp-dir";
 
 describe("部署目标的持久阶段恢复预算", () => {
+	it.each(["finished", "replaced", "interrupted"])("并发后继及过期准备观察无法重复派发：%s", async (outcome) => {
+		const sandbox = createTempDir("bootstrap-recovery-");
+		onTestFinished(sandbox.cleanup);
+		const root = await realpath(sandbox.path);
+		const read = () => readLocalDeploymentTargetStageRecoveryBudget(first.binding, first.stage);
+		const first = {
+			binding: {
+				executionId: "original",
+				runtimeIdentity: { runtimeHomeDirectoryPath: root, runtimePort: 39884 },
+				distributionDirectoryPath: join(root, "dist"),
+			},
+			stage: "candidate_bootstrap" as const,
+			executionDirectory: join(root, "original"),
+			attemptNumber: 1,
+			recoveryEvidenceReady: false,
+			recoveryEvidenceSha256: null,
+			expectedBudget: null,
+		};
+		expect(await reserveLocalDeploymentTargetStageAttempt(first)).toBe(true);
+		const failure = {
+			classification: "unclassified_failure" as const,
+			logicalResource: first.stage,
+			originalErrorReference: join(root, "original", "failure.json"),
+			recoveryCondition: "要求原件与修复证明",
+		};
+		await recordLocalDeploymentTargetStageFailure({ ...first, failure });
+		const expectedBudget = await read();
+		expect(await reserveLocalDeploymentTargetStageAttempt(first)).toBe(false);
+		const successor = (id: string) => ({
+			...first,
+			binding: { ...first.binding, executionId: id },
+			executionDirectory: join(root, id),
+			attemptNumber: 2,
+			recoveryEvidenceReady: true,
+			recoveryEvidenceSha256: localRedeploymentSha256(id),
+			expectedBudget,
+		});
+		const a = successor("a");
+		const b = successor("b");
+		expect(await reserveLocalDeploymentTargetStageAttempt({ ...a, revalidateEvidence: async () => false })).toBe(
+			false,
+		);
+		expect(await read()).toEqual(expectedBudget);
+		const wins = await Promise.all([a, b].map(reserveLocalDeploymentTargetStageAttempt));
+		expect(wins.filter(Boolean)).toHaveLength(1);
+		const winner = wins[0] ? a : b;
+		if (outcome === "finished") await completeLocalDeploymentTargetStageAttempt(winner.binding, first.stage);
+		if (outcome === "replaced")
+			await recordLocalDeploymentTargetStageFailure({
+				...winner,
+				failure: { ...failure, originalErrorReference: join(winner.executionDirectory, "failure.json") },
+			});
+		const after = await read();
+		expect(after?.attempts).toHaveLength(2);
+		expect(after?.consumedRecoveryEvidence).toHaveLength(1);
+		expect(after?.blockingFailure?.originalErrorReference).toBe(
+			outcome === "finished"
+				? undefined
+				: outcome === "replaced"
+					? join(winner.executionDirectory, "failure.json")
+					: failure.originalErrorReference,
+		);
+		for (const stale of [a, b, successor("c")])
+			expect(await reserveLocalDeploymentTargetStageAttempt(stale)).toBe(false);
+		expect(await read()).toEqual(after);
+	});
+
 	it.each([
 		["显式取消", "explicit_redeployment_cancel", "Error: 本次重部署已有持久撤销或执行限制", false],
 		[
