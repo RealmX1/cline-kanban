@@ -904,6 +904,25 @@ describe("mainline-test-train-dispatch-gate", () => {
 			expect(count).toBe(2);
 		});
 
+		it.each([
+			[9, 119, false],
+			[10, 1, true],
+			[9, 120, true],
+		] as const)("自定义两小时上限下 %i 次有效提交等待 %i 分钟", async (count, minutes, eligible) => {
+			const result = await evaluateMainlineTrainDispatchEligibility({
+				repositoryPath: "/tmp/repo",
+				targetCommitSha: COMMIT_HEAD,
+				watermark: makeWatermark(),
+				latestRun: null,
+				policy: TEST_POLICY,
+				idlePolicy: { minimumEffectiveCommits: 10, maxWaitMinutes: 120 },
+				nowMs: 1000 + minutes * 60_000,
+				batchClock: async () => 1000,
+				deps: { measureDelta: () => makeDelta({ effectiveCommitCount: count, pendingCommitShas: [COMMIT_HEAD] }) },
+			});
+			expect(result.eligible).toBe(eligible);
+		});
+
 		it("合并带入的有效提交逐个计数，等待从首次观察主线有效改动开始，满五次或两小时即可发车", async () => {
 			const fixture = createIsolatedGitTestWorkspaceFixture();
 			const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo", initialBranchName: "main" });

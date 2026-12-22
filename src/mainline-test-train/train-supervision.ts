@@ -5,6 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { acquireSqliteKernelLock } from "../validation-cache/sqlite-kernel-lock";
 import { writeJsonAtomically } from "../validation-cache/validation-cache-io";
+import { isDedicatedTrain } from "./dedicated-train";
 import { writeMainlineTestTrainWarning } from "./mainline-test-train-warning";
 import {
 	acquireMainlineTestTrainLock,
@@ -369,7 +370,11 @@ export async function isRetiredTrain(scope: Scope, runId: string) {
 }
 export async function mayUseSecondCoordinator(scope: Scope, target: string, retry: boolean) {
 	const state = await readState(scope);
-	return state.active.length === 1 && canRegister(state, target, Date.now(), retry);
+	return (
+		state.active.length === 1 &&
+		!isDedicatedTrain(scope.gitCommonDirectory, scope.baseRef) &&
+		canRegister(state, target, Date.now(), retry)
+	);
 }
 
 type Admission =
@@ -402,8 +407,9 @@ export async function registerTrain(scope: Scope, runId: string, target: string,
 			// 内核锁已释放但未结案的旧记录不能再占槽。
 			for (const run of state.active) if (free.has(run.key)) await finishDispatch(scope, state, run);
 			state.active = state.active.filter((run) => !free.has(run.key));
+			const dedicated = isDedicatedTrain(scope.gitCommonDirectory, scope.baseRef);
 			const key = keys.find((k) => free.has(k));
-			if (!key || !canRegister(state, target, now, retry)) {
+			if (!key || (state.active.length > 0 && dedicated) || !canRegister(state, target, now, retry)) {
 				await save(scope, state);
 				return { acquired: false, holder };
 			}
@@ -433,6 +439,9 @@ export async function registerTrain(scope: Scope, runId: string, target: string,
 			const timer = setInterval(() => void update().catch(() => {}), 2 * minute);
 			timer.unref();
 			free.delete(key);
+			// 已冻结的旧部署候选可能不认识专机配置，持有备用锁，防止它按旧规则重叠发车。
+			const spare = dedicated ? free.get(`${scope.platformKey}-overlap`) : undefined;
+			if (spare) free.clear();
 			return {
 				acquired: true,
 				key,
@@ -448,7 +457,11 @@ export async function registerTrain(scope: Scope, runId: string, target: string,
 							await save(scope, latest);
 						});
 					} finally {
-						await unlock();
+						try {
+							await spare?.();
+						} finally {
+							await unlock();
+						}
 					}
 				},
 			};

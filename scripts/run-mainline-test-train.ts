@@ -5,6 +5,7 @@ import { publicMainRef } from "../src/cross-device-sync/public-first";
 import { readVerifiedRemoteTrainGreen } from "../src/cross-device-sync/train-integration";
 import { describeTrainCoordination } from "../src/cross-device-sync/train-lease";
 import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
+import { isDedicatedTrain, refreshAfterTrain } from "../src/mainline-test-train/dedicated-train";
 import { effectiveTrainWatermark } from "../src/mainline-test-train/effective-train-watermark";
 import {
 	readPersistedProvenanceSnapshotStrict,
@@ -20,6 +21,7 @@ import {
 	readTriggerState,
 	resolveCanonicalMainRepositoryRoot,
 	resolveDebouncedTriggerPaths,
+	wakeTrainAgent,
 } from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import {
 	type EvaluateMainlineTrainDispatchEligibilityOptions,
@@ -182,6 +184,8 @@ export interface TrainStatusLatestAlertSummary {
 }
 
 export interface TrainStatusDispatchReadiness {
+	dedicated: boolean;
+	maxConcurrentRuns: number;
 	available: boolean;
 	baseRefCommitSha: string | null;
 	alreadyGreenForBaseRef: boolean;
@@ -223,6 +227,8 @@ export async function buildTrainStatusDispatchReadiness(input: {
 	};
 }): Promise<TrainStatusDispatchReadiness> {
 	const policy = readMainlineTestTrainPolicyFromRepo(input.repositoryPath);
+	const dedicated = isDedicatedTrain(input.repositoryPath, input.baseRef);
+	const limits = { dedicated, maxConcurrentRuns: dedicated ? 1 : 2 };
 	const snapshotRef = input.deps?.readBaseSnapshot
 		? input.baseRef
 		: ((await publicMainRef(input.repositoryPath, input.baseRef)) ?? input.baseRef);
@@ -239,6 +245,7 @@ export async function buildTrainStatusDispatchReadiness(input: {
 		const runningTasks = null;
 		const hostIdle = null;
 		return {
+			...limits,
 			available: false,
 			baseRefCommitSha: null,
 			alreadyGreenForBaseRef: false,
@@ -349,6 +356,7 @@ export async function buildTrainStatusDispatchReadiness(input: {
 			: eligibility.deferReason;
 
 	return {
+		...limits,
 		available: true,
 		baseRefCommitSha: commitSha,
 		alreadyGreenForBaseRef,
@@ -778,10 +786,25 @@ async function main(): Promise<void> {
 		process.exit(MAINLINE_TRAIN_ENVIRONMENT_BLOCKED_EXIT_CODE);
 	}
 
+	const followup =
+		result.outcome !== "aborted" &&
+		!result.interrupted &&
+		!result.superseded &&
+		(args.autoTriage || result.outcome !== "failed") &&
+		isDedicatedTrain(canonicalRepoRoot, args.baseRef);
+	// 部署子进程只回传结论，由部署执行器在落盘、派修后唤醒，避免争抢派修锁。
+	if (followup && !args.deploymentCandidateCheckout) {
+		const warning = await refreshAfterTrain(canonicalRepoRoot, args.baseRef);
+		if (warning) process.stderr.write(`${warning.message}\n`);
+		if (!warning?.blocked && !wakeTrainAgent(canonicalRepoRoot, args.baseRef))
+			process.stderr.write("未能唤醒专机 LaunchAgent，等待巡检。\n");
+	}
+
 	process.stdout.write(
 		`${JSON.stringify(
 			{
 				outcome: result.outcome,
+				...(followup && args.deploymentCandidateCheckout ? { requestDedicatedFollowup: true } : {}),
 				runId: result.runRecord.runId,
 				platformKey: result.runRecord.platformKey,
 				targetCommitSha: result.runRecord.targetCommitSha,
