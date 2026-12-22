@@ -7,6 +7,7 @@ import {
 	type CockpitReceipt,
 	cockpitEvidenceSchema,
 	cockpitReceiptSchema,
+	questionOwnerSchema,
 } from "../core/cockpit-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
@@ -39,7 +40,7 @@ function installConfirmationIndex(db: Database.Database) {
 	}).immediate();
 }
 
-function useDatabase<T>(write: boolean, missing: T, work: (db: Database.Database) => T): T {
+export function useDatabase<T>(write: boolean, missing: T, work: (db: Database.Database) => T): T {
 	const path = file();
 	if (!write && !statSync(path, { throwIfNoEntry: false })) return missing;
 	if (write) mkdirSync(handlingDirectory(), { recursive: true, mode: 0o700 });
@@ -51,9 +52,13 @@ function useDatabase<T>(write: boolean, missing: T, work: (db: Database.Database
   request_id TEXT PRIMARY KEY,record_id TEXT NOT NULL UNIQUE,item_id TEXT NOT NULL,kind TEXT NOT NULL,
   evidence TEXT NOT NULL,workspace TEXT,committed INTEGER NOT NULL
  );
- CREATE INDEX IF NOT EXISTS records_item ON records(item_id,kind);`);
+ CREATE INDEX IF NOT EXISTS records_item ON records(item_id,kind);
+ CREATE TABLE IF NOT EXISTS questions(item_id TEXT PRIMARY KEY, workspace TEXT NOT NULL, body TEXT NOT NULL, draft TEXT);
+ CREATE INDEX IF NOT EXISTS questions_workspace ON questions(workspace);`);
 			if (db.pragma("user_version", { simple: true }) === 0) installConfirmationIndex(db);
-			if (db.pragma("user_version", { simple: true }) !== 1) throw new Error("处理记录格式不支持");
+			// 原生与 CLI 问题的新处理类型不可交由旧版写端覆盖，升级保留原确认序号。
+			if (db.pragma("user_version", { simple: true }) === 1) db.pragma("user_version=2");
+			if (db.pragma("user_version", { simple: true }) !== 2) throw new Error("处理记录格式不支持");
 		}
 		return work(db);
 	} finally {
@@ -114,13 +119,19 @@ export function displayReceipt(receipt: CockpitReceipt, actorInstanceId: string 
 	return original;
 }
 export function recentReceipts() {
+	return recentReceiptEntries().map((e) => e.receipt);
+}
+export function recentReceiptEntries() {
 	return useDatabase(false, [], (db) =>
 		db
-			.prepare<[], { receipt: string; instanceId: string | null }>(
-				"SELECT json_extract(evidence,'$.receipt') AS receipt, json_extract(evidence,'$.actor.instanceId') AS instanceId FROM records WHERE committed=1 ORDER BY rowid DESC LIMIT 50",
+			.prepare<[], { receipt: string; instanceId: string | null; owner: string | null }>(
+				"SELECT json_extract(evidence,'$.receipt') AS receipt, json_extract(evidence,'$.actor.instanceId') AS instanceId,json_extract(evidence,'$.returnTo') AS owner FROM records WHERE committed=1 ORDER BY rowid DESC LIMIT 50",
 			)
 			.all()
-			.map((row) => displayReceipt(cockpitReceiptSchema.parse(JSON.parse(row.receipt)), row.instanceId)),
+			.map((row) => ({
+				receipt: displayReceipt(cockpitReceiptSchema.parse(JSON.parse(row.receipt)), row.instanceId),
+				returnTo: row.owner ? questionOwnerSchema.parse(JSON.parse(row.owner)) : undefined,
+			})),
 	);
 }
 // 清单不加载答案正文和历史操作全文。保留每次发生的最新留中操作，证据可按记录号追溯。
@@ -128,7 +139,7 @@ export function readHandlingRecords() {
 	return useDatabase(false, [], (db) =>
 		db
 			.prepare<[], Stored>(`SELECT evidence FROM records WHERE committed=1 AND
- (kind IN ('comment','acceptAsIs') OR rowid IN (SELECT MAX(rowid) FROM records WHERE committed=1 AND kind IN ('hold','reschedule','resume')
+ (kind IN ('comment','acceptAsIs','returnQuestion','noOpinion') OR (kind='answer' AND json_type(evidence,'$.returnTo')='object') OR rowid IN (SELECT MAX(rowid) FROM records WHERE committed=1 AND kind IN ('hold','reschedule','resume')
  GROUP BY item_id,json_extract(evidence,'$.receipt.occurrenceId'),json_extract(evidence,'$.receipt.revision'))) ORDER BY rowid`)
 			.all()
 			.map(parse),
@@ -210,7 +221,7 @@ export function listConfirmedCockpitRecords({
 		return { records: [], nextCursor: null, hasMore: false };
 	}
 	if (version === 0) useDatabase(true, undefined, () => undefined);
-	else if (version !== 1) throw new Error("处理记录格式不支持");
+	else if (version !== 1 && version !== 2) throw new Error("处理记录格式不支持");
 	type Row = { recordNumber: number; recordId: string; evidence: string | null };
 	type Confirmed = { recordNumber: number; recordId: string; cursor: string };
 	const result = useDatabase<{ records: Confirmed[]; nextCursor: string | null; hasMore: boolean } | null>(

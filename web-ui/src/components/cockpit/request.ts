@@ -94,7 +94,9 @@ export function hasPendingSubmission(key: string) {
 		sessionStorage.getItem(key) ||
 		state?.busy ||
 		state?.pending ||
-		(typeof state?.notice === "object" && state.notice.kind === "answer" && state.notice.result !== "cancelled")
+		(typeof state?.notice === "object" &&
+			["answer", "returnQuestion", "noOpinion"].includes(state.notice.kind) &&
+			state.notice.result !== "cancelled")
 	);
 }
 export function useRequest(item: Target, comment: boolean, enabled: boolean, changed: OnChange) {

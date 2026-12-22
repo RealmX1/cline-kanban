@@ -117,9 +117,8 @@
 		"shapeSha256": "419a21a5fd5686be6131c04a0d8808fd17d35501ffc372da0ef3ce3891235f57"
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
-		"version": 3,
-		"shapeSha256": "e208bbf76cb7a4570fcc9329a4bc8ea94a09e89d9cd4d695c7bd3dc499aa50b4",
-		"compatibleChangeReason": "原生账本内的驾驶舱证据只写普通回答，格式未变。矛盾标注和可选图上位置只存独立处理记录，历史原生回答不需重写。"
+		"version": 4,
+		"shapeSha256": "dd186bf7abebff756b3f86581fbe32f979243f4a05b7c6c00d1bbc7af7f388df"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,

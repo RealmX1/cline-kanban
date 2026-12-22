@@ -10,6 +10,8 @@ import {
 } from "./backlog-task-start-readiness-contract";
 import {
 	type CockpitAction,
+	type CockpitAnnotations,
+	type CockpitAnnotationsQuery,
 	type CockpitConflictTarget,
 	type CockpitDraft,
 	type CockpitList,
@@ -20,6 +22,7 @@ import {
 	type CockpitTarget,
 	cockpitCommentSchema,
 	cockpitRowSchema,
+	optionCommentsSchema,
 } from "./cockpit-contract";
 import { mainlineTestTrainWarningSchema } from "./mainline-test-train-warning-contract";
 
@@ -7637,7 +7640,34 @@ export const runtimeAgentRaisedDecisionOptionSchema = z.object({
 });
 export type RuntimeAgentRaisedDecisionOption = z.infer<typeof runtimeAgentRaisedDecisionOptionSchema>;
 
+const comparisonDimensionsSchema = z
+	.array(
+		z
+			.object({
+				name: z.string().trim().min(1).max(100),
+				options: z
+					.array(
+						z
+							.object({
+								optionId: z.string().min(1).max(160),
+								pro: z.string().trim().min(1).max(1000),
+								con: z.string().trim().min(1).max(1000),
+							})
+							.strict(),
+					)
+					.min(1)
+					.max(100),
+			})
+			.strict(),
+	)
+	.min(1)
+	.max(16);
+const recommendationSchema = z
+	.object({ optionId: z.string().min(1).max(160), reason: z.string().trim().min(1).max(2000) })
+	.strict();
 export const runtimeAgentRaisedDecisionQuestionSchema = z.object({
+	dimensions: comparisonDimensionsSchema.optional(),
+	recommendation: recommendationSchema.optional(),
 	decisionQuestionId: z.string(),
 	headerMarkdown: z.string().nullable(),
 	questionMarkdown: z.string(),
@@ -7647,6 +7677,68 @@ export const runtimeAgentRaisedDecisionQuestionSchema = z.object({
 });
 export type RuntimeAgentRaisedDecisionQuestion = z.infer<typeof runtimeAgentRaisedDecisionQuestionSchema>;
 
+// 一次 CLI 登记一题，题面外的归属和时间由本实例核验。调用方不提供目标或操作者。
+const askRequestId = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,119}$/);
+// 独立的运行时校验器没有初始化副作用，轻量 hook 可跳过未引用的部分。
+export const taskAskFileSchema = /* @__PURE__ */ (() =>
+	z
+		.object({
+			requestId: askRequestId,
+			supersedes: askRequestId.optional(),
+			question: z.string().trim().min(1).max(4000),
+			purpose: z.enum(["preference", "decision", "authorization"]).default("decision"),
+			selectionMode: z.enum(["single", "multiple"]).default("single"),
+			options: z
+				.array(
+					z
+						.object({
+							optionId: z.string().trim().min(1).max(160),
+							label: z.string().trim().min(1).max(500),
+							description: z.string().trim().max(2000).optional(),
+						})
+						.strict(),
+				)
+				.min(1)
+				.max(32),
+			dimensions: comparisonDimensionsSchema.optional(),
+			recommendation: recommendationSchema.optional(),
+		})
+		.strict()
+		.superRefine((q, ctx) => {
+			const ids = new Set(q.options.map((o) => o.optionId));
+			if (
+				ids.size !== q.options.length ||
+				(q.recommendation && !ids.has(q.recommendation.optionId)) ||
+				new Set(q.dimensions?.map((d) => d.name)).size !== (q.dimensions?.length ?? 0) ||
+				q.dimensions?.some(
+					(d) =>
+						d.options.length !== ids.size ||
+						new Set(d.options.map((o) => o.optionId)).size !== ids.size ||
+						d.options.some((o) => !ids.has(o.optionId)),
+				)
+			)
+				ctx.addIssue({
+					code: "custom",
+					message: "选项和维度不能重复，每个维度必须按选项号完整覆盖，推荐项必须存在。",
+				});
+			if (JSON.stringify(q).length > 64000)
+				ctx.addIssue({ code: "custom", message: "问题过长，请拆成更小的问题。" });
+		}))();
+export type TaskAskFile = z.infer<typeof taskAskFileSchema>;
+export const taskAskRequestSchema = /* @__PURE__ */ (() =>
+	z.union([
+		z.object({ ask: taskAskFileSchema }).strict(),
+		z.object({ result: z.string().min(1).max(120) }).strict(),
+	]))();
+export const taskAskResultSchema = /* @__PURE__ */ (() =>
+	z.object({
+		requestId: z.string(),
+		itemId: z.string(),
+		revision: z.string(),
+		href: z.string(),
+		outcome: z.enum(["pending", "answer", "noOpinion", "returnQuestion", "superseded"]),
+		response: z.string().nullable(),
+	}))();
 export const runtimeAgentRaisedUserQuestionPayloadSchema = z.object({
 	nativeConversationSessionId: z.string().optional(),
 	// harness 提供的稳定标识（Claude 的 tool_use_id），用于跨重发去重。
@@ -7815,6 +7907,7 @@ export * from "./cockpit-contract";
 // ── 待答用户决策的读写契约（会话被回收后仍能重现并作答）─────────────────────────────────
 // decisionKind 刻意只有两种、**没有 plan_review**：计划审批不做 carry-forward。
 export const runtimePendingUserDecisionQuestionAnswerDraftSchema = z.object({
+	optionComments: optionCommentsSchema.optional(),
 	decisionQuestionId: z.string(),
 	selectedOptionIds: z.array(z.string()),
 	freeformText: z.string().nullable(),
@@ -7896,6 +7989,7 @@ export interface CockpitService {
 	getItem(target: CockpitTarget): Promise<CockpitItem | null>;
 	getEvidence(input: CockpitOriginalRequest): Promise<CockpitOriginal>;
 	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
+	listAnnotations?(input: CockpitAnnotationsQuery): Promise<CockpitAnnotations>;
 	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
 	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;
 	saveDraft(input: CockpitDraft): Promise<boolean>;
@@ -7936,6 +8030,7 @@ export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({
 		.array(
 			z.object({
 				decisionQuestionId: z.string(),
+				optionComments: optionCommentsSchema.optional(),
 				selectedOptionIds: z.array(z.string()),
 				freeformText: z.string().nullable(),
 			}),
@@ -8063,6 +8158,7 @@ export const runtimeAnswerAgentRaisedPendingUserDecisionRequestSchema = z.object
 		.array(
 			z.object({
 				decisionQuestionId: z.string(),
+				optionComments: optionCommentsSchema.optional(),
 				selectedOptionIds: z.array(z.string()),
 				freeformText: z.string().nullable(),
 			}),

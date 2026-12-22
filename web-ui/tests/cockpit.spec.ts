@@ -40,11 +40,15 @@ async function isolated(
 		missingInstanceId = false,
 		superseded = false,
 		snapshot = null,
+		customQuestion,
+		trial,
 	}: {
 		actions?: boolean;
 		missingInstanceId?: boolean;
 		superseded?: boolean;
 		snapshot?: object | null;
+		customQuestion?: object;
+		trial?: object;
 	} = {},
 ) {
 	let receipt: Record<string, unknown> | undefined;
@@ -58,6 +62,22 @@ async function isolated(
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
 			calls.push(procedure);
+			if (procedure === "chiefTrial.status") return { result: { data: trial ?? null } };
+			if (customQuestion && procedure === "cockpit.getItem")
+				return {
+					result: {
+						data: {
+							...item,
+							source: "ask",
+							questionId: "question",
+							capabilities: ["answer", "hold", "returnQuestion", "noOpinion"],
+							orderedQuestions: [customQuestion],
+							comments: [],
+							draft: null,
+						},
+					},
+				};
+			if (procedure === "cockpit.saveDraft") return { result: { data: true } };
 			if (procedure.startsWith("chiefConversation."))
 				return { result: { data: procedure === "chiefConversation.snapshot" ? snapshot : null } };
 			if (actions && procedure === "cockpit.handleItem") {
@@ -193,7 +213,8 @@ test("已保存的评论只提示一次证据缺口，刷新后回执仍有提�
 	await expect(page.getByText("这条评论已记下，但不能作为原话证据", { exact: true })).toBeVisible();
 	await expect(page.getByText("这次回答已记下，但不能作为原话证据")).toHaveCount(0);
 	await page.reload();
-	await page.getByRole("button", { name: /件等你决定/ }).click();
+	await page.getByRole("button", { name: "更多", exact: true }).click();
+	await page.getByRole("button", { name: "数据来源、回执与标注" }).last().click();
 	await page.getByText("近期操作回执").click();
 	await expect(page.getByRole("link", { name: /评论.*缺少所属实例/ })).toBeVisible();
 });
@@ -201,7 +222,7 @@ test("已保存的评论只提示一次证据缺口，刷新后回执仍有提�
 test("终端接替后，证据缺口只指原提交", async ({ page }) => {
 	await isolated(page, { actions: true, missingInstanceId: true, superseded: true });
 	await page.goto("/?view=cockpit");
-	await page.getByLabel("哑光纸").check();
+	await page.getByLabel("哑光纸", { exact: true }).check();
 	await page.getByRole("textbox", { name: "第 2 问回答" }).fill("十六开");
 	await page.getByRole("button", { name: "提交回答" }).click();
 	await expect(page.getByText("已由终端确答取代，原提交不能作为原话证据", { exact: true })).toBeVisible();
@@ -216,7 +237,7 @@ for (const missing of [false, true])
 		const warning = page.getByText("这次回答已记下，但不能作为原话证据", { exact: true });
 		await page.goto("/?view=cockpit");
 		const submit = page.getByRole("button", { name: "提交回答" });
-		await page.getByLabel("哑光纸").check();
+		await page.getByLabel("哑光纸", { exact: true }).check();
 		await expect(submit).toBeDisabled();
 		await page.getByRole("textbox", { name: "第 2 问回答" }).fill("十六开");
 		await submit.click();
@@ -250,9 +271,10 @@ test("手机核对原图、图上评论、前后对比和强关联", async ({ pa
 		}
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
-			let data: unknown = procedure.startsWith("chiefConversation.")
-				? null
-				: { kanbanWebUiPageLoadIssuedRequestOriginNonce: "isolated" };
+			let data: unknown =
+				procedure.startsWith("chiefConversation.") || procedure === "chiefTrial.status"
+					? null
+					: { kanbanWebUiPageLoadIssuedRequestOriginNonce: "isolated" };
 			if (procedure === "cockpit.listItems")
 				data = {
 					section: "materials",
@@ -576,4 +598,106 @@ test("运行时重启后先恢复本人会话再重读，授权已撤回则停�
 	await page.getByRole("button", { name: "刷新", exact: true }).click();
 	await expect(page.getByRole("alert")).toContainText("会话已失效");
 	expect(reads).toBe(2);
+});
+
+const longOptions = [
+	"保留原计划的无涂布纸，重点保证铅笔注记和翻阅时的手感",
+	"改用哑粉纸印刷，优先降低展厅内大面积顶灯造成的反光",
+	"沿用亮面铜版纸，同时为跨页照片重新调整暗部层次",
+	"人物章节选用暖白纸，风景章节保留高白度纸张",
+	"只将作品索引改用薄纸，正文换成不易透印的厚纸",
+	"将厚度不一的两类纸分别装订为主册与随身索引手册",
+].map((label, i) => ({ optionId: String(i), label }));
+const longQuestion = {
+	decisionQuestionId: "book",
+	questionMarkdown: item.headline,
+	selectionMode: "single",
+	allowsFreeformAnswer: true,
+	options: longOptions,
+	recommendation: {
+		optionId: "1",
+		reason: "顶灯在展柜正上方，使用低反光纸面能让站在走道不同位置的观众都看清作品细节。",
+	},
+	dimensions: ["展厅照明下的可读性", "预算与补印周期", "翻阅耐用性"].map((name) => ({
+		name,
+		options: longOptions.map(({ optionId }) => ({
+			optionId,
+			pro: "现有设备已经能完成试印，可以用同一张跨页原稿逐项检查人像和暗部细节。",
+			con: "不同展柜的灯光角度不一致，交印之前还要为靠窗和顶灯两处分别核对样张。",
+		})),
+	})),
+};
+for (const [width, height] of [
+	[320, 568],
+	[390, 844],
+	[768, 1024],
+	[1100, 720],
+	[1440, 900],
+] as const) {
+	test(`长中文与六个选项独立滚动，${width}px 的操作区始终可见`, async ({ page }) => {
+		await page.setViewportSize({ width, height });
+		await isolated(page, { customQuestion: longQuestion, trial: { mode: "off", deliveries: [], reports: [] } });
+		await page.goto(item.href);
+		const comparison = page.getByTestId("question-comparison");
+		const submit = page.getByRole("button", { name: "提交回答" });
+		const note = page.getByRole("textbox", { name: "标注问题" });
+		await expect(submit).toBeInViewport({ ratio: 1 });
+		await expect(note).toBeInViewport({ ratio: 1 });
+		const rect = await page.getByTestId("inbox-main").boundingBox();
+		expect(rect?.y).toBe(48);
+		expect(rect?.height).toBe(height - 48);
+		expect(await page.getByTestId("cockpit-header").evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+		const bottom = await submit.boundingBox();
+		const top = await note.boundingBox();
+		if (width >= 1100) expect(Math.abs((bottom?.y ?? 0) - (top?.y ?? 0))).toBeLessThan(5);
+		else if (width < 500) expect(top?.height).toBeLessThanOrEqual(32);
+		expect(
+			await comparison.evaluate((el) => {
+				el.scrollTop = el.scrollHeight;
+				return el.scrollTop;
+			}),
+		).toBeGreaterThan(0);
+		expect(await submit.boundingBox()).toEqual(bottom);
+		await expect(submit).toBeDisabled();
+		await page.getByRole("button", { name: "自己写答案（可不选）" }).click();
+		const answer = page.getByRole("textbox", { name: "第 1 问回答" });
+		await answer.fill("先用半张纸做一次小样再选。");
+		await expect(page.getByRole("button", { name: "没意见，你们定" })).toBeDisabled();
+		await page.getByRole("button", { name: "收起自由回答" }).click();
+		await expect(answer).toHaveCount(0);
+		await page.getByRole("button", { name: /查看自由回答/ }).click();
+		await expect(answer).toHaveValue("先用半张纸做一次小样再选。");
+		await answer.clear();
+		await expect(answer).toBeVisible();
+		await answer.fill("选择之外的新答案。");
+		await expect(submit).toBeEnabled();
+		await expect(submit).toBeInViewport({ ratio: 1 });
+		await expect(page.locator("input:checked")).toHaveCount(0);
+		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+	});
+}
+
+test("给未选择的选项写评论，不当答案；输入标注只退回问题", async ({ page }) => {
+	const sent: Record<string, unknown>[] = [];
+	await isolated(page, { customQuestion: longQuestion });
+	await page.route("**/api/trpc/**", async (route) => {
+		const req = readIsolatedRuntimeTrpcRequest(route);
+		if (!req.calls.every((c) => c.procedure === "cockpit.handleItem")) return route.fallback();
+		const rows = req.calls.map((c) => {
+			sent.push(c.input);
+			return { result: { data: { ...c.input, result: "recorded", deliveryOutcome: "not_delivered" } } };
+		});
+		await fulfillIsolatedRuntimeTrpcRequest(route, req.isBatch, rows);
+	});
+	await page.goto(item.href);
+	await page.getByRole("button", { name: /给保留原计划/ }).click();
+	await page.getByRole("textbox", { name: /评论保留原计划/ }).fill("希望保留做对照。");
+	await expect(page.getByRole("button", { name: "提交回答" })).toBeDisabled();
+	const note = page.getByRole("textbox", { name: "标注问题" });
+	await note.fill("没有单价信息，暂时无法判断。");
+	await note.press("Enter");
+	await expect(page.getByRole("button", { name: "提交回答" })).toHaveCount(0);
+	expect(sent).toMatchObject([
+		{ kind: "returnQuestion", text: "没有单价信息，暂时无法判断。", decisionQuestionId: "book" },
+	]);
 });

@@ -17,16 +17,20 @@ export const cockpitTargetSchema = z
 	.object({ itemId: key, occurrenceId: key.optional(), revision: key.optional(), questionId: key.optional() })
 	.strict();
 export type CockpitTarget = z.infer<typeof cockpitTargetSchema>;
-export const cockpitReadSchema = z
-	.object({
-		section: cockpitSectionSchema.optional(),
-		around: key.optional(),
-		refresh: z.boolean().optional(),
-		workspaceId: z.string().max(256).optional(),
-		offset: z.number().int().nonnegative().default(0),
-		version: key.optional(),
-	})
-	.strict();
+export const cockpitFilterSchema = z.enum(["delivery", "handback"]);
+// 独立的运行时校验器没有初始化副作用，轻量 hook 可跳过未引用的部分。
+export const cockpitReadSchema = /* @__PURE__ */ (() =>
+	z
+		.object({
+			section: cockpitSectionSchema.optional(),
+			filter: cockpitFilterSchema.optional(),
+			around: key.optional(),
+			refresh: z.boolean().optional(),
+			workspaceId: z.string().max(256).optional(),
+			offset: z.number().int().nonnegative().default(0),
+			version: key.optional(),
+		})
+		.strict())();
 export type CockpitRead = z.input<typeof cockpitReadSchema>;
 
 export const cockpitRowSchema = z.object({
@@ -39,7 +43,9 @@ export const cockpitRowSchema = z.object({
 	revision: key,
 	handlingVersion: key,
 	section: cockpitSectionSchema,
+	monitorHandback: z.literal(true).optional(),
 	source: z.enum([
+		"ask",
 		"native",
 		"monitor",
 		"review",
@@ -84,16 +90,19 @@ export const cockpitSummarySchema = z.object({
 	}),
 	complete: z.boolean(),
 });
-export const cockpitListSchema = cockpitSummarySchema.extend({
-	rows: z.array(cockpitRowSchema),
-	sources: z.array(cockpitHealthSchema),
-	section: cockpitSectionSchema,
-	offset: z.number(),
-	nextOffset: z.number().nullable(),
-	protocol: z.literal(1),
-	generation: z.string(),
-	projects: z.array(z.string()),
-});
+export const cockpitListSchema = /* @__PURE__ */ (() =>
+	cockpitSummarySchema.extend({
+		filter: cockpitFilterSchema.optional(),
+		filterCounts: z.object({ delivery: z.number(), handback: z.number() }).optional(),
+		rows: z.array(cockpitRowSchema),
+		sources: z.array(cockpitHealthSchema),
+		section: cockpitSectionSchema,
+		offset: z.number(),
+		nextOffset: z.number().nullable(),
+		protocol: z.literal(1),
+		generation: z.string(),
+		projects: z.array(z.string()),
+	}))();
 export type CockpitList = z.infer<typeof cockpitListSchema>;
 
 const point = z.object({ x: z.number().min(0).max(1), y: z.number().min(0).max(1) }).strict();
@@ -107,16 +116,29 @@ const operation = z.object({
 	channel: z.enum(["cockpit", "conversation"]),
 });
 const revisit = operation.extend({ revisitAt: z.number().int().positive(), timeZone: z.string().min(1).max(100) });
+export const optionCommentsSchema = z.array(z.object({ optionId: key, text: z.string().max(4000) }).strict()).max(100);
 const response = z
 	.object({
 		decisionQuestionId: z.string().min(1),
 		selectedOptionIds: z.array(z.string().min(1)).max(100),
 		freeformText: z.string().max(32000).nullable(),
+		optionComments: optionCommentsSchema.optional(),
 	})
 	.strict();
 export const cockpitHandleSchema = z.discriminatedUnion("kind", [
 	operation
 		.extend({ kind: z.literal("answer"), questionId: key, orderedQuestionAnswers: z.array(response).min(1).max(100) })
+		.strict(),
+	operation
+		.extend({ kind: z.literal("noOpinion"), questionId: key, optionComments: optionCommentsSchema.optional() })
+		.strict(),
+	operation
+		.extend({
+			kind: z.literal("returnQuestion"),
+			questionId: key,
+			text: z.string().trim().min(1).max(4000),
+			decisionQuestionId: key,
+		})
 		.strict(),
 	revisit.extend({ kind: z.literal("hold") }).strict(),
 	revisit.extend({ kind: z.literal("reschedule") }).strict(),
@@ -145,7 +167,17 @@ export const cockpitReceiptSchema = z.object({
 	occurrenceId: key,
 	revision: key,
 	handlingVersion: key,
-	kind: z.enum(["answer", "comment", "hold", "reschedule", "resume", "acceptAsIs", "cancelUnreceived"]),
+	kind: z.enum([
+		"answer",
+		"noOpinion",
+		"returnQuestion",
+		"comment",
+		"hold",
+		"reschedule",
+		"resume",
+		"acceptAsIs",
+		"cancelUnreceived",
+	]),
 	channel: z.enum(["cockpit", "conversation"]),
 	recordedAt: z.number(),
 	seenStatus: z.string().optional(),
@@ -154,7 +186,48 @@ export const cockpitReceiptSchema = z.object({
 });
 export type CockpitReceipt = z.infer<typeof cockpitReceiptSchema>;
 // 私有本人操作证据。只对外返回上面的回执。不能从客户端接受 actor 或已展开的选项原文。
+export const questionOwnerSchema = z
+	.object({
+		workspaceId: z.string().min(1),
+		taskId: key,
+		taskCreatedAt: z.number(),
+		sessionId: key,
+		nativeSessionId: z.string().min(1).nullable(),
+		incarnationId: z.string().nullable(),
+	})
+	.strict();
+export type QuestionOwner = z.infer<typeof questionOwnerSchema>;
+export const cockpitAnnotationsQuerySchema = /* @__PURE__ */ (() =>
+	z
+		.object({
+			workspaceId: z.string().min(1).max(256).optional(),
+			sessionId: key.optional(),
+			before: z.number().int().positive().optional(),
+			limit: z.number().int().min(1).max(50).optional(),
+		})
+		.strict())();
+export type CockpitAnnotationsQuery = z.infer<typeof cockpitAnnotationsQuerySchema>;
+export const cockpitAnnotationsSchema = /* @__PURE__ */ (() =>
+	z.object({
+		next: z.number().int().positive().nullable(),
+		entries: z.array(
+			z.object({
+				recordId: key,
+				itemId: key,
+				revision: key,
+				question: z.string(),
+				text: z.string(),
+				workspaceId: z.string(),
+				taskId: key,
+				sessionId: key,
+				recordedAt: z.number(),
+				deliveryOutcome: cockpitDeliverySchema,
+			}),
+		),
+	}))();
+export type CockpitAnnotations = z.infer<typeof cockpitAnnotationsSchema>;
 export const cockpitEvidenceSchema = z.object({
+	returnTo: questionOwnerSchema.optional(),
 	receipt: cockpitReceiptSchema,
 	action: cockpitHandleSchema,
 	actor: z.object({ sessionId: key, instanceId: z.string().nullable(), kind: z.literal("browser") }),
@@ -181,12 +254,13 @@ export const cockpitCommentSchema = z.object({
 	recordedAt: z.number(),
 	revision: key,
 });
-export const cockpitDraftSchema = cockpitTargetSchema
-	.extend({
-		orderedQuestionAnswers: z.array(response).max(100),
-		answerDraftEditVersion: z.number().int().nonnegative(),
-	})
-	.strict();
+export const cockpitDraftSchema = /* @__PURE__ */ (() =>
+	cockpitTargetSchema
+		.extend({
+			orderedQuestionAnswers: z.array(response).max(100),
+			answerDraftEditVersion: z.number().int().nonnegative(),
+		})
+		.strict())();
 export type CockpitDraft = z.infer<typeof cockpitDraftSchema>;
 
 // 原件只能从生产方登记的不可变引用读取。客户端不提供文件名、命令或 URL。

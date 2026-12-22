@@ -77,7 +77,13 @@ function buildQuestionAnswersFromLedgerRecord(
 			decisionQuestionId: question.decisionQuestionId,
 			selectedOptionLabels,
 			freeformAnswerText: questionAnswer?.freeformText ?? (questionIndex === 0 ? answer.freeformText : null),
-			notesText: terminalAnswerForQuestion?.notesText ?? null,
+			notesText:
+				terminalAnswerForQuestion?.notesText ??
+				(questionAnswer?.optionComments
+					?.filter((c) => c.text.trim())
+					.map((c) => `选项评论 · ${question.options.find((o) => o.optionId === c.optionId)?.label}　${c.text}`)
+					.join("\n") ||
+					null),
 		};
 	});
 }

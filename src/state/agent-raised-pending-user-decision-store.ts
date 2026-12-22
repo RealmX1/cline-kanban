@@ -39,7 +39,7 @@ import {
 	runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema,
 	runtimeAgentSessionTransportSchema,
 } from "../core/api-contract";
-import { type CockpitEvidence, cockpitEvidenceSchema } from "../core/cockpit-contract";
+import { type CockpitEvidence, cockpitEvidenceSchema, optionCommentsSchema } from "../core/cockpit-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "./duplicate-project-consolidation-status";
@@ -60,7 +60,7 @@ const AGENT_RAISED_PENDING_USER_DECISION_FILENAME = "agent-raised-pending-user-d
 // 每 workspace 上限。已回答 / 已放弃的记录留作审计与「答案是否已送达」追踪，超限丢最旧。
 const MAX_RECORDS_PER_WORKSPACE = 200;
 
-export const AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION = 3;
+export const AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION = 4;
 
 // ⚠️ 有意不包含 plan_review：计划审批不做 durable carry-forward。新增取值前请回读本文件头部注释。
 export const agentRaisedPendingUserDecisionKindSchema = z.enum([
@@ -111,6 +111,7 @@ const agentRaisedPendingUserDecisionAnswerSchema = z.object({
 		.array(
 			z.object({
 				decisionQuestionId: z.string(),
+				optionComments: optionCommentsSchema.optional(),
 				selectedOptionIds: z.array(z.string()),
 				freeformText: z.string().nullable(),
 			}),
@@ -615,6 +616,7 @@ export async function saveAgentRaisedPendingUserDecisionAnswerDraft(
 				(question.selectionMode === "single" && answer.selectedOptionIds.length > 1)
 			)
 				throw new Error("草稿选项不符合问题的选择规则");
+			if (!validOptionComments(question, answer.optionComments)) throw new Error("草稿评论与选项不匹配");
 			if (!question.allowsFreeformAnswer && answer.freeformText) throw new Error("此问题不允许自由回答");
 		}
 		const savedAt = Date.now();
@@ -637,6 +639,17 @@ export async function saveAgentRaisedPendingUserDecisionAnswerDraft(
 }
 
 // 驾驶舱在申请持久身份前预检，写端仍须按原生账本中的最新问题复核。
+export function validOptionComments(
+	question: RuntimeAgentRaisedDecisionQuestion,
+	comments?: { optionId: string; text: string }[],
+) {
+	return (
+		!comments ||
+		(new Set(comments.map((c) => c.optionId)).size === comments.length &&
+			comments.every((c) => question.options.some((o) => o.optionId === c.optionId)))
+	);
+}
+
 export function orderedAnswerValidationError(
 	questions: RuntimeAgentRaisedDecisionQuestion[],
 	answers: NonNullable<AgentRaisedPendingUserDecisionAnswer["orderedQuestionAnswers"]>,
@@ -652,6 +665,7 @@ export function orderedAnswerValidationError(
 		if (
 			!a ||
 			q.decisionQuestionId !== a.decisionQuestionId ||
+			!validOptionComments(q, a.optionComments) ||
 			(!a.selectedOptionIds.length && !a.freeformText?.trim()) ||
 			(!q.allowsFreeformAnswer && a.freeformText) ||
 			(q.selectionMode === "single" && a.selectedOptionIds.length > 1) ||
@@ -864,15 +878,35 @@ export async function dismissAgentRaisedPendingUserDecision(
 	decisionId: string,
 	dismissedAt: number,
 	dismissalSource: NonNullable<PersistedAgentRaisedPendingUserDecision["dismissalSource"]> = "kanban_panel",
+	// 退回时调用方已持有本人处理记录锁。普通取消不产生退回证据。
+	feedback?: CockpitEvidence,
 ): Promise<PersistedAgentRaisedPendingUserDecision | null> {
 	return await enqueueWrite(workspaceId, async () => {
-		const records = await readRawDecisions(workspaceId);
+		const records = await readRawDecisions(workspaceId, !!feedback);
 		const existing = records.find((record) => record.decisionId === decisionId);
 		if (existing === undefined || existing.status !== "pending") {
 			return null;
 		}
+		if (feedback) {
+			if (
+				feedback.action.kind !== "returnQuestion" ||
+				!existing.binding ||
+				existing.decisionKind !== "ordinary_user_question" ||
+				feedback.receipt.revision !==
+					identity(
+						existing.decisionId,
+						existing.binding,
+						existing.decisionKind,
+						existing.questionMarkdown,
+						resolveAgentRaisedPendingUserDecisionOrderedQuestions(existing),
+					)
+			)
+				return null;
+			storeEvidence(feedback, workspaceId);
+		}
 		const dismissed: PersistedAgentRaisedPendingUserDecision = {
 			...existing,
+			...(feedback ? { cockpitAnswer: feedback } : {}),
 			status: "dismissed",
 			pendingAnswerDraft: null,
 			dismissalSource,
@@ -882,6 +916,7 @@ export async function dismissAgentRaisedPendingUserDecision(
 			workspaceId,
 			records.map((record) => (record.decisionId === decisionId ? dismissed : record)),
 		);
+		if (feedback) confirmAnswer(feedback.receipt.requestId);
 		return dismissed;
 	});
 }

@@ -1,6 +1,8 @@
 import pLimit from "p-limit";
 import type {
+	CockpitAnnotationsQuery,
 	CockpitConflictTarget,
+	CockpitDraft,
 	CockpitHealth,
 	CockpitItem,
 	CockpitList,
@@ -32,6 +34,7 @@ import { type Cards, decisionItems, patrolItem, readVerification, verificationIt
 import { type AnswerNative, applyHandling, createHandling, readHandlingRecords } from "./handling";
 import { createInvalidation } from "./invalidation";
 import { identity, monitoringItem, nativeItem, reviewItem, row } from "./projection";
+import { listAnnotations, matchesQuestionOwner, type ReplyEnqueue, readQuestions, reconcileReplies } from "./questions";
 import { type CockpitProviders, readOriginal, readRegistrations } from "./registry";
 
 type Snapshot = { items: CockpitItem[]; sources: CockpitHealth[] };
@@ -43,13 +46,16 @@ export async function collectItems(
 	listLive: (workspaceId: string) => RuntimeTaskSessionSummary[],
 	providers: CockpitProviders = {},
 	target?: CockpitTarget,
+	isManaged?: (workspaceId: string, taskId: string) => Promise<boolean>,
 ): Promise<Snapshot> {
 	const items: CockpitItem[] = [];
 	const recordsByItem = new Map<string, Awaited<ReturnType<typeof readHandlingRecords>>>();
 	const sources: CockpitHealth[] = [];
 	let historyReadable = true;
 	try {
-		for (const record of readHandlingRecords()) {
+		const allRecords = readHandlingRecords();
+		await reconcileReplies(allRecords);
+		for (const record of allRecords) {
 			const id = record.receipt.itemId;
 			const records = recordsByItem.get(id) ?? [];
 			records.push(record);
@@ -189,6 +195,86 @@ export async function collectItems(
 					if (isTaskCardMovedOutToPeerInstance(card)) excluded.add(identity(workspaceId, card.id));
 					else owners.set(identity(workspaceId, card.id), { repoPath, taskCreatedAt: card.createdAt });
 				await read(
+					"任务提问",
+					workspaceId,
+					async () => {
+						if (!view?.board) throw new Error("项目不可读");
+						const entries = readQuestions(workspaceId, instanceId, Date.now());
+						const byId = new Map(entries.map((e) => [e.item.itemId, e.item]));
+						for (const { item, supersededBy } of entries) {
+							const next = supersededBy && byId.get(supersededBy);
+							if (
+								next &&
+								next.taskId === item.taskId &&
+								next.taskCreatedAt === item.taskCreatedAt &&
+								item.conversationSessionId === next.conversationSessionId
+							)
+								item.related = [
+									{
+										itemId: next.itemId,
+										href: next.href,
+										headline: next.headline.slice(0, 120),
+										relation: "改问为",
+									},
+								];
+						}
+						const managed = new Set<string>();
+						if (isManaged)
+							for (const id of new Set(
+								entries
+									.filter(
+										({ item }) =>
+											!item.historical &&
+											!recordsByItem
+												.get(item.itemId)
+												?.some((e) => ["returnQuestion", "noOpinion", "answer"].includes(e.action.kind)),
+									)
+									.map(({ owner }) => owner.taskId),
+							)) {
+								if (await isManaged(workspaceId, id)) managed.add(id);
+							}
+						return { entries, managed };
+					},
+					({ entries, managed }) =>
+						entries
+							.filter(({ item: q, owner }) => {
+								const owned = cards.find(
+									({ card }) => card.id === q.taskId && card.createdAt === q.taskCreatedAt,
+								);
+								if (!owned || isTaskCardMovedOutToPeerInstance(owned.card)) return false;
+								const history = recordsByItem.get(q.itemId);
+								if (
+									!q.historical &&
+									!history?.some((e) => ["returnQuestion", "noOpinion", "answer"].includes(e.action.kind))
+								) {
+									const summary = live.get(owner.sessionId) ?? view?.sessions[owner.sessionId];
+									if (q.conversationSessionId) active.add(q.conversationSessionId);
+									if (
+										owned.column === "trash" ||
+										owned.column === "backlog" ||
+										isTaskCardShelved(owned.card) ||
+										resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(owned.card) ||
+										!stopped ||
+										stopped.has(owned.card.id) ||
+										stopped.has(q.conversationSessionId ?? "") ||
+										managed.has(owned.card.id) ||
+										(isTaskMainSessionHandoverSuspendingAutomaticActions(owned.card) &&
+											resolveMainTaskConversationSessionId(owned.card) !== owner.sessionId) ||
+										!matchesQuestionOwner(owner, summary, true) ||
+										(!live.has(owner.sessionId) &&
+											!!summary &&
+											resolveSessionFacets(summary).liveness === "live")
+									) {
+										q.capabilities = ["returnQuestion"];
+										q.section = "review";
+										q.risk = "原会话不可用、身份已变或任务暂不可执行。可以标注，记录将保留。";
+									}
+								}
+								return true;
+							})
+							.map(({ item }) => item),
+				);
+				await read(
 					"原生提问",
 					workspaceId,
 					() => {
@@ -198,7 +284,12 @@ export async function collectItems(
 					(records, now) =>
 						records.flatMap((d) => {
 							if (d.workspaceId !== workspaceId) throw new Error("提问项目不匹配");
-							if (d.status !== "pending" && d.status !== "answered") return [];
+							if (
+								d.status !== "pending" &&
+								d.status !== "answered" &&
+								d.cockpitAnswer?.action.kind !== "returnQuestion"
+							)
+								return [];
 							const summary = live.get(d.taskId) ?? view?.sessions[d.taskId];
 							const taskId =
 								d.binding?.workspaceTaskId ??
@@ -211,6 +302,15 @@ export async function collectItems(
 							const item = nativeItem(d, instanceId, now);
 							item.taskId = owned?.card.id ?? taskId;
 							if (d.status === "pending") {
+								if (
+									d.decisionKind === "ordinary_user_question" &&
+									d.binding &&
+									owned &&
+									d.binding.taskCreatedAt === owned.card.createdAt &&
+									d.binding.workspaceTaskId === owned.card.id &&
+									d.binding.conversationSessionId === d.taskId
+								)
+									item.capabilities.push("returnQuestion");
 								active.add(d.taskId);
 								const invalidSession =
 									!summary ||
@@ -315,9 +415,10 @@ export function createCockpitService(
 	answerNative?: AnswerNative,
 	providers: CockpitProviders = {},
 	onHandlingSettled?: () => void | Promise<void>,
+	enqueueReply?: ReplyEnqueue,
 ) {
 	const events = createInvalidation();
-	const handling = createHandling(load, answerNative);
+	const handling = createHandling(load, answerNative, enqueueReply);
 	function notifyHandlingSettled(): void {
 		if (!onHandlingSettled) return;
 		// 只调度补读。通知失败不能覆盖原回执或业务错误，未读记录留待下一次唤醒。
@@ -394,7 +495,15 @@ export function createCockpitService(
 		listRecentHandlingRequests: () => handling.listRecentHandlingRequests().finally(notifyHandlingSettled),
 		getHandlingResult: (...args: Parameters<typeof handling.getHandlingResult>) =>
 			handling.getHandlingResult(...args).finally(notifyHandlingSettled),
-		saveDraft: handling.saveDraft,
+		listAnnotations: async (input: CockpitAnnotationsQuery) => listAnnotations(input),
+		async saveDraft(input: CockpitDraft) {
+			const saved = await handling.saveDraft(input);
+			if (saved) {
+				current = undefined;
+				events.invalidate();
+			}
+			return saved;
+		},
 		async handleItem(...args: Parameters<typeof handling.handleItem>) {
 			try {
 				return await handling.handleItem(...args);
@@ -422,8 +531,22 @@ export function createCockpitService(
 				: rows;
 			const counts = emptyCounts();
 			for (const r of filtered) counts[r.section]++;
-			const section = filtered.find((r) => r.itemId === input.around)?.section ?? input.section ?? "pending";
-			const all = filtered.filter((r) => r.section === section);
+			const section = input.filter
+				? "notice"
+				: (filtered.find((r) => r.itemId === input.around)?.section ?? input.section ?? "pending");
+			const delivery = filtered.filter(
+				(r) =>
+					!r.monitorHandback &&
+					!(r.section === "handled" && (r.source === "monitor" || r.source === "patrol")) &&
+					["not_delivered", "unknown"].includes(r.deliveryOutcome),
+			);
+			const handback = filtered.filter((r) => r.monitorHandback && r.section !== "handled");
+			const all =
+				input.filter === "handback"
+					? handback
+					: input.filter === "delivery"
+						? delivery
+						: filtered.filter((r) => r.section === section);
 			const position = all.findIndex((r) => r.itemId === input.around);
 			const offset =
 				position >= 0
@@ -447,6 +570,8 @@ export function createCockpitService(
 				projects: Array.from(new Set(sources.flatMap((s) => (s.workspaceId ? [s.workspaceId] : [])))),
 				sources,
 				rows: page,
+				filter: input.filter,
+				filterCounts: { delivery: delivery.length, handback: handback.length },
 				section,
 				offset,
 				nextOffset: offset + page.length < all.length ? offset + page.length : null,

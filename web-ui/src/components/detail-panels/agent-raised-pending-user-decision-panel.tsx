@@ -62,6 +62,9 @@ export function AgentRaisedPendingUserDecisionPanel({
 		() =>
 			decision.orderedQuestions.map((question) => ({
 				decisionQuestionId: question.decisionQuestionId,
+				optionComments: questionAnswerDrafts.find(
+					(answer) => answer.decisionQuestionId === question.decisionQuestionId,
+				)?.optionComments,
 				selectedOptionIds:
 					questionAnswerDrafts.find((answer) => answer.decisionQuestionId === question.decisionQuestionId)
 						?.selectedOptionIds ?? [],
@@ -275,6 +278,12 @@ export function AgentRaisedPendingUserDecisionPanel({
 												previewText={selectedOptionWithPreview.previewText}
 											/>
 										) : null}
+										{questionAnswerDraft?.optionComments?.map((c) => (
+											<p key={c.optionId} className="text-xs text-text-secondary">
+												选项评论 · {question.options.find((o) => o.optionId === c.optionId)?.label}　
+												{c.text}
+											</p>
+										))}
 										{question.allowsFreeformAnswer ? (
 											<TaskPromptComposer
 												value={questionAnswerDraft?.freeformText ?? ""}
@@ -377,6 +386,11 @@ function RecordedAnswerAwaitingDelivery({
 						/>
 						<div className="rounded-md bg-surface-2 px-2 py-1.5 text-xs text-text-primary">
 							{selectedLabels.length > 0 ? <div>你的选择：{selectedLabels.join("、")}</div> : null}
+							{recordedAnswer?.optionComments?.map((c) => (
+								<p key={c.optionId}>
+									选项评论 · {question.options.find((o) => o.optionId === c.optionId)?.label}　{c.text}
+								</p>
+							))}
 							{recordedAnswer?.freeformText ? (
 								<div className="whitespace-pre-wrap">补充说明：{recordedAnswer.freeformText}</div>
 							) : null}

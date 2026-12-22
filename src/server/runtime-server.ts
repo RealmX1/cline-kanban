@@ -22,6 +22,7 @@ import { findTrial } from "../chair/trial-config";
 import type { ConversationConnection } from "../chief-of-staff/connection";
 import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { recoverHandlingRecords, refreshArchivedReceipt } from "../cockpit/handling";
+import { prepareNativeReturn, queuedReplyOwner, taskQuestion, verifyQuestionOwner } from "../cockpit/questions";
 import { type CockpitProviders, type CockpitWriteGrant, registerSource } from "../cockpit/registry";
 import { collectItems, createCockpitService } from "../cockpit/service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
@@ -39,6 +40,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
+import type { QuestionOwner } from "../core/cockpit-contract";
 import { MAX_LOCAL_DEVICE_USAGE_ROWS } from "../core/device-account-usage-contract";
 import {
 	decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
@@ -235,6 +237,7 @@ import { createTaskClosureRecoveryMonitor } from "../task-closure/task-closure-r
 import { observeOwnerSessionInterruptBeforeOwnedCommandExecutionTerminalInterrupt } from "../task-command-execution/task-command-execution-owner-session-interrupt-port";
 import { createTaskCommandExecutionService } from "../task-command-execution/task-command-execution-service";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { isTaskConversationSessionExecutionProhibitedError } from "../task-conversation-sessions/task-conversation-session-service";
 import { resolveWebTaskCreationSettings } from "../task-editor-creation/resolve-web-task-creation-settings";
 import { createTaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
 import { recordTaskEditorCreationExplicitStop } from "../task-editor-creation/task-editor-creation-submission-store";
@@ -251,6 +254,7 @@ import { startTopicUpdates } from "../task-topics/runtime";
 import { PeerVisualizationContent } from "../task-visualization-artifacts/peer-visualization-content";
 import { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import { handleTaskVisualizationContentHttpRequest } from "../task-visualization-artifacts/task-visualization-content-http-handler";
+import { isAgentUserQuestionSelectorDismissedAndTerminalInputBoxVisible } from "../terminal/agent-user-question-selector-dismissal-before-programmatic-answer-delivery";
 import { executeCodexSilentIdleCompaction } from "../terminal/codex-native-thread-compaction";
 import { executeAntigravityPtySilentIdleCompaction } from "../terminal/pty-idle-compaction-executor";
 import type { TerminalSessionManager } from "../terminal/session-manager";
@@ -839,8 +843,33 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	let trial: Trial | undefined;
 	let trialClose: Promise<void> | undefined;
 	const cockpitBackfill = createCockpitBackfill(deps.warn);
+	const managedQuestion = async (workspaceId: string, taskId: string) =>
+		(await authenticateChair?.isManaged(workspaceId, taskId)) ?? false;
+	// 只解析已登记的项目。未打开的项目先恢复本机摘要，真正唤醒仍由原队列负责。
+	const resolveReplyTarget = async (owner: QuestionOwner, final = false) => {
+		const { workspaceId, taskId, sessionId } = owner;
+		const path =
+			deps.workspaceRegistry.getWorkspacePathById(workspaceId) ??
+			(await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId))?.repoPath;
+		if (!path) throw new Error("提问项目暂不可读");
+		const summary = () => listProjectRuntimeSessionSummaries(workspaceId).find((s) => s.taskId === sessionId);
+		if (!final && !summary()) await deps.ensureTerminalManagerForWorkspace(workspaceId, path);
+		const current = summary();
+		if (!current || (await managedQuestion(workspaceId, taskId))) return null;
+		try {
+			await verifyQuestionOwner(owner, path, current, !final);
+			return path;
+		} catch (error) {
+			if (
+				(error instanceof TRPCError && error.code === "FORBIDDEN") ||
+				isTaskConversationSessionExecutionProhibitedError(error)
+			)
+				return null;
+			throw error;
+		}
+	};
 	const cockpit = createCockpitService(
-		(target) => collectItems(listProjectRuntimeSessionSummaries, deps.cockpitProviders, target),
+		(target) => collectItems(listProjectRuntimeSessionSummaries, deps.cockpitProviders, target, managedQuestion),
 		async (workspaceId, input, submission) => {
 			const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
 			if (!scope) throw new Error("项目不可用");
@@ -852,6 +881,31 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		deps.cockpitProviders,
 		cockpitBackfill.request,
+		async (owner, message, nativeReturnRecordId) => {
+			const workspacePath = await resolveReplyTarget(owner);
+			if (!workspacePath) return false;
+			const latest = () =>
+				listProjectRuntimeSessionSummaries(owner.workspaceId).find((s) => s.taskId === owner.sessionId);
+			if (
+				nativeReturnRecordId &&
+				!(await prepareNativeReturn(owner, nativeReturnRecordId, latest, async () => {
+					const manager = deps.workspaceRegistry.getTerminalManagerForWorkspace(owner.workspaceId);
+					return (
+						!!manager &&
+						isAgentUserQuestionSelectorDismissedAndTerminalInputBoxVisible(
+							await manager.dismissAgentUserQuestionSelectorBeforeProgrammaticAnswerDelivery(owner.sessionId),
+						)
+					);
+				}).catch(() => false))
+			)
+				return false;
+			const result = await runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
+				{ workspaceId: owner.workspaceId, workspacePath },
+				message,
+				{ decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" } },
+			);
+			return result.ok;
+		},
 	);
 	const recentAnswerStates = new Map<string, string>();
 	let recoveredCockpitAnswers: Promise<void> | undefined;
@@ -1281,6 +1335,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 	});
 	const queuedTaskPromptDeliveryDispatcher = createQueuedTaskPromptDeliveryDispatcher({
+		checkQuestionReply: async (workspaceId, sessionId, taskId, key, final) => {
+			const owner = queuedReplyOwner(workspaceId, sessionId, taskId, key);
+			return !!owner && !!(await resolveReplyTarget(owner, final));
+		},
 		checkChairDelivery: async (...args) => authenticateChair?.checkDelivery(...args) ?? null,
 		isMonitoringDeliveryAuthorized: (input) => dispatchedWorkMonitoringService.isDeliveryAuthorized(input),
 		isTaskConversationSessionReportExecutionAllowed: async (workspaceId, origin) => {
@@ -2947,6 +3005,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						}
 					: undefined,
 			onCockpitSourceChange: cockpit.invalidate,
+			askTaskQuestion: (scope, caller, input) =>
+				taskQuestion(
+					scope,
+					caller,
+					input,
+					listProjectRuntimeSessionSummaries(scope.workspaceId).find(
+						(s) => s.taskId === caller.actorKanbanTaskConversationSessionId,
+					) ?? null,
+				),
 			chiefConversation: trial?.connection ?? deps.chiefConversation,
 			trial,
 			checkTrialMessage: authenticateChair?.trial
