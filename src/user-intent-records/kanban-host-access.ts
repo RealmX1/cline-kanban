@@ -10,6 +10,7 @@ import {
 	statCodexTranscriptReadSource,
 } from "../agent-session-history/codex-transcript-read-source";
 import { parseTranscriptToSessionExtractionTrace } from "../agent-session-history/session-context-core-transcript-bridge";
+import { readCockpitEvidenceByRecordId } from "../cockpit/records";
 import type { QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
 import { resolveManagedTaskPromptDeliveryMetadata } from "../core/managed-task-prompt-delivery";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
@@ -40,6 +41,7 @@ import {
 	BROWSER_UTTERANCE_SCHEMA_VERSION,
 	type BrowserRecord,
 	BrowserRecordError,
+	browserRecordSchema,
 	collectBrowserRecord,
 } from "./browser-records";
 import type {
@@ -475,16 +477,22 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 export async function collectCockpitRecord(
 	storage: RecordsStorage,
 	recordId: string,
-	readCockpitEvidenceByRecordId: ReadCockpitEvidence,
+	readEvidence: ReadCockpitEvidence = readCockpitEvidenceByRecordId,
 ): Promise<
 	"collected" | "duplicate" | "unavailable" | "missing_instance" | "ignored" | "invalid" | "filtered" | "conflict"
 > {
-	const evidence = readCockpitEvidenceByRecordId(recordId);
+	const evidence = readEvidence(recordId);
 	if (!evidence) return "unavailable";
 	const { actor, receipt, action, answers } = evidence;
+	const fields = browserRecordSchema.shape;
 	if (
 		actor.kind !== "browser" ||
-		!actor.sessionId.trim() ||
+		!fields.browserSessionId.safeParse(actor.sessionId).success ||
+		!fields.channel.safeParse(receipt.channel).success ||
+		!fields.recordedAt.safeParse(receipt.recordedAt).success ||
+		![recordId, receipt.requestId, receipt.itemId, receipt.occurrenceId, receipt.revision].every(
+			(id) => fields.recordId.safeParse(id).success,
+		) ||
 		receipt.recordId !== recordId ||
 		receipt.requestId !== action.requestId ||
 		receipt.itemId !== action.itemId ||
@@ -502,11 +510,17 @@ export async function collectCockpitRecord(
 	// 被终端答复取代只改变最终采用的答案，不会抹掉本人已提交的那句话。
 	if (receipt.result !== "recorded" && !(action.kind === "answer" && receipt.result === "superseded"))
 		return "invalid";
-	if (receipt.missingInstanceId || !actor.instanceId?.trim()) return "missing_instance";
 	const entries: BrowserRecord["entries"] = [];
 	// 选择依据原始选项核验。当前驾驶舱无自由文字的撰写记录，保留引文，不推断整条键入。
 	if (action.kind === "comment") {
 		if (answers.length) return "invalid";
+		if (
+			action.point !== undefined &&
+			(!action.point ||
+				!action.partId?.trim() ||
+				![action.point.x, action.point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 1))
+		)
+			return "invalid";
 		entries.push({ text: action.text, composed: true });
 	} else {
 		if (!answers.length || action.orderedQuestionAnswers.length !== answers.length) return "invalid";
@@ -542,25 +556,36 @@ export async function collectCockpitRecord(
 			});
 		}
 	}
+	const commentTarget =
+		action.kind === "comment"
+			? {
+					itemId: receipt.itemId,
+					occurrenceId: receipt.occurrenceId,
+					revision: receipt.revision,
+					questionId: action.questionId,
+					partId: action.partId,
+					parentId: action.parentId,
+					question: evidence.question,
+				}
+			: undefined;
+	// 归属缺失时不能构造可落盘记录，仍须按原话的规则识别损坏的答卷和评论。
+	if (receipt.missingInstanceId || !actor.instanceId?.trim()) {
+		if (!fields.commentTarget.safeParse(commentTarget).success || !fields.entries.safeParse(entries).success)
+			return "invalid";
+		if (
+			action.kind === "answer" &&
+			new Set(entries.map((e) => e.question?.decisionQuestionId)).size !== entries.length
+		)
+			return "invalid";
+		return "missing_instance";
+	}
 	try {
 		const added = await collectBrowserRecord(
 			storage,
 			{
 				v: BROWSER_UTTERANCE_SCHEMA_VERSION,
 				...(action.kind === "answer" ? { answerPrompt: evidence.question } : {}),
-				...(action.kind === "comment"
-					? {
-							commentTarget: {
-								itemId: receipt.itemId,
-								occurrenceId: receipt.occurrenceId,
-								revision: receipt.revision,
-								questionId: action.questionId,
-								partId: action.partId,
-								parentId: action.parentId,
-								question: evidence.question,
-							},
-						}
-					: {}),
+				...(commentTarget ? { commentTarget } : {}),
 				instanceId: actor.instanceId,
 				recordId,
 				browserSessionId: actor.sessionId,

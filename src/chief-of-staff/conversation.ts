@@ -2,6 +2,17 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { BoardPort } from "./board-port";
 
+import {
+	type CardRequest,
+	type Choice,
+	openTopics,
+	type Reservation,
+	reservation,
+	routeRequest,
+	selectTopic,
+	topic,
+} from "./topics";
+
 const reference = z.object({
 	itemId: z.string(),
 	occurrenceId: z.string(),
@@ -28,6 +39,11 @@ const entry = z
 		recordedAt: z.number(),
 		browserSessionId: z.string(),
 		turnId: z.string().optional(),
+		replyTo: z.string().uuid().optional(),
+		fresh: z.boolean().optional(),
+		topic: topic.optional(),
+		corrects: z.string().uuid().optional(),
+		handoff: reservation.optional(),
 		inputStatus: z.enum([
 			"received",
 			"running",
@@ -45,9 +61,9 @@ const entry = z
 		conflictRef: conflict.optional(),
 	})
 	.refine((e) => !(e.itemRef && e.conflictRef));
-export const CHIEF_CONVERSATION_SCHEMA_VERSION = 1;
+export const CHIEF_CONVERSATION_SCHEMA_VERSION = 2;
 export const conversationSchema = z.object({
-	v: z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION),
+	v: z.union([z.literal(1), z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION)]),
 	cursor: z.number().int().nonnegative(),
 	threadId: z.string().uuid().optional(),
 	messages: z.array(entry),
@@ -61,6 +77,8 @@ export const submission = z
 			.string()
 			.max(6000)
 			.refine((t) => t.trim().length > 0),
+		replyTo: z.string().uuid().optional(),
+		fresh: z.boolean().optional(),
 		inputEvidence: inputEvidence.default("unknown"),
 		draftHistory: draftHistory.strict().optional(),
 	})
@@ -72,9 +90,21 @@ export interface Opening {
 	asOf: string;
 	gaps: string[];
 }
+export interface CardPort {
+	recordFailure: (change: string, save: () => Promise<void>) => Promise<void>;
+	transfer: (
+		r: Reservation,
+		messages: Exchange[],
+		change: string,
+		persist: (r: Reservation) => Promise<void>,
+	) => Promise<void>;
+}
 export interface ConversationDriver {
+	choose?: (prompt: string, signal: AbortSignal) => Promise<Choice | undefined>;
+	seed?: (signal: AbortSignal) => Promise<string>;
 	run: (request: {
 		threadId?: string;
+		forkFrom?: string;
 		opening: Opening;
 		text: string;
 		signal: AbortSignal;
@@ -93,6 +123,7 @@ export class ConversationError extends Error {}
 
 /** 同时只接纳一个原生回合。断线只查询，进程重启不重投归属未知的输入。 */
 export class ConversationService {
+	private moving?: Promise<void>;
 	private accepting?: { inputId: string; promise: Promise<void> };
 	private responding?: Promise<void>;
 	private closing = false;
@@ -104,6 +135,7 @@ export class ConversationService {
 		private readonly driver: ConversationDriver,
 		private state: Conversation,
 		private readonly persist: (state: Conversation) => Promise<void>,
+		private readonly cards?: CardPort,
 	) {}
 	async recover() {
 		for (const m of this.state.messages) {
@@ -132,7 +164,13 @@ export class ConversationService {
 		const index = messages.findIndex((m) => m.inputId === message.inputId);
 		if (index === -1) messages.push(message);
 		else messages[index] = message;
-		const next = { ...this.state, messages, threadId, cursor: this.state.cursor + 1 };
+		const next: Conversation = {
+			...this.state,
+			v: CHIEF_CONVERSATION_SCHEMA_VERSION,
+			messages,
+			threadId,
+			cursor: this.state.cursor + 1,
+		};
 		await this.persist(next);
 		this.state = next;
 		this.notify();
@@ -142,10 +180,14 @@ export class ConversationService {
 		await this.accepting?.promise.catch(() => {});
 		this.active?.abort();
 		await this.responding;
+		await this.moving?.catch(() => {});
 	}
 	subscribe(notify: () => void) {
 		this.listeners.add(notify);
 		return () => this.listeners.delete(notify);
+	}
+	get transferring() {
+		return !!this.moving;
 	}
 	get cursor() {
 		return this.state.cursor;
@@ -153,16 +195,42 @@ export class ConversationService {
 	async snapshot(inputId?: string) {
 		if (inputId && this.accepting?.inputId === inputId) await this.accepting.promise;
 		const { messages, cursor } = this.state;
+		const active = openTopics(messages);
 		const opening = await this.board.opening(messages);
 		if (this.persistenceError) opening.gaps.push("结果未能保存，请核对存储并重启体验服务");
 		const found = inputId ? messages.find((m) => m.inputId === inputId) : undefined;
 		return {
-			messages: messages.map(({ browserSessionId: _session, ...rest }) => rest),
+			messages: messages.map(({ browserSessionId: _session, topic: subject, handoff: h, ...rest }) => ({
+				...rest,
+				...(subject
+					? {
+							topic: {
+								id: subject.id,
+								label: subject.label,
+								active: active.has(subject.id),
+								complete: !messages.some((m) => m.topic?.id === subject.id && m.inputStatus !== "completed"),
+							},
+						}
+					: {}),
+				...(h
+					? {
+							handoff: {
+								phase: h.phase,
+								failure: h.failure,
+								revision: h.revision,
+								cardId: h.cardId,
+								brief: h.history.at(-1),
+								draft: h.draft,
+								conflict: h.conflict,
+							},
+						}
+					: {}),
+			})),
 			cursor,
 			opening,
 			asOf: opening.asOf,
 			gaps: opening.gaps,
-			writable: !this.closing && !this.persistenceError && !this.accepting && !this.active,
+			writable: !this.moving && !this.closing && !this.persistenceError && !this.accepting && !this.active,
 			inputStatus: found?.inputStatus ?? "not_found",
 			turnId: found?.turnId,
 		};
@@ -174,13 +242,20 @@ export class ConversationService {
 		if (existing) {
 			if (
 				existing.text !== input.text ||
+				existing.replyTo !== input.replyTo ||
+				existing.fresh !== input.fresh ||
 				(existing.inputEvidence ?? (existing.composed ? "unknown" : "typed")) !== input.inputEvidence ||
 				!isDeepStrictEqual(existing.draftHistory, input.draftHistory)
 			)
 				throw new ConversationError("同一输入编号的内容不同");
 			return;
 		}
-		if (this.active || this.accepting) throw new ConversationError("上一轮仍在进行，请稍后再发");
+		if (input.replyTo) {
+			const subject = this.state.messages.find((m) => m.inputId === input.replyTo)?.topic;
+			if (input.fresh || !subject || !openTopics(this.state.messages).has(subject.id))
+				throw new ConversationError("指定讨论已关闭，请回主聊核对");
+		}
+		if (this.active || this.accepting || this.moving) throw new ConversationError("上一轮仍在进行，请稍后再发");
 		// 本人会话由 HTTP 入口验证。听写和输入法与键入同级，旧来源标记只可降级。
 		const history = input.draftHistory;
 		const message: Exchange = {
@@ -212,6 +287,7 @@ export class ConversationService {
 	private async respond(message: Exchange, stop: AbortController) {
 		let next = message;
 		let confirmedThread = this.state.threadId;
+		let attempted = false;
 		let recorded = false;
 		try {
 			await this.board.record(message);
@@ -219,15 +295,73 @@ export class ConversationService {
 			if (stop.signal.aborted) {
 				next = { ...message, inputStatus: "interrupted_before_start" };
 			} else {
+				const previous = this.state.messages.slice(0, -1);
+				const decision =
+					message.replyTo || message.fresh
+						? undefined
+						: await this.driver.choose?.(routeRequest(previous, message.text), stop.signal);
+				if (stop.signal.aborted) throw new Error("路由已停止");
+				const route = selectTopic(
+					previous,
+					message,
+					message.fresh
+						? {
+								route: "new",
+								label: [...message.text.trim().replace(/\s+/gu, " ")].slice(0, 16).join(""),
+								id: "",
+								correctPrevious: false,
+							}
+						: decision,
+				);
+				if (route.label && !confirmedThread && this.driver.seed)
+					confirmedThread = await this.driver.seed(stop.signal);
+				const unsafeParent = previous.some((m) => !m.topic && m.inputStatus !== "completed");
+				if (route.label && (!confirmedThread || ((unsafeParent || message.fresh) && !this.driver.seed)))
+					throw new DriverError("failed", "无法安全分身");
+				const forkFrom =
+					route.label &&
+					confirmedThread &&
+					(unsafeParent || message.fresh) &&
+					this.driver.seed &&
+					this.state.threadId
+						? await this.driver.seed(stop.signal)
+						: route.label
+							? confirmedThread
+							: undefined;
+				if (stop.signal.aborted) throw new Error("分身已停止");
+				const correction = route.correction ? previous.find((m) => m.inputId === route.correction) : undefined;
+				attempted = true;
 				const reply = await this.driver.run({
-					threadId: this.state.threadId,
-					text: message.text,
+					threadId: route.current?.thread ?? (forkFrom ? undefined : confirmedThread),
+					forkFrom,
+					text: correction
+						? `上一句应接到本讨论，请结合这次更正理解。上一句为 ${JSON.stringify(correction.text)}。本次输入为 ${JSON.stringify(message.text)}`
+						: message.text,
 					opening: await this.board.opening(this.state.messages),
 					signal: stop.signal,
 					onStart: async (threadId, turnId) => {
-						confirmedThread = threadId;
-						next = { ...message, turnId, inputStatus: "running" };
-						await this.update(next, threadId);
+						const subject =
+							route.current ??
+							(forkFrom && route.label
+								? { id: message.inputId, label: route.label, thread: threadId }
+								: undefined);
+						if (
+							subject &&
+							(threadId === confirmedThread ||
+								threadId === forkFrom ||
+								threadId !== subject.thread ||
+								(!route.current && previous.some((m) => m.topic?.thread === threadId)))
+						)
+							throw new Error("讨论线程不匹配");
+						if (!subject) confirmedThread = threadId;
+						next = {
+							...message,
+							turnId,
+							inputStatus: "running",
+							...(subject ? { topic: subject } : {}),
+							...(correction ? { corrects: correction.inputId } : {}),
+						};
+						await this.update(next, confirmedThread);
 					},
 				});
 				next =
@@ -238,7 +372,13 @@ export class ConversationService {
 		} catch (error) {
 			next = {
 				...next,
-				inputStatus: !recorded ? "not_recorded" : error instanceof DriverError ? error.status : "unknown",
+				inputStatus: !recorded
+					? "not_recorded"
+					: stop.signal.aborted && !attempted
+						? "interrupted_before_start"
+						: error instanceof DriverError
+							? error.status
+							: "unknown",
 			};
 		}
 		try {
@@ -251,6 +391,117 @@ export class ConversationService {
 				threadId: confirmedThread,
 				messages: [...this.state.messages.slice(0, -1), { ...next, reply: undefined, inputStatus: "unknown" }],
 			};
+		}
+	}
+	async transfer(request: CardRequest) {
+		if (
+			!this.cards ||
+			this.active ||
+			this.accepting ||
+			this.moving ||
+			this.closing ||
+			this.persistenceError ||
+			request.cursor !== this.state.cursor
+		)
+			throw new ConversationError("对话已变化或仍在进行，请刷新后核对");
+		const { messages } = this.state;
+		const first = messages.find((m) => m.inputId === request.topicId);
+		const subject = first?.topic;
+		if (
+			!first ||
+			!subject ||
+			subject.id !== first.inputId ||
+			subject.thread === this.state.threadId ||
+			messages.some(
+				(m) => m.topic?.id === subject.id && (m.inputStatus !== "completed" || m.topic.thread !== subject.thread),
+			)
+		)
+			throw new ConversationError("讨论未完成，不能交接");
+		const prior = first.handoff;
+		if (!prior && !openTopics(messages).has(subject.id)) throw new ConversationError("该讨论的内容已改归其他话题");
+		if (
+			prior &&
+			(prior.subject.thread !== subject.thread ||
+				prior.subject.id !== first.inputId ||
+				prior.history.length !== prior.revision)
+		)
+			throw new ConversationError("交接记录与原讨论不符");
+		if (
+			(prior?.revision ?? 0) !== request.revision ||
+			(!prior && !request.brief) ||
+			(prior && request.draft !== undefined) ||
+			(prior && request.brief && prior.phase !== "ready")
+		)
+			throw new ConversationError("请核对交接版本");
+		const input = request.brief;
+		const next: Reservation = prior
+			? input
+				? { ...prior, revision: prior.revision + 1, phase: "registering", history: [...prior.history, input] }
+				: prior
+			: {
+					id: crypto.randomUUID(),
+					revision: 1,
+					subject,
+					phase: "reserved",
+					history: input ? [input] : [],
+					draft: request.draft ?? "",
+				};
+		const persist = async (handoff: Reservation) => {
+			try {
+				await this.update({ ...first, handoff });
+			} catch (error) {
+				this.persistenceError = true;
+				throw error;
+			}
+		};
+		const port = this.cards;
+		const moving = (async () => {
+			let stored = prior;
+			try {
+				await port.transfer(next, messages, request.change, async (value) => {
+					await persist(value);
+					stored = value;
+				});
+			} catch (error) {
+				const known = [
+					"卡、原生线程或设置已经变化",
+					"题面已变化",
+					"原话依据不全",
+					"交接材料不能转交",
+					"请核对卡片名称中的空格或标记",
+					"没有可用引文",
+					"有不可转交的历史",
+					"有不可转交的工具或外部材料",
+					"有未确认的历史",
+					"移交后历史发生变化",
+					"未确认主持权，暂停写入",
+					"缺少原讨论回合",
+					"登记记录不完整",
+					"看板正在写入，请稍后重试",
+				];
+				const reason =
+					error instanceof Error && known.includes(error.message)
+						? error.message
+						: stored?.phase === "reserved"
+							? "无法确认原生写锁或历史完整性，请核对后重试或另开干净讨论"
+							: "登记未确认，请检查卡片和本地存储后再试";
+				const target = stored;
+				if (!this.persistenceError && target && target.phase !== "ready" && target.failure !== reason) {
+					await port
+						.recordFailure(request.change, () => persist({ ...target, failure: reason }))
+						.catch(() => {
+							/* 失权后保留最后已确认状态 */
+						});
+				}
+				throw new ConversationError(reason);
+			}
+		})();
+		this.moving = moving;
+		try {
+			await moving;
+		} finally {
+			this.moving = undefined;
+			this.notify();
 		}
 	}
 	stop(inputId: string, turnId?: string) {

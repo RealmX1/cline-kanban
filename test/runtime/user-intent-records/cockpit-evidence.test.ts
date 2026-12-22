@@ -100,13 +100,116 @@ it("未找到、取消和缺所属实例都不写入原话", async () => {
 	expect(await collect()).toBe("missing_instance");
 	evidence.actor.instanceId = "local";
 	evidence.answers = [];
-	for (const kind of ["cancelUnreceived", "resume", "hold", "reschedule"] as const) {
+	for (const kind of ["cancelUnreceived", "resume", "hold", "reschedule", "acceptAsIs"] as const) {
 		evidence.action = { ...target, expectedRevision: "r1", kind };
 		evidence.receipt.kind = kind;
 		evidence.receipt.result = kind === "cancelUnreceived" ? "cancelled" : "recorded";
 		expect(await collect()).toBe("ignored");
 	}
 	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(0);
+});
+it("缺所属实例也要先识别损坏的答卷与图上评论", async () => {
+	const e = example();
+	e.actor.instanceId = null;
+	const collect = () => collectCockpitRecord(storage, "record", () => e);
+	e.answers = e.answers.slice(0, 1);
+	expect(await collect()).toBe("invalid");
+	e.receipt.kind = "comment";
+	e.answers = [];
+	e.action = { ...target, kind: "comment", text: "核对位置", expectedRevision: "r1", point: { x: 1, y: 0 } };
+	expect(await collect()).toBe("invalid");
+	e.action.partId = "image";
+	expect(await collect()).toBe("missing_instance");
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(0);
+});
+it("缺所属实例不掩盖子问重复、空答或空白评论目标", async () => {
+	const evidence = example();
+	const { action } = evidence;
+	if (action.kind !== "answer") throw new Error("测试样例缺少答卷");
+	evidence.actor.instanceId = null;
+	const collect = () => collectCockpitRecord(storage, "record", () => evidence);
+	const second = action.orderedQuestionAnswers[1];
+	for (const id of ["day", " "]) {
+		second.decisionQuestionId = id;
+		expect(await collect()).toBe("invalid");
+	}
+	second.decisionQuestionId = "note";
+	action.questionId = " ";
+	expect(await collect()).toBe("invalid");
+	action.questionId = "group";
+	second.freeformText = null;
+	evidence.answers[1].text = null;
+	expect(await collect()).toBe("invalid");
+	evidence.receipt.kind = "comment";
+	evidence.answers = [];
+	const comment = { ...target, kind: "comment" as const, text: "核对", expectedRevision: "r1" };
+	for (const patch of [{ text: " " }, { parentId: " " }, { questionId: " " }, { partId: " " }]) {
+		evidence.action = { ...comment, ...patch };
+		expect(await collect()).toBe("invalid");
+	}
+	evidence.action = { ...comment, partId: "image" };
+	Object.assign(evidence.action, { point: null });
+	expect(await collect()).toBe("invalid");
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(0);
+});
+it("处理动作也须先核对公共标识、版本及记录时间", async () => {
+	const evidence = example();
+	evidence.actor.instanceId = null;
+	evidence.receipt.kind = "acceptAsIs";
+	evidence.action = { ...target, kind: "acceptAsIs", expectedRevision: "r1" };
+	evidence.answers = [];
+	const collect = () => collectCockpitRecord(storage, evidence.receipt.recordId, () => evidence);
+	expect(await collect()).toBe("ignored");
+	for (const at of [-1, 0.5, 8640000000000001]) {
+		evidence.receipt.recordedAt = at;
+		expect(await collect()).toBe("invalid");
+	}
+	evidence.receipt.recordedAt = 123;
+	evidence.receipt.revision = " ";
+	evidence.action.expectedRevision = " ";
+	expect(await collect()).toBe("invalid");
+	evidence.receipt.revision = "r1";
+	evidence.action.expectedRevision = "r1";
+	evidence.receipt.occurrenceId = " ";
+	evidence.action.occurrenceId = " ";
+	expect(await collect()).toBe("invalid");
+});
+it("图上评论校验版本、部件和归一化坐标，只有文字成为引文", async () => {
+	const evidence = example();
+	evidence.receipt.kind = "comment";
+	evidence.answers = [];
+	const collect = () => collectCockpitRecord(storage, "record", () => evidence);
+	const comment = { ...target, kind: "comment" as const, expectedRevision: "r1", text: "加大这里的字号" };
+	const point = { x: 0, y: 1 };
+	evidence.action = { ...comment, point };
+	expect(await collect()).toBe("invalid");
+	evidence.action = { ...comment, point, partId: " " };
+	expect(await collect()).toBe("invalid");
+	evidence.receipt.revision = " ";
+	evidence.action = { ...comment, point, partId: "image", expectedRevision: " " };
+	expect(await collect()).toBe("invalid");
+	evidence.receipt.revision = "r1";
+	evidence.action = { ...comment, point, partId: "image", expectedRevision: "r2" };
+	expect(await collect()).toBe("invalid");
+	for (const x of [-1, 1.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+		evidence.action = { ...comment, partId: "image", point: { x, y: 0.5 } };
+		expect(await collect()).toBe("invalid");
+		evidence.action = { ...comment, partId: "image", point: { x: 0.5, y: x } };
+		expect(await collect()).toBe("invalid");
+	}
+	evidence.action = { ...comment, partId: "image", point };
+	expect(await collect()).toBe("collected");
+	expect(await collect()).toBe("duplicate");
+	const { records } = await readRecordLines(recordsPaths.browserSubmissions(storage.rootDirectory));
+	expect(records).toMatchObject([
+		{
+			instanceId: "local",
+			recordId: "record",
+			commentTarget: { revision: "r1", partId: "image" },
+			entries: [{ text: comment.text, composed: true }],
+		},
+	]);
+	expect((await loadUtteranceIndex(storage)).utterances.map((u) => u.text)).toEqual([comment.text]);
 });
 it("只收评论原文，不把评论解释成选择、确认或新决定", async () => {
 	const evidence = example();
