@@ -685,3 +685,143 @@ it("返回原消息只定位一次，保留恢复号也跟随新消息，主动�
 		vi.useRealTimers();
 	}
 });
+
+it("抽屉隐藏时接收的新引用在重新可见和简版加载后跟到底，手动上滚后不抢位置", async () => {
+	const observed = new Set<Element>();
+	const listeners = new Set<() => void>();
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			constructor(readonly update: () => void) {}
+			observe(node: Element) {
+				observed.add(node);
+				listeners.add(this.update);
+				this.update();
+			}
+			disconnect() {
+				listeners.delete(this.update);
+			}
+		},
+	);
+	const resize = () =>
+		act(() => {
+			for (const update of listeners) update();
+		});
+	const latest = {
+		inputId: "new",
+		text: "新引用",
+		recordedAt: 1,
+		inputStatus: "completed" as const,
+		composed: false,
+		itemRef: { itemId: "link", occurrenceId: "one", revision: "first" },
+	};
+	const messages = [{ ...latest, inputId: "old" }, latest];
+	const snapshot = async () => ({
+		cursor: messages.length,
+		generation: String(messages.length),
+		messages: [...messages],
+		writable: true,
+		opening: { shortTerm: "", longTerm: "", gaps: [], decisions: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		inputStatus: "not_found" as const,
+	});
+	const wait = () => new Promise<string>(() => {});
+	let transport = { snapshot, wait, send: vi.fn(), stop: vi.fn() };
+	const render = (restoreInputId?: string) =>
+		act(async () =>
+			root.render(
+				<ConversationPanel
+					embedded={transport}
+					restoreInputId={restoreInputId}
+					renderReference={() => <p>查看详情</p>}
+				/>,
+			),
+		);
+	await render();
+	const first = container.querySelector<HTMLElement>('article[data-input="old"]');
+	const region = first?.closest<HTMLElement>(".overflow-y-auto");
+	if (!first || !region) throw new Error("缺少对话列表");
+	expect(observed.has(region)).toBe(true);
+	expect(observed.has(region.firstElementChild!)).toBe(true);
+	let height = 684;
+	let top = 0;
+	let viewport = 538;
+	Object.defineProperties(region, {
+		clientHeight: { get: () => viewport },
+		scrollHeight: { get: () => height },
+		scrollTop: {
+			get: () => top,
+			set: (value: number) => {
+				top = Math.min(value, height - viewport);
+			},
+		},
+	});
+	resize();
+	expect(top).toBe(146);
+	height = 796;
+	// 上一次滚底的事件到达前，简版已经撑高列表。
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	resize();
+	expect(top).toBe(258);
+	// 旧引用也在加载时，浏览器锚定可能先改变滚动位置再通知尺寸变化。
+	height += 80;
+	top += 20;
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	resize();
+	expect(top).toBe(338);
+	top = 50;
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	viewport = 0;
+	top = 0;
+	height = 0;
+	resize();
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	viewport = 538;
+	height = 796;
+	resize();
+	expect(top).toBe(50);
+	// 抽屉隐藏期间请求定位。重开时历史消息恰好在底部，不能被迟到的简版推走。
+	first.scrollIntoView = vi.fn();
+	top = height = viewport = 0;
+	resize();
+	await render("old");
+	expect(first.scrollIntoView).not.toHaveBeenCalled();
+	height = viewport = 538;
+	resize();
+	expect(first.scrollIntoView).toHaveBeenCalledTimes(1);
+	expect(document.activeElement).toBe(first);
+	height = 1000;
+	resize();
+	expect(top).toBe(0);
+	// 尺寸变化没有引发 scroll，随后第一次实际翻阅就应暂停跟随。
+	top = 70;
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	messages.push({ ...latest, inputId: "third" });
+	transport = { ...transport };
+	await render("old");
+	expect(top).toBe(70);
+	expect(first.scrollIntoView).toHaveBeenCalledTimes(1);
+	// 已定位到最后一条时仍跟随迟到的简版。
+	const last = region.querySelector<HTMLElement>('article[data-input="third"]');
+	if (!last) throw new Error("缺少新消息");
+	last.scrollIntoView = vi.fn(() => {
+		top = height - viewport;
+	});
+	await render("third");
+	height += 100;
+	resize();
+	expect(top).toBe(height - viewport);
+	await act(async () => root.render(null));
+	expect(listeners.size).toBe(0);
+});

@@ -14,7 +14,7 @@ import {
 	Square,
 	X,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../components/ui/cn";
 
 type HostingStatus = { host: string; change: string; targets: { board: string; ready: boolean; recovery?: string }[] };
@@ -820,35 +820,63 @@ export function ConversationPanel({
 	const busy = current?.inputStatus === "received" || current?.inputStatus === "running";
 	const restored = useRef<string | null>(null);
 	const list = useRef<HTMLDivElement>(null);
-	const seenCursor = useRef<number | undefined>(undefined);
-	// 定位只影响当前消息。记录当时的末条输入和列表尺寸，区分新输入、旧回合更新与布局变化。
-	const resumeAfter = useRef<{ inputId: string; position: ReturnType<typeof scrollPosition> } | null>(null);
-	useEffect(() => {
+	const content = useRef<HTMLDivElement>(null);
+	const hidden = useRef(false);
+	const lastPosition = useRef<ReturnType<typeof scrollPosition> | null>(null);
+	// 历史定位只保留到下一条输入，用户主动翻阅则按实际位置跟随。
+	const resumeAfter = useRef<string | undefined>(undefined);
+	useLayoutEffect(() => {
 		if (!restoreInputId) restored.current = null;
 		const region = list.current;
-		if (!region || !state?.cursor) return;
-		const changed = seenCursor.current !== state.cursor;
-		seenCursor.current = state.cursor;
-		if (restoreInputId && restored.current !== restoreInputId) {
-			const match = Array.from(region.querySelectorAll<HTMLElement>("article[data-input]")).find(
-				(a) => a.dataset.input === restoreInputId,
-			);
-			if (match) {
-				match.scrollIntoView({ block: "nearest", behavior: "instant" });
-				const position = scrollPosition(region);
-				resumeAfter.current = current ? { inputId: current.inputId, position } : null;
-				following.current = position.height - position.viewport - position.top < 32;
-				match.focus({ preventScroll: true });
-				restored.current = restoreInputId;
+		const messages = content.current;
+		if (!region || !messages || !state?.cursor) return;
+		if (!embedded) {
+			bottom.current?.scrollIntoView({ block: "end" });
+			return;
+		}
+		const inputId = current?.inputId;
+		const sync = () => {
+			// 抽屉隐藏时无法定位或滚动。等尺寸恢复后再处理同一份快照。
+			if (!region.clientHeight && typeof ResizeObserver !== "undefined") {
+				hidden.current = true;
 				return;
 			}
-		}
-		if (resumeAfter.current && current?.inputId && current.inputId !== resumeAfter.current.inputId) {
-			resumeAfter.current = null;
-			following.current = true;
-		}
-		if (!embedded) bottom.current?.scrollIntoView({ block: "end" });
-		else if (changed && following.current) region.scrollTop = region.scrollHeight;
+			const reopened = hidden.current;
+			hidden.current = false;
+			if (restoreInputId && restored.current !== restoreInputId) {
+				const match = Array.from(region.querySelectorAll<HTMLElement>("article[data-input]")).find(
+					(a) => a.dataset.input === restoreInputId,
+				);
+				if (match) {
+					match.scrollIntoView({ block: "nearest", behavior: "instant" });
+					const position = scrollPosition(region);
+					lastPosition.current = position;
+					following.current =
+						restoreInputId === inputId && position.height - position.viewport - position.top < 32;
+					resumeAfter.current = following.current ? undefined : inputId;
+					match.focus({ preventScroll: true });
+					restored.current = restoreInputId;
+					return;
+				}
+			}
+			if (resumeAfter.current && inputId && inputId !== resumeAfter.current) {
+				resumeAfter.current = undefined;
+				following.current = true;
+			}
+			if (following.current || (!resumeAfter.current && region.scrollHeight <= region.clientHeight)) {
+				following.current = true;
+				region.scrollTop = region.scrollHeight;
+			} else if (reopened && lastPosition.current) {
+				region.scrollTop = lastPosition.current.top;
+			}
+			lastPosition.current = scrollPosition(region);
+		};
+		sync();
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(sync);
+		observer.observe(region);
+		observer.observe(messages);
+		return () => observer.disconnect();
 	}, [state?.cursor, current?.inputId, restoreInputId, embedded]);
 	function markTransfer(kind: Transfer, data: DataTransfer | undefined) {
 		if (
@@ -1037,25 +1065,23 @@ export function ConversationPanel({
 					ref={list}
 					onScroll={(e) => {
 						const position = scrollPosition(e.currentTarget);
-						const restored = resumeAfter.current;
-						if (restored) {
-							const prior = restored.position;
-							// 定位的延迟事件和异步简版撑高时的浏览器锚定，不代表用户翻阅了列表。
-							if (
-								position.height !== prior.height ||
+						if (!position.viewport || hidden.current) return;
+						const prior = lastPosition.current;
+						lastPosition.current = position;
+						// 程序滚动的延迟事件与简版撑高时的浏览器锚定都不代表用户翻阅。
+						if (
+							prior &&
+							(position.height !== prior.height ||
 								position.viewport !== prior.viewport ||
-								Math.abs(position.top - prior.top) <= 1
-							) {
-								restored.position = position;
-								return;
-							}
-							resumeAfter.current = null;
-						}
+								Math.abs(position.top - prior.top) <= 1)
+						)
+							return;
+						resumeAfter.current = undefined;
 						following.current = position.height - position.viewport - position.top < 32;
 					}}
 					className={cn("min-h-0 flex-1 overflow-y-auto", embedded ? "px-3" : "px-5")}
 				>
-					<div className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
+					<div ref={content} className="mx-auto flex min-h-full max-w-2xl flex-col py-8">
 						{embedded && !state?.messages.length && (
 							<div className="my-auto space-y-2 px-1 text-sm leading-6 text-text-secondary">
 								<h3 className="text-base font-medium text-text-primary">
