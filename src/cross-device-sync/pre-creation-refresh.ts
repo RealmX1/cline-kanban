@@ -1,5 +1,5 @@
-// 新建任务工作树之前的一次跨设备拉取：公开远端 base ff-only，配置了协调远端时在后台一并取回协调 ref。
-// 在 setup 锁外调用。Public-first 网络不可达时只允许使用已核验的缓存，身份或历史异常须显式中止。
+// 新建任务工作树之前的一次跨设备拉取：主线远端 base ff-only，配置了协调远端时在后台一并取回协调 ref。
+// 在 setup 锁外调用。Remote-first 网络不可达时只允许使用已核验的缓存，身份或历史异常须显式中止。
 
 import { runGit } from "../workspace/git-utils";
 import { isCrossDeviceAutoRefreshDisabledByEnvironment, readCrossDeviceSyncConfig } from "./config";

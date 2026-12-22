@@ -764,7 +764,7 @@ export function createKanbanMonitoringObserver(
 		if (refs.length === 0) {
 			return [];
 		}
-		// 「已经发布」要对着公开 main 的权威引用判断：启用了公开优先的项目有专门的引用，
+		// 「已经发布」要对着远端 main 的权威引用判断：启用了远端优先的项目有专门的引用，
 		// 普通的远端跟踪引用可能被别的操作改写，也可能落后。
 		const publishedMainRef = (await publicMainRef(repoPath)) ?? "refs/remotes/origin/main";
 		const publications: ObservedPendingPublication[] = [];
@@ -787,7 +787,7 @@ export function createKanbanMonitoringObserver(
 				if (outOfTime()) {
 					throw new Error("这一拍超过时限，待发布引用没读完");
 				}
-				// 候选已经在公开 main 里：发布早就完成，只是引用没清，不算在等。
+				// 候选已经在远端 main 里：发布早就完成，只是引用没清，不算在等。
 				const contained = await runGit(
 					repoPath,
 					["merge-base", "--is-ancestor", candidate.candidateCommit, publishedMainRef],

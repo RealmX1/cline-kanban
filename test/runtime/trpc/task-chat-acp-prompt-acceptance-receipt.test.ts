@@ -50,7 +50,7 @@ describe("ACP 统一发送出口使用真实接受回执", () => {
 		["commit", "main", "inplace", true, false],
 		["commit", "refs/tags/v1", "branch", true, false],
 	] as const)(
-		"Public-first 快捷操作 %s %s %s 仅对独立主线任务准备交回",
+		"Remote-first 快捷操作 %s %s %s 仅对独立主线任务准备交回",
 		async (sourceLabel, baseRef, worktreeMode, accepted, prepare) => {
 			Object.assign(actionCard, { baseRef, worktreeMode });
 			const sendTaskSessionInput = vi.fn(async (_id: string, _text: string) => pendingSummary);

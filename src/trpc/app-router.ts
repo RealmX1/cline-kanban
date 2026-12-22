@@ -2095,7 +2095,7 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			failureCode: string | null,
 			resultData: unknown = null,
 		) => {
-			// 账号活动核对与公开确认列表虽然经由 POST 读取，均不写入用户决定。
+			// 账号活动核对与推送确认列表虽然经由 POST 读取，均不写入用户决定。
 			if (
 				type !== "mutation" ||
 				path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH ||
@@ -4012,7 +4012,7 @@ const publicMainCliProcedure = workspaceProcedure.use(async ({ ctx, next }) => {
 		ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified" ||
 		cli.cliActorClaimsRequestHeaderStatus !== "present"
 	)
-		throw new TRPCError({ code: "FORBIDDEN", message: "仅支持所属实例的 CLI 发起和领取公开确认。" });
+		throw new TRPCError({ code: "FORBIDDEN", message: "仅支持所属实例的 CLI 发起和领取推送确认。" });
 	const {
 		KANBAN_TASK_ID: taskId,
 		KANBAN_HOOK_WORKSPACE_ID: workspaceId,
@@ -4120,7 +4120,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 					ctx.boundTaskId ? undefined : (ctx.cliWorkingDirectory ?? null),
 				))
 			)
-				throw new TRPCError({ code: "FORBIDDEN", message: "请在对应的看板任务或独立工作树中发起公开确认。" });
+				throw new TRPCError({ code: "FORBIDDEN", message: "请在对应的看板任务或独立工作树中发起推送确认。" });
 			if (!ctx.publicMainConfirmations || !ctx.broadcastPublicMainConfirmations)
 				throw new TRPCError({ code: "NOT_IMPLEMENTED" });
 			return ctx.publicMainConfirmations.request(

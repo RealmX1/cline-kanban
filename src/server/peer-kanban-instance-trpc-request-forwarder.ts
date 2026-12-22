@@ -931,7 +931,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				nonceStatus !== "verified" ||
 				!(await dependencies.isVerifiedBrowserForPublicMainConfirmation?.(request)))
 		)
-			return reject("FORBIDDEN", "公开确认必须来自已验证的看板网页。");
+			return reject("FORBIDDEN", "推送确认必须来自已验证的看板网页。");
 		const peerConfigurationGeneration = getPeerKanbanInstanceConfigurationGeneration(
 			target.persistentKanbanInstanceId,
 		);
@@ -977,14 +977,14 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 								target.persistentKanbanInstanceId,
 							),
 						);
-			// 公开确认要求可核对的网页来源。普通操作仍可仅记录来访实例。
+			// 推送确认要求可核对的网页来源。普通操作仍可仅记录来访实例。
 			const resolvedLocalActor = await dependencies.resolveLocalRequestOriginActor?.(request).catch(() => null);
 			if (
 				publicMainBrowserRequest &&
 				resolvedLocalActor?.resolvedKanbanActor.kanbanActorKind !==
 					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation"
 			)
-				return reject("FORBIDDEN", "未能核对公开确认的网页来源。");
+				return reject("FORBIDDEN", "未能核对推送确认的网页来源。");
 			localRequestOriginActor = resolvedLocalActor
 				? refineLocalRequestOriginActorWithWebUiBoardMutationInitiatorOfPeerBacklogTaskCreation(
 						resolvedLocalActor,

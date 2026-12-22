@@ -4,7 +4,10 @@ import { stat } from "node:fs/promises";
 import { runGit } from "../workspace/git-utils";
 import { createNonInteractiveGitEnv, readRefOid } from "./git-refs";
 
+// Remote-first 沿用 v1 协议。已安装的 base-branch-sync 用这个键决定是否走本地交回，
+// 并用完整引用复核在途候选。不能写第二个开关或迁移引用。
 const MODE_KEY = "kanban.crossDeviceSync.publicFirst";
+const MODE_PATTERN = "^kanban\\.crossDeviceSync\\.(publicfirst|remote-?first|main-?remote)$";
 export const PUBLIC_REF_PREFIX = "refs/kanban-public-first/";
 export const publicGitEnv = () => createNonInteractiveGitEnv({ GIT_NO_REPLACE_OBJECTS: "1" });
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -17,19 +20,30 @@ export async function publicMainRef(repoPath: string, baseRef = "main"): Promise
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
 		throw error;
 	}
-	const mode = await runGit(repoPath, ["config", "--local", "--get-all", MODE_KEY], { env: publicGitEnv() });
+	// 一次读取协议键及易与 CLI 选项混淆的键，保留空值、换行与重复记录。Git 输出的键名中仅 subsection 区分大小写。
+	const mode = await runGit(repoPath, ["config", "--local", "--null", "--get-regexp", MODE_PATTERN], {
+		env: publicGitEnv(),
+		trimStdout: false,
+	});
 	if (!mode.ok) {
 		if (
-			(mode.exitCode === 1 && !mode.stderr) ||
+			(mode.exitCode === 1 && !mode.stderr && !mode.stdout) ||
 			/not in a git directory|not a git repository|--local can only be used inside a git repository/i.test(
 				mode.stderr,
 			)
 		)
 			return null;
-		throw new Error("无法核实项目的 Public-first 配置。");
+		throw new Error("无法核实项目的 Remote-first 配置。");
 	}
-	if (!/^v1:[a-f0-9]{64}$/.test(mode.stdout)) throw new Error("未知或冲突的 Public-first 协议，已暂停操作。");
-	return `${PUBLIC_REF_PREFIX}${mode.stdout.slice(3)}/origin/main`;
+	if (/(?:^|\0)kanban\.crossDeviceSync\.main-?remote(?:\n|\0)/.test(mode.stdout))
+		throw new Error("Remote-first 不支持 mainRemote 或 main-remote 键。请核对本仓 publicRemote 配置。");
+	if (/(?:^|\0)kanban\.crossDeviceSync\.remote-?first(?:\n|\0)/.test(mode.stdout))
+		throw new Error(
+			"Remote-first v1 不支持 remoteFirst 或 remote-first 键。请核对本仓 publicFirst 配置和在途交回，已暂停操作。",
+		);
+	const fingerprint = /^kanban\.crossDeviceSync\.publicfirst\nv1:([a-f0-9]{64})\0$/.exec(mode.stdout)?.[1];
+	if (!fingerprint || mode.stderr) throw new Error("未知或冲突的 Remote-first 协议，已暂停操作。");
+	return `${PUBLIC_REF_PREFIX}${fingerprint}/origin/main`;
 }
 
 export async function publicDestination(repoPath: string, expectedRef?: string) {
@@ -44,7 +58,7 @@ export async function publicDestination(repoPath: string, expectedRef?: string) 
 			: configuredRemote.exitCode !== 1 || configuredRemote.stderr) ||
 		(legacy.ok ? legacy.stdout !== "false" : legacy.exitCode !== 1 || legacy.stderr)
 	)
-		throw new Error("Public-first v1 仅支持 origin，须先停用旧技能的自动发布。");
+		throw new Error("Remote-first v1 仅支持 origin，须先停用旧技能的自动发布。");
 	const readAddresses = async () =>
 		await Promise.all(
 			[false, true].map(async (push) => {

@@ -312,7 +312,7 @@ async function deploymentGate(
 			return "同一候选存在未复核的失败结论";
 	}
 	if (!requireProof) return null;
-	if (!(await isCommitInPublicBase(repoPath, baseRef, commitOid))) return "候选不在公开基线";
+	if (!(await isCommitInPublicBase(repoPath, baseRef, commitOid))) return "候选不在远端基线";
 	const tree = await runGit(repoPath, ["rev-parse", "--verify", `${oid.parse(commitOid)}^{tree}`], {
 		env: publicGitEnv(),
 	});

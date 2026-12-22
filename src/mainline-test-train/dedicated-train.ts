@@ -10,16 +10,16 @@ export function isDedicatedTrain(repositoryPath: string, baseRef: string): boole
 	);
 }
 
-/** 只前移已核验的公开引用，不触碰主工作树。刷新故障不改写已完成的测试结论。 */
+/** 只前移已核验的远端引用，不触碰主工作树。刷新故障不改写已完成的测试结论。 */
 export async function refreshAfterTrain(
 	repositoryPath: string,
 	baseRef: string,
 ): Promise<{ message: string; blocked: boolean } | null> {
 	try {
 		const ref = await publicMainRef(repositoryPath, baseRef);
-		if (!ref) return { message: "未启用 Public-first，仅读取本地主线", blocked: false };
-		return (await fetchPublicMain(repositoryPath, ref)) ? null : { message: "公开主线刷新失败或超时", blocked: true };
+		if (!ref) return { message: "未启用 Remote-first，仅读取本地主线", blocked: false };
+		return (await fetchPublicMain(repositoryPath, ref)) ? null : { message: "远端主线刷新失败或超时", blocked: true };
 	} catch (error) {
-		return { message: error instanceof Error ? error.message : "无法核验公开主线", blocked: true };
+		return { message: error instanceof Error ? error.message : "无法核验远端主线", blocked: true };
 	}
 }

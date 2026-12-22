@@ -85,8 +85,8 @@ recheck 的退出码 0 表示当前检查严格通过或条件预览成立，须
 2. 在洁净候选和固定基线上用 `node --import tsx scripts/run-handback-assessment.ts plan train <operationId>` 或同入口的 `plan candidate <operationId>` 生成唯一的 validationPlan。train 要求在线列车建议并只跑完整补验。candidate 在内联全量路由上执行完整分段，Web 的已审查断言失败后继续采齐根测试。两者并存时计划声明两项能力，列车门禁仍须成立。正式入口依赖绑定会话的 KANBAN_TASK_ID。预检 Node 与绑定 CLI 可使用不同路径，两个进程的 Node 版本及模块 ABI 必须一致，环境不匹配时拒绝沿用。操作须使用同一任务、操作号、运行时、原始命令及专用覆盖 handback-assessment，不得折入普通成功账本。用户明确要求严格全量或高风险语义冲突时不可选此路径。
 3. my-ai-setup 负责固定原计划、命令及日志摘要，保留非零、检查进程组、跨操作失败史和授权。操作目录与下节相同。执行器使用计划中的 execute 命令，末行的 digest 指向工作树 git-dir 下的 handback-assessments 原件。纯中断可重试。已出现质量失败后，只有已登记的同一操作可追加一次 `complete <digest>`，补证命令和补证文件分别核对，原退出码保持不变。最终复核因超时或进程信号中断且已有真实失败时，仍需核实原候选和原计划，最多一次补证。列车已有中断且无可靠决定时暂停条件采纳。复用或派修必须符合既有授权，不能靠自行填写跟踪卡号放行。
 4. 执行器登记 failureAssessments 和活动上下文。上下文字段为 schemaVersion=1、operationId、taskId、base、candidate、tree、planSha256、commandId、commandSha256 和 digest。执行 `cross-device-sync handback-validation --failure-context <操作号>/<上下文摘要>`。项目侧按操作目录读原件，核实首次索引、冻结计划、命令、日志、补证、卡片及在线列车，再独立重算结论。返回 handbackAssessment 和其紧凑 JSON 的 assessmentSha256。只有 passed 或 conditional_acceptance 可继续。文件按原始字节取摘要。决定文件须使用返回字段的原有顺序，以紧凑 UTF-8 JSON 保存，不追加换行。重新排列上下文字段也会改变原件身份。
-5. Public-first 交回时，执行器把同一判定按摘要登记为 `<摘要>.decision.json`，临发布再查，向原 publish 增加 `--handback-assessment <操作号>/<上下文摘要>/<判定摘要>`。此参数与下节 --task-validation 互斥。锁外重做影响分析和日志校验，确认后锁内重读在线列车建议、任务与跟踪卡、环境和撤销。失去当前指针、原件缺失、同摘要的 .revoked 标记、超时、基线抢先或用户改口均停止。已实际合入的提交只对账。公开历史、敏感信息、授权、确认及 CAS 继续独立生效。
-6. 本地落地额外要求绑定 CLI 声明 localFailureRecheck。锁外同样重算计划、登记决定。本地判定摘要绑定已核实的日志文件身份，有列车建议时还绑定私仓建议、绿水位与证明引用。锁内通过只读查询核对同一私仓的引用，不下载对象。执行器在持有本地落地锁且已登记 landingIntent 后，以原 --failure-context 增加 --locked。此时只按原件重新判定，核对本地 main、候选、落地意图、原决定、在线建议、授权边界、跟踪与时限。五秒内未完成则停止，不在锁内重跑测试或重新规划。Public-first 模式拒绝这个入口。
+5. Remote-first 交回时，执行器把同一判定按摘要登记为 `<摘要>.decision.json`，临发布再查，向原 publish 增加 `--handback-assessment <操作号>/<上下文摘要>/<判定摘要>`。此参数与下节 --task-validation 互斥。锁外重做影响分析和日志校验，确认后锁内重读在线列车建议、任务与跟踪卡、环境和撤销。失去当前指针、原件缺失、同摘要的 .revoked 标记、超时、基线抢先或用户改口均停止。已实际合入的提交只对账。待推送历史、敏感信息、授权、确认及 CAS 继续独立生效。
+6. 本地落地额外要求绑定 CLI 声明 localFailureRecheck。锁外同样重算计划、登记决定。本地判定摘要绑定已核实的日志文件身份，有列车建议时还绑定私仓建议、绿水位与证明引用。锁内通过只读查询核对同一私仓的引用，不下载对象。执行器在持有本地落地锁且已登记 landingIntent 后，以原 --failure-context 增加 --locked。此时只按原件重新判定，核对本地 main、候选、落地意图、原决定、在线建议、授权边界、跟踪与时限。五秒内未完成则停止，不在锁内重跑测试或重新规划。Remote-first 模式拒绝这个入口。
 
 列车恢复、心跳变化和日常水位更新本身不会作废候选已跑的完整分段。仍须匹配原计划与当前影响集。列车建议被更新绿证取代、出现新失败、完整性异常或原决定撤销时不能继续使用原决定。任务资格沿用只适用于严格成功，失败例外不跨基线或候选迁移。
 
@@ -94,7 +94,7 @@ recheck 的退出码 0 表示当前检查严格通过或条件预览成立，须
 
 ## 任务验证资格与主线前进
 
-Public-first 的新计划单独协商 `task_validation_reuse_v1`。只处理严格成功和首次验证范围。它不包含两项失败例外。没有协商的调用继续使用上面的 v1，已进入 v2 的操作不得因缺证、执行失败或未知能力改用 v1。未通过执行器联合验收前不在已安装技能启用。
+Remote-first 的新计划单独协商 `task_validation_reuse_v1`。只处理严格成功和首次验证范围。它不包含两项失败例外。没有协商的调用继续使用上面的 v1，已进入 v2 的操作不得因缺证、执行失败或未知能力改用 v1。未通过执行器联合验收前不在已安装技能启用。
 
 | 依据 | 当前计划 |
 | --- | --- |
@@ -113,6 +113,6 @@ Public-first 的新计划单独协商 `task_validation_reuse_v1`。只处理严�
 3. 上下文为严格 JSON。必填字段为 `schemaVersion=1`、`capability=task_validation_reuse_v1`、`operationId`、`taskId`、`base`、`candidate`、`tree`、`history`。三个 Git 标识使用完整 SHA。history 只有 clear 进入规划，failed、interrupted、unknown、revoked 须先处理。可选 `review={candidate,reason}` 只传主 Agent 采纳的本候选具体前置理由，最长 500 字，不传原报告。只吸收的操作不适用。
 4. 规划器加 `--base-ref main --handback-context <操作号>/<摘要>`。成功后唯一可执行文档仍为 validationPlan，保留 candidateBinding、commands，版本为 2，必需能力为上述单项。validationScope 指当前应执行 full 或 affected，postHandback 指明列车分工，taskValidation 单列历史适用性。**执行器须执行当前计划并核实覆盖，即使历史适用性是 reuse。** 禁止将历史 coverage 并入当前树，禁止仅因主线前进中止重型命令。
 5. 保留原全量计划的原始字节为 `<原计划摘要>.plan.json`。跨操作沿用时传 `priorFull={operationId,planSha256,records:[{commandId,sha256}]}`，按原命令顺序指向原操作 `commands/<commandId>/current-tree-validation.json` 与对应 command.json。仅接受本仓标准完整检查命令和真实零退出。新候选须有已核实的 `integration={reviewedTree,tests}`，绑定本轮整合树，tests 为需要追加的仓内根或 Web 单测路径，无需追加时为空数组。同一候选原地恢复无需再次整合。发生吸收时父链只允许逐轮主线在前、上一候选在后的合并，补丁标识或干净合并本身不足。
-6. 执行器在验证前与临交回调用绑定 CLI 的 `cross-device-sync handback-validation --context <操作号>/<摘要>`，比对返回的 taskValidation 与计划，记录 assessmentSha256。实际公开交回还须向原 `sync-task publish` 传 `--task-validation <操作号>/<摘要>/<assessmentSha256>`。CLI 在锁外核对提交链，确认后锁内复核区间、环境、原件和撤销。远端已包含候选时仅核实原交回事实，无需复活旧资格。此参数只增加拒绝条件，不替代当前验证、授权、用户改口、敏感信息、目标身份、远端 CAS 或确认。授权变化由执行器在等待期间同步使活动上下文失效。旧端不得省略该参数继续 v2。
+6. 执行器在验证前与临交回调用绑定 CLI 的 `cross-device-sync handback-validation --context <操作号>/<摘要>`，比对返回的 taskValidation 与计划，记录 assessmentSha256。实际远端交回还须向原 `sync-task publish` 传 `--task-validation <操作号>/<摘要>/<assessmentSha256>`。CLI 在锁外核对提交链，确认后锁内复核区间、环境、原件和撤销。远端已包含候选时仅核实原交回事实，无需复活旧资格。此参数只增加拒绝条件，不替代当前验证、授权、用户改口、敏感信息、目标身份、远端 CAS 或确认。授权变化由执行器在等待期间同步使活动上下文失效。旧端不得省略该参数继续 v2。
 
 本协议的输出不能处理旧非零或签发条件交回、主线绿水位、部署凭证。失败证据继续使用独立的采证、补证和撤销协议。双来源失败必须分别核实，任何一项缺失都不能靠任务资格补齐。

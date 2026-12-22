@@ -262,7 +262,7 @@ async function captureCandidateSnapshot(
 		? runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `${publicRef}^{commit}`])
 		: (runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`]) ??
 			runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`]));
-	if (publicRef && !fixedBaseCommitSha) throw new Error("缺少 origin/main 的已核验缓存，请先刷新公开基线。");
+	if (publicRef && !fixedBaseCommitSha) throw new Error("缺少 origin/main 的已核验缓存，请先刷新远端基线。");
 	const candidateHeadSha = runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", "HEAD^{commit}"]);
 	const candidateTreeOid = runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", "HEAD^{tree}"]);
 	const { dirtyEntries, dirtyPaths } = probeWorktreeDirtyStatusStrict(repoRoot);

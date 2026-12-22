@@ -669,7 +669,7 @@ process.stdout.write(receipt);
 							stderrContent: "",
 						});
 						expect((await observe()).recoveryEvidenceReady).toBe(false);
-						// 公开落地重写了 SHA，列车仍可按相同 Web 指纹明确采用同仓的修复收据。
+						// 远端交回重写了 SHA，列车仍可按相同 Web 指纹明确采用同仓的修复收据。
 						const rewritten = repository
 							.runGit(["commit-tree", webGreen.treeOid, "-m", "同树重写"])
 							.stdout.trim();

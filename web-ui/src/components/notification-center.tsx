@@ -5,7 +5,7 @@
 // 走「全部历史」弹窗（NotificationLogDialog），那里才有时间流 / 按 task 分组的排列 toggle。
 //
 // 与 OS 系统通知并行：OS 横幅一点即消失、不留历史；这里持久化、可回看、可管理。
-// 普通通知由 App.tsx 经 useNotificationCenter 下传。公开推送按项目取待确认明细，已读与清空均不影响它。
+// 普通通知由 App.tsx 经 useNotificationCenter 下传。远端推送按项目取待确认明细，已读与清空均不影响它。
 import * as RadixPopover from "@radix-ui/react-popover";
 import { Bell, CheckCheck } from "lucide-react";
 import { useRef, useState } from "react";
@@ -135,7 +135,7 @@ export function NotificationCenter({
 						</div>
 						{(requests.length > 0 || unavailable.length > 0) && (
 							<section
-								aria-label="待确认公开推送"
+								aria-label="待确认远端推送"
 								className="mt-1 max-h-[30dvh] shrink-0 space-y-2 overflow-y-auto"
 							>
 								{requests.map((request) => (
@@ -150,7 +150,7 @@ export function NotificationCenter({
 								))}
 								{unavailable.length > 0 && (
 									<Button variant="ghost" fill onClick={retry}>
-										待确认公开推送读取失败，重试
+										待确认远端推送读取失败，重试
 									</Button>
 								)}
 							</section>

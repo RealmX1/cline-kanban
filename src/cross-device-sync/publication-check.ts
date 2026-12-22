@@ -60,7 +60,7 @@ const homePath = /(?:\/Users\/|\/home\/|[a-z]:[\\/]Users[\\/])[^/\\\s]+/i;
 // Tier A（高危确定性秘密）：修改文件后绝不做基线逐行豁免。
 const privateKeyOrTokenPrefix =
 	/-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA|xox[baprs]-)[a-z\d_-]{12,}/i;
-// Tier B（启发式规则）：命中处附近内容与固定公开基线同路径、同模式文件完全一致且次数不增时才可复用，本机路径只比对命中行。跨行匹配绝不复用。
+// Tier B（启发式规则）：命中处附近内容与固定远端基线同路径、同模式文件完全一致且次数不增时才可复用，本机路径只比对命中行。跨行匹配绝不复用。
 // 拆分为独立正则分别扫描，避免组合正则（|）的 matchAll 消费重叠掩盖紧邻的跨行凭据。
 const credentialAssignment =
 	/\b(?:password|passwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token|token)["']?\s*(?:[:=]\s*["'][^\s"'$]{4,}|=\s*[a-z\d+/_-]{8,}|:\s*(?=[a-z\d+/_-]*[\d+/-])[a-z\d+/_-]{8,})/i;
@@ -297,7 +297,7 @@ function formatSafeDiagnosticSuffix(diagnostics: readonly PublicationCheckDiagno
 async function inspectGit(repoPath: string, args: string[], env: NodeJS.ProcessEnv = inspectGitEnv()) {
 	const result = await runGit(repoPath, args, { env, trimStdout: false });
 	if (!result.ok || result.stdout.includes("\uFFFD")) {
-		throw new PublicationCheckError("无法完整读取公开候选，已停止发布。", [
+		throw new PublicationCheckError("无法完整读取待推送候选，已停止发布。", [
 			{ field: "repository", ruleId: "unreadable_candidate" },
 		]);
 	}
@@ -329,7 +329,7 @@ async function readBlobTextOrThrow(options: {
 	return result.stdout;
 }
 
-// 只承认固定公开基线中同路径、同模式的普通文件。侧父或本机跟踪引用不能作为公开证明。
+// 只承认固定远端基线中同路径、同模式的普通文件。侧父或本机跟踪引用不能作为远端接收证明。
 async function publicBlob(repoPath: string, base: string, path: string, mode: string) {
 	if (mode !== "100644" && mode !== "100755") return null;
 	const entry = await inspectGit(repoPath, ["ls-tree", "--full-tree", "-z", base, "--", `:(literal)${path}`]);
@@ -515,7 +515,7 @@ async function inspectDiffPath(options: {
 	const isInternalPath = internalPath.test(path);
 	const pathRule = findFirstMetadataOrPathRule(path, secrets);
 	if (!isInternalPath && !pathRule) return;
-	// 删除不会公开新内容。未公开提交里新增后再删的路径，会在新增它的那笔提交上拦下。
+	// 删除不会引入新内容。未推送提交里新增后再删的路径，会在新增它的那笔提交上拦下。
 	if (isDeleted) return;
 	const existedOnBase = base !== null && (await publicPathExists(repoPath, base, path));
 	if (isInternalPath) {
@@ -574,12 +574,12 @@ export async function inspectPublication(repoPath: string, base: string, candida
 		for (const field of ["author", "committer"]) {
 			const line = headers.split("\n").find((row) => row.startsWith(`${field} `));
 			if (!line || !publicCommitIdentityHeader.test(line)) {
-				throw new PublicationCheckError(`提交 ${commit} 的作者或提交者身份未经公开确认。`, [
+				throw new PublicationCheckError(`提交 ${commit} 的作者或提交者身份不符合推送要求。`, [
 					{ commit, field: "commit_metadata", ruleId: "author_or_committer_identity", preexistingOnBase: false },
 				]);
 			}
 		}
-		// 手动合并可能把公开主线放在第二父。以公开父比较，未公开的父会被逐一审查。
+		// 手动合并可能把远端主线放在第二父。以远端主线的父提交为比较基准，未推送的父提交会被逐一审查。
 		const parents = Array.from(headers.matchAll(/^parent ([0-9a-f]+)$/gm), (match) => match[1]);
 		const comparisonParent = parents.find((parent) => parent && !unpublished.has(parent)) ?? parents[0];
 		const entries = (
@@ -657,7 +657,7 @@ export async function inspectStagedPublication(
 		const identResult = await runGit(repoPath, ["var", identVar], { env: identityEnv });
 		const ident = identResult.ok ? identResult.stdout.trim() : "";
 		if (!ident || !publicCommitIdentityHeader.test(ident)) {
-			throw new PublicationCheckError("当前提交的作者或提交者身份未经公开确认，已停止提交。", [
+			throw new PublicationCheckError("当前提交的作者或提交者身份不符合推送要求，已停止提交。", [
 				{ field: "author_config", ruleId: "author_or_committer_identity", preexistingOnBase: false },
 			]);
 		}
@@ -726,7 +726,7 @@ export async function inspectStagedPublication(
 	return { enabled: true, checkedFiles, base };
 }
 
-/** 离线只读自检：使用本机缓存的固定公开基线扫描未公开提交链（可选同时校验暂存区）；缺缓存基线时 fail-closed。 */
+/** 离线只读自检：使用本机缓存的固定远端基线扫描未推送提交链（可选同时校验暂存区）；缺缓存基线时 fail-closed。 */
 export async function inspectLocalPublicationCandidate(
 	repoPath: string,
 	options?: { includeStaged?: boolean },
@@ -741,7 +741,7 @@ export async function inspectLocalPublicationCandidate(
 	const base = await readRefOidOffline(repoPath, ref);
 	if (!base) {
 		throw new PublicationCheckError(
-			"本地尚无固定公开基线缓存，无法离线核对未公开提交链，请先联网刷新或执行 prepare。",
+			"本地尚无固定远端基线缓存，无法离线核对未推送提交链，请先联网刷新或执行 prepare。",
 			[{ field: "repository", ruleId: "unreadable_candidate" }],
 		);
 	}

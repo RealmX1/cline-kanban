@@ -126,11 +126,11 @@ export async function resolveToolCallGateHookDenialJson(input: ToolCallGateHookI
 	}
 }
 
-/** 公开交回在主线锁里做这次检查，不能让别的卡等：两秒内没查完就放行，并留下一条裁决记录。 */
+/** 远端交回在主线锁里做这次检查，不能让别的卡等：两秒内没查完就放行，并留下一条裁决记录。 */
 const PUBLICATION_CHECK_TIME_LIMIT_MS = 2_000;
 
 /**
- * 公开交回命令自己做的同一道检查。hook 只看得见 agent 直接敲的命令；
+ * 远端交回命令自己做的同一道检查。hook 只看得见 agent 直接敲的命令；
  * 经脚本或技能执行入口发起的交回不过 hook，要靠这里。
  * 返回拒绝的话（与 hook 给的是同一段），或 null 放行。超时放行；登记过依据但查不出依据有没有变的照常拒绝。
  */

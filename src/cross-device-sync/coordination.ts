@@ -9,7 +9,7 @@
 //
 // 每次写入都是对单个 ref 的 compare-and-swap（`--force-with-lease=<ref>:<预期旧值>`），并只做单调推进；
 // 推送前一律经私有可见性门禁（fail-closed）。协调远端未配置、不可达或门禁拒绝时，结果是「未知」，调用方据此保守处理。
-// 绿水位只发布已进入公开远端 base 的提交：私有仓不能成为第二个代码发布来源。
+// 绿水位只发布已进入主线远端 base 的提交：协调仓不能成为第二个代码发布来源。
 
 import { isAbsolute } from "node:path";
 import { z } from "zod";
@@ -114,14 +114,14 @@ export async function coordinationEndpoint(repoPath: string, candidate?: string)
 	) {
 		throw new CoordinationUnavailableError(
 			"visibility_refused",
-			"协调仓全部读写地址须指向同一 GitHub 仓或同一本机路径，并与公开远端分离",
+			"协调仓全部读写地址须指向同一 GitHub 仓或同一本机路径，并与主线远端分离",
 		);
 	}
 	const publicUrls = (
 		await Promise.all([false, true].map((push) => readRemoteUrls(repoPath, config.publicRemote, push)))
 	).flat();
 	if (publicUrls.some((url) => url && matches(url))) {
-		throw new CoordinationUnavailableError("visibility_refused", "协调仓不得使用公开仓的地址");
+		throw new CoordinationUnavailableError("visibility_refused", "协调仓不得使用主线仓的地址");
 	}
 	// 以下操作只使用已固定的实际地址，防止并发修改 remote.<name> 指向另一仓。
 	const rules = await runGit(repoPath, ["config", "--null", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], {
@@ -336,7 +336,7 @@ async function publishMonotonicCommitRef(input: {
 	}
 }
 
-/** 本机记录的公开远端 base（上次 fetch 或推送后的 remote-tracking 值）。 */
+/** 本机记录的主线远端 base（上次 fetch 或推送后的 remote-tracking 值）。 */
 async function readPublicBaseOid(repoPath: string, baseRef: string): Promise<string | null> {
 	try {
 		const ref = await publicMainRef(repoPath, baseRef);
@@ -348,7 +348,7 @@ async function readPublicBaseOid(repoPath: string, baseRef: string): Promise<str
 	}
 }
 
-/** 提交是否已进入公开远端的 base（以本机 remote-tracking 为准）。 */
+/** 提交是否已进入主线远端的 base（以本机 remote-tracking 为准）。 */
 export async function isCommitInPublicBase(repoPath: string, baseRef: string, commitOid: string): Promise<boolean> {
 	const publicBaseOid = await readPublicBaseOid(repoPath, baseRef);
 	return (
@@ -357,7 +357,7 @@ export async function isCommitInPublicBase(repoPath: string, baseRef: string, co
 	);
 }
 
-/** 推进某平台绿水位。提交尚未进入公开远端 base 时不发布（返回 not_in_public_base，之后由定时补推）。 */
+/** 推进某平台绿水位。提交尚未进入主线远端 base 时不发布（返回 not_in_public_base，之后由定时补推）。 */
 export async function publishGreenWatermark(input: {
 	repoPath: string;
 	baseRef: string;

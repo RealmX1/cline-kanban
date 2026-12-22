@@ -231,7 +231,7 @@ describe("固定候选对照", () => {
 		expect(compare(local, red)).toBe("diverged");
 		expect(observation.safeParse({ ...red, policyViolation: false }).success).toBe(false);
 	});
-	it("只交付已检查的未公开提交，拒绝篡改、脏树和中间提交含私有材料", async () => {
+	it("只交付已检查的未推送提交，拒绝篡改、脏树和中间提交含私有材料", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture({ fixtureRootDirectoryNamePrefix: "compare-candidate" });
 		try {
 			const git = fixture.createNonBareRepository({ repositoryDirectoryName: "seed" });

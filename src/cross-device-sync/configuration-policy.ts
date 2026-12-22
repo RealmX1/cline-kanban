@@ -48,7 +48,7 @@ export async function configValues(repo: string, key: string, local = false) {
 	return result.stdout.slice(0, -1).split("\0");
 }
 
-// 适用性随代码交付，不能依赖待补的私仓配置本身。其他公开仓不会自动参加试点。
+// 适用性随代码交付，不能依赖待补的私仓配置本身。其他仓库不会自动参加试点。
 export async function isCoordinationPilot(repo: string) {
 	const ref = await publicMainRef(repo);
 	if (!ref) return false;

@@ -1,7 +1,7 @@
 // 跨设备 git 同步的按仓库配置：全部取自目标仓库的 git config，runtime 与 base-branch-sync skill 的 bash 脚本读同一份。
 //
 // 键（均在 `kanban.crossDeviceSync.*` 下，未设置时取默认）：
-// - `publicRemote`：发布 main 的公开远端，默认 `origin`。main 的权威在这里。
+// - `publicRemote`：主线远端，默认 `origin`。main 的权威在这里。
 // - `coordinationRemote`：私有伴生仓远端名；未设置表示没有协调远端，协调数据一律按「未知」处理。
 // - `autoRefresh`：`false` 时关闭 runtime 对该仓库的自动 ff-only 拉取（定时拉取与新建任务工作树前的拉取）；默认开启。
 // - `publishBaseOnLanding`：`true` 时 skill 的 Tier 1 落地先条件推送 publicRemote（见 skill 侧脚本）；runtime 只读展示。

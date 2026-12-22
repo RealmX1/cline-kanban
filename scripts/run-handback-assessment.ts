@@ -288,7 +288,7 @@ async function main([mode, source, ...args]: string[]) {
 	}
 }
 
-// 只在固定基线往后的单链上二分。允许末端的 Public-first 整合提交，拒绝把分叉历史拉平归因。
+// 只在固定基线往后的单链上二分。允许末端的 Remote-first 整合提交，拒绝把分叉历史拉平归因。
 export function regressionPath(base: string, head: string, history: string) {
 	const commits: string[] = [];
 	let previous = base;
