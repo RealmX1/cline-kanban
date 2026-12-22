@@ -15,6 +15,8 @@ import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { backlogTaskStartReadinessFingerprint } from "./backlog-task-start-readiness-evidence";
 
 const requestOriginEvidenceSchema = z.object({
+	// 角色首启的原始操作号只用于补证。恢复器不能凭记下的操作号获得新一次启动资格。
+	verifiedChairOperation: z.string().min(1).optional(),
 	decodedCliActorClaimsRequestHeader: z.discriminatedUnion("cliActorClaimsRequestHeaderStatus", [
 		z.object({ cliActorClaimsRequestHeaderStatus: z.literal("absent") }),
 		z.object({ cliActorClaimsRequestHeaderStatus: z.literal("present_but_malformed") }),

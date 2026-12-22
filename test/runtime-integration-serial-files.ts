@@ -25,6 +25,7 @@ export const RUNTIME_INTEGRATION_SERIAL_FILES: readonly string[] = [
 	"test/integration/agent-session-pty-host-runtime-facade-fallback-to-in-process-pty-when-current-generation-host-cannot-start.integration.test.ts",
 	"test/integration/automatic-agent-failure-continuation-packaged-runtime.integration.test.ts",
 	"test/integration/backlog-task-start-readiness-real-browser.integration.test.ts",
+	"test/integration/chief-trial-real-browser.integration.test.ts",
 	"test/integration/cli-async-command-error-propagation-packaged.integration.test.ts",
 	"test/integration/cline-agent-retirement-packaged-runtime.integration.test.ts",
 	"test/integration/codex-automatic-failure-continuation-real-native.integration.test.ts",

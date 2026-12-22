@@ -14,7 +14,12 @@ import {
 	type BrowserRecord,
 	collectBrowserRecord,
 } from "../user-intent-records/browser-records";
-import { answerCurrentDecision, loadDecisionLedger, proposeDecision } from "../user-intent-records/decision-ledger";
+import {
+	answerCurrentDecision,
+	loadDecisionLedger,
+	parseDecisionReference,
+	proposeDecision,
+} from "../user-intent-records/decision-ledger";
 import { containsQuotaPercentage, talksAboutQuotaRemainingStatus } from "../user-intent-records/quota-status-talk";
 import {
 	createRecordsStorage,
@@ -50,15 +55,65 @@ export function safeForPreview(text: string) {
 }
 
 export type { ChairReceipt, ChairRequest, LocalPort, Reading } from "../chair/protocol";
+export async function trialStorage(root: string, instanceId: string, intentRoot: string, readOnly: boolean) {
+	if (!instanceId.trim() || !intentRoot.trim()) throw new Error("缺少原话归属");
+	const storage = createRecordsStorage(intentRoot);
+	const records = await conversationStorage(root, instanceId, false, intentRoot, readOnly);
+	return {
+		...records,
+		async current(reference: string) {
+			const ref = parseDecisionReference(reference);
+			if (!ref) return null;
+			const index = await loadUtteranceIndex(storage);
+			const ledger = await loadDecisionLedger(storage, index.utterances);
+			if (index.unreadableLineCount || ledger.skippedChangeRecordCount) throw new Error("依据记录不完整");
+			const view = answerCurrentDecision(ledger, ref.decisionId);
+			if (
+				!view ||
+				view.decision.withdrawal ||
+				view.current.reference !== reference ||
+				view.current.status !== "有效" ||
+				!safeForPreview(view.current.content)
+			)
+				return null;
+			return view.current.content;
+		},
+		async typed(message: Exchange) {
+			if (message.composed || !message.draftHistory || !message.browserSessionId || !safeForPreview(message.text))
+				return false;
+			const index = await loadUtteranceIndex(storage);
+			if (index.unreadableLineCount) throw new Error("原话记录不完整");
+			const expected = `${sha256Hex(JSON.stringify([instanceId, message.inputId]))}/1`;
+			return index.utterances.some(
+				(u) =>
+					u.device === instanceId &&
+					u.agent === "browser" &&
+					u.nativeSessionId === sha256Hex(JSON.stringify([instanceId, message.browserSessionId])) &&
+					u.messageId === expected &&
+					!u.spans.length &&
+					u.text === message.text,
+			);
+		},
+	};
+}
 export async function previewStorage(
 	root: string,
 	instanceId = "preview",
 	seedExample = true,
 	intentRoot = join(root, "intent"),
 ) {
+	return conversationStorage(root, instanceId, seedExample, intentRoot, false);
+}
+async function conversationStorage(
+	root: string,
+	instanceId: string,
+	seedExample: boolean,
+	intentRoot: string,
+	readOnly: boolean,
+) {
 	const path = join(root, "conversation.json");
 	const storage = createRecordsStorage(intentRoot);
-	await ensureRecordsRoot(storage);
+	if (!readOnly) await ensureRecordsRoot(storage);
 	const collect = (record: BrowserRecord) =>
 		collectBrowserRecord(storage, record, {
 			actor: "verified_browser",
@@ -112,10 +167,14 @@ export async function previewStorage(
 			});
 	}
 	const state = conversationSchema.parse(data ?? { v: CHIEF_CONVERSATION_SCHEMA_VERSION, cursor: 0, messages: [] });
-	const save = (next: Conversation) => writeJsonFileAtomic(path, next);
-	if (!data) await save(state);
+	const save = async (next: Conversation) => {
+		if (readOnly) throw new Error("只读模式");
+		await writeJsonFileAtomic(path, next);
+	};
+	if (!data && !readOnly) await save(state);
 	const board: BoardPort = {
 		async record(m) {
+			if (readOnly || m.program) throw new Error("仅收录本人对话");
 			await collect({
 				v: BROWSER_UTTERANCE_SCHEMA_VERSION,
 				instanceId,
@@ -187,6 +246,8 @@ export async function previewStorage(
 }
 
 export interface BoardPort {
+	onRoute?: (message: Exchange, discussion: string, signal: AbortSignal) => Promise<string | undefined>;
+	readOnly?: boolean;
 	recoverInputs?: (messages: Exchange[]) => Promise<void>;
 	reserveInput?: (message: Exchange) => Promise<void>;
 	opening: (messages: Exchange[]) => Promise<Opening>;

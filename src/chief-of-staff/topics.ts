@@ -81,6 +81,7 @@ export type Choice = z.infer<typeof choice>;
 export function routeRequest(messages: Exchange[], text: string) {
 	const active = openTopics(messages);
 	const recent = messages
+		.filter((m) => !m.program)
 		.slice(-8)
 		.map((m) => ({ topic: m.topic?.id ?? "main", text: m.text.slice(0, 200), reply: m.reply?.slice(0, 160) }));
 	return JSON.stringify({ topics: Array.from(active.values(), ({ id, label }) => ({ id, label })), recent, text });
@@ -99,6 +100,7 @@ export function selectTopic(messages: Exchange[], input: Exchange, decision?: Ch
 	const prior = messages.at(-1);
 	const correction =
 		decision.correctPrevious &&
+		!prior?.program &&
 		prior?.inputStatus === "completed" &&
 		prior.topic?.id !== decision.id &&
 		(!prior.topic || active.has(prior.topic.id))

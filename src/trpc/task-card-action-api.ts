@@ -206,6 +206,12 @@ export interface CreateTaskCardActionApiDependencies {
 	listTaskSessionSummariesLiveInRuntimeProcessMemory?: (workspaceId: string) => RuntimeTaskSessionSummary[];
 	// runtime 级单例（不能每个请求新建，否则串不住）。
 	taskCardActionPerTaskCommandSerializer: TaskCardActionPerTaskCommandSerializer;
+	assertTrialStart?: (
+		workspaceId: string,
+		taskId: string,
+		operationId?: string,
+		card?: RuntimeBoardCard,
+	) => { previousStart?: string } | undefined;
 	// 永久删除丢弃排队 prompt 之后，让出队引擎刷新缓存并重发投影。
 	onQueuedTaskPromptDeliveriesDiscardedForPermanentlyDeletedTaskCards?: (
 		workspaceId: string,
@@ -1489,6 +1495,18 @@ export function createTaskCardActionApi(
 				const initialCard = initialState.board.columns
 					.flatMap((column) => column.cards)
 					.find((card) => card.id === input.taskId);
+				// 同一把按卡锁覆盖普通开始、后台恢复和绑定。不得沿用进锁前的受管状态。
+				const assertTrial = (card: RuntimeBoardCard | undefined) =>
+					deps.assertTrialStart?.(
+						workspaceScope.workspaceId,
+						input.taskId,
+						kanbanRequestOriginActorEvidence?.verifiedChairOperation,
+						card,
+					);
+				const trialStart = assertTrial(initialCard);
+				const chairOperation = trialStart ? kanbanRequestOriginActorEvidence?.verifiedChairOperation : undefined;
+				if (chairOperation && (!beforeAgentProcessLaunch || input.resumeBacklogTaskStartReadinessOperationId))
+					throw new TRPCError({ code: "FORBIDDEN", message: "首启需要当任主持者重新核实。" });
 				if (
 					initialCard?.independentTaskCreationProvenance &&
 					!initialState.sessions[resolveMainTaskConversationSessionId(initialCard)]?.startedAt
@@ -1518,6 +1536,22 @@ export function createTaskCardActionApi(
 					workspaceScope.workspacePath,
 					input.expectedTaskIncarnationCreatedAtEpochMs,
 				);
+				const retryTrialStart = !!(
+					trialStart?.previousStart &&
+					readinessOperation &&
+					readinessOperation.acceptedRequestOriginEvidence.verifiedChairOperation === trialStart.previousStart &&
+					readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs === null &&
+					!readinessOperation.agentProcessLaunchConfirmedAtEpochMs &&
+					!readinessOperation.launchingSessionSnapshot &&
+					!["stopped", "started", "launching"].includes(readinessOperation.review.phase) &&
+					["backlog", "in_progress"].includes(initialFound.boardColumnId)
+				);
+				if (
+					chairOperation &&
+					!retryTrialStart &&
+					(initialFound.boardColumnId !== "backlog" || readinessOperation?.startRequested)
+				)
+					throw new TRPCError({ code: "CONFLICT", message: "原卡已离开待办或曾请求启动，需核实。" });
 				const publishStartOperationReview = (
 					card: RuntimeBoardCard,
 					operation: BacklogTaskStartReadinessOperation,
@@ -1542,7 +1576,8 @@ export function createTaskCardActionApi(
 				});
 				if (
 					input.resumeBacklogTaskStartReadinessOperationId &&
-					(!readinessOperation?.startRequested ||
+					(readinessOperation?.acceptedRequestOriginEvidence.verifiedChairOperation ||
+						!readinessOperation?.startRequested ||
 						readinessOperation.review.operationId !== input.resumeBacklogTaskStartReadinessOperationId)
 				)
 					return await respondWithoutStarting();
@@ -1673,7 +1708,11 @@ export function createTaskCardActionApi(
 						card: initialFound.taskCard,
 						board: initialState.board,
 						request: input,
-						evidence: kanbanRequestOriginActorEvidence,
+						evidence:
+							!trialStart && kanbanRequestOriginActorEvidence?.verifiedChairOperation
+								? { ...kanbanRequestOriginActorEvidence, verifiedChairOperation: undefined }
+								: kanbanRequestOriginActorEvidence,
+						retryTrialStart,
 						startRequested: true,
 						taskEditorCreationStartAcceptedAtEpochMs,
 						authorizeUnshelvingForExplicitBacklogStart:
@@ -1684,6 +1723,7 @@ export function createTaskCardActionApi(
 							publishBacklogTaskStartReadinessReview(workspaceScope, initialFound.taskCard, review),
 					});
 					readinessOperation = prepared.record;
+					assertTrial(initialFound.taskCard);
 					if (!prepared.canStart) return await respondWithoutStarting();
 				}
 				const revalidateReadiness = async (
@@ -1735,6 +1775,15 @@ export function createTaskCardActionApi(
 								readinessWorktree?.ok ? readinessWorktree.path : undefined,
 							)
 						: null;
+					assertTrial(found.taskCard);
+					if (
+						chairOperation &&
+						((found.boardColumnId !== "backlog" &&
+							!(retryTrialStart && found.boardColumnId === initialFound.boardColumnId)) ||
+							report?.decision.remainingWorkRevision ||
+							found.taskCard.backlogTaskStartReadinessExecutionRevision)
+					)
+						throw new TRPCError({ code: "CONFLICT", message: "试用卡需复核或修订，原题未更改。" });
 					if (readinessOperation && readinessWorktree?.ok) {
 						const revision = report?.decision.remainingWorkRevision;
 						if (report && revision && !isBacklogTaskReadinessRevisionFromReport(found.taskCard, report)) {
@@ -2030,6 +2079,7 @@ export function createTaskCardActionApi(
 										latestCardBeforeSpawn.boardColumnId,
 									);
 									assertBacklogTaskStartNotStoppedAtLaunchBoundary(readinessOperation);
+									assertTrial(latestCardBeforeSpawn.taskCard);
 								} catch (error) {
 									clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
 									try {

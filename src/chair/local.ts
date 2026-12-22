@@ -109,6 +109,33 @@ const journal = z.object({
 type Journal = z.infer<typeof journal>;
 type Work = z.infer<typeof work>;
 
+function unchanged(text: string) {
+	return /^(?:(?:之前|先前)?(?:所有|全部)?(?:待核实的)?(?:原|原来|当前|这张卡的)?要求)?(?:都|全部)?不变[。！!]?$/u.test(
+		text.trim(),
+	);
+}
+function settlePrior(s: Journal, reply: Journal["inputs"][number], all: boolean, replyTo?: string) {
+	const ref = parseDecisionReference(reply.expected ?? "");
+	if (!ref) return false;
+	const pending = s.inputs.filter(
+		(i) =>
+			i !== reply &&
+			i.received <= reply.received &&
+			i.expected &&
+			["pending", "clarify"].includes(i.result) &&
+			parseDecisionReference(i.expected)?.decisionId === ref.decisionId,
+	);
+	if (!pending.length) return true;
+	// 明确回复只处理所指的那一条。旧引用已处理时，即使同一决定下只剩一条，也不能猜是它。
+	const selected = !all && replyTo ? pending.filter((i) => i.id === replyTo) : pending;
+	if (!all && selected.length !== 1) return false;
+	for (const i of selected) {
+		i.result = "resolved";
+		i.resolvedBy = reply.id;
+	}
+	return true;
+}
+
 export type { Reading } from "./protocol";
 
 function need<T>(value: T | null | undefined, why: string): T {
@@ -145,8 +172,9 @@ export class LocalControl implements LocalPort {
 		private readonly storage: RecordsStorage,
 		private readonly authority: LocalAuthority,
 		private readonly budgetMs = 2000,
+		private readonly trialRoot?: string,
 	) {
-		this.path = join(storage.rootDirectory, "local-delegations.json");
+		this.path = join(trialRoot ?? storage.rootDirectory, "local-delegations.json");
 	}
 	async read() {
 		const data = await readJsonFileIfPresent(this.path);
@@ -182,6 +210,17 @@ export class LocalControl implements LocalPort {
 			throw new Error("决定已变");
 		return decision.versions[ref.version - 1].content;
 	}
+	/** 这里的版本取当前决定。执行卡尚未答复时，依赖版本可能仍是前版。 */
+	async activeReference(delegationId: string) {
+		const w = byId(await this.read(), delegationId);
+		const decision = need(parseDecisionReference(w.decision), "委托决定不可读");
+		const index = await loadUtteranceIndex(this.storage);
+		const ledger = await loadDecisionLedger(this.storage, index.utterances);
+		const current = ledger.decisions.find((d) => d.decisionId === decision.decisionId);
+		if (!current || current.withdrawal || index.unreadableLineCount || ledger.skippedChangeRecordCount)
+			throw new Error("原决定不可用");
+		return formatDecisionReference({ decisionId: decision.decisionId, version: current.currentVersion });
+	}
 	async resolveInput(priorId: string, by: string) {
 		await this.edit(async (s) => {
 			const prior = need(
@@ -209,7 +248,49 @@ export class LocalControl implements LocalPort {
 	async reconcileInputs(persisted: Set<string>) {
 		await this.edit(async (s) => {
 			s.inputs = s.inputs.filter((i) => i.result !== "pending" || persisted.has(i.id));
+			if (this.trialRoot) {
+				// 只核对本人的收录意图，不把断管前未判定的输入重放成指令或改口。
+				for (const item of s.inputs) if (item.result === "pending" && item.expected) item.result = "clarify";
+				for (const w of s.work) if (w.notification) w.notification = "改口通知待查原回执";
+			}
 		}, true);
+	}
+	async noteRevisionRetry(id: string) {
+		await this.edit(async (s) => {
+			byId(s, id).notification = "已重新提交通知，等待读取";
+		});
+	}
+	/** 重启后仅接受本人明确键入的维持要求答复。不得把普通闲聊或同意重签当作澄清。 */
+	async keepRequirement(by: string, text: string, replyTo?: string) {
+		if (!unchanged(text)) return null;
+		return this.edit(async (s) => {
+			const item = need(
+				s.inputs.find((i) => i.id === by),
+				"找不到本人输入",
+			);
+			if (!this.trialRoot || !item.expected || item.result !== "pending") throw new Error("没有可核实的本人答复");
+			const device = this.authority.instanceId;
+			const index = await loadUtteranceIndex(this.storage);
+			const messageId = `${sha256Hex(JSON.stringify([device, by]))}/1`;
+			const answer = index.utterances.find(
+				(u) => u.agent === "browser" && u.device === device && u.messageId === messageId,
+			);
+			if (
+				!answer ||
+				index.unreadableLineCount ||
+				answer.spans.length ||
+				answer.kind !== "typed" ||
+				sha256Hex(text) !== item.digest ||
+				answer.text !== text
+			)
+				throw new Error("未确认本人维持原要求");
+			const ledger = await loadDecisionLedger(this.storage, index.utterances);
+			const standing = answerDecisionReferenceStanding(ledger, item.expected);
+			if (ledger.skippedChangeRecordCount || standing.answer !== "仍是当前版本" || standing.status !== "有效")
+				throw new Error("要求已变，需另行核对");
+			item.result = "unrelated";
+			return settlePrior(s, item, /所有|都|全部/u.test(answer.text), replyTo);
+		});
 	}
 	async reserve(id: string, text: string, expected: string | null, received: number) {
 		await this.edit(async (s) => {
@@ -223,7 +304,8 @@ export class LocalControl implements LocalPort {
 			s.inputs.push({ id, digest, received, expected, result: "pending" });
 		}, true);
 	}
-	async apply(id: string, text: string, reading: Reading, device: string) {
+	async apply(id: string, text: string, reading: Reading, device: string, replyTo?: string) {
+		if (this.trialRoot && this.authority.instanceId !== device) throw new Error("本人输入所属实例不符");
 		const identified = Date.now();
 		const ref = await this.edit(async (state) => {
 			const item = need(
@@ -271,32 +353,58 @@ export class LocalControl implements LocalPort {
 				const expected = need(item.expected, "无法定位决定");
 				const { decisionId } = need(parseDecisionReference(expected), "缺少决定版本");
 				const change = { ...origin, expected };
-				if (reading.kind === "withdraw") {
-					await withdrawDecision(this.storage, index.utterances, {
-						decisionId,
-						change,
-						utteranceId: u.utteranceId,
-						quoteText: reading.quote,
-						recordedBy: null,
-					});
-					item.reference = expected;
-					item.result = "withdrawn";
-				} else {
-					item.reference = formatDecisionReference(
-						await reviseDecision(this.storage, index.utterances, {
-							...proposal,
+				const revise = async () => {
+					if (reading.kind === "withdraw") {
+						await withdrawDecision(this.storage, index.utterances, {
 							decisionId,
 							change,
-							reason: "user_changed_decision",
-						}),
+							utteranceId: u.utteranceId,
+							quoteText: reading.quote,
+							recordedBy: null,
+						});
+						item.reference = expected;
+						item.result = "withdrawn";
+					} else {
+						item.reference = formatDecisionReference(
+							await reviseDecision(this.storage, index.utterances, {
+								...proposal,
+								decisionId,
+								change,
+								reason: "user_changed_decision",
+							}),
+						);
+						item.result = "revised";
+					}
+				};
+				if (this.trialRoot) {
+					// 与答复操作同序。保持依赖锁直到决定 API 在自己的锁内核验版本并提交。
+					await this.storage.withFileLock(
+						recordsPaths.taskDecisionDependencies(this.storage.rootDirectory),
+						async () => {
+							const deps = await loadTaskDecisionDependencies(this.storage);
+							const matching = deps.dependencies.filter((d) => d.decisionId === decisionId);
+							const target = state.work.find(
+								(w) => parseDecisionReference(w.decision)?.decisionId === decisionId,
+							);
+							if (
+								deps.skippedRecordCount ||
+								!target ||
+								matching.length !== 1 ||
+								target.task.workspaceId !== matching[0].task.workspaceId ||
+								!isSameDependentTask(target.task, matching[0].task) ||
+								!(await this.authority.verifyTask(target.id, target.task))
+							)
+								throw new Error("决定并非本次委托独有，暂停核对");
+							await revise();
+						},
 					);
-					item.result = "revised";
-				}
+					settlePrior(state, item, false, replyTo);
+				} else await revise();
 			}
 			item.recorded = Date.now();
 			return item.reference;
 		});
-		if (ref) await this.patrol(id);
+		if (ref && !(this.trialRoot && reading.kind === "issue")) await this.patrol(id);
 		return ref;
 	}
 	async patrol(id?: string) {
@@ -401,7 +509,7 @@ export class LocalControl implements LocalPort {
 			const observed = await this.authority.verifyReporter(w.task, body.source, body.kind);
 			if (observed === null || !Number.isSafeInteger(observed)) throw new Error("来源失效");
 			return deliverLocalRoleReport({
-				root: this.storage.rootDirectory,
+				root: this.trialRoot ?? this.storage.rootDirectory,
 				target: { kind: "role", instanceId: s.instanceId, role: "chief_of_staff" },
 				sender: w.task,
 				delegationId: id,

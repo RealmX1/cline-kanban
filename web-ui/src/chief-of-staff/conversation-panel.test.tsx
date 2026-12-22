@@ -333,6 +333,46 @@ it("嵌入未启用时不打开预览连接，草稿与独立页隔离", async (
 	expect(transport.wait).not.toHaveBeenCalled();
 });
 
+it("试用状态变化时从未启动恢复连接，卸载后不再拉取", async () => {
+	vi.useFakeTimers();
+	try {
+		let active = false;
+		const snapshot = vi.fn(async () =>
+			active
+				? {
+						cursor: 1,
+						generation: "ready",
+						writable: true,
+						inputStatus: "not_found" as const,
+						opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+						gaps: [],
+						asOf: "now",
+						messages: [],
+					}
+				: null,
+		);
+		const wait = vi.fn(() => new Promise<string>(() => {}));
+		await act(async () =>
+			root.render(<ConversationPanel embedded={{ snapshot, wait, send: vi.fn(), stop: vi.fn() }} />),
+		);
+		expect(container.textContent).toContain("对话尚未接入");
+		const wake = () =>
+			act(async () => {
+				window.dispatchEvent(new Event("chief-trial-changed"));
+				await vi.advanceTimersByTimeAsync(1);
+			});
+		active = true;
+		await wake();
+		expect(container.textContent).toContain("已连接");
+		expect(wait).toHaveBeenCalledOnce();
+		await act(async () => root.render(null));
+		await wake();
+		expect(snapshot).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
 it("切换详情不换所见引用，发送回执丢失只查原号；定位回原消息", async () => {
 	const reference = { itemRef: { itemId: "sample", occurrenceId: "once", revision: "one" } };
 	const current = { conflictRef: { conflictId: "color", revision: "two", partId: "quote" } };
@@ -824,4 +864,69 @@ it("抽屉隐藏时接收的新引用在重新可见和简版加载后跟到底�
 	expect(top).toBe(height - viewport);
 	await act(async () => root.render(null));
 	expect(listeners.size).toBe(0);
+});
+
+it("标出执行卡回报，不把程序回合当作本人消息或独立讨论", async () => {
+	const snapshot = async () => ({
+		cursor: 1,
+		generation: "one",
+		writable: true,
+		inputStatus: "not_found" as const,
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		messages: [
+			{
+				inputId: "event",
+				recordedAt: 1,
+				text: "核对完成",
+				reply: "收到",
+				inputStatus: "completed" as const,
+				composed: true,
+				program: true as const,
+			},
+		],
+	});
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={{ snapshot, wait: () => new Promise<string>(() => {}), send: vi.fn(), stop: vi.fn() }}
+			/>,
+		),
+	);
+	expect(container.querySelector("article")?.textContent).toContain("执行卡回报 · 核对完成");
+	expect(container.querySelector("article button")).toBeNull();
+});
+it("回报进行时本人可以发送，不展示停止本人回合的按钮", async () => {
+	const snapshot = async () => ({
+		cursor: 1,
+		generation: "one",
+		writable: true,
+		inputStatus: "not_found" as const,
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		messages: [
+			{
+				inputId: "event",
+				recordedAt: 1,
+				text: "核对完成",
+				inputStatus: "running" as const,
+				composed: true,
+				program: true as const,
+			},
+		],
+	});
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={{ snapshot, wait: () => new Promise<string>(() => {}), send: vi.fn(), stop: vi.fn() }}
+			/>,
+		),
+	);
+	const field = container.querySelector("textarea");
+	if (!field) throw new Error("缺少输入框");
+	enter(field, "继续跟进");
+	expect(container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(false);
+	expect(container.textContent).not.toContain("停止");
 });

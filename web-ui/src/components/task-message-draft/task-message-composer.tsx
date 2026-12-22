@@ -1,6 +1,7 @@
 import { ChevronDown, Clock, Maximize2, Minimize2, PenLine, SendHorizontal } from "lucide-react";
 import { type KeyboardEvent, type ReactElement, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { useTrialMessageGuard } from "@/chief-of-staff/trial";
 import {
 	describeTaskMessageDraftSync,
 	TaskMessageDraftStatus,
@@ -37,6 +38,10 @@ export function TaskMessageComposer({
 	terminalOverlay?: { isExpanded: boolean; onExpandedChange: (expanded: boolean) => void };
 }): ReactElement | null {
 	const draft = useTaskMessageDraft(target);
+	const trialGuard = useTrialMessageGuard(
+		target,
+		draft.outgoingMessages.find((m) => m.note?.includes("这张卡现在由助理管"))?.note ?? draft.notice?.message,
+	);
 	const serializedKey = serializeTaskMessageDraftKey(target);
 	const isOverlay = terminalOverlay !== undefined;
 	const [inlineExpanded, setInlineExpanded] = useState(() => expandedDraftKeys.has(serializedKey));
@@ -51,10 +56,14 @@ export function TaskMessageComposer({
 	};
 	const hasUnsentContent =
 		draft.text.trim().length > 0 || draft.outgoingMessages.length > 0 || draft.conflictingText !== null;
-	if (isShownOnlyWithUnsentContent && !hasUnsentContent && !isExpanded) return null;
+	if (isShownOnlyWithUnsentContent && !hasUnsentContent && !isExpanded) return trialGuard.notice;
 
 	const sync = describeTaskMessageDraftSync(draft);
-	const canSend = sendBlockedReason === null && draft.conflictingText === null && draft.text.trim().length > 0;
+	const canSend =
+		!trialGuard.blocked &&
+		sendBlockedReason === null &&
+		draft.conflictingText === null &&
+		draft.text.trim().length > 0;
 	const send = (strategy: "immediate" | "after_agent_turn") => {
 		if (!canSend) return;
 		draft.send(strategy);
@@ -74,7 +83,7 @@ export function TaskMessageComposer({
 	const status = (
 		<TaskMessageDraftStatus
 			draft={draft}
-			sendBlockedReason={sendBlockedReason}
+			sendBlockedReason={trialGuard.blocked ? "这张卡现在由助理管" : sendBlockedReason}
 			terminalInputBoxOccupiedNotice={terminalInputBoxOccupiedNotice}
 			showsSyncWarning={isOverlay}
 			className={isOverlay ? "max-h-36 shrink-0 overflow-y-auto p-1" : undefined}
@@ -94,6 +103,7 @@ export function TaskMessageComposer({
 				data-testid="task-message-composer"
 				data-expanded="false"
 			>
+				{trialGuard.notice}
 				{!isOverlay && status}
 				<button
 					type="button"
@@ -145,6 +155,7 @@ export function TaskMessageComposer({
 			data-testid="task-message-composer"
 			data-expanded="true"
 		>
+			{trialGuard.notice}
 			{status}
 			<div className={isOverlay ? "flex min-w-0 items-end gap-1" : "contents"}>
 				<div className={isOverlay ? "relative min-w-0 flex-1" : "contents"}>

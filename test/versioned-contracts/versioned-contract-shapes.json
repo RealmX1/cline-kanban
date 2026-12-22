@@ -20,14 +20,18 @@
 		"version": 2,
 		"shapeSha256": "b91f9c92d3dcfb80406ffd40c2979e0090543cca2d6677e3d0fb2330b9d2f521"
 	},
+	"src/chair/trial-config.ts#CHIEF_TRIAL_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "cf91e04eb374d77d9e173c3895b0017c7f422ff44bf1495a5092c17e0d122030",
+		"compatibleChangeReason": "尚未发布的试用第一版补齐独立状态、拒收回执表和断点追踪。没有已部署的旧版消费者。"
+	},
 	"src/chief-of-staff/board-port.ts#CHIEF_BACKLOG_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "bd75b0055b0a46c66744ce8b25a2f3e15d36ea8f24eaf9198db25c4394ac3d9c"
 	},
 	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
-		"version": 2,
-		"shapeSha256": "1fab1769a654505c20d4c6d786c29d9bbba2041ed35ba5e2deae25f744ee97b5",
-		"compatibleChangeReason": "首次登记话题与交接格式，v2 兼读 v1，新存档不能回写给 v1 运行时。"
+		"version": 3,
+		"shapeSha256": "57c8c3c2b0f6436931736aec3b0a08fa8f18b24f863bb685959c51c7309f1401"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,
