@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { TestModule, Vitest } from "vitest/node";
 import { distribution, summarizeResources, trainProfile } from "../../../scripts/train-profile";
-import TrainVitestReporter from "../../../scripts/train-vitest-reporter";
+import TrainVitestReporter, { failureKind } from "../../../scripts/train-vitest-reporter";
 import {
 	defaultStageExecutor,
 	rootProjectCommand,
@@ -19,7 +19,9 @@ import {
 	type StageMetrics,
 	treeSample,
 } from "../../../src/mainline-test-train/stage-performance";
+import { type StabilityRun, summarizeStability } from "../../../src/mainline-test-train/train-stability";
 import { splitFilesIntoDeterministicSubBatches } from "../../../src/validation-cache/incremental-full-suite-ledger";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 describe("列车性能与成本控制", () => {
 	it("只统计同一快照内进程树，计入脱离原进程组的后代，缺测不记零", () => {
@@ -64,25 +66,34 @@ describe("列车性能与成本控制", () => {
 			const tests = ["failed", "skipped"].map((state, i) => ({
 				id: String(i),
 				fullName: `case${i}`,
-				result: () => ({ state }),
+				options: { timeout: 15000 },
+				result: () => ({ state, errors: [{ message: "Test timed out in 15000ms. private-detail" }] }),
 				diagnostic: () => ({ duration: NaN }),
 			}));
 			reporter.onTestRunEnd([
 				{
 					moduleId: join(process.cwd(), "fixture.ts"),
 					diagnostic: () => ({ duration: -10, setupDuration: 0 }),
-					children: { allTests: () => tests },
+					errors: () => [],
+					children: {
+						allTests: () => tests,
+						allSuites: () => [{ errors: () => [{ message: "Hook timed out in 45000ms. private-detail" }] }],
+					},
 				} as unknown as TestModule,
 			]);
 			reporter.onTestRunEnd([]);
+			expect(readFileSync(`${outputFile}.metrics`, "utf8")).not.toContain("private-detail");
 			expect(JSON.parse(readFileSync(`${outputFile}.metrics`, "utf8"))).toMatchObject([
 				{
 					durationMs: null,
+					suiteFailure: "hook_timeout",
 					setupMs: 0,
 					failed: 1,
 					skipped: 1,
 					executedIds: [expect.stringMatching(/^[0-9a-f]{24}$/u)],
-					failedCases: [{ id: expect.any(String), name: "case0" }],
+					failedCases: [
+						{ id: expect.any(String), name: "case0", durationMs: null, timeoutMs: 15000, kind: "test_timeout" },
+					],
 				},
 			]);
 		} finally {
@@ -150,6 +161,8 @@ describe("列车性能与成本控制", () => {
 			const summary = await trainProfile(state, 3, state);
 			expect(summary.fullSixStagePassed.wallMs).toEqual({ n: 1, p50: 1000, p90: 1000 });
 			expect(summary.allRuns.repeatedCandidateWallMs.n).toBe(2);
+			expect(summary.stability).toEqual([]);
+			expect(summary.results[0].detectedUnderLaunchd).toBeNull();
 		} finally {
 			rmSync(state, { recursive: true, force: true });
 		}
@@ -230,5 +243,222 @@ describe("列车性能与成本控制", () => {
 		expect(command(1).join(" ")).toContain("mutation-canary.ts -- vitest run");
 		expect(supportsTrainBuild(process.cwd())).toBe(true);
 		expect(supportsTrainBuild(join(process.cwd(), "test"))).toBe(false);
+	});
+});
+
+describe("列车稳定性诊断", () => {
+	it("错误分类只认框架信号，不从耗时猜测", () => {
+		expect(failureKind([{ name: "AssertionError", message: "expected Test timed out in 500ms." }])).toBe("assertion");
+		expect(failureKind([{ message: "Hook timed out in 500ms." }])).toBe("hook_timeout");
+		expect(failureKind([{ message: 'The teardown phase of "beforeEach" hook timed out after 500ms.' }])).toBe(
+			"hook_timeout",
+		);
+		expect(failureKind([{ message: "connection timeout" }])).toBe("other");
+	});
+
+	function sample(tree: string, id: string, failed: boolean, probe?: number): StabilityRun {
+		const file = "web-ui/src/example.test.ts";
+		return {
+			run: {
+				targetTreeOid: tree,
+				targetCommitSha: `commit-${tree}`,
+				runId: `run-${tree}`,
+				platformKey: "mac",
+				environmentKeySha256: "env",
+				failingTestFiles: failed ? [file] : [],
+			},
+			isolation:
+				probe === undefined
+					? []
+					: [
+							{
+								testFile: file,
+								wasParallelIntegrationTest: false,
+								isolatedRunCount: 2,
+								isolatedFailureCount: probe,
+								verdict:
+									probe === 2
+										? "deterministic_regression"
+										: probe === 1
+											? "intermittent_flake"
+											: "suspected_flake_or_cross_file_pollution",
+								suggestMoveToSerialList: false,
+								hadInfraOrSignalFailure: false,
+								sampleErrorExcerpt: null,
+							},
+						],
+			segments: [
+				{
+					stage: "web:test",
+					elapsedMs: 120,
+					cpuSeconds: null,
+					peakTreeRssKiB: null,
+					samples: 0,
+					missed: 0,
+					observedProcesses: null,
+					files: [
+						{
+							file: "src/example.test.ts",
+							durationMs: 120,
+							setupMs: null,
+							prepareMs: null,
+							collectMs: null,
+							environmentMs: null,
+							slowest: [],
+							passed: failed ? 0 : 1,
+							failed: failed ? 1 : 0,
+							skipped: 0,
+							executedIds: [id],
+							failedCases: failed
+								? [{ id, name: id, durationMs: 100, timeoutMs: 15000, kind: "assertion" }]
+								: [],
+						},
+					],
+				},
+			],
+		};
+	}
+
+	it("同树复跑只记一个候选，文件修订和用例改名分开，隔离计数不进入用例分母", async () => {
+		const runs = [
+			sample("a", "old", true, 0),
+			sample("a", "old", true, 1),
+			sample("a", "old", false),
+			sample("b", "old", false),
+			sample("b", "new", true, 2),
+			sample("c", "new", false),
+		];
+		const [file] = await summarizeStability("", runs, async (_, keys) => new Map(keys.map((k) => [k, k[0]])));
+		expect(file).toMatchObject({
+			file: "web-ui/src/example.test.ts",
+			observations: 6,
+			failed: 3,
+			candidates: 3,
+			failedCandidates: 2,
+			failureRate: 0.5,
+			lastFailedCommit: "commit-b",
+			isolation: { "0/2": 1, "1/2": 1, "2/2": 1, infrastructure: 0, missing: 0 },
+		});
+		expect(file.cases).toMatchObject([
+			{
+				id: "old",
+				observations: 4,
+				failed: 2,
+				failedCandidates: 1,
+				failureRate: 0.5,
+				latestFailure: { kind: "assertion", durationMs: 100, timeoutMs: 15000 },
+			},
+			{ id: "new", observations: 2, failed: 1 },
+		]);
+		expect(file.revisions).toMatchObject([
+			{ blob: "a", failed: 2 },
+			{ blob: "b", failed: 1 },
+			{ blob: "c", latestObserved: true, failed: 0, cases: [{ id: "new", failed: 0 }] },
+		]);
+	});
+
+	it("同趟分段重试的用例独立计数，旧数据无失败明细时不假定成功", async () => {
+		const retry = sample("first", "case", true, 1);
+		retry.segments.push(...sample("first", "case", false).segments);
+		const old = sample("second", "case", true);
+		const metric = old.segments[0].files?.[0];
+		if (!metric) throw new Error("缺少旧版夹具");
+		delete metric.failedCases;
+		const [file] = await summarizeStability("", [retry, old], async () => new Map());
+		expect(file).toMatchObject({
+			measured: 2,
+			measuredFailures: 2,
+			failuresWithoutCase: 1,
+			cases: [{ observations: 2, failed: 1, failureRate: 0.5 }],
+		});
+	});
+
+	it("只有套件超时的失败也计入实跑，普通跳过不增加分母", async () => {
+		const hook = sample("a", "case", true, 0);
+		const skipped = sample("b", "case", false);
+		for (const item of [hook, skipped]) {
+			const metric = item.segments[0].files?.[0];
+			if (!metric) throw new Error("缺少夹具");
+			Object.assign(metric, { passed: 0, failed: 0, executedIds: [], failedCases: [], skipped: 1 });
+			if (item === hook) metric.suiteFailure = "hook_timeout";
+		}
+		const [file] = await summarizeStability("", [sample("old", "case", false), hook, skipped], async () => new Map());
+		expect(file).toMatchObject({
+			measured: 2,
+			measuredFailures: 1,
+			failureRate: 0.5,
+			latestSuiteFailure: "hook_timeout",
+			failuresWithoutCase: 1,
+			cases: [],
+		});
+	});
+
+	it("按 Web 依赖分组，漂移后复跑通过不记为失败或缺少隔离", async () => {
+		const first = sample("a", "case", true, 0);
+		first.webEnvironment = "web1";
+		const second = sample("b", "case", true, 1);
+		second.webEnvironment = "web2";
+		const recovered = sample("c", "case", false);
+		recovered.webEnvironment = "web1";
+		recovered.retriedStages = ["web:test"];
+		recovered.segments.unshift({ ...first.segments[0], environmentDrift: true });
+		const legacy = sample("d", "case", false);
+		legacy.retriedStages = ["web:test"];
+		legacy.segments.unshift(first.segments[0]);
+		const files = await summarizeStability("", [first, second, recovered, legacy], async () => new Map());
+		expect(files).toMatchObject([
+			{
+				environment: "web1",
+				observations: 2,
+				failed: 1,
+				isolation: { missing: 0 },
+				cases: [{ observations: 2, failed: 1 }],
+			},
+			{ environment: "web2", observations: 1, failed: 1 },
+		]);
+	});
+
+	it("真实 Git 批量查找含空格路径并保留缺失对象的空版本", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		try {
+			const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "version-check" });
+			const path = "with space.test.ts";
+			writeFileSync(join(repo.repositoryPath, path), "a");
+			repo.commitAllRepositoryFilesAtDate({ message: "fixture", authorAndCommitterIsoDate: "2026-01-01T00:00:00Z" });
+			const tree = repo.runGit(["rev-parse", "HEAD^{tree}"]).stdout.trim();
+			const blob = repo.runGit(["rev-parse", `HEAD:${path}`]).stdout.trim();
+			const a = sample(tree, "case", true),
+				b = sample("0".repeat(40), "case", true);
+			for (const item of [a, b]) {
+				item.segments = [];
+				item.run.failingTestFiles = [path];
+			}
+			const [file] = await summarizeStability(join(repo.repositoryPath, ".git"), [a, b]);
+			expect(file.revisions.map((r) => r.blob)).toEqual([blob, null]);
+		} finally {
+			fixture.cleanup();
+		}
+	});
+
+	it("缺失报告、基础设施中断和未知版本不伪造成功，按环境分别排优先级", async () => {
+		const older = sample("b", "case", true, 2);
+		older.segments = [];
+		older.isolation[0].hadInfraOrSignalFailure = true;
+		const other = sample("x", "case", true);
+		other.run.environmentKeySha256 = "other";
+		const missing = sample("a", "case", true);
+		missing.segments = [];
+		const [first, second] = await summarizeStability("", [other, missing, older], async () => new Map());
+		expect(first).toMatchObject({
+			environment: "env",
+			failedCandidates: 2,
+			failuresWithoutCase: 2,
+			measured: 0,
+			failureRate: null,
+			isolation: { missing: 1, infrastructure: 1, "2/2": 0 },
+			cases: [],
+			revisions: [{ blob: null }],
+		});
+		expect(second).toMatchObject({ environment: "other", failedCandidates: 1, measured: 1, failureRate: 1 });
 	});
 });

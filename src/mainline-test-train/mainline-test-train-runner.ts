@@ -1413,6 +1413,7 @@ export async function runMainlineTestTrain(options: {
 			};
 
 			// 检测阶段期间依赖漂移时重跑一次对齐环境；仍漂移则 fail-closed
+			const firstMetric = metrics.length;
 			let attempt = await runStageOnce();
 			if (
 				!attempt.execOutput.integrityDrifted &&
@@ -1420,6 +1421,8 @@ export async function runMainlineTestTrain(options: {
 				attempt.beforeEnv.environmentKeySha256 !== attempt.afterEnv.environmentKeySha256
 			) {
 				retriedStages.push(def.suiteScope);
+				// 保留消耗统计，依赖漂移的首次执行不参与稳定性归因。
+				for (const metric of metrics.slice(firstMetric)) metric.environmentDrift = true;
 				attempt = await runStageOnce();
 			}
 			const { beforeEnv, afterEnv, stageStartedAtIso, stageConcludedAtIso, execOutput } = attempt;
@@ -1764,10 +1767,13 @@ export async function runMainlineTestTrain(options: {
 			hostGateWaitSummary = { totalWaitedMs: 0, eventCount: 0, byPool: {} };
 		}
 
-		if (metrics.length) {
+		if (metrics.length || (interrupted && verifiedFailure)) {
 			await writeJsonAtomically(join(repoStateDir, "performance", `${runId}.json`), {
 				schemaVersion: 1,
 				runId,
+				// 前段已有确证失败时整趟仍为 failed，后续中断或跨阶段漂移使成本记录不再适合按基线环境统计。
+				interrupted,
+				webEnvironmentKeySha256: baselineEnvByScope.web.environmentKeySha256,
 				metrics,
 				retriedStages,
 				browserReuse,

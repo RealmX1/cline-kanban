@@ -6,6 +6,7 @@ import { z } from "zod";
 import { readDarwinPhysicalFootprintBytesForProcessIds } from "../diagnostics/darwin-process-physical-footprint-low-frequency-sampler";
 
 const measure = z.number().finite().nonnegative();
+const failureKind = z.enum(["test_timeout", "hook_timeout", "assertion", "other"]);
 export const moduleMetrics = z.object({
 	file: z.string(),
 	setupMs: measure.nullable(),
@@ -16,12 +17,24 @@ export const moduleMetrics = z.object({
 	passed: measure,
 	failed: measure,
 	skipped: measure,
+	suiteFailure: failureKind.optional(),
 	executedIds: z.array(z.string()).optional(),
-	failedCases: z.array(z.object({ id: z.string(), name: z.string() })).optional(),
+	failedCases: z
+		.array(
+			z.object({
+				id: z.string(),
+				name: z.string(),
+				durationMs: measure.nullable().optional(),
+				timeoutMs: measure.nullable().optional(),
+				kind: failureKind.optional(),
+			}),
+		)
+		.optional(),
 	slowest: z.array(z.object({ name: z.string(), durationMs: measure })),
 });
 export const stageMetrics = z.object({
 	stage: z.string(),
+	environmentDrift: z.boolean().optional(),
 	elapsedMs: measure,
 	cpuSeconds: measure.nullable(),
 	peakTreeRssKiB: measure.nullable(),

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import {
 	alignEpochMsFloorToAntigravitySecondPrecision,
 	buildAntigravityNativeTranscriptPath,
@@ -82,7 +82,10 @@ import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestWorkspaceFixture,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
-import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import {
+	judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline,
+	waitForConditionWithinLoadSensitiveTwoTierDeadline,
+} from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { nodeScriptHeader } from "../../utilities/node-script-header";
 
 // 观察目录 watcher 及挂载和变更通知触发的 stat，不替换文件系统行为。
@@ -160,6 +163,24 @@ function createFakePtyEnvironment() {
 	return { spawned, spawner };
 }
 
+async function waitForSubmission(
+	context: TestContext,
+	proc: ReturnType<typeof createFakePtyEnvironment>["spawned"][number],
+) {
+	await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+		context,
+		{
+			waitedForDescription: "等待 Antigravity 将正文写入 PTY 并提交回车",
+			softDeadlineMsExpectedOnUncontendedHost: 2_000,
+			hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+		},
+		() => {
+			if (proc.writes.includes("\r")) return true;
+			if (proc.writes.length > 0) proc.emitOutput("echo");
+			return false;
+		},
+	);
+}
 function parseSettingsFromLaunchArgs(args: readonly string[]): Record<string, unknown> {
 	const index = args.indexOf("--settings");
 	if (index < 0 || index + 1 >= args.length) throw new Error("missing --settings");
@@ -398,7 +419,7 @@ describe("Antigravity 文件夹信任弹窗适配", () => {
 		expect(afterIdle?.userTurnKind).toBe("review");
 	});
 
-	it("F04：非 worktree 带延迟启动提示词遇到信任弹窗时保留 deferredStartupPromptText，确认后收到 idle - 自动投递", async () => {
+	it("F04：非 worktree 带延迟启动提示词遇到信任弹窗时保留 deferredStartupPromptText，确认后收到 idle - 自动投递", async (context) => {
 		const home = createIsolatedHome();
 		const plainCwd = join(home, "untrusted-with-prompt");
 		mkdirSync(plainCwd, { recursive: true });
@@ -426,13 +447,10 @@ describe("Antigravity 文件夹信任弹窗适配", () => {
 
 		// 用户手动确认信任，agy 输出 idle -：先前保留的 deferredStartupPromptText 必须自动粘贴发送
 		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
-		for (let i = 0; i < 60; i++) {
-			if (proc.writes.some((w) => w.includes("\r"))) break;
-			if (proc.writes.length > 0) proc.emitOutput("echo");
-			await new Promise((resolve) => setTimeout(resolve, 30));
-		}
+		await waitForSubmission(context, proc);
+
 		expect(proc.writes.join("")).toContain("确认信任后自动投递这条启动提示词");
-	});
+	}, 20_000);
 });
 
 describe("Antigravity CLI 启动参数透传与带参数重启", () => {
@@ -858,7 +876,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		}
 	});
 
-	it("空框会话等待 idle - 才粘贴，并在 null -> <uuid> 切换后经基线或实时确认结算回执", async () => {
+	it("空框会话等待 idle - 才粘贴，并在 null -> <uuid> 切换后经基线或实时确认结算回执", async (context) => {
 		const home = createIsolatedHome();
 		const { spawned, spawner } = createFakePtyEnvironment();
 		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
@@ -887,14 +905,8 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 
 		// 收到 idle - 后立刻加速唤醒并粘贴 + 回车
 		procA.emitOutput(`\u001b]0;kanban-agy ${incA} idle -\u0007`);
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			for (let i = 0; i < 60; i++) {
-				if (proc.writes.some((w) => w.includes("\r"))) return;
-				if (proc.writes.length > 0) proc.emitOutput("echo");
-				await new Promise((resolve) => setTimeout(resolve, 30));
-			}
-		};
-		await waitForWrite(procA);
+
+		await waitForSubmission(context, procA);
 		expect(procA.writes.join("")).toContain("KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0");
 
 		// agy 分配新 conversation_id：transcriptPath 自动写入规范路径，在途回执不断链
@@ -941,7 +953,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			onDeliveryOutcome: (outcome) => outcomesB.push(outcome),
 		});
 		procB.emitOutput(`\u001b]0;kanban-agy ${incB} idle -\u0007`);
-		await waitForWrite(procB);
+		await waitForSubmission(context, procB);
 		procB.emitOutput(`\u001b]0;kanban-agy ${incB} working ${SEED_CONVERSATION_ID}\u0007`);
 		manager.confirmAcceptedAgentConversationInput("agy-handover-b", {
 			observedAtMs: Date.now(),
@@ -968,7 +980,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		await new Promise((resolve) => setTimeout(resolve, 250));
 		expect(procC.writes).toEqual([]);
 		procC.emitOutput(`\u001b]0;kanban-agy ${incC} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(procC);
+		await waitForSubmission(context, procC);
 		expect(procC.writes.join("")).toContain("续接后投递消息");
 
 		// 场景 D：带历史种子开局在收到 idle <seedId> 后自动延迟投递新任务首条 prompt
@@ -994,22 +1006,15 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		await new Promise((resolve) => setTimeout(resolve, 150));
 		expect(procD.writes).toEqual([]);
 		procD.emitOutput(`\u001b]0;kanban-agy ${incD} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(procD);
+		await waitForSubmission(context, procD);
 		expect(procD.writes.join("")).toContain("基于历史会话继续补充测试");
-	});
+	}, 50_000);
 
-	it("F01/F02/F03/F05/F07：覆盖整秒回执与同秒重开回合、基线前驱游标隔离、模态状态阻塞、seeded 回落空框防误粘与重复 idle 防丢弃", async () => {
+	it("F01/F02/F03/F05/F07：覆盖整秒回执与同秒重开回合、基线前驱游标隔离、模态状态阻塞、seeded 回落空框防误粘与重复 idle 防丢弃", async (context) => {
 		const home = createIsolatedHome();
 		const { spawned, spawner } = createFakePtyEnvironment();
 		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
 		managersToDispose.push(manager);
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			for (let i = 0; i < 60; i++) {
-				if (proc.writes.some((w) => w.includes("\r"))) return;
-				if (proc.writes.length > 0) proc.emitOutput("echo");
-				await new Promise((resolve) => setTimeout(resolve, 30));
-			}
-		};
 
 		// F01 + F02：已存在的同名旧消息落在写前游标 seenEventIds 中，基线补证绝不能冒领；新 eventId 且整秒时间戳同秒内可结算并重开回合
 		const preExistingTranscriptPath = buildAntigravityNativeTranscriptPath(home, NEW_CONVERSATION_ID);
@@ -1055,7 +1060,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			idempotencyKey: "k-f02",
 			onDeliveryOutcome: (outcome) => outcomes1.push(outcome),
 		});
-		await waitForWrite(proc1);
+		await waitForSubmission(context, proc1);
 		// 基线补证传入写前游标中已存在的 oldEventId，绝不能冒领本次新投递回执
 		manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished("agy-f01-f02", {
 			runtimeSessionIncarnationId: inc1,
@@ -1128,7 +1133,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		await new Promise((resolve) => setTimeout(resolve, 150));
 		expect(proc2.writes).toEqual([]);
 		proc2.emitOutput(`\u001b]0;kanban-agy ${inc2} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(proc2);
+		await waitForSubmission(context, proc2);
 		expect(proc2.writes.join("")).toContain("等待模态结束后的消息");
 
 		// F05：带历史种子开局但 agy 回落到 idle -（空框）时绝不粘贴并写入 warningMessage
@@ -1173,11 +1178,11 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		const inc4 = manager.getSummary("agy-f07")?.runtimeSessionIncarnationId ?? "";
 		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} idle ${SEED_CONVERSATION_ID}\u0007`);
 		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(proc4);
+		await waitForSubmission(context, proc4);
 		expect(proc4.writes.join("")).toContain("重复 idle 后依然完整发送的提示词");
 		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} working ${SEED_CONVERSATION_ID}\u0007`);
 		expect(manager.getSummary("agy-f07")?.turnOwner).toBe("agent");
-	});
+	}, 40_000);
 });
 
 describe("Antigravity 历史会话初始化与主会话交接支持", () => {
@@ -1217,7 +1222,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		});
 	});
 
-	it("索引 Antigravity 历史会话（结合 conversation_summaries.db 并排除子代理）并校验物化数据库存在性", async () => {
+	it("索引 Antigravity 历史会话（结合 conversation_summaries.db 并排除子代理）并校验物化数据库存在性", async (context) => {
 		const home = createIsolatedHome();
 		const repoDir = join(home, "my-repo");
 		mkdirSync(repoDir, { recursive: true });
@@ -1384,8 +1389,20 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				pageSize: 20,
 				forceRefresh: true,
 			});
+			// 降级返回前事件循环必须取得进展。单独记录调度迟到，CI 保留原有严格上限。
+			const progressedWhileLocked = Number.isFinite(timerDelayMs);
 			await timerPromise;
-			expect(timerDelayMs).toBeLessThan(350);
+			expect(progressedWhileLocked).toBe(true);
+			await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: "等待 SQLite 排他锁期间的事件循环计时器",
+					softDeadlineMsExpectedOnUncontendedHost: 349,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 1750,
+					strictAtSoftDeadlineWhenRunningInContinuousIntegration: true,
+				},
+				timerDelayMs,
+			);
 			expect(listedWhileLocked.sessions.length).toBeGreaterThanOrEqual(1);
 			expect(listedWhileLocked.scanWarnings.some((warning) => warning.includes("conversation_summaries.db"))).toBe(
 				true,
@@ -1875,10 +1892,8 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		const progressObserver = createPersistedAgentTranscriptConversationProgressObserver({ cooldownMs: 0 });
 		try {
 			progressObserver.observeTaskSessionSummary("ws-f10", legacyNullPathSummary, fakeManager);
-			for (let i = 0; i < 40; i++) {
-				if (recordedActivities.length > 0) break;
-				await new Promise((resolve) => setTimeout(resolve, 25));
-			}
+			await vi.waitFor(() => expect(recordedActivities.length).toBeGreaterThan(0), { timeout: 10_000 });
+
 			expect(recordedActivities).toEqual([
 				{ taskId: "task-f10", observedAtMs: Date.parse("2026-12-04T09:30:00.000Z") },
 			]);
@@ -2037,21 +2052,6 @@ rl.on("close", () => process.exit(0));
 			return instance;
 		};
 		const manager = createManager();
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-				context,
-				{
-					waitedForDescription: "等待 Antigravity 延迟首发提示词写入 PTY",
-					softDeadlineMsExpectedOnUncontendedHost: 2_000,
-					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
-				},
-				() => {
-					if (proc.writes.some((w) => w.includes("\r"))) return true;
-					if (proc.writes.length > 0) proc.emitOutput("echo");
-					return false;
-				},
-			);
-		};
 
 		// 4a. prepareAgentLaunch 之前复验失败或 beforeAgentProcessLaunch 拒绝时，绝不执行 agy acp session/fork
 		const forkCountBeforePreCheck = readForkCount();
@@ -2168,7 +2168,7 @@ rl.on("close", () => process.exit(0));
 		expect(procForkPrompt.request.args).toContain(FORKED_CHILD_IDS[2]);
 		const incForkPrompt = startedSummary.runtimeSessionIncarnationId ?? "";
 		procForkPrompt.emitOutput(`\u001b]0;kanban-agy ${incForkPrompt} idle ${FORKED_CHILD_IDS[2]}\u0007`);
-		await waitForWrite(procForkPrompt);
+		await waitForSubmission(context, procForkPrompt);
 		expect(procForkPrompt.writes.join("")).toContain("沿用主会话结论补写测试");
 
 		// 4c. 首代已复刻出子 ID，可以自动续接；第二代只有旧 ID，按 37431 的规则无本代进展即报错须熔断。
@@ -2313,7 +2313,7 @@ rl.on("close", () => process.exit(0));
 		expect(procAfterCrash2.writes).toEqual([]);
 		const incAfterCrash2 = retry.getSummary("peer-early-crash")?.runtimeSessionIncarnationId ?? "";
 		procAfterCrash2.emitOutput(`\u001b]0;kanban-agy ${incAfterCrash2} idle ${FORKED_CHILD_IDS[3]}\u0007`);
-		await waitForWrite(procAfterCrash2);
+		await waitForSubmission(context, procAfterCrash2);
 		expect(procAfterCrash2.writes.join("").match(/就绪前崩溃绝不丢失的首条消息/g)).toHaveLength(1);
 		const stale = createManager();
 		stale.hydrateFromRecord({ [halted.taskId]: halted });
@@ -2453,7 +2453,7 @@ rl.on("close", () => process.exit(0));
 		unattended.emitOutput(
 			`\u001b]0;kanban-agy ${resumed.runtimeSessionIncarnationId} idle ${FORKED_CHILD_IDS[7]}\u0007`,
 		);
-		await waitForWrite(unattended);
+		await waitForSubmission(context, unattended);
 		expect(unattended.writes.join("")).toContain("后台复刻的首条消息");
 
 		// 原文只归所属工作区和宿主卡，永久删卡清理，写盘失败明确降级为内存。
@@ -2493,7 +2493,8 @@ rl.on("close", () => process.exit(0));
 		expect(restoreAntigravityForkPrompt(workspaceId, { ...halted, warningMessage })?.hint).toContain(
 			"未能恢复待发原文",
 		);
-	}, 25_000);
+		// 内部六次等待硬档合计 62 秒，另有多次 ACP 子进程冷启动与回收。
+	}, 105_000);
 
 	it("按四层优先级注入或清除 AGY_CLI_AUTO_COMPACT_OVERRIDE，并覆盖新开/续跑/大提示词/重启分支", async () => {
 		createIsolatedHome();
@@ -2867,19 +2868,7 @@ rl.on("close", () => process.exit(0));
 		expect(firstProc.request.args).toContain(FORKED_CHILD_IDS[1]);
 		const inc1 = startedSummary.runtimeSessionIncarnationId ?? "";
 		firstProc.emitOutput(`\u001b]0;kanban-agy ${inc1} idle ${FORKED_CHILD_IDS[1]}\u0007`);
-		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-			context,
-			{
-				waitedForDescription: "等待新卡 Antigravity fork 首发提示词写入 PTY",
-				softDeadlineMsExpectedOnUncontendedHost: 2_000,
-				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
-			},
-			() => {
-				if (firstProc.writes.some((w) => w.includes("\r"))) return true;
-				if (firstProc.writes.length > 0) firstProc.emitOutput("echo");
-				return false;
-			},
-		);
+		await waitForSubmission(context, firstProc);
 		expect(firstProc.writes.join("")).toContain("从选定历史分叉开新卡");
 		firstProc.emitExit(0);
 
@@ -2929,19 +2918,11 @@ rl.on("close", () => process.exit(0));
 		expect(spawned).toHaveLength(2);
 	}, 25_000);
 
-	it("Antigravity Plan Mode 转录前置 /plan 时，实时确认与基线补证均将 promptSubmissionAcceptance 置为 accepted", async () => {
+	it("Antigravity Plan Mode 转录前置 /plan 时，实时确认与基线补证均将 promptSubmissionAcceptance 置为 accepted", async (context) => {
 		const home = createIsolatedHome();
 		const { spawned, spawner } = createFakePtyEnvironment();
 		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
 		managersToDispose.push(manager);
-
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			for (let i = 0; i < 60; i++) {
-				if (proc.writes.some((w) => w.includes("\r"))) return;
-				if (proc.writes.length > 0) proc.emitOutput("echo");
-				await new Promise((resolve) => setTimeout(resolve, 30));
-			}
-		};
 
 		// 1. 实时确认路径：原文不含 /plan ，转录记录 `/plan <原文>`
 		await manager.startTaskSession({
@@ -2960,7 +2941,7 @@ rl.on("close", () => process.exit(0));
 			onDeliveryOutcome: (outcome) => outcomesLive.push(outcome),
 		});
 		procLive.emitOutput(`\u001b]0;kanban-agy ${incLive} idle -\u0007`);
-		await waitForWrite(procLive);
+		await waitForSubmission(context, procLive);
 		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
 			"pending",
 		);
@@ -2994,7 +2975,7 @@ rl.on("close", () => process.exit(0));
 			onDeliveryOutcome: (outcome) => outcomesBase.push(outcome),
 		});
 		procBase.emitOutput(`\u001b]0;kanban-agy ${incBase} idle -\u0007`);
-		await waitForWrite(procBase);
+		await waitForSubmission(context, procBase);
 		expect(
 			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
 		).toBe("pending");
@@ -3018,5 +2999,5 @@ rl.on("close", () => process.exit(0));
 		expect(
 			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
 		).toBe("accepted");
-	});
+	}, 30_000);
 });

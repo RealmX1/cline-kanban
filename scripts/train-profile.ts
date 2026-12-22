@@ -9,6 +9,7 @@ import {
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "../src/mainline-test-train/mainline-test-train-watermark-store";
 import { type StageMetrics, stageMetrics } from "../src/mainline-test-train/stage-performance";
+import { type StabilityRun, summarizeStability } from "../src/mainline-test-train/train-stability";
 import { resolveGitCommonDirectory } from "../src/validation-cache/shared-validation-receipt-store";
 import { readHostTestResourceWaitEvents } from "../test/utilities/host-test-resource-concurrency-gate";
 
@@ -57,6 +58,7 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 				.slice(-limit)
 		: [];
 	const results = [];
+	const stabilityRuns: StabilityRun[] = [];
 	const previous = new Map<string, string>();
 	const cases = new Map<string, { file: string; name?: string; runs: number; failed: number }>();
 	const isolation = new Map<string, { runs: number; failed: number }>();
@@ -79,6 +81,11 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 				schemaVersion: z.literal(1),
 				runId: z.literal(run.runId),
 				metrics: z.array(stageMetrics),
+				interrupted: z.boolean().optional(),
+				webEnvironmentKeySha256: z
+					.string()
+					.regex(/^[0-9a-f]{64}$/u)
+					.optional(),
 				retriedStages: z.array(z.string()).default([]),
 				browserReuse: z.object({ layerA: z.boolean(), layerB: z.boolean() }).nullish(),
 			})
@@ -88,6 +95,16 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 			read(join(root, "triage", `${run.runId}.triage.json`)),
 		);
 		const diagnosis = triage.success && triage.data.runId === run.runId ? triage.data : null;
+		const includedInStability = (run.status === "passed" || run.status === "failed") && !profile.data?.interrupted;
+		if (includedInStability) {
+			stabilityRuns.push({
+				run,
+				segments,
+				webEnvironment: profile.data?.webEnvironmentKeySha256,
+				retriedStages: profile.data?.retriedStages,
+				isolation: diagnosis?.targetCommitSha === run.targetCommitSha ? diagnosis.isolationTriages : [],
+			});
+		}
 		for (const outcome of diagnosis?.isolationTriages ?? []) {
 			if (outcome.hadInfraOrSignalFailure) continue;
 			const counts = isolation.get(outcome.testFile) ?? { runs: 0, failed: 0 };
@@ -123,6 +140,8 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 		results.push({
 			runId: run.runId,
 			platform: run.platformKey,
+			includedInStability,
+			detectedUnderLaunchd: telemetry?.launchdRuntime.detectedUnderLaunchd ?? null,
 			environment: run.environmentKeySha256,
 			commit: run.targetCommitSha,
 			status: run.status,
@@ -173,6 +192,7 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 		: [];
 	return {
 		invalidRecords,
+		stability: await summarizeStability(gitCommonDirectory, stabilityRuns),
 		allRuns: {
 			n: results.length,
 			wallMs: distribution(results.map((r) => r.wallMs)),

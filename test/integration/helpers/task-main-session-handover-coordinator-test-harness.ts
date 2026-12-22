@@ -236,6 +236,7 @@ async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixtu
 		RecoverableHookReviewLifecycleEventDeliveries["hasConfirmedTurnCompletion"]
 	>(async () => false);
 	let recoveryClock = Date.now();
+	const readRecoveryClock = vi.fn(() => recoveryClock);
 	const queryReportAcceptance = vi.fn(
 		async (input: Parameters<typeof queryCodexMainSessionHandoverReportAcceptance>[0]) => input.probe,
 	);
@@ -282,7 +283,7 @@ async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixtu
 			queryReportAcceptance,
 			prepareNativeFork,
 			prepareRecoveryNativeFork,
-			now: () => recoveryClock,
+			now: readRecoveryClock,
 			getTerminalManager: async () => manager,
 			loadScopedRuntimeConfig: async () => {
 				await beforeLoadingScopedRuntimeConfig();
@@ -338,6 +339,7 @@ async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixtu
 		prepareRecoveryNativeFork,
 		prepareTranscriptNativeFork,
 		acp,
+		readRecoveryClock,
 		advanceRecoveryClock: (milliseconds: number) => {
 			recoveryClock += milliseconds;
 		},
