@@ -76,6 +76,8 @@ export function buildDeployFollowTaskPrompt(request: DeployFollowTaskRequest): s
 		"4. 按 cline-kanban-local-deploy skill 使用 full_before_publication。authorization.sourceReference 固定为 kanban.crossDeviceSync.autoDeployAuthorizationQuote。",
 		`   - 授权原话（用户经 \`kanban cross-device-sync setup --auto-deploy true\` 登记，来源是该仓库 git config 的 ${CROSS_DEVICE_SYNC_GIT_CONFIG_SECTION}.autoDeployAuthorizationQuote）：「${request.authorizationQuote}」。`,
 		"   - 该授权只覆盖本次跟进区间内的本地部署与必要的回滚；任务级 Stop 与其他禁止限制仍然优先。",
+		"   - 核准授权原话、前驱和目标后，已有授权内且对其他工作影响小的阻塞由你自行解决。先查原执行与已有证据，可自行补齐隔离候选依赖、复核兼容性、等待在途检查、按执行预算恢复原请求，解决后继续部署。不要重复索取同一授权。",
+		"   - 仅在需要其他任务协调、扩大授权、中断会话或显著影响其他工作时，带具体阻塞和已尝试措施联系相应任务负责人或用户。禁止越过 Stop、质量失败及证据门禁。",
 		"5. 监控与回滚：",
 		"   - 用 `kanban deployment analyze` 跟踪本次执行，确认新版本可达、活会话在部署后仍被接回；",
 		"   - 出现不可接受的退化时，优先用 local deploy 的版本化回退恢复上一份已发布的构建产物（见 src/deployment/local-redeployment-versioned-rollback.ts 与部署合同），不要重新构建旧提交；",

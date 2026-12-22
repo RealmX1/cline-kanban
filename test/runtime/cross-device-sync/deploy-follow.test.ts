@@ -99,6 +99,8 @@ describe("cross-device-sync 跟进 deploy-ready", () => {
 		const prompt = buildDeployFollowTaskPrompt(requests[0] as DeployFollowTaskRequest);
 		expect(prompt).toContain("deploy-ready 前进就自动部署");
 		expect(prompt).toContain("cline-kanban-local-deploy");
+		expect(prompt).toContain("对其他工作影响小的阻塞由你自行解决");
+		expect(prompt).toContain("禁止越过 Stop、质量失败及证据门禁");
 		expect(prompt).toContain(deployed);
 		expect(prompt).toContain(`--from ${deployed} --to ${next}`);
 		expect(prompt).toContain("versioned-rollback");
