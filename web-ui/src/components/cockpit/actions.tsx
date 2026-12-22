@@ -5,10 +5,11 @@ import type {
 	CockpitReceipt,
 } from "@runtime-contract";
 import { CalendarClock, CheckCircle2, MessageSquarePlus } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { cockpitClient } from "./entry";
+import { hasPendingSubmission, requestKey, useRequest } from "./request";
 
 type ItemProps = { item: CockpitItem; onChange: () => void };
 function answerTarget(item: CockpitItem) {
@@ -29,49 +30,93 @@ function initialAnswers(item: CockpitItem): Answer[] {
 			},
 	);
 }
+// 同页多个答卷共享最新的编辑内容，只有最后一次编辑所在的表单负责防抖保存。
+type Edit = { version: number; answers: Answer[]; unsaved: boolean };
+type Group = { latest?: Edit; listeners: Set<(edit: Edit) => void>; expiry?: number };
+const drafts = new Map<string, Group>();
 function Answers({
+	refreshing,
 	item,
 	disabled,
 	onSubmit,
 }: {
 	item: CockpitItem;
+	refreshing: boolean;
 	disabled: boolean;
 	onSubmit: (answers: Answer[]) => void;
 }) {
-	const [answers, setAnswers] = useState(() => initialAnswers(item));
+	// 同一问题可以同时出现在详情和对话。单选按钮按表单分组，不能互相取消。
+	const formId = useId();
+	const draftKey = requestKey(item);
+	const [answers, setAnswers] = useState(() => drafts.get(draftKey)?.latest?.answers ?? initialAnswers(item));
 	const [draftNotice, setDraftNotice] = useState("");
-	const version = useRef(item.draft?.answerDraftEditVersion ?? 0);
+	const version = useRef(drafts.get(draftKey)?.latest?.version ?? item.draft?.answerDraftEditVersion ?? 0);
 	const dirty = useRef(false);
 	const latest = useRef(item);
 	latest.current = item;
 	useEffect(() => {
+		const group: Group = drafts.get(draftKey) ?? { listeners: new Set() };
+		window.clearTimeout(group.expiry);
+		drafts.set(draftKey, group);
+		const receive = (edit: Edit) => {
+			if (version.current >= edit.version) return;
+			dirty.current = false;
+			version.current = edit.version;
+			setAnswers(edit.answers);
+			setDraftNotice("已同步本页另一处的编辑");
+		};
+		group.listeners.add(receive);
+		return () => {
+			group.listeners.delete(receive);
+			if (group.listeners.size) return;
+			if (!group.latest || hasPendingSubmission(draftKey)) {
+				drafts.delete(draftKey);
+				return;
+			}
+			// 快速折起再展开时，写回或运行时快照可能还没跟上。只在本页短暂保留同一修订。
+			group.expiry = window.setTimeout(() => {
+				if (!group.listeners.size && drafts.get(draftKey) === group) drafts.delete(draftKey);
+			}, 10000);
+		};
+	}, [draftKey]);
+	useEffect(() => {
 		const edit = item.draft?.answerDraftEditVersion;
-		if (edit && edit > version.current && !dirty.current) {
+		if (edit && edit > version.current) {
+			if (dirty.current || drafts.get(draftKey)?.latest?.unsaved) {
+				setDraftNotice("其他页面有更新，提交前请核对。");
+				return;
+			}
 			version.current = edit;
+			const group = drafts.get(draftKey);
+			if (group) group.latest = undefined;
 			setAnswers(initialAnswers(item));
 			setDraftNotice("其他入口已更新草稿");
 		}
-	}, [item]);
+	}, [item, draftKey]);
 	useEffect(() => {
 		if (!dirty.current || disabled) return;
 		const editVersion = version.current;
 		let active = true;
 		let started = false;
 		const save = async () => {
-			if (started) return;
+			if (started || hasPendingSubmission(draftKey)) return;
 			started = true;
 			try {
-				const saved = await (await cockpitClient()).saveDraft.mutate({
+				const client = await cockpitClient();
+				if (hasPendingSubmission(draftKey) || version.current !== editVersion) return;
+				const saved = await client.saveDraft.mutate({
 					...answerTarget(latest.current),
 					answerDraftEditVersion: editVersion,
 					orderedQuestionAnswers: answers,
 				});
-				if (active) {
+				const local = drafts.get(draftKey)?.latest;
+				if (local?.version === editVersion) local.unsaved = !saved;
+				if (active && version.current === editVersion) {
 					dirty.current = !saved;
 					setDraftNotice(saved ? "已保存草稿" : "其他页面有更新，提交前请核对。");
 				}
 			} catch {
-				if (active) setDraftNotice("草稿暂未保存，请保留本页。");
+				if (active && version.current === editVersion) setDraftNotice("草稿暂未保存，请保留本页。");
 			}
 		};
 		const timer = window.setTimeout(() => void save(), 450);
@@ -89,12 +134,19 @@ function Answers({
 			if (dirty.current && version.current === editVersion && latest.current.capabilities.includes("answer"))
 				void save();
 		};
-	}, [answers, disabled]);
+	}, [answers, disabled, draftKey]);
 	function change(id: string, update: (answer: Answer) => Answer) {
 		dirty.current = true;
 		version.current = Math.max(Date.now(), version.current + 1);
 		setDraftNotice("正在保存草稿");
-		setAnswers((old) => old.map((a) => (a.decisionQuestionId === id ? update(a) : a)));
+		const next = answers.map((a) => (a.decisionQuestionId === id ? update(a) : a));
+		setAnswers(next);
+		const group = drafts.get(draftKey);
+		if (group) {
+			const edit = { version: version.current, answers: next, unsaved: true };
+			group.latest = edit;
+			for (const receive of group.listeners) receive(edit);
+		}
 	}
 	const complete = answers.length > 0 && answers.every((a) => a.freeformText?.trim() || a.selectedOptionIds.length);
 	return (
@@ -114,7 +166,7 @@ function Answers({
 								<input
 									className="mt-1 accent-accent"
 									type={q.selectionMode === "multiple" ? "checkbox" : "radio"}
-									name={q.decisionQuestionId}
+									name={`${formId}-${q.decisionQuestionId}`}
 									checked={answer.selectedOptionIds.includes(o.optionId)}
 									onChange={(e) => {
 										const selected = e.currentTarget.checked;
@@ -160,7 +212,7 @@ function Answers({
 				<Button
 					variant="primary"
 					className="min-h-11"
-					disabled={!complete || disabled}
+					disabled={!complete || disabled || refreshing}
 					onClick={() => {
 						dirty.current = false;
 						onSubmit(answers);
@@ -196,7 +248,7 @@ function receiptNotice(receipt: CockpitReceipt, item: CockpitItem) {
 		receipt.kind === "answer" &&
 		item.section === "handled" &&
 		item.handling &&
-		item.handlingVersion !== receipt.handlingVersion
+		(receipt.result === "recorded" || item.handlingVersion !== receipt.handlingVersion)
 	)
 		return null;
 	if (receipt.result === "superseded") {
@@ -210,6 +262,9 @@ function receiptNotice(receipt: CockpitReceipt, item: CockpitItem) {
 }
 
 export function CockpitActions({
+	channel = "cockpit",
+	expanded = true,
+	refreshing = false,
 	move,
 	readonly,
 	item,
@@ -218,6 +273,9 @@ export function CockpitActions({
 	point,
 	closePart,
 }: ItemProps & {
+	channel?: "cockpit" | "conversation";
+	expanded?: boolean;
+	refreshing?: boolean;
 	move: (href: string) => void;
 	readonly: boolean;
 	part: string | null;
@@ -227,141 +285,92 @@ export function CockpitActions({
 	const [mode, setMode] = useState<"hold" | "comment" | null>(null);
 	const [text, setText] = useState("");
 	const [time, setTime] = useState("");
-	const [busy, setBusy] = useState(false);
-	const [notice, setNotice] = useState<string | CockpitReceipt>("");
-	const storageKey = `cockpit.request.${item.itemId}.${item.occurrenceId}.${item.revision}`;
-	const [pending, setPending] = useState(() => sessionStorage.getItem(storageKey));
-	useEffect(() => {
-		let active = true;
-		const id = sessionStorage.getItem(storageKey);
-		if (!id) return;
-		setNotice("正在核对上次提交");
-		void cockpitClient()
-			.then((client) => client.getHandlingResult.mutate({ itemId: item.itemId, requestId: id }))
-			.then((receipt) => {
-				if (!active) return;
-				if (receipt) {
-					sessionStorage.removeItem(storageKey);
-					setPending(null);
-					setNotice(receipt);
-				} else setNotice("没有找到回执，请核对或取消未受理的请求。");
-			})
-			.catch(() => {
-				if (active) setNotice("暂时无法核对上次请求");
-			});
-		return () => {
-			active = false;
-		};
-	}, [storageKey, item.itemId]);
-	const checking = useRef(false);
+	const editing = mode ?? (part ? "comment" : null);
+	const compact = channel === "conversation";
+	const answerRequest = useRequest(item, false, !readonly, onChange);
+	const commentRequest = useRequest(item, true, !readonly && !compact, onChange);
+	const request = editing === "comment" ? commentRequest : answerRequest;
+	const { busy, notice } = request;
 	const capabilities = item.capabilities ?? [];
 	const [reply, setReply] = useState<CockpitItem["comments"][number]>();
 	const selectedPart = item.evidence.find((e) => e.partId === (reply?.partId ?? part));
-	const disabled = readonly || busy || !!pending;
+	const disabled = readonly || busy || !!request.pending;
+	const commentDisabled = readonly || commentRequest.busy || !!commentRequest.pending;
 	const body = {
 		itemId: item.itemId,
 		occurrenceId: item.occurrenceId,
 		questionId: item.questionId ?? undefined,
 		expectedRevision: item.revision,
 		expectedHandlingVersion: item.handlingVersion,
-		channel: "cockpit" as const,
+		channel,
 	};
-	function clear() {
-		sessionStorage.removeItem(storageKey);
-		setPending(null);
-	}
-	function finish(receipt: CockpitReceipt) {
-		clear();
-		setMode(null);
-		setReply(undefined);
-		closePart();
-		setText("");
-		setNotice(receipt);
+	function finish(receipt?: CockpitReceipt) {
+		if (!receipt) return;
+		if (receipt.result !== "cancelled") {
+			setMode(null);
+			setReply(undefined);
+			closePart();
+			setText("");
+		}
 		onChange();
 	}
-	async function check() {
-		if (!pending || checking.current) return;
-		checking.current = true;
-		try {
-			const result = await (await cockpitClient()).getHandlingResult.mutate({
-				itemId: item.itemId,
-				requestId: pending,
-			});
-			if (result) finish(result);
-			else setNotice("尚未查到回执，请稍后核对，不要重复提交。");
-		} catch {
-			setNotice("暂时无法核对，原请求已保留。");
-		} finally {
-			checking.current = false;
-		}
-	}
 	async function submit(action: CockpitAction) {
-		if (disabled) return;
-		setBusy(true);
-		setNotice("");
-		try {
-			sessionStorage.setItem(storageKey, action.requestId);
-			const receipt = await (await cockpitClient()).handleItem.mutate(action);
-			finish(receipt);
-		} catch (error) {
-			const data = error instanceof Error && "data" in error ? error.data : null;
-			if (
-				data &&
-				typeof data === "object" &&
-				"code" in data &&
-				["CONFLICT", "FORBIDDEN", "BAD_REQUEST"].includes(String(data.code))
-			) {
-				clear();
-				setNotice(
-					data.code === "BAD_REQUEST"
-						? "内容或格式暂不支持，请核对后再提交。"
-						: "事项已变化或操作不可用，请核对最新版。",
-				);
-				onChange();
-			} else {
-				setPending(action.requestId);
-				setNotice("提交结果未知，请核对回执。");
-			}
-		} finally {
-			setBusy(false);
-		}
+		if (!readonly) finish(await (action.kind === "comment" ? commentRequest : answerRequest).send(action));
 	}
-	async function cancelUnreceived() {
-		if (!pending || busy || readonly) return;
-		setBusy(true);
-		try {
-			const receipt = await (await cockpitClient()).handleItem.mutate({
-				...body,
-				requestId: pending,
-				kind: "cancelUnreceived",
-			});
-			if (receipt.result === "cancelled") {
-				clear();
-				setNotice("已取消未受理请求，可以重新操作。");
-			} else finish(receipt);
-		} catch {
-			setNotice("仍待核对，不能取消已经受理的操作。");
-		} finally {
-			setBusy(false);
-		}
-	}
-	const editing = mode ?? (part ? "comment" : null);
 	const held = item.section === "held";
-	const feedback = (
-		<div className="flex flex-wrap items-center gap-2 text-status-orange" role="status">
-			{typeof notice === "string" ? notice : receiptNotice(notice, item)}
-			{pending && (
-				<>
-					<Button disabled={readonly || busy} onClick={() => void check()}>
-						核对回执
-					</Button>
-					<Button disabled={readonly || busy} onClick={() => void cancelUnreceived()}>
-						取消未受理请求
-					</Button>
-				</>
-			)}
-		</div>
+	function feedback(operation: typeof request) {
+		const { notice, pending, busy } = operation;
+		const message = typeof notice === "string" ? notice : receiptNotice(notice, item);
+		if (!message && !pending) return null;
+		return (
+			<div className="flex flex-wrap items-center gap-2 text-status-orange" role="status">
+				{operation === commentRequest && pending ? "评论 · " : null}
+				{message}
+				{pending && !busy && (
+					<>
+						<Button disabled={readonly} onClick={async () => finish(await operation.check())}>
+							核对回执
+						</Button>
+						<Button
+							disabled={readonly}
+							onClick={async () =>
+								finish(await operation.send({ ...body, requestId: pending, kind: "cancelUnreceived" }))
+							}
+						>
+							取消未受理请求
+						</Button>
+					</>
+				)}
+			</div>
+		);
+	}
+	const answered =
+		typeof answerRequest.notice !== "string" &&
+		answerRequest.notice.kind === "answer" &&
+		answerRequest.notice.result !== "cancelled";
+	const answer = expanded && !answered && capabilities.includes("answer") && item.questionId && (
+		<Answers
+			refreshing={refreshing}
+			item={item}
+			disabled={disabled}
+			onSubmit={(orderedQuestionAnswers) =>
+				void submit({
+					...body,
+					questionId: item.questionId ?? "",
+					requestId: crypto.randomUUID(),
+					kind: "answer",
+					orderedQuestionAnswers,
+				})
+			}
+		/>
 	);
+	if (channel === "conversation")
+		return (
+			<div className="space-y-2">
+				{answer}
+				{feedback(answerRequest)}
+			</div>
+		);
 	return (
 		<section className="space-y-3">
 			{held && item.revisitAt !== null && (
@@ -369,21 +378,7 @@ export function CockpitActions({
 					{new Date(item.revisitAt).toLocaleString()}（{Intl.DateTimeFormat().resolvedOptions().timeZone}）再看
 				</p>
 			)}
-			{capabilities.includes("answer") && item.questionId && (
-				<Answers
-					item={item}
-					disabled={disabled}
-					onSubmit={(orderedQuestionAnswers) =>
-						void submit({
-							...body,
-							questionId: item.questionId ?? "",
-							requestId: crypto.randomUUID(),
-							kind: "answer",
-							orderedQuestionAnswers,
-						})
-					}
-				/>
-			)}
+			{answer}
 			<div className="flex flex-wrap gap-2">
 				{capabilities.includes("resume") && (
 					<Button
@@ -416,7 +411,7 @@ export function CockpitActions({
 				{capabilities.includes("comment") && (
 					<Button
 						className="min-h-11"
-						disabled={disabled}
+						disabled={commentDisabled}
 						icon={<MessageSquarePlus size={16} />}
 						onClick={() => setMode("comment")}
 					>
@@ -429,7 +424,12 @@ export function CockpitActions({
 					{answerWarning}
 				</p>
 			)}
-			{!editing && feedback}
+			{!editing && (
+				<>
+					{feedback(answerRequest)}
+					{feedback(commentRequest)}
+				</>
+			)}
 			{item.comments?.map((c) => (
 				<div key={c.recordId} className="rounded-lg bg-surface-2 p-3">
 					<p className="mb-1 text-xs text-text-secondary">
@@ -467,7 +467,7 @@ export function CockpitActions({
 							<Button
 								size="sm"
 								variant="ghost"
-								disabled={disabled}
+								disabled={commentDisabled}
 								onClick={() => {
 									setReply(c);
 									setMode("comment");
@@ -558,7 +558,7 @@ export function CockpitActions({
 							</Button>
 						</>
 					)}
-					{feedback}
+					{feedback(request)}
 				</DialogBody>
 			</Dialog>
 		</section>
