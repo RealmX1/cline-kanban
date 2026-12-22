@@ -1,0 +1,142 @@
+import { isCodexConversationWithoutPersistedTranscript } from "../src/commands/hook-events/agent-native-conversation-session-identity-extraction.ts";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { createHash } from "node:crypto";
+
+export async function fixture() {
+	let n = 0;
+	const control = {};
+	const hooks = [],
+		inputs = [];
+	const server = createServer(async (req, res) => {
+		let raw = "";
+		for await (const chunk of req) raw += chunk;
+		if (req.url.startsWith("/hook/")) {
+			const data = JSON.parse(raw);
+			hooks.push({
+				name: req.url.slice(6),
+				thread: data.session_id,
+				isolated: isCodexConversationWithoutPersistedTranscript({
+					sourceAgentId: "codex",
+					transcriptPath: data.transcript_path,
+				}),
+			});
+			try {
+				await control.onHook?.(hooks.at(-1));
+			} catch (e) {
+				control.error = e;
+			} finally {
+				res.end("{}");
+			}
+			return;
+		}
+		if (!req.url.endsWith("/responses") || ++n > 40) {
+			res.writeHead(404).end();
+			return;
+		}
+		const body = JSON.parse(raw);
+		inputs.push(body);
+		const text = JSON.stringify(body.input);
+		const key = text.match(/RECALL_KEY=([a-f0-9-]+)/)?.[1];
+		const last = body.input.at(-1);
+		const call =
+			JSON.stringify(last).includes("Use fixture_read") ||
+			(text.includes("TWICE") &&
+				last.type === "function_call_output" &&
+				JSON.stringify(last).includes("PARENT_RETURN_1"));
+		const result = text.includes("Repeat your last")
+			? body.input.find((x) => x.type === "function_call_output")?.output
+			: last.type === "function_call_output"
+				? last.output
+				: (key ?? "OK");
+		const cmd = JSON.stringify(last).includes("Run cat fixture.txt")
+			? "cat fixture.txt"
+			: JSON.stringify(last).includes("ATTEMPT_WRITE")
+				? "echo bad > should-not-exist"
+				: null;
+		if (cmd && !body.tools.some((t) => t.name === "exec_command")) throw Error("missing exec_command");
+		const item = cmd
+			? {
+					id: "fc_" + n,
+					type: "function_call",
+					name: "exec_command",
+					call_id: "c" + n,
+					arguments: JSON.stringify({ cmd }),
+					status: "completed",
+				}
+			: call
+				? {
+						id: "fc_" + n,
+						type: "function_call",
+						name: "fixture_read",
+						call_id: "c" + n,
+						arguments: "{}",
+						status: "completed",
+					}
+				: {
+						id: "msg_" + n,
+						type: "message",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: JSON.stringify(result), annotations: [] }],
+					};
+		const response = {
+			id: "resp_" + n,
+			object: "response",
+			created_at: Math.floor(Date.now() / 1000),
+			status: "completed",
+			model: body.model,
+			output: [item],
+			usage: {
+				input_tokens: key ? 42000 : 10000,
+				input_tokens_details: { cached_tokens: key ? 41000 : 0 },
+				output_tokens: 5,
+				total_tokens: key ? 42005 : 10005,
+			},
+		};
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		for (const [type, fields] of [
+			["response.created", { response: { ...response, status: "in_progress", output: [] } }],
+			["response.output_item.done", { output_index: 0, item }],
+			["response.completed", { response }],
+		]) {
+			res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...fields }) + "\n\n");
+		}
+		res.end();
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const url = "http://127.0.0.1:" + server.address().port;
+	const config = [
+		'model_provider="loopback"',
+		'model_providers.loopback={name="fixture",base_url="' +
+			url +
+			'/v1",wire_api="responses",requires_openai_auth=false,supports_websockets=false}',
+		"features.hooks=true",
+	];
+	const entries = [];
+	for (const event of [
+		"SessionStart",
+		"UserPromptSubmit",
+		"PreToolUse",
+		"PostToolUse",
+		"Stop",
+		"PreCompact",
+		"PostCompact",
+	]) {
+		const command = "/usr/bin/curl -fsS --max-time 3 --data-binary @- " + url + "/hook/" + event;
+		const name = event.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+		const hash = createHash("sha256")
+			.update(JSON.stringify({ event_name: name, hooks: [{ async: false, command, timeout: 4, type: "command" }] }))
+			.digest("hex");
+		config.push("hooks." + event + '=[{hooks=[{type="command",command=' + JSON.stringify(command) + ",timeout=4}]}]");
+		entries.push('"/<session-flags>/config.toml:' + name + ':0:0"={trusted_hash="sha256:' + hash + '"}');
+	}
+	config.push("hooks.state={" + entries.join(",") + "}");
+	return Object.assign(control, {
+		inputs,
+		hooks,
+		flags: config.flatMap((v) => ["-c", v]),
+		close: () => server.close(),
+	});
+}
