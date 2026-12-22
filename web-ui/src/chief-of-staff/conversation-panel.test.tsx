@@ -265,3 +265,60 @@ it("确认当前页旧草稿时不清除其他页面的不同草稿", async () =
 	expect(field.value).toBe("");
 	expect(localStorage.getItem("chief-preview-draft")).toBe("另页");
 });
+
+it("进入已转卡的修订页不会自行提交新版，未确认目标逐台显示", async () => {
+	const show = HTMLDialogElement.prototype.showModal;
+	HTMLDialogElement.prototype.showModal = vi.fn();
+	try {
+		const snapshot = {
+			messages: [
+				{
+					inputId: "one",
+					inputStatus: "completed",
+					recordedAt: 1,
+					text: "合成题面",
+					reply: "完成",
+					topic: { id: "one", label: "讨论" },
+					handoff: {
+						phase: "ready",
+						revision: 1,
+						cardId: "example",
+						brief: {
+							title: "样例",
+							goal: "合成题面",
+							observations: "无",
+							decisions: "无",
+							pending: "无",
+							rejected: "无",
+							acceptance: "完成",
+						},
+					},
+				},
+			],
+			writable: true,
+			cursor: 0,
+			opening: { decisions: [], gaps: [], asOf: "2026-01-01T00:00:00Z" },
+			hosting: {
+				host: "本机",
+				targets: [
+					{ board: "本地看板", ready: true },
+					{ board: "备用看板", ready: false },
+				],
+			},
+		};
+		vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify(snapshot)));
+		await mountChat();
+		expect(container.textContent).toContain("备用看板未确认");
+		const click = async (label: string) => {
+			const button = [...container.querySelectorAll("button")].find((b) => b.textContent === label);
+			if (!button) throw new Error(label);
+			await act(async () => button.click());
+		};
+		await click("未启动 · example");
+		await click("修订未启动卡");
+		expect(container.querySelector('input[name="goal"]')).toBeTruthy();
+		expect(JSON.stringify(vi.mocked(fetch).mock.calls)).not.toContain('"transfer"');
+	} finally {
+		HTMLDialogElement.prototype.showModal = show;
+	}
+});
