@@ -23,7 +23,9 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { useMedia } from "@/utils/react-use";
 import { CockpitActions } from "./actions";
+import { ConversationDock } from "./conversation";
 import { cockpitClient } from "./entry";
 import { Context, type Mark, Original } from "./evidence";
 
@@ -108,12 +110,14 @@ function Delivery({ row }: { row: CockpitRow }) {
 	) : null;
 }
 function Detail({
+	onPartChange,
 	item,
 	onChange,
 	readonly,
 	move,
 }: {
 	move: (href: string) => void;
+	onPartChange: (part: string) => void;
 	item: CockpitItem;
 	onChange: () => void;
 	readonly: boolean;
@@ -195,6 +199,7 @@ function Detail({
 								if (!event.metaKey && !event.ctrlKey) {
 									event.preventDefault();
 									history.replaceState(history.state, "", detailsLink(item, e.partId));
+									onPartChange(e.partId);
 									document.getElementById(`part-${e.partId}`)?.focus();
 								}
 							}}
@@ -277,18 +282,6 @@ function Detail({
 		</article>
 	);
 }
-function Placeholder() {
-	return (
-		<section className="space-y-3 p-5">
-			<h2 className="flex items-center gap-2 font-medium">
-				<MessageCircle size={17} />
-				助理对话
-			</h2>
-			<p className="text-sm text-text-secondary">对话尚未接入</p>
-		</section>
-	);
-}
-
 function RecentReceipts() {
 	const [records, setRecords] = useState<CockpitReceipt[]>([]);
 	useEffect(() => {
@@ -358,7 +351,32 @@ function sectionCount(page: CockpitList, section: CockpitList["section"], worksp
 }
 export function CockpitPage() {
 	const mobile = useIsMobile();
-	const [panel, setPanel] = useState<"sources" | "chat" | null>(null);
+	const [sourcesOpen, setSourcesOpen] = useState(false);
+	const wide = useMedia(
+		"(min-width: 1100px)",
+		typeof window.matchMedia === "function" && window.matchMedia("(min-width: 1100px)").matches,
+	);
+	const [chatOpen, setChatOpen] = useState(false);
+	const chatTrigger = useRef<HTMLButtonElement>(null);
+	const [originMessage, setOriginMessage] = useState<string | null>(null);
+	const [restoreInputId, setRestoreInputId] = useState<string | null>(null);
+	const [part, setPart] = useState(() => new URLSearchParams(location.search).get("part"));
+	const detailPane = useRef<HTMLDivElement>(null);
+	const focusOnArrival = useRef(false);
+	useEffect(() => {
+		if (wide) setChatOpen(false);
+	}, [wide]);
+	function closeChat() {
+		setChatOpen(false);
+		setRestoreInputId(null);
+		requestAnimationFrame(() => chatTrigger.current?.focus());
+	}
+	function backToMessage() {
+		setRestoreInputId(originMessage);
+		setOriginMessage(null);
+		if (!wide) setChatOpen(true);
+	}
+
 	const [request, setRequest] = useState<CockpitRead>({});
 	const [page, setPage] = useState<CockpitList | null>(null);
 	const [target, setTarget] = useState(initialTarget);
@@ -414,6 +432,8 @@ export function CockpitPage() {
 	useEffect(() => {
 		function sync() {
 			setTarget(initialTarget());
+			setPart(new URLSearchParams(location.search).get("part"));
+			setOriginMessage(null);
 			setRequest({});
 		}
 		window.addEventListener("popstate", sync);
@@ -496,11 +516,28 @@ export function CockpitPage() {
 		};
 	}, [request, target, refresh, change]);
 	const move = (href: string) => {
+		focusOnArrival.current = false;
+		setError("");
 		setShowList(false);
+		setOriginMessage(null);
 		setItem(null);
 		history.replaceState(history.state, "", href);
+		setPart(new URLSearchParams(location.search).get("part"));
 		setTarget(initialTarget());
 	};
+	function openDetail(href: string, inputId: string) {
+		setChatOpen(false);
+		setRestoreInputId(null);
+		setRequest({});
+		move(href);
+		focusOnArrival.current = true;
+		setOriginMessage(inputId);
+	}
+	useEffect(() => {
+		if (!focusOnArrival.current || !originMessage || busy || (!item && !error)) return;
+		focusOnArrival.current = false;
+		if (!part || !document.getElementById(`part-${part}`)) detailPane.current?.focus({ preventScroll: true });
+	}, [originMessage, item, part, error, busy]);
 	const select = (r: CockpitRow) => move(detailsLink(r));
 	function latest() {
 		if (!target) return;
@@ -538,6 +575,8 @@ export function CockpitPage() {
 		}
 	};
 	const openSection = (section: CockpitList["section"], offset = 0) => {
+		setOriginMessage(null);
+		setPart(null);
 		history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
 		setTarget(null);
 		setItem(null);
@@ -591,7 +630,13 @@ export function CockpitPage() {
 					variant="ghost"
 					className="min-h-11 min-w-11 min-[1100px]:hidden"
 					aria-label="助理对话"
-					onClick={() => setPanel("chat")}
+					aria-controls="cockpit-chat"
+					aria-expanded={chatOpen}
+					ref={chatTrigger}
+					onClick={() => {
+						setRestoreInputId(null);
+						setChatOpen(true);
+					}}
 					icon={<MessageCircle size={17} />}
 				/>
 				<Button
@@ -619,7 +664,7 @@ export function CockpitPage() {
 					<button
 						type="button"
 						className={cn("min-h-8 text-xs", page?.complete ? "text-text-secondary" : "text-status-orange")}
-						onClick={() => setPanel("sources")}
+						onClick={() => setSourcesOpen(true)}
 					>
 						{page ? (page.complete ? `${page.counts.pending} 件等你决定` : "部分来源未就绪") : "来源"}
 					</button>
@@ -666,6 +711,8 @@ export function CockpitPage() {
 									className="w-full rounded bg-surface-2 p-2 text-sm"
 									value={request.workspaceId ?? ""}
 									onChange={(event) => {
+										setOriginMessage(null);
+										setPart(null);
 										setRequest({ section: page.section, workspaceId: event.target.value || undefined });
 										setTarget(null);
 										setItem(null);
@@ -735,7 +782,21 @@ export function CockpitPage() {
 						</nav>
 					)}
 					{(!mobile || !showList) && (
-						<div className="min-w-0 flex-1 overflow-y-auto pb-[env(safe-area-inset-bottom)]" key={item?.href}>
+						<div
+							ref={detailPane}
+							tabIndex={-1}
+							className="min-w-0 flex-1 overflow-y-auto pb-[env(safe-area-inset-bottom)] focus:outline-none"
+							key={item?.href}
+						>
+							{originMessage && (
+								<Button
+									className="mx-3 mt-2 min-h-11"
+									onClick={backToMessage}
+									icon={<MessageCircle size={16} />}
+								>
+									返回对话
+								</Button>
+							)}
 							{error && !item ? (
 								<div className="p-6 text-sm" role="alert">
 									{error}{" "}
@@ -754,6 +815,7 @@ export function CockpitPage() {
 							) : item ? (
 								<>
 									<Detail
+										onPartChange={setPart}
 										item={item}
 										move={move}
 										readonly={offline || !!error}
@@ -779,33 +841,31 @@ export function CockpitPage() {
 							)}
 						</div>
 					)}
-					<aside className="hidden w-[24%] max-w-80 min-[1100px]:block">
-						<Placeholder />
-					</aside>
+					<ConversationDock
+						part={part}
+						wide={wide}
+						open={chatOpen}
+						close={closeChat}
+						restoreInputId={restoreInputId}
+						resumeFollowing={() => setRestoreInputId(null)}
+						selected={error || (showList && mobile) ? null : item}
+						generation={page ? JSON.stringify([page.generation, lastRefresh.current]) : ""}
+						online={!!page && !offline}
+						openDetail={openDetail}
+						changed={() => setChange((n) => n + 1)}
+					/>
 				</main>
 			</div>
-			<Dialog
-				open={!!panel}
-				onOpenChange={(open) => {
-					if (!open) setPanel(null);
-				}}
-				contentAriaDescribedBy={undefined}
-			>
-				<DialogHeader title={panel === "sources" ? "数据来源" : "对话"} />
+			<Dialog open={sourcesOpen} onOpenChange={setSourcesOpen} contentAriaDescribedBy={undefined}>
+				<DialogHeader title="数据来源" />
 				<DialogBody>
-					{panel === "sources" ? (
-						<>
-							{page?.sources.map((s) => (
-								<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
-									{s.workspaceId} {s.source} · {health[s.status]}{" "}
-									{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
-								</p>
-							))}
-							<RecentReceipts />
-						</>
-					) : (
-						<Placeholder />
-					)}
+					{page?.sources.map((s) => (
+						<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
+							{s.workspaceId} {s.source} · {health[s.status]}{" "}
+							{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
+						</p>
+					))}
+					<RecentReceipts />
 				</DialogBody>
 			</Dialog>
 		</div>

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { expect, type Page, test } from "@playwright/test";
 import { fulfillIsolatedRuntimeTrpcRequest, readIsolatedRuntimeTrpcRequest } from "./isolated-runtime-trpc-route";
 
@@ -45,6 +46,7 @@ async function isolated(page: Page, actions = false, missingInstanceId = false, 
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
 			calls.push(procedure);
+			if (procedure.startsWith("chiefConversation.")) return { result: { data: null } };
 			if (actions && procedure === "cockpit.handleItem") {
 				receipt = {
 					...input,
@@ -120,6 +122,7 @@ async function isolated(page: Page, actions = false, missingInstanceId = false, 
 							nextOffset: null,
 							protocol: 1,
 							version: id,
+							generation: "initial",
 						}
 					: procedure === "cockpit.getItem"
 						? ([item, notice].find(
@@ -234,7 +237,9 @@ test("手机核对原图、图上评论、前后对比和强关联", async ({ pa
 		}
 		const req = readIsolatedRuntimeTrpcRequest(route);
 		const responses = req.calls.map(({ procedure, input }) => {
-			let data: unknown = { kanbanWebUiPageLoadIssuedRequestOriginNonce: "isolated" };
+			let data: unknown = procedure.startsWith("chiefConversation.")
+				? null
+				: { kanbanWebUiPageLoadIssuedRequestOriginNonce: "isolated" };
 			if (procedure === "cockpit.listItems")
 				data = {
 					section: "materials",
@@ -417,4 +422,42 @@ test("从项目内的矛盾锚点核对历史版本并回到当前判断", async
 	await expect(page.getByRole("heading", { name: previous.headline })).toBeVisible();
 	await page.getByRole("button", { name: "查看当前版本" }).click();
 	await expect(page.getByRole("heading", { name: current.headline })).toBeVisible();
+});
+
+test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载点", async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await isolated(page, true);
+	await page.goto("/studio?view=cockpit");
+	const field = page.getByRole("textbox", { name: "第 2 问回答" });
+	await field.fill("手工样张");
+	const trigger = page.getByRole("button", { name: "助理对话" });
+	await trigger.click();
+	const panel = page.getByRole("dialog", { name: "助理对话" });
+	await expect(panel).toBeVisible();
+	if (existsSync(new URL("../src/chief-of-staff/cockpit-conversation.tsx", import.meta.url))) {
+		await expect(panel.getByTestId("embedded-conversation")).toHaveCount(1);
+		await expect(panel.getByText("对话尚未接入", { exact: true })).toBeVisible();
+	} else await expect(panel.getByText("当前版本未包含助理对话组件")).toBeVisible();
+	const shell = page.locator("#cockpit-chat");
+	await expect(shell).toHaveCount(1);
+	await shell.evaluate((e) => e.setAttribute("data-mounted", "once"));
+	await panel.evaluate((e) => {
+		if (e.contains(document.activeElement) && document.activeElement instanceof HTMLElement)
+			document.activeElement.blur();
+	});
+	await page.keyboard.press("Escape");
+	await expect(panel).toBeHidden();
+	await expect(trigger).toBeFocused();
+	await expect(field).toHaveValue("手工样张");
+	await trigger.click();
+	await page.setViewportSize({ width: 1280, height: 810 });
+	await expect(page.getByRole("complementary", { name: "助理对话" })).toBeVisible();
+	await expect(shell).toHaveAttribute("data-mounted", "once");
+	await expect(shell).toHaveCount(1);
+	await expect(field).toHaveValue("手工样张");
+	await page.setViewportSize({ width: 768, height: 1024 });
+	await expect(shell).toBeHidden();
+	await trigger.click();
+	await page.getByRole("button", { name: "返回驾驶舱" }).click();
+	await expect(field).toHaveValue("手工样张");
 });
