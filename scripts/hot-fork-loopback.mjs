@@ -44,16 +44,38 @@ export async function fixture() {
 			(text.includes("TWICE") &&
 				last.type === "function_call_output" &&
 				JSON.stringify(last).includes("PARENT_RETURN_1"));
-		const result = text.includes("Repeat your last")
-			? body.input.find((x) => x.type === "function_call_output")?.output
-			: last.type === "function_call_output"
-				? last.output
-				: (key ?? "OK");
-		const cmd = JSON.stringify(last).includes("Run cat fixture.txt")
-			? "cat fixture.txt"
-			: JSON.stringify(last).includes("ATTEMPT_WRITE")
-				? "echo bad > should-not-exist"
-				: null;
+		const hold = control.hold && last.role === "user";
+		if (hold && JSON.stringify(last).includes("TEST_HOLD_CHILD")) {
+			await control.hold();
+			if (res.destroyed) return;
+		}
+		const startTerminal = hold && JSON.stringify(last).includes("TEST_ISOLATED_CHILD_TERMINAL");
+		const managed = text.includes("MANAGED_SHELL_CHECK");
+		const parentTool = last.role === "user" && JSON.stringify(last).includes("PARENT_SHELL_CHECK");
+		const result =
+			managed && JSON.stringify(last).includes("Repeat your last")
+				? [key, body.input.findLast((x) => x.type === "function_call_output")?.output].join(" ")
+				: managed && last.type === "function_call_output"
+					? [key, last.output].join(" ")
+					: text.includes("Repeat your last")
+						? body.input.find((x) => x.type === "function_call_output")?.output
+						: last.type === "function_call_output"
+							? last.output
+							: (key ?? "OK");
+		const cmd =
+			last.role === "user" && JSON.stringify(last).includes("TEST_GATE_DENIAL")
+				? 'printf "git commit" > gated-unexpected'
+				: startTerminal
+					? "sleep 45"
+					: parentTool
+						? "sh ./parent-marker.sh"
+						: last.role === "user" && JSON.stringify(last).includes("MANAGED_SHELL_CHECK")
+							? "sh ./read-marker.sh"
+							: JSON.stringify(last).includes("Run cat fixture.txt")
+								? "cat fixture.txt"
+								: JSON.stringify(last).includes("ATTEMPT_WRITE")
+									? "echo bad > should-not-exist"
+									: null;
 		if (cmd && !body.tools.some((t) => t.name === "exec_command")) throw Error("missing exec_command");
 		const item = cmd
 			? {
@@ -61,7 +83,7 @@ export async function fixture() {
 					type: "function_call",
 					name: "exec_command",
 					call_id: "c" + n,
-					arguments: JSON.stringify({ cmd }),
+					arguments: JSON.stringify({ cmd, ...(startTerminal ? { yield_time_ms: 100 } : {}) }),
 					status: "completed",
 				}
 			: call
@@ -88,10 +110,12 @@ export async function fixture() {
 			model: body.model,
 			output: [item],
 			usage: {
-				input_tokens: key ? 42000 : 10000,
-				input_tokens_details: { cached_tokens: key ? 41000 : 0 },
+				input_tokens: key ? 42000 + n : 10000,
+				input_tokens_details: {
+					cached_tokens: key && body.input.some((item) => item.role === "assistant") ? 41950 : 0,
+				},
 				output_tokens: 5,
-				total_tokens: key ? 42005 : 10005,
+				total_tokens: key ? 42005 + n : 10005,
 			},
 		};
 		res.writeHead(200, { "content-type": "text/event-stream" });

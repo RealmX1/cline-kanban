@@ -1232,6 +1232,8 @@ async function runCodexHookSubcommand(
 			transcriptPath: readAgentNativeConversationTranscriptPathFromHookPayload(hookPayload),
 		})
 	) {
+		// 临时分支仍受所属任务的决定变更约束。只运行拒绝判据，不写身份、活动、通知和队列。
+		if (await denyToolCallWhenTaskDependsOnChangedDecision(payload, options)) return;
 		process.stdout.write("{}\n");
 		return;
 	}

@@ -140,6 +140,12 @@ export async function boundaries({ start, turns, port, mock }) {
 	);
 	assert(events.length && events.every((h) => h.isolated));
 	console.log(JSON.stringify({ isolatedHooks: events.length, events: [...new Set(events.map((h) => h.name))] }));
-	console.log(JSON.stringify({ manual: true, elapsed, retained: body.includes("PARENT_RETURN_2") }));
-	assert(body.includes("PARENT_RETURN_2") && !body.includes("CHILD_RESULT_"));
+	console.log(
+		JSON.stringify({
+			manual: true,
+			elapsed,
+			retained: body.includes("PARENT_RETURN_1") && body.includes("PARENT_RETURN_2"),
+		}),
+	);
+	assert(body.includes("PARENT_RETURN_1") && body.includes("PARENT_RETURN_2") && !body.includes("CHILD_RESULT_"));
 }

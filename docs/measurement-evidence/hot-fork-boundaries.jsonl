@@ -1,8 +1,9 @@
 {"direct":{"projected":true,"literal":false,"tools":true,"instructions":true},"viaSeed":{"projected":true,"literal":false,"tools":true,"instructions":true},"between":{"projected":true,"literal":false,"tools":true,"instructions":true}}
-[{"tool":true,"messages":5,"cacheKey":true},{"tool":true,"messages":5,"cacheKey":true},{"tool":true,"messages":5,"cacheKey":false},{"tool":true,"messages":5,"cacheKey":false}]
 {"index":0,"calls":1,"continued":true}
 {"index":1,"calls":1,"continued":true}
 {"i":0,"first":false,"second":false,"aborted":true}
 {"i":1,"first":true,"second":false,"aborted":true}
 {"isolatedHooks":29,"events":["SessionStart","UserPromptSubmit","Stop","PreToolUse","PostToolUse"]}
-{"manual":true,"elapsed":6.128583000000162,"retained":true}
+{"manual":true,"elapsed":7.7657500000000255,"retained":true}
+[{"tool":true,"messages":5,"cacheKey":true},{"tool":true,"messages":5,"cacheKey":true},{"tool":true,"messages":5,"cacheKey":false},{"tool":true,"messages":5,"cacheKey":false}]
+{"afterDrop":"active","pending":1,"childState":"idle","childTerminals":0,"parentState":"idle","parentTerminals":0}
