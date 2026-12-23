@@ -14,7 +14,15 @@ import { ConversationConnection } from "./connection";
 import { type ConversationDriver, ConversationService, type Exchange } from "./conversation";
 import type { LookupTask } from "./lookup";
 import { launchModel } from "./model-process";
-import { asChange, asksOpinion, clarification, classify, needsContext, splitQuestion } from "./requirement";
+import {
+	asChange,
+	asksOpinion,
+	clarification,
+	classify,
+	lookupAfterFailure,
+	needsContext,
+	splitQuestion,
+} from "./requirement";
 import { openTopics, ownership, selectTopic } from "./topics";
 
 type LocalControl = LocalPort & {
@@ -182,7 +190,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 	};
 	// 分线不依赖判意图。先按当前委托所在讨论（或主聊）判读。只有路由和要求均一致时才复用。
 	type Meaning = Awaited<ReturnType<typeof interpret>>;
-	let preview: { id: string; discussion: string; subject: string | null; value: Meaning } | undefined;
+	let preview: { id: string; discussion: string; subject: string | null; value: Meaning | null } | undefined;
 	const choose: ConversationDriver["choose"] = async (prompt, signal, message) => {
 		preview = undefined;
 		if (!model?.choose) return;
@@ -193,7 +201,9 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			if (!message || forward(message) || requestToContinue(message) || /不变[。！!]?$/u.test(message.text.trim()))
 				return;
 			const subject = pending?.expected ? await pending.owner.control.subject(pending.expected) : null;
-			const value = await interpret(message, predicted, subject, AbortSignal.any([signal, stop.signal]));
+			const value = await interpret(message, predicted, subject, AbortSignal.any([signal, stop.signal])).catch(
+				() => null,
+			);
 			return { id: message.inputId, discussion: predicted, subject, value };
 		};
 		const prepared = prepare().catch(() => undefined);
@@ -210,18 +220,37 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			await prepared;
 		}
 	};
-	function readMeaning(...args: Parameters<typeof interpret>) {
+	async function readMeaning(...args: Parameters<typeof interpret>): Promise<Meaning> {
 		const cached = preview;
 		preview = undefined;
-		if (
+		const [message, discussion, subject, signal, cancelled] = args;
+		const reusable =
 			cached &&
-			cached.id === args[0].inputId &&
-			cached.discussion === args[1] &&
-			cached.subject === args[2] &&
-			!args[4]?.length
-		)
-			return Promise.resolve(cached.value);
-		return interpret(...args);
+			cached.id === message.inputId &&
+			cached.discussion === discussion &&
+			cached.subject === subject &&
+			!cancelled?.length;
+		if (reusable && cached.value) return cached.value;
+		// 同一讨论和要求的预判失败已消耗第一次机会。只重试读取，不能重复任何委托操作。
+		for (let attempt = reusable ? 1 : 0; ; attempt++) {
+			signal.throwIfAborted();
+			try {
+				return await interpret(...args);
+			} catch (error) {
+				signal.throwIfAborted();
+				if (closed) throw error;
+				if (!attempt) continue;
+				if (cancelled?.length || !lookupAfterFailure(message.text)) throw error;
+				return {
+					reading: { kind: "lookup", terms: [] },
+					card: undefined,
+					question: undefined,
+					terms: [],
+					proposal: undefined,
+					asksProgress: undefined,
+				};
+			}
+		}
 	}
 	const lookup = async (
 		message: Exchange,
@@ -663,7 +692,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				let saving = false;
 				try {
 					const subject = await control.subject(expected);
-					const { reading, proposal } = await readMeaning(
+					const { reading, proposal } = await interpret(
 						message,
 						owner.discussionId,
 						subject,

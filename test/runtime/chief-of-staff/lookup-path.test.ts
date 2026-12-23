@@ -89,3 +89,31 @@ it("按解码后的字段识别路径，JSON 控制字符和单个反斜杠不�
 	}
 	expect(safeLookupReply('{"answer":"\\u002fUsers/mock/blue"}')).toBe(false);
 });
+
+it("只识别工作树目录里的规范卡号，不返回路径中的其他字段", () => {
+	const card = "b3c4d";
+	for (const path of [
+		`~/worktrees/${card}/稿件/内页`,
+		`D:\\worktrees\\${card}\\index`,
+		`%2Fprivate%2Fworktrees%2F${card}%2Fsample`,
+		`worktrees/${card}/page`,
+	])
+		expect(maskLocalPaths(path)).toBe(`【本机路径 · 卡 ${card}】`);
+	for (const path of [
+		"~/worktrees/other-file/mock",
+		"~/worktrees/123456/demo",
+		`~/mock/${card}/page`,
+		`~/worktrees/${card}`,
+	])
+		expect(maskLocalPaths(path)).toBe("【本机路径】");
+});
+
+it("相对工作树和相邻的两条路径都只保留卡号", () => {
+	const one = "b1b2a",
+		two = "a1c2e";
+	for (const prefix of ["./", "../", ".cline/", "../.cline/"])
+		expect(maskLocalPaths(`${prefix}worktrees/${one}/private-demo`)).toBe(`【本机路径 · 卡 ${one}】`);
+	expect(maskLocalPaths(`~/worktrees/${one}/first worktrees/${two.toUpperCase()}/next`)).toBe(
+		`【本机路径 · 卡 ${one}】 【本机路径 · 卡 ${two}】`,
+	);
+});

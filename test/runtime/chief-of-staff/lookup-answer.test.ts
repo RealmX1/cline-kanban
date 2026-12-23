@@ -393,3 +393,45 @@ it("没选卡片不能借验收未做宣称上线，补全后超出短答上限�
 	expect(pick).toHaveBeenCalledTimes(2);
 	expect(result).not.toMatch(/乙|已经能用/);
 });
+
+it("同一句的相邻引文合并，夹有其他解释时保留两段节选和一份完整原句", async () => {
+	const data = source();
+	const sentence = "标题用粗体，页码用灰色。";
+	data.words[0] = { text: sentence, at };
+	const ask = (answer: string) =>
+		run(
+			async () =>
+				JSON.stringify({
+					answer,
+					ids: ["W1"],
+					quotes: [
+						{ id: "W1", text: "标题用粗体" },
+						{ id: "W1", text: "页码用灰色" },
+					],
+				}),
+			data,
+		);
+	const merged = await ask("写过「标题用粗体」和「页码用灰色」。");
+	expect(merged.split("\n出处")[0]).toBe(`写过「${sentence}」。`);
+	const separate = await ask("标题是「标题用粗体」，另一个条件是「页码用灰色」。");
+	expect(separate.split("\n出处")[0]).toBe("标题是「标题用粗体」（节选），另一个条件是「页码用灰色」（节选）。");
+	expect(separate).toContain("完整原句");
+	expect(separate).toContain(sentence);
+});
+
+it("两处相邻第三处隔开时不能吞掉中间的引文", async () => {
+	const data = source();
+	const whole = "内页用蓝色，封面用灰色，书脊用金色。";
+	data.words[0] = { text: whole, at };
+	const parts = ["内页用蓝色", "封面用灰色", "书脊用金色"];
+	const result = await run(
+		async () =>
+			JSON.stringify({
+				answer: "你说过「内页用蓝色」和「封面用灰色」，还说「书脊用金色」。",
+				ids: ["W1"],
+				quotes: parts.map((text) => ({ id: "W1", text })),
+			}),
+		data,
+	);
+	for (const part of parts) expect(result.split("\n出处")[0]).toContain(`「${part}」（节选）`);
+});

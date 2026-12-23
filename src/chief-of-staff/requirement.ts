@@ -47,6 +47,26 @@ export function asksOpinion(text: string): boolean {
 		value,
 	);
 }
+/** 判读两次失败后只接住清楚的提问，不能把附带改动的输入当成纯查询放行。 */
+export function lookupAfterFailure(text: string) {
+	const value = text.trim();
+	if (!value || mixed.test(value) || asksOpinion(value)) return false;
+	if (
+		/[。；;！!？?\n]\s*\S/u.test(value) ||
+		/[，,](?!\s*(?:现在|之前|以前|当时|后来|目前|有没有|怎么|是否))/u.test(value)
+	)
+		return false;
+	if (!asks.test(value) && !recall.test(value) && !/(?:了没|呢|如何)$/u.test(value)) return false;
+	if (
+		/(?:帮我|请你|能否|能不能|可以|麻烦|请|把|给我).*(?:建卡|建张卡|下发|派活|取消|作废|撤回|撤销|调整|修改|缩小|放宽|暂停|停掉|改为|改成|改一下|改下|改掉|换成|部署|执行|提交|推送)/u.test(
+			value,
+		)
+	)
+		return false;
+	if (/(?:同意|改主意|不要|只要|别再|改用|请做|开始做|转告|继续做|能改|能换|停掉|暂停一下)/u.test(value)) return false;
+	return classify(value, { kind: "lookup", terms: [] }, true).kind === "lookup";
+}
+
 /** 附问必须逐字来自本条消息的一端，不能把句中的否定、主语或条件偷偷删掉。 */
 export function splitQuestion(text: string, reading: Interpretation) {
 	const stripThanks = (value: string) =>

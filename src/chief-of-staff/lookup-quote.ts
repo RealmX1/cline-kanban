@@ -17,10 +17,10 @@ export function uniqueSentence(
 	bounds: Span = { start: 0, end: source.length },
 	selected = false,
 ) {
-	if (!part || part.includes(pathMarker)) return;
+	if (!part || part.match(pathMarker)) return;
 	const paths = localPaths(source);
-	for (const match of source.matchAll(/【本机路径】/gu))
-		paths.push({ start: match.index, end: match.index + pathMarker.length });
+	for (const match of source.matchAll(pathMarker))
+		paths.push({ start: match.index, end: match.index + match[0].length });
 	paths.sort((a, b) => a.start - b.start);
 	let prior: Sentence | undefined;
 	let left = 0;

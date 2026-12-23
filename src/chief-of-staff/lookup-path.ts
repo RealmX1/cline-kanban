@@ -1,11 +1,11 @@
-export const pathMarker = "【本机路径】";
+export const pathMarker = /【本机路径(?: · 卡 [0-9a-f]{5})?】/gu;
 
-type Span = { start: number; end: number };
+type Span = { start: number; end: number; task?: { id: string; start: number; end: number } };
 
 // 网址只略过主机和路径，仍检查查询参数、片段、标点后面的本机路径。
 // 单个斜杠词可以是命令或并列用语。除已知系统目录外，绝对路径至少要有两级。
 const startPattern =
-	/https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[\p{L}\p{N}._~+%/-]*)?|(?<![a-z0-9_])(?:file:|[a-z]:[\\/]|(?:smb|afp):\/\/)|(?:\\\\|\/\/)(?=[\p{L}\p{N}._-]+[\\/])|(?:~[\w.-]*|\$HOME|\$\{HOME\})\/|\/(?:Users|private|Volumes|Library|System|Applications|Network)(?![\p{L}\p{N}._-])|\/(?:home|tmp|etc|var|opt|usr|bin|sbin|dev|root|mnt|media|run|srv|workspace)\/|(?<![\p{L}\p{N}._/-])\/(?=[\p{L}\p{N}._-]+\/)/giu;
+	/https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[\p{L}\p{N}._~+%/-]*)?|(?<![\w./-])(?:\.{1,2}[\\/])*(?:\.cline[\\/])?worktrees(?=[\\/][a-f\d]{5}[\\/])|(?<![a-z0-9_])(?:file:|[a-z]:[\\/]|(?:smb|afp):\/\/)|(?:\\\\|\/\/)(?=[\p{L}\p{N}._-]+[\\/])|(?:~[\w.-]*|\$HOME|\$\{HOME\})\/|\/(?:Users|private|Volumes|Library|System|Applications|Network)(?![\p{L}\p{N}._-])|\/(?:home|tmp|etc|var|opt|usr|bin|sbin|dev|root|mnt|media|run|srv|workspace)\/|(?<![\p{L}\p{N}._/-])\/(?=[\p{L}\p{N}._-]+\/)/giu;
 const quotes: Record<string, string> = { '"': '"', "'": "'", "`": "`", "「": "」", "『": "』", "“": "”", "‘": "’" };
 
 // 路径可以包含空格、括号和逗号。没有外层引号时，无法确定尾段归属就多遮，不留下半个目录名。
@@ -29,7 +29,9 @@ function pathEnd(text: string, start: number, from: number) {
 		if (
 			/[ \t]/u.test(ch) &&
 			text[end - 1] !== "\\" &&
-			/^(?:[~/]|\$HOME|[a-z]:[\\/]|(?:https?|file|smb|afp):)/iu.test(text.slice(end + 1))
+			/^(?:[~/]|\$HOME|(?:\.{1,2}[\\/])*(?:\.cline[\\/])?worktrees[\\/][a-f\d]{5}[\\/]|[a-z]:[\\/]|(?:https?|file|smb|afp):)/iu.test(
+				text.slice(end + 1),
+			)
 		)
 			break;
 		// 扩展名后面跟的是正文。若后续还有目录分隔符，则仍是路径的一部分。
@@ -67,7 +69,14 @@ export function localPaths(source: string): Span[] {
 	for (let m = pattern.exec(text); m; m = pattern.exec(text)) {
 		if (/^https?:/iu.test(m[0])) continue;
 		pattern.lastIndex = pathEnd(text, m.index, pattern.lastIndex);
-		ranges.push({ start: offset(m.index), end: offset(pattern.lastIndex) });
+		const start = offset(m.index);
+		const task = /(?:^|[\\/])worktrees[\\/]([0-9a-f]{5})[\\/]/iu.exec(text.slice(m.index, pattern.lastIndex));
+		const card = task?.[1] && {
+			id: task[1].toLowerCase(),
+			start: offset(m.index + task.index),
+			end: offset(m.index + task.index + task[0].length),
+		};
+		ranges.push({ start, end: offset(pattern.lastIndex), task: card || undefined });
 	}
 	return ranges;
 }
@@ -79,7 +88,9 @@ export function maskLocalPaths(text: string, start = 0, end = text.length) {
 	for (const path of localPaths(text)) {
 		if (path.end <= start) continue;
 		if (path.start >= end) break;
-		result += text.slice(cursor, Math.max(cursor, path.start)) + pathMarker;
+		const card = path.task;
+		const marker = card && card.start >= start && card.end <= end ? `【本机路径 · 卡 ${card.id}】` : "【本机路径】";
+		result += text.slice(cursor, Math.max(cursor, path.start)) + marker;
 		cursor = path.end;
 	}
 	return result + text.slice(cursor, end);

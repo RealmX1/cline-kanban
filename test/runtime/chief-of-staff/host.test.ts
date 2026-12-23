@@ -796,3 +796,36 @@ it("相互独立的表头和图幅比例通过模型管道，重启逐份复核�
 	expect(after?.reply).not.toMatch(/71%|配额|private|暂不可展示/);
 	expect(after).not.toHaveProperty("lookupMaterials");
 });
+
+it("预判失败只补判一次，仍能理解工作要求", async () => {
+	const { launch } = await trial();
+	const host = await launch();
+	await send(host, "只检查试读章节。");
+	expect(await readFile(join(root, "model", "read-attempts"), "utf8")).toBe("2");
+	expect((await host.basis())?.text).toBe("只检查试读章节。");
+});
+it("显式新话题没有预判，两次失败的明显提问直接查证，不签发工作", async () => {
+	const { launch, read } = await trial();
+	const host = await launch();
+	await send(host, "试排做完了吗？", { fresh: true });
+	expect(await readFile(join(root, "model", "read-attempts"), "utf8")).toBe("2");
+	const last = (await host.connection.snapshot()).messages.at(-1);
+	expect(last?.lookup).toBe(true);
+	expect(last?.reply).not.toContain("请稍后再试");
+	expect(await host.basis()).toBeNull();
+	expect((await read()).decisions).toHaveLength(0);
+});
+it("绑定卡判读双败只接住纯问题，不能把附带的改口当作无关", async () => {
+	const { launch, activate, control, read, followUp } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const query = await send(host, "试排进行到哪一步了？");
+	expect(await readFile(join(root, "model", "read-attempts"), "utf8")).toBe("2");
+	expect((await host.connection.snapshot()).messages.at(-1)?.lookup).toBe(true);
+	expect((await control.read()).inputs.filter((i) => i.id === query).map((i) => i.result)).toEqual(["unrelated"]);
+	const change = await send(host, "试排改为单栏。什么时候做好？");
+	expect((await control.read()).inputs.find((i) => i.id === change)?.result).toBe("clarify");
+	expect((await read()).decisions[0]?.currentVersion).toBe(1);
+	expect(followUp).not.toHaveBeenCalled();
+});

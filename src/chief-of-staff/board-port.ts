@@ -298,7 +298,7 @@ async function conversationStorage(
 				? []
 				: ledger.decisions.flatMap((d) => {
 						const current = answerCurrentDecision(ledger, d.decisionId)?.current;
-						if (!current) return [];
+						if (!current || current.quotes.some((q) => q.hidden)) return [];
 						const content = maskLocalPaths(current.content);
 						const readable = current.quotes.flatMap((q, i) => {
 							const ref = sources.get(current.reference)?.[i];
@@ -310,11 +310,20 @@ async function conversationStorage(
 							)
 								return [];
 							const u = findUtteranceByReference(index.utterances, ref.utteranceId);
-							if (!u || hidden.has(u.utteranceId)) return [];
-							const quote = maskedQuote(u, q.quoteText)?.text;
+							if (!u || (hidden.has(u.utteranceId) && !safeUtterance(u))) return [];
+							const display = maskedQuote(u, q.quoteText, hidden.get(u.utteranceId), current.content);
+							const quote = display?.text;
 							if (!quote || !permitted([quote, content])) return [];
-							return [{ quote, at: u.utteredAt, selected: q.selectedOptions?.includes(current.content) }];
+							return [
+								{
+									quote,
+									at: u.utteredAt,
+									excerpt: display?.excerpt,
+									selected: q.selectedOptions?.includes(current.content),
+								},
+							];
 						});
+						if (readable.length !== current.quotes.length) return [];
 						const chosen = readable.find((q) => q.selected) ?? readable[0];
 						if (!chosen) return [];
 						return [
@@ -323,7 +332,7 @@ async function conversationStorage(
 								status: d.withdrawal ? "已撤回" : current.status,
 								content,
 								quote: chosen.quote,
-								source: `${when(chosen.at)} 「${chosen.quote}」`,
+								source: `${when(chosen.at)} ${chosen.excerpt ? "（节选）" : ""}「${chosen.quote}」`,
 								date: when(current.recordedAt).slice(0, 10),
 							},
 						];
@@ -775,7 +784,7 @@ async function readSources(storage: RecordsStorage) {
 	const ledger = projectDecisionLedger(changes.records, index.utterances);
 	const incomplete = !!(index.unreadableLineCount || changes.unreadableLineCount || ledger.skippedChangeRecordCount);
 	const sources = new Map<string, DecisionQuote[]>();
-	const hidden = new Set<string>();
+	const hidden = new Map<string, string[]>();
 	const citedByDecision = new Set<string>();
 	for (const raw of incomplete ? [] : changes.records) {
 		const r = decisionChangeRecordSchema.parse(raw);
@@ -785,7 +794,7 @@ async function readSources(storage: RecordsStorage) {
 				const u = findUtteranceByReference(index.utterances, q.utteranceId);
 				if (u) {
 					citedByDecision.add(u.utteranceId);
-					if (q.hidden) hidden.add(u.utteranceId);
+					if (q.hidden) hidden.set(u.utteranceId, [...(hidden.get(u.utteranceId) ?? []), q.quoteText]);
 				}
 			}
 		}
@@ -795,11 +804,66 @@ async function readSources(storage: RecordsStorage) {
 	return { index, ledger, sources, hidden, citedByDecision, incomplete };
 }
 
-function maskedQuote(u: UtteranceRecord, text: string) {
+// 同一原话可能对应多个版本。隐藏片段可能重复，须排除所有位置；位置不明时不局部放行。
+function disjoint(source: string, visible: string, hidden: string) {
+	if (!visible || !hidden) return false;
+	let a = source.indexOf(visible),
+		b = source.indexOf(hidden);
+	if (b < 0 || visible.includes(hidden) || hidden.includes(visible)) return false;
+	while (a >= 0 && b >= 0) {
+		if (a + visible.length <= b) a = source.indexOf(visible, a + 1);
+		else if (b + hidden.length <= a) b = source.indexOf(hidden, b + 1);
+		else return false;
+	}
+	return true;
+}
+
+// 归纳未必在原文中有完整位置。只要复用了隐藏片段中未由可见引文独立证明的连续文字，宁可不展示。
+// 统一大小写、全半角并忽略标点，避免仅删改标点就重新暴露原文；不靠单个常用字判断重叠。
+function privateSummary(source: string, content: string, quote: string, secret: string) {
+	if (!disjoint(source, content, secret)) return true;
+	if (source.includes(content)) return false;
+	const normalize = (s: string) =>
+		s
+			.normalize("NFKC")
+			.toLowerCase()
+			.replace(/[^\p{L}\p{N}]/gu, "");
+	const pairs = (text: string) => {
+		const letters = [...normalize(text)];
+		const result = new Set<string>();
+		for (let i = 1; i < letters.length; i++) result.add(letters.slice(i - 1, i + 1).join(""));
+		return result;
+	};
+	const allowed = pairs(quote),
+		protectedPairs = pairs(secret);
+	for (const pair of pairs(content)) if (protectedPairs.has(pair) && !allowed.has(pair)) return true;
+	return false;
+}
+
+function safeUtterance(u: UtteranceRecord) {
+	const q = u.question;
+	const fields = q ? [q.header ?? "", q.text, ...q.options, ...q.selected, q.note ?? "", u.text] : [u.text];
+	return (
+		fields.reduce((size, s) => size + s.length, 0) <= 128000 &&
+		!isUtteranceWithheldFromOutput(u) &&
+		permitted(fields, safeMaterial)
+	);
+}
+
+function maskedQuote(u: UtteranceRecord, text: string, hidden?: string[], content?: string) {
 	const span = verifyQuoteAgainstUtterance(u, text);
 	if (!span.verified) return;
 	const continuous = u.text.slice(span.start, span.end) === text;
+	if (
+		hidden &&
+		(!continuous ||
+			hidden.some(
+				(secret) => !disjoint(u.text, text, secret) || (content && privateSummary(u.text, content, text, secret)),
+			))
+	)
+		return;
 	return {
+		excerpt: !!hidden,
 		text: continuous ? maskLocalPaths(u.text, span.start, span.end) : maskLocalPaths(text),
 		bounds: continuous ? { start: span.start, end: span.end } : undefined,
 	};
@@ -812,32 +876,29 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 	const earlierQuestions = new Set(input.queryInputIds?.map((id) => `${sha256Hex(JSON.stringify([instance, id]))}/1`));
 	const checks = new Map<string, boolean>();
 	// 只保留本次内存快照上的核验能力。原始来源、会话标识与正文偏移均不交给模型。
-	const resolveOriginal = (u: UtteranceRecord, bounds?: { start: number; end: number }) => (part: string) => {
-		const checked = verifyQuoteAgainstUtterance(u, part);
-		if (!checked.verified || checked.grade !== "typed" || u.text.slice(checked.start, checked.end) !== part) return;
-		const range = uniqueSentence(u.text, part, bounds, u.question?.selected.includes(part));
-		if (!range) return;
-		const full = verifyQuoteAgainstUtterance(u, range.text);
-		// 全文核验可能返回更早的一次同文命中。补全位置本身也必须连续、纯键入。
-		if (
-			full.verified &&
-			full.grade === "typed" &&
-			!u.spans.some((s) => s.start < range.end && s.end > range.start) &&
-			u.text.slice(range.start, range.end) === range.text
-		)
-			return range.text;
-	};
+	const resolveOriginal =
+		(u: UtteranceRecord, bounds?: { start: number; end: number }, excerpt = false) =>
+		(part: string) => {
+			const checked = verifyQuoteAgainstUtterance(u, part);
+			if (!checked.verified || checked.grade !== "typed" || u.text.slice(checked.start, checked.end) !== part)
+				return;
+			const range = uniqueSentence(u.text, part, bounds, excerpt || u.question?.selected.includes(part));
+			if (!range) return;
+			const full = verifyQuoteAgainstUtterance(u, range.text);
+			// 全文核验可能返回更早的一次同文命中。补全位置本身也必须连续、纯键入。
+			if (
+				full.verified &&
+				full.grade === "typed" &&
+				!u.spans.some((s) => s.start < range.end && s.end > range.start) &&
+				u.text.slice(range.start, range.end) === range.text
+			)
+				return range.text;
+		};
 	// 目录与查回原文共用这次快照。完整来源必须先过过滤，不能先节选再检查。
 	function usable(u: UtteranceRecord) {
 		const prior = checks.get(u.utteranceId);
 		if (prior !== undefined) return prior;
-		const q = u.question;
-		const fields = q ? [q.header ?? "", q.text, ...q.options, ...q.selected, q.note ?? "", u.text] : [u.text];
-		const ok =
-			!hidden.has(u.utteranceId) &&
-			fields.reduce((size, s) => size + s.length, 0) <= 128000 &&
-			!isUtteranceWithheldFromOutput(u) &&
-			permitted(fields, safeMaterial);
+		const ok = safeUtterance(u);
 		checks.set(u.utteranceId, ok);
 		return ok;
 	}
@@ -851,7 +912,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		const whole = userWrittenWholeText(u);
 		if (!whole) continue;
 		const question = u.question;
-		if (!usable(u) || (whole !== u.text && !safeMaterial(whole))) {
+		if (hidden.has(u.utteranceId) || !usable(u) || (whole !== u.text && !safeMaterial(whole))) {
 			noteFiltered(records, "words");
 			continue;
 		}
@@ -876,20 +937,21 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			composed: u.spans.some((s) => s.kind === "pasted_or_composed"),
 		});
 	}
-	function verified(key: string, q: VerifiedQuoteView, i: number) {
+	function verified(key: string, q: VerifiedQuoteView, i: number, content?: string) {
 		const ref = sources.get(key)?.[i];
 		if (!q.verified || q.hidden || ref?.source !== "utterance_index" || !q.quoteText) return null;
 		const u = findUtteranceByReference(index.utterances, ref.utteranceId);
 		if (!u || !usable(u)) return null;
 		if (!safeMaterial(q.quoteText)) return null;
-		const display = maskedQuote(u, q.quoteText);
+		const display = maskedQuote(u, q.quoteText, hidden.get(u.utteranceId), content);
 		if (!display) return null;
 		return {
 			text: display.text,
-			resolve: resolveOriginal(u, display.bounds),
+			excerpt: display.excerpt,
+			resolve: resolveOriginal(u, display.bounds, display.excerpt),
 			composed: q.grade === "pasted_or_composed",
 			at: u.utteredAt,
-			selected: q.selectedOptions?.map((t) => maskLocalPaths(t)),
+			selected: display.excerpt ? undefined : q.selectedOptions?.map((t) => maskLocalPaths(t)),
 		};
 	}
 	const changed = (d: (typeof ledger.decisions)[number]) =>
@@ -897,13 +959,14 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 	for (const d of ledger.decisions.sort((a, b) => (Date.parse(changed(b)) || 0) - (Date.parse(changed(a)) || 0))) {
 		let withdrawal = d.withdrawal ? verified(d.decisionId, d.withdrawal.quote, 0) : undefined;
 		const versions = d.versions.map((v) => {
-			const quotes = v.quotes.map((q, i) => verified(v.reference, q, i)).filter((q) => q !== null);
+			const quotes = v.quotes.map((q, i) => verified(v.reference, q, i, v.content)).filter((q) => q !== null);
 			if (
 				quotes.length !== v.quotes.length ||
 				v.content.length > 128000 ||
 				!permitted([v.content, ...v.quotes.map((q) => q.quoteText)], safeMaterial)
 			) {
 				noteFiltered(records, "decisions");
+				if (v === d.versions.at(-1) && withdrawal) withdrawal = null;
 				return { reference: v.reference, status: v.status, quotes: [] };
 			}
 			if (

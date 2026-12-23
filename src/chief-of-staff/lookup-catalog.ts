@@ -8,6 +8,7 @@ import {
 	type Quote,
 	when,
 } from "./lookup";
+import { pathMarker } from "./lookup-path";
 
 export type Row = { id: string; line: string } & (
 	| { kind: "words"; target: LookupRecords["words"][number] }
@@ -38,6 +39,10 @@ function samples(text: string, width: number) {
 		if (start && (text.codePointAt(start - 1) ?? 0) > 0xffff) start--;
 		if ((text.codePointAt(end - 1) ?? 0) > 0xffff) end++;
 		parts.push(text.slice(start, end));
+	}
+	// 长原话中的工作树卡号可能在取样空隙内。单独提供卡号，不拼接成原话。
+	for (const marker of new Set(text.match(pathMarker))) {
+		if (marker.includes(" · 卡 ") && !parts.some((p) => p.includes(marker))) parts.push(marker);
 	}
 	return parts;
 }
@@ -106,14 +111,16 @@ function* decisionRows(records: LookupRecords): Generator<Row> {
 				"登记内容",
 				v.content ?? "原登记受限",
 				...v.quotes.map((q) => [
-					q.composed ? "含非键入片段" : q.selected?.length ? "本人选择" : "原话证据",
+					(q.composed ? "含非键入片段" : q.selected?.length ? "本人选择" : "原话证据") +
+						(q.excerpt ? "（节选）" : ""),
 					when(q.at),
 					...samples(q.text, 132),
 				]),
 				...(withdrawal
 					? [
 							[
-								withdrawal.composed ? "撤回材料含非键入片段" : "撤回原话",
+								(withdrawal.composed ? "撤回材料含非键入片段" : "撤回原话") +
+									(withdrawal.excerpt ? "（节选）" : ""),
 								when(withdrawal.at),
 								...samples(withdrawal.text, 132),
 							],

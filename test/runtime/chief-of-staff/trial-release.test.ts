@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { readTrialReleases } from "../../../src/chair/trial-release";
@@ -46,7 +46,7 @@ function save(file: string, data: unknown) {
 	writeFileSync(file, JSON.stringify(data));
 }
 
-async function example() {
+async function example(onlyAbsorb = false) {
 	fixture = createIsolatedGitTestWorkspaceFixture();
 	const home = fixture.isolatedHomeDirectoryPath;
 	vi.stubEnv("HOME", home);
@@ -76,12 +76,14 @@ async function example() {
 	vi.spyOn(worktrees, "getTaskWorktreePath").mockImplementation((_, id) =>
 		id === task.taskId ? worktreePath : join(home, "absent", id),
 	);
-	writeFileSync(join(worktreePath, "page"), "second");
+	const authorPath = onlyAbsorb ? path : worktreePath;
+	writeFileSync(join(authorPath, "page"), "second");
 	const tip = repo.commitAllRepositoryFilesAtDate({
-		workingDirectoryPath: worktreePath,
+		workingDirectoryPath: authorPath,
 		message: "second",
 		authorAndCommitterIsoDate: when(5),
 	});
+	if (onlyAbsorb) repo.runGit(["merge", "--ff-only", tip], { workingDirectoryPath: worktreePath });
 	const gitDirectory = realpathSync(
 		repo.runGit(["rev-parse", "--absolute-git-dir"], { workingDirectoryPath: worktreePath }).stdout.trim(),
 	);
@@ -160,7 +162,7 @@ it("同代另一会话交回，按本机实际加载的发布核对，不能拿�
 	expect((await readTrialReleases({ ...project, instanceId: "other" }, [task])).get(task.taskId)).toBe("看不出");
 });
 it("拒绝仅吸收、过期卡号、其他工作树、错仓库和错版本回执", async () => {
-	const { base, tip, record, release, read } = await example();
+	const { base, tip, record, release, read } = await example(true);
 	release(tip);
 	for (const mismatch of [
 		{ mode: "public-absorb", landingStatus: "ABSORBED_ONLY" },
@@ -172,13 +174,17 @@ it("拒绝仅吸收、过期卡号、其他工作树、错仓库和错版本回�
 		{ publicProtocol: "old" },
 	]) {
 		record(mismatch);
-		expect(await read()).toBe("看不出");
+		expect(await read()).toBe(
+			"taskId" in mismatch || "worktree" in mismatch || "gitCommonDirectory" in mismatch
+				? "看不出"
+				: "这张卡没有代码提交",
+		);
 	}
 });
-it("缺少正式部署也能确认待发布原件，单凭未找到回执或取消残留不能", async () => {
+it("缺少正式部署也能确认待发布原件，没有可用原件则按工作树自有提交核对", async () => {
 	const { repo, ref, tip, base, receipt, record, read } = await example();
 	repo.runGit(["update-ref", ref, base]);
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("没进主干");
 	record({
 		status: "PENDING_PUBLICATION",
 		landingStatus: "PENDING_PUBLICATION",
@@ -186,12 +192,12 @@ it("缺少正式部署也能确认待发布原件，单凭未找到回执或取�
 		currentBaseTip: null,
 		completedAtUtc: undefined,
 	});
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("没进主干");
 	const pending = `refs/kanban-pending/${digest(ref)}/${digest(receipt.gitDirectory)}/${base}/${tip}`;
 	repo.runGit(["update-ref", pending, tip]);
 	expect(await read()).toBe("没进主干");
 	repo.runGit(["update-ref", "-d", pending]);
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("没进主干");
 });
 it("工作树已回收，只凭同卡同代且确实包含在运行版本里的部署归属认定上线", async () => {
 	const { project, task, tip, release, repo } = await example();
@@ -237,7 +243,7 @@ it("工作树已回收，只凭同卡同代且确实包含在运行版本里的�
 		[task.taskId]: "已上线",
 	});
 	editAfterRelease(repo, task.workspacePath);
-	expect((await readTrialReleases(project, [task])).get(task.taskId)).toBe("看不出");
+	expect((await readTrialReleases(project, [task])).get(task.taskId)).toBe("没进主干");
 });
 
 function editAfterRelease(repo: IsolatedGitTestRepository, workingDirectoryPath: string) {
@@ -249,7 +255,7 @@ function editAfterRelease(repo: IsolatedGitTestRepository, workingDirectoryPath:
 	});
 }
 it("按完成时间选交回，旧中断、失败与旧代字段缺失不能掩盖后来恢复的成功", async () => {
-	const { tip, release, record, read, when, base } = await example();
+	const { tip, release, record, read, when, base } = await example(true);
 	release(tip);
 	record(
 		{ status: "CREATED", createdAtUtc: when(-2), completedAtUtc: undefined, publicCandidate: undefined },
@@ -268,19 +274,19 @@ it("按完成时间选交回，旧中断、失败与旧代字段缺失不能掩�
 	record();
 	expect(await read()).toBe("已上线");
 	record({ ...interrupted, currentStageStartedAtUtc: when(11) }, "broken");
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("这张卡没有代码提交");
 	record({ ...interrupted, createdAtUtc: "unknown" }, "broken");
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("这张卡没有代码提交");
 });
 it("正式交回之后当前工作树又有新提交，既不说已上线，也不把新 HEAD 当作待发候选", async () => {
 	const { repo, tip, release, record, read, task } = await example();
 	record();
 	release(tip);
 	editAfterRelease(repo, task.workspacePath);
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("没进主干");
 });
 it("没有 publicCandidate 的断线补认，需同一操作的 prepare 回执确认收回本工作树待发引用", async () => {
-	const { tip, release, record, receipt, read } = await example();
+	const { tip, release, record, receipt, read } = await example(true);
 	release(tip);
 	const directory = join(
 		receipt.gitDirectory,
@@ -293,7 +299,7 @@ it("没有 publicCandidate 的断线补认，需同一操作的 prepare 回执�
 	const command = join(directory, "command.json"),
 		stdout = join(directory, "stdout");
 	record({ publicCandidate: undefined });
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("这张卡没有代码提交");
 	record({ publicCandidate: undefined, lastCommandRecordPath: command });
 	const offer = (seen: boolean) => {
 		const value = { ok: true, outcome: "integrated", candidate: tip, base: tip, noticeRecorded: seen };
@@ -308,9 +314,76 @@ it("没有 publicCandidate 的断线补认，需同一操作的 prepare 回执�
 		});
 	};
 	offer(false);
-	expect(await read()).toBe("看不出");
+	expect(await read()).toBe("这张卡没有代码提交");
 	offer(true);
 	expect(await read()).toBe("已上线");
 	save(stdout, { ok: true, outcome: "integrated", candidate: tip, base: tip, noticeRecorded: true, extra: "changed" });
+	expect(await read()).toBe("这张卡没有代码提交");
+});
+
+it("没有交回原件也按同一工作树创建的提交和现网实际历史核对", async () => {
+	const { tip, base, release, read, repo, task, ref } = await example();
+	release(base);
+	expect(await read()).toBe("进了公开主干没上线");
+	release(tip);
+	expect(await read()).toBe("已上线");
+	repo.runGit(["update-ref", ref, base]);
+	expect(await read()).toBe("没进主干");
+	editAfterRelease(repo, task.workspacePath);
+	expect(await read()).toBe("没进主干");
+});
+it("吸收别人的版本不算本卡提交，暂存、未暂存和未跟踪文件只算未提交", async () => {
+	const { tip, release, read, repo, task } = await example(true);
+	release(tip);
+	expect(await read()).toBe("这张卡没有代码提交");
+	writeFileSync(join(task.workspacePath, "new-page"), "third");
+	expect(await read()).toBe("代码还没提交，没进主干");
+	repo.runGit(["add", "new-page"], { workingDirectoryPath: task.workspacePath });
+	expect(await read()).toBe("代码还没提交，没进主干");
+});
+it("工作树吸收其他卡后仍以本卡提交为准，不用新 HEAD 判断本卡是否上线", async () => {
+	const { tip, release, read, repo, task, ref } = await example();
+	release(tip);
+	repo.runGit(["merge", "--ff-only", tip]);
+	writeFileSync(join(repo.repositoryPath, "other"), "elsewhere");
+	const other = repo.commitAllRepositoryFilesAtDate({
+		message: "another",
+		authorAndCommitterIsoDate: "2025-01-02T00:00:00Z",
+	});
+	repo.runGit(["update-ref", ref, other]);
+	repo.runGit(["merge", "--ff-only", other], { workingDirectoryPath: task.workspacePath });
+	expect(await read()).toBe("已上线");
+});
+it("修订提交后仅判当前历史，不能把被替代提交当作待交回", async () => {
+	const { release, read, repo, task, ref } = await example();
+	const cwd = { workingDirectoryPath: task.workspacePath };
+	writeFileSync(join(task.workspacePath, "page"), "revised");
+	repo.runGit(["commit", "--amend", "-a", "-m", "revised"], cwd);
+	const tip = repo.runGit(["rev-parse", "HEAD"], cwd).stdout.trim();
+	repo.runGit(["update-ref", ref, tip]);
+	release(tip);
+	expect(await read()).toBe("已上线");
+});
+it("工作树复用、目录不符或专属日志残缺时不能推断上线", async () => {
+	const { read, task, receipt, release, tip, repo } = await example();
+	release(tip);
+	const saved = task.workspacePath;
+	task.workspacePath = repo.repositoryPath;
 	expect(await read()).toBe("看不出");
+	task.workspacePath = saved;
+	const log = join(receipt.gitDirectory, "logs", "HEAD");
+	const raw = readFileSync(log, "utf8");
+	writeFileSync(log, raw.replace(/ \d+ ([+-]\d{4})/u, " 1234567890 $1"));
+	expect(await read()).toBe("看不出");
+	writeFileSync(log, "incomplete");
+	expect(await read()).toBe("看不出");
+});
+
+it("旧提交在现网也不能掩盖本轮尚未提交的改动", async () => {
+	const { tip, task, read, release, record } = await example();
+	release(tip);
+	writeFileSync(join(task.workspacePath, "page"), "still editing");
+	expect(await read()).toBe("代码还没提交，没进主干");
+	record();
+	expect(await read()).toBe("代码还没提交，没进主干");
 });

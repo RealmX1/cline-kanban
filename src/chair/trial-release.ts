@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { open, opendir, readFile, realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import pLimit from "p-limit";
 import { z } from "zod";
 import { readRefOid, resolveRepositoryGitIdentity } from "../cross-device-sync/git-refs";
@@ -16,9 +16,16 @@ import { listWorkspaceIndexEntries } from "../state/workspace-state";
 import { resolveWorktreeGitDir } from "../workspace/git-change-token";
 import { runGit } from "../workspace/git-utils";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
+import { readContinuousTaskHeadReflogFromCreation } from "../workspace/task-worktree-head-reflog-commit-ownership-evidence";
 
 type Card = { taskId: string; taskCreatedAt: number; workspacePath?: string };
-type Release = "已上线" | "进了公开主干没上线" | "没进主干" | "看不出";
+type Release =
+	| "已上线"
+	| "进了公开主干没上线"
+	| "没进主干"
+	| "代码还没提交，没进主干"
+	| "这张卡没有代码提交"
+	| "看不出";
 type Repository = {
 	path: string;
 	common: string;
@@ -137,6 +144,79 @@ async function latestOperation(root: string, since: number) {
 	return at < 0 ? null : latest;
 }
 
+/** 只看该私有 gitdir 从创建至当前 HEAD 的连续日志。checkout、合并、摘取和吸收都不证明本卡提交。 */
+async function fromWorktree(repo: Repository, card: Card, path: string, git: string, head: string): Promise<Release> {
+	const log = join(git, "logs", "HEAD");
+	if ((await realpath(log)) !== log) return "看不出";
+	const file = await open(log, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	let raw: string;
+	let born: number;
+	try {
+		const stat = await file.stat();
+		if (!stat.isFile() || stat.size > 1024 * 1024) return "看不出";
+		born = stat.birthtimeMs;
+		raw = await file.readFile("utf8");
+		if (Buffer.byteLength(raw) !== stat.size) return "看不出";
+	} finally {
+		await file.close();
+	}
+	const first = raw.slice(0, raw.indexOf("\n")).split("\t")[0] ?? "";
+	const initialBaseCommit = first.split(" ")[1];
+	const created = Number(/ (\d+) [+-]\d{4}$/u.exec(first)?.[1]) * 1000;
+	// reflog 只有秒精度，同秒须由日志文件的创建时间消歧。不按作者日期推算卡代。
+	if (
+		!initialBaseCommit ||
+		!Number.isSafeInteger(created) ||
+		created + 999 < card.taskCreatedAt ||
+		(created < card.taskCreatedAt && !(born >= card.taskCreatedAt)) ||
+		created > Date.now()
+	)
+		return "看不出";
+	const entries = readContinuousTaskHeadReflogFromCreation({
+		rawHeadReflog: raw,
+		initialBaseCommit,
+		headCommit: head,
+	});
+	if (!entries || entries.length > 1024) return "看不出";
+	const changes = entries.filter((e) => /^commit(?: \(amend\))?: /u.test(e.reflogMessage));
+	const options = { env: { ...publicGitEnv(), GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" }, timeoutMs: 3000 };
+	const own = new Set<string>();
+	if (changes.length) {
+		const commits = new Set(changes.flatMap((c) => [c.previousHeadCommit, c.nextHeadCommit]));
+		const topology = await runGit(path, ["rev-list", "--parents", "--no-walk", ...commits, "--"], options);
+		if (!topology.ok) return "看不出";
+		const parents = new Map(
+			topology.stdout.split("\n").map((line) => {
+				const [id, ...rest] = line.split(" ");
+				return [id, rest] as const;
+			}),
+		);
+		// 已经被 amend 或 reset 替代的提交不能遮住现行版本。
+		const current = head === repo.main ? repo.published : await history(path, head);
+		for (const { previousHeadCommit: before, nextHeadCommit: after, reflogMessage } of changes) {
+			if (!current.has(after)) continue;
+			const prev = parents.get(before),
+				next = parents.get(after);
+			if (!prev || !next || next.length !== 1 || after === before) return "看不出";
+			if (
+				reflogMessage.startsWith("commit (amend):") ? prev.length !== 1 || prev[0] !== next[0] : next[0] !== before
+			)
+				return "看不出";
+			own.add(after);
+		}
+	}
+	if ([...own].some((id) => !repo.published.has(id))) return "没进主干";
+	// 未归属的改写不能证明本卡提交，也不能拿更早的提交证明改写后的工作已经上线。
+	if (
+		!repo.published.has(head) &&
+		entries.some((e) => /^(?:rebase |revert:|cherry-pick:|commit \()/u.test(e.reflogMessage))
+	)
+		return "看不出";
+	if (!own.size) return "这张卡没有代码提交";
+	if (!repo.loaded) return "看不出";
+	return [...own].every((id) => repo.loaded?.has(id)) ? "已上线" : "进了公开主干没上线";
+}
+
 async function readHandback(repo: Repository, card: Card): Promise<Release | null> {
 	const expected = getTaskWorktreePath(repo.path, card.taskId);
 	const path = await realpath(expected).catch((error: NodeJS.ErrnoException) => {
@@ -144,6 +224,8 @@ async function readHandback(repo: Repository, card: Card): Promise<Release | nul
 		throw error;
 	});
 	if (!path) return null;
+	if (path !== join(await realpath(dirname(dirname(expected))), basename(dirname(expected)), basename(expected)))
+		return "看不出";
 	if (card.workspacePath && (await realpath(card.workspacePath)) !== path) return "看不出";
 	const directory = await resolveWorktreeGitDir(path);
 	if (!directory) return "看不出";
@@ -160,23 +242,43 @@ async function readHandback(repo: Repository, card: Card): Promise<Release | nul
 	});
 	if (resolved && resolved !== root) return "看不出";
 	const latest = resolved ? await latestOperation(root, card.taskCreatedAt) : null;
-	if (latest === undefined) return "看不出";
+
 	// 已回收时才可只凭同代部署明细。仍有工作树时重核 HEAD，不能用上次上线掩盖下一轮本地改动。
 	const raw = (await readFile(join(git, "HEAD"), "utf8")).trim();
 	const head = raw.startsWith("ref: refs/heads/") ? await readRefOid(path, "HEAD") : raw;
 	if (!head || !oid.safeParse(head).success) return "看不出";
-	if (latest === null) return repo.loaded?.has(head) && repo.published.has(head) ? null : "看不出";
-	const tip = latest.taskTip;
 	if (
-		latest.taskId !== card.taskId ||
-		latest.gitCommonDirectory !== repo.common ||
-		latest.gitDirectory !== git ||
-		latest.worktree !== path ||
-		latest.publicProtocol !== `v1:${repo.fingerprint}` ||
-		latest.currentOneWayGoalCompleted ||
-		head !== tip
+		latest &&
+		(latest.taskId !== card.taskId ||
+			latest.gitCommonDirectory !== repo.common ||
+			latest.gitDirectory !== git ||
+			latest.worktree !== path)
 	)
 		return "看不出";
+	let result: Release = "看不出";
+	if (
+		latest &&
+		latest.publicProtocol === `v1:${repo.fingerprint}` &&
+		!latest.currentOneWayGoalCompleted &&
+		head === latest.taskTip
+	) {
+		result = await fromReceipt(repo, root, git, latest).catch(() => "看不出" as const);
+	}
+	if (result === "看不出") result = await fromWorktree(repo, card, path, git, head);
+	if (result !== "没进主干" && result !== "看不出") {
+		const status = await runGit(path, ["status", "--porcelain", "--untracked-files=normal"], {
+			env: { ...publicGitEnv(), GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" },
+			timeoutMs: 3000,
+		});
+		if (!status.ok) return "看不出";
+		if (status.stdout) result = "代码还没提交，没进主干";
+	}
+	const after = await resolveWorktreeGitDir(path);
+	return after && (await realpath(after)) === git && (await readRefOid(path, "HEAD")) === head ? result : "看不出";
+}
+
+async function fromReceipt(repo: Repository, root: string, git: string, latest: Receipt): Promise<Release> {
+	const tip = latest.taskTip;
 	if (latest.landingStatus === "PENDING_PUBLICATION") {
 		// 只证明本机最近核实的公开历史。取消、离线、发送后结果不明或引用已移动均不作否定结论。
 		if (
@@ -205,7 +307,7 @@ async function readHandback(repo: Repository, card: Card): Promise<Release | nul
 	return repo.loaded.has(tip) ? "已上线" : "进了公开主干没上线";
 }
 
-/** 每个项目只读取两份固定历史。失败、浅克隆、替换对象和过期的部署登记都不能作上线证明。 */
+/** 公开主干与现网历史按项目共享。失败、浅克隆和过期的部署登记不能作上线证明。 */
 async function history(path: string, tip: string) {
 	const result = await runGit(path, ["rev-list", "--max-count=120001", oid.parse(tip), "--"], {
 		env: { ...publicGitEnv(), GIT_NO_LAZY_FETCH: "1" },

@@ -1002,3 +1002,97 @@ it("整句补全和折叠材料都不能带出原本带空格的目录尾段", a
 	expect(firstScreen(result)).toContain("「先印小样。」");
 	expect(result + pick.mock.calls[0]?.[0]).not.toMatch(/Proof|Shelf|Volumes/);
 });
+
+it("工作树路径只保留五位卡号，卡号占位符不能成为本人引文", async () => {
+	const { lookup, record } = await fixture();
+	const taskId = "a1b2c";
+	await record(`早期见 ~/workspace/worktrees/${taskId}/book/private-note.md，之后重印。`, 1);
+	const pick = vi.fn(async (_body: string) => cite("W1", "之后重印", "有更早的出处。「之后重印」"));
+	const answer = await lookup({ ...request("早期要求呢？"), pick });
+	expect(answer).toContain(`【本机路径 · 卡 ${taskId}】`);
+	expect(pick.mock.calls[0]?.[0]).toContain(`【本机路径 · 卡 ${taskId}】`);
+	expect(answer + pick.mock.calls[0]?.[0]).not.toMatch(/private-note|workspace|worktrees/);
+	for (const part of [taskId, `早期见 【本机路径 · 卡 ${taskId}】，之后重印。`]) {
+		const failed = await lookup({ ...request("再看一次？"), pick: async () => cite("W1", part, `原话「${part}」`) });
+		expect(failed).toContain("没能写出核对过的回答");
+	}
+});
+it("明确隐藏的版本和整条原话仍不可见，只显示同一来源中不重叠的登记片段，不扩写到相邻内容", async () => {
+	const { lookup, record, storage } = await fixture();
+	const hiddenNote = "不公开的边注";
+	const publicText = "印刷选哑光";
+	const u = await record(`保留目录，${hiddenNote}，${publicText}，其他要求稍后讨论。`, 1);
+	const add = async (content: string, quoteText: string, hidden = false) =>
+		(
+			await proposeDecision(storage, [u], {
+				...basis(u),
+				content,
+				quotes: [{ ...basis(u).quotes[0], quoteText, hidden: hidden ? true : undefined }],
+			})
+		).decisionId + "@1";
+	const hiddenId = await add("内部私注", hiddenNote, true);
+	const shown = await add("打印纸面", publicText);
+	const left = await add("左侧越界", "保留目录，不公开");
+	const right = await add("右侧越界", "的边注，印刷");
+	const contains = await add("引文含整段", u.text);
+	const same = await add("同段别名", hiddenNote);
+	const summary = await add(`原归纳${hiddenNote}。`, publicText);
+	const partial = await add("另一归纳附带边，注。", publicText);
+	const cancel = await record("取消这份决定。", 2);
+	await withdrawDecision(storage, [u, cancel], {
+		decisionId: left.split("@")[0] ?? "",
+		utteranceId: cancel.utteranceId,
+		quoteText: cancel.text,
+		recordedBy: null,
+	});
+	const pick = vi.fn(async (_body: string) => cite(shown, "选哑光", "当时写的是「选哑光」。"));
+	const result = await lookup({ ...request("印刷呢？"), pick });
+	expect(pick).toHaveBeenCalledOnce();
+	expect(firstScreen(result)).toContain("「选哑光」（节选）");
+	expect(result).toContain(publicText);
+	const body = pick.mock.calls[0]?.[0] ?? "";
+	expect(body).toContain("原话证据（节选）");
+	expect(body).not.toContain("其他要求稍后");
+	const { board } = await trialStorage(root, local, storage.rootDirectory, true);
+	const opening = await board.opening([]);
+	expect(opening.decisions.map((v) => v.reference)).toEqual([shown]);
+	expect(opening.decisions[0]?.source).toContain("（节选）");
+	expect(await board.search("哑光")).toHaveLength(0);
+	const fallback = await lookup({ ...request("再看看"), pick: selectRecords(shown, hiddenId, left, right, same) });
+	expect(fallback).toContain("（节选）");
+	const all = body + result + JSON.stringify(opening) + fallback;
+	for (const denied of [
+		hiddenId,
+		left,
+		right,
+		contains,
+		same,
+		summary,
+		partial,
+		"另一归纳",
+		hiddenNote,
+		"内部私注",
+		"左侧越界",
+		"右侧越界",
+		"保留目录",
+		"其他要求稍后",
+	])
+		expect(all).not.toContain(denied);
+});
+it("共用来源的隐藏片段重复出现时，不能通过另一次命中暴露相同片段或剩余部分", async () => {
+	const { lookup, record, storage } = await fixture();
+	const u = await record("底稿编号甲，底稿编号甲；留白。", 1);
+	const add = (content: string, quoteText: string, hidden: boolean) =>
+		proposeDecision(storage, [u], {
+			...basis(u),
+			content,
+			quotes: [{ ...basis(u).quotes[0], quoteText, hidden: hidden ? true : undefined }],
+		});
+	await add("内部说明", "底稿编号甲", true);
+	await add("另一段", "编号甲；留白", false);
+	const shown = await add("留白", "留白", false);
+	const pick = vi.fn(async (_body: string) => selectRecords(shown.decisionId + "@1")());
+	const answer = await lookup({ ...request("有什么决定？"), pick });
+	expect(answer).toContain("留白");
+	expect(answer + pick.mock.calls[0]?.[0]).not.toMatch(/底稿|编号甲|另一段/);
+});

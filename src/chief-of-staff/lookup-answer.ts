@@ -110,22 +110,44 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 		return;
 	const citations: string[] = [];
 	const sentences = new Set<string>();
-	const checked: Answer = { answer: segments[0] ?? "", ids, quotes: [] };
-	for (const [i, q] of quotes.entries()) {
+	const matched: { q: Answer["quotes"][number]; source: Quote; full: string }[] = [];
+	for (const q of quotes) {
 		const row = rows.get(q.id);
 		if (!row || !used.has(q.id) || !q.text.trim() || !checks.reply(q.text)) return;
 		const hit = originals(row)
 			.map((source) => ({ source, full: completeQuote(source, q.text) }))
-			.find((match) => match.full);
+			.find((m) => m.full);
 		if (!hit?.full || !checks.reply(hit.full)) return;
-		const { source, full } = hit;
-		// 在原来的引号位置重建，避免同一句话出现在多个来源时被全局替换。
-		const excerpted = full !== q.text && [...full].length > 300;
-		const text = excerpted ? q.text : full;
-		if (excerpted) sentences.add(`完整原句 · ${q.id} · ${when(source.at)}\n「${full}」`);
-		checked.quotes.push({ id: q.id, text });
-		checked.answer += `「${text}」${excerpted ? "（节选）" : ""}${segments[i + 1] ?? ""}`;
+		matched.push({ q, source: hit.source, full: hit.full });
+	}
+	const checked: Answer = { answer: segments[0] ?? "", ids, quotes: [] };
+	// 连续并列的引文可直接合一。中间有解释时保留原位置和短引，不删除解释或跨来源搬动引文。
+	const omit = new Set<number>(),
+		keepParts = new Set<number>();
+	for (const [first, hit] of matched.entries()) {
+		if (hit.source.excerpt || omit.has(first) || keepParts.has(first)) continue;
+		const same = matched.flatMap((m, i) =>
+			i > first && !m.source.excerpt && m.full === hit.full && m.source.at === hit.source.at ? [i] : [],
+		);
+		if (!same.length) continue;
+		const merge =
+			[...hit.full].length <= 300 &&
+			same.every(
+				(i, k) => i === first + k + 1 && /^\s*(?:[、，,；;]|和|及|以及|还有)?\s*$/u.test(segments[i] ?? ""),
+			);
+		if (!merge) keepParts.add(first);
+		for (const i of same) (merge ? omit : keepParts).add(i);
+	}
+	for (const [i, { q, source, full }] of matched.entries()) {
 		citations.push(`${q.id} · ${when(source.at).slice(0, 10)}`);
+		if (!omit.has(i)) {
+			const excerpted = source.excerpt || (full !== q.text && (keepParts.has(i) || [...full].length > 300));
+			const text = excerpted ? q.text : full;
+			if (excerpted && !source.excerpt) sentences.add(`完整原句 · ${q.id} · ${when(source.at)}\n「${full}」`);
+			checked.quotes.push({ id: q.id, text });
+			checked.answer += `「${text}」${excerpted ? "（节选）" : ""}`;
+		}
+		if (!omit.has(i + 1)) checked.answer += segments[i + 1] ?? "";
 	}
 	if (
 		checked.answer.length > 900 ||
@@ -134,7 +156,7 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 		!checks.reply(checked.answer)
 	)
 		return;
-	return { data: checked, citations, sentences };
+	return { data: checked, citations, sentences, citedIds: new Set(quotes.map((q) => q.id)) };
 }
 
 function details(row: Row, input: LookupInput, data?: Answer, budget = 20000) {
@@ -151,7 +173,7 @@ function details(row: Row, input: LookupInput, data?: Answer, budget = 20000) {
 		);
 		const withdrawal = row.withdrawal;
 		const note = withdrawal
-			? `\n整条决定已撤回 · ${when(withdrawal.at)} 「${excerpt(withdrawal.text, terms, limit).text}」`
+			? `\n整条决定已撤回 · ${when(withdrawal.at)} ${withdrawal.excerpt ? "（节选）" : ""}「${excerpt(withdrawal.text, terms, limit).text}」`
 			: withdrawal === null
 				? "\n整条决定已撤回，撤回原话无法核实或不能展示"
 				: "";
@@ -232,9 +254,7 @@ export async function answerLookup(input: LookupInput, records: LookupRecords, c
 				const row = rows.get(id);
 				return row ? [details(row, input, data)] : [];
 			});
-			const sources = [
-				...new Set([...citations, ...data.ids.filter((id) => !data.quotes.some((q) => q.id === id))]),
-			];
+			const sources = [...new Set([...citations, ...data.ids.filter((id) => !accepted.citedIds.has(id))])];
 			const short = data.answer + (sources.length ? `\n出处 · ${sources.join(" ｜ ")}` : "");
 			if (!checks.reply(short)) continue;
 			const result = report(short, records, [...sentences, ...material], checks);

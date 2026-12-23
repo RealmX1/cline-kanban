@@ -49,7 +49,15 @@ process.on("message", (raw) => {
 		case "choose":
 			process.send?.({ id, value: { route: "main", id: "", label: "", correctPrevious: false } });
 			return;
-		case "interpret":
+		case "interpret": {
+			if (request.text.includes("试读") || request.text.includes("试排")) {
+				const count = existsSync("read-attempts") ? Number(readFileSync("read-attempts", "utf8")) : 0;
+				writeFileSync("read-attempts", String(count + 1));
+				if (!count || request.text.includes("试排")) {
+					process.send?.({ id, failed: true });
+					return;
+				}
+			}
 			if (request.subject && request.text.endsWith("还能查到上一版吗？")) {
 				process.send?.({ id, value: { kind: "revise", quote: request.text, question: "还能查到上一版吗？" } });
 				return;
@@ -104,6 +112,7 @@ process.on("message", (raw) => {
 						: { kind: "unrelated" },
 			});
 			return;
+		}
 		case "read": {
 			const { text, threadId, turnId } = JSON.parse(readFileSync("receipt", "utf8"));
 			process.send?.({ id, value: request.threadId === threadId && request.text === text ? turnId : null });

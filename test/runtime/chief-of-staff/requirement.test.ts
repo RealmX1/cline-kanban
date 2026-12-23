@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { asksOpinion, classify, splitQuestion } from "../../../src/chief-of-staff/requirement";
+import { asksOpinion, classify, lookupAfterFailure, splitQuestion } from "../../../src/chief-of-staff/requirement";
 
 it("待确认的调整不因附问先后位置、查进度或查询旧版而降成纯查询", () => {
 	const statement = "图例旁也配个色号吧。";
@@ -73,4 +73,19 @@ it("模型即使给出候选也不能把假设或历史片段当成本轮要改�
 		const text = "索引改用小号字。" + question;
 		expect(classify(text, { kind: "revise", quote: text, question }, true).kind).toBe("clarify");
 	}
+});
+
+it("判读失败的提问兜底不替用户执行或忽略疑问语气的改动请求", () => {
+	for (const text of ["试排做完了吗？", "我之前怎么定的？", "请查一下封面要求", "当时撤回了什么？"])
+		expect(lookupAfterFailure(text)).toBe(true);
+	for (const text of [
+		"把范围缩小到前两页好吗？",
+		"帮我取消排版吗？",
+		"能不能撤销这次选择？",
+		"改为横版。什么时候开始？",
+		"改成单栏，进度如何？",
+		"请暂停校对，可以吗？",
+		"帮我建张卡复查，好不好？",
+	])
+		expect(lookupAfterFailure(text)).toBe(false);
 });

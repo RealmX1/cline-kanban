@@ -43,7 +43,7 @@ export type Card = LookupTask & {
 	description?: string;
 	progress?: string;
 	waiting?: string;
-	release?: "已上线" | "进了公开主干没上线" | "没进主干" | "看不出";
+	release?: "已上线" | "进了公开主干没上线" | "没进主干" | "代码还没提交，没进主干" | "这张卡没有代码提交" | "看不出";
 	title: string;
 	selected: boolean;
 	column: string;
@@ -134,7 +134,7 @@ export function when(value: number | string | null) {
 
 function cited(q: Quote, terms: string[], limit: number) {
 	const part = excerpt(q.text, terms, limit);
-	return `${when(q.at)} ${q.excerpt || part.excerpt ? "（原文节选）" : ""}「${part.text}」`;
+	return `${when(q.at)} ${q.excerpt ? "（节选）" : part.excerpt ? "（原文节选）" : ""}「${part.text}」`;
 }
 
 export function versionText(
