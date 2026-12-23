@@ -14,6 +14,7 @@ import {
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	resolveMainTaskConversationSessionId,
 	resolveSessionFacets,
 } from "@runtime-session-activity";
 import { buildTaskWorktreeDisplayPath } from "@runtime-task-worktree-path";
@@ -69,6 +70,7 @@ import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed
 import { formatBacklogStartupAgent } from "@/components/task-agent-selection-summary-label";
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { useTaskCardBodyVisualDensity } from "@/components/task-card-body-visual-density-context";
+import { TaskCardContextUsagePill } from "@/components/task-card-context-usage-pill";
 import { TaskCardCornerStatusIndicatorsFromRuntimeState } from "@/components/task-card-corner-status-indicators-from-runtime-state";
 import { TaskCardEstimatedCostPill } from "@/components/task-card-estimated-cost-pill";
 import { TaskCardResourceUsagePill } from "@/components/task-card-resource-usage-pill";
@@ -779,6 +781,27 @@ export const TaskCardBody = memo(function TaskCardBody(
 		sessionSummary && doesConversationSessionBelongToTask(sessionSummary, card.id) ? sessionSummary : undefined;
 	const elapsedTimePills = (
 		<>
+			<TaskCardContextUsagePill
+				agentId={ownedMainSessionSummaryForTimePills?.agentId}
+				live={sessionFacets?.liveness === "live"}
+				modelId={
+					ownedMainSessionSummaryForTimePills?.lastAgentConversationPromptCacheReferenceObservation
+						?.antigravityNativeResponse?.modelId
+				}
+				usage={
+					!historicalContext &&
+					columnId !== "trash" &&
+					ownedMainSessionSummaryForTimePills?.taskId === resolveMainTaskConversationSessionId(card) &&
+					(
+						ownedMainSessionSummaryForTimePills.lastAgentConversationPromptCacheReferenceObservation ??
+						ownedMainSessionSummaryForTimePills.lastMainAgentConversationModelRequestDispatchObservation
+					)?.evidenceKind !==
+						"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+						? ownedMainSessionSummaryForTimePills.contextUsage
+						: undefined
+				}
+				workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId}
+			/>
 			<TaskActivityElapsedTimePills
 				task={{
 					...ownedMainSessionSummaryForTimePills,

@@ -27,6 +27,7 @@ import {
 } from "../state/automatic-agent-failure-continuation-store";
 import { hasSessionOwnedBackgroundAgentExecutionRequiringRetention } from "../state/session-owned-background-agent-executions";
 import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
+import { readAntigravityLaunchVersion } from "./antigravity-auto-compact-override-env";
 import {
 	type AutomaticFailureContinuationAttemptResult,
 	claudeAutomaticFailureContinuationMayStartWrite,
@@ -7636,6 +7637,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 				: {}),
 		};
 		const env = buildTerminalEnvironment({ forceColor: true }, request.env, launch.env, taskContextEnv);
+		const antigravityCliVersionAtLaunch =
+			request.agentId === "antigravity"
+				? await readAntigravityLaunchVersion(launch.binary ?? request.binary, env, request.cwd)
+				: undefined;
+		if (isTaskSessionStartCancelled()) {
+			entry.restartRequest = previousRestartRequest;
+			terminalStateMirror.dispose();
+			await launch.cleanup?.();
+			return cloneSummary(entry.summary);
+		}
 		env.KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID = runtimeSessionIncarnationId;
 		let codexControlHost: Awaited<ReturnType<typeof prepareCodexNativeSessionControlHostLaunch>> = null;
 		try {
@@ -8284,6 +8295,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 活体」——同 taskId 重启出来的新会话绝不会被上一个活体留下的陈旧期限误杀。
 			runtimeSessionIncarnationId,
 			codexNativeSessionControlEndpoint: codexControlHost?.endpoint ?? null,
+			antigravityCliVersionAtLaunch,
 			taskConversationSessionNativeIdentityRecovery:
 				((startsWithoutSendingNewPrompt && request.agentId === "codex") ||
 					(!hasInitialUserContent &&
@@ -12328,6 +12340,50 @@ export class TerminalSessionManager implements TerminalSessionService {
 			...observation,
 			activityKind: "agent_output",
 		});
+	}
+
+	// 回退可复用较小的步号，旧分支的缓存水位和用量均不再适用。
+	invalidateContextAfterRewind(taskId: string, incarnation: string | null, nativeSessionId: string): void {
+		const entry = this.entries.get(taskId);
+		if (
+			!entry ||
+			(entry.summary.runtimeSessionIncarnationId ?? null) !== incarnation ||
+			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId !== nativeSessionId
+		)
+			return;
+		if (!entry.summary.contextUsage && !entry.summary.lastAgentConversationPromptCacheReferenceObservation) return;
+		this.emitSummary(
+			updateSummary(
+				entry,
+				{ contextUsage: undefined, lastAgentConversationPromptCacheReferenceObservation: null },
+				entry.summary.updatedAt,
+			),
+		);
+	}
+
+	recordContextUsage(
+		taskId: string,
+		incarnation: string | null,
+		nativeSessionId: string,
+		usage: RuntimeTaskSessionSummary["contextUsage"],
+	): void {
+		const entry = this.entries.get(taskId);
+		if (
+			!entry ||
+			(entry.summary.runtimeSessionIncarnationId ?? null) !== incarnation ||
+			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId !== nativeSessionId ||
+			(entry.summary.taskConversationSessionMetadata?.taskConversationSessionRole ?? "main") !== "main"
+		)
+			return;
+		const previous = entry.summary.contextUsage;
+		if (
+			previous?.usedTokens === usage?.usedTokens &&
+			previous?.windowTokens === usage?.windowTokens &&
+			previous?.recovery === usage?.recovery &&
+			previous?.source === usage?.source
+		)
+			return;
+		this.emitSummary(updateSummary(entry, { contextUsage: usage }, entry.summary.updatedAt));
 	}
 
 	// 原生转录基线与增量共用此入口，只更新缓存参考，不重放历史活动或改变回合。

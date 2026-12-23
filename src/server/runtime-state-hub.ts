@@ -608,6 +608,25 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				nativeAgentResponseAcceptedUserInputEventId: observation.nativeAgentResponseAcceptedUserInputEventId,
 			});
 		},
+		onConversationRewind: (observation) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.invalidateContextAfterRewind(
+					observation.conversationSessionId,
+					observation.runtimeSessionIncarnationId,
+					observation.nativeSessionId,
+				);
+		},
+		onContextUsage: (observation, usage) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.recordContextUsage(
+					observation.conversationSessionId,
+					observation.runtimeSessionIncarnationId,
+					observation.nativeSessionId,
+					usage,
+				);
+		},
 		onAntigravityPromptCacheReference: (observation, reference) => {
 			terminalManagersByWorkspaceId
 				.get(observation.workspaceId)

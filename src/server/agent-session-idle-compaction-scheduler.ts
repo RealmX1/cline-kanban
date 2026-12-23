@@ -346,6 +346,7 @@ export function createAgentSessionIdleCompactionScheduler(
 			taskId: candidate.taskId,
 			taskTitle: candidate.taskTitle,
 			guardMode: config.awaitingUserReplyGuardMode,
+			requiresStrictReadiness: effectiveSettings.requiresStrictReadiness,
 			contextSnapshot: snapshot,
 		});
 		if (verdict.decision === "skip") {
@@ -372,7 +373,7 @@ export function createAgentSessionIdleCompactionScheduler(
 		// 跨过异步分类与原生查询后，对 dry_run 与 enabled 均执行完整实时复检（最新配置 + 最新看板/队列/停止状态 + 执行器预检）。
 		const latestConfig = await readConfig();
 		if (
-			latestConfig.mode === "off" ||
+			latestConfig.mode !== config.mode ||
 			latestConfig.awaitingUserReplyGuardMode !== config.awaitingUserReplyGuardMode
 		) {
 			result.skippedPolicyCount += 1;
@@ -392,11 +393,19 @@ export function createAgentSessionIdleCompactionScheduler(
 			reclamationEligibleAtEpochMs: refreshedCandidate.reclamationEligibleAtEpochMs,
 			nowEpochMs: now(),
 		});
-		if (!refreshedEligibility.eligible) {
+		if (
+			!refreshedEligibility.eligible ||
+			refreshedEligibility.timing.cacheAnchorAtEpochMs !== timing.cacheAnchorAtEpochMs
+		) {
 			result.skippedPolicyCount += 1;
 			return;
 		}
-		if (snapshot.currentContextTokens < refreshedEligibility.effectiveSettings.minContextTokens) {
+		if (
+			refreshedEligibility.effectiveSettings.requiresStrictReadiness !== effectiveSettings.requiresStrictReadiness ||
+			refreshedCandidate.summary.agentNativeConversationSessionIdentity?.nativeSessionId !==
+				candidate.summary.agentNativeConversationSessionIdentity?.nativeSessionId ||
+			snapshot.currentContextTokens < refreshedEligibility.effectiveSettings.minContextTokens
+		) {
 			result.skippedPolicyCount += 1;
 			return;
 		}
@@ -437,6 +446,22 @@ export function createAgentSessionIdleCompactionScheduler(
 			}
 		}
 
+		// 同一轮内也可能发生人工压缩、追加或回退，不能沿用变更前的判断。
+		const current = await readSnapshot({ summary: refreshedCandidate.summary });
+		if (
+			!current ||
+			current.recentlyCompactedWithoutNewTurn ||
+			current.planModeStillOpen ||
+			current.transcriptPath !== snapshot.transcriptPath ||
+			current.currentContextTokens !== snapshot.currentContextTokens ||
+			current.latestCompactionObservedCount !== snapshot.latestCompactionObservedCount ||
+			current.latestCheckpointStepIndex !== snapshot.latestCheckpointStepIndex ||
+			current.lastAssistantMessageTailExcerpt !== snapshot.lastAssistantMessageTailExcerpt
+		) {
+			result.skippedPolicyCount += 1;
+			return;
+		}
+
 		if (latestConfig.mode === "dry_run") {
 			await upsertRecord(candidate.workspaceId, {
 				recordId,
@@ -471,7 +496,15 @@ export function createAgentSessionIdleCompactionScheduler(
 			reclamationEligibleAtEpochMs: refreshedCandidate.reclamationEligibleAtEpochMs,
 			nowEpochMs: now(),
 		});
-		if (!syncEligibility.eligible) {
+		if (
+			!syncEligibility.eligible ||
+			syncEligibility.timing.cacheAnchorAtEpochMs !== timing.cacheAnchorAtEpochMs ||
+			syncEligibility.effectiveSettings.requiresStrictReadiness !== effectiveSettings.requiresStrictReadiness ||
+			syncCandidate.summary.agentNativeConversationSessionIdentity?.nativeSessionId !==
+				candidate.summary.agentNativeConversationSessionIdentity?.nativeSessionId ||
+			syncCandidate.summary.agentNativeConversationSessionIdentity?.transcriptPath !==
+				refreshedCandidate.summary.agentNativeConversationSessionIdentity?.transcriptPath
+		) {
 			result.skippedPolicyCount += 1;
 			return;
 		}
@@ -531,6 +564,11 @@ export function createAgentSessionIdleCompactionScheduler(
 			if (
 				!postPersistCandidate ||
 				!postPersistEligibility?.eligible ||
+				postPersistEligibility.effectiveSettings.requiresStrictReadiness !==
+					effectiveSettings.requiresStrictReadiness ||
+				postPersistEligibility.timing.cacheAnchorAtEpochMs !== timing.cacheAnchorAtEpochMs ||
+				postPersistCandidate.summary.agentNativeConversationSessionIdentity?.transcriptPath !==
+					refreshedCandidate.summary.agentNativeConversationSessionIdentity?.transcriptPath ||
 				postPersistRecordId !== recordId ||
 				(expectedNativeSessionId !== null && postPersistNativeSessionId !== expectedNativeSessionId)
 			) {

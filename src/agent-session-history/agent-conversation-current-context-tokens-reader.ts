@@ -1,9 +1,11 @@
 import { open, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveRecordedCodexConversationHome } from "../codex-conversation-storage/codex-conversation-storage-home";
-import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { resolveCompactionRecovery } from "../core/agent-idle-context-compaction-policy";
+import type { RuntimeAgentId, RuntimeConversationContextUsage, RuntimeTaskSessionSummary } from "../core/api-contract";
 import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import {
+	createAntigravityTranscriptTailStepTracker,
 	resolveVerifiedAntigravityNativeTranscriptPath,
 	unwrapAntigravityUserInputContent,
 } from "./antigravity-native-transcript";
@@ -12,9 +14,11 @@ import {
 	readTranscriptRecord,
 	splitCompleteJsonLines,
 } from "./bounded-agent-transcript-reader";
+import { resolveClaudeTranscriptFileForAgentNativeConversationSession } from "./claude-transcript-file-location-for-resume";
 import { listKnownCodexTranscriptSegmentPaths } from "./codex-native-conversation-transcript-location-for-resume";
 import { readCodexThreadRolloutPath } from "./codex-native-transcript-current-pointer";
 import { openCodexTranscriptReadSource } from "./codex-transcript-read-source";
+import { pruneTreeStructuredTranscriptJsonlToActiveBranch } from "./verified-canonical-session-transcript-reader";
 
 export const IDLE_COMPACTION_TRANSCRIPT_TAIL_READ_BUDGET_BYTES = 1024 * 1024;
 export const IDLE_COMPACTION_ASSISTANT_EXCERPT_MAX_CHARS = 2_000;
@@ -29,6 +33,7 @@ export interface AgentConversationCurrentContextSnapshot {
 	lastAssistantMessageTailExcerpt: string | null;
 	latestCheckpointStepIndex: number | null;
 	latestCompactionObservedCount: number;
+	contextInvalidated?: boolean;
 }
 
 function readPositiveNumber(value: unknown): number | null {
@@ -63,15 +68,30 @@ export function deriveAntigravityCurrentContextSnapshotFromLines(
 	let sawDefinitiveUserPlanSignal = false;
 	let lastAssistantText: string | null = null;
 	let latestCheckpointStepIndex: number | null = null;
+	const tracker = createAntigravityTranscriptTailStepTracker();
 	let latestCompactionObservedCount = 0;
+	let contextInvalidated = false;
 
 	for (const line of lines) {
 		const record = parseTranscriptJsonRecord(line);
 		if (!record) continue;
 		if (record.isSidechain === true) continue;
+		tracker.observe(record, {
+			onStepIndexRewind: () => {
+				contextInvalidated = true;
+				currentContextTokens = null;
+				lastAssistantText = null;
+				recentlyCompactedWithoutNewTurn = false;
+				latestCheckpointStepIndex = null;
+				latestCompactionObservedCount = 0;
+				planModeStillOpen = true;
+				sawDefinitiveUserPlanSignal = false;
+			},
+		});
 
 		if (record.source === "SYSTEM" && record.type === "CHECKPOINT") {
 			recentlyCompactedWithoutNewTurn = true;
+			contextInvalidated = true;
 			currentContextTokens = null;
 			latestCompactionObservedCount += 1;
 			if (typeof record.step_index === "number" && Number.isInteger(record.step_index)) {
@@ -144,6 +164,7 @@ export function deriveAntigravityCurrentContextSnapshotFromLines(
 		lastAssistantMessageTailExcerpt: lastAssistantText ? extractTailExcerpt(lastAssistantText) : null,
 		latestCheckpointStepIndex,
 		latestCompactionObservedCount,
+		...(contextInvalidated ? { contextInvalidated } : {}),
 	};
 }
 
@@ -193,14 +214,30 @@ export function deriveCodexCurrentContextSnapshotFromLines(
 	let sawDefinitiveCollaborationModeSignal = false;
 	let lastAssistantText: string | null = null;
 	let latestCompactionObservedCount = 0;
+	let contextInvalidated = false;
 
 	for (const line of lines) {
 		const record = parseTranscriptJsonRecord(line);
 		if (!record) continue;
 		const payload = readTranscriptRecord(record.payload);
 
+		if (record.isSidechain === true || payload?.isSidechain === true) continue;
+		if (
+			record.type === "event_msg" &&
+			["thread_rolled_back", "thread_reverted", "conversation_reverted"].includes(String(payload?.type))
+		) {
+			contextInvalidated = true;
+			recentlyCompactedWithoutNewTurn = false;
+			planModeStillOpen = true;
+			sawDefinitiveCollaborationModeSignal = false;
+			currentContextTokens = null;
+			lastAssistantText = null;
+			contextWindowSizeTokens = null;
+			continue;
+		}
 		if (record.type === "compacted" || (record.type === "event_msg" && payload?.type === "context_compacted")) {
 			recentlyCompactedWithoutNewTurn = true;
+			contextInvalidated = true;
 			currentContextTokens = null;
 			latestCompactionObservedCount += 1;
 			continue;
@@ -224,7 +261,7 @@ export function deriveCodexCurrentContextSnapshotFromLines(
 			}
 			// Codex 的 input_tokens 已包含 cached_input_tokens。
 			const lastInputTokens = readPositiveNumber(lastTokenUsage?.input_tokens);
-			if (lastInputTokens !== null && lastInputTokens > 0) {
+			if (!recentlyCompactedWithoutNewTurn && lastInputTokens !== null && lastInputTokens > 0) {
 				currentContextTokens = lastInputTokens;
 			}
 			continue;
@@ -267,6 +304,7 @@ export function deriveCodexCurrentContextSnapshotFromLines(
 		lastAssistantMessageTailExcerpt: lastAssistantText ? extractTailExcerpt(lastAssistantText) : null,
 		latestCheckpointStepIndex: null,
 		latestCompactionObservedCount,
+		...(contextInvalidated ? { contextInvalidated } : {}),
 	};
 }
 
@@ -301,7 +339,7 @@ export async function readAgentConversationCurrentContextSnapshot(input: {
 	const { summary } = input;
 	const agentId = summary.agentId;
 	const nativeIdentity = summary.agentNativeConversationSessionIdentity;
-	if (!agentId || !nativeIdentity) {
+	if (!agentId || !nativeIdentity || nativeIdentity.sourceAgentId !== agentId) {
 		return null;
 	}
 	const tailBudget = input.maximumTailBytes ?? IDLE_COMPACTION_TRANSCRIPT_TAIL_READ_BUDGET_BYTES;
@@ -384,4 +422,110 @@ export async function readAgentConversationCurrentContextSnapshot(input: {
 	}
 
 	return null;
+}
+
+function claudeInputTokens(record: Record<string, unknown> | null) {
+	if (record?.type !== "assistant" || record.isMeta === true) return null;
+	const message = readTranscriptRecord(record.message);
+	if (!message || message.model === "<synthetic>") return null;
+	const usage = readTranscriptRecord(message.usage);
+	const input = readPositiveNumber(usage?.input_tokens);
+	if (!usage || input === null) return null;
+	return (
+		input +
+		(readPositiveNumber(usage.cache_read_input_tokens) ?? 0) +
+		(readPositiveNumber(usage.cache_creation_input_tokens) ?? 0)
+	);
+}
+
+/** Claude 的主链以最近一条实际模型响应为准，不累加各轮或分支。 */
+export function deriveClaudeContextUsage(
+	lines: readonly string[],
+	sessionId: string,
+	observedAtMs: number,
+): RuntimeConversationContextUsage | null | undefined {
+	let leaf = 0;
+	const main: string[] = [];
+	for (const line of lines) {
+		const record = parseTranscriptJsonRecord(line);
+		if (record?.sessionId !== sessionId || record.isSidechain === true) continue;
+		main.push(line);
+		// 进度或附件可以是工具调用的旁支，只有后续消息引用它时才参与回溯。
+		if (record.type !== "progress" && record.type !== "attachment") leaf = main.length;
+	}
+	main.length = leaf;
+	const active = pruneTreeStructuredTranscriptJsonlToActiveBranch(main.join("\n"), "claude").trimEnd().split("\n");
+	for (let i = active.length - 1; i >= 0; i--) {
+		const record = parseTranscriptJsonRecord(active[i]);
+		if (!record || record.isSidechain === true || record.sessionId !== sessionId) continue;
+		if (
+			record.subtype === "compact_boundary" ||
+			record.isCompactSummary === true ||
+			readTranscriptRecord(record.message)?.isCompactSummary === true
+		)
+			return null;
+		const usedTokens = claudeInputTokens(record);
+		if (!usedTokens) continue;
+		return {
+			usedTokens,
+			windowTokens: null,
+			observedAtMs,
+			source: "last_input",
+			recovery: record.version === "2.1.331" ? "lossy" : "unknown",
+		};
+	}
+	// 工具进度和附件也能形成旁支。只有被剪掉的分支确有模型用量时，才使旧值失效。
+	if (active.length < main.length) {
+		const retained = new Set(active);
+		for (const line of main) {
+			if (retained.has(line)) continue;
+			const record = parseTranscriptJsonRecord(line);
+			if (claudeInputTokens(record)) return null;
+		}
+	}
+	return undefined;
+}
+
+// undefined 表示没有新的可靠证据，保留最近一次用量。null 表示明确的压缩或回退边界，清空旧值。
+/** 卡片只接收数值与能力枚举。调度器始终独立复读含判据的快照。 */
+export async function readMainConversationContextUsage(
+	summary: RuntimeTaskSessionSummary,
+	observedAtMs: number,
+): Promise<RuntimeConversationContextUsage | null | undefined> {
+	const identity = summary.agentNativeConversationSessionIdentity;
+	if (!identity || identity.sourceAgentId !== summary.agentId) return;
+	if (summary.agentId === "claude") {
+		const path =
+			identity.transcriptPath ??
+			(summary.workspacePath
+				? (
+						await resolveClaudeTranscriptFileForAgentNativeConversationSession({
+							workspacePath: summary.workspacePath,
+							agentNativeConversationSessionId: identity.nativeSessionId,
+						})
+					)?.filePath
+				: undefined);
+		if (!path) return;
+		const file = await open(path, "r").catch(() => null);
+		if (!file) return;
+		try {
+			const { lines } = await readContiguousTailCompleteJsonLines(
+				file,
+				IDLE_COMPACTION_TRANSCRIPT_TAIL_READ_BUDGET_BYTES,
+			);
+			return deriveClaudeContextUsage(lines, identity.nativeSessionId, observedAtMs);
+		} finally {
+			await file.close();
+		}
+	}
+	const snapshot = await readAgentConversationCurrentContextSnapshot({ summary });
+	if (!snapshot?.currentContextTokens || snapshot.recentlyCompactedWithoutNewTurn)
+		return snapshot?.contextInvalidated ? null : undefined;
+	return {
+		usedTokens: snapshot.currentContextTokens,
+		windowTokens: snapshot.contextWindowSizeTokens,
+		observedAtMs,
+		source: "last_input",
+		recovery: resolveCompactionRecovery(summary),
+	};
 }

@@ -83,6 +83,27 @@ function collect(
 }
 
 describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
+	it("跨项目保留主会话用量，移交后不借用原主会话的数据", () => {
+		const usage = {
+			usedTokens: 250123,
+			windowTokens: null,
+			observedAtMs: NOW_MS,
+			source: "last_input" as const,
+			recovery: "unknown" as const,
+		};
+		const project = (mainTaskConversationSessionId?: string) =>
+			collectCrossProjectTaskSwitcherEntriesFromBoard({
+				board: makeBoard({
+					in_progress: [makeCard("owner", { createdAt: NOW_MS - 1, mainTaskConversationSessionId })],
+				}),
+				sessionFactsByTaskId: new Map([["owner", makeFacts({ contextUsage: usage })]]),
+				lastOpenedByUserAtByTaskId: new Map(),
+				nowMs: NOW_MS,
+				activityHorizonMs: null,
+			});
+		expect(runtimeCrossProjectTaskSwitcherEntrySchema.parse(project()[0]).contextUsage).toEqual(usage);
+		expect(project("new-main")[0].contextUsage).toBeUndefined();
+	});
 	it("后台等待归属须同时匹配当前卡、主会话与原生会话", () => {
 		const card = makeCard("owner", { createdAt: NOW_MS - 1 });
 		const facts = makeFacts({

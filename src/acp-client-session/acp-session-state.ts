@@ -118,8 +118,9 @@ export function cloneAcpMessage(message: AcpTaskMessage): AcpTaskMessage {
 export function updateAcpSummary(
 	entry: AcpTaskSessionEntry,
 	patch: Partial<RuntimeTaskSessionSummary>,
+	updatedAt = now(),
 ): RuntimeTaskSessionSummary {
-	entry.summary = mergeSummaryWithFacets(entry.summary, { ...patch, updatedAt: now() });
+	entry.summary = mergeSummaryWithFacets(entry.summary, { ...patch, updatedAt });
 	return cloneAcpSummary(entry.summary);
 }
 

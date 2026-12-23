@@ -1,4 +1,7 @@
-import { resolveLastAgentConversationUserHandoffObservation } from "@runtime-agent-conversation-activity-observation";
+import {
+	resolveLastAgentConversationPromptCacheReferenceObservation,
+	resolveLastAgentConversationUserHandoffObservation,
+} from "@runtime-agent-conversation-activity-observation";
 import {
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
@@ -353,10 +356,10 @@ function OtherProjectExpandedTaskCard({
 				taskCardSnapshot.taskCard,
 				entryInProject.entry,
 			);
+			// 目录中未加载项目的用量可能已按转录纠偏，原始磁盘快照不能覆盖它。
+			const liveSummary = taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory;
 			const snapshotMainSessionSummary =
-				taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory ??
-				taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile ??
-				undefined;
+				liveSummary ?? taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile ?? undefined;
 			const resolvedSessionActivityObservations = selectPreferredTaskConversationSessionActivityObservations(
 				taskCardSnapshot.taskConversationSessionActivityObservations,
 				entryInProject.entry.taskConversationSessionActivityObservations,
@@ -376,6 +379,13 @@ function OtherProjectExpandedTaskCard({
 						entry: {
 							...entryInProject.entry,
 							taskConversationSessionActivityObservations: resolvedSessionActivityObservations,
+							...(liveSummary && loadState.isCurrentForEntryRefreshKey
+								? {
+										contextUsage: liveSummary.contextUsage,
+										lastAgentConversationPromptCacheReferenceObservation:
+											resolveLastAgentConversationPromptCacheReferenceObservation(liveSummary),
+									}
+								: {}),
 							// 与快照的会话列表保持同源，避免旧目录条目顶层的原主交棒时间错挂到快照中的新主会话。
 							lastAgentConversationUserHandoffObservation: snapshotMainSessionSummary
 								? resolveLastAgentConversationUserHandoffObservation(snapshotMainSessionSummary)

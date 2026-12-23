@@ -56,6 +56,7 @@ import { RuntimeSettingsDialog, type RuntimeSettingsSection } from "@/components
 import { SideSessionCreationWorkbench } from "@/components/side-session-creation-workbench";
 import { SkipValidationConfirmDialog } from "@/components/skip-validation-confirm-dialog";
 import { StartupOnboardingDialog } from "@/components/startup-onboarding-dialog";
+import { IdleCompactionConfigContext } from "@/components/task-card-context-usage-pill";
 import { TaskCommentBeforeMoveIntoDoneDialog } from "@/components/task-comment-before-move-into-done-dialog";
 import { TaskCommentsDialogProvider } from "@/components/task-comments-dialog-provider";
 import type { TaskCreationDraftSeed } from "@/components/task-creation-draft-seed";
@@ -3252,22 +3253,26 @@ export default function App(): ReactElement {
 								}}
 							>
 								<TaskCommentsDialogProvider currentWorkspaceId={currentProjectId}>
-									<PeerTaskClaimDialogHostProvider>
-										<BindTaskNavigationToFloatingFormWindowHost onHostChanged={setFloatingFormWindowHost} />
-										<PostDeployVerificationTaskClosureFormHost />
-										<SideSessionCreationWorkbench />
-										<BacklogTaskCardBatchStartSelectionProvider
-											value={backlogTaskCardBatchStartSelection.contextValue}
-										>
-											{isRuntimeDisconnected &&
-											!showBoardConnectionStatus &&
-											!initialSnapshotRecoveryFailed ? (
-												<RuntimeDisconnectedFallback />
-											) : (
-												renderedApplicationView
-											)}
-										</BacklogTaskCardBatchStartSelectionProvider>
-									</PeerTaskClaimDialogHostProvider>
+									<IdleCompactionConfigContext.Provider value={runtimeProjectConfig?.idleContextCompaction}>
+										<PeerTaskClaimDialogHostProvider>
+											<BindTaskNavigationToFloatingFormWindowHost
+												onHostChanged={setFloatingFormWindowHost}
+											/>
+											<PostDeployVerificationTaskClosureFormHost />
+											<SideSessionCreationWorkbench />
+											<BacklogTaskCardBatchStartSelectionProvider
+												value={backlogTaskCardBatchStartSelection.contextValue}
+											>
+												{isRuntimeDisconnected &&
+												!showBoardConnectionStatus &&
+												!initialSnapshotRecoveryFailed ? (
+													<RuntimeDisconnectedFallback />
+												) : (
+													renderedApplicationView
+												)}
+											</BacklogTaskCardBatchStartSelectionProvider>
+										</PeerTaskClaimDialogHostProvider>
+									</IdleCompactionConfigContext.Provider>
 								</TaskCommentsDialogProvider>
 							</LayoutCustomizationsProvider>
 						</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>

@@ -442,6 +442,20 @@ export function mergeSummaryWithFacets(
 	const withHandoff = resolveHistoricalUserHandoffPatch(prev, patch, withRetention, domainEventObservedAtEpochMs);
 	// 旧字段仅用于兼容读取；后续持久化只写新投影，防止多套时间重新分叉。
 	const result = { ...withHandoff };
+	const reference = result.lastAgentConversationPromptCacheReferenceObservation;
+	if (
+		prev.agentId !== result.agentId ||
+		prev.runtimeSessionIncarnationId !== result.runtimeSessionIncarnationId ||
+		prev.agentNativeConversationSessionIdentity?.nativeSessionId !==
+			result.agentNativeConversationSessionIdentity?.nativeSessionId ||
+		reference?.evidenceKind ===
+			"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request" ||
+		(reference?.evidenceKind ===
+			"automatic_context_compaction_completed_continuation_model_request_follows_immediately" &&
+			reference.observedAtMs !== prev.lastAgentConversationPromptCacheReferenceObservation?.observedAtMs)
+	) {
+		delete result.contextUsage;
+	}
 	delete result.lastSubstantiveOutputAt;
 	delete result.lastConversationProgressObservation;
 	delete result.lastMainAgentConversationModelRequestDispatchObservation;

@@ -1,3 +1,4 @@
+import { createDefaultRuntimeIdleContextCompactionConfig } from "@runtime-contract";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -7,6 +8,7 @@ import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/c
 import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
 import { ViewingSystemPanel as ProductionViewingSystemPanel } from "@/components/detail-panels/viewing-system-panel";
+import { IdleCompactionConfigContext } from "@/components/task-card-context-usage-pill";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
 import type { SelectedBoardOrSingleProjectScope } from "@/hooks/use-selected-board-or-single-project-scope";
@@ -1352,6 +1354,93 @@ describe("ViewingSystemPanel", () => {
 		expect(countdownTitle).toContain("最后一次主对话请求的代理观测（估计）");
 	});
 
+	it("Running 与 Cache warm 默认关闭时显示主会话最近用量，阈值随回退能力切换", () => {
+		presetSectionExpanded({ running: true });
+		const usage = {
+			usedTokens: 266666,
+			windowTokens: 872000,
+			observedAtMs: NOW_MS,
+			source: "last_input" as const,
+			recovery: "same_session" as const,
+		};
+		const host = makeHost({
+			projects: [
+				makeProject("project-a", [
+					makeEntry("running", {
+						turnOwner: "agent",
+						liveness: "live",
+						lastOutputAt: NOW_MS - 1000,
+						agentId: "codex",
+						contextUsage: usage,
+					}),
+					makeEntry("compacted-running", {
+						turnOwner: "agent",
+						liveness: "live",
+						lastOutputAt: NOW_MS - 1200,
+						agentId: "codex",
+						contextUsage: usage,
+						lastMainAgentConversationModelRequestDispatchObservation: {
+							observedAtMs: NOW_MS - 1200,
+							evidenceKind:
+								"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request",
+						},
+					}),
+					makeEntry("unmeasured", {
+						turnOwner: "agent",
+						liveness: "live",
+						lastOutputAt: NOW_MS - 1500,
+						agentId: "antigravity",
+						contextUsage: usage,
+						lastAgentConversationPromptCacheReferenceObservation: {
+							observedAtMs: NOW_MS - 1500,
+							evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate",
+							antigravityNativeResponse: { nativeSessionId: "native", stepIndex: 5, modelId: "gemini-4-carbon" },
+						},
+					}),
+					makeEntry("warm", {
+						turnOwner: "user",
+						liveness: "live",
+						userTurnKind: "review",
+						agentId: "codex",
+						agentProcessStartedAt: NOW_MS - 3600000,
+						contextUsage: { ...usage, recovery: "unknown" },
+						lastMainAgentConversationModelRequestDispatchObservation: {
+							observedAtMs: NOW_MS - 60000,
+							evidenceKind: "post_tool_use_hook_event",
+						},
+					}),
+				]),
+			],
+		});
+		act(() =>
+			root.render(
+				<IdleCompactionConfigContext.Provider value={createDefaultRuntimeIdleContextCompactionConfig()}>
+					<ViewingSystemPanel host={host} />
+				</IdleCompactionConfigContext.Provider>,
+			),
+		);
+		const running = section("running").querySelector(
+			'[data-cross-project-task-switcher-task-id="running"] [data-task-context-usage]',
+		);
+		const unmeasured = section("running").querySelector(
+			'[data-cross-project-task-switcher-task-id="unmeasured"] [data-task-context-usage]',
+		);
+		const compacted = section("running").querySelector(
+			'[data-cross-project-task-switcher-task-id="compacted-running"]',
+		);
+		expect(compacted).not.toBeNull();
+		expect(compacted?.querySelector("[data-task-context-usage]")).toBeNull();
+		expect(unmeasured?.className).not.toContain("text-status-orange");
+		expect(unmeasured?.getAttribute("aria-label")).toContain("跳过空闲压缩");
+		expect(running?.getAttribute("tabindex")).toBe("0");
+		const warm = section("prompt-cache-warm").querySelector("[data-task-context-usage]");
+		expect(running?.textContent).toBe("Context ≈266k");
+		expect(running?.className).toContain("text-status-orange");
+		expect(running?.getAttribute("aria-label")).toContain("空闲压缩已关闭");
+		expect(warm?.textContent).toBe("Context ≈266k");
+		expect(warm?.getAttribute("aria-label")).toContain("保守阈值");
+		expect(warm?.className).not.toContain("text-status-orange");
+	});
 	// 用户拍板 B′（2026-10-05）：手动 /compact 后留在 Cache warm，但不显示倒计时，改显示「已压缩」。
 	it("手动压缩后的行留在 Cache warm，显示 Compacted 而不是倒计时；harness 报了大小就带 ~N k", () => {
 		function compactedEntry(taskId: string, contextTokenCount?: number) {

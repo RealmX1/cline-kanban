@@ -1714,7 +1714,19 @@ export const runtimeSetCurrentWorkPhaseGoalRequestSchema = z
 	.strict();
 export type RuntimeSetCurrentWorkPhaseGoalRequest = z.infer<typeof runtimeSetCurrentWorkPhaseGoalRequestSchema>;
 
+// 公开的单次主会话用量。不得包含转录位置、回复片段或累计计费数据。
+const runtimeConversationContextUsageSchema = z.object({
+	usedTokens: z.number().int().nonnegative(),
+	windowTokens: z.number().int().positive().nullable(),
+	observedAtMs: z.number().int().nonnegative(),
+	source: z.enum(["last_input", "acp_usage"]),
+	recovery: z.enum(["same_session", "fork_only", "lossy", "unknown"]),
+});
+export type RuntimeConversationContextUsage = z.infer<typeof runtimeConversationContextUsageSchema>;
+
 const runtimeTaskSessionSummaryObjectSchema = z.object({
+	antigravityCliVersionAtLaunch: z.string().optional(),
+	contextUsage: runtimeConversationContextUsageSchema.optional(),
 	lastAppliedHookReviewLifecycleEventDelivery: z
 		.object({
 			deliveryIdempotencyKey: z.string().min(1).max(128),
@@ -2799,6 +2811,7 @@ export type RuntimeProjectAvailability = z.infer<typeof runtimeProjectAvailabili
 // deriveLiveAgentTaskCount）；跨项目切换面板的条目是它的超集（下方 runtimeCrossProjectTaskSwitcherEntrySchema）。
 // 原消费者 Stage-First Overview 已退役（docs/context-board-scope-all-projects-and-single-project-scope.md）。
 export const runtimeInProgressTaskDetailSchema = z.object({
+	contextUsage: runtimeConversationContextUsageSchema.optional(),
 	automaticAgentFailureContinuation: runtimeAutomaticAgentFailureContinuationSchema.nullable().optional(),
 	taskClosureSummary: taskClosureRecordSchema.optional(),
 	taskClosureOperationProgress: taskClosureOperationProgressSchema.optional(),
@@ -5277,8 +5290,15 @@ export const DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY = "worktrees_and_regis
 export const runtimeAgentWorkspaceTrustPolicySchema = z.enum(["worktrees_and_registered_projects", "allow_all"]);
 export type RuntimeAgentWorkspaceTrustPolicy = z.infer<typeof runtimeAgentWorkspaceTrustPolicySchema>;
 
+// 卡片和调度器使用同一套有效阈值与模型判定。
+export {
+	isMeasuredAntigravityModel,
+	resolveEffectiveIdleContextCompactionSettingsForAgent,
+} from "./agent-idle-context-compaction-policy";
+
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_MODE = "off" as const;
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS = 250_000;
+export const DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS = 350_000;
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES = 6;
 export const DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE =
 	"deterministic_and_lightweight_classifier" as const;
@@ -5305,6 +5325,12 @@ export type RuntimeIdleContextCompactionHarnessOverride = z.infer<
 
 export const runtimeIdleContextCompactionConfigSchema = z.object({
 	mode: runtimeIdleContextCompactionModeSchema.default(DEFAULT_IDLE_CONTEXT_COMPACTION_MODE),
+	conservativeMinContextTokens: z
+		.number()
+		.int()
+		.min(10_000)
+		.max(2_000_000)
+		.default(DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS),
 	defaultMinContextTokens: z
 		.number()
 		.int()
@@ -5332,6 +5358,7 @@ export type RuntimeIdleContextCompactionConfig = z.infer<typeof runtimeIdleConte
 export function createDefaultRuntimeIdleContextCompactionConfig(): RuntimeIdleContextCompactionConfig {
 	return {
 		mode: DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
+		conservativeMinContextTokens: DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
 		defaultMinContextTokens: DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
 		leadTimeBeforeExpiryMinutes: DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
 		awaitingUserReplyGuardMode: DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,

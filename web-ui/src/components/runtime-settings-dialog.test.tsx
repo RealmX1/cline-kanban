@@ -2732,8 +2732,10 @@ describe("RuntimeSettingsDialog", () => {
 		);
 		expect(minTokensInput?.value).toBe("250000");
 
-		await selectValue("Idle auto-compaction mode", "dry_run");
+		expect(minTokensInput?.disabled).toBe(false);
 		await changeInput("Min context tokens", "280000");
+		await changeInput("Conservative minimum tokens", "390000");
+		await selectValue("Idle auto-compaction mode", "dry_run");
 		const agyMinTokensInput = document.querySelector<HTMLInputElement>(
 			'input[aria-label="Antigravity idle auto-compaction minimum context tokens"]',
 		);
@@ -2752,6 +2754,7 @@ describe("RuntimeSettingsDialog", () => {
 				idleContextCompaction: expect.objectContaining({
 					mode: "dry_run",
 					defaultMinContextTokens: 280_000,
+					conservativeMinContextTokens: 390_000,
 					leadTimeBeforeExpiryMinutes: 6,
 					harnessOverrides: expect.objectContaining({
 						antigravity: expect.objectContaining({
