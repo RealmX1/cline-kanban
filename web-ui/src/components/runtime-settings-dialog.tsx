@@ -1,6 +1,7 @@
 // Settings dialog composition for Kanban.
 // Generic app settings live here, while Cline-specific provider state and
 // side effects should stay in use-runtime-settings-cline-controller.ts.
+
 import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import * as RadixPopover from "@radix-ui/react-popover";
 import * as RadixSelect from "@radix-ui/react-select";
@@ -108,6 +109,7 @@ import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveProjectFilesystemAccessRouteForBrowser } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 import { describeSaveRequestError } from "@/utils/trpc-input-validation-error-message";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
+import { VoiceUsage } from "@/voice/usage";
 
 interface RuntimeSettingsAgentRowModel {
 	id: RuntimeAgentId;
@@ -177,6 +179,7 @@ type SettingsNavId =
 	| "general"
 	| "git-prompts"
 	| "notifications"
+	| "voice"
 	| "task-analysis"
 	| "subscription-quota"
 	| "agent-reliability"
@@ -192,6 +195,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	{ id: "git-prompts", label: "Git Prompts", icon: <GitCommit size={16} /> },
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
 	{ id: "task-analysis", label: "AI 与播报", icon: <Bot size={16} /> },
+	{ id: "voice", label: "语音用量", icon: <Gauge size={16} /> },
 	{ id: "subscription-quota", label: "订阅配额", icon: <Gauge size={16} /> },
 	{ id: "agent-reliability", label: "可靠性", icon: <PlugZap size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
@@ -2366,6 +2370,8 @@ function RuntimeSettingsDialogForm({
 					<div data-settings-section="task-analysis" />
 					<NotificationIntelligenceSettingsSection draft={notificationSettings} disabled={controlsDisabled} />
 
+					<div data-settings-section="voice" />
+					<VoiceUsage />
 					<div data-settings-section="subscription-quota" />
 					<SubscriptionQuotaSettingsSection open={open} disabled={controlsDisabled} />
 

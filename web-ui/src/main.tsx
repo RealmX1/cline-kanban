@@ -16,7 +16,11 @@ import { TelemetryProvider } from "@/telemetry/posthog-provider";
 import { initializeSentry } from "@/telemetry/sentry";
 import "@/styles/globals.css";
 
+import { expireClips } from "@/voice/retry";
+
 initializeSentry();
+void expireClips().catch(() => {});
+window.addEventListener("pageshow", () => void expireClips().catch(() => {}));
 
 // 必须早于 React 渲染：任何消费者一旦先读到空值并把默认值写回新键，搬迁就再也搬不动了。
 migrateRenamedLocalStorageKeysIntoCurrentKeys();

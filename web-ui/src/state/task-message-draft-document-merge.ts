@@ -76,15 +76,29 @@ function pickLatestDispatch(
 	return second.dispatchedAtEpochMs > first.dispatchedAtEpochMs ? second : first;
 }
 
+function sameVoice(first: TaskMessageDraftContent, second: TaskMessageDraftContent) {
+	return (
+		first.voiceInput?.original === second.voiceInput?.original &&
+		first.voiceInput?.composed === second.voiceInput?.composed
+	);
+}
+
 export function mergeTaskMessageDraftContent(
 	base: TaskMessageDraftContent,
 	local: TaskMessageDraftContent,
 	remote: TaskMessageDraftContent,
 ): MergedTaskMessageDraftContent {
 	const { text, conflictingText } = mergeText(base.text, local.text, remote.text);
+	let voiceInput = text === local.text ? local.voiceInput : remote.voiceInput;
+	if (local.text === remote.text && !sameVoice(local, remote)) {
+		// 两端碰巧写出相同文字时不能凭本机优先抹掉另一端的拼接标记。
+		const source = local.voiceInput ?? remote.voiceInput;
+		if (source) voiceInput = { original: source.original, composed: true };
+	}
 	return {
 		content: {
 			taskTitle: local.taskTitle || remote.taskTitle,
+			voiceInput,
 			text,
 			outgoingMessages: mergeOutgoingMessages(
 				base.outgoingMessages,
@@ -104,6 +118,7 @@ export function isSameTaskMessageDraftContent(
 	return (
 		first === second ||
 		(first.text === second.text &&
+			sameVoice(first, second) &&
 			first.taskTitle === second.taskTitle &&
 			JSON.stringify([first.outgoingMessages, first.lastDispatch]) ===
 				JSON.stringify([second.outgoingMessages, second.lastDispatch]))

@@ -9,6 +9,8 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
+import { VoiceInput } from "@/voice/input";
+import { editVoice, keyboardEdit, type VoiceSource } from "@/voice/source";
 import { cockpitClient } from "./entry";
 import { QuestionNote, QuestionOptions } from "./question";
 import { accessLost, confirmAccess, hasPendingSubmission, type OnChange, requestKey, useRequest } from "./request";
@@ -294,7 +296,8 @@ export function CockpitActions({
 	closePart: () => void;
 }) {
 	const [mode, setMode] = useState<"hold" | "comment" | null>(null);
-	const [text, setText] = useState("");
+	const commentField = useRef<HTMLTextAreaElement>(null);
+	const [comments, setComments] = useState<Record<string, { text: string; voiceInput?: VoiceSource }>>({});
 	const [time, setTime] = useState("");
 	const editing = mode ?? (part ? "comment" : null);
 	const compact = channel === "conversation";
@@ -304,6 +307,20 @@ export function CockpitActions({
 	const { busy, notice } = request;
 	const capabilities = item.capabilities ?? [];
 	const [reply, setReply] = useState<CockpitItem["comments"][number]>();
+	const commentKey = JSON.stringify([requestKey(item), reply?.recordId, part, point?.x, point?.y]);
+	const { text, voiceInput } = comments[commentKey] ?? { text: "" };
+	function editComment(next: string, original?: string, typed = true) {
+		setComments((current) => {
+			const previous = current[commentKey];
+			return {
+				...current,
+				[commentKey]: {
+					text: next,
+					voiceInput: editVoice(previous?.voiceInput, previous?.text ?? "", next, original, typed, 48000),
+				},
+			};
+		});
+	}
 	const selectedPart = item.evidence.find((e) => e.partId === (reply?.partId ?? part));
 	const disabled = readonly || answerRequest.busy || !!answerRequest.pending;
 	const commentDisabled = readonly || commentRequest.busy || !!commentRequest.pending;
@@ -315,17 +332,29 @@ export function CockpitActions({
 		expectedHandlingVersion: item.handlingVersion,
 		channel,
 	};
+	const submittedComment = useRef<{ requestId: string; key: string; draft: (typeof comments)[string] | undefined }>(
+		undefined,
+	);
 	function finish(receipt?: CockpitReceipt) {
+		const sent = submittedComment.current;
 		if (!receipt) return;
 		if (receipt.result !== "cancelled") {
 			setMode(null);
 			setReply(undefined);
 			closePart();
-			setText("");
+			if (receipt.kind === "comment" && sent && sent.requestId === receipt.requestId)
+				setComments((current) => {
+					if (current[sent.key] !== sent.draft) return current;
+					const next = { ...current };
+					delete next[sent.key];
+					return next;
+				});
 		}
 		onChange();
 	}
 	async function submit(action: CockpitAction) {
+		if (!readonly && action.kind === "comment")
+			submittedComment.current = { requestId: action.requestId, key: commentKey, draft: comments[commentKey] };
 		if (!readonly) finish(await (action.kind === "comment" ? commentRequest : answerRequest).send(action));
 	}
 	const held = item.section === "held";
@@ -605,12 +634,25 @@ export function CockpitActions({
 								</p>
 							)}
 							<textarea
+								key={commentKey}
+								ref={commentField}
 								aria-label="评论内容"
 								className="w-full rounded border border-border-bright bg-surface-0 p-3 text-base"
 								rows={4}
 								value={text}
 								maxLength={12000}
-								onChange={(e) => setText(e.currentTarget.value)}
+								onChange={(e) => editComment(e.currentTarget.value, undefined, keyboardEdit(e.nativeEvent))}
+							/>
+							<VoiceInput
+								target={commentKey}
+								value={text}
+								originalLength={voiceInput?.original.length}
+								workspaceId={item.owner ? null : item.workspaceId}
+								taskId={item.taskId}
+								purpose="cockpit_comment"
+								textarea={commentField}
+								disabled={commentDisabled}
+								onChange={editComment}
 							/>
 							<Button
 								variant="primary"
@@ -619,6 +661,7 @@ export function CockpitActions({
 									void submit({
 										...body,
 										kind: "comment",
+										...(voiceInput && !item.owner ? { voiceInput } : {}),
 										requestId: crypto.randomUUID(),
 										text,
 										partId: reply?.partId ?? part ?? undefined,

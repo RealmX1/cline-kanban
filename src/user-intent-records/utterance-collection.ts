@@ -12,7 +12,7 @@ import {
 } from "./utterance-index";
 
 /** 分类规则的版本。规则变了就加一，收录器会把所有会话重看一遍。 */
-export const UTTERANCE_CLASSIFIER_VERSION = 8;
+export const UTTERANCE_CLASSIFIER_VERSION = 10;
 
 export interface ParsedInputSegment {
 	origin: "typed" | "pasted_content_block" | "unresolved_after_redaction";
@@ -74,6 +74,8 @@ export interface DeliveryRecordForClassification {
 	messageType: KanbanDeliveryMessageType;
 	/** 人写的消息里，评审意见这一类是看板把代码和用户评论拼成的。 */
 	isComposedReviewComments: boolean;
+	voice?: boolean;
+	voiceComposed?: boolean;
 	/** 与原话做过同样处理的正文：去掉粘贴包装和工作区前言、遮盖凭据、去首尾空白。 */
 	normalizedBody: string;
 	registeredAt: string | null;
@@ -309,7 +311,7 @@ function findBodyInText(text: string, body: string): { start: number; end: numbe
 function rangeKindOfDelivery(delivery: DeliveryRecordForClassification, taskCreatedByHumanUser: boolean): RangeKind {
 	switch (delivery.messageType) {
 		case "human_message":
-			return delivery.isComposedReviewComments ? "pasted_or_composed" : "typed_via_kanban";
+			return delivery.isComposedReviewComments || delivery.voiceComposed ? "pasted_or_composed" : "typed_via_kanban";
 		// 用户挑的提示词模板、用户在看板界面里作的选择：是用户的动作，但正文是程序拼的。
 		case "prompt_library":
 		case "user_decision_answer":
@@ -618,6 +620,7 @@ export function classifySessionUserInputs(
 			...baseRecord(input, text),
 			kind: input.variant === "plan_rejection_followup" ? "plan_rejection_followup" : "typed",
 			channel,
+			...(matchedDelivery?.voice && channel === "kanban_page_message" ? { inputMethod: "voice" as const } : {}),
 			spans,
 			question: null,
 		});
