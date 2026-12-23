@@ -83,22 +83,16 @@ import {
 	type ParsedUserInput,
 } from "./utterance-collection";
 import { sha256Hex } from "./utterance-index";
+import { AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES, deviceScopeForUtterances } from "./utterance-scope";
 import {
 	hasCodexPlanApprovalEvidence,
 	markClaudeDraftReplacements,
 	verifiedAntigravityInput,
 } from "./utterance-source-evidence";
 
-/** 已核对原生转录和消息来源的会话类型。 */
-export const AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES: readonly string[] = ["claude", "codex", "antigravity"];
-
+export { AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES };
 export async function utteranceDeviceScope() {
-	const { localKanbanInstance, displayNameByPersistentKanbanInstanceId } =
-		await readKanbanInstanceIdentitiesForRelationPresentation();
-	const otherDevices = [...displayNameByPersistentKanbanInstanceId].flatMap(([id, name]) =>
-		id === localKanbanInstance?.persistentKanbanInstanceId ? [] : [name],
-	);
-	return { localDevice: localKanbanInstance?.displayName || hostname() || "this-device", otherDevices };
+	return deviceScopeForUtterances(await readKanbanInstanceIdentitiesForRelationPresentation());
 }
 
 async function verifiedAntigravityPath(session: HostSession) {

@@ -1096,3 +1096,131 @@ it("共用来源的隐藏片段重复出现时，不能通过另一次命中暴�
 	expect(answer).toContain("留白");
 	expect(answer + pick.mock.calls[0]?.[0]).not.toMatch(/底稿|编号甲|另一段/);
 });
+
+async function pastedBasis(
+	options: {
+		hidden?: true;
+		selection?: "plan_approval";
+		supersededBy?: string;
+		split?: boolean;
+		piece?: string;
+		mixed?: boolean;
+	} = {},
+) {
+	const { record, storage, lookup } = await fixture();
+	const base = await record("看印刷安排。", 1);
+	const prefix = "旧稿中的一行：",
+		piece = options.piece ?? "展板用深蓝色",
+		tail = options.mixed ? "\n这次只检查字距。" : "，另外加图标。";
+	const insert = options.split ? "转交说明" : "";
+	const text = prefix + piece + insert + tail;
+	const u: UtteranceRecord = {
+		...base,
+		agent: "sample",
+		utteranceId: "sample:book#old",
+		messageId: "old",
+		utteredAt: new Date(2025, 9, 5).toISOString(),
+		text,
+		textSha256: sha256Hex(text),
+		selection: options.selection,
+		supersededBy: options.supersededBy,
+		spans: [
+			{ kind: "pasted_or_composed", start: 0, end: prefix.length + piece.length },
+			...(insert
+				? [
+						{
+							kind: "program_delivered" as const,
+							start: prefix.length + piece.length,
+							end: prefix.length + piece.length + insert.length,
+						},
+					]
+				: []),
+		],
+	};
+	await appendUtterances(storage, [u]);
+	const registered = insert || options.mixed ? prefix + piece + tail : piece;
+	const data = await proposeDecision(storage, [u], {
+		...basis(u),
+		content: "展板配色",
+		quotes: [{ ...basis(u).quotes[0], quoteText: registered, hidden: options.hidden }],
+	});
+	return { lookup, storage, ref: `${data.decisionId}@1`, registered, text };
+}
+it("已登记的粘贴片段允许按决定逐字引用，正文、目录、开场和折叠材料统一标记，不扩到相邻文字", async () => {
+	const { lookup, storage, ref, registered } = await pastedBasis();
+	const mark = "（这段是粘贴进来的）";
+	for (const suffix of ["", mark]) {
+		const pick = vi.fn(async (_body: string) => cite(ref, registered, `原来登记了「${registered}」${suffix}。`));
+		const result = await lookup({ ...request("展板怎么印？"), pick });
+		expect(pick).toHaveBeenCalledOnce();
+		const line = pick.mock.calls[0]?.[0].split("\n").find((s) => s.includes(ref));
+		expect(line).toContain(`登记引文${mark}`);
+		expect(line).not.toContain("另外加图标");
+		expect(firstScreen(result).split("\n出处")[0]).toBe(`原来登记了「${registered}」${mark}。`);
+		expect(result.split("本次查询（")[1]).toContain(`「${registered}」${mark}`);
+		expect(result).not.toMatch(/旧稿中的一行|另外加图标/);
+	}
+	const store = await trialStorage(root, local, storage.rootDirectory, true);
+	expect((await store.board.opening([])).decisions[0]?.source).toContain(`「${registered}」${mark}`);
+	expect(await store.current(ref)).toBeNull();
+});
+it("粘贴只能引用已登记的原段。不能从原话行、邻句、改写、半段、整条或不同编号借证", async () => {
+	const { lookup, ref, registered, text } = await pastedBasis();
+	for (const [id, quote] of [
+		["W2", registered],
+		["W2", "旧稿中的一行"],
+		[ref, "深蓝色"],
+		[ref, "展板用浅蓝色"],
+		[ref, "另外加图标。"],
+		[ref, text],
+		["D-nope@1", registered],
+	] as const) {
+		const pick = vi.fn(async () => cite(id, quote, `越界说法「${quote}」（这段是粘贴进来的）`));
+		const answer = await lookup({ ...request("展板如何？"), pick });
+		expect(pick).toHaveBeenCalledTimes(2);
+		expect(firstScreen(answer)).not.toContain("越界说法");
+	}
+});
+it.each([{ hidden: true }, { selection: "plan_approval" }, { supersededBy: "new" }, { split: true }] as const)(
+	"受限来源不能靠粘贴登记获得引用资格 %o",
+	async (options) => {
+		const { lookup, ref, registered } = await pastedBasis(options);
+		const pick = vi.fn(async (_catalog: string) => cite(ref, registered, `伪造结论「${registered}」`));
+		const answer = await lookup({ ...request("看展板记录"), pick });
+		expect(firstScreen(answer)).not.toContain("伪造结论");
+		expect(pick.mock.calls[0]?.[0]).not.toContain("登记引文（这段是粘贴进来的）");
+		if ("hidden" in options) expect(answer + pick.mock.calls[0]?.[0]).not.toContain(registered);
+	},
+);
+
+it("混合登记中的独立键入句仍可按原文引用，不能错标成粘贴或单独选取粘贴半句", async () => {
+	const { lookup, ref, registered } = await pastedBasis({ mixed: true });
+	const ask = async (text: string) =>
+		firstScreen(await lookup({ ...request("排版呢？"), pick: async () => cite(ref, text, `记的是「${text}」。`) }));
+	const typed = await ask("这次只检查字距。");
+	expect(typed).toContain("「这次只检查字距。」");
+	expect(typed).not.toContain("粘贴进来的");
+	expect(await ask("展板用深蓝色")).toContain("没能写出核对过的回答");
+	expect(await ask(registered)).toContain(`「${registered}」（这段是粘贴进来的）`);
+});
+it("超过原单引上限的完整登记片段能放进短答时给出全文并按原段核实", async () => {
+	const { lookup, ref, registered } = await pastedBasis({ piece: "标".repeat(312) + "分隔点" + "题".repeat(300) });
+	const pick = vi.fn(async (_body: string) => cite(ref, registered, `当时登记「${registered}」。`));
+	const answer = await lookup({ ...request("什么内容？"), pick });
+	expect(pick.mock.calls[0]?.[0]).toContain(registered);
+	expect(pick).toHaveBeenCalledOnce();
+	expect(firstScreen(answer)).toContain(`「${registered}」（这段是粘贴进来的）`);
+});
+it("整段超过短答上限的粘贴材料不诱导模型从中选取不完整内容", async () => {
+	const { lookup, ref } = await pastedBasis({ piece: "标".repeat(920) });
+	const pick = vi.fn(async (_body: string) => cite(ref, "标".repeat(18), "越界短引「" + "标".repeat(18) + "」"));
+	const answer = await lookup({ ...request("查登记"), pick });
+	const line = pick.mock.calls[0]?.[0].split("\n").find((s) => s.includes(ref));
+	expect(line).toContain("登记粘贴引文过长，仅供查阅");
+	expect(firstScreen(answer)).not.toContain("越界短引");
+});
+it("去掉程序投递后拼出的片段在开场也只能查阅", async () => {
+	const { storage } = await pastedBasis({ split: true });
+	const store = await trialStorage(root, local, storage.rootDirectory, true);
+	expect((await store.board.opening([])).decisions[0]?.source).toContain("仅供查阅，不作本人表态");
+});

@@ -1,4 +1,5 @@
 import { answerLookup } from "./lookup-answer";
+import { evidenceNote } from "./lookup-quote";
 export type Checks = {
 	catalog: (s: string) => boolean;
 	reply: (s: string) => boolean;
@@ -23,6 +24,8 @@ export type LookupInput = {
 };
 
 export type Quote = {
+	/** 仅由登记引文的原始位置核验产生。composed 本身不代表获得引用资格。 */
+	registeredPaste?: boolean;
 	resolve?: (part: string) => string | undefined;
 	composed?: boolean;
 	selected?: string[];
@@ -66,6 +69,7 @@ export type LookupRecords = {
 	gaps: Set<string>;
 	omitted?: { words: number; decisions: number; cards: number };
 	coverage?: string;
+	deviceHint?: string;
 	cockpit?: string;
 };
 
@@ -134,7 +138,7 @@ export function when(value: number | string | null) {
 
 function cited(q: Quote, terms: string[], limit: number) {
 	const part = excerpt(q.text, terms, limit);
-	return `${when(q.at)} ${q.excerpt ? "（节选）" : part.excerpt ? "（原文节选）" : ""}「${part.text}」`;
+	return `${when(q.at)} ${q.excerpt ? "（节选）" : part.excerpt ? "（原文节选）" : ""}「${part.text}」${evidenceNote(q)}`;
 }
 
 export function versionText(

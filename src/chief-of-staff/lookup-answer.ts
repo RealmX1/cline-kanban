@@ -13,13 +13,13 @@ import {
 	when,
 } from "./lookup";
 import { prepareCatalog, type Row } from "./lookup-catalog";
-import { completeQuote } from "./lookup-quote";
+import { completeQuote, evidenceNote, maxAnswerLength, pastedNote } from "./lookup-quote";
 
 const key = z.string().min(1).max(64);
 const response = z.strictObject({
-	answer: z.string().trim().min(1).max(900),
+	answer: z.string().trim().min(1).max(maxAnswerLength),
 	ids: z.array(key).max(6),
-	quotes: z.array(z.strictObject({ id: key, text: z.string().min(1).max(500) })).max(10),
+	quotes: z.array(z.strictObject({ id: key, text: z.string().min(1).max(maxAnswerLength) })).max(10),
 });
 type Answer = z.infer<typeof response>;
 
@@ -110,7 +110,7 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 		return;
 	const citations: string[] = [];
 	const sentences = new Set<string>();
-	const matched: { q: Answer["quotes"][number]; source: Quote; full: string }[] = [];
+	const matched: { q: Answer["quotes"][number]; source: Quote; full: string; pasted: boolean }[] = [];
 	for (const q of quotes) {
 		const row = rows.get(q.id);
 		if (!row || !used.has(q.id) || !q.text.trim() || !checks.reply(q.text)) return;
@@ -118,16 +118,18 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 			.map((source) => ({ source, full: completeQuote(source, q.text) }))
 			.find((m) => m.full);
 		if (!hit?.full || !checks.reply(hit.full)) return;
-		matched.push({ q, source: hit.source, full: hit.full });
+		const pasted = !!hit.source.registeredPaste && hit.source.text === q.text;
+		if (pasted ? row.kind !== "decisions" || hit.full !== q.text : q.text.length > 500) return;
+		matched.push({ q, source: hit.source, full: hit.full, pasted });
 	}
 	const checked: Answer = { answer: segments[0] ?? "", ids, quotes: [] };
 	// 连续并列的引文可直接合一。中间有解释时保留原位置和短引，不删除解释或跨来源搬动引文。
 	const omit = new Set<number>(),
 		keepParts = new Set<number>();
 	for (const [first, hit] of matched.entries()) {
-		if (hit.source.excerpt || omit.has(first) || keepParts.has(first)) continue;
+		if (hit.pasted || hit.source.excerpt || omit.has(first) || keepParts.has(first)) continue;
 		const same = matched.flatMap((m, i) =>
-			i > first && !m.source.excerpt && m.full === hit.full && m.source.at === hit.source.at ? [i] : [],
+			i > first && !m.pasted && !m.source.excerpt && m.full === hit.full && m.source.at === hit.source.at ? [i] : [],
 		);
 		if (!same.length) continue;
 		const merge =
@@ -138,19 +140,22 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 		if (!merge) keepParts.add(first);
 		for (const i of same) (merge ? omit : keepParts).add(i);
 	}
-	for (const [i, { q, source, full }] of matched.entries()) {
+	for (const [i, { q, source, full, pasted }] of matched.entries()) {
 		citations.push(`${q.id} · ${when(source.at).slice(0, 10)}`);
 		if (!omit.has(i)) {
 			const excerpted = source.excerpt || (full !== q.text && (keepParts.has(i) || [...full].length > 300));
 			const text = excerpted ? q.text : full;
 			if (excerpted && !source.excerpt) sentences.add(`完整原句 · ${q.id} · ${when(source.at)}\n「${full}」`);
 			checked.quotes.push({ id: q.id, text });
-			checked.answer += `「${text}」${excerpted ? "（节选）" : ""}`;
+			checked.answer += `「${text}」${pasted ? pastedNote : ""}${excerpted ? "（节选）" : ""}`;
 		}
-		if (!omit.has(i + 1)) checked.answer += segments[i + 1] ?? "";
+		if (!omit.has(i + 1)) {
+			const tail = segments[i + 1] ?? "";
+			checked.answer += tail.startsWith(pastedNote) ? tail.slice(pastedNote.length) : tail;
+		}
 	}
 	if (
-		checked.answer.length > 900 ||
+		checked.answer.length > maxAnswerLength ||
 		checked.answer.includes("本次查询（") ||
 		!splitAnswer(checked.answer, checked.quotes) ||
 		!checks.reply(checked.answer)
@@ -163,7 +168,7 @@ function details(row: Row, input: LookupInput, data?: Answer, budget = 20000) {
 	const terms = (data?.quotes ?? []).filter((q) => q.id === row.id).map((q) => q.text.toLowerCase());
 	if (row.kind === "cards") return `看板快照 · ${row.id}\n${describeCard(row.target, input.progress)}`;
 	if (row.kind === "decisions") {
-		const limit = data ? 640 : Math.floor(budget / (row.withdrawal ? 3 : 2));
+		const limit = data ? Math.max(640, ...terms.map((t) => t.length)) : Math.floor(budget / (row.withdrawal ? 3 : 2));
 		const body = versionText(
 			row.target,
 			row.next,
@@ -173,7 +178,7 @@ function details(row: Row, input: LookupInput, data?: Answer, budget = 20000) {
 		);
 		const withdrawal = row.withdrawal;
 		const note = withdrawal
-			? `\n整条决定已撤回 · ${when(withdrawal.at)} ${withdrawal.excerpt ? "（节选）" : ""}「${excerpt(withdrawal.text, terms, limit).text}」`
+			? `\n整条决定已撤回 · ${when(withdrawal.at)} ${withdrawal.excerpt ? "（节选）" : ""}「${excerpt(withdrawal.text, terms, limit).text}」${evidenceNote(withdrawal)}`
 			: withdrawal === null
 				? "\n整条决定已撤回，撤回原话无法核实或不能展示"
 				: "";
@@ -214,7 +219,9 @@ export async function answerLookup(input: LookupInput, records: LookupRecords, c
 	if (!input.pick) return report("这次没能完成查证。", records, [], checks);
 	const catalog = prepareCatalog(input, records, checks);
 	const rows = new Map(catalog.rows.map((row) => [row.id, row]));
-	if (!rows.size) return report("没查到。", records, [], checks);
+	const noMatch =
+		records.deviceHint && checks.reply(records.deviceHint) ? `没查到。${records.deviceHint}` : "没查到。";
+	if (!rows.size) return report(noMatch, records, [], checks);
 	if (rows.size !== catalog.rows.length) return report("这次没能完成查证。", records, [], checks);
 	let received = false;
 	const selected = new Set<Row>();
@@ -265,7 +272,7 @@ export async function answerLookup(input: LookupInput, records: LookupRecords, c
 		}
 	}
 	if (!received) return report("这次没能完成查证。", records, [], checks);
-	if (!selected.size) return { answer: "没查到。" };
+	if (!selected.size) return { answer: noMatch };
 	return report(
 		"没能写出核对过的回答。",
 		records,

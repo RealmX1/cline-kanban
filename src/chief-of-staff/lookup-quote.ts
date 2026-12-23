@@ -1,6 +1,20 @@
 import type { Quote } from "./lookup";
 import { localPaths, pathMarker } from "./lookup-path";
 
+export const pastedNote = "（这段是粘贴进来的）";
+export const unquotableNote = "（仅供查阅，不作本人表态）";
+export const maxAnswerLength = 900;
+
+// 短答须能放下整段引文、引号和来源标注。原有的单条短引限制对其他来源不变。
+export function pasteFitsAnswer(text: string, excerpt?: boolean) {
+	return text.length + 2 + pastedNote.length + (excerpt ? "（节选）".length : 0) <= maxAnswerLength;
+}
+
+export function evidenceNote(q: Pick<Quote, "registeredPaste" | "composed" | "excerpt" | "text">) {
+	if (q.registeredPaste) return pastedNote + (pasteFitsAnswer(q.text, q.excerpt) ? "" : unquotableNote);
+	return q.composed ? unquotableNote : "";
+}
+
 function boundary(text: string, i: number) {
 	if (/[。！？!?；;\r\n]/u.test(text[i] ?? "")) return true;
 	if (text[i] !== "." || (i + 1 < text.length && !/\s/u.test(text[i + 1] ?? ""))) return false;

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as releases from "../../../src/chair/trial-release";
 import { readTrialWaiting } from "../../../src/chair/trial-waiting";
-import { readLookupFacts } from "../../../src/chief-of-staff/board-port";
+import { readLookupFacts, safeLookupCatalog, safeLookupReply } from "../../../src/chief-of-staff/board-port";
+import { querySource } from "../../../src/chief-of-staff/lookup";
 import { nativeItem } from "../../../src/cockpit/projection";
 import * as questions from "../../../src/cockpit/questions";
 import * as records from "../../../src/cockpit/records";
@@ -15,6 +16,7 @@ import {
 	taskAskFileSchema,
 } from "../../../src/core/api-contract";
 import { cockpitEvidenceSchema } from "../../../src/core/cockpit-contract";
+import * as devices from "../../../src/peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import * as decisions from "../../../src/state/agent-raised-pending-user-decision-store";
 import * as workspace from "../../../src/state/workspace-state";
 import { createRecordsStorage, recordsPaths } from "../../../src/user-intent-records/records-storage";
@@ -397,4 +399,76 @@ it("移交过的卡不作为本机证据，计入目录缺口", async () => {
 	expect(found.cards).toHaveLength(0);
 	expect(found.omitted?.cards).toBe(1);
 	expect([...found.gaps].join("")).toContain("1 张涉及跨实例移交");
+});
+
+it("本机已支持的会话、未收录设备和来源不明计数进入问题与材料，空目录也能指路", async () => {
+	const { get } = fixture();
+	vi.spyOn(devices, "readKanbanInstanceIdentitiesForRelationPresentation").mockResolvedValue({
+		localKanbanInstance: { persistentKanbanInstanceId: task.instanceId, displayName: "校样机" },
+		displayNameByPersistentKanbanInstanceId: new Map([
+			[task.instanceId, "校样机"],
+			["peer1", "排版机"],
+			["peer2", "小屏设备"],
+			["peer3", "/private/sensitive"],
+			["peer4", "usage limit exceeded"],
+			["peer5", "peer5"],
+		]),
+	});
+	await writeFile(
+		recordsPaths.utteranceCoverage(root),
+		JSON.stringify({
+			v: 1,
+			sessions: {
+				a: {
+					agent: "antigravity",
+					status: "unsupported_agent",
+					taskId: "sample",
+					excludedCounts: { origin_unknown: 2 },
+				},
+				b: { agent: "codex", status: "collected", excludedCounts: { origin_unknown_before_delivery_registry: 3 } },
+			},
+		}),
+	);
+	const facts = await get();
+	const pick = vi.fn(async (_catalog: string, _question: string) =>
+		JSON.stringify({ answer: "没找到。建议到排版机或小屏设备的看板上查。", ids: [], quotes: [] }),
+	);
+	const ask = () =>
+		querySource(
+			new Map([[task.instanceId, async () => facts]]),
+			{ instanceId: task.instanceId, inputId: "q", task, text: "哪天定的？", terms: [], pick },
+			{ catalog: safeLookupCatalog, reply: safeLookupReply },
+		);
+	const result = await ask();
+	for (const part of [pick.mock.calls[0]?.[1], result]) {
+		for (const value of [
+			"仅本机",
+			"校样机",
+			"排版机",
+			"小屏设备",
+			"Claude Code",
+			"Codex",
+			"Antigravity",
+			"已支持，待重新收录",
+			"5 条输入来源不明",
+		])
+			expect(part).toContain(value);
+		expect(part).not.toMatch(/尚不支持收录|sensitive|usage limit|peer5|peer3/);
+	}
+	facts.cards = [];
+	const empty = await ask();
+	expect(empty).toContain("没查到。排版机、小屏设备");
+	expect(empty).toContain("看板上查");
+	expect(pick).toHaveBeenCalledOnce();
+});
+
+it("设备名称读不到也能查本机记录，不把异常或未经核实的设备名塞进缺口", async () => {
+	const { get } = fixture();
+	vi.spyOn(devices, "readKanbanInstanceIdentitiesForRelationPresentation").mockRejectedValue(
+		new Error("/private/fixture"),
+	);
+	const facts = await get();
+	expect(facts.cards[0]?.title).toBe("样张装订");
+	expect([...facts.gaps].join("")).toContain("设备名称暂时无法核实");
+	expect([...facts.gaps].join("")).not.toContain("fixture");
 });

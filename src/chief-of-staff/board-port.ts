@@ -20,6 +20,7 @@ import { TASK_CLOSURE_OUTCOME_LABELS } from "../core/task-closure-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { resolveTaskTitle } from "../core/task-title";
 import { LockedFileSystem } from "../fs/locked-file-system";
+import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { TaskMessageDraftStore } from "../state/task-message-draft-store";
 import { readRegisteredWorkspaceBoardAndSessionsReadOnly } from "../state/workspace-state";
@@ -65,6 +66,10 @@ import {
 	userWrittenWholeText,
 	verifyQuoteAgainstUtterance,
 } from "../user-intent-records/utterance-index";
+import {
+	AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES,
+	deviceScopeForUtterances,
+} from "../user-intent-records/utterance-scope";
 import type { CardPort, Exchange, Opening } from "./conversation";
 import { CHIEF_CONVERSATION_SCHEMA_VERSION, type Conversation, conversationSchema } from "./conversation";
 import type { Hosting } from "./hosting";
@@ -81,7 +86,7 @@ import {
 	when,
 } from "./lookup";
 import { hasLocalPath, maskLocalPaths } from "./lookup-path";
-import { uniqueSentence } from "./lookup-quote";
+import { evidenceNote, uniqueSentence } from "./lookup-quote";
 import type { threadTransfer } from "./thread-transfer";
 import { ownership, type Reservation } from "./topics";
 
@@ -319,6 +324,12 @@ async function conversationStorage(
 									quote,
 									at: u.utteredAt,
 									excerpt: display?.excerpt,
+									note: evidenceNote({
+										text: quote,
+										registeredPaste: display?.registeredPaste,
+										excerpt: display?.excerpt,
+										composed: q.grade !== "typed",
+									}),
 									selected: q.selectedOptions?.includes(current.content),
 								},
 							];
@@ -332,7 +343,7 @@ async function conversationStorage(
 								status: d.withdrawal ? "已撤回" : current.status,
 								content,
 								quote: chosen.quote,
-								source: `${when(chosen.at)} ${chosen.excerpt ? "（节选）" : ""}「${chosen.quote}」`,
+								source: `${when(chosen.at)} ${chosen.excerpt ? "（节选）" : ""}「${chosen.quote}」${chosen.note}`,
 								date: when(current.recordedAt).slice(0, 10),
 							},
 						];
@@ -700,13 +711,46 @@ function permitted(fields: string[], check = safeLookupReply) {
 	return fields.every(check) && (fields.length < 2 || (check(fields.join("\n")) && check(fields.join(""))));
 }
 
+/** 范围仅用于查证。有显示名就用显示名，不把内部实例编号、诊断内容带入回答。 */
+async function describeDeviceScope(records: LookupRecords) {
+	const names = AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES.map(
+		(id) => RUNTIME_AGENT_CATALOG.find((a) => a.id === id)?.label ?? id,
+	);
+	records.gaps.add(`只收录看板登记或手动指定的 ${names.join("、")} 会话。其他类型和未指定的看板外会话未收录。`);
+	const identities = await readKanbanInstanceIdentitiesForRelationPresentation().catch(() => null);
+	if (!identities) {
+		records.gaps.add("收录范围仅本机，其他设备未收录，设备名称暂时无法核实。");
+		return;
+	}
+	const { localDevice, otherDevices } = deviceScopeForUtterances(identities);
+	const nameVisible = (name: string) =>
+		!!name.trim() &&
+		name.length <= 80 &&
+		!/[\p{C}<>]/u.test(name) &&
+		!identities.displayNameByPersistentKanbanInstanceId.has(name) &&
+		safeLookupReply(name);
+	const others = [...new Set(otherDevices.filter(nameVisible))];
+	const local = nameVisible(localDevice) ? `（${localDevice}）` : "";
+	const list = others.join("、");
+	const hint = `${list} 的会话未收录，建议去相应设备的看板上查。`;
+	if (list && safeLookupReply(hint)) records.deviceHint = hint;
+	const line = `收录范围仅本机${local}，其他设备均未收录${records.deviceHint ? `（包括 ${list}）` : ""}。`;
+	records.gaps.add(safeLookupReply(line) ? line : "收录范围仅本机，其他设备均未收录。");
+}
+
 /** 覆盖文件是收录器的最近观察。只投影已知类别和数量，原始错误可能含本机路径和会话号。 */
 function describeCoverage(coverage: Awaited<ReturnType<typeof readUtteranceCoverage>> | null, records: LookupRecords) {
 	if (!coverage?.lastRun) records.gaps.add("没有本机转录的收录进度，无法判断哪些会话已收齐。");
 	if (!coverage) return;
 	const counts = new Map<string, number>();
-	let pending = 0;
+	let pending = 0,
+		unknown = 0;
 	for (const s of Object.values(coverage.sessions)) {
+		for (const count of [
+			s?.excludedCounts?.origin_unknown,
+			s?.excludedCounts?.origin_unknown_before_delivery_registry,
+		])
+			if (typeof count === "number" && Number.isSafeInteger(count) && count > 0) unknown += count;
 		if (s?.status === "collected" && !s.needsRecheck) continue;
 		const agent = RUNTIME_AGENT_CATALOG.find((a) => a.id === s?.agent)?.label ?? "未识别类型的";
 		const kind = s?.taskId ? "任务会话" : s?.workspaceId ? "项目会话" : "其他会话";
@@ -718,7 +762,9 @@ function describeCoverage(coverage: Awaited<ReturnType<typeof readUtteranceCover
 					: s?.status === "delivery_registry_unreadable"
 						? "投递登记不可读，无法区分本人输入"
 						: s?.status === "unsupported_agent"
-							? "尚不支持收录"
+							? AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES.includes(s.agent)
+								? "已支持，待重新收录"
+								: "尚不支持收录"
 							: s?.status === "not_caught_up"
 								? "尚未处理完"
 								: "收录状态未知";
@@ -726,6 +772,7 @@ function describeCoverage(coverage: Awaited<ReturnType<typeof readUtteranceCover
 		const key = `${agent} ${kind}（${reason}）`;
 		counts.set(key, (counts.get(key) ?? 0) + 1);
 	}
+	if (unknown) records.gaps.add(`按会话统计有 ${unknown} 条输入来源不明，可能含分叉副本，不能认定为本人输入。`);
 	if (counts.size) records.gaps.add(`收录缺口包括${[...counts].map(([key, n]) => `${key} ${n} 个`).join("、")}。`);
 	if (coverage.lastRun && !coverage.lastRun.caughtUp && (!pending || coverage.lastRun.sessionsNotCaughtUp > pending))
 		records.gaps.add("本机转录尚未收齐，另有会话的类型无法核实。");
@@ -764,6 +811,7 @@ export async function readLookupFacts(
 		records.cockpit = new Date(cockpit.checkedAt).toISOString();
 	// 两个来源只填各自的记录。一个读取失败不能抹掉另一个已经核实的事实。
 	await Promise.all([
+		describeDeviceScope(records),
 		readMemory(storage, instance, input, records).catch(() => {
 			records.words = [];
 			records.decisions = [];
@@ -862,9 +910,19 @@ function maskedQuote(u: UtteranceRecord, text: string, hidden?: string[], conten
 			))
 	)
 		return;
+	const visible = continuous ? maskLocalPaths(u.text, span.start, span.end) : maskLocalPaths(text);
+	// 去掉程序段后首尾拼出的整条也可能被账本核实，但没有连续原文，不能引用。
+	const registeredPaste =
+		span.grade === "pasted_or_composed" &&
+		continuous &&
+		visible === text &&
+		!u.selection &&
+		!u.supersededBy &&
+		!u.spans.some((s) => s.kind === "program_delivered" && s.start < span.end && s.end > span.start);
 	return {
+		registeredPaste,
 		excerpt: !!hidden,
-		text: continuous ? maskLocalPaths(u.text, span.start, span.end) : maskLocalPaths(text),
+		text: visible,
 		bounds: continuous ? { start: span.start, end: span.end } : undefined,
 	};
 }
@@ -945,11 +1003,19 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		if (!safeMaterial(q.quoteText)) return null;
 		const display = maskedQuote(u, q.quoteText, hidden.get(u.utteranceId), content);
 		if (!display) return null;
+		const typed = resolveOriginal(u, display.bounds, display.excerpt);
 		return {
 			text: display.text,
 			excerpt: display.excerpt,
-			resolve: resolveOriginal(u, display.bounds, display.excerpt),
-			composed: q.grade === "pasted_or_composed",
+			registeredPaste: display.registeredPaste,
+			resolve(part: string) {
+				if (q.grade !== "pasted_or_composed") return typed(part);
+				if (!display.registeredPaste) return;
+				if (part === q.quoteText) return part;
+				// 登记范围内可能另有独立键入的一句。仍按纯键入核实，不把命中的粘贴半段放行。
+				return typed(part) === part ? part : undefined;
+			},
+			composed: q.grade !== "typed",
 			at: u.utteredAt,
 			selected: display.excerpt ? undefined : q.selectedOptions?.map((t) => maskLocalPaths(t)),
 		};

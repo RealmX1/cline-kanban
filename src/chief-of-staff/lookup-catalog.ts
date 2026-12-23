@@ -9,6 +9,7 @@ import {
 	when,
 } from "./lookup";
 import { pathMarker } from "./lookup-path";
+import { pastedNote, pasteFitsAnswer } from "./lookup-quote";
 
 export type Row = { id: string; line: string } & (
 	| { kind: "words"; target: LookupRecords["words"][number] }
@@ -92,6 +93,24 @@ function wordRows(records: LookupRecords, terms: string[]): Row[] {
 	});
 }
 
+function decisionEvidence(q: Quote, withdrawal = false) {
+	const inline = q.registeredPaste && pasteFitsAnswer(q.text, q.excerpt);
+	const label = q.registeredPaste
+		? inline
+			? (withdrawal ? "撤回登记引文" : "登记引文") + pastedNote
+			: "登记粘贴引文过长，仅供查阅"
+		: q.composed
+			? withdrawal
+				? "撤回材料含非键入片段"
+				: "含非键入片段"
+			: withdrawal
+				? "撤回原话"
+				: q.selected?.length
+					? "本人选择"
+					: "原话证据";
+	return [label + (q.excerpt ? "（节选）" : ""), when(q.at), ...(inline ? [q.text] : samples(q.text, 132))];
+}
+
 function* decisionRows(records: LookupRecords): Generator<Row> {
 	for (const d of [...records.decisions].sort((a, b) => a.id.localeCompare(b.id))) {
 		const current = d.versions.at(-1);
@@ -110,22 +129,8 @@ function* decisionRows(records: LookupRecords): Generator<Row> {
 				"登记于" + when(v.at ?? null),
 				"登记内容",
 				v.content ?? "原登记受限",
-				...v.quotes.map((q) => [
-					(q.composed ? "含非键入片段" : q.selected?.length ? "本人选择" : "原话证据") +
-						(q.excerpt ? "（节选）" : ""),
-					when(q.at),
-					...samples(q.text, 132),
-				]),
-				...(withdrawal
-					? [
-							[
-								(withdrawal.composed ? "撤回材料含非键入片段" : "撤回原话") +
-									(withdrawal.excerpt ? "（节选）" : ""),
-								when(withdrawal.at),
-								...samples(withdrawal.text, 132),
-							],
-						]
-					: []),
+				...v.quotes.map((q) => decisionEvidence(q)),
+				...(withdrawal ? [decisionEvidence(withdrawal, true)] : []),
 			]);
 			yield { kind: "decisions", id: v.reference, line, target: v, next: d.versions[i + 1], withdrawal };
 		}
