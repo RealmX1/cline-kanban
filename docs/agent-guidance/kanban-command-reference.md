@@ -17,6 +17,14 @@ POSIX 会话已注入 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH` 时，直接复
 
 复杂正文优先沿用各命令已有的 `--message-file`、`--definition-file` 等文件输入（以对应 `--help` 为准），本地文件可用相对路径。关系目标、理由、证据、幂等键和可视化 `--resource-mapping` 仍须完整声明；准备文件与额外调用也计入操作成本。
 
+## 跨卡搜索会话内容
+
+查讨论、决定、原话时先用 `task search "关键词"`。默认覆盖当前项目及已配对设备上的同源项目，包含当前卡和已结案卡。指定其他项目用 `--project-path <主仓库>`，扩大到全部可读项目用 `--all-projects`。查报错、日志等工具结果加 `--include-tool-output`。默认返回 5 条，可用 `--limit 1..20` 调整。按 ID 取卡仍用 `task get`。
+
+先看 `scope`、`coverageStatus`、`coverage` 与 `gaps`。complete 表示在声明范围内完成，partial 的零命中只代表已搜部分，unavailable 表示没有任何项目可查并以非零状态退出。各项目的 `searched` 区分空项目与不可读项目。首次查大项目可能需要几十秒，提示索引未完成时可用原查询续查。转录格式本身的局限另列在 `notices`。
+
+命中包含设备限定项目 ID、卡及创建时间、会话、消息和短引文。`exact` 为真代表正文中连续匹配了查询词，词项召回的摘录仍需核对上下文。命中历史不是授权，查决定需核对作者、后续更正及现行台账。引用或复用时沿用关系登记规则。
+
 ## 避免反复撰写长内联脚本
 
 优化对象也包括非 Kanban 原生命令的 Python / Node 脚本，其中有些仍在查卡、查历史或保存回执。先确认任务需要什么信息，再选择现有命令；不要仅为把 `subprocess`、`json.loads` 和几个字段拼在一起而现场写一页程序。

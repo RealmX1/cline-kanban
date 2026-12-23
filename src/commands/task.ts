@@ -3228,7 +3228,9 @@ export function registerTaskCommand(program: Command): void {
 	const task = program
 		.command("task")
 		.alias("tasks")
-		.description("管理看板任务。用 task lookup --status 确认已启用热索引后，按意图找旧卡优先用 task lookup --hot。");
+		.description(
+			"管理看板任务。跨设备查讨论、决定或原话用 task search。用 task lookup --status 确认已启用热索引后，按意图找旧卡优先用 task lookup --hot。",
+		);
 	task
 		.option("--instance <name|id>", "把命令指向另一个已配对实例（显示名或持久实例 ID）；须同时给出 --project。")
 		.option("--project <workspaceId>", "所属实例上的项目 ID；只与 --instance 一起使用。")
@@ -3572,6 +3574,41 @@ export function registerTaskCommand(program: Command): void {
 			});
 		},
 	);
+
+	task
+		.command("search <query>")
+		.description("跨设备检索项目所有卡的会话证据，默认不调用模型。")
+		.option("--project-path <path>", "选择已登记项目，默认当前项目及同源设备。")
+		.option("--all-projects", "扩大至所有可读项目。")
+		.option("--include-tool-output", "同时检索工具输出。")
+		.option("--limit <count>", "最多返回 1 至 20 条证据。", Number, 5)
+		.action(
+			async (
+				query: string,
+				options: { projectPath?: string; allProjects?: boolean; includeToolOutput?: boolean; limit: number },
+			) => {
+				await runTaskCommand(async () => {
+					if (options.allProjects && (options.projectPath || getActivePeerInstanceTaskTarget()))
+						throw new Error("--all-projects 与 --project-path 或 --instance 互斥");
+					const workspaceId = options.allProjects
+						? undefined
+						: (await resolveRuntimeWorkspaceRequestTarget(options.projectPath, process.cwd())).workspaceId;
+					const result = await createRuntimeTrpcClient(null, {
+						requestTimeoutMs: 120000,
+					}).support.searchTaskEvidence.mutate({
+						workspaceId,
+						query,
+						allProjects: options.allProjects,
+						includeToolOutput: options.includeToolOutput,
+						limit: options.limit,
+						verificationRun: Boolean(process.env.KANBAN_VERIFICATION_ID),
+					});
+					if (result.coverageStatus === "unavailable")
+						return { ok: false, error: "未能检索任何项目，请检查范围、设备连接和访问权限后重试。", ...result };
+					return { ok: true, ...result };
+				});
+			},
+		);
 
 	addTaskEstimatedCostCliOptions(
 		task

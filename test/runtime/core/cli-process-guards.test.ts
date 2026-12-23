@@ -18,6 +18,14 @@ describe("cli-process-guards", () => {
 		try {
 			expect(resolveCliHardTimeoutMs(["node", "kanban", "task", "lookup", "旧卡"])).toBe(240000);
 			expect(resolveCliHardTimeoutMs(["task", "list", "--query", "lookup"])).toBe(35000);
+			for (const args of [
+				["node", "kanban", "task", "search", "旧卡"],
+				["tasks", "--instance", "other", "--project", "repo", "search", "证据"],
+				["--port", "3484", "task", "--instance=other", "--project=repo", "search", "会话"],
+			])
+				expect(resolveCliHardTimeoutMs(args)).toBeGreaterThan(120_000);
+			expect(resolveCliHardTimeoutMs(["task", "list", "--query", "search"])).toBe(35000);
+			expect(resolveCliHardTimeoutMs(["task", "--instance", "search", "--project", "repo", "get"])).toBe(35000);
 		} finally {
 			vi.unstubAllEnvs();
 		}

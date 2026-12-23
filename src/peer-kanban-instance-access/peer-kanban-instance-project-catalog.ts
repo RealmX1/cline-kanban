@@ -150,6 +150,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 	record: PairedPeerKanbanInstanceRecordWithAccessToken,
 	options: {
 		requestTimeoutMs?: number;
+		signal?: AbortSignal;
 		shouldPersistSnapshot?: () => boolean;
 		shouldObserveAccessTokenRejection?: () => boolean;
 		explicitEndpoint?: PeerKanbanInstanceIngressEndpointEntry;
@@ -167,14 +168,17 @@ export async function readPeerKanbanInstanceProjectCatalog(
 	const startedAt = Date.now();
 	// 与目录同时握手一次，拿所属实例此刻给的档位、「接收新任务」开关与协议号（界面据此决定能不能在它的项目里建卡）。
 	// 握手在所属实例那边不写盘（绑定关系不变时）；握手失败不影响目录本身。
-	const handshake = performPeerKanbanInstanceIngressHandshakeAsAccessor(outboundEndpoint, { requestTimeoutMs }).catch(
-		() => null,
-	);
+	options.signal?.throwIfAborted();
+	const handshake = performPeerKanbanInstanceIngressHandshakeAsAccessor(outboundEndpoint, {
+		requestTimeoutMs,
+		signal: options.signal,
+	}).catch(() => null);
 	try {
 		const response = await createPeerKanbanInstanceIngressTrpcClient(outboundEndpoint, {
 			requestTimeoutMs,
-		}).projects.list.query();
+		}).projects.list.query(undefined, options.signal ? { signal: options.signal } : undefined);
 		const handshakeResponse = await handshake;
+		options.signal?.throwIfAborted();
 		if (
 			handshakeResponse &&
 			handshakeResponse.owningPersistentKanbanInstanceId === record.persistentKanbanInstanceId
@@ -219,6 +223,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 				? {
 						grantedPermissionLevel: handshakeResponse.grantedPermissionLevel,
 						supportsTaskVisualizationRead: handshakeResponse.supportsTaskVisualizationRead,
+						supportsTaskEvidenceSearch: handshakeResponse.supportsTaskEvidenceSearch,
 						acceptsNewTasksFromPeerInstances: handshakeResponse.acceptsNewTasksFromPeerInstances,
 						releasesTasksToPeerInstances: handshakeResponse.releasesTasksToPeerInstances,
 						peerProtocolVersionCompatible:
@@ -235,6 +240,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 		};
 	} catch (error) {
 		await handshake;
+		options.signal?.throwIfAborted();
 		const failure = classifyPeerKanbanInstanceIngressRequestFailure(error, {
 			ingressBaseUrl: outboundEndpoint.ingressBaseUrl,
 		});
