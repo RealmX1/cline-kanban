@@ -1,5 +1,6 @@
 // 收录：把看板登记过的会话（和手动指定的会话）里的用户原话收进索引，并记下每个会话看到了哪里、没看的为什么没看。
 // 查询之前会先跑一遍带时间预算的收录，新近变动的会话先看，所以刚说完的话也查得到；预算用完就如实说「没追平」。
+import { type CodexInventory, createCodexInventoryReader, readCodexUtteranceHistory } from "./codex-utterance-history";
 import type { HostDeliveryRecord, HostSession, HostTaskCard, HostWorkspace, UserIntentHostAccess } from "./host-access";
 import {
 	ensureRecordsRoot,
@@ -14,6 +15,8 @@ import {
 	type DeliveryRecordForClassification,
 	indexOtherSessionDeliveriesByBody,
 	matchesTaskPrompt,
+	type ParsedUserInput,
+	type SessionClassificationResult,
 	UTTERANCE_CLASSIFIER_VERSION,
 	type UtteranceExclusionReason,
 } from "./utterance-collection";
@@ -28,6 +31,11 @@ export const SESSION_COVERAGE_STATUSES = [
 ] as const;
 export type SessionCoverageStatus = (typeof SESSION_COVERAGE_STATUSES)[number];
 
+export interface CodexFile {
+	path: string;
+	stat: { sizeBytes: number; modifiedAtMs: number } | null;
+}
+
 export interface SessionCoverage {
 	agent: string;
 	nativeSessionId: string;
@@ -36,6 +44,7 @@ export interface SessionCoverage {
 	taskId: string | null;
 	transcriptPath: string | null;
 	status: SessionCoverageStatus;
+	codexFiles?: CodexFile[];
 	/** 没读到的原因；读到了为 null。 */
 	reason: string | null;
 	sizeBytes: number | null;
@@ -119,6 +128,7 @@ export interface CollectionReport {
 }
 
 interface WorkItem {
+	codex?: CodexInventory;
 	session: HostSession;
 	workspace: HostWorkspace | null;
 	card: HostTaskCard | null;
@@ -126,6 +136,9 @@ interface WorkItem {
 	modifiedAtMs: number | null;
 }
 
+function unsupportedReason(agent: string) {
+	return `尚未核验 ${agent} 会话的输入来源，未收录`;
+}
 const REVIEW_COMMENTS_SOURCE_LABEL = "评审意见";
 
 function toClassificationDelivery(
@@ -146,10 +159,20 @@ function isSameUtteranceContent(left: UtteranceRecord, right: UtteranceRecord): 
 	return (
 		left.textSha256 === right.textSha256 &&
 		left.kind === right.kind &&
+		left.selection === right.selection &&
+		left.supersededBy === right.supersededBy &&
 		left.channel === right.channel &&
 		JSON.stringify(left.spans) === JSON.stringify(right.spans) &&
 		JSON.stringify(left.question) === JSON.stringify(right.question)
 	);
+}
+
+function inventoryStats({ files }: CodexInventory) {
+	if (files.every((file) => !file.stat)) return null;
+	return {
+		sizeBytes: files.reduce((total, file) => total + (file.stat?.sizeBytes ?? 0), 0),
+		modifiedAtMs: Math.max(...files.map((file) => file.stat?.modifiedAtMs ?? 0)),
+	};
 }
 
 const COVERAGE_FLUSH_EVERY_SESSIONS = 25;
@@ -182,6 +205,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 	// 每个项目里知道的全部看板会话。比对投递登记时要拿全：分叉出来的会话带着来源会话的历史副本，
 	// 来源会话这一轮没变、不用重看，它名下的登记照样要拿来对。
 	const knownKanbanSessionIdsByWorkspaceId = new Map<string, Set<string>>();
+	const readInventory = createCodexInventoryReader(host);
 	const considerSession = async (session: HostSession, workspace: HostWorkspace | null, card: HostTaskCard | null) => {
 		const key = sessionCoverageKey(session);
 		if (seenKeys.has(key)) return;
@@ -194,18 +218,28 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		}
 		const previous = coverage.sessions[key];
 		if (!host.supportsAgent(session.agent)) {
-			if (previous?.status !== "unsupported_agent")
+			if (previous?.status !== "unsupported_agent" || previous.reason !== unsupportedReason(session.agent))
 				pendingCoverage.set(key, {
 					...emptyCoverage(session, storage.now().toISOString()),
 					status: "unsupported_agent",
-					reason: "第一版只收 Claude 和 Codex 的会话",
+					reason: unsupportedReason(session.agent),
 				});
 			return;
 		}
-		const stats = await host.statTranscript(session);
+		const codex =
+			session.agent === "codex" && session.transcriptPath
+				? await readInventory(
+						session,
+						previous?.codexFiles?.map((file) => file.path) ??
+							(previous?.transcriptPath ? [previous.transcriptPath] : []),
+					)
+				: undefined;
+		const stats = codex ? inventoryStats(codex) : await host.statTranscript(session);
 		const unchanged =
 			previous?.status === "collected" &&
 			!previous.needsRecheck &&
+			!codex?.gap &&
+			(!codex || JSON.stringify(previous.codexFiles) === JSON.stringify(codex.files)) &&
 			stats !== null &&
 			previous.sizeBytes === stats.sizeBytes &&
 			previous.modifiedAtMs === stats.modifiedAtMs &&
@@ -237,6 +271,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			return;
 		}
 		workItems.push({
+			codex,
 			session,
 			workspace,
 			card,
@@ -387,6 +422,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		}
 		report.sessionsLookedAt += 1;
 		const base = emptyCoverage(item.session, checkedAt);
+		if (item.codex) base.codexFiles = coverage.sessions[key]?.codexFiles ?? item.codex.files;
 		const markNotRead = (status: SessionCoverageStatus, reason: string) => {
 			pendingCoverage.set(key, { ...base, status, reason });
 			report.notRead.push({
@@ -397,32 +433,43 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			});
 		};
 
-		const read = await host.readTranscript(item.session);
-		if (read.status === "unreadable") {
-			markNotRead("unreadable", read.reason);
-			continue;
+		let gap: string | null = null;
+		let nativeSessionId = item.session.nativeSessionId;
+		let hasOpening = true;
+		let parts: { path: string; inputs: ParsedUserInput[] }[];
+		if (item.codex) {
+			const history = await readCodexUtteranceHistory(host, item.session, item.codex, index.codexLineSources);
+			const stats = inventoryStats(item.codex);
+			item.sizeBytes = stats?.sizeBytes ?? null;
+			item.modifiedAtMs = stats?.modifiedAtMs ?? null;
+			parts = history.parts;
+			hasOpening = history.parts[0]?.threadId === nativeSessionId;
+			gap = history.gap;
+			if (!parts.length) {
+				markNotRead("unreadable", gap ?? "没有可核对的 Codex 分片");
+				continue;
+			}
+		} else {
+			const read = await host.readTranscript(item.session);
+			if (read.status === "unreadable") {
+				markNotRead("unreadable", read.reason);
+				continue;
+			}
+			gap = read.incompleteReason ?? null;
+			const path = read.sourcePath ?? item.session.transcriptPath ?? "";
+			try {
+				const parsed = host.parseTranscript(item.session.agent, read.jsonlText, path);
+				if (item.session.agent === "antigravity" && (!parsed || parsed.nativeSessionId !== nativeSessionId))
+					throw new Error("Antigravity 会话身份无法核验");
+				nativeSessionId ||= parsed?.nativeSessionId ?? "";
+				parts = parsed ? [{ path, inputs: parsed.inputs }] : [];
+			} catch (error) {
+				markNotRead("unreadable", `解析转录出错：${error instanceof Error ? error.message : String(error)}`);
+				continue;
+			}
+			item.sizeBytes = read.sizeBytes;
+			item.modifiedAtMs = read.modifiedAtMs;
 		}
-		let parsed: ReturnType<UserIntentHostAccess["parseTranscript"]>;
-		try {
-			parsed = host.parseTranscript(item.session.agent, read.jsonlText, item.session.transcriptPath ?? "");
-		} catch (error) {
-			markNotRead("unreadable", `解析转录出错：${error instanceof Error ? error.message : String(error)}`);
-			continue;
-		}
-		if (!parsed) {
-			// 空文件也走到这里：没有内容可收，按看过了算。
-			pendingCoverage.set(key, {
-				...base,
-				status: "collected",
-				sizeBytes: read.sizeBytes,
-				modifiedAtMs: read.modifiedAtMs,
-				parserVersion: versions.parserVersion,
-				redactionPolicyVersion: versions.redactionPolicyVersion,
-				classifierVersion: UTTERANCE_CLASSIFIER_VERSION,
-			});
-			continue;
-		}
-
 		let deliveries: DeliveryRecordForClassification[] = [];
 		let otherSessionDeliveriesByBody: ReadonlyMap<string, readonly DeliveryRecordForClassification[]> | undefined;
 		let earliestDeliveryRegisteredAt: string | null = null;
@@ -453,7 +500,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		let creatorUnknown = false;
 		const hasStartup = deliveries.some((delivery) => delivery.messageType === "session_startup");
 		// 侧会话可以有自己的启动登记，同时继承主会话缺登记的开场。两份证据各自核对。
-		const first = parsed.inputs[0];
+		const first = hasOpening ? parts[0]?.inputs[0] : undefined;
 		const firstInputMatchesTaskPrompt =
 			!!item.card?.initialPrompt &&
 			!!first &&
@@ -474,39 +521,53 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			}
 		}
 
-		const nativeSessionId = item.session.nativeSessionId || parsed.nativeSessionId || "";
-		const classified = classifySessionUserInputs(parsed.inputs, {
-			device,
-			agent: item.session.agent,
-			nativeSessionId,
-			transcriptPath: item.session.transcriptPath ?? "",
-			kanbanTask:
-				item.session.workspaceId && item.session.task
-					? {
-							workspaceId: item.session.workspaceId,
-							taskId: item.session.task.taskId,
-							taskCreatedAt: item.session.task.taskCreatedAt,
-							conversationSessionId: item.session.kanbanSessionId,
-						}
-					: null,
-			isKanbanSession: item.session.kanbanSessionId !== null,
-			deliveries,
-			firstInputMatchesTaskPrompt,
-			otherSessionDeliveriesByBody,
-			sessionStartedAt,
-			taskCreatedByHumanUser,
-			earliestDeliveryRegisteredAt,
-			harnessMarksPastedContent: item.session.agent === "claude",
-			rejectUtteranceText: host.rejectTextCarryingQuotaInformation,
-			redactionPolicyVersion: versions.redactionPolicyVersion,
-			collectedAt: checkedAt,
-		});
+		const classified: SessionClassificationResult = {
+			utterances: [],
+			excludedStartupMessageIds: new Set(),
+			excludedCounts: {},
+		};
+		const observed = new Set<string>();
+		for (const part of parts) {
+			for (const input of part.inputs) observed.add(input.messageId);
+			const result = classifySessionUserInputs(part.inputs, {
+				device,
+				agent: item.session.agent,
+				nativeSessionId,
+				transcriptPath: part.path,
+				kanbanTask:
+					item.session.workspaceId && item.session.task
+						? {
+								workspaceId: item.session.workspaceId,
+								taskId: item.session.task.taskId,
+								taskCreatedAt: item.session.task.taskCreatedAt,
+								conversationSessionId: item.session.kanbanSessionId,
+							}
+						: null,
+				isKanbanSession: item.session.kanbanSessionId !== null,
+				deliveries,
+				firstInputMatchesTaskPrompt: part === parts[0] && firstInputMatchesTaskPrompt,
+				otherSessionDeliveriesByBody,
+				sessionStartedAt,
+				taskCreatedByHumanUser,
+				earliestDeliveryRegisteredAt,
+				harnessMarksPastedContent: item.session.agent === "claude",
+				rejectUtteranceText: host.rejectTextCarryingQuotaInformation,
+				redactionPolicyVersion: versions.redactionPolicyVersion,
+				collectedAt: checkedAt,
+			});
 
+			classified.utterances.push(...result.utterances);
+			for (const id of result.excludedStartupMessageIds) classified.excludedStartupMessageIds.add(id);
+			for (const reason of Object.keys(result.excludedCounts) as UtteranceExclusionReason[])
+				classified.excludedCounts[reason] =
+					(classified.excludedCounts[reason] ?? 0) + (result.excludedCounts[reason] ?? 0);
+		}
 		// 对账：新的追加；内容变了的追加一条新记录；这次不再算原话的追加撤销。已收的正文不改不删。
 		const toAppend: UtteranceRecord[] = [];
 		const producedIds = new Set<string>();
 		let duplicateOfOtherSessionCount = 0;
 		for (const utterance of classified.utterances) {
+			if (producedIds.has(utterance.utteranceId)) continue;
 			const existing = utteranceById.get(utterance.utteranceId);
 			if (existing) {
 				producedIds.add(utterance.utteranceId);
@@ -518,7 +579,11 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			}
 			// 分叉出的会话带着父会话消息的副本：同一条只收一次，出处留最先收到的那份。
 			const sameMessageElsewhere = utteranceIdByDedupKey.get(utterance.dedupKey);
-			if (sameMessageElsewhere && sameMessageElsewhere !== utterance.utteranceId) {
+			if (
+				sameMessageElsewhere &&
+				sameMessageElsewhere !== utterance.utteranceId &&
+				!index.retractedUtteranceIds.has(utterance.utteranceId)
+			) {
 				duplicateOfOtherSessionCount += 1;
 				continue;
 			}
@@ -529,8 +594,15 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		const sessionKey = sessionCoverageKey({ agent: item.session.agent, nativeSessionId });
 		// 建卡人暂时查不到，旧版认成普通终端键入的题面也等下次再判。其他消息照常对账。
 		const noLongerProduced = [...(utteranceIdsBySession.get(sessionKey) ?? [])].filter((utteranceId) => {
-			if (producedIds.has(utteranceId)) return false;
+			if (gap || !parts.length || producedIds.has(utteranceId)) return false;
 			const previous = utteranceById.get(utteranceId);
+			// 即使文件齐全，回退后消失的消息也不能当成程序投递。只撤这次确实看见且分类排除的消息。
+			if (
+				previous &&
+				!observed.has(previous.messageId) &&
+				(item.codex || item.session.agent === "antigravity" || previous.supersededBy)
+			)
+				return false;
 			if (!creatorUnknown || !previous) return true;
 			return (
 				previous.channel !== "kanban_task_creation" && !classified.excludedStartupMessageIds.has(previous.messageId)
@@ -550,6 +622,10 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		}
 
 		// 对话被搬到另一份转录里接着进行时，记下接续的那份，并把它也排进来。
+		if (gap) {
+			markNotRead("unreadable", gap);
+			continue;
+		}
 		const continuation = await host.followContinuation(item.session);
 		const continuedElsewhere =
 			continuation && continuation.transcriptPath !== item.session.transcriptPath ? continuation : null;
@@ -557,8 +633,9 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			...base,
 			nativeSessionId,
 			status: "collected",
-			sizeBytes: read.sizeBytes,
-			modifiedAtMs: read.modifiedAtMs,
+			codexFiles: item.codex?.files,
+			sizeBytes: item.sizeBytes,
+			modifiedAtMs: item.modifiedAtMs,
 			parserVersion: versions.parserVersion,
 			redactionPolicyVersion: versions.redactionPolicyVersion,
 			classifierVersion: UTTERANCE_CLASSIFIER_VERSION,
