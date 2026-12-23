@@ -3133,7 +3133,9 @@ describe("ViewingSystemPanel", () => {
 				expect(follows(hideButton, createButton)).toBe(true);
 				expect(follows(createButton, historyButton)).toBe(true);
 				expect(follows(historyButton, viewControls)).toBe(true);
-				if (isBoardScopeAllProjectsSelected) expect(follows(projectFilter, viewControls)).toBe(true);
+				const creationFilter = toolbar.querySelector('[data-testid="viewing-system-creation-filter"]');
+				expect(follows(creationFilter, viewControls)).toBe(true);
+				if (isBoardScopeAllProjectsSelected) expect(follows(projectFilter, creationFilter)).toBe(true);
 				const scrollContainer = container.querySelector(
 					'[data-testid="cross-project-recently-active-task-switcher-panel"]',
 				);

@@ -210,17 +210,60 @@ export const getTaskCreationOriginRequestSchema = z.object({
 });
 export type GetTaskCreationOriginRequest = z.infer<typeof getTaskCreationOriginRequestSchema>;
 
+export const TASK_CREATION_SOURCES = [
+	"manual",
+	"task_agent",
+	"standalone_agent",
+	"sidebar_agent",
+	"system",
+	"browser_automation",
+	"unknown",
+] as const;
+export type TaskCreationSource = (typeof TASK_CREATION_SOURCES)[number];
+
+// 使用已解析的创建者，保留跨设备声明的校验结果。派生关系不决定创建者。
+export function classifyTaskCreationSource(creator: TaskCreator | null): TaskCreationSource {
+	if (!creator || creator.creatorCategory === "undeterminable") return "unknown";
+	if (creator.creatorCategory === "human_user") return "manual";
+	switch (creator.creatorKanbanActorKind) {
+		case "kanban_board_card_work_unit":
+			return "task_agent";
+		case "kanban_unmanaged_standalone_agent_conversation_session_work_unit":
+			return "standalone_agent";
+		case "kanban_home_sidebar_agent_session_not_a_work_unit":
+			return "sidebar_agent";
+		case "kanban_runtime_system_component":
+			return "system";
+		case "kanban_web_ui_client_side_automation_with_verified_page_load_nonce":
+			return "browser_automation";
+		default:
+			return "unknown";
+	}
+}
+
 // 卡片角标按所属 workspace 合并读取。结果与请求一一对应，缺少创始来源时留空，不携带来源原文。
 export const TASK_CREATOR_CATEGORY_BATCH_LIMIT = 64;
 export const getTaskCreatorCategoriesRequestSchema = z.object({
+	includeSources: z.boolean().optional(),
 	tasks: z
 		.array(z.object({ taskId: z.string().trim().min(1), createdAt: z.number() }))
 		.min(1)
 		.max(TASK_CREATOR_CATEGORY_BATCH_LIMIT),
 });
-export const getTaskCreatorCategoriesResponseSchema = z
+export const taskCreatorCategoriesSchema = z
 	.array(z.enum(TASK_CREATOR_CATEGORIES).nullable())
 	.max(TASK_CREATOR_CATEGORY_BATCH_LIMIT);
+// 筛选按 50 张一批限制 GET 长度。未指定 includeSources 的角标客户端仍收到原数组。
+export const TASK_CREATION_FILTER_BATCH_SIZE = 50;
+export const taskCreationSourcesResponseSchema = z.object({
+	// 新建和认领时账本可能晚于看板广播，null 留给客户端补查。
+	matches: z.array(z.boolean().nullable()).max(TASK_CREATOR_CATEGORY_BATCH_LIMIT),
+	sources: z.array(z.string().min(1).nullable()).max(TASK_CREATOR_CATEGORY_BATCH_LIMIT).optional(),
+});
+export const getTaskCreatorCategoriesResponseSchema = z.union([
+	taskCreatorCategoriesSchema,
+	taskCreationSourcesResponseSchema,
+]);
 export type GetTaskCreatorCategoriesRequest = z.infer<typeof getTaskCreatorCategoriesRequestSchema>;
 export type GetTaskCreatorCategoriesResponse = z.infer<typeof getTaskCreatorCategoriesResponseSchema>;
 
