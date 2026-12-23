@@ -12,7 +12,8 @@ import {
 // Keep request and response contracts plus workspace-scoped procedures here,
 // and delegate domain behavior to runtime-api.ts and lower-level services.
 
-import { realpath } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { realpath, unlink } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { initTRPC, TRPCError } from "@trpc/server";
@@ -993,16 +994,24 @@ import {
 	removeMonitoringSupervisionSubscriptionResponseSchema,
 } from "../dispatched-work-monitoring/monitoring-api-contract";
 import {
+	fileExchangeGetInboundTransferStatusRequestSchema,
+	fileExchangeGetInboundTransferStatusResponseSchema,
 	fileExchangeInspectRequestSchema,
 	fileExchangeInspectResponseSchema,
 	fileExchangeListRequestSchema,
 	fileExchangeListResponseSchema,
+	fileExchangeListTaskOutboxRequestSchema,
+	fileExchangeListTaskOutboxResponseSchema,
 	fileExchangePublishRequestSchema,
 	fileExchangePublishResponseSchema,
+	fileExchangePullFromPeerRequestSchema,
+	fileExchangePullFromPeerResponseSchema,
 	fileExchangePullLocalRequestSchema,
 	fileExchangePullLocalResponseSchema,
 	fileExchangeSendLocalRequestSchema,
 	fileExchangeSendLocalResponseSchema,
+	fileExchangeSendToPeerRequestSchema,
+	fileExchangeSendToPeerResponseSchema,
 	fileExchangeSetWorkspaceInboxSettingsRequestSchema,
 	fileExchangeWorkspaceInboxSettingsResponseSchema,
 } from "../file-exchange/file-exchange-contract";
@@ -1050,6 +1059,13 @@ import {
 	removePairedPeerKanbanInstance,
 	resolvePairedPeerKanbanInstanceByNameOrId,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import {
+	deliverPeerFileExchangeTaskNotification,
+	PeerFileExchangeTransportError,
+	pullOutboxPackageFromPeerInstanceToFile,
+	pushStagedPayloadToPeerInstance,
+	resolvePeerFileExchangeEndpointByNameOrId,
+} from "../peer-kanban-instance-access/peer-file-exchange-transport";
 import {
 	answerPeerKanbanInstanceIngressHandshakeAsOwningInstance,
 	checkPairedPeerKanbanInstanceByNameOrId,
@@ -5714,14 +5730,36 @@ function rethrowFileExchangeErrorAsTrpcError(error: unknown): never {
 	if (error instanceof FileExchangePolicyError) {
 		throw new TRPCError({ code: "FORBIDDEN", message: error.message });
 	}
+	if (error instanceof PeerFileExchangeTransportError) {
+		const code =
+			error.code === "PEER_NOT_FOUND"
+				? "NOT_FOUND"
+				: error.code === "PEER_PERMISSION_DENIED" || error.code === "PEER_FILE_TRANSFERS_DISABLED"
+					? "FORBIDDEN"
+					: error.code === "PAYLOAD_TOO_LARGE"
+						? "PAYLOAD_TOO_LARGE"
+						: error.code === "PEER_UPGRADE_REQUIRED" || error.code === "PEER_PROTOCOL_MISMATCH"
+							? "PRECONDITION_FAILED"
+							: error.httpStatus === 409
+								? "CONFLICT"
+								: error.httpStatus === 422
+									? "BAD_REQUEST"
+									: "INTERNAL_SERVER_ERROR";
+		throw new TRPCError({ code, message: error.message });
+	}
 	const message = error instanceof Error ? error.message : String(error);
 	if (message.includes("不存在") || message.includes("未找到")) {
 		throw new TRPCError({ code: "NOT_FOUND", message });
 	}
-	if (message.includes("安全门禁拒绝") || message.includes("只读列") || message.includes("已关闭 Workspace Inbox")) {
+	if (
+		message.includes("安全门禁拒绝") ||
+		message.includes("只读列") ||
+		message.includes("已关闭 Workspace Inbox") ||
+		message.includes("无权")
+	) {
 		throw new TRPCError({ code: "FORBIDDEN", message });
 	}
-	if (message.includes("代次不匹配")) {
+	if (message.includes("代次不匹配") || message.includes("单活围栏")) {
 		throw new TRPCError({ code: "CONFLICT", message });
 	}
 	throw new TRPCError({ code: "BAD_REQUEST", message });
@@ -5818,6 +5856,7 @@ const runtimeApplicationFileExchangeProcedureRouter = t.router({
 					workspaceId: ctx.workspaceScope.workspaceId,
 					taskId: input.taskId ?? null,
 					scope: input.scope,
+					peerGrantIdFilter: ctx.peerKanbanInstanceAccessorPrincipal?.grantId ?? null,
 				});
 				return { ok: true as const, ...result };
 			} catch (error) {
@@ -5835,6 +5874,7 @@ const runtimeApplicationFileExchangeProcedureRouter = t.router({
 					workspaceId: ctx.workspaceScope.workspaceId,
 					entryId: input.entryId,
 					taskId: input.taskId ?? null,
+					peerGrantIdFilter: ctx.peerKanbanInstanceAccessorPrincipal?.grantId ?? null,
 				});
 				return { ok: true as const, entry };
 			} catch (error) {
@@ -5868,6 +5908,184 @@ const runtimeApplicationFileExchangeProcedureRouter = t.router({
 				return { ok: true as const, workspaceId: ctx.workspaceScope.workspaceId, settings };
 			} catch (error) {
 				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	listTaskOutbox: workspaceProcedure
+		.input(fileExchangeListTaskOutboxRequestSchema)
+		.output(fileExchangeListTaskOutboxResponseSchema)
+		.query(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const result = await ctx.fileExchangeApi.listTaskOutbox({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					taskId: input.taskId,
+				});
+				return { ok: true as const, ...result };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	getInboundTransferStatus: workspaceProcedure
+		.input(fileExchangeGetInboundTransferStatusRequestSchema)
+		.output(fileExchangeGetInboundTransferStatusResponseSchema)
+		.query(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			try {
+				const result = await ctx.fileExchangeApi.getInboundTransferStatus({
+					workspaceId: ctx.workspaceScope.workspaceId,
+					idempotencyKey: input.idempotencyKey,
+					peerGrantIdFilter: ctx.peerKanbanInstanceAccessorPrincipal?.grantId ?? null,
+					targetKind: input.targetKind,
+					targetTaskId: input.targetTaskId ?? null,
+				});
+				return { ok: true as const, ...result };
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			}
+		}),
+	sendToPeer: workspaceProcedure
+		.input(fileExchangeSendToPeerRequestSchema)
+		.output(fileExchangeSendToPeerResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			let packaged: Awaited<ReturnType<FileExchangeService["packageLocalPathsToStagedPayload"]>> | null = null;
+			try {
+				const { endpoint } = await resolvePeerFileExchangeEndpointByNameOrId(input.targetInstance);
+				packaged = await ctx.fileExchangeApi.packageLocalPathsToStagedPayload({
+					sourceWorkspaceId: ctx.workspaceScope.workspaceId,
+					sourcePaths: input.sourcePaths,
+					strictNoSkip: input.strictNoSkip,
+				});
+				const idempotencyKey = input.idempotencyKey?.trim() || `peer-send-${randomUUID()}`;
+				const actorKind =
+					ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified"
+						? "web_ui"
+						: "cli";
+				const pushed = await pushStagedPayloadToPeerInstance({
+					endpoint,
+					targetWorkspaceId: input.targetWorkspaceId,
+					targetKind: input.targetKind,
+					targetTaskId: input.targetTaskId ?? null,
+					expectedTargetTaskIncarnationCreatedAtEpochMs:
+						input.expectedTargetTaskIncarnationCreatedAtEpochMs ?? null,
+					idempotencyKey,
+					format: packaged.format,
+					singleFileRelativePath: packaged.singleFileRelativePath,
+					stagedPayloadPath: packaged.stagedPayloadPath,
+					payloadSha256: packaged.payloadSha256,
+					payloadBytes: packaged.payloadBytes,
+					label: input.label ?? null,
+					note: input.note ?? null,
+					skippedEntries: packaged.skippedEntries,
+					senderTaskId: input.sourceTaskId ?? null,
+					senderWorkspaceId: ctx.workspaceScope.workspaceId,
+					senderActorKind: actorKind,
+					pinned: input.pinned,
+				});
+				let notified: boolean | undefined;
+				let notificationError: string | null | undefined;
+				if (input.notify && input.targetKind === "task_inbox" && input.targetTaskId) {
+					const m = pushed.manifest;
+					const notifyText = [
+						`已收到来自其他任务的只读文件交换批次（transferId=${m.transferId}）：`,
+						`- 只读落盘目录：${m.landedDirectoryPath}`,
+						`- 文件数：${m.fileCount}，总大小：${m.totalBytes} 字节，SHA-256：${m.payloadSha256}`,
+						...(m.note ? [`- 备注：${m.note}`] : []),
+					].join("\n");
+					const notifyResult = await deliverPeerFileExchangeTaskNotification({
+						endpoint: pushed.resolvedEndpoint,
+						targetWorkspaceId: input.targetWorkspaceId,
+						targetTaskId: input.targetTaskId,
+						...(input.expectedTargetTaskIncarnationCreatedAtEpochMs !== undefined
+							? {
+									expectedTaskIncarnationCreatedAtEpochMs: input.expectedTargetTaskIncarnationCreatedAtEpochMs,
+								}
+							: {}),
+						text: notifyText,
+						source: input.sourceTaskId ? `file-exchange:task:${input.sourceTaskId}` : "file-exchange",
+						idempotencyKey: `file-exchange-notify:${idempotencyKey}`,
+					});
+					notified = notifyResult.notified;
+					notificationError = notifyResult.notificationError;
+				}
+				return {
+					ok: true as const,
+					deduplicated: pushed.deduplicated,
+					targetInstanceId: endpoint.persistentKanbanInstanceId,
+					targetInstanceDisplayName: endpoint.displayName,
+					manifest: pushed.manifest,
+					skippedEntries: packaged.skippedEntries,
+					...(notified !== undefined ? { notified, notificationError: notificationError ?? null } : {}),
+				};
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			} finally {
+				if (packaged) {
+					await packaged.cleanup().catch(() => undefined);
+				}
+			}
+		}),
+	pullFromPeer: workspaceProcedure
+		.input(fileExchangePullFromPeerRequestSchema)
+		.output(fileExchangePullFromPeerResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.fileExchangeApi)
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "运行时尚未启用受管文件交换服务。" });
+			let stagingFilePath: string | null = null;
+			try {
+				const { endpoint } = await resolvePeerFileExchangeEndpointByNameOrId(input.sourceInstance);
+				stagingFilePath = await ctx.fileExchangeApi.createStagingFilePath("peer-pull");
+				const pulled = await pullOutboxPackageFromPeerInstanceToFile({
+					endpoint,
+					sourceWorkspaceId: input.sourceWorkspaceId,
+					sourceTaskId: input.sourceTaskId,
+					packageId: input.packageId,
+					destinationStagingFilePath: stagingFilePath,
+					maxTransferBytes: ctx.fileExchangeApi.getMaxTransferBytes(),
+				});
+				const targetScopeSuffix = `${input.targetKind}:${input.targetTaskId ?? "workspace"}`;
+				const idempotencyKey =
+					input.idempotencyKey?.trim() ||
+					`pull:${endpoint.persistentKanbanInstanceId}:${input.sourceWorkspaceId}:${input.sourceTaskId}:${input.packageId}->${targetScopeSuffix}`;
+				const landed = await ctx.fileExchangeApi.ingestArchiveToTarget({
+					archivePath: stagingFilePath,
+					format: pulled.format,
+					targetKind: input.targetKind,
+					targetWorkspaceId: ctx.workspaceScope.workspaceId,
+					targetTaskId: input.targetTaskId ?? null,
+					expectedTargetTaskIncarnationCreatedAtEpochMs: input.expectedTargetTaskIncarnationCreatedAtEpochMs,
+					idempotencyNamespace: `peer-pull:${endpoint.persistentKanbanInstanceId}`,
+					idempotencyKey,
+					label: pulled.manifest?.label ?? null,
+					note: input.note ?? pulled.manifest?.note ?? null,
+					pinned: input.pinned,
+					sourceAttribution: {
+						originKind: "peer_instance",
+						instanceId: endpoint.persistentKanbanInstanceId,
+						instanceDisplayName: endpoint.displayName,
+						workspaceId: input.sourceWorkspaceId,
+						taskId: input.sourceTaskId,
+						actorKind: resolveFileExchangeCallerActorKind(ctx.kanbanRequestOriginActorEvidence),
+						declaredSummary: `从对端实例 ${endpoint.displayName} 任务 ${input.sourceTaskId} Outbox（${input.packageId}）拉取`,
+					},
+				});
+				return {
+					ok: true as const,
+					deduplicated: landed.deduplicated,
+					sourceInstanceId: endpoint.persistentKanbanInstanceId,
+					sourceInstanceDisplayName: endpoint.displayName,
+					resumedByteRanges: pulled.resumedByteRanges,
+					manifest: landed.manifest,
+				};
+			} catch (error) {
+				rethrowFileExchangeErrorAsTrpcError(error);
+			} finally {
+				if (stagingFilePath) {
+					await unlink(stagingFilePath).catch(() => undefined);
+				}
 			}
 		}),
 });

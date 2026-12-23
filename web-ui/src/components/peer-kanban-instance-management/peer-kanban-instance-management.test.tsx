@@ -115,6 +115,7 @@ function makeOverview(overrides: Partial<LocalInstancePeerAccessOverview> = {}):
 		settings: {
 			acceptsNewTasksFromPeerInstances: false,
 			releasesTasksToPeerInstances: false,
+			acceptsPeerFileTransfers: false,
 			ingressListener: { host: "127.0.0.1", port: 3611, tls: { mode: "self_signed" } },
 		},
 		peerProtocolVersion: 1,
@@ -1173,6 +1174,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			settings: {
 				acceptsNewTasksFromPeerInstances: false,
 				releasesTasksToPeerInstances: false,
+				acceptsPeerFileTransfers: false,
 				ingressListener: {
 					host: "127.0.0.1",
 					port: 3611,
@@ -1386,6 +1388,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			settings: {
 				acceptsNewTasksFromPeerInstances: false,
 				releasesTasksToPeerInstances: false,
+				acceptsPeerFileTransfers: false,
 				ingressListener: null,
 			},
 			activeIngressListenerInThisRuntimeProcess: null,

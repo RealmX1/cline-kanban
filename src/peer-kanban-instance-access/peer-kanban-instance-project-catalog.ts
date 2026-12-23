@@ -226,6 +226,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 						supportsTaskEvidenceSearch: handshakeResponse.supportsTaskEvidenceSearch,
 						acceptsNewTasksFromPeerInstances: handshakeResponse.acceptsNewTasksFromPeerInstances,
 						releasesTasksToPeerInstances: handshakeResponse.releasesTasksToPeerInstances,
+						acceptsPeerFileTransfers: handshakeResponse.acceptsPeerFileTransfers,
 						peerProtocolVersionCompatible:
 							resolvePeerKanbanInstanceCompatibility(handshakeResponse) === "compatible",
 						...(handshakeResponse.defaultAgentId !== undefined
