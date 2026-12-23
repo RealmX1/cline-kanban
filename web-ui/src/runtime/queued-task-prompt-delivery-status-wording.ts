@@ -195,14 +195,14 @@ export function describeQueuedTaskPromptDispatchBlockReason(
 	return blockReason === null ? null : DISPATCH_BLOCK_REASON_WORDING[blockReason];
 }
 
-/** 上一轮触限、登录或账单错误时说明为什么扣着、怎样才会发；没有暂扣返回 null。 */
+/** 上一轮触限、登录或账单错误时说明为什么扣着、怎样才会发；没有暂扣返回 null。上限即 USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS。 */
 export function describeAgentTurnFailureDeliveryHold(
 	hold: RuntimeQueuedTaskPromptDeliveryProjection["agentTurnFailureDeliveryHold"],
 ): string | null {
 	if (!hold) return null;
 	return hold.failureType === "rate_limit"
-		? "agent 触发用量限额，现在发会再次失败。恢复后自动发送。"
-		: "agent 因登录或账单错误停下，现在发会再次失败。处理好并继续对话后自动发送。";
+		? "agent 触发用量限额，现在发会再次失败。恢复后自动发送，最多扣 5.5 小时。"
+		: "agent 因登录或账单错误停下，现在发会再次失败。处理好并继续对话后自动发送，最多扣 5.5 小时。";
 }
 
 /** 已交给 transport 的条目不能再撤回一个已经粘进框里的字节——取消按钮要如实说出来。 */

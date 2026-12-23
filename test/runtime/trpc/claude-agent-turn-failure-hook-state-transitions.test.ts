@@ -131,7 +131,7 @@ const ERROR_TURN = { turnOwner: "user", liveness: "live", userTurnKind: "error" 
 const REVIEW_TURN = { turnOwner: "user", liveness: "live", userTurnKind: "review" } as const;
 
 describe("Claude 的 StopFailure", () => {
-	it("旧版本留下的网络恢复记录随之取消，看板不再替它续跑", async () => {
+	it("旧版本留下的网络恢复记录随之取消并撤下，看板不再替它续跑", async () => {
 		const runtime = await createWorkingClaudeSession();
 		// 现在的看板不再为 Claude 登记网络恢复；这里造一条旧版本留下、重启后读回的记录。
 		(
@@ -146,7 +146,7 @@ describe("Claude 的 StopFailure", () => {
 		expect(runtime.summary().automaticAgentFailureContinuation?.phase).toBe("waiting_backoff");
 		await runtime.fail("server_error");
 		expect(runtime.summary()).toMatchObject(ERROR_TURN);
-		expect(runtime.summary().automaticAgentFailureContinuation?.phase).toBe("cancelled");
+		expect(runtime.summary().automaticAgentFailureContinuation).toBeNull();
 		expect(runtime.writeTerminalInput).not.toHaveBeenCalled();
 	});
 
@@ -233,6 +233,36 @@ describe("Claude 的 StopFailure", () => {
 	});
 });
 
+describe("触限后重新启动没成功", () => {
+	it("错误改为启动失败，不再沿用上一轮的触限", async () => {
+		const runtime = await createWorkingClaudeSession();
+		await runtime.fail("rate_limit");
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: {
+				spawnHostedTerminalPtyProcess: async () => {
+					throw new Error("spawn /isolated/agent ENOENT");
+				},
+			},
+		});
+		managers.push(manager);
+		manager.hydrateFromRecord({ [TASK_ID]: runtime.summary() });
+		await expect(
+			manager.startTaskSession({
+				taskId: TASK_ID,
+				agentId: "claude",
+				binary: "/isolated/agent",
+				args: [],
+				cwd: runtime.summary().workspacePath ?? "",
+				prompt: "",
+			}),
+		).rejects.toThrow();
+		expect(manager.getSummary(TASK_ID)).toMatchObject({
+			liveness: "failed",
+			agentTurnFailureReportedByHarness: null,
+		});
+	});
+});
+
 describe("迟到或不属于本次的信号", () => {
 	it("上一个进程或上一轮补送来的 StopFailure 整条忽略：不改状态、不通知", async () => {
 		const runtime = await createWorkingClaudeSession();
@@ -247,6 +277,40 @@ describe("迟到或不属于本次的信号", () => {
 
 		await runtime.fail("rate_limit");
 		expect(runtime.summary()).toMatchObject(ERROR_TURN);
+	});
+
+	it("后台任务唤醒的新一轮已经开始，上一轮补送来的 StopFailure 不把它翻成出错", async () => {
+		const runtime = await createWorkingClaudeSession();
+		await runtime.submitPrompt();
+		const firstTurnFailedAtMs = Date.now() + 1;
+		await runtime.stop();
+		await runtime.wakeByBackgroundTask();
+		await runtime.fail("rate_limit", { hookEventCapturedAtEpochMs: firstTurnFailedAtMs });
+		expect(runtime.summary()).toMatchObject(AGENT_TURN);
+		expect(runtime.summary().agentTurnFailureReportedByHarness ?? null).toBeNull();
+		expect(runtime.notifiedKinds()).toEqual(["review"]);
+	});
+
+	it("别的进程发来的失败或恢复通知：不改本会话的原生身份，也不结束触限等待", async () => {
+		const runtime = await createWorkingClaudeSession();
+		const anotherProcess = {
+			hookRuntimeSessionIncarnationId: "00000000-0000-4000-8000-00000000dead",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "claude" as const,
+				nativeSessionId: "00000000-0000-4000-8000-00000000beef",
+				transcriptPath: "/isolated/another-transcript.jsonl",
+				observedAt: Date.now() + 60_000,
+			},
+		};
+		await runtime.fail("rate_limit", anotherProcess);
+		expect(runtime.summary().agentNativeConversationSessionIdentity?.transcriptPath).toBe(TRANSCRIPT_PATH);
+
+		await runtime.fail("rate_limit");
+		await runtime.resumeNotice({ hookRuntimeSessionIncarnationId: anotherProcess.hookRuntimeSessionIncarnationId });
+		expect(runtime.summary()).toMatchObject({
+			...ERROR_TURN,
+			agentTurnFailureReportedByHarness: { failureType: "rate_limit" },
+		});
 	});
 
 	it("自动继续的通知迟到：会话已再次触限，或已因别的错误停下，都不翻回进行中", async () => {
@@ -279,7 +343,9 @@ describe("迟到或不属于本次的信号", () => {
 		await runtime.fail("rate_limit");
 		expect(runtime.summary()).toMatchObject({
 			...ERROR_TURN,
-			automaticAgentFailureContinuation: { phase: "cancelled" },
+			// 旧续跑记录撤下，不盖住「已达到使用上限」，也不再给出「重新开启恢复」。
+			automaticAgentFailureContinuation: null,
+			reviewReason: "hook",
 			agentTurnFailureReportedByHarness: { failureType: "rate_limit" },
 		});
 		expect(isAgentWaitingToSelfResumeAfterUsageLimit(runtime.summary(), Date.now())).toBe(true);
@@ -342,6 +408,17 @@ describe("触限之后", () => {
 		await runtime.fail("rate_limit");
 		expect(runtime.summary()).toMatchObject(ERROR_TURN);
 		expect(runtime.notifiedKinds()).toEqual([]);
+	});
+
+	it("换了新进程后第一次触限照常通知，不算上一个进程的那次", async () => {
+		const runtime = await createWorkingClaudeSession();
+		await runtime.fail("rate_limit");
+		runtime.manager.hydrateFromRecord({
+			[TASK_ID]: { ...runtime.summary(), runtimeSessionIncarnationId: "00000000-0000-4000-8000-0000000000b2" },
+		});
+		await runtime.wakeByBackgroundTask();
+		await runtime.fail("rate_limit");
+		expect(runtime.notifiedKinds()).toEqual(["error", "error"]);
 	});
 
 	it("换了一种错误要再通知：触限等待中登录失效，用户得去处理", async () => {

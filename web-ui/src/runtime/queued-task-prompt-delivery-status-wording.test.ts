@@ -75,7 +75,7 @@ describe("queued-task-prompt-delivery-status-wording", () => {
 	it("触限与登录、账单错误各说明为什么扣着、怎样才会发", () => {
 		const limited = describeAgentTurnFailureDeliveryHold({ failureType: "rate_limit" });
 		expect(limited).toContain("用量限额");
-		expect(limited).toContain("恢复后自动发送");
+		expect(limited).toContain("恢复后自动发送，最多扣 5.5 小时");
 		expect(describeAgentTurnFailureDeliveryHold({ failureType: "authentication_failed" })).toContain(
 			"登录或账单错误",
 		);

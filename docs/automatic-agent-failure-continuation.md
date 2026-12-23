@@ -2,7 +2,7 @@
 
 容量不足和连接中断共用 `automatic-agent-failure-continuation-coordinator.ts` 的调度、单飞、取消与恢复记录。Codex 通过已有原生投递账本发送 `system_continuation`。
 
-Claude 出错停下时看板不续跑，见下一节。协调器里的 Claude 分支只服务旧版本留下、重启后读回的网络恢复记录：沿用 PTY 的分离 paste / Enter 和真实接受核验，收到 `StopFailure` 即取消。
+Claude 出错停下时看板不续跑，见下一节。协调器里的 Claude 分支只服务旧版本留下、重启后读回的网络恢复记录：沿用 PTY 的分离 paste / Enter 和真实接受核验，收到 `StopFailure` 即取消，并从会话摘要撤下，免得盖住真正的原因。
 
 ## Claude 出错停下
 
@@ -20,8 +20,8 @@ Claude Code 的回合因 API 错误结束时不发 `Stop`，只发 `StopFailure`
 - **如实显示。** 会话记为 `userTurnKind=error`，通知一次。错误类型、时刻、活体与回合序号写进会话摘要的 `agentTurnFailureReportedByHarness`，开始新的一轮即清除，看板重启后仍在。看板不续跑，也不重发。
 - **等待恢复期间不回收。** 订阅登录的交互会话触限后会留在原地，到点自己继续。触限距今不足 5.5 小时，空闲回收直接跳过，不改回收期限；会话交给独立 PTY host 时，这段保护折算进孤儿回收期限。其他错误照常按空闲时长回收。
 - **排队消息暂扣。** 触限、登录与账单错误期间不发，否则只会再失败一次，还会取代 Claude 自己的等待。会话开始新的一轮、到了恢复时刻、满 5.5 小时、用户点「现在发送」（放行队首，以及设为与它合并的那几条），任一满足即放行。5xx 与断网不扣。人排的消息遇到会话已退出时，照实显示会话不在跑；程序化消息先按暂扣处理，免得为注定失败的投递唤醒已回收的会话。门控对外仍报 `agent_still_generating`，具体原因放在投影字段 `agentTurnFailureDeliveryHold`：来访实例按自己那份枚举解析投影，遇到不认识的值会丢掉整条消息。暂扣期间看板重启时，人排的消息保留，程序化消息按[既有规则](../.plan/docs/queued-task-prompt-delivery-semantics.md)判失败并回执发送方。
-- **恢复时刻**取自转录里那条错误记录的 `quotaLimits.resetsAt`，读不到就按 5.5 小时等。不解析终端文字。它是账号级配额信息，只由排队消息投递器按需读进内存，不写进会话摘要、投影、推流和界面；触限的活动正文也只写「已达到使用上限」，不带 Claude 原文里的恢复时间（见 [Quota-Blind 隔离](subscription-quota-observability-and-quota-blind-isolation.md)）。放行比恢复时刻晚 3 分钟，因为 Claude 要过一两分钟才真正继续。
-- **迟到的信号不算数。** 补送来的 `StopFailure` 若属于上一个进程或上一轮，整条忽略；`quota_auto_resume_fired` 只能重开本进程因触限停下、且不晚于该通知的那一轮。
+- **恢复时刻**取自转录里那条错误记录的 `quotaLimits.resetsAt`，读不到就按 5.5 小时等。不解析终端文字。它是账号级配额信息，只由排队消息投递器按需读进内存，不写进会话摘要、投影、推流和界面；触限的活动正文也只写「已达到使用上限」，不带 Claude 原文里的恢复时间，通知留档的原始钩子内容同样换掉（见 [Quota-Blind 隔离](subscription-quota-observability-and-quota-blind-isolation.md)）。放行比恢复时刻晚 3 分钟，因为 Claude 要过一两分钟才真正继续。
+- **迟到的信号不算数。** 补送来的 `StopFailure` 若属于上一个进程或上一轮（含后台任务唤醒的那一轮之前），整条忽略；它也不更新会话的原生身份；`quota_auto_resume_fired` 只能重开本进程因触限停下、且不晚于该通知的那一轮。
 - **自己继续时**发 `Notification`（`quota_auto_resume_fired`），会话回到进行中。等待期间后台任务的完成通知会一次次唤醒 Claude、每次又立刻触限；状态照记，通知只响一次，正常完成过一轮后才重新计。
 
 恢复时刻在 5.5 到 24 小时之后的（例如周限额快重置时），Claude 仍会等；更久的它会停下来让用户选。看板到 5.5 小时就按普通空闲会话处理。

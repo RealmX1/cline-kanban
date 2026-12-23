@@ -1,17 +1,24 @@
 // 真实 hook CLI 收到 StopFailure 后发给运行时的请求。stdin 字段取自 Claude Code 2.1.357 交互会话的实测样本。
 import { spawn } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { type RuntimeHookIngestRequest, runtimeHookIngestRequestSchema } from "../../../src/core/api-contract";
 import { createTempDir } from "../../utilities/temp-dir";
 
+function createIsolatedHome() {
+	const home = createTempDir("claude-stop-failure-hook-cli-");
+	onTestFinished(home.cleanup);
+	return home;
+}
+
 async function ingestThroughRealHookCli(
 	source: "claude" | "kimi",
 	payload: Record<string, unknown>,
+	home = createIsolatedHome(),
 ): Promise<RuntimeHookIngestRequest> {
-	const home = createTempDir("claude-stop-failure-hook-cli-");
-	onTestFinished(home.cleanup);
 	const requestBodies: string[] = [];
 	const server = createServer((request, response) => {
 		let body = "";
@@ -89,15 +96,27 @@ describe("StopFailure 经 hook CLI 上报", { timeout: 60_000 }, () => {
 		expect(request.hookEventFiredInsideSubagentContext).toBeUndefined();
 	});
 
-	it("Claude 触限：只留原因，原文里的恢复时刻不离开 hook 进程", async () => {
-		const request = await ingestThroughRealHookCli("claude", {
-			...nativePayload,
-			error: "rate_limit",
-			last_assistant_message: "You've hit your session limit · resets 3:45pm",
-		});
+	it("Claude 触限：只留原因，原文里的恢复时刻不离开 hook 进程，也不进通知留档", async () => {
+		const home = createIsolatedHome();
+		const request = await ingestThroughRealHookCli(
+			"claude",
+			{
+				...nativePayload,
+				error: "rate_limit",
+				error_details: "resets 3:45pm",
+				last_assistant_message: "You've hit your session limit · resets 3:45pm",
+			},
+			home,
+		);
 		expect(request.agentTurnFailureTypeReportedByHarness).toBe("rate_limit");
 		expect(request.metadata?.finalMessage).toBe("已达到使用上限");
 		expect(JSON.stringify(request)).not.toContain("3:45pm");
+		const archiveDirectory = join(home.path, ".cline", "kanban", "notification-lifecycle-archive");
+		const archived = readdirSync(archiveDirectory)
+			.map((name) => readFileSync(join(archiveDirectory, name), "utf8"))
+			.join("");
+		expect(archived).toContain("已达到使用上限");
+		expect(archived).not.toContain("3:45pm");
 	});
 
 	it("Claude：缺少错误类型记 unknown，缺少说明用兜底文案，不沿用上一轮的正文", async () => {

@@ -2300,7 +2300,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				if (!entry) return;
 				const previous = entry.summary.automaticAgentFailureContinuation;
 				const phaseChanged = previous?.episodeId !== record.episodeId || previous.phase !== record.phase;
+				// harness 自己报告了这一轮的错误后，旧续跑记录不再代表这个会话：留在摘要里会盖住真正的原因，还会给出「重新开启恢复」。
 				const ownsCurrentSession =
+					!(record.phase === "cancelled" && record.blockingReason === "agent_turn_failure_reported_by_harness") &&
 					entry.summary.runtimeSessionIncarnationId === record.runtimeSessionIncarnationId &&
 					(record.nativeSessionId === null ||
 						entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId === record.nativeSessionId);
@@ -11589,8 +11591,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			},
 			domainEventTiming,
 		);
-		// harness 已明说这一轮以错误结束：看板不续跑，旧版本留下、重启后恢复的续跑记录到此为止。必须在失败记录落定之后
-		// 取消——取消会把会话交还用户，先做的话上面那次迁移就成了空操作，记录写不进去。
+		// harness 已明说这一轮以错误结束：看板不续跑，旧版本留下、重启后恢复的续跑记录到此为止。在失败记录落定之后取消。
 		if (agentTurnFailureType !== undefined && recovery) {
 			recovery.cancel("agent_turn_failure_reported_by_harness");
 			summary = entry.summary;
@@ -15253,6 +15254,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			exitCode: null,
 			lastHookAt: null,
 			latestHookActivity: null,
+			// 现在的错误是没启动成功，不再是上一轮的触限等错误。
+			...(entry.summary.agentTurnFailureReportedByHarness ? { agentTurnFailureReportedByHarness: null } : {}),
 			latestTurnCheckpoint: null,
 			previousTurnCheckpoint: null,
 			restorationContinuationGuardState: "inactive",

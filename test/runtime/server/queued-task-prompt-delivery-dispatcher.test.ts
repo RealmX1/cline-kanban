@@ -475,6 +475,33 @@ describe("queued-task-prompt-delivery-dispatcher — 触限、登录与账单错
 		expect(JSON.stringify(harness.broadcasts)).not.toContain(String(resetsAt));
 	});
 
+	it("读到恢复时刻时它已经过了、队首又被别的原因挡住：界面随即不再说触限", async () => {
+		const failedAt = Date.now() - 60 * 60_000;
+		let finishReading = (_resetsAtMs: number) => {};
+		const harness = createHarness({
+			readUsageLimitResetsAtMs: () =>
+				new Promise<number>((resolve) => {
+					finishReading = resolve;
+				}),
+		});
+		harness.observe({
+			...failedSummary(3, { observedAtMs: failedAt }),
+			restorationContinuationGuardState: "restored_agent_conversation_waiting_for_explicit_user_input",
+		});
+		// 入队会一直等到后台读取结束，所以先不等它。
+		const enqueued = harness.enqueue("q1", "继续下一步");
+		const latest = () => harness.broadcasts.at(-1)?.[TASK_ID]?.[0];
+		await vi.waitFor(() =>
+			expect(latest()).toMatchObject({ agentTurnFailureDeliveryHold: { failureType: "rate_limit" } }),
+		);
+		finishReading(failedAt + 60_000);
+		await enqueued;
+		await harness.dispatcher.whenIdle();
+		expect(latest()).toMatchObject({ dispatchBlockReason: "session_restoring_conversation" });
+		expect(latest()).not.toHaveProperty("agentTurnFailureDeliveryHold");
+		expect(harness.sends).toHaveLength(0);
+	});
+
 	it("恢复时刻读取失败：照固定上限暂扣，不影响后续巡检", async () => {
 		const harness = createHarness({
 			readUsageLimitResetsAtMs: async () => {

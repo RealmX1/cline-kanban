@@ -146,11 +146,9 @@ export function resolveQueuedPromptDispatchBlockReason(
 	}
 
 	// 3.5 上一轮因触限、登录或账单错误停下：现在发只会再失败一次，还会取代 Claude 自己的等待。四种放行条件见
-	// resolveAgentTurnFailureDeliveryHold。程序化队首排在「会话不在跑」之前，免得暂扣期间为投递白白唤醒已回收的会话；
-	// 人排的条目不会唤醒会话，会话不在时如实说「不在跑」——那才是用户要先处理的事。
+	// resolveAgentTurnFailureDeliveryHold。排在「会话不在跑」之前，免得暂扣期间为投递白白唤醒已回收的会话。
 	// 对外借用 agent_still_generating，具体原因随投影的 agentTurnFailureDeliveryHold 下发（为什么不新增枚举值见契约注释）。
 	if (
-		(hasReclaimableAgentSessionRuntime(facets) || isQueuedProgrammaticInjectionEntry(headEntry)) &&
 		resolveQueuedTaskPromptAgentTurnFailureDeliveryHold(
 			headEntry,
 			sessionSummary,
@@ -230,14 +228,16 @@ export function resolveQueuedTaskPromptAgentTurnFailureDeliveryHold(
 	nowEpochMs: number,
 	usageLimitResetsAtMs: number | null = null,
 ): AgentTurnFailureDeliveryHold | null {
-	return summary
-		? resolveAgentTurnFailureDeliveryHold({
-				summary,
-				releasedByUserAtEpochMs: entry.agentTurnFailureHoldReleasedByUserAtEpochMs,
-				usageLimitResetsAtMs,
-				nowEpochMs,
-			})
-		: null;
+	if (!summary) return null;
+	// 人排的条目不会唤醒会话，会话不在时要如实说「不在跑」——那才是用户要先处理的事。
+	if (!hasReclaimableAgentSessionRuntime(resolveSessionFacets(summary)) && !isQueuedProgrammaticInjectionEntry(entry))
+		return null;
+	return resolveAgentTurnFailureDeliveryHold({
+		summary,
+		releasedByUserAtEpochMs: entry.agentTurnFailureHoldReleasedByUserAtEpochMs,
+		usageLimitResetsAtMs,
+		nowEpochMs,
+	});
 }
 
 // 程序化条目（带注入账本回执）。与 store 的 isQueuedTaskPromptDeliveryProgrammaticInjection 同口径；

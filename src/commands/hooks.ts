@@ -1626,6 +1626,21 @@ export function registerHooksCommand(program: Command): void {
 		});
 }
 
+// 通知留档在界面上能翻到原始内容。触限的原文写着限额何时恢复（账号级配额信息），留档前换成只说原因的一句。
+function withoutUsageLimitResetTime(
+	stdinPayload: string,
+	payload: Record<string, unknown> | null,
+	options: HookCommandMetadataOptionValues,
+): string {
+	const failureType = readClaudeAgentTurnFailureType(payload, options.source ?? inferHookSourceFromPayload(payload));
+	if (failureType === undefined || classifyAgentTurnFailureType(failureType) !== "usage_limit") return stdinPayload;
+	return JSON.stringify({
+		...payload,
+		last_assistant_message: describeAgentTurnFailureType(failureType),
+		error_details: undefined,
+	});
+}
+
 async function captureRawNotificationHook(
 	event: RuntimeHookEvent,
 	stdinPayload: string,
@@ -1641,6 +1656,11 @@ async function captureRawNotificationHook(
 		workspaceId: process.env.KANBAN_HOOK_WORKSPACE_ID ?? "unresolved-workspace",
 		taskId: process.env.KANBAN_HOOK_TASK_ID ?? "unresolved-task",
 		sourceKind: "hook_cli_raw",
-		rawPayload: { event, stdinPayload, payloadArg, options },
+		rawPayload: {
+			event,
+			stdinPayload: withoutUsageLimitResetTime(stdinPayload, payload, options),
+			payloadArg,
+			options,
+		},
 	});
 }

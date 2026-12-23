@@ -586,6 +586,8 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					return;
 				usageLimitResetByTaskKey.set(taskKey, { failureObservedAtMs, resetsAtMs });
 				requestDispatchAttempt(workspaceId, summary.taskId);
+				// 恢复时刻可能已经过了：队首若又被别的原因挡住，投递尝试不会广播，界面会一直说触限。
+				scheduleProjectionRebroadcast(workspaceId);
 			}),
 		).catch((error: unknown) => {
 			warn(`[queued-prompt] usage-limit-reset-time-read-failed workspaceId=${workspaceId} reason=${String(error)}`);

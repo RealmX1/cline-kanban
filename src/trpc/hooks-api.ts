@@ -4,6 +4,7 @@ import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-ca
 import { projectUniqueNativeInProgressWorkPhaseGoal } from "../core/agent-current-work-phase-goal";
 import {
 	classifyAgentTurnFailureType,
+	readUsageLimitFailureOfCurrentAgentProcess,
 	USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS,
 } from "../core/agent-turn-failure-reported-by-harness";
 import type {
@@ -364,12 +365,8 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 
 			// 摘要里已有触限记录，说明那一次通知过。看板重启后上面那张表是空的，靠它补上。
 			const usageLimitNotificationKey = `${workspaceId}:${taskId}:${summary.runtimeSessionIncarnationId}`;
-			const earlierFailure = summary.agentTurnFailureReportedByHarness;
-			if (
-				earlierFailure &&
-				classifyAgentTurnFailureType(earlierFailure.failureType) === "usage_limit" &&
-				!usageLimitNotifiedAtMsBySessionProcess.has(usageLimitNotificationKey)
-			)
+			const earlierFailure = readUsageLimitFailureOfCurrentAgentProcess(summary);
+			if (earlierFailure && !usageLimitNotifiedAtMsBySessionProcess.has(usageLimitNotificationKey))
 				usageLimitNotifiedAtMsBySessionProcess.set(usageLimitNotificationKey, earlierFailure.observedAtMs);
 
 			// 同一事件第二次送达（CLI 重试、或旧 runtime 已应用却没回响应、CLI 随后 spool 了它）：确认、不再应用。
@@ -447,9 +444,16 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 				return respondAfterRememberingAppliedHookDelivery({ ok: true });
 			}
 
+			const normalizedHookEventName = body.metadata?.hookEventName?.trim().toLowerCase() ?? "";
+			const agentTurnFailureType =
+				event === "to_review" && normalizedHookEventName === "stopfailure"
+					? body.agentTurnFailureTypeReportedByHarness
+					: undefined;
+
 			// 身份先落盘再确认 hook；内存已更新但保存失败时，下次仍须比较磁盘并重试。
+			// StopFailure 不参与：它可能是上一个进程补送的，而本进程的身份早由 SessionStart、UserPromptSubmit 报过。
 			let nativeIdentityPersistenceError: Error | null = null;
-			if (body.agentNativeConversationSessionIdentity) {
+			if (body.agentNativeConversationSessionIdentity && agentTurnFailureType === undefined) {
 				try {
 					if (body.agentNativeConversationSessionIdentity.sourceAgentId !== summary.agentId) {
 						throw new Error(`Native conversation identity does not match session "${taskId}".`);
@@ -522,7 +526,7 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 			if (event === "main_agent_conversation_context_compaction_completed") {
 				const compactionEvidenceKind = classifyHookEventAsMainAgentConversationModelRequestDispatch({
 					event,
-					normalizedHookEventName: body.metadata?.hookEventName?.trim().toLowerCase() ?? "",
+					normalizedHookEventName,
 					hookEventFiredInsideSubagentContext: false,
 					sessionFacetsBeforeTransition: resolveSessionFacets(summary),
 					mainAgentConversationContextCompactionTriggerReportedByHarness:
@@ -560,7 +564,6 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 					runtimeSessionIncarnationId: body.hookRuntimeSessionIncarnationId,
 					promptSha256: processedHandoverInput.acceptedPromptSha256,
 				});
-			const normalizedHookEventName = body.metadata?.hookEventName?.trim().toLowerCase() ?? "";
 			const isClaudeUserPromptSubmit =
 				event === "to_in_progress" &&
 				body.metadata?.source?.trim().toLowerCase() === "claude" &&
@@ -691,32 +694,34 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 			// Stop；AskUserQuestion / ExitPlanMode / PermissionRequest 都是明确的人轴边界，不能随裸 Stop
 			// 一起被吞掉，否则重启后既没有 userTurnKind，也没有 durable decision 可以阻止误续跑。
 			let userTurnKindOverride: RuntimeTaskSessionUserTurnKind | null = null;
-			const agentTurnFailureType =
-				event === "to_review" && normalizedHookEventName === "stopfailure"
-					? body.agentTurnFailureTypeReportedByHarness
-					: undefined;
-			// 传输重试或看板重启后补送的 StopFailure，说的可能是上一个进程或上一轮。判据与 Stop 的补送一致：进程对得上，
-			// 且捕获之后没有再提交过。对不上就整条忽略，连活动文案也不写。
+			// 传输重试或看板重启后补送的 StopFailure、限额恢复通知，说的可能是上一个进程或上一轮：进程要对得上，StopFailure
+			// 捕获之后还不能有过新的提交或新的一轮（后台任务唤醒的那一轮不登记提交）。对不上就整条忽略，连活动文案也不写。
+			// 前面有异步步骤，所以重读一次摘要。
 			if (
-				agentTurnFailureType !== undefined &&
-				((body.hookRuntimeSessionIncarnationId !== undefined &&
-					summary.runtimeSessionIncarnationId != null &&
-					body.hookRuntimeSessionIncarnationId !== summary.runtimeSessionIncarnationId) ||
-					(hookEventObservedAtEpochMs !== null &&
-						(hookEventObservedAtEpochMs < (summary.startedAt ?? 0) ||
-							resolveHookReviewLifecyclePromptSubmissionOrdering(
-								summary,
-								hookEventObservedAtEpochMs,
-								undefined,
-							) === "superseded")))
+				agentTurnFailureType !== undefined ||
+				body.metadata?.notificationType?.trim().toLowerCase() === "quota_auto_resume_fired"
 			) {
-				await recordNotificationSignalDecision(
-					notificationCandidateId,
-					"stop_failure_belongs_to_superseded_process_or_turn",
-					{},
-					true,
-				);
-				return respondAfterRememberingAppliedHookDelivery(identityPersistenceResponse);
+				const current = manager.getSummary(taskId) ?? summary;
+				const belongsToAnotherProcess =
+					body.hookRuntimeSessionIncarnationId !== undefined &&
+					current.runtimeSessionIncarnationId != null &&
+					body.hookRuntimeSessionIncarnationId !== current.runtimeSessionIncarnationId;
+				const failureBelongsToEarlierTurn =
+					agentTurnFailureType !== undefined &&
+					hookEventObservedAtEpochMs !== null &&
+					(hookEventObservedAtEpochMs <
+						Math.max(current.startedAt ?? 0, current.agentResponseGenerationTurnStarted?.startedAt ?? 0) ||
+						resolveHookReviewLifecyclePromptSubmissionOrdering(current, hookEventObservedAtEpochMs, undefined) ===
+							"superseded");
+				if (belongsToAnotherProcess || failureBelongsToEarlierTurn) {
+					await recordNotificationSignalDecision(
+						notificationCandidateId,
+						"hook_belongs_to_superseded_process_or_turn",
+						{},
+						true,
+					);
+					return respondAfterRememberingAppliedHookDelivery(identityPersistenceResponse);
+				}
 			}
 			if (event === "to_review") {
 				userTurnKindOverride = classifyHookUserTurnKind(body.metadata);
