@@ -1,3 +1,4 @@
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -248,7 +249,8 @@ async function createHarness() {
 	};
 }
 
-describe("Backlog 开启复核的持久运行时链路", () => {
+// 真实 Git 和工作区快照可能在并行集成测试中排队，外层预算须覆盖准备、恢复与清理。
+describe("Backlog 开启复核的持久运行时链路", { timeout: 45_000 }, () => {
 	it("按原受理时间区分不足 24 小时和达到 24 小时，直接启动跳过仓库和辅助 AI 复核", async () => {
 		const h = await createHarness();
 		const acceptedAtEpochMs = Date.now();
@@ -326,10 +328,13 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		const acceptedAtEpochMs = card.createdAt + 1000;
 		await writeBacklogTaskStartReadinessOperation({ ...original, acceptedAtEpochMs, nextAttemptAtEpochMs: 0 });
 		model.respond.mockClear().mockResolvedValue(null);
+		// 等首次接续返回，避免把默认轮询期限内尚未启动误判为恢复失败。
+		const events = new EventEmitter();
+		const settled = once(events, "settled", { signal: AbortSignal.timeout(20_000) });
 		const recovery = createBacklogTaskStartReadinessRecovery({
 			resolveScope: async () => h.scope,
-			resume: (scope, record, assertStillOpen) =>
-				h.api.startTaskCardAgentSessionMovingItIntoInProgress(
+			resume: async (scope, record, assertStillOpen) => {
+				await h.api.startTaskCardAgentSessionMovingItIntoInProgress(
 					scope,
 					{
 						...record.acceptedStartRequest,
@@ -337,12 +342,18 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 					},
 					record.acceptedRequestOriginEvidence,
 					assertStillOpen,
-				),
-			warn: (message) => process.stderr.write(`${message}\n`),
+				);
+				events.emit("settled");
+			},
+			warn: (message) => events.emit("settled", message),
 		});
 		recovery.start();
 		try {
-			await expect.poll(() => h.launches.length).toBe(1);
+			const [warning] = await settled.catch((cause) => {
+				throw new Error(`等待旧启动请求接续超时，已启动 ${h.launches.length} 次`, { cause });
+			});
+			if (warning) throw new Error(warning);
+			expect(h.launches).toHaveLength(1);
 		} finally {
 			await recovery.close();
 		}
