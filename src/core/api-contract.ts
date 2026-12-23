@@ -9156,6 +9156,12 @@ export type RuntimeRequestExplorationThreadGraphMaintenanceResponse = z.infer<
 // 今日进展是运行时的只读统计投影；Done 数量不表示部署后验证通过。
 export const runtimeDailyWorkProgressMetricSchema = z.enum(["entered_validation", "entered_done", "human_prompt"]);
 export type RuntimeDailyWorkProgressMetric = z.infer<typeof runtimeDailyWorkProgressMetricSchema>;
+export const runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema = z
+	.number()
+	.int()
+	.min(0)
+	.max(8 * 60)
+	.multipleOf(30);
 export const runtimeDailyWorkProgressRequestSchema = z.object({
 	workspaceId: z.string().min(1).nullable(),
 	dateKey: z.iso.date(),
@@ -9170,6 +9176,10 @@ export const runtimeDailyWorkProgressRequestSchema = z.object({
 				return false;
 			}
 		}, "需要有效的 IANA 时区"),
+	/** 可选工作日日界线覆盖（由跨机聚合扇出传入，按聚合方切日点统计，不改动本机持久化设置）。 */
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema.optional(),
+	/** 是否纳入已配对对端实例的 token 用量汇总（仅本机「全部项目」范围生效；省略默认 true）。 */
+	includePeerInstances: z.boolean().optional(),
 });
 export type RuntimeDailyWorkProgressRequest = z.infer<typeof runtimeDailyWorkProgressRequestSchema>;
 export const runtimeDailyWorkProgressAchievementSchema = z.object({
@@ -9181,12 +9191,6 @@ export const runtimeDailyWorkProgressAchievementSchema = z.object({
 	threshold: z.number().positive().nullable(),
 });
 export type RuntimeDailyWorkProgressAchievement = z.infer<typeof runtimeDailyWorkProgressAchievementSchema>;
-export const runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema = z
-	.number()
-	.int()
-	.min(0)
-	.max(8 * 60)
-	.multipleOf(30);
 export const runtimeSetDailyWorkProgressWorkDayStartRequestSchema = z.object({
 	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
 });
@@ -9258,6 +9262,37 @@ export const runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema =
 export type RuntimeDailyWorkProgressTokenUsageProviderBreakdown = z.infer<
 	typeof runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema
 >;
+export const runtimeDailyWorkProgressTokenUsagePeerStatusSchema = z.enum([
+	"live",
+	"cached_offline",
+	"unavailable",
+	"unsupported",
+	"disabled",
+]);
+export type RuntimeDailyWorkProgressTokenUsagePeerStatus = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsagePeerStatusSchema
+>;
+export const runtimeDailyWorkProgressTokenUsagePeerEntrySchema = z.object({
+	persistentKanbanInstanceId: z.string(),
+	displayName: z.string(),
+	status: runtimeDailyWorkProgressTokenUsagePeerStatusSchema,
+	capturedAtEpochMs: z.number().nullable(),
+	priceSnapshotAsOfDate: z.string().nullable(),
+	reason: z.string().nullable(),
+});
+export type RuntimeDailyWorkProgressTokenUsagePeerEntry = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsagePeerEntrySchema
+>;
+export const runtimeDailyWorkProgressTokenUsagePeerAggregationSchema = z.object({
+	scope: z.enum(["all_devices", "local_only", "single_peer"]),
+	localInstanceDisplayName: z.string(),
+	/** 本机统计状态（区分本机 ready 与本机已关闭/不可用，避免顶栏设备计数与设备条误标本机参与）。 */
+	localStatus: z.enum(["ready", "disabled", "unavailable"]).optional(),
+	peers: z.array(runtimeDailyWorkProgressTokenUsagePeerEntrySchema),
+});
+export type RuntimeDailyWorkProgressTokenUsagePeerAggregation = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsagePeerAggregationSchema
+>;
 export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
 	status: z.enum(["ready", "disabled", "unavailable"]),
 	unavailableReason: z.string().nullable(),
@@ -9301,6 +9336,7 @@ export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
 	}),
 	unpricedModelIds: z.array(z.string()),
 	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
+	peerAggregation: runtimeDailyWorkProgressTokenUsagePeerAggregationSchema.optional(),
 });
 export type RuntimeDailyWorkProgressTokenUsageSummary = z.infer<typeof runtimeDailyWorkProgressTokenUsageSummarySchema>;
 

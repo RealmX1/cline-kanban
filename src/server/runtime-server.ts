@@ -156,13 +156,16 @@ import {
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
+import { getPeerKanbanInstanceConfigurationGeneration } from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
 import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
+import { createPeerKanbanInstanceDailyWorkProgressTokenUsageFanout } from "../peer-kanban-instance-access/peer-kanban-instance-daily-work-progress-token-usage-fanout";
 import {
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
 import { createPeerKanbanInstanceIngressTrpcClient } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import { getPeerKanbanInstanceLastReadTokenUsageStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-token-usage-store";
 import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import { createPeerKanbanInstanceTaskEstimatedCostFanout } from "../peer-kanban-instance-access/peer-kanban-instance-task-estimated-cost-fanout";
 import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
@@ -1972,9 +1975,47 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		getPeerConnectionGeneration: (peerId) =>
 			deps.runtimeStateHub.getPeerKanbanInstanceConnectionGeneration?.(peerId) ?? 0,
 	});
+	// 跨机每日 token 用量单跳扇出：仅服务本机请求（对端入口进来的请求只查本机服务，绝不二次转发）。
+	const peerLastReadTokenUsageStore = getPeerKanbanInstanceLastReadTokenUsageStore();
+	const dailyWorkProgressTokenUsageFanout = createPeerKanbanInstanceDailyWorkProgressTokenUsageFanout({
+		readLocalSummary: (request) => dailyWorkProgressStatisticsService.getTokenUsageSummary(request),
+		readLocalWorkDayStartMinuteOfDay: () => dailyWorkProgressStatisticsService.getWorkDayStartMinuteOfDay(),
+		peekLocalWorkDayStartMinuteOfDay: () => dailyWorkProgressStatisticsService.peekWorkDayStartMinuteOfDay(),
+		readLocalInstanceDisplayName: () => persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
+		isPeerKnownUnavailable: (peerId) => deps.runtimeStateHub.isPeerKanbanInstanceKnownUnavailable?.(peerId) ?? false,
+		getPeerConnectionGeneration: (peerId) =>
+			deps.runtimeStateHub.getPeerKanbanInstanceConnectionGeneration?.(peerId) ?? 0,
+		lastReadTokenUsageStore: peerLastReadTokenUsageStore,
+	});
+	let peerTokenUsageInvalidationRevision = 1;
+	const lastBroadcastedAccessRejectionConfigGenerationByPeerId = new Map<string, number>();
+	const notifyPeerTokenUsageChanged = (peerIds: readonly string[]) => {
+		for (const peerId of peerIds) {
+			dailyWorkProgressTokenUsageFanout.invalidatePeer(peerId);
+		}
+		deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(peerTokenUsageInvalidationRevision++, [
+			"token_usage",
+		]);
+	};
+	const unregisterPeerTokenUsageReachabilityObserver =
+		deps.runtimeStateHub.registerPeerKanbanInstanceReachabilityObserver?.((changedPeerIds) => {
+			notifyPeerTokenUsageChanged(changedPeerIds);
+		});
+	const stopObservingPeerTokenUsageAccessRejection = onPeerKanbanInstanceAccessTokenRejected((instanceId) => {
+		const configGeneration = getPeerKanbanInstanceConfigurationGeneration(instanceId);
+		dailyWorkProgressTokenUsageFanout.recordAccessTokenRejected(instanceId, configGeneration);
+		// 同一配置代次下的 401 仅向浏览器广播一次，避免与前端重拉形成「401 → 广播 → 重拉 → 401」自激循环。
+		if (lastBroadcastedAccessRejectionConfigGenerationByPeerId.get(instanceId) === configGeneration) {
+			return;
+		}
+		lastBroadcastedAccessRejectionConfigGenerationByPeerId.set(instanceId, configGeneration);
+		deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(peerTokenUsageInvalidationRevision++, [
+			"token_usage",
+		]);
+	});
 	const localCallerDailyWorkProgressStatisticsApi = {
 		getSummary: dailyWorkProgressStatisticsService.getSummary,
-		getTokenUsageSummary: dailyWorkProgressStatisticsService.getTokenUsageSummary,
+		getTokenUsageSummary: dailyWorkProgressTokenUsageFanout.getTokenUsageSummary,
 		getTaskEstimatedCostBatch: taskEstimatedCostFanout.getTaskEstimatedCostBatch,
 		getTaskEstimatedCostDetail: taskEstimatedCostFanout.getTaskEstimatedCostDetail,
 		claimCelebrations: dailyWorkProgressStatisticsService.claimCelebrations,
@@ -3731,6 +3772,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 								return result;
 							},
 							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
+							lastReadTokenUsageStore: peerLastReadTokenUsageStore,
 							taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 						},
 						{
@@ -3949,11 +3991,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			backlogTaskStartReadinessRecovery.close(),
 			stopTopicUpdates(),
 			stopObservingVisualizationAccess(),
+			stopObservingPeerTokenUsageAccessRejection(),
+			unregisterPeerTokenUsageReachabilityObserver?.(),
 			taskVisualizationArtifactApi.stop(),
 			Promise.resolve().then(() => fileExchangeApi.stop()),
 			taskLookupConversationApi.close(),
 			searchWorkspaceEvidence.close(),
 			dailyWorkProgressStatisticsService.close(),
+			peerLastReadTokenUsageStore.flush().catch(() => undefined),
 			crossDevicePeriodicRefreshService.close(),
 			dispatchedWorkMonitoringService.stop(),
 			cockpitBackfill.stop(),

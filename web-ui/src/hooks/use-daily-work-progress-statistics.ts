@@ -252,6 +252,7 @@ export function useDailyWorkProgressStatistics() {
 		request: { workspaceId, ...calendar },
 		workDayStartMinuteOfDay,
 		isExpanded,
+		refreshGeneration,
 	});
 	const collapse = useCallback(() => {
 		manualExpansionChangeGenerationRef.current += 1;

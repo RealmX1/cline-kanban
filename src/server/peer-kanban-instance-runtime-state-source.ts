@@ -42,6 +42,7 @@ import {
 	type PeerKanbanInstanceIngressRequestFailureKind,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 import { resolvePeerKanbanInstanceTransportSecurityMode } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-tls-transport";
+import type { PeerKanbanInstanceLastReadTokenUsageStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-token-usage-store";
 import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import {
 	keepOnlyProjectLevelFieldsOfPeerProjectSummary,
@@ -121,6 +122,7 @@ export interface PeerKanbanInstanceRuntimeStateSource {
 	setPeerUnreadHandoffTasksUpdatedListener?: (
 		listener: ((peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>) => void) | null,
 	) => void;
+	setPeerReachabilityChangedListener?: (listener: ((changedPeerIds: readonly string[]) => void) | null) => void;
 	getPeerUnreadHandoffTaskIdsByWorkspaceId?: () => Record<string, string[]>;
 	isPeerKnownUnavailable?: (persistentKanbanInstanceId: string) => boolean;
 	getPeerConnectionGeneration?: (persistentKanbanInstanceId: string) => number;
@@ -255,6 +257,7 @@ function resolvePeerIdFromPeerOrWorkspaceId(peerIdOrQualifiedWorkspaceId: string
 export function createPeerKanbanInstanceRuntimeStateSource(
 	options: {
 		lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore | null;
+		lastReadTokenUsageStore?: PeerKanbanInstanceLastReadTokenUsageStore | null;
 		taskConversationHistoryCacheStore?: TaskConversationHistoryCacheStore | null;
 		timing?: PeerKanbanInstanceRuntimeStateSourceTimingOptions;
 	} = {},
@@ -288,9 +291,11 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 	const enablePeerStateStreamWebSocket = options.timing?.enablePeerStateStreamWebSocket ?? true;
 
 	const lastReadWorkspaceBoardStore = options.lastReadWorkspaceBoardStore ?? null;
+	const lastReadTokenUsageStore = options.lastReadTokenUsageStore ?? null;
 	const taskConversationHistoryCacheStore = options.taskConversationHistoryCacheStore ?? null;
 	const forgetLastReadBoardsAfterAccessDenied = (peerId: string) => {
 		void lastReadWorkspaceBoardStore?.removeAllOfPeer(peerId).catch(() => undefined);
+		void lastReadTokenUsageStore?.removeAllOfPeer(peerId).catch(() => undefined);
 		void taskConversationHistoryCacheStore?.removeAllOfPeer(peerId).catch(() => undefined);
 	};
 
@@ -341,12 +346,46 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 	let peerUnreadHandoffTasksUpdatedListener:
 		| ((peerUnreadHandoffTaskIdsByWorkspaceId: Record<string, string[]>) => void)
 		| null = null;
+	let peerReachabilityChangedListener: ((changedPeerIds: readonly string[]) => void) | null = null;
 	const unreadHandoffTaskIdsByPeerId = new Map<string, Map<string, string[]>>();
 	const peerConnectionGenerationByPeerId = new Map<string, number>();
+	const lastEmittedPeerReachabilitySignatureByPeerId = new Map<string, string>();
 	let lastPeerUnreadHandoffFingerprint = "{}";
 
-	const bumpPeerConnectionGeneration = (peerId: string): void => {
+	const emitPeerReachabilityChangesIfNeeded = (): void => {
+		const nextSignatureByPeerId = new Map<string, string>();
+		for (const peerId of pairedPeerIdsInOrder) {
+			const catalog = catalogByPeerId.get(peerId);
+			const reachabilityStatus = catalog?.reachability.status ?? "pending";
+			const protocolCompatible = catalog?.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? "unknown";
+			const connectionGeneration = peerConnectionGenerationByPeerId.get(peerId) ?? 0;
+			nextSignatureByPeerId.set(peerId, `${reachabilityStatus}:${protocolCompatible}:${connectionGeneration}`);
+		}
+		const changedPeerIds: string[] = [];
+		for (const [peerId, nextSignature] of nextSignatureByPeerId) {
+			if (lastEmittedPeerReachabilitySignatureByPeerId.get(peerId) !== nextSignature) {
+				changedPeerIds.push(peerId);
+			}
+		}
+		for (const previousPeerId of lastEmittedPeerReachabilitySignatureByPeerId.keys()) {
+			if (!nextSignatureByPeerId.has(previousPeerId)) {
+				changedPeerIds.push(previousPeerId);
+			}
+		}
+		lastEmittedPeerReachabilitySignatureByPeerId.clear();
+		for (const [peerId, signature] of nextSignatureByPeerId) {
+			lastEmittedPeerReachabilitySignatureByPeerId.set(peerId, signature);
+		}
+		if (changedPeerIds.length > 0) {
+			peerReachabilityChangedListener?.(changedPeerIds);
+		}
+	};
+
+	const bumpPeerConnectionGeneration = (peerId: string, options: { emitImmediately?: boolean } = {}): void => {
 		peerConnectionGenerationByPeerId.set(peerId, (peerConnectionGenerationByPeerId.get(peerId) ?? 0) + 1);
+		if (options.emitImmediately) {
+			emitPeerReachabilityChangesIfNeeded();
+		}
 	};
 
 	const buildAggregatedPeerUnreadHandoffTaskIdsByWorkspaceId = (): Record<string, string[]> => {
@@ -488,6 +527,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 			return summaries;
 		});
 		publishLiveObservationsToRegistry();
+		emitPeerReachabilityChangesIfNeeded();
 		const fingerprint = fingerprintIgnoringReadTimes(projectSummaries);
 		const changed = fingerprint !== catalogsFingerprint;
 		catalogsFingerprint = fingerprint;
@@ -860,7 +900,6 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 	const streamClientManager: PeerKanbanInstanceStateStreamClientManager | null = enablePeerStateStreamWebSocket
 		? createPeerKanbanInstanceStateStreamClientManager({
 				onConnected: (peerId, advertisedAccess) => {
-					bumpPeerConnectionGeneration(peerId);
 					clearStreamDisconnectGraceTimer(peerId);
 					latestStreamDisconnectDiagnosisByPeerId.delete(peerId);
 					consecutiveTransientFailureCountByPeerId.delete(peerId);
@@ -870,6 +909,10 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 					const record = pairedPeerRecordByPeerId.get(peerId);
 					const effective = record ? resolveEffectiveEndpointOfPairedPeerRecord(record) : null;
 					if (existing) {
+						// 宽限期闪断重连时若目录仍为 reachable 不必重复推进连接代次；从不可达恢复时在写完目录后再由 recompute 统一发一次通知。
+						if (existing.reachability.status !== "reachable") {
+							bumpPeerConnectionGeneration(peerId);
+						}
 						catalogByPeerId.set(peerId, {
 							...existing,
 							reachability: {
@@ -887,6 +930,9 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 							owningInstanceAdvertisedAccess: advertisedAccess,
 						});
 						recomputeAndNotifyIfChanged();
+					} else {
+						// 尚无目录记录时只推一次连接代次，等紧随其后的首帧 peer_projects_updated 写入 reachable 目录并统一广播。
+						bumpPeerConnectionGeneration(peerId, { emitImmediately: true });
 					}
 				},
 				onProjectsUpdated: (peerId, projects, advertisedAccess) => {
@@ -1584,6 +1630,9 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		},
 		setPeerUnreadHandoffTasksUpdatedListener: (listener) => {
 			peerUnreadHandoffTasksUpdatedListener = listener;
+		},
+		setPeerReachabilityChangedListener: (listener) => {
+			peerReachabilityChangedListener = listener;
 		},
 		getPeerUnreadHandoffTaskIdsByWorkspaceId: () => buildAggregatedPeerUnreadHandoffTaskIdsByWorkspaceId(),
 		isPeerKnownUnavailable: (peerId) => {

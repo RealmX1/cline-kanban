@@ -34,9 +34,13 @@ async function resolveClaudeProjectDirectoryPathForWorkspace(
 ): Promise<string> {
 	// 注意用的是 encodeClaudeProjectDirectoryName（**保留**前导短横），不是那个会把前导短横去掉的
 	// encodedAgentProjectPath——用错编码会静默查不到、不报错也没结果。
+	// 未显式指定 homeDirectoryPath 时遵循 Claude CLI 的 CLAUDE_CONFIG_DIR 覆盖（与续跑预检口径一致）。
+	const claudeConfigDirectoryPath =
+		homeDirectoryPath !== undefined
+			? join(homeDirectoryPath, ".claude")
+			: process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude");
 	return join(
-		homeDirectoryPath ?? homedir(),
-		".claude",
+		claudeConfigDirectoryPath,
 		"projects",
 		encodeClaudeProjectDirectoryName(await resolveRealWorkspacePathForProjectDirectoryEncoding(workspacePath)),
 	);

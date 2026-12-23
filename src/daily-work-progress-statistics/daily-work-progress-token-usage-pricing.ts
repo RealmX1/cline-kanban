@@ -7,7 +7,7 @@
 // 价目按具体模型 id 记录，不收录 `opus`、`latest` 之类会随上游漂移的别名；未收录的模型照常统计 token，费用标为未定价。
 // 价格改动时更新快照与 asOfDate：费用在读取时计算，新价目对已有用量回溯生效。
 
-export const DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE = "2026-12-16";
+export const DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE = "2026-12-23";
 
 /** 一档价格，单位 USD / 百万 token。 */
 interface TokenPriceTier {
@@ -73,6 +73,7 @@ function anthropicFastTier(standard: TokenPriceTier, input: number, output: numb
 	};
 }
 
+const opus56 = tier(4, 5, 8, 0.2, 20);
 const opus55 = tier(4, 5, 8, 0.2, 20);
 const fable52 = tier(8, 10, 16, 0.2, 40);
 const fable51 = tier(10, 12.5, 20, 0.25, 50);
@@ -81,13 +82,15 @@ const opus5Family = tier(5, 6.25, 10, 0.5, 25);
 const sonnet4Family = tier(3, 3.75, 6, 0.3, 15);
 const opus41Family = tier(15, 18.75, 30, 1.5, 75);
 
-// 数值取自 https://platform.claude.com/docs/en/about-claude/pricing （2026-11-28 读取；页面未标注更新日期）。
+// 数值取自 https://platform.claude.com/docs/en/about-claude/pricing （2026-12-23 补充 claude-opus-5-6 / claude-sonnet-5-6；页面未标注更新日期）。
 const ANTHROPIC_PRICES: ProviderPriceSnapshot = {
 	providerId: "anthropic",
 	displayName: "Anthropic",
 	sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
 	longPromptThreshold: "over_100k",
 	modelsById: {
+		"claude-opus-5-6": { standard: opus56, fast: anthropicFastTier(opus56, 8, 40) },
+		"claude-sonnet-5-6": { standard: tier(2, 2.5, 4, 0.1, 10) },
 		"claude-opus-5-5": { standard: opus55, fast: anthropicFastTier(opus55, 8, 40) },
 		"claude-sonnet-5-5": { standard: tier(2, 2.5, 4, 0.1, 10) },
 		"claude-haiku-5-5": {

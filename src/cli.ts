@@ -442,6 +442,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		{
 			createRuntimeStateHub,
 			createPeerKanbanInstanceRuntimeStateSource,
+			getPeerKanbanInstanceLastReadTokenUsageStore,
 			getPeerKanbanInstanceLastReadWorkspaceBoardStore,
 			getTaskConversationHistoryCacheStore,
 		},
@@ -526,6 +527,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		workspaceRegistry,
 		peerKanbanInstanceRuntimeStateSource: createPeerKanbanInstanceRuntimeStateSource({
 			lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
+			lastReadTokenUsageStore: getPeerKanbanInstanceLastReadTokenUsageStore(),
 			taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 		}),
 	});
