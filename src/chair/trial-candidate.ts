@@ -32,6 +32,7 @@ import {
 } from "../workspace/task-commit-integration-provenance";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
 import type { TrialEvidenceScope } from "./trial-evidence";
+import { localTrialSources, trialDependency } from "./trial-start";
 
 const oid = z.string().regex(/^[a-f0-9]{40,64}$/u);
 export const candidateSchema = z
@@ -83,23 +84,10 @@ async function basis(target: TrialEvidenceScope) {
 	)
 		return null;
 	const deps = await loadTaskDecisionDependencies(storage);
-	const refs = deps.dependencies.filter(
-		(d) => isSameDependentTask(d.task, target) || d.decisionId === initial.decisionId,
-	);
-	const [ref] = refs;
-	if (
-		deps.skippedRecordCount ||
-		deps.quoteDependencies.some((d) => isSameDependentTask(d.task, target)) ||
-		refs.length !== 1 ||
-		!ref ||
-		ref.decisionId !== initial.decisionId ||
-		ref.version < initial.version ||
-		ref.task.workspaceId !== workspaceId ||
-		!isSameDependentTask(ref.task, target)
-	)
-		return null;
+	const ref = trialDependency(deps, target, initial, false);
+	if (!ref || ref.version < initial.version) return null;
 	const index = await loadUtteranceIndex(storage);
-	const ledger = await loadDecisionLedger(storage, index.utterances);
+	const ledger = await loadDecisionLedger(storage, localTrialSources(index.utterances, target.instanceId));
 	const reference = formatDecisionReference(ref);
 	const fact = answerDecisionReferenceStanding(ledger, reference);
 	if (

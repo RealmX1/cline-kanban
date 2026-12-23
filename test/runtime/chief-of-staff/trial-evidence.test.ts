@@ -9,6 +9,7 @@ import { LocalControl } from "../../../src/chair/local";
 import * as candidates from "../../../src/chair/trial-candidate";
 import { createTrialEvidence, type TrialEvidenceScope } from "../../../src/chair/trial-evidence";
 import { readLargeEvidenceLine } from "../../../src/chair/trial-evidence-native";
+import { trialPrompt } from "../../../src/chair/trial-start";
 import { runtimeBoardDataSchema, runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
 import * as deliveries from "../../../src/core/task-message-injection-ledger";
 import { createDispatchedWorkMonitoringStore } from "../../../src/dispatched-work-monitoring/monitoring-store";
@@ -471,8 +472,10 @@ it("既无候选亦无新回合时不随每次输出重查，完成下一回合�
 
 it("只认实际首启操作绑定的包装题面，活会话可先于快照，游标边界受损不继续", async () => {
 	const { target, thread, path, summary, snapshot } = await fixture();
-	const handed = `演示附件\n${prompt}`;
+	const expected = trialPrompt({ prompt, title: "样书" }, target.reference, "改成只检查日期。\n版次待定。");
+	const handed = `Attached reference images:\n1. /temporary/cover.png (cover.png)\n\nTask:\n${expected}`;
 	target.startId = randomUUID();
+	target.initialPromptSha256 = submittedPromptSha256(expected);
 	target.liveSummary = () => summary;
 	snapshot.sessions = {};
 	const launch = vi.mocked(vi.spyOn(readiness, "readBacklogTaskStartReadinessOperation"), {
@@ -481,7 +484,7 @@ it("只认实际首启操作绑定的包装题面，活会话可先于快照，�
 	});
 	const base = {
 		agentProcessLaunchMayHaveBegunAtEpochMs: created + 5,
-		initialPromptSha256: submittedPromptSha256(prompt),
+		initialPromptSha256: submittedPromptSha256(expected),
 		handedInitialPromptSha256: submittedPromptSha256(handed),
 	};
 	launch
@@ -506,10 +509,51 @@ it("只认实际首启操作绑定的包装题面，活会话可先于快照，�
 	expect(result.reports.filter((r) => r.includes("一轮"))).toHaveLength(1);
 });
 
+it.each(["bare", "no reference", "no body", "unverified wrapper"])(
+	"首发遗漏签发内容 %s，同文补发不能冒充首轮",
+	async (kind) => {
+		const { target, thread, path } = await fixture();
+		const body = "改成只检查日期。";
+		const expected = trialPrompt({ prompt, title: "样书" }, target.reference, body);
+		const submitted =
+			kind === "bare"
+				? prompt
+				: kind === "no reference"
+					? expected.replace(target.reference, "")
+					: kind === "no body"
+						? expected.replace(body, "")
+						: `说明\n${expected}`;
+		target.startId = randomUUID();
+		target.initialPromptSha256 = submittedPromptSha256(expected);
+		const read = vi.mocked(vi.spyOn(readiness, "readBacklogTaskStartReadinessOperation"), {
+			partial: true,
+			deep: true,
+		});
+		read.mockResolvedValue({
+			agentProcessLaunchMayHaveBegunAtEpochMs: created + 5,
+			acceptedRequestOriginEvidence: { verifiedChairOperation: target.startId },
+			initialPromptSha256: target.initialPromptSha256,
+			handedInitialPromptSha256: submittedPromptSha256(submitted),
+		});
+		await appendFile(path, turn(thread, "first", created + 10, submitted));
+		const signed = createTrialEvidence(target);
+		await signed.observe();
+		const bad = await signed.projection();
+		expect(bad.received).toBeUndefined();
+		expect(bad.reports.join(" ")).toContain("不符");
+		expect(bad.reports.join(" ")).not.toContain("一轮");
+		await appendFile(path, turn(thread, "later", created + 20, expected));
+		const restart = createTrialEvidence({ ...target, initialPromptSha256: undefined });
+		await restart.observe();
+		expect((await restart.projection()).received).toBeUndefined();
+		expect((await restart.projection()).candidate).toContain("未知");
+	},
+);
+
 it("未拉起后换首启号，旧账仍可独立读取；同号重签复用原账", async () => {
 	const { target, thread, path } = await fixture();
-	const a = { ...target, startId: randomUUID() };
-	const b = { ...target, startId: randomUUID() };
+	const a = { ...target, startId: randomUUID(), initialPromptSha256: submittedPromptSha256(prompt) };
+	const b = { ...target, startId: randomUUID(), initialPromptSha256: submittedPromptSha256(prompt) };
 	const read = vi.mocked(vi.spyOn(readiness, "readBacklogTaskStartReadinessOperation"), { partial: true, deep: true });
 	const original = { verifiedChairOperation: a.startId };
 	read.mockResolvedValueOnce({
@@ -672,4 +716,36 @@ it("旧回报只有提交意图时单独保留未知，不阻断后来收到的�
 	const view = await evidence.projection();
 	expect(view.reports[0]).toContain("未知");
 	expect(view.reports.filter((line) => line.includes("助理已收到"))).toHaveLength(2);
+});
+it("终端投递改口需原号、摘要、已确认投递及同线程的原生输入同时吻合", async () => {
+	const { thread, path, target } = await fixture();
+	const id = "user-intent-N-1234567890-1";
+	const body = "【改口通知 N-1234567890】\n新的要求";
+	const digest = sha256Hex(body);
+	const record = deliveries.createPendingTaskMessageInjectionRecord({
+		taskId: task.taskId,
+		idempotencyKey: id,
+		source: "chief_of_staff",
+		promptSha256: digest,
+		nowIso: new Date(created + 10).toISOString(),
+	});
+	record.attempt_id = task.taskId;
+	vi.spyOn(deliveries, "readTaskMessageInjectionLedger").mockResolvedValue([record]);
+	target.readDeliveries = async () => [{ deliveryId: id, status: "unknown", revisionDigest: digest }];
+	const proof = createTrialEvidence(target);
+	await appendFile(path, turn(thread, "initial", created + 3) + turn(thread, "early", created + 12, body));
+	await proof.observe();
+	expect((await proof.acknowledged()).size).toBe(0);
+	record.terminal_delivery_status = "delivered_and_submit_confirmed";
+	await appendFile(
+		path,
+		turn(thread, "altered", created + 20, body + "另加一句") + turn(randomUUID(), "foreign", created + 30, body),
+	);
+	await proof.observe();
+	expect((await proof.acknowledged()).size).toBe(0);
+	await appendFile(path, turn(thread, "accepted", created + 40, body));
+	await proof.observe();
+	expect(await proof.acknowledged()).toEqual(new Set([sha256Hex(id)]));
+	await proof.observe();
+	expect((await proof.projection()).reports.filter((s) => s.includes("收到跟进"))).toHaveLength(1);
 });

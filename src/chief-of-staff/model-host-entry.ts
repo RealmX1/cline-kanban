@@ -15,7 +15,7 @@ async function perform(id: string, request: ModelRequest, signal: AbortSignal) {
 		case "seed":
 			return (await driver.seed?.(signal)) ?? null;
 		case "interpret":
-			return interpretLocalInput(root, request.text, request.subject, signal, request.cancelled);
+			return interpretLocalInput(root, request.text, request.subject, signal, request.cancelled, request.context);
 		case "read":
 			return readReportTurn(root, request.threadId, request.text, signal);
 		case "turn":

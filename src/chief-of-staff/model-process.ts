@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { z } from "zod";
-import { privateDirectory, type Reading, safeForPreview } from "./board-port";
+import { privateDirectory, safeForPreview } from "./board-port";
 import { type ConversationDriver, DriverError } from "./conversation";
 import { inference, interpretationResult, type ModelRequest, modelResponse } from "./model-protocol";
 import { choice } from "./topics";
@@ -13,10 +13,11 @@ import { choice } from "./topics";
 export interface ModelProcess extends ConversationDriver {
 	interpret(
 		text: string,
-		subject: string,
+		subject: string | null,
 		signal: AbortSignal,
 		cancelled: string[],
-	): Promise<Reading | { kind: "continue" }>;
+		context: string,
+	): Promise<z.infer<typeof interpretationResult>>;
 	read(threadId: string, text: string, signal: AbortSignal): Promise<string | null>;
 	close(): Promise<void>;
 }
@@ -155,6 +156,7 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 	return {
 		close,
 		async choose(prompt, signal) {
+			if (!safeForPreview(prompt)) return;
 			const result = await ask({ kind: "choose", text: prompt }, signal);
 			return result === null ? undefined : choice.parse(result);
 		},
@@ -168,8 +170,11 @@ export async function launchModel(root: string, onDisconnect: () => void, entry?
 			if (!safeForPreview(input)) throw new DriverError("filtered", "输入不可转交");
 			return text.parse(await ask({ kind: "turn", text: input, threadId, forkFrom, opening }, signal, onStart));
 		},
-		async interpret(input, subject, signal, cancelled) {
-			return interpretationResult.parse(await ask({ kind: "interpret", text: input, subject, cancelled }, signal));
+		async interpret(input, subject, signal, cancelled, context) {
+			const data = { kind: "interpret" as const, text: input, subject, cancelled, context };
+			if (![input, subject ?? "", ...cancelled, context, JSON.stringify(data)].every(safeForPreview))
+				return { kind: "clarify" };
+			return interpretationResult.parse(await ask(data, signal));
 		},
 		async read(threadId, input, signal) {
 			return z

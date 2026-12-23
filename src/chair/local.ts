@@ -10,9 +10,11 @@ import {
 import { deliverLocalRoleReport } from "../state/managed-task-prompt-delivery-coordinator";
 import {
 	answerDecisionReferenceStanding,
+	decisionChangeRecordSchema,
 	formatDecisionReference,
 	loadDecisionLedger,
 	parseDecisionReference,
+	projectDecisionLedger,
 	proposeDecision,
 	reviseDecision,
 	withdrawDecision,
@@ -22,11 +24,14 @@ import { loadPendingItems } from "../user-intent-records/pending-items";
 import {
 	type RecordsStorage,
 	readJsonFileIfPresent,
+	readRecordLines,
 	recordsPaths,
 	writeJsonFileAtomic,
 } from "../user-intent-records/records-storage";
+import { buildMissingNotifications } from "../user-intent-records/revision-notifications";
 import { patrolDecisionRevisions } from "../user-intent-records/revision-patrol";
 import {
+	findPendingDecisionChanges,
 	hasTaskIdDeclaredAnyDependency,
 	isSameDependentTask,
 	loadTaskDecisionDependencies,
@@ -39,8 +44,9 @@ import {
 } from "../user-intent-records/tool-call-gate";
 import { loadUtteranceIndex, sha256Hex } from "../user-intent-records/utterance-index";
 import type { LocalPort, Reading } from "./protocol";
+import { localTrialSources, trialDependency } from "./trial-start";
 
-export const LOCAL_DELEGATION_SCHEMA_VERSION = 1;
+export const LOCAL_DELEGATION_SCHEMA_VERSION = 2;
 const key = z.string().min(1);
 const uuid = z.string().uuid();
 const at = z.number().int().nonnegative();
@@ -67,6 +73,7 @@ const input = z.object({
 	recorded: at.optional(),
 	checked: at.optional(),
 	notified: at.optional(),
+	awaitingInitialFor: uuid.optional(),
 	resolvedBy: uuid.optional(),
 	result: z.enum(["resolved", "pending", "clarify", "unrelated", "issued", "revised", "withdrawn"]),
 	reference: key.optional(),
@@ -100,7 +107,7 @@ const candidate = z.object({
 	reboundFrom: uuid.optional(),
 });
 const journal = z.object({
-	v: z.literal(LOCAL_DELEGATION_SCHEMA_VERSION),
+	v: z.union([z.literal(1), z.literal(LOCAL_DELEGATION_SCHEMA_VERSION)]),
 	instanceId: key,
 	inputs: z.array(input),
 	work: z.array(work),
@@ -162,12 +169,16 @@ export interface LocalAuthority {
 	readBack?: (delegation: string, request: string, source: string) => Promise<string | null>;
 	withGrant: <T>(action: () => Promise<T>) => Promise<T>;
 	ownerAvailable: () => Promise<boolean>;
+	initialReceived?: () => Promise<boolean>;
+	revisionAttempted?: (notificationId: string) => Promise<boolean>;
 	verifyTask: (id: string, task: Target) => Promise<boolean>;
 	verifyReporter: (task: Target, source: string, kind: z.infer<typeof receipt>["kind"]) => Promise<number | null>;
 	reject: (text: string) => boolean;
 }
 export class LocalControl implements LocalPort {
 	private readonly path: string;
+	private checkingInitial?: Promise<void>;
+	private recheckInitial = false;
 	constructor(
 		private readonly storage: RecordsStorage,
 		private readonly authority: LocalAuthority,
@@ -179,15 +190,24 @@ export class LocalControl implements LocalPort {
 	async read() {
 		const data = await readJsonFileIfPresent(this.path);
 		const s = journal.parse(
-			data ?? { v: 1, instanceId: this.authority.instanceId, inputs: [], work: [], candidates: [] },
+			data ?? {
+				v: LOCAL_DELEGATION_SCHEMA_VERSION,
+				instanceId: this.authority.instanceId,
+				inputs: [],
+				work: [],
+				candidates: [],
+			},
 		);
 		if (s.instanceId !== this.authority.instanceId) throw new Error("委托所属实例不符");
+		// 旧记录不证明仍欠一次首发。只恢复新版随改口一同保存的等待。
+		if (s.v === 1) for (const i of s.inputs) delete i.awaitingInitialFor;
 		return s;
 	}
 	private edit<T>(fn: (state: Journal) => Promise<T>, browser = false) {
 		return this.storage.withFileLock(this.path, async () => {
 			const save = async () => {
 				const state = await this.read();
+				state.v = LOCAL_DELEGATION_SCHEMA_VERSION;
 				const result = await fn(state);
 				await writeJsonFileAtomic(this.path, journal.parse(state));
 				return result;
@@ -251,7 +271,9 @@ export class LocalControl implements LocalPort {
 			if (this.trialRoot) {
 				// 只核对本人的收录意图，不把断管前未判定的输入重放成指令或改口。
 				for (const item of s.inputs) if (item.result === "pending" && item.expected) item.result = "clarify";
-				for (const w of s.work) if (w.notification) w.notification = "改口通知待查原回执";
+				for (const w of s.work)
+					if (w.notification && !s.inputs.some((i) => i.awaitingInitialFor === w.id))
+						w.notification = "改口通知待查原回执";
 			}
 		}, true);
 	}
@@ -304,9 +326,32 @@ export class LocalControl implements LocalPort {
 			s.inputs.push({ id, digest, received, expected, result: "pending" });
 		}, true);
 	}
+	/** 仅供所属端在核实原消息的错讨论标记及本次签发后调用。再次判读期间恢复待核实保护。 */
+	async reconsider(id: string, text: string, delegation: string) {
+		return this.edit(async (state) => {
+			const item = need(
+				state.inputs.find((i) => i.id === id),
+				"找不到原输入",
+			);
+			const work = byId(state, delegation);
+			if (
+				!this.trialRoot ||
+				item.result !== "unrelated" ||
+				!item.expected ||
+				item.digest !== sha256Hex(text) ||
+				parseDecisionReference(work.decision)?.decisionId !== parseDecisionReference(item.expected)?.decisionId ||
+				!(await this.authority.verifyTask(delegation, work.task))
+			)
+				throw new Error("不能重新处理这条输入");
+			await this.subject(item.expected);
+			item.result = "pending";
+			return item.expected;
+		});
+	}
 	async apply(id: string, text: string, reading: Reading, device: string, replyTo?: string) {
 		if (this.trialRoot && this.authority.instanceId !== device) throw new Error("本人输入所属实例不符");
 		const identified = Date.now();
+		let fresh = false;
 		const ref = await this.edit(async (state) => {
 			const item = need(
 				state.inputs.find((i) => i.id === id),
@@ -314,6 +359,7 @@ export class LocalControl implements LocalPort {
 			);
 			if (item.digest !== sha256Hex(text) || this.authority.reject(text)) throw new Error("输入不符");
 			if (item.result !== "pending" && item.result !== "clarify") return item.reference;
+			fresh = true;
 			item.identified = identified;
 			if (reading.kind === "unrelated" || reading.kind === "clarify") {
 				item.result = reading.kind;
@@ -328,7 +374,10 @@ export class LocalControl implements LocalPort {
 			);
 			if (index.unreadableLineCount || u.text !== text || !reading.quote.trim() || !u.text.includes(reading.quote))
 				throw new Error("无法核对整条键入及引文");
-			if (u.spans.length && reading.kind !== "revise") {
+			if (
+				(this.trialRoot && (u.kind !== "typed" || u.spans.length || reading.quote !== text)) ||
+				(u.spans.length && reading.kind !== "revise")
+			) {
 				item.result = "clarify";
 				return;
 			}
@@ -396,6 +445,13 @@ export class LocalControl implements LocalPort {
 							)
 								throw new Error("决定并非本次委托独有，暂停核对");
 							await revise();
+							if (this.authority.initialReceived) {
+								// 只记录本次新登记且没有派送过的改口。新版本取代旧等待，永不借重签重发。
+								for (const previous of state.inputs)
+									if (previous.awaitingInitialFor === target.id) delete previous.awaitingInitialFor;
+								item.awaitingInitialFor = target.id;
+								target.notification = "已登记变更，正在核实首条要求和通知状态";
+							}
 						},
 					);
 					settlePrior(state, item, false, replyTo);
@@ -404,23 +460,151 @@ export class LocalControl implements LocalPort {
 			item.recorded = Date.now();
 			return item.reference;
 		});
-		if (ref && !(this.trialRoot && reading.kind === "issue")) await this.patrol(id);
+		if (ref && !(this.trialRoot && reading.kind === "issue")) {
+			if (!this.authority.initialReceived) await this.patrol(id);
+			else if (fresh) await this.onInitialReceipt(true);
+		}
 		return ref;
 	}
-	async patrol(id?: string) {
-		const targets = (await this.read()).work.map((w) => w.task);
+	async onInitialReceipt(newChange = false) {
+		if (!this.trialRoot || !this.authority.initialReceived) return;
+		if (this.checkingInitial) {
+			// 观察可以共用一次读取。若此时又登记了改口，在本轮退出前重读最新的等待。
+			if (newChange) this.recheckInitial = true;
+			return this.checkingInitial;
+		}
+		this.checkingInitial = this.drainInitial();
+		return this.checkingInitial;
+	}
+	private async drainInitial() {
+		// 通知失败不改变已落盘的决定。保留等待，下一次观察先查原号，再判断有没有第一次发送的资格。
+		do {
+			this.recheckInitial = false;
+			await this.checkInitial().catch(() => undefined);
+		} while (this.recheckInitial);
+		this.checkingInitial = undefined;
+	}
+	private async checkInitial() {
+		const state = await this.read();
+		const waiting = [...state.inputs].reverse().find((i) => i.awaitingInitialFor);
+		if (
+			!waiting?.awaitingInitialFor ||
+			!waiting.reference ||
+			!waiting.expected ||
+			!(await this.authority.initialReceived?.()) ||
+			!this.authority.revisionAttempted
+		)
+			return;
+		const work = byId(state, waiting.awaitingInitialFor);
+		const ref = parseDecisionReference(waiting.reference);
+		const withdrawn = waiting.result === "withdrawn";
+		if (
+			!ref ||
+			(!withdrawn && waiting.result !== "revised") ||
+			parseDecisionReference(work.decision)?.decisionId !== ref.decisionId ||
+			!(await this.authority.verifyTask(work.id, work.task))
+		)
+			return;
+		const index = await loadUtteranceIndex(this.storage);
+		const sources = localTrialSources(index.utterances, this.authority.instanceId);
+		const original = sources.find(
+			(u) =>
+				u.agent === "browser" &&
+				u.messageId === `${sha256Hex(JSON.stringify([this.authority.instanceId, waiting.id]))}/1`,
+		);
+		if (
+			!original ||
+			original.spans.length ||
+			original.kind !== "typed" ||
+			sha256Hex(original.text) !== waiting.digest
+		)
+			return;
+		const changes = await readRecordLines(recordsPaths.decisionChanges(this.storage.rootDirectory));
+		const ledger = projectDecisionLedger(changes.records, sources);
+		const decision = ledger.decisions.find((d) => d.decisionId === ref.decisionId);
+		if (index.unreadableLineCount || changes.unreadableLineCount || ledger.skippedChangeRecordCount || !decision)
+			return;
+		const registered = changes.records.some((raw) => {
+			const entry = decisionChangeRecordSchema.parse(raw);
+			return (
+				entry.recordType !== "decision_confirmation" &&
+				!!entry.command &&
+				entry.decisionId === ref.decisionId &&
+				entry.command.operationId === waiting.id &&
+				entry.command.expected === waiting.expected &&
+				entry.command.sourceId === original.utteranceId &&
+				(entry.recordType === "decision_withdrawal" ? withdrawn : !withdrawn && entry.version === ref.version)
+			);
+		});
+		if (!registered) return;
+		const deps = await loadTaskDecisionDependencies(this.storage);
+		trialDependency(deps, work.task, ref, false);
+		const pending = findPendingDecisionChanges(ledger, deps.dependencies).filter(
+			(change) => isSameDependentTask(change.task, work.task) && change.task.workspaceId === work.task.workspaceId,
+		);
+		const notification = buildMissingNotifications(pending, [], this.storage.now())[0];
+		const retire = async (notice?: string) =>
+			this.edit(async (s) => {
+				const item = s.inputs.find((i) => i.id === waiting.id && i.awaitingInitialFor === work.id);
+				if (!item) return;
+				delete item.awaitingInitialFor;
+				if (notice) byId(s, work.id).notification = notice;
+			});
+		if (
+			!notification ||
+			decision.currentVersion !== ref.version ||
+			!!decision.withdrawal !== withdrawn ||
+			notification.changedTo !== (withdrawn ? "withdrawn" : waiting.reference)
+		)
+			return retire();
+		if (waiting.notified || (await this.authority.revisionAttempted(notification.notificationId)))
+			return retire("改口通知待查原回执");
+		const result = await this.patrol(waiting.id, { task: work.task, notificationId: notification.notificationId });
+		if (
+			result.changes.some(
+				(change) =>
+					change.notification?.notificationId === notification.notificationId &&
+					(change.notification.sendAttempts > 0 || change.notification.state === "read_in_recipient_session"),
+			)
+		)
+			await retire();
+	}
+	async patrol(id?: string, first?: { task: Target; notificationId: string }) {
+		const targets = first ? [first.task] : (await this.read()).work.map((w) => w.task);
+		const host = this.authority.host;
+		const restricted: UserIntentHostAccess = first
+			? {
+					...host,
+					sendProgramMessage: async (message) => {
+						if (
+							message.workspace.workspaceId !== first.task.workspaceId ||
+							message.taskId !== first.task.taskId ||
+							message.idempotencyKey !== `user-intent-${first.notificationId}-1`
+						)
+							throw new Error("变更通知已过期，已停止本次投递");
+						const sent = await host.sendProgramMessage(message);
+						// 尚未写投递意图就失去授权也会返回 unknown。不能让通用巡查据此记一次发送。
+						// 如果意图已经落盘，下一次会按同一通知号从所属端查到，仍然禁止重发。
+						if (sent.outcome === "unknown") throw new Error("改口通知还需核对原投递记录");
+						return sent;
+					},
+				}
+			: host;
 		const report = await this.authority.withGrant(() =>
 			patrolDecisionRevisions({
 				storage: this.storage,
-				host: this.authority.host,
+				host: restricted,
 				sendNotifications: true,
 				targets,
 			}),
 		);
 		await this.edit(async (s) => {
 			const item = s.inputs.find((i) => i.id === id);
+			if (first && !item?.awaitingInitialFor) return;
 			if (item && !report.problems.length) item.checked ??= Date.now();
 			for (const w of s.work) {
+				if (first && (w.task.workspaceId !== first.task.workspaceId || !isSameDependentTask(w.task, first.task)))
+					continue;
 				const matching = report.changes.filter(
 					(c) => isSameDependentTask(c.change.task, w.task) && c.change.task.workspaceId === w.task.workspaceId,
 				);

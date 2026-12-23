@@ -1,5 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { submittedPromptSha256 } from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 import { fingerprintBacklogTaskStartReadinessInput } from "../backlog-task-start-readiness/backlog-task-start-readiness-evidence";
 import { readBacklogTaskStartReadinessOperation } from "../backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../core/api-contract";
@@ -23,6 +24,7 @@ import { sha256Hex } from "../user-intent-records/utterance-index";
 import { type Credential, openDatabase, type RoleAuthority } from "./grant";
 import type { ChairRequest } from "./protocol";
 import { TrialDeliveries } from "./trial-owner-deliveries";
+import { assertDirectTrialStart, assertTrialHandedPrompt, trialPrompt } from "./trial-start";
 
 export interface TrialInstallation {
 	task: DependentTask;
@@ -102,6 +104,8 @@ export class TrialOwner {
 	readonly deliveries: TrialDeliveries;
 	private active: string | null = null;
 	private previousStart?: string;
+	private launch?: { operation: string; prompt: string };
+	private approved?: { initialPromptSha256?: string; initialReceived: () => Promise<boolean> };
 	private generation = 0;
 	private readonly scope: string;
 	constructor(
@@ -223,6 +227,7 @@ export class TrialOwner {
 				card.independentTaskCreationProvenance)
 		)
 			refuse("首启情况未核实，不能重复启动。");
+		if (!started) assertDirectTrialStart(card);
 		if (!started && !(await this.config.hostingReady())) refuse("需要先启用独立终端托管并确认可用。");
 		if (!started && binding && binding.fingerprint !== fingerprint) refuse("原卡内容或启动设置已变，请先结束试用。");
 		const title = card.title || "未命名任务";
@@ -231,12 +236,24 @@ export class TrialOwner {
 		return {
 			title,
 			prompt: card.prompt,
+			...(card.images?.length
+				? { imageNames: card.images.filter((image) => image.data.trim()).map((image) => image.name ?? "") }
+				: {}),
 			fingerprint: started ? binding.fingerprint : fingerprint,
 			started,
 			...(retryStart ? { retryStart: true as const } : {}),
 		};
 	}
-	async attach(proof: Credential, input: { delegationId: string; reference: string; fingerprint: string }) {
+	async attach(
+		proof: Credential,
+		input: {
+			delegationId: string;
+			reference: string;
+			fingerprint: string;
+			initialPromptSha256?: string;
+			initialReceived: () => Promise<boolean>;
+		},
+	) {
 		const generation = this.generation;
 		return this.config.serialize(async () => {
 			const preview = await this.preview();
@@ -277,6 +294,7 @@ export class TrialOwner {
 				),
 			);
 			this.active = proof.grant;
+			this.approved = { initialPromptSha256: input.initialPromptSha256, initialReceived: input.initialReceived };
 			return { started: preview.started };
 		});
 	}
@@ -296,8 +314,20 @@ export class TrialOwner {
 		)
 			refuse();
 	}
-	reserveStart(db: Journal, op: string) {
+	async hasReceived(grant: string) {
+		return this.isCurrent(grant) && !!(await this.approved?.initialReceived()) && this.isCurrent(grant);
+	}
+	prepareStart(card: RuntimeBoardCard, reference: string, content: string) {
+		assertDirectTrialStart(card);
+		const imageNames = card.images?.filter((image) => image.data.trim()).map((image) => image.name ?? "");
+		const prompt = trialPrompt({ ...card, imageNames }, reference, content);
+		if (this.approved?.initialPromptSha256 !== submittedPromptSha256(prompt))
+			refuse("要求与确认时不同，请重新核对。");
+		return prompt;
+	}
+	reserveStart(db: Journal, op: string, prompt: string) {
 		this.previousStart = this.binding(db)?.start_operation ?? undefined;
+		this.launch = { operation: op, prompt };
 		db.prepare("UPDATE trial_binding SET start_operation=? WHERE singleton=1").run(op);
 	}
 	assertStart(workspace: string, id: string, op?: string, card?: RuntimeBoardCard) {
@@ -317,16 +347,28 @@ export class TrialOwner {
 			trialSettings(card) !== b.fingerprint
 		)
 			refuse();
-		return { previousStart: this.previousStart };
+		assertDirectTrialStart(card);
+		if (!this.launch || this.launch.operation !== op) refuse();
+		const { prompt } = this.launch;
+		const count = card.images?.filter((image) => image.data.trim()).length ?? 0;
+		return {
+			previousStart: this.previousStart,
+			prompt,
+			checkHanded: (actual: string) => assertTrialHandedPrompt(actual, prompt, count),
+		};
 	}
 	async suspend() {
 		this.generation++;
 		this.active = null;
+		this.launch = undefined;
+		this.approved = undefined;
 		await this.deliveries.cancelQueued();
 	}
 	release() {
 		this.generation++;
 		this.active = null;
+		this.launch = undefined;
+		this.approved = undefined;
 		this.use((db) =>
 			db
 				.transaction(() => {
