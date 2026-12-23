@@ -152,30 +152,40 @@ export interface AgentSessionPtyHostDiagnostics extends z.infer<typeof agentSess
 export const agentSessionPtyHostDiagnosticsSchema: z.ZodType<AgentSessionPtyHostDiagnostics> =
 	agentSessionPtyHostDiagnosticsStructureSchema;
 
-export function macOSLoginSessionWarnings(report: AgentSessionPtyHostDiagnostics): string[] {
+// 部署可能在升级另一版本。仅取发出告警必需的证据，单个宿主缺字段不影响其他进程。
+const loginEvidence = z.object({ loginKeychain: z.string() }).optional().catch(undefined);
+export const macOSLoginSessionReportSchema = z.object({
+	runtimeProcessStatus: z.string().optional(),
+	macOSLoginSession: loginEvidence,
+	generations: z
+		.array(
+			z
+				.object({
+					readiness: z.string(),
+					hostStatus: z
+						.object({ hostProcessId: z.number().int().positive(), macOSLoginSession: loginEvidence })
+						.nullable(),
+				})
+				.catch({ readiness: "unknown", hostStatus: null }),
+		)
+		.catch([]),
+});
+
+// tmux 在桌面新建时同样可显示 Background。仅明确拒绝交互才有告警依据。
+export function macOSLoginSessionWarnings(report: z.infer<typeof macOSLoginSessionReportSchema>): string[] {
 	const warnings: string[] = [];
-	function check(label: string, session: AgentSessionPtyHostDiagnostics["macOSLoginSession"]) {
-		const issues: string[] = [];
-		if (!session) issues.push("未取得进程自身的登录会话诊断，钥匙串交互能力未知");
-		else {
-			if (session.manager === "Background") issues.push("处于 Background 后台会话");
-			if (session.manager === "other") issues.push("未处于 Aqua 图形会话");
-			if (session.manager === "unknown") issues.push("图形会话状态未知");
-			if (session.loginKeychain === "interaction_not_allowed") issues.push("登录钥匙串不允许交互");
-			if (session.loginKeychain === "unknown") issues.push("登录钥匙串交互能力未知");
-		}
-		if (issues.length) warnings.push(`${label} ${issues.join("，")}。`);
+	if (
+		report.runtimeProcessStatus === "running" &&
+		report.macOSLoginSession?.loginKeychain === "interaction_not_allowed"
+	)
+		warnings.push("运行时的登录钥匙串不允许交互。");
+	for (const { readiness, hostStatus } of report.generations) {
+		if (readiness === "ready" && hostStatus?.macOSLoginSession?.loginKeychain === "interaction_not_allowed")
+			warnings.push(`PTY 宿主 PID ${hostStatus.hostProcessId} 的登录钥匙串不允许交互。`);
 	}
-	if (report.runtimeProcessStatus !== "offline") check("运行时", report.macOSLoginSession);
-	for (const generation of report.generations) {
-		if (generation.readiness === "not_listening") continue;
-		const host = generation.hostStatus;
-		check(host ? `PTY 宿主 PID ${host.hostProcessId}` : "未响应的 PTY 宿主", host?.macOSLoginSession);
-	}
-	if (warnings.length) {
+	if (warnings.length)
 		warnings.push(
-			"gh 等依赖钥匙串的登录可能失败。请从图形桌面启动运行时，避免复用 SSH 创建的 tmux 服务。重启不会迁移已有 PTY 宿主，请等待旧会话自然结束并复查新宿主。",
+			"gh 等依赖钥匙串的登录可能失败。请在受影响的会话中核对登录状态。重启运行时会保留已有 PTY 宿主，请单独核对新旧宿主。",
 		);
-	}
 	return warnings;
 }

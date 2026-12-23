@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import * as loginSession from "../../../src/agent-session-pty-host/host-process/macos-login-session";
 import { getRuntimeFetch } from "../../../src/core/runtime-endpoint";
 import { taskCommandExecutionRecordSchema } from "../../../src/core/task-command-execution-contract";
 import { startPreparedLocalRedeployment } from "../../../src/deployment/local-redeployment-owned-execution";
@@ -29,10 +28,6 @@ import {
 } from "../../../src/task-command-execution/task-command-execution-supervisor";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
-vi.mock("../../../src/agent-session-pty-host/host-process/macos-login-session", async (importOriginal) => ({
-	...(await importOriginal<Record<string, unknown>>()),
-	readMacOSLoginSession: vi.fn(async () => ({ manager: "Aqua", loginKeychain: "settings_readable" })),
-}));
 vi.mock("../../../src/core/runtime-endpoint", () => ({ getRuntimeFetch: vi.fn() }));
 vi.mock("../../../src/deployment/local-redeployment-preparation", async (importOriginal) => ({
 	...(await importOriginal<Record<string, unknown>>()),
@@ -59,10 +54,7 @@ vi.mock("../../../src/task-command-execution/task-command-execution-supervisor",
 }));
 
 beforeEach(() => vi.resetAllMocks());
-afterEach(() => {
-	vi.unstubAllEnvs();
-	vi.restoreAllMocks();
-});
+afterEach(() => vi.unstubAllEnvs());
 
 async function prepareIsolatedRedeployment() {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
@@ -153,22 +145,6 @@ async function prepareIsolatedRedeployment() {
 }
 
 describe("冻结所属执行的在线登记、离线恢复与最后 Stop 门禁", () => {
-	it.each(["verified_online", "verified_offline"] as const)("后台会话在 %s 派发之前拒绝部署", async (state) => {
-		const context = await prepareIsolatedRedeployment();
-		if (state === "verified_online")
-			vi.mocked(observeLocalRedeploymentRuntimeBaseline).mockResolvedValue({
-				state,
-				runtimeBefore: { processId: 12345, processStartTimeText: "Fri Nov 13 12:00:00 2026" },
-			});
-		vi.mocked(loginSession.readMacOSLoginSession).mockResolvedValueOnce({
-			manager: "Background",
-			loginKeychain: "interaction_not_allowed",
-		});
-		await expect(startPreparedLocalRedeployment(context.directory)).rejects.toThrow("图形桌面");
-		expect(existsSync(join(context.directory, "online-registration-intent.json"))).toBe(false);
-		expect(launchOwnedCommandSupervisor).not.toHaveBeenCalled();
-	});
-
 	it("在线登记提交准备时冻结的完整 owner", async () => {
 		const context = await prepareIsolatedRedeployment();
 		vi.mocked(observeLocalRedeploymentRuntimeBaseline).mockResolvedValue({

@@ -167,7 +167,7 @@ export function registerDiagnosticsCommand(program: Command): void {
 					runtimePort: getKanbanRuntimePort(),
 				});
 			}
-			const warnings = process.platform === "darwin" ? macOSLoginSessionWarnings(report) : [];
+			const warnings = macOSLoginSessionWarnings(report);
 			process.stdout.write(
 				`${JSON.stringify(warnings.length ? { ...report, macOSLoginSessionWarnings: warnings } : report, null, 2)}\n`,
 			);

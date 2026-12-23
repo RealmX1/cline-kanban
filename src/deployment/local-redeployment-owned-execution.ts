@@ -5,10 +5,6 @@ import { join } from "node:path";
 import { z } from "zod";
 import packageJson from "../../package.json";
 import {
-	assertMacOSGraphicalSession,
-	readMacOSLoginSession,
-} from "../agent-session-pty-host/host-process/macos-login-session";
-import {
 	collectKanbanCliInvocationEnvironmentActorClaims,
 	encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
@@ -215,11 +211,9 @@ export async function startPreparedLocalRedeployment(directory: string) {
 			launchAttemptCount: number;
 			previousLaunchNonces?: string[];
 		} | null;
-		const baseline = await observeLocalRedeploymentRuntimeBaseline(
-			frozen,
-			undefined,
-			registered ? undefined : "before_launch",
-		);
+		const baseline = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, (message) => {
+			process.stderr.write(`[kanban] ${message}\n`);
+		});
 		if (registered && baseline.state === "verified_online") return registeredReceipt();
 		if (registered) {
 			const worker = await inspectOwnedCommandSupervisor(registered);
@@ -246,7 +240,6 @@ export async function startPreparedLocalRedeployment(directory: string) {
 				previousLaunchNonces: registered.previousLaunchNonces,
 			};
 		}
-		assertMacOSGraphicalSession(await readMacOSLoginSession());
 		const onlineRegistrationIntentPath = join(directory, "online-registration-intent.json");
 		if (!reference && frozen.owner && baseline.state === "verified_online") {
 			const url = new URL(

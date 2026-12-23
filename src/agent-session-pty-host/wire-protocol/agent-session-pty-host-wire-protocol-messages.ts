@@ -367,6 +367,7 @@ export type AgentSessionPtyHostHostToHostedSessionCliClientMessage =
 export interface QueryAgentSessionPtyHostReadOnlyStatusRequestMessage {
 	type: "query_agent_session_pty_host_readonly_status_request";
 	requestId: string;
+	includeMacOSLoginSession?: boolean;
 }
 
 export interface MacOSLoginSession {

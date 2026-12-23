@@ -1,9 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	assertHostedPtyLoginSession,
-	assertMacOSGraphicalSession,
-	readMacOSLoginSession,
-} from "../../../src/agent-session-pty-host/host-process/macos-login-session";
+import { readMacOSLoginSession } from "../../../src/agent-session-pty-host/host-process/macos-login-session";
 import {
 	type AgentSessionPtyHostDiagnostics,
 	agentSessionPtyHostReadOnlyHostStatusSchema,
@@ -45,53 +41,62 @@ describe("macOS 登录会话只读诊断", () => {
 			["show-keychain-info", expect.stringMatching(/\/Library\/Keychains\/login\.keychain-db$/u)],
 		]);
 		expect(execute.mock.calls[1][2]).toMatchObject({ timeout: 500, env: { LC_ALL: "C" } });
-		expect(() => assertMacOSGraphicalSession(status)).toThrow(/Background.*图形桌面.*tmux/u);
 	});
 
-	it("Aqua 不能抵消交互被拒，读取设置成功也不能抵消后台会话", async () => {
+	it("明确拒绝交互才告警，重新探测恢复后不再告警", async () => {
 		respond(null, "Aqua", "");
 		respond(new Error(), "", "OSStatus -25308");
-		expect(() => assertMacOSGraphicalSession({ manager: "Background", loginKeychain: "settings_readable" })).toThrow(
-			"Background",
-		);
-		const result = await readMacOSLoginSession();
-		expect(() => assertMacOSGraphicalSession(result)).toThrow("钥匙串不允许交互");
-		expect(assertHostedPtyLoginSession).toThrow("派生新 PTY");
+		const report = {
+			runtimeProcessStatus: "running" as const,
+			macOSLoginSession: await readMacOSLoginSession(),
+			generations: [],
+		};
+		expect(macOSLoginSessionWarnings(report)[0]).toContain("登录钥匙串不允许交互");
 		vi.spyOn(performance, "now").mockReturnValue(now + 3_000);
-		respond(null, "Aqua", "");
+		respond(null, "Background", "");
 		respond(null, "", "");
-		await readMacOSLoginSession();
-		expect(assertHostedPtyLoginSession).not.toThrow();
+		report.macOSLoginSession = await readMacOSLoginSession();
+		expect(report.macOSLoginSession).toEqual({ manager: "Background", loginKeychain: "settings_readable" });
+		expect(macOSLoginSessionWarnings(report)).toEqual([]);
 	});
 
-	it("超时、未知输出或钥匙串缺失不当作交互被拒，无法确认图形会话时阻止新启动", async () => {
+	it("超时、未知输出或钥匙串缺失不当作交互被拒", async () => {
 		execute.mockImplementationOnce(() => {
 			throw new Error("not found");
 		});
 		respond(new Error("timeout"), "", "private path");
 		const result = await readMacOSLoginSession();
 		expect(result).toEqual({ manager: "unknown", loginKeychain: "unknown" });
-		expect(() => assertMacOSGraphicalSession(result)).toThrow("未确认");
-		expect(() => assertMacOSGraphicalSession({ manager: "Aqua", loginKeychain: "unknown" })).not.toThrow();
 	});
 
-	it("图形会话能读取设置时放行，不回显命令输出", async () => {
+	it("按系统错误码识别本地化的拒绝消息，忽略路径中的数字", async () => {
+		respond(null, "Background", "");
+		respond(new Error(), "", "SecKeychainCopySettings: 不允许用户交互。");
+		respond(null, "", "Error: 0xFFFF9D24 -25308 不允许用户交互。");
+		expect((await readMacOSLoginSession())?.loginKeychain).toBe("interaction_not_allowed");
+		expect(execute.mock.calls[2].slice(0, 2)).toEqual(["/usr/bin/security", ["error", "-25308"]]);
+		vi.spyOn(performance, "now").mockReturnValue(now + 3000);
+		respond(null, "Aqua", "");
+		respond(new Error(), "", "SecKeychainCopySettings /test-25308/: 文件不存在。");
+		expect((await readMacOSLoginSession())?.loginKeychain).toBe("unknown");
+		expect(execute).toHaveBeenCalledTimes(5);
+	});
+
+	it("图形会话能读取设置时不回显命令输出", async () => {
 		respond(null, "Aqua\n", "");
 		respond(null, "", "private output");
 		const result = await readMacOSLoginSession();
 		expect(result).toEqual({ manager: "Aqua", loginKeychain: "settings_readable" });
-		expect(() => assertMacOSGraphicalSession(result)).not.toThrow();
 	});
 
 	it("其他平台不派生探测", async () => {
 		vi.stubGlobal("process", Object.create(process, { platform: { value: "linux" } }));
 		const result = await readMacOSLoginSession();
 		expect(result).toBeUndefined();
-		expect(() => assertMacOSGraphicalSession(result)).not.toThrow();
 		expect(execute).not.toHaveBeenCalled();
 	});
 
-	it("旧宿主和不可达宿主不能沿用运行时的正常状态，已消失的 socket 不告警", () => {
+	it("未知、旧版、不可达及已消失的宿主均不告警，会话类型不参与判断", () => {
 		const hostStatus = agentSessionPtyHostReadOnlyHostStatusSchema.parse({
 			hostProcessId: 42,
 			hostStartedAtEpochMs: 1,
@@ -110,18 +115,17 @@ describe("macOS 登录会话只读诊断", () => {
 				{ readiness: "not_listening", hostStatus: null },
 			],
 		} as AgentSessionPtyHostDiagnostics;
-		const warnings = macOSLoginSessionWarnings(report);
-		expect(warnings).toHaveLength(3);
-		expect(warnings[0]).toMatch(/PID 42.*未知/u);
-		expect(warnings[1]).toContain("未响应");
-		expect(macOSLoginSessionWarnings({ ...report, generations: [] })).toEqual([]);
-		expect(
-			macOSLoginSessionWarnings({
-				...report,
-				runtimeProcessStatus: "unknown",
-				macOSLoginSession: undefined,
-				generations: [],
-			})[0],
-		).toContain("未知");
+		expect(macOSLoginSessionWarnings(report)).toEqual([]);
+		for (const manager of ["Background", "Aqua", "other", "unknown"] as const) {
+			for (const loginKeychain of ["settings_readable", "unknown", "interaction_not_allowed"] as const) {
+				report.macOSLoginSession = { manager, loginKeychain };
+				hostStatus.macOSLoginSession = { manager, loginKeychain };
+				const warnings = macOSLoginSessionWarnings(report);
+				if (loginKeychain === "interaction_not_allowed") {
+					expect(warnings[0]).toContain("运行时的登录钥匙串不允许交互");
+					expect(warnings[1]).toContain("PTY 宿主 PID 42 的登录钥匙串不允许交互");
+				} else expect(warnings).toEqual([]);
+			}
+		}
 	});
 });

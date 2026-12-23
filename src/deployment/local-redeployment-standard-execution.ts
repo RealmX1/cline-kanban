@@ -1,16 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
-import { homedir } from "node:os";
+import { cp, lstat, mkdir, open, readdir, readFile, realpath, rename } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as waitForRuntimeReadiness } from "node:timers/promises";
 import { z } from "zod";
 import {
-	assertMacOSGraphicalSession,
-	readMacOSLoginSession,
-} from "../agent-session-pty-host/host-process/macos-login-session";
-import { macOSLoginSessionSchema } from "../core/agent-session-pty-host-diagnostics-contract";
+	macOSLoginSessionReportSchema,
+	macOSLoginSessionWarnings,
+} from "../core/agent-session-pty-host-diagnostics-contract";
 import {
 	type AuthorizedUnretainableHandoverSession,
 	authorizedUnretainableHandoverSessionSchema,
@@ -358,27 +356,10 @@ const usesBackgroundSourceValidation = (request: FrozenLocalRedeploymentRequest[
 	request.sourceValidationProfile === "fast_then_background";
 
 interface LocalRedeploymentRuntimeDiagnostic {
-	macOSLoginSession?: unknown;
 	runtimeProcessId: number;
 	runtimeProcessStartTimeText: string;
 	runtimeLoadedEntrypointSha256?: string;
 	runtimeIdentity: { runtimeHomeDirectoryPath: string; runtimePort: number };
-}
-
-// 历史实例没有会话诊断。只阻止依赖原 runner 的交接，不妨碍查询、取消或离线恢复。
-function assertMacOSDeploymentSession(value: unknown, owner: string): void {
-	const parsed = macOSLoginSessionSchema.safeParse(value);
-	if (!parsed.success)
-		throw new LocalRedeploymentIdentityMismatch(
-			`${owner}缺少 macOS 登录会话证据，无法确认 Aqua。请保留现有会话，在获准的维护窗口从图形桌面启动绑定服务。`,
-		);
-	if (parsed.data.manager === "unknown" && parsed.data.loginKeychain !== "interaction_not_allowed")
-		throw new Error(owner + " 图形会话探测暂不可用，等待恢复后重查");
-	try {
-		assertMacOSGraphicalSession(parsed.data);
-	} catch (error) {
-		throw new LocalRedeploymentIdentityMismatch(`${owner} ${String(error)}`);
-	}
 }
 
 function matchesDeploymentRuntimeTarget(
@@ -404,10 +385,14 @@ async function readSingleDeploymentRuntimeListener(port: number): Promise<number
 	}
 }
 
+function printLoginWarning(message: string) {
+	process.stderr.write(`[kanban] ${message}\n`);
+}
+
 export async function observeLocalRedeploymentRuntimeBaseline(
 	frozen: FrozenLocalRedeploymentRequest,
 	expectedLoadedEntrypointSha256?: string,
-	sessionCheck?: "before_launch",
+	warn?: (message: string) => void,
 ) {
 	const request = frozen.request;
 	try {
@@ -419,8 +404,6 @@ export async function observeLocalRedeploymentRuntimeBaseline(
 		const report = await readReport();
 		if (!matchesDeploymentRuntimeTarget(report, request.runtimeIdentity))
 			throw new Error("监听实例 home 或端口与冻结目标不匹配");
-		if (process.platform === "darwin" && sessionCheck)
-			assertMacOSDeploymentSession(report.macOSLoginSession, "监听实例");
 		if (
 			expectedLoadedEntrypointSha256 !== undefined &&
 			report.runtimeLoadedEntrypointSha256 !== expectedLoadedEntrypointSha256
@@ -458,6 +441,15 @@ export async function observeLocalRedeploymentRuntimeBaseline(
 			)
 				throw new Error("监听实例在旧诊断原生补证期间变化");
 		}
+		// 只报告已核对归属的实例。日志写入失败也不能影响监听归属或部署。
+		if (warn) {
+			try {
+				const parsed = macOSLoginSessionReportSchema.safeParse(report);
+				if (parsed.success) for (const warning of macOSLoginSessionWarnings(parsed.data)) warn(warning);
+			} catch {
+				// 诊断仅用于提示。
+			}
+		}
 		return localRedeploymentRuntimeBaselineSchema.parse({
 			state: "verified_online",
 			runtimeBefore: {
@@ -467,7 +459,6 @@ export async function observeLocalRedeploymentRuntimeBaseline(
 			},
 		});
 	} catch (error) {
-		if (error instanceof LocalRedeploymentIdentityMismatch) throw error;
 		let refused = false;
 		try {
 			await (await getRuntimeFetch())(
@@ -690,7 +681,12 @@ export async function runLocalRedeploymentStandardCommand(
 					KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: join(candidateCheckout(directory), "dist"),
 					KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY:
 						name === "production-build" ? join(candidateCheckout(directory), "web-ui", "dist") : undefined,
-					...boundRuntimeEnvironment(frozen),
+					KANBAN_3484_SERVICE_NODE_EXECUTABLE: frozen.request.deploymentNodeBinaryPath,
+					KANBAN_3484_SERVICE_REPOSITORY_DIRECTORY: frozen.request.sourceCheckoutPath,
+					KANBAN_3484_SERVICE_CLI_ENTRYPOINT: join(frozen.request.distributionDirectoryPath, "cli.js"),
+					KANBAN_3484_SERVICE_RUNTIME_PORT: String(frozen.request.runtimeIdentity.runtimePort),
+					KANBAN_RUNTIME_HOST: frozen.request.runtimeIdentity.runtimeHost,
+					KANBAN_RUNTIME_PORT: String(frozen.request.runtimeIdentity.runtimePort),
 				},
 			});
 			child.once("error", reject);
@@ -1396,80 +1392,7 @@ async function verifyCandidateRuntimeReadiness(
 		localRedeploymentSha256(await readFile(join(candidateCheckout(directory), "dist/cli.js")))
 	)
 		throw new Error("监听进程实际载入的入口与候选产物不一致");
-	await verifyMacOSRuntimeAndCurrentHost(frozen, evidence.runtimeProcessId);
 	return evidence;
-}
-
-export async function verifyMacOSRuntimeAndCurrentHost(
-	frozen: FrozenLocalRedeploymentRequest,
-	expectedProcessId: unknown,
-): Promise<void> {
-	if (process.platform === "darwin") {
-		const report = await queryLocalRedeploymentRuntime(frozen.request, "runtime.getAgentSessionPtyHostDiagnostics");
-		if (!isRecord(report) || !report.runtimeProcessId || report.runtimeProcessId !== expectedProcessId)
-			throw new Error("图形会话核验期间监听实例已变化");
-		assertMacOSDeploymentSession(report.macOSLoginSession, "新运行时");
-		if (report.newSessionHostingMode === "independent_host") {
-			const current: unknown =
-				Array.isArray(report.generations) &&
-				report.generations.find(
-					(entry: unknown) => isRecord(entry) && entry.socketPath === report.currentGenerationSocketPath,
-				);
-			const host = isRecord(current) && isRecord(current.hostStatus) ? current.hostStatus : null;
-			if (
-				!isRecord(current) ||
-				current.observationSource === "unavailable" ||
-				(current.observationSource === "own_controller_connection" && !host?.macOSLoginSession)
-			)
-				throw new Error("当前 PTY 宿主只读诊断暂不可用，等待恢复后重新核验图形会话");
-			assertMacOSDeploymentSession(host?.macOSLoginSession, "接收新会话的 PTY 宿主");
-		}
-	}
-}
-
-function boundRuntimeEnvironment(frozen: FrozenLocalRedeploymentRequest) {
-	return {
-		KANBAN_3484_SERVICE_NODE_EXECUTABLE: frozen.request.deploymentNodeBinaryPath,
-		KANBAN_3484_SERVICE_REPOSITORY_DIRECTORY: frozen.request.sourceCheckoutPath,
-		KANBAN_3484_SERVICE_CLI_ENTRYPOINT: join(frozen.request.distributionDirectoryPath, "cli.js"),
-		KANBAN_3484_SERVICE_RUNTIME_PORT: String(frozen.request.runtimeIdentity.runtimePort),
-		KANBAN_RUNTIME_HOST: frozen.request.runtimeIdentity.runtimeHost,
-		KANBAN_RUNTIME_PORT: String(frozen.request.runtimeIdentity.runtimePort),
-	};
-}
-
-// 桌面新建的 tmux 也可能落入 Background。服务应由 gui 域持有，不能作为部署监督器的后代运行。
-// 只注册本次图形会话的一次性任务。临时 plist 不写入登录启动目录，也不复制执行者环境。
-async function startBoundRunnerInAqua(directory: string, frozen: FrozenLocalRedeploymentRequest, label: string) {
-	const { request } = frozen;
-	const uid = process.getuid?.();
-	if (uid === undefined) throw new Error("无法确认图形会话所属用户");
-	const plist = join(directory, `${label}.plist`);
-	await writeLocalRedeploymentJson(plist, {
-		Label: label,
-		ProgramArguments: request.serviceLaunch.command,
-		WorkingDirectory: request.sourceCheckoutPath,
-		LimitLoadToSessionType: "Aqua",
-		RunAtLoad: true,
-		LaunchOnlyOnce: true,
-		EnvironmentVariables: {
-			...boundRuntimeEnvironment(frozen),
-			HOME: homedir(),
-			PATH: `${dirname(request.deploymentNodeBinaryPath)}:${process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin"}`,
-		},
-	});
-	try {
-		await executeLocalRedeploymentFile("/usr/bin/plutil", ["-convert", "xml1", plist], { timeout: 5000 });
-		await runLocalRedeploymentStandardCommand(
-			directory,
-			frozen,
-			"start-bound-service-in-aqua",
-			["/bin/launchctl", "bootstrap", `gui/${uid}`, plist],
-			request.sourceCheckoutPath,
-		);
-	} finally {
-		await rm(plist, { force: true });
-	}
 }
 
 export async function startBoundLocalRedeploymentService(
@@ -1482,19 +1405,17 @@ export async function startBoundLocalRedeploymentService(
 		frozen.serviceExecutableSha256
 	)
 		throw new Error("冻结服务启动入口内容变化");
-	const current = await observeLocalRedeploymentRuntimeBaseline(frozen);
+	const current = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, printLoginWarning);
 	if (current.state === "verified_online") return;
 	if (current.state !== "verified_offline") throw new Error("监听归属仍未知，禁止另起实例");
 	const session =
 		frozen.request.serviceLaunch.tmuxSessionName ?? `kanban-${frozen.request.runtimeIdentity.runtimePort}`;
 	let sessionExists = false;
-	if (process.platform !== "darwin") {
-		try {
-			await executeLocalRedeploymentFile("tmux", ["has-session", "-t", session]);
-			sessionExists = true;
-		} catch (error) {
-			if ((error as { code?: number }).code !== 1) throw error;
-		}
+	try {
+		await executeLocalRedeploymentFile("tmux", ["has-session", "-t", session]);
+		sessionExists = true;
+	} catch (error) {
+		if ((error as { code?: number }).code !== 1) throw error;
 	}
 	let hasLivingStartupPane = false;
 	if (sessionExists) {
@@ -1516,59 +1437,41 @@ export async function startBoundLocalRedeploymentService(
 	const attempts = ((await readLocalRedeploymentJson(intentPath)) ?? []) as Array<{
 		systemBootIdentity: string | null;
 		state: string;
-		launchAgentLabel?: string;
 	}>;
 	const systemBootIdentity = await readSystemBootIdentity();
-	const lastLabel = attempts.at(-1)?.launchAgentLabel;
-	let runnerLive = false;
-	if (process.platform === "darwin" && lastLabel) {
-		// list 不带参数时只返回 PID、退出状态和标签，不取包含环境变量的单项详情。
-		const { stdout } = await executeLocalRedeploymentFile("/bin/launchctl", ["list"], { timeout: 3000 });
-		runnerLive = stdout.split("\n").some((line) => {
-			const [pid, , label] = line.trim().split(/\s+/u);
-			return label === lastLabel && Number(pid) > 0;
-		});
-	}
-	if (!hasLivingStartupPane && !runnerLive) {
-		if (process.platform === "darwin") assertMacOSDeploymentSession(await readMacOSLoginSession(), "离线启动执行者");
+	if (!hasLivingStartupPane) {
 		if (attempts.filter((attempt) => attempt.systemBootIdentity === systemBootIdentity).length >= 2)
-			throw new LocalRedeploymentQualityFailure("本 boot 的两次服务启动均未成功；保留启动原件供 Agent 修复");
-		const attempt: (typeof attempts)[number] = { systemBootIdentity, state: "dispatch_intent_persisted" };
-		if (process.platform === "darwin") attempt.launchAgentLabel = `local.kanban.runtime.${randomUUID()}`;
-		attempts.push(attempt);
-		await writeLocalRedeploymentJson(intentPath, attempts);
-		if (attempt.launchAgentLabel) {
-			await startBoundRunnerInAqua(directory, frozen, attempt.launchAgentLabel);
-			attempt.state = "launch_agent_submitted";
-			await writeLocalRedeploymentJson(intentPath, attempts);
-		} else {
-			await runLocalRedeploymentStandardCommand(
-				directory,
-				frozen,
-				"start-bound-service-in-new-tmux-window",
-				[
-					"tmux",
-					...(sessionExists ? ["new-window", "-d", "-t", session] : ["new-session", "-d", "-s", session]),
-					"-n",
-					`redeploy-${frozen.request.executionId.slice(0, 8)}`,
-					"--",
-					...frozen.request.serviceLaunch.command,
-				],
-				frozen.request.sourceCheckoutPath,
+			throw new LocalRedeploymentQualityFailure(
+				"本 boot 的两次服务启动均未成功；保留原 pane 和启动原件供 Agent 修复",
 			);
-		}
+		attempts.push({ systemBootIdentity, state: "dispatch_intent_persisted" });
+		await writeLocalRedeploymentJson(intentPath, attempts);
+		await runLocalRedeploymentStandardCommand(
+			directory,
+			frozen,
+			"start-bound-service-in-new-tmux-window",
+			[
+				"tmux",
+				...(sessionExists ? ["new-window", "-d", "-t", session] : ["new-session", "-d", "-s", session]),
+				"-n",
+				`redeploy-${frozen.request.executionId.slice(0, 8)}`,
+				"--",
+				...frozen.request.serviceLaunch.command,
+			],
+			frozen.request.sourceCheckoutPath,
+		);
 	}
 	const readinessDeadlineAtEpochMs = Date.now() + 30_000;
 	while (Date.now() < readinessDeadlineAtEpochMs) {
 		assertLocalRedeploymentNotRevoked(directory);
-		if ((await observeLocalRedeploymentRuntimeBaseline(frozen)).state === "verified_online") return;
+		if (
+			(await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, printLoginWarning)).state ===
+			"verified_online"
+		)
+			return;
 		await waitForRuntimeReadiness(1_000);
 	}
-	throw new Error(
-		process.platform === "darwin"
-			? "GUI LaunchAgent 提交后绑定服务尚未就绪。请核实 runner 对工作目录的访问权限、运行环境和启动原件。"
-			: "绑定服务尚未就绪，保留启动原件",
-	);
+	throw new Error("绑定服务尚未就绪，保留原 tmux pane 与启动原件");
 }
 
 async function validateHistoricalSessionAdoption(
@@ -2000,8 +1903,6 @@ export async function executeStandardLocalRedeploymentStage(
 	)
 		throw new Error("标准动作与冻结 manifest 身份不一致");
 	assertLocalRedeploymentNotRevoked(directory);
-	if (process.platform === "darwin" && (stage === "build_publication" || stage === "runtime_restart"))
-		assertMacOSDeploymentSession(await readMacOSLoginSession(), "部署执行者");
 	const emergencyApplied =
 		stage === "build_publication" && (await emergencyPublicationAlreadyApplied(directory, frozen, manifest));
 	if (
@@ -2185,10 +2086,6 @@ export async function executeStandardLocalRedeploymentStage(
 			);
 		};
 		const assertPublicationAllowed = async () => {
-			if (process.platform === "darwin") {
-				const target = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, "before_launch");
-				if (target.state === "unknown") throw new Error("发布前无法确认监听实例的登录会话");
-			}
 			if (!(await publicationPredecessorIsCurrent(manifest)))
 				throw new LocalRedeploymentIdentityMismatch(publicationPredecessorChanged);
 			await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
@@ -2349,9 +2246,7 @@ export async function executeStandardLocalRedeploymentStage(
 				runtimeProcessStartTimeText?: string;
 				runtimeLoadedEntrypointSha256?: string;
 				acceptsPlannedHandoverRestartWithAuthorizedUnretainableSessions?: boolean;
-				macOSLoginSession?: unknown;
 			};
-			if (process.platform === "darwin") assertMacOSDeploymentSession(diagnostic.macOSLoginSession, "交接目标");
 			if (
 				diagnostic.runtimeProcessId !== current.runtimeBefore.processId ||
 				normalizeStart(diagnostic.runtimeProcessStartTimeText ?? "") !==
@@ -2475,7 +2370,10 @@ export async function executeStandardLocalRedeploymentStage(
 				}
 			}
 		}
-		const successor = await observeLocalRedeploymentRuntimeBaseline(frozen);
+		const successorWarnings: string[] = [];
+		const successor = await observeLocalRedeploymentRuntimeBaseline(frozen, undefined, (message) =>
+			successorWarnings.push(message),
+		);
 		if (successor.state === "verified_offline") {
 			if (!versioned && !(await verifyLocalDeploymentPublishedFiles(manifest)))
 				throw new LocalRedeploymentIdentityMismatch("现场分发目录与冻结候选不匹配，禁止启动");
@@ -2493,6 +2391,8 @@ export async function executeStandardLocalRedeploymentStage(
 			)
 		)
 			throw new Error("原 runtime 尚未交接，保留待证");
+		if (successor.state === "verified_online" && successor.runtimeBefore.processId === after.runtimeProcessId)
+			for (const message of successorWarnings) printLoginWarning(message);
 		await preserveLocalRedeploymentRuntimeRestartAcceptance(directory, manifest, after);
 	}
 	if (stage === "runtime_validation") {

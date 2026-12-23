@@ -230,10 +230,15 @@ export async function requestAgentSessionPtyHostToTerminateAllHostedSessionsIfNo
 export async function queryAgentSessionPtyHostReadOnlyStatus(input: {
 	agentSessionPtyHostSocketPath: string;
 	responseDeadlineMilliseconds?: number;
+	includeMacOSLoginSession?: boolean;
 }): Promise<AgentSessionPtyHostReadOnlyHostStatus | HostedSessionCliClientRequestFailure> {
 	const result = await sendOneHostedSessionCliClientRequest(
 		input.agentSessionPtyHostSocketPath,
-		(requestId) => ({ type: "query_agent_session_pty_host_readonly_status_request", requestId }),
+		(requestId) => ({
+			type: "query_agent_session_pty_host_readonly_status_request",
+			requestId,
+			includeMacOSLoginSession: input.includeMacOSLoginSession,
+		}),
 		input.responseDeadlineMilliseconds ?? 1_000,
 	);
 	if (result.kind !== "responded") return result;

@@ -24,10 +24,7 @@ import { runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
 import { taskCommandExecutionRecordSchema } from "../../src/core/task-command-execution-contract";
 import { enablePublicFirst, publicDestination } from "../../src/cross-device-sync/public-first";
 import { readLocalDeploymentTargetStageRecoveryBudget } from "../../src/deployment/local-deployment-target-stage-recovery-budget";
-import {
-	executeLocalRedeploymentFile,
-	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
-} from "../../src/deployment/local-redeployment-preparation";
+import { LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME } from "../../src/deployment/local-redeployment-preparation";
 import {
 	mainlineTrainStageNameSchema,
 	writeMainlineTrainRunRecord,
@@ -237,11 +234,9 @@ const blocked=beforeRestart&&data.fixtureContinuityBlocked; const blockingSessio
 import {createServer} from 'node:http'; import {execFileSync} from 'node:child_process'; import {readFileSync,appendFileSync,existsSync,unlinkSync,writeFileSync} from 'node:fs'; import {createHash} from 'node:crypto'; import {join} from 'node:path'; import {homedir} from 'node:os'; import {setTimeout} from 'node:timers/promises';
 const runtimeHome=join(homedir(),'.cline/kanban'); const args=process.argv.slice(2);
 if(args[0]==='serve') { const loaded=createHash('sha256').update(readFileSync(process.argv[1])).digest('hex'); const start=execFileSync('ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8',env:{...process.env,LC_ALL:'C'}}).trim();
-const macOSLoginSession=process.platform==='darwin'?{manager:execFileSync('/bin/launchctl',['managername'],{encoding:'utf8'}).trim(),loginKeychain:'unknown'}:undefined;
-if (macOSLoginSession) writeFileSync(join(runtimeHome,'fixture-graphical-launch'),String(!process.env.TMUX && macOSLoginSession.manager==='Aqua'));
 const server=createServer((request,response)=>{response.setHeader('content-type','application/json'); const procedure=request.url.split('?')[0].split('/').pop(); let data;
 if(procedure==='fixture-shutdown'&&request.method==='POST'){response.end(JSON.stringify({ok:true})); server.close(); server.closeAllConnections();return;}
-if(procedure==='runtime.getAgentSessionPtyHostDiagnostics') data={macOSLoginSession,runtimeIdentity:{runtimeHomeDirectoryPath:runtimeHome,runtimePort:Number(process.env.KANBAN_RUNTIME_PORT)},runtimeProcessId:process.pid,runtimeProcessStartTimeText:start,runtimeLoadedEntrypointSha256:loaded,enforcesAuthorizedUnretainableSessionHandoverBinding:true,acceptsPlannedHandoverRestartWithAuthorizedUnretainableSessions:true,fixtureContinuityBlocked:existsSync(join(runtimeHome,'fixture-blocking-session'))};
+if(procedure==='runtime.getAgentSessionPtyHostDiagnostics') data={runtimeIdentity:{runtimeHomeDirectoryPath:runtimeHome,runtimePort:Number(process.env.KANBAN_RUNTIME_PORT)},runtimeProcessId:process.pid,runtimeProcessStartTimeText:start,runtimeLoadedEntrypointSha256:loaded,enforcesAuthorizedUnretainableSessionHandoverBinding:true,acceptsPlannedHandoverRestartWithAuthorizedUnretainableSessions:true,fixtureContinuityBlocked:existsSync(join(runtimeHome,'fixture-blocking-session'))};
 else if(procedure==='notificationIntelligence.listArchive') data={entries:[],totalCount:0,nextBeforeSequence:null}; else if(procedure==='runtime.getConfig')data={detectedCommands:['node']}; else {response.setHeader('content-type','text/html');response.end('<html>隔离服务</html>');return;}response.end(JSON.stringify({result:{data}}));}).listen(Number(process.env.KANBAN_RUNTIME_PORT),'127.0.0.1');
 } else if(args[0]==='runtime'&&args[1]==='handover-restart') {
 if(args.includes('--allow-interrupting-agent-sessions-not-preserved-by-agent-session-pty-host')) throw new Error('隔离标准部署禁止退回布尔中断授权');
@@ -1311,13 +1306,9 @@ process.stdout.write(receipt);
 			const standardCommandOriginals = await readdir(join(executionDirectory, "standard-command-originals"));
 			expect(standardCommandOriginals.filter((name) => name.startsWith("production-build-"))).toHaveLength(1);
 			expect(standardCommandOriginals.filter((name) => name.startsWith("promote-bound-candidate-"))).toHaveLength(1);
-			const launches = standardCommandOriginals.filter((name) => name.startsWith("start-bound-service-in-"));
-			expect(launches).toHaveLength(1);
-			if (process.platform === "darwin") {
-				expect(launches[0]).toMatch(/^start-bound-service-in-aqua-/u);
-				expect(await readFile(join(runtimeHome, "fixture-graphical-launch"), "utf8")).toBe("true");
-				expect((await readdir(executionDirectory)).filter((name) => name.endsWith(".plist"))).toEqual([]);
-			} else expect(launches[0]).toMatch(/^start-bound-service-in-new-tmux-window-/u);
+			expect(
+				standardCommandOriginals.filter((name) => name.startsWith("start-bound-service-in-new-tmux-window-")),
+			).toHaveLength(1);
 			expect(
 				JSON.parse(await readFile(join(executionDirectory, "owned-command-business-result.json"), "utf8"))
 					.disposition,
@@ -1394,20 +1385,6 @@ process.stdout.write(receipt);
 					method: "POST",
 					signal: AbortSignal.timeout(1_000),
 				}).catch(() => undefined);
-			if (process.platform === "darwin") {
-				// 仅回收当前隔离夹具的临时任务。LaunchOnlyOnce 在进程退出后也可能已由系统清除。
-				const starts = await readFile(join(executionDirectory, "service-start-attempts.json"), "utf8")
-					.then(JSON.parse)
-					.catch(() => []);
-				for (const { launchAgentLabel } of starts) {
-					if (!/^local\.kanban\.runtime\.[0-9a-f-]{36}$/u.test(launchAgentLabel)) continue;
-					const target = `gui/${process.getuid?.()}/${launchAgentLabel}`;
-					await executeLocalRedeploymentFile("/bin/launchctl", ["bootout", target]).catch(async (error) => {
-						const { stdout } = await executeLocalRedeploymentFile("/bin/launchctl", ["list"]);
-						if (stdout.includes(launchAgentLabel)) throw error;
-					});
-				}
-			}
 			isolatedTestOwnedTmuxServer.cleanup();
 			await children.sigkillEveryStillRunningChildProcessAndWaitForExit();
 			if (listeningProcess)

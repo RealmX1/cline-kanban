@@ -14,10 +14,6 @@ import {
 import { createDeterministicHandoverUserIntentContextProvider } from "../agent-session-history/deterministic-handover-user-intent-context-provider";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
-import {
-	assertMacOSGraphicalSession,
-	readMacOSLoginSession,
-} from "../agent-session-pty-host/host-process/macos-login-session";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { allowChairTransport, type ChairInstallation, chairHeader, installChair } from "../chair/owner";
@@ -1684,7 +1680,6 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const requestPlannedHandoverRestartPreservingHostedAgentSessions = async (
 		input: RuntimePlannedHandoverRestartRequest,
 	): Promise<RuntimePlannedHandoverRestartResponse> => {
-		assertMacOSGraphicalSession(await readMacOSLoginSession());
 		const runtimeExitRequestHandler = requireRuntimeExitRequestHandler();
 		let currentProcessStartTimeText: string | null = null;
 		if (input.authorizedUnretainableSessionHandover) {

@@ -2404,19 +2404,23 @@ function RuntimeSettingsDialogForm({
 									return (
 										<>
 											<p className="m-0">当前实际模式：{modeLabels[status.newSessionHostingMode]}</p>
-											{status.macOSLoginSession?.manager === "Aqua" &&
-												status.macOSLoginSession.loginKeychain === "settings_readable" && (
-													<p className="m-0">运行时处于 Aqua 图形会话，登录钥匙串设置可读。</p>
-												)}
-											{(status.macOSLoginSession ||
-												status.generations.some(
-													(generation) => generation.hostStatus?.macOSLoginSession,
-												)) &&
-												macOSLoginSessionWarnings(status).map((warning, index) => (
-													<p key={index} className="mt-1 mb-0 text-status-orange">
-														{warning}
-													</p>
-												))}
+											{status.macOSLoginSession && (
+												<p className="m-0">运行时的 macOS 会话类型为 {status.macOSLoginSession.manager}</p>
+											)}
+											{status.generations.map(
+												({ socketPath, hostStatus }) =>
+													hostStatus?.macOSLoginSession && (
+														<p key={socketPath} className="m-0">
+															PTY 宿主 PID {hostStatus.hostProcessId} 的 macOS 会话类型为{" "}
+															{hostStatus.macOSLoginSession.manager}
+														</p>
+													),
+											)}
+											{macOSLoginSessionWarnings(status).map((warning) => (
+												<p key={warning} className="mt-1 mb-0 text-status-orange">
+													{warning}
+												</p>
+											))}
 											<p className="m-0">
 												启动偏好来源：
 												{status.startupDecision?.enablementPreferenceSource === "environment_override"

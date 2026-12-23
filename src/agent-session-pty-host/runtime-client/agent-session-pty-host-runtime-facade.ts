@@ -27,7 +27,6 @@ import type {
 	HostedTerminalPtySessionAdoptionCandidate,
 	TerminalPtyProcessHandle,
 } from "../../terminal/terminal-pty-process-handle";
-import { readMacOSLoginSession } from "../host-process/macos-login-session";
 import type {
 	AgentSessionPtyHostHostedSessionListing,
 	SpawnHostedSessionOutcome,
@@ -323,16 +322,14 @@ export class AgentSessionPtyHostRuntimeFacade {
 					await facade.reconcilePendingHostedSessionSpawnOwnershipFromOriginalHostEvidence();
 					if (options.newHostedSessionsEnabled !== false && !facade.isConnectedToCurrentGenerationHost())
 						await facade.recoverCurrentGenerationHostWithPersistentBudget();
-					const diagnostics = await facade.queryDiagnostics();
+					const diagnostics = await facade.queryDiagnostics({ includeMacOSLoginSession: false });
 					const fingerprint = JSON.stringify([
 						diagnostics.newSessionHostingMode,
-						await readMacOSLoginSession(),
 						diagnostics.generations.map((generation) => [
 							generation.socketPath,
 							generation.readiness,
 							generation.hostStatus?.hostProcessId,
 							generation.hostStatus?.controllerProcessId,
-							generation.hostStatus?.macOSLoginSession,
 						]),
 					]);
 					if (facade.lastObservedHostReadinessFingerprint !== fingerprint) {
@@ -1089,7 +1086,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 		);
 	}
 
-	async queryDiagnostics(): Promise<AgentSessionPtyHostDiagnostics> {
+	async queryDiagnostics({ includeMacOSLoginSession = true } = {}): Promise<AgentSessionPtyHostDiagnostics> {
 		const report = createAgentSessionPtyHostDiagnosticsReport({
 			runtimeIdentity: this.options.runtimeIdentity,
 			startupDecision: this.options.startupDecision ?? null,
@@ -1171,6 +1168,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 				const status = await queryAgentSessionPtyHostReadOnlyStatus({
 					agentSessionPtyHostSocketPath: socketPath,
 					responseDeadlineMilliseconds: readOnlyDeadlineMs,
+					includeMacOSLoginSession,
 				});
 				if ("hostProcessId" in status) {
 					if (

@@ -6,10 +6,6 @@ import { resolve } from "node:path";
 import { Command, Option } from "commander";
 import ora, { type Ora } from "ora";
 import packageJson from "../package.json" with { type: "json" };
-import {
-	assertMacOSGraphicalSession,
-	readMacOSLoginSession,
-} from "./agent-session-pty-host/host-process/macos-login-session";
 import { registerBackupCommand } from "./commands/backup";
 import { registerClaudeUsageMonitorCommand } from "./commands/claude-usage-monitor";
 import { registerCodexConversationStorageCommand } from "./commands/codex-conversation-storage";
@@ -772,9 +768,6 @@ async function runMainCommand(options: CliOptions, shouldAutoOpenBrowser: boolea
 	) {
 		return;
 	}
-
-	// SSH 客户端仍可访问已有实例。新服务必须在实际执行入口（含 tmux pane）自行确认。
-	assertMacOSGraphicalSession(await readMacOSLoginSession());
 
 	// Handle passcode generation for remote mode — deferred until after TLS
 	// validation so that an invalid --cert/--key fails before a passcode is

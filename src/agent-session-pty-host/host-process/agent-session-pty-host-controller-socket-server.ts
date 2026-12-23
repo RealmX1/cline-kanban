@@ -20,6 +20,7 @@ import {
 	type AgentSessionPtyHostHostToControllerMessage,
 	type AgentSessionPtyHostHostToHostedSessionCliClientMessage,
 	type ListHostedSessionsResponseMessage,
+	type MacOSLoginSession,
 	readWireControlMessageType,
 } from "../wire-protocol/agent-session-pty-host-wire-protocol-messages";
 import {
@@ -600,7 +601,7 @@ export class AgentSessionPtyHostControllerSocketServer {
 				return;
 			}
 			case "query_agent_session_pty_host_readonly_status_request": {
-				void readMacOSLoginSession().then((macOSLoginSession) => {
+				const sendStatus = (macOSLoginSession?: MacOSLoginSession) => {
 					respond({
 						type: "query_agent_session_pty_host_readonly_status_response",
 						requestId,
@@ -623,7 +624,11 @@ export class AgentSessionPtyHostControllerSocketServer {
 							outputEndByteOffset: listing.outputEndByteOffset,
 						})),
 					});
-				});
+				};
+				// 握手、恢复和派生前查重不依赖外部探测，也不占用它们的响应期限。
+				if ((message as Record<string, unknown>).includeMacOSLoginSession === true)
+					void readMacOSLoginSession().then(sendStatus);
+				else sendStatus();
 				return;
 			}
 

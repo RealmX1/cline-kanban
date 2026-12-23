@@ -280,6 +280,7 @@ describe.skipIf(process.platform === "win32")(
 				);
 				const diagnosticsBefore = await queryAgentSessionPtyHostReadOnlyStatus({
 					agentSessionPtyHostSocketPath: socketPath,
+					includeMacOSLoginSession: true,
 				});
 				const diagnosticsAfter = await queryAgentSessionPtyHostReadOnlyStatus({
 					agentSessionPtyHostSocketPath: socketPath,
@@ -296,6 +297,7 @@ describe.skipIf(process.platform === "win32")(
 					hostProcessInstanceId:
 						"hostProcessInstanceId" in diagnosticsBefore ? diagnosticsBefore.hostProcessInstanceId : null,
 				});
+				expect(diagnosticsAfter).not.toHaveProperty("macOSLoginSession");
 				expect(firstController.isClosed).toBe(false);
 				expect(firstControllerEvents.connectionCloseReasons).toEqual([]);
 

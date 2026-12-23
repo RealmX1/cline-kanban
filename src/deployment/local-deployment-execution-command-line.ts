@@ -86,7 +86,6 @@ import {
 	localRedeploymentStageCommandStatus,
 	observeStandardLocalRedeploymentRecoveryEvidence,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
-	verifyMacOSRuntimeAndCurrentHost,
 } from "./local-redeployment-standard-execution";
 import {
 	cleanupLocalRedeploymentPostSuccessCandidateNodeModules,
@@ -874,7 +873,6 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 									evidence.runtimeNativeIdentity,
 								).data,
 							}));
-					if (ok && frozen) await verifyMacOSRuntimeAndCurrentHost(frozen, evidence.runtimeProcessId);
 					if (ok && release && frozen)
 						await readVerifiedVersionedRuntime(frozen, release.candidate, evidence.runtimeProcessId);
 					if (ok && manifest.schemaVersion === 2)

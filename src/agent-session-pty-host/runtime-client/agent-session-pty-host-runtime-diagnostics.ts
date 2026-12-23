@@ -224,7 +224,10 @@ export async function queryAgentSessionPtyHostDiagnosticsWithoutRuntime(
 		runtimePtySessions: report.runtimePtySessions.map((session) => ({ ...session, ownership: "ownership_unknown" })),
 		generations: await Promise.all(
 			listAgentSessionPtyHostGenerationSocketPaths(identity).map(async (socketPath) => {
-				const status = await queryAgentSessionPtyHostReadOnlyStatus({ agentSessionPtyHostSocketPath: socketPath });
+				const status = await queryAgentSessionPtyHostReadOnlyStatus({
+					agentSessionPtyHostSocketPath: socketPath,
+					includeMacOSLoginSession: true,
+				});
 				return "hostProcessId" in status
 					? {
 							socketPath,

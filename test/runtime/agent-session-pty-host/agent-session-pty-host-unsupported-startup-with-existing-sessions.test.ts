@@ -1,10 +1,12 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as loginSession from "../../../src/agent-session-pty-host/host-process/macos-login-session";
 import {
 	createAgentSessionPtyHostDiagnosticsReport,
 	persistAgentSessionPtyHostDiagnostics,
 	queryAgentSessionPtyHostDiagnosticsWithoutRuntime,
+	queryCurrentRuntimeAgentSessionPtyHostDiagnostics,
 } from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import { startAgentSessionPtyHostRuntimeFacadeWhenEnabled } from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-startup";
 import * as generationDiscovery from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-socket-path-for-runtime-identity";
@@ -17,6 +19,31 @@ afterEach(() => {
 });
 
 describe.skipIf(process.platform === "win32")("不支持的启动方式保留既有 hosted 会话", () => {
+	it.each(["settings_readable", "interaction_not_allowed", "unknown"] as const)(
+		"Background 下的运行时照常启动，钥匙串状态 %s 仅明确拒绝时告警",
+		async (loginKeychain) => {
+			const directory = createTempDir("kanban-background-startup-");
+			try {
+				vi.stubEnv("HOME", directory.path);
+				const observed = { manager: "Background" as const, loginKeychain };
+				vi.spyOn(loginSession, "readMacOSLoginSession").mockResolvedValue(observed);
+				vi.spyOn(generationDiscovery, "listAgentSessionPtyHostGenerationSocketPaths").mockReturnValue([]);
+				const warn = vi.fn();
+				await expect(
+					startAgentSessionPtyHostRuntimeFacadeWhenEnabled({ runtimePortWasAutoSelected: true, warn }),
+				).resolves.toBeNull();
+				const report = await queryCurrentRuntimeAgentSessionPtyHostDiagnostics();
+				expect(report.runtimeProcessStatus).toBe("running");
+				expect(report.macOSLoginSession).toEqual(observed);
+				const warnings = warn.mock.calls.flat().filter((message) => message.includes("钥匙串"));
+				if (loginKeychain === "interaction_not_allowed") expect(warnings[0]).toContain("登录钥匙串不允许交互");
+				else expect(warnings).toEqual([]);
+			} finally {
+				directory.cleanup();
+			}
+		},
+	);
+
 	it("离线诊断不把旧快照或 CLI 所在的图形会话当作运行时状态", async () => {
 		const directory = createTempDir("kanban-offline-login-session-");
 		try {
