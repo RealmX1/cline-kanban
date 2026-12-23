@@ -4,11 +4,19 @@ import { join } from "node:path";
 import { redactSecrets } from "deterministic-session-context-core/core";
 import { openDatabase } from "../chair/grant";
 import { type RuntimeBoardData, runtimeBoardDataSchema, taskMessageDraftSaveRequestSchema } from "../core/api-contract";
-import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
+import {
+	isTaskLookupTextSafeForAgent,
+	scanOutboundWorkingAgentPromptForQuotaLeakage,
+} from "../core/quota-blind-prompt-egress-firewall";
+import { resolveSessionFacets } from "../core/session-activity";
 import { addTaskToColumn, updateTask } from "../core/task-board-mutations";
+import { TASK_CLOSURE_OUTCOME_LABELS } from "../core/task-closure-contract";
+import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { resolveTaskTitle } from "../core/task-title";
 import { LockedFileSystem } from "../fs/locked-file-system";
+import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { TaskMessageDraftStore } from "../state/task-message-draft-store";
+import { readRegisteredWorkspaceBoardAndSessionsReadOnly } from "../state/workspace-state";
 import {
 	BROWSER_UTTERANCE_SCHEMA_VERSION,
 	type BrowserRecord,
@@ -16,30 +24,49 @@ import {
 } from "../user-intent-records/browser-records";
 import {
 	answerCurrentDecision,
+	type DecisionQuote,
+	decisionChangeRecordSchema,
+	formatDecisionReference,
 	loadDecisionLedger,
 	parseDecisionReference,
+	projectDecisionLedger,
 	proposeDecision,
+	type VerifiedQuoteView,
 } from "../user-intent-records/decision-ledger";
-import { containsQuotaPercentage, talksAboutQuotaRemainingStatus } from "../user-intent-records/quota-status-talk";
+import {
+	containsQuotaPercentage,
+	containsQuotaStatusFragment,
+	talksAboutQuotaRemainingStatus,
+} from "../user-intent-records/quota-status-talk";
 import {
 	createRecordsStorage,
 	ensureRecordsRoot,
+	type RecordsStorage,
 	readJsonFileIfPresent,
+	readRecordLines,
+	recordsPaths,
 	writeJsonFileAtomic,
 } from "../user-intent-records/records-storage";
 import {
 	declareTaskUtteranceQuoteDependencies,
 	loadTaskDecisionDependencies,
 } from "../user-intent-records/task-decision-dependencies";
+import { readUtteranceCoverage } from "../user-intent-records/utterance-collector";
 import {
 	appendUtterances,
+	findUtteranceByReference,
+	isUtteranceWithheldFromOutput,
 	loadUtteranceIndex,
 	searchUtterances,
 	sha256Hex,
+	type UtteranceRecord,
+	userWrittenWholeText,
 } from "../user-intent-records/utterance-index";
 import type { CardPort, Exchange, Opening } from "./conversation";
 import { CHIEF_CONVERSATION_SCHEMA_VERSION, type Conversation, conversationSchema } from "./conversation";
 import type { Hosting } from "./hosting";
+import { type LookupInput, type LookupRecords, type LookupSource, querySource, when } from "./lookup";
+import { pickLookup } from "./lookup-catalog";
 import type { threadTransfer } from "./thread-transfer";
 import { ownership, type Reservation } from "./topics";
 
@@ -55,12 +82,35 @@ export function safeForPreview(text: string) {
 }
 
 export type { ChairReceipt, ChairRequest, LocalPort, Reading } from "../chair/protocol";
-export async function trialStorage(root: string, instanceId: string, intentRoot: string, readOnly: boolean) {
+export async function trialStorage(
+	root: string,
+	instanceId: string,
+	intentRoot: string,
+	readOnly: boolean,
+	additionalSources?: ReadonlyMap<string, LookupSource>,
+) {
 	if (!instanceId.trim() || !intentRoot.trim()) throw new Error("缺少原话归属");
+	const sources = new Map(additionalSources);
+	for (const id of sources.keys()) {
+		if (!id.trim() || id.trim() !== id || id === instanceId)
+			throw new Error("查询来源缺少明确的所属实例或与已有来源重复");
+	}
+	if (instanceId.trim() !== instanceId) throw new Error("原话所属实例不符");
 	const storage = createRecordsStorage(intentRoot);
 	const records = await conversationStorage(root, instanceId, false, intentRoot, readOnly);
+	sources.set(instanceId, (input) => readLookup(storage, instanceId, input));
 	return {
 		...records,
+		async lookup(input: LookupInput) {
+			if (!permitted([input.text, ...input.terms])) return "查询内容无法安全展示，请换用简短的业务关键词。";
+			const reply = await querySource(
+				sources,
+				input.instanceId === instanceId ? input : { ...input, pick: undefined },
+			);
+			return safeLookupReply(reply)
+				? reply
+				: "已查所选记录，结果无法完整安全展示。请缩小关键词范围或按决定编号查询。";
+		},
 		async current(reference: string) {
 			const ref = parseDecisionReference(reference);
 			if (!ref) return null;
@@ -167,6 +217,14 @@ async function conversationStorage(
 			});
 	}
 	const state = conversationSchema.parse(data ?? { v: CHIEF_CONVERSATION_SCHEMA_VERSION, cursor: 0, messages: [] });
+	for (const message of state.messages) {
+		if (message.pendingChange && !safeLookupReply(message.pendingChange.proposal)) {
+			delete message.pendingChange;
+			message.reply = "这条待确认内容暂不可展示，请核对原要求。";
+		}
+		if (message.lookup && message.reply && !safeLookupReply(message.reply))
+			message.reply = "这条查证结果暂不可展示，请重新查询";
+	}
 	const save = async (next: Conversation) => {
 		if (readOnly) throw new Error("只读模式");
 		await writeJsonFileAtomic(path, next);
@@ -205,7 +263,8 @@ async function conversationStorage(
 				: ledger.decisions.flatMap((d) => {
 						const current = answerCurrentDecision(ledger, d.decisionId)?.current;
 						if (!current || !safeForPreview(current.content)) return [];
-						const quote = current.quotes.find((q) => q.verified && !q.hidden && safeForPreview(q.quoteText));
+						const readable = current.quotes.filter((q) => q.verified && !q.hidden && safeForPreview(q.quoteText));
+						const quote = readable.find((q) => q.selectedOptions?.includes(current.content)) ?? readable[0];
 						return quote
 							? [
 									{
@@ -213,8 +272,11 @@ async function conversationStorage(
 										status: d.withdrawal ? "已撤回" : current.status,
 										content: current.content,
 										quote: quote.quoteText,
-										source: quote.sourceQuote,
-										date: current.recordedAt.slice(0, 10),
+										source: quote.sourceQuote.replace(
+											/^(.*? )(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?= )/u,
+											(_, device: string, time: string) => device + when(time),
+										),
+										date: when(current.recordedAt).slice(0, 10),
 									},
 								]
 							: [];
@@ -246,7 +308,22 @@ async function conversationStorage(
 }
 
 export interface BoardPort {
-	onRoute?: (message: Exchange, discussion: string, signal: AbortSignal) => Promise<string | undefined>;
+	choiceResults?: (messages: Exchange[]) => Promise<ReadonlyMap<string, string> | undefined>;
+	onRoute?: (
+		message: Exchange,
+		discussion: string,
+		signal: AbortSignal,
+	) => Promise<
+		| string
+		| {
+				outsideTrial?: { revision: string };
+				answer?: string;
+				lookup?: boolean;
+				mixedQuestion?: boolean;
+				pendingChange?: Exchange["pendingChange"];
+		  }
+		| undefined
+	>;
 	readOnly?: boolean;
 	recoverInputs?: (messages: Exchange[]) => Promise<void>;
 	reserveInput?: (message: Exchange) => Promise<void>;
@@ -545,3 +622,266 @@ export {
 
 export const localBoard = "本地看板";
 export const localDirectory = (root: string) => join(root, "targets", "0");
+
+/** 查询结果会保留在对话中。生成前逐项检查，输出和重读时再对整段复查。 */
+function safeMaterial(text: string) {
+	const check = (value: string) => isTaskLookupTextSafeForAgent(value) && safeForPreview(value);
+	if (!check(text)) return false;
+	// 先检查完整来源，再允许节选。分隔在多个词或字段里的信息也要识别。
+	const compact = text.replace(/\s+/gu, "");
+	return compact === text || check(compact);
+}
+/** 只略过网址主体，不吞掉查询参数、相邻的标点和本地路径。 */
+function hasLocalPath(text: string) {
+	const plain = text
+		.replace(/https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[\p{L}\p{N}._~+%/-]*)?[\p{Pe}\p{Pf}"']*/giu, " ")
+		.replace(/%2f/giu, "/")
+		.replace(/%5c/giu, "\\");
+	return (
+		/file:\/|[a-z]:[\\/]|\\\\|~\/|\/(?:Users|private|Volumes|Library|home|tmp|etc|var|opt|usr|Applications)(?:\/|$)/iu.test(
+			plain,
+		) ||
+		/[\p{Pe}\p{Pf}]\/[\p{L}\p{N}._-]+\//u.test(plain) ||
+		/(?:^|[^\p{L}\p{N}\p{Pe}\p{Pf}._-])\/(?!plan(?:$|[^\w./-])|review(?:$|[^\w./-]))[^\s/]/iu.test(plain)
+	);
+}
+export function safeLookupReply(text: string): boolean {
+	return text.length <= 24000 && !hasLocalPath(text) && safeMaterial(text);
+}
+
+function permitted(fields: string[], check = safeLookupReply) {
+	return fields.every(check) && (fields.length < 2 || (check(fields.join("\n")) && check(fields.join(""))));
+}
+
+async function readLookup(storage: RecordsStorage, instance: string, input: LookupInput) {
+	const checked = input.task
+		? `所选项目的本机看板快照${input.progress ? "和最近试用回报" : "，无可用的试用回报"}`
+		: "未指定项目，未查卡片";
+	const scope = `本机原话索引、决定全部版本与撤回记录。${checked}。未查其他项目的卡、其他机器、未收录会话和实际部署。记录可能尚未更新。`;
+	const records: LookupRecords = { instanceId: instance, scope, words: [], decisions: [], cards: [], gaps: new Set() };
+	const gaps = records.gaps;
+	const coverage = await readUtteranceCoverage(storage).catch(() => null);
+	const cockpit = input.cockpit;
+	if (
+		!coverage?.lastRun?.caughtUp ||
+		Object.values(coverage.sessions).some((s) => s?.status !== "collected" || s.needsRecheck)
+	)
+		gaps.add("部分会话尚未收录、需要复核或缺少收录进度。");
+	if (cockpit?.status !== "caught_up") gaps.add("驾驶舱记录尚未补齐或缺少补读进度。");
+	if (coverage?.lastRun?.finishedAt) records.coverage = coverage.lastRun.finishedAt;
+	if (cockpit && "checkedAt" in cockpit) records.cockpit = cockpit.checkedAt;
+	await readMemory(storage, instance, input, records).catch(() => {
+		records.words = [];
+		records.decisions = [];
+		gaps.add("本机原话或决定记录未读全，暂不引用。");
+	});
+	if (input.task)
+		await readCards(input, records).catch(() => {
+			records.cards = [];
+			gaps.add("所选项目的本机看板快照不可读，进展和交付结果未知。");
+		});
+	await pickLookup(input, records, (text) => !hasLocalPath(text) && safeMaterial(text), containsQuotaStatusFragment);
+	return records;
+}
+
+async function readMemory(storage: RecordsStorage, instance: string, input: LookupInput, records: LookupRecords) {
+	const index = await loadUtteranceIndex(storage);
+	const changes = await readRecordLines(recordsPaths.decisionChanges(storage.rootDirectory));
+	const ledger = projectDecisionLedger(changes.records, index.utterances);
+	if (index.unreadableLineCount || changes.unreadableLineCount || ledger.skippedChangeRecordCount)
+		throw new Error("记录不完整");
+	const sources = new Map<string, DecisionQuote[]>();
+	const hidden = new Set<string>();
+	const citedByDecision = new Set<string>();
+	for (const raw of changes.records) {
+		const r = decisionChangeRecordSchema.parse(raw);
+		const quotes = r.recordType === "decision_version" ? r.quotes : [r.quote];
+		for (const q of quotes) {
+			if (q.source === "utterance_index") {
+				const u = findUtteranceByReference(index.utterances, q.utteranceId);
+				if (u) {
+					citedByDecision.add(u.utteranceId);
+					if (q.hidden) hidden.add(u.utteranceId);
+				}
+			}
+		}
+		if (r.recordType === "decision_withdrawal") sources.set(r.decisionId, quotes);
+		if (r.recordType === "decision_version") sources.set(formatDecisionReference(r), quotes);
+	}
+	const own = `${sha256Hex(JSON.stringify([instance, input.inputId]))}/1`;
+	const earlierQuestions = new Set(input.queryInputIds?.map((id) => `${sha256Hex(JSON.stringify([instance, id]))}/1`));
+	const filtered = "有些来源不可核实、内容受限或过长，未展示。";
+	const checks = new Map<string, boolean>();
+	// 目录与查回原文共用这次快照。完整来源必须先过过滤，不能先节选再检查。
+	function usable(u: UtteranceRecord) {
+		const prior = checks.get(u.utteranceId);
+		if (prior !== undefined) return prior;
+		const q = u.question;
+		const fields = q ? [q.header ?? "", q.text, ...q.options, ...q.selected, q.note ?? "", u.text] : [u.text];
+		const ok =
+			!hidden.has(u.utteranceId) &&
+			fields.reduce((size, s) => size + s.length, 0) <= 128000 &&
+			!isUtteranceWithheldFromOutput(u) &&
+			permitted(fields, safeMaterial);
+		checks.set(u.utteranceId, ok);
+		return ok;
+	}
+	for (const u of index.utterances) {
+		// 本轮输入不作为历史原话命中。已由决定账本逐字核验的引文仍能单独取证。
+		if (
+			u.agent === "browser" &&
+			(u.messageId === own || (earlierQuestions.has(u.messageId) && !citedByDecision.has(u.utteranceId)))
+		)
+			continue;
+		const whole = userWrittenWholeText(u);
+		if (!whole) continue;
+		const question = u.question;
+		if (
+			!usable(u) ||
+			(whole !== u.text && !safeMaterial(whole)) ||
+			[whole, question?.text ?? "", ...(question?.selected ?? []), ...(question?.options ?? [])].some(hasLocalPath)
+		) {
+			records.gaps.add(filtered);
+			continue;
+		}
+		const source = u.kanbanTask;
+		const task =
+			source && permitted([instance, source.workspaceId, source.taskId])
+				? {
+						instanceId: instance,
+						workspaceId: source.workspaceId,
+						taskId: source.taskId,
+						taskCreatedAt: source.taskCreatedAt,
+					}
+				: undefined;
+		records.words.push({
+			text: whole,
+			at: u.utteredAt,
+			question: question?.text,
+			selected: question?.selected,
+			options: question?.options,
+			task,
+			composed: u.spans.some((s) => s.kind === "pasted_or_composed"),
+		});
+	}
+	function verified(key: string, q: VerifiedQuoteView, i: number) {
+		const ref = sources.get(key)?.[i];
+		if (!q.verified || q.hidden || ref?.source !== "utterance_index" || !q.quoteText) return null;
+		const u = findUtteranceByReference(index.utterances, ref.utteranceId);
+		if (!u || !usable(u)) return null;
+		if (hasLocalPath(q.quoteText) || !safeMaterial(q.quoteText)) return null;
+		return { text: q.quoteText, at: u.utteredAt, selected: q.selectedOptions ?? undefined };
+	}
+	const changed = (d: (typeof ledger.decisions)[number]) =>
+		d.withdrawal?.recordedAt ?? d.versions.at(-1)?.recordedAt ?? "";
+	for (const d of ledger.decisions.sort((a, b) => (Date.parse(changed(b)) || 0) - (Date.parse(changed(a)) || 0))) {
+		const versions = d.versions.map((v) => {
+			const quotes = v.quotes.map((q, i) => verified(v.reference, q, i)).filter((q) => q !== null);
+			if (
+				quotes.length !== v.quotes.length ||
+				v.content.length > 128000 ||
+				hasLocalPath(v.content) ||
+				!permitted([v.content, ...quotes.map((q) => q.text)], safeMaterial)
+			) {
+				records.gaps.add(filtered);
+				return { reference: v.reference, status: v.status, quotes: [] };
+			}
+			return {
+				reference: v.reference,
+				status: v.status,
+				strength: v.strength,
+				content: v.content,
+				quotes,
+			};
+		});
+		records.decisions.push({
+			id: d.decisionId,
+			versions,
+			withdrawal: d.withdrawal ? verified(d.decisionId, d.withdrawal.quote, 0) : undefined,
+		});
+	}
+}
+
+const stages = { backlog: "待办", in_progress: "进行中", review: "待审核", validation: "待验证", trash: "已结案" };
+async function readCards(input: LookupInput, records: LookupRecords) {
+	const { task } = input;
+	if (!task || !/^[a-z0-9-]{1,128}$/u.test(task.workspaceId)) throw new Error("无法确认本机项目");
+	const { board, sessions } = await readRegisteredWorkspaceBoardAndSessionsReadOnly(
+		getRuntimeHomePath(),
+		task.workspaceId,
+	);
+	if (!board) throw new Error("缺少快照");
+	for (const column of board.columns)
+		for (const card of column.cards) {
+			const selected = task.taskId === card.id;
+			if (card.taskPeerInstanceOwnershipTransfer || (selected && card.createdAt !== task.taskCreatedAt)) continue;
+			const id = resolveMainTaskConversationSessionId(card);
+			const summary = sessions[id];
+			const latest = summary?.agentWorkProgressEntries?.at(-1);
+			// 题面和进展只用于拦截受限信息，不输出正文，也不解析其中的路径。
+			if (
+				card.title.length > 150 ||
+				!safeLookupReply(card.title) ||
+				!permitted(
+					[
+						card.title,
+						latest?.progressText ?? "",
+						card.prompt,
+						card.taskDescription ?? "",
+						task.workspaceId,
+						card.id,
+					],
+					safeMaterial,
+				)
+			) {
+				records.gaps.add("有些卡片内容受限或过长，未展示。");
+				continue;
+			}
+			let session: string | undefined;
+			if (
+				summary &&
+				summary.taskId === id &&
+				summary.startedAt != null &&
+				summary.startedAt >= card.createdAt &&
+				summary.updatedAt >= summary.startedAt &&
+				summary.updatedAt <= Date.now()
+			) {
+				const { turnOwner, liveness } = resolveSessionFacets(summary);
+				session =
+					liveness === "failed"
+						? "主会话失败"
+						: liveness === "interrupted"
+							? "主会话中断"
+							: turnOwner === "agent"
+								? "主会话由执行方处理"
+								: turnOwner === "user"
+									? "主会话已交给用户"
+									: "主会话空闲";
+			}
+			const closed = card.taskClosureSummary;
+			const closure =
+				column.id === "trash" &&
+				closed?.isCurrentlyClosed &&
+				closed.eventKind !== "reopened" &&
+				closed.taskIdentity.workspaceId === task.workspaceId &&
+				closed.taskIdentity.taskId === card.id &&
+				closed.taskIdentity.taskIncarnationCreatedAtEpochMs === card.createdAt &&
+				closed.recordedAtEpochMs >= card.createdAt &&
+				closed.recordedAtEpochMs <= Date.now()
+					? TASK_CLOSURE_OUTCOME_LABELS[closed.details.outcome]
+					: undefined;
+			records.cards.push({
+				instanceId: records.instanceId,
+				workspaceId: task.workspaceId,
+				taskId: card.id,
+				title: card.title,
+				selected,
+				column: stages[column.id] + (card.taskShelvingState?.isShelved ? "（已搁置）" : ""),
+				taskCreatedAt: card.createdAt,
+				updated: card.updatedAt,
+				session,
+				closure,
+			});
+		}
+	if (!records.cards.some((c) => c.selected)) records.gaps.add("未能核实原试用卡，进展和交付结果未知。");
+}

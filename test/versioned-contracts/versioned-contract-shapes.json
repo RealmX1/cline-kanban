@@ -12,9 +12,8 @@
 		"shapeSha256": "762d4ccd7e41ad8f3a52d121a1d5e48085f408aad582139ada893c13eedf7456"
 	},
 	"src/chair/local.ts#LOCAL_DELEGATION_SCHEMA_VERSION": {
-		"version": 1,
-		"shapeSha256": "e7550293a1011c134eb8f73182564101e9b2c34ad3d06c05dda24dc44bfe83b2",
-		"compatibleChangeReason": "未发布的隔离演练库，冻结全体卡的版本以核对重新绑定。"
+		"version": 3,
+		"shapeSha256": "2d21ab00f1975a930b8588cb0c6a660e025c163d66eab934a495042cb1e506c5"
 	},
 	"src/chair/protocol.ts#CHAIR_SCHEMA_VERSION": {
 		"version": 2,
@@ -30,8 +29,8 @@
 		"shapeSha256": "bd75b0055b0a46c66744ce8b25a2f3e15d36ea8f24eaf9198db25c4394ac3d9c"
 	},
 	"src/chief-of-staff/conversation.ts#CHIEF_CONVERSATION_SCHEMA_VERSION": {
-		"version": 3,
-		"shapeSha256": "57c8c3c2b0f6436931736aec3b0a08fa8f18b24f863bb685959c51c7309f1401"
+		"version": 5,
+		"shapeSha256": "92f64a0086ff6011ae8a9b9149842fe77c4bcfc9c1921dc20a07e45cb501b983"
 	},
 	"src/core/packaged-browser-acceptance-receipt-contract.ts#PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,

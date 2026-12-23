@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TRPCError } from "@trpc/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LocalControl } from "../../../src/chair/local";
 import { installChair } from "../../../src/chair/owner";
@@ -14,9 +15,14 @@ import { readOrCreatePersistentKanbanInstanceIdentity } from "../../../src/peer-
 import { getRuntimeHomePath } from "../../../src/state/runtime-home-path";
 import {
 	BROWSER_UTTERANCE_SCHEMA_VERSION,
+	BrowserRecordError,
 	collectBrowserRecord,
 } from "../../../src/user-intent-records/browser-records";
-import { formatDecisionReference, proposeDecision } from "../../../src/user-intent-records/decision-ledger";
+import {
+	formatDecisionReference,
+	proposeDecision,
+	UserIntentRecordsError,
+} from "../../../src/user-intent-records/decision-ledger";
 import { createRecordsStorage } from "../../../src/user-intent-records/records-storage";
 import { loadUtteranceIndex } from "../../../src/user-intent-records/utterance-index";
 
@@ -276,6 +282,55 @@ it("冻结只取消主持权，点一次恢复沿用原委托，结束操作优�
 	expect(attach.mock.calls[1][1].delegationId).toBe(attach.mock.calls[0][1].delegationId);
 	expect((await trial.act(session, { action: "end", revision: second?.revision ?? "" }))?.mode).toBe("ended");
 	expect(trial.installation.trial?.isCurrent(attach.mock.calls[1][0].grant)).toBe(false);
+});
+it("亲选和维持时前置拒绝返回过期，可能已经落盘的故障即使断管也只提示核对结果", async () => {
+	const prior = await seedRunning();
+	const { trial, preview, owner, launch, disconnect } = await setup();
+	preview.mockResolvedValue({ title: prior.title, prompt: text, fingerprint, started: true });
+	vi.spyOn(LocalControl.prototype, "bind").mockResolvedValue();
+	vi.spyOn(LocalControl.prototype, "subscribe").mockResolvedValue();
+	vi.spyOn(owner, "attach").mockResolvedValue({ started: true });
+	const view = await trial.status(session);
+	if (!view?.ticket) throw Error("缺少恢复入口");
+	const active = await trial.act(session, { action: "sign", revision: view.revision, ticket: view.ticket });
+	const launched = launch.mock.results.at(-1);
+	if (active?.mode !== "active" || launched?.type !== "return") throw Error("试用未启动");
+	const confirm = vi.spyOn(await launched.value, "confirmChange");
+	const request = {
+		action: "confirmChange" as const,
+		inputId: randomUUID(),
+		revision: active.revision,
+		selectionId: randomUUID(),
+	};
+	const stale = { code: "PRECONDITION_FAILED", message: "请核对原消息和当前要求" };
+	await expect(trial.act("", request)).rejects.toMatchObject(stale);
+	expect(confirm).not.toHaveBeenCalled();
+	for (const error of [
+		new Error("本人输入证据缺失"),
+		new Error("未核实本人选择"),
+		new Error("决定并非本次委托独有，暂停核对"),
+		new Error("预期决定已改变，请重读后判断"),
+		new BrowserRecordError("filtered", "内容不适合收录"),
+		new BrowserRecordError("conflict", "记录号对应的内容已变化"),
+		new UserIntentRecordsError("quote_not_verified", "内部原话详情"),
+	]) {
+		confirm.mockRejectedValueOnce(error);
+		await expect(trial.act(session, request)).rejects.toMatchObject(stale);
+	}
+	const dependency = new TRPCError({ code: "PRECONDITION_FAILED", message: "工作依据没有读全，请先核对。" });
+	confirm.mockRejectedValueOnce(dependency);
+	await expect(trial.act(session, { ...request, action: "keepChange" })).rejects.toBe(dependency);
+	expect(confirm).toHaveBeenLastCalledWith(request.inputId, request.revision, request.selectionId, session, false);
+	confirm.mockRejectedValueOnce(new Error("上一轮仍在进行，请稍后再试"));
+	await expect(trial.act(session, request)).rejects.toMatchObject({ code: "CONFLICT" });
+	const unknown = { code: "SERVICE_UNAVAILABLE", message: "核对结果待确认，请先查看原消息。" };
+	confirm.mockRejectedValueOnce(new BrowserRecordError("invalid", "本人记录不可读"));
+	await expect(trial.act(session, request)).rejects.toMatchObject(unknown);
+	confirm.mockImplementationOnce(async () => {
+		disconnect();
+		throw new Error("回执存储的内部诊断");
+	});
+	await expect(trial.act(session, request)).rejects.toMatchObject(unknown);
 });
 it("签发卡片核验仍在等待时结束试用，迟到的核验不能重新领卡", async () => {
 	await seedRunning();

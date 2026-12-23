@@ -465,9 +465,9 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await page.goto("/studio?view=cockpit");
 	const field = page.getByRole("textbox", { name: "第 2 问回答" });
 	await field.fill("手工样张");
-	const trigger = page.getByRole("button", { name: "助理对话" });
+	const trigger = page.getByRole("button", { name: "全局 Agent 对话" });
 	await trigger.click();
-	const panel = page.getByRole("dialog", { name: "助理对话" });
+	const panel = page.getByRole("dialog", { name: "全局 Agent 对话" });
 	await expect(panel).toBeVisible();
 	await expect(page.getByRole("banner")).toHaveCount(0);
 	await page.keyboard.press("Tab");
@@ -487,7 +487,7 @@ test("窄屏从单件进入对话再返回，切换宽度保留同一个挂载�
 	await expect(field).toHaveValue("手工样张");
 	await trigger.click();
 	await page.setViewportSize({ width: 1280, height: 810 });
-	await expect(page.getByRole("complementary", { name: "助理对话" })).toBeVisible();
+	await expect(page.getByRole("complementary", { name: "全局 Agent 对话" })).toBeVisible();
 	await expect(shell).toHaveAttribute("data-mounted", "once");
 	await expect(shell).toHaveCount(1);
 	await expect(field).toHaveValue("手工样张");
@@ -524,8 +524,8 @@ test("从详情返回原消息后，首个按键和整段替换都保留", async
 	// 本例只有一条已完成的对话。模拟保持长请求，页面关闭时随浏览器上下文释放。
 	await page.route("**/api/trpc/chiefConversation.waitForChange**", () => {});
 	await page.goto(item.href);
-	await page.getByRole("button", { name: "助理对话" }).click();
-	const panel = page.getByRole("dialog", { name: "助理对话" });
+	await page.getByRole("button", { name: "全局 Agent 对话" }).click();
+	const panel = page.getByRole("dialog", { name: "全局 Agent 对话" });
 	const message = panel.getByRole("article").filter({ hasText: "核对画册用纸" });
 	const field = panel.getByRole("textbox", { name: "消息" });
 	async function openAndReturn() {

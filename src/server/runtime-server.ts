@@ -4076,7 +4076,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			if (deps.chair || !deps.readPrivateTrial) throw error;
 			// 可选试用的私有状态不得阻断普通看板。保留已接通的所属端写保护，绝不复活旧任。
 			trial?.unavailable();
-			deps.warn("助理试用状态暂不可用，已停止试用写入。普通看板继续运行。");
+			deps.warn("全局 Agent 试用状态暂不可用，已停止试用写入。普通看板继续运行。");
 		}
 		await new Promise<void>((resolveListen, rejectListen) => {
 			server.once("error", rejectListen);

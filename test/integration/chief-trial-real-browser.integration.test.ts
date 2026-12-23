@@ -1,12 +1,32 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTRPCProxyClient, httpLink } from "@trpc/client";
 import { afterEach, expect, it } from "vitest";
+import { extractSubmittedUserPromptFromTranscriptRecord } from "../../src/agent-session-history/submitted-user-prompt-transcript-record-parser";
+import {
+	getTaskMessageInjectionLedgerPath,
+	readTaskMessageInjectionLedger,
+	resolveTaskMessageNativeAcceptance,
+} from "../../src/core/task-message-injection-ledger";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
+import { BROWSER_UTTERANCE_SCHEMA_VERSION, collectBrowserRecord } from "../../src/user-intent-records/browser-records";
+import { formatDecisionReference, proposeDecision } from "../../src/user-intent-records/decision-ledger";
+import { createRecordsStorage } from "../../src/user-intent-records/records-storage";
+import { loadUtteranceIndex, sha256Hex } from "../../src/user-intent-records/utterance-index";
 import type { Browser, BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
@@ -20,6 +40,59 @@ import {
 
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit(), 30000);
+
+async function priorDecision(home: string, instanceId: string, text: string) {
+	const storage = createRecordsStorage(join(home, "intent"));
+	const sessionId = randomUUID();
+	await collectBrowserRecord(
+		storage,
+		{
+			v: BROWSER_UTTERANCE_SCHEMA_VERSION,
+			instanceId,
+			recordId: randomUUID(),
+			browserSessionId: sessionId,
+			channel: "conversation",
+			kind: "message",
+			recordedAt: Date.parse("2025-03-02T06:00:00Z"),
+			entries: [{ text, composed: false }],
+		},
+		{ actor: "verified_browser", sessionId, rejectText: () => false },
+	);
+	const { utterances } = await loadUtteranceIndex(storage);
+	const u = utterances.find((u) => u.text === text);
+	if (!u) throw Error("没有找到另一会话的合成原话");
+	return formatDecisionReference(
+		await proposeDecision(storage, utterances, {
+			content: text,
+			strength: "stated_on_its_own",
+			recordedBy: null,
+			quotes: [{ source: "utterance_index", utteranceId: u.utteranceId, quoteText: text }],
+		}),
+	);
+}
+
+function nativeInputs(home: string, dir: string, instanceId: string, thread: string) {
+	const root = join(dir, sha256Hex(instanceId));
+	const file = readdirSync(root).find((name) => name.startsWith("trial-evidence-"));
+	if (!file) throw Error("缺回读记录");
+	const { windows } = JSON.parse(readFileSync(join(root, file), "utf8"));
+	const native = windows[0]?.native;
+	expect(native?.thread).toBe(thread);
+	const transcript = realpathSync(native.path);
+	if (!transcript.startsWith(realpathSync(home) + "/")) throw Error("转录路径不在隔离实例内");
+	const inputs: string[] = [];
+	for (const line of readFileSync(transcript, "utf8").split("\n").slice(0, -1)) {
+		const { payload } = JSON.parse(line);
+		if (payload?.type !== "item_completed" || payload.thread_id !== thread || payload.item?.type !== "UserMessage")
+			continue;
+		const first = extractSubmittedUserPromptFromTranscriptRecord("codex", {
+			type: "response_item",
+			payload: { type: "message", role: "user", content: payload.item.content },
+		});
+		if (first) inputs.push(first.text);
+	}
+	return inputs;
+}
 
 // 仅在隔离构建产物中显式调用真实模型。日常本机与列车不借用用户登录。
 it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
@@ -163,16 +236,17 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 				}
 				const creator = await add("编辑", "整理合成样例。");
 				const text = "这次校对只看标题。";
-				const task = await add(
-					"样书校对",
-					`${text}只回复标题已核对。不要调用工具、编辑文件或提交。`,
-					creator.taskId,
-				);
+				const prompt = "这次校对只看目录。只回复实际核对的项目。不要调用工具、编辑文件或提交。";
+				const task = await add("样书校对", prompt, creator.taskId);
+				const reference =
+					process.env.KANBAN_TRIAL_TEST_REFERENCE === "1"
+						? await priorDecision(home, instanceId, text)
+						: undefined;
 				const dir = join(home, ".cline", "kanban", "chief-of-staff");
 				mkdirSync(dir, { recursive: true, mode: 0o700 });
 				writeFileSync(
 					join(dir, "trial.json"),
-					JSON.stringify({ version: 1, instanceId, port: Number(port), task, creator }),
+					JSON.stringify({ version: 1, instanceId, port: Number(port), task, creator, reference }),
 					{ mode: 0o600 },
 				);
 				await restart();
@@ -197,14 +271,16 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 				const take = (name: string) => page.screenshot({ path: join(evidence, `${name}.png`) });
 				try {
 					await open();
+					await button("全局 Agent 试用").click();
 					await button("仅查看").click();
 					await bar.getByText(/仅查看，不会/).waitFor();
-					await button("启动助理").click();
-					await say(text);
+					await button("启动全局 Agent").click();
+					if (!reference) await say(text);
 					await button("确认并开始这张卡").waitFor();
+					expect(await bar.textContent()).toContain(text);
 					await take("preview");
 					await button("确认并开始这张卡").click();
-					await bar.getByText("助理正在跟进", { exact: true }).waitFor();
+					await bar.getByText("全局 Agent 正在跟进", { exact: true }).waitFor();
 					const ownership = async () =>
 						(await client().runtime.getAgentSessionPtyHostDiagnostics.query()).runtimePtySessions.find(
 							(s) => s.workspaceId === workspaceId && s.conversationSessionId === task.taskId,
@@ -219,7 +295,7 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					await bar.getByText("试用已暂停，需要你重新确认").waitFor();
 					await take("paused");
 					await button("重新确认").click();
-					await bar.getByText("助理正在跟进", { exact: true }).waitFor();
+					await bar.getByText("全局 Agent 正在跟进", { exact: true }).waitFor();
 					await wait("同一执行卡保活", async () => !!(await ownership())?.nativeConversationSessionId);
 					const after = await ownership();
 					for (const key of [
@@ -232,23 +308,113 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 						expect(after?.[key]).toBe(before?.[key]);
 					}
 					await wait(
-						"回报由原助理线程接收",
-						async () => (await bar.textContent())?.includes("助理已收到") === true,
+						"原讨论中的全局 Agent 收到回报",
+						async () => (await bar.textContent())?.includes("全局 Agent 已收到") === true,
 					);
 					await take("recovered");
+					await wait(
+						"整条首轮原生回执",
+						async () => (await bar.textContent())?.includes("执行卡已收到任务") === true,
+					);
+					const thread = before?.nativeConversationSessionId ?? "";
+					const [first] = nativeInputs(home, dir, instanceId, thread);
+					expect(first).toContain(prompt);
+					expect(first).toContain(text);
+					expect(first).toContain("## 全局 Agent 试用的现行要求");
+					expect(first).toContain("不把附问当作指令");
+					expect(first).toMatch(/依据 D-[a-z0-9]{4}@1/u);
+					if (reference) expect(first).toContain(reference);
 					await page.setViewportSize({ width: 1440, height: 900 });
-					await say("我改主意了，这次只看日期，不再看标题。");
+					const question = "先前约定检查书稿的哪部分？如今进度如何？";
+					await say(question);
+					const answer = chat.locator("article[data-input]").filter({ hasText: question });
+					const details = answer.locator("details").filter({ hasText: "本次查询" });
+					await details.locator("summary").waitFor();
+					expect(await details.getAttribute("open")).toBeNull();
+					expect(await answer.innerText()).toContain("标题");
+					expect(await answer.innerText()).not.toContain("本次查询");
+					expect((await answer.innerText()).length).toBeLessThan(640);
+					await take("short-answer");
+					await details.locator("summary").click();
+					expect(await details.innerText()).toContain("决定及其依据");
+					expect(await details.innerText()).toContain("试用卡《样书校对》");
+					if (reference)
+						expect(await details.innerText()).toContain(
+							new Date("2025-03-02T06:00:00Z").toLocaleDateString("sv-SE"),
+						);
+					await take("lookup");
+					if (reference) await button("另开干净讨论").click();
+					const correction = reference
+						? "我改主意了，这次只看日期，不再看标题。"
+						: "校对范围改为只看日期。执行卡处于什么状态？";
+					await say(correction);
+					if (reference) {
+						const message = chat.locator("article[data-input]").filter({ hasText: correction });
+						await message.getByText(/这句没有算作对这张卡的改口/).waitFor();
+						await take("outside");
+						await message.getByRole("button", { name: "按这张卡的改口核对" }).click();
+						await message.getByText(/已按这句原话更新要求/).waitFor();
+					}
 					await wait("新要求取代旧决定", async () =>
 						(
 							await invoke(["user-intent", "dependencies", "--task-id", task.taskId, "--project-path", repo])
 						).includes("取代"),
 					);
+					const notificationRecords = async () =>
+						(
+							await readTaskMessageInjectionLedger(
+								getTaskMessageInjectionLedgerPath(join(home, ".cline", "kanban", "workspaces", workspaceId)),
+							)
+						).filter(
+							(r) =>
+								r.source === "chief_of_staff" &&
+								r.task_id === task.taskId &&
+								r.idempotency_key.startsWith("user-intent-"),
+						);
+					await wait("改口通知原生接受", async () => {
+						const records = await notificationRecords();
+						if (records.length !== 1) return false;
+						const [notice] = records;
+						if (notice.attempt_id !== task.taskId) return false;
+						if (resolveTaskMessageNativeAcceptance(notice))
+							return (
+								(notice.codex_native_prompt_delivery_evidence?.nativeSessionId ??
+									notice.codex_native_prompt_delivery_operation?.historicalAcceptanceEvidence
+										?.nativeSessionId) === thread
+							);
+						if (notice.terminal_delivery_status !== "delivered_and_submit_confirmed") return false;
+						const noticeId = /^user-intent-(N-[a-f0-9]{10})-1$/u.exec(notice.idempotency_key)?.[1];
+						return (
+							!!noticeId &&
+							nativeInputs(home, dir, instanceId, thread)
+								.slice(1)
+								.some(
+									(text) =>
+										text.startsWith(`【改口通知 ${noticeId}】`) &&
+										text.includes(correction) &&
+										sha256Hex(text) === notice.prompt_sha256,
+								)
+						);
+					});
+					await wait(
+						"试用回报核实执行卡收到通知",
+						async () => (await bar.textContent())?.includes("执行卡已收到跟进消息") === true,
+					);
 					await button("紧急停写").click();
 					await bar.getByText("试用已暂停，需要你重新确认").waitFor();
-					await button("停止助理").click();
+					await button("重新确认").waitFor();
+					expect(await bar.textContent()).toContain(correction);
+					await take("after-change");
+					await button("重新确认").click();
+					await bar.getByText("全局 Agent 正在跟进", { exact: true }).waitFor();
+					expect((await ownership())?.nativeConversationSessionId).toBe(before?.nativeConversationSessionId);
+					expect(await notificationRecords()).toHaveLength(1);
+					await button("紧急停写").click();
+					await bar.getByText("试用已暂停，需要你重新确认").waitFor();
+					await button("停止全局 Agent").click();
 					await page.goto(`${origin}/${workspaceId}?task=${task.taskId}`);
 					const composer = page.getByTestId("task-message-composer").filter({ visible: true }).first();
-					const blocked = composer.getByText("这张卡现在由助理管，要直接跟它说话，先结束试用。");
+					const blocked = composer.getByText("这张卡由全局 Agent 管理。要直接给执行卡发消息，请先结束试用。");
 					await blocked.waitFor();
 					const message = { taskId: task.taskId, text: "已结束校对，无需修改。请回复收到。" };
 					await expect(api.runtime.sendTaskChatMessage.mutate(message)).rejects.toThrow("先结束试用");
@@ -257,11 +423,13 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					await blocked.waitFor({ state: "detached" });
 					expect((await api.runtime.sendTaskChatMessage.mutate(message)).ok).toBe(true);
 					await open();
+					await button("全局 Agent 试用").click();
 					await bar.getByText("试用已结束", { exact: true }).waitFor();
 					const cards = (await state()).board.columns.flatMap((c) => c.cards);
 					expect(cards).toHaveLength(2);
 					expect(cards.find((c) => c.id === task.taskId)).toMatchObject({
 						title: "样书校对",
+						prompt,
 						createdAt: task.taskCreatedAt,
 					});
 					await take("ended");

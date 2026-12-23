@@ -1,5 +1,5 @@
 import { type ModelRequest, type ModelResponse, modelRequest } from "./model-protocol";
-import { interpretLocalInput, readReportTurn, trialDriver } from "./native";
+import { interpretLocalInput, pickRecords, readReportTurn, trialDriver } from "./native";
 
 if (!process.send || !process.connected) throw new Error("缺少本机服务管道");
 const root = process.cwd();
@@ -10,12 +10,14 @@ function notify(result: ModelResponse) {
 }
 async function perform(id: string, request: ModelRequest, signal: AbortSignal) {
 	switch (request.kind) {
+		case "pick":
+			return pickRecords(root, request.catalog, request.question, signal);
 		case "choose":
 			return (await driver.choose?.(request.text, signal)) ?? null;
 		case "seed":
 			return (await driver.seed?.(signal)) ?? null;
 		case "interpret":
-			return interpretLocalInput(root, request.text, request.subject, signal, request.cancelled);
+			return interpretLocalInput(root, request.text, request.subject, signal, request.cancelled, request.context);
 		case "read":
 			return readReportTurn(root, request.threadId, request.text, signal);
 		case "turn":

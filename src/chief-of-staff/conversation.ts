@@ -41,6 +41,18 @@ const entry = z
 		browserSessionId: z.string(),
 		program: z.literal(true).optional(),
 		programToken: z.string().uuid().optional(),
+		lookup: z.literal(true).optional(),
+		mixedQuestion: z.literal(true).optional(),
+		pendingChange: z
+			.strictObject({
+				revision: z.string().uuid(),
+				selectionId: z.string().uuid(),
+				expected: z.string().min(1),
+				proposal: z.string().min(1).max(500),
+				result: z.string().optional(),
+			})
+			.optional(),
+		outsideTrial: z.strictObject({ revision: z.string().uuid(), result: z.string().optional() }).optional(),
 		turnId: z.string().optional(),
 		replyTo: z.string().uuid().optional(),
 		fresh: z.boolean().optional(),
@@ -66,9 +78,9 @@ const entry = z
 	.refine(
 		(e) => !(e.itemRef && e.conflictRef) && (e.program ? !!e.programToken && !e.browserSessionId : !e.programToken),
 	);
-export const CHIEF_CONVERSATION_SCHEMA_VERSION = 3;
+export const CHIEF_CONVERSATION_SCHEMA_VERSION = 5;
 export const conversationSchema = z.object({
-	v: z.union([z.literal(1), z.literal(2), z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION)]),
+	v: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(CHIEF_CONVERSATION_SCHEMA_VERSION)]),
 	cursor: z.number().int().nonnegative(),
 	threadId: z.string().uuid().optional(),
 	messages: z.array(entry),
@@ -139,6 +151,7 @@ export class ConversationError extends Error {}
 /** 同时只接纳一个原生回合。断线只查询，进程重启不重投归属未知的输入。 */
 export class ConversationService {
 	private moving?: Promise<void>;
+	private checking?: Promise<void>;
 	private accepting?: { inputId: string; promise: Promise<void> };
 	private responding?: Promise<void>;
 	private closing = false;
@@ -215,6 +228,7 @@ export class ConversationService {
 		await this.responding;
 		await this.reporting?.done;
 		await this.moving?.catch(() => {});
+		await this.checking?.catch(() => {});
 	}
 	subscribe(notify: () => void) {
 		this.listeners.add(notify);
@@ -223,12 +237,100 @@ export class ConversationService {
 	get transferring() {
 		return !!this.moving;
 	}
+	get busy() {
+		return !!(this.moving || this.checking || this.active || this.accepting || this.closing || this.persistenceError);
+	}
+	private async checkTrial(operation: () => Promise<void>) {
+		if (this.busy || this.board.readOnly) throw new ConversationError("上一轮仍在进行，请稍后再试");
+		this.checking = (async () => {
+			await this.reporting?.done;
+			if (this.closing || this.persistenceError) throw new ConversationError("对话已暂停");
+			await operation();
+		})();
+		this.notify();
+		try {
+			await this.checking;
+		} finally {
+			this.checking = undefined;
+			this.notify();
+		}
+	}
+	/** 签发已配置的决定时允许空主聊接收回报。不伪造一条本人输入来占位。 */
+	async ensureMainThread() {
+		if (this.state.threadId) return;
+		await this.checkTrial(async () => {
+			const threadId = await this.driver.seed?.(AbortSignal.timeout(60000));
+			if (this.closing || !threadId) throw new ConversationError("主聊尚未就绪");
+			const next = { ...this.state, threadId, cursor: this.state.cursor + 1 };
+			await this.persist(next);
+			this.state = next;
+		});
+	}
+	/** 重核独占模型管道，既不重新收录原话，也不创建新对话回合。 */
+	async reconsider(
+		inputId: string,
+		revision: string,
+		decide: (message: Exchange) => Promise<string | { result: string; pendingChange: Exchange["pendingChange"] }>,
+	) {
+		const message = this.state.messages.find((m) => m.inputId === inputId);
+		if (
+			this.busy ||
+			this.board.readOnly ||
+			!message ||
+			message.program ||
+			message.outsideTrial?.revision !== revision ||
+			message.outsideTrial.result
+		)
+			throw new ConversationError("请核对当前试用和原消息");
+		await this.checkTrial(async () => {
+			const review = await decide(message);
+			const { result, pendingChange } =
+				typeof review === "string" ? { result: review, pendingChange: undefined } : review;
+			await this.update({ ...message, outsideTrial: { revision, result }, pendingChange });
+		});
+	}
+	/** 浏览器仅提交显示过的选项号。题面、内容和关联的决定版本均取自持久记录。 */
+	async confirmChange(
+		inputId: string,
+		revision: string,
+		selectionId: string,
+		decide: (message: Exchange, choice: NonNullable<Exchange["pendingChange"]>) => Promise<string>,
+	) {
+		await this.checkTrial(async () => {
+			const message = this.state.messages.find((m) => m.inputId === inputId);
+			const choice = message?.pendingChange;
+			if (
+				!message ||
+				message.program ||
+				!choice ||
+				choice.result ||
+				choice.revision !== revision ||
+				choice.selectionId !== selectionId
+			)
+				throw new ConversationError("请核对当前试用和原消息");
+			const result = await decide(message, choice);
+			await this.update({ ...message, pendingChange: { ...choice, result } });
+		});
+	}
+	async restoreChoices(revision: string, results: ReadonlyMap<string, string>) {
+		await this.checkTrial(async () => {
+			for (const message of this.state.messages) {
+				const choice = message.pendingChange;
+				if (!choice || choice.result || message.program) continue;
+				const result = results.get(message.inputId);
+				await this.update({ ...message, pendingChange: { ...choice, revision, result } });
+			}
+		});
+	}
 	get cursor() {
 		return this.state.cursor;
 	}
 	async snapshot(inputId?: string) {
 		if (inputId && this.accepting?.inputId === inputId) await this.accepting.promise;
 		const { messages, cursor } = this.state;
+		const changes = messages.some((m) => m.pendingChange && !m.pendingChange.result)
+			? await this.board.choiceResults?.(messages).catch(() => undefined)
+			: undefined;
 		const active = openTopics(messages);
 		const opening = await this.board.opening(messages);
 		if (this.persistenceError) opening.gaps.push("结果未能保存，请核对存储并重启体验服务");
@@ -237,6 +339,9 @@ export class ConversationService {
 			messages: messages.map(
 				({ browserSessionId: _session, programToken: _privateToken, topic: subject, handoff: h, ...rest }) => ({
 					...rest,
+					...(rest.pendingChange && changes?.has(rest.inputId)
+						? { pendingChange: { ...rest.pendingChange, result: changes.get(rest.inputId) } }
+						: {}),
 					...(subject
 						? {
 								topic: {
@@ -268,6 +373,7 @@ export class ConversationService {
 			gaps: opening.gaps,
 			writable:
 				!this.board.readOnly &&
+				!this.checking &&
 				!this.moving &&
 				!this.closing &&
 				!this.persistenceError &&
@@ -307,7 +413,7 @@ export class ConversationService {
 			if (input.fresh || !subject || !openTopics(this.state.messages).has(subject.id))
 				throw new ConversationError("指定讨论已关闭，请回主聊核对");
 		}
-		if (this.active || this.accepting || this.moving) throw new ConversationError("上一轮仍在进行，请稍后再发");
+		if (this.busy) throw new ConversationError("上一轮仍在进行，请稍后再发");
 		// 本人会话由 HTTP 入口验证。听写和输入法与键入同级，旧来源标记只可降级。
 		const history = input.draftHistory;
 		const message: Exchange = {
@@ -370,11 +476,23 @@ export class ConversationService {
 							}
 						: decision,
 				);
-				const receipt = await this.board.onRoute?.(
+				const review = await this.board.onRoute?.(
 					message,
 					route.current?.id ?? (route.label ? message.inputId : "main"),
 					stop.signal,
 				);
+				if (review && typeof review !== "string") {
+					message = {
+						...message,
+						outsideTrial: review.outsideTrial,
+						pendingChange: review.pendingChange,
+						lookup: review.lookup ? true : undefined,
+						mixedQuestion: review.mixedQuestion ? true : undefined,
+					};
+					next = message;
+					if (review.outsideTrial) await this.update(next, confirmedThread);
+				}
+				const receipt = typeof review === "string" ? review : review?.answer;
 				if (receipt) {
 					// 投递结果由所属端确认，避免将未送达改写成模型猜测或通用模型失败。
 					await this.update(
@@ -483,6 +601,7 @@ export class ConversationService {
 		read: (threadId: string, input: string, signal: AbortSignal) => Promise<string | null>,
 	): Promise<string | null> {
 		if (
+			this.checking ||
 			this.active ||
 			this.reporting ||
 			this.accepting ||
@@ -570,6 +689,7 @@ export class ConversationService {
 	async transfer(request: CardRequest) {
 		if (
 			!this.cards ||
+			this.checking ||
 			this.active ||
 			this.accepting ||
 			this.moving ||
