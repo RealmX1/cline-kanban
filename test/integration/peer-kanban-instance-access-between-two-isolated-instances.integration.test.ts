@@ -1436,6 +1436,7 @@ describe(
 					owningInstanceAdvertisedAccess: {
 						grantedPermissionLevel: string;
 						acceptsNewTasksFromPeerInstances: boolean;
+						acceptsPeerFileTransfers: boolean;
 					} | null;
 				}>;
 			};
@@ -1444,6 +1445,7 @@ describe(
 			expect(advertisedBeforeWebCreate.instances[0]?.owningInstanceAdvertisedAccess).toEqual({
 				grantedPermissionLevel: "operate",
 				acceptsNewTasksFromPeerInstances: true,
+				acceptsPeerFileTransfers: false,
 				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
