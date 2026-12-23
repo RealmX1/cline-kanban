@@ -717,6 +717,18 @@ describe("AgentTerminalPanel", () => {
 		const overlay = () =>
 			container.querySelector('[data-terminal-live-split-pane] [data-testid="task-message-composer"]');
 		open("task-1");
+		const terminal = container.querySelector(".kb-terminal-container")!;
+		act(() => {
+			terminal.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+		});
+		expect(overlay()?.getAttribute("data-expanded")).toBe("true");
+		for (const input of ["paste", "compositionstart"]) {
+			act(() => {
+				terminal.dispatchEvent(new Event(input, { bubbles: true }));
+			});
+			expect(overlay()?.getAttribute("data-expanded")).toBe("false");
+			click("写长消息");
+		}
 		click("收起输入栏");
 		click("以文档阅读会话记录");
 		expect(overlay()).toBeNull();

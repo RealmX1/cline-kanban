@@ -107,6 +107,8 @@ export enum LocalStorageKey {
 	ViewingSystemExcludedWorkspaceIds = "kanban.viewing-system-excluded-workspace-ids.v1",
 	// 各分区展开态的显式覆盖（按分区 ID，不按范围或分组分别记；缺省见 viewing-system-section-presentation）。
 	ViewingSystemSectionExpandedOverrides = "kanban.viewing-system-section-expanded-overrides.v1",
+	TerminalDraftHeight = "kanban.terminal-draft-height.v1",
+	MobileTerminalDraftHeight = "kanban.mobile-terminal-draft-height.v1",
 	// 终端模式内联三态对开对照面板的本机布局与阅读视角偏好（c80f4）；全部纳入重置布局。
 	TerminalContextSplitRatio = "kanban.terminal-context-split-ratio.v1",
 	TerminalContextSplitOrientation = "kanban.terminal-context-split-orientation.v1",
@@ -116,6 +118,8 @@ export enum LocalStorageKey {
 
 export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [
 	LocalStorageKey.BottomTerminalPaneHeight,
+	LocalStorageKey.TerminalDraftHeight,
+	LocalStorageKey.MobileTerminalDraftHeight,
 	LocalStorageKey.DetailAgentPanelRatio,
 	LocalStorageKey.DetailTerminalPanelWidth,
 	LocalStorageKey.DetailTaskCardsPanelRatio,

@@ -6,9 +6,11 @@ import {
 	describeTaskMessageDraftSync,
 	TaskMessageDraftStatus,
 } from "@/components/task-message-draft/task-message-draft-status";
+import { TerminalDraftRow } from "@/components/task-message-draft/terminal-draft-row";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { type TaskMessageDraftTarget, useTaskMessageDraft } from "@/hooks/use-task-message-draft";
+import { useLayoutResetEffect } from "@/resize/layout-customizations";
 import { serializeTaskMessageDraftKey } from "@/state/task-message-draft-session";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { isMacPlatform } from "@/utils/platform";
@@ -47,6 +49,9 @@ export function TaskMessageComposer({
 	const [inlineExpanded, setInlineExpanded] = useState(() => expandedDraftKeys.has(serializedKey));
 	const isExpanded = terminalOverlay?.isExpanded ?? inlineExpanded;
 	const [isTall, setIsTall] = useState(false);
+	useLayoutResetEffect(() => {
+		if (isOverlay) setIsTall(false);
+	});
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const setIsExpanded = (nextIsExpanded: boolean) => {
 		if (terminalOverlay) return terminalOverlay.onExpandedChange(nextIsExpanded);
@@ -86,7 +91,7 @@ export function TaskMessageComposer({
 			sendBlockedReason={trialGuard.blocked ? "这张卡现在由助理管" : sendBlockedReason}
 			terminalInputBoxOccupiedNotice={terminalInputBoxOccupiedNotice}
 			showsSyncWarning={isOverlay}
-			className={isOverlay ? "max-h-36 shrink-0 overflow-y-auto p-1" : undefined}
+			className={isOverlay ? "min-h-11 max-h-36 overflow-y-auto p-1" : undefined}
 		/>
 	);
 
@@ -143,8 +148,100 @@ export function TaskMessageComposer({
 		);
 	}
 
-	const actionClassName = isOverlay ? "w-7 px-0! max-[769px]:h-11 max-[769px]:w-11" : "max-md:h-11";
+	const actionClassName = isOverlay
+		? "w-7 px-0! [@media(max-width:768px)]:h-11 [@media(max-width:768px)]:w-11"
+		: "max-md:h-11";
 	const iconSize = isOverlay ? 16 : 13;
+	const editor = (
+		<>
+			<div className={isOverlay ? "relative h-full min-w-0 flex-1" : "contents"}>
+				<textarea
+					ref={textareaRef}
+					aria-label="给这个会话写消息"
+					value={draft.text}
+					onChange={(event) => draft.setText(event.target.value)}
+					onKeyDown={handleKeyDown}
+					placeholder={
+						isOverlay ? "写长消息，断网也不会丢" : "写给 agent 的消息。写到一半切走、刷新或断网都会留在这张卡上。"
+					}
+					className={cn(
+						"block w-full resize-none rounded-md border border-border-bright bg-surface-2 px-2.5 text-sm leading-5 text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none",
+						// 手机上不足 16px 会让 iOS 在聚焦时放大页面。
+						"max-md:text-base max-md:leading-6",
+						isOverlay ? "py-1" : "py-2",
+						isOverlay ? "h-full" : isTall ? "h-[min(55svh,30rem)]" : "h-32",
+						isOverlay && sync && !sync.isWarning && "pr-12",
+					)}
+				/>
+				{isOverlay && sync && !sync.isWarning ? (
+					<span
+						role="status"
+						title={sync.text}
+						className="pointer-events-none absolute right-3 bottom-1 text-[10px] text-text-secondary"
+					>
+						{draft.syncStatus === "pending" ? "同步中" : sync.text}
+					</span>
+				) : null}
+			</div>
+			<div className={isOverlay ? "grid shrink-0 grid-cols-2" : "flex min-w-0 flex-wrap items-center gap-1.5"}>
+				<Button
+					size="sm"
+					variant="ghost"
+					icon={<ChevronDown size={isOverlay ? 16 : 14} />}
+					aria-label="收起输入栏"
+					title="收起（Esc）"
+					aria-expanded
+					className={isOverlay ? actionClassName : "max-md:h-11 max-md:w-11"}
+					onClick={() => setIsExpanded(false)}
+				/>
+				<Button
+					size="sm"
+					variant="ghost"
+					icon={isTall ? <Minimize2 size={iconSize} /> : <Maximize2 size={iconSize} />}
+					aria-label={isTall ? "缩小输入区" : "放大输入区"}
+					title={isTall ? "缩小输入区" : "放大输入区"}
+					className={isOverlay ? actionClassName : "max-md:h-11 max-md:w-11"}
+					onClick={() => setIsTall(!isTall)}
+				/>
+				{!isOverlay && (
+					<span
+						role="status"
+						className={cn(
+							"min-w-0 flex-1 text-[11px] leading-snug",
+							sync?.isWarning || sendBlockedReason ? "text-status-orange" : "text-text-secondary",
+						)}
+					>
+						{sendBlockedReason ?? sync?.text}
+					</span>
+				)}
+				{isAgentTurnRunning ? (
+					<Button
+						size="sm"
+						icon={<Clock size={iconSize} />}
+						disabled={!canSend}
+						title="先排队，等 agent 这一轮停下再送达"
+						aria-label="本轮结束后发"
+						className={actionClassName}
+						onClick={() => send("after_agent_turn")}
+					>
+						{!isOverlay && "本轮结束后发"}
+					</Button>
+				) : null}
+				<Button
+					size="sm"
+					variant="primary"
+					icon={<SendHorizontal size={iconSize} />}
+					disabled={!canSend}
+					title={`发送（${isMacPlatform ? "⌘" : "Ctrl"}+Enter）`}
+					aria-label="发送"
+					className={cn(actionClassName, isOverlay && "col-start-2")}
+					onClick={() => send("immediate")}
+				>
+					{!isOverlay && "发送"}
+				</Button>
+			</div>
+		</>
+	);
 	return (
 		<div
 			className={
@@ -157,96 +254,13 @@ export function TaskMessageComposer({
 		>
 			{trialGuard.notice}
 			{status}
-			<div className={isOverlay ? "flex min-w-0 items-end gap-1" : "contents"}>
-				<div className={isOverlay ? "relative min-w-0 flex-1" : "contents"}>
-					<textarea
-						ref={textareaRef}
-						aria-label="给这个会话写消息"
-						value={draft.text}
-						onChange={(event) => draft.setText(event.target.value)}
-						onKeyDown={handleKeyDown}
-						placeholder={
-							isOverlay
-								? "写长消息，断网也不会丢"
-								: "写给 agent 的消息。写到一半切走、刷新或断网都会留在这张卡上。"
-						}
-						className={cn(
-							"block w-full resize-none rounded-md border border-border-bright bg-surface-2 px-2.5 text-sm leading-5 text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none",
-							// 手机上不足 16px 会让 iOS 在聚焦时放大页面。
-							"max-md:text-base max-md:leading-6",
-							isOverlay ? "py-1" : "py-2",
-							isTall ? "h-[min(55svh,30rem)]" : isOverlay ? "h-14 max-[769px]:h-[88px]" : "h-32",
-							isOverlay && sync && !sync.isWarning && "pr-12",
-						)}
-					/>
-					{isOverlay && sync && !sync.isWarning ? (
-						<span
-							role="status"
-							title={sync.text}
-							className="pointer-events-none absolute right-3 bottom-1 text-[10px] text-text-secondary"
-						>
-							{draft.syncStatus === "pending" ? "同步中" : sync.text}
-						</span>
-					) : null}
-				</div>
-				<div className={isOverlay ? "grid shrink-0 grid-cols-2" : "flex min-w-0 flex-wrap items-center gap-1.5"}>
-					<Button
-						size="sm"
-						variant="ghost"
-						icon={<ChevronDown size={isOverlay ? 16 : 14} />}
-						aria-label="收起输入栏"
-						title="收起（Esc）"
-						aria-expanded
-						className={isOverlay ? actionClassName : "max-md:h-11 max-md:w-11"}
-						onClick={() => setIsExpanded(false)}
-					/>
-					<Button
-						size="sm"
-						variant="ghost"
-						icon={isTall ? <Minimize2 size={iconSize} /> : <Maximize2 size={iconSize} />}
-						aria-label={isTall ? "缩小输入区" : "放大输入区"}
-						title={isTall ? "缩小输入区" : "放大输入区"}
-						className={isOverlay ? actionClassName : "max-md:h-11 max-md:w-11"}
-						onClick={() => setIsTall(!isTall)}
-					/>
-					{!isOverlay && (
-						<span
-							role="status"
-							className={cn(
-								"min-w-0 flex-1 text-[11px] leading-snug",
-								sync?.isWarning || sendBlockedReason ? "text-status-orange" : "text-text-secondary",
-							)}
-						>
-							{sendBlockedReason ?? sync?.text}
-						</span>
-					)}
-					{isAgentTurnRunning ? (
-						<Button
-							size="sm"
-							icon={<Clock size={iconSize} />}
-							disabled={!canSend}
-							title="先排队，等 agent 这一轮停下再送达"
-							aria-label="本轮结束后发"
-							className={actionClassName}
-							onClick={() => send("after_agent_turn")}
-						>
-							{!isOverlay && "本轮结束后发"}
-						</Button>
-					) : null}
-					<Button
-						size="sm"
-						variant="primary"
-						icon={<SendHorizontal size={iconSize} />}
-						disabled={!canSend}
-						title={`发送（${isMacPlatform ? "⌘" : "Ctrl"}+Enter）`}
-						aria-label="发送"
-						className={cn(actionClassName, isOverlay && "col-start-2")}
-						onClick={() => send("immediate")}
-					>
-						{!isOverlay && "发送"}
-					</Button>
-				</div>
-			</div>
+			{isOverlay ? (
+				<TerminalDraftRow isTall={isTall} onResize={() => setIsTall(false)}>
+					{editor}
+				</TerminalDraftRow>
+			) : (
+				<div className="contents">{editor}</div>
+			)}
 		</div>
 	);
 }
