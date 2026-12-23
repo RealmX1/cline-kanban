@@ -281,10 +281,10 @@ async function readQueryScope(storage: RecordsStorage, coverage?: Awaited<Return
 	const agents = AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES;
 	const message = [
 		`范围仅本机（${localDevice}），其他设备均未收录${otherDevices.length ? `（包括 ${otherDevices.join("、")}）` : ""}。`,
-		`仅收看板登记或手动指定的 ${agents.join("、")} 会话；其他类型和未指定的看板外会话未收录。`,
+		`仅收看板登记或手动指定的 ${agents.join("、")} 会话。其他类型和未指定的看板外会话未收录。`,
 		!file.lastRun ? "尚无收录进度。" : "",
 		gaps.size ? `本机未读全的会话有 ${[...gaps].map(([agent, n]) => `${agent} ${n} 个`).join("、")}。` : "",
-		unknown ? `另有 ${unknown} 条输入来源不明，未计入本人原话。` : "",
+		unknown ? `按会话统计有 ${unknown} 条输入来源不明，可能含分叉副本，未凭这些记录认定本人输入。` : "",
 	].join("");
 	return {
 		localDevice,
@@ -409,8 +409,10 @@ function describeVersion(version: DecisionVersionView): string[] {
 		`${version.reference}　状态：${version.status}（${version.statusBasis}）　分量：${DECISION_STRENGTH_LABELS[version.strength]}`,
 		`  内容：${version.content}`,
 	];
-	for (const quote of version.quotes)
-		lines.push(`  引文${quote.verified ? "" : `（未核验：${quote.unverifiedReason}）`}：${quote.sourceQuote}`);
+	for (const quote of version.quotes) {
+		const kind = quote.grade === "plan_approval" ? "（执行计划按钮）" : quote.supersededBy ? "（已替换的旧稿）" : "";
+		lines.push(`  引文${quote.verified ? kind : `（未核验：${quote.unverifiedReason}）`}：${quote.sourceQuote}`);
+	}
 	for (const confirmation of version.confirmations)
 		lines.push(
 			`  用户确认${confirmation.quote.verified ? "" : "（未核验）"}：${confirmation.quote.sourceQuote}${
@@ -590,7 +592,8 @@ export function registerUserIntentCommand(program: Command): void {
 						});
 						if (read.status !== "read")
 							throw new UserIntentRecordsError("transcript_unreadable", `读不到这份转录：${read.reason}`);
-						const parsed = host.parseTranscript(options.agent, read.jsonlText, options.transcript);
+						const path = read.sourcePath ?? options.transcript;
+						const parsed = host.parseTranscript(options.agent, read.jsonlText, path);
 						if (!parsed?.nativeSessionId)
 							throw new UserIntentRecordsError(
 								"transcript_not_recognized",
@@ -603,7 +606,7 @@ export function registerUserIntentCommand(program: Command): void {
 								task: null,
 								agent: options.agent,
 								nativeSessionId: parsed.nativeSessionId,
-								transcriptPath: options.transcript,
+								transcriptPath: path,
 							},
 						];
 					}
@@ -965,14 +968,17 @@ export function registerUserIntentCommand(program: Command): void {
 								"浏览器输入没有原生对话中的上一条提问，不能用作该项确认。",
 							);
 						// 经宿主的读取器读（Codex 的转录可能已压缩或搬走）。读不到要明说，不能报成「那条消息里没有这个引用」。
-						const read = await host.readTranscript({
-							workspaceId: utterance.kanbanTask?.workspaceId ?? null,
-							kanbanSessionId: utterance.kanbanTask?.conversationSessionId ?? null,
-							task: null,
-							agent: utterance.agent,
-							nativeSessionId: utterance.nativeSessionId,
-							transcriptPath: utterance.transcript.path,
-						});
+						const read = await host.readTranscript(
+							{
+								workspaceId: utterance.kanbanTask?.workspaceId ?? null,
+								kanbanSessionId: utterance.kanbanTask?.conversationSessionId ?? null,
+								task: null,
+								agent: utterance.agent,
+								nativeSessionId: utterance.nativeSessionId,
+								transcriptPath: utterance.transcript.path,
+							},
+							true,
+						);
 						if (read.status !== "read")
 							throw new UserIntentRecordsError(
 								"transcript_unreadable",

@@ -37,7 +37,14 @@ export interface HostSession {
 }
 
 export type HostTranscriptRead =
-	| { status: "read"; jsonlText: string; sizeBytes: number; modifiedAtMs: number }
+	| {
+			status: "read";
+			jsonlText: string;
+			sourcePath?: string;
+			incompleteReason?: string;
+			sizeBytes: number;
+			modifiedAtMs: number;
+	  }
 	| { status: "unreadable"; reason: string };
 
 export interface HostTranscriptStat {
@@ -110,7 +117,7 @@ export interface UserIntentHostAccess {
 	/** 对话被搬到另一份转录里接着进行时，返回接续的那一份；没有时为 null。 */
 	followContinuation(session: HostSession): Promise<{ nativeSessionId: string; transcriptPath: string } | null>;
 	parsingVersions(): HostParsingVersions;
-	/** 第一版收不收这种 agent 的会话。 */
+	/** 收不收这种 agent 的会话。 */
 	supportsAgent(agent: string): boolean;
 	/** 解析一份转录里的用户输入。不支持的 agent 返回 null。 */
 	parseTranscript(agent: string, jsonlText: string, transcriptPath: string): HostParsedTranscript | null;

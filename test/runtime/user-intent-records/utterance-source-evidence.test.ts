@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -235,4 +235,93 @@ it("回退到其他位置、已完成一轮、程序投递都不能替换旧稿"
 		draft(4),
 	]);
 	expect(searchUtterances((await loadUtteranceIndex(storage)).utterances, {})).toHaveLength(3);
+});
+
+it("Antigravity 写入中的末行不影响完整输入，显式系统注入不计来源未知", async () => {
+	host.listSessions = async () => [session("antigravity")];
+	await writeFile(path, `${lines([explicit("输入完成"), { ...explicit("自动注入", 1), source: "SYSTEM_SDK" }])}{`);
+	expect(await collectUtterances({ host, storage, timeBudgetMs: null })).toMatchObject({
+		utterancesAdded: 1,
+		utterancesRetracted: 0,
+		notRead: [{ agent: "antigravity" }],
+	});
+	await collect("antigravity", [explicit("输入完成"), { ...explicit("自动注入", 1), source: "SYSTEM_SDK" }]);
+	expect(
+		(await readUtteranceCoverage(storage)).sessions[`antigravity:${id}`]?.excludedCounts.origin_unknown,
+	).toBeUndefined();
+});
+it("Antigravity 手动读取软链时使用核验过的规范路径", async () => {
+	await writeFile(path, lines([explicit("手动收录")]));
+	const alias = join(directory, "alias");
+	await symlink(path, alias);
+	const result = await host.readTranscript({ ...session("antigravity"), nativeSessionId: "", transcriptPath: alias });
+	expect(result.status).toBe("read");
+	if (result.status === "read") expect(result.sourcePath).toBe(await realpath(path));
+});
+it("Codex 双写以及系统注入不会把一次按钮选择判为两次用户输入", async () => {
+	const records = approvalRecords();
+	const jsonl = lines([
+		...records.slice(0, -1),
+		{
+			type: "response_item",
+			timestamp: at,
+			payload: {
+				type: "message",
+				role: "user",
+				content: [{ type: "input_text", text: "<environment_context>fixture</environment_context>" }],
+			},
+		},
+		records.at(-1),
+		{ type: "event_msg", timestamp: at, payload: { type: "user_message", message: approval } },
+	]);
+	const parsed = parseUserInputsWithSessionContextCore("codex", jsonl, path);
+	expect(parsed?.inputs.filter((item) => item.kind === "prompt" && item.text === approval)).toMatchObject([
+		{ messageId: "msg_choice", planApproval: true },
+	]);
+});
+it("首个输入位置有完整重发证据，重发稿含粘贴块也能追溯", async () => {
+	const old = { ...draft(1), parentUuid: null };
+	const fresh = {
+		...draft(2),
+		parentUuid: null,
+		message: { role: "user", content: '重发\n\n<pasted_content id="a123">\n附注\n</pasted_content id="a123">\n' },
+	};
+	await collect("claude", [old, fresh]);
+	const { utterances } = await loadUtteranceIndex(storage);
+	expect(findUtteranceByReference(utterances, "draft-1")?.supersededBy).toBe(`claude:${id}#draft-2`);
+});
+it("按钮不能借用上一条输入之前的切换记录，只有模型设置变化时继续查", () => {
+	const records = approvalRecords();
+	function verdict(extra: unknown) {
+		const jsonl = lines([...records.slice(0, -3), extra, ...records.slice(-3)]);
+		return parseUserInputsWithSessionContextCore("codex", jsonl, path)?.inputs.at(-1);
+	}
+	expect(
+		verdict({ type: "event_msg", timestamp: at, payload: { type: "user_message", message: "独立输入" } }),
+	).toMatchObject({ planApproval: false });
+	expect(
+		verdict({
+			type: "event_msg",
+			payload: { type: "thread_settings_applied", thread_settings: { model: "fixture" } },
+		}),
+	).toMatchObject({ planApproval: true });
+});
+it("核验旧稿中的粘贴块同时保留粘贴等级和替换关系", async () => {
+	const old = {
+		...draft(1),
+		message: { role: "user", content: '先看\n\n<pasted_content id="a123">\n附注\n</pasted_content id="a123">\n' },
+	};
+	await collect("claude", [old, draft(2)]);
+	const { utterances } = await loadUtteranceIndex(storage);
+	const source = utterances[0];
+	if (!source) throw new Error("缺少旧稿");
+	const ref = await proposeDecision(storage, utterances, {
+		content: "附注",
+		strength: "stated_on_its_own",
+		quotes: [{ source: "utterance_index", utteranceId: source.utteranceId, quoteText: "附注" }],
+		recordedBy: null,
+	});
+	expect(
+		answerCurrentDecision(await loadDecisionLedger(storage, utterances), ref.decisionId)?.current.quotes[0],
+	).toMatchObject({ grade: "pasted_or_composed", supersededBy: `claude:${id}#draft-2` });
 });

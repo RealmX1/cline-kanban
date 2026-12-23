@@ -167,6 +167,14 @@ function isSameUtteranceContent(left: UtteranceRecord, right: UtteranceRecord): 
 	);
 }
 
+function inventoryStats({ files }: CodexInventory) {
+	if (files.every((file) => !file.stat)) return null;
+	return {
+		sizeBytes: files.reduce((total, file) => total + (file.stat?.sizeBytes ?? 0), 0),
+		modifiedAtMs: Math.max(...files.map((file) => file.stat?.modifiedAtMs ?? 0)),
+	};
+}
+
 const COVERAGE_FLUSH_EVERY_SESSIONS = 25;
 
 export async function collectUtterances(request: CollectionRequest): Promise<CollectionReport> {
@@ -226,12 +234,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 							(previous?.transcriptPath ? [previous.transcriptPath] : []),
 					)
 				: undefined;
-		const stats = codex
-			? {
-					sizeBytes: codex.files.reduce((total, file) => total + (file.stat?.sizeBytes ?? 0), 0),
-					modifiedAtMs: Math.max(...codex.files.map((file) => file.stat?.modifiedAtMs ?? 0)),
-				}
-			: await host.statTranscript(session);
+		const stats = codex ? inventoryStats(codex) : await host.statTranscript(session);
 		const unchanged =
 			previous?.status === "collected" &&
 			!previous.needsRecheck &&
@@ -432,10 +435,15 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 
 		let gap: string | null = null;
 		let nativeSessionId = item.session.nativeSessionId;
+		let hasOpening = true;
 		let parts: { path: string; inputs: ParsedUserInput[] }[];
 		if (item.codex) {
 			const history = await readCodexUtteranceHistory(host, item.session, item.codex, index.codexLineSources);
+			const stats = inventoryStats(item.codex);
+			item.sizeBytes = stats?.sizeBytes ?? null;
+			item.modifiedAtMs = stats?.modifiedAtMs ?? null;
 			parts = history.parts;
+			hasOpening = history.parts[0]?.threadId === nativeSessionId;
 			gap = history.gap;
 			if (!parts.length) {
 				markNotRead("unreadable", gap ?? "没有可核对的 Codex 分片");
@@ -447,7 +455,8 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 				markNotRead("unreadable", read.reason);
 				continue;
 			}
-			const path = item.session.transcriptPath ?? "";
+			gap = read.incompleteReason ?? null;
+			const path = read.sourcePath ?? item.session.transcriptPath ?? "";
 			try {
 				const parsed = host.parseTranscript(item.session.agent, read.jsonlText, path);
 				if (item.session.agent === "antigravity" && (!parsed || parsed.nativeSessionId !== nativeSessionId))
@@ -491,7 +500,7 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 		let creatorUnknown = false;
 		const hasStartup = deliveries.some((delivery) => delivery.messageType === "session_startup");
 		// 侧会话可以有自己的启动登记，同时继承主会话缺登记的开场。两份证据各自核对。
-		const first = parts[0]?.inputs[0];
+		const first = hasOpening ? parts[0]?.inputs[0] : undefined;
 		const firstInputMatchesTaskPrompt =
 			!!item.card?.initialPrompt &&
 			!!first &&
@@ -570,7 +579,11 @@ export async function collectUtterances(request: CollectionRequest): Promise<Col
 			}
 			// 分叉出的会话带着父会话消息的副本：同一条只收一次，出处留最先收到的那份。
 			const sameMessageElsewhere = utteranceIdByDedupKey.get(utterance.dedupKey);
-			if (sameMessageElsewhere && sameMessageElsewhere !== utterance.utteranceId) {
+			if (
+				sameMessageElsewhere &&
+				sameMessageElsewhere !== utterance.utteranceId &&
+				!index.retractedUtteranceIds.has(utterance.utteranceId)
+			) {
 				duplicateOfOtherSessionCount += 1;
 				continue;
 			}

@@ -45,41 +45,38 @@ export function verifiedAntigravityInput(
 }
 
 // 单独出现的固定英文句子没有来源证明。只认从计划切回执行、且同一轮有设置生效记录的整句。
-export function hasCodexPlanApprovalEvidence(recordAt: RecordAtLine, promptLine: number): boolean {
+export function codexCollaborationMode(value: unknown) {
+	return isPlainRecord(value) ? value.mode : value;
+}
+
+export function hasCodexPlanApprovalEvidence(
+	recordAt: RecordAtLine,
+	promptLine: number,
+	previousInputLine: number,
+): boolean | "check_parent" {
 	let currentMode = false;
 	let switched = false;
-	let previousTurn = false;
 	for (let line = promptLine - 1; line > 0; line--) {
 		const row = recordAt(line);
-		if (!row || !isPlainRecord(row.payload)) return false;
+		if (!row) continue;
+		if (!switched && line === previousInputLine) return false;
+		if (!isPlainRecord(row.payload)) continue;
 		const payload = row.payload;
-		// 向前越过上一轮完成事件后，遇到的是计划轮自己的输入。
-		if (!previousTurn && (payload.role === "user" || payload.type === "user_message")) return false;
-		if (row.type === "event_msg" && payload.type === "task_complete") {
-			if (!switched) return false;
-			previousTurn = true;
-		}
+		// 用共享包解出的上一条实际输入作边界，原始 user 行也可能是系统注入或双写的另一半。
 		if (row.type === "turn_context") {
-			const mode = isPlainRecord(payload.collaboration_mode) ? payload.collaboration_mode.mode : null;
+			const mode = codexCollaborationMode(payload.collaboration_mode);
 			if (currentMode) return switched && mode === "plan";
 			if (mode !== "default") return false;
 			currentMode = true;
-		} else if (
-			row.type === "event_msg" &&
-			payload.type === "thread_settings_applied" &&
-			currentMode &&
-			!previousTurn
-		) {
+		} else if (row.type === "event_msg" && payload.type === "thread_settings_applied" && currentMode && !switched) {
 			const settings = payload.thread_settings;
-			if (
-				isPlainRecord(settings) &&
-				isPlainRecord(settings.collaboration_mode) &&
-				settings.collaboration_mode.mode === "default"
-			)
-				switched = true;
-		}
+			if (!isPlainRecord(settings)) return false;
+			if (settings.collaboration_mode === undefined) continue;
+			if (codexCollaborationMode(settings.collaboration_mode) !== "default") return false;
+			switched = true;
+		} else if (row.type === "event_msg" && payload.type === "task_complete" && !switched) return false;
 	}
-	return false;
+	return switched ? "check_parent" : false;
 }
 
 function typedDraft(row: Record<string, unknown> | null, sessionId: string) {
@@ -91,8 +88,7 @@ function typedDraft(row: Record<string, unknown> | null, sessionId: string) {
 		!isPlainRecord(row.origin) ||
 		row.origin.kind !== "human" ||
 		row.promptSource !== "typed" ||
-		typeof row.parentUuid !== "string" ||
-		!row.parentUuid ||
+		(row.parentUuid !== null && (typeof row.parentUuid !== "string" || !row.parentUuid)) ||
 		typeof row.promptId !== "string" ||
 		!row.promptId ||
 		!isPlainRecord(row.turnPosition) ||

@@ -24,7 +24,7 @@ export type ParsedUserInput =
 			variant: "typed" | "plan_rejection_followup";
 			sourceUnknown?: boolean;
 			/** 固定计划文案，是否还有切换计划模式的原生证据。 */
-			planApproval?: boolean;
+			planApproval?: boolean | "check_parent";
 			replacedByMessageId?: string;
 			messageId: string;
 			utteredAt: string | null;
@@ -533,7 +533,7 @@ export function classifySessionUserInputs(
 			continue;
 		}
 		if (input.planApproval !== undefined && !matchedDelivery && !isStartup) {
-			if (!input.planApproval || spans.length) {
+			if (input.planApproval !== true || spans.length) {
 				exclude("origin_unknown");
 				continue;
 			}
@@ -569,7 +569,12 @@ export function classifySessionUserInputs(
 	if (context.agent === "claude") {
 		const drafts = new Map(
 			utterances
-				.filter((row) => row.kind === "typed" && row.channel === "terminal" && !row.spans.length)
+				.filter(
+					(row) =>
+						row.kind === "typed" &&
+						(row.channel === "terminal" || row.channel === "kanban_page_message") &&
+						!row.spans.some((span) => span.kind === "program_delivered"),
+				)
 				.map((row) => [row.messageId, row]),
 		);
 		for (const input of inputs) {

@@ -161,6 +161,7 @@ function yearMonthOf(isoTime: string | null, fallback: Date): string {
 export async function loadUtteranceIndex(storage: RecordsStorage): Promise<UtteranceIndexSnapshot> {
 	const browser = await readBrowserUtterances(storage);
 	const codexLineSources = new Map<string, string>();
+	const originalTimes = new Map<string, string>();
 	const directory = recordsPaths.utteranceDirectory(storage.rootDirectory);
 	let fileNames: string[];
 	try {
@@ -182,9 +183,13 @@ export async function loadUtteranceIndex(storage: RecordsStorage): Promise<Utter
 				if (
 					utterance.data.agent === "codex" &&
 					utterance.data.messageId.startsWith("line-") &&
-					utterance.data.transcript
-				)
+					utterance.data.transcript &&
+					(!originalTimes.has(utterance.data.utteranceId) ||
+						utterance.data.collectedAt < (originalTimes.get(utterance.data.utteranceId) ?? ""))
+				) {
+					originalTimes.set(utterance.data.utteranceId, utterance.data.collectedAt);
 					codexLineSources.set(utterance.data.utteranceId, utterance.data.transcript.path);
+				}
 				const existing = byId.get(utterance.data.utteranceId);
 				if (!existing || utterance.data.collectedAt >= existing.collectedAt)
 					byId.set(utterance.data.utteranceId, utterance.data);
@@ -281,6 +286,17 @@ export function countUtterancesWithheldFromOutput(utterances: readonly Utterance
 	return utterances.filter(isUtteranceWithheldFromOutput).length;
 }
 
+/** 原号恢复前分叉副本可能已单独入账。两号均可核对引文，列表只展示一份。 */
+export function withoutForkCopies(rows: readonly UtteranceRecord[]): UtteranceRecord[] {
+	const source = new Map<string, string>();
+	return rows.filter((row) => {
+		const session = source.get(row.dedupKey);
+		if (session !== undefined) return session === row.nativeSessionId;
+		source.set(row.dedupKey, row.nativeSessionId);
+		return true;
+	});
+}
+
 export function searchUtterances(
 	utterances: readonly UtteranceRecord[],
 	query: UtteranceSearchQuery,
@@ -301,8 +317,9 @@ export function searchUtterances(
 		const haystack = `${utterance.text}\n${utterance.question?.text ?? ""}`.toLowerCase();
 		return keywords.every((keyword) => haystack.includes(keyword));
 	});
-	matched.sort((left, right) => (right.utteredAt ?? "").localeCompare(left.utteredAt ?? ""));
-	return query.limit ? matched.slice(0, query.limit) : matched;
+	const unique = withoutForkCopies(matched);
+	unique.sort((left, right) => (right.utteredAt ?? "").localeCompare(left.utteredAt ?? ""));
+	return query.limit ? unique.slice(0, query.limit) : unique;
 }
 
 /** 接受完整的 `<agent>:<会话 ID>#<消息 ID>`，或只给其中的消息 ID 部分（要求唯一）。 */

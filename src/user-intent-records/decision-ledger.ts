@@ -20,6 +20,7 @@ import {
 	sha256Hex,
 	type UtteranceRecord,
 	verifyQuoteAgainstUtterance,
+	withoutForkCopies,
 } from "./utterance-index";
 
 export const DECISION_STATUSES = ["未核对", "有效", "已被取代", "已撤回"] as const;
@@ -178,6 +179,7 @@ export type DecisionChangeRecord = z.infer<typeof decisionChangeRecordSchema>;
 export type DecisionVersionRecord = z.infer<typeof decisionVersionRecordSchema>;
 
 export interface VerifiedQuoteView {
+	supersededBy?: string;
 	/** 引文的文字；不显示的引文这里是空串。 */
 	quoteText: string;
 	/** 这段引文不显示：登记时要求隐藏，或它出自一条谈额度状况的原话。 */
@@ -256,6 +258,7 @@ function viewQuote(quote: DecisionQuote, utterances: readonly UtteranceRecord[])
 			sourceQuote: formatUtteranceSourceQuote(verification.utterance, shown),
 			unverifiedReason: null,
 			grade: verification.grade,
+			supersededBy: verification.utterance.supersededBy,
 			isWholeUtterance: verification.isWholeUtterance,
 			selectedOptions:
 				hidden || verification.utterance.selection || verification.utterance.kind !== "option_answer"
@@ -493,16 +496,15 @@ export async function findUndistilledUtterances(
 	limit: number,
 ): Promise<UndistilledUtterances> {
 	const read = await readRecordLines(recordsPaths.decisionChanges(storage.rootDirectory));
-	const quotedUtteranceIds = new Set<string>();
+	const quotedMessages = new Set<string>();
 	for (const raw of read.records) {
 		const parsed = decisionChangeRecordSchema.safeParse(raw);
 		if (!parsed.success) continue;
 		const quotes = parsed.data.recordType === "decision_version" ? parsed.data.quotes : [parsed.data.quote];
 		for (const quote of quotes) {
 			if (quote.source !== "utterance_index") continue;
-			quotedUtteranceIds.add(
-				findUtteranceByReference(utterances, quote.utteranceId)?.utteranceId ?? quote.utteranceId,
-			);
+			const row = findUtteranceByReference(utterances, quote.utteranceId);
+			if (row) quotedMessages.add(row.dedupKey);
 		}
 	}
 	const sessionKeyOf = (utterance: UtteranceRecord) => `${utterance.agent}:${utterance.nativeSessionId}`;
@@ -514,14 +516,14 @@ export async function findUndistilledUtterances(
 	const watermarkBySession = new Map<string, number>();
 	for (const utterance of utterances) {
 		const time = timeOf(utterance);
-		if (!quotedUtteranceIds.has(utterance.utteranceId) || time === null) continue;
+		if (!quotedMessages.has(utterance.dedupKey) || time === null) continue;
 		const key = sessionKeyOf(utterance);
 		const watermark = watermarkBySession.get(key);
 		if (watermark === undefined || time > watermark) watermarkBySession.set(key, time);
 	}
-	const undistilled = utterances.filter((utterance) => {
+	const undistilled = withoutForkCopies(utterances).filter((utterance) => {
 		if (utterance.supersededBy) return false;
-		if (quotedUtteranceIds.has(utterance.utteranceId) || isUtteranceWithheldFromOutput(utterance)) return false;
+		if (quotedMessages.has(utterance.dedupKey) || isUtteranceWithheldFromOutput(utterance)) return false;
 		const watermark = watermarkBySession.get(sessionKeyOf(utterance));
 		const time = timeOf(utterance);
 		// 没有时间的话排不了先后，按没提炼算。与水位同一时刻、自己没被引用的也算：
