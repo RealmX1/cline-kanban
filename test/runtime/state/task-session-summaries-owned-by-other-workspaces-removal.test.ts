@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
-import { createHomeAgentSessionId } from "../../../src/core/home-agent-session";
 import { removeTaskSessionSummariesOwnedByOtherWorkspaces } from "../../../src/state/task-session-summaries-owned-by-other-workspaces-removal";
 
 const TASK_WORKTREES_HOME_PATH = "/home/user/.cline/worktrees";
@@ -39,9 +38,9 @@ describe("removeTaskSessionSummariesOwnedByOtherWorkspaces", () => {
 			"inplace-task-in-repository": createSummary("inplace-task-in-repository", "/repos/cline-kanban"),
 			"never-started-placeholder": createSummary("never-started-placeholder", null),
 			"path-outside-task-worktrees-home": createSummary("path-outside-task-worktrees-home", "/somewhere/else"),
-			[createHomeAgentSessionId("cline-kanban", "claude")]: createSummary("home-own", "/repos/cline-kanban"),
+			"  __home_agent__:cline-kanban:claude ": createSummary("home-own", "/repos/cline-kanban"),
 			"7fa4d": createSummary("7fa4d", join(TASK_WORKTREES_HOME_PATH, "7fa4d", "my-ai-setup")),
-			[createHomeAgentSessionId("my-ai-setup", "codex")]: createSummary("home-foreign", "/repos/my-ai-setup"),
+			"__home_agent__:my-ai-setup:codex": createSummary("home-foreign", "/repos/my-ai-setup"),
 		};
 		const removal = removeTaskSessionSummariesOwnedByOtherWorkspaces({
 			workspaceId: "cline-kanban",
@@ -51,7 +50,7 @@ describe("removeTaskSessionSummariesOwnedByOtherWorkspaces", () => {
 		});
 		expect(removal.removedTaskSessionIdsOwnedByOtherWorkspaces).toEqual([
 			"7fa4d",
-			createHomeAgentSessionId("my-ai-setup", "codex"),
+			"__home_agent__:my-ai-setup:codex",
 		]);
 		expect(Object.keys(removal.sessionsWithoutSummariesOwnedByOtherWorkspaces)).toEqual([
 			"own-worktree-task",
@@ -59,7 +58,7 @@ describe("removeTaskSessionSummariesOwnedByOtherWorkspaces", () => {
 			"inplace-task-in-repository",
 			"never-started-placeholder",
 			"path-outside-task-worktrees-home",
-			createHomeAgentSessionId("cline-kanban", "claude"),
+			"  __home_agent__:cline-kanban:claude ",
 		]);
 		// 不改入参。
 		expect(Object.keys(sessions)).toHaveLength(8);

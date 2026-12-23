@@ -60,14 +60,6 @@ function getResizeHandle(container: HTMLElement): HTMLElement {
 	return handle as HTMLElement;
 }
 
-function getButtonByText(container: HTMLElement, text: string): HTMLButtonElement {
-	const button = Array.from(container.querySelectorAll("button")).find((candidate) => candidate.textContent === text);
-	if (!(button instanceof HTMLButtonElement)) {
-		throw new Error(`Button with text "${text}" was not rendered`);
-	}
-	return button;
-}
-
 describe("ProjectNavigationPanel width persistence", () => {
 	let container: HTMLDivElement;
 	let root: Root;
@@ -124,10 +116,6 @@ describe("ProjectNavigationPanel width persistence", () => {
 					projects={PROJECTS}
 					currentProjectId="project-1"
 					permanentlyDeletingProjectId={null}
-					activeSection="projects"
-					onActiveSectionChange={() => {}}
-					canShowAgentSection
-					selectedAgentId={null}
 					onSelectProject={() => {}}
 					onGetPermanentDeletionPreview={async () => {
 						throw new Error("Permanent deletion preview was not expected in this test.");
@@ -398,28 +386,9 @@ describe("ProjectNavigationPanel width persistence", () => {
 		expect(onSelectProject).toHaveBeenCalledExactlyOnceWith("project-1");
 	});
 
-	it("persists terminal tips dismissal", () => {
-		renderPanel({
-			activeSection: "agent",
-			selectedAgentId: "droid",
-		});
-		expect(container.textContent).toContain("Tips");
-		expect(localStorage.getItem(LocalStorageKey.AgentTipsDismissed)).toBeNull();
-
-		const hideButton = container.querySelector('[aria-label="Dismiss tips"]') as HTMLButtonElement;
-		act(() => {
-			hideButton.click();
-		});
-
-		expect(container.textContent).toContain("Show tips");
-		expect(localStorage.getItem(LocalStorageKey.AgentTipsDismissed)).toBe("true");
-
-		const showTipsButton = getButtonByText(container, "Show tips");
-		act(() => {
-			showTipsButton.click();
-		});
-
-		expect(container.textContent).toContain("Tips");
-		expect(localStorage.getItem(LocalStorageKey.AgentTipsDismissed)).toBeNull();
+	it("直接显示项目列表，不提供旧侧栏会话入口", () => {
+		renderPanel();
+		expect(container.textContent).toContain("Add Project");
+		expect(container.textContent).not.toContain("Kanban Agent");
 	});
 });

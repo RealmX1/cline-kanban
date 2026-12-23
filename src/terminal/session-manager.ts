@@ -8,6 +8,12 @@ import {
 	projectLegacyWorkPhaseGoalIntoExistingProgress,
 } from "../core/agent-work-progress";
 import type { RuntimeAutomaticAgentFailureContinuation } from "../core/api-contract";
+import {
+	assertNotHomeAgentSession,
+	HOME_AGENT_RETIRED_EXECUTION_ERROR,
+	isHomeAgentSessionId,
+	isRetiredHomeAgentLaunch,
+} from "../core/home-agent-session";
 import { recordTaskSessionStartDiagnostic } from "../diagnostics/task-session-start-diagnostics-logger";
 import {
 	KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY_ENV,
@@ -1741,6 +1747,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	// 启动进程的最底层闸：任务会话与 shell 的每一次启动（含自动续跑、崩溃自动重启、待答问题的内存恢复）都经过这里。
 	// 托管会话在 runtime 重启后的接回不经过这里：进程本来就活着，接回后的输入照样受写入漏斗约束。
 	private admitTaskProcessLaunch(sessionTaskId: string, workspaceTaskId?: string | null): void {
+		assertNotHomeAgentSession(sessionTaskId, workspaceTaskId);
 		const fence = this.resolveTaskExecutionFenceOfSession(sessionTaskId, workspaceTaskId);
 		if (fence) throw new TaskExecutionBlockedByPeerInstanceOwnershipTransferError(fence);
 	}
@@ -1785,6 +1792,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	private readonly entries = new Map<string, SessionEntry>();
+	// 旧侧栏仅供历史查询。与可执行条目分开，避免扫描、接管和 fork 待发恢复重新激活它。
+	private readonly retiredHomeAgentSummaries = new Map<string, RuntimeTaskSessionSummary>();
 	private readonly explicitStopGenerationBySessionEntry = new WeakMap<SessionEntry, number>();
 	private readonly nativeInputReadyStartupDiagnosticContextByActiveProcess = new WeakMap<
 		ActiveProcessState,
@@ -2832,6 +2841,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 				needsAnotherRead = true;
 			});
 			for (const record of records) {
+				// restore 也会重新发布终态记录。历史侧栏既不调度恢复，也不重写摘要和续跑记录。
+				if (isHomeAgentSessionId(record.conversationSessionId) || isHomeAgentSessionId(record.taskId)) continue;
 				if (this.automaticFailureContinuationCoordinators.has(record.conversationSessionId)) continue;
 				const existingEntry = this.entries.get(record.conversationSessionId);
 				const entry = existingEntry ?? this.ensureEntry(record.conversationSessionId);
@@ -2917,6 +2928,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		episodeId: string,
 		action: "retry_now" | "cancel",
 	): Promise<boolean> {
+		assertNotHomeAgentSession(taskId);
 		const coordinator = this.automaticFailureContinuationCoordinators.get(taskId);
 		if (!coordinator || coordinator.snapshot()?.episodeId !== episodeId) return false;
 		if (action === "cancel") coordinator.cancel("user_stopped");
@@ -3437,6 +3449,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			preemptivelyStashHumanInputBox?: ProgrammaticDeliveryPreemptiveInputBoxStashHandler;
 		},
 	): RuntimeTaskSessionSummary | null {
+		assertNotHomeAgentSession(taskId);
 		if (this.programmaticInputDeliveryEligibilityRevokedForRuntimeHandover) return null;
 		const entry = this.entries.get(taskId);
 		const active = entry?.active;
@@ -5585,14 +5598,24 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	// taskIdsAwaitingHostedSessionAdoption：agent session PTY host 里仍有会话、随后将由
-	// adoptHostedTerminalPtySessionsAfterRuntimeRestart 接管的 taskId。它们照常重建（接管失败时就是这份归零结果），
+	// adoptHostedTerminalPtySessionsAfterRuntimeRestart 尝试接管的 taskId。它们照常重建（接管失败时就是这份归零结果），
 	// 只是不记「无法认领」告警，并留存盘上原文供接管时挑选 summary。
 	hydrateFromRecord(
 		record: Record<string, RuntimeTaskSessionSummary>,
 		taskIdsAwaitingHostedSessionAdoption: ReadonlySet<string> = new Set(),
 	): void {
 		for (const [taskId, summary] of Object.entries(record)) {
+			const retired = isHomeAgentSessionId(taskId);
 			const awaitsHostedSessionAdoption = taskIdsAwaitingHostedSessionAdoption.has(taskId);
+			const hydratedSummary = reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(summary, {
+				logsReconciliation: !retired && !awaitsHostedSessionAdoption,
+			});
+			if (retired) {
+				const stored = this.retiredHomeAgentSummaries.get(taskId);
+				if (!stored || stored.updatedAt <= summary.updatedAt)
+					this.retiredHomeAgentSummaries.set(taskId, hydratedSummary);
+				continue;
+			}
 			if (awaitsHostedSessionAdoption) {
 				this.persistedSummariesOfTaskIdsAwaitingHostedSessionAdoption.set(taskId, cloneSummary(summary));
 			}
@@ -5600,13 +5623,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 否则已连上的面板挂在被替换掉的旧条目上，收不到之后的状态与输出。
 			const previous = this.entries.get(taskId);
 			const carried = previous && previous.active === null ? previous : null;
-			const hydratedSummary = cloneSummary(
-				reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(summary, {
-					logsReconciliation: !awaitsHostedSessionAdoption,
-				}),
-			);
 			const entry: SessionEntry = {
-				summary: hydratedSummary,
+				summary: cloneSummary(hydratedSummary),
 				active: null,
 				terminalStateMirror: carried?.terminalStateMirror ?? null,
 				terminalStateMirrorRetirementCount:
@@ -5633,7 +5651,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			const entry = this.entries.get(taskId);
 			if (entry) for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(entry.summary));
 		}
-		if (Object.values(record).some((summary) => summary.taskConversationSessionNativeIdentityRecovery))
+		if (
+			Object.keys(record).some(
+				(taskId) => this.entries.get(taskId)?.summary.taskConversationSessionNativeIdentityRecovery,
+			)
+		)
 			this.ensureStallScanRunning();
 	}
 
@@ -5680,6 +5702,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		adoptionCandidate: HostedTerminalPtySessionAdoptionCandidate,
 	): Promise<HostedTerminalPtySessionAdoptionOutcome> {
 		const taskId = adoptionCandidate.taskId;
+		if (isHomeAgentSessionId(taskId))
+			return this.refuseHostedTerminalPtySessionAdoption(adoptionCandidate, HOME_AGENT_RETIRED_EXECUTION_ERROR);
 		const entry = this.ensureEntry(taskId);
 		const persistedSummary = this.persistedSummariesOfTaskIdsAwaitingHostedSessionAdoption.get(taskId) ?? null;
 		this.persistedSummariesOfTaskIdsAwaitingHostedSessionAdoption.delete(taskId);
@@ -6173,8 +6197,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	getSummary(taskId: string): RuntimeTaskSessionSummary | null {
-		const entry = this.entries.get(taskId);
-		return entry ? cloneSummary(entry.summary) : null;
+		const summary = this.entries.get(taskId)?.summary ?? this.retiredHomeAgentSummaries.get(taskId);
+		return summary ? cloneSummary(summary) : null;
 	}
 
 	hasLiveTaskSession(taskId: string): boolean {
@@ -6224,7 +6248,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	listSummaries(): RuntimeTaskSessionSummary[] {
-		return Array.from(this.entries.values()).map((entry) => cloneSummary(entry.summary));
+		const summaries = Array.from(this.entries.values(), (entry) => cloneSummary(entry.summary));
+		for (const summary of this.retiredHomeAgentSummaries.values()) summaries.push(cloneSummary(summary));
+		return summaries;
 	}
 
 	attach(taskId: string, listener: TerminalSessionListener): (() => void) | null {
@@ -6336,6 +6362,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		request: StartTaskSessionRequest,
 		taskSessionStartOrigin: TaskSessionStartOrigin = "external_entry_point",
 	): Promise<RuntimeTaskSessionSummary> {
+		if (isRetiredHomeAgentLaunch(request, taskSessionStartOrigin))
+			throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 		assertRuntimeAgentIsNotRetired(request.agentId);
 		if (!["durable_record_rebuilt_resume", "auto_restart_after_pty_exit"].includes(taskSessionStartOrigin)) {
 			this.automaticFailureContinuationCoordinators.get(request.taskId)?.cancel("session_replaced");
@@ -6359,8 +6387,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	//   ① **会话对话族**（按构造成立）：主会话与它的全部 By the way 侧问共用同一个 worktree，这条关系
 	//      记在 taskConversationSessionMetadata 里、跨运行时重启依然可读；与 stopTaskSession 的扇出同源。
 	//   ② **已解析的 cwd 相等**：本进程内起过的会话读 restartRequest 里的启动请求，仍在跑的读
-	//      summary.workspacePath。它覆盖非同族的两种共用：同仓库下多个 inplace 任务互撞、
-	//      侧边栏 home agent 会话撞任意 inplace 任务。
+	//      summary.workspacePath。它也覆盖同仓库下多个 inplace 任务共用目录的情况。
 	// 两条线索都够不着的会话一律**不**算竞争者：漏判只会退回今天的 cwd-latest 行为（不比现状更糟），
 	// 而误判会把一条本来能正常续跑的会话拒之门外。方向刻意偏向前者。
 	private collectTaskConversationSessionsSharingExecutionWorkingDirectory(
@@ -9634,6 +9661,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	writeInput(taskId: string, data: Buffer, codexDraftExportOperationId?: string): RuntimeTaskSessionSummary | null {
+		assertNotHomeAgentSession(taskId);
 		const entry = this.entries.get(taskId);
 		const isTerminalProtocolResponseOnly =
 			// biome-ignore lint/suspicious/noControlCharactersInRegex: 终端协议必须识别 ESC/BEL 控制字符。
@@ -11345,6 +11373,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// hook 驱动时传入事件的捕获时刻（spool 晚送达时停止时刻按它记，见 SummaryWriteDomainEventTiming）。
 		domainEventTiming?: SummaryWriteDomainEventTiming & { hookEventDeliveryIdempotencyKey?: string },
 	): RuntimeTaskSessionSummary | null {
+		assertNotHomeAgentSession(taskId);
 		const entry = this.entries.get(taskId);
 		if (!entry) {
 			return null;
@@ -13613,6 +13642,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			forceStopHarnessBackgroundSessionHoldingResumeTargetConfirmedByUser?: boolean;
 		} = {},
 	): Promise<RuntimeTaskSessionSummary> {
+		if (isRetiredHomeAgentLaunch(request, taskSessionStartOrigin))
+			throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 		const additionalArguments = request.additionalAgentStartupArgumentsForThisRestart ?? [];
 		if (additionalArguments.length > 0 && request.agentId !== "codex" && request.agentId !== "antigravity")
 			throw new Error("单次补传启动参数目前仅支持 Codex 和 Google Antigravity。");
@@ -14572,6 +14603,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	}
 
 	private ensureEntry(taskId: string): SessionEntry {
+		assertNotHomeAgentSession(taskId);
 		const existing = this.entries.get(taskId);
 		if (existing) {
 			return existing;

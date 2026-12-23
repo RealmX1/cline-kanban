@@ -5,11 +5,9 @@ import { resolveAgentGuidanceDocumentPath } from "../../src/core/agent-guidance-
 import { renderTaskInitialPromptAuthoringAndStartupSettingsGuidance } from "../../src/core/task-initial-prompt-authoring-and-startup-settings-guidance";
 import {
 	combineAppendSystemPrompts,
-	renderAppendSystemPrompt,
 	renderExploratoryModeAppendSystemPrompt,
 	renderTaskCollaborationSessionResponsibilityGuidance,
 	resolveAppendSystemPromptCommandPrefix,
-	resolveHomeAgentAppendSystemPrompt,
 	resolveTaskSessionAppendSystemPrompt,
 } from "../../src/prompts/append-system-prompt";
 
@@ -81,16 +79,6 @@ describe("resolveAppendSystemPromptCommandPrefix", () => {
 });
 
 describe("精简的角色提示", () => {
-	it("侧栏保留管理职责、真实默认与按需命令参考", () => {
-		const prompt = renderAppendSystemPrompt("kanban", { agentId: "codex" });
-		expect(prompt).toContain("看板管理助手");
-		expect(prompt).toContain("不直接修改项目源码");
-		expect(prompt).toContain("当前 Agent：`codex`");
-		expect(prompt).toContain("resolvedSettings");
-		expect(prompt).toContain(resolveAgentGuidanceDocumentPath("kanban-command-reference.md"));
-		expect(prompt).not.toContain("# CLI Reference");
-		expect(prompt).not.toContain("mcp add");
-	});
 	it("任务保留真实身份、派生工作树授权和无关仓库确认边界", () => {
 		const prompt = resolveTaskSessionAppendSystemPrompt("task-1", "/workspace/derived");
 		expect(prompt).toContain("任务 ID：`task-1`");
@@ -113,11 +101,8 @@ describe("精简的角色提示", () => {
 		expect(prompt).toContain("主会话负责卡片生命周期");
 		expect(prompt).not.toContain("RVF");
 	});
-	it.each([
-		["侧栏", () => renderAppendSystemPrompt("kanban")],
-		["主任务", () => resolveTaskSessionAppendSystemPrompt("task-1", "/workspace")],
-	] as const)("%s 共享承重指导只注入一次", (_role, render) => {
-		const prompt = render();
+	it("任务起草指导只注入一次", () => {
+		const prompt = resolveTaskSessionAppendSystemPrompt("task-1", "/workspace");
 		const guidance = renderTaskInitialPromptAuthoringAndStartupSettingsGuidance();
 		expect(prompt?.split(guidance)).toHaveLength(2);
 		expect(prompt).toContain("## 目标");
@@ -141,11 +126,9 @@ describe("精简的角色提示", () => {
 		expect(reference).toContain("人工 rewind");
 		expect(reference).toContain("--expect-resolved-settings-fingerprint");
 	});
-	it("home 与任务角色互斥，空工作区不注入", () => {
+	it("旧侧栏会话与空工作区均不注入任务指导", () => {
 		expect(resolveTaskSessionAppendSystemPrompt("__home_agent__:workspace-1:codex", "/workspace")).toBeNull();
 		expect(resolveTaskSessionAppendSystemPrompt("task-1", "  ")).toBeNull();
-		expect(resolveHomeAgentAppendSystemPrompt("task-1")).toBeNull();
-		expect(resolveHomeAgentAppendSystemPrompt("__home_agent__:workspace-1:codex")).toContain("当前 Agent：`codex`");
 	});
 	it("空段不进入最终正文", () =>
 		expect(combineAppendSystemPrompts("first", null, " ", "second")).toBe("first\n\nsecond"));

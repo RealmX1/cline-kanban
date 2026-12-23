@@ -7,6 +7,7 @@ import type {
 	RuntimeWorktreeDeleteResponse,
 	RuntimeWorktreeEnsureResponse,
 } from "../core/api-contract";
+import { assertNotHomeAgentSession } from "../core/home-agent-session";
 import { refreshBaseBeforeTaskWorktreeCreation } from "../cross-device-sync/pre-creation-refresh";
 import { publicMainRef } from "../cross-device-sync/public-first";
 import { assertNoPendingPublication } from "../cross-device-sync/task-sync";
@@ -562,6 +563,7 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 	worktreeMode?: RuntimeTaskWorktreeMode;
 }): Promise<RuntimeWorktreeEnsureResponse & { warningKind?: "base_refresh" }> {
 	try {
+		assertNotHomeAgentSession(options.taskId);
 		const context = await loadWorkspaceContext(options.cwd);
 		const taskId = normalizeTaskIdForWorktreePath(options.taskId);
 		return await withTaskClosureLifecycleLocks(context.workspaceId, [taskId], async () => {
@@ -849,6 +851,7 @@ export async function deleteTaskWorktree(options: {
 	skipTaskPatchCaptureBeforeRemoval?: boolean;
 }): Promise<RuntimeWorktreeDeleteResponse> {
 	try {
+		assertNotHomeAgentSession(options.taskId);
 		// Inplace tasks share an existing worktree owned by another session; never delete it.
 		if (options.worktreeMode === "inplace") {
 			return {
@@ -906,6 +909,7 @@ export async function resolveTaskCwd(options: {
 	ensure?: boolean;
 	worktreeMode?: RuntimeTaskWorktreeMode;
 }): Promise<string> {
+	if (options.ensure) assertNotHomeAgentSession(options.taskId);
 	const context = await loadWorkspaceContext(options.cwd);
 
 	if (options.worktreeMode === "inplace") {

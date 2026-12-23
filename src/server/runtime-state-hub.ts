@@ -9,6 +9,7 @@ import {
 	projectTaskSessionSummaryForBrowser,
 	projectWorkspaceStateForBrowser,
 } from "../core/browser-task-session-summary-projection";
+import { isHomeAgentSessionId } from "../core/home-agent-session";
 import {
 	applyRuntimeStateEntityUpdate,
 	buildRuntimeStateEntityUpdate,
@@ -1210,7 +1211,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 
-	// 仅外发归属到具体任务卡的资源遥测，严格过滤 attributedTaskCardId === null（首页个人 shell / 侧栏 home agent）。
+	// 仅外发归属到具体任务卡的资源遥测，严格过滤 attributedTaskCardId === null（首页个人 shell / 历史侧栏会话）。
 	const sanitizeTaskCardOnlyResourceUsageSnapshotsForPeer = (
 		snapshots: readonly RuntimeLiveTaskResourceUsageSnapshot[],
 	): RuntimeLiveTaskResourceUsageSnapshot[] =>
@@ -1778,12 +1779,14 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		const previousSummariesByTaskId = new Map<string, RuntimeTaskSessionSummary>();
 		conversationPreviousSummariesBySubscriptionKey.set(subscriptionKey, previousSummariesByTaskId);
 		for (const summary of service.listSummaries()) {
+			if (isHomeAgentSessionId(summary.taskId)) continue;
 			previousSummariesByTaskId.set(summary.taskId, summary);
 			// 这些是服务里已有的会话（含从盘上恢复的）：只建告警边沿基线，与终端管理器的水合循环同理。
 			taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, summary);
 			queueTaskSessionSummaryBroadcast(workspaceId, summary);
 		}
 		const unsubscribe = service.onSummary((summary) => {
+			if (isHomeAgentSessionId(summary.taskId)) return;
 			const previousSummary = previousSummariesByTaskId.get(summary.taskId);
 			previousSummariesByTaskId.set(summary.taskId, summary);
 			queueTaskSessionSummaryBroadcast(workspaceId, summary);
@@ -3578,6 +3581,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				return corrected;
 			});
 			const unsubscribe = manager.onSummary((summary) => {
+				if (isHomeAgentSessionId(summary.taskId)) return;
 				void nativeActivityObserver.observeTaskSessionSummary(workspaceId, summary, () =>
 					manager.getSummary(summary.taskId),
 				);
@@ -3659,6 +3663,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			// 这个循环的条数 = 该 project 下的全部历史任务（数百条量级），但它**不是**同等数量的瞬时读盘：
 			// 观察器的闸门④把整个进程的在途探测压到常数，这里只是把条目一次性喂进它的队列。
 			for (const hydratedSummary of manager.listSummaries()) {
+				// 只读历史没有活跃条目可接受补证，不能为它建立文件监听或重试。
+				if (isHomeAgentSessionId(hydratedSummary.taskId)) continue;
 				// 水合的 summary 只建告警边沿基线：盘上残留的 warningMessage 等不是「此刻发生」的事件。
 				taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, hydratedSummary);
 				acceptedEdgeBySession.set(
@@ -3678,6 +3684,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 			// Claude 中断不发 hook：按键后的读取请求走与 summary 广播相同的观察入口（判据仍是转录中断标记）。
 			const unsubscribeInterruptionProbe = manager.onClaudeCodeUserInterruptionProbeRequested?.((summary) => {
+				if (isHomeAgentSessionId(summary.taskId)) return;
 				void nativeActivityObserver.observeTaskSessionSummary(workspaceId, summary, () =>
 					manager.getSummary(summary.taskId),
 				);

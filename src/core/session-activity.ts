@@ -1070,7 +1070,7 @@ export function isParkedAwaitingDispatchedBackgroundWork(
 // 关键区别：上面四个都读「时间戳新鲜度」，本常量读的是一次明确的状态转移（agentResponseGenerationStopped）。
 // spinner 重绘会推进 lastOutputAt、实质分类器有节流窗口，二者都不表达「这一轮已经结束」。
 //
-// 默认1小时统一适用于 task 会话、sidebar 项目会话（__home_agent__:*）、以及 error / interrupted / failed
+// 默认1小时统一适用于 task 会话、以及 error / interrupted / failed
 // 等人回合；全局配置可调整普通会话的待命保留分钟数，不设 per-kind 分档。
 export const AGENT_SESSION_RUNTIME_RECLAMATION_GRACE_PERIOD_AFTER_RESPONSE_GENERATION_STOPPED_MS = 60 * 60_000;
 

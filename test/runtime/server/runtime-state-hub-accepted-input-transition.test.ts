@@ -20,6 +20,7 @@ const mockedDependencies = vi.hoisted(() => ({
 	moveCorrectedReview: vi.fn(),
 	persistNativeReadiness: vi.fn().mockResolvedValue(true),
 	observeNativeSummary: vi.fn().mockResolvedValue(undefined),
+	observeProgress: vi.fn(),
 	wakeNativeSubmission: vi.fn(),
 	forgetNativeWorkspace: vi.fn(),
 	disposeNativeObserver: vi.fn(),
@@ -63,7 +64,7 @@ vi.mock("../../../src/server/agent-session-response-generation-stop-observer", (
 }));
 vi.mock("../../../src/server/persisted-agent-transcript-conversation-progress-observer", () => ({
 	createPersistedAgentTranscriptConversationProgressObserver: () => ({
-		observeTaskSessionSummary: () => {},
+		observeTaskSessionSummary: mockedDependencies.observeProgress,
 		forgetWorkspace: () => {},
 		dispose: () => {},
 	}),
@@ -211,6 +212,18 @@ describe("runtime-state-hub 服务端输入接受边沿", () => {
 		if (previousHome === undefined) delete process.env.HOME;
 		else process.env.HOME = previousHome;
 		temporaryHome.cleanup();
+	});
+
+	it("旧侧栏的未确认摘要在水合和推流时都不触发原生观察或转录探针", () => {
+		const historical = { ...makeSummary("pending"), taskId: "__home_agent__:workspace:codex" };
+		const { emit } = trackedHub([historical]);
+		emit(historical);
+		expect(mockedDependencies.observeNativeSummary).not.toHaveBeenCalled();
+		expect(mockedDependencies.observeProgress).not.toHaveBeenCalled();
+		expect(mockedDependencies.wakeNativeSubmission).not.toHaveBeenCalled();
+		emit(makeSummary("pending"));
+		expect(mockedDependencies.observeNativeSummary).toHaveBeenCalledTimes(1);
+		expect(mockedDependencies.observeProgress).toHaveBeenCalledTimes(1);
 	});
 
 	it("历史补证标记不会触发卡片移列", async () => {

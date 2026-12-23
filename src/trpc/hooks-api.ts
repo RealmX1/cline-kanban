@@ -18,6 +18,7 @@ import {
 	isTaskNotificationOrphanedByPreviousAgentSessionIncarnation,
 } from "../core/harness-generated-restoration-prompt";
 import { classifyHookUserTurnKind } from "../core/harness-user-turn-kind-collection";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
 import { classifyHookEventAsMainAgentConversationModelRequestDispatch } from "../core/main-agent-conversation-model-request-dispatch-hook-event-classification";
 import { resolveHookReviewLifecyclePromptSubmissionOrdering } from "../core/recoverable-hook-review-lifecycle-event";
 import {
@@ -252,6 +253,12 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 		let hookNotificationAlreadyProcessed = false;
 		try {
 			const body = withClaudeCodePastedContentWrappersRemovedFromSubmittedPrompt(parseHookIngestRequest(input));
+			if (isHomeAgentSessionId(body.taskId))
+				return {
+					ok: false,
+					failureKind: "permanent_business_rejection",
+					error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+				};
 			// 旧 CLI 与 host spool 也可能送来污染事件；必须先于通知归档、身份持久化与任何主会话写入。
 			if (
 				body.agentNativeConversationSessionIdentity &&
@@ -1233,6 +1240,9 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 		ingestRecoverableLifecycleEvent: ingestHookEventOnce,
 		ingest: async (input) => {
 			const looselyReadHookIngestRequest = input as Partial<RuntimeHookIngestRequest> | null;
+			// 在排空 spool 和持久受理前走同一拒绝路径，避免为已退役会话生成新事件。
+			if (typeof looselyReadHookIngestRequest?.taskId === "string" && isHomeAgentSessionId(input.taskId))
+				return ingestHookEventOnce(input);
 			if (
 				deps.drainPendingHookSpoolEntriesBeforeDirectHookIngest &&
 				typeof looselyReadHookIngestRequest?.workspaceId === "string" &&

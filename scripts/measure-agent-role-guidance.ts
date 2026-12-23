@@ -3,7 +3,6 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { quoteShellArg } from "../src/core/shell";
 import {
-	renderAppendSystemPrompt,
 	renderTaskCollaborationSessionResponsibilityGuidance,
 	renderTaskSessionWorktreeGuardPrompt,
 } from "../src/prompts/append-system-prompt";
@@ -32,12 +31,11 @@ const taskId = "a289f",
 	cwd = "/workspace/task",
 	commandPrefix = "kanban";
 const baseline = runInNewContext(
-	`${historicalModules}\n({task:renderTaskSessionWorktreeGuardPrompt(taskId,cwd,commandPrefix),sidebar:renderAppendSystemPrompt(commandPrefix,{agentId:"codex"}),collaboration:renderTaskSessionWorktreeGuardPrompt(taskId,cwd,commandPrefix)+"\\n\\n"+renderTaskCollaborationSessionResponsibilityGuidance(taskId,"collaborator")})`,
+	`${historicalModules}\n({task:renderTaskSessionWorktreeGuardPrompt(taskId,cwd,commandPrefix),collaboration:renderTaskSessionWorktreeGuardPrompt(taskId,cwd,commandPrefix)+"\\n\\n"+renderTaskCollaborationSessionResponsibilityGuidance(taskId,"collaborator")})`,
 	{ packageJson: { version: "0.1.68" }, quoteShellArg, taskId, cwd, commandPrefix },
 ) as Record<string, string>;
 const current = {
 	task: renderTaskSessionWorktreeGuardPrompt(taskId, cwd, commandPrefix),
-	sidebar: renderAppendSystemPrompt(commandPrefix, { agentId: "codex" }),
 	collaboration: `${renderTaskSessionWorktreeGuardPrompt(taskId, cwd, commandPrefix)}\n\n${renderTaskCollaborationSessionResponsibilityGuidance(taskId, "collaborator")}`,
 };
 function measure(text: string) {
@@ -53,7 +51,7 @@ process.stdout.write(
 				commandPrefix,
 				scope: "角色流程说明；不含用户需求、动态关系邻域、AGENTS.md 或模型提供方指令",
 			},
-			planReportedBaselineCharacters: { task: 8895, sidebar: 16045, collaboration: 9071 },
+			planReportedBaselineCharacters: { task: 8895, collaboration: 9071 },
 			roles: Object.fromEntries(
 				Object.entries(current).map(([role, prompt]) => {
 					const before = measure(baseline[role]);

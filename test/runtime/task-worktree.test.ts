@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR } from "../../src/core/home-agent-session";
 import { createTempDir } from "../utilities/temp-dir";
 
 const childProcessMocks = vi.hoisted(() => ({
@@ -184,6 +185,35 @@ describe.sequential("task-worktree serialization", () => {
 
 	afterEach(() => {
 		vi.clearAllMocks();
+	});
+
+	it.each(["branch", "inplace"] as const)("旧侧栏身份不能创建或删除工作树（%s）", async (worktreeMode) => {
+		const taskId = " __home_agent__:workspace-1:codex ";
+		const input = { cwd: "/unused-repo", taskId, baseRef: "main", worktreeMode };
+		const refusal = { ok: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
+		await expect(ensureTaskWorktreeIfDoesntExist(input)).resolves.toMatchObject({ ...refusal, path: null });
+		await expect(resolveTaskCwd({ ...input, ensure: true })).rejects.toThrow(HOME_AGENT_RETIRED_EXECUTION_ERROR);
+		await expect(deleteTaskWorktree({ repoPath: input.cwd, taskId, worktreeMode })).resolves.toMatchObject({
+			...refusal,
+			removed: false,
+		});
+		expect(workspaceStateMocks.loadWorkspaceContext).not.toHaveBeenCalled();
+		expect(workspaceStateMocks.getTaskWorktreesHomePath).not.toHaveBeenCalled();
+		expect(childProcessMocks.execFilePromise).not.toHaveBeenCalled();
+	});
+
+	it("旧身份仍能只读解析原项目目录", async () => {
+		const cwd = "/unused-repo";
+		workspaceStateMocks.loadWorkspaceContext.mockResolvedValue({ repoPath: cwd });
+		await expect(
+			resolveTaskCwd({
+				cwd,
+				taskId: "__home_agent__:workspace-1:codex",
+				baseRef: "main",
+				worktreeMode: "inplace",
+				ensure: false,
+			}),
+		).resolves.toBe(cwd);
 	});
 
 	it("serializes submodule initialization across concurrent worktree creation", async () => {

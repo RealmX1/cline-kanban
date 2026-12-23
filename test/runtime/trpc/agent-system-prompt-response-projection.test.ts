@@ -37,7 +37,10 @@ const summary: RuntimeTaskSessionSummary = {
 	},
 };
 
-function createTestCaller() {
+function createTestCaller(
+	recordExplicitTaskConversationSessionStart = vi.fn(async () => {}),
+	claims?: Record<string, string>,
+) {
 	const response = { ok: true, summary };
 	const cardSnapshot = {
 		workspaceId: workspaceScope.workspaceId,
@@ -55,7 +58,7 @@ function createTestCaller() {
 		taskSessionSummaryPersistedInWorkspaceSessionsFile: summary,
 	} as const;
 	const runtimeApi = {
-		recordExplicitTaskConversationSessionStart: async () => {},
+		recordExplicitTaskConversationSessionStart,
 		startTaskSession: async () => response,
 		refreshTaskTerminal: async () => response,
 		listTaskConversationSessions: async () => ({ sessions: [summary], creations: [] }),
@@ -85,13 +88,44 @@ function createTestCaller() {
 		requestedWorkspaceId: workspaceScope.workspaceId,
 		workspaceScope,
 		kanbanRequestOriginActorEvidence: {
-			decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+			decodedCliActorClaimsRequestHeader: claims
+				? {
+						cliActorClaimsRequestHeaderStatus: "present",
+						claims: { claimedEnvironmentVariableValuesByName: claims },
+					}
+				: { cliActorClaimsRequestHeaderStatus: "absent" },
 			webUiPageLoadRequestOriginNonceVerificationStatus: "verified",
 		},
 		runtimeApi,
 		taskCardActionApi,
 	} as unknown as RuntimeTrpcContext);
 }
+
+describe("旧侧栏的路由门禁", () => {
+	const retiredId = "__home_agent__:workspace:claude";
+	it("显式启动和刷新不能清除旧会话的停止标记", async () => {
+		const recordStart = vi.fn(async () => {});
+		const caller = createTestCaller(recordStart);
+		for (const response of await Promise.all([
+			caller.runtime.startTaskSession({ taskId: retiredId, baseRef: "main", prompt: "" }),
+			caller.runtime.refreshTaskTerminal({ taskId: retiredId }),
+		]))
+			expect(response).toMatchObject({ ok: false, error: expect.stringContaining("旧侧栏 Agent 已退役") });
+		expect(recordStart).not.toHaveBeenCalled();
+		await caller.runtime.refreshTaskTerminal({ taskId });
+		expect(recordStart).toHaveBeenCalledExactlyOnceWith(workspaceScope, taskId);
+	});
+	it.each(["KANBAN_TASK_ID", "KANBAN_TASK_CONVERSATION_SESSION_ID"])(
+		"%s 为旧身份时拒绝写入但保留查询",
+		async (key) => {
+			const recordStart = vi.fn(async () => {});
+			const caller = createTestCaller(recordStart, { [key]: retiredId });
+			await expect(caller.runtime.refreshTaskTerminal({ taskId })).rejects.toThrow("旧侧栏 Agent 已退役");
+			expect(recordStart).not.toHaveBeenCalled();
+			expect((await caller.runtime.listTaskConversationSessions({ taskId })).sessions).toHaveLength(1);
+		},
+	);
+});
 
 describe("system prompt evidence is scoped to the editor", () => {
 	it("projects list and detail responses", async () => {

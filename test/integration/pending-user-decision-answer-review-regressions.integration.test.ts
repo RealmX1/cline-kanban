@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AcpTaskSessionService } from "../../src/acp-client-session/acp-task-session-service";
 import { runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR } from "../../src/core/home-agent-session";
 import {
 	createPendingTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
@@ -94,6 +95,71 @@ async function scenario(run: (workspaceId: string) => Promise<void>) {
 }
 
 describe.sequential("RVF 问答边界回归", () => {
+	it("旧侧栏问答只进历史，工作区对账与显式操作均不改写，普通任务仍可作答", async () => {
+		await scenario(async (workspaceId) => {
+			const [pending] = await readAgentRaisedPendingUserDecisions(workspaceId);
+			const delivery = createAgentRaisedPendingUserDecisionAnswerDelivery({
+				ensureTaskSessionReadyForDelivery: async () => true,
+				deliverTaskSessionInput: async () => unconfirmedReceipt,
+			});
+			await delivery.answerPendingUserDecision(answer(workspaceId));
+			const [answered] = await readAgentRaisedPendingUserDecisions(workspaceId);
+			const taskId = `__home_agent__:${workspaceId}:claude`;
+			const path = join(getWorkspaceDirectoryPath(workspaceId), "agent-raised-pending-user-decisions.json");
+			const persisted = JSON.stringify([
+				{ ...answered, taskId },
+				{
+					...pending,
+					taskId: "retired-question",
+					decisionId: "bound",
+					binding: { workspaceTaskId: taskId, taskCreatedAt: 1, conversationSessionId: "retired-question" },
+				},
+				{ ...pending, decisionId: "normal" },
+			]);
+			await writeFile(path, persisted);
+			const getSummary = vi.fn(() => null);
+			const runtime = createRuntimeApi({
+				getScopedTerminalManager: async () => ({ getSummary }),
+				getScopedAcpTaskSessionService: async () => ({ getSummary }),
+			} as unknown as CreateRuntimeApiDependencies);
+			const scope = { workspaceId, workspacePath: "/isolated" };
+			expect(await reconcilePendingUserDecisionAnswerDeliveriesForWorkspace({ workspaceId, getSummary })).toBeNull();
+			expect((await runtime.listAgentRaisedPendingUserDecisions(scope, {})).decisions).toMatchObject([
+				{ decisionId: "normal" },
+			]);
+			expect((await runtime.listAgentRaisedPendingUserDecisions(scope, { taskId })).decisions).toEqual([]);
+			const rejected = { ok: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
+			expect(
+				await runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery(scope, { decisionId }),
+			).toMatchObject(rejected);
+			expect(await runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled(scope, { decisionId })).toMatchObject(
+				rejected,
+			);
+			expect(await runtime.answerAgentRaisedPendingUserDecision(scope, answer(workspaceId))).toMatchObject(rejected);
+			expect(
+				await runtime.answerAgentRaisedPendingUserDecision(scope, { ...answer(workspaceId), decisionId: "bound" }),
+			).toMatchObject(rejected);
+			expect(
+				await runtime.saveAgentRaisedPendingUserDecisionAnswerDraft(scope, {
+					taskId: "retired-question",
+					decisionId: "bound",
+					orderedQuestionAnswers: [],
+				}),
+			).toMatchObject(rejected);
+			expect(await runtime.dismissAgentRaisedPendingUserDecision(scope, { decisionId: "bound" })).toMatchObject(
+				rejected,
+			);
+			expect(getSummary).not.toHaveBeenCalled();
+			expect(
+				(await runtime.listAgentRaisedUserDecisionHistoryForTask(scope, { taskId })).historyEntries,
+			).toMatchObject([{ taskId, resolution: "answered_in_kanban_panel" }]);
+			expect(await readFile(path, "utf8")).toBe(persisted);
+			expect(
+				await delivery.answerPendingUserDecision({ ...answer(workspaceId), decisionId: "normal" }),
+			).toMatchObject({ ok: true });
+		});
+	});
+
 	it("同文的新问题答案不能关闭先前未确认的独立问题", async () => {
 		await scenario(async (workspaceId) => {
 			const path = join(getWorkspaceDirectoryPath(workspaceId), "native.jsonl");

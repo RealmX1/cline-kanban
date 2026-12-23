@@ -51,11 +51,8 @@ export async function saveSystemPromptSetting(request: unknown): Promise<SystemP
 		}
 		const next = { ...current, [layer]: value, revision: current.revision + 1 };
 		if (harness === "codex" && layer !== "nativeBase") {
-			const guidanceLayers = layer === "extraAppend" ? (["taskGuidance", "sidebarGuidance"] as const) : [layer];
-			for (const guidanceLayer of guidanceLayers) {
-				const guidance = combineAppendSystemPrompts(next[guidanceLayer], next.extraAppend);
-				if (guidance !== null) formatCodexDeveloperInstructionsLaunchArgument(guidance);
-			}
+			const guidance = combineAppendSystemPrompts(next.taskGuidance, next.extraAppend);
+			if (guidance !== null) formatCodexDeveloperInstructionsLaunchArgument(guidance);
 		}
 		await lockedFileSystem.writeJsonFileAtomic(path, next, { lock: null, fileMode: 0o600, durable: true });
 		return next;

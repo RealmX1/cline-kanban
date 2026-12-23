@@ -631,6 +631,11 @@ import {
 	duplicateProjectConsolidationResultSchema,
 } from "../core/duplicate-project-consolidation-contract";
 import {
+	HOME_AGENT_RETIRED_EXECUTION_ERROR,
+	isHomeAgentSessionId,
+	isRetiredHomeAgentLaunch,
+} from "../core/home-agent-session";
+import {
 	independentTaskCreationDraftEditSchema,
 	independentTaskCreationDraftRequestSchema,
 	independentTaskCreationDraftSchema,
@@ -2179,6 +2184,23 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 // 裸 tRPC 调用方，而 live 事件写入后不能改写。签发 nonce 的 procedure 本身不过这道闸（它就是重取的入口）。
 const procedureRejectingUnknownWebUiPageLoadRequestOriginNonce = peerKanbanInstanceIngressGuardedBaseProcedure.use(
 	async ({ ctx, next, type }) => {
+		if (type === "mutation") {
+			const { peerKanbanInstanceRequestOrigin, decodedCliActorClaimsRequestHeader: decoded } =
+				ctx.kanbanRequestOriginActorEvidence;
+			if (
+				peerKanbanInstanceRequestOrigin?.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind ===
+				"kanban_home_sidebar_agent_session_not_a_work_unit"
+			)
+				throw new TRPCError({ code: "FORBIDDEN", message: HOME_AGENT_RETIRED_EXECUTION_ERROR });
+			if (decoded.cliActorClaimsRequestHeaderStatus === "present") {
+				const claims = decoded.claims.claimedEnvironmentVariableValuesByName;
+				if (
+					isHomeAgentSessionId(claims.KANBAN_TASK_ID) ||
+					isHomeAgentSessionId(claims.KANBAN_TASK_CONVERSATION_SESSION_ID)
+				)
+					throw new TRPCError({ code: "FORBIDDEN", message: HOME_AGENT_RETIRED_EXECUTION_ERROR });
+			}
+		}
 		if (ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "unknown") {
 			throw new TRPCError({
 				code: "PRECONDITION_FAILED",
@@ -3524,6 +3546,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskSessionStartRequestSchema)
 		.output(runtimeTaskSessionStartResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			// 显式启动会清除 Stop 记录，须先拒绝历史身份。
+			if (isRetiredHomeAgentLaunch(input, input.taskSessionStartOriginDeclaredByClient))
+				return { ok: false, summary: null, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			await assertOrdinaryOperation(ctx, input);
 			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.prompt);
 			const isExplicitStart =
@@ -3659,6 +3684,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskTerminalRefreshRequestSchema)
 		.output(runtimeTaskTerminalRefreshResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			// 显式启动会清除 Stop 记录，须先拒绝历史身份。
+			if (isRetiredHomeAgentLaunch(input, input.taskSessionStartOriginDeclaredByClient))
+				return { ok: false, summary: null, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			if (
 				!input.taskSessionStartOriginDeclaredByClient ||
 				input.taskSessionStartOriginDeclaredByClient === "external_entry_point"
@@ -6155,6 +6183,8 @@ const runtimeApplicationTaskConversationHistoryCacheProcedureRouter = t.router({
 		.input(runtimeTaskConversationHistoryCacheClearSessionRequestSchema)
 		.output(runtimeTaskConversationHistoryCacheClearSessionResponseSchema)
 		.mutation(async ({ input }) => {
+			if (isHomeAgentSessionId(input.workspaceTaskId) || isHomeAgentSessionId(input.taskConversationSessionId))
+				throw new TRPCError({ code: "FORBIDDEN", message: HOME_AGENT_RETIRED_EXECUTION_ERROR });
 			if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
 				const peerTarget = parsePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId);
 				if (!peerTarget) {

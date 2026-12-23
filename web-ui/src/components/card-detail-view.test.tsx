@@ -2194,7 +2194,7 @@ describe("CardDetailView", () => {
 		// 详情视图只负责让其中的终端知道自己挂在接管这条热键的视图里。
 		it("详情视图里的每个终端面板都声明自己是切卡热键的接管者", async () => {
 			// alt+↑/↓ 能不能穿过 xterm，取决于终端知不知道「自己挂在注册了这条热键的视图里」。
-			// 这条声明只有详情视图该给：首页底部 shell 终端与首页侧栏 agent 终端没有接管者，
+			// 这条声明只有详情视图该给：首页底部 shell 终端没有接管者，
 			// 它们若也拿到 true，按键就会掉进「xterm 不处理、document 也不接」的两不管地带。
 			mockAgentTerminalPanel.mockClear();
 			await act(async () => {
@@ -2339,7 +2339,7 @@ describe("CardDetailView", () => {
 		const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 		const readSystemPromptSpy = vi.spyOn(agentSystemPromptQueries, "readAgentSystemPromptEditor").mockResolvedValue({
 			settings: { revision: 0, taskGuidance: null, sidebarGuidance: null, extraAppend: null, nativeBase: null },
-			templates: { taskGuidance: "默认任务指导", sidebarGuidance: "默认 Sidebar 指导" },
+			templates: { taskGuidance: "默认任务指导" },
 			nextLaunch: {
 				kanbanGuidance: "默认任务指导",
 				generatedGuidance: [],

@@ -66,7 +66,7 @@ const editablePromptText = z
 	.max(120_000)
 	.refine((text) => !text.includes("\0"), "提示词不能包含 NUL");
 const systemPromptLayerInput = z.object({
-	layer: z.enum(["extraAppend", "taskGuidance", "sidebarGuidance", "nativeBase"]),
+	layer: z.enum(["extraAppend", "taskGuidance", "nativeBase"]),
 	value: editablePromptText.nullable(),
 });
 const systemPromptLayerInputWithLimits = systemPromptLayerInput.superRefine(({ layer, value }, context) => {
@@ -77,7 +77,7 @@ const systemPromptLayerInputWithLimits = systemPromptLayerInput.superRefine(({ l
 	// 各 Harness 均可经 argv/env 交付，限制单次编辑在跨平台启动参数预算内。
 	if (new TextEncoder().encode(value).length > (layer === "nativeBase" ? 100_000 : 24_000))
 		context.addIssue({ code: z.ZodIssueCode.custom, path: ["value"], message: "提示词超出启动通道的文本大小限制。" });
-	if (layer === "taskGuidance" || layer === "sidebarGuidance") {
+	if (layer === "taskGuidance") {
 		const estimated = value.replace(systemPromptTemplateVariablePattern, (_, key: string) =>
 			"x".repeat(templateVariableByteBudget[key] ?? 0),
 		);
@@ -93,6 +93,7 @@ export const systemPromptSettingsSchema = z.object({
 	revision: z.number().int().nonnegative(),
 	extraAppend: editablePromptText.nullable(),
 	taskGuidance: editablePromptText.nullable(),
+	// 旧配置随其他层保存，已退出编辑与启动。
 	sidebarGuidance: editablePromptText.nullable(),
 	nativeBase: editablePromptText.nullable(),
 });
@@ -142,7 +143,7 @@ export const systemPromptEditorRequestSchema = z.object({
 
 export const systemPromptEditorResponseSchema = z.object({
 	settings: systemPromptSettingsSchema,
-	templates: z.object({ taskGuidance: z.string(), sidebarGuidance: z.string() }),
+	templates: z.object({ taskGuidance: z.string() }),
 	nextLaunch: z.object({
 		kanbanGuidance: z.string().nullable(),
 		extraAppend: z.string().nullable(),

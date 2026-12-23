@@ -95,6 +95,22 @@ describe("运行时重启后的原生接受补证", () => {
 		await rm(directory, { recursive: true, force: true });
 	});
 
+	it("只读旧侧栏的发送记录，跳过原生补证和回写", async () => {
+		await withTaskMessageInjectionLedgerLock(ledgerPath, async (records) => ({
+			records: records.map((record) => ({ ...record, attempt_id: "__home_agent__:workspace:codex" })),
+			result: undefined,
+		}));
+		const before = await readFile(ledgerPath, "utf8");
+		const getSummary = vi.fn(() => summary);
+		await reconcileWorkspaceCodexNativePromptDeliveryAcceptances({
+			workspaceId: "workspace",
+			ledgerPath,
+			getSummary,
+		});
+		expect(getSummary).not.toHaveBeenCalled();
+		expect(await readFile(ledgerPath, "utf8")).toBe(before);
+	});
+
 	it("当前原生分支改变仍可确认历史接受，保留失败和发送次数，重启不重复查询已确认记录", async () => {
 		const deliver = vi.fn<typeof deliverCodexNativePromptWithoutChangingComposer>(async (input) => {
 			expect(input.reconcileAcceptanceOnly).toBe(true);

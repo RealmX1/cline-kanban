@@ -29,7 +29,7 @@
 | `kanbanActorKind` | 类别 |
 | --- | --- |
 | `kanban_web_ui_user_gesture_with_verified_page_load_nonce` | 人工 |
-| `kanban_board_card_work_unit`、`kanban_unmanaged_standalone_agent_conversation_session_work_unit`、`kanban_home_sidebar_agent_session_not_a_work_unit` | Agent。任务终端里人手敲的 CLI 也落在这里：CLI 永远不记为用户 |
+| `kanban_board_card_work_unit`、`kanban_unmanaged_standalone_agent_conversation_session_work_unit`、`kanban_home_sidebar_agent_session_not_a_work_unit` | Agent。旧侧栏身份仅用于历史归类。任务终端里人手敲的 CLI 也落在这里：CLI 永远不记为用户 |
 | `kanban_runtime_system_component` | 系统代为执行；有 `onBehalfOf` 时它就是派生来源 |
 | `kanban_web_ui_client_side_automation_with_verified_page_load_nonce` | 系统代为执行（浏览器端自动流转） |
 | Web 缺标注请求、无环境 CLI、裸 tRPC 调用方、`unresolved_actor` | 无法判定（附原因；`unresolved_actor` 还附 `unresolvedActorReason`） |
@@ -45,7 +45,7 @@
 - **记录状态** `recordState`：
   - `recorded`：账本见到了这一世的建卡事件。
   - `not_recorded`：`card_predates_relation_ledger_live_capture`（首次见于激活基线）、`creation_not_captured_by_ledger`（先见到修改、没见到建卡，例如漏斗之外的写入）、`card_unknown_to_relation_ledger`、`claimed_from_other_kanban_instance_without_imported_creation_origin`（认领来的卡没有合规的创始来源导入：认领动作不是创建，不把认领发起人当创建者）。
-- **派生来源为空**时 `derivationSourceAbsence` 说明是哪种：`not_derived_from_a_work_unit`（例如界面里直接新建、侧边栏 agent）或 `not_determinable`（创建者无法判定，派生来源同样无从判定）。
+- **派生来源为空**时 `derivationSourceAbsence` 说明是哪种：`not_derived_from_a_work_unit`（例如界面里直接新建、历史侧栏 agent）或 `not_determinable`（创建者无法判定，派生来源同样无从判定）。
   - `unavailable`：投影读不到（runtime 离线、账本不可用、旧 runtime 没有这个 procedure）。
 - **来源会话的核对**：
   - 分出独立任务：侧会话 ID 由 runtime 记下（`recorded_by_kanban_runtime`）。

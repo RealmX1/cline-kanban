@@ -7,6 +7,7 @@ import {
 	type RuntimeTaskSessionSummary,
 	runtimeHookIngestRequestSchema,
 } from "../core/api-contract";
+import { isHomeAgentSessionId } from "../core/home-agent-session";
 import {
 	projectRecoverableHookReviewLifecycleEvent,
 	type RecoverableHookReviewLifecycleEvent,
@@ -310,7 +311,10 @@ export class RecoverableHookReviewLifecycleEventDeliveries {
 					return existing;
 				}
 				// 已受理的记录永不为新事件让位；容量不足让发送者保留原条目。
-				if (file.deliveries.filter((entry) => !isTerminal(entry)).length >= 512)
+				if (
+					file.deliveries.filter((entry) => !isTerminal(entry) && !isHomeAgentSessionId(entry.request.taskId))
+						.length >= 512
+				)
 					throw new Error("生命周期恢复待对账容量已满。");
 				const admittedAtEpochMs = this.readNow();
 				const acceptedProjection = {
@@ -707,6 +711,7 @@ export class RecoverableHookReviewLifecycleEventDeliveries {
 			(a, b) => a.receivedSequenceNumber - b.receivedSequenceNumber,
 		)) {
 			if (this.stopping) return;
+			if (isHomeAgentSessionId(delivery.request.taskId)) continue;
 			if (
 				(!isTerminal(delivery) ||
 					(delivery.status === "application_confirmed" && !delivery.reviewNotificationReconciliationCompleted)) &&

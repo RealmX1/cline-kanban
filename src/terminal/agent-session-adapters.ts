@@ -23,7 +23,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 } from "../core/api-contract";
-import { isHomeAgentSessionId } from "../core/home-agent-session";
+import { assertNotHomeAgentSession } from "../core/home-agent-session";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
 import { resolveOmpApprovalModeFlagValue } from "../core/omp-approval-mode-flag";
 import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
@@ -1300,7 +1300,7 @@ function prependTaskSessionGuidanceToPrompt(input: AgentAdapterLaunchInput): str
 	const hasExtractedContextBundle = Boolean(
 		input.taskConversationSessionMetadata?.extractedContextBundleDirectoryPath?.trim(),
 	);
-	if (!guidance || (isHomeAgentSessionId(input.taskId) && !input.systemPromptPlan?.usesCustomGuidance)) {
+	if (!guidance) {
 		return input.prompt;
 	}
 	if (!input.prompt.trim()) {
@@ -3360,6 +3360,7 @@ function doesPreparedAgentLaunchCarryInterWorkUnitRelationNeighborhoodAppendSyst
 }
 
 export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promise<PreparedAgentLaunch> {
+	assertNotHomeAgentSession(input.taskId, input.taskConversationSessionMetadata?.workspaceTaskId);
 	if (input.agentId === "cline") throw new Error(CLINE_AGENT_RETIRED_EXECUTION_ERROR);
 	const preparedPrompt = await prepareTaskPromptWithImages({
 		prompt: input.prompt,

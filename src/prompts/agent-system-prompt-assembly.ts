@@ -20,7 +20,6 @@ import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 import { readSystemPromptSettings } from "./agent-system-prompt-settings";
 import {
 	combineAppendSystemPrompts,
-	renderAppendSystemPrompt,
 	renderByTheWaySessionOptionalReportGuidance,
 	renderExtractedContextBundleGuidance,
 	renderTaskCollaborationSessionResponsibilityGuidance,
@@ -47,7 +46,7 @@ export function systemPromptHandedToHarness(source: string, text: string | null)
 	return { status: "handed_to_harness", source, text };
 }
 
-export function getSystemPromptDefaultTemplates(harness: RuntimeAgentId) {
+export function getSystemPromptDefaultTemplates() {
 	return {
 		taskGuidance: renderTaskSessionWorktreeGuardPrompt(
 			"{{taskId}}",
@@ -55,10 +54,6 @@ export function getSystemPromptDefaultTemplates(harness: RuntimeAgentId) {
 			"{{commandPrefix}}",
 			"{{commandReferencePath}}",
 		),
-		sidebarGuidance: renderAppendSystemPrompt("{{commandPrefix}}", {
-			agentId: harness,
-			commandReferencePath: "{{commandReferencePath}}",
-		}),
 	};
 }
 
@@ -113,10 +108,8 @@ export function renderSessionGeneratedSystemPromptGuidance(context: SystemPrompt
 }
 
 function selectKanbanGuidanceTemplate(context: SystemPromptContext, settings?: SystemPromptSettings) {
-	const isSidebar = isHomeAgentSessionId(context.taskId);
-	const layer = isSidebar ? "sidebarGuidance" : "taskGuidance";
-	if (!isSidebar && !context.cwd.trim()) return null;
-	return settings?.[layer] ?? getSystemPromptDefaultTemplates(context.agentId)[layer];
+	if (isHomeAgentSessionId(context.taskId) || !context.cwd.trim()) return null;
+	return settings?.taskGuidance ?? getSystemPromptDefaultTemplates().taskGuidance;
 }
 
 export function renderKanbanSystemPromptGuidance(context: SystemPromptContext, settings?: SystemPromptSettings) {
@@ -200,9 +193,8 @@ export async function prepareSessionSystemPrompt(
 		...generatedGuidance.map(({ text }) => text),
 		extraAppend,
 	);
-	const currentLayer = isHomeAgentSessionId(context.taskId) ? "sidebarGuidance" : "taskGuidance";
 	const usesCustomGuidance = Boolean(
-		inherited?.usesCustomGuidance ?? (settings?.[currentLayer] != null || settings?.extraAppend != null),
+		inherited?.usesCustomGuidance ?? (settings?.taskGuidance != null || settings?.extraAppend != null),
 	);
 	const snapshot: SessionSystemPromptSnapshot | null = harness.success
 		? {

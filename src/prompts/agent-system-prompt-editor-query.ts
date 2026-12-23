@@ -8,7 +8,6 @@ import {
 	type systemPromptEditorRequestSchema,
 } from "../core/agent-system-prompt-contract";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
-import { createHomeAgentSessionId } from "../core/home-agent-session";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 import { parseOpenCodeConfigObject, readOpenCodeExplicitSystemPromptSource } from "../terminal/opencode-system-prompt";
@@ -93,16 +92,13 @@ export async function readSystemPromptEditor(
 	scope?: { workspaceId: string; workspacePath: string } | null,
 ) {
 	const settings = await readSystemPromptSettings(request.harness);
-	const templates = getSystemPromptDefaultTemplates(request.harness);
+	const templates = getSystemPromptDefaultTemplates();
 	const previewSettings = request.draft ? { ...settings, [request.draft.layer]: request.draft.value } : settings;
-	const previewsSidebar = !request.task && request.draft?.layer === "sidebarGuidance";
 	let summary: RuntimeTaskSessionSummary | undefined;
 	let startsInPlanMode = false;
 	let sourceLookupCwd: string | undefined;
 	let context: SystemPromptContext = {
-		taskId: previewsSidebar
-			? createHomeAgentSessionId(scope?.workspaceId ?? "preview", request.harness)
-			: "<任务 ID>",
+		taskId: "<任务 ID>",
 		cwd: "<任务工作区>",
 		agentId: request.harness,
 	};
@@ -160,8 +156,7 @@ export async function readSystemPromptEditor(
 		recordedLaunch?.base ??
 		unrecordedSystemPrompt;
 	const explicitSources = await readExplicitSourcesForNextLaunch(request.harness, sourceLookupCwd, startsInPlanMode);
-	const guidanceLayer = previewsSidebar ? "sidebarGuidance" : "taskGuidance";
-	const usesCustomGuidance = previewSettings[guidanceLayer] !== null || previewSettings.extraAppend !== null;
+	const usesCustomGuidance = previewSettings.taskGuidance !== null || previewSettings.extraAppend !== null;
 	const preservesKanbanAppend =
 		!explicitSources.append || (request.harness !== "codex" && !(request.harness === "omp" && usesCustomGuidance));
 	const extraAppend = preservesKanbanAppend ? previewSettings.extraAppend : null;

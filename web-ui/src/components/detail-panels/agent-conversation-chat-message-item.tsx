@@ -1271,7 +1271,7 @@ export const AgentConversationChatMessageItem = React.memo(function AgentConvers
 		optionId: string | null,
 	) => Promise<{ ok: boolean; message?: string }>;
 	// Session Map 聊天内锚（蓝图 §C.2）：按 id 查服务端 map 集合的解析器与点击回调。
-	// 缺省（无集合上下文，如 home 侧栏）时 marker 段不渲染 chip——整条 marker 按不可见处理。
+	// 缺省（无集合上下文）时 marker 段不渲染 chip——整条 marker 按不可见处理。
 	resolveConversationAnchor?: ResolveConversationAnchor | null;
 	onConversationAnchorClick?: (anchorId: string) => void;
 } & DeferredBodyInteractionProps): ReactElement {

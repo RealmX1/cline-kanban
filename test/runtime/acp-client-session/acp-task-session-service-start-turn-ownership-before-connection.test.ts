@@ -124,7 +124,16 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 		expect(service.getSummary(TASK_ID)?.agentWorkProgressEntries).toBeUndefined();
 	});
 
-	it.each(["task-1", "__home_agent__:workspace-1:omp"])("%s 的 ACP 初始请求包含共享起草指导", async (taskId) => {
+	it("旧侧栏 ACP 会话在建连和输入前拒绝", async () => {
+		const { service, emittedSummaries } = startServiceWithSummaryRecorder();
+		const taskId = "__home_agent__:workspace-1:omp";
+		await expect(service.startTaskSession(buildStartRequest({ taskId }))).rejects.toThrow("旧侧栏 Agent 已退役");
+		await expect(service.sendTaskSessionInput(taskId, "test")).rejects.toThrow("旧侧栏 Agent 已退役");
+		expect(emittedSummaries).toHaveLength(0);
+	});
+
+	it("任务的 ACP 初始请求包含共享起草指导", async () => {
+		const taskId = "task-1";
 		const { service } = startServiceWithSummaryRecorder();
 		const { settleAsEstablished } = createPendingTaskConnection();
 		const prompt = "$cline-kanban-local-deploy";

@@ -248,6 +248,16 @@ describe.sequential("Antigravity 问答全链路隔离集成闭环", () => {
 			expect(history.historyEntries).toHaveLength(1);
 			expect(history.historyEntries[0]?.resolution).toBe("answered_in_agent_terminal");
 			expect(history.historyEntries[0]?.questionAnswers[0]?.selectedOptionLabels).toEqual(["方案 A"]);
+			const before = await readAgentRaisedPendingUserDecisions(workspaceId);
+			const historical = await reconcileAntigravityUserQuestionTranscriptForTask({
+				workspaceId,
+				taskId: `__home_agent__:${workspaceId}:antigravity`,
+				sessionId: NATIVE_SESSION_ID,
+				transcriptPath,
+				summary: null,
+			});
+			expect(historical.historyEntries).toHaveLength(1);
+			expect(await readAgentRaisedPendingUserDecisions(workspaceId)).toEqual(before);
 		});
 	});
 
