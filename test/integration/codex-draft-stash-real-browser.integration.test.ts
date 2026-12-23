@@ -9,6 +9,7 @@ import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -29,6 +30,7 @@ it.skipIf(process.env.KANBAN_RUN_CODEX_DRAFT_STASH_REAL_BROWSER_CHECK !== "1" ||
 			message: "隔离初始提交",
 			authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 		});
+		await registerExistingProjectInIsolatedFixtureHome(fixture, repository.repositoryPath);
 		const checkoutPath = resolve(import.meta.dirname, "../..");
 		const runtimeCliPath =
 			process.env.KANBAN_CODEX_DRAFT_STASH_BROWSER_RUNTIME_CLI_PATH ?? join(checkoutPath, "dist/cli.js");
@@ -155,16 +157,12 @@ it.skipIf(process.env.KANBAN_RUN_CODEX_DRAFT_STASH_REAL_BROWSER_CHECK !== "1" ||
 		const workspaceId = projects.find((project) => project.path === repository.repositoryPath)?.id;
 		if (!workspaceId) throw new Error("未找到隔离项目");
 		try {
-			const started = await client(workspaceId).runtime.startTaskSession.mutate({
-				taskId: task.id,
-				agentId: "codex",
-				prompt: "",
-				baseRef: "main",
-				startInPlanMode: false,
-				cols: 120,
-				rows: 32,
-			});
-			if (!started.ok) throw new Error(`隔离会话未启动：${started.error}`);
+			const started = await client(
+				workspaceId,
+			).taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress.mutate({ taskId: task.id });
+			expect(started.agentSessionStartOutcome, started.agentSessionStartFailureMessage ?? "").toBe(
+				"agent_session_started",
+			);
 			const browser = await chromium.launch({ headless: true });
 			test.onTestFinished(() => browser.close());
 			const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
@@ -244,6 +242,7 @@ it.skipIf(process.env.KANBAN_RUN_CODEX_DRAFT_STASH_REAL_BROWSER_CHECK !== "1" ||
 							{ workspaceId, taskId: task.id },
 						)),
 				);
+				await page.getByRole("combobox", { name: "工作台格位 1" }).selectOption("prompt_tools");
 				await page.getByRole("tab", { name: "Prompts", exact: true }).click();
 				expect(await page.locator("[data-prompt-library-entry-id]").count()).toBe(index + 1);
 			}

@@ -405,6 +405,7 @@ test("任务菜单保留回调与 Stage/Shelved/侧会话资格", async ({ page 
 			),
 		)
 		.toEqual(["validation"]);
+	await page.getByLabel("工作台格位 1", { exact: true }).selectOption("task_sessions");
 	await page.getByText("侧会话验证", { exact: true }).click();
 	await expect(actions).toHaveCount(0);
 });
@@ -453,9 +454,9 @@ for (const [width, height] of [
 			expect(terminal!.width).toBeGreaterThan(width! * 0.7);
 		} else expect(workbench!.x).toBeGreaterThan(terminal!.x);
 		await page.screenshot({ path: test.info().outputPath(`task-workbench-${width}x${height}.png`) });
-		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("prompt_tools");
-		await expect(page.getByLabel("工作台格位 2", { exact: true })).toHaveValue("task_sessions");
-		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("cross_task_relations");
+		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("prompt_queue");
+		await expect(page.getByLabel("工作台格位 2", { exact: true })).toHaveValue("cross_task_relations");
+		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("task_sessions");
 		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("exploration_map");
 		await page.getByRole("button", { name: "工作台布局", exact: true }).click();
 		await page.getByRole("menuitemradio", { name: "上下", exact: true }).click();
@@ -482,7 +483,8 @@ for (const [width, height] of [
 		).toBe(1);
 		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(1920);
 		await page.getByRole("button", { name: "重置布局", exact: true }).click();
-		await expect(page.getByLabel("工作台格位 1", { exact: true })).toHaveValue("task_sessions");
+		await expect(page.getByLabel("工作台格位 1", { exact: true })).toHaveValue("cross_task_relations");
+		await expect(page.getByLabel("工作台格位 2", { exact: true })).toHaveValue("prompt_queue");
 		await page.getByRole("button", { name: "工作台布局", exact: true }).click();
 		await expect(page.getByRole("menuitemradio", { name: "自动", exact: true })).toHaveAttribute(
 			"aria-checked",
@@ -493,6 +495,7 @@ for (const [width, height] of [
 
 test("会话对话框关闭、换格与 Changes 返回后保留草稿", async ({ page }) => {
 	await openWorkbench(page, 1080, 1920);
+	await page.getByLabel("工作台格位 1", { exact: true }).selectOption("task_sessions");
 	await page.getByRole("button", { name: "新建会话", exact: true }).click();
 	await page.getByPlaceholder("首条消息可留空，创建后再输入…").fill("跨格位保留的会话草稿");
 	await page.keyboard.press("Escape");

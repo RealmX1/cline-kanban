@@ -526,20 +526,18 @@ const MOBILE_WORKSPACE_CHANGES_TABS: { id: MobileTab; label: string; icon: React
 	{ id: "files", label: "Files", icon: <Files size={14} /> },
 ];
 
-type DetailUtilityTab = "prompts" | "commands" | "queue";
+type DetailUtilityTab = "prompts" | "commands";
 
 const DETAIL_UTILITY_TABS: { id: DetailUtilityTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
 	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
-	{ id: "queue", label: "Queue", icon: <ListOrdered size={14} /> },
 ];
 
 function isDetailUtilityTab(tab: MobileTab): tab is DetailUtilityTab {
-	return tab === "prompts" || tab === "commands" || tab === "queue";
+	return tab === "prompts" || tab === "commands";
 }
 
-// Queue 页签上的计数角标。页签条在 Prompts / Commands / Queue 三个页签下都渲染，所以不管停在哪个页签，
-// 「还有几条在排队」都看得见、点一下就过去。有失败条目时转红；有重启后待确认的条目时转 warning 色。
+// Queue 模块与移动端 Queue 页签上的计数角标。有失败条目时转红；有重启后待确认或未确认送达条目时转 warning 色。
 function QueuedTaskPromptDeliveryCountBadge({
 	indicator,
 }: {
@@ -621,40 +619,37 @@ function MobileDetailTabBar({
 function DetailUtilityTabList({
 	activeTab,
 	onTabChange,
-	queuedPromptTaskId,
-	queuedPromptCountIndicator,
-	emitsQueueTabAnchor,
 	compact = false,
 }: {
 	activeTab: DetailUtilityTab;
 	onTabChange: (tab: DetailUtilityTab) => void;
-	queuedPromptTaskId: string;
-	queuedPromptCountIndicator: QueuedTaskPromptDeliveryCountIndicator;
-	// 窄屏下顶部 MobileDetailTabBar 才是常驻可见的那份页签，锚点挂在那边；这里再挂一份会让 spotlight
-	// 命中到一个可能被 display:none 藏起来的元素上。
-	emitsQueueTabAnchor: boolean;
 	compact?: boolean;
 }): React.ReactElement {
 	if (compact)
 		return (
-			<select
+			<div
+				role="tablist"
 				aria-label="工具内部导航"
-				value={activeTab}
-				onChange={(event) => onTabChange(event.target.value as DetailUtilityTab)}
-				className="h-7 min-w-0 flex-1 rounded-sm bg-surface-2 px-1 text-xs text-text-primary"
-				{...(emitsQueueTabAnchor
-					? { [VERIFICATION_ANCHOR_ATTR]: queuedTaskPromptDeliveryQueueTabAnchorKey(queuedPromptTaskId) }
-					: {})}
+				className="inline-flex shrink-0 items-center gap-0.5 rounded-sm border border-border bg-surface-0 p-0.5"
 			>
 				{DETAIL_UTILITY_TABS.map((tab) => (
-					<option key={tab.id} value={tab.id}>
+					<button
+						key={tab.id}
+						type="button"
+						role="tab"
+						aria-selected={activeTab === tab.id}
+						className={cn(
+							"inline-flex h-5 shrink-0 items-center rounded-sm px-1.5 text-[11px] font-medium transition-colors",
+							activeTab === tab.id
+								? "bg-surface-3 text-text-primary"
+								: "text-text-secondary hover:text-text-primary",
+						)}
+						onClick={() => onTabChange(tab.id)}
+					>
 						{tab.label}
-						{tab.id === "queue" && queuedPromptCountIndicator.pendingCount > 0
-							? ` (${queuedPromptCountIndicator.pendingCount})`
-							: ""}
-					</option>
+					</button>
 				))}
-			</select>
+			</div>
 		);
 	return (
 		<div
@@ -675,15 +670,9 @@ function DetailUtilityTabList({
 							: "text-text-secondary hover:bg-surface-3 hover:text-text-primary",
 					)}
 					onClick={() => onTabChange(tab.id)}
-					{...(tab.id === "queue" && emitsQueueTabAnchor
-						? { [VERIFICATION_ANCHOR_ATTR]: queuedTaskPromptDeliveryQueueTabAnchorKey(queuedPromptTaskId) }
-						: {})}
 				>
 					{tab.icon}
 					<span className="truncate">{tab.label}</span>
-					{tab.id === "queue" ? (
-						<QueuedTaskPromptDeliveryCountBadge indicator={queuedPromptCountIndicator} />
-					) : null}
 				</button>
 			))}
 		</div>
@@ -1142,7 +1131,7 @@ export function CardDetailView({
 				setVisualizationOverridesWorkspaceChanges(false);
 				setWorkbenchModuleSelectionRequest({
 					slot: 1,
-					module: "prompt_tools",
+					module: "prompt_queue",
 					requestKey: ++workbenchModuleSelectionRequestSequence.current,
 					persistSelection: false,
 				});
@@ -1686,47 +1675,61 @@ export function CardDetailView({
 	);
 	const detailUtilityTabs = (compact = false) => (
 		<>
-			<PostDeployVerificationEntryNavigationButton taskId={selection.card.id} />
+			{!compact ? <PostDeployVerificationEntryNavigationButton taskId={selection.card.id} /> : null}
 			<DetailUtilityTabList
 				compact={compact}
 				activeTab={detailUtilityTab}
 				onTabChange={handleDetailUtilityTabChange}
-				queuedPromptTaskId={selectedTaskConversationSessionId}
-				queuedPromptCountIndicator={queuedPromptCountIndicator}
-				emitsQueueTabAnchor={!isMobile}
 			/>
-			{/* 重启后提醒的屏幕阅读器播报：Queue 页签的高亮是纯视觉的，看不见它的人需要一句话。 */}
-			<span className="sr-only" role="status" aria-live="polite">
-				{queuedPromptRestartReminderAnnouncement ?? ""}
-			</span>
 		</>
 	);
-	const detailUtilityPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) =>
-		detailUtilityTab === "prompts" || detailUtilityTab === "commands" ? (
-			<PromptLibraryPanel
-				headerNavigationContent={headerNavigationContent}
-				headerEndActions={headerEndActions}
-				isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
-				targetAgentId={effectiveTaskConversationSessionAgentId}
-				entryKind={detailUtilityTab === "commands" ? "reusable_command" : "draft_prompt"}
-				taskId={selectedTaskConversationSessionId}
-				projectId={promptLibraryProjectId}
-				onFillInput={handleFillPromptIntoActiveInput}
-				onQueuePromptForAfterCurrentTurn={
-					currentProjectId && !isTaskExecutionWriteDisabled ? handleQueuePromptForAfterCurrentTurn : undefined
-				}
-				headerContent={detailUtilityTabs(Boolean(headerNavigationContent))}
-				taskIdsOnBoard={promptLibraryIdentifiersStillOwnedByBoardTasks}
-			/>
-		) : (
-			<QueuedTaskPromptDeliveryQueuePanel
-				headerNavigationContent={headerNavigationContent}
-				headerEndActions={headerEndActions}
-				isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
-				controller={queuedPromptQueueController}
-				headerContent={detailUtilityTabs(Boolean(headerNavigationContent))}
-			/>
-		);
+	const detailUtilityPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) => (
+		<PromptLibraryPanel
+			headerNavigationContent={headerNavigationContent}
+			headerEndActions={headerEndActions}
+			isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
+			targetAgentId={effectiveTaskConversationSessionAgentId}
+			entryKind={detailUtilityTab === "commands" ? "reusable_command" : "draft_prompt"}
+			taskId={selectedTaskConversationSessionId}
+			projectId={promptLibraryProjectId}
+			onFillInput={handleFillPromptIntoActiveInput}
+			onQueuePromptForAfterCurrentTurn={
+				currentProjectId && !isTaskExecutionWriteDisabled ? handleQueuePromptForAfterCurrentTurn : undefined
+			}
+			headerContent={detailUtilityTabs(Boolean(headerNavigationContent))}
+			taskIdsOnBoard={promptLibraryIdentifiersStillOwnedByBoardTasks}
+		/>
+	);
+	const isWorkbenchContainerVisible =
+		!taskLookupWorkbenchContent &&
+		(isMobile ||
+			(!gitHistoryPanel &&
+				!isFocusViewWorkbenchSidebarHidden &&
+				!(isTaskChangesSidebarOpen && !visualizationOverridesWorkspaceChanges)));
+	const queuedTaskPromptDeliveryQueuePanel = (
+		headerNavigationContent?: ReactNode,
+		headerEndActions?: ReactNode,
+		isModuleVisible = true,
+	) => (
+		<QueuedTaskPromptDeliveryQueuePanel
+			headerNavigationContent={headerNavigationContent}
+			headerEndActions={headerEndActions}
+			isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
+			isPanelVisible={isWorkbenchContainerVisible && isModuleVisible}
+			controller={queuedPromptQueueController}
+			headerContent={
+				<div className="flex min-w-0 flex-1 items-center gap-1.5">
+					{!headerNavigationContent ? (
+						<>
+							<PostDeployVerificationEntryNavigationButton taskId={selection.card.id} />
+							<span className="text-xs font-medium text-text-primary">Queue</span>
+						</>
+					) : null}
+					<QueuedTaskPromptDeliveryCountBadge indicator={queuedPromptCountIndicator} />
+				</div>
+			}
+		/>
+	);
 
 	const showBottomTerminal =
 		bottomTerminalOpen &&
@@ -1875,11 +1878,18 @@ export function CardDetailView({
 		) : null;
 	// dd2db 1b Relations（只读邻域 + 静音切换）：与探索线 / findings 同位的独立可折叠 section，主体恒为**卡片**
 	// （关系挂在卡上，不随选中的 by-the-way 会话变）。只放在详情视图里，不在 BoardCard 上加入口。
-	const workUnitRelationNeighborhoodPanel = (headerNavigationContent?: ReactNode, headerEndActions?: ReactNode) => (
+	const workUnitRelationNeighborhoodPanel = (
+		headerNavigationContent?: ReactNode,
+		headerEndActions?: ReactNode,
+		isModuleVisible = true,
+	) => (
 		<WorkUnitRelationNeighborhoodPanel
+			key={JSON.stringify([currentProjectId, selection.card.id, selection.card.createdAt])}
 			headerNavigationContent={headerNavigationContent}
 			headerEndActions={headerEndActions}
 			initiallyExpanded={!isMobile}
+			narrowPreviewLayoutMode={!isMobile ? "floating_left_when_space_available" : "stacked"}
+			isPanelVisible={isWorkbenchContainerVisible && isModuleVisible}
 			workspaceId={currentProjectId}
 			kanbanBoardCardTaskId={selection.card.id}
 			taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
@@ -2413,9 +2423,11 @@ export function CardDetailView({
 				? ["task_visualizations"]
 				: visibleMobileTab === "sessions"
 					? ["task_sessions", "exploration_map", "cross_task_relations"]
-					: isDetailUtilityTab(visibleMobileTab)
-						? ["prompt_tools"]
-						: [];
+					: visibleMobileTab === "queue"
+						? ["prompt_queue"]
+						: isDetailUtilityTab(visibleMobileTab)
+							? ["prompt_tools"]
+							: [];
 
 	// 断点只改变布局与可见性；Agent、工作台模块和 iframe 始终留在同一棵内容树。
 	const isTaskListSidebarEffectivelyHidden =
@@ -2941,7 +2953,12 @@ export function CardDetailView({
 											}}
 										>
 											<TaskWorkbench
-												firstModuleHeaderEndActions={workbenchSidebarHideButton}
+												firstModuleHeaderEndActions={
+													<>
+														<PostDeployVerificationEntryNavigationButton taskId={selection.card.id} />
+														{workbenchSidebarHideButton}
+													</>
+												}
 												mobileModuleLayout={
 													isMobile
 														? {
@@ -2959,7 +2976,11 @@ export function CardDetailView({
 													}
 												}}
 												queueAnnouncement={queuedPromptRestartReminderAnnouncement}
-												onOpenQueue={() => handleDetailUtilityTabChange("queue")}
+												queueVerificationAnchorKey={
+													!isMobile
+														? queuedTaskPromptDeliveryQueueTabAnchorKey(selectedTaskConversationSessionId)
+														: undefined
+												}
 												isBelowAgent={isWorkbenchBelowAgent}
 												arrangementPreference={desktopArrangement.preference}
 												onArrangementPreferenceChange={desktopArrangement.setPreference}
@@ -2984,6 +3005,8 @@ export function CardDetailView({
 													) : undefined
 												}
 												modules={{
+													cross_task_relations: workUnitRelationNeighborhoodPanel,
+													prompt_queue: queuedTaskPromptDeliveryQueuePanel,
 													task_progress: (headerNavigationContent, headerEndActions, isModuleVisible) => (
 														<TaskLongRunningProgressPanel
 															key={JSON.stringify([
@@ -3015,6 +3038,8 @@ export function CardDetailView({
 															headerEndActions={headerEndActions}
 														/>
 													),
+													task_sessions: taskConversationSessionsPanel,
+													prompt_tools: detailUtilityPanel,
 													task_files: (headerNavigationContent, headerEndActions) => (
 														<TaskFilesPanel
 															key={JSON.stringify([
@@ -3029,8 +3054,6 @@ export function CardDetailView({
 															headerEndActions={headerEndActions}
 														/>
 													),
-													task_sessions: taskConversationSessionsPanel,
-													cross_task_relations: workUnitRelationNeighborhoodPanel,
 													exploration_map: (headerNavigationContent, headerEndActions) => (
 														<>
 															{explorationThreadGraph !== undefined && currentProjectId ? (
@@ -3044,7 +3067,6 @@ export function CardDetailView({
 															{sessionFindingsSection}
 														</>
 													),
-													prompt_tools: detailUtilityPanel,
 													task_visualizations: taskVisualizationPanel,
 												}}
 											/>
