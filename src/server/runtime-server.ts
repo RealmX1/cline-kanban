@@ -54,6 +54,7 @@ import {
 	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
 import {
+	PEER_COCKPIT_BROWSER_HEADER,
 	PEER_HANDOVER_BROWSER_HEADER,
 	PEER_PUBLIC_MAIN_BROWSER_HEADER,
 } from "../core/peer-kanban-instance-ingress-procedure-classification";
@@ -3161,6 +3162,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			peerKanbanInstanceAccessorPrincipal,
 			emptyHttpPost:
 				req.method === "POST" && req.headers["content-length"] === "0" && !req.headers["transfer-encoding"],
+			peerCockpitBrowserSession:
+				peerKanbanInstanceAccessorPrincipal && typeof req.headers[PEER_COCKPIT_BROWSER_HEADER] === "string"
+					? req.headers[PEER_COCKPIT_BROWSER_HEADER]
+					: undefined,
 			peerVerifiedPublicMainBrowser:
 				peerKanbanInstanceAccessorPrincipal?.permissionLevel === "act_as_user" &&
 				req.headers[PEER_PUBLIC_MAIN_BROWSER_HEADER] === "1",

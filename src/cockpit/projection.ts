@@ -91,6 +91,7 @@ export function row(item: CockpitItem): CockpitRow {
 		missingInstanceId: item.missingInstanceId,
 		conflictId: item.conflictId,
 		eventAt: item.eventAt,
+		askedAt: item.askedAt,
 		headline: headline.slice(0, 160),
 		waitingOn,
 		deliveryOutcome,

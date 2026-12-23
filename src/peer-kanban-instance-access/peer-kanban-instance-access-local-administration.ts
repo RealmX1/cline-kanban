@@ -323,6 +323,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		grantId: bound.grant.grantId,
 		supportsTaskTopics: true,
 		supportsDeviceAccountUsage: true,
+		supportsCockpit: true,
 		grantedPermissionLevel: bound.grant.permissionLevel,
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
 		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
