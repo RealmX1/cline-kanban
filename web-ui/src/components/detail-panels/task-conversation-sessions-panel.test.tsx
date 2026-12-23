@@ -188,10 +188,12 @@ describe("TaskConversationSessionsPanel", () => {
 		mainSessionSummary: RuntimeTaskSessionSummary,
 		taskSessions: Record<string, RuntimeTaskSessionSummary>,
 		selectedTaskConversationSessionId = mainSessionSummary.taskId,
+		workspaceId?: string,
 	): Promise<void> {
 		await act(async () => {
 			root.render(
 				<TaskConversationSessionsPanel
+					workspaceId={workspaceId}
 					workspaceTaskId="task-1"
 					mainSessionSummary={mainSessionSummary}
 					mainSessionUserMessagePreview="主任务"
@@ -205,6 +207,76 @@ describe("TaskConversationSessionsPanel", () => {
 			);
 		});
 	}
+
+	it.each([
+		["project-a", "previous-main", "/local/transcript.jsonl"],
+		["instance-a~project-a", "mapped-main", null],
+	] as const)("在 %s 展示冻结时的来源与读取方式，保留用户预览", async (workspaceId, source, transcriptPath) => {
+		const main = createSessionSummary("task-1");
+		const side = createSideSessionWithCompletedAnswer();
+		const metadata = side.taskConversationSessionMetadata;
+		if (!metadata) throw new Error("缺少侧会话元数据");
+		metadata.taskConversationSessionContextSource = "extracted_from_main_session";
+		metadata.contextSourceTaskConversationSessionId = source;
+		metadata.contextSourceNativeSessionIdentity = {
+			sourceAgentId: "claude",
+			nativeSessionId: "source-native",
+			transcriptPath,
+		};
+		metadata.extractedContextAsOf = 1797708125893;
+		await renderSessionsPanelWithSessionSummaries(main, { "task-1": main, "side-1": side }, main.taskId, workspaceId);
+		const row = container.querySelector('[data-task-conversation-session-id="side-1"]');
+		expect(row?.textContent).toContain("侧会话问题");
+		expect(row?.textContent).toContain(`来源 Claude Code ${source}`);
+		expect(row?.textContent).not.toContain("transcript.jsonl");
+		expect(row?.textContent).toContain(`冻结于 ${new Date(metadata.extractedContextAsOf).toLocaleString()}`);
+		expect(row?.textContent).toContain("独立只读文件");
+		expect(row?.textContent).not.toContain("已读取");
+	});
+
+	it("兼容仅保留旧主会话来源的提取记录，忽略越界冻结时间", async () => {
+		const side = createSideSessionWithCompletedAnswer();
+		const metadata = side.taskConversationSessionMetadata;
+		if (!metadata) throw new Error("缺少侧会话元数据");
+		metadata.taskConversationSessionContextSource = "extracted_from_main_session";
+		metadata.contextSourceTaskConversationSessionId = " ";
+		metadata.sideSessionOriginMainSessionId = "legacy-main";
+		metadata.sideSessionOriginMainAgentId = "claude";
+		metadata.extractedContextAsOf = 1e20;
+		await renderSessionsPanelForUnreadAnswerAssertion(side);
+		expect(container.textContent).toContain("来源 Claude Code legacy-main");
+		expect(container.textContent).not.toContain("冻结于");
+	});
+
+	it("旧记录提取自创建者时不套用主会话的来源与 Agent", async () => {
+		const side = createSideSessionWithCompletedAnswer();
+		const metadata = side.taskConversationSessionMetadata;
+		if (!metadata) throw new Error("缺少侧会话元数据");
+		metadata.taskConversationSessionContextSource = "extracted_from_creator_session";
+		metadata.sideSessionOriginMainSessionId = "legacy-main";
+		metadata.sideSessionOriginMainAgentId = "claude";
+		metadata.creatorTaskConversationSessionId = "peer-creator";
+		metadata.creatorNativeConversationSessionIdentity = {
+			sourceAgentId: "codex",
+			nativeSessionId: "creator-native",
+			transcriptPath: null,
+		};
+		await renderSessionsPanelForUnreadAnswerAssertion(side);
+		expect(container.textContent).toContain("来源 OpenAI Codex peer-creator");
+		expect(container.textContent).not.toContain("legacy-main");
+	});
+
+	it("旧提取记录缺少来源身份和冻结时间时仅显示已有信息", async () => {
+		const side = createSideSessionWithCompletedAnswer();
+		const metadata = side.taskConversationSessionMetadata;
+		if (!metadata) throw new Error("缺少侧会话元数据");
+		metadata.taskConversationSessionContextSource = "extracted_from_creator_session";
+		metadata.contextSourceTaskConversationSessionId = "creator";
+		metadata.sideSessionOriginMainAgentId = "claude";
+		await renderSessionsPanelForUnreadAnswerAssertion(side);
+		expect(container.textContent).toContain("提取关键上下文 · 来源 creator");
+		expect(container.textContent).not.toContain("冻结于");
+	});
 
 	it.each([
 		[false, 0, "尚未发送消息"],

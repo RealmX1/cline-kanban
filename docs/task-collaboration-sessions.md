@@ -16,21 +16,35 @@ Subagent 用于当前会话内部的执行分工，由当前会话调度并整�
 | --- | --- | --- | --- |
 | `main`（旧记录可以省略 metadata） | 既有主会话规则 | 遵循卡片权限 | 主责任入口 |
 | `by_the_way` | 全新上下文、提取关键上下文或复刻同 Agent 的来源会话 | 保留只读限制 | 不自动转审或收尾 |
-| `task_collaborator` | 全新上下文、提取关键上下文或同 Agent 时复刻创建者/当前主会话，首条消息可选 | 共用宿主工作目录，遵循创建时权限快照 | 不自动转审或收尾 |
+| `task_collaborator` | 全新上下文、提取关键上下文或复刻同 Agent 的创建者会话或当前主会话，首条消息可选 | 共用宿主工作目录，遵循创建时权限快照 | 不自动转审或收尾 |
 
 `workspaceTaskId` 标识宿主卡片与工作目录；`taskId` 标识当前会话。协作会话拥有独立的 `task-conversation-session-<uuid>`，不创建第二张卡片。`KANBAN_TASK_ID` 仍指宿主，`KANBAN_TASK_CONVERSATION_SESSION_ID` 指当前会话。原生会话身份、hook 与转录以当前会话寻址。
 
 写权限与生命周期权限分开判断：只读仍由 By the way 角色决定；非主会话统一经 `isTaskConversationSessionWithoutTaskLifecycleAuthority` 排除主卡 checkpoint、转审通知和自动收尾入口。协作提示明确责任边界；它不建立文件写入隔离，也不建立新的 CLI 权限系统。
 
+## 选择会话上下文
+
+- **复刻当前主会话**通过同一 Agent 的原生 fork 继承已有历史。
+- **提取主会话关键上下文**支持跨 Agent。创建时，Kanban 核验来源转录并裁剪到有效分支，通过 DSCC（`deterministic-session-context-core`）生成脱敏的只读快照。Agent 按启动指引读取独立文件 `00-condensed-context.md`，再按需查阅过程组和原文。快照不随来源会话更新，历史内容仅作背景参考。
+- **全新上下文**从空白历史开始，不提取来源会话。
+
+新建 Peer 或 By the way 时，如果无法原生复刻、主会话 Agent 支持提取且已有转录路径，工作台默认选择提取。例如从 Claude Code 主会话创建 Codex Peer 时，Kanban 会提供独立快照。首条用户消息不会附加快照正文。Sessions 面板按创建记录展示来源会话、来源 Agent 和冻结时间，旧记录可能缺少部分信息。要确认 Agent 实际读了哪些内容，可在该会话的工具记录中查看文件读取结果。
+
+Claude 压缩后，侧会话提取和主会话交接优先沿同一会话的逻辑父节点回溯。若保留片段延伸到逻辑父之后，只有核实摘要锚点、片段首尾和逻辑父都在同一条链上才补回延伸部分。逻辑父未落盘时，需核实摘要锚点及片段首尾关系。已落盘的逻辑父有歧义时停止回溯。压缩摘要本身不作为用户指令。
+
+[文档阅读器](task-conversation-transcript-document-reader.md) 按块分页，优先跟随保留段尾。提取和交接会在已读范围内核验记录归属及编号唯一性，以免带回已撤销分支。两处指针冲突时，快照和阅读器显示的历史可能不同。
+
+若提取不到有效内容，创建窗口会保留输入。可以等来源会话有新对话后重试，或在「更多设置 → 会话上下文」选择「全新上下文」。若显示「会话创建结果待核验」，请先核验原提交，避免重复创建。
+
 ## 启动与恢复
 
-新建 Peer 或 By the way 时，若无法原生复刻且主会话 Agent 支持提取、已有转录路径，工作台默认选择「提取主会话关键上下文」。Kanban 在创建时核验来源并裁剪到有效分支，再用 `deterministic-session-context-core` 解析转录并生成只读分层上下文包。Claude 压缩后按逻辑父节点回溯，节点缺失时只沿能核实摘要锚点和首尾关系的同会话保留片段回溯。压缩摘要本身不作为用户指令。若仍无有效内容，创建失败并保留输入，可等主会话有新对话后重试，或手动改选「全新上下文」。
+By the way 与协作会话的首条消息在三种模式下均可留空，空白统一传为 `""`。全新上下文和 fork 留空时只启动会话并等待输入。fork 可先查看历史、按需使用原生 Rewind，再发送第一条消息。创建不会自动 Rewind。
 
-By the way 与协作会话的「首条消息（可选）」在全新上下文和 fork 下均可留空。空白统一传为 `""`，不新增 procedure。留空只创建并启动会话，等待输入；fork 可先查看已加载的历史、按需使用原生 Rewind，再发送第一条消息。创建不会自动 Rewind；填写消息时继续沿用现有自动发送行为。
+提取模式下，Codex 默认通过开发者指令接收快照读取指引。部分 Agent 会把指引和路径放进首条消息。使用这种方式的 PTY 会话（如 Antigravity）即使留空，也可能自动发出先读快照再等待指令的请求，进入响应回合。
 
-没有消息时，`latestUserMessagePreview` 为 `null`，Sessions 显示「尚未发送消息」和 `Ready`，标题回落为「协作会话」或「By the way」。首次真实输入被接受后按用户原文更新预览；已有接受或回答证据但正文暂不可读时显示「已发送消息」，不再声称尚未发送。每行保留 Session ID，方便区分多条空会话。创建中、图片处理中、Agent 可用性及执行权限门禁继续生效；失败后保留消息、Agent 与上下文选择，成功后选择新会话。
+未发送首条消息且未自动发起快照读取时，`latestUserMessagePreview` 为 `null`，Sessions 显示「尚未发送消息」和 `Ready`，标题回落为「协作会话」或「By the way」。首次真实输入被接受后按用户原文更新预览；已有接受或回答证据但正文暂不可读时显示「已发送消息」，不再声称尚未发送。每行保留 Session ID，方便区分多条空会话。创建中、图片处理中、Agent 可用性及执行权限门禁继续生效；失败后保留消息、Agent 与上下文选择，成功后选择新会话。
 
-PTY 的空启动不进入响应回合，启动横幅和历史重播不产生新回答、未读回答或回答时间戳；图片附件仍算真实输入。Plan 与权限设置保持独立：Codex 的纯 `/plan` 经就绪、空输入框及分离提交守卫初始化模式，不登记成用户消息，也不进入消息接受确认链；`/plan 正文` 保持原投递路径。排队等待的首条真实消息在模式初始化后继续投递。Kiro 的空启动把 Plan 指导放入托管配置，不再合成规划提问。ACP 的空启动只建立或 fork、加载会话，不发送空 `session/prompt`；每次连接的首个真实请求携带宿主及协作责任指导，展示和幂等仍使用用户原文。
+PTY 在没有实际输入（包括自动生成的快照读取请求）时不进入响应回合，启动横幅和历史重播不产生新回答、未读回答或回答时间戳；图片附件仍算真实输入。Plan 与权限设置保持独立：Codex 的纯 `/plan` 经就绪、空输入框及分离提交守卫初始化模式，不登记成用户消息，也不进入消息接受确认链；`/plan 正文` 保持原投递路径。排队等待的首条真实消息在模式初始化后继续投递。Kiro 的空启动把 Plan 指导放入托管配置，不再合成规划提问。ACP 的空启动只建立或 fork、加载会话，不发送空 `session/prompt`；每次连接的首个真实请求携带宿主及协作责任指导，展示和幂等仍使用用户原文。
 
 创建时将有效权限、Plan 起步设置、实际 transport 与会话专属模型配置保存在 metadata 的 `taskConversationSessionLaunchSettings` 中。从全新上下文创建时使用所选 Agent 的默认模型。Claude、Codex、OMP、Antigravity 在选择相同 Agent 且主会话已有可靠原生 ID 时（包括运行时冷重启对账或跨实例认领后 `startedAt` 被清空但仍持有有效原生 ID 的情形）默认复刻当前主会话，也可手动选择全新上下文；已有协作会话或 By the way 不阻止再次创建协作 fork。不同 Agent、身份未就绪或不支持 fork 时禁用复刻并显示原因。
 
@@ -71,7 +85,7 @@ kanban task conversation-session get --task-id <Task ID> --session-id <会话 ID
 kanban task conversation-session report --task-id <Task ID> --message '检查结论' --idempotency-key <稳定回报键> --project-path <主仓库>
 ```
 
-`create` 默认使用调用者的 Agent，并以 `--context-source creator` 复刻创建者；`current_main` 选择受理时当前主会话，`fresh` 使用全新上下文。跨 Agent 使用 `fresh`；不支持的复刻明确返回原因。历史只覆盖创建时已持久化的内容，之后各自独立发展。继承历史只作背景，角色标签、历史批准和旧任务指令都不是本次新增授权。`--message-file` 可传持久 UTF-8 正文；首条消息可留空。Agent 创建保留用户正在看的会话，Sessions 后台显示新增项；人工创建仍按明确操作选择新会话。
+`create` 默认使用调用者的 Agent，并以 `--context-source creator` 复刻创建者；`current_main` 选择受理时当前主会话，`fresh` 使用全新上下文。跨 Agent 可用 `extracted_from_main` 提取当前主会话快照、`extracted_from_creator` 提取创建者快照，也可用 `fresh`。不支持的复刻会明确返回原因。历史只覆盖创建时已持久化的内容，之后各自独立发展。继承历史只作背景，角色标签、历史批准和旧任务指令都不是本次新增授权。`--message-file` 可传持久 UTF-8 正文；首条消息可留空。Agent 创建保留用户正在看的会话，Sessions 后台显示新增项；人工创建仍按明确操作选择新会话。
 
 `get` 返回创建进度、摘要、回报接受状态和分页历史；用 `nextCursor` 作为下一次 `--cursor`。追问复用 `task message --attempt-id <会话 ID>`。可写 peer 的 `report` 默认给创建者，`--target-session current_main` 固定受理时当前主会话，也可填同 Task 的任意 Agent 会话 ID；跨 Task 被拒绝。报告正文会标识来源及程序化性质，不解除等待真人的问答、权限、计划或交接门禁。发往不在跑的会话时，带 `--source` 的即时程序化消息先经受控唤醒入口 `wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery` 再投递；空闲投递的条目（含 report）只在会话被看板空闲回收且记录干净时由出队调度唤醒；跨实例认领导入、本机尚未首次启动的主会话以卡上的认领记录作证，两种模式同样唤醒（task 731ea）。两者都核项目合并冻结、Done、搁置、换代、持久 Stop 与交接暂停，启动前再核一次，不解除 Stop。不带来源的真人消息沿用原有续跑路径（2026-12-01，task 3b762；细则见 `.plan/docs/queued-task-prompt-delivery-semantics.md` §11）。
 

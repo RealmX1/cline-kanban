@@ -242,6 +242,10 @@ function SideSessionCreationWorkbenchForm({
 				? "主会话尚未落盘可读转录，暂不可提取关键上下文。"
 				: null;
 	const canExtractFromMain = extractedContextUnavailableReason === null;
+	// 保留复刻被拒的具体原因。可提取时，去掉旧提示中只建议全新上下文的结尾。
+	const forkRejectionReason = canExtractFromMain
+		? (forkSelection.forkRejectionReason?.replace(/，请(?:使用全新上下文|从全新上下文开始)。$/, "。") ?? null)
+		: forkSelection.forkRejectionReason;
 	const effectiveContextSource: "fresh" | "current_main" | "extracted_from_main" =
 		request.contextSource === "fresh"
 			? "fresh"
@@ -619,41 +623,51 @@ function SideSessionCreationWorkbenchForm({
 							onTaskNameChange={(conversationSessionName) => update({ conversationSessionName })}
 							taskDescription={request.initialMessage}
 						/>
-						<TaskPromptComposer
-							key={`side-session-prompt:${draft.draftId}`}
-							id={`${sessionFieldIdPrefix}-creation-workbench-side-session-prompt`}
-							workspaceId={target.workspaceId}
-							targetAgentId={agentId}
-							minimumTextareaHeight={112}
-							placeholder="首条消息可留空，创建后再输入…"
-							value={request.initialMessage}
-							onValueChange={(initialMessage) => update({ initialMessage })}
-							images={request.images ?? []}
-							onImagesChange={(value) => {
-								// 发起读取的表单卸载后，内存里的 latestDraft 仍是关闭前正文。只能把后到的图片并入当前草稿。
-								const ownerDraftId = draft.draftId;
-								const ownerRole = role;
-								const thisInstanceStillShowsDraft =
-									mounted.current &&
-									latestDraft.current.draftId === ownerDraftId &&
-									latestDraft.current.request.sessionRole === ownerRole;
-								if (thisInstanceStillShowsDraft) {
-									update({ images: value });
-									return;
-								}
-								const liveTarget = [...liveSideSessionDraftImageTargets].find((candidate) =>
-									candidate.matches(ownerDraftId, ownerRole),
-								);
-								const liveShowsDraft = liveTarget?.matches(ownerDraftId, ownerRole) ?? false;
-								const baseImages = liveShowsDraft
-									? liveTarget?.currentImages()
-									: readActiveSideSessionCreationDraft(target, ownerRole)?.request.images;
-								const images = mergeSideSessionDraftImages(baseImages, value);
-								updatePersistedSideSessionCreationDraftRequest(target, ownerRole, ownerDraftId, { images });
-								if (liveShowsDraft) liveTarget?.applyImages(images);
-							}}
-							onImagePreparationPendingChange={setIsPreparingImages}
-						/>
+						<div className="space-y-1">
+							<TaskPromptComposer
+								key={`side-session-prompt:${draft.draftId}`}
+								id={`${sessionFieldIdPrefix}-creation-workbench-side-session-prompt`}
+								workspaceId={target.workspaceId}
+								targetAgentId={agentId}
+								minimumTextareaHeight={112}
+								placeholder="首条消息可留空，创建后再输入…"
+								value={request.initialMessage}
+								onValueChange={(initialMessage) => update({ initialMessage })}
+								images={request.images ?? []}
+								onImagesChange={(value) => {
+									// 发起读取的表单卸载后，内存里的 latestDraft 仍是关闭前正文。只能把后到的图片并入当前草稿。
+									const ownerDraftId = draft.draftId;
+									const ownerRole = role;
+									const thisInstanceStillShowsDraft =
+										mounted.current &&
+										latestDraft.current.draftId === ownerDraftId &&
+										latestDraft.current.request.sessionRole === ownerRole;
+									if (thisInstanceStillShowsDraft) {
+										update({ images: value });
+										return;
+									}
+									const liveTarget = [...liveSideSessionDraftImageTargets].find((candidate) =>
+										candidate.matches(ownerDraftId, ownerRole),
+									);
+									const liveShowsDraft = liveTarget?.matches(ownerDraftId, ownerRole) ?? false;
+									const baseImages = liveShowsDraft
+										? liveTarget?.currentImages()
+										: readActiveSideSessionCreationDraft(target, ownerRole)?.request.images;
+									const images = mergeSideSessionDraftImages(baseImages, value);
+									updatePersistedSideSessionCreationDraftRequest(target, ownerRole, ownerDraftId, { images });
+									if (liveShowsDraft) liveTarget?.applyImages(images);
+								}}
+								onImagePreparationPendingChange={setIsPreparingImages}
+							/>
+							{effectiveContextSource === "extracted_from_main" && (
+								<p className="text-xs text-text-secondary">
+									主会话上下文将单独保存为只读文件，供 Agent 读取。首条消息不会附加上下文正文。
+									{!request.initialMessage.trim() &&
+										!request.images?.length &&
+										"留空时，部分 Agent 也可能主动读取。"}
+								</p>
+							)}
+						</div>
 						<CreationWorkbenchStartupSettings
 							active
 							workspaceId={target.workspaceId}
@@ -720,7 +734,7 @@ function SideSessionCreationWorkbenchForm({
 																? target.mainSessionSummary.taskId
 																: undefined,
 													}),
-												forkRejectionReason: forkSelection.forkRejectionReason,
+												forkRejectionReason,
 												extractedContextUnavailableReason,
 											}}
 										/>

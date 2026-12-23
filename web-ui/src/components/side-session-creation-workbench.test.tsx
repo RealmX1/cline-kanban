@@ -1043,6 +1043,96 @@ describe("共享侧会话创建工作台", () => {
 		}
 	});
 
+	it.each([
+		["/tmp/source.jsonl", "当前 Agent 不支持复刻主会话。"],
+		[null, "当前 Agent 不支持复刻主会话，请使用全新上下文。"],
+	] as const)("Kimi Peer 保留复刻限制，并根据转录 %s 提示可用选项", async (transcriptPath, reason) => {
+		const value = target("kimi");
+		value.mainSessionSummary.agentNativeConversationSessionIdentity = {
+			sourceAgentId: "kimi",
+			nativeSessionId: "source-native",
+			transcriptPath,
+			observedAt: 1,
+		};
+		await open(value);
+		expect(document.body.textContent).toContain(reason);
+		expect(document.body.textContent?.includes("首条消息不会附加上下文正文")).toBe(Boolean(transcriptPath));
+		expect(document.body.textContent?.includes("留空时，部分 Agent 也可能主动读取")).toBe(Boolean(transcriptPath));
+		if (transcriptPath) {
+			vi.spyOn(imageUtils, "fileToTaskImage").mockResolvedValue({
+				id: "img1",
+				data: "abc",
+				mimeType: "image/png",
+				name: "peer-reference.png",
+			});
+			const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+			await act(async () => {
+				const file = new File(["png"], "peer-reference.png", { type: "image/png" });
+				Object.defineProperty(input, "files", { configurable: true, value: [file] });
+				input.dispatchEvent(new Event("change", { bubbles: true }));
+			});
+			expect(document.body.textContent).toContain("peer-reference.png");
+			expect(document.body.textContent).not.toContain("留空时");
+		}
+	});
+
+	it("Claude 主会话切换到 Codex Peer 时提示独立文件，预览和提交保留来源与手写原文", async () => {
+		const preview = vi
+			.spyOn(creationQueries, "previewTaskConversationSessionCreation")
+			.mockResolvedValue({ ok: true, resolvedSettings: null });
+		const value = target("claude");
+		value.mainSessionSummary.agentNativeConversationSessionIdentity = {
+			sourceAgentId: "claude",
+			nativeSessionId: "11111111-2222-4333-8444-555555555555",
+			transcriptPath: "/tmp/source.jsonl",
+			observedAt: 1,
+		};
+		await open(value);
+		const hint = "首条消息不会附加上下文正文";
+		expect(document.body.textContent).toContain("会话上下文：复刻当前主会话");
+		expect(document.body.textContent).not.toContain(hint);
+		await text("base branch sync");
+		await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label$="Codex"]')?.click());
+		const note = document.querySelector("[data-agent-prompt-composer] + p");
+		expect(note?.textContent).toContain(hint);
+		expect(note?.textContent).not.toContain("留空时");
+		expect(note?.closest("[hidden]")).toBeNull();
+		expect(document.body.textContent).toContain("所选 Agent 与主会话不同，无法复刻主会话。");
+		expect(document.body.textContent).not.toContain("请使用全新上下文");
+		await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label^="Claude Code"]')?.click());
+		expect(document.body.textContent).toContain("会话上下文：复刻当前主会话");
+		expect(document.body.textContent).not.toContain(hint);
+		await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label$="Codex"]')?.click());
+		const expected = {
+			sessionRole: "task_collaborator",
+			agentId: "codex",
+			contextSource: "extracted_from_main",
+			contextSourceTaskConversationSessionId: "abcde",
+			initialMessage: "base branch sync",
+		};
+		await click("预览启动设置");
+		expect(preview.mock.calls.at(-1)?.[1]).toMatchObject(expected);
+		await click("创建会话");
+		expect(
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mock.calls.at(-1)?.[1],
+		).toMatchObject(expected);
+
+		const settings = Array.from(document.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("会话上下文"),
+		);
+		await act(async () => settings?.click());
+		const select = document
+			.querySelector<HTMLOptionElement>('option[value="extracted_from_main"]')
+			?.closest("select");
+		if (!select) throw new Error("缺少会话上下文选择器");
+		expect(select.value).toBe("extracted_from_main");
+		await act(async () => {
+			select.value = "fresh";
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(document.body.textContent).not.toContain(hint);
+	});
+
 	it("跨 Agent 创建侧会话且主会话已有可读转录时，默认选中 extracted_from_main 并携带来源会话 ID 提交", async () => {
 		const submitSpy = vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation);
 		submitSpy.mockResolvedValueOnce(creationResult("started", null));
