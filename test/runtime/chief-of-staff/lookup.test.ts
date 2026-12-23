@@ -841,7 +841,9 @@ it("本人输入和粘贴分段核对，移除程序投递片段后也不能把�
 	const ask = async (q: string) =>
 		lookup({ ...request("印刷细节呢？"), pick: async () => cite("W2", q, `当时你说「${q}」后来没有别的记录。`) });
 	expect(await ask(typed)).not.toContain("没能写出");
-	expect(await ask(paste)).toContain("没能写出核对过的回答");
+	expect(firstScreen(await ask(paste))).toContain(
+		`你贴进来的一段里写着「${paste}」（出自粘贴进来的内容，不一定是本人写的）`,
+	);
 	expect(await ask(typed + paste + "目录保留。")).toContain("没能写出核对过的回答");
 });
 
@@ -1164,14 +1166,10 @@ it("已登记的粘贴片段允许按决定逐字引用，正文、目录、开�
 	expect((await store.board.opening([])).decisions[0]?.source).toContain(`「${registered}」${mark}`);
 	expect(await store.current(ref)).toBeNull();
 });
-it("粘贴只能引用已登记的原段。不能从邻句、改写、半段、整条或不同编号借证", async () => {
+it("不能从改写、越过登记范围或错误编号借证", async () => {
 	const { lookup, ref, registered, text } = await pastedBasis();
 	for (const [id, quote] of [
-		["W2", "旧稿中的一行"],
-		["W2", "深蓝色"],
-		["W2", text],
 		["W2", "展板用浅蓝色"],
-		[ref, "深蓝色"],
 		[ref, "展板用浅蓝色"],
 		[ref, "另外加图标。"],
 		[ref, text],
@@ -1200,14 +1198,14 @@ it.each([{ hidden: true }, { selection: "plan_approval" }, { supersededBy: "new"
 	},
 );
 
-it("混合登记中的独立键入句仍可按原文引用，不能错标成粘贴或单独选取粘贴半句", async () => {
+it("混合登记中的独立键入句单独核实，粘贴部分恢复登记全文", async () => {
 	const { lookup, ref, registered } = await pastedBasis({ mixed: true });
 	const ask = async (text: string) =>
 		firstScreen(await lookup({ ...request("排版呢？"), pick: async () => cite(ref, text, `记的是「${text}」。`) }));
 	const typed = await ask("这次只检查字距。");
 	expect(typed).toContain("「这次只检查字距。」");
 	expect(typed).not.toContain("粘贴进来的");
-	expect(await ask("展板用深蓝色")).toContain("没能写出核对过的回答");
+	expect(await ask("展板用深蓝色")).toContain(`「${registered}」（这段是粘贴进来的）`);
 	expect(await ask(registered)).toContain(`「${registered}」（这段是粘贴进来的）`);
 });
 it("超过原单引上限的完整登记片段能放进短答时给出全文并按原段核实", async () => {
@@ -1218,13 +1216,26 @@ it("超过原单引上限的完整登记片段能放进短答时给出全文并�
 	expect(pick).toHaveBeenCalledOnce();
 	expect(firstScreen(answer)).toContain(`「${registered}」（这段是粘贴进来的）`);
 });
-it("整段超过短答上限的粘贴材料不诱导模型从中选取不完整内容", async () => {
-	const { lookup, ref } = await pastedBasis({ piece: "标".repeat(920) });
+it("整段超过短答上限的粘贴材料只逐字引用片段并标明作者未知", async () => {
+	const { lookup, ref, storage } = await pastedBasis({ piece: "标".repeat(920) });
 	const pick = vi.fn(async (_body: string) => cite(ref, "标".repeat(18), "越界短引「" + "标".repeat(18) + "」"));
 	const answer = await lookup({ ...request("查登记"), pick });
 	const line = pick.mock.calls[0]?.[0].split("\n").find((s) => s.includes(ref));
-	expect(line).toContain("登记粘贴引文过长，仅供查阅");
+	expect(line).toContain("登记粘贴引文过长");
+	expect(firstScreen(answer)).toContain(`「${"标".repeat(18)}」（出自粘贴进来的内容，不一定是本人写的）`);
 	expect(firstScreen(answer)).not.toContain("越界短引");
+	const store = await trialStorage(root, local, storage.rootDirectory, true);
+	expect(answer).toContain("（这段是粘贴进来的）（仅供查阅，不作本人表态）");
+	expect((await store.board.opening([])).gaps).toContain("未展开的决定 1 条，可查原话");
+});
+it("整段超长时恢复短引所在的粘贴原句，保留否定并移除模型添的标点", async () => {
+	const sentence = "款项未齐，不要开放二楼。";
+	const { lookup, ref } = await pastedBasis({ piece: "第八题：" + sentence + "展架平放。".repeat(220) });
+	const answer = firstScreen(
+		await lookup({ ...request("二楼开放吗？"), pick: async () => cite(ref, "开放二楼！", "你决定了「开放二楼！」") }),
+	);
+	expect(answer).toContain(`你贴进来的一段里写着「第八题：${sentence}」（出自粘贴进来的内容，不一定是本人写的）`);
+	expect(answer).not.toMatch(/决定了|开放二楼！|展架/);
 });
 it("去掉程序投递后拼出的片段在开场也只能查阅", async () => {
 	const { storage } = await pastedBasis({ split: true });
@@ -1255,8 +1266,9 @@ it("同文同日同卡的另一条粘贴不能借用登记。登记的部分与�
 	const wrong = vi.fn(async (_body: string) => cite("W3", registered, `另一条也说过「${registered}」。`));
 	const refused = await lookup({ ...request("查看另一条"), pick: wrong });
 	expect(wrong.mock.calls[0]?.[0]).toContain('"W3"');
-	expect(wrong).toHaveBeenCalledTimes(2);
-	expect(firstScreen(refused)).not.toContain("另一条也说过");
+	expect(wrong).toHaveBeenCalledOnce();
+	expect(firstScreen(refused)).toContain("出自粘贴进来的内容，不一定是本人写的");
+	expect(refused).not.toContain(ref);
 	const typed = "这次只检查字距。";
 	const both = await lookup({
 		...request("再看原文"),
@@ -1376,7 +1388,151 @@ it("路径占位符和被遮蔽的登记片段不能用原话号纠到决定名�
 			...request("新稿如何？"),
 			pick: async () => cite("W2", piece, `越界「${piece}」`),
 		});
-		expect(firstScreen(answer)).not.toContain("越界");
+		if (piece === "仍须校对。") {
+			expect(firstScreen(answer)).toContain("「仍须校对。」（出自粘贴进来的内容，不一定是本人写的）");
+			expect(firstScreen(answer)).not.toContain("D-");
+		} else expect(firstScreen(answer)).not.toContain("越界");
 		expect(answer).not.toContain("/private");
 	}
+});
+
+const materialMark = "（出自粘贴进来的内容，不一定是本人写的）";
+it("无登记的粘贴按原文引，不转述为本人同意，不新增决定或签发依据", async () => {
+	const { lookup, record, storage } = await fixture();
+	const base = await record("整理戏票。", 1);
+	const paste = "装订选活页，走廊摆两架样书。";
+	const u: UtteranceRecord = {
+		...base,
+		agent: "sample",
+		utteranceId: "sample:page#paste",
+		messageId: "paste",
+		text: paste,
+		textSha256: sha256Hex(paste),
+		utteredAt: new Date(2025, 9, 7).toISOString(),
+		spans: [{ kind: "pasted_or_composed", start: 0, end: paste.length }],
+	};
+	await appendUtterances(storage, [u]);
+	const pick = vi.fn(async () => cite("W2", "装订选活页", "你已经同意了「装订选活页」，按这个决定执行。"));
+	const result = firstScreen(await lookup({ ...request("装订形式呢？"), pick }));
+	expect(pick).toHaveBeenCalledOnce();
+	expect(result).toContain(`你贴进来的一段里写着「${paste}」${materialMark}`);
+	expect(result).not.toMatch(/同意|决定|执行/);
+	expect(result).toContain("W2 · 2025-10-07");
+	const store = await trialStorage(root, local, storage.rootDirectory, true);
+	expect((await store.board.opening([])).decisions).toEqual([]);
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(2);
+	const bad = await lookup({
+		...request("原句呢？"),
+		pick: async () => cite("W2", "装订选胶装", "你同意「装订选胶装」。"),
+	});
+	expect(firstScreen(bad)).toContain("没能写出核对过的回答");
+});
+
+it("普通粘贴短引保留否定和条件，不越过粘贴边界，也不删掉未查到本人表态的说明", async () => {
+	const { lookup, record, storage } = await fixture();
+	const base = await record("查看清单。", 1);
+	const prefix = "看旧稿：",
+		paste = "除非灯箱修好，否则不要开放前厅。",
+		text = prefix + paste + "不改门牌。";
+	await appendUtterances(storage, [
+		{
+			...base,
+			agent: "sample",
+			utteranceId: "sample:lobby#notice",
+			messageId: "notice",
+			text,
+			textSha256: sha256Hex(text),
+			utteredAt: new Date(2025, 9, 7).toISOString(),
+			spans: [{ kind: "pasted_or_composed", start: prefix.length, end: prefix.length + paste.length }],
+		},
+	]);
+	const pick = vi.fn(async () =>
+		cite(
+			"W2",
+			"开放前厅",
+			"本机没查到你同意开放前厅。2025-10-07 你贴进来的一段里写着：「开放前厅」这不能证明你同意了。",
+		),
+	);
+	const result = firstScreen(await lookup({ ...request("头一回同意开门是哪天？"), pick }));
+	expect(result).toContain(
+		`本机没查到你同意开放前厅。2025-10-07 你贴进来的一段里写着「${paste}」${materialMark}这不能证明你同意了。`,
+	);
+	expect(result).not.toMatch(/最早是|旧稿|门牌/);
+	expect(pick).toHaveBeenCalledOnce();
+});
+
+it("从登记段中间引用时还原题号和标点，原话号也只认同源，不修改内部文字", async () => {
+	const piece = "（23）展板的底色用深蓝，四周留白！";
+	const { lookup, ref, registered } = await pastedBasis({ piece });
+	for (const id of ["W2", ref]) {
+		for (const text of ["展板的底色用深蓝，四周留白。", "  底色用深蓝，四周留白！ ", "四周留白"]) {
+			const pick = vi.fn(async () => cite(id, text, `登记里写着「${text}」`));
+			const result = firstScreen(await lookup({ ...request("展板配色"), pick }));
+			expect(pick).toHaveBeenCalledOnce();
+			expect(result).toContain(`「${registered}」（这段是粘贴进来的）`);
+			expect(result).toContain(ref);
+			expect(result).not.toContain("W2");
+		}
+		const bad = "底色用深蓝。四周留白";
+		expect(
+			firstScreen(await lookup({ ...request("展板"), pick: async () => cite(id, bad, `写过「${bad}」`) })),
+		).not.toContain(bad);
+	}
+});
+
+it("登记外的真实粘贴与超出登记范围的原文仍只能标成普通材料", async () => {
+	const { lookup, text, ref, registered } = await pastedBasis();
+	for (const clip of ["旧稿中的一行", text]) {
+		const result = await lookup({ ...request("查参考稿"), pick: async () => cite("W2", clip, `你决定「${clip}」`) });
+		expect(firstScreen(result)).toContain(
+			`「${clip === text ? text : "旧稿中的一行：" + registered}」${materialMark}`,
+		);
+		expect(result).not.toContain(ref);
+		expect(firstScreen(result)).not.toContain("你决定");
+	}
+});
+it("正式结案的理由和承接任务进入目录及材料，退役与无需实施覆盖已有的上线判断", async () => {
+	const { storage } = await fixture();
+	const snapshot = cardSnapshot(1);
+	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue(snapshot);
+	const closed = snapshot.board.columns.find((col) => col.id === "trash")?.cards[0]?.taskClosureSummary;
+	if (!closed) throw Error("缺少结案样例");
+	const { lookup } = await trialStorage(root, local, storage.rootDirectory, true, undefined, {
+		releases: async () => new Map([["receipt", "已上线" as const]]),
+		waiting: async () => new Map(),
+	});
+	const ask = async () => {
+		const pick = vi.fn(async (_body: string) =>
+			JSON.stringify({ answer: "已查本机看板。", ids: ["C3"], quotes: [] }),
+		);
+		const result = await lookup({ ...request("样书印刷结案了吗"), task, pick });
+		const row = pick.mock.calls[0]?.[0].split("\n").find((line) => line.includes('"receipt"'));
+		return { row, result };
+	};
+	for (const outcome of ["plan_retired", "implementation_unnecessary", "merged_into_successor_task"] as const) {
+		closed.details = {
+			outcome,
+			reason: "装订偏差由单独的模板修订解决。",
+			successorTask: { workspaceId: "other", taskId: "bind", taskIncarnationCreatedAtEpochMs: 7 },
+			evidence: ["未公开附件"],
+			acceptedDeliverables: [],
+		};
+		const { row, result } = await ask();
+		for (const source of [row, result]) {
+			expect(source).toContain("装订偏差由单独的模板修订解决。");
+			expect(source).toContain("项目 other 的卡 bind");
+			expect(source).not.toMatch(/未公开附件|private/);
+			expect(source).toContain(outcome === "merged_into_successor_task" ? "已上线" : "这张卡的改动没采用");
+		}
+	}
+	closed.taskIdentity.taskIncarnationCreatedAtEpochMs = 9;
+	expect((await ask()).row).not.toContain("装订偏差");
+	closed.taskIdentity.taskIncarnationCreatedAtEpochMs = 1;
+	closed.eventKind = "reopened";
+	expect((await ask()).row).not.toContain("装订偏差");
+	closed.eventKind = "outcome_corrected";
+	closed.details.reason = "附件放在 /private/fixture/binding";
+	expect((await ask()).row).not.toContain("fixture/binding");
+	closed.details.reason = "usage limit exceeded";
+	expect((await ask()).row).toBeUndefined();
 });

@@ -6,6 +6,7 @@ import {
 	type LookupRecords,
 	noteFiltered,
 	type Quote,
+	successorText,
 	when,
 } from "./lookup";
 import { pathMarker } from "./lookup-path";
@@ -68,8 +69,9 @@ function wordLine(w: Word, id: string, terms?: string[]) {
 	for (const option of w.options ?? []) if (!w.selected?.includes(option)) add("未选项", option, 35);
 	if (w.selected?.length && w.composed) {
 		for (const option of w.selected) add("本人所选", option, 35);
-		add("含非键入附言，仅可引用所选项", w.text, 96);
-	} else add(w.selected?.length ? "本人所选及附言" : w.composed ? "含非键入片段" : "原文", w.text, 96);
+		add("含非键入附言，所选项与粘贴材料分开核对", w.text, 96);
+	} else
+		add(w.selected?.length ? "本人所选及附言" : w.composed ? "含粘贴片段，只能逐字引用为材料" : "原文", w.text, 96);
 	return JSON.stringify(["原话", id, ...fields]);
 }
 
@@ -97,7 +99,7 @@ function decisionEvidence(q: Quote, withdrawal = false) {
 	const label = q.registeredPaste
 		? inline
 			? (withdrawal ? "撤回登记引文" : "登记引文") + pastedNote
-			: "登记粘贴引文过长，仅供查阅"
+			: "登记粘贴引文过长，只能逐字引用片段为材料"
 		: q.composed
 			? withdrawal
 				? "撤回材料含非键入片段"
@@ -184,6 +186,8 @@ export function catalogPages(records: LookupRecords, check: Checks["catalog"]) {
 					等待本人: c.waiting,
 					主会话: c.session,
 					结案: c.closure,
+					结案理由: c.closureReason,
+					承接任务: successorText(c),
 				},
 			]),
 		};

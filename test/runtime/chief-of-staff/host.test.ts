@@ -829,3 +829,29 @@ it("绑定卡判读双败只接住纯问题，不能把附带的改口当作无�
 	expect((await read()).decisions[0]?.currentVersion).toBe(1);
 	expect(followUp).not.toHaveBeenCalled();
 });
+
+it("查证可读粘贴材料，但回答不能成为签发、确认、改口或跟进的依据", async () => {
+	const { launch, control, activate, storage, read, followUp } = await trial();
+	const host = await launch();
+	const pasted = "目录改成只留两章。";
+	await send(host, pasted, { draftHistory: { ...typed, pasted: true } });
+	const q = await send(host, "以前的材料写了什么？");
+	const answer = (await host.connection.snapshot()).messages.at(-1);
+	expect(answer?.reply).toContain(`你贴进来的一段里写着「${pasted}」（出自粘贴进来的内容，不一定是本人写的）`);
+	expect(await host.basis()).toBeNull();
+	await expect(
+		host.issue(control, { inputId: q, discussionId: "main", text: pasted, reference: null }),
+	).rejects.toThrow("依据已改变");
+	expect((await read()).decisions).toHaveLength(0);
+	await send(host, "只核对样书。");
+	await activate(host);
+	const again = await send(host, "以前的材料是哪一段？");
+	const saved = (await host.connection.snapshot()).messages.at(-1);
+	expect(saved?.reply).toContain("不一定是本人写的");
+	expect(saved?.pendingChange).toBeUndefined();
+	await expect(host.confirmChange(again, randomUUID(), randomUUID(), "person", true)).rejects.toThrow();
+	expect((await control.read()).inputs.find((i) => i.id === again)?.result).toBe("unrelated");
+	expect((await read()).decisions[0]?.currentVersion).toBe(1);
+	expect((await loadUtteranceIndex(storage)).utterances.some((u) => u.text.includes("不一定是本人写的"))).toBe(false);
+	expect(followUp).not.toHaveBeenCalled();
+});

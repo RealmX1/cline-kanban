@@ -468,3 +468,105 @@ it("最早类查证说明本机范围和所有未收录设备，只引明确符�
 		expect(result).not.toContain("安排在下午");
 	}
 });
+
+it("重答提示逐处列出不匹配引文和分类原因，不带上轮回答，拒绝材料不进用户结果", async () => {
+	const pick = vi
+		.fn(async (_body: string, _question: string) => JSON.stringify(valid))
+		.mockResolvedValueOnce(
+			JSON.stringify({
+				answer: "首次输出「不在目录」和「不相关短语」和「每张海报都要留一条白边！」",
+				ids: ["W1", "W2", "W404"],
+				quotes: [
+					{ id: "W404", text: "不在目录" },
+					{ id: "W2", text: "不相关短语" },
+					{ id: "W1", text: "每张海报都要留一条白边！" },
+				],
+			}),
+		);
+	const answer = await run(pick);
+	const retry = pick.mock.calls[1]?.[1] ?? "";
+	expect(pick).toHaveBeenCalledTimes(2);
+	for (const text of [
+		"不在目录",
+		"W404",
+		"编号不在本次目录",
+		"不相关短语",
+		"原文对不上",
+		"每张海报都要留一条白边！",
+		"多了标点",
+		"换一句或不引",
+	])
+		expect(retry).toContain(text);
+	expect(retry).not.toContain("首次输出");
+	expect(answer.startsWith(valid.answer)).toBe(true);
+	expect(answer).not.toMatch(/不相关短语|W404|首次输出/);
+});
+it("受限的引文与诊断不能随重试进入模型，仍可换成确切的无匹配回答", async () => {
+	for (const text of ["附件在 /private/fixture/no-output", "本周用量已到76%"]) {
+		const pick = vi
+			.fn(async (_body: string, _question: string) =>
+				JSON.stringify({ answer: "没查到你问的这件事。", ids: [], quotes: [] }),
+			)
+			.mockResolvedValueOnce(
+				JSON.stringify({
+					answer: `你提供的是「${text}」`,
+					ids: ["W1"],
+					quotes: [{ id: "W1", text }],
+				}),
+			);
+		const data = source();
+		data.uncollectedDevices = ["北楼终端", "西楼终端"];
+		const result = await run(pick, data);
+		expect(pick.mock.calls[1]?.[1]).not.toMatch(/no-output|76%/);
+		expect(result.startsWith("没查到你问的这件事。")).toBe(true);
+		expect(result).toContain("北楼终端、西楼终端");
+	}
+});
+
+it("混合回答只纠正粘贴引文的归属，保留相近事项的区别和另一句键入记录", async () => {
+	for (const lead of ["你最终决定", "你也同意了", "你选了", "你明确要求", "你敲定了", "您决定", "你亲手写过"]) {
+		const records = source();
+		records.words[0] = { text: a, at, composed: true, readPaste: (part) => (part === a ? a : undefined) };
+		records.uncollectedDevices = ["印刷机"];
+		const reply = {
+			...valid,
+			answer: `没查到你问的这件事。相近的记录讲的是海报，${lead}「${a}」，9月5日你写过「${b}」两条都没提到明信片。`,
+		};
+		const result = await run(async () => JSON.stringify(reply), records);
+		expect(result).toContain(
+			`没查到你问的这件事。相近的记录讲的是海报，你贴进来的一段里写着「${a}」（出自粘贴进来的内容，不一定是本人写的），9月5日你写过「${b}」两条都没提到明信片。`,
+		);
+		expect(result).toContain("未收录设备包括印刷机");
+		expect(result).not.toContain(lead);
+	}
+});
+
+it("不靠粘贴另起一句断言本人同意，重答说明哪段只能当作材料", async () => {
+	const records = source();
+	records.words[0] = { text: a, at, composed: true, readPaste: (part) => (part === a ? a : undefined) };
+	const ids = ["W1"],
+		quotes = [{ id: "W1", text: a }];
+	const pick = vi
+		.fn(async (_catalog: string, _question: string) =>
+			JSON.stringify({
+				answer: `没查到你批准过。你贴进来的一段里写着「${a}」`,
+				ids,
+				quotes,
+			}),
+		)
+		.mockResolvedValueOnce(JSON.stringify({ answer: `你最终批准了。你贴进来的一段里写着「${a}」`, ids, quotes }));
+	const result = await run(pick, records);
+	expect(pick.mock.calls[1]?.[1]).toContain("只查到粘贴材料");
+	expect(pick.mock.calls[1]?.[1]).toContain(a);
+	expect(result).toContain("没查到你批准过");
+	expect(result).not.toContain("你最终批准");
+});
+it("正文漏报的引文也按原句提示模型补上编号", async () => {
+	const pick = vi
+		.fn(async (_catalog: string, _question: string) => JSON.stringify(valid))
+		.mockResolvedValueOnce(JSON.stringify({ ...valid, answer: valid.answer + "另有「缺了编号的稿件」" }));
+	const result = await run(pick);
+	expect(pick.mock.calls[1]?.[1]).toContain("缺了编号的稿件");
+	expect(pick.mock.calls[1]?.[1]).toContain("未列入 quotes");
+	expect(result.startsWith(valid.answer)).toBe(true);
+});

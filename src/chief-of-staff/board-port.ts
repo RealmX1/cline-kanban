@@ -961,6 +961,34 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			)
 				return range.text;
 		};
+	// 只在本轮只读回答中核对原始跨度。程序投递拼合、路径内的字、旧稿和计划按钮均不能引用。
+	const readPaste = (u: UtteranceRecord, bounds?: { start: number; end: number }) => (part: string) => {
+		if (!part.trim() || u.selection || u.supersededBy) return;
+		const found = verifyQuoteAgainstUtterance(u, part);
+		if (!found.verified || found.grade !== "pasted_or_composed" || u.text.slice(found.start, found.end) !== part)
+			return;
+		const exact = uniqueSentence(u.text, part, bounds, true);
+		if (!exact || exact.text !== part) return;
+		const spans = u.spans.filter((s) => s.start < exact.end && s.end > exact.start);
+		if (!spans.length || spans.some((s) => s.kind === "program_delivered")) return;
+		// 只在命中的粘贴和可见登记范围内补全条件，不能把相邻本人输入标成粘贴。
+		const sentence = uniqueSentence(u.text, part, bounds);
+		if (!sentence || sentence.start > exact.start || sentence.end < exact.end) return;
+		const start = Math.max(sentence.start, bounds?.start ?? 0, Math.min(exact.start, ...spans.map((s) => s.start)));
+		const end = Math.min(sentence.end, bounds?.end ?? u.text.length, Math.max(exact.end, ...spans.map((s) => s.end)));
+		if (u.spans.some((s) => s.kind === "program_delivered" && s.start < end && s.end > start)) return part;
+		const full = u.text.slice(start, end);
+		if (full.length <= 300) return full;
+		// 单句很长时保留匹配处所在的分句，尤其不能把紧靠在前面的否定词截掉。
+		let left = exact.start,
+			right = exact.end;
+		while (left > start && !/[，,；;。！？!?\n]/u.test(u.text[left - 1] ?? "")) left--;
+		while (right < end && !/[，,；;。！？!?\n]/u.test(u.text[right] ?? "")) right++;
+		if (right - left <= 300) return u.text.slice(left, right);
+		// 对超长分句也保留能容纳的前文，包括片段前的否定词。
+		if (exact.end - left <= 300 && left < exact.start) return u.text.slice(left, exact.end);
+		return part;
+	};
 	// 目录与查回原文共用这次快照。完整来源必须先过过滤，不能先节选再检查。
 	function usable(u: UtteranceRecord) {
 		const prior = checks.get(u.utteranceId);
@@ -997,6 +1025,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			origin: origin(u),
 			text: maskLocalPaths(whole),
 			resolve: resolveOriginal(u),
+			readPaste: readPaste(u),
 			at: u.utteredAt,
 			question: question
 				? [question.header, question.text]
@@ -1024,6 +1053,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			text: display.text,
 			excerpt: display.excerpt,
 			registeredPaste: display.registeredPaste,
+			readPaste: display.registeredPaste ? readPaste(u, display.bounds) : undefined,
 			resolve(part: string) {
 				if (q.grade !== "pasted_or_composed") return typed(part);
 				if (!display.registeredPaste) return;
@@ -1097,7 +1127,7 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 	const visible = (text?: string) => {
 		if (!text?.trim()) return;
 		if (safeLookupReply(text)) return text;
-		records.gaps.add("部分卡片的简介、进展或待答问题不能展示。");
+		records.gaps.add("部分卡片的简介、进展、待答问题或结案信息不能展示。");
 		return;
 	};
 	for (const column of board.columns)
@@ -1111,6 +1141,20 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 			const id = resolveMainTaskConversationSessionId(card);
 			const summary = sessions[id];
 			const latest = summary?.agentWorkProgressEntries?.at(-1);
+			const closed = card.taskClosureSummary;
+			const details =
+				column.id === "trash" &&
+				closed?.isCurrentlyClosed &&
+				closed.eventKind !== "reopened" &&
+				closed.taskIdentity.workspaceId === task.workspaceId &&
+				closed.taskIdentity.taskId === card.id &&
+				closed.taskIdentity.taskIncarnationCreatedAtEpochMs === card.createdAt &&
+				closed.recordedAtEpochMs >= card.createdAt &&
+				closed.recordedAtEpochMs <= Date.now()
+					? closed.details
+					: undefined;
+			const next = details?.successorTask;
+			const notAdopted = details?.outcome === "plan_retired" || details?.outcome === "implementation_unnecessary";
 			// 同一张卡的待答题面稍后才读到，复核时仍须包含原始字段，不能只看展示用的节选。
 			const fields = [
 				card.title,
@@ -1118,6 +1162,9 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 				latest?.outcomeExplanation ?? "",
 				card.prompt,
 				card.taskDescription ?? "",
+				details?.reason ?? "",
+				next?.workspaceId ?? "",
+				next?.taskId ?? "",
 				task.workspaceId,
 				card.id,
 			];
@@ -1165,11 +1212,12 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 									? "主会话已交给用户"
 									: "主会话空闲";
 			}
-			releaseTargets.push({
-				taskId: card.id,
-				taskCreatedAt: card.createdAt,
-				workspacePath: bound?.workspacePath ?? undefined,
-			});
+			if (!notAdopted)
+				releaseTargets.push({
+					taskId: card.id,
+					taskCreatedAt: card.createdAt,
+					workspacePath: bound?.workspacePath ?? undefined,
+				});
 			const progress =
 				bound &&
 				latest &&
@@ -1177,18 +1225,6 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 				latest.recordedAt >= card.createdAt &&
 				latest.recordedAt <= Date.now()
 					? visible(latest.progressText)
-					: undefined;
-			const closed = card.taskClosureSummary;
-			const closure =
-				column.id === "trash" &&
-				closed?.isCurrentlyClosed &&
-				closed.eventKind !== "reopened" &&
-				closed.taskIdentity.workspaceId === task.workspaceId &&
-				closed.taskIdentity.taskId === card.id &&
-				closed.taskIdentity.taskIncarnationCreatedAtEpochMs === card.createdAt &&
-				closed.recordedAtEpochMs >= card.createdAt &&
-				closed.recordedAtEpochMs <= Date.now()
-					? TASK_CLOSURE_OUTCOME_LABELS[closed.details.outcome]
 					: undefined;
 			records.cards.push({
 				instanceId: records.instanceId,
@@ -1202,7 +1238,22 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 				taskCreatedAt: card.createdAt,
 				updated: card.updatedAt,
 				session,
-				closure,
+				closure: details ? TASK_CLOSURE_OUTCOME_LABELS[details.outcome] : undefined,
+				closureReason: visible(details?.reason),
+				successor:
+					next &&
+					visible(next.workspaceId) &&
+					visible(next.taskId) &&
+					next.taskIncarnationCreatedAtEpochMs > 0 &&
+					next.taskIncarnationCreatedAtEpochMs <= Date.now()
+						? {
+								instanceId: records.instanceId,
+								workspaceId: next.workspaceId,
+								taskId: next.taskId,
+								taskCreatedAt: next.taskIncarnationCreatedAtEpochMs,
+							}
+						: undefined,
+				release: notAdopted ? "这张卡的改动没采用" : undefined,
 			});
 		}
 	const [releases, waiting] = await Promise.all([
@@ -1216,7 +1267,7 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 		}),
 	]);
 	records.cards = records.cards.filter((c) => {
-		c.release = releases?.get(c.taskId) ?? "看不出";
+		c.release ??= releases?.get(c.taskId) ?? "看不出";
 		const question = waiting?.get(c.taskId);
 		if (!question) return true;
 		const fields = cardFields.get(c.taskId);

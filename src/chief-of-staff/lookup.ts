@@ -28,6 +28,8 @@ export type Quote = {
 	origin?: symbol;
 	/** 仅由登记引文的原始位置核验产生。composed 本身不代表获得引用资格。 */
 	registeredPaste?: boolean;
+	/** 只为查证验证连续粘贴原文，不用于决定等级或任何写入。 */
+	readPaste?: (part: string) => string | undefined;
 	resolve?: (part: string) => string | undefined;
 	composed?: boolean;
 	selected?: string[];
@@ -48,13 +50,22 @@ export type Card = LookupTask & {
 	description?: string;
 	progress?: string;
 	waiting?: string;
-	release?: "已上线" | "进了公开主干没上线" | "没进主干" | "代码还没提交，没进主干" | "这张卡没有代码提交" | "看不出";
+	release?:
+		| "已上线"
+		| "进了公开主干没上线"
+		| "没进主干"
+		| "代码还没提交，没进主干"
+		| "这张卡没有代码提交"
+		| "这张卡的改动没采用"
+		| "看不出";
 	title: string;
 	selected: boolean;
 	column: string;
 	updated: number;
 	session?: string;
 	closure?: string;
+	closureReason?: string;
+	successor?: LookupTask;
 };
 export type LookupRecords = {
 	instanceId: string;
@@ -163,6 +174,11 @@ export function versionText(
 	return `${v.reference}（${status}）${record}${evidence}`;
 }
 
+export function successorText(card: Card) {
+	const next = card.successor;
+	return next ? `项目 ${next.workspaceId} 的卡 ${next.taskId}（创建于 ${when(next.taskCreatedAt)}）` : undefined;
+}
+
 export function describeCard(card: Card, progress: LookupInput["progress"]) {
 	const state = [
 		`${card.selected ? "试用卡" : "同项目卡"}《${card.title}》 · ${card.column} · 创建于 ${when(card.taskCreatedAt)}，更新于 ${when(card.updated)}`,
@@ -190,6 +206,8 @@ export function describeCard(card: Card, progress: LookupInput["progress"]) {
 		);
 	}
 	state.push(`交付结果 · ${card.closure ?? "未知，未查到与本卡对应的结案记录"}`);
+	if (card.closureReason) state.push(`结案理由 · ${card.closureReason}`);
+	if (card.successor) state.push(`转交给 · ${successorText(card)}`);
 	return state.join("\n");
 }
 

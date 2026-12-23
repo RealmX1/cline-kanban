@@ -1,6 +1,7 @@
 import type { Quote } from "./lookup";
 import { localPaths, pathMarker } from "./lookup-path";
 
+export const pastedMaterialNote = "（出自粘贴进来的内容，不一定是本人写的）";
 export const pastedNote = "（这段是粘贴进来的）";
 export const unquotableNote = "（仅供查阅，不作本人表态）";
 export const maxAnswerLength = 900;
@@ -69,4 +70,15 @@ export function completeQuote(source: Quote, part: string) {
 	if (source.resolve) return source.resolve(part);
 	if (source.composed) return;
 	return uniqueSentence(source.text, part, undefined, source.selected?.includes(part))?.text;
+}
+
+/** 仅用于找登记段。去掉题序和边缘标点，内部用字、空格和标点一律原样比较。 */
+export function registrationCore(text: string) {
+	const plain = text
+		.trim()
+		.replace(
+			/^(?:[（(]\s*[0-9０-９一二三四五六七八九十百]+\s*[)）]|(?:[Qq]|第)?\s*[0-9０-９一二三四五六七八九十百]+(?:题)?\s*(?:[、：:）)]|[.．](?![0-9０-９])))/u,
+			"",
+		);
+	return plain.replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu, "");
 }
