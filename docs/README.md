@@ -31,6 +31,7 @@
 
 ## ADE 研究与设计讨论
 
+- [交回验证离线回放](./research/ade-handback-replay.md)从明确指定的本地原件核对实际执行、重验理由、证据缺口和等待。
 - [持续监测与反馈闭环计划](./research/ade-monitoring-feedback-plan.md)按现有主线校准职责与试验顺序，从同步重复验证开始检验。
 - [持续观测、验证与工程改进](./research/ade-observability-and-continuous-improvement.md)讨论如何从真实工作轨迹发现问题、追溯历史改动并验证长期收益。
 - [信息、注意力、任务承诺与探索](./research/ade-attention-management-and-exploration.md)讨论如何识别反馈与资源挤占、检验瓶颈假设、调整投入并保留探索空间。
