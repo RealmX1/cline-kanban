@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -19,7 +19,10 @@ import {
 	type RecordsStorage,
 	recordsPaths,
 } from "../../../src/user-intent-records/records-storage";
-import { patrolDecisionRevisions } from "../../../src/user-intent-records/revision-patrol";
+import {
+	isRevisionNotificationStillPending,
+	patrolDecisionRevisions,
+} from "../../../src/user-intent-records/revision-patrol";
 import { declareTaskDecisionDependencies } from "../../../src/user-intent-records/task-decision-dependencies";
 import { writeGateMode } from "../../../src/user-intent-records/tool-call-gate";
 import { appendUtterances, sha256Hex, type UtteranceRecord } from "../../../src/user-intent-records/utterance-index";
@@ -234,6 +237,30 @@ function deliverNotificationIntoTranscript(state: FakeState, at: string) {
 	state.transcript = `${state.transcript ?? ""}${toJsonl([userRecord("eeeeeeee-0000-4000-8000-0000000000ff", at, message)])}`;
 	state.transcriptModifiedAtMs = Date.parse(at);
 }
+
+it("重启后按任务、当前依赖和原文重核排队中的改口通知", async () => {
+	await dispatchThenRevise();
+	const state = newState();
+	await patrol(state);
+	const { idempotencyKey, text } = state.sent[0];
+	expect(await isRevisionNotificationStillPending(storage, CARD, idempotencyKey, text)).toBe(true);
+	expect(
+		await isRevisionNotificationStillPending(
+			storage,
+			{ ...CARD, taskCreatedAt: CARD.taskCreatedAt + 1 },
+			idempotencyKey,
+			text,
+		),
+	).toBe(false);
+	expect(await isRevisionNotificationStillPending(storage, CARD, idempotencyKey, "旧通知")).toBe(false);
+	deliverNotificationIntoTranscript(state, "2026-11-21T00:06:00.000Z");
+	await patrol(state);
+	expect(await isRevisionNotificationStillPending(storage, CARD, idempotencyKey, text)).toBe(false);
+	await appendFile(recordsPaths.revisionNotifications(storage.rootDirectory), "{\n");
+	await expect(isRevisionNotificationStillPending(storage, CARD, idempotencyKey, text)).rejects.toThrow(
+		"回读记录暂不可核实",
+	);
+});
 
 it("改口之后：依赖旧版本的在途卡收到通知；发出不算数，在它的会话里读到才算", async () => {
 	const decisionId = await dispatchThenRevise();

@@ -1336,6 +1336,15 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 	});
 	const queuedTaskPromptDeliveryDispatcher = createQueuedTaskPromptDeliveryDispatcher({
+		// 没有浏览器打开的项目也要完成会话水合，才能区分接回中和确已结束。只使用已登记的归属。
+		ensureResumedDeliveryWorkspace: async (workspaceId) => {
+			if (deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId)) return;
+			const path =
+				deps.workspaceRegistry.getWorkspacePathById(workspaceId) ??
+				(await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId))?.repoPath;
+			if (!path) throw new Error("程序消息所属项目暂不可读。");
+			await deps.ensureTerminalManagerForWorkspace(workspaceId, path);
+		},
 		checkQuestionReply: async (workspaceId, sessionId, taskId, key, final) => {
 			const owner = queuedReplyOwner(workspaceId, sessionId, taskId, key);
 			return !!owner && !!(await resolveReplyTarget(owner, final));
@@ -1407,11 +1416,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		onProjectedQueueChanged: deps.runtimeStateHub.broadcastQueuedTaskPromptDeliveriesUpdated,
 		warn: deps.warn,
-		// 托管门 + 持续盖章屏障：只发本实例托管的条目；托管者判死的条目先盖章等人确认（见 dispatcher 头注）。
+		// 只发本实例托管的条目。接管程序化等待时逐个核验旧托管者的心跳。
 		runtimeProcessInstanceCustody: {
 			thisRuntimeProcessInstanceId: runtimeProcessInstanceHeartbeat.runtimeProcessInstanceId,
 			runtimeProcessStartedAtEpochMs: runtimeProcessInstanceHeartbeat.startedAtEpochMs,
 			readLiveRuntimeProcessInstanceIds: async () => await readLiveRuntimeProcessInstanceIds(),
+			readCustodianLiveness: readRuntimeProcessInstanceLiveness,
 		},
 	});
 	const unregisterQueuedTaskPromptDeliveryDispatchObserver =
@@ -1426,6 +1436,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// （门控 0 据此等人看见再发）。必须在心跳写下之后——盖章按「托管实例此刻不在心跳里」判，同刻启动的
 	// 另一个实例得先看得见我。不 await：纠偏动作，不是服务可用性的前置条件。
 	void scheduleQueuedTaskPromptDeliverySweepsAfterRuntimeRestart({
+		readCustodianLiveness: readRuntimeProcessInstanceLiveness,
 		runtimeProcessStartedAtEpochMs: runtimeProcessInstanceHeartbeat.startedAtEpochMs,
 		sweepingRuntimeProcessInstanceId: runtimeProcessInstanceHeartbeat.runtimeProcessInstanceId,
 		onWorkspaceQueueRewritten: (workspaceId, snapshot) => {

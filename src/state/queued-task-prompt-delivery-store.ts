@@ -4,7 +4,7 @@ import { assertWorkspaceBackgroundStateWritesAreAllowed } from "./duplicate-proj
 // 排队 Prompt 投递的 durable 真相源。
 //
 // 整套特性的语义（状态机、三条触发源、门控、失败路由、重启跨越）的单一出处是
-// .plan/docs/queued-task-prompt-delivery-semantics.md；本文件头注只讲持久化这一段。
+// docs/queued-task-prompt-delivery-semantics.md；本文件头注只讲持久化这一段。
 //
 // ## 落点：每个 workspace 一份独立文件
 //
@@ -57,6 +57,7 @@ import {
 	isManagedTaskPromptDeliveryScheduledAfterAgentTurn,
 	resolveManagedTaskPromptDeliveryMetadata,
 } from "../core/managed-task-prompt-delivery";
+import { hasNoQueuedTransportAttempt } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
 import {
 	isQueuedTaskPromptDeliveryAwaitingDispatch,
 	MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY,
@@ -325,16 +326,20 @@ function settleExpiredQueuedTaskPromptDeliveryEntry(
 	};
 }
 
-// 把已过保质期、却还标着 queued 的条目就地收敛成 expired。没有任何条目过期时**原样返回同一个对象**——
-// 调用方靠引用相等判断「这次有没有改动、要不要写盘」。
-//
-// 每一次意图 mutation 都先过它，再做幂等 / 容量 / dismiss / retry 判断。否则 durable 状态与投影会分裂：
-// 投影把过期条目显示成 expired（UI 给出 Dismiss），底层却仍是非终态的 queued——Dismiss 无操作，
-// 20 条这样的条目还会占满容量、永久拒绝新入队。
+function isUnsubmittedProgrammaticClaim(entry: QueuedTaskPromptDeliveryEntry) {
+	return (
+		entry.deliveryState === "claimed_for_dispatch" &&
+		!!entry.programmaticInjectionLedgerReceiptLink &&
+		hasNoQueuedTransportAttempt(entry)
+	);
+}
+
+// 在幂等、容量与操作资格判断前收敛过期等待和确定未提交的认领。无变化时保留原引用。
 export function withExpiredQueuedEntriesSettled(
 	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
 	nowEpochMs: number,
 	describeDispatchBlock?: (entry: QueuedTaskPromptDeliveryEntry) => string | null,
+	custodianId?: string,
 ): WorkspaceQueuedTaskPromptDeliverySnapshot {
 	let changed = false;
 	const entriesByTaskId: Record<string, QueuedTaskPromptDeliveryEntry[]> = {};
@@ -348,7 +353,13 @@ export function withExpiredQueuedEntriesSettled(
 		entriesByTaskId[taskId] = entries.map((entry) => {
 			if (isReadOnlyHistoricalQueuedDelivery(entry)) return entry;
 			if (
-				(entry.deliveryState === "queued" || isNativeIndependentUserTurnSubmissionKnownNotStarted(entry)) &&
+				(!custodianId ||
+					!entry.programmaticInjectionLedgerReceiptLink ||
+					!entry.custodianRuntimeProcessInstanceId ||
+					entry.custodianRuntimeProcessInstanceId === custodianId) &&
+				(entry.deliveryState === "queued" ||
+					isUnsubmittedProgrammaticClaim(entry) ||
+					isNativeIndependentUserTurnSubmissionKnownNotStarted(entry)) &&
 				nowEpochMs >= entry.expiresAt
 			) {
 				changed = true;
@@ -902,6 +913,7 @@ export async function claimNextQueuedTaskPromptDeliveryRunForDispatch(input: {
 	turnSequence: number;
 	nowEpochMs?: number;
 	expectedQueueHeadEntryId?: string;
+	expectedCustodianRuntimeProcessInstanceId?: string | null;
 }): Promise<ClaimedQueuedTaskPromptDeliveryRun | null> {
 	const nowEpochMs = input.nowEpochMs ?? Date.now();
 	const { snapshot, result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
@@ -925,6 +937,9 @@ export async function claimNextQueuedTaskPromptDeliveryRunForDispatch(input: {
 			const dispatchable = entries.filter((entry) => isQueuedTaskPromptDeliveryAwaitingDispatch(entry, nowEpochMs));
 			if (
 				dispatchable.length === 0 ||
+				(input.expectedCustodianRuntimeProcessInstanceId !== undefined &&
+					(dispatchable[0].custodianRuntimeProcessInstanceId ?? null) !==
+						input.expectedCustodianRuntimeProcessInstanceId) ||
 				(input.expectedQueueHeadEntryId !== undefined &&
 					dispatchable[0]?.queueEntryId !== input.expectedQueueHeadEntryId)
 			) {
@@ -958,6 +973,7 @@ export async function claimNextQueuedTaskPromptDeliveryRunForDispatch(input: {
 // 认领 → 即将 send。这一步的写盘**必须发生在 send 之前**：崩溃后 claimed_for_dispatch 与
 // handed_to_transport 的区别正是「一个字节都没写出去（安全释放）」与「语义暧昧（绝不自动重投）」。
 export async function markQueuedTaskPromptDeliveryHandedToTransport(input: {
+	expectedCustodianRuntimeProcessInstanceId?: string | null;
 	predecessorNativeTurnId?: string;
 	workspaceId: string;
 	taskId: string;
@@ -974,23 +990,28 @@ export async function markQueuedTaskPromptDeliveryHandedToTransport(input: {
 				current,
 				input.taskId,
 				getTaskEntries(current, input.taskId).map((entry) =>
-					targetQueueEntryIds.has(entry.queueEntryId) && entry.deliveryState === "claimed_for_dispatch"
-						? {
-								...entry,
-								deliveryState: "handed_to_transport" as const,
-								dispatchIdempotencyKey: input.dispatchIdempotencyKey,
-								deliveryAttemptCount: entry.deliveryAttemptCount + 1,
-								lastAttemptedAt: nowEpochMs,
-								...(input.predecessorNativeTurnId && entry.requiredNativeIndependentUserTurnSessionId
-									? {
-											nativeIndependentUserTurnSubmissionProgress:
-												entry.nativeIndependentUserTurnSubmissionProgress ?? {
-													predecessorNativeTurnId: input.predecessorNativeTurnId,
-													submissionMayHaveStartedAtEpochMs: null,
-												},
-										}
-									: {}),
-							}
+					targetQueueEntryIds.has(entry.queueEntryId) &&
+					entry.deliveryState === "claimed_for_dispatch" &&
+					(input.expectedCustodianRuntimeProcessInstanceId === undefined ||
+						(entry.custodianRuntimeProcessInstanceId ?? null) === input.expectedCustodianRuntimeProcessInstanceId)
+						? isUnsubmittedProgrammaticClaim(entry) && nowEpochMs >= entry.expiresAt
+							? settleExpiredQueuedTaskPromptDeliveryEntry(entry, nowEpochMs)
+							: {
+									...entry,
+									deliveryState: "handed_to_transport" as const,
+									dispatchIdempotencyKey: input.dispatchIdempotencyKey,
+									deliveryAttemptCount: entry.deliveryAttemptCount + 1,
+									lastAttemptedAt: nowEpochMs,
+									...(input.predecessorNativeTurnId && entry.requiredNativeIndependentUserTurnSessionId
+										? {
+												nativeIndependentUserTurnSubmissionProgress:
+													entry.nativeIndependentUserTurnSubmissionProgress ?? {
+														predecessorNativeTurnId: input.predecessorNativeTurnId,
+														submissionMayHaveStartedAtEpochMs: null,
+													},
+											}
+										: {}),
+								}
 						: entry,
 				),
 			),
@@ -1005,6 +1026,7 @@ export async function markQueuedTaskPromptDeliveryHandedToTransport(input: {
 // 释放认领回 queued。用于「陈旧双判据不符」与「启动清扫捡到 claimed_for_dispatch」两条路径。
 // **不计一次尝试**：什么都没发生过，不该消耗重试预算。
 export async function releaseQueuedTaskPromptDeliveryClaim(input: {
+	expectedCustodianRuntimeProcessInstanceId?: string | null;
 	workspaceId: string;
 	taskId: string;
 	queueEntryIds: readonly string[];
@@ -1019,7 +1041,10 @@ export async function releaseQueuedTaskPromptDeliveryClaim(input: {
 				current,
 				input.taskId,
 				getTaskEntries(current, input.taskId).map((entry) =>
-					targetQueueEntryIds.has(entry.queueEntryId) && entry.deliveryState === "claimed_for_dispatch"
+					targetQueueEntryIds.has(entry.queueEntryId) &&
+					entry.deliveryState === "claimed_for_dispatch" &&
+					(input.expectedCustodianRuntimeProcessInstanceId === undefined ||
+						(entry.custodianRuntimeProcessInstanceId ?? null) === input.expectedCustodianRuntimeProcessInstanceId)
 						? {
 								...entry,
 								deliveryState: "queued" as const,
@@ -1099,6 +1124,7 @@ export async function recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeA
 
 // 补写唤醒结果。只改该活体那条仍为 null 的记录；条目此间已落定或被删时原样返回。
 export async function settleQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt(input: {
+	wokenSummary?: RuntimeTaskSessionSummary | null;
 	workspaceId: string;
 	taskId: string;
 	queueEntryId: string;
@@ -1124,24 +1150,49 @@ export async function settleQueuedProgrammaticDeliveryReclaimedAgentSessionWakeA
 				)
 			)
 				return { next: current, result: null };
-			return {
-				next: withTaskEntries(
-					current,
-					input.taskId,
-					entries.map((entry) =>
-						entry === target
-							? {
-									...entry,
-									reclaimedAgentSessionWakeAttempts: attempts.map((attempt) =>
-										attempt.reclaimedRuntimeSessionIncarnationId ===
-											input.reclaimedRuntimeSessionIncarnationId && attempt.outcome === null
-											? { ...attempt, outcome: input.outcome }
-											: attempt,
-									),
-								}
-							: entry,
+			const woken = input.wokenSummary;
+			const next = entries.map((entry) => {
+				const link = entry.programmaticInjectionLedgerReceiptLink;
+				const waitTarget = link?.waitTarget;
+				// 同一托管者下等同一活体的消息一起跟随本次唤醒，不覆盖已知原生身份，也不改独立回合的绑定。
+				const followsWake =
+					input.outcome === "woken" &&
+					woken?.taskId === entry.taskId &&
+					woken.runtimeSessionIncarnationId &&
+					entry.deliveryState === "queued" &&
+					entry.custodianRuntimeProcessInstanceId === target.custodianRuntimeProcessInstanceId &&
+					!isReadOnlyHistoricalQueuedDelivery(entry) &&
+					!entry.requiredNativeIndependentUserTurnSessionId &&
+					waitTarget?.runtimeSessionIncarnationId === input.reclaimedRuntimeSessionIncarnationId;
+				const updated =
+					followsWake && link && waitTarget && woken?.runtimeSessionIncarnationId
+						? {
+								...entry,
+								programmaticInjectionLedgerReceiptLink: {
+									...link,
+									waitTarget: {
+										...waitTarget,
+										runtimeSessionIncarnationId: woken.runtimeSessionIncarnationId,
+										nativeSessionId:
+											waitTarget.nativeSessionId ??
+											woken.agentNativeConversationSessionIdentity?.nativeSessionId,
+									},
+								},
+							}
+						: entry;
+				if (entry !== target) return updated;
+				return {
+					...updated,
+					reclaimedAgentSessionWakeAttempts: attempts.map((attempt) =>
+						attempt.reclaimedRuntimeSessionIncarnationId === input.reclaimedRuntimeSessionIncarnationId &&
+						attempt.outcome === null
+							? { ...attempt, outcome: input.outcome }
+							: attempt,
 					),
-				),
+				};
+			});
+			return {
+				next: withTaskEntries(current, input.taskId, next),
 				result: null,
 			};
 		},
@@ -1318,15 +1369,44 @@ export async function settleQueuedTaskPromptDelivery(input: {
 // 升级前存下的条目缺这个字段。对它们退回「enqueuedAt 早于本进程启动」的老口径：它会在多实例下过度
 // 盖章，但那是 fail-safe 方向（多让人确认一次，绝不漏盖），而这批条目至多存活 24h 就会自然消失。
 //
-// ## 程序化条目不盖章，直接落定
+// ## 程序化条目按写入阶段恢复
 //
-// 「等人确认」是给人排的 prompt 设计的：人在重启后看一眼、决定还要不要。程序化条目（例如后台任务消息）背后没有
-// 人在看 Queue tab，它的调用方要的是一条诚实的账本回执。托管实例一死，agent 进程也已经不在了，那份决策点的
-// 上下文随之过时——所以同一判据命中时它落 settled_failed，账本镜像为 runtime_restarted_before_confirmation，
-// 由调用方自己决定要不要重新排。判据（托管者是否还活着）与人排的条目完全相同，并存实例因此同样不会误伤它。
+// 独立托管的会话可跨重启存活。未交给传输层的等待沿用原截止和账本，由接管者重新核验目标和投递资格。
+// 交给传输层后，只有持久的原生提交前证据能允许恢复，其他在途消息保留可能已送达的结论。
 // 已退役的消息条目仅保留历史，跳过盖章、落定和账本镜像，不转成人工重确认。
 export const PROGRAMMATIC_INJECTION_SETTLED_BY_RUNTIME_RESTART_FAILURE_NOTE =
-	"Kanban restarted while this automated delivery was waiting for the agent to become idle. Automated deliveries do not survive a restart.";
+	"看板在投递确认前重启，消息可能已写入，请先核对会话。";
+
+type ReadCustodianLiveness = (id: string) => Promise<"live" | "dead" | "unknown">;
+
+// 批量心跳快照可能漏掉读取失败或刚开始托管的实例。按锁内读到的当前托管者再核一次。
+async function protectedProgrammaticCustodians(
+	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
+	readLiveness?: ReadCustodianLiveness,
+	liveIds?: ReadonlySet<string>,
+) {
+	const protectedIds = new Map<string, "live" | "unknown">();
+	if (!readLiveness) return protectedIds;
+	const candidates = new Set<string>();
+	for (const entries of Object.values(snapshot.entriesByTaskId)) {
+		for (const entry of entries) {
+			const id = entry.custodianRuntimeProcessInstanceId;
+			if (
+				id &&
+				!liveIds?.has(id) &&
+				entry.programmaticInjectionLedgerReceiptLink &&
+				isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState) &&
+				!isReadOnlyHistoricalQueuedDelivery(entry)
+			)
+				candidates.add(id);
+		}
+	}
+	for (const id of candidates) {
+		const liveness = await readLiveness(id);
+		if (liveness !== "dead") protectedIds.set(id, liveness);
+	}
+	return protectedIds;
+}
 
 export async function stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart(input: {
 	workspaceId: string;
@@ -1339,21 +1419,27 @@ export async function stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart(
 	// 心跳观测不参与队列/账本的结算锁，且传入让它可被表格化单测。
 	liveRuntimeProcessInstanceIds: ReadonlySet<string>;
 	custodianLivenessObservationAvailable?: boolean;
+	readCustodianLiveness?: ReadCustodianLiveness;
 	currentTaskSessionSummariesByTaskId?: ReadonlyMap<string, RuntimeTaskSessionSummary | null>;
 	nowEpochMs?: number;
 }): Promise<{
 	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot;
 	stampedCount: number;
 	settledProgrammaticInjectionCount: number;
-	recoveredPreflightQueryCustodyCount: number;
+	recoveredProgrammaticInjectionCount: number;
 }> {
 	const nowEpochMs = input.nowEpochMs ?? Date.now();
 	const { snapshot, result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		input.workspaceId,
-		(current) => {
+		async (current) => {
+			const protectedIds = await protectedProgrammaticCustodians(
+				current,
+				input.readCustodianLiveness,
+				input.liveRuntimeProcessInstanceIds,
+			);
 			let stampedCount = 0;
 			let settledProgrammaticInjectionCount = 0;
-			let recoveredPreflightQueryCustodyCount = 0;
+			let recoveredProgrammaticInjectionCount = 0;
 			const entriesByTaskId: Record<string, QueuedTaskPromptDeliveryEntry[]> = {};
 			for (const [taskId, entries] of Object.entries(current.entriesByTaskId)) {
 				entriesByTaskId[taskId] = entries.map((entry) => {
@@ -1378,54 +1464,64 @@ export async function stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart(
 					if (!survivedARuntimeRestart) {
 						return entry;
 					}
-					if (isQueuedTaskPromptDeliveryProgrammaticInjection(entry)) {
+					const link = entry.programmaticInjectionLedgerReceiptLink;
+					if (link) {
+						const owner =
+							custodianRuntimeProcessInstanceId && protectedIds.get(custodianRuntimeProcessInstanceId);
+						if (custodianRuntimeProcessInstanceId === input.sweepingRuntimeProcessInstanceId || owner === "live")
+							return entry;
+						const unknown = owner === "unknown" || input.custodianLivenessObservationAvailable === false;
+						const neverHandedOff =
+							(entry.deliveryState === "queued" || entry.deliveryState === "claimed_for_dispatch") &&
+							hasNoQueuedTransportAttempt(entry);
 						// 原截止时间先于重启恢复判据收口，避免把查询失败改写成通用重启失败。
 						if (
-							(entry.deliveryState === "queued" ||
+							(neverHandedOff ||
+								entry.deliveryState === "queued" ||
 								isNativeIndependentUserTurnSubmissionKnownNotStarted(entry)) &&
 							nowEpochMs >= entry.expiresAt
 						) {
 							settledProgrammaticInjectionCount += 1;
-							return settleExpiredQueuedTaskPromptDeliveryEntry(entry, nowEpochMs);
+							return settleExpiredQueuedTaskPromptDeliveryEntry(
+								unknown ? { ...entry, lastDeliveryFailureNote: "等待到期，旧托管实例心跳暂不可核实。" } : entry,
+								nowEpochMs,
+							);
 						}
-						// 侧会话的持久回报意图可接管尚未交给 transport 的条目；已开始的尝试沿原接受补证链。
-						const reportOrigin = entry.taskConversationSessionReportOrigin;
-						if (
-							reportOrigin &&
-							entry.deliveryState === "queued" &&
-							entry.deliveryAttemptCount === 0 &&
-							!entry.dispatchIdempotencyKey &&
-							input.custodianLivenessObservationAvailable !== false &&
-							reportOrigin.targetTaskConversationSessionId === entry.taskId &&
-							reportOrigin.workspaceTaskId === entry.workspaceTaskId
-						) {
-							recoveredPreflightQueryCustodyCount += 1;
-							return { ...entry, custodianRuntimeProcessInstanceId: input.sweepingRuntimeProcessInstanceId };
-						}
+						if (unknown) return entry;
 						const recovery = resolveNativeIndependentUserTurnPreflightRestartRecovery({
 							entry,
 							summary: input.currentTaskSessionSummariesByTaskId?.get(taskId),
 							workspaceId: input.workspaceId,
 							nowEpochMs,
 						});
-						if (
-							recovery === "awaiting_session_evidence" ||
-							(recovery === "same_session_verified" && input.custodianLivenessObservationAvailable === false)
-						)
-							return entry;
-						if (recovery === "same_session_verified") {
-							recoveredPreflightQueryCustodyCount += 1;
+						if (recovery === "awaiting_session_evidence") return entry;
+						if ((neverHandedOff && recovery === "not_eligible") || recovery === "same_session_verified") {
+							const report = entry.taskConversationSessionReportOrigin;
+							if (
+								report &&
+								(report.targetTaskConversationSessionId !== entry.taskId ||
+									report.workspaceTaskId !== entry.workspaceTaskId)
+							) {
+								settledProgrammaticInjectionCount += 1;
+								return {
+									...entry,
+									deliveryState: "settled_failed" as const,
+									settledAt: nowEpochMs,
+									lastDeliveryFailureNote: "侧会话回报的目标或归属不匹配，未写入。",
+								};
+							}
+							recoveredProgrammaticInjectionCount += 1;
 							return {
 								...entry,
-								...(isNativeIndependentUserTurnSubmissionKnownNotStarted(entry)
-									? {
-											deliveryState: "queued" as const,
-											dispatchIdempotencyKey: null,
-											claimedForSessionIncarnationId: null,
-											claimedAtTurnSequence: null,
-										}
-									: {}),
+								deliveryState: "queued" as const,
+								dispatchIdempotencyKey: null,
+								claimedForSessionIncarnationId: null,
+								claimedAtTurnSequence: null,
 								custodianRuntimeProcessInstanceId: input.sweepingRuntimeProcessInstanceId,
+								programmaticInjectionLedgerReceiptLink: {
+									...link,
+									resumedAfterRuntimeRestartAt: nowEpochMs,
+								},
 							};
 						}
 						settledProgrammaticInjectionCount += 1;
@@ -1462,10 +1558,10 @@ export async function stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart(
 				});
 			}
 			const changed =
-				stampedCount > 0 || settledProgrammaticInjectionCount > 0 || recoveredPreflightQueryCustodyCount > 0;
+				stampedCount > 0 || settledProgrammaticInjectionCount > 0 || recoveredProgrammaticInjectionCount > 0;
 			return {
 				next: changed ? { entriesByTaskId } : current,
-				result: { stampedCount, settledProgrammaticInjectionCount, recoveredPreflightQueryCustodyCount },
+				result: { stampedCount, settledProgrammaticInjectionCount, recoveredProgrammaticInjectionCount },
 			};
 		},
 		nowEpochMs,
@@ -1516,9 +1612,9 @@ export async function settleQueuedTaskPromptDeliveriesStrandedByRuntimeRestart(i
 					if (isReadOnlyHistoricalQueuedDelivery(entry)) return entry;
 					if (entry.deliveryState !== "claimed_for_dispatch" && entry.deliveryState !== "handed_to_transport")
 						return entry;
-					// 认领没有时间戳（认领刻意不写任何时间字段），所以拿 lastAttemptedAt 兜不住它；
-					// 用 enqueuedAt 作为它的年龄下界——一条认领了却超过预算还没交付的条目必然已被撂下。
-					const submissionKnownNotStarted = isNativeIndependentUserTurnSubmissionKnownNotStarted(entry);
+					// 程序消息可能刚被认领，按原截止收敛。即使心跳一直不可读，认领与在途也都有上界。
+					const submissionKnownNotStarted =
+						isUnsubmittedProgrammaticClaim(entry) || isNativeIndependentUserTurnSubmissionKnownNotStarted(entry);
 					if (submissionKnownNotStarted && nowEpochMs >= entry.expiresAt) {
 						failedStrandedDeliveryCount += 1;
 						return settleExpiredQueuedTaskPromptDeliveryEntry(entry, nowEpochMs);
@@ -1594,6 +1690,7 @@ export async function settleQueuedTaskPromptDeliveriesStrandedByRuntimeRestart(i
 // **写盘**时发生。没有人主动写一次，那条 pending 就会一直挂到下一次有人碰这个队列。出队引擎在截止时刻
 // （精确定时器）与每次兜底 sweep 调它。
 export async function settleExpiredQueuedTaskPromptDeliveries(input: {
+	custodianId?: string;
 	workspaceId: string;
 	describeDispatchBlock?: (entry: QueuedTaskPromptDeliveryEntry) => string | null;
 	nowEpochMs?: number;
@@ -1602,7 +1699,7 @@ export async function settleExpiredQueuedTaskPromptDeliveries(input: {
 	const { snapshot } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		input.workspaceId,
 		(current) => ({
-			next: withExpiredQueuedEntriesSettled(current, nowEpochMs, input.describeDispatchBlock),
+			next: withExpiredQueuedEntriesSettled(current, nowEpochMs, input.describeDispatchBlock, input.custodianId),
 			result: null,
 		}),
 		nowEpochMs,

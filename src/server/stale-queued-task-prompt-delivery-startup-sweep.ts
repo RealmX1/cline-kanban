@@ -22,8 +22,10 @@
 //     store 的 stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart）。
 
 import type { WorkspaceQueuedTaskPromptDeliverySnapshot } from "../core/api-contract";
+import { isReadOnlyHistoricalQueuedDelivery } from "../core/retired-message-delivery-history";
 import { logTuiFreezeError, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import {
+	isNonTerminalQueuedTaskPromptDeliveryState,
 	settleQueuedTaskPromptDeliveriesStrandedByRuntimeRestart,
 	stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart,
 } from "../state/queued-task-prompt-delivery-store";
@@ -48,6 +50,7 @@ export interface QueuedTaskPromptDeliveryRuntimeRestartSweepInput {
 	stampEntriesThatSurvivedRuntimeRestart: boolean;
 	inFlightSettlementBudgetMs?: number;
 	listWorkspaceIds?: () => Promise<string[]>;
+	readCustodianLiveness?: (id: string) => Promise<"live" | "dead" | "unknown">;
 	readLiveRuntimeProcessInstanceIds?: () => Promise<ReadonlySet<string>>;
 	onWorkspaceQueueRewritten?: (workspaceId: string, snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot) => void;
 	nowEpochMs?: () => number;
@@ -59,7 +62,7 @@ export interface QueuedTaskPromptDeliveryRuntimeRestartSweepResult {
 	stampedCount: number;
 	// 这一趟里仍在途、且还没超期的条目里，最早会跨过预算的时刻。null = 没有这样的条目，不必复扫。
 	earliestYoungInFlightDeliveryBecomesStaleAtEpochMs: number | null;
-	// 程序化条目不盖人工章；其中可核验的已提交自动收尾从账本收敛，其余按旧重启规则结算。
+	// 不包括保留原截止继续等空闲的程序化条目。
 	settledProgrammaticInjectionCount: number;
 }
 
@@ -87,6 +90,7 @@ export async function sweepQueuedTaskPromptDeliveriesAfterRuntimeRestartForAllWo
 		return result;
 	}
 	// 活性只读一次：同一趟清扫里所有 workspace 用同一份「此刻谁还活着」，判据才自洽。
+	let custodianLivenessObservationAvailable = true;
 	let liveRuntimeProcessInstanceIds: ReadonlySet<string> | null = null;
 	if (input.stampEntriesThatSurvivedRuntimeRestart) {
 		try {
@@ -97,6 +101,7 @@ export async function sweepQueuedTaskPromptDeliveriesAfterRuntimeRestartForAllWo
 			// 读失败按「谁都不活」处理——多盖章是 fail-safe 方向（多让人确认一次），漏盖才是事故。
 			logTuiFreezeError("[tui-freeze] queued-prompt-restart-sweep liveness-unreadable fallback=all_dead", error);
 			liveRuntimeProcessInstanceIds = new Set();
+			custodianLivenessObservationAvailable = false;
 		}
 	}
 	for (const workspaceId of workspaceIds) {
@@ -113,15 +118,19 @@ export async function sweepQueuedTaskPromptDeliveriesAfterRuntimeRestartForAllWo
 			let snapshot = stranded.snapshot;
 			let stampedCountForWorkspace = 0;
 			let settledProgrammaticInjectionCountForWorkspace = 0;
+			let resumed = 0;
 			if (liveRuntimeProcessInstanceIds !== null) {
 				const stamped = await stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart({
 					workspaceId,
 					runtimeProcessStartedAtEpochMs: input.runtimeProcessStartedAtEpochMs,
 					sweepingRuntimeProcessInstanceId: input.sweepingRuntimeProcessInstanceId,
 					liveRuntimeProcessInstanceIds,
+					custodianLivenessObservationAvailable,
+					readCustodianLiveness: input.readCustodianLiveness,
 					nowEpochMs: nowEpochMs(),
 				});
 				stampedCountForWorkspace = stamped.stampedCount;
+				resumed = stamped.recoveredProgrammaticInjectionCount;
 				result.stampedCount += stamped.stampedCount;
 				settledProgrammaticInjectionCountForWorkspace = stamped.settledProgrammaticInjectionCount;
 				result.settledProgrammaticInjectionCount += stamped.settledProgrammaticInjectionCount;
@@ -139,13 +148,27 @@ export async function sweepQueuedTaskPromptDeliveriesAfterRuntimeRestartForAllWo
 				stranded.failedStrandedDeliveryCount > 0 ||
 				stranded.reconciledProgrammaticInjectionCount > 0 ||
 				stampedCountForWorkspace > 0 ||
+				resumed > 0 ||
 				settledProgrammaticInjectionCountForWorkspace > 0
 			) {
 				logTuiFreezeWarning(
 					`[tui-freeze] queued-prompt-restart-swept workspaceId=${workspaceId} released=${stranded.releasedClaimCount} ` +
 						`failed=${stranded.failedStrandedDeliveryCount} stamped=${stampedCountForWorkspace} ` +
-						`programmatic-settled=${settledProgrammaticInjectionCountForWorkspace + stranded.reconciledProgrammaticInjectionCount}`,
+						`programmatic-resumed=${resumed} programmatic-settled=${settledProgrammaticInjectionCountForWorkspace + stranded.reconciledProgrammaticInjectionCount}`,
 				);
+				input.onWorkspaceQueueRewritten?.(workspaceId, snapshot);
+			} else if (
+				input.stampEntriesThatSurvivedRuntimeRestart &&
+				Object.values(snapshot.entriesByTaskId).some((entries) =>
+					entries.some(
+						(entry) =>
+							entry.programmaticInjectionLedgerReceiptLink &&
+							isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState) &&
+							!isReadOnlyHistoricalQueuedDelivery(entry),
+					),
+				)
+			) {
+				// 包括仍在心跳宽限期的条目。让 dispatcher 登记无人打开的工作区并对准截止时间。
 				input.onWorkspaceQueueRewritten?.(workspaceId, snapshot);
 			}
 		} catch (error) {

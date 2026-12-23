@@ -134,7 +134,8 @@
 	},
 	"src/state/queued-task-prompt-delivery-history-archive.ts#QUEUED_TASK_PROMPT_DELIVERY_HISTORY_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "ee728e9e1a16cbfded57a08bd1eeda67b98ad5573ced6be07a3ffd52299648ed"
+		"shapeSha256": "365f83d630dda61d74750642415ac3cf290a7f5442fd6f6dddc695e51cef6f90",
+		"compatibleChangeReason": "仅在程序消息的账本链接内增加可选的入队目标与重启接管时间。旧记录可缺省，新记录的附加字段会被旧版 Zod 对象忽略，归档为只追加历史，终态、正文和既有字段的读写不变。"
 	},
 	"src/state/workspace-state.ts#INDEX_VERSION": {
 		"version": 1,
