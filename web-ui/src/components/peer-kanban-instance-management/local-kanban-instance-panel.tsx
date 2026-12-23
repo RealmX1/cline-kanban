@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip } from "@/components/ui/tooltip";
 import {
 	rotateLocalSelfSignedIngressTlsCertificate,
 	setLocalInstanceDisplayName,
@@ -342,21 +343,23 @@ export function LocalKanbanInstancePanel({
 								<code className="rounded bg-surface-1 px-1.5 py-0.5 font-mono text-text-primary">
 									{overview.identity.persistentKanbanInstanceId}
 								</code>
-								<Button
-									size="xs"
-									variant="ghost"
-									icon={
-										copiedKey === "instanceId" ? (
-											<Check size={11} className="text-status-green" />
-										) : (
-											<Copy size={11} />
-										)
-									}
-									aria-label="复制本机持久实例 ID"
-									onClick={() => void handleCopy("instanceId", overview.identity.persistentKanbanInstanceId)}
-								>
-									{copiedKey === "instanceId" ? "已复制" : "复制"}
-								</Button>
+								<Tooltip content={copiedKey === "instanceId" ? "已复制" : "复制本机持久实例 ID"}>
+									<Button
+										size="xs"
+										variant="ghost"
+										icon={
+											copiedKey === "instanceId" ? (
+												<Check size={11} className="text-status-green" />
+											) : (
+												<Copy size={11} />
+											)
+										}
+										aria-label="复制本机持久实例 ID"
+										onClick={() =>
+											void handleCopy("instanceId", overview.identity.persistentKanbanInstanceId)
+										}
+									/>
+								</Tooltip>
 							</span>
 							{overview.runtimeMainPort ? (
 								<span className="inline-flex items-center gap-1 font-mono text-text-secondary">
@@ -496,20 +499,21 @@ export function LocalKanbanInstancePanel({
 										<Button size="xs" variant="ghost" onClick={() => setShowFullFingerprint((prev) => !prev)}>
 											{showFullFingerprint ? "收起" : "展开"}
 										</Button>
-										<Button
-											size="xs"
-											variant="ghost"
-											icon={
-												copiedKey === "tlsFp" ? (
-													<Check size={11} className="text-status-green" />
-												) : (
-													<Copy size={11} />
-												)
-											}
-											onClick={() => void handleCopy("tlsFp", effectiveFingerprint)}
-										>
-											{copiedKey === "tlsFp" ? "已复制" : "复制"}
-										</Button>
+										<Tooltip content={copiedKey === "tlsFp" ? "已复制" : "复制 TLS 证书指纹"}>
+											<Button
+												size="xs"
+												variant="ghost"
+												icon={
+													copiedKey === "tlsFp" ? (
+														<Check size={11} className="text-status-green" />
+													) : (
+														<Copy size={11} />
+													)
+												}
+												aria-label="复制 TLS 证书指纹"
+												onClick={() => void handleCopy("tlsFp", effectiveFingerprint)}
+											/>
+										</Tooltip>
 									</div>
 								</div>
 								<code className="mt-1 block break-all font-mono text-[11px] text-text-primary">

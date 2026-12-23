@@ -11,6 +11,7 @@ import {
 } from "@/components/top-bar-project-switcher/project-switcher-session-activity-counts";
 import { TopicMap } from "@/components/topic-map/map";
 import { Button } from "@/components/ui/button";
+import { ViewingSystemCreationFilter } from "@/components/viewing-system-creation-filter";
 import { ViewingSystemProjectDeviceFilter } from "@/components/viewing-system-project-device-filter";
 import { ViewingSystemSectionColumnWithOwnRowHoverExpansion } from "@/components/viewing-system-section-column-with-own-row-hover-expansion";
 import { ViewingSystemViewControls } from "@/components/viewing-system-view-controls";
@@ -58,10 +59,9 @@ function ViewingSystemHomePageHeader({
 		liveRunningSummary !== undefined
 			? liveRunningSummary.totalCount
 			: effectiveProjects.reduce((total, project) => total + deriveLiveAgentTaskCount(project, model.nowMs), 0);
-	const awaitingUserTaskCount = effectiveProjects.reduce(
-		(total, project) => total + deriveAwaitingUserTaskCount(project),
-		0,
-	);
+	const awaitingUserTaskCount =
+		model.filteredAwaitingUserTaskCount ??
+		effectiveProjects.reduce((total, project) => total + deriveAwaitingUserTaskCount(project), 0);
 	const summaryTooltip =
 		liveRunningSummary && (liveRunningSummary.quietCount > 0 || liveRunningSummary.startingCount > 0)
 			? `运行中 ${liveRunningSummary.totalCount} 个：${liveRunningSummary.activeCount} 活跃，${liveRunningSummary.quietCount} 静默（超过 15 分钟无有效对话推进）${liveRunningSummary.startingCount > 0 ? `，${liveRunningSummary.startingCount} 启动中` : ""}`
@@ -75,9 +75,10 @@ function ViewingSystemHomePageHeader({
 					data-testid="board-scope-all-projects-home-page-summary"
 					title={summaryTooltip}
 				>
-					{`${describeScopeMemberCount(model.selectedScope, scopeProjects.length)} · ${liveAgentTaskCount} live · ${awaitingUserTaskCount} awaiting you`}
+					{`${describeScopeMemberCount(model.selectedScope, scopeProjects.length)} · ${liveAgentTaskCount} live · ${awaitingUserTaskCount} awaiting you${model.filteredAwaitingUserTaskCount === null ? "" : " (filtered)"}`}
 				</span>
 				<ViewingSystemProjectDeviceFilter model={model} />
+				<ViewingSystemCreationFilter model={model} />
 			</div>
 			<div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1">
 				<TaskMessageRecoveryMenu host={host} />

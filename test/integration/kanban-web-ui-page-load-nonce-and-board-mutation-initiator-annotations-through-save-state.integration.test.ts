@@ -107,8 +107,10 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 					createCard("u0001", "edited by the user, amended", 1_000),
 					createCard("n0003", "created without an annotation", 3_000),
 				],
-				// 验证普通 Stage 移动的来源；进入 Done 必须通过专用结案 action。
-				validation: [createCard("r0002", "completed by auto review in PR mode", 2_000)],
+				// 模拟旧页面同时提交过时的跨列位置和有效编辑。这里只构造协议标注，不假设自动审核会改标题。
+				validation: [
+					{ ...createCard("r0002", "completed by auto review in PR mode", 2_000), title: "updated PR title" },
+				],
 			});
 
 			// 1) runtime 不认识的 nonce（例如 runtime 重启过）：可重试错误，board 不写。
@@ -145,6 +147,12 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 						toColumnId: "validation",
 						boardMutationInitiator: "web_ui_client_automation_auto_review_pull_request_mode_completion",
 					},
+					{
+						taskId: "r0002",
+						annotatedBoardMutationKind: "task_card_field_value_changed",
+						changedCardFieldNames: ["title"],
+						boardMutationInitiator: "web_ui_client_automation_auto_review_pull_request_mode_completion",
+					},
 				],
 			});
 
@@ -163,7 +171,7 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 					],
 					[
 						"r0002",
-						"task_card_moved_between_non_trash_board_columns",
+						"task_card_field_value_changed",
 						{
 							kanbanActorKind: "kanban_web_ui_client_side_automation_with_verified_page_load_nonce",
 							boardMutationInitiator: "web_ui_client_automation_auto_review_pull_request_mode_completion",
@@ -179,10 +187,19 @@ describe("kanban web ui page load nonce and board mutation initiator annotations
 					],
 				]),
 			);
+			// 移列由运行时负责。旧位置被还原，未生效的移动不能产生账本事件，实际字段编辑仍须落盘。
+			expect(captured).not.toContainEqual([
+				"r0002",
+				"task_card_moved_between_non_trash_board_columns",
+				expect.anything(),
+			]);
+			const { board } = await loadWorkspaceState(repositoryPath);
+			expect(board.columns.find((c) => c.id === "review")?.cards).toMatchObject([
+				{ id: "r0002", title: "updated PR title" },
+			]);
+			expect(board.columns.find((c) => c.id === "validation")?.cards).toEqual([]);
 			// 标注只进账本，不随 board 落盘。
-			expect(JSON.stringify((await loadWorkspaceState(repositoryPath)).board)).not.toContain(
-				"boardMutationInitiator",
-			);
+			expect(JSON.stringify(board)).not.toContain("boardMutationInitiator");
 		} finally {
 			registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
 			await ledgerClient.close();

@@ -87,10 +87,10 @@ export function VerificationGuidanceOverlay({
 			{/* 判定按钮 */}
 			<div className="flex shrink-0 items-center gap-2 border-t border-border p-3">
 				<Button size="sm" variant="primary" fill icon={<CheckCircle2 size={14} />} onClick={onConfirmObserved}>
-					看到预期 ✓
+					看到预期
 				</Button>
 				<Button size="sm" variant="default" fill icon={<XCircle size={14} />} onClick={onReportFailed}>
-					未通过 ✗
+					未通过
 				</Button>
 			</div>
 		</div>,

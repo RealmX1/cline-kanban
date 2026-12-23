@@ -141,6 +141,7 @@ export function ReferenceRelationModelingEditor({
 	onRelationsSaved,
 	presentation = "embedded",
 	readOnly = false,
+	isVisible = true,
 	clipboardSelectionRequest,
 }: {
 	controller: ReferenceRelationModelingEditorController;
@@ -154,6 +155,7 @@ export function ReferenceRelationModelingEditor({
 	onRelationsSaved?: () => void;
 	presentation?: "embedded" | "foreground" | "task_editor";
 	readOnly?: boolean;
+	isVisible?: boolean;
 	clipboardSelectionRequest?: TaskEditorClipboardTaskSelectionRequest | null;
 }) {
 	const foregroundNavigation = useExpandedForegroundViewNavigation();
@@ -171,7 +173,7 @@ export function ReferenceRelationModelingEditor({
 		presentation === "task_editor" ? "list" : taskId ? "graph" : "list",
 	);
 	const [taskEditorRelationGraphOpen, setTaskEditorRelationGraphOpen] = useState(false);
-	const taskCardPreview = useRelationTaskCardPreview();
+	const taskCardPreview = useRelationTaskCardPreview(isVisible);
 	const effectiveTargetWorkspaceId = targetWorkspaceId === undefined ? workspaceId : targetWorkspaceId;
 	const preview = controller.preview;
 	// 草稿对端只会是本机两型；预览图里已有的记录型关系还可能指向另一台设备上的工作单元（10d58），只读展示。

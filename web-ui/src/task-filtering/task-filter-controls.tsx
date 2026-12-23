@@ -1,8 +1,10 @@
 import * as RadixPopover from "@radix-ui/react-popover";
 import { TASK_CLOSURE_OUTCOME_LABELS } from "@runtime-task-closure-contract";
 import { ListFilter } from "lucide-react";
+import type { ReactNode } from "react";
 
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import type { RuntimeAgentId } from "@/runtime/types";
 import {
@@ -38,12 +40,14 @@ export interface TaskFilterControlsAvailableValues {
 
 function TaskFilterChip({
 	label,
+	leadingIcon,
 	isSelected,
 	isSelectedButNoLongerAvailable = false,
 	shouldUseMobileMinimumTouchTarget,
 	onClick,
 }: {
 	label: string;
+	leadingIcon?: ReactNode;
 	isSelected: boolean;
 	/** true = 这个取值已从当前可选集里消失，但约束还在生效——弱化显示，且必须照样点得掉。 */
 	isSelectedButNoLongerAvailable?: boolean;
@@ -62,7 +66,7 @@ function TaskFilterChip({
 			}
 			onClick={onClick}
 			className={cn(
-				"shrink-0 rounded-md border px-2 text-xs font-medium",
+				"inline-flex shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium",
 				shouldUseMobileMinimumTouchTarget ? MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME : "h-6",
 				isSelectedButNoLongerAvailable
 					? "border-dashed border-border-bright bg-surface-3 text-text-tertiary line-through hover:text-text-secondary"
@@ -71,7 +75,8 @@ function TaskFilterChip({
 						: "border-border bg-surface-1 text-text-tertiary hover:text-text-secondary",
 			)}
 		>
-			{label}
+			{leadingIcon}
+			<span>{label}</span>
 		</button>
 	);
 }
@@ -224,6 +229,13 @@ export function TaskFilterControls({
 								<TaskFilterChip
 									key={agent.value}
 									label={agent.label}
+									leadingIcon={
+										<AgentBrandIcon
+											agentId={agent.value}
+											size={12}
+											muted={agent.isSelectedButNoLongerAvailable}
+										/>
+									}
 									isSelected={selection.selectedAgentIds.has(agent.value)}
 									isSelectedButNoLongerAvailable={agent.isSelectedButNoLongerAvailable}
 									shouldUseMobileMinimumTouchTarget={shouldUseMobileMinimumTouchTarget}

@@ -83,6 +83,33 @@ export function applyAcpSessionUpdate(context: AcpSessionUpdateContext, notifica
 			// 资源占用采集：上下文占用与 harness 自报的累计 cost 落 journal；不进聊天流，也不改变回合归属。
 			if (!context.isReplayingPersistedConversationHistory) {
 				recordAcpUsageUpdateToJournal(context, update);
+				const summary = context.entry.summary;
+				if (
+					(summary.taskConversationSessionMetadata?.taskConversationSessionRole ?? "main") === "main" &&
+					Number.isSafeInteger(update.used) &&
+					update.used >= 0
+				) {
+					const windowTokens = Number.isSafeInteger(update.size) && update.size > 0 ? update.size : null;
+					if (
+						summary.contextUsage?.usedTokens !== update.used ||
+						summary.contextUsage.windowTokens !== windowTokens
+					)
+						context.emitSummary(
+							updateAcpSummary(
+								context.entry,
+								{
+									contextUsage: {
+										usedTokens: update.used,
+										windowTokens,
+										observedAtMs: Date.now(),
+										source: "acp_usage",
+										recovery: "unknown",
+									},
+								},
+								summary.updatedAt,
+							),
+						);
+				}
 			}
 			return;
 		case "available_commands_update":

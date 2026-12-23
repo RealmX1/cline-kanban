@@ -132,7 +132,9 @@ function createTrackedManagerHub(initialSummaries: RuntimeTaskSessionSummary[] =
 	let correctionPersistenceHandler: CodexReviewMisclassificationPersistenceHandler | null = null;
 	const reconcileNativeExecution =
 		vi.fn<TerminalSessionManager["reconcileCodexReviewMisclassificationWithNativeAgentTurnExecution"]>();
+	const inspectTurn = vi.fn().mockResolvedValue("defer_reclamation");
 	const manager = {
+		inspectCodexNativeTurnBeforeReviewSessionReclamation: inspectTurn,
 		listSummaries: () => [...currentByTaskId.values()],
 		getSummary: (taskId: string) => currentByTaskId.get(taskId) ?? null,
 		recordEffectiveAgentConversationActivity: recordEffectiveActivity,
@@ -153,6 +155,7 @@ function createTrackedManagerHub(initialSummaries: RuntimeTaskSessionSummary[] =
 	};
 	hub.trackTerminalManager(WORKSPACE_ID, manager as unknown as TerminalSessionManager);
 	return {
+		inspectTurn,
 		hub,
 		workspaceRegistry,
 		recordEffectiveActivity,
@@ -357,6 +360,35 @@ describe("runtime-state-hub 服务端输入接受边沿", () => {
 			"暂时无法写盘",
 		);
 		expect(applyCorrection).not.toHaveBeenCalled();
+	});
+	it("忙卡不阻塞扫描，命令落定后仅重新核实一次原生回合", async () => {
+		const before = makeSummary("accepted");
+		const tracked = trackedHub([before]);
+		const handler = tracked.getCorrectionPersistenceHandler();
+		if (!handler || !tracked.hub.taskCardActionSerializer) throw Error("missing handler");
+		const gate = deferredCompletion();
+		const command = tracked.hub.taskCardActionSerializer.runTaskCardActionCommandSeriallyForTaskCards(
+			WORKSPACE_ID,
+			[TASK_ID],
+			() => gate.promise,
+		);
+		try {
+			for (let i = 0; i < 2; i++)
+				expect(
+					await handler(
+						before,
+						{ conversationSessionId: TASK_ID } as CodexNativeAgentTurnExecutionObservation,
+						vi.fn(),
+					),
+				).toBeNull();
+			expect(tracked.inspectTurn).not.toHaveBeenCalled();
+		} finally {
+			gate.resolve();
+		}
+		await command;
+		await flushPromiseCallbacks();
+		expect(tracked.inspectTurn).toHaveBeenCalledExactlyOnceWith(TASK_ID);
+		expect(mockedDependencies.moveCorrectedReview).not.toHaveBeenCalled();
 	});
 	it("持久恢复尚未完成时不消费会话锚点，下一次核验可以继续", async () => {
 		const before = makeSummary("accepted");

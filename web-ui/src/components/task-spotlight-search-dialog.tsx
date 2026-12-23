@@ -86,11 +86,14 @@ function resolveEmptyResultsMessage({
 export function TaskSpotlightSearchDialog({
 	controller,
 	onAskTaskLookupAgent,
+	onSearchEvidence,
 }: {
 	controller: TaskSpotlightSearchController;
 	onAskTaskLookupAgent?: (questionText: string) => void;
+	onSearchEvidence?: (query: string) => void;
 }): React.ReactElement {
 	const inputRef = useRef<HTMLInputElement | null>(null);
+	const openingEvidence = useRef(false);
 	const virtuosoRef = useRef<VirtuosoHandle | null>(null);
 	const isMobile = useIsMobile();
 	const {
@@ -251,7 +254,11 @@ export function TaskSpotlightSearchDialog({
 					aria-describedby={undefined}
 					onOpenAutoFocus={(event) => {
 						event.preventDefault();
+						openingEvidence.current = false;
 						inputRef.current?.focus();
+					}}
+					onCloseAutoFocus={(event) => {
+						if (openingEvidence.current) event.preventDefault();
 					}}
 					onEscapeKeyDown={(event) => {
 						// 组字期间的 Escape 是「取消这次组字」，不该顺手把弹层也关掉——否则中文打错一个字、
@@ -291,16 +298,6 @@ export function TaskSpotlightSearchDialog({
 							)}
 						/>
 						{showSemanticSpinner ? <Spinner size={14} /> : null}
-						{onAskTaskLookupAgent ? (
-							<Button
-								size="sm"
-								title="AI 查卡仅支持本机项目"
-								disabled={!query.trim() || isTaskLookupUnavailable}
-								onClick={() => onAskTaskLookupAgent(query)}
-							>
-								AI 查卡
-							</Button>
-						) : null}
 						{/* 浏览态也报数：那正是「现在列出的是全部 N 个任务」这句话本身。 */}
 						{isSearchActive || isBrowsingAllTasksWithoutQuery ? (
 							<span className="shrink-0 text-xs text-text-tertiary">{results.length}</span>
@@ -318,6 +315,38 @@ export function TaskSpotlightSearchDialog({
 						) : null}
 					</div>
 
+					{onSearchEvidence || onAskTaskLookupAgent ? (
+						<div className="flex shrink-0 items-center gap-2 border-b border-border px-3.5 py-1.5">
+							{onSearchEvidence && (
+								<>
+									<Button
+										size="sm"
+										className={isMobile ? MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME : undefined}
+										onClick={() => {
+											openingEvidence.current = true;
+											onSearchEvidence(query);
+										}}
+									>
+										搜会话
+									</Button>
+									<span className="min-w-0 flex-1 text-xs text-text-secondary">
+										跨设备查原话和决定 · 不调用模型
+									</span>
+								</>
+							)}
+							{onAskTaskLookupAgent && (
+								<Button
+									size="sm"
+									className={isMobile ? MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME : undefined}
+									title="AI 查卡仅支持本机项目"
+									disabled={!query.trim() || isTaskLookupUnavailable}
+									onClick={() => onAskTaskLookupAgent(query)}
+								>
+									AI 查卡
+								</Button>
+							)}
+						</div>
+					) : null}
 					{/* mobile 上工具栏一行放不下，改横滑而不是折行——折行会吃掉本已紧张的结果列表高度。 */}
 					<div
 						className={cn(

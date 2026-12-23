@@ -87,7 +87,7 @@ export function TaskActivityElapsedTimePills({
 					data-aggregated-progress-source-role={aggregatedActivity?.sourceRole}
 				>
 					<MessagesSquare size={10} className="shrink-0" />
-					{activity ? formatCompactElapsedSince(activity.observedAtMs, nowMs, 1) : "活动未知"}
+					{activity ? formatCompactElapsedSince(activity.observedAtMs, nowMs, 1) : "—"}
 				</span>
 			</Tooltip>
 		</span>

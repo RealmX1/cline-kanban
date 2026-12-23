@@ -47,6 +47,63 @@ const AGENT_VISUAL_BY_ID: Record<RuntimeAgentId, AgentVisual> = {
 
 const FALLBACK_AGENT_VISUAL: AgentVisual = { Icon: Bot, className: "text-text-secondary" };
 
+const PROVIDER_KEY_TO_AGENT_ID: Readonly<Record<string, RuntimeAgentId>> = {
+	anthropic: "claude",
+	"claude-code": "claude",
+	openai: "codex",
+	"kimi-code": "kimi",
+	"kimi-custom": "kimi",
+	"oh-my-pi": "omp",
+	"google-antigravity": "antigravity",
+	agy: "antigravity",
+	google: "gemini",
+	"gemini-cli": "gemini",
+	"cursor-agent": "cursor",
+	factory: "droid",
+	"factory-droid": "droid",
+	"kiro-cli": "kiro",
+};
+
+function resolveNormalizedAgentIdToken(token: string): RuntimeAgentId | null {
+	if (token in AGENT_VISUAL_BY_ID) {
+		return token as RuntimeAgentId;
+	}
+	const directAlias = PROVIDER_KEY_TO_AGENT_ID[token];
+	if (directAlias) {
+		return directAlias;
+	}
+	if (token.startsWith("kimi-custom:")) {
+		return "kimi";
+	}
+	if (token.startsWith("omp:")) {
+		return "omp";
+	}
+	return null;
+}
+
+/**
+ * 将配额 providerId、每日 Token 统计 provider 键、命令路径或 harness 别名归一化为 RuntimeAgentId，
+ * 供节拍器、跨实例设备用量、终端 Run 入口与 Token 统计统一复用品牌图标。
+ */
+export function resolveAgentIdForProviderKey(providerKey: string | null | undefined): RuntimeAgentId | null {
+	if (!providerKey) {
+		return null;
+	}
+	const normalized = providerKey.trim().toLowerCase();
+	if (!normalized) {
+		return null;
+	}
+	const direct = resolveNormalizedAgentIdToken(normalized);
+	if (direct) {
+		return direct;
+	}
+	const basename = normalized.split(/[\\/]/).pop();
+	if (basename && basename !== normalized) {
+		return resolveNormalizedAgentIdToken(basename);
+	}
+	return null;
+}
+
 export function getAgentVisual(agentId: RuntimeAgentId | string | null | undefined): AgentVisual {
 	if (!agentId) {
 		return FALLBACK_AGENT_VISUAL;

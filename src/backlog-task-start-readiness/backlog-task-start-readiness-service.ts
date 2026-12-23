@@ -20,7 +20,10 @@ import {
 	readAuxiliaryAiPurposeConfiguration,
 	resolveAuxiliaryAiBinding,
 } from "../model-provider-access/kanban-model-provider-settings";
-import { readTaskAssistancePreferredProviderRecovery } from "../model-provider-access/task-assistance-model-provider-routing";
+import {
+	readAuxiliaryAiPurposeAvailability,
+	readTaskAssistancePreferredProviderRecovery,
+} from "../model-provider-access/task-assistance-model-provider-routing";
 import {
 	getTaskEntries,
 	readWorkspaceQueuedTaskPromptDeliverySnapshot,
@@ -338,12 +341,38 @@ export async function prepareBacklogTaskStartReadiness(input: {
 		!request.resumeBacklogTaskStartReadinessOperationId
 	)
 		throw new TRPCError({ code: "CONFLICT", message: "任务未声明开启条件，无可覆盖的条件。" });
+	const plainStart = input.startRequested && !hasExplicitStartConditions;
+	const recent =
+		record.startRequestedByTaskEditorCreationSubmission ||
+		record.acceptedAtEpochMs - card.createdAt < BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS;
+	const unconfigured =
+		plainStart &&
+		!recent &&
+		(await readAuxiliaryAiPurposeAvailability("backlog_task_start_readiness_assessment")).status === "unconfigured";
+	// 同一任务内容下的人工决策或已无剩余工作结论，不能经一次机器等待后在下一轮跳过。
+	const lastDecision = unconfigured
+		? record.reports.filter((report) => report.decision.conclusion !== "waiting_for_evidence").at(-1)
+		: undefined;
 	if (
-		input.startRequested &&
-		!hasExplicitStartConditions &&
-		(record.startRequestedByTaskEditorCreationSubmission ||
-			record.acceptedAtEpochMs - card.createdAt < BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS)
+		(lastDecision?.decision.conclusion === "human_decision_required" ||
+			lastDecision?.decision.conclusion === "no_remaining_work") &&
+		lastDecision.taskFingerprint === fingerprintBacklogTaskStartReadinessInput(card)
 	) {
+		if (
+			record.review.phase === lastDecision.decision.conclusion &&
+			!startAuthorizationChanged &&
+			!record.unconditionedStartWithoutReadinessReviewTaskFingerprint
+		)
+			return { record, report: lastDecision, canStart: false };
+		record.unconditionedStartWithoutReadinessReviewTaskFingerprint = undefined;
+		record.review.phase = lastDecision.decision.conclusion;
+		if (record.review.phase === "no_remaining_work") record.startRequested = false;
+		record.review.summary = lastDecision.decision.summary;
+		record.nextAttemptAtEpochMs = Date.now() + 15000;
+		await persist();
+		return { record, report: lastDecision, canStart: false };
+	}
+	if (plainStart && (recent || unconfigured)) {
 		record.unconditionedStartWithoutReadinessReviewTaskFingerprint =
 			fingerprintBacklogTaskUnconditionedDirectStartInput(card);
 		record.review.phase = "ready";

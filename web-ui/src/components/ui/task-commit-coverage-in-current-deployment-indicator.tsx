@@ -101,7 +101,7 @@ export function TaskCommitCoverageInCurrentDeploymentIndicator({
 				}}
 			>
 				<Rocket size={10} aria-hidden="true" />
-				<span>部署</span> <span>{countText}</span>
+				<span>{countText}</span>
 			</button>
 			{isOpen ? (
 				<Popover.Root

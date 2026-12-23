@@ -51,6 +51,8 @@ const dependencyDeclaredRecordSchema = z.object({
 });
 
 export const DECISION_CHANGE_ANSWERS = ["not_affected", "adapted"] as const;
+export const DECISION_CHANGE_ANSWER_GUIDANCE =
+	"已有代码不用改就答 not_affected。要改代码才答 adapted，先答复，再提交修正。答 adapted 后，没有新提交就不能推送、交回和部署，原地工作卡免查新提交证明。";
 
 /** 决定变了之后，卡对「新版本影响不影响你，影响的话怎么改」这一个问题的答复。 */
 const dependencyAnsweredRecordSchema = z.object({
@@ -109,7 +111,13 @@ export interface TaskUtteranceQuoteDependency {
 	hidden: boolean;
 }
 
+export type AppliedDecisionAnswer = Omit<
+	z.infer<typeof dependencyAnsweredRecordSchema>,
+	"explanation" | "v" | "recordType"
+>;
 export interface TaskDecisionDependencyProjection {
+	/** 按登记顺序保留已采信的答复，撤回和后续换版不消除交付义务。 */
+	answers: AppliedDecisionAnswer[];
 	dependencies: TaskDecisionDependency[];
 	quoteDependencies: TaskUtteranceQuoteDependency[];
 	skippedRecordCount: number;
@@ -134,6 +142,7 @@ export function projectTaskDecisionDependencies(
 		JSON.stringify([task.taskId, task.taskCreatedAt, decisionId]);
 	const prelaunch = new Map<string, string>();
 	const appliedAnswers = new Set<string>();
+	const answers: AppliedDecisionAnswer[] = [];
 	const markUnsettled = (task: DependentTask, decisionId: string) => {
 		unsettled.set(pairKey(task, decisionId), { taskId: task.taskId, taskCreatedAt: task.taskCreatedAt, decisionId });
 	};
@@ -218,11 +227,14 @@ export function projectTaskDecisionDependencies(
 			continue;
 		}
 		appliedAnswers.add(answerKey);
+		const { task, decisionId, fromVersion, toVersion, answer, answeredAt } = record;
+		answers.push({ task, decisionId, fromVersion, toVersion, answer, answeredAt });
 		if (record.toVersion === null) dependencies.splice(index, 1);
 		else dependencies[index] = { ...existing, version: record.toVersion };
 		unsettled.delete(key);
 	}
 	return {
+		answers,
 		dependencies,
 		quoteDependencies,
 		skippedRecordCount,

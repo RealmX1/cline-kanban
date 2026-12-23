@@ -448,6 +448,7 @@ function areIdleContextCompactionConfigsEqual(
 	if (
 		normalizedLeft.mode !== normalizedRight.mode ||
 		normalizedLeft.defaultMinContextTokens !== normalizedRight.defaultMinContextTokens ||
+		normalizedLeft.conservativeMinContextTokens !== normalizedRight.conservativeMinContextTokens ||
 		normalizedLeft.leadTimeBeforeExpiryMinutes !== normalizedRight.leadTimeBeforeExpiryMinutes ||
 		normalizedLeft.awaitingUserReplyGuardMode !== normalizedRight.awaitingUserReplyGuardMode
 	) {

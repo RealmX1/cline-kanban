@@ -646,8 +646,8 @@ export function NotificationIntelligenceSettingsSection({
 		>
 			<h3 className="font-semibold">AI 与播报</h3>
 			<p className="text-text-secondary">
-				Provider 可单独保存并测试；其余设置由底部 Save 保存，Cancel
-				放弃未保存的修改。密钥只显示尾号，凭据来源不会自动切换。
+				Provider 可单独保存并测试。共享首选空缺时会自动选用本次配置完整的语言模型，手动清空后除外。其余设置由底部
+				Save 保存，Cancel 放弃未保存的修改。密钥只显示尾号，凭据来源不会自动切换。
 			</p>
 
 			<fieldset disabled={busy || disabled} className="space-y-4 rounded-lg border border-border bg-surface-0 p-4">

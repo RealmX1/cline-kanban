@@ -1,6 +1,8 @@
+import { Activity, Bell, Clock, Hash, LayoutList } from "lucide-react";
 import type { ProjectSwitcherRow } from "@/components/top-bar-project-switcher/project-switcher-row-ordering";
 import type { ProjectSwitcherTableColumnVisibility } from "@/components/top-bar-project-switcher/project-switcher-table-column-definitions";
 import { ProjectSwitcherTableRow } from "@/components/top-bar-project-switcher/project-switcher-table-row";
+import { Tooltip } from "@/components/ui/tooltip";
 import type { ProjectNumericSlotGroupNumber } from "@/hooks/use-project-numeric-slot-group-assignments";
 
 export function ProjectSwitcherTable({
@@ -52,25 +54,50 @@ export function ProjectSwitcherTable({
 						</th>
 						{columnVisibility.numeric_slot_group ? (
 							<th scope="col" className="px-2 pb-1 font-medium">
-								Slot
+								<Tooltip content="Slot" side="top">
+									<span className="inline-flex items-center">
+										<Hash size={12} aria-hidden="true" />
+										<span className="sr-only">Slot</span>
+									</span>
+								</Tooltip>
 							</th>
 						) : null}
-						<th scope="col" className="px-2 pb-1 text-center font-medium" title="Tasks with a live agent">
-							Live
+						<th scope="col" className="px-2 pb-1 text-center font-medium">
+							<Tooltip content="Live (tasks with a live agent)" side="top">
+								<span className="inline-flex items-center justify-center">
+									<Activity size={12} aria-hidden="true" />
+									<span className="sr-only">Live</span>
+								</span>
+							</Tooltip>
 						</th>
 						{columnVisibility.awaiting_user_task_count ? (
 							<th scope="col" className="px-2 pb-1 text-center font-medium">
-								Awaiting you
+								<Tooltip content="Awaiting you" side="top">
+									<span className="inline-flex items-center justify-center">
+										<Bell size={12} aria-hidden="true" />
+										<span className="sr-only">Awaiting you</span>
+									</span>
+								</Tooltip>
 							</th>
 						) : null}
 						{columnVisibility.task_distribution_badges ? (
 							<th scope="col" className="px-2 pb-1 font-medium">
-								Tasks
+								<Tooltip content="Tasks" side="top">
+									<span className="inline-flex items-center">
+										<LayoutList size={12} aria-hidden="true" />
+										<span className="sr-only">Tasks</span>
+									</span>
+								</Tooltip>
 							</th>
 						) : null}
 						{columnVisibility.last_visited ? (
 							<th scope="col" className="px-2 pb-1 text-right font-medium">
-								Last visited
+								<Tooltip content="Last visited" side="top">
+									<span className="inline-flex items-center justify-end">
+										<Clock size={12} aria-hidden="true" />
+										<span className="sr-only">Last visited</span>
+									</span>
+								</Tooltip>
 							</th>
 						) : null}
 					</tr>

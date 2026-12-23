@@ -1,8 +1,9 @@
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ViewingSystemCreationFilter } from "@/components/viewing-system-creation-filter";
 import { ViewingSystemProjectDeviceFilter } from "@/components/viewing-system-project-device-filter";
 import { ViewingSystemViewControls } from "@/components/viewing-system-view-controls";
 import type { ViewingSystemModel, ViewingSystemProjectDeviceFilterOption } from "@/hooks/use-viewing-system-model";
@@ -104,6 +105,57 @@ describe("View 控件与项目 / 设备筛选", () => {
 			expect(setTimeOrderedSectionOrderingMode).toHaveBeenCalledWith(
 				"most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
 			);
+		});
+
+		it("来源默认全选，连续多选、仅此和恢复全部不关闭菜单，至少保留一项", () => {
+			function Harness() {
+				const [creationFilter, setCreationFilter] = useState<ViewingSystemModel["creationFilter"]>("all");
+				return (
+					<ViewingSystemCreationFilter
+						model={createViewingSystemModelForTests({ creationFilter, setCreationFilter })}
+					/>
+				);
+			}
+			act(() => root.render(<Harness />));
+			const trigger = container.querySelector('[data-testid="viewing-system-creation-filter"]');
+			expect(trigger?.textContent).toContain("全部");
+			click(trigger);
+			const boxes = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+			expect(boxes).toHaveLength(8);
+			expect(boxes.every((box) => box.checked)).toBe(true);
+			click(boxes[2]);
+			expect(trigger?.textContent).toContain("6/7");
+			expect(boxes[0]?.checked).toBe(false);
+			click(document.querySelector('[aria-label="仅显示手动创建"]'));
+			expect(boxes[1]?.disabled).toBe(true);
+			expect(trigger?.textContent).toContain("手动创建");
+			click(boxes[3]);
+			expect(trigger?.textContent).toContain("2/7");
+			expect(boxes[1]?.disabled).toBe(false);
+			click(boxes[0]);
+			expect(boxes.every((box) => box.checked)).toBe(true);
+		});
+
+		it("仅手动在收起时可见，读取失败可以重试", () => {
+			const retryCreationFilter = vi.fn();
+			const model = createViewingSystemModelForTests({
+				creationFilter: ["manual"],
+				creationFilterFailed: true,
+				retryCreationFilter,
+			});
+			act(() =>
+				root.render(
+					<TooltipProvider>
+						<ViewingSystemCreationFilter model={model} />
+					</TooltipProvider>,
+				),
+			);
+			const trigger = container.querySelector('[data-testid="viewing-system-creation-filter"]');
+			expect(trigger?.textContent).toContain("手动创建");
+			click(trigger);
+			expect(trigger?.textContent).toContain("⚠");
+			click([...document.querySelectorAll("button")].find((button) => button.textContent?.includes("重试")));
+			expect(retryCreationFilter).toHaveBeenCalledOnce();
 		});
 
 		it("扩展快照读取中显示状态，失败时给重试入口", () => {

@@ -27,6 +27,7 @@ import {
 } from "../state/automatic-agent-failure-continuation-store";
 import { hasSessionOwnedBackgroundAgentExecutionRequiringRetention } from "../state/session-owned-background-agent-executions";
 import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
+import { readAntigravityLaunchVersion } from "./antigravity-auto-compact-override-env";
 import {
 	type AutomaticFailureContinuationAttemptResult,
 	claudeAutomaticFailureContinuationMayStartWrite,
@@ -193,6 +194,7 @@ import {
 	isRestorationContinuationGuardArmed,
 	isRestorationContinuationGuardDeclaredArmedIgnoringMaximumArmedDuration,
 	isSessionInActiveTurn,
+	isSessionInterruptedMidWork,
 	MODAL_USER_DECISION_TURN_KINDS,
 	mergeSummaryWithFacets,
 	resolveSessionFacets,
@@ -285,6 +287,7 @@ import {
 	hasExplicitAntigravityConversationSelectionForRestart,
 	readExplicitAntigravityConversationSelection,
 	removeAntigravityConversationSelectionAndPromptFromStartupArguments,
+	removeAntigravityConversationSelectionPromptAndModeFromStartupArguments,
 	validateAndMergeAntigravityStartupArguments,
 } from "./antigravity-additional-startup-arguments";
 import { readAntigravityStartupPromptEvidence } from "./antigravity-startup-prompt-evidence";
@@ -635,6 +638,16 @@ const STALL_SCAN_INTERVAL_MS = 15_000;
 // 本阈值」即主动 transitionToReview 自愈。远大于 45s 日志阈值，取保守 5 分钟：主护栏是「停在交互提示符」这一
 // 强信号（agent 确已空闲、非 mid-tool / 长构建），阈值只作次要防抖，宁可晚翻也不误翻正在干活的会话。
 const IDLE_STALL_AUTO_REVIEW_THRESHOLD_MS = 5 * 60_000;
+
+// 空闲自愈从「最近有效活动」与「本回合开始时刻」中较晚的一个起算：闲置很久后刚提交的新一轮还没有任何活动时，
+// 只看前者会拿上一轮的旧时刻，一开工就判成空闲。两者都没有时退回会话启动时刻。
+function resolveIdleStallAutoReviewBaselineAtMs(summary: RuntimeTaskSessionSummary): number | null {
+	const latestObservedAtMs = Math.max(
+		resolveLastEffectiveAgentConversationActivityObservation(summary)?.observedAtMs ?? 0,
+		summary.agentResponseGenerationTurnStarted?.startedAt ?? 0,
+	);
+	return latestObservedAtMs > 0 ? latestObservedAtMs : summary.startedAt;
+}
 // 主会话有效对话静默达到 4 分钟（早于 5 分钟 idle_stall 自动交棒与 15 分钟 Running 静默分层阈值）时，
 // 按 60 秒节流探查独立 pgid 的 shell 工具子进程，避免长跑测试/脚本/构建被误交棒 Review 或误标为静默。
 const SHELL_TOOL_PROCESS_PROBE_QUIET_THRESHOLD_MS = 4 * 60_000;
@@ -1294,13 +1307,42 @@ export function chooseTaskSessionSummaryForHostedSessionAdoption(input: {
 				(!hostNativeIdentity || persistedNativeIdentity.observedAt > hostNativeIdentity.observedAt)
 					? persistedNativeIdentity
 					: hostNativeIdentity;
+			const targetAntigravitySessionId =
+				adoptionRecordSummary.agentId === "antigravity" && nativeIdentity?.sourceAgentId === "antigravity"
+					? nativeIdentity.nativeSessionId
+					: null;
+			const hostObservedCycleMode =
+				targetAntigravitySessionId &&
+				adoptionRecordSummary.antigravityObservedCycleMode?.nativeSessionId === targetAntigravitySessionId
+					? adoptionRecordSummary.antigravityObservedCycleMode
+					: null;
+			const persistedObservedCycleMode =
+				targetAntigravitySessionId &&
+				persistedSummary.antigravityObservedCycleMode?.nativeSessionId === targetAntigravitySessionId
+					? persistedSummary.antigravityObservedCycleMode
+					: null;
+			const observedCycleMode =
+				persistedObservedCycleMode &&
+				(!hostObservedCycleMode || persistedObservedCycleMode.observedAtMs > hostObservedCycleMode.observedAtMs)
+					? persistedObservedCycleMode
+					: hostObservedCycleMode;
+			const shouldUpdateNativeIdentity = activitySummary.agentNativeConversationSessionIdentity !== nativeIdentity;
+			const shouldUpdateObservedCycleMode =
+				(activitySummary.antigravityObservedCycleMode ?? null) !== observedCycleMode &&
+				(observedCycleMode !== null || activitySummary.antigravityObservedCycleMode !== undefined);
 			return {
 				kind: "chosen",
 				summarySource: persistedActivityIsNewer ? "persisted_sessions_json_of_same_incarnation" : "adoption_record",
 				summary:
-					activitySummary.agentNativeConversationSessionIdentity === nativeIdentity
+					!shouldUpdateNativeIdentity && !shouldUpdateObservedCycleMode
 						? activitySummary
-						: { ...activitySummary, agentNativeConversationSessionIdentity: nativeIdentity },
+						: {
+								...activitySummary,
+								...(shouldUpdateNativeIdentity
+									? { agentNativeConversationSessionIdentity: nativeIdentity }
+									: {}),
+								...(shouldUpdateObservedCycleMode ? { antigravityObservedCycleMode: observedCycleMode } : {}),
+							},
 			};
 		}
 		return { kind: "chosen", summarySource: "adoption_record", summary: adoptionRecordSummary };
@@ -1419,6 +1461,22 @@ function cloneStartTaskSessionRequest(request: StartTaskSessionRequest): StartTa
 	};
 }
 
+function sanitizeStartTaskSessionRequestForAutomaticResume(request: StartTaskSessionRequest): StartTaskSessionRequest {
+	const cloned = { ...cloneStartTaskSessionRequest(request), prompt: "" };
+	if (cloned.agentId === "antigravity" && cloned.additionalAgentStartupArgumentsForThisRestart) {
+		try {
+			cloned.additionalAgentStartupArgumentsForThisRestart =
+				removeAntigravityConversationSelectionPromptAndModeFromStartupArguments(
+					cloned.additionalAgentStartupArgumentsForThisRestart,
+					cloned.cwd,
+				);
+		} catch {
+			cloned.additionalAgentStartupArgumentsForThisRestart = undefined;
+		}
+	}
+	return cloned;
+}
+
 function cloneStartShellSessionRequest(request: StartShellSessionRequest): StartShellSessionRequest {
 	return {
 		...request,
@@ -1486,6 +1544,14 @@ export function shouldSuppressTerminalScrollbackErasureForAgentLaunch(
 	}
 	return true;
 }
+
+const TERMINAL_PROTOCOL_FRAME =
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: 终端协议包含 ESC 和 BEL。
+	/\u001b\[(?:\??\d+;\d+R|[?>][\d;]*c|\??[\d;]+n|\?[\d;]+\$y|[\d;]+t|[IO]|<[\d;]+[Mm]|M[\x20-\xff]{3})|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001bP[^\u001b]*\u001b\\/;
+const TERMINAL_PROTOCOL_ONLY = new RegExp(`^(?:${TERMINAL_PROTOCOL_FRAME.source})+(?![\\s\\S])`);
+// 只允许完整的 Shift+Tab（CSI Z 或 Kitty 9;2u）与协议应答混排，不能夹带其他按键。
+const BACK_TAB = String.raw`\u001b\[Z|\u001b\[9;2(?:[:;][0-9:]*)?u`;
+const STARTUP_MODE_TOGGLE = new RegExp(`^(?:${BACK_TAB}|${TERMINAL_PROTOCOL_FRAME.source})+(?![\\s\\S])`);
 
 // Claude 与 Kimi 的启动信号可能被 PTY 分块拆开；一次性 deadline 会补做就绪检查。
 // Kimi 最终仍须通过完整镜像与信任门禁，不能因计时结束而强行输入。Codex 保留既有信号路径。
@@ -1804,6 +1870,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		ActiveProcessState,
 		{ promptText: string; firstSubmitAtMs: number | null; commitRelationReceipt?: () => void }
 	>();
+	// 首发登记到首次回车之间，登记和读取原生基线时都没有确认定时器。人工接管或新粘贴会更换代际。
+	private readonly startupPasteGeneration = new WeakMap<ActiveProcessState, number>();
 	private readonly startupDeliveryRegistrationFailureCountByActiveProcess = new WeakMap<ActiveProcessState, number>();
 	private readonly managedArgumentStartupDeliveryByTaskId = new Map<
 		string,
@@ -2203,18 +2271,26 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		const deferredStartupPromptText = active.deferredStartupPromptText;
 		active.deferredStartupPromptText = null;
-		// Deferred input 已经注入，wall-clock 兜底 timer 不再需要，立即清除以避免
-		// 在已经 idle 的 session 上空跑回调。
 		clearStartupReadinessTimer(active);
-		const written = await this.writePasteSubmissionWithConfirm(taskId, active, deferredStartupPromptText, {
-			waitsForStartupCompletion: true,
-			onFirstSubmitCarriageReturnWritten: (submittedAtMs) => {
-				const deferred = this.deferredSystemPromptByActiveProcess.get(active);
-				if (entry.active === active && deferred?.promptText === deferredStartupPromptText) {
-					deferred.firstSubmitAtMs ??= submittedAtMs;
-				}
-			},
-		});
+		this.startupPasteGeneration.set(active, active.submitConfirmGeneration);
+		let written = false;
+		try {
+			written = await this.writePasteSubmissionWithConfirm(taskId, active, deferredStartupPromptText, {
+				waitsForStartupCompletion: true,
+				onFirstSubmitCarriageReturnWritten: (submittedAtMs) => {
+					const deferred = this.deferredSystemPromptByActiveProcess.get(active);
+					if (entry.active === active && deferred?.promptText === deferredStartupPromptText) {
+						deferred.firstSubmitAtMs ??= submittedAtMs;
+					}
+				},
+			});
+		} finally {
+			if (!written && this.startupPasteGeneration.get(active) === active.submitConfirmGeneration) {
+				this.startupPasteGeneration.delete(active);
+				if (entry.active === active && active.deferredStartupPromptText === null)
+					this.reconcileCancelledStartup(entry, active);
+			}
+		}
 		if (!written) return false;
 		if (active.antigravityStartupContext?.seededConversationId) {
 			// 保留 seededConversationId 作为本代不可变启动事实（确保后续 working <seedId> 不会触发查 steps[0]）；
@@ -2270,7 +2346,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				if (!entry) return;
 				const previous = entry.summary.automaticAgentFailureContinuation;
 				const phaseChanged = previous?.episodeId !== record.episodeId || previous.phase !== record.phase;
+				// harness 自己报告了这一轮的错误后，旧续跑记录不再代表这个会话：留在摘要里会盖住真正的原因，还会给出「重新开启恢复」。
 				const ownsCurrentSession =
+					!(record.phase === "cancelled" && record.blockingReason === "agent_turn_failure_reported_by_harness") &&
 					entry.summary.runtimeSessionIncarnationId === record.runtimeSessionIncarnationId &&
 					(record.nativeSessionId === null ||
 						entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId === record.nativeSessionId);
@@ -2396,10 +2474,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 						request?.codexModelCapacityErrorAutoContinuationEnabled !== false);
 			if (!automaticRecoveryEnabled && reason === "connection") return false;
 			if (request && this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId)
-				await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(entry.summary, {
-					...request,
-					prompt: "",
-				});
+				await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(
+					entry.summary,
+					sanitizeStartTaskSessionRequestForAutomaticResume(request),
+				);
 			if (
 				entry.active !== active ||
 				this.automaticFailureContinuationFaultIdentity(entry.summary) !== faultIdentity ||
@@ -2490,10 +2568,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.restartRequest?.kind === "task" &&
 			this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId
 		)
-			await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(entry.summary, {
-				...entry.restartRequest.request,
-				prompt: "",
-			});
+			await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(
+				entry.summary,
+				sanitizeStartTaskSessionRequestForAutomaticResume(entry.restartRequest.request),
+			);
 		if (!entry.active) {
 			if (record.ownerProcessId === null)
 				return { outcome: "deferred", blockingReason: "previous_owner_exit_unknown" };
@@ -2524,7 +2602,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				return { outcome: "invalidated" };
 			await this.startTaskSession(
 				{
-					...resumeRequest,
+					...sanitizeStartTaskSessionRequestForAutomaticResume(resumeRequest),
 					automaticFailureContinuationEpisodeId: record.episodeId,
 					prompt: "",
 					priorAgentConversationResumption: createPriorAgentConversationResumption(
@@ -4587,12 +4665,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (this.isCodexDraftStashBlockingProgrammaticDelivery(taskId)) return false;
 		if (this.resolveTaskExecutionFenceOfSession(taskId)) return false;
 		const entry = this.entries.get(taskId);
-		const workspaceId =
-			entry?.restartRequest?.kind === "task"
-				? entry.restartRequest.request.workspaceId
-				: options?.waitsForStartupCompletion
-					? active.antigravityStartupContext?.workspaceId
-					: undefined;
+		const workspaceId = this.deliveryWorkspaceId(entry, options?.waitsForStartupCompletion ? active : undefined);
 		let automaticPasteSubmissionReceipt: PendingProgrammaticDeliveryReceipt | null = null;
 		if (
 			!options?.isNativeModeInitializationOnly &&
@@ -4721,6 +4794,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 自增代际令本次成为唯一有效确认。
 		clearSubmitConfirmTimer(active);
 		const generation = ++active.submitConfirmGeneration;
+		if (options?.waitsForStartupCompletion) this.startupPasteGeneration.set(active, generation);
 		const waitsForAntigravityPaste = entry?.summary.agentId === "antigravity";
 		this.scheduleSubmitCarriageReturnAfterPasteIngestionPoll(taskId, active, generation, {
 			nativeModeInitialization: options?.isNativeModeInitializationOnly
@@ -4835,6 +4909,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			);
 		};
 		const rejectObsoleteSubmitTarget = () => {
+			if (this.startupPasteGeneration.get(active) === generation) this.startupPasteGeneration.delete(active);
 			if (
 				receiptBeforeSubmit &&
 				resolveTerminalSubmissionProgrammaticDeliveryReceipt(active) === receiptBeforeSubmit
@@ -4931,6 +5006,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			"admitted_operation_continuation",
 			BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN,
 		);
+		if (this.startupPasteGeneration.get(active) === generation) this.startupPasteGeneration.delete(active);
 		ingestionWatch.onFirstSubmitCarriageReturnWritten?.(submittedAtMs);
 		// awaitingCodexPromptAfterEnter 必须在**这里**置位，与 writeInput 只在 data 含 CR/LF 时置位同形：
 		// 该标志的语义是「回车刚发出去、下一个 agent.prompt-ready 才该被消费」，flushPendingOutputAnalysis
@@ -5728,8 +5804,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const adoptsTaskAgentSession = adoptionCandidate.hostedSessionKind === "task_agent_session" && agentId !== null;
 		const antigravityIncarnation =
 			adoptsTaskAgentSession && agentId === "antigravity" ? summaryChoice.summary.runtimeSessionIncarnationId : null;
-		const antigravityCatchUp: { latestStatus?: AntigravityTerminalStatus; sawConversation: boolean } = {
+		const antigravityCatchUp: {
+			latestStatus?: AntigravityTerminalStatus;
+			sawConversation: boolean;
+			sawExplicitCycleModeSignal: boolean;
+		} = {
 			sawConversation: false,
+			sawExplicitCycleModeSignal: false,
 		};
 		const terminalProtocolFilterOptions = {
 			interceptOscColorQueries: true,
@@ -5831,6 +5912,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					// listing 只用于预判；attach 的真实偏移才决定能否续流。缺段时清空旧屏幕并启用既有重绘路径。
 					antigravityCatchUp.latestStatus = undefined;
 					antigravityCatchUp.sawConversation = false;
+					antigravityCatchUp.sawExplicitCycleModeSignal = false;
 					await terminalStateMirror.getScreenSnapshot();
 					terminalStateMirror.dispose();
 					terminalStateMirror = createAdoptedTerminalStateMirror(adoptionCandidate.cols, adoptionCandidate.rows);
@@ -5863,18 +5945,31 @@ export class TerminalSessionManager implements TerminalSessionService {
 									const status = readAntigravityTerminalStatus(title, antigravityIncarnation);
 									if (!status) return false;
 									const previousStatus = antigravityCatchUp.latestStatus;
+									const resolvedNativeSessionId =
+										status.nativeSessionId === undefined
+											? previousStatus?.nativeSessionId
+											: status.nativeSessionId;
+									const resolvedCycleMode =
+										typeof status.nativeSessionId === "string"
+											? status.nativeSessionId === previousStatus?.nativeSessionId
+												? (status.cycleMode ?? previousStatus?.cycleMode ?? null)
+												: status.cycleMode
+											: status.nativeSessionId === null
+												? null
+												: (previousStatus?.cycleMode ?? null);
 									// event 与 nativeSessionId 沿用最近明确上报值（避免 authenticating 丢掉前序 idle - 的 null），
-									// terminalState 始终取最新帧（确保 idle <old> 后紧接 initializing <new> 保持未就绪）。
+									// terminalState 始终取最新帧（确保 idle <old> 后紧接 initializing <new> 保持未就绪）；
+									// cycleMode 仅在携带明确会话 ID 的帧上推进，避免无身份帧把旧会话模式错拼改写。
 									antigravityCatchUp.latestStatus = {
 										event: status.event ?? previousStatus?.event ?? null,
 										terminalState: status.terminalState,
-										nativeSessionId:
-											status.nativeSessionId === undefined
-												? previousStatus?.nativeSessionId
-												: status.nativeSessionId,
+										nativeSessionId: resolvedNativeSessionId,
 										backgroundWork: status.backgroundWork ?? previousStatus?.backgroundWork ?? null,
+										cycleMode: resolvedCycleMode,
 									};
 									antigravityCatchUp.sawConversation ||= typeof status.nativeSessionId === "string";
+									antigravityCatchUp.sawExplicitCycleModeSignal ||=
+										status.cycleMode !== null && status.cycleMode !== "default";
 									return true;
 								}
 							: undefined,
@@ -6033,6 +6128,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 						deferredAntigravityPendingAskQuestion: null,
 						antigravityStartupContext: carriedFields?.antigravityStartupContext && {
 							...carriedFields.antigravityStartupContext,
+							...(antigravityCatchUp.sawExplicitCycleModeSignal
+								? { observedExplicitCycleModeSignal: true }
+								: {}),
 						},
 					}
 				: {}),
@@ -7636,6 +7734,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 				: {}),
 		};
 		const env = buildTerminalEnvironment({ forceColor: true }, request.env, launch.env, taskContextEnv);
+		const antigravityCliVersionAtLaunch =
+			request.agentId === "antigravity"
+				? await readAntigravityLaunchVersion(launch.binary ?? request.binary, env, request.cwd)
+				: undefined;
+		if (isTaskSessionStartCancelled()) {
+			entry.restartRequest = previousRestartRequest;
+			terminalStateMirror.dispose();
+			await launch.cleanup?.();
+			return cloneSummary(entry.summary);
+		}
 		env.KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID = runtimeSessionIncarnationId;
 		let codexControlHost: Awaited<ReturnType<typeof prepareCodexNativeSessionControlHostLaunch>> = null;
 		try {
@@ -8084,6 +8192,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 							awaitingInitialConversation: Boolean(
 								launch.startupPromptTextAsHandedToAgent || launch.deferredStartupPromptText,
 							),
+							...(launch.antigravityLaunchedInPlanMode ? { launchedInPlanMode: true } : {}),
 							...(launch.antigravitySeededConversationId
 								? {
 										seededConversationId: launch.antigravitySeededConversationId,
@@ -8269,6 +8378,28 @@ export class TerminalSessionManager implements TerminalSessionService {
 				: null;
 		// 只有本次 ACP 复刻实际创建了独立子会话。续接已有子 ID 时，待发首条消息不算本代进展。
 		if (stampedAntigravityForkedIdentity) active.establishedProgressInThisIncarnation = true;
+		const existingAntigravityIdentity =
+			entry.summary.agentNativeConversationSessionIdentity?.sourceAgentId === "antigravity"
+				? entry.summary.agentNativeConversationSessionIdentity
+				: null;
+		const stampedExplicitOverrideAntigravityCycleMode =
+			request.agentId === "antigravity" &&
+			!stampedAntigravityForkedIdentity &&
+			!clearsRecordedNativeConversationIdentityForLaunch &&
+			launch.antigravityExplicitCycleModeOverrideOnLaunch !== undefined &&
+			existingAntigravityIdentity?.nativeSessionId
+				? {
+						nativeSessionId: existingAntigravityIdentity.nativeSessionId,
+						cycleMode: launch.antigravityExplicitCycleModeOverrideOnLaunch,
+						observedAtMs: Math.max(
+							startedAt,
+							entry.summary.antigravityObservedCycleMode?.nativeSessionId ===
+								existingAntigravityIdentity.nativeSessionId
+								? entry.summary.antigravityObservedCycleMode.observedAtMs
+								: 0,
+						),
+					}
+				: null;
 		updateSummary(entry, {
 			...buildTerminalFacetPatch(entry.summary, startsWithoutSendingNewPrompt ? "awaiting_review" : "running", {
 				reviewReason: startsWithoutSendingNewPrompt ? startWithoutPromptReviewReason : null,
@@ -8284,6 +8415,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 活体」——同 taskId 重启出来的新会话绝不会被上一个活体留下的陈旧期限误杀。
 			runtimeSessionIncarnationId,
 			codexNativeSessionControlEndpoint: codexControlHost?.endpoint ?? null,
+			antigravityCliVersionAtLaunch,
 			taskConversationSessionNativeIdentityRecovery:
 				((startsWithoutSendingNewPrompt && request.agentId === "codex") ||
 					(!hasInitialUserContent &&
@@ -8305,6 +8437,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			codexRetiredWriterResumeSettings: request.codexRetiredWriterResumeSettings ?? null,
 			agentConversationPromptSubmissionAcceptance: null,
 			codexNativeDirectInputReadinessReconciliation: null,
+			// 限额与登录跟着原 agent 的账号走；换了 agent 就不该再扣着排队消息。
+			...(entry.summary.agentTurnFailureReportedByHarness && entry.summary.agentId !== request.agentId
+				? { agentTurnFailureReportedByHarness: null }
+				: {}),
 			...(request.agentId === "codex" ? { codexConversationStorageHomeDirectoryPath } : {}),
 			// 本次启动 argv 的 fork 重放快照：与新活体 id 同一批写入，因此天然「每个活体一份、换 agent
 			// 或换模型后整体替换」。未接入的 agent 返回 null——必须显式写 null 而不是省略，否则同一任务
@@ -8319,10 +8455,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 			workspacePath: request.cwd,
 			pid: session.pid,
 			...(stampedAntigravityForkedIdentity
-				? { agentNativeConversationSessionIdentity: stampedAntigravityForkedIdentity }
+				? {
+						agentNativeConversationSessionIdentity: stampedAntigravityForkedIdentity,
+						antigravityObservedCycleMode: null,
+					}
 				: clearsRecordedNativeConversationIdentityForLaunch
-					? { agentNativeConversationSessionIdentity: null }
-					: {}),
+					? {
+							agentNativeConversationSessionIdentity: null,
+							antigravityObservedCycleMode: null,
+						}
+					: stampedExplicitOverrideAntigravityCycleMode
+						? { antigravityObservedCycleMode: stampedExplicitOverrideAntigravityCycleMode }
+						: {}),
 			startedAt,
 			// 新活体从「没有需要提示的情况」开始；看门狗 / 退出核对会按本代的事实重新写。
 			agentNativeConversationPersistenceObservation: null,
@@ -8740,6 +8884,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 		}
 		const startup = active.antigravityStartupContext;
+		if (
+			status.cycleMode !== null &&
+			status.cycleMode !== "default" &&
+			startup &&
+			!startup.observedExplicitCycleModeSignal
+		) {
+			startup.observedExplicitCycleModeSignal = true;
+			this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
+		}
 		const emptyComposerReady =
 			status.nativeSessionId === null &&
 			status.event?.type === "agent.terminal-status-user-turn" &&
@@ -8802,6 +8955,36 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// /new and a failed native resume can both return to an empty composer.
 			// 复刻子会话刚落盘但本次 PTY 首次打开失败回落空输入框时，保留已落盘的子 ID，以便后续按原子 ID 重试续接。
 			updateSummary(entry, { agentNativeConversationSessionIdentity: null });
+		}
+		const suppressUnconfirmedDefaultCycleModeOnPlanLaunch =
+			status.cycleMode === "default" &&
+			startup?.launchedInPlanMode === true &&
+			startup.observedExplicitCycleModeSignal !== true;
+		if (
+			status.cycleMode !== null &&
+			!suppressUnconfirmedDefaultCycleModeOnPlanLaunch &&
+			typeof status.nativeSessionId === "string"
+		) {
+			const previousObservedCycleMode = entry.summary.antigravityObservedCycleMode ?? null;
+			const cycleModeChanged =
+				previousObservedCycleMode === null ||
+				previousObservedCycleMode.nativeSessionId !== status.nativeSessionId ||
+				previousObservedCycleMode.cycleMode !== status.cycleMode;
+			const shouldUpdateObservedCycleMode = fromCatchUp
+				? cycleModeChanged
+				: cycleModeChanged || terminalStateChanged;
+			if (shouldUpdateObservedCycleMode) {
+				updateSummary(entry, {
+					antigravityObservedCycleMode: {
+						nativeSessionId: status.nativeSessionId,
+						cycleMode: status.cycleMode,
+						observedAtMs: now(),
+					},
+				});
+				if (cycleModeChanged) {
+					this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
+				}
+			}
 		}
 		// 带历史种子起步时绝不把回落到空输入框的 idle - 视为就绪，防止把新任务正文发进空白会话。
 		const seededComposerReady = Boolean(
@@ -8889,8 +9072,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				maintenanceInFlight && isBenignMaintenanceStatus;
 			if (
 				startup?.composerReady &&
-				startup.awaitingInitialConversation &&
-				active.deferredStartupPromptText !== null
+				((startup.awaitingInitialConversation && active.deferredStartupPromptText !== null) ||
+					(status.terminalState === "idle" &&
+						this.startupPasteGeneration.get(active) === active.submitConfirmGeneration))
 			) {
 				// A fresh empty composer (or newly opened seeded session) is a launch signal while the initial prompt is on its way.
 				this.applySessionEvent(entry, { type: "hook.to_in_progress" });
@@ -9592,7 +9776,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!entry) {
 			return null;
 		}
-		if (entry.active || !isSummaryInActiveTurn(entry.summary)) {
+		// 终端重连不能把异常退出、熔断或等待重启的会话当作空闲回收。
+		if (
+			entry.active ||
+			entry.pendingAutoRestart !== null ||
+			entry.pendingAutoRestartBackoffTimer !== null ||
+			isSessionInterruptedMidWork(resolveSessionFacets(entry.summary)) ||
+			!isSummaryInActiveTurn(entry.summary)
+		) {
 			return cloneSummary(entry.summary);
 		}
 
@@ -9646,8 +9837,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			(modalDecisionObserved || (userTurnKind && MODAL_USER_DECISION_TURN_KINDS.has(userTurnKind)))
 		)
 			return;
-		if (!modalDecisionObserved && active.antigravityStartupContext && active.deferredStartupPromptText !== null)
-			active.antigravityStartupContext.awaitingInitialConversation = false;
+		const prompt = active.deferredStartupPromptText;
+		const pasting = this.startupPasteGeneration.get(active) === active.submitConfirmGeneration;
 		clearSubmitConfirmTimer(active);
 		active.submitConfirmGeneration += 1;
 		active.deferredStartupPromptText = null;
@@ -9658,16 +9849,60 @@ export class TerminalSessionManager implements TerminalSessionService {
 			"delivery_failed",
 			"submit_confirmation_budget_exhausted",
 		);
+		if (!modalDecisionObserved && (prompt != null || pasting)) this.reconcileCancelledStartup(entry, active, prompt);
+	}
+
+	private deliveryWorkspaceId(entry: SessionEntry | undefined, startup?: ActiveProcessState) {
+		if (entry?.restartRequest?.kind === "task") return entry.restartRequest.request.workspaceId;
+		if (!startup) return undefined;
+		return (
+			startup.antigravityStartupContext?.workspaceId ??
+			entry?.summary.codexNativeSessionControlEndpoint?.workspaceId ??
+			this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId
+		);
+	}
+
+	private reconcileCancelledStartup(entry: SessionEntry, active: ActiveProcessState, prompt: string | null = null) {
+		const { taskId, agentId } = entry.summary;
+		const startup = active.antigravityStartupContext;
+		// 登记开始时正文已摘下，在途回执由原链路结算。不为历史及复刻会话补记取消。
+		if (prompt?.trim() && !startup?.seededConversationId && !(agentId === "codex" && prompt === "/plan")) {
+			const workspaceId = this.deliveryWorkspaceId(entry, active);
+			if (workspaceId && this.terminalSessionManagerOptions.enableManagedTaskPromptDeliveryRecording) {
+				const receipt = { status: "delivery_failed", reason: "cancelled_before_delivery" } as const;
+				void beginManagedTaskPromptDelivery({
+					workspaceId,
+					taskId,
+					workspaceTaskId: entry.summary.taskConversationSessionMetadata?.workspaceTaskId,
+					text: prompt,
+					origin: { messageType: "session_startup", sourceLabel: "初始提示" },
+					deliveryStrategy: "session_startup",
+					summary: cloneSummary(entry.summary),
+				})
+					.then(({ handle }) => handle.settle(receipt, "初始提示词在自动粘贴前因人工终端输入而取消。"))
+					.catch((error) => logTuiFreezeWarning(`startup-cancel-failed taskId=${taskId} ${error}`));
+			}
+		}
+		// 之前的 idle 标题被首发压住，取消后 agy 未必再次上报。
+		if (!startup) return;
+		startup.awaitingInitialConversation = false;
+		if (
+			startup.composerReady &&
+			active.antigravityLastTerminalState === "idle" &&
+			!hasActiveAntigravityNativeBackgroundWork(active.antigravityNativeBackgroundWorkObservation) &&
+			!isParkedAwaitingDispatchedBackgroundWork(entry.summary) &&
+			resolveSessionFacets(entry.summary).turnOwner === "agent"
+		) {
+			this.applySessionEvent(entry, { type: "agent.terminal-status-user-turn", reviewReason: "hook" });
+			for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(entry.summary));
+			this.emitSummary(entry.summary);
+		}
 	}
 
 	writeInput(taskId: string, data: Buffer, codexDraftExportOperationId?: string): RuntimeTaskSessionSummary | null {
 		assertNotHomeAgentSession(taskId);
 		const entry = this.entries.get(taskId);
-		const isTerminalProtocolResponseOnly =
-			// biome-ignore lint/suspicious/noControlCharactersInRegex: 终端协议必须识别 ESC/BEL 控制字符。
-			/^(?:\u001b\[(?:\??\d+;\d+R|[?>][\d;]*c|\??[\d;]+n|\?[\d;]+\$y|[\d;]+t|[IO]|<[\d;]+[Mm]|M[\x20-\xff]{3})|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001bP[^\u001b]*\u001b\\)+(?![\s\S])/.test(
-				data.toString("latin1"),
-			);
+		const raw = data.toString("latin1");
 		if (!entry?.active) {
 			return null;
 		}
@@ -9675,7 +9910,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// onData/onBinary 每次 send 保留完整消息边界；只豁免整条协议报告，混入按键仍走人工输入。
 		// ponytail: 按当前 xterm 协议识别；若增加新的报告类型，在这里补协议及回归，不泛化豁免所有 ESC。
 
-		if (data.length === 0 || isTerminalProtocolResponseOnly) {
+		if (data.length === 0 || TERMINAL_PROTOCOL_ONLY.test(raw)) {
 			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "terminal_protocol_reply", data);
 			return cloneSummary(entry.summary);
 		}
@@ -9704,6 +9939,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		this.maintenanceIdleCompactionInFlightByActiveProcess.delete(entry.active);
 		this.cancelRequestedTaskSessionResumeWaitingForNativeConversationIdentity(entry);
+		const { deferredStartupPromptText: pending, submitConfirmGeneration } = entry.active;
+		if (
+			((pending != null && !(entry.summary.agentId === "codex" && pending === "/plan")) ||
+				this.startupPasteGeneration.get(entry.active) === submitConfirmGeneration) &&
+			STARTUP_MODE_TOGGLE.test(raw)
+		) {
+			entry.active.lastUserPresenceAt = Math.max(entry.active.lastUserPresenceAt ?? 0, now());
+			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
+			return cloneSummary(entry.summary);
+		}
 		if (
 			entry.summary.agentId === "antigravity" &&
 			entry.active.deferredStartupPromptText !== null &&
@@ -11372,6 +11617,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		userTurnKindOverride?: RuntimeTaskSessionUserTurnKind,
 		// hook 驱动时传入事件的捕获时刻（spool 晚送达时停止时刻按它记，见 SummaryWriteDomainEventTiming）。
 		domainEventTiming?: SummaryWriteDomainEventTiming & { hookEventDeliveryIdempotencyKey?: string },
+		// harness 明确报告本轮因错误结束时的错误类型原文（Claude 的 StopFailure）。
+		agentTurnFailureType?: string,
 	): RuntimeTaskSessionSummary | null {
 		assertNotHomeAgentSession(taskId);
 		const entry = this.entries.get(taskId);
@@ -11389,6 +11636,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (
 			recovery &&
 			recoveryRecord &&
+			agentTurnFailureType === undefined &&
 			isAutomaticAgentFailureContinuationActive(recoveryRecord) &&
 			reason !== "manual_review" &&
 			!MODAL_USER_DECISION_TURN_KINDS.has(userTurnKindOverride ?? null)
@@ -11449,11 +11697,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (
 			entry.active &&
 			reason === "hook" &&
-			userTurnKindOverride === undefined &&
-			canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission(
-				before,
-				Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now()),
-			)
+			(((userTurnKindOverride === undefined || agentTurnFailureType !== undefined) &&
+				canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission(
+					before,
+					Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now()),
+				)) ||
+				// 空闲自愈误判在先、本轮随后才因错误结束：先回到这一轮，再按错误交棒。
+				(agentTurnFailureType !== undefined && before.reviewReason === "idle_stall"))
 		) {
 			// 只在真实完成边沿补齐漏观测的一轮，经同一漏斗记录序号、交棒及待命；不广播中间 Agent 态，
 			// 也不把前置提交提升为 accepted。开始时刻取首次可信工作证据，而非猜测提交已被接受的时刻。
@@ -11468,9 +11718,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 				type: "hook.to_review",
 				reviewReason: reason,
 				userTurnKindOverride,
+				...(agentTurnFailureType !== undefined
+					? {
+							agentTurnFailure: {
+								failureType: agentTurnFailureType,
+								observedAtMs: Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now()),
+							},
+						}
+					: {}),
 			},
 			domainEventTiming,
 		);
+		// harness 已明说这一轮以错误结束：看板不续跑，旧版本留下、重启后恢复的续跑记录到此为止。在失败记录落定之后取消。
+		if (agentTurnFailureType !== undefined && recovery) {
+			recovery.cancel("agent_turn_failure_reported_by_harness");
+			summary = entry.summary;
+		}
 		const retention = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(summary);
 		const nativeIdentity = summary.agentNativeConversationSessionIdentity;
 		const stopObservedAtMs = Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now());
@@ -12077,11 +12340,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 				normalizedHookEventName === "userpromptsubmit" ||
 				normalizedHookEventName === "beforeagent" ||
 				normalizedHookEventName === "stop" ||
+				normalizedHookEventName === "stopfailure" ||
 				normalizedHookEventName === "afteragent"
 			) {
 				entry.active.inFlightHookToolCallCount = 0;
 				entry.active.hasLiveShellToolProcess = false;
-				if (normalizedHookEventName === "stop" || normalizedHookEventName === "afteragent") {
+				if (
+					normalizedHookEventName === "stop" ||
+					normalizedHookEventName === "stopfailure" ||
+					normalizedHookEventName === "afteragent"
+				) {
 					entry.active.activeHookSubagentCount = 0;
 				}
 				backgroundWorkSynced = this.syncActiveBackgroundWorkSummary(entry, false);
@@ -12328,6 +12596,50 @@ export class TerminalSessionManager implements TerminalSessionService {
 			...observation,
 			activityKind: "agent_output",
 		});
+	}
+
+	// 回退可复用较小的步号，旧分支的缓存水位和用量均不再适用。
+	invalidateContextAfterRewind(taskId: string, incarnation: string | null, nativeSessionId: string): void {
+		const entry = this.entries.get(taskId);
+		if (
+			!entry ||
+			(entry.summary.runtimeSessionIncarnationId ?? null) !== incarnation ||
+			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId !== nativeSessionId
+		)
+			return;
+		if (!entry.summary.contextUsage && !entry.summary.lastAgentConversationPromptCacheReferenceObservation) return;
+		this.emitSummary(
+			updateSummary(
+				entry,
+				{ contextUsage: undefined, lastAgentConversationPromptCacheReferenceObservation: null },
+				entry.summary.updatedAt,
+			),
+		);
+	}
+
+	recordContextUsage(
+		taskId: string,
+		incarnation: string | null,
+		nativeSessionId: string,
+		usage: RuntimeTaskSessionSummary["contextUsage"],
+	): void {
+		const entry = this.entries.get(taskId);
+		if (
+			!entry ||
+			(entry.summary.runtimeSessionIncarnationId ?? null) !== incarnation ||
+			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId !== nativeSessionId ||
+			(entry.summary.taskConversationSessionMetadata?.taskConversationSessionRole ?? "main") !== "main"
+		)
+			return;
+		const previous = entry.summary.contextUsage;
+		if (
+			previous?.usedTokens === usage?.usedTokens &&
+			previous?.windowTokens === usage?.windowTokens &&
+			previous?.recovery === usage?.recovery &&
+			previous?.source === usage?.source
+		)
+			return;
+		this.emitSummary(updateSummary(entry, { contextUsage: usage }, entry.summary.updatedAt));
 	}
 
 	// 原生转录基线与增量共用此入口，只更新缓存参考，不重放历史活动或改变回合。
@@ -14500,9 +14812,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			hasActiveBackgroundWorkEvidence(entry.summary.activeBackgroundWork)
 		)
 			return false;
-		const substantiveBaseline =
-			resolveLastEffectiveAgentConversationActivityObservation(entry.summary)?.observedAtMs ??
-			entry.summary.startedAt;
+		const substantiveBaseline = resolveIdleStallAutoReviewBaselineAtMs(entry.summary);
 		if (!substantiveBaseline || currentTime - substantiveBaseline <= IDLE_STALL_AUTO_REVIEW_THRESHOLD_MS) {
 			return false;
 		}
@@ -14558,8 +14868,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				})) ||
 			buildCodexNativeAgentTurnExecutionSemanticGuard(current.summary) !==
 				buildCodexNativeAgentTurnExecutionSemanticGuard(summaryBeforeRead) ||
-			(resolveLastEffectiveAgentConversationActivityObservation(current.summary)?.observedAtMs ??
-				current.summary.startedAt) !== substantiveBaseline
+			resolveIdleStallAutoReviewBaselineAtMs(current.summary) !== substantiveBaseline
 		) {
 			return false;
 		}
@@ -14861,12 +15170,17 @@ export class TerminalSessionManager implements TerminalSessionService {
 							requestForRestart.args,
 							requestForRestart.cwd,
 						);
-						if (requestForRestart.additionalAgentStartupArgumentsForThisRestart)
-							requestForRestart.additionalAgentStartupArgumentsForThisRestart =
-								removeAntigravityConversationSelectionAndPromptFromStartupArguments(
-									requestForRestart.additionalAgentStartupArgumentsForThisRestart,
-									requestForRestart.cwd,
-								);
+						if (requestForRestart.additionalAgentStartupArgumentsForThisRestart) {
+							try {
+								requestForRestart.additionalAgentStartupArgumentsForThisRestart =
+									removeAntigravityConversationSelectionPromptAndModeFromStartupArguments(
+										requestForRestart.additionalAgentStartupArgumentsForThisRestart,
+										requestForRestart.cwd,
+									);
+							} catch {
+								requestForRestart.additionalAgentStartupArgumentsForThisRestart = undefined;
+							}
+						}
 					}
 					if (requestForRestart.agentId === "codex") {
 						// 异常恢复接回当前原生对话；原始需求与 Plan 起步只属于首次启动。
@@ -15083,6 +15397,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			exitCode: null,
 			lastHookAt: null,
 			latestHookActivity: null,
+			// 现在的错误是没启动成功，不再是上一轮的触限等错误。
+			...(entry.summary.agentTurnFailureReportedByHarness ? { agentTurnFailureReportedByHarness: null } : {}),
 			latestTurnCheckpoint: null,
 			previousTurnCheckpoint: null,
 			restorationContinuationGuardState: "inactive",

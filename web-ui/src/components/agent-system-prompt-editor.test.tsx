@@ -119,10 +119,10 @@ describe("系统提示词编辑器", () => {
 		expect(editor.value).toBe("未保存的修改");
 
 		await renderEditor("codex");
-		expect(dialog.querySelector("select")?.value).toBe("claude");
+		expect(dialog.querySelector('[role="radio"][aria-checked="true"]')?.getAttribute("data-harness")).toBe("claude");
 		await click(container, "系统提示词");
 		expect(getDialog()).toBe(dialog);
-		expect(dialog.querySelector("select")?.value).toBe("codex");
+		expect(dialog.querySelector('[role="radio"][aria-checked="true"]')?.getAttribute("data-harness")).toBe("codex");
 		expect(readAgentSystemPromptEditor).toHaveBeenLastCalledWith(
 			null,
 			expect.objectContaining({ harness: "codex" }),
@@ -256,5 +256,37 @@ describe("系统提示词编辑器", () => {
 		expect(sideSessionTrigger?.disabled).toBe(true);
 		await act(async () => sideSessionTrigger?.click());
 		expect(document.querySelector("[data-non-modal-floating-form-window]")).toBeNull();
+	});
+
+	it("supports roving tabindex and arrow-key navigation in the harness radiogroup", async () => {
+		await renderEditor("claude", false);
+		await click(container, "系统提示词");
+		const dialog = getDialog();
+		const radios = [...dialog.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];
+		expect(radios.length).toBeGreaterThanOrEqual(3);
+		expect(radios[0]?.getAttribute("tabindex")).toBe("0");
+		expect(radios[1]?.getAttribute("tabindex")).toBe("-1");
+
+		await act(async () => {
+			radios[0]?.focus();
+			radios[0]?.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowRight" }));
+		});
+		expect(radios[1]?.getAttribute("aria-checked")).toBe("true");
+		expect(radios[1]?.getAttribute("tabindex")).toBe("0");
+		expect(radios[0]?.getAttribute("tabindex")).toBe("-1");
+		expect(document.activeElement).toBe(radios[1]);
+
+		await act(async () => {
+			radios[1]?.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "End" }));
+		});
+		const lastRadio = radios[radios.length - 1];
+		expect(lastRadio?.getAttribute("aria-checked")).toBe("true");
+		expect(document.activeElement).toBe(lastRadio);
+
+		await act(async () => {
+			lastRadio?.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" }));
+		});
+		expect(radios[0]?.getAttribute("aria-checked")).toBe("true");
+		expect(document.activeElement).toBe(radios[0]);
 	});
 });

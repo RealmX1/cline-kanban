@@ -5,6 +5,9 @@ import {
 	resolveHarnessSpecificControlKeyDefinition,
 	TERMINAL_ALT_M_SEQUENCE,
 	TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID,
+	TERMINAL_DOUBLE_ESCAPE_INTER_PRESS_DELAY_MS,
+	TERMINAL_ESCAPE_SEQUENCE,
+	TERMINAL_LONG_PRESS_SECONDARY_ACTION_DELAY_MS,
 	TERMINAL_VIRTUAL_KEY_BAR_ACTION_KEY_IDS,
 	TERMINAL_VIRTUAL_KEY_BAR_DIRECTIONAL_CLUSTER_ROWS,
 	TERMINAL_VIRTUAL_KEY_BAR_SUBMIT_KEY_ID,
@@ -22,7 +25,7 @@ describe("terminal control key sequences", () => {
 
 		expect(sequencesById).toEqual({
 			interrupt_and_clear_input_line: "\u0003",
-			rewind_double_escape: "\u001b\u001b",
+			escape: "\u001b",
 			arrow_up: "\u001b[A",
 			arrow_down: "\u001b[B",
 			arrow_left: "\u001b[D",
@@ -31,6 +34,26 @@ describe("terminal control key sequences", () => {
 			tab: "\t",
 			back_tab: "\u001b[Z",
 		});
+	});
+
+	it("defines Escape as short-press single ESC and long-press 100ms double ESC, mutually exclusive with auto-repeat", () => {
+		const escapeDef = TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID.escape;
+		expect(escapeDef.label).toBe("Esc");
+		expect(escapeDef.secondaryLongPressHint).toBe("2×");
+		expect(escapeDef.inputSequences).toEqual([TERMINAL_ESCAPE_SEQUENCE]);
+		expect(escapeDef.longPressAction).toEqual({
+			id: "rewind_double_escape",
+			inputSequences: [TERMINAL_ESCAPE_SEQUENCE, TERMINAL_ESCAPE_SEQUENCE],
+			interSequenceDelayMs: TERMINAL_DOUBLE_ESCAPE_INTER_PRESS_DELAY_MS,
+		});
+		expect(TERMINAL_LONG_PRESS_SECONDARY_ACTION_DELAY_MS).toBe(400);
+
+		for (const definition of Object.values(TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID)) {
+			expect(
+				!(definition.supportsAutoRepeatOnLongPress && definition.longPressAction),
+				`${definition.id} must not enable both auto-repeat and longPressAction`,
+			).toBe(true);
+		}
 	});
 
 	it("uses CSI cursor keys rather than the application-cursor-key form", () => {

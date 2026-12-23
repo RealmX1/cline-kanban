@@ -9,6 +9,8 @@
 // 前一条命令失败不影响后一条（链上吞掉失败，只把它交给原调用方）。
 
 export interface TaskCardActionPerTaskCommandSerializer {
+	// 后台对账可以让出忙卡，队尾永远正常落定。读取后同步排入其余卡，避免插队。
+	pendingForTask?(workspaceId: string, taskId: string): Promise<void> | undefined;
 	// 多张卡（永久删除整列 / 多选）时同时排进每张卡的队列：等它们各自之前的命令都落定才开始，
 	// 期间这些卡上新到的命令排在它后面。
 	runTaskCardActionCommandSeriallyForTaskCards<TResult>(
@@ -27,6 +29,8 @@ export function createTaskCardActionPerTaskCommandSerializer(): TaskCardActionPe
 	// 每张卡队尾那条命令「落定」的 promise（永不 reject）。队空时删键，Map 不随卡片数无限增长。
 	const settledTailOfQueuedCommandsBySerializationKey = new Map<string, Promise<void>>();
 	return {
+		pendingForTask: (workspaceId, taskId) =>
+			settledTailOfQueuedCommandsBySerializationKey.get(buildPerTaskCommandSerializationKey(workspaceId, taskId)),
 		runTaskCardActionCommandSeriallyForTaskCards: (workspaceId, taskIds, taskCardActionCommand) => {
 			const serializationKeys = [...new Set(taskIds)].map((taskId) =>
 				buildPerTaskCommandSerializationKey(workspaceId, taskId),
@@ -36,21 +40,18 @@ export function createTaskCardActionPerTaskCommandSerializer(): TaskCardActionPe
 					settledTailOfQueuedCommandsBySerializationKey.get(serializationKey) ?? Promise.resolve(),
 			);
 			const commandRun = Promise.all(previousSettledTails).then(taskCardActionCommand);
-			const settledTailOfThisCommand = commandRun.then(
-				() => undefined,
-				() => undefined,
-			);
-			// 同步登记：两条几乎同时到达的命令也有确定的先后，不会都看到「队空」。
-			for (const serializationKey of serializationKeys) {
-				settledTailOfQueuedCommandsBySerializationKey.set(serializationKey, settledTailOfThisCommand);
-			}
-			void settledTailOfThisCommand.then(() => {
+			// 在 commandRun 的第一批反应中清理，保证调用方 await 返回后不会把刚完成的命令误读为忙。
+			function release() {
 				for (const serializationKey of serializationKeys) {
 					if (settledTailOfQueuedCommandsBySerializationKey.get(serializationKey) === settledTailOfThisCommand) {
 						settledTailOfQueuedCommandsBySerializationKey.delete(serializationKey);
 					}
 				}
-			});
+			}
+			const settledTailOfThisCommand = commandRun.then(release, release);
+			// 同步登记：并发命令能看到确定的队尾，失败只传给原调用方。
+			for (const key of serializationKeys)
+				settledTailOfQueuedCommandsBySerializationKey.set(key, settledTailOfThisCommand);
 			return commandRun;
 		},
 	};

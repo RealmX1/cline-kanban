@@ -21,6 +21,7 @@ const forkResponseSchema = z.object({ thread: z.object({ id: z.string(), path: z
 export type CodexNativeConversationTurn = z.infer<typeof nativeTurnSchema>;
 export interface CodexAppServerRequestPort {
 	verifiedStandaloneToolOutput?: boolean;
+	serverVersion?: string;
 	request: (method: string, parameters: Record<string, unknown>) => Promise<unknown>;
 }
 export interface RestoredCodexConversationIdentity {

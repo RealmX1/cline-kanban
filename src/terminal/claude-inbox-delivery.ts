@@ -1,58 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
 	parseTranscriptJsonRecord,
 	readBoundedJsonLines,
 	readTranscriptRecord,
 } from "../agent-session-history/bounded-agent-transcript-reader";
-import type { RuntimeAgentNativeConversationSessionIdentity } from "../core/api-contract";
 import type { CodexNativePromptDeliveryLedgerBinding } from "../core/codex-native-prompt-delivery-journal";
 import {
 	findTaskMessageInjectionRecord,
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
 
-// 在人工队列、写入阶段和跨重启确认通过端到端验证前，不为生产会话启用此通道。
-export const CLAUDE_INBOX_DELIVERY_ENABLED = false;
+import { type Inbox, localSocket, socketIdentity } from "./claude-inbox-observation";
 
-type Inbox = NonNullable<RuntimeAgentNativeConversationSessionIdentity["claudeInbox"]>;
-
-function localSocket(pid: number) {
-	return join(process.env.CLAUDE_CODE_TMPDIR || "/tmp", "cc-socks", `${String(pid)}.sock`);
-}
-
-function socketIdentity(path: string) {
-	try {
-		const dir = lstatSync(dirname(path));
-		const file = lstatSync(path);
-		if (
-			!dir.isDirectory() ||
-			dir.uid !== process.getuid?.() ||
-			(dir.mode & 0o077) !== 0 ||
-			!file.isSocket() ||
-			file.uid !== dir.uid
-		)
-			return null;
-		return [file.dev, file.ino, file.birthtimeMs].join(":");
-	} catch {
-		return null;
-	}
-}
-
-// 仅由 SessionStart 采集，传递给本代 PTY。运行时按自己的临时目录重建路径，不接受任意路径。
-export function observeClaudeInboxFromHook(): Inbox | undefined {
-	const path = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
-	const incarnation = process.env.KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID;
-	if (!path || !incarnation) return;
-	const pid = Number(basename(path, ".sock"));
-	if (!Number.isSafeInteger(pid) || pid <= 0 || path !== localSocket(pid)) return;
-	const fileIdentity = socketIdentity(path);
-	if (fileIdentity) return { pid, incarnation, fileIdentity };
-}
+export { CLAUDE_INBOX_DELIVERY_ENABLED, observeClaudeInboxFromHook } from "./claude-inbox-observation";
 
 // 2.1.353 空闲消息为 peer user，工作中则为 peer queued_command。预览、enqueue 或同文真人输入均非证明。
 export function matchClaudeInboxAcceptance(

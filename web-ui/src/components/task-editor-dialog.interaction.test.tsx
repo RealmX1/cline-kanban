@@ -494,10 +494,10 @@ describe("TaskEditorDialog interactions", () => {
 		expect(document.querySelector('[role="alertdialog"]')).toBeNull();
 		expect(props.onAgentIdChange).toHaveBeenCalledWith(undefined);
 		await show("unknown");
-		expect(summary()).toBe("默认 · 未知");
+		expect(summary()).toBe("跟随默认 · 未知");
 		expect(findButtonByText("核对不兼容设置")).toBeUndefined();
 		await show("online");
-		expect(summary()).toBe("默认 · Claude");
+		expect(summary()).toBe("跟随默认 · Claude");
 		expect(findButtonByText("核对不兼容设置")).toBeDefined();
 		await show("online", "codex");
 		await act(async () => findButtonByText("跟随默认 · Claude")!.click());

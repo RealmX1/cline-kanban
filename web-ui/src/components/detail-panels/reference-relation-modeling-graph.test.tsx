@@ -82,7 +82,37 @@ it("图保留新关系方向、无向连接线与范围重叠语义", async () =
 	expect(graphObservation.latestEdges[1]?.label).toContain("Trajectory 诊断");
 	expect(graphObservation.latestEdges[2]?.markerEnd).toBeUndefined();
 	expect(graphObservation.latestEdges[2]?.label).toContain("无方向");
+	expect(graphObservation.latestEdges[2]?.style?.strokeDasharray).toBeUndefined();
 	expect(graphObservation.latestEdges[3]?.label).toContain("工作范围重叠");
+});
+
+it("选中二跳节点时整条从根出发的最短路径高亮，无关分支降权", async () => {
+	const preview = createPreview();
+	preview.relations.push({
+		relationId: "root-to-side",
+		subjectKey: "root-task",
+		anchorKey: "side-task",
+		relationKind: "reference_is_generally_related_with",
+		relationPresentationState: "saved",
+		assertedRelation: null,
+	});
+	graphObservation.width = 900;
+	graphObservation.height = 400;
+	await act(async () =>
+		root.render(
+			<ReferenceRelationModelingGraph
+				preview={preview}
+				rootTitle="本 Task"
+				selectedWorkUnitKey="last-task"
+				viewportResetKey="root"
+				onSelectWorkUnit={vi.fn()}
+			/>,
+		),
+	);
+	const byId = new Map(graphObservation.latestEdges.map((edge) => [edge.id, edge]));
+	expect(byId.get("root-to-middle")?.style?.opacity).toBe(1);
+	expect(byId.get("middle-to-last")?.style?.opacity).toBe(1);
+	expect(byId.get("root-to-side")?.style?.opacity).toBe(0.2);
 });
 
 function createPreview(rootWorkUnitKey = "root-task"): RelationModelingPreviewResponse {

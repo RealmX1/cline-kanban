@@ -122,7 +122,8 @@ describe("TaskResourceUsageDetailPanel", () => {
 			]),
 		);
 
-		expect(container.textContent).toContain("资源占用 · 6 个进程 · RSS 上界 684M · CPU 12% · 残留 1 个");
+		expect(container.textContent).toContain("资源占用 · 6 个进程 · RSS 上界 684M · CPU 12%");
+		expect(container.querySelector('[title="残留进程 1 个"]')?.textContent).toBe("，残留进程 1 个");
 		expect(container.textContent).not.toContain("MCP server");
 
 		act(() => container.querySelector<HTMLButtonElement>('button[aria-label="展开资源占用明细"]')?.click());
@@ -166,5 +167,34 @@ describe("TaskResourceUsageDetailPanel", () => {
 			"模型 token（2 个会话累计）：输入 1k · 缓存写 350k · 缓存读 12.4M · 输出 48k",
 		);
 		expect(container.textContent).toContain("worktree 磁盘（不含软链的依赖，最近一次测量）：2.0G");
+	});
+
+	it("exposes survived process count in toolbar_popover aria-label, title, and alert icon", () => {
+		act(() => root.render(<TaskResourceUsageDetailPanel taskCardId="ab12c" presentation="toolbar_popover" />));
+		act(() =>
+			replaceTaskResourceUsageSnapshots([
+				{
+					workspaceId: "repo",
+					attributedTaskCardId: "ab12c",
+					sampledAtEpochMs: 1,
+					attributedProcessCount: 3,
+					residentSetSizeKibibytesSumUpperBound: 204_800,
+					cpuPercentOfOneCoreOverLastSampleInterval: null,
+					survivedSessionRootExitProcessCount: 2,
+					survivedSessionRootExitResidentSetSizeKibibytesSum: 51_200,
+					agentHarnessRootPhysicalFootprintBytes: null,
+					processCountByProcessClassification: { agent_harness_root_process: 3 },
+					residentSetSizeKibibytesSumUpperBoundByProcessClassification: { agent_harness_root_process: 204_800 },
+					mcpServerInstances: [],
+					modelTokenUsageAcrossTaskSessions: null,
+					latestWorktreeDiskUsageBytes: null,
+				},
+			]),
+		);
+
+		const trigger = container.querySelector<HTMLButtonElement>("button");
+		expect(trigger?.getAttribute("aria-label")).toBe("展开资源占用明细，含残留进程 2 个");
+		expect(trigger?.getAttribute("title")).toContain("含残留进程 2 个");
+		expect(trigger?.querySelector("svg.lucide-triangle-alert")).not.toBeNull();
 	});
 });

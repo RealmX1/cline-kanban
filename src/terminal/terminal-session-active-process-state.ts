@@ -194,6 +194,10 @@ export interface ActiveProcessState {
 		seededConversationPurpose?: "initialization" | "fork";
 		seededStartInPlanMode?: boolean;
 		seededStartupPromptDispatched?: boolean;
+		// 本代进程是否以 Plan Mode 启动（用于识别不支持 cycle_mode 的旧版 agy 启动期误报 mode=default）。
+		launchedInPlanMode?: boolean;
+		// 本代进程是否已收到过非 default 的显式 cycle_mode 信号（确认运行中的 agy 支持 cycle_mode 上报）。
+		observedExplicitCycleModeSignal?: boolean;
 	};
 	// 「kanban 分配 id 的全新开局，首轮有没有落进 cursor 的 chat store」看门狗（只有 Cursor 会创建）。
 	// 由卡顿扫描每轮推进，对话建立后置 null；PTY 退出时若仍未建立，就把会话标成「从未建立对话」。

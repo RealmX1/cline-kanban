@@ -98,6 +98,46 @@ describe("任务页长消息输入栏", () => {
 		expect(send).toHaveBeenCalledExactlyOnceWith(expect.anything(), "after_agent_turn");
 	});
 
+	it("拖动结束时面板隐藏、反向取整或没有移动均保留放大前的高度", async () => {
+		await render(
+			<TaskMessageComposer
+				target={createTarget()}
+				isAgentTurnRunning
+				terminalOverlay={{ isExpanded: true, onExpandedChange: vi.fn() }}
+			/>,
+		);
+		const handle = container.querySelector<HTMLElement>('[role="separator"]')!;
+		const row = handle.nextElementSibling!;
+		let height = 96;
+		vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 320, height));
+		const drag = async (delta: number, endHeight: number) => {
+			await act(async () => {
+				handle.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientY: 200 }));
+			});
+			height = endHeight;
+			await act(async () => {
+				window.dispatchEvent(new MouseEvent("mouseup", { clientY: 200 - delta }));
+			});
+		};
+		await drag(16, 112);
+		expect(handle.getAttribute("aria-valuenow")).toBe("112");
+		await act(async () => findButton("放大输入区")!.click());
+		for (const [delta, endHeight] of [
+			[8, 0],
+			[8, 199],
+			[0, 201],
+		] as const) {
+			height = 200;
+			await drag(delta, endHeight);
+			expect(findButton("缩小输入区")).toBeDefined();
+		}
+		await act(async () => findButton("缩小输入区")!.click());
+		expect(handle.getAttribute("aria-valuenow")).toBe("112");
+		await act(async () => {
+			handle.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Home" }));
+		});
+	});
+
 	it("行内入口默认收起；写过的内容收起后仍能看到；Esc 只收起输入栏", async () => {
 		const target = createTarget();
 		await render(<TaskMessageComposer target={target} isAgentTurnRunning={false} />);
@@ -233,9 +273,11 @@ describe("任务页长消息输入栏", () => {
 			</>
 		);
 		await render(badges);
-		expect(container.textContent).toBe("");
+		expect(container.querySelector("[data-task-message-draft-indicator]")).toBeNull();
 		await act(async () => taskMessageDraftSession.setText(target, target.taskTitle, "没发的话"));
-		expect(container.textContent).toBe("草稿");
+		expect(
+			container.querySelector('[data-task-message-draft-indicator="unsent_text"]')?.getAttribute("aria-label"),
+		).toBe("草稿");
 	});
 
 	it("找回菜单列出没发的草稿和刚建的任务，点一行打开那张卡", async () => {

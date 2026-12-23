@@ -15,14 +15,15 @@
 // 而 CSI 是不依赖终端模式的那一种。
 
 /**
- * Ctrl+C。移动端只靠这一个键覆盖两种诉求，因此不再单独提供「按一次 ESC」按钮：
- * 有回合在生成时它打断该回合；没有回合在跑时它清除当前输入行。
+ * Ctrl+C：有回合在生成时打断该回合；没有回合在跑时清除当前输入行。
  */
 export const TERMINAL_INTERRUPT_AND_CLEAR_INPUT_LINE_SEQUENCE = "\u0003";
 
 /** 单次 ESC。双 ESC 必须分两次投递，避免 TUI 将同批两个字节解析为一个事件。 */
 export const TERMINAL_ESCAPE_SEQUENCE = "\u001b";
 export const TERMINAL_DOUBLE_ESCAPE_INTER_PRESS_DELAY_MS = 100;
+/** 双态键帽触发长按第二动作的阈值（与方向键连发起步延迟 400ms 保持手感一致）。 */
+export const TERMINAL_LONG_PRESS_SECONDARY_ACTION_DELAY_MS = 400;
 
 export const TERMINAL_ARROW_UP_SEQUENCE = "\u001b[A";
 export const TERMINAL_ARROW_DOWN_SEQUENCE = "\u001b[B";
@@ -42,7 +43,7 @@ export const TERMINAL_ALT_M_SEQUENCE = "\u001bm";
 
 export type TerminalControlKeyId =
 	| "interrupt_and_clear_input_line"
-	| "rewind_double_escape"
+	| "escape"
 	| "arrow_up"
 	| "arrow_down"
 	| "arrow_left"
@@ -53,22 +54,37 @@ export type TerminalControlKeyId =
 
 /**
  * 跨 harness 键位不同、且用途单一高频的语义动作。
- * 多用途物理键（Ctrl+C / Esc Esc / Tab / ⇧Tab / 方向键 / Enter）保留键名；
+ * 多用途物理键（Ctrl+C / Esc / Tab / ⇧Tab / 方向键 / Enter）保留键名；
  * 跨 harness 差异化的单一高频动作按用途呈现，并按 `agentId` 映射到对应 harness 的真实控制序列。
  */
 export type TerminalSemanticControlActionId = "steer_immediately";
 
-export type TerminalControlKeyDefinitionId = TerminalControlKeyId | TerminalSemanticControlActionId;
+export type TerminalLongPressControlActionId = "rewind_double_escape";
+
+export type TerminalControlKeyDefinitionId =
+	| TerminalControlKeyId
+	| TerminalSemanticControlActionId
+	| TerminalLongPressControlActionId;
+
+export interface TerminalControlKeyLongPressAction {
+	id: TerminalLongPressControlActionId;
+	inputSequences: readonly string[];
+	interSequenceDelayMs?: number;
+}
 
 export interface TerminalControlKeyDefinition {
 	id: TerminalControlKeyDefinitionId;
 	/** 按钮上的可见文字。方向键用箭头字形，通用物理键用短键名，跨 harness 单一高频动作按用途命名。 */
 	label: string;
+	/** 键帽上的极小长按次要提示（如 "2×"），供无 hover 的触屏识别长按第二动作。 */
+	secondaryLongPressHint?: string;
 	/** 无障碍标签：说清这个键对 agent 做什么，触摸端没有 hover tooltip 可依赖。 */
 	accessibleDescription: string;
 	/** 每一步是一次独立按键，不能拼接后一次投递。 */
 	inputSequences: readonly string[];
 	interSequenceDelayMs?: number;
+	/** 长按触发的独立控制序列（与 supportsAutoRepeatOnLongPress 严格互斥）。 */
+	longPressAction?: TerminalControlKeyLongPressAction;
 	/**
 	 * 误触代价是否明显高于其余键（当前只有 Ctrl+C：它会打断正在生成的回合）。
 	 * 用于让键帽换用告警配色，在密排的按键簇里拉开视觉距离。
@@ -93,12 +109,17 @@ export const TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID: Record<TerminalControlKeyId
 		isDestructive: true,
 		supportsAutoRepeatOnLongPress: false,
 	},
-	rewind_double_escape: {
-		id: "rewind_double_escape",
-		label: "Esc Esc",
-		accessibleDescription: "Open the rewind history view (double escape)",
-		inputSequences: [TERMINAL_ESCAPE_SEQUENCE, TERMINAL_ESCAPE_SEQUENCE],
-		interSequenceDelayMs: TERMINAL_DOUBLE_ESCAPE_INTER_PRESS_DELAY_MS,
+	escape: {
+		id: "escape",
+		label: "Esc",
+		secondaryLongPressHint: "2×",
+		accessibleDescription: "Send Escape; hold for double Escape (open rewind history)",
+		inputSequences: [TERMINAL_ESCAPE_SEQUENCE],
+		longPressAction: {
+			id: "rewind_double_escape",
+			inputSequences: [TERMINAL_ESCAPE_SEQUENCE, TERMINAL_ESCAPE_SEQUENCE],
+			interSequenceDelayMs: TERMINAL_DOUBLE_ESCAPE_INTER_PRESS_DELAY_MS,
+		},
 		isDestructive: false,
 		supportsAutoRepeatOnLongPress: false,
 	},
@@ -178,7 +199,7 @@ export const TERMINAL_VIRTUAL_KEY_BAR_DIRECTIONAL_CLUSTER_ROWS: readonly (readon
 /** 动作键，排成 2×2 与方向键簇等高，占住按键条的另一半宽度。 */
 export const TERMINAL_VIRTUAL_KEY_BAR_ACTION_KEY_IDS: readonly TerminalControlKeyId[] = [
 	"interrupt_and_clear_input_line",
-	"rewind_double_escape",
+	"escape",
 	"tab",
 	"back_tab",
 ];

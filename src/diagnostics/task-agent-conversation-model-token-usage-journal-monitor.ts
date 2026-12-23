@@ -31,7 +31,8 @@ const FIRST_SEEN_TRANSCRIPT_MAXIMUM_AGE_MS = 24 * 60 * 60_000;
 
 export interface TaskAgentConversationModelTokenUsageJournalMonitorDependencies {
 	listSessionSummariesWithWorkspace: () => Array<{ workspaceId: string; summary: RuntimeTaskSessionSummary }>;
-	reader?: AgentConversationModelTokenUsageIncrementalReader;
+	reader?: Omit<AgentConversationModelTokenUsageIncrementalReader, "readClaudeTranscriptBundleSignature"> &
+		Partial<Pick<AgentConversationModelTokenUsageIncrementalReader, "readClaudeTranscriptBundleSignature">>;
 	onCodexRateLimitsObserved?: (observation: CodexRolloutRateLimitsObservation) => void;
 	now?: () => number;
 	appendJournalEvent?: (channel: DiagnosticEventJournalChannel, payload: DiagnosticEventJournalPayload) => void;
@@ -87,10 +88,13 @@ export function createTaskAgentConversationModelTokenUsageJournalMonitor(
 					continue;
 				}
 				handledTranscriptPaths.add(transcriptReadCacheKey);
-				const signature = await reader.readTranscriptFileSignature(
-					transcriptPath,
-					identity.sourceAgentId === "codex" ? identity.nativeSessionId : undefined,
-				);
+				const signature =
+					identity.sourceAgentId === "claude" && reader.readClaudeTranscriptBundleSignature
+						? await reader.readClaudeTranscriptBundleSignature(transcriptPath)
+						: await reader.readTranscriptFileSignature(
+								transcriptPath,
+								identity.sourceAgentId === "codex" ? identity.nativeSessionId : undefined,
+							);
 				const lastRecordedSignature = lastRecordedSignatureByTranscriptPath.get(transcriptReadCacheKey);
 				if (signature === null || signature === lastRecordedSignature) {
 					continue;

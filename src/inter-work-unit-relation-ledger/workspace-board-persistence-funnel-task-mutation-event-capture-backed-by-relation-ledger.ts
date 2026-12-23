@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-
 import packageJson from "../../package.json" with { type: "json" };
 import {
 	type RuntimeAgentNativeConversationSessionIdentity,
@@ -15,6 +14,7 @@ import type {
 } from "../core/inter-work-unit-relation-ledger-event-contract";
 import { kanbanBoardCardWorkUnitQualifiedReferenceSchema } from "../core/inter-work-unit-relation-ledger-event-contract";
 import { resolveSessionFacets } from "../core/session-activity";
+import { SESSION_COLUMN_AUTOFLOW_COMPONENT } from "../core/session-column-autoflow";
 import { createShortTaskId } from "../core/task-id";
 import type {
 	TaskMutationIntentWithResolvedActor,
@@ -372,11 +372,15 @@ export function createWorkspaceBoardPersistenceFunnelTaskMutationEventCaptureBac
 				event.recordCaptureChannel === "live_runtime_capture" &&
 				event.eventPayload.taskMutationOccurrenceCaptureMode === "captured_within_runtime_persistence_funnel" &&
 				event.eventKind === "task_card_moved_between_non_trash_board_columns" &&
-				event.eventPayload.fromBoardColumnId === "in_progress" &&
+				(event.eventPayload.fromBoardColumnId === "in_progress" ||
+					event.eventPayload.fromBoardColumnId === "backlog") &&
 				event.eventPayload.toBoardColumnId === "review" &&
 				event.occurredAt >= Math.max(readInput.stoppedAtMs, readInput.taskCardUpdatedAtMs) &&
-				event.actor.kanbanActorKind === "kanban_web_ui_client_side_automation_with_verified_page_load_nonce" &&
-				event.actor.boardMutationInitiator === "web_ui_client_automation_session_facet_driven_column_autoflow"
+				((event.actor.kanbanActorKind === "kanban_web_ui_client_side_automation_with_verified_page_load_nonce" &&
+					event.actor.boardMutationInitiator ===
+						"web_ui_client_automation_session_facet_driven_column_autoflow") ||
+					(event.actor.kanbanActorKind === "kanban_runtime_system_component" &&
+						event.actor.kanbanRuntimeSystemComponentName === SESSION_COLUMN_AUTOFLOW_COMPONENT))
 			);
 		},
 		async reconcileLedgerWithPersistedBoardWithinBoardLock(reconcileInput) {

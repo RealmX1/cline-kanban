@@ -225,14 +225,14 @@ describe("TaskCardBody 的视觉密度", () => {
 			const committedCell = host.querySelector('[data-task-card-summary-cell="committed_diff"]');
 			expect(host.querySelectorAll("[data-task-card-summary-cell]")).toHaveLength(6);
 			expect(dirtyCell?.textContent).toBe(dirty ? "(3 files +12 -4)" : "");
-			expect(committedCell?.textContent).toBe(committed ? "已提交 +10 −10" : "");
+			expect(committedCell?.textContent).toBe(committed ? "+10 −10" : "");
 		}
 	});
 
 	it("未知已提交统计继续显示为不可用，不当作零值隐藏", () => {
 		workspaceSnapshotMock.mockReturnValue({ path: "/isolated/task-1", changedFiles: 0, additions: 0, deletions: 0 });
 		const host = renderWithDensity("compact_row_in_focus_view_left_column");
-		expect(host.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toBe("已提交 —");
+		expect(host.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toBe("—");
 	});
 
 	it.each(["standard_bordered_task_card", "compact_row_in_focus_view_left_column"] as const)(
@@ -254,9 +254,7 @@ describe("TaskCardBody 的视觉密度", () => {
 			});
 			const host = renderWithDensity(visualDensity);
 			expect(host.querySelector('[data-task-card-summary-cell="dirty"]')?.textContent).toBe("(3 files +12K -1.2K)");
-			expect(host.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toBe(
-				"已提交 +1.0K −10K",
-			);
+			expect(host.querySelector('[data-task-card-summary-cell="committed_diff"]')?.textContent).toBe("+1.0K −10K");
 		},
 	);
 
@@ -277,7 +275,7 @@ describe("TaskCardBody 的视觉密度", () => {
 		});
 		for (const density of ["standard_bordered_task_card", "compact_row_in_focus_view_left_column"] as const) {
 			const host = renderWithDensity(density, "trash");
-			expect(host.querySelector("[data-task-directory]")?.textContent).toContain("已提交 +123 −45");
+			expect(host.querySelector("[data-task-directory]")?.textContent).toContain("+123 −45");
 			expect(host.querySelector("[data-task-directory]")?.textContent).not.toContain("0 files");
 		}
 	});

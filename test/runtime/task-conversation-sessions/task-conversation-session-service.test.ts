@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { removeReadOnlyProgressiveContextBundleDirectory } from "../../../src/agent-session-history/session-progressive-context-bundle";
 import {
 	type RuntimeBoardCard,
 	type RuntimeBoardData,
@@ -436,6 +437,119 @@ describe("侧会话启动后的撤销与并发恢复", () => {
 });
 
 describe("Agent 侧会话创建与回报", () => {
+	it("主会话尚无转录路径时，预览与创建分别提供对应入口的重试提示", async () => {
+		const f = await fixture();
+		const input = request({ contextSource: "extracted_from_main" });
+		expect((await f.service.preview(scope, input, human)).error).toContain("全新上下文");
+		expect((await f.service.create(scope, input, actor(f.state.sessions["host-task"]))).error).toContain(
+			"--context-source fresh",
+		);
+		expect(f.startSession).not.toHaveBeenCalled();
+	});
+	it.each(["by_the_way", "task_collaborator"] as const)(
+		"%s 从 Claude 压缩后的主会话提取到 Codex，空转录不启动且补齐历史后能重试",
+		async (sessionRole) => {
+			const f = await fixture();
+			const home = f.dependencies.storageRootDirectoryPath;
+			if (!home) throw new Error("缺少测试目录");
+			const transcriptPath = join(home, "claude.jsonl");
+			const sessionId = "claude-main";
+			f.state.sessions["host-task"] = summary("host-task", {
+				agentId: "claude",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "claude",
+					nativeSessionId: sessionId,
+					transcriptPath,
+					observedAt: 1,
+				},
+			});
+			const input = request({
+				sessionRole,
+				agentId: "codex",
+				contextSource: "extracted_from_main",
+				contextSourceTaskConversationSessionId: "host-task",
+			});
+			const tail = [
+				{
+					type: "system",
+					subtype: "compact_boundary",
+					uuid: "boundary",
+					parentUuid: null,
+					logicalParentUuid: sessionRole === "by_the_way" ? "u" : "missing",
+					compactMetadata: { preservedSegment: { headUuid: "u", tailUuid: "u", anchorUuid: "summary" } },
+				},
+				{
+					type: "user",
+					uuid: "summary",
+					parentUuid: "boundary",
+					isCompactSummary: true,
+					message: { role: "user", content: "系统摘要不能当成用户指令" },
+				},
+				{ type: "attachment", uuid: "attachment", parentUuid: "summary" },
+			];
+			const write = (records: object[]) =>
+				writeFile(transcriptPath, records.map((r) => JSON.stringify({ sessionId, ...r })).join("\n"));
+			vi.stubEnv("HOME", home);
+			try {
+				await write([]);
+				expect((await f.service.create(scope, input, human)).error).toContain("全新上下文");
+				await write(tail);
+				const empty = await f.service.create(scope, input, human);
+				expect(empty).toMatchObject({ ok: false, creation: null, error: expect.stringContaining("全新上下文") });
+				expect(f.startSession).not.toHaveBeenCalled();
+				expect((await f.service.list(scope, "host-task")).creations).toHaveLength(0);
+				await write(tail.map((record) => ({ ...record, isSidechain: true })));
+				expect((await f.service.create(scope, input, actor(f.state.sessions["host-task"]))).error).toContain(
+					"--context-source fresh",
+				);
+				await write([
+					{
+						type: "user",
+						uuid: "u",
+						parentUuid: null,
+						message: { role: "user", content: "请核对侧会话的启动设置" },
+					},
+					...tail,
+				]);
+				const created = await f.service.create(scope, input, human);
+				expect(created.creation?.status).toBe("started");
+				expect(f.startSession).toHaveBeenCalledTimes(1);
+				const metadata = f.startSession.mock.calls[0]?.[1].taskConversationSessionMetadata;
+				expect(metadata?.contextSourceSelectionAtCreation).toBe("extracted_from_main");
+				const directory = metadata?.extractedContextBundleDirectoryPath;
+				if (!directory) throw new Error("缺少关键上下文包");
+				const condensed = await readFile(join(directory, "00-condensed-context.md"), "utf8");
+				expect(condensed).toContain("请核对侧会话的启动设置");
+				expect(condensed).not.toContain("系统摘要不能当成用户指令");
+
+				// 模拟建包前崩溃留下的预留记录，重启后来源仅剩压缩摘要。
+				const store = createTaskConversationSessionOperationStore(home);
+				await store.update(scope, (state) => {
+					const record = state.creations[0];
+					const meta = record?.launchRequest.taskConversationSessionMetadata;
+					if (!record || !meta) throw new Error("缺少创建记录");
+					record.progress.status = "reserved";
+					record.processLaunchMayHaveStarted = false;
+					record.launchOwnerRuntimeProcessInstanceId = null;
+					delete meta.extractedContextBundleDirectoryPath;
+				});
+				delete f.state.sessions[created.creation?.taskConversationSessionId ?? ""];
+				await write(tail);
+				await createTaskConversationSessionService(f.dependencies).reconcile(scope);
+				expect((await store.read(scope)).creations[0]?.progress).toMatchObject({
+					status: "failed",
+					notice: expect.stringContaining("全新上下文"),
+				});
+				expect(f.startSession).toHaveBeenCalledTimes(1);
+			} finally {
+				vi.unstubAllEnvs();
+				const directory =
+					f.startSession.mock.calls[0]?.[1].taskConversationSessionMetadata?.extractedContextBundleDirectoryPath;
+				if (directory) await removeReadOnlyProgressiveContextBundleDirectory(directory);
+			}
+		},
+	);
+
 	it("核对任务归属后明确拒绝从旧 Cline 会话 fork，不启动其他进程", async () => {
 		const f = await fixture();
 		f.state.sessions["host-task"] = summary("host-task", {

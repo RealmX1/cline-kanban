@@ -12,7 +12,7 @@ import {
 	getAgentSessionTransportLabel,
 	getOppositeAgentSessionTransport,
 } from "@runtime-agent-session-transport-selection";
-import { ArrowLeftRight } from "lucide-react";
+import { MessageSquare, Terminal } from "lucide-react";
 import { type ReactElement, useState } from "react";
 import { showAppToast } from "@/components/app-toaster";
 import { Button } from "@/components/ui/button";
@@ -94,7 +94,15 @@ export function AgentSessionTransportSwitchButton({
 		<>
 			<Tooltip side="top" content={`Switch this session to ${targetTransportLabel}`}>
 				<Button
-					icon={isSwitching ? <Spinner size={iconSize} /> : <ArrowLeftRight size={iconSize} />}
+					icon={
+						isSwitching ? (
+							<Spinner size={iconSize} />
+						) : targetSessionTransport === "pty_terminal" ? (
+							<Terminal size={iconSize} />
+						) : (
+							<MessageSquare size={iconSize} />
+						)
+					}
 					variant={variant}
 					size="sm"
 					disabled={isSwitching}

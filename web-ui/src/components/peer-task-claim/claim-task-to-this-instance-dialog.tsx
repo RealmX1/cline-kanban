@@ -1,3 +1,4 @@
+import { AlertTriangle } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
@@ -18,6 +19,7 @@ import {
 	refreshPeerTaskClaimTargetSelectionFromPreview,
 	resolveAutomaticPeerTaskClaimTargetSelection,
 } from "@/components/peer-task-claim/peer-task-claim-target-project-field";
+import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NonModalFormDialog as Dialog } from "@/components/ui/non-modal-form-dialog";
@@ -387,9 +389,13 @@ export function ClaimTaskToThisInstanceDialog({
 								<p className="text-text-primary">会话怎么接上</p>
 								<ul className="space-y-0.5 text-[12px] text-text-secondary">
 									{task.sessions.map((session) => (
-										<li key={session.taskConversationSessionId}>
-											{session.role === "main" ? "主会话" : "侧会话"}（{session.agentId ?? "未知 agent"}）：
-											{CONTINUATION_LABEL[session.expectedContinuation]}——{session.reason}
+										<li key={session.taskConversationSessionId} className="flex items-start gap-1.5">
+											<AgentBrandIcon agentId={session.agentId} size={13} className="mt-0.5" />
+											<span>
+												{session.role === "main" ? "主会话" : "侧会话"}（
+												{session.agentId ? resolveAgentDisplayName(session.agentId) : "未知 agent"}）：
+												{CONTINUATION_LABEL[session.expectedContinuation]}——{session.reason}
+											</span>
 										</li>
 									))}
 								</ul>
@@ -466,10 +472,14 @@ export function ClaimTaskToThisInstanceDialog({
 							</label>
 						) : null}
 						{preview.codexCliVersions.differ ? (
-							<p className="text-[12px] text-status-orange">
-								两端 Codex 版本不同（来源 {preview.codexCliVersions.source}，本机{" "}
-								{preview.codexCliVersions.target}
-								），Codex 会话多半会 fallback 成全新会话。
+							<p className="flex items-start gap-1.5 text-[12px] text-status-orange">
+								<AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+								<AgentBrandIcon agentId="codex" size={13} className="mt-0.5" />
+								<span>
+									两端 Codex 版本不同（来源 {preview.codexCliVersions.source}，本机{" "}
+									{preview.codexCliVersions.target}
+									），Codex 会话多半会 fallback 成全新会话。
+								</span>
 							</p>
 						) : null}
 						{startMessage ? <p className="text-status-orange">{startMessage}</p> : null}

@@ -1,4 +1,11 @@
-import { type MouseEventHandler, type PointerEventHandler, useCallback, useRef } from "react";
+import {
+	type MouseEventHandler,
+	type PointerEventHandler,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+} from "react";
 
 import { useUnmount } from "@/utils/react-use";
 
@@ -21,6 +28,21 @@ interface UseAutoRepeatingPressInput {
 	onPress: () => void;
 	/** 关掉时退化为「只在按下瞬间触发一次」。破坏性或不可逆的键不该连发。 */
 	isAutoRepeatEnabled: boolean;
+	/**
+	 * 可选长按第二动作（与 `isAutoRepeatEnabled` 互斥）：
+	 * 传入后短按推迟到 `pointerup`（按住 `< longPressDelayMs`）触发 `onPress`，
+	 * 按住满 `longPressDelayMs` 立即触发 `onLongPress` 且抬手不再补发 `onPress`。
+	 */
+	onLongPress?: () => void;
+	/** 触发 `onLongPress` 的阈值，默认 400ms（与连发起步延迟一致）。 */
+	longPressDelayMs?: number;
+	/** 通知调用方长按第二动作的激活视觉态（触发时置 true，抬手/取消/卸载时置 false）。 */
+	onLongPressActivatedChange?: (activated: boolean) => void;
+	/**
+	 * 目标会话或交互资格变化时的复位键（例如 `taskId` / `terminalInputTargetIdentity` / `disabled` / `isInteractive`）。
+	 * 变化时立即中止尚未结束的按压与长按计时器，避免按住跨会话切换后向新会话误投递按键。
+	 */
+	resetKey?: string | number | boolean;
 }
 
 /**
@@ -45,37 +67,54 @@ function tryCapturePointerForPressDuration(element: HTMLElement, pointerId: numb
 }
 
 /**
- * 把一个按钮变成「按下即触发、按住则连发」的键，语义对齐物理键盘的 typematic 重复。
+ * 把一个按钮变成「按下即触发、按住则连发」或「短按主动作、长按次动作」的键。
  *
- * 为什么在 pointerdown 而非 click 触发：连发必须在手指仍然按着的时候就开始，而 click 要等抬手。
- * 由此带来的重复触发风险用 `didPointerSequenceHandlePress` 挡掉 —— pointerdown 之后浏览器仍会补
- * 发一个 click，若不吞掉，每次点按都会发两遍按键。键盘用 Enter/Space 激活按钮时只有 click、
- * 没有 pointer 序列，那条路径才让 click 真正触发，故无障碍访问不受影响。
+ * - 连发/单发模式（未传 `onLongPress`）：`pointerdown` 立即触发，按住 400ms 后连发；
+ * - 双态模式（传入 `onLongPress`）：`pointerdown` 只启动长按计时器，未满阈值抬手（`pointerup`）发短按，
+ *   按满阈值立即触发 `onLongPress` 并吞掉后续抬手，捕获中断/系统取消/切会话/失焦则静默放弃（避免发游离短按）。
+ *
+ * 重复触发用 `didPointerSequenceHandlePress` + 指针点击来源判断（`event.detail > 0 || Boolean(pointerType)`）
+ * 挡掉——与 `useAcceleratingMouseWheelScrollPress` 保持一致：
+ * - 真机触屏浏览器（尤其是 iOS Safari / WKWebView 跨进程 IPC 与 Android WebView）补发的合成 `click`
+ *   可能与 `pointerup` 分属不同宏任务，绝不能靠 `setTimeout(..., 0)` 提前清空标志，否则会误发双次或掐断双 Esc；
+ * - 物理键盘（Enter / Space）与屏幕阅读器（VoiceOver / TalkBack）激活派发的合成 `click` 既无 `detail > 0`
+ *   又无 `pointerType`，即使此前因窗口失焦/切后台未收到 `pointerup` 也能立即放行，绝不吞掉无障碍首次激活。
  *
  * 触屏上还必须压掉长按的系统行为：`onContextMenu` 挡住长按弹出的上下文菜单/文本放大镜，
- * 否则手指刚按住到能连发的时长，系统菜单就盖上来了。
+ * 否则手指刚按住到阈值，系统菜单就盖上来了。
  *
- * 按住期间用 `setPointerCapture` 捕获指针，否则连发几乎必然被自己掐断：这套绑定的典型宿主是
- * 只有约 40×36px 的虚拟键帽，手指或鼠标在按住时的轻微位移就会越出键面，`pointerleave` 正好落在
- * 400ms 起步延迟前后，长按连发形同虚设。捕获成立后停止条件只认 `pointerup` / `pointercancel` /
+ * 按住期间用 `setPointerCapture` 捕获指针，否则在约 40×36px 的虚拟键帽上手指轻微位移就会越出键面、
+ * 提前触发 `pointerleave` 掐断长按。捕获成立后停止条件只认 `pointerup` / `pointercancel` /
  * `lostpointercapture`；捕获不成立时才退回「离开元素即停止」的兜底（见
  * `tryCapturePointerForPressDuration`）。
  */
 export function useAutoRepeatingPress({
 	onPress,
 	isAutoRepeatEnabled,
+	onLongPress,
+	longPressDelayMs = AUTO_REPEAT_INITIAL_DELAY_MS,
+	onLongPressActivatedChange,
+	resetKey,
 }: UseAutoRepeatingPressInput): AutoRepeatingPressBindings {
 	const initialDelayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const repeatIntervalTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 	const didPointerSequenceHandlePressRef = useRef(false);
-	// 本次按压是否真的拿到了指针捕获。只有拿到了，才可以无视 pointerleave 继续连发。
+	// 当前正在按住的主指针 ID；非 null 期间拒绝其他指针并只接受同一指针的抬起/取消，防止多指串扰。
+	const activePointerIdRef = useRef<number | null>(null);
+	// 本次按压是否真的拿到了指针捕获。只有拿到了，才可以无视 pointerleave 继续等待/连发。
 	const didCapturePointerForCurrentPressRef = useRef(false);
-	// onPress 通常是每次渲染新建的闭包；存进 ref 让连发定时器始终调到最新的一份，
-	// 又不必因为它变化而重建定时器。
+	// 双态模式下记录是否有一轮尚未结束的指针按压、以及是否已经触发过长按第二动作。
+	const isDualActionPointerPressActiveRef = useRef(false);
+	const didLongPressFireForCurrentPressRef = useRef(false);
+	// 回调通常是每次渲染新建的闭包；存进 ref 让定时器始终调到最新的一份，又不必重建定时器。
 	const onPressRef = useRef(onPress);
 	onPressRef.current = onPress;
+	const onLongPressRef = useRef(onLongPress);
+	onLongPressRef.current = onLongPress;
+	const onLongPressActivatedChangeRef = useRef(onLongPressActivatedChange);
+	onLongPressActivatedChangeRef.current = onLongPressActivatedChange;
 
-	const stopAutoRepeat = useCallback(() => {
+	const clearPendingTimers = useCallback(() => {
 		if (initialDelayTimerRef.current !== null) {
 			clearTimeout(initialDelayTimerRef.current);
 			initialDelayTimerRef.current = null;
@@ -86,20 +125,82 @@ export function useAutoRepeatingPress({
 		}
 	}, []);
 
-	useUnmount(stopAutoRepeat);
+	// 中止尚未抬手的按压（捕获被夺走、无捕获离面、切换会话、窗口失焦/切后台）：
+	// 立即清掉计时器与视觉态，并保留 `didPointerSequenceHandlePressRef` 直到浏览器补发的指针 click 到达
+	// （无 pointer 特征的键盘/读屏 click 不会被此标志拦截）。
+	const abortActivePress = useCallback(() => {
+		activePointerIdRef.current = null;
+		isDualActionPointerPressActiveRef.current = false;
+		didLongPressFireForCurrentPressRef.current = false;
+		didCapturePointerForCurrentPressRef.current = false;
+		clearPendingTimers();
+		onLongPressActivatedChangeRef.current?.(false);
+	}, [clearPendingTimers]);
+
+	const previousResetKeyRef = useRef(resetKey);
+	useLayoutEffect(() => {
+		if (previousResetKeyRef.current === resetKey) {
+			return;
+		}
+		previousResetKeyRef.current = resetKey;
+		if (activePointerIdRef.current !== null || isDualActionPointerPressActiveRef.current) {
+			abortActivePress();
+		}
+	}, [resetKey, abortActivePress]);
+
+	useEffect(() => {
+		const handleWindowBlur = () => {
+			if (activePointerIdRef.current !== null || isDualActionPointerPressActiveRef.current) {
+				abortActivePress();
+			}
+		};
+		const handleVisibilityChange = () => {
+			if (document.visibilityState === "hidden") {
+				handleWindowBlur();
+			}
+		};
+		window.addEventListener("blur", handleWindowBlur);
+		document.addEventListener("visibilitychange", handleVisibilityChange);
+		return () => {
+			window.removeEventListener("blur", handleWindowBlur);
+			document.removeEventListener("visibilitychange", handleVisibilityChange);
+		};
+	}, [abortActivePress]);
+
+	useUnmount(() => {
+		clearPendingTimers();
+	});
 
 	const handlePointerDown = useCallback<PointerEventHandler<HTMLElement>>(
 		(event) => {
-			// 主键/单指以外的按压（右键、多指）不触发，避免误发。
-			if (event.button !== 0) {
+			// 主键/主指以外的按压（右键、多指并发）不触发，避免误发或覆盖当前活跃按压。
+			if (event.button !== 0 || event.isPrimary === false || activePointerIdRef.current !== null) {
 				return;
 			}
+			activePointerIdRef.current = event.pointerId;
 			didPointerSequenceHandlePressRef.current = true;
 			didCapturePointerForCurrentPressRef.current = tryCapturePointerForPressDuration(
 				event.currentTarget,
 				event.pointerId,
 			);
-			stopAutoRepeat();
+			clearPendingTimers();
+
+			if (onLongPressRef.current) {
+				isDualActionPointerPressActiveRef.current = true;
+				didLongPressFireForCurrentPressRef.current = false;
+				onLongPressActivatedChangeRef.current?.(false);
+				initialDelayTimerRef.current = setTimeout(() => {
+					initialDelayTimerRef.current = null;
+					if (!isDualActionPointerPressActiveRef.current) {
+						return;
+					}
+					didLongPressFireForCurrentPressRef.current = true;
+					onLongPressActivatedChangeRef.current?.(true);
+					onLongPressRef.current?.();
+				}, longPressDelayMs);
+				return;
+			}
+
 			onPressRef.current();
 			if (!isAutoRepeatEnabled) {
 				return;
@@ -111,32 +212,82 @@ export function useAutoRepeatingPress({
 				}, AUTO_REPEAT_INTERVAL_MS);
 			}, AUTO_REPEAT_INITIAL_DELAY_MS);
 		},
-		[isAutoRepeatEnabled, stopAutoRepeat],
+		[clearPendingTimers, isAutoRepeatEnabled, longPressDelayMs],
 	);
 
-	// 抬手 / 系统取消 / 捕获被夺走：这次按压确定结束了。捕获在 pointerup 时由浏览器隐式释放，
-	// 随后补发的 lostpointercapture 再停一次是幂等的空操作。
-	const handlePointerPressEnded = useCallback<PointerEventHandler<HTMLElement>>(() => {
-		didCapturePointerForCurrentPressRef.current = false;
-		stopAutoRepeat();
-	}, [stopAutoRepeat]);
+	// 正常抬手：双态模式若未触发长按则在此发送短按；连发/单发模式仅清理定时器。
+	const handlePointerUp = useCallback<PointerEventHandler<HTMLElement>>(
+		(event) => {
+			if (activePointerIdRef.current === null || event.pointerId !== activePointerIdRef.current) {
+				return;
+			}
+			const shouldFireShortPress =
+				isDualActionPointerPressActiveRef.current && !didLongPressFireForCurrentPressRef.current;
+			activePointerIdRef.current = null;
+			isDualActionPointerPressActiveRef.current = false;
+			didLongPressFireForCurrentPressRef.current = false;
+			didCapturePointerForCurrentPressRef.current = false;
+			clearPendingTimers();
+			onLongPressActivatedChangeRef.current?.(false);
+			if (shouldFireShortPress) {
+				onPressRef.current();
+			}
+		},
+		[clearPendingTimers],
+	);
 
-	const handlePointerLeave = useCallback<PointerEventHandler<HTMLElement>>(() => {
-		// 捕获成立时，指针滑出键面只是按住期间的正常抖动，连发必须继续；真正的结束由
-		// pointerup / pointercancel / lostpointercapture 负责。
-		if (didCapturePointerForCurrentPressRef.current) {
-			return;
-		}
-		stopAutoRepeat();
-	}, [stopAutoRepeat]);
+	// 系统取消：指针已被系统终结，规范保证不会补发 click，直接复位全部状态且不发短按。
+	const handlePointerCancel = useCallback<PointerEventHandler<HTMLElement>>(
+		(event) => {
+			if (activePointerIdRef.current === null || event.pointerId !== activePointerIdRef.current) {
+				return;
+			}
+			didPointerSequenceHandlePressRef.current = false;
+			abortActivePress();
+		},
+		[abortActivePress],
+	);
+
+	// 捕获被夺走：手指可能仍按在屏幕上，中止按压并保留 click 抑制避免回落松手误触。
+	const handleLostPointerCapture = useCallback<PointerEventHandler<HTMLElement>>(
+		(event) => {
+			if (activePointerIdRef.current === null || event.pointerId !== activePointerIdRef.current) {
+				return;
+			}
+			abortActivePress();
+		},
+		[abortActivePress],
+	);
+
+	const handlePointerLeave = useCallback<PointerEventHandler<HTMLElement>>(
+		(event) => {
+			// 捕获成立时，指针滑出键面只是按住期间的正常抖动，长按/连发必须继续；真正的结束由
+			// pointerup / pointercancel / lostpointercapture 负责。
+			if (
+				didCapturePointerForCurrentPressRef.current ||
+				activePointerIdRef.current === null ||
+				event.pointerId !== activePointerIdRef.current
+			) {
+				return;
+			}
+			abortActivePress();
+		},
+		[abortActivePress],
+	);
 
 	const handleClick = useCallback<MouseEventHandler<HTMLElement>>((event) => {
-		// pointerdown 已经处理过这次按压，吞掉浏览器补发的 click。
-		if (didPointerSequenceHandlePressRef.current) {
-			didPointerSequenceHandlePressRef.current = false;
+		// Chrome 触屏合成 click 的 detail 可能为 0，但仍带 pointerType；与滚轮按键一致，
+		// 只有具备指针来源特征的 click 才视作 pointer 序列的补发并吞掉，绝不拦截键盘/读屏激活。
+		const nativePointerType = (event.nativeEvent as PointerEvent).pointerType;
+		const isPointerGeneratedClick = event.detail > 0 || Boolean(nativePointerType);
+		if (didPointerSequenceHandlePressRef.current && isPointerGeneratedClick) {
+			if (activePointerIdRef.current === null) {
+				didPointerSequenceHandlePressRef.current = false;
+			}
 			return;
 		}
-		// 走到这里说明是键盘（Enter / Space）激活的合成 click。
+		didPointerSequenceHandlePressRef.current = false;
+		// 走到这里说明是键盘（Enter / Space）或屏幕阅读器激活的合成 click。
 		event.preventDefault();
 		onPressRef.current();
 	}, []);
@@ -147,9 +298,9 @@ export function useAutoRepeatingPress({
 
 	return {
 		onPointerDown: handlePointerDown,
-		onPointerUp: handlePointerPressEnded,
-		onPointerCancel: handlePointerPressEnded,
-		onLostPointerCapture: handlePointerPressEnded,
+		onPointerUp: handlePointerUp,
+		onPointerCancel: handlePointerCancel,
+		onLostPointerCapture: handleLostPointerCapture,
 		onPointerLeave: handlePointerLeave,
 		onClick: handleClick,
 		onContextMenu: handleContextMenu,

@@ -370,9 +370,10 @@ describe("TopBarProjectSwitcher", () => {
 		);
 		expect(document.body.querySelector('[data-testid="project-switcher-current-project-marker"]')).toBeNull();
 		expect(
-			document.body.querySelector('[data-testid="project-switcher-board-scope-all-projects-pseudo-row"]')
-				?.textContent,
-		).toContain("Current");
+			document.body
+				.querySelector('[data-testid="project-switcher-board-scope-all-projects-pseudo-row"]')
+				?.querySelector('[aria-label="Current"]'),
+		).not.toBeNull();
 		const panel = document.body.querySelector('[data-testid="top-bar-project-switcher-panel"]');
 		await act(async () => {
 			panel?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));

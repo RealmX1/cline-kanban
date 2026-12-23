@@ -1,4 +1,4 @@
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -982,6 +982,62 @@ describe("等效 API 价格", () => {
 	};
 	const million = 1_000_000;
 	it("按具体型号与 token 类别计价", () => {
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				modelId: "claude-opus-5-6",
+				uncachedInputTokens: million,
+				cacheWrite5mInputTokens: million,
+				cacheWrite1hInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo(4 + 5 + 8 + 0.2 + 20);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				modelId: "claude-opus-5-6",
+				speed: "fast",
+				uncachedInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo(8 + 0.4 + 40);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				modelId: "claude-opus-5-6",
+				inferenceGeo: "us",
+				uncachedInputTokens: million,
+			}),
+		).toBeCloseTo(4.4);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				providerId: "antigravity",
+				modelId: "claude-opus-5-6-high",
+				outputTokens: million,
+			}),
+		).toBeCloseTo(20);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				modelId: "claude-sonnet-5-6",
+				uncachedInputTokens: million,
+				cacheWrite5mInputTokens: million,
+				cacheWrite1hInputTokens: million,
+				cacheReadInputTokens: million,
+				outputTokens: million,
+			}),
+		).toBeCloseTo(2 + 2.5 + 4 + 0.1 + 10);
+		expect(
+			estimateDailyWorkProgressTokenUsageCostUsd({
+				...quantity,
+				modelId: "claude-sonnet-5-6",
+				speed: "fast",
+				outputTokens: million,
+			}),
+		).toBeNull();
 		expect(estimateDailyWorkProgressTokenUsageCostUsd({ ...quantity, cacheWrite1hInputTokens: million })).toBeCloseTo(
 			8,
 		);
@@ -1462,6 +1518,104 @@ describe("回填、来源与范围的边界", () => {
 		expect(result.hasPendingBackfill).toBe(false);
 		expect(result.missingSourceCountByWorkspaceId.get("project")).toBe(1);
 		expect(result.unreadableSourceCountByWorkspaceId.get("project")).toBe(1);
+	});
+	it("Claude：递归发现 subagents/workflows 嵌套子代理、忽略 journal.jsonl 并在子目录新增文件后失效重扫", async () => {
+		const directory = await createDirectory("token-usage-claude-nested-subagents-");
+		const mainPath = join(directory, "session-nested.jsonl");
+		const workflowDir = join(directory, "session-nested", "subagents", "workflows", "wf_42");
+		await mkdir(workflowDir, { recursive: true });
+		await writeFile(
+			mainPath,
+			jsonl(claudeAssistantLine("msg_main", now, claudeUsage(100, 0, 0, 50), "claude-opus-5-6")),
+		);
+		await writeFile(
+			join(workflowDir, "agent-sub1.jsonl"),
+			jsonl(
+				// 与主转录同 message.id 的重复记录不重复计数，新增子代理消息正常入库。
+				claudeAssistantLine("msg_main", now, claudeUsage(100, 0, 0, 50), "claude-opus-5-6"),
+				claudeAssistantLine("msg_wf1", now + 1_000, claudeUsage(200, 0, 0, 80), "claude-sonnet-5-6"),
+			),
+		);
+		await writeFile(
+			join(workflowDir, "journal.jsonl"),
+			jsonl(claudeAssistantLine("msg_journal", now + 2_000, claudeUsage(9_999, 0, 0, 9_999), "claude-opus-5-6")),
+		);
+		const database = openDatabase(directory);
+		const collect = createDailyWorkProgressTokenUsageCollector({ database, now: () => now });
+		const inventory = {
+			sourcesByIdentityKey: {
+				claudeNested: source({ transcriptPath: mainPath, nativeSessionId: "session-nested" }),
+			},
+			activeIdentityKeys: ["claudeNested"],
+		};
+		const first = await collect(inventory);
+		expect(first.insertedRequestCount).toBe(2);
+
+		// 仅在嵌套目录 wf_42 内新增第二个子代理文件，不改动父目录 subagents/。
+		await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+		await writeFile(
+			join(workflowDir, "agent-sub2.jsonl"),
+			jsonl(claudeAssistantLine("msg_wf2", now + 3_000, claudeUsage(300, 0, 0, 100), "claude-opus-5-6")),
+		);
+		const second = await collect(inventory);
+		expect(second.insertedRequestCount).toBe(1);
+
+		const summary = buildDailyWorkProgressTokenUsageSummary({
+			request: { workspaceId: "project", dateKey: "2026-10-23", timeZone: "UTC" },
+			workDayStartMinuteOfDay: 240,
+			nowEpochMs: now + 5_000,
+			quarterHourRows: database.queryQuarterHourAggregates({ workspaceIds: ["project"], fromEpochMs: 0 }),
+			minuteRows: database.queryMinuteAggregates({ workspaceIds: ["project"], fromEpochMs: 0 }),
+			earliestBucketStartEpochMs: database.readEarliestBucketStartEpochMs(["project"]),
+			coverageWarnings: [],
+			backfillPending: false,
+		});
+		expect(summary.today.requestCount).toBe(3);
+		expect(summary.today.totalTokens).toBe(150 + 280 + 400);
+		expect(summary.today.unpricedTokens).toBe(0);
+		expect(summary.today.estimatedCostUsd).toBeGreaterThan(0);
+	});
+	it("Claude：单个不可读嵌套子目录不阻断主转录与其余子代理，权限恢复后立即补采并清除覆盖告警", async () => {
+		const directory = await createDirectory("token-usage-claude-unreadable-subdir-");
+		const mainPath = join(directory, "session-perm.jsonl");
+		const okDir = join(directory, "session-perm", "subagents", "workflows", "wf_ok");
+		const blockedDir = join(directory, "session-perm", "subagents", "workflows", "wf_blocked");
+		await mkdir(okDir, { recursive: true });
+		await mkdir(blockedDir, { recursive: true });
+		await writeFile(
+			mainPath,
+			jsonl(claudeAssistantLine("msg_main_p", now, claudeUsage(100, 0, 0, 50), "claude-opus-5-6")),
+		);
+		await writeFile(
+			join(okDir, "agent-ok.jsonl"),
+			jsonl(claudeAssistantLine("msg_ok_p", now + 1_000, claudeUsage(200, 0, 0, 50), "claude-sonnet-5-6")),
+		);
+		await writeFile(
+			join(blockedDir, "agent-blocked.jsonl"),
+			jsonl(claudeAssistantLine("msg_blocked_p", now + 2_000, claudeUsage(300, 0, 0, 50), "claude-opus-5-6")),
+		);
+		const database = openDatabase(directory);
+		const collect = createDailyWorkProgressTokenUsageCollector({ database, now: () => now });
+		const inventory = {
+			sourcesByIdentityKey: {
+				claudePerm: source({ transcriptPath: mainPath, nativeSessionId: "session-perm" }),
+			},
+			activeIdentityKeys: ["claudePerm"],
+		};
+		await chmod(blockedDir, 0o000);
+		try {
+			const first = await collect(inventory);
+			expect(first.insertedRequestCount).toBe(2);
+			expect(first.unreadableSourceCountByWorkspaceId.get("project") ?? 0).toBe(0);
+			expect(first.unreadableSubagentDirectoryCountByWorkspaceId?.get("project")).toBe(1);
+			expect(first.unreadableSourceCountByTaskKey?.get("project\0task")).toBe(1);
+		} finally {
+			await chmod(blockedDir, 0o755);
+		}
+		const recovered = await collect(inventory);
+		expect(recovered.insertedRequestCount).toBe(1);
+		expect(recovered.unreadableSubagentDirectoryCountByWorkspaceId?.get("project") ?? 0).toBe(0);
+		expect(recovered.unreadableSourceCountByTaskKey?.get("project\0task") ?? 0).toBe(0);
 	});
 });
 

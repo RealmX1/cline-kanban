@@ -112,7 +112,7 @@ describe("PromptLibraryPanel orphaned prompts section", () => {
 			expandOrphanedSection(container);
 		});
 
-		expect(container.textContent).toContain("Auto-stashed");
+		expect(container.querySelector('[aria-label="Auto-stashed"]')).not.toBeNull();
 		expect(container.textContent).toContain("2 pasted sections could not be restored");
 		expect(container.textContent).not.toContain("7 pasted sections");
 		// 回收区仍然提供 Fill：警告存在的意义就是让用户在按下它之前知道这份正文缺了什么。

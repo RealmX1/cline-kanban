@@ -775,6 +775,10 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					{ ...taskMutationIntentWithResolvedActor, taskCreationRecordsByTaskId },
 					input,
 				);
+				if (response.ignoredLegacyColumnWrite) {
+					const { ignoredLegacyColumnWrite: _ignored, ...state } = response;
+					return state;
+				}
 				await discardTaskEditDraftsForTasksRemovedFromSavedBoard(
 					workspaceScope.workspaceId,
 					boardBeforeSave,

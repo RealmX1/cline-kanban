@@ -3,18 +3,28 @@ import {
 	formatDailyWorkProgressCostUsd,
 	formatDailyWorkProgressTokenCount,
 } from "@/components/daily-work-progress-token-usage-heatmap";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import type {
 	DailyWorkProgressTokenUsageController,
+	DailyWorkProgressTokenUsageDeviceScope,
 	DailyWorkProgressTokenUsageWindow,
 } from "@/hooks/use-daily-work-progress-token-usage";
-import type { RuntimeDailyWorkProgressTokenUsageProviderBreakdown } from "@/runtime/types";
+import type {
+	RuntimeDailyWorkProgressTokenUsagePeerAggregation,
+	RuntimeDailyWorkProgressTokenUsagePeerEntry,
+	RuntimeDailyWorkProgressTokenUsageProviderBreakdown,
+} from "@/runtime/types";
 
 const WINDOW_LABELS: Record<DailyWorkProgressTokenUsageWindow, string> = {
 	today: "今日",
 	"24h": "近 24 小时",
 	"6h": "近 6 小时",
 	"1h": "近 1 小时",
+};
+const DEVICE_SCOPE_LABELS: Record<DailyWorkProgressTokenUsageDeviceScope, string> = {
+	all_devices: "全部设备",
+	local_only: "仅本机",
 };
 const CODING_PLAN_HARNESS_BY_PROVIDER: Record<string, string> = {
 	anthropic: "Claude Code",
@@ -87,6 +97,152 @@ export function formatDailyWorkProgressTokenPriceNote(asOfDate: string): string 
 	return `等效 API 价格（价目 ${asOfDate}，按公开标价换算，不是账单）`;
 }
 
+function formatPeerSnapshotTime(epochMs: number, timeZone?: string): string {
+	try {
+		return new Intl.DateTimeFormat("zh-CN", {
+			hour: "2-digit",
+			minute: "2-digit",
+			hour12: false,
+			...(timeZone ? { timeZone } : {}),
+		}).format(new Date(epochMs));
+	} catch {
+		return new Intl.DateTimeFormat("zh-CN", {
+			hour: "2-digit",
+			minute: "2-digit",
+			hour12: false,
+		}).format(new Date(epochMs));
+	}
+}
+
+export function formatDailyWorkProgressPeerStatusLabel(
+	peer: Pick<RuntimeDailyWorkProgressTokenUsagePeerEntry, "status" | "capturedAtEpochMs">,
+	timeZone?: string,
+): string {
+	if (peer.status === "live") return "在线";
+	if (peer.status === "cached_offline") {
+		return peer.capturedAtEpochMs !== null
+			? `离线缓存 ${formatPeerSnapshotTime(peer.capturedAtEpochMs, timeZone)}`
+			: "离线缓存";
+	}
+	if (peer.status === "unsupported") return "待升级";
+	if (peer.status === "disabled") return "已关闭";
+	return "不可达";
+}
+
+export function describeDailyWorkProgressPeerEntry(
+	peer: RuntimeDailyWorkProgressTokenUsagePeerEntry,
+	timeZone?: string,
+): string {
+	const parts = [`${peer.displayName}：${formatDailyWorkProgressPeerStatusLabel(peer, timeZone)}`];
+	if (peer.priceSnapshotAsOfDate) parts.push(`价目 ${peer.priceSnapshotAsOfDate}`);
+	if (peer.reason) parts.push(peer.reason);
+	return parts.join(" · ");
+}
+
+function peerStatusDotClassName(status: RuntimeDailyWorkProgressTokenUsagePeerEntry["status"]): string {
+	if (status === "live") return "bg-status-green";
+	if (status === "cached_offline") return "bg-status-orange";
+	return "bg-text-secondary/50";
+}
+
+export function countDailyWorkProgressContributingDevices(
+	peerAggregation: RuntimeDailyWorkProgressTokenUsagePeerAggregation,
+): number {
+	const localContributed =
+		peerAggregation.scope !== "single_peer" &&
+		(peerAggregation.localStatus === undefined || peerAggregation.localStatus === "ready")
+			? 1
+			: 0;
+	if (peerAggregation.scope === "local_only") return localContributed;
+	const contributingPeers = peerAggregation.peers.filter(
+		(peer) => peer.status === "live" || peer.status === "cached_offline",
+	).length;
+	return localContributed + contributingPeers;
+}
+
+function DailyWorkProgressTokenUsageDeviceBar({ tokenUsage }: { tokenUsage: DailyWorkProgressTokenUsageController }) {
+	const summary = tokenUsage.summary;
+	const peerAggregation = summary?.peerAggregation;
+	if (!summary || !peerAggregation || peerAggregation.peers.length === 0) return null;
+	const canToggleDeviceScope = summary.workspaceId === null && peerAggregation.scope !== "single_peer";
+	const localStatus = peerAggregation.localStatus ?? "ready";
+	const localStatusLabel = localStatus === "disabled" ? "已关闭" : localStatus === "unavailable" ? "不可用" : null;
+	return (
+		<div
+			data-verification-anchor="daily-work-progress-token-usage-device-bar"
+			className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-text-secondary"
+		>
+			{canToggleDeviceScope ? (
+				<div
+					role="radiogroup"
+					aria-label="token 统计设备范围"
+					className="inline-flex shrink-0 items-center gap-0.5 rounded bg-surface-2/60 p-0.5"
+				>
+					{(Object.keys(DEVICE_SCOPE_LABELS) as DailyWorkProgressTokenUsageDeviceScope[]).map((scope) => (
+						<button
+							key={scope}
+							type="button"
+							role="radio"
+							aria-checked={tokenUsage.deviceScope === scope}
+							onClick={() => tokenUsage.selectDeviceScope(scope)}
+							className={cn(
+								"rounded px-1.5 py-0.5 text-[10px] text-text-secondary hover:bg-surface-3 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent",
+								tokenUsage.deviceScope === scope && "bg-surface-3 text-text-primary",
+							)}
+						>
+							{DEVICE_SCOPE_LABELS[scope]}
+						</button>
+					))}
+				</div>
+			) : null}
+			{peerAggregation.scope !== "local_only" ? (
+				<ul className="flex min-w-0 flex-wrap items-center gap-1.5" aria-label="参与汇总的设备状态">
+					{peerAggregation.scope === "all_devices" ? (
+						<li
+							data-local-token-usage-status={localStatus}
+							title={
+								localStatusLabel
+									? `${peerAggregation.localInstanceDisplayName}（本机）：${localStatusLabel}`
+									: `${peerAggregation.localInstanceDisplayName}（本机）· 价目 ${summary.priceSnapshot.asOfDate}`
+							}
+							className="inline-flex max-w-48 items-center gap-1 rounded bg-surface-2/50 px-1.5 py-0.5"
+						>
+							<span
+								className={cn(
+									"h-1.5 w-1.5 shrink-0 rounded-full",
+									localStatus === "ready" ? "bg-status-green" : "bg-text-secondary/50",
+								)}
+								aria-hidden="true"
+							/>
+							<span className="truncate text-text-primary">{peerAggregation.localInstanceDisplayName}</span>
+							<span className="shrink-0">{localStatusLabel ? `本机 · ${localStatusLabel}` : "本机"}</span>
+						</li>
+					) : null}
+					{peerAggregation.peers.map((peer) => (
+						<li
+							key={peer.persistentKanbanInstanceId}
+							data-peer-token-usage-status={peer.status}
+							title={describeDailyWorkProgressPeerEntry(peer, summary.timeZone)}
+							className="inline-flex max-w-56 items-center gap-1 rounded bg-surface-2/50 px-1.5 py-0.5"
+						>
+							<span
+								className={cn("h-1.5 w-1.5 shrink-0 rounded-full", peerStatusDotClassName(peer.status))}
+								aria-hidden="true"
+							/>
+							<span className="truncate text-text-primary">{peer.displayName}</span>
+							{peer.status !== "live" ? (
+								<span className="shrink-0">
+									{formatDailyWorkProgressPeerStatusLabel(peer, summary.timeZone)}
+								</span>
+							) : null}
+						</li>
+					))}
+				</ul>
+			) : null}
+		</div>
+	);
+}
+
 export function DailyWorkProgressTokenUsageSection({
 	tokenUsage,
 	className,
@@ -122,6 +278,7 @@ export function DailyWorkProgressTokenUsageSection({
 					<Coins size={13} className="text-accent" aria-hidden="true" />
 					<h3 className="text-xs font-semibold text-text-primary">Token 用量</h3>
 				</div>
+				<DailyWorkProgressTokenUsageDeviceBar tokenUsage={tokenUsage} />
 				<p className="text-xs text-text-secondary">{summary.unavailableReason ?? "token 用量暂不可用"}</p>
 			</section>
 		);
@@ -162,6 +319,7 @@ export function DailyWorkProgressTokenUsageSection({
 					))}
 				</div>
 			</div>
+			<DailyWorkProgressTokenUsageDeviceBar tokenUsage={tokenUsage} />
 			<div className="flex min-w-0 flex-wrap items-end gap-x-5 gap-y-2">
 				<div className="min-w-0">
 					<p className="text-[11px] text-text-secondary">总量</p>
@@ -244,6 +402,7 @@ export function DailyWorkProgressTokenUsageSection({
 										style={{ width: `${barWidth}%` }}
 									/>
 								) : null}
+								<AgentBrandIcon agentId={provider.providerId} size={13} className="relative" />
 								<span className="relative min-w-0 truncate">
 									{describeDailyWorkProgressTokenUsageProvider(provider)}
 								</span>

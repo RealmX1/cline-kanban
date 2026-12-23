@@ -3,21 +3,23 @@ import { LocalStorageKey, readLocalStorageItem } from "@/storage/local-storage-s
 export type FocusViewDesktopPanelArrangement = "agent_left_workbench_right" | "agent_above_workbench_below";
 export type FocusViewDesktopPanelArrangementPreference = "automatic" | FocusViewDesktopPanelArrangement;
 export type TaskWorkbenchModule =
+	| "cross_task_relations"
+	| "prompt_queue"
 	| "task_progress"
 	| "task_sessions"
-	| "task_files"
-	| "cross_task_relations"
-	| "exploration_map"
 	| "prompt_tools"
+	| "task_files"
+	| "exploration_map"
 	| "task_visualizations";
 export type TaskWorkbenchModuleSlots = readonly [TaskWorkbenchModule, TaskWorkbenchModule];
 export const TASK_WORKBENCH_MODULE_LABELS: Record<TaskWorkbenchModule, string> = {
+	cross_task_relations: "Relations",
+	prompt_queue: "Queue",
 	task_progress: "任务进度",
 	task_sessions: "Sessions",
-	task_files: "任务文件",
-	cross_task_relations: "Relations",
-	exploration_map: "探索地图",
 	prompt_tools: "Prompts",
+	task_files: "任务文件",
+	exploration_map: "探索地图",
 	task_visualizations: "可视化",
 };
 

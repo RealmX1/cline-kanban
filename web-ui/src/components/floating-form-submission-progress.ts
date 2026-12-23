@@ -72,6 +72,7 @@ export interface UpdateFloatingFormSubmissionProgressPatch {
 
 export interface FailFloatingFormSubmissionProgressPatch {
 	currentStageLabel?: string;
+	progressPercent?: number | null;
 	stageId?: string;
 	detailSummary?: string | null;
 	autoExpandOnFailure?: boolean;
@@ -437,9 +438,9 @@ export function useFloatingFormSubmissionProgress(): FloatingFormSubmissionProgr
 				};
 			});
 			const nextProgressPercent =
-				previous.progressPercent !== null && previous.progressPercent !== undefined
-					? previous.progressPercent
-					: computeSubmissionStageProgressPercent(nextStages, "failed");
+				patch?.progressPercent !== undefined
+					? patch.progressPercent
+					: (previous.progressPercent ?? computeSubmissionStageProgressPercent(nextStages, "failed"));
 			return {
 				...previous,
 				status: "failed",

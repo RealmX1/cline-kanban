@@ -1,3 +1,4 @@
+import { resolveLastAgentConversationPromptCacheReferenceObservation } from "@runtime-agent-conversation-activity-observation";
 import type {
 	CrossProjectTaskSwitcherEntryInProject,
 	CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
@@ -6,6 +7,7 @@ import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-sectio
 import { BacklogTaskDescriptionLastUpdatedPill } from "@/components/backlog-task-description-last-updated-pill";
 import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
 import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed-time-pills";
+import { TaskCardContextUsagePill } from "@/components/task-card-context-usage-pill";
 import { TaskCardEstimatedCostPill } from "@/components/task-card-estimated-cost-pill";
 import { TaskCardSummaryMetadata } from "@/components/task-card-summary-metadata";
 import { ColumnIndicator } from "@/components/ui/column-indicator";
@@ -30,6 +32,7 @@ export function CrossProjectTaskSwitcherRowSummaryMetadata({
 	promptCacheWarmthEstimate?: CrossProjectTaskSwitcherPromptCacheWarmthEstimate;
 }) {
 	const { workspaceId, entry } = entryInProject;
+	const cacheReference = resolveLastAgentConversationPromptCacheReferenceObservation(entry);
 	const sectionPresentation = sectionId ? VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId] : undefined;
 	const snapshot = useTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntry(
 		workspaceId,
@@ -57,6 +60,21 @@ export function CrossProjectTaskSwitcherRowSummaryMetadata({
 							nowMs={nowMs}
 						/>
 					) : null}
+					<TaskCardContextUsagePill
+						agentId={entry.agentId}
+						live={entry.liveness === "live"}
+						modelId={cacheReference?.antigravityNativeResponse?.modelId}
+						usage={
+							entry.columnId === "trash" ||
+							cacheReference?.evidenceKind ===
+								"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request" ||
+							promptCacheWarmthEstimate?.promptCacheWarmthAnchorSource ===
+								"manual_compaction_replaced_main_conversation_without_follow_up_request"
+								? undefined
+								: entry.contextUsage
+						}
+						workspaceId={workspaceId}
+					/>
 					<TaskActivityElapsedTimePills task={entry} nowMs={nowMs} />
 					<TaskCardEstimatedCostPill
 						workspaceId={workspaceId}

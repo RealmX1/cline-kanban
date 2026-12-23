@@ -1,4 +1,5 @@
 import { CROSS_PROJECT_TASK_SWITCHER_REMAINING_SECTION_ORDERING_MODES } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import { TASK_CREATION_SOURCES, type TaskCreationSource } from "@runtime-task-creation-origin-contract";
 import {
 	VIEWING_SYSTEM_ACTIVITY_WINDOWS,
 	VIEWING_SYSTEM_DEFAULT_ACTIVITY_WINDOW,
@@ -99,6 +100,36 @@ export function useViewingSystemGroupingMode(selectedScope?: SelectedBoardOrSing
 		return { groupingMode: allProjectsGroupingMode, setGroupingMode: setAllProjectsGroupingMode };
 	}
 	return { groupingMode: singleProjectGroupingMode, setGroupingMode: setSingleProjectGroupingMode };
+}
+
+export type ViewingSystemCreationFilter = "all" | readonly TaskCreationSource[];
+
+// 固定枚举按显示顺序存储，沿用已有的 all 和 manual。无效或空选择回到全部。
+function normalizeCreationFilter(raw: string) {
+	if (raw === "all") return raw;
+	const values = raw.split(",");
+	if (!values.every((value) => TASK_CREATION_SOURCES.some((source) => source === value))) return null;
+	const selected = TASK_CREATION_SOURCES.filter((source) => values.includes(source));
+	return selected.length === TASK_CREATION_SOURCES.length ? "all" : selected.join(",");
+}
+
+export function useViewingSystemCreationFilter() {
+	const [stored, setStored] = usePerBrowserTabPersistedPreference({
+		key: LocalStorageKey.ViewingSystemCreationFilter,
+		normalize: normalizeCreationFilter,
+		defaultValue: "all",
+	});
+	const selected = useMemo<ViewingSystemCreationFilter>(
+		() => (stored === "all" ? "all" : TASK_CREATION_SOURCES.filter((source) => stored.split(",").includes(source))),
+		[stored],
+	);
+	const setSelected = useCallback(
+		(value: ViewingSystemCreationFilter) => {
+			setStored(value === "all" ? "all" : (normalizeCreationFilter(value.join(",")) ?? "all"));
+		},
+		[setStored],
+	);
+	return [selected, setSelected] as const;
 }
 
 export function useViewingSystemActivityWindow(): {

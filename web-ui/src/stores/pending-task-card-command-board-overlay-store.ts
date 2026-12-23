@@ -131,7 +131,7 @@ export function readPendingTaskCardCommandBoardOverlayEntries(
 		: EMPTY_PENDING_TASK_CARD_COMMAND_BOARD_OVERLAY_ENTRIES;
 }
 
-// 浏览器端列自动流转据此跳过：这张卡正等一条服务端命令落定，自动流转不能抢在它前面改列。
+// 仅表示客户端仍在等待命令结果或广播。运行时按卡串行处理自动移列。
 export function hasPendingTaskCardCommandBoardOverlayEntryForTaskCard(
 	workspaceId: string | null,
 	taskId: string,

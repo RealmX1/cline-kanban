@@ -3,11 +3,13 @@ import { channel } from "node:diagnostics_channel";
 import { lstat, readFile, realpath, stat, statfs } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { captureRepositoryBaselinesForNewBacklogTaskCards } from "../backlog-task-start-readiness/backlog-task-creation-repository-baseline";
 import { isSameAgentNativeConversationSessionIdentity } from "../commands/hook-events/agent-native-conversation-session-identity-extraction";
 import { preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot } from "../core/agent-work-progress";
 import {
+	type RuntimeAgentNativeConversationSessionIdentity,
 	type RuntimeBoardColumnId,
 	type RuntimeBoardData,
 	type RuntimeGitBranch,
@@ -27,6 +29,7 @@ import {
 	mergeSummaryWithFacets,
 	resolveSessionFacets,
 } from "../core/session-activity";
+import { SESSION_COLUMN_AUTOFLOW_COMPONENT } from "../core/session-column-autoflow";
 import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
 import { preserveRuntimeOwnedTaskClosureState } from "../core/task-closure-protected-board-state";
 import { preservePersistedTaskInitiativeMembershipAgainstIncomingBoardSnapshot } from "../core/task-initiative-membership";
@@ -59,6 +62,7 @@ import {
 } from "./duplicate-project-consolidation-status";
 import { initiativeStore } from "./initiative-store";
 import { createParsedPersistedJsonFileReadCache } from "./parsed-persisted-json-file-read-cache";
+import { preserveRuntimeSessionColumnPlacement, sameBoardSnapshot } from "./preserve-runtime-session-column-placement";
 
 import { getRuntimeHomePath } from "./runtime-home-path";
 import {
@@ -486,6 +490,7 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 				reconciledSummary = mergeSummaryWithFacets(reconciledSummary, {
 					...resolveSessionFacets(persistedSummary),
 					reviewReason: persistedSummary.reviewReason,
+					agentTurnFailureReportedByHarness: persistedSummary.agentTurnFailureReportedByHarness,
 					lastAgentConversationUserHandoffObservation:
 						persistedSummary.lastAgentConversationUserHandoffObservation,
 					currentAgentProcessUserTurnIdleRetentionStarted:
@@ -508,6 +513,46 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 				(!incomingIdentity || persistedIdentity.observedAt > incomingIdentity.observedAt)
 			) {
 				reconciledSummary = { ...reconciledSummary, agentNativeConversationSessionIdentity: persistedIdentity };
+			}
+			// 同会话 ID 下保护较新的 Antigravity 实时 cycleMode 不被滞后快照或旧前端 bundle 回退覆盖：
+			// - 两者均非空：严格按 observedAtMs 保留较新者；
+			// - incoming 为 undefined（旧 bundle 不认识该字段）或同活体（incarnation 一致）或 incoming 并非严格更新的代次：保留盘上值；
+			// - 仅当严格更新的代次显式写入 null 时才允许清空。
+			const effectiveIdentity = reconciledSummary.agentNativeConversationSessionIdentity;
+			const effectiveAntigravitySessionId =
+				reconciledSummary.agentId === "antigravity" && effectiveIdentity?.sourceAgentId === "antigravity"
+					? effectiveIdentity.nativeSessionId
+					: null;
+			const persistedCycleMode =
+				effectiveAntigravitySessionId &&
+				persistedSummary.antigravityObservedCycleMode?.nativeSessionId === effectiveAntigravitySessionId
+					? persistedSummary.antigravityObservedCycleMode
+					: null;
+			const incomingCycleMode =
+				effectiveAntigravitySessionId &&
+				reconciledSummary.antigravityObservedCycleMode?.nativeSessionId === effectiveAntigravitySessionId
+					? reconciledSummary.antigravityObservedCycleMode
+					: null;
+			const sameIncarnation =
+				Boolean(persistedSummary.runtimeSessionIncarnationId) &&
+				persistedSummary.runtimeSessionIncarnationId === reconciledSummary.runtimeSessionIncarnationId;
+			const incomingExplicitlyClearedInStrictlyNewerGeneration =
+				incomingSummary.antigravityObservedCycleMode === null &&
+				!sameIncarnation &&
+				(reconciledSummary.startedAt ?? 0) >= (persistedSummary.startedAt ?? 0) &&
+				reconciledSummary.updatedAt > persistedSummary.updatedAt;
+			if (
+				persistedCycleMode &&
+				incomingSummary.agentId === persistedSummary.agentId &&
+				((incomingCycleMode && persistedCycleMode.observedAtMs > incomingCycleMode.observedAtMs) ||
+					(!incomingCycleMode && !incomingExplicitlyClearedInStrictlyNewerGeneration))
+			) {
+				reconciledSummary = { ...reconciledSummary, antigravityObservedCycleMode: persistedCycleMode };
+			} else if (
+				reconciledSummary.antigravityObservedCycleMode &&
+				reconciledSummary.antigravityObservedCycleMode.nativeSessionId !== effectiveAntigravitySessionId
+			) {
+				reconciledSummary = { ...reconciledSummary, antigravityObservedCycleMode: null };
 			}
 		}
 		if (
@@ -628,9 +673,9 @@ async function readWorkspaceSessions(
 	return backfillSessionFacets(parsed);
 }
 
-async function readWorkspaceMeta(workspaceId: string): Promise<WorkspaceStateMeta> {
+async function readWorkspaceMeta(workspaceId: string, requireCompleteRead = false): Promise<WorkspaceStateMeta> {
 	const metaPath = getWorkspaceMetaPath(workspaceId);
-	const rawMeta = await readJsonFile(metaPath);
+	const rawMeta = await readJsonFile(metaPath, { requireCompleteRead });
 	return parsePersistedStateFile(metaPath, META_FILENAME, rawMeta, workspaceStateMetaSchema, {
 		revision: 0,
 		updatedAt: 0,
@@ -1287,6 +1332,78 @@ export async function probeHookReviewLifecycleWorkspaceSnapshotCommitReadiness(w
 	}
 }
 
+// 同一次启动内身份与会话状态都没变时，盘上快照最多比最新一次确认早这么久。
+const RECONFIRMED_NATIVE_IDENTITY_PERSISTENCE_INTERVAL_MS = 60_000;
+
+// 随工具调用不断变化、重启后稍旧也不影响判断的观测值。其余字段（含以后新增的）一有变化就立即落盘，
+// 所以新增这类观测值时要加进来，否则每个工具 hook 又会重写整份快照。
+const OBSERVATIONS_ALLOWED_TO_LAG_ON_DISK = {
+	updatedAt: undefined,
+	lastOutputAt: undefined,
+	lastHookAt: undefined,
+	latestHookActivity: undefined,
+	lastEffectiveAgentConversationActivityObservation: undefined,
+	lastAgentConversationPromptCacheReferenceObservation: undefined,
+	contextUsage: undefined,
+} satisfies Partial<Record<keyof RuntimeTaskSessionSummary, undefined>>;
+
+function omitObservationsAllowedToLagOnDisk(summary: RuntimeTaskSessionSummary): unknown {
+	// 盘上是 JSON，比较前同样去掉 undefined 属性。
+	return JSON.parse(
+		JSON.stringify({
+			...summary,
+			...OBSERVATIONS_ALLOWED_TO_LAG_ON_DISK,
+			// 后台工作里只有在途工具数与 shell 探测随工具调用变化；子代理数接回后还用来判断是否卡住，不能滞后。
+			activeBackgroundWork: {
+				runningTaskCount: 0,
+				runningSubagentCount: 0,
+				pendingInputCount: 0,
+				...summary.activeBackgroundWork,
+				inFlightToolCallCount: undefined,
+				hasLiveShellToolProcess: undefined,
+			},
+			agentNativeConversationSessionIdentity: {
+				...summary.agentNativeConversationSessionIdentity,
+				observedAt: undefined,
+			},
+		}),
+	);
+}
+
+interface PersistedNativeIdentityConfirmation {
+	launch: string;
+	identity: RuntimeAgentNativeConversationSessionIdentity;
+	// 盘上的确认不早于这一刻，之后的确认才可以不写盘。
+	mayLagFrom: number;
+}
+
+// 本进程里各会话最近一次写进盘里的身份确认；写盘失败的不算。
+const lastPersistedNativeIdentityConfirmationByTask = new Map<string, PersistedNativeIdentityConfirmation>();
+
+function resolveNativeIdentityConfirmation(
+	lastPersisted: PersistedNativeIdentityConfirmation | undefined,
+	summary: RuntimeTaskSessionSummary,
+	identity: RuntimeAgentNativeConversationSessionIdentity,
+	savedIdentity: RuntimeAgentNativeConversationSessionIdentity | null | undefined,
+): PersistedNativeIdentityConfirmation {
+	const launch = `${summary.runtimeSessionIncarnationId}/${summary.startedAt}`;
+	// 换了身份的，之后一分钟内仍逐次落盘（重新拉起也不缩短）：旧身份的 hook 可能这时才捕获、重启后才送达，
+	// 只有盘上是最新的确认时间才拒绝得了它。别的写入可能已先把新身份带进盘里，所以也和本进程上次写的比。
+	const replacesAnotherIdentity = [savedIdentity, lastPersisted?.identity].some(
+		(known) => known != null && !isSameAgentNativeConversationSessionIdentity(known, identity),
+	);
+	if (replacesAnotherIdentity) {
+		return {
+			launch,
+			identity,
+			mayLagFrom: identity.observedAt + RECONFIRMED_NATIVE_IDENTITY_PERSISTENCE_INTERVAL_MS,
+		};
+	}
+	// 每次启动的首次确认都落盘。
+	if (lastPersisted?.launch === launch) return lastPersisted;
+	return { launch, identity, mayLagFrom: Math.max(identity.observedAt, lastPersisted?.mayLagFrom ?? 0) };
+}
+
 // 身份是重启寻址所需的会话事实，不能等待浏览器保存 board 或正常关机才落盘。
 export async function persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(
 	workspaceId: string,
@@ -1305,8 +1422,9 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 		if (!identity || identity.sourceAgentId !== parsedSummary.agentId) {
 			throw new Error(`Native conversation identity does not match session "${taskId}".`);
 		}
-		const savedIdentity = sessions[taskId]?.agentNativeConversationSessionIdentity;
-		// 同身份的新确认也要落盘，跨重启保留拒绝迟到旧身份的时间水位。
+		const savedSummary = sessions[taskId];
+		const savedIdentity = savedSummary?.agentNativeConversationSessionIdentity;
+		// 同身份的新确认也要推进盘上水位（同一次启动内可滞后，见下），跨重启保留拒绝迟到旧身份的依据。
 		if (
 			savedIdentity?.sourceAgentId === identity.sourceAgentId &&
 			(savedIdentity.observedAt > identity.observedAt ||
@@ -1315,11 +1433,29 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 		) {
 			return "already_persisted_without_write";
 		}
+		const confirmationKey = `${workspaceId}/${taskId}`;
+		const confirmation = resolveNativeIdentityConfirmation(
+			lastPersistedNativeIdentityConfirmationByTask.get(confirmationKey),
+			parsedSummary,
+			identity,
+			savedIdentity,
+		);
 		const nextSessions = { ...sessions, [taskId]: parsedSummary };
 		// 同一身份的再次确认（每个带 session id 的 hook 都会来一次）只推进 observedAt 水位：不动 revision。
 		// 推 revision 会让所有客户端整板重水合、让在途的整板保存冲突，曾把浏览器里尚未落盘的新卡整张抹掉（cf427）。
 		// 迟到的陈旧快照仍拿不回旧水位：saveWorkspaceState 在同一把目录锁内按 observedAt 保留较新的盘上身份。
 		if (savedIdentity && isSameAgentNativeConversationSessionIdentity(savedIdentity, identity)) {
+			// 每次提交都重写整份快照，短时间内只有观测值变化时不写。
+			if (
+				savedIdentity.observedAt >= confirmation.mayLagFrom &&
+				identity.observedAt - savedIdentity.observedAt < RECONFIRMED_NATIVE_IDENTITY_PERSISTENCE_INTERVAL_MS &&
+				isDeepStrictEqual(
+					omitObservationsAllowedToLagOnDisk(savedSummary),
+					omitObservationsAllowedToLagOnDisk(parsedSummary),
+				)
+			) {
+				return "already_persisted_without_write";
+			}
 			await commitWorkspaceStateSnapshotWithinLock(
 				workspaceId,
 				board,
@@ -1327,6 +1463,7 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 				{ ...currentMeta, updatedAt: Date.now() },
 				{ boardJsonText: await readWorkspaceBoardFileRawText(workspaceId) },
 			);
+			lastPersistedNativeIdentityConfirmationByTask.set(confirmationKey, confirmation);
 			return "persisted_reconfirmed_identity_observation_time_without_revision_change";
 		}
 		await commitWorkspaceStateSnapshotWithinLock(
@@ -1336,6 +1473,7 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 			{ revision: currentMeta.revision + 1, updatedAt: Date.now() },
 			{ boardJsonText: await readWorkspaceBoardFileRawText(workspaceId) },
 		);
+		lastPersistedNativeIdentityConfirmationByTask.set(confirmationKey, confirmation);
 		getRegisteredWorkspaceBoardPersistenceFunnelTaskMutationEventCapture()?.recordAgentConversationSessionNativeIdentityPersistedWithoutBlocking(
 			{
 				workspaceId,
@@ -1418,7 +1556,7 @@ export async function saveWorkspaceState(
 	cwd: string,
 	taskMutationIntentWithResolvedActor: TaskMutationIntentWithResolvedActor,
 	payload: RuntimeWorkspaceStateSaveRequest,
-): Promise<RuntimeWorkspaceStateResponse> {
+): Promise<RuntimeWorkspaceStateResponse & { ignoredLegacyColumnWrite?: true }> {
 	const parsedPayload = parseWorkspaceStateSavePayload(payload);
 	const context = await loadWorkspaceContext(cwd);
 	return await lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(context.workspaceId), async () => {
@@ -1436,6 +1574,7 @@ export async function saveWorkspaceState(
 		) {
 			throw new WorkspaceStateConflictError(expectedRevision, currentMeta.revision);
 		}
+		const requestedBoard = parsedPayload.board;
 		parsedPayload.board = preserveTaskNameVersionsAgainstIncomingBoardSnapshot(persistedBoard, parsedPayload.board);
 		// 简介与外部 Run 引用经显式字段操作写入；整板快照只保留当前代次的服务端事实。
 		const persistedTaskCardsById = new Map(
@@ -1548,6 +1687,27 @@ export async function saveWorkspaceState(
 			board,
 		);
 		board = preserveBacklogTaskStartReadinessAgainstClientBoardSnapshot(persistedBoard, board);
+		// 旧页面可能没有带回服务端管理的字段。全部恢复之后再区分纯移列与真实编辑。
+		const normalized = board;
+		board = preserveRuntimeSessionColumnPlacement(
+			persistedBoard,
+			requestedBoard,
+			normalized,
+			taskMutationIntentWithResolvedActor,
+		);
+		if (board !== normalized && sameBoardSnapshot(persistedBoard, board)) {
+			// 无效回写直接返回真实快照，避免新版本广播诱发旧页反复保存。
+			return {
+				...toWorkspaceStateResponse(
+					context,
+					persistedBoard,
+					removeTaskSessionSummariesOwnedByOtherWorkspacesFromWorkspaceSessions(context, persistedSessions)
+						.sessionsWithoutSummariesOwnedByOtherWorkspaces,
+					currentMeta.revision,
+				),
+				ignoredLegacyColumnWrite: true,
+			};
+		}
 		const nextRevision = currentMeta.revision + 1;
 		const nextMeta: WorkspaceStateMeta = {
 			revision: nextRevision,
@@ -1608,19 +1768,31 @@ export interface RuntimeWorkspaceAtomicMutationResponse<T> {
 }
 
 export async function mutateWorkspaceState<T>(
-	cwd: string,
+	cwd: string | RuntimeWorkspaceIndexEntry,
 	taskMutationIntentWithResolvedActor: TaskMutationIntentWithResolvedActor,
 	mutate: (
 		state: RuntimeWorkspaceStateResponse,
 	) => RuntimeWorkspaceAtomicMutationResult<T> | Promise<RuntimeWorkspaceAtomicMutationResult<T>>,
 ): Promise<RuntimeWorkspaceAtomicMutationResponse<T>> {
-	const context = await loadWorkspaceContext(cwd);
+	const registered = typeof cwd === "string" ? null : cwd;
+	const context =
+		typeof cwd === "string"
+			? await loadWorkspaceContext(cwd)
+			: await loadWorkspaceContext(cwd.repoPath, { autoCreateIfMissing: false });
+	if (registered && registered.workspaceId !== context.workspaceId)
+		throw new Error("项目归属已变更，不能写入原任务。");
 	return await lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(context.workspaceId), async () => {
+		if (
+			registered &&
+			(await readWorkspaceIndex({ requireCompleteRead: true })).entries[context.workspaceId]?.repoPath !==
+				registered.repoPath
+		)
+			throw new Error("项目已不在原登记路径，停止写入。");
 		const {
 			board: currentBoard,
 			sessions: currentSessions,
 			meta: currentMeta,
-		} = await prepareWorkspaceStateSnapshotForWriteWithinLock(context.workspaceId);
+		} = await prepareWorkspaceStateSnapshotForWriteWithinLock(context.workspaceId, !!registered);
 		await reconcileTaskMutationEventLedgerWithPersistedBoardWithinBoardLock(
 			context,
 			currentBoard,
@@ -1669,10 +1841,15 @@ export async function mutateWorkspaceState<T>(
 				mutatedSessionsRemoval.sessionsWithoutSummariesOwnedByOtherWorkspaces,
 			),
 		);
+		// 自动对账本身已经按当前主会话筛选；不能顺带挪动未持有生命周期锁的其他 Backlog 卡。
+		const actor = taskMutationIntentWithResolvedActor.resolvedKanbanActor;
+		const columnAutoflow =
+			actor.kanbanActorKind === "kanban_runtime_system_component" &&
+			actor.kanbanRuntimeSystemComponentName === SESSION_COLUMN_AUTOFLOW_COMPONENT;
 		let nextBoard = reconcileIncomingBoardToPreventStartedTasksFromReenteringBacklog(
 			currentBoard,
 			mutation.board,
-			nextSessions,
+			columnAutoflow ? {} : nextSessions,
 		);
 		if (!taskMutationIntentWithResolvedActor.backlogTaskProjectTransfer)
 			nextBoard = await captureRepositoryBaselinesForNewBacklogTaskCards(
@@ -1751,6 +1928,7 @@ type CommittedBoardColumnsListener = (
 	workspaceId: string,
 	previous: RuntimeBoardData,
 	current: RuntimeBoardData,
+	sessions: Record<string, RuntimeTaskSessionSummary>,
 ) => void;
 const committedBoardColumnsListeners = new Set<CommittedBoardColumnsListener>();
 
@@ -1815,7 +1993,7 @@ export async function writeWorkspaceStateFilesWithinBoardLockCapturingTaskMutati
 		});
 	}
 	for (const listener of committedBoardColumnsListeners)
-		listener(context.workspaceId, input.previousBoard, input.nextBoard);
+		listener(context.workspaceId, input.previousBoard, input.nextBoard, input.nextSessions);
 }
 
 function parseWorkspaceSnapshotBoard(
@@ -2084,12 +2262,18 @@ async function commitWorkspaceStateSnapshotWithinLock(
 }
 
 // 首次迁移只记录当前观测，保留原始字节，不推断旧协议下三个文件曾属于同一次提交。
-export async function prepareWorkspaceStateSnapshotForWriteWithinLock(workspaceId: string) {
+export async function prepareWorkspaceStateSnapshotForWriteWithinLock(
+	workspaceId: string,
+	requireCompleteRead = false,
+) {
 	await recoverWorkspaceStateSnapshotProjectionWithinLock(workspaceId);
 	const directoryPath = getWorkspaceDirectoryPath(workspaceId);
-	const meta = await readWorkspaceMeta(workspaceId);
-	const board = await readWorkspaceBoard(workspaceId);
-	const sessions = await readWorkspaceSessions(workspaceId);
+	const meta = await readWorkspaceMeta(workspaceId, requireCompleteRead);
+	const board = await readWorkspaceBoard(workspaceId, {
+		requireCompleteRead,
+		requireExistingBoard: requireCompleteRead,
+	});
+	const sessions = await readWorkspaceSessions(workspaceId, { requireCompleteRead });
 	if (!meta.workspaceStateSnapshotCommitId) {
 		const [boardJsonText, sessionsJsonText, metaJsonText] = await Promise.all(
 			[BOARD_FILENAME, SESSIONS_FILENAME, META_FILENAME].map((filename) =>

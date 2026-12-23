@@ -29,6 +29,7 @@ export function resetActivePeerInstanceTaskTargetForTest(): void {
 // 它们会在 CLI 进程里读写本机的项目状态文件，对着另一个实例的项目执行只会读错或写错地方。
 export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<string> = new Set([
 	"get",
+	"search",
 	"list",
 	"conversation-session list",
 	"conversation-session get",

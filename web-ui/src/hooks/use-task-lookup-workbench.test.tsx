@@ -67,6 +67,24 @@ afterEach(async () => {
 });
 
 describe("查卡进度订阅与迟到响应", () => {
+	it("Spotlight 直达搜会话时保留待发问题，不发起模型查询，普通打开回到原工作台", async () => {
+		await mount();
+		await act(async () => current().setDraftQuestion("保留草稿"));
+		await act(async () => current().open({ evidenceQuery: "用户决定", workspaceIds: ["peer~project", "other"] }));
+		expect(current().evidenceSeed).toMatchObject({
+			evidenceQuery: "用户决定",
+			workspaceIds: ["peer~project", "other"],
+		});
+		expect(current().showEvidence).toBe(true);
+		expect(current().draftQuestion).toBe("保留草稿");
+		expect(queries.create).not.toHaveBeenCalled();
+		expect(queries.submit).not.toHaveBeenCalled();
+		await act(async () => current().close());
+		await act(async () => current().open());
+		expect(current().showEvidence).toBe(false);
+		expect(current().evidenceSeed).toBeNull();
+		await act(async () => current().setDraftQuestion(""));
+	});
 	it.each(["resubmitQuestion", "retryTurn"] as const)("%s 在新的单轮会话提交，不复制未发草稿", async (action) => {
 		const prev = conversation();
 		const turn: TaskLookupConversation["turns"][number] = {

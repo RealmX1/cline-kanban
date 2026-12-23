@@ -10,7 +10,20 @@ import type { ReactNode } from "react";
 // docs/exploratory-mode-host-integration.md §3b）。所以它必须是一次明确的点击，
 // 按钮上写明代价，绝不做成自动刷新。
 
-import { ChevronDown, ChevronRight, GitBranch, Maximize2, RefreshCw, TriangleAlert } from "lucide-react";
+import {
+	Bookmark,
+	ChevronDown,
+	ChevronRight,
+	Clock,
+	GitBranch,
+	GitFork,
+	Lightbulb,
+	Maximize2,
+	MessageCircleQuestion,
+	Milestone,
+	RefreshCw,
+	TriangleAlert,
+} from "lucide-react";
 import { type ReactElement, useState } from "react";
 import { showAppToast } from "@/components/app-toaster";
 import {
@@ -20,6 +33,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip } from "@/components/ui/tooltip";
 import { ExpandedForegroundViewSurface } from "@/expanded-foreground-view/expanded-foreground-view-surface";
 import { useExpandedForegroundViewSurface } from "@/expanded-foreground-view/use-expanded-foreground-view-surface";
 import type { ExplorationThreadGraphData } from "@/hooks/use-exploration-thread-graph";
@@ -28,6 +42,13 @@ import { requestExplorationThreadGraphMaintenance } from "@/runtime/exploration-
 const STALE_REASON_DISPLAY: Record<string, string> = {
 	new_turns_not_yet_placed: "有新轮次尚未归位",
 	turn_source_signature_changed: "转录已变化，归属待复核",
+};
+
+const EVENT_MARK_VISUAL: Readonly<Record<string, { Icon: typeof Bookmark; label: string; className: string }>> = {
+	milestone: { Icon: Milestone, label: "里程碑", className: "text-status-green" },
+	decision_point: { Icon: GitFork, label: "决策点", className: "text-status-purple" },
+	open_question: { Icon: MessageCircleQuestion, label: "待决问题", className: "text-status-gold" },
+	finding_candidate: { Icon: Lightbulb, label: "候选发现", className: "text-status-cyan" },
 };
 
 const NOT_STARTED_REASON_DISPLAY: Record<string, string> = {
@@ -162,17 +183,20 @@ export function ExplorationThreadGraphPanel({
 					<GitBranch className="size-3.5 shrink-0 text-muted-foreground" />
 					{!headerNavigationContent ? <span className="text-xs font-medium">探索地图</span> : null}
 					{turnRows.length > 0 ? (
-						<span className="text-[11px] text-muted-foreground">
+						<span className="truncate text-[11px] text-muted-foreground">
 							{threadCount} 条线 · {turnRows.length} 轮
 						</span>
 					) : null}
 					{view?.staleReason ? (
-						<span
-							className="ml-auto rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-400"
-							title={STALE_REASON_DISPLAY[view.staleReason] ?? "图已过期"}
-						>
-							待更新
-						</span>
+						<Tooltip content={STALE_REASON_DISPLAY[view.staleReason] ?? "图已过期"} side="top">
+							<span
+								role="img"
+								aria-label="待更新"
+								className="ml-auto inline-flex items-center rounded bg-amber-500/15 px-1 py-0.5 text-amber-400"
+							>
+								<Clock size={11} aria-hidden="true" />
+							</span>
+						</Tooltip>
 					) : null}
 				</button>
 				{!surface.isExpanded ? (
@@ -278,8 +302,14 @@ export function ExplorationThreadGraphPanel({
 														{threadTitle ?? "尚未归位"}
 													</span>
 													{turnRow.eventMarks.length > 0 ? (
-														<span className="shrink-0 text-[10px] text-sky-400">
-															{turnRow.eventMarks.length} 个标注
+														<span
+															role="img"
+															className="inline-flex shrink-0 items-center gap-0.5 text-[10px] text-sky-400"
+															title={`${turnRow.eventMarks.length} 个标注`}
+															aria-label={`${turnRow.eventMarks.length} 个标注`}
+														>
+															<Bookmark size={10} aria-hidden="true" />
+															<span>{turnRow.eventMarks.length}</span>
 														</span>
 													) : null}
 												</div>
@@ -306,15 +336,27 @@ export function ExplorationThreadGraphPanel({
 														))}
 													</div>
 												) : null}
-												{turnRow.eventMarks.map((eventMark) => (
-													<div
-														key={`${eventMark.mark}-${eventMark.note ?? ""}`}
-														className="text-sky-400/90"
-													>
-														{eventMark.mark}
-														{eventMark.note === null ? "" : `：${eventMark.note}`}
-													</div>
-												))}
+												{turnRow.eventMarks.map((eventMark) => {
+													const markVisual = EVENT_MARK_VISUAL[eventMark.mark];
+													const MarkIcon = markVisual?.Icon ?? Bookmark;
+													const markLabel = markVisual?.label ?? eventMark.mark;
+													return (
+														<div
+															key={`${eventMark.mark}-${eventMark.note ?? ""}`}
+															className={cn(
+																"flex items-start gap-1.5",
+																markVisual?.className ?? "text-sky-400/90",
+															)}
+															title={eventMark.mark}
+														>
+															<MarkIcon size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+															<span>
+																{markLabel}
+																{eventMark.note === null ? "" : `：${eventMark.note}`}
+															</span>
+														</div>
+													);
+												})}
 											</div>
 										) : null}
 									</div>

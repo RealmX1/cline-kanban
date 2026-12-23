@@ -73,6 +73,36 @@ describe("条件 diff 与浏览器会话投影", () => {
 			}).agentSessionForkReplayLaunchArguments,
 		).toBeUndefined();
 	});
+	it("旧页面整板保存丢掉错误记录时，同一回合内以运行时为准；已进入新回合则不带回", () => {
+		const persisted = runtimeTaskSessionSummarySchema.parse({
+			taskId: "task",
+			state: "awaiting_review",
+			agentId: "claude",
+			workspacePath: "/isolated",
+			pid: 1,
+			startedAt: 1,
+			updatedAt: 1,
+			lastOutputAt: 1,
+			reviewReason: "hook",
+			exitCode: null,
+			lastHookAt: null,
+			runtimeSessionIncarnationId: "generation",
+			agentResponseGenerationTurnSequence: 4,
+			agentTurnFailureReportedByHarness: {
+				failureType: "rate_limit",
+				observedAtMs: 5,
+				runtimeSessionIncarnationId: "generation",
+				turnSequence: 4,
+			},
+		});
+		const { agentTurnFailureReportedByHarness, ...fromOldPage } = projectTaskSessionSummaryForBrowser(persisted);
+		expect(agentTurnFailureReportedByHarness).toBeDefined();
+		const preserved = (incoming: typeof fromOldPage) =>
+			preserveRuntimeOnlySessionFieldsFromSameGeneration(persisted, incoming).agentTurnFailureReportedByHarness;
+		expect(preserved(fromOldPage)).toEqual(persisted.agentTurnFailureReportedByHarness);
+		expect(preserved({ ...fromOldPage, agentResponseGenerationTurnSequence: 5 })).toBeUndefined();
+		expect(preserved({ ...fromOldPage, runtimeSessionIncarnationId: "new-generation" })).toBeUndefined();
+	});
 	it("旧记录只在任务、项目、启动时间均相同且两侧都没有原生代际时保留内部字段", () => {
 		const persisted = runtimeTaskSessionSummarySchema.parse({
 			taskId: "task",

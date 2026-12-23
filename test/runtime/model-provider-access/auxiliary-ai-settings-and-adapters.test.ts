@@ -18,6 +18,9 @@ import {
 } from "../../../src/model-provider-access/task-assistance-model-provider-routing";
 import { createTempDir } from "../../utilities/temp-dir";
 
+const testCredential = "fixture-key";
+const errorMarker = "fixture-SHOULD_NOT_LEAK";
+
 afterEach(() => vi.unstubAllEnvs());
 
 it("旧路由可读，备用的配置可用于起名，用途覆盖及提示词经 SDK 保留到请求", async () => {
@@ -25,7 +28,7 @@ it("旧路由可读，备用的配置可用于起名，用途覆盖及提示词�
 	vi.stubEnv("KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT", storage.path);
 	vi.stubEnv("KANBAN_MODEL_PROVIDER_MINIMAX_API_KEY", "");
 	vi.stubEnv("KANBAN_MODEL_PROVIDER_DEEPSEEK_API_KEY", "");
-	vi.stubEnv("KANBAN_MODEL_PROVIDER_FIXTURE_API_KEY", "fixture-key");
+	vi.stubEnv("KANBAN_MODEL_PROVIDER_FIXTURE_API_KEY", testCredential);
 	const requests: Array<{ body: unknown; authorization?: string; path?: string }> = [];
 	const server = createServer(async (request, response) => {
 		const buffers: Buffer[] = [];
@@ -101,7 +104,7 @@ it("旧路由可读，备用的配置可用于起名，用途覆盖及提示词�
 		).toMatchObject({ status: "completed", parsedJsonObject: { ok: true } });
 		expect(requests[0]).toMatchObject({
 			path: "/chat/completions",
-			authorization: "Bearer fixture-key",
+			authorization: `Bearer ${testCredential}`,
 			body: {
 				reasoning_effort: "high",
 				thinking: { type: "enabled" },
@@ -143,7 +146,12 @@ it("升级保留旧默认，单个用途或兼容入口可明确选择共享路�
 	vi.stubEnv("KANBAN_MODEL_PROVIDER_MINIMAX_MODEL_ID", "model");
 	vi.stubEnv("KANBAN_MODEL_PROVIDER_DEEPSEEK_API_KEY", "another-fixture-key");
 	try {
-		await writeFile(join(storage.path, "kanban-model-provider-settings.json"), "{}");
+		await writeFile(
+			join(storage.path, "kanban-model-provider-settings.json"),
+			JSON.stringify({
+				taskAssistanceRoutingSettings: { preferredModelProviderId: "minimax", fallbackModelProviderId: "deepseek" },
+			}),
+		);
 		expect((await readAuxiliaryAiPurposeAvailability("notification_assessment")).status).toBe("unconfigured");
 		const { settings, auxiliaryAi } = await getNotificationIntelligenceSettings();
 		expect(auxiliaryAi.purposeRoutes.notification_assessment).toBeUndefined();
@@ -318,7 +326,7 @@ it("MiniMax 适配器维持低推理默认、剥离前导思考并按回包记�
 			credential: {
 				modelProviderId: "minimax",
 				adapterId: "minimax",
-				apiKey: "fixture",
+				apiKey: testCredential,
 				baseUrl: "https://fixture.invalid/v1",
 				modelId: "MiniMax-M3.1-Flash",
 			},
@@ -368,7 +376,7 @@ it.each([
 			credential: {
 				modelProviderId: "compat-fixture",
 				adapterId: "openai_compatible",
-				apiKey: "fixture",
+				apiKey: testCredential,
 				baseUrl: "https://fixture.invalid/v1",
 				modelId: "fixture-model",
 			},
@@ -576,7 +584,7 @@ it("OpenAI Responses 适配器走 SSE 流式保活，准确解析 JSON、缓存�
 							id: "resp_fail_pre",
 							model: "gpt-6.2-sol-2026",
 							status: "failed",
-							error: { code: "rate_limit_exceeded", message: "sk-SHOULD_NOT_LEAK" },
+							error: { code: "rate_limit_exceeded", message: errorMarker },
 							usage: { input_tokens: 20, output_tokens: 0, total_tokens: 20 },
 						},
 					},
@@ -610,7 +618,7 @@ it("OpenAI Responses 适配器走 SSE 流式保活，准确解析 JSON、缓存�
 							id: "resp_fail_post",
 							model: "gpt-6.2-sol-2026",
 							status: "failed",
-							error: { code: "server_error", message: "sk-SHOULD_NOT_LEAK" },
+							error: { code: "server_error", message: errorMarker },
 							usage: { input_tokens: 25, output_tokens: 4, total_tokens: 29 },
 						},
 					},
@@ -653,7 +661,7 @@ it("OpenAI Responses 适配器走 SSE 流式保活，准确解析 JSON、缓存�
 		const credential = {
 			modelProviderId: "openai",
 			adapterId: "openai" as const,
-			apiKey: "sk-openai-fixture",
+			apiKey: testCredential,
 			baseUrl: `http://127.0.0.1:${address.port}/v1`,
 			modelId: "gpt-6.2-sol",
 		};
@@ -705,7 +713,7 @@ it("OpenAI Responses 适配器走 SSE 流式保活，准确解析 JSON、缓存�
 			unavailableReason: "request_failed",
 			unavailableDetail: "模型服务报告生成失败。",
 		});
-		expect(JSON.stringify(failedBefore)).not.toContain("sk-SHOULD_NOT_LEAK");
+		expect(JSON.stringify(failedBefore)).not.toContain(errorMarker);
 		expect(observeAttempt).toHaveBeenLastCalledWith(
 			expect.objectContaining({
 				httpStatusCode: 200,
@@ -721,7 +729,7 @@ it("OpenAI Responses 适配器走 SSE 流式保活，准确解析 JSON、缓存�
 			unavailableReason: "request_failed",
 			unavailableDetail: "模型服务报告生成失败。",
 		});
-		expect(JSON.stringify(failedAfter)).not.toContain("sk-SHOULD_NOT_LEAK");
+		expect(JSON.stringify(failedAfter)).not.toContain(errorMarker);
 		expect(observeAttempt).toHaveBeenLastCalledWith(
 			expect.objectContaining({
 				httpStatusCode: 200,

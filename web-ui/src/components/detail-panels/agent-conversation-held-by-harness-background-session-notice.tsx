@@ -8,10 +8,12 @@
 //      草稿）都会丢，已记录的对话保留。
 // 为什么不在这里替人判断：「能不能丢」只有人知道，服务端只负责在安全时自动接回。
 
-import { AlertTriangle, Copy, Hand } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Copy, Hand } from "lucide-react";
 import { type ReactElement, useState } from "react";
 
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
 import {
 	AlertDialog,
 	AlertDialogAction,
@@ -23,7 +25,11 @@ import {
 	AlertDialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
-import type { RuntimeHarnessBackgroundSessionReclaimBlockedReason, RuntimeTaskSessionSummary } from "@/runtime/types";
+import type {
+	RuntimeAgentNativeConversationHeldByHarnessBackgroundSessionObservation,
+	RuntimeHarnessBackgroundSessionReclaimBlockedReason,
+	RuntimeTaskSessionSummary,
+} from "@/runtime/types";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
 
 const DESCRIPTION_OF_WHY_HARNESS_BACKGROUND_SESSION_WAS_NOT_RECLAIMED: Record<
@@ -38,23 +44,74 @@ const DESCRIPTION_OF_WHY_HARNESS_BACKGROUND_SESSION_WAS_NOT_RECLAIMED: Record<
 	background_session_did_not_release_after_stop: "停止它之后它仍没有释放这段对话",
 };
 
-interface AgentConversationHeldByHarnessBackgroundSessionNoticeProps {
-	summary: RuntimeTaskSessionSummary | null;
+interface BackgroundSessionActions {
 	isRestartingAgentSession: boolean;
 	onForceStopHarnessBackgroundSessionAndResumeHere: () => Promise<void>;
 }
 
 export function AgentConversationHeldByHarnessBackgroundSessionNotice({
+	workspaceId,
 	summary,
-	isRestartingAgentSession,
-	onForceStopHarnessBackgroundSessionAndResumeHere,
-}: AgentConversationHeldByHarnessBackgroundSessionNoticeProps): ReactElement | null {
-	const [isTakeoverConfirmOpen, setIsTakeoverConfirmOpen] = useState(false);
-	const [hasCopiedAttachCommand, setHasCopiedAttachCommand] = useState(false);
+	...actions
+}: BackgroundSessionActions & {
+	workspaceId: string | null;
+	summary: RuntimeTaskSessionSummary | null;
+}): ReactElement | null {
 	const observation = summary?.agentNativeConversationHeldByHarnessBackgroundSessionObservation;
 	if (!observation) {
 		return null;
 	}
+	// 每个终端只记最近收起的一条。只有接管目标变化才重置确认框和复制状态。
+	const storageKey = `kanban:collapsed-background-session-notice:${JSON.stringify([workspaceId, summary.taskId])}`;
+	return (
+		<BackgroundSessionNotice
+			key={JSON.stringify([storageKey, observation.nativeSessionId, observation.harnessBackgroundSessionShortId])}
+			storageKey={storageKey}
+			observation={observation}
+			{...actions}
+		/>
+	);
+}
+
+function BackgroundSessionNotice({
+	storageKey,
+	observation,
+	isRestartingAgentSession,
+	onForceStopHarnessBackgroundSessionAndResumeHere,
+}: BackgroundSessionActions & {
+	storageKey: string;
+	observation: RuntimeAgentNativeConversationHeldByHarnessBackgroundSessionObservation;
+}): ReactElement {
+	// 普通摘要推送不重置，运行时重启可能只改变等待状态而沿用观测时间。
+	const observationKey = JSON.stringify([
+		observation.nativeSessionId,
+		observation.harnessBackgroundSessionShortId,
+		observation.observedAt,
+		observation.reclaimBlockedReason,
+		observation.automaticReclaimWatchActive,
+	]);
+	const [collapsedObservationKey, setCollapsedObservationKey] = useState(() => {
+		try {
+			return window.sessionStorage.getItem(storageKey);
+		} catch {
+			return null;
+		}
+	});
+	const isCollapsed = collapsedObservationKey === observationKey;
+	const [isTakeoverConfirmOpen, setIsTakeoverConfirmOpen] = useState(false);
+	const [hasCopiedAttachCommand, setHasCopiedAttachCommand] = useState(false);
+	const toggleCollapsed = () => {
+		setCollapsedObservationKey(isCollapsed ? null : observationKey);
+		try {
+			if (isCollapsed) {
+				window.sessionStorage.removeItem(storageKey);
+			} else {
+				window.sessionStorage.setItem(storageKey, observationKey);
+			}
+		} catch {
+			// 禁用存储或配额不足时，仍可在当前面板收起和展开。
+		}
+	};
 	const attachCommand = `claude attach ${observation.harnessBackgroundSessionShortId}`;
 	const copyAttachCommand = async () => {
 		try {
@@ -65,36 +122,66 @@ export function AgentConversationHeldByHarnessBackgroundSessionNotice({
 		}
 	};
 	return (
-		<div className="flex flex-col gap-2 border-t border-status-orange/30 bg-status-orange/10 px-3 py-2 text-[12px]">
-			<div className="flex items-start gap-2 text-status-orange">
-				<AlertTriangle size={14} className="mt-0.5 shrink-0" />
-				<span>
-					这段对话在 Claude Code 后台会话 {observation.harnessBackgroundSessionShortId} 里（例如终端里执行过
-					/background，或在空输入框按了 ←），
-					{DESCRIPTION_OF_WHY_HARNESS_BACKGROUND_SESSION_WAS_NOT_RECLAIMED[observation.reclaimBlockedReason]}
-					，为了不丢东西没有自动收回。
-					{observation.automaticReclaimWatchActive
-						? "Kanban 正在盯着它，能安全收回时会自动接回这个终端。"
-						: // 停止的原因不止一种（时限、人工停止 / 启动、运行时重启、终端里已有活会话……），观测里也不记是哪一种，
-							// 所以不在文案里枚举，免得列举跟不上取消点而说错。
-							"Kanban 已停止自动等待；处理完后重启终端即可接回。"}
-				</span>
-			</div>
-			<div className="flex flex-wrap items-center gap-2">
+		<div className="@container flex min-w-0 flex-col gap-2 border-t border-status-orange/30 bg-status-orange/10 px-3 py-1.5 text-xs">
+			<div className={cn("flex gap-1.5 text-status-orange", isCollapsed ? "items-center" : "items-start")}>
+				<AgentBrandIcon
+					agentId="claude"
+					size={14}
+					className={cn(!isCollapsed && "mt-1")}
+					colorClassName="text-status-orange"
+				/>
+				{isCollapsed ? (
+					<span className="flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap leading-6">
+						<span className="hidden @[280px]:inline">
+							<span className="hidden @[360px]:inline">Claude Code </span>后台会话
+						</span>
+						<span className="font-mono">{observation.harnessBackgroundSessionShortId}</span>
+						<span className="truncate">
+							· {observation.automaticReclaimWatchActive ? "正在自动等待" : "已停止自动等待"}
+						</span>
+					</span>
+				) : (
+					<span className="min-w-0 flex-1 py-0.5">
+						这段对话在 Claude Code 后台会话 {observation.harnessBackgroundSessionShortId} 里（例如终端里执行过
+						/background，或在空输入框按了 ←），
+						{DESCRIPTION_OF_WHY_HARNESS_BACKGROUND_SESSION_WAS_NOT_RECLAIMED[observation.reclaimBlockedReason]}
+						，为了不丢东西没有自动收回。
+						{observation.automaticReclaimWatchActive
+							? "Kanban 正在盯着它，能安全收回时会自动接回这个终端。"
+							: // 停止的原因不止一种（时限、人工停止 / 启动、运行时重启、终端里已有活会话……），观测里也不记是哪一种，
+								// 所以不在文案里枚举，免得列举跟不上取消点而说错。
+								"Kanban 已停止自动等待；处理完后重启终端即可接回。"}
+					</span>
+				)}
 				<Button
-					size="sm"
-					variant="default"
-					disabled={isRestartingAgentSession}
-					onClick={() => setIsTakeoverConfirmOpen(true)}
+					variant="ghost"
+					size="compact"
+					className="shrink-0 text-status-orange! [@media(hover:none),(pointer:coarse)]:-my-1.5 [@media(hover:none),(pointer:coarse)]:min-h-11 [@media(hover:none),(pointer:coarse)]:min-w-11"
+					aria-expanded={!isCollapsed}
+					aria-label={isCollapsed ? "展开后台会话提示" : "收起后台会话提示"}
+					icon={isCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+					onClick={toggleCollapsed}
 				>
-					{isRestartingAgentSession ? <Spinner size={12} /> : <Hand size={12} />}
-					<span className="ml-1.5">停止后台会话并在这里续跑</span>
-				</Button>
-				<Button size="sm" variant="ghost" onClick={() => void copyAttachCommand()}>
-					<Copy size={12} />
-					<span className="ml-1.5 font-mono">{hasCopiedAttachCommand ? "已复制" : attachCommand}</span>
+					{isCollapsed ? "展开" : "收起"}
 				</Button>
 			</div>
+			{!isCollapsed && (
+				<div className="flex flex-wrap items-center gap-2">
+					<Button
+						size="sm"
+						variant="default"
+						disabled={isRestartingAgentSession}
+						onClick={() => setIsTakeoverConfirmOpen(true)}
+					>
+						{isRestartingAgentSession ? <Spinner size={12} /> : <Hand size={12} />}
+						<span className="ml-1.5">停止后台会话并在这里续跑</span>
+					</Button>
+					<Button size="sm" variant="ghost" onClick={() => void copyAttachCommand()}>
+						{hasCopiedAttachCommand ? <Check size={12} className="text-status-green" /> : <Copy size={12} />}
+						<span className="ml-1.5 font-mono">{hasCopiedAttachCommand ? "已复制" : attachCommand}</span>
+					</Button>
+				</div>
+			)}
 			<AlertDialog
 				open={isTakeoverConfirmOpen}
 				onOpenChange={(isOpen) => {

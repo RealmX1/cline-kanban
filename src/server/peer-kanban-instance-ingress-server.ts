@@ -762,6 +762,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				releasesTasksToPeerInstances: localSettings.releasesTasksToPeerInstances,
 				peerProtocolVersionCompatible: true,
 				supportsTaskVisualizationRead: true,
+				supportsTaskEvidenceSearch: true,
 				defaultAgentId: advertisedAgents.defaultAgentId,
 				...(advertisedAgents.installedAgentIds !== undefined
 					? { installedAgentIds: advertisedAgents.installedAgentIds }

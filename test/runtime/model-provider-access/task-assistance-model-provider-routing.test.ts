@@ -22,6 +22,7 @@ const request = {
 	userPrompt: "选择项目",
 	requestTimeoutMs: 100,
 };
+const routingSettings = { preferredModelProviderId: "minimax", fallbackModelProviderId: "deepseek" };
 const environmentVariables = {
 	KANBAN_MODEL_PROVIDER_MINIMAX_API_KEY: "fixture-minimax",
 	KANBAN_MODEL_PROVIDER_MINIMAX_BASE_URL: "https://minimax.invalid/v1",
@@ -42,6 +43,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 		const directory = createTempDir("task-assistance-restart-");
 		try {
 			await requestTaskAssistanceJsonObject(request, outputSchema, {
+				routingSettings,
 				environmentVariables,
 				storageDirectoryPath: directory.path,
 				now: () => 1000,
@@ -57,7 +59,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 				[1001, "deepseek"],
 				[61001, "minimax"],
 			] as const) {
-				const script = `import {z} from 'zod'; import {requestTaskAssistanceJsonObject} from ${JSON.stringify(moduleUrl)}; const urls=[]; const result=await requestTaskAssistanceJsonObject(${JSON.stringify(request)},z.object({workspaceId:z.string()}),{environmentVariables:${JSON.stringify(environmentVariables)},storageDirectoryPath:${JSON.stringify(directory.path)},now:()=>${now},fetchImplementation:async url=>{urls.push(String(url));return new Response(JSON.stringify({choices:[{message:{content:'{"workspaceId":"registered"}'}}]}));}}); console.log(JSON.stringify({status:result.status,urls}));`;
+				const script = `import {z} from 'zod'; import {requestTaskAssistanceJsonObject} from ${JSON.stringify(moduleUrl)}; const urls=[]; const result=await requestTaskAssistanceJsonObject(${JSON.stringify(request)},z.object({workspaceId:z.string()}),{routingSettings:${JSON.stringify(routingSettings)},environmentVariables:${JSON.stringify(environmentVariables)},storageDirectoryPath:${JSON.stringify(directory.path)},now:()=>${now},fetchImplementation:async url=>{urls.push(String(url));return new Response(JSON.stringify({choices:[{message:{content:'{"workspaceId":"registered"}'}}]}));}}); console.log(JSON.stringify({status:result.status,urls}));`;
 				const child = await promisify(execFile)(
 					process.execPath,
 					["--import", "tsx", "--input-type=module", "--eval", script],
@@ -95,6 +97,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 			.mockImplementation(async () => completion());
 		try {
 			const result = await requestTaskAssistanceJsonObject({ ...request, requestTimeoutMs: 10 }, outputSchema, {
+				routingSettings,
 				environmentVariables,
 				storageDirectoryPath: directory.path,
 				fetchImplementation,
@@ -110,6 +113,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 		const fetchImplementation = vi.fn().mockResolvedValue(completion());
 		try {
 			const result = await requestTaskAssistanceJsonObject(request, outputSchema, {
+				routingSettings,
 				environmentVariables,
 				storageDirectoryPath: directory.path,
 				fetchImplementation,
@@ -151,6 +155,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 				)
 				.mockImplementation(async () => completion());
 			const options = {
+				routingSettings,
 				environmentVariables,
 				storageDirectoryPath: directory.path,
 				fetchImplementation,
@@ -190,6 +195,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 			);
 		try {
 			const result = await requestTaskAssistanceJsonObject(request, outputSchema, {
+				routingSettings,
 				environmentVariables: { KANBAN_MODEL_PROVIDER_DEEPSEEK_API_KEY: "fixture" },
 				storageDirectoryPath: directory.path,
 				fetchImplementation,
@@ -215,7 +221,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 			const result = await requestTaskAssistanceJsonObject(
 				{ ...request, abortSignal: controller.signal },
 				outputSchema,
-				{ environmentVariables, storageDirectoryPath: directory.path, fetchImplementation },
+				{ routingSettings, environmentVariables, storageDirectoryPath: directory.path, fetchImplementation },
 			);
 			expect(result).toMatchObject({ status: "unavailable", unavailableReason: "execution_cancelled" });
 			expect(fetchImplementation).toHaveBeenCalledTimes(1);
@@ -228,6 +234,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 		const fetchImplementation = vi.fn().mockResolvedValue(new Response("", { status: 503 }));
 		try {
 			const first = await requestTaskAssistanceJsonObject(request, outputSchema, {
+				routingSettings,
 				environmentVariables,
 				storageDirectoryPath: directory.path,
 				fetchImplementation,
@@ -254,11 +261,13 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 			.mockImplementation(async () => completion());
 		try {
 			await requestTaskAssistanceJsonObject(request, outputSchema, {
+				routingSettings,
 				environmentVariables,
 				storageDirectoryPath: directory.path,
 				fetchImplementation,
 			});
 			await requestTaskAssistanceJsonObject(request, outputSchema, {
+				routingSettings,
 				environmentVariables: {
 					...environmentVariables,
 					KANBAN_MODEL_PROVIDER_MINIMAX_MODEL_ID: "MiniMax-M3.1-Flash",
@@ -312,7 +321,7 @@ describe("辅助 AI 的有界 API 主备路由", () => {
 			const result = await requestTaskAssistanceJsonObject(
 				{ ...request, questionImages: [{ id: "image", name: "图", mimeType: "image/png", data: "aW1hZ2U=" }] },
 				outputSchema,
-				{ environmentVariables, storageDirectoryPath: directory.path, fetchImplementation },
+				{ routingSettings, environmentVariables, storageDirectoryPath: directory.path, fetchImplementation },
 			);
 			expect(result).toMatchObject({ status: "unavailable", unavailableReason: "request_failed" });
 			expect(fetchImplementation).not.toHaveBeenCalled();

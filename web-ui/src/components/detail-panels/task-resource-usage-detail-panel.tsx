@@ -1,5 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import { ChevronDown, ChevronUp, MemoryStick } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronUp, MemoryStick } from "lucide-react";
 import { type ReactElement, useState } from "react";
 
 import { formatResourceUsageKibibytesCompact } from "@/components/task-card-resource-usage-pill";
@@ -118,22 +118,27 @@ export function TaskResourceUsageDetailPanel({
 			<p className="text-text-tertiary">RSS 求和含多个进程共享的页，是上界。</p>
 		</div>
 	);
-	if (presentation === "toolbar_popover")
+	if (presentation === "toolbar_popover") {
+		const survivedCount = snapshot.survivedSessionRootExitProcessCount;
+		const survivedSuffix = survivedCount > 0 ? `，含残留进程 ${survivedCount} 个` : "";
 		return (
 			<Popover.Root open={isBreakdownVisible} onOpenChange={setIsBreakdownVisible}>
 				<Popover.Trigger asChild>
 					<button
 						type="button"
-						aria-label={isBreakdownVisible ? "收起资源占用明细" : "展开资源占用明细"}
-						title={`资源占用 · ${snapshot.attributedProcessCount} 个进程 · RSS 上界 ${formatResourceUsageKibibytesCompact(snapshot.residentSetSizeKibibytesSumUpperBound)}`}
+						aria-label={`${isBreakdownVisible ? "收起资源占用明细" : "展开资源占用明细"}${survivedSuffix}`}
+						title={`资源占用 · ${snapshot.attributedProcessCount} 个进程 · RSS 上界 ${formatResourceUsageKibibytesCompact(snapshot.residentSetSizeKibibytesSumUpperBound)}${survivedSuffix}`}
 						className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-sm px-2 text-xs text-text-secondary tabular-nums hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent max-[769px]:h-11 max-[769px]:min-w-11 max-[769px]:px-0"
 					>
-						<MemoryStick size={14} />
+						<MemoryStick size={14} aria-hidden="true" />
 						<span className="max-[769px]:hidden">
 							{formatResourceUsageKibibytesCompact(snapshot.residentSetSizeKibibytesSumUpperBound)}
 						</span>
-						{snapshot.survivedSessionRootExitProcessCount > 0 ? (
-							<span className="text-status-orange">{snapshot.survivedSessionRootExitProcessCount}</span>
+						{survivedCount > 0 ? (
+							<span className="inline-flex items-center gap-0.5 text-status-orange">
+								<AlertTriangle size={11} className="shrink-0" aria-hidden="true" />
+								<span>{survivedCount}</span>
+							</span>
 						) : null}
 					</button>
 				</Popover.Trigger>
@@ -157,6 +162,7 @@ export function TaskResourceUsageDetailPanel({
 				</Popover.Portal>
 			</Popover.Root>
 		);
+	}
 	return (
 		<section className="shrink-0 border-b border-border" aria-label="资源占用">
 			<div className="flex items-center gap-2 px-3 py-1">
@@ -172,7 +178,15 @@ export function TaskResourceUsageDetailPanel({
 						? ` · CPU ${Math.round(snapshot.cpuPercentOfOneCoreOverLastSampleInterval)}%`
 						: ""}
 					{snapshot.survivedSessionRootExitProcessCount > 0 ? (
-						<span className="text-status-orange"> · 残留 {snapshot.survivedSessionRootExitProcessCount} 个</span>
+						<span
+							className="ml-1 inline-flex items-center gap-0.5 text-status-orange"
+							title={`残留进程 ${snapshot.survivedSessionRootExitProcessCount} 个`}
+						>
+							<AlertTriangle size={11} className="shrink-0" aria-hidden="true" />
+							<span className="sr-only">，残留进程 </span>
+							<span>{snapshot.survivedSessionRootExitProcessCount}</span>
+							<span className="sr-only"> 个</span>
+						</span>
 					) : null}
 				</button>
 				<Button

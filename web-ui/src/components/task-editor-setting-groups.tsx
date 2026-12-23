@@ -7,7 +7,7 @@ export type TaskEditorSettingPresentation = "expanded" | "collapsed_in_group" | 
 export interface TaskEditorSetting {
 	key: string;
 	label: string;
-	summary?: string;
+	summary?: ReactNode;
 	content: ReactNode;
 }
 const TaskEditorSettingPresentationContext = createContext<{
@@ -116,9 +116,14 @@ export function TaskEditorSettingGroup({
 							onClick={() => context.setPresentation(setting.key, "expanded")}
 						>
 							<ChevronDown size={13} />
-							<span className="min-w-0 break-words text-left">
-								{setting.label}
-								{setting.summary ? `：${setting.summary}` : ""}
+							<span className="inline-flex min-w-0 flex-wrap items-center gap-1 break-words text-left">
+								<span>
+									{setting.label}
+									{setting.summary ? "：" : ""}
+								</span>
+								{setting.summary ? (
+									<span className="inline-flex items-center gap-1">{setting.summary}</span>
+								) : null}
 							</span>
 						</button>
 					))}

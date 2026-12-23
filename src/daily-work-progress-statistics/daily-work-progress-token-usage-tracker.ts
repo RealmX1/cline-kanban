@@ -172,6 +172,8 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 			[...(lastResult?.oversizedLinesSkippedByWorkspaceId ?? [])],
 			[...(lastResult?.unreadableSourceCountByWorkspaceId ?? [])],
 			[...(lastResult?.missingSourceCountByWorkspaceId ?? [])],
+			[...(lastResult?.truncatedSubagentSourceCountByWorkspaceId ?? [])],
+			[...(lastResult?.unreadableSubagentDirectoryCountByWorkspaceId ?? [])],
 		]);
 	}
 	function readCoverageWarnings(workspaceIds: ReadonlySet<string>): string[] {
@@ -190,6 +192,10 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 		const missing = sum(lastResult?.missingSourceCountByWorkspaceId);
 		if (missing) warnings.push(`${missing} 个会话的转录文件已不存在，其用量未计入`);
 		if (sum(lastResult?.unreadableSourceCountByWorkspaceId)) warnings.push("部分会话转录暂时不可读，稍后重试");
+		if (sum(lastResult?.truncatedSubagentSourceCountByWorkspaceId))
+			warnings.push("部分 Claude 子代理目录超出扫描上限，用量统计可能偏低");
+		if (sum(lastResult?.unreadableSubagentDirectoryCountByWorkspaceId))
+			warnings.push("部分 Claude 子代理目录暂时不可读，已统计其余可读转录");
 		return warnings;
 	}
 	function readTaskCoverageSignal(taskKey: string): TaskEstimatedCostCoverageSignal {
@@ -278,7 +284,13 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 			const workspaceIds = (
 				request.workspaceId === null ? [...registeredWorkspaceIds] : [request.workspaceId]
 			).sort();
-			const key = JSON.stringify([request, workDayStartMinuteOfDay, workspaceIds]);
+			const key = JSON.stringify([
+				request.workspaceId,
+				request.dateKey,
+				request.timeZone,
+				workDayStartMinuteOfDay,
+				workspaceIds,
+			]);
 			const cached = summaryCache.get(key);
 			// 没有新数据时缓存仍有效；生成时刻按本次响应重写，浏览器据此锚定滚动窗口。
 			if (cached?.revision === revision) return { ...cached.summary, generatedAtEpochMs: nowEpochMs };
@@ -380,7 +392,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 			const lifetimeRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
 				opened.queryTaskSessionLifetimeAggregates({
 					workspaceIds,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const recentMinuteRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
@@ -388,7 +399,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 					workspaceIds,
 					fromEpochMs: nowEpochMs - recentWindowMinutes * 60_000 - 60_000,
 					toEpochMs: nowEpochMs + 60_000,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const scopedWorkspaceSet = new Set(workspaceIds);
@@ -449,7 +459,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 					workspaceIds: [request.workspaceId],
 					taskId: request.taskId,
 					taskIncarnationCreatedAtEpochMs: request.taskIncarnationCreatedAtEpochMs,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const recentMinuteRows = measureDailyWorkProgressSynchronousStage("token_usage_database_query", () =>
@@ -459,7 +468,6 @@ export function createDailyWorkProgressTokenUsageTracker(deps: {
 					taskIncarnationCreatedAtEpochMs: request.taskIncarnationCreatedAtEpochMs,
 					fromEpochMs: nowEpochMs - recentWindowMinutes * 60_000 - 60_000,
 					toEpochMs: nowEpochMs + 60_000,
-					attributionScope: "direct_managed_session",
 				}),
 			);
 			const summaries = measureDailyWorkProgressSynchronousStage("token_usage_projection", () =>

@@ -14,7 +14,7 @@ import type { ViewingSystemModel } from "@/hooks/use-viewing-system-model";
 
 /**
  * 统一任务视图的 View 控件（docs/viewing-system-scope-grouping-and-activity-window.md）：分组模式、时间窗、
- * 按时间排序分区的排序方式。三者与项目范围平行，切范围不会改变它们。
+ * 按时间排序分区的排序方式。各项与项目范围平行，切范围不会改变它们。
  */
 
 const GROUPING_MODE_LABELS: Record<ViewingSystemGroupingMode, { text: string; shortText: string; title: string }> = {

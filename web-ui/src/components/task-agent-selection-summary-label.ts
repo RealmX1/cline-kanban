@@ -32,20 +32,12 @@ export function formatSelectedTaskAgentSummaryLabel(input: {
 	return "默认";
 }
 
-// 卡片和编辑器共用短名称。缺少声明的旧摘要与明确跟随默认（null）分开显示。
 export function formatBacklogStartupAgent(
-	declaration: RuntimeAgentId | null | undefined,
+	agentId: RuntimeAgentId | undefined,
 	defaultAgentId?: RuntimeAgentId | null,
 ): string {
-	if (declaration === undefined) return "启动 Agent 未知";
-	const id = declaration ?? defaultAgentId;
-	const label =
-		id === "claude"
-			? "Claude"
-			: id === "codex"
-				? "Codex"
-				: id
-					? (getRuntimeAgentCatalogEntry(id)?.label ?? id)
-					: "未知";
-	return `${declaration ? "固定" : "默认"} · ${label}`;
+	const id = agentId ?? defaultAgentId;
+	if (!id) return "跟随默认 · 未知";
+	const label = id === "claude" ? "Claude" : id === "codex" ? "Codex" : (getRuntimeAgentCatalogEntry(id)?.label ?? id);
+	return `${agentId ? "固定" : "跟随默认"} · ${label}`;
 }

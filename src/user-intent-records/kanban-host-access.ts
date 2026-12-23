@@ -310,6 +310,7 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 						workspaceId,
 						taskId: card.id,
 						taskCreatedAt: card.createdAt,
+						inplace: card.worktreeMode === "inplace",
 						initialPrompt: buildTaskSessionStartRequestFromBoardCard(card).prompt,
 						fromIndependentTaskDraft: !!card.independentTaskCreationProvenance,
 						columnId: column.id,

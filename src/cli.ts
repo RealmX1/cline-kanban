@@ -442,6 +442,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		{
 			createRuntimeStateHub,
 			createPeerKanbanInstanceRuntimeStateSource,
+			getPeerKanbanInstanceLastReadTokenUsageStore,
 			getPeerKanbanInstanceLastReadWorkspaceBoardStore,
 			getTaskConversationHistoryCacheStore,
 		},
@@ -526,6 +527,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		workspaceRegistry,
 		peerKanbanInstanceRuntimeStateSource: createPeerKanbanInstanceRuntimeStateSource({
 			lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
+			lastReadTokenUsageStore: getPeerKanbanInstanceLastReadTokenUsageStore(),
 			taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 		}),
 	});
@@ -1020,6 +1022,13 @@ function createProgram(invocationArgs: string[]): Command {
 			shouldAutoOpenBrowser,
 		);
 	});
+
+	// 仅在根命令自身启用位置选项解析，且必须放在所有子命令注册之后：
+	// Commander 会经 copyInheritedSettings 把 _enablePositionalOptions 遗传给之后注册的子命令，
+	// 而 `task` 刻意保留非位置解析以继续支持 `kanban task list --instance ... --project ...`；
+	// 仅根命令启用后，根级选项（含已弃用的 `--agent` 等）只在子命令之前生效，
+	// 不会吞掉 `task conversation-session create|preview|lookup --agent <id>` 等同名子命令选项。
+	program.enablePositionalOptions();
 
 	return program;
 }

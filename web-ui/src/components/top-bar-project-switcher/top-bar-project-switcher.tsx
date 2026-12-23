@@ -1,5 +1,5 @@
 import * as RadixPopover from "@radix-ui/react-popover";
-import { Plus } from "lucide-react";
+import { ArrowDownAZ, Clock, Plus } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useKanbanInstanceDeviceLabels } from "@/components/kanban-instance-device-label";
@@ -22,6 +22,7 @@ import {
 } from "@/components/top-bar-project-switcher/project-switcher-table-column-definitions";
 import { ProjectSwitcherTriggerButton } from "@/components/top-bar-project-switcher/project-switcher-trigger-button";
 import { cn } from "@/components/ui/cn";
+import { Tooltip } from "@/components/ui/tooltip";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import type { ProjectNumericSlotGroupNumber } from "@/hooks/use-project-numeric-slot-group-assignments";
 import type { RecentlyUsedProjectSwitchHistory } from "@/hooks/use-recently-used-project-switch-history";
@@ -386,25 +387,27 @@ export function TopBarProjectSwitcher({
 							>
 								{(
 									[
-										{ sortOrder: "last_visited_desc", label: "Recent" },
-										{ sortOrder: "name_asc", label: "A–Z" },
+										{ sortOrder: "last_visited_desc", label: "Recent", Icon: Clock },
+										{ sortOrder: "name_asc", label: "A–Z", Icon: ArrowDownAZ },
 									] as const
 								).map((option) => (
-									<button
-										key={option.sortOrder}
-										type="button"
-										className={cn(
-											"rounded px-2 py-0.5 text-[11px] font-medium",
-											storedSortOrder === option.sortOrder
-												? "bg-surface-3 text-text-primary"
-												: "text-text-secondary hover:text-text-primary",
-										)}
-										aria-pressed={storedSortOrder === option.sortOrder}
-										data-testid={`project-switcher-sort-order-${option.sortOrder}`}
-										onClick={() => setStoredSortOrder(option.sortOrder)}
-									>
-										{option.label}
-									</button>
+									<Tooltip key={option.sortOrder} content={`Sort: ${option.label}`} side="top">
+										<button
+											type="button"
+											className={cn(
+												"inline-flex h-5 w-6 items-center justify-center rounded",
+												storedSortOrder === option.sortOrder
+													? "bg-surface-3 text-text-primary"
+													: "text-text-secondary hover:text-text-primary",
+											)}
+											aria-label={`Sort by ${option.label}`}
+											aria-pressed={storedSortOrder === option.sortOrder}
+											data-testid={`project-switcher-sort-order-${option.sortOrder}`}
+											onClick={() => setStoredSortOrder(option.sortOrder)}
+										>
+											<option.Icon size={13} aria-hidden="true" />
+										</button>
+									</Tooltip>
 								))}
 							</div>
 							<ProjectSwitcherColumnVisibilityMenu

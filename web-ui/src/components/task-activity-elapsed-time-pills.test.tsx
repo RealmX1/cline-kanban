@@ -124,9 +124,7 @@ describe("跨项目精简行的创建时间", () => {
 		expect(creationTimePill?.textContent).toBe("3.0d");
 		expect(creationTimePill?.title).toBe(`创建于 · ${new Date(CREATED_AT_MS).toLocaleString()}`);
 		expect(creationTimePill?.querySelector(".lucide-clock")).not.toBeNull();
-		expect(container.querySelector("[data-task-conversation-session-activity-details]")?.textContent).toBe(
-			"活动未知",
-		);
+		expect(container.querySelector("[data-task-conversation-session-activity-details]")?.textContent).toBe("—");
 	});
 
 	it("创建时长随时钟更新，独立于活动时间、交棒和提交待确认状态", () => {
@@ -269,7 +267,7 @@ describe("跨项目精简行的创建时间", () => {
 			],
 		});
 		const details = container.querySelector<HTMLElement>("[data-task-conversation-session-activity-details]");
-		expect(details?.textContent).toBe("活动未知");
+		expect(details?.textContent).toBe("—");
 		expect(details?.title).toContain("尚无可信活动时间");
 		expect(details?.title).not.toContain("terminal_output_heuristic_classification");
 		expect(details?.title).not.toContain("交回用户");

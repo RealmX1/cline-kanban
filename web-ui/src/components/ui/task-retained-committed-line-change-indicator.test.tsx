@@ -68,7 +68,9 @@ describe("已提交累计指标", () => {
 				</div>,
 			),
 		);
-		expect(trigger().textContent).toBe("已提交 +123 −45");
+		expect(trigger().textContent).toBe("+123 −45");
+		expect(trigger().getAttribute("aria-label")).toBe("已提交 +123 −45");
+		expect(trigger().querySelector("svg")).not.toBeNull();
 		expect(fetchHistory).not.toHaveBeenCalled();
 		await act(async () => trigger().dispatchEvent(new Event("pointerover", { bubbles: true })));
 		expect(document.body.textContent).toContain("任务提交标题");
@@ -88,13 +90,13 @@ describe("已提交累计指标", () => {
 				}),
 			),
 		);
-		expect(trigger().textContent).toBe("已提交 +0 −0");
+		expect(trigger().textContent).toBe("+0 −0");
 		act(() =>
 			root.render(
 				<TaskRetainedCommittedLineChangeIndicator workspaceId="project-a" taskId="task-zero" baseRef="main" />,
 			),
 		);
-		expect(trigger().textContent).toBe("已提交 —");
+		expect(trigger().textContent).toBe("—");
 	});
 
 	it("摘要使用 K 缩写，无障碍标签与展开明细保留准确行数", async () => {
@@ -104,7 +106,7 @@ describe("已提交累计指标", () => {
 		};
 		fetchHistory.mockResolvedValue(largeHistory);
 		act(() => root.render(createCommittedLineChangeIndicatorForTest("task-large-counts", largeHistory.summary)));
-		expect(trigger().textContent).toBe("已提交 +12K −1.2K");
+		expect(trigger().textContent).toBe("+12K −1.2K");
 		expect(trigger().getAttribute("aria-label")).toBe("已提交 +12345 −1234");
 		await act(async () => trigger().click());
 		const details = document.querySelector('[role="dialog"]');
@@ -121,7 +123,7 @@ describe("已提交累计指标", () => {
 				}),
 			),
 		);
-		expect(trigger().textContent).toBe("已提交 —");
+		expect(trigger().textContent).toBe("—");
 		expect(trigger().getAttribute("aria-label")).toBe("已提交 —");
 	});
 

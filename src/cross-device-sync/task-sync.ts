@@ -138,9 +138,13 @@ async function verifyPublicationApproval(path: string, approval: string, signatu
 
 /**
  * 候选推送前的最后一道检查：返回拒绝的原因，或 null 放行。
- * 它跑在主线锁里，调用方必须自己限时，出错时返回 null。
+ * 它跑在主线锁里，调用方必须自己限时，查不清须拒绝。
  */
-export type PublicationRefusalCheck = () => Promise<string | null>;
+export type PublicationRefusalCheck = (target: {
+	path: string;
+	base: string | null;
+	candidate: string;
+}) => Promise<string | null>;
 
 async function syncLocked(
 	path: string,
@@ -200,6 +204,8 @@ async function syncLocked(
 	const candidate = base && action.mode === "prepare" ? await computeIntegratedCandidate(path, head, base) : head;
 	const pending = `${prefix}${base ?? "offline"}/${candidate}`;
 	if (!base) {
+		const refusal = await refusePublication?.({ path, base, candidate });
+		if (refusal) throw new Error(refusal);
 		await git(path, ["update-ref", pending, candidate]);
 		return { outcome: "pending" as const, candidate, base };
 	}
@@ -210,7 +216,7 @@ async function syncLocked(
 	const approval = publicationDigest(ref, base, candidate);
 	const approvalMode = await publicationApprovalMode(path);
 	if (action.mode === "prepare") {
-		const refusal = await refusePublication?.();
+		const refusal = await refusePublication?.({ path, base, candidate });
 		if (refusal) throw new Error(refusal);
 		await advanceHeadToIntegratedCandidate(path, head, candidate);
 		if (await git(path, ["status", "--porcelain=v1"]))
@@ -260,7 +266,7 @@ async function syncLocked(
 		(await git(path, ["status", "--porcelain=v1"]))
 	)
 		throw new Error("交回期间项目、工作树或候选发生变化。");
-	const refusal = await refusePublication?.();
+	const refusal = await refusePublication?.({ path, base, candidate });
 	if (refusal) throw new Error(refusal);
 	const { url } = await publicDestination(path, ref);
 	action.handbackRecheck?.assertCurrent?.();

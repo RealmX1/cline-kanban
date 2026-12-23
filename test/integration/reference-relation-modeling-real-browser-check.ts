@@ -43,9 +43,12 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 		.first()
 		.selectOption("cross_task_relations");
 	const relations = page.getByRole("region", { name: "Relations", exact: true });
-	const relationsToggle = relations.getByRole("button", { name: /^Relations/ });
-	if ((await relationsToggle.getAttribute("aria-expanded")) === "false") await relationsToggle.click();
-	await relations.getByRole("button", { name: "关系图与建模", exact: true }).click();
+	const openRelationsMenuAction = async (region: typeof relations, label: string) => {
+		const action = page.getByRole("button", { name: label, exact: true });
+		if (!(await action.isVisible())) await region.getByRole("button", { name: "更多关系操作", exact: true }).click();
+		await action.click();
+	};
+	await openRelationsMenuAction(relations, "关系图与建模");
 	await addReference(input.chainStartId, "浏览器验证：人工关联焦点任务");
 	await getEditor().getByRole("button", { name: "保存关系变更", exact: true }).click();
 	await observeUntil(
@@ -62,7 +65,9 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 	);
 	await page.screenshot({ path: join(evidenceOutputDirectory, "focus-relations-three-hops-desktop.png") });
 	recordCheck("默认两跳可展开至三跳，人工断言关系也参与展开");
-	await getEditor().getByRole("button", { name: "列表", exact: true }).click();
+	// 宽屏全屏建模时列表与关系图并排，只有窄栏需要切换。
+	const listButton = getEditor().getByRole("button", { name: "列表", exact: true });
+	if (await listButton.isVisible()) await listButton.click();
 	await getEditor().getByRole("button", { name: "修改", exact: true }).first().click();
 	await getEditor().locator("summary").filter({ hasText: "可选详情" }).click();
 	await getEditor().getByLabel("关系理由（可选）", { exact: true }).fill("浏览器验证：修改后的理由");
@@ -77,16 +82,17 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 		"修改替代旧证据",
 	);
 	recordCheck("修改保存替代旧证据，非追加并集");
+	const foregroundReturnButton = page.locator("[data-foreground-view-return]");
+	if (await foregroundReturnButton.isVisible()) await foregroundReturnButton.click();
 	await page.setViewportSize({ width: 390, height: 844 });
 	const mobileToolsToggle = page.getByRole("button", { name: /^(展开|收起)上方导航与工具$/ });
 	await mobileToolsToggle.waitFor({ state: "visible" });
-	if ((await mobileToolsToggle.getAttribute("aria-expanded")) === "false") await mobileToolsToggle.click();
+	if ((await mobileToolsToggle.getAttribute("aria-expanded")) === "false") await mobileToolsToggle.press("Enter");
 	await page.getByRole("button", { name: "Sessions", exact: true }).click();
 	const mobileRelations = page.getByRole("region", { name: "Relations", exact: true });
 	const mobileToggle = mobileRelations.getByRole("button", { name: /^Relations/ });
 	if ((await mobileToggle.getAttribute("aria-expanded")) === "false") await mobileToggle.click();
-	const openMobileModeling = mobileRelations.getByRole("button", { name: "关系图与建模", exact: true });
-	if (await openMobileModeling.isVisible()) await openMobileModeling.click();
+	await openRelationsMenuAction(mobileRelations, "关系图与建模");
 	await getEditor().getByRole("button", { name: "关系图", exact: true }).click();
 	await graph.locator(".react-flow__node").first().waitFor({ state: "visible" });
 	await graph.scrollIntoViewIfNeeded();
@@ -119,39 +125,31 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 	await page.screenshot({ path: join(evidenceOutputDirectory, "creation-pending-relations-preview.png") });
 	recordCheck("创建草稿按需打开虚拟根与两跳关系图");
 	const originalCount = (await input.readBoard()).columns.flatMap((column) => column.cards).length;
-	let failNextWrite = true;
+	// 运行时现在以同一提交保存卡片及关系。丢弃已受理请求的响应，刷新后应复用原身份。
+	let lostResponse = false;
 	await page.route("**/api/trpc/*", async (route) => {
-		if (failNextWrite && route.request().url().includes("applyReferenceRelationModelingChangesDirectlyAsWebUiUser")) {
-			failNextWrite = false;
+		if (!lostResponse && route.request().url().includes("taskEditorCreation.submit")) {
+			await route.fetch();
+			lostResponse = true;
 			await route.abort("failed");
 		} else await route.continue();
 	});
 	await dialog.getByRole("button", { name: "创建任务", exact: true }).click();
-	await dialog.getByText(/已创建，关系尚未保存/).waitFor();
-	await observeUntil(
-		async () => (await input.readBoard()).columns.flatMap((column) => column.cards).length === originalCount + 1,
-		"失败前只创建一次任务",
-	);
-	await observeUntil(
-		async () => await dialog.getByRole("button", { name: "创建任务", exact: true }).isEnabled(),
-		"失败后可重试",
-	);
-	await page.screenshot({ path: join(evidenceOutputDirectory, "creation-relation-write-recovery.png") });
+	await observeUntil(async () => lostResponse, "已丢弃首次创建响应");
+	await dialog.waitFor({ state: "hidden" });
 	await page.reload();
-	await page.getByRole("button", { name: "新任务", exact: true }).first().click();
-	await observeUntil(
-		async () =>
-			(await dialog.getByRole("textbox", { name: "任务正文", exact: true }).inputValue()).includes("创建时关联任务"),
-		"页面刷新后恢复创建需求与原任务身份",
-	);
-	await dialog.getByRole("button", { name: "创建任务", exact: true }).click();
-	await dialog.waitFor({ state: "detached" });
+	await observeUntil(async () => {
+		const saved = (await input.readBoard()).columns
+			.flatMap((column) => column.cards)
+			.find((card) => card.title === "[TEST]创建关系验收");
+		return !!saved && (await input.readNeighborhood(saved.id)).assertedRelations.length === 1;
+	}, "丢失响应后，任务和关系均已持久化");
 	const cards = (await input.readBoard()).columns.flatMap((column) => column.cards);
 	expect(cards.length).toBe(originalCount + 1);
 	const created = cards.find((entry) => entry.title === "[TEST]创建关系验收");
 	if (!created) throw new Error("创建关系验收卡片缺失");
 	expect((await input.readNeighborhood(created.id)).assertedRelations.length).toBe(1);
-	recordCheck("创建关系失败保留表单；页面刷新后重试仍保存原任务关系，不重复建卡");
+	recordCheck("丢失创建响应后刷新仍保存原任务关系，不重复建卡");
 	writeFileSync(
 		join(evidenceOutputDirectory, "relation-modeling-created-task.json"),
 		JSON.stringify({ taskId: created.id, cardCountBefore: originalCount, cardCountAfter: cards.length }),
@@ -160,27 +158,18 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 	await dialog.getByRole("textbox", { name: "任务正文", exact: true }).fill("浏览器验证：先保存关系再启动");
 	await dialog.getByLabel("任务名称（可选）", { exact: true }).fill("[TEST]创建关系后启动验收");
 	await addReference(input.chainStartId, "浏览器验证：启动顺序");
-	let verifiedStartAfterRelationCommit = false;
-	await page.route("**/api/trpc/taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress*", async (route) => {
-		const body = route.request().postDataJSON() as { taskId?: string; "0"?: { taskId: string } };
-		const request = body["0"] ?? body;
-		if (!request.taskId) {
-			await route.abort("failed");
-			return;
-		}
-		verifiedStartAfterRelationCommit = (await input.readNeighborhood(request.taskId)).assertedRelations.length === 1;
-		await route.continue();
-	});
 	await dialog
 		.getByRole("textbox", { name: "任务正文", exact: true })
 		.press(process.platform === "darwin" ? "Meta+Shift+Enter" : "Control+Shift+Enter");
 	await dialog.waitFor({ state: "detached" });
-	expect(verifiedStartAfterRelationCommit).toBe(true);
-	const startedState = await input.readBoard();
-	expect(
-		startedState.columns
+	// 启动在服务端接续，不再有独立的浏览器启动请求。首次看到卡片进入 In Progress 时核对账本。
+	await observeUntil(async () => {
+		const started = (await input.readBoard()).columns
 			.find((column) => column.id === "in_progress")
-			?.cards.some((card) => card.title === "[TEST]创建关系后启动验收"),
-	).toBe(true);
-	recordCheck("键盘 Create & Start 发出启动请求前，任务及参照关系已落账");
+			?.cards.find((card) => card.title === "[TEST]创建关系后启动验收");
+		if (!started) return false;
+		expect((await input.readNeighborhood(started.id)).assertedRelations).toHaveLength(1);
+		return true;
+	}, "创建任务进入 In Progress 时关系已落账");
+	recordCheck("键盘 Create & Start 进入 In Progress 时任务及参照关系均已落账");
 }

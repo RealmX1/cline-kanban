@@ -74,6 +74,37 @@ function readTaskExecutionCancellationGeneration(path: string, expectedTaskId: s
 	}
 }
 
+/** 仅观察 Stop 代次。短命的同宿主 RPC 没有独立进程，不能登记成阻止主会话回收的进程树。 */
+export function watchSessionOwnedCancellation(
+	workspaceId: string,
+	taskId: string,
+): { signal: AbortSignal; check: () => void; dispose: () => void } {
+	const path = taskExecutionCancellationGenerationPath(workspaceId, taskId);
+	const before = readTaskExecutionCancellationGeneration(path, taskId);
+	const controller = new AbortController();
+	const check = () => {
+		try {
+			if (readTaskExecutionCancellationGeneration(path, taskId) !== before) controller.abort();
+		} catch {
+			controller.abort();
+		}
+	};
+	const listeners = activeCancellationRefreshersByGenerationPath.get(path) ?? new Set<() => void>();
+	activeCancellationRefreshersByGenerationPath.set(path, listeners);
+	listeners.add(check);
+	const timer = setInterval(check, 1000);
+	timer.unref();
+	return {
+		signal: controller.signal,
+		check,
+		dispose() {
+			clearInterval(timer);
+			listeners.delete(check);
+			if (!listeners.size) activeCancellationRefreshersByGenerationPath.delete(path);
+		},
+	};
+}
+
 async function readExecutionRecords(workspaceId: string): Promise<{ path: string; record: ExecutionRecord }[]> {
 	const directory = executionDirectory(workspaceId);
 	let filenames: string[];

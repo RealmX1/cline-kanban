@@ -70,7 +70,7 @@ export interface TaskCommandExecutionDependencies {
 		execution?: TaskCommandExecutionRecord,
 	) => Promise<TaskCommandExecutionOwner | null>;
 	park: (record: TaskCommandExecutionRecord) => Promise<boolean>;
-	onOwnedBackgroundWorkWaitingProjectionChanged?: () => void;
+	onOwnedBackgroundWorkWaitingProjectionChanged?: (workspaceId: string, taskId: string) => void;
 	unpark: (record: TaskCommandExecutionRecord) => Promise<void>;
 	deliver: (
 		record: TaskCommandExecutionRecord,
@@ -217,17 +217,20 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 				return { records: null, result: { record: current, projectionChanged: false } };
 			const next = { ...changed, updatedAtEpochMs: Date.now() };
 			const projectionChanged =
-				(current.parkOwned || next.parkOwned) &&
-				(current.parkOwned !== next.parkOwned ||
-					current.launchState !== next.launchState ||
-					current.businessDisposition !== next.businessDisposition ||
-					current.revokedAtEpochMs !== next.revokedAtEpochMs);
+				current.parkOwned !== next.parkOwned ||
+				(current.parkOwned &&
+					(current.launchState !== next.launchState ||
+						current.businessDisposition !== next.businessDisposition)) ||
+				current.revokedAtEpochMs !== next.revokedAtEpochMs ||
+				(current.businessDisposition !== "cancelled" && next.businessDisposition === "cancelled") ||
+				(current.resultDelivery?.state !== "native_accepted" && next.resultDelivery?.state === "native_accepted");
 			return {
 				records: records.map((record) => (record === current ? next : record)),
 				result: { record: next, projectionChanged },
 			};
 		});
-		if (result.projectionChanged) deps.onOwnedBackgroundWorkWaitingProjectionChanged?.();
+		if (result.projectionChanged)
+			deps.onOwnedBackgroundWorkWaitingProjectionChanged?.(workspaceId, result.record.taskId);
 		return result.record;
 	};
 	const inspect = async (

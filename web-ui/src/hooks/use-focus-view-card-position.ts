@@ -145,6 +145,7 @@ export function useFocusViewCardPosition({
 		model.scopeIdentity,
 		model.groupingMode,
 		model.activityWindow,
+		model.creationFilter,
 		model.timeOrderedSectionOrderingMode,
 		model.excludedWorkspaceIds,
 		model.selectedRecentTaskStageFilters,

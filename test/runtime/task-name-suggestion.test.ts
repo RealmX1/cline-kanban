@@ -16,6 +16,11 @@ const ENVIRONMENT_WITH_API_KEY_ONLY: NodeJS.ProcessEnv = {
 	[getModelProviderApiKeyEnvironmentVariableName("deepseek")]: "sk-test",
 };
 
+const configuredModel = {
+	environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY,
+	routingSettings: { preferredModelProviderId: "deepseek", fallbackModelProviderId: null },
+};
+
 function chatCompletionResponseWith(messageContent: string): Response {
 	return new Response(JSON.stringify({ choices: [{ message: { content: messageContent } }] }), {
 		status: 200,
@@ -47,7 +52,7 @@ async function suggestTaskNamesFromModelItems(
 	const fetchImplementation = vi.fn().mockResolvedValue(suggestedTaskNamesResponse(...suggestedTaskNames));
 	return await suggestTaskNamesFromTaskDescription(
 		{ taskDescription: "Login redirects to a blank page" },
-		{ environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY, fetchImplementation },
+		{ ...configuredModel, fetchImplementation },
 	);
 }
 
@@ -56,7 +61,7 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 		const fetchImplementation = vi.fn();
 		const response = await suggestTaskNamesFromTaskDescription(
 			{ taskDescription: "   \n  " },
-			{ environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY, fetchImplementation },
+			{ ...configuredModel, fetchImplementation },
 		);
 		expect(response).toEqual({ status: "unavailable", unavailableReason: "task_description_empty" });
 		expect(fetchImplementation).not.toHaveBeenCalled();
@@ -72,7 +77,7 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 		expect(fetchImplementation).not.toHaveBeenCalled();
 	});
 
-	it("辅助起名默认路由不受旧默认 provider 或多家环境配置干扰", async () => {
+	it("辅助起名显式路由不受旧默认 provider 或多家环境配置干扰", async () => {
 		for (const extraEnvironment of [
 			{ [getModelProviderApiKeyEnvironmentVariableName("openrouter")]: "sk-other" },
 			{ [DEFAULT_MODEL_PROVIDER_ID_ENVIRONMENT_VARIABLE_NAME]: "unconfigured" },
@@ -84,7 +89,11 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 				);
 			const result = await suggestTaskNamesFromTaskDescription(
 				{ taskDescription: "登录故障" },
-				{ environmentVariables: { ...ENVIRONMENT_WITH_API_KEY_ONLY, ...extraEnvironment }, fetchImplementation },
+				{
+					...configuredModel,
+					environmentVariables: { ...ENVIRONMENT_WITH_API_KEY_ONLY, ...extraEnvironment },
+					fetchImplementation,
+				},
 			);
 			expect(result.status).toBe("suggested");
 			expect(fetchImplementation).toHaveBeenCalledTimes(1);
@@ -104,7 +113,7 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 			);
 		const response = await suggestTaskNamesFromTaskDescription(
 			{ taskDescription: "Login redirects to a blank page" },
-			{ environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY, fetchImplementation },
+			{ ...configuredModel, fetchImplementation },
 		);
 		expect(response).toEqual({
 			status: "suggested",
@@ -122,7 +131,7 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 		const fetchImplementation = vi.fn().mockResolvedValue(suggestedTaskNamesResponse("修复登录"));
 		await suggestTaskNamesFromTaskDescription(
 			{ taskDescription: "Login redirects to a blank page" },
-			{ environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY, fetchImplementation },
+			{ ...configuredModel, fetchImplementation },
 		);
 		const requestBody = readSentChatCompletionRequestBody(fetchImplementation);
 		const systemPrompt = requestBody.messages[0]?.content ?? "";
@@ -140,7 +149,7 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 		const fetchImplementation = vi.fn().mockResolvedValue(suggestedTaskNamesResponse("Name"));
 		await suggestTaskNamesFromTaskDescription(
 			{ taskDescription: "x".repeat(20_000) },
-			{ environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY, fetchImplementation },
+			{ ...configuredModel, fetchImplementation },
 		);
 		const userPrompt = readSentChatCompletionRequestBody(fetchImplementation).messages.at(-1)?.content ?? "";
 		const wrappedDescription = /<task_description>\n(x*)\n<\/task_description>/u.exec(userPrompt)?.[1] ?? "";
@@ -292,7 +301,7 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 			.mockResolvedValue(chatCompletionResponseWith(JSON.stringify({ names: ["Fix login"] })));
 		const response = await suggestTaskNamesFromTaskDescription(
 			{ taskDescription: "Fix the login bug" },
-			{ environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY, fetchImplementation },
+			{ ...configuredModel, fetchImplementation },
 		);
 		expect(response).toMatchObject({ status: "unavailable", unavailableReason: "request_failed" });
 	});
@@ -301,7 +310,7 @@ describe("suggestTaskNamesFromTaskDescription", () => {
 		const fetchImplementation = vi.fn().mockResolvedValue(new Response("nope", { status: 401 }));
 		const response = await suggestTaskNamesFromTaskDescription(
 			{ taskDescription: "Fix the login bug" },
-			{ environmentVariables: ENVIRONMENT_WITH_API_KEY_ONLY, fetchImplementation },
+			{ ...configuredModel, fetchImplementation },
 		);
 		expect(response).toEqual({
 			status: "unavailable",

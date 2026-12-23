@@ -75,8 +75,12 @@ for (const transport of ["pty", "acp"] as const) {
 			const agentInput = await openShortcutInputFocusHarness(page, transport, isMobile);
 			if (transport === "acp") await agentInput.fill("已有草稿");
 			if (transport === "pty" && !isMobile) {
-				await page.getByRole("button", { name: "Read the transcript as a document", exact: true }).click();
-				await expect(page.getByRole("textbox", { name: "Filter transcript lines", exact: true })).toBeVisible();
+				await page.locator("[data-terminal-context-split-toggle]").click();
+				await page.locator("[data-context-pane-solo-button]").click();
+				await expect(page.locator('[data-terminal-pane-view-mode="context_only"]')).toBeVisible();
+			}
+			if (!isMobile) {
+				await page.getByLabel("工作台格位 1", { exact: true }).selectOption("prompt_tools");
 			}
 			for (const [tab, text] of [
 				["Prompts", "快捷提示词"],
@@ -93,8 +97,8 @@ for (const transport of ["pty", "acp"] as const) {
 				await fillButton.click();
 				await expect(agentInput).toBeVisible();
 				await expect(agentInput).toBeFocused();
-				if (transport === "pty") {
-					await expect(page.getByRole("textbox", { name: "Filter transcript lines", exact: true })).toHaveCount(0);
+				if (transport === "pty" && !isMobile) {
+					await expect(page.locator('[data-terminal-pane-view-mode="split"]')).toBeVisible();
 				}
 				await page.keyboard.type("继续输入");
 				if (transport === "acp") {
@@ -151,6 +155,7 @@ test.describe("手机触摸填入", () => {
 for (const transport of ["pty", "acp"] as const) {
 	test(`${transport} 键盘启用快捷输入后聚焦 agent 且不提交`, async ({ page }) => {
 		const agentInput = await openShortcutInputFocusHarness(page, transport, false);
+		await page.getByLabel("工作台格位 1", { exact: true }).selectOption("prompt_tools");
 		const fillButton = page.getByRole("button", { name: "Fill prompt into input", exact: true });
 		await fillButton.focus();
 		await fillButton.press("Enter");

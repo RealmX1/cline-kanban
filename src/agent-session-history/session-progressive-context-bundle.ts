@@ -549,6 +549,8 @@ export interface MaterializedSessionProgressiveContextBundle {
 	omittedPrefixBytes: number;
 }
 
+export class EmptySessionContextError extends Error {}
+
 export async function materializeSessionProgressiveContextBundleFromJsonl(input: {
 	jsonlText: string;
 	agentId: string;
@@ -575,7 +577,7 @@ export async function materializeSessionProgressiveContextBundleFromJsonl(input:
 		},
 	});
 	if (!trace || trace.canonicalItems.length === 0) {
-		throw new Error("无法从来源会话转录提取有效上下文（未找到语义记录）。");
+		throw new EmptySessionContextError("无法从来源会话转录提取有效上下文（未找到语义记录）。");
 	}
 	const asOf = input.nowMs ?? Date.now();
 	const resolvedOut = resolve(input.outputDirectoryPath);
@@ -628,7 +630,7 @@ export async function materializeSessionProgressiveContextBundleFromSummary(inpu
 		abortSignal: input.abortSignal,
 	});
 	if (!transcript) {
-		throw new Error("来源会话尚未落盘可读的原生转录记录，无法提取关键上下文。");
+		throw new EmptySessionContextError("来源会话暂无可用的原生转录记录，无法提取关键上下文。");
 	}
 	const outputDirectoryPath =
 		input.outputDirectoryPath ??

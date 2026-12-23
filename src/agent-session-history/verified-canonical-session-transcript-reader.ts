@@ -225,6 +225,69 @@ function sliceTailBufferOnUtf8NewlineBoundary(
 	};
 }
 
+function indexClaudeTranscriptRecords(records: (Record<string, unknown> | null)[]): Map<string, number> {
+	const positions = new Map<string, number>();
+	for (const [index, record] of records.entries()) {
+		const uuid = record?.uuid;
+		// 指针只带 UUID，重复（含侧链碰撞）时不猜测它原本指向哪一条。
+		if (typeof uuid === "string" && uuid) positions.set(uuid, positions.has(uuid) ? -1 : index);
+	}
+	return positions;
+}
+
+// Claude 压缩会把 parentUuid 重置为 null。只按原生记录显式指向的同会话主链回溯，
+// 不能用压缩边界前的最后一条消息代替父节点（可能已 rewind）。
+function resolveClaudeCompactionParent(
+	records: (Record<string, unknown> | null)[],
+	positions: Map<string, number>,
+	kept: boolean[],
+	boundaryIndex: number,
+): { uuid: string; segment?: { head: number; logicalIndex: number } } | null {
+	const boundary = records[boundaryIndex];
+	const sessionId = boundary?.sessionId;
+	if (!boundary || typeof sessionId !== "string" || !sessionId) return null;
+	const position = (uuid: unknown): number => {
+		const index = typeof uuid === "string" ? (positions.get(uuid) ?? -1) : -1;
+		const record = records[index];
+		return record && record.sessionId === sessionId && record.isSidechain !== true && "parentUuid" in record
+			? index
+			: -1;
+	};
+	if (position(boundary.uuid) !== boundaryIndex) return null;
+	const logical = boundary.logicalParentUuid;
+	const fallback = typeof logical === "string" && positions.has(logical) ? { uuid: logical } : null;
+	const logicalIndex = position(logical);
+	// 已落盘的逻辑父若有歧义、属于其他会话或处在侧链，不能借片段绕过校验。
+	if (fallback && (logicalIndex < 0 || logicalIndex >= boundaryIndex)) return null;
+
+	const segment = readTranscriptRecord(readTranscriptRecord(boundary.compactMetadata)?.preservedSegment);
+	if (!segment || typeof segment.tailUuid !== "string") return fallback;
+	const tail = position(segment.tailUuid);
+	const head = position(segment.headUuid);
+	if (head < 0 || head > tail || tail >= boundaryIndex || tail <= logicalIndex) return fallback;
+	let anchor = position(segment.anchorUuid);
+	if (!kept[anchor] || records[anchor]?.isCompactSummary !== true) return fallback;
+	while (anchor > boundaryIndex) {
+		const parent = position(records[anchor]?.parentUuid);
+		if (parent >= anchor) return fallback;
+		anchor = parent;
+	}
+	if (anchor !== boundaryIndex) return fallback;
+
+	// 预计算压缩可在逻辑父之后又保留几条消息。先确认段尾确实延伸自逻辑父，
+	// 片段头可能在更早一次压缩之前，统一在主链扫描结束后验证。
+	if (fallback) {
+		let cursor = tail;
+		while (cursor > logicalIndex) {
+			const parent = position(records[cursor]?.parentUuid);
+			if (parent >= cursor) return fallback;
+			cursor = parent;
+		}
+		if (cursor !== logicalIndex) return fallback;
+	}
+	return { uuid: segment.tailUuid, segment: { head, logicalIndex } };
+}
+
 /**
  * 按 Claude `parentUuid` 或 OMP `parentId` 沿当前有效尾节点回溯主干链，
  * 过滤掉 rewind / 分叉后已放弃的死分支，同时保留无树字段的元数据记录。
@@ -238,6 +301,9 @@ export function pruneTreeStructuredTranscriptJsonlToActiveBranch(jsonlText: stri
 	);
 	let branchTrackingEnabled = false;
 	let expectedAncestorRecordId: string | null = null;
+	let claudePositions: Map<string, number> | undefined;
+	let restoredSessionId: string | undefined;
+	const preservedSegments: { boundary: number; head: number; logicalIndex: number }[] = [];
 	const keepFlags = new Array<boolean>(rawLines.length).fill(false);
 
 	for (let i = rawLines.length - 1; i >= 0; i -= 1) {
@@ -254,14 +320,45 @@ export function pruneTreeStructuredTranscriptJsonlToActiveBranch(jsonlText: stri
 			if (branchTrackingEnabled && expectedAncestorRecordId !== recordId) {
 				continue;
 			}
+			if (restoredSessionId && (record.sessionId !== restoredSessionId || claudePositions?.get(recordId) !== i)) {
+				expectedAncestorRecordId = null;
+				continue;
+			}
 			branchTrackingEnabled = true;
 			expectedAncestorRecordId = typeof record[parentField] === "string" ? record[parentField] : null;
+			if (
+				agentId === "claude" &&
+				record.type === "system" &&
+				record.subtype === "compact_boundary" &&
+				record.parentUuid === null &&
+				typeof record.sessionId === "string"
+			) {
+				claudePositions ??= indexClaudeTranscriptRecords(parsedRecords);
+				const parent = resolveClaudeCompactionParent(parsedRecords, claudePositions, keepFlags, i);
+				expectedAncestorRecordId = parent?.uuid ?? null;
+				if (parent?.segment) preservedSegments.push({ boundary: i, ...parent.segment });
+				restoredSessionId = record.sessionId;
+			}
 		}
 		keepFlags[i] = true;
 	}
 
+	// 从旧到新核验嵌套片段。一段断链时，依赖它才能到达头部的外层片段也不能采用。
+	let earliestVerified = 0;
+	for (const { boundary, head, logicalIndex } of preservedSegments.reverse()) {
+		if (keepFlags[head] && head >= earliestVerified) continue;
+		if (logicalIndex < 0) {
+			earliestVerified = boundary;
+			continue;
+		}
+		// 片段头无法核实，撤回本次延伸，保留可信逻辑父和它的祖先。
+		for (let index = logicalIndex + 1; index < boundary; index++) {
+			if ("parentUuid" in (parsedRecords[index] ?? {})) keepFlags[index] = false;
+		}
+	}
 	const kept: string[] = [];
 	for (let i = 0; i < rawLines.length; i += 1) {
+		if (i < earliestVerified && "parentUuid" in (parsedRecords[i] ?? {})) continue;
 		if (keepFlags[i]) kept.push(rawLines[i] ?? "");
 	}
 	return kept.length > 0 ? `${kept.join("\n")}\n` : "";
@@ -391,7 +488,7 @@ export async function readVerifiedCanonicalSessionTranscriptFromSummary(input: {
 				: await open(identity.transcriptPath, "r");
 		input.abortSignal?.throwIfAborted();
 		const rootMeta = await rootHandle.stat();
-		if (!rootMeta.isFile()) return null;
+		if (!rootMeta.isFile() || rootMeta.size === 0) return null;
 		const rootNativePath = rootHandle.nativePath ?? identity.transcriptPath;
 		const rootSegmentMetadata = await assertNativeTranscriptIdentity(rootHandle, resolvedSummary);
 		if (

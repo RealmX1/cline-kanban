@@ -407,7 +407,7 @@ describe("DiffViewerPanel", () => {
 		});
 
 		expect(container.textContent).toContain("assets/logo.png");
-		expect(container.textContent).toContain("Binary");
+		expect(container.querySelector('[aria-label="Binary"]')).not.toBeNull();
 		expect(container.querySelector(".kb-diff-row")).toBeNull();
 	});
 

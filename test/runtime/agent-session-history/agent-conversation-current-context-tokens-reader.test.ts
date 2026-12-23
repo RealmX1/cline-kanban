@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	deriveAntigravityCurrentContextSnapshotFromLines,
+	deriveClaudeContextUsage,
 	deriveCodexCurrentContextSnapshotFromLines,
 	IDLE_COMPACTION_ASSISTANT_EXCERPT_MAX_CHARS,
 	readAgentConversationCurrentContextSnapshot,
@@ -11,6 +12,107 @@ import {
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 
 describe("agent-conversation-current-context-tokens-reader", () => {
+	it("Claude 只取主链单次输入并清除压缩前用量", () => {
+		const record = {
+			type: "assistant",
+			sessionId: "main",
+			version: "2.1.331",
+			message: {
+				usage: {
+					input_tokens: 8000,
+					cache_creation_input_tokens: 2000,
+					cache_read_input_tokens: 250000,
+					output_tokens: 135,
+				},
+			},
+		};
+		const lines = [
+			record,
+			record,
+			{ ...record, isSidechain: true, message: { usage: { input_tokens: 1 } } },
+			{ ...record, sessionId: "other", message: { usage: { input_tokens: 2 } } },
+		].map((r) => JSON.stringify(r));
+		expect(deriveClaudeContextUsage(lines, "main", 123)).toEqual({
+			usedTokens: 260000,
+			windowTokens: null,
+			observedAtMs: 123,
+			source: "last_input",
+			recovery: "lossy",
+		});
+		lines.push(JSON.stringify({ type: "system", subtype: "compact_boundary", sessionId: "main" }));
+		expect(deriveClaudeContextUsage(lines, "main", 124)).toBeNull();
+		const tree = [
+			{ ...record, uuid: "root", parentUuid: null },
+			{ ...record, uuid: "dead", parentUuid: "root", message: { usage: { input_tokens: 99 } } },
+			{ sessionId: "main", type: "user", uuid: "new", parentUuid: "root" },
+		].map((x) => JSON.stringify(x));
+		expect(deriveClaudeContextUsage(tree, "main", 125)?.usedTokens).toBe(260000);
+		tree.push(JSON.stringify({ ...record, message: { isCompactSummary: true } }));
+		expect(deriveClaudeContextUsage(tree, "main", 126)).toBeNull();
+		expect(deriveClaudeContextUsage([], "main", 127)).toBeUndefined();
+		const tail = ["progress", "attachment"].map((type) =>
+			JSON.stringify({ type, sessionId: "main", uuid: type, parentUuid: "outside" }),
+		);
+		expect(deriveClaudeContextUsage(tail, "main", 128)).toBeUndefined();
+		expect(deriveClaudeContextUsage(tree.slice(1, 3), "main", 129)).toBeNull();
+		expect(deriveClaudeContextUsage([tree[0], ...tail], "main", 130)?.usedTokens).toBe(260000);
+		const empty = JSON.stringify({
+			...record,
+			uuid: "empty",
+			parentUuid: "root",
+			message: { usage: { input_tokens: 0 } },
+		});
+		expect(deriveClaudeContextUsage([empty, tree[2]], "main", 131)).toBeUndefined();
+	});
+	it.each(["thread_rolled_back", "thread_reverted", "conversation_reverted"])(
+		"Codex %s 清除旧分支，隔离压缩残留并接受回退后用量",
+		(type) => {
+			const event = (type: string) => JSON.stringify({ type: "event_msg", payload: { type } });
+			const tokens = JSON.stringify({
+				type: "event_msg",
+				payload: { type: "token_count", info: { last_token_usage: { input_tokens: 3456 } } },
+			});
+			const lines = [tokens, event("context_compacted"), tokens];
+			expect(deriveCodexCurrentContextSnapshotFromLines(lines, "fixture").currentContextTokens).toBeNull();
+			lines.push(event(type));
+			expect(deriveCodexCurrentContextSnapshotFromLines(lines, "fixture")).toMatchObject({
+				currentContextTokens: null,
+				recentlyCompactedWithoutNewTurn: false,
+				contextInvalidated: true,
+				planModeStillOpen: true,
+			});
+			lines.push(tokens);
+			expect(deriveCodexCurrentContextSnapshotFromLines(lines, "fixture").currentContextTokens).toBe(3456);
+		},
+	);
+	it("Antigravity 正序输入步号回退时不借用旧助手、用量或水位", () => {
+		const records = [
+			{
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				step_index: 12,
+				status: "DONE",
+				input_tokens: 300000,
+				content: "已完成",
+			},
+			{ source: "SYSTEM", type: "CHECKPOINT", step_index: 13 },
+			{ source: "USER_EXPLICIT", type: "USER_INPUT", step_index: 4, content: "重新开始" },
+		];
+		const pending = records.map((r) => JSON.stringify(r.step_index === 4 ? { ...r, content: "/compact" } : r));
+		expect(deriveAntigravityCurrentContextSnapshotFromLines(pending, "fixture").planModeStillOpen).toBe(true);
+		expect(
+			deriveAntigravityCurrentContextSnapshotFromLines(
+				records.map((x) => JSON.stringify(x)),
+				"fixture",
+			),
+		).toMatchObject({
+			contextInvalidated: true,
+			currentContextTokens: null,
+			latestCheckpointStepIndex: null,
+			lastAssistantMessageTailExcerpt: null,
+			recentlyCompactedWithoutNewTurn: false,
+		});
+	});
 	it("extracts Antigravity current tokens, /plan state, checkpoint status, and bounded assistant excerpt", () => {
 		const lines = [
 			JSON.stringify({

@@ -60,6 +60,9 @@ function readSyncTaskOperands(argv: readonly string[]): string[] {
 		"--cert",
 		"--key",
 		"--additional-trusted-browser-origin",
+		"--instance",
+		"--project",
+		"--expect-task-incarnation",
 		"--repo",
 		"--validated",
 		"--expected-approval-mode",
@@ -84,6 +87,9 @@ function readSyncTaskOperands(argv: readonly string[]): string[] {
 export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv): number {
 	const runtimeCommandIndex = argv.indexOf("runtime");
 	let fallback = isTaskIndexingSupportTriageInvocation(argv) ? 240_000 : DEFAULT_CLI_HARD_TIMEOUT_MS;
+	// 会话搜索允许冷建索引。覆盖 120 秒独立请求，并留出项目解析与输出时间。
+	const [group, action] = readSyncTaskOperands(argv);
+	if ((group === "task" || group === "tasks") && action === "search") fallback = 135_000;
 
 	if (argv.includes("cross-device-sync")) {
 		const [command, subcommand, mode] = readSyncTaskOperands(argv);

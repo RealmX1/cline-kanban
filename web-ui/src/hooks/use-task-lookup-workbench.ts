@@ -33,6 +33,8 @@ function saveQuestionDraft(key: string, text: string) {
 	writeLocalStorageItem(LocalStorageKey.TaskLookupQuestionDrafts, JSON.stringify(drafts));
 }
 
+type EvidenceSeed = { evidenceQuery: string; workspaceIds?: string[]; allProjects?: boolean };
+
 export function useTaskLookupWorkbench({
 	workspaceId,
 	includeAllProjectsByDefault,
@@ -43,6 +45,9 @@ export function useTaskLookupWorkbench({
 	streamSnapshotGeneration: number;
 }) {
 	const [isOpen, setIsOpen] = useState(false);
+	const [showEvidence, setShowEvidence] = useState(false);
+	const [evidenceSeed, setEvidenceSeed] = useState<(EvidenceSeed & { id: number }) | null>(null);
+	const evidenceRequestId = useRef(0);
 	const [conversationId, setConversationId] = useState<string | null>(() =>
 		readLocalStorageItem(LocalStorageKey.TaskLookupConversationSelection),
 	);
@@ -268,8 +273,19 @@ export function useTaskLookupWorkbench({
 		[conversation, performAction, adoptConversation, createConversation],
 	);
 	const open = useCallback(
-		(seed?: { questionText: string; scope: TaskLookupScope }) => {
+		(seed?: { questionText: string; scope: TaskLookupScope } | EvidenceSeed) => {
 			setIsOpen(true);
+			const evidence = seed && "evidenceQuery" in seed;
+			setShowEvidence(Boolean(evidence));
+			if (evidence) {
+				setEvidenceSeed({
+					...seed,
+					id: ++evidenceRequestId.current,
+				});
+				if (!conversationId) setScope(defaultScope());
+				return;
+			}
+			setEvidenceSeed(null);
 			if (!seed) {
 				if (!conversationId) setScope(defaultScope());
 				return;
@@ -327,7 +343,14 @@ export function useTaskLookupWorkbench({
 	return {
 		isOpen,
 		open,
-		close: () => setIsOpen(false),
+		showEvidence,
+		setShowEvidence,
+		evidenceSeed,
+		close: () => {
+			setIsOpen(false);
+			setEvidenceSeed(null);
+			setShowEvidence(false);
+		},
 		conversation,
 		conversations,
 		scope,

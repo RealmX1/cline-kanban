@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -8,6 +9,8 @@ import { afterEach, expect, it } from "vitest";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { BrowserType, Page } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { nodeScriptHeader } from "../utilities/node-script-header";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExit,
@@ -39,6 +42,7 @@ it.skipIf(!runBrowserCheck)(
 				message: "初始化隔离仓库",
 				authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 			});
+			await registerExistingProjectInIsolatedFixtureHome(fixture, project.repositoryPath);
 		}
 		const reservation = createServer();
 		await new Promise<void>((done) => reservation.listen(0, "127.0.0.1", done));
@@ -48,12 +52,23 @@ it.skipIf(!runBrowserCheck)(
 		await new Promise<void>((done) => reservation.close(() => done()));
 		expect(port).not.toBe(3484);
 		const origin = `http://127.0.0.1:${port}`;
+		const bin = join(fixture.fixtureRootDirectoryPath, "bin");
+		mkdirSync(bin);
+		writeFileSync(
+			join(bin, "claude"),
+			`${nodeScriptHeader()}
+if (process.argv.includes("--version")) process.stdout.write("claude 2.1.200");
+else if (process.argv.includes("agents")) process.stdout.write("[]");
+else { process.stdout.write("Claude Code"); process.stdin.resume(); }
+`,
+			{ mode: 0o755 },
+		);
 		const environment = fixture.createIsolatedChildProcessEnvironment();
 		for (const key of Object.keys(environment))
 			if (/^(KANBAN_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u.test(key))
 				delete environment[key];
 		Object.assign(environment, {
-			PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+			PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
 			KANBAN_RUNTIME_PORT: String(port),
 		});
 		const shutdownHook = join(sourcePath, "test/integration/shutdown-ipc-hook.cjs");
@@ -127,6 +142,7 @@ it.skipIf(!runBrowserCheck)(
 		const { chromium } = requireFromWeb("playwright-core") as { chromium: BrowserType };
 		let browser: Awaited<ReturnType<BrowserType["launch"]>> | null = null;
 		const observedPages: Page[] = [];
+		const stopSessions: Array<() => Promise<unknown>> = [];
 		let runtime = await startRuntime("runtime-before-restart");
 		try {
 			const taskIds = await Promise.all(
@@ -138,39 +154,29 @@ it.skipIf(!runBrowserCheck)(
 				if (!id) throw new Error("隔离项目未注册");
 				return id;
 			});
-			for (let index = 0; index < workspaceIds.length; index += 1) {
-				const scoped = client(workspaceIds[index]);
-				const state = await scoped.workspace.getState.query();
-				const taskId = taskIds[index];
-				const backlog = state.board.columns.find((column) => column.id === "backlog");
-				const card = backlog?.cards.find((entry) => entry.id === taskId);
-				if (!backlog || !card) throw new Error("隔离任务缺失");
-				backlog.cards = backlog.cards.filter((entry) => entry.id !== taskId);
-				state.board.columns.find((column) => column.id === "review")?.cards.push(card);
-				state.sessions[taskId] = {
-					taskId,
-					agentId: "claude",
-					state: "awaiting_review",
-					turnOwner: "user",
-					liveness: "exited",
-					userTurnKind: "review",
-					workspacePath: projects[index].repositoryPath,
-					pid: null,
-					startedAt: 1,
-					updatedAt: 1,
-					lastOutputAt: null,
-					reviewReason: "hook",
-					exitCode: 0,
-					lastHookAt: null,
-					latestHookActivity: null,
-				};
-				await scoped.workspace.saveState.mutate({
-					board: state.board,
-					sessions: state.sessions,
-					expectedRevision: state.revision,
-				});
-			}
 			const scoped = client(workspaceIds[0]);
+			for (const [index, taskId] of taskIds.entries()) {
+				const started = await client(
+					workspaceIds[index],
+				).taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress.mutate({ taskId });
+				expect(started.agentSessionStartOutcome, started.agentSessionStartFailureMessage ?? "").toBe(
+					"agent_session_started",
+				);
+				stopSessions.push(() => client(workspaceIds[index]).runtime.stopTaskSession.mutate({ taskId }));
+			}
+			const nativeSessionId = randomUUID();
+			const transcriptPath = join(fixture.isolatedHomeDirectoryPath, nativeSessionId + ".jsonl");
+			writeFileSync(
+				transcriptPath,
+				JSON.stringify({ type: "summary", sessionId: nativeSessionId, summary: "isolated session" }) + "\n",
+			);
+			const identity = { sourceAgentId: "claude" as const, nativeSessionId, transcriptPath, observedAt: Date.now() };
+			await scoped.hooks.ingest.mutate({
+				taskId: taskIds[0],
+				workspaceId: workspaceIds[0],
+				event: "agent_conversation_session_identity_observed",
+				agentNativeConversationSessionIdentity: identity,
+			});
 			const draftTexts = [
 				"请完整保存所有项目的通知历史以及每次筛选结果方便之后复核",
 				"请修复当前项目的登录页面并补充完整的自动化测试",
@@ -211,10 +217,12 @@ it.skipIf(!runBrowserCheck)(
 				await openedPage
 					.getByRole("dialog")
 					.filter({ hasText: "Get started" })
-					.getByRole("button", { name: "Close", exact: true })
+					.getByRole("button", { name: "关闭填写窗口", exact: true })
 					.click({ timeout: 10000 });
-			await page.getByRole("tab", { name: "Prompts", exact: true }).click();
-			await otherProjectPage.getByRole("tab", { name: "Prompts", exact: true }).click();
+			for (const openedPage of observedPages) {
+				await openedPage.getByRole("combobox", { name: "工作台格位 1" }).selectOption("prompt_tools");
+				await openedPage.getByRole("tab", { name: "Prompts", exact: true }).click();
+			}
 			await expect
 				.poll(
 					async () =>
@@ -232,6 +240,25 @@ it.skipIf(!runBrowserCheck)(
 				event: "to_in_progress",
 				metadata: { source: "claude", hookEventName: "UserPromptSubmit" },
 				submittedPromptText: draftTexts.join("\n"),
+			});
+			// UserPromptSubmit 只表示尝试。模拟原生会话写入同一轮用户记录后才应标记草稿已用。
+			appendFileSync(
+				transcriptPath,
+				JSON.stringify({
+					type: "user",
+					promptSource: "typed",
+					uuid: randomUUID(),
+					sessionId: nativeSessionId,
+					cwd: projects[0].repositoryPath,
+					timestamp: new Date().toISOString(),
+					message: { role: "user", content: draftTexts.join("\n") },
+				}) + "\n",
+			);
+			await scoped.hooks.ingest.mutate({
+				taskId: taskIds[0],
+				workspaceId: workspaceIds[0],
+				event: "to_review",
+				metadata: { source: "claude", hookEventName: "Stop", finalMessage: "已处理草稿。" },
 			});
 			await expect
 				.poll(
@@ -272,7 +299,7 @@ it.skipIf(!runBrowserCheck)(
 				.toBe(1);
 			const taskDraftRow = page.locator('[data-prompt-library-entry-id="draft-2"]');
 			await taskDraftRow.hover();
-			await taskDraftRow.getByRole("button", { name: "转为 Command", exact: true }).click();
+			await taskDraftRow.getByRole("button", { name: "转为 Command", exact: true }).press("Enter");
 			await taskDraftRow.getByRole("button", { name: "当前 Project", exact: true }).click();
 			await page.getByRole("tab", { name: "Commands", exact: true }).click();
 			const commandText = "可重复使用的项目检查命令，编辑后仍然长期保留";
@@ -288,16 +315,23 @@ it.skipIf(!runBrowserCheck)(
 				.toBe(commandText);
 			await page.screenshot({ path: join(evidencePath, "desktop-commands.png") });
 			await page.setViewportSize({ width: 390, height: 844 });
-			await page.getByRole("button", { name: "Commands", exact: true }).click();
+			const openMobileCommands = async () => {
+				const expand = page.getByRole("button", { name: "展开上方导航与工具", exact: true });
+				if (await expand.isVisible()) await expand.press("Enter");
+				await page.getByRole("button", { name: "Commands", exact: true }).click();
+			};
+			await openMobileCommands();
 			await expect
 				.poll(() => page.locator('[data-prompt-library-entry-id="draft-2"] textarea').inputValue())
 				.toBe(commandText);
 			await page.screenshot({ path: join(evidencePath, "mobile-commands.png") });
+			for (const stop of stopSessions.splice(0)) await stop();
 			runtime.kill("SIGINT");
 			if (!(await waitForChildProcessExit(runtime, 20000))) throw new Error("隔离运行时未正常退出");
 			runtime = await startRuntime("runtime-after-restart");
 			await page.reload();
-			await page.getByRole("button", { name: "Commands", exact: true }).click();
+			await page.locator("[data-mobile-focused-task-card-header]").waitFor();
+			await openMobileCommands();
 			await expect
 				.poll(() => page.locator('[data-prompt-library-entry-id="draft-2"] textarea').inputValue(), {
 					timeout: 15000,
@@ -343,6 +377,7 @@ it.skipIf(!runBrowserCheck)(
 			throw error;
 		} finally {
 			await browser?.close();
+			await Promise.allSettled(stopSessions.map((stop) => stop()));
 			runtime.kill("SIGINT");
 			await waitForChildProcessExit(runtime, 20000);
 		}

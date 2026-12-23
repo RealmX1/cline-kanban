@@ -550,6 +550,13 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		],
 	},
 	{
+		versionConstant: "SELF_REFLECTION_SCHEMA_VERSION",
+		sources: [
+			{ file: "src/core/self-reflection-contract.ts", roots: ["reflectionConfigSchema", "reflectionReportSchema"] },
+			{ file: "src/self-reflection/store.ts", roots: "sql-ddl" },
+		],
+	},
+	{
 		versionConstant: "BROWSER_UTTERANCE_SCHEMA_VERSION",
 		sources: [{ file: "src/user-intent-records/browser-records.ts", roots: ["browserRecordSchema"] }],
 	},

@@ -1,10 +1,11 @@
 // 10d58：详情「任务信息与进展」浮层与手机卡头共用的「创始来源」一组。挂载即读一次（浮层打开 / 卡头展开时才挂载），
 // 看板卡面不显示。读失败、未记录都只在这里说明，不影响浮层里的其他内容。
 
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, Bot, Cog, HelpCircle, User } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { RelationStatusBadge } from "@/components/detail-panels/work-unit-relation-neighborhood-panel-neighbor-reference-and-badges";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Spinner } from "@/components/ui/spinner";
 import {
 	buildTaskCreationOriginPresentation,
@@ -14,6 +15,23 @@ import {
 import { useTaskCreationOrigin } from "@/hooks/use-task-creation-origin";
 
 const UNVERIFIED_BADGE_TEXT = "未核实";
+
+function TaskCreatorCategoryIcon({
+	category,
+}: {
+	category: "human_user" | "agent" | "kanban_system_on_behalf" | "undeterminable";
+}): ReactElement {
+	if (category === "human_user") {
+		return <User size={12} className="shrink-0 text-text-secondary" aria-hidden="true" />;
+	}
+	if (category === "agent") {
+		return <Bot size={12} className="shrink-0 text-accent" aria-hidden="true" />;
+	}
+	if (category === "kanban_system_on_behalf") {
+		return <Cog size={12} className="shrink-0 text-text-secondary" aria-hidden="true" />;
+	}
+	return <HelpCircle size={12} className="shrink-0 text-text-tertiary" aria-hidden="true" />;
+}
 
 function TaskCreationOriginRow({ label, children }: { label: string; children: ReactNode }): ReactElement {
 	return (
@@ -104,7 +122,10 @@ export function TaskCreationOriginSection({
 					) : null}
 					<dl className="m-0">
 						<TaskCreationOriginRow label="创建者">
-							{presentation.creatorText}
+							<span className="inline-flex flex-wrap items-center gap-1">
+								<TaskCreatorCategoryIcon category={presentation.creatorCategory} />
+								<span>{presentation.creatorText}</span>
+							</span>
 							{presentation.isCreatorDeclaredByOtherKanbanInstanceUnverified ? (
 								<UnverifiedBadge title="另一台设备的自述，所属设备无法核验" />
 							) : null}
@@ -144,7 +165,15 @@ export function TaskCreationOriginSection({
 						)}
 						{presentation.sourceConversationSession ? (
 							<TaskCreationOriginRow label="来源会话">
-								{presentation.sourceConversationSession.sourceConversationSessionText}
+								<span className="inline-flex flex-wrap items-center gap-1">
+									{presentation.sourceConversationSession.hostKanbanAgentId ? (
+										<AgentBrandIcon
+											agentId={presentation.sourceConversationSession.hostKanbanAgentId}
+											size={12}
+										/>
+									) : null}
+									<span>{presentation.sourceConversationSession.sourceConversationSessionText}</span>
+								</span>
 								{presentation.sourceConversationSession.isUnverified ? (
 									<UnverifiedBadge title="会话 id 来自声明，读时没能在来源任务的会话记录里对上" />
 								) : null}

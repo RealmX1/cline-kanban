@@ -1,0 +1,11 @@
+{"version":"1.6.2","model":"gemini-4-neon-xhigh","transport":"stream-json + ACP session/fork"}
+{"role":"empty","model":"gemini-4-neon-xhigh","thread":"fd478100d748a24d","step":1,"input":12322,"cached":0,"output":29}
+{"role":"seed","model":"gemini-4-neon-xhigh","thread":"4efab4f8e7ca3bd9","step":1,"input":44390,"cached":0,"output":61}
+{"role":"before","model":"gemini-4-neon-xhigh","thread":"4efab4f8e7ca3bd9","step":4,"input":44696,"cached":42333,"output":9}
+{"version":"1.6.2","model":"gemini-4-neon-xhigh","transport":"stream-json + ACP session/fork"}
+{"role":"empty","model":"gemini-4-neon-xhigh","thread":"fcc9e449d31682a7","step":1,"input":12311,"cached":0,"output":29}
+{"role":"seed","model":"gemini-4-neon-xhigh","thread":"8146b58d597c7a9d","step":1,"input":44379,"cached":0,"output":20}
+{"role":"before","model":"gemini-4-neon-xhigh","thread":"8146b58d597c7a9d","step":4,"input":44644,"cached":42322,"output":14}
+{"role":"first","model":"gemini-4-neon-xhigh","thread":"6e72981bf1b909aa","step":7,"input":44910,"cached":0,"output":185}
+{"role":"after","model":"gemini-4-neon-xhigh","thread":"8146b58d597c7a9d","step":7,"input":44900,"cached":42595,"output":9}
+{"recalled":false}

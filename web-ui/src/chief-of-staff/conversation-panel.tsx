@@ -15,6 +15,7 @@ import {
 	X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AgentBrandIcon } from "../components/ui/agent-brand-icon";
 import { cn } from "../components/ui/cn";
 
 type HostingStatus = { host: string; change: string; targets: { board: string; ready: boolean; recovery?: string }[] };
@@ -1405,7 +1406,10 @@ export function ConversationPanel({
 							}}
 						/>
 						<div className="flex items-center justify-between gap-2 pl-2 text-xs text-text-secondary">
-							<span>Codex · Astra 6.3</span>
+							<span className="inline-flex items-center gap-1.5">
+								<AgentBrandIcon agentId="codex" size={12} />
+								<span>Codex · Astra 6.3</span>
+							</span>
 							{busy ? (
 								<button
 									type="button"

@@ -44,6 +44,13 @@ describe("workspace registry runtime project availability cache", () => {
 			);
 			const summary: RuntimeTaskSessionSummary = {
 				taskId: "old-neon",
+				contextUsage: {
+					usedTokens: 320000,
+					windowTokens: null,
+					source: "last_input",
+					observedAtMs,
+					recovery: "unknown",
+				},
 				agentId: "antigravity",
 				state: "awaiting_review",
 				turnOwner: "user",
@@ -95,6 +102,7 @@ describe("workspace registry runtime project availability cache", () => {
 				const facts = (
 					await cache.loadTaskSessionFactsByTaskId(workspaceId, { requireCompleteRead, cacheWarmCards: [card] })
 				).get(summary.taskId);
+				expect(facts?.contextUsage?.usedTokens).toBe(320000);
 				expect(facts?.lastAgentConversationPromptCacheReferenceObservation).toMatchObject({
 					observedAtMs,
 					antigravityNativeResponse: { modelId: "gemini-4-neon-xhigh", nativeSessionId },
@@ -123,6 +131,25 @@ describe("workspace registry runtime project availability cache", () => {
 				expect(
 					facts?.lastAgentConversationPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId,
 				).toBe("gemini-4-argon-high");
+				expect(facts?.contextUsage).toBeUndefined();
+			}
+			await appendFile(
+				transcriptPath,
+				`${JSON.stringify({
+					type: "USER_INPUT",
+					source: "USER_EXPLICIT",
+					step_index: 0,
+					created_at: new Date(observedAtMs + 1000).toISOString(),
+					content: "新分支",
+				})}\n`,
+			);
+			nowMs += 15_000;
+			for (const requireCompleteRead of [false, true]) {
+				const facts = (
+					await cache.loadTaskSessionFactsByTaskId(workspaceId, { requireCompleteRead, cacheWarmCards: [card] })
+				).get(summary.taskId);
+				expect(facts?.lastAgentConversationPromptCacheReferenceObservation).toBeNull();
+				expect(facts?.contextUsage).toBeUndefined();
 			}
 		} finally {
 			if (previousHome === undefined) delete process.env.HOME;

@@ -59,8 +59,8 @@ export function TaskCardStickers({ controller }: { controller: TaskCardStickersC
 						controller.activate(resolveTaskStickerOverlayExplicitActivationSource(event), event.currentTarget);
 					}}
 				>
-					<StickyNote size={10} />
-					便签 {entries.length}
+					<StickyNote size={10} aria-hidden="true" />
+					<span>{entries.length}</span>
 				</button>
 			) : null}
 			{open ? (

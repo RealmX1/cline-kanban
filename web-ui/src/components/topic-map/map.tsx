@@ -12,6 +12,8 @@ import {
 } from "@xyflow/react";
 import {
 	ArrowLeft,
+	ArrowLeftRight,
+	ArrowRight,
 	CheckCircle2,
 	CircleDashed,
 	CirclePause,
@@ -670,10 +672,27 @@ export function TopicMap({ map, host, back }: { map: TopicMapModel; host: Host; 
 												type="button"
 												key={e.id}
 												onClick={() => map.setInspected(other.key)}
-												className="text-left leading-5 hover:text-accent"
+												className="inline-flex items-start gap-1 text-left leading-5 hover:text-accent"
 											>
-												{e.symmetric ? "↔" : e.source === current.key ? "→" : "←"}{" "}
-												{RELATION_GRAPH_LABELS[e.kind]} · {other.row.entry.title}
+												{e.symmetric ? (
+													<>
+														<ArrowLeftRight size={11} className="mt-1 shrink-0" aria-hidden="true" />
+														<span className="sr-only">双向关联 </span>
+													</>
+												) : e.source === current.key ? (
+													<>
+														<ArrowRight size={11} className="mt-1 shrink-0" aria-hidden="true" />
+														<span className="sr-only">指向 </span>
+													</>
+												) : (
+													<>
+														<ArrowLeft size={11} className="mt-1 shrink-0" aria-hidden="true" />
+														<span className="sr-only">来自 </span>
+													</>
+												)}
+												<span>
+													{RELATION_GRAPH_LABELS[e.kind]} · {other.row.entry.title}
+												</span>
 											</button>
 										) : null;
 									})}

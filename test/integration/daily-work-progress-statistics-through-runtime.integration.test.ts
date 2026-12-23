@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { createTRPCProxyClient, httpBatchLink } from "@trpc/client";
 import { createHTTPHandler } from "@trpc/server/adapters/standalone";
 import { expect, it, vi } from "vitest";
+import { encodeClaudeProjectDirectoryName } from "../../src/agent-session-history/bounded-agent-transcript-reader";
 import { type RuntimeBoardData, runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
 import {
 	DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
@@ -876,6 +877,153 @@ it(
 				expect(summary.metrics.map((metric) => metric.value)).toEqual([0, 0, 1]);
 				const tokens = await service.getTokenUsageSummary(request);
 				expect(tokens.coverage.warnings.some((warning) => warning.includes("oh-my-pi"))).toBe(true);
+			} finally {
+				await service.close();
+				await capture.deactivate();
+				registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
+			}
+		} finally {
+			vi.unstubAllEnvs();
+			fixture.cleanup();
+		}
+	},
+);
+
+it(
+	"Claude 缺少 transcriptPath 时按工作目录精确兜底（含 CLAUDE_CONFIG_DIR 覆盖），并递归采集 workflows 子代理且正确计价 Opus/Sonnet 5.6",
+	{ timeout: 60_000 },
+	async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const customClaudeConfigDir = join(fixture.isolatedHomeDirectoryPath, "custom-claude-config");
+		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv("CLAUDE_CONFIG_DIR", customClaudeConfigDir);
+		try {
+			const repository = fixture.createNonBareRepository({
+				repositoryDirectoryName: "daily-work-progress-claude-fb",
+			});
+			const start = Math.floor(Date.now() / 1000) * 1000;
+			const claudeSessionId = "11111111-2222-4333-8444-555555555555";
+			const encodedProjectDir = encodeClaudeProjectDirectoryName(await realpath(repository.repositoryPath));
+			const claudeProjectDir = join(customClaudeConfigDir, "projects", encodedProjectDir);
+			const workflowDir = join(claudeProjectDir, claudeSessionId, "subagents", "workflows", "wf_99");
+			await mkdir(workflowDir, { recursive: true });
+			const mainTranscriptPath = join(claudeProjectDir, `${claudeSessionId}.jsonl`);
+			await writeFile(
+				mainTranscriptPath,
+				`${JSON.stringify({
+					type: "assistant",
+					timestamp: new Date(start - 2_000).toISOString(),
+					message: {
+						id: "msg_claude_main",
+						model: "claude-opus-5-6",
+						role: "assistant",
+						content: [{ type: "text", text: "ok" }],
+						usage: {
+							input_tokens: 1_000,
+							cache_creation_input_tokens: 0,
+							cache_read_input_tokens: 2_000,
+							output_tokens: 500,
+							service_tier: "standard",
+							inference_geo: "global",
+							speed: "standard",
+						},
+					},
+				})}\n`,
+			);
+			await writeFile(
+				join(workflowDir, "agent-wf99.jsonl"),
+				`${JSON.stringify({
+					type: "assistant",
+					timestamp: new Date(start - 1_000).toISOString(),
+					message: {
+						id: "msg_claude_wf",
+						model: "claude-sonnet-5-6",
+						role: "assistant",
+						content: [{ type: "text", text: "wf" }],
+						usage: {
+							input_tokens: 2_000,
+							cache_creation_input_tokens: 0,
+							cache_read_input_tokens: 0,
+							output_tokens: 1_000,
+							service_tier: "standard",
+							inference_geo: "global",
+							speed: "standard",
+						},
+					},
+				})}\n`,
+			);
+
+			const claudeCard = {
+				id: "cl777",
+				title: "Claude 兜底与嵌套子代理",
+				prompt: "claude",
+				createdAt: start - 10_000,
+				updatedAt: start,
+				baseRef: "main",
+				startInPlanMode: false,
+			};
+			await saveWorkspaceState(repository.repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: {
+					columns: [
+						{ id: "backlog", title: "Backlog", cards: [] },
+						{ id: "in_progress", title: "In Progress", cards: [claudeCard] },
+						{ id: "review", title: "Review", cards: [] },
+						{ id: "validation", title: "Validation", cards: [] },
+						{ id: "trash", title: "Done", cards: [] },
+					],
+				},
+				sessions: {
+					[claudeCard.id]: runtimeTaskSessionSummarySchema.parse({
+						taskId: claudeCard.id,
+						workspacePath: repository.repositoryPath,
+						state: "idle",
+						turnOwner: null,
+						liveness: "none",
+						userTurnKind: null,
+						agentId: "claude",
+						pid: null,
+						startedAt: start,
+						updatedAt: start,
+						lastOutputAt: null,
+						reviewReason: null,
+						exitCode: null,
+						agentNativeConversationSessionIdentity: {
+							sourceAgentId: "claude",
+							nativeSessionId: claudeSessionId,
+							transcriptPath: null,
+							observedAt: start,
+						},
+					}),
+				},
+			});
+			const workspace = await loadWorkspaceContext(repository.repositoryPath);
+			const capture = activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture();
+			await capture.eagerBoardStateBaselineEstablishmentForEveryIndexedWorkspaceCompletion;
+			const storageFilePath = join(
+				fixture.isolatedHomeDirectoryPath,
+				"daily-work-progress-statistics",
+				"statistics.json",
+			);
+			const service = createDailyWorkProgressStatisticsService({
+				storageFilePath,
+				collect: createDailyWorkProgressStatisticsCollector(),
+				warn: () => {},
+			});
+			try {
+				const request = {
+					workspaceId: workspace.workspaceId,
+					dateKey: formatDailyWorkProgressWorkDate(
+						start,
+						"UTC",
+						DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
+					),
+					timeZone: "UTC",
+				};
+				const tokens = await service.getTokenUsageSummary(request);
+				expect(tokens.status).toBe("ready");
+				expect(tokens.today).toMatchObject({ totalTokens: 6_500, requestCount: 2, unpricedTokens: 0 });
+				expect(tokens.today.estimatedCostUsd).toBeGreaterThan(0);
+				expect(tokens.unpricedModelIds).toEqual([]);
 			} finally {
 				await service.close();
 				await capture.deactivate();

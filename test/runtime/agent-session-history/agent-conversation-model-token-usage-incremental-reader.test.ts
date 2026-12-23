@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	accumulateClaudeTranscriptRecordsIntoTokenUsage,
 	accumulateCodexRolloutRecordsIntoTokenUsage,
+	computeClaudeSubagentDirectoryTreeSignature,
 	createAgentConversationModelTokenUsageIncrementalReader,
 	createClaudeTranscriptTokenUsageAccumulatorState,
 	createCodexRolloutTokenUsageAccumulatorState,
+	listClaudeSubagentTranscriptFiles,
 	summarizeClaudeTranscriptTokenUsage,
 	summarizeCodexRolloutTokenUsage,
 } from "../../../src/agent-session-history/agent-conversation-model-token-usage-incremental-reader";
@@ -134,6 +136,95 @@ describe("createAgentConversationModelTokenUsageIncrementalReader", () => {
 		expect(first.subagentTranscriptCount).toBe(1);
 		expect(second.totals.cumulativeOutputTokens).toBe(180);
 		expect(second.totals.assistantMessageCount).toBe(3);
+	});
+
+	it("discovers nested workflow subagents, skips journal.jsonl and symlinks, and invalidates tree signature on nested additions", async () => {
+		const transcriptPath = join(tempDir.path, "session-nested.jsonl");
+		writeFileSync(transcriptPath, `${JSON.stringify(claudeAssistantRecord("msg_main", 100))}\n`);
+		const subagentsRoot = join(tempDir.path, "session-nested", "subagents");
+		const workflowDir = join(subagentsRoot, "workflows", "wf_001");
+		mkdirSync(workflowDir, { recursive: true });
+		writeFileSync(
+			join(subagentsRoot, "agent-direct.jsonl"),
+			`${JSON.stringify(claudeAssistantRecord("msg_d1", 40))}\n`,
+		);
+		writeFileSync(join(workflowDir, "agent-wf1.jsonl"), `${JSON.stringify(claudeAssistantRecord("msg_w1", 60))}\n`);
+		writeFileSync(join(workflowDir, "journal.jsonl"), `${JSON.stringify(claudeAssistantRecord("msg_j", 999))}\n`);
+		const outsideFile = join(tempDir.path, "agent-outside.jsonl");
+		writeFileSync(outsideFile, `${JSON.stringify(claudeAssistantRecord("msg_out", 777))}\n`);
+		symlinkSync(outsideFile, join(workflowDir, "agent-link.jsonl"));
+
+		const firstDiscovery = await listClaudeSubagentTranscriptFiles(transcriptPath);
+		expect(firstDiscovery.filePaths).toEqual([
+			join(subagentsRoot, "agent-direct.jsonl"),
+			join(workflowDir, "agent-wf1.jsonl"),
+		]);
+		expect(await computeClaudeSubagentDirectoryTreeSignature(firstDiscovery.directoryPaths)).toBe(
+			firstDiscovery.directoryTreeSignature,
+		);
+
+		const reader = createAgentConversationModelTokenUsageIncrementalReader();
+		const first = await reader.readClaudeCodeCumulativeTokenUsage(transcriptPath);
+		expect(first.subagentTranscriptCount).toBe(2);
+		expect(first.totals.cumulativeOutputTokens).toBe(200);
+
+		// 仅在嵌套子目录 wf_001 下新增文件（父目录 subagents/ mtime 不变）：目录树签名必须随之失效。
+		await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+		writeFileSync(join(workflowDir, "agent-wf2.jsonl"), `${JSON.stringify(claudeAssistantRecord("msg_w2", 25))}\n`);
+		const signatureAfterNestedAdd = await computeClaudeSubagentDirectoryTreeSignature(firstDiscovery.directoryPaths);
+		expect(signatureAfterNestedAdd).not.toBe(firstDiscovery.directoryTreeSignature);
+
+		const second = await reader.readClaudeCodeCumulativeTokenUsage(transcriptPath);
+		expect(second.subagentTranscriptCount).toBe(3);
+		expect(second.totals.cumulativeOutputTokens).toBe(225);
+
+		// 主转录文件不改动，仅向嵌套子代理追加字节时，bundle 签名仍必须变化，确保诊断监控器触发重读。
+		const bundleBefore = await reader.readClaudeTranscriptBundleSignature(transcriptPath);
+		appendFileSync(join(workflowDir, "agent-wf2.jsonl"), `${JSON.stringify(claudeAssistantRecord("msg_w3", 15))}\n`);
+		const bundleAfter = await reader.readClaudeTranscriptBundleSignature(transcriptPath);
+		expect(bundleBefore).not.toBeNull();
+		expect(bundleAfter).not.toBe(bundleBefore);
+	});
+
+	it("deduplicates shared message.id across main and nested subagents, isolates unreadable dirs, and marks truncation prioritizing newest subdirs", async () => {
+		const transcriptPath = join(tempDir.path, "session-dedup-and-limits.jsonl");
+		writeFileSync(transcriptPath, `${JSON.stringify(claudeAssistantRecord("msg_shared", 100))}\n`);
+		const subagentsRoot = join(tempDir.path, "session-dedup-and-limits", "subagents");
+		const oldDir = join(subagentsRoot, "workflows", "wf_aaaa_old");
+		const newDir = join(subagentsRoot, "workflows", "wf_zzzz_new");
+		const blockedDir = join(subagentsRoot, "workflows", "wf_blocked");
+		mkdirSync(oldDir, { recursive: true });
+		mkdirSync(newDir, { recursive: true });
+		mkdirSync(blockedDir, { recursive: true });
+		writeFileSync(
+			join(newDir, "agent-new.jsonl"),
+			`${JSON.stringify(claudeAssistantRecord("msg_shared", 100))}\n${JSON.stringify(claudeAssistantRecord("msg_only_new", 40))}\n`,
+		);
+		writeFileSync(join(oldDir, "agent-old.jsonl"), `${JSON.stringify(claudeAssistantRecord("msg_only_old", 80))}\n`);
+		// 让 wf_zzzz_new 比 wf_aaaa_old 与 wf_blocked 更新，验证受 maxDirectories 截断时优先保留近期 workflow。
+		utimesSync(blockedDir, new Date(1_600_000_000_000), new Date(1_600_000_000_000));
+		utimesSync(oldDir, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+		utimesSync(newDir, new Date(1_850_000_000_000), new Date(1_850_000_000_000));
+
+		chmodSync(blockedDir, 0o000);
+		try {
+			const discovery = await listClaudeSubagentTranscriptFiles(transcriptPath);
+			expect(discovery.unreadableSubdirectoryCount).toBeGreaterThanOrEqual(1);
+			expect(discovery.filePaths).toEqual([join(oldDir, "agent-old.jsonl"), join(newDir, "agent-new.jsonl")]);
+
+			const reader = createAgentConversationModelTokenUsageIncrementalReader();
+			const totals = await reader.readClaudeCodeCumulativeTokenUsage(transcriptPath);
+			// msg_shared 在主转录和子代理各出现一次，累计诊断只计一次：100 + 40 + 80 = 220。
+			expect(totals.totals.assistantMessageCount).toBe(3);
+			expect(totals.totals.cumulativeOutputTokens).toBe(220);
+
+			// maxDirectories=3：subagents/ + workflows/ + 最近修改的 wf_zzzz_new，触发截断标记。
+			const capped = await listClaudeSubagentTranscriptFiles(transcriptPath, { maxDirectories: 3 });
+			expect(capped.truncated).toBe(true);
+			expect(capped.filePaths).toEqual([join(newDir, "agent-new.jsonl")]);
+		} finally {
+			chmodSync(blockedDir, 0o755);
+		}
 	});
 
 	it("starts over when a transcript is rewritten shorter instead of double counting", async () => {

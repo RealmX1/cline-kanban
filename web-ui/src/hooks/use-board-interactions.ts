@@ -1,16 +1,9 @@
 import type { WebUiBoardMutationInitiator } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
 import {
 	isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow,
-	isParkedAwaitingDispatchedBackgroundWork,
-	isSessionInterruptedMidWork,
-	isSessionReadyForUserOrOrchestratorReview,
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
 	isTaskCardMainSessionNeverSuccessfullyLaunched,
-	isTaskMainSessionHandoverSuspendingAutomaticActions,
-	resolveLastAgentConversationUserHandoffObservation,
-	resolveLastEffectiveAgentConversationActivityObservation,
 	resolveMainTaskConversationSessionSummary,
-	resolveSessionFacets,
 } from "@runtime-session-activity";
 import type { TaskClosureRequest } from "@runtime-task-closure-contract";
 import type { Dispatch, SetStateAction } from "react";
@@ -40,7 +33,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskWorkspaceInfoResponse,
 } from "@/runtime/types";
-import { disableTaskAutoReview, findCardSelection, getTaskColumnId, moveTaskToColumn } from "@/state/board-state";
+import { disableTaskAutoReview, findCardSelection, getTaskColumnId } from "@/state/board-state";
 import { waitForNewTaskCardPersistedByRuntimeBeforeAgentSessionStart } from "@/state/new-backlog-task-cards-awaiting-runtime-persistence-before-agent-session-start";
 import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import {
@@ -55,10 +48,7 @@ import {
 	startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime,
 	updateTaskCardFieldValuesThroughRuntime,
 } from "@/state/task-card-action-commands-for-any-workspace";
-import { recordWebUiBoardMutationInitiatorForTaskCardAspect } from "@/state/web-ui-board-mutation-initiator-records-pending-until-successful-save-state";
-import { hasPendingTaskCardCommandBoardOverlayEntryForTaskCard } from "@/stores/pending-task-card-command-board-overlay-store";
 import { beginTaskAgentSessionStartRequestInFlight } from "@/stores/task-agent-session-start-request-in-flight-store";
-import { readTaskCardActionCommandKindInFlight } from "@/stores/task-card-action-commands-in-flight-store";
 import { clearTaskWorkspaceInfo, setTaskWorkspaceInfo } from "@/stores/workspace-metadata-store";
 import { trackTaskResumedFromTrash } from "@/telemetry/events";
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
@@ -93,7 +83,6 @@ class MoveTaskCardIntoDoneRejectedBecauseAnotherCommandInFlightForTaskCardError 
 
 interface UseBoardInteractionsInput {
 	board: BoardData;
-	setBoard: Dispatch<SetStateAction<BoardData>>;
 	sessions: Record<string, RuntimeTaskSessionSummary>;
 	setSessions: Dispatch<SetStateAction<Record<string, RuntimeTaskSessionSummary>>>;
 	selectedCard: SelectedBoardCard | null;
@@ -153,7 +142,7 @@ export interface UseBoardInteractionsResult {
 	cancelPostDeployVerificationDoneEntryClosureForBoardMoveIntoDone: () => void;
 	handleMoveCardToValidation: (taskId: string) => void;
 	handleMoveSelectedCardToValidation: () => void;
-	// 手动「移至 Review」：仅 In Progress 卡可用，翻会话回合 + 由 Rule A 自动落位 Review。
+	// 手动「移至 Review」：仅 In Progress 卡可用，由服务端命令交还回合并移列。
 	handleMoveCardToReview: (taskId: string) => void;
 	moveToReviewLoadingById: Record<string, boolean>;
 	handleRestoreTaskFromTrash: (taskId: string) => void;
@@ -182,7 +171,6 @@ export interface UseBoardInteractionsResult {
 
 export function useBoardInteractions({
 	board,
-	setBoard,
 	sessions,
 	setSessions,
 	selectedCard,
@@ -235,12 +223,6 @@ export function useBoardInteractions({
 		board,
 		postDeployVerificationActiveDeploymentGroup: postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck,
 	});
-	const previousSessionsRef = useRef<Record<string, RuntimeTaskSessionSummary>>({});
-	// B5：Rule A 列自动流转上一帧处理时的 board 引用，配合下方 effect 的 summary 引用短路。
-	// board 自上一帧以来若发生过任何外部写入（用户拖拽等），必须放开全量重估——流转分支由
-	// (summary, board) 共同驱动，只看 summary 引用会把「外部板面变更后的 level-triggered 重估」
-	// 一并短路掉（例如把 awaiting_review 卡拖回 In Progress，下一 tick 会被自动拉回 Review）。
-	const previousAutoFlowBoardRef = useRef<BoardData | null>(null);
 	const notificationPermissionPromptInFlightRef = useRef(false);
 	const moveToTrashLoadingByIdRef = useRef<Record<string, true>>({});
 	const [moveToTrashLoadingById, setMoveToTrashLoadingById] = useState<Record<string, boolean>>({});
@@ -440,135 +422,6 @@ export function useBoardInteractions({
 		},
 		[startTaskCardAgentSessionInCurrentProject],
 	);
-
-	// 下方 level-triggered 列自动流转（会话 facet 驱动）在 updater 里逐卡决定移列，并在这里登记发起方。登记是幂等的
-	// 「按卡覆盖」，updater 重放无害。
-	const recordSessionFacetDrivenColumnAutoflowInitiator = useCallback((taskId: string) => {
-		recordWebUiBoardMutationInitiatorForTaskCardAspect({
-			taskId,
-			boardMutationAspectOfTaskCard: "task_card_column_placement",
-			boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-		});
-	}, []);
-
-	useEffect(() => {
-		setBoard((currentBoard) => {
-			let nextBoard = currentBoard;
-			const previousSessions = previousSessionsRef.current;
-			const boardChangedSinceLastRun = previousAutoFlowBoardRef.current !== currentBoard;
-			const deferredRetryTaskIds = new Set<string>();
-			const nowMs = Date.now();
-			const mainSessionsByTaskCardId: Record<string, RuntimeTaskSessionSummary> = {};
-			for (const card of currentBoard.columns.flatMap((column) => column.cards)) {
-				const primary = resolveMainTaskConversationSessionSummary(card, sessions);
-				if (primary && !isTaskMainSessionHandoverSuspendingAutomaticActions(card))
-					mainSessionsByTaskCardId[card.id] = primary;
-			}
-			for (const [taskId, summary] of Object.entries(mainSessionsByTaskCardId)) {
-				const previous = previousSessions[taskId];
-				// B5 引用短路：summary 引用跨 tick 稳定（runtime-state-hub merge 只替换改动 key），
-				// 引用未变即内容未变；board 也未变时本帧处理结果与上一帧相同（纯 no-op），直接跳过，
-				// 省掉每 tick 对全部 N 条 summary 的 getTaskColumnId 全板扫描与 resolveSessionFacets。
-				// 唯一的时间依赖 isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow 只在持续产出时为真，而持续产出 ⇒
-				// summary 每 tick 换新引用，不会被本短路跳过。
-				if (!boardChangedSinceLastRun && previous === summary) {
-					continue;
-				}
-				if (previous && previous.updatedAt > summary.updatedAt) {
-					continue;
-				}
-				// 这张卡正等一条服务端卡片动作命令落定（在途、或已结算等广播回灌）：自动流转不抢在它前面改列——
-				// 否则浏览器保存的自动移列可能先于命令落盘，让命令看到「卡已经在那了」而跳过它的会话副作用。
-				// 不记为已见，命令落定（board 变化）后的下一帧重新评估。
-				if (
-					currentProjectId &&
-					(readTaskCardActionCommandKindInFlight(currentProjectId, taskId) !== null ||
-						hasPendingTaskCardCommandBoardOverlayEntryForTaskCard(currentProjectId, taskId))
-				) {
-					deferredRetryTaskIds.add(taskId);
-					continue;
-				}
-				let columnId = getTaskColumnId(nextBoard, taskId);
-				const taskCard = findCardSelection(nextBoard, taskId)?.card;
-				const taskCardUpdatedAtMs = taskCard?.updatedAt;
-				const facets = resolveSessionFacets(summary);
-				// 会话中断只改变会话状态，不能代替显式结案；保留原列和原工作树以便续跑。
-				if (
-					(taskCard && isTaskCardDisplayedOutsideItsStage(taskCard)) ||
-					(taskCard && isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(taskCard)) ||
-					isSessionInterruptedMidWork(facets)
-				)
-					continue;
-				if (
-					taskCard?.taskShelvingState &&
-					Math.max(
-						resolveLastEffectiveAgentConversationActivityObservation(summary)?.observedAtMs ?? 0,
-						resolveLastAgentConversationUserHandoffObservation(summary)?.observedAtMs ?? 0,
-					) <= taskCard.taskShelvingState.lastChangedAt
-				)
-					continue;
-				// 仅真正完工待审或模态待答（isSessionReadyForUserOrOrchestratorReview）才自动流转到 review；
-				// error / interrupted / failed 等半途打断留在原列（上方已跳过），绝不误推 Review。
-				if (columnId === "backlog" && summary.startedAt != null) {
-					const moved = moveTaskToColumn(nextBoard, taskId, "in_progress", { insertAtTop: true });
-					if (moved.moved) {
-						recordSessionFacetDrivenColumnAutoflowInitiator(taskId);
-						nextBoard = moved.board;
-						columnId = "in_progress";
-					}
-				}
-				if (isSessionReadyForUserOrOrchestratorReview(facets) && columnId === "in_progress") {
-					const moved = moveTaskToColumn(nextBoard, taskId, "review", { insertAtTop: true });
-					if (moved.moved) {
-						recordSessionFacetDrivenColumnAutoflowInitiator(taskId);
-						nextBoard = moved.board;
-					}
-					continue;
-				}
-				// Review 列与 Validation 列对齐——同用活跃度 offset：仅当 agent 此刻仍在持续产出输出
-				// （isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow，内含 turnOwner==="agent"）时才打回 In Progress；空闲 /
-				// 卡死 / 已退出却仍处 agent 回合的会话允许停留在 review（review 是等人审查回合的自动落位区，
-				// 也是「移至 Review」手动钉住空闲会话的落位区）。原 Review 分支只读裸 turnOwner==="agent"，
-				// 把空闲 / 卡死的 agent 回合会话也反复打回——这正是当年为绕开它而加 manual_review 永久锁的动因；
-				// 补上 offset 后该锁不再必要（见 session-state-machine.ts canReturnToRunning）。
-				// **例外（强制）**：parked（已派发后台工作、等自行恢复）的会话被外部编排有意放在 review 等结果，
-				// 即便仍在产出也不可打回，否则会被反复 bounce / 抖动。
-				const shouldBounceRunningToInProgress =
-					(columnId === "review" &&
-						!isParkedAwaitingDispatchedBackgroundWork(summary) &&
-						isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow(
-							summary,
-							nowMs,
-							taskCardUpdatedAtMs,
-						)) ||
-					(columnId === "validation" &&
-						isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow(
-							summary,
-							nowMs,
-							taskCardUpdatedAtMs,
-						));
-				if (shouldBounceRunningToInProgress && (columnId === "review" || columnId === "validation")) {
-					const moved = moveTaskToColumn(nextBoard, taskId, "in_progress", { insertAtTop: true });
-					if (moved.moved) {
-						recordSessionFacetDrivenColumnAutoflowInitiator(taskId);
-						nextBoard = moved.board;
-					}
-				}
-			}
-			const nextPreviousSessions = { ...mainSessionsByTaskCardId };
-			for (const taskId of deferredRetryTaskIds) {
-				const previousSession = previousSessions[taskId];
-				if (previousSession) {
-					nextPreviousSessions[taskId] = previousSession;
-					continue;
-				}
-				delete nextPreviousSessions[taskId];
-			}
-			previousSessionsRef.current = nextPreviousSessions;
-			previousAutoFlowBoardRef.current = nextBoard;
-			return nextBoard;
-		});
-	}, [currentProjectId, sessions, setBoard]);
 
 	// 结案 走 taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree：服务端移列、停 agent 会话与
 	// 详情 shell 终端、删 worktree。浏览器只叠 overlay、把焦点挪到下一张卡。失败时抛错，让可 await 的调用方（PDV 完成）
@@ -1230,7 +1083,7 @@ export function useBoardInteractions({
 				}
 			});
 			// A session that is *actively producing output* in Validation gets auto-migrated back to
-			// In Progress by the level-triggered effect above, so warn the developer instead of leaving
+			// In Progress by the runtime, so warn the developer instead of leaving
 			// the card looking like it never moved. Idle / already-exited sessions (still flagged
 			// "running") now stay in Validation, so the warning must use the same predicate as the
 			// bounce — keying off bare state === "running" would false-warn on those. Non-blocking,
@@ -1264,7 +1117,7 @@ export function useBoardInteractions({
 
 	// 手动「移至 Review」：把一个停在 agent 回合（多为卡死/空闲——Stop hook 未触发、进程未退）的终端 agent
 	// 任务翻入「等人审查」回合。走 taskCardAction.moveTaskCardIntoReviewByHandingTurnToUser：服务端翻回合成功后显式
-	// 移列（跨项目时没有浏览器跑 Rule A），浏览器叠 overlay；review-bounce（要求 turnOwner=agent）不再触发，卡片稳定
+	// 移列，浏览器叠 overlay；review-bounce（要求 turnOwner=agent）不再触发，卡片稳定
 	// 停在 Review。仅 In Progress 卡生效（与按钮渲染门控一致，双重保险）。
 	const handleMoveCardToReview = useCallback(
 		(taskId: string) => {
@@ -1563,8 +1416,6 @@ export function useBoardInteractions({
 	const resetBoardInteractionsState = useCallback(() => {
 		cancelTaskCommentBeforeMoveIntoDone();
 		setPendingMoveToDone(null);
-		previousSessionsRef.current = {};
-		previousAutoFlowBoardRef.current = null;
 		moveToTrashLoadingByIdRef.current = {};
 		setMoveToTrashLoadingById({});
 		setDeleteTaskTarget(null);

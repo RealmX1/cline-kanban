@@ -53,6 +53,8 @@ export interface QueuedTaskPromptDeliveryQueueController {
 	retrySettledFailedQueuedPromptDelivery: (queueEntryId: string) => Promise<void>;
 	// 返回服务端是否确认落盘：重启提醒只在它为 true 时才把条目记为「已提醒」（失败要能重试）。
 	reconfirmQueuedPromptDeliveriesAfterRuntimeRestart: (queueEntryIds: readonly string[]) => Promise<boolean>;
+	// 不再等触限、登录或账单错误解除，现在就发。只由用户点击触发。
+	releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure: (queueEntryId: string) => Promise<void>;
 	fetchFullText: (queueEntryId: string) => Promise<string | null>;
 	fetchDebugReference: (
 		projection: RuntimeQueuedTaskPromptDeliveryProjection,
@@ -230,6 +232,17 @@ export function useQueuedTaskPromptDeliveryQueueController(
 		[sendMutation, taskId],
 	);
 
+	const releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure = useCallback(
+		async (queueEntryId: string) => {
+			await sendMutation({
+				kind: "release_queued_prompt_deliveries_held_after_agent_turn_failure",
+				taskId,
+				queueEntryIds: [queueEntryId],
+			});
+		},
+		[sendMutation, taskId],
+	);
+
 	const fetchFullText = useMemo(
 		() => createQueuedTaskPromptDeliveryFullTextReader(workspaceId, taskId),
 		[workspaceId, taskId],
@@ -288,6 +301,7 @@ export function useQueuedTaskPromptDeliveryQueueController(
 		dismissSettledQueuedPromptDelivery,
 		retrySettledFailedQueuedPromptDelivery,
 		reconfirmQueuedPromptDeliveriesAfterRuntimeRestart,
+		releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure,
 		fetchFullText,
 		fetchDebugReference,
 		fetchHistoryPage,

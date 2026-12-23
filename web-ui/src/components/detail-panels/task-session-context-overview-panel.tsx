@@ -9,12 +9,15 @@ import {
 	ChevronsUpDown,
 	CloudOff,
 	Columns2,
+	Layers,
 	Maximize2,
+	MessageSquareOff,
 	PanelLeft,
 	PanelTop,
 	RefreshCw,
 	RotateCcw,
 	Search,
+	ShieldAlert,
 	Sparkles,
 	Terminal,
 	X,
@@ -893,50 +896,79 @@ export function TaskSessionContextOverviewPanel({
 						type="button"
 						data-condensed-toggle-substantive=""
 						aria-pressed={!keepSubstantiveMidTurnInLevel0}
+						aria-label={keepSubstantiveMidTurnInLevel0 ? "分析：顶层" : "分析：过程组"}
 						onClick={() => setKeepSubstantiveMidTurnInLevel0((current) => !current)}
 						title={
 							keepSubstantiveMidTurnInLevel0
 								? "当前：实质性分析留在顶层；点击收进过程组 Level 1"
 								: "当前：实质性分析收进过程组 Level 1；点击恢复顶层"
 						}
-						className="cursor-pointer rounded border border-border bg-surface-1 px-2 py-0.5 text-[11px] text-text-secondary hover:bg-surface-2 hover:text-text-primary"
+						className={cn(
+							"inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-[11px]",
+							keepSubstantiveMidTurnInLevel0
+								? "border-border bg-surface-1 text-text-secondary hover:bg-surface-2 hover:text-text-primary"
+								: "border-accent/40 bg-accent/10 text-text-primary",
+						)}
 					>
-						{keepSubstantiveMidTurnInLevel0 ? "分析：顶层" : "分析：过程组"}
+						<Layers size={11} className="shrink-0" aria-hidden="true" />
+						<span className="hidden sm:inline">{keepSubstantiveMidTurnInLevel0 ? "顶层" : "过程组"}</span>
 					</button>
 					<button
 						type="button"
 						data-condensed-toggle-pure-ack=""
 						aria-pressed={hidePureAcknowledgements}
+						aria-label={
+							hidePureAcknowledgements
+								? condensedFilterResult.hiddenPureAcknowledgementCount > 0
+									? `隐藏 ${condensedFilterResult.hiddenPureAcknowledgementCount} 条纯确认`
+									: "隐藏纯确认"
+								: "含纯确认"
+						}
+						title={
+							hidePureAcknowledgements
+								? condensedFilterResult.hiddenPureAcknowledgementCount > 0
+									? `已隐藏 ${condensedFilterResult.hiddenPureAcknowledgementCount} 条纯确认（点击显示）`
+									: "隐藏纯确认（点击显示）"
+								: "当前包含纯确认（点击隐藏）"
+						}
 						onClick={() => setHidePureAcknowledgements((current) => !current)}
 						className={cn(
-							"cursor-pointer rounded border px-2 py-0.5 text-[11px]",
+							"inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] tabular-nums",
 							hidePureAcknowledgements
 								? "border-border bg-surface-1 text-text-secondary hover:bg-surface-2 hover:text-text-primary"
 								: "border-accent/40 bg-accent/10 text-text-primary",
 						)}
 					>
-						{hidePureAcknowledgements
-							? condensedFilterResult.hiddenPureAcknowledgementCount > 0
-								? `隐藏 ${condensedFilterResult.hiddenPureAcknowledgementCount} 条纯确认`
-								: "隐藏纯确认"
-							: "含纯确认"}
+						<MessageSquareOff size={11} className="shrink-0" aria-hidden="true" />
+						{hidePureAcknowledgements && condensedFilterResult.hiddenPureAcknowledgementCount > 0 ? (
+							<span>{condensedFilterResult.hiddenPureAcknowledgementCount}</span>
+						) : null}
 					</button>
 					{condensedFilterResult.hiddenProgrammaticNoiseCount > 0 || !hideProgrammaticNoise ? (
 						<button
 							type="button"
 							data-condensed-toggle-noise=""
 							aria-pressed={hideProgrammaticNoise}
+							aria-label={
+								hideProgrammaticNoise
+									? `已过滤 ${condensedFilterResult.hiddenProgrammaticNoiseCount} 条注入噪声`
+									: "含程序注入"
+							}
+							title={
+								hideProgrammaticNoise
+									? `已过滤 ${condensedFilterResult.hiddenProgrammaticNoiseCount} 条注入噪声（点击显示）`
+									: "当前包含程序注入噪声（点击过滤）"
+							}
 							onClick={() => setHideProgrammaticNoise((current) => !current)}
 							className={cn(
-								"cursor-pointer rounded border px-2 py-0.5 text-[11px]",
+								"inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] tabular-nums",
 								hideProgrammaticNoise
 									? "border-border bg-surface-1 text-text-tertiary hover:text-text-primary"
 									: "border-accent/40 bg-accent/10 text-text-primary",
 							)}
 						>
-							{hideProgrammaticNoise
-								? `已过滤 ${condensedFilterResult.hiddenProgrammaticNoiseCount} 条注入噪声`
-								: "含程序注入"}
+							<ShieldAlert size={11} className="shrink-0" aria-hidden="true" />
+							{hideProgrammaticNoise ? <span>{condensedFilterResult.hiddenProgrammaticNoiseCount}</span> : null}
 						</button>
 					) : null}
 					{!offlineOnly ? (
@@ -1101,6 +1133,7 @@ export function TaskSessionContextOverviewPanel({
 				<div className="mx-auto max-w-[75ch]">
 					<TaskConversationIntentEvidenceView
 						messages={messages}
+						agentId={taskOverview?.agentId ?? summary?.agentId}
 						isLoading={history.isLoading}
 						onLocateMessage={handleLocateMessageFromIntent}
 						hasOlderPages={Boolean(history.page?.nextCursor) && !isOfflineCacheMode}

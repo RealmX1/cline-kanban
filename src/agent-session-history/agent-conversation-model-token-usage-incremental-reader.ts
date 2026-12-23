@@ -2,7 +2,8 @@
 //
 //   - Claude Code：transcript 的每条 assistant 记录带 message.usage。同一个 message 的多个内容块会各写
 //     一行、重复携带同一份 usage，所以按 message.id 去重（后写覆盖先写）。subagent 的记录在
-//     `<transcript 去掉 .jsonl>/subagents/agent-*.jsonl`，一并计入；主 transcript 里没有 sidechain 行，不会重复。
+//     `<transcript 去掉 .jsonl>/subagents/` 下（含直属 `agent-*.jsonl` 与嵌套 `workflows/wf_*/agent-*.jsonl`），
+//     一并计入；主 transcript 里没有 sidechain 行，不会重复。
 //   - Codex：rollout 里的 event_msg.token_count 本身就是会话累计值，取最后一个即可（另带 rate_limits）。
 //
 // 读取用依赖包里的 readAppendedCompleteJsonLines 按偏移量增量读，每次读到追平为止：有界读取器
@@ -18,7 +19,8 @@
 // 跳过不是悄悄的：跳过行数随累计快照写进 journal（transcriptLinesSkippedForExceedingIncrementalReadBudgetCount），
 // 读报告时能看出这份累计值是下界。
 
-import { open, readdir, stat } from "node:fs/promises";
+import type { BigIntStats, Dirent } from "node:fs";
+import { lstat, open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	DEFAULT_MAX_INCREMENTAL_READ_BYTES,
@@ -164,18 +166,23 @@ export function summarizeClaudeTranscriptTokenUsage(
 		transcriptLinesSkippedForExceedingIncrementalReadBudgetCount: 0,
 	};
 	const modelIds = new Set<string>();
+	// 跨主转录与子代理文件统一按 message.id 去重（与每日统计 SQLite 的 claude:<message.id> 口径一致）。
+	const mergedUsageByMessageId = new Map<string, ClaudeAssistantMessageUsage>();
 	for (const state of states) {
 		totals.transcriptLinesSkippedForExceedingIncrementalReadBudgetCount +=
 			state.transcriptLinesSkippedForExceedingIncrementalReadBudgetCount;
-		for (const usage of state.usageByAssistantMessageId.values()) {
-			totals.cumulativeInputTokens += usage.inputTokens;
-			totals.cumulativeCacheCreationInputTokens += usage.cacheCreationInputTokens;
-			totals.cumulativeCacheReadInputTokens += usage.cacheReadInputTokens;
-			totals.cumulativeOutputTokens += usage.outputTokens;
-			totals.assistantMessageCount += 1;
-			if (usage.modelId !== null) {
-				modelIds.add(usage.modelId);
-			}
+		for (const [messageId, usage] of state.usageByAssistantMessageId) {
+			mergedUsageByMessageId.set(messageId, usage);
+		}
+	}
+	for (const usage of mergedUsageByMessageId.values()) {
+		totals.cumulativeInputTokens += usage.inputTokens;
+		totals.cumulativeCacheCreationInputTokens += usage.cacheCreationInputTokens;
+		totals.cumulativeCacheReadInputTokens += usage.cacheReadInputTokens;
+		totals.cumulativeOutputTokens += usage.outputTokens;
+		totals.assistantMessageCount += 1;
+		if (usage.modelId !== null) {
+			modelIds.add(usage.modelId);
 		}
 	}
 	totals.modelIds = Array.from(modelIds).sort();
@@ -383,6 +390,204 @@ export function resolveClaudeSubagentTranscriptDirectoryPath(transcriptPath: str
 	return join(transcriptPath.replace(/\.jsonl$/, ""), "subagents");
 }
 
+const CLAUDE_SUBAGENT_TRANSCRIPT_MAX_DEPTH = 6;
+const CLAUDE_SUBAGENT_TRANSCRIPT_MAX_FILES = 512;
+const CLAUDE_SUBAGENT_TRANSCRIPT_MAX_DIRECTORIES = 512;
+
+export interface ClaudeSubagentTranscriptDiscoveryResult {
+	/** 递归目录下所有匹配的 `agent-*.jsonl` 文件路径（按路径字典序稳定排序）。 */
+	filePaths: string[];
+	/** 遍历到的目录清单（含根 `subagents/`），供调用方做轻量增量 stat 签名检测。 */
+	directoryPaths: string[];
+	/** 各目录 dev:ino:mtimeNs:ctimeNs 的有序签名；根目录不存在时为 "none"，不可读时为 "unreadable"。 */
+	directoryTreeSignature: string;
+	/** 是否触发了深度、目录数或文件数上限截断。 */
+	truncated: boolean;
+	/** 遍历过程中遇到权限/I/O 错误而跳过的子目录数（单子目录出错不阻断主转录与其他子代理）。 */
+	unreadableSubdirectoryCount: number;
+}
+
+function isMissingPathError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | null)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function compareStringsLexicographically(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function isClaudeSubagentTranscriptFileName(fileName: string): boolean {
+	return fileName.startsWith("agent-") && fileName.endsWith(".jsonl");
+}
+
+export async function computeClaudeSubagentDirectoryTreeSignature(
+	directoryPaths: readonly string[],
+): Promise<string | null> {
+	if (directoryPaths.length === 0) return null;
+	const signatureParts: string[] = [];
+	for (const directoryPath of directoryPaths) {
+		const directoryStats = await lstat(directoryPath, { bigint: true }).catch(() => null);
+		if (!directoryStats || directoryStats.isSymbolicLink() || !directoryStats.isDirectory()) return null;
+		signatureParts.push(
+			`${directoryPath}=${directoryStats.dev}:${directoryStats.ino}:${directoryStats.mtimeNs}:${directoryStats.ctimeNs}`,
+		);
+	}
+	return signatureParts.join("|");
+}
+
+export async function listClaudeSubagentTranscriptFiles(
+	transcriptPath: string,
+	options: { maxDepth?: number; maxFiles?: number; maxDirectories?: number } = {},
+): Promise<ClaudeSubagentTranscriptDiscoveryResult> {
+	const maxDepth = options.maxDepth ?? CLAUDE_SUBAGENT_TRANSCRIPT_MAX_DEPTH;
+	const maxFiles = options.maxFiles ?? CLAUDE_SUBAGENT_TRANSCRIPT_MAX_FILES;
+	const maxDirectories = options.maxDirectories ?? CLAUDE_SUBAGENT_TRANSCRIPT_MAX_DIRECTORIES;
+	const subagentDirectoryPath = resolveClaudeSubagentTranscriptDirectoryPath(transcriptPath);
+	let rootStats: BigIntStats;
+	try {
+		rootStats = await lstat(subagentDirectoryPath, { bigint: true });
+	} catch (error) {
+		if (isMissingPathError(error)) {
+			return {
+				filePaths: [],
+				directoryPaths: [],
+				directoryTreeSignature: "none",
+				truncated: false,
+				unreadableSubdirectoryCount: 0,
+			};
+		}
+		return {
+			filePaths: [],
+			directoryPaths: [],
+			directoryTreeSignature: "unreadable",
+			truncated: false,
+			unreadableSubdirectoryCount: 1,
+		};
+	}
+	if (rootStats.isSymbolicLink() || !rootStats.isDirectory()) {
+		return {
+			filePaths: [],
+			directoryPaths: [],
+			directoryTreeSignature: "none",
+			truncated: false,
+			unreadableSubdirectoryCount: 0,
+		};
+	}
+
+	const filePaths: string[] = [];
+	const directoryPaths: string[] = [];
+	const signatureParts: string[] = [];
+	let truncated = false;
+	let unreadableSubdirectoryCount = 0;
+	// 安全内存上限：防病态目录树撑爆待展开队列，同时允许跨兄弟分支比较全局 mtimeNs 避免先入队分支饿死其他分支。
+	const maxPendingDirectories = Math.max(maxDirectories * 4, maxDirectories);
+	const pending: Array<{ directoryPath: string; depth: number; stats: BigIntStats }> = [
+		{ directoryPath: subagentDirectoryPath, depth: 0, stats: rootStats },
+	];
+
+	const comparePendingDirectoryPriority = (
+		left: { directoryPath: string; depth: number; stats: BigIntStats },
+		right: { directoryPath: string; depth: number; stats: BigIntStats },
+	): number => {
+		// 根目录优先，其余全局按最近修改时间降序，时间相同时浅层与字典序优先。
+		if (left.depth === 0 && right.depth !== 0) return -1;
+		if (right.depth === 0 && left.depth !== 0) return 1;
+		if (left.stats.mtimeNs !== right.stats.mtimeNs) {
+			return left.stats.mtimeNs > right.stats.mtimeNs ? -1 : 1;
+		}
+		if (left.depth !== right.depth) return left.depth - right.depth;
+		return compareStringsLexicographically(left.directoryPath, right.directoryPath);
+	};
+
+	while (pending.length > 0 && directoryPaths.length < maxDirectories) {
+		pending.sort(comparePendingDirectoryPriority);
+		const current = pending.shift();
+		if (!current) break;
+		directoryPaths.push(current.directoryPath);
+		signatureParts.push(
+			`${current.directoryPath}=${current.stats.dev}:${current.stats.ino}:${current.stats.mtimeNs}:${current.stats.ctimeNs}`,
+		);
+		let entries: Dirent[];
+		try {
+			entries = await readdir(current.directoryPath, { withFileTypes: true });
+		} catch (error) {
+			if (!isMissingPathError(error)) {
+				unreadableSubdirectoryCount += 1;
+			}
+			continue;
+		}
+		const sortedEntries = [...entries].sort((left, right) =>
+			compareStringsLexicographically(String(left.name), String(right.name)),
+		);
+		for (const entry of sortedEntries) {
+			const entryName = String(entry.name);
+			const entryPath = join(current.directoryPath, entryName);
+			if (entry.isSymbolicLink()) continue;
+			let isDirectory = entry.isDirectory();
+			let isFile = entry.isFile();
+			if (!isDirectory && !isFile) {
+				// 某些文件系统（如部分 FUSE/XFS）的 dirent.d_type 可能为 DT_UNKNOWN，需 lstat 兜底且不跟随软链。
+				let entryStats: BigIntStats;
+				try {
+					entryStats = await lstat(entryPath, { bigint: true });
+				} catch (error) {
+					if (!isMissingPathError(error)) {
+						unreadableSubdirectoryCount += 1;
+					}
+					continue;
+				}
+				if (entryStats.isSymbolicLink()) continue;
+				isDirectory = entryStats.isDirectory();
+				isFile = entryStats.isFile();
+			}
+			if (isFile) {
+				if (isClaudeSubagentTranscriptFileName(entryName)) {
+					if (filePaths.length < maxFiles) {
+						filePaths.push(entryPath);
+					} else {
+						truncated = true;
+					}
+				}
+				continue;
+			}
+			if (isDirectory) {
+				if (current.depth >= maxDepth) {
+					truncated = true;
+					continue;
+				}
+				let childStats: BigIntStats;
+				try {
+					childStats = await lstat(entryPath, { bigint: true });
+				} catch (error) {
+					if (!isMissingPathError(error)) {
+						unreadableSubdirectoryCount += 1;
+					}
+					continue;
+				}
+				if (childStats.isSymbolicLink() || !childStats.isDirectory()) continue;
+				pending.push({ directoryPath: entryPath, depth: current.depth + 1, stats: childStats });
+			}
+		}
+		if (pending.length > maxPendingDirectories) {
+			pending.sort(comparePendingDirectoryPriority);
+			pending.length = maxPendingDirectories;
+			truncated = true;
+		}
+	}
+	if (pending.length > 0) {
+		truncated = true;
+	}
+
+	filePaths.sort(compareStringsLexicographically);
+	return {
+		filePaths,
+		directoryPaths,
+		directoryTreeSignature: signatureParts.join("|"),
+		truncated,
+		unreadableSubdirectoryCount,
+	};
+}
+
 // 每个 transcript 文件各自保留读取偏移与累积状态：长寿会话每次只读新增的字节。
 // maxIncrementalReadBytes 只为测试可调（默认沿用依赖包的单次读取预算）。
 export function createAgentConversationModelTokenUsageIncrementalReader(
@@ -422,21 +627,18 @@ export function createAgentConversationModelTokenUsageIncrementalReader(
 			transcriptPath: string,
 		): Promise<{ totals: AgentConversationModelTokenUsageTotals; subagentTranscriptCount: number }> => {
 			const states = [await readClaudeFile(transcriptPath)];
-			const subagentDirectoryPath = resolveClaudeSubagentTranscriptDirectoryPath(transcriptPath);
-			let subagentTranscriptFileNames: string[] = [];
+			let subagentTranscriptFilePaths: string[] = [];
 			try {
-				subagentTranscriptFileNames = (await readdir(subagentDirectoryPath)).filter(
-					(fileName) => fileName.startsWith("agent-") && fileName.endsWith(".jsonl"),
-				);
+				subagentTranscriptFilePaths = (await listClaudeSubagentTranscriptFiles(transcriptPath)).filePaths;
 			} catch {
-				// 没有 subagent 目录。
+				// 没有 subagent 目录或目录暂时不可读。
 			}
-			for (const fileName of subagentTranscriptFileNames) {
-				states.push(await readClaudeFile(join(subagentDirectoryPath, fileName)));
+			for (const filePath of subagentTranscriptFilePaths) {
+				states.push(await readClaudeFile(filePath));
 			}
 			return {
 				totals: summarizeClaudeTranscriptTokenUsage(states),
-				subagentTranscriptCount: subagentTranscriptFileNames.length,
+				subagentTranscriptCount: subagentTranscriptFilePaths.length,
 			};
 		},
 		readCodexCumulativeTokenUsage: async (
@@ -493,6 +695,27 @@ export function createAgentConversationModelTokenUsageIncrementalReader(
 							statCodexTranscriptReadSource(filePath, undefined, "usage_signature_check"),
 						);
 				return `${fileStats.size}:${fileStats.mtimeMs}`;
+			} catch {
+				return null;
+			}
+		},
+		// Claude 专用签名：同时纳入主转录与递归 subagents/ 目录下各子代理文件的尺寸与最新 mtime，
+		// 避免主转录静默等待 workflow 子代理期间被诊断采样器跳过。
+		readClaudeTranscriptBundleSignature: async (transcriptPath: string): Promise<string | null> => {
+			try {
+				const mainStats = await stat(transcriptPath);
+				let latestModifiedAtMs = mainStats.mtimeMs;
+				let subagentTotalBytes = 0;
+				let subagentLatestMtimeMs = 0;
+				const discovery = await listClaudeSubagentTranscriptFiles(transcriptPath);
+				for (const subagentFilePath of discovery.filePaths) {
+					const subStats = await stat(subagentFilePath).catch(() => null);
+					if (!subStats?.isFile()) continue;
+					subagentTotalBytes += subStats.size;
+					if (subStats.mtimeMs > subagentLatestMtimeMs) subagentLatestMtimeMs = subStats.mtimeMs;
+					if (subStats.mtimeMs > latestModifiedAtMs) latestModifiedAtMs = subStats.mtimeMs;
+				}
+				return `${mainStats.size}:${latestModifiedAtMs}|${mainStats.mtimeMs}|${discovery.filePaths.length}|${subagentTotalBytes}|${subagentLatestMtimeMs}|${discovery.directoryTreeSignature}`;
 			} catch {
 				return null;
 			}

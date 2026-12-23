@@ -65,6 +65,24 @@ function sessionsOf(...summaries: RuntimeTaskSessionSummary[]): Record<string, R
 	return Object.fromEntries(summaries.map((summary) => [summary.taskId, summary]));
 }
 
+describe("extractTaskSessionFactsForCrossProjectTaskViews", () => {
+	it("harness 报告的失败只取错误类型", () => {
+		expect(extractTaskSessionFactsForCrossProjectTaskViews(makeSummary())).not.toHaveProperty("agentTurnFailureType");
+		expect(
+			extractTaskSessionFactsForCrossProjectTaskViews(
+				makeSummary({
+					agentTurnFailureReportedByHarness: {
+						failureType: "server_error",
+						observedAtMs: 1,
+						runtimeSessionIncarnationId: null,
+						turnSequence: 1,
+					},
+				}),
+			).agentTurnFailureType,
+		).toBe("server_error");
+	});
+});
+
 describe("collectInProgressTaskDetailsFromBoard", () => {
 	it("明确清空的新活动、缓存、交棒与接受字段必须保留null，不能复活旧值", () => {
 		const facts = extractTaskSessionFactsForCrossProjectTaskViews(

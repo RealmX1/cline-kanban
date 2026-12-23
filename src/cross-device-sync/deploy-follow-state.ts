@@ -129,6 +129,12 @@ export async function updateDeployFollowState<T>(
 	);
 }
 
+export class DeployFollowAuthorizationChanged extends Error {
+	static readonly reason = "自动跟进授权、派发任务、目标或部署前驱已变化，请重新核对派发记录。";
+	constructor() {
+		super(DeployFollowAuthorizationChanged.reason);
+	}
+}
 export async function assertDeployFollowAuthorization(input: {
 	repoPath: string;
 	taskId: string;
@@ -168,7 +174,7 @@ export async function assertDeployFollowAuthorization(input: {
 		config.autoDeployAuthorizationQuote !== input.userRequestQuote ||
 		(await checkDeploymentAuthorization(input.repoPath, true)).status !== "verified"
 	) {
-		throw new Error("自动跟进授权、派发任务、目标或部署前驱已变化，请重新核对派发记录。");
+		throw new DeployFollowAuthorizationChanged();
 	}
 	return true;
 }

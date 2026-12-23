@@ -3,9 +3,11 @@ import { useEffect, useState } from "react";
 import { ClaudeAccountUsageMonitorDialog } from "@/components/claude-account-usage-monitor-dialog";
 import { AntigravityUsageDetails } from "@/components/peer-kanban-instance-management/antigravity-usage-details";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
+import { AgentBrandIcon, resolveAgentShortName } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
+import { Tooltip } from "@/components/ui/tooltip";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { readDeviceUsageOverview } from "@/runtime/device-account-usage-query";
 import type { DeviceAccountUsage, DeviceUsageOverview } from "@/runtime/types";
@@ -28,7 +30,6 @@ const failures = {
 	unreachable: "设备离线",
 	peer_reported_error: "读取失败",
 };
-const providers = { claude: "Claude", codex: "Codex", antigravity: "Antigravity", kimi: "Kimi" };
 const presenters = [
 	{ providerId: "codex", present: codexUsagePresentation },
 	{
@@ -82,11 +83,13 @@ export function DeviceUsageLine({
 	shared,
 	open,
 	deviceName,
+	alignPoolColumn = false,
 }: {
 	account: DeviceAccountUsage;
 	shared: { name: string; account: DeviceAccountUsage }[];
 	open: () => void;
 	deviceName: string;
+	alignPoolColumn?: boolean;
 }) {
 	const presentation = presenters.find((item) => item.providerId === account.providerId)?.present(account, shared);
 	const sample = presentation?.sample ?? account;
@@ -94,14 +97,27 @@ export function DeviceUsageLine({
 	const paused = monitor?.status === "disabled" || monitor?.status === "auth_required";
 	const isMobile = useIsMobile();
 	const count = monitor && monitor.status !== "auth_required" ? monitor.openAnomalyCount : 0;
-	const name = providers[account.providerId];
+	const name = resolveAgentShortName(account.providerId);
 	const identity = paused ? "" : [account.maskedEmail, sample.planTier].filter(Boolean).join(" · ");
+	const providerTitle = account.poolLabel ? `${name} · ${account.poolLabel}` : name;
 	return (
 		<div className="mt-2 min-w-0 space-y-1 border-t border-border pt-1.5 text-xs">
 			<div className="flex flex-wrap items-center gap-2">
-				<strong className={cn("font-medium", account.providerId === "antigravity" && "w-full break-words")}>
-					{name} {account.poolLabel}
-				</strong>
+				<span
+					className={cn(
+						"inline-flex min-w-0 max-w-full shrink-0 items-center",
+						alignPoolColumn ? "sm:w-36" : "w-5",
+					)}
+				>
+					<Tooltip content={providerTitle}>
+						<strong className="inline-flex min-w-0 max-w-full items-center gap-1.5 font-medium">
+							<AgentBrandIcon agentId={account.providerId} size={14} aria-label={name} />
+							{account.poolLabel ? (
+								<span className="min-w-0 break-words leading-tight">{account.poolLabel}</span>
+							) : null}
+						</strong>
+					</Tooltip>
+				</span>
 				<UsageWindow
 					label={presentation?.label ?? "5h"}
 					metric={paused ? null : sample.fiveHour}
@@ -109,31 +125,32 @@ export function DeviceUsageLine({
 				/>
 				<UsageWindow label="周" metric={paused ? null : sample.sevenDay} unknown={presentation ? "未知" : "—"} />
 				{monitor && (
-					<Button
-						size="xs"
-						variant="ghost"
-						aria-label={`查看${deviceName} ${name} 异常监测${count ? `，设备未确认 ${count} 条` : ""}`}
-						className={cn(
-							"gap-1",
-							isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME,
-							count > 0 && "text-status-red",
-						)}
-						icon={count ? <ShieldAlert size={13} /> : <Shield size={13} />}
-						onClick={(event) => {
-							event.currentTarget.focus({ preventScroll: true });
-							open();
-						}}
-					>
-						异常监测
-						{count > 0 && (
-							<span
-								className="rounded-full bg-status-red px-1.5 text-white"
-								data-testid="claude-account-usage-monitor-anomaly-badge"
-							>
-								{count}
-							</span>
-						)}
-					</Button>
+					<Tooltip content={count > 0 ? `异常监测（未确认 ${count} 条）` : "异常监测"}>
+						<Button
+							size="xs"
+							variant="ghost"
+							aria-label={`查看${deviceName} ${name} 异常监测${count ? `，设备未确认 ${count} 条` : ""}`}
+							className={cn(
+								"gap-1",
+								isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME,
+								count > 0 && "text-status-red",
+							)}
+							icon={count ? <ShieldAlert size={13} /> : <Shield size={13} />}
+							onClick={(event) => {
+								event.currentTarget.focus({ preventScroll: true });
+								open();
+							}}
+						>
+							{count > 0 ? (
+								<span
+									className="rounded-full bg-status-red px-1.5 text-white"
+									data-testid="claude-account-usage-monitor-anomaly-badge"
+								>
+									{count}
+								</span>
+							) : null}
+						</Button>
+					</Tooltip>
 				)}
 			</div>
 			<div className="flex flex-wrap gap-x-2 text-[11px] text-text-secondary">
@@ -175,7 +192,15 @@ function RemoteMonitor({
 			size="reading"
 			expandable
 		>
-			<DialogHeader title={`${name} · Claude 异常监测（只读）`} icon={<Shield size={16} />} />
+			<DialogHeader
+				title={`${name} · Claude 异常监测（只读）`}
+				icon={
+					<span className="inline-flex items-center gap-1">
+						<AgentBrandIcon agentId="claude" size={15} />
+						<Shield size={15} />
+					</span>
+				}
+			/>
 			<DialogBody className="space-y-3 text-sm">
 				{monitor && account ? (
 					<>
@@ -301,29 +326,43 @@ export function useDeviceUsage(enabled: boolean, peers: readonly Device[], refre
 		const unavailable = device?.error ?? (settledRevision === revision ? "暂时无法读取" : "读取中…");
 		if (!device?.accounts.length)
 			return (
-				<div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-secondary">
-					Claude · {unavailable}
+				<div className="mt-2 flex flex-wrap items-center gap-2.5 text-xs text-text-secondary">
+					<span className="inline-flex items-center gap-1" title={`Claude · ${unavailable}`}>
+						<AgentBrandIcon agentId="claude" size={13} muted aria-label="Claude" />
+						<span>{unavailable}</span>
+					</span>
 					{id === localId && (
-						<Button
-							size="xs"
-							variant="ghost"
-							onClick={(event) => {
-								event.currentTarget.focus({ preventScroll: true });
-								open();
-							}}
-							className={cn(isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
-						>
-							异常监测
-						</Button>
+						<Tooltip content="Claude 异常监测">
+							<Button
+								size="xs"
+								variant="ghost"
+								icon={<Shield size={13} />}
+								aria-label="查看本机 Claude 异常监测"
+								onClick={(event) => {
+									event.currentTarget.focus({ preventScroll: true });
+									open();
+								}}
+								className={cn(isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
+							/>
+						</Tooltip>
 					)}
-					{presenters.map(({ providerId }) => (
-						<span key={providerId}>
-							{providers[providerId]} · {unavailable}
-						</span>
-					))}
+					{presenters.map(({ providerId }) => {
+						const providerLabel = resolveAgentShortName(providerId);
+						return (
+							<span
+								key={providerId}
+								className="inline-flex items-center gap-1"
+								title={`${providerLabel} · ${unavailable}`}
+							>
+								<AgentBrandIcon agentId={providerId} size={13} muted aria-label={providerLabel} />
+								<span>{unavailable}</span>
+							</span>
+						);
+					})}
 				</div>
 			);
 		const occurrences = new Map<string, number>();
+		const hasAnyPoolLabel = device.accounts.some((account) => Boolean(account.poolLabel));
 		const lines = device.accounts.map((account) => {
 			const label = `${account.providerId}-${account.poolLabel ?? ""}`;
 			const count = (occurrences.get(label) ?? 0) + 1;
@@ -342,14 +381,21 @@ export function useDeviceUsage(enabled: boolean, peers: readonly Device[], refre
 					open={open}
 					deviceName={device.name}
 					shared={shared}
+					alignPoolColumn={hasAnyPoolLabel}
 				/>
 			);
 		});
 		for (const { providerId } of presenters) {
 			if (device.accounts.some((account) => account.providerId === providerId)) continue;
+			const providerLabel = resolveAgentShortName(providerId);
 			lines.push(
-				<div key={providerId} className="mt-2 border-t border-border pt-1.5 text-xs text-text-secondary">
-					{providers[providerId]} · 用量未知
+				<div
+					key={providerId}
+					className="mt-2 flex items-center gap-1.5 border-t border-border pt-1.5 text-xs text-text-secondary"
+					title={`${providerLabel} · 用量未知`}
+				>
+					<AgentBrandIcon agentId={providerId} size={13} muted aria-label={providerLabel} />
+					<span>用量未知</span>
 				</div>,
 			);
 		}

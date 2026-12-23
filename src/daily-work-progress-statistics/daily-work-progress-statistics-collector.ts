@@ -5,6 +5,7 @@ import {
 	resolveVerifiedAntigravityNativeTranscriptPath,
 } from "../agent-session-history/antigravity-native-transcript";
 import { readTranscriptRecord } from "../agent-session-history/bounded-agent-transcript-reader";
+import { resolveClaudeTranscriptFileForAgentNativeConversationSession } from "../agent-session-history/claude-transcript-file-location-for-resume";
 import { resolveExactKimiMainWirePath } from "../agent-session-history/kimi-native-transcript";
 import type { RuntimeDailyWorkProgressSummary } from "../core/api-contract";
 import type { CommittedInterWorkUnitRelationLedgerEvent } from "../core/inter-work-unit-relation-ledger-event-contract";
@@ -22,6 +23,7 @@ import {
 	loadPersistedWorkspaceSessionsById,
 	loadWorkspaceBoardById,
 } from "../state/workspace-state";
+import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { createCodexStatisticsVerifiedHistoryReadCache } from "./codex-statistics-verified-history-read-cache";
 import type { DailyWorkProgressStatisticsStore } from "./daily-work-progress-statistics-store";
 import { formatTokenUsageTaskKey } from "./daily-work-progress-token-usage-collector";
@@ -171,6 +173,24 @@ export function applyCommittedLedgerEventToDailyWorkProgressStatistics(
 
 const TOKEN_USAGE_SUPPORTED_TRANSCRIPT_AGENT_IDS = new Set(["claude", "codex", "antigravity", "kimi", "omp"]);
 
+async function resolveFallbackClaudeTranscriptPathForSession(input: {
+	nativeSessionId: string;
+	candidateWorkspacePaths: ReadonlyArray<string | null | undefined>;
+}): Promise<string | null> {
+	const seen = new Set<string>();
+	for (const candidatePath of input.candidateWorkspacePaths) {
+		const trimmed = candidatePath?.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		const candidate = await resolveClaudeTranscriptFileForAgentNativeConversationSession({
+			workspacePath: trimmed,
+			agentNativeConversationSessionId: input.nativeSessionId,
+		}).catch(() => null);
+		if (candidate) return candidate.filePath;
+	}
+	return null;
+}
+
 /** 账本按全局序号追赶；转录按字节偏移追赶，后台每批主动让出事件循环。 */
 export function createDailyWorkProgressStatisticsCollector(
 	options: { now?: () => number } = {},
@@ -308,7 +328,18 @@ export function createDailyWorkProgressStatisticsCollector(
 									})
 								: identity?.sourceAgentId === "kimi" && !identity.transcriptPath
 									? await resolveExactKimiMainWirePath({ summary }).catch(() => null)
-									: identity?.transcriptPath;
+									: identity?.sourceAgentId === "claude" &&
+											!identity.transcriptPath &&
+											identity.nativeSessionId
+										? await resolveFallbackClaudeTranscriptPathForSession({
+												nativeSessionId: identity.nativeSessionId,
+												candidateWorkspacePaths: [
+													summary.workspacePath,
+													getTaskWorktreePath(entry.repoPath, owner),
+													entry.repoPath,
+												],
+											})
+										: identity?.transcriptPath;
 						const sessionList = nextDirectManagedSessionsByTaskKey[tokenTaskKey] ?? [];
 						sessionList.push({
 							conversationSessionId: summary.taskId,

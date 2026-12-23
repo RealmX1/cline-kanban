@@ -5,8 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useBoardInteractions } from "@/hooks/use-board-interactions";
 import type { UseTaskSessionsResult } from "@/hooks/use-task-sessions";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
-import type * as BoardStateModule from "@/state/board-state";
-import { moveTaskToColumn } from "@/state/board-state";
 import {
 	discardAllPendingWebUiBoardMutationInitiatorRecords,
 	readPendingWebUiBoardMutationInitiatorForTaskCardAspect,
@@ -138,22 +136,6 @@ vi.mock("@/hooks/use-review-auto-actions", () => ({
 	useReviewAutoActions: () => ({}) as ReturnType<typeof useBoardInteractions>,
 }));
 
-// B5 引用短路测试的观察点：getTaskColumnId 是 Rule A 自动流转 effect 每 tick 对每条 summary
-// 跑的全板 O(卡) 扫描。用 spy 包裹真实实现（行为不变），断言未变引用的 summary 连这次扫描
-// 都被整体跳过。
-const getTaskColumnIdSpy = vi.hoisted(() => vi.fn<(board: BoardData, taskId: string) => BoardColumnId | null>());
-
-vi.mock("@/state/board-state", async (importOriginal) => {
-	const actual = await importOriginal<typeof BoardStateModule>();
-	return {
-		...actual,
-		getTaskColumnId: (board: BoardData, taskId: string): BoardColumnId | null => {
-			getTaskColumnIdSpy(board, taskId);
-			return actual.getTaskColumnId(board, taskId);
-		},
-	};
-});
-
 function createTask(taskId: string, prompt: string, createdAt: number): BoardCard {
 	return {
 		id: taskId,
@@ -204,22 +186,6 @@ function createRunningSession(
 	};
 }
 
-// Board with a populated Validation column (createBoard omits it) so the
-// level-triggered effect can be observed deciding whether a running session
-// stays in Validation or bounces back to In Progress.
-function createBoardWithValidationTask(taskId: string): BoardData {
-	return {
-		columns: [
-			{ id: "backlog", title: "Backlog", cards: [] },
-			{ id: "in_progress", title: "In Progress", cards: [] },
-			{ id: "review", title: "Review", cards: [] },
-			{ id: "validation", title: "Validation", cards: [createTask(taskId, "Validating task", 1)] },
-			{ id: "trash", title: "Done", cards: [] },
-		],
-	};
-}
-
-// 五列夹具用于验证 facet 自动流转：待审进入 review，活跃 agent 回到 in_progress，中断保留原列。
 function createBoardWithTaskInColumn(taskId: string, columnId: BoardData["columns"][number]["id"]): BoardData {
 	const columns: BoardData["columns"] = [
 		{ id: "backlog", title: "Backlog", cards: [] },
@@ -311,7 +277,6 @@ function createRect(width: number, height: number): DOMRect {
 
 function HookHarness({
 	board,
-	setBoard,
 	selectedCard = null,
 	selectedTaskId = null,
 	setSelectedTaskIdOverride,
@@ -344,7 +309,6 @@ function HookHarness({
 
 	const actions = useBoardInteractions({
 		board,
-		setBoard,
 		sessions,
 		setSessions,
 		selectedCard,
@@ -905,7 +869,6 @@ describe("useBoardInteractions", () => {
 
 			const actions = useBoardInteractions({
 				board,
-				setBoard,
 				sessions,
 				setSessions,
 				selectedCard: null,
@@ -1406,173 +1369,6 @@ describe("useBoardInteractions", () => {
 		expect(harness.getSelectedTaskId()).toBe("in-progress-1");
 	});
 
-	it("keeps an idle (output-quiet) running task in Validation instead of bouncing it", async () => {
-		let currentBoard = createBoardWithValidationTask("task-idle");
-
-		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-		});
-		// lastSubstantiveOutputAt well beyond the 5s quiet threshold → idle running (no fresh substance).
-		const idleSessions = {
-			"task-idle": createRunningSession("task-idle", {
-				lastOutputAt: Date.now() - 60_000,
-				lastSubstantiveOutputAt: Date.now() - 60_000,
-			}),
-		};
-
-		await act(async () => {
-			root.render(<HookHarness board={currentBoard} setBoard={setBoard} initialSessions={idleSessions} />);
-		});
-
-		const validationCards = currentBoard.columns.find((column) => column.id === "validation")?.cards ?? [];
-		const inProgressCards = currentBoard.columns.find((column) => column.id === "in_progress")?.cards ?? [];
-		expect(validationCards.map((card) => card.id)).toEqual(["task-idle"]);
-		expect(inProgressCards).toEqual([]);
-	});
-
-	it.each(["accepted_user_input", "agent_output"] as const)(
-		"用户手动移入Validation后，旧%s活动不重复弹回",
-		async (activityKind) => {
-			const nowMs = Date.now();
-			let currentBoard = createBoardWithValidationTask("manually-validated");
-			currentBoard.columns.find((column) => column.id === "validation")!.cards[0]!.updatedAt = nowMs;
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			await act(async () =>
-				root.render(
-					<HookHarness
-						board={currentBoard}
-						setBoard={setBoard}
-						initialSessions={{
-							"manually-validated": createRunningSession("manually-validated", {
-								lastEffectiveAgentConversationActivityObservation: {
-									observedAtMs: nowMs - 100,
-									evidenceKind: "persisted_agent_transcript",
-									activityKind,
-								},
-							}),
-						}}
-					/>,
-				),
-			);
-			expect(
-				currentBoard.columns.find((column) => column.id === "validation")?.cards.map((card) => card.id),
-			).toEqual(["manually-validated"]);
-		},
-	);
-
-	it("bounces an actively-producing running task out of Validation back to In Progress", async () => {
-		let currentBoard = createBoardWithValidationTask("task-active");
-
-		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-		});
-		// 五秒内的可信新输出推进持续自动流转；PTY 字节和旧实质输出戳不参与判定。
-		const activeSessions = {
-			"task-active": createRunningSession("task-active", {
-				lastOutputAt: Date.now() - 500,
-				lastSubstantiveOutputAt: Date.now() - 500,
-				lastEffectiveAgentConversationActivityObservation: {
-					observedAtMs: Date.now() - 500,
-					evidenceKind: "persisted_agent_transcript",
-					activityKind: "agent_output",
-				},
-			}),
-		};
-
-		await act(async () => {
-			root.render(<HookHarness board={currentBoard} setBoard={setBoard} initialSessions={activeSessions} />);
-		});
-
-		const validationCards = currentBoard.columns.find((column) => column.id === "validation")?.cards ?? [];
-		const inProgressCards = currentBoard.columns.find((column) => column.id === "in_progress")?.cards ?? [];
-		expect(validationCards).toEqual([]);
-		expect(inProgressCards.map((card) => card.id)).toEqual(["task-active"]);
-	});
-
-	// 核心 bug 回归：Claude TUI spinner 每秒重绘把 lastOutputAt 刷得恒新鲜，但无新实质内容时
-	// lastSubstantiveOutputAt 保持陈旧——卡片必须留在 Validation，不被打回 In Progress。
-	it("keeps a spinner-only running task (fresh lastOutputAt, stale lastSubstantiveOutputAt) in Validation", async () => {
-		let currentBoard = createBoardWithValidationTask("task-spinner");
-
-		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-		});
-		// spinner 重绘：lastOutputAt 极新鲜，但实质戳早已陈旧（>5s）→ 视为「不在产出」。
-		const spinnerSessions = {
-			"task-spinner": createRunningSession("task-spinner", {
-				lastOutputAt: Date.now(),
-				lastSubstantiveOutputAt: Date.now() - 60_000,
-			}),
-		};
-
-		await act(async () => {
-			root.render(<HookHarness board={currentBoard} setBoard={setBoard} initialSessions={spinnerSessions} />);
-		});
-
-		const validationCards = currentBoard.columns.find((column) => column.id === "validation")?.cards ?? [];
-		const inProgressCards = currentBoard.columns.find((column) => column.id === "in_progress")?.cards ?? [];
-		expect(validationCards.map((card) => card.id)).toEqual(["task-spinner"]);
-		expect(inProgressCards).toEqual([]);
-	});
-
-	// Change 1 回归：Review 列补装与 Validation 同款活跃度 offset。空闲 / 卡死的 agent 回合卡（陈旧
-	// lastSubstantiveOutputAt）此前被裸 turnOwner==="agent" 反复打回 In Progress——这正是当年加 manual_review
-	// 永久锁的动因；补 offset 后它们留在 Review，仅真在产出时才打回。镜像上方两个 Validation 用例。
-	it("keeps an idle (output-quiet) agent-turn task in Review instead of bouncing it", async () => {
-		let currentBoard = createBoardWithTaskInColumn("task-idle-review", "review");
-
-		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-		});
-		// lastSubstantiveOutputAt well beyond the 5s quiet threshold → idle agent turn (no fresh substance).
-		const idleSessions = {
-			"task-idle-review": createRunningSession("task-idle-review", {
-				lastOutputAt: Date.now() - 60_000,
-				lastSubstantiveOutputAt: Date.now() - 60_000,
-			}),
-		};
-
-		await act(async () => {
-			root.render(<HookHarness board={currentBoard} setBoard={setBoard} initialSessions={idleSessions} />);
-		});
-
-		const reviewCards = currentBoard.columns.find((column) => column.id === "review")?.cards ?? [];
-		const inProgressCards = currentBoard.columns.find((column) => column.id === "in_progress")?.cards ?? [];
-		expect(reviewCards.map((card) => card.id)).toEqual(["task-idle-review"]);
-		expect(inProgressCards).toEqual([]);
-	});
-
-	it("bounces an actively-producing agent-turn task out of Review back to In Progress", async () => {
-		let currentBoard = createBoardWithTaskInColumn("task-active-review", "review");
-
-		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-		});
-		// 五秒内的可信新输出推进持续自动流转；PTY 字节和旧实质输出戳不参与判定。
-		const activeSessions = {
-			"task-active-review": createRunningSession("task-active-review", {
-				lastOutputAt: Date.now() - 500,
-				lastSubstantiveOutputAt: Date.now() - 500,
-				lastEffectiveAgentConversationActivityObservation: {
-					observedAtMs: Date.now() - 500,
-					evidenceKind: "persisted_agent_transcript",
-					activityKind: "agent_output",
-				},
-			}),
-		};
-
-		await act(async () => {
-			root.render(<HookHarness board={currentBoard} setBoard={setBoard} initialSessions={activeSessions} />);
-		});
-
-		const reviewCards = currentBoard.columns.find((column) => column.id === "review")?.cards ?? [];
-		const inProgressCards = currentBoard.columns.find((column) => column.id === "in_progress")?.cards ?? [];
-		expect(reviewCards).toEqual([]);
-		expect(inProgressCards.map((card) => card.id)).toEqual(["task-active-review"]);
-	});
-
 	it.each(["review", "validation"] as const)(
 		"%s 结案均先选择结果，Review 再确认跳过 Validation",
 		async (sourceColumnId) => {
@@ -1632,245 +1428,6 @@ describe("useBoardInteractions", () => {
 		},
 	);
 
-	// Stage 3 ④：列自动流转的 state 读已翻为 facet 权威（resolveSessionFacets + isAwaitingUserReviewTurn /
-	// turnOwner==="agent" / liveness==="interrupted"）。下面钉住「行为保持 + facet 采信 + exited 折叠不偷渡
-	// distinction ②」。
-	describe("facet 驱动的列自动流转（Stage 3 ④）", () => {
-		const renderWithSessions = async (
-			board: BoardData,
-			setBoard: Dispatch<SetStateAction<BoardData>>,
-			sessions: Record<string, RuntimeTaskSessionSummary>,
-		): Promise<void> => {
-			await act(async () => {
-				root.render(<HookHarness board={board} setBoard={setBoard} initialSessions={sessions} />);
-			});
-		};
-		const cardIdsIn = (board: BoardData, columnId: BoardData["columns"][number]["id"]): string[] =>
-			(board.columns.find((column) => column.id === columnId)?.cards ?? []).map((card) => card.id);
-
-		it("已有 live session 的 Backlog 卡自动归位 In Progress", async () => {
-			let currentBoard = createBoardWithTaskInColumn("task-live", "backlog");
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			await renderWithSessions(currentBoard, setBoard, {
-				"task-live": createRunningSession("task-live"),
-			});
-			expect(cardIdsIn(currentBoard, "backlog")).toEqual([]);
-			expect(cardIdsIn(currentBoard, "in_progress")).toEqual(["task-live"]);
-		});
-
-		it("awaiting_review 会话从 In Progress 自动落位 Review（等价旧 state==='awaiting_review'）", async () => {
-			let currentBoard = createBoardWithTaskInColumn("task-ar", "in_progress");
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			await renderWithSessions(currentBoard, setBoard, {
-				"task-ar": createRunningSession("task-ar", { state: "awaiting_review", reviewReason: "exit" }),
-			});
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-ar"]);
-			expect(cardIdsIn(currentBoard, "in_progress")).toEqual([]);
-		});
-
-		it("user+exited 会话照旧自动落位 Review（exited 折叠进等人审回合，不偷渡 distinction ②）", async () => {
-			let currentBoard = createBoardWithTaskInColumn("task-exited", "in_progress");
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			await renderWithSessions(currentBoard, setBoard, {
-				"task-exited": createRunningSession("task-exited", {
-					state: "awaiting_review",
-					turnOwner: "user",
-					liveness: "exited",
-					userTurnKind: "review",
-					pid: null,
-				}),
-			});
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-exited"]);
-			expect(cardIdsIn(currentBoard, "in_progress")).toEqual([]);
-		});
-
-		it("显式 facet 被采信优先于背离的 legacy state：state='running' 但 facet=user/exited → 落位 Review", async () => {
-			let currentBoard = createBoardWithTaskInColumn("task-div", "in_progress");
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			// 旧代码读 legacy state==='running' 不会把它移出 In Progress；新代码读 facet（user 回合）→ 移入 Review。
-			await renderWithSessions(currentBoard, setBoard, {
-				"task-div": createRunningSession("task-div", {
-					state: "running",
-					turnOwner: "user",
-					liveness: "exited",
-					userTurnKind: "review",
-				}),
-			});
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-div"]);
-			expect(cardIdsIn(currentBoard, "in_progress")).toEqual([]);
-		});
-
-		it.each(["backlog", "in_progress", "review", "validation", "trash"] as const)(
-			"中断会话保留 %s 列，不自动结案",
-			async (columnId) => {
-				let currentBoard = createBoardWithTaskInColumn("task-int", columnId);
-				const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-					currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-				});
-				await renderWithSessions(currentBoard, setBoard, {
-					"task-int": createRunningSession("task-int", {
-						state: "interrupted",
-						reviewReason: "interrupted",
-						pid: null,
-					}),
-				});
-				expect(cardIdsIn(currentBoard, columnId)).toEqual(["task-int"]);
-				expect(currentBoard.columns.flatMap((column) => column.cards)).toHaveLength(1);
-			},
-		);
-	});
-
-	// B5：Rule A 自动流转的 summary 引用短路。summary 引用跨 tick 稳定（runtime-state-hub merge
-	// 只替换改动 key），未变引用且 board 未变的 summary 必须整体跳过——连 getTaskColumnId 全板
-	// 扫描都不发生；被阻塞 / 动画接管的程序性移列不得被记录为已见，保留下一 tick 的重试；
-	// board 发生外部写入（如广播回灌、其他入口改列）时必须放开全量重估，保短路前的 level-triggered 语义。
-	// 注意：mount 后 resetBoardInteractionsState（currentProjectId effect）会清空前帧记录，
-	// 所以每个用例先跑一帧「暖帧」重建 previous 帧，再在下一帧断言短路行为。
-	describe("Rule A 引用短路（B5）", () => {
-		const cardIdsIn = (board: BoardData, columnId: BoardData["columns"][number]["id"]): string[] =>
-			(board.columns.find((column) => column.id === columnId)?.cards ?? []).map((card) => card.id);
-
-		interface SessionsControl {
-			setSessions: Dispatch<SetStateAction<Record<string, RuntimeTaskSessionSummary>>>;
-		}
-
-		const renderHarness = async (
-			board: BoardData,
-			setBoard: Dispatch<SetStateAction<BoardData>>,
-			sessions: Record<string, RuntimeTaskSessionSummary>,
-			captureControl: (control: SessionsControl) => void,
-		): Promise<void> => {
-			await act(async () => {
-				root.render(
-					<HookHarness
-						board={board}
-						setBoard={setBoard}
-						initialSessions={sessions}
-						onSessionsControl={captureControl}
-					/>,
-				);
-			});
-		};
-
-		it("未变引用的 summary 不触发任何移列/状态写入（连 getTaskColumnId 扫描都跳过）", async () => {
-			let currentBoard = createBoardWithReviewTaskIds([], {
-				in_progress: [createTask("task-stay", "Stay task", 1), createTask("task-mover", "Mover task", 2)],
-			});
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			let sessionsControl: SessionsControl | null = null;
-			// 两个会话都空闲（实质戳远超 5s 静默阈值）：处理它们是纯 no-op，初始帧后板面稳定。
-			const staleOutputAt = Date.now() - 60_000;
-			const staySummary = createRunningSession("task-stay", {
-				lastOutputAt: staleOutputAt,
-				lastSubstantiveOutputAt: staleOutputAt,
-			});
-			await renderHarness(
-				currentBoard,
-				setBoard,
-				{
-					"task-stay": staySummary,
-					"task-mover": createRunningSession("task-mover", {
-						lastOutputAt: staleOutputAt,
-						lastSubstantiveOutputAt: staleOutputAt,
-					}),
-				},
-				(control) => {
-					sessionsControl = control;
-				},
-			);
-			// 暖帧（兼验证 effect 正常工作）：task-stay 保持同一引用（merge 只替换改动 key 的
-			// 跨 tick 稳定性）；task-mover 换新引用翻成等人审回合，驱动 Rule A 落位 Review。
-			await act(async () => {
-				sessionsControl?.setSessions((current) => {
-					const moverSummary = current["task-mover"];
-					if (!moverSummary || current["task-stay"] !== staySummary) {
-						return current;
-					}
-					return {
-						"task-stay": staySummary,
-						"task-mover": {
-							...moverSummary,
-							state: "awaiting_review",
-							turnOwner: "user",
-							liveness: "live",
-							userTurnKind: "review",
-							reviewReason: "exit",
-							updatedAt: moverSummary.updatedAt + 1,
-						},
-					};
-				});
-			});
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-mover"]);
-			expect(cardIdsIn(currentBoard, "in_progress")).toEqual(["task-stay"]);
-
-			// 被断言帧：新 sessions 容器、全部 summary 同一引用、board 未变（等价一次无变化心跳）。
-			const boardBeforeTick = currentBoard;
-			getTaskColumnIdSpy.mockClear();
-			await act(async () => {
-				sessionsControl?.setSessions((current) => ({ ...current }));
-			});
-
-			// 两条 summary 都被整体跳过：没有任何 getTaskColumnId 扫描，也没有任何板面写入。
-			expect(getTaskColumnIdSpy).not.toHaveBeenCalled();
-			expect(currentBoard).toBe(boardBeforeTick);
-			expect(cardIdsIn(currentBoard, "in_progress")).toEqual(["task-stay"]);
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-mover"]);
-		});
-
-		it("board 被外部写入后，未变引用的 summary 仍被全量重估", async () => {
-			let currentBoard = createBoardWithTaskInColumn("task-drag", "review");
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			let sessionsControl: SessionsControl | null = null;
-			// 已退出进程的等人审会话：处理它是纯 no-op，初始帧后稳定停在 Review。
-			const dragSummary = createRunningSession("task-drag", {
-				state: "awaiting_review",
-				turnOwner: "user",
-				liveness: "exited",
-				userTurnKind: "review",
-				pid: null,
-			});
-			await renderHarness(currentBoard, setBoard, { "task-drag": dragSummary }, (control) => {
-				sessionsControl = control;
-			});
-			// 暖帧：建立 previous 帧（summary 引用 + board 引用），此后才谈得上引用短路。
-			await act(async () => {
-				sessionsControl?.setSessions((current) => ({ ...current }));
-			});
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-drag"]);
-
-			// 模拟外部写入：不经 sessions 变化，直接把卡从 Review 移回 In Progress。
-			await act(async () => {
-				setBoard((current) => moveTaskToColumn(current, "task-drag", "in_progress", { insertAtTop: true }).board);
-			});
-			// 没有 sessions tick 时 effect 不触发，卡停在 In Progress。
-			expect(cardIdsIn(currentBoard, "in_progress")).toEqual(["task-drag"]);
-
-			getTaskColumnIdSpy.mockClear();
-			await act(async () => {
-				sessionsControl?.setSessions((current) => ({ ...current }));
-			});
-
-			// board 已变 → 引用短路放开 → awaiting_review 卡被自动拉回 Review（保短路前语义）。
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-drag"]);
-			const scannedTaskIds = getTaskColumnIdSpy.mock.calls.map(([, taskId]) => taskId);
-			expect(scannedTaskIds).toContain("task-drag");
-		});
-	});
-
-	// 手动「移至 Review」按钮：把停在 agent 回合（卡死/空闲）的终端 agent 任务翻入「等人审查」回合，
-	// 由 Rule A 自动落位 Review（复用任务自然完成的同一落位流程），不手动挪列。
 	describe("handleMoveCardToReview（手动「移至 Review」按钮）", () => {
 		const cardIdsIn = (board: BoardData | null, columnId: BoardData["columns"][number]["id"]): string[] =>
 			(board?.columns.find((column) => column.id === columnId)?.cards ?? []).map((card) => card.id);
@@ -2074,70 +1631,31 @@ describe("useBoardInteractions", () => {
 			};
 		}
 
-		it("tags facet-driven autoflow moves (direct path) as session-facet-driven column autoflow", async () => {
-			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-ar", "in_progress"), {
-				initialSessions: {
-					"task-ar": createRunningSession("task-ar", { state: "awaiting_review", reviewReason: "exit" }),
-				},
-			});
-
-			expect(cardIdsIn(harness.readBoard(), "review")).toEqual(["task-ar"]);
-			expect(readColumnPlacementInitiator("task-ar")).toBe(
-				"web_ui_client_automation_session_facet_driven_column_autoflow",
-			);
-		});
-
-		it.each([true, false])("搁置或解除搁置不会重放旧的等待审查活动，当前搁置=%s", async (isShelved) => {
-			const initialBoard = createBoardWithTaskInColumn("task-shelving-autoflow", "in_progress");
-			const card = initialBoard.columns.flatMap((column) => column.cards)[0];
-			if (!card) throw new Error("缺少自动移列夹具");
-			card.taskShelvingState = { isShelved, lastChangedAt: 1000 };
-			const harness = await renderTrackingBoard(initialBoard, {
-				initialSessions: {
-					"task-shelving-autoflow": createRunningSession("task-shelving-autoflow", {
-						state: "awaiting_review",
-						reviewReason: "exit",
-						startedAt: 1,
-						updatedAt: 2000,
-					}),
-				},
-			});
-			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual(["task-shelving-autoflow"]);
-		});
-
-		it("解除搁置之后的新交棒继续按既有规则自动移入 Review", async () => {
-			const initialBoard = createBoardWithTaskInColumn("task-shelving-new-handoff", "in_progress");
-			const card = initialBoard.columns.flatMap((column) => column.cards)[0];
-			if (!card) throw new Error("缺少交棒夹具");
-			card.taskShelvingState = { isShelved: false, lastChangedAt: 1000 };
-			const harness = await renderTrackingBoard(initialBoard, {
-				initialSessions: {
-					"task-shelving-new-handoff": createRunningSession("task-shelving-new-handoff", {
-						state: "awaiting_review",
-						reviewReason: "exit",
-						startedAt: 1,
-						updatedAt: 2000,
-						lastAgentConversationUserHandoffObservation: {
-							observedAtMs: 2000,
-							signalConfidence: "harness_turn_complete",
-							turnSequence: 1,
-						},
-					}),
-				},
-			});
-			expect(cardIdsIn(harness.readBoard(), "review")).toEqual(["task-shelving-new-handoff"]);
-		});
-
-		it("tags the session-started backlog → in progress autoflow as session-facet-driven column autoflow", async () => {
-			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-live", "backlog"), {
-				initialSessions: { "task-live": createRunningSession("task-live") },
-			});
-
-			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual(["task-live"]);
-			expect(readColumnPlacementInitiator("task-live")).toBe(
-				"web_ui_client_automation_session_facet_driven_column_autoflow",
-			);
-		});
+		it.each(["backlog", "in_progress", "review", "validation", "trash"] as const)(
+			"收到 %s 卡的会话更新时不在浏览器移列或登记自动保存",
+			async (column) => {
+				const summary =
+					column === "in_progress" || column === "trash"
+						? createRunningSession("task-runtime", {
+								state: "awaiting_review",
+								turnOwner: "user",
+								liveness: "live",
+								userTurnKind: "review",
+								reviewReason: "hook",
+							})
+						: createRunningSession("task-runtime", {
+								lastEffectiveAgentConversationActivityObservation: {
+									observedAtMs: Date.now(),
+									evidenceKind: "persisted_agent_transcript",
+									activityKind: "agent_output",
+								},
+							});
+				const board = createBoardWithTaskInColumn("task-runtime", column);
+				const harness = await renderTrackingBoard(board, { initialSessions: { "task-runtime": summary } });
+				expect(harness.readBoard()).toBe(board);
+				expect(readColumnPlacementInitiator("task-runtime")).toBeUndefined();
+			},
+		);
 
 		it("中断会话不登记自动结案发起方", async () => {
 			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-int", "in_progress"), {
@@ -2153,77 +1671,6 @@ describe("useBoardInteractions", () => {
 			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual(["task-int"]);
 			expect(cardIdsIn(harness.readBoard(), "trash")).toEqual([]);
 			expect(readColumnPlacementInitiator("task-int")).toBeUndefined();
-		});
-
-		it("autoflow moves only the awaiting-review task and tags it, leaving the interrupted task in place", async () => {
-			const harness = await renderTrackingBoard(
-				createBoardWithReviewTaskIds([], {
-					in_progress: [createTask("task-to-review", "To review", 1), createTask("task-interrupted", "Gone", 2)],
-				}),
-				{
-					initialSessions: {
-						"task-to-review": createRunningSession("task-to-review", {
-							state: "awaiting_review",
-							reviewReason: "exit",
-						}),
-						"task-interrupted": createRunningSession("task-interrupted", {
-							state: "interrupted",
-							reviewReason: "interrupted",
-							pid: null,
-						}),
-					},
-				},
-			);
-
-			expect(cardIdsIn(harness.readBoard(), "review")).toEqual(["task-to-review"]);
-			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual(["task-interrupted"]);
-			expect(readColumnPlacementInitiator("task-to-review")).toBe(
-				"web_ui_client_automation_session_facet_driven_column_autoflow",
-			);
-			expect(readColumnPlacementInitiator("task-interrupted")).toBeUndefined();
-		});
-
-		it("does not autoflow error or failed mid-work sessions from in_progress into review", async () => {
-			const harness = await renderTrackingBoard(
-				createBoardWithReviewTaskIds([], {
-					in_progress: [
-						createTask("task-ready-review", "Ready", 1),
-						createTask("task-failed", "Failed", 2),
-						createTask("task-exited-error", "Exited error", 3),
-						createTask("task-live-error", "Live error", 4),
-					],
-				}),
-				{
-					initialSessions: {
-						"task-ready-review": createRunningSession("task-ready-review", {
-							state: "awaiting_review",
-							reviewReason: "hook",
-						}),
-						"task-failed": createRunningSession("task-failed", {
-							state: "failed",
-							reviewReason: "error",
-							pid: null,
-						}),
-						"task-exited-error": createRunningSession("task-exited-error", {
-							state: "awaiting_review",
-							reviewReason: "error",
-							pid: null,
-						}),
-						"task-live-error": createRunningSession("task-live-error", {
-							state: "awaiting_review",
-							reviewReason: "error",
-							pid: 4321,
-						}),
-					},
-				},
-			);
-
-			expect(cardIdsIn(harness.readBoard(), "review")).toEqual(["task-ready-review"]);
-			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual([
-				"task-failed",
-				"task-exited-error",
-				"task-live-error",
-			]);
 		});
 
 		it("tags the Post-Deploy Verification completion move into Done with the panel-completion initiator", async () => {

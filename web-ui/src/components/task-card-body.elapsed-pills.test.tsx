@@ -326,9 +326,7 @@ describe("卡片头部时长药丸", () => {
 		);
 
 		expect(progressPill(host)).toBeNull();
-		expect(host.querySelector("[data-task-conversation-session-activity-details]")?.textContent).toContain(
-			"活动未知",
-		);
+		expect(host.querySelector("[data-task-conversation-session-activity-details]")?.textContent).toBe("—");
 	});
 
 	it.each([
@@ -413,7 +411,7 @@ describe("卡片头部时长药丸", () => {
 		expect(progressPill(host)).toBeNull();
 		expect(stoppedPill(host)).toBeNull();
 		const details = host.querySelector<HTMLElement>("[data-task-conversation-session-activity-details]");
-		expect(details?.textContent).toContain("活动未知");
+		expect(details?.textContent).toBe("—");
 		expect(details?.title).toContain("交回用户 · 2.0h");
 	});
 

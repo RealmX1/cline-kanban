@@ -67,6 +67,7 @@ export const localRedeploymentRequestSchema = z.strictObject({
 	/** 仅供准备预算受阻时只读核验列车收据，不能改变构建或发布来源。 */
 	recoveryEvidenceCheckoutPath: absolutePath.optional(),
 	candidateSourceCommit: z.string().regex(/^[a-f0-9]{40}$/u),
+	decisionOverrideUtteranceId: z.string().startsWith("browser:").optional(),
 	emergencyAuthorizationUtteranceId: z.string().startsWith("browser:").optional(),
 	sourceValidationProfile: z.enum(["full_before_publication", "fast_then_background"]).optional(),
 	versionedRelease: z

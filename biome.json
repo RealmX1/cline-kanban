@@ -23,6 +23,7 @@
 			"src/**/*.ts",
 			"src/**/*.tsx",
 			"test/**/*.ts",
+			"scripts/ade-handback-replay/**/*.ts",
 			"scripts/base-branch-sync-ordering-experiment/**/*.ts",
 			"scripts/run-resource-gated-command.ts",
 			"scripts/run-affected-checks.ts",

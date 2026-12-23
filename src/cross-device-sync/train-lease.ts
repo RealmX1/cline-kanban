@@ -270,6 +270,33 @@ export async function describeTrainCoordination(repoPath: string, baseRef: strin
 	}
 }
 
+// 历史发布原件只有错误文本。恢复只认本门禁的完整原因，不接受源码验证、授权或其他阶段的错误。
+const trainConflictReasons = {
+	repositoryUnknown: "无法确定部署仓库",
+	invalidEnvironment: "必需验证环境配置无效",
+	corruptedWatermark: "本机列车记录损坏",
+	latestRunUnknown: "本机最新列车结论未知",
+	localFailure: "同一候选已有本机失败",
+	localRunning: "同一候选仍在本机验证",
+	remoteRunning: "同一候选跨设备验证中",
+	unresolvedFailure: "同一候选存在未复核的失败结论",
+	conflictsUnknown: "无法核实列车冲突状态",
+	proofUnknown: "无法核实完整列车结论",
+	noRemote: "未配置私有协调仓",
+	outsideBase: "候选不在远端基线",
+	missingInputs: "缺少候选树或策略",
+	unreadableProof: "严格证明无法取回",
+	unverifiedOrigin: "未找到发起列车的完整证明",
+	inconsistentProofs: "同一候选严格证明内容冲突",
+	missingEquivalence: "必需环境缺少等价证明",
+} as const;
+const missingPlatformProof = "缺少完整列车证明或执行代次：";
+export function isTrainConflictReason(reason: string) {
+	if (reason.startsWith(missingPlatformProof))
+		return /^[A-Za-z0-9._-]+$/u.test(reason.slice(missingPlatformProof.length));
+	return Object.values(trainConflictReasons).some((value) => value === reason);
+}
+
 async function deploymentGate(
 	repoPath: string,
 	baseRef: string,
@@ -279,25 +306,25 @@ async function deploymentGate(
 ): Promise<string | null> {
 	const config = await readCrossDeviceSyncConfig(repoPath);
 	const git = await resolveRepositoryGitIdentity(repoPath);
-	if (!git) return "无法确定部署仓库";
+	if (!git) return trainConflictReasons.repositoryUnknown;
 	const platforms = config.deployReadyPlatforms;
 	const required = config.requiredValidationEnvironments;
-	if (!platforms?.length || !required) return "必需验证环境配置无效";
+	if (!platforms?.length || !required) return trainConflictReasons.invalidEnvironment;
 	const local = computeValidationRuntimeEnvironment(repoPath);
 	for (const platformKey of new Set([...platforms, local.platformKey])) {
 		const scope = { gitCommonDirectory: git.commonDirectory, baseRef, platformKey };
 		const slot = await readPlatformMainlineTrainWatermarkDetailed(scope);
-		if (slot.kind === "corrupted") return "本机列车记录损坏";
+		if (slot.kind === "corrupted") return trainConflictReasons.corruptedWatermark;
 		if (slot.kind === "valid" && slot.value.latestRunId) {
 			const run = await readMainlineTrainRunRecord({ ...scope, runId: slot.value.latestRunId });
-			if (!run) return "本机最新列车结论未知";
-			if (run.targetCommitSha === commitOid && run.status === "failed") return "同一候选已有本机失败";
+			if (!run) return trainConflictReasons.latestRunUnknown;
+			if (run.targetCommitSha === commitOid && run.status === "failed") return trainConflictReasons.localFailure;
 		}
 		const { inFlight } = await readTrainSupervision(scope);
 		if (inFlight.some((f) => !f.retired && f.target === commitOid && f.runId !== completedRunId))
-			return "同一候选仍在本机验证";
+			return trainConflictReasons.localRunning;
 	}
-	if (!config.coordinationRemote) return requireProof ? "未配置私有协调仓" : null;
+	if (!config.coordinationRemote) return requireProof ? trainConflictReasons.noRemote : null;
 	await fetchAllCoordinationRefs(repoPath);
 	const entries = await trackedLedgers(repoPath, baseRef);
 	for (const entry of entries) {
@@ -306,19 +333,20 @@ async function deploymentGate(
 			entry.current.state === "running" &&
 			entry.current.expiresAt > Date.now()
 		)
-			return "同一候选跨设备验证中";
+			return trainConflictReasons.remoteRunning;
 		// 只在同一执行环境复验通过后解除已知失败，不能用其他环境绿证冲销。
 		if (entry.results.some((r) => r.commitOid === commitOid && r.state === "failed"))
-			return "同一候选存在未复核的失败结论";
+			return trainConflictReasons.unresolvedFailure;
 	}
 	if (!requireProof) return null;
-	if (!(await isCommitInPublicBase(repoPath, baseRef, commitOid))) return "候选不在远端基线";
+	if (!(await isCommitInPublicBase(repoPath, baseRef, commitOid))) return trainConflictReasons.outsideBase;
 	const tree = await runGit(repoPath, ["rev-parse", "--verify", `${oid.parse(commitOid)}^{tree}`], {
 		env: publicGitEnv(),
 	});
 	const policy = await policyOid(repoPath, commitOid);
-	if (!tree.ok || !policy) return "缺少候选树或策略";
-	if (await fetchNotesToTrackingRef({ repoPath, notesRef: GREEN_ATTESTATION_NOTES_REF })) return "严格证明无法取回";
+	if (!tree.ok || !policy) return trainConflictReasons.missingInputs;
+	if (await fetchNotesToTrackingRef({ repoPath, notesRef: GREEN_ATTESTATION_NOTES_REF }))
+		return trainConflictReasons.unreadableProof;
 	const notes = await readNoteRecords(repoPath, toRemoteTrackingNotesRef(GREEN_ATTESTATION_NOTES_REF), commitOid);
 	const proven = new Set<string>();
 	let originatingRunVerified = !completedRunId;
@@ -349,16 +377,16 @@ async function deploymentGate(
 		manifests.add(proof.contentManifestSha256);
 		proven.add([proof.platformKey, proof.rootEnvironmentKeySha256, proof.webEnvironmentKeySha256].join(":"));
 	}
-	if (!originatingRunVerified) return "未找到发起列车的完整证明";
-	if (manifests.size > 1) return "同一候选严格证明内容冲突";
+	if (!originatingRunVerified) return trainConflictReasons.unverifiedOrigin;
+	if (manifests.size > 1) return trainConflictReasons.inconsistentProofs;
 	for (const platform of platforms)
-		if (![...proven].some((k) => k.startsWith(`${platform}:`))) return `缺少完整列车证明或执行代次：${platform}`;
-	if (required.some((k) => !proven.has(k))) return "必需环境缺少等价证明";
+		if (![...proven].some((k) => k.startsWith(`${platform}:`))) return `${missingPlatformProof}${platform}`;
+	if (required.some((k) => !proven.has(k))) return trainConflictReasons.missingEquivalence;
 	return null;
 }
 
 export async function trainConflictBlocker(repoPath: string, baseRef: string, commitOid: string) {
-	return deploymentGate(repoPath, baseRef, commitOid, false).catch(() => "无法核实列车冲突状态");
+	return deploymentGate(repoPath, baseRef, commitOid, false).catch(() => trainConflictReasons.conflictsUnknown);
 }
 export async function trainDeploymentBlocker(
 	repoPath: string,
@@ -366,5 +394,7 @@ export async function trainDeploymentBlocker(
 	commitOid: string,
 	completedRunId?: string,
 ) {
-	return deploymentGate(repoPath, baseRef, commitOid, true, completedRunId).catch(() => "无法核实完整列车结论");
+	return deploymentGate(repoPath, baseRef, commitOid, true, completedRunId).catch(
+		() => trainConflictReasons.proofUnknown,
+	);
 }

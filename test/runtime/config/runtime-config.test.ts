@@ -1292,12 +1292,14 @@ describe.sequential("跨 Harness 统一 Workspace Trust 策略的全局配置", 
 				const initial = await readIdleContextCompactionConfig();
 				expect(initial.mode).toBe("off");
 				expect(initial.defaultMinContextTokens).toBe(250_000);
+				expect(initial.conservativeMinContextTokens).toBe(350_000);
 				expect(initial.leadTimeBeforeExpiryMinutes).toBe(6);
 
 				const updated = await updateRuntimeConfig(join(isolatedHome.path, "project-beta"), {
 					idleContextCompaction: {
 						mode: "dry_run",
 						defaultMinContextTokens: 300_000,
+						conservativeMinContextTokens: 390_000,
 						leadTimeBeforeExpiryMinutes: 8,
 						awaitingUserReplyGuardMode: "deterministic_only",
 						harnessOverrides: { antigravity: { enabled: true }, codex: { enabled: false } },
@@ -1306,6 +1308,7 @@ describe.sequential("跨 Harness 统一 Workspace Trust 策略的全局配置", 
 				expect(updated.idleContextCompaction).toMatchObject({
 					mode: "dry_run",
 					defaultMinContextTokens: 300_000,
+					conservativeMinContextTokens: 390_000,
 					leadTimeBeforeExpiryMinutes: 8,
 					awaitingUserReplyGuardMode: "deterministic_only",
 					harnessOverrides: { antigravity: { enabled: true }, codex: { enabled: false } },

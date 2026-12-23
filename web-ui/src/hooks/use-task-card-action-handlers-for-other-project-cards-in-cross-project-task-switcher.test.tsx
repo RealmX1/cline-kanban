@@ -698,17 +698,17 @@ it("跨项目引导等待真实目标看板落定，局部视图卸载后仍能�
 		await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="定位并核对"]')!.click());
 		expect(selectProject).toHaveBeenCalledWith("other-project-2");
 		expect(document.querySelector('[data-testid="局部视图"]')).toBeNull();
-		expect(document.body.textContent).not.toContain("看到预期 ✓");
+		expect(document.body.textContent).not.toContain("看到预期");
 		await act(async () => root.render(<Harness currentProjectId="other-project-2" owner="project-a" settled />));
-		expect(document.body.textContent).not.toContain("看到预期 ✓");
+		expect(document.body.textContent).not.toContain("看到预期");
 		await act(async () =>
 			root.render(<Harness currentProjectId="other-project-2" owner="other-project-2" settled />),
 		);
-		expect(document.body.textContent).toContain("看到预期 ✓");
+		expect(document.body.textContent).toContain("看到预期");
 		expect(document.querySelector('[role="dialog"]')).toBeNull();
 		await act(async () => buttonWithText("项目二实际界面操作").click());
 		expect(document.querySelector("output")?.textContent).toBe("1");
-		await act(async () => buttonWithText("看到预期 ✓").click());
+		await act(async () => buttonWithText("看到预期").click());
 		expect(mocks.verificationMutation).toHaveBeenCalledWith(
 			expect.objectContaining({
 				deploymentId: "board-deployment",

@@ -88,6 +88,7 @@ export type DiagnosticEventJournalChannel =
 	// 某个用途的 token 量级是多少，事后 `jq` 就能算，不必再去翻各功能自己的日志。
 	| "model-provider-usage"
 	| "task-assistance-routing"
+	| "task-evidence-search-usage"
 	// 按 task 归因的资源占用采集（见 task-attributed-process-tree-resource-sampler.ts）。同属「事后统计」
 	// 而非排障绊线：每个被归因的进程在消失时写一条生命周期记录（观测到的峰值 RSS、累计 CPU、存活
 	// 时长、是否活过了会话根），每个活会话每 5 分钟写一条按分类聚合的快照。
@@ -133,6 +134,7 @@ const DIAGNOSTIC_EVENT_JOURNAL_RETENTION_CLASS_OVERRIDES_BY_CHANNEL: Partial<
 	"process-file-descriptor-count-sample": "high_frequency_window_sample",
 	"model-provider-usage": "statistics",
 	"task-assistance-routing": "statistics",
+	"task-evidence-search-usage": "statistics",
 	"task-attributed-process-lifetime-episode": "statistics",
 	"task-attributed-process-tree-periodic-resource-snapshot": "statistics",
 	"kanban-runtime-process-self-resource-sample": "statistics",
@@ -160,6 +162,7 @@ const DIAGNOSTIC_EVENT_JOURNAL_CHANNEL_REGISTRY: Readonly<Record<DiagnosticEvent
 	"process-file-descriptor-count-sample": true,
 	"model-provider-usage": true,
 	"task-assistance-routing": true,
+	"task-evidence-search-usage": true,
 	"task-attributed-process-lifetime-episode": true,
 	"task-attributed-process-tree-periodic-resource-snapshot": true,
 	"kanban-runtime-process-self-resource-sample": true,

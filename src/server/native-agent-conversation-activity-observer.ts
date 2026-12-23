@@ -14,14 +14,19 @@ import {
 } from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 // summary 更新和提交候选仅唤醒原生核验，不构成输入接受证据。
 
+import { readMainConversationContextUsage } from "../agent-session-history/agent-conversation-current-context-tokens-reader";
 import type { CodexCurrentNativeTurnToolActivityReadCursor } from "../agent-session-history/codex-current-native-turn-tool-activity-reader";
 import type {
 	NativeAgentConversationActivityReadCursor,
 	NativeAgentConversationActivityReadResult,
 	ReadNativeAgentConversationActivityInput,
 } from "../agent-session-history/native-agent-conversation-activity-reader";
-import { readNativeAgentConversationActivity } from "../agent-session-history/native-agent-conversation-activity-reader";
+import {
+	readNativeAgentConversationActivity,
+	shouldResetAntigravityRewindBaseline,
+} from "../agent-session-history/native-agent-conversation-activity-reader";
 import type { NativeAgentConversationTranscriptActivityObservation } from "../agent-session-history/native-agent-conversation-transcript-activity";
+import { selectLatestAntigravityNativePromptCacheReference } from "../core/agent-conversation-activity-observation";
 import type {
 	RuntimeLastAgentConversationPromptCacheReferenceObservation,
 	RuntimeLastEffectiveAgentConversationActivityObservation,
@@ -56,6 +61,12 @@ export type NativeAgentConversationAcceptedUserPromptObservation = NativeAgentCo
 		observedSubmissionId?: string;
 	};
 export interface CreateNativeAgentConversationActivityObserverOptions {
+	onConversationRewind?: (context: NativeAgentConversationActivityObservationContext) => void;
+	onContextUsage?: (
+		context: NativeAgentConversationActivityObservationContext,
+		usage: RuntimeTaskSessionSummary["contextUsage"],
+	) => void;
+	readContextUsage?: typeof readMainConversationContextUsage;
 	onAntigravityPromptCacheReference?: (
 		context: NativeAgentConversationActivityObservationContext,
 		reference: RuntimeLastAgentConversationPromptCacheReferenceObservation,
@@ -148,6 +159,12 @@ interface NativeConversationObservationState {
 	codexToolTranscriptCursor: CodexCurrentNativeTurnToolActivityReadCursor | null;
 	inFlight: Promise<void> | null;
 	lastReadStartedAtMs: number;
+	usageTimer: ReturnType<typeof setTimeout> | null;
+	usageReadPending: boolean;
+	usageGeneration: number;
+	usageDirty: boolean;
+	usageLastRead: number;
+	usageRevision: string | null;
 	consecutiveUnknownNativeExecutionReadCount: number;
 	nextNativeExecutionReadAtMs: number;
 	directInputReadinessReconciliation: RuntimeTaskSessionSummary["codexNativeDirectInputReadinessReconciliation"];
@@ -215,6 +232,7 @@ export function createNativeAgentConversationActivityObserver(
 
 	function forgetState(state: NativeConversationObservationState): void {
 		state.abortController.abort();
+		if (state.usageTimer) clearTimeout(state.usageTimer);
 		if (state.acceptanceReconciliationRetryTimer) clearTimeout(state.acceptanceReconciliationRetryTimer);
 		state.transcriptWatcher?.close();
 		if (state.retryTimer) clearTimeout(state.retryTimer);
@@ -256,6 +274,84 @@ export function createNativeAgentConversationActivityObserver(
 		} catch {
 			// 诊断出口故障也不能占住读取槽或阻断其他会话继续补证。
 		}
+	}
+	// 与原生读取共享并发上限；合并重绘，交棒后保留一次尾读。只更新用量不会触发新扫描。
+	function scheduleUsage(state: NativeConversationObservationState, fromTranscript = false) {
+		const summary = state.getCurrentSummary();
+		if (
+			!options.onContextUsage ||
+			!summary ||
+			!isCurrent(state) ||
+			!["claude", "codex", "antigravity"].includes(summary.agentId ?? "") ||
+			(summary.taskConversationSessionMetadata?.taskConversationSessionRole ?? "main") !== "main"
+		)
+			return;
+		const facets = resolveSessionFacets(summary);
+		// 已观察到活体时，进程刚退出也保留最后一次读盘。水合历史不会批量唤醒。
+		if (facets.liveness !== "live" && state.usageRevision === null) return;
+		const ref = summary.lastAgentConversationPromptCacheReferenceObservation;
+		const revision = JSON.stringify([
+			summary.lastOutputAt,
+			summary.lastHookAt,
+			summary.agentResponseGenerationTurnSequence,
+			facets.turnOwner,
+			facets.liveness,
+			ref?.observedAtMs,
+			state.lastCodexNativeConversationRewindSignalKey,
+		]);
+		if (!fromTranscript && revision === state.usageRevision) return;
+		state.usageRevision = revision;
+		if (
+			ref?.evidenceKind ===
+			"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+		)
+			return;
+		state.usageDirty = true;
+		if (state.usageTimer || state.usageReadPending) return;
+		state.usageTimer = setTimeout(
+			() => {
+				state.usageTimer = null;
+				if (!isCurrent(state)) return;
+				state.usageReadPending = true;
+				queuedReads.push(() => {
+					const before = state.getCurrentSummary();
+					if (!before || !isCurrent(state)) {
+						state.usageReadPending = false;
+						return;
+					}
+					state.usageDirty = false;
+					state.usageLastRead = nowMs();
+					const generation = state.usageGeneration;
+					const reference = before.lastAgentConversationPromptCacheReferenceObservation?.observedAtMs;
+					concurrentReadCount++;
+					void (options.readContextUsage ?? readMainConversationContextUsage)(before, state.usageLastRead)
+						.then((usage) => {
+							const latest = state.getCurrentSummary();
+							if (
+								!latest ||
+								!isCurrent(state) ||
+								state.usageGeneration !== generation ||
+								latest.lastAgentConversationPromptCacheReferenceObservation?.observedAtMs !== reference ||
+								latest.agentResponseGenerationTurnSequence !== before.agentResponseGenerationTurnSequence ||
+								latest.lastAgentConversationPromptCacheReferenceObservation?.evidenceKind ===
+									"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+							)
+								return;
+							if (usage !== undefined) options.onContextUsage?.(context(state), usage ?? undefined);
+						})
+						.catch((error) => reportReadFailure(error, state))
+						.finally(() => {
+							concurrentReadCount--;
+							state.usageReadPending = false;
+							if (state.usageDirty) scheduleUsage(state, true);
+							dispatchReads();
+						});
+				});
+				dispatchReads();
+			},
+			Math.max(350, state.usageLastRead + 5000 - nowMs()),
+		);
+		state.usageTimer.unref();
 	}
 	function scheduleCandidateRetry(state: NativeConversationObservationState): void {
 		if (
@@ -354,6 +450,7 @@ export function createNativeAgentConversationActivityObserver(
 			state.forceAcceptanceReconciliation = true;
 			state.candidateExpiresAtMs = nowMs() + 5_000;
 			void scheduleRead(state);
+			scheduleUsage(state, true);
 		};
 		const recordTranscriptMetadataAndWakeWhenChanged = (metadata: Stats | null) => {
 			if (observationWasClosed) return;
@@ -691,6 +788,36 @@ export function createNativeAgentConversationActivityObserver(
 						if (!isReadStillCurrent()) return;
 					}
 
+					const currentSummary = state.getCurrentSummary();
+					const previous = currentSummary?.lastAgentConversationPromptCacheReferenceObservation;
+					const latest = result.antigravityPromptCacheReferenceObservation;
+					const advancedWhileInactive =
+						currentSummary?.contextUsage &&
+						latest &&
+						resolveSessionFacets(currentSummary).liveness !== "live" &&
+						selectLatestAntigravityNativePromptCacheReference(previous ?? null, latest) === latest &&
+						(previous?.antigravityNativeResponse ||
+							latest.observedAtMs > currentSummary.contextUsage.observedAtMs);
+					const correctBaseline =
+						result.antigravityBaselineContainsRewind &&
+						shouldResetAntigravityRewindBaseline(
+							previous,
+							latest,
+							!!currentSummary?.contextUsage,
+							result.antigravityBaselineRewindAtMs,
+						);
+					if (
+						(result.antigravityTranscriptTailStepObservation?.observedStepIndexRewind || correctBaseline) &&
+						isReadStillCurrent()
+					) {
+						state.usageGeneration++;
+						options.onConversationRewind?.(context(state));
+						scheduleUsage(state, true);
+					} else if ((result.antigravityEndsInCheckpoint || advancedWhileInactive) && isReadStillCurrent()) {
+						// 压缩前已排队的用量不得回写，哪怕之前还没有发布过样本。
+						state.usageGeneration++;
+						if (currentSummary?.contextUsage) options.onContextUsage?.(context(state), undefined);
+					}
 					if (result.antigravityPromptCacheReferenceObservation !== undefined && isReadStillCurrent())
 						options.onAntigravityPromptCacheReference?.(
 							context(state),
@@ -900,6 +1027,12 @@ export function createNativeAgentConversationActivityObserver(
 			codexToolTranscriptCursor: null,
 			inFlight: null,
 			lastReadStartedAtMs: Number.NEGATIVE_INFINITY,
+			usageTimer: null,
+			usageReadPending: false,
+			usageGeneration: 0,
+			usageDirty: false,
+			usageLastRead: Number.NEGATIVE_INFINITY,
+			usageRevision: null,
 			consecutiveUnknownNativeExecutionReadCount: 0,
 			nextNativeExecutionReadAtMs: 0,
 			directInputReadinessReconciliation: summary.codexNativeDirectInputReadinessReconciliation,
@@ -960,8 +1093,14 @@ export function createNativeAgentConversationActivityObserver(
 					state.consecutiveUnchangedCodexFullMessageReadCount = 0;
 					if (state.cursor?.transport === "codex_control")
 						state.cursor = { ...state.cursor, fullMessagePageReadRecovery: undefined };
+
+					state.lastCodexNativeConversationRewindSignalKey = rewindSignalKey;
+					if (previous && observationIdentityKey(previous) === state.identityKey) {
+						state.usageGeneration++;
+						options.onConversationRewind?.(context(state));
+					}
 				}
-				if (rewindSignalKey !== null) state.lastCodexNativeConversationRewindSignalKey = rewindSignalKey;
+				scheduleUsage(state);
 			}
 			return state ? scheduleRead(state) : Promise.resolve();
 		},

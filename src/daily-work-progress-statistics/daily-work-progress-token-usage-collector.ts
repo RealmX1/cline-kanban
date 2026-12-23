@@ -1,7 +1,11 @@
-import { readdir, stat } from "node:fs/promises";
+import { lstat, readdir, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { resolveClaudeSubagentTranscriptDirectoryPath } from "../agent-session-history/agent-conversation-model-token-usage-incremental-reader";
+import {
+	computeClaudeSubagentDirectoryTreeSignature,
+	listClaudeSubagentTranscriptFiles,
+	resolveClaudeSubagentTranscriptDirectoryPath,
+} from "../agent-session-history/agent-conversation-model-token-usage-incremental-reader";
 import {
 	alignEpochMsFloorToAntigravitySecondPrecision,
 	deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath,
@@ -79,6 +83,10 @@ export interface DailyWorkProgressTokenUsageCollectionResult {
 	oversizedLinesSkippedByWorkspaceId: Map<string, number>;
 	unreadableSourceCountByWorkspaceId: Map<string, number>;
 	missingSourceCountByWorkspaceId: Map<string, number>;
+	/** Claude 子代理目录树触及深度/目录/文件上限截断的来源数（用于覆盖降级提示）。 */
+	truncatedSubagentSourceCountByWorkspaceId?: Map<string, number>;
+	/** Claude 子代理遍历中遇到不可读子目录的来源数（不阻断主转录，但标记部分覆盖）。 */
+	unreadableSubagentDirectoryCountByWorkspaceId?: Map<string, number>;
 	/** 单任务维度的精确覆盖度与回填状态，避免远古归档卡拖累当前活跃卡片的判断。 */
 	pendingBackfillTaskKeys?: Set<string>;
 	unsupportedAgentIdsByTaskKey?: Map<string, Set<string>>;
@@ -101,8 +109,10 @@ interface SourceFileDescriptor {
 }
 
 interface SourceFileList {
-	/** Claude：subagents 目录的 mtime；Codex：主转录路径与列举时刻。 */
+	/** Claude：主转录路径 + subagents 目录树签名；Codex：主转录路径与列举时刻。 */
 	signature: string;
+	/** Claude 缓存的目录树清单（含根 `subagents/` 与已发现子目录），用于轻量增量 stat 校验。 */
+	directoryPaths?: string[];
 	discoveredAtEpochMs: number;
 	files: SourceFileDescriptor[];
 }
@@ -136,6 +146,11 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 	const problemsByIdentityKey = new Map<string, SourceProblem>();
 	// 按文件记住跳过的超长行数，覆盖提示不随本轮轮转到哪些来源而闪烁。
 	const oversizedLinesSkippedByFilePath = new Map<string, { workspaceId: string; taskKey: string; count: number }>();
+	// 按来源记住 Claude 子代理列举截断或部分不可读状态，避免随轮转闪烁。
+	const claudeSubagentDiscoveryIssuesByIdentityKey = new Map<
+		string,
+		{ truncated: boolean; unreadableSubdirectories: boolean }
+	>();
 	let rotationOffset = 0;
 	let lastPrunedAtEpochMs = -Infinity;
 
@@ -146,17 +161,50 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 		const mainPath = resolve(source.transcriptPath);
 		const cached = fileListsByIdentityKey.get(identityKey);
 		if (source.sourceAgentId === "claude") {
-			// subagent 文件在会话进行中陆续出现：目录 mtime 变化就重新列举，读一次 stat 的代价很小。
-			const subagentDirectory = resolveClaudeSubagentTranscriptDirectoryPath(source.transcriptPath);
-			const directoryStats = await stat(subagentDirectory).catch(() => null);
-			const signature = directoryStats ? `${directoryStats.ino}:${directoryStats.mtimeMs}` : "none";
-			if (cached?.signature === signature) return cached.files;
+			// subagent 文件（含 workflows/wf_*/ 嵌套子目录）在会话进行中陆续出现：
+			// 先对已缓存目录树做轻量 stat 签名校验，有变化再递归列举。
+			const subagentDirectory = resolveClaudeSubagentTranscriptDirectoryPath(mainPath);
+			if (cached?.signature.startsWith(`${mainPath}|`)) {
+				if (cached.directoryPaths && cached.directoryPaths.length > 0) {
+					const currentTreeSignature = await computeClaudeSubagentDirectoryTreeSignature(cached.directoryPaths);
+					if (currentTreeSignature !== null && cached.signature === `${mainPath}|${currentTreeSignature}`) {
+						return cached.files;
+					}
+				} else {
+					const directoryStats = await lstat(subagentDirectory, { bigint: true }).catch(() => null);
+					if (
+						(!directoryStats || directoryStats.isSymbolicLink() || !directoryStats.isDirectory()) &&
+						cached.signature === `${mainPath}|none`
+					) {
+						return cached.files;
+					}
+				}
+			}
+			const discovery = await listClaudeSubagentTranscriptFiles(mainPath);
 			const files: SourceFileDescriptor[] = [{ filePath: mainPath, attributionScope: "direct_managed_session" }];
-			if (directoryStats)
-				for (const name of (await readdir(subagentDirectory)).sort())
-					if (name.startsWith("agent-") && name.endsWith(".jsonl"))
-						files.push({ filePath: join(subagentDirectory, name), attributionScope: "agent_spawned_subagent" });
-			fileListsByIdentityKey.set(identityKey, { signature, discoveredAtEpochMs: now(), files });
+			for (const subagentFilePath of discovery.filePaths) {
+				files.push({ filePath: subagentFilePath, attributionScope: "agent_spawned_subagent" });
+			}
+			const hasUnreadableSubdirectories = discovery.unreadableSubdirectoryCount > 0;
+			if (discovery.truncated || hasUnreadableSubdirectories) {
+				claudeSubagentDiscoveryIssuesByIdentityKey.set(identityKey, {
+					truncated: discovery.truncated,
+					unreadableSubdirectories: hasUnreadableSubdirectories,
+				});
+			} else {
+				claudeSubagentDiscoveryIssuesByIdentityKey.delete(identityKey);
+			}
+			// 存在不可读子目录或发生上限截断时不缓存局部目录列表，避免未入列表的子目录后续新增文件无法触发重扫。
+			if (!hasUnreadableSubdirectories && !discovery.truncated) {
+				fileListsByIdentityKey.set(identityKey, {
+					signature: `${mainPath}|${discovery.directoryTreeSignature}`,
+					directoryPaths: discovery.directoryPaths,
+					discoveredAtEpochMs: now(),
+					files,
+				});
+			} else {
+				fileListsByIdentityKey.delete(identityKey);
+			}
 			return files;
 		}
 		if (source.sourceAgentId === "antigravity") {
@@ -264,6 +312,8 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			oversizedLinesSkippedByWorkspaceId: new Map(),
 			unreadableSourceCountByWorkspaceId: new Map(),
 			missingSourceCountByWorkspaceId: new Map(),
+			truncatedSubagentSourceCountByWorkspaceId: new Map(),
+			unreadableSubagentDirectoryCountByWorkspaceId: new Map(),
 			pendingBackfillTaskKeys,
 			unsupportedAgentIdsByTaskKey,
 			oversizedLinesSkippedByTaskKey,
@@ -493,6 +543,14 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			if (!source) continue;
 			const taskKey = formatTokenUsageTaskKey(source.workspaceId, source.taskId);
 			const sessionId = source.kanbanConversationSessionId ?? source.taskId;
+			const discoveryIssue = claudeSubagentDiscoveryIssuesByIdentityKey.get(key);
+			const hasSubagentDiscoveryGap = Boolean(discoveryIssue?.truncated || discoveryIssue?.unreadableSubdirectories);
+			if (discoveryIssue?.truncated && result.truncatedSubagentSourceCountByWorkspaceId) {
+				addCount(result.truncatedSubagentSourceCountByWorkspaceId, source.workspaceId);
+			}
+			if (discoveryIssue?.unreadableSubdirectories && result.unreadableSubagentDirectoryCountByWorkspaceId) {
+				addCount(result.unreadableSubagentDirectoryCountByWorkspaceId, source.workspaceId);
+			}
 			const problem = problemsByIdentityKey.get(key);
 			if (problem === "missing") {
 				addCount(result.missingSourceCountByWorkspaceId, source.workspaceId);
@@ -506,6 +564,16 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 				const problematic = problematicSessionIdsByTaskKey.get(taskKey) ?? new Set<string>();
 				problematic.add(sessionId);
 				problematicSessionIdsByTaskKey.set(taskKey, problematic);
+			} else if (hasSubagentDiscoveryGap) {
+				// 子代理目录不可读或触及扫描上限时同步上报单任务级覆盖缺口，避免单卡估算成本面板误报 100% 完整覆盖。
+				addCount(unreadableSourceCountByTaskKey, taskKey);
+				const problematic = problematicSessionIdsByTaskKey.get(taskKey) ?? new Set<string>();
+				problematic.add(sessionId);
+				problematicSessionIdsByTaskKey.set(taskKey, problematic);
+				if (!completeIdentityKeys.has(key)) {
+					result.hasPendingBackfill = true;
+					pendingBackfillTaskKeys.add(taskKey);
+				}
 			} else if (!completeIdentityKeys.has(key)) {
 				result.hasPendingBackfill = true;
 				pendingBackfillTaskKeys.add(taskKey);

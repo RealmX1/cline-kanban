@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RuntimeBoardCard, RuntimeBoardData, RuntimeTaskSessionSummary } from "../../src/core/api-contract";
 import type { CommittedInterWorkUnitRelationLedgerEvent } from "../../src/core/inter-work-unit-relation-ledger-event-contract";
+import { SESSION_COLUMN_AUTOFLOW_COMPONENT } from "../../src/core/session-column-autoflow";
 import { moveTaskToColumn } from "../../src/core/task-board-mutations";
 import { InterWorkUnitRelationLedgerDatabaseWorkerClient } from "../../src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
 import {
@@ -159,119 +160,133 @@ describe("inter-work-unit relation ledger task mutation capture", () => {
 	afterEach(() => {
 		registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
 	});
-	it("用真实账本撤销晚于工具的自动 Review，保留后续人工 Review", async () => {
-		await withIsolatedHomeAndLedger(async ({ workspacePath, realCapture }) => {
-			const card = createCard("t0001", "Stop 纠偏");
-			const initialBoard = moveTaskToColumn(createBoard({ backlog: [card] }), card.id, "in_progress").board;
-			await saveWorkspaceState(workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
-				board: initialBoard,
-				sessions: {},
-			});
-			registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(realCapture);
-			const context = await loadWorkspaceContext(workspacePath);
-			const stoppedAtMs = Date.now() - 10_000;
-			await mutateWorkspaceState(
-				workspacePath,
-				{
-					taskMutationIntentKind: "test_delayed_automatic_review",
-					resolvedKanbanActor: {
-						kanbanActorKind:
-							"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+	it.each(["legacy", "runtime", "backlog"] as const)(
+		"用真实账本撤销晚于工具的自动 Review（%s），保留后续人工 Review",
+		async (kind) => {
+			await withIsolatedHomeAndLedger(async ({ workspacePath, realCapture }) => {
+				const card = createCard("t0001", "Stop 纠偏");
+				const initialBoard =
+					kind === "backlog"
+						? createBoard({ backlog: [card] })
+						: moveTaskToColumn(createBoard({ backlog: [card] }), card.id, "in_progress").board;
+				await saveWorkspaceState(workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+					board: initialBoard,
+					sessions: {},
+				});
+				registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(realCapture);
+				const context = await loadWorkspaceContext(workspacePath);
+				const stoppedAtMs = Date.now() - 10_000;
+				await mutateWorkspaceState(
+					workspacePath,
+					kind !== "legacy"
+						? {
+								taskMutationIntentKind: "move_task_cards_by_main_session_facets",
+								resolvedKanbanActor: {
+									kanbanActorKind: "kanban_runtime_system_component",
+									kanbanRuntimeSystemComponentName: SESSION_COLUMN_AUTOFLOW_COMPONENT,
+								},
+							}
+						: {
+								taskMutationIntentKind: "test_delayed_automatic_review",
+								resolvedKanbanActor: {
+									kanbanActorKind:
+										"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+								},
+								webUiBoardMutationInitiatorAnnotationsForTaskMutationEventCapture: [
+									{
+										taskId: card.id,
+										annotatedBoardMutationKind: "task_card_moved_between_non_trash_board_columns",
+										fromColumnId: "in_progress",
+										toColumnId: "review",
+										boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
+									},
+								],
+							},
+					(state) => ({ board: moveTaskToColumn(state.board, card.id, "review").board, value: null }),
+				);
+				const current: RuntimeTaskSessionSummary = {
+					...createSessionSummaryWithNativeIdentity(card.id, "native"),
+					agentId: "codex",
+					workspacePath,
+					pid: 1234,
+					startedAt: 2_000,
+					turnOwner: "user",
+					liveness: "live",
+					userTurnKind: "review",
+					reviewReason: "hook",
+					runtimeSessionIncarnationId: "current",
+					agentResponseGenerationTurnSequence: 1,
+					currentAgentProcessUserTurnIdleRetentionStarted: {
+						stoppedAt: stoppedAtMs,
+						signalConfidence: "harness_turn_complete",
+						turnSequence: 1,
 					},
-					webUiBoardMutationInitiatorAnnotationsForTaskMutationEventCapture: [
-						{
-							taskId: card.id,
-							annotatedBoardMutationKind: "task_card_moved_between_non_trash_board_columns",
-							fromColumnId: "in_progress",
-							toColumnId: "review",
-							boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-						},
-					],
-				},
-				(state) => ({ board: moveTaskToColumn(state.board, card.id, "review").board, value: null }),
-			);
-			const current: RuntimeTaskSessionSummary = {
-				...createSessionSummaryWithNativeIdentity(card.id, "native"),
-				agentId: "codex",
-				workspacePath,
-				pid: 1234,
-				startedAt: 2_000,
-				turnOwner: "user",
-				liveness: "live",
-				userTurnKind: "review",
-				reviewReason: "hook",
-				runtimeSessionIncarnationId: "current",
-				agentResponseGenerationTurnSequence: 1,
-				currentAgentProcessUserTurnIdleRetentionStarted: {
-					stoppedAt: stoppedAtMs,
-					signalConfidence: "harness_turn_complete",
-					turnSequence: 1,
-				},
-				agentNativeConversationSessionIdentity: {
-					sourceAgentId: "codex",
-					nativeSessionId: "native",
-					transcriptPath: null,
-					observedAt: 2_000,
-				},
-				lastEffectiveAgentConversationActivityObservation: {
-					observedAtMs: stoppedAtMs + 1_000,
-					activityKind: "tool_activity",
-					evidenceKind: "persisted_agent_transcript",
-					nativeSessionId: "native",
-					eventId: "codex:native:turn:tool",
-				},
-				codexNativeSessionControlEndpoint: {
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "codex",
+						nativeSessionId: "native",
+						transcriptPath: null,
+						observedAt: 2_000,
+					},
+					lastEffectiveAgentConversationActivityObservation: {
+						observedAtMs: stoppedAtMs + 1_000,
+						activityKind: "tool_activity",
+						evidenceKind: "persisted_agent_transcript",
+						nativeSessionId: "native",
+						eventId: "codex:native:turn:tool",
+					},
+					codexNativeSessionControlEndpoint: {
+						workspaceId: context.workspaceId,
+						conversationSessionId: card.id,
+						runtimeSessionIncarnationId: "current",
+						socketPath: "/isolated/not-used.sock",
+					},
+				};
+				const input = {
 					workspaceId: context.workspaceId,
-					conversationSessionId: card.id,
-					runtimeSessionIncarnationId: "current",
-					socketPath: "/isolated/not-used.sock",
-				},
-			};
-			const input = {
-				workspaceId: context.workspaceId,
-				summaryBeforeRead: structuredClone(current),
-				getCurrentSummary: () => current,
-				observation: {
-					workspaceId: context.workspaceId,
-					conversationSessionId: card.id,
-					runtimeSessionIncarnationId: "current",
-					nativeSessionId: "native",
-					nativeTurnId: "turn",
-					nativeTurnStartedAtMs: stoppedAtMs - 1_000,
-					observedAtMs: Date.now(),
-					threadStatus: "active",
-					nativeTurnStatus: "inProgress",
-					activeFlags: [],
-					canAcceptDirectInput: true,
-					executionStatus: "running" as const,
-				},
-			};
-			expect(await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification(input)).toMatchObject({
-				saved: true,
-				sessionCorrectionAllowed: true,
+					summaryBeforeRead: structuredClone(current),
+					getCurrentSummary: () => current,
+					observation: {
+						workspaceId: context.workspaceId,
+						conversationSessionId: card.id,
+						runtimeSessionIncarnationId: "current",
+						nativeSessionId: "native",
+						nativeTurnId: "turn",
+						nativeTurnStartedAtMs: stoppedAtMs - 1_000,
+						observedAtMs: Date.now(),
+						threadStatus: "active",
+						nativeTurnStatus: "inProgress",
+						activeFlags: [],
+						canAcceptDirectInput: true,
+						executionStatus: "running" as const,
+					},
+				};
+				expect(await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification(input)).toMatchObject({
+					saved: true,
+					sessionCorrectionAllowed: true,
+				});
+				expect(await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification(input)).toMatchObject({
+					saved: false,
+					sessionCorrectionAllowed: true,
+				});
+				await mutateWorkspaceState(
+					workspacePath,
+					{
+						taskMutationIntentKind: "test_manual_review_after_correction",
+						resolvedKanbanActor: { kanbanActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce" },
+					},
+					(state) => ({ board: moveTaskToColumn(state.board, card.id, "review").board, value: null }),
+				);
+				expect(await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification(input)).toMatchObject({
+					saved: false,
+					sessionCorrectionAllowed: false,
+				});
+				expect(
+					(await loadWorkspaceState(workspacePath)).board.columns.find((column) => column.id === "review")
+						?.cards[0]?.id,
+				).toBe(card.id);
 			});
-			expect(await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification(input)).toMatchObject({
-				saved: false,
-				sessionCorrectionAllowed: true,
-			});
-			await mutateWorkspaceState(
-				workspacePath,
-				{
-					taskMutationIntentKind: "test_manual_review_after_correction",
-					resolvedKanbanActor: { kanbanActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce" },
-				},
-				(state) => ({ board: moveTaskToColumn(state.board, card.id, "review").board, value: null }),
-			);
-			expect(await moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification(input)).toMatchObject({
-				saved: false,
-				sessionCorrectionAllowed: false,
-			});
-			expect(
-				(await loadWorkspaceState(workspacePath)).board.columns.find((column) => column.id === "review")?.cards[0]
-					?.id,
-			).toBe(card.id);
-		});
-	});
+		},
+	);
 
 	it("records an activation baseline, then captures funnel mutations with the declared actor and full field text", async () => {
 		await withIsolatedHomeAndLedger(async ({ workspacePath, ledgerClient, realCapture }) => {

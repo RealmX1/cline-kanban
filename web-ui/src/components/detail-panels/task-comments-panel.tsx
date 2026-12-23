@@ -1,4 +1,4 @@
-import { Check, ChevronDown, ChevronUp, Plus, Trash2 } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Clock, Pencil, Plus, Trash2 } from "lucide-react";
 import {
 	type MouseEvent,
 	type ReactNode,
@@ -75,11 +75,22 @@ function useAutosizedCommentTextarea({
 }
 
 function TaskCommentMetadataPill({ entry }: { entry: TaskCommentEntry }): React.ReactElement {
+	const createdText = formatTaskCommentMetadataTimestamp(entry.createdAt);
+	const editedText = formatTaskCommentMetadataTimestamp(entry.updatedAt);
 	return (
-		<div className="pointer-events-none absolute -top-[7px] -left-2 z-10 flex max-w-[calc(100%+0.5rem)] items-center gap-1 overflow-hidden rounded-full border border-border-bright bg-surface-3 px-2 py-0.5 text-[10px] leading-4 text-text-secondary shadow-sm">
-			<span className="truncate">Created {formatTaskCommentMetadataTimestamp(entry.createdAt)}</span>
-			<span className="shrink-0 text-text-tertiary">·</span>
-			<span className="truncate">Edited {formatTaskCommentMetadataTimestamp(entry.updatedAt)}</span>
+		<div className="pointer-events-none absolute -top-[7px] -left-2 z-10 flex max-w-[calc(100%+0.5rem)] items-center gap-1.5 overflow-hidden rounded-full border border-border-bright bg-surface-3 px-2 py-0.5 text-[10px] leading-4 text-text-secondary shadow-sm">
+			<Tooltip content={`Created ${createdText}`}>
+				<span className="pointer-events-auto inline-flex min-w-0 items-center gap-0.5 truncate">
+					<Clock size={9} className="shrink-0 opacity-75" aria-hidden="true" />
+					<span className="truncate">{createdText}</span>
+				</span>
+			</Tooltip>
+			<Tooltip content={`Edited ${editedText}`}>
+				<span className="pointer-events-auto inline-flex min-w-0 items-center gap-0.5 truncate">
+					<Pencil size={9} className="shrink-0 opacity-75" aria-hidden="true" />
+					<span className="truncate">{editedText}</span>
+				</span>
+			</Tooltip>
 		</div>
 	);
 }

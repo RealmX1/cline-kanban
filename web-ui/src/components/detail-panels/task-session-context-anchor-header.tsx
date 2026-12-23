@@ -3,6 +3,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
+import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
@@ -126,6 +127,13 @@ export function TaskSessionContextAnchorHeader({
 					<span className="shrink-0 text-text-tertiary">
 						{collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
 					</span>
+					{taskOverview?.agentId ? (
+						<AgentBrandIcon
+							agentId={taskOverview.agentId}
+							size={13}
+							title={resolveAgentDisplayName(taskOverview.agentId)}
+						/>
+					) : null}
 					<span className="min-w-0 truncate text-xs font-semibold text-text-primary" title={title}>
 						{title}
 					</span>

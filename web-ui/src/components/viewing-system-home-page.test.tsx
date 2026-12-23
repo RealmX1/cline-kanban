@@ -405,6 +405,22 @@ describe("ViewingSystemHomePage", () => {
 		expect(host.onOpenTaskInProject).toHaveBeenCalledTimes(1);
 	});
 
+	it("来源部分选中时标示筛选后的待审数，避免沿用项目总计", () => {
+		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemCreationFilter, "manual,task_agent");
+		renderBoard(
+			makeHost({
+				projects: [
+					makeProject("project-a", [], {
+						taskCounts: { backlog: 0, in_progress: 0, review: 3, validation: 0, trash: 0 },
+					}),
+				],
+			}),
+		);
+		expect(
+			container.querySelector('[data-testid="board-scope-all-projects-home-page-summary"]')?.textContent,
+		).toContain("0 awaiting you (filtered)");
+	});
+
 	it("页头：不重复渲染 h1 项目名，摘要与筛选/新任务 同处一个工具栏，新任务 走 Board Scope 建卡", () => {
 		const host = makeHost();
 		renderBoard(host);
@@ -414,7 +430,11 @@ describe("ViewingSystemHomePage", () => {
 		expect(header.querySelector('[data-testid="board-scope-all-projects-home-page-summary"]')?.textContent).toBe(
 			"2 projects · 1 live · 2 awaiting you",
 		);
-		expect(header.querySelector('[data-testid="viewing-system-project-device-filter"]')).not.toBeNull();
+		expect(
+			header
+				.querySelector('[data-testid="viewing-system-project-device-filter"]')
+				?.nextElementSibling?.getAttribute("data-testid"),
+		).toBe("viewing-system-creation-filter");
 		expect(header.querySelector('[data-testid="viewing-system-view-controls"]')).not.toBeNull();
 		act(() =>
 			queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
@@ -642,13 +662,47 @@ describe("ViewingSystemHomePage", () => {
 		const inProgressColumn = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-in-progress"]',
 		);
-		expect(inProgressColumn?.textContent).toContain("· 1 live");
-		expect(inProgressColumn?.textContent).toContain("· 1 中断");
-		expect(inProgressColumn?.textContent).toContain("工作中途被打断");
+		expect(inProgressColumn?.querySelector('[data-stage-section-running-count="1"]')).not.toBeNull();
+		expect(inProgressColumn?.querySelector('[data-stage-section-interrupted-count="1"]')).not.toBeNull();
+		expect(inProgressColumn?.querySelector("[data-task-card-interrupted-notice]")?.getAttribute("aria-label")).toBe(
+			"工作中途被打断",
+		);
 		const validationColumn = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-validation"]',
 		);
-		expect(validationColumn?.textContent).toContain("· 1 live");
-		expect(validationColumn?.textContent).toContain("静默 20.0m");
+		expect(validationColumn?.querySelector('[data-stage-section-running-count="1"]')).not.toBeNull();
+		expect(validationColumn?.querySelector("[data-task-card-running-quiet-notice]")?.getAttribute("aria-label")).toBe(
+			"静默 20.0m",
+		);
+	});
+
+	it("因错误停下的卡片写明原因：触限单独说明，其余带错误类型", () => {
+		const failedEntry = (taskId: string, agentTurnFailureType?: string) =>
+			makeEntry(taskId, {
+				columnId: "in_progress",
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "error",
+				agentTurnFailureType,
+			});
+		renderBoard(
+			makeHost({
+				projects: [
+					makeProject("project-a", [
+						failedEntry("limited", "rate_limit"),
+						failedEntry("server", "server_error"),
+						failedEntry("unknown-reason"),
+					]),
+				],
+			}),
+		);
+		const notice = (taskId: string) =>
+			container.querySelector(
+				`[data-cross-project-task-switcher-task-id="${taskId}"] [data-task-card-interrupted-notice]`,
+			);
+		expect(notice("limited")?.textContent).toBe("触限");
+		expect(notice("limited")?.getAttribute("title")).toContain("已达到使用上限");
+		expect(notice("server")?.getAttribute("aria-label")).toBe("执行出错中断（server_error）");
+		expect(notice("unknown-reason")?.getAttribute("aria-label")).toBe("执行出错中断");
 	});
 });

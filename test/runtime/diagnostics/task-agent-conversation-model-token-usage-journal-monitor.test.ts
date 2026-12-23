@@ -33,6 +33,7 @@ function summary(taskId: string, sourceAgentId: string, transcriptPath: string):
 function createFakeReader(signatures: Map<string, string>): AgentConversationModelTokenUsageIncrementalReader {
 	return {
 		readTranscriptFileSignature: vi.fn(async (path: string) => signatures.get(path) ?? null),
+		readClaudeTranscriptBundleSignature: vi.fn(async (path: string) => signatures.get(path) ?? null),
 		readClaudeCodeCumulativeTokenUsage: vi.fn(async () => ({
 			totals: {
 				cumulativeInputTokens: 10,

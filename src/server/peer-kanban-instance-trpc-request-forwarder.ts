@@ -81,6 +81,7 @@ import {
 	PeerKanbanInstanceInsecureDowngradeRejectedError,
 	PeerKanbanInstanceTlsCertificateMismatchError,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-tls-transport";
+import type { PeerKanbanInstanceLastReadTokenUsageStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-token-usage-store";
 import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import type { PeerVisualizationContent } from "../task-visualization-artifacts/peer-visualization-content";
 
@@ -822,6 +823,7 @@ export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
 	) => Promise<PairedPeerKanbanInstanceRecordWithAccessToken | null>;
 	// 不给就不缓存（测试默认如此）。
 	lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore | null;
+	lastReadTokenUsageStore?: PeerKanbanInstanceLastReadTokenUsageStore | null;
 	taskConversationHistoryCacheStore?: TaskConversationHistoryCacheStore | null;
 }
 
@@ -1251,6 +1253,9 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 					);
 				dependencies.visualizationContent?.forget(target.persistentKanbanInstanceId);
 				await dependencies.lastReadWorkspaceBoardStore
+					?.removeAllOfPeer(target.persistentKanbanInstanceId)
+					.catch(() => undefined);
+				await dependencies.lastReadTokenUsageStore
 					?.removeAllOfPeer(target.persistentKanbanInstanceId)
 					.catch(() => undefined);
 				await dependencies.taskConversationHistoryCacheStore

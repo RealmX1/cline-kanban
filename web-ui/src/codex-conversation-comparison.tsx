@@ -2,6 +2,7 @@ import { runtimeCodexProtocolComparisonSnapshotSchema } from "@runtime-contract"
 import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AgentConversationChatPanel } from "@/components/detail-panels/agent-conversation-chat-panel";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -210,7 +211,10 @@ function ComparisonPage() {
 	return (
 		<main className="flex h-dvh min-h-0 flex-col overflow-y-auto bg-surface-0 text-text-primary md:overflow-hidden">
 			<header className="shrink-0 space-y-1 border-b border-border p-4">
-				<h1 className="text-lg font-semibold">Codex 协议比较</h1>
+				<h1 className="inline-flex items-center gap-2 text-lg font-semibold">
+					<AgentBrandIcon agentId="codex" size={18} />
+					<span>Codex 协议比较</span>
+				</h1>
 				<p className="text-sm text-text-secondary">
 					两条路径共用只读沙箱和聊天投递逻辑，扩权时询问。Rewind 创建历史分支；工作区文件保持当前内容。
 				</p>

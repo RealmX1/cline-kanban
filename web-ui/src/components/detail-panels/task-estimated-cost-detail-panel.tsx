@@ -1,8 +1,16 @@
 import * as Popover from "@radix-ui/react-popover";
-import { Coins } from "lucide-react";
+import { Coins, Cpu } from "lucide-react";
 import { type ReactElement, useEffect, useState } from "react";
 
-import { formatEstimatedCostUsdCompact } from "@/components/task-card-estimated-cost-pill";
+import {
+	combineDirectAndSubagentEstimatedCostUsage,
+	formatEstimatedCostValue,
+	formatSubagentEstimatedCostValue,
+	hasRecentEstimatedCostActivity,
+	resolveTaskEstimatedCostTotalUsage,
+	SUBAGENT_COST_COLLECTED_HARNESS_LABEL,
+} from "@/components/task-card-estimated-cost-pill";
+import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
 import { cn } from "@/components/ui/cn";
 import { readTaskEstimatedCostDetail } from "@/runtime/daily-work-progress-statistics-query";
 import type { RuntimeTaskEstimatedCostSessionRole, RuntimeTaskEstimatedCostSummary } from "@/runtime/types";
@@ -28,11 +36,6 @@ function formatCompactTokens(tokens: number): string {
 	if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
 	if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
 	return String(tokens);
-}
-
-function formatSessionCostValue(costUsd: number | null, unpricedTokens: number, isLowerBound: boolean): string {
-	if (costUsd === null) return unpricedTokens > 0 ? "未定价" : "—";
-	return `${isLowerBound ? "≥" : ""}${formatEstimatedCostUsdCompact(costUsd)}`;
 }
 
 export function TaskEstimatedCostDetailPanel({
@@ -102,24 +105,20 @@ export function TaskEstimatedCostDetailPanel({
 		detailSummary.taskId === taskCardId &&
 		detailSummary.recentWindowMinutes === effectiveWindowMinutes;
 	// 工具栏按钮始终以实时批量快照为准（或在弹窗已打开且已拉到同窗口最新详情时取详情）。
-	const triggerSummary = isDetailFresh ? detailSummary : batchSummary;
 	const activeSummary = isDetailFresh ? detailSummary : batchSummary;
+	const activeUsage = activeSummary ? resolveTaskEstimatedCostTotalUsage(activeSummary) : null;
+	const activeSubagentUsage = activeSummary?.agentSpawnedSubagentUsage;
 	const showRecentWindow = windowPreference !== "off";
 	const isActiveSummaryWindowFresh = activeSummary?.recentWindowMinutes === effectiveWindowMinutes;
 	const windowLabel = formatTaskEstimatedCostWindowShortLabel(effectiveWindowMinutes);
-	const totalBoundPrefix = triggerSummary?.costBoundKind === "lower_bound_with_unpriced_usage" ? "≥" : "";
 	const triggerTotalText =
-		triggerSummary && triggerSummary.totalEstimatedCostUsd !== null
-			? `${totalBoundPrefix}${formatEstimatedCostUsdCompact(triggerSummary.totalEstimatedCostUsd)}`
-			: triggerSummary && triggerSummary.coverage.unpricedTokens > 0
-				? "未定价"
-				: "成本";
-	const triggerHasRecent =
-		showRecentWindow &&
-		triggerSummary != null &&
-		triggerSummary.recentWindowMinutes === effectiveWindowMinutes &&
-		triggerSummary.recentWindowEstimatedCostUsd !== null &&
-		triggerSummary.recentWindowEstimatedCostUsd > 0;
+		activeUsage && (activeUsage.totalEstimatedCostUsd !== null || activeUsage.unpricedTokens > 0)
+			? formatEstimatedCostValue(activeUsage.totalEstimatedCostUsd, activeUsage.unpricedTokens)
+			: "成本";
+	const triggerRecentText =
+		showRecentWindow && isActiveSummaryWindowFresh && activeUsage && hasRecentEstimatedCostActivity(activeUsage)
+			? formatEstimatedCostValue(activeUsage.recentWindowEstimatedCostUsd, activeUsage.recentWindowUnpricedTokens)
+			: null;
 
 	return (
 		<Popover.Root open={isOpen} onOpenChange={setIsOpen}>
@@ -132,9 +131,9 @@ export function TaskEstimatedCostDetailPanel({
 				>
 					<Coins size={14} className="shrink-0" />
 					<span className="max-[769px]:hidden">{triggerTotalText}</span>
-					{triggerHasRecent ? (
+					{triggerRecentText ? (
 						<span className="text-[11px] text-text-tertiary max-[769px]:hidden">
-							{windowLabel} {formatEstimatedCostUsdCompact(triggerSummary.recentWindowEstimatedCostUsd ?? 0)}
+							{windowLabel} {triggerRecentText}
 						</span>
 					) : null}
 				</button>
@@ -146,7 +145,7 @@ export function TaskEstimatedCostDetailPanel({
 					sideOffset={4}
 					data-mobile-focus-view-idle-collapse-suspension=""
 					data-task-estimated-cost-detail-popover=""
-					className="z-50 max-h-[var(--radix-popover-content-available-height)] w-96 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-border-bright bg-surface-1 p-3 text-xs text-text-primary shadow-lg"
+					className="z-50 max-h-[var(--radix-popover-content-available-height)] w-[28rem] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-border-bright bg-surface-1 p-3 text-xs text-text-primary shadow-lg"
 				>
 					<div className="space-y-3">
 						<div className="flex flex-wrap items-center justify-between gap-2">
@@ -180,7 +179,7 @@ export function TaskEstimatedCostDetailPanel({
 
 						{detailUnavailableReason ? (
 							<p className="text-text-secondary">{detailUnavailableReason}</p>
-						) : activeSummary ? (
+						) : activeSummary && activeUsage ? (
 							<>
 								<div
 									className={cn(
@@ -189,18 +188,32 @@ export function TaskEstimatedCostDetailPanel({
 									)}
 								>
 									<div>
-										<div className="text-[11px] text-text-tertiary">任务累计（直接管理会话）</div>
+										<div className="text-[11px] text-text-tertiary">
+											任务累计（{activeSubagentUsage ? "含子代理" : "仅直接管理会话"}）
+										</div>
 										<div className="mt-0.5 text-sm font-medium text-text-primary">
-											{formatSessionCostValue(
-												activeSummary.totalEstimatedCostUsd,
-												activeSummary.coverage.unpricedTokens,
-												activeSummary.costBoundKind === "lower_bound_with_unpriced_usage",
+											{formatEstimatedCostValue(
+												activeUsage.totalEstimatedCostUsd,
+												activeUsage.unpricedTokens,
 											)}
 										</div>
 										<div className="text-[11px] text-text-secondary">
-											{activeSummary.totalRequestCount} 次请求 ·{" "}
-											{formatCompactTokens(activeSummary.coverage.totalTokens)} tok
+											{activeUsage.totalRequestCount} 次请求 · {formatCompactTokens(activeUsage.totalTokens)}{" "}
+											tok
 										</div>
+										{activeSubagentUsage ? (
+											<div className="text-[11px] text-text-secondary">
+												直接会话{" "}
+												{formatEstimatedCostValue(
+													activeSummary.totalEstimatedCostUsd,
+													activeSummary.coverage.unpricedTokens,
+												)}{" "}
+												·{" "}
+												<span className="whitespace-nowrap">
+													子代理 {formatSubagentEstimatedCostValue(activeSubagentUsage, "total")}
+												</span>
+											</div>
+										) : null}
 									</div>
 									{showRecentWindow ? (
 										<div>
@@ -208,18 +221,28 @@ export function TaskEstimatedCostDetailPanel({
 											{isActiveSummaryWindowFresh ? (
 												<>
 													<div className="mt-0.5 text-sm font-medium text-text-primary">
-														{formatSessionCostValue(
-															activeSummary.recentWindowEstimatedCostUsd,
-															activeSummary.coverage.recentWindowUnpricedTokens,
-															activeSummary.coverage.recentWindowUnpricedTokens > 0 &&
-																activeSummary.recentWindowEstimatedCostUsd !== null &&
-																activeSummary.recentWindowEstimatedCostUsd > 0,
+														{formatEstimatedCostValue(
+															activeUsage.recentWindowEstimatedCostUsd,
+															activeUsage.recentWindowUnpricedTokens,
 														)}
 													</div>
 													<div className="text-[11px] text-text-secondary">
-														{activeSummary.recentWindowRequestCount} 次请求 ·{" "}
-														{formatCompactTokens(activeSummary.coverage.recentWindowTokens)} tok
+														{activeUsage.recentWindowRequestCount} 次请求 ·{" "}
+														{formatCompactTokens(activeUsage.recentWindowTokens)} tok
 													</div>
+													{activeSubagentUsage ? (
+														<div className="text-[11px] text-text-secondary">
+															直接会话{" "}
+															{formatEstimatedCostValue(
+																activeSummary.recentWindowEstimatedCostUsd,
+																activeSummary.coverage.recentWindowUnpricedTokens,
+															)}{" "}
+															·{" "}
+															<span className="whitespace-nowrap">
+																子代理 {formatSubagentEstimatedCostValue(activeSubagentUsage, "recent")}
+															</span>
+														</div>
+													) : null}
 												</>
 											) : (
 												<div className="mt-1 text-[11px] text-text-tertiary">
@@ -233,82 +256,135 @@ export function TaskEstimatedCostDetailPanel({
 								{activeSummary.sessions && activeSummary.sessions.length > 0 ? (
 									<div className="space-y-1">
 										<div className="text-[11px] text-text-tertiary">
-											按直接管理会话拆解（{activeSummary.sessions.length} 个）
+											按会话拆解（{activeSummary.sessions.length} 个）
+											{activeSubagentUsage &&
+											activeSummary.sessions.length > activeSummary.coverage.directManagedSessionCount
+												? "，含仅有子代理记录的会话"
+												: null}
 										</div>
-										<table className="w-full text-[11px] tabular-nums">
-											<thead>
-												<tr className="border-b border-border text-left text-text-tertiary">
-													<th className="py-1 pr-2 font-normal">会话</th>
-													<th className="py-1 pr-2 font-normal">Harness</th>
-													<th className={cn("py-1 font-normal text-right", showRecentWindow && "pr-2")}>
-														总计
-													</th>
-													{showRecentWindow ? (
-														<th className="py-1 text-right font-normal">近 {windowLabel}</th>
-													) : null}
-												</tr>
-											</thead>
-											<tbody>
-												{activeSummary.sessions.map((session) => (
-													<tr
-														key={session.conversationSessionId}
-														className="border-b border-border/50 last:border-b-0"
-													>
-														<td className="py-1 pr-2 text-text-primary">
-															{SESSION_ROLE_LABEL[session.role]}
-															<span className="ml-1 text-[10px] text-text-tertiary">
-																({session.totalRequestCount})
-															</span>
-														</td>
-														<td className="py-1 pr-2 text-text-secondary">{session.agentId}</td>
-														<td
+										<div className="overflow-x-auto">
+											<table className="w-full text-[11px] whitespace-nowrap tabular-nums">
+												<thead>
+													<tr className="border-b border-border text-left text-text-tertiary">
+														<th className="py-1 pr-2 font-normal">会话</th>
+														<th className="py-1 pr-2 font-normal">Harness</th>
+														<th
 															className={cn(
-																"py-1 text-right text-text-primary",
-																showRecentWindow && "pr-2",
+																"py-1 text-right font-normal",
+																(activeSubagentUsage || showRecentWindow) && "pr-2",
 															)}
 														>
-															{formatSessionCostValue(
-																session.totalEstimatedCostUsd,
-																session.unpricedTokens,
-																session.costBoundKind === "lower_bound_with_unpriced_usage",
-															)}
-														</td>
-														{showRecentWindow ? (
-															<td className="py-1 text-right text-text-secondary">
-																{formatSessionCostValue(
-																	session.recentWindowEstimatedCostUsd,
-																	session.recentWindowUnpricedTokens,
-																	session.recentWindowUnpricedTokens > 0 &&
-																		session.recentWindowEstimatedCostUsd !== null &&
-																		session.recentWindowEstimatedCostUsd > 0,
+															总计
+														</th>
+														{activeSubagentUsage ? (
+															<th
+																className={cn(
+																	"py-1 text-right font-normal",
+																	showRecentWindow && "pr-2",
 																)}
-															</td>
+															>
+																其中子代理
+															</th>
+														) : null}
+														{showRecentWindow ? (
+															<th className="py-1 text-right font-normal">近 {windowLabel}</th>
 														) : null}
 													</tr>
-												))}
-											</tbody>
-										</table>
+												</thead>
+												<tbody>
+													{activeSummary.sessions.map((session) => {
+														const subagentUsage = session.agentSpawnedSubagentUsage;
+														const usage = combineDirectAndSubagentEstimatedCostUsage(
+															session,
+															subagentUsage,
+														);
+														return (
+															<tr
+																key={session.conversationSessionId}
+																className="border-b border-border/50 last:border-b-0"
+															>
+																<td className="py-1 pr-2 text-text-primary">
+																	{SESSION_ROLE_LABEL[session.role]}
+																	<span className="ml-1 text-[10px] text-text-tertiary">
+																		({usage.totalRequestCount})
+																	</span>
+																</td>
+																<td className="py-1 pr-2 text-text-secondary">
+																	<span className="inline-flex items-center gap-1.5">
+																		<AgentBrandIcon agentId={session.agentId} size={12} />
+																		<span>{resolveAgentDisplayName(session.agentId)}</span>
+																	</span>
+																</td>
+																<td
+																	className={cn(
+																		"py-1 text-right text-text-primary",
+																		(activeSubagentUsage || showRecentWindow) && "pr-2",
+																	)}
+																>
+																	{formatEstimatedCostValue(
+																		usage.totalEstimatedCostUsd,
+																		usage.unpricedTokens,
+																	)}
+																</td>
+																{activeSubagentUsage ? (
+																	<td
+																		className={cn(
+																			"py-1 text-right text-text-secondary",
+																			showRecentWindow && "pr-2",
+																		)}
+																	>
+																		{subagentUsage
+																			? formatSubagentEstimatedCostValue(subagentUsage, "total")
+																			: "—"}
+																	</td>
+																) : null}
+																{showRecentWindow ? (
+																	<td className="py-1 text-right text-text-secondary">
+																		{formatEstimatedCostValue(
+																			usage.recentWindowEstimatedCostUsd,
+																			usage.recentWindowUnpricedTokens,
+																		)}
+																	</td>
+																) : null}
+															</tr>
+														);
+													})}
+												</tbody>
+											</table>
+										</div>
 									</div>
 								) : isLoadingDetail ? (
 									<p className="text-[11px] text-text-tertiary">正在加载会话明细…</p>
 								) : null}
 
 								<div className="space-y-1 border-t border-border pt-2 text-[11px] text-text-tertiary">
-									{activeSummary.lastUsageObservedAtEpochMs !== null ? (
-										<p>最近计费请求：{new Date(activeSummary.lastUsageObservedAtEpochMs).toLocaleString()}</p>
+									{activeUsage.lastUsageObservedAtEpochMs !== null ? (
+										<p>最近计费请求：{new Date(activeUsage.lastUsageObservedAtEpochMs).toLocaleString()}</p>
 									) : null}
 									<p>
 										覆盖 {activeSummary.coverage.coveredSessionCount}/
-										{activeSummary.coverage.directManagedSessionCount} 个直接管理会话（不含 Agent
-										自发子代理）。
+										{activeSummary.coverage.directManagedSessionCount} 个直接管理会话。
+										{activeSubagentUsage
+											? `费用含子代理，仅统计 ${SUBAGENT_COST_COLLECTED_HARNESS_LABEL}；其他 harness 的子代理未采集。`
+											: "对端版本未提供子代理费用，以上仅为直接管理会话。"}
 									</p>
-									{activeSummary.coverage.unpricedModelIds.length > 0 ? (
-										<p className="text-status-gold">
-											未定价模型（显示费用为下界）：{activeSummary.coverage.unpricedModelIds.join("、")}
+									{activeUsage.unpricedModelIds.length > 0 ? (
+										<p className="flex items-start gap-1 text-status-gold">
+											<Cpu size={12} className="mt-0.5 shrink-0" aria-hidden="true" />
+											<span>未定价模型（显示费用为下界）：{activeUsage.unpricedModelIds.join("、")}</span>
 										</p>
 									) : null}
 									{activeSummary.coverage.unsupportedAgentIds.length > 0 ? (
-										<p>暂不支持逐请求计费：{activeSummary.coverage.unsupportedAgentIds.join("、")}</p>
+										<p className="flex flex-wrap items-center gap-1">
+											<span>暂不支持逐请求计费：</span>
+											{activeSummary.coverage.unsupportedAgentIds.map((agentId, index) => (
+												<span key={agentId} className="inline-flex items-center gap-1">
+													{index > 0 ? <span>、</span> : null}
+													<AgentBrandIcon agentId={agentId} size={12} muted />
+													<span>{resolveAgentDisplayName(agentId)}</span>
+												</span>
+											))}
+										</p>
 									) : null}
 									{activeSummary.coverage.missingTranscriptSessionCount > 0 ? (
 										<p className="text-status-orange">
@@ -334,7 +410,7 @@ export function TaskEstimatedCostDetailPanel({
 							</>
 						) : (
 							<p className="text-text-secondary">
-								{isLoadingDetail ? "正在读取估算成本…" : "该任务尚无可核验的直接管理会话模型计费记录。"}
+								{isLoadingDetail ? "正在读取估算成本…" : "该任务尚无可核验的模型计费记录。"}
 							</p>
 						)}
 					</div>

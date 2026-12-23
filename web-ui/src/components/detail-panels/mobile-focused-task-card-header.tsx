@@ -79,9 +79,9 @@ export function MobileFocusedTaskCardHeader({
 					<span className="min-w-0 flex-1 truncate text-text-primary">
 						{isExpanded ? "任务信息" : cardBusinessProps.card.title}
 					</span>
-					<span className="hidden min-[480px]:inline-flex shrink-0 items-center gap-1">
+					<span className="inline-flex shrink-0 items-center gap-1" title={stageDisplayName}>
 						<ColumnIndicator columnId={cardBusinessProps.columnId} size={12} />
-						{stageDisplayName}
+						<span className="hidden min-[480px]:inline">{stageDisplayName}</span>
 					</span>
 					{isExpanded ? (
 						<ChevronUp size={16} className="shrink-0" />

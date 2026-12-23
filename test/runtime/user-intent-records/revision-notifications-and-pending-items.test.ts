@@ -79,6 +79,9 @@ it("同一张卡的同一次变更只建一条通知；正文带唯一标记、�
 	expect(message).toContain("这是程序发的通知，不是用户亲手输入。");
 	expect(message).toContain("D-ab2c@1 已被 D-ab2c@2 取代");
 	expect(message).toContain("--answering D-ab2c@2");
+	expect(message).toContain("已有代码不用改就答 not_affected");
+	expect(message).toContain("要改代码才答 adapted，先答复，再提交修正");
+	expect(message).toContain("没有新提交就不能推送、交回和部署");
 });
 
 it("发送命令返回成功不算通知到：只有在对方会话里读到标记才算", () => {

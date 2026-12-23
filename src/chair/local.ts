@@ -637,7 +637,7 @@ export class LocalControl implements LocalPort {
 					rootDirectory: root,
 					taskId: t.taskId,
 					commandKind: kind,
-					resolveTaskCreatedAt: async () => t.taskCreatedAt,
+					resolveTask: async () => ({ createdAt: t.taskCreatedAt }),
 					now: this.storage.now,
 				},
 				this.budgetMs,

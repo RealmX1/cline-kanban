@@ -2,8 +2,9 @@
 // 这些原因在 summary 上都是单槽、toast 几秒就消失；档案把每一次都留下来（见 src/task-incident-event-archive/）。
 // 只读：不提供任何会改变任务状态的操作；Done 卡的只读工作台同样可用。
 
-import { RotateCw, TriangleAlert } from "lucide-react";
+import { Info, OctagonAlert, RotateCw, TriangleAlert } from "lucide-react";
 import { type ReactElement, useEffect, useState } from "react";
+import { AgentBrandIcon, resolveAgentDisplayName } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-is-mobile";
@@ -36,6 +37,16 @@ const TASK_INCIDENT_SEVERITY_TONE_CLASS: Readonly<Record<RuntimeTaskIncidentEven
 	info: "bg-surface-2 text-text-secondary",
 };
 
+function TaskIncidentSeverityIcon({ severity }: { severity: RuntimeTaskIncidentEventSeverity }): ReactElement {
+	if (severity === "error") {
+		return <OctagonAlert size={11} className="shrink-0" aria-hidden="true" />;
+	}
+	if (severity === "warning") {
+		return <TriangleAlert size={11} className="shrink-0" aria-hidden="true" />;
+	}
+	return <Info size={11} className="shrink-0" aria-hidden="true" />;
+}
+
 function TaskIncidentHistoryEntryRow({
 	entry,
 	selected,
@@ -54,14 +65,23 @@ function TaskIncidentHistoryEntryRow({
 			className="data-selected:border-accent space-y-1 rounded-md border border-border bg-surface-1 px-2.5 py-2 text-xs"
 		>
 			<header className="flex flex-wrap items-center gap-1.5 text-[11px]">
-				<span className={`rounded px-1.5 py-0.5 font-medium ${TASK_INCIDENT_SEVERITY_TONE_CLASS[entry.severity]}`}>
+				<span
+					className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium ${TASK_INCIDENT_SEVERITY_TONE_CLASS[entry.severity]}`}
+				>
+					<TaskIncidentSeverityIcon severity={entry.severity} />
 					{TASK_INCIDENT_KIND_LABEL[entry.kind] ?? entry.kind}
 				</span>
 				{entry.code ? <span className="text-text-secondary">{entry.code}</span> : null}
 				<time className="text-text-tertiary" dateTime={new Date(entry.occurredAt).toISOString()}>
 					{new Date(entry.occurredAt).toLocaleString()}
 				</time>
-				{entry.agentId ? <span className="text-text-tertiary">· {entry.agentId}</span> : null}
+				{entry.agentId ? (
+					<span className="inline-flex items-center gap-1 text-text-tertiary">
+						<span>·</span>
+						<AgentBrandIcon agentId={entry.agentId} size={12} />
+						<span>{resolveAgentDisplayName(entry.agentId)}</span>
+					</span>
+				) : null}
 				{entry.conversationSessionId && entry.conversationSessionId !== entry.taskId ? (
 					<span className="text-text-tertiary">· 侧会话 {entry.conversationSessionId}</span>
 				) : null}

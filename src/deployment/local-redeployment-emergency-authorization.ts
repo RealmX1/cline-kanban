@@ -52,6 +52,28 @@ export async function readEmergencyConsumption(request: LocalRedeploymentRequest
 	}
 }
 
+export async function readLocalBrowserDeploymentGrant(request: LocalRedeploymentRequest, reference: string) {
+	const root = await realpath(getRuntimeHomePath());
+	const instance = await readPersistentKanbanInstanceIdentityIfAlreadyCreated();
+	if (!instance || (await realpath(request.runtimeIdentity.runtimeHomeDirectoryPath)) !== root)
+		throw new Error("紧急发布设备身份不符");
+	const index = await loadUtteranceIndex(createRecordsStorage(resolveUserIntentRecordsRootDirectory()));
+	const message = index.utterances.find((item) => item.utteranceId === reference);
+	if (
+		index.unreadableLineCount ||
+		!message ||
+		message.agent !== "browser" ||
+		message.channel !== "kanban_page_message" ||
+		message.device !== instance.persistentKanbanInstanceId ||
+		!message.utteredAt ||
+		!Number.isFinite(Date.parse(message.utteredAt)) ||
+		Date.parse(message.utteredAt) > Date.now()
+	)
+		throw new Error("未找到本机有效的一次性人工紧急发布授权，或原话已撤销");
+
+	return { root, message };
+}
+
 /** 原话须为本机已验证浏览器提交的完整授权，不能用自动部署引文或截取的条件句替代。 */
 export async function verifyEmergencyDeploymentAuthorization(
 	request: LocalRedeploymentRequest,
@@ -60,23 +82,7 @@ export async function verifyEmergencyDeploymentAuthorization(
 	try {
 		const reference = request.emergencyAuthorizationUtteranceId;
 		if (!reference) return;
-		const root = await realpath(getRuntimeHomePath());
-		const instance = await readPersistentKanbanInstanceIdentityIfAlreadyCreated();
-		if (!instance || (await realpath(request.runtimeIdentity.runtimeHomeDirectoryPath)) !== root)
-			throw new Error("紧急发布设备身份不符");
-		const index = await loadUtteranceIndex(createRecordsStorage(resolveUserIntentRecordsRootDirectory()));
-		const message = index.utterances.find((item) => item.utteranceId === reference);
-		if (
-			index.unreadableLineCount ||
-			!message ||
-			message.agent !== "browser" ||
-			message.channel !== "kanban_page_message" ||
-			message.device !== instance.persistentKanbanInstanceId ||
-			!message.utteredAt ||
-			!Number.isFinite(Date.parse(message.utteredAt)) ||
-			Date.parse(message.utteredAt) > Date.now()
-		)
-			throw new Error("未找到本机有效的一次性人工紧急发布授权，或原话已撤销");
+		const { root, message } = await readLocalBrowserDeploymentGrant(request, reference);
 		const grant = permission.parse(JSON.parse(message.text));
 		if (
 			grant.instanceId !== message.device ||

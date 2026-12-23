@@ -1,3 +1,4 @@
+import { runtimeTaskSessionSummarySchema } from "@runtime-contract";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -96,6 +97,45 @@ afterEach(() => {
 		previousActEnvironment;
 });
 
+it("普通任务卡只显示本卡主会话可靠的上下文", () => {
+	const render = (taskId: string) =>
+		act(() =>
+			root.render(
+				<TaskCardBody
+					renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
+					card={createCard()}
+					columnId="in_progress"
+					sessionSummary={runtimeTaskSessionSummarySchema.parse({
+						taskId,
+						agentId: "claude",
+						turnOwner: "agent",
+						liveness: "live",
+						userTurnKind: null,
+						workspacePath: null,
+						pid: 1,
+						startedAt: NOW - 1000,
+						updatedAt: NOW,
+						lastOutputAt: NOW,
+						reviewReason: null,
+						exitCode: null,
+						lastHookAt: null,
+						latestHookActivity: null,
+						contextUsage: {
+							usedTokens: 375456,
+							windowTokens: null,
+							observedAtMs: NOW,
+							source: "last_input",
+							recovery: "lossy",
+						},
+					})}
+				/>,
+			),
+		);
+	render("task-1");
+	expect(container.querySelector("[data-task-context-usage]")?.textContent).toBe("Context ≈375k");
+	render("task-2");
+	expect(container.querySelector("[data-task-context-usage]")).toBeNull();
+});
 describe("卡片头部资源占用药丸", () => {
 	it("没有归因到进程时不显示", () => {
 		expect(resourceUsagePill(renderCard())).toBeNull();

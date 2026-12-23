@@ -14,6 +14,7 @@ import {
 	X,
 } from "lucide-react";
 import {
+	countDailyWorkProgressContributingDevices,
 	DailyWorkProgressTokenUsageSection,
 	formatDailyWorkProgressTokenPriceNote,
 } from "@/components/daily-work-progress-token-usage";
@@ -124,6 +125,20 @@ export function DailyWorkProgressSummaryButton({ progress }: { progress: DailyWo
 			"单项目")
 		: "全部项目";
 	const readyTokenSummary = progress.tokenUsage.summary?.status === "ready" ? progress.tokenUsage.summary : null;
+	const peerAggregation = readyTokenSummary?.peerAggregation;
+	const contributingDeviceCount = peerAggregation ? countDailyWorkProgressContributingDevices(peerAggregation) : 0;
+	const tokenScopeNote =
+		peerAggregation && peerAggregation.peers.length > 0
+			? peerAggregation.scope === "all_devices"
+				? contributingDeviceCount > 1
+					? `（含 ${contributingDeviceCount} 台设备汇总）`
+					: peerAggregation.localStatus === undefined || peerAggregation.localStatus === "ready"
+						? "（当前仅本机有数据）"
+						: "（当前仅 1 台远端设备有数据）"
+				: peerAggregation.scope === "local_only"
+					? "（仅本机）"
+					: ""
+			: "";
 	return (
 		<button
 			type="button"
@@ -132,7 +147,7 @@ export function DailyWorkProgressSummaryButton({ progress }: { progress: DailyWo
 			aria-expanded={progress.isExpanded}
 			aria-controls="daily-work-progress-expanded-region"
 			data-verification-anchor="daily-work-progress-summary"
-			title={`${scope} · 本工作日（${formatDailyWorkProgressMinuteOfDay(progress.workDayStartMinuteOfDay)} 切日）Token 用量与实际进入各阶段的任务数，同一任务每阶段只计一次`}
+			title={`${scope} · 本工作日（${formatDailyWorkProgressMinuteOfDay(progress.workDayStartMinuteOfDay)} 切日）Token 用量${tokenScopeNote}与实际进入各阶段的任务数，同一任务每阶段只计一次`}
 			className={cn(
 				"inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-text-secondary hover:bg-surface-3 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent",
 				progress.isExpanded && "bg-surface-3 text-text-primary",
@@ -488,6 +503,13 @@ export function DailyWorkProgressExpandedRegion({
 										{formatDailyWorkProgressTokenPriceNote(readyTokenSummary.priceSnapshot.asOfDate)}
 										。只统计看板任务的主会话与侧会话（含 Claude / Antigravity / Kimi 子代理），不含 Kanban
 										后台维护作业。
+										{readyTokenSummary.peerAggregation &&
+										readyTokenSummary.peerAggregation.scope === "all_devices" &&
+										readyTokenSummary.peerAggregation.peers.length > 0
+											? countDailyWorkProgressContributingDevices(readyTokenSummary.peerAggregation) > 1
+												? "当前 Token 用量已汇总本机与在线/缓存的已配对设备，右侧任务流转与人工 prompt 仍统计本机。"
+												: "当前已开启跨机 Token 汇总（其余设备暂未计入），右侧任务流转与人工 prompt 仍统计本机。"
+											: ""}
 									</p>
 								) : null}
 								{summary.coverage.status !== "complete" ? (

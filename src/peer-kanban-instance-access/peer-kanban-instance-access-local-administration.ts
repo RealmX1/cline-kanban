@@ -319,6 +319,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		owningPeerProtocolVersion: local.peerProtocolVersion,
 		owningKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
 		supportsTaskVisualizationRead: true,
+		supportsTaskEvidenceSearch: true,
 		grantId: bound.grant.grantId,
 		supportsTaskTopics: true,
 		supportsDeviceAccountUsage: true,

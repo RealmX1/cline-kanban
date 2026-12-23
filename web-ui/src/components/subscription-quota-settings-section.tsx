@@ -1,9 +1,12 @@
 import * as RadixSwitch from "@radix-ui/react-switch";
-import { Bell, Eye, EyeOff, Gauge, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { Bell, Eye, EyeOff, Gauge, Radio, RefreshCw, Send, ShieldCheck, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
+import { getNotificationChannelVisual } from "@/components/ui/external-service-brand-icons";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Tooltip } from "@/components/ui/tooltip";
 import {
 	deleteSubscriptionQuotaNotificationChannel,
 	fetchGatedSubscriptionQuotaForecast,
@@ -345,14 +348,24 @@ export function SubscriptionQuotaSettingsSection({ open, disabled }: { open: boo
 										className="rounded border border-border bg-surface-1 p-2.5 space-y-1.5"
 									>
 										<div className="flex flex-wrap items-center justify-between gap-2">
-											<span className="font-medium text-text-primary">
-												{PROVIDER_LABELS[account.providerId]} · 账号{" "}
-												{account.accountFingerprint.slice(0, 8)}
-												{account.planTierLabel ? `（${account.planTierLabel}）` : ""}
+											<span className="inline-flex items-center gap-1.5 font-medium text-text-primary">
+												<AgentBrandIcon agentId={account.providerId} size={13} />
+												<span>
+													{PROVIDER_LABELS[account.providerId]} · 账号{" "}
+													{account.accountFingerprint.slice(0, 8)}
+													{account.planTierLabel ? `（${account.planTierLabel}）` : ""}
+												</span>
 											</span>
-											<span className="text-[11px] text-text-secondary">
-												{account.isLocalPollerLeader ? "Leader 轮询" : "Follower 只读"} · 实例{" "}
-												{account.samplingInstanceId}
+											<span className="inline-flex items-center gap-1 text-[11px] text-text-secondary">
+												{account.isLocalPollerLeader ? (
+													<Radio size={11} className="shrink-0 text-status-green" aria-hidden="true" />
+												) : (
+													<Eye size={11} className="shrink-0" aria-hidden="true" />
+												)}
+												<span>
+													{account.isLocalPollerLeader ? "Leader 轮询" : "Follower 只读"} · 实例{" "}
+													{account.samplingInstanceId}
+												</span>
 											</span>
 										</div>
 										{account.pools.map((pool) => (
@@ -413,39 +426,49 @@ export function SubscriptionQuotaSettingsSection({ open, disabled }: { open: boo
 
 					{channels.length > 0 ? (
 						<div className="space-y-1.5">
-							{channels.map((channel) => (
-								<div
-									key={channel.id}
-									className="flex items-center justify-between gap-2 rounded border border-border bg-surface-1 px-2.5 py-1.5 text-xs"
-								>
-									<div className="min-w-0">
-										<div className="truncate font-medium text-text-primary">{channel.name}</div>
-										<div className="truncate text-[11px] text-text-secondary">
-											{channel.kind} · {channel.redactedWebhookUrl}
-											{channel.lastError ? ` · 上次失败：${channel.lastError}` : ""}
+							{channels.map((channel) => {
+								const channelVisual = getNotificationChannelVisual(channel.kind);
+								const ChannelIcon = channelVisual.Icon;
+								return (
+									<div
+										key={channel.id}
+										className="flex items-center justify-between gap-2 rounded border border-border bg-surface-1 px-2.5 py-1.5 text-xs"
+									>
+										<div className="flex min-w-0 items-center gap-2">
+											<ChannelIcon size={14} className={cn("shrink-0", channelVisual.className)} />
+											<div className="min-w-0">
+												<div className="truncate font-medium text-text-primary">{channel.name}</div>
+												<div className="truncate text-[11px] text-text-secondary">
+													{channelVisual.label} · {channel.redactedWebhookUrl}
+													{channel.lastError ? ` · 上次失败：${channel.lastError}` : ""}
+												</div>
+											</div>
+										</div>
+										<div className="flex items-center gap-1 shrink-0">
+											<Tooltip content={`发送测试通知（${channel.name}）`}>
+												<Button
+													variant="ghost"
+													size="sm"
+													icon={<Send size={13} />}
+													onClick={() => void handleTestChannel(channel.id, channel.name)}
+													disabled={disabled}
+													aria-label={`测试通知通道 ${channel.name}`}
+												/>
+											</Tooltip>
+											<Tooltip content={`删除通知通道 ${channel.name}`}>
+												<Button
+													variant="ghost"
+													size="sm"
+													icon={<Trash2 size={13} />}
+													onClick={() => void handleDeleteChannel(channel.id, channel.name)}
+													disabled={disabled}
+													aria-label={`删除通知通道 ${channel.name}`}
+												/>
+											</Tooltip>
 										</div>
 									</div>
-									<div className="flex items-center gap-1 shrink-0">
-										<Button
-											variant="ghost"
-											size="sm"
-											onClick={() => void handleTestChannel(channel.id, channel.name)}
-											disabled={disabled}
-											aria-label={`测试通知通道 ${channel.name}`}
-										>
-											测试
-										</Button>
-										<Button
-											variant="ghost"
-											size="sm"
-											icon={<Trash2 size={13} />}
-											onClick={() => void handleDeleteChannel(channel.id, channel.name)}
-											disabled={disabled}
-											aria-label={`删除通知通道 ${channel.name}`}
-										/>
-									</div>
-								</div>
-							))}
+								);
+							})}
 						</div>
 					) : (
 						<p className="text-xs text-text-secondary m-0">尚未配置外部聊天 Webhook 通道。</p>

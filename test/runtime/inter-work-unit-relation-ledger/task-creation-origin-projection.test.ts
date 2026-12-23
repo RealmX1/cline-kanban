@@ -10,6 +10,7 @@ import {
 import { qualifyBareWorkspaceIdsFromOwningKanbanInstance } from "../../../src/core/peer-kanban-instance-workspace-id-json-rewriting";
 import {
 	buildTaskCreationOriginSnapshotForClaimImportFromDirectSourceKanbanInstanceRead,
+	classifyTaskCreationSource,
 	liftPeerQualifiedKanbanBoardCardReferenceIntoOtherKanbanInstanceReference,
 	mapKanbanActorToTaskCreator,
 	PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND,
@@ -28,6 +29,7 @@ import {
 	findKanbanBoardCardIdentityForTaskCreationOrigin,
 } from "../../../src/inter-work-unit-relation-ledger/task-creation-origin-projection";
 import { renderWorkUnitRelationNeighborhoodSummaryText } from "../../../src/inter-work-unit-relation-ledger/work-unit-relation-neighborhood-summary-text-rendering";
+import { createWorkUnitRelationReadApi } from "../../../src/trpc/work-unit-relation-read-api";
 
 const LOCAL_INSTANCE = { persistentKanbanInstanceId: "aaaaaaaaaaaa", displayName: "ws-a" };
 const PEER_INSTANCE_ID = "bbbbbbbbbbbb";
@@ -214,6 +216,102 @@ describe("行动者 → 创建者类别", () => {
 });
 
 describe("任务创始来源的推导", () => {
+	it("按项目和代次批量读取创建来源，只读一次投影并兼容旧版手动筛选", async () => {
+		const ledger = new SyntheticLedger();
+		const human = { kanbanActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce" };
+		ledger.cardCreated(card("a", "manual"), human);
+		ledger.cardCreated(card("a", "agent"), actedByCard(card("a", "manual")));
+		ledger.cardCreated(card("b", "agent"), human);
+		ledger.cardCreated(card("a", "auto"));
+		ledger.cardCreated(card("a", "browser"), {
+			kanbanActorKind: "kanban_web_ui_client_side_automation_with_verified_page_load_nonce",
+			boardMutationInitiator: "x",
+		});
+		ledger.cardCreated(card("a", "standalone"), {
+			kanbanActorKind: "kanban_unmanaged_standalone_agent_conversation_session_work_unit",
+			actingStandaloneAgentConversationSession: {},
+		});
+		ledger.cardCreated(card("a", "sidebar"), {
+			kanbanActorKind: "kanban_home_sidebar_agent_session_not_a_work_unit",
+			homeSidebarAgentSessionId: "home",
+		});
+		ledger.cardCreated(card("a", "cli"), {
+			kanbanActorKind: "kanban_cli_invocation_without_task_or_session_environment",
+		});
+		ledger.cardCreated(card("a", "peer"), {
+			kanbanActorKind: "kanban_peer_instance_forwarded_actor",
+			originPersistentKanbanInstanceId: PEER_INSTANCE_ID,
+			originKanbanInstanceDisplayName: "ws-b",
+			peerKanbanInstanceAccessGrantId: "grant-1",
+			actorAsResolvedByOriginKanbanInstance: human,
+		});
+		ledger.cardCreated(card("a", "claim"), human, {
+			payload: { taskMutationIntentKind: "peer_instance_task_claimed" },
+		});
+		ledger.append({
+			eventFamily: "fact_observed_by_kanban_runtime_event",
+			eventKind: "board_state_baseline_observed_at_live_task_mutation_capture_activation",
+			subjectWorkspaceId: "a",
+			eventPayload: { baselineTaskCards: [{ kanbanBoardCard: card("a", "old"), boardColumnId: "backlog" }] },
+		});
+		ledger.cardCreated(card("b", "moved"), human);
+		ledger.append({
+			eventKind: "task_card_project_transfer_completed",
+			subjectWorkspaceId: "b",
+			subjectTaskId: "moved",
+			eventPayload: { subjectKanbanBoardCard: card("b", "moved"), targetWorkspaceId: "a" },
+		});
+		let reads = 0;
+		const api = createWorkUnitRelationReadApi({
+			readRecordedInterWorkUnitRelationProjection: async (read) => {
+				reads++;
+				return read({
+					projectionState: ledger.project(),
+					readRetainedTaskCardFieldValuesBySha256: async () => new Map(),
+					findRetainedTaskCardFieldKeywordMatchesBySha256: async () => new Map(),
+				});
+			},
+			getWorkspacePathById: () => null,
+			readLatestNotificationSummaryTextOfTaskCard: async () => null,
+		});
+		expect(
+			await api.getTaskCreatorCategories(
+				{ workspaceId: "a", workspacePath: "/repos/a" },
+				{
+					includeSources: true,
+					tasks: [
+						{ taskId: "manual", createdAt: 1000 },
+						{ taskId: "agent", createdAt: 1000 },
+						{ taskId: "auto", createdAt: 1000 },
+						{ taskId: "manual", createdAt: 999 },
+						{ taskId: "peer", createdAt: 1000 },
+						{ taskId: "claim", createdAt: 1000 },
+						...["browser", "standalone", "sidebar", "cli", "old", "moved"].map((taskId) => ({
+							taskId,
+							createdAt: 1000,
+						})),
+					],
+				},
+			),
+		).toEqual({
+			matches: [true, false, false, null, true, null, false, false, false, false, false, true],
+			sources: [
+				"manual",
+				"task_agent",
+				"system",
+				null,
+				"manual",
+				null,
+				"browser_automation",
+				"standalone_agent",
+				"sidebar_agent",
+				"unknown",
+				"unknown",
+				"manual",
+			],
+		});
+		expect(reads).toBe(1);
+	});
 	it("界面手势建卡：人工、本机，没有派生来源", () => {
 		const ledger = new SyntheticLedger();
 		ledger.cardCreated(CHILD, { kanbanActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce" });
@@ -678,6 +776,7 @@ describe("跨实例建卡的创始来源", () => {
 			forwardedActor({ kanbanActorKind: "kanban_board_card_work_unit", actingKanbanBoardCardWorkUnit: actingCard }),
 		);
 		expect(listRecordedInterWorkUnitRelationsTouchingWorkUnit(ledger.project(), CHILD)).toEqual([]);
+		expect(classifyTaskCreationSource(ledger.originOf(CHILD).creator)).toBe("unknown");
 		expect(ledger.originOf(CHILD)).toMatchObject({
 			creator: {
 				creatorCategory: "undeterminable",
@@ -791,6 +890,7 @@ describe("跨实例建卡的创始来源", () => {
 			},
 		});
 		const origin = ledger.originOf(CHILD);
+		expect(classifyTaskCreationSource(origin.creator)).toBe("task_agent");
 		expect(origin).toMatchObject({
 			creationOriginSource: "imported_from_source_kanban_instance_at_claim",
 			subjectKanbanBoardCard: CHILD,

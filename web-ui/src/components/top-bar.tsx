@@ -1,4 +1,5 @@
 import {
+	AlertTriangle,
 	ArrowDown,
 	ArrowLeft,
 	ArrowUp,
@@ -8,10 +9,12 @@ import {
 	Command,
 	GitBranch,
 	GitCompareArrows,
+	Info,
 	Layers,
 	Lightbulb,
 	Menu,
 	Settings,
+	Sparkles,
 	Terminal,
 } from "lucide-react";
 import { Fragment, useState } from "react";
@@ -393,16 +396,18 @@ export function TopBar({
 
 			{/* Workspace path */}
 			{onToggleTaskLookupWorkbench ? (
-				<Button
-					aria-pressed={isTaskLookupWorkbenchOpen}
-					aria-label="切换 AI 查卡工作台"
-					data-verification-anchor={topBarTaskLookupWorkbenchTriggerAnchorKey()}
-					onClick={onToggleTaskLookupWorkbench}
-					size="sm"
-					className="min-h-11 shrink-0 md:min-h-7"
-				>
-					{isTaskLookupWorkbenchOpen ? "返回工作区" : "AI 查卡"}
-				</Button>
+				<Tooltip side="bottom" content={isTaskLookupWorkbenchOpen ? "返回工作区" : "AI 查卡"}>
+					<Button
+						variant={isTaskLookupWorkbenchOpen ? "primary" : "ghost"}
+						aria-pressed={isTaskLookupWorkbenchOpen}
+						aria-label="切换 AI 查卡工作台"
+						data-verification-anchor={topBarTaskLookupWorkbenchTriggerAnchorKey()}
+						onClick={onToggleTaskLookupWorkbench}
+						size="sm"
+						icon={isTaskLookupWorkbenchOpen ? <ArrowLeft size={15} /> : <Sparkles size={15} />}
+						className={cn("shrink-0", isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
+					/>
+				</Tooltip>
 			) : null}
 			{/* Desktop-only: open-workspace button, hints, git status */}
 			{!isMobile ? (
@@ -421,8 +426,9 @@ export function TopBar({
 						</div>
 					) : null}
 					{!hideProjectDependentActions && workspaceHint ? (
-						<span className="kb-navbar-tag inline-flex items-center rounded border border-border bg-surface-2 px-1.5 py-0.5 text-xs text-text-secondary">
-							{workspaceHint}
+						<span className="kb-navbar-tag inline-flex items-center gap-1 rounded border border-border bg-surface-2 px-1.5 py-0.5 text-xs text-text-secondary">
+							<Info size={12} className="shrink-0" aria-hidden="true" />
+							<span>{workspaceHint}</span>
 						</span>
 					) : null}
 					{!hideProjectDependentActions && runtimeHint ? (
@@ -430,13 +436,15 @@ export function TopBar({
 							<button
 								type="button"
 								onClick={() => onOpenSettings()}
-								className="kb-navbar-tag inline-flex items-center rounded border border-status-orange/30 bg-status-orange/10 px-1.5 py-0.5 text-xs text-status-orange transition-colors hover:bg-status-orange/15 focus:outline-none focus:ring-2 focus:ring-border-focus focus:ring-offset-0"
+								className="kb-navbar-tag inline-flex items-center gap-1 rounded border border-status-orange/30 bg-status-orange/10 px-1.5 py-0.5 text-xs text-status-orange transition-colors hover:bg-status-orange/15 focus:outline-none focus:ring-2 focus:ring-border-focus focus:ring-offset-0"
 							>
-								{runtimeHint}
+								<AlertTriangle size={12} className="shrink-0" aria-hidden="true" />
+								<span>{runtimeHint}</span>
 							</button>
 						) : (
-							<span className="kb-navbar-tag inline-flex items-center rounded border border-status-orange/30 bg-status-orange/10 px-1.5 py-0.5 text-xs text-status-orange">
-								{runtimeHint}
+							<span className="kb-navbar-tag inline-flex items-center gap-1 rounded border border-status-orange/30 bg-status-orange/10 px-1.5 py-0.5 text-xs text-status-orange">
+								<AlertTriangle size={12} className="shrink-0" aria-hidden="true" />
+								<span>{runtimeHint}</span>
 							</span>
 						)
 					) : null}

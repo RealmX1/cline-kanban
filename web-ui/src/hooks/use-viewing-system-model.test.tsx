@@ -1,3 +1,4 @@
+import { TASK_CREATION_SOURCES, type TaskCreationSource } from "@runtime-task-creation-origin-contract";
 import { findViewingSystemSection, type ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -29,6 +30,17 @@ const loadTopics = vi.hoisted(() => vi.fn());
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({ taskTopics: { snapshot: { query: loadTopics } } }),
 }));
+const fetchSources = vi.hoisted(() =>
+	vi.fn<
+		(
+			id: string,
+			tasks: { taskId: string; createdAt: number }[],
+			signal: AbortSignal,
+		) => Promise<(TaskCreationSource | "legacy_non_manual" | null)[]>
+	>(),
+);
+vi.mock("@/runtime/task-creation-origin-query", () => ({ fetchTaskCreationSources: fetchSources }));
+
 const NOW_MS = Date.now();
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -117,6 +129,7 @@ describe("useViewingSystemModel", () => {
 		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 		window.localStorage.clear();
 		window.sessionStorage.clear();
+		fetchSources.mockReset();
 		fetchExtendedActivityHorizonEntries.mockReset();
 		fetchExtendedActivityHorizonEntries.mockResolvedValue({ activityHorizonMs: null, projects: [] });
 		selectedScope = "board_scope_all_projects";
@@ -136,6 +149,294 @@ describe("useViewingSystemModel", () => {
 		vi.unstubAllGlobals();
 	});
 
+	it("来源多选取并集并复用查询，刷新保持选择，重新勾全后免查", async () => {
+		fetchSources.mockImplementation(async (id) =>
+			id === "project-a" ? ["manual", "system"] : ["sidebar_agent", "unknown"],
+		);
+		await render();
+		expect(model.creationFilter).toBe("all");
+		act(() => model.setGroupingMode("task_stage_grouping"));
+		await act(async () => model.setCreationFilter(["sidebar_agent", "manual"]));
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-review", "project-b:b-running"]);
+		expect(model.liveRunningTaskSummary.totalCount).toBe(1);
+		expect(model.filteredAwaitingUserTaskCount).toBe(1);
+		act(() => model.setCreationFilter(["unknown", "system"]));
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-backlog", "project-b:b-validation"]);
+		expect(model.liveRunningTaskSummary.totalCount).toBe(0);
+		expect(fetchSources).toHaveBeenCalledTimes(2);
+		act(() => root.unmount());
+		root = createRoot(document.createElement("div"));
+		await render();
+		expect(model.creationFilter).toEqual(["system", "unknown"]);
+		expect(allMainTaskIds(model)).toHaveLength(2);
+		act(() => model.setCreationFilter(TASK_CREATION_SOURCES));
+		expect(model.creationFilter).toBe("all");
+		expect(allMainTaskIds(model)).toHaveLength(4);
+		act(() => model.setGroupingMode("action_grouping"));
+		act(() => model.setCreationFilter(["unknown", "system"]));
+		expect(allMainTaskIds(model)).toEqual([]);
+		act(() => model.setSelectedRecentTaskStageFilters(["backlog"]));
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-backlog"]);
+		expect(fetchSources).toHaveBeenCalledTimes(4);
+	});
+
+	it("旧设备只确定手动与否，不能把未细分结果当作来源不明", async () => {
+		selectedScope = "single_project_scope";
+		window.localStorage.setItem(LocalStorageKey.ViewingSystemCreationFilter, "manual");
+		fetchSources.mockResolvedValueOnce(["manual", "legacy_non_manual"]).mockResolvedValueOnce(["unknown"]);
+		await render();
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-review"]);
+		expect(model.creationFilterFailed).toBe(false);
+		act(() => model.setCreationFilter(TASK_CREATION_SOURCES.filter((source) => source !== "manual")));
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-backlog"]);
+		expect(model.creationFilterFailed).toBe(false);
+		act(() => model.setCreationFilter(["unknown"]));
+		expect(model.creationFilterFailed).toBe(true);
+		expect(allMainTaskIds(model)).toEqual([]);
+		await act(async () => model.retryCreationFilter());
+		expect(model.creationFilterFailed).toBe(false);
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-backlog"]);
+	});
+
+	it("手动筛选按项目批量查询，跨范围和分组保留，刷新复用偏好，关闭后还原", async () => {
+		projects[1] = project(
+			"peer~b",
+			[
+				entry("a-review", { pinnedToTaskPinboardAt: NOW_MS }),
+				entry("b-running", { turnOwner: "agent", liveness: "live", columnId: "in_progress" }),
+			],
+			{ owningPeerKanbanInstance: PEER_INSTANCE },
+		);
+		fetchSources.mockImplementation(async (id, tasks) =>
+			tasks.map((task) => (id === "project-a" && task.taskId === "a-review" ? "manual" : "task_agent")),
+		);
+		await render();
+		expect(fetchSources).not.toHaveBeenCalled();
+		await act(async () => model.setCreationFilter(["manual"]));
+		expect(fetchSources).toHaveBeenCalledTimes(2);
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-review"]);
+		expect(taskIdsIn(model, "pinned")).toEqual([]);
+		expect(model.liveRunningTaskSummary.totalCount).toBe(0);
+		expect(model.entriesInProjects).toHaveLength(4);
+		selectedScope = "single_project_scope";
+		await render();
+		expect(model.creationFilter).toEqual(["manual"]);
+		expect(taskIdsIn(model, "review")).toEqual(["project-a:a-review"]);
+		expect(fetchSources).toHaveBeenCalledTimes(2);
+		act(() => root.unmount());
+		root = createRoot(document.createElement("div"));
+		await render();
+		expect(model.creationFilter).toEqual(["manual"]);
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-review"]);
+		act(() => model.setCreationFilter("all"));
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-backlog", "project-a:a-review"]);
+	});
+	it("手动卡待审统计不受分组、Recent 和置顶副本影响，搁置独立过滤", async () => {
+		projects = [
+			project("project-a", [
+				entry("old", { pinnedToTaskPinboardAt: NOW_MS, taskDescriptionLastUpdatedAt: NOW_MS - 31 * DAY_MS }),
+				entry("user", { columnId: "in_progress", turnOwner: "user", liveness: "live", userTurnKind: "question" }),
+				entry("normal"),
+				entry("shelved", { taskShelvingState: { isShelved: true, lastChangedAt: NOW_MS } }),
+				entry("auto", { taskShelvingState: { isShelved: true, lastChangedAt: NOW_MS } }),
+			]),
+		];
+		fetchSources.mockImplementation(async (_, tasks) =>
+			tasks.map((t) => (t.taskId !== "auto" ? "manual" : "system")),
+		);
+		await render();
+		await act(async () => model.setCreationFilter(["manual"]));
+		expect(model.filteredAwaitingUserTaskCount).toBe(3);
+		expect(taskIdsIn(model, "shelved")).toEqual(["project-a:shelved"]);
+		act(() => model.setSelectedRecentTaskStageFilters(["backlog"]));
+		expect(model.filteredAwaitingUserTaskCount).toBe(3);
+		act(() => model.setGroupingMode("task_stage_grouping"));
+		expect(model.filteredAwaitingUserTaskCount).toBe(3);
+		act(() => model.setCreationFilter("all"));
+		act(() => model.setCreationFilter(["manual"]));
+		expect(fetchSources).toHaveBeenCalledOnce();
+	});
+	it("来源晚到仅补查一次，不向已知离线设备发起查询", async () => {
+		vi.useFakeTimers();
+		try {
+			projects = [
+				project("project-a", [entry("a"), entry("missing")]),
+				project("peer~b", [entry("b")], {
+					owningPeerKanbanInstance: { ...PEER_INSTANCE, reachabilityStatus: "unreachable" },
+				}),
+			];
+			fetchSources.mockResolvedValueOnce([null, null]).mockResolvedValueOnce(["manual", null]);
+			await render();
+			await act(async () => model.setCreationFilter(["manual"]));
+			expect(fetchSources).toHaveBeenCalledOnce();
+			expect(model.creationFilterDisconnected).toBe(true);
+			expect(model.creationFilterFailed).toBe(false);
+			await act(async () => vi.advanceTimersByTimeAsync(2000).then(() => {}));
+			expect(allMainTaskIds(model)).toEqual(["project-a:a"]);
+			await act(async () => vi.advanceTimersByTimeAsync(65000).then(() => {}));
+			expect(fetchSources).toHaveBeenCalledTimes(2);
+			expect(model.creationFilterLoading).toBe(false);
+			act(() => model.setCreationFilter(["unknown"]));
+			act(() => model.setCreationFilter("all"));
+			act(() => model.setCreationFilter(["unknown"]));
+			act(() => model.retryCreationFilter());
+			expect(fetchSources).toHaveBeenCalledTimes(2);
+			expect(allMainTaskIds(model)).toEqual(["project-a:missing"]);
+			expect(model.creationFilterDisconnected).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it("不同批次的缺证卡独立等待再补查", async () => {
+		vi.useFakeTimers();
+		try {
+			projects = [project("project-a", [entry("a")])];
+			fetchSources.mockResolvedValueOnce([null]).mockResolvedValueOnce([null]).mockResolvedValue(["manual"]);
+			await render();
+			await act(async () => model.setCreationFilter(["manual"]));
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1400);
+			});
+			projects = [...projects, project("project-b", [entry("b")])];
+			await render();
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(150);
+			});
+			expect(allMainTaskIds(model)).toEqual(["project-a:a"]);
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1400);
+			});
+			expect(allMainTaskIds(model)).toEqual(["project-a:a", "project-b:b"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it.each(["failed", "legacy"] as const)("%s 项目离线后目录清空，重连时自动重新查询", async (state) => {
+		const online = project("peer~b", [entry("b")], { owningPeerKanbanInstance: PEER_INSTANCE });
+		projects = [online];
+		if (state === "failed") fetchSources.mockRejectedValueOnce(new Error("offline"));
+		else fetchSources.mockResolvedValueOnce(["legacy_non_manual"]);
+		fetchSources.mockResolvedValueOnce(["task_agent"]);
+		await render();
+		await act(async () => model.setCreationFilter(["task_agent"]));
+		expect(model.creationFilterFailed).toBe(true);
+		projects = [
+			project("peer~b", [], {
+				availability: { status: "unavailable", reason: "owning_peer_kanban_instance_unreachable" },
+				owningPeerKanbanInstance: { ...PEER_INSTANCE, reachabilityStatus: "unreachable" },
+			}),
+		];
+		await render();
+		expect(model.creationFilterFailed).toBe(false);
+		projects = [online];
+		await render();
+		expect(allMainTaskIds(model)).toEqual(["peer~b:b"]);
+		expect(fetchSources).toHaveBeenCalledTimes(2);
+	});
+	it("失败卡离开后，保留的缓存卡不阻碍同项目新卡加载", async () => {
+		const cached = entry("cached");
+		projects = [project("project-a", [cached])];
+		fetchSources
+			.mockResolvedValueOnce(["manual"])
+			.mockRejectedValueOnce(new Error("failure"))
+			.mockResolvedValueOnce(["manual"]);
+		await render();
+		await act(async () => model.setCreationFilter(["manual"]));
+		projects = [project("project-a", [cached, entry("failed")])];
+		await render();
+		expect(model.creationFilterFailed).toBe(true);
+		projects = [project("project-a", [cached, entry("new")])];
+		await render();
+		expect(model.creationFilterFailed).toBe(false);
+		expect(allMainTaskIds(model)).toEqual(["project-a:cached", "project-a:new"]);
+		expect(fetchSources).toHaveBeenCalledTimes(3);
+	});
+	it("大项目首批超时即停，其他项目正常加载，重试只补查失败项目", async () => {
+		vi.useFakeTimers();
+		try {
+			projects = [
+				project(
+					"large",
+					Array.from({ length: 110 }, (_, i) => entry(String(i))),
+				),
+				project("small", [entry("s")]),
+			];
+			fetchSources
+				.mockImplementationOnce(
+					(_, __, signal) =>
+						new Promise((_, reject) => {
+							signal.addEventListener("abort", () => reject(new Error("timeout")));
+						}),
+				)
+				.mockImplementation(async (_, tasks) => tasks.map(() => "manual" as const));
+			await render();
+			await act(async () => model.setCreationFilter(["manual"]));
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(16000);
+			});
+			expect(fetchSources).toHaveBeenCalledTimes(2);
+			expect(model.creationFilterFailed).toBe(true);
+			expect(model.creationFilterLoading).toBe(false);
+			expect(allMainTaskIds(model)).toEqual(["small:s"]);
+			await act(async () => model.retryCreationFilter());
+			expect(fetchSources.mock.calls.map(([id, tasks]) => [id, tasks.length])).toEqual([
+				["large", 50],
+				["small", 1],
+				["large", 50],
+				["large", 50],
+				["large", 10],
+			]);
+			expect(allMainTaskIds(model)).toHaveLength(111);
+			expect(model.creationFilterFailed).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+	it("慢速大项目只占一个批次，切换范围取消无关请求", async () => {
+		projects = [
+			project(
+				"large",
+				Array.from({ length: 260 }, (_, i) => entry(String(i))),
+			),
+			project("project-a", [entry("a")]),
+		];
+		fetchSources.mockImplementation(async (id) => (id === "large" ? new Promise(() => {}) : ["manual"]));
+		await render();
+		await act(async () => model.setCreationFilter(["manual"]));
+		expect(fetchSources).toHaveBeenCalledTimes(2);
+		expect(allMainTaskIds(model)).toEqual(["project-a:a"]);
+		expect(fetchSources.mock.calls[0]?.[1]).toHaveLength(50);
+		selectedScope = "single_project_scope";
+		await render();
+		expect(fetchSources.mock.calls[0]?.[2].aborted).toBe(true);
+		expect(allMainTaskIds(model)).toEqual(["project-a:a"]);
+	});
+	it("读取期间隐藏未确认的卡，失败可重试，同号新卡不复用上一代结果", async () => {
+		selectedScope = "single_project_scope";
+		fetchSources.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(["manual", null]);
+		await render();
+		await act(async () => model.setCreationFilter(["manual"]));
+		expect(allMainTaskIds(model)).toEqual([]);
+		expect(model.creationFilterFailed).toBe(true);
+		await act(async () => model.retryCreationFilter());
+		expect(model.creationFilterFailed).toBe(false);
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-review"]);
+		let finish: (values: TaskCreationSource[]) => void = () => {};
+		fetchSources.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					finish = resolve;
+				}),
+		);
+		projects = [project("project-a", [entry("a-review", { createdAt: NOW_MS })])];
+		await render();
+		expect(model.creationFilterLoading).toBe(true);
+		expect(allMainTaskIds(model)).toEqual([]);
+		act(() => model.setCreationFilter("all"));
+		expect(fetchSources.mock.calls.at(-1)?.[2].aborted).toBe(true);
+		await act(async () => finish(["system"]));
+		expect(allMainTaskIds(model)).toEqual(["project-a:a-review"]);
+	});
 	it("所有项目与单项目各自记忆分组偏好；在单项目切分组不改范围也不污染所有项目", async () => {
 		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingModeAllProjects, "task_stage_grouping");
 		await render();
@@ -178,6 +479,18 @@ describe("useViewingSystemModel", () => {
 			["认领", 1],
 			["未归组", 3],
 		]);
+		fetchSources.mockImplementation(async (id) =>
+			id === "project-a" ? ["manual", "system"] : ["task_agent", "unknown"],
+		);
+		await act(async () => model.setCreationFilter(["manual"]));
+		expect(taskIdsIn(model, "topics")).toEqual(["project-a:a-review"]);
+		expect(findViewingSystemSection(model.sections, "topics")?.entryGroups?.map((group) => group.title)).toEqual([
+			"认领",
+		]);
+		act(() => model.setCreationFilter(["task_agent"]));
+		expect(taskIdsIn(model, "topics")).toEqual(["project-b:b-running"]);
+		act(() => model.setCreationFilter("all"));
+		expect(taskIdsIn(model, "topics")).toHaveLength(4);
 		act(() => model.topicMap?.show("x"));
 		expect(model.topicMap?.selected).toBe("x");
 		act(() => model.topicMap?.toggle("x"));

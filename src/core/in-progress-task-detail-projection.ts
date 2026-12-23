@@ -35,6 +35,7 @@ import { resolveMainTaskConversationSessionId } from "./task-main-conversation-s
 // 缓存里只留这几个字段（见 persisted-task-session-facts-cache-for-unloaded-projects.ts）。
 export interface TaskSessionFactsForCrossProjectTaskViews {
 	hasPriorConversation?: boolean;
+	contextUsage?: RuntimeTaskSessionSummary["contextUsage"];
 	agentSessionHasNoEstablishedAcpConnection?: boolean;
 	automaticAgentFailureContinuation?: RuntimeTaskSessionSummary["automaticAgentFailureContinuation"];
 	agentConversationPromptSubmissionAcceptance?: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"];
@@ -55,6 +56,7 @@ export interface TaskSessionFactsForCrossProjectTaskViews {
 	turnOwner: RuntimeTaskSessionTurnOwner;
 	liveness: RuntimeTaskSessionLiveness;
 	userTurnKind: RuntimeTaskSessionUserTurnKind;
+	agentTurnFailureType?: string;
 	isParkedAwaitingDispatchedBackgroundWork: boolean;
 	activeBackgroundWork?: RuntimeActiveBackgroundWorkSummary | null;
 	stoppedMainTurnOwnedCommandExecutionIds?: readonly string[];
@@ -117,6 +119,7 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 		agentConversationPromptSubmissionAcceptance: summary.agentConversationPromptSubmissionAcceptance ?? null,
 		automaticAgentFailureContinuation: summary.automaticAgentFailureContinuation,
 		agentId: summary.agentId,
+		contextUsage: summary.contextUsage,
 		lastOutputAt: roundLastOutputAtDownForCrossProjectTaskViews(summary.lastOutputAt),
 		lastSubstantiveOutputAt: summary.lastSubstantiveOutputAt ?? null,
 		agentResponseGenerationStopped: summary.agentResponseGenerationStopped ?? null,
@@ -129,6 +132,9 @@ export function extractTaskSessionFactsForCrossProjectTaskViews(
 		turnOwner: facets.turnOwner,
 		liveness: facets.liveness,
 		userTurnKind: facets.userTurnKind,
+		...(summary.agentTurnFailureReportedByHarness
+			? { agentTurnFailureType: summary.agentTurnFailureReportedByHarness.failureType }
+			: {}),
 		isParkedAwaitingDispatchedBackgroundWork: isParkedAwaitingDispatchedBackgroundWork(summary),
 		...(hasActiveBackgroundWorkEvidence(summary.activeBackgroundWork)
 			? { activeBackgroundWork: summary.activeBackgroundWork }
@@ -194,6 +200,7 @@ export function buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(
 	return {
 		automaticAgentFailureContinuation: sessionFacts?.automaticAgentFailureContinuation,
 		taskId: card.id,
+		contextUsage: sessionFacts?.contextUsage,
 		taskClosureSummary: card.taskClosureSummary,
 		taskClosureOperationProgress: card.taskClosureOperationProgress,
 		title: card.title,

@@ -35,7 +35,7 @@ async function resolveWorktreeGitDirUncached(worktreeRoot: string): Promise<stri
 	if (dotGitInfo.isFile()) {
 		const content = await readFile(dotGitPath, "utf8").catch(() => "");
 		const match = content.match(/^gitdir:\s*(.+?)\s*$/m);
-		if (!match) {
+		if (!match?.[1]) {
 			return null;
 		}
 		const target = match[1];
@@ -44,7 +44,7 @@ async function resolveWorktreeGitDirUncached(worktreeRoot: string): Promise<stri
 	return null;
 }
 
-async function resolveWorktreeGitDir(worktreeRoot: string): Promise<string | null> {
+export async function resolveWorktreeGitDir(worktreeRoot: string): Promise<string | null> {
 	const dotGitInfo = await lstat(join(worktreeRoot, ".git")).catch(() => null);
 	if (!dotGitInfo) {
 		resolvedGitDirCache.delete(worktreeRoot);

@@ -7,13 +7,14 @@
 //       ② 从既有对话迁入（例如同 prompt 的另一张卡留下的孤儿对话），迁入后按 id 续跑、不重发 prompt。
 // 迁入哪一段由人决定，kanban 不替人挑。
 
-import { AlertTriangle, History, Play } from "lucide-react";
+import { AlertTriangle, Play } from "lucide-react";
 import { type ReactElement, useState } from "react";
 
 import {
 	TaskAgentSessionInitializationControl,
 	type TaskAgentSessionInitializationIncompleteReason,
 } from "@/components/task-agent-session-initialization-control";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import {
 	AlertDialog,
@@ -145,7 +146,7 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 							disabled={isRecoveryActionInFlight}
 							onClick={() => setIsAdoptDialogOpen(true)}
 						>
-							{isRestartingAgentSession ? <Spinner size={12} /> : <History size={12} />}
+							{isRestartingAgentSession ? <Spinner size={12} /> : <AgentBrandIcon agentId="cursor" size={12} />}
 							<span className="ml-1.5">从既有 Cursor 对话迁入…</span>
 						</Button>
 					) : null}

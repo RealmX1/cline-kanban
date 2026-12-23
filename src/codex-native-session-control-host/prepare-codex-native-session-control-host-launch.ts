@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
 	isDefaultCodexBinaryRequest,
+	readCodexLaunchVersion,
 	resolvePreferredCodexBinary,
 } from "../codex-conversation-storage/resolve-preferred-codex-binary";
 import { codexNativeSessionControlEndpointSchema } from "../core/codex-native-session-control-endpoint-contract";
@@ -206,7 +207,16 @@ export async function prepareCodexNativeSessionControlHostLaunch(input: {
 			...(configuredSocketPath ? { preserveDirectoryAfterNativeControlHostExit: true } : {}),
 		};
 		ownedDirectories.push(ownedSocketDirectory);
-		const endpoint = { ...endpointIdentity, socketPath: configuredSocketPath ?? join(socketDirectory, "s") };
+		const cliVersion = await readCodexLaunchVersion(
+			resolvedBinary,
+			input.environment,
+			input.workingDirectoryPath,
+		).catch(() => undefined);
+		const endpoint = {
+			...endpointIdentity,
+			...(cliVersion ? { cliVersion } : {}),
+			socketPath: configuredSocketPath ?? join(socketDirectory, "s"),
+		};
 		const specification: CodexNativeSessionControlHostLaunchSpecification = {
 			schemaVersion: 1,
 			endpoint,

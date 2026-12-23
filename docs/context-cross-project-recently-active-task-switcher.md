@@ -151,7 +151,7 @@ Running / 缓存倒计时 / Recent 三区互斥，优先级 Running > 缓存倒�
 
 ## 不在本功能内
 
-- 把列自动流转搬到服务端（修 review / in_progress 的列错位）。面板不读列，与它正交。
+- 所属运行时按主会话自动移列。面板分区仍按会话状态判断。
 - 快捷键弹窗切换器（可复用同一个区归属纯函数）。
 - 删掉已无前端消费者的 `rawColumnTaskCounts`（原 Board Overview 的 stage 计数；为兼容旧 bundle 暂留在契约里，见 ADR-0001 的 Superseded 说明）。
 

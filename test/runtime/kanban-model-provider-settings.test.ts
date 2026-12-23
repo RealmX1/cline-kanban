@@ -4,12 +4,23 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { notificationIntelligenceSettingsSchema } from "../../src/core/notification-intelligence-settings-contract";
 import {
 	getNotificationIntelligenceSettings,
+	reconcilePersistedAuxiliaryAiSharedRoute,
 	resolveKanbanChatCredential,
 	resolveKanbanProviderAccess,
 	saveKanbanModelProviderProfile,
 	saveNotificationIntelligenceSettings,
+	saveTaskAssistanceModelProviderRoutingSettings,
 } from "../../src/model-provider-access/kanban-model-provider-settings";
 
+const testCredentials = {
+	first: "fixture-key",
+	second: "second-key",
+	saved: "private-saved-key",
+	locked: "fixture-only-locked-7777",
+	switched: "fixture-only-switch-5555",
+	incomplete: "fixture-only-incomplete-3333",
+	short: "abc1234",
+};
 const vault = vi.hoisted(() => new Map<string, string>());
 const keyring = vi.hoisted(() => ({ locked: false }));
 vi.mock("@napi-rs/keyring", () => ({
@@ -31,6 +42,51 @@ vi.mock("@napi-rs/keyring", () => ({
 	},
 }));
 describe("统一 BYOK 凭据来源", () => {
+	it("补齐默认模型自动选用，可用首选、锁定的钥匙串和手动清空均受保护", async () => {
+		const profile = {
+			modelProviderId: "first",
+			displayName: "first",
+			providerProtocol: "openai_compatible" as const,
+			credentialSource: "system_credential_store" as const,
+			baseUrl: "https://fixture.invalid",
+			defaultModelId: "model",
+		};
+		const route = async () => (await getNotificationIntelligenceSettings()).auxiliaryAi.sharedRoute;
+		await saveKanbanModelProviderProfile({
+			profile: { ...profile, defaultModelId: undefined },
+			apiKey: testCredentials.first,
+		});
+		expect(await route()).toEqual({ preferred: null, fallback: null });
+		expect((await saveKanbanModelProviderProfile({ profile })).sharedRoute?.preferred?.modelProviderId).toBe("first");
+		await saveKanbanModelProviderProfile({
+			profile: { ...profile, modelProviderId: "second" },
+			apiKey: testCredentials.second,
+		});
+		expect((await route()).preferred?.modelProviderId).toBe("first");
+		keyring.locked = true;
+		try {
+			await reconcilePersistedAuxiliaryAiSharedRoute();
+			expect((await route()).preferred?.modelProviderId).toBe("first");
+		} finally {
+			keyring.locked = false;
+		}
+		await saveTaskAssistanceModelProviderRoutingSettings({
+			preferredModelProviderId: "absent",
+			fallbackModelProviderId: null,
+		});
+		await reconcilePersistedAuxiliaryAiSharedRoute();
+		expect(await route()).toEqual({ preferred: null, fallback: null });
+		await saveKanbanModelProviderProfile({ profile });
+		expect((await route()).preferred?.modelProviderId).toBe("first");
+		await saveTaskAssistanceModelProviderRoutingSettings({
+			preferredModelProviderId: null,
+			fallbackModelProviderId: null,
+		});
+		await saveKanbanModelProviderProfile({ profile });
+		await reconcilePersistedAuxiliaryAiSharedRoute();
+		expect(await route()).toEqual({ preferred: null, fallback: null });
+	});
+
 	it("历史起名绑定不再受用途保存校验约束，保存后仍保留原字段", async () => {
 		const legacyProfile = {
 			modelProviderId: "legacy-task-name-provider",
@@ -62,17 +118,17 @@ describe("统一 BYOK 凭据来源", () => {
 			defaultModelId: "text-model",
 			alibabaRegion: "beijing" as const,
 		};
-		await saveKanbanModelProviderProfile({ profile, apiKey: "private-saved-key" });
+		await saveKanbanModelProviderProfile({ profile, apiKey: testCredentials.saved });
 		const settings = notificationIntelligenceSettingsSchema.parse({
 			taskNameSuggestionBinding: { modelProviderId: profile.modelProviderId, modelId: "selected-model" },
 		});
 		await saveNotificationIntelligenceSettings(settings);
 		expect(await resolveKanbanChatCredential("task_name_suggestion")).toMatchObject({
-			apiKey: "private-saved-key",
+			apiKey: testCredentials.saved,
 			modelId: "selected-model",
 		});
 		const view = await getNotificationIntelligenceSettings();
-		expect(JSON.stringify(view)).not.toContain("private-saved-key");
+		expect(JSON.stringify(view)).not.toContain(testCredentials.saved);
 		expect(
 			view.providers.find((candidate) => candidate.modelProviderId === profile.modelProviderId)
 				?.credentialConfigured,
@@ -183,7 +239,7 @@ describe("统一 BYOK 凭据来源", () => {
 			);
 
 		it("保存回包与设置页只给尾号；updatedAt 写 key 时记录、改元数据保留、删 key 清空", async () => {
-			const fakeKey = "sk-test-only-tail-a1b2";
+			const fakeKey = "fixture-only-tail-a1b2";
 			const saved = await saveKanbanModelProviderProfile({ profile: keychainProfile, apiKey: fakeKey });
 			expect(saved).toMatchObject({
 				modelProviderId: keychainProfile.modelProviderId,
@@ -231,7 +287,7 @@ describe("统一 BYOK 凭据来源", () => {
 			const lockedProfile = { ...keychainProfile, modelProviderId: "tail-locked-provider" };
 			const saved = await saveKanbanModelProviderProfile({
 				profile: lockedProfile,
-				apiKey: "sk-test-only-locked-7777",
+				apiKey: testCredentials.locked,
 			});
 			expect(saved).toMatchObject({ credentialStored: true, credentialTail: "…7777" });
 			expect(saved).not.toHaveProperty("credentialReference");
@@ -250,7 +306,7 @@ describe("统一 BYOK 凭据来源", () => {
 		});
 		it("切到环境变量来源后钥匙串引用仍在，credentialStored 保持 true", async () => {
 			const switchingProfile = { ...keychainProfile, modelProviderId: "tail-switching-provider" };
-			await saveKanbanModelProviderProfile({ profile: switchingProfile, apiKey: "sk-test-only-switch-5555" });
+			await saveKanbanModelProviderProfile({ profile: switchingProfile, apiKey: testCredentials.switched });
 			const switched = await saveKanbanModelProviderProfile({
 				profile: { ...switchingProfile, credentialSource: "environment" },
 			});
@@ -267,7 +323,7 @@ describe("统一 BYOK 凭据来源", () => {
 				);
 				const status = await saveKanbanModelProviderProfile({
 					profile: { ...keychainProfile, modelProviderId, credentialSource, defaultModelId: undefined },
-					...(credentialSource === "system_credential_store" ? { apiKey: "sk-test-only-incomplete-3333" } : {}),
+					...(credentialSource === "system_credential_store" ? { apiKey: testCredentials.incomplete } : {}),
 				});
 				expect(status).toMatchObject({
 					credentialTail: "…3333",
@@ -278,10 +334,10 @@ describe("统一 BYOK 凭据来源", () => {
 		it("短 key 不露任何字符", async () => {
 			const saved = await saveKanbanModelProviderProfile({
 				profile: { ...keychainProfile, modelProviderId: "tail-short-key-provider" },
-				apiKey: "abc1234",
+				apiKey: testCredentials.short,
 			});
 			expect(saved.credentialTail).toBe("••••");
-			expect(JSON.stringify(saved)).not.toContain("abc1234");
+			expect(JSON.stringify(saved)).not.toContain(testCredentials.short);
 		});
 
 		it("环境变量来源带出变量名与尾号；未设置变量时写明变量名", async () => {

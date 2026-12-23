@@ -5,9 +5,13 @@ import {
 	ChevronDown,
 	ChevronRight,
 	ClipboardList,
+	ClockAlert,
+	Forward,
 	GitBranchPlus,
 	GitCommit,
+	History,
 	Plus,
+	Rocket,
 } from "lucide-react";
 import { type ReactElement, useEffect, useId, useState } from "react";
 
@@ -79,6 +83,21 @@ const DEPLOYMENT_ATTRIBUTION_BADGE_TONE_CLASS_NAME: Record<
 	not_yet_deployed_or_unattributable: "border-border bg-surface-3 text-text-tertiary",
 	attribution_not_yet_computed: "border-border bg-surface-3 text-text-tertiary italic",
 };
+
+function DeploymentAttributionToneIcon({
+	tone,
+}: {
+	tone: PostDeployVerificationTaskDeploymentAttributionBadgeTone;
+}): ReactElement {
+	switch (tone) {
+		case "deployed_in_this_deployment":
+			return <Rocket size={11} className="shrink-0" aria-hidden="true" />;
+		case "deployed_in_earlier_deployment":
+			return <History size={11} className="shrink-0" aria-hidden="true" />;
+		default:
+			return <ClockAlert size={11} className="shrink-0" aria-hidden="true" />;
+	}
+}
 
 function PostDeployVerificationTaskEntryClosureRecord({
 	postDeployVerificationTask: task,
@@ -215,11 +234,12 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 						attributionBadge.deploymentAttributionBadgeTone
 					}
 					className={cn(
-						"rounded-sm border px-1.5 py-0.5",
+						"inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5",
 						DEPLOYMENT_ATTRIBUTION_BADGE_TONE_CLASS_NAME[attributionBadge.deploymentAttributionBadgeTone],
 					)}
 				>
-					{attributionBadge.deploymentAttributionPrimaryLabel}
+					<DeploymentAttributionToneIcon tone={attributionBadge.deploymentAttributionBadgeTone} />
+					<span>{attributionBadge.deploymentAttributionPrimaryLabel}</span>
 				</span>
 				{attributionBadge.matchedDeployedCommitShortShasInThisDeployment.length > 0 ? (
 					<span className="inline-flex flex-wrap items-center gap-1 text-text-tertiary">
@@ -238,8 +258,9 @@ export function PostDeployVerificationTaskEntryChecklistAndClosureSection({
 				) : null}
 				<span className="ml-auto flex shrink-0 items-center gap-1">
 					{carriedForwardIntoDeploymentId !== null ? (
-						<span className="rounded-sm border border-status-blue/30 bg-status-blue/10 px-1.5 py-0.5 text-status-blue">
-							已延续到下一部署
+						<span className="inline-flex items-center gap-1 rounded-sm border border-status-blue/30 bg-status-blue/10 px-1.5 py-0.5 text-status-blue">
+							<Forward size={11} className="shrink-0" aria-hidden="true" />
+							<span>已延续到下一部署</span>
 						</span>
 					) : null}
 					{isDropped ? (

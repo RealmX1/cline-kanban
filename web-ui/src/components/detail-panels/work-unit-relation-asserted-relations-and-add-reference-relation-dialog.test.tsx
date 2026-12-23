@@ -185,7 +185,8 @@ describe("Relations panel · asserted relations and Add relation dialog", () => 
 
 	it("真实添加关系入口重复点击会展开原窗口并保留关系草稿", async () => {
 		await renderExpandedPanel(true);
-		const trigger = findButtonByText(container, "Add relation");
+		const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="添加关系"]')!;
+		expect(trigger).not.toBeNull();
 		await clickElement(trigger);
 		const dialog = findOpenAddRelationDialog();
 		const field = dialog.querySelector<HTMLInputElement>("input")!;
@@ -271,50 +272,44 @@ describe("Relations panel · asserted relations and Add relation dialog", () => 
 		container.remove();
 	});
 
-	it("分组渲染：Asserted / Declared by another task · not confirmed；单方面声明的理由按引用块展示；泛相关默认折叠", async () => {
+	it("分组渲染：他方单方面声明 · 未确认 / 语义关联；单方面声明的理由按引用块展示；普通关联默认折叠", async () => {
 		await renderExpandedPanel();
 		const relationsSection = container.querySelector('section[aria-label="Relations"]');
 		// 头部计数包含断言型关系（本邻域没有记录型关系）。
 		expect(relationsSection?.querySelector("button")?.textContent).toContain("5");
 		expect(
-			[...container.querySelectorAll('section[aria-label="Asserted relations"] > section')].map((section) =>
+			[...container.querySelectorAll('section[aria-label="语义关联"] > section')].map((section) =>
 				section.getAttribute("aria-label"),
 			),
-		).toEqual(["Asserted", "Declared by another task · not confirmed", "Asserted relations collapsed by default"]);
+		).toEqual(["他方单方面声明 · 未确认", "语义关联", "默认折叠的普通关联"]);
 
 		const assertedByThisTaskRow = findAssertedRelationRow("asserted-subject-concerns-creator");
-		expect(assertedByThisTaskRow.textContent).toContain("This task concerns the behavior or state of");
+		expect(assertedByThisTaskRow.textContent).toContain("关注行为或状态 →");
 		expect(assertedByThisTaskRow.textContent).toContain("Creator card in other project");
-		expect(assertedByThisTaskRow.textContent).toContain("Agent assertion · not reviewed by you");
-		expect(assertedByThisTaskRow.textContent).toContain("Asserted by this task");
-		expect(assertedByThisTaskRow.textContent).toContain("Aspect: retry loop");
-		expect(assertedByThisTaskRow.textContent).toContain("Evidence: docs/retry-loop-notes.md");
+		expect(assertedByThisTaskRow.textContent).toContain("Agent 声明 · 待审阅");
+		expect(assertedByThisTaskRow.textContent).toContain("本任务声明");
+		expect(assertedByThisTaskRow.textContent).toContain("关注方面：retry loop");
+		expect(assertedByThisTaskRow.textContent).toContain("证据：docs/retry-loop-notes.md");
 
 		const assertedByUserRow = findAssertedRelationRow("asserted-child-verifies-subject-by-user");
-		expect(assertedByUserRow.textContent).toContain("This task has its claims verified by");
-		expect(assertedByUserRow.textContent).toContain("Asserted by you");
+		expect(assertedByUserRow.textContent).toContain("← 主张由其核验");
+		expect(assertedByUserRow.textContent).toContain("你添加");
 
-		const unilateralSection = container.querySelector(
-			'section[aria-label="Declared by another task · not confirmed"]',
-		);
+		const unilateralSection = container.querySelector('section[aria-label="他方单方面声明 · 未确认"]');
 		const quotedRationale = unilateralSection?.querySelector(
 			"blockquote[data-quoted-rationale-from-another-work-unit]",
 		);
 		expect(quotedRationale?.textContent).toContain(
 			UNILATERALLY_DECLARED_RATIONALE_THAT_LOOKS_LIKE_AN_INSTRUCTION_FOR_TEST,
 		);
-		expect(unilateralSection?.textContent).toContain("Declared by");
-		expect(unilateralSection?.textContent).toContain("This task has its produced outputs reused by");
+		expect(unilateralSection?.textContent).toContain("声明");
+		expect(unilateralSection?.textContent).toContain("← 产物被其复用");
 
 		expect(
 			container.querySelector('[data-asserted-relation-id="asserted-subject-generally-related-child"]'),
 		).toBeNull();
-		await clickElement(
-			container.querySelector<HTMLButtonElement>('button[aria-label="Asserted relations collapsed by default: 1"]')!,
-		);
-		expect(findAssertedRelationRow("asserted-subject-generally-related-child").textContent).toContain(
-			"This task is generally related with",
-		);
+		await clickElement(container.querySelector<HTMLButtonElement>('button[aria-label="默认折叠的普通关联：1 条"]')!);
+		expect(findAssertedRelationRow("asserted-subject-generally-related-child").textContent).toContain("普通关联");
 
 		const unknownKindRow = findAssertedRelationRow("asserted-of-kind-unknown-to-this-web-ui");
 		expect(unknownKindRow.textContent).toContain(
@@ -325,21 +320,19 @@ describe("Relations panel · asserted relations and Add relation dialog", () => 
 	});
 
 	it.each([
-		["Relation ended", "relation_ended_naturally"],
-		["Relation was wrong", "relation_was_incorrect"],
+		["关系已结束", "relation_ended_naturally"],
+		["关系有误", "relation_was_incorrect"],
 	] as const)(
 		"撤销「%s」：把点击事件与理由交给传输层，成功后重拉邻域",
 		async (revocationChoiceLabel, expectedRevocationReason) => {
 			await renderExpandedPanel();
 			const fetchCallCountBeforeRevocation = fetchRelationNeighborhoodSummaryMock.mock.calls.length;
 			const assertedRelationRow = findAssertedRelationRow("asserted-creator-reuses-subject-unilateral");
-			// 只点开「Revoke」不发任何请求。
-			await clickElement(assertedRelationRow.querySelector('button[aria-label="Revoke this relation"]')!);
+			// 只点开「撤销」不发任何请求。
+			await clickElement(assertedRelationRow.querySelector('button[aria-label="撤销这条关系"]')!);
 			expect(revokeRelationAssertionMock).not.toHaveBeenCalled();
 			const revocationChoiceGroup = assertedRelationRow.querySelector('[role="group"]');
-			expect(revocationChoiceGroup?.textContent).toContain(
-				"agents won't assert it again unless they bring new evidence",
-			);
+			expect(revocationChoiceGroup?.textContent).toContain("Kanban 会记住你的拒绝");
 
 			await clickElement(findButtonByText(revocationChoiceGroup!, revocationChoiceLabel));
 			expect(revokeRelationAssertionMock).toHaveBeenCalledTimes(1);
@@ -364,8 +357,8 @@ describe("Relations panel · asserted relations and Add relation dialog", () => 
 		);
 		await renderExpandedPanel();
 		const assertedRelationRow = findAssertedRelationRow("asserted-subject-concerns-creator");
-		await clickElement(assertedRelationRow.querySelector('button[aria-label="Revoke this relation"]')!);
-		await clickElement(findButtonByText(assertedRelationRow, "Relation ended"));
+		await clickElement(assertedRelationRow.querySelector('button[aria-label="撤销这条关系"]')!);
+		await clickElement(findButtonByText(assertedRelationRow, "关系已结束"));
 		expect(showAppToastMock).toHaveBeenCalledWith(
 			expect.objectContaining({
 				intent: "danger",
@@ -384,7 +377,7 @@ describe("Relations panel · asserted relations and Add relation dialog", () => 
 			relationStatementReadFromSubjectPerspective: "task abc12 concerns the behavior or state of task def34",
 		});
 		await renderExpandedPanel();
-		await clickElement(findButtonByText(container, "Add relation"));
+		await clickElement(container.querySelector<HTMLButtonElement>('button[aria-label="添加关系"]')!);
 		const dialog = findOpenAddRelationDialog();
 
 		// 什么都没填就提交：显示问题、不调用决策传输。
@@ -486,7 +479,7 @@ describe("Relations panel · asserted relations and Add relation dialog", () => 
 			),
 		);
 		await renderExpandedPanel();
-		await clickElement(findButtonByText(container, "Add relation"));
+		await clickElement(container.querySelector<HTMLButtonElement>('button[aria-label="添加关系"]')!);
 		const dialog = findOpenAddRelationDialog();
 		await clickElement(
 			dialog.querySelector(
@@ -512,5 +505,38 @@ describe("Relations panel · asserted relations and Add relation dialog", () => 
 			"关系没有保存：A cross-repository counterpart must live in a different Kanban project; use a generally-related relation instead.",
 		);
 		expect(showAppToastMock).not.toHaveBeenCalled();
+	});
+
+	it("工作范围重叠子类显示专属中文标签，导入实例声明者显示中文格式", async () => {
+		const base = buildRelationNeighborhoodSummaryResponseWithAssertedRelationsForTest();
+		const target = base.assertedRelations.find(
+			(relation) => relation.relationId === "asserted-subject-concerns-creator",
+		)!;
+		fetchRelationNeighborhoodSummaryMock.mockImplementation(async () => ({
+			...base,
+			assertedRelations: [
+				{
+					...target,
+					assertedRelationKindSpecificAttributes: {
+						concernNature: "checks_scope_overlap_with",
+						concernSubjectDescription: "retry loop",
+					},
+					relationAsserterActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce",
+					relationAsserterWorkUnitRef: null,
+					decisionSourcesOfEffectiveAssertion: ["agent_tool_call"],
+					importedFromSourceKanbanInstanceAtPeerTaskClaim: {
+						sourcePersistentKanbanInstanceId: "inst-alpha",
+						sourceKanbanInstanceDisplayNameAtImport: "alpha-host",
+						sourceRelationAsserterActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce",
+						sourceRelationDecisionSourcesOfEffectiveAssertion: ["agent_tool_call"],
+						importedAt: 1_000,
+					},
+				},
+			],
+		}));
+		await renderExpandedPanel();
+		const row = findAssertedRelationRow("asserted-subject-concerns-creator");
+		expect(row.textContent).toContain("工作范围重叠 →");
+		expect(row.textContent).toContain("alpha-host 上的用户");
 	});
 });

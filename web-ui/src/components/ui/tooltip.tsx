@@ -1,10 +1,16 @@
 import * as RadixTooltip from "@radix-ui/react-tooltip";
-import { isValidElement, type ReactNode, useRef } from "react";
+import { createContext, isValidElement, type ReactNode, useContext, useRef } from "react";
 import { cn } from "@/components/ui/cn";
 import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 
+const HasTooltipProviderContext = createContext(false);
+
 export function TooltipProvider({ children }: { children: ReactNode }): React.ReactElement {
-	return <RadixTooltip.Provider delayDuration={400}>{children}</RadixTooltip.Provider>;
+	return (
+		<HasTooltipProviderContext.Provider value={true}>
+			<RadixTooltip.Provider delayDuration={400}>{children}</RadixTooltip.Provider>
+		</HasTooltipProviderContext.Provider>
+	);
 }
 
 export function Tooltip({
@@ -20,6 +26,7 @@ export function Tooltip({
 	delayDuration?: number;
 	contentClassName?: string;
 }): React.ReactElement {
+	const hasTooltipProvider = useContext(HasTooltipProviderContext);
 	const triggerRef = useRef<HTMLButtonElement>(null);
 	const forwardWheelRef = useTaskCardPortalWheelScrollForwarding<HTMLDivElement>(triggerRef);
 	if (!content) {
@@ -34,7 +41,7 @@ export function Tooltip({
 		) : (
 			children
 		);
-	return (
+	const tooltipRoot = (
 		<RadixTooltip.Root delayDuration={delayDuration}>
 			<RadixTooltip.Trigger ref={triggerRef} asChild>
 				{trigger}
@@ -55,4 +62,8 @@ export function Tooltip({
 			</RadixTooltip.Portal>
 		</RadixTooltip.Root>
 	);
+	if (!hasTooltipProvider) {
+		return <RadixTooltip.Provider delayDuration={400}>{tooltipRoot}</RadixTooltip.Provider>;
+	}
+	return tooltipRoot;
 }

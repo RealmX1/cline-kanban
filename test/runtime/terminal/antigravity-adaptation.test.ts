@@ -31,6 +31,7 @@ import {
 	runtimeTaskSessionSummarySchema,
 } from "../../../src/core/api-contract";
 import { createPriorAgentConversationResumption } from "../../../src/core/prior-agent-conversation-resumption";
+import { mergeSummaryWithFacets } from "../../../src/core/session-activity";
 import { buildTaskAgentSessionInitialization } from "../../../src/core/task-card-field-patch-resolution";
 import {
 	getTaskMainSessionHandoverNativeForkAvailability,
@@ -54,11 +55,16 @@ import {
 	retainAntigravityForkPrompt,
 } from "../../../src/state/antigravity-pending-fork-prompt";
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../../src/state/capture-task-main-session-handover-report-native-identity";
+import {
+	getTaskEntries,
+	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+} from "../../../src/state/queued-task-prompt-delivery-store";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import {
 	loadPersistedWorkspaceSessionsById,
 	loadWorkspaceState,
 	mutateWorkspaceState,
+	saveWorkspaceState,
 } from "../../../src/state/workspace-state";
 import {
 	ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY,
@@ -68,6 +74,7 @@ import {
 import { materializeTaskAgentSessionForExecutionWorkingDirectory } from "../../../src/terminal/agent-session-materialization";
 import {
 	hasExplicitAntigravityConversationSelectionForRestart,
+	removeAntigravityConversationSelectionPromptAndModeFromStartupArguments,
 	validateAndMergeAntigravityStartupArguments,
 } from "../../../src/terminal/antigravity-additional-startup-arguments";
 import { hasAntigravityWorkspaceTrustPrompt } from "../../../src/terminal/antigravity-workspace-trust";
@@ -120,6 +127,7 @@ function createFakePtyEnvironment() {
 	const spawned: Array<{
 		request: HostedTerminalPtyProcessSpawnRequest;
 		writes: string[];
+		firstPaste: Promise<boolean>;
 		emitOutput: (text: string) => void;
 		emitExit: (code?: number) => void;
 		stopped: boolean;
@@ -128,7 +136,11 @@ function createFakePtyEnvironment() {
 		spawnHostedTerminalPtyProcess: async (request: HostedTerminalPtyProcessSpawnRequest) => {
 			await request.beforeAgentProcessLaunch?.();
 			let exited = false;
+			let markPasted!: (seen: boolean) => void;
 			const record = {
+				firstPaste: new Promise<boolean>((resolve) => {
+					markPasted = resolve;
+				}),
 				request,
 				writes: [] as string[],
 				stopped: false,
@@ -147,7 +159,9 @@ function createFakePtyEnvironment() {
 				hasExited: () => exited,
 				wasInterrupted: () => false,
 				write: (data) => {
-					record.writes.push(Buffer.isBuffer(data) ? data.toString("utf8") : String(data));
+					const text = Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+					record.writes.push(text);
+					if (text.includes("\u001b[200~")) markPasted(true);
 				},
 				resize: () => {},
 				pause: () => {},
@@ -3000,4 +3014,733 @@ rl.on("close", () => process.exit(0));
 			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
 		).toBe("accepted");
 	}, 30_000);
+
+	it("端到端续跑保持 Plan Mode：实时 mode=plan、Shift+Tab 退出/进入、旧版 agy 启动省略护栏、/new 清理与冷启动水合保留", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+
+		const planConvId = "aaaaaaaa-1111-4111-8111-111111111111";
+		const switchedConvId = "bbbbbbbb-2222-4222-8222-222222222222";
+		const legacyConvId = "cccccccc-3333-4333-8333-333333333333";
+
+		const baseRequest = {
+			taskId: "agy-plan-e2e",
+			agentId: "antigravity" as const,
+			binary: "agy",
+			args: [],
+			cwd: home,
+			env: { HOME: home },
+			prompt: "规划一下方案",
+			startInPlanMode: true,
+			taskAgentPermissionMode: "bypass_all_permission_prompts" as const,
+		};
+
+		// 1. Plan 起步收到 6 段 mode=plan → 重启续跑恢复 --mode=plan 且不重投 prompt，bypass 保留
+		const started = await manager.startTaskSession(baseRequest);
+		const inc1 = started.runtimeSessionIncarnationId ?? "";
+		spawned[0].emitOutput(`\u001b]0;kanban-agy ${inc1} idle ${planConvId} bg=0,0,0 mode=plan\u0007`);
+		expect(manager.getSummary("agy-plan-e2e")?.antigravityObservedCycleMode).toMatchObject({
+			nativeSessionId: planConvId,
+			cycleMode: "plan",
+		});
+
+		const resumedInPlan = await manager.refreshTaskTerminal({
+			...baseRequest,
+			prompt: "",
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		});
+		expect(spawned[1].request.args).toContain("--mode=plan");
+		expect(spawned[1].request.args).toContain("--dangerously-skip-permissions");
+		expect(spawned[1].request.args.slice(-2)).toEqual(["--conversation", planConvId]);
+		expect(spawned[1].request.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+
+		// 2. 用户空闲时 Shift+Tab 切出 Plan（mode=default，不发新消息）→ 重启续跑不再进入 Plan Mode
+		const inc2 = resumedInPlan.runtimeSessionIncarnationId ?? "";
+		spawned[1].emitOutput(`\u001b]0;kanban-agy ${inc2} idle ${planConvId} bg=0,0,0 mode=plan\u0007`);
+		spawned[1].emitOutput(`\u001b]0;kanban-agy ${inc2} idle ${planConvId} bg=0,0,0 mode=default\u0007`);
+		expect(manager.getSummary("agy-plan-e2e")?.antigravityObservedCycleMode?.cycleMode).toBe("default");
+
+		const resumedOutOfPlan = await manager.refreshTaskTerminal({
+			...baseRequest,
+			prompt: "",
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		});
+		expect(spawned[2].request.args).not.toContain("--mode=plan");
+		expect(JSON.parse(spawned[2].request.args[1])).toMatchObject({ agentMode: "" });
+
+		// 3. 非 Plan 运行中用户 Shift+Tab 切入 Plan（mode=plan）→ 冷启动水合后再次续跑仍恢复 --mode=plan
+		const inc3 = resumedOutOfPlan.runtimeSessionIncarnationId ?? "";
+		spawned[2].emitOutput(`\u001b]0;kanban-agy ${inc3} idle ${planConvId} bg=0,0,0 mode=plan\u0007`);
+		const persistedSnapshot = manager.getSummary("agy-plan-e2e");
+		expect(persistedSnapshot?.antigravityObservedCycleMode?.cycleMode).toBe("plan");
+		expect(runtimeTaskSessionSummarySchema.safeParse(persistedSnapshot).success).toBe(true);
+
+		const coldManager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(coldManager);
+		if (!persistedSnapshot) throw new Error("expected persisted snapshot");
+		coldManager.hydrateFromRecord({ "agy-plan-e2e": persistedSnapshot });
+		expect(coldManager.getSummary("agy-plan-e2e")?.antigravityObservedCycleMode).toMatchObject({
+			nativeSessionId: planConvId,
+			cycleMode: "plan",
+		});
+		await coldManager.startTaskSession({
+			...baseRequest,
+			prompt: "",
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"stale_reclaimed_session_auto_resume_on_user_visit",
+			),
+		});
+		expect(spawned[3].request.args).toContain("--mode=plan");
+
+		// 4. /new 返回空输入框时清除 antigravityObservedCycleMode；切换到另一会话 ID 不串用旧观测
+		const inc4 = coldManager.getSummary("agy-plan-e2e")?.runtimeSessionIncarnationId ?? "";
+		spawned[3].emitOutput(`\u001b]0;kanban-agy ${inc4} idle - bg=0,0,0 mode=default\u0007`);
+		expect(coldManager.getSummary("agy-plan-e2e")?.agentNativeConversationSessionIdentity).toBeNull();
+		expect(coldManager.getSummary("agy-plan-e2e")?.antigravityObservedCycleMode).toBeNull();
+		spawned[3].emitOutput(`\u001b]0;kanban-agy ${inc4} idle ${switchedConvId} bg=0,0,0 mode=accept-edits\u0007`);
+		expect(coldManager.getSummary("agy-plan-e2e")?.antigravityObservedCycleMode).toMatchObject({
+			nativeSessionId: switchedConvId,
+			cycleMode: "accept-edits",
+		});
+
+		// 5. 旧版 agy 启动省略 cycle_mode 护栏：以 Plan 启动却只收到 mode=default（即使已有键盘/滚轮输入）时，
+		//    绝不把 summary.antigravityObservedCycleMode 污染为 default，续跑退回 transcript_full.jsonl 恢复 Plan
+		const legacyTranscriptPath = buildAntigravityNativeTranscriptPath(home, legacyConvId);
+		if (!legacyTranscriptPath) throw new Error("expected transcript path");
+		mkdirSync(dirname(legacyTranscriptPath), { recursive: true });
+		writeFileSync(
+			legacyTranscriptPath,
+			`${JSON.stringify({
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\n/plan 旧版 agy 规划中\n</USER_REQUEST>",
+				created_at: "2026-12-23T10:00:00.000Z",
+			})}\n`,
+			"utf8",
+		);
+		const legacyStarted = await manager.startTaskSession({
+			...baseRequest,
+			taskId: "agy-legacy-guard",
+		});
+		const legacyInc = legacyStarted.runtimeSessionIncarnationId ?? "";
+		spawned[4].emitOutput(`\u001b]0;kanban-agy ${legacyInc} initializing - bg=0,0,0 mode=default\u0007`);
+		spawned[4].emitOutput(`\u001b]0;kanban-agy ${legacyInc} idle ${legacyConvId} bg=0,0,0 mode=default\u0007`);
+		// 模拟用户在终端滚轮、按键作答或打字后再收到旧版 agy 标题刷新：护栏仍保持有效
+		manager.writeInput("agy-legacy-guard", Buffer.from("x"));
+		spawned[4].emitOutput(`\u001b]0;kanban-agy ${legacyInc} working ${legacyConvId} bg=0,0,0 mode=default\u0007`);
+		spawned[4].emitOutput(`\u001b]0;kanban-agy ${legacyInc} idle ${legacyConvId} bg=0,0,0 mode=default\u0007`);
+		expect(manager.getSummary("agy-legacy-guard")?.antigravityObservedCycleMode ?? null).toBeNull();
+
+		await manager.refreshTaskTerminal({
+			...baseRequest,
+			taskId: "agy-legacy-guard",
+			prompt: "",
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		});
+		expect(spawned[5].request.args).toContain("--mode=plan");
+		expect(spawned[5].request.args.slice(-2)).toEqual(["--conversation", legacyConvId]);
+	}, 30_000);
+
+	it("RVF 回归：崩溃自动重启剥离单次 --mode/--settings.agentMode，同会话显式覆盖重启清旧观测，且摘要/落盘保护 observedAtMs 单调水位", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+
+		// A. 剥离单次模式参数保留非模式参数（含 --settings 内的非 agentMode 键）
+		expect(
+			removeAntigravityConversationSelectionPromptAndModeFromStartupArguments(
+				[
+					"--conversation",
+					SEED_CONVERSATION_ID,
+					"--mode=plan",
+					"--effort",
+					"xhigh",
+					"--settings",
+					JSON.stringify({ agentMode: "", customFlag: true }),
+				],
+				home,
+			),
+		).toEqual(["--effort", "xhigh", "--settings", JSON.stringify({ customFlag: true })]);
+		expect(
+			removeAntigravityConversationSelectionPromptAndModeFromStartupArguments(
+				["--mode", "auto", "--settings", JSON.stringify({ agentMode: "plan" })],
+				home,
+			),
+		).toEqual([]);
+
+		// B. 曾用 --mode=plan 单次带参重启，之后切出 Plan 进入实施；崩溃自动重启绝不把会话拉回 Plan
+		const convId = "dddddddd-1111-4111-8111-dddddddddddd";
+		const taskId = "agy-crash-strip-mode";
+		const request = {
+			taskId,
+			agentId: "antigravity" as const,
+			binary: "agy",
+			args: [],
+			cwd: home,
+			env: { HOME: home },
+			prompt: "",
+			startInPlanMode: false,
+		};
+		const started = await manager.startTaskSession({
+			...request,
+			additionalAgentStartupArgumentsForThisRestart: ["--mode=plan", "--effort", "xhigh"],
+		});
+		// 挂一个监听者以允许崩溃自动重启触发
+		const detachListener = manager.attach(taskId, { onState: () => {} });
+		const inc1 = started.runtimeSessionIncarnationId ?? "";
+		spawned[0].emitOutput(`\u001b]0;kanban-agy ${inc1} idle ${convId} bg=0,0,0 mode=plan\u0007`);
+		// 用户切出 Plan 开始实施
+		spawned[0].emitOutput(`\u001b]0;kanban-agy ${inc1} idle ${convId} bg=0,0,0 mode=default\u0007`);
+		expect(manager.getSummary(taskId)?.antigravityObservedCycleMode?.cycleMode).toBe("default");
+		// 模拟进程异常退出触发崩溃自动重启
+		spawned[0].emitExit(1);
+		await vi.waitFor(() => expect(spawned.length).toBeGreaterThanOrEqual(2), { timeout: 5000 });
+		detachListener?.();
+		expect(spawned[1].request.args).not.toContain("--mode=plan");
+		expect(spawned[1].request.args).toContain("--effort");
+		expect(spawned[1].request.args.slice(-2)).toEqual(["--conversation", convId]);
+
+		// C. 同会话显式传 --mode=auto / --mode=plan 重启立即锚定新模式，
+		//    即使磁盘已有反方向 transcript_full.jsonl 且未收到新 <uuid> 帧（或旧版 agy）也不被旧转录反噬
+		const convTranscriptPath = buildAntigravityNativeTranscriptPath(home, convId);
+		if (!convTranscriptPath) throw new Error("expected transcript path");
+		mkdirSync(dirname(convTranscriptPath), { recursive: true });
+		writeFileSync(
+			convTranscriptPath,
+			`${JSON.stringify({
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\n/plan 磁盘里是 plan 历史回合\n</USER_REQUEST>",
+				created_at: new Date(Date.now() - 60_000).toISOString(),
+			})}\n`,
+			"utf8",
+		);
+		const inc2 = manager.getSummary(taskId)?.runtimeSessionIncarnationId ?? "";
+		spawned[1].emitOutput(`\u001b]0;kanban-agy ${inc2} idle ${convId} bg=0,0,0 mode=plan\u0007`);
+		expect(manager.getSummary(taskId)?.antigravityObservedCycleMode?.cycleMode).toBe("plan");
+		await manager.refreshTaskTerminal({
+			...request,
+			additionalAgentStartupArgumentsForThisRestart: ["--mode=auto"],
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		});
+		expect(manager.getSummary(taskId)?.antigravityObservedCycleMode).toMatchObject({
+			nativeSessionId: convId,
+			cycleMode: "auto",
+		});
+		// 未收到新 <uuid> 帧即再次普通重启 → 虽磁盘转录为 /plan，仍保持退出 Plan（不被旧转录拉回）
+		await manager.refreshTaskTerminal({
+			...request,
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		});
+		expect(spawned[3].request.args).not.toContain("--mode=plan");
+
+		// 反向场景：磁盘转录最新是普通实施消息 start，用户显式 --mode=plan 切回规划；
+		// 即使未收到新 <uuid> 帧（或旧版 agy 全程只发 mode=default 被护栏抑制），再次普通重启仍保留 --mode=plan
+		writeFileSync(
+			convTranscriptPath,
+			`${JSON.stringify({
+				step_index: 1,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				content: "<USER_REQUEST>\nstart\n</USER_REQUEST>",
+				created_at: new Date(Date.now() - 30_000).toISOString(),
+			})}\n`,
+			"utf8",
+		);
+		await manager.refreshTaskTerminal({
+			...request,
+			additionalAgentStartupArgumentsForThisRestart: ["--mode=plan"],
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		});
+		expect(manager.getSummary(taskId)?.antigravityObservedCycleMode).toMatchObject({
+			nativeSessionId: convId,
+			cycleMode: "plan",
+		});
+		const incPlanOverride = manager.getSummary(taskId)?.runtimeSessionIncarnationId ?? "";
+		// 模拟旧版 agy 在 --mode=plan 启动后只发 mode=default（被护栏抑制不覆盖）
+		spawned[4].emitOutput(`\u001b]0;kanban-agy ${incPlanOverride} idle ${convId} bg=0,0,0 mode=default\u0007`);
+		expect(manager.getSummary(taskId)?.antigravityObservedCycleMode?.cycleMode).toBe("plan");
+		await manager.refreshTaskTerminal({
+			...request,
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+		});
+		expect(spawned[5].request.args).toContain("--mode=plan");
+
+		// D. mergeSummaryWithFacets 单调水位保护 + workspace-state 落盘防滞后快照回退（含跨代旧快照与旧 bundle 省略字段）
+		const currentSummary = manager.getSummary(taskId);
+		if (!currentSummary) throw new Error("expected summary");
+		const summaryBaseForMonotonicTest = mergeSummaryWithFacets(currentSummary, {
+			antigravityObservedCycleMode: null,
+		});
+		const withNewer = mergeSummaryWithFacets(summaryBaseForMonotonicTest, {
+			antigravityObservedCycleMode: { nativeSessionId: convId, cycleMode: "default", observedAtMs: 5_000 },
+		});
+		const afterOlderPatch = mergeSummaryWithFacets(withNewer, {
+			antigravityObservedCycleMode: { nativeSessionId: convId, cycleMode: "plan", observedAtMs: 4_000 },
+		});
+		expect(afterOlderPatch.antigravityObservedCycleMode).toEqual({
+			nativeSessionId: convId,
+			cycleMode: "default",
+			observedAtMs: 5_000,
+		});
+
+		const repoFixture = createIsolatedGitTestWorkspaceFixture();
+		gitFixturesToCleanup.push(repoFixture);
+		process.env.HOME = repoFixture.isolatedHomeDirectoryPath;
+		process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT = join(
+			repoFixture.isolatedHomeDirectoryPath,
+			"ledger",
+		);
+		const repoDir = repoFixture.createNonBareRepository({
+			repositoryDirectoryName: "cycle-mode-repo",
+		}).repositoryPath;
+		const mutationIntent = buildTaskMutationIntentForKanbanRuntimeSystemComponent("test", "cycle_mode_persist");
+		const initialWorkspace = await loadWorkspaceState(repoDir);
+		const repoSessionBase = { ...withNewer, workspacePath: repoDir };
+		// 先写入较新的 cycleMode=default（代次 startedAt=2000, updatedAt=9000）
+		await saveWorkspaceState(repoDir, mutationIntent, {
+			board: initialWorkspace.board,
+			sessions: {
+				[taskId]: {
+					...repoSessionBase,
+					startedAt: 2_000,
+					updatedAt: 9_000,
+					runtimeSessionIncarnationId: "inc-ws-same",
+					antigravityObservedCycleMode: { nativeSessionId: convId, cycleMode: "default", observedAtMs: 9_000 },
+				},
+			},
+			expectedRevision: initialWorkspace.revision,
+		});
+		// 1) 同代滞后快照（cycleMode=plan, observedAtMs=8_000）覆盖写入 → 必须保留较新的 default
+		const afterFirstSave = await loadWorkspaceState(repoDir);
+		await saveWorkspaceState(repoDir, mutationIntent, {
+			board: afterFirstSave.board,
+			sessions: {
+				[taskId]: {
+					...repoSessionBase,
+					startedAt: 2_000,
+					updatedAt: 9_500,
+					runtimeSessionIncarnationId: "inc-ws-same",
+					antigravityObservedCycleMode: { nativeSessionId: convId, cycleMode: "plan", observedAtMs: 8_000 },
+				},
+			},
+			expectedRevision: afterFirstSave.revision,
+		});
+		const persistedAfterStale = (await loadWorkspaceState(repoDir)).sessions;
+		expect(persistedAfterStale[taskId]?.antigravityObservedCycleMode).toEqual({
+			nativeSessionId: convId,
+			cycleMode: "default",
+			observedAtMs: 9_000,
+		});
+		// 2) 旧代滞后快照（inc-ws-older, startedAt=1000, updatedAt=1500, antigravityObservedCycleMode=null）→ 不得抹掉新代已落盘观测
+		const afterStaleSame = await loadWorkspaceState(repoDir);
+		await saveWorkspaceState(repoDir, mutationIntent, {
+			board: afterStaleSame.board,
+			sessions: {
+				[taskId]: {
+					...repoSessionBase,
+					startedAt: 1_000,
+					updatedAt: 1_500,
+					runtimeSessionIncarnationId: "inc-ws-older",
+					antigravityObservedCycleMode: null,
+				},
+			},
+			expectedRevision: afterStaleSame.revision,
+		});
+		expect((await loadWorkspaceState(repoDir)).sessions[taskId]?.antigravityObservedCycleMode).toEqual({
+			nativeSessionId: convId,
+			cycleMode: "default",
+			observedAtMs: 9_000,
+		});
+		// 3) 旧前端 bundle 省略该字段（undefined）即使代次不同也不得抹掉盘上观测
+		const afterOlderGen = await loadWorkspaceState(repoDir);
+		const summaryWithoutCycleModeField = { ...repoSessionBase, startedAt: 2_500, updatedAt: 9_600 };
+		delete summaryWithoutCycleModeField.antigravityObservedCycleMode;
+		await saveWorkspaceState(repoDir, mutationIntent, {
+			board: afterOlderGen.board,
+			sessions: {
+				[taskId]: {
+					...summaryWithoutCycleModeField,
+					runtimeSessionIncarnationId: "inc-ws-old-bundle",
+				},
+			},
+			expectedRevision: afterOlderGen.revision,
+		});
+		expect((await loadWorkspaceState(repoDir)).sessions[taskId]?.antigravityObservedCycleMode).toEqual({
+			nativeSessionId: convId,
+			cycleMode: "default",
+			observedAtMs: 9_000,
+		});
+		// 4) 严格更新的新代次显式写 null → 允许清空，不得被旧代复活
+		const afterOldBundle = await loadWorkspaceState(repoDir);
+		await saveWorkspaceState(repoDir, mutationIntent, {
+			board: afterOldBundle.board,
+			sessions: {
+				[taskId]: {
+					...repoSessionBase,
+					startedAt: 3_000,
+					updatedAt: 10_000,
+					runtimeSessionIncarnationId: "inc-ws-new-explicit-override",
+					antigravityObservedCycleMode: null,
+				},
+			},
+			expectedRevision: afterOldBundle.revision,
+		});
+		const persistedAfterExplicitClear = (await loadWorkspaceState(repoDir)).sessions;
+		expect(persistedAfterExplicitClear[taskId]?.antigravityObservedCycleMode ?? null).toBeNull();
+	}, 30_000);
+});
+
+describe("延迟启动提示词与 Shift+Tab 切模式、在途 idle 竞态及粘贴前取消留痕", () => {
+	it("Antigravity Plan 模式启动后在 500ms 与粘贴沉降窗内按 Shift+Tab（CSI Z / Kitty 9;2u）并遇重绘 idle -，仍正常入队并提交初始提示词", async (context) => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: spawner,
+			enableManagedTaskPromptDeliveryRecording: true,
+		});
+		managersToDispose.push(manager);
+
+		const workspaceId = "ws-agy-shift-tab-startup";
+		const taskId = "agy-shift-tab-startup";
+		await manager.startTaskSession({
+			workspaceId,
+			taskId,
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "检查本机部署状态并开始执行",
+			startInPlanMode: true,
+		});
+		const proc = spawned[0];
+		const incarnation = manager.getSummary(taskId)?.runtimeSessionIncarnationId ?? "";
+
+		// agy 上报空输入框就绪：composerReady 置 true，会话保持 running，进入 500ms 延迟粘贴窗口
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("agent");
+
+		// 用户立刻点入并按 Shift+Tab 切出 Plan Mode（含 CSI Z 与夹带焦点报告的 Kitty CSI 9;2u）
+		manager.writeInput(taskId, Buffer.from("\u001b[Z"));
+		manager.writeInput(taskId, Buffer.from("\u001b[I\u001b[9;2u"));
+		expect(proc.writes).toEqual(["\u001b[Z", "\u001b[I\u001b[9;2u"]);
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("agent");
+
+		// 等待 bracketed paste 写出（不带 CR），紧接着在 750ms 沉降窗内再按 Shift+Tab 并触发 agy 重发 idle -
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待 Antigravity 写出延迟初始提示词粘贴框架",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => proc.firstPaste,
+		);
+		manager.writeInput(taskId, Buffer.from("\u001b[Z"));
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+		// 在途粘贴期间的 idle - 不得提前翻成 awaiting_review
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("agent");
+		expect(manager.getSummary(taskId)?.reviewReason).toBeNull();
+
+		// 等待 750ms 沉降结束并写出提交用 \r
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待 Antigravity 写出初始提示词提交回车",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => proc.writes.includes("\r"),
+		);
+		expect(proc.writes.join("")).toContain("检查本机部署状态并开始执行");
+
+		// Queue 中已登记初始提示词（未被误取消）
+		const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
+		const entries = getTaskEntries(snapshot, taskId);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.managedDelivery?.messageType).toBe("session_startup");
+		expect(entries[0]?.managedDelivery?.sourceLabel).toBe("初始提示");
+		expect(entries[0]?.deliveryState).toBe("handed_to_transport");
+
+		// 模拟 agy 建立原生会话并确认首发，确保回执落盘干净收尾
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} working ${NEW_CONVERSATION_ID}\u0007`);
+		manager.confirmAcceptedAgentConversationInput(taskId, {
+			observedAtMs: Date.now(),
+			eventId: `antigravity:${NEW_CONVERSATION_ID}:startup-0`,
+			nativeSessionId: NEW_CONVERSATION_ID,
+			runtimeSessionIncarnationId: incarnation,
+			submittedPromptText: entries[0]?.text ?? "",
+		});
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待初始提示词 Queue 条目确认送达",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			async () => {
+				const settledSnapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
+				return getTaskEntries(settledSnapshot, taskId)[0]?.deliveryState === "settled_delivered";
+			},
+		);
+	});
+
+	it("粘贴前遇真实人工输入（普通文本、Ctrl+C 或 Shift+Tab 混入文本）：取消粘贴、Antigravity 立即对账回 awaiting_review 并在 Queue 留痕", async (context) => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: spawner,
+			enableManagedTaskPromptDeliveryRecording: true,
+		});
+		managersToDispose.push(manager);
+
+		const workspaceId = "ws-agy-human-cancel";
+		for (const scenario of [
+			{ taskId: "agy-cancel-text", bytes: "先别发" },
+			{ taskId: "agy-cancel-ctrl-c", bytes: "\u0003" },
+			{ taskId: "agy-cancel-mixed", bytes: "\u001b[Za" },
+		]) {
+			await manager.startTaskSession({
+				workspaceId,
+				taskId: scenario.taskId,
+				agentId: "antigravity",
+				binary: "agy",
+				args: [],
+				cwd: home,
+				prompt: `待取消首发 ${scenario.taskId}`,
+				startInPlanMode: true,
+			});
+			const proc = spawned[spawned.length - 1];
+			const incarnation = manager.getSummary(scenario.taskId)?.runtimeSessionIncarnationId ?? "";
+			proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+			expect(manager.getSummary(scenario.taskId)?.turnOwner).toBe("agent");
+
+			manager.writeInput(scenario.taskId, Buffer.from(scenario.bytes));
+
+			// 立即对账回 awaiting_review，不再卡死在虚假 running
+			const summaryAfterCancel = manager.getSummary(scenario.taskId);
+			expect(summaryAfterCancel?.turnOwner).toBe("user");
+			expect(summaryAfterCancel?.userTurnKind).toBe("review");
+			expect(summaryAfterCancel?.reviewReason).toBe("hook");
+
+			// Queue 补记一条 cancelled 的初始提示词记录
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: `等待 ${scenario.taskId} 在 Queue 记录取消条目`,
+					softDeadlineMsExpectedOnUncontendedHost: 2_500,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+				},
+				async () => {
+					const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
+					return getTaskEntries(snapshot, scenario.taskId).some((entry) => entry.deliveryState === "cancelled");
+				},
+			);
+			const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
+			const entries = getTaskEntries(snapshot, scenario.taskId);
+			expect(entries).toHaveLength(1);
+			expect(entries[0]?.managedDelivery?.messageType).toBe("session_startup");
+			expect(entries[0]?.managedDelivery?.terminalDeliveryReceipt).toEqual({
+				status: "delivery_failed",
+				reason: "cancelled_before_delivery",
+			});
+			expect(entries[0]?.lastDeliveryFailureNote).toContain("人工终端输入");
+			expect(proc.writes.some((chunk) => chunk.includes("\u001b[200~"))).toBe(false);
+		}
+	});
+
+	it("空输入框就绪后执行围栏阻止首发，未写入的会话退出假运行", async (context) => {
+		const { spawned, spawner } = createFakePtyEnvironment();
+		let fenced = false;
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: spawner,
+			readTaskExecutionFence: () =>
+				fenced ? { reasonCode: "task_releasing_to_peer_instance", message: "任务正在迁移" } : null,
+		});
+		managersToDispose.push(manager);
+		const taskId = "agy-fenced-startup";
+		await manager.startTaskSession({
+			workspaceId: "ws-agy-fenced-startup",
+			taskId,
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: createIsolatedHome(),
+			prompt: "围栏生效后不应写入",
+			startInPlanMode: true,
+		});
+		const incarnation = manager.getSummary(taskId)?.runtimeSessionIncarnationId;
+		spawned[0].emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("agent");
+		fenced = true;
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待首发被拦截后恢复空闲回合",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => manager.getSummary(taskId)?.userTurnKind === "review",
+		);
+		expect(spawned[0].writes).toEqual([]);
+	});
+
+	it("Antigravity 粘贴后等待回车期间被人工输入接管时，立即从 running 对账回 awaiting_review（不再假运行）", async (context) => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: spawner,
+			enableManagedTaskPromptDeliveryRecording: true,
+		});
+		managersToDispose.push(manager);
+
+		const workspaceId = "ws-agy-post-paste-human-takeover";
+		const taskId = "agy-post-paste-takeover";
+		await manager.startTaskSession({
+			workspaceId,
+			taskId,
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "粘贴后被人工接管的首发正文",
+			startInPlanMode: true,
+		});
+		const proc = spawned[0];
+		const incarnation = manager.getSummary(taskId)?.runtimeSessionIncarnationId ?? "";
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待写出粘贴框架",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => proc.firstPaste,
+		);
+		// 沉降期间重发 idle - 先被抑制保持 running
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("agent");
+
+		// 随后用户输入普通字符接管：必须取消自动回车并立刻对账回 awaiting_review
+		manager.writeInput(taskId, Buffer.from("x"));
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("user");
+		expect(manager.getSummary(taskId)?.userTurnKind).toBe("review");
+		expect(manager.getSummary(taskId)?.reviewReason).toBe("hook");
+		expect(proc.writes.includes("\r")).toBe(false);
+
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待被接管的在途首发落盘失败状态",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			async () => {
+				const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId);
+				return getTaskEntries(snapshot, taskId)[0]?.deliveryState === "settled_failed";
+			},
+		);
+	});
+
+	it("带历史种子启动在粘贴沉降期间收到重复 idle <seedId> 不提前翻 review；进入 working 后再 idle 正常交还", async (context) => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: spawner,
+			enableManagedTaskPromptDeliveryRecording: true,
+		});
+		managersToDispose.push(manager);
+
+		const convDbDir = join(home, ".gemini", "antigravity-cli", "conversations");
+		mkdirSync(convDbDir, { recursive: true });
+		writeFileSync(join(convDbDir, `${SEED_CONVERSATION_ID}.db`), "placeholder", "utf8");
+
+		const workspaceId = "ws-agy-seeded-in-flight";
+		const taskId = "agy-seeded-in-flight";
+		await manager.startTaskSession({
+			workspaceId,
+			taskId,
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "历史种子粘贴在途保护正文",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+		});
+		const proc = spawned[0];
+		const incarnation = manager.getSummary(taskId)?.runtimeSessionIncarnationId ?? "";
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle ${SEED_CONVERSATION_ID}\u0007`);
+
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待历史种子写出粘贴框架",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => proc.firstPaste,
+		);
+		// 750ms 沉降窗内再次收到 idle <seedId>：不得提前翻成 awaiting_review
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle ${SEED_CONVERSATION_ID}\u0007`);
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("agent");
+
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待历史种子写出提交回车",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => proc.writes.includes("\r"),
+		);
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} working ${SEED_CONVERSATION_ID}\u0007`);
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle ${SEED_CONVERSATION_ID}\u0007`);
+		expect(manager.getSummary(taskId)?.turnOwner).toBe("user");
+		expect(manager.getSummary(taskId)?.userTurnKind).toBe("review");
+
+		// 核对已入队后停止该测试会话
+		const deliveredEntries = getTaskEntries(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId), taskId);
+		expect(deliveredEntries).toHaveLength(1);
+		expect(deliveredEntries[0]?.managedDelivery?.messageType).toBe("session_startup");
+		manager.stopTaskSession(taskId);
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待历史种子测试会话停止后 Queue 落定",
+				softDeadlineMsExpectedOnUncontendedHost: 2_500,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			async () =>
+				getTaskEntries(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId), taskId)[0]
+					?.deliveryState === "settled_failed",
+		);
+	});
 });

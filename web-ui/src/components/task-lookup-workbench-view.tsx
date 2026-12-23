@@ -1,7 +1,9 @@
 import { splitAgentPromptImageAttachmentReferences } from "@runtime-agent-prompt-image-attachment-reference";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId as isPeerProject } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { ArrowLeft, ExternalLink, Plus, Search, Send, Square } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { TaskWorkbench } from "@/components/detail-panels/task-workbench";
+import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { TaskLookupTurnExecutionDetails } from "@/components/task-lookup-turn-execution-details";
 import { TaskLookupTurnQuestion } from "@/components/task-lookup-turn-question";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
@@ -20,6 +22,7 @@ import { useResizeDrag } from "@/resize/use-resize-drag";
 import type { TaskLookupCandidate } from "@/runtime/task-lookup-conversation-query";
 import { LocalStorageKey } from "@/storage/local-storage-store";
 import { useJsonLocalStorageValue } from "@/utils/react-use";
+import { TaskEvidenceSearchPanel } from "./task-evidence-search-panel";
 
 type TaskLookupWorkbenchModule = "query_history" | "candidate_details" | "query_scope_and_executor";
 const MODULE_LABELS: Record<TaskLookupWorkbenchModule, string> = {
@@ -64,14 +67,18 @@ function TaskLookupExecutorSettings({ controller }: { controller: TaskLookupWork
 }
 
 export function TaskLookupWorkbenchView({
+	workspaceId = null,
+	includeAllProjectsByDefault = false,
 	controller,
 	projects,
 	onOpenTask,
 	returnLabel = "返回任务",
 }: {
+	workspaceId?: string | null;
+	includeAllProjectsByDefault?: boolean;
 	controller: TaskLookupWorkbenchController;
 	projects: readonly { id: string; name: string }[];
-	onOpenTask: (projectId: string, taskId: string) => void;
+	onOpenTask: (projectId: string, taskId: string, createdAt?: number) => void;
 	returnLabel?: string;
 }) {
 	const isMobile = useIsMobile();
@@ -85,6 +92,13 @@ export function TaskLookupWorkbenchView({
 		LocalStorageKey.TaskLookupWorkbenchSlotRatio,
 		0.5,
 	);
+	const { showEvidence: showSearch, setShowEvidence: setShowSearch, evidenceSeed } = controller;
+	const selectedProjects = evidenceSeed?.workspaceIds;
+	const searchProject = selectedProjects?.[0] ?? workspaceId;
+	const searchAll = !selectedProjects?.length && (evidenceSeed?.allProjects ?? includeAllProjectsByDefault);
+	const hasLocalContext = Boolean(controller.contextWorkspaceId && !isPeerProject(controller.contextWorkspaceId));
+	const questionRef = useRef<HTMLTextAreaElement>(null);
+	const focusCitation = useRef(false);
 	const [mobilePanel, setMobilePanel] = useState<"conversation" | TaskLookupWorkbenchModule>("conversation");
 	const [previewRequestKey, setPreviewRequestKey] = useState(0);
 	const [isPreparingQuestionImages, setIsPreparingQuestionImages] = useState(false);
@@ -112,7 +126,14 @@ export function TaskLookupWorkbenchView({
 			shouldFollowLatestTurnRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
 			lastDisplayedTurnIdRef.current = latestTurnIdForScrollRestorationRef.current;
 		}
-	}, [conversationId, mobilePanel]);
+	}, [conversationId, mobilePanel, showSearch]);
+	useLayoutEffect(() => {
+		if (showSearch || !focusCitation.current || !questionRef.current) return;
+		focusCitation.current = false;
+		const input = questionRef.current;
+		input.focus();
+		input.setSelectionRange(input.value.length, input.value.length);
+	}, [showSearch]);
 	const latestTurnId = controller.conversation?.turns.at(-1)?.turnId;
 	const conversationRevision = controller.conversation?.revision;
 	useLayoutEffect(() => {
@@ -467,6 +488,7 @@ export function TaskLookupWorkbenchView({
 				</p>
 				<TaskPromptComposer
 					key={conversationId ?? "new"}
+					textareaRef={questionRef}
 					aria-label="查卡问题"
 					value={controller.draftQuestion}
 					onValueChange={(value) => controller.setQuestionDraftForConversation(conversationId ?? null, value)}
@@ -521,14 +543,52 @@ export function TaskLookupWorkbenchView({
 			className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
 		>
 			<header className="flex min-h-10 shrink-0 items-center gap-2 border-b border-border bg-surface-1 px-2">
-				<Button icon={<ArrowLeft size={14} />} onClick={controller.close}>
+				<Button
+					className={isMobile ? MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME : undefined}
+					icon={<ArrowLeft size={14} />}
+					onClick={controller.close}
+				>
 					{returnLabel}
 				</Button>
 				<span className="min-w-0 truncate text-sm font-medium">
-					AI 查卡{controller.conversation ? ` · ${controller.conversation.title}` : ""}
+					{showSearch
+						? "搜会话"
+						: `AI 查卡${controller.conversation ? ` · ${controller.conversation.title}` : ""}`}
 				</span>
+				<Button
+					className={cn("ml-auto shrink-0", isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
+					aria-expanded={showSearch}
+					aria-controls="task-evidence-search"
+					disabled={showSearch && !hasLocalContext}
+					onClick={() => setShowSearch((value) => !value)}
+				>
+					{showSearch ? "返回 AI 查卡" : "搜会话"}
+				</Button>
 			</header>
-			{isMobile ? (
+			<TaskEvidenceSearchPanel
+				key={JSON.stringify([searchProject, searchAll, evidenceSeed?.id])}
+				hidden={!showSearch}
+				initialQuery={evidenceSeed?.evidenceQuery}
+				workspaceId={searchProject}
+				projects={projects}
+				selectedProjects={selectedProjects}
+				hasLocalContext={hasLocalContext}
+				projectName={projects.find((project) => project.id === searchProject)?.name}
+				includeAllProjectsByDefault={searchAll}
+				onOpenTask={(project, id, createdAt) => {
+					controller.close();
+					onOpenTask(project, id, createdAt);
+				}}
+				draftUnavailable={controller.isPending || controller.isLoading || isPreparingQuestionImages}
+				onAddToDraft={(citation) => {
+					const draft = controller.draftQuestion;
+					controller.setDraftQuestion(draft ? `${draft}\n\n${citation}` : citation);
+					focusCitation.current = true;
+					setMobilePanel("conversation");
+					setShowSearch(false);
+				}}
+			/>
+			{showSearch ? null : isMobile ? (
 				<>
 					<nav aria-label="查卡工作台页签" className="flex shrink-0 overflow-x-auto border-b border-border">
 						{(["conversation", ...Object.keys(MODULE_LABELS)] as const).map((panel) => (

@@ -47,6 +47,7 @@ export function buildSession(overrides: Partial<ObservedSession> = {}): Observed
 		reclaimedAfterIdle: overrides.reclaimedAt != null,
 		endedSinceAt: null,
 		automaticRecoveryPending: false,
+		holdsQueuedMessagesAfterFailure: false,
 		explicitlyStopped: false,
 		parkedOnExecutionIds: null,
 		progressEntries: [{ outcome: "completed", recordedAt: NOW - 31 * MINUTE }],

@@ -22,10 +22,17 @@ import {
 	ChevronUp,
 	Copy,
 	FileText,
+	FileWarning,
+	Hourglass,
 	Link2,
 	Link2Off,
+	Paperclip,
+	Play,
+	Repeat,
 	RotateCcw,
+	Send,
 	X,
+	Zap,
 } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 
@@ -35,6 +42,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import type { QueuedTaskPromptDeliveryQueueController } from "@/hooks/use-queued-task-prompt-delivery-queue-controller";
 import type { QueuedTaskPromptDeliveryDebugReference } from "@/runtime/queued-task-prompt-delivery-debug-reference";
 import {
+	describeAgentTurnFailureDeliveryHold,
 	describeQueuedTaskPromptDeliveryLateConfirmation,
 	describeQueuedTaskPromptDeliveryMatchedHumanDelivery,
 	describeQueuedTaskPromptDeliveryStatusChip,
@@ -213,9 +221,11 @@ function QueuedPromptDeliveryMetadata({
 function QueuedPromptTextPreviewAndFullTextCopy({
 	projection,
 	fetchFullText,
+	shouldPrefetchFullText = true,
 }: {
 	projection: RuntimeQueuedTaskPromptDeliveryProjection;
 	fetchFullText: (queueEntryId: string) => Promise<string | null>;
+	shouldPrefetchFullText?: boolean;
 }): React.ReactElement {
 	const [preparedFullText, setPreparedFullText] = useState<{
 		queueEntryId: string;
@@ -228,11 +238,22 @@ function QueuedPromptTextPreviewAndFullTextCopy({
 	const [copyFeedback, setCopyFeedback] = useState("");
 	const [showManualCopy, setShowManualCopy] = useState(false);
 	const requestGeneration = useRef(0);
+	const completedFetchRef = useRef<{
+		queueEntryId: string;
+		fetchFullText: typeof fetchFullText;
+		readRetryGeneration: number;
+	} | null>(null);
 	const isCurrentPreparedText =
 		preparedFullText?.queueEntryId === projection.queueEntryId && preparedFullText.fetchFullText === fetchFullText;
 	const fullText = isCurrentPreparedText ? preparedFullText.text : null;
 	const isLoading = !isCurrentPreparedText || preparedFullText.isLoading;
 	useEffect(() => {
+		if (!shouldPrefetchFullText) return;
+		const alreadyCompleted =
+			completedFetchRef.current?.queueEntryId === projection.queueEntryId &&
+			completedFetchRef.current?.fetchFullText === fetchFullText &&
+			completedFetchRef.current?.readRetryGeneration === readRetryGeneration;
+		if (alreadyCompleted) return;
 		const generation = ++requestGeneration.current;
 		const readIdentity = { queueEntryId: projection.queueEntryId, fetchFullText };
 		setPreparedFullText({ ...readIdentity, text: null, isLoading: true });
@@ -242,13 +263,19 @@ function QueuedPromptTextPreviewAndFullTextCopy({
 		void fetchFullText(projection.queueEntryId)
 			.catch(() => null)
 			.then((text) => {
-				if (generation === requestGeneration.current)
+				if (generation === requestGeneration.current) {
+					completedFetchRef.current = {
+						queueEntryId: projection.queueEntryId,
+						fetchFullText,
+						readRetryGeneration,
+					};
 					setPreparedFullText({ ...readIdentity, text, isLoading: false });
+				}
 			});
 		return () => {
 			requestGeneration.current += 1;
 		};
-	}, [fetchFullText, projection.queueEntryId, readRetryGeneration]);
+	}, [fetchFullText, projection.queueEntryId, readRetryGeneration, shouldPrefetchFullText]);
 	const copyFullText = async () => {
 		if (fullText === null) return;
 		const generation = requestGeneration.current;
@@ -456,9 +483,12 @@ function QueuedPromptSourceBadge({
 }): React.ReactElement | null {
 	const source = projection.managedDelivery?.sourceLabel ?? projection.programmaticInjectionSource;
 	const strategy = projection.managedDelivery?.deliveryStrategy ?? "after_agent_turn";
+	const strategyLabel = strategy === "immediate" ? "即时" : strategy === "session_startup" ? "启动时提交" : "等待空闲";
+	const StrategyIcon = strategy === "immediate" ? Zap : strategy === "session_startup" ? Play : Hourglass;
+	const attachmentCount = projection.managedDelivery?.imageAttachmentCount ?? 0;
 	return (
 		<span
-			className="inline-flex min-w-0 flex-wrap items-center gap-x-1 text-[11px] leading-4 text-text-secondary"
+			className="inline-flex min-w-0 flex-wrap items-center gap-x-1.5 text-[11px] leading-4 text-text-secondary"
 			data-delivery-message-type={projection.managedDelivery?.messageType}
 		>
 			{isProgrammaticInjectionProjection(projection) ? (
@@ -468,13 +498,28 @@ function QueuedPromptSourceBadge({
 			)}
 			<span>{describeTaskPromptDeliveryMessageType(projection)}</span>
 			{source ? <span className="break-all">· {source}</span> : null}
-			<span>· {strategy === "immediate" ? "即时" : strategy === "session_startup" ? "启动时提交" : "等待空闲"}</span>
-			{(projection.managedDelivery?.imageAttachmentCount ?? 0) > 0 ? (
-				<span>· {projection.managedDelivery?.imageAttachmentCount} 个附件</span>
+			<Tooltip content={`投递策略：${strategyLabel}`}>
+				<span className="inline-flex items-center" role="img" aria-label={strategyLabel}>
+					<StrategyIcon size={10} className="shrink-0" aria-hidden="true" />
+				</span>
+			</Tooltip>
+			{attachmentCount > 0 ? (
+				<Tooltip content={`${attachmentCount} 个附件`}>
+					<span
+						role="img"
+						className="inline-flex items-center gap-0.5 tabular-nums"
+						aria-label={`${attachmentCount} 个附件`}
+					>
+						<Paperclip size={10} className="shrink-0" aria-hidden="true" />
+						<span>{attachmentCount}</span>
+					</span>
+				</Tooltip>
 			) : null}
 			{projection.sourcePromptLibraryEntryTextChangedSinceEnqueue ? (
 				<Tooltip content="库中正文已修改，本次投递仍使用登记时的版本。">
-					<span className="text-status-orange">· 库条目已修改</span>
+					<span className="inline-flex items-center text-status-orange" role="img" aria-label="库条目已修改">
+						<FileWarning size={11} className="shrink-0" aria-hidden="true" />
+					</span>
 				</Tooltip>
 			) : null}
 		</span>
@@ -491,6 +536,7 @@ function PendingQueuedPromptRow({
 	isLastPending,
 	isChainedFromPrevious,
 	isChainedToNext,
+	shouldPrefetchFullText,
 	controller,
 }: {
 	isTaskAgentExecutionDisabled: boolean;
@@ -502,9 +548,11 @@ function PendingQueuedPromptRow({
 	isLastPending: boolean;
 	isChainedFromPrevious: boolean;
 	isChainedToNext: boolean;
+	shouldPrefetchFullText: boolean;
 	controller: QueuedTaskPromptDeliveryQueueController;
 }): React.ReactElement {
 	const isInFlight = isQueuedTaskPromptDeliveryInFlight(projection);
+	const agentTurnFailureHoldWording = describeAgentTurnFailureDeliveryHold(projection.agentTurnFailureDeliveryHold);
 	const blockReasonWording = describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason);
 	return (
 		<div
@@ -521,9 +569,16 @@ function PendingQueuedPromptRow({
 				) : null}
 				<QueuedPromptStatusChip projection={projection} />
 				<QueuedPromptSourceBadge projection={projection} />
-				<span className="text-[11px] leading-4 tabular-nums text-text-secondary">
-					尝试次数：{projection.deliveryAttemptCount}
-				</span>
+				<Tooltip content={`尝试次数：${projection.deliveryAttemptCount}`}>
+					<span
+						role="img"
+						className="inline-flex items-center gap-0.5 text-[11px] leading-4 tabular-nums text-text-secondary"
+						aria-label={`尝试次数：${projection.deliveryAttemptCount}`}
+					>
+						<Repeat size={10} className="shrink-0" aria-hidden="true" />
+						<span>{projection.deliveryAttemptCount}</span>
+					</span>
+				</Tooltip>
 				<div className="ml-auto flex items-center gap-0.5">
 					{allowDeliveryOrderEditing && isTaskPromptDeliveryWaitingForAgentTurn(projection) ? (
 						<>
@@ -564,7 +619,11 @@ function PendingQueuedPromptRow({
 					) : null}
 				</div>
 			</div>
-			<QueuedPromptTextPreviewAndFullTextCopy projection={projection} fetchFullText={controller.fetchFullText} />
+			<QueuedPromptTextPreviewAndFullTextCopy
+				projection={projection}
+				fetchFullText={controller.fetchFullText}
+				shouldPrefetchFullText={shouldPrefetchFullText}
+			/>
 			<QueuedPromptDeliveryMetadata projection={projection} nowEpochMs={nowEpochMs} />
 			<QueuedPromptDebugReferenceDisclosure
 				projection={projection}
@@ -585,6 +644,25 @@ function PendingQueuedPromptRow({
 					>
 						保留
 					</Button>
+				</div>
+			) : agentTurnFailureHoldWording ? (
+				<div className="mt-1 flex items-center gap-1.5 text-[11px] leading-4 text-status-orange">
+					<AlertTriangle size={12} className="shrink-0" />
+					<span className="flex-1">{agentTurnFailureHoldWording}</span>
+					{/* 严格按队列顺序投递：放行后面的条目，队首仍会挡住它，点了等于没点。想先发它可以先上移。 */}
+					{isFirstPending ? (
+						<Button
+							variant="ghost"
+							size="xs"
+							icon={<Send size={12} />}
+							disabled={isTaskAgentExecutionDisabled}
+							onClick={() =>
+								void controller.releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure(projection.queueEntryId)
+							}
+						>
+							现在发送
+						</Button>
+					) : null}
 				</div>
 			) : blockReasonWording ? (
 				<p className="mt-1 text-[11px] leading-4 text-text-tertiary">{blockReasonWording}</p>
@@ -646,11 +724,13 @@ function SettledQueuedPromptRow({
 	isTaskAgentExecutionDisabled,
 	projection,
 	nowEpochMs,
+	shouldPrefetchFullText,
 	controller,
 }: {
 	isTaskAgentExecutionDisabled: boolean;
 	projection: RuntimeQueuedTaskPromptDeliveryProjection;
 	nowEpochMs: number;
+	shouldPrefetchFullText: boolean;
 	controller: QueuedTaskPromptDeliveryQueueController;
 }): React.ReactElement {
 	const canRequeue =
@@ -665,9 +745,16 @@ function SettledQueuedPromptRow({
 			<div className="mb-1 flex flex-wrap items-center gap-1.5">
 				<QueuedPromptStatusChip projection={projection} />
 				<QueuedPromptSourceBadge projection={projection} />
-				<span className="text-[11px] leading-4 tabular-nums text-text-secondary">
-					尝试次数：{projection.deliveryAttemptCount}
-				</span>
+				<Tooltip content={`尝试次数：${projection.deliveryAttemptCount}`}>
+					<span
+						role="img"
+						className="inline-flex items-center gap-0.5 text-[11px] leading-4 tabular-nums text-text-secondary"
+						aria-label={`尝试次数：${projection.deliveryAttemptCount}`}
+					>
+						<Repeat size={10} className="shrink-0" aria-hidden="true" />
+						<span>{projection.deliveryAttemptCount}</span>
+					</span>
+				</Tooltip>
 				<div className="ml-auto flex items-center gap-0.5">
 					{canRequeue ? (
 						<Tooltip
@@ -700,7 +787,11 @@ function SettledQueuedPromptRow({
 					</Tooltip>
 				</div>
 			</div>
-			<QueuedPromptTextPreviewAndFullTextCopy projection={projection} fetchFullText={controller.fetchFullText} />
+			<QueuedPromptTextPreviewAndFullTextCopy
+				projection={projection}
+				fetchFullText={controller.fetchFullText}
+				shouldPrefetchFullText={shouldPrefetchFullText}
+			/>
 			<QueuedPromptDeliveryMetadata projection={projection} nowEpochMs={nowEpochMs} />
 			<QueuedPromptDebugReferenceDisclosure
 				projection={projection}
@@ -867,6 +958,7 @@ function QueuedTaskPromptDeliveryHistorySection({
 
 export function QueuedTaskPromptDeliveryQueuePanel({
 	isTaskAgentExecutionDisabled = false,
+	isPanelVisible = true,
 	controller,
 	headerContent,
 	headerNavigationContent,
@@ -875,6 +967,8 @@ export function QueuedTaskPromptDeliveryQueuePanel({
 	headerNavigationContent?: ReactNode;
 	headerEndActions?: ReactNode;
 	isTaskAgentExecutionDisabled?: boolean;
+	// 面板在桌面被换出格位或在手机处于非 Queue 页签时为 false，跳过条目的全文快照预取。
+	isPanelVisible?: boolean;
 	controller: QueuedTaskPromptDeliveryQueueController;
 	headerContent?: ReactNode;
 }): React.ReactElement {
@@ -1050,6 +1144,7 @@ export function QueuedTaskPromptDeliveryQueuePanel({
 									}
 									isChainedFromPrevious={isChainedFromPrevious}
 									isChainedToNext={isChainedToNext}
+									shouldPrefetchFullText={isPanelVisible}
 									controller={controller}
 								/>
 								{nextPendingProjection &&
@@ -1076,6 +1171,7 @@ export function QueuedTaskPromptDeliveryQueuePanel({
 								key={projection.queueEntryId}
 								projection={projection}
 								nowEpochMs={nowEpochMs}
+								shouldPrefetchFullText={isPanelVisible}
 								controller={controller}
 							/>
 						))}

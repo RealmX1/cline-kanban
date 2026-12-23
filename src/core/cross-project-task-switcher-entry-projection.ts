@@ -50,21 +50,24 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 	initiativesById: ReadonlyMap<string, RuntimeInitiative> | undefined,
 ): RuntimeCrossProjectTaskSwitcherEntry {
 	const initiative = card.taskInitiativeId ? initiativesById?.get(card.taskInitiativeId) : undefined;
+	const activity = buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(card, sessionFacts);
+	const backlogTaskHasLaunchHistory =
+		columnId === "backlog"
+			? hasTaskCardMainSessionLaunchHistory(
+					card,
+					sessionFacts?.hasPriorConversation === true,
+					sessionFacts?.ownedBackgroundWaitRuntimeSessionIncarnationId,
+				)
+			: undefined;
 	return {
-		...buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(card, sessionFacts),
+		...activity,
 		columnId,
-		...(columnId === "backlog"
-			? {
-					backlogTaskAgentId: card.agentId ?? null,
-					backlogTaskHasLaunchHistory: hasTaskCardMainSessionLaunchHistory(
-						card,
-						sessionFacts?.hasPriorConversation === true,
-						sessionFacts?.ownedBackgroundWaitRuntimeSessionIncarnationId,
-					),
-				}
-			: {}),
+		backlogTaskHasLaunchHistory,
+		// 首启前沿用原卡选择，避免旧的失败尝试覆盖刚保存的 Agent。
+		agentId: backlogTaskHasLaunchHistory === false ? (card.agentId ?? null) : activity.agentId,
 		taskShelvingState: card.taskShelvingState,
 		userTurnKind: sessionFacts?.userTurnKind ?? null,
+		...(sessionFacts?.agentTurnFailureType ? { agentTurnFailureType: sessionFacts.agentTurnFailureType } : {}),
 		isParkedAwaitingDispatchedBackgroundWork: sessionFacts?.isParkedAwaitingDispatchedBackgroundWork ?? false,
 		...(sessionFacts?.activeBackgroundWork ? { activeBackgroundWork: sessionFacts.activeBackgroundWork } : {}),
 		codexNativeTurnVerificationPending: sessionFacts?.codexNativeTurnVerificationPending ?? undefined,

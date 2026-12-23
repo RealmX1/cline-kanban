@@ -44,17 +44,21 @@ describe("全局系统概况入口", () => {
 			observeRuntimeSystemLoadAndRuntimeStatusSnapshot(snapshot);
 			root.render(<Workbench />);
 		});
-		expect(container.textContent).toContain("CPU 24%");
+		expect(container.textContent).toContain("24%");
 		expect(container.textContent).toContain("18/32 GB");
+		expect(container.querySelector("svg.lucide-cpu")).not.toBeNull();
+		expect(container.querySelector("svg.lucide-memory-stick")).not.toBeNull();
 		act(() => {
 			observeRuntimeSystemLoadAndRuntimeStatusSnapshot({ ...snapshot, cpuUsagePercent: 50 });
 		});
-		expect(container.textContent).toContain("CPU 50%");
+		expect(container.textContent).toContain("50%");
 		expect(parentRenderCount).toBe(1);
 		act(() => vi.advanceTimersByTime(15_001));
-		expect(container.textContent).toContain("数据已过期");
+		expect(container.querySelector("svg.lucide-clock-alert")).not.toBeNull();
+		expect(container.querySelector("button")?.getAttribute("title")).toContain("数据已过期");
 		act(() => observeRuntimeSystemLoadAndRuntimeStatusSnapshot({ ...snapshot, sampledAtEpochMs: Date.now() }));
-		expect(container.textContent).not.toContain("数据已过期");
+		expect(container.querySelector("svg.lucide-clock-alert")).toBeNull();
+		expect(container.querySelector("button")?.getAttribute("title")).not.toContain("数据已过期");
 	});
 
 	it("手机保持有可访问名称的图标入口，展开后展示完整指标与连接状态", () => {
@@ -87,7 +91,8 @@ describe("全局系统概况入口", () => {
 			});
 			root.render(<RuntimeSystemLoadAndRuntimeStatus isMobile={false} />);
 		});
-		expect(container.textContent).toContain("CPU 0%");
+		expect(container.textContent).toContain("0%");
+		expect(container.querySelector("button")?.getAttribute("title")).toContain("CPU 0%");
 		act(() => container.querySelector("button")?.click());
 		expect(document.body.textContent).toContain("暂不可用");
 	});

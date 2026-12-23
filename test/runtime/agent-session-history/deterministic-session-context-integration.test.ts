@@ -23,6 +23,7 @@ import {
 	loadTaskConversationHistoryPage,
 } from "../../../src/agent-session-history/task-conversation-history-page";
 import { collectTaskMainSessionHandoverMaterial } from "../../../src/agent-session-history/task-main-session-handover-material-provider";
+import { pruneTreeStructuredTranscriptJsonlToActiveBranch } from "../../../src/agent-session-history/verified-canonical-session-transcript-reader";
 import { registerTaskConversationSessionCommands } from "../../../src/commands/task-conversation-session";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import {
@@ -120,6 +121,135 @@ afterEach(async () => {
 });
 
 describe("deterministic-session-context-core 端到端接入回归", () => {
+	it("Claude 多次压缩仅恢复有效主链，逻辑父节点缺失时须核实保留片段与摘要锚点", async () => {
+		const dir = await makeTempDir("claude-compact-");
+		const transcriptPath = join(dir, "snapshot.jsonl");
+		const user = (uuid: string, parentUuid: string | null) => ({
+			type: "user",
+			uuid,
+			parentUuid,
+			message: { role: "user", content: uuid },
+		});
+		const boundary = { type: "system", subtype: "compact_boundary", parentUuid: null };
+		const segment = { headUuid: "head", tailUuid: "tail", anchorUuid: "summary" };
+		const transcript = (
+			overrides: Partial<typeof segment> = {},
+			logicalParentUuid = "missing",
+			tailSessionId = "main",
+			outerHead?: string,
+			rewindSummary = false,
+		) =>
+			[
+				user("root", null),
+				user("head", "root"),
+				user("abandoned", "head"),
+				{ ...user("tail", "head"), sessionId: tailSessionId },
+				{ ...user("side", "tail"), isSidechain: true },
+				{
+					...boundary,
+					uuid: "first",
+					logicalParentUuid,
+					compactMetadata: { preservedSegment: { ...segment, ...overrides } },
+				},
+				{ type: "attachment", uuid: "attachment", parentUuid: "first" },
+				{ ...user("summary", "attachment"), isCompactSummary: true },
+				user("active", rewindSummary ? "attachment" : "summary"),
+				user("rewound", "active"),
+				{
+					...boundary,
+					uuid: "second",
+					logicalParentUuid: outerHead ? "missing-outer" : "active",
+					compactMetadata: outerHead
+						? { preservedSegment: { headUuid: outerHead, tailUuid: "active", anchorUuid: "latest" } }
+						: undefined,
+				},
+				{ ...user("latest", "second"), isCompactSummary: true },
+			]
+				.map((r) => JSON.stringify({ sessionId: "main", ...r }))
+				.join("\n");
+		const ids = (jsonl: string) =>
+			jsonl
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line).uuid);
+		await writeFile(transcriptPath, transcript());
+		const snapshot = await readCanonicalSessionTranscriptJsonlFromPaths({
+			transcriptPaths: [transcriptPath],
+			agentId: "claude",
+		});
+		const nested = transcript({}, "missing", "main", "head");
+		const pruned = (jsonl: string) => ids(pruneTreeStructuredTranscriptJsonlToActiveBranch(jsonl, "claude"));
+		expect(pruned(nested)).toEqual(ids(snapshot?.jsonlText ?? ""));
+		// 同一条链上的逻辑父节点可能早于本次保留的末条消息。
+		for (const logical of ["root", "head", "tail"]) {
+			expect(pruned(transcript({}, logical))).toEqual(ids(snapshot?.jsonlText ?? ""));
+		}
+		// 不能跨分支拼接。片段有歧义或与逻辑父不连通时，仍只沿确证的逻辑父回溯。
+		const suffix = ["first", "attachment", "summary", "active", "second", "latest"];
+		expect(pruned(transcript({}, "abandoned"))).toEqual(["root", "head", "abandoned", ...suffix]);
+		for (const invalid of [
+			transcript({ headUuid: "abandoned" }, "root"),
+			transcript({ anchorUuid: "attachment" }, "root"),
+			transcript({}, "root", "other"),
+		])
+			expect(pruned(invalid)).toEqual(["root", ...suffix]);
+		// 第二次压缩的逻辑父落在第一次压缩之后，保留片段的头可能还在第一次压缩之前。
+		const withOuterParent = (head: string) =>
+			transcript({}, "missing", "main", head).replace('"missing-outer"', '"summary"');
+		expect(pruned(withOuterParent("head"))).toEqual(["root", "head", "tail", ...suffix]);
+		expect(pruned(withOuterParent("abandoned"))).toEqual([
+			"root",
+			"head",
+			"tail",
+			"first",
+			"attachment",
+			"summary",
+			"second",
+			"latest",
+		]);
+		expect(pruned(transcript({ headUuid: "abandoned" }, "missing", "main", "head"))).toEqual(["second", "latest"]);
+		expect(pruned(transcript({}, "missing", "main", "abandoned"))).toEqual(["second", "latest"]);
+		expect(pruned(transcript({}, "missing", "main", undefined, true))).toEqual([
+			"first",
+			"attachment",
+			"active",
+			"second",
+			"latest",
+		]);
+		const duplicate = JSON.stringify({ sessionId: "main", ...user("tail", null) });
+		expect(ids(snapshot?.jsonlText ?? "")).toEqual([
+			"root",
+			"head",
+			"tail",
+			"first",
+			"attachment",
+			"summary",
+			"active",
+			"second",
+			"latest",
+		]);
+		for (const bad of [
+			transcript({ headUuid: "abandoned" }),
+			transcript({ tailUuid: "side" }),
+			transcript({ anchorUuid: "attachment" }),
+			transcript({ anchorUuid: "latest" }),
+			transcript({}, "side"),
+			transcript({}, "active"),
+			transcript({}, "missing", "other"),
+			transcript({}, "tail", "other"),
+			`${duplicate}\n${transcript()}`,
+		]) {
+			expect(ids(pruneTreeStructuredTranscriptJsonlToActiveBranch(bad, "claude"))).toEqual([
+				"first",
+				"attachment",
+				"summary",
+				"active",
+				"second",
+				"latest",
+			]);
+		}
+	});
+
 	it("文档阅读器底层提升 Claude 问答+自由备注+计划+工具拒绝为一等公民，且透传 c80f4 11 通道信号与 4 KiB 叙事安全阀", async () => {
 		const dir = await makeTempDir("dscc-claude-");
 		const transcriptPath = join(dir, "claude.jsonl");
@@ -597,7 +727,7 @@ describe("deterministic-session-context-core 端到端接入回归", () => {
 		const homeDir = await makeTempDir("dscc-home-");
 		process.env.HOME = homeDir;
 		const transcriptPath = join(homeDir, "main-claude.jsonl");
-		const fakeSecret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+		const fakeSecret = `sk-ant-api03-${"A".repeat(52)}`;
 		const records = [
 			{
 				type: "user",

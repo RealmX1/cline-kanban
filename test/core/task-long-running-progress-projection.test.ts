@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { extractClaudeTodoWriteEntriesFromHookPayload } from "../../src/commands/hooks";
 import type {
+	QueuedTaskPromptDeliveryEntry,
 	RuntimeBoardData,
 	RuntimeTaskSessionSummary,
 	TaskCommandExecutionRecord,
@@ -20,6 +21,7 @@ import {
 	resolveNativePlanSnapshotForDisplay,
 } from "../../src/core/task-long-running-progress-projection";
 import { buildTaskLongRunningProgressSnapshot } from "../../src/server/task-long-running-progress-aggregator";
+import * as promptQueueStore from "../../src/state/queued-task-prompt-delivery-store";
 import * as executionStore from "../../src/task-command-execution/task-command-execution-store";
 import {
 	readCodexRolloutLatestNativePlanResult,
@@ -612,6 +614,79 @@ describe("task-long-running-progress-projection", () => {
 		expect(snapshot?.taskCardUpdatedAt).toBe(98765);
 		expect(snapshot?.liveStatus.blockingSeverity).toBe("warning");
 		expect(snapshot?.liveStatus.waitingOn).toContain("plan_review");
+	});
+
+	it("触限期间排队的消息说明是在等恢复，但不提订阅限额；用户放行后回到通用说法", async () => {
+		const observedAtMs = Date.now() - 60_000;
+		const board: RuntimeBoardData = {
+			columns: [
+				{
+					id: "in_progress",
+					title: "In Progress",
+					cards: [
+						{
+							id: "ca6d3",
+							title: "触限的任务",
+							prompt: "test",
+							startInPlanMode: false,
+							baseRef: "main",
+							createdAt: 1000,
+							updatedAt: 2000,
+						},
+					],
+				},
+			],
+		};
+		const summary = makeBaseSummary({
+			turnOwner: "user",
+			userTurnKind: "error",
+			agentTurnFailureReportedByHarness: {
+				failureType: "rate_limit",
+				observedAtMs,
+				runtimeSessionIncarnationId: "inc-1",
+				turnSequence: 1,
+			},
+		});
+		const entry: QueuedTaskPromptDeliveryEntry = {
+			queueEntryId: "queued-1",
+			taskId: "ca6d3",
+			text: "恢复后再处理这一条",
+			deliverTogetherWithNextQueuedEntry: false,
+			sourcePromptLibraryEntryId: null,
+			sourcePromptLibraryEntryTextSha256: null,
+			deliveryState: "queued",
+			deliveryAttemptCount: 0,
+			lastAttemptedAt: null,
+			settledAt: null,
+			dispatchIdempotencyKey: null,
+			claimedForSessionIncarnationId: null,
+			claimedAtTurnSequence: null,
+			enqueuedAt: observedAtMs + 1_000,
+			expiresAt: observedAtMs + 86_400_000,
+			lastDeliveryFailureNote: null,
+			survivedRuntimeRestartAtEpochMs: null,
+			humanReconfirmedAfterRuntimeRestartAtEpochMs: null,
+		};
+		const readQueue = vi.spyOn(promptQueueStore, "readWorkspaceQueuedTaskPromptDeliverySnapshot");
+		try {
+			const read = async (queued: QueuedTaskPromptDeliveryEntry) => {
+				readQueue.mockResolvedValue({ entriesByTaskId: { ca6d3: [queued] } });
+				return (
+					await buildTaskLongRunningProgressSnapshot({
+						workspaceId: "non-existent-test-ws-id",
+						board,
+						summary,
+						taskId: "ca6d3",
+					})
+				)?.liveStatus;
+			};
+			const held = await read(entry);
+			expect(held?.blockingReason).toBe("上一轮因错误停下，消息等它恢复后再投递");
+			const released = await read({ ...entry, agentTurnFailureHoldReleasedByUserAtEpochMs: observedAtMs + 5_000 });
+			expect(released?.blockingReason).toBe("等待当前回合或前置条件满足后投递");
+		} finally {
+			readQueue.mockRestore();
+		}
 	});
 
 	it("registers getTaskLongRunningProgressSnapshot in peer instance read-only whitelist", () => {

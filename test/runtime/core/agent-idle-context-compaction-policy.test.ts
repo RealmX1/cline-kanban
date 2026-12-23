@@ -4,6 +4,7 @@ import {
 	computeIdleContextCompactionTiming,
 	evaluateSessionIdleContextCompactionEligibility,
 	type IdleContextCompactionCardGuardContext,
+	resolveCompactionRecovery,
 	resolveEffectiveIdleContextCompactionSettingsForAgent,
 } from "../../../src/core/agent-idle-context-compaction-policy";
 import {
@@ -93,12 +94,14 @@ describe("agent-idle-context-compaction-policy", () => {
 		});
 		expect(resolveEffectiveIdleContextCompactionSettingsForAgent(enabled, "antigravity")).toMatchObject({
 			enabled: true,
-			minContextTokens: 250_000,
+			minContextTokens: 350_000,
+			requiresStrictReadiness: true,
 			leadTimeBeforeExpiryMs: 6 * MINUTE_MS,
 		});
 		expect(resolveEffectiveIdleContextCompactionSettingsForAgent(enabled, "codex")).toMatchObject({
 			enabled: true,
-			minContextTokens: 250_000,
+			minContextTokens: 350_000,
+			requiresStrictReadiness: true,
 		});
 		expect(resolveEffectiveIdleContextCompactionSettingsForAgent(enabled, "kimi")).toMatchObject({
 			enabled: false,
@@ -106,6 +109,75 @@ describe("agent-idle-context-compaction-policy", () => {
 		});
 	});
 
+	it("only relaxes for verified in-place recovery and respects higher overrides", () => {
+		const config = makeEnabledConfig();
+		expect(resolveEffectiveIdleContextCompactionSettingsForAgent(config, "codex", "same_session")).toMatchObject({
+			minContextTokens: 250_000,
+			requiresStrictReadiness: false,
+		});
+		for (const recovery of ["fork_only", "lossy", "unknown"] as const) {
+			expect(resolveEffectiveIdleContextCompactionSettingsForAgent(config, "codex", recovery)).toMatchObject({
+				minContextTokens: 350_000,
+				requiresStrictReadiness: true,
+			});
+		}
+		config.harnessOverrides.codex = { minContextTokens: 410_000 };
+		expect(resolveEffectiveIdleContextCompactionSettingsForAgent(config, "codex").minContextTokens).toBe(410_000);
+	});
+	it("ties in-place recovery to the verified live host and clears old usage on compaction or relaunch", () => {
+		const summary = makeSummary({
+			agentId: "codex",
+			contextUsage: {
+				usedTokens: 260_000,
+				windowTokens: null,
+				source: "last_input",
+				observedAtMs: 1,
+				recovery: "same_session",
+			},
+		});
+		expect(resolveCompactionRecovery(makeSummary({ antigravityCliVersionAtLaunch: "1.5.32" }))).toBe("same_session");
+		expect(resolveCompactionRecovery(makeSummary({ antigravityCliVersionAtLaunch: "1.5.33" }))).toBe("unknown");
+		expect(
+			resolveCompactionRecovery(
+				makeSummary({
+					antigravityCliVersionAtLaunch: "1.5.32",
+					lastAgentConversationPromptCacheReferenceObservation: null,
+				}),
+			),
+		).toBe("unknown");
+		const endpoint = {
+			socketPath: "/tmp/socket",
+			workspaceId: "ws",
+			conversationSessionId: summary.taskId,
+			runtimeSessionIncarnationId: "inc-1",
+			cliVersion: "0.172.0",
+		};
+		expect(resolveCompactionRecovery({ ...summary, codexNativeSessionControlEndpoint: endpoint })).toBe(
+			"same_session",
+		);
+		expect(
+			resolveCompactionRecovery({
+				...summary,
+				codexNativeSessionControlEndpoint: { ...endpoint, cliVersion: "0.173.0" },
+			}),
+		).toBe("unknown");
+		expect(
+			resolveCompactionRecovery({
+				...summary,
+				codexNativeSessionControlEndpoint: { ...endpoint, runtimeSessionIncarnationId: "inc-2" },
+			}),
+		).toBe("unknown");
+		expect(mergeSummaryWithFacets(summary, { runtimeSessionIncarnationId: "inc-2" }).contextUsage).toBeUndefined();
+		expect(
+			mergeSummaryWithFacets(summary, {
+				lastAgentConversationPromptCacheReferenceObservation: {
+					observedAtMs: summary.updatedAt,
+					evidenceKind:
+						"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request",
+				},
+			}).contextUsage,
+		).toBeUndefined();
+	});
 	it("triggers at min(cacheExpiry - 6m, reclamationEligible - 6m) and skips cold caches", () => {
 		const baseAnchor = 1_700_000_000_000;
 		const config = makeEnabledConfig();

@@ -72,7 +72,16 @@ it.skipIf(!packagedCliPath)(
 		await new Promise<void>((done) => modelServer.listen(0, "127.0.0.1", done));
 		const address = modelServer.address();
 		if (!address || typeof address === "string") throw new Error("隔离模型端口不可用");
+		const settingsRoot = join(h.fixture.isolatedHomeDirectoryPath, "isolated-readiness-settings");
+		mkdirSync(settingsRoot, { recursive: true });
+		writeFileSync(
+			join(settingsRoot, "kanban-model-provider-settings.json"),
+			JSON.stringify({
+				taskAssistanceRoutingSettings: { preferredModelProviderId: "deepseek", fallbackModelProviderId: null },
+			}),
+		);
 		Object.assign(h.environment, {
+			KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT: settingsRoot,
 			KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(
 				h.fixture.isolatedHomeDirectoryPath,
 				"isolated-relation-ledger",
@@ -166,9 +175,15 @@ it.skipIf(!packagedCliPath)(
 					?.cards.map((entry) => entry.id),
 			).toContain(card.id);
 			await page.reload();
+			// 统一任务视图默认显示精简行，悬停展开完整卡片后才能看到复核说明。
+			await page
+				.locator("[data-cross-project-task-switcher-row-in-place-expansion-state]")
+				.filter({ hasText: "[TEST]开启复核浏览器验收" })
+				.first()
+				.hover();
 			await page.getByText("隔离依赖未满足，保留 Backlog。", { exact: false }).first().waitFor({ state: "visible" });
 			await page.screenshot({ path: join(h.evidenceDirectory, "backlog-readiness-held-desktop.png") });
-			await page.getByText("[TEST]开启复核浏览器验收", { exact: true }).first().click();
+			await page.locator("[data-task-card-title]").filter({ hasText: "[TEST]开启复核浏览器验收" }).first().click();
 			editor = page
 				.getByRole("dialog")
 				.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });
@@ -204,21 +219,31 @@ it.skipIf(!packagedCliPath)(
 				initialRevisionDeliveryCount,
 			);
 			expect(readFileSync(launchLog, "utf8").split("\n").filter(Boolean)).toHaveLength(1);
-			await page.getByText("[TEST]仅完成剩余边界", { exact: true }).first().click();
+			await page.mouse.move(0, 0);
+			await page.getByRole("button", { name: "打开任务：[TEST]仅完成剩余边界", exact: true }).first().press("Enter");
 			await page.locator(`[data-verification-anchor="task-detail:${card.id}"]`).waitFor({ state: "visible" });
 			await page.setViewportSize({ width: 390, height: 844 });
 			await page.reload();
-			await page.getByText("[TEST]仅完成剩余边界", { exact: true }).first().waitFor({ state: "visible" });
 			await page.locator(`[data-verification-anchor="task-detail:${card.id}"]`).waitFor({ state: "visible" });
-			await page.getByRole("button", { name: "展开任务卡", exact: true }).click();
-			await page.getByText("部分完成，当前条件已满足", { exact: false }).first().waitFor({ state: "visible" });
-			await page.getByRole("button", { name: "查看复核依据", exact: true }).last().click();
+			// 窄屏折叠标题可能被终端工具栏挤空，展开后在同一张手机卡片核对修订结果。
+			const header = page.locator("[data-mobile-focused-task-card-header]");
+			await header.getByRole("button", { name: "展开任务卡", exact: true }).click();
+			await header.getByText("[TEST]仅完成剩余边界", { exact: true }).waitFor({ state: "visible" });
+			await header.getByText("部分完成，当前条件已满足", { exact: false }).first().waitFor({ state: "visible" });
+			await header.getByRole("button", { name: "查看复核依据", exact: true }).click();
 			await page.getByText("只补齐浏览器验收剩余边界。", { exact: true }).waitFor({ state: "visible" });
 			await page.screenshot({ path: join(h.evidenceDirectory, "backlog-readiness-mobile.png") });
 			// 替身记录 PTY 收到的字节，未产生真实 harness 接受回执。
 			expect(
 				(await client.taskCardAction.readBacklogTaskStartReadinessReport.query({ taskId: card.id })).review.phase,
 			).toBe("waiting_for_evidence");
+		} catch (error) {
+			await browser
+				?.contexts()[0]
+				?.pages()[0]
+				?.screenshot({ path: join(h.evidenceDirectory, "readiness-failure.png") })
+				.catch(() => undefined);
+			throw error;
 		} finally {
 			if (workspaceId && taskId)
 				await h

@@ -115,6 +115,16 @@ describe("版本化本地发布的持久切换", () => {
 			releaseId: second.releaseId,
 			expected: a,
 		};
+		// 发出意图后拒绝的发布不能修改指针。
+		await expect(
+			switchLocalDeploymentActiveRelease({
+				...secondIntent,
+				guardPublication: async () => {
+					throw new Error("决定变更");
+				},
+			}),
+		).rejects.toThrow("决定变更");
+		expect(await readLocalDeploymentActiveRelease(releaseRootDirectoryPath)).toEqual(a);
 		const b = await switchLocalDeploymentActiveRelease(secondIntent);
 		const aAgain = await rollbackLocalDeploymentActiveRelease({
 			...base,

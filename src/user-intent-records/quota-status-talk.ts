@@ -49,3 +49,8 @@ export function rejectFreeTextCarryingQuotaInformation(
 export function containsQuotaPercentage(text: string) {
 	return QUOTA_SUBJECT_PATTERN.test(text) && /\d\s*[%％]/u.test(text);
 }
+
+/** 仅在整组材料已判为含受限状况时使用，保留与该状况无关的独立段落。 */
+export function containsQuotaStatusFragment(text: string) {
+	return QUOTA_SUBJECT_PATTERN.test(text) || REMAINING_STATUS_PATTERN.test(text) || /\d\s*[%％]/u.test(text);
+}

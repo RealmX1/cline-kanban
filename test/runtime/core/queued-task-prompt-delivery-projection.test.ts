@@ -3,7 +3,10 @@
 import { describe, expect, it } from "vitest";
 
 import type { QueuedTaskPromptDeliveryEntry } from "../../../src/core/api-contract";
-import { QUEUED_TASK_PROMPT_DELIVERY_TEXT_PREVIEW_MAX_LENGTH } from "../../../src/core/api-contract";
+import {
+	QUEUED_TASK_PROMPT_DELIVERY_TEXT_PREVIEW_MAX_LENGTH,
+	runtimeQueuedTaskPromptDeliveryProjectionSchema,
+} from "../../../src/core/api-contract";
 import { QUEUED_TASK_PROMPT_DELIVERY_EXPIRY_MS } from "../../../src/core/queued-task-prompt-delivery-dispatch-eligibility";
 import {
 	buildRuntimeQueuedTaskPromptDeliveryProjection,
@@ -203,5 +206,43 @@ describe("queued-task-prompt-delivery-projection — 按 task 分组", () => {
 		});
 		expect(Object.keys(projected)).toEqual(["task-1"]);
 		expect(projected["task-1"].map((entry) => entry.queueEntryId)).toEqual(["a", "b"]);
+	});
+});
+
+describe("queued-task-prompt-delivery-projection — 触限、登录与账单错误的暂扣说明", () => {
+	const hold = { failureType: "rate_limit" };
+	const project = (
+		entry: Partial<QueuedTaskPromptDeliveryEntry> = {},
+		dispatchBlockReason:
+			| "agent_still_generating"
+			| "awaiting_human_reconfirmation_after_runtime_restart"
+			| null = "agent_still_generating",
+	) =>
+		buildRuntimeQueuedTaskPromptDeliveryProjection(makeEntry(entry), {
+			...baseInput,
+			resolveDispatchBlockReasonForQueuedEntry: () => dispatchBlockReason,
+			resolveAgentTurnFailureDeliveryHoldForQueuedEntry: () => hold,
+		});
+
+	it("暂扣就是当前生效的原因时给出，且沿用旧实例认识的阻塞枚举值", () => {
+		const projected = project();
+		expect(projected).toMatchObject({
+			dispatchBlockReason: "agent_still_generating",
+			agentTurnFailureDeliveryHold: hold,
+		});
+		// 旧实例按自己那份枚举解析投影：只要枚举值不新增，整条消息就读得出来，多出的字段会被剥掉。
+		expect(
+			runtimeQueuedTaskPromptDeliveryProjectionSchema
+				.omit({ agentTurnFailureDeliveryHold: true })
+				.safeParse(projected).success,
+		).toBe(true);
+	});
+
+	it("别的原因排在前面、或条目已不在等发时不给", () => {
+		expect(project({}, "awaiting_human_reconfirmation_after_runtime_restart")).not.toHaveProperty(
+			"agentTurnFailureDeliveryHold",
+		);
+		expect(project({}, null)).not.toHaveProperty("agentTurnFailureDeliveryHold");
+		expect(project({ deliveryState: "settled_delivered" })).not.toHaveProperty("agentTurnFailureDeliveryHold");
 	});
 });

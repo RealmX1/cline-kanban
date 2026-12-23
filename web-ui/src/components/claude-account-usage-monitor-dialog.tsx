@@ -4,16 +4,22 @@ import {
 	CheckCheck,
 	ChevronDown,
 	ChevronRight,
+	Database,
+	Pause,
+	Play,
 	RefreshCw,
 	Settings,
 	ShieldAlert,
 	ShieldCheck,
 	ShieldOff,
+	Terminal,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
+import { Tooltip } from "@/components/ui/tooltip";
 import {
 	acknowledgeAllClaudeAccountUsageAnomalies,
 	acknowledgeClaudeAccountUsageAnomaly,
@@ -436,14 +442,19 @@ export function ClaudeAccountUsageMonitorDialog({
 				? "border-border bg-surface-2 text-text-secondary"
 				: "border-status-orange/50 bg-status-orange/15 text-status-orange";
 
-	const headerIcon = showActiveAlert ? (
-		<ShieldAlert size={16} className="text-status-red" />
-	) : status === "disabled" || status === "auth_required" ? (
-		<ShieldOff size={16} className="text-text-tertiary" />
-	) : status === "healthy" ? (
-		<ShieldCheck size={16} className="text-status-green" />
-	) : (
-		<ShieldAlert size={16} className="text-status-orange" />
+	const headerIcon = (
+		<span className="inline-flex items-center gap-1.5">
+			<AgentBrandIcon agentId="claude" size={16} />
+			{showActiveAlert ? (
+				<ShieldAlert size={16} className="text-status-red" />
+			) : status === "disabled" || status === "auth_required" ? (
+				<ShieldOff size={16} className="text-text-tertiary" />
+			) : status === "healthy" ? (
+				<ShieldCheck size={16} className="text-status-green" />
+			) : (
+				<ShieldAlert size={16} className="text-status-orange" />
+			)}
+		</span>
 	);
 
 	return (
@@ -488,6 +499,7 @@ export function ClaudeAccountUsageMonitorDialog({
 								variant={snapshot?.settings.enabled ? "ghost" : "primary"}
 								size="sm"
 								disabled={isSavingSettings || !snapshot}
+								icon={snapshot?.settings.enabled ? <Pause size={13} /> : <Play size={13} />}
 								onClick={() => void handleToggleEnabled()}
 							>
 								{snapshot?.settings.enabled ? "暂停监测" : "启用监测"}
@@ -815,9 +827,25 @@ export function ClaudeAccountUsageMonitorDialog({
 													)}
 												</strong>
 											</span>
-											<span className="text-[11px] text-text-tertiary">
-												{sample.reading.source === "claude_json_cache" ? "cache" : "pty"}
-											</span>
+											<Tooltip
+												content={
+													sample.reading.source === "claude_json_cache"
+														? "采样来源：本地 cache"
+														: "采样来源：PTY 探针"
+												}
+											>
+												<span
+													role="img"
+													className="inline-flex items-center text-text-tertiary"
+													aria-label={sample.reading.source === "claude_json_cache" ? "cache" : "pty"}
+												>
+													{sample.reading.source === "claude_json_cache" ? (
+														<Database size={12} aria-hidden="true" />
+													) : (
+														<Terminal size={12} aria-hidden="true" />
+													)}
+												</span>
+											</Tooltip>
 										</div>
 									</div>
 								))}

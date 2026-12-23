@@ -7,6 +7,7 @@ import { isReadOnlyHistoricalQueuedDelivery } from "./retired-message-delivery-h
 // 阻塞原因要靠调用方注入一个解析器，而不是在这里直接读 summary：summary 来自三条 transport 的服务，
 // 「PTY 单飞槽被占」则要问终端管理器——那些都是运行时对象，这个模块要保持能被表格化单测。
 
+import type { AgentTurnFailureDeliveryHold } from "./agent-turn-failure-reported-by-harness";
 import type {
 	QueuedTaskPromptDeliveryEntry,
 	QueuedTaskPromptDispatchBlockReason,
@@ -24,6 +25,10 @@ export interface BuildQueuedTaskPromptDeliveryProjectionsInput {
 	resolveDispatchBlockReasonForQueuedEntry: (
 		entry: QueuedTaskPromptDeliveryEntry,
 	) => QueuedTaskPromptDispatchBlockReason | null;
+	// 同一条目此刻是否因上一轮的错误暂扣。缺省 = 调用方没有会话摘要可查。
+	resolveAgentTurnFailureDeliveryHoldForQueuedEntry?: (
+		entry: QueuedTaskPromptDeliveryEntry,
+	) => AgentTurnFailureDeliveryHold | null;
 	// prompt library 里每条条目此刻正文的 sha256。null = 这次没读到库（读失败 / 调用方没提供），
 	// 此时一律不下「改过没有」的结论——说不知道，比说错强。
 	currentPromptLibraryEntryTextSha256ByEntryId: ReadonlyMap<string, string> | null;
@@ -74,6 +79,18 @@ export function buildRuntimeQueuedTaskPromptDeliveryProjection(
 		!isReadOnlyHistoricalDelivery && entry.deliveryState === "queued" && !awaitingDispatch
 			? "expired"
 			: entry.deliveryState;
+	const dispatchBlockReason =
+		entry.deliveryState === "handed_to_transport" &&
+		entry.nativeIndependentUserTurnBeforeSubmissionQueryRecovery?.recoveredAtEpochMs === null
+			? "awaiting_native_independent_user_turn_query_retry"
+			: awaitingDispatch
+				? input.resolveDispatchBlockReasonForQueuedEntry(entry)
+				: null;
+	// 只在它就是当前生效的那条阻塞时给出：别的原因（等重启确认、托管在别处）排在前面时，按钮和文案都该说那一条。
+	const agentTurnFailureDeliveryHold =
+		awaitingDispatch && dispatchBlockReason === "agent_still_generating"
+			? (input.resolveAgentTurnFailureDeliveryHoldForQueuedEntry?.(entry) ?? null)
+			: null;
 	return {
 		...(entry.nativeIndependentUserTurnSubmissionProgress
 			? { nativeIndependentUserTurnSubmissionProgress: entry.nativeIndependentUserTurnSubmissionProgress }
@@ -98,13 +115,8 @@ export function buildRuntimeQueuedTaskPromptDeliveryProjection(
 		textPreview: buildQueuedTaskPromptDeliveryTextPreview(entry.text),
 		textLength: entry.text.length,
 		deliverTogetherWithNextQueuedEntry: entry.deliverTogetherWithNextQueuedEntry,
-		dispatchBlockReason:
-			entry.deliveryState === "handed_to_transport" &&
-			entry.nativeIndependentUserTurnBeforeSubmissionQueryRecovery?.recoveredAtEpochMs === null
-				? "awaiting_native_independent_user_turn_query_retry"
-				: awaitingDispatch
-					? input.resolveDispatchBlockReasonForQueuedEntry(entry)
-					: null,
+		dispatchBlockReason,
+		...(agentTurnFailureDeliveryHold ? { agentTurnFailureDeliveryHold } : {}),
 		awaitsHumanReconfirmationAfterRuntimeRestart:
 			!isReadOnlyHistoricalDelivery &&
 			isQueuedTaskPromptDeliveryAwaitingHumanReconfirmationAfterRuntimeRestart(entry),

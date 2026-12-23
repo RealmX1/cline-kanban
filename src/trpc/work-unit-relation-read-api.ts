@@ -3,6 +3,7 @@ import { readCodexTaskCreationSourceRequest } from "../agent-session-history/obs
 import type { InterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import {
 	buildUnavailableTaskCreationOrigin,
+	classifyTaskCreationSource,
 	type GetTaskCreationOriginRequest,
 	type GetTaskCreationOriginResponse,
 } from "../core/task-creation-origin-contract";
@@ -281,21 +282,34 @@ export function createWorkUnitRelationReadApi(
 	return {
 		getTaskCreationOrigin: (workspaceScope, input) =>
 			readTaskCreationOriginWithoutFailing(deps, workspaceScope, input),
-		getTaskCreatorCategories: ({ workspaceId }, { tasks }) =>
-			readProjectionTranslatingLedgerUnavailability(deps, ({ projectionState }) =>
-				tasks.map(({ taskId, createdAt }) => {
+		getTaskCreatorCategories: ({ workspaceId }, { tasks, includeSources }) =>
+			readProjectionTranslatingLedgerUnavailability(deps, ({ projectionState }) => {
+				const origins = tasks.map(({ taskId, createdAt }) => {
 					const identity = findKanbanBoardCardIdentityForTaskCreationOrigin(projectionState, {
 						workUnitType: "kanban_board_card",
 						workspaceId,
 						taskId,
 						taskIncarnationCreatedAtEpochMs: createdAt,
 					});
-					const origin = assembleTaskCreationOriginOfKanbanBoardCardIdentity(projectionState, identity, {
+					return assembleTaskCreationOriginOfKanbanBoardCardIdentity(projectionState, identity, {
 						localKanbanInstance: null,
 					});
-					return origin.recordState === "recorded" ? (origin.creator?.creatorCategory ?? null) : null;
-				}),
-			),
+				});
+				if (!includeSources) {
+					return origins.map((origin) =>
+						origin.recordState === "recorded" ? (origin.creator?.creatorCategory ?? null) : null,
+					);
+				}
+				const sources = origins.map((origin) => {
+					if (
+						origin.notRecordedReason === "card_unknown_to_relation_ledger" ||
+						origin.notRecordedReason === "claimed_from_other_kanban_instance_without_imported_creation_origin"
+					)
+						return null;
+					return classifyTaskCreationSource(origin.creator);
+				});
+				return { sources, matches: sources.map((source) => (source === null ? null : source === "manual")) };
+			}),
 		getDirectlyRelatedTaskPreviewPage: async (input) => {
 			const lookupKanbanInstanceDisplayName = buildKanbanInstanceDisplayNameLookup(
 				await readKanbanInstanceIdentitiesWithoutFailing(deps),

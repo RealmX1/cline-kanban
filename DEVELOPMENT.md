@@ -222,8 +222,9 @@ adapters) and `src/terminal/kimi-hook-config.ts` (Kimi's TOML hooks) — update 
 when those change.
 
 - Claude
-  - `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure` emit `to_in_progress`
-  - `Stop`, `PermissionRequest`, and `Notification` with `permission_prompt` emit `to_review`
+  - `UserPromptSubmit`, `PostToolUse`, `PostToolUseFailure`, and `Notification` with `quota_auto_resume_fired` emit `to_in_progress`
+  - `Stop`, `StopFailure`, `PermissionRequest`, and `Notification` with `permission_prompt` emit `to_review`
+  - a turn that ends on an API error (usage limit, 5xx, lost connection, login, billing) fires `StopFailure` and never `Stop`. The card shows the error, and the `error` type is kept on the session summary; see [`docs/automatic-agent-failure-continuation.md`](docs/automatic-agent-failure-continuation.md#claude-出错停下)
 - Codex
   - wrapper enables TUI session logging and maps:
     - `task_started` and `exec_command_begin` to `to_in_progress`

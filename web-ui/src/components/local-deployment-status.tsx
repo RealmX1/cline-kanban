@@ -1,5 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import { Copy, PackageCheck, PackageSearch } from "lucide-react";
+import { ArrowDown, ArrowUp, Copy, GitFork, PackageCheck, PackageSearch } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/components/ui/cn";
 import { KANBAN_DEV_PROJECT_GITHUB_SLUG } from "@/config/issue-reporting-urls";
@@ -149,7 +149,26 @@ export function LocalDeploymentStatus({ projects }: { projects: RuntimeProjectSu
 				>
 					{commit ? <PackageCheck size={15} /> : <PackageSearch size={15} />}
 					{commit ? <code className="hidden text-text-secondary lg:inline">{commit.slice(0, 7)}</code> : null}
-					<span className="max-[769px]:hidden">{label}</span>
+					{delta?.ahead && delta.behind ? (
+						<span className="inline-flex items-center gap-0.5 max-[769px]:hidden">
+							<GitFork size={12} aria-hidden="true" />
+							<span>
+								{delta.ahead}/{delta.behind}
+							</span>
+						</span>
+					) : delta?.behind ? (
+						<span className="inline-flex items-center gap-0.5 max-[769px]:hidden">
+							<ArrowDown size={12} aria-hidden="true" />
+							<span>{delta.behind}</span>
+						</span>
+					) : delta?.ahead ? (
+						<span className="inline-flex items-center gap-0.5 max-[769px]:hidden">
+							<ArrowUp size={12} aria-hidden="true" />
+							<span>{delta.ahead}</span>
+						</span>
+					) : label === "已追平" ? null : (
+						<span className="max-[769px]:hidden">{label}</span>
+					)}
 				</button>
 			</Popover.Trigger>
 			<Popover.Portal>

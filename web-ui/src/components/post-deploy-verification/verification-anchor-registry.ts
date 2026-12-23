@@ -41,9 +41,13 @@ export function crossProjectTaskSwitcherFocusedTaskVisibilityPanelAnchorKey(): s
 }
 
 // 统一任务视图（docs/viewing-system-scope-grouping-and-activity-window.md）的 View 控件（分组 / 时间窗 / 排序）
-// 与视图级项目 / 设备筛选。首页页头与 Focus View 左栏头部各一份，同时只渲染其一；全局单例、不带 id。
+// 与视图级项目 / 设备、创建来源筛选。首页页头与 Focus View 左栏头部各一份，同时只渲染其一；全局单例、不带 id。
 export function viewingSystemViewControlsAnchorKey(): string {
 	return "viewing-system-view-controls";
+}
+
+export function viewingSystemCreationFilterAnchorKey(): string {
+	return "viewing-system-creation-filter";
 }
 
 export function viewingSystemProjectDeviceFilterAnchorKey(): string {

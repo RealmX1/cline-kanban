@@ -11,7 +11,10 @@ import {
 	unwrapAntigravityUserInputContent,
 } from "../../../src/agent-session-history/antigravity-native-transcript";
 import { readCompleteJsonLinesBackwards } from "../../../src/agent-session-history/bounded-agent-transcript-reader";
-import { readNativeAgentConversationActivity } from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
+import {
+	readNativeAgentConversationActivity,
+	shouldResetAntigravityRewindBaseline,
+} from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
 import { parseNativeAgentConversationTranscriptActivity } from "../../../src/agent-session-history/native-agent-conversation-transcript-activity";
 import {
 	probePersistedAgentTranscriptLastConversationProgress,
@@ -311,6 +314,96 @@ describe("Antigravity 原生转录基础设施与按文档阅读", () => {
 		});
 	});
 
+	it("重建基线仍能通知已闭合的提问对账，识别压缩边界", async () => {
+		const home = createIsolatedHome();
+		const created_at = "2026-12-04T08:01:00Z";
+		writeAntigravityTranscript(home, CONVERSATION_ID, [
+			{
+				step_index: 1,
+				model: "gemini-4-neon-high",
+				type: "PLANNER_RESPONSE",
+				source: "MODEL",
+				status: "DONE",
+				created_at,
+				tool_calls: [{ name: "ask_question" }],
+			},
+			{ step_index: 2, type: "GENERIC", source: "MODEL", status: "DONE", created_at },
+			{ step_index: 3, type: "CHECKPOINT", source: "SYSTEM", status: "DONE", created_at },
+		]);
+		const result = await readNativeAgentConversationActivity({
+			workspaceId: "ws",
+			summary: makeSummary(),
+			observedAtMs: Date.parse(created_at) + 25000,
+			cursor: null,
+		});
+		expect(result?.antigravityTranscriptTailStepObservation).toMatchObject({
+			observedAskQuestionLifecycleActivity: true,
+			pendingAskQuestion: null,
+		});
+		expect(result?.antigravityEndsInCheckpoint).toBe(true);
+		const path = buildAntigravityNativeTranscriptPath(home, CONVERSATION_ID);
+		if (!path) throw Error("missing transcript");
+		appendFileSync(
+			path,
+			`${JSON.stringify({ step_index: 4, type: "CHECKPOINT", source: "SYSTEM", status: "DONE", created_at })}\n`,
+		);
+		const appended = await readNativeAgentConversationActivity({
+			workspaceId: "ws",
+			summary: makeSummary(),
+			observedAtMs: Date.parse(created_at) + 30000,
+			cursor: result?.cursor ?? null,
+		});
+		expect(appended?.antigravityEndsInCheckpoint).toBe(true);
+		expect(result?.events).toEqual([]);
+	});
+	it("有回退证据时只保留同一回复的读数，旧回退不撤销更晚的手动压缩", () => {
+		const ref = (stepIndex: number) => ({
+			observedAtMs: 100,
+			evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate" as const,
+			antigravityNativeResponse: { nativeSessionId: CONVERSATION_ID, stepIndex, modelId: "gemini-4-neon-high" },
+		});
+		const compacted = {
+			observedAtMs: 150,
+			evidenceKind:
+				"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request" as const,
+		};
+		expect(shouldResetAntigravityRewindBaseline(undefined, ref(4), true, 90)).toBe(true);
+		expect(shouldResetAntigravityRewindBaseline(ref(2), ref(4), true, 90)).toBe(true);
+		expect(shouldResetAntigravityRewindBaseline(ref(4), ref(4), true, 90)).toBe(false);
+		expect(shouldResetAntigravityRewindBaseline(compacted, undefined, false, 90)).toBe(false);
+		expect(shouldResetAntigravityRewindBaseline(compacted, undefined, false, 200)).toBe(true);
+	});
+	it.each([0, 310000])("回退后的基线按新分支选择缓存与进度，填充长度 %i", async (size) => {
+		const home = createIsolatedHome();
+		const created_at = "2026-12-04T08:01:00Z";
+		const response = (step_index: number, model: string) => ({
+			step_index,
+			model,
+			type: "PLANNER_RESPONSE",
+			source: "MODEL",
+			status: "DONE",
+			created_at,
+		});
+		writeAntigravityTranscript(home, CONVERSATION_ID, [
+			response(12, "gemini-4-neon-high"),
+			{ type: "GENERIC", source: "MODEL", step_index: 13, created_at, content: "a".repeat(size) },
+			{ type: "USER_INPUT", source: "USER_EXPLICIT", step_index: 4, created_at, content: "新分支" },
+			response(5, "gemini-4-carbon"),
+		]);
+		const result = await readNativeAgentConversationActivity({
+			workspaceId: "ws",
+			summary: makeSummary(),
+			observedAtMs: Date.parse(created_at) + 25000,
+			cursor: null,
+		});
+		expect(result?.antigravityBaselineContainsRewind).toBe(true);
+		expect(result?.antigravityBaselineRewindAtMs).toBe(Date.parse(created_at));
+		expect(result?.antigravityTranscriptTailStepObservation?.highestStepIndex).toBe(5);
+		expect(result?.antigravityTranscriptTailStepObservation?.observedStepIndexRewind).toBeUndefined();
+		expect(result?.antigravityPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId).toBe(
+			"gemini-4-carbon",
+		);
+	});
 	it("缓存补读只采用长转录的连续尾窗，超长追加行之后还能读到新模型", async () => {
 		const home = createIsolatedHome();
 		const created_at = "2026-12-04T08:01:00Z";

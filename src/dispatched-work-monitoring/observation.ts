@@ -101,8 +101,10 @@ export interface ObservedSession {
 	 * （快照之后还可能被别的更新刷新）。上一次交棒的时刻不能用——崩溃和中断不更新它。
 	 */
 	endedSinceAt: number | null;
-	/** 系统已经排定了自动恢复（网络或容量类失败的自动续跑、连接重试）：这时不需要人知道。 */
+	/** 已经排定了自动恢复（看板的自动续跑、连接重试，或 Claude 触限后自己等限制解除）：这时不需要人知道。 */
 	automaticRecoveryPending: boolean;
+	/** 上一轮因触限、登录或账单错误停下，排队消息正按规则暂扣：消息没发出去不算卡住。 */
+	holdsQueuedMessagesAfterFailure: boolean;
 	/** 用户显式 Stop；读不到为 unknown。 */
 	explicitlyStopped: boolean | "unknown";
 	/** 会话声称在等的后台执行；没有在等则为 null。 */

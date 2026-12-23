@@ -83,6 +83,7 @@ export interface AssertedRelationRowFromPanelSubjectPerspective {
 	isUnilaterallyDeclaredByAnotherWorkUnitWithoutConfirmation: boolean;
 	relationAssertionRationaleOneSentence: string;
 	relationAssertionEvidencePointers: string[];
+	rawAssertedRelationKindSpecificAttributes: Record<string, unknown>;
 	assertedRelationKindSpecificAttributeSummaryEntries: AssertedRelationKindSpecificAttributeSummaryEntry[];
 	relationFirstEstablishedAt: number;
 	relationLastUpdatedAt: number;
@@ -383,6 +384,7 @@ export function buildWorkUnitAssertedRelationNeighborhoodPresentation(input: {
 				}),
 			relationAssertionRationaleOneSentence: relation.relationAssertionRationaleOneSentence,
 			relationAssertionEvidencePointers: relation.relationAssertionEvidencePointers ?? [],
+			rawAssertedRelationKindSpecificAttributes: relation.assertedRelationKindSpecificAttributes ?? {},
 			assertedRelationKindSpecificAttributeSummaryEntries: buildAssertedRelationKindSpecificAttributeSummaryEntries({
 				assertedRelationKindSpecificAttributes: relation.assertedRelationKindSpecificAttributes ?? {},
 				relationAssertionRationaleOneSentence: relation.relationAssertionRationaleOneSentence,

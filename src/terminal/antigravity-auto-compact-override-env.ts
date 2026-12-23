@@ -1,5 +1,39 @@
+import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { basename, delimiter, resolve } from "node:path";
+import { promisify } from "node:util";
 import { DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE } from "../core/api-contract";
 
+const runVersion = promisify(execFile);
+
+// 只识别受管的 agy 客户端。不可识别的包装器、预发布和探测失败留在保守档。
+export async function readAntigravityLaunchVersion(
+	binary: string,
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+): Promise<string | undefined> {
+	if (basename(binary) !== "agy" || (!binary.includes("/") && !env.PATH)) return undefined;
+	try {
+		const candidates =
+			binary === "agy"
+				? (env.PATH ?? "")
+						.split(delimiter)
+						.filter((dir) => dir.length > 0)
+						.map((dir) => resolve(cwd, dir, binary))
+				: [resolve(cwd, binary)];
+		for (const candidate of candidates) {
+			const metadata = await stat(candidate).catch(() => null);
+			if (!metadata) continue;
+			if (!metadata.isFile() || (metadata.mode & 0o111) === 0) continue;
+			// agy 可以是按工作目录或环境选择版本的 shim，同一文件也须按本次启动实测。
+			const { stdout } = await runVersion(candidate, ["--version"], { env, cwd, timeout: 2000, maxBuffer: 4096 });
+			return /^(?:Antigravity CLI )?v?(\d+\.\d+\.\d+)$/u.exec(stdout.trim())?.[1];
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
+}
 export const ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 
 export interface AntigravityAutoCompactOverridePolicy {

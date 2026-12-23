@@ -568,6 +568,21 @@ describe("TerminalSessionManager", () => {
 			expect(recovered?.pid).toBe(999);
 		});
 
+		it("终端重连保留启动报错后的异常退出状态和退出码", () => {
+			const manager = new TerminalSessionManager();
+			const failure = {
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "error",
+				reviewReason: "error",
+				pid: null,
+				exitCode: 1,
+			} as const;
+			manager.hydrateFromRecord({ "task-1": createSummary({ state: "awaiting_review", ...failure }) });
+
+			expect(manager.recoverStaleSession("task-1")).toMatchObject(failure);
+		});
+
 		it("recoverStaleSession 反证：exited（进程已退仍等人审）仍判活跃 → 仍重置", () => {
 			const manager = new TerminalSessionManager();
 			manager.hydrateFromRecord({

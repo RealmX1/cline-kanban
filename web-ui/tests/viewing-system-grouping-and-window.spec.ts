@@ -255,7 +255,7 @@ test("Initiative 分组保留到期任务并在窄屏显示组头与 revisit 状
 	);
 	await expect(group).toBeVisible();
 	await expect(group).toContainText("Attention initiative");
-	await expect(group).toContainText("需 revisit 1");
+	await expect(group.getByRole("img", { name: "需 revisit 1" })).toBeVisible();
 	await expect.poll(() => rowTaskIds(page, "pinned")).toEqual(["a-pinned-old", "a-pinned"]);
 	await expect(group).toContainText("需 revisit ·");
 	await page.setViewportSize({ width: 390, height: 844 });

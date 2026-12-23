@@ -11,6 +11,7 @@ import { resolve } from "node:path";
 
 import { build } from "esbuild";
 import { describe, expect, it } from "vitest";
+import { reflectionPageRequestSchema } from "../../src/index";
 
 const CLI_ENTRYPOINT_RELATIVE_PATH = "src/cli.ts";
 
@@ -67,6 +68,23 @@ async function computeStaticImportClosureAndAllBundledModulesOfCliEntrypoint(): 
 }
 
 describe("cli entrypoint static import closure", () => {
+	it("包入口保留反思校验器，轻量 Hook 不打包它们", async () => {
+		expect(reflectionPageRequestSchema.parse({})).toEqual({ limit: 10 });
+		// 构建体积还受依赖路径长度影响，直接检查模块边界可以在较短的工作树路径下发现回归。
+		const { metafile } = await build({
+			entryPoints: ["src/kanban-agent-hook-cli.ts"],
+			bundle: true,
+			write: false,
+			metafile: true,
+			platform: "node",
+			format: "esm",
+			packages: "external",
+		});
+		const inputs = Object.keys(metafile.inputs);
+		expect(inputs).toContain("src/commands/hooks.ts");
+		expect(inputs).not.toContain("src/core/self-reflection-contract.ts");
+	});
+
 	it("命令型子命令的静态 import 闭包不含懒加载的 runtime server 栈", async () => {
 		const { staticImportClosureModuleRelativePaths, allBundledModuleRelativePaths } =
 			await computeStaticImportClosureAndAllBundledModulesOfCliEntrypoint();

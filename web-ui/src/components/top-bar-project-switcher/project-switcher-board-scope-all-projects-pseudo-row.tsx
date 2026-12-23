@@ -1,4 +1,4 @@
-import { Layers } from "lucide-react";
+import { Check, Layers } from "lucide-react";
 
 import { formatBoardOrFocusedTaskProjectScopeToggleHotkeyLabel } from "@/components/top-bar-project-switcher/board-or-focused-task-project-scope-toggle-hotkey-descriptor";
 import {
@@ -7,6 +7,7 @@ import {
 } from "@/components/top-bar-project-switcher/project-switcher-session-activity-counts";
 import type { ProjectSwitcherTableColumnVisibility } from "@/components/top-bar-project-switcher/project-switcher-table-column-definitions";
 import { cn } from "@/components/ui/cn";
+import { Tooltip } from "@/components/ui/tooltip";
 import type { RuntimeProjectSummary } from "@/runtime/types";
 
 /**
@@ -57,9 +58,15 @@ export function ProjectSwitcherBoardScopeAllProjectsPseudoRow({
 						All projects
 					</span>
 					{isBoardScopeAllProjectsSelected ? (
-						<span className="inline-flex shrink-0 items-center rounded-full bg-accent/20 px-1.5 py-px text-[10px] font-medium text-accent">
-							Current
-						</span>
+						<Tooltip content="Current scope" side="top">
+							<span
+								role="img"
+								aria-label="Current"
+								className="inline-flex shrink-0 items-center text-status-green"
+							>
+								<Check size={13} aria-hidden="true" />
+							</span>
+						</Tooltip>
 					) : null}
 				</div>
 				<div className="truncate text-[10px] text-text-secondary">

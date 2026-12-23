@@ -157,8 +157,22 @@ describe("applyAcpSessionUpdate", () => {
 	});
 
 	it("ignores session metadata updates instead of polluting the chat stream", () => {
-		const { context, emittedMessages } = createContext();
-		applyAcpSessionUpdate(context, notify({ sessionUpdate: "usage_update", used: 1, size: 2 } as never));
+		const { context, emittedMessages, emittedSummaries } = createContext();
+		const before = context.entry.summary;
+		const usage = notify({ sessionUpdate: "usage_update", used: 1, size: 2 } as never);
+		applyAcpSessionUpdate(context, usage);
+		applyAcpSessionUpdate(context, usage);
+		expect(emittedSummaries).toHaveLength(1);
+		expect(context.entry.summary).toMatchObject({
+			contextUsage: { usedTokens: 1, windowTokens: 2, source: "acp_usage" },
+			updatedAt: before.updatedAt,
+			turnOwner: before.turnOwner,
+		});
+		applyAcpSessionUpdate(
+			{ ...context, isReplayingPersistedConversationHistory: true },
+			notify({ sessionUpdate: "usage_update", used: 300, size: 400 } as never),
+		);
+		expect(emittedSummaries).toHaveLength(1);
 		applyAcpSessionUpdate(context, notify({ sessionUpdate: "available_commands_update", availableCommands: [] }));
 		expect(emittedMessages).toHaveLength(0);
 	});

@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../../../src/core/runtime-bound-kanban-cli-executable";
 import { getPersistedWorkspaceBoardFilePathById } from "../../../src/state/workspace-state";
@@ -174,7 +176,7 @@ it("建卡时间以快照日志为准：卡刚建好、还没重放进 board.jso
 	await expect(read("t0001")).rejects.toThrow();
 });
 
-it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有那一个问题和答复命令；答复后放行", async () => {
+it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有两种答复的后果和答复命令；答复后放行", async () => {
 	const decisionId = await dispatchThenRevise();
 	const denied = await hook({});
 	expect(denied).not.toBeNull();
@@ -183,7 +185,9 @@ it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有那�
 	};
 	expect(output.hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "deny" });
 	expect(output.hookSpecificOutput.permissionDecisionReason).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代`);
-	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("新的决定影响不影响你");
+	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("已有代码不用改就答 not_affected");
+	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("要改代码才答 adapted，先答复，再提交修正");
+	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("没有新提交就不能推送、交回和部署");
 	// Codex 把命令包在 shell 里、字段形状不同，同样拦得住；推送、远端交回、本机部署也拦。
 	expect(await hook({ agent: "codex", command: ["bash", "-lc", "git push origin HEAD"] })).not.toBeNull();
 	expect(await hook({ command: "kanban cross-device-sync sync-task publish --validated abc" })).not.toBeNull();
@@ -295,4 +299,114 @@ it("远端交回命令自己做的检查：依据变了的卡被拒，答复后�
 		["publish", "blocked"],
 		["publish", "allowed"],
 	]);
+});
+
+it("无持久转录的 Codex 子线程拒绝受阻操作，普通命令不向父会话上报", async () => {
+	const decisionId = await dispatchThenRevise();
+	const workspace = join(directory, ".cline", "kanban", "workspaces", "ws");
+	await mkdir(workspace, { recursive: true });
+	await writeFile(
+		join(workspace, "board.json"),
+		JSON.stringify({ columns: [{ id: "in_progress", cards: [{ id: TASK.taskId, createdAt: TASK.taskCreatedAt }] }] }),
+	);
+	const hookCli = fileURLToPath(new URL("../../../src/kanban-agent-hook-cli.ts", import.meta.url));
+	const run = (command: string) => {
+		const p = spawnSync(
+			process.execPath,
+			["--import", "tsx", hookCli, "hooks", "codex-hook", "--event", "activity", "--source", "codex"],
+			{
+				encoding: "utf8",
+				timeout: 15000,
+				env: {
+					HOME: directory,
+					KANBAN_TASK_ID: TASK.taskId,
+					KANBAN_HOOK_WORKSPACE_ID: TASK.workspaceId,
+					KANBAN_HOOK_TASK_ID: TASK.taskId,
+					KANBAN_RUNTIME_HOST: "127.0.0.1",
+					KANBAN_RUNTIME_PORT: "1",
+					KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(directory, "isolated-ledger"),
+					[USER_INTENT_RECORDS_STORAGE_ROOT_ENVIRONMENT_VARIABLE]: storage.rootDirectory,
+				},
+				input: JSON.stringify({
+					session_id: "aaaaaaaa-1111-4111-8111-111111111111",
+					transcript_path: null,
+					hook_event_name: "PreToolUse",
+					tool_name: "Bash",
+					tool_input: { command },
+				}),
+			},
+		);
+		expect(p.status, p.stderr).toBe(0);
+		return JSON.parse(p.stdout);
+	};
+	expect(run("git push origin HEAD")).toMatchObject({
+		hookSpecificOutput: {
+			hookEventName: "PreToolUse",
+			permissionDecision: "deny",
+			permissionDecisionReason: expect.stringContaining(decisionId),
+		},
+	});
+	expect(run("pwd")).toEqual({});
+}, 35000);
+
+it.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.platform === "win32")(
+	"真实受管 Codex 分身 shell 无父身份时，PreToolUse 仍能拒绝变更所涉命令",
+	async () => {
+		const decisionId = await dispatchThenRevise();
+		const probe = fileURLToPath(new URL("../../../scripts/measure-managed-codex-hot-fork.mjs", import.meta.url));
+		const result = spawnSync(process.execPath, ["--import", "tsx", probe, "--task"], {
+			timeout: 90000,
+			encoding: "utf8",
+			env: {
+				HOME: directory,
+				PATH: process.env.PATH,
+				KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY: process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY,
+				HOT_FORK_ISOLATED_TEST_RECORDS: storage.rootDirectory,
+				HOT_FORK_TEST_DECISION_ID: decisionId,
+				KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(directory, "ledger"),
+			},
+		});
+		expect(result.status, result.stderr.slice(-1600)).toBe(0);
+		expect(result.stdout).toContain('"gateDenied":true,"noChildIngest":true');
+	},
+	100000,
+);
+
+it("原地工作卡仍须答复，答复后推送与交回免查修正提交且留下裁决，缺失工作树不能冒充原地工作", async () => {
+	const decisionId = await dispatchThenRevise();
+	const path = join(directory, "boards", "ws", "board.json");
+	const board = (worktreeMode?: string) =>
+		JSON.stringify({
+			columns: [{ id: "in_progress", cards: [{ id: TASK.taskId, createdAt: TASK.taskCreatedAt, worktreeMode }] }],
+		});
+	const publish = () =>
+		resolvePublicationRefusalForTask({
+			workspaceId: TASK.workspaceId,
+			taskId: TASK.taskId,
+			environment: { [USER_INTENT_RECORDS_STORAGE_ROOT_ENVIRONMENT_VARIABLE]: storage.rootDirectory },
+			resolveBoardFilePath: () => path,
+		});
+	const push = () => hook({ command: "git push origin HEAD" });
+	await writeFile(path, board("inplace"));
+	expect(await push()).toContain("还没有答复");
+	expect(await publish()).toContain("还没有答复");
+	await answerDecisionChange(storage, () => loadDecisionLedger(storage, UTTERANCES), {
+		task: TASK,
+		decisionId,
+		answering: { kind: "version", reference: `${decisionId}@2` },
+		answer: "adapted",
+		explanation: "需要修正代码。",
+	});
+	expect(await push()).toBeNull();
+	expect(await publish()).toBeNull();
+	const verdicts = (await readRecordLines(recordsPaths.gateVerdicts(storage.rootDirectory))).records;
+	expect(verdicts.map((v) => [v.commandKind, v.outcome])).toEqual([
+		["push", "blocked"],
+		["publish", "blocked"],
+		["push", "allowed"],
+		["publish", "allowed"],
+	]);
+	await writeFile(path, board());
+	expect(await push()).toContain("缺少答复后的本卡新提交");
+	expect(await publish()).toContain("缺少答复后的本卡新提交");
 });

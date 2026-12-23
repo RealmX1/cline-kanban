@@ -717,6 +717,18 @@ describe("AgentTerminalPanel", () => {
 		const overlay = () =>
 			container.querySelector('[data-terminal-live-split-pane] [data-testid="task-message-composer"]');
 		open("task-1");
+		const terminal = container.querySelector(".kb-terminal-container")!;
+		act(() => {
+			terminal.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+		});
+		expect(overlay()?.getAttribute("data-expanded")).toBe("true");
+		for (const input of ["paste", "compositionstart"]) {
+			act(() => {
+				terminal.dispatchEvent(new Event(input, { bubbles: true }));
+			});
+			expect(overlay()?.getAttribute("data-expanded")).toBe("false");
+			click("写长消息");
+		}
 		click("收起输入栏");
 		click("以文档阅读会话记录");
 		expect(overlay()).toBeNull();
@@ -829,7 +841,9 @@ describe("AgentTerminalPanel", () => {
 		vi.useFakeTimers();
 		act(() => {
 			container
-				.querySelector<HTMLButtonElement>('[aria-label="Open the rewind history view (double escape)"]')
+				.querySelector<HTMLButtonElement>(
+					'[aria-label="Send Escape; hold for double Escape (open rewind history)"]',
+				)
 				?.click();
 		});
 		act(() => vi.advanceTimersByTime(100));
@@ -837,7 +851,7 @@ describe("AgentTerminalPanel", () => {
 			container.querySelector<HTMLButtonElement>('[aria-label="Arrow up"]')?.click();
 		});
 
-		expect(mockTerminalInput.mock.calls.map((call) => call[0])).toEqual(["\u0003", "\u001b", "\u001b", "\u001b[A"]);
+		expect(mockTerminalInput.mock.calls.map((call) => call[0])).toEqual(["\u0003", "\u001b", "\u001b[A"]);
 	});
 
 	it("keeps the virtual key bar off synthetic shell terminals, which are not agent TUIs", () => {

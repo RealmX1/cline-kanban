@@ -1,10 +1,33 @@
-import { mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Command } from "commander";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { registerHooksCommand } from "../../src/commands/hooks";
 import { buildKanbanAgentHookCommandParts } from "../../src/core/kanban-command";
 import { createTempDir } from "../utilities/temp-dir";
 
 describe("Kanban hook 命令入口选择", () => {
+	it("轻量入口可独立注册 hook，生产打包遵守依赖和体积限制", () => {
+		// 真实注册建立静态依赖边，hook 处理器的传递依赖变化也能影响此测试。
+		const program = new Command();
+		registerHooksCommand(program);
+		const hooks = program.commands.find((command) => command.name() === "hooks");
+		expect(hooks?.commands.map((command) => command.name())).toContain("ingest");
+		const { path, cleanup } = createTempDir("hook-bundle-memory-check-");
+		onTestFinished(cleanup);
+		const output = execFileSync(process.execPath, ["scripts/build.mjs", "--check-agent-hook"], {
+			encoding: "utf8",
+			env: {
+				HOME: path,
+				PATH: process.env.PATH,
+				KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: path,
+				KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY: path,
+			},
+		});
+		expect(JSON.parse(output).hookBytes).toBeGreaterThan(0);
+		expect(readdirSync(path)).toEqual([]);
+	});
 	it("打包入口选择同目录轻量产物，缺少产物时兼容旧安装", () => {
 		const { path, cleanup } = createTempDir("hook-command-packaged-entrypoint-");
 		onTestFinished(cleanup);

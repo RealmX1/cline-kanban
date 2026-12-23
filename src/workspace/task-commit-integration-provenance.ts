@@ -1737,8 +1737,9 @@ export async function readSourceTaskCommitLandingReadiness(input: {
 // 用跨世累积而不是最新一世的 S：部署回答「这个 task 的哪些改动随部署上线了」，旧世已落地的提交同样算数。
 export async function readObservedTaskCommitsAcrossIncarnationsByTaskId(
 	workspaceId: string,
+	requireCompleteRead = false,
 ): Promise<Map<string, ObservedTaskCommit[]>> {
-	const file = await readProvenanceFile(workspaceId);
+	const file = await readProvenanceFile(workspaceId, requireCompleteRead);
 	return new Map(
 		Object.values(file.tasks).map((entry) => [entry.taskId, deduplicateObservedTaskCommits(entry.incarnations)]),
 	);

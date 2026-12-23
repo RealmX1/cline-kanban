@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { BrowserType } from "../../web-ui/node_modules/playwright-core";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { registerExistingProjectInIsolatedFixtureHome } from "./isolated-workspace-home-fixture";
 import {
 	computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts,
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
@@ -37,6 +38,7 @@ describe(
 				message: "初始化隔离验证仓库",
 				authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
 			});
+			await registerExistingProjectInIsolatedFixtureHome(fixture, project.repositoryPath);
 			const evidenceDirectory =
 				process.env.KANBAN_MANAGED_DELIVERY_EVIDENCE_DIRECTORY ?? fixture.fixtureRootDirectoryPath;
 			mkdirSync(evidenceDirectory, { recursive: true });
@@ -126,18 +128,20 @@ describe(
 					"--project-path",
 					project.repositoryPath,
 				]);
-				const taskId = created.task.id as string;
+				const templateId = created.task.id as string;
+				const taskId = templateId === "abc03" ? "def03" : "abc03";
 				const workspaceId = (await client().projects.list.query()).projects.find(
 					(entry) => entry.path === project.repositoryPath,
 				)?.id;
 				if (!workspaceId) throw new Error("隔离项目未注册。");
 				const scoped = client(workspaceId);
 				const state = await scoped.workspace.getState.query();
-				const backlog = state.board.columns.find((column) => column.id === "backlog");
-				const card = backlog?.cards.find((candidate) => candidate.id === taskId);
-				if (!backlog || !card) throw new Error("隔离任务缺失。");
-				backlog.cards = backlog.cards.filter((candidate) => candidate.id !== taskId);
-				state.board.columns.find((column) => column.id === "review")?.cards.push(card);
+				// 整板保存会保护 Backlog。用样卡构造独立的 Review 夹具，不启动 Agent。
+				const template = state.board.columns
+					.find((column) => column.id === "backlog")
+					?.cards.find((card) => card.id === templateId);
+				if (!template) throw new Error("隔离任务缺失");
+				state.board.columns.find((column) => column.id === "review")?.cards.push({ ...template, id: taskId });
 				state.sessions[taskId] = {
 					taskId,
 					agentId: "claude",
@@ -208,9 +212,9 @@ describe(
 				const onboarding = page.getByRole("dialog").filter({ hasText: "Get started" });
 				// 首次引导可在页面加载后才出现，交互前持续处理，避免一次 isVisible 探测漏掉模态。
 				await page.addLocatorHandler(onboarding, async () => {
-					await onboarding.getByRole("button", { name: "Close", exact: true }).click();
+					await onboarding.getByRole("button", { name: "关闭填写窗口", exact: true }).click();
 				});
-				await page.getByRole("tab", { name: /^Queue/ }).click();
+				await page.locator('[data-task-workbench-module="prompt_queue"]').waitFor({ state: "visible" });
 				await expect
 					.poll(() => page.locator("[data-queued-prompt-entry-id]").count(), { timeout: 15000 })
 					.toBeGreaterThanOrEqual(3);

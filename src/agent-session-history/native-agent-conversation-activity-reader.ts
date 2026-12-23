@@ -19,6 +19,7 @@ import {
 	type AntigravityTranscriptTailStepObservation,
 	alignEpochMsFloorToAntigravitySecondPrecision,
 	createAntigravityTranscriptTailStepTracker,
+	parseAntigravityTranscriptRecordTimestampMs,
 	readAntigravityNativePromptCacheReference,
 	readAntigravityPromptCacheRecordFromRange,
 	resolveVerifiedAntigravityNativeTranscriptPath,
@@ -101,11 +102,37 @@ export type NativeAgentConversationActivityReadCursor =
 			fullMessagePageReadRecovery?: CodexFullMessagePageReadRecovery;
 			seenEventIds: string[];
 	  };
+// 回退后步号可复用，也可能再次超过旧水位。用量和缓存参考并不保证同时持久化。
+export function shouldResetAntigravityRewindBaseline(
+	previous: RuntimeLastAgentConversationPromptCacheReferenceObservation | null | undefined,
+	latest: RuntimeLastAgentConversationPromptCacheReferenceObservation | undefined,
+	hasUsage: boolean,
+	rewindAtMs: number | undefined,
+): boolean {
+	if (
+		previous?.evidenceKind ===
+		"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+	)
+		return rewindAtMs !== undefined && rewindAtMs > previous.observedAtMs;
+	const before = previous?.antigravityNativeResponse;
+	if (!before) return !!previous || hasUsage;
+	const after = latest?.antigravityNativeResponse;
+	return (
+		!after ||
+		before.nativeSessionId !== after.nativeSessionId ||
+		before.stepIndex !== after.stepIndex ||
+		previous.observedAtMs !== latest.observedAtMs
+	);
+}
+
 export interface NativeAgentConversationActivityReadResult {
 	events: NativeAgentConversationTranscriptActivityObservation[];
 	cursor: NativeAgentConversationActivityReadCursor | null;
 	// 基线和增量都读请求参考。基线只作缓存补证，不重放历史活动或接受边沿。
 	antigravityPromptCacheReferenceObservation?: RuntimeLastAgentConversationPromptCacheReferenceObservation;
+	antigravityBaselineContainsRewind?: boolean;
+	antigravityBaselineRewindAtMs?: number;
+	antigravityEndsInCheckpoint?: boolean;
 	// 基线与增量共享尾部步骤观测：用于在 agy 标题卡在 tool_use/working 时识别未闭合 ask_question 及其解除。
 	antigravityTranscriptTailStepObservation?: AntigravityTranscriptTailStepObservation;
 	moreAppendedTranscriptBytesRemain?: boolean;
@@ -216,10 +243,30 @@ export async function readExactNativeTranscriptActivity(
 		identity.sourceAgentId === "antigravity"
 			? createAntigravityTranscriptTailStepTracker(isIncrementalRead ? cursor?.antigravityTailStepState : null)
 			: null;
-	const observeAntigravityCacheReference = (record: Record<string, unknown>) => {
-		if (identity.sourceAgentId !== "antigravity") return;
+	let rewindAtMs: number | undefined;
+	let endsInCheckpoint = false;
+	const observeStep = (record: Record<string, unknown>) => {
+		if (!antigravityTailStepTracker || record.isSidechain === true) return;
 		const incoming = readAntigravityNativePromptCacheReference(record, identity.nativeSessionId);
 		if (incoming) cacheReference = selectLatestAntigravityNativePromptCacheReference(cacheReference, incoming);
+		if (record.source === "SYSTEM" && record.type === "CHECKPOINT") endsInCheckpoint = true;
+		else if (
+			record.source === "MODEL" &&
+			record.type === "PLANNER_RESPONSE" &&
+			record.status === "DONE" &&
+			!record.isMeta &&
+			!record.synthetic &&
+			!record.isCompactSummary
+		)
+			endsInCheckpoint = false;
+		antigravityTailStepTracker.observe(record, {
+			onStepIndexRewind: () => {
+				cacheReference = null;
+				const at = parseAntigravityTranscriptRecordTimestampMs(record);
+				rewindAtMs = Number.isFinite(at) ? at : undefined;
+				endsInCheckpoint = false;
+			},
+		});
 	};
 	if (!cursor || cursor.fileIdentity !== fileIdentity || metadata.size < cursor.nextByteOffset) {
 		// 重启、身份更换、转录替换或截断只建立新基线，不重放历史的接受边沿。
@@ -245,9 +292,8 @@ export async function readExactNativeTranscriptActivity(
 			const record = parseTranscriptJsonRecord(line);
 			if (!record) continue;
 			if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
-			if (index >= contiguousTailStart) {
-				observeAntigravityCacheReference(record);
-				antigravityTailStepTracker?.observe(record, { order: "reverse_backfill" });
+			if (index >= contiguousTailStart && metadata.size <= MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES) {
+				observeStep(record);
 			}
 			const rawRecordTimestamp = record.timestamp ?? record.createdAt ?? record.created_at;
 			const recordTimestampMs =
@@ -291,7 +337,8 @@ export async function readExactNativeTranscriptActivity(
 			identity.sourceAgentId === "antigravity" &&
 			metadata.size > MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES
 		) {
-			// 响应可能乱序落盘。普通活动仍用原预算，缓存补证在连续后缀内按原生步骤选取最新响应。
+			// 大文件只收集有界连续后缀的步骤元数据，再按正序识别回退。不能把倒读次序当成历史。
+			const steps: Record<string, unknown>[] = [];
 			for await (const line of readCompleteJsonLinesBackwards(path, metadata.size, {
 				maximumBytesToRead: MAX_ANTIGRAVITY_CACHE_REFERENCE_TRANSCRIPT_READ_BYTES,
 				signal: input.signal,
@@ -302,12 +349,51 @@ export async function readExactNativeTranscriptActivity(
 						: await readAntigravityPromptCacheRecordFromRange(path, line, input.signal);
 				if (!record) continue;
 				if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
-				observeAntigravityCacheReference(record);
-				antigravityTailStepTracker?.observe(record, { order: "reverse_backfill" });
+				if (record.isSidechain === true) continue;
+				const {
+					step_index,
+					source,
+					type,
+					status,
+					created_at,
+					createdAt,
+					timestamp,
+					model,
+					synthetic,
+					isMeta,
+					isCompactSummary,
+					tool_calls,
+				} = record;
+				steps.push({
+					step_index,
+					source,
+					type,
+					status,
+					created_at,
+					createdAt,
+					timestamp,
+					model,
+					synthetic,
+					isMeta,
+					isCompactSummary,
+					tool_calls: Array.isArray(tool_calls)
+						? tool_calls.map((tool) => ({
+								name: typeof tool === "object" && tool && "name" in tool ? tool.name : null,
+							}))
+						: undefined,
+				});
 			}
+			for (const step of steps.reverse()) observeStep(step);
 		}
 		const antigravityTailStepObservation = antigravityTailStepTracker?.finalize() ?? null;
+		const antigravityBaselineContainsRewind = antigravityTailStepObservation?.observedStepIndexRewind === true;
+		// 只矫正水位，不重放历史回退。已闭合的提问仍需唤醒账本对账。
+		if (antigravityTailStepObservation) delete antigravityTailStepObservation.observedStepIndexRewind;
 		return {
+			...(antigravityBaselineContainsRewind
+				? { antigravityBaselineContainsRewind, antigravityBaselineRewindAtMs: rewindAtMs }
+				: {}),
+			...(endsInCheckpoint ? { antigravityEndsInCheckpoint: true } : {}),
 			events: [],
 			...(cacheReference ? { antigravityPromptCacheReferenceObservation: cacheReference } : {}),
 			...(antigravityTailStepObservation
@@ -376,8 +462,7 @@ export async function readExactNativeTranscriptActivity(
 		const record = parseTranscriptJsonRecord(line);
 		if (!record) continue;
 		if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
-		observeAntigravityCacheReference(record);
-		antigravityTailStepTracker?.observe(record);
+		observeStep(record);
 		if (identity.sourceAgentId === "claude" && isClaudeCodeUserInterruptionMarkerRecord(record)) {
 			const markerEventId =
 				typeof record.uuid === "string" ? `claude:${identity.nativeSessionId}:${record.uuid}` : null;
@@ -403,6 +488,7 @@ export async function readExactNativeTranscriptActivity(
 	const antigravityTailStepObservation = antigravityTailStepTracker?.finalize() ?? null;
 	return {
 		events,
+		...(endsInCheckpoint ? { antigravityEndsInCheckpoint: true } : {}),
 		...(cacheReference ? { antigravityPromptCacheReferenceObservation: cacheReference } : {}),
 		...(antigravityTailStepObservation
 			? { antigravityTranscriptTailStepObservation: antigravityTailStepObservation }

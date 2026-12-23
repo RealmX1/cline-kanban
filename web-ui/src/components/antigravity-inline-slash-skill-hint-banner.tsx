@@ -1,7 +1,8 @@
-import { AlertTriangle, CornerLeftUp } from "lucide-react";
+import { CornerLeftUp } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
+import { AgentBrandIcon } from "@/components/ui/agent-brand-icon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import type { RuntimeAgentId } from "@/runtime/types";
@@ -49,8 +50,8 @@ export function AntigravityInlineSlashSkillHintBanner({
 				className,
 			)}
 		>
-			<span className="flex min-w-0 items-center gap-1">
-				<AlertTriangle size={12} className="shrink-0" />
+			<span className="flex min-w-0 items-center gap-1.5">
+				<AgentBrandIcon agentId="antigravity" size={12} colorClassName="text-status-orange" />
 				<span className="min-w-0 break-words">
 					Antigravity 仅在句首展开 /skill（检测到后置 {uniqueTokens.join("、")}）
 				</span>

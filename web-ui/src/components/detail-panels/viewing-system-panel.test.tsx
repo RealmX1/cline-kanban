@@ -1,3 +1,4 @@
+import { createDefaultRuntimeIdleContextCompactionConfig } from "@runtime-contract";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -7,6 +8,7 @@ import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/c
 import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
 import { ViewingSystemPanel as ProductionViewingSystemPanel } from "@/components/detail-panels/viewing-system-panel";
+import { IdleCompactionConfigContext } from "@/components/task-card-context-usage-pill";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
 import type { SelectedBoardOrSingleProjectScope } from "@/hooks/use-selected-board-or-single-project-scope";
@@ -481,7 +483,7 @@ describe("ViewingSystemPanel", () => {
 			};
 			renderEntries("starting_agent");
 			const running = section("running");
-			expect(running?.textContent).toContain("2 · 启动 1");
+			expect(running?.querySelector('[title*="1 正在启动"]')).not.toBeNull();
 			expect(
 				running?.querySelector('[data-verification-anchor="task-editor-creation-agent-startup:start"]')
 					?.textContent,
@@ -1352,6 +1354,93 @@ describe("ViewingSystemPanel", () => {
 		expect(countdownTitle).toContain("最后一次主对话请求的代理观测（估计）");
 	});
 
+	it("Running 与 Cache warm 默认关闭时显示主会话最近用量，阈值随回退能力切换", () => {
+		presetSectionExpanded({ running: true });
+		const usage = {
+			usedTokens: 266666,
+			windowTokens: 872000,
+			observedAtMs: NOW_MS,
+			source: "last_input" as const,
+			recovery: "same_session" as const,
+		};
+		const host = makeHost({
+			projects: [
+				makeProject("project-a", [
+					makeEntry("running", {
+						turnOwner: "agent",
+						liveness: "live",
+						lastOutputAt: NOW_MS - 1000,
+						agentId: "codex",
+						contextUsage: usage,
+					}),
+					makeEntry("compacted-running", {
+						turnOwner: "agent",
+						liveness: "live",
+						lastOutputAt: NOW_MS - 1200,
+						agentId: "codex",
+						contextUsage: usage,
+						lastMainAgentConversationModelRequestDispatchObservation: {
+							observedAtMs: NOW_MS - 1200,
+							evidenceKind:
+								"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request",
+						},
+					}),
+					makeEntry("unmeasured", {
+						turnOwner: "agent",
+						liveness: "live",
+						lastOutputAt: NOW_MS - 1500,
+						agentId: "antigravity",
+						contextUsage: usage,
+						lastAgentConversationPromptCacheReferenceObservation: {
+							observedAtMs: NOW_MS - 1500,
+							evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate",
+							antigravityNativeResponse: { nativeSessionId: "native", stepIndex: 5, modelId: "gemini-4-carbon" },
+						},
+					}),
+					makeEntry("warm", {
+						turnOwner: "user",
+						liveness: "live",
+						userTurnKind: "review",
+						agentId: "codex",
+						agentProcessStartedAt: NOW_MS - 3600000,
+						contextUsage: { ...usage, recovery: "unknown" },
+						lastMainAgentConversationModelRequestDispatchObservation: {
+							observedAtMs: NOW_MS - 60000,
+							evidenceKind: "post_tool_use_hook_event",
+						},
+					}),
+				]),
+			],
+		});
+		act(() =>
+			root.render(
+				<IdleCompactionConfigContext.Provider value={createDefaultRuntimeIdleContextCompactionConfig()}>
+					<ViewingSystemPanel host={host} />
+				</IdleCompactionConfigContext.Provider>,
+			),
+		);
+		const running = section("running").querySelector(
+			'[data-cross-project-task-switcher-task-id="running"] [data-task-context-usage]',
+		);
+		const unmeasured = section("running").querySelector(
+			'[data-cross-project-task-switcher-task-id="unmeasured"] [data-task-context-usage]',
+		);
+		const compacted = section("running").querySelector(
+			'[data-cross-project-task-switcher-task-id="compacted-running"]',
+		);
+		expect(compacted).not.toBeNull();
+		expect(compacted?.querySelector("[data-task-context-usage]")).toBeNull();
+		expect(unmeasured?.className).not.toContain("text-status-orange");
+		expect(unmeasured?.getAttribute("aria-label")).toContain("跳过空闲压缩");
+		expect(running?.getAttribute("tabindex")).toBe("0");
+		const warm = section("prompt-cache-warm").querySelector("[data-task-context-usage]");
+		expect(running?.textContent).toBe("Context ≈266k");
+		expect(running?.className).toContain("text-status-orange");
+		expect(running?.getAttribute("aria-label")).toContain("空闲压缩已关闭");
+		expect(warm?.textContent).toBe("Context ≈266k");
+		expect(warm?.getAttribute("aria-label")).toContain("保守阈值");
+		expect(warm?.className).not.toContain("text-status-orange");
+	});
 	// 用户拍板 B′（2026-10-05）：手动 /compact 后留在 Cache warm，但不显示倒计时，改显示「已压缩」。
 	it("手动压缩后的行留在 Cache warm，显示 Compacted 而不是倒计时；harness 报了大小就带 ~N k", () => {
 		function compactedEntry(taskId: string, contextTokenCount?: number) {
@@ -1535,7 +1624,12 @@ describe("ViewingSystemPanel", () => {
 			const compactGitMetadata = queryCurrentProjectTaskRow()?.querySelector("[data-task-directory]");
 			expect(compactGitMetadata?.textContent).toContain("+15");
 			expect(compactGitMetadata?.textContent).toContain("-4");
-			expect(compactGitMetadata?.textContent).toContain("部署 1/2");
+			expect(compactGitMetadata?.textContent).toContain("1/2");
+			expect(
+				compactGitMetadata
+					?.querySelector("[data-task-commit-coverage-in-current-deployment] button")
+					?.getAttribute("aria-label"),
+			).toBe("部署覆盖：1/2 个已知提交");
 			const compactGitDescription = compactGitMetadata
 				?.querySelector("[data-cross-project-task-switcher-row-worktree-git-metadata]")
 				?.getAttribute("title");
@@ -1719,7 +1813,9 @@ describe("ViewingSystemPanel", () => {
 			projects: [
 				makeProject("project-a", []),
 				makeProject("project-b", [
-					makeEntry("backlog-task", { columnId: "backlog", agentId: "claude", backlogTaskAgentId: "codex" }),
+					// 旧设备可能只有失败会话留下的 Claude，无法据此得知当前选择。
+					makeEntry("backlog-task", { columnId: "backlog", agentId: "claude" }),
+					makeEntry("follow", { columnId: "backlog", agentId: null, backlogTaskHasLaunchHistory: false }),
 				]),
 			],
 			onOpenBacklogTaskEditorInProject: vi.fn(),
@@ -1736,6 +1832,12 @@ describe("ViewingSystemPanel", () => {
 				'[data-cross-project-task-switcher-task-id="backlog-task"] [data-backlog-task-description-last-updated-pill]',
 			)?.textContent,
 		).toMatch(/^1\.\dm$/);
+		for (const id of ["backlog-task", "follow"]) {
+			const title = section("remaining").querySelector(
+				`[data-cross-project-task-switcher-task-id="${id}"] [data-cross-project-task-switcher-row-title]`,
+			);
+			expect(title?.previousElementSibling).toBeNull();
+		}
 		act(() =>
 			section("remaining")
 				.querySelector<HTMLButtonElement>(
@@ -1744,13 +1846,38 @@ describe("ViewingSystemPanel", () => {
 				?.click(),
 		);
 
-		expect(section("remaining").textContent).toContain("固定 · Codex");
 		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith(
 			"project-b",
 			"backlog-task",
 			NOW_MS - 60 * 60_000,
 		);
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalled();
+	});
+
+	it("已有启动历史的 backlog 行使用 AgentBrandIcon 显示会话 Agent 图标", () => {
+		const host = makeHost({
+			projects: [
+				makeProject("project-a", []),
+				makeProject("project-b", [
+					makeEntry("backlog-with-history", {
+						columnId: "backlog",
+						agentId: "claude",
+						backlogTaskHasLaunchHistory: true,
+					}),
+				]),
+			],
+		});
+		act(() => root.render(<ViewingSystemPanel host={host} />));
+		const recentFilters = recentFilterPanel();
+		act(() =>
+			[...recentFilters.querySelectorAll<HTMLButtonElement>('[aria-label="Filter recent tasks by stage"] button')]
+				.find((button) => button.textContent === "All")
+				?.click(),
+		);
+		const icon = section("remaining").querySelector(
+			'[data-cross-project-task-switcher-task-id="backlog-with-history"] [data-agent-brand-icon="claude"]',
+		);
+		expect(icon).not.toBeNull();
 	});
 
 	it("已迁出的 Backlog 卡只读：点行打开详情，不开编辑器", () => {
@@ -3044,7 +3171,9 @@ describe("ViewingSystemPanel", () => {
 				expect(follows(hideButton, createButton)).toBe(true);
 				expect(follows(createButton, historyButton)).toBe(true);
 				expect(follows(historyButton, viewControls)).toBe(true);
-				if (isBoardScopeAllProjectsSelected) expect(follows(projectFilter, viewControls)).toBe(true);
+				const creationFilter = toolbar.querySelector('[data-testid="viewing-system-creation-filter"]');
+				expect(follows(creationFilter, viewControls)).toBe(true);
+				if (isBoardScopeAllProjectsSelected) expect(follows(projectFilter, creationFilter)).toBe(true);
 				const scrollContainer = container.querySelector(
 					'[data-testid="cross-project-recently-active-task-switcher-panel"]',
 				);
@@ -3222,26 +3351,31 @@ describe("ViewingSystemPanel", () => {
 			'[data-testid="cross-project-task-switcher-section-running"]',
 		);
 		expect(runningSections.length).toBeGreaterThan(0);
-		expect(runningSections[0]?.textContent).toContain("3 · 2 活跃 · 1 静默");
+		expect(runningSections[0]?.querySelector('[title*="2 活跃运行，1 静默"]')).not.toBeNull();
 		const bgRow = container.querySelector('[data-cross-project-task-switcher-task-id="bg-waiting"]');
 		const notice = bgRow?.querySelector("[data-task-card-legal-background-work-notice]");
-		expect(notice?.textContent).toBe("后台 ×1");
+		expect(notice?.textContent).toBe("×1");
+		expect(notice?.getAttribute("aria-label")).toBe("后台任务运行中 (1)");
 		expect(notice?.getAttribute("title")).toContain("后台任务运行中 (1)");
 		expect(
 			bgRow
 				?.querySelector("[data-cross-project-task-switcher-compact-row-open-task]")
 				?.getAttribute("aria-description"),
 		).toBe("后台任务运行中 (1)");
-		expect(bgRow?.textContent).not.toContain("静默");
+		expect(bgRow?.querySelector("[data-task-card-running-quiet-notice]")).toBeNull();
 		const quietRow = container.querySelector('[data-cross-project-task-switcher-task-id="quiet-run"]');
-		expect(quietRow?.textContent).toMatch(/静默 25\.\dm/);
+		expect(quietRow?.querySelector("[data-task-card-running-quiet-notice]")?.getAttribute("aria-label")).toMatch(
+			/静默 25\.\dm/,
+		);
 
 		// 中途打断独立落入 Interrupted 分区，绝不进缓存仍热分区。
 		const interruptedSection = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-interrupted"]',
 		);
 		expect(interruptedSection).not.toBeNull();
-		expect(interruptedSection?.textContent).toContain("工作中途被打断");
+		expect(interruptedSection?.querySelector("[data-task-card-interrupted-notice]")?.getAttribute("aria-label")).toBe(
+			"工作中途被打断",
+		);
 		expect(rowTaskIds(section("prompt-cache-warm"))).toEqual([]);
 	});
 
@@ -3275,8 +3409,8 @@ describe("ViewingSystemPanel", () => {
 		const inProgressHeader = container.querySelector<HTMLElement>(
 			'[data-testid="cross-project-task-switcher-section-in-progress"]',
 		);
-		expect(inProgressHeader?.textContent).toContain("· 1 live");
-		expect(inProgressHeader?.textContent).toContain("· 1 中断");
+		expect(inProgressHeader?.querySelector('[data-stage-section-running-count="1"]')).not.toBeNull();
+		expect(inProgressHeader?.querySelector('[data-stage-section-interrupted-count="1"]')).not.toBeNull();
 	});
 });
 

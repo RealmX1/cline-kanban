@@ -63,6 +63,8 @@ type PersistedKanbanModelProviderProfile = z.infer<typeof persistedProfileSchema
 const persistedSchema = z.object({
 	auxiliaryAi: auxiliaryAiSettingsSchema.optional(),
 	sharedAiRouteChosen: z.boolean().optional(),
+	// 区分主动清空与新设备/清理失效绑定后的空位。旧版显式 null 按主动清空处理。
+	sharedPreferredCleared: z.boolean().optional(),
 	taskAssistanceRoutingSettings: taskAssistanceModelProviderRoutingSettingsSchema.default(() =>
 		taskAssistanceModelProviderRoutingSettingsSchema.parse({}),
 	),
@@ -77,10 +79,17 @@ function settingsPath() {
 }
 async function readPersistedSettings() {
 	try {
-		return persistedSchema.parse(JSON.parse(await readFile(settingsPath(), "utf8")));
+		const raw: unknown = JSON.parse(await readFile(settingsPath(), "utf8"));
+		const persisted = persistedSchema.parse(raw);
+		persisted.sharedPreferredCleared ??= persisted.auxiliaryAi
+			? persisted.auxiliaryAi.sharedRoute.preferred === null
+			: persisted.taskAssistanceRoutingSettings.preferredModelProviderId === null &&
+				Boolean(raw && typeof raw === "object" && "taskAssistanceRoutingSettings" in raw);
+		return persisted;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT")
 			return persistedSchema.parse({
+				sharedPreferredCleared: false,
 				sharedAiRouteChosen:
 					!process.env[DEFAULT_MODEL_PROVIDER_ID_ENVIRONMENT_VARIABLE_NAME]?.trim() &&
 					readConfiguredModelProviderIds().length === 0,
@@ -151,6 +160,7 @@ export async function saveTaskAssistanceModelProviderRoutingSettings(
 				taskAssistanceRoutingSettings,
 				auxiliaryAi: auxiliaryAi && { ...auxiliaryAi, sharedRoute },
 				sharedAiRouteChosen: true,
+				sharedPreferredCleared: taskAssistanceRoutingSettings.preferredModelProviderId === null,
 			},
 			{ lock: null },
 		);
@@ -210,14 +220,117 @@ export async function saveNotificationIntelligenceSettings(
 			: persisted.taskAssistanceRoutingSettings;
 		await lockedFileSystem.writeJsonFileAtomic(
 			settingsPath(),
-			{ ...persisted, settings, auxiliaryAi, sharedAiRouteChosen, taskAssistanceRoutingSettings },
+			{
+				...persisted,
+				settings,
+				auxiliaryAi,
+				sharedAiRouteChosen,
+				taskAssistanceRoutingSettings,
+				sharedPreferredCleared:
+					input.auxiliaryAi &&
+					Boolean(previousAi.sharedRoute.preferred) !== Boolean(input.auxiliaryAi.sharedRoute.preferred)
+						? input.auxiliaryAi.sharedRoute.preferred === null
+						: persisted.sharedPreferredCleared,
+			},
 			{ lock: null },
 		);
 	});
 }
+// 在持锁的同一份快照上判断主备，不能用尚未写入新档案的磁盘状态。读取失败不等于未配置。
+async function reconcileSharedRoute(
+	persisted: z.infer<typeof persistedSchema>,
+	saved?: PersistedKanbanModelProviderProfile,
+) {
+	const route = effectiveAuxiliaryAiSettings(persisted).sharedRoute;
+	const available = async (binding: AuxiliaryAiBinding) => {
+		try {
+			const access = await resolveProviderAccessFromProfiles(
+				persisted.profiles,
+				binding.modelProviderId,
+				process.env,
+				binding.modelId ?? undefined,
+			);
+			return Boolean(
+				access &&
+					access.profile.providerProtocol === "openai_compatible" &&
+					access.profile.baseUrl &&
+					(binding.modelId ?? access.profile.defaultModelId?.trim()),
+			);
+		} catch {
+			return undefined;
+		}
+	};
+	let { preferred, fallback } = route;
+	// 单档保存不清理其他尚在配置中的绑定，尤其不能因保存语音而改写文本路由。
+	if (saved) {
+		if (
+			saved.providerProtocol !== "openai_compatible" ||
+			persisted.sharedPreferredCleared ||
+			preferred?.modelProviderId === saved.modelProviderId ||
+			(preferred && (await available(preferred)) !== false)
+		)
+			return undefined;
+		const binding =
+			fallback?.modelProviderId === saved.modelProviderId ? fallback : providerBinding(saved.modelProviderId);
+		if (!(await available(binding))) return undefined;
+		preferred = binding;
+		if (fallback === binding) fallback = null;
+	} else {
+		if (preferred && (await available(preferred)) === false) preferred = null;
+		if (fallback && (await available(fallback)) === false) fallback = null;
+	}
+	if (!saved && !preferred && !persisted.sharedPreferredCleared) {
+		// 升级时仅在候选唯一且没有未知项时补选。
+		const environmentProfiles = listEnvironmentConfiguredProviderProfilesMissingFromPersisted(persisted.profiles);
+		const explicitDefault = process.env[DEFAULT_MODEL_PROVIDER_ID_ENVIRONMENT_VARIABLE_NAME]?.trim();
+		const defaultId = explicitDefault ? resolveDefaultModelProviderId() : null;
+		const profiles = [
+			...persisted.profiles,
+			// 显式环境默认值缺失或未配齐时，不能把请求交给其他环境档案。
+			...environmentProfiles.filter((profile) => !explicitDefault || profile.modelProviderId === defaultId),
+		];
+		let candidate: AuxiliaryAiBinding | null = null;
+		for (const profile of profiles) {
+			if (profile.providerProtocol !== "openai_compatible") continue;
+			const binding =
+				fallback?.modelProviderId === profile.modelProviderId ? fallback : providerBinding(profile.modelProviderId);
+			if (!auxiliaryAiBindingSchema.safeParse(binding).success) continue;
+			const configured = await available(binding);
+			if (configured === false) continue;
+			if (!configured || candidate) {
+				candidate = null;
+				break;
+			}
+			candidate = binding;
+		}
+		if (candidate) {
+			preferred = candidate;
+			if (fallback === candidate) fallback = null;
+		}
+	}
+	if (preferred === route.preferred && fallback === route.fallback) return undefined;
+	const sharedRoute = { preferred, fallback };
+	if (persisted.auxiliaryAi) persisted.auxiliaryAi.sharedRoute = sharedRoute;
+	persisted.taskAssistanceRoutingSettings = {
+		preferredModelProviderId: preferred?.modelProviderId ?? null,
+		fallbackModelProviderId: fallback?.modelProviderId ?? null,
+	};
+	persisted.sharedPreferredCleared ??= false;
+	return sharedRoute;
+}
+
+export async function reconcilePersistedAuxiliaryAiSharedRoute() {
+	await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
+		const persisted = await readPersistedSettings();
+		if (await reconcileSharedRoute(persisted)) {
+			await lockedFileSystem.writeJsonFileAtomic(settingsPath(), persisted, { lock: null });
+		}
+	});
+}
+
 export async function saveKanbanModelProviderProfile(
 	input: z.input<typeof saveKanbanModelProviderProfileRequestSchema>,
-): Promise<KanbanModelProviderProfileStatus> {
+): Promise<KanbanModelProviderProfileStatus & { sharedRoute?: AuxiliaryAiRoute }> {
 	const parsed = saveKanbanModelProviderProfileRequestSchema.parse(input);
 	// 默认模型只存去掉首尾空白后的值；清空或纯空白一律视为未设置，不落盘空串。
 	parsed.profile.defaultModelId = parsed.profile.defaultModelId?.trim() || undefined;
@@ -237,7 +350,7 @@ export async function saveKanbanModelProviderProfile(
 		)
 			throw new Error("Provider 地址必须为 HTTPS 或本机 HTTP，且不能包含凭据、查询或片段");
 	}
-	const storedProfile = await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
+	const { storedProfile, sharedRoute } = await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
 		const persisted = await readPersistedSettings();
 		const previous = persisted.profiles.find((profile) => profile.modelProviderId === parsed.profile.modelProviderId);
 		const previousProfile =
@@ -276,30 +389,27 @@ export async function saveKanbanModelProviderProfile(
 			credentialReference: reference,
 			credentialUpdatedAt,
 		};
+		let sharedRoute: AuxiliaryAiRoute | undefined;
 		try {
-			await lockedFileSystem.writeJsonFileAtomic(
-				settingsPath(),
-				{
-					...persisted,
-					profiles: [
-						...persisted.profiles.filter((profile) => profile.modelProviderId !== parsed.profile.modelProviderId),
-						nextProfile,
-					],
-				},
-				{ lock: null },
-			);
+			persisted.profiles = [
+				...persisted.profiles.filter((profile) => profile.modelProviderId !== parsed.profile.modelProviderId),
+				nextProfile,
+			];
+			sharedRoute = await reconcileSharedRoute(persisted, nextProfile);
+			await lockedFileSystem.writeJsonFileAtomic(settingsPath(), persisted, { lock: null });
 		} catch (error) {
 			if (newReference) await credentialEntry(newReference).deletePassword();
 			throw error;
 		}
 		if ((newReference || parsed.deleteSavedCredential) && previous?.credentialReference)
 			await credentialEntry(previous.credentialReference).deletePassword();
-		return nextProfile;
+		return { storedProfile: nextProfile, sharedRoute };
 	});
-	return describeKanbanModelProviderProfileStatus(
+	const status = await describeKanbanModelProviderProfileStatus(
 		storedProfile,
 		readProviderConnectionTestRouting(await readPersistedSettings()),
 	);
+	return { ...status, sharedRoute };
 }
 /** 设置页可见的档案（已落盘或仅由环境变量配置），不含凭据引用；找不到返回 undefined。 */
 export async function readSelectableKanbanModelProviderProfile(
@@ -402,8 +512,20 @@ export async function resolveKanbanProviderAccess(
 	environment = process.env,
 	explicitModelId?: string,
 ): Promise<{ profile: KanbanModelProviderProfile; apiKey: string } | null> {
-	const persisted = await readPersistedSettings();
-	const profile = persisted.profiles.find((candidate) => candidate.modelProviderId === modelProviderId);
+	return resolveProviderAccessFromProfiles(
+		(await readPersistedSettings()).profiles,
+		modelProviderId,
+		environment,
+		explicitModelId,
+	);
+}
+async function resolveProviderAccessFromProfiles(
+	profiles: PersistedKanbanModelProviderProfile[],
+	modelProviderId: string,
+	environment: NodeJS.ProcessEnv,
+	explicitModelId?: string,
+): Promise<{ profile: KanbanModelProviderProfile; apiKey: string } | null> {
+	const profile = profiles.find((candidate) => candidate.modelProviderId === modelProviderId);
 	if (!profile) {
 		const legacy = resolveModelProviderCredential(modelProviderId, environment, explicitModelId);
 		return legacy

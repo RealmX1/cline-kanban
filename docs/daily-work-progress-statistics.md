@@ -30,7 +30,7 @@
 
 Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column。统计读取这一真实事件；恢复、初始化基线和永久删除不会被当成新的完成。进入 Done 不等于部署后验证通过。
 
-人工 prompt 复用 `submitted-user-prompt-transcript-record-parser.ts`（涵盖 Claude、Codex、Antigravity、Kimi wire 1.5 主会话与 OMP）。Kimi 只认 `context.append_message` + `agentId === "main"` + `message.origin.kind === "user"`，排除 `injection`、`skill_activation`、`task` 及 `user prompt submit hook` 附带块；程序化投递回执的 ±5 秒窗口同时识别 `timestamp`、`createdAt`、`created_at`（Antigravity）与 `time`（Kimi）。来源发现时若 Antigravity 或 Kimi 会话摘要尚未落盘 `transcriptPath`，分别兜底核验规范路径。统计额外排除已知程序化注入、自动通知、子代理记录、上下文注入，并对 Codex 双表示及 fork 继承记录去重。同一正文在不同时间的真实提交分别计数。无法确认时间、身份、格式或历史覆盖时，显示已确认记录及覆盖提示。
+人工 prompt 复用 `submitted-user-prompt-transcript-record-parser.ts`（涵盖 Claude、Codex、Antigravity、Kimi wire 1.5 主会话与 OMP）。Kimi 只认 `context.append_message` + `agentId === "main"` + `message.origin.kind === "user"`，排除 `injection`、`skill_activation`、`task` 及 `user prompt submit hook` 附带块；程序化投递回执的 ±5 秒窗口同时识别 `timestamp`、`createdAt`、`created_at`（Antigravity）与 `time`（Kimi）。来源发现时若 Antigravity、Kimi 或 Claude 会话摘要尚未落盘 `transcriptPath` 但具备 `nativeSessionId`，分别兜底核验规范路径（Claude 经 `resolveClaudeTranscriptFileForAgentNativeConversationSession` 按工作目录精确核验 UUID 转录文件）。统计额外排除已知程序化注入、自动通知、子代理记录、上下文注入，并对 Codex 双表示及 fork 继承记录去重。同一正文在不同时间的真实提交分别计数。无法确认时间、身份、格式或历史覆盖时，显示已确认记录及覆盖提示。
 
 ## 历史与里程碑
 
@@ -50,7 +50,7 @@ Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column�
 
 | agent | 读取 | 去重键 |
 | --- | --- | --- |
-| Claude Code | assistant 记录的 `message.usage`（含 `cache_creation` 5m/1h 细分、`speed`、`inference_geo`）；主转录与 `<转录去掉 .jsonl>/subagents/agent-*.jsonl` | `claude:<message.id>`：同一 message 的多个内容块行、subagent 与 fork 复制只计一次 |
+| Claude Code | assistant 记录的 `message.usage`（含 `cache_creation` 5m/1h 细分、`speed`、`inference_geo`）；主转录与 `<转录去掉 .jsonl>/subagents/` 下递归发现的全部 `agent-*.jsonl`（含嵌套 `workflows/wf_*/agent-*.jsonl`，跳过软链，最大深度 6、上限 512 文件 / 512 目录，按最近修改优先并上报截断/不可读覆盖提示） | `claude:<message.id>`：同一 message 的多个内容块行、subagent 与 fork 复制只计一次 |
 | Codex | `event_msg/token_count` 的 `last_token_usage`；模型取同一分段此前最近的 `turn_context` 或 `thread_settings_applied`，套餐取事件的 `rate_limits.plan_type`。`service_tier` 为 fast/priority 按快速档，缺失或 default 为标准档，ultrafast 在已声明型号（`gpt-6.2-sol` / `gpt-6.2-astra`）按当前 3× 促销价估算（2027-03-01 起按官方公告调至 6×，届时需更新），flex 与未支持 ultrafast 的型号原样保留并标为未定价。`model_provider_id` 不是 openai 时单独成组，不套用 OpenAI 价目 | `codex:` 加 `[total_token_usage, last_token_usage]`：重复推送的事件只计一次；`info: null` 跳过 |
 | Antigravity | `transcript_full.jsonl` 中 `MODEL/PLANNER_RESPONSE`（`DONE`/`CANCELED`/`ERROR`）与 `SYSTEM/CHECKPOINT`（`DONE`）的 `input_tokens` / `cache_read_tokens` / `output_tokens`；`CHECKPOINT` 缺 `model` 时沿用同文件游标最近模型。仅从 `status === "DONE"` 且正文头部锚定 `Created the following subagent:` 的 `GENERIC` 记录在 `>= notBeforeEpochMs` 后增量发现子代理 `transcript_full.jsonl`（BFS 防环、上限 64 文件）。归入独立 `providerId: "antigravity"`（UI 显示 `Google（Antigravity）`），按模型分别查 Google 或 Anthropic 价目 | `antigravity:` 加 `[type, step_index, occurredAtEpochMs, modelId, input, cacheRead, output]`：fork 副本自然去重，rewind 复用 `step_index` 后的新请求保留 |
 | Kimi | wire 1.5 `usage.record`（`usageScope` 为 `turn` 或 `session` 压缩）的 `inputOther` / `inputCacheCreation` / `inputCacheRead` / `output`；主会话与同目录 `agents/<id>/wire.jsonl` 子代理一并采集。官方 `kimi-code/*` 归入 `providerId: "kimi-code"`（UI 显示 `Moonshot（Kimi Code）`），具名 `-highspeed` 拆出 `fast` 档；非 `kimi-code/` 自定义 provider 加 `kimi-custom:` 命名空间隔离（不套用官方价目） | `kimi:` 加 `[time, agentId, usageScope, rawModel, inputOther, cacheWrite, cacheRead, output]` |
@@ -85,10 +85,28 @@ Codex 去重键不含会话 id，是有意的取舍：fork 若复制了父会话
 - 写入用 better-sqlite3 `timeout: 0` 加 `BEGIN IMMEDIATE`，忙时异步退避，WAL。同一事务里先插去重键，只为新插入的请求累加聚合，cursor 按读取时的原值比较后才前移。因此崩溃、重启、多个运行时并发读同一份转录都只计一次。
 - 读取窗口固定 1 MiB，不随本轮剩余预算缩小。长过窗口的行在 16 MiB 以内仍整行读取，更长的才跳过并计入覆盖提示。扫描超长行的字节也计入预算。
 - token 采集在已确认统计 JSON 的锁和进展采集的串行链之外运行，只读本轮已确认的来源清单快照。进展刷新失败时照常采集，庆祝领取不等它。两次采集至少间隔 1 秒，进展回填按 200ms 调度时也一样。每轮最多读 4 MiB：活会话优先，其余轮转回填。
-- 来源的转录文件缺失或读取失败时，只给覆盖提示，不算待回填，也不占回填优先名额，之后随轮转重试。Claude subagents 目录的 mtime 变化即重新列举；Codex 分段在来源路径变化或每 10 分钟重新列举，列举失败的结果不缓存。
+- 来源的转录文件缺失或读取失败时，只给覆盖提示，不算待回填，也不占回填优先名额，之后随轮转重试。Claude 按 `subagents/` 完整目录树（含嵌套子目录）的 `dev:ino:mtimeNs:ctimeNs` 签名检测增量变化，任意子目录新增文件即重新递归列举；Codex 分段在来源路径变化或每 10 分钟重新列举，列举失败的结果不缓存。
+- **跨机 Token 用量汇总**：当存在已配对对端实例且查看「全部项目」时，本机 runtime 经 `PeerKanbanInstanceDailyWorkProgressTokenUsageFanout` 对各已配对实例发起单跳只读扇出（`dailyWorkProgressStatistics.getTokenUsageSummary`，`read("instance")` 白名单；对端入口请求直连本机服务，绝不二次转发）：
+  - 聚合方显式传入自己的 `workDayStartMinuteOfDay`、`dateKey` 与 `timeZone`，各对端临时按该日界线计算投影且不改动自身持久化设置；
+  - 原始桶（`today`、`todayByProvider`、`recentMinuteBuckets`、`dailySeries`）按键合并，`coverageStartDateKey` 取最早日期，`sevenDayAverage` 在合并后的 `dailySeries` 上重算；
+  - 内存保留 15 秒短缓存与并发在途合并，并将最近一次成功响应节流落盘到 `~/.cline/kanban/peer-kanban-instance-access/peer-token-usage-snapshots/<peerId>/global-summary.json`（`0600`）。对端离线或超时时：同工作日完整沿用快照，跨工作日仅并入历史 `dailySeries` 与 24 小时滚动窗口；一旦观察到 HTTP 401 撤权或移除配对，按 `purgeGeneration` 立即删除快照并丢弃在途旧响应；
+  - 尚未升级的老版对端返回 `403/404/426` 时按配置代次与连接代次进入 5 分钟内存冷却，重连或改配置后自动重探；
+  - 严格遵守 Quota-Blind 隔离，跨机载荷只包含 token 用量、等效 API 费用与设备状态，不携带订阅剩余配额、刷新倒计时或账号标识；
+  - Web UI 在存在已配对对端且处于「全部项目」时提供「全部设备 / 仅本机」切换（本地记住选择）与各设备在线/离线缓存状态条；右侧「任务流转与人工 prompt」继续维持本机口径。
 - 「全部项目」只汇总当前已登记的项目，与进展三项口径一致；覆盖起点与 7 日均只看所选范围自己的记录。
 - 汇总在 SQL 里先按项目范围合并。两天以前的部分按 6 小时对齐的分界缓存，只在回填写入更早的数据或其他运行时提交时重算，实时写入只重算最近两天。
 - 库打不开时只停用 token 区块：建库时被其他运行时短暂锁住，下一轮重试；其他错误（例如原生模块 ABI 不匹配）本次运行内不再重试。
+
+## 任务卡片估算成本的口径
+
+卡片、悬浮提示和详情面板显示直接管理会话与已采集子代理的合计，悬浮提示和详情分列两部分。历史任务也按同一口径计算，金额可能增加，不代表出现了新的请求。
+
+- 接口中的 `totalEstimatedCostUsd`、请求数和 `coverage` 保留直接管理会话口径，`scope` 保持不变。任务及会话的可选字段 `agentSpawnedSubagentUsage` 提供独立小计。
+- 子代理覆盖 Claude Code（含嵌套目录和 Workflow）、Antigravity 和 Kimi，以前述采集范围和回填进度为准。Codex 和 OMP 等未采集的子代理费用不计入合计。
+- 新版运行时没有子代理记录时返回零值小计，界面用「—」表示没有记录。旧版对端缺少小计时只显示直接会话费用，并注明对端未提供子代理费用。
+- 任一部分有未定价用量时，已知费用是下界，显示「≥」。没有可计价金额时显示「未定价」。会话覆盖数只统计直接管理会话。
+
+卡片汇总整个任务的全部托管会话，Claude Code 状态栏只统计当前会话。看板会对复制到 fork 的历史用量去重，也不计入建卡前的用量，因此两处金额可能不同。
 
 ## 数据与接口
 

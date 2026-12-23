@@ -1,5 +1,8 @@
 import { resolveVerifiedAntigravityNativeTranscriptPath } from "../agent-session-history/antigravity-native-transcript";
-import { readExactNativeTranscriptActivity } from "../agent-session-history/native-agent-conversation-activity-reader";
+import {
+	readExactNativeTranscriptActivity,
+	shouldResetAntigravityRewindBaseline,
+} from "../agent-session-history/native-agent-conversation-activity-reader";
 import { selectLatestAntigravityNativePromptCacheReference } from "../core/agent-conversation-activity-observation";
 import type {
 	RuntimeAgentNativeConversationSessionIdentity,
@@ -54,7 +57,15 @@ interface PersistedTaskSessionFacts {
 	antigravitySessionsByTaskId: ReadonlyMap<string, AntigravityTranscriptSource>;
 }
 
-type AntigravityCacheReference = RuntimeLastAgentConversationPromptCacheReferenceObservation | undefined;
+type AntigravityCacheReference =
+	| {
+			reference?: RuntimeLastAgentConversationPromptCacheReferenceObservation;
+			containsRewind: boolean;
+			rewindAtMs?: number;
+			endsInCheckpoint?: boolean;
+			advancedAfterUsageAtMs?: number;
+	  }
+	| undefined;
 
 interface AntigravityTranscriptRead {
 	identityKey: string;
@@ -204,20 +215,24 @@ export function createPersistedTaskSessionFactsCacheForUnloadedProjects(
 							recordedTranscriptPath: identity.transcriptPath,
 						});
 						if (!path) return undefined;
-						return parsed.read(
-							path,
-							async () =>
-								(
-									await readExactNativeTranscriptActivity({
-										summary: {
-											...summary,
-											agentNativeConversationSessionIdentity: { ...identity, transcriptPath: path },
-										},
-										cursor: null,
-										observedAtMs: checkedAtMs,
-									})
-								)?.antigravityPromptCacheReferenceObservation,
-						);
+						return parsed.read(path, async () => {
+							const baseline = await readExactNativeTranscriptActivity({
+								summary: {
+									...summary,
+									agentNativeConversationSessionIdentity: { ...identity, transcriptPath: path },
+								},
+								cursor: null,
+								observedAtMs: checkedAtMs,
+							});
+							return baseline
+								? {
+										reference: baseline.antigravityPromptCacheReferenceObservation,
+										containsRewind: baseline.antigravityBaselineContainsRewind === true,
+										rewindAtMs: baseline.antigravityBaselineRewindAtMs,
+										endsInCheckpoint: baseline.antigravityEndsInCheckpoint,
+									}
+								: undefined;
+						});
 					})()
 						.catch((error: unknown) => {
 							reportSuppressedFailure("unloaded-project.antigravity-cache-reference", error);
@@ -225,8 +240,31 @@ export function createPersistedTaskSessionFactsCacheForUnloadedProjects(
 						})
 						.then(async (latest) => {
 							const previous = cached?.identityKey === identityKey ? await cached.result : undefined;
-							if (!latest || latest.observedAtMs > checkedAtMs + 60_000) return previous;
-							return selectLatestAntigravityNativePromptCacheReference(previous ?? null, latest) ?? undefined;
+							if (!latest || (latest.reference && latest.reference.observedAtMs > checkedAtMs + 60000))
+								return previous;
+							if (latest.containsRewind) return latest;
+							if (!latest.reference) {
+								if (!latest.endsInCheckpoint) return previous;
+								return previous ? { ...previous, endsInCheckpoint: true } : latest;
+							}
+							return {
+								reference:
+									selectLatestAntigravityNativePromptCacheReference(
+										previous?.reference ?? null,
+										latest.reference,
+									) ?? undefined,
+								containsRewind: previous?.containsRewind ?? false,
+								rewindAtMs: previous?.rewindAtMs,
+								// 原生时间仅精确到秒，同一秒内用步骤推进识别后续回复。
+								advancedAfterUsageAtMs:
+									previous?.reference?.antigravityNativeResponse &&
+									latest.reference.antigravityNativeResponse &&
+									latest.reference.antigravityNativeResponse.stepIndex >
+										previous.reference.antigravityNativeResponse.stepIndex
+										? facts.contextUsage?.observedAtMs
+										: previous?.advancedAfterUsageAtMs,
+								endsInCheckpoint: latest.endsInCheckpoint,
+							};
 						});
 					const pendingRead = { identityKey, parsed, nextCheckAtMs: Number.POSITIVE_INFINITY, result };
 					void result.then(() => {
@@ -235,15 +273,32 @@ export function createPersistedTaskSessionFactsCacheForUnloadedProjects(
 					reads.set(taskId, pendingRead);
 					read = pendingRead;
 				}
-				const reference = await read?.result;
-				if (!reference || reference.observedAtMs > checkedAtMs + 60_000) continue;
+				const baseline = await read?.result;
+				const reference = baseline?.reference;
+				const persisted = facts.lastAgentConversationPromptCacheReferenceObservation;
+				if (!baseline || (reference && reference.observedAtMs > checkedAtMs + 60_000)) continue;
+				const reset =
+					baseline.containsRewind &&
+					shouldResetAntigravityRewindBaseline(persisted, reference, !!facts.contextUsage, baseline.rewindAtMs);
+				const selected = reset
+					? (reference ?? null)
+					: reference
+						? selectLatestAntigravityNativePromptCacheReference(persisted ?? null, reference)
+						: persisted;
+				// 补到更新的模型回复时，不能把旧步骤的用量挂到新模型下。
+				const advanced =
+					selected !== persisted &&
+					!!selected &&
+					!!facts.contextUsage &&
+					(!!persisted?.antigravityNativeResponse ||
+						baseline.advancedAfterUsageAtMs === facts.contextUsage.observedAtMs ||
+						selected.observedAtMs > facts.contextUsage.observedAtMs);
+				if (!reset && !baseline.endsInCheckpoint && selected === persisted) continue;
 				enriched ??= new Map(factsByTaskId);
 				enriched.set(taskId, {
 					...facts,
-					lastAgentConversationPromptCacheReferenceObservation: selectLatestAntigravityNativePromptCacheReference(
-						facts.lastAgentConversationPromptCacheReferenceObservation ?? null,
-						reference,
-					),
+					lastAgentConversationPromptCacheReferenceObservation: selected,
+					contextUsage: reset || advanced || baseline.endsInCheckpoint ? undefined : facts.contextUsage,
 				});
 			}
 			return enriched ?? factsByTaskId;

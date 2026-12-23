@@ -56,6 +56,9 @@ export interface DailyWorkProgressStatisticsService {
 	setWorkDayStart(
 		request: RuntimeSetDailyWorkProgressWorkDayStartRequest,
 	): Promise<RuntimeSetDailyWorkProgressWorkDayStartResponse>;
+	getWorkDayStartMinuteOfDay(): Promise<number>;
+	/** 若已完成初始化则同步返回当前日界线（供跨机扇出立即与本机查询并行），否则返回 null。 */
+	peekWorkDayStartMinuteOfDay(): number | null;
 	refresh(): Promise<void>;
 	start(): void;
 	close(): Promise<void>;
@@ -401,7 +404,7 @@ export function createDailyWorkProgressStatisticsService(deps: {
 				throw new Error("统计项目不在当前已登记项目中");
 			return tokenUsage.getSummary(
 				request,
-				workDayStartMinuteOfDay,
+				request.workDayStartMinuteOfDay ?? workDayStartMinuteOfDay,
 				projects.map((project) => project.workspaceId),
 			);
 		},
@@ -457,6 +460,13 @@ export function createDailyWorkProgressStatisticsService(deps: {
 				if (await synchronizeWorkDaySettings()) deps.onUpdated?.(state.revision);
 				return { workDayStartMinuteOfDay };
 			});
+		},
+		async getWorkDayStartMinuteOfDay() {
+			if (!initialized) await refresh();
+			return workDayStartMinuteOfDay;
+		},
+		peekWorkDayStartMinuteOfDay() {
+			return initialized ? workDayStartMinuteOfDay : null;
 		},
 		refresh,
 		start() {

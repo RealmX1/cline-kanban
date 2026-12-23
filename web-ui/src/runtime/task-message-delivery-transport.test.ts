@@ -38,6 +38,20 @@ beforeEach(() => {
 });
 
 describe("投递状态与撤回结果的判定", () => {
+	it("触限暂扣时说真正的原因，不说「等待 agent 结束当前回合」", async () => {
+		pushed.projections = [
+			{
+				...projection("queued"),
+				dispatchBlockReason: "agent_still_generating",
+				agentTurnFailureDeliveryHold: { failureType: "rate_limit" },
+			},
+		];
+		expect(await taskMessageDeliveryTransport.readStatus(request, { trustPushedProgress: true })).toMatchObject({
+			status: "in_progress",
+			description: expect.stringContaining("用量限额"),
+		});
+	});
+
 	it.each(["无法区分终端界面提示和未发送的草稿，消息没有写入。", undefined])(
 		"争用优先显示回执详情，旧队列用中文兜底（%s）",
 		async (failureNote) => {
