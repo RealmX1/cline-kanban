@@ -1,6 +1,7 @@
 import * as Popover from "@radix-ui/react-popover";
 import { Activity, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { TestAndTrainDetails } from "@/components/peer-kanban-instance-management/device-activity";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -23,6 +24,7 @@ function formatUptime(seconds: number): string {
 
 export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: boolean }) {
 	const { snapshot, connectionState } = useRuntimeSystemLoadAndRuntimeStatus();
+	const [open, setOpen] = useState(false);
 	const [isStale, setIsStale] = useState(false);
 	useEffect(() => {
 		if (!snapshot) {
@@ -41,7 +43,7 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 		: UNAVAILABLE;
 	const connectionLabel = { connecting: "连接中", connected: "已连接", reconnecting: "重连中" }[connectionState];
 	return (
-		<Popover.Root>
+		<Popover.Root open={open} onOpenChange={setOpen}>
 			<Popover.Trigger asChild>
 				<Button
 					variant="ghost"
@@ -71,7 +73,7 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 					sideOffset={6}
 					collisionPadding={12}
 					aria-label="系统负载与运行状态"
-					className="z-50 w-80 max-w-[calc(100vw-24px)] rounded-lg border border-border-bright bg-surface-2 p-4 text-sm text-text-primary"
+					className="z-50 max-h-[var(--radix-popover-content-available-height)] w-[30rem] max-w-[calc(100vw-24px)] overflow-y-auto overscroll-contain rounded-lg border border-border-bright bg-surface-2 p-4 text-sm text-text-primary"
 				>
 					<div className="mb-3 flex items-center justify-between gap-3">
 						<h2 className="font-semibold">系统与运行状态</h2>
@@ -117,6 +119,9 @@ export function RuntimeSystemLoadAndRuntimeStatus({ isMobile }: { isMobile: bool
 						{isStale ? "数据已过期，等待更新" : "每 5 秒更新 · 运行 Kanban 的宿主机"}
 					</p>
 					<p className="mt-1 text-xs text-text-secondary">磁盘指数据目录所在卷；内存用量含缓存。</p>
+					<div className="mt-3 border-t border-border pt-3">
+						<TestAndTrainDetails onNavigate={() => setOpen(false)} />
+					</div>
 				</Popover.Content>
 			</Popover.Portal>
 		</Popover.Root>

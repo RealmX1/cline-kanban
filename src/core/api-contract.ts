@@ -8232,12 +8232,20 @@ export type RuntimeConfirmAgentRaisedPendingUserDecisionAnswerHandledResponse = 
 // ==========================================================================
 
 const deploymentCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const commitDistanceSchema = z
+	.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() })
+	.nullable();
 export const localDeploymentStatusSchema = z.object({
+	originMain: z
+		.object({ commit: deploymentCommitSchema, observedAtIso: z.string(), stale: z.boolean() })
+		.nullable()
+		.optional(),
+	greenDistance: commitDistanceSchema.optional(),
 	packageVersion: z.string(),
 	platformKey: z.string(),
 	deployment: z.object({ commit: deploymentCommitSchema, deployedAtIso: z.string() }).nullable(),
 	green: z.object({ commit: deploymentCommitSchema, verifiedAtIso: z.string() }).nullable(),
-	distance: z.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() }).nullable(),
+	distance: commitDistanceSchema,
 });
 export type LocalDeploymentStatusSnapshot = z.infer<typeof localDeploymentStatusSchema>;
 
@@ -9326,3 +9334,12 @@ export type RuntimeAutomaticAgentFailureContinuationActionRequest = z.infer<
 	typeof runtimeAutomaticAgentFailureContinuationActionRequestSchema
 >;
 export const runtimeAutomaticAgentFailureContinuationActionResponseSchema = z.object({ ok: z.boolean() });
+
+export type {
+	DeviceActivity,
+	DeviceActivityResult,
+	FullTestActivity,
+	TrainActivity,
+	TrainEvent,
+	TrainNode,
+} from "./device-activity-contract";

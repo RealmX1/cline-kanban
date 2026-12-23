@@ -14,6 +14,7 @@ import {
 	PEER_PERMISSION_LEVEL_METADATA,
 	peerReachabilityTone,
 } from "@/utils/peer-kanban-instance-access-presentation";
+import { type ActivityDevice, DeviceComparison, TestAndTrainDetails } from "./device-activity";
 export function useOverviewPeers(
 	adminData: PeerKanbanInstanceAdminDataState,
 	{ topBarStatusSummary }: PeerKanbanInstanceManagementPanelController,
@@ -122,6 +123,23 @@ export function PeerStatusOverview({
 		}
 	};
 
+	const [selectedId, setSelectedId] = useState("");
+	const [diagnostics, setDiagnostics] = useState(false);
+	const refreshAt = adminData.lastRefreshedAtEpochMs;
+	const devices: ActivityDevice[] = [
+		{ id: "", name: "本机", refreshAt },
+		...displayedPeers.map(({ peer, reachabilityStatus }) => ({
+			id: peer.persistentKanbanInstanceId,
+			name: peer.displayName,
+			grantId: adminData.hasRefreshedSinceOpen ? peer.grantId : undefined,
+			refreshAt,
+			pending: reachabilityStatus === "unknown",
+			offline: reachabilityStatus === "unreachable",
+			blocked: reachabilityStatus === "peer_reported_error",
+			denied: reachabilityStatus === "access_denied",
+		})),
+	];
+	const selected = devices.find((item) => item.id === selectedId) ?? devices[0]!;
 	const activeListener = adminData.overview?.activeIngressListenerInThisRuntimeProcess ?? null;
 	const configuredListener = adminData.overview?.settings.ingressListener ?? null;
 	const activeIncoming = adminData.overview?.activeIncomingConnections;
@@ -134,62 +152,95 @@ export function PeerStatusOverview({
 			className="@container space-y-3 text-xs text-text-primary [overflow-wrap:anywhere]"
 			aria-label="跨实例互联状态"
 		>
-			<div className="mb-1.5 flex items-center justify-between text-[11px] text-text-secondary">
-				<span>已配对设备</span>
-				<span>本机 + {displayedPeers.length} 台</span>
+			<div className="flex flex-wrap items-center gap-1.5">
+				<span className="mr-1 text-text-secondary">已配对设备</span>
+				{devices.map((device) => {
+					const peer = displayedPeers.find((p) => p.peer.persistentKanbanInstanceId === device.id);
+					const tone = peer && peerReachabilityTone(peer.reachabilityStatus);
+					return (
+						<button
+							key={device.id}
+							type="button"
+							aria-pressed={selected.id === device.id}
+							onClick={() => {
+								setSelectedId(device.id);
+								setDiagnostics(selected.id !== device.id || !diagnostics);
+							}}
+							className={cn(
+								"inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 hover:bg-surface-3",
+								selected.id === device.id ? "border-status-blue/60 bg-status-blue/10" : "border-border",
+							)}
+						>
+							<span className="truncate">{device.name}</span>
+							{device.offline ||
+							device.blocked ||
+							device.denied ||
+							(!peer && configuredListener && !activeListener) ? (
+								<AlertTriangle size={12} className="text-status-orange" />
+							) : null}
+							{tone && <span className={cn("shrink-0 text-[10px]", tone.className)}>{tone.label}</span>}
+						</button>
+					);
+				})}
+				<button
+					type="button"
+					aria-expanded={diagnostics}
+					className="ml-auto cursor-pointer text-text-secondary hover:text-text-primary"
+					onClick={() => setDiagnostics(!diagnostics)}
+				>
+					{diagnostics ? "收起连接信息" : "连接信息"}
+				</button>
 			</div>
-			<div className="rounded-md border border-border bg-surface-1 px-2.5 py-2">
-				{adminData.isLoading && !adminData.overview ? (
-					<div className="flex items-center gap-2 text-text-secondary">
-						<Spinner size={12} />
-						<span>正在读取本机入口状态…</span>
-					</div>
-				) : adminData.overview ? (
-					<div className="space-y-1">
-						<div className="flex items-center justify-between gap-2">
-							<span className="font-medium text-text-primary">
-								本机：{adminData.overview.identity.displayName}
-							</span>
-							<span
-								className={cn(
-									"rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-									activeListener
-										? "bg-status-green/15 text-status-green"
-										: configuredListener
-											? "bg-status-red/15 text-status-red"
-											: "bg-surface-3 text-text-secondary",
-								)}
-							>
-								{activeListener
-									? `监听 ${activeListener.host}:${activeListener.port}`
-									: configuredListener
-										? "监听失败"
-										: "入口未开启"}
-							</span>
-						</div>
-						<div className="flex items-center justify-between text-[11px] text-text-secondary">
-							<span>
-								{activeListener
-									? activeListener.tls && activeListener.tls.mode !== "none"
-										? "端到端 TLS 已开启"
-										: "明文 HTTP"
-									: "不接受入站连接"}
-							</span>
-							<span>活跃来访：{totalIncoming}</span>
-						</div>
+			{diagnostics &&
+				(!selected.id ? (
+					<div className="rounded-md border border-border bg-surface-1 px-2.5 py-2">
+						{adminData.isLoading && !adminData.overview ? (
+							<div className="flex items-center gap-2 text-text-secondary">
+								<Spinner size={12} />
+								<span>正在读取本机入口状态…</span>
+							</div>
+						) : adminData.overview ? (
+							<div className="space-y-1">
+								<div className="flex items-center justify-between gap-2">
+									<span className="font-medium text-text-primary">
+										本机：{adminData.overview.identity.displayName}
+									</span>
+									<span
+										className={cn(
+											"rounded-full px-1.5 py-0.5 text-[10px] font-medium",
+											activeListener
+												? "bg-status-green/15 text-status-green"
+												: configuredListener
+													? "bg-status-red/15 text-status-red"
+													: "bg-surface-3 text-text-secondary",
+										)}
+									>
+										{activeListener
+											? `监听 ${activeListener.host}:${activeListener.port}`
+											: configuredListener
+												? "监听失败"
+												: "入口未开启"}
+									</span>
+								</div>
+								<div className="flex items-center justify-between text-[11px] text-text-secondary">
+									<span>
+										{activeListener
+											? activeListener.tls && activeListener.tls.mode !== "none"
+												? "端到端 TLS 已开启"
+												: "明文 HTTP"
+											: "不接受入站连接"}
+									</span>
+									<span>活跃来访：{totalIncoming}</span>
+								</div>
+							</div>
+						) : (
+							<div className="text-text-secondary">本机入口状态暂不可用</div>
+						)}
 					</div>
 				) : (
-					<div className="text-text-secondary">本机入口状态暂不可用</div>
-				)}
-			</div>
-			<div className="mt-2.5">
-				{displayedPeers.length === 0 ? (
-					<div className="rounded-md border border-dashed border-border bg-surface-1/60 px-3 py-4 text-center text-[11px] text-text-secondary">
-						尚未配对其他设备，可通过配对向导快速连接或签发配对码。
-					</div>
-				) : (
-					<div className="space-y-2">
-						{displayedPeers.map((peerStatus) => {
+					displayedPeers
+						.filter((item) => item.peer.persistentKanbanInstanceId === selected.id)
+						.map((peerStatus) => {
 							const peerId = peerStatus.peer.persistentKanbanInstanceId;
 							const diagnosis = describePeerReachabilityFailureReasonCode(
 								peerStatus.reachabilityFailureReasonCode,
@@ -266,16 +317,25 @@ export function PeerStatusOverview({
 									</div>
 								</div>
 							);
-						})}
-					</div>
-				)}
-			</div>
-
+						})
+				))}
+			{displayedPeers.length === 0 && <p className="text-text-tertiary">尚未配对其他设备，可通过配对向导连接。</p>}
 			{actionError ? (
 				<p className="mt-2 text-[11px] text-status-red" role="alert">
 					{actionError}
 				</p>
 			) : null}
+			<DeviceComparison
+				devices={devices}
+				selected={selected.id}
+				onSelect={setSelectedId}
+				localId={adminData.overview?.identity.persistentKanbanInstanceId}
+			/>
+			<TestAndTrainDetails
+				key={selected.id + selected.grantId}
+				device={selected}
+				onNavigate={() => controller.setIsOpen(false)}
+			/>
 			<h3 className="font-medium text-text-secondary">设备用量</h3>
 			<div className="grid gap-3 @2xl:grid-cols-2 @4xl:grid-cols-3">
 				<div className="min-w-0 rounded-md border border-border bg-surface-2 p-3">

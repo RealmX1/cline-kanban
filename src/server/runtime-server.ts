@@ -37,6 +37,7 @@ import type {
 	RuntimePlannedHandoverRestartResponse,
 	RuntimeRunUpdateResponse,
 	RuntimeStopTerminatingHostedAgentSessionsResponse,
+	RuntimeSystemLoadAndRuntimeStatusSnapshot,
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
@@ -301,6 +302,7 @@ import { getRuntimeAssetCacheControl, getWebUiDir, normalizeRequestPath, readAss
 import { plannedHandoverInterruptionDecision } from "./authorized-unretainable-session-handover";
 import { hasBrowserRequestOriginHeaders } from "./browser-request-origin-headers";
 import { createCrossProjectTaskWorktreeGitMetadataCache } from "./cross-project-task-worktree-git-metadata-cache";
+import { readDeviceActivity } from "./device-activity";
 import { createDuplicateProjectConsolidationService } from "./duplicate-project-consolidation";
 import { loadHostedSessionOrphanReclamationEligibleAtReaderForWorkspace } from "./hosted-agent-session-orphan-reclamation-deadline-at-runtime-detach";
 import { withCompressedHttpResponses } from "./http-response-compression";
@@ -1009,6 +1011,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		warn: deps.warn,
 	});
+	let resources: RuntimeSystemLoadAndRuntimeStatusSnapshot | null = null;
 	let stopSystemLoadAndRuntimeStatusSampler: (() => void) | undefined;
 	// 「停止生成响应后固定宽限期」回收调度器。放在这里是因为三种 transport 的服务持有者都在本作用域：
 	// listProjectRuntimeSessionSummaries 已经把三条 summary 流合并成一个查询面，正是陈旧定时器防护
@@ -3097,6 +3100,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						.digest("hex")
 				: undefined,
 			dispatchedWorkMonitoringApi: dispatchedWorkMonitoringService.api,
+			readDeviceActivity: (query) => readDeviceActivity(query, resources),
 			deviceUsageApi: {
 				getOverview: () => getDeviceUsageOverview(() => readDeviceUsage({ sampleOnDemand: true })),
 				readLocal: readDeviceUsage,
@@ -4166,7 +4170,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					...acpTaskSessionServiceByWorkspaceId.keys(),
 				]),
 			).flatMap((workspaceId) => listProjectRuntimeSessionSummaries(workspaceId)),
-		onSnapshot: deps.runtimeStateHub.broadcastSystemLoadAndRuntimeStatusUpdated,
+		onSnapshot: (snapshot) => {
+			resources = snapshot;
+			deps.runtimeStateHub.broadcastSystemLoadAndRuntimeStatusUpdated(snapshot);
+		},
 	});
 	taskAgentConversationModelTokenUsageJournalMonitor.start();
 	subscriptionQuotaForecastService.start();
