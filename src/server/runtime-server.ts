@@ -321,6 +321,7 @@ import { createQueuedTaskPromptDeliveryDispatcher } from "./queued-task-prompt-d
 import type { RuntimeStateHub } from "./runtime-state-hub";
 import { parseWorkspaceMetadataProbeScopeFromRuntimeStateStreamUrl } from "./runtime-state-stream-workspace-metadata-probe-scope-url-parameter";
 import { startRuntimeSystemLoadAndRuntimeStatusSampler } from "./runtime-system-load-and-runtime-status-sampler";
+import { createSessionColumnAutoflow, resolveColumnSessionSummary } from "./session-column-autoflow";
 import { scheduleQueuedTaskPromptDeliverySweepsAfterRuntimeRestart } from "./stale-queued-task-prompt-delivery-startup-sweep";
 import { createTaskMainSessionHandoverCoordinator } from "./task-main-session-handover-coordinator";
 import {
@@ -930,6 +931,32 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 		cockpit.invalidate();
 	});
+	// 卡片生命周期、普通自动落位与原生纠偏必须共用同一按卡队列。
+	const taskCardActionPerTaskCommandSerializer =
+		deps.runtimeStateHub.taskCardActionSerializer ?? createTaskCardActionPerTaskCommandSerializer();
+	const columnAutoflow = createSessionColumnAutoflow({
+		serializer: taskCardActionPerTaskCommandSerializer,
+		live: (workspaceId, id) =>
+			resolveColumnSessionSummary(
+				id,
+				acpTaskSessionServiceByWorkspaceId.get(workspaceId),
+				deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId),
+			),
+		broadcast: async (workspaceId, repoPath) => {
+			await deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, repoPath);
+			await deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
+		},
+		warn: deps.warn,
+	});
+	const stopColumnObserver = deps.runtimeStateHub.registerTaskSessionSummaryObserver?.(columnAutoflow.observe);
+	const stopColumnLifecycleObserver = deps.runtimeStateHub.registerWorkspaceSessionLifecycleObserver?.(columnAutoflow);
+	let columnShutdown: Promise<void> | undefined;
+	function stopColumnAutoflow() {
+		stopColumnObserver?.();
+		stopColumnLifecycleObserver?.();
+		columnShutdown ??= columnAutoflow.stop();
+		return columnShutdown;
+	}
 	const reviewStates = new Map<string, string>();
 	const stopReviewObserver = deps.runtimeStateHub.registerTaskSessionSummaryObserver?.((workspaceId, summary) => {
 		const observed = trial?.installation.trial?.task;
@@ -1645,6 +1672,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const stopAllActiveRuntimeSessionsForShutdown = async (
 		hostedAgentSessionDisposition: HostedAgentSessionDispositionForRuntimeShutdown,
 	) => {
+		await stopColumnAutoflow();
 		const workspacePathByWorkspaceId = new Map<string, string | null>();
 		for (const { workspaceId, workspacePath } of deps.workspaceRegistry.listManagedWorkspaces()) {
 			workspacePathByWorkspaceId.set(workspaceId, workspacePath);
@@ -1884,8 +1912,6 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		}
 	};
 
-	// taskCardAction.* 的按卡串行器：必须是 runtime 级单例——api 对象按请求新建，串行器若也按请求新建就串不住任何东西。
-	const taskCardActionPerTaskCommandSerializer = createTaskCardActionPerTaskCommandSerializer();
 	// 整板保存的 Post-Deploy Verification 门禁兜底（浏览器 / 旧 bundle 的 saveState 不能把受门禁、未结案的卡带进 Done）。
 	registerWorkspaceBoardSaveStatePostDeployVerificationDoneEntryGuard((input) =>
 		listTaskIdsBlockedFromEnteringDoneWithoutPostDeployVerificationClosure({
@@ -2244,7 +2270,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	conversationSessionRecoveryTimer.unref();
 	reconcileConversationSessions();
 	const taskCommandExecutionApi = createTaskCommandExecutionService({
-		onOwnedBackgroundWorkWaitingProjectionChanged: () => {
+		onOwnedBackgroundWorkWaitingProjectionChanged: (workspaceId, taskId) => {
+			columnAutoflow.reconsider(workspaceId, taskId);
 			void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
 		},
 		readOwner: async (workspaceId, taskId, execution) => {
@@ -3841,6 +3868,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		return httpServerStoppedAcceptingConnections;
 	};
 	const stopStartingNewBackgroundWork = (preserveAlreadyStartedQueueDispatches = false) => {
+		void stopColumnAutoflow();
 		trialClose ??= trial?.close();
 		clearInterval(workspaceLifecycleOperationRecoveryTimer);
 		clearInterval(conversationSessionRecoveryTimer);
@@ -3865,6 +3893,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const beginRuntimeOwnedBackgroundServicesShutdown = (): Promise<void> => {
 		// 同时调用各关闭入口：同步部分先关准入闸，不让排空期间又起创建、交接、结案恢复或查卡作业。
 		runtimeOwnedBackgroundServicesShutdown ??= Promise.all([
+			stopColumnAutoflow(),
 			recoverableHookReviewLifecycleEventDeliveries.close(),
 			postDeployVerificationRecovery?.stop() ?? Promise.resolve(),
 			verificationExecutionRecoveryLifecycle?.stop() ?? Promise.resolve(),
@@ -4067,6 +4096,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	taskLookupConversationApi.start();
 	queuedTaskPromptDeliveryDispatcher.start();
 	taskCommandExecutionApi.startRecovery();
+	columnAutoflow.start();
 	postDeployVerificationRecovery = startPostDeployVerificationRecovery(readVerificationBoard);
 	verificationExecutionRecoveryLifecycle = startVerificationExecutionRecoveryLifecycle({
 		readCurrentTaskIncarnationCreatedAtEpochMs: async (workspaceId, taskId) => {
