@@ -3898,11 +3898,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const beginRuntimeOwnedBackgroundServicesShutdown = (): Promise<void> => {
 		// 同时调用各关闭入口：同步部分先关准入闸，不让排空期间又起创建、交接、结案恢复或查卡作业。
 		runtimeOwnedBackgroundServicesShutdown ??= Promise.all([
-			reflection.drain(),
 			recoverableHookReviewLifecycleEventDeliveries.close(),
 			postDeployVerificationRecovery?.stop() ?? Promise.resolve(),
 			verificationExecutionRecoveryLifecycle?.stop() ?? Promise.resolve(),
 			runtimeApi.closeTaskConversationSessionOperations(),
+			reflection.drain(),
 			taskClosureRecoveryMonitor.close(),
 			taskEditorCreationSubmissionApi.close(),
 			backlogTaskStartReadinessRecovery.close(),
