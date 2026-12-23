@@ -110,8 +110,9 @@ it.skipIf(!existsSync(packagedCliPath))(
 				},
 			);
 		}
+		// 两个会话都已交棒。以自动移列后的稳定列作为初始位置，避免启动移列与合并捕获竞争。
 		await saveWorkspaceState(source.repoPath, intent, {
-			board: { columns: [{ id: "in_progress", title: "In Progress", cards }] },
+			board: { columns: [{ id: "review", title: "Review", cards }] },
 			sessions,
 		});
 		await writeFile(join(linked.worktreePath, "uncommitted-investigation.md"), "保留未提交调查成果\n");
@@ -203,7 +204,7 @@ it.skipIf(!existsSync(packagedCliPath))(
 			const state = await client(target.workspaceId).workspace.getState.query();
 			expect(
 				state.board.columns
-					.find((column) => column.id === "in_progress")
+					.find((column) => column.id === "review")
 					?.cards.map((card) => ({ id: card.id, createdAt: card.createdAt })),
 			).toEqual(cards.map((card) => ({ id: card.id, createdAt: card.createdAt })));
 			for (const card of cards) {

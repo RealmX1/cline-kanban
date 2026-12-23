@@ -70,6 +70,12 @@ Shutdown is non-destructive by default: stopping a debug/dev instance does not m
 
 If `node_modules` has not been installed in this worktree, `dev:full` auto-runs `npm ci` before launch.
 
+New task worktrees of this repository start without shared `dist` or `web-ui/dist` links. Existing links stay in place. Before building, move those links aside in your worktree and leave their targets untouched. Use `npm run dev:full` for the UI without a build.
+
+Run `npm run build` locally for tests that read `dist/cli.js` or `web-ui/dist` directly. Some packaged tests skip when the CLI is absent. Others build their own fixture or accept an **absolute** CLI path in a test-specific environment variable such as `KANBAN_DUPLICATE_PROJECT_CONSOLIDATION_PACKAGED_CLI_PATH`.
+
+For an isolated build, set `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY` and `KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY` to separate private directories under this checkout so the CLI can resolve the project's native dependencies. Use ignored paths or clean up the private outputs afterward. An external build needs its own package metadata and access to matching dependencies.
+
 Use `npm run dogfood` when you want to validate the latest built CLI behavior more realistically. It builds the current checkout and launches `dist/cli.js`, which is better for checking packaged behavior, startup and shutdown flows, multi-instance dogfooding, and launch behavior against a target project.
 
 ## VS Code F5 debugging
