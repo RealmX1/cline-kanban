@@ -65,6 +65,7 @@ export const utteranceRecordSchema = z.object({
 	/** 撤回后在同一输入位置重发的下一稿。 */
 	supersededBy: z.string().min(1).optional(),
 	channel: z.enum(UTTERANCE_CHANNELS),
+	inputMethod: z.literal("voice").optional(),
 	text: z.string(),
 	textSha256: z.string(),
 	spans: z.array(utteranceSpanSchema),

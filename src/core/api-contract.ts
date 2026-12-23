@@ -3829,6 +3829,7 @@ export type ManagedTaskPromptDeliveryMessageType = z.infer<typeof managedTaskPro
 
 // 显示来源与 source 的后台让位语义独立，人工消息的标签不改变投递权限。
 export const managedTaskPromptDeliveryOriginSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	messageType: managedTaskPromptDeliveryMessageTypeSchema,
 	sourceLabel: z.string().optional(),
 });
@@ -3881,6 +3882,7 @@ export const taskConversationSessionReportDeliveryOriginSchema = z.object({
 });
 
 export const queuedTaskPromptDeliveryEntrySchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	taskConversationSessionReportOrigin: taskConversationSessionReportDeliveryOriginSchema.optional(),
 	// 旧条目缺省是等待队列，即时及启动消息不进入 idle 调度。
 	managedDelivery: managedTaskPromptDeliveryMetadataSchema.optional(),
@@ -4015,6 +4017,7 @@ export type WorkspaceQueuedTaskPromptDeliverySnapshot = z.infer<typeof workspace
 export const queuedTaskPromptDeliveryMutationSchema = z.discriminatedUnion("kind", [
 	z.object({
 		kind: z.literal("enqueue_prompt_for_delivery_after_current_turn"),
+		voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 		taskId: z.string(),
 		queueEntryId: z.string(),
 		text: z.string(),
@@ -6947,6 +6950,7 @@ export type TaskMessageDraftKey = z.infer<typeof taskMessageDraftKeySchema>;
 // 用户已点发送、尚未确认送达的消息。deliveryRequestId 同时是投递标识：立即发送时是 deliveryRequestId，
 // 本轮结束后发时是 queueEntryId。重试沿用它，所属实例按它去重。
 export const taskMessageDraftOutgoingMessageSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	deliveryRequestId: z.string().min(1).max(200),
 	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),
 	strategy: z.enum(["immediate", "after_agent_turn"]),
@@ -6966,6 +6970,7 @@ export const taskMessageDraftLastDispatchSchema = z.object({
 export type TaskMessageDraftLastDispatch = z.infer<typeof taskMessageDraftLastDispatchSchema>;
 
 export const taskMessageDraftContentSchema = z.object({
+	voiceInput: z.strictObject({ original: z.string().min(1).max(500000), composed: z.boolean() }).optional(),
 	// 找回入口在卡片不在当前取景时仍要显示名称，所以随草稿留一份快照。
 	taskTitle: z.string().max(TASK_MESSAGE_DRAFT_TITLE_MAX_LENGTH),
 	text: z.string().max(TASK_MESSAGE_DRAFT_TEXT_MAX_LENGTH),

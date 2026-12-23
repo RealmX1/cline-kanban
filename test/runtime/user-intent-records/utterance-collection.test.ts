@@ -135,6 +135,21 @@ it("从看板输入栏发的多行消息：虽然整条是粘贴块，对上「�
 	});
 });
 
+it.each([false, true])("语音任务消息按人工发送的定稿取证，先粘贴再说话 %s", (voiceComposed) => {
+	const text = voiceComposed ? "复制的描述。更换标签" : "更换标签";
+	const result = classifySessionUserInputs(
+		[prompt({ text, segments: [{ origin: "pasted_content_block", text }] })],
+		context({
+			deliveries: [delivery({ messageType: "human_message", normalizedBody: text, voice: true, voiceComposed })],
+		}),
+	);
+	const utterance = result.utterances[0] ?? null;
+	expect(utterance).toMatchObject({ inputMethod: "voice", channel: "kanban_page_message", text });
+	expect(verifyQuoteAgainstUtterance(utterance, text)).toMatchObject({
+		verified: true,
+		grade: voiceComposed ? "pasted_or_composed" : "typed",
+	});
+});
 it("评审意见是看板把代码和用户评论拼成的：收，但整条在粘贴或拼成档", () => {
 	const body = "src/example.ts:12 | allowAutomaticPublish = true\n> 删除这条规则";
 	const result = classifySessionUserInputs(
