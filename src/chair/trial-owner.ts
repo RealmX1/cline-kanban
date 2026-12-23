@@ -43,6 +43,13 @@ interface Binding {
 	started: number;
 }
 
+/** 已有首启证据且无试用绑定。仍是同一项预览拒绝，写入口不能据此放行。 */
+export class AlreadyLaunchedWithoutBinding extends TRPCError {
+	constructor() {
+		super({ code: "PRECONDITION_FAILED", message: "首启情况未核实，不能重复启动。" });
+	}
+}
+
 function refuse(message = "试用卡、授权或操作已变，请重新核对。"): never {
 	throw new TRPCError({ code: "PRECONDITION_FAILED", message });
 }
@@ -225,8 +232,10 @@ export class TrialOwner {
 				id !== taskId ||
 				card.backlogTaskStartReadinessExecutionRevision ||
 				card.independentTaskCreationProvenance)
-		)
+		) {
+			if (launched && !binding) throw new AlreadyLaunchedWithoutBinding();
 			refuse("首启情况未核实，不能重复启动。");
+		}
 		if (!started) assertDirectTrialStart(card);
 		if (!started && !(await this.config.hostingReady())) refuse("需要先启用独立终端托管并确认可用。");
 		if (!started && binding && binding.fingerprint !== fingerprint) refuse("原卡内容或启动设置已变，请先结束试用。");

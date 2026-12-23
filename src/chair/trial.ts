@@ -27,6 +27,7 @@ import { CHAIR_SCHEMA_VERSION } from "./protocol";
 import type { TrialOperation, TrialStore } from "./trial-config";
 import type { TrialView, trialAction, trialTarget } from "./trial-contract";
 import { createTrialEvidence, type TrialEvidenceScope } from "./trial-evidence";
+import { AlreadyLaunchedWithoutBinding } from "./trial-owner";
 import { readTrialReleases } from "./trial-release";
 import { localTrialSources, trialDependency, trialPrompt } from "./trial-start";
 import { readTrialWaiting } from "./trial-waiting";
@@ -359,6 +360,28 @@ export class Trial {
 		});
 		return this.retiring;
 	}
+	// 预览和对话共用这次拒绝的原因。未受管还要排除未绑定的预留、失联恢复和旧投递。
+	private async questionsOnly(error: unknown) {
+		if (!(error instanceof AlreadyLaunchedWithoutBinding)) return false;
+		const { workspaceId, taskId } = this.store.selected.task;
+		try {
+			if (await this.board.isManaged(workspaceId, taskId)) return false;
+			const deliveries = await this.owner.readDeliveries();
+			return (
+				!this.work &&
+				!this.recoveryOnly &&
+				!this.grant &&
+				!this.signed &&
+				!this.suspending &&
+				!this.unconfirmedFreeze &&
+				!this.owner.attached() &&
+				this.store.matches() &&
+				!deliveries.some((d) => d.status === "queued" || d.status === "unknown")
+			);
+		} catch {
+			return false;
+		}
+	}
 	private async launch(readOnly: boolean, generation: number) {
 		this.ensure(generation);
 		if (this.engine?.mode === (readOnly ? "readOnly" : "chat")) return this.engine.host;
@@ -380,6 +403,7 @@ export class Trial {
 				accepting: () =>
 					!this.busy && !this.closed && child === this.engine?.host && (!this.managed || this.mode === "active"),
 				card: () => this.owner.preview(),
+				questionsOnly: (error) => this.questionsOnly(error),
 				progress: async () => {
 					const s = this.signed;
 					if (!s || s.host !== child || !this.current(s.proof.grant) || !s.work.reference) return;
@@ -779,8 +803,12 @@ export class Trial {
 				view.ticket = data.ticket;
 			}
 		} catch (error) {
-			view.reason =
-				error instanceof TRPCError && error.code === "PRECONDITION_FAILED" ? error.message : "暂时无法核对所选工作";
+			if (mode === "chat" && (await this.questionsOnly(error))) view.questionsOnly = true;
+			else
+				view.reason =
+					error instanceof TRPCError && error.code === "PRECONDITION_FAILED"
+						? error.message
+						: "暂时无法核对所选工作";
 		}
 		this.ensureServing();
 		return view;

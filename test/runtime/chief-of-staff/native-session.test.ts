@@ -150,8 +150,10 @@ it("不同临时线程共用一条连接。目录在问题前，取消路由不�
 	expect(query.text.indexOf("样张目录")).toBeLessThan(query.text.indexOf("排版进展"));
 	expect(query.effort).toBe("low");
 	expect(f.threads).toHaveLength(2);
-	for (const thread of f.threads)
+	for (const thread of f.threads) {
 		expect(thread).toMatchObject({ ephemeral: true, approvalPolicy: "on-request", sandbox: "read-only" });
+		expect(thread.developerInstructions).not.toContain("不能修改文件、图片、代码或卡片");
+	}
 	route.abort();
 	await expect(choice).resolves.toBeUndefined();
 	expect(f.interrupted).toEqual([{ threadId: topic.threadId, turnId: topic.turnId }]);
@@ -215,6 +217,12 @@ it("常规对话续接指定线程，插入的查证单独开临时线程且各�
 	await driver.run({ ...request, threadId });
 	expect(f.turns[1].threadId).not.toBe(threadId);
 	expect(f.turns[2].threadId).toBe(threadId);
+	expect(f.threads[1].developerInstructions).not.toContain("不能修改文件、图片、代码或卡片");
+	for (const i of [0, 2]) {
+		expect(f.threads[i].developerInstructions).toContain("不能修改文件、图片、代码或卡片");
+		expect(f.threads[i].developerInstructions).toContain("不要请用户上传材料");
+		expect(f.threads[i].developerInstructions).toContain("只能由看板派给执行卡");
+	}
 	expect(f.threads.map((t) => t.ephemeral)).toEqual([undefined, true, undefined]);
 	expect(f.released).toEqual(f.turns.map((t) => t.threadId));
 	expect(f.connections()).toBe(1);

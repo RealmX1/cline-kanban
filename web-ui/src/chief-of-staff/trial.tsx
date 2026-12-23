@@ -202,7 +202,9 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 										: mode === "readOnly"
 											? "仅查看，不会发消息或派活"
 											: mode === "chat"
-												? "可以聊天，尚未允许派活"
+												? view.questionsOnly
+													? "现在只能问答，还不能派活"
+													: "可以聊天，尚未允许派活"
 												: "全局 Agent 试用尚未启动"}
 					</div>
 					{managed || view.basis ? (

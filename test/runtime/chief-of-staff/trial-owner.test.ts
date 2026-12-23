@@ -13,7 +13,7 @@ import { type Credential, openDatabase } from "../../../src/chair/grant";
 import { LocalControl } from "../../../src/chair/local";
 import { type ChairAdministration, installChair } from "../../../src/chair/owner";
 import { CHAIR_SCHEMA_VERSION } from "../../../src/chair/protocol";
-import { trialSettings } from "../../../src/chair/trial-owner";
+import { AlreadyLaunchedWithoutBinding, trialSettings } from "../../../src/chair/trial-owner";
 import { deliveryStatus } from "../../../src/chair/trial-owner-deliveries";
 import {
 	assertDirectTrialStart,
@@ -32,6 +32,7 @@ import {
 } from "../../../src/core/task-message-injection-ledger";
 import { readOrCreatePersistentKanbanInstanceIdentity } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { enqueueAgentIdleGatedProgrammaticInjectionIntoQueue } from "../../../src/state/enqueue-agent-idle-gated-programmatic-injection-into-prompt-delivery-queue";
+import { createTaskConversationSessionOperationStore } from "../../../src/task-conversation-sessions/task-conversation-session-operation-store";
 import {
 	formatDecisionReference,
 	loadDecisionLedger,
@@ -244,6 +245,47 @@ it("首启拒绝延迟发送、已有会话和需要启动前复核的卡", asyn
 		await expect(trial.preview()).rejects.toThrow(/计划|已有会话|复核/u);
 	}
 	expect(() => assertDirectTrialStart({ ...card, createdAt: Date.now() - 86_400_000 })).toThrow("24 小时");
+});
+
+it("已启动且无绑定的卡仍拒绝预览和签发，首启不明和已有绑定不归入只问答", async () => {
+	const { trial, proof, input } = await fixture();
+	const state = (started: boolean) => ({
+		board: {
+			columns: [
+				{
+					id: "in_progress",
+					cards: [started ? { ...card, mostRecentlyLaunchedAgentSessionAgentId: "codex" } : card],
+				},
+			],
+		},
+		sessions: {},
+	});
+	source.state.mockResolvedValueOnce(state(false));
+	const unknown = await trial.preview().catch((error) => error);
+	expect(unknown).toMatchObject({ message: "首启情况未核实，不能重复启动。" });
+	expect(unknown).not.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+	source.state.mockResolvedValueOnce(state(true)).mockResolvedValueOnce(state(true));
+	await expect(trial.preview()).rejects.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+	await expect(trial.attach(proof, input)).rejects.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+	expect(trial.attached()).toBe(false);
+	await trial.attach(proof, input);
+	source.state.mockResolvedValueOnce(state(true));
+	const managed = await trial.preview().catch((error) => error);
+	expect(managed).toMatchObject({ message: "首启情况未核实，不能重复启动。" });
+	expect(managed).not.toBeInstanceOf(AlreadyLaunchedWithoutBinding);
+});
+
+it("明确停止的卡保留原来的拒绝原因，不用成功启动史替代", async () => {
+	const { trial } = await fixture();
+	const scope = { workspaceId: task.workspaceId, workspacePath: root };
+	await createTaskConversationSessionOperationStore().recordExplicitStopMarkers(scope, [task.taskId]);
+	source.state.mockResolvedValue({
+		board: {
+			columns: [{ id: "in_progress", cards: [{ ...card, mostRecentlyLaunchedAgentSessionAgentId: "codex" }] }],
+		},
+		sessions: {},
+	});
+	await expect(trial.preview()).rejects.toThrow("这张卡已停止");
 });
 
 it("首轮只加当前引用与全文，完整附件保留，不能截短、夹入受限信息或漏附件", async () => {

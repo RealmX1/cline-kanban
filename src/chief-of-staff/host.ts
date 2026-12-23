@@ -53,6 +53,7 @@ export interface HostOptions {
 	cockpit?: () => Promise<{ status: string; checkedAt?: string } | null>;
 	accepting?: () => boolean;
 	card?: () => Promise<{ title: string; prompt: string; fingerprint: string }>;
+	questionsOnly?: (previewError: unknown) => Promise<boolean>;
 	progress?: () => Promise<{ received?: boolean; candidate: string; reports: string[] } | undefined>;
 	onDisconnect: () => void;
 	binding: () => Binding | null;
@@ -98,6 +99,13 @@ function deliveryFailure(error: unknown) {
 			return "没有确认执行卡收到这条消息。请先查看投递结果，不要重复发送。";
 	}
 }
+function workRequest(kind: ReturnType<typeof classify>["kind"]) {
+	return kind === "issue" || kind === "clarify" || kind === "revise" || kind === "withdraw";
+}
+
+const questionsOnlyReply =
+	"现在只能问答，还不能派活。这句话没有派给任何卡。要动手的事，请到对应的卡里说。想查以前说过什么、做到哪了，可以直接问我。";
+
 function forward(message: Exchange) {
 	if (message.composed || message.program) return null;
 	const captured = /^\s*(?:请)?转告(?:执行卡)?\s*[：:]\s*(\S[\s\S]*)$/u.exec(message.text)?.[1]?.trim();
@@ -135,6 +143,13 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 	let reservation: { owner: Binding; expected: string | null; id: string } | undefined;
 	let basisInput: { inputId: string; fingerprint?: string } | undefined;
 	const mainAnchor = randomUUID();
+	const selectedCard = async () => {
+		try {
+			return { card: await options.card?.(), questionsOnly: false };
+		} catch (error) {
+			return { card: undefined, questionsOnly: (await options.questionsOnly?.(error)) ?? false };
+		}
+	};
 	const interpret = async (
 		message: Exchange,
 		discussion: string,
@@ -143,7 +158,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 		cancelled: string[] = [],
 	) => {
 		if (!model) throw new Error("暂时无法判读");
-		const card = await options.card?.().catch(() => undefined);
+		const { card, questionsOnly } = await selectedCard();
 		const owners = ownership(state.messages);
 		const recent = state.messages
 			.filter(
@@ -186,7 +201,9 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			safeLookupReply(candidate)
 				? candidate
 				: undefined;
-		return { reading, card, question, terms, proposal, asksProgress: response.asksProgress };
+		// 只依据分类后的结果。归入查证的整句保留上下文，不能按模型猜出的片段改写。
+		const declineWork = questionsOnly && workRequest(reading.kind);
+		return { reading, card, declineWork, question, terms, proposal, asksProgress: response.asksProgress };
 	};
 	// 分线不依赖判意图。先按当前委托所在讨论（或主聊）判读。只有路由和要求均一致时才复用。
 	type Meaning = Awaited<ReturnType<typeof interpret>>;
@@ -244,6 +261,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				return {
 					reading: { kind: "lookup", terms: [] },
 					card: undefined,
+					declineWork: false,
 					question: undefined,
 					terms: [],
 					proposal: undefined,
@@ -366,7 +384,10 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 			const request = forward(message);
 			if (!model) return;
 			if (!pending || pending.id !== message.inputId || !pending.expected) {
-				if (request) return remember("这条消息没有转告。请在试用开启后，回到原来的讨论再发。");
+				if (request) {
+					if (!pending && (await selectedCard()).questionsOnly) return questionsOnlyReply;
+					return remember("这条消息没有转告。请在试用开启后，回到原来的讨论再发。");
+				}
 				const determined = await readMeaning(message, discussion, null, signal).catch(() => null);
 				signal.throwIfAborted();
 				if (!determined) {
@@ -374,6 +395,23 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 					return "本次判读未完成，没有作为工作要求。请稍后再试。";
 				}
 				const { reading, card } = determined;
+				if (!pending && determined.declineWork) {
+					if (!determined.question) return questionsOnlyReply;
+					const result = await lookup(
+						{ ...message, text: determined.question },
+						determined.terms,
+						signal,
+						discussion,
+						undefined,
+						determined.asksProgress,
+					);
+					return {
+						...result,
+						answer: `${questionsOnlyReply}\n${result.answer}`,
+						lookup: true,
+						mixedQuestion: true,
+					};
+				}
 				if (reading.kind === "lookup")
 					return {
 						...(await lookup(

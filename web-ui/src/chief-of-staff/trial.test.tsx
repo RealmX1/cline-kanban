@@ -65,6 +65,21 @@ it("默认没有试用控制项", async () => {
 	expect(div.textContent).toBe("");
 	expect(rpc.act).not.toHaveBeenCalled();
 });
+it("只问答用普通状态说明，其他首启拒绝保留原有提示", async () => {
+	const chat = { ...paused, mode: "chat", ticket: undefined, basis: undefined };
+	rpc.status.mockResolvedValue({ ...chat, questionsOnly: true });
+	await act(async () => root.render(<TrialBar expanded />));
+	expect(div.querySelector('[role="status"]')?.textContent).toBe("现在只能问答，还不能派活");
+	expect(div.querySelector(".text-status-orange")).toBeNull();
+	expect(div.textContent).not.toMatch(/确认并开始|重新确认/);
+	const reason = "首启情况未核实，不能重复启动。";
+	rpc.status.mockResolvedValue({ ...chat, reason });
+	await act(async () => {
+		window.dispatchEvent(new Event("chief-trial-changed"));
+	});
+	expect(div.querySelector(".text-status-orange")?.textContent).toBe(reason);
+	expect(div.textContent).not.toContain("现在只能问答");
+});
 it("宿主未连接也展示暂停，一次确认只提交当前预览，未展示授权标识", async () => {
 	await act(async () => root.render(<TrialBar />));
 	expect(div.textContent).toContain("试用已暂停，需要你重新确认");

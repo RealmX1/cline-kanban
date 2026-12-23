@@ -88,6 +88,25 @@ process.on("message", (raw) => {
 				return;
 			}
 			if (request.subject === null) {
+				const changes = new Map([
+					["把纸换成白色。", "revise"],
+					["撤回封底的加印。", "withdraw"],
+					["这一处改一下。", "clarify"],
+					["说个笑话。", "unrelated"],
+				]);
+				const kind = changes.get(request.text);
+				if (kind) {
+					process.send?.({
+						id,
+						value: kind === "clarify" || kind === "unrelated" ? { kind } : { kind, quote: request.text },
+					});
+					return;
+				}
+				if (request.text.endsWith("另查一下目录原文。") || request.text.endsWith("目录原来在哪里？")) {
+					const question = request.text.split("，")[1];
+					process.send?.({ id, value: { kind: "issue", quote: request.text, question, terms: ["目录"] } });
+					return;
+				}
 				process.send?.({ id, value: { kind: "issue", quote: request.text } });
 				return;
 			}

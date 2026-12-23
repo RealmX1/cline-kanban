@@ -42,6 +42,7 @@ export type TrialView = {
 	ticket?: string;
 	basis?: string;
 	reason?: string;
+	questionsOnly?: true;
 	busy: boolean;
 	retryFreeze?: boolean;
 	deliveries: string[];

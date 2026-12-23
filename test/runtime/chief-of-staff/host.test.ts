@@ -830,6 +830,50 @@ it("绑定卡判读双败只接住纯问题，不能把附带的改口当作无�
 	expect(followUp).not.toHaveBeenCalled();
 });
 
+it("只问答时工作请求、含糊改动和撤回直接回复，附问仍查原文，不进入工作或普通模型回合", async () => {
+	const { launch, read, followUp } = await trial();
+	const refused = new Error("拒绝预览");
+	const host = await launch({
+		card: async () => {
+			throw refused;
+		},
+		questionsOnly: async (error) => error === refused,
+	});
+	const ask = async (text: string) => {
+		const id = await send(host, text);
+		return (await host.connection.snapshot()).messages.find((m) => m.inputId === id);
+	};
+	for (const text of [
+		"目录排在扉页。",
+		"这一处改一下。",
+		"把纸换成白色。",
+		"撤回封底的加印。",
+		"转告：把书脊换成银灰色。",
+	]) {
+		const message = await ask(text);
+		expect(message?.reply).toContain("现在只能问答，还不能派活");
+		expect(message?.reply).not.toMatch(/说清|重发|收到/);
+		expect(message?.turnId).toBeUndefined();
+		expect(message?.pendingChange).toBeUndefined();
+		expect(await host.basis()).toBeNull();
+	}
+	const mixed = await ask("把书脊换成银灰色，另查一下目录原文。");
+	expect(mixed).toMatchObject({ lookup: true, mixedQuestion: true });
+	expect(mixed?.reply).toContain("这句话没有派给任何卡");
+	expect(mixed?.reply).toContain("目录排在扉页。");
+	const full = await ask("有人说扉页要空着，目录原来在哪里？");
+	expect(full?.lookup).toBe(true);
+	expect(full?.mixedQuestion).toBeUndefined();
+	expect(full?.reply).not.toContain("现在只能问答");
+	const lookup = await ask("以前目录怎么排？");
+	expect(lookup?.lookup).toBe(true);
+	expect(lookup?.reply).toContain("目录排在扉页。");
+	expect(lookup?.reply).not.toContain("现在只能问答");
+	expect((await ask("说个笑话。"))?.reply).toBe("收到");
+	expect((await read()).decisions).toHaveLength(0);
+	expect(followUp).not.toHaveBeenCalled();
+}, 30000);
+
 it("查证可读粘贴材料，但回答不能成为签发、确认、改口或跟进的依据", async () => {
 	const { launch, control, activate, storage, read, followUp } = await trial();
 	const host = await launch();
