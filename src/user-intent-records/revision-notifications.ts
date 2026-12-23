@@ -10,7 +10,11 @@ import {
 	readRecordLines,
 	recordsPaths,
 } from "./records-storage";
-import type { DependentTask, PendingDecisionChange } from "./task-decision-dependencies";
+import {
+	DECISION_CHANGE_ANSWER_GUIDANCE,
+	type DependentTask,
+	type PendingDecisionChange,
+} from "./task-decision-dependencies";
 
 const taskSchema = z.object({ workspaceId: z.string(), taskId: z.string(), taskCreatedAt: z.number() });
 
@@ -230,7 +234,8 @@ export function formatRevisionNotificationMessage(
 	}
 	lines.push(
 		"",
-		"在你答复之前，这张卡的提交、推送、远端交回和本机部署会被拦下。只需回答一个问题：新的决定影响不影响你，影响的话怎么改。",
+		"在你答复之前，这张卡的提交、推送、远端交回和本机部署会被拦下。",
+		DECISION_CHANGE_ANSWER_GUIDANCE,
 		`看全文和出处：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent decision show ${notification.decisionId}`,
 		`答复：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent answer --decision ${notification.decisionId} --answering ${notification.changedTo} --answer <not_affected|adapted> --explanation "<一句话>"`,
 	);

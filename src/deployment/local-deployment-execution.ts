@@ -41,6 +41,7 @@ import {
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "./local-deployment-target-stage-recovery-budget";
+import { assertDeploymentDecisions, DeploymentDecisionRefusal } from "./local-redeployment-decision-gate";
 import {
 	type FrozenLocalRedeploymentRequest,
 	LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME,
@@ -56,9 +57,15 @@ import {
 	publicationPredecessorIsCurrent,
 } from "./local-redeployment-publication-predecessor";
 import {
+	assertNoDeploymentTrainConflict,
+	currentTrainRefusal,
+	trainRefusalAction,
+} from "./local-redeployment-train-gate";
+import {
 	readLocalRedeploymentBackgroundValidationStatus,
 	readLocalRedeploymentFullValidationObservation,
 } from "./local-redeployment-validation";
+import { readBoundVersionedRelease } from "./local-redeployment-versioned-release";
 import { readVersionedRollbackReceiptForDeployment } from "./local-redeployment-versioned-rollback";
 
 export const LOCAL_DEPLOYMENT_EXECUTION_RECORD_FILENAME = "local-deployment-execution.json";
@@ -887,7 +894,7 @@ async function readPreparedLocalRedeploymentAnalysis(
 				deploymentOutcome === "permission_revoked"
 					? "本次执行已有持久撤销"
 					: deploymentOutcome === "human_decision_required"
-						? deploymentIdentityAction
+						? (trainRefusalAction(businessResult?.error) ?? deploymentIdentityAction)
 						: (preflight?.recoveryCondition ??
 							(blockingFailure.success ? blockingFailure.data.recoveryCondition : null) ??
 							businessResult?.error ??
@@ -1040,6 +1047,7 @@ async function executeOneStage(
 		readNowEpochMs: () => number;
 		readRuntimeLockCompromise: () => Error | null;
 		releaseRoot?: string;
+		frozen?: FrozenLocalRedeploymentRequest | null;
 	},
 	assertLockHeld: () => void,
 ): Promise<boolean> {
@@ -1082,7 +1090,7 @@ async function executeOneStage(
 	const publicationBudget = publication
 		? await readLocalDeploymentTargetStageRecoveryBudget(record.manifest, stage.stage)
 		: undefined;
-	let recoveringChangedPredecessor = false;
+	let recoveringPublicationRefusal = false;
 	if (stage.readOnlyRecoveryEvidenceObservationCommand) {
 		readOnlyRecoveryEvidenceSha256 = "unavailable";
 		const outputDirectory = join(
@@ -1111,7 +1119,7 @@ async function executeOneStage(
 				/^[a-f0-9]{64}$/u.test(observation.evidenceSha256)
 			) {
 				readOnlyRecoveryEvidenceSha256 = observation.evidenceSha256;
-				recoveringChangedPredecessor =
+				recoveringPublicationRefusal =
 					publication &&
 					"publicationPredecessorRecovery" in observation &&
 					observation.publicationPredecessorRecovery === true;
@@ -1275,6 +1283,26 @@ async function executeOneStage(
 				await stopForPublicationIdentityMismatch(directory);
 				return false;
 			}
+			// 拦截不占目标共享恢复预算。已发生的效果在上面优先对账。
+			if (deps.frozen) {
+				try {
+					const frozen = deps.frozen;
+					const previous = deps.releaseRoot
+						? async () =>
+								(await readBoundVersionedRelease(directory, frozen, record.manifest)).previous.sourceCommit
+						: record.manifest.previousDeployedSourceCommit;
+					await assertDeploymentDecisions(frozen.request, previous);
+					await assertNoDeploymentTrainConflict(frozen.request, record.manifest.previousDeployedSourceCommit);
+				} catch (error) {
+					// 暂时读不到派发或前驱记录时保持待证，不把读错当成持久授权失配。
+					if (error instanceof LocalRedeploymentIdentityMismatch)
+						await stopForPublicationIdentityMismatch(
+							directory,
+							trainRefusalAction(String(error)) ?? error.message,
+						);
+					return false;
+				}
+			}
 		}
 		if (
 			stage.recoveryEvidenceObservationMode === "semantic_observation_only" &&
@@ -1288,20 +1316,23 @@ async function executeOneStage(
 				recoveryEvidenceReady,
 				expectedBudget: publicationBudget,
 				// 观察来自冻结子进程。只在相同预算快照下复读原件、现网及归属，不能只信传回的 ready。
-				revalidateEvidence: recoveringChangedPredecessor
-					? async () => {
-							if (!publicationBudget) return false;
-							const evidence = await observePublicationPredecessorRecovery(
-								directory,
-								publicationBudget,
-								record.manifest,
-							);
-							return (
-								evidence?.recoveryEvidenceReady === true &&
-								evidence.evidenceSha256 === readOnlyRecoveryEvidenceSha256
-							);
-						}
-					: undefined,
+				revalidateEvidence:
+					publication &&
+					(recoveringPublicationRefusal || (publicationBudget?.blockingFailure && recoveryEvidenceReady))
+						? async () => {
+								if (!publicationBudget) return false;
+								const evidence = await observePublicationPredecessorRecovery(
+									directory,
+									publicationBudget,
+									record.manifest,
+								);
+								return evidence === null
+									? !recoveringPublicationRefusal
+									: recoveringPublicationRefusal &&
+											evidence.recoveryEvidenceReady === true &&
+											evidence.evidenceSha256 === readOnlyRecoveryEvidenceSha256;
+							}
+						: undefined,
 			}))
 		)
 			return false;
@@ -1360,6 +1391,7 @@ async function executeOneStage(
 		let humanDecisionRequired = false;
 		let machineEvidencePending = false;
 		let blockingFailure: unknown;
+		let publicationRefusal: string | undefined;
 		try {
 			const reported: unknown = JSON.parse(result.stdout);
 			if (reported !== null && typeof reported === "object") {
@@ -1367,6 +1399,13 @@ async function executeOneStage(
 				machineEvidencePending =
 					reportedFailure && "status" in reported && reported.status === "machine_evidence_pending";
 				if ("blockingFailure" in reported) blockingFailure = reported.blockingFailure;
+				if (
+					"error" in reported &&
+					typeof reported.error === "string" &&
+					(reported.error.startsWith(DeploymentDecisionRefusal.prefix) ||
+						currentTrainRefusal(reported.error) !== null)
+				)
+					publicationRefusal = reported.error;
 				qualityValidationFailed =
 					result.processWasStarted === true &&
 					reportedFailure &&
@@ -1418,15 +1457,21 @@ async function executeOneStage(
 						attempt,
 						classified.data,
 						deps.releaseRoot,
+						publicationRefusal,
 					).catch(() => false))
 				) {
 					// 预留会保留先前的阻塞。未验证发布效果时，不能顺带解除其他恢复路径的失败。
-					if (!publicationBudget?.blockingFailure || recoveringChangedPredecessor)
+					if (!publicationBudget?.blockingFailure || recoveringPublicationRefusal)
 						await completeLocalDeploymentTargetStageAttempt(record.manifest, stage.stage, {
 							executionDirectory: directory,
 							attemptNumber: attempt,
 						});
-					await stopForPublicationIdentityMismatch(directory);
+					await stopForPublicationIdentityMismatch(
+						directory,
+						publicationRefusal &&
+							(trainRefusalAction(publicationRefusal) ??
+								publicationRefusal.slice(DeploymentDecisionRefusal.prefix.length)),
+					);
 					return false;
 				}
 				await recordLocalDeploymentTargetStageFailure({
@@ -1518,6 +1563,7 @@ export async function executeLocalDeploymentStages(
 					runCommand: deps.runCommand,
 					readNowEpochMs: deps.readNowEpochMs ?? Date.now,
 					readRuntimeLockCompromise: () => runtimeLockCompromised,
+					frozen,
 					releaseRoot,
 				};
 				let restriction = await readLocalDeploymentExecutionRestriction(directory);

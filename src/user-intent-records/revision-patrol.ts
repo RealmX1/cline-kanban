@@ -497,7 +497,7 @@ export async function patrolDecisionRevisions(request: PatrolRequest): Promise<P
 	const recentUnknownStateBlocks = verdicts.records.filter(
 		(record) =>
 			record.recordType === "gate_verdict" &&
-			record.blockReason === "depended_decision_state_unknown" &&
+			(record.blockReason === "depended_decision_state_unknown" || record.blockReason === "check_timeout") &&
 			typeof record.at === "string" &&
 			now.getTime() - Date.parse(record.at) < GATE_ERRORS_LOOKBACK_MS,
 	);
@@ -509,7 +509,7 @@ export async function patrolDecisionRevisions(request: PatrolRequest): Promise<P
 			source: "原话与决定巡检：查不出来而拦住",
 			evidence: "kanban user-intent gate status",
 			earliestSignAt: recentUnknownStateBlocks.map((record) => String(record.at)).sort()[0] ?? null,
-			nextStep: "看拦住的原因；多半是看板状态或记录文件读不到，修好之后卡重试即可。",
+			nextStep: "检查超时或看板、记录不可读。核对原因，修复后让卡重试。",
 		});
 	const unreadable: [string, number][] = [
 		["decision-changes", ledger.skippedChangeRecordCount],

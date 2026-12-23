@@ -13,6 +13,7 @@ import {
 	writeJsonFileAtomic,
 } from "./records-storage";
 import {
+	DECISION_CHANGE_ANSWER_GUIDANCE,
 	findPendingDecisionChanges,
 	hasTaskIdDeclaredAnyDependency,
 	type PendingDecisionChange,
@@ -267,7 +268,7 @@ const UNQUOTED_OR_QUOTED_VALUE_SOURCE = String.raw`(?:[^\s"']|"[^"]*"|'[^']*'){1
  */
 const GIT_COMMIT_OR_PUSH_ANYWHERE_PATTERN = new RegExp(
 	String.raw`(?<![\w.-])git["']?(?:\s+(?:(?:-[cC]|--(?:git-dir|work-tree|namespace|super-prefix|config-env|attr-source))\s+${UNQUOTED_OR_QUOTED_VALUE_SOURCE}|--?[A-Za-z][\w-]*(?:=${UNQUOTED_OR_QUOTED_VALUE_SOURCE})?)){0,16}\s+["']?(commit|push)(?![\w.-])`,
-	"u",
+	"gu",
 );
 const PUBLICATION_ANYWHERE_PATTERN =
 	/cross-device-sync["']?\s+["']?sync-task(?![\w-])[^\n;&|]{0,2000}?(?<![\w-])(?:prepare|publish)(?![\w-])/u;
@@ -275,8 +276,12 @@ const DEPLOYMENT_ENTRY_ANYWHERE_PATTERN = /(?<![\w-])(?:redeploy|prepare-redeplo
 
 /** 兜底：不看引号，在整段原文里找要拦的命令字样。分段解析被引号、`sh -c "…"`、没配对的撇号挡住时靠它。 */
 function matchAnywhereIgnoringQuotes(text: string): GatedCommandKind | null {
-	const git = GIT_COMMIT_OR_PUSH_ANYWHERE_PATTERN.exec(text);
-	if (git) return git[1] === "commit" ? "commit" : "push";
+	let commit = false;
+	for (const git of text.matchAll(GIT_COMMIT_OR_PUSH_ANYWHERE_PATTERN)) {
+		if (git[1] === "push") return "push";
+		commit = true;
+	}
+	if (commit) return "commit";
 	if (PUBLICATION_ANYWHERE_PATTERN.test(text)) return "publish";
 	if (DEPLOYMENT_ENTRY_ANYWHERE_PATTERN.test(text) && text.includes("--execution-directory")) return "deploy";
 	return null;
@@ -284,11 +289,16 @@ function matchAnywhereIgnoringQuotes(text: string): GatedCommandKind | null {
 
 function matchCommandText(command: string): GatedCommandKind | null {
 	const joined = joinLineContinuations(command);
+	let first: GatedCommandKind | null = null;
 	for (const words of splitCommandIntoSegments(joined)) {
 		const kind = matchSegment(words);
-		if (kind) return kind;
+		if (kind === "push") return kind;
+		const head = basename(words[skipCommandPrefixes(words)] ?? "");
+		if ((SHELL_PROGRAM_NAMES.has(head) || head === "eval") && matchAnywhereIgnoringQuotes(words.join(" ")) === "push")
+			return "push";
+		if (kind) first ??= kind;
 	}
-	return matchAnywhereIgnoringQuotes(joined);
+	return first ?? matchAnywhereIgnoringQuotes(joined);
 }
 
 /**
@@ -307,11 +317,13 @@ export function matchGatedCommand(command: string | readonly string[]): GatedCom
 	// 参数数组：整体当一条命令看；带空白的词可能本身是一段 shell（`["env", "bash", "-c", "git commit"]`）。
 	const direct = matchSegment(command);
 	if (direct) return direct;
+	let first: GatedCommandKind | null = null;
 	for (const word of command) {
 		const kind = /\s/u.test(word) ? matchCommandText(word) : null;
-		if (kind) return kind;
+		if (kind === "push") return kind;
+		if (kind) first ??= kind;
 	}
-	return matchAnywhereIgnoringQuotes(command.join(" "));
+	return first ?? matchAnywhereIgnoringQuotes(command.join(" "));
 }
 
 /** 从各家 hook 的工具输入里取出命令：可能是字符串，也可能是词的数组，字段名是 `command` 或 `cmd`。 */
@@ -377,8 +389,13 @@ export type GateOutcome = "allowed" | "blocked" | "would_block" | "error_allowed
  * 拦住（或「只记录」档下本该拦住）的原因：
  * - `depended_decision_changed`：依据的决定变了，还没答复。
  * - `depended_decision_state_unknown`：确认这张卡登记过依据，但查不出依据有没有变。不能确认没变，所以也拦。
+ * - correction_missing 缺少修正提交，check_timeout 交付核验超时。
  */
-export type GateBlockReason = "depended_decision_changed" | "depended_decision_state_unknown";
+export type GateBlockReason =
+	| "depended_decision_changed"
+	| "depended_decision_state_unknown"
+	| "correction_missing"
+	| "check_timeout";
 
 export interface GateVerdict {
 	outcome: GateOutcome;
@@ -401,6 +418,7 @@ const ALLOWED_WITHOUT_RECORD: GateVerdict = {
 	blockReason: null,
 };
 
+const safeDecisionId = (id: string) => (/^D-[a-z0-9]{4}$/u.test(id) ? id : "未知决定");
 const MAXIMUM_CONTENT_CHARACTERS_IN_MESSAGE = 160;
 
 /** 拦截提示只写三件事：谁拦的、为什么、用哪条命令答复。不提别的做法。 */
@@ -412,26 +430,20 @@ export function formatGateBlockMessage(
 		`「原话与决定」拦下了这次${GATED_COMMAND_KIND_LABELS[commandKind]}：这张卡依据的决定变了，还没有答复。`,
 	];
 	for (const change of pending) {
+		const inspect = `  查看：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent decision show ${change.decisionId}`;
 		if (change.change.kind === "withdrawn") {
-			lines.push(`- ${change.dependedReference} 已被用户撤回。`);
+			lines.push(`- ${change.dependedReference} 已被用户撤回。`, inspect);
 			lines.push(
 				`  答复：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent answer --decision ${change.decisionId} --answering withdrawn --answer <not_affected|adapted> --explanation "<一句话>"`,
 			);
 			continue;
 		}
-		const content = change.change.currentContent;
-		const shown =
-			content.length > MAXIMUM_CONTENT_CHARACTERS_IN_MESSAGE
-				? `${content.slice(0, MAXIMUM_CONTENT_CHARACTERS_IN_MESSAGE)}…`
-				: content;
-		lines.push(`- ${change.dependedReference} 已被 ${change.change.currentReference} 取代：${shown}`);
+		lines.push(`- ${change.dependedReference} 已被 ${change.change.currentReference} 取代。`, inspect);
 		lines.push(
 			`  答复：${AGENT_FACING_KANBAN_COMMAND_PREFIX} user-intent answer --decision ${change.decisionId} --answering ${change.change.currentReference} --answer <not_affected|adapted> --explanation "<一句话>"`,
 		);
 	}
-	lines.push(
-		"只需回答一个问题：新的决定影响不影响你，影响的话怎么改。先单独运行答复命令，再重试；答复和这次的命令写在同一条里还是会被拦。",
-	);
+	lines.push(DECISION_CHANGE_ANSWER_GUIDANCE, "请单独运行答复命令，再重试。答复和这次的命令写在同一条里还是会被拦。");
 	return lines.join("\n");
 }
 
@@ -452,12 +464,10 @@ export interface GateEvaluationInput {
 	/** 卡号（不是会话 ID）。没有卡号的进程不拦。 */
 	taskId: string | null;
 	commandKind: GatedCommandKind | null;
-	/**
-	 * 读出这张卡此刻的建卡时间，用来排除卡号重用；读不到时抛错或返回 null（两者都按「查不出来」拦住）。
-	 * 只在有待答复的变更或记录异常、需要区分同号卡时才调用。
-	 */
-	resolveTaskCreatedAt: () => Promise<number | null>;
+	/** 一次读取建卡身份和工作树模式。只有明确标为原地工作的同代卡才免查修正提交。 */
+	resolveTask: () => Promise<{ createdAt: number | null; inplace?: boolean } | null>;
 	now: () => Date;
+	hasCorrection?: (since: number) => Promise<boolean>;
 }
 
 async function recordVerdict(input: GateEvaluationInput, verdict: GateVerdict, startedAt: number, mode: GateMode) {
@@ -484,7 +494,8 @@ async function recordVerdict(input: GateEvaluationInput, verdict: GateVerdict, s
 }
 
 function describeError(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
+	const code = error instanceof Error && "code" in error ? String(error.code) : "";
+	return /^[A-Z_]{2,20}$/u.test(code) ? `依据或看板读取失败 ${code}` : "依据或看板读取失败";
 }
 
 /** 这次裁决要不要由这次检查来记。带时限的版本用它保证超时之后只留超时那一条。 */
@@ -510,6 +521,15 @@ async function evaluateGate(
 		if (mode === "off") return ALLOWED_WITHOUT_RECORD;
 		if (!(await hasTaskIdDeclaredAnyDependency(input.rootDirectory, taskId))) return ALLOWED_WITHOUT_RECORD;
 	} catch (error) {
+		if (commandKind === "publish")
+			return settle({
+				outcome: "blocked",
+				commandKind,
+				pending: [],
+				message: `卡 ${taskId} ${formatGateUnknownStateMessage(commandKind, "无法核验登记或模式")}`,
+				error: describeError(error),
+				blockReason: "depended_decision_state_unknown",
+			});
 		return settle({
 			outcome: "error_allowed",
 			commandKind,
@@ -525,7 +545,7 @@ async function evaluateGate(
 		outcome: blocking ? "blocked" : "would_block",
 		commandKind,
 		pending: [],
-		message: blocking ? formatGateUnknownStateMessage(commandKind, reason) : null,
+		message: blocking ? `卡 ${taskId} ${formatGateUnknownStateMessage(commandKind, reason)}` : null,
 		error: reason,
 		blockReason: "depended_decision_state_unknown",
 	});
@@ -562,23 +582,57 @@ async function evaluateGate(
 			return !decision || dependency.version > decision.currentVersion;
 		});
 		let pending = findPendingDecisionChanges(ledger, ofThisTaskId);
-		if (pending.length || unresolvable.length || unsettledPairs.length || unsettledDecisions.length) {
-			const taskCreatedAt = await input.resolveTaskCreatedAt();
+		let corrections =
+			(commandKind === "push" || commandKind === "publish") && input.hasCorrection
+				? projection.answers.filter((a) => a.task.taskId === taskId && a.answer === "adapted")
+				: [];
+
+		if (
+			corrections.length ||
+			pending.length ||
+			unresolvable.length ||
+			unsettledPairs.length ||
+			unsettledDecisions.length
+		) {
+			const task = await input.resolveTask();
+			const taskCreatedAt = task?.createdAt ?? null;
 			if (taskCreatedAt === null) return settle(stateUnknown("读不到这张卡的建卡时间，无法确认登记的是不是它"));
 			unsettledPairs = unsettledPairs.filter((pair) => pair.taskCreatedAt === taskCreatedAt);
 			unsettledDecisions = unsettledDecisions.filter((entry) => entry.task.taskCreatedAt === taskCreatedAt);
+			corrections = task?.inplace ? [] : corrections.filter((a) => a.task.taskCreatedAt === taskCreatedAt);
 			pending = pending.filter((change) => change.task.taskCreatedAt === taskCreatedAt);
 			unresolvable = unresolvable.filter((dependency) => dependency.task.taskCreatedAt === taskCreatedAt);
 		}
 		if (unsettledPairs[0])
-			return settle(stateUnknown(`这张卡对 ${unsettledPairs[0].decisionId} 的依据记录有一条没被采信`));
+			return settle(
+				stateUnknown(`这张卡对 ${safeDecisionId(unsettledPairs[0].decisionId)} 的依据记录有一条没被采信`),
+			);
 		if (unsettledDecisions[0])
 			return settle(
-				stateUnknown(`${unsettledDecisions[0].decisionId} 有一次改口或撤回的记录没被采信，重新修订一次即可`),
+				stateUnknown(
+					`${safeDecisionId(unsettledDecisions[0].decisionId)} 有一次改口或撤回的记录没被采信，重新修订一次即可`,
+				),
 			);
 		if (unresolvable.length > 0) {
-			const references = unresolvable.map((dependency) => `${dependency.decisionId}@${dependency.version}`);
+			const references = unresolvable.map(
+				(dependency) => `${safeDecisionId(dependency.decisionId)}@${dependency.version}`,
+			);
 			return settle(stateUnknown(`决定记录里查不到 ${references.join("、")}`));
+		}
+		if (!pending.length && corrections.length) {
+			const since = Math.max(...corrections.map((a) => Date.parse(a.answeredAt)));
+			if (!Number.isFinite(since) || !(await input.hasCorrection?.(since))) {
+				const refs = corrections.map((a) => {
+					const id = safeDecisionId(a.decisionId);
+					return `${id}@${a.fromVersion} → ${a.toVersion === null ? "已撤回" : `${id}@${a.toVersion}`}`;
+				});
+				const reason = `卡 ${taskId} ${refs.join("、")} 缺少答复后的本卡新提交，请换含修正的候选。直接推送时请在本卡工作树单独运行 git push origin HEAD:<目标分支>。`;
+				return settle({
+					...stateUnknown(reason),
+					blockReason: "correction_missing",
+					message: blocking ? reason : null,
+				});
+			}
 		}
 		if (pending.length === 0)
 			return settle({ outcome: "allowed", commandKind, pending: [], message: null, error: null, blockReason: null });
@@ -586,7 +640,7 @@ async function evaluateGate(
 			outcome: blocking ? "blocked" : "would_block",
 			commandKind,
 			pending,
-			message: blocking ? formatGateBlockMessage(commandKind, pending) : null,
+			message: blocking ? `卡 ${taskId} ${formatGateBlockMessage(commandKind, pending)}` : null,
 			error: null,
 			blockReason: "depended_decision_changed",
 		});
@@ -606,8 +660,8 @@ export async function evaluateToolCallGate(input: GateEvaluationInput): Promise<
 
 /**
  * 同上，但给一个时限：发布命令在主线锁里调用它，不能让别人等。
- * 时限内没查完按出错放行，并留下一条裁决记录，巡检会把它报出来。
- * 没查完的那次检查还会跑完，但不再写自己的裁决：否则同一次操作会先记「超时放行」、后记「拦住」。
+ * 时限内没查完按状态未知处理，并留下一条裁决记录，巡检会把它报出来。
+ * 没查完的那次检查还会跑完，但不再写自己的裁决：否则同一次操作会先记「超时」、后记「拦住」。
  */
 export async function evaluateToolCallGateWithinTimeLimit(
 	input: GateEvaluationInput,
@@ -643,13 +697,14 @@ export async function evaluateToolCallGateWithinTimeLimit(
 		// 时限到时检查已经得出裁决、只差把记录写完：用它的裁决，不等写完。
 		if (record.evaluationVerdict) return record.evaluationVerdict;
 		record.claimedBy = "time_limit";
+		const blocking = record.mode !== "record_only";
 		const timeoutVerdict: GateVerdict = {
-			outcome: "error_allowed",
+			outcome: blocking ? "blocked" : "would_block",
 			commandKind: input.commandKind,
 			pending: [],
-			message: null,
+			message: blocking ? `卡 ${input.taskId} 依据检查超时，请重试。` : null,
 			error: `${timeLimitMs} 毫秒内没查完`,
-			blockReason: null,
+			blockReason: "check_timeout",
 		};
 		// 不等这条记录写完：超时多半就是磁盘慢，等它等于把时限又让出去。写不成也不影响裁决。
 		// 开关读到了就照实记；还没读到时记不出是哪一档，按默认的写。

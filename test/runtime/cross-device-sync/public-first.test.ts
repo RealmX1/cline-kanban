@@ -21,6 +21,11 @@ import {
 } from "../../../src/cross-device-sync/publication-check";
 import { recentPublicMainNotices } from "../../../src/cross-device-sync/publication-notices";
 import { assertNoPendingPublication, syncTask } from "../../../src/cross-device-sync/task-sync";
+import {
+	type PublicationCandidate,
+	resolvePublicationRefusalForTask,
+	resolveToolCallGateHookDenialJson,
+} from "../../../src/user-intent-records/tool-call-gate-hook";
 import { resolveEffectiveTaskBaseRef } from "../../../src/workspace/effective-task-base-ref-resolution";
 import { runGitSyncAction } from "../../../src/workspace/git-sync";
 import { getTaskWorktreePath } from "../../../src/workspace/task-worktree";
@@ -28,6 +33,13 @@ import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestRepository,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import {
+	afterAnswer,
+	beforeAnswer,
+	changedDecision,
+	privateText,
+	syntheticTask,
+} from "../user-intent-records/decision-delivery-fixture";
 
 vi.mock("node:timers/promises", { spy: true });
 afterEach(() => vi.unstubAllEnvs());
@@ -38,12 +50,25 @@ function commit(repo: IsolatedGitTestRepository, name: string, text = name, mess
 	writeFileSync(fullPath, text);
 	return repo.commitAllRepositoryFilesAtDate({ message, authorAndCommitterIsoDate: "2026-12-17T00:00:00Z" });
 }
-async function setup() {
+async function setup(taskWorktree = false) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
 	vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", join(fixture.fixtureRootDirectoryPath, "ledger"));
 	const origin = fixture.createBareRepository({ repositoryDirectoryName: "public.git" });
-	const a = fixture.createNonBareRepository({ repositoryDirectoryName: "a", initialBranchName: "main" });
+	const repositoryPath = join(
+		fixture.ownedIntegrationProjectsDirectoryPath,
+		".cline",
+		"worktrees",
+		syntheticTask.taskId,
+		"a",
+	);
+	if (taskWorktree) {
+		vi.stubEnv("HOME", fixture.ownedIntegrationProjectsDirectoryPath);
+		mkdirSync(repositoryPath, { recursive: true });
+	}
+	const a = taskWorktree
+		? fixture.createNonBareRepositoryAtOwnedPath({ repositoryPath, initialBranchName: "main" })
+		: fixture.createNonBareRepository({ repositoryDirectoryName: "a", initialBranchName: "main" });
 	const b = fixture.createNonBareRepository({ repositoryDirectoryName: "b", initialBranchName: "main" });
 	const initial = commit(a, "initial");
 	for (const repo of [a, b]) {
@@ -710,6 +735,81 @@ describe("Remote-first v1", () => {
 				return false;
 			}),
 		).rejects.toThrow(/未获确认/);
+	}, 30000);
+	it("改口未送达、答复后旧产物、修正后依次重放真实提交、推送 hook 与交回，核对 HEAD 和两个远端引用", async () => {
+		const { a, origin, initial } = await setup(true);
+		writeFileSync(join(a.repositoryPath, "old"), "old");
+		const old = a.commitAllRepositoryFilesAtDate({ message: "old", authorAndCommitterIsoDate: beforeAnswer });
+		const approved = await prepare(a);
+		const { answer } = await changedDecision(process.env.HOME ?? "");
+		const environment = {
+			...process.env,
+			KANBAN_TASK_ID: syntheticTask.taskId,
+			KANBAN_HOOK_WORKSPACE_ID: syntheticTask.workspaceId,
+		};
+		const check = (target: PublicationCandidate) =>
+			resolvePublicationRefusalForTask({ ...syntheticTask, environment, target });
+		const remote = (branch: string) =>
+			origin.runGit(["rev-parse", "--verify", branch], { expectedExitCodes: [0, 128] }).stdout.trim();
+		const head = () => a.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		const execute = async (command: string, effect: () => void) => {
+			const denial = await resolveToolCallGateHookDenialJson({
+				environment,
+				agent: "codex",
+				optionHookEventName: undefined,
+				stdinPayload: JSON.stringify({
+					cwd: a.repositoryPath,
+					hook_event_name: "PreToolUse",
+					tool_input: { cmd: command },
+				}),
+			});
+			if (denial === null) effect();
+			else {
+				expect(JSON.parse(denial).hookSpecificOutput.permissionDecision).toBe("deny");
+				expect(denial).not.toContain(privateText);
+			}
+		};
+		const push = async (ref: string) =>
+			execute(`git push origin ${ref}:refs/heads/replay`, () =>
+				a.runGit(["push", "origin", `${ref}:refs/heads/replay`]),
+			);
+		const submit = (name: string, date: string) =>
+			execute(`git commit -m ${name}`, () => {
+				writeFileSync(join(a.repositoryPath, name), name);
+				a.commitAllRepositoryFilesAtDate({ message: name, authorAndCommitterIsoDate: date });
+			});
+		await expect(syncTask(a.repositoryPath, { mode: "prepare" }, undefined, check)).rejects.toThrow(/@1.*@2/);
+		await submit("pending", beforeAnswer);
+		expect(head()).toBe(old);
+		await push("HEAD");
+		expect(remote("replay")).toBe("");
+		await expect(syncTask(a.repositoryPath, approved, undefined, check)).rejects.toThrow(/@1.*@2/);
+		expect(remote("main")).toBe(initial);
+		await answer("adapted");
+		await expect(syncTask(a.repositoryPath, { mode: "prepare" }, undefined, check)).rejects.toThrow(/缺少答复后/);
+		await push("HEAD");
+		expect(remote("replay")).toBe("");
+		await expect(syncTask(a.repositoryPath, approved, undefined, check)).rejects.toThrow(/缺少答复后/);
+		expect(remote("main")).toBe(initial);
+		// 允许创建提交。复用旧时间的产物不能作为交付证据。
+		await submit("old-artifact", beforeAnswer);
+		expect(head()).not.toBe(old);
+		await push("HEAD");
+		expect(remote("replay")).toBe("");
+		await submit("correction", afterAnswer);
+		const fresh = head();
+		await push(old);
+		await execute('sh -c "git commit --allow-empty -m x && git push origin HEAD"', () => {
+			throw new Error("不应执行嵌套推送");
+		});
+		await execute("git commit -m x && git push origin HEAD", () => {
+			throw new Error("不应执行组合操作");
+		});
+		expect(remote("replay")).toBe("");
+		await push("HEAD");
+		expect(remote("replay")).toBe(fresh);
+		await syncTask(a.repositoryPath, await prepare(a), undefined, check);
+		expect(remote("main")).toBe(fresh);
 	}, 30000);
 	it("发布前检查拒绝时：prepare 不留待发布候选，publish 不推送；放行后照常交回", async () => {
 		const { a, origin, ref, initial } = await setup();
