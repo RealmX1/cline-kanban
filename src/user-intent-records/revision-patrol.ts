@@ -15,6 +15,8 @@ import {
 	type NotificationState,
 	notificationKeyOf,
 	notificationMarkerOf,
+	notificationRecordSchema,
+	projectRevisionNotifications,
 	type RevisionNotification,
 	type RevisionNotificationRecord,
 } from "./revision-notifications";
@@ -208,6 +210,49 @@ function describeTask(change: PendingDecisionChange): string {
 
 function changedToText(change: PendingDecisionChange): string {
 	return change.change.kind === "superseded" ? `已被 ${change.change.currentReference} 取代` : "已被撤回";
+}
+
+// 重启后只重算这条通知的依据，不启动巡检、不新增发送记录。
+export async function isRevisionNotificationStillPending(
+	storage: RecordsStorage,
+	target: DependentTask,
+	key: string,
+	text: string,
+): Promise<boolean> {
+	const index = await loadUtteranceIndex(storage);
+	const ledger = await loadDecisionLedger(storage, index.utterances);
+	const dependencies = await loadTaskDecisionDependencies(storage);
+	if (index.unreadableLineCount || ledger.skippedChangeRecordCount || dependencies.skippedRecordCount)
+		throw new Error("改口通知的决定记录暂不可核实。");
+	const changes = findPendingDecisionChanges(ledger, dependencies.dependencies).filter(
+		({ task }) =>
+			task.workspaceId === target.workspaceId &&
+			task.taskId === target.taskId &&
+			task.taskCreatedAt === target.taskCreatedAt,
+	);
+	const notification = buildMissingNotifications(changes, [], storage.now()).find((item) =>
+		key.startsWith(`user-intent-${item.notificationId}-`),
+	);
+	if (!notification) return false;
+	const observations = await readRecordLines(recordsPaths.revisionNotifications(storage.rootDirectory));
+	if (
+		observations.unreadableLineCount ||
+		observations.records.some((item) => !notificationRecordSchema.safeParse(item).success)
+	)
+		throw new Error("改口通知的回读记录暂不可核实。");
+	const observed = projectRevisionNotifications(observations.records).find(
+		(item) => item.notificationId === notification.notificationId,
+	);
+	if (observed?.state === "read_in_recipient_session") return false;
+	const decision = ledger.decisions.find((item) => item.decisionId === notification.decisionId);
+	const current = decision?.versions[decision.currentVersion - 1];
+	return (
+		text ===
+		formatRevisionNotificationMessage(
+			notification,
+			current ? `${current.content}\n（这一版的状态：${current.status}）` : null,
+		)
+	);
 }
 
 export async function patrolDecisionRevisions(request: PatrolRequest): Promise<PatrolReport> {

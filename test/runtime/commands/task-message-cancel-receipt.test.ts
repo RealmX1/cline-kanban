@@ -208,6 +208,37 @@ describe("message / message-status 回执：可能已送达时给出下一步提
 		).toContain("更新为送达");
 	});
 
+	it("等空闲时确定未写入的失败允许换 key 重发，丢失过门镜像的在途失败仍保持未知", () => {
+		const record = {
+			...buildRecord("delivery_failed", "session_ended_before_delivery"),
+			agent_idle_wait_deadline_at: "2026-08-12T02:00:00.000Z",
+			submission_may_have_started: false,
+		};
+		expect(
+			toTaskMessageCommandResult({ ...record, submission_may_have_started: undefined }).submission_may_have_started,
+		).toBeUndefined();
+		expect(
+			toTaskMessageCommandResult({ ...record, agent_idle_gate_passed_at: record.created_at })
+				.submission_may_have_started,
+		).toBe(false);
+		for (const result of [
+			toTaskMessageCommandResult(record),
+			buildTaskMessageCancelResult({ record, runtimeCancelResult: null }),
+		]) {
+			expect(result).toMatchObject({
+				submission_may_have_started: false,
+				next_action: expect.stringContaining("可以换新 key 重发"),
+			});
+		}
+		expect(
+			toTaskMessageCommandResult({
+				...record,
+				terminal_delivery_failure_reason: "runtime_restarted_before_confirmation",
+				submission_may_have_started: true,
+			}),
+		).toMatchObject({ submission_may_have_started: true, next_action: expect.stringContaining("不要换新 key 重发") });
+	});
+
 	it("迟到改判后的回执带出原失败对照", () => {
 		const late_delivery_confirmation = {
 			confirmed_at: "2026-11-28T09:30:00.000Z",

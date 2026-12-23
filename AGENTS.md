@@ -65,7 +65,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **Cline 已彻底退役**：历史身份/存储字段只读保留，所有执行入口必须拒绝 → `docs/cline-agent-retirement.md`。**Droid 与 Kiro 保留接入、停更专属适配**，除非用户明确要求。
 - **契约双点**：zod schema 在 `src/core/api-contract.ts`，procedure 绑定在 `src/trpc/app-router.ts`。web-ui 直接 import 运行时源码：纯类型加 `web-ui/tsconfig.json`；**有值引用须 tsconfig + vite.config + vitest.config 三处同步**。
 - **续跑只用 `priorAgentConversationResumption`**：字段在场即续跑机制，`resumptionCause` 经 `src/core/prior-agent-conversation-resumption.ts` 策略表决定附带效果，不另加布尔。
-- **Queue 是统一投递观察面**：主动消息先经 `managed-task-prompt-delivery-coordinator.ts` 登记，仅 `after_agent_turn` 进等待；显示元数据不写 `source`，受理≠送达 → `.plan/docs/queued-task-prompt-delivery-semantics.md` §12。
+- **Queue 是统一投递观察面**：主动消息先经 `managed-task-prompt-delivery-coordinator.ts` 登记，仅 `after_agent_turn` 进等待；显示元数据不写 `source`，受理≠送达 → `docs/queued-task-prompt-delivery-semantics.md` §12。
 - **所属后台结果独立接续**：核验归属后其他等待不拦当前结果，只解除本执行等待，恢复指纹排除自身 park 时间戳 → `docs/task-owned-command-execution-and-result-delivery.md`。
 - **前端与浮窗**：`web-ui/src/App.tsx` 是组合根，行为先查 `web-ui/src/hooks/`；独立填写窗由页面级宿主持有，保存绑定打开时归属 → `docs/non-modal-floating-form-windows-and-retained-sessions.md`。
 - **任务概况与进展分开**：独立 `taskDescription` 不盖 Initial Prompt，更新带读取版本；Progress 增量记阶段结果，不因换阶段推断成功 → `docs/task-description-and-work-progress.md`。

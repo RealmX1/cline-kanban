@@ -1878,7 +1878,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		{ handle: ManagedTaskPromptDeliveryHandle; text: string; runtimeSessionIncarnationId: string }
 	>();
 	// 近期已应用的原生接受输入（正文已还原 harness 包装），只供「人工补投与排队程序化消息撞车」去重：
-	// 程序化条目不跨重启（见语义文档 §11），内存记录足够；有上限，随活体释放。
+	// 内存证据有上限，随活体释放。跨重启恢复的等待只能匹配本实例已观察到的人工输入。
 	private readonly recentlyAcceptedNativeInputsForProgrammaticDeliveryDedupeByActiveProcess = new WeakMap<
 		ActiveProcessState,
 		{ eventId: string; observedAtMs: number; submittedPromptText: string }[]
