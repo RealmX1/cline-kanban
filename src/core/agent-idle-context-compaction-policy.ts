@@ -239,7 +239,10 @@ export type IdleContextCompactionTimingResult =
 
 export function computeIdleContextCompactionTiming(input: {
 	summary: RuntimeTaskSessionSummary;
-	effectiveSettings: EffectiveIdleContextCompactionSettingsForAgent;
+	effectiveSettings: Pick<
+		EffectiveIdleContextCompactionSettingsForAgent,
+		"leadTimeBeforeExpiryMs" | "idleMinutesOverride"
+	>;
 	reclamationEligibleAtEpochMs: number | null;
 	nowEpochMs: number;
 	promptCacheRetentionMeasuredLowerBoundByAgentId?: Readonly<
@@ -324,6 +327,39 @@ export interface IdleContextCompactionCardGuardContext {
 	hasBackgroundAgentExecutionRequiringRetention: boolean;
 }
 
+export function sessionMaintenanceCardBlock(
+	cardContext: IdleContextCompactionCardGuardContext,
+): IdleContextCompactionSkipReason | null {
+	if (cardContext.column === null) {
+		return "task_card_unavailable";
+	}
+	if (cardContext.column === "trash" || cardContext.column === "done") {
+		return "task_done";
+	}
+	if (cardContext.column === "backlog") {
+		return "task_backlog";
+	}
+	if (cardContext.isShelved) {
+		return "task_shelved";
+	}
+	if (cardContext.isStopped) {
+		return "task_stopped";
+	}
+	if (cardContext.isPeerTransferBlocked) {
+		return "peer_instance_transfer_fence";
+	}
+	if (cardContext.hasActiveMainSessionHandover) {
+		return "main_session_handover_active";
+	}
+	if (cardContext.hasQueuedPromptDelivery) {
+		return "queued_prompt_delivery_pending";
+	}
+	if (cardContext.hasBackgroundAgentExecutionRequiringRetention) {
+		return "background_agent_execution_active";
+	}
+	return null;
+}
+
 export type SessionIdleContextCompactionEligibilityResult =
 	| {
 			eligible: false;
@@ -392,33 +428,8 @@ export function evaluateSessionIdleContextCompactionEligibility(input: {
 		return { eligible: false, reason: "restoration_guard_active" };
 	}
 
-	if (cardContext.column === null) {
-		return { eligible: false, reason: "task_card_unavailable" };
-	}
-	if (cardContext.column === "trash" || cardContext.column === "done") {
-		return { eligible: false, reason: "task_done" };
-	}
-	if (cardContext.column === "backlog") {
-		return { eligible: false, reason: "task_backlog" };
-	}
-	if (cardContext.isShelved) {
-		return { eligible: false, reason: "task_shelved" };
-	}
-	if (cardContext.isStopped) {
-		return { eligible: false, reason: "task_stopped" };
-	}
-	if (cardContext.isPeerTransferBlocked) {
-		return { eligible: false, reason: "peer_instance_transfer_fence" };
-	}
-	if (cardContext.hasActiveMainSessionHandover) {
-		return { eligible: false, reason: "main_session_handover_active" };
-	}
-	if (cardContext.hasQueuedPromptDelivery) {
-		return { eligible: false, reason: "queued_prompt_delivery_pending" };
-	}
-	if (cardContext.hasBackgroundAgentExecutionRequiringRetention) {
-		return { eligible: false, reason: "background_agent_execution_active" };
-	}
+	const cardBlock = sessionMaintenanceCardBlock(cardContext);
+	if (cardBlock) return { eligible: false, reason: cardBlock };
 
 	const timing = computeIdleContextCompactionTiming({
 		summary,

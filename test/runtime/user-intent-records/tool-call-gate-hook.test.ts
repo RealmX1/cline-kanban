@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { RUNTIME_BOUND_KANBAN_CLI_SHELL_COMMAND_PREFIX } from "../../../src/core/runtime-bound-kanban-cli-executable";
 import { getPersistedWorkspaceBoardFilePathById } from "../../../src/state/workspace-state";
@@ -296,3 +298,74 @@ it("远端交回命令自己做的检查：依据变了的卡被拒，答复后�
 		["publish", "allowed"],
 	]);
 });
+
+it("无持久转录的 Codex 子线程拒绝受阻操作，普通命令不向父会话上报", async () => {
+	const decisionId = await dispatchThenRevise();
+	const workspace = join(directory, ".cline", "kanban", "workspaces", "ws");
+	await mkdir(workspace, { recursive: true });
+	await writeFile(
+		join(workspace, "board.json"),
+		JSON.stringify({ columns: [{ id: "in_progress", cards: [{ id: TASK.taskId, createdAt: TASK.taskCreatedAt }] }] }),
+	);
+	const hookCli = fileURLToPath(new URL("../../../src/kanban-agent-hook-cli.ts", import.meta.url));
+	const run = (command: string) => {
+		const p = spawnSync(
+			process.execPath,
+			["--import", "tsx", hookCli, "hooks", "codex-hook", "--event", "activity", "--source", "codex"],
+			{
+				encoding: "utf8",
+				timeout: 15000,
+				env: {
+					HOME: directory,
+					KANBAN_TASK_ID: TASK.taskId,
+					KANBAN_HOOK_WORKSPACE_ID: TASK.workspaceId,
+					KANBAN_HOOK_TASK_ID: TASK.taskId,
+					KANBAN_RUNTIME_HOST: "127.0.0.1",
+					KANBAN_RUNTIME_PORT: "1",
+					KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(directory, "isolated-ledger"),
+					[USER_INTENT_RECORDS_STORAGE_ROOT_ENVIRONMENT_VARIABLE]: storage.rootDirectory,
+				},
+				input: JSON.stringify({
+					session_id: "aaaaaaaa-1111-4111-8111-111111111111",
+					transcript_path: null,
+					hook_event_name: "PreToolUse",
+					tool_name: "Bash",
+					tool_input: { command },
+				}),
+			},
+		);
+		expect(p.status, p.stderr).toBe(0);
+		return JSON.parse(p.stdout);
+	};
+	expect(run("git push origin HEAD")).toMatchObject({
+		hookSpecificOutput: {
+			hookEventName: "PreToolUse",
+			permissionDecision: "deny",
+			permissionDecisionReason: expect.stringContaining(decisionId),
+		},
+	});
+	expect(run("pwd")).toEqual({});
+}, 35000);
+
+it.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.platform === "win32")(
+	"真实受管 Codex 分身 shell 无父身份时，PreToolUse 仍能拒绝变更所涉命令",
+	async () => {
+		const decisionId = await dispatchThenRevise();
+		const probe = fileURLToPath(new URL("../../../scripts/measure-managed-codex-hot-fork.mjs", import.meta.url));
+		const result = spawnSync(process.execPath, ["--import", "tsx", probe, "--task"], {
+			timeout: 90000,
+			encoding: "utf8",
+			env: {
+				HOME: directory,
+				PATH: process.env.PATH,
+				KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY: process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY,
+				HOT_FORK_ISOLATED_TEST_RECORDS: storage.rootDirectory,
+				HOT_FORK_TEST_DECISION_ID: decisionId,
+				KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(directory, "ledger"),
+			},
+		});
+		expect(result.status, result.stderr.slice(-1600)).toBe(0);
+		expect(result.stdout).toContain('"gateDenied":true,"noChildIngest":true');
+	},
+	100000,
+);
