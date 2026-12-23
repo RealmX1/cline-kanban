@@ -1714,6 +1714,22 @@ export const runtimeSetCurrentWorkPhaseGoalRequestSchema = z
 	.strict();
 export type RuntimeSetCurrentWorkPhaseGoalRequest = z.infer<typeof runtimeSetCurrentWorkPhaseGoalRequestSchema>;
 
+export const runtimeAntigravityObservedCycleModeValueSchema = z.enum([
+	"default",
+	"plan",
+	"accept-edits",
+	"auto",
+	"other",
+]);
+export type RuntimeAntigravityObservedCycleModeValue = z.infer<typeof runtimeAntigravityObservedCycleModeValueSchema>;
+
+export const runtimeAntigravityObservedCycleModeSchema = z.object({
+	nativeSessionId: z.string().min(1),
+	cycleMode: runtimeAntigravityObservedCycleModeValueSchema,
+	observedAtMs: z.number(),
+});
+export type RuntimeAntigravityObservedCycleMode = z.infer<typeof runtimeAntigravityObservedCycleModeSchema>;
+
 const runtimeTaskSessionSummaryObjectSchema = z.object({
 	lastAppliedHookReviewLifecycleEventDelivery: z
 		.object({
@@ -1812,6 +1828,8 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// 加性可选：Cline / ACP 会话与旧盘数据缺它 ⇒ undefined；同一活体内 harness 换了 session id
 	// （--fork-session / 续接）时整体替换，只保留最新观测。
 	agentNativeConversationSessionIdentity: runtimeAgentNativeConversationSessionIdentitySchema.nullable().optional(),
+	// Antigravity 实时 title 回调上报的最近一次 cycle_mode（绑定 nativeSessionId，随会话摘要持久化以便续跑恢复 Plan Mode）。
+	antigravityObservedCycleMode: runtimeAntigravityObservedCycleModeSchema.nullable().optional(),
 	// Codex 主会话与空侧会话的身份补证及等待恢复。预算跨重启保留；证据变化或可信 hook 后自动重验。
 	taskConversationSessionNativeIdentityRecovery: z
 		.object({

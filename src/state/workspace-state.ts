@@ -511,6 +511,46 @@ function preservePersistedTaskSessionFactsAgainstStaleSnapshots(
 			) {
 				reconciledSummary = { ...reconciledSummary, agentNativeConversationSessionIdentity: persistedIdentity };
 			}
+			// 同会话 ID 下保护较新的 Antigravity 实时 cycleMode 不被滞后快照或旧前端 bundle 回退覆盖：
+			// - 两者均非空：严格按 observedAtMs 保留较新者；
+			// - incoming 为 undefined（旧 bundle 不认识该字段）或同活体（incarnation 一致）或 incoming 并非严格更新的代次：保留盘上值；
+			// - 仅当严格更新的代次显式写入 null 时才允许清空。
+			const effectiveIdentity = reconciledSummary.agentNativeConversationSessionIdentity;
+			const effectiveAntigravitySessionId =
+				reconciledSummary.agentId === "antigravity" && effectiveIdentity?.sourceAgentId === "antigravity"
+					? effectiveIdentity.nativeSessionId
+					: null;
+			const persistedCycleMode =
+				effectiveAntigravitySessionId &&
+				persistedSummary.antigravityObservedCycleMode?.nativeSessionId === effectiveAntigravitySessionId
+					? persistedSummary.antigravityObservedCycleMode
+					: null;
+			const incomingCycleMode =
+				effectiveAntigravitySessionId &&
+				reconciledSummary.antigravityObservedCycleMode?.nativeSessionId === effectiveAntigravitySessionId
+					? reconciledSummary.antigravityObservedCycleMode
+					: null;
+			const sameIncarnation =
+				Boolean(persistedSummary.runtimeSessionIncarnationId) &&
+				persistedSummary.runtimeSessionIncarnationId === reconciledSummary.runtimeSessionIncarnationId;
+			const incomingExplicitlyClearedInStrictlyNewerGeneration =
+				incomingSummary.antigravityObservedCycleMode === null &&
+				!sameIncarnation &&
+				(reconciledSummary.startedAt ?? 0) >= (persistedSummary.startedAt ?? 0) &&
+				reconciledSummary.updatedAt > persistedSummary.updatedAt;
+			if (
+				persistedCycleMode &&
+				incomingSummary.agentId === persistedSummary.agentId &&
+				((incomingCycleMode && persistedCycleMode.observedAtMs > incomingCycleMode.observedAtMs) ||
+					(!incomingCycleMode && !incomingExplicitlyClearedInStrictlyNewerGeneration))
+			) {
+				reconciledSummary = { ...reconciledSummary, antigravityObservedCycleMode: persistedCycleMode };
+			} else if (
+				reconciledSummary.antigravityObservedCycleMode &&
+				reconciledSummary.antigravityObservedCycleMode.nativeSessionId !== effectiveAntigravitySessionId
+			) {
+				reconciledSummary = { ...reconciledSummary, antigravityObservedCycleMode: null };
+			}
 		}
 		if (
 			preserveRuntimeOwnedSessionControlFactsAgainstIncomingSnapshot &&
