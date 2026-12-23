@@ -8,7 +8,6 @@ import { LocalControl } from "../../../src/chair/local";
 import { trialStorage } from "../../../src/chief-of-staff/board-port";
 import { ConversationService, submission } from "../../../src/chief-of-staff/conversation";
 import { type HostOptions, launchHost, type TrialHost } from "../../../src/chief-of-staff/host";
-import { parseSelection } from "../../../src/chief-of-staff/native";
 import { classify, splitQuestion } from "../../../src/chief-of-staff/requirement";
 import { loadDecisionLedger } from "../../../src/user-intent-records/decision-ledger";
 import { createKanbanHostAccess } from "../../../src/user-intent-records/kanban-host-access";
@@ -706,20 +705,6 @@ it("换讨论时保留附问查询，按原输入重新核对后才改要求", a
 	expect((await read()).decisions[0].currentVersion).toBe(1);
 	await host.reconsider(id, item.outsideTrial.revision);
 	expect((await read()).decisions[0].currentVersion).toBe(2);
-});
-it("目录回包中多余行与超长短句不抹去可验编号", () => {
-	const ids = Array.from({ length: 20 }, (_, i) => `W${i}`);
-	const result = parseSelection(
-		JSON.stringify({
-			words: ids,
-			decisions: ["x".repeat(70), "D-abcd@1"],
-			cards: [],
-			phrases: ["x".repeat(300), "书签"],
-		}),
-	);
-	expect(result.words).toEqual(ids.slice(0, 12));
-	expect(result.decisions).toEqual(["D-abcd@1"]);
-	expect(result.phrases).toEqual(["书签"]);
 });
 it("一般讨论仍可提问，附问允许客套尾句和不带问号的查进度", () => {
 	expect(classify("你有什么建议吗？", { kind: "unrelated" }, false).kind).toBe("unrelated");

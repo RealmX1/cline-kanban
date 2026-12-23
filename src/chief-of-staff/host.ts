@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { setImmediate as yieldToBrowser } from "node:timers/promises";
 import {
 	type BoardPort,
+	type CardFacts,
 	type LocalPort,
 	type Reading,
 	safeForPreview,
@@ -10,11 +11,11 @@ import {
 	trialStorage,
 } from "./board-port";
 import { ConversationConnection } from "./connection";
-import { ConversationService, type Exchange } from "./conversation";
+import { type ConversationDriver, ConversationService, type Exchange } from "./conversation";
 import type { LookupTask } from "./lookup";
 import { launchModel } from "./model-process";
 import { asChange, asksOpinion, clarification, classify, needsContext, splitQuestion } from "./requirement";
-import { openTopics, ownership } from "./topics";
+import { openTopics, ownership, selectTopic } from "./topics";
 
 type LocalControl = LocalPort & {
 	activeReference(delegationId: string): Promise<string>;
@@ -39,6 +40,7 @@ export interface HostOptions {
 	intentRoot: string;
 	readOnly: boolean;
 	task?: LookupTask;
+	facts?: CardFacts;
 	configuredReference?: string;
 	cockpit?: () => Promise<{ status: string; checkedAt?: string } | null>;
 	accepting?: () => boolean;
@@ -107,7 +109,7 @@ function requestToContinue(m: Exchange) {
 export async function launchHost(options: HostOptions): Promise<TrialHost> {
 	const { root, instanceId, intentRoot, readOnly } = options;
 	if (options.task && options.task.instanceId !== instanceId) throw new Error("试用卡与宿主的所属实例不符");
-	const store = await trialStorage(root, instanceId, intentRoot, readOnly);
+	const store = await trialStorage(root, instanceId, intentRoot, readOnly, undefined, options.facts);
 	let state = store.state;
 	let closed = false;
 	const model = readOnly ? null : await launchModel(join(root, "model"), options.onDisconnect, options.childEntry);
@@ -125,7 +127,7 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 	let reservation: { owner: Binding; expected: string | null; id: string } | undefined;
 	let basisInput: { inputId: string; fingerprint?: string } | undefined;
 	const mainAnchor = randomUUID();
-	const readMeaning = async (
+	const interpret = async (
 		message: Exchange,
 		discussion: string,
 		subject: string | null,
@@ -178,6 +180,49 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 				: undefined;
 		return { reading, card, question, terms, proposal, asksProgress: response.asksProgress };
 	};
+	// 分线不依赖判意图。先按当前委托所在讨论（或主聊）判读。只有路由和要求均一致时才复用。
+	type Meaning = Awaited<ReturnType<typeof interpret>>;
+	let preview: { id: string; discussion: string; subject: string | null; value: Meaning } | undefined;
+	const choose: ConversationDriver["choose"] = async (prompt, signal, message) => {
+		preview = undefined;
+		if (!model?.choose) return;
+		const pending = reservation;
+		const predicted = pending?.owner.discussionId ?? "main";
+		const stop = new AbortController();
+		const prepare = async () => {
+			if (!message || forward(message) || requestToContinue(message) || /不变[。！!]?$/u.test(message.text.trim()))
+				return;
+			const subject = pending?.expected ? await pending.owner.control.subject(pending.expected) : null;
+			const value = await interpret(message, predicted, subject, AbortSignal.any([signal, stop.signal]));
+			return { id: message.inputId, discussion: predicted, subject, value };
+		};
+		const prepared = prepare().catch(() => undefined);
+		try {
+			const choice = await model.choose(prompt, signal);
+			if (message) {
+				const topic = selectTopic(state.messages.slice(0, -1), message, choice);
+				if ((topic.current?.id ?? (topic.label ? message.inputId : "main")) !== predicted) stop.abort();
+			}
+			preview = await prepared;
+			return choice;
+		} finally {
+			stop.abort();
+			await prepared;
+		}
+	};
+	function readMeaning(...args: Parameters<typeof interpret>) {
+		const cached = preview;
+		preview = undefined;
+		if (
+			cached &&
+			cached.id === args[0].inputId &&
+			cached.discussion === args[1] &&
+			cached.subject === args[2] &&
+			!args[4]?.length
+		)
+			return Promise.resolve(cached.value);
+		return interpret(...args);
+	}
 	const lookup = async (
 		message: Exchange,
 		terms: string[],
@@ -515,11 +560,13 @@ export async function launchHost(options: HostOptions): Promise<TrialHost> {
 	};
 	const service = new ConversationService(
 		board,
-		model ?? {
-			async run() {
-				throw new Error("禁写启动");
-			},
-		},
+		model
+			? { ...model, choose }
+			: {
+					async run() {
+						throw new Error("禁写启动");
+					},
+				},
 		state,
 		async (next) => {
 			await store.save(next);

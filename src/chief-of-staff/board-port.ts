@@ -3,7 +3,13 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { redactSecrets } from "deterministic-session-context-core/core";
 import { openDatabase } from "../chair/grant";
-import { type RuntimeBoardData, runtimeBoardDataSchema, taskMessageDraftSaveRequestSchema } from "../core/api-contract";
+import { RUNTIME_AGENT_CATALOG } from "../core/agent-catalog";
+import {
+	type RuntimeBoardData,
+	type RuntimeTaskSessionSummary,
+	runtimeBoardDataSchema,
+	taskMessageDraftSaveRequestSchema,
+} from "../core/api-contract";
 import {
 	isTaskLookupTextSafeForAgent,
 	scanOutboundWorkingAgentPromptForQuotaLeakage,
@@ -61,12 +67,21 @@ import {
 	sha256Hex,
 	type UtteranceRecord,
 	userWrittenWholeText,
+	verifyQuoteAgainstUtterance,
 } from "../user-intent-records/utterance-index";
 import type { CardPort, Exchange, Opening } from "./conversation";
 import { CHIEF_CONVERSATION_SCHEMA_VERSION, type Conversation, conversationSchema } from "./conversation";
 import type { Hosting } from "./hosting";
-import { type LookupInput, type LookupRecords, type LookupSource, querySource, when } from "./lookup";
-import { pickLookup } from "./lookup-catalog";
+import {
+	type Card,
+	type LookupInput,
+	type LookupProject,
+	type LookupRecords,
+	type LookupSource,
+	querySource,
+	when,
+} from "./lookup";
+import { sentenceAt } from "./lookup-answer";
 import type { threadTransfer } from "./thread-transfer";
 import { ownership, type Reservation } from "./topics";
 
@@ -82,12 +97,26 @@ export function safeForPreview(text: string) {
 }
 
 export type { ChairReceipt, ChairRequest, LocalPort, Reading } from "../chair/protocol";
+export { containsQuotaStatusFragment };
+// 仅由实际运行时注入。网页类型图和模型子进程不加载部署或待办存储。
+type CardIdentity = { taskId: string; taskCreatedAt: number };
+export interface CardFacts {
+	releases(
+		project: LookupProject,
+		cards: readonly (CardIdentity & { workspacePath?: string })[],
+	): Promise<ReadonlyMap<string, NonNullable<Card["release"]>>>;
+	waiting(
+		project: LookupProject,
+		cards: readonly (CardIdentity & { session: RuntimeTaskSessionSummary })[],
+	): Promise<ReadonlyMap<string, { text: string; fields: string[] }>>;
+}
 export async function trialStorage(
 	root: string,
 	instanceId: string,
 	intentRoot: string,
 	readOnly: boolean,
 	additionalSources?: ReadonlyMap<string, LookupSource>,
+	facts?: CardFacts,
 ) {
 	if (!instanceId.trim() || !intentRoot.trim()) throw new Error("缺少原话归属");
 	const sources = new Map(additionalSources);
@@ -98,7 +127,7 @@ export async function trialStorage(
 	if (instanceId.trim() !== instanceId) throw new Error("原话所属实例不符");
 	const storage = createRecordsStorage(intentRoot);
 	const records = await conversationStorage(root, instanceId, false, intentRoot, readOnly);
-	sources.set(instanceId, (input) => readLookup(storage, instanceId, input));
+	sources.set(instanceId, (input) => readLookupFacts(storage, instanceId, input, facts));
 	return {
 		...records,
 		async lookup(input: LookupInput) {
@@ -106,6 +135,7 @@ export async function trialStorage(
 			const reply = await querySource(
 				sources,
 				input.instanceId === instanceId ? input : { ...input, pick: undefined },
+				{ catalog: safeLookupCatalog, reply: safeLookupReply, fragment: containsQuotaStatusFragment },
 			);
 			return safeLookupReply(reply)
 				? reply
@@ -262,9 +292,15 @@ async function conversationStorage(
 				? []
 				: ledger.decisions.flatMap((d) => {
 						const current = answerCurrentDecision(ledger, d.decisionId)?.current;
-						if (!current || !safeForPreview(current.content)) return [];
-						const readable = current.quotes.filter((q) => q.verified && !q.hidden && safeForPreview(q.quoteText));
+						if (!current || !safeLookupReply(current.content)) return [];
+						const readable = current.quotes.filter(
+							(q) => q.verified && !q.hidden && permitted([q.quoteText, current.content]),
+						);
 						const quote = readable.find((q) => q.selectedOptions?.includes(current.content)) ?? readable[0];
+						// 原始出处还带有设备、原生会话与消息号，模型只需时间、引文和可复查的决定引用。
+						const at = quote?.sourceQuote.match(
+							/ (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?= )/u,
+						)?.[1];
 						return quote
 							? [
 									{
@@ -272,10 +308,7 @@ async function conversationStorage(
 										status: d.withdrawal ? "已撤回" : current.status,
 										content: current.content,
 										quote: quote.quoteText,
-										source: quote.sourceQuote.replace(
-											/^(.*? )(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?= )/u,
-											(_, device: string, time: string) => device + when(time),
-										),
+										source: `${when(at ?? null)} 「${quote.quoteText}」`,
 										date: when(current.recordedAt).slice(0, 10),
 									},
 								]
@@ -646,41 +679,92 @@ function hasLocalPath(text: string) {
 	);
 }
 export function safeLookupReply(text: string): boolean {
-	return text.length <= 24000 && !hasLocalPath(text) && safeMaterial(text);
+	return text.length <= 24000 && safeLookupCatalog(text);
+}
+
+export function safeLookupCatalog(text: string): boolean {
+	return !hasLocalPath(text) && safeMaterial(text);
 }
 
 function permitted(fields: string[], check = safeLookupReply) {
 	return fields.every(check) && (fields.length < 2 || (check(fields.join("\n")) && check(fields.join(""))));
 }
 
-async function readLookup(storage: RecordsStorage, instance: string, input: LookupInput) {
+/** 覆盖文件是收录器的最近观察。只投影已知类别和数量，原始错误可能含本机路径和会话号。 */
+function describeCoverage(coverage: Awaited<ReturnType<typeof readUtteranceCoverage>> | null, records: LookupRecords) {
+	if (!coverage?.lastRun) records.gaps.add("没有本机转录的收录进度，无法判断哪些会话已收齐。");
+	if (!coverage) return;
+	const counts = new Map<string, number>();
+	let pending = 0;
+	for (const s of Object.values(coverage.sessions)) {
+		if (s?.status === "collected" && !s.needsRecheck) continue;
+		const agent = RUNTIME_AGENT_CATALOG.find((a) => a.id === s?.agent)?.label ?? "未识别类型的";
+		const kind = s?.taskId ? "任务会话" : s?.workspaceId ? "项目会话" : "其他会话";
+		const reason =
+			s?.status === "collected"
+				? "建卡人未核实，首条输入待复查"
+				: s?.status === "unreadable"
+					? "转录不可读"
+					: s?.status === "delivery_registry_unreadable"
+						? "投递登记不可读，无法区分本人输入"
+						: s?.status === "unsupported_agent"
+							? "尚不支持收录"
+							: s?.status === "not_caught_up"
+								? "尚未处理完"
+								: "收录状态未知";
+		if (s?.status === "not_caught_up") pending++;
+		const key = `${agent} ${kind}（${reason}）`;
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
+	if (counts.size) records.gaps.add(`收录缺口包括${[...counts].map(([key, n]) => `${key} ${n} 个`).join("、")}。`);
+	if (coverage.lastRun && !coverage.lastRun.caughtUp && (!pending || coverage.lastRun.sessionsNotCaughtUp > pending))
+		records.gaps.add("本机转录尚未收齐，另有会话的类型无法核实。");
+	const at = coverage.lastRun?.finishedAt;
+	if (typeof at === "string" && Number.isFinite(Date.parse(at))) records.coverage = new Date(at).toISOString();
+}
+
+export async function readLookupFacts(
+	storage: RecordsStorage,
+	instance: string,
+	input: LookupInput,
+	facts?: CardFacts,
+): Promise<LookupRecords> {
+	if (!instance.trim() || input.instanceId !== instance || (input.task && input.task.instanceId !== instance))
+		throw new Error("查询所属实例不符");
 	const checked = input.task
-		? `所选项目的本机看板快照${input.progress ? "和最近试用回报" : "，无可用的试用回报"}`
-		: "未指定项目，未查卡片";
-	const scope = `本机原话索引、决定全部版本与撤回记录。${checked}。未查其他项目的卡、其他机器、未收录会话和实际部署。记录可能尚未更新。`;
+		? `所选项目的本机看板、交回与部署记录${input.progress ? "和最近试用回报" : ""}。未查其他项目的卡`
+		: "未指定项目，未查卡片和部署记录";
+	const scope = `本机原话索引、决定版本与撤回记录。${checked}。`;
 	const records: LookupRecords = { instanceId: instance, scope, words: [], decisions: [], cards: [], gaps: new Set() };
 	const gaps = records.gaps;
 	const coverage = await readUtteranceCoverage(storage).catch(() => null);
 	const cockpit = input.cockpit;
-	if (
-		!coverage?.lastRun?.caughtUp ||
-		Object.values(coverage.sessions).some((s) => s?.status !== "collected" || s.needsRecheck)
-	)
-		gaps.add("部分会话尚未收录、需要复核或缺少收录进度。");
-	if (cockpit?.status !== "caught_up") gaps.add("驾驶舱记录尚未补齐或缺少补读进度。");
-	if (coverage?.lastRun?.finishedAt) records.coverage = coverage.lastRun.finishedAt;
-	if (cockpit && "checkedAt" in cockpit) records.cockpit = cockpit.checkedAt;
-	await readMemory(storage, instance, input, records).catch(() => {
-		records.words = [];
-		records.decisions = [];
-		gaps.add("本机原话或决定记录未读全，暂不引用。");
-	});
-	if (input.task)
-		await readCards(input, records).catch(() => {
-			records.cards = [];
-			gaps.add("所选项目的本机看板快照不可读，进展和交付结果未知。");
-		});
-	await pickLookup(input, records, (text) => !hasLocalPath(text) && safeMaterial(text), containsQuotaStatusFragment);
+	describeCoverage(coverage, records);
+	if (cockpit?.status !== "caught_up")
+		gaps.add(
+			cockpit?.status === "blocked"
+				? "驾驶舱记录补读遇到阻塞。"
+				: cockpit?.status === "busy"
+					? "驾驶舱记录正在补读。"
+					: cockpit?.status === "unreadable"
+						? "驾驶舱补读进度不可读。"
+						: "驾驶舱记录尚未补齐或缺少补读进度。",
+		);
+	if (typeof cockpit?.checkedAt === "string" && Number.isFinite(Date.parse(cockpit.checkedAt)))
+		records.cockpit = new Date(cockpit.checkedAt).toISOString();
+	// 两个来源只填各自的记录。一个读取失败不能抹掉另一个已经核实的事实。
+	await Promise.all([
+		readMemory(storage, instance, input, records).catch(() => {
+			records.words = [];
+			records.decisions = [];
+			gaps.add("本机原话或决定记录未读全，暂不引用。");
+		}),
+		input.task &&
+			readCards(input, records, facts).catch(() => {
+				records.cards = [];
+				gaps.add("所选项目的本机看板快照不可读，进展和交付结果未知。");
+			}),
+	]);
 	return records;
 }
 
@@ -712,6 +796,16 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 	const earlierQuestions = new Set(input.queryInputIds?.map((id) => `${sha256Hex(JSON.stringify([instance, id]))}/1`));
 	const filtered = "有些来源不可核实、内容受限或过长，未展示。";
 	const checks = new Map<string, boolean>();
+	// 只保留本次内存快照上的核验能力。原始来源、会话标识与正文偏移均不交给模型。
+	const checkOriginal = (u: UtteranceRecord) => (part: string) => {
+		const checked = verifyQuoteAgainstUtterance(u, part);
+		return (
+			checked.verified &&
+			checked.grade === "typed" &&
+			u.text.slice(checked.start, checked.end) === part &&
+			(u.question?.selected.includes(part) || sentenceAt(u.text, checked.start, part))
+		);
+	};
 	// 目录与查回原文共用这次快照。完整来源必须先过过滤，不能先节选再检查。
 	function usable(u: UtteranceRecord) {
 		const prior = checks.get(u.utteranceId);
@@ -756,6 +850,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 				: undefined;
 		records.words.push({
 			text: whole,
+			verify: checkOriginal(u),
 			at: u.utteredAt,
 			question: question?.text,
 			selected: question?.selected,
@@ -770,7 +865,13 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		const u = findUtteranceByReference(index.utterances, ref.utteranceId);
 		if (!u || !usable(u)) return null;
 		if (hasLocalPath(q.quoteText) || !safeMaterial(q.quoteText)) return null;
-		return { text: q.quoteText, at: u.utteredAt, selected: q.selectedOptions ?? undefined };
+		return {
+			text: q.quoteText,
+			verify: checkOriginal(u),
+			composed: q.grade === "pasted_or_composed",
+			at: u.utteredAt,
+			selected: q.selectedOptions ?? undefined,
+		};
 	}
 	const changed = (d: (typeof ledger.decisions)[number]) =>
 		d.withdrawal?.recordedAt ?? d.versions.at(-1)?.recordedAt ?? "";
@@ -788,6 +889,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			}
 			return {
 				reference: v.reference,
+				at: Number.isFinite(Date.parse(v.recordedAt)) ? new Date(v.recordedAt).toISOString() : undefined,
 				status: v.status,
 				strength: v.strength,
 				content: v.content,
@@ -803,7 +905,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 }
 
 const stages = { backlog: "待办", in_progress: "进行中", review: "待审核", validation: "待验证", trash: "已结案" };
-async function readCards(input: LookupInput, records: LookupRecords) {
+async function readCards(input: LookupInput, records: LookupRecords, facts?: CardFacts) {
 	const { task } = input;
 	if (!task || !/^[a-z0-9-]{1,128}$/u.test(task.workspaceId)) throw new Error("无法确认本机项目");
 	const { board, sessions } = await readRegisteredWorkspaceBoardAndSessionsReadOnly(
@@ -811,6 +913,15 @@ async function readCards(input: LookupInput, records: LookupRecords) {
 		task.workspaceId,
 	);
 	if (!board) throw new Error("缺少快照");
+	const releaseTargets: Parameters<CardFacts["releases"]>[1][number][] = [];
+	const waitingTargets: Parameters<CardFacts["waiting"]>[1][number][] = [];
+	const project = { instanceId: records.instanceId, workspaceId: task.workspaceId };
+	const visible = (text?: string) => {
+		if (!text?.trim()) return;
+		if (safeLookupReply(text)) return text;
+		records.gaps.add("部分卡片的简介、进展或待答问题不能展示。");
+		return;
+	};
 	for (const column of board.columns)
 		for (const card of column.cards) {
 			const selected = task.taskId === card.id;
@@ -818,14 +929,16 @@ async function readCards(input: LookupInput, records: LookupRecords) {
 			const id = resolveMainTaskConversationSessionId(card);
 			const summary = sessions[id];
 			const latest = summary?.agentWorkProgressEntries?.at(-1);
-			// 题面和进展只用于拦截受限信息，不输出正文，也不解析其中的路径。
+			// 先核对整张卡和跨字段组合。保留题面参与过滤，但不能用题面冒充任务简介。
 			if (
 				card.title.length > 150 ||
 				!safeLookupReply(card.title) ||
+				!safeLookupReply(card.id) ||
 				!permitted(
 					[
 						card.title,
 						latest?.progressText ?? "",
+						latest?.outcomeExplanation ?? "",
 						card.prompt,
 						card.taskDescription ?? "",
 						task.workspaceId,
@@ -838,15 +951,28 @@ async function readCards(input: LookupInput, records: LookupRecords) {
 				continue;
 			}
 			let session: string | undefined;
+			let bound: RuntimeTaskSessionSummary | undefined;
 			if (
 				summary &&
 				summary.taskId === id &&
+				(summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId) === card.id &&
 				summary.startedAt != null &&
 				summary.startedAt >= card.createdAt &&
 				summary.updatedAt >= summary.startedAt &&
 				summary.updatedAt <= Date.now()
 			) {
-				const { turnOwner, liveness } = resolveSessionFacets(summary);
+				bound = summary;
+				const facets = resolveSessionFacets(summary);
+				const { turnOwner, liveness } = facets;
+				// 结构化问题与持久化原生问题可能早于用户回合落盘。等待读取器再核题面所属和处理记录。
+				if (
+					!card.taskShelvingState?.isShelved &&
+					column.id !== "trash" &&
+					column.id !== "backlog" &&
+					(liveness === "live" || liveness === "exited")
+				) {
+					waitingTargets.push({ taskId: card.id, taskCreatedAt: card.createdAt, session: summary });
+				}
 				session =
 					liveness === "failed"
 						? "主会话失败"
@@ -858,6 +984,19 @@ async function readCards(input: LookupInput, records: LookupRecords) {
 									? "主会话已交给用户"
 									: "主会话空闲";
 			}
+			releaseTargets.push({
+				taskId: card.id,
+				taskCreatedAt: card.createdAt,
+				workspacePath: bound?.workspacePath ?? undefined,
+			});
+			const progress =
+				bound &&
+				latest &&
+				latest.owningKanbanTaskConversationSessionId === id &&
+				latest.recordedAt >= card.createdAt &&
+				latest.recordedAt <= Date.now()
+					? visible(latest.progressText)
+					: undefined;
 			const closed = card.taskClosureSummary;
 			const closure =
 				column.id === "trash" &&
@@ -875,6 +1014,8 @@ async function readCards(input: LookupInput, records: LookupRecords) {
 				workspaceId: task.workspaceId,
 				taskId: card.id,
 				title: card.title,
+				description: visible(card.taskDescription),
+				progress,
 				selected,
 				column: stages[column.id] + (card.taskShelvingState?.isShelved ? "（已搁置）" : ""),
 				taskCreatedAt: card.createdAt,
@@ -883,5 +1024,23 @@ async function readCards(input: LookupInput, records: LookupRecords) {
 				closure,
 			});
 		}
+	const [releases, waiting] = await Promise.all([
+		facts?.releases(project, releaseTargets).catch(() => {
+			records.gaps.add("交回或部署记录不可读，无法核实上线状态。");
+			return null;
+		}),
+		facts?.waiting(project, waitingTargets).catch(() => {
+			records.gaps.add("待答问题或所属会话无法核实。");
+			return null;
+		}),
+	]);
+	for (const c of records.cards) {
+		c.release = releases?.get(c.taskId) ?? "看不出";
+		const question = waiting?.get(c.taskId);
+		if (!question) continue;
+		if (permitted([c.title, c.description ?? "", c.progress ?? "", ...question.fields, question.text], safeMaterial))
+			c.waiting = visible(question.text);
+		else records.gaps.add("有些待答问题受限，未展示。");
+	}
 	if (!records.cards.some((c) => c.selected)) records.gaps.add("未能核实原试用卡，进展和交付结果未知。");
 }

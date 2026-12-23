@@ -27,7 +27,9 @@ import { CHAIR_SCHEMA_VERSION } from "./protocol";
 import type { TrialOperation, TrialStore } from "./trial-config";
 import type { TrialView, trialAction, trialTarget } from "./trial-contract";
 import { createTrialEvidence, type TrialEvidenceScope } from "./trial-evidence";
+import { readTrialReleases } from "./trial-release";
 import { localTrialSources, trialDependency, trialPrompt } from "./trial-start";
+import { readTrialWaiting } from "./trial-waiting";
 
 type Installed = Awaited<ReturnType<typeof installChair>>;
 type Writer = ReturnType<Installed["authorized"]>;
@@ -372,6 +374,7 @@ export class Trial {
 				intentRoot: this.storage.rootDirectory,
 				readOnly,
 				task: this.selectedTask,
+				facts: { releases: readTrialReleases, waiting: readTrialWaiting },
 				configuredReference: this.store.selected.reference,
 				cockpit: () => readCockpitProgress(this.storage),
 				accepting: () =>

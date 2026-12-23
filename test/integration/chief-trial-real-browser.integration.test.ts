@@ -266,7 +266,9 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					const box = chat.getByLabel("消息", { exact: true });
 					await box.click();
 					await page.keyboard.insertText(value);
+					const start = Date.now();
 					await chat.getByRole("button", { name: "发送", exact: true }).click();
+					return start;
 				};
 				const take = (name: string) => page.screenshot({ path: join(evidence, `${name}.png`) });
 				try {
@@ -326,11 +328,13 @@ it.skipIf(process.env.KANBAN_RUN_CHIEF_TRIAL_BROWSER_CHECK !== "1")(
 					if (reference) expect(first).toContain(reference);
 					await page.setViewportSize({ width: 1440, height: 900 });
 					const question = "先前约定检查书稿的哪部分？如今进度如何？";
-					await say(question);
+					const sentAt = await say(question);
 					const answer = chat.locator("article[data-input]").filter({ hasText: question });
 					const details = answer.locator("details").filter({ hasText: "本次查询" });
 					await details.locator("summary").waitFor();
+					writeFileSync(join(evidence, "answer-ms.txt"), String(Date.now() - sentAt));
 					expect(await details.getAttribute("open")).toBeNull();
+					expect(await answer.innerText()).not.toContain("退回程序查证");
 					expect(await answer.innerText()).toContain("标题");
 					expect(await answer.innerText()).not.toContain("本次查询");
 					expect((await answer.innerText()).length).toBeLessThan(640);

@@ -127,7 +127,7 @@ export interface CardPort {
 	) => Promise<void>;
 }
 export interface ConversationDriver {
-	choose?: (prompt: string, signal: AbortSignal) => Promise<Choice | undefined>;
+	choose?: (prompt: string, signal: AbortSignal, message?: Exchange) => Promise<Choice | undefined>;
 	seed?: (signal: AbortSignal) => Promise<string>;
 	run: (request: {
 		threadId?: string;
@@ -462,7 +462,7 @@ export class ConversationService {
 				const decision =
 					message.replyTo || message.fresh
 						? undefined
-						: await this.driver.choose?.(routeRequest(previous, message.text), stop.signal);
+						: await this.driver.choose?.(routeRequest(previous, message.text), stop.signal, message);
 				if (stop.signal.aborted) throw new Error("路由已停止");
 				const route = selectTopic(
 					previous,

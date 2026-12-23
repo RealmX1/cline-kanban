@@ -1,0 +1,307 @@
+import { constants } from "node:fs";
+import { open, opendir, readFile, realpath } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import pLimit from "p-limit";
+import { z } from "zod";
+import { readRefOid, resolveRepositoryGitIdentity } from "../cross-device-sync/git-refs";
+import { digest, publicDestination, publicGitEnv, publicMainRef } from "../cross-device-sync/public-first";
+import { readLocalDeploymentStatus } from "../deployment/local-deployment-status";
+import {
+	findActiveDeploymentGroupOfWorkspace,
+	readPostDeployVerificationStateSnapshot,
+} from "../deployment/post-deploy-verification-state";
+import { oid, operationId } from "../mainline-test-train/handback-operation";
+import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { listWorkspaceIndexEntries } from "../state/workspace-state";
+import { resolveWorktreeGitDir } from "../workspace/git-change-token";
+import { runGit } from "../workspace/git-utils";
+import { getTaskWorktreePath } from "../workspace/task-worktree";
+
+type Card = { taskId: string; taskCreatedAt: number; workspacePath?: string };
+type Release = "已上线" | "进了公开主干没上线" | "没进主干" | "看不出";
+type Repository = {
+	path: string;
+	common: string;
+	ref: string;
+	fingerprint: string;
+	main: string;
+	published: Set<string>;
+	loaded: Set<string> | null;
+};
+
+// 任务可能已换过原生会话。以交回工具写入的卡号、卡代时间与同一仓库的专用工作树为界。
+// 不从卡片正文、进展或转录中取提交、路径或操作号。
+const handback = z.object({
+	operationId,
+	taskId: z.string(),
+	sessionId: z.string().min(1),
+	worktree: z.string(),
+	gitDirectory: z.string(),
+	gitCommonDirectory: z.string(),
+	createdAtUtc: z.string(),
+	completedAtUtc: z.string().optional(),
+	publicIntent: z.literal("AUTO_ROUTE_FROM_TOPOLOGY"),
+	publicProtocol: z.string(),
+	baseRef: z.literal("main"),
+	mode: z.literal("public-handback"),
+	status: z.string(),
+	landingStatus: z.string(),
+	taskTip: oid,
+	publicCandidate: oid.optional(),
+	lastCommandRecordPath: z.string().optional(),
+	fixedBaseTip: oid,
+	currentBaseTip: oid.nullish(),
+	currentOneWayGoalCompleted: z.boolean().optional(),
+});
+
+type Receipt = z.infer<typeof handback>;
+async function artifact(path: string, expected?: string): Promise<unknown> {
+	if ((await realpath(path)) !== path) throw new Error("交回原件位置不符");
+	const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const info = await file.stat();
+		if (!info.isFile() || info.size > 1024 * 1024) throw new Error("交回原件不可用");
+		const raw = await file.readFile("utf8");
+		if (expected !== undefined && digest(raw) !== expected) throw new Error("交回原件不符");
+		return JSON.parse(raw);
+	} finally {
+		await file.close();
+	}
+}
+
+// 断线后 prepare 可能直接看到主干已接收，未再设置 publicCandidate。只有同时收回本工作树的
+// pending 引用时才会出现 noticeRecorded。仅凭当前 HEAD 已在主干内，不能把其他卡提交算给本卡。
+async function recovered(root: string, state: Receipt) {
+	const path = state.lastCommandRecordPath;
+	if (
+		!path ||
+		dirname(dirname(path)) !== join(root, state.operationId, "commands") ||
+		path !== join(dirname(path), "command.json")
+	)
+		return false;
+	const command = z
+		.object({
+			stage: z.literal("public-prepare"),
+			cwd: z.literal(state.worktree),
+			status: z.literal("COMPLETED"),
+			returncode: z.literal(0),
+			stdoutPath: z.literal(join(dirname(path), "stdout")),
+			stdoutSha256: z.string().length(64),
+		})
+		.parse(await artifact(path));
+	const response = await artifact(command.stdoutPath, command.stdoutSha256);
+	return z
+		.object({
+			ok: z.literal(true),
+			outcome: z.literal("integrated"),
+			candidate: z.literal(state.taskTip),
+			base: z.literal(state.fixedBaseTip),
+			noticeRecorded: z.literal(true),
+		})
+		.safeParse(response).success;
+}
+
+const envelope = z.object({
+	mode: z.string().optional(),
+	createdAtUtc: z.string(),
+	completedAtUtc: z.string().nullish(),
+	currentStageStartedAtUtc: z.string().nullish(),
+});
+
+/** 先定先后，再核验最近一次原件。旧中断可缺字段；新中断、同刻歧义和顺序不明不可跳过。 */
+async function latestOperation(root: string, since: number) {
+	let latest: Receipt | undefined;
+	let at = -1,
+		seen = 0;
+	const now = Date.now();
+	for await (const entry of await opendir(root)) {
+		if (!entry.isDirectory() || !operationId.safeParse(entry.name).success) continue;
+		if (++seen > 512) return;
+		const data = await artifact(join(root, entry.name, "operation-state.json")).catch(() => null);
+		const parsedInfo = envelope.safeParse(data);
+		// 无法证明顺序的坏原件不能当成旧操作忽略。刚建档尚未产生 mode 的失败也按时间比较。
+		if (!parsedInfo.success) return;
+		const info = parsedInfo.data;
+		if (info.mode && info.mode !== "public-handback") continue;
+		const start = Date.parse(info.createdAtUtc);
+		const effective = Date.parse(info.completedAtUtc ?? info.currentStageStartedAtUtc ?? info.createdAtUtc);
+		if (!Number.isFinite(start) || !Number.isFinite(effective) || effective < start || effective > now) return;
+		if (effective < since || effective < at) continue;
+		const parsed = handback.safeParse(data);
+		latest =
+			effective > at && start >= since && parsed.success && parsed.data.operationId === entry.name
+				? parsed.data
+				: undefined;
+		at = effective;
+	}
+	return at < 0 ? null : latest;
+}
+
+async function readHandback(repo: Repository, card: Card): Promise<Release | null> {
+	const expected = getTaskWorktreePath(repo.path, card.taskId);
+	const path = await realpath(expected).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return null;
+		throw error;
+	});
+	if (!path) return null;
+	if (card.workspacePath && (await realpath(card.workspacePath)) !== path) return "看不出";
+	const directory = await resolveWorktreeGitDir(path);
+	if (!directory) return "看不出";
+	const git = await realpath(directory);
+	if (
+		dirname(git) !== join(repo.common, "worktrees") ||
+		resolve(git, (await readFile(join(git, "gitdir"), "utf8")).trim()) !== join(path, ".git")
+	)
+		return "看不出";
+	const root = join(git, "base-branch-sync", "durable-operations");
+	const resolved = await realpath(root).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return null;
+		throw error;
+	});
+	if (resolved && resolved !== root) return "看不出";
+	const latest = resolved ? await latestOperation(root, card.taskCreatedAt) : null;
+	if (latest === undefined) return "看不出";
+	// 已回收时才可只凭同代部署明细。仍有工作树时重核 HEAD，不能用上次上线掩盖下一轮本地改动。
+	const raw = (await readFile(join(git, "HEAD"), "utf8")).trim();
+	const head = raw.startsWith("ref: refs/heads/") ? await readRefOid(path, "HEAD") : raw;
+	if (!head || !oid.safeParse(head).success) return "看不出";
+	if (latest === null) return repo.loaded?.has(head) && repo.published.has(head) ? null : "看不出";
+	const tip = latest.taskTip;
+	if (
+		latest.taskId !== card.taskId ||
+		latest.gitCommonDirectory !== repo.common ||
+		latest.gitDirectory !== git ||
+		latest.worktree !== path ||
+		latest.publicProtocol !== `v1:${repo.fingerprint}` ||
+		latest.currentOneWayGoalCompleted ||
+		head !== tip
+	)
+		return "看不出";
+	if (latest.landingStatus === "PENDING_PUBLICATION") {
+		// 只证明本机最近核实的公开历史。取消、离线、发送后结果不明或引用已移动均不作否定结论。
+		if (
+			latest.status !== "PENDING_PUBLICATION" ||
+			latest.publicCandidate !== tip ||
+			latest.fixedBaseTip !== repo.main ||
+			repo.published.has(tip) ||
+			repo.loaded?.has(tip)
+		)
+			return "看不出";
+		const pending = `refs/kanban-pending/${digest(repo.ref)}/${digest(git)}/${repo.main}/${tip}`;
+		return (await readRefOid(repo.path, pending)) === tip ? "没进主干" : "看不出";
+	}
+
+	if (
+		latest.status !== "COMPLETED" ||
+		latest.landingStatus !== "REMOTE_INTEGRATED" ||
+		!latest.completedAtUtc ||
+		!repo.loaded ||
+		(latest.publicCandidate === undefined ? !(await recovered(root, latest)) : latest.publicCandidate !== tip) ||
+		latest.fixedBaseTip !== latest.currentBaseTip ||
+		!repo.published.has(latest.fixedBaseTip) ||
+		!repo.published.has(tip)
+	)
+		return "看不出";
+	return repo.loaded.has(tip) ? "已上线" : "进了公开主干没上线";
+}
+
+/** 每个项目只读取两份固定历史。失败、浅克隆、替换对象和过期的部署登记都不能作上线证明。 */
+async function history(path: string, tip: string) {
+	const result = await runGit(path, ["rev-list", "--max-count=120001", oid.parse(tip), "--"], {
+		env: { ...publicGitEnv(), GIT_NO_LAZY_FETCH: "1" },
+		timeoutMs: 3000,
+	});
+	const commits = new Set(result.stdout.split("\n"));
+	if (!result.ok || commits.size > 120000 || !commits.has(tip)) throw new Error("版本历史不完整");
+	return commits;
+}
+
+export async function readTrialReleases(
+	project: { instanceId: string; workspaceId: string },
+	cards: readonly Card[],
+): Promise<Map<string, Release>> {
+	const unknown = new Map<string, Release>(cards.map((c) => [c.taskId, "看不出"]));
+	try {
+		const { instanceId, workspaceId } = project;
+		if (
+			!cards.length ||
+			cards.length !== unknown.size ||
+			!instanceId ||
+			!workspaceId ||
+			workspaceId.includes("~") ||
+			(await readPersistentKanbanInstanceIdentityIfAlreadyCreated())?.persistentKanbanInstanceId !== instanceId
+		)
+			return unknown;
+		const entry = (await listWorkspaceIndexEntries({ requireCompleteRead: true })).find(
+			(w) => w.workspaceId === workspaceId,
+		);
+		if (!entry) return unknown;
+		const path = await realpath(entry.repoPath);
+		const [identity, ref, shallow] = await Promise.all([
+			resolveRepositoryGitIdentity(path),
+			publicMainRef(path),
+			runGit(path, ["rev-parse", "--is-shallow-repository"], { env: publicGitEnv(), timeoutMs: 3000 }),
+		]);
+		if (!identity?.isMainWorktree || !ref || !shallow.ok || shallow.stdout !== "false") return unknown;
+		const { fingerprint } = await publicDestination(path, ref);
+		const [main, status, state] = await Promise.all([
+			readRefOid(path, ref),
+			readLocalDeploymentStatus({ workspacePath: path, workspaceId }, true).catch(() => null),
+			readPostDeployVerificationStateSnapshot(true).catch(() => null),
+		]);
+		if (!main) return unknown;
+		const deployed = status?.deployment?.commit;
+		const published = await history(path, main);
+		const loaded =
+			deployed &&
+			state &&
+			published.has(deployed) &&
+			findActiveDeploymentGroupOfWorkspace(state, workspaceId)?.deployedSourceCommit === deployed
+				? deployed === main
+					? published
+					: await history(path, deployed).catch(() => null)
+				: null;
+		const repo = { path, common: identity.commonDirectory, ref, fingerprint, main, published, loaded };
+		// 工作树已被回收时只能认同代部署明细。仅进入待验清单、列为已结案或曾有一个部署编号都不足以证明。
+		const deployedTasks = new Set<string>();
+		for (const group of state?.deploymentGroups ?? []) {
+			if (group.workspaceId !== workspaceId || !loaded || !loaded.has(group.deployedSourceCommit)) continue;
+			for (const t of group.tasks) {
+				const a = t.taskDeploymentAttribution;
+				if (
+					t.taskIncarnationCreatedAtEpochMs === undefined ||
+					!(Date.parse(group.deployedAtIso) >= t.taskIncarnationCreatedAtEpochMs) ||
+					a?.taskDeploymentAttributionZone !== "task_commits_included_in_this_deployment_delta" ||
+					!a.matchedDeployedCommitsInThisDeploymentDelta.length ||
+					!a.matchedDeployedCommitsInThisDeploymentDelta.every((c) => loaded.has(c.deployedCommitSha))
+				)
+					continue;
+				deployedTasks.add(`${t.taskId}:${t.taskIncarnationCreatedAtEpochMs}`);
+			}
+		}
+		const result = new Map(unknown);
+		const limit = pLimit(6);
+		await Promise.all(
+			cards.map((card) =>
+				limit(async () => {
+					if (
+						!/^[a-zA-Z0-9_-]{1,128}$/u.test(card.taskId) ||
+						!Number.isSafeInteger(card.taskCreatedAt) ||
+						card.taskCreatedAt <= 0 ||
+						card.taskCreatedAt > Date.now()
+					)
+						return;
+					const handback = await readHandback(repo, card).catch(() => "看不出" as const);
+					result.set(
+						card.taskId,
+						handback ?? (deployedTasks.has(`${card.taskId}:${card.taskCreatedAt}`) ? "已上线" : "看不出"),
+					);
+				}),
+			),
+		);
+		if ((await readRefOid(path, ref)) !== main) return unknown;
+		return result;
+	} catch {
+		return unknown;
+	}
+}

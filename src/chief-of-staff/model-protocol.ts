@@ -22,7 +22,7 @@ const opening = z.strictObject({
 });
 export const inference = z.discriminatedUnion("kind", [
 	z.strictObject({ kind: z.literal("choose"), text }),
-	z.strictObject({ kind: z.literal("pick"), catalog: z.string().max(120000), question: text }),
+	z.strictObject({ kind: z.literal("pick"), catalog: z.string().max(240000), question: text }),
 	z.strictObject({ kind: z.literal("seed") }),
 	z.strictObject({
 		kind: z.literal("interpret"),
@@ -51,18 +51,18 @@ export const interpretationResult = z.union([
 		asksProgress: z.boolean().optional(),
 	}),
 ]);
-const ids = z.array(z.string().max(64)).max(12);
-export const lookupSelection = z.strictObject({
-	decisions: ids,
-	words: ids,
-	cards: ids,
-	phrases: z.array(z.string().max(256)).max(12),
-});
 export const modelResponse = z.union([
 	z.strictObject({ ready: z.literal(true) }),
 	z.strictObject({ id, threadId: id, turnId: text.min(1) }),
 	z.strictObject({ id, failed: z.literal(true) }),
-	z.strictObject({ id, value: z.union([text, choice, interpretationResult, lookupSelection, z.null()]) }),
+	z.strictObject({ id, value: z.union([text, choice, interpretationResult, z.null()]) }),
 ]);
 export type ModelResponse = z.infer<typeof modelResponse>;
 export type ModelRequest = z.infer<typeof inference>;
+
+// 只允许话题与一项相互独立的只读推理重叠，常规会话和原生回读仍串行。
+export function canOverlap(a: ModelRequest["kind"], b: ModelRequest["kind"]) {
+	return (
+		(a === "choose" && (b === "interpret" || b === "pick")) || (b === "choose" && (a === "interpret" || a === "pick"))
+	);
+}

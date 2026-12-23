@@ -20,8 +20,18 @@ process.on("message", (raw) => {
 	switch (request.kind) {
 		case "pick": {
 			const records = request.catalog.split("\n").map((line) => JSON.parse(line) as string[]);
-			const matched = records.find((row) => row[0] === "决定" && row.at(-1)?.includes("目录"));
-			process.send?.({ id, value: { decisions: matched ? [matched[1]] : [], words: [], cards: [], phrases: [] } });
+			const matched = records.find((row) => row[0] === "原话" && row.at(-1)?.includes("目录"));
+			const text = matched?.at(-1);
+			const decision = records.find((row) => row[0] === "决定" && row[2] === "已撤回")?.[1];
+			const value =
+				text && matched
+					? {
+							answer: `当时说的是「${text}」这次查到了原文。`,
+							ids: decision ? [matched[1], decision] : [matched[1]],
+							quotes: [{ id: matched[1], text }],
+						}
+					: { answer: "没有找到匹配的原话。记录可能不完整。", ids: [], quotes: [] };
+			process.send?.({ id, value: JSON.stringify(value) });
 			return;
 		}
 		case "choose":

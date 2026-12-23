@@ -1,14 +1,15 @@
-import { type LookupInput, type LookupRecords, lookupQuery, type Pickable, when } from "./lookup";
+import { type Checks, excerpt, type LookupInput, type LookupRecords, type Quote, when } from "./lookup";
 
-type Row = {
-	kind: "decisions" | "words" | "cards";
-	id: string;
-	target: Pickable;
-	parts: string[];
-	line: string;
-};
-
-const labels = { decisions: "决定", words: "原话", cards: "卡片" };
+export type Row = { id: string; line: string } & (
+	| { kind: "words"; target: LookupRecords["words"][number] }
+	| {
+			kind: "decisions";
+			target: LookupRecords["decisions"][number]["versions"][number];
+			next?: LookupRecords["decisions"][number]["versions"][number];
+			withdrawal?: Quote | null;
+	  }
+	| { kind: "cards"; target: LookupRecords["cards"][number] }
+);
 const strengthLabels: Record<string, string> = {
 	chosen_by_user: "本人选择",
 	stated_on_its_own: "单独说过",
@@ -32,11 +33,7 @@ function samples(text: string, width: number) {
 	return parts;
 }
 
-function row(kind: Row["kind"], id: string, target: Pickable, fields: string[], parts: string[]): Row {
-	return { kind, id, target, parts, line: JSON.stringify([labels[kind], id, ...fields, ...parts]) };
-}
-
-function wordRows(records: LookupRecords): Row[] {
+function wordRows(records: LookupRecords, terms: string[]): Row[] {
 	// 浏览器和转录按发生时间归并。新消息到来时，先前的 W 编号不因来源顺序变化而整体移动。
 	const sorted = records.words
 		.map((w) => {
@@ -52,43 +49,69 @@ function wordRows(records: LookupRecords): Row[] {
 	return sorted.map(({ w }, i) => {
 		const fields = [when(w.at).slice(0, 10), w.task?.taskId ?? "无卡号"];
 		const id = `W${i + 1}`;
-		const rows: Row[] = [];
-		if (w.question) rows.push(row("words", id, w, [...fields, "当时的问题"], samples(w.question, 55)));
-		for (const option of w.options ?? [])
-			if (!w.selected?.includes(option)) rows.push(row("words", id, w, [...fields, "未选项"], samples(option, 35)));
+		const rows: string[] = [];
+		const add = (role: string, parts: string[]) => rows.push(JSON.stringify(["原话", id, ...fields, role, ...parts]));
+		if (w.question) add("当时的问题", samples(w.question, 55));
+		for (const option of w.options ?? []) if (!w.selected?.includes(option)) add("未选项", samples(option, 35));
 		const parts = samples(w.text, 96);
 		if (parts.length > 1) records.gaps.add("长原话按五处取样，字面关键词另查全文。");
-		rows.push(
-			row(
-				"words",
-				id,
-				w,
-				[...fields, w.selected?.length ? "本人所选及附言" : w.composed ? "含非键入片段" : "原文"],
-				parts,
-			),
-		);
+		if (
+			parts.length > 1 &&
+			terms.some((t) => w.text.toLowerCase().includes(t) && !parts.some((p) => p.toLowerCase().includes(t)))
+		) {
+			const hit = terms.find(
+				(t) => w.text.toLowerCase().includes(t) && !parts.some((p) => p.toLowerCase().includes(t)),
+			);
+			if (hit) parts.push(excerpt(w.text, [hit], 148).text);
+		}
+		if (w.selected?.length && w.composed) {
+			add("本人所选", w.selected);
+			add("含非键入附言，仅可引用所选项", parts);
+		} else add(w.selected?.length ? "本人所选及附言" : w.composed ? "含非键入片段" : "原文", parts);
 		// 同一原话的题干、备选项、作答和附言作为一个整体复查，分页和分组不得拆散。
 		return {
 			kind: "words",
 			id,
 			target: w,
-			parts: rows.flatMap((r) => r.parts),
-			line: rows.map((r) => r.line).join("\n"),
+			line: rows.join("\n"),
 		};
 	});
 }
 
-function* decisionRows(records: LookupRecords) {
+function* decisionRows(records: LookupRecords): Generator<Row> {
 	for (const d of [...records.decisions].sort((a, b) => a.id.localeCompare(b.id))) {
 		const current = d.versions.at(-1);
-		for (const v of d.versions) {
-			if (!v.content || !v.quotes.length) continue;
+		for (const [i, v] of d.versions.entries()) {
+			const withdrawal = v === current ? d.withdrawal : undefined;
+			if ((!v.content || !v.quotes.length) && !withdrawal) continue;
 			const status = v === current ? v.status : "已被取代";
 			const fields = [
 				d.withdrawal !== undefined ? (v === current ? "已撤回" : "已被取代，整条已撤回") : status,
 				strengthLabels[v.strength ?? ""] ?? "分量未知",
 			];
-			yield row("decisions", v.reference, v, fields, [v.content]);
+			const line = JSON.stringify([
+				"决定",
+				v.reference,
+				...fields,
+				"登记于" + when(v.at ?? null),
+				"登记内容",
+				v.content ?? "原登记受限",
+				...v.quotes.map((q) => [
+					q.composed ? "含非键入片段" : q.selected?.length ? "本人选择" : "原话证据",
+					when(q.at),
+					...samples(q.text, 132),
+				]),
+				...(withdrawal
+					? [
+							[
+								withdrawal.composed ? "撤回材料含非键入片段" : "撤回原话",
+								when(withdrawal.at),
+								...samples(withdrawal.text, 132),
+							],
+						]
+					: []),
+			]);
+			yield { kind: "decisions", id: v.reference, line, target: v, next: d.versions[i + 1], withdrawal };
 		}
 	}
 }
@@ -116,16 +139,38 @@ function pack(records: LookupRecords, entries: Row[]) {
 	return result;
 }
 
-function pages(records: LookupRecords) {
+function pages(records: LookupRecords, terms: string[]) {
 	const cards = [...records.cards].sort(
 		(a, b) => Number(b.selected) - Number(a.selected) || a.taskId.localeCompare(b.taskId),
 	);
-	const cardRows = cards.map((c, i) =>
-		row("cards", `C${i + 1}`, c, [c.selected ? "试用卡" : "同项目卡", c.taskId], [c.title]),
-	);
+	const cardRows = cards.map((c, i): Row => {
+		const id = `C${i + 1}`;
+		return {
+			kind: "cards",
+			id,
+			target: c,
+			line: JSON.stringify([
+				"卡片",
+				id,
+				c.selected ? "试用卡" : "同项目卡",
+				c.taskId,
+				c.title,
+				{
+					列: c.column,
+					更新: when(c.updated),
+					本机上线情况: c.release ?? "看不出",
+					简介: c.description,
+					最近进展: c.progress,
+					等待本人: c.waiting,
+					主会话: c.session,
+					结案: c.closure,
+				},
+			]),
+		};
+	});
 	// 原话从最早一条起独立分页，追加记录只改变末页。决定和同项目卡尽早查，合页时保留原话前缀。
 	const result = pack(records, [...decisionRows(records), ...cardRows]);
-	const words = pack(records, wordRows(records));
+	const words = pack(records, wordRows(records, terms));
 	const latest = words.pop();
 	const last = result.at(-1);
 	if (latest) {
@@ -190,57 +235,80 @@ async function safeGroups(
 	return groups;
 }
 
-/** 只准选本次、这一组内的同类记录。模型给的短句仅定位原文，不作答复正文。 */
-export async function pickLookup(
-	input: LookupInput,
-	records: LookupRecords,
-	safe: (text: string) => boolean,
-	containsQuotaStatusFragment: (text: string) => boolean,
-) {
-	if (!input.pick) return;
-	const { refs, asksProgress } = lookupQuery(input);
-	const onlyReferences =
-		!asksProgress &&
-		!input.priorQuestion &&
-		!input.text.replace(/D-[a-z0-9]{4}(?:@\d+)?|查询|查|和|与|[\s、，,。?？]/giu, "");
-	if (
-		onlyReferences &&
-		refs.length &&
-		refs.every((ref) =>
-			records.decisions.some(
-				(d) => d.id.toLowerCase() === ref || d.versions.some((v) => v.reference.toLowerCase() === ref),
-			),
-		)
-	)
-		return;
+/** 页面只用于本机筛查。一次模型请求只发送合并后仍然安全的目录。 */
+export async function catalogGroups(input: LookupInput, records: LookupRecords, checks: Checks) {
+	const groups: Row[][] = [];
 	const question = input.priorQuestion
 		? JSON.stringify({ 上次提问仅用于理解指代: input.priorQuestion, 本次问题: input.text })
 		: input.text;
+	const { catalog: safe } = checks;
 	if (!safe(question)) {
 		records.gaps.add("问题与上文无法安全转交，未按意思查找。");
-		return;
+		return groups;
 	}
 	const allowed = (body: string) =>
 		safe(body) && safe(body + question) && safe(`目录\n${body}\n问题\n${JSON.stringify(question)}`);
-	for (const page of pages(records)) {
-		for (const checked of await safeGroups(page, records, allowed, containsQuotaStatusFragment)) {
-			try {
-				const picked = await input.pick(catalog(checked), question);
-				for (const { kind, id, target, parts } of checked) {
-					const rank = picked[kind].indexOf(id);
-					if (rank < 0) continue;
-					const match = target.match ?? { score: 0, phrases: [] };
-					match.score = Math.max(match.score, 70 - Math.min(rank, 20));
-					for (const phrase of picked.phrases) {
-						if (phrase.trim() && parts.some((part) => part.includes(phrase)) && !match.phrases.includes(phrase))
-							match.phrases.push(phrase);
-					}
-					target.match = match;
-				}
-			} catch {
-				records.gaps.add("按意思查找未完成，已补查编号和字面关键词。");
-				return;
-			}
-		}
+	for (const page of pages(
+		records,
+		input.terms.map((t) => t.toLowerCase()),
+	)) {
+		groups.push(...(await safeGroups(page, records, allowed, checks.fragment)));
 	}
+	return groups;
+}
+
+export async function prepareCatalog(input: LookupInput, records: LookupRecords, checks: Checks) {
+	const makeQuestion = (rows: Row[]) =>
+		JSON.stringify({
+			本机日期: when(Date.now()).slice(0, 10),
+			范围: records.scope,
+			缺口: [...records.gaps],
+			试用卡依据:
+				rows.some((r) => r.kind === "cards" && r.target.selected) && rows.some((r) => r.id === input.reference)
+					? input.reference
+					: undefined,
+			上次提问仅用于理解指代: input.priorQuestion,
+			本次问题: input.text,
+		});
+	const groups = await catalogGroups(input, records, checks);
+	const score = (rows: Row[]) => {
+		let weight = 0;
+		for (const row of rows) {
+			if (
+				row.kind === "decisions" &&
+				input.text.toLowerCase().includes(row.id.split("@")[0]?.toLowerCase() ?? row.id)
+			)
+				weight += 100;
+			const line = row.line.toLowerCase();
+			if (input.terms.some((t) => line.includes(t.toLowerCase()))) weight++;
+		}
+		return weight;
+	};
+	// 仅在容量或组合过滤迫使取舍时按显式线索优先。保持正常单页的目录前缀稳定。
+	const rows: Row[] = [];
+	const max = 240000;
+	if (groups.reduce((n, g) => n + catalog(g).length + 1, 0) > max) {
+		const priority = (group: Row[]) => (group.some((row) => row.kind !== "words") ? 1 : 0);
+		groups.sort((a, b) => priority(b) - priority(a) || score(b) - score(a));
+	}
+	let size = 0;
+	for (const group of groups) {
+		const chunk = catalog(group);
+		const together = [...rows, ...group];
+		const next = catalog(together);
+		const q = makeQuestion(together);
+		if (
+			chunk.length + size > max ||
+			!checks.catalog(next) ||
+			!checks.catalog(next + q) ||
+			!checks.catalog(`目录\n${next}\n问题\n${JSON.stringify(q)}`)
+		) {
+			records.gaps.add("部分目录受篇幅或组合限制未提供，不能排除更早的记录。");
+			continue;
+		}
+		size += chunk.length + 1;
+		rows.push(...group);
+	}
+	const question = makeQuestion(rows);
+	return { rows, body: catalog(rows), question };
 }

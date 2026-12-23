@@ -1,0 +1,371 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as releases from "../../../src/chair/trial-release";
+import { readTrialWaiting } from "../../../src/chair/trial-waiting";
+import { readLookupFacts } from "../../../src/chief-of-staff/board-port";
+import { nativeItem } from "../../../src/cockpit/projection";
+import * as questions from "../../../src/cockpit/questions";
+import * as records from "../../../src/cockpit/records";
+import {
+	runtimeBoardDataSchema,
+	runtimeTaskSessionSummarySchema,
+	taskAskFileSchema,
+} from "../../../src/core/api-contract";
+import { cockpitEvidenceSchema } from "../../../src/core/cockpit-contract";
+import * as decisions from "../../../src/state/agent-raised-pending-user-decision-store";
+import * as workspace from "../../../src/state/workspace-state";
+import { createRecordsStorage, recordsPaths } from "../../../src/user-intent-records/records-storage";
+import * as utteranceIndex from "../../../src/user-intent-records/utterance-index";
+
+let root: string;
+const task = { instanceId: "studio", workspaceId: "print", taskId: "paper", taskCreatedAt: 100 };
+const nativeSessionId = "session-known";
+beforeEach(async () => {
+	root = await mkdtemp(join(tmpdir(), "trial-facts-"));
+	vi.stubEnv("HOME", root);
+	vi.stubEnv("USERPROFILE", root);
+	vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", join(root, "relations"));
+	vi.spyOn(workspace, "listWorkspaceIndexEntries").mockResolvedValue([
+		{ workspaceId: task.workspaceId, repoPath: root },
+	]);
+});
+afterEach(async () => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+	await rm(root, { recursive: true, force: true });
+});
+function fixture() {
+	const card = {
+		id: task.taskId,
+		title: "样张装订",
+		prompt: "仅作为原题面。",
+		taskDescription: "确认装订后的开合方式。",
+		agentId: "codex",
+		worktreeMode: "branch",
+		startInPlanMode: false,
+		baseRef: "main",
+		createdAt: task.taskCreatedAt,
+		updatedAt: 200,
+	};
+	const board = runtimeBoardDataSchema.parse({ columns: [{ id: "review", title: "审核", cards: [card] }] });
+	const session = runtimeTaskSessionSummarySchema.parse({
+		taskId: card.id,
+		agentId: card.agentId,
+		turnOwner: "user",
+		liveness: "live",
+		userTurnKind: "review",
+		workspacePath: root,
+		pid: null,
+		startedAt: 120,
+		updatedAt: 200,
+		lastOutputAt: null,
+		reviewReason: null,
+		exitCode: null,
+		latestTurnCheckpoint: null,
+		previousTurnCheckpoint: null,
+		runtimeSessionIncarnationId: randomUUID(),
+		agentNativeConversationSessionIdentity: {
+			nativeSessionId,
+			sourceAgentId: "codex",
+			transcriptPath: join(root, "history"),
+			observedAt: 125,
+		},
+		agentWorkProgressEntries: ["已整理图稿。", "吸收了一次基线 abcdef0，仍需确定封面。"].map((progressText, i) => ({
+			progressEntryId: String(i),
+			progressText,
+			outcome: "in_progress",
+			recordedAt: 130 + i,
+			updatedAt: 130 + i,
+			owningKanbanTaskConversationSessionId: card.id,
+			owningNativeConversationSessionId: nativeSessionId,
+			owningRuntimeSessionIncarnationId: null,
+			progressMutationFingerprint: "progress",
+		})),
+	});
+	vi.spyOn(workspace, "readRegisteredWorkspaceBoardAndSessionsReadOnly").mockResolvedValue({
+		kind: "projection",
+		commitId: null,
+		board,
+		sessions: { [card.id]: session },
+	});
+	const release = vi.spyOn(releases, "readTrialReleases").mockResolvedValue(new Map());
+	const pending = vi.spyOn(decisions, "readAgentRaisedPendingUserDecisions").mockResolvedValue([]);
+	const storage = createRecordsStorage(root);
+	const get = () =>
+		readLookupFacts(
+			storage,
+			task.instanceId,
+			{
+				inputId: randomUUID(),
+				instanceId: task.instanceId,
+				task,
+				text: "装订安排如何？",
+				terms: [],
+				cockpit: { status: "blocked" },
+			},
+			{ releases: releases.readTrialReleases, waiting: readTrialWaiting },
+		);
+	const selected = board.columns[0]?.cards[0];
+	if (!selected) throw new Error("缺少合成卡");
+	return { session, selected, release, pending, get };
+}
+
+it("只给同卡同代的简介和最近进展，发布状态只信专用读取器，审核列本身不算等用户", async () => {
+	const { get, session, release } = fixture();
+	const card = (await get()).cards[0];
+	expect(card).toMatchObject({
+		description: "确认装订后的开合方式。",
+		progress: "吸收了一次基线 abcdef0，仍需确定封面。",
+		release: "看不出",
+	});
+	expect(card?.waiting).toBeUndefined();
+	expect(JSON.stringify(card)).not.toMatch(/已整理图稿|原题面|session-known|history/);
+	expect(release).toHaveBeenCalledWith({ instanceId: task.instanceId, workspaceId: task.workspaceId }, [
+		{ taskId: task.taskId, taskCreatedAt: task.taskCreatedAt, workspacePath: root },
+	]);
+	release.mockResolvedValueOnce(new Map([[task.taskId, "进了公开主干没上线"]]));
+	expect((await get()).cards[0]?.release).toBe("进了公开主干没上线");
+	session.startedAt = task.taskCreatedAt - 1;
+	expect((await get()).cards[0]?.progress).toBeUndefined();
+	expect(release.mock.calls.at(-1)?.[1][0]?.workspacePath).toBeUndefined();
+});
+
+it("卡片与原话同时开始读取，原话读取失败不丢同代卡片", async () => {
+	const { get } = fixture();
+	let cardRead = false;
+	const board = vi.mocked(workspace.readRegisteredWorkspaceBoardAndSessionsReadOnly);
+	const snapshot = await board(root, task.workspaceId);
+	board.mockImplementationOnce(async () => {
+		cardRead = true;
+		return snapshot;
+	});
+	let parallel = false;
+	vi.spyOn(utteranceIndex, "loadUtteranceIndex").mockImplementationOnce(async () => {
+		await Promise.resolve();
+		parallel = cardRead;
+		throw new Error("模拟原话来源中断");
+	});
+	const result = await get();
+	expect(parallel).toBe(true);
+	expect(result.cards[0]?.taskId).toBe(task.taskId);
+	expect([...result.gaps].join(" ")).toContain("决定记录未读全");
+});
+
+it("含路径的说明与进展不传给模型，受限卡片按全文检查", async () => {
+	const { get, selected, session } = fixture();
+	selected.taskDescription = "附件 /private/example/test.pdf";
+	const last = session.agentWorkProgressEntries?.at(-1);
+	if (!last) throw Error("缺少进展");
+	last.progressText = "图稿在 /tmp/hidden.pdf";
+	const visible = (await get()).cards[0];
+	expect(visible?.title).toBe("样张装订");
+	expect(visible?.description).toBeUndefined();
+	expect(visible?.progress).toBeUndefined();
+	selected.taskDescription = "甲".repeat(500) + "rate limit exceeded";
+	expect((await get()).cards).toHaveLength(0);
+});
+
+function nativeQuestion(): decisions.PersistedAgentRaisedPendingUserDecision {
+	return {
+		workspaceId: task.workspaceId,
+		taskId: task.taskId,
+		nativeConversationSessionId: nativeSessionId,
+		agentId: "codex",
+		binding: { workspaceTaskId: task.taskId, taskCreatedAt: task.taskCreatedAt, conversationSessionId: task.taskId },
+		decisionId: "sample",
+		sessionTransport: "pty_terminal",
+		decisionKind: "ordinary_user_question",
+		questionMarkdown: "样张用哪种装订？",
+		options: [{ optionId: "a", label: "线装" }],
+		allowsFreeformAnswer: true,
+		askedAt: 180,
+		graceDeadlineAt: null,
+		reclaimedAt: null,
+		originRuntimeSessionIncarnationId: null,
+		originTurnSequence: 1,
+		sourceHarnessSignal: "sample",
+		status: "pending",
+		supersededByDecisionId: null,
+		answer: null,
+		answerDeliveryState: "not_answered",
+		answerDeliveryIdempotencyKey: "example",
+		lastAnswerDeliveryFailureReason: null,
+		createdAt: 180,
+		updatedAt: 180,
+		payloadSchemaVersion: 1,
+	};
+}
+
+it("待答题面须与当前会话和卡代相符，选项内的受限信息拦住整题", async () => {
+	const { get, pending, session } = fixture();
+	const item = nativeQuestion();
+	pending.mockResolvedValue([item]);
+	expect((await get()).cards[0]?.waiting).toContain(item.questionMarkdown);
+	pending.mockResolvedValue([{ ...item, nativeConversationSessionId: "older" }]);
+	expect((await get()).cards[0]?.waiting).toBeUndefined();
+	pending.mockResolvedValue([{ ...item, status: "answered" }]);
+	expect((await get()).cards[0]?.waiting).toBeUndefined();
+	pending.mockResolvedValue([{ ...item, options: [{ optionId: "other", label: "usage limit" }] }]);
+	expect((await get()).cards[0]?.waiting).toBeUndefined();
+	pending.mockResolvedValue([]);
+	session.userTurnKind = "plan_review";
+	expect((await get()).cards[0]?.waiting).toContain("审核计划");
+});
+
+it("干净空闲回收后只读展示原生待答，不把失败、不同原生身份或跨代标记当作证据", async () => {
+	const { get, session, pending } = fixture();
+	const generation = session.runtimeSessionIncarnationId;
+	if (!generation) throw Error("缺少合成会话代次");
+	session.liveness = "exited";
+	session.userTurnKind = "question";
+	session.agentSessionRuntimeReclamationOutcome = {
+		runtimeSessionIncarnationId: generation,
+		sessionTransport: "pty_terminal",
+		reclamationTrigger: "response_generation_grace_period_expired",
+		attemptedAt: 190,
+		completedAt: 195,
+		rootProcessExitConfirmed: true,
+		descendantProcessesExitConfirmed: true,
+		survivingDescendantPids: [],
+		usedForcefulEscalation: false,
+		releasedResources: [],
+		failureReason: null,
+		nextRetryAt: null,
+	};
+	const item = { ...nativeQuestion(), reclaimedAt: 190, originRuntimeSessionIncarnationId: generation };
+	pending.mockResolvedValue([item]);
+	expect((await get()).cards[0]?.waiting).toContain(item.questionMarkdown);
+	for (const changed of [
+		{ status: "answered" as const },
+		{ reclaimedAt: null },
+		{ nativeConversationSessionId: "old" },
+		{ originRuntimeSessionIncarnationId: randomUUID() },
+		{ binding: { workspaceTaskId: task.taskId, taskCreatedAt: 1, conversationSessionId: task.taskId } },
+	]) {
+		pending.mockResolvedValueOnce([{ ...item, ...changed }]);
+		expect((await get()).cards[0]?.waiting).toBeUndefined();
+	}
+	session.agentSessionRuntimeReclamationOutcome.failureReason = "未能确认退出";
+	expect((await get()).cards[0]?.waiting).toBeUndefined();
+});
+
+it("原生提问先于回合交接时仍可查，留中、已答和不同版本分别处理", async () => {
+	const { get, pending, session } = fixture();
+	const item = nativeQuestion();
+	session.turnOwner = "agent";
+	session.userTurnKind = null;
+	pending.mockResolvedValue([item]);
+	expect((await get()).cards[0]?.waiting).toContain(item.questionMarkdown);
+	const source = nativeItem(item, task.instanceId, Date.now());
+	const ref = {
+		itemId: source.itemId,
+		occurrenceId: source.occurrenceId,
+		kind: "hold",
+		requestId: randomUUID(),
+		channel: "cockpit",
+	};
+	const hold = cockpitEvidenceSchema.parse({
+		actor: { kind: "browser", sessionId: "browser", instanceId: task.instanceId },
+		question: item.questionMarkdown,
+		answers: [],
+		action: {
+			...ref,
+			expectedRevision: source.revision,
+			expectedHandlingVersion: source.handlingVersion,
+			revisitAt: Date.now() + 86400000,
+			timeZone: "UTC",
+		},
+		receipt: {
+			...ref,
+			revision: source.revision,
+			handlingVersion: "held",
+			recordId: randomUUID(),
+			recordedAt: Date.now(),
+			result: "recorded",
+			deliveryOutcome: "not_applicable",
+		},
+	});
+	vi.spyOn(records, "readHandlingRecords").mockReturnValue([hold]);
+	const held = (await get()).cards[0]?.waiting;
+	expect(held).toContain("留待稍后回答");
+	expect(held).toContain(item.questionMarkdown);
+	hold.receipt.revision = "old";
+	expect((await get()).cards[0]?.waiting).toContain("等待你回答");
+	session.turnOwner = "user";
+	session.userTurnKind = "question";
+	pending.mockResolvedValue([{ ...item, status: "answered" }]);
+	const active = (await get()).cards[0]?.waiting;
+	expect(active).toContain("等待你回答问题");
+	expect(active).not.toContain(item.questionMarkdown);
+	pending.mockResolvedValue([{ ...item, askedAt: task.taskCreatedAt - 1 }]);
+	expect((await get()).cards[0]?.waiting).toContain("具体内容未知");
+});
+
+it("同代结构化问题在被改问取代后不再当作等待", async () => {
+	const { get, session } = fixture();
+	session.turnOwner = "agent";
+	session.userTurnKind = null;
+	const owner = {
+		workspaceId: task.workspaceId,
+		taskId: task.taskId,
+		taskCreatedAt: task.taskCreatedAt,
+		sessionId: task.taskId,
+		nativeSessionId,
+		incarnationId: null,
+	};
+	const item = questions.questionItem(
+		{
+			owner,
+			file: taskAskFileSchema.parse({
+				requestId: "issue",
+				question: "封面需要覆膜吗？",
+				options: [{ optionId: "first", label: "需要" }],
+			}),
+			askedAt: 170,
+		},
+		task.instanceId,
+		200,
+	);
+	vi.spyOn(questions, "readQuestions").mockReturnValue([{ item, owner }]);
+	expect((await get()).cards[0]?.waiting).toContain("封面需要覆膜吗？");
+	item.historical = true;
+	expect((await get()).cards[0]?.waiting).toBeUndefined();
+});
+
+it("区分收录进度与不同会话缺口，不把来源路径、原始失败文本或任意标签带入答案", async () => {
+	const { get } = fixture();
+	const base = {
+		workspaceId: "print",
+		taskId: "sample",
+		reason: "/private/hidden",
+		agent: "codex",
+		needsRecheck: false,
+	};
+	await writeFile(
+		recordsPaths.utteranceCoverage(root),
+		JSON.stringify({
+			v: 1,
+			sessions: {
+				a: { ...base, status: "unreadable" },
+				b: { ...base, status: "not_caught_up", agent: "claude" },
+				c: { ...base, status: "delivery_registry_unreadable" },
+				d: { ...base, status: "collected", needsRecheck: true },
+				e: { ...base, status: "unsupported_agent", agent: "/tmp/unknown" },
+			},
+			lastRun: { caughtUp: false, sessionsNotCaughtUp: 1, finishedAt: "2025-07-01T00:00:00Z" },
+		}),
+	);
+	const result = await get();
+	const gaps = [...result.gaps].join(" ");
+	expect(gaps).toContain("Codex 任务会话（转录不可读）");
+	expect(gaps).toContain("Claude Code 任务会话（尚未处理完）");
+	expect(gaps).toContain("投递登记不可读");
+	expect(gaps).toContain("首条输入待复查");
+	expect(gaps).toContain("尚不支持收录");
+	expect(gaps).toContain("驾驶舱记录补读遇到阻塞");
+	expect(gaps).not.toMatch(/private|unknown|hidden/);
+	expect(result.scope).not.toContain("其他机器");
+});
