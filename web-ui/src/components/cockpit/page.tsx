@@ -1,12 +1,5 @@
 import * as Popover from "@radix-ui/react-popover";
-import type {
-	CockpitItem,
-	CockpitList,
-	CockpitRead,
-	CockpitReceipt,
-	CockpitRow,
-	CockpitTarget,
-} from "@runtime-contract";
+import type { CockpitList, CockpitRead, CockpitReceipt, CockpitRow } from "@runtime-contract";
 import {
 	ArrowLeft,
 	ChevronLeft,
@@ -32,9 +25,19 @@ import { useMedia } from "@/utils/react-use";
 import { CockpitActions, clearAnswerDrafts } from "./actions";
 import { Annotations } from "./annotations";
 import { ConversationDock, delivery } from "./conversation";
-import { Context, type Mark, Original } from "./evidence";
+import { cockpitClient } from "./entry";
+import { Context, localHref, type Mark, Original } from "./evidence";
+import { type DetailItem, type Located, peerProblem, type Target, useInbox } from "./inbox";
 import { QuestionOptions } from "./question";
-import { accessLost, type OnChange, readCockpit } from "./request";
+import {
+	accessLost,
+	confirmPendingPeerRequest,
+	lookupReceipt,
+	type OnChange,
+	pendingPeerRequests,
+	readCockpit,
+	usePendingPeerCount,
+} from "./request";
 
 const sections = {
 	pending: "等你决定",
@@ -60,13 +63,14 @@ const sources = {
 };
 const health = { ok: "可读", partial: "部分可读", uninitialized: "尚未初始化", unavailable: "暂不可读" };
 
-type Target = CockpitTarget & { conflictId?: string };
 function initialTarget(): Target | null {
 	const p = new URLSearchParams(location.search);
+	const owner = p.has("owner") ? p.get("owner") || "invalid" : undefined;
 	if (p.has("conflict"))
-		return { itemId: "", conflictId: p.get("conflict") ?? "", revision: p.get("rev") ?? undefined };
+		return { owner, itemId: "", conflictId: p.get("conflict") ?? "", revision: p.get("rev") ?? undefined };
 	return p.has("item")
 		? {
+				owner,
 				questionId: p.get("question") ?? undefined,
 				itemId: p.get("item") ?? "",
 				occurrenceId: p.get("occ") ?? undefined,
@@ -90,10 +94,10 @@ function EvidenceText({ text }: { text: string }) {
 		</span>
 	);
 }
-function detailsLink(row: CockpitRow, partId?: string) {
+function detailsLink(row: Located<CockpitRow>, partId?: string) {
 	const url = new URL(row.href, location.origin);
 	if (partId) url.searchParams.set("part", partId);
-	return location.pathname + url.search;
+	return localHref(url.href, row.owner);
 }
 function Delivery({ row }: { row: CockpitRow }) {
 	const text = delivery[row.deliveryOutcome];
@@ -113,6 +117,7 @@ function Delivery({ row }: { row: CockpitRow }) {
 function Detail({
 	paging,
 	onPartChange,
+	device,
 	item,
 	onChange,
 	readonly,
@@ -121,7 +126,8 @@ function Detail({
 	paging: ReactNode;
 	move: (href: string) => void;
 	onPartChange: (part: string) => void;
-	item: CockpitItem;
+	item: DetailItem;
+	device?: string;
 	onChange: OnChange;
 	readonly: boolean;
 }) {
@@ -151,8 +157,9 @@ function Detail({
 					<span className="rounded bg-status-blue/10 px-2 py-1 font-medium text-status-blue">
 						{item.waitingOn && item.section === "pending" ? `在等${item.waitingOn}` : sections[item.section]}
 					</span>
-					<span>
+					<span className={device ? "min-w-0 flex-1 truncate" : undefined} title={device}>
 						{[
+							device,
 							sources[item.source] === sections[item.section] ? null : sources[item.source],
 							item.workspaceId,
 							item.taskId,
@@ -173,7 +180,12 @@ function Detail({
 							<Button
 								size="sm"
 								onClick={() =>
-									move(`${location.pathname}?view=cockpit&item=${encodeURIComponent(item.itemId)}`)
+									move(
+										localHref(
+											`${location.pathname}?view=cockpit&item=${encodeURIComponent(item.itemId)}`,
+											item.owner,
+										),
+									)
 								}
 							>
 								查看当前版本
@@ -299,21 +311,122 @@ function Detail({
 		</article>
 	);
 }
-function RecentReceipts({ onChange }: { onChange: OnChange }) {
+// 提交和订阅可能同时断开。即使详情被卸载，核对入口也由页面保留。
+function PendingResults({
+	owner,
+	label,
+	online,
+	onChange,
+}: {
+	owner: string;
+	label: string;
+	online: boolean;
+	onChange: OnChange;
+}) {
+	const count = usePendingPeerCount(owner);
+	const [checked, setChecked] = useState<CockpitReceipt>();
+	const [checking, setChecking] = useState(false);
+	const [missed, setMissed] = useState(false);
+	const inFlight = useRef(false);
+	const check = useCallback(async () => {
+		if (inFlight.current) return;
+		inFlight.current = true;
+		setChecking(true);
+		setMissed(false);
+		let found = false;
+		try {
+			for (const { key, itemId, requestId } of pendingPeerRequests(owner)) {
+				try {
+					const receipt = await lookupReceipt(owner, itemId, requestId);
+					if (receipt) {
+						confirmPendingPeerRequest(key, receipt);
+						setChecked(receipt);
+						found = true;
+					} else setMissed(true);
+				} catch (e) {
+					if (accessLost(e)) {
+						onChange("accessLost");
+						break;
+					}
+					setMissed(true);
+				}
+			}
+		} finally {
+			inFlight.current = false;
+			setChecking(false);
+			if (found) onChange();
+		}
+	}, [owner, onChange]);
+	const last = useRef(online);
+	useEffect(() => {
+		if (online && !last.current) void check();
+		last.current = online;
+	}, [check, online]);
+	if (!count && !checked) return null;
+	return (
+		<div role="status" className="flex flex-wrap items-center gap-x-2 px-3 py-1">
+			<span className="truncate">
+				{label} ·{" "}
+				{count
+					? `${count} 项结果未知，请勿重发`
+					: checked?.result === "cancelled"
+						? "未受理，已取消"
+						: checked?.result === "superseded"
+							? "已由终端取代"
+							: `已核对回执 · ${(checked && delivery[checked.deliveryOutcome]) || "已记录"}`}
+			</span>
+			{count > 0 && checked && <span>部分已核对</span>}
+			{count > 0 && missed && (
+				<a className="shrink-0 underline" href={pendingPeerRequests(owner)[0]?.href}>
+					未查到，查看原事项
+				</a>
+			)}
+			{count ? (
+				<button
+					className="shrink-0 underline"
+					type="button"
+					disabled={!online || checking}
+					onClick={() => void check()}
+				>
+					{checking ? "核对中" : "核对处理结果"}
+				</button>
+			) : (
+				<button className="shrink-0 underline" type="button" onClick={() => setChecked(undefined)}>
+					知道了
+				</button>
+			)}
+		</div>
+	);
+}
+function RecentReceipts({ onChange, owner }: { onChange: OnChange; owner?: string }) {
 	const [records, setRecords] = useState<CockpitReceipt[]>([]);
+	const [unresolved, setUnresolved] = useState(false);
 	useEffect(() => {
 		let active = true;
-		void readCockpit((c) => c.listRecentHandlingRequests.mutate())
-			.then((r) => {
-				if (active && Array.isArray(r)) setRecords(r);
+		void readCockpit((c) => c.listRecentHandlingRequests.mutate(), false, owner)
+			.then(async (r) => {
+				if (!active || !Array.isArray(r)) return;
+				setRecords(r);
+				if (!owner) return;
+				for (const { key, itemId, requestId } of pendingPeerRequests(owner)) {
+					const receipt = await lookupReceipt(owner, itemId, requestId);
+					if (!active) return;
+					if (!receipt) {
+						setUnresolved(true);
+						continue;
+					}
+					confirmPendingPeerRequest(key, receipt);
+					setRecords((prev) => [receipt, ...prev.filter((value) => value.requestId !== requestId)]);
+				}
 			})
 			.catch((error) => {
 				if (active && accessLost(error)) onChange("accessLost");
+				else if (active) setUnresolved(true);
 			});
 		return () => {
 			active = false;
 		};
-	}, [onChange]);
+	}, [onChange, owner]);
 	const names = {
 		answer: "回答",
 		hold: "稍后再定",
@@ -328,11 +441,15 @@ function RecentReceipts({ onChange }: { onChange: OnChange }) {
 	return (
 		<details className="mt-3 border-t border-border py-3 text-sm">
 			<summary>近期操作回执</summary>
+			{unresolved && <p className="text-status-orange">部分结果未知，请稍后再核对，勿重发。</p>}
 			{records.map((r) => (
 				<a
 					key={r.recordId}
 					className="block py-2 hover:underline"
-					href={`?view=cockpit&item=${encodeURIComponent(r.itemId)}&occ=${encodeURIComponent(r.occurrenceId)}&rev=${encodeURIComponent(r.revision)}`}
+					href={localHref(
+						`?view=cockpit&item=${encodeURIComponent(r.itemId)}&occ=${encodeURIComponent(r.occurrenceId)}&rev=${encodeURIComponent(r.revision)}`,
+						owner,
+					)}
 				>
 					{new Date(r.recordedAt).toLocaleString()} · {names[r.kind]} ·{" "}
 					{r.result === "cancelled"
@@ -400,22 +517,24 @@ export function CockpitPage() {
 	}
 
 	const [request, setRequest] = useState<CockpitRead>({});
-	const [page, setPage] = useState<CockpitList | null>(null);
+	const [feedback, setFeedback] = useState("");
+	const conflict = useRef<Pick<DetailItem, "owner" | "itemId" | "revision"> | undefined>(undefined);
 	const [target, setTarget] = useState(initialTarget);
-	const [item, setItem] = useState<CockpitItem | null>(null);
+	// 只有从链接抵达才让列表定位。行内选中不改变取景，也不重启各端订阅。
+	const [anchor, setAnchor] = useState(initialTarget);
+	const [item, setItem] = useState<DetailItem | null>(null);
 	const [error, setError] = useState("");
 	const [showList, setShowList] = useState(false);
 	const [refresh, setRefresh] = useState(0);
 	const [change, setChange] = useState(0);
-	const [offline, setOffline] = useState(false);
-	const retry = useRef(1000);
-	const lastRefresh = useRef(0);
+
 	const lastOnPage = useRef(false);
 	const [busy, setBusy] = useState(true);
 	const [denied, setDenied] = useState(false);
 	const accessVersion = useRef(0);
-	const changed = useCallback<OnChange>((reason) => {
+	const changed = useCallback<OnChange>((reason, subject) => {
 		if (reason !== "accessLost") {
+			if (reason === "conflict") conflict.current = subject;
 			setChange((n) => n + 1);
 			return;
 		}
@@ -423,7 +542,7 @@ export function CockpitPage() {
 		accessVersion.current++;
 		clearAnswerDrafts();
 		setDenied(true);
-		setPage(null);
+
 		setItem(null);
 		setRestoreInputId(null);
 		setSourcesOpen(false);
@@ -431,51 +550,25 @@ export function CockpitPage() {
 		setBusy(false);
 	}, []);
 	useEffect(() => clearAnswerDrafts, []);
-	useEffect(() => {
-		if (denied || (!page?.generation && !offline) || busy) return;
-		const controller = new AbortController();
-		const { signal } = controller;
-		let timer: number | undefined;
-		const recover = () => {
-			if (!document.hidden && !signal.aborted) setRefresh((v) => v + 1);
-		};
-		if (offline) {
-			timer = window.setTimeout(recover, retry.current);
-			retry.current = Math.min(30000, retry.current * 2);
-		} else if (page) {
-			const subscribe = async () => {
-				try {
-					const generation = await readCockpit((client) =>
-						client.waitForChange.mutate(
-							{ generation: page.generation },
-							{ signal, context: { sendAsIndependentHttpRequest: true } },
-						),
-					);
-					if (!signal.aborted && !document.hidden && generation === page.generation) {
-						timer = window.setTimeout(() => void subscribe(), 1000);
-						return;
-					}
-					if (!signal.aborted && !document.hidden) timer = window.setTimeout(() => setChange((n) => n + 1), 160);
-				} catch (error) {
-					if (signal.aborted) return;
-					if (accessLost(error)) changed("accessLost");
-					else setOffline(true);
-				}
-			};
-			void subscribe();
-		}
-		document.addEventListener("visibilitychange", recover);
-		window.addEventListener("online", recover);
-		return () => {
-			controller.abort();
-			window.clearTimeout(timer);
-			document.removeEventListener("visibilitychange", recover);
-			window.removeEventListener("online", recover);
-		};
-	}, [page, offline, refresh, busy, changed, denied]);
+
+	const { page, slices, offline, waiting, lookupFailed, directoryReady } = useInbox(
+		request,
+		anchor,
+		refresh,
+		change,
+		denied,
+		changed,
+	);
+	const paired = slices.length > 1;
+	const label = (owner?: string) => (paired ? slices.find((s) => s.id === (owner ?? ""))?.label : undefined);
+	const projectLabel = (key: string) => {
+		const [first, second] = key.split("~");
+		return [label(second ? first : undefined), second ?? first].join(" · ");
+	};
 	useEffect(() => {
 		if (denied) return;
 		function sync() {
+			setAnchor(initialTarget());
 			setTarget(initialTarget());
 			setPart(new URLSearchParams(location.search).get("part"));
 			setOriginMessage(null);
@@ -484,85 +577,139 @@ export function CockpitPage() {
 		window.addEventListener("popstate", sync);
 		return () => window.removeEventListener("popstate", sync);
 	}, [denied]);
+
+	const [retryDetail, setRetryDetail] = useState(0);
+
+	const first = lastOnPage.current ? page?.rows.at(-1) : page?.rows[0];
+	const selected = target ?? first;
+	const selectedSource = slices.find((s) => s.id === (selected?.owner ?? ""));
+	const selectedFailure = selectedSource?.error;
+	const selectedPage = selectedSource?.page;
+	const selectedLabel = selectedSource?.label;
+	const unavailable = directoryReady && !selectedSource;
+	const loading = waiting || (!page && !offline);
 	useEffect(() => {
 		if (denied) return;
+		if (target?.owner && (selectedFailure || unavailable)) {
+			setItem(null);
+			setError(`${selectedLabel ?? target.owner.slice(0, 16)} · 所属设备暂不可用，请核对连接和权限。`);
+			setBusy(false);
+			return;
+		}
+		if (loading) return;
+		if (!selected) {
+			setItem(null);
+			setBusy(false);
+			return;
+		}
+		const owner = selected.owner;
+		if (owner && !selectedPage) return;
 		let current = true;
+		let retryTimer: number | undefined;
 		const access = accessVersion.current;
 		setBusy(true);
-		async function load() {
-			const manual = refresh !== lastRefresh.current;
-			const part = new URLSearchParams(location.search).get("part") ?? undefined;
+		const part = new URLSearchParams(location.search).get("part") ?? undefined;
+		async function load(row: Located<CockpitRow> | Target) {
 			const conflictId = target?.conflictId;
-			const next = await readCockpit(
-				(client) =>
-					client.listItems.mutate({
-						...request,
-						section: conflictId !== undefined ? "conflicts" : request.section,
-						around: target?.itemId && target.itemId.length <= 160 ? target.itemId : undefined,
-						refresh: manual,
-					}),
-				manual,
-			);
-			if (!current || access !== accessVersion.current) return;
-			const conflict =
-				conflictId !== undefined &&
-				/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,159}$/.test(conflictId) &&
-				(!target?.revision || target.revision.length <= 160) &&
-				(!part || part.length <= 160)
-					? await readCockpit((client) =>
-							client.getConflict.mutate({
-								conflictId,
-								revision: target?.revision,
-								partId: part,
-							}),
-						)
-					: null;
-			const selected = target ?? (lastOnPage.current ? next.rows.at(-1) : next.rows[0]);
+			const pending = conflict.current;
+			const resolving =
+				pending && pending.itemId === row.itemId && pending.owner === owner && pending.revision === row.revision;
 			const detail =
 				conflictId !== undefined
-					? conflict
-					: selected?.itemId &&
-							[selected.itemId, selected.occurrenceId, selected.revision, target?.questionId].every(
+					? /^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,159}$/.test(conflictId) &&
+						(!target?.revision || target.revision.length <= 160) &&
+						(!part || part.length <= 160)
+						? await readCockpit(
+								(c) =>
+									c.getConflict.mutate({
+										conflictId,
+										revision: resolving ? undefined : target?.revision,
+										partId: resolving ? undefined : part,
+									}),
+								false,
+								owner,
+							)
+						: null
+					: row.itemId &&
+							[row.itemId, row.occurrenceId, row.revision, target?.questionId].every(
 								(id) => id === undefined || (id.length > 0 && id.length <= 160),
 							)
-						? await readCockpit((client) =>
-								client.getItem.mutate({
-									itemId: selected.itemId,
-									questionId: target?.questionId,
-									occurrenceId: selected.occurrenceId,
-									revision: selected.revision,
-								}),
+						? await readCockpit(
+								(c) =>
+									c.getItem.mutate(
+										resolving
+											? { itemId: row.itemId }
+											: {
+													itemId: row.itemId,
+													questionId: target?.questionId,
+													occurrenceId: row.occurrenceId,
+													revision: row.revision,
+												},
+									),
+								false,
+								owner,
 							)
 						: null;
 			if (!current || access !== accessVersion.current) return;
+			if (resolving) {
+				conflict.current = undefined;
+				const replacement = detail?.related?.find((r) => r.relation === "改问为");
+				if (replacement) {
+					setFeedback("问题已更新，请核对新问题。");
+					setItem(null);
+					history.replaceState(history.state, "", localHref(replacement.href, owner));
+					setAnchor(initialTarget());
+					setTarget(initialTarget());
+					return;
+				}
+				setFeedback(
+					detail?.revision !== row.revision
+						? "问题已更新，请核对新问题。"
+						: detail?.section === "handled"
+							? "已在别处处理"
+							: "事项已变化，请核对最新版。",
+				);
+			}
 			lastOnPage.current = false;
-			lastRefresh.current = refresh;
-			setOffline(false);
-			retry.current = 1000;
-			if (!target?.revision && detail)
+			const located = detail ? { ...detail, owner } : null;
+			if (
+				located &&
+				target &&
+				((target.conflictId && !target.itemId) ||
+					(!request.filter && located.section !== (request.section ?? "pending")))
+			) {
+				// 进入新分区时改为定位当前事项，不能让之前点过的深链决定另一台的分区。
+				setAnchor({ owner, itemId: located.itemId, conflictId: located.conflictId });
+			}
+			if ((!target?.revision || resolving || (target.conflictId && !target.itemId)) && located) {
 				setTarget({
-					itemId: detail.itemId,
-					occurrenceId: detail.occurrenceId,
-					revision: detail.revision,
-					conflictId: detail.conflictId,
+					owner,
+					itemId: located.itemId,
+					occurrenceId: located.occurrenceId,
+					revision: located.revision,
+					conflictId: located.conflictId,
 				});
-			setPage(next);
-			setItem(detail);
-			setError(selected && !detail ? "原位置不可用，事项可能已经更新。" : "");
-			if ((!target || !target.revision) && detail)
-				history.replaceState(history.state, "", detailsLink(detail, part));
-			if (target && detail && !request.filter && detail.section !== next.section)
+				history.replaceState(history.state, "", detailsLink(located, part));
+			}
+			setItem(located);
+			setError(!detail ? "原位置不可用，事项可能已经更新。" : "");
+			if (target && detail && !request.filter && detail.section !== (request.section ?? "pending"))
 				setRequest({ section: detail.section, workspaceId: request.workspaceId });
 		}
-		void load()
+		void load(selected)
 			.catch((err) => {
-				if (current && access === accessVersion.current) {
-					if (accessLost(err)) {
-						changed("accessLost");
-						return;
-					}
-					setOffline(true);
-					setError("暂时无法读取驾驶舱，正在重新连接。");
+				if (!current || access !== accessVersion.current) return;
+				if (accessLost(err)) changed("accessLost");
+				else {
+					setItem(null);
+					retryTimer = window.setTimeout(() => {
+						if (!document.hidden) setRetryDetail((v) => v + 1);
+					}, 10000);
+					setError(
+						owner
+							? `${selectedLabel ?? owner} · ${peerProblem(err)}，暂时无法读取事项。`
+							: "暂时无法读取事项，请刷新。",
+					);
 				}
 			})
 			.finally(() => {
@@ -570,15 +717,37 @@ export function CockpitPage() {
 			});
 		return () => {
 			current = false;
+			window.clearTimeout(retryTimer);
 		};
-	}, [request, target, refresh, change, changed, denied]);
-	const move = (href: string) => {
+	}, [
+		retryDetail,
+		target,
+		unavailable,
+		selectedFailure,
+		selectedLabel,
+		selected,
+		selectedPage,
+		loading,
+		change,
+		denied,
+		offline,
+		request,
+		changed,
+	]);
+	const move = (href: string, onPage = false) => {
 		focusOnArrival.current = false;
 		setError("");
+		setFeedback("");
+		conflict.current = undefined;
 		setShowList(false);
 		setOriginMessage(null);
 		setItem(null);
 		history.replaceState(history.state, "", href);
+		if (!onPage) setAnchor(initialTarget());
+		else if (anchor) {
+			setAnchor(null);
+			if (page) setRequest({ ...request, section: page.section, offset: page.offset });
+		}
 		setPart(new URLSearchParams(location.search).get("part"));
 		setTarget(initialTarget());
 	};
@@ -595,22 +764,31 @@ export function CockpitPage() {
 		focusOnArrival.current = false;
 		if (!part || !document.getElementById(`part-${part}`)) detailPane.current?.focus({ preventScroll: true });
 	}, [originMessage, item, part, error, busy]);
-	const select = (r: CockpitRow) => move(detailsLink(r));
+	const select = (r: Located<CockpitRow>) => move(detailsLink(r), true);
 	function latest() {
 		if (!target) return;
 		const p = new URLSearchParams({ view: "cockpit" });
+		if (target.owner) p.set("owner", target.owner);
 		if (target.conflictId) p.set("conflict", target.conflictId);
 		else p.set("item", target.itemId);
 		move(`${location.pathname}?${p}`);
 	}
-	const conflictState = page?.sources?.find((s) => s.source === "已知矛盾")?.status;
+	const status = (name: string) => {
+		const matching = page?.sources.filter((s) => s.source === name || s.source === "项目目录") ?? [];
+		if (matching.some((s) => s.status === "unavailable" || s.status === "partial")) return "unavailable";
+		return (
+			matching.find((s) => s.source === name && s.status === "ok")?.status ??
+			matching.find((s) => s.source === name)?.status
+		);
+	};
+	const conflictState = status("已知矛盾");
 	const conflictEmpty =
 		conflictState === "ok"
 			? "暂无有依据的矛盾"
 			: conflictState === "uninitialized"
 				? "已知矛盾尚未接入"
 				: "已知矛盾暂不可读";
-	const status = (name: string) => page?.sources?.find((s) => s.source === name)?.status;
+
 	const emptySource =
 		page?.section === "decisions" && status("决定") === "unavailable"
 			? "决定暂不可读"
@@ -622,7 +800,7 @@ export function CockpitPage() {
 						? "材料生产方尚未接入，当前范围暂无部署核验记录"
 						: null;
 	const rows = page?.rows ?? [];
-	const index = rows.findIndex((r) => r.itemId === item?.itemId);
+	const index = rows.findIndex((r) => r.itemId === item?.itemId && r.owner === item?.owner);
 	const navigate = (delta: number) => {
 		const r = rows[index + delta];
 		if (r) select(r);
@@ -639,6 +817,10 @@ export function CockpitPage() {
 		setOriginMessage(null);
 		setPart(null);
 		history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
+		setFeedback("");
+		setError("");
+		conflict.current = undefined;
+		setAnchor(null);
 		setTarget(null);
 		setItem(null);
 		setRequest({
@@ -679,7 +861,7 @@ export function CockpitPage() {
 			key: "conflicts",
 			name: "已知矛盾",
 			icon: TriangleAlert,
-			count: page?.counts.conflicts || (conflictState === "unavailable" || conflictState === "partial" ? "—" : 0),
+			count: page ? sectionCount(page, "conflicts", request.workspaceId) : "—",
 		},
 	] as const;
 	const choose = (key: (typeof views)[number]["key"]) => {
@@ -713,7 +895,13 @@ export function CockpitPage() {
 			</button>
 		);
 	};
-	const total = page?.filter ? (page.filter === "delivery" ? filterCount : handbackCount) : page?.counts[page.section];
+	const total = page?.filter
+		? page.filter === "delivery"
+			? filterCount
+			: handbackCount
+		: page
+			? sectionCount(page, page.section, request.workspaceId)
+			: "—";
 	const paging = index >= 0 && page && !showList && (
 		<div className="flex items-center gap-1 whitespace-nowrap text-xs tabular-nums">
 			<Button
@@ -780,7 +968,12 @@ export function CockpitPage() {
 			className="min-h-11 min-w-11"
 			onClick={() => {
 				setMenu(false);
-				setRefresh((n) => n + 1);
+				void cockpitClient(true)
+					.then(() => setRefresh((n) => n + 1))
+					.catch((e) => {
+						if (accessLost(e)) changed("accessLost");
+						else setRefresh((n) => n + 1);
+					});
 			}}
 			icon={<RefreshCw size={16} className={busy ? "animate-spin" : ""} />}
 		/>
@@ -867,6 +1060,39 @@ export function CockpitPage() {
 			</header>
 			<TrialBar expanded={trialOpen} />
 			<div className="mx-auto flex min-h-0 w-full max-w-[1680px] flex-1 flex-col">
+				{feedback && (
+					<p role="status" className="px-3 py-1 text-sm text-status-orange">
+						{feedback}
+					</p>
+				)}
+				{lookupFailed && (
+					<p role="alert" className="px-3 py-1 text-sm text-status-orange">
+						配对设备清单暂不可读
+					</p>
+				)}
+				<div className="max-h-16 shrink-0 overflow-auto text-xs text-status-orange">
+					{slices
+						.filter((s) => s.id)
+						.map((s) => (
+							<PendingResults key={s.id} owner={s.id} label={s.label} online={!!s.page} onChange={changed} />
+						))}
+					{slices
+						.filter((s) => s.id && s.error)
+						.map((s) => {
+							let time = 0;
+							try {
+								time = Number(localStorage.getItem(`cockpit.lastRead.${s.id}`));
+							} catch {
+								/* 未能保留时间。 */
+							}
+							return (
+								<p role="alert" key={s.id} className="px-3 py-1 [overflow-wrap:anywhere]">
+									{s.label} · {s.error} ·{" "}
+									{time ? `上次读取 ${new Date(time).toLocaleString()}` : "尚无成功读取时间"}
+								</p>
+							);
+						})}
+				</div>
 				{offline && (
 					<p role="alert" className="p-2 text-sm text-status-orange">
 						连接中断，待重新核对
@@ -884,7 +1110,7 @@ export function CockpitPage() {
 						>
 							<div className="flex items-center justify-between gap-2 px-3 py-2">
 								<strong>收件箱</strong>
-								{page && page.projects?.length > 1 && (
+								{page && (page.projects?.length > 1 || request.workspaceId) && (
 									<select
 										aria-label="项目"
 										className="min-w-0 max-w-36 rounded bg-surface-2 p-2 text-sm"
@@ -897,15 +1123,16 @@ export function CockpitPage() {
 												filter: page.filter,
 												workspaceId: event.target.value || undefined,
 											});
+											setAnchor(null);
 											setTarget(null);
 											setItem(null);
 											history.replaceState(history.state, "", `${location.pathname}?view=cockpit`);
 										}}
 									>
-										<option value="">所有本机项目</option>
+										<option value="">{paired ? "所有项目" : "所有本机项目"}</option>
 										{page.projects.map((p) => (
 											<option key={p} value={p}>
-												{p}
+												{paired ? projectLabel(p) : p}
 											</option>
 										))}
 									</select>
@@ -939,19 +1166,24 @@ export function CockpitPage() {
 											rows.map((r) => (
 												<button
 													type="button"
-													key={r.itemId}
-													aria-current={r.itemId === item?.itemId}
+													key={JSON.stringify([r.owner, r.itemId])}
+													aria-current={r.itemId === item?.itemId && r.owner === item?.owner}
 													onClick={() => select(r)}
 													className={cn(
 														"flex w-full flex-col items-start gap-1 rounded-md border-l-2 px-3 py-3 text-left text-sm [overflow-wrap:anywhere]",
-														r.itemId === item?.itemId
+														r.itemId === item?.itemId && r.owner === item?.owner
 															? "border-accent bg-accent/10"
 															: "border-transparent hover:bg-surface-2",
 													)}
 												>
 													<span className="line-clamp-2">{r.headline}</span>
-													<span className="text-xs text-text-secondary">
-														{[r.workspaceId, sources[r.source]].filter(Boolean).join(" · ")}
+													<span
+														className={cn("text-xs text-text-secondary", paired && "max-w-full truncate")}
+														title={label(r.owner)}
+													>
+														{[label(r.owner), r.workspaceId, sources[r.source]]
+															.filter(Boolean)
+															.join(" · ")}
 														{r.revisitAt ? ` · ${new Date(r.revisitAt).toLocaleString()} 再看` : ""}
 													</span>
 													<Delivery row={r} />
@@ -992,7 +1224,7 @@ export function CockpitPage() {
 							aria-hidden={modal || undefined}
 							tabIndex={-1}
 							className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto focus:outline-none"
-							key={item?.href}
+							key={JSON.stringify([item?.owner, item?.href])}
 						>
 							{originMessage && (
 								<Button
@@ -1006,9 +1238,12 @@ export function CockpitPage() {
 							{error && !item ? (
 								<div className="p-6 text-sm" role="alert">
 									{error}{" "}
-									{!offline && (target?.revision || target?.occurrenceId || target?.conflictId) && (
-										<Button onClick={latest}>查看当前版本</Button>
-									)}{" "}
+									{!offline &&
+										!selectedFailure &&
+										!unavailable &&
+										(target?.revision || target?.occurrenceId || target?.conflictId) && (
+											<Button onClick={latest}>查看当前版本</Button>
+										)}{" "}
 									<Button
 										onClick={() => {
 											openSection("pending");
@@ -1021,11 +1256,13 @@ export function CockpitPage() {
 							) : item ? (
 								<>
 									<Detail
+										key={JSON.stringify([item.owner, item.itemId, item.occurrenceId, item.revision])}
+										device={label(item.owner)}
 										paging={paging}
 										onPartChange={setPart}
 										item={item}
 										move={move}
-										readonly={offline || !!error}
+										readonly={(!item.owner && offline) || !!error}
 										onChange={changed}
 									/>
 								</>
@@ -1062,8 +1299,8 @@ export function CockpitPage() {
 						open={chatOpen}
 						close={closeChat}
 						restoreInputId={restoreInputId}
-						selected={error || (showList && mobile) ? null : item}
-						generation={page ? JSON.stringify([page.generation, lastRefresh.current]) : ""}
+						selected={item?.owner || error || (showList && mobile) ? null : item}
+						generation={page ? JSON.stringify([page.generation, refresh]) : ""}
 						online={!!page && !offline}
 						openDetail={openDetail}
 						changed={changed}
@@ -1073,22 +1310,32 @@ export function CockpitPage() {
 			<Dialog open={sourcesOpen} onOpenChange={setSourcesOpen} contentAriaDescribedBy={undefined}>
 				<DialogHeader title="数据来源" />
 				<DialogBody>
-					{page?.sources.map((s) => (
-						<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
-							{s.workspaceId} {s.source} · {health[s.status]}{" "}
-							{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
-						</p>
+					{slices.map((source) => (
+						<section key={source.id}>
+							{paired && <h3 className="mt-2 font-semibold">{source.label}</h3>}
+							{source.page?.sources.map((s) => (
+								<p className="py-2 text-sm" key={JSON.stringify([s.workspaceId, s.source])}>
+									{s.workspaceId} {s.source} · {health[s.status]}{" "}
+									{s.observedAt ? new Date(s.observedAt).toLocaleTimeString() : ""}
+								</p>
+							))}
+							{source.page && (
+								<>
+									<RecentReceipts owner={source.id || undefined} onChange={changed} />
+									<Annotations
+										owner={source.id || undefined}
+										move={(href) => {
+											setSourcesOpen(false);
+											setRequest({});
+											move(href);
+										}}
+										onChange={changed}
+										projects={source.page.projects ?? []}
+									/>
+								</>
+							)}
+						</section>
 					))}
-					<RecentReceipts onChange={changed} />
-					<Annotations
-						move={(href) => {
-							setSourcesOpen(false);
-							setRequest({});
-							move(href);
-						}}
-						onChange={changed}
-						projects={page?.projects ?? []}
-					/>
 				</DialogBody>
 			</Dialog>
 		</div>

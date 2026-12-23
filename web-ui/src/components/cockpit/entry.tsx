@@ -9,7 +9,49 @@ import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
 export class SessionExpired extends Error {}
 
-export async function cockpitClient(renew = false) {
+type Client = ReturnType<typeof getRuntimeTrpcClient>["cockpit"];
+type Request = Parameters<Client["forward"]["mutate"]>[0]["request"];
+export class PeerError extends Error {
+	constructor(readonly reason: string) {
+		super(reason);
+	}
+	get data() {
+		return {
+			code: this.reason === "conflict" ? "CONFLICT" : this.reason === "bad_input" ? "BAD_REQUEST" : undefined,
+		};
+	}
+}
+
+function remote(client: Client, owner: string) {
+	function method<K extends Request["name"]>(name: K) {
+		// 运行时根据 name 在两端选用与本机过程相同的校验器。
+		return {
+			mutate: async (input: unknown = null, options?: { signal?: AbortSignal }) => {
+				const result = await client.forward.mutate(
+					{ owner, request: { name, input } as Request },
+					{ signal: options?.signal, context: { sendAsIndependentHttpRequest: true } },
+				);
+				if (result.status !== "ok") throw new PeerError(result.status);
+				return result.data;
+			},
+		} as Client[K];
+	}
+	return {
+		listItems: method("listItems"),
+		waitForChange: method("waitForChange"),
+		getItem: method("getItem"),
+		getConflict: method("getConflict"),
+		getEvidence: method("getEvidence"),
+		getHandlingResult: method("getHandlingResult"),
+		handleItem: method("handleItem"),
+		saveDraft: method("saveDraft"),
+		getInboxBadgeSummary: method("getInboxBadgeSummary"),
+		listRecentHandlingRequests: method("listRecentHandlingRequests"),
+		listAnnotations: method("listAnnotations"),
+	};
+}
+
+export async function cockpitClient(renew = false, owner?: string) {
 	if (renew) {
 		const status = await fetch("/api/passcode/status", { credentials: "same-origin", cache: "no-store" });
 		if (status.status === 401 || status.status === 403) throw new SessionExpired();
@@ -17,19 +59,63 @@ export async function cockpitClient(renew = false) {
 		if ((await status.json())?.authenticated !== true) throw new SessionExpired();
 	}
 	if (renew || !readNonce()) await issueNonce();
-	return getRuntimeTrpcClient(null).cockpit;
+	const client = getRuntimeTrpcClient(null).cockpit;
+	return owner ? remote(client, owner) : client;
+}
+export async function devices() {
+	await cockpitClient();
+	try {
+		return await readDevices();
+	} catch {
+		// 目录同样绑定本机浏览器会话。仅重取一次，不重放处理请求。
+		await cockpitClient(true);
+		return readDevices();
+	}
+}
+async function readDevices() {
+	const data = await getRuntimeTrpcClient(null).cockpit.devices.mutate(undefined, {
+		context: { sendAsIndependentHttpRequest: true },
+	});
+	return data?.peers ? data : { local: "本机", peers: [] };
 }
 
 export function CockpitEntry({ compact = false }: { compact?: boolean }) {
 	const [count, setCount] = useState<string>("");
 	useEffect(() => {
 		let active = true;
+		let revision = 0;
 		async function refresh() {
+			const current = ++revision;
 			try {
 				const { counts, complete } = await (await cockpitClient()).getInboxBadgeSummary.mutate();
-				if (active) setCount(complete ? String(counts.pending) : counts.pending ? `≥${counts.pending}` : "…");
+				let sum = counts.pending;
+				let partial = !complete;
+				const show = () => {
+					if (active && current === revision) setCount(partial || waiting ? (sum ? `≥${sum}` : "…") : String(sum));
+				};
+				let waiting = 0;
+				show();
+				const { peers } = await devices().catch(() => {
+					partial = true;
+					return { peers: [] };
+				});
+				waiting = peers.length;
+				show();
+				await Promise.all(
+					peers.map(async (p) => {
+						try {
+							const summary = await (await cockpitClient(false, p.id)).getInboxBadgeSummary.mutate();
+							sum += summary.counts.pending;
+							partial ||= !summary.complete;
+						} catch {
+							partial = true;
+						}
+						waiting--;
+						show();
+					}),
+				);
 			} catch {
-				if (active) setCount("");
+				if (active && current === revision) setCount("");
 			}
 		}
 		void refresh();

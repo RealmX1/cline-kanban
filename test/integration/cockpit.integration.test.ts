@@ -49,7 +49,7 @@ import {
 	recordAgentRaisedPendingUserDecision,
 } from "../../src/state/agent-raised-pending-user-decision-store";
 import { getWorkspaceDirectoryPath, saveWorkspaceState } from "../../src/state/workspace-state";
-import { runtimeAppRouter } from "../../src/trpc/app-router";
+import { type RuntimeTrpcContext, runtimeAppRouter } from "../../src/trpc/app-router";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
 import { browser } from "./cockpit-browser-fixture";
 import { type RegisterIsolatedWorkspace, withIsolatedWorkspaceHome } from "./isolated-workspace-home-fixture";
@@ -299,14 +299,105 @@ describe.sequential("驾驶舱处理与本人证据", () => {
 			{ requestedWorkspaceId: "book" },
 			{ hasVerifiedBrowserUiSessionCookie: false },
 			{ authenticatedViaInternalCliTokenOnly: true },
+			{
+				kanbanRequestOriginActorEvidence: {
+					...context.kanbanRequestOriginActorEvidence,
+					decodedCliActorClaimsRequestHeader: {
+						cliActorClaimsRequestHeaderStatus: "present" as const,
+						claims: {
+							claimedEnvironmentVariableValuesByName: { KANBAN_TASK_ID: "fixture" },
+							invokingProcessWorkingDirectory: null,
+							invokingKanbanCliCodeVersion: "test",
+						},
+					},
+				},
+			} satisfies Partial<RuntimeTrpcContext>,
 			{ webUiPageLoadRequestOriginNonceBrowserSessionBound: false },
 		]) {
 			const caller = runtimeAppRouter.createCaller({ ...context, ...patch }).cockpit;
 			await expect(caller.listItems({})).rejects.toMatchObject({ code: "FORBIDDEN" });
+			await expect(
+				caller.forward({ owner: "aaaaaaaaaaaa", request: { name: "listItems", input: {} } }),
+			).rejects.toMatchObject({ code: "FORBIDDEN" });
 		}
 		expect(cockpitHandleSchema.safeParse([{ kind: "answer" }]).success).toBe(false);
+		await expect(client.serve({ name: "listItems", input: {} })).rejects.toMatchObject({ code: "FORBIDDEN" });
 		service.dispose();
 	});
+	it("所属端独立拒绝缺少本人证明、来源不符、降权和项目转发", async () =>
+		withIsolatedWorkspaceHome(async () => {
+			const service = createCockpitService(async () => ({ items: [], sources: [] }));
+			const { context } = browser(service);
+			const peer = {
+				grantId: "test",
+				permissionLevel: "act_as_user",
+				accessorDisplayName: "展厅",
+				accessorPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+			} as const;
+			const origin = {
+				originPersistentKanbanInstanceId: peer.accessorPersistentKanbanInstanceId,
+				originKanbanInstanceDisplayName: "展厅",
+				peerKanbanInstanceAccessGrantId: peer.grantId,
+				actorAsResolvedByOriginKanbanInstance: {
+					kanbanActorKind:
+						"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+				},
+			};
+			const evidence = { ...context.kanbanRequestOriginActorEvidence, peerKanbanInstanceRequestOrigin: origin };
+			const base = {
+				...context,
+				peerKanbanInstanceAccessorPrincipal: peer,
+				peerCockpitBrowserSession: "a".repeat(64),
+				kanbanRequestOriginActorEvidence: evidence,
+			};
+			const list = vi.spyOn(service, "listItems");
+			try {
+				const patches: Partial<RuntimeTrpcContext>[] = [
+					{ peerCockpitBrowserSession: undefined },
+					{ peerCockpitBrowserSession: "invalid" },
+					{ requestedWorkspaceId: "books" },
+					{ peerKanbanInstanceAccessorPrincipal: { ...peer, permissionLevel: "operate" } },
+					{ kanbanRequestOriginActorEvidence: context.kanbanRequestOriginActorEvidence },
+					...[
+						{ originPersistentKanbanInstanceId: "other" },
+						{ peerKanbanInstanceAccessGrantId: "other" },
+						{ actorAsResolvedByOriginKanbanInstance: { kanbanActorKind: "kanban_board_card_work_unit" } },
+					].map((p) => ({
+						kanbanRequestOriginActorEvidence: {
+							...evidence,
+							peerKanbanInstanceRequestOrigin: { ...origin, ...p },
+						},
+					})),
+				];
+				for (const patch of patches) {
+					const caller = runtimeAppRouter.createCaller({ ...base, ...patch }).cockpit;
+					await expect(caller.serve({ name: "listItems", input: {} })).rejects.toMatchObject({
+						code: "FORBIDDEN",
+					});
+				}
+				expect(list).not.toHaveBeenCalled();
+				const valid = runtimeAppRouter.createCaller(base).cockpit;
+				await expect(
+					valid.serve({
+						name: "handleItem",
+						input: {
+							channel: "conversation",
+							requestId: randomUUID(),
+							kind: "resume",
+							itemId: "sample",
+							occurrenceId: "one",
+							expectedHandlingVersion: "v1",
+							expectedRevision: "r1",
+						},
+					}),
+				).rejects.toMatchObject({ code: "BAD_REQUEST" });
+				// 请求期间 grant 已不存在，不能返回结果。
+				await expect(valid.serve({ name: "listItems", input: {} })).rejects.toMatchObject({ code: "FORBIDDEN" });
+				expect(list).toHaveBeenCalledOnce();
+			} finally {
+				service.dispose();
+			}
+		}));
 	it("两端并发评论和留中、到期、刷新、重试与原生整组提交共用同一份证据", async () =>
 		withIsolatedWorkspaceHome(async (register) => {
 			const { workspaceId, service, countDeliveries } = await setupQuestion(register);

@@ -601,6 +601,7 @@ export async function collectCockpitRecord(
 				...(action.kind === "answer" ? { answerPrompt: evidence.question } : {}),
 				...(commentTarget ? { commentTarget } : {}),
 				instanceId: actor.instanceId,
+				openedFromInstanceId: actor.openedFromInstanceId,
 				recordId,
 				browserSessionId: actor.sessionId,
 				recordedAt: receipt.recordedAt,

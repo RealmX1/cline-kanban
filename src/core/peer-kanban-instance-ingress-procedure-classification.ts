@@ -39,6 +39,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH = "peerInstan
 
 // 由已配对的转发服务在核实浏览器会话后生成。旧版的通用行动者转述本身不证明通过此检查。
 export const PEER_HANDOVER_BROWSER_HEADER = "x-kanban-peer-handover-verified-browser";
+export const PEER_COCKPIT_BROWSER_HEADER = "x-kanban-peer-cockpit-verified-browser";
 export const PEER_PUBLIC_MAIN_BROWSER_HEADER = "x-kanban-peer-public-main-verified-browser";
 
 // 协议号与本实例不一致的来访实例仍可调用的 procedure：握手（用来发现不兼容）与项目目录（界面据此列出并标注）。
@@ -48,6 +49,8 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_P
 export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	Record<string, PeerKanbanInstanceIngressProcedureClassification>
 > = {
+	// 驾驶舱含本人原话，读写都须最高权限和专用浏览器证明。
+	"cockpit.serve": { minimumPermissionLevel: "act_as_user", scope: "instance" },
 	// ── 实例级只读：握手与目录扇出 ──────────────────────────────────────────────
 	[PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH]: read("instance"),
 	"projects.list": read("instance"),

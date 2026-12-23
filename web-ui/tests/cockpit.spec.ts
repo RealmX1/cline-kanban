@@ -701,3 +701,127 @@ test("给未选择的选项写评论，不当答案；输入标注只退回问�
 		{ kind: "returnQuestion", text: "没有单价信息，暂时无法判断。", decisionQuestionId: "book" },
 	]);
 });
+
+for (const outcome of ["offline", "conflict"] as const) {
+	test(`同号事项所属端隔离与${outcome === "offline" ? "整端断线后核对" : "异地已处理"}`, async ({ page }) => {
+		const calls = await isolated(page);
+		const owner = "illustration";
+		const headline = "样张装订方式？";
+		const remote = {
+			...item,
+			headline,
+			questionId: "paper",
+			comments: [],
+			capabilities: ["answer"],
+			orderedQuestions: [
+				{
+					decisionQuestionId: "paper",
+					questionMarkdown: headline,
+					selectionMode: "single",
+					allowsFreeformAnswer: true,
+					options: [],
+				},
+			],
+		};
+		let directories = 0,
+			lists = 0,
+			submits = 0,
+			checks = 0;
+		let offline = false,
+			handled = false;
+		let sent: string | undefined;
+		await page.route("**/api/trpc/cockpit.devices**", async (route) => {
+			if (!directories++) {
+				await route.fulfill({ status: 403, json: { error: "expired" } });
+				return;
+			}
+			await route.fulfill({ json: { result: { data: { local: "画室", peers: [{ id: owner, label: "印厂" }] } } } });
+		});
+		await page.route("**/api/trpc/cockpit.forward**", async (route) => {
+			const { request, owner: id } = route.request().postDataJSON();
+			expect(id).toBe(owner);
+			const reply = (data: unknown, status = "ok") =>
+				route.fulfill({ json: { result: { data: { status, data } } } });
+			if (offline) return reply(null, "offline");
+			switch (request.name) {
+				case "listItems":
+					lists++;
+					return reply({
+						rows: [handled ? { ...remote, section: "handled" } : remote],
+						projects: ["studio"],
+						section: handled ? "handled" : "pending",
+						offset: 0,
+						nextOffset: null,
+						counts: {
+							pending: 1,
+							held: 0,
+							notice: 0,
+							handled: 0,
+							review: 0,
+							decisions: 0,
+							materials: 0,
+							conflicts: 0,
+						},
+						generation: "first",
+						complete: true,
+						sources: [],
+						version: "initial",
+					});
+				case "waitForChange":
+					return;
+				case "getItem":
+					return reply(handled ? { ...remote, section: "handled", capabilities: [] } : remote);
+				case "handleItem":
+					submits++;
+					sent = request.input.requestId;
+					if (outcome === "offline") offline = true;
+					else handled = true;
+					return reply(null, handled ? "conflict" : "unknown");
+				case "getHandlingResult":
+					checks++;
+					expect(request.input.requestId).toBe(sent);
+					if (checks === 1) return reply(null);
+					return reply({
+						requestId: sent,
+						itemId: item.itemId,
+						kind: "answer",
+						result: "recorded",
+						deliveryOutcome: "delivered",
+					});
+				default:
+					return reply(true);
+			}
+		});
+		await page.goto(outcome === "conflict" ? item.href : "/?view=cockpit");
+		const local = page.getByRole("button", { name: /这本画册/ });
+		const peer = page.getByRole("button", { name: /样张装订/ });
+		await expect(peer).toBeVisible();
+		const before = lists;
+		await peer.click();
+		await expect(page.getByRole("heading", { name: headline })).toBeVisible();
+		if (outcome === "offline") expect(lists).toBe(before);
+		expect(directories).toBeGreaterThan(1);
+		await page.locator("article textarea").first().fill("锁线");
+		await page.getByRole("button", { name: "提交回答" }).click();
+		if (outcome === "offline") {
+			await expect(page.getByText(/提交结果未知/)).toBeVisible();
+			await page.getByRole("button", { name: "刷新", exact: true }).click();
+			await expect(page.getByText(/印厂.*连接中断/)).toBeVisible();
+			await expect(page.getByText(/印厂.*结果未知/)).toBeVisible();
+			await local.click();
+			await expect(page.getByRole("heading", { name: item.headline })).toBeVisible();
+			offline = false;
+			await page.evaluate(() => window.dispatchEvent(new Event("online")));
+			await expect(page.getByText(/未查到，查看原事项/)).toBeVisible();
+			await page.getByRole("button", { name: "核对处理结果" }).click();
+			await expect(page.getByText(/已核对回执/)).toBeVisible();
+			expect(checks).toBe(2);
+		} else {
+			await expect(page.getByText("已在别处处理")).toBeVisible();
+			await expect(page.getByRole("button", { name: /已处理/ }).first()).toHaveAttribute("aria-expanded", "true");
+			await expect(peer).toBeVisible();
+		}
+		expect(submits).toBe(1);
+		expect(calls).not.toContain("cockpit.handleItem");
+	});
+}

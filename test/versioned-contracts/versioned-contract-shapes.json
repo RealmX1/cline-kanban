@@ -39,8 +39,8 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "34bf27d6bf68c5362b3e4daa13e8de480d69a018c92d8eb8dc3d38a43945a097",
-		"compatibleChangeReason": "话题握手能力 supportsTaskTopics 是可选字段。旧端忽略新增字段，新端仅在对端明确声明能力且已有双向参与授权时调用独立话题接口。既有读写协议保持兼容。"
+		"shapeSha256": "6fbb313855a72c3763eae65b7233b880746d072d8c11856271ee329d86aee8a6",
+		"compatibleChangeReason": "握手仅新增可选 supportsCockpit，旧端忽略，新端遇到缺位不发请求。既有看板入口继续使用原协议。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
@@ -118,7 +118,8 @@
 	},
 	"src/state/agent-raised-pending-user-decision-store.ts#AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION": {
 		"version": 4,
-		"shapeSha256": "dd186bf7abebff756b3f86581fbe32f979243f4a05b7c6c00d1bbc7af7f388df"
+		"shapeSha256": "d73c9b82861d32d6d96c6c753396b3f0cf4602765050fa9250e34ea8db4e6375",
+		"compatibleChangeReason": "本人证据可选记录打开设备，旧读取器忽略该字段。所属、原生答案、请求去重和投递判据均未变化。"
 	},
 	"src/state/agent-session-idle-compaction-store.ts#AGENT_SESSION_IDLE_COMPACTION_STORE_SCHEMA_VERSION": {
 		"version": 1,
@@ -150,14 +151,13 @@
 		"compatibleChangeReason": "新增可选字段 establishedProgressInThisIncarnation，旧版读取时忽略、重写时省略，新版缺省按无可信进展处理，接管会话不会自动重启。"
 	},
 	"src/user-intent-records/browser-records.ts#BROWSER_UTTERANCE_SCHEMA_VERSION": {
-		"version": 3,
-		"shapeSha256": "8f748740566a6204fda1f09cffd73ccdf587a146934544a38d6355600e9fff75",
-		"compatibleChangeReason": "第三版发布前补齐可选的组题面、选项号和评论定位，兼容读取第二版。同号回放只比对早期实际保留的字段。"
+		"version": 4,
+		"shapeSha256": "194d2c29a33a9dddc3dd45da4860ec93a9e835c4e0fa8b2c8c8cff51521c13aa"
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "325fe95f87e296f67e88033c7d98fbfbc7b27250bbffee98f464d07e202b4f7e",
-		"compatibleChangeReason": "决定可选记操作和来源。首启前重签沿用登记记录增加可选出处，旧读取器会把版本不符标为待核实，不能用它解除旧版拦截。"
+		"shapeSha256": "ec8b7ba1ad3c8ad5b6dda498f5c4dd93ac623269f6495b4687278e41e909d23d",
+		"compatibleChangeReason": "原话投影可选标明打开设备，旧投影可省略，原有设备和去重键不变。浏览器追加记录使用独立版本，按原规则从本人证据补读。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 1,

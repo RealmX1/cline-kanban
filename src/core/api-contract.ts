@@ -7990,7 +7990,7 @@ export interface CockpitService {
 	getEvidence(input: CockpitOriginalRequest): Promise<CockpitOriginal>;
 	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
 	listAnnotations?(input: CockpitAnnotationsQuery): Promise<CockpitAnnotations>;
-	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
+	handleItem(input: CockpitAction, sessionId: string, openedFromInstanceId?: string): Promise<CockpitReceipt>;
 	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;
 	saveDraft(input: CockpitDraft): Promise<boolean>;
 	waitForChange(version: string, signal?: AbortSignal): Promise<string>;
