@@ -2741,7 +2741,15 @@ describe("CardDetailView", () => {
 			{ id: "validation", title: "Validation", cards: [] },
 			{ id: "trash", title: "Done", cards: [] },
 		];
-		const idleSummary = createSessionSummary("remote-backlog-1", { agentId: null, state: "idle" });
+		const idleSummary = createSessionSummary("remote-backlog-1", {
+			agentId: null,
+			state: "idle",
+			pid: null,
+			startedAt: null,
+			lastOutputAt: null,
+			turnOwner: null,
+			liveness: "none",
+		});
 
 		// 1. Focus View 手机卡头展开：本机 selectedAgentId="antigravity"，所属设备默认 "claude" → 应展示 Claude Code，不展示 Antigravity。
 		try {
@@ -2780,7 +2788,9 @@ describe("CardDetailView", () => {
 			});
 			const expandBtn = container.querySelector<HTMLButtonElement>('button[aria-label="展开任务卡"]');
 			await act(async () => expandBtn?.click());
-			expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("默认 · Claude Code");
+			expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe(
+				"跟随默认 · Claude Code",
+			);
 
 			// 所属设备未通告 defaultAgentId（null）时，应保持中性未知态，不得回退到本机 Antigravity。
 			await act(async () => {
@@ -2947,7 +2957,7 @@ describe("CardDetailView", () => {
 				</TooltipProvider>,
 			);
 		});
-		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("默认 · Claude Code");
+		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("跟随默认 · Claude Code");
 
 		await act(async () => {
 			root.render(
@@ -2974,7 +2984,7 @@ describe("CardDetailView", () => {
 			);
 		});
 		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe(
-			"默认 · Google Antigravity",
+			"跟随默认 · Google Antigravity",
 		);
 	});
 
