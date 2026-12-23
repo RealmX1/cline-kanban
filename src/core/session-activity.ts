@@ -562,6 +562,38 @@ function mergeAgentConversationActivityProjections(
 	) {
 		result = { ...result, lastAgentConversationPromptCacheReferenceObservation: cacheReference };
 	}
+	const previousAntigravityCycleMode = prev.antigravityObservedCycleMode ?? null;
+	const incomingAntigravityCycleMode = patch.antigravityObservedCycleMode;
+	let observedAntigravityCycleMode = previousAntigravityCycleMode;
+	if (
+		merged.agentId !== "antigravity" ||
+		!currentAntigravityNativeSessionId ||
+		(observedAntigravityCycleMode &&
+			observedAntigravityCycleMode.nativeSessionId !== currentAntigravityNativeSessionId)
+	) {
+		observedAntigravityCycleMode = null;
+	}
+	if (incomingAntigravityCycleMode === null) {
+		observedAntigravityCycleMode = null;
+	} else if (
+		incomingAntigravityCycleMode &&
+		currentAntigravityNativeSessionId &&
+		incomingAntigravityCycleMode.nativeSessionId === currentAntigravityNativeSessionId &&
+		Number.isFinite(incomingAntigravityCycleMode.observedAtMs) &&
+		incomingAntigravityCycleMode.observedAtMs > 0 &&
+		(!observedAntigravityCycleMode ||
+			incomingAntigravityCycleMode.observedAtMs >= observedAntigravityCycleMode.observedAtMs)
+	) {
+		observedAntigravityCycleMode = incomingAntigravityCycleMode;
+	}
+	if (
+		observedAntigravityCycleMode != null ||
+		incomingAntigravityCycleMode === null ||
+		prev.antigravityObservedCycleMode !== undefined ||
+		patch.antigravityObservedCycleMode !== undefined
+	) {
+		result = { ...result, antigravityObservedCycleMode: observedAntigravityCycleMode };
+	}
 	return result;
 }
 

@@ -287,6 +287,7 @@ import {
 	hasExplicitAntigravityConversationSelectionForRestart,
 	readExplicitAntigravityConversationSelection,
 	removeAntigravityConversationSelectionAndPromptFromStartupArguments,
+	removeAntigravityConversationSelectionPromptAndModeFromStartupArguments,
 	validateAndMergeAntigravityStartupArguments,
 } from "./antigravity-additional-startup-arguments";
 import { readAntigravityStartupPromptEvidence } from "./antigravity-startup-prompt-evidence";
@@ -1306,13 +1307,42 @@ export function chooseTaskSessionSummaryForHostedSessionAdoption(input: {
 				(!hostNativeIdentity || persistedNativeIdentity.observedAt > hostNativeIdentity.observedAt)
 					? persistedNativeIdentity
 					: hostNativeIdentity;
+			const targetAntigravitySessionId =
+				adoptionRecordSummary.agentId === "antigravity" && nativeIdentity?.sourceAgentId === "antigravity"
+					? nativeIdentity.nativeSessionId
+					: null;
+			const hostObservedCycleMode =
+				targetAntigravitySessionId &&
+				adoptionRecordSummary.antigravityObservedCycleMode?.nativeSessionId === targetAntigravitySessionId
+					? adoptionRecordSummary.antigravityObservedCycleMode
+					: null;
+			const persistedObservedCycleMode =
+				targetAntigravitySessionId &&
+				persistedSummary.antigravityObservedCycleMode?.nativeSessionId === targetAntigravitySessionId
+					? persistedSummary.antigravityObservedCycleMode
+					: null;
+			const observedCycleMode =
+				persistedObservedCycleMode &&
+				(!hostObservedCycleMode || persistedObservedCycleMode.observedAtMs > hostObservedCycleMode.observedAtMs)
+					? persistedObservedCycleMode
+					: hostObservedCycleMode;
+			const shouldUpdateNativeIdentity = activitySummary.agentNativeConversationSessionIdentity !== nativeIdentity;
+			const shouldUpdateObservedCycleMode =
+				(activitySummary.antigravityObservedCycleMode ?? null) !== observedCycleMode &&
+				(observedCycleMode !== null || activitySummary.antigravityObservedCycleMode !== undefined);
 			return {
 				kind: "chosen",
 				summarySource: persistedActivityIsNewer ? "persisted_sessions_json_of_same_incarnation" : "adoption_record",
 				summary:
-					activitySummary.agentNativeConversationSessionIdentity === nativeIdentity
+					!shouldUpdateNativeIdentity && !shouldUpdateObservedCycleMode
 						? activitySummary
-						: { ...activitySummary, agentNativeConversationSessionIdentity: nativeIdentity },
+						: {
+								...activitySummary,
+								...(shouldUpdateNativeIdentity
+									? { agentNativeConversationSessionIdentity: nativeIdentity }
+									: {}),
+								...(shouldUpdateObservedCycleMode ? { antigravityObservedCycleMode: observedCycleMode } : {}),
+							},
 			};
 		}
 		return { kind: "chosen", summarySource: "adoption_record", summary: adoptionRecordSummary };
@@ -1429,6 +1459,22 @@ function cloneStartTaskSessionRequest(request: StartTaskSessionRequest): StartTa
 		env: request.env ? { ...request.env } : undefined,
 		projectPath: request.projectPath,
 	};
+}
+
+function sanitizeStartTaskSessionRequestForAutomaticResume(request: StartTaskSessionRequest): StartTaskSessionRequest {
+	const cloned = { ...cloneStartTaskSessionRequest(request), prompt: "" };
+	if (cloned.agentId === "antigravity" && cloned.additionalAgentStartupArgumentsForThisRestart) {
+		try {
+			cloned.additionalAgentStartupArgumentsForThisRestart =
+				removeAntigravityConversationSelectionPromptAndModeFromStartupArguments(
+					cloned.additionalAgentStartupArgumentsForThisRestart,
+					cloned.cwd,
+				);
+		} catch {
+			cloned.additionalAgentStartupArgumentsForThisRestart = undefined;
+		}
+	}
+	return cloned;
 }
 
 function cloneStartShellSessionRequest(request: StartShellSessionRequest): StartShellSessionRequest {
@@ -2428,10 +2474,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 						request?.codexModelCapacityErrorAutoContinuationEnabled !== false);
 			if (!automaticRecoveryEnabled && reason === "connection") return false;
 			if (request && this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId)
-				await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(entry.summary, {
-					...request,
-					prompt: "",
-				});
+				await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(
+					entry.summary,
+					sanitizeStartTaskSessionRequestForAutomaticResume(request),
+				);
 			if (
 				entry.active !== active ||
 				this.automaticFailureContinuationFaultIdentity(entry.summary) !== faultIdentity ||
@@ -2522,10 +2568,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.restartRequest?.kind === "task" &&
 			this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId
 		)
-			await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(entry.summary, {
-				...entry.restartRequest.request,
-				prompt: "",
-			});
+			await persistTaskSessionResumeRequestWaitingForNativeConversationIdentity(
+				entry.summary,
+				sanitizeStartTaskSessionRequestForAutomaticResume(entry.restartRequest.request),
+			);
 		if (!entry.active) {
 			if (record.ownerProcessId === null)
 				return { outcome: "deferred", blockingReason: "previous_owner_exit_unknown" };
@@ -2556,7 +2602,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				return { outcome: "invalidated" };
 			await this.startTaskSession(
 				{
-					...resumeRequest,
+					...sanitizeStartTaskSessionRequestForAutomaticResume(resumeRequest),
 					automaticFailureContinuationEpisodeId: record.episodeId,
 					prompt: "",
 					priorAgentConversationResumption: createPriorAgentConversationResumption(
@@ -5758,8 +5804,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const adoptsTaskAgentSession = adoptionCandidate.hostedSessionKind === "task_agent_session" && agentId !== null;
 		const antigravityIncarnation =
 			adoptsTaskAgentSession && agentId === "antigravity" ? summaryChoice.summary.runtimeSessionIncarnationId : null;
-		const antigravityCatchUp: { latestStatus?: AntigravityTerminalStatus; sawConversation: boolean } = {
+		const antigravityCatchUp: {
+			latestStatus?: AntigravityTerminalStatus;
+			sawConversation: boolean;
+			sawExplicitCycleModeSignal: boolean;
+		} = {
 			sawConversation: false,
+			sawExplicitCycleModeSignal: false,
 		};
 		const terminalProtocolFilterOptions = {
 			interceptOscColorQueries: true,
@@ -5861,6 +5912,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					// listing 只用于预判；attach 的真实偏移才决定能否续流。缺段时清空旧屏幕并启用既有重绘路径。
 					antigravityCatchUp.latestStatus = undefined;
 					antigravityCatchUp.sawConversation = false;
+					antigravityCatchUp.sawExplicitCycleModeSignal = false;
 					await terminalStateMirror.getScreenSnapshot();
 					terminalStateMirror.dispose();
 					terminalStateMirror = createAdoptedTerminalStateMirror(adoptionCandidate.cols, adoptionCandidate.rows);
@@ -5893,18 +5945,31 @@ export class TerminalSessionManager implements TerminalSessionService {
 									const status = readAntigravityTerminalStatus(title, antigravityIncarnation);
 									if (!status) return false;
 									const previousStatus = antigravityCatchUp.latestStatus;
+									const resolvedNativeSessionId =
+										status.nativeSessionId === undefined
+											? previousStatus?.nativeSessionId
+											: status.nativeSessionId;
+									const resolvedCycleMode =
+										typeof status.nativeSessionId === "string"
+											? status.nativeSessionId === previousStatus?.nativeSessionId
+												? (status.cycleMode ?? previousStatus?.cycleMode ?? null)
+												: status.cycleMode
+											: status.nativeSessionId === null
+												? null
+												: (previousStatus?.cycleMode ?? null);
 									// event 与 nativeSessionId 沿用最近明确上报值（避免 authenticating 丢掉前序 idle - 的 null），
-									// terminalState 始终取最新帧（确保 idle <old> 后紧接 initializing <new> 保持未就绪）。
+									// terminalState 始终取最新帧（确保 idle <old> 后紧接 initializing <new> 保持未就绪）；
+									// cycleMode 仅在携带明确会话 ID 的帧上推进，避免无身份帧把旧会话模式错拼改写。
 									antigravityCatchUp.latestStatus = {
 										event: status.event ?? previousStatus?.event ?? null,
 										terminalState: status.terminalState,
-										nativeSessionId:
-											status.nativeSessionId === undefined
-												? previousStatus?.nativeSessionId
-												: status.nativeSessionId,
+										nativeSessionId: resolvedNativeSessionId,
 										backgroundWork: status.backgroundWork ?? previousStatus?.backgroundWork ?? null,
+										cycleMode: resolvedCycleMode,
 									};
 									antigravityCatchUp.sawConversation ||= typeof status.nativeSessionId === "string";
+									antigravityCatchUp.sawExplicitCycleModeSignal ||=
+										status.cycleMode !== null && status.cycleMode !== "default";
 									return true;
 								}
 							: undefined,
@@ -6063,6 +6128,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 						deferredAntigravityPendingAskQuestion: null,
 						antigravityStartupContext: carriedFields?.antigravityStartupContext && {
 							...carriedFields.antigravityStartupContext,
+							...(antigravityCatchUp.sawExplicitCycleModeSignal
+								? { observedExplicitCycleModeSignal: true }
+								: {}),
 						},
 					}
 				: {}),
@@ -8124,6 +8192,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 							awaitingInitialConversation: Boolean(
 								launch.startupPromptTextAsHandedToAgent || launch.deferredStartupPromptText,
 							),
+							...(launch.antigravityLaunchedInPlanMode ? { launchedInPlanMode: true } : {}),
 							...(launch.antigravitySeededConversationId
 								? {
 										seededConversationId: launch.antigravitySeededConversationId,
@@ -8309,6 +8378,28 @@ export class TerminalSessionManager implements TerminalSessionService {
 				: null;
 		// 只有本次 ACP 复刻实际创建了独立子会话。续接已有子 ID 时，待发首条消息不算本代进展。
 		if (stampedAntigravityForkedIdentity) active.establishedProgressInThisIncarnation = true;
+		const existingAntigravityIdentity =
+			entry.summary.agentNativeConversationSessionIdentity?.sourceAgentId === "antigravity"
+				? entry.summary.agentNativeConversationSessionIdentity
+				: null;
+		const stampedExplicitOverrideAntigravityCycleMode =
+			request.agentId === "antigravity" &&
+			!stampedAntigravityForkedIdentity &&
+			!clearsRecordedNativeConversationIdentityForLaunch &&
+			launch.antigravityExplicitCycleModeOverrideOnLaunch !== undefined &&
+			existingAntigravityIdentity?.nativeSessionId
+				? {
+						nativeSessionId: existingAntigravityIdentity.nativeSessionId,
+						cycleMode: launch.antigravityExplicitCycleModeOverrideOnLaunch,
+						observedAtMs: Math.max(
+							startedAt,
+							entry.summary.antigravityObservedCycleMode?.nativeSessionId ===
+								existingAntigravityIdentity.nativeSessionId
+								? entry.summary.antigravityObservedCycleMode.observedAtMs
+								: 0,
+						),
+					}
+				: null;
 		updateSummary(entry, {
 			...buildTerminalFacetPatch(entry.summary, startsWithoutSendingNewPrompt ? "awaiting_review" : "running", {
 				reviewReason: startsWithoutSendingNewPrompt ? startWithoutPromptReviewReason : null,
@@ -8364,10 +8455,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 			workspacePath: request.cwd,
 			pid: session.pid,
 			...(stampedAntigravityForkedIdentity
-				? { agentNativeConversationSessionIdentity: stampedAntigravityForkedIdentity }
+				? {
+						agentNativeConversationSessionIdentity: stampedAntigravityForkedIdentity,
+						antigravityObservedCycleMode: null,
+					}
 				: clearsRecordedNativeConversationIdentityForLaunch
-					? { agentNativeConversationSessionIdentity: null }
-					: {}),
+					? {
+							agentNativeConversationSessionIdentity: null,
+							antigravityObservedCycleMode: null,
+						}
+					: stampedExplicitOverrideAntigravityCycleMode
+						? { antigravityObservedCycleMode: stampedExplicitOverrideAntigravityCycleMode }
+						: {}),
 			startedAt,
 			// 新活体从「没有需要提示的情况」开始；看门狗 / 退出核对会按本代的事实重新写。
 			agentNativeConversationPersistenceObservation: null,
@@ -8785,6 +8884,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 		}
 		const startup = active.antigravityStartupContext;
+		if (
+			status.cycleMode !== null &&
+			status.cycleMode !== "default" &&
+			startup &&
+			!startup.observedExplicitCycleModeSignal
+		) {
+			startup.observedExplicitCycleModeSignal = true;
+			this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
+		}
 		const emptyComposerReady =
 			status.nativeSessionId === null &&
 			status.event?.type === "agent.terminal-status-user-turn" &&
@@ -8847,6 +8955,36 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// /new and a failed native resume can both return to an empty composer.
 			// 复刻子会话刚落盘但本次 PTY 首次打开失败回落空输入框时，保留已落盘的子 ID，以便后续按原子 ID 重试续接。
 			updateSummary(entry, { agentNativeConversationSessionIdentity: null });
+		}
+		const suppressUnconfirmedDefaultCycleModeOnPlanLaunch =
+			status.cycleMode === "default" &&
+			startup?.launchedInPlanMode === true &&
+			startup.observedExplicitCycleModeSignal !== true;
+		if (
+			status.cycleMode !== null &&
+			!suppressUnconfirmedDefaultCycleModeOnPlanLaunch &&
+			typeof status.nativeSessionId === "string"
+		) {
+			const previousObservedCycleMode = entry.summary.antigravityObservedCycleMode ?? null;
+			const cycleModeChanged =
+				previousObservedCycleMode === null ||
+				previousObservedCycleMode.nativeSessionId !== status.nativeSessionId ||
+				previousObservedCycleMode.cycleMode !== status.cycleMode;
+			const shouldUpdateObservedCycleMode = fromCatchUp
+				? cycleModeChanged
+				: cycleModeChanged || terminalStateChanged;
+			if (shouldUpdateObservedCycleMode) {
+				updateSummary(entry, {
+					antigravityObservedCycleMode: {
+						nativeSessionId: status.nativeSessionId,
+						cycleMode: status.cycleMode,
+						observedAtMs: now(),
+					},
+				});
+				if (cycleModeChanged) {
+					this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
+				}
+			}
 		}
 		// 带历史种子起步时绝不把回落到空输入框的 idle - 视为就绪，防止把新任务正文发进空白会话。
 		const seededComposerReady = Boolean(
@@ -15032,12 +15170,17 @@ export class TerminalSessionManager implements TerminalSessionService {
 							requestForRestart.args,
 							requestForRestart.cwd,
 						);
-						if (requestForRestart.additionalAgentStartupArgumentsForThisRestart)
-							requestForRestart.additionalAgentStartupArgumentsForThisRestart =
-								removeAntigravityConversationSelectionAndPromptFromStartupArguments(
-									requestForRestart.additionalAgentStartupArgumentsForThisRestart,
-									requestForRestart.cwd,
-								);
+						if (requestForRestart.additionalAgentStartupArgumentsForThisRestart) {
+							try {
+								requestForRestart.additionalAgentStartupArgumentsForThisRestart =
+									removeAntigravityConversationSelectionPromptAndModeFromStartupArguments(
+										requestForRestart.additionalAgentStartupArgumentsForThisRestart,
+										requestForRestart.cwd,
+									);
+							} catch {
+								requestForRestart.additionalAgentStartupArgumentsForThisRestart = undefined;
+							}
+						}
 					}
 					if (requestForRestart.agentId === "codex") {
 						// 异常恢复接回当前原生对话；原始需求与 Plan 起步只属于首次启动。

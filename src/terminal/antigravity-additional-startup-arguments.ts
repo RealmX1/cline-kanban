@@ -285,6 +285,37 @@ export function removeAntigravityConversationSelectionAndPromptFromStartupArgume
 		.flatMap((segment) => segment.arguments);
 }
 
+// 崩溃自动重启与断连/容量故障自动续跑复用历史 restartRequest 时，除会话选择与提示词外，
+// 还必须剥离单次手动重启留下的 `--mode` 与 `--settings.agentMode`，避免把已切出 Plan 的实施会话拉回 Plan
+// 或把后续切入 Plan 的会话踢回默认模式。
+export function removeAntigravityConversationSelectionPromptAndModeFromStartupArguments(
+	arguments_: readonly string[],
+	workingDirectoryPath?: string,
+): string[] {
+	const result: string[] = [];
+	for (const segment of segmentAntigravityStartupArguments(arguments_, workingDirectoryPath)) {
+		if (
+			segment.selectsConversation ||
+			segment.overrideKeys.includes("conversation_selection") ||
+			segment.isInteractivePrompt ||
+			segment.isPositional ||
+			segment.arguments[0] === "--" ||
+			segment.canonicalOption === "mode"
+		) {
+			continue;
+		}
+		if (segment.isSettings && segment.settingsObject && Object.hasOwn(segment.settingsObject, "agentMode")) {
+			const { agentMode: _omittedAgentMode, ...remainingSettings } = segment.settingsObject;
+			if (Object.keys(remainingSettings).length > 0) {
+				result.push("--settings", JSON.stringify(remainingSettings));
+			}
+			continue;
+		}
+		result.push(...segment.arguments);
+	}
+	return result;
+}
+
 export function appendAntigravityManagedArgumentsBeforeDoubleDash(
 	baseArguments: readonly string[],
 	managedExtraArguments: readonly string[],
@@ -303,7 +334,12 @@ export interface MergedAntigravityStartupArguments {
 	passthroughArgs: string[];
 	userSettingsObjects: Record<string, unknown>[];
 	hasExplicitMode: boolean;
+	// 仅本次重启额外参数中显式携带 `--mode` 时为 true（与 hasExplicitAgentModeInAdditionalSettings 对称）。
+	hasExplicitModeInAdditional: boolean;
 	explicitModeValue: string | null;
+	// 仅本次重启额外参数中的 `--settings` 显式携带了 `agentMode` 键时为 true；
+	// 不因默认参数里的 `--settings` 而置位，保证新建 startInPlanMode 覆盖默认设置与续跑尊重显式重启覆盖兼得。
+	hasExplicitAgentModeInAdditionalSettings: boolean;
 	explicitDangerouslySkipPermissionsState: "enabled" | "disabled" | null;
 	hasExplicitInteractivePrompt: boolean;
 	explicitInteractivePromptText: string | null;
@@ -337,6 +373,13 @@ export function validateAndMergeAntigravityStartupArguments(input: {
 		.reverse()
 		.find((segment) => segment.overrideKeys.includes("conversation_selection"));
 	const hasExplicitConversationSelectionInAdditional = latestAdditionalSelection?.selectsConversation === true;
+	const hasExplicitModeInAdditional = additionalSegments.some((segment) => segment.canonicalOption === "mode");
+	const hasExplicitAgentModeInAdditionalSettings = additionalSegments.some(
+		(segment) =>
+			segment.isSettings &&
+			segment.settingsObject !== undefined &&
+			Object.hasOwn(segment.settingsObject, "agentMode"),
+	);
 	const userSettingsObjects: Record<string, unknown>[] = [];
 	const keptDefaultSegments: AntigravityStartupArgumentSegment[] = [];
 	for (const segment of defaultSegments) {
@@ -405,7 +448,9 @@ export function validateAndMergeAntigravityStartupArguments(input: {
 		passthroughArgs,
 		userSettingsObjects,
 		hasExplicitMode: Boolean(latestModeSegment),
+		hasExplicitModeInAdditional,
 		explicitModeValue: latestModeSegment?.optionValue?.trim() ?? null,
+		hasExplicitAgentModeInAdditionalSettings,
 		explicitDangerouslySkipPermissionsState: latestBypassSegment
 			? latestBypassSegment.booleanFlagEnabled === false
 				? "disabled"
