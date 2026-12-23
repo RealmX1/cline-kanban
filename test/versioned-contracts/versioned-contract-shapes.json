@@ -161,8 +161,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "325fe95f87e296f67e88033c7d98fbfbc7b27250bbffee98f464d07e202b4f7e",
-		"compatibleChangeReason": "决定可选记操作和来源。首启前重签沿用登记记录增加可选出处，旧读取器会把版本不符标为待核实，不能用它解除旧版拦截。"
+		"shapeSha256": "cb0aba25e8b57bac676d89793e36b588a29df5362e3e37d80eef406917e042e0",
+		"compatibleChangeReason": "原话沿用选项作答类型，可选标注执行计划、旧稿替换目标及来源不明计数。旧版忽略新字段，新版缺字段时按原有规则读取，重看转录后追加分类。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 2,
