@@ -4,7 +4,7 @@ import type { LookupInput, LookupRecords } from "../../../src/chief-of-staff/loo
 import { catalogPages, checkedCatalogIds, prepareCatalog } from "../../../src/chief-of-staff/lookup-catalog";
 
 async function inspectGroups(input: LookupInput, data: LookupRecords, catalog: (s: string) => boolean) {
-	const groups = catalogPages(input, data, catalog);
+	const groups = catalogPages(data, catalog);
 	for (const rows of groups)
 		await input.pick?.(
 			rows.map((r) => r.line).join("\n"),
@@ -116,7 +116,7 @@ it("多页先查决定与同项目卡，兼顾最新和最早原话，追加一�
 	expect(after[0]?.split('"W981"')[0]).toContain(before[0]?.split('\n["决定"')[0]);
 });
 
-it("长原话取五处，保留四分之一及四分之三的关键句，分页优先给出决定及最新原话", async () => {
+it("未超总容量时每页都是全文，优先给出决定及最新原话", async () => {
 	const data = records();
 	for (let i = 0; i < 360; i++) {
 		const text =
@@ -222,4 +222,60 @@ it("超过目录容量时优先保住决定和卡片。普通关键词不得把�
 	expect(answer.body).toContain("校对清单");
 	expect(answer.body.length).toBeLessThanOrEqual(240000);
 	expect(answer.question).toContain("部分目录");
+});
+
+it("即使单条超过分组篇幅，整份目录没超限也给出正文、问题、选项和附言的全文", () => {
+	const data = records();
+	const question = "甲".repeat(1240) + "题干中段" + "乙".repeat(580);
+	const option = "候选图稿" + "丙".repeat(450);
+	const choice = "入选图稿" + "丁".repeat(560);
+	const note = "附言" + "戊".repeat(1500);
+	const body = `${choice}\n${note}`;
+	data.words.push(
+		{ question, options: [choice, option], selected: [choice], text: body, composed: true, at: null },
+		{ text: "幅".repeat(121000), at: null },
+	);
+	const c = prepareCatalog(ask(capture()), data, checks);
+	expect(c.rows).toHaveLength(2);
+	for (const field of [question, option, choice, body, "幅".repeat(121000)])
+		expect(c.body).toContain(JSON.stringify(field));
+	expect(c.question).not.toMatch(/仅提供节选|部分目录/);
+});
+
+it("按序列化后的真实容量选择最长的无关记录，刚好装下就不再节选。命中题干也受保护", () => {
+	const data = records();
+	const protectedText = "重".repeat(98000),
+		long = "余".repeat(82000),
+		short = "短".repeat(65000);
+	data.words = [
+		{ at: null, text: protectedText, question: "使用星光海报吗？" },
+		{ at: null, text: long },
+		{ at: null, text: short },
+	];
+	const c = prepareCatalog(ask(capture(), "星光海报在哪里？"), data, checks);
+	expect(c.body.length).toBeLessThanOrEqual(240000);
+	expect(c.body).toContain(protectedText);
+	expect(c.body).toContain(short);
+	expect(c.body).not.toContain(long);
+	expect(c.question).toContain("1 条原话仅提供节选");
+	expect(c.rows).toHaveLength(3);
+	expect(c.rows.find((r) => r.kind === "words" && r.target.text === long)?.line).toContain("节选");
+});
+
+it("总容量刚好装下全部原文时不取样，多一个换行需按转义后长度节选", () => {
+	const data = records();
+	data.words = [
+		{ at: null, text: "乙".repeat(120000) },
+		{ at: null, text: "甲" },
+	];
+	const input = ask(capture());
+	const remaining = 240000 - prepareCatalog(input, data, checks).body.length;
+	data.words[1] = { at: null, text: "甲".repeat(remaining + 1) };
+	const full = prepareCatalog(input, data, checks);
+	expect(full.body.length).toBe(240000);
+	expect(full.question).not.toContain("节选");
+	data.words[1] = { at: null, text: "甲".repeat(remaining) + "\n" };
+	const over = prepareCatalog(input, data, checks);
+	expect(over.question).toContain("1 条原话仅提供节选");
+	expect(over.body.length).toBeLessThanOrEqual(240000);
 });

@@ -29,7 +29,7 @@ const strengthLabels: Record<string, string> = {
 	passing_mention: "顺带提及",
 };
 
-// 原话最多取约 360 字，首、中、尾各 96 字，另在四分之一和四分之三处各取 36 字。
+// 仅当整份目录超限时，才把选中的长记录改为不连续节选。
 function samples(text: string, width: number) {
 	const extra = Math.ceil((width * 3) / 8);
 	if (text.length <= width * 3 + extra * 2) return [text];
@@ -48,7 +48,32 @@ function samples(text: string, width: number) {
 	return parts;
 }
 
-function wordRows(records: LookupRecords, terms: string[]): Row[] {
+type Word = LookupRecords["words"][number];
+
+function wordLine(w: Word, id: string, terms?: string[]) {
+	const fields = [when(w.at).slice(0, 10), w.task?.taskId ?? "无卡号"];
+	const add = (role: string, text: string, width: number) => {
+		if (!terms) {
+			fields.push(role, text);
+			return;
+		}
+		const parts = samples(text, width);
+		const hit =
+			parts.length > 1 &&
+			terms.find((t) => text.toLowerCase().includes(t) && !parts.some((p) => p.toLowerCase().includes(t)));
+		if (hit) parts.push(excerpt(text, [hit], 148).text);
+		fields.push(parts.length > 1 ? role + "（节选）" : role, ...parts);
+	};
+	if (w.question) add("当时的问题", w.question, 55);
+	for (const option of w.options ?? []) if (!w.selected?.includes(option)) add("未选项", option, 35);
+	if (w.selected?.length && w.composed) {
+		for (const option of w.selected) add("本人所选", option, 35);
+		add("含非键入附言，仅可引用所选项", w.text, 96);
+	} else add(w.selected?.length ? "本人所选及附言" : w.composed ? "含非键入片段" : "原文", w.text, 96);
+	return JSON.stringify(["原话", id, ...fields]);
+}
+
+function wordRows(records: LookupRecords): Row[] {
 	// 浏览器和转录按发生时间归并。新消息到来时，先前的 W 编号不因来源顺序变化而整体移动。
 	const sorted = records.words
 		.map((w) => {
@@ -62,34 +87,8 @@ function wordRows(records: LookupRecords, terms: string[]): Row[] {
 				(a.w.question ?? "").localeCompare(b.w.question ?? ""),
 		);
 	return sorted.map(({ w }, i) => {
-		const fields = [when(w.at).slice(0, 10), w.task?.taskId ?? "无卡号"];
 		const id = `W${i + 1}`;
-		const fieldsOfAnswer: string[] = [];
-		const add = (role: string, parts: string[]) => fieldsOfAnswer.push(role, ...parts);
-		if (w.question) add("当时的问题", samples(w.question, 55));
-		for (const option of w.options ?? []) if (!w.selected?.includes(option)) add("未选项", samples(option, 35));
-		const parts = samples(w.text, 96);
-		if (parts.length > 1) records.gaps.add("长原话按五处取样，字面关键词另查全文。");
-		if (
-			parts.length > 1 &&
-			terms.some((t) => w.text.toLowerCase().includes(t) && !parts.some((p) => p.toLowerCase().includes(t)))
-		) {
-			const hit = terms.find(
-				(t) => w.text.toLowerCase().includes(t) && !parts.some((p) => p.toLowerCase().includes(t)),
-			);
-			if (hit) parts.push(excerpt(w.text, [hit], 148).text);
-		}
-		if (w.selected?.length && w.composed) {
-			add("本人所选", w.selected);
-			add("含非键入附言，仅可引用所选项", parts);
-		} else add(w.selected?.length ? "本人所选及附言" : w.composed ? "含非键入片段" : "原文", parts);
-		// 同一原话的题干、备选项、作答和附言作为一个整体复查，分页时不得拆散。
-		return {
-			kind: "words",
-			id,
-			target: w,
-			line: JSON.stringify(["原话", id, ...fields, ...fieldsOfAnswer]),
-		};
+		return { kind: "words", id, target: w, line: wordLine(w, id) };
 	});
 }
 
@@ -108,7 +107,7 @@ function decisionEvidence(q: Quote, withdrawal = false) {
 				: q.selected?.length
 					? "本人选择"
 					: "原话证据";
-	return [label + (q.excerpt ? "（节选）" : ""), when(q.at), ...(inline ? [q.text] : samples(q.text, 132))];
+	return [label + (q.excerpt ? "（节选）" : ""), when(q.at), q.text];
 }
 
 function* decisionRows(records: LookupRecords): Generator<Row> {
@@ -148,12 +147,7 @@ function pack(records: LookupRecords, entries: Row[], check: Checks["catalog"]) 
 			continue;
 		}
 		const length = entry.line.length + 1;
-		if (length > maxPage) {
-			noteFiltered(records, entry.kind);
-			records.gaps.add("目录中有条目过长，未按意思查找。");
-			continue;
-		}
-		if (size + length > maxPage) {
+		if (page.length && size + length > maxPage) {
 			result.push(page);
 			size = 0;
 			page = [];
@@ -165,8 +159,7 @@ function pack(records: LookupRecords, entries: Row[], check: Checks["catalog"]) 
 	return result;
 }
 
-export function catalogPages(input: LookupInput, records: LookupRecords, check: Checks["catalog"]) {
-	const terms = input.terms.map((t) => t.toLowerCase());
+export function catalogPages(records: LookupRecords, check: Checks["catalog"]) {
 	const cards = [...records.cards].sort(
 		(a, b) => Number(b.selected) - Number(a.selected) || a.taskId.localeCompare(b.taskId),
 	);
@@ -197,7 +190,7 @@ export function catalogPages(input: LookupInput, records: LookupRecords, check: 
 	});
 	// 原话从最早一条起独立分页，追加记录只改变末页。决定和同项目卡尽早查，合页时保留原话前缀。
 	const result = pack(records, [...decisionRows(records), ...cardRows], check);
-	const words = pack(records, wordRows(records, terms), check);
+	const words = pack(records, wordRows(records), check);
 	const latest = words.pop();
 	const last = result.at(-1);
 	if (latest) {
@@ -248,6 +241,47 @@ export function checkedCatalogIds(body: string, question: string, check: Checks[
 	return seen;
 }
 
+const maxCatalog = 240000;
+
+function compactWords(rows: Row[], input: LookupInput, check: Checks["catalog"]) {
+	const clipped = new Set<Row>();
+	// 包括 JSON 转义和行间换行。12 万字符的分组只影响顺序，不能成为删减的依据。
+	let size = rows.reduce((n, r) => n + r.line.length + 1, -1);
+	if (size <= maxCatalog) return clipped;
+	const terms = [
+		...new Set(
+			[
+				...input.terms,
+				...Array.from(
+					input.text.matchAll(/(?=([\p{Script=Han}]{2}))|([a-z\d_-]{2,})/giu),
+					(m) => m[1] ?? m[2] ?? "",
+				),
+			]
+				.map((t) => t.trim().toLowerCase())
+				.filter(Boolean),
+		),
+	];
+	const candidates = rows.flatMap((row) => {
+		if (row.kind !== "words") return [];
+		const w = row.target;
+		const fields = [w.text, w.question ?? "", ...(w.options ?? []), ...(w.selected ?? [])].map((t) =>
+			t.toLowerCase(),
+		);
+		const related = terms.some((term) => fields.some((text) => text.includes(term)));
+		return [{ row, related }];
+	});
+	candidates.sort((a, b) => Number(a.related) - Number(b.related) || b.row.line.length - a.row.line.length);
+	for (const { row } of candidates) {
+		if (size <= maxCatalog) break;
+		const line = wordLine(row.target, row.id, terms);
+		if (line.length >= row.line.length || !check(line)) continue;
+		size -= row.line.length - line.length;
+		row.line = line;
+		clipped.add(row);
+	}
+	return clipped;
+}
+
 export function prepareCatalog(input: LookupInput, records: LookupRecords, checks: Checks) {
 	const makeQuestion = (rows: Row[]) =>
 		JSON.stringify({
@@ -262,7 +296,8 @@ export function prepareCatalog(input: LookupInput, records: LookupRecords, check
 			上次提问仅用于理解指代: input.priorQuestion,
 			本次问题: input.text,
 		});
-	const groups = catalogPages(input, records, checks.catalog);
+	const groups = catalogPages(records, checks.catalog);
+	const clipped = compactWords(groups.flat(), input, checks.catalog);
 	const score = (rows: Row[]) => {
 		let weight = 0;
 		for (const row of rows) {
@@ -278,8 +313,7 @@ export function prepareCatalog(input: LookupInput, records: LookupRecords, check
 	};
 	// 仅在目录超过容量时按显式线索优先。保持正常单页的目录前缀稳定。
 	const rows: Row[] = [];
-	const max = 240000;
-	if (groups.reduce((n, g) => n + catalog(g).length + 1, 0) > max) {
+	if (groups.reduce((n, g) => n + catalog(g).length + 1, -1) > maxCatalog) {
 		const priority = (group: Row[]) => (group.some((row) => row.kind !== "words") ? 1 : 0);
 		groups.sort((a, b) => priority(b) - priority(a) || score(b) - score(a));
 	}
@@ -287,7 +321,7 @@ export function prepareCatalog(input: LookupInput, records: LookupRecords, check
 	for (const group of groups) {
 		for (const row of group) {
 			const length = row.line.length + (rows.length ? 1 : 0);
-			if (size + length > max) {
+			if (size + length > maxCatalog) {
 				noteFiltered(records, row.kind);
 				records.gaps.add("部分目录受篇幅限制未提供，不能排除更早的记录。");
 				continue;
@@ -296,6 +330,8 @@ export function prepareCatalog(input: LookupInput, records: LookupRecords, check
 			rows.push(row);
 		}
 	}
+	const count = rows.filter((row) => clipped.has(row)).length;
+	if (count) records.gaps.add(`受目录篇幅限制，${count} 条原话仅提供节选。`);
 	const question = makeQuestion(rows);
 	return { rows, body: catalog(rows), question };
 }

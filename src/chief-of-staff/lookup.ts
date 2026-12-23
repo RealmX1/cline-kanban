@@ -24,6 +24,8 @@ export type LookupInput = {
 };
 
 export type Quote = {
+	/** 仅在本次读取中标识同一条原话。无编号或文字，不序列化到模型或浏览器。 */
+	origin?: symbol;
 	/** 仅由登记引文的原始位置核验产生。composed 本身不代表获得引用资格。 */
 	registeredPaste?: boolean;
 	resolve?: (part: string) => string | undefined;
@@ -70,6 +72,7 @@ export type LookupRecords = {
 	omitted?: { words: number; decisions: number; cards: number };
 	coverage?: string;
 	deviceHint?: string;
+	uncollectedDevices?: string[];
 	cockpit?: string;
 };
 
@@ -147,9 +150,10 @@ export function versionText(
 	score: (s: string) => number,
 	terms: string[],
 	limit: number,
+	preferred?: Quote,
 ) {
 	const status = next ? `已被 ${next.reference} 取代` : v.status;
-	const source = sourceFor(v, score);
+	const source = preferred && v.quotes.includes(preferred) ? preferred : sourceFor(v, score);
 	const evidence = source ? `原话 ${cited(source, terms, limit)}` : "原话无法核实或不能展示";
 	const content = v.content && excerpt(v.content, terms, limit);
 	const record =

@@ -733,7 +733,10 @@ async function describeDeviceScope(records: LookupRecords) {
 	const local = nameVisible(localDevice) ? `（${localDevice}）` : "";
 	const list = others.join("、");
 	const hint = `${list} 的会话未收录，建议去相应设备的看板上查。`;
-	if (list && safeLookupReply(hint)) records.deviceHint = hint;
+	if (list && safeLookupReply(hint)) {
+		records.deviceHint = hint;
+		records.uncollectedDevices = others;
+	}
 	const line = `收录范围仅本机${local}，其他设备均未收录${records.deviceHint ? `（包括 ${list}）` : ""}。`;
 	records.gaps.add(safeLookupReply(line) ? line : "收录范围仅本机，其他设备均未收录。");
 }
@@ -933,6 +936,12 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 	const own = `${sha256Hex(JSON.stringify([instance, input.inputId]))}/1`;
 	const earlierQuestions = new Set(input.queryInputIds?.map((id) => `${sha256Hex(JSON.stringify([instance, id]))}/1`));
 	const checks = new Map<string, boolean>();
+	const origins = new Map<string, symbol>();
+	function origin(u: UtteranceRecord) {
+		const value = origins.get(u.utteranceId) ?? Symbol();
+		origins.set(u.utteranceId, value);
+		return value;
+	}
 	// 只保留本次内存快照上的核验能力。原始来源、会话标识与正文偏移均不交给模型。
 	const resolveOriginal =
 		(u: UtteranceRecord, bounds?: { start: number; end: number }, excerpt = false) =>
@@ -985,10 +994,16 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 					}
 				: undefined;
 		records.words.push({
+			origin: origin(u),
 			text: maskLocalPaths(whole),
 			resolve: resolveOriginal(u),
 			at: u.utteredAt,
-			question: question ? maskLocalPaths(question.text) : undefined,
+			question: question
+				? [question.header, question.text]
+						.filter(Boolean)
+						.map((t) => maskLocalPaths(t ?? ""))
+						.join("\n")
+				: undefined,
 			selected: question?.selected.map((t) => maskLocalPaths(t)),
 			options: question?.options.map((t) => maskLocalPaths(t)),
 			task,
@@ -1005,6 +1020,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		if (!display) return null;
 		const typed = resolveOriginal(u, display.bounds, display.excerpt);
 		return {
+			origin: origin(u),
 			text: display.text,
 			excerpt: display.excerpt,
 			registeredPaste: display.registeredPaste,

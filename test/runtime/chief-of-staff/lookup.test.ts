@@ -578,7 +578,7 @@ it("按意思选取与问题不同词的现行决定，查回短句、原始日�
 	expect(result).not.toMatch(/橘红色|D-nope|臆造|未登记的编号/);
 });
 
-it("先过滤整条原话和未选项，再选长文头中尾。无效编号、跨类编号和没有选中的短句都无权引用", async () => {
+it("先过滤整条原话和未选项，目录放入安全全文，包括原本取样空隙。错误编号仍不能按关键词作答", async () => {
 	const { storage, record, lookup } = await fixture();
 	const ask = request("书末的补充图怎么放？");
 	await record("当轮提问不属于旧事", 2, ask.inputId);
@@ -623,11 +623,11 @@ it("先过滤整条原话和未选项，再选长文头中尾。无效编号、�
 	const result = await lookup({ ...ask, pick });
 	const catalog = pick.mock.calls[0]?.[0] ?? "";
 	for (const piece of [start, middle, end]) expect(catalog).toContain(piece);
-	expect(catalog).not.toMatch(/当轮提问|试制版本|试样编号|不能出现|答题样例|当时的选项|rate limit|usage limit/);
+	expect(catalog).not.toMatch(/当轮提问|试制版本|不能出现|答题样例|当时的选项|rate limit|usage limit/);
 	expect(catalog).not.toContain(decisionId);
-	expect(catalog.length).toBeLessThan(600);
+	expect(catalog).toContain(text);
 	expect(firstScreen(result)).toContain(end);
-	expect(result).toContain("长原话");
+	expect(result).not.toContain("仅提供节选");
 	const missing = await lookup({
 		...ask,
 		pick: async () => cite("W999", end, `伪造的编号「${end}」`),
@@ -1164,11 +1164,13 @@ it("已登记的粘贴片段允许按决定逐字引用，正文、目录、开�
 	expect((await store.board.opening([])).decisions[0]?.source).toContain(`「${registered}」${mark}`);
 	expect(await store.current(ref)).toBeNull();
 });
-it("粘贴只能引用已登记的原段。不能从原话行、邻句、改写、半段、整条或不同编号借证", async () => {
+it("粘贴只能引用已登记的原段。不能从邻句、改写、半段、整条或不同编号借证", async () => {
 	const { lookup, ref, registered, text } = await pastedBasis();
 	for (const [id, quote] of [
-		["W2", registered],
 		["W2", "旧稿中的一行"],
+		["W2", "深蓝色"],
+		["W2", text],
+		["W2", "展板用浅蓝色"],
 		[ref, "深蓝色"],
 		[ref, "展板用浅蓝色"],
 		[ref, "另外加图标。"],
@@ -1189,6 +1191,11 @@ it.each([{ hidden: true }, { selection: "plan_approval" }, { supersededBy: "new"
 		const answer = await lookup({ ...request("看展板记录"), pick });
 		expect(firstScreen(answer)).not.toContain("伪造结论");
 		expect(pick.mock.calls[0]?.[0]).not.toContain("登记引文（这段是粘贴进来的）");
+		const viaWord = await lookup({
+			...request("查原话"),
+			pick: async () => cite("W2", registered, `不应纠号「${registered}」`),
+		});
+		expect(firstScreen(viaWord)).not.toContain("不应纠号");
 		if ("hidden" in options) expect(answer + pick.mock.calls[0]?.[0]).not.toContain(registered);
 	},
 );
@@ -1223,4 +1230,153 @@ it("去掉程序投递后拼出的片段在开场也只能查阅", async () => {
 	const { storage } = await pastedBasis({ split: true });
 	const store = await trialStorage(root, local, storage.rootDirectory, true);
 	expect((await store.board.opening([])).decisions[0]?.source).toContain("仅供查阅，不作本人表态");
+});
+
+it("纠正同源粘贴引文的原话号，正文、出处、折叠材料仅保留决定版本和登记原段", async () => {
+	const { lookup, ref, registered } = await pastedBasis();
+	for (const also of [[], [ref]]) {
+		const pick = vi.fn(async () => cite("W2", registered, `依据 W2 写过「${registered}」。`, also));
+		const answer = await lookup({ ...request("展板用什么颜色？"), pick });
+		expect(pick).toHaveBeenCalledOnce();
+		expect(firstScreen(answer)).toContain(`依据 ${ref} 写过「${registered}」（这段是粘贴进来的）。`);
+		expect(firstScreen(answer).split("出处")[1]).toContain(`${ref} · 2025-10-05`);
+		expect(answer.match(/决定及其依据/gu)).toHaveLength(1);
+		expect(answer).not.toMatch(/W2|旧稿中的一行|另外加图标|已收录的原话/);
+	}
+});
+
+it("同文同日同卡的另一条粘贴不能借用登记。登记的部分与同次独立键入分别给出出处", async () => {
+	const { lookup, storage, registered, ref } = await pastedBasis({ mixed: true });
+	const original = (await loadUtteranceIndex(storage)).utterances.find((u) => u.messageId === "old");
+	if (!original) throw Error("缺少样例记录");
+	await appendUtterances(storage, [
+		{ ...original, utteranceId: "sample:other#second", messageId: "second", dedupKey: "sample#second" },
+	]);
+	const wrong = vi.fn(async (_body: string) => cite("W3", registered, `另一条也说过「${registered}」。`));
+	const refused = await lookup({ ...request("查看另一条"), pick: wrong });
+	expect(wrong.mock.calls[0]?.[0]).toContain('"W3"');
+	expect(wrong).toHaveBeenCalledTimes(2);
+	expect(firstScreen(refused)).not.toContain("另一条也说过");
+	const typed = "这次只检查字距。";
+	const both = await lookup({
+		...request("再看原文"),
+		pick: async () =>
+			JSON.stringify({
+				answer: `材料「${registered}」，其中你写「${typed}」`,
+				ids: ["W2"],
+				quotes: [
+					{ id: "W2", text: registered },
+					{ id: "W2", text: typed },
+				],
+			}),
+	});
+	expect(firstScreen(both)).toContain(`「${registered}」（这段是粘贴进来的）`);
+	expect(firstScreen(both)).toContain(`「${typed}」`);
+	expect(firstScreen(both)).not.toContain(`「${typed}」（这段是粘贴进来的）`);
+	expect(firstScreen(both).split("出处")[1]).toContain(ref);
+	expect(firstScreen(both).split("出处")[1]).toContain("W2");
+});
+
+it("同一粘贴原段被多次登记时并列真实出处，有明确匹配则只用对应版本", async () => {
+	const { lookup, storage, registered, ref } = await pastedBasis();
+	const u = (await loadUtteranceIndex(storage)).utterances.find((item) => item.messageId === "old");
+	if (!u) throw Error("缺少样例记录");
+	const second = await proposeDecision(storage, [u], {
+		...basis(u),
+		content: "图稿颜色",
+		quotes: [{ ...basis(u).quotes[0], quoteText: registered }],
+	});
+	const ask = (also: string[]) =>
+		lookup({
+			...request("颜色记录呢？"),
+			pick: async () => cite("W2", registered, `有记录「${registered}」。`, also),
+		});
+	const shared = firstScreen(await ask([]));
+	expect(shared).toContain(ref);
+	expect(shared).toContain(second.decisionId + "@1");
+	expect(shared.split("这段是粘贴进来的")).toHaveLength(2);
+	expect(shared).not.toContain("W2");
+	const actual = firstScreen(await ask([ref]));
+	expect(actual).toContain(ref);
+	expect(actual).not.toContain(second.decisionId);
+	expect(actual).toContain("这段是粘贴进来的");
+	expect(actual).not.toContain("W2");
+});
+
+it("沿用一段原话修订十次，未选版本时只列最近匹配，指定旧版时纠正引文的原话号", async () => {
+	const { storage, lookup, registered, ref } = await pastedBasis();
+	const u = (await loadUtteranceIndex(storage)).utterances.find((item) => item.messageId === "old");
+	const decisionId = ref.split("@")[0];
+	if (!u || !decisionId) throw Error("缺少样例");
+	for (let i = 2; i <= 11; i++)
+		await reviseDecision(storage, [u], {
+			...basis(u),
+			decisionId,
+			content: `颜色记录第${i}版`,
+			quotes: [{ ...basis(u).quotes[0], quoteText: registered }],
+			reason: "user_corrected_meaning",
+		});
+	for (const [ids, wanted] of [
+		[["W2"], decisionId + "@11"],
+		[[ref], ref],
+	] as const) {
+		const pick = vi.fn(async () =>
+			JSON.stringify({ ids, answer: `写过「${registered}」`, quotes: [{ id: "W2", text: registered }] }),
+		);
+		const result = await lookup({ ...request("配色怎么定的？"), pick });
+		expect(pick).toHaveBeenCalledOnce();
+		const answer = firstScreen(result);
+		expect(answer).toContain(`${wanted} · `);
+		expect(answer).not.toContain("W2");
+		expect(answer.match(/@\d+ · /gu)).toHaveLength(1);
+		expect(result).toContain("这段是粘贴进来的");
+	}
+	const unselected = await lookup({
+		...request("还有吗？"),
+		pick: async () =>
+			JSON.stringify({ ids: ["W1"], answer: `越界「${registered}」`, quotes: [{ id: "W2", text: registered }] }),
+	});
+	expect(firstScreen(unselected)).not.toContain("越界");
+});
+
+it("登记仅用于撤回时，纠号后的出处明确写撤回依据", async () => {
+	const { lookup, storage, record } = await fixture();
+	const u = await record("展板改用木材。", 1);
+	const { decisionId } = await proposeDecision(storage, [u], basis(u));
+	const text = "取消刚才的木材要求。";
+	const undo: UtteranceRecord = {
+		...u,
+		agent: "sample",
+		utteranceId: "sample:demo#undo",
+		messageId: "undo",
+		utteredAt: new Date(2025, 9, 8).toISOString(),
+		text,
+		textSha256: sha256Hex(text),
+		spans: [{ kind: "pasted_or_composed", start: 0, end: text.length }],
+	};
+	await appendUtterances(storage, [undo]);
+	await withdrawDecision(storage, [u, undo], {
+		decisionId,
+		utteranceId: undo.utteranceId,
+		quoteText: text,
+		recordedBy: null,
+	});
+	const answer = firstScreen(
+		await lookup({ ...request("还要改木材吗？"), pick: async () => cite("W2", text, `后来写了「${text}」`) }),
+	);
+	expect(answer).toContain(`${decisionId}@1 · 2025-10-08（撤回依据）`);
+	expect(answer).toContain("这段是粘贴进来的");
+	expect(answer).not.toContain("W2");
+});
+
+it("路径占位符和被遮蔽的登记片段不能用原话号纠到决定名下", async () => {
+	const { lookup, registered } = await pastedBasis({ piece: "新稿在 /private/fixture/draft，仍须校对。" });
+	for (const piece of [registered, "新稿在 【本机路径】，仍须校对。", "仍须校对。"]) {
+		const answer = await lookup({
+			...request("新稿如何？"),
+			pick: async () => cite("W2", piece, `越界「${piece}」`),
+		});
+		expect(firstScreen(answer)).not.toContain("越界");
+		expect(answer).not.toContain("/private");
+	}
 });

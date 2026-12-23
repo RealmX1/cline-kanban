@@ -435,3 +435,36 @@ it("两处相邻第三处隔开时不能吞掉中间的引文", async () => {
 	);
 	for (const part of parts) expect(result.split("\n出处")[0]).toContain(`「${part}」（节选）`);
 });
+
+it("最早类查证说明本机范围和所有未收录设备，只引明确符合提问的那一句", async () => {
+	const data = source();
+	const piece = "校样检查是印刷中最重要的一步。";
+	data.words[0] = { text: "校样检查安排在下午。", at };
+	data.words[1] = { text: piece, at: new Date(2025, 8, 6).toISOString() };
+	data.uncollectedDevices = ["东楼终端", "印刷室"];
+	for (const first of ["最早", "头一回", "第一次", "首次"]) {
+		const pick = vi.fn(async () =>
+			JSON.stringify({
+				answer: `本机能查到的最早是 9 月 6 日，原话是「${piece}」`,
+				ids: ["W2"],
+				quotes: [{ id: "W2", text: piece }],
+			}),
+		);
+		const result = await querySource(
+			new Map([["local", async () => data]]),
+			{
+				instanceId: "local",
+				task,
+				text: `我${first}强调校样检查很重要是什么时候？`,
+				terms: [],
+				inputId: "question",
+				pick,
+			},
+			checks,
+		);
+		expect(result.startsWith("本机能查到的最早是")).toBe(true);
+		expect(result).toContain("未收录设备包括东楼终端、印刷室");
+		expect(result).toContain("2025-09-06");
+		expect(result).not.toContain("安排在下午");
+	}
+});

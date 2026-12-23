@@ -73,6 +73,32 @@ function splitAnswer(answer: string, quotes: Answer["quotes"]) {
 	return outside;
 }
 
+/** 只为同一快照中同一条原话上的完整登记粘贴纠号。异源同文和仅有文字没有出处都不能借证。 */
+function registeredSources(row: Row, text: string, rows: ReadonlyMap<string, Row>, used: ReadonlySet<string>) {
+	if (row.kind !== "words" || !row.target.composed || !row.target.origin || !row.target.text.includes(text)) return;
+	const origin = row.target.origin;
+	const candidates = new Map<string, Quote>();
+	for (const entry of rows.values()) {
+		if (entry.kind !== "decisions") continue;
+		const quote = originals(entry).find(
+			(q) => q.origin === origin && q.registeredPaste && q.text === text && completeQuote(q, text) === text,
+		);
+		if (quote) candidates.set(entry.id, quote);
+	}
+	const selected = [...candidates].filter(([id]) => used.has(id));
+	// ids 已选中登记依据时，允许只纠正 quotes 中的原话号。两边均未选中则不能新增依据。
+	if (selected.length || !used.has(row.id)) return selected;
+	// 同一段原话可支撑不同决定，同一决定的连续修订只列最近的实际匹配版本。
+	const latest = new Map<string, [string, Quote]>();
+	for (const pair of candidates) {
+		const [decision, version] = pair[0].split("@");
+		if (!decision) continue;
+		const prior = latest.get(decision);
+		if (!prior || Number(prior[0].split("@")[1]) < Number(version)) latest.set(decision, pair);
+	}
+	return [...latest.values()];
+}
+
 /** 按引号逐处配对。只认本次交给模型的编号，查证用同一份完整原文，不用拼接字符串或题干。 */
 function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, cardsRead: boolean) {
 	const parsed = response.safeParse(value);
@@ -88,12 +114,6 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 		return;
 	const segments = splitAnswer(answer, quotes);
 	if (!segments) return;
-	const outside = segments.join(" ");
-	for (const m of outside.matchAll(/D-[a-zA-Z0-9]{4}(?:@\d+)?|(?<![A-Za-z0-9])[CW]\d+(?![A-Za-z0-9])/gu)) {
-		const id = m[0];
-		if (!used.has(id) && !(id.startsWith("D-") && !id.includes("@") && ids.some((v) => v.startsWith(id + "@"))))
-			return;
-	}
 	if (
 		!ids.length &&
 		!(cardsRead && /^还没做(?:[。，,！!；;\s]|$)/u.test(answer)) &&
@@ -111,18 +131,57 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 	const citations: string[] = [];
 	const sentences = new Set<string>();
 	const matched: { q: Answer["quotes"][number]; source: Quote; full: string; pasted: boolean }[] = [];
+	const references = new Map<string, Set<string>>();
+	const cited = new Map<string, Quote>();
 	for (const q of quotes) {
 		const row = rows.get(q.id);
-		if (!row || !used.has(q.id) || !q.text.trim() || !checks.reply(q.text)) return;
-		const hit = originals(row)
+		if (!row || !q.text.trim() || !checks.reply(q.text)) return;
+		let id = q.id;
+		let corrected: [string, Quote][] | undefined;
+		let hit = originals(row)
 			.map((source) => ({ source, full: completeQuote(source, q.text) }))
 			.find((m) => m.full);
-		if (!hit?.full || !checks.reply(hit.full)) return;
+		if (hit && !used.has(q.id)) return;
+		if (!hit) {
+			corrected = registeredSources(row, q.text, rows, used);
+			const first = corrected?.[0];
+			if (!first) return;
+			id = first[0];
+			hit = { source: first[1], full: q.text };
+		}
+		if (!hit.full || !checks.reply(hit.full)) return;
 		const pasted = !!hit.source.registeredPaste && hit.source.text === q.text;
-		if (pasted ? row.kind !== "decisions" || hit.full !== q.text : q.text.length > 500) return;
-		matched.push({ q, source: hit.source, full: hit.full, pasted });
+		if (pasted ? rows.get(id)?.kind !== "decisions" || hit.full !== q.text : q.text.length > 500) return;
+		const targets = references.get(q.id) ?? new Set<string>();
+		for (const [ref, origin] of corrected ?? [[id, hit.source] as const]) {
+			targets.add(ref);
+			cited.set(ref, origin);
+			const entry = rows.get(ref);
+			const withdrawal = entry?.kind === "decisions" && entry.withdrawal === origin;
+			citations.push(`${ref} · ${when(origin.at).slice(0, 10)}${withdrawal ? "（撤回依据）" : ""}`);
+		}
+		references.set(q.id, targets);
+		matched.push({ q: { id, text: q.text }, source: hit.source, full: hit.full, pasted });
 	}
-	const checked: Answer = { answer: segments[0] ?? "", ids, quotes: [] };
+	// 同一个原话号可能还用于独立键入句。保留仍有引文的编号，只替换引号外已失效的旧号。
+	const actual = new Set(ids.flatMap((id) => [...(references.get(id) ?? [id])]));
+	// 模型原始 ids 已限六项。不能因为同一原段有多条经核实的决定出处而丢掉回答。
+	for (const [i, segment] of segments.entries()) {
+		segments[i] = segment.replace(/(?<![a-zA-Z0-9])W\d+(?![a-zA-Z0-9])/gu, (id) => {
+			const targets = references.get(id);
+			return targets && !targets.has(id) ? [...targets].join("、") : id;
+		});
+	}
+	const outside = segments.join(" ");
+	for (const m of outside.matchAll(/D-[a-zA-Z0-9]{4}(?:@\d+)?|(?<![A-Za-z0-9])[CW]\d+(?![A-Za-z0-9])/gu)) {
+		const id = m[0];
+		if (
+			!actual.has(id) &&
+			!(id.startsWith("D-") && !id.includes("@") && [...actual].some((v) => v.startsWith(id + "@")))
+		)
+			return;
+	}
+	const checked: Answer = { answer: segments[0] ?? "", ids: [...actual], quotes: [] };
 	// 连续并列的引文可直接合一。中间有解释时保留原位置和短引，不删除解释或跨来源搬动引文。
 	const omit = new Set<number>(),
 		keepParts = new Set<number>();
@@ -141,7 +200,6 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 		for (const i of same) (merge ? omit : keepParts).add(i);
 	}
 	for (const [i, { q, source, full, pasted }] of matched.entries()) {
-		citations.push(`${q.id} · ${when(source.at).slice(0, 10)}`);
 		if (!omit.has(i)) {
 			const excerpted = source.excerpt || (full !== q.text && (keepParts.has(i) || [...full].length > 300));
 			const text = excerpted ? q.text : full;
@@ -161,20 +219,23 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, 
 		!checks.reply(checked.answer)
 	)
 		return;
-	return { data: checked, citations, sentences, citedIds: new Set(quotes.map((q) => q.id)) };
+	return { data: checked, citations, sentences, cited };
 }
 
-function details(row: Row, input: LookupInput, data?: Answer, budget = 20000) {
+function details(row: Row, input: LookupInput, data?: Answer, budget = 20000, evidence?: Quote) {
 	const terms = (data?.quotes ?? []).filter((q) => q.id === row.id).map((q) => q.text.toLowerCase());
 	if (row.kind === "cards") return `看板快照 · ${row.id}\n${describeCard(row.target, input.progress)}`;
 	if (row.kind === "decisions") {
-		const limit = data ? Math.max(640, ...terms.map((t) => t.length)) : Math.floor(budget / (row.withdrawal ? 3 : 2));
+		const limit = data
+			? Math.max(640, evidence?.registeredPaste ? evidence.text.length : 0, ...terms.map((t) => t.length))
+			: Math.floor(budget / (row.withdrawal ? 3 : 2));
 		const body = versionText(
 			row.target,
 			row.next,
 			(s) => terms.filter((t) => s.toLowerCase().includes(t)).length,
 			terms,
 			limit,
+			evidence,
 		);
 		const withdrawal = row.withdrawal;
 		const note = withdrawal
@@ -213,6 +274,22 @@ function report(answer: string, records: LookupRecords, material: string[], chec
 	if (missing) gaps.push(`另有 ${missing} 份材料受限或过长，未展示。`);
 	lookupMaterials.push(...safe, ...gaps);
 	return { answer, lookupMaterials };
+}
+
+/** 是否匹配所问的具体表态由模型对照全文判读。程序只限定范围，不拿最早的关键词命中替它选日期。 */
+function scopeEarliest(input: LookupInput, records: LookupRecords, data: Answer) {
+	if (!/最早|头一回|第一次|首次/u.test(input.text)) return data.answer;
+	let answer = data.answer;
+	if (
+		data.quotes.length &&
+		!answer.startsWith("本机能查到的最早是") &&
+		!/没(?:能)?(?:查|找)到|未(?:查|找)到|无法(?:核实|确定)|没有(?:查到|找到|证据)/u.test(answer)
+	)
+		answer = "本机能查到的最早是" + answer;
+	const devices = records.uncollectedDevices;
+	if (devices?.length && !(answer.includes("未收录") && devices.every((name) => answer.includes(name))))
+		answer += `\n未收录设备包括${devices.join("、")}。`;
+	return answer;
 }
 
 export async function answerLookup(input: LookupInput, records: LookupRecords, checks: Checks): Promise<LookupReport> {
@@ -259,10 +336,10 @@ export async function answerLookup(input: LookupInput, records: LookupRecords, c
 				related.push(input.reference);
 			const material = related.flatMap((id) => {
 				const row = rows.get(id);
-				return row ? [details(row, input, data)] : [];
+				return row ? [details(row, input, data, undefined, accepted.cited.get(id))] : [];
 			});
-			const sources = [...new Set([...citations, ...data.ids.filter((id) => !accepted.citedIds.has(id))])];
-			const short = data.answer + (sources.length ? `\n出处 · ${sources.join(" ｜ ")}` : "");
+			const sources = [...new Set([...citations, ...data.ids.filter((id) => !accepted.cited.has(id))])];
+			const short = scopeEarliest(input, records, data) + (sources.length ? `\n出处 · ${sources.join(" ｜ ")}` : "");
 			if (!checks.reply(short)) continue;
 			const result = report(short, records, [...sentences, ...material], checks);
 			// 过长、受限等原因导致完整原句放不下时，不展示缺少可核对原句的节选。
