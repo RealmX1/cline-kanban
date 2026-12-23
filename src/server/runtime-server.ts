@@ -142,7 +142,10 @@ import {
 	verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue,
 } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
-import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
+import {
+	readTaskAssistanceModelProviderRoutingSettings,
+	reconcilePersistedAuxiliaryAiSharedRoute,
+} from "../model-provider-access/kanban-model-provider-settings";
 import {
 	checkPeerClaudeActivity,
 	getDeviceUsageOverview,
@@ -4178,6 +4181,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		.catch(() => deps.warn("驾驶舱回答索引暂不可核对"))
 		.finally(cockpitBackfill.request);
 
+	await reconcilePersistedAuxiliaryAiSharedRoute().catch(() => deps.warn("辅助 AI 共享首选补选失败，保留原配置。"));
 	// 启动即扫一次：账本里存的是绝对到期时刻，故 Kanban 停机期间流逝的时间自然计入，
 	// 重启后能直接把「停机时早就到期」的记录处理掉，不需要任何补偿逻辑。
 	taskClosureRecoveryMonitor.start();

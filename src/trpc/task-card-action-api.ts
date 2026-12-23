@@ -1459,7 +1459,12 @@ export function createTaskCardActionApi(
 			);
 			if (!record || (record.unconditionedStartWithoutReadinessReviewTaskFingerprint && !record.reports.length))
 				throw new TRPCError({ code: "NOT_FOUND", message: "该任务尚未进行开启复核。" });
-			return { review: record.review, report: record.reports.at(-1) ?? null };
+			const phase = record.review.phase;
+			const report =
+				phase === "human_decision_required" || phase === "no_remaining_work"
+					? record.reports.filter((entry) => entry.decision.conclusion === phase).at(-1)
+					: record.reports.at(-1);
+			return { review: record.review, report: report ?? null };
 		},
 		assessBacklogTaskStartReadiness: async (scope, input, evidence) =>
 			await runSeriallyForTaskCards(scope, [input.taskId], async () => {

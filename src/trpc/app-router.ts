@@ -3008,7 +3008,10 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 	saveProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(saveKanbanModelProviderProfileRequestSchema)
 		.output(saveKanbanModelProviderProfileResponseSchema)
-		.mutation(async ({ input }) => ({ ok: true as const, provider: await saveKanbanModelProviderProfile(input) })),
+		.mutation(async ({ input }) => {
+			const { sharedRoute, ...provider } = await saveKanbanModelProviderProfile(input);
+			return { ok: true as const, provider, sharedRoute };
+		}),
 	// 只按已保存档案 ID 探活；不进对端实例入口白名单（跨实例默认拒绝）。
 	testProvider: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(testKanbanModelProviderConnectionRequestSchema)

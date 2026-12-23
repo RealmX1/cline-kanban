@@ -7,8 +7,8 @@ const providerReferenceSchema = z
 	.max(80);
 /** 模型与凭据由 provider 档案持有；用途路由只保存引用。 */
 export const taskAssistanceModelProviderRoutingSettingsSchema = z.object({
-	preferredModelProviderId: providerReferenceSchema.nullable().default("minimax"),
-	fallbackModelProviderId: providerReferenceSchema.nullable().default("deepseek"),
+	preferredModelProviderId: providerReferenceSchema.nullable().default(null),
+	fallbackModelProviderId: providerReferenceSchema.nullable().default(null),
 });
 export type TaskAssistanceModelProviderRoutingSettings = z.infer<
 	typeof taskAssistanceModelProviderRoutingSettingsSchema
