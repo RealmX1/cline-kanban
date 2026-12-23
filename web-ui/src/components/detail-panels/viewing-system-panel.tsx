@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { DeletedTaskHistoryIcon } from "@/components/ui/deleted-task-history-icon";
 import { Tooltip } from "@/components/ui/tooltip";
+import { ViewingSystemCreationFilter } from "@/components/viewing-system-creation-filter";
 import { ViewingSystemProjectDeviceFilter } from "@/components/viewing-system-project-device-filter";
 import { ViewingSystemViewControls } from "@/components/viewing-system-view-controls";
 import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
@@ -400,6 +401,7 @@ export function ViewingSystemPanel({
 					) : null}
 					<TaskMessageRecoveryMenu host={host} />
 					<ViewingSystemProjectDeviceFilter model={model} />
+					<ViewingSystemCreationFilter model={model} />
 					<ViewingSystemViewControls model={model} />
 				</div>
 			</div>

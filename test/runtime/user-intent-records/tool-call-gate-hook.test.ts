@@ -176,7 +176,7 @@ it("建卡时间以快照日志为准：卡刚建好、还没重放进 board.jso
 	await expect(read("t0001")).rejects.toThrow();
 });
 
-it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有那一个问题和答复命令；答复后放行", async () => {
+it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有两种答复的后果和答复命令；答复后放行", async () => {
 	const decisionId = await dispatchThenRevise();
 	const denied = await hook({});
 	expect(denied).not.toBeNull();
@@ -185,7 +185,9 @@ it("依据的决定变了：这张卡提交前被拒绝，拒绝的话里有那�
 	};
 	expect(output.hookSpecificOutput).toMatchObject({ hookEventName: "PreToolUse", permissionDecision: "deny" });
 	expect(output.hookSpecificOutput.permissionDecisionReason).toContain(`${decisionId}@1 已被 ${decisionId}@2 取代`);
-	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("新的决定影响不影响你");
+	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("已有代码不用改就答 not_affected");
+	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("要改代码才答 adapted，先答复，再提交修正");
+	expect(output.hookSpecificOutput.permissionDecisionReason).toContain("没有新提交就不能推送、交回和部署");
 	// Codex 把命令包在 shell 里、字段形状不同，同样拦得住；推送、远端交回、本机部署也拦。
 	expect(await hook({ agent: "codex", command: ["bash", "-lc", "git push origin HEAD"] })).not.toBeNull();
 	expect(await hook({ command: "kanban cross-device-sync sync-task publish --validated abc" })).not.toBeNull();
@@ -369,3 +371,42 @@ it.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.platfo
 	},
 	100000,
 );
+
+it("原地工作卡仍须答复，答复后推送与交回免查修正提交且留下裁决，缺失工作树不能冒充原地工作", async () => {
+	const decisionId = await dispatchThenRevise();
+	const path = join(directory, "boards", "ws", "board.json");
+	const board = (worktreeMode?: string) =>
+		JSON.stringify({
+			columns: [{ id: "in_progress", cards: [{ id: TASK.taskId, createdAt: TASK.taskCreatedAt, worktreeMode }] }],
+		});
+	const publish = () =>
+		resolvePublicationRefusalForTask({
+			workspaceId: TASK.workspaceId,
+			taskId: TASK.taskId,
+			environment: { [USER_INTENT_RECORDS_STORAGE_ROOT_ENVIRONMENT_VARIABLE]: storage.rootDirectory },
+			resolveBoardFilePath: () => path,
+		});
+	const push = () => hook({ command: "git push origin HEAD" });
+	await writeFile(path, board("inplace"));
+	expect(await push()).toContain("还没有答复");
+	expect(await publish()).toContain("还没有答复");
+	await answerDecisionChange(storage, () => loadDecisionLedger(storage, UTTERANCES), {
+		task: TASK,
+		decisionId,
+		answering: { kind: "version", reference: `${decisionId}@2` },
+		answer: "adapted",
+		explanation: "需要修正代码。",
+	});
+	expect(await push()).toBeNull();
+	expect(await publish()).toBeNull();
+	const verdicts = (await readRecordLines(recordsPaths.gateVerdicts(storage.rootDirectory))).records;
+	expect(verdicts.map((v) => [v.commandKind, v.outcome])).toEqual([
+		["push", "blocked"],
+		["publish", "blocked"],
+		["push", "allowed"],
+		["publish", "allowed"],
+	]);
+	await writeFile(path, board());
+	expect(await push()).toContain("缺少答复后的本卡新提交");
+	expect(await publish()).toContain("缺少答复后的本卡新提交");
+});

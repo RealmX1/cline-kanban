@@ -166,6 +166,7 @@ export async function publishBoundVersionedRelease(input: {
 	directory: string;
 	release: BoundVersionedRelease;
 	assertMayWrite: (switching?: boolean) => Promise<void>;
+	guardPublication: (write: () => Promise<void>) => Promise<void>;
 }) {
 	return switchLocalDeploymentActiveRelease({
 		executionDirectory: input.directory,
@@ -173,6 +174,7 @@ export async function publishBoundVersionedRelease(input: {
 		expected: input.release.previousPointer,
 		releaseId: input.release.releaseId,
 		assertMayWrite: input.assertMayWrite,
+		guardPublication: input.guardPublication,
 	});
 }
 

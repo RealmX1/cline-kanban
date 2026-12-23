@@ -108,7 +108,7 @@ export function BacklogStartupAgentPicker(props: Props) {
 							{(pending.agentId ?? defaultAgentId) ? (
 								<AgentBrandIcon agentId={pending.agentId ?? defaultAgentId} size={15} />
 							) : null}
-							<span>切换为「{formatBacklogStartupAgent(pending.agentId ?? null, defaultAgentId)}」？</span>
+							<span>切换为「{formatBacklogStartupAgent(pending.agentId, defaultAgentId)}」？</span>
 						</AlertDialogTitle>
 					</AlertDialogHeader>
 					<AlertDialogBody>

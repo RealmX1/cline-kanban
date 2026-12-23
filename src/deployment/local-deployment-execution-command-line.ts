@@ -75,7 +75,7 @@ import {
 	readLocalRedeploymentJson,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
-import { deploymentIdentityAction } from "./local-redeployment-publication-predecessor";
+import { deploymentIdentityAction, readPublicationMarkerForTarget } from "./local-redeployment-publication-predecessor";
 import { prepareLocalRedeploymentRepairContinuation } from "./local-redeployment-repair-continuation";
 import { LocalRedeploymentFullValidationFailure } from "./local-redeployment-reverified-train";
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "./local-redeployment-runtime-restart-acceptance";
@@ -91,6 +91,7 @@ import {
 	cleanupLocalRedeploymentPostSuccessCandidateNodeModules,
 	pruneLocalDeploymentExecutions,
 } from "./local-redeployment-storage-governance";
+import { assertNoDeploymentTrainConflict, trainRefusalAction } from "./local-redeployment-train-gate";
 import {
 	assertLocalRedeploymentBackgroundNotificationCurrent,
 	dispatchLocalRedeploymentBackgroundValidation,
@@ -399,7 +400,13 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 				requestSha256 = frozen.requestSha256;
 				await assertRedeploymentResumePolicy(directory, frozen);
 				if (!existsSync(join(directory, "local-deployment-execution.json"))) {
+					const marker = await readPublicationMarkerForTarget(
+						frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
+					);
 					await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
+					// 先查已知冲突，避免长时间验证或把拒绝记成准备失败。
+
+					await assertNoDeploymentTrainConflict(frozen.request, marker?.deployedSourceCommit ?? null);
 					const targetBudget = await readLocalDeploymentTargetStageRecoveryBudget(
 						frozen.request,
 						"candidate_bootstrap",
@@ -478,7 +485,7 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 					nextAction: revoked
 						? null
 						: disposition === "agent_judgment_required"
-							? (restriction?.reason ?? deploymentIdentityAction)
+							? (restriction?.reason ?? trainRefusalAction(String(error)) ?? deploymentIdentityAction)
 							: error instanceof LocalRedeploymentFullValidationFailure && error.stage === "candidate_bootstrap"
 								? "保留失败原件和私有候选，核实是否为主线列车失败。修复原因后，同提交同环境重新运行完整列车。取得更新的有效绿灯后，在原授权内用包含恢复逻辑的已验证打包执行器，以新执行 ID 和 previousDeploymentExecution 绑定本次执行，重新检查同提交或后继。"
 								: error instanceof LocalRedeploymentQualityFailure

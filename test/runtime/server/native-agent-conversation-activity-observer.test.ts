@@ -363,8 +363,10 @@ describe("Codex 原生待输入核验的有界重试", () => {
 		);
 		const onAccepted = vi.fn();
 		const onActivity = vi.fn();
+		const onConversationRewind = vi.fn();
 		const onNativeReadiness = vi.fn();
 		const observer = createNativeAgentConversationActivityObserver({
+			onConversationRewind,
 			onAccepted,
 			onActivity,
 			readNativeActivity,
@@ -396,9 +398,28 @@ describe("Codex 原生待输入核验的有界重试", () => {
 				},
 			};
 		};
-		return { state, observer, observe, rewind, readNativeActivity, onAccepted, onActivity, onNativeReadiness };
+		return {
+			state,
+			observer,
+			observe,
+			rewind,
+			readNativeActivity,
+			onAccepted,
+			onActivity,
+			onNativeReadiness,
+			onConversationRewind,
+		};
 	}
 
+	it("水合旧回退信号不清除有效读数，仅新信号触发失效", async () => {
+		const target = fixture();
+		target.rewind();
+		await target.observe();
+		expect(target.onConversationRewind).not.toHaveBeenCalled();
+		target.state.summary = { ...target.state.summary, lastHookAt: Date.now() + 10 };
+		await target.observe();
+		expect(target.onConversationRewind).toHaveBeenCalledOnce();
+	});
 	it.each([true, false])("新输入边沿存在=%s 时，正常接受与历史补证只选择一个出口", async (hasLiveEvent) => {
 		const target = fixture();
 		target.state.summary = {
@@ -935,6 +956,73 @@ async function transcriptFixture() {
 	return { transcriptPath, summary };
 }
 
+it("用量按主会话合并重绘，交棒补读，旧代际与关闭后的读取不回写", async () => {
+	const { summary } = await transcriptFixture();
+	vi.useFakeTimers();
+	let current: RuntimeTaskSessionSummary = { ...summary, turnOwner: "agent", liveness: "live", userTurnKind: null };
+	const usage = {
+		usedTokens: 250001,
+		windowTokens: null,
+		source: "last_input" as const,
+		observedAtMs: 5,
+		recovery: "unknown" as const,
+	};
+	const read = vi.fn().mockResolvedValue(usage);
+	const publish = vi.fn();
+	const observer = createNativeAgentConversationActivityObserver({
+		readNativeActivity: async () => null,
+		onAccepted: vi.fn(),
+		readContextUsage: read,
+		onContextUsage: publish,
+	});
+	const observe = () => observer.observeTaskSessionSummary("ws", current, () => current);
+	try {
+		await observe();
+		await vi.advanceTimersByTimeAsync(400);
+		expect(publish).toHaveBeenCalledWith(expect.objectContaining({ nativeSessionId: "main" }), usage);
+		current = { ...current, contextUsage: usage };
+		await observe();
+		await vi.advanceTimersByTimeAsync(5100);
+		expect(read).toHaveBeenCalledOnce();
+		current = { ...current, turnOwner: "user", userTurnKind: "review" };
+		await observe();
+		await vi.advanceTimersByTimeAsync(400);
+		expect(read).toHaveBeenCalledTimes(2);
+		current = { ...current, lastOutputAt: 500 };
+		await observe();
+		current = { ...current, runtimeSessionIncarnationId: "changed" };
+		await vi.advanceTimersByTimeAsync(6000);
+		expect(publish).toHaveBeenCalledTimes(2);
+	} finally {
+		observer.dispose();
+		vi.useRealTimers();
+	}
+});
+it("退出保留尾读，瞬态缺证保留上次用量，只有明确失效才清空", async () => {
+	const { summary } = await transcriptFixture();
+	let current: RuntimeTaskSessionSummary = { ...summary, turnOwner: "agent", liveness: "live", userTurnKind: null };
+	const publish = vi.fn();
+	const read = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(null);
+	vi.useFakeTimers();
+	const observer = createNativeAgentConversationActivityObserver({
+		onAccepted: vi.fn(),
+		onContextUsage: publish,
+		readContextUsage: read,
+		readNativeActivity: async () => null,
+	});
+	try {
+		await observer.observeTaskSessionSummary("ws", current, () => current);
+		await vi.advanceTimersByTimeAsync(400);
+		expect(publish).not.toHaveBeenCalled();
+		current = { ...current, pid: null, liveness: "exited", turnOwner: "user", userTurnKind: "review" };
+		await observer.observeTaskSessionSummary("ws", current, () => current);
+		await vi.advanceTimersByTimeAsync(5500);
+		expect(publish).toHaveBeenCalledWith(expect.anything(), undefined);
+	} finally {
+		observer.dispose();
+		vi.useRealTimers();
+	}
+});
 function userRecord(uuid: string) {
 	return {
 		type: "user",

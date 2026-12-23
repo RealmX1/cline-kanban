@@ -396,7 +396,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 							/>
 							<CrossProjectTaskSwitcherRowAgentAndTitle
-								entryInProject={entryInProject}
+								entry={entry}
 								trailingStatus={
 									legalBackgroundWorkNotice && (
 										<span

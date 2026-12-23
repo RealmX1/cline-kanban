@@ -1,6 +1,8 @@
+import { getTaskWorktreePath } from "../workspace/task-worktree";
 // `kanban user-intent`：用户原话索引、决定台账、卡的依据登记、改口通知巡检和提交部署前的检查。
 // 记录都在本机的独立目录里（见 docs/user-utterances-and-decision-ledger.md），不经 runtime、不写看板状态；
 // 读看板只经 src/user-intent-records/kanban-host-access.ts。三问答与检查都是查表，不调用模型。
+
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
@@ -53,6 +55,7 @@ import {
 import {
 	answerDecisionChange,
 	answerWhoDependsOnDecision,
+	DECISION_CHANGE_ANSWER_GUIDANCE,
 	DECISION_CHANGE_ANSWERS,
 	declareTaskDecisionDependencies,
 	describeUtteranceQuoteDependency,
@@ -69,6 +72,7 @@ import {
 	readGateMode,
 	writeGateMode,
 } from "../user-intent-records/tool-call-gate";
+import { pushIncludesCorrection } from "../user-intent-records/tool-call-gate-hook";
 import {
 	type CollectionReport,
 	collectUtterances,
@@ -1323,16 +1327,14 @@ export function registerUserIntentCommand(program: Command): void {
 
 	userIntent
 		.command("answer")
-		.description(
-			"Answer the one question after a decision this task depends on changed: does it affect you, and if so what did you change.",
-		)
+		.description("答复依据变更，说明已有代码是否需要修改。")
 		.requiredOption("--decision <id>", "Decision id.")
 		.requiredOption(
 			"--answering <state>",
 			"The state you read and are answering: the new full reference (D-7k2m@3), or 'withdrawn'.",
 		)
-		.requiredOption("--answer <answer>", `${DECISION_CHANGE_ANSWERS.join(" | ")}.`)
-		.requiredOption("--explanation <text>", "One sentence: why not affected, or what you changed.")
+		.requiredOption("--answer <answer>", DECISION_CHANGE_ANSWER_GUIDANCE)
+		.requiredOption("--explanation <text>", "说明为什么不用改代码，或准备怎么改。代答时注明代答。")
 		.option("--task-id <id>", "The task; defaults to the invoking task.")
 		.option("--project-path <path>", "The task's project, when the id alone is ambiguous.")
 		.option("--json", "Print structured output.")
@@ -1503,15 +1505,44 @@ export function registerUserIntentCommand(program: Command): void {
 				const storage = await openStorage("read_only");
 				const host = createHost();
 				const taskId = options.taskId?.trim() || process.env.KANBAN_TASK_ID?.trim() || null;
+				let target: ReturnType<typeof resolveTaskCard> | undefined;
+				const resolveTarget = () => {
+					target ??= resolveTaskCard(host, options);
+					return target;
+				};
 				const verdict = await evaluateToolCallGate({
 					rootDirectory: storage.rootDirectory,
 					taskId,
 					commandKind: options.kind as GatedCommandKind,
-					resolveTaskCreatedAt: async () => (await resolveTaskCard(host, options)).card.taskCreatedAt,
+					hasCorrection:
+						(options.kind === "push" || options.kind === "publish") && taskId
+							? async (since) =>
+									pushIncludesCorrection(
+										"git push origin HEAD",
+										getTaskWorktreePath((await resolveTarget()).workspace.repoPath, taskId),
+										taskId,
+										since,
+										storage.now().getTime(),
+									)
+							: undefined,
+					resolveTask: async () => {
+						const { card } = await resolveTarget();
+						return { createdAt: card.taskCreatedAt, inplace: card.inplace };
+					},
 					now: storage.now,
 				});
 				return {
-					json: { outcome: verdict.outcome, pending: verdict.pending, error: verdict.error },
+					json: {
+						outcome: verdict.outcome,
+						pending: verdict.pending.map((p) => ({
+							...p,
+							change:
+								p.change.kind === "superseded"
+									? { kind: p.change.kind, currentReference: p.change.currentReference }
+									: p.change,
+						})),
+						error: verdict.error,
+					},
 					text:
 						verdict.outcome === "blocked"
 							? (verdict.message ?? "被拦下。")

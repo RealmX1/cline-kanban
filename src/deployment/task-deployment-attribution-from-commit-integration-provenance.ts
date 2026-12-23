@@ -48,12 +48,15 @@ const deploymentDeltaCommitIdentitiesByRangeCacheKey = new Map<
  * 部署区间里的全部提交（含 merge，merge 没有 patch-id、只走 exact）。按 (repo, range) 缓存：runtime 每 30s 对账都会
  * 用到同一批部署区间，区间内容不可变。
  */
-async function loadDeploymentDeltaCommitIdentities(
+export async function loadDeploymentDeltaCommitIdentities(
 	repositoryPath: string,
-	previousDeployedSourceCommit: string,
+	previousDeployedSourceCommit: string | null,
 	deployedSourceCommit: string,
 ): Promise<TaskCommitShaWithStablePatchId[] | null> {
-	const revisionRange = `${previousDeployedSourceCommit}..${deployedSourceCommit}`;
+	const revisionRange =
+		previousDeployedSourceCommit === null
+			? deployedSourceCommit
+			: `${previousDeployedSourceCommit}..${deployedSourceCommit}`;
 	const cacheKey = `${repositoryPath}\0${revisionRange}`;
 	const cached = deploymentDeltaCommitIdentitiesByRangeCacheKey.get(cacheKey);
 	if (cached) {
@@ -94,7 +97,7 @@ async function loadDeploymentDeltaCommitIdentities(
 	return await pending;
 }
 
-function toMatchedDeployedCommits(
+export function toMatchedDeployedCommits(
 	taskCommits: readonly ObservedTaskCommit[],
 	deploymentDeltaCommits: readonly TaskCommitShaWithStablePatchId[],
 ): RuntimePostDeployVerificationMatchedDeployedCommit[] {

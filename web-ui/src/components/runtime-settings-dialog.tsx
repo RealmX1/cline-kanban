@@ -13,6 +13,7 @@ import {
 	DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT,
 	DEFAULT_CODEX_MODEL_CONTEXT_WINDOW,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_AWAITING_USER_REPLY_GUARD_MODE,
+	DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS,
 	DEFAULT_IDLE_CONTEXT_COMPACTION_MODE,
@@ -492,6 +493,9 @@ function RuntimeSettingsDialogForm({
 	const [idleCompactionMinTokensDraft, setIdleCompactionMinTokensDraft] = useState<string>(
 		String(DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS),
 	);
+	const [conservativeTokens, setConservativeTokens] = useState(
+		String(DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS),
+	);
 	const [idleCompactionLeadMinutesDraft, setIdleCompactionLeadMinutesDraft] = useState<string>(
 		String(DEFAULT_IDLE_CONTEXT_COMPACTION_LEAD_TIME_BEFORE_EXPIRY_MINUTES),
 	);
@@ -777,6 +781,11 @@ function RuntimeSettingsDialogForm({
 			: "";
 	const isIdleCompactionDirty =
 		idleCompactionMode !== initialIdleCompactionConfig.mode ||
+		conservativeTokens.trim() !==
+			String(
+				initialIdleCompactionConfig.conservativeMinContextTokens ??
+					DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
+			) ||
 		idleCompactionMinTokensDraft.trim() !== String(initialIdleCompactionConfig.defaultMinContextTokens) ||
 		idleCompactionLeadMinutesDraft.trim() !== String(initialIdleCompactionConfig.leadTimeBeforeExpiryMinutes) ||
 		idleCompactionAwaitingReplyGuardMode !== initialIdleCompactionConfig.awaitingUserReplyGuardMode ||
@@ -944,6 +953,12 @@ function RuntimeSettingsDialogForm({
 		setClearClaudeAmbientEnvToNull(false);
 		const loadedIdleCompaction = config?.idleContextCompaction ?? createDefaultRuntimeIdleContextCompactionConfig();
 		setIdleCompactionMode(loadedIdleCompaction.mode);
+		setConservativeTokens(
+			String(
+				loadedIdleCompaction.conservativeMinContextTokens ??
+					DEFAULT_IDLE_CONTEXT_COMPACTION_CONSERVATIVE_MIN_CONTEXT_TOKENS,
+			),
+		);
 		setIdleCompactionMinTokensDraft(String(loadedIdleCompaction.defaultMinContextTokens));
 		setIdleCompactionLeadMinutesDraft(String(loadedIdleCompaction.leadTimeBeforeExpiryMinutes));
 		setIdleCompactionAwaitingReplyGuardMode(loadedIdleCompaction.awaitingUserReplyGuardMode);
@@ -1295,13 +1310,14 @@ function RuntimeSettingsDialogForm({
 			const parsedIdle = runtimeIdleContextCompactionConfigSchema.safeParse({
 				mode: idleCompactionMode,
 				defaultMinContextTokens: minTokensNumeric,
+				conservativeMinContextTokens: Number(conservativeTokens.trim()),
 				leadTimeBeforeExpiryMinutes: leadMinutesNumeric,
 				awaitingUserReplyGuardMode: idleCompactionAwaitingReplyGuardMode,
 				harnessOverrides: nextHarnessOverrides,
 			});
 			if (!parsedIdle.success) {
 				setSaveError(
-					"Idle auto-compaction: min context tokens must be 10,000–2,000,000, lead time 1–60 minutes, and per-harness idle override 1–720 minutes.",
+					"Idle auto-compaction: minimum and conservative minimum context tokens must be 10,000–2,000,000, lead time 1–60 minutes, and per-harness idle override 1–720 minutes.",
 				);
 				return;
 			}
@@ -1998,6 +2014,11 @@ function RuntimeSettingsDialogForm({
 								preserving TUI drafts. Claude Code is always skipped because it manages Idle Compaction
 								natively.
 							</p>
+							<p className="text-text-secondary text-[13px] mt-0 mb-2.5">
+								Without verified lossless recovery in the same session, Kanban uses the higher of the configured
+								minimum and the conservative minimum. Both the local checks and the AI classifier must confirm
+								completion. Deterministic-only mode skips these sessions.
+							</p>
 							<div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mb-2.5">
 								<label className="flex flex-col gap-1 text-[12px] text-text-secondary">
 									Min context tokens
@@ -2009,8 +2030,23 @@ function RuntimeSettingsDialogForm({
 										step={10_000}
 										aria-label="Idle auto-compaction minimum context tokens"
 										value={idleCompactionMinTokensDraft}
-										disabled={controlsDisabled || idleCompactionMode === "off"}
+										disabled={controlsDisabled}
 										onChange={(event) => setIdleCompactionMinTokensDraft(event.target.value)}
+										className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+									/>
+								</label>
+								<label className="flex flex-col gap-1 text-[12px] text-text-secondary">
+									Conservative minimum tokens
+									<input
+										id="idle-context-compaction-conservative-tokens-input"
+										type="number"
+										min={10_000}
+										max={2_000_000}
+										step={10_000}
+										aria-label="Idle auto-compaction conservative minimum tokens"
+										value={conservativeTokens}
+										disabled={controlsDisabled}
+										onChange={(event) => setConservativeTokens(event.target.value)}
 										className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
 									/>
 								</label>
@@ -2081,11 +2117,7 @@ function RuntimeSettingsDialogForm({
 											aria-label="Antigravity idle auto-compaction minimum context tokens"
 											placeholder={`Default (${idleCompactionMinTokensDraft || DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS})`}
 											value={idleCompactionAntigravityMinTokensDraft}
-											disabled={
-												controlsDisabled ||
-												idleCompactionMode === "off" ||
-												!idleCompactionAntigravityEnabled
-											}
+											disabled={controlsDisabled}
 											onChange={(event) => setIdleCompactionAntigravityMinTokensDraft(event.target.value)}
 											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
 										/>
@@ -2132,9 +2164,7 @@ function RuntimeSettingsDialogForm({
 											aria-label="Codex idle auto-compaction minimum context tokens"
 											placeholder={`Default (${idleCompactionMinTokensDraft || DEFAULT_IDLE_CONTEXT_COMPACTION_MIN_CONTEXT_TOKENS})`}
 											value={idleCompactionCodexMinTokensDraft}
-											disabled={
-												controlsDisabled || idleCompactionMode === "off" || !idleCompactionCodexEnabled
-											}
+											disabled={controlsDisabled}
 											onChange={(event) => setIdleCompactionCodexMinTokensDraft(event.target.value)}
 											className="w-full rounded-md border border-border bg-surface-2 px-2 py-1 text-[12px] font-mono text-text-primary disabled:opacity-40"
 										/>

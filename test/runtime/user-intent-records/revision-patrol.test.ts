@@ -511,30 +511,33 @@ it("看板说送达了、对方的转录在却读不出内容：写未知，不�
 	expect(state.sent).toHaveLength(1);
 });
 
-it("「查不出来而拦住」的待处理条目：最近一天不再发生之后自动关闭", async () => {
-	await dispatchThenRevise();
-	const state = newState();
-	await appendRecordLines(recordsPaths.gateVerdicts(directory), [
-		{
-			v: 1,
-			recordType: "gate_verdict",
-			at: clock.toISOString(),
-			taskId: "t0001",
-			commandKind: "commit",
-			mode: "block",
-			outcome: "blocked",
-			blockReason: "depended_decision_state_unknown",
-			pendingReferences: [],
-			elapsedMs: 3,
-			error: "依据登记的记录里有读不懂的行",
-		},
-	]);
-	const reported = await patrol(state);
-	expect(reported.openPendingItems.map((item) => item.mergeKey)).toContain("gate-unknown-state-blocks");
-	clock = new Date(clock.getTime() + 50 * 60 * 60_000);
-	const later = await patrol(state);
-	expect(later.openPendingItems.map((item) => item.mergeKey)).not.toContain("gate-unknown-state-blocks");
-});
+it.each(["depended_decision_state_unknown", "check_timeout"])(
+	"依据核验未完成 %s 的待处理条目在最近一天不再发生后自动关闭",
+	async (blockReason) => {
+		await dispatchThenRevise();
+		const state = newState();
+		await appendRecordLines(recordsPaths.gateVerdicts(directory), [
+			{
+				v: 1,
+				recordType: "gate_verdict",
+				at: clock.toISOString(),
+				taskId: "t0001",
+				commandKind: "commit",
+				mode: "block",
+				outcome: "blocked",
+				blockReason,
+				pendingReferences: [],
+				elapsedMs: 3,
+				error: "依据登记的记录里有读不懂的行",
+			},
+		]);
+		const reported = await patrol(state);
+		expect(reported.openPendingItems.map((item) => item.mergeKey)).toContain("gate-unknown-state-blocks");
+		clock = new Date(clock.getTime() + 50 * 60 * 60_000);
+		const later = await patrol(state);
+		expect(later.openPendingItems.map((item) => item.mergeKey)).not.toContain("gate-unknown-state-blocks");
+	},
+);
 
 it("主会话转录缺失时，侧会话可读不能证明没到。明确失败后，主会话重启就能重发一次", async () => {
 	await dispatchThenRevise();

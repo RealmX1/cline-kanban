@@ -6,9 +6,34 @@
 
 import {
 	type GetTaskCreationOriginResponse,
+	type GetTaskCreatorCategoriesRequest,
 	getTaskCreationOriginResponseSchema,
+	TASK_CREATION_SOURCES,
+	taskCreationSourcesResponseSchema,
 } from "@runtime-task-creation-origin-contract";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+
+export async function fetchTaskCreationSources(
+	workspaceId: string,
+	tasks: GetTaskCreatorCategoriesRequest["tasks"],
+	signal: AbortSignal,
+) {
+	const result = await getRuntimeTrpcClient(workspaceId).workUnit.getTaskCreatorCategories.query(
+		{ tasks, includeSources: true },
+		{ signal, context: { sendAsIndependentHttpRequest: true } },
+	);
+	if (Array.isArray(result)) throw new Error("对端尚不支持创建来源筛选");
+	const { matches, sources } = taskCreationSourcesResponseSchema.parse(result);
+	if (matches.length !== tasks.length || (sources && sources.length !== tasks.length))
+		throw new Error("任务创建来源返回数量不符");
+	// 旧设备没有 sources，更新的设备可能只在部分卡上使用了尚不认识的来源。
+	return matches.map((match, index) => {
+		const known = TASK_CREATION_SOURCES.find((source) => source === sources?.[index]);
+		if (known) return known;
+		if (match === null) return null;
+		return match ? ("manual" as const) : ("legacy_non_manual" as const);
+	});
+}
 
 export type TaskCreationOriginReadResult =
 	| { taskCreationOriginReadOutcome: "read"; response: GetTaskCreationOriginResponse }

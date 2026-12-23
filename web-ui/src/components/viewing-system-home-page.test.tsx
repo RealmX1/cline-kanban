@@ -405,6 +405,22 @@ describe("ViewingSystemHomePage", () => {
 		expect(host.onOpenTaskInProject).toHaveBeenCalledTimes(1);
 	});
 
+	it("来源部分选中时标示筛选后的待审数，避免沿用项目总计", () => {
+		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemCreationFilter, "manual,task_agent");
+		renderBoard(
+			makeHost({
+				projects: [
+					makeProject("project-a", [], {
+						taskCounts: { backlog: 0, in_progress: 0, review: 3, validation: 0, trash: 0 },
+					}),
+				],
+			}),
+		);
+		expect(
+			container.querySelector('[data-testid="board-scope-all-projects-home-page-summary"]')?.textContent,
+		).toContain("0 awaiting you (filtered)");
+	});
+
 	it("页头：不重复渲染 h1 项目名，摘要与筛选/新任务 同处一个工具栏，新任务 走 Board Scope 建卡", () => {
 		const host = makeHost();
 		renderBoard(host);
@@ -414,7 +430,11 @@ describe("ViewingSystemHomePage", () => {
 		expect(header.querySelector('[data-testid="board-scope-all-projects-home-page-summary"]')?.textContent).toBe(
 			"2 projects · 1 live · 2 awaiting you",
 		);
-		expect(header.querySelector('[data-testid="viewing-system-project-device-filter"]')).not.toBeNull();
+		expect(
+			header
+				.querySelector('[data-testid="viewing-system-project-device-filter"]')
+				?.nextElementSibling?.getAttribute("data-testid"),
+		).toBe("viewing-system-creation-filter");
 		expect(header.querySelector('[data-testid="viewing-system-view-controls"]')).not.toBeNull();
 		act(() =>
 			queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
