@@ -3164,6 +3164,15 @@ export default function App(): ReactElement {
 				{otherProjectTaskCardActionHandlers.otherProjectTaskCardActionConfirmationDialogs}
 				<TaskSpotlightSearchDialog
 					controller={taskSpotlightSearch}
+					onSearchEvidence={(evidenceQuery) => {
+						const projects = taskSpotlightSearch.filterSelection.selectedProjectIds;
+						taskLookupWorkbench.open({
+							evidenceQuery,
+							workspaceIds: [...projects],
+							allProjects: !projects.size && taskSpotlightSearch.includeOtherProjects,
+						});
+						taskSpotlightSearch.close();
+					}}
 					onAskTaskLookupAgent={(questionText) => {
 						if (taskSpotlightSearch.isTaskLookupUnavailable) return;
 						const filters = taskSpotlightSearch.filterSelection;

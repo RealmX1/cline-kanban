@@ -3228,7 +3228,9 @@ export function registerTaskCommand(program: Command): void {
 	const task = program
 		.command("task")
 		.alias("tasks")
-		.description("管理看板任务。用 task lookup --status 确认已启用热索引后，按意图找旧卡优先用 task lookup --hot。");
+		.description(
+			"管理看板任务。跨设备查讨论、决定或原话用 task search。用 task lookup --status 确认已启用热索引后，按意图找旧卡优先用 task lookup --hot。",
+		);
 	task
 		.option("--instance <name|id>", "把命令指向另一个已配对实例（显示名或持久实例 ID）；须同时给出 --project。")
 		.option("--project <workspaceId>", "所属实例上的项目 ID；只与 --instance 一起使用。")
@@ -3599,7 +3601,10 @@ export function registerTaskCommand(program: Command): void {
 						allProjects: options.allProjects,
 						includeToolOutput: options.includeToolOutput,
 						limit: options.limit,
+						verificationRun: Boolean(process.env.KANBAN_VERIFICATION_ID),
 					});
+					if (result.coverageStatus === "unavailable")
+						return { ok: false, error: "未能检索任何项目，请检查范围、设备连接和访问权限后重试。", ...result };
 					return { ok: true, ...result };
 				});
 			},

@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
 import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
-import { mergeWorkspaceDecisions } from "../../../src/task-indexing-support/workspace-decision-evidence";
+import {
+	createDecisionReader,
+	mergeWorkspaceDecisions,
+} from "../../../src/task-indexing-support/workspace-decision-evidence";
 
 const store = vi.hoisted(() => ({ read: vi.fn(), utterances: vi.fn() }));
 vi.mock("../../../src/user-intent-records/records-storage", () => ({
@@ -11,6 +14,14 @@ vi.mock("../../../src/user-intent-records/records-storage", () => ({
 	recordsPaths: { formatVersion: () => "format", decisionChanges: () => "changes" },
 	readRecordLines: store.read,
 }));
+it("同一次查询读一次决定台账，新查询不沿用旧投影", async () => {
+	store.read.mockReset().mockResolvedValue({ records: [], unreadableLineCount: 0 });
+	const read = createDecisionReader();
+	await Promise.all([read(), read()]);
+	expect(store.read).toHaveBeenCalledTimes(1);
+	await createDecisionReader()();
+	expect(store.read).toHaveBeenCalledTimes(2);
+});
 vi.mock("../../../src/user-intent-records/utterance-index", async (importOriginal) => ({
 	...(await importOriginal<object>()),
 	loadUtteranceIndex: store.utterances,
@@ -72,6 +83,12 @@ it("只合并当前工作区、代次和原生身份仍匹配的已核验台账�
 		excerpt: expect.stringContaining("D-test@1"),
 	});
 	expect((await run("local", "有效")).hits).toEqual([]);
+	store.read.mockResolvedValueOnce({ records: [record, { ...record, decisionId: "D-pair" }], unreadableLineCount: 0 });
+	const decisions = (await run("local")).hits;
+	expect(decisions.map((hit) => hit.excerpt).sort()).toEqual([
+		"D-pair@1 · 有效 · 选定全局样式",
+		"D-test@1 · 有效 · 选定全局样式",
+	]);
 	record.content = "改写全局样式";
 	expect((await run("local")).hits).toEqual([]);
 	expect((await run("local", "D-test@1")).hits[0].excerpt).toContain("未核对");

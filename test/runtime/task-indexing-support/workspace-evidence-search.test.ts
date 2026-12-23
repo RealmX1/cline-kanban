@@ -80,6 +80,33 @@ afterEach(async () => {
 });
 
 describe("项目会话证据索引", () => {
+	it("已登记但未初始化的空项目可读，投影缺失仍拒绝", async () => {
+		const snapshot = { commitId: null, board: null, sessions: {} };
+		vi.mocked(readRegisteredWorkspaceBoardAndSessionsReadOnly)
+			.mockResolvedValueOnce({ ...snapshot, kind: "uninitialized" })
+			.mockResolvedValueOnce({ ...snapshot, kind: "projection" });
+		expect(await search("a", query)).toMatchObject({ cards: 0, sessions: 0, indexed: 0, hits: [], gaps: [] });
+		await expect(search("a", query)).rejects.toThrow("看板不可读");
+	});
+	it("标题和正文拆开的受限读数也不能进入概况", async () => {
+		const { cards } = workspace();
+		cards[0].title = "本周配额";
+		cards[0].prompt = "示例测试 51%";
+		read.mockResolvedValue(page([]));
+		expect((await search("a", { ...query, query: "示例测试" })).hits).toEqual([]);
+		expect((await search("a", { ...query, query: "abc12" })).hits[0]?.taskId).toBe("abc12");
+	});
+	it("取消后不再读取下一页，释放队列给后续查询", async () => {
+		workspace();
+		const abort = new AbortController();
+		read.mockImplementationOnce(async () => {
+			abort.abort();
+			return page([], "next");
+		});
+		await expect(search("a", query, undefined, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
+		expect(read).toHaveBeenCalledTimes(1);
+		expect((await search("a", query)).hits[0]?.excerpt).toBe(query.query);
+	});
 	it("优先复核上轮已索引的结果，后续冷会话耗尽预算仍保留命中", async () => {
 		workspace();
 		await search("a", query);

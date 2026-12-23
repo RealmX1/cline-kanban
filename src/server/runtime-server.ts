@@ -3046,12 +3046,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			searchWorkspaceEvidence,
-			searchTaskEvidence: async (input) =>
+			searchTaskEvidence: async (input, signal) =>
 				searchTaskEvidence(
 					input,
 					(await deps.workspaceRegistry.buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability(null))
 						.projects,
 					searchWorkspaceEvidence,
+					signal,
 				),
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,

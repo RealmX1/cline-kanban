@@ -4,6 +4,7 @@ import { taskEvidenceSearchSchema } from "../../../src/core/task-evidence-search
 import {
 	evidenceRelevance,
 	extractSearchPassages,
+	hitRelevance,
 	safeSlice,
 	safeText,
 	TaskEvidenceIndex,
@@ -28,6 +29,116 @@ const messages: RuntimeTaskChatMessage[] = [
 ];
 
 describe("会话证据搜索", () => {
+	it("大量概况与长回复同词时，最新的短原话仍能进前列；决定状态不挤掉正文命中", () => {
+		const index = new TaskEvidenceIndex();
+		const allowed = new Set<string>();
+		try {
+			for (let i = 0; i < 80; i++) {
+				const owner = String(i);
+				allowed.add(owner);
+				index.replace(
+					owner,
+					{ ...card, id: owner },
+					null,
+					[
+						{
+							kind: i < 60 ? "overview" : "discussion",
+							timestamp: i,
+							text: `跨设备${"概况".repeat(100)}${i}`,
+							messageId: owner,
+						},
+					],
+					owner,
+				);
+			}
+			allowed.add("latest");
+			index.replace(
+				"latest",
+				card,
+				"side",
+				[{ kind: "user_prompt", timestamp: 100, text: "是跨设备的", messageId: "quote" }],
+				"new",
+			);
+			const find = (query: string) => index.find({ query, includeToolOutput: false, limit: 5 }, allowed);
+			expect(find("跨设备")[0]?.messageId).toBe("quote");
+			allowed.add("decision");
+			index.replace(
+				"decision",
+				card,
+				"side",
+				[
+					{
+						kind: "decision",
+						timestamp: 101,
+						decision: { reference: "D-abcd@1", status: "有效" },
+						messageId: "m",
+						text: `D-abcd@1 ${"甲".repeat(300)}目标词${"乙".repeat(300)}`,
+					},
+				],
+				"v",
+			);
+			const hit = find("目标词")[0];
+			expect(hit.excerpt.length).toBeLessThanOrEqual(240);
+			expect(hit.excerpt).toContain("D-abcd@1 · 有效 · ");
+			expect(hit.excerpt).toContain("目标词");
+			expect(hitRelevance("有效 目标词", { ...hit, exact: false })).toBeLessThan(1);
+		} finally {
+			index.close();
+		}
+	});
+	it("工程长文中的其他段落独立保留，跨行读数仍不返回", () => {
+		const text = "新增会话检索。\n统计模型用量。\n\n测试查卡延迟。降幅约 69%。\n\n周限\n85%。\n\n复查命中。";
+		expect(safeText(text)).toContain("测试查卡延迟");
+		expect(safeText(text)).toContain("复查命中");
+		expect(safeText(text)).not.toContain("85%");
+	});
+	it("过滤原生限额错误、换行和结构化答案分散的受限读数", () => {
+		for (const raw of [
+			"rate_limit_exceeded",
+			"You've hit your weekly limit",
+			"已达到使用上限",
+			"额度\n55%",
+			"用量 38％",
+			"周限\n剩余不多",
+		]) {
+			expect(safeText(raw)).toBe("");
+		}
+		const pair: RuntimeTaskChatMessage[] = [
+			{
+				id: "q",
+				role: "tool",
+				createdAt: 1,
+				content: "配额如何？",
+				meta: { toolName: "AskUserQuestion", toolCallId: "q", toolRole: "call" },
+			},
+			{ id: "a", role: "tool", createdAt: 2, content: "80%", meta: { toolCallId: "q", toolRole: "result" } },
+		];
+		expect(extractSearchPassages(pair, true, false)).toEqual([]);
+		expect(safeText("项目进度 80%")).toBe("项目进度 80%");
+	});
+	it("按短英文独立词匹配，短标题和末尾余块不挤掉同一来源中更完整的证据", () => {
+		const index = new TaskEvidenceIndex();
+		try {
+			const find = (query: string) => index.find({ query, limit: 1, includeToolOutput: false }, new Set(["s"]));
+			const entry = { kind: "overview" as const, messageId: null, timestamp: 1 };
+			index.replace(
+				"s",
+				card,
+				null,
+				[
+					{ ...entry, text: "main" },
+					{ ...entry, text: "跨设备 AI 查卡效果" },
+					{ ...entry, text: "路径" },
+					{ ...entry, text: `路径与缓存如何协作${"。".repeat(4450)}路径` },
+				],
+				"1",
+			);
+			expect(find("AI")[0]?.excerpt).toContain("AI 查卡");
+			expect(find("路径 缓存")[0]?.excerpt).toContain("路径与缓存");
+		} finally {
+			index.close();
+		}
+	});
 	it("拒绝理由、放弃追问与已合并的无编号原始工具结果均须与题面联合过滤", () => {
 		const question: RuntimeTaskChatMessage = {
 			id: "q",

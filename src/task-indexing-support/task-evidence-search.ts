@@ -18,10 +18,17 @@ import {
 	createPeerKanbanInstanceIngressTrpcClient,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 import { readPeerKanbanInstanceProjectCatalog } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
-import { evidenceRelevance } from "./task-evidence-index";
+import { hitRelevance } from "./task-evidence-index";
+import { createDecisionReader } from "./workspace-decision-evidence";
 
 type Project = Pick<RuntimeProjectSummary, "id" | "name" | "gitRemoteOriginUrl">;
-type Search = (workspaceId: string, query: EvidenceQuery, deadline?: number) => Promise<WorkspaceEvidence>;
+type Search = (
+	workspaceId: string,
+	query: EvidenceQuery,
+	deadline?: number,
+	signal?: AbortSignal,
+	readDecisions?: ReturnType<typeof createDecisionReader>,
+) => Promise<WorkspaceEvidence>;
 interface Member {
 	project: Project;
 	device: string;
@@ -50,7 +57,9 @@ export async function searchTaskEvidence(
 	input: TaskEvidenceSearch,
 	local: Project[],
 	search: Search,
+	signal?: AbortSignal,
 ): Promise<EvidenceResult> {
+	signal?.throwIfAborted();
 	const deadline = Date.now() + 90_000;
 	const gaps: string[] = [];
 	const members: Member[] = local.map((project) => ({ project, device: "本机", instance: "local", search }));
@@ -60,7 +69,10 @@ export async function searchTaskEvidence(
 	});
 	await Promise.all(
 		peers.map(async (peer) => {
-			const catalog = await readPeerKanbanInstanceProjectCatalog(peer, { requestTimeoutMs: 4000 }).catch(() => null);
+			const catalog = await readPeerKanbanInstanceProjectCatalog(peer, { requestTimeoutMs: 4000, signal }).catch(
+				() => null,
+			);
+			signal?.throwIfAborted();
 			const current = catalog?.reachability.status === "reachable" && !catalog.projectsAreFromLastSuccessfulRead;
 			if (!current)
 				gaps.push(
@@ -87,7 +99,7 @@ export async function searchTaskEvidence(
 									},
 								);
 								return workspaceEvidenceSchema.parse(
-									await client.runtime.searchWorkspaceEvidence.mutate(query),
+									await client.runtime.searchWorkspaceEvidence.mutate(query, { signal }),
 								);
 							}
 						: null,
@@ -95,41 +107,47 @@ export async function searchTaskEvidence(
 			}
 		}),
 	);
-	if (input.workspaceId && !members.some((m) => m.project.id === input.workspaceId))
-		return {
-			scope: "same_repository",
-			includeToolOutput: input.includeToolOutput,
-			gaps: [...gaps, "找不到指定项目，未扩大范围"],
-			coverage: [],
-			hits: [],
-		};
-	const targets = selectEvidenceMembers(members, input.workspaceId);
-	if (!input.allProjects) {
-		const anchor = targets[0];
+	signal?.throwIfAborted();
+	// 每个明确选中的项目分别做同源扩展，找不到的只记缺口，不能将空选择退化为全库。
+	const selected = new Set<Member>(input.allProjects ? members : []);
+	const selectedOrigins = new Set<string>();
+	const ids = input.workspaceIds ?? (input.workspaceId ? [input.workspaceId] : []);
+	for (const id of new Set(ids)) {
+		const anchor = members.find((m) => m.project.id === id);
+		if (!anchor) {
+			gaps.push(`找不到指定项目 ${id}，未扩大范围`);
+			continue;
+		}
+		const targets = selectEvidenceMembers(members, id);
+		for (const target of targets) selected.add(target);
 		const origin = deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl(anchor.project.gitRemoteOriginUrl);
-		if (!origin) gaps.push("当前项目缺少可核验的网络仓库来源，仅搜索指定工作区");
-		else if (
-			members.some(
-				(m) =>
-					!targets.includes(m) &&
-					deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl(m.project.gitRemoteOriginUrl) === origin,
-			)
-		)
-			gaps.push("同一设备存在多个同源副本，未自动合并");
+		if (!origin) gaps.push(`${anchor.device} · ${anchor.project.id} 缺少可核验的网络仓库来源，仅搜索指定工作区`);
+		else selectedOrigins.add(origin);
 	}
+	for (const member of members) {
+		if (selected.has(member)) continue;
+		const origin = deriveCrossDeviceRepositoryIdentityKeyFromGitRemoteUrl(member.project.gitRemoteOriginUrl);
+		if (origin && selectedOrigins.has(origin))
+			gaps.push(`${member.device} · ${member.project.id} 所在设备有多个同源副本，未自动合并`);
+	}
+	const targets = [...selected];
+	if (!targets.length) gaps.push("没有可检索的项目，请检查项目登记与设备连接");
 	const limit = pLimit(4);
+	const readDecisions = createDecisionReader();
 	const query = { query: input.query, includeToolOutput: input.includeToolOutput, limit: input.limit };
 	const results = await Promise.all(
 		targets.map((member) =>
 			limit(async () => {
+				signal?.throwIfAborted();
 				const workspaceId = member.project.id;
 				let reason = member.reason;
 				let result: WorkspaceEvidence | undefined;
 				if (Date.now() >= deadline) reason = "查询超时，未覆盖此项目";
 				else if (member.search) {
 					try {
-						result = await member.search(workspaceId, query, deadline);
+						result = await member.search(workspaceId, query, deadline, signal, readDecisions);
 					} catch (error) {
+						signal?.throwIfAborted();
 						reason =
 							member.instance === "local"
 								? "本地项目读取失败"
@@ -144,24 +162,35 @@ export async function searchTaskEvidence(
 					gaps: [reason ?? "不可用"],
 				};
 				return {
-					coverage: { ...coverage, workspaceId, project: member.project.name, device: member.device },
+					coverage: {
+						...coverage,
+						workspaceId,
+						project: member.project.name,
+						device: member.device,
+						searched: Boolean(result),
+					},
 					hits: hits.map((hit, rank) => ({
 						...hit,
 						workspaceId,
-						score: (hit.exact ? 1 : evidenceRelevance(input.query, hit.excerpt)) / (60 + rank + 1),
+						score: hitRelevance(input.query, hit) / (60 + rank + 1),
 					})),
 				};
 			}),
 		),
 	);
+	signal?.throwIfAborted();
+	const coverage = results.map((r) => r.coverage);
+	const incomplete =
+		gaps.length > 0 || coverage.some((c) => !c.searched || c.indexed < c.sessions || c.gaps.length > 0);
 	const hits = results
 		.flatMap((r) => r.hits)
 		.sort((a, b) => Number(b.exact) - Number(a.exact) || b.score - a.score || b.timestamp - a.timestamp);
 	return {
-		scope: input.allProjects ? "all_projects" : "same_repository",
+		scope: input.allProjects ? "all_projects" : input.workspaceIds ? "selected_projects" : "same_repository",
 		includeToolOutput: query.includeToolOutput,
-		gaps,
-		coverage: results.map((r) => r.coverage),
+		gaps: [...new Set(gaps)],
+		coverage,
+		coverageStatus: !coverage.some((c) => c.searched) ? "unavailable" : incomplete ? "partial" : "complete",
 		hits: hits.slice(0, input.limit),
 	};
 }

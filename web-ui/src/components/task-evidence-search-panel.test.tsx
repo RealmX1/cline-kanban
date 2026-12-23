@@ -5,12 +5,14 @@ import { afterEach, expect, it, vi } from "vitest";
 import { TaskEvidenceSearchPanel } from "./task-evidence-search-panel";
 
 const mutate = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/use-is-mobile", () => ({ useIsMobile: () => true }));
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({ support: { searchTaskEvidence: { mutate } } }),
 }));
 
 type Result = RuntimeAppRouterOutputs["support"]["searchTaskEvidence"];
 const coverage = {
+	searched: true,
 	device: "本机",
 	project: "test",
 	workspaceId: "a",
@@ -21,6 +23,7 @@ const coverage = {
 };
 const response: Result = {
 	scope: "same_repository",
+	coverageStatus: "partial",
 	coverage: [coverage],
 	gaps: ["设备 B 离线"],
 	hits: [],
@@ -54,7 +57,7 @@ afterEach(async () => {
 	mutate.mockReset();
 });
 
-async function mount(all = false) {
+async function mount(all = false, initialQuery?: string, selectedProjects?: string[], hasLocalContext = true) {
 	const host = document.createElement("div");
 	document.body.append(host);
 	const root = createRoot(host);
@@ -69,6 +72,10 @@ async function mount(all = false) {
 			root.render(
 				<TaskEvidenceSearchPanel
 					workspaceId="a"
+					projects={selectedProjects?.map((id) => ({ id, name: id }))}
+					selectedProjects={selectedProjects}
+					hasLocalContext={hasLocalContext}
+					initialQuery={initialQuery}
 					projectName="项目 A"
 					hidden={hidden}
 					includeAllProjectsByDefault={all}
@@ -81,10 +88,11 @@ async function mount(all = false) {
 	const field = host.querySelector("input");
 	const form = host.querySelector("form");
 	if (!field || !form) throw Error("缺少输入框");
-	await act(async () => {
-		Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, "查找");
-		field.dispatchEvent(new Event("input", { bubbles: true }));
-	});
+	if (initialQuery === undefined)
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, "查找");
+			field.dispatchEvent(new Event("input", { bubbles: true }));
+		});
 	const submit = () =>
 		act(async () => {
 			form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
@@ -109,6 +117,7 @@ it("默认本项目，展示覆盖和缺口，切换范围后清除旧命中并�
 	expect(host.textContent).toContain("项目 A");
 	expect(host.textContent).toContain("设备 B 离线");
 	expect(host.textContent).toContain("1/2 个会话 · 部分会话未读完");
+	expect(host.querySelector('[role="status"]')?.textContent).toContain("仅覆盖部分范围");
 	await act(async () => {
 		for (const input of host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) input.click();
 		const limit = host.querySelector("select");
@@ -135,6 +144,8 @@ it("默认本项目，展示覆盖和缺口，切换范围后清除旧命中并�
 	expect(host.textContent).toContain("命中");
 	const [jump, cite] = host.querySelectorAll<HTMLButtonElement>("article button");
 	if (!jump || !cite) throw Error("缺少跳转或引用操作");
+	expect(host.textContent).toContain("连续匹配");
+	expect(cite.getAttribute("aria-label")).toContain("任务 id");
 	cite.click();
 	expect(add).toHaveBeenCalledWith(expect.stringContaining("命中"));
 	expect(add).toHaveBeenCalledWith(expect.stringContaining('"workspaceId":"peer~a"'));
@@ -142,6 +153,76 @@ it("默认本项目，展示覆盖和缺口，切换范围后清除旧命中并�
 	expect(mutate).toHaveBeenCalledTimes(2);
 	jump.click();
 	expect(open).toHaveBeenCalledWith("peer~a", "id", 123);
+});
+
+it("带入关键词并聚焦，等待用户选择范围，不可用时不会误称没有匹配项", async () => {
+	const { host, field, submit } = await mount(false, "原话");
+	expect(document.activeElement).toBe(field);
+	expect(field.value).toBe("原话");
+	expect(field.classList.contains("text-base")).toBe(true);
+	expect(mutate).not.toHaveBeenCalled();
+	mutate.mockResolvedValueOnce({
+		...response,
+		coverageStatus: "unavailable",
+		coverage: [{ ...coverage, searched: false, cards: 0, indexed: 0, sessions: 0, gaps: ["设备离线"] }],
+	});
+	await submit();
+	expect(host.textContent).toContain("未能检索任何项目");
+	expect(host.textContent).not.toContain("没有匹配项");
+	expect(host.textContent).not.toContain("0/0");
+	mutate.mockResolvedValueOnce({
+		...response,
+		coverageStatus: "complete",
+		gaps: [],
+		coverage: [{ ...coverage, indexed: 2, gaps: [] }],
+	});
+	await act(async () => host.querySelector<HTMLButtonElement>('button[type="submit"]')?.click());
+	expect(host.textContent).toContain("已检索的范围内没有匹配项");
+});
+
+it("停止等待会中止请求并归还焦点，不会重新提交", async () => {
+	let release: (value: Result) => void = () => {};
+	mutate.mockReturnValueOnce(
+		new Promise<Result>((resolve) => {
+			release = resolve;
+		}),
+	);
+	const { host, field, submit } = await mount();
+	await submit();
+	expect(host.querySelector('[role="status"]')?.textContent).toContain("正在检索");
+	await act(async () => host.querySelector<HTMLButtonElement>("form button")?.click());
+	expect(mutate.mock.calls[0]?.[1].signal.aborted).toBe(true);
+	await act(async () => release(remote));
+	expect(mutate).toHaveBeenCalledTimes(1);
+	expect(document.activeElement).toBe(field);
+	expect(host.textContent).not.toContain("命中");
+});
+
+it("沿用 Spotlight 多选范围，草稿不可用时仍可搜索，改词保留已标记的结果，换项目才清空", async () => {
+	const selected = ["b", "c"];
+	mutate.mockResolvedValue({ ...remote, scope: "selected_projects", includeToolOutput: false });
+	const { host, field, submit } = await mount(false, "回查", selected, false);
+	await submit();
+	expect(mutate.mock.calls[0]?.[0]).toMatchObject({ workspaceIds: selected, allProjects: false });
+	expect(mutate.mock.calls[0]?.[0].workspaceId).toBeUndefined();
+	expect(host.textContent).toContain("AI 查卡需要本机项目");
+	expect(host.querySelector<HTMLButtonElement>('article button[aria-label*="加入"]')?.disabled).toBe(true);
+	await act(async () => {
+		Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, "回查决定");
+		field.dispatchEvent(new Event("input", { bubbles: true }));
+	});
+	expect(host.textContent).toContain("修改后的关键词尚未提交");
+	expect(host.textContent).toContain("命中");
+	const project = host.querySelector<HTMLSelectElement>('select[aria-label="会话检索项目"]');
+	if (!project) throw new Error("未提供项目选择");
+	await act(async () => {
+		project.value = "c";
+		project.dispatchEvent(new Event("change", { bubbles: true }));
+	});
+	expect(host.textContent).not.toContain("命中");
+	await submit();
+	expect(mutate.mock.calls[1]?.[0]).toMatchObject({ workspaceId: "c", allProjects: false, query: "回查决定" });
+	expect(mutate.mock.calls[1]?.[0].workspaceIds).toBeUndefined();
 });
 
 it("全项目首页忽略后台项目，切换范围终止旧请求，迟到的结果不覆盖新错误", async () => {

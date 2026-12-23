@@ -17,8 +17,8 @@ import type { EvidenceQuery, WorkspaceEvidence } from "../core/task-evidence-sea
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { listWorkspaceIndexEntries, readRegisteredWorkspaceBoardAndSessionsReadOnly } from "../state/workspace-state";
-import { extractSearchPassages, safeSlice, safeText, TaskEvidenceIndex } from "./task-evidence-index";
-import { mergeWorkspaceDecisions } from "./workspace-decision-evidence";
+import { extractSearchPassages, retainSafeFields, safeSlice, safeText, TaskEvidenceIndex } from "./task-evidence-index";
+import { type createDecisionReader, mergeWorkspaceDecisions } from "./workspace-decision-evidence";
 
 type Sessions = Record<string, RuntimeTaskSessionSummary>;
 interface SessionJob {
@@ -68,6 +68,7 @@ async function refreshSession(
 	sessions: Sessions,
 	tools: boolean,
 	deadline: number,
+	signal?: AbortSignal,
 ) {
 	const cached = sources.get(owner);
 	const files = new Set<string>();
@@ -93,6 +94,7 @@ async function refreshSession(
 			request: { ...request, cursor, afterSnapshotCursor },
 		});
 	let page = await read(null, previous || undefined);
+	signal?.throwIfAborted();
 	if (page.availability === "unavailable") return page.unavailabilityReason ?? "source_unavailable";
 	if (cached && previous && page.deltaMode === "unchanged" && page.availability === "available")
 		return cached.complete;
@@ -104,6 +106,7 @@ async function refreshSession(
 	let complete = true;
 	let bounded = false;
 	for (;;) {
+		signal?.throwIfAborted();
 		if (page.availability === "unavailable") return page.unavailabilityReason ?? "source_unavailable";
 		if (page.availability !== "available") complete = false;
 		pages.push(page.messages);
@@ -144,9 +147,20 @@ async function searchWorkspace(
 	query: EvidenceQuery,
 	deadline: number,
 	isClosed: () => boolean,
+	signal?: AbortSignal,
+	readDecisions?: ReturnType<typeof createDecisionReader>,
 ): Promise<WorkspaceEvidence> {
+	signal?.throwIfAborted();
 	const { index, sources } = cache;
-	const { board, sessions } = await readRegisteredWorkspaceBoardAndSessionsReadOnly(getRuntimeHomePath(), workspaceId);
+	const { board, sessions, kind } = await readRegisteredWorkspaceBoardAndSessionsReadOnly(
+		getRuntimeHomePath(),
+		workspaceId,
+	);
+	if (kind === "uninitialized") {
+		for (const key of index.revisions.keys()) index.remove(key);
+		sources.clear();
+		return { hits: [], cards: 0, sessions: 0, indexed: 0, gaps: [] };
+	}
 	const project = (await listWorkspaceIndexEntries()).find((p) => p.workspaceId === workspaceId);
 	if (!board || !project) throw new Error("项目看板不可读");
 	const scope = { workspaceId, workspacePath: project.repoPath };
@@ -174,6 +188,7 @@ async function searchWorkspace(
 		byCard.set(id, owned);
 	}
 	for (const card of cards) {
+		signal?.throwIfAborted();
 		titles.set(card.id, safeSlice(safeText(card.title ?? ""), 0, 120));
 		const owned = byCard.get(card.id) ?? [];
 		const texts = [card.id, card.title, card.taskDescription, card.prompt].filter((t): t is string => Boolean(t));
@@ -183,24 +198,22 @@ async function searchWorkspace(
 			.update(JSON.stringify([texts, progress, card.updatedAt]))
 			.digest("hex");
 		if (index.revisions.get(key) !== hash) {
+			// 标题、正文与进展可能分别携带主题和读数，拆成独立段落之前联合检查。
+			const fields = [
+				...texts.map((text) => ({ kind: "overview" as const, messageId: null, timestamp: card.updatedAt, text })),
+				...progress.map((entry) => ({
+					kind: "overview" as const,
+					messageId: entry.progressEntryId,
+					timestamp: entry.updatedAt,
+					text: entry.progressText,
+				})),
+			];
+			const safe = retainSafeFields(fields.map((field) => field.text));
 			index.replace(
 				key,
 				card,
 				null,
-				[
-					...texts.map((text) => ({
-						kind: "overview" as const,
-						messageId: null,
-						timestamp: card.updatedAt,
-						text,
-					})),
-					...progress.map((entry) => ({
-						kind: "overview" as const,
-						messageId: entry.progressEntryId,
-						timestamp: entry.updatedAt,
-						text: entry.progressText,
-					})),
-				],
+				fields.filter((_, i) => Boolean(safe[i])),
 				hash,
 			);
 		}
@@ -243,7 +256,7 @@ async function searchWorkspace(
 			if (!cached || (cached.conditionalTurn !== null && cached.conditionalTurn !== job.inProgress))
 				return undefined;
 			return verify(async () => {
-				if (isClosed() || Date.now() >= deadline) return;
+				if (isClosed() || signal?.aborted || Date.now() >= deadline) return;
 				if (await canReuseFiles(job, cached).catch(() => false)) include(job.owner, cached.complete);
 			});
 		}),
@@ -253,30 +266,33 @@ async function searchWorkspace(
 			Number(sources.has(b.owner)) - Number(sources.has(a.owner)) || b.summary.updatedAt - a.summary.updatedAt,
 	);
 	for (const job of jobs) {
+		signal?.throwIfAborted();
 		if (allowed.has(job.owner)) continue;
 		if (isClosed() || Date.now() >= deadline) {
 			gaps.add("索引尚未完成，重试可继续");
 			break;
 		}
 		try {
-			const result = await refreshSession(cache, scope, job, sessions, query.includeToolOutput, deadline);
+			const result = await refreshSession(cache, scope, job, sessions, query.includeToolOutput, deadline, signal);
 			if (typeof result === "string") report(result);
 			else include(job.owner, result);
 		} catch {
+			signal?.throwIfAborted();
 			report("会话读取失败");
 		}
 		await setImmediate();
 	}
 	for (const [reason, count] of missing) gaps.add(`${reason} × ${count}`);
-	if (jobs.some((j) => j.summary.agentId === "codex")) gaps.add("Codex 转录可能缺少计划与工具审批记录");
+	signal?.throwIfAborted();
 	const result = {
 		cards: cards.length,
 		sessions: jobs.length,
 		indexed,
 		gaps: [...gaps],
+		notices: jobs.some((j) => j.summary.agentId === "codex") ? ["Codex 转录可能缺少计划与工具审批记录"] : undefined,
 		hits: index.find(query, allowed).map((hit) => ({ ...hit, title: titles.get(hit.taskId) ?? "" })),
 	};
-	return await mergeWorkspaceDecisions(workspaceId, cards, sessions, query, result, deadline);
+	return await mergeWorkspaceDecisions(workspaceId, cards, sessions, query, result, deadline, readDecisions);
 }
 
 export function createWorkspaceEvidenceSearch(live: (workspaceId: string) => RuntimeTaskSessionSummary[]) {
@@ -287,6 +303,8 @@ export function createWorkspaceEvidenceSearch(live: (workspaceId: string) => Run
 		workspaceId: string,
 		query: EvidenceQuery,
 		deadline = Date.now() + 45_000,
+		signal?: AbortSignal,
+		readDecisions?: ReturnType<typeof createDecisionReader>,
 	): Promise<WorkspaceEvidence> => {
 		if (closed) return Promise.reject(new Error("会话证据检索已关闭"));
 		const key = JSON.stringify([workspaceId, query.includeToolOutput]);
@@ -302,7 +320,16 @@ export function createWorkspaceEvidenceSearch(live: (workspaceId: string) => Run
 		return cache
 			.serialize(async () => {
 				if (closed) throw new Error("会话证据检索已关闭");
-				return await searchWorkspace(cache, live, workspaceId, query, deadline, () => closed);
+				return await searchWorkspace(
+					cache,
+					live,
+					workspaceId,
+					query,
+					Math.min(deadline, Date.now() + 45_000),
+					() => closed,
+					signal,
+					readDecisions,
+				);
 			})
 			.finally(() => {
 				cache.requests--;

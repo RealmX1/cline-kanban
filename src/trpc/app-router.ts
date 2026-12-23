@@ -1117,6 +1117,7 @@ import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } fro
 import type { TaskCommandExecutionService } from "../task-command-execution/task-command-execution-service";
 import type { TaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
 import type { TaskFileDownloadContents } from "../task-file-downloads/task-file-download-service";
+import { measureEvidenceSearch } from "../task-indexing-support/task-evidence-usage";
 import type { TaskIndexingSupportRuntimeService } from "../task-indexing-support/task-indexing-support-runtime-service";
 import type { TaskLookupConversationService } from "../task-indexing-support/task-lookup-conversation-service";
 import { purgePeer as purgeTopicPeer } from "../task-topics/peers";
@@ -1186,8 +1187,13 @@ export interface RuntimeTrpcContext {
 	// 跨实例认领：来访实例侧的认领作业（本机 CLI 与界面只调它，由它去调所属实例）。
 	peerTaskClaimApi?: PeerTaskClaimService;
 	taskLookupConversationApi?: TaskLookupConversationService;
-	searchTaskEvidence?: (input: TaskEvidenceSearch) => Promise<EvidenceResult>;
-	searchWorkspaceEvidence?: (workspaceId: string, input: EvidenceQuery) => Promise<WorkspaceEvidence>;
+	searchTaskEvidence?: (input: TaskEvidenceSearch, signal?: AbortSignal) => Promise<EvidenceResult>;
+	searchWorkspaceEvidence?: (
+		workspaceId: string,
+		input: EvidenceQuery,
+		deadline?: number,
+		signal?: AbortSignal,
+	) => Promise<WorkspaceEvidence>;
 	taskIndexingSupportApi?: TaskIndexingSupportRuntimeService;
 	independentTaskCreationApi?: IndependentTaskCreationService;
 	taskMainSessionHandoverApi?: {
@@ -3035,10 +3041,18 @@ const runtimeApplicationSupportProcedureRouter = t.router({
 	searchTaskEvidence: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(taskEvidenceSearchSchema)
 		.output(evidenceResultSchema)
-		.mutation(({ ctx, input }) => {
+		.mutation(({ ctx, input, signal }) => {
 			if (!ctx.searchTaskEvidence || ctx.peerKanbanInstanceAccessorPrincipal)
 				throw new TRPCError({ code: "FORBIDDEN" });
-			return ctx.searchTaskEvidence(input);
+			const evidence = ctx.kanbanRequestOriginActorEvidence;
+			const source = doesRequestCarryWorkingAgentActorClaims(ctx)
+				? "agent"
+				: evidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified"
+					? "web"
+					: evidence.decodedCliActorClaimsRequestHeader.cliActorClaimsRequestHeaderStatus === "present"
+						? "cli"
+						: "unknown";
+			return measureEvidenceSearch(source, input, ctx.searchTaskEvidence, signal);
 		}),
 	taskLookupStatus: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(z.object({ hotIndexEnabled: z.boolean() }))
@@ -3708,9 +3722,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 	searchWorkspaceEvidence: workspaceProcedure
 		.input(evidenceQuerySchema)
 		.output(workspaceEvidenceSchema)
-		.mutation(({ ctx, input }) => {
+		.mutation(({ ctx, input, signal }) => {
 			if (!ctx.searchWorkspaceEvidence) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.searchWorkspaceEvidence(ctx.workspaceScope.workspaceId, input);
+			return ctx.searchWorkspaceEvidence(ctx.workspaceScope.workspaceId, input, undefined, signal);
 		}),
 	getTaskConversationHistoryPage: workspaceProcedure
 		.input(runtimeTaskConversationHistoryPageRequestSchema)

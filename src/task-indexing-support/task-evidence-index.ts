@@ -2,15 +2,23 @@ import Database from "better-sqlite3";
 import { redactSecrets } from "deterministic-session-context-core/core";
 import { classifyConversationTurnBoundaryMessage } from "../conversation-tree/conversation-turn-projection";
 import type { RuntimeBoardCard, RuntimeTaskChatMessage } from "../core/api-contract";
-import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../core/quota-blind-prompt-egress-firewall";
+import {
+	isTaskLookupTextSafeForAgent,
+	scanOutboundWorkingAgentPromptForQuotaLeakage,
+} from "../core/quota-blind-prompt-egress-firewall";
 import type { EvidenceHit, EvidenceQuery } from "../core/task-evidence-search-contract";
 import {
+	containsQuotaPercentage,
+	containsQuotaStatusFragment,
 	questionAndAnswerTalkAboutQuotaRemainingStatus,
 	talksAboutQuotaRemainingStatus,
 } from "../user-intent-records/quota-status-talk";
 import { projectTaskSessionIntentMessages } from "./read-task-session-intent-material";
 
-type Passage = Pick<EvidenceHit, "timestamp" | "kind" | "messageId"> & { text: string };
+type Passage = Pick<EvidenceHit, "timestamp" | "kind" | "messageId"> & {
+	text: string;
+	decision?: { reference: string; status: string };
+};
 type Card = Pick<RuntimeBoardCard, "id" | "title" | "createdAt">;
 
 export function extractSearchPassages(
@@ -145,27 +153,37 @@ export function extractSearchPassages(
 }
 
 function unsafeDecision(parts: string[]) {
+	return questionAndAnswerTalkAboutQuotaRemainingStatus(parts) || !isEvidenceTextSafe(parts.join(" "));
+}
+
+function isEvidenceTextSafe(text: string) {
 	return (
-		questionAndAnswerTalkAboutQuotaRemainingStatus(parts) ||
-		!scanOutboundWorkingAgentPromptForQuotaLeakage(parts.join(" ").replace(/\s+/gu, " ")).allowed
+		isTaskLookupTextSafeForAgent(text) &&
+		!containsQuotaPercentage(text) &&
+		!talksAboutQuotaRemainingStatus(text.replace(/\s+/gu, " "))
 	);
 }
 
 export function safeText(text: string): string {
 	// 完整脱敏先于分段，避免拆散跨行凭据或结构化用量读数。
 	const clean = redactSecrets(text).text;
-	const scan = scanOutboundWorkingAgentPromptForQuotaLeakage(clean);
-	if (scan.allowed && !talksAboutQuotaRemainingStatus(clean)) return clean;
+	if (isEvidenceTextSafe(clean)) return clean;
+	const scan = scanOutboundWorkingAgentPromptForQuotaLeakage(clean.replace(/\s+/gu, " "));
 	if (scan.violations.some((v) => v.ruleId.endsWith("_payload"))) return "";
-	const retained = clean
-		.split(/(?<=[。！？!?；;\n])/u)
-		.filter(
-			(part) => !talksAboutQuotaRemainingStatus(part) && scanOutboundWorkingAgentPromptForQuotaLeakage(part).allowed,
-		)
-		.join("");
-	return scanOutboundWorkingAgentPromptForQuotaLeakage(retained).allowed && !talksAboutQuotaRemainingStatus(retained)
-		? retained
-		: "";
+	// 单个换行可能拆开主题与读数。按完整语句和段落过滤，最后复核保留内容。
+	return retainSafeFields(clean.split(/(?<=[。！？!?；;])|(?<=\.)\s+|\n{2,}/u), clean).join("\n");
+}
+
+/** 同组字段要联合核对，也要保留无关的独立内容。疑似拆开的百分比不单独展示。 */
+export function retainSafeFields(fields: string[], combined = fields.join("\n")) {
+	if (isEvidenceTextSafe(combined)) return fields;
+	const containsReading = containsQuotaPercentage(combined);
+	const kept = fields.map((part) =>
+		isEvidenceTextSafe(part) && !(containsReading && /\d\s*[%％]/u.test(part)) ? part : "",
+	);
+	if (isEvidenceTextSafe(kept.join("\n"))) return kept;
+	const neutral = kept.map((part) => (part && !containsQuotaStatusFragment(part) ? part : ""));
+	return isEvidenceTextSafe(neutral.join("\n")) ? neutral : fields.map(() => "");
 }
 
 // 字面倒排只记三字组出现在哪个块中。首、中、尾取交集后还需回正文核对完整字面。
@@ -208,6 +226,14 @@ export function evidenceRelevance(query: string, excerpt: string): number {
 	return (total - keys.size) / total;
 }
 
+export function hitRelevance(query: string, hit: Pick<EvidenceHit, "kind" | "excerpt" | "exact">) {
+	if (hit.exact) return 1;
+	// 仅剔除台账给出的状态，保留可以显式检索的决定编号。
+	const content =
+		hit.kind === "decision" ? hit.excerpt.replace(/^(D-[a-z0-9]{4}@\d+) · [^·]+ · /u, "$1 ") : hit.excerpt;
+	return evidenceRelevance(query, content);
+}
+
 export function safeSlice(text: string, start: number, length: number) {
 	let end = start + length;
 	if (/[\uDC00-\uDFFF]/u.test(text.charAt(start))) start++;
@@ -216,7 +242,7 @@ export function safeSlice(text: string, start: number, length: number) {
 }
 
 // 取能在同一摘录内覆盖最多不同查询词的窗口，避免开头偶然出现的常见词抢走定位。
-function bestMatchOffset(body: string, keys: ReadonlySet<string>) {
+function bestMatchOffset(body: string, keys: ReadonlySet<string>, window = 165) {
 	const matches = Array.from(terms(body)).filter(({ term }) => keys.has(term));
 	const counts = new Map<string, number>();
 	let best = 0;
@@ -224,7 +250,7 @@ function bestMatchOffset(body: string, keys: ReadonlySet<string>) {
 	let left = 0;
 	for (const match of matches) {
 		counts.set(match.term, (counts.get(match.term) ?? 0) + 1);
-		while (match.offset - matches[left].offset > 165) {
+		while (match.offset - matches[left].offset > window) {
 			const old = matches[left++].term;
 			const count = (counts.get(old) ?? 0) - 1;
 			if (!count) counts.delete(old);
@@ -245,9 +271,8 @@ export class TaskEvidenceIndex {
 	constructor(temporary = false) {
 		this.db = new Database(temporary ? "" : ":memory:");
 		this.db.exec(`
-			CREATE TABLE passages(owner TEXT, body TEXT, source TEXT);
+			CREATE TABLE passages(owner TEXT, body TEXT, source TEXT, overview INTEGER, occurred INTEGER);
 			CREATE INDEX by_owner ON passages(owner);
-			CREATE INDEX by_length ON passages(length(CAST(body AS BLOB)));
 			CREATE VIRTUAL TABLE evidence USING fts5(tokens, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
 			CREATE VIRTUAL TABLE literals USING fts5(body, content='', contentless_delete=1,
 				detail=none, tokenize='trigram case_sensitive 1');
@@ -265,7 +290,7 @@ export class TaskEvidenceIndex {
 		this.revisions.delete(owner);
 	}
 	replace(owner: string, card: Card, sessionId: string | null, passages: Passage[], revision: string) {
-		const write = this.db.prepare("INSERT INTO passages VALUES(?,?,?)");
+		const write = this.db.prepare("INSERT INTO passages VALUES(?,?,?,?,?)");
 		const index = this.db.prepare("INSERT INTO evidence(rowid,tokens) VALUES(?,?)");
 		const literal = this.db.prepare("INSERT INTO literals(rowid,body) VALUES(?,?)");
 		const title = safeSlice(safeText(card.title ?? ""), 0, 120);
@@ -276,7 +301,13 @@ export class TaskEvidenceIndex {
 				const source = JSON.stringify({ ...meta, taskId: card.id, createdAt: card.createdAt, title, sessionId });
 				for (let start = 0; start < body.length; start += 3582) {
 					const part = safeSlice(body, start, 4096);
-					const { lastInsertRowid } = write.run(owner, part, source);
+					const { lastInsertRowid } = write.run(
+						owner,
+						part,
+						source,
+						Number(meta.kind === "overview"),
+						meta.timestamp,
+					);
 					literal.run(lastInsertRowid, part.toLowerCase());
 					index.run(lastInsertRowid, Array.from(terms(part), (t) => t.term).join(" "));
 					if (start + 4096 >= body.length) break;
@@ -291,11 +322,13 @@ export class TaskEvidenceIndex {
 			.map((k) => `"${k}"`)
 			.join(" OR ");
 		const needle = query.toLowerCase();
-		const hits: EvidenceHit[] = [];
-		const seen = new Set<string>();
-		const evidence = new Set<string>();
-		const search = this.db.prepare(`SELECT owner,source,body,rank FROM evidence
-			JOIN passages ON passages.rowid=evidence.rowid WHERE evidence MATCH ? ORDER BY rank`);
+		// 每个来源先选最佳摘录。相同消息的多块与同卡的标题、正文不能靠最短一块抢占名额。
+		const candidates = new Map<string, { hit: EvidenceHit; relevance: number }>();
+		const shortWord = /^[a-z0-9]{1,3}$/u.test(needle);
+		const pool = Math.max(48, limit * 8);
+		const search = (exact: boolean) =>
+			this.db.prepare(`SELECT owner,source,body,${exact ? "-1.0 AS rank" : "rank"} FROM evidence
+			JOIN passages ON passages.rowid=evidence.rowid WHERE evidence MATCH ? ORDER BY overview, ${exact ? "occurred DESC" : "rank"}`);
 		const collect = (results: Iterable<unknown>, exact: boolean) => {
 			const rows = results as Iterable<{
 				owner: string;
@@ -304,36 +337,73 @@ export class TaskEvidenceIndex {
 				rank: number;
 			}>;
 			for (const row of rows) {
-				if (!allowed.has(row.owner) || seen.has(row.source)) continue;
-				const source: Omit<EvidenceHit, "excerpt" | "score" | "exact"> = JSON.parse(row.source);
+				if (!allowed.has(row.owner)) continue;
+				const {
+					decision,
+					...source
+				}: Omit<EvidenceHit, "excerpt" | "score" | "exact"> & Pick<Passage, "decision"> = JSON.parse(row.source);
 				if (source.kind === "tool_output" && !includeToolOutput) continue;
-				const position = exact ? row.body.toLowerCase().indexOf(needle) : bestMatchOffset(row.body, keys);
+				const label = decision ? `${decision.reference} · ${decision.status} · ` : "";
+				const budget = 240 - label.length;
+				const position = shortWord
+					? (Array.from(terms(row.body)).find((t) => t.term === needle)?.offset ?? -1)
+					: exact
+						? row.body.toLowerCase().indexOf(needle)
+						: bestMatchOffset(row.body, keys, budget - 75);
 				if (position < 0) continue;
-				const margin = exact ? Math.min(65, Math.max(0, 240 - needle.length)) : 65;
-				const excerpt = safeSlice(row.body, Math.max(0, position - margin), 240);
-				const key = JSON.stringify([source.taskId, source.kind, excerpt]);
-				if (evidence.has(key)) continue;
-				seen.add(row.source);
-				evidence.add(key);
-				hits.push({ ...source, exact, score: -row.rank, excerpt });
-				if (hits.length === limit) break;
+				const margin = exact ? Math.min(65, Math.max(0, budget - needle.length)) : 65;
+				let excerpt = safeSlice(row.body, Math.max(0, position - margin), budget);
+				const relevance = exact ? 1 : evidenceRelevance(query, excerpt);
+				if (decision) {
+					const prefix = `${decision.reference} `;
+					if (excerpt.startsWith(prefix)) excerpt = excerpt.slice(prefix.length);
+					excerpt = label + excerpt;
+				}
+				const hit = { ...source, exact, score: -row.rank, excerpt };
+				const key = row.source;
+				const prior = candidates.get(key);
+				if (
+					!prior ||
+					(prior.hit.exact === exact &&
+						(relevance > prior.relevance ||
+							(relevance === prior.relevance &&
+								prior.hit.excerpt.length < 30 &&
+								excerpt.length > prior.hit.excerpt.length)))
+				)
+					candidates.set(key, { hit, relevance });
+				if (candidates.size >= pool) break;
 			}
 		};
 		const literal = literalPattern(needle);
-		if (!literal && /^\p{Script=Han}{1,2}$/u.test(needle)) {
-			// 汉字单字和双字都已收进词项索引，不必扫描正文或重复查词。
-			collect(search.iterate(pattern), true);
-			return hits;
+		if (shortWord || /^\p{Script=Han}{1,2}$/u.test(needle)) {
+			// 短英文与数字必须是独立词，避免查询 AI 却被 main 淹没。汉字单字和双字也走倒排。
+			collect(search(true).iterate(pattern), true);
+		} else {
+			const match = literal ? "WHERE rowid IN (SELECT rowid FROM literals WHERE literals MATCH ?)" : "";
+			const select = this.db.prepare(
+				`SELECT owner,source,body,-1.0 AS rank FROM passages ${match} ORDER BY overview, occurred DESC`,
+			);
+			const rows = literal ? select.iterate(literal) : select.iterate();
+			collect(rows, true);
+			if (pattern && candidates.size < limit) collect(search(false).iterate(pattern), false);
 		}
-		// 无位置索引无法用 BM25 计词频，以短片段优先。非汉字且不足三个码点时直接核对字面。
-		const select = "SELECT owner,source,body,-1.0 / length(CAST(body AS BLOB)) AS rank FROM passages";
-		const rows = literal
-			? this.db
-					.prepare(`${select} WHERE rowid IN (SELECT rowid FROM literals WHERE literals MATCH ?) ORDER BY rank`)
-					.iterate(literal)
-			: this.db.prepare(`${select} ORDER BY length(CAST(body AS BLOB))`).iterate();
-		collect(rows, true);
-		if (pattern && hits.length < limit) collect(search.iterate(pattern), false);
+		const hits: EvidenceHit[] = [];
+		const seen = new Set<string>();
+		const sorted = [...candidates.values()].sort(
+			(a, b) =>
+				Number(b.hit.exact) - Number(a.hit.exact) ||
+				b.relevance - a.relevance ||
+				Number(a.hit.kind === "overview") - Number(b.hit.kind === "overview") ||
+				b.hit.score - a.hit.score ||
+				b.hit.timestamp - a.hit.timestamp,
+		);
+		for (const { hit } of sorted) {
+			const key = JSON.stringify([hit.taskId, hit.kind, hit.excerpt]);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			hits.push(hit);
+			if (hits.length === limit) break;
+		}
 		return hits;
 	}
 }
