@@ -864,9 +864,9 @@ describe("AgentTerminalPanel", () => {
 			root.render(
 				<TooltipProvider>
 					<AgentTerminalPanel
-						taskId="__home_agent__:workspace-1:codex"
+						taskId="__home_terminal__"
 						workspaceId="workspace-1"
-						summary={createSummary("codex", "__home_agent__:workspace-1:codex")}
+						summary={createSummary("codex", "__home_terminal__")}
 						showSessionToolbar={false}
 						minimalHeaderTitle="Agent"
 					/>

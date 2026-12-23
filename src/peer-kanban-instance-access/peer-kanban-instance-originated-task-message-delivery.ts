@@ -5,13 +5,14 @@ import type {
 	RuntimeTaskChatSendRequest,
 	RuntimeTaskChatSendResponse,
 } from "../core/api-contract";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
 import type {
 	PeerKanbanInstanceOriginatedTaskMessageDeliveryRequest,
 	PeerKanbanInstanceOriginatedTaskMessageDeliveryResponse,
 	PeerKanbanInstanceOriginatedTaskMessageStatusResponse,
 } from "../core/peer-kanban-instance-originated-task-message-contract";
 import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
-import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
+import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
 import { resolveTaskChatMessageTargetConversationSessionSummary } from "../core/task-main-conversation-session-binding";
 import {
 	createPendingTaskMessageInjectionRecord,
@@ -201,6 +202,13 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 		return respond({ ok: false, error: "taskId, source and idempotencyKey are required." });
 	}
 	if (request.text.trim().length === 0) return respond({ ok: false, error: "task message prompt cannot be empty." });
+	if (
+		isHomeAgentSessionId(taskId) ||
+		isHomeAgentSessionId(request.targetTaskConversationSessionId) ||
+		origin.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind ===
+			"kanban_home_sidebar_agent_session_not_a_work_unit"
+	)
+		return respond({ ok: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR });
 	if (isRetiredRvfAutomaticMessageSource(source)) {
 		return respond({ ok: false, error: "旧 RVF 自动投递已退役，仅保留历史读取。" });
 	}
@@ -239,6 +247,8 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 
 	const { board, sessions } = await loadPersistedWorkspaceStateById(scope.workspaceId);
 	const card = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === taskId);
+	if (card && !requestedConversationSessionId && isHomeAgentSessionId(card.mainTaskConversationSessionId))
+		return respond({ ok: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR });
 	if (!card) return respond({ ok: false, error: `Task "${taskId}" was not found on the owning instance.` });
 	if (
 		request.expectedTaskIncarnationCreatedAtEpochMs !== undefined &&

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "./duplicate-project-consolidation-status";
 // 排队 Prompt 投递的 durable 真相源。
 //
@@ -67,7 +68,10 @@ import {
 	isNativeIndependentUserTurnSubmissionKnownNotStarted,
 	resolveNativeIndependentUserTurnPreflightRestartRecovery,
 } from "../core/queued-task-prompt-native-independent-user-turn-query-recovery";
-import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
+import {
+	isHomeAgentQueuedDelivery,
+	isReadOnlyHistoricalQueuedDelivery,
+} from "../core/retired-message-delivery-history";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { mirrorProgrammaticInjectionQueueTransitionsIntoInjectionLedger } from "./mirror-queued-programmatic-injection-outcomes-into-injection-ledger";
 import {
@@ -255,7 +259,7 @@ export function isQueuedTaskPromptDeliveryQueueFullForTask(
 	return (
 		getTaskEntries(snapshot, taskId).filter(
 			(entry) =>
-				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				!isReadOnlyHistoricalQueuedDelivery(entry) &&
 				isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
 				isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
 		).length >= MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_TASK
@@ -269,7 +273,7 @@ function countNonTerminalQueuedTaskPromptDeliveriesInWorkspace(
 	for (const entries of Object.values(snapshot.entriesByTaskId)) {
 		for (const entry of entries) {
 			if (
-				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				!isReadOnlyHistoricalQueuedDelivery(entry) &&
 				isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
 				isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState)
 			) {
@@ -337,12 +341,12 @@ export function withExpiredQueuedEntriesSettled(
 	for (const [taskId, entries] of Object.entries(snapshot.entriesByTaskId)) {
 		const head = entries.find(
 			(entry) =>
-				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				!isReadOnlyHistoricalQueuedDelivery(entry) &&
 				isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
 				isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
 		);
 		entriesByTaskId[taskId] = entries.map((entry) => {
-			if (isRetiredRvfAutomaticQueuedDelivery(entry)) return entry;
+			if (isReadOnlyHistoricalQueuedDelivery(entry)) return entry;
 			if (
 				(entry.deliveryState === "queued" || isNativeIndependentUserTurnSubmissionKnownNotStarted(entry)) &&
 				nowEpochMs >= entry.expiresAt
@@ -372,7 +376,7 @@ function withOldestTerminalEntriesDroppedDownToCap(
 	cap: number,
 ): QueuedTaskPromptDeliveryEntry[] {
 	// 退役自动消息只读保留：不占上限，也不进入可删除集合，避免把普通终态历史挤掉。
-	const countableEntries = entries.filter((entry) => !isRetiredRvfAutomaticQueuedDelivery(entry));
+	const countableEntries = entries.filter((entry) => !isReadOnlyHistoricalQueuedDelivery(entry));
 	if (countableEntries.length <= cap) {
 		return [...entries];
 	}
@@ -401,7 +405,7 @@ export function withExpiredAndOverflowingEntriesPruned(
 	)) {
 		const retainedForTask = expiryResolved.filter((entry) => {
 			if (
-				isRetiredRvfAutomaticQueuedDelivery(entry) ||
+				isReadOnlyHistoricalQueuedDelivery(entry) ||
 				isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState)
 			) {
 				return true;
@@ -434,7 +438,7 @@ export function withExpiredAndOverflowingEntriesPruned(
 					MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_TASK +
 						immediateEntries.filter(
 							(entry) =>
-								!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+								!isReadOnlyHistoricalQueuedDelivery(entry) &&
 								isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
 						).length,
 				),
@@ -446,7 +450,7 @@ export function withExpiredAndOverflowingEntriesPruned(
 		}
 		retainedWorkspaceEntryCount += cappedForTask.filter(
 			(entry) =>
-				!isRetiredRvfAutomaticQueuedDelivery(entry) && isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry),
+				!isReadOnlyHistoricalQueuedDelivery(entry) && isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry),
 		).length;
 		entriesByTaskId[taskId] = cappedForTask;
 	}
@@ -454,7 +458,7 @@ export function withExpiredAndOverflowingEntriesPruned(
 	// 即时终态仍是「非等待回合且已终态」。退役历史不在此列，也不能代替这组上限。
 	const immediateTerminalEntries = allEntries.filter(
 		(entry) =>
-			!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+			!isReadOnlyHistoricalQueuedDelivery(entry) &&
 			!isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
 			!isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
 	);
@@ -469,7 +473,7 @@ export function withExpiredAndOverflowingEntriesPruned(
 	for (const [taskId, entries] of Object.entries(entriesByTaskId)) {
 		for (const entry of entries) {
 			if (
-				!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+				!isReadOnlyHistoricalQueuedDelivery(entry) &&
 				isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
 				!isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState)
 			) {
@@ -550,14 +554,17 @@ export function applyQueuedTaskPromptDeliveryMutation(
 	mutation: QueuedTaskPromptDeliveryMutation,
 	nowEpochMs: number,
 ): WorkspaceQueuedTaskPromptDeliverySnapshot {
+	if (
+		isHomeAgentSessionId(mutation.taskId) ||
+		("workspaceTaskId" in mutation && isHomeAgentSessionId(mutation.workspaceTaskId))
+	)
+		return snapshotAsRead;
 	// 先把过期收敛进 durable 状态，后面每一条判断看到的都是与投影一致的状态（见 withExpiredQueuedEntriesSettled）。
 	const snapshot = withExpiredQueuedEntriesSettled(snapshotAsRead, nowEpochMs);
 	const entries = getTaskEntries(snapshot, mutation.taskId);
 	if (
 		"queueEntryId" in mutation &&
-		entries.some(
-			(entry) => entry.queueEntryId === mutation.queueEntryId && isRetiredRvfAutomaticQueuedDelivery(entry),
-		)
+		entries.some((entry) => entry.queueEntryId === mutation.queueEntryId && isReadOnlyHistoricalQueuedDelivery(entry))
 	)
 		return snapshot;
 
@@ -599,7 +606,7 @@ export function applyQueuedTaskPromptDeliveryMutation(
 	if (mutation.kind === "reorder_queued_prompt_deliveries") {
 		// 「取交集 + 未知 id 追加到尾」：客户端算这份顺序时看到的列表，可能已经被另一个标签页或
 		// dispatcher 改过。按交集重排保证不凭空造出条目，追加到尾保证不吞掉客户端还没见过的新条目。
-		const activeEntries = entries.filter((entry) => !isRetiredRvfAutomaticQueuedDelivery(entry));
+		const activeEntries = entries.filter((entry) => !isReadOnlyHistoricalQueuedDelivery(entry));
 		const entryById = new Map(activeEntries.map((entry) => [entry.queueEntryId, entry]));
 		const reordered: QueuedTaskPromptDeliveryEntry[] = [];
 		const consumedQueueEntryIds = new Set<string>();
@@ -619,7 +626,7 @@ export function applyQueuedTaskPromptDeliveryMutation(
 		return withTaskEntries(
 			snapshot,
 			mutation.taskId,
-			entries.map((entry) => (isRetiredRvfAutomaticQueuedDelivery(entry) ? entry : reordered[index++])),
+			entries.map((entry) => (isReadOnlyHistoricalQueuedDelivery(entry) ? entry : reordered[index++])),
 		);
 	}
 
@@ -716,7 +723,7 @@ export function applyQueuedTaskPromptDeliveryMutation(
 		snapshot,
 		mutation.taskId,
 		entries.map((entry) =>
-			!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+			!isReadOnlyHistoricalQueuedDelivery(entry) &&
 			reconfirmedQueueEntryIds.has(entry.queueEntryId) &&
 			entry.survivedRuntimeRestartAtEpochMs !== null &&
 			entry.humanReconfirmedAfterRuntimeRestartAtEpochMs === null
@@ -753,7 +760,7 @@ export function collectQueuedTaskPromptDeliveryEntriesLeavingHotFile(
 	for (const [taskId, entries] of Object.entries(before.entriesByTaskId)) {
 		const remainingQueueEntryIds = new Set((after.entriesByTaskId[taskId] ?? []).map((entry) => entry.queueEntryId));
 		for (const entry of entries)
-			if (!remainingQueueEntryIds.has(entry.queueEntryId) && !isRetiredRvfAutomaticQueuedDelivery(entry))
+			if (!remainingQueueEntryIds.has(entry.queueEntryId) && !isReadOnlyHistoricalQueuedDelivery(entry))
 				leaving.push(entry);
 	}
 	return leaving;
@@ -840,6 +847,14 @@ export async function mutateWorkspaceQueuedTaskPromptDeliveriesAndReportNewlyCre
 	const { snapshot, result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		workspaceId,
 		async (current) => {
+			// 取消、重试等请求只带条目 ID，须在锁内按持久归属判断，避免把只读跳过报成成功。
+			if (
+				"queueEntryId" in mutation &&
+				getTaskEntries(current, mutation.taskId).some(
+					(entry) => entry.queueEntryId === mutation.queueEntryId && isHomeAgentQueuedDelivery(entry),
+				)
+			)
+				throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 			// 同一标识已经结案并归档：这是迟到的重发，再排一次就会送达两遍。
 			if (
 				mutation.kind === "enqueue_prompt_for_delivery_after_current_turn" &&
@@ -899,7 +914,7 @@ export async function claimNextQueuedTaskPromptDeliveryRunForDispatch(input: {
 			if (
 				entries.some(
 					(entry) =>
-						!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+						!isReadOnlyHistoricalQueuedDelivery(entry) &&
 						isManagedTaskPromptDeliveryScheduledAfterAgentTurn(entry) &&
 						entry.deliveryState !== "queued" &&
 						isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
@@ -919,7 +934,7 @@ export async function claimNextQueuedTaskPromptDeliveryRunForDispatch(input: {
 			const chainQueueEntryIds = new Set(chain.map((entry) => entry.queueEntryId));
 			const claimedEntries: QueuedTaskPromptDeliveryEntry[] = [];
 			const nextEntries = entries.map((entry) => {
-				if (isRetiredRvfAutomaticQueuedDelivery(entry)) return entry;
+				if (isReadOnlyHistoricalQueuedDelivery(entry)) return entry;
 				if (!chainQueueEntryIds.has(entry.queueEntryId)) {
 					return entry;
 				}
@@ -1309,7 +1324,7 @@ export async function settleQueuedTaskPromptDelivery(input: {
 // 人在看 Queue tab，它的调用方要的是一条诚实的账本回执。托管实例一死，agent 进程也已经不在了，那份决策点的
 // 上下文随之过时——所以同一判据命中时它落 settled_failed，账本镜像为 runtime_restarted_before_confirmation，
 // 由调用方自己决定要不要重新排。判据（托管者是否还活着）与人排的条目完全相同，并存实例因此同样不会误伤它。
-// 已退役的 RVF 自动条目仅保留历史，跳过盖章、落定和账本镜像，不转成人工重确认。
+// 已退役的消息条目仅保留历史，跳过盖章、落定和账本镜像，不转成人工重确认。
 export const PROGRAMMATIC_INJECTION_SETTLED_BY_RUNTIME_RESTART_FAILURE_NOTE =
 	"Kanban restarted while this automated delivery was waiting for the agent to become idle. Automated deliveries do not survive a restart.";
 
@@ -1342,7 +1357,7 @@ export async function stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart(
 			const entriesByTaskId: Record<string, QueuedTaskPromptDeliveryEntry[]> = {};
 			for (const [taskId, entries] of Object.entries(current.entriesByTaskId)) {
 				entriesByTaskId[taskId] = entries.map((entry) => {
-					if (isRetiredRvfAutomaticQueuedDelivery(entry)) return entry;
+					if (isReadOnlyHistoricalQueuedDelivery(entry)) return entry;
 					const alreadyStampedByThisRuntimeProcess =
 						entry.survivedRuntimeRestartAtEpochMs !== null &&
 						entry.survivedRuntimeRestartAtEpochMs >= input.runtimeProcessStartedAtEpochMs;
@@ -1498,7 +1513,7 @@ export async function settleQueuedTaskPromptDeliveriesStrandedByRuntimeRestart(i
 			const entriesByTaskId: Record<string, QueuedTaskPromptDeliveryEntry[]> = {};
 			for (const [taskId, entries] of Object.entries(current.entriesByTaskId)) {
 				entriesByTaskId[taskId] = entries.map((entry) => {
-					if (isRetiredRvfAutomaticQueuedDelivery(entry)) return entry;
+					if (isReadOnlyHistoricalQueuedDelivery(entry)) return entry;
 					if (entry.deliveryState !== "claimed_for_dispatch" && entry.deliveryState !== "handed_to_transport")
 						return entry;
 					// 认领没有时间戳（认领刻意不写任何时间字段），所以拿 lastAttemptedAt 兜不住它；

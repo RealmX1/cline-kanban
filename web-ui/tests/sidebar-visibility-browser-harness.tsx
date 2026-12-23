@@ -252,9 +252,6 @@ function Harness() {
 							projects={[]}
 							currentProjectId={workspaceId}
 							permanentlyDeletingProjectId={null}
-							activeSection="projects"
-							onActiveSectionChange={() => {}}
-							canShowAgentSection={false}
 							onSelectProject={() => {}}
 							onGetPermanentDeletionPreview={async () => null}
 							onPermanentlyDeleteProjectData={async () => null}

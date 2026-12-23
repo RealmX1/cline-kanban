@@ -2,7 +2,7 @@
 
 Initial Prompt 通过现有 `prompt` 字符串保存，并作为任务正文投递给 PTY 或 ACP。用户指定极简正文时可只写一行。复杂任务按需使用 `## 目标`、`## 交付`、`## 约束`、`## 验收`、`## 执行背景`、`## 待决事项`，节内允许三级到六级标题。
 
-共享起草指导由 `renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()` 提供。Task、Sidebar 和独立任务草稿生成复用这份指导。完整示例及授权边界见[任务起草与启动设置](agent-guidance/task-authoring-and-startup-settings.md)。
+共享起草指导由 `renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()` 提供。Task 和独立任务草稿生成复用这份指导。完整示例及授权边界见[任务起草与启动设置](agent-guidance/task-authoring-and-startup-settings.md)。
 
 ## 程序读取
 

@@ -11,6 +11,7 @@ import {
 } from "../core/task-message-injection-ledger";
 import {
 	type AgentRaisedPendingUserDecisionAnswerDeliveryAttempt,
+	isHomeAgentUserDecision,
 	type PersistedAgentRaisedPendingUserDecision,
 	readAgentRaisedPendingUserDecisions,
 	updateAgentRaisedPendingUserDecisionAnswerDeliveryState,
@@ -268,6 +269,7 @@ export async function reconcileAgentRaisedPendingUserDecisionAnswerDelivery(inpu
 	);
 	if (
 		!decision ||
+		isHomeAgentUserDecision(decision) ||
 		!decision.answer ||
 		decision.status !== "answered" ||
 		decision.answerHandledConfirmation ||
@@ -430,6 +432,7 @@ export async function reconcilePendingUserDecisionAnswerDeliveriesForWorkspace(i
 	for (const decision of await readAgentRaisedPendingUserDecisions(input.workspaceId)) {
 		if (
 			(input.taskId && input.taskId !== decision.taskId) ||
+			isHomeAgentUserDecision(decision) ||
 			!decision.answer ||
 			decision.answerHandledConfirmation ||
 			decision.answerDeliveryState === "delivered" ||

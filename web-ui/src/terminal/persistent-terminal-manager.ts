@@ -258,8 +258,7 @@ function isAdjacentTaskCardNavigationShortcut(event: KeyboardEvent): boolean {
 // 「这个按键长得像切卡热键」还不足以放行——放行只有在**确实有人接管**时才成立。
 //
 // 那两条 useHotkeys("alt+up"/"alt+down") 只在 CardDetailView 挂载期间注册，而 PersistentTerminal 还
-// 被另外两处没有详情视图的地方挂载：首页底部 shell 终端（App.tsx）与首页侧栏 agent 终端
-// （use-home-sidebar-agent-panel.tsx）。在那些上下文里无条件放行 = 两不管地带：xterm 因为放行既不发
+// 在首页底部 shell 终端独立挂载。此时无条件放行会吞掉按键，xterm 既不发
 // escape sequence 也不 preventDefault，事件冒泡到 document 后又没有任何热键接住，用户按 alt+↑/↓
 // 什么都不会发生（按键被静默吞掉）。
 //

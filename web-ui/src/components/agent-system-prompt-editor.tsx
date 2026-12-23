@@ -37,14 +37,12 @@ const harnesses = [
 
 const layerLabels: Record<SystemPromptLayer, string> = {
 	taskGuidance: "Kanban 内置指导",
-	sidebarGuidance: "Sidebar 指导模板",
 	extraAppend: "额外追加",
 	nativeBase: "Harness 原生基础提示词",
 };
 
 const layerDescriptions: Record<SystemPromptLayer, string> = {
 	taskGuidance: "替换 Kanban 为任务会话自动注入的工作流指导模板（支持模板变量）。",
-	sidebarGuidance: "替换首页侧边栏会话使用的工作流指导模板（支持模板变量）。",
 	extraAppend: "在内置或自定义指导之外，额外追加给该 Harness 的系统提示词。",
 	nativeBase: "替换 Harness 自身的基础系统提示词（显式原生配置优先；Cursor 与 Antigravity 暂不支持）。",
 };
@@ -126,7 +124,7 @@ function PromptLayerEditor({
 	onReload: () => void;
 }) {
 	const editorId = useId();
-	const defaultText = layer === "taskGuidance" || layer === "sidebarGuidance" ? data.templates[layer] : "";
+	const defaultText = layer === "taskGuidance" ? data.templates[layer] : "";
 	const [draft, setDraft] = useState(data.settings[layer]);
 	const [baseline, setBaseline] = useState(data.settings[layer]);
 	const [preview, setPreview] = useState<{
@@ -142,9 +140,7 @@ function PromptLayerEditor({
 	const isCustomized = data.settings[layer] !== null;
 	const startupPromptAppendNote =
 		layer !== "nativeBase" && usesStartupUserPromptForSystemPromptAppend(harness)
-			? layer === "sidebarGuidance"
-				? "注意：当前 Harness 仅通过非空启动用户消息注入指导；首页侧边栏以空提示词自动启动时不会自动注入。"
-				: "注意：当前 Harness 通过启动用户消息前拼注入，仅在启动时携带非空初始 Prompt 时生效。"
+			? "注意：当前 Harness 通过启动用户消息前拼注入，仅在启动时携带非空初始 Prompt 时生效。"
 			: null;
 	function update(value: string | null) {
 		setDraft(value);
@@ -168,7 +164,6 @@ function PromptLayerEditor({
 				setPreview({ revision: result.settings.revision, nextLaunch: result.nextLaunch });
 				return;
 			}
-			let savedValue = baseline;
 			if (action === "save") {
 				const settings = await saveAgentSystemPromptLayer(workspaceId, {
 					harness,
@@ -177,14 +172,12 @@ function PromptLayerEditor({
 					value: draft,
 				});
 				saved = true;
-				savedValue = settings[layer];
-				setBaseline(savedValue);
+				setBaseline(settings[layer]);
 				onSaveRevision(settings.revision);
 			}
 			const refreshed = await readAgentSystemPromptEditor(workspaceId, {
 				harness,
 				task,
-				draft: layer === "sidebarGuidance" ? { layer, value: savedValue } : undefined,
 			});
 			onSaved(refreshed);
 			setPreview({ revision: refreshed.settings.revision, nextLaunch: refreshed.nextLaunch });
@@ -361,10 +354,7 @@ function PromptLayerEditor({
 							{displayedPreview.configurationError}
 						</p>
 					)}
-					<PromptText
-						label={layer === "sidebarGuidance" ? "Sidebar 指导" : "Kanban 内置指导"}
-						text={displayedPreview.kanbanGuidance}
-					/>
+					<PromptText label="Kanban 内置指导" text={displayedPreview.kanbanGuidance} />
 					{displayedPreview.generatedGuidance.map(({ title, text }) => (
 						<PromptText key={title} label={title} text={text} />
 					))}
@@ -433,9 +423,7 @@ function SystemPromptHarnessEditor({
 		return () => controller.abort();
 	}, [workspaceId, harness, taskId, createdAt, conversationSessionId, refresh]);
 
-	const layers: SystemPromptLayer[] = task
-		? ["taskGuidance", "extraAppend", "nativeBase"]
-		: ["taskGuidance", "sidebarGuidance", "extraAppend", "nativeBase"];
+	const layers: SystemPromptLayer[] = ["taskGuidance", "extraAppend", "nativeBase"];
 	if (readError)
 		return (
 			<div className="flex flex-wrap items-center gap-2">

@@ -5,7 +5,7 @@ import type {
 	RuntimeKanbanCliTaskBoardMutationResponse,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
-import { createHomeAgentSessionId } from "../core/home-agent-session";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR } from "../core/home-agent-session";
 import { addTaskToColumn } from "../core/task-board-mutations";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
@@ -39,7 +39,6 @@ export interface KanbanCliTaskBoardMutationApiDependencies {
 async function captureCodexSource(
 	intent: TaskMutationIntentWithResolvedActor,
 	evidence: KanbanRequestOriginActorEvidence,
-	targetWorkspaceId: string,
 	findSession: NonNullable<KanbanCliTaskBoardMutationApiDependencies["findSession"]>,
 ) {
 	const actor = intent.resolvedKanbanActor;
@@ -57,24 +56,14 @@ async function captureCodexSource(
 	const toolCallId = claims.CODEX_TOOL_CALL_ID;
 	if (!toolCallId) return undefined;
 
-	let workspaceId: string;
-	if (actor.kanbanActorKind === "kanban_board_card_work_unit") {
-		workspaceId = actor.actingKanbanBoardCardWorkUnit.workspaceId;
-	} else if (actor.kanbanActorKind === "kanban_home_sidebar_agent_session_not_a_work_unit") {
-		workspaceId = claims.KANBAN_HOOK_WORKSPACE_ID ?? targetWorkspaceId;
-		if (sessionId !== actor.homeSidebarAgentSessionId || sessionId !== createHomeAgentSessionId(workspaceId, "codex"))
-			return undefined;
-	} else {
-		return undefined;
-	}
-
+	if (actor.kanbanActorKind !== "kanban_board_card_work_unit") return undefined;
+	const workspaceId = actor.actingKanbanBoardCardWorkUnit.workspaceId;
 	const summary = findSession(workspaceId, sessionId);
 	if (
 		!summary ||
 		summary.taskId !== sessionId ||
 		summary.agentNativeConversationSessionIdentity?.nativeSessionId !== claimedIdentity.nativeConversationSessionId ||
-		(actor.kanbanActorKind === "kanban_board_card_work_unit" &&
-			!doesConversationSessionBelongToTask(summary, actor.actingKanbanBoardCardWorkUnit.taskId))
+		!doesConversationSessionBelongToTask(summary, actor.actingKanbanBoardCardWorkUnit.taskId)
 	)
 		return undefined;
 	return await observeCodexTaskCreationSource(summary, toolCallId).catch((error: unknown) => {
@@ -104,12 +93,16 @@ export async function applyKanbanCliTaskBoardMutation(
 		kanbanActorResolutionLookups: deps.kanbanActorResolutionLookups,
 	});
 
+	if (
+		taskMutationIntentWithResolvedActor.resolvedKanbanActor.kanbanActorKind ===
+		"kanban_home_sidebar_agent_session_not_a_work_unit"
+	)
+		throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 	const fieldValues = request.backlogTaskCardFieldValuesResolvedByKanbanCli;
 	const codexSource = deps.findSession
 		? await captureCodexSource(
 				taskMutationIntentWithResolvedActor,
 				kanbanRequestOriginActorEvidence,
-				workspaceScope.workspaceId,
 				deps.findSession,
 			)
 		: undefined;

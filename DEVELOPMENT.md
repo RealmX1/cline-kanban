@@ -147,7 +147,7 @@ Dogfood launcher behavior:
 
 The global CLI link workflow (`npm run link`, verifying with `which kanban` / `kanban --version`, rebuilding after code changes, re-linking when switching worktrees, and `npm run unlink`) is documented in [`installation.md`](installation.md).
 
-For sidebar agent automation guidance, inspect `src/prompts/append-system-prompt.ts`.
+See [retired sidebar sessions](docs/home-agent-retirement.md) for historical compatibility and execution boundaries.
 
 ## Scripts
 

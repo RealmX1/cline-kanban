@@ -1,4 +1,5 @@
-import { isRetiredRvfAutomaticMessageSource } from "./retired-rvf-automatic-message-history";
+import { isHomeAgentSessionId } from "./home-agent-session";
+import { isRetiredRvfAutomaticMessageSource } from "./retired-message-delivery-history";
 // 程序化投递（`kanban task message` / RVF followup）的注入账本：CLI 与 runtime 共用的**同一份真相**。
 //
 // 为什么需要一个共享模块（而不是留在 src/commands/task.ts 里）：
@@ -692,6 +693,9 @@ export async function sweepStalePendingTaskMessageInjectionsAfterRuntimeRestart(
 		const sweptRecords: TaskMessageInjectionRecord[] = [];
 		for (const record of records) {
 			if (
+				isHomeAgentSessionId(record.task_id) ||
+				isHomeAgentSessionId(record.attempt_id) ||
+				isHomeAgentSessionId(record.codex_native_prompt_delivery_operation?.conversationSessionId) ||
 				isRetiredRvfAutomaticMessageSource(record.source) ||
 				isTaskMessageTerminalDeliveryStatusSettled(record.terminal_delivery_status)
 			) {

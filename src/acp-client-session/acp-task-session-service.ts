@@ -32,6 +32,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
+import { assertNotHomeAgentSession } from "../core/home-agent-session";
 import {
 	createPriorAgentConversationResumption,
 	isPriorAgentConversationResumptionRequested,
@@ -62,7 +63,6 @@ import { applyClaudeOrOmpSystemPromptOptions } from "../prompts/agent-system-pro
 import {
 	combineAppendSystemPrompts,
 	renderTaskCollaborationSessionResponsibilityGuidance,
-	resolveHomeAgentAppendSystemPrompt,
 	resolveTaskSessionAppendSystemPrompt,
 } from "../prompts/append-system-prompt";
 import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
@@ -218,6 +218,7 @@ export class AcpTaskSessionService {
 		this.readTaskExecutionFence = reader;
 	}
 	private assertTaskSessionAdmittedUnderExecutionFence(taskId: string, workspaceTaskId?: string | null): void {
+		assertNotHomeAgentSession(taskId, workspaceTaskId);
 		const fence = this.readTaskExecutionFence(
 			workspaceTaskId ??
 				this.registry.getEntry(taskId)?.summary.taskConversationSessionMetadata?.workspaceTaskId ??
@@ -413,6 +414,7 @@ export class AcpTaskSessionService {
 	}
 
 	async startTaskSession(request: StartAcpTaskSessionRequest): Promise<RuntimeTaskSessionSummary> {
+		assertNotHomeAgentSession(request.taskConversationSessionMetadata?.workspaceTaskId);
 		// 进程启动的最底层闸，与终端侧 admitTaskProcessLaunch 对位：回收后重新拉起、待答问题答复前的恢复都经过这里。
 		this.assertTaskSessionAdmittedUnderExecutionFence(
 			request.taskId,
@@ -1559,8 +1561,7 @@ export class AcpTaskSessionService {
 			) {
 				const workspaceTaskId = entry.summary.taskConversationSessionMetadata?.workspaceTaskId ?? taskId;
 				startupGuidance = combineAppendSystemPrompts(
-					resolveTaskSessionAppendSystemPrompt(workspaceTaskId, entry.summary.workspacePath ?? "") ??
-						resolveHomeAgentAppendSystemPrompt(taskId),
+					resolveTaskSessionAppendSystemPrompt(workspaceTaskId, entry.summary.workspacePath ?? ""),
 					entry.summary.taskConversationSessionMetadata?.taskConversationSessionRole === "task_collaborator"
 						? renderTaskCollaborationSessionResponsibilityGuidance(workspaceTaskId, taskId)
 						: null,

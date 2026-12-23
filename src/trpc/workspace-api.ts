@@ -21,6 +21,7 @@ import {
 	parseWorktreeEnsureRequest,
 } from "../core/api-validation";
 import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR, isHomeAgentSessionId } from "../core/home-agent-session";
 import { resolveSessionFacets } from "../core/session-activity";
 import { addTaskToColumn } from "../core/task-board-mutations";
 import { resolveTaskCreateBaseRef } from "../core/task-create-base-ref-resolution";
@@ -325,6 +326,11 @@ function isTaskWorktreeMissingOrStillSettingUpError(error: unknown): boolean {
 	);
 }
 
+function readTaskWorkspaceMutationBlock(workspaceId: string, taskId: string): { message: string } | null {
+	if (isHomeAgentSessionId(taskId)) return { message: HOME_AGENT_RETIRED_EXECUTION_ERROR };
+	return readTaskExecutionFenceOfSession(workspaceId, taskId);
+}
+
 export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): RuntimeTrpcContext["workspaceApi"] {
 	async function readWebTaskCreationRecords(
 		scope: RuntimeTrpcWorkspaceScope,
@@ -405,7 +411,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				let discardCwd = workspaceScope.workspacePath;
 				if (taskScope) {
 					// 迁出冻结后的工作树就是交给认领方的材料；认领方在激活前由认领作业独占工作树。
-					const fence = readTaskExecutionFenceOfSession(workspaceScope.workspaceId, taskScope.taskId);
+					const fence = readTaskWorkspaceMutationBlock(workspaceScope.workspaceId, taskScope.taskId);
 					if (fence) throw new Error(fence.message);
 					discardCwd = await resolveTaskCwd({
 						cwd: workspaceScope.workspacePath,
@@ -485,7 +491,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 		ensureWorktree: async (workspaceScope, input) => {
 			const body = parseWorktreeEnsureRequest(input);
 			// 认领方的工作树由认领作业直接物化（不经这个接口）；迁出方与已迁出的卡不再准备工作树。
-			const fence = readTaskExecutionFenceOfSession(workspaceScope.workspaceId, body.taskId);
+			const fence = readTaskWorkspaceMutationBlock(workspaceScope.workspaceId, body.taskId);
 			if (fence) return { ok: false, path: null, baseRef: body.baseRef, baseCommit: null, error: fence.message };
 			const ensureRequestReceivedAt = Date.now();
 			const ensured = await measureTaskSessionStartupPhase(
@@ -553,7 +559,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 			const body = parseWorktreeDeleteRequest(input);
 			// 被围栏的卡一律不单独删工作树：迁出中与等待来源确认的卡还在迁移；已迁出的墓碑卡的工作树与 refs
 			// 随卡保留（I4），永久删除那张卡时一并清理。
-			const fence = readTaskExecutionFenceOfSession(workspaceScope.workspaceId, body.taskId);
+			const fence = readTaskWorkspaceMutationBlock(workspaceScope.workspaceId, body.taskId);
 			if (fence) return { ok: false, removed: false, error: fence.message };
 			return await withTaskClosureLifecycleLocks(workspaceScope.workspaceId, [body.taskId], async () => {
 				// 删除目录前尽力落最后一份 Git 状态快照。Done-stage guard 属独立任务；这里的

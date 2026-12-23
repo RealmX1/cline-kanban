@@ -39,6 +39,11 @@ import {
 	resolveCreationStartupSettings,
 } from "../core/creation-startup-settings";
 import {
+	assertNotHomeAgentSession,
+	HOME_AGENT_RETIRED_EXECUTION_ERROR,
+	isHomeAgentSessionId,
+} from "../core/home-agent-session";
+import {
 	isAgentAwaitingModalUserDecision,
 	resolveSessionFacets,
 	resolveTaskConversationSessionMainContextForkSelection,
@@ -1297,6 +1302,13 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 			input: RuntimeTaskConversationSessionResumeRequest,
 			evidence: KanbanRequestOriginActorEvidence,
 		): Promise<RuntimeTaskConversationSessionResumeResponse> {
+			if (isHomeAgentSessionId(input.taskId) || isHomeAgentSessionId(input.taskConversationSessionId))
+				return {
+					ok: false,
+					status: "execution_prohibited",
+					summary: null,
+					error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+				};
 			const key = JSON.stringify([scope.workspaceId, input.taskConversationSessionId]);
 			const fingerprint = JSON.stringify([input, evidence.decodedCliActorClaimsRequestHeader]);
 			const existing = boundResumesInFlight.get(key);
@@ -1419,6 +1431,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 		},
 		async rename(scope: TaskConversationSessionWorkspaceScope, input: RuntimeTaskConversationSessionRenameRequest) {
 			try {
+				assertNotHomeAgentSession(input.taskId, input.taskConversationSessionId);
 				const renamed = await deps.compareAndSetSessionName?.(scope, input, "explicit");
 				return {
 					ok: renamed === true,
@@ -1533,6 +1546,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 					await deps.cancelReport(scope, report.taskId, `session-report:${report.receipt.reportId}`);
 		},
 		async recordExplicitSessionStart(scope: TaskConversationSessionWorkspaceScope, sessionId: string) {
+			assertNotHomeAgentSession(sessionId);
 			await operations.clearExplicitStopMarker(scope, sessionId);
 			await operations.update(scope, (store) => {
 				store.explicitlyStoppedSessionIds = store.explicitlyStoppedSessionIds.filter((id) => id !== sessionId);
@@ -1544,6 +1558,11 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 			evidence: KanbanRequestOriginActorEvidence,
 		): Promise<RuntimeTaskConversationSessionCreateResponse> {
 			try {
+				assertNotHomeAgentSession(
+					input.taskId,
+					input.creatorTaskConversationSessionId,
+					input.contextSourceTaskConversationSessionId,
+				);
 				assertCreationPlanModeWasExplicitlySelected(input.startInPlanMode);
 				if (closed) throw new Error("运行时正在关闭，暂不创建会话。");
 				const state = await deps.readState(scope);
@@ -1877,6 +1896,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 			evidence: KanbanRequestOriginActorEvidence,
 		): Promise<RuntimeTaskConversationSessionReportResponse> {
 			try {
+				assertNotHomeAgentSession(input.taskId, input.targetTaskConversationSessionId);
 				const state = await deps.readState(scope);
 				const card = findCard(state.board, input.taskId);
 				if (!card) throw new Error("任务不存在。");

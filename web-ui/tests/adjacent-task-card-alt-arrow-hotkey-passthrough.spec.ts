@@ -25,10 +25,8 @@ import {
  * 扩大到裸方向键，或忘了排除 ctrl/shift，或在**没有接管者**的终端上下文里也照样放行——都会把按键送进
  * 「xterm 不处理、document 也不接」的两不管地带，下面的用例会立刻红。
  *
- * 两种上下文都必须覆盖，因为 PersistentTerminal 有三处挂载点、只有一处带切卡热键：详情视图
- * （CardDetailView；Focus View 打开期间组合根注册 alt+↑/↓，见
- * use-viewing-system-focus-view-adjacent-task-keyboard-navigation.ts）、首页底部 shell 终端（App.tsx）、
- * 首页侧栏 agent 终端（use-home-sidebar-agent-panel.tsx）。后两处没有任何接管者，放行在那里等于把按键吞掉。
+ * 详情视图通过 use-viewing-system-focus-view-adjacent-task-keyboard-navigation.ts 接管 alt+↑/↓，
+ * 首页底部 shell 终端独立挂载，不注册切卡热键。两种上下文都必须覆盖。
  *
  * 信号边界（别过度期待）：共享守卫 shouldIgnoreAdjacentTaskCardNavigationHotkey 的 ctrl/meta 排除**不在**本
  * 文件的信号范围内。终端侧一旦正确吞下按键，事件根本到不了 document，守卫改不改都测不出来；那一侧
@@ -92,7 +90,7 @@ interface AdjacentTaskCardHotkeyProbe {
 // react-hotkeys-hook 的到达条件（挂在 document 上、在输入框里也生效）与它的修饰键精确匹配语义。
 //
 // isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView 同时驱动两侧，正如生产里那样：为 true 时
-// 终端才放行、document 上才有那两条切卡热键；为 false 时（首页 shell 终端 / 首页侧栏 agent 终端）
+// 终端才放行、document 上才有那两条切卡热键；为 false 时（首页 shell 终端）
 // 终端不放行、document 上也确实没有任何接管者。两者必须同进同退，否则用例测的就不是真实组合。
 function buildSyntheticTerminalPageScript(isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView: boolean): string {
 	return `
@@ -272,7 +270,7 @@ test("shift+alt+↑/↓ 不落进两不管地带 —— 热键既然不匹配，
 });
 
 test("没有切卡热键接管者的终端里 alt+↑/↓ 必须照常发给 agent —— 放行不得无条件生效", async ({ page }) => {
-	// 首页底部 shell 终端（App.tsx）与首页侧栏 agent 终端（use-home-sidebar-agent-panel.tsx）都在没有
+	// 首页底部 shell 终端（App.tsx）在没有
 	// CardDetailView 的情况下独立挂载，document 上根本没有 alt+↑/↓ 热键。放行若无条件生效，这两个键
 	// 就掉进两不管地带：xterm 因为放行既不发字节也不 preventDefault，document 又没人接——用户在首页
 	// 终端里按 alt+方向键什么都不会发生。

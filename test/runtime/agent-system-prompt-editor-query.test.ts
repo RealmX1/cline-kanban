@@ -184,6 +184,36 @@ describe("系统提示词的新会话预览", () => {
 		expect(overridden.settings.extraAppend).toBe("Kanban extra");
 	});
 
+	it("保存现用指导时原样保留旧侧栏配置，不能编辑或注入旧值", async () => {
+		const settingsRoot = join(directory.path, ".cline", "kanban", "agent-system-prompts");
+		mkdirSync(settingsRoot, { recursive: true });
+		const sidebarGuidance = "retired-sidebar-only";
+		writeFileSync(
+			join(settingsRoot, "codex.json"),
+			JSON.stringify({
+				revision: 1,
+				taskGuidance: "task-only",
+				extraAppend: null,
+				sidebarGuidance,
+				nativeBase: null,
+			}),
+		);
+		await expect(
+			saveSystemPromptSetting({
+				harness: "codex",
+				layer: "sidebarGuidance",
+				expectedValue: sidebarGuidance,
+				value: null,
+			}),
+		).rejects.toThrow();
+		await saveSystemPromptSetting({ harness: "codex", layer: "extraAppend", expectedValue: null, value: "extra" });
+		const editor = await readSystemPromptEditor({ harness: "codex" });
+		expect(editor.settings.sidebarGuidance).toBe(sidebarGuidance);
+		expect(editor.templates).not.toHaveProperty("sidebarGuidance");
+		expect(editor.nextLaunch.kanbanGuidance).toBe("task-only");
+		expect(JSON.stringify(editor.nextLaunch)).not.toContain(sidebarGuidance);
+	});
+
 	it("keeps excessive Codex settings editable and validates the combined encoded draft", async () => {
 		const settingsRoot = join(directory.path, ".cline", "kanban", "agent-system-prompts");
 		mkdirSync(settingsRoot, { recursive: true });

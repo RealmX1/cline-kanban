@@ -1,17 +1,6 @@
 import * as Collapsible from "@radix-ui/react-collapsible";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import {
-	AlertTriangle,
-	ArrowDownLeft,
-	ChevronDown,
-	ChevronUp,
-	Ellipsis,
-	ExternalLink,
-	Info,
-	Lightbulb,
-	Plus,
-	X,
-} from "lucide-react";
+import { AlertTriangle, ArrowDownLeft, ChevronDown, ChevronUp, Ellipsis, ExternalLink, Info, Plus } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
 	describeOwningKanbanInstanceDevice,
@@ -36,18 +25,11 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { KANBAN_FORK_GITHUB_ISSUES_URL } from "@/config/issue-reporting-urls";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import type {
-	RuntimeAgentId,
 	RuntimeProjectPermanentDeletionPreview,
 	RuntimeProjectPermanentDeletionRequest,
 	RuntimeProjectPermanentDeletionResult,
 	RuntimeProjectSummary,
 } from "@/runtime/types";
-import {
-	LocalStorageKey,
-	readLocalStorageItem,
-	removeLocalStorageItem,
-	writeLocalStorageItem,
-} from "@/storage/local-storage-store";
 import { formatPathForDisplay } from "@/utils/path-display";
 import { isMacPlatform, modifierKeyLabel } from "@/utils/platform";
 import { useUnmount, useWindowEvent } from "@/utils/react-use";
@@ -76,11 +58,6 @@ export function ProjectNavigationPanel({
 	isLoadingProjects = false,
 	currentProjectId,
 	permanentlyDeletingProjectId,
-	activeSection,
-	onActiveSectionChange,
-	canShowAgentSection,
-	agentSectionContent,
-	selectedAgentId,
 	onSelectProject,
 	onGetPermanentDeletionPreview,
 	onPermanentlyDeleteProjectData,
@@ -96,11 +73,6 @@ export function ProjectNavigationPanel({
 	isLoadingProjects?: boolean;
 	currentProjectId: string | null;
 	permanentlyDeletingProjectId: string | null;
-	activeSection: "projects" | "agent";
-	onActiveSectionChange: (section: "projects" | "agent") => void;
-	canShowAgentSection: boolean;
-	agentSectionContent?: ReactNode;
-	selectedAgentId?: RuntimeAgentId | null;
 	onSelectProject: (projectId: string) => void;
 	onGetPermanentDeletionPreview: (projectId: string) => Promise<RuntimeProjectPermanentDeletionPreview | null>;
 	onPermanentlyDeleteProjectData: (
@@ -397,112 +369,66 @@ export function ProjectNavigationPanel({
 						desktopSidebarVisibilityButton
 					)}
 				</div>
-				<div className="mt-2 rounded-md bg-surface-2 border border-border p-1">
-					<div className="grid grid-cols-2 gap-1">
-						<button
-							type="button"
-							onClick={() => onActiveSectionChange("projects")}
-							className={cn(
-								"cursor-pointer rounded-sm px-2 py-1 text-xs font-medium",
-								activeSection === "projects"
-									? "bg-surface-4 text-text-primary border border-border"
-									: "text-text-secondary hover:text-text-primary border border-transparent",
-							)}
-						>
-							Projects
-						</button>
-						<button
-							type="button"
-							onClick={() => onActiveSectionChange("agent")}
-							disabled={!canShowAgentSection}
-							className={cn(
-								"cursor-pointer rounded-sm px-2 py-1 text-xs font-medium",
-								activeSection === "agent"
-									? "bg-surface-4 text-text-primary border border-border"
-									: "text-text-secondary hover:text-text-primary border border-transparent",
-								!canShowAgentSection ? "cursor-not-allowed opacity-50" : null,
-							)}
-						>
-							Kanban Agent
-						</button>
-					</div>
-				</div>
 			</div>
-
-			{activeSection === "projects" ? (
-				<>
-					<div
-						className="flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col gap-1"
-						style={{ padding: "4px 12px" }}
-					>
-						{sortedProjects.length === 0 && isLoadingProjects ? (
-							<div style={{ padding: "4px 0" }}>
-								{Array.from({ length: 3 }).map((_, index) => (
-									<ProjectRowSkeleton key={`project-skeleton-${index}`} />
-								))}
-							</div>
-						) : null}
-
-						{projectGroups.map((group) => (
-							<ProjectRow
-								key={group.groupKey}
-								project={group.primaryMember}
-								sameRepositoryProjectGroup={group.spansMultipleKanbanInstances ? group : null}
-								localKanbanInstanceDisplayName={localKanbanInstanceDisplayName}
-								currentProjectId={currentProjectId}
-								permanentlyDeletingProjectId={permanentlyDeletingProjectId}
-								onSelect={(projectId) => {
-									onSelectProject(projectId);
-									if (isMobile) {
-										setCollapsed(true);
-									}
-								}}
-								onEditVisualIdentity={(projectId) => {
-									setProjectVisualIdentityOpeningRequestSequence((sequence) => sequence + 1);
-									setProjectIdBeingVisuallyEdited(projectId);
-									if (isMobile) {
-										setIsMobileClosing(false);
-										setSidebarCollapsed(true, false);
-									}
-								}}
-								onRequestPermanentDataDeletion={(projectId) => {
-									const found = sortedProjects.find((item) => item.id === projectId);
-									if (!found) {
-										return;
-									}
-									setPendingPermanentProjectDataDeletion(found);
-								}}
-							/>
+			<div
+				className="flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col gap-1"
+				style={{ padding: "4px 12px" }}
+			>
+				{sortedProjects.length === 0 && isLoadingProjects ? (
+					<div style={{ padding: "4px 0" }}>
+						{Array.from({ length: 3 }).map((_, index) => (
+							<ProjectRowSkeleton key={`project-skeleton-${index}`} />
 						))}
+					</div>
+				) : null}
 
-						{!isLoadingProjects ? (
-							<button
-								type="button"
-								className="kb-project-row flex cursor-pointer items-center gap-1.5 rounded-md text-text-secondary hover:text-text-primary"
-								style={{ padding: "6px 8px" }}
-								onClick={onAddProject}
-								disabled={permanentlyDeletingProjectId !== null}
-							>
-								<Plus size={14} className="shrink-0" />
-								<span className="text-sm">Add Project</span>
-							</button>
-						) : null}
-					</div>
-					<ShortcutsCard />
-					<ProjectSupportFooter />
-				</>
-			) : (
-				<div className="flex flex-1 min-h-0 flex-col">
-					{selectedAgentId && selectedAgentId !== "cline" ? <TerminalAgentHints /> : null}
-					<div className="flex flex-1 min-h-0 overflow-hidden bg-surface-1 px-2 pb-2 pt-1">
-						{agentSectionContent ?? (
-							<div className="flex w-full items-center justify-center rounded-md border border-border bg-surface-2 px-3 text-center text-sm text-text-secondary">
-								Select a project to use the agent.
-							</div>
-						)}
-					</div>
-				</div>
-			)}
+				{projectGroups.map((group) => (
+					<ProjectRow
+						key={group.groupKey}
+						project={group.primaryMember}
+						sameRepositoryProjectGroup={group.spansMultipleKanbanInstances ? group : null}
+						localKanbanInstanceDisplayName={localKanbanInstanceDisplayName}
+						currentProjectId={currentProjectId}
+						permanentlyDeletingProjectId={permanentlyDeletingProjectId}
+						onSelect={(projectId) => {
+							onSelectProject(projectId);
+							if (isMobile) {
+								setCollapsed(true);
+							}
+						}}
+						onEditVisualIdentity={(projectId) => {
+							setProjectVisualIdentityOpeningRequestSequence((sequence) => sequence + 1);
+							setProjectIdBeingVisuallyEdited(projectId);
+							if (isMobile) {
+								setIsMobileClosing(false);
+								setSidebarCollapsed(true, false);
+							}
+						}}
+						onRequestPermanentDataDeletion={(projectId) => {
+							const found = sortedProjects.find((item) => item.id === projectId);
+							if (!found) {
+								return;
+							}
+							setPendingPermanentProjectDataDeletion(found);
+						}}
+					/>
+				))}
+
+				{!isLoadingProjects ? (
+					<button
+						type="button"
+						className="kb-project-row flex cursor-pointer items-center gap-1.5 rounded-md text-text-secondary hover:text-text-primary"
+						style={{ padding: "6px 8px" }}
+						onClick={onAddProject}
+						disabled={permanentlyDeletingProjectId !== null}
+					>
+						<Plus size={14} className="shrink-0" />
+						<span className="text-sm">Add Project</span>
+					</button>
+				) : null}
+			</div>
+			<ShortcutsCard />
+			<ProjectSupportFooter />
 			<PermanentProjectDataDeletionDialog
 				project={pendingPermanentProjectDataDeletion}
 				isPermanentDeletionPending={isPermanentProjectDataDeletionPending}
@@ -521,71 +447,6 @@ export function ProjectNavigationPanel({
 			{expandedProjectNavigationPanel}
 			{projectVisualIdentityEditor}
 		</>
-	);
-}
-
-const TERMINAL_AGENT_HINTS: readonly { label: string; hint: string }[] = [
-	{ label: "Create tasks", hint: "Ask your agent to add tasks and start working" },
-	{ label: "Break down work", hint: "Ask to decompose a complex feature into subtasks" },
-	{ label: "Import issues", hint: "Pull issues into task cards via GitHub CLI or Linear MCP" },
-];
-
-function TerminalAgentHints(): React.ReactElement {
-	const [isDismissed, setIsDismissed] = useState(
-		() => readLocalStorageItem(LocalStorageKey.AgentTipsDismissed) === "true",
-	);
-
-	const dismiss = useCallback(() => {
-		setIsDismissed(true);
-		writeLocalStorageItem(LocalStorageKey.AgentTipsDismissed, "true");
-	}, []);
-
-	const restore = useCallback(() => {
-		setIsDismissed(false);
-		removeLocalStorageItem(LocalStorageKey.AgentTipsDismissed);
-	}, []);
-
-	if (isDismissed) {
-		return (
-			<div className="shrink-0 px-3 pt-1">
-				<button
-					type="button"
-					onClick={restore}
-					className="flex cursor-pointer items-center gap-1 border-none bg-transparent p-0 text-[11px] text-text-tertiary hover:text-text-secondary"
-				>
-					<Lightbulb size={11} />
-					Show tips
-				</button>
-			</div>
-		);
-	}
-	return (
-		<div className="shrink-0 mx-2 mt-1 mb-1 rounded-md border border-border bg-surface-2/60 px-3 py-2">
-			<div className="flex items-center justify-between mb-1.5">
-				<span className="text-[11px] font-medium text-status-gold flex items-center gap-1">
-					<Lightbulb size={11} />
-					Tips
-				</span>
-				<button
-					type="button"
-					onClick={dismiss}
-					aria-label="Dismiss tips"
-					className="cursor-pointer border-none bg-transparent p-0 text-text-tertiary hover:text-text-secondary"
-				>
-					<X size={12} />
-				</button>
-			</div>
-			<ul className="m-0 list-none space-y-1 pl-0">
-				{TERMINAL_AGENT_HINTS.map((item) => (
-					<li key={item.label} className="flex items-start gap-1.5 text-[11px] text-text-primary">
-						<span className="mt-[5px] block h-1 w-1 shrink-0 rounded-full bg-text-tertiary" />
-						<span>
-							<span className="font-medium">{item.label}.</span> {item.hint}
-						</span>
-					</li>
-				))}
-			</ul>
-		</div>
 	);
 }
 

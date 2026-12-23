@@ -29,7 +29,7 @@ import {
 	type RuntimeTaskLongRunningProgressSnapshotResponse,
 	runtimeAutomaticAgentFailureContinuationActionRequestSchema,
 } from "../core/api-contract";
-import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
+import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
 import { buildRuntimeUpdateTaskInputFromThreeStateTaskCardFieldValuePatch } from "../core/task-card-field-patch-resolution";
 import {
 	isExtractedTaskConversationSessionContext,
@@ -188,7 +188,13 @@ import {
 	parseTerminalAgentModelSelectionOptionsRequest,
 } from "../core/api-validation";
 import { formatDeferredHarnessGeneratedPromptsAsExplicitUserReleasedPrompt } from "../core/harness-generated-restoration-prompt";
-import { isHomeAgentSessionId, isHomeAgentSessionIdForWorkspace } from "../core/home-agent-session";
+import {
+	assertNotHomeAgentSession,
+	HOME_AGENT_RETIRED_EXECUTION_ERROR,
+	isHomeAgentSessionId,
+	isRetiredHomeAgentLaunch,
+} from "../core/home-agent-session";
+
 import {
 	createPriorAgentConversationResumption,
 	isPriorAgentConversationResumptionRequested,
@@ -257,6 +263,7 @@ import { resolveSessionCategoryAndAttributedTaskCardId } from "../server/task-re
 import {
 	confirmAgentRaisedPendingUserDecisionAnswerHandled,
 	dismissAgentRaisedPendingUserDecision,
+	isHomeAgentUserDecision,
 	isOpenAgentRaisedPendingUserDecision,
 	readAgentRaisedPendingUserDecisions,
 	recordAgentRaisedPendingUserDecision,
@@ -478,7 +485,7 @@ async function persistTaskSessionBeforeReturningLaunchResponse(
 				!current ||
 				current.runtimeSessionIncarnationId !== summary.runtimeSessionIncarnationId ||
 				(saved?.startedAt != null && current.startedAt != null && saved.startedAt > current.startedAt) ||
-				(!isHomeAgentSessionId(summary.taskId) && !findWorkspaceBoardCard(state.board, workspaceTaskId))
+				!findWorkspaceBoardCard(state.board, workspaceTaskId)
 			)
 				return { board: state.board, value: false, save: false };
 			return { board: state.board, sessions: { ...state.sessions, [summary.taskId]: current }, value: true };
@@ -499,7 +506,7 @@ function findWorkspaceBoardCard(board: RuntimeBoardData, taskId: string): Runtim
 // cf427 启动门：卡片会话（主会话 / By the way 侧问）的宿主卡必须已在**盘上** board 里才放行，返回缺席的那张卡的 id。
 // 浏览器建卡是乐观的，卡片曾只活在浏览器内存里就照常启动了 agent；之后一次整板重水合抹掉卡片，会话就成了
 // 搜不到、进不了 Focus 的孤儿。这道门对所有客户端成立，包括没刷新的旧 bundle 与其他设备。
-// 不属于任何卡片的会话（home 侧边栏 agent、shell 终端）不受影响。
+// 不属于任何卡片的会话（shell 终端）不受影响。
 async function findHostTaskCardIdNotYetPersistedOnWorkspaceBoard(
 	workspaceId: string,
 	startRequest: Pick<RuntimeTaskSessionStartRequest, "taskId" | "workspaceTaskId" | "taskConversationSessionMetadata">,
@@ -696,10 +703,6 @@ async function persistMostRecentlyLaunchedAgentSessionAgentIdOntoCard(options: {
 	agentId: RuntimeAgentId;
 	broadcastRuntimeWorkspaceStateUpdated?: (workspaceId: string, workspacePath: string) => Promise<void> | void;
 }): Promise<void> {
-	// Home agent 会话不是看板任务，board 上没有对应卡片，跳过省一次无谓的读写。
-	if (isHomeAgentSessionId(options.taskId)) {
-		return;
-	}
 	try {
 		const mutation = await mutateWorkspaceState(
 			options.workspaceScope.workspacePath,
@@ -887,6 +890,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		reportStartFailure?: (failureMessage: string) => void,
 	): Promise<boolean> => {
 		const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
+		assertNotHomeAgentSession(taskId);
 		const resumedFromInMemoryRestartRequest =
 			typeof terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery === "function"
 				? await terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
@@ -935,14 +939,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		}
 		const usesLegacyCodexProfilePermissions =
 			resolved.agentId === "codex" && card.codexConfigurationPermissionSelectionSource === "profile";
-		const taskCwd = isHomeAgentSessionId(taskId)
-			? workspaceScope.workspacePath
-			: await resolveExistingTaskCwdOrEnsure({
-					cwd: workspaceScope.workspacePath,
-					taskId,
-					baseRef: card.baseRef,
-					worktreeMode: card.worktreeMode,
-				});
+		const taskCwd = await resolveExistingTaskCwdOrEnsure({
+			cwd: workspaceScope.workspacePath,
+			taskId,
+			baseRef: card.baseRef,
+			worktreeMode: card.worktreeMode,
+		});
 		const startedSummary = await terminalManager.startTaskSession(
 			{
 				taskId,
@@ -994,8 +996,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		scope: PromptLibraryScope;
 		initiatedBy: TerminalInputBoxStashInitiator;
 		operationId?: string;
-	}): Promise<RuntimeTerminalInputBoxStashResponse> =>
-		await stashTaskTerminalInputBoxIntoPromptLibrary(
+	}): Promise<RuntimeTerminalInputBoxStashResponse> => {
+		if (isHomeAgentSessionId(args.taskId))
+			return {
+				ok: false,
+				outcome: "no_active_terminal_session",
+				stashedPromptId: null,
+				stashedTextCharacterCount: 0,
+				fidelity: null,
+				error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+			};
+		return await stashTaskTerminalInputBoxIntoPromptLibrary(
 			{
 				getTerminalSessionManagerForWorkspace: async () => await deps.getScopedTerminalManager(args.workspaceScope),
 			},
@@ -1007,6 +1018,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				operationId: args.operationId,
 			},
 		);
+	};
 
 	const resumeTerminalTaskSessionForPendingUserDecisionAnswerDelivery = async (
 		workspaceScope: RuntimeTrpcWorkspaceScope,
@@ -2467,7 +2479,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				// 会照常删掉卡片，而之后把 agentId 回写卡片的 mutate 对缺卡静默 no-op——会话又成了搜不到、进不了
 				// Focus 的孤儿。所以会话登记进各自的会话管理器之后再读一次盘：此后的删卡方必能经 stopTaskSession
 				// 看到并停掉它；若此刻宿主卡已不在盘上，就由本请求按 transport 停掉刚启动的会话，以同一拒绝原因回 ok:false。
-				// 不属于任何卡片的会话（home 侧边栏 agent、shell 终端）在 find… 里直接放行，不受影响。
+				// 不属于任何卡片的会话（shell 终端）在 find… 里直接放行，不受影响。
 				const stopJustStartedTaskSessionWhenHostTaskCardRemovedFromWorkspaceBoardDuringStart = async (
 					stopJustStartedTaskSessionThroughItsTransport: () => Promise<unknown>,
 				): Promise<RuntimeTaskSessionStartResponse | null> => {
@@ -2544,18 +2556,15 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							owningCard?.agentId,
 					);
 				enterStartPhase("resolve_or_ensure_task_working_directory");
-				const taskCwd = isHomeAgentSessionId(body.taskId)
-					? workspaceScope.workspacePath
-					: await resolveExistingTaskCwdOrEnsure({
-							cwd: workspaceScope.workspacePath,
-							taskId: workspaceTaskId,
-							baseRef: body.baseRef,
-							worktreeMode: body.worktreeMode,
-						});
+				const taskCwd = await resolveExistingTaskCwdOrEnsure({
+					cwd: workspaceScope.workspacePath,
+					taskId: workspaceTaskId,
+					baseRef: body.baseRef,
+					worktreeMode: body.worktreeMode,
+				});
 				// 续跑不开新回合（没有新 prompt），不为它记回合检查点；所有续跑成因一致。
 				const shouldCaptureTurnCheckpoint =
 					!isResumingExistingConversation &&
-					!isHomeAgentSessionId(body.taskId) &&
 					!isTaskConversationSessionWithoutTaskLifecycleAuthority(body) &&
 					!body.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover;
 
@@ -3372,12 +3381,6 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				// 用 workspaceTaskId 解析工作目录：侧问会话与宿主任务共用同一个 worktree。用会话 id 解析会
 				// 让 resolveExistingTaskCwdOrEnsure 的 ensure 以 session id 另造一个空 worktree，
 				// 那才是「重启后什么上下文都没有」的实伤。
-				//
-				// 这里不再判 isHomeAgentSessionId：home agent 会话（`__home_agent__:<workspace>:<agent>`）
-				// 在看板上没有卡片，上面那道守卫已经先把它拒了，该分支按构造走不到。前端也对应地藏起了它的
-				// 重启按钮（agent-terminal-panel.tsx 的 `taskId.startsWith("__home_")`）。要让 home 会话真的
-				// 可重启，需要为 card===null 补一整套启动参数来源（baseRef / worktreeMode / 权限档 / 模型全在
-				// 卡片上），那是加功能，不在本路径的职责里。
 				const taskCwd = await resolveExistingTaskCwdOrEnsure({
 					cwd: workspaceScope.workspacePath,
 					taskId: workspaceTaskId,
@@ -3547,6 +3550,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		stopTaskSession: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskSessionStopRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				try {
 					const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
 					const card = board.columns
@@ -3653,8 +3657,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		// 「agent 问了你一个问题」的 durable 账本读侧。刻意**不**读会话内存：提问它的那个进程可能
 		// 早已被回收，UI 要呈现的正是「独立于会话存活」的那份记录。
 		listAgentRaisedPendingUserDecisions: async (workspaceScope, input) => {
-			let decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
 			const taskId = input.taskId?.trim();
+			if (isHomeAgentSessionId(taskId)) return { decisions: [], transcriptRecoveryNotice: null };
+			let decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
 			let transcriptRecoveryNotice: string | null = null;
 			const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 			let currentCard:
@@ -3708,7 +3713,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}
 			}
 			const reconciliationAcpService = decisions.some(
-				(decision) => decision.sessionTransport === "acp_stdio_subprocess",
+				(decision) => decision.sessionTransport === "acp_stdio_subprocess" && !isHomeAgentUserDecision(decision),
 			)
 				? await deps.getScopedAcpTaskSessionService(workspaceScope)
 				: null;
@@ -3716,6 +3721,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			for (const decision of decisions) {
 				if (
 					(!taskId || decision.taskId === taskId) &&
+					!isHomeAgentUserDecision(decision) &&
 					decision.status === "answered" &&
 					!decision.answerHandledConfirmation &&
 					decision.answerDeliveryState !== "delivered"
@@ -3742,15 +3748,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				if (agentId === "claude") {
 					let taskCwd: string | null = null;
 					try {
-						taskCwd = isHomeAgentSessionId(taskId)
-							? workspaceScope.workspacePath
-							: await resolveTaskCwd({
-									cwd: workspaceScope.workspacePath,
-									taskId,
-									baseRef: currentCard.baseRef,
-									ensure: false,
-									worktreeMode: currentCard.worktreeMode,
-								});
+						taskCwd = await resolveTaskCwd({
+							cwd: workspaceScope.workspacePath,
+							taskId,
+							baseRef: currentCard.baseRef,
+							ensure: false,
+							worktreeMode: currentCard.worktreeMode,
+						});
 					} catch {
 						// Worktree 已不存在时不为了 salvage 重建它；这是只读、按需的保守恢复。
 					}
@@ -3839,17 +3843,20 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				getSummary: (id) => acpService.getSummary(id) ?? manager.getSummary(id),
 				force: true,
 			});
+			if (isHomeAgentUserDecision(record))
+				return { ok: false, delivered: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			return { ok: record !== null, delivered: record?.answerDeliveryState === "delivered" };
 		},
 		confirmAgentRaisedPendingUserDecisionAnswerHandled: async (workspaceScope, input) => {
 			const manager = await deps.getScopedTerminalManager(workspaceScope);
 			const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
-			await reconcileAgentRaisedPendingUserDecisionAnswerDelivery({
+			const decision = await reconcileAgentRaisedPendingUserDecisionAnswerDelivery({
 				workspaceId: workspaceScope.workspaceId,
 				decisionId: input.decisionId,
 				getSummary: (id) => acpService.getSummary(id) ?? manager.getSummary(id),
 				force: true,
 			});
+			if (isHomeAgentUserDecision(decision)) return { ok: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
 			const record = await confirmAgentRaisedPendingUserDecisionAnswerHandled(
 				workspaceScope.workspaceId,
 				input.decisionId,
@@ -3879,11 +3886,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		answerAgentRaisedPendingUserDecision: async (workspaceScope, input, submission) => {
 			try {
 				const body = parseAnswerAgentRaisedPendingUserDecisionRequest(input);
-				const answerManager = await deps.getScopedTerminalManager(workspaceScope);
 				const beforeAnswerRecords = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
 				const beforeAnswerDecision = beforeAnswerRecords.find(
 					(decision) => decision.decisionId === body.decisionId,
 				);
+				if (isHomeAgentUserDecision(beforeAnswerDecision))
+					return { ok: false, delivered: false, error: HOME_AGENT_RETIRED_EXECUTION_ERROR };
+				const answerManager = await deps.getScopedTerminalManager(workspaceScope);
 				const answerAcpService =
 					beforeAnswerDecision?.sessionTransport === "acp_stdio_subprocess"
 						? await deps.getScopedAcpTaskSessionService(workspaceScope)
@@ -4660,6 +4669,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		transitionTaskToReview: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskSessionTransitionToReviewRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				// 仅终端 agent（claude/codex）会卡在 agent 回合 / 拖 Review 被打回；Cline SDK 在进程内自报完成、
 				// 不经此入口。故只路由到 scoped terminal manager；非终端任务 → null summary → ok:false。
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
@@ -4679,6 +4689,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		},
 		actOnAutomaticFailureContinuation: async (workspaceScope, input) => {
 			const body = runtimeAutomaticAgentFailureContinuationActionRequestSchema.parse(input);
+			if (isHomeAgentSessionId(body.taskId))
+				throw new TRPCError({ code: "FORBIDDEN", message: HOME_AGENT_RETIRED_EXECUTION_ERROR });
 			return {
 				ok: await (await deps.getScopedTerminalManager(workspaceScope)).actOnAutomaticFailureContinuation(
 					body.taskId,
@@ -4690,6 +4702,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		continueConnectionRetrySessions: async (workspaceScope, input) => {
 			try {
 				const body = parseContinueConnectionRetrySessionsRequest(input);
+				if (body.taskIds.some(isHomeAgentSessionId)) throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 				const triggeredTaskIds = terminalManager.continueConnectionRetrySessions(body.taskIds);
 				return {
@@ -4708,6 +4721,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		dismissConnectionRetrySessions: async (workspaceScope, input) => {
 			try {
 				const body = parseDismissConnectionRetrySessionsRequest(input);
+				if (body.taskIds.some(isHomeAgentSessionId)) throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 				const dismissedTaskIds = terminalManager.dismissConnectionRetrySessions(body.taskIds);
 				await terminalManager.flushAutomaticFailureContinuationPersistence?.(dismissedTaskIds);
@@ -4729,6 +4743,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		parkTaskAwaitingDispatchedBackgroundWork: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskParkAwaitingDispatchedBackgroundWorkRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 				const taskSessionIsDrivenByAcpProtocol = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
 					acpTaskSessionService.getSummary(body.taskId),
@@ -4752,6 +4767,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		unparkTaskAwaitingDispatchedBackgroundWork: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskUnparkAwaitingDispatchedBackgroundWorkRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 				const taskSessionIsDrivenByAcpProtocol = isRuntimeAgentSessionSummaryDrivenByAcpProtocol(
 					acpTaskSessionService.getSummary(body.taskId),
@@ -4785,6 +4801,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			let nativeModeExitOperationStarted = false;
 			try {
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
+				assertNotHomeAgentSession(input.taskConversationSessionId);
 				const summary = terminalManager.getSummary(input.taskConversationSessionId);
 				if (
 					!summary ||
@@ -4822,6 +4839,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		sendTaskSessionInput: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskSessionInputRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				const payloadText = body.appendNewline ? `${body.text}\n` : body.text;
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 				const currentSummary =
@@ -4996,6 +5014,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		abortTaskChatTurn: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskChatAbortRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 				const acpSummary = await acpTaskSessionService.abortTaskSession(body.taskId);
 				if (acpSummary) {
@@ -5014,6 +5033,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		resolveTaskAgentUserDecision: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskAgentUserDecisionResolveRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 				const resolved = acpTaskSessionService.resolveUserDecision(body.taskId, body.decisionId, {
 					outcome: body.outcome,
@@ -5030,6 +5050,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		cancelTaskChatTurn: async (workspaceScope, input) => {
 			try {
 				const body = parseTaskChatCancelRequest(input);
+				assertNotHomeAgentSession(body.taskId);
 				await deps.onTaskSessionStopRequested?.(workspaceScope.workspaceId, body.taskId, "current_agent_turn");
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 				const acpSummary = await acpTaskSessionService.cancelTaskTurn(body.taskId);
@@ -5092,6 +5113,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		// 搬出去是因为排队投递 dispatcher 也要用同一条出口，而它由 turn 结束边沿驱动、手上没有请求，
 		// 拿不到这个每请求新建的 runtimeApi 闭包。
 		sendTaskChatMessage: async (workspaceScope, input, kanbanRequestOriginActorEvidence) => {
+			if (isHomeAgentSessionId(input.taskId) || isHomeAgentSessionId(input.targetTaskConversationSessionId))
+				return {
+					ok: false,
+					summary: null,
+					error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+				};
 			if (isRetiredRvfAutomaticMessageSource(input.source))
 				return {
 					ok: false,
@@ -5123,6 +5151,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			const resolvedSessionId =
 				input.targetTaskConversationSessionId ??
 				(addressedCard ? resolveMainTaskConversationSessionId(addressedCard) : input.taskId);
+			if (isHomeAgentSessionId(resolvedSessionId))
+				return {
+					ok: false,
+					summary: null,
+					error: HOME_AGENT_RETIRED_EXECUTION_ERROR,
+					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+				};
 			if (input.targetTaskConversationSessionId !== undefined) {
 				const [state, acpService, terminalManager] = await Promise.all([
 					loadPersistedWorkspaceStateById(workspaceScope.workspaceId),
@@ -5137,31 +5172,20 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					) ?? null;
 				const summary = getCurrentTaskSessionSummary(resolvedSessionId);
 				const addressesConversationSessionDirectly = input.taskId === resolvedSessionId;
-				// 真人 home 面板没有卡片，也允许首条消息沿既有路径启动会话；自动投递仍必须有真实宿主卡片。
-				const addressesWorkspaceHomeAgent =
-					input.source == null &&
-					addressesConversationSessionDirectly &&
-					isHomeAgentSessionIdForWorkspace(resolvedSessionId, workspaceScope.workspaceId) &&
-					(!summary || summary.taskId === resolvedSessionId);
-				if (!addressesWorkspaceHomeAgent) {
-					if (isHomeAgentSessionId(resolvedSessionId)) {
-						return { ok: false, summary: null, error: "home agent 消息必须由所属工作区的真人面板发送。" };
-					}
-					const owningCard =
-						addressedCard ??
-						(addressesConversationSessionDirectly && summary?.taskId === resolvedSessionId
-							? findWorkspaceBoardCard(board, summary.taskConversationSessionMetadata?.workspaceTaskId ?? "")
-							: null);
-					if (!owningCard) return { ok: false, summary: null, error: "目标任务不存在。" };
-					const selected = resolveTaskChatMessageTargetConversationSessionSummary(
-						owningCard,
-						state.sessions,
-						resolvedSessionId,
-						getCurrentTaskSessionSummary,
-					);
-					if (!selected) {
-						return { ok: false, summary: null, error: "所选会话不属于该任务。" };
-					}
+				const owningCard =
+					addressedCard ??
+					(addressesConversationSessionDirectly && summary?.taskId === resolvedSessionId
+						? findWorkspaceBoardCard(board, summary.taskConversationSessionMetadata?.workspaceTaskId ?? "")
+						: null);
+				if (!owningCard) return { ok: false, summary: null, error: "目标任务不存在。" };
+				const selected = resolveTaskChatMessageTargetConversationSessionSummary(
+					owningCard,
+					state.sessions,
+					resolvedSessionId,
+					getCurrentTaskSessionSummary,
+				);
+				if (!selected) {
+					return { ok: false, summary: null, error: "所选会话不属于该任务。" };
 				}
 			}
 			input = { ...input, taskId: resolvedSessionId };
@@ -5344,9 +5368,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					if (currentSummary && resolveSessionFacets(currentSummary).liveness !== "live")
 						await wakeTaskSessionForProgrammaticMessage("clean_inactivity_reclamation");
 				}
-				// 真人消息发往不在跑的普通主会话（典型是空闲回收）：用户点了发送就先唤醒再投递。没有任务卡的会话
-				// （home agent）沿用自己的启动路径，不在这里处理。唤醒不成也照旧往下走：同一标识若早已送达，
-				// 由投递登记认出来，不会误报失败。
+				// 真人消息先唤醒普通主会话。唤醒失败时仍须检查同一标识是否已送达。
 				let humanMessageSessionWakeFailure: string | null = null;
 				if (input.source == null) {
 					const [acpService, terminalManager] = await Promise.all([
@@ -5479,6 +5501,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		releaseDeferredRestorationHarnessNotificationsIntoTaskSession: async (workspaceScope, input) => {
 			let consumedRecords: RestorationDeferredHarnessGeneratedPrompt[] = [];
 			try {
+				assertNotHomeAgentSession(input.taskId);
 				consumedRecords = await consumeHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration({
 					workspaceId: workspaceScope.workspaceId,
 					taskId: input.taskId,
@@ -5563,6 +5586,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		// 与「确认落定」共用那一把写一次即定的锁，取消与确认的竞争因此是确定性的。
 		cancelTaskChatDelivery: async (workspaceScope, input) => {
 			try {
+				assertNotHomeAgentSession(input.taskId);
 				// 还在等 agent 空闲的程序化排队投递不在 PTY 单飞槽里，PTY 取消对它无效——先在队列里撤下它。
 				const cancelledWhileAwaitingAgentIdle = await cancelProgrammaticTaskChatMessageStillAwaitingAgentIdle(
 					{
@@ -5693,6 +5717,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			const { mutation } = input;
 			const workspaceId = workspaceScope.workspaceId;
 			try {
+				assertNotHomeAgentSession(
+					mutation.taskId,
+					"workspaceTaskId" in mutation ? mutation.workspaceTaskId : undefined,
+				);
 				if (
 					mutation.kind === "enqueue_prompt_for_delivery_after_current_turn" &&
 					mutation.text.trim().length === 0
@@ -6009,6 +6037,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			const body = parseAgentSessionTransportSwitchRequest(input);
 			let priorAgentSessionStopped = false;
 			try {
+				assertNotHomeAgentSession(body.taskId);
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 				const acpTaskSessionService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 				const currentSummary =
@@ -6296,7 +6325,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 	) =>
 		await serializeSessionStartupAgainstTaskClosure(
 			scope,
-			() => input.workspaceTaskId ?? resolveSessionCategoryAndAttributedTaskCardId(input).attributedTaskCardId,
+			() => {
+				if (isRetiredHomeAgentLaunch(input, input.taskSessionStartOriginDeclaredByClient))
+					throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
+				return input.workspaceTaskId ?? resolveSessionCategoryAndAttributedTaskCardId(input).attributedTaskCardId;
+			},
 			async () =>
 				await startTaskSessionWithoutClosureLock(
 					scope,
@@ -6312,8 +6345,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		await serializeSessionStartupAgainstTaskClosure(
 			scope,
 			async () => {
+				if (isRetiredHomeAgentLaunch(input, input.taskSessionStartOriginDeclaredByClient))
+					throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 				const manager = await deps.getScopedTerminalManager(scope);
-				return manager.getSummary(input.taskId)?.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId;
+				const owner = manager.getSummary(input.taskId)?.taskConversationSessionMetadata?.workspaceTaskId;
+				assertNotHomeAgentSession(owner);
+				return owner ?? input.taskId;
 			},
 			async () => await refreshTaskTerminalWithoutClosureLock(scope, input),
 			(error) => ({ ok: false, summary: null, error }),
@@ -6324,6 +6361,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			scope,
 			() => {
 				const detailTaskCardId = parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId(input.taskId);
+				assertNotHomeAgentSession(input.taskId, input.workspaceTaskId, detailTaskCardId);
 				if (input.workspaceTaskId && input.workspaceTaskId !== detailTaskCardId)
 					throw new Error("任务详情终端 ID 必须与所属任务一致。");
 				return detailTaskCardId;

@@ -6,7 +6,7 @@ import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useRef } from "react";
 
 import { notifyError } from "@/components/app-toaster";
-import { selectNewestTaskSessionSummary } from "@/hooks/home-sidebar-agent-panel-session-summary";
+import { selectNewestTaskSessionSummary } from "@/hooks/select-newest-task-session-summary";
 import {
 	type AgentConversationChatActionResult,
 	type SendAgentConversationChatMessageOptions,

@@ -1373,7 +1373,7 @@ export const runtimeAgentResponseGenerationStopSignalConfidenceSchema = z.enum([
 	// interrupted / needs_input 皆算）——结构化的「球在人这边」，等价于 agent 不再生成。
 	"structured_user_turn",
 	// 会话已就绪但从未收到过任何用户提交（turnSequence === 0）⇒ 锚点 = 就绪时刻。
-	// 这一条精确覆盖「空闲侧栏项目会话」，且不伪造任何「曾经输出过」的语义。
+	// 空闲会话也不伪造任何「曾经输出过」的语义。
 	"session_ready_never_prompted",
 	// 最低置信度兜底：scanForStalls 的 idle_stall 自愈（停在交互提示符 + 实质静默 5 分钟）翻入
 	// 人回合时顺带产生。harness 漏发 hook 时靠它兜底。
@@ -5452,6 +5452,7 @@ export type RuntimeConfigSaveRequest = z.infer<typeof runtimeConfigSaveRequestSc
 export const runtimeTaskSessionStartOriginDeclaredByClientSchema = z.enum([
 	"external_entry_point",
 	"stale_session_client_auto_resume",
+	// 保留旧客户端的来源值，以便在启动前返回退役说明。
 	"home_agent_panel_auto_start",
 ]);
 export type RuntimeTaskSessionStartOriginDeclaredByClient = z.infer<
@@ -5549,7 +5550,7 @@ export const runtimeTaskSessionStartRequestSchema = z
 		parentSessionId: z.string().optional(),
 		worktreeMode: runtimeTaskWorktreeModeSchema.optional(),
 		prepFilePath: z.string().optional(),
-		// 纯归因，不参与任何业务判定。省略时服务端按 external_entry_point 记账，故老客户端行为不变。
+		// 退役来源会被拒绝。省略时服务端按 external_entry_point 记账，故老客户端行为不变。
 		taskSessionStartOriginDeclaredByClient: runtimeTaskSessionStartOriginDeclaredByClientSchema.optional(),
 	})
 	.superRefine((request, ctx) => {
@@ -5858,7 +5859,7 @@ export const runtimeTaskTerminalRefreshRequestSchema = z.object({
 		.optional(),
 	cols: z.number().int().positive().optional(),
 	rows: z.number().int().positive().optional(),
-	// 纯归因，不参与任何业务判定。省略时服务端按 refresh_task_terminal 记账（即「人点的刷新」），
+	// 退役来源会被拒绝。省略时服务端按 refresh_task_terminal 记账（即「人点的刷新」），
 	// 故老客户端行为不变；前端的自动续跑路径必须显式声明 stale_session_client_auto_resume。
 	taskSessionStartOriginDeclaredByClient: runtimeTaskSessionStartOriginDeclaredByClientSchema.optional(),
 	// 「从既有 agent 对话迁入」：先把这段对话复制进本会话的执行工作目录、钉成本会话的原生身份，再按 id 续跑

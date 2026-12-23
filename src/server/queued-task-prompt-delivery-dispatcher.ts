@@ -2,7 +2,7 @@ import {
 	isNativeIndependentUserTurnSubmissionKnownNotStarted,
 	resolveNativeIndependentUserTurnQueryRetryNotBeforeEpochMs,
 } from "../core/queued-task-prompt-native-independent-user-turn-query-recovery";
-import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
+import { isReadOnlyHistoricalQueuedDelivery } from "../core/retired-message-delivery-history";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
 import { getWorkspaceTaskExecutionFenceRegistry } from "../state/workspace-task-execution-fence-registries";
 // 排队 prompt 的出队引擎：agent 这一轮停下来 → 从该任务的 durable 队列里认领队首（及被合并开关链住的
@@ -447,7 +447,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		let earliestDeadlineAtEpochMs: number | null = null;
 		for (const entries of Object.values(snapshot.entriesByTaskId)) {
 			for (const entry of entries) {
-				if (isRetiredRvfAutomaticQueuedDelivery(entry)) continue;
+				if (isReadOnlyHistoricalQueuedDelivery(entry)) continue;
 				if (entry.deliveryState === "queued" && isQueuedTaskPromptDeliveryProgrammaticInjection(entry)) {
 					earliestDeadlineAtEpochMs =
 						earliestDeadlineAtEpochMs === null
@@ -1642,7 +1642,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				const hasProgrammaticInjectionPastDeadline = Object.values(snapshot.entriesByTaskId).some((entries) =>
 					entries.some(
 						(entry) =>
-							!isRetiredRvfAutomaticQueuedDelivery(entry) &&
+							!isReadOnlyHistoricalQueuedDelivery(entry) &&
 							entry.deliveryState === "queued" &&
 							isQueuedTaskPromptDeliveryProgrammaticInjection(entry) &&
 							sweepNowEpochMs >= entry.expiresAt,
@@ -1697,7 +1697,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			const entry = (snapshot.entriesByTaskId[taskId] ?? []).find(
 				(candidate) => candidate.queueEntryId === queueEntryId,
 			);
-			if (entry && isRetiredRvfAutomaticQueuedDelivery(entry)) return null;
+			if (entry && isReadOnlyHistoricalQueuedDelivery(entry)) return null;
 			if (entry?.deliveryState !== "handed_to_transport" || entry.dispatchIdempotencyKey === null) {
 				return null;
 			}
