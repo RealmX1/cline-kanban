@@ -1,8 +1,9 @@
-import { spawnSync } from "node:child_process";
 import { delimiter, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { resolveSiblingNpmPath } from "../src/mainline-test-train/native-runtime-abi-guard";
+import { DEVELOPMENT_REPORT_ENV } from "../test/output-mode/development-validation-reporter";
+import { runInheritedValidationCommand } from "./run-resource-gated-command";
 
 export interface Tier1ContractGateArgs {
 	help: boolean;
@@ -76,7 +77,7 @@ function buildEnvWithNodeBin(): NodeJS.ProcessEnv {
 	};
 }
 
-function main(): void {
+async function main(): Promise<void> {
 	const args = parseTier1ContractGateArgs(process.argv.slice(2));
 	if (args.help) {
 		process.stdout.write(USAGE_TEXT);
@@ -86,42 +87,36 @@ function main(): void {
 	const repoRoot = resolve(process.cwd());
 	const npmExecutable = resolveSiblingNpmPath(process.execPath) || (process.platform === "win32" ? "npm.cmd" : "npm");
 	const env = buildEnvWithNodeBin();
+	// result.json 只属于下面的独立护栏。check:task 每一项单独采集，向交回执行器交付 affected.json。
+	const affectedEnv = { ...env };
+	delete affectedEnv[DEVELOPMENT_REPORT_ENV];
 
-	const checkTaskResult = spawnSync(npmExecutable, ["run", "check:task", "--", "--base", args.baseRef], {
+	const checkTaskResult = await runInheritedValidationCommand({
+		command: npmExecutable,
+		args: ["run", "check:task", "--", "--base", args.baseRef],
+		cwd: repoRoot,
+		env: affectedEnv,
+	});
+	if (checkTaskResult !== 0) {
+		process.exitCode = checkTaskResult;
+		return;
+	}
+
+	// 契约护栏仍须传递观察目录，由 canary 记录原始 Vitest 退出及信号。
+	process.exitCode = await runInheritedValidationCommand({
+		command: npmExecutable,
+		args: ["run", "test:guarded", "--", "--project", "precommit-safe", ...args.guardFiles],
 		cwd: repoRoot,
 		env,
-		stdio: "inherit",
 	});
-	if (checkTaskResult.error) {
-		throw checkTaskResult.error;
-	}
-	if (checkTaskResult.status !== 0) {
-		process.exit(checkTaskResult.status ?? 1);
-	}
-
-	const guardResult = spawnSync(
-		npmExecutable,
-		["run", "test:guarded", "--", "--project", "precommit-safe", ...args.guardFiles],
-		{
-			cwd: repoRoot,
-			env,
-			stdio: "inherit",
-		},
-	);
-	if (guardResult.error) {
-		throw guardResult.error;
-	}
-	process.exit(guardResult.status ?? 1);
 }
 
 const currentFilePath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === resolve(currentFilePath)) {
-	try {
-		main();
-	} catch (error: unknown) {
+	void main().catch((error: unknown) => {
 		process.stderr.write(
 			`[sync:tier1-contract-gate] 失败：${error instanceof Error ? error.message : String(error)}\n`,
 		);
-		process.exit(1);
-	}
+		process.exitCode = 1;
+	});
 }

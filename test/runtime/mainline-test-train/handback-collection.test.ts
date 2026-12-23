@@ -2,12 +2,19 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { collectionFailureSegment, collectionReceipt } from "../../../scripts/run-handback-assessment";
-import { evidenceDigest } from "../../../src/mainline-test-train/handback-evidence";
-import { freezeOperationPlan } from "../../../src/mainline-test-train/handback-plan";
+import {
+	collectionFailureSegment,
+	collectionReceipt,
+	remainingHandbackCoverage,
+} from "../../../scripts/run-handback-assessment";
+import { evidenceDigest, type HandbackSegment } from "../../../src/mainline-test-train/handback-evidence";
+import { mergeSupplement } from "../../../src/mainline-test-train/handback-history";
+import { freezeOperationPlan, hasCurrentHandbackPackage } from "../../../src/mainline-test-train/handback-plan";
 import { findTracker } from "../../../src/mainline-test-train/handback-tracking";
 import { loadWorkspaceContext } from "../../../src/state/workspace-state";
+import { capturePackagedCliSnapshot } from "../../../src/validation-cache/shared-validation-receipt-store";
 import { getTaskWorktreePath } from "../../../src/workspace/task-worktree";
+import { DIST_TRIGGERED_RUNTIME_TEST } from "../../runtime-integration-serial-files";
 import { createHandbackWorkspace, fixture } from "./handback-fixture";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -29,6 +36,51 @@ it("末次规划超时或收到信号仅允许一次补证，绑定变化不可�
 	);
 	expect(collectionFailureSegment(true, new Error(), true)).toBe("collection_interrupted");
 	expect(collectionFailureSegment(true, new Error("候选变化"), false)).toBe("collection_invalidated");
+});
+
+it("已有普通分段保持有效，打包专项缺失、中断或换包只补当前产物并保留旧失败", () => {
+	const { ws } = createHandbackWorkspace();
+	try {
+		const root = ws.fixtureRootDirectoryPath;
+		mkdirSync(join(root, "dist"));
+		const cli = join(root, "dist/cli.js");
+		writeFileSync(cli, "original");
+		const { plan, evidence } = fixture();
+		expect(hasCurrentHandbackPackage(root, plan, evidence)).toBe(true);
+		plan.packaged = true;
+		evidence.planDigest = evidenceDigest(plan);
+		const expected = new Set([...plan.rootFiles, ...plan.webFiles]);
+		expect(remainingHandbackCoverage(root, plan, evidence)?.completed).toEqual(expected);
+		expect(remainingHandbackCoverage(root, plan, evidence)?.completedStatic).toEqual(
+			new Set(["lint", "typecheck", "web:typecheck", "test:policy"]),
+		);
+		const packaged: HandbackSegment = {
+			name: "packaged",
+			exitCode: 0,
+			signal: null,
+			files: [{ file: DIST_TRIGGERED_RUNTIME_TEST, passed: 1, total: 1, failures: [] }],
+		};
+		evidence.segments.push(packaged);
+		expect(hasCurrentHandbackPackage(root, plan, evidence)).toBe(false);
+		packaged.packagedCliSha256 = capturePackagedCliSnapshot(root)?.sha256;
+		expect(hasCurrentHandbackPackage(root, plan, evidence)).toBe(true);
+		expect(remainingHandbackCoverage(root, plan, evidence)).toBeNull();
+		writeFileSync(cli, "updated");
+		expect(remainingHandbackCoverage(root, plan, evidence)?.completed).toEqual(expected);
+		const updated = { ...packaged, packagedCliSha256: capturePackagedCliSnapshot(root)?.sha256 };
+		const delta = { segments: [updated], probes: [], advice: null };
+		const merged = mergeSupplement(evidence, delta);
+		expect(hasCurrentHandbackPackage(root, plan, merged)).toBe(true);
+		expect(hasCurrentHandbackPackage(root, plan, evidence)).toBe(false);
+		expect(merged.exitCode).toBe(1);
+		packaged.exitCode = 2;
+		expect(remainingHandbackCoverage(root, plan, evidence)?.completed).toEqual(expected);
+		packaged.exitCode = 1;
+		expect(mergeSupplement(evidence, delta).segments).toContainEqual(packaged);
+		expect(hasCurrentHandbackPackage(root, plan, mergeSupplement(evidence, delta))).toBe(false);
+	} finally {
+		ws.cleanup();
+	}
 });
 it("关联任务树从同一规划清单冻结正式命令，列车恢复后只复核，不改变既有实绩", async () => {
 	const { ws, ledger } = createHandbackWorkspace();
@@ -63,7 +115,9 @@ it("关联任务树从同一规划清单冻结正式命令，列车恢复后只�
 	// 仅替代影响枚举与列车观测。脚本和测试共同使用同一个固定输入。
 	writeFileSync(
 		join(repo.repositoryPath, "scripts/plan-base-branch-sync-validation.ts"),
-		`import { readFileSync } from "node:fs"; process.stdout.write(readFileSync(${JSON.stringify(scopeFile)}));`,
+		`import { readFileSync } from "node:fs";
+		if (process.env.KANBAN_COMMAND_EXECUTION_ID) throw new Error("deployment-env-leaked");
+		process.stdout.write(readFileSync(${JSON.stringify(scopeFile)}));`,
 	);
 	const commit = (message: string, workingDirectoryPath: string) =>
 		repo.commitAllRepositoryFilesAtDate({
@@ -106,6 +160,7 @@ it("关联任务树从同一规划清单冻结正式命令，列车恢复后只�
 		KANBAN_PROJECT_PATH: repo.repositoryPath,
 		KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: ledger,
 	});
+	env.KANBAN_COMMAND_EXECUTION_ID = "previous-deploy";
 	const run = (...args: string[]) =>
 		spawnSync(
 			process.execPath,
@@ -130,6 +185,13 @@ it("关联任务树从同一规划清单冻结正式命令，列车恢复后只�
 	await expect(freezeOperationPlan(path, "candidate", "op", taskId)).rejects.toThrow(/无可评估范围/);
 	const current = await freezeOperationPlan(path, "candidate", "op", taskId, "recheck");
 	expect(evidenceDigest(current)).toBe(validationPlan.handbackAssessment.planDigest);
+	vi.stubEnv("KANBAN_LOCAL_DEPLOYMENT_STAGE", "previous-stage");
+	expect(evidenceDigest(await freezeOperationPlan(path, "candidate", "op", taskId, "recheck"))).toBe(
+		validationPlan.handbackAssessment.planDigest,
+	);
+	vi.stubEnv("RUN_PACKAGED_TESTS", "1");
+	await expect(freezeOperationPlan(path, "candidate", "op", taskId, "recheck")).rejects.toThrow(/采证环境/);
+	vi.stubEnv("RUN_PACKAGED_TESTS", undefined);
 	scope.validationPlan.candidateBinding.fixedBaseCommitSha = head;
 	writeFileSync(scopeFile, JSON.stringify(scope));
 	await expect(freezeOperationPlan(path, "candidate", "op", taskId, "recheck")).rejects.toThrow(/实际固定基线/);

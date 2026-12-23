@@ -18,10 +18,18 @@ import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../.
 import {
 	type CleanCandidateTreeSnapshot,
 	captureCleanCandidateTreeSnapshot,
+	capturePackagedCliSnapshot,
 	computeValidationRuntimeEnvironment,
 	hasPackagedDistributionArtifact,
 	resolveDependencyScopeForSuite,
 } from "../../src/validation-cache/shared-validation-receipt-store";
+import {
+	FAILURE_OBSERVATION_ENV,
+	observationDirectory,
+	recordValidationInterruption,
+	unavailableValidationTool,
+} from "../output-mode/development-validation-reporter";
+import { DIST_TRIGGERED_RUNTIME_TEST } from "../runtime-integration-serial-files";
 import {
 	acquireHostTestResourceSlot,
 	type CanaryStructuredOutcome,
@@ -69,12 +77,16 @@ export interface InvokingRepositoryEvidenceSnapshot {
 export const CANARY_OUTCOME_FILE_ENV_VAR = "KANBAN_TEST_CANARY_OUTCOME_FILE";
 export const CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT";
 export const CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_ENVIRONMENT_KEY";
+export const CANARY_PACKAGED_TEST_ENV_VAR = "KANBAN_TEST_CANARY_PACKAGED_TEST";
 
 export function formatCleanTreeBaselineFingerprint(snapshot: CleanCandidateTreeSnapshot): string {
 	return `${snapshot.commitSha}:${snapshot.treeOid}:${snapshot.contentManifestSha256}`;
 }
 
 export interface InvokingRepositoryMutationCanaryRunResult {
+	toolUnavailable?: true;
+	forwardedSignal?: "SIGINT" | "SIGTERM";
+	packagedCliSha256?: string;
 	exitCode: number;
 	originalChildExitCode: number | null;
 	originalChildSignal: NodeJS.Signals | null;
@@ -86,6 +98,7 @@ export interface InvokingRepositoryMutationCanaryRunResult {
 }
 
 interface SpawnedCommandCompletion {
+	forwardedSignal?: "SIGINT" | "SIGTERM";
 	exitCode: number | null;
 	signal: NodeJS.Signals | null;
 }
@@ -417,6 +430,7 @@ function createIsolatedChildTestEnvironment(
 	delete environmentVariables[CANARY_OUTCOME_FILE_ENV_VAR];
 	delete environmentVariables[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR];
 	delete environmentVariables[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR];
+	delete environmentVariables[CANARY_PACKAGED_TEST_ENV_VAR];
 	delete environmentVariables[HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR];
 	return {
 		...environmentVariables,
@@ -477,10 +491,11 @@ function spawnCommandAndForwardTerminationSignals(options: {
 			options.onSpawn?.(childProcess.pid);
 		}
 		const forwardedSignalHandlers = new Map<NodeJS.Signals, () => void>();
+		let forwardedSignal: "SIGINT" | "SIGTERM" | undefined;
 		for (const signal of ["SIGINT", "SIGTERM"] as const) {
 			const handler = () => {
 				if (childProcess.exitCode === null && childProcess.signalCode === null) {
-					childProcess.kill(signal);
+					if (childProcess.kill(signal)) forwardedSignal = signal;
 				}
 			};
 			forwardedSignalHandlers.set(signal, handler);
@@ -497,7 +512,11 @@ function spawnCommandAndForwardTerminationSignals(options: {
 		});
 		childProcess.once("close", (exitCode, signal) => {
 			removeSignalHandlers();
-			resolveCompletion({ exitCode, signal });
+			resolveCompletion({
+				exitCode,
+				signal,
+				...(forwardedSignal && exitCode === SIGNAL_EXIT_CODES[forwardedSignal] ? { forwardedSignal } : {}),
+			});
 		});
 	});
 }
@@ -531,6 +550,7 @@ function writeMutationDiagnosticReport(options: {
 
 export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 	invokingDirectoryPath: string;
+	observePackagedTest?: boolean;
 	command: string;
 	arguments?: readonly string[];
 }): Promise<InvokingRepositoryMutationCanaryRunResult> {
@@ -629,11 +649,19 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 
 	const expectedCleanTreeFingerprint = process.env[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR]?.trim() || null;
 	const expectedEnvironmentKey = process.env[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR]?.trim() || null;
+	const packagedTest = process.env[CANARY_PACKAGED_TEST_ENV_VAR];
+	const checkPackagedCli = Boolean(
+		(packagedTest?.endsWith(".integration.test.ts") &&
+			vitestCommand &&
+			effectiveArguments.includes("runtime-integration-serial") &&
+			effectiveArguments.includes(packagedTest)) ||
+			(vitestCommand && options.observePackagedTest && effectiveArguments.includes(DIST_TRIGGERED_RUNTIME_TEST)),
+	);
 
 	const checkSlotCleanTreeAndEnvironmentBaseline = (worktreePath: string): boolean => {
 		if (!expectedCleanTreeFingerprint) return true;
 		try {
-			if (hasPackagedDistributionArtifact(worktreePath)) {
+			if (hasPackagedDistributionArtifact(worktreePath) !== checkPackagedCli) {
 				return false;
 			}
 			const snapshot = captureCleanCandidateTreeSnapshot(worktreePath);
@@ -657,12 +685,31 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 	try {
 		await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
 		const before = captureInvokingRepositoryEvidenceSnapshot(options.invokingDirectoryPath);
-		const postSlotBaselineMatched: boolean | null = expectedCleanTreeFingerprint
-			? checkSlotCleanTreeAndEnvironmentBaseline(before.invokingWorktreePath)
-			: null;
+		// 排队期间的部署可换入新包，取槽后以真正要运行的版本为准。不能拿排队前的摘要为新包背书。
+		const packagedBefore = checkPackagedCli ? capturePackagedCliSnapshot(before.invokingWorktreePath) : null;
+		const postSlotBaselineMatched: boolean | null =
+			expectedCleanTreeFingerprint || checkPackagedCli
+				? (!checkPackagedCli || !!packagedBefore) &&
+					checkSlotCleanTreeAndEnvironmentBaseline(before.invokingWorktreePath)
+				: null;
+		if (postSlotBaselineMatched === false) {
+			process.stderr.write("获槽后候选、依赖或打包产物与计划不符，未启动旧计划。\n");
+			return {
+				exitCode: 2,
+				originalChildExitCode: null,
+				originalChildSignal: null,
+				spawnError: false,
+				mutationCategories: [],
+				diagnosticReportPath: null,
+				postSlotBaselineMatched,
+				postExecBaselineMatched: false,
+			};
+		}
 		const diagnosticDirectoryPath = mkdtempSync(join(tmpdir(), "cline-kanban-invoking-repository-canary-"));
 		let childCompletion: SpawnedCommandCompletion;
 		let spawnError = false;
+		let started = false;
+		let toolUnavailable = false;
 		try {
 			childCompletion = await spawnCommandAndForwardTerminationSignals({
 				command: options.command,
@@ -674,13 +721,24 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 					}),
 					before.invokingWorktreePath,
 				),
-				onSpawn: (childPid) => resourceSlot.updateChildProcess(childPid),
+				onSpawn: (childPid) => {
+					started = true;
+					resourceSlot.updateChildProcess(childPid);
+				},
 			});
 		} catch (error: unknown) {
 			process.stderr.write(`子测试命令无法启动：${error instanceof Error ? error.message : String(error)}\n`);
 			spawnError = true;
+			toolUnavailable = !started && unavailableValidationTool(error);
 			childCompletion = { exitCode: 1, signal: null };
 		}
+		const packagedAfter = checkPackagedCli ? capturePackagedCliSnapshot(before.invokingWorktreePath) : null;
+		const packageChanged =
+			checkPackagedCli &&
+			(!packagedAfter ||
+				packagedAfter.sha256 !== packagedBefore?.sha256 ||
+				packagedAfter.generation !== packagedBefore.generation);
+		if (packageChanged) process.stderr.write("打包态补测运行期间 CLI 发生变化，拒绝采信该次结果。\n");
 		await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
 		let after: InvokingRepositoryEvidenceSnapshot | null = null;
 		try {
@@ -692,8 +750,8 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 			? compareInvokingRepositoryEvidenceSnapshots(before, after)
 			: ["evidence-unavailable"];
 		let postExecBaselineMatched: boolean | null = null;
-		if (expectedCleanTreeFingerprint) {
-			if (mutationCategories.length > 0 || postSlotBaselineMatched !== true) {
+		if (expectedCleanTreeFingerprint || checkPackagedCli) {
+			if (packageChanged || mutationCategories.length > 0 || postSlotBaselineMatched !== true) {
 				postExecBaselineMatched = false;
 			} else {
 				postExecBaselineMatched = checkSlotCleanTreeAndEnvironmentBaseline(before.invokingWorktreePath);
@@ -720,6 +778,9 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 		}
 		rmSync(diagnosticDirectoryPath, { recursive: true, force: false });
 		return {
+			...(toolUnavailable ? { toolUnavailable: true as const } : {}),
+			...(childCompletion.forwardedSignal ? { forwardedSignal: childCompletion.forwardedSignal } : {}),
+			...(packagedAfter && postExecBaselineMatched ? { packagedCliSha256: packagedAfter.sha256 } : {}),
 			exitCode:
 				childCompletion.exitCode ?? (childCompletion.signal ? (SIGNAL_EXIT_CODES[childCompletion.signal] ?? 1) : 1),
 			originalChildExitCode: childCompletion.exitCode,
@@ -745,14 +806,44 @@ async function runInvokingRepositoryMutationCanaryCommand(): Promise<void> {
 			"Usage: tsx test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary.ts -- <command> [args...]",
 		);
 	}
+	const work = process.env.CLINE_HANDBACK_OBSERVATION;
+	delete process.env.CLINE_HANDBACK_OBSERVATION;
+	if (observationDirectory(work)) process.env[FAILURE_OBSERVATION_ENV] = work;
 	const result = await runCommandWithInvokingRepositoryMutationCanary({
 		invokingDirectoryPath: process.cwd(),
+		observePackagedTest: Boolean(work),
 		command,
 		arguments: commandArguments.slice(1),
 	});
+	if (work && isAbsolute(work) && /^kanban-check-task-[a-zA-Z0-9]{6}$/u.test(basename(work))) {
+		recordValidationInterruption(work, {
+			exitCode: result.exitCode,
+			signal: result.originalChildSignal ?? result.forwardedSignal,
+			toolUnavailable: result.toolUnavailable,
+			failed: result.mutationCategories.length > 0,
+		});
+		try {
+			if (realpathSync(work) !== work) throw new Error("验证观察目录已改变");
+			if (result.postSlotBaselineMatched === false && result.originalChildExitCode === null && result.exitCode === 2)
+				writeFileSync(
+					join(work, "not-started.json"),
+					JSON.stringify({ reason: "candidate_changed_before_start" }),
+					{ flag: "wx", mode: 0o600 },
+				);
+			if (result.exitCode === 0 && result.packagedCliSha256)
+				writeFileSync(join(work, "packaged.json"), JSON.stringify({ sha256: result.packagedCliSha256 }), {
+					mode: 0o600,
+				});
+		} catch {
+			// 没有可核对的原件时外层不会豁免失败或沿用打包专项。
+		}
+	}
 	const outcomeFilePath = process.env[CANARY_OUTCOME_FILE_ENV_VAR]?.trim();
 	if (outcomeFilePath) {
 		const outcome: CanaryStructuredOutcome = {
+			...(result.toolUnavailable ? { toolUnavailable: true as const } : {}),
+			...(result.forwardedSignal ? { forwardedSignal: result.forwardedSignal } : {}),
+			...(result.packagedCliSha256 ? { packagedCliSha256: result.packagedCliSha256 } : {}),
 			exitCode: result.exitCode,
 			originalChildExitCode: result.originalChildExitCode,
 			originalChildSignal: result.originalChildSignal,

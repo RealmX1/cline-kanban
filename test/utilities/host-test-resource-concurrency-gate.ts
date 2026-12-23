@@ -171,6 +171,9 @@ const ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES = [
 export type InvokingRepositoryMutationCategory = (typeof ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES)[number];
 
 export interface CanaryStructuredOutcome {
+	toolUnavailable?: true;
+	forwardedSignal?: "SIGINT" | "SIGTERM";
+	packagedCliSha256?: string;
 	mutationCategories?: InvokingRepositoryMutationCategory[];
 	exitCode: number;
 	originalChildExitCode: number | null;
@@ -199,6 +202,14 @@ export function readCanaryStructuredOutcome(outcomeFilePath: string): CanaryStru
 			return null;
 		}
 		return {
+			...(parsed.spawnError && parsed.toolUnavailable === true ? { toolUnavailable: true as const } : {}),
+			...((parsed.forwardedSignal === "SIGINT" && parsed.originalChildExitCode === 130) ||
+			(parsed.forwardedSignal === "SIGTERM" && parsed.originalChildExitCode === 143)
+				? { forwardedSignal: parsed.forwardedSignal }
+				: {}),
+			...(typeof parsed.packagedCliSha256 === "string" && /^[0-9a-f]{64}$/u.test(parsed.packagedCliSha256)
+				? { packagedCliSha256: parsed.packagedCliSha256 }
+				: {}),
 			exitCode: parsed.exitCode,
 			originalChildExitCode: typeof parsed.originalChildExitCode === "number" ? parsed.originalChildExitCode : null,
 			originalChildSignal:

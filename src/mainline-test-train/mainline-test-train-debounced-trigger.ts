@@ -398,7 +398,11 @@ export function doesLaunchdPlistMatchTarget(
 		}
 	}
 
-	const hasTriggerScript = programArgs.some((arg) => basename(arg) === "trigger-mainline-test-train-debounced.ts");
+	const hasTriggerScript = programArgs.some(
+		(arg, index) =>
+			basename(arg) === "trigger-mainline-test-train-debounced.ts" ||
+			(basename(arg) === "launch-mainline-test-train.mjs" && programArgs[index + 1] === "trigger"),
+	);
 	if (!hasTriggerScript) return false;
 
 	if (options.expectedBaseRef !== undefined) {

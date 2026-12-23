@@ -41,7 +41,13 @@ import {
 	probeNativeRuntimeAbiCompatibility,
 	resolveSiblingNpmPath,
 } from "../src/mainline-test-train/native-runtime-abi-guard";
-import { assessTaskValidation, TASK_VALIDATION_CAPABILITY } from "../src/mainline-test-train/task-validation-reuse";
+import {
+	assessTaskValidation,
+	TASK_VALIDATION_CAPABILITY,
+	type TaskWork,
+	WORK_VALIDATION_CAPABILITY,
+	workValidationEnabled,
+} from "../src/mainline-test-train/task-validation-reuse";
 import {
 	readTrainFailureAssessment,
 	readTrainFailureExecution,
@@ -51,13 +57,14 @@ import {
 	findMissingFullTestSuiteHostTools,
 	type MissingFullTestSuiteHostTool,
 } from "../src/validation-cache/full-test-suite-host-tool-preflight";
+import { resolveExplicitNonImportRootTestConsumers } from "../src/validation-cache/non-import-root-test-dependencies";
 import {
 	computeValidationRuntimeEnvironment,
 	resolveGitCommonDirectory,
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { runReadOnlyGit, writeJsonAtomically } from "../src/validation-cache/validation-cache-io";
 import { createTemporaryValidationWorktree } from "../src/validation-cache/validation-worktree";
-import { analyzeAlwaysSkippedTestFile, planChangedFiles } from "./run-affected-checks";
+import { analyzeAlwaysSkippedTestFile, buildRootReverseImportIndex, planChangedFiles } from "./run-affected-checks";
 
 interface PlannerCliArgs {
 	help: boolean;
@@ -72,13 +79,14 @@ interface PlannerCliArgs {
 	allowDeferWhenTrainRed: boolean;
 	allowBootstrapTrigger: boolean;
 	json: boolean;
+	workReviewFrom?: string;
 	handbackScope?: boolean;
 	handbackContext?: string;
 	capabilities?: boolean;
 }
 
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/plan-base-branch-sync-validation.ts [--base-ref main] [--write-plan <path>] [--ledger <id>] [--npm-executable <path>] [--repair-incremental] [--force-non-incremental-full] [--require-full] [--high-semantic-conflict] [--allow-defer-when-train-red] [--allow-bootstrap-trigger] [--json] [--handback-scope | --handback-context <operationId/sha256>] 或单独 --capabilities\n";
+	"用法：node --import tsx scripts/plan-base-branch-sync-validation.ts [--base-ref main] [--write-plan <path>] [--ledger <id>] [--npm-executable <path>] [--repair-incremental] [--force-non-incremental-full] [--require-full] [--high-semantic-conflict] [--allow-defer-when-train-red] [--allow-bootstrap-trigger] [--json] [--work-review-from <previous/primary> | --handback-scope | --handback-context <operationId/sha256>] 或单独 --capabilities\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const next = argv[index + 1]?.trim();
@@ -158,6 +166,8 @@ export function parsePlannerCliArgs(argv: readonly string[]): PlannerCliArgs {
 					? requireNextValue(argv, index++, token)
 					: token.slice("--handback-context=".length).trim();
 			if (!parsed.handbackContext) throw new Error("交回上下文不能为空");
+		} else if (token === "--work-review-from") {
+			parsed.workReviewFrom = requireNextValue(argv, index++, token);
 		} else if (token === "--handback-scope") {
 			parsed.handbackScope = true;
 		} else if (token === "--json") {
@@ -166,6 +176,11 @@ export function parsePlannerCliArgs(argv: readonly string[]): PlannerCliArgs {
 			throw new Error(`未知或不支持的参数：${token}（如需查看用法请传 --help）`);
 		}
 	}
+	if (
+		parsed.workReviewFrom &&
+		(argv.length !== 3 || !parsed.json || !/^[0-9a-f]{40}\/[0-9a-f]{40}$/u.test(parsed.workReviewFrom))
+	)
+		throw new Error("复核提示仅接受 --work-review-from <上次主线/主要验证基线> --json");
 	if (parsed.capabilities && argv.length !== 1) throw new Error("能力探测需单独运行");
 	if (parsed.handbackContext && (parsed.handbackScope || parsed.baseRef !== "main" || parsed.allowDeferWhenTrainRed))
 		throw new Error("交回资格仅适用于 main，不能同时申请失败例外或诊断");
@@ -368,11 +383,96 @@ function enumerateWebTests(root: string, base: string, affected: AffectedChecksJ
 	return { all: current.all, affected: [...new Set([...previous.affected, ...current.affected])].sort() };
 }
 
+/** 只给本轮 Agent 阅读的原始关系。预算截断、不确定依赖、无导入的消费者均不能被解释为已验证。 */
+export function workReviewImpact(root: string, previous: string, primary: string, base: string, candidate: string) {
+	const paths = (a: string, b: string) =>
+		runReadOnlyGit(root, ["--no-replace-objects", "diff", "--name-only", "--no-renames", "-z", a, b, "--"])
+			.split("\0")
+			.filter(Boolean);
+	const task = paths(base, candidate);
+	const inventory = collectAllLiveRootTestFiles(root);
+	const index = buildRootReverseImportIndex(root);
+	const affected = (files: string[]) => {
+		const plan = planChangedFiles(root, files, null, index);
+		const safety = computeUnbudgetedSafetyImpactSet(plan, {
+			allLiveRootTestFiles: inventory,
+			repositoryRootPath: root,
+		});
+		const consumers = new Set(files);
+		for (const file of consumers)
+			for (const importer of index.reverseDependenciesByTarget.get(file) ?? []) consumers.add(importer);
+		const unknown = [...safety.unknownReasons];
+		if (files.some((path) => !existsSync(join(root, path)))) unknown.push("removed_path");
+		if (plan.webTestMode !== "skip") unknown.push("web_scope_not_enumerated");
+		return {
+			consumers,
+			tests: new Set(safety.allImpactedTestFiles),
+			unknown,
+			overflow: [...plan.truncatedIntegrationOverflowFiles, ...plan.truncatedPrecommitOverflowFiles],
+		};
+	};
+	const local = affected(task);
+	const summarize = (files: string[]) => {
+		const upstream = affected(files);
+		return {
+			changedConsumersOfTask: files.filter((path) => local.consumers.has(path)),
+			taskConsumersOfUpstream: task.filter((path) => upstream.consumers.has(path)),
+			sharedConsumers: [...upstream.consumers].filter((path) => local.consumers.has(path)).sort(),
+			sharedTests: [...upstream.tests].filter((path) => local.tests.has(path)).sort(),
+			unknown: upstream.unknown,
+		};
+	};
+	const incremental = summarize(paths(previous, base));
+	return {
+		previewOnly: true,
+		base,
+		candidate,
+		incremental,
+		cumulative: primary === previous ? incremental : summarize(paths(primary, base)),
+		taskUnknown: local.unknown,
+		taskOverflow: local.overflow,
+	};
+}
+
+// 补测范围取本卡影响或本卡实际执行的文件。全量证明不意味着所有测试都和本卡相关。
+// 设施文件只查直接测试消费者及显式映射，不把调度器的所有间接依赖按任务重跑。
+export function selectWorkValidationConsumers(
+	root: string,
+	inputs: TaskWork["validationInputs"],
+	relevant: ReadonlySet<string>,
+	taskPaths: readonly string[],
+	live: ReadonlySet<string>,
+) {
+	const candidates = new Set<string>();
+	const index = buildRootReverseImportIndex(root);
+	for (const { path, changedTests } of inputs) {
+		const taskInput = taskPaths.includes(path);
+		const add = (file: string) => {
+			if (live.has(file) && (taskInput || relevant.has(file) || taskPaths.includes(file))) candidates.add(file);
+		};
+		for (const file of changedTests ?? []) add(file);
+		for (const file of index.reverseDependenciesByTarget.get(path) ?? []) add(file);
+		for (const file of resolveExplicitNonImportRootTestConsumers({
+			changedFile: path,
+			allLiveTestFiles: [...live],
+			repositoryRootPath: root,
+		}).matchedTestFiles)
+			add(file);
+	}
+	const selected: string[] = [];
+	const deferred: string[] = [];
+	for (const file of [...candidates].sort()) {
+		const skip = analyzeAlwaysSkippedTestFile(file, readFileSync(join(root, file), "utf8")).alwaysSkipped;
+		(skip ? deferred : selected).push(file);
+	}
+	return { selected, deferred };
+}
+
 async function main(): Promise<void> {
 	const args = parsePlannerCliArgs(process.argv.slice(2));
 	if (args.capabilities) {
 		process.stdout.write(
-			`${JSON.stringify({ capabilities: [TASK_VALIDATION_CAPABILITY, ...FAILURE_CAPABILITIES] })}\n`,
+			`${JSON.stringify({ capabilities: [TASK_VALIDATION_CAPABILITY, ...(workValidationEnabled() ? [WORK_VALIDATION_CAPABILITY] : []), ...FAILURE_CAPABILITIES] })}\n`,
 		);
 		return;
 	}
@@ -390,6 +490,16 @@ async function main(): Promise<void> {
 	const repoRoot = realpathSync(runReadOnlyGit(process.cwd(), ["rev-parse", "--show-toplevel"]).trimEnd());
 	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
 
+	if (args.workReviewFrom) {
+		const [previous, primary] = args.workReviewFrom.split("/");
+		const before = await captureCandidateSnapshot(repoRoot, "main", policyPath);
+		if (!before.fixedBaseCommitSha || !before.candidateHeadSha || before.dirtyPaths.length)
+			throw new Error("复核需固定已提交的候选");
+		const result = workReviewImpact(repoRoot, previous, primary, before.fixedBaseCommitSha, before.candidateHeadSha);
+		assertCandidateSnapshotsMatch(before, await captureCandidateSnapshot(repoRoot, "main", policyPath));
+		process.stdout.write(`${JSON.stringify(result)}\n`);
+		return;
+	}
 	let npmExecutablePath: string;
 	if (args.npmExecutablePath) {
 		const trimmedNpm = args.npmExecutablePath.trim();
@@ -453,128 +563,178 @@ async function main(): Promise<void> {
 	const policy = mainlineTestTrainPolicyFileSchema.parse(JSON.parse(snapshotAfter.rawPolicyText));
 	const policySha256 = snapshotAfter.policySha256;
 
-	const observedAtMs = Date.now();
-	const detailedState = await readPlatformMainlineTrainStateDetailed({
-		gitCommonDirectory,
-		baseRef: args.baseRef,
-		platformKey: runtimeEnv.platformKey,
-	});
-	const localWatermark = detailedState.slot.kind === "valid" ? detailedState.slot.value.watermark : null;
-	const latestRun = detailedState.latestRun?.kind === "valid" ? detailedState.latestRun.value : null;
-	const latestRunTelemetry = latestRun
-		? await readMainlineTrainRunTelemetrySidecar({ gitCommonDirectory, runId: latestRun.runId })
-		: null;
-	const assessment = latestRun ? await readTrainFailureAssessment({ runRecord: latestRun }) : null;
-	const latestFailureExecution = latestRun ? await readTrainFailureExecution({ runRecord: latestRun }) : null;
-	const latestTriageReport = latestRun ? await readTriageReportForRunStrict(latestRun) : null;
-	const scope = { baseRef: args.baseRef, platformKey: runtimeEnv.platformKey };
-	const target = snapshotAfter.fixedBaseCommitSha;
-	const [watermark, conditional, trainOutage] = await Promise.all([
-		target && !detailedState.corruptedReason
-			? effectiveTrainWatermark({
-					...scope,
-					repositoryPath: mainRepositoryRoot,
-					targetCommitSha: target,
-					watermark: localWatermark,
-					latestRun,
-				})
-			: localWatermark,
-		target && !detailedState.corruptedReason
-			? readVerifiedConditionalTrainDecision({ ...scope, repoPath: mainRepositoryRoot, targetCommitSha: target })
-			: null,
-		readTrainOutage({ ...scope, gitCommonDirectory }),
-	]);
-	// 远端决定不可抹消本机不同失败，迟到的建议不能覆盖后来的严格绿证。
-	const verifiedConditionalDecision =
-		conditional &&
-		(latestRun?.status === "failed" ||
-			!watermark ||
-			watermark.lastGreenCommitSha !== target ||
-			Date.parse(watermark.verifiedAtIso) < conditional.issuedAtMs)
-			? conditional
-			: null;
-	// 私仓核验有网络等待。若此时运行、候选或策略已有变化，拒绝写出旧绑定。
-	const refreshed = await readPlatformMainlineTrainStateDetailed({ gitCommonDirectory, ...scope });
-	if (JSON.stringify(detailedState) !== JSON.stringify(refreshed))
-		throw new Error("核验期间列车状态已更新，请重新规划。");
-	assertCandidateSnapshotsMatch(snapshotAfter, await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath));
-	const fixedBaseTreeOid = snapshotAfter.fixedBaseCommitSha
-		? runGitCaptureOptional(mainRepositoryRoot, [
-				"rev-parse",
-				"--verify",
-				`${snapshotAfter.fixedBaseCommitSha}^{tree}`,
-			])
-		: null;
-	const pendingCoverage = collectPendingFirstParentCoverage({
-		repositoryPath: mainRepositoryRoot,
-		lastGreenCommitSha: watermark?.lastGreenCommitSha ?? null,
-		targetCommitSha: snapshotAfter.fixedBaseCommitSha,
-	});
-	const fixSignalEvidence =
-		latestRun?.status === "failed" && snapshotAfter.fixedBaseCommitSha
-			? evaluateStrongFixSignalSinceFailedRun({
-					repositoryPath: mainRepositoryRoot,
-					failedRun: latestRun,
-					targetCommitSha: snapshotAfter.fixedBaseCommitSha,
-					currentRootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
-					latestRunTelemetry,
-					currentLaunchdRuntime: inspectLaunchdRuntimeMetadata(),
-				})
-			: null;
-	const webRuntimeEnv = existsSync(join(mainRepositoryRoot, "web-ui", "package.json"))
-		? computeValidationRuntimeEnvironment(mainRepositoryRoot, { dependencyScope: "web" })
-		: null;
-	const budgetRead = await readReverifyBudgetStoreDetailed({
-		gitCommonDirectory,
-		baseRef: args.baseRef,
-		platformKey: runtimeEnv.platformKey,
-	});
-	const budgetKey =
-		fixedBaseTreeOid !== null
-			? computeReverifySnapshotKey({
-					gitCommonDirectory,
-					baseRef: args.baseRef,
-					platformKey: runtimeEnv.platformKey,
-					targetTreeOid: fixedBaseTreeOid,
-					rootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
-					webEnvironmentKeySha256: webRuntimeEnv?.environmentKeySha256 ?? null,
-				})
-			: null;
-	const mainlineHealth = deriveMainlineHealthAssessment({
-		currentBaseCommitSha: snapshotAfter.fixedBaseCommitSha,
-		currentBaseTreeOid: fixedBaseTreeOid,
-		watermark,
-		latestRun,
-		latestRunTelemetry,
-		latestTriageReport,
-		stateIntegrityCorruptedReason: detailedState.corruptedReason,
-		pendingCoverage,
-		fixSignalEvidence,
-		reverifyBudgetEntry:
-			budgetRead.kind === "valid" && budgetKey ? (budgetRead.value.entries[budgetKey] ?? null) : null,
-		reverifyBudgetCorrupted: budgetRead.kind === "corrupted",
-		redRecoveryPolicy: policy.redRecoveryPolicy,
-	});
-
-	const activeTrainLockPresent = hasLiveMainlineTrainOrCoordinatorOwner({
-		gitCommonDirectory,
-		baseRef: args.baseRef,
-		platformKey: runtimeEnv.platformKey,
-	});
-	const launchdAgentLoaded = isLaunchdMainlineTrainAgentLoaded({
-		expectedMainRepositoryRoot: mainRepositoryRoot,
-		expectedBaseRef: args.baseRef,
-	});
-
 	const taskValidation = args.handbackContext
 		? await assessTaskValidation(repoRoot, process.env.KANBAN_TASK_ID ?? "", args.handbackContext)
 		: undefined;
-	// 仅有预算溢出才需再算一次主线影响。用独立区间，不能把任务本身一起计入。
+	if (taskValidation?.discoveryOnly) throw new Error("收据发现不能生成交回计划");
+	const observedAtMs = Date.now();
+	const scope = { baseRef: args.baseRef, platformKey: runtimeEnv.platformKey };
+	const target = snapshotAfter.fixedBaseCommitSha;
+	// 工作验证不消费列车状态作为放行凭证。不可读的观测保留未知，候选和发布复核仍在外层强制进行。
+	async function observeMainline() {
+		const detailedState = await readPlatformMainlineTrainStateDetailed({
+			gitCommonDirectory,
+			baseRef: args.baseRef,
+			platformKey: runtimeEnv.platformKey,
+		});
+		const localWatermark = detailedState.slot.kind === "valid" ? detailedState.slot.value.watermark : null;
+		const latestRun = detailedState.latestRun?.kind === "valid" ? detailedState.latestRun.value : null;
+		const latestRunTelemetry = latestRun
+			? await readMainlineTrainRunTelemetrySidecar({ gitCommonDirectory, runId: latestRun.runId })
+			: null;
+		const assessment = latestRun ? await readTrainFailureAssessment({ runRecord: latestRun }) : null;
+		const latestFailureExecution = latestRun ? await readTrainFailureExecution({ runRecord: latestRun }) : null;
+		const latestTriageReport = latestRun ? await readTriageReportForRunStrict(latestRun) : null;
+		const [watermark, conditional, trainOutage] = await Promise.all([
+			!taskValidation?.work && target && !detailedState.corruptedReason
+				? effectiveTrainWatermark({
+						...scope,
+						repositoryPath: mainRepositoryRoot,
+						targetCommitSha: target,
+						watermark: localWatermark,
+						latestRun,
+					})
+				: localWatermark,
+			!taskValidation?.work && target && !detailedState.corruptedReason
+				? readVerifiedConditionalTrainDecision({ ...scope, repoPath: mainRepositoryRoot, targetCommitSha: target })
+				: null,
+			readTrainOutage({ ...scope, gitCommonDirectory }),
+		]);
+		// 远端决定不可抹消本机不同失败，迟到的建议不能覆盖后来的严格绿证。
+		const verifiedConditionalDecision =
+			conditional &&
+			(latestRun?.status === "failed" ||
+				!watermark ||
+				watermark.lastGreenCommitSha !== target ||
+				Date.parse(watermark.verifiedAtIso) < conditional.issuedAtMs)
+				? conditional
+				: null;
+		// 私仓核验有网络等待。若此时运行、候选或策略已有变化，拒绝写出旧绑定。
+		const refreshed = taskValidation?.work
+			? detailedState
+			: await readPlatformMainlineTrainStateDetailed({ gitCommonDirectory, ...scope });
+		if (JSON.stringify(detailedState) !== JSON.stringify(refreshed))
+			throw new Error("核验期间列车状态已更新，请重新规划。");
+		assertCandidateSnapshotsMatch(snapshotAfter, await captureCandidateSnapshot(repoRoot, args.baseRef, policyPath));
+		const fixedBaseTreeOid = snapshotAfter.fixedBaseCommitSha
+			? runGitCaptureOptional(mainRepositoryRoot, [
+					"rev-parse",
+					"--verify",
+					`${snapshotAfter.fixedBaseCommitSha}^{tree}`,
+				])
+			: null;
+		const pendingCoverage = collectPendingFirstParentCoverage({
+			repositoryPath: mainRepositoryRoot,
+			lastGreenCommitSha: watermark?.lastGreenCommitSha ?? null,
+			targetCommitSha: snapshotAfter.fixedBaseCommitSha,
+		});
+		const fixSignalEvidence =
+			latestRun?.status === "failed" && snapshotAfter.fixedBaseCommitSha
+				? evaluateStrongFixSignalSinceFailedRun({
+						repositoryPath: mainRepositoryRoot,
+						failedRun: latestRun,
+						targetCommitSha: snapshotAfter.fixedBaseCommitSha,
+						currentRootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
+						latestRunTelemetry,
+						currentLaunchdRuntime: inspectLaunchdRuntimeMetadata(),
+					})
+				: null;
+		const webRuntimeEnv = existsSync(join(mainRepositoryRoot, "web-ui", "package.json"))
+			? computeValidationRuntimeEnvironment(mainRepositoryRoot, { dependencyScope: "web" })
+			: null;
+		const budgetRead = await readReverifyBudgetStoreDetailed({
+			gitCommonDirectory,
+			baseRef: args.baseRef,
+			platformKey: runtimeEnv.platformKey,
+		});
+		const budgetKey =
+			fixedBaseTreeOid !== null
+				? computeReverifySnapshotKey({
+						gitCommonDirectory,
+						baseRef: args.baseRef,
+						platformKey: runtimeEnv.platformKey,
+						targetTreeOid: fixedBaseTreeOid,
+						rootEnvironmentKeySha256: runtimeEnv.environmentKeySha256,
+						webEnvironmentKeySha256: webRuntimeEnv?.environmentKeySha256 ?? null,
+					})
+				: null;
+		const mainlineHealth = deriveMainlineHealthAssessment({
+			currentBaseCommitSha: snapshotAfter.fixedBaseCommitSha,
+			currentBaseTreeOid: fixedBaseTreeOid,
+			watermark,
+			latestRun,
+			latestRunTelemetry,
+			latestTriageReport,
+			stateIntegrityCorruptedReason: detailedState.corruptedReason,
+			pendingCoverage,
+			fixSignalEvidence,
+			reverifyBudgetEntry:
+				budgetRead.kind === "valid" && budgetKey ? (budgetRead.value.entries[budgetKey] ?? null) : null,
+			reverifyBudgetCorrupted: budgetRead.kind === "corrupted",
+			redRecoveryPolicy: policy.redRecoveryPolicy,
+		});
+
+		const activeTrainLockPresent = hasLiveMainlineTrainOrCoordinatorOwner({
+			gitCommonDirectory,
+			baseRef: args.baseRef,
+			platformKey: runtimeEnv.platformKey,
+		});
+		const launchdAgentLoaded = isLaunchdMainlineTrainAgentLoaded({
+			expectedMainRepositoryRoot: mainRepositoryRoot,
+			expectedBaseRef: args.baseRef,
+		});
+
+		return {
+			watermark,
+			latestRun,
+			latestTriageReport,
+			latestFailureExecution,
+			verifiedConditionalDecision,
+			mainlineHealth,
+			trainOutage,
+			activeTrainLockPresent,
+			launchdAgentLoaded,
+			assessment,
+			corruptedReason: detailedState.corruptedReason,
+		};
+	}
+	const {
+		watermark,
+		latestRun,
+		latestTriageReport,
+		latestFailureExecution,
+		verifiedConditionalDecision,
+		mainlineHealth,
+		trainOutage,
+		activeTrainLockPresent,
+		launchdAgentLoaded,
+		assessment,
+		corruptedReason,
+	} = await observeMainline().catch((error: unknown) => {
+		if (!taskValidation?.work) throw error;
+		return {
+			watermark: null,
+			latestRun: null,
+			latestTriageReport: null,
+			latestFailureExecution: null,
+			verifiedConditionalDecision: null,
+			mainlineHealth: null,
+			trainOutage: "integrity" as const,
+			activeTrainLockPresent: false,
+			launchdAgentLoaded: false,
+			assessment: null,
+			corruptedReason: "列车观测不可读",
+		};
+	});
+
+	// 旧协议仅按预算溢出选测。新版另向复核者呈现双方共同影响的范围。
 	let mainlineDelta: AffectedChecksJsonPlanInput | undefined;
 	let mainlineDeletions = false;
 	if (
 		taskValidation?.testedSnapshot &&
-		(affectedPlan.truncatedPrecommitOverflowFiles.length || affectedPlan.truncatedIntegrationOverflowFiles.length)
+		(taskValidation.work ||
+			affectedPlan.truncatedPrecommitOverflowFiles.length ||
+			affectedPlan.truncatedIntegrationOverflowFiles.length)
 	) {
 		const paths = runReadOnlyGit(repoRoot, [
 			"--no-replace-objects",
@@ -599,7 +759,27 @@ async function main(): Promise<void> {
 			taskValidation.snapshot.base,
 		]);
 	}
+	const precisionInputs =
+		taskValidation?.work?.validationInputs.filter((change) =>
+			["serial_membership", "integration_mapping", "static_only"].includes(change.kind),
+		) ?? [];
+	const allLiveRootTestFiles = collectAllLiveRootTestFiles(repoRoot);
+	const consumers = precisionInputs.length
+		? selectWorkValidationConsumers(
+				repoRoot,
+				precisionInputs,
+				new Set([
+					...(taskValidation?.priorTests ?? []),
+					...computeUnbudgetedSafetyImpactSet(affectedPlan, { allLiveRootTestFiles, repositoryRootPath: repoRoot })
+						.allImpactedTestFiles,
+				]),
+				affectedPlan.changedFiles,
+				new Set(allLiveRootTestFiles),
+			)
+		: undefined;
 	const decision = planBaseBranchSyncValidation({
+		validationConsumers: consumers?.selected,
+		deferredConsumers: consumers?.deferred,
 		mainlineDeletions,
 		mainlineDelta,
 		taskValidation,
@@ -624,7 +804,7 @@ async function main(): Promise<void> {
 			cpuArch: runtimeEnv.cpuArch,
 			watermark,
 			latestRun,
-			stateIntegrityCorruptedReason: detailedState.corruptedReason,
+			stateIntegrityCorruptedReason: corruptedReason,
 			mainlineHealth,
 			activeTrainLockPresent,
 			launchdAgentLoaded,
@@ -635,7 +815,7 @@ async function main(): Promise<void> {
 		webRuntimeDependencyGraph: webRuntimeGraph.dependencyToDirectEntries,
 		npmExecutablePath,
 		worktreeRootPath: repoRoot,
-		allLiveRootTestFiles: collectAllLiveRootTestFiles(repoRoot),
+		allLiveRootTestFiles,
 		ledgerId: args.ledgerId ?? undefined,
 		requireFull: args.requireFull,
 		highSemanticConflict: args.highSemanticConflict,
@@ -652,7 +832,7 @@ async function main(): Promise<void> {
 		"candidate_base_unresolved",
 		"stale_train_watermark",
 	].includes(operational.status);
-	if (args.writePlanPath && !trainOutage && (fallback || operational.ok)) {
+	if (!taskValidation?.work && args.writePlanPath && !trainOutage && (fallback || operational.ok)) {
 		await writeMainlineTestTrainWarning({
 			...scope,
 			gitCommonDirectory,
@@ -701,12 +881,7 @@ async function main(): Promise<void> {
 			if (dim.dimension3SemanticConflictRisk.highRisk) blockers.push("high_semantic_conflict");
 			if (dim.dimension4UserProofRequirement.requireFull) blockers.push("require_full");
 			if (!dim.dimension5PlatformCoverage.covered) blockers.push("platform_gap");
-			if (
-				!policy.enabled ||
-				detailedState.corruptedReason ||
-				trainOutage === "integrity" ||
-				!affectedPlan.changedFiles.length
-			)
+			if (!policy.enabled || corruptedReason || trainOutage === "integrity" || !affectedPlan.changedFiles.length)
 				blockers.push("missing_or_invalid_scope");
 			if ((latestRun?.status === "failed" || verifiedConditionalDecision) && !decision.conditionalValidationPreview)
 				blockers.push("unresolved_train_failure");

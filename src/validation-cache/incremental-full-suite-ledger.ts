@@ -11,8 +11,9 @@ import {
 } from "./non-import-root-test-dependencies";
 import { acquireSqliteKernelLock } from "./sqlite-kernel-lock";
 import { runReadOnlyGit, writeJsonAtomically } from "./validation-cache-io";
+import { classifyValidationInputChange, type ValidationInputChange } from "./validation-input-change";
 
-export const INCREMENTAL_LEDGER_SCHEMA_VERSION = 1 as const;
+export const INCREMENTAL_LEDGER_SCHEMA_VERSION = 2 as const;
 export const INCREMENTAL_LEDGER_STORE_DIR_ENV_VAR = "KANBAN_INCREMENTAL_FULL_SUITE_LEDGER_DIR";
 export const INCREMENTAL_LEDGER_MAX_ACTIVE_ROUND_HISTORY = 20;
 export const INCREMENTAL_SERIAL_SUB_BATCH_SIZE = 10;
@@ -51,6 +52,11 @@ export const incrementalTestFileRecordSchema = z.strictObject({
 	testFile: z.string().min(1),
 	project: incrementalTestProjectSchema,
 	status: z.enum(["passed", "failed"]),
+	// 同树失败实际跑过的断言，独立于是否有资格签发整树共享收据。
+	failedAssertionsSha256: z
+		.string()
+		.regex(/^[0-9a-f]{64}$/u)
+		.optional(),
 	durationMs: z.number().nonnegative(),
 	verifiedCommitSha: z.string().nullable(),
 	verifiedTreeOid: z.string().nullable(),
@@ -85,10 +91,29 @@ export const incrementalFullSuiteLedgerSchema = z.strictObject({
 	lastCandidateTreeOid: z.string().nullable(),
 	lastCandidateWorktreeFingerprintSha256: z.string().min(1),
 	lastCandidateDirtyFileHashesByPath: z.record(z.string(), z.string()),
+	// 只有原树实跑的打包态专项可以写入，默认套件的同名跳过文件不能证明覆盖。
+	packagedCliSha256: z
+		.string()
+		.regex(/^[0-9a-f]{64}$/u)
+		.optional(),
+	// 只用于本账本核实上轮直通根套件的失败是否都已实跑通过。不能改变共享收据的原始结论。
+	rootFailure: z
+		.strictObject({
+			treeOid: z.string().min(1),
+			receiptSha256: z.string().regex(/^[0-9a-f]{64}$/u),
+			assertions: z.record(z.string().min(1), z.string().regex(/^[0-9a-f]{64}$/u)),
+		})
+		.optional(),
 	fileRecordsByPath: z.record(z.string(), incrementalTestFileRecordSchema),
 	roundHistory: z.array(incrementalRoundSummarySchema),
 });
 export type IncrementalFullSuiteLedger = z.infer<typeof incrementalFullSuiteLedgerSchema>;
+const legacyLedgerSchema = incrementalFullSuiteLedgerSchema
+	.omit({ packagedCliSha256: true, rootFailure: true })
+	.extend({
+		schemaVersion: z.literal(1),
+		fileRecordsByPath: z.record(z.string(), incrementalTestFileRecordSchema.omit({ failedAssertionsSha256: true })),
+	});
 
 export interface IncrementalFullSuiteResumePlan {
 	mode: "full-initial" | "full-invalidated-by-config" | "incremental-resume" | "already-complete";
@@ -211,7 +236,7 @@ export function computeChangedFilesBetweenIncrementalSnapshots(options: {
 	if (options.previousCommitSha && options.previousCommitSha !== options.currentSnapshot.commitSha) {
 		const committedDiff = runReadOnlyGit(
 			options.repositoryPath,
-			["diff", "--name-only", "-z", options.previousCommitSha, options.currentSnapshot.commitSha],
+			["diff", "--name-only", "--no-renames", "-z", options.previousCommitSha, options.currentSnapshot.commitSha],
 			options.env,
 		);
 		for (const rawEntry of committedDiff.split("\0")) {
@@ -234,6 +259,22 @@ export function computeChangedFilesBetweenIncrementalSnapshots(options: {
 function isStandaloneTestFile(repoRelativePath: string): boolean {
 	const normalized = normalizeRepoRelativePath(repoRelativePath);
 	return normalized.startsWith("test/") && /\.test\.ts$/u.test(normalized);
+}
+
+// 首次纳入某目录覆盖的测试，即使改映射这一轮没有再改该目录，也要补齐。既有更宽前缀已覆盖的除外。
+function newlyMapped(file: string, change: Extract<ValidationInputChange, { kind: "integration_mapping" }>) {
+	const covers = (rule: (typeof change.currentRules)[number]) =>
+		rule.integrationTestGlobs.some((glob) => globMatchesRelativePath(glob, file));
+	return change.currentRules.some(
+		(rule) =>
+			covers(rule) &&
+			rule.sourcePrefixes.some(
+				(prefix) =>
+					!change.previousRules.some(
+						(old) => old.sourcePrefixes.some((prior) => prefix.startsWith(prior)) && covers(old),
+					),
+			),
+	);
 }
 
 export function planIncrementalFullSuiteResume(options: {
@@ -321,10 +362,33 @@ export function planIncrementalFullSuiteResume(options: {
 	const diffFiles = [
 		...new Set(options.diffFilesSinceLastRound.map(normalizeRepoRelativePath).filter(Boolean)),
 	].sort();
+	const root = options.repositoryRootPath ?? options.currentWorktreePath;
+	const previous = options.previousLedger;
+	const classify = (path: string): ValidationInputChange => {
+		// 旧账本仅存脏文件哈希，没有原文，不能用当时的 HEAD 内容代替实际测试过的配置。
+		if (
+			!root ||
+			!previous.lastCandidateCommitSha ||
+			Object.hasOwn(previous.lastCandidateDirtyFileHashesByPath, path)
+		) {
+			return { kind: "conservative" };
+		}
+		return classifyValidationInputChange({
+			repositoryRootPath: root,
+			path,
+			previousRevision: previous.lastCandidateCommitSha,
+		});
+	};
+	const scoped = new Map<string, ValidationInputChange>();
 	const invalidationGlobs = options.fullProjectInvalidationGlobs ?? DEFAULT_FULL_PROJECT_INVALIDATION_GLOBS;
-	const globalInvalidationHits = diffFiles.filter((file) =>
-		invalidationGlobs.some((glob) => globMatchesRelativePath(glob, file)),
-	);
+	const globalInvalidationHits = diffFiles.filter((file) => {
+		if (!invalidationGlobs.some((glob) => globMatchesRelativePath(glob, file))) return false;
+		if (options.fullProjectInvalidationGlobs) return true;
+		const change = classify(file);
+		if (change.kind === "conservative") return true;
+		scoped.set(file, change);
+		return false;
+	});
 	if (globalInvalidationHits.length > 0) {
 		return buildFullPlan(
 			"full-invalidated-by-config",
@@ -335,10 +399,20 @@ export function planIncrementalFullSuiteResume(options: {
 
 	const priorityFailedSet = new Set<string>();
 	const invalidatedOrPendingSet = new Set<string>();
+	for (const change of scoped.values()) {
+		if (change.kind === "serial_membership") {
+			for (const file of change.changedTests) invalidatedOrPendingSet.add(file);
+		}
+		if (change.kind === "integration_mapping") {
+			for (const [file, project] of projectByLiveFile) {
+				if (project !== "precommit-safe" && newlyMapped(file, change)) invalidatedOrPendingSet.add(file);
+			}
+		}
+	}
 	for (const [liveFile, currentProject] of projectByLiveFile.entries()) {
 		const record = options.previousLedger.fileRecordsByPath[liveFile];
-		if (!record || record.project !== currentProject) invalidatedOrPendingSet.add(liveFile);
-		else if (record.status === "failed") priorityFailedSet.add(liveFile);
+		if (record?.status === "failed") priorityFailedSet.add(liveFile);
+		else if (!record || record.project !== currentProject) invalidatedOrPendingSet.add(liveFile);
 	}
 
 	const nonTestDiffFiles: string[] = [];
@@ -352,7 +426,6 @@ export function planIncrementalFullSuiteResume(options: {
 
 	if (nonTestDiffFiles.length > 0) {
 		const allLiveFilesList = [...projectByLiveFile.keys()];
-		const repoRootForContentScan = options.repositoryRootPath ?? options.currentWorktreePath;
 		let invalidateAllPrecommit = false;
 		let invalidateAllIntegration = false;
 		for (const seed of nonTestDiffFiles) {
@@ -389,7 +462,7 @@ export function planIncrementalFullSuiteResume(options: {
 			const explicitNonImport = resolveExplicitNonImportRootTestConsumers({
 				changedFile: seed,
 				allLiveTestFiles: allLiveFilesList,
-				repositoryRootPath: repoRootForContentScan,
+				repositoryRootPath: root,
 			});
 			const matchedExplicitLiveFiles = explicitNonImport.matchedTestFiles.filter((file) =>
 				projectByLiveFile.has(file),
@@ -403,6 +476,21 @@ export function planIncrementalFullSuiteResume(options: {
 				explicitNonImport.coveringTestFiles.some((file) => projectByLiveFile.has(file)) ||
 				explicitNonImport.matchedWebUiBrowserSubset;
 
+			// 已逐项处理名单、映射变化；保留对其自身的依赖图、消费者测试和快败项。
+			const scope = scoped.get(seed)?.kind;
+			if (scope === "serial_membership" || scope === "integration_mapping") continue;
+			if (scope === "scheduling_only" && matchedAnyFromGraph) continue;
+			// CLI 和打包入口由子进程加载；只有具名守卫仍在时才保留其他无关单测。
+			if (seed === "src/cli.ts" || seed === "scripts/build.mjs") invalidateAllIntegration = true;
+			const unmapped = !matchedAnyFromGraph && mappedIntegration.length === 0 && !matchedExplicitNonImportRule;
+			// 只有两端均为纯类型声明且版本守卫仍在，才能免除零运行时消费者引发的全量。
+			if (
+				unmapped &&
+				seed.startsWith("src/") &&
+				matchedExplicitLiveFiles.length > 0 &&
+				classify(seed).kind === "static_only"
+			)
+				continue;
 			const isSensitiveCoreSeed =
 				seed.startsWith("src/core/") ||
 				seed.startsWith("src/state/") ||
@@ -413,7 +501,7 @@ export function planIncrementalFullSuiteResume(options: {
 				invalidateAllIntegration = true;
 			}
 			const isPureDoc = isPureUnconsumedMarkdownDoc(seed);
-			if (!isPureDoc && !matchedAnyFromGraph && mappedIntegration.length === 0 && !matchedExplicitNonImportRule) {
+			if (!isPureDoc && unmapped) {
 				invalidateAllPrecommit = true;
 				invalidateAllIntegration = true;
 			}
@@ -508,8 +596,12 @@ export function parseVitestJsonTestFileResults(
 export async function readIncrementalFullSuiteLedger(ledgerPath: string): Promise<IncrementalFullSuiteLedger | null> {
 	if (!existsSync(ledgerPath)) return null;
 	try {
-		const parsed = incrementalFullSuiteLedgerSchema.safeParse(JSON.parse(await readFile(ledgerPath, "utf8")));
-		return parsed.success ? parsed.data : null;
+		const raw: unknown = JSON.parse(await readFile(ledgerPath, "utf8"));
+		const parsed = incrementalFullSuiteLedgerSchema.safeParse(raw);
+		if (parsed.success) return parsed.data;
+		// 保留 v1 逐文件实绩与失败。旧账本缺打包证明，最多补专项，不重新跑整个默认套件。
+		const legacy = legacyLedgerSchema.safeParse(raw);
+		return legacy.success ? { ...legacy.data, schemaVersion: INCREMENTAL_LEDGER_SCHEMA_VERSION } : null;
 	} catch {
 		return null;
 	}
@@ -658,6 +750,7 @@ export function applyIncrementalBatchOutcomeToLedger(options: {
 	project: IncrementalTestProject;
 	expectedFiles: readonly string[];
 	parsedResults: readonly ParsedVitestTestFileResult[];
+	assertionSets?: ReadonlyMap<string, string>;
 	exitCode: number;
 	batchInvalidated?: boolean;
 	abortedBySignal?: boolean;
@@ -695,10 +788,12 @@ export function applyIncrementalBatchOutcomeToLedger(options: {
 		const item = byFile.get(file);
 		const fileFailed = invalidateEntireBatch || !item || item.status === "failed";
 		if (fileFailed) failedFiles.add(file);
+		const failedAssertionsSha256 = item?.status === "failed" ? options.assertionSets?.get(file) : undefined;
 		nextRecords[file] = {
 			testFile: file,
 			project: options.project,
 			status: fileFailed ? "failed" : "passed",
+			...(failedAssertionsSha256 ? { failedAssertionsSha256 } : {}),
 			durationMs: item?.durationMs ?? 0,
 			verifiedCommitSha: options.currentSnapshot.isClean ? options.currentSnapshot.commitSha : null,
 			verifiedTreeOid: options.currentSnapshot.isClean ? options.currentSnapshot.treeOid : null,

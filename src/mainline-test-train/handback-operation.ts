@@ -24,8 +24,8 @@ export function readArtifact(path: string, originalDigest?: string, limit = 1024
 	return JSON.parse(bytes.toString("utf8"));
 }
 
-export function assertActive(file: string, digest: string) {
-	if (readArtifact(join(dirname(file), "current.json")) !== digest || artifactExists(`${file}.revoked`))
+export function assertActive(file: string, digest: string, pointer = "current.json") {
+	if (readArtifact(join(dirname(file), pointer)) !== digest || artifactExists(`${file}.revoked`))
 		throw new Error("交回上下文已撤销或过期，须先处置");
 }
 

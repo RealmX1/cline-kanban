@@ -1110,6 +1110,157 @@ describe("任务验证资格与首次范围", () => {
 		npmExecutablePath: "/node/npm",
 		taskValidation: eligibility,
 	};
+	const work = {
+		version: SHA256_A,
+		netDeltaSha256: SHA256_A,
+		rootEnvironmentSha256: SHA256_B,
+		relationship: "integrated" as const,
+		changedTaskPaths: [],
+		incrementalPaths: [],
+		integrationInputs: [],
+		overlap: [],
+		validationInputs: [],
+		invalidatedTests: [],
+		lint: false,
+		scope: "review_only" as const,
+		trigger: "agent" as const,
+	};
+	const currentWork = {
+		...eligibility,
+		work,
+		outcome: "reuse" as const,
+		priorCoverage: ["lint", "typecheck", "affected-tests"],
+		testedSnapshot: { base: BASE_COMMIT, candidate: HEAD_COMMIT_2, tree: SHA256_B.slice(0, 40) },
+	};
+	it("停摆与主线质量单独展示，已复核的推进无执行命令，旧覆盖不能算当前树通过", () => {
+		const { validationPlan, mainlineObservation, recommendedSyncFlags, recommendedRequiredValidationCoverage } =
+			planBaseBranchSyncValidation({
+				...input,
+				taskValidation: currentWork,
+				affectedPlan: makeAffectedPlan({
+					changedFiles: ["src/task.ts"],
+					truncatedPrecommitOverflowFiles: ["test/runtime/example.test.ts"],
+				}),
+				trainReadiness: makeReadiness({
+					launchdAgentLoaded: false,
+					allowBootstrapTrigger: false,
+					latestRun: makeFailedRun(),
+				}),
+			});
+		expect(mainlineObservation).toMatchObject({
+			quality: "failed",
+			availability: "no_producer_configured",
+			implicatedTests: ["test/runtime/example.test.ts"],
+		});
+		expect(validationPlan).toMatchObject({
+			commands: [],
+			requiredExecutorCapabilities: ["task_validation_reuse_v2"],
+			validationScope: "review_only",
+			postHandback: "train_on_recovery",
+			obligations: {
+				role: "review_only",
+				carried: ["affected-tests", "lint", "typecheck"],
+				required: [],
+				deferred: ["mainline-combination"],
+			},
+		});
+		expect(recommendedSyncFlags).toEqual([]);
+		expect(recommendedRequiredValidationCoverage).toEqual([]);
+	});
+	it("只补未覆盖的契约护栏和 Web 类型检查，不按 affected 标签推导全选", () => {
+		const [one, two] = REAL_POLICY.contractFastGateRequiredTests ?? [];
+		const result = planBaseBranchSyncValidation({
+			...input,
+			taskValidation: { ...currentWork, priorTests: [one] },
+			affectedPlan: makeAffectedPlan({ changedFiles: ["src/trpc/app-router.ts"], runWebTypecheck: true }),
+		});
+		expect(result.validationPlan).toMatchObject({ validationScope: "targeted", obligations: { role: "supplement" } });
+		expect(result.validationPlan.commands.map((item) => item.argv)).toEqual([
+			["/node/npm", "run", "web:typecheck"],
+			["/node/npm", "test", "--", two],
+		]);
+	});
+	it("新平台路径不能沿用已验过的旧平台范围，单纯推进不重开", () => {
+		const path = "src/mac-only.ts";
+		const next = {
+			...input,
+			policy: { ...REAL_POLICY, platformSpecificPathGlobs: [path] },
+			affectedPlan: makeAffectedPlan({ changedFiles: [path] }),
+		};
+		const validated = { ...currentWork, priorCoverage: ["lint", "typecheck", "root-full-tests"] };
+		expect(planBaseBranchSyncValidation({ ...next, taskValidation: validated }).validationPlan).toMatchObject({
+			validationScope: "review_only",
+		});
+		const updated = {
+			...validated,
+			work: { ...work, relationship: "changed" as const, scope: "targeted" as const, incrementalPaths: [path] },
+		};
+		expect(planBaseBranchSyncValidation({ ...next, taskValidation: updated }).validationPlan).toMatchObject({
+			validationScope: "full",
+		});
+	});
+	it("已完成根验证的局部 Web 新改动补齐当前静态和实际 Web 覆盖", () => {
+		const path = "web-ui/src/feature.tsx";
+		const adapted = {
+			...currentWork,
+			priorCoverage: [...currentWork.priorCoverage, "web:typecheck", "web:test:full"],
+			work: {
+				...work,
+				relationship: "changed" as const,
+				scope: "targeted" as const,
+				incrementalPaths: [path],
+				lint: true,
+				typecheck: true,
+			},
+		};
+		const affectedPlan = makeAffectedPlan({ changedFiles: [path], runWebTypecheck: true });
+		const first = planBaseBranchSyncValidation({ ...input, affectedPlan, taskValidation: adapted });
+		expect(first.recommendedRequiredValidationCoverage).toEqual([
+			"lint",
+			"typecheck",
+			"web:typecheck",
+			"web:test:full",
+		]);
+		const targeted = planBaseBranchSyncValidation({
+			...input,
+			affectedPlan,
+			taskValidation: { ...adapted, supplementalTests: ["web-ui/src/feature.test.tsx"] },
+		});
+		expect(targeted.recommendedRequiredValidationCoverage).toEqual([
+			"lint",
+			"typecheck",
+			"web:typecheck",
+			"integration-web-tests",
+		]);
+		const prior = planBaseBranchSyncValidation({ ...input, affectedPlan, taskValidation: currentWork });
+		expect(prior.recommendedRequiredValidationCoverage).toEqual(["web:typecheck", "web:test:full"]);
+	});
+	it("验证设施只追加真实消费者，明确要求本轮静态检查不能用旧树替代", () => {
+		const result = planBaseBranchSyncValidation({
+			...input,
+			affectedPlan: makeAffectedPlan({ changedFiles: ["src/feature.ts"] }),
+			validationConsumers: ["test/scripts/run-affected-checks.test.ts"],
+			taskValidation: { ...currentWork, work: { ...work, currentChecks: ["typecheck"] } },
+		});
+		expect(result.recommendedRequiredValidationCoverage).toEqual(["typecheck", "integration-root-tests"]);
+	});
+	it("用户明确要求当前树完整通过或具体语义高危时不降低强度；操作启动后停用不能换协议", () => {
+		for (const flags of [{ requireFull: true }, { highSemanticConflict: true }]) {
+			const result = planBaseBranchSyncValidation({ ...input, ...flags, taskValidation: currentWork });
+			expect(result.validationPlan).toMatchObject({
+				validationScope: "full",
+				obligations: { role: "primary", carried: [] },
+			});
+			expect(result.recommendedSyncFlags).not.toContain("--abort-validation-on-base-drift");
+		}
+		expect(() =>
+			planBaseBranchSyncValidation({
+				...input,
+				policy: { ...input.policy, enabled: false },
+				taskValidation: currentWork,
+			}),
+		).toThrow(/停用/u);
+	});
 	it("旧端明确告警，契约与高扇出重合也运行契约护栏", () => {
 		const legacy = planBaseBranchSyncValidation({ ...input, taskValidation: undefined });
 		expect(legacy.route).toBe("defer_heavy_to_train");

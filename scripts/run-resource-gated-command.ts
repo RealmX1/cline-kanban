@@ -30,6 +30,7 @@ import {
 	lookupLatestPassedSharedValidationReceiptAcrossScopes,
 	recordSharedValidationReceipt,
 	resolveDependencyScopeForSuite,
+	rootTestExecutionEnvironment,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 	UnresolvableSubtreeDependencyError,
 	type ValidationRuntimeEnvironment,
@@ -45,6 +46,13 @@ import {
 	compareInvokingRepositoryEvidenceSnapshots,
 	formatCleanTreeBaselineFingerprint,
 } from "../test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
+import {
+	DEVELOPMENT_REPORT_ENV,
+	FAILURE_OBSERVATION_ENV,
+	recordValidationInterruption,
+	unavailableValidationTool,
+	writeValidationObservation,
+} from "../test/output-mode/development-validation-reporter";
 import {
 	acquireHostTestResourceSlot,
 	classifyVitestResourcePool,
@@ -338,6 +346,17 @@ export async function tryReuseSharedValidationReceiptForSubstep(options: {
 	if (!verifyCleanReceiptBaselineUnchanged(options.repositoryRootPath, options.suiteScope, baseline, options.env)) {
 		return false;
 	}
+	if (options.suiteScope === "web:test" && options.extraArgs.length === 0) {
+		// 沿用的阶段没有本轮 Vitest 文件列表。单列原证明及本次被测树，不伪造实际执行。
+		writeValidationObservation(options.env[DEVELOPMENT_REPORT_ENV], "web-receipt.json", {
+			path: matched.match.receiptPath,
+			sha256: matched.match.receiptSha256,
+			tree: baseline.snapshot.treeOid,
+			manifest: baseline.snapshot.contentManifestSha256,
+			environment: baseline.environment.environmentKeySha256,
+			target: matched.match.receipt.subtreeFingerprint.targetFingerprintSha256,
+		});
+	}
 	process.stdout.write(
 		`[shared-validation-receipt] 0s 复用 ${options.suiteScope} (${matched.subtreeScope}) 通过收据：${matched.match.receiptPath}\n`,
 	);
@@ -557,49 +576,6 @@ function buildChildEnvironment(options: { heavySlotExclusive: boolean; allowFull
 	return env;
 }
 
-function spawnInheritedCommand(options: {
-	command: string;
-	args: readonly string[];
-	cwd: string;
-	env: NodeJS.ProcessEnv;
-	onSpawn?: (pid: number) => void;
-}): Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }> {
-	return new Promise((resolvePromise, rejectPromise) => {
-		const child = spawn(options.command, [...options.args], {
-			cwd: options.cwd,
-			env: options.env,
-			stdio: "inherit",
-			shell: process.platform === "win32" && options.command.toLowerCase().endsWith(".cmd"),
-		});
-		if (child.pid) {
-			options.onSpawn?.(child.pid);
-		}
-		const signalHandlers = new Map<NodeJS.Signals, () => void>();
-		for (const signal of ["SIGINT", "SIGTERM"] as const) {
-			const handler = () => {
-				if (child.exitCode === null && child.signalCode === null) {
-					child.kill(signal);
-				}
-			};
-			signalHandlers.set(signal, handler);
-			process.on(signal, handler);
-		}
-		const cleanupHandlers = () => {
-			for (const [signal, handler] of signalHandlers) {
-				process.removeListener(signal, handler);
-			}
-		};
-		child.once("error", (error) => {
-			cleanupHandlers();
-			rejectPromise(error);
-		});
-		child.once("close", (exitCode, signal) => {
-			cleanupHandlers();
-			resolvePromise({ exitCode, signal });
-		});
-	});
-}
-
 function resolveCommandPlan(
 	mode: "typecheck" | "web:typecheck" | "web:test" | "web:test:full" | "web:test:watch",
 	repositoryRootPath: string,
@@ -667,6 +643,34 @@ function hasExplicitProjectFlag(args: readonly string[]): boolean {
 	);
 }
 
+interface CommandCompletion {
+	exitCode: number | null;
+	signal: NodeJS.Signals | null;
+	forwardedSignal?: "SIGINT" | "SIGTERM";
+	spawnError: boolean;
+	toolUnavailable?: boolean;
+}
+
+function resultCode(result: CommandCompletion, env: NodeJS.ProcessEnv) {
+	const exitCode = result.exitCode ?? (result.signal ? (SIGNAL_EXIT_CODES[result.signal] ?? 1) : 1);
+	if (exitCode !== 0)
+		recordValidationInterruption(env[DEVELOPMENT_REPORT_ENV] ?? env.CLINE_HANDBACK_OBSERVATION, {
+			exitCode,
+			signal: result.signal ?? result.forwardedSignal,
+			toolUnavailable: result.toolUnavailable,
+		});
+	return exitCode;
+}
+
+export async function runInheritedValidationCommand(options: {
+	command: string;
+	args: readonly string[];
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+}) {
+	return resultCode(await spawnCommandWithOptionalReceiptTee(options), options.env);
+}
+
 function spawnCommandWithOptionalReceiptTee(options: {
 	command: string;
 	args: readonly string[];
@@ -674,15 +678,7 @@ function spawnCommandWithOptionalReceiptTee(options: {
 	env: NodeJS.ProcessEnv;
 	onSpawn?: (pid: number) => void;
 	teeContext?: ReceiptTeeLogContext | null;
-}): Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; spawnError: boolean }> {
-	if (!options.teeContext) {
-		return spawnInheritedCommand(options)
-			.then((res) => ({ ...res, spawnError: false }))
-			.catch((error: unknown) => {
-				process.stderr.write(`命令启动失败：${error instanceof Error ? error.message : String(error)}\n`);
-				return { exitCode: 1, signal: null, spawnError: true };
-			});
-	}
+}): Promise<CommandCompletion> {
 	const tee = options.teeContext;
 	return new Promise((resolvePromise) => {
 		let child: ReturnType<typeof spawn>;
@@ -690,12 +686,17 @@ function spawnCommandWithOptionalReceiptTee(options: {
 			child = spawn(options.command, [...options.args], {
 				cwd: options.cwd,
 				env: options.env,
-				stdio: ["inherit", "pipe", "pipe"],
+				stdio: tee ? ["inherit", "pipe", "pipe"] : "inherit",
 				shell: process.platform === "win32" && options.command.toLowerCase().endsWith(".cmd"),
 			});
 		} catch (error: unknown) {
 			process.stderr.write(`命令启动失败：${error instanceof Error ? error.message : String(error)}\n`);
-			resolvePromise({ exitCode: 1, signal: null, spawnError: true });
+			resolvePromise({
+				exitCode: 1,
+				signal: null,
+				spawnError: true,
+				toolUnavailable: unavailableValidationTool(error),
+			});
 			return;
 		}
 		if (child.pid) {
@@ -706,7 +707,7 @@ function spawnCommandWithOptionalReceiptTee(options: {
 			consoleSink: NodeJS.WriteStream,
 			fileSink: WriteStream,
 		): void => {
-			if (!source) return;
+			if (!source || !tee) return;
 			source.on("data", (chunk: Buffer) => {
 				const consoleReady = consoleSink.write(chunk);
 				let fileReady = true;
@@ -747,13 +748,16 @@ function spawnCommandWithOptionalReceiptTee(options: {
 				}
 			});
 		};
-		wireTeeStream(child.stdout, process.stdout, tee.stdoutStream);
-		wireTeeStream(child.stderr, process.stderr, tee.stderrStream);
+		if (tee) {
+			wireTeeStream(child.stdout, process.stdout, tee.stdoutStream);
+			wireTeeStream(child.stderr, process.stderr, tee.stderrStream);
+		}
 		const signalHandlers = new Map<NodeJS.Signals, () => void>();
+		let forwardedSignal: "SIGINT" | "SIGTERM" | undefined;
 		for (const signal of ["SIGINT", "SIGTERM"] as const) {
 			const handler = () => {
 				if (child.exitCode === null && child.signalCode === null) {
-					child.kill(signal);
+					if (child.kill(signal)) forwardedSignal = signal;
 				}
 			};
 			signalHandlers.set(signal, handler);
@@ -770,13 +774,18 @@ function spawnCommandWithOptionalReceiptTee(options: {
 			settled = true;
 			cleanupHandlers();
 			process.stderr.write(`命令启动失败：${error.message}\n`);
-			resolvePromise({ exitCode: 1, signal: null, spawnError: true });
+			resolvePromise({
+				exitCode: 1,
+				signal: null,
+				spawnError: true,
+				toolUnavailable: !child.pid && unavailableValidationTool(error),
+			});
 		});
 		child.once("close", (exitCode, signal) => {
 			if (settled) return;
 			settled = true;
 			cleanupHandlers();
-			resolvePromise({ exitCode, signal, spawnError: false });
+			resolvePromise({ exitCode, signal, spawnError: false, forwardedSignal });
 		});
 	});
 }
@@ -791,6 +800,24 @@ async function runStagedFullRootTests(options: {
 		extraArgs: [],
 		env: options.env,
 	});
+	if (
+		eligibility.reason === "packaged_dist_present" &&
+		hasCleanTreeWorkingDirectoryForReceipts(options.repositoryRootPath, options.env)
+	) {
+		// 与增量入口共用原树打包态补测、隔离、逐文件实绩和收据校验。普通全量不读写断点，
+		// 仍然每个 project 整段执行。独立进程避免给日常 typecheck / 定向检查加载影响分析器。
+		return runInheritedValidationCommand({
+			command: process.execPath,
+			args: [
+				"--import",
+				"tsx",
+				fileURLToPath(new URL("./run-incremental-full-check.ts", import.meta.url)),
+				"--direct-root",
+			],
+			cwd: options.repositoryRootPath,
+			env: options.env,
+		});
+	}
 	const baseline = eligibility.eligible
 		? captureCleanReceiptBaseline(options.repositoryRootPath, "root-tests", options.env)
 		: null;
@@ -831,8 +858,7 @@ async function runStagedFullRootTests(options: {
 			env: childBaseEnv,
 			teeContext,
 		});
-		const policyExitCode =
-			policyCompletion.exitCode ?? (policyCompletion.signal ? (SIGNAL_EXIT_CODES[policyCompletion.signal] ?? 1) : 1);
+		const policyExitCode = resultCode(policyCompletion, options.env);
 		if (policyExitCode !== 0 || policyCompletion.spawnError) {
 			finalCompletion = policyCompletion;
 			return policyExitCode;
@@ -930,7 +956,7 @@ async function runStagedFullRootTests(options: {
 				finalCompletion = { exitCode: 1, signal: null, spawnError: false };
 				return 1;
 			}
-			const exitCode = completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
+			const exitCode = resultCode(completion, options.env);
 			if (exitCode !== 0 || effectiveCompletion.spawnError || effectiveCompletion.signal !== null) {
 				finalCompletion = effectiveCompletion;
 				return exitCode;
@@ -992,7 +1018,7 @@ async function runRootTestsSubstep(options: {
 	if (shouldUseStagedFullRootTests(options.extraArgs)) {
 		return await runStagedFullRootTests({
 			repositoryRootPath: options.repositoryRootPath,
-			env: options.env,
+			env: rootTestExecutionEnvironment(options.env),
 		});
 	}
 	// 带 --outputFile / --shard / --project / 文件过滤等参数时保持单次调用，防止覆盖 --outputFile（如 train:run）。
@@ -1009,13 +1035,12 @@ async function runRootTestsSubstep(options: {
 				"runtime-integration",
 				...options.extraArgs,
 			];
-	const completion = await spawnInheritedCommand({
+	return runInheritedValidationCommand({
 		command: npmCommand,
 		args: guardedArgs,
 		cwd: options.repositoryRootPath,
 		env: options.env,
 	});
-	return completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
 }
 
 async function runOrchestratedFullSuiteMode(
@@ -1075,13 +1100,12 @@ async function runOrchestratedFullSuiteMode(
 		{ command: npmCommand, args: ["run", "typecheck"] },
 	];
 	for (const step of staticSteps) {
-		const completion = await spawnInheritedCommand({
+		const exitCode = await runInheritedValidationCommand({
 			command: step.command,
 			args: step.args,
 			cwd: repositoryRootPath,
 			env: effectiveEnv,
 		});
-		const exitCode = completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
 		if (exitCode !== 0) {
 			return exitCode;
 		}
@@ -1176,6 +1200,7 @@ async function main(): Promise<void> {
 	}
 
 	const waitAbortController = new AbortController();
+	const observation = process.env[DEVELOPMENT_REPORT_ENV] ?? process.env.CLINE_HANDBACK_OBSERVATION;
 	let abortedSignal: NodeJS.Signals | null = null;
 	const waitSignalHandlers = new Map<NodeJS.Signals, () => void>();
 	for (const signal of ["SIGINT", "SIGTERM"] as const) {
@@ -1217,6 +1242,10 @@ async function main(): Promise<void> {
 			plan.releaseExtraResources();
 			if (abortedSignal) {
 				process.exitCode = SIGNAL_EXIT_CODES[abortedSignal] ?? 1;
+				recordValidationInterruption(observation, {
+					signal: abortedSignal,
+					exitCode: process.exitCode,
+				});
 				return;
 			}
 			throw error;
@@ -1244,7 +1273,11 @@ async function main(): Promise<void> {
 			heavySlotExclusive: slot.pool === "heavy-test" && !slot.bypassed,
 			allowFullSuite: plan.allowFullSuite,
 		});
-		if (mode.startsWith("web:test")) normalizeTestColorEnvironment(childEnv);
+		if (mode.startsWith("web:test")) {
+			normalizeTestColorEnvironment(childEnv);
+			if (observation) childEnv[FAILURE_OBSERVATION_ENV] = observation;
+		}
+		delete childEnv.CLINE_HANDBACK_OBSERVATION;
 		const completion = await spawnCommandWithOptionalReceiptTee({
 			command: plan.command,
 			args: plan.args,
@@ -1290,7 +1323,7 @@ async function main(): Promise<void> {
 				});
 			}
 		}
-		process.exitCode = completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
+		process.exitCode = resultCode(completion, process.env);
 	} finally {
 		teeContext?.cleanup();
 		plan.releaseExtraResources();

@@ -42,7 +42,7 @@ function xmlEscape(raw: string): string {
 
 /**
  * 构建 macOS launchd LaunchAgent plist XML：
- * - ProgramArguments 含 --import tsx 与主仓库脚本路径；
+ * - ProgramArguments 先运行只依赖 Node 的引导，装入当前列车或已验证的兼容副本；
  * - WorkingDirectory 固定到主仓库根；
  * - PATH 强制将已验证 Node 22 bin 排在 ~/.local/bin 与 /opt/homebrew/bin 之前（既防回落系统 Node 24 又保留 ~/.local/bin 中的 tmux/CLI 与 Homebrew 工具）；
  * - WatchPaths 覆盖 logs/refs/heads/<baseRef>、refs/heads 与 packed-refs；
@@ -65,11 +65,7 @@ export function renderMainlineTrainLaunchdPlistXml(config: MainlineTrainLaunchdP
 		"/sbin",
 	];
 	const effectivePath = [...new Set(pathEntries)].join(":");
-	const triggerScriptPath = join(
-		resolve(config.mainRepositoryRoot),
-		"scripts",
-		"trigger-mainline-test-train-debounced.ts",
-	);
+	const triggerScriptPath = join(resolve(config.mainRepositoryRoot), "scripts", "launch-mainline-test-train.mjs");
 	const watchPaths = [
 		join(resolve(config.gitCommonDirectory), "logs", "refs", "heads", config.baseRef),
 		join(resolve(config.gitCommonDirectory), "refs", "heads"),
@@ -78,9 +74,8 @@ export function renderMainlineTrainLaunchdPlistXml(config: MainlineTrainLaunchdP
 
 	const programArguments = [
 		resolve(config.nodeExecutablePath),
-		"--import",
-		"tsx",
 		triggerScriptPath,
+		"trigger",
 		"--base-ref",
 		config.baseRef,
 		"--reason",
@@ -321,7 +316,7 @@ async function main(): Promise<void> {
 	if (process.platform !== "darwin") {
 		throw new Error("launchd 安装仅支持 macOS");
 	}
-	const triggerScriptOnMain = join(mainRepositoryRoot, "scripts", "trigger-mainline-test-train-debounced.ts");
+	const triggerScriptOnMain = join(mainRepositoryRoot, "scripts", "launch-mainline-test-train.mjs");
 	if (!existsSync(triggerScriptOnMain)) {
 		throw new Error(
 			`主仓库中尚未存在 ${triggerScriptOnMain}，拒绝注册指向缺失脚本的 launchd 代理；请先将本改动合入主仓库 main 后再执行 install。`,

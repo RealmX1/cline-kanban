@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { DIST_TRIGGERED_RUNTIME_TEST } from "../../test/runtime-integration-serial-files";
 import { isReviewedPresentationAssertion } from "./train-conditional-scope";
 
 export function evidenceDigest(value: unknown): string {
@@ -33,8 +34,24 @@ export const segmentSchema = z.strictObject({
 	exitCode: z.number().int(),
 	signal: z.string().nullable(),
 	files: z.array(fileEvidenceSchema).nullable(),
+	packagedCliSha256: digest.optional(),
 });
 export type HandbackSegment = z.infer<typeof segmentSchema>;
+
+export function isPassedPackagedSegment(segment: HandbackSegment) {
+	const test = segment.files?.[0];
+	return (
+		segment.name === "packaged" &&
+		segment.exitCode === 0 &&
+		segment.signal === null &&
+		segment.files?.length === 1 &&
+		test?.file === DIST_TRIGGERED_RUNTIME_TEST &&
+		test.passed > 0 &&
+		test.total === test.passed &&
+		!test.skipped &&
+		!test.failures.length
+	);
+}
 
 export function isHandbackInterruption(segment: HandbackSegment) {
 	// tsc --noEmit 的类型诊断退出 2。与资源闸门保持一致，不能当作宿主中断。
@@ -48,6 +65,7 @@ export function isHandbackInterruption(segment: HandbackSegment) {
 export interface HandbackCoverage {
 	// 仅用于同一冻结计划下，保留原有实绩后补齐中断分段。
 	completed?: ReadonlySet<string>;
+	completedStatic?: ReadonlySet<string>;
 	rootFiles: string[];
 	webFiles: string[];
 	segments: HandbackSegment[];

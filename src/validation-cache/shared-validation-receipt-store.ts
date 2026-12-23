@@ -106,6 +106,29 @@ export function isSharedValidationReceiptsEnabled(env: NodeJS.ProcessEnv = proce
 }
 
 /**
+ * 任务进程可能继承启动服务时的部署环境。根测试不应指向真实服务、发布目录或旧执行的撤销文件。
+ * 只净化测试子进程的副本，收据门禁检查同一个环境。未知开关、真实 opt-in、监督器归属和 RVF 保留。
+ */
+export function rootTestExecutionEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const env = { ...source };
+	for (const key of [
+		"KANBAN_3484_SERVICE_CLI_ENTRYPOINT",
+		"KANBAN_3484_SERVICE_NODE_EXECUTABLE",
+		"KANBAN_3484_SERVICE_REPOSITORY_DIRECTORY",
+		"KANBAN_3484_SERVICE_RUNTIME_PORT",
+		"KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY",
+		"KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY",
+		"KANBAN_COMMAND_EXECUTION_ID",
+		"KANBAN_COMMAND_EXECUTION_REVOCATION_FILE",
+		"KANBAN_LOCAL_DEPLOYMENT_STAGE",
+		"KANBAN_LOCAL_DEPLOYMENT_STAGE_ATTEMPT_NUMBER",
+	]) {
+		delete env[key];
+	}
+	return env;
+}
+
+/**
  * 识别当前进程环境中是否存在会改变 root-tests 执行集合的 opt-in 测试门控开关。
  * 采用 fail-closed 白名单策略：凡不在已知无害白名单内的非空 `KANBAN_*` / `CLINE_KANBAN_*` 变量均视为可能改变测试集合的门控覆盖，
  * 立即停用 root-tests 的共享收据读写，防止“未跑实测却复用通过收据”或把特化结果混写进默认收据桶。
@@ -128,6 +151,24 @@ export function findActiveOptInRootTestEnvironmentVariables(env: NodeJS.ProcessE
 
 export function hasPackagedDistributionArtifact(repositoryPath: string): boolean {
 	return existsSync(join(repositoryPath, "dist", "cli.js"));
+}
+
+/** dist 可能软链到部署目录。路径和内容标识跨轮结果，文件身份只用于识别实跑窗口内的换入或往返改写。 */
+export function capturePackagedCliSnapshot(worktreePath: string) {
+	try {
+		const entry = join(worktreePath, "dist", "cli.js");
+		const path = realpathSync(entry);
+		const identity = () => {
+			const stat = lstatSync(path, { bigint: true });
+			return stat.isFile() ? `${stat.dev}:${stat.ino}:${stat.ctimeNs}` : null;
+		};
+		const generation = identity();
+		if (!generation) return null;
+		const sha256 = createHash("sha256").update(path).update("\0").update(readFileSync(path)).digest("hex");
+		return generation === identity() && path === realpathSync(entry) ? { sha256, generation } : null;
+	} catch {
+		return null;
+	}
 }
 
 const ROOT_TEST_SAFETY_GATED_SUITE_SCOPES = new Set<ValidationSuiteScope>([
@@ -343,7 +384,7 @@ function sha256Hex(value: string | Buffer): string {
 	return createHash("sha256").update(value).digest("hex");
 }
 
-function serializeCanonicalJson(value: unknown): string {
+export function serializeCanonicalJson(value: unknown): string {
 	if (Array.isArray(value)) {
 		return `[${value.map(serializeCanonicalJson).join(",")}]`;
 	}
@@ -745,7 +786,7 @@ export function doesArgvMatchValidationSuiteScope(argv: readonly string[], suite
 	}
 }
 
-function getReceiptBucketDirectory(
+export function getReceiptBucketDirectory(
 	storeRootDirectory: string,
 	gitCommonDirectory: string,
 	environmentKeySha256: string,

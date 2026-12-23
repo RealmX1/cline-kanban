@@ -6,12 +6,14 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 import { AgentReporter } from "vitest/node";
 
+import { developmentValidationReporters } from "../test/output-mode/development-validation-reporter.js";
 import { resolveTestOutputMode } from "../test/output-mode/test-output-mode.js";
 import { createCompactVitestReporter } from "../test/output-mode/vitest-compact-reporter.js";
 
 const require = createRequire(import.meta.url);
 const rootPkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf-8")) as { version: string };
 const outputMode = resolveTestOutputMode(process.env);
+const developmentReporters = developmentValidationReporters(resolve(__dirname, ".."));
 // web:test* 默认分流至 medium-test / light-test（不设 KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE，以保守 2 worker 运行防队头阻塞）；
 // 仅当显式覆写进入独占 heavy-test 槽位且核数 >= 8 时才放大至 4 worker。
 const webVitestMaxWorkers = process.env.KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE === "1" && availableParallelism() >= 8 ? 4 : 2;
@@ -168,8 +170,9 @@ export default defineConfig({
 		include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
 		passWithNoTests: true,
 		setupFiles: ["./vitest.setup.ts"],
-		...(outputMode && {
+		...((outputMode || developmentReporters.length > 0) && {
 			reporters: [
+				...developmentReporters,
 				...(process.env.GITHUB_ACTIONS === "true" ? (["github-actions"] as const) : []),
 				outputMode === "compact" ? createCompactVitestReporter(AgentReporter) : "default",
 			],

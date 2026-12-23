@@ -21,6 +21,7 @@ import {
 	resolveGitCommonDirectory,
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concurrency-gate";
+import { isStableController, startTrainCommand } from "./train-controller.mjs";
 
 interface TriggerCliArgs {
 	help: boolean;
@@ -185,7 +186,7 @@ export function shouldDetachTrainTrigger(
 	return !args.dryRun && !isWorker && (args.detached || args.reason === "launchd-watchpaths");
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
 	// 只让触发器自身的 re-exec 和 detached 子入口看到防重入标志。收据门禁及后续派修 CLI 都可能直接继承 process.env。
 	const isWorker = process.env.KANBAN_TRAIN_TRIGGER_WORKER === "1";
 	delete process.env.KANBAN_TRAIN_TRIGGER_WORKER;
@@ -215,6 +216,7 @@ async function main(): Promise<void> {
 			process.exit(2);
 		}
 		if (resolve(process.execPath) !== targetNodePath) {
+			if (isStableController()) throw new Error("已固定的列车执行器不能切换 Node 环境");
 			const stripNodeExeArgs = (rawArgv: readonly string[]): string[] => {
 				const out: string[] = [];
 				for (let i = 0; i < rawArgv.length; i++) {
@@ -281,9 +283,15 @@ async function main(): Promise<void> {
 		const logPath = join(logsDir, "trigger.log");
 		const logFd = openSync(logPath, "a");
 		const canonicalScriptPath = join(canonicalRepoRoot, "scripts", "trigger-mainline-test-train-debounced.ts");
-		const detachedScriptPath = existsSync(canonicalScriptPath) ? canonicalScriptPath : fileURLToPath(import.meta.url);
+		const stable = isStableController();
+		const detachedScriptPath = stable
+			? process.argv[1]
+			: existsSync(canonicalScriptPath)
+				? canonicalScriptPath
+				: fileURLToPath(import.meta.url);
 		const forwardedArgs = process.argv.slice(2).filter((token) => token !== "--detached");
-		const child = spawn(process.execPath, ["--import", "tsx", detachedScriptPath, ...forwardedArgs], {
+		const loader = stable ? [] : ["--import", "tsx"];
+		const child = spawn(process.execPath, [...loader, detachedScriptPath, ...forwardedArgs], {
 			cwd: canonicalRepoRoot,
 			env: buildEnvWithPreferredNodeBin(process.execPath, process.env, true),
 			detached: true,
@@ -340,9 +348,7 @@ async function main(): Promise<void> {
 }
 
 const currentFilePath = fileURLToPath(import.meta.url);
+export const start = () => startTrainCommand(main, "train:trigger");
 if (process.argv[1] && resolve(process.argv[1]) === resolve(currentFilePath)) {
-	void main().catch((error: unknown) => {
-		process.stderr.write(`[train:trigger] 失败：${error instanceof Error ? error.message : String(error)}\n`);
-		process.exit(1);
-	});
+	void start();
 }

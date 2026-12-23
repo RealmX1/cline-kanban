@@ -8,9 +8,11 @@ import {
 	mainlineTrainRunRecordSchema,
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "../src/mainline-test-train/mainline-test-train-watermark-store";
+import { summarizeTrainShadow } from "../src/mainline-test-train/selection-shadow";
 import { type StageMetrics, stageMetrics } from "../src/mainline-test-train/stage-performance";
 import { type StabilityRun, summarizeStability } from "../src/mainline-test-train/train-stability";
 import { resolveGitCommonDirectory } from "../src/validation-cache/shared-validation-receipt-store";
+import { tryRunReadOnlyGit } from "../src/validation-cache/validation-cache-io";
 import { readHostTestResourceWaitEvents } from "../test/utilities/host-test-resource-concurrency-gate";
 
 function read(path: string): unknown {
@@ -44,6 +46,84 @@ export function summarizeResources(stages: StageMetrics[]) {
 		peakTreeRssKiB: stages.some((s) => s.peakTreeRssKiB !== null)
 			? Math.max(...stages.map((s) => s.peakTreeRssKiB ?? 0))
 			: null,
+	};
+}
+
+type SelectionResult = {
+	runId: string;
+	failureRecordedAt: string | null;
+	selectionShadow: ReturnType<typeof summarizeTrainShadow>;
+};
+
+// 产品影响和不同文件是否同源不能从重试次数推出。已有人审结论时才合并跨文件事件；否则按首坏提交与归因文件去重。
+const reviews = z.array(
+	z.strictObject({
+		commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u),
+		testFile: z.string().min(1),
+		incident: z.string().trim().min(1).max(120),
+		severity: z.enum(["info", "warning", "error", "critical"]),
+	}),
+);
+
+export function summarizeControls(
+	rows: SelectionResult[],
+	reviewInput: unknown,
+	committedAt: (sha: string) => number | null,
+) {
+	const review = reviews.safeParse(reviewInput);
+	const usable = rows.flatMap(({ selectionShadow }) =>
+		!selectionShadow || "unavailable" in selectionShadow ? [] : [selectionShadow],
+	);
+	const observations = rows.flatMap((row) => {
+		const result = row.selectionShadow;
+		if (!row.failureRecordedAt || !result || "unavailable" in result || !result.attributed) return [];
+		const { commit, testFile, selected, category } = result.attributed;
+		const matches = review.data?.filter((item) => item.commit === commit && item.testFile === testFile);
+		const match = matches?.length === 1 ? matches[0] : null;
+		const at = committedAt(commit);
+		const elapsed = at === null ? null : Date.parse(row.failureRecordedAt) - at;
+		return [
+			{
+				runId: row.runId,
+				commit,
+				testFile,
+				selected,
+				category,
+				incident: match?.incident ?? null,
+				severity: match?.severity ?? null,
+				commitToRecordedFailureMs: elapsed !== null && Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null,
+				diagnosisDelayMs: result.diagnosisDelayMs,
+			},
+		];
+	});
+	const groups = new Map<string, typeof observations>();
+	for (const observation of observations) {
+		const key = observation.incident
+			? `review:${observation.incident}`
+			: `${observation.commit}/${observation.testFile}`;
+		const group = groups.get(key) ?? [];
+		group.push(observation);
+		groups.set(key, group);
+	}
+	const regressions = [...groups.values()].map((group) => ({
+		incident: group[0].incident,
+		severity: group.every((o) => o.severity === group[0].severity) ? group[0].severity : null,
+		observations: group.length,
+		missedRunIds: group.filter((o) => !o.selected).map((o) => o.runId),
+		firstObservation: group[0],
+	}));
+	return {
+		mode: "shadow_only",
+		observedRuns: rows.length,
+		plannedRuns: usable.length,
+		unknownCoverage: usable.filter((r) => r.requiresReview.length || r.selectedNotObservedCount).length,
+		outsideFailureRuns: usable.filter((r) => r.failingOutsideSelection?.length).length,
+		unattributedDeterministicMissRuns: usable.filter((r) => r.unattributedOutsideSelection?.length).length,
+		selectionMs: distribution(usable.map((r) => r.selectionMs)),
+		selectionCpuMs: distribution(usable.map((r) => r.selectionCpuMs)),
+		attributedRegressions: regressions.length,
+		missedRegressions: regressions.filter((r) => r.missedRunIds.length).length,
+		regressions,
 	};
 }
 
@@ -91,9 +171,9 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 			})
 			.safeParse(read(join(root, "performance", name)));
 		const segments = profile.success ? profile.data.metrics : [];
-		const triage = monitorAiTriageAndAttributionReportSchema.safeParse(
-			read(join(root, "triage", `${run.runId}.triage.json`)),
-		);
+		const triage = monitorAiTriageAndAttributionReportSchema
+			.refine((report) => report.targetCommitSha === run.targetCommitSha)
+			.safeParse(read(join(root, "triage", `${run.runId}.triage.json`)));
 		const diagnosis = triage.success && triage.data.runId === run.runId ? triage.data : null;
 		const includedInStability = (run.status === "passed" || run.status === "failed") && !profile.data?.interrupted;
 		if (includedInStability) {
@@ -150,6 +230,13 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 			retriedStages,
 			browserReuse: browser ?? null,
 			diagnosis: diagnosis?.failureCategory ?? null,
+			failureRecordedAt: run.status === "failed" ? (telemetry?.failurePublishedAtIso ?? run.concludedAtIso) : null,
+			selectionShadow: summarizeTrainShadow(
+				run,
+				diagnosis,
+				read(join(root, "selection-shadow", name)),
+				diagnosis ? read(join(root, "triage", `${run.runId}.triage.json.selection.json`)) : null,
+			),
 			missingRssSegments: segments.length
 				? segments.filter((s) => s.peakTreeRssKiB === null).map((s) => s.stage)
 				: null,
@@ -191,6 +278,18 @@ export async function trainProfile(gitCommonDirectory: string, limit: number, st
 			)
 		: [];
 	return {
+		selectionControls: summarizeControls(results, read(join(root, "selection-shadow", "reviews.json")), (sha) => {
+			const stamp = tryRunReadOnlyGit(gitCommonDirectory, [
+				"--no-replace-objects",
+				"show",
+				"-s",
+				"--no-show-signature",
+				"--format=%ct",
+				sha,
+				"--",
+			]);
+			return stamp && /^\d+$/u.test(stamp) ? Number(stamp) * 1_000 : null;
+		}),
 		invalidRecords,
 		stability: await summarizeStability(gitCommonDirectory, stabilityRuns),
 		allRuns: {
