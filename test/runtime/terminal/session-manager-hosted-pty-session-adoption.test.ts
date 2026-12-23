@@ -15,6 +15,8 @@ vi.mock("../../../src/terminal/agent-session-adapters.js", async (importOriginal
 }));
 
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { HOME_AGENT_RETIRED_EXECUTION_ERROR } from "../../../src/core/home-agent-session";
+import * as pendingForkPrompt from "../../../src/state/antigravity-pending-fork-prompt";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../../../src/state/queued-task-prompt-delivery-store";
 import { resolveAgentOutputTransitionDetectionForAgentId } from "../../../src/terminal/agent-session-adapters";
 import * as antigravityStartupPromptEvidence from "../../../src/terminal/antigravity-startup-prompt-evidence";
@@ -635,6 +637,39 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 	it("reads an adoption record written before delivery keys existed as having no applied keys", () => {
 		expect(readRecentlyAppliedHookEventDeliveryIdempotencyKeysFromCarriedFields({} as never)).toEqual([]);
 		expect(readRecentlyAppliedHookEventDeliveryIdempotencyKeysFromCarriedFields(null)).toEqual([]);
+	});
+
+	it("旧侧栏托管进程拒绝接管并终止，仅保留历史摘要，不恢复待发 fork", async () => {
+		const previous = await startHostedTaskSessionInPreviousRuntime({ taskId: "original", pid: 6161, prompt: "" });
+		const manager = new TerminalSessionManager();
+		const restore = vi.spyOn(pendingForkPrompt, "restoreAntigravityForkPrompt");
+		try {
+			const parsed = parseTerminalSessionAdoptionRecord(previous.readLatestPublishedAdoptionRecord());
+			if (parsed.kind !== "usable_adoption_record") throw new Error("缺少接管记录");
+			const taskId = "__home_agent__:isolated:claude";
+			const summary = { ...parsed.adoptionRecord.summary, taskId };
+			manager.hydrateFromRecord({ [taskId]: summary }, new Set([taskId]));
+			const history = manager.getSummary(taskId);
+			expect(history).toMatchObject({ taskId, pid: null, agentId: "claude" });
+			const { candidate, terminateAfterRefusedAdoption } = createFakeAdoptionCandidate({
+				taskId,
+				pid: 6161,
+				terminalSessionAdoptionRecord: { ...parsed.adoptionRecord, summary },
+			});
+			const adopt = vi.spyOn(candidate, "adoptHostedTerminalPtyProcess");
+			expect(await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate])).toEqual([
+				{ taskId, adoptionOutcome: "refused_and_terminated", refusalReason: HOME_AGENT_RETIRED_EXECUTION_ERROR },
+			]);
+			expect(adopt).not.toHaveBeenCalled();
+			expect(terminateAfterRefusedAdoption).toHaveBeenCalledTimes(1);
+			expect(restore).not.toHaveBeenCalled();
+			expect(() => manager.transitionToReview(taskId, "manual_review")).toThrow(HOME_AGENT_RETIRED_EXECUTION_ERROR);
+			expect(manager.listSummaries()).toEqual([history]);
+		} finally {
+			restore.mockRestore();
+			manager.dispose();
+			previous.previousRuntimeManager.dispose();
+		}
 	});
 
 	it("refuses adoption and terminates the hosted process when the record pid differs from the host reported pid", async () => {

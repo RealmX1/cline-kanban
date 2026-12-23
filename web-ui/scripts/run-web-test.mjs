@@ -96,7 +96,7 @@ async function main() {
 	const hasExplicitNonFlagArg = extraArgs.some((token) => token !== "--" && !token.startsWith("-") && token !== "related" && token !== "run");
 	const isWatch = mode === "web:test:watch" || extraArgs.includes("--watch") || extraArgs.includes("-w");
 	const isRvf = isTruthy(process.env.KANBAN_RVF_REVIEWER_SESSION);
-	const isTaskAgent = Boolean(process.env.KANBAN_TASK_ID?.trim() || process.env.CLINE_KANBAN_TASK_ID?.trim());
+	const isTaskAgent = Boolean(process.env.KANBAN_TASK_ID?.trim() || process.env.CLINE_KANBAN_TASK_ID?.trim() || process.env.KANBAN_HOT_FORK_SESSION === "1");
 	const isExempt =
 		process.env.CI === "true" ||
 		process.env.GITHUB_ACTIONS === "true" ||

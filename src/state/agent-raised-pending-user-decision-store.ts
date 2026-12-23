@@ -40,6 +40,11 @@ import {
 	runtimeAgentSessionTransportSchema,
 } from "../core/api-contract";
 import { type CockpitEvidence, cockpitEvidenceSchema, optionCommentsSchema } from "../core/cockpit-contract";
+import {
+	assertNotHomeAgentSession,
+	HOME_AGENT_RETIRED_EXECUTION_ERROR,
+	isHomeAgentSessionId,
+} from "../core/home-agent-session";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "./duplicate-project-consolidation-status";
@@ -275,12 +280,21 @@ export function buildAgentRaisedPendingUserDecisionAnswerDeliveryIdempotencyKey(
 	return `agent-raised-pending-user-decision-answer:${decisionId}`;
 }
 
+// 历史记录可能缺少 binding，已有绑定时同时检查宿主和会话。
+export function isHomeAgentUserDecision(record: PersistedAgentRaisedPendingUserDecision | null | undefined): boolean {
+	return (
+		isHomeAgentSessionId(record?.taskId) ||
+		isHomeAgentSessionId(record?.binding?.workspaceTaskId) ||
+		isHomeAgentSessionId(record?.binding?.conversationSessionId)
+	);
+}
+
 // 「仍需 UI 呈现或仍需投递」的记录：等人拍板的，以及已答但尚未确认送达的。
 // 接受 null / undefined（各写入函数在记录不存在 / 迁移非法时返回 null），故调用方无需非空断言。
 export function isOpenAgentRaisedPendingUserDecision(
 	record: PersistedAgentRaisedPendingUserDecision | null | undefined,
 ): boolean {
-	if (record == null) {
+	if (record == null || isHomeAgentUserDecision(record)) {
 		return false;
 	}
 	if (record.status === "pending") {
@@ -398,6 +412,7 @@ function capDecisions(records: PersistedAgentRaisedPendingUserDecision[]): Persi
 	);
 	return records.filter(
 		(record, index) =>
+			isHomeAgentUserDecision(record) ||
 			(record.cockpitAnswer !== undefined && !archived.has(record.cockpitAnswer.receipt.recordId)) ||
 			isOpenAgentRaisedPendingUserDecision(record) ||
 			record.answerHandledConfirmation !== undefined ||
@@ -450,6 +465,7 @@ export async function recordAgentRaisedPendingUserDecision(
 	workspaceId: string,
 	input: RecordAgentRaisedPendingUserDecisionInput,
 ): Promise<PersistedAgentRaisedPendingUserDecision> {
+	assertNotHomeAgentSession(input.taskId, input.workspaceTaskId);
 	return await enqueueWrite(workspaceId, async () => {
 		const records = await readRawDecisions(workspaceId);
 		const binding = await resolveQuestionBinding(workspaceId, input);
@@ -522,7 +538,7 @@ export async function recordAgentRaisedPendingUserDecision(
 			payloadSchemaVersion: AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION,
 		};
 		const withSuperseded = records.map((record) =>
-			record.taskId === input.taskId && record.status === "pending"
+			record.taskId === input.taskId && record.status === "pending" && !isHomeAgentUserDecision(record)
 				? {
 						...record,
 						status: "superseded" as const,
@@ -548,7 +564,12 @@ export async function markAgentRaisedPendingUserDecisionsReclaimed(
 		const records = await readRawDecisions(workspaceId);
 		let markedCount = 0;
 		const nextRecords = records.map((record) => {
-			if (record.taskId === taskId && record.status === "pending" && record.reclaimedAt === null) {
+			if (
+				record.taskId === taskId &&
+				record.status === "pending" &&
+				!isHomeAgentUserDecision(record) &&
+				record.reclaimedAt === null
+			) {
 				markedCount += 1;
 				return { ...record, reclaimedAt, updatedAt: reclaimedAt };
 			}
@@ -574,7 +595,12 @@ export async function unmarkAgentRaisedPendingUserDecisionsReclaimedForAbortedAt
 		const records = await readRawDecisions(workspaceId);
 		let unmarkedCount = 0;
 		const nextRecords = records.map((record) => {
-			if (record.taskId === taskId && record.status === "pending" && record.reclaimedAt === reclaimedAt) {
+			if (
+				record.taskId === taskId &&
+				record.status === "pending" &&
+				!isHomeAgentUserDecision(record) &&
+				record.reclaimedAt === reclaimedAt
+			) {
 				unmarkedCount += 1;
 				return { ...record, reclaimedAt: null, updatedAt: restoredAt };
 			}
@@ -593,9 +619,11 @@ export async function saveAgentRaisedPendingUserDecisionAnswerDraft(
 	workspaceId: string,
 	input: RuntimeSaveAgentRaisedPendingUserDecisionAnswerDraftRequest,
 ): Promise<PersistedAgentRaisedPendingUserDecision | null> {
+	assertNotHomeAgentSession(input.taskId);
 	return await enqueueWrite(workspaceId, async () => {
 		const records = await readRawDecisions(workspaceId);
 		const existing = records.find((record) => record.decisionId === input.decisionId);
+		if (isHomeAgentUserDecision(existing)) throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 		if (existing && existing.taskId !== input.taskId) {
 			throw new Error("草稿所属任务与问题不匹配");
 		}
@@ -691,6 +719,7 @@ export async function recordAgentRaisedPendingUserDecisionAnswer(
 		enqueueWrite(workspaceId, async () => {
 			const records = await readRawDecisions(workspaceId, true);
 			const existing = records.find((r) => r.decisionId === decisionId);
+			if (isHomeAgentUserDecision(existing)) throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 			if (!existing || existing.status !== "pending") return null;
 			if (submission && (!existing.binding || existing.decisionKind !== "ordinary_user_question"))
 				throw new Error("该问题只能回原处确认");
@@ -800,6 +829,7 @@ export async function updateAgentRaisedPendingUserDecisionAnswerDeliveryState(
 	return await enqueueWrite(workspaceId, async () => {
 		const records = await readRawDecisions(workspaceId);
 		const existing = records.find((record) => record.decisionId === decisionId);
+		if (isHomeAgentUserDecision(existing)) throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 		if (existing === undefined || existing.status !== "answered" || existing.answerHandledConfirmation) {
 			return null;
 		}
@@ -857,6 +887,7 @@ export async function confirmAgentRaisedPendingUserDecisionAnswerHandled(
 	return enqueueWrite(workspaceId, async () => {
 		const records = await readRawDecisions(workspaceId, true);
 		const existing = records.find((record) => record.decisionId === decisionId);
+		if (isHomeAgentUserDecision(existing)) throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 		if (!existing || existing.status !== "answered" || existing.answerDeliveryState === "delivery_in_progress")
 			return null;
 		if (existing.answerHandledConfirmation) return existing;
@@ -884,6 +915,7 @@ export async function dismissAgentRaisedPendingUserDecision(
 	return await enqueueWrite(workspaceId, async () => {
 		const records = await readRawDecisions(workspaceId, !!feedback);
 		const existing = records.find((record) => record.decisionId === decisionId);
+		if (isHomeAgentUserDecision(existing)) throw new Error(HOME_AGENT_RETIRED_EXECUTION_ERROR);
 		if (existing === undefined || existing.status !== "pending") {
 			return null;
 		}
@@ -945,6 +977,7 @@ export function resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersessio
 		const successor = records.find((record) => record.decisionId === successorDecisionId);
 		if (
 			usesExactNativeTranscriptQuestionIdentity(current.agentId) ||
+			isHomeAgentUserDecision(current) ||
 			successor === undefined ||
 			successor.binding !== undefined ||
 			current.binding !== undefined ||
@@ -1079,7 +1112,7 @@ export async function resolveAgentRaisedUserQuestionFromAgentTerminal(
 								matchesAgentTerminalResolutionByQuestionText(record, resolution),
 						)
 						.at(-1);
-		if (target === undefined) {
+		if (target === undefined || isHomeAgentUserDecision(target)) {
 			return null;
 		}
 		if (
@@ -1172,6 +1205,7 @@ export async function supersedeEarlierTranscriptUserQuestions(
 			(record): PersistedAgentRaisedPendingUserDecision =>
 				record.taskId === input.taskId &&
 				record.agentId === input.agentId &&
+				!isHomeAgentUserDecision(record) &&
 				record.status === "pending" &&
 				record.nativeConversationSessionId === input.nativeConversationSessionId &&
 				record.decisionId !== input.latestDecisionId &&

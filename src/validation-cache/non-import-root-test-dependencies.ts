@@ -37,6 +37,41 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 		],
 	},
 	{
+		id: "runtime-cli-bundle",
+		pathGlobs: ["src/cli.ts", "scripts/build.mjs"],
+		testFiles: [
+			"test/runtime/cli-entrypoint-static-import-closure-excludes-lazily-loaded-runtime-server-stack.test.ts",
+			"test/runtime/build/promote-staged-kanban-build-output-into-distribution-directory.test.ts",
+			"test/runtime/mainline-test-train/mainline-test-train-runner.test.ts",
+		],
+	},
+	{
+		id: "agent-hook-bundle",
+		// 处理器的依赖由测试直接导入。入口、构建参数和高扇出契约另列，避免受影响预算截断。
+		pathGlobs: [
+			"scripts/build.mjs",
+			"src/kanban-agent-hook-cli.ts",
+			"src/core/task-long-running-progress-contract.ts",
+		],
+		testFiles: ["test/runtime/kanban-agent-hook-command-entrypoint.test.ts"],
+		supplementary: true,
+	},
+	{
+		id: "model-host-worker-fixture",
+		pathGlobs: ["test/runtime/chief-of-staff/model-worker.fixture.ts"],
+		testFiles: ["test/runtime/chief-of-staff/host.test.ts"],
+	},
+	{
+		id: "train-controller-entry",
+		pathGlobs: ["scripts/launch-mainline-test-train.mjs", "scripts/train-controller.mjs"],
+		testFiles: ["test/runtime/mainline-test-train/train-controller.test.ts"],
+	},
+	{
+		id: "train-performance-reporting",
+		pathGlobs: ["scripts/train-profile.ts", "scripts/train-vitest-reporter.ts"],
+		testFiles: ["test/runtime/mainline-test-train/stage-performance.test.ts"],
+	},
+	{
 		id: "agent-skill-symlinks",
 		pathGlobs: [".agents/**", ".claude/**"],
 		testFiles: ["test/agent-skills/antigravity-skill-discovery-and-installer.test.ts"],
@@ -101,6 +136,11 @@ export const EXPLICIT_NON_IMPORT_ROOT_TEST_RULES: readonly ExplicitNonImportRoot
 		pathGlobs: ["src/**", "packages/**", "test/versioned-contracts/*.json"],
 		testFiles: ["test/versioned-contracts/versioned-contract-shapes.test.ts"],
 		supplementary: true,
+	},
+	{
+		id: "versioned-contract-snapshot",
+		pathGlobs: ["test/versioned-contracts/versioned-contract-shapes.json"],
+		testFiles: ["test/versioned-contracts/versioned-contract-shapes.test.ts"],
 	},
 	{
 		id: "web-ui-tsconfig-and-vitest",

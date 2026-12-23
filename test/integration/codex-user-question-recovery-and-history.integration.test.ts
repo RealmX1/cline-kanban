@@ -154,6 +154,14 @@ describe.sequential("Codex 问答跨回收、恢复及历史查询的隔离闭�
 							"",
 						].join("\n"),
 					);
+					const historical = await reconcileCodexUserQuestionTranscriptForTask({
+						workspaceId,
+						taskId: `__home_agent__:${workspaceId}:codex`,
+						sessionId: nativeSessionId,
+						transcriptPath,
+						summary: null,
+					});
+					expect(historical.historyEntries).toHaveLength(1);
 					const recovered = await reconcileCodexUserQuestionTranscriptForTask({
 						workspaceId,
 						taskId: "task",

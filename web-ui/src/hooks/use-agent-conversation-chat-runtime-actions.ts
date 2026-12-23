@@ -1,6 +1,4 @@
-// 各聊天入口共享的 tRPC 操作。
-// Detail view and home sidebar both use this to send messages, cancel turns,
-// and load history through one runtime contract.
+// 任务聊天的发送、取消和历史读取共用同一组运行时接口。
 import { useCallback, useRef } from "react";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {

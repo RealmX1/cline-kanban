@@ -14,6 +14,7 @@ import {
 	lookupLatestConclusiveSharedValidationReceipt,
 	lookupLatestPassedSharedValidationReceipt,
 	recordSharedValidationReceipt,
+	rootTestExecutionEnvironment,
 	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 	sharedValidationReceiptSchema,
 	UnresolvableSubtreeDependencyError,
@@ -32,6 +33,35 @@ import {
 
 describe("shared-validation-receipt-store", () => {
 	const activeFixtures: IsolatedGitTestWorkspaceFixture[] = [];
+
+	it("仅从根测试子进程移除继承的部署参数，保留监督、RVF、真实开关及未知键", () => {
+		const deployed = {
+			KANBAN_3484_SERVICE_CLI_ENTRYPOINT: "/service",
+			KANBAN_3484_SERVICE_NODE_EXECUTABLE: "/node",
+			KANBAN_3484_SERVICE_REPOSITORY_DIRECTORY: "/main",
+			KANBAN_3484_SERVICE_RUNTIME_PORT: "3484",
+			KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY: "/build",
+			KANBAN_WEB_UI_BUILD_OUTPUT_DIRECTORY: "/web-build",
+			KANBAN_COMMAND_EXECUTION_ID: "id",
+			KANBAN_COMMAND_EXECUTION_REVOCATION_FILE: "/revoked",
+			KANBAN_LOCAL_DEPLOYMENT_STAGE: "start",
+			KANBAN_LOCAL_DEPLOYMENT_STAGE_ATTEMPT_NUMBER: "1",
+		};
+		const preserved = {
+			KANBAN_OWNED_COMMAND_EXECUTION_NONCE: "owner",
+			KANBAN_RVF_REVIEWER_SESSION: "1",
+			KANBAN_COMMAND_EXECUTION_NEW_SWITCH: "1",
+			RUN_PACKAGED_TESTS: "1",
+		};
+		const original = { ...deployed, ...preserved };
+		const child = rootTestExecutionEnvironment(original);
+		expect(child).toEqual(preserved);
+		expect(original).toEqual({ ...deployed, ...preserved });
+		expect(findActiveOptInRootTestEnvironmentVariables(child)).toEqual([
+			"KANBAN_COMMAND_EXECUTION_NEW_SWITCH",
+			"RUN_PACKAGED_TESTS",
+		]);
+	});
 
 	afterEach(() => {
 		while (activeFixtures.length > 0) activeFixtures.pop()?.cleanup();

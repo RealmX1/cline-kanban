@@ -20,6 +20,7 @@ const mockedDependencies = vi.hoisted(() => ({
 	moveCorrectedReview: vi.fn(),
 	persistNativeReadiness: vi.fn().mockResolvedValue(true),
 	observeNativeSummary: vi.fn().mockResolvedValue(undefined),
+	observeProgress: vi.fn(),
 	wakeNativeSubmission: vi.fn(),
 	forgetNativeWorkspace: vi.fn(),
 	disposeNativeObserver: vi.fn(),
@@ -63,7 +64,7 @@ vi.mock("../../../src/server/agent-session-response-generation-stop-observer", (
 }));
 vi.mock("../../../src/server/persisted-agent-transcript-conversation-progress-observer", () => ({
 	createPersistedAgentTranscriptConversationProgressObserver: () => ({
-		observeTaskSessionSummary: () => {},
+		observeTaskSessionSummary: mockedDependencies.observeProgress,
 		forgetWorkspace: () => {},
 		dispose: () => {},
 	}),
@@ -131,7 +132,9 @@ function createTrackedManagerHub(initialSummaries: RuntimeTaskSessionSummary[] =
 	let correctionPersistenceHandler: CodexReviewMisclassificationPersistenceHandler | null = null;
 	const reconcileNativeExecution =
 		vi.fn<TerminalSessionManager["reconcileCodexReviewMisclassificationWithNativeAgentTurnExecution"]>();
+	const inspectTurn = vi.fn().mockResolvedValue("defer_reclamation");
 	const manager = {
+		inspectCodexNativeTurnBeforeReviewSessionReclamation: inspectTurn,
 		listSummaries: () => [...currentByTaskId.values()],
 		getSummary: (taskId: string) => currentByTaskId.get(taskId) ?? null,
 		recordEffectiveAgentConversationActivity: recordEffectiveActivity,
@@ -152,6 +155,7 @@ function createTrackedManagerHub(initialSummaries: RuntimeTaskSessionSummary[] =
 	};
 	hub.trackTerminalManager(WORKSPACE_ID, manager as unknown as TerminalSessionManager);
 	return {
+		inspectTurn,
 		hub,
 		workspaceRegistry,
 		recordEffectiveActivity,
@@ -211,6 +215,18 @@ describe("runtime-state-hub 服务端输入接受边沿", () => {
 		if (previousHome === undefined) delete process.env.HOME;
 		else process.env.HOME = previousHome;
 		temporaryHome.cleanup();
+	});
+
+	it("旧侧栏的未确认摘要在水合和推流时都不触发原生观察或转录探针", () => {
+		const historical = { ...makeSummary("pending"), taskId: "__home_agent__:workspace:codex" };
+		const { emit } = trackedHub([historical]);
+		emit(historical);
+		expect(mockedDependencies.observeNativeSummary).not.toHaveBeenCalled();
+		expect(mockedDependencies.observeProgress).not.toHaveBeenCalled();
+		expect(mockedDependencies.wakeNativeSubmission).not.toHaveBeenCalled();
+		emit(makeSummary("pending"));
+		expect(mockedDependencies.observeNativeSummary).toHaveBeenCalledTimes(1);
+		expect(mockedDependencies.observeProgress).toHaveBeenCalledTimes(1);
 	});
 
 	it("历史补证标记不会触发卡片移列", async () => {
@@ -344,6 +360,35 @@ describe("runtime-state-hub 服务端输入接受边沿", () => {
 			"暂时无法写盘",
 		);
 		expect(applyCorrection).not.toHaveBeenCalled();
+	});
+	it("忙卡不阻塞扫描，命令落定后仅重新核实一次原生回合", async () => {
+		const before = makeSummary("accepted");
+		const tracked = trackedHub([before]);
+		const handler = tracked.getCorrectionPersistenceHandler();
+		if (!handler || !tracked.hub.taskCardActionSerializer) throw Error("missing handler");
+		const gate = deferredCompletion();
+		const command = tracked.hub.taskCardActionSerializer.runTaskCardActionCommandSeriallyForTaskCards(
+			WORKSPACE_ID,
+			[TASK_ID],
+			() => gate.promise,
+		);
+		try {
+			for (let i = 0; i < 2; i++)
+				expect(
+					await handler(
+						before,
+						{ conversationSessionId: TASK_ID } as CodexNativeAgentTurnExecutionObservation,
+						vi.fn(),
+					),
+				).toBeNull();
+			expect(tracked.inspectTurn).not.toHaveBeenCalled();
+		} finally {
+			gate.resolve();
+		}
+		await command;
+		await flushPromiseCallbacks();
+		expect(tracked.inspectTurn).toHaveBeenCalledExactlyOnceWith(TASK_ID);
+		expect(mockedDependencies.moveCorrectedReview).not.toHaveBeenCalled();
 	});
 	it("持久恢复尚未完成时不消费会话锚点，下一次核验可以继续", async () => {
 		const before = makeSummary("accepted");

@@ -19,6 +19,7 @@ import {
 	evaluateSharedValidationReceiptSafetyGate,
 	hasPackagedDistributionArtifact,
 	resolveGitCommonDirectory,
+	rootTestExecutionEnvironment,
 } from "../validation-cache/shared-validation-receipt-store";
 import { runReadOnlyGit } from "../validation-cache/validation-cache-io";
 import { runGit } from "../workspace/git-utils";
@@ -37,10 +38,18 @@ import {
 	sha,
 	snapshot,
 } from "./handback-operation";
-import { checkInputs, collectionPlan, environments, freezeOperationPlan, type OperationPlan } from "./handback-plan";
+import {
+	checkInputs,
+	collectionPlan,
+	environments,
+	freezeOperationPlan,
+	hasCurrentHandbackPackage,
+	type OperationPlan,
+} from "./handback-plan";
 import { findTracker } from "./handback-tracking";
 import { readTriageReportForRunStrict } from "./mainline-test-train-health-and-reverify";
 import { readPlatformMainlineTrainStateDetailed } from "./mainline-test-train-watermark-store";
+import { WORK_VALIDATION_CAPABILITY } from "./task-validation-reuse";
 import { matchesFailureDecision, readTrainFailureExecution } from "./train-failure-assessment";
 import { readTrainOutage } from "./train-supervision";
 import { resolveCanonicalMainRepositoryRoot } from "./train-workspace";
@@ -72,7 +81,7 @@ function readBound(root: string, ref: string, taskId: string, context: string, l
 		!taskId ||
 		input.taskId !== taskId ||
 		state.fixedBaseTip !== input.base ||
-		state.handbackMode !== "failure" ||
+		(state.handbackMode !== "failure" && state.handbackMode !== WORK_VALIDATION_CAPABILITY) ||
 		git(root, "rev-parse", ref, "HEAD", "HEAD^{tree}") !== [input.base, input.candidate, input.tree].join("\n")
 	)
 		throw new Error("交回操作、任务或固定区间不匹配");
@@ -115,6 +124,7 @@ function readBound(root: string, ref: string, taskId: string, context: string, l
 				collection: entry,
 				supplement: entry.optional(),
 				supplementSha256: sha.optional(),
+				supersededPackageDecisionSha256: sha.optional(),
 				decisionSha256: sha.optional(),
 			}),
 		])
@@ -155,6 +165,17 @@ function readBound(root: string, ref: string, taskId: string, context: string, l
 	)
 		throw new Error("采证进程和预检 Node 不匹配");
 	let approvedEndpoint: string | undefined;
+	let previousDecision: Record<string, unknown> | undefined;
+	if (attempt.supersededPackageDecisionSha256) {
+		const prior = attempt.supersededPackageDecisionSha256;
+		const file = join(dir, "handback", `${prior}.decision`);
+		if (artifactExists(`${file}.revoked`) || !record.packageRefreshFrom || prior === attempt.decisionSha256)
+			throw new Error("换包前决定已撤销或未取得独立的打包专项补证");
+		previousDecision = z
+			.object({ evidenceDigest: z.literal(record.packageRefreshFrom) })
+			.passthrough()
+			.parse(readArtifact(`${file}.json`, prior));
+	}
 	if (attempt.decisionSha256) {
 		const file = join(dir, "handback", `${attempt.decisionSha256}.decision`);
 		if (artifactExists(`${file}.revoked`)) throw new Error("交回决定已撤销");
@@ -172,7 +193,18 @@ function readBound(root: string, ref: string, taskId: string, context: string, l
 			throw new Error("补证命令与原件不符");
 	}
 	assertActive(active, key);
-	return { input, sessionId: state.sessionId, plan, record, command, supplement, attempt, approvedEndpoint };
+	return {
+		input,
+		paired: state.handbackMode === WORK_VALIDATION_CAPABILITY,
+		sessionId: state.sessionId,
+		plan,
+		record,
+		command,
+		supplement,
+		previousDecision,
+		attempt,
+		approvedEndpoint,
+	};
 }
 
 type Bound = ReturnType<typeof readBound>;
@@ -259,7 +291,7 @@ async function decide(root: string, context: string, plan: OperationPlan, bound:
 	const current = evaluateHandback(plan, evidence, Date.now(), !!trackingTaskId && trackingTaskId !== plan.taskId);
 	if (current.disposition !== "conditional_preview" && current.disposition !== "passed")
 		throw new Error(`交回证据不足（${current.reason}）`);
-	return {
+	const decision = {
 		context,
 		disposition: current.disposition === "passed" ? "passed" : "conditional_acceptance",
 		requiredExecutorCapabilities: frozen.requiredExecutorCapabilities,
@@ -272,6 +304,15 @@ async function decide(root: string, context: string, plan: OperationPlan, bound:
 		issuedAtMs: evidence.startedAtMs,
 		expiresAtMs: issue.expiresAtMs,
 	};
+	const previous = bound.previousDecision;
+	if (
+		previous &&
+		Object.entries(decision).some(
+			([key, value]) => key !== "evidenceDigest" && !isDeepStrictEqual(value, previous[key]),
+		)
+	)
+		throw new Error("换包补证不允许更改原判定、责任归属或时效");
+	return decision;
 }
 
 // 本地落地锁有五秒上限。锁外将线上建议和绿证的引用与已核实内容绑定，
@@ -318,7 +359,11 @@ function verifyLockedPlan(root: string, bound: Bound): OperationPlan {
 		platformKey: z.literal(environments(root).platformKey),
 		packaged: z.literal(record.source === "candidate" && hasPackagedDistributionArtifact(root)),
 	}).parse(plan);
-	const safety = evaluateSharedValidationReceiptSafetyGate({ suiteScope: "root-tests", repositoryPath: root });
+	const safety = evaluateSharedValidationReceiptSafetyGate({
+		suiteScope: "root-tests",
+		repositoryPath: root,
+		env: rootTestExecutionEnvironment(),
+	});
 	if (
 		!bound.attempt.decisionSha256 ||
 		git(root, "status", "--porcelain", "-uall") ||
@@ -339,6 +384,17 @@ async function prepare(root: string, taskId: string, context: string, mode: "ass
 	const { command, input } = bound;
 	const local = ref === "refs/heads/main";
 	if (locked) checkInputs(root, input.base, input.candidate);
+	// 换包会改变本地日志摘要，但不能更换协调仓。先核对旧决定，避免向改址后的仓库查询引用。
+	if (local && bound.record.plan.train && bound.previousDecision) {
+		const prior = sha.parse(bound.previousDecision.localCoordinationSha256);
+		const current = locked
+			? bound.approvedEndpoint
+			: hash(
+					(await coordinationEndpoint(resolveCanonicalMainRepositoryRoot(root, resolveGitCommonDirectory(root))))
+						.fetchUrl,
+				);
+		if (prior !== current) throw new Error("换包补证期间协调仓地址已变化");
+	}
 	const remoteBefore =
 		local && !locked && bound.record.plan.train ? await trainRefs(root, bound.record.plan.platformKey) : undefined;
 	const logs = new Map<string, string>();
@@ -369,6 +425,8 @@ async function prepare(root: string, taskId: string, context: string, mode: "ass
 	const { expiresAtMs } = handbackIssue(plan, [], bound.record.evidence.startedAtMs);
 	const assertCurrent = () => {
 		if (expiresAtMs <= Date.now()) throw new Error("交回条件已过期");
+		if (!hasCurrentHandbackPackage(root, plan, bound.record.evidence))
+			throw new Error("采证后打包产物已改变，请补验打包专项");
 		if (
 			[...logs].some(([path, stamp]) => logStamp(path) !== stamp) ||
 			!isDeepStrictEqual(readBound(root, ref, taskId, context, locked), bound)
@@ -390,6 +448,8 @@ async function prepare(root: string, taskId: string, context: string, mode: "ass
 		await checkTrain(root, plan, publish && !locked);
 		const remote = local && plan.train ? await trainRefs(root, plan.platformKey, bound.approvedEndpoint) : undefined;
 		if (!locked && !isDeepStrictEqual(remote, remoteBefore)) throw new Error("核验期间列车引用变化");
+		if (bound.previousDecision && bound.previousDecision.localCoordinationSha256 !== remote?.endpoint)
+			throw new Error("换包补证期间协调仓地址已变化");
 		const decision = local
 			? {
 					...result,
@@ -408,7 +468,7 @@ async function prepare(root: string, taskId: string, context: string, mode: "ass
 		assertCurrent();
 		return decision;
 	}
-	return { read, assertCurrent, issued: bound.attempt.decisionSha256 };
+	return { read, assertCurrent, issued: bound.attempt.decisionSha256, paired: bound.paired };
 }
 
 export async function assessHandback(root: string, taskId: string, context: string, locked = false) {
@@ -417,9 +477,11 @@ export async function assessHandback(root: string, taskId: string, context: stri
 	return { handbackAssessment, assessmentSha256: evidenceDigest(handbackAssessment) };
 }
 
-export async function prepareHandbackRecheck(root: string, taskId: string, reference: string) {
+export async function prepareHandbackRecheck(root: string, taskId: string, reference: string, taskReference?: string) {
 	const [op, key, expectedDigest] = z.tuple([operationId, sha, sha]).parse(reference.split("/"));
-	const { read, assertCurrent, issued } = await prepare(root, taskId, `${op}/${key}`, "publish");
+	const { read, assertCurrent, issued, paired } = await prepare(root, taskId, `${op}/${key}`, "publish");
+	if (paired !== !!taskReference || (taskReference && !taskReference.startsWith(`${op}/`)))
+		throw new Error("缺少同一操作关联的任务验证资格");
 	if (issued !== expectedDigest || evidenceDigest(await read(false)) !== expectedDigest)
 		throw new Error("交回判定已变化");
 

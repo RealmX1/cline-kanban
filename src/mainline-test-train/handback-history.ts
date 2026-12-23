@@ -2,7 +2,7 @@ import { realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { type HandbackPlan, type Observations, observationsSchema } from "./handback-assessment";
-import { evidenceDigest, isHandbackInterruption } from "./handback-evidence";
+import { evidenceDigest, isHandbackInterruption, isPassedPackagedSegment } from "./handback-evidence";
 import { artifactExists, MAX_OBSERVATION_BYTES, operationId, readArtifact } from "./handback-operation";
 
 // 与 validationRecords、列车绿证、部署收据各自隔离。参数、复验时间、列车建议和运行编号均不构成新候选。
@@ -76,15 +76,31 @@ export function readObservations(dir: string, digest: string) {
 	if (artifactExists(join(dir, `${record.subject}.revoked`))) throw new Error("决定已撤销");
 	const originalExitCode = record.evidence.exitCode;
 	const extraPath = join(dir, `${digest}.supplement`);
+	let packageRefreshFrom: string | undefined;
 	if (artifactExists(extraPath)) {
 		const extra = z
 			.strictObject({ parent: z.literal(digest), digest: z.string(), delta: z.unknown() })
 			.parse(readArtifact(extraPath, undefined, MAX_OBSERVATION_BYTES));
 		if (extra.parent !== digest || extra.digest !== evidenceDigest(extra.delta)) throw new Error("补证摘要不符");
 		const delta = supplementSchema.parse(extra.delta);
+		// 已经签发的决定只允许用当前产物的单项实跑替换先前的成功段，不能追加其他判定材料。
+		const previous = record.evidence.segments.filter((segment) => segment.name === "packaged");
+		const [next] = delta.segments;
+		if (
+			plan.packaged &&
+			previous.length === 1 &&
+			isPassedPackagedSegment(previous[0]) &&
+			delta.segments.length === 1 &&
+			isPassedPackagedSegment(next) &&
+			next.packagedCliSha256 &&
+			next.packagedCliSha256 !== previous[0].packagedCliSha256 &&
+			!delta.probes.length &&
+			delta.advice === null
+		)
+			packageRefreshFrom = evidenceDigest(record.evidence);
 		record.evidence = mergeSupplement(record.evidence, delta);
 	}
-	return { ...record, plan, originalExitCode };
+	return { ...record, plan, originalExitCode, packageRefreshFrom };
 }
 
 const supplementSchema = observationsSchema.pick({ segments: true, probes: true, advice: true });
@@ -107,11 +123,16 @@ export function mergeSupplement(first: Observations, delta: Supplement): Observa
 		}
 	}
 	const firstQualityFailure = first.segments.find((s) => s.exitCode !== 0 && !isHandbackInterruption(s));
+	// 换包只允许替换旧专项通过。失败始终保留，原始成功段也仍可在首轮原件审计。
+	const refreshPackage = delta.segments.some((segment) => segment.name === "packaged");
 	return {
 		...first,
 		// 补证后的派生结论使用最早的真实失败，首次进程的中断码仍在原件与 originalExitCode。
 		exitCode: firstQualityFailure?.exitCode ?? first.exitCode,
-		segments: [...first.segments.filter((s) => !isHandbackInterruption(s)), ...delta.segments],
+		segments: [
+			...first.segments.filter((s) => !isHandbackInterruption(s) && !(refreshPackage && isPassedPackagedSegment(s))),
+			...delta.segments,
+		],
 		probes,
 		advice: first.advice ?? delta.advice,
 	};

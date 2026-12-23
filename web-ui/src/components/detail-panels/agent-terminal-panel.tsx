@@ -173,7 +173,7 @@ export interface AgentTerminalPanelProps {
 	agentEntryKeyboardFocusRequestKey?: number;
 	shortcutInputFocusHandleRef?: Ref<AgentInputShortcutInsertionFocusHandle>;
 	// 渲染本面板的视图是不是「相邻卡片导航热键（alt+↑/↓）的接管者」。只有详情视图注册了那两条
-	// useHotkeys，所以也只有它该传 true；首页底部 shell 终端与首页侧栏 agent 终端不传，alt+↑/↓
+	// useHotkeys，所以也只有它该传 true；首页底部 shell 终端不传，alt+↑/↓
 	// 在那里照常发给 agent，而不是被吞进两不管地带。
 	isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView?: boolean;
 	minimalHeaderTitle?: string;

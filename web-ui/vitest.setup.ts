@@ -1,3 +1,14 @@
+import { setTimeout as nextTimer } from "node:timers/promises";
+import { afterAll } from "vitest";
+
+// Radix FocusScope 在卸载后的下一轮定时器里创建 CustomEvent。让回调使用原来的
+// jsdom 和元素，避免它落入另一文件的 Event 构造器。保留未处理异常的正常报告。
+if (typeof window !== "undefined") {
+	afterAll(async () => {
+		await nextTimer(0);
+	});
+}
+
 // Node.js v22+ adds a built-in localStorage to globalThis that lacks
 // Web Storage API methods when --localstorage-file is not provided.
 // This conflicts with jsdom's proper implementation because vitest's

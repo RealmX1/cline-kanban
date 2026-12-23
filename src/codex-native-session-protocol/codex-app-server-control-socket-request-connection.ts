@@ -68,6 +68,8 @@ export interface CodexAppServerControlSocketConnectionInput {
 	signal?: AbortSignal;
 	onDiagnostic?: (diagnostic: CodexNativeControlSocketRequestDiagnostic) => void | Promise<void>;
 	onNotification?: (method: string, parameters: Record<string, unknown>) => void;
+	/** 旁路观察者对不归自己处理的请求保持静默，不抢答其它客户端的审批。 */
+	acceptServerRequest?: (method: string, parameters: Record<string, unknown>) => boolean;
 	onServerRequest?: (method: string, parameters: Record<string, unknown>) => Promise<unknown>;
 	onConnectionClosed?: () => void;
 }
@@ -246,6 +248,7 @@ export async function withRunningCodexAppServerControlSocketConnection<T>(
 					? (envelope.params as Record<string, unknown>)
 					: {};
 			if ("id" in envelope && input?.onServerRequest) {
+				if (input.acceptServerRequest && !input.acceptServerRequest(envelope.method, parameters)) return;
 				const id = envelope.id;
 				if (typeof id !== "string" && typeof id !== "number") return;
 				const method = envelope.method;
@@ -392,6 +395,7 @@ export async function withRunningCodexAppServerControlSocketConnection<T>(
 		});
 		// 只用目标端实际握手版本；未验证的版本保留普通 turn/start，绝不向真实会话发试探消息。
 		const server = z.object({ userAgent: z.string() }).safeParse(initialized);
+		if (server.success) port.serverVersion = /^[^\s/]+\/(\d+\.\d+\.\d+)(?:\s|$)/u.exec(server.data.userAgent)?.[1];
 		if (server.success && /^[^\s/]+\/0\.(?:174|178)\.0(?:\s|$)/u.test(server.data.userAgent))
 			port.verifiedStandaloneToolOutput = true;
 		socket.send(JSON.stringify({ method: "initialized" }));

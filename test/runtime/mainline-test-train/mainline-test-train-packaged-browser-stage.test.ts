@@ -3,11 +3,13 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildSignedPackagedBrowserAcceptanceReceipt } from "../../../src/core/packaged-browser-acceptance-receipt-contract";
 import {
+	hasCompleteBrowserEvidence,
 	type MainlineTrainPackagedBrowserAcceptanceExecutor,
 	type MainlineTrainStageExecutor,
 	runMainlineTestTrain,
 	TrainBuildFailure,
 } from "../../../src/mainline-test-train/mainline-test-train-runner";
+import { writePackagedBrowserAcceptanceReceipt } from "../../../src/validation-cache/packaged-browser-acceptance-receipt-store";
 import { findActiveOptInRootTestEnvironmentVariables } from "../../../src/validation-cache/shared-validation-receipt-store";
 import {
 	createIsolatedGitTestWorkspaceFixture,
@@ -210,6 +212,7 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 	it("前 5 阶段 + 第 6 阶段全绿后推进水位并记录回执，二次同提交复用识别 already_green", async () => {
 		const ctx = createTrainFixtureWithPackagedBrowserConfig();
 		let calls = 0;
+		const retained: boolean[] = [];
 
 		const browserExecutor: MainlineTrainPackagedBrowserAcceptanceExecutor = async (input) => {
 			calls++;
@@ -269,6 +272,12 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 				startedAtIso: "2026-12-16T00:00:00.000Z",
 				concludedAtIso: "2026-12-16T00:00:09.000Z",
 			});
+			// 稳定控制器需独立复读真实双层来源。只有复用声明或缺失持久原件不能判绿。
+			const storeDirectory = join(ctx.pbaReceiptRoot, `isolated-${calls}`);
+			const { storeReceiptPath } = await writePackagedBrowserAcceptanceReceipt({ receipt, storeDirectory });
+			const verify = (path: string) =>
+				hasCompleteBrowserEvidence(path, input.sourceIdentity, "d".repeat(64), storeDirectory, ctx.env);
+			retained.push(await verify(storeReceiptPath), await verify(join(storeDirectory, "missing.json")));
 			return {
 				receipt,
 				storeReceiptPath: join(ctx.pbaReceiptRoot, `pass-${calls}.json`),
@@ -304,5 +313,6 @@ describe("mainline-test-train 第 6 阶段 packaged-browser-acceptance", { timeo
 			packagedBrowserAcceptanceExecutor: browserExecutor,
 		});
 		expect(run2.outcome).toBe("already_green");
+		expect(retained).toEqual([true, false, false, false]);
 	});
 });

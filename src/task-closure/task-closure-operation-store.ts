@@ -309,6 +309,7 @@ export async function withTaskClosureLifecycleLocks<T>(
 	workspaceId: string,
 	taskIds: readonly string[],
 	action: () => Promise<T>,
+	options: { skipLockWait?: boolean } = {},
 ) {
 	const inherited = lifecycleLocksHeldByCurrentAsyncOperation.getStore() ?? new Map<string, { active: boolean }>();
 	const keys = [...new Set(taskIds)].sort().map((taskId) => taskClosureIdentityKey([workspaceId, taskId]));
@@ -317,6 +318,7 @@ export async function withTaskClosureLifecycleLocks<T>(
 		acquiredKeys.map((key) => ({
 			type: "directory" as const,
 			path: join(getRuntimeHomePath(), "task-lifecycle-operation-locks", key),
+			...(options.skipLockWait ? { retries: 0 } : {}),
 		})),
 		async () => {
 			const leases: Array<[string, { active: boolean }]> = acquiredKeys.map((key) => [key, { active: true }]);

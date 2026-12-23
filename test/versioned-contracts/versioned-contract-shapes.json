@@ -39,12 +39,16 @@
 	},
 	"src/core/peer-kanban-instance-access-contract.ts#PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION": {
 		"version": 1,
-		"shapeSha256": "6fbb313855a72c3763eae65b7233b880746d072d8c11856271ee329d86aee8a6",
-		"compatibleChangeReason": "握手仅新增可选 supportsCockpit，旧端忽略，新端遇到缺位不发请求。既有看板入口继续使用原协议。"
+		"shapeSha256": "687fe50ad49efb0e7d2b9564d0fc4ef64e151692edadbef46044303df5322228",
+		"compatibleChangeReason": "握手中的 supportsTaskTopics、supportsTaskEvidenceSearch 和 supportsCockpit 均为可选字段。旧端忽略新增字段，新端仅在协议兼容、对端声明对应能力且授权满足时发起请求。能力缺失时，检索标明未覆盖，驾驶舱提示版本过旧。"
 	},
 	"src/core/peer-task-claim-contract.ts#PEER_TASK_CLAIM_PROTOCOL_VERSION": {
 		"version": 1,
 		"shapeSha256": "51812f3b467d63ec8f8fced8ecd8503373805abb9e3704b18c943285c79235ee"
+	},
+	"src/core/self-reflection-contract.ts#SELF_REFLECTION_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "b627c7deb52f761dd882393db7cc2ea2c5614482d7ae00e7b9870517c55cb331"
 	},
 	"src/core/session-activity.ts#SESSION_SUMMARY_SCHEMA_VERSION": {
 		"version": 1,
@@ -160,8 +164,9 @@
 		"compatibleChangeReason": "原话投影可选标明打开设备，旧投影可省略，原有设备和去重键不变。浏览器追加记录使用独立版本，按原规则从本人证据补读。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
-		"version": 1,
-		"shapeSha256": "896cb3106c77f78e794f54a290a96ceeb3f9c5adb5c743a750b9f0b581ef7c42"
+		"version": 2,
+		"shapeSha256": "eb4fbd5d7d64f4c62ce21800c4e8832d955dfc7ccf674725b0e50ca840cb4b41",
+		"compatibleChangeReason": "第 2 版发布前补充可选的失败收据和逐文件实跑断言摘要。继续读取第 1 版，旧记录不解除同树失败。"
 	},
 	"src/validation-cache/shared-validation-receipt-store.ts#SHARED_VALIDATION_RECEIPT_SCHEMA_VERSION": {
 		"version": 1,

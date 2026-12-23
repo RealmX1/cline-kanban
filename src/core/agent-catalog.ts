@@ -229,7 +229,7 @@ export function getRuntimeAgentCatalogEntry(agentId: RuntimeAgentId): RuntimeAge
 
 // 该 agent 的**默认**通道。注意它不再等同于「某条活会话在用的通道」——omp 可在 TUI 与 ACP
 // 之间随时切换（agentId 不变）。只有「还没有活会话、要预判形态」的场景才该读这个函数
-//（主页侧栏按全局 selectedAgentId 预判、设置页展示默认命令行）；凡手上有 summary 的读点，
+//（设置页展示默认命令行）；凡手上有 summary 的读点，
 // 一律走下面的 resolveRuntimeAgentSessionTransportFromSummary。
 export function getRuntimeAgentSessionTransport(agentId: RuntimeAgentId): RuntimeAgentSessionTransport {
 	// 仅供旧摘要解释历史通道；执行入口必须单独拒绝已退役身份。

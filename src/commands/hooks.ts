@@ -10,21 +10,20 @@ import {
 	type HostedSessionBindingToAgentSessionPtyHost,
 	readHostedSessionBindingToAgentSessionPtyHostFromEnvironment,
 } from "../agent-session-pty-host/runtime-client/hosted-session-cli-client-requests-to-agent-session-pty-host";
-import {
-	MAX_AGENT_NATIVE_PLAN_ENTRIES,
-	type RuntimeAgentNativeConversationSessionIdentity,
-	type RuntimeAgentNativePlanEntry,
-	type RuntimeAgentRaisedToolPermissionPayload,
-	type RuntimeAgentRaisedUserQuestionPayload,
-	type RuntimeAgentRaisedUserQuestionResolvedInAgentTerminalPayload,
-	type RuntimeAgentToolCallExecutionOutcome,
-	type RuntimeHarnessUserPromptProcessingDirective,
-	type RuntimeHookCliProcessResourceUsage,
-	type RuntimeHookEvent,
-	type RuntimeHookIngestRequest,
-	type RuntimeHookIngestResponse,
-	type RuntimeMainAgentConversationContextCompactionTrigger,
-	type RuntimeTaskHookActivity,
+import type {
+	RuntimeAgentNativeConversationSessionIdentity,
+	RuntimeAgentNativePlanEntry,
+	RuntimeAgentRaisedToolPermissionPayload,
+	RuntimeAgentRaisedUserQuestionPayload,
+	RuntimeAgentRaisedUserQuestionResolvedInAgentTerminalPayload,
+	RuntimeAgentToolCallExecutionOutcome,
+	RuntimeHarnessUserPromptProcessingDirective,
+	RuntimeHookCliProcessResourceUsage,
+	RuntimeHookEvent,
+	RuntimeHookIngestRequest,
+	RuntimeHookIngestResponse,
+	RuntimeMainAgentConversationContextCompactionTrigger,
+	RuntimeTaskHookActivity,
 } from "../core/api-contract";
 import { mergeAbortSignals } from "../core/cli-process-guards";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
@@ -33,6 +32,7 @@ import {
 	resolveKimiPrimaryConversationHookEvent,
 } from "../core/kimi-primary-conversation-hook-lifecycle";
 import { buildKanbanRuntimeUrl, getRuntimeFetch } from "../core/runtime-endpoint";
+import { MAX_AGENT_NATIVE_PLAN_ENTRIES } from "../core/task-long-running-progress-contract";
 import { buildWindowsCmdArgsArray, resolveWindowsComSpec, shouldUseWindowsCmdLaunch } from "../core/windows-cmd-launch";
 import {
 	type HookDeliveryFailureKind,
@@ -42,7 +42,7 @@ import {
 	captureNotificationSignal,
 	recordNotificationSignalDecision,
 } from "../notifications/notification-signal-capture";
-import { CLAUDE_INBOX_DELIVERY_ENABLED, observeClaudeInboxFromHook } from "../terminal/claude-inbox-delivery";
+import { CLAUDE_INBOX_DELIVERY_ENABLED, observeClaudeInboxFromHook } from "../terminal/claude-inbox-observation";
 import { parseHookRuntimeContextFromEnv } from "../terminal/hook-runtime-context";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import { resolveToolCallGateHookDenialJson } from "../user-intent-records/tool-call-gate-hook";
@@ -1232,6 +1232,8 @@ async function runCodexHookSubcommand(
 			transcriptPath: readAgentNativeConversationTranscriptPathFromHookPayload(hookPayload),
 		})
 	) {
+		// 临时分支仍受所属任务的决定变更约束。只运行拒绝判据，不写身份、活动、通知和队列。
+		if (await denyToolCallWhenTaskDependsOnChangedDecision(payload, options)) return;
 		process.stdout.write("{}\n");
 		return;
 	}

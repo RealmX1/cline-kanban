@@ -1,6 +1,7 @@
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import { createCodexNativePromptDeliveryJournal } from "../core/codex-native-prompt-delivery-journal";
-import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
+import { isHomeAgentSessionId } from "../core/home-agent-session";
+import { isRetiredRvfAutomaticMessageSource } from "../core/retired-message-delivery-history";
 import {
 	readTaskMessageInjectionLedger,
 	withTaskMessageInjectionLedgerLock,
@@ -31,6 +32,12 @@ export async function reconcileWorkspaceCodexNativePromptDeliveryAcceptances(inp
 		),
 	)) {
 		const operation = record.codex_native_prompt_delivery_operation;
+		if (
+			isHomeAgentSessionId(record.task_id) ||
+			isHomeAgentSessionId(record.attempt_id) ||
+			isHomeAgentSessionId(operation?.conversationSessionId)
+		)
+			continue;
 		if (input.idempotencyKey && record.idempotency_key !== input.idempotencyKey) continue;
 		// 答案由自己的持久退避进度调度，避免通用清扫绕过暂停门禁。
 		if (record.source === "user_decision_answer" && !input.idempotencyKey) continue;

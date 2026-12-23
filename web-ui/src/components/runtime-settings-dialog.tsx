@@ -54,6 +54,7 @@ import { getAgentVisual } from "@/components/agent-visual";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowSession } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationIntelligenceSettingsSection } from "@/components/notification-intelligence-settings";
+import { ProjectReflection } from "@/components/project-reflection";
 import {
 	getRuntimeShortcutIconComponent,
 	getRuntimeShortcutPickerOption,
@@ -2628,6 +2629,7 @@ function RuntimeSettingsDialogForm({
 							: "<project>/.cline/kanban/config.json"}
 						{config?.projectConfigPath ? <ExternalLink size={12} className="inline ml-1.5 align-middle" /> : null}
 					</p>
+					<ProjectReflection workspaceId={workspaceId} />
 					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">
 						<div className="flex items-center justify-between mb-2">
 							<h6

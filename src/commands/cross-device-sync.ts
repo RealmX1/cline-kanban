@@ -68,7 +68,10 @@ import { assessHandback, prepareHandbackRecheck } from "../mainline-test-train/h
 import {
 	assessTaskValidation,
 	prepareTaskValidationRecheck,
+	prepareUnreferencedPublicationCheck,
 	TASK_VALIDATION_CAPABILITY,
+	WORK_VALIDATION_CAPABILITY,
+	workValidationEnabled,
 } from "../mainline-test-train/task-validation-reuse";
 import { listWorkspaceIndexEntries, loadWorkspaceContext } from "../state/workspace-state";
 import { KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
@@ -185,7 +188,11 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					if (options.capabilities)
 						return {
 							localFailureRecheck: true,
-							capabilities: [TASK_VALIDATION_CAPABILITY, ...FAILURE_CAPABILITIES],
+							capabilities: [
+								TASK_VALIDATION_CAPABILITY,
+								...(workValidationEnabled() ? [WORK_VALIDATION_CAPABILITY] : []),
+								...FAILURE_CAPABILITIES,
+							],
 						};
 					const path = await resolveSyncWorktree(options.repo);
 					const { workspaceId, repoPath } = await resolveRuntimeWorkspace(undefined, path);
@@ -223,8 +230,14 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 				},
 			) =>
 				runCrossDeviceSyncCommand(async () => {
-					if (options.taskValidation !== undefined && options.handbackAssessment !== undefined)
-						throw new Error("资格复核与失败处置不得同时使用");
+					if (
+						options.taskValidation !== undefined &&
+						options.handbackAssessment !== undefined &&
+						(!options.taskValidation ||
+							!options.handbackAssessment ||
+							options.taskValidation.split("/")[0] !== options.handbackAssessment.split("/")[0])
+					)
+						throw new Error("任务资格和失败处置必须属于同一次交回操作");
 					if (
 						(options.taskValidation !== undefined || options.handbackAssessment !== undefined) &&
 						(mode !== "publish" ||
@@ -266,6 +279,16 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 					if (mode !== "publish" || !options.validated)
 						throw new Error("仅允许 absorb、prepare、指定候选的 cancel 或带验证和授权的 publish。");
 					const task = await checkPublicationTask(path);
+					const validated = options.validated;
+					const unreferenced = async () => {
+						try {
+							return await prepareUnreferencedPublicationCheck(path, task.taskId, validated);
+						} catch (error) {
+							return () => {
+								throw error;
+							};
+						}
+					};
 					const result = await syncTask(
 						path,
 						{
@@ -275,17 +298,25 @@ export function registerCrossDeviceSyncCommand(program: Command): void {
 							expectedApprovalMode: options.expectedApprovalMode,
 							// 远端已包含目标时只对账，不要求复活原资格。任何实际发布仍须通过复核。
 							handbackRecheck: options.handbackAssessment
-								? await prepareHandbackRecheck(path, task.taskId, options.handbackAssessment).catch(
-										(error: unknown) => (error instanceof Error ? error : new Error("无法核验交回决定")),
-									)
+								? await prepareHandbackRecheck(
+										path,
+										task.taskId,
+										options.handbackAssessment,
+										options.taskValidation,
+									).catch((error: unknown) => (error instanceof Error ? error : new Error("无法核验交回决定")))
 								: undefined,
 							recheckTaskValidation: options.taskValidation
-								? await prepareTaskValidationRecheck(path, task.taskId, options.taskValidation).catch(
-										(error: unknown) => () => {
-											throw error;
-										},
-									)
-								: undefined,
+								? await prepareTaskValidationRecheck(
+										path,
+										task.taskId,
+										options.taskValidation,
+										options.handbackAssessment,
+									).catch((error: unknown) => () => {
+										throw error;
+									})
+								: options.handbackAssessment
+									? undefined
+									: await unreferenced(),
 						},
 						async (scope) => {
 							const { taskId, workspaceId } = task;

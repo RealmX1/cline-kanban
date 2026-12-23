@@ -38,6 +38,7 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 	});
 	let conversation: Record<string, unknown> | null = null;
 	const submissions: Record<string, unknown>[] = [];
+	const searches: Record<string, unknown>[] = [];
 	let answerMode: "candidates" | "empty" | "failure" | "running" = "candidates";
 	const savedImages: Record<string, unknown>[] = [];
 	let rejectNextSubmission = true;
@@ -46,8 +47,44 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 		const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
 		const inputs = JSON.parse(route.request().postData() ?? url.searchParams.get("input") ?? "{}");
 		const responses = procedures.map((procedure, index) => {
-			const input = inputs[String(index)] ?? {};
+			const input = url.searchParams.has("batch") ? (inputs[String(index)] ?? {}) : inputs;
 			let response: unknown = {};
+			if (procedure === "support.searchTaskEvidence") {
+				searches.push(input);
+				response = {
+					scope: "same_repository",
+					coverageStatus: "partial",
+					includeToolOutput: input.includeToolOutput,
+					gaps: ["另一设备离线"],
+					coverage: [
+						{
+							device: "本机",
+							project: "隔离项目",
+							workspaceId: "isolated-project",
+							searched: true,
+							cards: 1,
+							sessions: 2,
+							indexed: 2,
+							gaps: [],
+						},
+					],
+					hits: [
+						{
+							workspaceId: "isolated-project",
+							taskId: "abc12",
+							createdAt: 1,
+							title: "查卡任务",
+							sessionId: "session-1",
+							messageId: "message-1",
+							timestamp: 1,
+							kind: "user_prompt",
+							excerpt: "请按原话回查这段讨论",
+							exact: true,
+							score: 1,
+						},
+					],
+				};
+			}
 			if (procedure === "support.saveAgentPromptImageAttachments") {
 				response = input.images.map((image: Record<string, unknown>) => {
 					const id = "a".repeat(64);
@@ -179,10 +216,41 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 				"import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;",
 		});
 		await page.addScriptTag({ type: "module", url: "/tests/task-lookup-workbench-browser-harness.tsx" });
+		await expect
+			.poll(
+				async () =>
+					errors.length ? errors : page.getByRole("button", { name: "打开 AI 查卡", exact: true }).count(),
+				{ timeout: 15000 },
+			)
+			.toBe(1);
 	};
 	await openHarness();
 	await page.getByRole("button", { name: "打开 AI 查卡", exact: true }).click();
 	const questionInput = page.getByRole("textbox", { name: "查卡问题" });
+	await questionInput.fill("未发送的草稿");
+	await page.getByRole("button", { name: "打开 Search", exact: true }).click();
+	await page.getByRole("textbox", { name: "Search tasks", exact: true }).fill("回查");
+	await page.getByRole("dialog").getByRole("button", { name: "搜会话" }).click();
+	const keyword = page.getByRole("textbox", { name: "会话关键词" });
+	await expect(keyword).toBeFocused();
+	await expect(keyword).toHaveValue("回查");
+	expect(searches).toHaveLength(0);
+	await keyword.press("Enter");
+	const evidence = page.getByRole("region", { name: "跨任务会话检索" });
+	await expect(evidence.getByRole("status")).toContainText("部分覆盖，返回 1 条证据");
+	await expect(evidence).toContainText("另一设备离线");
+	await evidence.getByText("查看出处", { exact: false }).click();
+	await expect(evidence.getByText("会话 session-1")).toBeVisible();
+	await expect(evidence.getByText("记录 message-1")).toBeVisible();
+	expect(searches).toEqual([
+		{ query: "回查", workspaceId: "isolated-project", allProjects: false, includeToolOutput: false, limit: 5 },
+	]);
+	await page.screenshot({ path: test.info().outputPath("task-evidence-desktop.png") });
+	await evidence.getByRole("button", { name: /加入 AI 查卡草稿.*abc12/u }).click();
+	await expect(questionInput).toBeFocused();
+	await expect(questionInput).toHaveValue(/^未发送的草稿[\s\S]*message-1[\s\S]*请按原话回查这段讨论/u);
+	expect(conversation).toBeNull();
+	expect(submissions).toHaveLength(0);
 	await questionInput.fill("需要引用的执行轨迹");
 	await questionInput.press("ControlOrMeta+A");
 	await page.getByRole("button", { name: "Insert block", exact: true }).click();
@@ -261,6 +329,24 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 		"agent_above_workbench_below",
 	);
 	await page.setViewportSize({ width: 390, height: 844 });
+	await page.getByRole("button", { name: "搜会话", exact: true }).click();
+	await expect(keyword).toBeFocused();
+	await keyword.fill("回查");
+	expect(
+		await evidence
+			.getByRole("combobox", { name: "最多返回条数" })
+			.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize)),
+	).toBeGreaterThanOrEqual(16);
+	await evidence.getByRole("checkbox", { name: "包含工具输出" }).check();
+	const searchButton = evidence.getByRole("button", { name: "搜索", exact: true });
+	expect((await searchButton.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+	await searchButton.click();
+	await expect(evidence).toContainText("本项目跨设备全部卡 · 含工具输出");
+	expect(searches.at(-1)?.includeToolOutput).toBe(true);
+	expect(await evidence.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+	await page.screenshot({ path: test.info().outputPath("task-evidence-mobile.png") });
+	await page.getByRole("button", { name: "返回 AI 查卡" }).click();
+	await expect(questionInput).toHaveValue("跨刷新保留的未提交草稿");
 	await page.getByRole("button", { name: "预览候选 查卡任务 abc12" }).first().click();
 	await expect(page.getByText("完整要求：持久多轮查卡。")).toBeVisible();
 	await page.getByRole("button", { name: "查卡对话", exact: true }).click();
@@ -304,10 +390,10 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 		),
 	};
 	await page.getByRole("button", { name: "模拟推流", exact: true }).click();
-	await expect(page.getByText("解释候选任务…", { exact: true })).toBeVisible();
+	await expect(page.getByText("阅读候选会话意图…", { exact: true })).toBeVisible();
 	await page.getByRole("button", { name: "返回任务", exact: true }).click();
 	await page.getByRole("button", { name: "打开 AI 查卡", exact: true }).click();
-	await expect(page.getByText("解释候选任务…", { exact: true })).toBeVisible();
+	await expect(page.getByText("阅读候选会话意图…", { exact: true })).toBeVisible();
 	await page.screenshot({ path: test.info().outputPath("task-lookup-progress-mobile.png") });
 	const currentTurns = conversation?.turns as Record<string, unknown>[];
 	conversation = {
@@ -335,7 +421,7 @@ async function verifyTaskLookupQueryFlows(page: Page, browserOrigin: string, isS
 	};
 	await page.getByRole("button", { name: "模拟重连", exact: true }).click();
 	const latestArticle = page.getByRole("log").locator("article").last();
-	await expect(latestArticle.getByText("停止阶段：解释候选任务 · 原因：execution_timeout")).toBeVisible();
+	await expect(latestArticle.getByText("停止阶段：阅读候选会话意图 · 原因：execution_timeout")).toBeVisible();
 	await latestArticle.getByText("检索记录与诊断", { exact: true }).click();
 	await expect(latestArticle.getByText("收到 Agent 事件：turn.started", { exact: false })).toBeVisible();
 	await page.evaluate(() => {

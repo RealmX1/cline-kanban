@@ -23,7 +23,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 } from "../core/api-contract";
-import { isHomeAgentSessionId } from "../core/home-agent-session";
+import { assertNotHomeAgentSession } from "../core/home-agent-session";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
 import { resolveOmpApprovalModeFlagValue } from "../core/omp-approval-mode-flag";
 import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
@@ -48,6 +48,7 @@ import {
 } from "../prompts/agent-system-prompt-launch";
 import { combineAppendSystemPrompts } from "../prompts/append-system-prompt";
 import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
+import { isReflectionEnabled } from "../self-reflection/store";
 import { resolveValidatedExtractedContextBundleDirectoryPath } from "../state/extracted-context-bundle-path-guard";
 import { getRuntimeHomePath } from "../state/workspace-state";
 import {
@@ -1300,7 +1301,7 @@ function prependTaskSessionGuidanceToPrompt(input: AgentAdapterLaunchInput): str
 	const hasExtractedContextBundle = Boolean(
 		input.taskConversationSessionMetadata?.extractedContextBundleDirectoryPath?.trim(),
 	);
-	if (!guidance || (isHomeAgentSessionId(input.taskId) && !input.systemPromptPlan?.usesCustomGuidance)) {
+	if (!guidance) {
 		return input.prompt;
 	}
 	if (!input.prompt.trim()) {
@@ -1942,7 +1943,11 @@ const codexAdapter: AgentSessionAdapter = {
 		if (hooks) {
 			codexAutomaticCompactionPhaseHooksConfigured = configureCodexHooks(
 				codexArgs,
-				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(resolvedBinary, codexEnvironment),
+				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(
+					resolvedBinary,
+					codexEnvironment,
+					isReflectionEnabled(hooks.workspaceId),
+				),
 			);
 			Object.assign(
 				env,
@@ -3360,6 +3365,7 @@ function doesPreparedAgentLaunchCarryInterWorkUnitRelationNeighborhoodAppendSyst
 }
 
 export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promise<PreparedAgentLaunch> {
+	assertNotHomeAgentSession(input.taskId, input.taskConversationSessionMetadata?.workspaceTaskId);
 	if (input.agentId === "cline") throw new Error(CLINE_AGENT_RETIRED_EXECUTION_ERROR);
 	const preparedPrompt = await prepareTaskPromptWithImages({
 		prompt: input.prompt,

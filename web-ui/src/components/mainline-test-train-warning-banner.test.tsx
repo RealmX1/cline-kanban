@@ -69,7 +69,8 @@ describe("主线列车告警横幅", () => {
 		vi.stubGlobal("innerWidth", width);
 		render([remote("reachable"), local, local]);
 		expect(container.querySelectorAll("summary")).toHaveLength(1);
-		expect(container.querySelector("summary")?.textContent).toContain("交回前全量测试");
+		expect(container.querySelector("summary")?.textContent).toContain("主线列车覆盖待恢复");
+		expect(container.textContent).not.toContain("逐项跑全量");
 		act(() => container.querySelector("summary")?.click());
 		expect(container.querySelector("details")?.open).toBe(true);
 		expect(container.querySelectorAll("li")).toHaveLength(2);

@@ -15,6 +15,7 @@ import {
 	selectActiveOrLatestAntigravityUserQuestionExchange,
 } from "../agent-session-history/antigravity-user-question-transcript-recovery";
 import type { RuntimeAgentRaisedUserDecisionHistoryEntry, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { isHomeAgentSessionId } from "../core/home-agent-session";
 import { resolveSessionFacets } from "../core/session-activity";
 import {
 	isOpenAgentRaisedPendingUserDecision,
@@ -93,7 +94,7 @@ export async function reconcileAntigravityUserQuestionTranscriptForTask(input: {
 	let mutatedLedger = false;
 
 	// 覆盖不足时可以展示已验证的历史，但不能据此创建待答记录或推断旧问题已解决。
-	if (recovered.coverage === "complete" && targetExchange) {
+	if (!isHomeAgentSessionId(input.taskId) && recovered.coverage === "complete" && targetExchange) {
 		for (const exchange of recovered.exchanges) {
 			if (!exchange.resolution) continue;
 			const decisionSourceId = exchange.payload.decisionSourceId;

@@ -93,11 +93,11 @@ export interface AgentConversationChatPanelProps {
 	// 由详情视图递增的「把键盘焦点接过去」请求信号，透传给 composer；key 不变就不重复抢焦。
 	agentEntryKeyboardFocusRequestKey?: number;
 	// Session Map 聊天内锚（蓝图 §C.2）：按 id 查服务端 map 集合的解析器与 chip 点击回调。
-	// 不传则 marker 段不渲 chip（home 侧栏等无 map 集合上下文的面板走这条）。
+	// 不传则 marker 段不渲 chip。
 	resolveConversationAnchor?: ResolveConversationAnchor | null;
 	onConversationAnchorClick?: (anchorId: string) => void;
 	// Exploratory findings（蓝图 §D.2.1）：workspace 级集合（查重提示用）+ 服务端 turn 投影
-	// （锚三元 commit 解析用）。undefined = 无 findings 上下文（home 侧栏等），消息项不出
+	// （锚三元 commit 解析用）。undefined = 无 findings 上下文，消息项不出
 	// 「存为 finding」affordance；PTY 终端会话没有结构化消息项，本面板本就不渲染。
 	exploratoryFindings?: RuntimeExploratoryFindingEntry[] | null;
 	turnProjection?: RuntimeConversationSessionTurnProjectionResponse | null;
@@ -206,7 +206,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 	const turnBoundaryMemoKey = buildTurnBoundaryDerivationMemoKey(messages);
 	const turnNumberByMessageId = useMemo(() => deriveTurnBoundariesFromChatMessages(messages), [turnBoundaryMemoKey]);
 	// 「存为 finding」（蓝图 §D.2.1）：affordance 只出现在有 findings 上下文的宿主
-	// （detail 视图传 exploratoryFindings；home 侧栏不传）。选区在 mousedown 时捕获
+	// （detail 视图传 exploratoryFindings）。选区在 mousedown 时捕获
 	// ——click 时浏览器已把选区坍缩掉；只有选区落在该消息元素内才作预填来源。
 	const canSaveMessageAsFinding = !isReadOnly && Boolean(workspaceId) && exploratoryFindings !== undefined;
 	const [saveFindingDraft, setSaveFindingDraft] = useState<{

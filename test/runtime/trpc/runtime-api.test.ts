@@ -155,7 +155,11 @@ import {
 	getWorkspacePromptLibraryPath,
 	readWorkspacePromptLibrarySnapshot,
 } from "../../../src/state/prompt-library-store";
-import { MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_TASK } from "../../../src/state/queued-task-prompt-delivery-store";
+import {
+	applyQueuedTaskPromptDeliveryMutation,
+	getWorkspaceQueuedTaskPromptDeliveriesPath,
+	MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_TASK,
+} from "../../../src/state/queued-task-prompt-delivery-store";
 import {
 	deferHarnessGeneratedPromptDuringAgentSessionRestoration,
 	listHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration,
@@ -356,6 +360,14 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			runCommand: vi.fn(),
 		});
 		const scope = { workspaceId: "workspace-1", workspacePath: "/isolated" };
+		await expect(
+			api.actOnAutomaticFailureContinuation(scope, {
+				taskId: "__home_agent__:workspace:codex",
+				episodeId: "current",
+				action: "retry_now",
+			}),
+		).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining("旧侧栏 Agent 已退役") });
+		expect(getScopedTerminalManager).not.toHaveBeenCalled();
 		expect(
 			await api.actOnAutomaticFailureContinuation(scope, {
 				taskId: "conversation",
@@ -2183,7 +2195,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				expect(turnCheckpointMocks.captureTaskTurnCheckpoint).not.toHaveBeenCalled();
 			});
 
-			it("侧边栏 home agent 会话不属于任何卡片：盘上 board 怎么变都照常启动、不被停", async () => {
+			it("旧侧栏会话在查询工作树和启动前拒绝", async () => {
 				const homeTaskId = "__home_agent__:workspace-1:codex";
 				simulateHostTaskCardDeletedFromWorkspaceBoardByAnotherClient();
 				const terminalManager = {
@@ -2207,8 +2219,8 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 					{ taskId: homeTaskId, baseRef: "main", prompt: "" },
 				);
 
-				expect(response.ok).toBe(true);
-				expect(response.taskSessionStartRejectionReason).toBeUndefined();
+				expect(response).toMatchObject({ ok: false, error: expect.stringContaining("旧侧栏 Agent 已退役") });
+				expect(terminalManager.startTaskSession).not.toHaveBeenCalled();
 				expect(terminalManager.stopTaskSession).not.toHaveBeenCalled();
 			});
 		});
@@ -2546,7 +2558,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		expect(turnCheckpointMocks.captureTaskTurnCheckpoint).not.toHaveBeenCalled();
 	});
 
-	it("主页 agent 使用工作区根目录且不创建任务工作树", async () => {
+	it("旧侧栏标识和旧自动启动请求不能绕过执行门禁", async () => {
 		const homeTaskId = "__home_agent__:workspace-1:codex";
 		const terminalManager = {
 			startTaskSession: vi.fn(async () => createSummary({ taskId: homeTaskId })),
@@ -2561,27 +2573,50 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			runCommand: vi.fn(),
 		});
 
-		const response = await api.startTaskSession(
-			{
-				workspaceId: "workspace-1",
-				workspacePath: "/tmp/repo",
-			},
-			{
-				taskId: homeTaskId,
-				baseRef: "main",
-				prompt: "",
-			},
-		);
-
-		expect(response.ok).toBe(true);
-		expect(taskWorktreeMocks.resolveTaskCwd).not.toHaveBeenCalled();
-		expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
-			expect.objectContaining({
-				taskId: homeTaskId,
-				cwd: "/tmp/repo",
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		const request = { taskId: "task-1", baseRef: "main", prompt: "" };
+		for (const response of await Promise.all([
+			api.startTaskSession(scope, { ...request, workspaceTaskId: homeTaskId }),
+			api.startTaskSession(scope, {
+				...request,
+				taskSessionStartOriginDeclaredByClient: "home_agent_panel_auto_start",
 			}),
-			expect.any(String),
-		);
+			api.refreshTaskTerminal(scope, { taskId: homeTaskId }),
+			api.startShellSession(scope, { taskId: homeTaskId, baseRef: "main" }),
+			api.sendTaskSessionInput(scope, { taskId: homeTaskId, text: "test", appendNewline: true }),
+			api.stopTaskSession(scope, { taskId: homeTaskId }),
+			api.transitionTaskToReview(scope, { taskId: homeTaskId }),
+			api.continueConnectionRetrySessions(scope, { taskIds: [homeTaskId] }),
+			api.dismissConnectionRetrySessions(scope, { taskIds: [homeTaskId] }),
+			api.unparkTaskAwaitingDispatchedBackgroundWork(scope, { taskId: homeTaskId }),
+			api.stashTerminalInputBoxToPromptLibrary(scope, { taskId: homeTaskId }),
+			api.resumeTaskConversationSession(
+				scope,
+				{
+					taskId: "task-1",
+					taskConversationSessionId: homeTaskId,
+					expectedTaskIncarnationCreatedAtEpochMs: 1,
+					expectedNativeConversationSessionId: "native",
+				},
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+			),
+			api.mutateTaskPromptDeliveryQueue(
+				scope,
+				{
+					mutation: {
+						kind: "enqueue_prompt_for_delivery_after_current_turn",
+						taskId: "task-1",
+						workspaceTaskId: homeTaskId,
+						queueEntryId: "blocked",
+						text: "test",
+					},
+				},
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+			),
+		]))
+			expect(response).toMatchObject({ ok: false, error: expect.stringContaining("旧侧栏 Agent 已退役") });
+		expect(taskWorktreeMocks.resolveTaskCwd).not.toHaveBeenCalled();
+		expect(terminalManager.startTaskSession).not.toHaveBeenCalled();
 		expect(turnCheckpointMocks.captureTaskTurnCheckpoint).not.toHaveBeenCalled();
 	});
 
@@ -5633,6 +5668,26 @@ describe("createRuntimeApi task prompt delivery queue", () => {
 		for (const path of createdWorkspaceDirectoryPaths.splice(0)) {
 			rmSync(path, { recursive: true, force: true });
 		}
+	});
+
+	it("控制已入队的旧侧栏宿主条目返回退役原因，不误报成功", async () => {
+		const scope = createQueueWorkspaceScope();
+		const dispatcher = createDispatcherDouble();
+		const api = createQueueApi(scope, dispatcher);
+		const snapshot = applyQueuedTaskPromptDeliveryMutation(
+			{ entriesByTaskId: {} },
+			{ kind: "enqueue_prompt_for_delivery_after_current_turn", taskId: "child", queueEntryId: "old", text: "test" },
+			Date.now(),
+		);
+		snapshot.entriesByTaskId.child[0].workspaceTaskId = "__home_agent__:workspace:codex";
+		writeFileSync(getWorkspaceQueuedTaskPromptDeliveriesPath(scope.workspaceId), JSON.stringify(snapshot));
+		const response = await api.mutateTaskPromptDeliveryQueue(
+			scope,
+			{ mutation: { kind: "dismiss_settled_queued_prompt_delivery", taskId: "child", queueEntryId: "old" } },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+		);
+		expect(response).toMatchObject({ ok: false, error: expect.stringContaining("旧侧栏 Agent 已退役") });
+		expect(dispatcher.notifyQueueMutated).not.toHaveBeenCalled();
 	});
 
 	it("入队后读得回，且改动之后通知出队引擎（触发源 b：agent 已经闲着时立刻出队）", async () => {

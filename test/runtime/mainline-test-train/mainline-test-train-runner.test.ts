@@ -231,6 +231,47 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 			expect(result.runRecord.stages.map((row) => row.status)).toEqual(Array(5).fill("passed"));
 		}
 	});
+	it("复用早期 Web 子树绿证后，长阶段内出现同一整树的 Web 失败便不能推进水位", async () => {
+		const { fixture, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const env = defaultTrainEnv(fixture);
+		const record = (failed: boolean) =>
+			recordSharedValidationReceipt({
+				env,
+				storeRootDirectory: receiptRoot,
+				repositoryPath: root,
+				commitRef: commit1,
+				subtreeScope: failed ? "full-tree" : "web-ui-subtree",
+				suiteScope: "web:test",
+				argv: ["npm", "run", "web:test:full"],
+				status: failed ? "failed" : "passed",
+				exitCode: failed ? 1 : 0,
+				stdoutContent: failed ? "regressed" : "passed",
+				stderrContent: "",
+				startedAtIso: new Date(Date.now() - 1).toISOString(),
+				concludedAtIso: new Date().toISOString(),
+				producerKind: "mainline-test-train",
+				producerRunId: failed ? "later-failure" : "old-success",
+			});
+		await record(false);
+		const executed: string[] = [];
+		const result = await runMainlineTestTrain({
+			env,
+			repositoryPath: root,
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async ({ stage }) => {
+				executed.push(stage);
+				if (stage === "root-tests") await record(true);
+				return { exitCode: 0, stdout: "ok", stderr: "", durationMs: 1 };
+			},
+		});
+		expect(executed).not.toContain("web:test");
+		expect(result).toMatchObject({ outcome: "aborted", completeCoverage: false, interrupted: true });
+		if (result.outcome !== "aborted") return;
+		expect(result.runRecord.stages.every((stage) => stage.status !== "failed")).toBe(true);
+		expect(result.watermarks.watermarksByPlatform[result.runRecord.platformKey]).toBeUndefined();
+	});
+
 	it("多提交合批推进水位、同提交 0 秒短路、纯后端新提交 0 秒复用 web:test 且失败时不推进水位", async () => {
 		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
 		const env = defaultTrainEnv(fixture);

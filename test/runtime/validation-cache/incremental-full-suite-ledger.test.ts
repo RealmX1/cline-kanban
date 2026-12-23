@@ -1,5 +1,5 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	acquireIncrementalFullSuiteLedgerLock,
@@ -16,6 +16,7 @@ import {
 	readIncrementalFullSuiteLedger,
 	writeIncrementalFullSuiteLedger,
 } from "../../../src/validation-cache/incremental-full-suite-ledger";
+import { classifyValidationInputChange } from "../../../src/validation-cache/validation-input-change";
 import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestWorkspaceFixture,
@@ -131,7 +132,7 @@ describe("incremental-full-suite-ledger", () => {
 			"test/integration/p1.integration.test.ts",
 		]);
 
-		// 3. 全局配置失活（含将失败测试迁入 serial 清单）→ 0 结转 direct-full-tree，但保留上轮失败项快败优先
+		// 3. 无清单原件，不能证明只是名单迁移，重跑全量但保留上轮失败项快败优先
 		const migratedLedger = createSampleLedger({
 			fileRecordsByPath: {
 				...ledger.fileRecordsByPath,
@@ -311,6 +312,158 @@ describe("incremental-full-suite-ledger", () => {
 			"test/integration/p1.integration.test.ts",
 			"test/integration/p2.integration.test.ts",
 		]);
+	});
+
+	function changeInputs(initial: Record<string, string>, consumers: string[] = []) {
+		const fixture = createIsolatedGitTestWorkspaceFixture({ fixtureRootDirectoryNamePrefix: "ledger-inputs-" });
+		activeFixtures.push(fixture);
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo" });
+		const root = repo.repositoryPath;
+		const write = (file: string, source: string) => {
+			mkdirSync(dirname(join(root, file)), { recursive: true });
+			writeFileSync(join(root, file), source);
+		};
+		for (const [file, text] of Object.entries(initial)) write(file, text);
+		const commit = (message: string) =>
+			repo.commitAllRepositoryFilesAtDate({ message, authorAndCommitterIsoDate: "2026-12-10T01:00:00Z" });
+		const previousRevision = commit("base");
+		const ledger = createSampleLedger({ lastCandidateCommitSha: previousRevision, worktreePath: root });
+		for (const file of consumers) ledger.fileRecordsByPath[file] = makeRecord(file, "precommit-safe");
+		const files = { ...allFilesByProject, "precommit-safe": [...allFilesByProject["precommit-safe"], ...consumers] };
+		const plan = (diff: string[], options?: Partial<Parameters<typeof planIncrementalFullSuiteResume>[0]>) =>
+			planIncrementalFullSuiteResume({
+				previousLedger: ledger,
+				currentEnvironmentKeySha256: ledger.environmentKeySha256,
+				currentWorktreePath: root,
+				currentAllTestFilesByProject: files,
+				diffFilesSinceLastRound: diff,
+				reverseDependenciesByTarget: new Map(),
+				affectedIntegrationSelector: () => [],
+				...options,
+			});
+		const classify = (path: string, currentRevision?: string) =>
+			classifyValidationInputChange({ repositoryRootPath: root, previousRevision, currentRevision, path });
+		return { classify, commit, ledger, plan, write };
+	}
+
+	it("纯串行成员增减只补新文件、迁组项和消费者，失败项迁组后仍先跑", () => {
+		const path = "test/runtime-integration-serial-files.ts";
+		const [first, second] = allFilesByProject["runtime-integration-parallel"];
+		const [packaged] = allFilesByProject["runtime-integration-serial"];
+		const added = "test/integration/new.integration.test.ts";
+		const source = (files: string[]) =>
+			`export const DIST_TRIGGERED_RUNTIME_TEST = "${packaged}";
+			export const RUNTIME_INTEGRATION_SERIAL_FILES: readonly string[] = [
+				DIST_TRIGGERED_RUNTIME_TEST, ${files.map((f) => JSON.stringify(f)).join(", ")}
+			];`;
+		const { classify, commit, ledger, plan, write } = changeInputs({ [path]: source([]) });
+		write(path, source([first, added]));
+		const current = commit("move and add");
+		const options = {
+			currentAllTestFilesByProject: {
+				...allFilesByProject,
+				"runtime-integration-parallel": [second],
+				"runtime-integration-serial": [first, added, packaged],
+			},
+			reverseDependenciesByTarget: new Map([[path, ["test/runtime/a.test.ts"]]]),
+		};
+		const result = plan([path, added], options);
+		expect(result.coverageMode).toBe("incremental-composite");
+		expect(result.remainingFilesToRunByProject["runtime-integration-serial"]).toEqual([added, first]);
+		expect(result.priorityFailedFilesByProject["runtime-integration-serial"]).toEqual([packaged]);
+		expect(result.carriedOverPassedFiles).toEqual(["test/runtime/b.test.ts", "test/runtime/c.test.ts", second]);
+		ledger.fileRecordsByPath[first].status = "failed";
+		expect(plan([path], options).priorityFailedFilesByProject["runtime-integration-serial"]).toEqual([
+			first,
+			packaged,
+		]);
+		expect(plan([path], { fullProjectInvalidationGlobs: [path] }).mode).toBe("full-invalidated-by-config");
+		expect(plan([path, "vitest.config.ts"]).mode).toBe("full-invalidated-by-config");
+		ledger.lastCandidateDirtyFileHashesByPath[path] = "FILE:unknown:-";
+		expect(plan([path]).mode).toBe("full-invalidated-by-config");
+		for (const text of [
+			source([first]).replace(packaged, "test/other.integration.test.ts"),
+			source([first]).replace("DIST_TRIGGERED_RUNTIME_TEST,", ""),
+			source([first]).replace("DIST_TRIGGERED_RUNTIME_TEST,", "...dynamicFiles,"),
+			source(["test/../outside.integration.test.ts"]),
+			source([first, first]),
+			`${source([first])}\nexport const mode = 2;`,
+			source([first]).replace("];", ""),
+		]) {
+			write(path, text);
+			expect(classify(path).kind).toBe("conservative");
+		}
+		expect(classify(path, current)).toEqual({ kind: "serial_membership", changedTests: [added, first] });
+		expect(classify(path, "a".repeat(40)).kind).toBe("conservative");
+	});
+
+	it("映射字面量重算新增覆盖，保留原有较宽规则已覆盖项，选择器逻辑变化重置", () => {
+		const path = "test/affected-integration-test-mapping.ts";
+		const [first, second] = allFilesByProject["runtime-integration-parallel"];
+		const mapping = (prefix: string, pattern: string) =>
+			`export const DOMAIN_INTEGRATION_TEST_RULES = [
+				{ sourcePrefixes: ["${prefix}"], integrationTestGlobs: ["${pattern}"] },
+			];`;
+		const { plan, write } = changeInputs({ [path]: mapping("src/auth/", first) });
+		write(path, mapping("src/auth/sub/", "test/integration/*.integration.test.ts"));
+		expect(plan([path]).remainingFilesToRunByProject["runtime-integration-parallel"]).toEqual([second]);
+		write(path, mapping("src/", "test/integration/*.integration.test.ts"));
+		expect(plan([path]).remainingFilesToRunByProject["runtime-integration-parallel"]).toEqual([first, second]);
+		write(path, `${mapping("src/", second)}\nexport function select() { return []; }`);
+		expect(plan([path]).mode).toBe("full-invalidated-by-config");
+		write(path, "export const DOMAIN_INTEGRATION_TEST_RULES = [...computeRules()];");
+		expect(plan([path]).mode).toBe("full-invalidated-by-config");
+	});
+
+	it("格式规则、性能报告和排队参数只影响消费者，隔离容量和证据报告未获豁免", () => {
+		const gate = "test/utilities/host-test-resource-concurrency-gate.ts";
+		const metrics = "scripts/train-vitest-reporter.ts";
+		const lintTest = "test/output-mode/run-check-biome.test.ts";
+		const metricsTest = "test/runtime/mainline-test-train/stage-performance.test.ts";
+		const initial = "const DEFAULT_WAIT_NOTICE_DELAY_MS = 200; const DEFAULT_POOL_LIMITS = { light: 1 };";
+		const { classify, plan, write } = changeInputs({ [gate]: initial, "biome.json": "{}" }, [lintTest, metricsTest]);
+		write(gate, initial.replace("200", "400"));
+		write("biome.json", '{"formatter": {}}');
+		const result = plan([gate, "biome.json", metrics], {
+			reverseDependenciesByTarget: new Map([[gate, ["test/runtime/a.test.ts"]]]),
+		});
+		expect(result.remainingFilesToRunByProject["precommit-safe"]).toEqual([
+			lintTest,
+			"test/runtime/a.test.ts",
+			metricsTest,
+		]);
+		expect(result.totalFilesToExecute).toBe(4);
+		expect(classify(metrics).kind).toBe("report_only");
+		expect(classify("test/output-mode/handback-evidence-reporter.ts").kind).toBe("conservative");
+		write(gate, initial.replace("light: 1", "light: 2"));
+		expect(plan([gate]).mode).toBe("full-invalidated-by-config");
+		write(gate, initial.replace("200", "computeDelay()"));
+		expect(plan([gate]).mode).toBe("full-invalidated-by-config");
+	});
+
+	it("CLI 与构建入口覆盖所有集成，夹具、契约快照和纯类型变动精确命中守卫，未知仍重跑", () => {
+		const type = "src/core/task-chat-delivery-write-validation.ts";
+		const guard = "test/versioned-contracts/versioned-contract-shapes.test.ts";
+		const host = "test/runtime/chief-of-staff/host.test.ts";
+		const runner = "test/runtime/mainline-test-train/mainline-test-train-runner.test.ts";
+		const { plan, write } = changeInputs({ [type]: "export type Phase = string;" }, [guard, host, runner]);
+		write(type, "export type Phase = string | null;");
+		expect(plan([type]).remainingFilesToRunByProject["precommit-safe"]).toEqual([guard]);
+		const result = plan([
+			type,
+			"src/cli.ts",
+			"scripts/build.mjs",
+			"test/runtime/chief-of-staff/model-worker.fixture.ts",
+			"test/versioned-contracts/versioned-contract-shapes.json",
+		]);
+		expect(result.remainingFilesToRunByProject["precommit-safe"]).toEqual([host, runner, guard]);
+		expect(result.remainingFilesToRunByProject["runtime-integration-parallel"]).toEqual(
+			allFilesByProject["runtime-integration-parallel"],
+		);
+		expect(result.carriedOverPassedFiles).toEqual(allFilesByProject["precommit-safe"]);
+		expect(plan([type, "scripts/unknown.ts"]).carriedOverPassedFiles).toEqual([]);
+		write(type, "export const audit = true;");
+		expect(plan([type]).carriedOverPassedFiles).toEqual([]);
 	});
 
 	it("隔离 Git 快照、Vitest JSON（含 macOS 软链路径）解析、账本读写与 SQLite 内核互斥锁", async () => {

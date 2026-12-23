@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 
 import ts from "typescript";
 
+import { publicMainRef } from "../src/cross-device-sync/public-first";
+import { type AffectedCommand, beginDevelopmentValidation } from "../src/mainline-test-train/development-validation";
 import { EXPLICIT_NON_IMPORT_ROOT_TEST_RULES } from "../src/validation-cache/non-import-root-test-dependencies";
 import {
 	DEFAULT_MAX_AFFECTED_INTEGRATION_FILES,
@@ -64,6 +66,7 @@ export interface SkippedIntegrationTestFileEntry {
 export interface ChangedFilesResolutionResult {
 	changedFiles: string[];
 	degraded: boolean;
+	mergeBaseCommit: string | null;
 }
 
 export interface BiomeCheckPlan {
@@ -1795,7 +1798,9 @@ export function resolveChangedFilesInWorktreeWithStatus(
 	let mergeBaseCommit: string | null = null;
 	let degraded = false;
 	if (explicitBaseRef) {
-		const lines = runGitLines(repositoryRootPath, ["merge-base", explicitBaseRef, "HEAD"], { required: true });
+		const lines = runGitLines(repositoryRootPath, ["--no-replace-objects", "merge-base", explicitBaseRef, "HEAD"], {
+			required: true,
+		});
 		mergeBaseCommit = lines[0] ?? null;
 		if (!mergeBaseCommit) {
 			throw new Error(`无法计算与指定基准 ${explicitBaseRef} 的 merge-base。`);
@@ -1837,11 +1842,19 @@ export function resolveChangedFilesInWorktreeWithStatus(
 	return {
 		changedFiles: [...changedSet].sort(),
 		degraded,
+		mergeBaseCommit,
 	};
 }
 
 export function resolveChangedFilesInWorktree(repositoryRootPath: string, explicitBaseRef: string | null): string[] {
 	return resolveChangedFilesInWorktreeWithStatus(repositoryRootPath, explicitBaseRef).changedFiles;
+}
+
+// 开发核验只读已绑定的缓存，不联网或推动本机 main。显式 --base 仍由调用者固定。
+export async function resolveCheckTaskChanges(root: string, explicitBase: string | null) {
+	const ref = explicitBase ? null : await publicMainRef(root);
+	const cached = ref && runGitLines(root, ["--no-replace-objects", "rev-parse", "--verify", `${ref}^{commit}`])[0];
+	return resolveChangedFilesInWorktreeWithStatus(root, explicitBase ?? cached ?? null);
 }
 
 interface StepResult {
@@ -1856,24 +1869,32 @@ const SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
 	SIGTERM: 143,
 };
 
-function runSubprocess(options: {
-	command: string;
-	args: readonly string[];
-	cwd: string;
-	env?: NodeJS.ProcessEnv;
-}): Promise<number> {
+function launchCheck(
+	options: AffectedCommand,
+	output?: (chunk: Buffer) => void,
+): Promise<{
+	exitCode: number;
+	signal: NodeJS.Signals | null;
+	notStarted?: "tool_unavailable";
+	forwarded?: "SIGINT" | "SIGTERM";
+}> {
 	return new Promise((resolvePromise, rejectPromise) => {
 		const child = spawn(options.command, [...options.args], {
 			cwd: options.cwd,
 			env: options.env ?? process.env,
-			stdio: "inherit",
+			stdio: output ? ["inherit", "pipe", "pipe"] : "inherit",
 			shell: process.platform === "win32" && options.command.toLowerCase().endsWith(".cmd"),
 		});
+		if (output) {
+			child.stdout?.on("data", output).pipe(process.stdout, { end: false });
+			child.stderr?.on("data", output).pipe(process.stderr, { end: false });
+		}
 		const signalHandlers = new Map<NodeJS.Signals, () => void>();
+		let forwarded: "SIGINT" | "SIGTERM" | undefined;
 		for (const signal of ["SIGINT", "SIGTERM"] as const) {
 			const handler = () => {
 				if (child.exitCode === null && child.signalCode === null) {
-					child.kill(signal);
+					if (child.kill(signal)) forwarded = signal;
 				}
 			};
 			signalHandlers.set(signal, handler);
@@ -1886,11 +1907,20 @@ function runSubprocess(options: {
 		};
 		child.once("error", (error) => {
 			cleanupHandlers();
+			if (
+				!child.pid &&
+				"code" in error &&
+				(error.code === "EACCES" || error.code === "ENOENT" || error.code === "ENOEXEC")
+			) {
+				process.stderr.write(`${error.message}\n`);
+				resolvePromise({ exitCode: 1, signal: null, notStarted: "tool_unavailable" });
+				return;
+			}
 			rejectPromise(error);
 		});
 		child.once("close", (code, signal) => {
 			cleanupHandlers();
-			resolvePromise(code ?? (signal ? (SIGNAL_EXIT_CODES[signal] ?? 1) : 1));
+			resolvePromise({ exitCode: code ?? (signal ? (SIGNAL_EXIT_CODES[signal] ?? 1) : 1), signal, forwarded });
 		});
 	});
 }
@@ -1958,6 +1988,8 @@ export function planChangedFiles(
 	repositoryRootPath: string,
 	changedFiles: readonly string[],
 	maxPrecommitFiles: number | null = null,
+	/** 列车影子选测还要遍历集成测试的反向依赖，共用一次构图。 */
+	precomputedRootIndex?: RootReverseImportIndex,
 ) {
 	const webUiTsconfigPath = join(repositoryRootPath, "web-ui", "tsconfig.json");
 	const webUiSharedRuntimeDependencyGraph = existsSync(webUiTsconfigPath)
@@ -1982,7 +2014,9 @@ export function planChangedFiles(
 					(file.startsWith("test/") && !file.endsWith(".integration.test.ts"))) &&
 				/\.(?:[cm]?[jt]sx?|mjs|cjs|json)$/u.test(file),
 		);
-	const rootReverseImportIndex = needsRootReverseGraph ? buildRootReverseImportIndex(repositoryRootPath) : undefined;
+	const rootReverseImportIndex = needsRootReverseGraph
+		? (precomputedRootIndex ?? buildRootReverseImportIndex(repositoryRootPath))
+		: undefined;
 
 	// 仅对本次改动可能命中的串行集成测试做 fail-closed 静态跳过分析，在计划阶段即可排在可执行测试之后且对 --json-plan 可见。
 	const candidateIntegrationSelection = selectAffectedIntegrationTests({
@@ -2021,7 +2055,9 @@ export function planChangedFiles(
 async function main(): Promise<void> {
 	const cli = parseCliOptions(process.argv.slice(2));
 	const repositoryRootPath = resolveRepositoryRootDirectory();
-	const changedFilesResolution = resolveChangedFilesInWorktreeWithStatus(repositoryRootPath, cli.baseRef);
+	const observation =
+		cli.mode === "check" && !cli.jsonPlanOnly ? beginDevelopmentValidation(repositoryRootPath) : undefined;
+	const changedFilesResolution = await resolveCheckTaskChanges(repositoryRootPath, cli.baseRef);
 	const plan = planChangedFiles(repositoryRootPath, changedFilesResolution.changedFiles, cli.maxPrecommitFiles);
 	if (cli.jsonPlanOnly) {
 		if (changedFilesResolution.degraded) throw new Error("Git 影响范围不完整，无法生成交回计划");
@@ -2030,6 +2066,8 @@ async function main(): Promise<void> {
 	}
 
 	const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+	const runSubprocess = async (options: AffectedCommand) =>
+		observation ? observation.run(options, launchCheck) : (await launchCheck(options)).exitCode;
 	const canaryScript = join(
 		repositoryRootPath,
 		"test",
@@ -2389,6 +2427,8 @@ async function main(): Promise<void> {
 	}
 
 	process.exitCode = allPassed ? 0 : 1;
+	const interrupted = await observation?.finish(changedFilesResolution, plan, stepResults, process.exitCode);
+	if (interrupted) process.exitCode = interrupted;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

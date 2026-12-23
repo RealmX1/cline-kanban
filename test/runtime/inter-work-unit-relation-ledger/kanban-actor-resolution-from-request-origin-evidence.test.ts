@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-
-import { createHomeAgentSessionId } from "../../../src/core/home-agent-session";
+import { HOME_AGENT_SESSION_PREFIX } from "../../../src/core/home-agent-session";
 import {
 	collectKanbanCliInvocationEnvironmentActorClaims,
 	decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
@@ -13,6 +12,7 @@ import {
 	type KanbanRequestOriginActorEvidence,
 	resolveKanbanActorFromRequestOriginEvidence,
 } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { applyKanbanCliTaskBoardMutation } from "../../../src/trpc/kanban-cli-task-board-mutation-api";
 
 // 行动者解析（dd2db §R3 Y-EVENT-7）的纯单测：请求头按 CLI 真实路径编码 → runtime 解码 → 解析。
 // lookups 用内存桩，不碰 workspace 索引与 board.json。
@@ -175,8 +175,36 @@ describe("resolveKanbanActorFromRequestOriginEvidence", () => {
 		expect(lookups.findKanbanBoardCardIncarnationForActorResolution).not.toHaveBeenCalled();
 	});
 
+	it("旧身份仍可归类，但在建卡分配任务号前拒绝", async () => {
+		const lookups = createLookupsWithActingCardOnBoard();
+		const broadcast = vi.fn();
+		await expect(
+			applyKanbanCliTaskBoardMutation(
+				{
+					broadcastRuntimeWorkspaceStateUpdated: broadcast,
+					broadcastRuntimeProjectsUpdated: broadcast,
+					kanbanActorResolutionLookups: lookups,
+				},
+				{ workspaceId: ACTING_WORKSPACE_ID, workspacePath: ACTING_WORKSPACE_REPOSITORY_PATH },
+				{
+					kanbanCliTaskBoardMutationKind: "create_backlog_task_card",
+					backlogTaskCardFieldValuesResolvedByKanbanCli: {
+						prompt: "test",
+						baseRef: "main",
+						startInPlanMode: false,
+						taskAgentPermissionMode: "ask_for_every_tool_use",
+						workspaceDefaultAgentIdForNewTasks: "codex",
+						ompAgentSessionTransportForNewTasks: "pty_terminal",
+					},
+				},
+				createEvidenceFromCliInvocationEnvironment({ KANBAN_TASK_ID: "__home_agent__:acting-workspace:codex" }),
+			),
+		).rejects.toThrow("旧侧栏 Agent 已退役");
+		expect(broadcast).not.toHaveBeenCalled();
+	});
+
 	it("侧边栏 home agent 会话：解析为「不是工作单元」的侧边栏行动者，不去看板上找卡", async () => {
-		const homeSidebarAgentSessionId = createHomeAgentSessionId(ACTING_WORKSPACE_ID, "claude");
+		const homeSidebarAgentSessionId = `${HOME_AGENT_SESSION_PREFIX + ACTING_WORKSPACE_ID}:claude`;
 		const lookups = createLookupsWithActingCardOnBoard();
 		const resolved = await resolveKanbanActorFromRequestOriginEvidence(
 			createEvidenceFromCliInvocationEnvironment({
