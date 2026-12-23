@@ -22,6 +22,26 @@ export const DEFAULT_INSTANCE_TOTAL_QUOTA_BYTES = 4 * 1024 * 1024 * 1024; // 4 G
 export const DEFAULT_TRANSFER_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
 export const DEFAULT_STALE_STAGING_TTL_MS = 60 * 60 * 1000; // 1 hour
 
+export const DEFAULT_FILE_EXCHANGE_LIMITS = {
+	maxTransferBytes: DEFAULT_MAX_TRANSFER_BYTES,
+	maxExtractedBytes: DEFAULT_MAX_EXTRACTED_BYTES,
+	maxFilesPerTransfer: DEFAULT_MAX_FILES_PER_TRANSFER,
+	taskInboxQuotaBytes: DEFAULT_TASK_INBOX_QUOTA_BYTES,
+	taskOutboxQuotaBytes: DEFAULT_TASK_OUTBOX_QUOTA_BYTES,
+	workspaceInboxQuotaBytes: DEFAULT_WORKSPACE_INBOX_QUOTA_BYTES,
+	instanceTotalQuotaBytes: DEFAULT_INSTANCE_TOTAL_QUOTA_BYTES,
+	transferTtlMs: DEFAULT_TRANSFER_TTL_MS,
+	staleStagingTtlMs: DEFAULT_STALE_STAGING_TTL_MS,
+} as const;
+
+export const FILE_EXCHANGE_PAYLOAD_FORMATS = ["single_file", "kpa_archive"] as const;
+export const fileExchangePayloadFormatSchema = z.enum(FILE_EXCHANGE_PAYLOAD_FORMATS);
+export type FileExchangePayloadFormat = z.infer<typeof fileExchangePayloadFormatSchema>;
+
+export const FILE_EXCHANGE_SENDER_ACTOR_KINDS = ["cli", "agent", "web_ui", "unknown"] as const;
+export const fileExchangeSenderActorKindSchema = z.enum(FILE_EXCHANGE_SENDER_ACTOR_KINDS);
+export type FileExchangeSenderActorKind = z.infer<typeof fileExchangeSenderActorKindSchema>;
+
 export const FILE_EXCHANGE_TARGET_KINDS = ["task_inbox", "workspace_inbox"] as const;
 export const fileExchangeTargetKindSchema = z.enum(FILE_EXCHANGE_TARGET_KINDS);
 export type FileExchangeTargetKind = z.infer<typeof fileExchangeTargetKindSchema>;
@@ -63,6 +83,7 @@ export const fileExchangeSourceAttributionSchema = z.object({
 	originKind: z.enum(["local_task", "local_cli", "local_web_ui", "peer_instance", "unknown"]),
 	instanceId: z.string().min(1).max(64).nullable(),
 	instanceDisplayName: z.string().min(1).max(120).nullable(),
+	peerGrantId: z.string().min(1).max(128).nullable().optional(),
 	workspaceId: z.string().min(1).max(256).nullable(),
 	taskId: z.string().min(1).max(128).nullable(),
 	actorKind: z.string().min(1).max(120).nullable(),
@@ -247,3 +268,164 @@ export const fileExchangeWorkspaceInboxSettingsResponseSchema = z.object({
 export type FileExchangeWorkspaceInboxSettingsResponse = z.infer<
 	typeof fileExchangeWorkspaceInboxSettingsResponseSchema
 >;
+
+// ── Slice 2：跨实例 HTTP 二进制流协议常量与契约 ─────────────────────────────────────
+
+export const PEER_FILE_EXCHANGE_INBOUND_PATH = "/api/peer-file-exchange/inbound" as const;
+export const PEER_FILE_EXCHANGE_OUTBOX_STREAM_PATH_PREFIX = "/api/peer-file-exchange/outbox/" as const;
+export const PEER_FILE_EXCHANGE_ENTRY_FILE_PATH = "/api/peer-file-exchange/entry-file" as const;
+
+export const PEER_FILE_EXCHANGE_META_HEADER = "x-kanban-file-exchange-meta" as const;
+export const PEER_FILE_EXCHANGE_FORMAT_HEADER = "x-kanban-file-exchange-format" as const;
+export const PEER_FILE_EXCHANGE_SHA256_HEADER = "x-kanban-file-exchange-sha256" as const;
+export const PEER_FILE_EXCHANGE_MANIFEST_HEADER = "x-kanban-file-exchange-manifest" as const;
+
+export const PEER_FILE_EXCHANGE_MAX_META_HEADER_BYTES = 16 * 1024;
+
+export const peerFileExchangeInboundMetadataHeaderSchema = z
+	.object({
+		version: z.literal(FILE_EXCHANGE_PROTOCOL_VERSION),
+		targetKind: fileExchangeTargetKindSchema,
+		targetTaskId: z.string().min(1).max(128).optional(),
+		expectedTargetTaskIncarnationCreatedAtEpochMs: z.number().int().positive().optional(),
+		idempotencyKey: z.string().min(1).max(200),
+		format: fileExchangePayloadFormatSchema,
+		singleFileRelativePath: z.string().min(1).max(512).optional(),
+		payloadSha256: z.string().regex(/^[0-9a-f]{64}$/u),
+		payloadBytes: z.number().int().nonnegative(),
+		label: z.string().max(160).optional(),
+		note: z.string().max(1000).optional(),
+		skippedEntries: z.array(fileExchangeSkippedEntrySchema).max(200).optional(),
+		senderTaskId: z.string().min(1).max(128).optional(),
+		senderWorkspaceId: z.string().min(1).max(256).optional(),
+		senderActorKind: fileExchangeSenderActorKindSchema.default("cli"),
+		pinned: z.boolean().optional(),
+	})
+	.superRefine((value, ctx) => {
+		if (value.targetKind === "task_inbox" && !value.targetTaskId) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["targetTaskId"],
+				message: "投递到 task_inbox 时必须提供 targetTaskId。",
+			});
+		}
+		if (value.format === "single_file" && !value.singleFileRelativePath) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["singleFileRelativePath"],
+				message: "single_file 格式必须提供 singleFileRelativePath。",
+			});
+		}
+	});
+export type PeerFileExchangeInboundMetadataHeader = z.infer<typeof peerFileExchangeInboundMetadataHeaderSchema>;
+
+export const peerFileExchangeInboundHttpResponseSchema = z.object({
+	ok: z.literal(true),
+	deduplicated: z.boolean(),
+	manifest: fileExchangeInboxManifestSchema,
+});
+export type PeerFileExchangeInboundHttpResponse = z.infer<typeof peerFileExchangeInboundHttpResponseSchema>;
+
+export const fileExchangeListTaskOutboxRequestSchema = z.object({
+	taskId: z.string().min(1),
+});
+export type FileExchangeListTaskOutboxRequest = z.infer<typeof fileExchangeListTaskOutboxRequestSchema>;
+
+export const fileExchangeListTaskOutboxResponseSchema = z.object({
+	ok: z.literal(true),
+	workspaceId: z.string().min(1),
+	taskId: z.string().min(1),
+	taskOutbox: z.array(fileExchangeOutboxManifestSchema),
+});
+export type FileExchangeListTaskOutboxResponse = z.infer<typeof fileExchangeListTaskOutboxResponseSchema>;
+
+export const fileExchangeGetInboundTransferStatusRequestSchema = z.object({
+	idempotencyKey: z.string().min(1).max(200),
+	targetKind: fileExchangeTargetKindSchema.optional(),
+	targetTaskId: z.string().min(1).optional(),
+});
+export type FileExchangeGetInboundTransferStatusRequest = z.infer<
+	typeof fileExchangeGetInboundTransferStatusRequestSchema
+>;
+
+export const fileExchangeGetInboundTransferStatusResponseSchema = z.object({
+	ok: z.literal(true),
+	found: z.boolean(),
+	manifest: fileExchangeInboxManifestSchema.nullable(),
+});
+export type FileExchangeGetInboundTransferStatusResponse = z.infer<
+	typeof fileExchangeGetInboundTransferStatusResponseSchema
+>;
+
+export const fileExchangeSendToPeerRequestSchema = z
+	.object({
+		sourceTaskId: z.string().min(1).optional(),
+		sourcePaths: z.array(z.string().min(1)).min(1),
+		targetInstance: z.string().min(1),
+		targetWorkspaceId: z.string().min(1),
+		targetKind: fileExchangeTargetKindSchema.default("task_inbox"),
+		targetTaskId: z.string().min(1).optional(),
+		expectedTargetTaskIncarnationCreatedAtEpochMs: z.number().int().positive().optional(),
+		label: z.string().max(160).optional(),
+		note: z.string().max(1000).optional(),
+		idempotencyKey: z.string().min(1).max(200).optional(),
+		strictNoSkip: z.boolean().optional(),
+		pinned: z.boolean().optional(),
+		notify: z.boolean().optional(),
+	})
+	.superRefine((value, ctx) => {
+		if (value.targetKind === "task_inbox" && !value.targetTaskId) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["targetTaskId"],
+				message: "发送到远端 task_inbox 时必须提供 targetTaskId。",
+			});
+		}
+	});
+export type FileExchangeSendToPeerRequest = z.infer<typeof fileExchangeSendToPeerRequestSchema>;
+
+export const fileExchangeSendToPeerResponseSchema = z.object({
+	ok: z.literal(true),
+	deduplicated: z.boolean(),
+	targetInstanceId: z.string().min(1),
+	targetInstanceDisplayName: z.string().min(1),
+	manifest: fileExchangeInboxManifestSchema,
+	skippedEntries: z.array(fileExchangeSkippedEntrySchema),
+	notified: z.boolean().optional(),
+	notificationError: z.string().nullable().optional(),
+});
+export type FileExchangeSendToPeerResponse = z.infer<typeof fileExchangeSendToPeerResponseSchema>;
+
+export const fileExchangePullFromPeerRequestSchema = z
+	.object({
+		sourceInstance: z.string().min(1),
+		sourceWorkspaceId: z.string().min(1),
+		sourceTaskId: z.string().min(1),
+		packageId: fileExchangeIdSchema,
+		targetKind: fileExchangeTargetKindSchema.default("task_inbox"),
+		targetTaskId: z.string().min(1).optional(),
+		expectedTargetTaskIncarnationCreatedAtEpochMs: z.number().int().positive().optional(),
+		idempotencyKey: z.string().min(1).max(200).optional(),
+		note: z.string().max(1000).optional(),
+		pinned: z.boolean().optional(),
+	})
+	.superRefine((value, ctx) => {
+		if (value.targetKind === "task_inbox" && !value.targetTaskId) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["targetTaskId"],
+				message: "拉取到本机 task_inbox 时必须提供 targetTaskId。",
+			});
+		}
+	});
+export type FileExchangePullFromPeerRequest = z.infer<typeof fileExchangePullFromPeerRequestSchema>;
+
+export const fileExchangePullFromPeerResponseSchema = z.object({
+	ok: z.literal(true),
+	deduplicated: z.boolean(),
+	sourceInstanceId: z.string().min(1),
+	sourceInstanceDisplayName: z.string().min(1),
+	resumedByteRanges: z.number().int().nonnegative(),
+	manifest: fileExchangeInboxManifestSchema,
+});
+export type FileExchangePullFromPeerResponse = z.infer<typeof fileExchangePullFromPeerResponseSchema>;

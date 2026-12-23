@@ -74,6 +74,7 @@ function createFakeLocalAdapter(
 			settings: {
 				acceptsNewTasksFromPeerInstances: true,
 				releasesTasksToPeerInstances: true,
+				acceptsPeerFileTransfers: false,
 				ingressListener: { host: "100.64.0.10", port: 3612 },
 			},
 			peerProtocolVersion: 1,
@@ -164,6 +165,7 @@ function createFakeLocalAdapter(
 				grantedPermissionLevel: resolvedLevel,
 				acceptsNewTasksFromPeerInstances: state.peerCheckSettingsByPeerId.kimqcvgglqm5?.acceptsNewTasks ?? false,
 				releasesTasksToPeerInstances: state.peerCheckSettingsByPeerId.kimqcvgglqm5?.releasesTasks ?? false,
+				acceptsPeerFileTransfers: false,
 			},
 		};
 	});
@@ -212,6 +214,7 @@ function createFakeLocalAdapter(
 						grantedPermissionLevel: mode,
 						acceptsNewTasksFromPeerInstances: settings.acceptsNewTasks,
 						releasesTasksToPeerInstances: settings.releasesTasks,
+						acceptsPeerFileTransfers: false,
 					},
 				},
 			};

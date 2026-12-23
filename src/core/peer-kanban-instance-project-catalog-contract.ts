@@ -34,6 +34,7 @@ export const peerKanbanInstanceOwningAdvertisedAccessSchema = z.object({
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 	acceptsNewTasksFromPeerInstances: z.boolean(),
 	releasesTasksToPeerInstances: z.boolean().default(false),
+	acceptsPeerFileTransfers: z.boolean().default(false),
 	peerProtocolVersionCompatible: z.boolean().default(true),
 	supportsTaskVisualizationRead: z.boolean().optional(),
 	supportsTaskEvidenceSearch: z.boolean().optional(),
