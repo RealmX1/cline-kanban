@@ -83,6 +83,7 @@ export const saveKanbanModelProviderProfileRequestSchema = z
 export const saveKanbanModelProviderProfileResponseSchema = z.object({
 	ok: z.literal(true),
 	provider: kanbanModelProviderProfileStatusSchema,
+	sharedRoute: auxiliaryAiRouteSchema.optional(),
 });
 export type SaveKanbanModelProviderProfileResponse = z.infer<typeof saveKanbanModelProviderProfileResponseSchema>;
 // 探活只接受已保存档案 ID（与可选模型），不接受裸 key 或 URL，防止被用作任意地址的请求代理。

@@ -11,9 +11,11 @@
 
 ## 配置和协议
 
-设置页「AI 与播报」先添加 Provider 档案，再选择共享首选和备用；每个用途可继承或独立选择 Provider、模型与推理强度。档案提供端点和凭据来源，模型绑定可沿用档案默认值。支持 DeepSeek、MiniMax、OpenAI、Anthropic、Google Gemini、OpenRouter 的 SDK 预设和自定义 OpenAI 兼容端点。模型候选来自随代码发布的 Models.dev 快照，更新命令为 `node scripts/update-auxiliary-ai-provider-catalog.mjs`。语音继续使用浏览器、DeepInfra 或阿里百炼。
+设置页「AI 与播报」可添加 Provider 档案，按需调整共享首选和备用；每个用途可继承或独立选择 Provider、模型与推理强度。档案提供端点和凭据来源，模型绑定可沿用档案默认值。支持 DeepSeek、MiniMax、OpenAI、Anthropic、Google Gemini、OpenRouter 的 SDK 预设和自定义 OpenAI 兼容端点。模型候选来自随代码发布的 Models.dev 快照，更新命令为 `node scripts/update-auxiliary-ai-provider-catalog.mjs`。语音继续使用浏览器、DeepInfra 或阿里百炼。
 
-`kanban-model-provider-settings.json` 的 `auxiliaryAi` 保存共享路由、用途覆盖和编辑后的 System Prompt。已有主备与显式用途绑定在读取旧设置时映射，凭据记录继续由原 Provider 档案持有。升级时保留通知和独立任务草稿已有的隐式路由。用户可以为单个用途选择「使用共享配置」，也可以通过更新共享路由一次接管全部未覆盖用途。默认主备仍为 MiniMax 和 DeepSeek。环境变量和系统钥匙串继续可用。自定义端点被路由引用时，须解除绑定再清除端点。
+`kanban-model-provider-settings.json` 的 `auxiliaryAi` 保存共享路由、用途覆盖和编辑后的 System Prompt。已有主备与显式用途绑定在读取旧设置时映射，凭据记录继续由原 Provider 档案持有。升级时保留通知和独立任务草稿已有的隐式路由。用户可以为单个用途选择「使用共享配置」，也可以通过更新共享路由一次接管全部未覆盖用途。新设备的共享首选、备用均为空。两项均空时，继承共享配置的请求返回未配置，不调用模型。保存具备凭据、端点和模型的文本档案时，若共享首选空缺，自动选用该档案。用户手动清空首选后不再自动补选。
+
+仅由环境变量提供的完整文本配置也计入候选。指定了 `KANBAN_DEFAULT_MODEL_PROVIDER_ID` 时，环境变量候选仅限该项，缺失时不改选其他环境档案。运行时在恢复已受理的 Backlog 启动请求之前，逐项清理旧共享主备中确定缺少凭据、端点或模型的绑定，保留单用途设置和档案。若仅有一个完整候选则补选首选，备用升为首选时保留模型和推理设置并清空备用。存在多个候选时留待手选。凭据读取失败时保留原绑定，不用网络探测决定去留。环境变量和系统钥匙串继续可用。自定义端点被路由引用时，须解除绑定再清除端点。
 
 用途提示词可查看、编辑和恢复内置内容。API 调用只使用该用途的提示词，由调用点继续提供上下文、输入和输出约束。Coding Agent 的 Harness 提示词配置独立。默认推理规则保留 DeepSeek 的非思考模式、MiniMax M3 的关闭思考和 M3.1 的 `low` 档位。模型档位和最终回包由适配器映射，Kanban 继续校验最终 JSON 与业务身份。图片能力由所选模型和档案覆盖决定，图片随兼容的候选完整传递。
 

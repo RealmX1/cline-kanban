@@ -159,6 +159,16 @@ function describeAutoTestSkipReason(
 /** 「测试连接」将用的模型；与后端探活共用 resolveProviderConnectionTestModel，预告与实际请求不会分叉。 */
 export type ConnectionTestModel = ProviderConnectionTestModel;
 
+function mergeSharedRouteDraft(
+	current: AuxiliaryAiSettings | null,
+	baseline: AuxiliaryAiSettings | null,
+	sharedRoute: AuxiliaryAiSettings["sharedRoute"],
+) {
+	return current && JSON.stringify(current.sharedRoute) === JSON.stringify(baseline?.sharedRoute)
+		? { ...current, sharedRoute }
+		: current;
+}
+
 export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 	const [settings, setSettings] = useState<NotificationIntelligenceSettings | null>(null);
 	const [auxiliaryAi, setAuxiliaryAi] = useState<AuxiliaryAiSettings | null>(null);
@@ -432,8 +442,12 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		patchProviderDraft(draftKey, (current) => ({ ...current, requestSeq, runState: { status: "saving" } }));
 		let savedProvider: NotificationProviderProfile;
 		try {
-			savedProvider = (await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(requestDraft)))
-				.provider;
+			const result = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(requestDraft));
+			savedProvider = result.provider;
+			// 路由变更只随触发补选的回包送达，独立于单档草稿的改名与保存序号。
+			if (result.sharedRoute && findProviderDraft(draftKey)) {
+				mergeSavedRoute(result.sharedRoute, savedAuxiliaryAi);
+			}
 		} catch (error) {
 			if (findProviderDraft(draftKey)?.requestSeq !== requestSeq) return;
 			patchProviderDraft(draftKey, (current) => ({
@@ -478,6 +492,12 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		}));
 		if (!skipAutoTest && isConnectionTestableProfile(savedProvider)) await testProviderByDraftKey(draftKey);
 	}
+	// 单档和整窗保存都要更新基线，未保存的手选路由始终优先。
+	function mergeSavedRoute(sharedRoute: AuxiliaryAiSettings["sharedRoute"], baseline: AuxiliaryAiSettings | null) {
+		setSavedAuxiliaryAi((current) => current && { ...current, sharedRoute });
+		setAuxiliaryAi((current) => mergeSharedRouteDraft(current, baseline, sharedRoute));
+	}
+
 	async function save(): Promise<"saved" | "cancelled" | "unchanged"> {
 		if (!hasUnsavedChanges) return "unchanged";
 		if (!settings) throw new Error(loadError || "AI 与语音设置仍在加载");
@@ -540,11 +560,19 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		// 整窗 Save 同样要拦覆写：用户可能输完新 key 直接点底部 Save。取消则一个请求都不发。
 		const overwriteTargets = changedProviders.flatMap((draft) => overwriteTargetFor(draft) ?? []);
 		if (overwriteTargets.length > 0 && !(await requestOverwriteConfirmation(overwriteTargets))) return "cancelled";
+		let nextAi = auxiliaryAi;
+		let baseline = savedAuxiliaryAi;
 		// 先保存凭据，再保存引用它的用途绑定；失败保留草稿，允许重试。
 		for (const draft of changedProviders) {
 			let provider: NotificationProviderProfile;
 			try {
-				({ provider } = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(draft)));
+				const result = await notificationIntelligenceClient().saveProvider.mutate(providerSaveRequest(draft));
+				provider = result.provider;
+				if (result.sharedRoute) {
+					mergeSavedRoute(result.sharedRoute, baseline);
+					nextAi = mergeSharedRouteDraft(nextAi, baseline, result.sharedRoute);
+					if (baseline) baseline = { ...baseline, sharedRoute: result.sharedRoute };
+				}
 			} catch (error) {
 				throw new Error(
 					`档案「${draft.profile.displayName}（${draft.profile.modelProviderId}）」保存失败：${describeSaveRequestError(error)}`,
@@ -559,14 +587,14 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		}
 		if (
 			JSON.stringify(settings) !== JSON.stringify(savedSettings) ||
-			JSON.stringify(auxiliaryAi) !== JSON.stringify(savedAuxiliaryAi)
+			JSON.stringify(nextAi) !== JSON.stringify(baseline)
 		) {
-			const systemPrompts = auxiliaryAi
-				? Object.fromEntries(Object.entries(auxiliaryAi.systemPrompts).filter(([, prompt]) => prompt.trim()))
+			const systemPrompts = nextAi
+				? Object.fromEntries(Object.entries(nextAi.systemPrompts).filter(([, prompt]) => prompt.trim()))
 				: {};
 			await notificationIntelligenceClient().saveSettings.mutate({
 				...settings,
-				auxiliaryAi: auxiliaryAi ? { ...auxiliaryAi, systemPrompts } : undefined,
+				auxiliaryAi: nextAi ? { ...nextAi, systemPrompts } : undefined,
 			});
 		}
 		if (browserVoiceUri !== savedBrowserVoiceUri) localStorage.setItem(browserVoiceStorageKey, browserVoiceUri);

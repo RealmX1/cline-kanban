@@ -1152,6 +1152,70 @@ describe("RuntimeSettingsDialog", () => {
 			expect(document.body.textContent).toContain("凭据已配置（…a1b2 · 钥匙串）");
 		});
 
+		it.each([true, false])("空共享主备保存后使用服务端补选结果，单独保存 %s", async (single) => {
+			notificationSettingsMocks.getSettings.mockResolvedValueOnce({
+				settings: savedNotificationSettings,
+				providers: [keychainTextProvider],
+				auxiliaryAi: { ...sharedRoutePreferringKeychainText, sharedRoute: { preferred: null, fallback: null } },
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+			notificationSettingsMocks.saveProvider.mockResolvedValue({
+				ok: true,
+				provider: keychainTextProvider,
+				sharedRoute: sharedRoutePreferringKeychainText.sharedRoute,
+			});
+			await renderSettings();
+			const selection = (role: string) =>
+				document.querySelector<HTMLSelectElement>(`select[aria-label="共享${role} Provider"]`)?.value;
+			expect(selection("首选")).toBe("");
+			expect(selection("备用")).toBe("");
+			await changeInput("延期兜底", "15");
+			await changeInput("显示名称", "更新后的文本服务", "语言模型");
+			if (single) {
+				await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+				expect(selection("首选")).toBe("keychain-text");
+				expect(selection("备用")).toBe("");
+			}
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(notificationSettingsMocks.saveSettings).toHaveBeenCalledWith(
+				expect.objectContaining({ auxiliaryAi: sharedRoutePreferringKeychainText }),
+			);
+		});
+
+		it("补选回包保留用户在等待期间手选的首选", async () => {
+			notificationSettingsMocks.getSettings.mockResolvedValueOnce({
+				settings: savedNotificationSettings,
+				providers: [
+					keychainTextProvider,
+					{ ...savedNotificationProviders[0], baseUrl: "https://fixture.invalid", defaultModelId: "model" },
+				],
+				auxiliaryAi: { ...sharedRoutePreferringKeychainText, sharedRoute: { preferred: null, fallback: null } },
+				defaultSystemPrompts: { task_name_suggestion: "起名提示词" },
+			});
+			let finishSave: (value: unknown) => void = () => {};
+			notificationSettingsMocks.saveProvider.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						finishSave = resolve;
+					}),
+			);
+			await renderSettings();
+			await changeInput("显示名称", "更新后的文本服务", "语言模型");
+			await act(async () => findButtonByText(document.body, "保存此 Provider")?.click());
+			await selectValue("共享首选 Provider", "saved-text");
+			await act(async () =>
+				finishSave({
+					ok: true,
+					provider: keychainTextProvider,
+					sharedRoute: sharedRoutePreferringKeychainText.sharedRoute,
+				}),
+			);
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(notificationSettingsMocks.saveSettings.mock.calls[0]?.[0]).toMatchObject({
+				auxiliaryAi: { sharedRoute: { preferred: { modelProviderId: "saved-text" } } },
+			});
+		});
+
 		it("保存此 Provider 不关窗、不冲掉其他草稿，成功后自动测试", async () => {
 			const onOpenChange = vi.fn();
 			notificationSettingsMocks.saveProvider.mockImplementation(async ({ profile }) => ({
