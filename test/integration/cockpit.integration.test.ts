@@ -6,6 +6,13 @@ import { describe, expect, it, vi } from "vitest";
 import { applyHandling, recoverHandlingRecords } from "../../src/cockpit/handling";
 import { identity, monitoringItem, nativeItem } from "../../src/cockpit/projection";
 import {
+	matchesQuestionOwner,
+	prepareNativeReturn,
+	queuedReplyOwner,
+	type ReplyEnqueue,
+	taskQuestion,
+} from "../../src/cockpit/questions";
+import {
 	displayReceipt,
 	getRequest,
 	handlingDirectory,
@@ -14,8 +21,20 @@ import {
 	storeEvidence,
 } from "../../src/cockpit/records";
 import { collectItems, createCockpitService } from "../../src/cockpit/service";
-import type { CockpitAction, RuntimeTaskSessionSummary } from "../../src/core/api-contract";
+import {
+	type CockpitAction,
+	type RuntimeTaskSessionSummary,
+	runtimeTaskSessionSummarySchema,
+	taskAskFileSchema,
+} from "../../src/core/api-contract";
+import { parseAnswerAgentRaisedPendingUserDecisionRequest } from "../../src/core/api-validation";
 import { cockpitHandleSchema } from "../../src/core/cockpit-contract";
+import {
+	applyTerminalDeliveryOutcomeToRecord,
+	createPendingTaskMessageInjectionRecord,
+	getTaskMessageInjectionLedgerPath,
+	withTaskMessageInjectionLedgerLock,
+} from "../../src/core/task-message-injection-ledger";
 import { readMonitoringProjection } from "../../src/dispatched-work-monitoring/monitoring-store";
 import { pendingItemSchema } from "../../src/dispatched-work-monitoring/pending-item";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../../src/peer-kanban-instance-access/peer-kanban-instance-access-json-document-store";
@@ -24,6 +43,7 @@ import {
 	readPersistentKanbanInstanceIdentityIfAlreadyCreated,
 } from "../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { createAgentRaisedPendingUserDecisionAnswerDelivery } from "../../src/server/agent-raised-pending-user-decision-answer-delivery";
+import { buildAgentRaisedPendingUserDecisionAnswerMessage } from "../../src/server/agent-raised-pending-user-decision-answer-message";
 import {
 	readAgentRaisedPendingUserDecisions,
 	recordAgentRaisedPendingUserDecision,
@@ -218,7 +238,7 @@ async function setupQuestion(register: RegisterIsolatedWorkspace, grouped = fals
 					deliveries++;
 					return true;
 				},
-			}).answerPendingUserDecision({ ...body, workspaceId: id }),
+			}).answerPendingUserDecision({ ...parseAnswerAgentRaisedPendingUserDecisionRequest(body), workspaceId: id }),
 	);
 	return { workspaceId, service, countDeliveries: () => deliveries };
 }
@@ -642,4 +662,469 @@ describe.sequential("本人操作的所属实例", () => {
 			}
 		}),
 	);
+});
+
+async function boundQuestion(register: RegisterIsolatedWorkspace, enqueue?: ReplyEnqueue) {
+	const { workspaceId, path } = await register("gallery");
+	const scope = { workspaceId, workspacePath: path };
+	const taskId = "album",
+		nativeSessionId = randomUUID();
+	const card = {
+		id: taskId,
+		title: "展厅样书",
+		createdAt: 10,
+		updatedAt: 100,
+		prompt: "试印",
+		baseRef: "main",
+		startInPlanMode: false,
+		agentId: "codex" as const,
+	};
+	const live = runtimeTaskSessionSummarySchema.parse({
+		taskId,
+		agentId: "codex",
+		sessionTransport: "pty_terminal",
+		workspacePath: path,
+		pid: 1,
+		startedAt: 11,
+		updatedAt: 100,
+		lastOutputAt: null,
+		reviewReason: null,
+		exitCode: null,
+		turnOwner: "agent",
+		liveness: "live",
+		userTurnKind: null,
+		agentNativeConversationSessionIdentity: {
+			sourceAgentId: "codex",
+			nativeSessionId,
+			transcriptPath: null,
+			observedAt: 99,
+		},
+	});
+	await saveWorkspaceState(path, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+		board: {
+			columns: [
+				{ id: "backlog", title: "Backlog", cards: [] },
+				{ id: "in_progress", title: "Processing", cards: [card] },
+				{ id: "review", title: "Review", cards: [] },
+				{ id: "validation", title: "Validation", cards: [] },
+				{ id: "trash", title: "Done", cards: [] },
+			],
+		},
+		sessions: { [taskId]: live },
+	});
+	const actor = {
+		resolvedKanbanActor: {
+			kanbanActorKind: "kanban_board_card_work_unit",
+			actingKanbanBoardCardWorkUnit: {
+				workUnitType: "kanban_board_card",
+				workspaceId,
+				taskId,
+				taskIncarnationCreatedAtEpochMs: 10,
+			},
+		},
+		actorNativeConversationSessionIdentity: {
+			conversationSessionHostKanbanAgentId: "codex",
+			nativeConversationSessionId: nativeSessionId,
+		},
+		actorKanbanTaskConversationSessionId: taskId,
+		actorRepositoryIdentityAtEventTime: null,
+		invokingKanbanCliCodeVersion: null,
+	} as const;
+	const file = taskAskFileSchema.parse({
+		requestId: "paper",
+		question: "图录内页选哪种纸？",
+		purpose: "preference",
+		options: [
+			{ optionId: "a", label: "哑光" },
+			{ optionId: "b", label: "亮光" },
+		],
+		recommendation: { optionId: "a", reason: "展厅反光少" },
+		dimensions: [
+			{
+				name: "阅读体验",
+				options: [
+					{ optionId: "a", pro: "柔和", con: "色彩较淡" },
+					{ optionId: "b", pro: "鲜艳", con: "易反光" },
+				],
+			},
+		],
+	});
+	const initial = await taskQuestion(scope, actor, { ask: file });
+	const service = createCockpitService(() => collectItems(() => [live]), undefined, {}, undefined, enqueue);
+	const { client } = browser(service);
+	const item = await client.getItem({ itemId: initial.itemId });
+	if (!item?.questionId) throw new Error("应当有普通题");
+	const target = {
+		itemId: item.itemId,
+		occurrenceId: item.occurrenceId,
+		revision: item.revision,
+		questionId: item.questionId,
+	};
+	const body = {
+		...target,
+		channel: "cockpit" as const,
+		expectedRevision: item.revision,
+		expectedHandlingVersion: item.handlingVersion,
+		requestId: randomUUID(),
+	};
+	const { revision: _, ...action } = body;
+	return { live, scope, actor, client, service, item, file, initial, target, action };
+}
+
+describe.sequential("驾驶舱提问与反馈", () => {
+	it("利弊逐维度覆盖，按实际会话登记，原号重读不能替换问题或冒认别人的题", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { file, scope, actor, item, initial, service } = await boundQuestion(register);
+			try {
+				expect(item.orderedQuestions[0]?.dimensions).toEqual(file.dimensions);
+				expect(item.capabilities).toContain("noOpinion");
+				expect(await taskQuestion(scope, actor, { ask: file })).toEqual(initial);
+				await expect(taskQuestion(scope, actor, { ask: { ...file, question: "新问题" } })).rejects.toThrow();
+				await expect(
+					taskQuestion(
+						scope,
+						{ ...actor, actorKanbanTaskConversationSessionId: "other" },
+						{ result: file.requestId },
+					),
+				).rejects.toThrow();
+				expect(taskAskFileSchema.safeParse({ ...file, dimensions: [{ name: "成本", options: [] }] }).success).toBe(
+					false,
+				);
+				expect(taskAskFileSchema.safeParse({ ...file, workspaceId: "other" }).success).toBe(false);
+			} finally {
+				service.dispose();
+			}
+		}));
+	it("改问只取代同会话指定的原题，保留旧链接并拒绝旧版作答", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { scope, actor, file, client, action, initial, service, live } = await boundQuestion(register);
+			try {
+				const edit = { ...file, requestId: "revised", supersedes: file.requestId, question: "请按预算重新选纸" };
+				const next = await taskQuestion(scope, actor, { ask: edit }, live);
+				service.invalidate();
+				expect((await client.listItems({ section: "pending" })).rows.map((r) => r.itemId)).toEqual([next.itemId]);
+				expect((await client.getItem({ itemId: initial.itemId }))?.capabilities).not.toContain("answer");
+				expect((await taskQuestion(scope, actor, { result: file.requestId })).outcome).toBe("superseded");
+				await expect(client.handleItem({ ...action, kind: "noOpinion" })).rejects.toThrow();
+				await expect(taskQuestion(scope, actor, { ask: { ...edit, requestId: "fork" } })).rejects.toThrow();
+				await expect(
+					taskQuestion(
+						scope,
+						actor,
+						{ result: "revised" },
+						{ ...live, agentNativeConversationSessionIdentity: null },
+					),
+				).rejects.toThrow();
+				const reclaimed = runtimeTaskSessionSummarySchema.parse({
+					...live,
+					turnOwner: "user",
+					userTurnKind: "review",
+					pid: null,
+					liveness: "exited",
+					runtimeSessionIncarnationId: "edition",
+					agentSessionRuntimeReclamationOutcome: {
+						runtimeSessionIncarnationId: "edition",
+						sessionTransport: "pty_terminal",
+						reclamationTrigger: "response_generation_grace_period_expired",
+						attemptedAt: 11,
+						completedAt: 12,
+						rootProcessExitConfirmed: true,
+						descendantProcessesExitConfirmed: true,
+						survivingDescendantPids: [],
+						usedForcefulEscalation: false,
+						releasedResources: ["pty"],
+						failureReason: null,
+						nextRetryAt: null,
+					},
+				});
+				const owner = {
+					workspaceId: scope.workspaceId,
+					taskId: live.taskId,
+					sessionId: live.taskId,
+					taskCreatedAt: 10,
+					incarnationId: null,
+					nativeSessionId: actor.actorNativeConversationSessionIdentity.nativeConversationSessionId,
+				};
+				expect(matchesQuestionOwner(owner, reclaimed, true)).toBe(true);
+				expect(matchesQuestionOwner(owner, reclaimed)).toBe(false);
+				expect(
+					matchesQuestionOwner(owner, { ...reclaimed, agentSessionRuntimeReclamationOutcome: null }, true),
+				).toBe(false);
+				const gone = await collectItems(() => []);
+				expect(gone.items.find((i) => i.itemId === next.itemId)?.capabilities).not.toContain("noOpinion");
+				const managed = await collectItems(
+					() => [live],
+					{},
+					undefined,
+					async () => true,
+				);
+				expect(managed.items.find((i) => i.itemId === next.itemId)?.section).toBe("review");
+			} finally {
+				service.dispose();
+			}
+		}));
+	it("标注、回执和消息送达按同一份队列账本核对，正常待送不计异常", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { action, client, service, scope, live, file, actor } = await boundQuestion(register, async () => true);
+			try {
+				const r = await client.handleItem({
+					...action,
+					kind: "returnQuestion",
+					text: "需要两种纸的克重",
+					decisionQuestionId: file.requestId,
+				});
+				const key = `question-reply-${r.recordId}`;
+				const { workspaceId } = scope;
+				expect(queuedReplyOwner(workspaceId, live.taskId, live.taskId, key)?.sessionId).toBe(live.taskId);
+				expect(queuedReplyOwner(workspaceId, "wrong", live.taskId, key)).toBeNull();
+				expect((await client.listItems({ filter: "delivery" })).filterCounts?.delivery).toBe(0);
+				const path = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspaceId));
+				const nowIso = new Date().toISOString();
+				const pending = createPendingTaskMessageInjectionRecord({
+					taskId: live.taskId,
+					attemptId: live.taskId,
+					source: "question-reply",
+					idempotencyKey: key,
+					promptSha256: "sample",
+					nowIso,
+				});
+				await withTaskMessageInjectionLedgerLock(path, async () => ({
+					records: [
+						applyTerminalDeliveryOutcomeToRecord(pending, { status: "delivered_and_submit_confirmed", nowIso }),
+					],
+					result: true,
+				}));
+				expect((await client.listAnnotations({})).entries[0]?.deliveryOutcome).toBe("delivered");
+				expect((await service.listRecentHandlingRequests())[0]?.deliveryOutcome).toBe("delivered");
+				service.invalidate();
+				expect((await client.getItem({ itemId: action.itemId }))?.deliveryOutcome).toBe("delivered");
+				const next = await taskQuestion(
+					scope,
+					actor,
+					{
+						ask: {
+							...file,
+							requestId: "updated",
+							supersedes: file.requestId,
+							question: "每平方米两百克的纸，哪种更合适？",
+						},
+					},
+					live,
+				);
+				service.invalidate();
+				const old = await client.getItem({ itemId: action.itemId });
+				expect(old?.sourceStatus).toBe("已被改问取代");
+				expect(old?.handling).toContain("需要两种纸的克重");
+				expect(old?.related?.[0]?.itemId).toBe(next.itemId);
+			} finally {
+				service.dispose();
+			}
+		}));
+	it("未选择也能附评论，评论不充当答案，重读草稿和回传保持准确映射", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const enqueue = vi.fn<ReplyEnqueue>(async () => true);
+			const { target, client, action, scope, actor, file, service } = await boundQuestion(register, enqueue);
+			try {
+				const a = {
+					decisionQuestionId: file.requestId,
+					selectedOptionIds: [],
+					freeformText: null,
+					optionComments: [{ optionId: "b", text: "留给下批" }],
+				};
+				const draft = { ...target, answerDraftEditVersion: 1, orderedQuestionAnswers: [a] };
+				expect(await client.saveDraft(draft)).toBe(true);
+				expect((await client.getItem(target))?.draft?.orderedQuestionAnswers[0]?.optionComments).toEqual(
+					a.optionComments,
+				);
+				await expect(
+					client.saveDraft({
+						...draft,
+						orderedQuestionAnswers: [{ ...a, optionComments: [{ optionId: "missing", text: "无效" }] }],
+					}),
+				).rejects.toThrow();
+				await expect(
+					client.handleItem({ ...action, kind: "answer", orderedQuestionAnswers: [a] }),
+				).rejects.toThrow();
+				const answer = {
+					...action,
+					kind: "answer" as const,
+					orderedQuestionAnswers: [{ ...a, freeformText: "先各打样一张" }],
+				};
+				const receipt = await client.handleItem(answer);
+				expect(receipt.deliveryOutcome).toBe("pending");
+				expect(await client.handleItem(answer)).toEqual(receipt);
+				expect(enqueue).toHaveBeenCalledTimes(1);
+				expect(enqueue.mock.calls[0]?.[1].text).toContain("未选，亮光");
+				expect((await taskQuestion(scope, actor, { result: "paper" })).response).toContain("先各打样一张");
+				await expect(
+					client.handleItem({ ...action, requestId: randomUUID(), kind: "noOpinion" }),
+				).rejects.toThrow();
+				expect((await client.getItem(target))?.section).toBe("handled");
+			} finally {
+				service.dispose();
+			}
+		}));
+	it("把选择权交还与本人作答互斥，授权、无推荐和旧题不能通过改请求交还", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const enqueue = vi.fn<ReplyEnqueue>(async () => true);
+			const { action, scope, actor, file, client, service } = await boundQuestion(register, enqueue);
+			try {
+				for (const [i, edit] of [
+					{ purpose: "authorization" as const },
+					{ question: "是否删除旧文件？" },
+					{ question: "可以对外发布吗？" },
+					{ recommendation: undefined },
+				].entries()) {
+					const r = await taskQuestion(scope, actor, { ask: { ...file, ...edit, requestId: `reserved-${i}` } });
+					service.invalidate();
+					const restricted = await client.getItem({ itemId: r.itemId });
+					if (!restricted?.questionId) throw new Error("应当有受限问题");
+					expect(restricted.capabilities).not.toContain("noOpinion");
+					await expect(
+						client.handleItem({
+							...action,
+							itemId: r.itemId,
+							questionId: restricted.questionId,
+							occurrenceId: restricted.occurrenceId,
+							expectedRevision: r.revision,
+							expectedHandlingVersion: restricted.handlingVersion,
+							kind: "noOpinion",
+						}),
+					).rejects.toThrow();
+				}
+				const win = await client.handleItem({ ...action, kind: "noOpinion" });
+				const result = await taskQuestion(scope, actor, { result: "paper" });
+				expect(result.outcome).toBe("noOpinion");
+				expect(result.response).toContain("不构成用户决定或授权");
+				expect(result.response).toContain("哑光");
+				expect(readCockpitEvidenceByRecordId(win.recordId)?.answers).toEqual([]);
+				expect(enqueue).toHaveBeenCalledOnce();
+			} finally {
+				service.dispose();
+			}
+		}));
+	it("原生提问会话结束仍能退回，独立账本可查询，降级未送达，不能冒充原答案", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { workspaceId, service } = await setupQuestion(register);
+			service.dispose();
+			const ended = createCockpitService(() => collectItems(() => []));
+			const { client } = browser(ended);
+			try {
+				const q = (await client.listItems({ section: "review" })).rows.find((r) => r.source === "native");
+				if (!q) throw new Error("缺少原生题");
+				const item = await client.getItem({ itemId: q.itemId });
+				if (!item?.questionId) throw new Error("缺少题号");
+				const input = {
+					itemId: q.itemId,
+					occurrenceId: q.occurrenceId,
+					expectedRevision: q.revision,
+					expectedHandlingVersion: q.handlingVersion,
+					requestId: randomUUID(),
+					questionId: item.questionId,
+					decisionQuestionId: "question-0",
+					kind: "returnQuestion" as const,
+					text: "请补充两种纸张的价格依据",
+					channel: "cockpit" as const,
+				};
+				const receipt = await client.handleItem(input);
+				expect(receipt.deliveryOutcome).toBe("not_delivered");
+				expect(await client.handleItem(input)).toEqual(receipt);
+				const records = await readAgentRaisedPendingUserDecisions(workspaceId);
+				expect(records[0]?.answer).toBeNull();
+				expect(records[0]?.status).toBe("dismissed");
+				const owner = records[0]?.cockpitAnswer?.returnTo;
+				if (!owner) throw new Error("未保留提问方");
+				const live = {
+					agentId: "claude",
+					taskId: "book",
+					turnOwner: "user",
+					liveness: "live",
+					userTurnKind: "question",
+					runtimeSessionIncarnationId: "original",
+				} as RuntimeTaskSessionSummary;
+				// 读屏比 hook 快，不能假设回调同步改变会话摘要。
+				const dismiss = vi.fn(async () => true);
+				expect(
+					await prepareNativeReturn(
+						owner,
+						receipt.recordId,
+						() => ({ ...live, runtimeSessionIncarnationId: "other" }),
+						dismiss,
+					),
+				).toBe(false);
+				expect(dismiss).not.toHaveBeenCalled();
+				expect(await prepareNativeReturn(owner, receipt.recordId, () => live, dismiss)).toBe(true);
+				expect(dismiss).toHaveBeenCalledOnce();
+				expect(readCockpitEvidenceByRecordId(receipt.recordId)?.answers).toEqual([]);
+				expect((await client.listAnnotations({ workspaceId, sessionId: "book" })).entries).toMatchObject([
+					{ recordId: receipt.recordId, text: input.text, question: "用哪种纸？" },
+				]);
+				expect((await client.listAnnotations({ workspaceId: "other" })).entries).toEqual([]);
+				expect((await client.getItem({ itemId: q.itemId }))?.section).toBe("handled");
+			} finally {
+				ended.dispose();
+			}
+		}));
+	it("原生自由答和未选项评论经过持久化及投递正文，选项外的答案保留", async () =>
+		withIsolatedWorkspaceHome(async (register) => {
+			const { workspaceId, service } = await setupQuestion(register, true);
+			const { client } = browser(service);
+			try {
+				const row = (await client.listItems({ section: "pending" })).rows[0];
+				if (!row) throw new Error("缺原题");
+				const item = await client.getItem({ itemId: row.itemId });
+				if (!item?.questionId) throw new Error("缺题号");
+				const answers = item.orderedQuestions.map((q, i) => ({
+					decisionQuestionId: q.decisionQuestionId,
+					selectedOptionIds: i ? [] : [q.options[0]?.optionId ?? ""],
+					freeformText: i ? "用透明纸做隔页" : null,
+					optionComments: i ? [{ optionId: "cover", text: "封面仍保留一张" }] : undefined,
+				}));
+				const target = { itemId: row.itemId, occurrenceId: row.occurrenceId, questionId: item.questionId };
+				expect(
+					await client.saveDraft({
+						...target,
+						revision: item.revision,
+						answerDraftEditVersion: 10,
+						orderedQuestionAnswers: answers,
+					}),
+				).toBe(true);
+				await client.handleItem({
+					itemId: row.itemId,
+					occurrenceId: row.occurrenceId,
+					questionId: item.questionId,
+					requestId: randomUUID(),
+					expectedRevision: row.revision,
+					expectedHandlingVersion: row.handlingVersion,
+					channel: "conversation",
+					kind: "answer",
+					orderedQuestionAnswers: answers,
+				});
+				const record = (await readAgentRaisedPendingUserDecisions(workspaceId))[0];
+				if (!record?.answer) throw new Error("未落账");
+				const message = buildAgentRaisedPendingUserDecisionAnswerMessage(record, record.answer);
+				expect(message).toContain("用透明纸做隔页");
+				expect(message).toContain("未选，封面");
+				expect(message).toContain("封面仍保留一张");
+			} finally {
+				service.dispose();
+			}
+		}));
+	it("送达与监控交回使用独立入口，计数先于分页", async () => {
+		const make = (id: string, variant: "delivery_unconfirmed" | "execution_result_not_submitted") =>
+			monitoringItem({ ...notice(), id, facts: { variant } }, "home", 120);
+		const items = [
+			make("back", "execution_result_not_submitted"),
+			...Array.from({ length: 51 }, (_, i) => make(`msg-${i}`, "delivery_unconfirmed")),
+		];
+		const service = createCockpitService(async () => ({ items, sources: [] }));
+		try {
+			const first = await service.listItems({ filter: "delivery" });
+			expect(first.rows).toHaveLength(50);
+			expect(first.filterCounts).toEqual({ delivery: 51, handback: 1 });
+			expect((await service.listItems({ filter: "handback" })).rows[0]?.monitorHandback).toBe(true);
+		} finally {
+			service.dispose();
+		}
+	});
 });

@@ -304,7 +304,7 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 				file: "src/state/agent-raised-pending-user-decision-store.ts",
 				roots: ["persistedAgentRaisedPendingUserDecisionFileSchema"],
 			},
-			{ file: "src/core/cockpit-contract.ts", roots: ["cockpitEvidenceSchema"] },
+			{ file: "src/core/cockpit-contract.ts", roots: ["cockpitEvidenceSchema", "optionCommentsSchema"] },
 			{
 				file: API_CONTRACT,
 				roots: [

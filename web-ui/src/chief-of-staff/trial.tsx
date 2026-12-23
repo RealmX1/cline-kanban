@@ -152,15 +152,26 @@ export function TrialTaskNotice({ target }: { target: TaskMessageDraftTarget }) 
 	return useTrialMessageGuard(target).notice;
 }
 
-export function TrialBar() {
+export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 	const { view, pending, error, act } = useTrial();
-	if (!view) return null;
+	if (!view) return expanded ? <p className="px-4 py-2 text-sm text-text-secondary">暂未接入助理试用</p> : null;
 	const { mode } = view;
 	const paused = mode === "paused";
 	const active = mode === "active";
 	const managed = paused || active || mode === "ending";
 	const operating = !!pending || view.busy;
 	const stopped = mode === "off" || mode === "ended";
+	if (
+		expanded === false &&
+		!managed &&
+		!operating &&
+		!error &&
+		!view.reason &&
+		!view.ticket &&
+		!view.retryFreeze &&
+		!view.deliveries.length
+	)
+		return null;
 	return (
 		<section
 			aria-label="助理试用"

@@ -87,6 +87,7 @@ export function row(item: CockpitItem): CockpitRow {
 		taskId,
 		taskCreatedAt,
 		conversationSessionId,
+		monitorHandback: item.monitorHandback,
 		missingInstanceId: item.missingInstanceId,
 		conflictId: item.conflictId,
 		eventAt: item.eventAt,
@@ -169,6 +170,13 @@ export function monitoringItem(p: PendingItem, instanceId: string | null, now: n
 	const deliveryOutcome = monitorDelivery(p);
 	return {
 		...item,
+		monitorHandback:
+			source.kind === "rule" &&
+			source.ruleId === "message_not_delivered" &&
+			(p.facts.variant === "execution_result_not_submitted" ||
+				p.facts.variant === "execution_result_delivery_unknown")
+				? true
+				: undefined,
 		workspaceId,
 		taskId,
 		conversationSessionId,
@@ -248,7 +256,8 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 					: answerDeliveryState === "answer_recorded" || answerDeliveryState === "delivery_in_progress"
 						? "pending"
 						: "unknown";
-	const answered = decision.status === "answered";
+	const returned = decision.cockpitAnswer?.action.kind === "returnQuestion";
+	const answered = decision.status === "answered" || returned;
 	const confirmed = decision.answer?.answerSource === "agent_terminal";
 	const original = decision.cockpitAnswer?.receipt;
 	return {
@@ -257,7 +266,8 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 		taskId,
 		conversationSessionId: taskId,
 		askedAt,
-		missingInstanceId: !confirmed && decision.cockpitAnswer?.actor.instanceId === null ? true : undefined,
+		missingInstanceId:
+			!returned && !confirmed && decision.cockpitAnswer?.actor.instanceId === null ? true : undefined,
 		taskCreatedAt: decision.binding?.taskCreatedAt ?? null,
 		draft: decision.pendingAnswerDraft ?? null,
 		section: answered ? "handled" : decisionKind === "tool_permission_request" ? "review" : "pending",
@@ -267,7 +277,7 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 		waitingOn: answered ? null : "你",
 		detectedAt: null,
 		orderedQuestions: questions,
-		sourceStatus: answered ? "已回答" : "等待回答",
+		sourceStatus: returned ? "已退回" : answered ? "已回答" : "等待回答",
 		deliveryOutcome,
 		risk:
 			deliveryOutcome === "unknown"
@@ -279,21 +289,23 @@ export function nativeItem(decision: Decision, instanceId: string | null, now: n
 						: decision.reclaimedAt && !answered
 							? "提交将尝试恢复原会话。"
 							: null,
-		handling: confirmed
-			? original
-				? decision.cockpitAnswer?.actor.instanceId === null
-					? "已由终端确答取代，原提交不能作为原话证据"
-					: "已由终端确答取代原提交"
-				: "已从终端回答"
-			: decision.answerHandledConfirmation
-				? "本人已确认处理"
-				: answered
-					? original?.channel === "conversation"
-						? "已从对话回答"
-						: original
-							? "已从驾驶舱回答"
-							: "已从面板回答"
-					: null,
+		handling: returned
+			? "已标注问题并退回提问方"
+			: confirmed
+				? original
+					? decision.cockpitAnswer?.actor.instanceId === null
+						? "已由终端确答取代，原提交不能作为原话证据"
+						: "已由终端确答取代原提交"
+					: "已从终端回答"
+				: decision.answerHandledConfirmation
+					? "本人已确认处理"
+					: answered
+						? original?.channel === "conversation"
+							? "已从对话回答"
+							: original
+								? "已从驾驶舱回答"
+								: "已从面板回答"
+						: null,
 		handlingVersion:
 			(!confirmed && original?.handlingVersion) || identity(decision.status, decision.answer?.answeredAt),
 		evidence: [

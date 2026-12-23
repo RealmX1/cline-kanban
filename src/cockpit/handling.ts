@@ -4,7 +4,7 @@ import {
 	getRequest,
 	lastExclusiveRequest,
 	pendingAnswerWrites,
-	recentReceipts,
+	recentReceiptEntries,
 	storeEvidence,
 	updateReceipt,
 	withRecordLock,
@@ -31,11 +31,14 @@ import {
 } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 
 import {
+	dismissAgentRaisedPendingUserDecision,
 	orderedAnswerValidationError,
 	readAgentRaisedPendingUserDecisions,
 	saveAgentRaisedPendingUserDecisionAnswerDraft,
+	validOptionComments,
 } from "../state/agent-raised-pending-user-decision-store";
 import { identity, nativeItem } from "./projection";
+import { enqueueReply, questionOwner, type ReplyEnqueue, reconcileReplies, saveQuestionDraft } from "./questions";
 import { assertRegisteredRevision } from "./registry";
 
 export type AnswerNative = (
@@ -67,6 +70,39 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 				recordedAt: receipt.recordedAt,
 				revision: receipt.revision,
 			});
+		} else if (
+			receipt.revision === item.revision &&
+			(action.kind === "returnQuestion" ||
+				action.kind === "noOpinion" ||
+				(item.source === "ask" && action.kind === "answer"))
+		) {
+			item.section = "handled";
+			item.capabilities = item.capabilities.filter((c) => c === "comment");
+			item.deliveryOutcome = receipt.deliveryOutcome;
+			if (
+				item.source === "native" &&
+				action.kind === "returnQuestion" &&
+				(item.deliveryOutcome === "not_delivered" || item.deliveryOutcome === "unknown")
+			)
+				item.risk = "标注已留账。若原终端仍在等待，请先退出该提问，再核对回执。";
+			item.waitingOn = null;
+			item.draft = null;
+			item.handlingVersion = receipt.handlingVersion;
+			if (item.source === "ask" && item.historical && action.kind === "returnQuestion") {
+				item.handling = `已退回后改问，旧版本仅供查阅。原标注 · ${action.text}`;
+				continue;
+			}
+			item.sourceStatus =
+				action.kind === "returnQuestion" ? "已退回" : action.kind === "noOpinion" ? "已交回选择权" : "已回答";
+			item.handling =
+				action.kind === "returnQuestion"
+					? `已退回提问方 · ${action.text}`
+					: action.kind === "noOpinion"
+						? "没意见，由提问方按推荐处理。未授予权限。"
+						: receipt.channel === "conversation"
+							? "已从对话回答"
+							: "已从驾驶舱回答";
+			if (action.kind === "answer" && !actor.instanceId) item.missingInstanceId = true;
 		} else if (receipt.revision === item.revision && item.section !== "handled") {
 			if (action.kind === "acceptAsIs" && item.source === "conflict" && !item.historical) {
 				item.handling = "已标注「就这样」，本版不再提醒";
@@ -83,7 +119,9 @@ export function applyHandling(item: CockpitItem, records: readonly CockpitEviden
 	}
 	if (item.section === "pending" && item.revisitAt !== null) {
 		item.section = "held";
-		item.capabilities = item.capabilities.filter((c) => c !== "answer" && c !== "hold");
+		item.capabilities = item.capabilities.filter(
+			(c) => c !== "answer" && c !== "hold" && c !== "noOpinion" && c !== "returnQuestion",
+		);
 		item.capabilities.push("resume", "reschedule");
 	}
 	return item;
@@ -131,13 +169,14 @@ export async function recoverHandlingRecords() {
 function nativeReceipt(decision: NonNullable<Awaited<ReturnType<typeof findNative>>>): CockpitReceipt {
 	const original = decision.cockpitAnswer?.receipt;
 	if (!original) conflict();
+	if (original.kind === "returnQuestion") return original;
 	return decision.answer?.answerSource === "agent_terminal"
 		? { ...original, result: "superseded", deliveryOutcome: "unknown" }
 		: { ...original, deliveryOutcome: nativeItem(decision, null, 0).deliveryOutcome };
 }
 
 export function refreshArchivedReceipt(decision: NonNullable<Awaited<ReturnType<typeof findNative>>>) {
-	if (!decision.cockpitAnswer) return;
+	if (!decision.cockpitAnswer || decision.cockpitAnswer.action.kind === "returnQuestion") return;
 	const receipt = nativeReceipt(decision);
 	const record = getRequest(receipt.requestId);
 	if (record && !isDeepStrictEqual(record.evidence.receipt, receipt)) updateReceipt(receipt);
@@ -154,6 +193,16 @@ function validateSubmission(item: CockpitItem, action: Exclude<CockpitAction, { 
 		conflict();
 	if (action.kind === "answer" && orderedAnswerValidationError(item.orderedQuestions, action.orderedQuestionAnswers))
 		conflict();
+	if (
+		action.kind === "returnQuestion" &&
+		!item.orderedQuestions.some((q) => q.decisionQuestionId === action.decisionQuestionId)
+	)
+		conflict();
+	if (action.kind === "noOpinion") {
+		const q = item.orderedQuestions[0];
+		if (!q || item.source !== "ask" || !q.recommendation || !validOptionComments(q, action.optionComments))
+			conflict();
+	}
 	if (action.kind === "comment") {
 		if (!!action.historical !== !!item.historical) conflict();
 		if (
@@ -184,6 +233,7 @@ async function submittingInstanceId() {
 export function createHandling(
 	load: (target?: CockpitTarget) => Promise<{ items: CockpitItem[] }>,
 	answerNative?: AnswerNative,
+	enqueue?: ReplyEnqueue,
 ) {
 	async function current(id: string, revision?: string) {
 		const item = (await load(revision ? { itemId: id, revision } : undefined)).items.find((i) => i.itemId === id);
@@ -193,6 +243,10 @@ export function createHandling(
 	async function lookup(itemId: string, requestId: string): Promise<CockpitReceipt | null> {
 		const record = getRequest(requestId);
 		if (!record || record.evidence.receipt.itemId !== itemId) return null;
+		if (record.evidence.returnTo && record.committed) {
+			await reconcileReplies([record.evidence]);
+			return displayReceipt(record.evidence.receipt, record.evidence.actor.instanceId);
+		}
 		const receipt = displayReceipt(record.evidence.receipt, record.evidence.actor.instanceId);
 		if (!record.workspace) return receipt;
 		const decisions = await readAgentRaisedPendingUserDecisions(record.workspace, {
@@ -203,6 +257,8 @@ export function createHandling(
 		return displayReceipt(nativeReceipt(decision), record.evidence.actor.instanceId);
 	}
 	async function handleItem(action: CockpitAction, sessionId: string): Promise<CockpitReceipt> {
+		// 本进程调用可带显式 undefined，持久化与线上 JSON 均省略它，按同一种表示核对原号。
+		const serializedAction: CockpitAction = JSON.parse(JSON.stringify(action));
 		// 先按本人请求号查询，不依赖该事项仍出现在清单。锁只覆盖本机检查和提交，绝不覆盖恢复或投递。
 		await recoverHandlingRecords();
 		const before = lastExclusiveRequest(action.itemId);
@@ -219,7 +275,8 @@ export function createHandling(
 		let instanceId: string | null = null;
 		if (candidate && action.kind !== "cancelUnreceived" && !getRequest(action.requestId)) {
 			validateSubmission(candidate, action);
-			if (action.kind === "comment") instanceId = await submittingInstanceId();
+			if (action.kind === "comment" || candidate.source === "ask" || action.kind === "returnQuestion")
+				instanceId = await submittingInstanceId();
 			else if (action.kind !== "answer")
 				instanceId =
 					(await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(() => null))
@@ -230,7 +287,8 @@ export function createHandling(
 			const previous = getRequest(action.requestId);
 			if (previous) {
 				if (previous.evidence.receipt.itemId !== action.itemId) conflict();
-				if (action.kind !== "cancelUnreceived" && !isDeepStrictEqual(previous.evidence.action, action)) conflict();
+				if (action.kind !== "cancelUnreceived" && !isDeepStrictEqual(previous.evidence.action, serializedAction))
+					conflict();
 				const receipt = await lookup(action.itemId, action.requestId);
 				if (!receipt) throw new TRPCError({ code: "TIMEOUT", message: "原请求的结果仍待核实" });
 				return receipt;
@@ -262,6 +320,7 @@ export function createHandling(
 			}
 			const item = candidate ?? conflict();
 			assertRegisteredRevision(item);
+			if (item.source === "ask" && action.kind !== "comment") questionOwner(item);
 			if (action.kind !== "comment" && lastExclusiveRequest(action.itemId) !== before) conflict();
 			const recordedAt = Date.now();
 			if ("revisitAt" in action) {
@@ -308,6 +367,55 @@ export function createHandling(
 							})
 						: [],
 			};
+			if (
+				action.kind === "returnQuestion" ||
+				action.kind === "noOpinion" ||
+				(action.kind === "answer" && item.source === "ask")
+			) {
+				// 先将本人处理和提问方身份固化。任何失败均不得把标注解释成答案或授权。
+				receipt.deliveryOutcome = "unknown";
+				if (action.kind === "returnQuestion")
+					evidence.question =
+						item.orderedQuestions.find((q) => q.decisionQuestionId === action.decisionQuestionId)
+							?.questionMarkdown ?? null;
+				if (item.source === "ask") {
+					evidence.returnTo = questionOwner(item);
+					storeEvidence(evidence);
+				} else {
+					const d = await findNative(item);
+					if (
+						!d?.binding ||
+						action.kind !== "returnQuestion" ||
+						d.status !== "pending" ||
+						nativeItem(d, null, 0).revision !== item.revision
+					)
+						conflict();
+					evidence.returnTo = {
+						workspaceId: d.workspaceId,
+						taskId: d.binding.workspaceTaskId,
+						taskCreatedAt: d.binding.taskCreatedAt,
+						sessionId: d.binding.conversationSessionId,
+						nativeSessionId: d.nativeConversationSessionId ?? null,
+						incarnationId: d.originRuntimeSessionIncarnationId,
+					};
+					if (
+						!(await dismissAgentRaisedPendingUserDecision(
+							d.workspaceId,
+							d.decisionId,
+							recordedAt,
+							"kanban_panel",
+							evidence,
+						))
+					)
+						conflict();
+				}
+				return async () => {
+					const deliveryOutcome = await enqueueReply(evidence, item, enqueue);
+					const updated = { ...receipt, deliveryOutcome };
+					await withRecordLock(async () => updateReceipt(updated));
+					return displayReceipt(updated, instanceId);
+				};
+			}
 			if (action.kind === "answer") {
 				const native = await findNative(item);
 				if (
@@ -338,7 +446,7 @@ export function createHandling(
 						throw new TRPCError({ code: "TIMEOUT", message: "提交结果尚待核对" });
 					if (accepted?.result === "cancelled") return accepted;
 					const stored = getRequest(action.requestId);
-					if (stored && !isDeepStrictEqual(stored.evidence.action, action)) conflict();
+					if (stored && !isDeepStrictEqual(stored.evidence.action, serializedAction)) conflict();
 					return accepted ?? conflict();
 				};
 			}
@@ -349,6 +457,8 @@ export function createHandling(
 		return typeof result === "function" ? result() : result;
 	}
 	async function saveDraft(input: CockpitDraft) {
+		if (!scanOutboundWorkingAgentPromptForQuotaLeakage(JSON.stringify(input)).allowed)
+			throw new TRPCError({ code: "BAD_REQUEST", message: "草稿包含不能在这里保存的信息。" });
 		const item = await current(input.itemId);
 		if (
 			!item.capabilities.includes("answer") ||
@@ -357,6 +467,22 @@ export function createHandling(
 			input.questionId !== item.questionId
 		)
 			conflict();
+		if (item.source === "ask") {
+			const q = item.orderedQuestions[0],
+				a = input.orderedQuestionAnswers[0];
+			if (
+				!q ||
+				!a ||
+				input.orderedQuestionAnswers.length !== 1 ||
+				q.decisionQuestionId !== a.decisionQuestionId ||
+				!validOptionComments(q, a.optionComments) ||
+				new Set(a.selectedOptionIds).size !== a.selectedOptionIds.length ||
+				a.selectedOptionIds.some((id) => !q.options.some((o) => o.optionId === id)) ||
+				(q.selectionMode === "single" && a.selectedOptionIds.length > 1)
+			)
+				conflict();
+			return withRecordLock(async () => saveQuestionDraft(input));
+		}
 		const native = await findNative(item);
 		if (!native || nativeItem(native, item.sourceRef.instanceId, 0).revision !== item.revision) conflict();
 		const saved = await saveAgentRaisedPendingUserDecisionAnswerDraft(native.workspaceId, {
@@ -372,7 +498,9 @@ export function createHandling(
 		saveDraft,
 		async listRecentHandlingRequests() {
 			await recoverHandlingRecords();
-			return recentReceipts();
+			const rows = recentReceiptEntries();
+			await reconcileReplies(rows);
+			return rows.map((e) => e.receipt);
 		},
 		async getHandlingResult(input: { itemId: string; requestId: string }) {
 			await recoverHandlingRecords();

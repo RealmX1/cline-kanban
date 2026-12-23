@@ -142,6 +142,18 @@ function isMonitoringNotificationEntry(entry: QueuedTaskPromptDeliveryEntry): bo
 	return entry.programmaticInjectionLedgerReceiptLink?.injectionSource === MONITORING_NOTIFICATION_SOURCE;
 }
 
+function isQuestionReply(entry: QueuedTaskPromptDeliveryEntry) {
+	return entry.programmaticInjectionLedgerReceiptLink?.injectionSource === "question-reply";
+}
+const invalidQuestionSettlement: QueuedTaskPromptDeliverySettlement = {
+	outcome: "cancelled",
+	failureNote: "提问会话已变或暂不可接收，处理记录已保留。",
+	terminalDeliveryReceiptForInjectionLedger: {
+		status: "delivery_failed",
+		reason: "cancelled_before_delivery",
+		failureNote: "原提问会话无法核实。",
+	},
+};
 function isChairEntry(entry: QueuedTaskPromptDeliveryEntry) {
 	return entry.programmaticInjectionLedgerReceiptLink?.injectionSource === "chief_of_staff";
 }
@@ -228,6 +240,13 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		summary: RuntimeTaskSessionSummary,
 	) => Promise<boolean>;
 	// 工作监控摘要写入前复核监督订阅资格：退订或资格失效在写入前取消并放行后续队列；暂时不可读则只暂缓不取消。
+	checkQuestionReply?: (
+		workspaceId: string,
+		sessionId: string,
+		taskId: string,
+		key: string,
+		final: boolean,
+	) => Promise<boolean>;
 	checkChairDelivery?: (
 		workspace: string,
 		taskId: string,
@@ -834,6 +853,26 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			entry: QueuedTaskPromptDeliveryEntry,
 			final = false,
 		): Promise<MonitoringDeliveryAuthorizationVerdict> => {
+			if (isQuestionReply(entry)) {
+				const link = entry.programmaticInjectionLedgerReceiptLink;
+				if (!link || !deps.checkQuestionReply) return "unauthorized";
+				const snapshot = deps.getTaskSessionSummary(workspaceId, taskId);
+				const liveness = snapshot && resolveSessionFacets(snapshot).liveness;
+				if (!final && (liveness === "starting" || liveness === "retrying")) return "indeterminate";
+				try {
+					return (await deps.checkQuestionReply(
+						workspaceId,
+						taskId,
+						link.injectionLedgerTaskId ?? taskId,
+						link.injectionLedgerIdempotencyKey,
+						final,
+					))
+						? "authorized"
+						: "unauthorized";
+				} catch {
+					return "indeterminate";
+				}
+			}
 			if (isChairEntry(entry)) {
 				const link = entry.programmaticInjectionLedgerReceiptLink;
 				const owner =
@@ -876,7 +915,10 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		// - deferred（订阅有效但监督卡搁置/Stop/暂移出列）：按未写入退回监控保留跨日恢复与合批，并放行后续普通消息；
 		// - indeterminate（状态暂时不可读）：只暂缓不写入、也不取消；
 		// - 离线会话：不唤醒，按未写入退回监控等待恢复。
-		if (headEntry && (isMonitoringNotificationEntry(headEntry) || isChairEntry(headEntry))) {
+		if (
+			headEntry &&
+			(isQuestionReply(headEntry) || isMonitoringNotificationEntry(headEntry) || isChairEntry(headEntry))
+		) {
 			const authVerdict = await checkMonitoringEntryAuthorization(headEntry);
 			if (authVerdict === "unauthorized" || authVerdict === "deferred") {
 				const reason = resolveBlockReasonForEntry(workspaceId, headEntry, summary);
@@ -890,11 +932,13 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 					workspaceId,
 					taskId,
 					[headEntry.queueEntryId],
-					isChairEntry(headEntry)
-						? invalidChairSettlement
-						: authVerdict === "unauthorized"
-							? unsubscribedMonitoringSettlement
-							: deferredMonitoringSettlement,
+					isQuestionReply(headEntry)
+						? invalidQuestionSettlement
+						: isChairEntry(headEntry)
+							? invalidChairSettlement
+							: authVerdict === "unauthorized"
+								? unsubscribedMonitoringSettlement
+								: deferredMonitoringSettlement,
 					(entry) =>
 						!stopped &&
 						!newDispatchAttemptsArePausedForRuntimeHandover &&
@@ -1153,7 +1197,7 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		const summaryAtSend = deps.getTaskSessionSummary(workspaceId, taskId);
 		const scope = deps.resolveWorkspaceScope(workspaceId);
 		const claimedMonitoringAuth =
-			isMonitoringNotificationEntry(claimedHead) || isChairEntry(claimedHead)
+			isQuestionReply(claimedHead) || isMonitoringNotificationEntry(claimedHead) || isChairEntry(claimedHead)
 				? await checkMonitoringEntryAuthorization(claimedHead)
 				: "authorized";
 		if (
@@ -1246,6 +1290,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 				current.dispatchIdempotencyKey !== dispatchIdempotencyKey
 			)
 				throw new Error("排队投递已取消或失效，未继续写入终端。");
+			if (isQuestionReply(claimedHead) && phase !== "after_transport_write") {
+				const verdict = await checkMonitoringEntryAuthorization(current, true);
+				if (verdict === "indeterminate") throw new Error("暂时无法核验提问会话，未继续写入。");
+				if (!isQuestionReply(current) || verdict !== "authorized") {
+					blockedUnsubscribedBeforeWrite = true;
+					throw new Error("原提问会话不可核实，未继续投递。");
+				}
+			}
 			if (isChairEntry(claimedHead) && phase !== "after_transport_write") {
 				const verdict = await checkMonitoringEntryAuthorization(current, phase === "before_first_transport_write");
 				if (!isChairEntry(current) || verdict !== "authorized") {
@@ -1315,15 +1367,18 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 										claimedHead,
 										deps.getTaskSessionSummary(workspaceId, taskId),
 									))))));
-			const settlement = unsubscribedBlocked
-				? isChairEntry(claimedHead)
-					? invalidChairSettlement
-					: unsubscribedMonitoringSettlement
-				: deferredByAuth
-					? deferredMonitoringSettlement
-					: deferred
-						? offlineMonitoringSettlement
-						: outcome;
+			const settlement =
+				unsubscribedBlocked && isQuestionReply(claimedHead)
+					? invalidQuestionSettlement
+					: unsubscribedBlocked
+						? isChairEntry(claimedHead)
+							? invalidChairSettlement
+							: unsubscribedMonitoringSettlement
+						: deferredByAuth
+							? deferredMonitoringSettlement
+							: deferred
+								? offlineMonitoringSettlement
+								: outcome;
 			const settled = await settleHandedOffRun(
 				workspaceId,
 				taskId,

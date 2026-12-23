@@ -260,6 +260,8 @@ import type {
 } from "../core/api-contract";
 import {
 	authorizedUnretainableSessionHandoverSchema,
+	cockpitAnnotationsQuerySchema,
+	cockpitAnnotationsSchema,
 	cockpitConflictSchema,
 	cockpitConflictTargetSchema,
 	cockpitDraftSchema,
@@ -579,6 +581,8 @@ import {
 	runtimeWorktreeEnsureRequestSchema,
 	runtimeWorktreeEnsureResponseSchema,
 	TASK_ESTIMATED_COST_DEFAULT_WINDOW_MINUTES,
+	taskAskRequestSchema,
+	taskAskResultSchema,
 	taskMessageDraftListRequestSchema,
 	taskMessageDraftListResponseSchema,
 	taskMessageDraftSaveRequestSchema,
@@ -1151,6 +1155,11 @@ export interface RuntimeTrpcContext {
 		write(ctx: RuntimeTrpcContext, scope: RuntimeTrpcWorkspaceScope, input: ChairRequest): Promise<ChairReceipt>;
 	};
 	cockpit?: CockpitService;
+	askTaskQuestion?: (
+		scope: RuntimeTrpcWorkspaceScope,
+		caller: Awaited<ReturnType<typeof resolveKanbanActorFromRequestOriginEvidence>>,
+		input: z.infer<typeof taskAskRequestSchema>,
+	) => Promise<z.infer<typeof taskAskResultSchema>>;
 	cockpitSessionId?: string;
 	chiefConversation?: ConversationConnection;
 	registerCockpitSource?: (input: CockpitMaterial | CockpitConflict) => Promise<CockpitRegistration>;
@@ -2681,6 +2690,33 @@ const conversationRouter = t.router({
 });
 // 私有查询使用 POST，避免目标及证据引用进入请求 URL。
 const cockpitRouter = t.router({
+	ask: workspaceProcedure
+		.input(taskAskRequestSchema)
+		.output(taskAskResultSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (
+				ctx.peerKanbanInstanceAccessorPrincipal ||
+				ctx.browserViewingPeerKanbanInstanceProjectId ||
+				ctx.hasBrowserRequestOriginHeaders ||
+				ctx.chair
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			const caller = await resolveKanbanActorFromRequestOriginEvidence(
+				ctx.kanbanRequestOriginActorEvidence,
+				createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles(),
+			);
+			if (!ctx.askTaskQuestion) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+			const answer = await ctx.askTaskQuestion(ctx.workspaceScope, caller, input);
+			if ("ask" in input) ctx.onCockpitSourceChange?.();
+			return answer;
+		}),
+	listAnnotations: cockpitProcedure
+		.input(cockpitAnnotationsQuerySchema)
+		.output(cockpitAnnotationsSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.cockpitSessionId || !ctx.cockpit.listAnnotations) throw new TRPCError({ code: "FORBIDDEN" });
+			return ctx.cockpit.listAnnotations(input);
+		}),
 	getConflict: cockpitProcedure
 		.input(cockpitConflictTargetSchema)
 		.output(cockpitItemSchema.nullable())

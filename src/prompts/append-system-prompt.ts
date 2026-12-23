@@ -158,6 +158,8 @@ ${renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()}
 
 ${renderAgentWorkDelegationSelectionGuidance()}
 
+有选项的决策用 task ask --file <JSON>，写明主要维度和真正拉开差距的维度，逐项列利弊与推荐理由。可自决偏好显式填 purpose=preference，须本人许可填 authorization。原生工具无法传结构时用此入口，登记后结束本轮。会话无法绑定时只用原生提问，把逐项利弊写入题面，不重复发题。标注退回须改问或补材料，「没意见」仅在已有权限内按推荐处理并说明，不算授权。格式见按需操作参考。
+
 按需操作（含可视化发布/预览、侧会话、关系、scratch 目录与紧凑查询选项）：\`${commandReferencePath}\`。
 引用/复用其他任务用 work-unit assert-reference-relation；跨任务交接写入 KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY 或已提交文件；需随迁移保留的大草稿写入 KANBAN_TASK_SCRATCH_DIR（≤64 MiB，禁存凭据）。
 侧会话（task conversation-session create / split-to-independent-task）先 list/get 复用、共享目录先划清文件责任；普通消息/等待/恢复走通用入口，人工 rewind 和 checkpoint 按用户授权使用。`;

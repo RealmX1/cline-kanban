@@ -209,9 +209,9 @@ export function ConversationCard({
 							</span>
 						) : item.section === "held" ? (
 							item.revisitAt ? (
-								`已留中 · ${new Date(item.revisitAt).toLocaleString()}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）再看`
+								`稍后再定 · ${new Date(item.revisitAt).toLocaleString()}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）再看`
 							) : (
-								"已留中"
+								"稍后再定"
 							)
 						) : conflictRef ? (
 							"已知矛盾"
@@ -251,7 +251,7 @@ export function ConversationCard({
 							</Button>
 						)}
 					</div>
-					{item.source === "native" && (
+					{(item.source === "native" || item.source === "ask") && (
 						<CockpitActions
 							channel="conversation"
 							expanded={!!answer && expanded}

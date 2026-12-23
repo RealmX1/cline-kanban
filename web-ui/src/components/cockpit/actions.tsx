@@ -5,10 +5,12 @@ import type {
 	CockpitReceipt,
 } from "@runtime-contract";
 import { CalendarClock, CheckCircle2, MessageSquarePlus } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { cockpitClient } from "./entry";
+import { QuestionNote, QuestionOptions } from "./question";
 import { accessLost, confirmAccess, hasPendingSubmission, type OnChange, requestKey, useRequest } from "./request";
 
 type ItemProps = { item: CockpitItem; onChange: OnChange };
@@ -61,6 +63,7 @@ function sameAnswers(a: Answer[], b: Answer[]) {
 			const other = b[i];
 			return (
 				!!other &&
+				JSON.stringify(answer.optionComments ?? []) === JSON.stringify(other.optionComments ?? []) &&
 				answer.decisionQuestionId === other.decisionQuestionId &&
 				(answer.freeformText ?? "") === (other.freeformText ?? "") &&
 				answer.selectedOptionIds.length === other.selectedOptionIds.length &&
@@ -75,13 +78,16 @@ function Answers({
 	item,
 	disabled,
 	onSubmit,
+	controls,
+	footer,
 	onChange,
 }: ItemProps & {
 	refreshing: boolean;
 	disabled: boolean;
 	onSubmit: (answers: Answer[]) => void;
+	controls?: (answers: Answer[]) => ReactNode;
+	footer?: HTMLElement | null;
 }) {
-	const formId = useId();
 	const draftKey = requestKey(item);
 	const [edit, setEdit] = useState(() => drafts.get(draftKey)?.latest);
 	const latest = useRef(item);
@@ -188,79 +194,45 @@ function Answers({
 		publish(group, { version: Math.max(Date.now(), version + 1, remote + 1), answers: next, status: "dirty" });
 	}
 	const complete = answers.length > 0 && answers.every((a) => a.freeformText?.trim() || a.selectedOptionIds.length);
+	const submit = (
+		<Button
+			variant="primary"
+			className="ml-auto min-h-11 flex-1 px-2 @min-[424px]:flex-none @min-[560px]:px-4"
+			disabled={!complete || disabled || refreshing}
+			onClick={() => onSubmit(answers)}
+			icon={<CheckCircle2 className="hidden @min-[345px]:@max-[424px]:block @min-[560px]:block" size={16} />}
+		>
+			提交回答
+		</Button>
+	);
+	const bar = (
+		<div className="flex min-w-0 flex-wrap items-center gap-1.5 @min-[424px]:flex-nowrap @min-[560px]:gap-2">
+			{controls?.(answers)}
+			{submit}
+		</div>
+	);
 	return (
-		<div className="space-y-4">
+		<div className="@container min-w-0 space-y-3">
 			{item.orderedQuestions.map((q, index) => {
 				const answer = answers[index];
-				if (!answer) return null;
-				return (
-					<fieldset key={q.decisionQuestionId} disabled={disabled} className="space-y-2">
-						<legend className="mb-1 text-sm font-semibold">{q.headerMarkdown ?? q.questionMarkdown}</legend>
-						{q.headerMarkdown && <p>{q.questionMarkdown}</p>}
-						{q.options.map((o) => (
-							<label
-								key={o.optionId}
-								className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border border-border-bright px-3 py-2.5 hover:bg-surface-2 has-checked:border-accent has-checked:bg-accent/10"
-							>
-								<input
-									className="mt-1 accent-accent"
-									type={q.selectionMode === "multiple" ? "checkbox" : "radio"}
-									name={`${formId}-${q.decisionQuestionId}`}
-									checked={answer.selectedOptionIds.includes(o.optionId)}
-									onChange={(e) => {
-										const selected = e.currentTarget.checked;
-										change(q.decisionQuestionId, (a) => ({
-											...a,
-											selectedOptionIds:
-												q.selectionMode === "single"
-													? [o.optionId]
-													: selected
-														? [...a.selectedOptionIds, o.optionId]
-														: a.selectedOptionIds.filter((id) => id !== o.optionId),
-										}));
-									}}
-								/>
-								<span className="min-w-0">
-									{o.label}
-									{o.description && (
-										<span className="mt-1 block text-xs text-text-secondary">{o.description}</span>
-									)}
-									{o.previewText && (
-										<span className="mt-2 block whitespace-pre-wrap font-mono text-xs">{o.previewText}</span>
-									)}
-								</span>
-							</label>
-						))}
-						{q.allowsFreeformAnswer && (
-							<textarea
-								className="w-full rounded-md border border-border-bright bg-surface-0 p-3 text-base"
-								aria-label={`第 ${index + 1} 问回答`}
-								placeholder="写下回答或补充说明"
-								maxLength={32000}
-								value={answer.freeformText ?? ""}
-								onChange={(e) => {
-									const text = e.currentTarget.value;
-									change(q.decisionQuestionId, (a) => ({ ...a, freeformText: text || null }));
-								}}
-							/>
-						)}
-					</fieldset>
-				);
+				return answer ? (
+					<QuestionOptions
+						key={q.decisionQuestionId}
+						question={q}
+						headline={item.headline}
+						index={index}
+						answer={answer}
+						change={(update) => change(q.decisionQuestionId, update)}
+						disabled={disabled}
+					/>
+				) : null;
 			})}
-			<div className="flex flex-wrap items-center gap-3">
-				<Button
-					variant="primary"
-					className="min-h-11"
-					disabled={!complete || disabled || refreshing}
-					onClick={() => onSubmit(answers)}
-					icon={<CheckCircle2 size={16} />}
-				>
-					提交回答
-				</Button>
-				<small role="status" className="text-text-secondary">
+			{draftNotice && (
+				<p role="status" className="text-xs text-text-secondary">
 					{draftNotice}
-				</small>
-			</div>
+				</p>
+			)}
+			{footer ? createPortal(bar, footer) : bar}
 		</div>
 	);
 }
@@ -281,7 +253,7 @@ function receiptNotice(receipt: CockpitReceipt, item: CockpitItem) {
 	if (receipt.result === "cancelled") return "未受理，已取消";
 	// 原生确答会更新处理版本。详情已经反映这次取代时，无需再播报原提交。
 	if (
-		receipt.kind === "answer" &&
+		["answer", "returnQuestion", "noOpinion"].includes(receipt.kind) &&
 		item.section === "handled" &&
 		item.handling &&
 		(receipt.result === "recorded" || item.handlingVersion !== receipt.handlingVersion)
@@ -299,6 +271,7 @@ function receiptNotice(receipt: CockpitReceipt, item: CockpitItem) {
 
 export function CockpitActions({
 	channel = "cockpit",
+	footer,
 	expanded = true,
 	refreshing = false,
 	move,
@@ -310,6 +283,7 @@ export function CockpitActions({
 	closePart,
 }: ItemProps & {
 	channel?: "cockpit" | "conversation";
+	footer?: HTMLElement | null;
 	expanded?: boolean;
 	refreshing?: boolean;
 	move: (href: string) => void;
@@ -388,14 +362,73 @@ export function CockpitActions({
 	}
 	const answered =
 		typeof answerRequest.notice !== "string" &&
-		answerRequest.notice.kind === "answer" &&
+		["answer", "returnQuestion", "noOpinion"].includes(answerRequest.notice.kind) &&
 		answerRequest.notice.result !== "cancelled";
 	useEffect(() => {
 		if (answered || item.section === "handled") drafts.delete(requestKey(item));
 	}, [answered, item]);
+	const annotation = !compact && capabilities.includes("returnQuestion") && item.questionId && (
+		<QuestionNote
+			item={item}
+			disabled={disabled || refreshing}
+			send={(decisionQuestionId, text) =>
+				void submit({
+					...body,
+					kind: "returnQuestion",
+					decisionQuestionId,
+					text,
+					questionId: item.questionId ?? "",
+					requestId: crypto.randomUUID(),
+				})
+			}
+		/>
+	);
+	const later = (capabilities.includes("hold") || capabilities.includes("reschedule")) && (
+		<Button
+			className="min-h-11 flex-1 px-1.5 @min-[424px]:flex-none @min-[560px]:px-3"
+			disabled={disabled}
+			icon={<CalendarClock className="hidden @min-[345px]:@max-[424px]:block @min-[560px]:block" size={16} />}
+			onClick={() => setMode("hold")}
+		>
+			{held ? "改时间" : "稍后再定"}
+		</Button>
+	);
+	const controls = (answers: Answer[]) =>
+		compact ? null : (
+			<>
+				{annotation && <div className="flex min-w-0 basis-full @min-[424px]:flex-1">{annotation}</div>}
+				{later}
+				{capabilities.includes("noOpinion") && (
+					<Button
+						className="min-h-11 flex-[1.22] px-1 @min-[424px]:flex-none @min-[560px]:px-3"
+						title={
+							answers.some((a) => a.selectedOptionIds.length || a.freeformText?.trim())
+								? "请先清除选择和自由回答，选项评论将一并送出"
+								: "不代表授权，由提问方按推荐处理并说明"
+						}
+						disabled={
+							disabled || refreshing || answers.some((a) => a.selectedOptionIds.length || a.freeformText?.trim())
+						}
+						onClick={() =>
+							void submit({
+								...body,
+								kind: "noOpinion",
+								questionId: item.questionId ?? "",
+								optionComments: answers[0]?.optionComments,
+								requestId: crypto.randomUUID(),
+							})
+						}
+					>
+						没意见，你们定
+					</Button>
+				)}
+			</>
+		);
 	const answer = expanded && !answered && capabilities.includes("answer") && item.questionId && (
 		<Answers
 			key={requestKey(item)}
+			footer={footer}
+			controls={controls}
 			onChange={onChange}
 			refreshing={refreshing}
 			item={item}
@@ -436,16 +469,8 @@ export function CockpitActions({
 						现在看
 					</Button>
 				)}
-				{(capabilities.includes("hold") || capabilities.includes("reschedule")) && (
-					<Button
-						className="min-h-11"
-						disabled={disabled}
-						icon={<CalendarClock size={16} />}
-						onClick={() => setMode("hold")}
-					>
-						{held ? "改时间" : "留中"}
-					</Button>
-				)}
+				{!answer && !answered && later}
+				{!answer && !answered && annotation}
 				{capabilities.includes("acceptAsIs") && (
 					<Button
 						className="min-h-11"
@@ -458,6 +483,7 @@ export function CockpitActions({
 				{capabilities.includes("comment") && (
 					<Button
 						className="min-h-11"
+						variant="ghost"
 						disabled={commentDisabled}
 						icon={<MessageSquarePlus size={16} />}
 						onClick={() => setMode("comment")}
@@ -552,7 +578,7 @@ export function CockpitActions({
 								onChange={(e) => setTime(e.currentTarget.value)}
 							/>
 							<p className="text-xs text-text-secondary">
-								按本地时间，到期回到待决清单。留中不会批准或解除阻塞。
+								按本地时间，到期回到待决清单。稍后再定不会批准或解除阻塞。
 							</p>
 							<Button
 								variant="primary"
@@ -567,7 +593,7 @@ export function CockpitActions({
 									})
 								}
 							>
-								确认留中
+								确认稍后再定
 							</Button>
 						</>
 					) : (

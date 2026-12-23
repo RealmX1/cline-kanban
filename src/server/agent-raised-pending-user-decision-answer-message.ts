@@ -62,6 +62,18 @@ export function buildAgentRaisedPendingUserDecisionAnswerMessage(
 		if (freeformText) {
 			lines.push(selectedLabels.length > 0 ? `用户补充：${freeformText}` : `用户自由回答：${freeformText}`);
 		}
+		for (const comment of questionAnswer?.optionComments ?? []) {
+			const option = question.options.find((o) => o.optionId === comment.optionId);
+			if (option && comment.text.trim())
+				lines.push(
+					"选项评论（" +
+						(selectedOptionIds.includes(comment.optionId) ? "已选" : "未选") +
+						"，" +
+						option.label +
+						"）：" +
+						comment.text,
+				);
+		}
 		if (selectedLabels.length === 0 && !freeformText) {
 			lines.push("", "我没有选择任何选项，也未填写自由回答。");
 		}

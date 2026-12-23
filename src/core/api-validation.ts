@@ -329,6 +329,7 @@ export function parseAnswerAgentRaisedPendingUserDecisionRequest(
 							.map((optionId) => optionId.trim())
 							.filter((optionId) => optionId !== ""),
 						freeformText: answer.freeformText?.trim() || null,
+						...(answer.optionComments ? { optionComments: answer.optionComments } : {}),
 					})),
 				}
 			: {}),

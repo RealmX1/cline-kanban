@@ -233,6 +233,7 @@ function createHarness(
 			typeof createQueuedTaskPromptDeliveryDispatcher
 		>[0]["onProjectedQueueChanged"];
 		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery?: QueuedTaskPromptDeliveryDispatcherDependencies["wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery"];
+		checkQuestionReply?: QueuedTaskPromptDeliveryDispatcherDependencies["checkQuestionReply"];
 		isMonitoringDeliveryAuthorized?: QueuedTaskPromptDeliveryDispatcherDependencies["isMonitoringDeliveryAuthorized"];
 	} = {},
 ) {
@@ -257,6 +258,7 @@ function createHarness(
 		resolveWorkspaceScope: (workspaceId) => ({ workspaceId, workspacePath: "/repo" }),
 		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery:
 			options.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery,
+		checkQuestionReply: options.checkQuestionReply,
 		isMonitoringDeliveryAuthorized: options.isMonitoringDeliveryAuthorized,
 		sendThroughTaskChatTransports: async (
 			_scope,
@@ -2325,6 +2327,47 @@ describe("被看板空闲回收的会话：程序化队首唤醒后投递", () =
 		expect((await readLedgerRecord())?.terminal_delivery_status).toBe("delivered_and_submit_confirmed");
 	});
 
+	it.each(["pty", "acp"] as const)(
+		"%s 驾驶舱回复在实际写入前复查，提问会话变更则取消并保留记录",
+		async (transport) => {
+			const checks: boolean[] = [];
+			const subject = harness({
+				unifiedTaskChatTransport: transport,
+				checkQuestionReply: async (workspace, session, task, key, final) => {
+					if (workspace !== WORKSPACE_ID || task !== TASK_ID || session !== TASK_ID || key !== KEY) return false;
+					checks.push(final);
+					return !final;
+				},
+			});
+			subject.observe(stoppedSummary(1));
+			await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "印刷问题回复", "question-reply");
+			expect(checks).toContain(false);
+			expect(checks).toContain(true);
+			expect(await readLedgerRecord(KEY)).toMatchObject({
+				terminal_delivery_status: "delivery_failed",
+				terminal_delivery_failure_reason: "cancelled_before_delivery",
+				terminal_delivery_failure_detail: "原提问会话无法核实。",
+			});
+		},
+	);
+	it("提问归属短暂不可读时保留队首，恢复后只投一次", async () => {
+		let readable = false;
+		const subject = harness({
+			checkQuestionReply: async () => {
+				if (!readable) throw new Error("read unavailable");
+				return true;
+			},
+		});
+		subject.observe(stoppedSummary(1));
+		await subject.enqueueProgrammatic(60_000, true, KEY, undefined, "问题标注", "question-reply");
+		expect(subject.sends).toHaveLength(0);
+		expect(await readStates()).toEqual(["queued"]);
+		readable = true;
+		subject.dispatcher.requestDispatchAttempt(WORKSPACE_ID, TASK_ID);
+		await subject.dispatcher.whenIdle();
+		expect(subject.sends).toHaveLength(1);
+		expect((await readLedgerRecord(KEY))?.terminal_delivery_status).toBe("delivered_and_submit_confirmed");
+	});
 	it("监控摘要排队等待期间退订：写前立即取消不落终端，后续普通消息照常投递", async () => {
 		let authorized = true;
 		const subject = harness({

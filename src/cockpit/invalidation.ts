@@ -91,6 +91,7 @@ export function createInvalidation() {
 					if (
 						!file ||
 						file === "handling.sqlite" ||
+						file === "task-message-injections.json" ||
 						file === "sources.sqlite" ||
 						file === "post-deploy-verification-state.json" ||
 						file === "guided-verification-state.json" ||

@@ -86,3 +86,36 @@ GitHub 工作优先 `gh issue view <number> --json title,body,comments,labels,st
 工作树中的任务命令必须指向主仓库。POSIX 可通过 `dirname "$(git rev-parse --git-common-dir)"` 得到；其他 shell 分步读取。当前任务 ID 以启动身份为准，不能从派生工作树目录重推。
 
 交接文件落在 `KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY` 或已提交文件，不能使用机器重启会清空的临时目录；需要随跨设备迁移保留的大草稿或临时分析产物可写入 `KANBAN_TASK_SCRATCH_DIR`（软上限 64 MiB，严禁放入 `.env`、私钥或凭据）。
+
+## 把选择题送到驾驶舱
+
+需要本人决策时，通过当前任务的绑定 CLI 运行 `task ask --file <JSON 文件路径>`。一个文件对应一道题。在私有 scratch 准备 JSON，不把真实题面提交进仓库。原生工具不能携带结构时用此入口，同一问题只发一次。登记后结束当前回合让会话接收回复，不在本回合轮询。必要时用 `task ask --result <requestId>` 查自己的原题。相同请求号只认原题。改问用新号并填 `supersedes` 指向同会话原请求号，旧题只读，原标注仍可查。不能撤销用户已经给出的答案。
+
+只在有原生会话身份的绑定任务里使用。没有该身份的会话（例如 Kimi、OMP）或明确拒绝登记时，改用原生工具，将各维度的利弊直接写入题面。原生题不推测结构或授权范围。登记结果不明时，用原号核对，不另起第二题。
+
+```json
+{
+  "requestId": "print-paper-v1",
+  "question": "展厅图录内页选哪种纸？",
+  "purpose": "preference",
+  "options": [
+    {"optionId": "matte", "label": "哑粉纸"},
+    {"optionId": "gloss", "label": "亮光铜版纸"}
+  ],
+  "recommendation": {"optionId": "matte", "reason": "顶灯下反光少，适合现场翻阅。"},
+  "dimensions": [
+    {"name": "展厅翻阅", "options": [
+      {"optionId": "matte", "pro": "斜看反光少", "con": "摩擦后易留亮痕"},
+      {"optionId": "gloss", "pro": "表面易擦拭", "con": "顶灯下反光强"}
+    ]},
+    {"name": "色彩表现", "options": [
+      {"optionId": "matte", "pro": "肤色过渡自然", "con": "黑色略浅"},
+      {"optionId": "gloss", "pro": "暗部浓郁", "con": "肤色偏艳"}
+    ]}
+  ]
+}
+```
+
+优先写这个问题最重要的维度，再写真正拉开选项差距的维度。每行覆盖全部选项，逐项说明好处与代价，给出推荐选项号和依据。不要猜测未知事实。单选默认，允许多选时加 `"selectionMode": "multiple"`。保留用户自行写答案的空间。
+
+普通决策用 `decision`（默认）。只有可在现有权限内自行处理的偏好才用 `preference`。删除、对外发布等须本人批准的事项用 `authorization`，继续遵守原有审批入口。不得把权限弹窗、计划审批、临时发布确认转成偏好题或绕过授权。没意见时按原推荐在已有权限内处理并说明，不能记作用户决定或授权。标注退回后改问、补材料或在已有权限内自行决定。选项评论不等于选中该选项。

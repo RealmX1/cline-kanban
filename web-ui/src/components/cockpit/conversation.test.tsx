@@ -266,7 +266,7 @@ it("暂时读失败可在同一世代重试，留中显示再看时间", async (
 	expect(container.textContent).toContain("暂时无法读取引用");
 	expect(container.textContent).not.toContain("原引用不可用");
 	await act(async () => container.querySelector("button")?.click());
-	expect(container.textContent).toContain("已留中");
+	expect(container.textContent).toContain("稍后再定");
 	expect(container.textContent).toContain("再看");
 	expect(container.textContent).not.toContain("在等你");
 	expect(container.textContent).toContain("一起打样");
@@ -319,6 +319,7 @@ it("非当前项刷新不打断正在编辑的答卷，快速收起再展开保�
 		<ConversationCard {...props} reference={reference} generation={generation} expanded={expanded} />
 	);
 	await act(async () => root.render(card("before", true)));
+	act(() => click("自己写答案（可不选）"));
 	const field = container.querySelector("textarea");
 	if (!field) throw new Error("缺少答卷");
 	field.focus();

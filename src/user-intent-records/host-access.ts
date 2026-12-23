@@ -178,7 +178,7 @@ export type ReadCockpitEvidence = (recordId: string) => {
 					freeformText: string | null;
 				}[];
 		  }
-		| { kind: "hold" | "resume" | "reschedule" | "cancelUnreceived" | "acceptAsIs" }
+		| { kind: "noOpinion" | "returnQuestion" | "hold" | "resume" | "reschedule" | "cancelUnreceived" | "acceptAsIs" }
 	);
 	answers: readonly {
 		question: string;
