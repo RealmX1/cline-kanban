@@ -436,6 +436,83 @@ describe("queued-task-prompt-delivery-store — 重启后再确认", () => {
 	});
 });
 
+describe("queued-task-prompt-delivery-store — 手动放行触限暂扣", () => {
+	const release = (queueEntryIds: string[]): QueuedTaskPromptDeliveryMutation => ({
+		kind: "release_queued_prompt_deliveries_held_after_agent_turn_failure",
+		taskId: TASK_ID,
+		queueEntryIds,
+	});
+	const releasedAt = (snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot) =>
+		taskEntries(snapshot).map((entry) => entry.agentTurnFailureHoldReleasedByUserAtEpochMs);
+
+	it("只给点名的、仍在排队的条目盖时刻；再点一次推进时刻", () => {
+		const seeded = seedSnapshot([
+			{ queueEntryId: "q1", text: "A" },
+			{ queueEntryId: "q2", text: "B" },
+			{ queueEntryId: "q3", text: "C" },
+		]);
+		const withSettled = {
+			entriesByTaskId: {
+				[TASK_ID]: taskEntries(seeded).map((entry) =>
+					entry.queueEntryId === "q3" ? { ...entry, deliveryState: "settled_failed" as const } : entry,
+				),
+			},
+		};
+		const once = applyQueuedTaskPromptDeliveryMutation(withSettled, release(["q1", "q3"]), NOW + 10);
+		expect(releasedAt(once)).toEqual([NOW + 10, undefined, undefined]);
+		expect(taskEntries(once).map((entry) => entry.deliveryState)).toEqual(["queued", "queued", "settled_failed"]);
+		// 放行后又触限：要靠更新的时刻才能再放行一次。
+		expect(releasedAt(applyQueuedTaskPromptDeliveryMutation(once, release(["q1"]), NOW + 20))[0]).toBe(NOW + 20);
+	});
+
+	it("与下一条合并的几条作为一条消息发出，所以一并放行；没合并的不受影响", () => {
+		const seeded = seedSnapshot([
+			{ queueEntryId: "q1", text: "A" },
+			{ queueEntryId: "q2", text: "B" },
+			{ queueEntryId: "q3", text: "C" },
+		]);
+		const merged = {
+			entriesByTaskId: {
+				[TASK_ID]: taskEntries(seeded).map((entry) => ({
+					...entry,
+					deliverTogetherWithNextQueuedEntry: entry.queueEntryId === "q1",
+				})),
+			},
+		};
+		expect(releasedAt(applyQueuedTaskPromptDeliveryMutation(merged, release(["q1"]), NOW + 10))).toEqual([
+			NOW + 10,
+			NOW + 10,
+			undefined,
+		]);
+	});
+
+	it("失败重排出的新条目不继承旧的放行", () => {
+		const released = applyQueuedTaskPromptDeliveryMutation(
+			seedSnapshot([{ queueEntryId: "q1", text: "A" }]),
+			release(["q1"]),
+			NOW + 10,
+		);
+		const failed = {
+			entriesByTaskId: {
+				[TASK_ID]: taskEntries(released).map((entry) => ({ ...entry, deliveryState: "settled_failed" as const })),
+			},
+		};
+		const retried = applyQueuedTaskPromptDeliveryMutation(
+			failed,
+			{
+				kind: "retry_settled_failed_queued_prompt_delivery",
+				taskId: TASK_ID,
+				queueEntryId: "q1",
+				replacementQueueEntryId: "q1-retry",
+			},
+			NOW + 20,
+		);
+		const replacement = taskEntries(retried).find((entry) => entry.queueEntryId === "q1-retry");
+		expect(replacement?.deliveryState).toBe("queued");
+		expect(replacement?.agentTurnFailureHoldReleasedByUserAtEpochMs).toBeUndefined();
+	});
+});
+
 describe("queued-task-prompt-delivery-store — 过期与上限裁剪", () => {
 	it("过期的 queued 条目在下一次读-改-写时收敛成 expired", () => {
 		const seeded = seedSnapshot([{ queueEntryId: "q1", text: "A" }]);

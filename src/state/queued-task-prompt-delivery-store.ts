@@ -703,6 +703,8 @@ export function applyQueuedTaskPromptDeliveryMutation(
 			// 人手动重排的这一刻就是「人看见了」，不该再要求他为这条新条目确认一次。
 			survivedRuntimeRestartAtEpochMs: null,
 			humanReconfirmedAfterRuntimeRestartAtEpochMs: null,
+			// 旧条目当时的放行不替新条目作主：账号仍在受限时，新条目照样暂扣。
+			agentTurnFailureHoldReleasedByUserAtEpochMs: undefined,
 			// 这是一条**新**意图，托管权归重排它的这个实例，而不是当初排下原条目的那个。
 			custodianRuntimeProcessInstanceId: getThisRuntimeProcessInstanceId(),
 			// 人从 Queue tab 重排一条失败的程序化条目：那是**人**的新意图，不再是调用方那次投递——调用方的账本记录
@@ -712,6 +714,30 @@ export function applyQueuedTaskPromptDeliveryMutation(
 		return withExpiredAndOverflowingEntriesPruned(
 			withTaskEntries(snapshot, mutation.taskId, [...entries, requeued]),
 			nowEpochMs,
+		);
+	}
+
+	if (mutation.kind === "release_queued_prompt_deliveries_held_after_agent_turn_failure") {
+		// 只盖放行时刻，发不发仍由门控判定。重复点击推进时刻：上一次放行之后又触限的，要靠新的时刻才算数。
+		// 用户设了「与下一条合并」的几条本来就作为一条消息发出，所以一并放行，否则界面上它们还显示扣着、实际已经发了。
+		const awaitingEntries = entries.filter((entry) => isQueuedTaskPromptDeliveryAwaitingDispatch(entry, nowEpochMs));
+		const releasedQueueEntryIds = new Set(
+			awaitingEntries.flatMap((entry, index) =>
+				mutation.queueEntryIds.includes(entry.queueEntryId)
+					? collectQueuedTaskPromptDeliveryChainFromHead(awaitingEntries.slice(index)).map(
+							(chained) => chained.queueEntryId,
+						)
+					: [],
+			),
+		);
+		return withTaskEntries(
+			snapshot,
+			mutation.taskId,
+			entries.map((entry) =>
+				releasedQueueEntryIds.has(entry.queueEntryId)
+					? { ...entry, agentTurnFailureHoldReleasedByUserAtEpochMs: nowEpochMs }
+					: entry,
+			),
 		);
 	}
 

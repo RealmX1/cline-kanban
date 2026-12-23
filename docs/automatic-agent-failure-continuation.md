@@ -1,24 +1,48 @@
 # 容量不足与连接中断的自动恢复
 
-容量不足和连接中断共用 `automatic-agent-failure-continuation-coordinator.ts` 的调度、单飞、取消与恢复记录。Codex 通过已有原生投递账本发送 `system_continuation`；Claude 的网络恢复沿用 PTY 的分离 paste / Enter 和真实接受核验。
+容量不足和连接中断共用 `automatic-agent-failure-continuation-coordinator.ts` 的调度、单飞、取消与恢复记录。Codex 通过已有原生投递账本发送 `system_continuation`。
+
+Claude 出错停下时看板不续跑，见下一节。协调器里的 Claude 分支只服务旧版本留下、重启后读回的网络恢复记录：沿用 PTY 的分离 paste / Enter 和真实接受核验，收到 `StopFailure` 即取消。
+
+## Claude 出错停下
+
+Claude Code 的回合因 API 错误结束时不发 `Stop`，只发 `StopFailure`，stdin 的 `error` 是错误类型。2.1.357 交互会话实测：
+
+| 情形 | `error` | 何时触发 |
+| --- | --- | --- |
+| 订阅触限 | `rate_limit` | 立即 |
+| API key 返回 429 | `rate_limit` | Claude 自己重试用尽之后，默认约 3 分钟 |
+| 5xx、断网 | `server_error`（两者同值） | 同上 |
+| 登录失效、余额不足 | `authentication_failed`、`billing_error` | 立即 |
+
+子代理触限也发 `StopFailure`，但带 `agent_id`，不代表主会话停下，按子代理事件忽略。
+
+- **如实显示。** 会话记为 `userTurnKind=error`，通知一次。错误类型、时刻、活体与回合序号写进会话摘要的 `agentTurnFailureReportedByHarness`，开始新的一轮即清除，看板重启后仍在。看板不续跑，也不重发。
+- **等待恢复期间不回收。** 订阅登录的交互会话触限后会留在原地，到点自己继续。触限距今不足 5.5 小时，空闲回收直接跳过，不改回收期限；会话交给独立 PTY host 时，这段保护折算进孤儿回收期限。其他错误照常按空闲时长回收。
+- **排队消息暂扣。** 触限、登录与账单错误期间不发，否则只会再失败一次，还会取代 Claude 自己的等待。会话开始新的一轮、到了恢复时刻、满 5.5 小时、用户点「现在发送」（放行队首，以及设为与它合并的那几条），任一满足即放行。5xx 与断网不扣。人排的消息遇到会话已退出时，照实显示会话不在跑；程序化消息先按暂扣处理，免得为注定失败的投递唤醒已回收的会话。门控对外仍报 `agent_still_generating`，具体原因放在投影字段 `agentTurnFailureDeliveryHold`：来访实例按自己那份枚举解析投影，遇到不认识的值会丢掉整条消息。暂扣期间看板重启时，人排的消息保留，程序化消息按[既有规则](../.plan/docs/queued-task-prompt-delivery-semantics.md)判失败并回执发送方。
+- **恢复时刻**取自转录里那条错误记录的 `quotaLimits.resetsAt`，读不到就按 5.5 小时等。不解析终端文字。它是账号级配额信息，只由排队消息投递器按需读进内存，不写进会话摘要、投影、推流和界面；触限的活动正文也只写「已达到使用上限」，不带 Claude 原文里的恢复时间（见 [Quota-Blind 隔离](subscription-quota-observability-and-quota-blind-isolation.md)）。放行比恢复时刻晚 3 分钟，因为 Claude 要过一两分钟才真正继续。
+- **迟到的信号不算数。** 补送来的 `StopFailure` 若属于上一个进程或上一轮，整条忽略；`quota_auto_resume_fired` 只能重开本进程因触限停下、且不晚于该通知的那一轮。
+- **自己继续时**发 `Notification`（`quota_auto_resume_fired`），会话回到进行中。等待期间后台任务的完成通知会一次次唤醒 Claude、每次又立刻触限；状态照记，通知只响一次，正常完成过一轮后才重新计。
+
+恢复时刻在 5.5 到 24 小时之后的（例如周限额快重置时），Claude 仍会等；更久的它会停下来让用户选。看板到 5.5 小时就按普通空闲会话处理。
 
 ## 策略与可见状态
 
 | 原因 | 设置 | 退避 | 截止 |
 | --- | --- | --- | --- |
 | Codex 容量不足 | `codexModelCapacityErrorAutoContinuationEnabled`，默认 `true` | 30 秒、1 分钟、2 分钟、4 分钟、8 分钟，之后保持 8 分钟 | 从首次容量故障起 30 分钟 |
-| 网络中断 | 原有 `autoContinueOnConnectionDropEnabled` | 4 秒、15 秒、1 分钟、4 分钟、8 分钟，之后保持 8 分钟 | 保留原有无固定截止策略 |
+| Codex 网络中断 | 原有 `autoContinueOnConnectionDropEnabled` | 4 秒、15 秒、1 分钟、4 分钟、8 分钟，之后保持 8 分钟 | 保留原有无固定截止策略 |
 
 网络开关与容量开关独立。关闭立即取消对应恢复；重新开启只影响后续新故障，当前故障须通过明确的重试动作重新开启。自动提示被接受后立即再失败，沿用原 episode 与容量截止，不重新计时。关闭容量开关本身不会取消网络 episode；随后出现新容量故障时仍须交棒，不能借网络策略绕过关闭的容量设置。
 
-等待退避、查询机器证据、正在投递、未知结果核对均进入“等待自动恢复”，位于 Running 后、Cache warm 前。该分组不是新 Stage。首页、Focus View、手机列表、项目计数及 CLI 复用同一分组函数。只有接受与原生执行均确证才回 Running。Claude 可按可信对话进展结束恢复链，Codex 继续核对当前原生回合终态。元数据更新、Enter、终端重绘及错误暂时消失不算恢复。
+等待退避、查询机器证据、正在投递、未知结果核对均进入“等待自动恢复”，位于 Running 后、Cache warm 前。该分组不是新 Stage。首页、Focus View、手机列表、项目计数及 CLI 复用同一分组函数。只有接受与原生执行均确证才回 Running。Codex 继续核对当前原生回合终态，旧的 Claude 记录可按可信对话进展结束。元数据更新、Enter、终端重绘及错误暂时消失不算恢复。
 
 ## 身份、投递与取消
 
 - 每个 episode 绑定 workspace、任务 incarnation、对话、原生会话和进程代际；同一 episode 最多一个发送或核验操作。
 - 容量检测保留本回合归属、历史重播隔离、引用排除及异步身份复验。活动回合、问题、计划评审和权限模态不能被“立即重试”绕过。
 - Codex 复用原 thread，保留模型、推理档、Plan Mode 和权限。发生未知发送结果后，仅沿原消息标识与原发送日志补证，不切换 PTY，也不重新发一条提示。
-- Claude 在可能写出首个 paste 字节前保存发送意图和转录基线。跨重启只读原 managed receipt 与该基线后的原生转录，不重新粘贴正文。
+- 旧的 Claude 记录在可能写出首个 paste 字节前已保存发送意图和转录基线。跨重启只读原 managed receipt 与该基线后的原生转录，不重新粘贴正文。
 - 问题、计划评审、权限与补充输入模态只暂停发送，保留完整 facet、episode 与原截止；readiness 暂缺也只延期。确证尚未调用原生请求时才能撤回写前意图，崩溃后的未知意图继续只读核对。
 - 用户点击 Stop、人工终端输入、新任务消息、会话替换、主会话交接、搁置和结案撤销旧资格。同一旧错误的重绘不能复活已取消的 episode。
 - agent 自然 Stop 与 idle stall 的待交棒原因随 episode 持久保存，绑定实际发送边沿、当前投递及回合；登记投递期间的旧 Stop 不归属于新提示，迟到旧事件也不能覆盖当前交棒。当前提示的真实待交棒跨重启保留，恢复补证后补回 Review。Codex 必须核实原生 `completed`，工具活动可触发复核，恢复意图保留到原生终态或其他现有终止条件成立。

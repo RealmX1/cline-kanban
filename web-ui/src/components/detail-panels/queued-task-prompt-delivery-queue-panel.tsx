@@ -25,6 +25,7 @@ import {
 	Link2,
 	Link2Off,
 	RotateCcw,
+	Send,
 	X,
 } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
@@ -35,6 +36,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import type { QueuedTaskPromptDeliveryQueueController } from "@/hooks/use-queued-task-prompt-delivery-queue-controller";
 import type { QueuedTaskPromptDeliveryDebugReference } from "@/runtime/queued-task-prompt-delivery-debug-reference";
 import {
+	describeAgentTurnFailureDeliveryHold,
 	describeQueuedTaskPromptDeliveryLateConfirmation,
 	describeQueuedTaskPromptDeliveryMatchedHumanDelivery,
 	describeQueuedTaskPromptDeliveryStatusChip,
@@ -505,6 +507,7 @@ function PendingQueuedPromptRow({
 	controller: QueuedTaskPromptDeliveryQueueController;
 }): React.ReactElement {
 	const isInFlight = isQueuedTaskPromptDeliveryInFlight(projection);
+	const agentTurnFailureHoldWording = describeAgentTurnFailureDeliveryHold(projection.agentTurnFailureDeliveryHold);
 	const blockReasonWording = describeQueuedTaskPromptDispatchBlockReason(projection.dispatchBlockReason);
 	return (
 		<div
@@ -585,6 +588,25 @@ function PendingQueuedPromptRow({
 					>
 						保留
 					</Button>
+				</div>
+			) : agentTurnFailureHoldWording ? (
+				<div className="mt-1 flex items-center gap-1.5 text-[11px] leading-4 text-status-orange">
+					<AlertTriangle size={12} className="shrink-0" />
+					<span className="flex-1">{agentTurnFailureHoldWording}</span>
+					{/* 严格按队列顺序投递：放行后面的条目，队首仍会挡住它，点了等于没点。想先发它可以先上移。 */}
+					{isFirstPending ? (
+						<Button
+							variant="ghost"
+							size="xs"
+							icon={<Send size={12} />}
+							disabled={isTaskAgentExecutionDisabled}
+							onClick={() =>
+								void controller.releaseQueuedPromptDeliveryHeldAfterAgentTurnFailure(projection.queueEntryId)
+							}
+						>
+							现在发送
+						</Button>
+					) : null}
 				</div>
 			) : blockReasonWording ? (
 				<p className="mt-1 text-[11px] leading-4 text-text-tertiary">{blockReasonWording}</p>

@@ -11,6 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+	USAGE_LIMIT_SELF_RESUME_GRACE_MS,
+	USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS,
+} from "../../../src/core/agent-turn-failure-reported-by-harness";
 import type {
 	QueuedTaskPromptDeliveryMutation,
 	RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
@@ -119,6 +123,7 @@ function createHarness(
 		hasPendingPtyDelivery?: () => boolean;
 		custody?: DispatcherCustody;
 		reportExecutionAllowed?: () => Promise<boolean>;
+		readUsageLimitResetsAtMs?: () => Promise<number | null>;
 	} = {},
 ) {
 	let currentSummary: RuntimeTaskSessionSummary | null = null;
@@ -150,6 +155,7 @@ function createHarness(
 		},
 		createDispatchIdempotencyKey: () => `idem-${++idempotencyKeyCounter}`,
 		fallbackSweepIntervalMs: 60_000,
+		readClaudeCodeUsageLimitResetsAtMs: options.readUsageLimitResetsAtMs ?? (async () => null),
 		...(options.custody ? { runtimeProcessInstanceCustody: options.custody } : {}),
 	});
 	return {
@@ -386,6 +392,183 @@ describe("queued-task-prompt-delivery-dispatcher — 门控", () => {
 		);
 		await harness.dispatcher.whenIdle();
 		expect(harness.sends).toHaveLength(0);
+	});
+});
+
+describe("queued-task-prompt-delivery-dispatcher — 触限、登录与账单错误期间暂扣", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	// 巡检只负责发起，投递在后台完成。
+	async function sweep(harness: ReturnType<typeof createHarness>) {
+		await harness.dispatcher.runFallbackSweep();
+		await harness.dispatcher.whenIdle();
+	}
+
+	function failedSummary(
+		turnSequence: number,
+		failure: { failureType?: string; observedAtMs?: number } = {},
+	): RuntimeTaskSessionSummary {
+		const observedAtMs = failure.observedAtMs ?? Date.now();
+		return stoppedSummary(turnSequence, {
+			userTurnKind: "error",
+			lastAgentConversationUserHandoffObservation: {
+				observedAtMs,
+				signalConfidence: "harness_turn_complete",
+				turnSequence,
+			},
+			agentTurnFailureReportedByHarness: {
+				failureType: failure.failureType ?? "rate_limit",
+				observedAtMs,
+				runtimeSessionIncarnationId: "incarnation-1",
+				turnSequence,
+			},
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "claude",
+				nativeSessionId: "00000000-0000-4000-8000-000000000001",
+				transcriptPath: "/isolated/claude-transcript.jsonl",
+				observedAt: 1,
+			},
+		});
+	}
+
+	it("触限期间排入的消息不发；会话自己恢复并结束那一轮后只投一次", async () => {
+		const harness = createHarness();
+		harness.observe(failedSummary(3));
+		await harness.enqueue("q1", "继续下一步");
+		await harness.dispatcher.whenIdle();
+		await sweep(harness);
+		expect(harness.sends).toHaveLength(0);
+		expect(harness.broadcasts.at(-1)?.[TASK_ID]?.[0]).toMatchObject({
+			dispatchBlockReason: "agent_still_generating",
+			agentTurnFailureDeliveryHold: { failureType: "rate_limit" },
+		});
+
+		// 限制解除，Claude 自己开始新的一轮：记录已清除，但 agent 在干活，仍不发。
+		harness.observe({ ...generatingSummary(4), agentTurnFailureReportedByHarness: null });
+		await harness.dispatcher.whenIdle();
+		expect(harness.sends).toHaveLength(0);
+
+		harness.observe(stoppedSummary(4, { agentTurnFailureReportedByHarness: null }));
+		await harness.dispatcher.whenIdle();
+		await sweep(harness);
+		expect(harness.sends.map((send) => send.request.text)).toEqual(["继续下一步"]);
+		expect(await readStates()).toEqual(["q1:settled_delivered"]);
+	});
+
+	it("到了恢复时刻会话却没有自己继续：兜底巡检放行，只投一次；恢复时刻只读一回，也不出现在投影里", async () => {
+		const failedAt = Date.now();
+		const resetsAt = failedAt + 60 * 60_000;
+		const readUsageLimitResetsAtMs = vi.fn(async () => resetsAt);
+		const harness = createHarness({ readUsageLimitResetsAtMs });
+		harness.observe(failedSummary(3, { observedAtMs: failedAt }));
+		await harness.enqueue("q1", "继续下一步");
+		vi.useFakeTimers({ toFake: ["Date"], now: resetsAt + USAGE_LIMIT_SELF_RESUME_GRACE_MS - 1_000 });
+		await sweep(harness);
+		expect(harness.sends).toHaveLength(0);
+		vi.setSystemTime(resetsAt + USAGE_LIMIT_SELF_RESUME_GRACE_MS);
+		await sweep(harness);
+		await sweep(harness);
+		expect(harness.sends).toHaveLength(1);
+		expect(readUsageLimitResetsAtMs).toHaveBeenCalledTimes(1);
+		expect(JSON.stringify(harness.broadcasts)).not.toContain(String(resetsAt));
+	});
+
+	it("恢复时刻读取失败：照固定上限暂扣，不影响后续巡检", async () => {
+		const harness = createHarness({
+			readUsageLimitResetsAtMs: async () => {
+				throw new Error("隔离测试：转录读不到");
+			},
+		});
+		harness.observe(failedSummary(3));
+		await harness.enqueue("q1", "继续下一步");
+		await sweep(harness);
+		expect(harness.sends).toHaveLength(0);
+	});
+
+	it("生成期间排入的消息，触限后不等巡检就改说真正的原因；会话恢复后也随即收回", async () => {
+		const harness = createHarness();
+		harness.observe(generatingSummary(3));
+		await harness.enqueue("q1", "继续下一步");
+		const latest = () => harness.broadcasts.at(-1)?.[TASK_ID]?.[0];
+		harness.observe(generatingSummary(3));
+		await harness.dispatcher.whenIdle();
+		expect(latest()).not.toHaveProperty("agentTurnFailureDeliveryHold");
+
+		harness.observe(failedSummary(3));
+		await harness.dispatcher.whenIdle();
+		expect(latest()).toMatchObject({
+			dispatchBlockReason: "agent_still_generating",
+			agentTurnFailureDeliveryHold: { failureType: "rate_limit" },
+		});
+
+		harness.observe({ ...generatingSummary(4), agentTurnFailureReportedByHarness: null });
+		await harness.dispatcher.whenIdle();
+		expect(latest()).not.toHaveProperty("agentTurnFailureDeliveryHold");
+		expect(harness.sends).toHaveLength(0);
+	});
+
+	it("队首设了与下一条合并：点「现在发送」连同合并的几条作为一条发出，后面的仍显示扣着", async () => {
+		const harness = createHarness();
+		harness.observe(failedSummary(3));
+		await harness.enqueue("q1", "第一段");
+		await harness.enqueue("q2", "第二段");
+		await harness.enqueue("q3", "不相干的一条");
+		await harness.applyMutation({
+			kind: "set_queued_prompt_delivery_merge_with_next",
+			taskId: TASK_ID,
+			queueEntryId: "q1",
+			deliverTogetherWithNextQueuedEntry: true,
+		});
+		await harness.applyMutation({
+			kind: "release_queued_prompt_deliveries_held_after_agent_turn_failure",
+			taskId: TASK_ID,
+			queueEntryIds: ["q1"],
+		});
+		expect(harness.sends.map((send) => send.request.text)).toEqual(["第一段\n\n第二段"]);
+		await sweep(harness);
+		expect(await readStates()).toEqual(["q1:settled_delivered", "q2:settled_delivered", "q3:queued"]);
+		expect(harness.broadcasts.at(-1)?.[TASK_ID]?.find((entry) => entry.queueEntryId === "q3")).toMatchObject({
+			agentTurnFailureDeliveryHold: { failureType: "rate_limit" },
+		});
+	});
+
+	it("恢复时刻未知：到上限后由兜底巡检放行", async () => {
+		const harness = createHarness();
+		const failedAt = Date.now();
+		harness.observe(failedSummary(3, { observedAtMs: failedAt }));
+		await harness.enqueue("q1", "继续下一步");
+		vi.useFakeTimers({ toFake: ["Date"], now: failedAt + USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS - 60_000 });
+		await sweep(harness);
+		expect(harness.sends).toHaveLength(0);
+		vi.setSystemTime(failedAt + USAGE_LIMIT_SELF_RESUME_MAXIMUM_WAIT_MS);
+		await sweep(harness);
+		await sweep(harness);
+		expect(harness.sends).toHaveLength(1);
+	});
+
+	it("用户点「现在发送」立即放行这一条，其余照旧扣着", async () => {
+		const harness = createHarness();
+		harness.observe(failedSummary(3, { failureType: "authentication_failed" }));
+		await harness.enqueue("q1", "先发这条");
+		await harness.enqueue("q2", "这条继续等");
+		await harness.applyMutation({
+			kind: "release_queued_prompt_deliveries_held_after_agent_turn_failure",
+			taskId: TASK_ID,
+			queueEntryIds: ["q1"],
+		});
+		expect(harness.sends.map((send) => send.request.text)).toEqual(["先发这条"]);
+		await sweep(harness);
+		expect(harness.sends).toHaveLength(1);
+		expect(await readStates()).toEqual(["q1:settled_delivered", "q2:queued"]);
+	});
+
+	it("5xx 与断网不扣：排队消息照常发出", async () => {
+		const harness = createHarness();
+		harness.observe(failedSummary(3, { failureType: "server_error" }));
+		await harness.enqueue("q1", "再试一次");
+		expect(harness.sends).toHaveLength(1);
 	});
 });
 

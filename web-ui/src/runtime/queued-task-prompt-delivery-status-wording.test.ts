@@ -4,6 +4,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	describeAgentTurnFailureDeliveryHold,
 	describeInFlightDeliveryCancelResult,
 	describeQueuedTaskPromptDeliveryLateConfirmation,
 	describeQueuedTaskPromptDeliveryMatchedHumanDelivery,
@@ -69,6 +70,16 @@ describe("queued-task-prompt-delivery-status-wording", () => {
 			expect(describeQueuedTaskPromptDispatchBlockReason(reason), reason).toBeTruthy();
 		}
 		expect(describeQueuedTaskPromptDispatchBlockReason(null)).toBeNull();
+	});
+
+	it("触限与登录、账单错误各说明为什么扣着、怎样才会发", () => {
+		const limited = describeAgentTurnFailureDeliveryHold({ failureType: "rate_limit" });
+		expect(limited).toContain("用量限额");
+		expect(limited).toContain("恢复后自动发送");
+		expect(describeAgentTurnFailureDeliveryHold({ failureType: "authentication_failed" })).toContain(
+			"登录或账单错误",
+		);
+		expect(describeAgentTurnFailureDeliveryHold(undefined)).toBeNull();
 	});
 
 	it("每种状态均有文案，并区分发送与等待提交确认", () => {

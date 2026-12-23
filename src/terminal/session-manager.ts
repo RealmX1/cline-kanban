@@ -635,6 +635,16 @@ const STALL_SCAN_INTERVAL_MS = 15_000;
 // 本阈值」即主动 transitionToReview 自愈。远大于 45s 日志阈值，取保守 5 分钟：主护栏是「停在交互提示符」这一
 // 强信号（agent 确已空闲、非 mid-tool / 长构建），阈值只作次要防抖，宁可晚翻也不误翻正在干活的会话。
 const IDLE_STALL_AUTO_REVIEW_THRESHOLD_MS = 5 * 60_000;
+
+// 空闲自愈从「最近有效活动」与「本回合开始时刻」中较晚的一个起算：闲置很久后刚提交的新一轮还没有任何活动时，
+// 只看前者会拿上一轮的旧时刻，一开工就判成空闲。两者都没有时退回会话启动时刻。
+function resolveIdleStallAutoReviewBaselineAtMs(summary: RuntimeTaskSessionSummary): number | null {
+	const latestObservedAtMs = Math.max(
+		resolveLastEffectiveAgentConversationActivityObservation(summary)?.observedAtMs ?? 0,
+		summary.agentResponseGenerationTurnStarted?.startedAt ?? 0,
+	);
+	return latestObservedAtMs > 0 ? latestObservedAtMs : summary.startedAt;
+}
 // 主会话有效对话静默达到 4 分钟（早于 5 分钟 idle_stall 自动交棒与 15 分钟 Running 静默分层阈值）时，
 // 按 60 秒节流探查独立 pgid 的 shell 工具子进程，避免长跑测试/脚本/构建被误交棒 Review 或误标为静默。
 const SHELL_TOOL_PROCESS_PROBE_QUIET_THRESHOLD_MS = 4 * 60_000;
@@ -8305,6 +8315,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			codexRetiredWriterResumeSettings: request.codexRetiredWriterResumeSettings ?? null,
 			agentConversationPromptSubmissionAcceptance: null,
 			codexNativeDirectInputReadinessReconciliation: null,
+			// 限额与登录跟着原 agent 的账号走；换了 agent 就不该再扣着排队消息。
+			...(entry.summary.agentTurnFailureReportedByHarness && entry.summary.agentId !== request.agentId
+				? { agentTurnFailureReportedByHarness: null }
+				: {}),
 			...(request.agentId === "codex" ? { codexConversationStorageHomeDirectoryPath } : {}),
 			// 本次启动 argv 的 fork 重放快照：与新活体 id 同一批写入，因此天然「每个活体一份、换 agent
 			// 或换模型后整体替换」。未接入的 agent 返回 null——必须显式写 null 而不是省略，否则同一任务
@@ -11372,6 +11386,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		userTurnKindOverride?: RuntimeTaskSessionUserTurnKind,
 		// hook 驱动时传入事件的捕获时刻（spool 晚送达时停止时刻按它记，见 SummaryWriteDomainEventTiming）。
 		domainEventTiming?: SummaryWriteDomainEventTiming & { hookEventDeliveryIdempotencyKey?: string },
+		// harness 明确报告本轮因错误结束时的错误类型原文（Claude 的 StopFailure）。
+		agentTurnFailureType?: string,
 	): RuntimeTaskSessionSummary | null {
 		assertNotHomeAgentSession(taskId);
 		const entry = this.entries.get(taskId);
@@ -11389,6 +11405,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (
 			recovery &&
 			recoveryRecord &&
+			agentTurnFailureType === undefined &&
 			isAutomaticAgentFailureContinuationActive(recoveryRecord) &&
 			reason !== "manual_review" &&
 			!MODAL_USER_DECISION_TURN_KINDS.has(userTurnKindOverride ?? null)
@@ -11449,11 +11466,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (
 			entry.active &&
 			reason === "hook" &&
-			userTurnKindOverride === undefined &&
-			canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission(
-				before,
-				Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now()),
-			)
+			(((userTurnKindOverride === undefined || agentTurnFailureType !== undefined) &&
+				canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission(
+					before,
+					Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now()),
+				)) ||
+				// 空闲自愈误判在先、本轮随后才因错误结束：先回到这一轮，再按错误交棒。
+				(agentTurnFailureType !== undefined && before.reviewReason === "idle_stall"))
 		) {
 			// 只在真实完成边沿补齐漏观测的一轮，经同一漏斗记录序号、交棒及待命；不广播中间 Agent 态，
 			// 也不把前置提交提升为 accepted。开始时刻取首次可信工作证据，而非猜测提交已被接受的时刻。
@@ -11468,9 +11487,23 @@ export class TerminalSessionManager implements TerminalSessionService {
 				type: "hook.to_review",
 				reviewReason: reason,
 				userTurnKindOverride,
+				...(agentTurnFailureType !== undefined
+					? {
+							agentTurnFailure: {
+								failureType: agentTurnFailureType,
+								observedAtMs: Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now()),
+							},
+						}
+					: {}),
 			},
 			domainEventTiming,
 		);
+		// harness 已明说这一轮以错误结束：看板不续跑，旧版本留下、重启后恢复的续跑记录到此为止。必须在失败记录落定之后
+		// 取消——取消会把会话交还用户，先做的话上面那次迁移就成了空操作，记录写不进去。
+		if (agentTurnFailureType !== undefined && recovery) {
+			recovery.cancel("agent_turn_failure_reported_by_harness");
+			summary = entry.summary;
+		}
 		const retention = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(summary);
 		const nativeIdentity = summary.agentNativeConversationSessionIdentity;
 		const stopObservedAtMs = Math.min(domainEventTiming?.domainEventObservedAtEpochMs ?? now(), now());
@@ -12077,11 +12110,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 				normalizedHookEventName === "userpromptsubmit" ||
 				normalizedHookEventName === "beforeagent" ||
 				normalizedHookEventName === "stop" ||
+				normalizedHookEventName === "stopfailure" ||
 				normalizedHookEventName === "afteragent"
 			) {
 				entry.active.inFlightHookToolCallCount = 0;
 				entry.active.hasLiveShellToolProcess = false;
-				if (normalizedHookEventName === "stop" || normalizedHookEventName === "afteragent") {
+				if (
+					normalizedHookEventName === "stop" ||
+					normalizedHookEventName === "stopfailure" ||
+					normalizedHookEventName === "afteragent"
+				) {
 					entry.active.activeHookSubagentCount = 0;
 				}
 				backgroundWorkSynced = this.syncActiveBackgroundWorkSummary(entry, false);
@@ -14500,9 +14538,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			hasActiveBackgroundWorkEvidence(entry.summary.activeBackgroundWork)
 		)
 			return false;
-		const substantiveBaseline =
-			resolveLastEffectiveAgentConversationActivityObservation(entry.summary)?.observedAtMs ??
-			entry.summary.startedAt;
+		const substantiveBaseline = resolveIdleStallAutoReviewBaselineAtMs(entry.summary);
 		if (!substantiveBaseline || currentTime - substantiveBaseline <= IDLE_STALL_AUTO_REVIEW_THRESHOLD_MS) {
 			return false;
 		}
@@ -14558,8 +14594,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				})) ||
 			buildCodexNativeAgentTurnExecutionSemanticGuard(current.summary) !==
 				buildCodexNativeAgentTurnExecutionSemanticGuard(summaryBeforeRead) ||
-			(resolveLastEffectiveAgentConversationActivityObservation(current.summary)?.observedAtMs ??
-				current.summary.startedAt) !== substantiveBaseline
+			resolveIdleStallAutoReviewBaselineAtMs(current.summary) !== substantiveBaseline
 		) {
 			return false;
 		}

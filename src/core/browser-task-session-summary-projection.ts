@@ -46,6 +46,11 @@ export function preserveRuntimeOnlySessionFieldsFromSameGeneration(
 		agentSessionForkReplayLaunchArguments: persisted.agentSessionForkReplayLaunchArguments,
 		sessionSystemPromptSnapshot: persisted.sessionSystemPromptSnapshot,
 		codexNativeSessionControlEndpoint: persisted.codexNativeSessionControlEndpoint,
+		// 旧页面不认识这个字段，整板保存会把它丢掉；同一回合内以运行时记下的为准，否则回收保护和消息暂扣随之失效。
+		...(persisted.agentTurnFailureReportedByHarness &&
+		persisted.agentTurnFailureReportedByHarness.turnSequence === (incoming.agentResponseGenerationTurnSequence ?? 0)
+			? { agentTurnFailureReportedByHarness: persisted.agentTurnFailureReportedByHarness }
+			: {}),
 	};
 }
 

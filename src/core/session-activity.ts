@@ -333,7 +333,8 @@ export function canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission
 	return (
 		facets.turnOwner === "user" &&
 		facets.liveness === "live" &&
-		facets.userTurnKind === "review" &&
+		// error：上一轮出错停下后又提交了一次（用户重试、触限等待中插话），这一轮同样可能没有工具事件就结束。
+		(facets.userTurnKind === "review" || facets.userTurnKind === "error") &&
 		!isParkedAwaitingDispatchedBackgroundWork(summary) &&
 		summary.runtimeSessionIncarnationId != null &&
 		submission != null &&
@@ -423,6 +424,10 @@ export function mergeSummaryWithFacets(
 				{
 					...mergedWithFacets,
 					agentResponseGenerationTurnSequence: (prev.agentResponseGenerationTurnSequence ?? 0) + 1,
+					// 新的一轮开始，上一轮的失败记录即失效（没有记录的会话不平白多出一个字段）。
+					...(mergedWithFacets.agentTurnFailureReportedByHarness
+						? { agentTurnFailureReportedByHarness: null }
+						: {}),
 				},
 				domainEventObservedAtEpochMs,
 			)

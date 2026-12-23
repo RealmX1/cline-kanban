@@ -138,7 +138,8 @@
 	},
 	"src/state/queued-task-prompt-delivery-history-archive.ts#QUEUED_TASK_PROMPT_DELIVERY_HISTORY_RECORD_SCHEMA_VERSION": {
 		"version": 1,
-		"shapeSha256": "ee728e9e1a16cbfded57a08bd1eeda67b98ad5573ced6be07a3ffd52299648ed"
+		"shapeSha256": "090491e20405423fa90b80aec339952b267e740c633c42e9f15cc5933ea0d9aa",
+		"compatibleChangeReason": "排队条目新增可选字段 agentTurnFailureHoldReleasedByUserAtEpochMs（用户手动放行暂扣消息的时刻）。旧版 z.object 忽略它，新版缺省按未放行处理，历史记录只读展示不受影响。"
 	},
 	"src/state/workspace-state.ts#INDEX_VERSION": {
 		"version": 1,
