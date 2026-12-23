@@ -57,6 +57,8 @@ let repositoryPath: string;
 let workspaceId: string;
 let directoryPath: string;
 
+// 同一次启动内、会话状态未变的再次确认满一分钟才重新落盘。
+const RECONFIRMATION_PERSISTENCE_INTERVAL_MS = 60_000;
 function session(observedAt: number): RuntimeTaskSessionSummary {
 	return applySessionFacets({
 		taskId: "task-1",
@@ -228,11 +230,11 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 					),
 				),
 			);
-			for (let observedAt = 11; observedAt <= 16; observedAt++) {
+			for (let confirmation = 1; confirmation <= 6; confirmation++) {
 				pending.push(
 					writer.run("identity", () =>
 						persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(workspaceId, "task-1", () =>
-							session(observedAt),
+							session(10 + confirmation * RECONFIRMATION_PERSISTENCE_INTERVAL_MS),
 						),
 					),
 				);
@@ -255,7 +257,9 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 				expect.objectContaining({ title: "自动", taskAgentPermissionMode: "ask_for_every_tool_use" }),
 			]),
 		);
-		expect(state.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(16);
+		expect(state.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(
+			10 + 6 * RECONFIRMATION_PERSISTENCE_INTERVAL_MS,
+		);
 	});
 
 	it("启动提示词交付证据只更新同代摘要并保留其它已持久化的字段", async () => {
@@ -439,7 +443,8 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			const originalBoardText = `${JSON.stringify({ dependencies: ["legacy-observation"], ...originalBoard }, null, "\t")}\n`;
 			await writeFile(boardPath, originalBoardText);
 			const originalMeta = JSON.parse(await readFile(join(directoryPath, "meta.json"), "utf8"));
-			const nextSession = session(30);
+			const nextSessionUpdatedAt = 10 + RECONFIRMATION_PERSISTENCE_INTERVAL_MS;
+			const nextSession = session(nextSessionUpdatedAt);
 			if (saveKind === "new-identity") {
 				nextSession.agentNativeConversationSessionIdentity = {
 					sourceAgentId: "codex",
@@ -471,7 +476,9 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 				expect(committed.boardJsonText).toBe(originalBoardText);
 				expect(committed.workspaceStateSnapshotCommitId).not.toBe(originalMeta.workspaceStateSnapshotCommitId);
 				expect(committed.meta.revision).toBe(initial.revision + (saveKind === "identity-reconfirmation" ? 0 : 1));
-				expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.updatedAt).toBe(30);
+				expect((await loadPersistedWorkspaceSessionsById(workspaceId))["task-1"]?.updatedAt).toBe(
+					nextSessionUpdatedAt,
+				);
 			} finally {
 				projectionFailure.mockRestore();
 				await recover();
@@ -997,7 +1004,7 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			await readStarted;
 			expect(
 				await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(workspaceId, "task-1", () =>
-					session(30),
+					session(10 + RECONFIRMATION_PERSISTENCE_INTERVAL_MS),
 				),
 			).toBe("persisted_reconfirmed_identity_observation_time_without_revision_change");
 		} finally {
@@ -1005,7 +1012,9 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 		}
 		const loaded = await racingRead;
 		expect(loaded.revision).toBe(initial.revision);
-		expect(loaded.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(30);
+		expect(loaded.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(
+			10 + RECONFIRMATION_PERSISTENCE_INTERVAL_MS,
+		);
 		const afterMeta = JSON.parse(await readFile(join(directoryPath, "meta.json"), "utf8"));
 		expect(afterMeta.workspaceStateSnapshotCommitId).not.toBe(beforeMeta.workspaceStateSnapshotCommitId);
 		expect(await getWorkspaceStateSnapshotReadFingerprintById(workspaceId)).not.toBe(beforeFingerprint);
