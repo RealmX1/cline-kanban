@@ -160,8 +160,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "325fe95f87e296f67e88033c7d98fbfbc7b27250bbffee98f464d07e202b4f7e",
-		"compatibleChangeReason": "决定可选记操作和来源。首启前重签沿用登记记录增加可选出处，旧读取器会把版本不符标为待核实，不能用它解除旧版拦截。"
+		"shapeSha256": "2fd13e816e9d47c1e508b9a1b5a937502338ff1c218e4813823bf926e3679026",
+		"compatibleChangeReason": "收录进度增加可选的 Codex 分片清单。旧版忽略该字段，缺少清单时新版重新核对全部分片，历史原话与撤销记录格式不变。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 2,

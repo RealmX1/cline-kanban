@@ -141,6 +141,7 @@ export function formatUtteranceSourceQuote(
 export interface UtteranceIndexSnapshot {
 	utterances: UtteranceRecord[];
 	retractedUtteranceIds: Set<string>;
+	codexLineSources: Map<string, string>;
 	unreadableLineCount: number;
 }
 
@@ -155,13 +156,14 @@ function yearMonthOf(isoTime: string | null, fallback: Date): string {
  */
 export async function loadUtteranceIndex(storage: RecordsStorage): Promise<UtteranceIndexSnapshot> {
 	const browser = await readBrowserUtterances(storage);
+	const codexLineSources = new Map<string, string>();
 	const directory = recordsPaths.utteranceDirectory(storage.rootDirectory);
 	let fileNames: string[];
 	try {
 		fileNames = (await readdir(directory)).filter((name) => name.endsWith(".jsonl")).sort();
 	} catch (error) {
 		if (!isMissingFileError(error)) throw error;
-		return { ...browser, retractedUtteranceIds: new Set() };
+		return { ...browser, codexLineSources, retractedUtteranceIds: new Set() };
 	}
 	const byId = new Map<string, UtteranceRecord>();
 	const latestRetractionAtById = new Map<string, string>();
@@ -173,6 +175,12 @@ export async function loadUtteranceIndex(storage: RecordsStorage): Promise<Utter
 		for (const record of read.records) {
 			const utterance = utteranceRecordSchema.safeParse(record);
 			if (utterance.success) {
+				if (
+					utterance.data.agent === "codex" &&
+					utterance.data.messageId.startsWith("line-") &&
+					utterance.data.transcript
+				)
+					codexLineSources.set(utterance.data.utteranceId, utterance.data.transcript.path);
 				const existing = byId.get(utterance.data.utteranceId);
 				if (!existing || utterance.data.collectedAt >= existing.collectedAt)
 					byId.set(utterance.data.utteranceId, utterance.data);
@@ -197,6 +205,7 @@ export async function loadUtteranceIndex(storage: RecordsStorage): Promise<Utter
 	return {
 		utterances: [...byId.values()].filter((utterance) => !retractedUtteranceIds.has(utterance.utteranceId)),
 		retractedUtteranceIds,
+		codexLineSources,
 		unreadableLineCount,
 	};
 }

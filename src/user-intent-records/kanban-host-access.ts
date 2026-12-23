@@ -5,7 +5,11 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { DSCC_PARSER_VERSION, REDACTION_POLICY_VERSION, redactSecrets } from "deterministic-session-context-core/core";
 import { followClaudeCodeConversationContinuedInChainFromTranscript } from "../agent-session-history/claude-code-transcript-continued-in-chain";
+import { listCodexTranscriptFiles } from "../agent-session-history/codex-native-conversation-transcript-location-for-resume";
 import {
+	codexTranscriptJsonlPath,
+	codexTranscriptMetadataMatchesPersistentMainConversation,
+	codexTranscriptNativeStorageRoot,
 	readCodexTranscriptCompleteLines,
 	statCodexTranscriptReadSource,
 } from "../agent-session-history/codex-transcript-read-source";
@@ -242,7 +246,8 @@ export function findAssistantTextBeforeUserMessageWithSessionContextCore(
 			continue;
 		}
 		if (item.kind !== "user_prompt") continue;
-		if ((item.nativeMessageId ?? item.sourceSpan.sourceLocator) === messageId) return lastAssistant;
+		const locator = agent === "codex" ? messageId.replace(/^(line-\d+)@[0-9a-f]{16}$/u, "$1") : messageId;
+		if ((item.nativeMessageId ?? item.sourceSpan.sourceLocator) === locator) return lastAssistant;
 		lastAssistant = null;
 	}
 	return null;
@@ -329,6 +334,14 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 				const existing = sessions.get(key);
 				// 同一个原生会话在两处都登记过时，留信息更全的那条。
 				if (!existing || (!existing.transcriptPath && session.transcriptPath)) sessions.set(key, session);
+				else if (
+					session.agent === "codex" &&
+					session.transcriptPath &&
+					existing.transcriptPath !== session.transcriptPath
+				) {
+					existing.otherTranscriptPaths ??= [];
+					existing.otherTranscriptPaths.push(session.transcriptPath);
+				}
 			};
 			const persisted = await loadPersistedWorkspaceSessionsById(workspaceId);
 			for (const [kanbanSessionId, summary] of Object.entries(persisted)) {
@@ -367,12 +380,22 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 			return summary && resolveSessionFacets(summary).liveness === "live" ? (summary.startedAt ?? null) : null;
 		},
 
-		async statTranscript(session) {
+		codexTranscripts: {
+			listFiles: listCodexTranscriptFiles,
+			jsonlPath: codexTranscriptJsonlPath,
+			nativeStorageRoot: codexTranscriptNativeStorageRoot,
+			matchesIdentity: codexTranscriptMetadataMatchesPersistentMainConversation,
+		},
+
+		async statTranscript(session, exactPath) {
 			if (!session.transcriptPath) return null;
 			try {
 				const stats =
 					session.agent === "codex"
-						? await statCodexTranscriptReadSource(session.transcriptPath, session.nativeSessionId)
+						? await statCodexTranscriptReadSource(
+								session.transcriptPath,
+								exactPath ? undefined : session.nativeSessionId,
+							)
 						: await stat(session.transcriptPath);
 				return { sizeBytes: stats.size, modifiedAtMs: stats.mtimeMs };
 			} catch {
@@ -380,7 +403,7 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 			}
 		},
 
-		async readTranscript(session): Promise<HostTranscriptRead> {
+		async readTranscript(session, exactPath): Promise<HostTranscriptRead> {
 			if (!session.transcriptPath) return { status: "unreadable", reason: "看板没有记下这个会话的转录位置" };
 			try {
 				if (session.agent === "codex") {
@@ -388,10 +411,12 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 						session.transcriptPath,
 						0,
 						MAXIMUM_TRANSCRIPT_BYTES,
-						session.nativeSessionId,
+						exactPath ? undefined : session.nativeSessionId,
 					);
 					if (read.appendedBytesRemainBeyondIncrementalReadBudget)
 						return { status: "unreadable", reason: "转录超过一次能读的大小上限" };
+					if (exactPath && read.nextByteOffset !== read.fileSizeBytes)
+						return { status: "unreadable", reason: "Codex 转录末行不完整" };
 					return {
 						status: "read",
 						jsonlText: `${read.completeLines.join("\n")}\n`,
