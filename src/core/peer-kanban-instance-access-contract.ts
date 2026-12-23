@@ -293,6 +293,7 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 	acceptsNewTasksFromPeerInstances: z.boolean(),
 	supportsTaskTopics: z.boolean().optional(),
+	supportsCockpit: z.boolean().optional(),
 	supportsDeviceAccountUsage: z.boolean().optional(),
 	// 不认识跨实例认领的所属实例不会报这个字段，也不会受理认领。
 	releasesTasksToPeerInstances: z.boolean().default(false),

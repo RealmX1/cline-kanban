@@ -141,7 +141,7 @@ export interface UserIntentHostAccess {
 
 /** 驾驶舱私有读取端的消费字段。运行时传入 readCockpitEvidenceByRecordId，不接受页面回执代替。 */
 export type ReadCockpitEvidence = (recordId: string) => {
-	actor: { kind: "browser"; sessionId: string; instanceId: string | null };
+	actor: { kind: "browser"; sessionId: string; instanceId: string | null; openedFromInstanceId?: string };
 	question: string | null;
 	receipt: {
 		missingInstanceId?: true;
