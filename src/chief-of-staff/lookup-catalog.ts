@@ -241,6 +241,7 @@ export function prepareCatalog(input: LookupInput, records: LookupRecords, check
 		JSON.stringify({
 			本机日期: when(Date.now()).slice(0, 10),
 			范围: records.scope,
+			已读取所选项目卡片: records.cardsRead === true,
 			缺口: gapLines(records),
 			试用卡依据:
 				rows.some((r) => r.kind === "cards" && r.target.selected) && rows.some((r) => r.id === input.reference)
@@ -275,6 +276,7 @@ export function prepareCatalog(input: LookupInput, records: LookupRecords, check
 		for (const row of group) {
 			const length = row.line.length + (rows.length ? 1 : 0);
 			if (size + length > max) {
+				noteFiltered(records, row.kind);
 				records.gaps.add("部分目录受篇幅限制未提供，不能排除更早的记录。");
 				continue;
 			}

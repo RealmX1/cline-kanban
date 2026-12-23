@@ -13,6 +13,7 @@ import {
 	when,
 } from "./lookup";
 import { prepareCatalog, type Row } from "./lookup-catalog";
+import { completeQuote } from "./lookup-quote";
 
 const key = z.string().min(1).max(64);
 const response = z.strictObject({
@@ -50,7 +51,7 @@ function originals(row: Row): Quote[] {
 }
 
 // 逐条剥掉框住的完整引文，原句内部可以再有成对的引号。
-function unquoted(answer: string, quotes: Answer["quotes"]) {
+function splitAnswer(answer: string, quotes: Answer["quotes"]) {
 	let start = 0;
 	const outside: string[] = [];
 	for (const q of quotes) {
@@ -69,40 +70,11 @@ function unquoted(answer: string, quotes: Answer["quotes"]) {
 	outside.push(answer.slice(start));
 	const plain = outside.join(" ");
 	if (/[「」“”『』"‘]/u.test(plain) || /(?<![a-z])’|’(?![a-z])/iu.test(plain)) return;
-	return plain;
-}
-
-/** 句界和输入来源须落在同一次出现上。不能拿一处粘贴的完整句和另一处键入的半句拼证据。 */
-export function sentenceAt(source: string, offset: number, text: string) {
-	if (source === text) return true;
-	if ([...text.trim()].length < 2) return false;
-	const boundary = (i: number) => {
-		if (/[。！？!?；;\r\n]/u.test(source[i] ?? "")) return true;
-		if (source[i] !== "." || (i + 1 < source.length && !/\s/u.test(source[i + 1] ?? ""))) return false;
-		// 常见缩写和省略号后不能截掉前半句的限定语。
-		return !/(?:\.|\b(?:e\.g|i\.e|vs|mr|mrs|ms|dr|prof))$/iu.test(source.slice(Math.max(0, i - 8), i));
-	};
-	let start = offset,
-		end = offset + text.length;
-	while (start > 0 && /[ \t]/u.test(source[start - 1] ?? "")) start--;
-	while (end < source.length && /[ \t]/u.test(source[end] ?? "")) end++;
-	return (
-		(!start || boundary(start - 1)) && (end === source.length || boundary(offset + text.length - 1) || boundary(end))
-	);
-}
-
-function fullQuote(o: Quote, text: string) {
-	if (!o.text.includes(text) || !/[\p{L}\p{N}]/u.test(text)) return false;
-	if (o.verify) return o.verify(text);
-	if (o.composed) return false;
-	if (o.selected?.includes(text)) return true;
-	for (let offset = o.text.indexOf(text); offset >= 0; offset = o.text.indexOf(text, offset + 1))
-		if (sentenceAt(o.text, offset, text)) return true;
-	return false;
+	return outside;
 }
 
 /** 按引号逐处配对。只认本次交给模型的编号，查证用同一份完整原文，不用拼接字符串或题干。 */
-function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks) {
+function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks, cardsRead: boolean) {
 	const parsed = response.safeParse(value);
 	if (!parsed.success) return;
 	const { answer, ids, quotes } = parsed.data;
@@ -114,8 +86,9 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks) 
 		answer.includes("本次查询（")
 	)
 		return;
-	const outside = unquoted(answer, quotes);
-	if (outside === undefined) return;
+	const segments = splitAnswer(answer, quotes);
+	if (!segments) return;
+	const outside = segments.join(" ");
 	for (const m of outside.matchAll(/D-[a-zA-Z0-9]{4}(?:@\d+)?|(?<![A-Za-z0-9])[CW]\d+(?![A-Za-z0-9])/gu)) {
 		const id = m[0];
 		if (!used.has(id) && !(id.startsWith("D-") && !id.includes("@") && ids.some((v) => v.startsWith(id + "@"))))
@@ -123,6 +96,7 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks) 
 	}
 	if (
 		!ids.length &&
+		!(cardsRead && /^还没做(?:[。，,！!；;\s]|$)/u.test(answer)) &&
 		!/未找到|没找到|没查到|未查到|无法核实|没有找到|缺少|没有查到|没能查到|没能找到|没有对应|无法判断|没看到|未见/u.test(
 			answer,
 		)
@@ -135,14 +109,32 @@ function verify(value: unknown, rows: ReadonlyMap<string, Row>, checks: Checks) 
 	)
 		return;
 	const citations: string[] = [];
-	for (const q of quotes) {
+	const sentences = new Set<string>();
+	const checked: Answer = { answer: segments[0] ?? "", ids, quotes: [] };
+	for (const [i, q] of quotes.entries()) {
 		const row = rows.get(q.id);
 		if (!row || !used.has(q.id) || !q.text.trim() || !checks.reply(q.text)) return;
-		const source = originals(row).find((o) => fullQuote(o, q.text));
-		if (!source) return;
+		const hit = originals(row)
+			.map((source) => ({ source, full: completeQuote(source, q.text) }))
+			.find((match) => match.full);
+		if (!hit?.full || !checks.reply(hit.full)) return;
+		const { source, full } = hit;
+		// 在原来的引号位置重建，避免同一句话出现在多个来源时被全局替换。
+		const excerpted = full !== q.text && [...full].length > 300;
+		const text = excerpted ? q.text : full;
+		if (excerpted) sentences.add(`完整原句 · ${q.id} · ${when(source.at)}\n「${full}」`);
+		checked.quotes.push({ id: q.id, text });
+		checked.answer += `「${text}」${excerpted ? "（节选）" : ""}${segments[i + 1] ?? ""}`;
 		citations.push(`${q.id} · ${when(source.at).slice(0, 10)}`);
 	}
-	return { data: parsed.data, citations };
+	if (
+		checked.answer.length > 900 ||
+		checked.answer.includes("本次查询（") ||
+		!splitAnswer(checked.answer, checked.quotes) ||
+		!checks.reply(checked.answer)
+	)
+		return;
+	return { data: checked, citations, sentences };
 }
 
 function details(row: Row, input: LookupInput, data?: Answer, budget = 20000) {
@@ -222,9 +214,9 @@ export async function answerLookup(input: LookupInput, records: LookupRecords, c
 				if (row) selected.add(row);
 			}
 			if (!checks.reply(raw)) continue;
-			const accepted = verify(value, rows, checks);
+			const accepted = verify(value, rows, checks, records.cardsRead === true);
 			if (!accepted) continue;
-			const { data, citations } = accepted;
+			const { data, citations, sentences } = accepted;
 			const related = [...data.ids];
 			if (
 				input.reference &&
@@ -244,7 +236,10 @@ export async function answerLookup(input: LookupInput, records: LookupRecords, c
 				...new Set([...citations, ...data.ids.filter((id) => !data.quotes.some((q) => q.id === id))]),
 			];
 			const short = data.answer + (sources.length ? `\n出处 · ${sources.join(" ｜ ")}` : "");
-			if (checks.reply(short)) return report(short, records, material, checks);
+			if (!checks.reply(short)) continue;
+			const result = report(short, records, [...sentences, ...material], checks);
+			// 过长、受限等原因导致完整原句放不下时，不展示缺少可核对原句的节选。
+			if ([...sentences].every((s) => result.lookupMaterials?.includes(s))) return result;
 		} catch {
 			// 结构错误、原生过滤和临时失败均至多重答一次。
 		}

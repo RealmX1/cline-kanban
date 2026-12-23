@@ -80,7 +80,8 @@ import {
 	queryReport,
 	when,
 } from "./lookup";
-import { sentenceAt } from "./lookup-answer";
+import { hasLocalPath, maskLocalPaths } from "./lookup-path";
+import { uniqueSentence } from "./lookup-quote";
 import type { threadTransfer } from "./thread-transfer";
 import { ownership, type Reservation } from "./topics";
 
@@ -277,44 +278,55 @@ async function conversationStorage(
 			});
 		},
 		async search(text) {
-			const index = await loadUtteranceIndex(storage);
-			if (index.unreadableLineCount) throw new Error("记录未读全");
+			const { index, hidden, incomplete } = await readSources(storage);
+			if (incomplete) throw new Error("记录未读全");
 			return searchUtterances(index.utterances, { keywords: [text] })
-				.filter((u) => safeForPreview(u.text))
+				.filter((u) => !hidden.has(u.utteranceId) && safeForPreview(u.text))
 				.slice(0, 20)
-				.map((u) => ({ text: u.text, at: u.utteredAt, id: u.messageId, source: `${u.device} · ${u.channel}` }));
+				.map((u) => ({
+					text: maskLocalPaths(u.text),
+					at: u.utteredAt,
+					id: u.messageId,
+					source: `${u.device} · ${u.channel}`,
+				}));
 		},
 		async opening(messages) {
-			const index = await loadUtteranceIndex(storage);
-			const ledger = await loadDecisionLedger(storage, index.utterances);
+			const { index, ledger, sources, hidden, incomplete } = await readSources(storage);
 			const gaps = seedExample ? ["仅有隔离体验记录，其他看板和监控未接入"] : [];
-			const incomplete = !!(index.unreadableLineCount || ledger.skippedChangeRecordCount);
 			if (incomplete) gaps.push("部分记录不可读，决定暂不引用");
 			const decisions = incomplete
 				? []
 				: ledger.decisions.flatMap((d) => {
 						const current = answerCurrentDecision(ledger, d.decisionId)?.current;
-						if (!current || !safeLookupReply(current.content)) return [];
-						const readable = current.quotes.filter(
-							(q) => q.verified && !q.hidden && permitted([q.quoteText, current.content]),
-						);
-						const quote = readable.find((q) => q.selectedOptions?.includes(current.content)) ?? readable[0];
-						// 原始出处还带有设备、原生会话与消息号，模型只需时间、引文和可复查的决定引用。
-						const at = quote?.sourceQuote.match(
-							/ (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))(?= )/u,
-						)?.[1];
-						return quote
-							? [
-									{
-										reference: current.reference,
-										status: d.withdrawal ? "已撤回" : current.status,
-										content: current.content,
-										quote: quote.quoteText,
-										source: `${when(at ?? null)} 「${quote.quoteText}」`,
-										date: when(current.recordedAt).slice(0, 10),
-									},
-								]
-							: [];
+						if (!current) return [];
+						const content = maskLocalPaths(current.content);
+						const readable = current.quotes.flatMap((q, i) => {
+							const ref = sources.get(current.reference)?.[i];
+							if (
+								!q.verified ||
+								q.hidden ||
+								ref?.source !== "utterance_index" ||
+								!permitted([q.quoteText, current.content], (s) => s.length <= 24000 && safeMaterial(s))
+							)
+								return [];
+							const u = findUtteranceByReference(index.utterances, ref.utteranceId);
+							if (!u || hidden.has(u.utteranceId)) return [];
+							const quote = maskedQuote(u, q.quoteText)?.text;
+							if (!quote || !permitted([quote, content])) return [];
+							return [{ quote, at: u.utteredAt, selected: q.selectedOptions?.includes(current.content) }];
+						});
+						const chosen = readable.find((q) => q.selected) ?? readable[0];
+						if (!chosen) return [];
+						return [
+							{
+								reference: current.reference,
+								status: d.withdrawal ? "已撤回" : current.status,
+								content,
+								quote: chosen.quote,
+								source: `${when(chosen.at)} 「${chosen.quote}」`,
+								date: when(current.recordedAt).slice(0, 10),
+							},
+						];
 					});
 			decisions.sort((a, b) => b.date.localeCompare(a.date) || a.reference.localeCompare(b.reference));
 			let length = 0;
@@ -667,20 +679,6 @@ function safeMaterial(text: string) {
 	const compact = text.replace(/\s+/gu, "");
 	return compact === text || check(compact);
 }
-/** 只略过网址主体，不吞掉查询参数、相邻的标点和本地路径。 */
-function hasLocalPath(text: string) {
-	const plain = text
-		.replace(/https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[\p{L}\p{N}._~+%/-]*)?[\p{Pe}\p{Pf}"']*/giu, " ")
-		.replace(/%2f/giu, "/")
-		.replace(/%5c/giu, "\\");
-	return (
-		/file:\/|[a-z]:[\\/]|\\\\|~\/|\/(?:Users|private|Volumes|Library|home|tmp|etc|var|opt|usr|Applications)(?:\/|$)/iu.test(
-			plain,
-		) ||
-		/[\p{Pe}\p{Pf}]\/[\p{L}\p{N}._-]+\//u.test(plain) ||
-		/(?:^|[^\p{L}\p{N}\p{Pe}\p{Pf}._-])\/(?!plan(?:$|[^\w./-])|review(?:$|[^\w./-]))[^\s/]/iu.test(plain)
-	);
-}
 export function safeLookupReply(text: string): boolean {
 	return text.length <= 24000 && safeLookupCatalog(text);
 }
@@ -771,16 +769,15 @@ export async function readLookupFacts(
 	return records;
 }
 
-async function readMemory(storage: RecordsStorage, instance: string, input: LookupInput, records: LookupRecords) {
+async function readSources(storage: RecordsStorage) {
 	const index = await loadUtteranceIndex(storage);
 	const changes = await readRecordLines(recordsPaths.decisionChanges(storage.rootDirectory));
 	const ledger = projectDecisionLedger(changes.records, index.utterances);
-	if (index.unreadableLineCount || changes.unreadableLineCount || ledger.skippedChangeRecordCount)
-		throw new Error("记录不完整");
+	const incomplete = !!(index.unreadableLineCount || changes.unreadableLineCount || ledger.skippedChangeRecordCount);
 	const sources = new Map<string, DecisionQuote[]>();
 	const hidden = new Set<string>();
 	const citedByDecision = new Set<string>();
-	for (const raw of changes.records) {
+	for (const raw of incomplete ? [] : changes.records) {
 		const r = decisionChangeRecordSchema.parse(raw);
 		const quotes = r.recordType === "decision_version" ? r.quotes : [r.quote];
 		for (const q of quotes) {
@@ -795,18 +792,40 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		if (r.recordType === "decision_withdrawal") sources.set(r.decisionId, quotes);
 		if (r.recordType === "decision_version") sources.set(formatDecisionReference(r), quotes);
 	}
+	return { index, ledger, sources, hidden, citedByDecision, incomplete };
+}
+
+function maskedQuote(u: UtteranceRecord, text: string) {
+	const span = verifyQuoteAgainstUtterance(u, text);
+	if (!span.verified) return;
+	const continuous = u.text.slice(span.start, span.end) === text;
+	return {
+		text: continuous ? maskLocalPaths(u.text, span.start, span.end) : maskLocalPaths(text),
+		bounds: continuous ? { start: span.start, end: span.end } : undefined,
+	};
+}
+
+async function readMemory(storage: RecordsStorage, instance: string, input: LookupInput, records: LookupRecords) {
+	const { index, ledger, sources, hidden, citedByDecision, incomplete } = await readSources(storage);
+	if (incomplete) throw new Error("记录不完整");
 	const own = `${sha256Hex(JSON.stringify([instance, input.inputId]))}/1`;
 	const earlierQuestions = new Set(input.queryInputIds?.map((id) => `${sha256Hex(JSON.stringify([instance, id]))}/1`));
 	const checks = new Map<string, boolean>();
 	// 只保留本次内存快照上的核验能力。原始来源、会话标识与正文偏移均不交给模型。
-	const checkOriginal = (u: UtteranceRecord) => (part: string) => {
+	const resolveOriginal = (u: UtteranceRecord, bounds?: { start: number; end: number }) => (part: string) => {
 		const checked = verifyQuoteAgainstUtterance(u, part);
-		return (
-			checked.verified &&
-			checked.grade === "typed" &&
-			u.text.slice(checked.start, checked.end) === part &&
-			(u.question?.selected.includes(part) || sentenceAt(u.text, checked.start, part))
-		);
+		if (!checked.verified || checked.grade !== "typed" || u.text.slice(checked.start, checked.end) !== part) return;
+		const range = uniqueSentence(u.text, part, bounds, u.question?.selected.includes(part));
+		if (!range) return;
+		const full = verifyQuoteAgainstUtterance(u, range.text);
+		// 全文核验可能返回更早的一次同文命中。补全位置本身也必须连续、纯键入。
+		if (
+			full.verified &&
+			full.grade === "typed" &&
+			!u.spans.some((s) => s.start < range.end && s.end > range.start) &&
+			u.text.slice(range.start, range.end) === range.text
+		)
+			return range.text;
 	};
 	// 目录与查回原文共用这次快照。完整来源必须先过过滤，不能先节选再检查。
 	function usable(u: UtteranceRecord) {
@@ -832,11 +851,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		const whole = userWrittenWholeText(u);
 		if (!whole) continue;
 		const question = u.question;
-		if (
-			!usable(u) ||
-			(whole !== u.text && !safeMaterial(whole)) ||
-			[whole, question?.text ?? "", ...(question?.selected ?? []), ...(question?.options ?? [])].some(hasLocalPath)
-		) {
+		if (!usable(u) || (whole !== u.text && !safeMaterial(whole))) {
 			noteFiltered(records, "words");
 			continue;
 		}
@@ -851,12 +866,12 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 					}
 				: undefined;
 		records.words.push({
-			text: whole,
-			verify: checkOriginal(u),
+			text: maskLocalPaths(whole),
+			resolve: resolveOriginal(u),
 			at: u.utteredAt,
-			question: question?.text,
-			selected: question?.selected,
-			options: question?.options,
+			question: question ? maskLocalPaths(question.text) : undefined,
+			selected: question?.selected.map((t) => maskLocalPaths(t)),
+			options: question?.options.map((t) => maskLocalPaths(t)),
 			task,
 			composed: u.spans.some((s) => s.kind === "pasted_or_composed"),
 		});
@@ -866,13 +881,15 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 		if (!q.verified || q.hidden || ref?.source !== "utterance_index" || !q.quoteText) return null;
 		const u = findUtteranceByReference(index.utterances, ref.utteranceId);
 		if (!u || !usable(u)) return null;
-		if (hasLocalPath(q.quoteText) || !safeMaterial(q.quoteText)) return null;
+		if (!safeMaterial(q.quoteText)) return null;
+		const display = maskedQuote(u, q.quoteText);
+		if (!display) return null;
 		return {
-			text: q.quoteText,
-			verify: checkOriginal(u),
+			text: display.text,
+			resolve: resolveOriginal(u, display.bounds),
 			composed: q.grade === "pasted_or_composed",
 			at: u.utteredAt,
-			selected: q.selectedOptions ?? undefined,
+			selected: q.selectedOptions?.map((t) => maskLocalPaths(t)),
 		};
 	}
 	const changed = (d: (typeof ledger.decisions)[number]) =>
@@ -884,8 +901,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			if (
 				quotes.length !== v.quotes.length ||
 				v.content.length > 128000 ||
-				hasLocalPath(v.content) ||
-				!permitted([v.content, ...quotes.map((q) => q.text)], safeMaterial)
+				!permitted([v.content, ...v.quotes.map((q) => q.quoteText)], safeMaterial)
 			) {
 				noteFiltered(records, "decisions");
 				return { reference: v.reference, status: v.status, quotes: [] };
@@ -893,7 +909,10 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 			if (
 				withdrawal &&
 				v === d.versions.at(-1) &&
-				!permitted([v.content, ...quotes.map((q) => q.text), withdrawal.text], safeMaterial)
+				!permitted(
+					[v.content, ...v.quotes.map((q) => q.quoteText), d.withdrawal?.quote.quoteText ?? ""],
+					safeMaterial,
+				)
 			) {
 				noteFiltered(records, "decisions");
 				withdrawal = null;
@@ -904,7 +923,7 @@ async function readMemory(storage: RecordsStorage, instance: string, input: Look
 				at: Number.isFinite(Date.parse(v.recordedAt)) ? new Date(v.recordedAt).toISOString() : undefined,
 				status: v.status,
 				strength: v.strength,
-				content: v.content,
+				content: maskLocalPaths(v.content),
 				quotes,
 			};
 		});
@@ -925,6 +944,7 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 		task.workspaceId,
 	);
 	if (!board) throw new Error("缺少快照");
+	let transferred = 0;
 	const cardFields = new Map<string, string[]>();
 	const releaseTargets: Parameters<CardFacts["releases"]>[1][number][] = [];
 	const waitingTargets: Parameters<CardFacts["waiting"]>[1][number][] = [];
@@ -938,7 +958,11 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 	for (const column of board.columns)
 		for (const card of column.cards) {
 			const selected = task.taskId === card.id;
-			if (card.taskPeerInstanceOwnershipTransfer || (selected && card.createdAt !== task.taskCreatedAt)) continue;
+			if (card.taskPeerInstanceOwnershipTransfer || (selected && card.createdAt !== task.taskCreatedAt)) {
+				if (card.taskPeerInstanceOwnershipTransfer) transferred++;
+				noteFiltered(records, "cards");
+				continue;
+			}
 			const id = resolveMainTaskConversationSessionId(card);
 			const summary = sessions[id];
 			const latest = summary?.agentWorkProgressEntries?.at(-1);
@@ -1062,5 +1086,7 @@ async function readCards(input: LookupInput, records: LookupRecords, facts?: Car
 		c.waiting = question.text;
 		return true;
 	});
+	if (transferred) records.gaps.add(`未展示的卡片中有 ${transferred} 张涉及跨实例移交，未查询其他实例上的执行情况。`);
+	records.cardsRead = true;
 	if (!records.cards.some((c) => c.selected)) records.gaps.add("未能核实原试用卡，进展和交付结果未知。");
 }

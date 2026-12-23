@@ -868,3 +868,137 @@ it("同一片段在粘贴句和键入否定句中各出现一次，两处证据�
 	expect(result).toContain("没能写出核对过的回答");
 	expect(result).not.toContain("你已同意");
 });
+
+it("先替换路径再取目录和材料，两侧的原话都能分别引用，原始索引不改写", async () => {
+	const { lookup, record, storage } = await fixture();
+	const text = `纸张先确认。底稿在 ${join("/Users", "sample", "private-name", "mock.pdf")}，封面用绿色。`;
+	const u = await record(text, 1);
+	const d = await proposeDecision(storage, [u], basis(u));
+	const reference = `${d.decisionId}@1`;
+	for (const id of ["W1", reference]) {
+		const pick = vi.fn(async (_body: string) => cite(id, "用绿色", "当时的要求是「用绿色」"));
+		const answer = await lookup({ ...request("封面呢？"), pick });
+		expect(pick).toHaveBeenCalledOnce();
+		expect(firstScreen(answer)).toContain("「封面用绿色。」");
+		const body = pick.mock.calls[0]?.[0] ?? "";
+		expect(body.split("【本机路径】")).toHaveLength(4);
+		expect(body).toContain("纸张先确认");
+		expect(answer).toContain("【本机路径】");
+		expect(body + answer).not.toMatch(/Users|private-name|mock\.pdf/u);
+	}
+	const before = await lookup({ ...request("纸张呢？"), pick: async () => cite("W1", "底稿", "当时写的是「底稿」") });
+	expect(before).toContain("「底稿在」");
+	expect((await loadUtteranceIndex(storage)).utterances[0]?.text).toBe(text);
+	const { board } = await trialStorage(root, local, storage.rootDirectory, true);
+	const shown = (await board.opening([])).decisions[0];
+	expect(shown?.quote).toContain("【本机路径】");
+	expect(shown?.content).toContain("【本机路径】");
+	expect(shown?.source).not.toContain("private-name");
+	expect((await board.search("底稿"))[0]?.text).toContain("【本机路径】");
+});
+
+it("保留单个斜杠命令、并列文字、网址和英文冒号后的换行，题干选项不能带出本机路径", async () => {
+	const { lookup, record, storage } = await fixture();
+	const u = await record(
+		"落版后执行 /proof-print。装帧 /校样 一起看。Note:\n参见 https://example.org/press/print。",
+		1,
+	);
+	const selected = "绿色外封";
+	await appendUtterances(storage, [
+		{
+			...u,
+			agent: "sample",
+			utteranceId: "fixture:options#path",
+			messageId: "choice",
+			kind: "option_answer",
+			text: selected,
+			textSha256: sha256Hex(selected),
+			question: {
+				header: null,
+				text: "请选颜色，样张在 ~/samples/proof-folder",
+				selected: [selected],
+				options: [selected, "参考 /private/test/secret-draft.png"],
+				note: null,
+			},
+		},
+	]);
+	const pick = vi.fn(async (_catalog: string) => selectRecords("W1", "W2")());
+	const result = await lookup({ ...request("样张颜色"), pick });
+	const catalog = pick.mock.calls[0]?.[0] ?? "";
+	for (const t of [
+		"/proof-print",
+		"装帧 /校样",
+		"https://example.org/press/print",
+		selected,
+		"请选颜色",
+		"【本机路径】",
+	])
+		expect(catalog).toContain(t);
+	expect(catalog + result).not.toMatch(/proof-folder|secret-draft/);
+});
+
+it("跨占位符引用、引用占位符本身或把路径两侧拼起来均不通过，决定只登记了路径尾部也不外露", async () => {
+	const { lookup, record, storage } = await fixture();
+	const u = await record("图稿在 /private/fixtures/hidden-art.png，应该印两套。", 1);
+	const d = await proposeDecision(storage, [u], {
+		...basis(u),
+		content: "印刷份数",
+		quotes: [{ ...basis(u).quotes[0], quoteText: "hidden-art.png，应该印两套。" }],
+	});
+	for (const piece of [
+		"图稿在 【本机路径】，应该印两套。",
+		"图稿在 ，应该印两套。",
+		"【本机路径】",
+		"本机路径",
+		"hidden-art.png",
+	]) {
+		const pick = vi.fn(async (_catalog: string) => cite("W1", piece, `跨段说法「${piece}」`, [d.decisionId + "@1"]));
+		const result = await lookup({ ...request("印几套？"), pick });
+		expect(pick).toHaveBeenCalledTimes(2);
+		expect(result).toContain("没能写出核对过的回答");
+		expect(result + pick.mock.calls[0]?.[0]).not.toMatch(/跨段说法|hidden-art|fixtures/);
+	}
+});
+
+it("决定只登记了部分原话时补到原文句界，不用登记归纳冒充原句", async () => {
+	const { lookup, record, storage } = await fixture();
+	const u = await record("上一版一个图标都没有。新版的要求是：每页只留一个图标，不要再加。", 1);
+	const d = await proposeDecision(storage, [u], {
+		...basis(u),
+		content: "图标数量",
+		quotes: [{ ...basis(u).quotes[0], quoteText: "每页只留一个图标" }],
+	});
+	const answer = await lookup({
+		...request("图标呢？"),
+		pick: async () => cite(d.decisionId + "@1", "一个图标", "原文是「一个图标」"),
+	});
+	expect(firstScreen(answer)).toContain("原文是「新版的要求是：每页只留一个图标，不要再加。」");
+});
+
+it("不同句子的相同片段不自动选第一处，命中路径内部时只查真正的正文", async () => {
+	const { lookup, storage, record } = await fixture();
+	const u = await record("原来不要附页。后来决定增加附页。", 1);
+	const d = await proposeDecision(storage, [u], basis(u));
+	const v = await record("底稿在 /Volumes/Map Drafts/配色/old.pdf，配色用橙色。", 2);
+	const other = await proposeDecision(storage, [u, v], basis(v));
+	for (const id of ["W1", d.decisionId + "@1"]) {
+		const pick = vi.fn(async () => cite(id, "附页", "当时说「附页」"));
+		const result = await lookup({ ...request("附页呢？"), pick });
+		expect(pick).toHaveBeenCalledTimes(2);
+		expect(result).toContain("没能写出核对过的回答");
+	}
+	for (const id of ["W2", other.decisionId + "@1"]) {
+		const result = await lookup({ ...request("颜色呢？"), pick: async () => cite(id, "配色", "当时说「配色」") });
+		expect(firstScreen(result)).toContain("「配色用橙色。」");
+		expect(result).not.toMatch(/Drafts|old\.pdf/);
+	}
+});
+
+it("整句补全和折叠材料都不能带出原本带空格的目录尾段", async () => {
+	const { lookup, record } = await fixture();
+	await record("样稿存到 /Volumes/Proof Shelf 里，先印小样。", 1);
+	const pick = vi.fn(async (_body: string) => cite("W1", "小样", "你说过「小样」"));
+	const result = await lookup({ ...request("什么时候印？"), pick });
+	expect(firstScreen(result)).toContain("「先印小样。」");
+	expect(result + pick.mock.calls[0]?.[0]).not.toMatch(/Proof|Shelf|Volumes/);
+});

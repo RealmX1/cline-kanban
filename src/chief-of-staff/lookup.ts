@@ -23,7 +23,7 @@ export type LookupInput = {
 };
 
 export type Quote = {
-	verify?: (part: string) => boolean;
+	resolve?: (part: string) => string | undefined;
 	composed?: boolean;
 	selected?: string[];
 	text: string;
@@ -62,6 +62,7 @@ export type LookupRecords = {
 	})[];
 	decisions: { id: string; versions: Version[]; withdrawal?: Quote | null }[];
 	cards: Card[];
+	cardsRead?: boolean;
 	gaps: Set<string>;
 	omitted?: { words: number; decisions: number; cards: number };
 	coverage?: string;

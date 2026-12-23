@@ -151,20 +151,64 @@ it("含嵌套引号的原句可整句引用，允许省略正文中的决定版�
 	expect(result).toContain(`「${q}」`);
 	expect(result).not.toContain("没能写出");
 });
-it("不能裁掉否定词、把程序片段拼成连续原文或将粘贴内容当作本人表态", async () => {
+it("从句子中间开始或结束的逐字引文补齐前提、否定和标点，不能跨编号替换相同短语", async () => {
 	for (const [whole, piece] of [
 		["这次不要裁边。", "裁边。"],
-		["如果下雨，再翻印。", "再翻印。"],
-		["标签不动。", "。"],
-	]) {
-		if (!whole || !piece) throw Error("缺少合成原文");
+		["如果下雨，再翻印。", "再翻印"],
+		["封面规格：先打样，再签字。", "先打样"],
+		["等通知——先别印。", "先别印。"],
+		["请核对「书脊」的方向。", "书脊"],
+		["Cover: Print after approval.", "Print after"],
+	] as const) {
 		const data = source();
-		data.words[0] = { text: whole, at };
+		data.words[0] = { text: `旧版废止。 ${whole} 后面还有安排。`, at };
 		const pick = vi.fn(async () =>
-			JSON.stringify({ answer: `错误归因。你说「${piece}」`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
+			JSON.stringify({ answer: `你提过「${piece}」`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
 		);
 		const result = await run(pick, data);
-		expect(result).not.toContain("错误归因");
+		expect(result.split("\n出处")[0]).toBe(`你提过「${whole}」`);
+		expect(pick).toHaveBeenCalledOnce();
+	}
+	const data = source();
+	data.words[0] = { text: "前批：保留圆角。", at };
+	data.words[1] = { text: "后批，取消圆角。", at: new Date(2025, 8, 6).toISOString() };
+	const answer = await run(
+		async () =>
+			JSON.stringify({
+				answer: "先是「圆角」后来是「圆角」",
+				ids: ["W1", "W2"],
+				quotes: [
+					{ id: "W1", text: "圆角" },
+					{ id: "W2", text: "圆角" },
+				],
+			}),
+		data,
+	);
+	expect(answer.split("\n出处")[0]).toBe("先是「前批：保留圆角。」后来是「后批，取消圆角。」");
+});
+
+it("超过三百字的补全句正文标节选，折叠材料给出未经裁切的整句", async () => {
+	const data = source();
+	const piece = "红色插图";
+	const whole = `如果${"甲".repeat(561)}，应当使用${piece}并且${"乙".repeat(643)}再签字。`;
+	data.words[0] = { text: `作废。${whole}明天确认。`, at };
+	const pick = vi.fn(async () =>
+		JSON.stringify({ answer: `你写过「${piece}」。`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
+	);
+	const result = await run(pick, data);
+	expect(result.split("\n出处")[0]).toBe(`你写过「${piece}」（节选）。`);
+	expect(result.split("\n\n本次查询（")[1]).toContain(`「${whole}」`);
+	expect(pick).toHaveBeenCalledOnce();
+});
+it("不拿标点或不连续文字自动补句，补齐后的整段答复也须通过安全检查", async () => {
+	for (const piece of ["。", "直接裁边", "先确认再裁边", "先确认，"]) {
+		const data = source();
+		data.words[0] = { text: "先确认，再裁边，比例缩到45%。", at };
+		const pick = vi.fn(async () =>
+			JSON.stringify({ answer: `用量这一列说过「${piece}」`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
+		);
+		const result = await run(pick, data);
+		expect(result).not.toContain("用量这一列");
 		expect(pick).toHaveBeenCalledTimes(2);
 	}
 });
@@ -219,7 +263,7 @@ it("非键入附言与本人所选在目录内分开标记", async () => {
 		selected: ["木色"],
 		options: ["木色", "白色"],
 		composed: true,
-		verify: (s) => s === "木色",
+		resolve: (s) => (s === "木色" ? s : undefined),
 	};
 	const pick = vi.fn(async (_body: string) =>
 		JSON.stringify({ answer: "选的是木色。当时你选了「木色」。", ids: ["W1"], quotes: [{ id: "W1", text: "木色" }] }),
@@ -241,10 +285,10 @@ it("英文句号后跟空白或结尾是句界，小数点和单词内的点不�
 	}
 	for (const piece of ["Use 1.", "25 mm.", "pdf."]) {
 		const pick = vi.fn(async () =>
-			JSON.stringify({ answer: `不应展示「${piece}」`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
+			JSON.stringify({ answer: `当时「${piece}」`, ids: ["W1"], quotes: [{ id: "W1", text: piece }] }),
 		);
-		expect(await run(pick, data)).not.toContain("不应展示");
-		expect(pick).toHaveBeenCalledTimes(2);
+		expect(await run(pick, data)).toContain(piece === "pdf." ? "当时「Keep book.pdf.」" : "当时「Use 1.25 mm.」");
+		expect(pick).toHaveBeenCalledOnce();
 	}
 });
 
@@ -300,7 +344,7 @@ it("不能从常见英文缩写或省略号后截掉否定条件", async () => {
 			async () => JSON.stringify({ answer: "确认「标记。」", ids: ["W1"], quotes: [{ id: "W1", text: "标记。" }] }),
 			data,
 		);
-		expect(result).toContain("没能写出核对过的回答");
+		expect(result).toContain(`确认「不要把说明写成 ${prefix} 标记。」`);
 		expect(result).not.toContain("确认「标记。」");
 	}
 });
@@ -320,4 +364,32 @@ it("保持总长度上限，不能因多份长材料丢失合规短答或展示�
 	expect(result.length).toBeLessThanOrEqual(24000);
 	for (const id of ids) expect(result).toContain(`· ${id} ·`);
 	expect(result).toContain("节选");
+});
+
+it("读过所选项目才能在没有相关编号时说明还没做，保留未展示的卡片数量", async () => {
+	const data = source();
+	data.cardsRead = true;
+	data.omitted = { cards: 3, words: 0, decisions: 0 };
+	const pick = vi.fn(async (_body: string, _question: string) =>
+		JSON.stringify({ answer: "还没做。所选项目里没有相关任务，另有三张卡没展示。", ids: [], quotes: [] }),
+	);
+	expect(await run(pick, data)).toContain("还没做。");
+	expect(pick.mock.calls[0]?.[1]).toContain("卡片 3 张");
+	expect(pick.mock.calls[0]?.[1]).toContain('"已读取所选项目卡片":true');
+	data.cardsRead = false;
+	expect(await run(pick, data)).not.toContain("还没做");
+});
+
+it("没选卡片不能借验收未做宣称上线，补全后超出短答上限也要重答", async () => {
+	const data = source();
+	data.cardsRead = true;
+	data.words[0] = { text: `${"甲".repeat(292)}样张。`, at };
+	const pick = vi
+		.fn(async () => JSON.stringify({ answer: "已经能用，还没做验收。", ids: [], quotes: [] }))
+		.mockResolvedValueOnce(
+			JSON.stringify({ answer: `${"乙".repeat(690)}「样张」`, ids: ["W1"], quotes: [{ id: "W1", text: "样张" }] }),
+		);
+	const result = await run(pick, data);
+	expect(pick).toHaveBeenCalledTimes(2);
+	expect(result).not.toMatch(/乙|已经能用/);
 });

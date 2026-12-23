@@ -380,3 +380,21 @@ it("同一卡片的原题面和待答问题按原字段合查，受限卡只记�
 	selected.prompt = "检查样张";
 	expect((await get()).cards[0]?.waiting).toContain("留白占比");
 });
+
+it("移交过的卡不作为本机证据，计入目录缺口", async () => {
+	const { selected, get } = fixture();
+	selected.taskPeerInstanceOwnershipTransfer = {
+		role: "claimed_from_peer_instance",
+		claimId: "claim-1",
+		phase: "active",
+		sourcePeerInstance: { persistentKanbanInstanceId: "other", displayName: "另一台" },
+		sourceTask: { workspaceId: task.workspaceId, taskId: task.taskId, taskIncarnationCreatedAtEpochMs: 1 },
+		claimInitiator: { initiatorKind: "unidentified_local_client" },
+		lastChangedAtEpochMs: 1,
+		mainSessionContinuation: "native_resume",
+	};
+	const found = await get();
+	expect(found.cards).toHaveLength(0);
+	expect(found.omitted?.cards).toBe(1);
+	expect([...found.gaps].join("")).toContain("1 张涉及跨实例移交");
+});
