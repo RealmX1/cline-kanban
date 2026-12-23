@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { BrowserAccessLost, ConversationPanel, StaleReference } from "./conversation-panel";
+import { BrowserAccessLost, ConversationPanel, RejectedInput, StaleReference } from "./conversation-panel";
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -139,7 +139,7 @@ it("旧草稿没有撰写记录，追加打字不补造证据", async () => {
 	expect(await submitted()).not.toHaveProperty("draftHistory");
 });
 
-it.each(["", "insertFromYank", "insertReplacementText", "unexpected"])(
+it.each(["", "insertFromYank", "insertReplacementText", "insertTranspose", "unexpected"])(
 	"缺少可识别键入类型 %s 不会产生干净证据",
 	async (type) => {
 		const field = await mountChat();
@@ -153,6 +153,35 @@ it.each(["", "insertFromYank", "insertReplacementText", "unexpected"])(
 		}
 	},
 );
+it.each(["insertReplacementText", "insertTranspose"])("有连续键入记录时 %s 保留来源", async (type) => {
+	const field = await mountChat();
+	const prefix = "只看标题".repeat(12);
+	enter(field, type === "insertTranspose" ? `${prefix}期日` : `${prefix}日其`);
+	enter(field, `${prefix}日期`, type);
+	expect(await submitted()).toMatchObject({ inputEvidence: "typed", draftHistory: { ...clean, edits: 2 } });
+});
+it("自动纠错不清除粘贴、拖放、程序填入记录，和粘贴同次发生仍按粘贴处理", async () => {
+	const field = await mountChat();
+	act(() => [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("上次周报"))?.click());
+	enter(field, "拖入", "insertFromDrop");
+	act(() => {
+		field.dispatchEvent(
+			Object.assign(new Event("paste", { bubbles: true }), { clipboardData: { getData: () => "时间" } }),
+		);
+	});
+	enter(field, "拖入时间", "insertReplacementText");
+	enter(field, "拖入日期", "insertReplacementText");
+	expect((await submitted()).draftHistory).toEqual({ edits: 4, pasted: true, dropped: true, programmatic: true });
+});
+it("整段替换和无记录的旧稿纠错不补造键入证据", async () => {
+	sessionStorage.setItem("chief-preview-draft", "试算旧稿");
+	const field = await mountChat();
+	enter(field, "试算旧稿。", "insertReplacementText");
+	expect((await submitted()).inputEvidence).toBe("unknown");
+	enter(field, "短语");
+	enter(field, "这是系统整段换入的文字".repeat(6), "insertReplacementText");
+	expect((await submitted()).inputEvidence).toBe("unknown");
+});
 it.each(["historyUndo", "historyRedo"])("清空重写后 %s 不凭当前撰写历史为跨稿内容作证", async (type) => {
 	const field = await mountChat();
 	enter(field, "最初的粘贴", "insertFromPaste");
@@ -160,6 +189,23 @@ it.each(["historyUndo", "historyRedo"])("清空重写后 %s 不凭当前撰写�
 	enter(field, "写");
 	enter(field, "最初的粘贴", type);
 	expect(await submitted()).not.toHaveProperty("draftHistory");
+});
+it("撤销后重开仍提示来源不明，清空重写后可以重新提交整条键入", async () => {
+	let field = await mountChat();
+	enter(field, "修改前");
+	enter(field, "原稿", "historyUndo");
+	enter(field, "原稿。", "insertReplacementText");
+	act(() => root.unmount());
+	root = createRoot(container);
+	field = await mountChat();
+	expect(container.textContent).toContain("无法确认整条键入");
+	const clear = [...container.querySelectorAll("button")].find((b) => b.textContent === "清空重写");
+	act(() => clear?.click());
+	expect(field.value).toBe("");
+	expect(document.activeElement).toBe(field);
+	expect(container.textContent).not.toContain("无法确认整条键入");
+	enter(field, "这次只核对日期。");
+	expect(await submitted()).toMatchObject({ inputEvidence: "typed", draftHistory: clean });
 });
 it("没有文本落入的粘贴和拖放不改变键入证据", async () => {
 	const field = await mountChat();
@@ -866,6 +912,86 @@ it("抽屉隐藏时接收的新引用在重新可见和简版加载后跟到底�
 	expect(listeners.size).toBe(0);
 });
 
+async function mountOutsideTrial(reconsider: (inputId: string, revision: string) => Promise<void>) {
+	const outsideTrial: { revision: string; result?: string } = { revision: "current" };
+	const snapshot = vi.fn(async () => ({
+		cursor: 1,
+		generation: "one",
+		writable: true,
+		inputStatus: "not_found" as const,
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		messages: [
+			{
+				inputId: "other",
+				recordedAt: 1,
+				text: "改成只看日期。",
+				reply: "独立讨论的回答",
+				inputStatus: "completed" as const,
+				composed: false,
+				fresh: true,
+				outsideTrial: { ...outsideTrial },
+			},
+		],
+	}));
+	const transport = {
+		snapshot,
+		wait: () => new Promise<string>(() => {}),
+		send: vi.fn(),
+		stop: vi.fn(),
+		reconsider: vi.fn(reconsider),
+	};
+	await act(async () => root.render(<ConversationPanel embedded={transport} />));
+	const button = container.querySelector<HTMLButtonElement>("article button");
+	if (!button) throw new Error("缺核对按钮");
+	return { ...transport, button, outsideTrial };
+}
+it("新讨论保留正常回复，点击只按原输入号核对，丢回执后从快照读回结果", async () => {
+	const { button, snapshot, outsideTrial, send, reconsider } = await mountOutsideTrial(async () => {
+		outsideTrial.result = "请说清日期格式";
+		throw Error("回执丢失");
+	});
+	expect(container.textContent).toContain("这句没有算作对这张卡的改口");
+	expect(button.textContent).toBe("按这张卡的改口核对");
+	const field = container.querySelector("textarea");
+	if (!field) throw new Error("缺输入框");
+	enter(field, "待发的另一件事");
+	await act(async () => {
+		button.click();
+		button.click();
+	});
+	expect(reconsider.mock.calls).toEqual([["other", "current"]]);
+	expect(send).not.toHaveBeenCalled();
+	expect(snapshot).toHaveBeenCalledTimes(2);
+	expect(container.textContent).toContain("独立讨论的回答");
+	expect(container.textContent).toContain("请说清日期格式");
+	expect(container.querySelector("article button")).toBeNull();
+	expect(field.value).toBe("待发的另一件事");
+});
+it.each([
+	[new RejectedInput("全局 Agent 正忙"), "全局 Agent 正忙"],
+	[new StaleReference("这次核对已过期"), "这次核对已过期"],
+	[new BrowserAccessLost(), "会话已失效"],
+	[new Error("私有诊断"), "核对结果未知"],
+] as const)("核对失败只补读，不自动重试写入，提示 %s", async (error, message) => {
+	const { button, snapshot, reconsider } = await mountOutsideTrial(async () => {
+		throw error;
+	});
+	await act(async () => button.click());
+	expect(container.textContent).toContain(message);
+	expect(container.textContent).not.toContain("私有诊断");
+	expect(snapshot).toHaveBeenCalledTimes(2);
+	expect(reconsider).toHaveBeenCalledOnce();
+});
+it("断线时不允许核对", async () => {
+	const { button, reconsider } = await mountOutsideTrial(async () => {});
+	act(() => {
+		window.dispatchEvent(new Event("offline"));
+	});
+	expect(button.disabled).toBe(true);
+	expect(reconsider).not.toHaveBeenCalled();
+});
 it("标出执行卡回报，不把程序回合当作本人消息或独立讨论", async () => {
 	const snapshot = async () => ({
 		cursor: 1,

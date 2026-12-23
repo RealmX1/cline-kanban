@@ -1,6 +1,6 @@
 // 使用真正的父子进程管道，不连接外部模型服务。
 import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { modelRequest } from "../../../src/chief-of-staff/model-protocol";
 
 if (
@@ -22,6 +22,27 @@ process.on("message", (raw) => {
 			process.send?.({ id, value: { route: "main", id: "", label: "", correctPrevious: false } });
 			return;
 		case "interpret":
+			if (request.text === "改为只核对标题。" && request.subject && !existsSync("retry")) {
+				writeFileSync("retry", "1");
+				process.send?.({ id, failed: true });
+				return;
+			}
+			if (request.text.includes("以前") || request.text.includes("做完了吗")) {
+				process.send?.({ id, value: { kind: "lookup", terms: ["目录"] } });
+				return;
+			}
+			if (request.subject === null) {
+				process.send?.({ id, value: { kind: "issue", quote: request.text } });
+				return;
+			}
+			if (request.text.startsWith("撤回")) {
+				process.send?.({ id, value: { kind: "withdraw", quote: request.text } });
+				return;
+			}
+			if (request.text.startsWith("改为只查")) {
+				process.send?.({ id, value: { kind: "revise", quote: "只查" } });
+				return;
+			}
 			if (request.text.includes("说不清")) {
 				process.send?.({ id, value: { kind: "clarify" } });
 				return;

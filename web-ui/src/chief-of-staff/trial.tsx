@@ -116,11 +116,20 @@ function useTrial(target?: Target) {
 	return { view, pending, error, act, refresh, left };
 }
 
+export const trialManaged = "这张卡由全局 Agent 管理";
+const trialBlocked = `${trialManaged}。要直接给执行卡发消息，请先结束试用。`;
+// 保留旧服务端拒绝提示的识别。只转换系统提示，不改草稿、历史消息或用户原文。
+export function displayTrialNotice(text: string) {
+	return text.replace(/这张卡现在由助理管(?:[，,。 ]*要直接跟它说话[，,。 ]*先结束试用)?[，,。.!！]?/u, trialBlocked);
+}
+export function isTrialNotice(text?: string | null) {
+	return !!text && displayTrialNotice(text).includes(trialManaged);
+}
 /** 保留草稿和终端。仅阻止任务页直接派送，用户可在原位拿回这张卡。 */
 export function useTrialMessageGuard(target: TaskMessageDraftTarget, notice?: string) {
 	const { view, pending, error, act, refresh, left } = useTrial(target);
 	useEffect(() => {
-		if (notice?.includes("这张卡现在由助理管")) void refresh();
+		if (isTrialNotice(notice)) void refresh();
 	}, [notice, refresh]);
 	if (!view)
 		return {
@@ -138,7 +147,7 @@ export function useTrialMessageGuard(target: TaskMessageDraftTarget, notice?: st
 				role="status"
 				className="flex flex-wrap items-center gap-2 rounded-md border border-status-orange/30 bg-surface-2 px-3 py-2 text-xs text-text-primary"
 			>
-				<span className="min-w-0 flex-1">这张卡现在由助理管，要直接跟它说话，先结束试用。</span>
+				<span className="min-w-0 flex-1">{trialBlocked}</span>
 				<Button size="sm" variant="default" disabled={pending === "end"} onClick={() => void act("end")}>
 					结束试用
 				</Button>
@@ -154,7 +163,7 @@ export function TrialTaskNotice({ target }: { target: TaskMessageDraftTarget }) 
 
 export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 	const { view, pending, error, act } = useTrial();
-	if (!view) return expanded ? <p className="px-4 py-2 text-sm text-text-secondary">暂未接入助理试用</p> : null;
+	if (!view) return expanded ? <p className="px-4 py-2 text-sm text-text-secondary">暂未接入全局 Agent 试用</p> : null;
 	const { mode } = view;
 	const paused = mode === "paused";
 	const active = mode === "active";
@@ -174,7 +183,7 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 		return null;
 	return (
 		<section
-			aria-label="助理试用"
+			aria-label="全局 Agent 试用"
 			data-testid="chief-trial"
 			className="max-h-[45dvh] shrink-0 overflow-y-auto border-b border-border bg-surface-1 px-3 py-2 text-sm text-text-primary"
 		>
@@ -189,7 +198,7 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 						{paused
 							? "试用已暂停，需要你重新确认"
 							: active
-								? "助理正在跟进"
+								? "全局 Agent 正在跟进"
 								: mode === "ending"
 									? "正在归还这张卡"
 									: mode === "ended"
@@ -198,7 +207,7 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 											? "仅查看，不会发消息或派活"
 											: mode === "chat"
 												? "可以聊天，尚未允许派活"
-												: "助理试用尚未启动"}
+												: "全局 Agent 试用尚未启动"}
 					</div>
 					{managed || view.basis ? (
 						<div className="break-words text-xs text-text-secondary">
@@ -231,13 +240,13 @@ export function TrialBar({ expanded }: { expanded?: boolean } = {}) {
 				{(mode === "off" || mode === "readOnly" || mode === "ended") && !view.retryFreeze && (
 					<Button size="sm" disabled={operating} onClick={() => void act("start")}>
 						<Play className="size-3.5" />
-						启动助理
+						启动全局 Agent
 					</Button>
 				)}
 				{!stopped && mode !== "ending" && (
 					<Button size="sm" variant="ghost" disabled={pending === "stop"} onClick={() => void act("stop")}>
 						<CircleStop className="size-3.5" />
-						停止助理
+						停止全局 Agent
 					</Button>
 				)}
 			</div>

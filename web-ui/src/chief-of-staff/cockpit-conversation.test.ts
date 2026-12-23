@@ -7,11 +7,13 @@ const api = vi.hoisted(() => ({
 	snapshot: vi.fn(),
 	wait: vi.fn(),
 	send: vi.fn(),
+	act: vi.fn(),
 	issue: vi.fn(),
 	read: vi.fn(() => "nonce"),
 }));
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
+		chiefTrial: { act: { mutate: api.act } },
 		chiefConversation: {
 			snapshot: { mutate: api.snapshot },
 			waitForChange: { mutate: api.wait },
@@ -68,4 +70,23 @@ it("发送失败不重投，区分失效引用和服务中断", async () => {
 	await expect(transport.send(input)).rejects.toBeInstanceOf(RejectedInput);
 	expect(api.send).toHaveBeenCalledTimes(3);
 	expect(api.issue).not.toHaveBeenCalled();
+});
+it("原话核对走试用入口，只传原输入号和版本，拒绝或失联不重投", async () => {
+	const check = transport.reconsider;
+	if (!check) throw Error("缺少核对入口");
+	api.act
+		.mockResolvedValueOnce({})
+		.mockRejectedValueOnce(failure(403))
+		.mockRejectedValueOnce(Object.assign(new TRPCClientError("内部详情"), { data: { code: "CONFLICT" } }))
+		.mockRejectedValueOnce(Object.assign(new TRPCClientError("内部详情"), { data: { code: "PRECONDITION_FAILED" } }))
+		.mockRejectedValueOnce(Error("断线"));
+	await check("original", "first");
+	expect(api.act.mock.calls[0]?.[0]).toEqual({ action: "reconsider", inputId: "original", revision: "first" });
+	await expect(check("original", "first")).rejects.toBeInstanceOf(BrowserAccessLost);
+	await expect(check("original", "first")).rejects.toThrow("正忙");
+	await expect(check("original", "first")).rejects.toBeInstanceOf(StaleReference);
+	await expect(check("original", "first")).rejects.toThrow("断线");
+	expect(api.act).toHaveBeenCalledTimes(5);
+	expect(api.issue).not.toHaveBeenCalled();
+	expect(api.send).not.toHaveBeenCalled();
 });

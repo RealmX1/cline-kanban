@@ -73,6 +73,24 @@ export const cockpitConversationTransport: ConversationTransport = {
 		),
 	send: (input) => connect((api) => api.send.mutate(input)),
 	stop: (inputId, turnId) => connect((api) => api.stop.mutate({ inputId, turnId })),
+	async reconsider(inputId, revision) {
+		if (!readNonce()) await renew();
+		try {
+			await getRuntimeTrpcClient(null).chiefTrial.act.mutate(
+				{ action: "reconsider", inputId, revision },
+				{ context: { sendAsIndependentHttpRequest: true }, signal: AbortSignal.timeout(90000) },
+			);
+			window.dispatchEvent(new Event("chief-trial-changed"));
+		} catch (error) {
+			if (denied(error)) throw new BrowserAccessLost();
+			if (error instanceof TRPCClientError) {
+				if (error.data?.code === "CONFLICT") throw new RejectedInput("全局 Agent 正忙，请稍后再核对。");
+				if (error.data?.code === "PRECONDITION_FAILED")
+					throw new StaleReference("这次核对已过期，请查看当前试用状态。");
+			}
+			throw error;
+		}
+	},
 };
 
 export function CockpitConversation(props: ReferenceProps) {

@@ -1,11 +1,13 @@
 import { z } from "zod";
 export const trialAction = z
 	.object({
-		action: z.enum(["readOnly", "start", "sign", "freeze", "stop", "end"]),
+		action: z.enum(["readOnly", "start", "sign", "freeze", "stop", "end", "reconsider"]),
+		inputId: z.string().uuid().optional(),
 		revision: z.string().uuid(),
 		ticket: z.string().max(128).optional(),
 	})
-	.strict();
+	.strict()
+	.refine((input) => (input.action === "reconsider") === !!input.inputId);
 export const trialTarget = z
 	.object({
 		workspaceId: z.string().min(1).max(128),
