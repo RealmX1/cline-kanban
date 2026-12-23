@@ -8,20 +8,27 @@ import {
 import { WorkUnitRelationNeighborhoodPanel } from "@/components/detail-panels/work-unit-relation-neighborhood-panel";
 import {
 	buildEmptyRelationNeighborhoodSummaryResponseForTest,
+	buildRelationNeighborhoodSummaryResponseForTest,
 	buildStandardRelationNeighborhoodSummaryResponseForTest,
 	buildTrpcClientErrorWithCodeForTest,
 	CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST,
 	OTHER_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST,
 	SUBJECT_KANBAN_BOARD_CARD_TASK_ID_FOR_TEST,
+	subjectKanbanBoardCardDisplayEntryForTest,
 } from "@/hooks/work-unit-relation-neighborhood-summary-response-test-fixtures";
 import type { RuntimeProjectSummary } from "@/runtime/types";
 
-const { fetchRelationNeighborhoodSummaryMock, setRelationPresentationMutePreferenceMock, showAppToastMock } =
-	vi.hoisted(() => ({
-		fetchRelationNeighborhoodSummaryMock: vi.fn(),
-		setRelationPresentationMutePreferenceMock: vi.fn(),
-		showAppToastMock: vi.fn(),
-	}));
+const {
+	fetchRelationNeighborhoodSummaryMock,
+	setRelationPresentationMutePreferenceMock,
+	showAppToastMock,
+	readRelationModelingPreviewMock,
+} = vi.hoisted(() => ({
+	fetchRelationNeighborhoodSummaryMock: vi.fn(),
+	setRelationPresentationMutePreferenceMock: vi.fn(),
+	showAppToastMock: vi.fn(),
+	readRelationModelingPreviewMock: vi.fn(),
+}));
 
 // 只替换两个传输函数，错误分类沿用真实实现。
 vi.mock("@/runtime/work-unit-relation-neighborhood-summary-query", async (importOriginal) => {
@@ -30,6 +37,14 @@ vi.mock("@/runtime/work-unit-relation-neighborhood-summary-query", async (import
 		...actualQueryModule,
 		fetchWorkUnitRelationNeighborhoodSummaryOfKanbanBoardCard: fetchRelationNeighborhoodSummaryMock,
 		setRecordedRelationPresentationMutePreferenceFromExplicitUserClick: setRelationPresentationMutePreferenceMock,
+	};
+});
+
+vi.mock("@/runtime/work-unit-relation-modeling-query", async (importOriginal) => {
+	const actualModule: Record<string, unknown> = await importOriginal();
+	return {
+		...actualModule,
+		readRelationModelingPreview: readRelationModelingPreviewMock,
 	};
 });
 
@@ -59,7 +74,10 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 		});
 	}
 
-	async function renderPanel(withHeaderNavigation = false): Promise<void> {
+	async function renderPanel(
+		withHeaderNavigation = false,
+		options?: { taskIncarnationCreatedAtEpochMs?: number },
+	): Promise<void> {
 		const crossProjectTaskOpenHost: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
 			projects: [
 				buildKanbanProjectSummaryForTest(CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST, "current-project"),
@@ -82,6 +100,7 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 						headerEndActions={<button type="button" aria-label="隐藏任务工作台" />}
 						workspaceId={CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST}
 						kanbanBoardCardTaskId={SUBJECT_KANBAN_BOARD_CARD_TASK_ID_FOR_TEST}
+						taskIncarnationCreatedAtEpochMs={options?.taskIncarnationCreatedAtEpochMs}
 					/>
 				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>,
 			);
@@ -130,6 +149,13 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 		fetchRelationNeighborhoodSummaryMock.mockImplementation(async () =>
 			buildStandardRelationNeighborhoodSummaryResponseForTest(),
 		);
+		readRelationModelingPreviewMock.mockReset().mockResolvedValue({
+			rootWorkUnitKey: `${CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST}:${SUBJECT_KANBAN_BOARD_CARD_TASK_ID_FOR_TEST}:1000`,
+			workUnits: [],
+			relations: [],
+			truncated: false,
+			projectedThroughGlobalCommittedEventSequence: 42,
+		});
 		setRelationPresentationMutePreferenceMock.mockImplementation(
 			async (input: { relationId: string; recordedRelationMutedInPresentation: boolean }) => ({
 				relationId: input.relationId,
@@ -157,20 +183,29 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 		expect(container.querySelector('[aria-label="隐藏任务工作台"]')).not.toBeNull();
 	});
 
-	it.each(["empty", "loading", "populated"])("合并标题的 Relations 在 %s 时保留折叠按钮名称", async (state) => {
-		if (state === "empty")
-			fetchRelationNeighborhoodSummaryMock.mockResolvedValue(buildEmptyRelationNeighborhoodSummaryResponseForTest());
-		if (state === "loading") fetchRelationNeighborhoodSummaryMock.mockImplementation(() => new Promise(() => {}));
+	it("工作台独立格位模式默认展开、占满格位且直接露出添加关系与视图切换；空态给出添加入口", async () => {
+		fetchRelationNeighborhoodSummaryMock.mockResolvedValue(buildEmptyRelationNeighborhoodSummaryResponseForTest());
 		await renderPanel(true);
-		const toggle = container.querySelector<HTMLButtonElement>('button[aria-label="展开关系内容"]');
-		expect(toggle).not.toBeNull();
-		expect(toggle!.getAttribute("aria-expanded")).toBe("false");
-		await clickElement(toggle!);
-		expect(toggle!.getAttribute("aria-label")).toBe("收起关系内容");
-		expect(toggle!.getAttribute("aria-expanded")).toBe("true");
+		expect(container.querySelector('button[aria-label="展开关系内容"]')).toBeNull();
+		expect(container.querySelector('button[aria-label="添加关系"]')).not.toBeNull();
+		expect(container.querySelector('[aria-label="Relations 视图切换"]')).not.toBeNull();
+		expect(container.textContent).toContain("暂未关联其他任务");
+		expect(container.textContent).toContain("添加关联任务");
 	});
 
-	it("默认收起，头部给出已列出关系数与静音数；展开后按「来源」「需求修订」「折叠（仅计数）」分区", async () => {
+	it("工作台独立格位模式支持切换至纯浏览关系图（跳数切换、不含建模保存栏）", async () => {
+		await renderPanel(true);
+		const graphTab = findButtonByAccessibleLabel(container, "关系图视图");
+		await clickElement(graphTab);
+		expect(graphTab.getAttribute("aria-pressed")).toBe("true");
+		expect(container.querySelector('[aria-label="关系图跳数"]')).not.toBeNull();
+		expect(container.textContent).not.toContain("保存关系变更");
+		expect(container.textContent).toContain("编辑关系");
+		await clickElement(findButtonByAccessibleLabel(container, "列表视图"));
+		expect(container.querySelector('section[aria-label="来源"]')).not.toBeNull();
+	});
+
+	it("移动端折叠形态默认收起，头部给出已列出关系数与静音数；展开后按「来源」「需求修订」「折叠（仅计数）」分区", async () => {
 		await renderPanel();
 		expect(findPanelHeaderToggleButton().getAttribute("aria-expanded")).toBe("false");
 		// 可见 3 条 + 折叠 2 条；静音 1 条。
@@ -183,33 +218,31 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 		);
 		expect(sectionTitles).toEqual(["来源", "需求修订", "折叠（仅计数）", "已静音"]);
 		const collapsedCountSection = container.querySelector('section[aria-label="折叠（仅计数）"]');
-		expect(collapsedCountSection?.textContent).toContain(
-			"This task had its board lifecycle transitioned by：1 个工作单元",
-		);
-		expect(collapsedCountSection?.textContent).toContain(
-			"This task dispatched or controlled the agent session of：1 个工作单元",
-		);
+		expect(collapsedCountSection?.textContent).toContain("← 状态由其迁移 · 1");
+		expect(collapsedCountSection?.textContent).toContain("调度其会话 → · 1");
 		expect(container.textContent).toContain("另有 1 条关系的种类本版界面还不认识，未列出。");
 	});
 
-	it("以主体视角成句：主体是 S 用正向读法、是 A 用反向读法", async () => {
+	it("以主体视角展示中文方向标签、对端 Stage 胶囊，同项目去噪仅跨项目标来源", async () => {
 		await renderPanel();
 		await expandPanel();
 		const subjectAsRelationStatementSubjectRow = findRelationRow("relation-subject-created-by-creator");
-		expect(subjectAsRelationStatementSubjectRow.textContent).toContain("This task was created by");
+		expect(subjectAsRelationStatementSubjectRow.textContent).toContain("← 创建来源");
 		expect(subjectAsRelationStatementSubjectRow.textContent).toContain("Creator card in other project");
-		expect(subjectAsRelationStatementSubjectRow.textContent).toContain("other-project");
+		expect(subjectAsRelationStatementSubjectRow.textContent).toContain("In Progress");
+		expect(subjectAsRelationStatementSubjectRow.textContent).toContain("跨项目 · other-project");
 		expect(subjectAsRelationStatementSubjectRow.textContent).toContain("创建时主来源");
 
 		const subjectAsRelationStatementAnchorRow = findRelationRow("relation-subject-created-child");
-		expect(subjectAsRelationStatementAnchorRow.textContent).toContain("This task created");
-		expect(subjectAsRelationStatementAnchorRow.textContent).not.toContain("was created by");
+		expect(subjectAsRelationStatementAnchorRow.textContent).toContain("创建了 →");
+		expect(subjectAsRelationStatementAnchorRow.textContent).not.toContain("← 创建来源");
 		expect(subjectAsRelationStatementAnchorRow.textContent).toContain("Child card in Done");
-		expect(subjectAsRelationStatementAnchorRow.textContent).toContain("current-project（本项目）");
-		expect(subjectAsRelationStatementAnchorRow.textContent).toContain("在 Done（trash）");
+		// 同项目任务去噪：不再重复显示「（本项目）」。
+		expect(subjectAsRelationStatementAnchorRow.textContent).not.toContain("（本项目）");
+		expect(subjectAsRelationStatementAnchorRow.textContent).toContain("Done");
 
 		const amendmentRow = findRelationRow("relation-subject-requirements-amended-by-tombstone");
-		expect(amendmentRow.textContent).toContain("This task had its requirements amended by");
+		expect(amendmentRow.textContent).toContain("← 需求由其修订");
 		expect(amendmentRow.textContent).toContain("2 次 · 字段：prompt, title");
 	});
 
@@ -241,13 +274,14 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 		expect(container.textContent).not.toContain("还没有记录到与其他工作单元的关系");
 	});
 
-	it("空邻域显示「还没有记录到与其他工作单元的关系」", async () => {
+	it("空邻域显示「暂未关联其他任务」引导与添加入口", async () => {
 		fetchRelationNeighborhoodSummaryMock.mockImplementation(async () =>
 			buildEmptyRelationNeighborhoodSummaryResponseForTest(),
 		);
 		await renderPanel();
 		await expandPanel();
-		expect(container.textContent).toContain("还没有记录到与其他工作单元的关系");
+		expect(container.textContent).toContain("暂未关联其他任务");
+		expect(container.textContent).toContain("添加关联任务");
 		expect(container.querySelector('section[aria-label="来源"]')).toBeNull();
 	});
 
@@ -261,7 +295,7 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 		const mutedRow = findRelationRow("relation-subject-forked-creator-muted");
 		expect(mutedRow.className).toContain("opacity-60");
 		expect(mutedRow.textContent).toContain("已静音");
-		expect(mutedRow.textContent).toContain("This task forked the conversation session of");
+		expect(mutedRow.textContent).toContain("← 派生会话");
 
 		await clickElement(findButtonByAccessibleLabel(mutedRow, "取消静音这条关系"));
 		expect(setRelationPresentationMutePreferenceMock).toHaveBeenCalledWith({
@@ -301,5 +335,152 @@ describe("WorkUnitRelationNeighborhoodPanel", () => {
 				message: "静音没有保存：关系账本暂不可用（Relation ledger database is not open.）",
 			}),
 		);
+	});
+
+	it("空关系但存在会话归属冲突时仍展示冲突告警横幅", async () => {
+		fetchRelationNeighborhoodSummaryMock.mockImplementation(async () =>
+			buildRelationNeighborhoodSummaryResponseForTest({
+				subjectWorkUnit: subjectKanbanBoardCardDisplayEntryForTest,
+				recordedRelations: [],
+				assertedRelations: [],
+				neighborWorkUnits: [],
+				conversationSessionOwnershipConflictCount: 2,
+			}),
+		);
+		await renderPanel(true);
+		expect(container.textContent).toContain("2 处共享会话冲突");
+		expect(container.textContent).toContain("暂未关联其他任务");
+	});
+
+	it("窄栏切换关系图视图使用纯只读预览请求（无草稿/撤销）且支持跳数切换", async () => {
+		readRelationModelingPreviewMock.mockReset().mockResolvedValue({
+			rootWorkUnitKey: `${CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST}:${SUBJECT_KANBAN_BOARD_CARD_TASK_ID_FOR_TEST}:1000`,
+			workUnits: [],
+			relations: [],
+			truncated: false,
+			projectedThroughGlobalCommittedEventSequence: 42,
+		});
+		await renderPanel(true, { taskIncarnationCreatedAtEpochMs: 1_000 });
+		const graphModeButton = container.querySelector<HTMLButtonElement>('button[aria-label="关系图视图"]')!;
+		expect(graphModeButton).not.toBeNull();
+		await clickElement(graphModeButton);
+		await flushPendingPromiseCallbacks();
+		expect(readRelationModelingPreviewMock).toHaveBeenCalledTimes(1);
+		expect(readRelationModelingPreviewMock.mock.calls[0]?.[0]).toBe(CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST);
+		expect(readRelationModelingPreviewMock.mock.calls[0]?.[1]).toMatchObject({
+			relationNeighborhoodDepth: 2,
+			referenceRelationDrafts: [],
+			relationRevocations: [],
+		});
+		const threeHopButton = [
+			...container.querySelectorAll<HTMLButtonElement>('[aria-label="关系图跳数"] button'),
+		].find((button) => button.textContent?.trim() === "3 跳")!;
+		expect(threeHopButton).toBeDefined();
+		await clickElement(threeHopButton);
+		await flushPendingPromiseCallbacks();
+		expect(readRelationModelingPreviewMock.mock.calls.at(-1)?.[1]).toMatchObject({
+			relationNeighborhoodDepth: 3,
+			referenceRelationDrafts: [],
+			relationRevocations: [],
+		});
+	});
+
+	it("打开全屏建模后退出再返回仍保留已挂载的建模编辑器实例", async () => {
+		readRelationModelingPreviewMock.mockReset().mockResolvedValue({
+			rootWorkUnitKey: `${CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST}:${SUBJECT_KANBAN_BOARD_CARD_TASK_ID_FOR_TEST}:1000`,
+			workUnits: [],
+			relations: [],
+			truncated: false,
+			projectedThroughGlobalCommittedEventSequence: 42,
+		});
+		await renderPanel(true, { taskIncarnationCreatedAtEpochMs: 1_000 });
+		await clickElement(container.querySelector<HTMLButtonElement>('button[aria-label="展开关系图"]')!);
+		await flushPendingPromiseCallbacks();
+		const section = container.querySelector<HTMLElement>('section[aria-label="Relations"]')!;
+		expect(section.getAttribute("data-expanded-foreground-view")).toBe("active");
+		const editorRegion = section.querySelector<HTMLElement>('[aria-label="任务关系建模"]');
+		expect(editorRegion).not.toBeNull();
+
+		// 退出全屏后编辑器仍保留挂载（隐藏），再次打开复用同一 DOM 实例。
+		await clickElement(section.querySelector<HTMLButtonElement>("[data-foreground-view-return]")!);
+		expect(section.getAttribute("data-expanded-foreground-view")).toBeNull();
+		expect(section.querySelector('[aria-label="任务关系建模"]')).toBe(editorRegion);
+		expect(editorRegion?.closest("[hidden]")).not.toBeNull();
+
+		await clickElement(container.querySelector<HTMLButtonElement>('button[aria-label="展开关系图"]')!);
+		expect(section.getAttribute("data-expanded-foreground-view")).toBe("active");
+		expect(section.querySelector('[aria-label="任务关系建模"]')).toBe(editorRegion);
+		expect(editorRegion?.closest("[hidden]")).toBeNull();
+	});
+
+	it("窄栏关系图遇到瞬时网络故障后，自动重试耗尽进入错误态并在 online 事件后自动恢复", async () => {
+		vi.useFakeTimers();
+		try {
+			readRelationModelingPreviewMock
+				.mockReset()
+				.mockRejectedValueOnce(new Error("临时断网"))
+				.mockRejectedValueOnce(new Error("临时断网"))
+				.mockRejectedValueOnce(new Error("临时断网"))
+				.mockResolvedValue({
+					rootWorkUnitKey: `${CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST}:${SUBJECT_KANBAN_BOARD_CARD_TASK_ID_FOR_TEST}:1000`,
+					workUnits: [],
+					relations: [],
+					truncated: false,
+					projectedThroughGlobalCommittedEventSequence: 42,
+				});
+			await act(async () => {
+				root.render(
+					<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
+						value={{
+							projects: [
+								buildKanbanProjectSummaryForTest(
+									CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST,
+									"current-project",
+								),
+								buildKanbanProjectSummaryForTest(OTHER_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST, "other-project"),
+							],
+							notificationLogByWorkspaceId: {},
+							currentProjectId: CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST,
+							isBoardScopeAllProjectsSelected: false,
+							focusedTaskInProject: null,
+							onOpenTaskInProject,
+							onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
+							onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
+							onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
+						}}
+					>
+						<WorkUnitRelationNeighborhoodPanel
+							headerNavigationContent={<span>区域导航</span>}
+							headerEndActions={<button type="button" aria-label="隐藏任务工作台" />}
+							workspaceId={CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST}
+							kanbanBoardCardTaskId={SUBJECT_KANBAN_BOARD_CARD_TASK_ID_FOR_TEST}
+							taskIncarnationCreatedAtEpochMs={1_000}
+						/>
+					</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>,
+				);
+			});
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(0);
+			});
+			await act(async () => {
+				container
+					.querySelector<HTMLButtonElement>('button[aria-label="关系图视图"]')!
+					.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+			});
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(2_000);
+			});
+			expect(readRelationModelingPreviewMock).toHaveBeenCalledTimes(3);
+			expect(container.textContent).toContain("临时断网");
+
+			await act(async () => {
+				window.dispatchEvent(new Event("online"));
+				await vi.advanceTimersByTimeAsync(0);
+			});
+			expect(readRelationModelingPreviewMock).toHaveBeenCalledTimes(4);
+			expect(container.textContent).not.toContain("临时断网");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

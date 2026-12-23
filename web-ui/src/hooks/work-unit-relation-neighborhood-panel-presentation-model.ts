@@ -61,6 +61,7 @@ export type WorkUnitRelationNeighborPresentation =
 			neighborKanbanBoardCardCurrentTitle: string | null;
 			neighborKanbanBoardCardWorkspaceDisplayName: string;
 			isNeighborKanbanBoardCardInCurrentKanbanProject: boolean;
+			neighborKanbanBoardCardLastKnownBoardColumnId: string | null;
 			neighborKanbanBoardCardPresenceOnBoardStatus: NeighborKanbanBoardCardPresenceOnBoardStatus;
 			neighborKanbanBoardCardOpenInProjectAvailability: NeighborKanbanBoardCardOpenInProjectAvailability;
 			// ad16b M9：这张卡已迁到另一台实例，由那边的这张卡接续（旧 runtime 不给）。
@@ -320,6 +321,7 @@ export function buildWorkUnitRelationNeighborPresentation(input: {
 		isNeighborKanbanBoardCardInCurrentKanbanProject:
 			input.currentKanbanProjectWorkspaceId !== null &&
 			currentKanbanBoardCardReference.workspaceId === input.currentKanbanProjectWorkspaceId,
+		neighborKanbanBoardCardLastKnownBoardColumnId: kanbanBoardCardIdentity?.lastKnownBoardColumnId ?? null,
 		neighborKanbanBoardCardPresenceOnBoardStatus,
 		neighborKanbanBoardCardOpenInProjectAvailability: resolveNeighborKanbanBoardCardOpenInProjectAvailability({
 			neighborKanbanBoardCardWorkspaceId: currentKanbanBoardCardReference.workspaceId,

@@ -1,6 +1,7 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Check, Columns2, PanelsTopLeft, Rows2, Sparkles } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { VERIFICATION_ANCHOR_ATTR } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
@@ -16,7 +17,7 @@ import { ResizeHandle } from "@/resize/resize-handle";
 import { useResizeDrag } from "@/resize/use-resize-drag";
 import { LocalStorageKey, readLocalStorageItem, writeLocalStorageItem } from "@/storage/local-storage-store";
 
-const DEFAULT_SLOTS: TaskWorkbenchModuleSlots = ["task_sessions", "prompt_tools"];
+const DEFAULT_SLOTS: TaskWorkbenchModuleSlots = ["cross_task_relations", "prompt_queue"];
 function loadModuleSlots<Module extends string>(
 	moduleLabels: Record<Module, string>,
 	defaultSlots: readonly [Module, Module],
@@ -54,6 +55,7 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 	onSlotRatioChange,
 	queueNotice,
 	queueAnnouncement,
+	queueVerificationAnchorKey,
 	onOpenQueue,
 	mobileModuleLayout,
 	firstModuleHeaderEndActions,
@@ -78,11 +80,13 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 	onSlotRatioChange: (value: number) => void;
 	queueNotice?: ReactNode;
 	queueAnnouncement?: string | null;
+	queueVerificationAnchorKey?: string;
 	onOpenQueue?: () => void;
 	mobileModuleLayout?: { visibleModules: readonly Module[]; heightFillingModule: Module | null };
 }) {
 	const isMobileModuleLayout = mobileModuleLayout !== undefined;
 	const availableModules = Object.keys(moduleLabels) as Module[];
+	const queueModule = availableModules.find((entry) => entry === "prompt_queue");
 	const foregroundView = useExpandedForegroundViewNavigation();
 	const foregroundModule = foregroundView?.ownerSurfaceId
 		? (
@@ -115,6 +119,13 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 	useEffect(() => {
 		if (!requestKey || requestedSlot === undefined || !requestedModule) return;
 		setSlots((current) => {
+			// 从手机全屏关系图返回桌面时，已经可见的关系栏留在原格位。
+			if (
+				!persistRequestedSelection &&
+				requestedModule === "cross_task_relations" &&
+				current.includes(requestedModule)
+			)
+				return current;
 			const next = selectTaskWorkbenchModuleInSlot(current, requestedSlot, requestedModule);
 			if (persistRequestedSelection) writeLocalStorageItem(moduleSlotsStorageKey, JSON.stringify(next));
 			return next;
@@ -158,14 +169,26 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 			>
 				{availableModules.map((module) => {
 					const slot = slots.indexOf(module);
+					const isQueueModuleVisibleInDesktopSlot =
+						!isMobileModuleLayout && queueModule !== undefined && slots.includes(queueModule);
 					const isModuleVisible = mobileModuleLayout
 						? mobileModuleLayout.visibleModules.includes(module)
 						: slot !== -1 || module === foregroundModule;
 					const moduleContent = modules[module];
 					const headerEndActions =
 						!isMobileModuleLayout && slot === 0 && firstModuleHeaderEndActions ? (
-							<div className="ml-auto flex shrink-0 items-center">{firstModuleHeaderEndActions}</div>
+							<div className="ml-auto flex shrink-0 items-center gap-0.5">{firstModuleHeaderEndActions}</div>
 						) : null;
+					const emitQueueAnchorOnSelect =
+						!isMobileModuleLayout &&
+						queueVerificationAnchorKey !== undefined &&
+						module === queueModule &&
+						slot !== -1;
+					const emitQueueAnchorOnNotice =
+						!isMobileModuleLayout &&
+						queueVerificationAnchorKey !== undefined &&
+						!isQueueModuleVisibleInDesktopSlot &&
+						Boolean(queueNotice);
 					const headerNavigationContent = (
 						<div
 							data-task-workbench-header-navigation=""
@@ -173,9 +196,10 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 						>
 							<select
 								aria-label={`工作台格位 ${slot + 1}`}
-								className="h-7 w-28 min-w-0 max-w-full rounded-sm bg-surface-2 px-1 text-xs text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
+								className="h-7 w-24 min-w-0 shrink rounded-sm bg-surface-2 px-1 text-xs text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
 								value={module}
 								onChange={(event) => selectModule(slot as 0 | 1, event.target.value as Module)}
+								{...(emitQueueAnchorOnSelect ? { [VERIFICATION_ANCHOR_ATTR]: queueVerificationAnchorKey } : {})}
 							>
 								{availableModules.map((option) => (
 									<option key={option} value={option}>
@@ -240,16 +264,18 @@ export function TaskWorkbench<Module extends string = TaskWorkbenchModule>({
 											</DropdownMenu.Content>
 										</DropdownMenu.Portal>
 									</DropdownMenu.Root>
-									{queueNotice ? (
+									{queueNotice && !isQueueModuleVisibleInDesktopSlot ? (
 										<button
 											type="button"
 											aria-label="打开任务消息队列"
-											className="max-w-20 truncate text-status-orange"
+											className="inline-flex max-w-24 shrink-0 items-center gap-1 truncate rounded-sm px-1 py-0.5 text-xs text-status-orange hover:bg-surface-3"
 											onClick={() => {
-												const promptModule = availableModules.find((entry) => entry === "prompt_tools");
-												if (promptModule) selectModule(1, promptModule);
+												if (queueModule) selectModule(1, queueModule);
 												onOpenQueue?.();
 											}}
+											{...(emitQueueAnchorOnNotice
+												? { [VERIFICATION_ANCHOR_ATTR]: queueVerificationAnchorKey }
+												: {})}
 										>
 											{queueNotice}
 										</button>
