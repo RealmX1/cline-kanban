@@ -68,6 +68,12 @@ describe("cross-device-sync 跟进部署任务的 CLI 派发", () => {
 		});
 	});
 
+	it("本机实际回执只含任务信息时核对任务与列", async () => {
+		const { fixture, dispatch } = createDispatcherHarness(
+			jsonOutput({ ok: true, task: { id: "follow-1", column: "in_progress" } }),
+		);
+		expect(await dispatch(createRequest(fixture.fixtureRootDirectoryPath))).toMatchObject({ started: true });
+	});
 	it("task create 无法启动 CLI 时保留失败原因", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const cliPath = join(fixture.fixtureRootDirectoryPath, "fake-kanban");

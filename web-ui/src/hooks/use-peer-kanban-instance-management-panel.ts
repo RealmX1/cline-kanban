@@ -7,7 +7,7 @@ import type {
 	PeerInstanceTransportSecurityMode,
 } from "@/utils/peer-kanban-instance-access-presentation";
 
-export type PeerKanbanInstanceManagementTab = "local" | "peers" | "grants";
+export type PeerKanbanInstanceManagementTab = "overview" | "local" | "peers" | "grants";
 export type PeerPairingWizardRole = "issue" | "pair";
 
 export interface PeerKanbanInstanceManagementFocusTarget {

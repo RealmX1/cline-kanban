@@ -1,9 +1,68 @@
 import { spawn } from "node:child_process";
 import type { FileHandle } from "node:fs/promises";
-import { open, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, readFile, realpath, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import type { LocalDeploymentCommandRunner } from "./local-deployment-execution";
+
+import {
+	type LocalDeploymentExecutionRecord,
+	type LocalDeploymentObservation,
+	type LocalDeploymentStageCommand,
+	localDeploymentCommandOriginalSchema,
+} from "./local-deployment-execution-contract";
+
+export async function commandOriginalProvesProcessWasNotStarted(
+	directory: string,
+	record: LocalDeploymentExecutionRecord,
+	stage: LocalDeploymentStageCommand,
+	attempt: LocalDeploymentObservation,
+): Promise<boolean> {
+	const expectedOutputDirectory = join(
+		resolve(directory),
+		"stage-command-originals",
+		stage.stage,
+		`attempt-${attempt.attemptNumber}`,
+	);
+	if (attempt.commandOutputDirectory !== expectedOutputDirectory) return false;
+	try {
+		const originalPath = join(expectedOutputDirectory, "command-result.json");
+		if (
+			(await realpath(expectedOutputDirectory)) !==
+				join(
+					await realpath(directory),
+					"stage-command-originals",
+					stage.stage,
+					`attempt-${attempt.attemptNumber}`,
+				) ||
+			!(await lstat(originalPath)).isFile()
+		)
+			return false;
+		const parsed = localDeploymentCommandOriginalSchema.safeParse(JSON.parse(await readFile(originalPath, "utf8")));
+		if (!parsed.success) return false;
+		const original = parsed.data;
+		if (
+			original.processWasStarted !== false ||
+			original.processId !== null ||
+			original.exitCode !== null ||
+			original.cwd !== record.manifest.sourceCheckoutPath ||
+			original.command.length !== stage.command.length ||
+			!original.command.every((argument, index) => argument === stage.command[index]) ||
+			original.finishedAtEpochMs < original.startedAtEpochMs
+		)
+			return false;
+		const identity = original.attemptIdentity;
+		// 旧版原件以规范尝试目录与意图之后的原生时间绑定；新版另核对执行、阶段和尝试身份。
+		return identity
+			? identity.executionId === record.manifest.executionId &&
+					identity.stage === stage.stage &&
+					identity.attemptNumber === attempt.attemptNumber &&
+					identity.commandOutputDirectory === expectedOutputDirectory
+			: original.startedAtEpochMs >= attempt.observedAtEpochMs;
+	} catch {
+		return false;
+	}
+}
 
 // 原文完整落盘；超出核验预算的正文保留未知，不截取片段冒充 JSON。
 const MAXIMUM_EFFECT_VERIFICATION_JSON_BYTES = 1_048_576;

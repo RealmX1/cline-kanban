@@ -17,6 +17,7 @@ import {
 	isUtteranceWithheldFromOutput,
 	type QuoteGrade,
 	type QuoteVerificationFailure,
+	sha256Hex,
 	type UtteranceRecord,
 	verifyQuoteAgainstUtterance,
 } from "./utterance-index";
@@ -114,9 +115,24 @@ export type DecisionChangeRecordedBy = z.infer<typeof recordedBySchema>;
 
 export const DECISION_VERSION_REASONS = ["first_issue", "user_changed_decision", "user_corrected_meaning"] as const;
 
+const commandSchema = z
+	.object({
+		operationId: z.string().uuid(),
+		sourceId: z.string().min(1),
+		expected: z.string().nullable(),
+		digest: z.string().length(64),
+	})
+	.strict();
+type Command = z.infer<typeof commandSchema>;
+type Origin = Pick<Command, "operationId" | "sourceId">;
+function command(origin: Origin | undefined, expected: string | null, body: unknown) {
+	if (!origin) return;
+	return commandSchema.parse({ ...origin, expected, digest: sha256Hex(JSON.stringify(body)) });
+}
 const decisionVersionRecordSchema = z.object({
 	v: z.literal(1),
 	recordType: z.literal("decision_version"),
+	command: commandSchema.optional(),
 	decisionId: z.string().regex(DECISION_ID_PATTERN),
 	version: z.number().int().positive(),
 	content: z.string().min(1),
@@ -147,6 +163,7 @@ const decisionConfirmationRecordSchema = z.object({
 const decisionWithdrawalRecordSchema = z.object({
 	v: z.literal(1),
 	recordType: z.literal("decision_withdrawal"),
+	command: commandSchema.optional(),
 	decisionId: z.string().regex(DECISION_ID_PATTERN),
 	quote: quoteSchema,
 	recordedBy: recordedBySchema,
@@ -606,14 +623,37 @@ async function appendDecisionChange<T>(
 	storage: RecordsStorage,
 	utterances: readonly UtteranceRecord[],
 	build: (ledger: DecisionLedger, usedIds: ReadonlySet<string>) => { record: DecisionChangeRecord; result: T },
+	request?: Command,
+	replay?: (record: DecisionChangeRecord) => T,
 ): Promise<T> {
 	const changesPath = recordsPaths.decisionChanges(storage.rootDirectory);
 	const result = await storage.withFileLock(changesPath, async () => {
 		const read = await readRecordLines(changesPath);
 		const usedIds = new Set<string>();
 		for (const record of read.records) if (typeof record.decisionId === "string") usedIds.add(record.decisionId);
-		const built = build(projectDecisionLedger(read.records, utterances), usedIds);
-		await appendRecordLines(changesPath, [built.record]);
+		const ledger = projectDecisionLedger(read.records, utterances);
+		if (request) {
+			if (read.unreadableLineCount || ledger.skippedChangeRecordCount) throw new Error("决定记录不完整");
+			for (const raw of read.records) {
+				const prior = decisionChangeRecordSchema.parse(raw);
+				if (!("command" in prior) || !prior.command) continue;
+				const sameOrigin =
+					prior.command.sourceId === request.sourceId && prior.command.expected === request.expected;
+				if (prior.command.operationId !== request.operationId && !sameOrigin) continue;
+				if (!replay || JSON.stringify(prior.command) !== JSON.stringify(request))
+					throw new Error("同一来源或操作号的决定内容不一致");
+				return replay(prior);
+			}
+			if (
+				request.expected !== null &&
+				answerDecisionReferenceStanding(ledger, request.expected).answer !== "仍是当前版本"
+			)
+				throw new Error("预期决定已改变，请重读后判断");
+		}
+		const built = build(ledger, usedIds);
+		if (request?.expected && parseDecisionReference(request.expected)?.decisionId !== built.record.decisionId)
+			throw new Error("预期决定编号不匹配");
+		await appendRecordLines(changesPath, [request ? { ...built.record, command: request } : built.record]);
 		// 可读的台账文件在同一把锁里重建：放到锁外的话，先写完记录的进程可能后写文件，把较新的台账盖成旧的。
 		await rebuildDecisionLedgerFileWhileHoldingLock(storage, utterances);
 		return built.result;
@@ -658,61 +698,96 @@ function requireProposalShape(input: ProposeDecisionInput): void {
 	}
 }
 
+function versionOf(record: DecisionChangeRecord) {
+	if (record.recordType !== "decision_version") throw new Error("操作不是决定版本");
+	return { decisionId: record.decisionId, version: record.version };
+}
 /** 发一个新编号。agent 可以提议；指向索引的引文必须是原话的精确片段，否则整条拒绝。 */
 export async function proposeDecision(
 	storage: RecordsStorage,
 	utterances: readonly UtteranceRecord[],
-	input: ProposeDecisionInput,
+	input: ProposeDecisionInput & { origin?: Origin },
 ): Promise<DecisionReference> {
 	requireProposalShape(input);
 	const quotes = requireVerifiedQuotes(input.quotes, utterances);
-	return await appendDecisionChange(storage, utterances, (_ledger, usedIds) => {
-		const decisionId = generateDecisionId(usedIds);
-		return {
-			record: {
-				v: 1,
-				recordType: "decision_version",
-				decisionId,
-				version: 1,
-				content: input.content.trim(),
-				strength: input.strength,
-				quotes,
-				reason: "first_issue",
-				recordedBy: input.recordedBy,
-				recordedAt: storage.now().toISOString(),
-			},
-			result: { decisionId, version: 1 },
-		};
-	});
+	return await appendDecisionChange(
+		storage,
+		utterances,
+		(_ledger, usedIds) => {
+			const decisionId = generateDecisionId(usedIds);
+			return {
+				record: {
+					v: 1,
+					recordType: "decision_version",
+					decisionId,
+					version: 1,
+					content: input.content.trim(),
+					strength: input.strength,
+					quotes,
+					reason: "first_issue",
+					recordedBy: input.recordedBy,
+					recordedAt: storage.now().toISOString(),
+				},
+				result: { decisionId, version: 1 },
+			};
+		},
+		command(input.origin, null, ["issue", input.content, input.strength, quotes, input.recordedBy]),
+		versionOf,
+	);
 }
 
 /** 用户改了这条决定，或纠正了对它的理解：出新版本。必须带用户这次说的话。拿不准算不算改了意思时出新版本。 */
 export async function reviseDecision(
 	storage: RecordsStorage,
 	utterances: readonly UtteranceRecord[],
-	input: ProposeDecisionInput & { decisionId: string; reason: "user_changed_decision" | "user_corrected_meaning" },
+	input: ProposeDecisionInput & {
+		change?: Origin & { expected: string };
+		observed?: string;
+		decisionId: string;
+		reason: "user_changed_decision" | "user_corrected_meaning";
+	},
 ): Promise<DecisionReference> {
 	requireProposalShape(input);
 	const quotes = requireVerifiedQuotes(input.quotes, utterances);
-	return await appendDecisionChange(storage, utterances, (ledger) => {
-		const decision = requireDecision(ledger, input.decisionId);
-		const version = decision.currentVersion + 1;
-		return {
-			record: {
-				v: 1,
-				recordType: "decision_version",
-				decisionId: decision.decisionId,
-				version,
-				content: input.content.trim(),
-				strength: input.strength,
-				quotes,
-				reason: input.reason,
-				recordedBy: input.recordedBy,
-				recordedAt: storage.now().toISOString(),
-			},
-			result: { decisionId: decision.decisionId, version },
-		};
-	});
+	return await appendDecisionChange(
+		storage,
+		utterances,
+		(ledger) => {
+			const decision = requireDecision(ledger, input.decisionId);
+			if (
+				input.observed &&
+				input.observed !==
+					formatDecisionReference({ decisionId: decision.decisionId, version: decision.currentVersion })
+			)
+				throw new Error("预期决定已改变，请重读后判断");
+			const version = decision.currentVersion + 1;
+			return {
+				record: {
+					v: 1,
+					recordType: "decision_version",
+					decisionId: decision.decisionId,
+					version,
+					content: input.content.trim(),
+					strength: input.strength,
+					quotes,
+					reason: input.reason,
+					recordedBy: input.recordedBy,
+					recordedAt: storage.now().toISOString(),
+				},
+				result: { decisionId: decision.decisionId, version },
+			};
+		},
+		command(input.change, input.change?.expected ?? null, [
+			"revise",
+			input.decisionId,
+			input.content,
+			input.reason,
+			input.strength,
+			quotes,
+			input.recordedBy,
+		]),
+		versionOf,
+	);
 }
 
 /**
@@ -802,6 +877,8 @@ export async function withdrawDecision(
 	utterances: readonly UtteranceRecord[],
 	input: {
 		decisionId: string;
+		change?: Origin & { expected: string };
+		observed?: string;
 		utteranceId: string;
 		quoteText: string;
 		recordedBy: DecisionChangeRecordedBy;
@@ -815,20 +892,32 @@ export async function withdrawDecision(
 		input.rejectFreeText,
 	);
 	if (!quote) throw new UserIntentRecordsError("quote_required", "撤回必须带用户的原话。");
-	await appendDecisionChange(storage, utterances, (ledger) => {
-		const decision = requireDecision(ledger, input.decisionId);
-		return {
-			record: {
-				v: 1,
-				recordType: "decision_withdrawal",
-				decisionId: decision.decisionId,
-				quote,
-				recordedBy: input.recordedBy,
-				recordedAt: storage.now().toISOString(),
-			},
-			result: undefined,
-		};
-	});
+	await appendDecisionChange(
+		storage,
+		utterances,
+		(ledger) => {
+			const decision = requireDecision(ledger, input.decisionId);
+			if (
+				input.observed &&
+				input.observed !==
+					formatDecisionReference({ decisionId: decision.decisionId, version: decision.currentVersion })
+			)
+				throw new Error("预期决定已改变，请重读后判断");
+			return {
+				record: {
+					v: 1,
+					recordType: "decision_withdrawal",
+					decisionId: decision.decisionId,
+					quote,
+					recordedBy: input.recordedBy,
+					recordedAt: storage.now().toISOString(),
+				},
+				result: undefined,
+			};
+		},
+		command(input.change, input.change?.expected ?? null, ["withdraw", input.decisionId, quote, input.recordedBy]),
+		() => undefined,
+	);
 }
 
 export type DecisionReferenceStanding =

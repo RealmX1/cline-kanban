@@ -81,6 +81,33 @@ describe("列车运行监督", { timeout: 60_000 }, () => {
 		expect(canOverlap([], targetA, 1)).toBe(true);
 	});
 
+	it("专机在执行锁内也禁止第二槽，前车停滞时不抢锁，释放后立即接续", async () => {
+		const { scope, repo, advance } = setup();
+		repo.runGit(["config", "--local", "kanban.mainlineTestTrain.dedicated", "true"]);
+		const first = await registerTrain(scope, "first", targetA, false);
+		if (!first.acquired) throw new Error("未取得首槽");
+		try {
+			const oldClient = await acquireMainlineTestTrainLock({
+				...scope,
+				platformKey: `${scope.platformKey}-overlap`,
+				runId: "old-client",
+			});
+			if (oldClient.acquired) await oldClient.release();
+			expect(oldClient.acquired).toBe(false);
+			advance(31 * minute);
+			await first.progress("stage");
+			expect(await mayUseSecondCoordinator(scope, targetB, false)).toBe(false);
+			await expectBusy(scope, "manual", targetB, false);
+			advance(125 * minute);
+			await expectBusy(scope, "retry", targetA, true);
+		} finally {
+			await first.release();
+		}
+		const next = await registerTrain(scope, "next", targetB, false);
+		if (!next.acquired) throw new Error("专机未能接续");
+		await next.release();
+	});
+
 	it("旧协议锁未交还时不得借第二槽绕开；退出后两趟分槽且重复目标拒绝", async () => {
 		const { scope, advance } = setup();
 		const legacy = await acquireMainlineTestTrainLock({ ...scope, runId: "legacy" });

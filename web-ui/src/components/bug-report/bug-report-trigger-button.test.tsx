@@ -44,7 +44,7 @@ it.each([null, { id: "screenshot", data: "image", mimeType: "image/png" }])(
 			);
 			const trigger = container.querySelector<HTMLButtonElement>('[data-testid="open-bug-report-button"]');
 			expect(trigger).not.toBeNull();
-			expect(trigger?.querySelector(".lucide-message-square-warning")).not.toBeNull();
+			expect(trigger?.querySelector(".lucide-bug.text-status-red")).not.toBeNull();
 			await act(async () => trigger?.click());
 			expect(trigger?.disabled).toBe(true);
 			expect(container.querySelector('[role="dialog"]')).toBeNull();

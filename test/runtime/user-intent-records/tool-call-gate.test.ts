@@ -38,7 +38,7 @@ afterEach(async () => {
 	await rm(directory, { recursive: true, force: true });
 });
 
-it("认得出直接执行的提交、推送、公开交回和本机部署", () => {
+it("认得出直接执行的提交、推送、远端交回和本机部署", () => {
 	expect(matchGatedCommand('git commit -m "改导出"')).toBe("commit");
 	expect(matchGatedCommand("cd repo && git -C /work/tree -c user.name=x commit --amend")).toBe("commit");
 	expect(matchGatedCommand("FOO=1 /usr/bin/git push origin HEAD")).toBe("push");
@@ -90,7 +90,7 @@ it.each([
 	["bash -lc 包一层，单引号", "bash -lc 'cd repo && git push'", "push"],
 	["没配对的撇号后面再提交", "echo it's done; git commit -m x", "commit"],
 	["xargs", "git ls-files -m | xargs git commit -m x", "commit"],
-	["公开交回包在 sh -c 里", 'sh -c "kanban cross-device-sync sync-task --repo /path prepare"', "publish"],
+	["远端交回包在 sh -c 里", 'sh -c "kanban cross-device-sync sync-task --repo /path prepare"', "publish"],
 	["本机部署包在 sh -c 里", "sh -c 'node \"$EXECUTOR\" redeploy --execution-directory /tmp/x'", "deploy"],
 	["sh -c 里的选项值带引号和空格", "sh -c \"git -c user.name='Alice Smith' commit -m msg\"", "commit"],
 	["sh -c 里的选项值用转义的双引号", 'sh -c "git -c user.name=\\"Alice Smith\\" push"', "push"],

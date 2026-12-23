@@ -20,6 +20,7 @@ import type { FocusViewGroupHeaderPresentation } from "@/components/detail-panel
 import { LoadMoreTasksSentinel } from "@/components/load-more-tasks-sentinel";
 import { viewingSystemSectionAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { BOARD_TASK_GROUP_HEADER_HEIGHT_PX } from "@/components/task-group-header-geometry";
+import { TopicHeading } from "@/components/topic-map/heading";
 import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
 import { getTaskGroupSemanticColorStyle } from "@/data/task-group-semantic-color-style";
@@ -466,8 +467,13 @@ export function ViewingSystemSectionBlock({
 	if (section.entries.length === 0 && sectionPresentation.hiddenWhenEmpty) return null;
 
 	const count =
-		sectionPresentation.describeCount?.(section.entries, isStacked ? "stacked" : "home_page_column", model.nowMs) ??
-		section.entries.length;
+		section.id === "topics"
+			? (section.entryGroups?.reduce((n, g) => n + g.entries.length, 0) ?? 0)
+			: (sectionPresentation.describeCount?.(
+					section.entries,
+					isStacked ? "stacked" : "home_page_column",
+					model.nowMs,
+				) ?? section.entries.length);
 	const toggleExpanded =
 		headerNavigation?.onToggleExpanded ?? (() => model.setSectionExpanded(section.id, !isExpanded));
 	const recentFilterPopover =
@@ -485,7 +491,15 @@ export function ViewingSystemSectionBlock({
 			isExpansionDisabled={section.id === "running" && section.entries.length === 0}
 			onToggleExpanded={sectionPresentation.isCollapsible ? toggleExpanded : undefined}
 			onJumpToSection={headerNavigation?.onJumpToSection}
-			actions={recentFilterPopover}
+			actions={
+				section.id === "topics" && model.topicMap ? (
+					<button type="button" className="text-accent hover:underline" onClick={() => model.topicMap?.show()}>
+						话题地图
+					</button>
+				) : (
+					recentFilterPopover
+				)
+			}
 		/>
 	) : (
 		<ViewingSystemHomePageColumnHeader
@@ -509,24 +523,38 @@ export function ViewingSystemSectionBlock({
 		section.entries.length > sectionPresentation.previewRowLimitInFocusView &&
 		(hiddenPreviewRowCount > 0 || model.showsAllPinnedEntries);
 	const rows = visibleEntries.slice(0, visibleCount);
-	const showsEmptyText = isListingRows && section.entries.length === 0 && sectionPresentation.emptyText !== "";
+	const showsEmptyText =
+		isListingRows &&
+		!section.entryGroups?.length &&
+		section.entries.length === 0 &&
+		sectionPresentation.emptyText !== "";
 	const isRecentWorktreeFilterStillChecking =
 		sectionPresentation.hasRecentFilterControls &&
 		(model.recentTaskWorktreeChangesFilterPendingCount > 0 ||
 			model.recentTaskWorktreeChangesFilterUnavailableCount > 0);
-	const hasBody = rows.length > 0 || showsEmptyText || showsPreviewToggle || hasMore;
+	const hasBody =
+		(section.id === "topics" && isListingRows && Boolean(section.entryGroups?.length)) ||
+		rows.length > 0 ||
+		showsEmptyText ||
+		showsPreviewToggle ||
+		hasMore;
 	const renderedEntryKeys = new Set(
 		rows.map(({ workspaceId, entry }) => buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId)),
 	);
 	const renderedEntryGroups = section.entryGroups
 		?.map((group) => ({
 			...group,
+			allRows: group.entries,
 			pinnedEntryCount: group.entries.length,
 			entries: group.entries.filter(({ workspaceId, entry }) =>
 				renderedEntryKeys.has(buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId)),
 			),
 		}))
-		.filter((group) => group.entries.length > 0);
+		.filter(
+			(group) =>
+				group.entries.length > 0 ||
+				(section.id === "topics" && isListingRows && model.topicMap?.collapsed.has(group.id)),
+		);
 	const renderedRows = renderedEntryGroups
 		? renderedEntryGroups.map((group) => (
 				<div
@@ -534,15 +562,25 @@ export function ViewingSystemSectionBlock({
 					data-viewing-system-initiative-row-group={group.id}
 					className="flex min-w-0 flex-col gap-0.5"
 				>
-					<div className="flex min-w-0 items-baseline gap-1.5 px-2 pb-0.5 pt-1.5 text-[11px] text-text-secondary">
-						<span className="truncate font-medium text-text-primary" title={group.title}>
-							{group.title}
-						</span>
-						<span className="shrink-0 tabular-nums">{group.pinnedEntryCount}</span>
-						{group.dueEntryCount > 0 ? (
-							<span className="shrink-0 text-status-orange">需 revisit {group.dueEntryCount}</span>
-						) : null}
-					</div>
+					{section.id === "topics" && model.topicMap ? (
+						<TopicHeading
+							map={model.topicMap}
+							id={group.id}
+							title={group.title}
+							rows={group.allRows}
+							now={model.nowMs}
+						/>
+					) : (
+						<div className="flex min-w-0 items-baseline gap-1.5 px-2 pb-0.5 pt-1.5 text-[11px] text-text-secondary">
+							<span className="truncate font-medium text-text-primary" title={group.title}>
+								{group.title}
+							</span>
+							<span className="shrink-0 tabular-nums">{group.pinnedEntryCount}</span>
+							{group.dueEntryCount > 0 ? (
+								<span className="shrink-0 text-status-orange">需 revisit {group.dueEntryCount}</span>
+							) : null}
+						</div>
+					)}
 					{group.entries.map((entryInProject) => renderRowInHostingScrollContainer(entryInProject, section.id))}
 				</div>
 			))

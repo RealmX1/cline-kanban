@@ -1,5 +1,7 @@
+import { on } from "node:events";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { MessageChannel, Worker } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readDiagnosticEventJournalRecords } from "../../../src/diagnostics/diagnostic-event-journal-record-reader";
@@ -58,6 +60,7 @@ function remainingHistoricalSnapshotCount() {
 beforeEach(async () => {
 	fixture = createTempDir("terminal-board-mutation-snapshot-compaction-");
 	vi.stubEnv("HOME", fixture.path);
+	vi.stubEnv("KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT", fixture.path);
 	vi.stubEnv("KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR", join(fixture.path, "diagnostic-journals"));
 	ledgerClient = new InterWorkUnitRelationLedgerDatabaseWorkerClient(fixture.path);
 	await ledgerClient.readWorkspaceTaskMutationCaptureState("isolated-workspace", null);
@@ -269,26 +272,47 @@ describe("终态看板恢复快照压缩", () => {
 			.prepare(`UPDATE pending_board_file_write_task_mutation_event_batches SET pending_batch_status='committed', resolved_at=1
 		 WHERE pending_board_file_write_batch_id='later-terminal-batch'`)
 			.run();
-		await restartLedgerWorker();
-		await vi.waitFor(
-			async () => {
-				expect(readCompactionJournalRecords()).toContainEqual(
-					expect.objectContaining({
-						status: "completed",
-						lastCompactedBatchRowId: 2,
-					}),
-				);
+		// 只推进这个真实 worker 的定时器。独立端口发时钟指令，回执和压缩事件同走主端口，保持先后顺序。
+		const { port1, port2 } = new MessageChannel();
+		const worker = new Worker(
+			new URL(
+				"../../../src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker.mjs",
+				import.meta.url,
+			),
+			{
+				workerData: { directory: fixture.path, clock: port2 },
+				transferList: [port2],
+				execArgv: ["--import", new URL("./terminal-snapshot-compaction-clock.mjs", import.meta.url).href],
 			},
-			{ timeout: 10_000 },
 		);
-		database
-			.prepare(`UPDATE pending_board_file_write_task_mutation_event_batches SET pending_batch_status='committed', resolved_at=1
-		 WHERE pending_board_file_write_batch_id='legacy-pending-batch'`)
-			.run();
-		await vi.waitFor(() => expect(readBatch("legacy-pending-batch").next_workspace_board_snapshot_json).toBe(""), {
-			timeout: 75_000,
-		});
-	}, 90_000);
+		try {
+			const messages = on(worker, "message", { signal: AbortSignal.timeout(15_000) });
+			const nextMessage = async () => (await messages.next()).value[0];
+			worker.postMessage({ requestId: "ready", command: "listCommittedEvents", input: {} });
+			expect(await nextMessage()).toMatchObject({ requestId: "ready", result: [] });
+			async function advance(elapsedMs: number, progress?: { status: string; lastCompactedBatchRowId: number }) {
+				port1.postMessage(elapsedMs);
+				if (progress)
+					expect(await nextMessage()).toMatchObject({ terminalBoardMutationSnapshotCompaction: progress });
+				expect(await nextMessage()).toEqual({ elapsedMs });
+			}
+			await advance(0, { status: "in_progress", lastCompactedBatchRowId: 2 });
+			await advance(1_000, { status: "completed", lastCompactedBatchRowId: 2 });
+			database
+				.prepare(`UPDATE pending_board_file_write_task_mutation_event_batches SET pending_batch_status='committed', resolved_at=1
+			 WHERE pending_board_file_write_batch_id='legacy-pending-batch'`)
+				.run();
+			await advance(59_999);
+			expect(JSON.parse(readBatch("legacy-pending-batch").next_workspace_board_snapshot_json)).toEqual(snapshot);
+			await advance(1, { status: "in_progress", lastCompactedBatchRowId: 1 });
+			expect(readBatch("legacy-pending-batch").next_workspace_board_snapshot_json).toBe("");
+			worker.postMessage({ requestId: "close", command: "close" });
+			expect(await nextMessage()).toEqual({ requestId: "close", result: true });
+		} finally {
+			port1.close();
+			await worker.terminate();
+		}
+	}, 20_000);
 
 	it("历史压缩暂时失败时记录重验条件，解除故障后自动继续", async () => {
 		await recordPendingBatch("historical-retry-batch");

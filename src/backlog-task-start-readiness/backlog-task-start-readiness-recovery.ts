@@ -32,6 +32,7 @@ export function createBacklogTaskStartReadinessRecovery(dependencies: {
 				.filter(
 					(record) =>
 						record.startRequested &&
+						!record.acceptedRequestOriginEvidence.verifiedChairOperation &&
 						[
 							"reviewing",
 							"waiting_for_evidence",

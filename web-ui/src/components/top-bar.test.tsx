@@ -51,7 +51,7 @@ describe("TopBar script shortcut onboarding", () => {
 		}
 	});
 
-	it("opens first-shortcut dialog from Run and saves when command is provided", async () => {
+	it("没有命令时明确显示添加入口，保存快捷命令及可选用途", async () => {
 		const onCreateFirstShortcut = vi.fn(async () => ({ ok: true }));
 		const onRunShortcut = vi.fn();
 
@@ -73,7 +73,7 @@ describe("TopBar script shortcut onboarding", () => {
 			);
 		});
 
-		const runButton = findButtonByText(container, "Run");
+		const runButton = findButtonByText(container, "添加快捷命令");
 		expect(runButton).toBeInstanceOf(HTMLButtonElement);
 
 		await act(async () => {
@@ -98,6 +98,9 @@ describe("TopBar script shortcut onboarding", () => {
 				return;
 			}
 			setInputValue(commandInput, "pnpm dev");
+			const description = document.querySelector<HTMLInputElement>('input[aria-label="快捷命令用途"]');
+			if (!description) throw new Error("缺少快捷命令用途输入框");
+			setInputValue(description, "  预览前端  ");
 		});
 		expect(saveButton?.disabled).toBe(false);
 
@@ -109,9 +112,80 @@ describe("TopBar script shortcut onboarding", () => {
 		expect(onCreateFirstShortcut).toHaveBeenCalledWith({
 			label: "Run",
 			command: "pnpm dev",
+			description: "预览前端",
 			icon: "play",
 		});
 		expect(onRunShortcut).not.toHaveBeenCalled();
+	});
+
+	it("聚焦与展开菜单都能查看用途、实际命令、目标及中断风险，选择不会执行", async () => {
+		const run = vi.fn();
+		const select = vi.fn();
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<TopBar
+						openTargetOptions={[]}
+						selectedOpenTargetId="vscode"
+						onSelectOpenTarget={() => {}}
+						onOpenWorkspace={() => {}}
+						canOpenWorkspace={false}
+						isOpeningWorkspace={false}
+						selectedTaskId="task-1"
+						isTerminalOpen
+						shortcuts={[
+							{ label: "Run", command: "npm start", description: "本地预览" },
+							{ label: "Dev", command: "node dev.mjs" },
+						]}
+						onRunShortcut={run}
+						onSelectShortcutLabel={select}
+					/>
+				</TooltipProvider>,
+			);
+		});
+		await act(async () => findButtonByText(container, "Run")?.focus());
+		const tooltip = document.querySelector('[role="tooltip"]');
+		for (const text of ["本地预览", "npm start", "任务 task-1 的底部终端", "Ctrl+C"]) {
+			expect(tooltip?.textContent).toContain(text);
+		}
+		await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="选择快捷命令"]')?.click());
+		const menu = document.querySelector('[aria-label="项目快捷命令"]');
+		for (const text of ["本地预览", "npm start", "任务 task-1 的底部终端", "Ctrl+C", "node dev.mjs"]) {
+			expect(menu?.textContent).toContain(text);
+		}
+		await act(async () => menu?.querySelector<HTMLButtonElement>('button[aria-pressed="false"]')?.click());
+		expect(select).toHaveBeenCalledWith("Dev");
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it.each([true, false])("执行中的快捷命令仍可聚焦查看详情且不能重复触发，手机模式 %s", async (mobile) => {
+		mockUseIsMobile.mockReturnValue(mobile);
+		const run = vi.fn();
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<TopBar
+						openTargetOptions={[]}
+						selectedOpenTargetId="vscode"
+						onSelectOpenTarget={() => {}}
+						onOpenWorkspace={() => {}}
+						canOpenWorkspace={false}
+						isOpeningWorkspace={false}
+						shortcuts={[{ label: "Run", command: "npm start" }]}
+						runningShortcutStage="等待提示符"
+						onRunShortcut={run}
+					/>
+				</TooltipProvider>,
+			),
+		);
+		const trigger = findButtonByText(container, "等待提示符…");
+		await act(async () => trigger?.focus());
+		expect(document.activeElement).toBe(trigger);
+		const tooltip = document.querySelector('[role="tooltip"]');
+		expect(tooltip?.textContent).toContain("等待提示符");
+		expect(tooltip?.textContent).toContain("npm start");
+		await act(async () => trigger?.click());
+		expect(run).not.toHaveBeenCalled();
 	});
 
 	it("opens settings when the runtime hint is clicked", async () => {

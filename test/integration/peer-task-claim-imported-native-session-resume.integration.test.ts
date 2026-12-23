@@ -1,7 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -28,7 +29,7 @@ import {
 const requireFromHere = createRequire(import.meta.url);
 const tsxLoaderImportSpecifier = pathToFileURL(requireFromHere.resolve("tsx")).href;
 const cliEntrypoint = resolve(process.cwd(), "src/cli.ts");
-// 刻意取短：Claude 的项目目录名按工作树绝对路径编码，测试临时目录本就很深，长项目名会让目录名超过 255 字节。
+// 项目名也计入 Claude 的单层目录名，刻意取短。
 const SHARED_PROJECT_DIRECTORY_NAME = "cfx";
 
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
@@ -151,7 +152,11 @@ interface IsolatedInstance {
 }
 
 async function startIsolatedInstance(): Promise<IsolatedInstance> {
-	const fixture = createIsolatedGitTestWorkspaceFixture();
+	// Claude 把工作树绝对路径编码成单个目录名。给夹具根到 cfx 的路径（当前 99 字节）留出余量，
+	// 通常沿用 canary 的临时目录以便兜底清理，只有路径过深时才改用短父目录。
+	const fixture = createIsolatedGitTestWorkspaceFixture({
+		fixtureRootParentDirectoryPath: Buffer.byteLength(await realpath(tmpdir())) + 110 > 255 ? "/tmp" : undefined,
+	});
 	const repository = fixture.createNonBareRepository({
 		repositoryDirectoryName: SHARED_PROJECT_DIRECTORY_NAME,
 		initialBranchName: "main",
@@ -169,14 +174,21 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 	// 证据文件与错误日志放在假 claude 旁边（按脚本路径推出），不依赖 Kanban 透传给 agent 的环境变量。
 	const launchEvidenceFile = `${join(fakeAgentDirectory, "claude")}.launches.jsonl`;
 	await writeFile(launchEvidenceFile, "");
-	const environment = fixture.createIsolatedChildProcessEnvironment();
-	for (const key of Object.keys(environment)) {
-		if (/^(KANBAN_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u.test(key))
-			delete environment[key];
+	// 在夹具注入测试专用的配额与 PTY 隔离设置之前清除外层会话身份。
+	const overrides: NodeJS.ProcessEnv = {};
+	const inheritedAgentVariable =
+		/^(KANBAN_|CLINE_KANBAN_|ANTIGRAVITY_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u;
+	for (const key of Object.keys(process.env)) {
+		if (inheritedAgentVariable.test(key) && !key.startsWith("CLINE_KANBAN_TEST_PTY_LIFETIME_"))
+			overrides[key] = undefined;
 	}
-	Object.assign(environment, {
+	const environment = fixture.createIsolatedChildProcessEnvironment({
+		...overrides,
 		PATH: `${fakeAgentDirectory}:${dirname(process.execPath)}:/usr/bin:/bin`,
 		CLAUDE_CONFIG_DIR: join(fixture.isolatedHomeDirectoryPath, "isolated-claude-home"),
+		KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: join(fixture.isolatedHomeDirectoryPath, "relations"),
+		KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED: "1",
+		KANBAN_DISPATCHED_WORK_MONITORING_DISABLED: "1",
 		KANBAN_RUNTIME_HOST: "127.0.0.1",
 		KANBAN_RUNTIME_PORT: String(runtimePort),
 		DO_NOT_TRACK: "1",

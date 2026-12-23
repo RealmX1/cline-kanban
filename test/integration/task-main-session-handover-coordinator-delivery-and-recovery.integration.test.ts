@@ -52,7 +52,8 @@ async function waitForAcceptedReport(
 	}
 }
 
-describe.sequential("主会话交接的持久控制与会话身份", () => {
+// 为实际 Git、磁盘写回与重启恢复留出预算。业务冷却由夹具时钟推进。
+describe.sequential("主会话交接的持久控制与会话身份", { timeout: 35_000 }, () => {
 	it.each(["用户 Stop", "主绑定变化"] as const)("报告提交前 %s 时结算为确定未投递，重启不再发送", async (gate) =>
 		fixture(async (f) => {
 			const coordinator = f.create();
@@ -156,63 +157,43 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			);
 		}));
 
-	it.each([false, true])(
-		"明确未提交回执允许保留失败账本并安全重试（重启=%s）",
-		async (restart) =>
-			fixture(async (f) => {
-				f.sendTaskChatMessage.mockResolvedValueOnce({
-					ok: false,
-					summary: null,
-					error: "尚未提交即被拒绝",
-					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
-				});
-				const coordinator = f.create();
-				await coordinator.request(f.scope, request);
-				await coordinator.sweep();
-				const firstFailure = (await coordinator.getStatus(f.scope, { taskId: "task-1" })).record;
-				expect(firstFailure?.status).toBe("failed");
-				expect((await readReportDeliveryLedger(f))[0]).toMatchObject({
-					terminal_delivery_status: "delivery_failed",
-					terminal_delivery_failure_reason: "cancelled_before_delivery",
-				});
-				f.advanceRecoveryClock(15_000);
-				const resumed = restart ? f.create() : coordinator;
-				if (restart) {
-					await coordinator.close();
-					resumed.start();
-				}
-				// 15 秒重验冷却由注入时钟控制；这里仅等待多次持久化后的终态可见，保留全部投递语义断言。
-				try {
-					await vi.waitFor(
-						async () => {
-							await resumed.sweep();
-							expect((await resumed.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-								"awaiting_user_message",
-							);
-						},
-						{ timeout: 10_000 },
-					);
-				} catch (error) {
-					const record = (await resumed.getStatus(f.scope, { taskId: "task-1" })).record;
-					throw new Error(
-						`交接重试终态：${JSON.stringify({ status: record?.status, errorMessage: record?.errorMessage, automaticRecovery: record?.automaticRecovery, sendCalls: f.sendTaskChatMessage.mock.calls.length })}`,
-						{ cause: error },
-					);
-				}
-				const recovered = (await resumed.getStatus(f.scope, { taskId: "task-1" })).record;
-				expect(recovered?.failureHistory).toEqual(firstFailure?.failureHistory);
-				expect(recovered?.reportDeliveryAttempt).toBe(1);
-				expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(2);
-				expect(f.sendTaskChatMessage.mock.calls.map((call) => call[1].idempotencyKey)).toEqual([
-					`${request.requestId}:report:0`,
-					`${request.requestId}:report:1`,
-				]);
-				expect((await readReportDeliveryLedger(f)).map((entry) => entry.terminal_delivery_status)).toEqual([
-					"delivery_failed",
-					"delivered_and_submit_confirmed",
-				]);
-			}),
-		20_000,
+	it.each([false, true])("明确未提交回执允许保留失败账本并安全重试（重启=%s）", async (restart) =>
+		fixture(async (f) => {
+			f.sendTaskChatMessage.mockResolvedValueOnce({
+				ok: false,
+				summary: null,
+				error: "尚未提交即被拒绝",
+				terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+			});
+			const coordinator = f.create();
+			await coordinator.request(f.scope, request);
+			await coordinator.sweep();
+			const firstFailure = (await coordinator.getStatus(f.scope, { taskId: "task-1" })).record;
+			expect(firstFailure?.status).toBe("failed");
+			expect((await readReportDeliveryLedger(f))[0]).toMatchObject({
+				terminal_delivery_status: "delivery_failed",
+				terminal_delivery_failure_reason: "cancelled_before_delivery",
+			});
+			f.advanceRecoveryClock(15_000);
+			const resumed = restart ? f.create() : coordinator;
+			if (restart) {
+				await coordinator.close();
+				await f.startAndWaitForRecovery(resumed);
+			}
+			await waitForAcceptedReport(f, resumed, () => resumed.sweep());
+			const recovered = (await resumed.getStatus(f.scope, { taskId: "task-1" })).record;
+			expect(recovered?.failureHistory).toEqual(firstFailure?.failureHistory);
+			expect(recovered?.reportDeliveryAttempt).toBe(1);
+			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(2);
+			expect(f.sendTaskChatMessage.mock.calls.map((call) => call[1].idempotencyKey)).toEqual([
+				`${request.requestId}:report:0`,
+				`${request.requestId}:report:1`,
+			]);
+			expect((await readReportDeliveryLedger(f)).map((entry) => entry.terminal_delivery_status)).toEqual([
+				"delivery_failed",
+				"delivered_and_submit_confirmed",
+			]);
+		}),
 	);
 
 	it.each(["抛出异常", "没有回执", "无回执的失败响应", "确认尚未完成"] as const)(
@@ -281,7 +262,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				},
 			}));
 			const resumed = restart ? f.create() : coordinator;
-			if (restart) resumed.start();
+			if (restart) await f.startAndWaitForRecovery(resumed);
 			await waitForAcceptedReport(f, resumed, () => resumed.sweep());
 			expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
 			expect((await readReportDeliveryLedger(f))[0]?.terminal_delivery_status).toBe(
@@ -359,9 +340,8 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				await coordinator.close();
 				f.advanceRecoveryClock(15_000);
 				const resumed = f.create();
-				resumed.start();
-				await vi.waitFor(() => expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2));
-				await resumed.sweep();
+				await f.startAndWaitForRecovery(resumed);
+				expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2);
 				for (let page = 2; page < 12; page += 1) {
 					f.advanceRecoveryClock(14_999);
 					await resumed.sweep();
@@ -408,9 +388,8 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				await coordinator.close();
 				f.advanceRecoveryClock(15_000);
 				const resumed = f.create();
-				resumed.start();
-				await vi.waitFor(() => expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2));
-				await resumed.sweep();
+				await f.startAndWaitForRecovery(resumed);
+				expect(f.queryReportAcceptance).toHaveBeenCalledTimes(2);
 				for (let retry = 0; retry < 10; retry += 1) {
 					f.advanceRecoveryClock(15_000);
 					await resumed.sweep();
@@ -436,25 +415,29 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			await coordinator.close();
 			f.advanceRecoveryClock(60_000);
 			const resumed = f.create();
+			// attemptCount 已在旧进程落盘，不能证明新协调器检查过预算。先等它读取重试时钟，再加入这次扫描。
+			f.readRecoveryClock.mockClear();
 			resumed.start();
-			await vi.waitFor(async () =>
-				expect(
-					(await resumed.getStatus(f.scope, { taskId: "task-1" })).record?.automaticRecovery?.attemptCount,
-				).toBe(3),
-			);
+			await vi.waitFor(() => expect(f.readRecoveryClock).toHaveBeenCalled(), { timeout: 10_000 });
 			await resumed.sweep();
+			expect((await resumed.getStatus(f.scope, { taskId: "task-1" })).record?.automaticRecovery?.attemptCount).toBe(
+				3,
+			);
 			expect(f.queryReportAcceptance).toHaveBeenCalledTimes(3);
 			f.live[failed.targetTaskConversationSessionId] = {
 				...f.live[failed.targetTaskConversationSessionId],
 				runtimeSessionIncarnationId: "new-native-control-generation",
 			};
-			await vi.waitFor(async () => {
-				await resumed.sweep();
-				expect(
-					f.queryReportAcceptance,
-					JSON.stringify((await resumed.getStatus(f.scope, { taskId: "task-1" })).record),
-				).toHaveBeenCalledTimes(4);
-			});
+			await vi.waitFor(
+				async () => {
+					await resumed.sweep();
+					expect(
+						f.queryReportAcceptance,
+						JSON.stringify((await resumed.getStatus(f.scope, { taskId: "task-1" })).record),
+					).toHaveBeenCalledTimes(4);
+				},
+				{ timeout: 10_000 },
+			);
 			expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
 		}));
 
@@ -698,6 +681,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			const changePath = join(f.scope.workspacePath, "last-turn-implementation.txt");
 			const checkpoint = (sessionId: string, turn: number, text: string) => {
 				writeFileSync(changePath, text);
+				assert(f.repository);
 				const commit = f.repository.commitAllRepositoryFilesAtDate({
 					message: `${sessionId} 第 ${turn} 轮`,
 					authorAndCommitterIsoDate: "2026-10-18T00:00:00Z",
@@ -775,14 +759,12 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				userTurnKind: "review",
 			});
 			const recovered = f.create();
-			recovered.start();
-			await vi.waitFor(() => expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1), { timeout: 15_000 });
-			await vi.waitFor(async () => {
-				await recovered.sweep();
-				expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
-					"awaiting_user_message",
-				);
-			});
+			await f.startAndWaitForRecovery(recovered);
+			await recovered.sweep();
+			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
+			expect((await recovered.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
+				"awaiting_user_message",
+			);
 		}));
 
 	it("忙碌时取消不会启动 Codex，原主会话保持绑定", async () =>

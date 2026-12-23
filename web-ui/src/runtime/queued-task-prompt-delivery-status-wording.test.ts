@@ -1,3 +1,4 @@
+// @vitest-environment node
 // 排队 prompt 措辞：每一个阻塞原因都要有人话；「Sending…」两个内部状态对用户是同一件事；
 // 重启后待确认要盖过普通的 Queued；角标只数还没落定的条目。
 import { describe, expect, it } from "vitest";

@@ -12,6 +12,9 @@ import {
 } from "../core/api-contract";
 import { getRuntimeFetch } from "../core/runtime-endpoint";
 import { inspectRequirements } from "../cross-device-sync/configuration-requirements";
+import { assertDeployFollowAuthorization } from "../cross-device-sync/deploy-follow-state";
+import { assertDeployPeerCompatibility } from "../cross-device-sync/deploy-impact";
+import { trainConflictBlocker, trainDeploymentBlocker } from "../cross-device-sync/train-lease";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
 	liveRuntimeAcceptsPlannedHandoverRestartWithAuthorizedUnretainableSessions,
@@ -34,10 +37,7 @@ import {
 	hostedSessionRuntimeAdoptionAcceptanceReceiptDirectory,
 	hostedSessionRuntimeAdoptionAcceptanceReceiptSchema,
 } from "../terminal/hosted-session-runtime-adoption-acceptance-receipt";
-import {
-	declaresPlaywrightWebUi,
-	resolvePackagedBrowserHarnessRepositoryRoot,
-} from "../validation-cache/core-commit-validation-suite-catalog";
+import { resolvePackagedBrowserHarnessRepositoryRoot } from "../validation-cache/core-commit-validation-suite-catalog";
 import { readDeployMarker } from "./deploy-marker";
 import { inspectFilesystemLockProtocolTransitionPreflight } from "./filesystem-lock-protocol-transition-preflight";
 import {
@@ -68,6 +68,9 @@ import {
 	type LocalDeploymentTargetStageRecoveryBudget,
 	readLocalDeploymentTargetStageRecoveryBudget,
 } from "./local-deployment-target-stage-recovery-budget";
+import { observeCancelledQualityFailure } from "./local-redeployment-cancelled-quality-failure";
+import { verifyEmergencyDeploymentAuthorization } from "./local-redeployment-emergency-authorization";
+import { emergencyPublicationAlreadyApplied } from "./local-redeployment-emergency-recovery";
 import { registerLocalRedeploymentRebuildableArtifact } from "./local-redeployment-failed-attempt-artifact-cleanup";
 import { observeLocalRedeploymentBlockingFailureRecovery } from "./local-redeployment-failure-recovery-evidence";
 import {
@@ -96,6 +99,7 @@ import {
 import {
 	assertLocalRedeploymentNotRevoked,
 	assertLocalRedeploymentOwnerStillEligible,
+	chooseBoundDeploymentValidationProfile,
 	createBoundLocalRedeploymentSourceValidationArguments,
 	executeLocalRedeploymentFile,
 	type FrozenLocalRedeploymentRequest,
@@ -112,8 +116,13 @@ import {
 	readLocalRedeploymentSessionInterruptionAuthorization,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
+import {
+	observePublicationPredecessorRecovery,
+	publicationPredecessorChanged,
+	publicationPredecessorIsCurrent,
+} from "./local-redeployment-publication-predecessor";
 import { observeLocalRedeploymentRepairValidationEligibility } from "./local-redeployment-repair-continuation";
-import { LocalRedeploymentFullValidationFailure, observeReverifiedTrain } from "./local-redeployment-reverified-train";
+import { observeReverifiedTrain } from "./local-redeployment-reverified-train";
 import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "./local-redeployment-runtime-restart-acceptance";
 import {
 	backupLocalRedeploymentRuntimeState,
@@ -129,11 +138,11 @@ import {
 	localRedeploymentStorageAdmissionReceiptSchema,
 } from "./local-redeployment-storage-compatibility";
 import {
-	assertLocalRedeploymentFullValidationAllowsPublication,
 	runMainlineTrainBeforePublication,
 	smokeLocalRedeploymentPackagedRelease,
 	smokeLocalRedeploymentStagedCandidate,
 	verifyLocalRedeploymentLegacyRuntimeDependencies,
+	verifySourceValidationForPublication,
 	writeLocalRedeploymentBackgroundValidationIntent,
 	writeLocalRedeploymentValidationPlans,
 } from "./local-redeployment-validation";
@@ -152,11 +161,13 @@ export { LocalRedeploymentQualityFailure };
 export function extractLocalDeploymentManifestRequestFields(request: FrozenLocalRedeploymentRequest["request"]) {
 	const {
 		serviceLaunch: _serviceLaunch,
+		recoveryEvidenceCheckoutPath: _recoveryCheckout,
 		sourceValidationEvidenceFilePaths: _sourceEvidence,
 		previousDeploymentExecution: _previousExecution,
 		nonPreservableSessionInterruptionAuthorization: _sessionInterruptionAuthorization,
 		versionedRelease: _versionedRelease,
 		sourceValidationProfile: _sourceValidationProfile,
+		emergencyAuthorizationUtteranceId: _emergencyAuthorizationUtteranceId,
 		packagedBrowserAcceptanceEvidenceFilePaths: _packagedBrowserAcceptanceEvidenceFilePaths,
 		packagedBrowserAcceptancePolicy: _packagedBrowserAcceptancePolicy,
 		...manifestFields
@@ -338,9 +349,7 @@ function readNativeHandoverOutcome(stdout: string): {
 const candidateCheckout = (directory: string) => join(directory, "candidate-source-checkout");
 const frozenExecutor = (directory: string) => join(directory, "frozen-local-redeployment-executor.mjs");
 const usesBackgroundSourceValidation = (request: FrozenLocalRedeploymentRequest["request"]) =>
-	request.sourceValidationProfile === undefined
-		? request.versionedRelease !== undefined
-		: request.sourceValidationProfile === "fast_then_background";
+	request.sourceValidationProfile === "fast_then_background";
 
 interface LocalRedeploymentRuntimeDiagnostic {
 	runtimeProcessId: number;
@@ -643,7 +652,11 @@ export async function runLocalRedeploymentStandardCommand(
 							}
 						: {}),
 					...(name === "source-validation"
-						? { KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: frozen.request.executionId }
+						? {
+								KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: frozen.request.executionId,
+								KANBAN_LOCAL_DEPLOYMENT_STAGE: undefined,
+								KANBAN_LOCAL_DEPLOYMENT_STAGE_ATTEMPT_NUMBER: undefined,
+							}
 						: {}),
 					PATH: `${dirname(frozen.request.deploymentNodeBinaryPath)}:${process.env.PATH ?? ""}`,
 					HUSKY: "0",
@@ -993,6 +1006,8 @@ async function useExtendedLocalRedeploymentChecks(directory: string, frozen: Fro
 async function preparePrivateCandidate(directory: string, frozen: FrozenLocalRedeploymentRequest): Promise<void> {
 	const request = frozen.request;
 	const candidate = candidateCheckout(directory);
+	chooseBoundDeploymentValidationProfile(request);
+	await verifyEmergencyDeploymentAuthorization(request);
 	if (usesBackgroundSourceValidation(request) && !frozen.owner)
 		throw new LocalRedeploymentIdentityMismatch("延后完整验证必须先绑定可交接的任务会话");
 	await lockedFileSystem.withLock({ path: join(directory, "candidate-preparation-single-flight") }, async () => {
@@ -1067,11 +1082,6 @@ async function preparePrivateCandidate(directory: string, frozen: FrozenLocalRed
 			],
 			candidate,
 		);
-		if (usesBackgroundSourceValidation(request)) {
-			const validation = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
-			if (validation.status === "quality_validation_failed")
-				throw new LocalRedeploymentFullValidationFailure("candidate_bootstrap", validation.evidencePath);
-		}
 		const buildReceiptPath = join(directory, "candidate-build-receipt.json");
 		const buildReceipt = (await readLocalRedeploymentJson(
 			buildReceiptPath,
@@ -1202,7 +1212,11 @@ export async function initializeStandardLocalRedeployment(directory: string): Pr
 	const frozen = await readFrozenLocalRedeploymentRequest(directory);
 	await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 	assertLocalRedeploymentNotRevoked(directory);
-	if (getRuntimeHomePath() !== frozen.request.runtimeIdentity.runtimeHomeDirectoryPath)
+	if (
+		getRuntimeHomePath() !== frozen.request.runtimeIdentity.runtimeHomeDirectoryPath &&
+		(await realpath(getRuntimeHomePath())) !==
+			(await realpath(frozen.request.runtimeIdentity.runtimeHomeDirectoryPath))
+	)
 		throw new Error("独立执行宿主 HOME 与冻结 runtime home 不一致");
 	if (existsSync(join(directory, "local-deployment-execution.json"))) return;
 	const baselinePath = join(directory, "runtime-starting-state-evidence.json");
@@ -1867,6 +1881,16 @@ export async function executeStandardLocalRedeploymentStage(
 	)
 		throw new Error("标准动作与冻结 manifest 身份不一致");
 	assertLocalRedeploymentNotRevoked(directory);
+	const emergencyApplied =
+		stage === "build_publication" && (await emergencyPublicationAlreadyApplied(directory, frozen, manifest));
+	if (
+		stage === "candidate_preparation" ||
+		stage === "state_preservation" ||
+		(stage === "build_publication" && !emergencyApplied)
+	) {
+		chooseBoundDeploymentValidationProfile(request);
+		await verifyEmergencyDeploymentAuthorization(request);
+	}
 	const candidate = candidateCheckout(directory);
 	const node = request.deploymentNodeBinaryPath;
 	const versioned =
@@ -1878,22 +1902,28 @@ export async function executeStandardLocalRedeploymentStage(
 	const cli = join(versioned?.candidate.distributionDirectoryPath ?? request.distributionDirectoryPath, "cli.js");
 	const run = (name: string, command: string[], cwd = candidate) =>
 		runLocalRedeploymentStandardCommand(directory, frozen, name, command, cwd);
-	// 绝不以“候选自身是否保留了 playwright.packaged.config.ts”决定是否验收：
-	// 只要候选包含真实 Playwright 前端包（含回滚旧提交或误删配置），或显式提供了外部浏览器回执，一律强制启用浏览器验收门禁。
-	// 当历史回滚提交本身未包含新验收套件时，验收套件路径回退到部署来源仓库，但候选依赖与源码身份仍严格绑定 candidate。
-	const requiresPackagedBrowserAcceptanceGate =
-		declaresPlaywrightWebUi(candidate) || Boolean(request.packagedBrowserAcceptanceEvidenceFilePaths?.length);
-	const browserHarnessRepoRoot = resolvePackagedBrowserHarnessRepositoryRoot(candidate, request.sourceCheckoutPath);
-	const browserAcceptanceGate = requiresPackagedBrowserAcceptanceGate
-		? {
-				repoRootPath: browserHarnessRepoRoot,
-				candidateRuntimeRootPath: candidate,
-				producerRunId: request.executionId,
-				trustedReceiptFilePaths: request.packagedBrowserAcceptanceEvidenceFilePaths,
-				allowHeadlessProtocolFallbackWhenLayerAReused:
-					request.packagedBrowserAcceptancePolicy?.allowHeadlessProtocolFallbackWhenLayerAReused === true,
-			}
-		: undefined;
+	const verifyPackage = async () => {
+		const harness = resolvePackagedBrowserHarnessRepositoryRoot(candidate, request.sourceCheckoutPath);
+		const requireBackgroundValidationSupport = usesBackgroundSourceValidation(request);
+		if (versioned) {
+			await smokeLocalRedeploymentPackagedRelease(directory, versioned.candidate, {
+				requireBackgroundValidationSupport,
+				browserAcceptance: {
+					repoRootPath: harness,
+					candidateRuntimeRootPath: candidate,
+					producerRunId: request.executionId,
+					trustedReceiptFilePaths: request.packagedBrowserAcceptanceEvidenceFilePaths,
+				},
+			});
+		} else {
+			await verifyLocalRedeploymentLegacyRuntimeDependencies(directory, frozen);
+			await smokeLocalRedeploymentStagedCandidate(directory, frozen, manifest.candidateDistributionSha256, {
+				requireBackgroundValidationSupport,
+				includeBrowserAcceptance: true,
+				harnessRepoRootPath: harness,
+			});
+		}
+	};
 	if (stage === "candidate_preparation") {
 		if (
 			(await fingerprintLocalDeploymentDistribution(manifest.candidateDistributionDirectoryPath))
@@ -1909,19 +1939,7 @@ export async function executeStandardLocalRedeploymentStage(
 					});
 			})
 			.catch(() => undefined);
-		if (
-			!request.versionedRelease &&
-			(usesBackgroundSourceValidation(request) || requiresPackagedBrowserAcceptanceGate)
-		) {
-			if (usesBackgroundSourceValidation(request)) {
-				await verifyLocalRedeploymentLegacyRuntimeDependencies(directory, frozen);
-			}
-			await smokeLocalRedeploymentStagedCandidate(directory, frozen, manifest.candidateDistributionSha256, {
-				requireBackgroundValidationSupport: usesBackgroundSourceValidation(request),
-				includeBrowserAcceptance: requiresPackagedBrowserAcceptanceGate,
-				harnessRepoRootPath: browserHarnessRepoRoot,
-			});
-		}
+		if (!request.versionedRelease) await verifyPackage();
 	}
 	if (stage === "state_preservation") {
 		if (versioned) {
@@ -1931,10 +1949,7 @@ export async function executeStandardLocalRedeploymentStage(
 				versioned,
 				observeStorageWriters,
 			);
-			await smokeLocalRedeploymentPackagedRelease(directory, versioned.candidate, {
-				requireBackgroundValidationSupport: usesBackgroundSourceValidation(request),
-				browserAcceptance: browserAcceptanceGate,
-			});
+			await verifyPackage();
 			const livePaths = await captureVersionedLivePaths(directory, frozen, "before-publication", readiness);
 			if (livePaths.unresolved.length) throw new LocalRedeploymentIdentityMismatch("活路径归属待证，禁止发布");
 			await writeLocalRedeploymentJson(join(directory, "before-runtime-restart.json"), readiness);
@@ -2013,24 +2028,60 @@ export async function executeStandardLocalRedeploymentStage(
 		]);
 	}
 	if (stage === "build_publication") {
-		if (manifest.previousDeploymentId !== undefined) {
-			const now = await readDeployMarker({ requireValid: true });
-			if (
-				(now?.deploymentId ?? null) !== manifest.previousDeploymentId ||
-				(now?.deployedSourceCommit ?? null) !== manifest.previousDeployedSourceCommit
-			)
-				throw new LocalRedeploymentIdentityMismatch("发布前驱登记已变化，旧授权无法覆盖当前目标");
-		}
+		const verifyPublicationEvidence = async () => {
+			await verifyPackage();
+			await verifySourceValidationForPublication(
+				directory,
+				frozen,
+				{
+					fast: usesBackgroundSourceValidation(request),
+					extended: await useExtendedLocalRedeploymentChecks(directory, frozen),
+				},
+				(args) => run("source-validation", [node, ...args]),
+			);
+			const automatic = await assertDeployFollowAuthorization({
+				repoPath: request.sourceCheckoutPath,
+				taskId: request.taskId,
+				workspaceId: request.workspaceId,
+				candidateOid: request.candidateSourceCommit,
+				deployedOid: manifest.previousDeployedSourceCommit,
+				...request.authorization,
+			});
+			if (automatic && request.emergencyAuthorizationUtteranceId)
+				throw new LocalRedeploymentIdentityMismatch("自动跟进不能使用紧急发布授权");
+			// 紧急授权仅延后根全量，核心检查和打包验收已在上面逐项复核。
+			if (request.emergencyAuthorizationUtteranceId) return;
+			const blocker = await (automatic ? trainDeploymentBlocker : trainConflictBlocker)(
+				request.sourceCheckoutPath,
+				"main",
+				request.candidateSourceCommit,
+			);
+			if (blocker) throw new LocalRedeploymentIdentityMismatch(blocker);
+			await assertDeployPeerCompatibility(
+				request.sourceCheckoutPath,
+				manifest.previousDeployedSourceCommit,
+				request.candidateSourceCommit,
+			);
+		};
+		const assertPublicationAllowed = async () => {
+			if (!(await publicationPredecessorIsCurrent(manifest)))
+				throw new LocalRedeploymentIdentityMismatch(publicationPredecessorChanged);
+			await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
+			assertLocalRedeploymentNotRevoked(directory);
+			if (!emergencyApplied)
+				await verifyEmergencyDeploymentAuthorization(request, {
+					executionDirectory: directory,
+					requestSha256: frozen.requestSha256,
+					candidateDistributionSha256: manifest.candidateDistributionSha256,
+				});
+			assertLocalRedeploymentNotRevoked(directory);
+		};
 		if (usesBackgroundSourceValidation(request)) {
-			const validation = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
-			if (validation.status === "quality_validation_failed")
-				throw new LocalRedeploymentFullValidationFailure(stage, validation.evidencePath);
 			await writeLocalRedeploymentBackgroundValidationIntent(
 				directory,
 				frozen,
 				manifest.candidateDistributionSha256,
 			);
-			if (!request.versionedRelease) await verifyLocalRedeploymentLegacyRuntimeDependencies(directory, frozen);
 		}
 		if (versioned) {
 			await assertTaskClosureStorageProtocolCompatibleWithDistribution(
@@ -2040,7 +2091,8 @@ export async function executeStandardLocalRedeploymentStage(
 			const preserved = localRedeploymentStorageAdmissionReceiptSchema.parse(
 				await readLocalRedeploymentJson(join(directory, compatiblePreservationReceiptFilename)),
 			);
-			const verifyPublicationAuthority = async () => {
+			if (!emergencyApplied) await verifyPublicationEvidence();
+			const verifyPublicationAuthority = async (switching = false) => {
 				const { admission } = await assessVersionedPreservation(
 					directory,
 					frozen,
@@ -2051,6 +2103,9 @@ export async function executeStandardLocalRedeploymentStage(
 					throw new LocalRedeploymentIdentityMismatch("兼容性保全后原生代际或写入者发生变化");
 				await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
 				assertLocalRedeploymentNotRevoked(directory);
+				if (switching && emergencyApplied)
+					throw new LocalRedeploymentIdentityMismatch("已切版紧急请求不得再次修改指针");
+				if (switching) await assertPublicationAllowed();
 			};
 			await publishBoundVersionedRelease({
 				directory,
@@ -2083,6 +2138,8 @@ export async function executeStandardLocalRedeploymentStage(
 			(await verifyLocalDeploymentPublishedFiles(manifest)) &&
 			(await localDeploymentPublishedCliEntrypointIsExecutable(request.distributionDirectoryPath));
 		const needsCandidatePublication = !(await candidatePublicationIsComplete());
+		if (needsCandidatePublication && emergencyApplied)
+			throw new LocalRedeploymentIdentityMismatch("紧急发布产物已变化，禁止重放");
 		const staging = join(request.distributionDirectoryPath, `.kanban-redeployment-staging-${request.executionId}`);
 		if (needsCandidatePublication) {
 			await registerLocalRedeploymentRebuildableArtifact(directory, {
@@ -2119,6 +2176,8 @@ export async function executeStandardLocalRedeploymentStage(
 		if (!existsSync(join(directory, "publication-runtime-baseline.json")))
 			await writeLocalRedeploymentJson(join(directory, "publication-runtime-baseline.json"), current);
 		await verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation(directory, frozen);
+		if (!emergencyApplied) await verifyPublicationEvidence();
+		await assertPublicationAllowed();
 		if (needsCandidatePublication) {
 			await run("promote-bound-candidate", [
 				node,
@@ -2835,15 +2894,31 @@ async function observeInterruptedInPlaceHandoverRecovery(
 export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 	directory: string,
 	activeStage: LocalDeploymentStage | "candidate_bootstrap",
-): Promise<{ evidenceSha256: string; recoveryEvidenceReady: boolean }> {
-	const frozen = await readFrozenLocalRedeploymentRequest(directory);
+	bootstrap?: { frozen: FrozenLocalRedeploymentRequest; budget: LocalDeploymentTargetStageRecoveryBudget | null },
+): Promise<{ evidenceSha256: string; recoveryEvidenceReady: boolean; revalidateEvidence?: () => Promise<boolean> }> {
+	const frozen = bootstrap?.frozen ?? (await readFrozenLocalRedeploymentRequest(directory));
 	const revoked =
 		existsSync(join(directory, "redeployment-revocation.json")) ||
 		existsSync(join(directory, "local-deployment-execution-restriction.json"));
 	if (revoked)
 		return { evidenceSha256: localRedeploymentSha256("persistently_revoked"), recoveryEvidenceReady: false };
 	if (activeStage === "deployment_record") return observeLocalRedeploymentRegistrationRecovery(directory, frozen);
-	const targetBudget = await readLocalDeploymentTargetStageRecoveryBudget(frozen.request, activeStage);
+	if (activeStage === "build_publication" && existsSync(join(directory, "local-deployment-execution.json"))) {
+		const { manifest } = await readLocalDeploymentExecution(directory);
+		// 登记不可读时不消耗监督器重试。恢复可读后返回正常阶段指纹，派发前另行判断是否过期。
+		if (
+			manifest.schemaVersion === 2 &&
+			manifest.previousDeploymentId !== undefined &&
+			(await publicationPredecessorIsCurrent(manifest).catch(() => null)) === null
+		)
+			return {
+				evidenceSha256: localRedeploymentSha256("publication_marker_unreadable"),
+				recoveryEvidenceReady: false,
+			};
+	}
+	const targetBudget = bootstrap
+		? bootstrap.budget
+		: await readLocalDeploymentTargetStageRecoveryBudget(frozen.request, activeStage);
 	const failure = targetBudget?.blockingFailure;
 	if (
 		targetBudget &&
@@ -2857,9 +2932,15 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		};
 	}
 	if (failure) {
+		if (activeStage === "build_publication" && targetBudget) {
+			const recovery = await observePublicationPredecessorRecovery(directory, targetBudget);
+			if (recovery) return recovery;
+		}
 		if (activeStage === "candidate_bootstrap" && targetBudget) {
 			const train = await observeReverifiedTrain(directory, frozen, targetBudget).catch(() => null);
 			if (train) return train;
+			const repaired = await observeCancelledQualityFailure(directory, frozen, targetBudget);
+			if (repaired) return repaired;
 		}
 		if (activeStage === "candidate_preparation" && targetBudget) {
 			const dependencies = await observeLegacyDependencyRecovery(directory, frozen, targetBudget).catch(() => null);

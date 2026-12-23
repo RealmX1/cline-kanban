@@ -470,21 +470,43 @@ describe.sequential("agent-raised-pending-user-decision-store integration", () =
 	it("裁剪已了结历史时保留旧待答问题；文件损坏 fail-open；逃逸 workspaces 根被拒", async () => {
 		await withIsolatedWorkspaceHome(async (registerIsolatedWorkspace) => {
 			const { workspaceId } = await registerIsolatedWorkspace("project-a");
-			for (let index = 0; index < 205; index += 1) {
-				await recordAgentRaisedPendingUserDecision(
-					workspaceId,
-					questionInput(workspaceId, {
-						decisionId: `decision-${index}`,
-						taskId: `task-${index}`,
-						askedAt: ASKED_AT + index,
-					}),
-				);
-				if (index > 0)
-					await dismissAgentRaisedPendingUserDecision(workspaceId, `decision-${index}`, ASKED_AT + index);
+			// 预置裁剪前的历史，仍通过真实的新增和关闭操作跨越 200 条边界。
+			const input = (index: number) =>
+				questionInput(workspaceId, {
+					decisionId: `decision-${index}`,
+					taskId: `task-${index}`,
+					askedAt: ASKED_AT + index,
+				});
+			const pending = await recordAgentRaisedPendingUserDecision(workspaceId, input(0));
+			await recordAgentRaisedPendingUserDecision(workspaceId, input(1));
+			const dismissed = await dismissAgentRaisedPendingUserDecision(workspaceId, "decision-1", ASKED_AT + 1);
+			if (!dismissed) throw new Error("历史记录夹具未能关闭问题");
+			const history = Array.from({ length: 199 }, (_, i) => {
+				const { decisionId, taskId, askedAt } = input(i + 1);
+				return {
+					...dismissed,
+					decisionId,
+					taskId,
+					askedAt,
+					createdAt: askedAt,
+					updatedAt: askedAt,
+					answerDeliveryIdempotencyKey:
+						buildAgentRaisedPendingUserDecisionAnswerDeliveryIdempotencyKey(decisionId),
+				};
+			});
+			await writeFile(
+				join(getWorkspaceDirectoryPath(workspaceId), "agent-raised-pending-user-decisions.json"),
+				JSON.stringify([pending, ...history]),
+			);
+			for (let index = 200; index < 205; index++) {
+				const next = input(index);
+				await recordAgentRaisedPendingUserDecision(workspaceId, next);
+				await dismissAgentRaisedPendingUserDecision(workspaceId, next.decisionId, next.askedAt);
 			}
 			const records = await readAgentRaisedPendingUserDecisions(workspaceId);
 			expect(records).toHaveLength(201);
-			expect(records.some((record) => record.decisionId === "decision-0")).toBe(true);
+			expect(records[0]).toMatchObject({ decisionId: "decision-0", status: "pending" });
+			expect(records[1]?.decisionId).toBe("decision-5");
 			expect(records.some((record) => record.decisionId === "decision-1")).toBe(false);
 			expect(records.some((record) => record.decisionId === "decision-204")).toBe(true);
 

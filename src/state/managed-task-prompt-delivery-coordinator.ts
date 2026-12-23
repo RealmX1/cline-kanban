@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
 import type {
 	CodexNativePromptDeliveryOperation,
 	InjectionLedgerTerminalDeliveryReceipt,
@@ -21,8 +22,12 @@ import {
 } from "../core/quota-blind-prompt-egress-firewall";
 import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
 import {
+	applyTerminalDeliveryOutcomeToRecord,
+	createPendingTaskMessageInjectionRecord,
+	findTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
 	readTaskMessageInjectionLedger,
+	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
@@ -622,3 +627,46 @@ export function buildManagedTaskPromptDeliveryOrigin(input: {
 }
 
 export type { ManagedTaskPromptDeliveryMetadata };
+
+/** 本机角色回报只存来源引用。账本目录按实例和角色分隔，task_id 始终记录真实发送卡。
+ * 调用方先在所属端锁定委托，校验收件任期后写入。只有接收线程的回读证据才能确认送达。
+ */
+export function deliverLocalRoleReport(input: {
+	root: string;
+	target: { kind: "role"; instanceId: string; role: "chief_of_staff" };
+	sender: { workspaceId: string; taskId: string; taskCreatedAt: number };
+	delegationId: string;
+	requestId: string;
+	source: string;
+	kind: string;
+	accept: (repeat: boolean) => Promise<void>;
+	readBack: () => Promise<string | null>;
+}) {
+	const { target, sender, delegationId, requestId, source, kind } = input;
+	if (!scanOutboundWorkingAgentPromptForQuotaLeakage(source).allowed) throw new Error("来源不可投递");
+	const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+	const path = join(input.root, `role-${hash(target)}.json`);
+	const key = hash([sender, delegationId, requestId]);
+	const digest = hash([sender, delegationId, kind, source]);
+	return withTaskMessageInjectionLedgerLock(path, async (records) => {
+		const old = findTaskMessageInjectionRecord(records, sender.taskId, key);
+		if (old && old.prompt_sha256 !== digest) throw new Error("回报内容不一致");
+		await input.accept(!!old);
+		if (old && old.terminal_delivery_status !== "accepted_pending_submit_confirmation") return { result: old };
+		const nowIso = new Date().toISOString();
+		const pending =
+			old ??
+			createPendingTaskMessageInjectionRecord({
+				taskId: sender.taskId,
+				idempotencyKey: key,
+				source: "delegation_report",
+				promptSha256: digest,
+				nowIso,
+			});
+		const turnId = await input.readBack();
+		const result = turnId
+			? applyTerminalDeliveryOutcomeToRecord(pending, { status: "delivered_and_submit_confirmed", turnId, nowIso })
+			: pending;
+		return { records: old ? records.map((r) => (r === old ? result : r)) : [...records, result], result };
+	});
+}

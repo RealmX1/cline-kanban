@@ -8,6 +8,22 @@ import {
 	backlogTaskCreationRepositoryBaselineSchema,
 	backlogTaskStartReadinessReviewSchema,
 } from "./backlog-task-start-readiness-contract";
+import {
+	type CockpitAction,
+	type CockpitAnnotations,
+	type CockpitAnnotationsQuery,
+	type CockpitConflictTarget,
+	type CockpitDraft,
+	type CockpitList,
+	type CockpitOriginal,
+	type CockpitOriginalRequest,
+	type CockpitRead,
+	type CockpitReceipt,
+	type CockpitTarget,
+	cockpitCommentSchema,
+	cockpitRowSchema,
+	optionCommentsSchema,
+} from "./cockpit-contract";
 import { mainlineTestTrainWarningSchema } from "./mainline-test-train-warning-contract";
 
 export * from "./backlog-task-start-readiness-contract";
@@ -4476,6 +4492,7 @@ export type RuntimeRecordTaskOpenedByUserResponse = z.infer<typeof runtimeRecord
 // 限定 ID（`<实例>~<ws>`）与未知 ID 一律忽略，绝不解析或拼路径。
 export const RUNTIME_CROSS_PROJECT_TASK_SWITCHER_EXTENDED_ACTIVITY_HORIZON_REQUEST_MAXIMUM_WORKSPACE_ID_COUNT = 500;
 export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema = z.object({
+	remoteWorkspaceIds: z.array(z.string().min(1)).max(500).optional(),
 	activityHorizon: z.enum(["last_30_days", "all_time"]).optional(),
 	workspaceIds: z
 		.array(z.string().min(1))
@@ -4488,6 +4505,7 @@ export type RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonR
 	typeof runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema
 >;
 export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema = z.object({
+	incomplete: z.boolean().optional(),
 	// null 表示「全部」。
 	activityHorizonMs: z.number().nullable(),
 	projects: z.array(
@@ -4850,6 +4868,7 @@ export type RuntimeTaskContextQueryResponse = z.infer<typeof runtimeTaskContextQ
 export const runtimeProjectShortcutSchema = z.object({
 	label: z.string(),
 	command: z.string(),
+	description: z.string().optional(),
 	icon: z.string().optional(),
 });
 export type RuntimeProjectShortcut = z.infer<typeof runtimeProjectShortcutSchema>;
@@ -7622,7 +7641,34 @@ export const runtimeAgentRaisedDecisionOptionSchema = z.object({
 });
 export type RuntimeAgentRaisedDecisionOption = z.infer<typeof runtimeAgentRaisedDecisionOptionSchema>;
 
+const comparisonDimensionsSchema = z
+	.array(
+		z
+			.object({
+				name: z.string().trim().min(1).max(100),
+				options: z
+					.array(
+						z
+							.object({
+								optionId: z.string().min(1).max(160),
+								pro: z.string().trim().min(1).max(1000),
+								con: z.string().trim().min(1).max(1000),
+							})
+							.strict(),
+					)
+					.min(1)
+					.max(100),
+			})
+			.strict(),
+	)
+	.min(1)
+	.max(16);
+const recommendationSchema = z
+	.object({ optionId: z.string().min(1).max(160), reason: z.string().trim().min(1).max(2000) })
+	.strict();
 export const runtimeAgentRaisedDecisionQuestionSchema = z.object({
+	dimensions: comparisonDimensionsSchema.optional(),
+	recommendation: recommendationSchema.optional(),
 	decisionQuestionId: z.string(),
 	headerMarkdown: z.string().nullable(),
 	questionMarkdown: z.string(),
@@ -7632,6 +7678,68 @@ export const runtimeAgentRaisedDecisionQuestionSchema = z.object({
 });
 export type RuntimeAgentRaisedDecisionQuestion = z.infer<typeof runtimeAgentRaisedDecisionQuestionSchema>;
 
+// 一次 CLI 登记一题，题面外的归属和时间由本实例核验。调用方不提供目标或操作者。
+const askRequestId = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,119}$/);
+// 独立的运行时校验器没有初始化副作用，轻量 hook 可跳过未引用的部分。
+export const taskAskFileSchema = /* @__PURE__ */ (() =>
+	z
+		.object({
+			requestId: askRequestId,
+			supersedes: askRequestId.optional(),
+			question: z.string().trim().min(1).max(4000),
+			purpose: z.enum(["preference", "decision", "authorization"]).default("decision"),
+			selectionMode: z.enum(["single", "multiple"]).default("single"),
+			options: z
+				.array(
+					z
+						.object({
+							optionId: z.string().trim().min(1).max(160),
+							label: z.string().trim().min(1).max(500),
+							description: z.string().trim().max(2000).optional(),
+						})
+						.strict(),
+				)
+				.min(1)
+				.max(32),
+			dimensions: comparisonDimensionsSchema.optional(),
+			recommendation: recommendationSchema.optional(),
+		})
+		.strict()
+		.superRefine((q, ctx) => {
+			const ids = new Set(q.options.map((o) => o.optionId));
+			if (
+				ids.size !== q.options.length ||
+				(q.recommendation && !ids.has(q.recommendation.optionId)) ||
+				new Set(q.dimensions?.map((d) => d.name)).size !== (q.dimensions?.length ?? 0) ||
+				q.dimensions?.some(
+					(d) =>
+						d.options.length !== ids.size ||
+						new Set(d.options.map((o) => o.optionId)).size !== ids.size ||
+						d.options.some((o) => !ids.has(o.optionId)),
+				)
+			)
+				ctx.addIssue({
+					code: "custom",
+					message: "选项和维度不能重复，每个维度必须按选项号完整覆盖，推荐项必须存在。",
+				});
+			if (JSON.stringify(q).length > 64000)
+				ctx.addIssue({ code: "custom", message: "问题过长，请拆成更小的问题。" });
+		}))();
+export type TaskAskFile = z.infer<typeof taskAskFileSchema>;
+export const taskAskRequestSchema = /* @__PURE__ */ (() =>
+	z.union([
+		z.object({ ask: taskAskFileSchema }).strict(),
+		z.object({ result: z.string().min(1).max(120) }).strict(),
+	]))();
+export const taskAskResultSchema = /* @__PURE__ */ (() =>
+	z.object({
+		requestId: z.string(),
+		itemId: z.string(),
+		revision: z.string(),
+		href: z.string(),
+		outcome: z.enum(["pending", "answer", "noOpinion", "returnQuestion", "superseded"]),
+		response: z.string().nullable(),
+	}))();
 export const runtimeAgentRaisedUserQuestionPayloadSchema = z.object({
 	nativeConversationSessionId: z.string().optional(),
 	// harness 提供的稳定标识（Claude 的 tool_use_id），用于跨重发去重。
@@ -7795,9 +7903,12 @@ export const runtimeHookIngestResponseSchema = z.object({
 });
 export type RuntimeHookIngestResponse = z.infer<typeof runtimeHookIngestResponseSchema>;
 
+export * from "./cockpit-contract";
+
 // ── 待答用户决策的读写契约（会话被回收后仍能重现并作答）─────────────────────────────────
 // decisionKind 刻意只有两种、**没有 plan_review**：计划审批不做 carry-forward。
 export const runtimePendingUserDecisionQuestionAnswerDraftSchema = z.object({
+	optionComments: optionCommentsSchema.optional(),
 	decisionQuestionId: z.string(),
 	selectedOptionIds: z.array(z.string()),
 	freeformText: z.string().nullable(),
@@ -7815,6 +7926,76 @@ export const runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema = z.object({
 export type RuntimeAgentRaisedPendingUserDecisionAnswerDraft = z.infer<
 	typeof runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema
 >;
+
+export const cockpitItemSchema = cockpitRowSchema.extend({
+	comments: z.array(cockpitCommentSchema),
+	draft: runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema.nullable(),
+	sourceRef: z.object({
+		decisionReferences: z.array(z.string()).optional(),
+		candidate: z.string().optional(),
+		continuedTo: z.string().optional(),
+		deploymentId: z.string().optional(),
+		instanceId: z.string().nullable(),
+		kind: z.string(),
+		sourceId: z.string(),
+		version: z.string(),
+		workspaceId: z.string().optional(),
+		taskId: z.string().optional(),
+		taskCreatedAt: z.number().optional(),
+		conversationSessionId: z.string().optional(),
+	}),
+	sourceStatus: z.string(),
+	observedAt: z.number(),
+	askedAt: z.number().optional(),
+	firstDetectedAt: z.number().nullable(),
+	earliestSignAt: z.number().nullable(),
+	questionId: z.string().nullable(),
+	question: z.string().nullable(),
+	recommendation: z.string().nullable(),
+	risk: z.string().nullable(),
+	confidence: z.string().nullable(),
+	nextStep: z.string().nullable(),
+	evidence: z.array(
+		z.object({
+			partId: z.string(),
+			label: z.string(),
+			text: z.string(),
+			originalKind: z.enum(["text", "png"]).optional(),
+		}),
+	),
+	related: z
+		.array(z.object({ itemId: z.string(), href: z.string(), relation: z.string(), headline: z.string() }))
+		.optional(),
+	comparison: z
+		.object({
+			before: z.string(),
+			after: z.string(),
+			beforeRevision: z.string(),
+			afterRevision: z.string(),
+			previousHref: z.string().optional(),
+		})
+		.optional(),
+	historical: z.boolean().optional(),
+	currentRevision: z.string().optional(),
+	capabilities: z.array(z.string()),
+	handling: z.string().nullable(),
+	orderedQuestions: z.array(runtimeAgentRaisedDecisionQuestionSchema),
+});
+export type CockpitItem = z.infer<typeof cockpitItemSchema>;
+
+export interface CockpitService {
+	getInboxBadgeSummary(): Promise<Pick<CockpitList, "counts" | "complete" | "version">>;
+	listItems(request: CockpitRead): Promise<CockpitList>;
+	getConflict(target: CockpitConflictTarget): Promise<CockpitItem | null>;
+	getItem(target: CockpitTarget): Promise<CockpitItem | null>;
+	getEvidence(input: CockpitOriginalRequest): Promise<CockpitOriginal>;
+	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
+	listAnnotations?(input: CockpitAnnotationsQuery): Promise<CockpitAnnotations>;
+	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
+	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;
+	saveDraft(input: CockpitDraft): Promise<boolean>;
+	waitForChange(version: string, signal?: AbortSignal): Promise<string>;
+}
 
 export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({
 	nativeToolCallOutcome: z.enum(["interrupted_without_answer", "failed_without_answer"]).optional(),
@@ -7850,6 +8031,7 @@ export const runtimeAgentRaisedPendingUserDecisionSchema = z.object({
 		.array(
 			z.object({
 				decisionQuestionId: z.string(),
+				optionComments: optionCommentsSchema.optional(),
 				selectedOptionIds: z.array(z.string()),
 				freeformText: z.string().nullable(),
 			}),
@@ -7977,6 +8159,7 @@ export const runtimeAnswerAgentRaisedPendingUserDecisionRequestSchema = z.object
 		.array(
 			z.object({
 				decisionQuestionId: z.string(),
+				optionComments: optionCommentsSchema.optional(),
 				selectedOptionIds: z.array(z.string()),
 				freeformText: z.string().nullable(),
 			}),
@@ -8045,6 +8228,16 @@ export type RuntimeConfirmAgentRaisedPendingUserDecisionAnswerHandledResponse = 
 //   Verified            = 某任务针对某次 Deployment 的 checklist 全部勾选（verifiedAt，非 fullyValidatedAt）
 // 定位键统一 (deploymentId, taskId)：同一 taskId 可同时存在于多个 Deployment 组。
 // ==========================================================================
+
+const deploymentCommitSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+export const localDeploymentStatusSchema = z.object({
+	packageVersion: z.string(),
+	platformKey: z.string(),
+	deployment: z.object({ commit: deploymentCommitSchema, deployedAtIso: z.string() }).nullable(),
+	green: z.object({ commit: deploymentCommitSchema, verifiedAtIso: z.string() }).nullable(),
+	distance: z.object({ ahead: z.number().int().nonnegative(), behind: z.number().int().nonnegative() }).nullable(),
+});
+export type LocalDeploymentStatusSnapshot = z.infer<typeof localDeploymentStatusSchema>;
 
 // ~/.cline/kanban/last-deployed-source-commit.json（plan 1a）。
 // deploymentId 由 `kanban deployment record` 生成的 uuid，是 post-deploy-verification-state

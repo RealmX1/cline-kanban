@@ -92,6 +92,7 @@ export interface MonitoringLoopStatus {
 }
 
 export interface MonitoringLoopDependencies {
+	onItemsChanged?: () => void;
 	/** 读一次观察。到 deadlineAt 必须停手并把没读到的范围写进 gaps。 */
 	observe: (deadlineAt: number) => Promise<MonitoringObservation>;
 	store: DispatchedWorkMonitoringStore;
@@ -592,6 +593,7 @@ export function createDispatchedWorkMonitoringLoop(deps: MonitoringLoopDependenc
 			const persistItems = reconciled.materiallyChanged || ticksSinceItemsPersisted + 1 >= PERSIST_ITEMS_EVERY_TICKS;
 			if (persistItems) {
 				await deps.store.writePendingItems(nextItems);
+				if (reconciled.materiallyChanged) deps.onItemsChanged?.();
 			}
 			const persistScorecard =
 				reconciled.events.length > 0 || ticksSinceScorecardPersisted + 1 >= PERSIST_SCORECARD_EVERY_TICKS;
@@ -853,6 +855,7 @@ export function createDispatchedWorkMonitoringLoop(deps: MonitoringLoopDependenc
 				// 先写盘再改内存：写盘失败时这次判定等于没发生，调用方会收到错误，可以原样重试。
 				await deps.store.appendEvents([{ ...judged.event, item: judged.item }], at);
 				await deps.store.writePendingItems(nextItems);
+				deps.onItemsChanged?.();
 				await deps.store.writeScorecard(nextScorecard);
 				items = nextItems;
 				scorecard = nextScorecard;

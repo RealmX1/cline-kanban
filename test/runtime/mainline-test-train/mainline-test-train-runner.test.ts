@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { trainProfile } from "../../../scripts/train-profile";
 import { computeReverifySnapshotKey } from "../../../src/mainline-test-train/mainline-test-train-health-and-reverify";
 import {
 	defaultStageExecutor,
@@ -143,6 +144,70 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", { time
 		return report.sourceValidationCheckResults;
 	}
 
+	it.each([false, true])("列车实写性能记录，后段中断保留失败但排除稳定性样本（中断=%s）", async (interrupted) => {
+		const { fixture, root, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const path = "test/runtime/observed.test.ts";
+		let expectedEnvironment: string | undefined;
+		const result = await runMainlineTestTrain({
+			env: defaultTrainEnv(fixture),
+			repositoryPath: root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) => {
+				expectedEnvironment = input.expectedEnvironmentKeySha256;
+				input.metrics?.push({
+					stage: "precommit-safe",
+					elapsedMs: 100,
+					cpuSeconds: null,
+					peakTreeRssKiB: null,
+					samples: 0,
+					missed: 0,
+					observedProcesses: null,
+					files: [
+						{
+							file: path,
+							passed: 0,
+							failed: 1,
+							skipped: 0,
+							slowest: [],
+							durationMs: 100,
+							setupMs: null,
+							collectMs: null,
+							prepareMs: null,
+							environmentMs: null,
+							executedIds: ["one"],
+							failedCases: [{ id: "one", name: "one", kind: "assertion" }],
+						},
+					],
+				});
+				return {
+					exitCode: 1,
+					stdout: "",
+					stderr: "",
+					durationMs: 100,
+					failingTestFiles: [path],
+					integrityDrifted: interrupted,
+					priorVerifiedFailure: interrupted,
+				};
+			},
+		});
+		expect(result.outcome).toBe("failed");
+		const profile = await trainProfile(resolveGitCommonDirectory(root), 1, stateRoot);
+		expect(profile.results[0]).toMatchObject({
+			status: "failed",
+			failures: [path],
+			includedInStability: !interrupted,
+		});
+		expect(profile.results[0].segments).toHaveLength(1);
+		expect(expectedEnvironment).toBeTruthy();
+		expect(profile.stability).toMatchObject(
+			interrupted
+				? []
+				: [{ file: path, environmentScope: "web", environment: expectedEnvironment, measuredFailures: 1 }],
+		);
+	});
 	it("对照使用临时仓，拒绝缺少隔离目录，重复验证不复用旧收据且不发布跨机绿证", async () => {
 		const { fixture, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
 		const options = {

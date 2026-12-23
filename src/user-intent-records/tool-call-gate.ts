@@ -1,4 +1,4 @@
-// 提交、推送、公开交回、本机部署之前的拦截判断。由 agent 的工具调用 hook 和发布命令调用。
+// 提交、推送、远端交回、本机部署之前的拦截判断。由 agent 的工具调用 hook 和发布命令调用。
 // 每次工具调用都会经过这里，所以按从便宜到贵的顺序判断：先看命令（不读任何文件），再看这张卡有没有登记过依据
 // （只看一个空文件在不在），登记过的才去读记录。确认登记过依据之前出的错放行并记下来；
 // 确认之后查不出依据有没有变的，按拦住处理。
@@ -25,7 +25,7 @@ export type GatedCommandKind = (typeof GATED_COMMAND_KINDS)[number];
 const GATED_COMMAND_KIND_LABELS: Record<GatedCommandKind, string> = {
 	commit: "提交",
 	push: "推送",
-	publish: "公开交回",
+	publish: "远端交回",
 	deploy: "本机部署",
 };
 

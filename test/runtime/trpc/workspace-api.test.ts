@@ -30,6 +30,10 @@ const workspaceChangesMocks = vi.hoisted(() => ({
 
 const orphanedDraftCleanupMocks = vi.hoisted(() => ({
 	discardTaskEditDraftsForTasksRemovedFromBoard: vi.fn(),
+	discardAntigravityForkPromptsForDeletedTasks: vi.fn(),
+}));
+vi.mock("../../../src/state/antigravity-pending-fork-prompt", () => ({
+	discardAntigravityForkPromptsForDeletedTasks: orphanedDraftCleanupMocks.discardAntigravityForkPromptsForDeletedTasks,
 }));
 
 const turnCheckpointMocks = vi.hoisted(() => ({
@@ -348,6 +352,10 @@ describe("createWorkspaceApi saveState", () => {
 		);
 
 		expect(turnCheckpointMocks.deleteAllTaskTurnCheckpointRefs).toHaveBeenCalledTimes(1);
+		expect(orphanedDraftCleanupMocks.discardAntigravityForkPromptsForDeletedTasks).toHaveBeenCalledWith(
+			"workspace-1",
+			[removedTaskId],
+		);
 		expect(turnCheckpointMocks.deleteAllTaskTurnCheckpointRefs).toHaveBeenCalledWith({
 			cwd: "/tmp/repo",
 			taskId: removedTaskId,
@@ -812,7 +820,7 @@ describe("createWorkspaceApi ensureWorktree", () => {
 		expect(taskSessionStartDiagnosticsMocks.recordTaskSessionStartDiagnostic).not.toHaveBeenCalled();
 	});
 
-	it("Public-first 缓存提醒返回浏览器，只有补丁恢复失败记入任务告警", async () => {
+	it("Remote-first 缓存提醒返回浏览器，只有补丁恢复失败记入任务告警", async () => {
 		incidentRecording.mockClear();
 		const ensured = { ok: true, path: "/tmp/worktree", baseRef: "main", baseCommit: "abc123" };
 		ensureTaskWorktreeMocks.ensureTaskWorktreeIfDoesntExist

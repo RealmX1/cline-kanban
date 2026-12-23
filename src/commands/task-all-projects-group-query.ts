@@ -102,7 +102,10 @@ function addTaskGroupQueryOptions(command: Command): Command {
 			)
 			.option("--all-projects", "查询全部已注册项目，使用 All Projects 分组。")
 			.option("--group <group>", `只查询 ${ALL_PROJECTS_TASK_QUERY_GROUPS.join(" | ")} 分组。`, parseQueryGroup)
-			.option("--query <text>", "按任务 ID 或标题做不区分大小写的字面子串筛选。")
+			.option(
+				"--query <text>",
+				"按任务 ID 或标题做不区分大小写的字面子串筛选。已启用热索引时，可用 task lookup --hot 按意图找卡。",
+			)
 			.option("--recent-days <days>", "Recent 时间窗：7 | 30；默认 7 天。", parseRecentDays)
 			.option(
 				"--column <column>",

@@ -12,6 +12,7 @@
     "resolveJsonModule": true,
     "baseUrl": ".",
     "paths": {
+      "@chief-conversation": ["../src/chief-of-staff/conversation.ts"],
  "@runtime-state-stream-entity-synchronization": ["../src/core/runtime-state-stream-entity-synchronization.ts"],
       "@/*": ["src/*"],
       "@runtime-agent-prompt-image-attachment-reference": ["../src/core/agent-prompt-image-attachment-reference.ts"],
@@ -59,6 +60,7 @@
       "@runtime-cross-project-recently-active-task-switcher-section-assignment": [
         "../src/core/cross-project-recently-active-task-switcher-section-assignment.ts"
       ],
+      "@runtime-task-topics":["../src/core/task-topics-contract.ts"],
       "@runtime-viewing-system-task-section-grouping": ["../src/core/viewing-system-task-section-grouping.ts"],
       "@runtime-cross-project-task-switcher-entry-projection": [
         "../src/core/cross-project-task-switcher-entry-projection.ts"

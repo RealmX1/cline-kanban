@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFile, chmod, mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
@@ -311,6 +312,57 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	};
 }
 
+// 配对本身是受测目标时仍走 CLI（含 TLS、自配对拒绝、降档和撤权）。其余场景通过
+// 两个真实运行时的本机页面入口准备授权，保留 nonce、监听就绪和实际跨端握手。
+async function pairForScenario(
+	owner: IsolatedInstance,
+	visitor: IsolatedInstance,
+	options: {
+		accessorDisplayName: string;
+		permissionLevel: "read" | "operate";
+		acceptsNewTasks?: boolean;
+		dropReceipts?: boolean;
+	},
+) {
+	const management = ({ runtimePort }: IsolatedInstance) => {
+		return createTRPCProxyClient<RuntimeAppRouter>({
+			links: [
+				httpBatchLink({
+					url: `http://127.0.0.1:${runtimePort}/api/trpc`,
+					headers: async () => ({
+						[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]:
+							await issueWebUiPageLoadNonce(runtimePort),
+					}),
+				}),
+			],
+		}).peerInstanceAccess;
+	};
+	const owning = management(owner);
+	const port = await findFreeLoopbackPort();
+	const ingressListener = { host: "127.0.0.1", port };
+	const settings = await owning.updateLocalInstanceSettings.mutate({
+		ingressListener,
+		acceptsNewTasksFromPeerInstances: options.acceptsNewTasks,
+		requireVerifiedWebUiPageLoadNonce: true,
+	});
+	expect(settings.activeIngressListenerInThisRuntimeProcess).toEqual(ingressListener);
+	const ingress = `http://127.0.0.1:${port}`;
+	const proxy = options.dropReceipts ? await startReceiptDroppingProxy(ingress) : undefined;
+	const { grant, pairingCode } = await owning.issueGrant.mutate({
+		accessorDisplayName: options.accessorDisplayName,
+		permissionLevel: options.permissionLevel,
+		requireVerifiedWebUiPageLoadNonce: true,
+	});
+	const visiting = management(visitor);
+	const { peer } = await visiting.pairWithOwningInstance.mutate({
+		ingressBaseUrl: proxy?.url ?? ingress,
+		pairingCode,
+		requireVerifiedWebUiPageLoadNonce: true,
+	});
+	expect(peer.persistentKanbanInstanceId).toBe(settings.identity.persistentKanbanInstanceId);
+	return { owningInstanceId: peer.persistentKanbanInstanceId, grantId: grant.grantId, proxy };
+}
+
 type TaskListing = { tasks: Array<{ id: string; title: string; createdAt: number }> };
 
 describe(
@@ -327,32 +379,10 @@ describe(
 			const [left, right] = await Promise.all([startIsolatedInstance(packaged), startIsolatedInstance(packaged)]);
 			const origin = (instance: IsolatedInstance) => `http://127.0.0.1:${instance.runtimePort}`;
 			const pair = async (owner: IsolatedInstance, visitor: IsolatedInstance, name: string) => {
-				const port = await findFreeLoopbackPort();
-				expect(
-					(await owner.cli("instance", "settings", "--ingress-host", "127.0.0.1", "--ingress-port", String(port)))
-						.exitCode,
-				).toBe(0);
-				const grant = await owner.cli(
-					"instance",
-					"grant",
-					"issue",
-					"--accessor-name",
-					name,
-					"--permission",
-					"read",
-				);
-				expect(grant.exitCode).toBe(0);
-				const paired = await visitor.cli(
-					"instance",
-					"peer",
-					"add",
-					"--url",
-					`http://127.0.0.1:${port}`,
-					"--pairing-code",
-					String(grant.json.pairingCode),
-				);
-				expect(paired.exitCode).toBe(0);
-				const instanceId = (paired.json.peer as { persistentKanbanInstanceId: string }).persistentKanbanInstanceId;
+				const { owningInstanceId: instanceId, grantId } = await pairForScenario(owner, visitor, {
+					accessorDisplayName: name,
+					permissionLevel: "read",
+				});
 				const workspaceId = `${instanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
 				const task = await owner.cli(
 					"task",
@@ -455,7 +485,7 @@ describe(
 						(await owner.cli("task", "get", "--task-id", taskId, "--project-path", owner.repositoryPath)).json
 							.task as { createdAt: number }
 					).createdAt,
-					grantId: (grant.json.grant as { grantId: string }).grantId,
+					grantId,
 				};
 			};
 			const forward = await pair(left, right, "左侧");
@@ -1184,42 +1214,17 @@ describe(
 			expect((await readLocalTask(accessor, owningTaskId)).title).toBe("来访实例本机的同号任务");
 
 			// ── 所属实例开入口；来访实例经「会丢回执的代理」配对，operate 档 ──────────────────────
-			const owningIngressPort = await findFreeLoopbackPort();
-			const owningSettings = await owning.cli(
-				"instance",
-				"settings",
-				"--ingress-host",
-				"127.0.0.1",
-				"--ingress-port",
-				String(owningIngressPort),
-				"--accepts-new-tasks",
-				"true",
-			);
-			expect(owningSettings.exitCode, JSON.stringify(owningSettings.json)).toBe(0);
-			const proxy = await startReceiptDroppingProxy(`http://127.0.0.1:${owningIngressPort}`);
-			const forwardGrant = await owning.cli(
-				"instance",
-				"grant",
-				"issue",
-				"--accessor-name",
-				"来访实例",
-				"--permission",
-				"operate",
-			);
-			expect(forwardGrant.exitCode, JSON.stringify(forwardGrant.json)).toBe(0);
-			const forwardGrantId = (forwardGrant.json.grant as { grantId: string }).grantId;
-			const paired = await accessor.cli(
-				"instance",
-				"peer",
-				"add",
-				"--url",
-				proxy.url,
-				"--pairing-code",
-				String(forwardGrant.json.pairingCode),
-			);
-			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
-			const owningInstanceId = (paired.json.peer as { persistentKanbanInstanceId: string })
-				.persistentKanbanInstanceId;
+			const {
+				owningInstanceId,
+				grantId: forwardGrantId,
+				proxy,
+			} = await pairForScenario(owning, accessor, {
+				accessorDisplayName: "来访实例",
+				permissionLevel: "operate",
+				acceptsNewTasks: true,
+				dropReceipts: true,
+			});
+			assert(proxy);
 			const remoteTarget = ["--instance", owningInstanceId, "--project", SHARED_PROJECT_DIRECTORY_NAME];
 
 			// ── 同号：两张卡各在各的实例上，读写互不串线 ──────────────────────────────────────
@@ -1478,38 +1483,10 @@ describe(
 			stream.terminate();
 
 			// ── 单向撤权：撤掉所属实例给来访实例的 grant，反方向不受影响 ──────────────────────────
-			const accessorIngressPort = await findFreeLoopbackPort();
-			const accessorSettings = await accessor.cli(
-				"instance",
-				"settings",
-				"--ingress-host",
-				"127.0.0.1",
-				"--ingress-port",
-				String(accessorIngressPort),
-			);
-			expect(accessorSettings.exitCode, JSON.stringify(accessorSettings.json)).toBe(0);
-			const reverseGrant = await accessor.cli(
-				"instance",
-				"grant",
-				"issue",
-				"--accessor-name",
-				"所属实例",
-				"--permission",
-				"read",
-			);
-			expect(reverseGrant.exitCode, JSON.stringify(reverseGrant.json)).toBe(0);
-			const reversePaired = await owning.cli(
-				"instance",
-				"peer",
-				"add",
-				"--url",
-				`http://127.0.0.1:${accessorIngressPort}`,
-				"--pairing-code",
-				String(reverseGrant.json.pairingCode),
-			);
-			expect(reversePaired.json.ok, JSON.stringify(reversePaired.json)).toBe(true);
-			const accessorInstanceId = (reversePaired.json.peer as { persistentKanbanInstanceId: string })
-				.persistentKanbanInstanceId;
+			const { owningInstanceId: accessorInstanceId } = await pairForScenario(accessor, owning, {
+				accessorDisplayName: "所属实例",
+				permissionLevel: "read",
+			});
 			const reverseTarget = ["--instance", accessorInstanceId, "--project", SHARED_PROJECT_DIRECTORY_NAME];
 			const reverseListBefore = await owning.cli("task", "list", ...reverseTarget);
 			expect(
@@ -1557,40 +1534,11 @@ describe(
 					.json.task as { createdAt: number }
 			).createdAt;
 
-			const owningIngressPort = await findFreeLoopbackPort();
-			const owningSettings = await owning.cli(
-				"instance",
-				"settings",
-				"--ingress-host",
-				"127.0.0.1",
-				"--ingress-port",
-				String(owningIngressPort),
-				"--accepts-new-tasks",
-				"true",
-			);
-			expect(owningSettings.exitCode, JSON.stringify(owningSettings.json)).toBe(0);
-			const grant = await owning.cli(
-				"instance",
-				"grant",
-				"issue",
-				"--accessor-name",
-				"来访实例",
-				"--permission",
-				"operate",
-			);
-			expect(grant.exitCode, JSON.stringify(grant.json)).toBe(0);
-			const paired = await accessor.cli(
-				"instance",
-				"peer",
-				"add",
-				"--url",
-				`http://127.0.0.1:${owningIngressPort}`,
-				"--pairing-code",
-				String(grant.json.pairingCode),
-			);
-			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
-			const owningInstanceId = (paired.json.peer as { persistentKanbanInstanceId: string })
-				.persistentKanbanInstanceId;
+			const { owningInstanceId } = await pairForScenario(owning, accessor, {
+				accessorDisplayName: "来访实例",
+				permissionLevel: "operate",
+				acceptsNewTasks: true,
+			});
 			const accessorInstanceId = (
 				(await accessor.cli("instance", "show")).json.identity as { persistentKanbanInstanceId: string }
 			).persistentKanbanInstanceId;
@@ -1824,44 +1772,10 @@ describe(
 			expect(savedState.status, await savedState.clone().text()).toBe(200);
 
 			// 配对 accessor -> owning（只读 read 档即可完成全部会话文档阅读与 O(1) 正文读取）
-			const ingressPort = await findFreeLoopbackPort();
-			const settings = await owning.cli(
-				"instance",
-				"settings",
-				"--ingress-host",
-				"127.0.0.1",
-				"--ingress-port",
-				String(ingressPort),
-			);
-			expect(settings.exitCode, JSON.stringify(settings.json)).toBe(0);
-			expect(settings.json.activeIngressListenerInThisRuntimeProcess).toEqual({
-				host: "127.0.0.1",
-				port: ingressPort,
+			const { owningInstanceId, grantId } = await pairForScenario(owning, accessor, {
+				accessorDisplayName: "访问方",
+				permissionLevel: "read",
 			});
-			const issuedGrant = await owning.cli(
-				"instance",
-				"grant",
-				"issue",
-				"--accessor-name",
-				"访问方",
-				"--permission",
-				"read",
-			);
-			expect(issuedGrant.exitCode, JSON.stringify(issuedGrant.json)).toBe(0);
-			const grantId = String((issuedGrant.json.grant as { grantId: string }).grantId);
-			const pairingCode = String(issuedGrant.json.pairingCode);
-			const paired = await accessor.cli(
-				"instance",
-				"peer",
-				"add",
-				"--url",
-				`http://127.0.0.1:${ingressPort}`,
-				"--pairing-code",
-				pairingCode,
-			);
-			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
-			const owningInstanceId = (paired.json.peer as { persistentKanbanInstanceId: string })
-				.persistentKanbanInstanceId;
 
 			const qualifiedWorkspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
 			const accessorBase = `http://127.0.0.1:${accessor.runtimePort}/api/trpc`;
@@ -2314,45 +2228,11 @@ describe(
 
 		it("2dfb8 端到端：跨实例 Worktree/Git 遥测扇出、关联任务预览转发、独立未读交棒红点同步与跨端已读熄灭", async (testContext) => {
 			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
-			const owningIngressPort = await findFreeLoopbackPort();
-			expect(
-				(
-					await owning.cli(
-						"instance",
-						"settings",
-						"--ingress-host",
-						"127.0.0.1",
-						"--ingress-port",
-						String(owningIngressPort),
-						"--accepts-new-tasks",
-						"true",
-					)
-				).exitCode,
-			).toBe(0);
-
-			const grant = await owning.cli(
-				"instance",
-				"grant",
-				"issue",
-				"--accessor-name",
-				"来访端-2dfb8",
-				"--permission",
-				"operate",
-			);
-			expect(grant.exitCode, JSON.stringify(grant.json)).toBe(0);
-			const paired = await accessor.cli(
-				"instance",
-				"peer",
-				"add",
-				"--url",
-				`http://127.0.0.1:${owningIngressPort}`,
-				"--pairing-code",
-				String(grant.json.pairingCode),
-			);
-			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
-			const owningInstanceId = String(
-				(paired.json.peer as { persistentKanbanInstanceId: string }).persistentKanbanInstanceId,
-			);
+			const { owningInstanceId } = await pairForScenario(owning, accessor, {
+				accessorDisplayName: "来访端-2dfb8",
+				permissionLevel: "operate",
+				acceptsNewTasks: true,
+			});
 			const qualifiedWorkspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
 
 			// 1) 在所属实例创建并启动任务（创建真实 worktree），写入一个未提交改动用于验证 P1 跨实例 Git 摘要遥测。
@@ -2568,47 +2448,12 @@ describe(
 
 		it("6c8e1 端到端：跨实例只读 PDV 预检转发与 ID 改写、PDV 写操作拒绝、CLI 跨实例单卡结案与服务端门禁", async () => {
 			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
-			const owningIngressPort = await findFreeLoopbackPort();
-			expect(
-				(
-					await owning.cli(
-						"instance",
-						"settings",
-						"--ingress-host",
-						"127.0.0.1",
-						"--ingress-port",
-						String(owningIngressPort),
-						"--accepts-new-tasks",
-						"true",
-					)
-				).exitCode,
-			).toBe(0);
-
-			// 初始先发 read 档 grant，验证 3 个 PDV 只读预检接口不会对 read 档暴露。
-			const grant = await owning.cli(
-				"instance",
-				"grant",
-				"issue",
-				"--accessor-name",
-				"来访端-6c8e1",
-				"--permission",
-				"read",
-			);
-			expect(grant.exitCode, JSON.stringify(grant.json)).toBe(0);
-			const grantId = String((grant.json.grant as { grantId: string }).grantId);
-			const paired = await accessor.cli(
-				"instance",
-				"peer",
-				"add",
-				"--url",
-				`http://127.0.0.1:${owningIngressPort}`,
-				"--pairing-code",
-				String(grant.json.pairingCode),
-			);
-			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
-			const owningInstanceId = String(
-				(paired.json.peer as { persistentKanbanInstanceId: string }).persistentKanbanInstanceId,
-			);
+			// read 档不应暴露三个 PDV 只读预检接口。后续提权与单卡结案仍走真实 CLI。
+			const { owningInstanceId, grantId } = await pairForScenario(owning, accessor, {
+				accessorDisplayName: "来访端-6c8e1",
+				permissionLevel: "read",
+				acceptsNewTasks: true,
+			});
 			const qualifiedWorkspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
 
 			// 在所属实例建两张卡：一张无 PDV 门禁，一张挂在活跃部署组里且有未勾核对项。

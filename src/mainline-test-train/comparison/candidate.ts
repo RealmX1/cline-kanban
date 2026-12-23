@@ -69,7 +69,7 @@ export function verifySnapshot(repo: string, candidate: Candidate) {
 		throw new Error("候选内容或策略不一致");
 }
 
-// seed 是执行机预置仓库。只从中取得已知公开基线的可达对象，绝不链接其配置、工作树或对象目录。
+// seed 是执行机预置仓库。只从中取得已知远端基线的可达对象，绝不链接其配置、工作树或对象目录。
 export function materialize(seed: string, root: string, { ticket: { candidate }, bundle }: Assignment) {
 	const { base, commitSha, bundleSha256 } = candidate;
 	git(seed, "merge-base", "--is-ancestor", base, "refs/remotes/origin/main");
@@ -89,12 +89,12 @@ export function materialize(seed: string, root: string, { ticket: { candidate },
 			source,
 			ref,
 		);
-	// 只向受信 seed 请求已宣告的公开引用，兼容拒绝按非 tip SHA 取对象的 Git 配置。
+	// 只向受信 seed 请求已宣告的远端跟踪引用，兼容拒绝按非 tip SHA 取对象的 Git 配置。
 	fetch(seed, "refs/remotes/origin/main:refs/compare/public");
 	git(repo, "merge-base", "--is-ancestor", base, "refs/compare/public");
 	git(repo, "update-ref", "-d", "refs/compare/public");
 	if (base !== commitSha) {
-		if (!bundle) throw new Error("缺少未公开提交");
+		if (!bundle) throw new Error("缺少未推送提交");
 		const bytes = Buffer.from(bundle, "base64");
 		if (sha256(bytes) !== bundleSha256) throw new Error("候选包摘要不一致");
 		verifyHeader(bytes, commitSha);

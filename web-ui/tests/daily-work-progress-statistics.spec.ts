@@ -276,7 +276,12 @@ for (const viewport of [
 		const accomplishmentsBox = await recentAccomplishments.boundingBox();
 		if (viewport.name === "桌面") {
 			const summaryTokenBox = await trigger.locator('[data-summary-part="token-usage"]').boundingBox();
+			const summaryMessageBox = await trigger.locator('[data-summary-part="human_prompt"]').boundingBox();
+			const summaryDoneBox = await trigger.locator('[data-summary-part="entered_done"]').boundingBox();
 			const summaryValidationBox = await trigger.locator('[data-summary-part="entered_validation"]').boundingBox();
+			expect(summaryDoneBox?.y).toBeGreaterThan(summaryMessageBox?.y ?? 0);
+			expect(summaryValidationBox?.y).toBeGreaterThan(summaryDoneBox?.y ?? 0);
+			expect((await trigger.boundingBox())?.height).toBeLessThanOrEqual(40);
 			expect((summaryTokenBox?.x ?? 0) + (summaryTokenBox?.width ?? 0)).toBeLessThanOrEqual(
 				(summaryValidationBox?.x ?? 0) + 1,
 			);
@@ -352,7 +357,7 @@ test("打包实例：真实 App、HTTP 统计与顶栏展开入口贯通", async
 	// 隔离 HOME 是新用户配置，先完成应用自带的首次使用引导。
 	const onboarding = page.getByRole("dialog", { name: "Get started" });
 	await expect(onboarding).toBeVisible();
-	await onboarding.getByRole("button", { name: "Close", exact: true }).click();
+	await onboarding.getByRole("button", { name: "关闭填写窗口", exact: true }).click();
 	const trigger = page.getByRole("button", { name: "今日进展，全部项目" });
 	await expect(trigger).toBeVisible();
 	await trigger.click();
@@ -400,7 +405,7 @@ test.describe("DST 时区下的工作日", () => {
 	});
 });
 
-test("边界布局与展示：宽侧栏自动单列、12 月末列热力图不滚动、未定价顶栏标「起」、长项目名不挤掉标题", async ({
+test("边界布局与展示：宽侧栏自动单列、12 月末列热力图不滚动、顶栏隐藏金额且详情保留未定价提示、长项目名不挤掉标题", async ({
 	page,
 }) => {
 	await page.setViewportSize({ width: 1600, height: 900 });
@@ -477,7 +482,8 @@ test("边界布局与展示：宽侧栏自动单列、12 月末列热力图不�
 	});
 	await openHarness(page);
 	const trigger = page.getByRole("button", { name: "今日进展，全部项目" });
-	await expect(trigger.locator('[data-summary-part="token-usage"]')).toContainText("$0.00 起");
+	await expect(trigger.locator('[data-summary-part="token-usage"]')).toContainText("tok");
+	await expect(trigger.locator('[data-summary-part="token-usage"]')).not.toContainText("$");
 	await trigger.click();
 	const region = page.getByRole("region", { name: "今日进展详情" });
 	const tokenUsage = region.getByRole("region", { name: "token 用量" });

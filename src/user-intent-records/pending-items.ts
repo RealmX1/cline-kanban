@@ -50,7 +50,7 @@ const closedRecordSchema = z.object({
 	basis: z.enum(PENDING_ITEM_CLOSURE_BASES),
 	note: z.string(),
 });
-const pendingItemRecordSchema = z.discriminatedUnion("recordType", [observedRecordSchema, closedRecordSchema]);
+export const pendingItemRecordSchema = z.discriminatedUnion("recordType", [observedRecordSchema, closedRecordSchema]);
 
 export type PendingItemObservation = Omit<z.infer<typeof observedRecordSchema>, "v" | "recordType" | "itemId">;
 

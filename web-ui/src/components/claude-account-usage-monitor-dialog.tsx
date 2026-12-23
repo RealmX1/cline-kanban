@@ -447,9 +447,9 @@ export function ClaudeAccountUsageMonitorDialog({
 	);
 
 	return (
-		<Dialog open={open} onOpenChange={onOpenChange} contentClassName="max-w-2xl">
+		<Dialog open={open} onOpenChange={onOpenChange} size="wide" expandable>
 			<DialogHeader title="本机 Claude 账号用量异常监测" icon={headerIcon} />
-			<DialogBody className="space-y-5 text-sm">
+			<DialogBody className="@container space-y-5 text-sm [overflow-wrap:anywhere]">
 				{/* Section 1: Overview & Controls */}
 				<section className="space-y-3 rounded-lg border border-border bg-surface-2 p-3.5">
 					<div className="flex flex-wrap items-center justify-between gap-2">
@@ -640,185 +640,191 @@ export function ClaudeAccountUsageMonitorDialog({
 					</div>
 				</section>
 
-				{/* Section 2: Anomalies */}
-				<section className="space-y-2.5">
-					<div className="flex items-center justify-between gap-2">
-						<h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-text-secondary">
-							{historyOnly ? "历史异常记录" : "异常增长告警"}
+				<div className="grid items-start gap-5 @4xl:grid-cols-2">
+					{/* Section 2: Anomalies */}
+					<section className="space-y-2.5">
+						<div className="flex items-center justify-between gap-2">
+							<h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-text-secondary">
+								{historyOnly ? "历史异常记录" : "异常增长告警"}
+								{showActiveAlert ? (
+									<span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-status-red px-1.5 py-0.5 text-[11px] font-semibold text-white">
+										{effectiveOpenAnomalyCount}
+									</span>
+								) : null}
+							</h3>
 							{showActiveAlert ? (
-								<span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-status-red px-1.5 py-0.5 text-[11px] font-semibold text-white">
-									{effectiveOpenAnomalyCount}
-								</span>
-							) : null}
-						</h3>
-						{showActiveAlert ? (
-							<Button
-								variant="ghost"
-								size="sm"
-								icon={<CheckCheck size={14} />}
-								onClick={() => void handleAcknowledgeAll()}
-							>
-								全部确认
-							</Button>
-						) : null}
-					</div>
-
-					{anomalies.length === 0 ? (
-						<p className="rounded-lg border border-border bg-surface-2 px-3 py-3 text-xs text-text-secondary">
-							暂无异常记录。本机无 Claude Code 执行活动时，周额度用量增长达到阈值或产生额外扣费会触发提醒。
-						</p>
-					) : (
-						<div className="space-y-2">
-							{anomalies.map((anomaly) => {
-								const isOpen = anomaly.status === "open";
-								return (
-									<div
-										key={anomaly.anomalyId}
-										data-testid={`claude-usage-anomaly-${anomaly.anomalyId}`}
-										className={cn(
-											"space-y-2 rounded-lg border p-3 text-xs",
-											isOpen && !historyOnly
-												? "border-status-red/60 bg-status-red/10"
-												: "border-border bg-surface-2 opacity-80",
-										)}
-									>
-										<div className="flex flex-wrap items-start justify-between gap-2">
-											<div className="space-y-0.5">
-												<div className="flex items-center gap-1.5 font-semibold text-text-primary">
-													{isOpen && !historyOnly ? (
-														<ShieldAlert size={14} className="text-status-red shrink-0" />
-													) : null}
-													<span>{anomaly.summaryText}</span>
-												</div>
-												<div className="text-[11px] text-text-secondary tabular-nums">
-													检测时间：{formatTime(anomaly.detectedAtEpochMs)}
-													{anomaly.previousSampledAtEpochMs
-														? ` · 对比时段：${formatTime(anomaly.previousSampledAtEpochMs)} → ${formatTime(anomaly.detectedAtEpochMs)}`
-														: ""}
-												</div>
-											</div>
-											{isOpen && !historyOnly ? (
-												<div className="flex items-center gap-1">
-													<Button
-														variant="default"
-														size="sm"
-														icon={<Check size={13} />}
-														onClick={() =>
-															void handleAcknowledgeAnomaly(anomaly.anomalyId, "acknowledged")
-														}
-													>
-														确认已阅
-													</Button>
-													<Button
-														variant="ghost"
-														size="sm"
-														onClick={() => void handleAcknowledgeAnomaly(anomaly.anomalyId, "dismissed")}
-													>
-														忽略
-													</Button>
-												</div>
-											) : (
-												<span className="rounded border border-border bg-surface-1 px-1.5 py-0.5 text-[11px] text-text-secondary">
-													{anomaly.status === "historical"
-														? "仅历史记录"
-														: isOpen
-															? "未确认"
-															: anomaly.status === "acknowledged"
-																? "已确认"
-																: "已忽略"}
-												</span>
-											)}
-										</div>
-
-										{anomaly.note ? (
-											<p className="text-[11px] text-text-secondary">备注：{anomaly.note}</p>
-										) : null}
-
-										{anomaly.breakdownDeltas.length > 0 ? (
-											<div className="flex flex-wrap items-center gap-1.5 text-[11px] text-text-secondary">
-												<span>渠道变化：</span>
-												{anomaly.breakdownDeltas.map((delta) => (
-													<span
-														key={delta.key}
-														className="rounded border border-border bg-surface-1 px-1.5 py-0.5 tabular-nums"
-													>
-														{delta.displayName} {delta.deltaPercentOfLimit >= 0 ? "+" : ""}
-														{delta.deltaPercentOfLimit.toFixed(1)}%
-													</span>
-												))}
-											</div>
-										) : null}
-
-										<div className="rounded border border-border/70 bg-surface-1/70 px-2.5 py-1.5 text-[11px] text-text-secondary tabular-nums">
-											本机活动核查（宽限 {Math.round(anomaly.localActivityEvidence.graceWindowMs / 60_000)}
-											m）： Kanban 活跃会话 {anomaly.localActivityEvidence.kanbanActiveClaudeSessions.length}{" "}
-											· 本地 JSONL 推理写入 {anomaly.localActivityEvidence.localTranscriptUsageFiles.length}{" "}
-											· 非探针活跃进程 {anomaly.localActivityEvidence.nonProbeActiveClaudeProcessCount} ·
-											纯空闲挂机进程 {anomaly.localActivityEvidence.nonProbeIdleClaudeProcessCount}
-										</div>
-									</div>
-								);
-							})}
-						</div>
-					)}
-				</section>
-
-				{/* Section 3: Sample Timeline */}
-				<section className="space-y-2">
-					<div className="flex items-center justify-between">
-						<h3 className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
-							近期采样历史（最近 {samples.length} 条）
-						</h3>
-						{isLoadingHistory ? <span className="text-xs text-text-tertiary">刷新中…</span> : null}
-					</div>
-					{samples.length === 0 ? (
-						<p className="rounded-lg border border-border bg-surface-2 px-3 py-3 text-xs text-text-secondary">
-							尚无采样记录。
-						</p>
-					) : (
-						<div className="max-h-56 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-surface-2">
-							{samples.map((sample) => (
-								<div
-									key={sample.sampleId}
-									className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs tabular-nums"
+								<Button
+									variant="ghost"
+									size="sm"
+									icon={<CheckCheck size={14} />}
+									onClick={() => void handleAcknowledgeAll()}
 								>
-									<div className="flex items-center gap-2">
-										<span className="text-text-secondary">{formatTime(sample.sampledAtEpochMs)}</span>
-										<span
+									全部确认
+								</Button>
+							) : null}
+						</div>
+
+						{anomalies.length === 0 ? (
+							<p className="rounded-lg border border-border bg-surface-2 px-3 py-3 text-xs text-text-secondary">
+								暂无异常记录。本机无 Claude Code 执行活动时，周额度用量增长达到阈值或产生额外扣费会触发提醒。
+							</p>
+						) : (
+							<div className="space-y-2">
+								{anomalies.map((anomaly) => {
+									const isOpen = anomaly.status === "open";
+									return (
+										<div
+											key={anomaly.anomalyId}
+											data-testid={`claude-usage-anomaly-${anomaly.anomalyId}`}
 											className={cn(
-												"rounded px-1.5 py-0.5 text-[11px] font-medium",
-												sample.classification === "unexplained_increase" &&
-													!historyOnly &&
-													openAnomaliesInList.some((item) => item.anomalyId === sample.anomalyId)
-													? "bg-status-red/15 text-status-red"
-													: sample.classification === "explained_local_activity" ||
-															sample.classification === "explained_peer_activity"
-														? "bg-accent/15 text-accent"
-														: "bg-surface-3 text-text-secondary",
+												"space-y-2 rounded-lg border p-3 text-xs",
+												isOpen && !historyOnly
+													? "border-status-red/60 bg-status-red/10"
+													: "border-border bg-surface-2 opacity-80",
 											)}
 										>
-											{CLASSIFICATION_LABEL_BY_CODE[sample.classification]}
-										</span>
-									</div>
-									<div className="flex items-center gap-3 text-text-secondary">
-										<span>
-											本周{" "}
-											<strong className="text-text-primary">
-												{formatPercentValue(
-													sample.reading.sevenDay?.utilizationPercent,
-													sample.reading.sevenDay?.isPrecise,
+											<div className="flex flex-wrap items-start justify-between gap-2">
+												<div className="space-y-0.5">
+													<div className="flex items-center gap-1.5 font-semibold text-text-primary">
+														{isOpen && !historyOnly ? (
+															<ShieldAlert size={14} className="text-status-red shrink-0" />
+														) : null}
+														<span>{anomaly.summaryText}</span>
+													</div>
+													<div className="text-[11px] text-text-secondary tabular-nums">
+														检测时间：{formatTime(anomaly.detectedAtEpochMs)}
+														{anomaly.previousSampledAtEpochMs
+															? ` · 对比时段：${formatTime(anomaly.previousSampledAtEpochMs)} → ${formatTime(anomaly.detectedAtEpochMs)}`
+															: ""}
+													</div>
+												</div>
+												{isOpen && !historyOnly ? (
+													<div className="flex items-center gap-1">
+														<Button
+															variant="default"
+															size="sm"
+															icon={<Check size={13} />}
+															onClick={() =>
+																void handleAcknowledgeAnomaly(anomaly.anomalyId, "acknowledged")
+															}
+														>
+															确认已阅
+														</Button>
+														<Button
+															variant="ghost"
+															size="sm"
+															onClick={() =>
+																void handleAcknowledgeAnomaly(anomaly.anomalyId, "dismissed")
+															}
+														>
+															忽略
+														</Button>
+													</div>
+												) : (
+													<span className="rounded border border-border bg-surface-1 px-1.5 py-0.5 text-[11px] text-text-secondary">
+														{anomaly.status === "historical"
+															? "仅历史记录"
+															: isOpen
+																? "未确认"
+																: anomaly.status === "acknowledged"
+																	? "已确认"
+																	: "已忽略"}
+													</span>
 												)}
-											</strong>
-										</span>
-										<span className="text-[11px] text-text-tertiary">
-											{sample.reading.source === "claude_json_cache" ? "cache" : "pty"}
-										</span>
-									</div>
-								</div>
-							))}
+											</div>
+
+											{anomaly.note ? (
+												<p className="text-[11px] text-text-secondary">备注：{anomaly.note}</p>
+											) : null}
+
+											{anomaly.breakdownDeltas.length > 0 ? (
+												<div className="flex flex-wrap items-center gap-1.5 text-[11px] text-text-secondary">
+													<span>渠道变化：</span>
+													{anomaly.breakdownDeltas.map((delta) => (
+														<span
+															key={delta.key}
+															className="rounded border border-border bg-surface-1 px-1.5 py-0.5 tabular-nums"
+														>
+															{delta.displayName} {delta.deltaPercentOfLimit >= 0 ? "+" : ""}
+															{delta.deltaPercentOfLimit.toFixed(1)}%
+														</span>
+													))}
+												</div>
+											) : null}
+
+											<div className="rounded border border-border/70 bg-surface-1/70 px-2.5 py-1.5 text-[11px] text-text-secondary tabular-nums">
+												本机活动核查（宽限{" "}
+												{Math.round(anomaly.localActivityEvidence.graceWindowMs / 60_000)}
+												m）： Kanban 活跃会话{" "}
+												{anomaly.localActivityEvidence.kanbanActiveClaudeSessions.length} · 本地 JSONL
+												推理写入 {anomaly.localActivityEvidence.localTranscriptUsageFiles.length} ·
+												非探针活跃进程 {anomaly.localActivityEvidence.nonProbeActiveClaudeProcessCount} ·
+												纯空闲挂机进程 {anomaly.localActivityEvidence.nonProbeIdleClaudeProcessCount}
+											</div>
+										</div>
+									);
+								})}
+							</div>
+						)}
+					</section>
+
+					{/* Section 3: Sample Timeline */}
+					<section className="space-y-2">
+						<div className="flex items-center justify-between">
+							<h3 className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
+								近期采样历史（最近 {samples.length} 条）
+							</h3>
+							{isLoadingHistory ? <span className="text-xs text-text-tertiary">刷新中…</span> : null}
 						</div>
-					)}
-				</section>
+						{samples.length === 0 ? (
+							<p className="rounded-lg border border-border bg-surface-2 px-3 py-3 text-xs text-text-secondary">
+								尚无采样记录。
+							</p>
+						) : (
+							<div className="max-h-[55dvh] divide-y divide-border overflow-y-auto rounded-lg border border-border bg-surface-2">
+								{samples.map((sample) => (
+									<div
+										key={sample.sampleId}
+										className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs tabular-nums"
+									>
+										<div className="flex items-center gap-2">
+											<span className="text-text-secondary">{formatTime(sample.sampledAtEpochMs)}</span>
+											<span
+												className={cn(
+													"rounded px-1.5 py-0.5 text-[11px] font-medium",
+													sample.classification === "unexplained_increase" &&
+														!historyOnly &&
+														openAnomaliesInList.some((item) => item.anomalyId === sample.anomalyId)
+														? "bg-status-red/15 text-status-red"
+														: sample.classification === "explained_local_activity" ||
+																sample.classification === "explained_peer_activity"
+															? "bg-accent/15 text-accent"
+															: "bg-surface-3 text-text-secondary",
+												)}
+											>
+												{CLASSIFICATION_LABEL_BY_CODE[sample.classification]}
+											</span>
+										</div>
+										<div className="flex items-center gap-3 text-text-secondary">
+											<span>
+												本周{" "}
+												<strong className="text-text-primary">
+													{formatPercentValue(
+														sample.reading.sevenDay?.utilizationPercent,
+														sample.reading.sevenDay?.isPrecise,
+													)}
+												</strong>
+											</span>
+											<span className="text-[11px] text-text-tertiary">
+												{sample.reading.source === "claude_json_cache" ? "cache" : "pty"}
+											</span>
+										</div>
+									</div>
+								))}
+							</div>
+						)}
+					</section>
+				</div>
 			</DialogBody>
 		</Dialog>
 	);

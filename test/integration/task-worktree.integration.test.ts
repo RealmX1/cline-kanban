@@ -116,7 +116,7 @@ async function withIsolatedGitTaskWorktreeTestHome<T>(
 }
 
 describe.sequential("task-worktree integration", () => {
-	it("Public-first 从固定远端创建，不带入本机分叉、脏文件，离线只认已核实的缓存", async () => {
+	it("Remote-first 从固定远端创建，不带入本机分叉、脏文件，离线只认已核实的缓存", async () => {
 		await withIsolatedGitTaskWorktreeTestHome(async ({ createRepository, gitFixture }) => {
 			vi.stubEnv("KANBAN_CROSS_DEVICE_AUTO_REFRESH_DISABLED", "0");
 			vi.stubEnv(
@@ -347,7 +347,7 @@ describe.sequential("task-worktree integration", () => {
 	});
 
 	it.each([false, true])(
-		"Public-first 旧卡本机集成的历史计数不能代替远端证明（恢复工作树 %s）",
+		"Remote-first 旧卡本机集成的历史计数不能代替远端证明（恢复工作树 %s）",
 		async (restore) => {
 			await withIsolatedGitTaskWorktreeTestHome(async ({ createRepository, gitFixture }) => {
 				const taskId = "prior-local";

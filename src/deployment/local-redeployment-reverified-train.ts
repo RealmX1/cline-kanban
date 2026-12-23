@@ -3,6 +3,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import {
+	type MainlineTrainStageName,
 	mainlineTrainStageNameSchema,
 	readMainlineTrainRunRecordDetailed,
 	resolveMainlineTestTrainRepoStateDirectory,
@@ -46,7 +47,13 @@ async function readOriginal(path: string) {
 
 // 旧提交的完整列车可能不会再推进水位。按实际运行记录关联收据，不能只看当前槽位。
 // 列车记录用 root 依赖指纹，root-tests 收据的 root + web 指纹另由共享收据库核验。
-async function completedTrainChecks(repositoryPath: string, commit: string, treeOid: string) {
+export async function completedTrainChecks(
+	repositoryPath: string,
+	commit: string,
+	treeOid: string,
+	suite: MainlineTrainStageName = "root-tests",
+	allowReusedReceipt = false,
+) {
 	const gitCommonDirectory = resolveGitCommonDirectory(repositoryPath);
 	const environment = computeValidationRuntimeEnvironment(repositoryPath, { dependencyScope: "root" });
 	const directory = join(resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory }), "runs");
@@ -98,21 +105,21 @@ async function completedTrainChecks(repositoryPath: string, commit: string, tree
 			)
 		)
 			continue;
-		const root = run.stages.find((entry) => entry.stage === "root-tests");
-		if (!root?.receiptPath || root.receiptPath !== run.receiptPaths["root-tests"]) continue;
-		const path = await realpath(root.receiptPath).catch(() => null);
+		const checked = run.stages.find((entry) => entry.stage === suite);
+		if (!checked?.receiptPath || checked.receiptPath !== run.receiptPaths[suite]) continue;
+		const path = await realpath(checked.receiptPath).catch(() => null);
 		if (!path) continue;
 		checks.push({
 			path,
 			runId: run.runId,
-			reused: root.status === "reused",
+			reused: checked.status === "reused",
 			concludedAt,
 		});
 	}
 	return ({ receiptPath, receipt }: VerifiedSharedValidationReceiptMatch) =>
-		receipt.commitSha === commit &&
 		checks.some(
 			(check) =>
+				(receipt.commitSha === commit || (allowReusedReceipt && check.reused)) &&
 				check.concludedAt > blockedThrough &&
 				check.path === receiptPath &&
 				check.concludedAt >= Date.parse(receipt.concludedAtIso) &&
@@ -123,6 +130,8 @@ async function completedTrainChecks(repositoryPath: string, commit: string, tree
 function recoveryBinding({ request }: FrozenLocalRedeploymentRequest) {
 	return JSON.stringify({
 		...request,
+		// 旧快验失败后新执行必须升级为完整前验，其他授权和环境仍须相同。
+		sourceValidationProfile: undefined,
 		executionId: undefined,
 		candidateSourceCommit: undefined,
 		previousDeploymentExecution: undefined,

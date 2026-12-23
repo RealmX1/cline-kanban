@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import * as fileSystemPromises from "node:fs/promises";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,9 +11,10 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeWorkspaceStateResponse,
 } from "../../src/core/api-contract";
+import { resolveCreationStartupSettings } from "../../src/core/creation-startup-settings";
 import { applySessionFacets } from "../../src/core/session-activity";
 import * as fileReadObservation from "../../src/diagnostics/daily-work-progress-collection-cost-recorder";
-import { lockedFileSystem } from "../../src/fs/locked-file-system";
+import { LockedFileSystem, lockedFileSystem } from "../../src/fs/locked-file-system";
 import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "../../src/server/persisted-task-session-facts-cache-for-unloaded-projects";
 import { createWorkspaceRegistry } from "../../src/server/workspace-registry";
 import { loadWorkspaceAgentConversationProgressObservedAtByTaskId } from "../../src/state/workspace-agent-conversation-progress-observed-at-reader";
@@ -37,6 +39,8 @@ import {
 	WORKSPACE_STATE_LEGACY_OBSERVATION_FILENAME,
 	WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME,
 } from "../../src/state/workspace-state-snapshot-storage";
+import { applyKanbanCliTaskBoardMutation } from "../../src/trpc/kanban-cli-task-board-mutation-api";
+import { persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart } from "../../src/trpc/web-ui-new-backlog-task-card-persistence-before-agent-session-start-api";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../utilities/task-mutation-intent-for-test-fixture";
@@ -44,6 +48,8 @@ import {
 	createSpawnedChildProcessRegistrySigkilledAfterEachTest,
 	waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+
+vi.mock("node:fs/promises", async (importOriginal) => ({ ...(await importOriginal<typeof fileSystemPromises>()) }));
 
 const childProcesses = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 let fixture: ReturnType<typeof createIsolatedGitTestWorkspaceFixture>;
@@ -137,6 +143,121 @@ afterEach(async () => {
 });
 
 describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
+	it("Web 建卡进入退避后，CLI 建卡、连续原生身份写入和快照补投不会插队或覆盖提交", async (context) => {
+		const isolated = await LockedFileSystem.forIsolatedTestDirectory(fixture.isolatedHomeDirectoryPath);
+		vi.spyOn(lockedFileSystem, "acquireLock").mockImplementation(isolated.acquireLock.bind(isolated));
+		vi.spyOn(lockedFileSystem, "withLocks").mockImplementation(isolated.withLocks.bind(isolated));
+		await saveInitialSnapshot();
+		const scope = { workspaceId, workspacePath: repositoryPath };
+		const broadcasts = { broadcastRuntimeWorkspaceStateUpdated: vi.fn(), broadcastRuntimeProjectsUpdated: vi.fn() };
+		const origin = { decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" } } as const;
+		const lock = getWorkspaceDirectoryLockRequest(workspaceId);
+		const release = await lockedFileSystem.acquireLock(lock);
+		const withLock = lockedFileSystem.withLock.bind(lockedFileSystem);
+		const order: string[] = [];
+		const writer = new AsyncLocalStorage<string>();
+		// 给每个请求一次长退避，使测试只依赖队列交接，不依赖磁盘速度。
+		vi.spyOn(lockedFileSystem, "withLock").mockImplementation(async (request, operation) => {
+			const name = writer.getStore();
+			if (!name || request.lockfilePath !== lock.lockfilePath) return withLock(request, operation);
+			return withLock({ ...request, retries: [60_000] }, async () => {
+				order.push(name);
+				return operation();
+			});
+		});
+		const timers = vi.spyOn(globalThis, "setTimeout");
+		const pending: Promise<unknown>[] = [];
+		try {
+			pending.push(
+				writer.run("web", () =>
+					persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart(
+						broadcasts,
+						scope,
+						{
+							newBacklogTaskCardsCreatedFromWebUi: [
+								{
+									id: "web01",
+									title: "手动",
+									prompt: "手动",
+									createdAt: 2,
+									updatedAt: 2,
+									baseRef: "main",
+									startInPlanMode: true,
+								},
+							],
+							boardMutationInitiatorOfNewBacklogTaskCards: "web_ui_user_gesture",
+						},
+						{ ...origin, webUiPageLoadRequestOriginNonceVerificationStatus: "verified" },
+					),
+				),
+			);
+			const waitForQueue = (count: number) =>
+				waitForConditionWithinLoadSensitiveTwoTierDeadline(
+					context,
+					{
+						waitedForDescription: `等待${count} 个写入进入锁队列`,
+						softDeadlineMsExpectedOnUncontendedHost: 5_000,
+						hardDeadlineMsOnlyExplainedByRealHangOrRegression: 20_000,
+					},
+					() => timers.mock.calls.filter(([, ms]) => ms === 60_000).length === count,
+				);
+			await waitForQueue(1);
+			pending.push(
+				writer.run("cli", () =>
+					applyKanbanCliTaskBoardMutation(
+						broadcasts,
+						scope,
+						{
+							kanbanCliTaskBoardMutationKind: "create_backlog_task_card",
+							backlogTaskCardFieldValuesResolvedByKanbanCli: {
+								title: "自动",
+								prompt: "自动",
+								startInPlanMode: false,
+								baseRef: "main",
+								taskAgentPermissionMode: "ask_for_every_tool_use",
+								workspaceDefaultAgentIdForNewTasks: "claude",
+								ompAgentSessionTransportForNewTasks: "pty_terminal",
+								resolvedStartupSettings: resolveCreationStartupSettings({
+									agentId: "claude",
+									startInPlanMode: false,
+									taskAgentPermissionMode: "ask_for_every_tool_use",
+								}),
+							},
+						},
+						origin,
+					),
+				),
+			);
+			for (let observedAt = 11; observedAt <= 16; observedAt++) {
+				pending.push(
+					writer.run("identity", () =>
+						persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(workspaceId, "task-1", () =>
+							session(observedAt),
+						),
+					),
+				);
+				pending.push(writer.run("projection", recover));
+			}
+			await waitForQueue(pending.length);
+		} finally {
+			timers.mockRestore();
+			await release();
+			await Promise.all(pending);
+		}
+		expect(order[0]).toBe("web");
+		expect(order).toHaveLength(14);
+		const state = await loadPersistedWorkspaceStateById(workspaceId);
+		const cards = state.board.columns.find((column) => column.id === "backlog")?.cards;
+		expect(cards).toHaveLength(2);
+		expect(cards).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: "web01", startInPlanMode: true }),
+				expect.objectContaining({ title: "自动", taskAgentPermissionMode: "ask_for_every_tool_use" }),
+			]),
+		);
+		expect(state.sessions["task-1"]?.agentNativeConversationSessionIdentity?.observedAt).toBe(16);
+	});
+
 	it("启动提示词交付证据只更新同代摘要并保留其它已持久化的字段", async () => {
 		const initial = await saveInitialSnapshot();
 		const pendingSnapshot: SessionSystemPromptSnapshot = {
@@ -765,8 +886,10 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 		});
 	});
 
-	it("重试预算耗尽后不重复写入，文件系统条件恢复后自动接续", async (context) => {
+	it("重试预算耗尽后不重复写入，文件系统条件恢复后自动接续", async () => {
 		await saveInitialSnapshot();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+		const conditionObservation = vi.spyOn(globalThis, "setInterval");
 		let projectionMaySucceed = false;
 		let projectionWriteAttempts = 0;
 		const writeText = lockedFileSystem.writeTextFileAtomic.bind(lockedFileSystem);
@@ -782,36 +905,35 @@ describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
 			value: null,
 		}));
 		await mutateWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, mutation);
-		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-			context,
-			{
-				waitedForDescription: "三次有界投影重试耗尽",
-				softDeadlineMsExpectedOnUncontendedHost: 25_000,
-				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 45_000,
+		// 每次重试都要先完成真实的持锁读写，等到观察器注册才算预算耗尽。
+		await vi.waitFor(
+			async () => {
+				await vi.advanceTimersByTimeAsync(1_000);
+				expect(conditionObservation).toHaveBeenCalledWith(expect.any(Function), 15_000);
 			},
-			() => projectionWriteAttempts === 4,
+			{ timeout: 10_000, interval: 5 },
 		);
-		// 跨过一次条件观察窗口：没有新证据时只能观察，不能再次写入。
-		await new Promise((resolve) => setTimeout(resolve, 16_000));
+		expect(projectionWriteAttempts).toBe(4);
+		// 等本轮真实文件指纹读取结束，再跨过首次重试延迟，无变化时不应重新取锁写入。
+		const observation = vi.spyOn(fileSystemPromises, "stat");
+		const recoveryLock = vi.spyOn(lockedFileSystem, "withLock");
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(observation).toHaveBeenCalledWith(directoryPath, { bigint: true });
+		await Promise.allSettled(observation.mock.results.map(({ value }) => value));
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(recoveryLock).not.toHaveBeenCalled();
 		expect(projectionWriteAttempts).toBe(4);
 		projectionMaySucceed = true;
 		await chmod(directoryPath, 0o700);
-		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-			context,
-			{
-				waitedForDescription: "权限条件变化后自动完成日志投影",
-				softDeadlineMsExpectedOnUncontendedHost: 20_000,
-				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 40_000,
-			},
+		await vi.advanceTimersByTimeAsync(15_000);
+		await vi.waitFor(
 			async () => {
-				try {
-					await stat(join(directoryPath, "workspace-state-snapshot-commit.json"));
-					return false;
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-					throw error;
-				}
+				await vi.advanceTimersByTimeAsync(1_000);
+				await expect(stat(join(directoryPath, WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME))).rejects.toMatchObject({
+					code: "ENOENT",
+				});
 			},
+			{ timeout: 10_000, interval: 5 },
 		);
 		expect(projectionWriteAttempts).toBe(5);
 		expect(mutation).toHaveBeenCalledTimes(1);

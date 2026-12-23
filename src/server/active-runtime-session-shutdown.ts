@@ -2,6 +2,7 @@ import type { AcpTaskSessionService } from "../acp-client-session/acp-task-sessi
 import type { AuthorizedUnretainableHandoverSession, RuntimeTaskSessionSummary } from "../core/api-contract";
 import type { HostedAgentSessionDispositionForRuntimeShutdown } from "../core/runtime-shutdown-trigger";
 import { nonPtySessionWouldEndWhenRuntimeExits } from "../core/session-activity";
+import { ANTIGRAVITY_FORK_PROMPT_MISSING_HINT } from "../state/antigravity-pending-fork-prompt";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 
 export interface ActiveTerminalAndAcpRuntimeSessionShutdownDependencies {
@@ -110,6 +111,19 @@ export async function stopActiveTerminalAndAcpRuntimeSessionsForWorkspace(
 		for (const summary of dependencies.terminalManager?.markInterruptedAndStopAll() ?? []) {
 			stoppedRuntimeSessionSummariesByTaskId.set(summary.taskId, summary);
 		}
+	}
+	// 进程内 PTY 关停时才发现首发保存失败。保留停机前的回合信息，仅补上原文丢失的提示。
+	for (const stopped of stoppedRuntimeSessionSummariesByTaskId.values()) {
+		const before = runtimeSessionSummariesForSafePersistenceByTaskId.get(stopped.taskId);
+		if (
+			before?.agentId === "antigravity" &&
+			stopped.warningMessage === ANTIGRAVITY_FORK_PROMPT_MISSING_HINT &&
+			before.runtimeSessionIncarnationId === stopped.runtimeSessionIncarnationId
+		)
+			runtimeSessionSummariesForSafePersistenceByTaskId.set(stopped.taskId, {
+				...before,
+				warningMessage: stopped.warningMessage,
+			});
 	}
 	await dependencies.terminalManager?.flushAutomaticFailureContinuationPersistence?.();
 

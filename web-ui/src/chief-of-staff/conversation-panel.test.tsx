@@ -1,0 +1,932 @@
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { BrowserAccessLost, ConversationPanel, StaleReference } from "./conversation-panel";
+
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+let stream: TestEvents;
+class TestEvents {
+	static CLOSED = 2;
+	readyState = 1;
+	onmessage = () => {};
+	onerror = () => {};
+	close = vi.fn();
+	constructor() {
+		stream = this;
+	}
+}
+beforeEach(() => {
+	vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+	vi.stubGlobal("EventSource", TestEvents);
+	vi.stubGlobal(
+		"fetch",
+		vi.fn(async () => ({
+			ok: true,
+			json: async () => ({
+				messages: [],
+				writable: true,
+				cursor: 0,
+				inputStatus: "not_found",
+				opening: { decisions: [], gaps: [], asOf: "2026-01-01T00:00:00Z" },
+			}),
+		})),
+	);
+	container = document.createElement("div");
+	document.body.append(container);
+	root = createRoot(container);
+});
+afterEach(() => {
+	act(() => root.unmount());
+	container.remove();
+	sessionStorage.clear();
+	localStorage.clear();
+	vi.unstubAllGlobals();
+});
+
+it("断线后的草稿先查原输入号，确认未找到时只恢复编辑", async () => {
+	sessionStorage.setItem("chief-preview-pending", "input");
+	sessionStorage.setItem("chief-preview-draft", "保留的文字");
+	await act(async () => root.render(<ConversationPanel />));
+	await act(async () => stream.onmessage());
+	expect(container.querySelector("textarea")?.readOnly).toBe(true);
+	const restore = [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("恢复编辑"));
+	expect(restore).toBeTruthy();
+	act(() => restore?.click());
+	expect(container.querySelector("textarea")?.value).toBe("保留的文字");
+	expect(container.querySelector("textarea")?.readOnly).toBe(false);
+	expect(JSON.stringify(vi.mocked(fetch).mock.calls)).not.toContain('"send"');
+});
+it("过期事件连接给出重新进入的办法", async () => {
+	await act(async () => root.render(<ConversationPanel />));
+	act(() => {
+		stream.readyState = 2;
+		stream.onerror();
+	});
+	expect(container.textContent).toContain("刷新页面重新连接");
+});
+
+async function mountChat() {
+	await act(async () => root.render(<ConversationPanel />));
+	await act(async () => stream.onmessage());
+	const field = container.querySelector("textarea");
+	if (!field) throw new Error("对话输入框缺失");
+	return field;
+}
+function enter(field: HTMLTextAreaElement, text: string, inputType = "insertText") {
+	act(() => {
+		Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(field, text);
+		field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType }));
+	});
+}
+async function submitted() {
+	await act(async () => {
+		container.querySelector("form")?.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+	});
+	const calls = vi
+		.mocked(fetch)
+		.mock.calls.flatMap(([, init]) => (typeof init?.body === "string" ? [JSON.parse(init.body)] : []));
+	return calls.filter((c) => c.action === "send").at(-1)?.input;
+}
+const clean = { edits: 1, pasted: false, dropped: false, programmatic: false };
+it.each(["insertText", "insertCompositionText", "insertFromDictation"])("%s 不记粘贴或填入", async (inputType) => {
+	const field = await mountChat();
+	if (inputType === "insertCompositionText")
+		act(() => {
+			field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+		});
+	enter(field, "一个测试", inputType);
+	expect((await submitted()).draftHistory).toEqual(clean);
+});
+it("粘贴、拖放与程序填入可累计，重开和继续打字都不洗掉来源", async () => {
+	let field = await mountChat();
+	act(() => {
+		[...container.querySelectorAll("button")].find((b) => b.textContent?.includes("上次周报"))?.click();
+	});
+	expect(field.value).not.toBe("");
+	act(() => {
+		field.dispatchEvent(
+			Object.assign(new Event("paste", { bubbles: true }), { clipboardData: { getData: () => "试贴" } }),
+		);
+	});
+	enter(field, "试贴");
+	act(() => {
+		field.dispatchEvent(
+			Object.assign(new Event("drop", { bubbles: true }), { dataTransfer: { getData: () => "拖入" } }),
+		);
+	});
+	enter(field, "拖入并修改");
+	act(() => root.unmount());
+	root = createRoot(container);
+	field = await mountChat();
+	expect(field.value).toBe("拖入并修改");
+	enter(field, "拖入并修改。");
+	expect((await submitted()).draftHistory).toEqual({ edits: 4, pasted: true, dropped: true, programmatic: true });
+});
+it.each(["insertFromPaste", "insertFromDrop"])("只有原生 %s 事件也可识别，清空后新稿重新记录", async (type) => {
+	const field = await mountChat();
+	enter(field, "模拟片段", type);
+	const saved = JSON.parse(sessionStorage.getItem("chief-preview-draft-v2") ?? "{}");
+	expect(saved.history[type === "insertFromPaste" ? "pasted" : "dropped"]).toBe(true);
+	enter(field, "", "deleteContentBackward");
+	enter(field, "重新键入");
+	expect((await submitted()).draftHistory).toEqual(clean);
+});
+it("旧草稿没有撰写记录，追加打字不补造证据", async () => {
+	sessionStorage.setItem("chief-preview-draft", "旧文字");
+	const field = await mountChat();
+	enter(field, "旧文字补充");
+	expect(await submitted()).not.toHaveProperty("draftHistory");
+});
+
+it.each(["", "insertFromYank", "insertReplacementText", "unexpected"])(
+	"缺少可识别键入类型 %s 不会产生干净证据",
+	async (type) => {
+		const field = await mountChat();
+		enter(field, "外部填入", type);
+		const { draftHistory, inputEvidence } = await submitted();
+		expect(inputEvidence).not.toBe("typed");
+		if (type === "insertFromYank") expect(draftHistory.pasted).toBe(true);
+		else {
+			expect(inputEvidence).toBe("unknown");
+			expect(draftHistory).toBeUndefined();
+		}
+	},
+);
+it.each(["historyUndo", "historyRedo"])("清空重写后 %s 不凭当前撰写历史为跨稿内容作证", async (type) => {
+	const field = await mountChat();
+	enter(field, "最初的粘贴", "insertFromPaste");
+	enter(field, "", "deleteContentBackward");
+	enter(field, "写");
+	enter(field, "最初的粘贴", type);
+	expect(await submitted()).not.toHaveProperty("draftHistory");
+});
+it("没有文本落入的粘贴和拖放不改变键入证据", async () => {
+	const field = await mountChat();
+	for (const kind of ["paste", "drop"])
+		act(() => {
+			field.dispatchEvent(new Event(kind, { bubbles: true }));
+		});
+	enter(field, "手打");
+	expect((await submitted()).draftHistory).toEqual(clean);
+});
+it("同一批输入不丢掉来源，重开时还原来源提示并忽略未来附加字段", async () => {
+	let field = await mountChat();
+	act(() => {
+		enter(field, "粘贴", "insertFromPaste");
+		enter(field, "粘贴后补充");
+	});
+	const key = "chief-preview-draft-v2";
+	const saved = JSON.parse(sessionStorage.getItem(key) ?? "{}");
+	saved.history.extra = true;
+	sessionStorage.setItem(key, JSON.stringify(saved));
+	act(() => root.unmount());
+	root = createRoot(container);
+	field = await mountChat();
+	expect(field.value).toBe("粘贴后补充");
+	const data = await submitted();
+	expect(data.inputEvidence).toBe("mixed");
+	expect(data.draftHistory).toEqual({ ...clean, pasted: true, edits: 2 });
+});
+it.each(["chief-preview-draft", "chief-preview-draft-v2"])("重开后按输入号确认已发送，清理 %s", async (key) => {
+	localStorage.setItem(key, key.endsWith("v2") ? JSON.stringify({ text: "已发", history: clean }) : "已发");
+	sessionStorage.setItem("chief-preview-pending", "example");
+	vi.mocked(fetch).mockResolvedValueOnce(
+		new Response(
+			JSON.stringify({
+				messages: [{ inputId: "example", text: "已发", recordedAt: 1, reply: "ok" }],
+				cursor: 0,
+				opening: { decisions: [], gaps: [] },
+			}),
+		),
+	);
+	const field = await mountChat();
+	expect(field.value).toBe("");
+	expect(localStorage.getItem(key)).toBeNull();
+	expect(sessionStorage.getItem("chief-preview-pending")).toBeNull();
+});
+
+it("组字中来源不明不算键入，失焦和清空后不残留组字标志", async () => {
+	const field = await mountChat();
+	act(() => {
+		field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+	});
+	enter(field, "来源未知", "");
+	expect((await submitted()).inputEvidence).toBe("unknown");
+	act(() => {
+		field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+		field.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+	});
+	enter(field, "明确键入");
+	expect((await submitted()).inputEvidence).toBe("typed");
+});
+it("拖入只含链接的文本仍记录拖放", async () => {
+	const field = await mountChat();
+	act(() => {
+		field.dispatchEvent(
+			Object.assign(new Event("drop", { bubbles: true }), {
+				dataTransfer: { getData: (type: string) => (type === "text/uri-list" ? "https://example.invalid" : "") },
+			}),
+		);
+	});
+	enter(field, "https://example.invalid");
+	expect((await submitted()).draftHistory.dropped).toBe(true);
+});
+it("未发生插入的文字粘贴在下一次手动编辑前失效", async () => {
+	const field = await mountChat();
+	vi.useFakeTimers();
+	try {
+		act(() => {
+			field.dispatchEvent(
+				Object.assign(new Event("paste", { bubbles: true }), { clipboardData: { getData: () => "取消的粘贴" } }),
+			);
+			vi.advanceTimersByTime(1);
+		});
+	} finally {
+		vi.useRealTimers();
+	}
+	enter(field, "手打");
+	expect((await submitted()).draftHistory).toEqual(clean);
+});
+it("确认当前页旧草稿时不清除其他页面的不同草稿", async () => {
+	sessionStorage.setItem("chief-preview-draft", "此页");
+	sessionStorage.setItem("chief-preview-pending", "prior");
+	localStorage.setItem("chief-preview-draft", "另页");
+	vi.mocked(fetch).mockResolvedValueOnce(
+		new Response(
+			JSON.stringify({
+				messages: [{ inputId: "prior", text: "此页", recordedAt: 1, reply: "ok" }],
+				cursor: 0,
+				opening: { decisions: [], gaps: [] },
+			}),
+		),
+	);
+	const field = await mountChat();
+	expect(field.value).toBe("");
+	expect(localStorage.getItem("chief-preview-draft")).toBe("另页");
+});
+
+it("进入已转卡的修订页不会自行提交新版，未确认目标逐台显示", async () => {
+	const show = HTMLDialogElement.prototype.showModal;
+	HTMLDialogElement.prototype.showModal = vi.fn();
+	try {
+		const snapshot = {
+			messages: [
+				{
+					inputId: "one",
+					inputStatus: "completed",
+					recordedAt: 1,
+					text: "合成题面",
+					reply: "完成",
+					topic: { id: "one", label: "讨论" },
+					handoff: {
+						phase: "ready",
+						revision: 1,
+						cardId: "example",
+						brief: {
+							title: "样例",
+							goal: "合成题面",
+							observations: "无",
+							decisions: "无",
+							pending: "无",
+							rejected: "无",
+							acceptance: "完成",
+						},
+					},
+				},
+			],
+			writable: true,
+			cursor: 0,
+			opening: { decisions: [], gaps: [], asOf: "2026-01-01T00:00:00Z" },
+			hosting: {
+				host: "本机",
+				targets: [
+					{ board: "本地看板", ready: true },
+					{ board: "备用看板", ready: false },
+				],
+			},
+		};
+		vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify(snapshot)));
+		await mountChat();
+		expect(container.textContent).toContain("备用看板未确认");
+		const click = async (label: string) => {
+			const button = [...container.querySelectorAll("button")].find((b) => b.textContent === label);
+			if (!button) throw new Error(label);
+			await act(async () => button.click());
+		};
+		await click("未启动 · example");
+		await click("修订未启动卡");
+		expect(container.querySelector('input[name="goal"]')).toBeTruthy();
+		expect(JSON.stringify(vi.mocked(fetch).mock.calls)).not.toContain('"transfer"');
+	} finally {
+		HTMLDialogElement.prototype.showModal = show;
+	}
+});
+
+it("嵌入未启用时不打开预览连接，草稿与独立页隔离", async () => {
+	sessionStorage.setItem("chief-preview-draft", "其他输入");
+	const transport = { snapshot: async () => null, wait: vi.fn(), send: vi.fn(), stop: vi.fn() };
+	await act(async () => root.render(<ConversationPanel embedded={transport} />));
+	expect(container.textContent).toContain("对话尚未接入");
+	expect(container.querySelector("textarea")?.value).toBe("");
+	expect(fetch).not.toHaveBeenCalled();
+	expect(transport.wait).not.toHaveBeenCalled();
+});
+
+it("试用状态变化时从未启动恢复连接，卸载后不再拉取", async () => {
+	vi.useFakeTimers();
+	try {
+		let active = false;
+		const snapshot = vi.fn(async () =>
+			active
+				? {
+						cursor: 1,
+						generation: "ready",
+						writable: true,
+						inputStatus: "not_found" as const,
+						opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+						gaps: [],
+						asOf: "now",
+						messages: [],
+					}
+				: null,
+		);
+		const wait = vi.fn(() => new Promise<string>(() => {}));
+		await act(async () =>
+			root.render(<ConversationPanel embedded={{ snapshot, wait, send: vi.fn(), stop: vi.fn() }} />),
+		);
+		expect(container.textContent).toContain("对话尚未接入");
+		const wake = () =>
+			act(async () => {
+				window.dispatchEvent(new Event("chief-trial-changed"));
+				await vi.advanceTimersByTimeAsync(1);
+			});
+		active = true;
+		await wake();
+		expect(container.textContent).toContain("已连接");
+		expect(wait).toHaveBeenCalledOnce();
+		await act(async () => root.render(null));
+		await wake();
+		expect(snapshot).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("切换详情不换所见引用，发送回执丢失只查原号；定位回原消息", async () => {
+	const reference = { itemRef: { itemId: "sample", occurrenceId: "once", revision: "one" } };
+	const current = { conflictRef: { conflictId: "color", revision: "two", partId: "quote" } };
+	const base = {
+		cursor: 0,
+		generation: "now",
+		messages: [],
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		writable: true,
+		inputStatus: "not_found" as const,
+	};
+	let inputId = "";
+	const transport = {
+		snapshot: vi.fn(async () =>
+			inputId
+				? {
+						...base,
+						cursor: 1,
+						messages: [
+							{
+								...reference,
+								inputId,
+								text: "附件",
+								recordedAt: 1,
+								composed: false,
+								inputStatus: "completed" as const,
+							},
+						],
+					}
+				: base,
+		),
+		wait: vi.fn(() => new Promise<string>(() => {})),
+		send: vi.fn(async (input: { inputId: string }) => {
+			inputId = input.inputId;
+			throw new Error("丢失回执");
+		}),
+		stop: vi.fn(),
+	};
+	const renderReference = vi.fn(() => <span>查看附件</span>);
+	const render = (subject: typeof reference | typeof current, restoreInputId?: string) =>
+		act(async () =>
+			root.render(
+				<ConversationPanel
+					embedded={transport}
+					subject={subject}
+					renderReference={renderReference}
+					restoreInputId={restoreInputId}
+				/>,
+			),
+		);
+	await render(reference);
+	const link = [...container.querySelectorAll("button")].find((b) => b.textContent === "引用当前事项");
+	expect(link).toBeTruthy();
+	act(() => link?.click());
+	const box = container.querySelector("textarea");
+	if (!box) throw new Error("缺输入框");
+	enter(box, "附件");
+	await render(current);
+	expect(container.textContent).toContain("仍引用先前事项");
+	await act(async () => {
+		container.querySelector("form")?.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+	});
+	expect(transport.send).toHaveBeenCalledTimes(1);
+	expect(transport.send).toHaveBeenCalledWith(expect.objectContaining(reference));
+	expect(transport.snapshot).toHaveBeenCalledWith(inputId);
+	expect(renderReference).toHaveBeenCalledWith(expect.objectContaining({ ...reference, inputId }));
+	expect(box.value).toBe("");
+	expect(sessionStorage.getItem("chief-embedded-pending")).toBeNull();
+	const article = container.querySelector("article");
+	if (!article) throw new Error("缺引用消息");
+	article.scrollIntoView = vi.fn();
+	await render(current, inputId);
+	expect(document.activeElement).toBe(article);
+	expect(fetch).not.toHaveBeenCalled();
+});
+
+it("组字确认的回车不触发发送，结束后回车只发一次", async () => {
+	const field = await mountChat();
+	const key = () =>
+		field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+	act(() => {
+		field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+	});
+	enter(field, "合成输入", "insertCompositionText");
+	const sends = () =>
+		vi
+			.mocked(fetch)
+			.mock.calls.filter(
+				([, options]) => typeof options?.body === "string" && JSON.parse(options.body).action === "send",
+			);
+	await act(async () => {
+		key();
+	});
+	expect(sends()).toHaveLength(0);
+	await act(async () => {
+		field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+		key();
+	});
+	expect(sends()).toHaveLength(0);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	await act(async () => {
+		key();
+	});
+	expect(sends()).toHaveLength(1);
+});
+
+it("嵌入长请求原号续等，失效才读快照，撤权清空私有视图，退出取消等待", async () => {
+	const base = {
+		cursor: 1,
+		generation: "a",
+		messages: [
+			{ inputId: "sample", text: "已显示的文字", inputStatus: "completed" as const, recordedAt: 1, composed: false },
+		],
+		opening: { decisions: [], gaps: [], shortTerm: "", longTerm: "", asOf: "now" },
+		inputStatus: "not_found" as const,
+		writable: false,
+		asOf: "now",
+		gaps: ["存储暂停写入"],
+	};
+	let wake: (tag: string) => void = () => {};
+	let count = 0;
+	const snapshot = vi.fn(async () => {
+		if (count) throw new BrowserAccessLost();
+		return base;
+	});
+	const wait = vi.fn(async (tag: string, _signal: AbortSignal) => {
+		if (!count++) {
+			return tag;
+		}
+		return new Promise<string>((resolve) => {
+			wake = resolve;
+		});
+	});
+	vi.useFakeTimers();
+	try {
+		await act(async () =>
+			root.render(<ConversationPanel embedded={{ snapshot, wait, send: vi.fn(), stop: vi.fn() }} />),
+		);
+		expect(container.textContent).toContain("存储暂停写入");
+		expect(container.textContent).toContain("已显示的文字");
+		expect(wait).toHaveBeenCalledTimes(2);
+		expect(snapshot).toHaveBeenCalledTimes(1);
+		await act(async () => {
+			wake("b");
+			await vi.advanceTimersByTimeAsync(1);
+		});
+		expect(snapshot).toHaveBeenCalledTimes(2);
+		expect(container.textContent).not.toContain("已显示的文字");
+		expect(container.textContent).toContain("会话已失效");
+		await act(async () => root.render(null));
+		expect(wait.mock.calls[1]?.[1].aborted).toBe(true);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+it("过期引用不能偷换，解除旧版后正文保留", async () => {
+	const base = {
+		cursor: 0,
+		generation: "a",
+		messages: [],
+		opening: { decisions: [], gaps: [], shortTerm: "", longTerm: "", asOf: "now" },
+		inputStatus: "not_found" as const,
+		writable: true,
+		asOf: "now",
+		gaps: [],
+	};
+	const transport = {
+		snapshot: async () => base,
+		wait: () => new Promise<string>(() => {}),
+		send: async () => {
+			throw new StaleReference("引用已失效");
+		},
+		stop: vi.fn(),
+	};
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={transport}
+				subject={{ conflictRef: { conflictId: "format", revision: "one", partId: "quote" } }}
+			/>,
+		),
+	);
+	act(() => [...container.querySelectorAll("button")].find((el) => el.textContent === "引用当前矛盾")?.click());
+	const field = container.querySelector("textarea");
+	if (!field) throw new Error("没有输入框");
+	enter(field, "这份草稿不能丢");
+	await act(async () => {
+		container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+	});
+	expect(container.textContent).toContain("引用已失效");
+	expect(sessionStorage.getItem("chief-embedded-subject")).toBeNull();
+	expect(field.value).toBe("这份草稿不能丢");
+	expect(field.readOnly).toBe(false);
+});
+
+it("卸载时中止仍在等待的对话长请求", async () => {
+	const wait = vi.fn((_tag: string, _signal: AbortSignal) => new Promise<string>(() => {}));
+	const snapshot = async () => ({
+		cursor: 0,
+		generation: "first",
+		messages: [],
+		opening: { decisions: [], gaps: [], shortTerm: "", longTerm: "", asOf: "now" },
+		inputStatus: "not_found" as const,
+		writable: true,
+		asOf: "now",
+		gaps: [],
+	});
+	await act(async () =>
+		root.render(<ConversationPanel embedded={{ snapshot, wait, send: vi.fn(), stop: vi.fn() }} />),
+	);
+	const signal = wait.mock.calls[0]?.[1];
+	expect(signal?.aborted).toBe(false);
+	await act(async () => root.render(null));
+	expect(signal?.aborted).toBe(true);
+});
+
+it("返回原消息只定位一次，保留恢复号也跟随新消息，主动上滚后保持阅读位置", async () => {
+	vi.useFakeTimers();
+	try {
+		const entry = (inputId: string) => ({
+			inputId,
+			text: inputId,
+			itemRef: inputId === "first" ? { itemId: "item", revision: "a", occurrenceId: "one" } : undefined,
+			recordedAt: 1,
+			composed: false,
+			inputStatus: "completed" as const,
+		});
+		const messages = [entry("first"), entry("second")];
+		let cursor = 2;
+		let wake: (generation: string) => void = () => {};
+		const transport = {
+			snapshot: async () => ({
+				cursor,
+				generation: String(cursor),
+				messages: [...messages],
+				opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+				gaps: [],
+				asOf: "now",
+				writable: true,
+				inputStatus: "not_found" as const,
+			}),
+			wait: () =>
+				new Promise<string>((resolve) => {
+					wake = resolve;
+				}),
+			send: vi.fn(),
+			stop: vi.fn(),
+		};
+		const render = (restoreInputId?: string) =>
+			act(async () => {
+				root.render(
+					<ConversationPanel
+						embedded={transport}
+						restoreInputId={restoreInputId}
+						renderReference={() => <input aria-label="简版回答" />}
+					/>,
+				);
+			});
+		const update = async (id?: string) => {
+			if (id) messages.push(entry(id));
+			await act(async () => {
+				wake(String(++cursor));
+				await vi.advanceTimersByTimeAsync(1);
+			});
+		};
+		await render();
+		const first = container.querySelector<HTMLElement>('article[data-input="first"]');
+		const list = first?.closest<HTMLElement>(".overflow-y-auto");
+		if (!first || !list) throw new Error("未找到消息列表");
+		let height = 1200;
+		let top = 0;
+		Object.defineProperties(list, {
+			scrollHeight: { get: () => height },
+			clientHeight: { value: 300 },
+			scrollTop: {
+				get: () => top,
+				set: (value: number) => {
+					top = Math.max(0, Math.min(value, height - 300));
+				},
+			},
+		});
+		first.scrollIntoView = vi.fn(() => {
+			list.scrollTop = 75;
+		});
+		await render("first");
+		act(() => {
+			list.dispatchEvent(new Event("scroll"));
+		});
+		expect(list.scrollTop).toBe(75);
+		expect(document.activeElement).toBe(first);
+		// 异步简版撑高，浏览器的滚动锚定不等于用户主动翻阅。
+		height += 49;
+		list.scrollTop = 123.5;
+		act(() => {
+			list.dispatchEvent(new Event("scroll"));
+		});
+		await update();
+		expect(list.scrollTop).toBe(123.5);
+		await update("third");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+		expect(first.scrollIntoView).toHaveBeenCalledTimes(1);
+		list.scrollTop = 130;
+		act(() => {
+			list.dispatchEvent(new Event("scroll"));
+		});
+		await update("fourth");
+		expect(list.scrollTop).toBe(130);
+		await render();
+		await render("first");
+		await render();
+		expect(list.scrollTop).toBe(75);
+		await update("fifth");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+		expect(first.scrollIntoView).toHaveBeenCalledTimes(2);
+		// 目标已可见，无滚动事件时仍能恢复跟随。
+		first.scrollIntoView = vi.fn();
+		list.scrollTop = 80;
+		await render("first");
+		const answer = first.querySelector("input");
+		if (!answer) throw new Error("缺少简版表单");
+		act(() => {
+			answer.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+			answer.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+			list.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaX: 30 }));
+		});
+		await update("sixth");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+		// 如果返回后立即主动上滚，不必等下一条消息才能暂停跟随。
+		await render();
+		await render("first");
+		act(() => {
+			// 不要求滚动条拖动事先派发按键、滚轮或指针事件。
+			list.scrollTop = 57;
+			list.dispatchEvent(new Event("scroll"));
+		});
+		await update("seventh");
+		expect(list.scrollTop).toBe(57);
+		await render();
+		list.scrollTop = list.scrollHeight - list.clientHeight;
+		await render("first");
+		act(() => {
+			list.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: 10 }));
+		});
+		height += 100;
+		await update("eighth");
+		expect(list.scrollTop).toBe(list.scrollHeight - list.clientHeight);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it("抽屉隐藏时接收的新引用在重新可见和简版加载后跟到底，手动上滚后不抢位置", async () => {
+	const observed = new Set<Element>();
+	const listeners = new Set<() => void>();
+	vi.stubGlobal(
+		"ResizeObserver",
+		class {
+			constructor(readonly update: () => void) {}
+			observe(node: Element) {
+				observed.add(node);
+				listeners.add(this.update);
+				this.update();
+			}
+			disconnect() {
+				listeners.delete(this.update);
+			}
+		},
+	);
+	const resize = () =>
+		act(() => {
+			for (const update of listeners) update();
+		});
+	const latest = {
+		inputId: "new",
+		text: "新引用",
+		recordedAt: 1,
+		inputStatus: "completed" as const,
+		composed: false,
+		itemRef: { itemId: "link", occurrenceId: "one", revision: "first" },
+	};
+	const messages = [{ ...latest, inputId: "old" }, latest];
+	const snapshot = async () => ({
+		cursor: messages.length,
+		generation: String(messages.length),
+		messages: [...messages],
+		writable: true,
+		opening: { shortTerm: "", longTerm: "", gaps: [], decisions: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		inputStatus: "not_found" as const,
+	});
+	const wait = () => new Promise<string>(() => {});
+	let transport = { snapshot, wait, send: vi.fn(), stop: vi.fn() };
+	const render = (restoreInputId?: string) =>
+		act(async () =>
+			root.render(
+				<ConversationPanel
+					embedded={transport}
+					restoreInputId={restoreInputId}
+					renderReference={() => <p>查看详情</p>}
+				/>,
+			),
+		);
+	await render();
+	const first = container.querySelector<HTMLElement>('article[data-input="old"]');
+	const region = first?.closest<HTMLElement>(".overflow-y-auto");
+	if (!first || !region) throw new Error("缺少对话列表");
+	expect(observed.has(region)).toBe(true);
+	expect(observed.has(region.firstElementChild!)).toBe(true);
+	let height = 684;
+	let top = 0;
+	let viewport = 538;
+	Object.defineProperties(region, {
+		clientHeight: { get: () => viewport },
+		scrollHeight: { get: () => height },
+		scrollTop: {
+			get: () => top,
+			set: (value: number) => {
+				top = Math.min(value, height - viewport);
+			},
+		},
+	});
+	resize();
+	expect(top).toBe(146);
+	height = 796;
+	// 上一次滚底的事件到达前，简版已经撑高列表。
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	resize();
+	expect(top).toBe(258);
+	// 旧引用也在加载时，浏览器锚定可能先改变滚动位置再通知尺寸变化。
+	height += 80;
+	top += 20;
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	resize();
+	expect(top).toBe(338);
+	top = 50;
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	viewport = 0;
+	top = 0;
+	height = 0;
+	resize();
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	viewport = 538;
+	height = 796;
+	resize();
+	expect(top).toBe(50);
+	// 抽屉隐藏期间请求定位。重开时历史消息恰好在底部，不能被迟到的简版推走。
+	first.scrollIntoView = vi.fn();
+	top = height = viewport = 0;
+	resize();
+	await render("old");
+	expect(first.scrollIntoView).not.toHaveBeenCalled();
+	height = viewport = 538;
+	resize();
+	expect(first.scrollIntoView).toHaveBeenCalledTimes(1);
+	expect(document.activeElement).toBe(first);
+	height = 1000;
+	resize();
+	expect(top).toBe(0);
+	// 尺寸变化没有引发 scroll，随后第一次实际翻阅就应暂停跟随。
+	top = 70;
+	act(() => {
+		region.dispatchEvent(new Event("scroll"));
+	});
+	messages.push({ ...latest, inputId: "third" });
+	transport = { ...transport };
+	await render("old");
+	expect(top).toBe(70);
+	expect(first.scrollIntoView).toHaveBeenCalledTimes(1);
+	// 已定位到最后一条时仍跟随迟到的简版。
+	const last = region.querySelector<HTMLElement>('article[data-input="third"]');
+	if (!last) throw new Error("缺少新消息");
+	last.scrollIntoView = vi.fn(() => {
+		top = height - viewport;
+	});
+	await render("third");
+	height += 100;
+	resize();
+	expect(top).toBe(height - viewport);
+	await act(async () => root.render(null));
+	expect(listeners.size).toBe(0);
+});
+
+it("标出执行卡回报，不把程序回合当作本人消息或独立讨论", async () => {
+	const snapshot = async () => ({
+		cursor: 1,
+		generation: "one",
+		writable: true,
+		inputStatus: "not_found" as const,
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		messages: [
+			{
+				inputId: "event",
+				recordedAt: 1,
+				text: "核对完成",
+				reply: "收到",
+				inputStatus: "completed" as const,
+				composed: true,
+				program: true as const,
+			},
+		],
+	});
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={{ snapshot, wait: () => new Promise<string>(() => {}), send: vi.fn(), stop: vi.fn() }}
+			/>,
+		),
+	);
+	expect(container.querySelector("article")?.textContent).toContain("执行卡回报 · 核对完成");
+	expect(container.querySelector("article button")).toBeNull();
+});
+it("回报进行时本人可以发送，不展示停止本人回合的按钮", async () => {
+	const snapshot = async () => ({
+		cursor: 1,
+		generation: "one",
+		writable: true,
+		inputStatus: "not_found" as const,
+		opening: { decisions: [], shortTerm: "", longTerm: "", gaps: [], asOf: "now" },
+		gaps: [],
+		asOf: "now",
+		messages: [
+			{
+				inputId: "event",
+				recordedAt: 1,
+				text: "核对完成",
+				inputStatus: "running" as const,
+				composed: true,
+				program: true as const,
+			},
+		],
+	});
+	await act(async () =>
+		root.render(
+			<ConversationPanel
+				embedded={{ snapshot, wait: () => new Promise<string>(() => {}), send: vi.fn(), stop: vi.fn() }}
+			/>,
+		),
+	);
+	const field = container.querySelector("textarea");
+	if (!field) throw new Error("缺少输入框");
+	enter(field, "继续跟进");
+	expect(container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(false);
+	expect(container.textContent).not.toContain("停止");
+});

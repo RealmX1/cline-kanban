@@ -40,10 +40,14 @@ import {
 	proveLocalDeploymentProcessChanged,
 	readLocalDeploymentNativeProcessIdentity,
 } from "./local-deployment-process-identity";
+import { verifyEmergencyDeploymentAuthorization } from "./local-redeployment-emergency-authorization";
+import { emergencyPublicationAlreadyApplied } from "./local-redeployment-emergency-recovery";
 import {
 	assertLocalRedeploymentNotRevoked,
 	assertLocalRedeploymentOwnerStillEligible,
+	chooseBoundDeploymentValidationProfile,
 	createLocalRedeploymentOwnedCommandSpecification,
+	type FrozenLocalRedeploymentRequest,
 	LocalRedeploymentIdentityMismatch,
 	localRedeploymentRuntimeBaselineSchema,
 	localRedeploymentSha256,
@@ -57,8 +61,25 @@ import {
 	observeStandardLocalRedeploymentRecoveryEvidence,
 } from "./local-redeployment-standard-execution";
 
+/** 老执行器可能从省略档位的版本化请求隐式选择快验。切版后的登记和补验仍须允许。 */
+export async function assertRedeploymentResumePolicy(directory: string, frozen: FrozenLocalRedeploymentRequest) {
+	const request = frozen.request;
+	if (existsSync(join(directory, "local-deployment-execution.json"))) {
+		const { manifest, observations } = await readLocalDeploymentExecution(directory);
+		if (manifest.schemaVersion !== 2 || manifest.redeploymentRequestSha256 !== frozen.requestSha256)
+			throw new LocalRedeploymentIdentityMismatch("部署恢复缺少绑定的标准请求");
+		if (observations.some((item) => item.stage === "build_publication" && item.kind === "effect_verified")) return;
+		if (await emergencyPublicationAlreadyApplied(directory, frozen, manifest)) return;
+	}
+	if (request.versionedRelease && !request.sourceValidationProfile)
+		throw new LocalRedeploymentIdentityMismatch("历史版本化请求未冻结完整前验，须重新准备普通发布");
+	chooseBoundDeploymentValidationProfile(request);
+	await verifyEmergencyDeploymentAuthorization(request);
+}
+
 export async function startPreparedLocalRedeployment(directory: string) {
 	const frozen = await readFrozenLocalRedeploymentRequest(directory);
+	await assertRedeploymentResumePolicy(directory, frozen);
 	const { request } = frozen;
 	const specification = taskCommandExecutionSpecificationSchema.parse(
 		await readLocalRedeploymentJson(join(directory, "owned-command-specification.json")),

@@ -1215,6 +1215,29 @@ body,
 
 /* -- Dialog (desktop + mobile) -- */
 
+@media (width > 768px) {
+	.kb-dialog-content[data-expanded] {
+		width: 100%;
+		max-width: none;
+		height: 100dvh;
+		max-height: none;
+		border-radius: 0;
+		padding-bottom: env(safe-area-inset-bottom);
+	}
+
+	.kb-dialog-content[data-expanded][data-size="reading"] > .kb-dialog-body {
+		padding-inline: max(1rem, (100% - 50rem) / 2);
+	}
+
+	.kb-dialog-content[data-expanded] > .kb-dialog-body:has(.kb-history-detail) {
+		container-type: size;
+	}
+
+	.kb-dialog-content[data-expanded] .kb-history-detail {
+		max-height: max(4rem, calc(100cqh - 4rem));
+	}
+}
+
 .kb-dialog-content {
 	transform: translate(-50%, -50%);
 	animation: kb-dialog-show 150ms ease;

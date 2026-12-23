@@ -50,7 +50,20 @@ async function installHarness(page: Page, rebuildTaskIdentity = false) {
 			calls.push(procedure);
 			const input = inputs[String(index)] ?? {};
 			let data: unknown;
-			if (procedure === "taskVisualizationArtifacts.list") data = { artifacts: [artifact] };
+			if (procedure === "peerInstanceAccess.getLocalInstanceOverview")
+				data = { identity: { displayName: "本机测试", persistentKanbanInstanceId: "local0000000" }, settings: {} };
+			else if (procedure === "peerInstanceAccess.listGrants") data = { grants: [] };
+			else if (procedure === "peerInstanceAccess.listPairedPeersWithLiveStatus")
+				data = {
+					peers: Array.from({ length: 12 }, (_, index) => ({
+						peer: { persistentKanbanInstanceId: String(index), displayName: `远端设备${index}` },
+						reachabilityStatus: "reachable",
+						activeIngressEndpointLabel: "测试入口",
+						activeStateTransport: "state_stream_ws",
+					})),
+				};
+			else if (procedure === "deviceUsage.getOverview") data = { local: [], peers: [] };
+			else if (procedure === "taskVisualizationArtifacts.list") data = { artifacts: [artifact] };
 			else if (procedure === "taskVisualizationArtifacts.preparePreview")
 				data = {
 					artifact: { ...artifact, revisionId: input.revisionId ?? artifact.revisionId },
@@ -207,6 +220,57 @@ test("展开返回与浏览器前进保留同一 iframe，内容中的 Esc 可�
 	expect(identical).toBe(true);
 	expect(evidence.contentLoads()).toBe(1);
 	await page.screenshot({ path: test.info().outputPath("visualization-return.png") });
+});
+
+test("互联总览原位放大、还原与关闭保留工作台和草稿", async ({ page }) => {
+	await page.setViewportSize({ width: 1440, height: 900 });
+	let connections = 0;
+	await page.routeWebSocket("**/*", (socket) => {
+		if (new URL(socket.url()).pathname === "/api/terminal/io") connections++;
+	});
+	const evidence = await installHarness(page);
+	await page.goto("/isolated-expanded-foreground-view?task=source-task&realCardDetail=1&peerStatus=1");
+	await expect(page.locator(".xterm-screen")).toBeVisible();
+	await expect.poll(() => connections).toBe(1);
+	await page.getByLabel("工作台格位 2", { exact: true }).selectOption("task_visualizations");
+	const counter = page.frameLocator('iframe[title="交互图"]').locator("#counter");
+	await counter.click();
+	const draft = page.getByLabel("底层草稿");
+	await draft.fill("保留我的输入");
+	const trigger = page.getByTestId("top-bar-peer-instance-status-trigger");
+	await trigger.click();
+	const dialog = page.getByRole("dialog");
+	await expect(dialog).toContainText("远端设备11");
+	await expect(dialog).toHaveCSS("width", "1024px");
+	const refresh = dialog.getByLabel("刷新跨实例管理状态");
+	const maximize = dialog.getByRole("button", { name: "最大化窗口" });
+	const refreshBox = await refresh.boundingBox();
+	const maximizeBox = await maximize.boundingBox();
+	expect(refreshBox && maximizeBox && maximizeBox.x - refreshBox.x - refreshBox.width).toBeLessThan(20);
+	await maximize.click();
+	await expect(dialog).toHaveCSS("width", "1440px");
+	await dialog.getByRole("button", { name: "还原窗口" }).click();
+	await expect(dialog).toHaveCSS("width", "1024px");
+	await page.keyboard.press("Escape");
+	await expect(trigger).toBeFocused();
+	await expect(draft).toHaveValue("保留我的输入");
+	await expect(counter).toHaveText("1");
+	expect(connections).toBe(1);
+	expect(evidence.contentLoads()).toBe(1);
+	expect(evidence.calls.filter((name) => name === "peerInstanceAccess.getLocalInstanceOverview")).toHaveLength(1);
+	await trigger.click();
+	for (const [width, expected] of [
+		[1024, 963],
+		[390, 374],
+		[320, 304],
+	]) {
+		await page.setViewportSize({ width, height: 800 });
+		await expect.poll(() => dialog.evaluate((el) => el.offsetWidth)).toBe(expected);
+		expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBeTruthy();
+	}
+	await expect(dialog.getByLabel("最大化窗口")).toBeHidden();
+	await dialog.getByRole("button", { name: "Close", exact: true }).click();
+	await expect(trigger).toBeFocused();
 });
 
 for (const initiallyMobile of [true, false]) {

@@ -187,6 +187,7 @@ export function createCrossDevicePeriodicRefreshService(deps: {
 								return null;
 							},
 							dispatchFollowTask: deps.dispatchDeployFollowTask,
+							workspaces: group,
 							notesSynced: areCoordinationNotesSynced(record.coordination),
 						});
 					}

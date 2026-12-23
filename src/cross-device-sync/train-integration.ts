@@ -17,13 +17,14 @@ import {
 	type MonotonicPublishResult,
 	publishGreenWatermark,
 	type RedClaimResult,
+	readTrackedDeployReady,
 	recomputeAndPublishDeployReady,
 	resolveRedClaimsCoveredByGreen,
 	resolveVerifiedCoordinationGitHubSlug,
 	updateRedClaimIssueUrl,
 } from "./coordination";
 import { writeGreenAttestation } from "./deploy-impact";
-import { resolveRepositoryGitIdentity } from "./git-refs";
+import { isAncestor, resolveRepositoryGitIdentity } from "./git-refs";
 import { GREEN_ATTESTATION_NOTES_REF, syncNotesWithCoordinationRemote } from "./notes";
 import { requirePublicCommitIfEnabled } from "./public-first";
 import {
@@ -68,7 +69,7 @@ export type TrainGreenPublication =
 	  };
 
 /**
- * 列车在某平台判绿后调用：写判绿证明、推绿水位（仅当提交已进入公开 base）、重算 deploy-ready、
+ * 列车在某平台判绿后调用：写判绿证明、推绿水位（仅当提交已进入远端 base）、重算 deploy-ready、
  * 解决同一平台上被覆盖的认领。不抛出。
  */
 export async function publishTrainGreenAcrossDevices(input: {
@@ -118,7 +119,12 @@ export async function publishTrainGreenAcrossDevices(input: {
 		platformKey: input.platformKey,
 		commitOid: input.commitOid,
 	});
-	const deployReady = await recomputeAndPublishDeployReady({ repoPath: input.repoPath, baseRef: input.baseRef });
+	const deployReady = await recomputeAndPublishDeployReady({
+		repoPath: input.repoPath,
+		baseRef: input.baseRef,
+		completedRunId: proof?.trainRunId,
+		completedTarget: proof?.commitOid,
+	});
 	const resolvedRedClaims =
 		green.outcome === "published" || green.outcome === "already_at_or_beyond"
 			? await resolveRedClaimsCoveredByGreen({
@@ -138,9 +144,8 @@ export interface LocalTrainGreenRepublication {
 }
 
 /**
- * 补推本机测试列车记录的各平台绿水位（判绿时协调远端不可达、或提交当时还没进入公开 base 的情况），
- * 再重算 deploy-ready、解决各平台已被覆盖的认领。每轮都做后两步：上一次判绿后半段失败、或改了
- * deployReadyPlatforms 时也能自愈。幂等：远端已在或已超过时不改动。
+ * 补推本机测试列车记录的各平台绿水位（判绿时协调远端不可达、或提交当时还没进入远端 base 的情况），
+ * 解决各平台已被覆盖的认领。候选生成仅在完整列车结束后触发。
  */
 export async function republishLocalTrainGreenWatermarks(input: {
 	repoPath: string;
@@ -153,6 +158,7 @@ export async function republishLocalTrainGreenWatermarks(input: {
 		gitCommonDirectory: identity.commonDirectory,
 		baseRef: input.baseRef,
 	}).catch(() => null);
+	const tracked = await readTrackedDeployReady(input.repoPath, input.baseRef);
 	const coveredGreens: Array<{ platformKey: string; commitOid: string }> = [];
 	for (const [platformKey, watermark] of Object.entries(watermarks?.watermarksByPlatform ?? {})) {
 		if (!watermark) continue;
@@ -164,15 +170,24 @@ export async function republishLocalTrainGreenWatermarks(input: {
 		});
 		result.greenByPlatformKey[platformKey] = published.outcome;
 		if (published.outcome === "published" || published.outcome === "already_at_or_beyond") {
-			await republishStrictGreenProof({ ...input, platformKey }, watermark).catch(() => undefined);
+			const recovered = await republishStrictGreenProof({ ...input, platformKey }, watermark).catch(() => undefined);
+			if (
+				recovered?.trainEnvironmentKey &&
+				(!tracked || !(await isAncestor(input.repoPath, recovered.commitOid, tracked)))
+			) {
+				result.deployReady = (
+					await recomputeAndPublishDeployReady({
+						...input,
+						completedTarget: recovered.commitOid,
+						completedRunId: recovered.trainRunId,
+					})
+				).publish;
+			}
 			coveredGreens.push({ platformKey, commitOid: watermark.lastGreenCommitSha });
 		}
 	}
 	if (coveredGreens.length === 0) return result;
-	// recompute 会先取回全部协调 ref，随后解决认领读到的是最新副本。
-	result.deployReady = (
-		await recomputeAndPublishDeployReady({ repoPath: input.repoPath, baseRef: input.baseRef })
-	).publish;
+	// 周期恢复只补推已存在的绿水位与证明，不从旧水位生成新部署目标。
 	for (const green of coveredGreens) {
 		await resolveRedClaimsCoveredByGreen({
 			repoPath: input.repoPath,

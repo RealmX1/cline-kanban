@@ -93,7 +93,7 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
-describe("公开主线的待审明细与决定", () => {
+describe("远端主线的待审明细与决定", () => {
 	const decision = { id: "8fdb3f51-4427-40a9-8a0a-720c2d213412", approval: "1".repeat(64), approved: true };
 	const scope = {
 		taskId: "abcde",
@@ -668,6 +668,9 @@ describe("对端入口的 procedure 守卫", () => {
 
 	it("实例级只读 procedure 不接受带限定项目 ID 的浏览器转发", () => {
 		for (const path of [
+			"taskTopicsPeer.readLocal",
+			"taskTopicsPeer.readSnapshot",
+			"taskTopicsPeer.correct",
 			"deviceUsagePeer.readLocal",
 			"deviceUsagePeer.checkClaudeActivity",
 			"deviceUsage.getOverview",

@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
 import { TaskCardBody } from "@/components/task-card-body";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeTaskConversationSessionActivityObservation, RuntimeTaskSessionSummary } from "@/runtime/types";
@@ -13,7 +14,7 @@ import type { BoardCard as BoardCardModel, BoardColumnId } from "@/types";
 // 「哪个字段驱动哪颗药丸、无值时隐藏、低置信时降级」。
 //
 // 断言走 data-* 锚点而非文本包含：卡片头部同时渲染 Clock（自创建至今），三段读数混在一起做
-// textContent 断言极易互相掩盖（"2h" 也是 "12h" 的子串）。
+// textContent 断言极易互相掩盖（"2.0h" 也是 "12.0h" 的子串）。
 
 vi.mock("@/stores/workspace-metadata-store", () => ({
 	useTaskWorkspaceSnapshotValue: () => undefined,
@@ -33,7 +34,7 @@ function createCard(overrides: Partial<BoardCardModel> = {}) {
 		autoReviewEnabled: false,
 		autoReviewMode: "commit" as const,
 		baseRef: "main",
-		// 创建至今固定 1 分钟 ⇒ Clock 段恒为 "1m"，不会与下面两颗的读数撞车。
+		// 创建至今固定 1 分钟 ⇒ Clock 段恒为 "1.0m"，不会与下面两颗的读数撞车。
 		createdAt: NOW - 60_000,
 		updatedAt: NOW,
 		...overrides,
@@ -136,7 +137,7 @@ describe("卡片创建时间药丸", () => {
 		"%s 列无会话时仍显示原始创建时间，与任务及 Description 更新时间区分",
 		(columnId) => {
 			const creationTimePill = renderCreationTimeCard(columnId);
-			expect(creationTimePill?.textContent).toBe("3d");
+			expect(creationTimePill?.textContent).toBe("3.0d");
 			expect(creationTimePill?.title).toBe(creationTimeTooltip);
 			expect(creationTimePill?.querySelector(".lucide-clock")).not.toBeNull();
 		},
@@ -159,7 +160,7 @@ describe("卡片创建时间药丸", () => {
 				summary?.turnOwner === "agent" ? "in_progress" : "review",
 				summary,
 			);
-			expect(creationTimePill?.textContent).toBe("3d");
+			expect(creationTimePill?.textContent).toBe("3.0d");
 			expect(creationTimePill?.title).toBe(creationTimeTooltip);
 		}
 	});
@@ -205,9 +206,9 @@ describe("卡片头部时长药丸", () => {
 		]);
 		const trigger = host.querySelector<HTMLElement>("[data-task-conversation-session-activity-details]");
 		expect(trigger?.tabIndex).toBe(0);
-		expect(trigger?.textContent).toContain("2h");
+		expect(trigger?.textContent).toContain("2.0h");
 		expect(progressPill(host)?.getAttribute("data-aggregated-progress-source-role")).toBe("task_collaborator");
-		expect(trigger?.title).toContain("综合推进 · 2h");
+		expect(trigger?.title).toContain("综合推进 · 2.0h");
 		expect(trigger?.title).toContain("来自协作会话（peer）");
 		expect(trigger?.title).toContain("协作会话（peer）");
 		expect(trigger?.title).toContain("侧问会话（By the way）");
@@ -264,9 +265,9 @@ describe("卡片头部时长药丸", () => {
 			}),
 		);
 		expect(stoppedPill(host)).toBeNull();
-		expect(progressPill(host)?.textContent).toBe("3d");
-		expect(progressPill(host)?.title).toContain("交回用户 · 2h");
-		expect(host.querySelector("[data-task-created-at-pill]")?.textContent).toBe("1m");
+		expect(progressPill(host)?.textContent).toBe("3.0d");
+		expect(progressPill(host)?.title).toContain("交回用户 · 2.0h");
+		expect(host.querySelector("[data-task-created-at-pill]")?.textContent).toBe("1.0m");
 	});
 
 	it("卡片默认不渲染交棒药丸，Progress 读推进观测并在详情中保留交棒时间", () => {
@@ -285,8 +286,8 @@ describe("卡片头部时长药丸", () => {
 		);
 
 		expect(stoppedPill(host)).toBeNull();
-		expect(progressPill(host)?.textContent).toContain("3d");
-		expect(progressPill(host)?.title).toContain("交回用户 · 2h");
+		expect(progressPill(host)?.textContent).toContain("3.0d");
+		expect(progressPill(host)?.title).toContain("交回用户 · 2.0h");
 	});
 
 	// 根因回归，也是整套改动要守的那一条：会话被重开时 lastSubstantiveOutputAt 会被重播刷成「刚刚」，
@@ -311,7 +312,7 @@ describe("卡片头部时长药丸", () => {
 
 		expect(stoppedPill(host)).toBeNull();
 		expect(progressPill(host)?.textContent).not.toContain("now");
-		expect(progressPill(host)?.title).toContain("交回用户 · 2h");
+		expect(progressPill(host)?.title).toContain("交回用户 · 2.0h");
 	});
 
 	it("TUI 刮取分类器不再构成可信活动，保留可访问的未知入口", () => {
@@ -341,7 +342,7 @@ describe("卡片头部时长药丸", () => {
 			}),
 		);
 
-		expect(progressPill(host)?.textContent).toContain("2h");
+		expect(progressPill(host)?.textContent).toContain("2.0h");
 		expect(progressPill(host)?.textContent).not.toContain("~");
 	});
 
@@ -382,7 +383,7 @@ describe("卡片头部时长药丸", () => {
 		});
 		const beforeCorrection = renderCard(stopped);
 		expect(stoppedPill(beforeCorrection)).toBeNull();
-		expect(progressPill(beforeCorrection)?.title).toContain("交回用户 · 3m");
+		expect(progressPill(beforeCorrection)?.title).toContain("交回用户 · 3.0m");
 		const corrected = renderCard({
 			...stopped,
 			state: "running",
@@ -392,7 +393,7 @@ describe("卡片头部时长药丸", () => {
 			lastAgentConversationUserHandoffObservation: null,
 		});
 		expect(stoppedPill(corrected)).toBeNull();
-		expect(progressPill(corrected)?.textContent).toContain("2m");
+		expect(progressPill(corrected)?.textContent).toContain("2.0m");
 		expect(progressPill(corrected)?.title).not.toContain("交回用户");
 	});
 
@@ -413,7 +414,7 @@ describe("卡片头部时长药丸", () => {
 		expect(stoppedPill(host)).toBeNull();
 		const details = host.querySelector<HTMLElement>("[data-task-conversation-session-activity-details]");
 		expect(details?.textContent).toContain("活动未知");
-		expect(details?.title).toContain("交回用户 · 2h");
+		expect(details?.title).toContain("交回用户 · 2.0h");
 	});
 
 	it("两个字段都缺（旧盘数据 / 无会话）⇒ 两颗药丸都隐藏，卡片照常渲染", () => {
@@ -453,16 +454,89 @@ describe("Backlog 卡片的 Description 最后更新药丸", () => {
 			updatedAt: NOW,
 			taskDescriptionLastUpdatedAt: NOW - TWO_HOURS_MS,
 		});
-		expect(descriptionLastUpdatedPill(host)?.textContent).toContain("2h");
+		expect(descriptionLastUpdatedPill(host)?.textContent).toContain("2.0h");
 	});
 
 	it("老卡片缺该字段 ⇒ 回落到 updatedAt", () => {
 		const host = renderBacklogCard({ createdAt: NOW - THREE_DAYS_MS, updatedAt: NOW - TWO_HOURS_MS });
-		expect(descriptionLastUpdatedPill(host)?.textContent).toContain("2h");
+		expect(descriptionLastUpdatedPill(host)?.textContent).toContain("2.0h");
 	});
 
 	it("非 backlog 列不渲染该药丸", () => {
 		const host = renderCard();
 		expect(descriptionLastUpdatedPill(host)).toBeNull();
 	});
+});
+
+it("待重试卡片活动随细时钟更新，剩余不足 0.1 秒时不显示零秒", () => {
+	vi.useFakeTimers({ now: NOW });
+	try {
+		const host = renderCard(
+			createSummary({
+				automaticAgentFailureContinuation: {
+					agentId: "claude",
+					nativeTranscriptPath: null,
+					episodeId: "episode",
+					workspaceId: "project",
+					taskId: "task-1",
+					taskIncarnationCreatedAtEpochMs: null,
+					conversationSessionId: "task-1",
+					runtimeSessionIncarnationId: null,
+					nativeSessionId: null,
+					ownerProcessId: null,
+					executionWorkingDirectoryPath: null,
+					faultTurnIdentity: "fault",
+					faultNativeTurnId: null,
+					reason: "connection",
+					phase: "waiting_backoff",
+					firstErrorAtMs: NOW,
+					lastErrorAtMs: NOW,
+					deadlineAtMs: null,
+					lastCheckAtMs: null,
+					nextCheckAtMs: NOW + 1_001,
+					lastAttemptAtMs: null,
+					attemptCount: 0,
+					acceptedCount: 0,
+					activeDeliveryId: null,
+					activeDeliveryWasAccepted: false,
+					activeDeliveryAttemptCounted: false,
+					unchangedCheckCount: 0,
+					blockingReason: null,
+				},
+			}),
+		);
+		const text = () => host.querySelector("[data-task-card-session-activity]")?.textContent;
+		expect(text()).toContain("1.1 秒后重试");
+		act(() => {
+			vi.advanceTimersByTime(1000);
+		});
+		expect(text()).toContain("0.1 秒后重试");
+		act(() => {
+			vi.advanceTimersByTime(1000);
+		});
+		expect(text()).toContain("正在核验恢复条件");
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it.each([
+	[59_999, "<1m"],
+	[3_599_999, "59.9m"],
+	[3_600_000, "1.0h"],
+	[7_199_999, "1.9h"],
+] as const)("缓存剩余 %i ms 向下截到一位，避免高估时长", (duration, text) => {
+	act(() =>
+		root.render(
+			<CrossProjectTaskSwitcherRowPromptCacheWarmthPill
+				nowMs={NOW}
+				promptCacheWarmthEstimate={{
+					promptCacheWarmthAnchorAt: NOW,
+					promptCacheExpectedExpiryAt: NOW + duration,
+					promptCacheWarmthAnchorSource: "main_agent_conversation_request_processing_cache_reference_estimate",
+				}}
+			/>,
+		),
+	);
+	expect(container.textContent).toBe(text);
 });

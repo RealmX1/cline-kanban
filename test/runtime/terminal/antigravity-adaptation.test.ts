@@ -1,6 +1,8 @@
+import * as fs from "node:fs";
 import {
 	appendFileSync,
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -8,11 +10,12 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, type TestContext, vi } from "vitest";
 import {
 	alignEpochMsFloorToAntigravitySecondPrecision,
 	buildAntigravityNativeTranscriptPath,
@@ -38,13 +41,25 @@ import {
 	taskMainSessionHandoverExistingPeerAgentIdSchema,
 } from "../../../src/core/task-main-session-handover-contract";
 import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
+import { stopActiveTerminalAndAcpRuntimeSessionsForWorkspace } from "../../../src/server/active-runtime-session-shutdown";
 import { createNativeAgentConversationActivityObserver } from "../../../src/server/native-agent-conversation-activity-observer";
 import { createPersistedAgentTranscriptConversationProgressObserver } from "../../../src/server/persisted-agent-transcript-conversation-progress-observer";
+import { persistSafelyStoppedRuntimeSessionsByWorkspaceId } from "../../../src/server/safely-stopped-runtime-session-persistence";
 import { fingerprintTaskMainSessionHandoverRecoveryEvidence } from "../../../src/server/task-main-session-handover-automatic-recovery";
 import { queryTaskMainSessionHandoverReportAcceptance } from "../../../src/server/task-main-session-handover-report-acceptance";
+import {
+	discardAntigravityForkPromptsForDeletedTasks,
+	pendingForkPromptHint,
+	restoreAntigravityForkPrompt,
+	retainAntigravityForkPrompt,
+} from "../../../src/state/antigravity-pending-fork-prompt";
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../../src/state/capture-task-main-session-handover-report-native-identity";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
-import { loadWorkspaceState, mutateWorkspaceState } from "../../../src/state/workspace-state";
+import {
+	loadPersistedWorkspaceSessionsById,
+	loadWorkspaceState,
+	mutateWorkspaceState,
+} from "../../../src/state/workspace-state";
 import {
 	ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY,
 	prepareAgentLaunch,
@@ -67,8 +82,15 @@ import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestWorkspaceFixture,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
-import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
+import {
+	judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline,
+	waitForConditionWithinLoadSensitiveTwoTierDeadline,
+} from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import { nodeScriptHeader } from "../../utilities/node-script-header";
+
+// 观察目录 watcher 及挂载和变更通知触发的 stat，不替换文件系统行为。
+vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
+vi.mock("node:fs/promises", async (original) => ({ ...(await original<typeof fsPromises>()) }));
 
 vi.mock("../../../src/diagnostics/task-session-start-diagnostics-logger", async (importOriginal) => ({
 	...(await importOriginal<typeof TaskSessionStartDiagnosticsModule>()),
@@ -141,6 +163,24 @@ function createFakePtyEnvironment() {
 	return { spawned, spawner };
 }
 
+async function waitForSubmission(
+	context: TestContext,
+	proc: ReturnType<typeof createFakePtyEnvironment>["spawned"][number],
+) {
+	await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+		context,
+		{
+			waitedForDescription: "等待 Antigravity 将正文写入 PTY 并提交回车",
+			softDeadlineMsExpectedOnUncontendedHost: 2_000,
+			hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+		},
+		() => {
+			if (proc.writes.includes("\r")) return true;
+			if (proc.writes.length > 0) proc.emitOutput("echo");
+			return false;
+		},
+	);
+}
 function parseSettingsFromLaunchArgs(args: readonly string[]): Record<string, unknown> {
 	const index = args.indexOf("--settings");
 	if (index < 0 || index + 1 >= args.length) throw new Error("missing --settings");
@@ -379,7 +419,7 @@ describe("Antigravity 文件夹信任弹窗适配", () => {
 		expect(afterIdle?.userTurnKind).toBe("review");
 	});
 
-	it("F04：非 worktree 带延迟启动提示词遇到信任弹窗时保留 deferredStartupPromptText，确认后收到 idle - 自动投递", async () => {
+	it("F04：非 worktree 带延迟启动提示词遇到信任弹窗时保留 deferredStartupPromptText，确认后收到 idle - 自动投递", async (context) => {
 		const home = createIsolatedHome();
 		const plainCwd = join(home, "untrusted-with-prompt");
 		mkdirSync(plainCwd, { recursive: true });
@@ -407,13 +447,10 @@ describe("Antigravity 文件夹信任弹窗适配", () => {
 
 		// 用户手动确认信任，agy 输出 idle -：先前保留的 deferredStartupPromptText 必须自动粘贴发送
 		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
-		for (let i = 0; i < 60; i++) {
-			if (proc.writes.some((w) => w.includes("\r"))) break;
-			if (proc.writes.length > 0) proc.emitOutput("echo");
-			await new Promise((resolve) => setTimeout(resolve, 30));
-		}
+		await waitForSubmission(context, proc);
+
 		expect(proc.writes.join("")).toContain("确认信任后自动投递这条启动提示词");
-	});
+	}, 20_000);
 });
 
 describe("Antigravity CLI 启动参数透传与带参数重启", () => {
@@ -839,7 +876,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		}
 	});
 
-	it("空框会话等待 idle - 才粘贴，并在 null -> <uuid> 切换后经基线或实时确认结算回执", async () => {
+	it("空框会话等待 idle - 才粘贴，并在 null -> <uuid> 切换后经基线或实时确认结算回执", async (context) => {
 		const home = createIsolatedHome();
 		const { spawned, spawner } = createFakePtyEnvironment();
 		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
@@ -868,14 +905,8 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 
 		// 收到 idle - 后立刻加速唤醒并粘贴 + 回车
 		procA.emitOutput(`\u001b]0;kanban-agy ${incA} idle -\u0007`);
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			for (let i = 0; i < 60; i++) {
-				if (proc.writes.some((w) => w.includes("\r"))) return;
-				if (proc.writes.length > 0) proc.emitOutput("echo");
-				await new Promise((resolve) => setTimeout(resolve, 30));
-			}
-		};
-		await waitForWrite(procA);
+
+		await waitForSubmission(context, procA);
 		expect(procA.writes.join("")).toContain("KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0");
 
 		// agy 分配新 conversation_id：transcriptPath 自动写入规范路径，在途回执不断链
@@ -922,7 +953,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			onDeliveryOutcome: (outcome) => outcomesB.push(outcome),
 		});
 		procB.emitOutput(`\u001b]0;kanban-agy ${incB} idle -\u0007`);
-		await waitForWrite(procB);
+		await waitForSubmission(context, procB);
 		procB.emitOutput(`\u001b]0;kanban-agy ${incB} working ${SEED_CONVERSATION_ID}\u0007`);
 		manager.confirmAcceptedAgentConversationInput("agy-handover-b", {
 			observedAtMs: Date.now(),
@@ -949,7 +980,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		await new Promise((resolve) => setTimeout(resolve, 250));
 		expect(procC.writes).toEqual([]);
 		procC.emitOutput(`\u001b]0;kanban-agy ${incC} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(procC);
+		await waitForSubmission(context, procC);
 		expect(procC.writes.join("")).toContain("续接后投递消息");
 
 		// 场景 D：带历史种子开局在收到 idle <seedId> 后自动延迟投递新任务首条 prompt
@@ -975,22 +1006,15 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		await new Promise((resolve) => setTimeout(resolve, 150));
 		expect(procD.writes).toEqual([]);
 		procD.emitOutput(`\u001b]0;kanban-agy ${incD} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(procD);
+		await waitForSubmission(context, procD);
 		expect(procD.writes.join("")).toContain("基于历史会话继续补充测试");
-	});
+	}, 50_000);
 
-	it("F01/F02/F03/F05/F07：覆盖整秒回执与同秒重开回合、基线前驱游标隔离、模态状态阻塞、seeded 回落空框防误粘与重复 idle 防丢弃", async () => {
+	it("F01/F02/F03/F05/F07：覆盖整秒回执与同秒重开回合、基线前驱游标隔离、模态状态阻塞、seeded 回落空框防误粘与重复 idle 防丢弃", async (context) => {
 		const home = createIsolatedHome();
 		const { spawned, spawner } = createFakePtyEnvironment();
 		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
 		managersToDispose.push(manager);
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			for (let i = 0; i < 60; i++) {
-				if (proc.writes.some((w) => w.includes("\r"))) return;
-				if (proc.writes.length > 0) proc.emitOutput("echo");
-				await new Promise((resolve) => setTimeout(resolve, 30));
-			}
-		};
 
 		// F01 + F02：已存在的同名旧消息落在写前游标 seenEventIds 中，基线补证绝不能冒领；新 eventId 且整秒时间戳同秒内可结算并重开回合
 		const preExistingTranscriptPath = buildAntigravityNativeTranscriptPath(home, NEW_CONVERSATION_ID);
@@ -1036,7 +1060,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 			idempotencyKey: "k-f02",
 			onDeliveryOutcome: (outcome) => outcomes1.push(outcome),
 		});
-		await waitForWrite(proc1);
+		await waitForSubmission(context, proc1);
 		// 基线补证传入写前游标中已存在的 oldEventId，绝不能冒领本次新投递回执
 		manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished("agy-f01-f02", {
 			runtimeSessionIncarnationId: inc1,
@@ -1109,7 +1133,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		await new Promise((resolve) => setTimeout(resolve, 150));
 		expect(proc2.writes).toEqual([]);
 		proc2.emitOutput(`\u001b]0;kanban-agy ${inc2} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(proc2);
+		await waitForSubmission(context, proc2);
 		expect(proc2.writes.join("")).toContain("等待模态结束后的消息");
 
 		// F05：带历史种子开局但 agy 回落到 idle -（空框）时绝不粘贴并写入 warningMessage
@@ -1154,11 +1178,11 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 		const inc4 = manager.getSummary("agy-f07")?.runtimeSessionIncarnationId ?? "";
 		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} idle ${SEED_CONVERSATION_ID}\u0007`);
 		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} idle ${SEED_CONVERSATION_ID}\u0007`);
-		await waitForWrite(proc4);
+		await waitForSubmission(context, proc4);
 		expect(proc4.writes.join("")).toContain("重复 idle 后依然完整发送的提示词");
 		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} working ${SEED_CONVERSATION_ID}\u0007`);
 		expect(manager.getSummary("agy-f07")?.turnOwner).toBe("agent");
-	});
+	}, 40_000);
 });
 
 describe("Antigravity 历史会话初始化与主会话交接支持", () => {
@@ -1198,7 +1222,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		});
 	});
 
-	it("索引 Antigravity 历史会话（结合 conversation_summaries.db 并排除子代理）并校验物化数据库存在性", async () => {
+	it("索引 Antigravity 历史会话（结合 conversation_summaries.db 并排除子代理）并校验物化数据库存在性", async (context) => {
 		const home = createIsolatedHome();
 		const repoDir = join(home, "my-repo");
 		mkdirSync(repoDir, { recursive: true });
@@ -1365,8 +1389,20 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				pageSize: 20,
 				forceRefresh: true,
 			});
+			// 降级返回前事件循环必须取得进展。单独记录调度迟到，CI 保留原有严格上限。
+			const progressedWhileLocked = Number.isFinite(timerDelayMs);
 			await timerPromise;
-			expect(timerDelayMs).toBeLessThan(350);
+			expect(progressedWhileLocked).toBe(true);
+			await judgeMeasuredElapsedAgainstLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: "等待 SQLite 排他锁期间的事件循环计时器",
+					softDeadlineMsExpectedOnUncontendedHost: 349,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 1750,
+					strictAtSoftDeadlineWhenRunningInContinuousIntegration: true,
+				},
+				timerDelayMs,
+			);
 			expect(listedWhileLocked.sessions.length).toBeGreaterThanOrEqual(1);
 			expect(listedWhileLocked.scanWarnings.some((warning) => warning.includes("conversation_summaries.db"))).toBe(
 				true,
@@ -1542,7 +1578,7 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		expect(fingerprintAfter).not.toBe(fingerprintBefore);
 	});
 
-	it("F08/F09/F10：交接身份捕获无 binding 返回 false 后可重试、实时观察器文件监听唤醒、持久化推进探针支持存量 transcriptPath: null", async () => {
+	it("F08/F09/F10：交接身份捕获无 binding 返回 false 后可重试、实时观察器文件监听唤醒、持久化推进探针支持存量 transcriptPath: null", async (context) => {
 		const gitFixture = createIsolatedGitTestWorkspaceFixture();
 		gitFixturesToCleanup.push(gitFixture);
 		const home = gitFixture.isolatedHomeDirectoryPath;
@@ -1731,28 +1767,75 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				return true;
 			},
 		});
+		const watch = vi.spyOn(fs, "watch");
+		const stat = vi.spyOn(fsPromises, "stat");
 		try {
 			await activityObserver.observeTaskSessionSummary("ws-f09", liveWatchedSummary, () => liveWatchedSummary);
-			expect(observedAcceptedPrompts).toEqual([]);
-			observerNowMs = baseTimeMs + 10_500;
-			appendFileSync(
-				watchedTranscriptPath,
-				`${JSON.stringify({
-					step_index: 1,
-					source: "USER_EXPLICIT",
-					type: "USER_INPUT",
-					status: "DONE",
-					created_at: "2026-12-04T09:00:10Z",
-					content: "<USER_REQUEST>\n文件监听唤醒捕获的新输入\n</USER_REQUEST>",
-				})}\n`,
-				"utf8",
-			);
-			for (let i = 0; i < 60; i++) {
-				if (observedAcceptedPrompts.length > 0) break;
-				await new Promise((resolve) => setTimeout(resolve, 50));
+			const directory = dirname(watchedTranscriptPath);
+			expect(watch).toHaveBeenCalledWith(directory, { persistent: false }, expect.any(Function));
+			const watcher = watch.mock.results[watch.mock.calls.findIndex(([path]) => path === directory)];
+			if (watcher?.type !== "return") throw new Error("未挂载 Antigravity 转录监听");
+			let closedBeforeFirstAcceptance = false;
+			watcher.value.once("close", () => {
+				closedBeforeFirstAcceptance = observedAcceptedPrompts.length === 0;
+			});
+
+			// 在旧文件上核对目录事件过滤。无文件名时也应检查转录，其他文件则应忽略。
+			const before = stat.mock.calls.length;
+			watcher.value.emit("change", "change", "unrelated.txt");
+			expect(stat).toHaveBeenCalledTimes(before);
+			watcher.value.emit("change", "rename", null);
+			expect(stat).toHaveBeenCalledTimes(before + 1);
+			expect(stat).toHaveBeenLastCalledWith(watchedTranscriptPath);
+			// 等挂载和无文件名通知触发的检查读完旧文件，避免它们代替下一次事件唤醒。
+			for (const [index, [path]] of stat.mock.calls.entries()) {
+				if (path === watchedTranscriptPath) await stat.mock.results[index].value;
 			}
-			expect(observedAcceptedPrompts).toContain("文件监听唤醒捕获的新输入");
+			expect(observedAcceptedPrompts).toEqual([]);
+
+			const appendInput = (step: number, prompt: string) => {
+				observerNowMs = baseTimeMs + (step + 1) * 5_000 + 500;
+				appendFileSync(
+					watchedTranscriptPath,
+					`${JSON.stringify({
+						step_index: step,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						status: "DONE",
+						created_at: new Date(observerNowMs - 500).toISOString(),
+						content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+					})}\n`,
+					"utf8",
+				);
+			};
+
+			// 直接验证已注册的目录回调。低频轮询会关闭并重挂 watcher，不能替它通过这组断言。
+			const first = "文件监听唤醒捕获的新输入";
+			stat.mockClear();
+			appendInput(1, first);
+			watcher.value.emit("change", "change", basename(watchedTranscriptPath));
+			expect(stat).toHaveBeenCalledWith(watchedTranscriptPath);
+			await vi.waitFor(() => expect(observedAcceptedPrompts).toEqual([first]), { timeout: 10_000 });
+			expect(closedBeforeFirstAcceptance).toBe(false);
+
+			// 再静默追加一次，不发模拟事件、不手动补读。macOS 原生通知可能延迟或缺失，
+			// 保留生产观察器的目录监听和 15 秒元数据轮询，验证最终能自动接受输入。
+			const second = "静默追加的下一条输入";
+			appendInput(2, second);
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: "等待 Antigravity 观察器自动接受静默追加的输入",
+					softDeadlineMsExpectedOnUncontendedHost: 25_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 100_000,
+				},
+				() => observedAcceptedPrompts.length >= 2,
+				{ describeLastObservedStateForFailureMessage: () => JSON.stringify(observedAcceptedPrompts) },
+			);
+			expect(observedAcceptedPrompts).toEqual([first, second]);
 		} finally {
+			stat.mockRestore();
+			watch.mockRestore();
 			activityObserver.dispose();
 		}
 
@@ -1809,17 +1892,15 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 		const progressObserver = createPersistedAgentTranscriptConversationProgressObserver({ cooldownMs: 0 });
 		try {
 			progressObserver.observeTaskSessionSummary("ws-f10", legacyNullPathSummary, fakeManager);
-			for (let i = 0; i < 40; i++) {
-				if (recordedActivities.length > 0) break;
-				await new Promise((resolve) => setTimeout(resolve, 25));
-			}
+			await vi.waitFor(() => expect(recordedActivities.length).toBeGreaterThan(0), { timeout: 10_000 });
+
 			expect(recordedActivities).toEqual([
 				{ taskId: "task-f10", observedAtMs: Date.parse("2026-12-04T09:30:00.000Z") },
 			]);
 		} finally {
 			progressObserver.dispose();
 		}
-	});
+	}, 135_000);
 
 	it("支持 Peer 会话原生 ACP 复刻、beforeAgentProcessLaunch 前置门控、spawn 即刻盖章、就绪前崩溃续投首条消息与打开失败保留子 ID", async (context) => {
 		const home = createIsolatedHome();
@@ -1961,23 +2042,16 @@ rl.on("close", () => process.exit(0));
 
 		// 4. TerminalSessionManager 全生命周期
 		const { spawned, spawner } = createFakePtyEnvironment();
-		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
-		managersToDispose.push(manager);
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-				context,
-				{
-					waitedForDescription: "等待 Antigravity 延迟首发提示词写入 PTY",
-					softDeadlineMsExpectedOnUncontendedHost: 2_000,
-					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
-				},
-				() => {
-					if (proc.writes.some((w) => w.includes("\r"))) return true;
-					if (proc.writes.length > 0) proc.emitOutput("echo");
-					return false;
-				},
-			);
+		const workspaceId = "test-agy-fork";
+		const createManager = () => {
+			const instance = new TerminalSessionManager({
+				hostedTerminalPtyProcessSpawner: spawner,
+				automaticFailureContinuationWorkspaceId: workspaceId,
+			});
+			managersToDispose.push(instance);
+			return instance;
 		};
+		const manager = createManager();
 
 		// 4a. prepareAgentLaunch 之前复验失败或 beforeAgentProcessLaunch 拒绝时，绝不执行 agy acp session/fork
 		const forkCountBeforePreCheck = readForkCount();
@@ -2094,7 +2168,7 @@ rl.on("close", () => process.exit(0));
 		expect(procForkPrompt.request.args).toContain(FORKED_CHILD_IDS[2]);
 		const incForkPrompt = startedSummary.runtimeSessionIncarnationId ?? "";
 		procForkPrompt.emitOutput(`\u001b]0;kanban-agy ${incForkPrompt} idle ${FORKED_CHILD_IDS[2]}\u0007`);
-		await waitForWrite(procForkPrompt);
+		await waitForSubmission(context, procForkPrompt);
 		expect(procForkPrompt.writes.join("")).toContain("沿用主会话结论补写测试");
 
 		// 4c. 首代已复刻出子 ID，可以自动续接；第二代只有旧 ID，按 37431 的规则无本代进展即报错须熔断。
@@ -2114,7 +2188,7 @@ rl.on("close", () => process.exit(0));
 				parentTaskConversationSessionId: "host-task",
 				mainSessionOriginTurnNumber: null,
 				mainSessionOriginUserMessagePreview: null,
-				latestUserMessagePreview: "就绪前崩溃绝不丢失的首条消息",
+				latestUserMessagePreview: "就绪前崩溃…",
 			},
 		});
 		expect(readForkCount()).toBe(4);
@@ -2153,6 +2227,46 @@ rl.on("close", () => process.exit(0));
 		expect(halted?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[3]);
 		expect(procBeforeCrash1.writes).toEqual([]);
 		expect(procAfterCrash1.writes).toEqual([]);
+		if (!halted?.agentNativeConversationSessionIdentity) throw new Error("缺少熔断后的复刻子会话身份");
+		expect(JSON.stringify(halted)).not.toContain("绝不丢失的首条消息");
+		// 子 ID 不匹配与升级前仅有内存的记录，都不能承诺或触发续投。
+		for (const record of [
+			{
+				...halted,
+				agentNativeConversationSessionIdentity: {
+					...halted.agentNativeConversationSessionIdentity,
+					nativeSessionId: FORKED_CHILD_IDS[2],
+				},
+			},
+			{
+				...halted,
+				taskId: "legacy-session",
+				runtimeSessionIncarnationId: "old-incarnation",
+				warningMessage:
+					"已停止自动重启。首条消息尚未投递。手动续接原来的子会话时会尝试发送内存中的待发消息，请确认投递情况后再决定是否补发。",
+			},
+		]) {
+			const unavailable = createManager();
+			unavailable.hydrateFromRecord({ [record.taskId]: record });
+			expect(unavailable.getSummary(record.taskId)?.warningMessage).toContain("未能恢复待发原文");
+			expect((await unavailable.getRestoreSnapshot(record.taskId))?.snapshot).toContain("请手动补发");
+		}
+		// 异常重启可能只留下第一代的活进程摘要，此时也能凭同一子 ID 找回第二代留下的消息。
+		const previousGeneration = createManager();
+		previousGeneration.hydrateFromRecord({ [earlyCrashSummary.taskId]: earlyCrashSummary });
+		expect(previousGeneration.getSummary(halted.taskId)?.warningMessage).toContain("首条消息尚未投递");
+		const restartRuntime = async (previous: TerminalSessionManager) => {
+			const summary = previous.getSummary("peer-early-crash");
+			if (!summary) throw new Error("缺少复刻子会话摘要");
+			if (summary.pid !== null) previous.markInterruptedAndStopAll();
+			await persistSafelyStoppedRuntimeSessionsByWorkspaceId(workspaceId, [summary]);
+			const restored = createManager();
+			restored.hydrateFromRecord(await loadPersistedWorkspaceSessionsById(workspaceId));
+			return restored;
+		};
+		const restarted = await restartRuntime(manager);
+		expect(restarted.getSummary("peer-early-crash")?.warningMessage).toBe(halted?.warningMessage);
+		expect((await restarted.getRestoreSnapshot("peer-early-crash"))?.snapshot).toContain("首条消息尚未投递");
 		const manualResume = {
 			taskId: "peer-early-crash",
 			agentId: "antigravity" as const,
@@ -2164,25 +2278,54 @@ rl.on("close", () => process.exit(0));
 				"user_requested_agent_session_restart",
 			),
 		};
-		await manager.refreshTaskTerminal(manualResume);
+		await restarted.refreshTaskTerminal(
+			{
+				...manualResume,
+				priorAgentConversationResumption: createPriorAgentConversationResumption(
+					"stale_reclaimed_session_auto_resume_on_user_visit",
+				),
+			},
+			"stale_session_client_auto_resume",
+		);
+		expect(spawned).toHaveLength(3);
+		// 续接在 spawn 前被拒，记录仍可跨重启重试。
+		await expect(
+			restarted.refreshTaskTerminal({
+				...manualResume,
+				beforeAgentProcessLaunch: async () => {
+					throw new Error("复刻续接门禁拒绝");
+				},
+			}),
+		).rejects.toThrow(/复刻续接门禁拒绝/);
+		const beforeReady = await restartRuntime(restarted);
+		await beforeReady.refreshTaskTerminal(manualResume);
 		expect(spawned).toHaveLength(4);
+		// 新 PTY 已装载，输入框尚未就绪时再次停机。
+		const retry = await restartRuntime(beforeReady);
+		expect(spawned[3].writes).toEqual([]);
+		expect(retry.getSummary(halted.taskId)?.warningMessage).toContain("首条消息尚未投递");
+		await retry.refreshTaskTerminal(manualResume);
 		expect(readForkCount()).toBe(4);
-		const procAfterCrash2 = spawned[3];
+		const procAfterCrash2 = spawned[4];
 		expect(procAfterCrash2?.request.args).toContain("--conversation");
 		expect(procAfterCrash2?.request.args).toContain(FORKED_CHILD_IDS[3]);
 		expect(procAfterCrash2.request.args).toContain("--mode=plan");
 		expect(procAfterCrash2.writes).toEqual([]);
-		const incAfterCrash2 = manager.getSummary("peer-early-crash")?.runtimeSessionIncarnationId ?? "";
+		const incAfterCrash2 = retry.getSummary("peer-early-crash")?.runtimeSessionIncarnationId ?? "";
 		procAfterCrash2.emitOutput(`\u001b]0;kanban-agy ${incAfterCrash2} idle ${FORKED_CHILD_IDS[3]}\u0007`);
-		await waitForWrite(procAfterCrash2);
-		expect(procAfterCrash2.writes.join("")).toContain("就绪前崩溃绝不丢失的首条消息");
+		await waitForSubmission(context, procAfterCrash2);
+		expect(procAfterCrash2.writes.join("").match(/就绪前崩溃绝不丢失的首条消息/g)).toHaveLength(1);
+		const stale = createManager();
+		stale.hydrateFromRecord({ [halted.taskId]: halted });
+		expect(stale.getSummary(halted.taskId)?.warningMessage).toContain("未能恢复待发原文");
 		// 已送出的首条消息和 Plan 起步设置不随下一次手动续接重放。
-		await manager.refreshTaskTerminal(manualResume);
+		const afterDelivery = await restartRuntime(retry);
+		await afterDelivery.refreshTaskTerminal(manualResume);
 		expect(readForkCount()).toBe(4);
-		const resumedAfterDelivery = spawned[4];
+		const resumedAfterDelivery = spawned[5];
 		expect(resumedAfterDelivery.request.args).toContain(FORKED_CHILD_IDS[3]);
 		expect(resumedAfterDelivery.request.args).not.toContain("--mode=plan");
-		const resumedIncarnation = manager.getSummary("peer-early-crash")?.runtimeSessionIncarnationId;
+		const resumedIncarnation = afterDelivery.getSummary("peer-early-crash")?.runtimeSessionIncarnationId;
 		vi.useFakeTimers();
 		try {
 			resumedAfterDelivery.emitOutput(`\u001b]0;kanban-agy ${resumedIncarnation} idle ${FORKED_CHILD_IDS[3]}\u0007`);
@@ -2192,6 +2335,12 @@ rl.on("close", () => process.exit(0));
 			vi.useRealTimers();
 		}
 		detachEarlyCrashListener?.();
+		// 另一个运行时已消费记录。旧读者不能再投递，也不能永久卡住手动续接。
+		await expect(previousGeneration.refreshTaskTerminal(manualResume)).rejects.toThrow(/已停止本次投递/);
+		expect(spawned.at(-1)?.writes).toEqual([]);
+		expect(previousGeneration.getSummary(halted.taskId)?.warningMessage).toContain("再次手动续接将不补发");
+		await previousGeneration.refreshTaskTerminal(manualResume);
+		expect(spawned.at(-1)?.request.args).not.toContain("--mode=plan");
 
 		// 4d. 若 agy 打开复刻子会话失败并回落空输入框 idle -，停止延迟投递、显示复刻专用警告，并保留已落盘的子 ID
 		const failedOpenSummary = await manager.startTaskSession({
@@ -2293,6 +2442,7 @@ rl.on("close", () => process.exit(0));
 		const unattendedSpawnCount = spawned.length;
 		spawned[unattendedSpawnCount - 1].emitExit(1);
 		expect(manager.getSummary(unattendedTaskId)?.warningMessage).toContain("手动续接");
+		expect((await manager.getRestoreSnapshot(unattendedTaskId))?.snapshot).toContain("首条消息尚未投递");
 		expect(spawned).toHaveLength(unattendedSpawnCount);
 		const resumed = await manager.refreshTaskTerminal({ ...manualResume, taskId: unattendedTaskId });
 		expect(spawned).toHaveLength(unattendedSpawnCount + 1);
@@ -2303,9 +2453,48 @@ rl.on("close", () => process.exit(0));
 		unattended.emitOutput(
 			`\u001b]0;kanban-agy ${resumed.runtimeSessionIncarnationId} idle ${FORKED_CHILD_IDS[7]}\u0007`,
 		);
-		await waitForWrite(unattended);
+		await waitForSubmission(context, unattended);
 		expect(unattended.writes.join("")).toContain("后台复刻的首条消息");
-	}, 25_000);
+
+		// 原文只归所属工作区和宿主卡，永久删卡清理，写盘失败明确降级为内存。
+		const prompt = {
+			purpose: "fork" as const,
+			conversationId: FORKED_CHILD_IDS[3],
+			promptText: "待发原文",
+			startInPlanMode: false,
+		};
+		const pending = retainAntigravityForkPrompt(workspaceId, halted, prompt);
+		if (!pending.filePath) throw new Error("缺少持久记录");
+		expect(restoreAntigravityForkPrompt(workspaceId, halted)?.pending?.prompt).toEqual(prompt);
+		expect(restoreAntigravityForkPrompt("other", halted)?.pending).toBeUndefined();
+		writeFileSync(pending.filePath, "{");
+		expect(restoreAntigravityForkPrompt(workspaceId, halted)?.hint).toContain("未能恢复待发原文");
+		expect(restoreAntigravityForkPrompt(workspaceId, { ...halted, warningMessage: null })).toBeUndefined();
+		await discardAntigravityForkPromptsForDeletedTasks(workspaceId, ["host-task"]);
+		expect(restoreAntigravityForkPrompt(workspaceId, halted)?.pending).toBeUndefined();
+		const storageRoot = dirname(dirname(pending.filePath));
+		expect(existsSync(storageRoot)).toBe(false);
+		retainAntigravityForkPrompt(workspaceId, halted, prompt);
+		const shutdownFailure = createManager();
+		shutdownFailure.hydrateFromRecord({ [halted.taskId]: halted });
+		await shutdownFailure.refreshTaskTerminal(manualResume);
+		expect(existsSync(storageRoot)).toBe(false);
+		mkdirSync(storageRoot);
+		writeFileSync(dirname(pending.filePath), "阻止重新创建目录");
+		const stopped = await stopActiveTerminalAndAcpRuntimeSessionsForWorkspace({
+			terminalManager: shutdownFailure,
+			acpTaskSessionService: null,
+		});
+		expect(stopped.runtimeSessionSummariesForSafePersistence[0].warningMessage).toContain("未能恢复待发原文");
+		const fallback = retainAntigravityForkPrompt(workspaceId, halted, prompt);
+		expect(fallback.prompt).toEqual(prompt);
+		const warningMessage = pendingForkPromptHint(fallback);
+		expect(warningMessage).toContain("保存失败");
+		expect(restoreAntigravityForkPrompt(workspaceId, { ...halted, warningMessage })?.hint).toContain(
+			"未能恢复待发原文",
+		);
+		// 内部六次等待硬档合计 62 秒，另有多次 ACP 子进程冷启动与回收。
+	}, 105_000);
 
 	it("按四层优先级注入或清除 AGY_CLI_AUTO_COMPACT_OVERRIDE，并覆盖新开/续跑/大提示词/重启分支", async () => {
 		createIsolatedHome();
@@ -2679,19 +2868,7 @@ rl.on("close", () => process.exit(0));
 		expect(firstProc.request.args).toContain(FORKED_CHILD_IDS[1]);
 		const inc1 = startedSummary.runtimeSessionIncarnationId ?? "";
 		firstProc.emitOutput(`\u001b]0;kanban-agy ${inc1} idle ${FORKED_CHILD_IDS[1]}\u0007`);
-		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
-			context,
-			{
-				waitedForDescription: "等待新卡 Antigravity fork 首发提示词写入 PTY",
-				softDeadlineMsExpectedOnUncontendedHost: 2_000,
-				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
-			},
-			() => {
-				if (firstProc.writes.some((w) => w.includes("\r"))) return true;
-				if (firstProc.writes.length > 0) firstProc.emitOutput("echo");
-				return false;
-			},
-		);
+		await waitForSubmission(context, firstProc);
 		expect(firstProc.writes.join("")).toContain("从选定历史分叉开新卡");
 		firstProc.emitExit(0);
 
@@ -2741,19 +2918,11 @@ rl.on("close", () => process.exit(0));
 		expect(spawned).toHaveLength(2);
 	}, 25_000);
 
-	it("Antigravity Plan Mode 转录前置 /plan 时，实时确认与基线补证均将 promptSubmissionAcceptance 置为 accepted", async () => {
+	it("Antigravity Plan Mode 转录前置 /plan 时，实时确认与基线补证均将 promptSubmissionAcceptance 置为 accepted", async (context) => {
 		const home = createIsolatedHome();
 		const { spawned, spawner } = createFakePtyEnvironment();
 		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
 		managersToDispose.push(manager);
-
-		const waitForWrite = async (proc: (typeof spawned)[number]) => {
-			for (let i = 0; i < 60; i++) {
-				if (proc.writes.some((w) => w.includes("\r"))) return;
-				if (proc.writes.length > 0) proc.emitOutput("echo");
-				await new Promise((resolve) => setTimeout(resolve, 30));
-			}
-		};
 
 		// 1. 实时确认路径：原文不含 /plan ，转录记录 `/plan <原文>`
 		await manager.startTaskSession({
@@ -2772,7 +2941,7 @@ rl.on("close", () => process.exit(0));
 			onDeliveryOutcome: (outcome) => outcomesLive.push(outcome),
 		});
 		procLive.emitOutput(`\u001b]0;kanban-agy ${incLive} idle -\u0007`);
-		await waitForWrite(procLive);
+		await waitForSubmission(context, procLive);
 		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
 			"pending",
 		);
@@ -2806,7 +2975,7 @@ rl.on("close", () => process.exit(0));
 			onDeliveryOutcome: (outcome) => outcomesBase.push(outcome),
 		});
 		procBase.emitOutput(`\u001b]0;kanban-agy ${incBase} idle -\u0007`);
-		await waitForWrite(procBase);
+		await waitForSubmission(context, procBase);
 		expect(
 			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
 		).toBe("pending");
@@ -2830,5 +2999,5 @@ rl.on("close", () => process.exit(0));
 		expect(
 			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
 		).toBe("accepted");
-	});
+	}, 30_000);
 });

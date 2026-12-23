@@ -143,6 +143,11 @@ try {
 			entryPoints: ["src/index.ts"],
 			outfile: join(distributionDirectoryPath, "index.js"),
 		}),
+		buildBundleIntoStagingDirectory({
+			...shared,
+			entryPoints: ["src/chief-of-staff/model-host-entry.ts"],
+			outfile: join(distributionDirectoryPath, "chief-model-host.js"),
+		}),
 		// Codex 控制宿主监督进程；由该会话 PTY 持有，不进入通用 PTY host 的 build identity。
 		buildBundleIntoStagingDirectory({
 			...shared,
@@ -164,7 +169,7 @@ try {
 	]);
 
 	console.log(
-		"esbuild：已打包 cli.js、kanban-agent-hook-cli.js、index.js、agent-session-pty-host.js、codex-native-session-control-host.js 和 codex-draft-stash-editor.js",
+		"esbuild：已打包 cli.js、kanban-agent-hook-cli.js、index.js、chief-model-host.js、agent-session-pty-host.js、codex-native-session-control-host.js 和 codex-draft-stash-editor.js",
 	);
 
 	await copyFile(

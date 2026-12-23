@@ -3767,6 +3767,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						const summary = terminalManager.getSummary(taskId);
 						await recordAgentRaisedPendingUserDecision(workspaceScope.workspaceId, {
 							decisionId: `${taskId}:${salvaged.payload.decisionSourceId}`,
+							workspaceTaskId: currentCard.id,
+							nativeConversationSessionId: salvaged.payload.nativeConversationSessionId,
 							taskId,
 							workspaceId: workspaceScope.workspaceId,
 							agentId,
@@ -3874,7 +3876,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				};
 			}
 		},
-		answerAgentRaisedPendingUserDecision: async (workspaceScope, input) => {
+		answerAgentRaisedPendingUserDecision: async (workspaceScope, input, submission) => {
 			try {
 				const body = parseAnswerAgentRaisedPendingUserDecisionRequest(input);
 				const answerManager = await deps.getScopedTerminalManager(workspaceScope);
@@ -3931,9 +3933,63 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					}
 				}
 
+				const checkTarget = async (decision = beforeAnswerDecision) => {
+					if (
+						decision &&
+						beforeAnswerDecision &&
+						(decision.decisionId !== beforeAnswerDecision.decisionId ||
+							decision.taskId !== beforeAnswerDecision.taskId ||
+							!isDeepStrictEqual(decision.binding, beforeAnswerDecision.binding) ||
+							!isDeepStrictEqual(decision.orderedQuestions, beforeAnswerDecision.orderedQuestions))
+					)
+						throw new Error("问题已更新");
+					const binding = decision?.binding;
+					if (!binding) {
+						if (submission) throw new Error("问题代际未核实");
+						return;
+					}
+					const board = await loadWorkspaceBoardById(workspaceScope.workspaceId, { requireCompleteRead: true });
+					const card = assertTaskAllowsExecution(board, binding.workspaceTaskId, binding.taskCreatedAt);
+					// 自动动作的交接限制不能拦住当前主会话的本人作答，旧主会话不可借此接管。
+					if (
+						isTaskMainSessionHandoverSuspendingAutomaticActions(card) &&
+						resolveMainTaskConversationSessionId(card) !== binding.conversationSessionId
+					)
+						throw new Error("主会话正在交接");
+					for (const sessionId of new Set([binding.workspaceTaskId, binding.conversationSessionId])) {
+						await conversationSessions.assertAutomaticSessionResumeNotExplicitlyStopped(
+							workspaceScope,
+							sessionId,
+						);
+					}
+					const summary =
+						answerAcpService?.getSummary(binding.conversationSessionId) ??
+						answerManager.getSummary(binding.conversationSessionId);
+					if (
+						!summary ||
+						summary.agentId !== decision.agentId ||
+						summary.taskId !== decision.taskId ||
+						(summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId) !==
+							binding.workspaceTaskId ||
+						(decision.nativeConversationSessionId &&
+							summary.agentNativeConversationSessionIdentity?.nativeSessionId !==
+								decision.nativeConversationSessionId) ||
+						(submission &&
+							!decision.nativeConversationSessionId &&
+							(decision.reclaimedAt != null ||
+								resolveSessionFacets(summary).liveness !== "live" ||
+								!decision.originRuntimeSessionIncarnationId ||
+								decision.originRuntimeSessionIncarnationId !== summary.runtimeSessionIncarnationId))
+					)
+						throw new Error("会话归属已变或无法核实");
+				};
+				await checkTarget();
 				return await createAgentRaisedPendingUserDecisionAnswerDelivery({
+					submission,
+					checkTarget,
 					getSummary: (taskId) => answerAcpService?.getSummary(taskId) ?? answerManager.getSummary(taskId),
 					ensureTaskSessionReadyForDelivery: async ({ taskId, sessionTransport }) => {
+						await checkTarget();
 						// 三种 transport 的「让会话回到可投递状态」手法不同；返回 false 表示恢复不了、
 						// 这次投不出去（不是「答案丢了」——答案已经 durable 落库）。
 						// 关键：**不能只看 summary 是否存在**。会话被回收后账本条目与 summary 原样保留
@@ -3997,6 +4053,15 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						const deliverWithExistingQuestionConstraints = async (): Promise<
 							boolean | AgentRaisedPendingUserDecisionAnswerTransportReceipt
 						> => {
+							try {
+								await checkTarget();
+							} catch {
+								return {
+									status: "delivery_failed",
+									reason: "cancelled_before_delivery",
+									submissionMayHaveStarted: false,
+								};
+							}
 							if (sessionTransport === "acp_stdio_subprocess") {
 								const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
 								// ACP 的同步 summary 只代表已发出；等待有界的协议接受回执，不等待整轮结束。
@@ -4289,6 +4354,15 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								};
 							}
 							if (shouldDismissQuestionSelector) {
+								try {
+									await checkTarget();
+								} catch {
+									return {
+										status: "delivery_failed",
+										reason: "cancelled_before_delivery",
+										submissionMayHaveStarted: false,
+									};
+								}
 								const selectorDismissalOutcome =
 									await terminalManager.dismissAgentUserQuestionSelectorBeforeProgrammaticAnswerDelivery(
 										taskId,
@@ -4325,6 +4399,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								}
 								await validateCodexQuestionImmediatelyBeforeTerminalWrite?.();
 								await validateAntigravityQuestionImmediatelyBeforeTerminalWrite?.("before_terminal_write");
+								await checkTarget();
 								terminalSubmissionWasAuthorized = true;
 							};
 							const acceptedSummary = terminalManager.submitTaskChatInputWhenReady(taskId, text, {
@@ -5239,7 +5314,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								if (!resumeRequest) return { ok: false, summary: null, error: "协作会话的宿主任务不存在。" };
 								const resumed = await runtimeApi.startTaskSession(
 									workspaceScope,
-									resumeRequest,
+									// 冷恢复也要区分真人消息唤醒与手动续接，否则复刻首发会和新消息抢同一输入框。
+									resumeRequest.agentId === "antigravity"
+										? withReclaimedTaskSessionDeliveryWakeCause(
+												resumeRequest,
+												"pending_user_decision_answer_delivery_wake",
+											)
+										: resumeRequest,
 									undefined,
 									undefined,
 									explicitlyResumesStoppedHandover

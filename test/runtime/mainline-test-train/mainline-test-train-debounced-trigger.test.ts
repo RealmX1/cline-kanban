@@ -17,6 +17,7 @@ import {
 	shouldDetachTrainTrigger,
 } from "../../../scripts/trigger-mainline-test-train-debounced";
 import { DEFAULT_IDLE_DISPATCH_POLICY } from "../../../src/mainline-test-train/base-branch-sync-validation-planner";
+import { isDedicatedTrain, refreshAfterTrain } from "../../../src/mainline-test-train/dedicated-train";
 import {
 	type DebouncedTrainTriggerOptions,
 	type DebouncedTriggerState,
@@ -25,7 +26,7 @@ import {
 	mainlineTrainAlertRecordSchema,
 	readMainlineTrainAlertRecord,
 	resolveDebouncedTriggerPaths,
-	runDebouncedMainlineTestTrainTrigger as runDebouncedMainlineTestTrainTriggerRaw,
+	runDebouncedMainlineTestTrainTrigger as trigger,
 } from "../../../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import type { MainlineTrainDispatchEligibilityResult } from "../../../src/mainline-test-train/mainline-test-train-dispatch-gate";
 import type { readMainlineTrainRunTelemetrySidecar } from "../../../src/mainline-test-train/mainline-test-train-telemetry-sidecar";
@@ -86,6 +87,11 @@ function runDebouncedMainlineTestTrainTrigger(options: DebouncedTrainTriggerOpti
 			...options.deps,
 		},
 	});
+}
+
+// 继承宿主仓专机配置会改变原有防抖用例，只有隔离 Git 仓测试真实读取本机设置。
+function runDebouncedMainlineTestTrainTriggerRaw(options: DebouncedTrainTriggerOptions) {
+	return trigger({ dedicated: false, ...options });
 }
 
 const tempDirs: string[] = [];
@@ -695,6 +701,46 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect((await trigger("failed")).executed).toBe(0);
 	});
 
+	it("跨机协调延后仅尝试一次，保留待办给下次巡检", async () => {
+		let attempts = 0;
+		const result = await runDebouncedMainlineTestTrainTrigger({
+			repositoryPath: process.cwd(),
+			baseRef: "main",
+			stateRootDirectory: createTempStateDir(),
+			debounceSeconds: 0,
+			deps: {
+				sleep: async () => {
+					throw new Error("跨机等待不得在本轮重试");
+				},
+				readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }),
+				readRuntimeEnvironment: () => ({
+					platformKey: "darwin-arm64-node22",
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => null,
+				readLatestRun: async () => null,
+				executeTrain: async () => {
+					attempts += 1;
+					return {
+						result: { outcome: "already_running", holder: null, coordinationDeferred: "等待专机" },
+						triage: null,
+					};
+				},
+			},
+		});
+		expect(result).toMatchObject({
+			outcome: "deferred_pending_followup",
+			coordinationDeferred: "等待专机",
+			runsExecuted: 0,
+		});
+		expect(attempts).toBe(1);
+		expect(JSON.parse(readFileSync(result.stateFilePath, "utf8"))).toMatchObject({
+			requestGeneration: 1,
+			lastConsumedGeneration: 0,
+		});
+	});
+
 	it("already_running 等待耗尽时不误推进 lastConsumedGeneration，且防抖期分支消失不空转重抢锁", async () => {
 		const stateDir = createTempStateDir();
 		const gitCommonDirectory = resolveGitCommonDirectory(process.cwd());
@@ -814,6 +860,201 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(result.outcome).toBe("completed_failed");
 		expect(result.observedBaseSha).toBe(COMMIT_B);
 		expect(trainCalls).toBe(1);
+	});
+
+	it("专机只限制并发，状态与试运行沿用共享合批策略和显式配置", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "dedicated" });
+		const key = "kanban.mainlineTestTrain.dedicated";
+		const input = {
+			repositoryPath: repo.repositoryPath,
+			baseRef: "main",
+			environmentKeySha256: ENV_KEY_1,
+			watermark: null,
+			latestRun: null,
+			deps: { readBaseSnapshot: () => ({ commitSha: COMMIT_A, treeOid: TREE_A }) },
+		};
+		expect((await buildTrainStatusDispatchReadiness(input)).dedicated).toBe(false);
+		repo.runGit(["config", "--local", key, "true"]);
+		const status = await buildTrainStatusDispatchReadiness(input);
+		expect(status).toMatchObject({
+			dedicated: true,
+			maxConcurrentRuns: 1,
+			appliedPolicy: { minimumEffectiveCommits: 10, maxWaitMinutes: 360, minimumIntervalMinutes: 180 },
+		});
+		expect(isDedicatedTrain(repo.repositoryPath, "feature")).toBe(false);
+		expect(isDedicatedTrain(repo.repositoryPath, "refs/heads/main")).toBe(true);
+		expect((await refreshAfterTrain(repo.repositoryPath, "main"))?.message).toContain("Remote-first");
+		expect(parseTriggerCliArgs(["--wake-after-train"]).wakeAfterTrain).toBe(true);
+		expect(() => parseTriggerCliArgs(["--wake-after-train", "--dry-run"])).toThrow();
+		const refresh = vi.fn(async () => null);
+		const dry = await trigger({
+			...input,
+			dryRun: true,
+			stateRootDirectory: createTempStateDir(),
+			idleDispatchPolicy: { minimumEffectiveCommits: 12 },
+			deps: {
+				...input.deps,
+				refreshAfterTrain: refresh,
+				readRuntimeEnvironment: () => ({
+					platformKey: "darwin-arm64-node22",
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => null,
+				readLatestRun: async () => null,
+			},
+		});
+		expect(dry.dispatchEligibility?.appliedPolicy.minimumEffectiveCommits).toBe(12);
+		expect(refresh).not.toHaveBeenCalled();
+		repo.runGit(["config", "--local", "--add", key, "false"]);
+		expect(await buildTrainStatusDispatchReadiness(input)).toMatchObject({ dedicated: false, maxConcurrentRuns: 2 });
+	});
+
+	it("专机已建基线时，一个普通提交不会绕过合批门槛", async () => {
+		const repo = createIsolatedGitTestWorkspaceFixture().createNonBareRepository({
+			repositoryDirectoryName: "dedicated-batching",
+			initialBranchName: "main",
+		});
+		repo.runGit(["config", "--local", "kanban.mainlineTestTrain.dedicated", "true"]);
+		const commit = (value: number) => {
+			writeFileSync(join(repo.repositoryPath, "example.ts"), `export const value = ${value};\n`);
+			return repo.commitAllRepositoryFilesAtDate({
+				message: `value ${value}`,
+				authorAndCommitterIsoDate: "2026-12-19T00:00:00Z",
+			});
+		};
+		const watermark = makeWatermark(commit(1), repo.runGit(["rev-parse", "HEAD^{tree}"]).stdout.trim());
+		commit(2);
+		const input = { repositoryPath: repo.repositoryPath, baseRef: "main" };
+		const status = await buildTrainStatusDispatchReadiness({
+			...input,
+			environmentKeySha256: ENV_KEY_1,
+			watermark,
+			latestRun: null,
+		});
+		expect(status).toMatchObject({
+			dedicated: true,
+			maxConcurrentRuns: 1,
+			wouldDispatchNow: false,
+			delta: { effectiveCommitCount: 1 },
+		});
+		const dry = await trigger({
+			...input,
+			stateRootDirectory: createTempStateDir(),
+			dryRun: true,
+			deps: {
+				...FORBID_REAL_CLI_DEPS,
+				readRuntimeEnvironment: () => ({
+					platformKey: watermark.platformKey,
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readWatermark: async () => watermark,
+				readLatestRun: async () => null,
+			},
+		});
+		expect(dry.dispatchEligibility).toMatchObject({
+			eligible: false,
+			deltaEvaluationReason: "insufficient_effective_commits",
+		});
+	});
+
+	it.each([true, false])("专机完车立即刷新，连续三趟交接待办，刷新失败保留已验证结果（成功 %s）", async (success) => {
+		const targets = [COMMIT_A, COMMIT_B, COMMIT_C, "4".repeat(40)];
+		const executed: string[] = [];
+		let current = COMMIT_A;
+		const refresh = vi.fn(async () => {
+			if (success) current = targets[executed.length] ?? current;
+			return success ? null : { message: "offline", blocked: true };
+		});
+		const stateRootDirectory = createTempStateDir();
+		const start = () =>
+			runDebouncedMainlineTestTrainTrigger({
+				repositoryPath: process.cwd(),
+				baseRef: "main",
+				dedicated: true,
+				stateRootDirectory,
+				deps: {
+					now: () => 100_000,
+					sleep: async () => {
+						throw new Error("专机不应防抖等待");
+					},
+					readBaseSnapshot: () => ({ commitSha: current, treeOid: TREE_A }),
+					readRuntimeEnvironment: () => ({
+						platformKey: "darwin-arm64-node22",
+						environmentKeySha256: ENV_KEY_1,
+						webEnvironmentKeySha256: null,
+					}),
+					readWatermark: async () => null,
+					readLatestRun: async () => null,
+					refreshAfterTrain: refresh,
+					executeTrain: async () => {
+						executed.push(current);
+						return makeTrainOutput("passed", current, TREE_A, `pass-${executed.length}`);
+					},
+				},
+			});
+		const result = await start();
+		expect(executed).toEqual(success ? targets.slice(0, 3) : [COMMIT_A]);
+		expect(refresh).toHaveBeenCalledTimes(executed.length);
+		if (success) {
+			expect(result).toMatchObject({ requestImmediateFollowup: true, outcome: "deferred_pending_followup" });
+			expect(await start()).toMatchObject({ runsExecuted: 1, outcome: "completed_passed" });
+			expect(executed).toEqual(targets);
+		} else expect(result).toMatchObject({ refreshWarning: "offline", outcome: "completed_passed" });
+	});
+
+	it("专机离线时保留在途多次更新的最新快照，已绿目标不重复运行", async () => {
+		let current = COMMIT_A;
+		const executed: string[] = [];
+		let watermark: PlatformGreenWatermark | null = null;
+		const options: DebouncedTrainTriggerOptions = {
+			repositoryPath: process.cwd(),
+			baseRef: "main",
+			dedicated: true,
+			stateRootDirectory: createTempStateDir(),
+			deps: {
+				readRuntimeEnvironment: () => ({
+					platformKey: "darwin-arm64-node22",
+					environmentKeySha256: ENV_KEY_1,
+					webEnvironmentKeySha256: null,
+				}),
+				readBaseSnapshot: () => ({ commitSha: current, treeOid: current === COMMIT_A ? TREE_A : TREE_B }),
+				readWatermark: async () => watermark,
+				readLatestRun: async () => null,
+				refreshAfterTrain: async () =>
+					current === COMMIT_C && executed.length === 1 ? { message: "offline", blocked: true } : null,
+				executeTrain: async () => {
+					const target = current;
+					executed.push(target);
+					const tree = target === COMMIT_A ? TREE_A : TREE_B;
+					watermark = makeWatermark(target, tree);
+					if (target === COMMIT_A) {
+						current = COMMIT_B;
+						await Promise.resolve();
+						current = COMMIT_C;
+					}
+					return makeTrainOutput("passed", target, tree, "done");
+				},
+			},
+		};
+		expect(await runDebouncedMainlineTestTrainTrigger(options)).toMatchObject({
+			runsExecuted: 1,
+			lastRunId: "done",
+			outcome: "deferred_pending_followup",
+			refreshWarning: "offline",
+		});
+		expect(executed).toEqual([COMMIT_A]);
+		expect(await runDebouncedMainlineTestTrainTrigger(options)).toMatchObject({
+			runsExecuted: 1,
+			outcome: "completed_passed",
+		});
+		expect(await runDebouncedMainlineTestTrainTrigger(options)).toMatchObject({
+			runsExecuted: 0,
+			outcome: "already_green",
+		});
+		expect(executed).toEqual([COMMIT_A, COMMIT_C]);
 	});
 
 	it("运行期间 main 持续前移触发自动跟进并受 maxConsecutiveRuns 封顶，同时正确记录/解决隔离告警", async () => {
@@ -2517,16 +2758,19 @@ describe("mainline-test-train-debounced-trigger", () => {
 		const commits = [COMMIT_A, COMMIT_B, COMMIT_C];
 		let commitIdx = 0;
 		let capDispatchedRunId: string | null = null;
-		const cappedResult = await runDebouncedMainlineTestTrainTrigger({
+		let failFollowup = false;
+		const capOptions: DebouncedTrainTriggerOptions = {
 			repositoryPath: process.cwd(),
 			baseRef: "main",
 			stateRootDirectory: capStateDir,
+			dedicated: true,
 			debounceSeconds: 0,
 			followupDebounceSeconds: 0,
 			maxConsecutiveRuns: 2,
 			alertRemediationDispatchPolicy: { enabled: true },
 			env: {},
 			deps: {
+				refreshAfterTrain: async () => null,
 				now: () => Date.parse("2026-12-14T10:00:00.000Z"),
 				sleep: async () => {},
 				readBaseSnapshot: () => ({ commitSha: commits[Math.min(commitIdx, 2)] ?? COMMIT_C, treeOid: TREE_A }),
@@ -2540,6 +2784,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 				executeTrain: async () => {
 					const sha = commits[commitIdx] ?? COMMIT_C;
 					commitIdx += 1;
+					if (failFollowup && commitIdx === 2) throw new Error("second run failed");
 					return makeTrainOutput("failed", sha, TREE_A, `run-cap-fail-${commitIdx}`, {
 						failingTestFiles: ["test/runtime/cap.test.ts"],
 						triageReportPath: join(capStateDir, `triage-cap-${commitIdx}.json`),
@@ -2562,12 +2807,22 @@ describe("mainline-test-train-debounced-trigger", () => {
 					};
 				},
 			},
-		});
+		};
+		const cappedResult = await runDebouncedMainlineTestTrainTrigger(capOptions);
+		expect(cappedResult.requestImmediateFollowup).toBe(true);
 		expect(cappedResult.outcome).toBe("deferred_pending_followup");
 		expect(cappedResult.runsExecuted).toBe(2);
 		expect(capDispatchedRunId).toBe("run-cap-fail-2");
 		expect(cappedResult.remediationDispatch?.status).toBe("dispatched");
 		expect(cappedResult.remediationDispatch?.targetTaskId).toBe("mon-cap-latest");
+
+		failFollowup = true;
+		commitIdx = 0;
+		capDispatchedRunId = null;
+		await expect(
+			runDebouncedMainlineTestTrainTrigger({ ...capOptions, stateRootDirectory: createTempStateDir() }),
+		).rejects.toThrow("second run failed");
+		expect(capDispatchedRunId).toBe("run-cap-fail-1");
 
 		// C) TOCTOU 重抢锁失败提前退出（runsExecuted > 0 且已写下 open 告警）-> 同样执行派单并返回 remediationDispatch
 		const reacquireFailDir = createTempStateDir();

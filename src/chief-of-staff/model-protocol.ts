@@ -1,0 +1,42 @@
+import { z } from "zod";
+import { choice } from "./topics";
+
+// 只传推理所需的数据，不透传运行时上下文、本人会话、凭证或调用目标。
+const id = z.string().uuid();
+const text = z.string().max(65536);
+const opening = z.strictObject({
+	longTerm: text,
+	shortTerm: text,
+	gaps: z.array(text),
+	decisions: z.array(
+		z.strictObject({
+			reference: text,
+			status: text,
+			content: text,
+			quote: text,
+			source: text,
+			date: text,
+		}),
+	),
+	asOf: text,
+});
+export const inference = z.discriminatedUnion("kind", [
+	z.strictObject({ kind: z.literal("choose"), text }),
+	z.strictObject({ kind: z.literal("seed") }),
+	z.strictObject({ kind: z.literal("interpret"), text, subject: text, cancelled: z.array(text) }),
+	z.strictObject({ kind: z.literal("turn"), text, threadId: id.optional(), forkFrom: id.optional(), opening }),
+	z.strictObject({ kind: z.literal("read"), text, threadId: id }),
+]);
+export const modelRequest = z.union([z.strictObject({ id, request: inference }), z.strictObject({ cancel: id })]);
+export const interpretationResult = z.union([
+	z.strictObject({ kind: z.enum(["issue", "revise", "withdraw"]), quote: text }),
+	z.strictObject({ kind: z.enum(["clarify", "unrelated", "continue"]) }),
+]);
+export const modelResponse = z.union([
+	z.strictObject({ ready: z.literal(true) }),
+	z.strictObject({ id, threadId: id, turnId: text.min(1) }),
+	z.strictObject({ id, failed: z.literal(true) }),
+	z.strictObject({ id, value: z.union([text, choice, interpretationResult, z.null()]) }),
+]);
+export type ModelResponse = z.infer<typeof modelResponse>;
+export type ModelRequest = z.infer<typeof inference>;

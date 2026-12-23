@@ -38,6 +38,10 @@ export const DOMAIN_INTEGRATION_TEST_RULES: readonly DomainIntegrationTestRule[]
 		integrationTestGlobs: ["test/integration/backlog-task-start-readiness-through-runtime.integration.test.ts"],
 	},
 	{
+		sourcePrefixes: ["src/chair/", "src/chief-of-staff/"],
+		integrationTestGlobs: ["test/integration/chair-*.integration.test.ts"],
+	},
+	{
 		sourcePrefixes: ["src/codex-conversation-storage/"],
 		integrationTestGlobs: ["test/integration/codex-conversation-storage-*.integration.test.ts"],
 	},

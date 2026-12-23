@@ -27,9 +27,7 @@ describe("独立部署执行器真实子进程恢复", { timeout: 100_000 }, () 
 		const executionDirectory = realpathSync(mkdtempSync(join(ignoredTestResults, "isolated-process-recovery-")));
 		onTestFinished(() => rmSync(executionDirectory, { recursive: true, force: true }));
 		const executable = join(executionDirectory, "local-deployment-execution.mjs");
-		buildSync({
-			entryPoints: [join(repositoryRoot, "src/deployment/local-deployment-execution-command-line.ts")],
-			outfile: executable,
+		const bundle = {
 			bundle: true,
 			platform: "node",
 			format: "esm",
@@ -38,6 +36,27 @@ describe("独立部署执行器真实子进程恢复", { timeout: 100_000 }, () 
 			logLevel: "silent",
 			banner: {
 				js: 'import { createRequire as createBundledRequire } from "node:module"; const require = createBundledRequire(import.meta.url);',
+			},
+		} as const;
+		buildSync({
+			...bundle,
+			external: [...bundle.external],
+			entryPoints: [join(repositoryRoot, "src/deployment/local-deployment-execution-command-line.ts")],
+			outfile: executable,
+		});
+		// 单独模拟历史执行器已开始的发布，不能让新版 CLI 接受未验证的旧清单。
+		const legacy = join(executionDirectory, "historical-executor.mjs");
+		buildSync({
+			...bundle,
+			external: [...bundle.external],
+			outfile: legacy,
+			stdin: {
+				resolveDir: repositoryRoot,
+				contents: [
+					'import {executeLocalDeploymentStages} from "./src/deployment/local-deployment-execution.ts";',
+					'import {runLocalDeploymentCommandPreservingOriginalOutput as runCommand} from "./src/deployment/local-deployment-execution-process.ts";',
+					"await executeLocalDeploymentStages(process.argv[2],{runCommand});",
+				].join("\n"),
 			},
 		});
 		const candidate = join(executionDirectory, "candidate-distribution");
@@ -110,9 +129,9 @@ if (stage === 'bound-effect-proof') {
 }
 `,
 		);
-		async function invoke(arguments_: string[]) {
+		async function invoke(arguments_: string[], program = executable) {
 			const child = children.register(
-				spawn(process.execPath, [executable, ...arguments_], {
+				spawn(process.execPath, [program, ...arguments_], {
 					cwd: repository.repositoryPath,
 					stdio: ["ignore", "pipe", "pipe"],
 					env: gitFixture.createIsolatedChildProcessEnvironment({
@@ -168,7 +187,10 @@ if (stage === 'bound-effect-proof') {
 			"--execution-directory",
 			executionDirectory,
 		]);
-		const first = await invoke(["run", "--execution-directory", executionDirectory]);
+		const denied = await invoke(["run", "--execution-directory", executionDirectory]);
+		expect(denied.exitCode).not.toBe(0);
+		expect(denied.stderr + denied.stdout).toContain("旧清单缺少完整前验证据");
+		const first = await invoke([executionDirectory], legacy);
 		expect(first.signal).toBe("SIGKILL");
 		// 旧执行器已经退出，内核锁由操作系统释放；不修改不存在的旧租约目录。
 		const resumed = await invoke(["run", "--execution-directory", executionDirectory]);

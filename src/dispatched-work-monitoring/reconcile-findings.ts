@@ -159,6 +159,7 @@ export function reconcileFindingsIntoPendingItems(input: ReconcileInput): Reconc
 					finding.ruleId === "patrol" && typeof finding.facts.patrolRunId === "string"
 						? { kind: "patrol", patrolRunId: finding.facts.patrolRunId }
 						: { kind: "rule", ruleId: finding.ruleId, originIncidentCode: rule.originIncidentCode },
+				reopenedGeneration: "initial",
 				firstDetectedAt: now,
 				detectedAt: now,
 				earliestSignAt: finding.earliestSignAt,
@@ -224,6 +225,7 @@ export function reconcileFindingsIntoPendingItems(input: ReconcileInput): Reconc
 						: existing.source,
 				subject,
 				status: "open",
+				reopenedGeneration: input.createItemId(),
 				closure: null,
 				temporaryAction: isNewOccurrence ? { state: "none" } : existing.temporaryAction,
 				lastObservedAt: now,

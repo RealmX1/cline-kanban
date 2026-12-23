@@ -62,6 +62,7 @@ import {
 	type RuntimeShortcutPickerIconId,
 } from "@/components/shared/runtime-shortcut-icons";
 import { SubscriptionQuotaSettingsSection } from "@/components/subscription-quota-settings-section";
+import { TaskCardCornerLayoutSettings } from "@/components/task-card-corner-layout-settings";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -1467,7 +1468,7 @@ function RuntimeSettingsDialogForm({
 			contentClassName="!max-w-[780px]"
 		>
 			<DialogHeader title="Settings" icon={<Settings size={16} />} />
-			<div className="flex h-[min(480px,60vh)]">
+			<div className="flex min-h-0 h-[min(760px,70dvh)] flex-auto">
 				<SettingsNav items={navItems} activeId={activeSection} onSelect={handleNavSelect} />
 				<div
 					ref={bodyRef}
@@ -1498,7 +1499,10 @@ function RuntimeSettingsDialogForm({
 								variant="default"
 								icon={<Network size={13} />}
 								data-testid="settings-open-peer-management-button"
-								onClick={onOpenPeerKanbanInstanceManagement}
+								onClick={(event) => {
+									event.currentTarget.focus({ preventScroll: true });
+									onOpenPeerKanbanInstanceManagement();
+								}}
 							>
 								打开跨实例管理面板
 							</Button>
@@ -2594,6 +2598,7 @@ function RuntimeSettingsDialogForm({
 						<h6 className="text-[12px] font-semibold uppercase tracking-wider text-text-secondary mt-5 mb-2">
 							Layout
 						</h6>
+						<TaskCardCornerLayoutSettings />
 						<Button size="sm" onClick={resetLayoutCustomizations}>
 							Reset layout
 						</Button>
@@ -2708,6 +2713,20 @@ function RuntimeSettingsDialogForm({
 									onClick={() =>
 										setShortcuts((current) => current.filter((_, itemIndex) => itemIndex !== shortcutIndex))
 									}
+								/>
+								<input
+									value={shortcut.description ?? ""}
+									onChange={(event) => {
+										const description = event.target.value;
+										setShortcuts((current) =>
+											current.map((item, index) =>
+												index === shortcutIndex ? { ...item, description } : item,
+											),
+										);
+									}}
+									aria-label={`${shortcut.label} 快捷命令用途`}
+									placeholder="用途说明（可选）"
+									className="col-span-2 col-start-2 h-7 w-full rounded-md border border-border bg-surface-2 px-2 text-xs text-text-primary placeholder:text-text-tertiary focus:border-border-focus focus:outline-none"
 								/>
 							</div>
 						))}

@@ -137,7 +137,7 @@ async function verifyPublicationApproval(path: string, approval: string, signatu
 }
 
 /**
- * 候选即将公开前的最后一道检查：返回拒绝的原因，或 null 放行。
+ * 候选推送前的最后一道检查：返回拒绝的原因，或 null 放行。
  * 它跑在主线锁里，调用方必须自己限时，出错时返回 null。
  */
 export type PublicationRefusalCheck = () => Promise<string | null>;
@@ -226,7 +226,7 @@ async function syncLocked(
 			!(await verifyPublicationApproval(path, approval, action.approvePublication ?? ""))) ||
 		!current.some((entry) => entry.name === pending && entry.oid === candidate)
 	)
-		throw new Error("请先 prepare，核对全部待公开历史并提供对应的验证 SHA 和发布授权。");
+		throw new Error("请先 prepare，核对全部待推送历史并提供对应的验证 SHA 和发布授权。");
 	if (action.handbackRecheck instanceof Error) throw action.handbackRecheck;
 	if (approvalMode === "prompt" && !confirmed) {
 		action.handbackRecheck?.assertCurrent?.();
@@ -318,14 +318,14 @@ export async function syncTask(
 	refusePublication?: PublicationRefusalCheck,
 ) {
 	const ref = await publicMainRef(path);
-	if (!ref) throw new Error("当前项目未启用 Public-first v1。");
+	if (!ref) throw new Error("当前项目未启用 Remote-first v1。");
 	const run = async (confirmed?: string) => {
 		// 验证结束时下一张卡可能正在 prepare。只等发布所需的锁，拿到后仍从头复核。
 		const waitMs = confirmed ? 60_000 : action.mode === "publish" ? 10_000 : 0;
 		const deadline = performance.now() + waitMs;
 		// 每次等待结束都再尝试一次，覆盖最后一段等待期间释放的锁。
 		while (true) {
-			const lock = await tryAcquireBaseRefLock({ repoPath: path, baseRef: "main", ownerLabel: "public-first" });
+			const lock = await tryAcquireBaseRefLock({ repoPath: path, baseRef: "main", ownerLabel: "remote-first" });
 			if (lock.acquired)
 				return syncLocked(path, ref, action, confirmed, refusePublication).finally(() => lock.lock.release());
 			if (!waitMs) throw new Error("主线操作进行中，请稍后重试。");
@@ -334,7 +334,7 @@ export async function syncTask(
 			await delay(Math.min(1000, Math.ceil(remaining)));
 		}
 		throw new Error(
-			confirmed ? "主线锁等待超时，请重新核对公开范围。" : "主线锁等待超时，已保留原候选，请稍后重试发布。",
+			confirmed ? "主线锁等待超时，请重新核对推送范围。" : "主线锁等待超时，已保留原候选，请稍后重试发布。",
 		);
 	};
 	let result = await run();
@@ -343,15 +343,15 @@ export async function syncTask(
 		const { base, candidate, approval } = result;
 		const gitDirectoryHash = digest(await git(path, ["rev-parse", "--absolute-git-dir"]));
 		if (!confirm || !(await confirm({ base, candidate, approval, gitDirectoryHash })))
-			throw new Error("公开推送未获确认。已保留候选，可重新准备。");
+			throw new Error("远端推送未获确认。已保留候选，可重新准备。");
 		result = await run(approval);
-		if (result.outcome === "confirm") throw new Error("公开确认已失效。");
+		if (result.outcome === "confirm") throw new Error("推送确认已失效。");
 	}
 	if (result.outcome !== "integrated") return result;
 	const local = await refreshLocalBaseFromPublicRemote({
 		repoPath: path,
 		baseRef: "main",
-		ownerLabel: "public-first-accepted",
+		ownerLabel: "remote-first-accepted",
 		observedPublicTip: "base" in result ? (result.base ?? undefined) : undefined,
 	}).catch(() => null);
 	return { ...result, localStatus: local?.status ?? "unknown" };

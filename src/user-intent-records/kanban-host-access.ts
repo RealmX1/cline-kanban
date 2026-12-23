@@ -1,5 +1,5 @@
 // 接口 host-access.ts 的真实实现。这个模块里只有本文件直接读看板的状态和复用看板的转录读取；
-// 都是只读调用，发消息与查建卡人两件事由命令层把看板现成的函数传进来。
+// 发消息与查建卡人由命令层传入。驾驶舱确认索引的首次升级由运行时补读时在处理锁内完成。
 import { readFile, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,12 @@ import {
 	statCodexTranscriptReadSource,
 } from "../agent-session-history/codex-transcript-read-source";
 import { parseTranscriptToSessionExtractionTrace } from "../agent-session-history/session-context-core-transcript-bridge";
+import {
+	handlingDirectory,
+	listConfirmedCockpitRecords,
+	readCockpitEvidenceByRecordId,
+	withRecordLock,
+} from "../cockpit/records";
 import type { QueuedTaskPromptDeliveryEntry } from "../core/api-contract";
 import { resolveManagedTaskPromptDeliveryMetadata } from "../core/managed-task-prompt-delivery";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
@@ -24,6 +30,7 @@ import {
 	readTaskMessageInjectionLedger,
 	type TaskMessageInjectionRecord,
 } from "../core/task-message-injection-ledger";
+import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
 import { readDailyWorkProgressStatisticsStore } from "../daily-work-progress-statistics/daily-work-progress-statistics-store";
 import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
@@ -35,6 +42,13 @@ import {
 	loadPersistedWorkspaceSessionsById,
 	loadWorkspaceBoardById,
 } from "../state/workspace-state";
+import {
+	BROWSER_UTTERANCE_SCHEMA_VERSION,
+	type BrowserRecord,
+	BrowserRecordError,
+	browserRecordSchema,
+	collectBrowserRecord,
+} from "./browser-records";
 import type {
 	HostDeliveryRecord,
 	HostMessageDeliveryReport,
@@ -42,13 +56,25 @@ import type {
 	HostSession,
 	HostTaskCard,
 	HostTranscriptRead,
+	ReadCockpitEvidence,
 	UserIntentHostAccess,
 } from "./host-access";
+import { containsQuotaPercentage } from "./quota-status-talk";
+import {
+	ensureRecordsRoot,
+	fileExists,
+	isMissingFileError,
+	RecordsLockTimeout,
+	type RecordsStorage,
+	recordsPaths,
+	writeJsonFileAtomic,
+} from "./records-storage";
 import {
 	KANBAN_DELIVERY_MESSAGE_TYPES,
 	type KanbanDeliveryMessageType,
 	type ParsedUserInput,
 } from "./utterance-collection";
+import { sha256Hex } from "./utterance-index";
 
 /** 第一版只收这两种 agent 的会话：只有它们的转录形状对着真实会话核对过。 */
 export const AGENTS_WITH_VERIFIED_TRANSCRIPT_SHAPES: readonly string[] = ["claude", "codex"];
@@ -284,6 +310,8 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 						workspaceId,
 						taskId: card.id,
 						taskCreatedAt: card.createdAt,
+						initialPrompt: buildTaskSessionStartRequestFromBoardCard(card).prompt,
+						fromIndependentTaskDraft: !!card.independentTaskCreationProvenance,
 						columnId: column.id,
 						isShelved: card.taskShelvingState?.isShelved === true,
 						executionOnOtherDevice: isTaskCardMovedOutToPeerInstance(card),
@@ -454,4 +482,231 @@ export function createKanbanHostAccess(dependencies: KanbanHostAccessDependencie
 			return scan.allowed ? null : "含额度或用量信息";
 		},
 	};
+}
+
+/**
+ * 只消费本机运行时已提交的本人证据。读取不到不能推断已取消、未送达或允许重发。
+ * 多问共用一次处理记录，逐题核对后整组交给原话模块去重，不从投递回显补正文。
+ */
+export async function collectCockpitRecord(
+	storage: RecordsStorage,
+	recordId: string,
+	readEvidence: ReadCockpitEvidence = readCockpitEvidenceByRecordId,
+): Promise<
+	"collected" | "duplicate" | "unavailable" | "missing_instance" | "ignored" | "invalid" | "filtered" | "conflict"
+> {
+	const evidence = readEvidence(recordId);
+	if (!evidence) return "unavailable";
+	const { actor, receipt, action, answers } = evidence;
+	const fields = browserRecordSchema.shape;
+	if (
+		actor.kind !== "browser" ||
+		!fields.browserSessionId.safeParse(actor.sessionId).success ||
+		!fields.channel.safeParse(receipt.channel).success ||
+		!fields.recordedAt.safeParse(receipt.recordedAt).success ||
+		![recordId, receipt.requestId, receipt.itemId, receipt.occurrenceId, receipt.revision].every(
+			(id) => fields.recordId.safeParse(id).success,
+		) ||
+		receipt.recordId !== recordId ||
+		receipt.requestId !== action.requestId ||
+		receipt.itemId !== action.itemId ||
+		receipt.occurrenceId !== action.occurrenceId ||
+		receipt.revision !== action.expectedRevision ||
+		receipt.kind !== action.kind ||
+		receipt.channel !== action.channel
+	)
+		return "invalid";
+	if (receipt.missingInstanceId && actor.instanceId?.trim()) return "invalid";
+	if (action.kind !== "answer" && action.kind !== "comment") {
+		const expected = action.kind === "cancelUnreceived" ? "cancelled" : "recorded";
+		return !answers.length && receipt.result === expected ? "ignored" : "invalid";
+	}
+	// 被终端答复取代只改变最终采用的答案，不会抹掉本人已提交的那句话。
+	if (receipt.result !== "recorded" && !(action.kind === "answer" && receipt.result === "superseded"))
+		return "invalid";
+	const entries: BrowserRecord["entries"] = [];
+	// 选择依据原始选项核验。当前驾驶舱无自由文字的撰写记录，保留引文，不推断整条键入。
+	if (action.kind === "comment") {
+		if (answers.length) return "invalid";
+		if (
+			action.point !== undefined &&
+			(!action.point ||
+				!action.partId?.trim() ||
+				![action.point.x, action.point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 1))
+		)
+			return "invalid";
+		entries.push({ text: action.text, composed: true });
+	} else {
+		if (!answers.length || action.orderedQuestionAnswers.length !== answers.length) return "invalid";
+		for (const [index, question] of answers.entries()) {
+			const given = action.orderedQuestionAnswers[index];
+			const options = new Map(question.options.map((o) => [o.optionId, o.label]));
+			if (
+				!given ||
+				!question.question.trim() ||
+				options.size !== question.options.length ||
+				question.options.some((o) => !o.optionId.trim() || !o.label.trim()) ||
+				given.freeformText !== question.text ||
+				given.selectedOptionIds.length !== question.labels.length ||
+				new Set(given.selectedOptionIds).size !== given.selectedOptionIds.length ||
+				given.selectedOptionIds.some((id, i) => options.get(id) !== question.labels[i])
+			)
+				return "invalid";
+			entries.push({
+				text: question.text ?? "",
+				composed: true,
+				question: {
+					itemId: receipt.itemId,
+					occurrenceId: receipt.occurrenceId,
+					revision: receipt.revision,
+					questionId: action.questionId,
+					decisionQuestionId: given.decisionQuestionId,
+					text: question.question,
+					optionIds: question.options.map((o) => o.optionId),
+					selectedOptionIds: [...given.selectedOptionIds],
+					options: question.options.map((o) => o.label),
+					selected: [...question.labels],
+				},
+			});
+		}
+	}
+	const commentTarget =
+		action.kind === "comment"
+			? {
+					itemId: receipt.itemId,
+					occurrenceId: receipt.occurrenceId,
+					revision: receipt.revision,
+					questionId: action.questionId,
+					partId: action.partId,
+					parentId: action.parentId,
+					question: evidence.question,
+				}
+			: undefined;
+	// 归属缺失时不能构造可落盘记录，仍须按原话的规则识别损坏的答卷和评论。
+	if (receipt.missingInstanceId || !actor.instanceId?.trim()) {
+		if (!fields.commentTarget.safeParse(commentTarget).success || !fields.entries.safeParse(entries).success)
+			return "invalid";
+		if (
+			action.kind === "answer" &&
+			new Set(entries.map((e) => e.question?.decisionQuestionId)).size !== entries.length
+		)
+			return "invalid";
+		return "missing_instance";
+	}
+	try {
+		const added = await collectBrowserRecord(
+			storage,
+			{
+				v: BROWSER_UTTERANCE_SCHEMA_VERSION,
+				...(action.kind === "answer" ? { answerPrompt: evidence.question } : {}),
+				...(commentTarget ? { commentTarget } : {}),
+				instanceId: actor.instanceId,
+				recordId,
+				browserSessionId: actor.sessionId,
+				recordedAt: receipt.recordedAt,
+				channel: receipt.channel,
+				kind: action.kind,
+				entries,
+			},
+			{
+				actor: "verified_browser",
+				sessionId: actor.sessionId,
+				rejectText: (text) =>
+					!scanOutboundWorkingAgentPromptForQuotaLeakage(text).allowed || containsQuotaPercentage(text),
+			},
+		);
+		return added ? "collected" : "duplicate";
+	} catch (error) {
+		if (error instanceof BrowserRecordError) return error.reason;
+		throw error;
+	}
+}
+
+/** 只有不存在才从头读。游标的版本、确认号和记录号都由驾驶舱核对。 */
+async function readCockpitCursor(path: string): Promise<string | null> {
+	let raw: string;
+	try {
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if (isMissingFileError(error)) return null;
+		throw error;
+	}
+	const cursor: unknown = JSON.parse(raw);
+	if (typeof cursor !== "string" || !cursor.length) throw new Error("驾驶舱游标损坏");
+	return cursor;
+}
+
+export class CockpitCollectionBusy extends Error {}
+
+// 进度展示以当前本机运行目录分隔，身份库损坏时也要能读到暂停提示。此路径不作游标。
+export function cockpitProgressPath(storage: RecordsStorage) {
+	return recordsPaths.cockpitProgress(storage.rootDirectory, sha256Hex(getRuntimeHomePath()));
+}
+
+/**
+ * 仅供本机运行时补读。驾驶舱锁只围住取页和可能的首次确认索引升级。
+ * 每条分别持有本机游标锁。原话落盘后若中断，重读同一条时由原话库按记录号判重。
+ */
+export async function collectConfirmedCockpitRecords(
+	storage: RecordsStorage,
+	stopped: () => boolean = () => false,
+	onMissingInstance?: () => void,
+) {
+	const report = { caughtUp: false, collected: 0, duplicate: 0, ignored: 0, missing_instance: 0, filtered: 0 };
+	let failure = "驾驶舱实例身份或补读进度不可读";
+	try {
+		const identity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated();
+		// 本机尚未初始化时也可能已有留中记录。身份建立后允许重读，绝不据此回填旧记录。
+		const source = identity ? `instance:${identity.persistentKanbanInstanceId}` : `directory:${getRuntimeHomePath()}`;
+		const path = recordsPaths.cockpitCursor(storage.rootDirectory, sha256Hex(source));
+		pages: while (!stopped()) {
+			failure = "驾驶舱确认号不连续、游标不匹配或证据不可读";
+			let cursor = await readCockpitCursor(path);
+			if (!(await fileExists(handlingDirectory()))) {
+				if (cursor !== null) throw new Error(failure);
+				report.caughtUp = true;
+				break;
+			}
+			const page = await withRecordLock(async () => listConfirmedCockpitRecords({ afterCursor: cursor }), 0);
+			if (page.records.length) {
+				failure = "原话目录不可用或记录格式不支持";
+				await ensureRecordsRoot(storage);
+			}
+			for (const record of page.records) {
+				if (stopped()) return report;
+				failure = "驾驶舱补读进度不可读";
+				const saved = await storage.withFileLock(path, async () => {
+					if ((await readCockpitCursor(path)) !== cursor) return false;
+					if (stopped()) return false;
+					failure = "驾驶舱本人证据不可用、内容不一致或原话未能保存";
+					const outcome = await collectCockpitRecord(storage, record.recordId);
+					if (outcome === "unavailable" || outcome === "invalid" || outcome === "conflict")
+						throw new Error(failure);
+					failure = "驾驶舱补读游标未能保存";
+					await writeJsonFileAtomic(path, record.cursor);
+					report[outcome]++;
+					if (outcome === "missing_instance" && report.missing_instance === 1) onMissingInstance?.();
+					return true;
+				});
+				if (!saved) continue pages;
+				cursor = record.cursor;
+			}
+			if (!page.hasMore) {
+				report.caughtUp = true;
+				break;
+			}
+		}
+		return report;
+	} catch (error) {
+		// 私有库的解析异常可能带原文，错误出口只返回固定的步骤提示。
+		const code = (error as NodeJS.ErrnoException | null)?.code;
+		if (
+			error instanceof RecordsLockTimeout ||
+			code === "ELOCKED" ||
+			code === "SQLITE_BUSY" ||
+			code === "SQLITE_LOCKED"
+		)
+			throw new CockpitCollectionBusy("驾驶舱或原话库正在写入，稍后从原进度重试。");
+		throw new Error(`${failure}，补读已停止，未越过出错记录。`);
+	}
 }

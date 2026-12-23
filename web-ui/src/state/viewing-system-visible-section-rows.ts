@@ -65,6 +65,7 @@ export type ViewingSystemSectionBlockPresentation =
 	| "section_column_on_board_scope_all_projects_home_page";
 
 export interface ViewingSystemSectionVisibility {
+	collapsedTopicEntries?: ReadonlySet<string>;
 	isSectionExpanded: (sectionId: ViewingSystemSectionId) => boolean;
 	showsAllPinnedEntries: boolean;
 }
@@ -114,6 +115,11 @@ export function collectVisibleViewingSystemSectionEntries<T extends CrossProject
 			focusedTaskRowToKeepMounted?.sectionId === sectionId &&
 			focusedTaskRowToKeepMounted.entryKey === buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId);
 		if (isFocusedRow) return true;
+		if (
+			sectionId === "topics" &&
+			visibility.collapsedTopicEntries?.has(buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId))
+		)
+			return false;
 		if (!isListingRows) return false;
 		return previewRowLimit === undefined || index < previewRowLimit;
 	});

@@ -19,8 +19,11 @@ import type {
 	ApplyReferenceRelationModelingChangesRequest,
 	ReferenceRelationModelingEditorDraft,
 } from "../core/work-unit-relation-modeling-api-contract";
+import { lockedFileSystem } from "../fs/locked-file-system";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { resolveConsolidatedWorkspaceId } from "../state/duplicate-project-consolidation-status";
 import {
+	getWorkspaceDirectoryLockRequest,
 	loadPersistedWorkspaceStateById,
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
@@ -105,27 +108,37 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let sweeping: Promise<void> | null = null;
 	const observation = async (record: TaskEditorCreationSubmissionRecord) => {
-		const identity = await deps.resolveIdentity(record.status.workspaceId, record.request.newTaskCard);
+		// 若首次保存发生在合并之后，账本只认识目标项目。优先保留能定位原身份的引用。
+		let referenceWorkspaceId = record.status.workspaceId;
+		let identity = await deps.resolveIdentity(referenceWorkspaceId, record.request.newTaskCard);
+		if (!identity) {
+			referenceWorkspaceId = await resolveConsolidatedWorkspaceId(record.status.workspaceId);
+			if (referenceWorkspaceId !== record.status.workspaceId)
+				identity = await deps.resolveIdentity(referenceWorkspaceId, record.request.newTaskCard);
+		}
 		if (
 			identity &&
 			(identity.permanentlyRemoved ||
 				identity.taskIncarnationCreatedAtEpochMs !== record.status.taskIncarnationCreatedAtEpochMs)
 		)
 			throw new TaskIncarnationIdentityConflictError("原任务已删除或同 ID 身份已变化，创建提交不会重建或覆盖它。");
-		const workspaceId = identity?.workspaceId ?? record.status.workspaceId;
+		const workspaceId = identity?.workspaceId ?? referenceWorkspaceId;
 		const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
 		if (!scope) throw new Error("目标项目暂不可用，等待项目恢复。");
-		const state = await loadPersistedWorkspaceStateById(workspaceId);
+		const state = await loadPersistedWorkspaceStateById(scope.workspaceId);
 		const column = state.board.columns.find((entry) => entry.cards.some((card) => card.id === record.status.taskId));
 		const card = column?.cards.find((entry) => entry.id === record.status.taskId);
 		if (card && card.createdAt !== record.status.taskIncarnationCreatedAtEpochMs)
 			throw new TaskIncarnationIdentityConflictError("同 ID 任务身份已变化，未执行旧提交。");
 		if (!card && (record.status.cardPersisted || identity))
 			throw new TaskIncarnationIdentityConflictError("原任务已不在看板，创建提交不会复活它。");
-		const liveSession = card ? deps.findSession?.(workspaceId, resolveMainTaskConversationSessionId(card)) : null;
+		const liveSession = card
+			? deps.findSession?.(scope.workspaceId, resolveMainTaskConversationSessionId(card))
+			: null;
 		const session = liveSession ?? (card ? state.sessions[resolveMainTaskConversationSessionId(card)] : undefined);
 		return {
 			scope: { workspaceId: scope.workspaceId, workspacePath: scope.repoPath },
+			referenceWorkspaceId,
 			card,
 			column,
 			session,
@@ -299,6 +312,30 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 			},
 		);
 	};
+	const workspaceLockAvailable = async (record: TaskEditorCreationSubmissionRecord) => {
+		if (
+			!record.waitingForLockInWorkspaceId ||
+			record.status.phase !== "waiting_for_dependency" ||
+			!record.acceptedUserAuthorization ||
+			record.agentProcessLaunchMayHaveBegun
+		)
+			return false;
+		// 只探测实际竞争的项目，合并后的提交仍保留原受理身份。
+		const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(record.waitingForLockInWorkspaceId);
+		if (!scope) return false;
+		// 解锁不会改变依赖指纹。扫描只观察可用性，原操作仍重新检查资格、身份并正常取锁。
+		try {
+			const release = await lockedFileSystem.acquireLock({
+				...getWorkspaceDirectoryLockRequest(scope.workspaceId),
+				retries: 0,
+			});
+			await release();
+			return true;
+		} catch (error) {
+			if (error instanceof Error && "code" in error && error.code === "ELOCKED") return false;
+			throw error;
+		}
+	};
 	const runRound = async (workspaceId: string, submissionId: string, force = false) =>
 		withTaskEditorCreationSubmissionLock(workspaceId, submissionId, async () => {
 			const record = await readTaskEditorCreationSubmission(workspaceId, submissionId);
@@ -307,7 +344,8 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 			if (
 				!force &&
 				record.lastAttemptRuntimeInstanceId === runtimeInstanceId &&
-				record.lastRecoveryConditionFingerprint === fingerprint
+				record.lastRecoveryConditionFingerprint === fingerprint &&
+				!(await workspaceLockAvailable(record))
 			)
 				return;
 			record.lastAttemptRuntimeInstanceId = runtimeInstanceId;
@@ -316,6 +354,8 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 			await persistRecord(record);
 			for (let attempt = 1; attempt <= 3 && !closed; attempt++) {
 				record.status.attemptsInCurrentRecoveryRound = attempt;
+				delete record.waitingForLockInWorkspaceId;
+				let writingWorkspaceId: string | undefined;
 				try {
 					if (
 						record.status.cardPersisted &&
@@ -365,12 +405,14 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 							: record.request.newTaskCard;
 						record.status.phase = "saving_card";
 						await persistRecord(record);
+						writingWorkspaceId = current.scope.workspaceId;
 						await deps.persistCard(
 							current.scope,
 							cardWithFrozenStartupSettings,
 							record.acceptedUserAuthorization.requestOriginActorEvidence,
 							settings,
 						);
+						writingWorkspaceId = undefined;
 					}
 					// 保存成功是历史事实，后续换世或删除只阻止执行，不能撤回保存确认。
 					record.status.cardPersisted = true;
@@ -387,14 +429,14 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 						}
 						record.status.phase = "saving_relations";
 						await persistRecord(record);
-						await assertEligible(record);
+						current = await assertEligible(record);
 						await deps.applyAcceptedRelations(
 							{
 								workUnit: {
 									workUnitSelectorKind: "kanban_board_card_by_qualified_reference",
 									kanbanBoardCard: {
 										workUnitType: "kanban_board_card",
-										workspaceId: record.status.workspaceId,
+										workspaceId: current.referenceWorkspaceId,
 										taskId: record.status.taskId,
 										taskIncarnationCreatedAtEpochMs: record.status.taskIncarnationCreatedAtEpochMs,
 									},
@@ -441,6 +483,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 						}
 						record.status.phase = "starting_agent";
 						await persistRecord(record);
+						writingWorkspaceId = current.scope.workspaceId;
 						const result = await deps.startAgent(current.scope, current.card, record, async () => {
 							await assertEligible(record);
 							record.agentProcessLaunchMayHaveBegun = true;
@@ -454,6 +497,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 								throw error;
 							}
 						});
+						writingWorkspaceId = undefined;
 						const readinessAfterStart = await readBacklogTaskStartReadinessOperation(
 							current.scope.workspaceId,
 							current.card.id,
@@ -518,11 +562,29 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 						record.status.phase = record.agentProcessLaunchMayHaveBegun
 							? "waiting_for_evidence"
 							: "waiting_for_dependency";
+					if (
+						record.status.phase === "waiting_for_dependency" &&
+						writingWorkspaceId &&
+						error instanceof Error &&
+						"code" in error &&
+						error.code === "ELOCKED" &&
+						"lockfilePath" in error
+					) {
+						// 项目可能在资格检查后、实际取锁前合并。只承认原锁或其合并目标锁。
+						const target =
+							error.lockfilePath === getWorkspaceDirectoryLockRequest(writingWorkspaceId).lockfilePath
+								? writingWorkspaceId
+								: await resolveConsolidatedWorkspaceId(writingWorkspaceId);
+						if (error.lockfilePath === getWorkspaceDirectoryLockRequest(target).lockfilePath)
+							record.waitingForLockInWorkspaceId = target;
+					}
 					record.status.recoveryCondition = terminalPhases.has(record.status.phase)
 						? null
 						: record.agentProcessLaunchMayHaveBegun
 							? "等待原启动的持久证据，禁止重复发送 Initial Prompt。"
-							: "项目、任务资格、账本或启动依赖变化，或运行时重启后，自动开始下一轮，最多三次。";
+							: record.waitingForLockInWorkspaceId
+								? "等待工作区锁释放后自动重试原提交，每轮最多三次。"
+								: "项目、任务资格、账本或启动依赖变化，或运行时重启后，自动开始下一轮，最多三次。";
 					await persistRecord(record);
 					if (terminalPhases.has(record.status.phase) || record.agentProcessLaunchMayHaveBegun) break;
 				}

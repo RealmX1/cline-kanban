@@ -239,6 +239,14 @@ import {
 import { isAgentSessionRetentionDeadlineBearing } from "../server/agent-session-response-generation-stop-observer";
 import type { PersistedAgentSessionReclamationDeadlineRecord } from "../state/agent-session-reclamation-deadline-store";
 import {
+	ANTIGRAVITY_FORK_PROMPT_MISSING_HINT,
+	consumeAntigravityForkPrompt,
+	type PendingAntigravityForkPrompt,
+	pendingForkPromptHint,
+	restoreAntigravityForkPrompt,
+	retainAntigravityForkPrompt,
+} from "../state/antigravity-pending-fork-prompt";
+import {
 	beginManagedTaskPromptDelivery,
 	type ManagedTaskPromptDeliveryHandle,
 	settleManagedTaskPromptDeliveryWithoutBlocking,
@@ -474,8 +482,6 @@ const POST_ADOPTION_RESIZE_NUDGE_RESTORE_DELAY_MS = 150;
 const ANTIGRAVITY_BACKGROUND_RECLAMATION_DEFERRAL_LOG_INTERVAL_MS = 15 * 60_000;
 const ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_WAIT_MS = 60 * 60_000;
 const ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_QUIET_MS = 15 * 60_000;
-const ANTIGRAVITY_PENDING_FORK_PROMPT_HINT =
-	"首条消息尚未投递。手动续接原来的子会话时会尝试发送内存中的待发消息，请确认投递情况后再决定是否补发。";
 const ANTIGRAVITY_FORK_OPEN_FAILED_WARNING =
 	"无法打开复刻后的 Antigravity 子会话，已停止自动投递新会话提示词以避免在空白对话中运行。";
 // 同一事件的两次送达之间最多隔着多少条别的已应用 hook：CLI 重试在秒级，spool 重放发生在 runtime 回来之后、
@@ -929,7 +935,7 @@ interface SessionEntry {
 		startInPlanMode: boolean;
 	} | null;
 	// 复刻首发按子 ID 留给下一次续接。刷新会取消自动重启，不能一起清掉首条待发消息。
-	pendingAntigravityForkPromptForResume?: AgentAdapterLaunchInput["antigravityCarryForwardUndispatchedSeededStartupPrompt"];
+	pendingAntigravityForkPromptForResume?: PendingAntigravityForkPrompt;
 	// 盯梢：续跑因对话被 harness 后台会话占着、不能安全收回而被拒后，等它能安全收回时自动再续一次
 	// （见 harness-background-session-reclaim-watch-after-unsafe-resume-refusal.ts）。
 	harnessBackgroundSessionReclaimWatchState: HarnessBackgroundSessionReclaimWatchState<StartTaskSessionRequest>;
@@ -1048,6 +1054,13 @@ function cloneSummary(summary: RuntimeTaskSessionSummary): RuntimeTaskSessionSum
 	return {
 		...summary,
 	};
+}
+
+function showForkPromptHint(entry: SessionEntry, hint: string): void {
+	const output = Buffer.from(`\r\n[kanban] ${hint}\r\n`, "utf8");
+	entry.terminalStateMirror ??= new TerminalStateMirror(120, 40);
+	entry.terminalStateMirror.applyOutput(output);
+	for (const listener of entry.listeners.values()) listener.onOutput?.(output);
 }
 
 function updateSummary(
@@ -3881,6 +3894,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		await this.writePasteSubmissionWithConfirm(taskId, currentActive, text, {
 			retainsProgrammaticDeliveryReceipt: true,
+			onFirstSubmitCarriageReturnWritten: plan.validateBeforeTerminalWrite?.submitted,
 			validateBeforeTerminalWrite: plan.validateBeforeTerminalWrite,
 		});
 		logTuiFreezeWarning(
@@ -4032,6 +4046,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const capturedHumanInputAt = active.lastUserInputAt;
 		const receipt = active.programmaticDeliveryReceipt;
 		const ownedResultWriteValidator = plan.owningCommandExecutionId ? plan.validateBeforeTerminalWrite : null;
+		// 持有投递互斥的请求应在原生意图落盘后再复核一次。不能当作后台命令结果改变消息语义。
+		const trialValidator = plan.validateBeforeTerminalWrite?.trial ? plan.validateBeforeTerminalWrite : null;
+		const trialFirstWrite = trialValidator && receipt?.phase === "awaiting_readiness";
+		const previousSubmitAt = receipt?.firstSubmitCarriageReturnAtEpochMs;
+		const nativeWriteValidator = ownedResultWriteValidator ?? trialValidator;
+		let releaseTrial = trialValidator?.submitted;
+		const releaseTrialLock = () => {
+			releaseTrial?.();
+			releaseTrial = undefined;
+		};
 		let handoffAtRequest: number | null | undefined;
 		const composerStillAllowsSubmission = () =>
 			active.lastUserInputAt === capturedHumanInputAt &&
@@ -4073,12 +4097,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 					return false;
 				return bindingStillMatches() && composerStillAllowsSubmission();
 			},
-			...(ownedResultWriteValidator
+			...(nativeWriteValidator
 				? {
 						validateImmediatelyBeforeNativeTurnStartRequest: async () => {
 							if (!bindingStillMatches() || !composerStillAllowsSubmission()) return false;
 							try {
-								await ownedResultWriteValidator("before_first_transport_write");
+								await nativeWriteValidator("before_first_transport_write");
 								return true;
 							} catch (error) {
 								ownedResultWriteRejection = error instanceof Error ? error.message : String(error);
@@ -4093,7 +4117,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 						},
 					}
 				: {}),
+			onRequestInvoked: trialValidator ? releaseTrialLock : undefined,
+			onRequestNotInvoked: trialFirstWrite
+				? () => {
+						// 用户输入或草稿暂存可以在写前意图落盘后到来。只有原生端已确认撤回才恢复首写校验。
+						if (
+							!bindingStillMatches() ||
+							active.programmaticDeliveryReceipt !== receipt ||
+							receipt.phase !== "awaiting_codex_native_acceptance_confirmation"
+						)
+							return;
+						receipt.phase = "awaiting_readiness";
+						receipt.firstSubmitCarriageReturnAtEpochMs = previousSubmitAt;
+					}
+				: undefined,
 			onRequestAttempted: async (_observation) => {
+				if (!trialValidator) plan.validateBeforeTerminalWrite?.submitted?.();
 				if (!bindingStillMatches()) return;
 				if (receipt) {
 					receipt.phase = "awaiting_codex_native_acceptance_confirmation";
@@ -4101,7 +4140,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				}
 				this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
 			},
-		});
+		}).finally(releaseTrialLock);
 		if (!isCurrent() || active.programmaticDeliveryReceipt !== receipt) return true;
 		if (!bindingStillMatches()) {
 			settleActiveProgrammaticDelivery(active, "delivery_failed", "codex_native_prompt_delivery_unconfirmed");
@@ -5566,7 +5605,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					logsReconciliation: !awaitsHostedSessionAdoption,
 				}),
 			);
-			this.entries.set(taskId, {
+			const entry: SessionEntry = {
 				summary: hydratedSummary,
 				active: null,
 				terminalStateMirror: carried?.terminalStateMirror ?? null,
@@ -5585,7 +5624,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				pendingAntigravitySeededStartupPromptForAutoRestart: null,
 				harnessBackgroundSessionReclaimWatchState: createIdleHarnessBackgroundSessionReclaimWatchState(),
 				lastStallLoggedAt: null,
-			});
+			};
+			this.entries.set(taskId, entry);
+			if (!awaitsHostedSessionAdoption && taskId === summary.taskId)
+				this.restorePendingForkPrompt(entry, carried?.summary.warningMessage);
 		}
 		for (const taskId of Object.keys(record)) {
 			const entry = this.entries.get(taskId);
@@ -5593,6 +5635,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		if (Object.values(record).some((summary) => summary.taskConversationSessionNativeIdentityRecovery))
 			this.ensureStallScanRunning();
+	}
+
+	private restorePendingForkPrompt(entry: SessionEntry, previousWarning?: string | null) {
+		const fork = restoreAntigravityForkPrompt(
+			this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId,
+			entry.summary,
+		);
+		if (!fork) return;
+		entry.pendingAntigravityForkPromptForResume = fork.pending;
+		entry.summary.warningMessage = fork.warningMessage;
+		// PTY 面板不渲染摘要告警。恢复固定提示，避免空快照触发访问时静默续跑。
+		if (!entry.terminalStateMirror || previousWarning !== fork.warningMessage) showForkPromptHint(entry, fork.hint);
 	}
 
 	// 热重启接管：把 agent session PTY host 里仍在跑（或在 runtime 缺席期间刚退出）的会话装回本 manager。
@@ -5612,6 +5666,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		refusalReason: string,
 	): HostedTerminalPtySessionAdoptionOutcome {
 		adoptionCandidate.terminateHostedTerminalPtyProcessAfterRefusedAdoption();
+		// 拒绝接管时只恢复独立落盘的待发记录，不能从被拒的接管快照推断尚未投递。
+		const entry = this.entries.get(adoptionCandidate.taskId);
+		if (entry && !entry.active && entry.summary.taskId === adoptionCandidate.taskId)
+			this.restorePendingForkPrompt(entry);
 		logTuiFreezeWarning(
 			`[hosted-session-adoption] refused taskId=${adoptionCandidate.taskId} pid=${adoptionCandidate.pid} reason=${refusalReason}`,
 		);
@@ -6172,6 +6230,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 	attach(taskId: string, listener: TerminalSessionListener): (() => void) | null {
 		const entry = this.ensureEntry(taskId);
 
+		// 退避期间最后一个监听者离开，自动重启可能已经取消，回到终端时仍要看得到首发。
+		if (
+			!entry.active &&
+			entry.pendingAntigravityForkPromptForResume &&
+			!entry.pendingAutoRestart &&
+			!entry.pendingAutoRestartBackoffTimer
+		) {
+			const hint = pendingForkPromptHint(entry.pendingAntigravityForkPromptForResume);
+			if (!entry.summary.warningMessage?.endsWith(hint)) {
+				showForkPromptHint(entry, hint);
+				this.emitSummary(updateSummary(entry, { warningMessage: (entry.summary.warningMessage ?? "") + hint }));
+			}
+		}
 		listener.onState?.(cloneSummary(entry.summary));
 		if (entry.active && listener.onOutput) {
 			disableOscColorQueryIntercept(entry.active.terminalProtocolFilter);
@@ -7283,7 +7354,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			request.taskConversationSessionMetadata ?? entry.summary.taskConversationSessionMetadata;
 		// 上面那道前置闸门已经把拒绝态排除干净，这里只剩「按 id」与「cwd-latest」两种。
 		const resumeAddressing = resumeAddressingResolvedBeforeAnyDestructiveStep;
-		const pendingForkPrompt = entry.pendingAntigravityForkPromptForResume;
+		const pendingForkPrompt = entry.pendingAntigravityForkPromptForResume?.prompt;
 		// 仅由手动续接带回首发。消息唤醒已有独立的投递请求，不能向同一输入框再写入旧消息。
 		const resumeCause = request.priorAgentConversationResumption?.resumptionCause;
 		const manualResume =
@@ -8029,6 +8100,28 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 			return cloneSummary(entry.summary);
 		}
+		// 已经通过启动门禁、即将把延迟首发交给新 PTY。旧记录只允许一代取走。
+		let skippedForkPromptWarning: string | null = null;
+		const pending = entry.pendingAntigravityForkPromptForResume;
+		if (pending) {
+			const claimed = consumeAntigravityForkPrompt(pending);
+			if (!claimed && launch.antigravitySeededConversationPurpose === "fork" && carriedAntigravityPrompt) {
+				entry.pendingAntigravityForkPromptForResume = undefined;
+				session.stop({ force: true });
+				void launch.cleanup?.().catch(() => {});
+				const message = "无法确认复刻首条消息是否已被取走，已停止本次投递。请核对子会话，再次手动续接将不补发。";
+				updateSummary(entry, { warningMessage: message });
+				this.installFailureExplainingTerminalStateMirrorAndMarkTaskSessionFailed(
+					entry,
+					request,
+					terminalStateMirror,
+					message,
+				);
+				throw new Error(message);
+			}
+			if (!carriedAntigravityPrompt)
+				skippedForkPromptWarning = "复刻首条消息尚未投递，本次启动未携带旧消息。请核对原来的子会话，按需手动补发。";
+		}
 		entry.active = active;
 		if (
 			request.agentId === "claude" &&
@@ -8213,7 +8306,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			exitCode: null,
 			lastHookAt: null,
 			latestHookActivity: null,
-			warningMessage: null,
+			warningMessage: skippedForkPromptWarning,
 			latestTurnCheckpoint: null,
 			previousTurnCheckpoint: null,
 			restorationContinuationGuardState: armsRestorationContinuationGuard
@@ -8225,6 +8318,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 会话模式盖章：每次建会话都从启动请求快照一次；缺省不物化默认值。
 			...(request.taskConversationMode !== undefined ? { taskConversationMode: request.taskConversationMode } : {}),
 		});
+		if (skippedForkPromptWarning) showForkPromptHint(entry, skippedForkPromptWarning);
 		// 已挂接终端靠任务监听者接收状态；先公布新活体，再排空输出，避免输入门控保留旧的无进程摘要。
 		for (const listener of entry.listeners.values()) {
 			listener.onState?.(cloneSummary(entry.summary));
@@ -8946,6 +9040,41 @@ export class TerminalSessionManager implements TerminalSessionService {
 		scheduleProbe(0);
 	}
 
+	private captureAntigravityStartupAtExit(entry: SessionEntry, active: ActiveProcessState, stopWasRequested: boolean) {
+		const startup = active.antigravityStartupContext;
+		if (
+			entry.summary.agentId !== "antigravity" ||
+			!startup?.seededConversationId ||
+			startup.seededStartupPromptDispatched ||
+			active.deferredStartupPromptText === null ||
+			active.session.wasInterrupted()
+		)
+			return null;
+		const prompt = {
+			conversationId: startup.seededConversationId,
+			purpose: startup.seededConversationPurpose ?? "initialization",
+			promptText: active.deferredStartupPromptText,
+			startInPlanMode: Boolean(
+				startup.seededStartInPlanMode ??
+					(entry.restartRequest?.kind === "task" && entry.restartRequest.request.startInPlanMode),
+			),
+		};
+		const identity = entry.summary.agentNativeConversationSessionIdentity;
+		if (
+			!stopWasRequested &&
+			prompt.purpose === "fork" &&
+			identity?.sourceAgentId === "antigravity" &&
+			identity.nativeSessionId === prompt.conversationId
+		) {
+			entry.pendingAntigravityForkPromptForResume = retainAntigravityForkPrompt(
+				this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId,
+				entry.summary,
+				{ ...prompt, purpose: "fork" },
+			);
+		}
+		return prompt;
+	}
+
 	// 任务 agent PTY 退出后的完整收尾：停定时器、结算在途投递、迁移状态、通知监听者、判定自动重启、
 	// 摘跑 cleanup。调用方必须先做完换代身份守卫（只处理当前这一代的退出）。与输出链路同理，从闭包里
 	// 原样提出以便接管后的会话复用。
@@ -9028,32 +9157,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 本代活了多久——熔断器判「健康启动 vs 秒退」的唯一依据，必须在 currentActive 被置空之前算出来。
 		const previousIncarnationLifetimeMs = now() - currentActive.terminalSessionIncarnationSpawnedAtEpochMs;
 		const isEligibleForAutoRestart = this.isTaskSessionEligibleForAutoRestart(currentEntry);
-		const undispatchedAntigravitySeededStartup =
-			summary.agentId === "antigravity" &&
-			currentActive.antigravityStartupContext?.seededConversationId &&
-			currentActive.antigravityStartupContext.seededStartupPromptDispatched !== true &&
-			currentActive.deferredStartupPromptText !== null &&
-			!currentActive.session.wasInterrupted()
-				? {
-						conversationId: currentActive.antigravityStartupContext.seededConversationId,
-						purpose: currentActive.antigravityStartupContext.seededConversationPurpose ?? "initialization",
-						promptText: currentActive.deferredStartupPromptText,
-						startInPlanMode: Boolean(
-							currentActive.antigravityStartupContext.seededStartInPlanMode ??
-								(currentEntry.restartRequest?.kind === "task"
-									? currentEntry.restartRequest.request.startInPlanMode
-									: false),
-						),
-					}
-				: null;
-		currentEntry.pendingAntigravityForkPromptForResume =
-			!stopWasRequested &&
-			undispatchedAntigravitySeededStartup?.purpose === "fork" &&
-			summary.agentNativeConversationSessionIdentity?.sourceAgentId === "antigravity" &&
-			summary.agentNativeConversationSessionIdentity.nativeSessionId ===
-				undispatchedAntigravitySeededStartup.conversationId
-				? undispatchedAntigravitySeededStartup
-				: undefined;
+		const undispatchedAntigravitySeededStartup = this.captureAntigravityStartupAtExit(
+			currentEntry,
+			currentActive,
+			stopWasRequested,
+		);
 		currentEntry.pendingAntigravitySeededStartupPromptForAutoRestart = isEligibleForAutoRestart
 			? undispatchedAntigravitySeededStartup
 			: null;
@@ -9061,11 +9169,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 			undispatchedAntigravitySeededStartup && !isEligibleForAutoRestart
 				? updateSummary(currentEntry, {
 						warningMessage: currentEntry.pendingAntigravityForkPromptForResume
-							? ANTIGRAVITY_PENDING_FORK_PROMPT_HINT
+							? pendingForkPromptHint(currentEntry.pendingAntigravityForkPromptForResume)
 							: "Antigravity 会话在就绪前退出，首条消息尚未投递；请重启会话后继续发送。",
 					})
 				: summary;
 
+		if (!isEligibleForAutoRestart && currentEntry.pendingAntigravityForkPromptForResume)
+			showForkPromptHint(currentEntry, pendingForkPromptHint(currentEntry.pendingAntigravityForkPromptForResume));
 		const exitReason: RuntimeTerminalWsExitReason | undefined =
 			this.terminalProcessesStoppedForInactivityReclamation.has(currentActive)
 				? "inactivity_reclamation"
@@ -13547,7 +13657,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// summary 已经陈旧时，进闸这一刻会话可能早就活着。此时照常「停掉再起」就是把刚接回来的会话杀掉重来。
 			// 判定放在闸门内，与先进闸的那次续跑严格串行，看到的一定是它装载完成后的状态。人点的重启不受影响。
 			const entryAtExclusivityAcquisition = this.entries.get(request.taskId);
-			if (taskSessionStartOrigin === "stale_session_client_auto_resume" && entryAtExclusivityAcquisition?.active) {
+			if (
+				taskSessionStartOrigin === "stale_session_client_auto_resume" &&
+				(entryAtExclusivityAcquisition?.active ||
+					entryAtExclusivityAcquisition?.pendingAntigravityForkPromptForResume)
+			) {
 				return cloneSummary(entryAtExclusivityAcquisition.summary);
 			}
 			return await this.refreshTaskTerminalHoldingPerTaskStartExclusivity(
@@ -14084,12 +14198,20 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 而它之后进程就要退出了，没有任何后续路径能补上这一跑。
 		const interruptedSessionCleanup = entry.active.onSessionCleanup;
 		entry.active.onSessionCleanup = null;
+		// 手动续接已取走首发、尚未就绪时又遇到停机。托管 PTY 走接管记录，进程内 PTY 在此保全。
+		if (
+			entry.active.antigravityStartupContext?.seededConversationPurpose === "fork" &&
+			!this.terminalProcessesWithStopRequested.has(entry.active)
+		)
+			this.captureAntigravityStartupAtExit(entry, entry.active, false);
 		this.terminalProcessesWithStopRequested.add(entry.active);
 		const interruptedMidWork =
 			entry.restartRequest?.kind !== "shell" &&
 			entry.summary.agentId !== null &&
 			resolveSessionFacets(entry.summary).turnOwner === "agent";
 		entry.active.session.stop(interruptedMidWork ? { interrupted: true } : undefined);
+		if (entry.pendingAntigravityForkPromptForResume?.filePath === null)
+			updateSummary(entry, { warningMessage: ANTIGRAVITY_FORK_PROMPT_MISSING_HINT });
 		if (interruptedSessionCleanup) {
 			interruptedSessionCleanup().catch(() => {
 				// Best effort: cleanup failure is non-critical.
@@ -14645,7 +14767,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				? ANTIGRAVITY_FORK_OPEN_FAILED_WARNING
 				: "") +
 			circuitBreakMessage +
-			(entry.pendingAntigravityForkPromptForResume ? ANTIGRAVITY_PENDING_FORK_PROMPT_HINT : "");
+			(entry.pendingAntigravityForkPromptForResume
+				? pendingForkPromptHint(entry.pendingAntigravityForkPromptForResume)
+				: "");
 		const summary = updateSummary(entry, { warningMessage: message });
 		const output = Buffer.from(`\r\n[kanban] ${message}\r\n`, "utf8");
 		// 也写进镜像：只发给当前监听者的话，之后才挂上来的终端（换标签页、重新打开面板）拿到的

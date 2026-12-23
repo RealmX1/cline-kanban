@@ -24,6 +24,7 @@ import {
 	runtimeTerminalAgentModelSelectionAgentIdSchema,
 } from "../core/api-contract";
 import { assertCreationPlanModeWasExplicitlySelected } from "../core/creation-startup-settings";
+import { resolveRegisteredWorkspaceScopeByIdWithoutGitProbe } from "../state/workspace-state";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import {
 	addTaskEstimatedCostCliOptions,
@@ -38,6 +39,7 @@ interface TaskConversationSessionCommandDependencies {
 }
 
 interface TaskConversationSessionCommandOptions extends TaskEstimatedCostCliFlagOptions {
+	workspaceId?: string;
 	taskId?: string;
 	projectPath?: string;
 	sessionId?: string;
@@ -806,9 +808,12 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 	scoped(
 		sessions
 			.command("inspect-history")
-			.description("只读 3 级逐级下探指定会话历史（Level 0 缩略 / Level 1 过程组 / Level 2 单项原文 / 搜索）。"),
+			.description(
+				"已启用热索引时可先用 task lookup --hot 找卡。只读下探会话历史（Level 0 缩略 / Level 1 过程组 / Level 2 单项原文 / 搜索）。",
+			),
 	)
 		.requiredOption("--session-id <id>", "同一任务内的精确会话 ID。")
+		.option("--workspace-id <id>", "task lookup 返回的本机项目 ID，与 --project-path 互斥。")
 		.option("--level <level>", "展示层级（condensed | full，默认 condensed）。", "condensed")
 		.option("--group <groupId>", "展开指定过程组 Level 1（如 ag-001）。")
 		.option("--item <itemId>", "按需 O(1) 读取指定单项 Level 2 原文（如 item-001）。")
@@ -823,7 +828,17 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				if (options.search !== undefined && !options.search.trim()) {
 					throw new Error("--search 关键字不能为空。");
 				}
-				const client = deps.createClient(await deps.resolveWorkspace(options.projectPath));
+				if (
+					options.workspaceId !== undefined &&
+					(options.projectPath !== undefined || !options.workspaceId.trim() || options.workspaceId.includes("~"))
+				)
+					throw new Error("下探请仅指定本机 --workspace-id 或 --project-path。");
+				const target = options.workspaceId
+					? await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(options.workspaceId)
+					: null;
+				if (options.workspaceId && target?.workspaceId !== options.workspaceId)
+					throw new Error("项目未登记或已迁移，请重新查卡。");
+				const client = deps.createClient(target?.workspaceId ?? (await deps.resolveWorkspace(options.projectPath)));
 				const pages: Array<Awaited<ReturnType<typeof client.runtime.getTaskConversationHistoryPage.query>>> = [];
 				let cursor: string | undefined;
 				let snapshotHeadCursor: string | undefined;

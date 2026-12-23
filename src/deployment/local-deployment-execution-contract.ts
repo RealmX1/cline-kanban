@@ -181,6 +181,15 @@ export const localDeploymentExecutionRecordSchema = z.strictObject({
 export type LocalDeploymentExecutionRecord = z.infer<typeof localDeploymentExecutionRecordSchema>;
 export type LocalDeploymentObservation = z.infer<typeof localDeploymentObservationSchema>;
 
+export function stageSucceeded(record: LocalDeploymentExecutionRecord, stage: LocalDeploymentStage): boolean {
+	return record.observations.some(
+		(item) =>
+			item.stage === stage &&
+			(item.kind === "effect_verified" ||
+				(!LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES.has(stage) && item.kind === "command_succeeded")),
+	);
+}
+
 export const localDeploymentCommandOriginalSchema = z.object({
 	command: commandArguments,
 	cwd: absolutePath,

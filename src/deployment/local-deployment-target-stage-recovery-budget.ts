@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
@@ -60,7 +61,7 @@ const localDeploymentTargetStageRecoveryBudgetSchema = z.strictObject({
 });
 export type LocalDeploymentTargetStageRecoveryBudget = z.infer<typeof localDeploymentTargetStageRecoveryBudgetSchema>;
 
-async function resolveCanonicalDeploymentTargetPath(path: string): Promise<string> {
+export async function resolveCanonicalDeploymentTargetPath(path: string): Promise<string> {
 	try {
 		return await realpath(path);
 	} catch (error) {
@@ -257,14 +258,16 @@ export async function reserveLocalDeploymentTargetStageAttempt(
 	input: LocalDeploymentTargetStageAttemptInput & {
 		recoveryEvidenceSha256: string | null;
 		recoveryEvidenceReady: boolean;
+		/** 准备阶段在锁外观察，须把同一快照带回锁内。null 表示当时预算尚不存在。 */
+		expectedBudget?: LocalDeploymentTargetStageRecoveryBudget | null;
+		revalidateEvidence?: () => Promise<boolean>;
 	},
 ): Promise<boolean> {
 	const { target, path } = await resolveLocalDeploymentTargetStageRecoveryBudgetLocation(input.binding, input.stage);
 	return lockedFileSystem.withLock({ path }, async () => {
-		const budget: LocalDeploymentTargetStageRecoveryBudget = (await readLocalDeploymentTargetStageRecoveryBudget(
-			input.binding,
-			input.stage,
-		)) ?? {
+		const current = await readLocalDeploymentTargetStageRecoveryBudget(input.binding, input.stage);
+		if (input.expectedBudget !== undefined && !isDeepStrictEqual(current, input.expectedBudget)) return false;
+		const budget: LocalDeploymentTargetStageRecoveryBudget = current ?? {
 			schemaVersion: 1 as const,
 			target,
 			stage: input.stage,
@@ -302,6 +305,7 @@ export async function reserveLocalDeploymentTargetStageAttempt(
 				budget.consumedRecoveryEvidence.includes(evidenceKey))
 		)
 			return false;
+		if (input.revalidateEvidence && !(await input.revalidateEvidence())) return false;
 		if (failure) budget.consumedRecoveryEvidence.push(evidenceKey);
 		budget.attempts.push({
 			executionId: input.binding.executionId,
@@ -356,11 +360,19 @@ export async function recordLocalDeploymentTargetStageFailure(
 export async function completeLocalDeploymentTargetStageAttempt(
 	binding: LocalDeploymentTargetStageBinding,
 	stage: LocalDeploymentRecoveryBudgetStage,
+	expectedAttempt?: Pick<LocalDeploymentTargetStageAttemptInput, "executionDirectory" | "attemptNumber">,
 ): Promise<void> {
 	const { path } = await resolveLocalDeploymentTargetStageRecoveryBudgetLocation(binding, stage);
 	await lockedFileSystem.withLock({ path }, async () => {
 		const budget = await readLocalDeploymentTargetStageRecoveryBudget(binding, stage);
-		if (!budget || budget.attempts.at(-1)?.executionId !== binding.executionId) return;
+		const attempt = budget?.attempts.at(-1);
+		if (!budget || attempt?.executionId !== binding.executionId) return;
+		if (
+			expectedAttempt &&
+			(attempt.attemptNumber !== expectedAttempt.attemptNumber ||
+				attempt.executionDirectory !== resolve(expectedAttempt.executionDirectory))
+		)
+			return;
 		budget.blockingFailure = null;
 		await lockedFileSystem.writeJsonFileAtomic(path, budget, { lock: null, durable: true, fileMode: 0o600 });
 	});

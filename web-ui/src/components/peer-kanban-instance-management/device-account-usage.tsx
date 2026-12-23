@@ -119,7 +119,10 @@ export function DeviceUsageLine({
 							count > 0 && "text-status-red",
 						)}
 						icon={count ? <ShieldAlert size={13} /> : <Shield size={13} />}
-						onClick={open}
+						onClick={(event) => {
+							event.currentTarget.focus({ preventScroll: true });
+							open();
+						}}
 					>
 						异常监测
 						{count > 0 && (
@@ -169,7 +172,8 @@ function RemoteMonitor({
 			onOpenChange={(open) => {
 				if (!open) onClose();
 			}}
-			contentClassName="max-w-md"
+			size="reading"
+			expandable
 		>
 			<DialogHeader title={`${name} · Claude 异常监测（只读）`} icon={<Shield size={16} />} />
 			<DialogBody className="space-y-3 text-sm">
@@ -221,13 +225,8 @@ function RemoteMonitor({
 	);
 }
 
-// Dialog 由面板宿主持有，快捷弹窗关闭后仍能查看。仅已配对的本地清单决定可显示的设备。
-export function useDeviceUsage(
-	enabled: boolean,
-	peers: readonly Device[],
-	refreshedAt: number | null,
-	onOpen?: () => void,
-) {
+// 总览与设备管理共用详情宿主，仅已配对的本地清单决定可显示的设备。
+export function useDeviceUsage(enabled: boolean, peers: readonly Device[], refreshedAt: number | null) {
 	const [target, setTarget] = useState<string | null>(null);
 	const [data, setData] = useState<DeviceUsageOverview | null>(null);
 	const [settledRevision, setSettledRevision] = useState<string | null>(null);
@@ -298,7 +297,6 @@ export function useDeviceUsage(
 		const device = devices.get(id);
 		const open = () => {
 			setTarget(id);
-			onOpen?.();
 		};
 		const unavailable = device?.error ?? (settledRevision === revision ? "暂时无法读取" : "读取中…");
 		if (!device?.accounts.length)
@@ -309,7 +307,10 @@ export function useDeviceUsage(
 						<Button
 							size="xs"
 							variant="ghost"
-							onClick={open}
+							onClick={(event) => {
+								event.currentTarget.focus({ preventScroll: true });
+								open();
+							}}
 							className={cn(isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
 						>
 							异常监测

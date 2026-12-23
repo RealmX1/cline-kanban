@@ -64,7 +64,13 @@ export function judgePendingItem(
 				}
 			: item.closure?.basis === "false_alarm"
 				? // 原先按误报关掉的，改判属实后重新打开：事情已经不在的话，规则引擎之后会按「情况消失」关它。
-					{ ...item, verdict, status: "open", closure: null }
+					{
+						...item,
+						verdict,
+						status: "open",
+						closure: null,
+						reopenedGeneration: `judged-${item.closure.closedAt}-${input.at}`,
+					}
 				: { ...item, verdict };
 	return {
 		item: judged,

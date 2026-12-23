@@ -18,6 +18,15 @@
 import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
+import {
+	archivedAnswers,
+	confirmAnswer,
+	getRequest,
+	identity,
+	readHandlingRecords,
+	storeEvidence,
+	withRecordLock,
+} from "../cockpit/records";
 import { splitAgentTerminalAnswerTextIntoSelectedOptionLabelsAndFreeformAnswerText } from "../core/agent-terminal-multi-select-answer-text-parsing";
 import {
 	injectionLedgerTerminalDeliveryReceiptSchema,
@@ -30,20 +39,28 @@ import {
 	runtimeAgentRaisedPendingUserDecisionAnswerDraftSchema,
 	runtimeAgentSessionTransportSchema,
 } from "../core/api-contract";
+import { type CockpitEvidence, cockpitEvidenceSchema, optionCommentsSchema } from "../core/cockpit-contract";
+import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "./duplicate-project-consolidation-status";
+import { getRuntimeHomePath } from "./runtime-home-path";
 import {
 	describeUnreadablePersistedJsonFailure,
 	preserveUnreadablePersistedJsonFileBeforeFailOpenFallback,
 } from "./unreadable-persisted-json-file-preservation";
-import { getWorkspaceDirectoryPath, getWorkspacesRootPath, listWorkspaceIndexEntries } from "./workspace-state";
+import {
+	getWorkspaceDirectoryPath,
+	getWorkspacesRootPath,
+	listWorkspaceIndexEntries,
+	readRegisteredWorkspaceBoardAndSessionsReadOnly,
+} from "./workspace-state";
 
 const AGENT_RAISED_PENDING_USER_DECISION_FILENAME = "agent-raised-pending-user-decisions.json";
 
 // 每 workspace 上限。已回答 / 已放弃的记录留作审计与「答案是否已送达」追踪，超限丢最旧。
 const MAX_RECORDS_PER_WORKSPACE = 200;
 
-export const AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION = 3;
+export const AGENT_RAISED_PENDING_USER_DECISION_SCHEMA_VERSION = 4;
 
 // ⚠️ 有意不包含 plan_review：计划审批不做 durable carry-forward。新增取值前请回读本文件头部注释。
 export const agentRaisedPendingUserDecisionKindSchema = z.enum([
@@ -94,6 +111,7 @@ const agentRaisedPendingUserDecisionAnswerSchema = z.object({
 		.array(
 			z.object({
 				decisionQuestionId: z.string(),
+				optionComments: optionCommentsSchema.optional(),
 				selectedOptionIds: z.array(z.string()),
 				freeformText: z.string().nullable(),
 			}),
@@ -146,6 +164,11 @@ export type AgentRaisedPendingUserDecisionAnswerDeliveryAttempt = z.infer<
 >;
 
 const persistedAgentRaisedPendingUserDecisionSchema = z.object({
+	binding: z
+		.object({ workspaceTaskId: z.string(), taskCreatedAt: z.number(), conversationSessionId: z.string() })
+		.optional(),
+	// 答复和本人操作证据一次落盘。终端随后确答只更正当前答案，保留原提交。
+	cockpitAnswer: cockpitEvidenceSchema.optional(),
 	nativeConversationSessionId: z.string().optional(),
 	nativeToolCallOutcome: z.enum(["interrupted_without_answer", "failed_without_answer"]).optional(),
 	// 稳定去重键。由采集侧用 harness 提供的稳定标识构造（Claude 的 tool_use_id / ACP 的 decisionId /
@@ -208,6 +231,7 @@ export type PersistedAgentRaisedPendingUserDecision = z.infer<typeof persistedAg
 const persistedAgentRaisedPendingUserDecisionFileSchema = z.array(persistedAgentRaisedPendingUserDecisionSchema);
 
 export interface RecordAgentRaisedPendingUserDecisionInput {
+	workspaceTaskId?: string;
 	nativeConversationSessionId?: string;
 	decisionId: string;
 	taskId: string;
@@ -323,6 +347,7 @@ async function readRawDecisions(
 
 async function writeDecisions(workspaceId: string, records: PersistedAgentRaisedPendingUserDecision[]): Promise<void> {
 	await lockedFileSystem.writeJsonFileAtomic(getAgentRaisedPendingUserDecisionPath(workspaceId), records, {
+		fileMode: 0o600,
 		lock: null,
 		durable: true,
 	});
@@ -368,8 +393,12 @@ function capDecisions(records: PersistedAgentRaisedPendingUserDecision[]): Persi
 	if (records.length <= MAX_RECORDS_PER_WORKSPACE) {
 		return records;
 	}
+	const archived = archivedAnswers(
+		records.flatMap((r) => (r.cockpitAnswer ? [r.cockpitAnswer.receipt.recordId] : [])),
+	);
 	return records.filter(
 		(record, index) =>
+			(record.cockpitAnswer !== undefined && !archived.has(record.cockpitAnswer.receipt.recordId)) ||
 			isOpenAgentRaisedPendingUserDecision(record) ||
 			record.answerHandledConfirmation !== undefined ||
 			(usesExactNativeTranscriptQuestionIdentity(record.agentId) &&
@@ -380,8 +409,9 @@ function capDecisions(records: PersistedAgentRaisedPendingUserDecision[]): Persi
 
 export async function readAgentRaisedPendingUserDecisions(
 	workspaceId: string,
+	options: { requireCompleteRead?: boolean } = {},
 ): Promise<PersistedAgentRaisedPendingUserDecision[]> {
-	return await readRawDecisions(workspaceId);
+	return await readRawDecisions(workspaceId, options.requireCompleteRead);
 }
 
 export async function readAllAgentRaisedPendingUserDecisions(): Promise<
@@ -403,13 +433,29 @@ export async function readAllAgentRaisedPendingUserDecisions(): Promise<
 // agent 提问的那一刻落库。同 decisionId 重复调用幂等（harness 重发同一 hook 不会落成两条）。
 // 同 task 上出现新的待答决策时，把该 task 既有的 pending 记录置 superseded 并互相链接——UI 只
 // 呈现最新那条，但审计轨迹保留。
+async function resolveQuestionBinding(workspaceId: string, input: RecordAgentRaisedPendingUserDecisionInput) {
+	const view = await readRegisteredWorkspaceBoardAndSessionsReadOnly(getRuntimeHomePath(), workspaceId).catch(
+		() => null,
+	);
+	const owner =
+		input.workspaceTaskId ?? view?.sessions[input.taskId]?.taskConversationSessionMetadata?.workspaceTaskId;
+	const card = view?.board?.columns
+		.flatMap((column) => column.cards)
+		.find((c) => (owner ? c.id === owner : resolveMainTaskConversationSessionId(c) === input.taskId));
+	if (!card || card.createdAt > input.askedAt) return undefined;
+	return { workspaceTaskId: card.id, taskCreatedAt: card.createdAt, conversationSessionId: input.taskId };
+}
+
 export async function recordAgentRaisedPendingUserDecision(
 	workspaceId: string,
 	input: RecordAgentRaisedPendingUserDecisionInput,
 ): Promise<PersistedAgentRaisedPendingUserDecision> {
 	return await enqueueWrite(workspaceId, async () => {
 		const records = await readRawDecisions(workspaceId);
+		const binding = await resolveQuestionBinding(workspaceId, input);
 		const existing = records.find((record) => record.decisionId === input.decisionId);
+		if (existing?.binding && binding && existing.binding.taskCreatedAt !== binding.taskCreatedAt)
+			throw new Error("问题归属已变化");
 		if (existing !== undefined) {
 			return existing;
 		}
@@ -422,12 +468,18 @@ export async function recordAgentRaisedPendingUserDecision(
 				record.taskId === input.taskId &&
 				record.status === "pending" &&
 				record.decisionKind === input.decisionKind &&
-				record.questionMarkdown === input.questionMarkdown,
+				record.questionMarkdown === input.questionMarkdown &&
+				record.binding?.taskCreatedAt === binding?.taskCreatedAt &&
+				record.nativeConversationSessionId === input.nativeConversationSessionId &&
+				record.originRuntimeSessionIncarnationId === input.originRuntimeSessionIncarnationId &&
+				JSON.stringify(resolveAgentRaisedPendingUserDecisionOrderedQuestions(record)) ===
+					JSON.stringify(resolveAgentRaisedPendingUserDecisionOrderedQuestions(input)),
 		);
 		if (sameQuestionStillAwaitingAnswer !== undefined) {
 			return sameQuestionStillAwaitingAnswer;
 		}
 		const nextRecord: PersistedAgentRaisedPendingUserDecision = {
+			binding,
 			...(input.nativeConversationSessionId
 				? { nativeConversationSessionId: input.nativeConversationSessionId }
 				: {}),
@@ -564,6 +616,7 @@ export async function saveAgentRaisedPendingUserDecisionAnswerDraft(
 				(question.selectionMode === "single" && answer.selectedOptionIds.length > 1)
 			)
 				throw new Error("草稿选项不符合问题的选择规则");
+			if (!validOptionComments(question, answer.optionComments)) throw new Error("草稿评论与选项不匹配");
 			if (!question.allowsFreeformAnswer && answer.freeformText) throw new Error("此问题不允许自由回答");
 		}
 		const savedAt = Date.now();
@@ -585,6 +638,45 @@ export async function saveAgentRaisedPendingUserDecisionAnswerDraft(
 	});
 }
 
+// 驾驶舱在申请持久身份前预检，写端仍须按原生账本中的最新问题复核。
+export function validOptionComments(
+	question: RuntimeAgentRaisedDecisionQuestion,
+	comments?: { optionId: string; text: string }[],
+) {
+	return (
+		!comments ||
+		(new Set(comments.map((c) => c.optionId)).size === comments.length &&
+			comments.every((c) => question.options.some((o) => o.optionId === c.optionId)))
+	);
+}
+
+export function orderedAnswerValidationError(
+	questions: RuntimeAgentRaisedDecisionQuestion[],
+	answers: NonNullable<AgentRaisedPendingUserDecisionAnswer["orderedQuestionAnswers"]>,
+): string | null {
+	if (
+		!questions.length ||
+		answers.length !== questions.length ||
+		new Set(answers.map((a) => a.decisionQuestionId)).size !== questions.length
+	)
+		return "请完整回答每个问题";
+	for (const [index, q] of questions.entries()) {
+		const a = answers[index];
+		if (
+			!a ||
+			q.decisionQuestionId !== a.decisionQuestionId ||
+			!validOptionComments(q, a.optionComments) ||
+			(!a.selectedOptionIds.length && !a.freeformText?.trim()) ||
+			(!q.allowsFreeformAnswer && a.freeformText) ||
+			(q.selectionMode === "single" && a.selectedOptionIds.length > 1) ||
+			new Set(a.selectedOptionIds).size !== a.selectedOptionIds.length ||
+			a.selectedOptionIds.some((id) => !q.options.some((o) => o.optionId === id))
+		)
+			return "答案与问题不匹配";
+	}
+	return null;
+}
+
 // 用户给出答案：原子写 answer + answerDeliveryState="answer_recorded"。
 // 调用方**必须**在此之后才去恢复会话与投递（见计划 §7.4 的严格顺序：先作废计时、再动进程）。
 // 已回答过的记录再次调用返回 null，绝不覆盖既有答案（幂等守门的第一道）。
@@ -592,27 +684,83 @@ export async function recordAgentRaisedPendingUserDecisionAnswer(
 	workspaceId: string,
 	decisionId: string,
 	answer: AgentRaisedPendingUserDecisionAnswer,
+	submission?: CockpitEvidence,
+	preflight?: (decision: PersistedAgentRaisedPendingUserDecision) => Promise<void>,
 ): Promise<PersistedAgentRaisedPendingUserDecision | null> {
-	return await enqueueWrite(workspaceId, async () => {
-		const records = await readRawDecisions(workspaceId);
-		const existing = records.find((record) => record.decisionId === decisionId);
-		if (existing === undefined || existing.status !== "pending") {
-			return null;
-		}
-		const answered: PersistedAgentRaisedPendingUserDecision = {
-			...existing,
-			status: "answered",
-			pendingAnswerDraft: null,
-			answer,
-			answerDeliveryState: "answer_recorded",
-			updatedAt: answer.answeredAt,
-		};
-		await writeDecisions(
-			workspaceId,
-			records.map((record) => (record.decisionId === decisionId ? answered : record)),
-		);
-		return answered;
-	});
+	const commit = () =>
+		enqueueWrite(workspaceId, async () => {
+			const records = await readRawDecisions(workspaceId, true);
+			const existing = records.find((r) => r.decisionId === decisionId);
+			if (!existing || existing.status !== "pending") return null;
+			if (submission && (!existing.binding || existing.decisionKind !== "ordinary_user_question"))
+				throw new Error("该问题只能回原处确认");
+			if (
+				(existing.binding || answer.orderedQuestionAnswers) &&
+				existing.decisionKind === "ordinary_user_question"
+			) {
+				const questions = resolveAgentRaisedPendingUserDecisionOrderedQuestions(existing);
+				const answers = answer.orderedQuestionAnswers ?? [
+					{ decisionQuestionId: questions[0]?.decisionQuestionId ?? "", ...answer },
+				];
+				const error = orderedAnswerValidationError(questions, answers);
+				if (error) throw new Error(error);
+			}
+			await preflight?.(existing);
+			if (submission) {
+				if (getRequest(submission.receipt.requestId)) return null;
+				const latest = readHandlingRecords()
+					.reverse()
+					.find(
+						(r) =>
+							r.receipt.itemId === submission.receipt.itemId &&
+							r.receipt.occurrenceId === submission.receipt.occurrenceId &&
+							r.receipt.revision === submission.receipt.revision &&
+							r.action.kind !== "comment",
+					);
+				if (
+					latest &&
+					latest.action.kind !== "comment" &&
+					"revisitAt" in latest.action &&
+					latest.action.revisitAt > Date.now()
+				)
+					return null;
+				const latestVersion = latest
+					? "revisitAt" in latest.action
+						? identity("due", latest.receipt.handlingVersion)
+						: latest.receipt.handlingVersion
+					: identity(existing.status, existing.answer?.answeredAt);
+				if (
+					submission.action.kind !== "answer" ||
+					submission.action.expectedHandlingVersion !== latestVersion ||
+					submission.receipt.revision !==
+						identity(
+							existing.decisionId,
+							existing.binding,
+							existing.decisionKind,
+							existing.questionMarkdown,
+							resolveAgentRaisedPendingUserDecisionOrderedQuestions(existing),
+						)
+				)
+					return null;
+				storeEvidence(submission, workspaceId);
+			}
+			const answered: PersistedAgentRaisedPendingUserDecision = {
+				...existing,
+				...(submission ? { cockpitAnswer: submission } : {}),
+				status: "answered",
+				pendingAnswerDraft: null,
+				answer,
+				answerDeliveryState: "answer_recorded",
+				updatedAt: answer.answeredAt,
+			};
+			await writeDecisions(
+				workspaceId,
+				records.map((record) => (record.decisionId === decisionId ? answered : record)),
+			);
+			if (submission) confirmAnswer(submission.receipt.requestId);
+			return answered;
+		});
+	return submission ? withRecordLock(commit) : commit();
 }
 
 // 推进答案投递状态机。合法迁移在此单点强制，故「已 delivered 又被要求投递」在存储层就被拒绝，
@@ -730,15 +878,35 @@ export async function dismissAgentRaisedPendingUserDecision(
 	decisionId: string,
 	dismissedAt: number,
 	dismissalSource: NonNullable<PersistedAgentRaisedPendingUserDecision["dismissalSource"]> = "kanban_panel",
+	// 退回时调用方已持有本人处理记录锁。普通取消不产生退回证据。
+	feedback?: CockpitEvidence,
 ): Promise<PersistedAgentRaisedPendingUserDecision | null> {
 	return await enqueueWrite(workspaceId, async () => {
-		const records = await readRawDecisions(workspaceId);
+		const records = await readRawDecisions(workspaceId, !!feedback);
 		const existing = records.find((record) => record.decisionId === decisionId);
 		if (existing === undefined || existing.status !== "pending") {
 			return null;
 		}
+		if (feedback) {
+			if (
+				feedback.action.kind !== "returnQuestion" ||
+				!existing.binding ||
+				existing.decisionKind !== "ordinary_user_question" ||
+				feedback.receipt.revision !==
+					identity(
+						existing.decisionId,
+						existing.binding,
+						existing.decisionKind,
+						existing.questionMarkdown,
+						resolveAgentRaisedPendingUserDecisionOrderedQuestions(existing),
+					)
+			)
+				return null;
+			storeEvidence(feedback, workspaceId);
+		}
 		const dismissed: PersistedAgentRaisedPendingUserDecision = {
 			...existing,
+			...(feedback ? { cockpitAnswer: feedback } : {}),
 			status: "dismissed",
 			pendingAnswerDraft: null,
 			dismissalSource,
@@ -748,6 +916,7 @@ export async function dismissAgentRaisedPendingUserDecision(
 			workspaceId,
 			records.map((record) => (record.decisionId === decisionId ? dismissed : record)),
 		);
+		if (feedback) confirmAnswer(feedback.receipt.requestId);
 		return dismissed;
 	});
 }
@@ -777,6 +946,15 @@ export function resolveAgentRaisedPendingUserDecisionThroughDuplicateSupersessio
 		if (
 			usesExactNativeTranscriptQuestionIdentity(current.agentId) ||
 			successor === undefined ||
+			successor.binding !== undefined ||
+			current.binding !== undefined ||
+			successor.nativeConversationSessionId !== current.nativeConversationSessionId ||
+			successor.originRuntimeSessionIncarnationId !== current.originRuntimeSessionIncarnationId ||
+			successor.decisionKind !== current.decisionKind ||
+			successor.allowsFreeformAnswer !== current.allowsFreeformAnswer ||
+			JSON.stringify(successor.options) !== JSON.stringify(current.options) ||
+			((successor.orderedQuestions?.length !== 1 || current.orderedQuestions?.length !== 1) &&
+				JSON.stringify(successor.orderedQuestions) !== JSON.stringify(current.orderedQuestions)) ||
 			successor.questionMarkdown !== current.questionMarkdown
 		) {
 			break;

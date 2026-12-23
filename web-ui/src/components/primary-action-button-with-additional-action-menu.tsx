@@ -30,7 +30,7 @@ export function PrimaryActionButtonWithAdditionalActionMenu({
 	primaryTooltipContent?: ReactNode;
 	primaryAccessibleLabel: string;
 	primaryAriaKeyShortcuts?: string;
-	onPrimaryAction: () => void;
+	onPrimaryAction: (trigger: HTMLButtonElement) => void;
 	additionalAction: { label: string; icon?: ReactNode; onSelect: () => void };
 	disabled?: boolean;
 	variant?: ButtonVariant;
@@ -181,7 +181,8 @@ export function PrimaryActionButtonWithAdditionalActionMenu({
 									return;
 								}
 								suppressReleasedLongPressClickRef.current = false;
-								activateOption(onPrimaryAction);
+								const trigger = event.currentTarget;
+								activateOption(() => onPrimaryAction(trigger));
 							}}
 							onKeyDown={(event) => {
 								event.stopPropagation();

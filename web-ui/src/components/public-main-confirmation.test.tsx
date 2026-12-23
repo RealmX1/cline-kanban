@@ -83,7 +83,7 @@ function deferred<T>() {
 	return { promise, resolve, reject };
 }
 
-describe("公开推送确认", () => {
+describe("远端推送确认", () => {
 	let container: HTMLDivElement;
 	let root: Root;
 	let foreground = true;
@@ -194,8 +194,11 @@ describe("公开推送确认", () => {
 			interactionAgeMs: 0,
 		});
 		await click("1 条未读通知");
-		await click("待确认公开推送");
+		await click("待确认远端推送");
 		expect(dialog()?.textContent).toContain("card");
+		expect(dialog()?.textContent).toContain("推送到 origin/main");
+		expect(dialog()?.textContent).toContain("有权读取该仓库的人");
+		expect(dialog()?.textContent).toContain("若仓库公开，任何人都能查看");
 	});
 	it.each(["hidden", "unfocused", "idle"])("%s 页面不参选且保留置顶", async (reason) => {
 		if (reason === "hidden") vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
@@ -285,7 +288,7 @@ describe("公开推送确认", () => {
 		await render();
 		expect(dialog()).toBeNull();
 		await click("1 条未读通知");
-		await click("待确认公开推送");
+		await click("待确认远端推送");
 		expect(dialog()?.textContent).toContain("card");
 		await click("稍后处理");
 		await act(async () => slow.resolve([first]));
@@ -303,7 +306,7 @@ describe("公开推送确认", () => {
 		expect(decide).toHaveBeenCalledWith("peer~repo", { id: "first", approval: "range", approved: true });
 		await act(async () => slow.resolve([]));
 		await click("1 条未读通知");
-		await click("待确认公开推送");
+		await click("待确认远端推送");
 		expect(dialog()?.textContent).toContain("another");
 	});
 	it("空明细撤回参选，已返回的资格不能恢复移除的请求", async () => {
@@ -358,7 +361,7 @@ describe("公开推送确认", () => {
 			expect(dialog()).toBeNull();
 			expect(decide).not.toHaveBeenCalled();
 			await click("1 条未读通知");
-			await click("待确认公开推送");
+			await click("待确认远端推送");
 			act(() => vi.advanceTimersByTime(60_001));
 			await click("确认推送");
 			expect(decide).toHaveBeenCalledTimes(1);
@@ -376,14 +379,14 @@ describe("公开推送确认", () => {
 		await click("稍后处理");
 		expect(dialog()).toBeNull();
 		await click("2 条未读通知");
-		expect(document.querySelectorAll('section[aria-label="待确认公开推送"] button')).toHaveLength(2);
+		expect(document.querySelectorAll('section[aria-label="待确认远端推送"] button')).toHaveLength(2);
 		await click("another");
 		expect(dialog()?.textContent).toContain("another");
 		await click("拒绝");
 		expect(decide).toHaveBeenCalledWith("repo", { id: "second", approval: "other", approved: false });
 		expect(dialog()).toBeNull();
 		await click("1 条未读通知");
-		await click("待确认公开推送");
+		await click("待确认远端推送");
 		expect(dialog()?.textContent).toContain("card");
 	});
 
@@ -475,7 +478,7 @@ describe("公开推送确认", () => {
 		await click("关闭");
 		expect(dialog()).toBeNull();
 		await click("2 条未读通知");
-		expect(document.querySelectorAll('section[aria-label="待确认公开推送"] button')).toHaveLength(2);
+		expect(document.querySelectorAll('section[aria-label="待确认远端推送"] button')).toHaveLength(2);
 	});
 
 	it("短暂断开和重连只隐藏提交明细，保留在途状态和失败反馈", async () => {

@@ -17,6 +17,7 @@ const terminals: Terminal[] = [];
 const openTerminal = Terminal.prototype.open;
 Terminal.prototype.open = function (parent) { openTerminal.call(this, parent); terminals.push(this); };
 Object.assign(window, {readWorkbenchTerminalCount: () => terminals.length, readWorkbenchTerminalColumns: () => terminals[0]?.cols});
+Object.assign(window, { readWorkbenchTerminalGeometry: () => [terminals[0]?.cols, terminals[0]?.rows] });
 const scenario = new URLSearchParams(location.search);
 const focusedTaskProject: RuntimeProjectSummary = {
 	id: "isolated-workbench",
@@ -38,6 +39,9 @@ const column = {id: columnId, title: columnId, cards: [card]};
 Object.assign(window, {readWorkbenchTaskCard: () => card});
 const selection: CardSelection = {card, column, allColumns: [column]};
 const summary: RuntimeTaskSessionSummary = {taskId: card.id, agentId: "codex", state: "running", turnOwner: "agent", liveness: "live", userTurnKind: null, workspacePath: "/isolated/workbench", pid: 1, startedAt: Date.now(), updatedAt: Date.now(), lastOutputAt: Date.now(), reviewReason: null, exitCode: null, lastHookAt: null, latestHookActivity: null, latestTurnCheckpoint: null, previousTurnCheckpoint: null};
+if (scenario.has("empty_terminal")) {
+	Object.assign(summary, { turnOwner: null, liveness: "interrupted", userTurnKind: null, pid: null });
+}
 if (scenario.has("legacy_native_history")) {
 	Object.assign(summary, { state: "awaiting_review", turnOwner: "user", liveness: "exited", userTurnKind: "review", pid: null });
 }

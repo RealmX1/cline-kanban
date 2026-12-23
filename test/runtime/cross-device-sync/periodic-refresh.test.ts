@@ -16,7 +16,7 @@ function commitFile(repo: IsolatedGitTestRepository, relativePath: string, conte
 	return repo.commitAllRepositoryFilesAtDate({ message: relativePath, authorAndCommitterIsoDate: COMMIT_DATE });
 }
 
-/** 返回一台落后于公开远端一个提交的「设备」仓库。 */
+/** 返回一台落后于主线远端一个提交的「设备」仓库。 */
 function createDeviceBehindPublicRemote(name: string) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
 	const publicRemote = fixture.createBareRepository({ repositoryDirectoryName: `${name}-public.git` });

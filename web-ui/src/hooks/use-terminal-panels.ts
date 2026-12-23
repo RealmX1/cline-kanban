@@ -9,6 +9,7 @@ import {
 import { SHELL_SESSION_TERMINAL_COLS } from "@/runtime/task-session-geometry";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeGitRepositoryInfo, RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { UseTerminalConnectionReadyResult } from "@/runtime/use-terminal-connection-ready";
 import { LocalStorageKey, removeLocalStorageItem } from "@/storage/local-storage-store";
 import { getTerminalGeometry, prepareWaitForTerminalGeometry } from "@/terminal/terminal-geometry-registry";
 import type { SendTerminalInputOptions } from "@/terminal/terminal-input";
@@ -45,8 +46,9 @@ async function resolveShellTerminalGeometry(taskId: string): Promise<{ cols: num
 	);
 }
 
-interface StartDetailTerminalOptions {
-	showLoading?: boolean;
+interface StartTerminalOptions {
+	signal?: AbortSignal;
+	onError?: (message: string) => void;
 }
 
 interface UseTerminalPanelsInput {
@@ -62,11 +64,13 @@ interface UseTerminalPanelsInput {
 	) => Promise<{ ok: boolean; message?: string }>;
 }
 
-interface PrepareTerminalForShortcutInput {
-	prepareWaitForTerminalConnectionReady: (taskId: string) => () => Promise<void>;
+export interface PrepareTerminalForShortcutInput {
+	prepareWaitForTerminalConnectionReady: UseTerminalConnectionReadyResult["prepareWaitForConnection"];
+	onConnecting: () => void;
+	signal: AbortSignal;
 }
 
-interface PrepareTerminalForShortcutResult {
+export interface PrepareTerminalForShortcutResult {
 	hadExistingOpenTerminal?: boolean;
 	ok: boolean;
 	targetTaskId?: string;
@@ -244,36 +248,45 @@ export function useTerminalPanels({
 		}));
 	}, [detailTerminalTaskId, updateDetailTerminalPanelState]);
 
-	const startHomeTerminalSession = useCallback(async (): Promise<boolean> => {
-		if (!currentProjectId) {
-			return false;
-		}
-		setIsHomeTerminalStarting(true);
-		try {
-			const geometry = await resolveShellTerminalGeometry(HOME_TERMINAL_TASK_ID);
-			const trpcClient = getRuntimeTrpcClient(currentProjectId);
-			const payload = await trpcClient.runtime.startShellSession.mutate({
-				taskId: HOME_TERMINAL_TASK_ID,
-				cols: geometry.cols,
-				rows: geometry.rows,
-				baseRef: workspaceGit?.currentBranch ?? workspaceGit?.defaultBranch ?? "HEAD",
-			});
-			if (!payload.ok || !payload.summary) {
-				throw new Error(payload.error ?? "Could not start terminal session.");
+	const startHomeTerminalSession = useCallback(
+		async ({ signal, onError = notifyError }: StartTerminalOptions = {}): Promise<boolean> => {
+			if (!currentProjectId) {
+				return false;
 			}
-			upsertSession(payload.summary);
-			setHomeTerminalShellBinary(
-				typeof payload.shellBinary === "string" && payload.shellBinary.trim() ? payload.shellBinary : null,
-			);
-			return true;
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			notifyError(message);
-			return false;
-		} finally {
-			setIsHomeTerminalStarting(false);
-		}
-	}, [currentProjectId, upsertSession, workspaceGit?.currentBranch, workspaceGit?.defaultBranch]);
+			setIsHomeTerminalStarting(true);
+			try {
+				const geometry = await resolveShellTerminalGeometry(HOME_TERMINAL_TASK_ID);
+				signal?.throwIfAborted();
+				const trpcClient = getRuntimeTrpcClient(currentProjectId);
+				const payload = await trpcClient.runtime.startShellSession.mutate(
+					{
+						taskId: HOME_TERMINAL_TASK_ID,
+						cols: geometry.cols,
+						rows: geometry.rows,
+						baseRef: workspaceGit?.currentBranch ?? workspaceGit?.defaultBranch ?? "HEAD",
+					},
+					...(signal ? [{ signal }] : []),
+				);
+				signal?.throwIfAborted();
+				if (!payload.ok || !payload.summary) {
+					throw new Error(payload.error ?? "Could not start terminal session.");
+				}
+				upsertSession(payload.summary);
+				setHomeTerminalShellBinary(
+					typeof payload.shellBinary === "string" && payload.shellBinary.trim() ? payload.shellBinary : null,
+				);
+				return true;
+			} catch (error) {
+				if (signal?.aborted) return false;
+				const message = error instanceof Error ? error.message : String(error);
+				onError(message);
+				return false;
+			} finally {
+				if (!signal?.aborted) setIsHomeTerminalStarting(false);
+			}
+		},
+		[currentProjectId, upsertSession, workspaceGit?.currentBranch, workspaceGit?.defaultBranch],
+	);
 
 	const handleToggleHomeTerminal = useCallback(() => {
 		if (isHomeTerminalOpen) {
@@ -289,7 +302,7 @@ export function useTerminalPanels({
 	}, [closeHomeTerminal, currentProjectId, isHomeTerminalOpen, startHomeTerminalSession]);
 
 	const startDetailTerminalForCard = useCallback(
-		async (card: BoardCard, options?: StartDetailTerminalOptions): Promise<boolean> => {
+		async (card: BoardCard, options?: StartTerminalOptions & { showLoading?: boolean }): Promise<boolean> => {
 			if (!currentProjectId) {
 				return false;
 			}
@@ -300,25 +313,31 @@ export function useTerminalPanels({
 			try {
 				const targetTaskId = getDetailTerminalTaskId(card.id);
 				const geometry = await resolveShellTerminalGeometry(targetTaskId);
+				options?.signal?.throwIfAborted();
 				const trpcClient = getRuntimeTrpcClient(currentProjectId);
-				const payload = await trpcClient.runtime.startShellSession.mutate({
-					taskId: targetTaskId,
-					cols: geometry.cols,
-					rows: geometry.rows,
-					workspaceTaskId: card.id,
-					baseRef: card.baseRef,
-				});
+				const payload = await trpcClient.runtime.startShellSession.mutate(
+					{
+						taskId: targetTaskId,
+						cols: geometry.cols,
+						rows: geometry.rows,
+						workspaceTaskId: card.id,
+						baseRef: card.baseRef,
+					},
+					...(options?.signal ? [{ signal: options.signal }] : []),
+				);
+				options?.signal?.throwIfAborted();
 				if (!payload.ok || !payload.summary) {
 					throw new Error(payload.error ?? "Could not start detail terminal session.");
 				}
 				upsertSession(payload.summary);
 				return true;
 			} catch (error) {
+				if (options?.signal?.aborted) return false;
 				const message = error instanceof Error ? error.message : String(error);
-				notifyError(message);
+				(options?.onError ?? notifyError)(message);
 				return false;
 			} finally {
-				if (showLoading) {
+				if (showLoading && !options?.signal?.aborted) {
 					setIsDetailTerminalStarting(false);
 				}
 			}
@@ -401,67 +420,61 @@ export function useTerminalPanels({
 	}, [agentCommand, selectedCard, sendTaskSessionInput]);
 
 	const prepareTerminalForShortcut = useCallback(
-		async ({ prepareWaitForTerminalConnectionReady }: PrepareTerminalForShortcutInput) => {
+		async ({ prepareWaitForTerminalConnectionReady, onConnecting, signal }: PrepareTerminalForShortcutInput) => {
 			if (selectedCard?.column.id === "trash") return { ok: false, message: "请先恢复任务，再打开任务终端。" };
-			let targetTaskId = HOME_TERMINAL_TASK_ID;
-			let hadExistingOpenTerminal = false;
-			let shouldWaitForConnection = false;
-			let waitForTerminalConnectionReady: (() => Promise<void>) | null = null;
-			const activeSelection = selectedCard;
-			if (activeSelection) {
-				targetTaskId = getDetailTerminalTaskId(activeSelection.card.id);
-				const selectionKey = `${activeSelection.card.id}:${activeSelection.card.baseRef}`;
-				const detailWasAlreadyOpenForSelection =
-					isDetailTerminalOpen && detailTerminalSelectionKeyRef.current === selectionKey;
-				hadExistingOpenTerminal = detailWasAlreadyOpenForSelection;
-				shouldWaitForConnection = !detailWasAlreadyOpenForSelection;
-				if (shouldWaitForConnection) {
-					waitForTerminalConnectionReady = prepareWaitForTerminalConnectionReady(targetTaskId);
-				}
-				detailTerminalSelectionKeyRef.current = selectionKey;
-				updateDetailTerminalPanelState(targetTaskId, (previous) => ({
-					...previous,
-					isOpen: true,
-				}));
-				const started = await startDetailTerminalForCard(activeSelection.card, { showLoading: true });
-				if (!started) {
-					if (detailTerminalSelectionKeyRef.current === selectionKey) {
+			signal.throwIfAborted();
+			const card = selectedCard?.card;
+			const targetTaskId = card ? getDetailTerminalTaskId(card.id) : HOME_TERMINAL_TASK_ID;
+			const selectionKey = card ? `${card.id}:${card.baseRef}` : null;
+			const hadExistingOpenTerminal = card
+				? isDetailTerminalOpen && detailTerminalSelectionKeyRef.current === selectionKey
+				: isHomeTerminalOpen && homeTerminalProjectIdRef.current === currentProjectId;
+			const waitForConnection = hadExistingOpenTerminal ? null : prepareWaitForTerminalConnectionReady(targetTaskId);
+			let failure = "无法打开终端。";
+			const onError = (message: string) => {
+				failure = message;
+			};
+			// 只撤回这次准备打开的面板。取消时同步执行，避免迟来的启动响应关闭新面板。
+			const rollback = () => {
+				if (card) {
+					setIsDetailTerminalStarting(false);
+					if (!hadExistingOpenTerminal && detailTerminalSelectionKeyRef.current === selectionKey) {
 						detailTerminalSelectionKeyRef.current = null;
+						updateDetailTerminalPanelState(targetTaskId, () => DEFAULT_DETAIL_TERMINAL_PANEL_STATE);
 					}
-					return {
-						ok: false,
-						message: "Could not open detail terminal.",
-					} satisfies PrepareTerminalForShortcutResult;
+				} else {
+					setIsHomeTerminalStarting(false);
+					if (!hadExistingOpenTerminal && homeTerminalProjectIdRef.current === currentProjectId)
+						closeHomeTerminal();
 				}
-			} else {
-				const homeWasAlreadyOpenForProject =
-					isHomeTerminalOpen && homeTerminalProjectIdRef.current === currentProjectId;
-				hadExistingOpenTerminal = homeWasAlreadyOpenForProject;
-				shouldWaitForConnection = !homeWasAlreadyOpenForProject;
-				if (shouldWaitForConnection) {
-					waitForTerminalConnectionReady = prepareWaitForTerminalConnectionReady(HOME_TERMINAL_TASK_ID);
+			};
+			signal.addEventListener("abort", rollback, { once: true });
+			let ready = false;
+			try {
+				if (card) {
+					detailTerminalSelectionKeyRef.current = selectionKey;
+					updateDetailTerminalPanelState(targetTaskId, (previous) => ({ ...previous, isOpen: true }));
+				} else {
+					homeTerminalProjectIdRef.current = currentProjectId;
+					setIsHomeTerminalOpen(true);
 				}
-				homeTerminalProjectIdRef.current = currentProjectId;
-				setIsHomeTerminalOpen(true);
-				const started = await startHomeTerminalSession();
-				if (!started) {
-					closeHomeTerminal();
-					return {
-						ok: false,
-						message: "Could not open terminal.",
-					} satisfies PrepareTerminalForShortcutResult;
+				const started = card
+					? await startDetailTerminalForCard(card, { showLoading: true, signal, onError })
+					: await startHomeTerminalSession({ signal, onError });
+				signal.throwIfAborted();
+				if (!started) return { ok: false, message: failure };
+				if (waitForConnection) {
+					onConnecting();
+					const connected = await waitForConnection(signal);
+					signal.throwIfAborted();
+					if (!connected) return { ok: false, message: "等待终端连接超时，未发送命令。" };
 				}
+				ready = true;
+				return { hadExistingOpenTerminal, ok: true, targetTaskId };
+			} finally {
+				signal.removeEventListener("abort", rollback);
+				if (!ready && !signal.aborted) rollback();
 			}
-
-			if (shouldWaitForConnection && waitForTerminalConnectionReady) {
-				await waitForTerminalConnectionReady();
-			}
-
-			return {
-				hadExistingOpenTerminal,
-				ok: true,
-				targetTaskId,
-			} satisfies PrepareTerminalForShortcutResult;
 		},
 		[
 			closeHomeTerminal,

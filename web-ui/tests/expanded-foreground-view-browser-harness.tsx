@@ -2,6 +2,9 @@ import * as Popover from "@radix-ui/react-popover";
 import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { PeerKanbanInstanceManagementDialog } from "../src/components/peer-kanban-instance-management/peer-kanban-instance-management-dialog";
+import { TopBarPeerKanbanInstanceStatusControl } from "../src/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
+import { usePeerKanbanInstanceManagementPanel } from "../src/hooks/use-peer-kanban-instance-management-panel";
 import { CardDetailView } from "../src/components/card-detail-view";
 import { TaskVisualizationArtifactsPanel } from "../src/components/detail-panels/task-visualization-artifacts-panel";
 import { WorkUnitRelationNeighborhoodPanel } from "../src/components/detail-panels/work-unit-relation-neighborhood-panel";
@@ -68,12 +71,23 @@ function Harness() {
 		</div>
 	</main>;
 }
+function PeerStatusHarness() {
+	const controller = usePeerKanbanInstanceManagementPanel([]);
+	return (
+		<header>
+			<TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />
+			<PeerKanbanInstanceManagementDialog controller={controller} />
+			<input aria-label="底层草稿" />
+		</header>
+	);
+}
+
 function ResponsiveCardDetailHarness() {
 	const card: BoardCard = { id: "source-task", title: "响应式内容连续性验证", prompt: "隔离浏览器验证", agentId: "codex", startInPlanMode: false, baseRef: "main", createdAt: 10, updatedAt: 10 };
 	const column = { id: "in_progress" as const, title: "In Progress", cards: [card] };
 	const selection: CardSelection = { card, column, allColumns: [column] };
 	const summary: RuntimeTaskSessionSummary = { taskId: card.id, agentId: "codex", state: "running", turnOwner: "agent", liveness: "live", userTurnKind: null, workspacePath: "/isolated/foreground", pid: 1, startedAt: 10, updatedAt: 10, lastOutputAt: 10, reviewReason: null, exitCode: null, lastHookAt: null, latestHookActivity: null, latestTurnCheckpoint: null, previousTurnCheckpoint: null };
-	return <main className="flex h-dvh min-w-0 flex-col overflow-hidden bg-surface-0 text-text-primary"><CardDetailView selection={selection} currentProjectId="isolated-project" workspacePath="/isolated/foreground" selectedAgentId="codex" sessionSummary={summary} taskSessions={{ [card.id]: summary }} onSessionSummary={() => {}} onMoveToTrash={() => {}} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} explorationThreadGraph={{ queryPhase: "ready", view: explorationView, turnSourceUnavailableSessionIds: [] }} /></main>;
+	return <main className="flex h-dvh min-w-0 flex-col overflow-hidden bg-surface-0 text-text-primary">{new URLSearchParams(window.location.search).has("peerStatus") && <PeerStatusHarness />}<CardDetailView selection={selection} currentProjectId="isolated-project" workspacePath="/isolated/foreground" selectedAgentId="codex" sessionSummary={summary} taskSessions={{ [card.id]: summary }} onSessionSummary={() => {}} onMoveToTrash={() => {}} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} explorationThreadGraph={{ queryPhase: "ready", view: explorationView, turnSourceUnavailableSessionIds: [] }} /></main>;
 }
 
 const useResponsiveCardDetailHarness = new URLSearchParams(window.location.search).has("realCardDetail");

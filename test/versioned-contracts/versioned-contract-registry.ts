@@ -73,6 +73,18 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 				file: "src/core/peer-kanban-instance-qualified-workspace-id.ts",
 				roots: ["PERSISTENT_KANBAN_INSTANCE_ID_PATTERN"],
 			},
+			{
+				file: "src/core/inter-work-unit-asserted-relation-kind-registry-contract.ts",
+				roots: ["ASSERTED_INTER_WORK_UNIT_REFERENCE_RELATION_KINDS"],
+			},
+			{
+				file: "src/core/inter-work-unit-recorded-relation-projection-contract.ts",
+				roots: ["RECORDED_INTER_WORK_UNIT_RELATION_KINDS"],
+			},
+			{
+				file: "src/core/task-topics-contract.ts",
+				roots: ["topicSourceSchema", "taskTopicSnapshotSchema", "topicCorrectionSchema"],
+			},
 			{ file: "src/core/peer-kanban-instance-terminal-websocket-close-codes.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-state-stream-contract.ts", roots: "all" },
 			{ file: "src/core/peer-kanban-instance-project-catalog-contract.ts", roots: "all" },
@@ -292,6 +304,7 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 				file: "src/state/agent-raised-pending-user-decision-store.ts",
 				roots: ["persistedAgentRaisedPendingUserDecisionFileSchema"],
 			},
+			{ file: "src/core/cockpit-contract.ts", roots: ["cockpitEvidenceSchema", "optionCommentsSchema"] },
 			{
 				file: API_CONTRACT,
 				roots: [
@@ -467,16 +480,85 @@ export const VERSIONED_CONTRACTS: readonly VersionedContract[] = [
 		sources: [{ file: "src/dispatched-work-monitoring/scorecard.ts", roots: ["monitoringScorecardSchema"] }],
 	},
 	{
+		versionConstant: "MONITORING_SUBSCRIPTIONS_FORMAT_VERSION",
+		sources: [
+			{
+				file: "src/dispatched-work-monitoring/subscriptions.ts",
+				roots: ["MONITORING_SUBSCRIPTIONS_FORMAT_VERSION", "monitoringSubscriptionsFileSchema"],
+			},
+		],
+	},
+	{
 		versionConstant: "INCREMENTAL_LEDGER_SCHEMA_VERSION",
 		sources: [
 			{ file: "src/validation-cache/incremental-full-suite-ledger.ts", roots: ["incrementalFullSuiteLedgerSchema"] },
 		],
 	},
 	{
+		versionConstant: "LOCAL_DELEGATION_SCHEMA_VERSION",
+		sources: [
+			{ file: "src/chair/local.ts", roots: ["journal"] },
+			{ file: "src/dispatched-work-monitoring/subscriptions.ts", roots: ["roleSubscriptionSchema"] },
+		],
+	},
+	{
+		versionConstant: "CHIEF_TRIAL_SCHEMA_VERSION",
+		untrackedImports: [
+			{
+				names: ["PERSISTENT_KANBAN_INSTANCE_ID_PATTERN", "parseDecisionReference"],
+				reason: "现有持久实例标识与决定编号只用于校验本地选择。",
+			},
+		],
+		sources: [
+			{ file: "src/chair/trial-config.ts", roots: ["operation"] },
+			{ file: "src/chair/trial-owner.ts", roots: "sql-ddl" },
+			{ file: "src/chair/trial-evidence.ts", roots: ["evidenceSchema"] },
+			{ file: "src/chair/trial-evidence-native.ts", roots: ["windowSchema"] },
+			{ file: "src/chair/trial-candidate.ts", roots: ["candidateSchema"] },
+		],
+	},
+	{
+		versionConstant: "CHAIR_SCHEMA_VERSION",
+		sources: [
+			{ file: "src/chair/protocol.ts", roots: ["chairRequest", "receipt"] },
+			{ file: "src/chair/owner.ts", roots: "sql-ddl" },
+		],
+	},
+	{
+		versionConstant: "CHIEF_HOSTING_SCHEMA_VERSION",
+		untrackedImports: [
+			{
+				names: ["CHIEF_HOSTING_SCHEMA_VERSION", "binding"],
+				reason: "board-port 仅转导出这两个声明，实际定义已在同一契约的 grant.ts 来源中登记。",
+			},
+		],
+		sources: [
+			{ file: "src/chair/grant.ts", roots: ["binding", "credential"] },
+			{ file: "src/chief-of-staff/hosting.ts", roots: ["roster"] },
+			{ file: "src/chair/grant.ts", roots: "sql-ddl" },
+		],
+	},
+	{
+		versionConstant: "CHIEF_BACKLOG_SCHEMA_VERSION",
+		sources: [{ file: "src/chief-of-staff/board-port.ts", roots: "sql-ddl" }],
+	},
+	{
+		versionConstant: "CHIEF_CONVERSATION_SCHEMA_VERSION",
+		sources: [
+			{ file: "src/chief-of-staff/conversation.ts", roots: ["conversationSchema"] },
+			{ file: "src/chief-of-staff/topics.ts", roots: ["topic", "brief", "reservation", "requestCard"] },
+		],
+	},
+	{
+		versionConstant: "BROWSER_UTTERANCE_SCHEMA_VERSION",
+		sources: [{ file: "src/user-intent-records/browser-records.ts", roots: ["browserRecordSchema"] }],
+	},
+	{
 		// 「原话与决定」的本机记录：目录布局和每一类只追加记录的形状。
 		versionConstant: "USER_INTENT_RECORDS_FORMAT_VERSION",
 		sources: [
 			{ file: "src/user-intent-records/records-storage.ts", roots: ["recordsPaths"] },
+			{ file: "src/user-intent-records/cockpit-backfill.ts", roots: ["progressSchema"] },
 			{
 				file: "src/user-intent-records/utterance-index.ts",
 				roots: ["utteranceRecordSchema", "utteranceRetractionRecordSchema"],

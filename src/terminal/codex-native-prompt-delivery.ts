@@ -85,6 +85,10 @@ export interface CodexNativePromptDeliveryInput {
 	validateImmediatelyBeforeNativeTurnStartRequest?: () => Promise<boolean>;
 	mayInvokeNativeTurnStartRequest?: () => boolean;
 	onRequestAttempted: (observation?: { predecessorNativeTurnId: string | null }) => void | Promise<void>;
+	/** 只有实际调用 turn/start 后才允许释放所属端的写入互斥。 */
+	onRequestInvoked?: () => void;
+	/** 请求没有发出，且已撤销写前意图。未知结果或已发出的请求不能恢复首写资格。 */
+	onRequestNotInvoked?: () => void;
 	// 只改变等待策略；真实 userMessage 核验与“不重复 turn/start”仍由本模块负责。
 	confirmationDeadlineAtEpochMs?: () => Promise<number>;
 	onNativeTurnStarted?: (nativeTurnId: string) => Promise<void>;
@@ -360,6 +364,7 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 								return { status: "unconfirmed" };
 							// 本进程仍持有调用栈，确定尚未调用原生请求时才能撤回写前意图。
 							await input.deliveryJournal?.recordRequestNotInvoked?.();
+							input.onRequestNotInvoked?.();
 							requestAttempted = false;
 							return { status: "cancelled" };
 						}
@@ -389,6 +394,7 @@ export async function deliverCodexNativePromptWithoutChangingComposer(
 									(response) => ({ response }),
 									() => ({ response: null }),
 								);
+							input.onRequestInvoked?.();
 							await input.deliveryJournal?.recordRequestInvoked();
 							const response = await pendingResponse;
 							if (!input.isCurrent()) return { status: "unconfirmed" };

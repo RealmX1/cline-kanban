@@ -1,3 +1,4 @@
+import { EventEmitter, once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { vi } from "vitest";
@@ -28,6 +29,7 @@ import type { TaskMainSessionHandoverStartContext } from "../../../src/server/ta
 import type { RecoverableHookReviewLifecycleEventDeliveries } from "../../../src/state/recoverable-hook-review-lifecycle-event-deliveries";
 import { TaskMessageDraftStore } from "../../../src/state/task-message-draft-store";
 import {
+	loadPersistedWorkspaceStateById,
 	loadWorkspaceContext,
 	loadWorkspaceState,
 	mutateWorkspaceState,
@@ -36,35 +38,73 @@ import {
 import type { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import type { RuntimeTrpcWorkspaceScope } from "../../../src/trpc/app-router";
 import { createTaskCardActionPerTaskCommandSerializer } from "../../../src/trpc/task-card-action-per-task-command-serializer";
+import * as git from "../../../src/workspace/git-utils";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { TASK_MUTATION_INTENT_FOR_TEST_FIXTURE } from "../../utilities/task-mutation-intent-for-test-fixture";
 
-export async function fixture(run: (context: Awaited<ReturnType<typeof setup>>) => Promise<void>) {
+// 仅矩阵中不关心 Git 的组合使用。保留独立 HOME、真实快照事务与报告账本。
+function useFixedGitMetadata(repositoryPath: string) {
+	const metadata = new Map([
+		["rev-parse --show-toplevel", repositoryPath],
+		["symbolic-ref --quiet --short HEAD", "main"],
+		[
+			"for-each-ref --sort=-committerdate --format=%(refname:short)%09%(committerdate:iso-strict) refs/heads",
+			"main\t2026-10-18T00:00:00Z",
+		],
+		["symbolic-ref --quiet --short refs/remotes/origin/HEAD", ""],
+	]);
+	const probe = vi.spyOn(git, "runGit").mockImplementation(async (cwd, args, options) => {
+		const stdout = metadata.get(args.join(" "));
+		if (cwd !== repositoryPath || options !== undefined || stdout === undefined)
+			throw new Error(`隔离交接矩阵出现未预期的 Git 操作：${args.join(" ")}`);
+		return { ok: Boolean(stdout), exitCode: stdout ? 0 : 1, stdout, stderr: "", output: stdout, error: null };
+	});
+	return () => probe.mockRestore();
+}
+
+type GitFixtureMode = "real" | "metadata-only";
+
+export async function fixture(
+	run: (context: Awaited<ReturnType<typeof setup>>) => Promise<void>,
+	gitMode: GitFixtureMode = "real",
+) {
 	const root = createIsolatedGitTestWorkspaceFixture();
 	const previousHome = process.env.HOME;
 	const previousProfile = process.env.USERPROFILE;
 	process.env.HOME = root.isolatedHomeDirectoryPath;
 	process.env.USERPROFILE = root.isolatedHomeDirectoryPath;
 	let context: Awaited<ReturnType<typeof setup>> | undefined;
+	const restore =
+		gitMode === "metadata-only"
+			? useFixedGitMetadata(join(root.ownedIntegrationProjectsDirectoryPath, "handover-project"))
+			: null;
 	try {
-		context = await setup(root);
+		context = await setup(root, gitMode);
 		await run(context);
 	} finally {
-		if (context) for (const coordinator of context.coordinators) await coordinator.close();
-		if (previousHome === undefined) delete process.env.HOME;
-		else process.env.HOME = previousHome;
-		if (previousProfile === undefined) delete process.env.USERPROFILE;
-		else process.env.USERPROFILE = previousProfile;
-		root.cleanup();
+		try {
+			if (context) for (const coordinator of context.coordinators) await coordinator.close();
+		} finally {
+			restore?.();
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			if (previousProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = previousProfile;
+			root.cleanup();
+		}
 	}
 }
 
-export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixture>) {
+async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspaceFixture>, gitMode: GitFixtureMode = "real") {
 	const repositoryPath = join(root.ownedIntegrationProjectsDirectoryPath, "handover-project");
 	mkdirSync(repositoryPath, { recursive: true });
-	const repository = root.createNonBareRepositoryAtOwnedPath({ repositoryPath, initialBranchName: "main" });
+	const repository =
+		gitMode === "real"
+			? root.createNonBareRepositoryAtOwnedPath({ repositoryPath, initialBranchName: "main" })
+			: null;
+
 	writeFileSync(join(repositoryPath, "implementation.txt"), "已经实现的内容\n");
-	repository.commitAllRepositoryFilesAtDate({
+	repository?.commitAllRepositoryFilesAtDate({
 		message: "交接基线",
 		authorAndCommitterIsoDate: "2026-10-18T00:00:00Z",
 	});
@@ -126,12 +166,10 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 			},
 		],
 	};
-	await loadWorkspaceContext(repositoryPath);
+	// 初始化及模拟启动都使用本例已登记的工作区。每次按路径读会再派生一组 Git 元数据探测。
+	const { workspaceId } = await loadWorkspaceContext(repositoryPath);
 	await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, { board, sessions: live });
-	const scope = {
-		workspaceId: (await loadWorkspaceContext(repositoryPath)).workspaceId,
-		workspacePath: repositoryPath,
-	};
+	const scope = { workspaceId, workspacePath: repositoryPath };
 	const liveProcessSessionIds = new Set<string>();
 	const manager = {
 		hasLiveTaskSession: vi.fn((id: string) => liveProcessSessionIds.has(id)),
@@ -153,7 +191,7 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 			input: RuntimeTaskSessionStartRequest,
 			_context?: TaskMainSessionHandoverStartContext,
 		): Promise<RuntimeTaskSessionStartResponse> => {
-			const reserved = (await loadWorkspaceState(repositoryPath)).sessions[input.taskId];
+			const reserved = (await loadPersistedWorkspaceStateById(workspaceId)).sessions[input.taskId];
 			const summary = runtimeTaskSessionSummarySchema.parse({
 				...source,
 				taskId: input.taskId,
@@ -193,10 +231,12 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 	const serializer = createTaskCardActionPerTaskCommandSerializer();
 	const beforeLoadingScopedRuntimeConfig = vi.fn(async () => {});
 	const broadcastState = vi.fn(async () => {});
+	const recoveryEvents = new EventEmitter();
 	const hasConfirmedTurnCompletion = vi.fn<
 		RecoverableHookReviewLifecycleEventDeliveries["hasConfirmedTurnCompletion"]
 	>(async () => false);
 	let recoveryClock = Date.now();
+	const readRecoveryClock = vi.fn(() => recoveryClock);
 	const queryReportAcceptance = vi.fn(
 		async (input: Parameters<typeof queryCodexMainSessionHandoverReportAcceptance>[0]) => input.probe,
 	);
@@ -243,7 +283,7 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 			queryReportAcceptance,
 			prepareNativeFork,
 			prepareRecoveryNativeFork,
-			now: () => recoveryClock,
+			now: readRecoveryClock,
 			getTerminalManager: async () => manager,
 			loadScopedRuntimeConfig: async () => {
 				await beforeLoadingScopedRuntimeConfig();
@@ -260,7 +300,10 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 				combinedOutput: "",
 				durationMs: 1,
 			}),
-			broadcastState,
+			broadcastState: () => {
+				recoveryEvents.emit("persisted", coordinator);
+				return broadcastState();
+			},
 			warn: vi.fn(),
 		});
 		coordinators.push(coordinator);
@@ -278,6 +321,15 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 		sendTaskChatMessage,
 		drafts,
 		create,
+		// 只用于预期重启后有写入的场景。先等协调器自行读取索引并落盘，再加入正在进行的
+		// sweep，避免在索引就绪前空跑、轮询状态，或在异步写回结束前推进恢复时钟。
+		async startAndWaitForRecovery(coordinator: ReturnType<typeof create>) {
+			const persisted = once(recoveryEvents, "persisted", { signal: AbortSignal.timeout(10_000) });
+			coordinator.start();
+			const [writer] = await persisted;
+			if (writer !== coordinator) throw new Error("另一个交接协调器在恢复期间仍在写入");
+			await coordinator.sweep();
+		},
 		coordinators,
 		beforeLoadingScopedRuntimeConfig,
 		broadcastState,
@@ -287,6 +339,7 @@ export async function setup(root: ReturnType<typeof createIsolatedGitTestWorkspa
 		prepareRecoveryNativeFork,
 		prepareTranscriptNativeFork,
 		acp,
+		readRecoveryClock,
 		advanceRecoveryClock: (milliseconds: number) => {
 			recoveryClock += milliseconds;
 		},

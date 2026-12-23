@@ -11,6 +11,10 @@ export interface HostTaskCard {
 	workspaceId: string;
 	taskId: string;
 	taskCreatedAt: number;
+	/** 用于核对同代卡的开场消息，不写入收录进度。 */
+	initialPrompt?: string;
+	/** 独立任务草稿可能由模型生成，卡片没有保留是否手改过题面的证据。 */
+	fromIndependentTaskDraft?: boolean;
 	/** 看板的列：backlog、in_progress、review、validation、trash（trash 就是 Done）。 */
 	columnId: string;
 	isShelved: boolean;
@@ -116,7 +120,9 @@ export interface UserIntentHostAccess {
 	normalizeDeliveryBody(text: string): string;
 	listDeliveries(workspaceId: string, kanbanSessionIds: readonly string[]): Promise<HostDeliveryRead>;
 	/** 建卡的是谁；查不到时为 null。 */
-	queryTaskCreatorCategory(card: HostTaskCard): Promise<TaskCreatorCategoryAnswer | null>;
+	queryTaskCreatorCategory(
+		card: Pick<HostTaskCard, "workspaceId" | "taskId" | "taskCreatedAt">,
+	): Promise<TaskCreatorCategoryAnswer | null>;
 	/** 正文里有没有额度或用量信息；有则返回原因，没有返回 null。 */
 	rejectTextCarryingQuotaInformation(text: string): string | null;
 	sendProgramMessage(input: {
@@ -131,3 +137,53 @@ export interface UserIntentHostAccess {
 		idempotencyKey: string;
 	}): Promise<HostMessageDeliveryReport | null>;
 }
+
+/** 驾驶舱私有读取端的消费字段。运行时传入 readCockpitEvidenceByRecordId，不接受页面回执代替。 */
+export type ReadCockpitEvidence = (recordId: string) => {
+	actor: { kind: "browser"; sessionId: string; instanceId: string | null };
+	question: string | null;
+	receipt: {
+		missingInstanceId?: true;
+		recordId: string;
+		requestId: string;
+		itemId: string;
+		occurrenceId: string;
+		revision: string;
+		channel: "cockpit" | "conversation";
+		kind: string;
+		recordedAt: number;
+		result: string;
+	};
+	action: {
+		requestId: string;
+		itemId: string;
+		occurrenceId: string;
+		expectedRevision: string;
+		channel: "cockpit" | "conversation";
+	} & (
+		| {
+				kind: "comment";
+				text: string;
+				partId?: string;
+				parentId?: string;
+				questionId?: string;
+				point?: { x: number; y: number };
+		  }
+		| {
+				kind: "answer";
+				questionId: string;
+				orderedQuestionAnswers: readonly {
+					decisionQuestionId: string;
+					selectedOptionIds: readonly string[];
+					freeformText: string | null;
+				}[];
+		  }
+		| { kind: "noOpinion" | "returnQuestion" | "hold" | "resume" | "reschedule" | "cancelUnreceived" | "acceptAsIs" }
+	);
+	answers: readonly {
+		question: string;
+		options: readonly { optionId: string; label: string }[];
+		labels: readonly string[];
+		text: string | null;
+	}[];
+} | null;

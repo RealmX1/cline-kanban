@@ -25,6 +25,7 @@ import {
 	readAlertRemediationDispatchPolicyFromRepo,
 	readMainlineTestTrainPolicyFromRepo,
 } from "./base-branch-sync-validation-planner";
+import { isDedicatedTrain, refreshAfterTrain } from "./dedicated-train";
 import { effectiveTrainWatermark, matchesRemoteWebEvidence } from "./effective-train-watermark";
 import type { KanbanCliCommandRunner, KanbanCliResolutionResult } from "./kanban-cli-invocation";
 import {
@@ -93,6 +94,8 @@ import {
 	mayUseSecondCoordinator,
 	observeTrainOutcome,
 	pendingBatchSince,
+	readDispatchHistory,
+	recordDispatchStart,
 	trainRetry,
 } from "./train-supervision";
 import { resolveCanonicalMainRepositoryRoot } from "./train-workspace";
@@ -172,6 +175,7 @@ export interface DebouncedTriggerRuntimeEnvironment {
 }
 
 export interface DebouncedTrainTriggerOptions {
+	dedicated?: boolean;
 	repositoryPath: string;
 	baseRef: string;
 	debounceSeconds?: number;
@@ -200,6 +204,7 @@ export interface DebouncedTrainTriggerOptions {
 		now?: () => number;
 		sleep?: (ms: number) => Promise<void>;
 		readBaseSnapshot?: () => BaseRefCommitSnapshot | null;
+		refreshAfterTrain?: typeof refreshAfterTrain;
 		readRuntimeEnvironment?: () => DebouncedTriggerRuntimeEnvironment;
 		readWatermark?: (platformKey: string) => Promise<PlatformGreenWatermark | null>;
 		readLatestRun?: (platformKey: string) => Promise<MainlineTrainRunRecord | null>;
@@ -235,6 +240,9 @@ export interface DebouncedTrainTriggerOptions {
 		cliCommandRunner?: KanbanCliCommandRunner;
 		resolveKanbanCli?: () => KanbanCliResolutionResult;
 		executeTrain?: (input: {
+			targetCommitRef: string;
+			automatic: boolean;
+			ordinaryIntervalMinutes?: number;
 			repositoryPath: string;
 			baseRef: string;
 			workspaceId?: string | null;
@@ -255,6 +263,8 @@ export interface DebouncedTrainTriggerOptions {
 }
 
 export interface DebouncedTrainTriggerResult {
+	requestImmediateFollowup?: boolean;
+	refreshWarning?: string;
 	evaluatedAtIso: string;
 	outcome:
 		| "already_green"
@@ -285,6 +295,7 @@ export interface DebouncedTrainTriggerResult {
 	dispatchEligibility?: MainlineTrainDispatchEligibilityResult | null;
 	mainlineHealth?: MainlineHealthAssessment | null;
 	missingHostTools?: MissingFullTestSuiteHostTool[];
+	coordinationDeferred?: string;
 	nextRetryAtMs?: number;
 	stateFilePath: string;
 }
@@ -454,6 +465,23 @@ export function isLaunchdMainlineTrainAgentLoaded(options?: string | LaunchdMain
 	}
 
 	return true;
+}
+
+/** 经已登记的 LaunchAgent 交接，避免部署子进程的环境、停止信号或任务身份泄漏到下一趟。 */
+export function wakeTrainAgent(repositoryPath: string, baseRef: string): boolean {
+	if (
+		!isLaunchdMainlineTrainAgentLoaded({
+			expectedMainRepositoryRoot: repositoryPath,
+			expectedBaseRef: baseRef === "refs/heads/main" ? "main" : baseRef,
+		})
+	)
+		return false;
+	return (
+		spawnSync("launchctl", ["kickstart", `gui/${process.getuid?.()}/${MAINLINE_TRAIN_LAUNCHD_LABEL}`], {
+			timeout: 3000,
+			stdio: "ignore",
+		}).status === 0
+	);
 }
 
 /**
@@ -1629,6 +1657,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				baseRef: input.baseRef,
 				workspaceId: input.workspaceId,
 				autoTriage: true,
+				targetCommitRef: input.targetCommitRef,
+				automatic: input.automatic,
+				ordinaryIntervalMinutes: input.ordinaryIntervalMinutes,
 				resourcePriority: input.resourcePriority,
 				retryTarget: input.retryTarget,
 				onLockAcquiredTargetResolved: input.onLockAcquiredTargetResolved,
@@ -1637,15 +1668,16 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				env: input.env,
 			}));
 
-	const debounceMs = Math.max(0, Math.round((options.debounceSeconds ?? DEFAULT_DEBOUNCE_SECONDS) * 1000));
-	const maxDebounceMs = Math.max(
-		debounceMs,
-		Math.round((options.maxDebounceSeconds ?? DEFAULT_MAX_DEBOUNCE_SECONDS) * 1000),
-	);
-	const followupDebounceMs = Math.max(
-		0,
-		Math.round((options.followupDebounceSeconds ?? DEFAULT_FOLLOWUP_DEBOUNCE_SECONDS) * 1000),
-	);
+	const dedicated = options.dedicated ?? isDedicatedTrain(canonicalRepoRoot, options.baseRef);
+	const debounceMs = dedicated
+		? 0
+		: Math.max(0, Math.round((options.debounceSeconds ?? DEFAULT_DEBOUNCE_SECONDS) * 1000));
+	const maxDebounceMs = dedicated
+		? 0
+		: Math.max(debounceMs, Math.round((options.maxDebounceSeconds ?? DEFAULT_MAX_DEBOUNCE_SECONDS) * 1000));
+	const followupDebounceMs = dedicated
+		? 0
+		: Math.max(0, Math.round((options.followupDebounceSeconds ?? DEFAULT_FOLLOWUP_DEBOUNCE_SECONDS) * 1000));
 	const pollIntervalMs = Math.max(10, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
 	const alreadyRunningBackoffMs = Math.max(10, options.alreadyRunningBackoffMs ?? DEFAULT_ALREADY_RUNNING_BACKOFF_MS);
 	const maxAlreadyRunningWaitMs = Math.max(
@@ -1765,7 +1797,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		includeTelemetryWhenBypassed?: boolean;
 	}): Promise<MainlineTrainDispatchEligibilityResult> => {
 		const repoPolicy = readPolicyForDispatchGate();
-		// 无论当前提交是否等于上次绿灯 SHA，只要根环境或 Web 收据相对绿灯水位发生漂移，均需豁免微增量／纯文档抑制
+		// 环境漂移使证据失效，重新计时合批。
 		const environmentChangedSinceWatermark =
 			params.watermark !== null &&
 			(params.watermark.environmentKeySha256 !== params.runtimeEnv.environmentKeySha256 ||
@@ -1781,9 +1813,11 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				params.health?.stateIntegrity === "corrupted" ||
 				(params.latestRun?.status === "failed" &&
 					(params.health?.recoveryEligibility.signalStrength === "strong_fix_landed" ||
-						params.health?.recoveryEligibility.eligibleForPriorityReverify)),
+						params.health?.recoveryEligibility.bypassMinimalDelta)),
 		);
 		const evalOptions: EvaluateMainlineTrainDispatchEligibilityOptions = {
+			history: await readDispatchHistory(supervision),
+			fixKey: params.health?.recoveryEligibility.fixKey,
 			batchClock: (commits, at, baseline) =>
 				pendingBatchSince(supervision, commits, at, baseline, monitor && !params.effectiveIgnoreIdleGate),
 			repositoryPath: canonicalRepoRoot,
@@ -1793,7 +1827,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			policy: repoPolicy,
 			idlePolicy: options.idleDispatchPolicy ?? repoPolicy?.idleDispatchPolicy,
 			redRecoveryPolicy: options.redRecoveryPolicy ?? repoPolicy?.redRecoveryPolicy,
-			ignoreIdleGate: params.effectiveIgnoreIdleGate,
+			ignoreIdleGate: params.effectiveIgnoreIdleGate || params.effectiveForceRerun,
 			environmentChangedSinceWatermark,
 			recoveryFromFailedLatestRun,
 			hasPendingCoverageDebt: Boolean(params.health?.recoveryEligibility.bypassMinimalDelta),
@@ -2117,8 +2151,12 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	let runsExecuted = 0;
 	let lastRunId: string | null = null;
 	let lastFreshFailedRunId: string | null = null;
+	let requestImmediateFollowup = false;
+	let refreshWarning: string | null = null;
+	let refreshBlocked = false;
 	let lastOutcome: DebouncedTrainTriggerResult["outcome"] = "completed_already_green";
 	let lastTriage: AutoTriageSummary | null = null;
+	let coordinationDeferred: string | undefined;
 	let missingHostTools: MissingFullTestSuiteHostTool[] = [];
 	let lastAlertPath: string | null = null;
 	let lastDispatchEligibility: MainlineTrainDispatchEligibilityResult | null = entryEligibility;
@@ -2156,6 +2194,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		let ownerPath = paths.ownerSidecarPath;
 		if (
 			!lockResult.acquired &&
+			!dedicated &&
 			!options.deps?.acquireCoordinatorLock &&
 			(await mayUseSecondCoordinator(supervision, latestObservedBaseSha, Boolean(retry && retry.attempts <= 3)))
 		) {
@@ -2174,12 +2213,14 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				lastRunId,
 				alertPath: lastAlertPath,
 				triage: lastTriage,
+				...(refreshWarning ? { refreshWarning } : {}),
 				...(runsExecuted > 0 ? { remediationDispatch } : {}),
 				...(lastMainlineHealth ? { mainlineHealth: lastMainlineHealth } : {}),
 				stateFilePath: paths.stateFilePath,
 			};
 		}
 
+		let coordinatorFailure: { error: unknown } | undefined;
 		let deferFollowupBecauseCapReached = false;
 		let lastPreRunUsedIgnoreIdleGate = false;
 		const coordinatorStarted = now();
@@ -2257,7 +2298,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					if (currentTriggerState) {
 						consumedGeneration = Math.max(consumedGeneration, currentTriggerState.requestGeneration);
 					}
-					const effectiveForceRerun = forceRerunFailed || Boolean(currentTriggerState?.forceRerunRequested);
+					const effectiveForceRerun = hasUnconsumedPersistedForceRerun(currentTriggerState);
 					const checkStarted = now();
 					const currentPlatformState = await readPlatformStateStrict(
 						initialRuntimeEnv.platformKey,
@@ -2343,7 +2384,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						}
 					}
 
-					const effectiveIgnoreIdleGate = ignoreIdleGate || Boolean(currentTriggerState?.ignoreIdleGateRequested);
+					const effectiveIgnoreIdleGate = hasUnconsumedPersistedIgnoreIdleGate(currentTriggerState);
 					lastPreRunUsedIgnoreIdleGate = effectiveIgnoreIdleGate;
 					const preRunEligibility = await evaluateDispatchGate({
 						snapshot: latestPreCheckSnapshot,
@@ -2463,13 +2504,27 @@ export async function runDebouncedMainlineTestTrainTrigger(
 							kind,
 						});
 					try {
+						const automatic = !effectiveForceRerun && !effectiveIgnoreIdleGate;
+						const ordinary =
+							automatic &&
+							!activeBudgetReservation &&
+							(preRunEligibility.deltaEvaluationReason === "sufficient_delta" ||
+								preRunEligibility.deltaEvaluationReason === "max_wait_elapsed");
+						const fix =
+							automatic && !ordinary && !activeBudgetReservation
+								? preRunHealth?.recoveryEligibility.fixKey
+								: undefined;
+						const interval = preRunEligibility.appliedPolicy.minimumIntervalMinutes;
 						output = await executeTrain({
+							targetCommitRef: latestPreCheckSnapshot.commitSha,
+							automatic,
+							ordinaryIntervalMinutes: ordinary ? interval : undefined,
 							repositoryPath: canonicalRepoRoot,
 							baseRef: options.baseRef,
 							workspaceId: options.workspaceId,
 							resourcePriority,
 							retryTarget: currentRetry && currentRetry.attempts <= 3 ? currentRetry.target : undefined,
-							...(activeBudgetReservation
+							...(activeBudgetReservation || ordinary || fix
 								? {
 										onLockAcquiredTargetResolved: async ({
 											runId,
@@ -2477,7 +2532,17 @@ export async function runDebouncedMainlineTestTrainTrigger(
 											rootEnvironmentKeySha256,
 											webEnvironmentKeySha256,
 										}) => {
-											if (!activeBudgetReservation) return { proceed: true };
+											if (!activeBudgetReservation)
+												return {
+													proceed: await recordDispatchStart(
+														supervision,
+														runId,
+														now(),
+														interval,
+														currentKey,
+														fix,
+													),
+												};
 											// 拿到真实列车锁后复核目标树与环境指纹仍匹配预留快照；若漂移或预算置 started 失败则拒绝带错误预算继续执行
 											const lockedMatchesReserved =
 												targetTreeOid === latestPreCheckSnapshot.treeOid &&
@@ -2663,6 +2728,13 @@ export async function runDebouncedMainlineTestTrainTrigger(
 							nowMs: now(),
 						}).catch(() => {});
 					}
+					if (output.result.outcome === "already_running" && output.result.coordinationDeferred) {
+						coordinationDeferred = output.result.coordinationDeferred;
+						iterationAbortOutcome = "deferred_pending_followup";
+						lastOutcome = iterationAbortOutcome;
+						deferFollowupBecauseCapReached = true;
+						break;
+					}
 					if (alreadyRunningWaitedMs >= maxAlreadyRunningWaitMs) {
 						trainOutput = null;
 						iterationAbortOutcome = "already_running_wait_exhausted";
@@ -2675,7 +2747,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 
 				if (
 					monitor &&
-					(iterationAbortOutcome === "deferred_minimal_delta" || (verifiedWithoutRun && !verifiedAlreadyGreen))
+					(coordinationDeferred ||
+						iterationAbortOutcome === "deferred_minimal_delta" ||
+						(verifiedWithoutRun && !verifiedAlreadyGreen))
 				) {
 					await observeTrainOutcome(supervision, {
 						kind: "settled",
@@ -2813,6 +2887,15 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					});
 				}
 
+				if (dedicated && trainOutput) {
+					// 周期刷新可能已收到更新，联网失败仍须复查本地快照和代次。执行器会独立在线核验。
+					const warning = await (options.deps?.refreshAfterTrain ?? refreshAfterTrain)(
+						canonicalRepoRoot,
+						options.baseRef,
+					);
+					refreshWarning = warning?.message ?? refreshWarning;
+					refreshBlocked = warning?.blocked ?? false;
+				}
 				const postRunSnapshot = readBaseSnapshot();
 				const postRunState = await readTriggerState(paths.stateFilePath);
 				const baseMovedDuringRun = postRunSnapshot !== null && postRunSnapshot.commitSha !== latestObservedBaseSha;
@@ -2825,7 +2908,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				if (postRunSnapshot) {
 					latestObservedBaseSha = postRunSnapshot.commitSha;
 					const postRuntimeEnv = readCurrentRuntimeEnv();
-					const effectiveForceRerunPostRun = forceRerunFailed || Boolean(postRunState?.forceRerunRequested);
+					const effectiveForceRerunPostRun = hasUnconsumedPersistedForceRerun(postRunState);
 					const postPlatformState = await readPlatformStateStrict(
 						initialRuntimeEnv.platformKey,
 						postRunSnapshot.commitSha,
@@ -2905,7 +2988,8 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					}
 				}
 
-				if (runsExecuted >= maxConsecutiveRuns) {
+				if (refreshBlocked || runsExecuted >= maxConsecutiveRuns) {
+					requestImmediateFollowup = dedicated && !refreshBlocked;
 					await persistPendingFollowupGeneration({
 						stateLockDatabasePath: paths.stateLockDatabasePath,
 						stateFilePath: paths.stateFilePath,
@@ -2920,9 +3004,25 @@ export async function runDebouncedMainlineTestTrainTrigger(
 
 				isFollowupIteration = true;
 			}
+		} catch (error) {
+			coordinatorFailure = { error };
 		} finally {
 			await rm(ownerPath, { force: true }).catch(() => {});
 			await lockResult.release();
+		}
+
+		if (coordinatorFailure) {
+			// 接续时基线复核或执行异常，不得跳过前一趟已记录的红灯。
+			if (dedicated && lastFreshFailedRunId) {
+				try {
+					await finalizeAfterCoordinatorExit();
+				} catch (error) {
+					throw new AggregateError([coordinatorFailure.error, error], "列车接续和前趟告警派修均失败", {
+						cause: coordinatorFailure.error,
+					});
+				}
+			}
+			throw coordinatorFailure.error;
 		}
 
 		// 6. 释锁后双重复检（消除释放内核锁关闭窗口的 TOCTOU 丢触发；遇终端异常态立即退出防空转；
@@ -2957,7 +3057,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		}
 		latestObservedBaseSha = snapshotAfterUnlock.commitSha;
 		const runtimeEnvAfterUnlock = readCurrentRuntimeEnv();
-		const effectiveForceRerunAfterUnlock = forceRerunFailed || Boolean(stateAfterUnlock?.forceRerunRequested);
+		const effectiveForceRerunAfterUnlock = hasUnconsumedPersistedForceRerun(stateAfterUnlock);
 		const unlockPlatformState = await readPlatformStateStrict(
 			initialRuntimeEnv.platformKey,
 			snapshotAfterUnlock.commitSha,
@@ -3041,7 +3141,8 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			}
 			break;
 		}
-		if (runsExecuted >= maxConsecutiveRuns) {
+		if (refreshBlocked || runsExecuted >= maxConsecutiveRuns) {
+			requestImmediateFollowup = dedicated && !refreshBlocked;
 			await persistPendingFollowupGeneration({
 				stateLockDatabasePath: paths.stateLockDatabasePath,
 				stateFilePath: paths.stateFilePath,
@@ -3059,6 +3160,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 	return {
 		evaluatedAtIso: new Date(now()).toISOString(),
 		outcome: lastOutcome,
+		...(coordinationDeferred ? { coordinationDeferred } : {}),
+		...(requestImmediateFollowup ? { requestImmediateFollowup } : {}),
+		...(refreshWarning ? { refreshWarning } : {}),
 		baseRef: options.baseRef,
 		platformKey: initialRuntimeEnv.platformKey,
 		observedBaseSha: latestObservedBaseSha,

@@ -1,15 +1,13 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-	type IdleDispatchPolicy,
-	mainlineTestTrainPolicyFileSchema,
-	resolveIdleDispatchPolicy,
-} from "../src/mainline-test-train/base-branch-sync-validation-planner";
+import { readMainlineTestTrainPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
+import { isDedicatedTrain, refreshAfterTrain } from "../src/mainline-test-train/dedicated-train";
 import {
 	resolveCanonicalMainRepositoryRoot,
 	runDebouncedMainlineTestTrainTrigger,
+	wakeTrainAgent,
 } from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import { writeMainlineTestTrainWarning } from "../src/mainline-test-train/mainline-test-train-warning";
 import { resolveMainlineTestTrainRepoStateDirectory } from "../src/mainline-test-train/mainline-test-train-watermark-store";
@@ -26,6 +24,7 @@ import { isRvfReviewerSession } from "../test/utilities/host-test-resource-concu
 
 interface TriggerCliArgs {
 	help: boolean;
+	wakeAfterTrain?: boolean;
 	baseRef: string;
 	debounceSeconds: number | undefined;
 	maxDebounceSeconds: number | undefined;
@@ -41,7 +40,7 @@ interface TriggerCliArgs {
 }
 
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--dispatch-recorded-failure-only [--expected-base-commit <SHA>]] [--force-rerun-failed] [--ignore-idle-gate]\n";
+	"用法：node --import tsx scripts/trigger-mainline-test-train-debounced.ts --wake-after-train 或 [--base-ref main] [--debounce-seconds 90] [--max-debounce-seconds 300] [--workspace-id <id>] [--node-executable <path>] [--reason <text>] [--detached] [--dry-run] [--dispatch-recorded-failure-only [--expected-base-commit <SHA>]] [--force-rerun-failed] [--ignore-idle-gate]\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const rawNext = argv[index + 1];
@@ -140,6 +139,9 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 			const val = token.slice("--reason=".length).trim();
 			if (!val) throw new Error("参数 --reason 不能为空");
 			parsed.reason = val;
+		} else if (token === "--wake-after-train") {
+			if (argv.length !== 1) throw new Error("--wake-after-train 必须单独使用");
+			parsed.wakeAfterTrain = true;
 		} else if (token === "--detached") {
 			parsed.detached = true;
 		} else if (token === "--dry-run") {
@@ -160,30 +162,6 @@ export function parseTriggerCliArgs(argv: readonly string[]): TriggerCliArgs {
 		}
 	}
 	return parsed;
-}
-
-function readPolicyTriggerDefaults(repoRoot: string): {
-	debounceSeconds?: number;
-	maxDebounceSeconds?: number;
-	idleDispatchPolicy: IdleDispatchPolicy;
-} {
-	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
-	if (!existsSync(policyPath)) {
-		return { idleDispatchPolicy: resolveIdleDispatchPolicy(null) };
-	}
-	try {
-		const parsed = mainlineTestTrainPolicyFileSchema.safeParse(JSON.parse(readFileSync(policyPath, "utf8")));
-		if (!parsed.success) {
-			return { idleDispatchPolicy: resolveIdleDispatchPolicy(null) };
-		}
-		return {
-			debounceSeconds: parsed.data.trainDebounceSeconds,
-			maxDebounceSeconds: parsed.data.trainMaxDebounceSeconds,
-			idleDispatchPolicy: resolveIdleDispatchPolicy(parsed.data),
-		};
-	} catch {
-		return { idleDispatchPolicy: resolveIdleDispatchPolicy(null) };
-	}
 }
 
 export function buildEnvWithPreferredNodeBin(
@@ -264,6 +242,15 @@ async function main(): Promise<void> {
 		}
 	}
 
+	if (args.wakeAfterTrain) {
+		if (!isDedicatedTrain(canonicalRepoRoot, args.baseRef)) return;
+		const warning = await refreshAfterTrain(canonicalRepoRoot, args.baseRef);
+		if (warning) process.stderr.write(`${warning.message}\n`);
+		if (!warning?.blocked && !wakeTrainAgent(canonicalRepoRoot, args.baseRef))
+			throw new Error("未能唤醒专机 LaunchAgent，等待巡检。");
+		return;
+	}
+
 	const warn = async (reason: "environment_blocked" | "stalled") => {
 		if (!args.dryRun && !args.dispatchRecordedFailureOnly)
 			await writeMainlineTestTrainWarning({
@@ -282,9 +269,9 @@ async function main(): Promise<void> {
 		process.exit(2);
 	}
 
-	const policyDefaults = readPolicyTriggerDefaults(canonicalRepoRoot);
-	const effectiveDebounceSeconds = args.debounceSeconds ?? policyDefaults.debounceSeconds;
-	const effectiveMaxDebounceSeconds = args.maxDebounceSeconds ?? policyDefaults.maxDebounceSeconds;
+	const policyDefaults = readMainlineTestTrainPolicyFromRepo(canonicalRepoRoot);
+	const effectiveDebounceSeconds = args.debounceSeconds ?? policyDefaults?.trainDebounceSeconds;
+	const effectiveMaxDebounceSeconds = args.maxDebounceSeconds ?? policyDefaults?.trainMaxDebounceSeconds;
 
 	// launchd 同一标签不会重入，将长任务交给独立进程组，下一轮巡检仍可监督并接纳新目标。
 	if (shouldDetachTrainTrigger(args, isWorker)) {
@@ -333,9 +320,12 @@ async function main(): Promise<void> {
 		expectedBaseSha: args.expectedBaseSha,
 		forceRerunFailed: args.forceRerunFailed,
 		ignoreIdleGate: args.ignoreIdleGate,
-		idleDispatchPolicy: policyDefaults.idleDispatchPolicy,
 		env: buildEnvWithPreferredNodeBin(process.execPath),
 	});
+	if (result.refreshWarning) process.stderr.write(`${result.refreshWarning}\n`);
+	if (result.requestImmediateFollowup && !wakeTrainAgent(canonicalRepoRoot, args.baseRef)) {
+		process.stderr.write("未能唤醒专机 LaunchAgent，等待巡检。\n");
+	}
 	if (result.outcome === "base_ref_unresolvable") await warn("stalled");
 	process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 	if (

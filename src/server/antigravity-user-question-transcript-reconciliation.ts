@@ -150,6 +150,7 @@ export async function reconcileAntigravityUserQuestionTranscriptForTask(input: {
 
 			if (!existingTarget) {
 				await recordAgentRaisedPendingUserDecision(input.workspaceId, {
+					workspaceTaskId: input.summary?.taskConversationSessionMetadata?.workspaceTaskId,
 					workspaceId: input.workspaceId,
 					taskId: input.taskId,
 					agentId: "antigravity",

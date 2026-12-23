@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export interface MissingFullTestSuiteHostTool {
-	tool: "python3" | "tmux" | "chromium" | "node_modules";
+	tool: "python3" | "tmux" | "chromium" | "node_modules" | "coordination";
 	reason: string;
 }
 

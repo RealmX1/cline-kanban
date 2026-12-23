@@ -2,14 +2,14 @@
 //
 // 远端布局（全部在私有协调远端上，权威只在那里）：
 //   refs/kanban-coordination/<base>/green/<platformKey>   → 该平台最近判绿的 main 提交
-//   refs/kanban-coordination/<base>/deploy-ready          → 各平台绿水位的共同祖先，部署信号
+//   refs/kanban-coordination/<base>/deploy-ready          → 严格证明覆盖的同一提交，部署信号
 //   refs/kanban-coordination/<base>/red-claims/<platformKey>/<redSha>
 //                                                         → 认领提交（树里只有 claim.json），父提交是上一任认领
 // 本机只读副本 fetch 到 refs/kanban-coordination-remote/*。
 //
 // 每次写入都是对单个 ref 的 compare-and-swap（`--force-with-lease=<ref>:<预期旧值>`），并只做单调推进；
 // 推送前一律经私有可见性门禁（fail-closed）。协调远端未配置、不可达或门禁拒绝时，结果是「未知」，调用方据此保守处理。
-// 绿水位只发布已进入公开远端 base 的提交：私有仓不能成为第二个代码发布来源。
+// 绿水位只发布已进入主线远端 base 的提交：协调仓不能成为第二个代码发布来源。
 
 import { isAbsolute } from "node:path";
 import { z } from "zod";
@@ -25,6 +25,7 @@ import { readCrossDeviceSyncConfig } from "./config";
 import { configValues, remoteKey, verifyExpectedRepository } from "./configuration-policy";
 import { createNonInteractiveGitEnv, isAncestor, isConcurrentRefUpdateRejection, readRefOid } from "./git-refs";
 import { publicDestination, publicGitEnv, publicMainRef, requirePublicCommitIfEnabled } from "./public-first";
+import { trainDeploymentBlocker } from "./train-lease";
 
 export const COORDINATION_REMOTE_REF_ROOT = "refs/kanban-coordination";
 export const COORDINATION_LOCAL_TRACKING_REF_ROOT = "refs/kanban-coordination-remote";
@@ -113,14 +114,14 @@ export async function coordinationEndpoint(repoPath: string, candidate?: string)
 	) {
 		throw new CoordinationUnavailableError(
 			"visibility_refused",
-			"协调仓全部读写地址须指向同一 GitHub 仓或同一本机路径，并与公开远端分离",
+			"协调仓全部读写地址须指向同一 GitHub 仓或同一本机路径，并与主线远端分离",
 		);
 	}
 	const publicUrls = (
 		await Promise.all([false, true].map((push) => readRemoteUrls(repoPath, config.publicRemote, push)))
 	).flat();
 	if (publicUrls.some((url) => url && matches(url))) {
-		throw new CoordinationUnavailableError("visibility_refused", "协调仓不得使用公开仓的地址");
+		throw new CoordinationUnavailableError("visibility_refused", "协调仓不得使用主线仓的地址");
 	}
 	// 以下操作只使用已固定的实际地址，防止并发修改 remote.<name> 指向另一仓。
 	const rules = await runGit(repoPath, ["config", "--null", "--get-regexp", "^url\\..*\\.(push)?insteadof$"], {
@@ -200,7 +201,11 @@ export async function resolveVerifiedCoordinationGitHubSlug(repoPath: string): P
 }
 
 /** 从协调远端取单个 ref 到本机只读副本；远端没有这个 ref 时删掉本机副本并返回 null。 */
-async function fetchSingleCoordinationRef(repoPath: string, remote: string, remoteRef: string): Promise<string | null> {
+export async function fetchSingleCoordinationRef(
+	repoPath: string,
+	remote: string,
+	remoteRef: string,
+): Promise<string | null> {
 	const trackingRef = toLocalTrackingRef(remoteRef);
 	const fetched = await runGit(
 		repoPath,
@@ -331,7 +336,7 @@ async function publishMonotonicCommitRef(input: {
 	}
 }
 
-/** 本机记录的公开远端 base（上次 fetch 或推送后的 remote-tracking 值）。 */
+/** 本机记录的主线远端 base（上次 fetch 或推送后的 remote-tracking 值）。 */
 async function readPublicBaseOid(repoPath: string, baseRef: string): Promise<string | null> {
 	try {
 		const ref = await publicMainRef(repoPath, baseRef);
@@ -343,7 +348,7 @@ async function readPublicBaseOid(repoPath: string, baseRef: string): Promise<str
 	}
 }
 
-/** 提交是否已进入公开远端的 base（以本机 remote-tracking 为准）。 */
+/** 提交是否已进入主线远端的 base（以本机 remote-tracking 为准）。 */
 export async function isCommitInPublicBase(repoPath: string, baseRef: string, commitOid: string): Promise<boolean> {
 	const publicBaseOid = await readPublicBaseOid(repoPath, baseRef);
 	return (
@@ -352,7 +357,7 @@ export async function isCommitInPublicBase(repoPath: string, baseRef: string, co
 	);
 }
 
-/** 推进某平台绿水位。提交尚未进入公开远端 base 时不发布（返回 not_in_public_base，之后由定时补推）。 */
+/** 推进某平台绿水位。提交尚未进入主线远端 base 时不发布（返回 not_in_public_base，之后由定时补推）。 */
 export async function publishGreenWatermark(input: {
 	repoPath: string;
 	baseRef: string;
@@ -384,12 +389,10 @@ export interface DeployReadyComputation {
 	publish: MonotonicPublishResult | null;
 }
 
-/**
- * 取协调远端上该 base 绿水位的共同祖先，单调推进 deploy-ready。
- * 必需平台取仓库配置 `deployReadyPlatforms`：非空时只用这些平台的绿水位，缺任一个就不推进；为空时用全部平台；
- * 配置无效时不推进（fail-closed）。
- */
+/** 只提名各必需平台均通过的同一提交，禁止用合并基点推导资格。 */
 export async function recomputeAndPublishDeployReady(input: {
+	completedRunId?: string;
+	completedTarget?: string;
 	repoPath: string;
 	baseRef: string;
 }): Promise<DeployReadyComputation> {
@@ -410,18 +413,20 @@ export async function recomputeAndPublishDeployReady(input: {
 		result.greenByPlatformKey[ref.slice(greenPrefix.length + 1)] = oid;
 	}
 	if (requiredPlatformKeys.some((key) => !result.greenByPlatformKey[key])) return result;
-	const greenOids =
-		requiredPlatformKeys.length > 0
-			? requiredPlatformKeys.map((key) => result.greenByPlatformKey[key] as string)
-			: Object.values(result.greenByPlatformKey);
-	if (greenOids.length === 0) return result;
-	if (greenOids.length === 1) {
-		result.candidateOid = greenOids[0] ?? null;
-	} else {
-		const mergeBase = await runGit(input.repoPath, ["merge-base", "--octopus", ...greenOids]);
-		result.candidateOid = mergeBase.ok && mergeBase.stdout ? mergeBase.stdout : null;
+	const candidate = result.greenByPlatformKey[requiredPlatformKeys[0] ?? ""];
+	if (
+		!candidate ||
+		candidate !== input.completedTarget ||
+		!input.completedRunId ||
+		requiredPlatformKeys.some((platform) => result.greenByPlatformKey[platform] !== candidate)
+	)
+		return result;
+	const blocked = await trainDeploymentBlocker(input.repoPath, input.baseRef, candidate, input.completedRunId);
+	if (blocked) {
+		result.publish = { outcome: "unknown", reason: blocked };
+		return result;
 	}
-	if (!result.candidateOid) return result;
+	result.candidateOid = candidate;
 	try {
 		await requirePublicCommitIfEnabled(input.repoPath, result.candidateOid, input.baseRef);
 	} catch {
@@ -483,7 +488,7 @@ async function writeClaimCommit(repoPath: string, claim: RedClaim, parentOid: st
 }
 export async function writeCoordinationCommit(
 	repoPath: string,
-	file: "claim.json" | "decision.json",
+	file: "claim.json" | "decision.json" | "train.json",
 	claim: unknown,
 	parentOid: string | null,
 	message: string,

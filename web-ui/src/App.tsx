@@ -29,13 +29,13 @@ import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-vis
 import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
 import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { FocusViewCrossProjectTaskOpenInTransitShell } from "@/components/detail-panels/focus-view-cross-project-task-open-in-transit-shell";
-import { TaskEstimatedCostWindowSelectorPopover } from "@/components/detail-panels/task-estimated-cost-detail-panel";
 import { FindingsView } from "@/components/findings/findings-view";
 import { GitHistoryView } from "@/components/git-history-view";
 import {
 	KanbanInstanceDeviceLabelProvider,
 	useLocalKanbanInstanceDisplayName,
 } from "@/components/kanban-instance-device-label";
+import { LocalDeploymentStatus } from "@/components/local-deployment-status";
 import { MainlineTestTrainWarningBanner } from "@/components/mainline-test-train-warning-banner";
 import {
 	type NonModalFloatingFormWindowHost,
@@ -72,6 +72,7 @@ import { TaskProjectAssignmentPreflightHost } from "@/components/task-project-as
 import { TaskSpotlightSearchDialog } from "@/components/task-spotlight-search-dialog";
 import { TopBar } from "@/components/top-bar";
 import type { TopBarProjectSwitcherState } from "@/components/top-bar-project-switcher/top-bar-project-switcher";
+import { TopicMap } from "@/components/topic-map/map";
 import { Button } from "@/components/ui/button";
 import {
 	AlertDialog,
@@ -670,6 +671,7 @@ export default function App(): ReactElement {
 		},
 		[projects],
 	);
+	const hideTopicMapRef = useRef<() => void>();
 	const {
 		pendingCrossProjectTaskOpen,
 		handleOpenTaskInProject,
@@ -690,7 +692,10 @@ export default function App(): ReactElement {
 		navigationCurrentProjectId,
 		openBacklogTaskEditor: (workspaceId, card) =>
 			openBacklogTaskEditorForCrossProjectTaskOpenRef.current(workspaceId, card),
-		onOrdinaryTaskOpenRequested: () => cancelVisitedTaskHistoryNavigationRef.current(),
+		onOrdinaryTaskOpenRequested: () => {
+			hideTopicMapRef.current?.();
+			cancelVisitedTaskHistoryNavigationRef.current();
+		},
 		floatingFormWindowHost,
 		isTaskCardShownOnlyAsMovedOutToPeerInstance,
 		canEditBacklogTask: (workspaceId, card) =>
@@ -731,6 +736,7 @@ export default function App(): ReactElement {
 		isRuntimeConnected: !isRuntimeDisconnected,
 		openTaskInProjectWithResult: (workspaceId, taskId, createdAt, signal, workspaceIdsUsedByTaskIncarnation) => {
 			closeTaskLookupWorkbenchForHistoryNavigationRef.current();
+			hideTopicMapRef.current?.();
 			return openTaskInProjectWithResult(workspaceId, taskId, createdAt, signal, workspaceIdsUsedByTaskIncarnation);
 		},
 		floatingFormWindowHost,
@@ -1404,9 +1410,17 @@ export default function App(): ReactElement {
 		taskChatMessagesByTaskId,
 		isHomeSidebarAgentSectionCurrentlyVisible,
 	});
-	const { runningShortcutLabel, handleSelectShortcutLabel, handleRunShortcut, handleCreateShortcut } =
+	const { runningShortcutStage, handleSelectShortcutLabel, handleRunShortcut, handleCreateShortcut } =
 		useShortcutActions({
 			currentProjectId: projectRuntimeWorkspaceId,
+			selectedTaskId: selectedCard?.card.id,
+			reopenTerminal: selectedCard
+				? isDetailTerminalOpen
+					? undefined
+					: handleToggleDetailTerminal
+				: isHomeTerminalOpen
+					? undefined
+					: handleToggleHomeTerminal,
 			selectedShortcutLabel: runtimeProjectConfig?.selectedShortcutLabel,
 			shortcuts,
 			refreshRuntimeProjectConfig,
@@ -1651,6 +1665,10 @@ export default function App(): ReactElement {
 		entriesOverridingProjectSummaryByWorkspaceId,
 		memberBoardReadStatusByWorkspaceId,
 	});
+	hideTopicMapRef.current = viewingSystemModel.topicMap?.hide;
+	useLayoutEffect(() => {
+		hideTopicMapRef.current?.();
+	}, [selectedTaskId, currentProjectId]);
 	const captureSameSectionNeighborFocusNavigationAfterValidationMove =
 		useViewingSystemSameSectionNeighborFocusNavigationAfterValidationMove({
 			currentProjectId,
@@ -2386,11 +2404,9 @@ export default function App(): ReactElement {
 					>
 						<TopBar
 							workspaceId={projectRuntimeWorkspaceId}
+							localDeploymentStatus={<LocalDeploymentStatus projects={projects} />}
 							dailyWorkProgressSummaryControl={
-								<div className="inline-flex items-center gap-0.5">
-									<DailyWorkProgressSummaryButton progress={dailyWorkProgressStatistics} />
-									<TaskEstimatedCostWindowSelectorPopover />
-								</div>
+								<DailyWorkProgressSummaryButton progress={dailyWorkProgressStatistics} />
 							}
 							onOpenPermanentlyDeletedTaskHistory={
 								!isFocusViewChromeShown || mobileFocusViewControls.isEnabled
@@ -2485,7 +2501,7 @@ export default function App(): ReactElement {
 							shortcuts={shortcuts}
 							selectedShortcutLabel={selectedShortcutLabel}
 							onSelectShortcutLabel={handleSelectShortcutLabel}
-							runningShortcutLabel={runningShortcutLabel}
+							runningShortcutStage={runningShortcutStage}
 							onRunShortcut={handleRunShortcut}
 							onCreateFirstShortcut={projectRuntimeWorkspaceId ? handleCreateShortcut : undefined}
 							openTargetOptions={openTargetOptions}
@@ -2597,7 +2613,8 @@ export default function App(): ReactElement {
 									size="sm"
 									variant="default"
 									data-testid="peer-temporary-disconnect-open-management-button"
-									onClick={() => {
+									onClick={(event) => {
+										event.currentTarget.focus({ preventScroll: true });
 										const peerId =
 											currentUnavailableProject.owningPeerKanbanInstance?.persistentKanbanInstanceId;
 										if (peerId) {
@@ -2783,7 +2800,16 @@ export default function App(): ReactElement {
 									}
 									isDiffExpanded={isFocusViewDiffExpanded}
 									onDiffExpandedChange={setIsFocusViewDiffExpanded}
-									taskLookupWorkbenchContent={taskLookupWorkbenchContent}
+									taskLookupWorkbenchContent={
+										taskLookupWorkbenchContent ??
+										(viewingSystemModel.topicMap?.open ? (
+											<TopicMap
+												map={viewingSystemModel.topicMap}
+												host={crossProjectRecentlyActiveTaskSwitcherHost}
+												back="工作台"
+											/>
+										) : null)
+									}
 									onOpenPermanentlyDeletedTaskHistory={openPermanentlyDeletedTaskHistory}
 									mobileFocusViewControls={mobileFocusViewControls}
 									onBackToBoard={handleBackFromFocusView}

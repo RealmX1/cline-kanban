@@ -1013,8 +1013,8 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			);
 			f.advanceRecoveryClock(15_000);
 			const recovered = f.create();
-			recovered.start();
-			await vi.waitFor(() => expect(f.startTaskSession).toHaveBeenCalledTimes(1), { timeout: 15_000 });
+			await f.startAndWaitForRecovery(recovered);
+			expect(f.startTaskSession).toHaveBeenCalledTimes(1);
 			expect(forceStop).toHaveBeenCalledTimes(1);
 		}));
 

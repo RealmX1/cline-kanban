@@ -175,7 +175,7 @@ describe("SubscriptionQuotaAdvisoryIndicator", () => {
 		expect(container.innerHTML).toBe("");
 	});
 
-	it("surfaces the compact pill and popover with ResetCredit human-only notice when threshold triggers", () => {
+	it("surfaces the compact pill and dialog with ResetCredit human-only notice when threshold triggers", () => {
 		act(() => {
 			observeSubscriptionQuotaForecastSnapshot(surfacedSnapshot);
 			root.render(<SubscriptionQuotaAdvisoryIndicator isMobile={false} />);
@@ -196,6 +196,21 @@ describe("SubscriptionQuotaAdvisoryIndicator", () => {
 		expect(document.body.textContent).toContain("仅人工决定，绝不自动消耗");
 	});
 
+	it("提醒消退后保留打开的面板并清除旧数据，关闭后隐藏入口", () => {
+		act(() => {
+			observeSubscriptionQuotaForecastSnapshot(surfacedSnapshot);
+			root.render(<SubscriptionQuotaAdvisoryIndicator isMobile={false} />);
+		});
+		act(() => container.querySelector<HTMLButtonElement>("button")?.click());
+		const dialog = document.querySelector('[role="dialog"]');
+		expect(dialog).toBeTruthy();
+		act(() => observeSubscriptionQuotaForecastSnapshot({ ...suppressedSnapshot, generatedAtEpochMs: NOW + 1 }));
+		expect(document.querySelector('[role="dialog"]')).toBe(dialog);
+		expect(dialog?.textContent).toContain("当前没有需要显示的配额提醒");
+		expect(dialog?.textContent).not.toContain("仅人工决定");
+		act(() => dialog?.querySelector<HTMLButtonElement>('[aria-label="Close"]')?.click());
+		expect(container.innerHTML).toBe("");
+	});
 	it("F24: formats accurate gating badge for hysteresis band and ResetCredit bypass without false inequalities", () => {
 		const baseDetail = baseSurfacedPool.detail;
 		if (!baseDetail) throw new Error("Expected detail");

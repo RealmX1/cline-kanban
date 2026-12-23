@@ -5,10 +5,10 @@
 // 走「全部历史」弹窗（NotificationLogDialog），那里才有时间流 / 按 task 分组的排列 toggle。
 //
 // 与 OS 系统通知并行：OS 横幅一点即消失、不留历史；这里持久化、可回看、可管理。
-// 普通通知由 App.tsx 经 useNotificationCenter 下传。公开推送按项目取待确认明细，已读与清空均不影响它。
+// 普通通知由 App.tsx 经 useNotificationCenter 下传。远端推送按项目取待确认明细，已读与清空均不影响它。
 import * as RadixPopover from "@radix-ui/react-popover";
 import { Bell, CheckCheck } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { NotificationLogDialog } from "@/components/notification-log-dialog";
 import {
 	topBarNotificationCenterBellTriggerAnchorKey,
@@ -78,6 +78,7 @@ export function NotificationCenter({
 		.sort((a, b) => b.triggeredAt - a.triggeredAt)
 		.slice(0, 3);
 
+	const bellRef = useRef<HTMLButtonElement>(null);
 	const handleFocusGroup = (group: NotificationGroup) => {
 		onMarkGroupVisited(group.workspaceId, group.taskId);
 		onFocusTask(group.workspaceId, group.taskId);
@@ -99,6 +100,7 @@ export function NotificationCenter({
 				<RadixPopover.Trigger asChild>
 					<button
 						type="button"
+						ref={bellRef}
 						{...{ [VERIFICATION_ANCHOR_ATTR]: topBarNotificationCenterBellTriggerAnchorKey() }}
 						aria-label={badge > 0 ? `${badge} 条未读通知` : "通知"}
 						className="relative ml-0.5 inline-flex h-8 w-8 items-center justify-center rounded-md text-text-secondary transition-colors hover:bg-surface-3 hover:text-text-primary focus:outline-none focus:ring-2 focus:ring-border-focus"
@@ -133,7 +135,7 @@ export function NotificationCenter({
 						</div>
 						{(requests.length > 0 || unavailable.length > 0) && (
 							<section
-								aria-label="待确认公开推送"
+								aria-label="待确认远端推送"
 								className="mt-1 max-h-[30dvh] shrink-0 space-y-2 overflow-y-auto"
 							>
 								{requests.map((request) => (
@@ -148,7 +150,7 @@ export function NotificationCenter({
 								))}
 								{unavailable.length > 0 && (
 									<Button variant="ghost" fill onClick={retry}>
-										待确认公开推送读取失败，重试
+										待确认远端推送读取失败，重试
 									</Button>
 								)}
 							</section>
@@ -244,6 +246,7 @@ export function NotificationCenter({
 				</RadixPopover.Portal>
 			</RadixPopover.Root>
 			<NotificationLogDialog
+				onReturnToBell={() => bellRef.current?.focus({ preventScroll: true })}
 				usePermanentArchive
 				open={isLogOpen}
 				onOpenChange={setIsLogOpen}

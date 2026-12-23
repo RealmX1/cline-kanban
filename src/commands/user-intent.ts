@@ -1,8 +1,10 @@
 // `kanban user-intent`：用户原话索引、决定台账、卡的依据登记、改口通知巡检和提交部署前的检查。
 // 记录都在本机的独立目录里（见 docs/user-utterances-and-decision-ledger.md），不经 runtime、不写看板状态；
 // 读看板只经 src/user-intent-records/kanban-host-access.ts。三问答与检查都是查表，不调用模型。
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
+import { readCockpitProgress } from "../user-intent-records/cockpit-backfill";
 import {
 	answerCurrentDecision,
 	answerDecisionReferenceStanding,
@@ -113,6 +115,23 @@ async function openStorage(access: "read_write" | "read_only" = "read_write"): P
 	return storage;
 }
 
+async function currentReference(storage: RecordsStorage, id: string) {
+	const index = await loadUtteranceIndex(storage);
+	const ledger = await loadDecisionLedger(storage, index.utterances);
+	const decision = ledger.decisions.find((d) => d.decisionId === id.trim());
+	if (!decision) return;
+	return `${decision.decisionId}@${decision.currentVersion}`;
+}
+function expectedChange(
+	expected: string | undefined,
+	operationId: string | undefined,
+	utteranceId: string | undefined,
+) {
+	if (!expected && !operationId) return;
+	if (!expected || !utteranceId || !parseDecisionReference(expected))
+		throw new Error("条件修订需要完整的预期版本和原话");
+	return { operationId: operationId ?? randomUUID(), expected, sourceId: utteranceId };
+}
 function describeNativeAcceptance(
 	acceptance: ReturnType<typeof toTaskMessageCommandResult>["native_acceptance"],
 ): string | null {
@@ -230,6 +249,17 @@ function clampTimeBudget(value: string | undefined): number {
 	const parsed = value === undefined ? DEFAULT_COLLECTION_TIME_BUDGET_MS : Number(value);
 	if (!Number.isFinite(parsed) || parsed <= 0) throw new Error(`--time-budget-ms 要是正数：${value}`);
 	return Math.min(parsed, MAXIMUM_COLLECTION_TIME_BUDGET_MS);
+}
+
+function describeCockpitProgress(progress: Awaited<ReturnType<typeof readCockpitProgress>>) {
+	if (!progress) return "驾驶舱暂无补读进度。";
+	if (progress.status === "unreadable") return "驾驶舱补读进度不可读。";
+	const state = {
+		caught_up: "已读到当时的末尾",
+		busy: "等待写锁，自动重试中",
+		blocked: "补读已暂停，请核对处理库、原话目录和游标",
+	}[progress.status];
+	return `驾驶舱上次核对时间为 ${progress.checkedAt}，${state}。`;
 }
 
 function describeCollection(report: CollectionReport): string[] {
@@ -426,7 +456,7 @@ function describePatrol(report: PatrolReport): string[] {
 				: CARD_STANDING_LABELS[entry.cardStanding];
 		lines.push(`- 卡 ${entry.change.task.taskId} 依据的 ${entry.change.dependedReference} ${changedTo}；${standing}`);
 	}
-	if (inFlight.length > 0) lines.push("在答复之前，这些卡的提交、推送、公开交回和本机部署会被拦下。");
+	if (inFlight.length > 0) lines.push("在答复之前，这些卡的提交、推送、远端交回和本机部署会被拦下。");
 	if (report.gateMode !== "block") lines.push(`【注意】拦截开关现在是 ${report.gateMode}，不会真的拦。`);
 	for (const problem of report.problems) lines.push(`【没查成】${problem}`);
 	if (report.openPendingItems.length > 0)
@@ -564,17 +594,20 @@ export function registerUserIntentCommand(program: Command): void {
 		.option("--json", "Print structured output.")
 		.action(async (options: { all?: boolean; json?: boolean }) => {
 			await runUserIntentCommand(options, async () => {
-				const coverage = await readUtteranceCoverage(await openStorage("read_only"));
+				const storage = await openStorage("read_only");
+				const coverage = await readUtteranceCoverage(storage);
+				const cockpit = await readCockpitProgress(storage);
 				const sessions = Object.values(coverage.sessions);
 				const counts = new Map<string, number>();
 				for (const session of sessions) counts.set(session.status, (counts.get(session.status) ?? 0) + 1);
 				const notRead = sessions.filter((session) => session.status !== "collected" || session.needsRecheck);
 				const shown = options.all ? notRead : notRead.slice(0, 40);
 				return {
-					json: { lastRun: coverage.lastRun, countsByStatus: Object.fromEntries(counts), notRead },
+					json: { lastRun: coverage.lastRun, cockpit, countsByStatus: Object.fromEntries(counts), notRead },
 					text: [
+						describeCockpitProgress(cockpit),
 						coverage.lastRun
-							? `上次收录：${coverage.lastRun.finishedAt}，${coverage.lastRun.caughtUp ? "已追平" : `没追平（还差 ${coverage.lastRun.sessionsNotCaughtUp} 个会话）`}`
+							? `上次收录会话转录的时间为 ${coverage.lastRun.finishedAt}，${coverage.lastRun.caughtUp ? "已追平" : `没追平（还差 ${coverage.lastRun.sessionsNotCaughtUp} 个会话）`}`
 							: "还没有收录过。",
 						`会话 ${sessions.length} 个：读到 ${counts.get("collected") ?? 0}，没读到 ${notRead.length}。`,
 						...shown.map(
@@ -785,6 +818,8 @@ export function registerUserIntentCommand(program: Command): void {
 	addProposalOptions(
 		decision
 			.command("revise")
+			.option("--expected <reference>", "Require this current version.")
+			.option("--operation-id <uuid>", "Retry an operation with --expected.")
 			.description(
 				"The user changed a decision or corrected its meaning: issue the next version, then notify the tasks that depend on the old one.",
 			)
@@ -793,31 +828,42 @@ export function registerUserIntentCommand(program: Command): void {
 				"--reason <reason>",
 				"changed (the user changed their mind) or corrected (the earlier wording misread them).",
 			),
-	).action(async (options: ProposalOptions & { decision: string; reason: string }) => {
-		await runUserIntentCommand(options, async () => {
-			if (options.reason !== "changed" && options.reason !== "corrected")
-				throw new Error("--reason 只能是 changed 或 corrected。");
-			const storage = await openStorage();
-			const host = createHost();
-			const proposal = await readProposal(options, storage, host);
-			const reference = await reviseDecision(storage, proposal.utterances, {
-				...proposal.input,
-				decisionId: options.decision.trim(),
-				reason: options.reason === "changed" ? "user_changed_decision" : "user_corrected_meaning",
+	).action(
+		async (
+			options: ProposalOptions & { decision: string; reason: string; expected?: string; operationId?: string },
+		) => {
+			await runUserIntentCommand(options, async () => {
+				if (options.reason !== "changed" && options.reason !== "corrected")
+					throw new Error("--reason 只能是 changed 或 corrected。");
+				const storage = await openStorage();
+				const observed = options.expected ? undefined : await currentReference(storage, options.decision);
+				const host = createHost();
+				const proposal = await readProposal(options, storage, host);
+				const reference = await reviseDecision(storage, proposal.utterances, {
+					...proposal.input,
+					observed,
+					change: expectedChange(
+						options.expected,
+						options.operationId,
+						proposal.input.quotes.find((q) => q.source === "utterance_index")?.utteranceId,
+					),
+					decisionId: options.decision.trim(),
+					reason: options.reason === "changed" ? "user_changed_decision" : "user_corrected_meaning",
+				});
+				const ledger = await loadDecisionLedger(storage, proposal.utterances);
+				const patrolLines = await patrolAfterDecisionChange(storage, host);
+				return {
+					json: { reference: `${reference.decisionId}@${reference.version}`, patrol: patrolLines },
+					text: [
+						...(proposal.collection ? describeCollection(proposal.collection) : []),
+						...describeNewVersion(ledger, reference.decisionId),
+						"",
+						...patrolLines,
+					].join("\n"),
+				};
 			});
-			const ledger = await loadDecisionLedger(storage, proposal.utterances);
-			const patrolLines = await patrolAfterDecisionChange(storage, host);
-			return {
-				json: { reference: `${reference.decisionId}@${reference.version}`, patrol: patrolLines },
-				text: [
-					...(proposal.collection ? describeCollection(proposal.collection) : []),
-					...describeNewVersion(ledger, reference.decisionId),
-					"",
-					...patrolLines,
-				].join("\n"),
-			};
-		});
-	});
+		},
+	);
 
 	decision
 		.command("confirm")
@@ -855,6 +901,11 @@ export function registerUserIntentCommand(program: Command): void {
 					// 用户打字回的话确认的是什么，由程序到转录里找它回答的那条 agent 消息，不听调用方转述。
 					let repliedToAssistantMessage: { messageId: string; text: string } | null = null;
 					if (utterance.kind !== "option_answer") {
+						if (utterance.agent === "browser")
+							throw new UserIntentRecordsError(
+								"browser_confirmation_unavailable",
+								"浏览器输入没有原生对话中的上一条提问，不能用作该项确认。",
+							);
 						// 经宿主的读取器读（Codex 的转录可能已压缩或搬走）。读不到要明说，不能报成「那条消息里没有这个引用」。
 						const read = await host.readTranscript({
 							workspaceId: utterance.kanbanTask?.workspaceId ?? null,
@@ -901,6 +952,8 @@ export function registerUserIntentCommand(program: Command): void {
 
 	decision
 		.command("withdraw")
+		.option("--expected <reference>", "Require this current version.")
+		.option("--operation-id <uuid>", "Retry an operation with --expected.")
 		.description(
 			"The user withdrew a decision. Needs the words they withdrew it with; then notifies the tasks that depend on it.",
 		)
@@ -913,6 +966,8 @@ export function registerUserIntentCommand(program: Command): void {
 		.action(
 			async (options: {
 				decision: string;
+				expected?: string;
+				operationId?: string;
 				utterance: string;
 				quote?: string;
 				collect?: boolean;
@@ -921,6 +976,7 @@ export function registerUserIntentCommand(program: Command): void {
 			}) => {
 				await runUserIntentCommand(options, async () => {
 					const storage = await openStorage();
+					const observed = options.expected ? undefined : await currentReference(storage, options.decision);
 					const host = createHost();
 					const collection = await collectBeforeReading(storage, host, options);
 					const index = await loadUtteranceIndex(storage);
@@ -931,6 +987,8 @@ export function registerUserIntentCommand(program: Command): void {
 							`原话索引里没有这条：${options.utterance}`,
 						);
 					await withdrawDecision(storage, index.utterances, {
+						observed,
+						change: expectedChange(options.expected, options.operationId, utterance.utteranceId),
 						decisionId: options.decision.trim(),
 						utteranceId: utterance.utteranceId,
 						quoteText: options.quote ?? userWrittenWholeText(utterance),
@@ -1203,7 +1261,7 @@ export function registerUserIntentCommand(program: Command): void {
 						text: [
 							...(declared.length > 0
 								? [
-										`卡 ${card.taskId} 的依据已登记：${declared.join("、")}。这些决定出新版本或被撤回时，它的提交、推送、公开交回和本机部署会被拦下，直到它答复。`,
+										`卡 ${card.taskId} 的依据已登记：${declared.join("、")}。这些决定出新版本或被撤回时，它的提交、推送、远端交回和本机部署会被拦下，直到它答复。`,
 									]
 								: []),
 							...(quotedWords.length > 0
@@ -1540,6 +1598,7 @@ export function registerUserIntentCommand(program: Command): void {
 					dependencyCount: dependencies.dependencies.length,
 					gateMode: await readGateMode(storage.rootDirectory),
 					lastCollection: coverage.lastRun,
+					cockpit: await readCockpitProgress(storage),
 					unreadable: {
 						utteranceLines: index.unreadableLineCount,
 						decisionChangeRecords: ledger.skippedChangeRecordCount,
@@ -1551,8 +1610,9 @@ export function registerUserIntentCommand(program: Command): void {
 					text: [
 						`记录目录：${summary.rootDirectory}`,
 						`原话 ${summary.utteranceCount} 条（撤销过 ${summary.retractedUtteranceCount} 条）；决定 ${summary.decisionCount} 条；依据登记 ${summary.dependencyCount} 条；拦截开关 ${summary.gateMode}`,
+						describeCockpitProgress(summary.cockpit),
 						summary.lastCollection
-							? `上次收录 ${summary.lastCollection.finishedAt}，${summary.lastCollection.caughtUp ? "已追平" : "没追平"}`
+							? `上次收录会话转录的时间为 ${summary.lastCollection.finishedAt}，${summary.lastCollection.caughtUp ? "已追平" : "没追平"}`
 							: "还没有收录过",
 						`读不懂的行：原话 ${summary.unreadable.utteranceLines}，决定变更 ${summary.unreadable.decisionChangeRecords}，依据登记 ${summary.unreadable.dependencyRecords}`,
 					].join("\n"),

@@ -139,6 +139,8 @@ export const pendingItemSchema = z.object({
 	occurrenceCount: z.number().int().positive(),
 	/** 区分「同一次发生仍在持续」与「又发生了一次」。 */
 	lastOccurrenceKey: z.string(),
+	// 监控内部归并键会跨关闭复用。重新打开时另发外部事项编号，不改原规则的身份或成绩。
+	reopenedGeneration: z.string().optional(),
 	waitingOn: pendingItemWaitingOnSchema.nullable().default(null),
 	decision: pendingItemDecisionSchema.nullable().default(null),
 	closure: pendingItemClosureSchema.nullable().default(null),

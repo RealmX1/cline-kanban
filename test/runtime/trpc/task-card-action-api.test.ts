@@ -244,6 +244,12 @@ vi.mock("../../../src/state/discard-task-edit-drafts-for-tasks-removed-from-boar
 	},
 }));
 
+vi.mock("../../../src/state/antigravity-pending-fork-prompt", () => ({
+	discardAntigravityForkPromptsForDeletedTasks: async (workspaceId: string, taskIds: readonly string[]) => {
+		harness.callOrder.push(`discardAntigravityForkPrompts:${workspaceId}:${taskIds.join(",")}`);
+	},
+}));
+
 vi.mock("../../../src/state/queued-task-prompt-delivery-store.js", () => ({
 	discardQueuedTaskPromptDeliveriesForTasks: async (input: { taskIds: readonly string[] }) => {
 		harness.callOrder.push(`discardQueuedTaskPromptDeliveries:${input.taskIds.join(",")}`);
@@ -1383,7 +1389,7 @@ describe("taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt �
 });
 
 describe("taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree", () => {
-	it("Public-first 显式分支的自动评审不要求进入公开 main", async () => {
+	it("Remote-first 显式分支的自动评审不要求进入远端 main", async () => {
 		seedWorkspace(createBoard({ review: [createCard("release-task", { baseRef: "release/test" })] }));
 		const { api } = createApiForTest();
 		publicationMocks.publicMainRef.mockResolvedValueOnce("public-ref");
@@ -1397,7 +1403,7 @@ describe("taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree
 		);
 		expect(readColumnTaskIds("trash")).toEqual(["release-task"]);
 	});
-	it("Public-first 手动结案在归档与移动之前拒绝仍有待发布提交的任务", async () => {
+	it("Remote-first 手动结案在归档与移动之前拒绝仍有待发布提交的任务", async () => {
 		seedWorkspace(createBoard({ review: [createCard("pending")] }));
 		const { api } = createApiForTest();
 		publicationMocks.publicMainRef.mockResolvedValueOnce("public-ref");
@@ -2467,6 +2473,7 @@ describe("taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup", () 
 			"verifyRecoverableArchive",
 			"boardWrite:kanban_cli_task_delete",
 			"discardTaskEditDrafts:task-1",
+			"discardAntigravityForkPrompts:workspace-b:task-1",
 			"discardQueuedTaskPromptDeliveries:task-1",
 			"notifyQueuedTaskPromptDeliveryDispatcher",
 			"deleteWorktree:task-1:branch",

@@ -1,9 +1,9 @@
-import { act } from "react";
+import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { IssuedGrantsAndAccessLogPanel } from "@/components/peer-kanban-instance-management/issued-grants-and-access-log-panel";
 import { LocalKanbanInstancePanel } from "@/components/peer-kanban-instance-management/local-kanban-instance-panel";
-import { PairedPeersManagementPanel } from "@/components/peer-kanban-instance-management/paired-peers-management-panel";
+import { PairedPeersManagementPanel as PairedPanel } from "@/components/peer-kanban-instance-management/paired-peers-management-panel";
 import { PeerPairingWizardDialog } from "@/components/peer-kanban-instance-management/peer-pairing-wizard-dialog";
 import { TopBarPeerKanbanInstanceStatusControl } from "@/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
 import { UnavailableProjectRuntimeState } from "@/components/unavailable-project-runtime-state";
@@ -20,6 +20,8 @@ import type {
 	PairedPeerLiveStatus,
 	PeerIngressAccessLogEntry,
 } from "@/utils/peer-kanban-instance-access-presentation";
+import { useDeviceUsage } from "./device-account-usage";
+import { PeerKanbanInstanceManagementDialog } from "./peer-kanban-instance-management-dialog";
 
 const adminQueryMocks = vi.hoisted(() => ({
 	fetchLocalInstancePeerAccessOverview: vi.fn(),
@@ -50,6 +52,18 @@ import type { DeviceAccountUsage, DeviceUsageOverview } from "@/runtime/types";
 
 const usageQuery = vi.hoisted(() => vi.fn<() => Promise<DeviceUsageOverview>>());
 vi.mock("@/runtime/device-account-usage-query", () => ({ readDeviceUsageOverview: usageQuery }));
+function PairedPeersManagementPanel({
+	lastRefreshedAt,
+	...props
+}: Omit<ComponentProps<typeof PairedPanel>, "usage"> & { lastRefreshedAt?: number }) {
+	const usage = useDeviceUsage(true, props.peers, lastRefreshedAt ?? null);
+	return (
+		<>
+			<PairedPanel {...props} usage={usage} />
+			{usage.dialog}
+		</>
+	);
+}
 function usageOverview(): DeviceUsageOverview {
 	const account: DeviceAccountUsage = {
 		providerId: "claude",
@@ -226,7 +240,12 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		function Harness() {
 			const controller = usePeerKanbanInstanceManagementPanel([]);
 			controllerRef.current = controller;
-			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />;
+			return (
+				<>
+					<TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />
+					<PeerKanbanInstanceManagementDialog controller={controller} />
+				</>
+			);
 		}
 
 		await act(async () => {
@@ -239,7 +258,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			'[data-testid="top-bar-peer-instance-status-trigger"]',
 		) as HTMLButtonElement | null;
 		expect(trigger).not.toBeNull();
-		expect(trigger?.textContent).toContain("互联");
+		expect(trigger?.textContent).not.toContain("互联");
 
 		await act(async () => {
 			trigger?.click();
@@ -251,16 +270,26 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		expect(document.body.textContent).toContain("2 台共用");
 		expect(document.body.textContent).not.toContain("a".repeat(24));
 		const openButton = document.body.querySelector(
-			'[data-testid="popover-open-peer-management-button"]',
+			'[data-testid="peer-management-tab-peers"]',
 		) as HTMLButtonElement | null;
 		expect(openButton).not.toBeNull();
+		expect(controllerRef.current?.activeTab).toBe("overview");
+		const view = document.querySelector('[aria-label="跨实例互联状态"]');
+		await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="最大化窗口"]')?.click());
+		expect(document.querySelector('[role="dialog"][data-expanded]')).toBeTruthy();
+		await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="还原窗口"]')?.click());
+		expect(document.querySelector('[aria-label="跨实例互联状态"]')).toBe(view);
+		expect(usageQuery).toHaveBeenCalledTimes(1);
 		await act(async () => {
 			openButton?.click();
 		});
 		expect(controllerRef.current?.isOpen).toBe(true);
+		expect(controllerRef.current?.activeTab).toBe("peers");
+		expect(usageQuery).toHaveBeenCalledTimes(1);
+		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).toHaveBeenCalledTimes(1);
 	});
 
-	it.each(["快捷弹窗", "管理页"])(
+	it.each(["状态总览", "管理页"])(
 		"%s 按设备、模型组展示 Antigravity，共用只按设备计数且不增加监测入口",
 		async (surface) => {
 			const data = usageOverview();
@@ -296,7 +325,12 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 			usageQuery.mockResolvedValue(data);
 			function Harness() {
 				const controller = usePeerKanbanInstanceManagementPanel([]);
-				return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile />;
+				return (
+					<>
+						<TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile />
+						<PeerKanbanInstanceManagementDialog controller={controller} />
+					</>
+				);
 			}
 			const management = (lastRefreshedAt: number) => (
 				<PairedPeersManagementPanel
@@ -309,7 +343,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 					onNavigateToGrantsTab={vi.fn()}
 				/>
 			);
-			if (surface === "快捷弹窗") {
+			if (surface === "状态总览") {
 				await act(async () => root.render(<Harness />));
 				await act(async () =>
 					container
@@ -398,7 +432,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		}
 	});
 
-	it.each(["快捷弹窗", "管理页"])("%s 展示本机和对端 Codex 独立读数、实际窗口、采样和共用标记", async (surface) => {
+	it.each(["状态总览", "管理页"])("%s 展示本机和对端 Codex 独立读数、实际窗口、采样和共用标记", async (surface) => {
 		const data = usageOverview();
 		const codex: DeviceAccountUsage = {
 			providerId: "codex",
@@ -423,7 +457,12 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		usageQuery.mockResolvedValue(data);
 		function Harness() {
 			const controller = usePeerKanbanInstanceManagementPanel([]);
-			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />;
+			return (
+				<>
+					<TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />
+					<PeerKanbanInstanceManagementDialog controller={controller} />
+				</>
+			);
 		}
 		const render = (time: number) => (
 			<PairedPeersManagementPanel
@@ -436,7 +475,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 				onNavigateToGrantsTab={vi.fn()}
 			/>
 		);
-		if (surface === "快捷弹窗") {
+		if (surface === "状态总览") {
 			await act(async () => root.render(<Harness />));
 			await act(async () =>
 				container.querySelector<HTMLButtonElement>('[data-testid="top-bar-peer-instance-status-trigger"]')?.click(),
@@ -491,10 +530,15 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		}
 	});
 
-	it("手机快捷入口打开对端只读详情，关闭快捷窗后仍可查看", async () => {
+	it("手机快捷入口打开对端只读详情，总览保持挂载", async () => {
 		function Harness() {
 			const controller = usePeerKanbanInstanceManagementPanel([]);
-			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile />;
+			return (
+				<>
+					<TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile />
+					<PeerKanbanInstanceManagementDialog controller={controller} />
+				</>
+			);
 		}
 		await act(async () => root.render(<Harness />));
 		await act(async () =>
@@ -503,7 +547,7 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		const button = document.body.querySelector<HTMLButtonElement>('[aria-label^="查看客厅 Mac mini Claude"]');
 		expect(button).toBeTruthy();
 		await act(async () => button?.click());
-		expect(document.body.querySelector('[data-testid="top-bar-peer-instance-status-popover"]')).toBeNull();
+		expect(document.body.querySelector('[aria-label="跨实例互联状态"]')).toBeTruthy();
 		expect(document.body.textContent).toContain("客厅 Mac mini · Claude 异常监测（只读）");
 		expect(document.body.textContent).toContain("未确认 2 条");
 		expect(document.body.textContent).toContain("5 小时 +4 个百分点");
@@ -1401,7 +1445,12 @@ describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", (
 		adminQueryMocks.fetchPairedPeersWithLiveStatus.mockResolvedValueOnce([]);
 		function PopoverHarness({ projects }: { projects: RuntimeProjectSummary[] }) {
 			const controller = usePeerKanbanInstanceManagementPanel(projects);
-			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />;
+			return (
+				<>
+					<TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />
+					<PeerKanbanInstanceManagementDialog controller={controller} />
+				</>
+			);
 		}
 		await act(async () => {
 			root.render(<PopoverHarness projects={[]} />);

@@ -15,6 +15,7 @@
 import { basename } from "node:path";
 import { z } from "zod";
 import { runGit } from "../workspace/git-utils";
+import { readCrossDeviceSyncConfig } from "./config";
 import { appendNoteLine, DEPLOY_IMPACT_NOTES_REF, GREEN_ATTESTATION_NOTES_REF, readNoteRecords } from "./notes";
 
 export const DEPLOY_IMPACT_CATEGORIES = [
@@ -153,6 +154,13 @@ export async function classifyDeployImpact(input: {
 				if (newPath !== "/dev/null") currentPath = newPath;
 				continue;
 			}
+			if (
+				currentPath === "src/core/peer-kanban-instance-access-contract.ts" &&
+				/^[+-]\s*supports\w+:\s*z\.boolean\(\)\.optional\(\)/u.test(line)
+			) {
+				categories.add("peer-protocol");
+				evidence.push(`peer-protocol: ${currentPath} 可选能力变化`);
+			}
 			const constantName = VERSION_CONSTANT_DECLARATION_PATTERN.exec(line)?.[1];
 			if (!constantName) continue;
 			const category = classifyVersionConstantName(constantName);
@@ -171,6 +179,18 @@ export async function classifyDeployImpact(input: {
 const DEPLOY_IMPACT_DECLARATION_KIND = "deploy-impact-declaration";
 const DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION = 1;
 // 声明经 git notes 在版本不同的设备间共享：读取时忽略不认识的字段，只增可选字段不必升版本。
+const CLASSIFICATION_POLICY_VERSION = 2;
+export const peerCompatibilitySchema = z.strictObject({
+	kind: z.enum(["optional_capability", "isolated_incompatible"]),
+	reviewedLandingOid: z
+		.string()
+		.regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u)
+		.optional(),
+	testPath: z.string().regex(/^test\/[a-zA-Z0-9_/-]+(?:\.[a-zA-Z0-9_-]+)*\.test\.tsx?$/u),
+	guardPath: z.string().regex(/^src\/[a-zA-Z0-9_/-]+(?:\.[a-zA-Z0-9_-]+)*\.ts$/u),
+});
+type PeerCompatibility = z.infer<typeof peerCompatibilitySchema>;
+
 export const deployImpactDeclarationSchema = z.object({
 	kind: z.literal(DEPLOY_IMPACT_DECLARATION_KIND),
 	schemaVersion: z.literal(DEPLOY_IMPACT_DECLARATION_SCHEMA_VERSION),
@@ -181,6 +201,8 @@ export const deployImpactDeclarationSchema = z.object({
 	declaredByTaskId: z.string().nullable(),
 	/** 声明任务所属的工作区：任务 ID 只在工作区内唯一。早期声明没有这一项。 */
 	declaredByWorkspaceId: z.string().optional(),
+	classificationPolicyVersion: z.number().int().positive().optional(),
+	peerCompatibility: peerCompatibilitySchema.optional(),
 	declaredAtEpochMs: z.number().int().nonnegative(),
 });
 export type DeployImpactDeclaration = z.infer<typeof deployImpactDeclarationSchema>;
@@ -196,6 +218,7 @@ export async function writeDeployImpactDeclaration(input: {
 	declaredByTaskId?: string | null;
 	declaredByWorkspaceId?: string | null;
 	nowMs?: number;
+	peerCompatibility?: PeerCompatibility;
 }): Promise<DeployImpactDeclaration> {
 	const categories = normalizeCategorySet(input.categories);
 	const otherDescription = input.otherDescription?.trim() || null;
@@ -211,9 +234,29 @@ export async function writeDeployImpactDeclaration(input: {
 		declaredByInstanceId: input.declaredByInstanceId ?? null,
 		declaredByTaskId: input.declaredByTaskId ?? null,
 		...(input.declaredByWorkspaceId ? { declaredByWorkspaceId: input.declaredByWorkspaceId } : {}),
+		classificationPolicyVersion: CLASSIFICATION_POLICY_VERSION,
+		...(input.peerCompatibility ? { peerCompatibility: input.peerCompatibility } : {}),
 		declaredAtEpochMs: input.nowMs ?? Date.now(),
 	});
-	for (const commitOid of input.commitOids) {
+	let first: DeployImpactDeclaration | undefined;
+	for (const commitOid of new Set(input.commitOids)) {
+		const existing = (await readDeployImpactDeclarations(input.repoPath, commitOid)).find(
+			(prev) =>
+				// 不同任务的声明是失败归因证据，不能合并掉相互冲突的归属。
+				(!declaration.declaredByTaskId ||
+					(prev.declaredByTaskId === declaration.declaredByTaskId &&
+						prev.declaredByInstanceId === declaration.declaredByInstanceId &&
+						prev.declaredByWorkspaceId === declaration.declaredByWorkspaceId)) &&
+				prev.classificationPolicyVersion === CLASSIFICATION_POLICY_VERSION &&
+				JSON.stringify(normalizeCategorySet(prev.categories)) === JSON.stringify(categories) &&
+				prev.otherDescription === otherDescription &&
+				JSON.stringify(prev.peerCompatibility) === JSON.stringify(declaration.peerCompatibility),
+		);
+		if (existing) {
+			first ??= existing;
+			continue;
+		}
+		first ??= declaration;
 		await appendNoteLine({
 			repoPath: input.repoPath,
 			notesRef: DEPLOY_IMPACT_NOTES_REF,
@@ -221,7 +264,7 @@ export async function writeDeployImpactDeclaration(input: {
 			record: declaration,
 		});
 	}
-	return declaration;
+	return first ?? declaration;
 }
 
 /** 读不懂的声明（多半来自更新版本的设备）不能当作没有声明：按需要复核的 other 处理，只收紧不放宽。 */
@@ -298,6 +341,7 @@ export async function readGreenAttestedPlatformKeys(repoPath: string, commitOid:
 // 部署计划
 
 export interface DeployPlanStep {
+	peerCompatibilityBlocker?: string;
 	/** first-parent 链上的一次落地。 */
 	commitOid: string;
 	parentOid: string;
@@ -352,27 +396,61 @@ export async function planDeployBatch(input: {
 	]);
 	if (!chain.ok) throw new Error(chain.error ?? "读取 first-parent 链失败");
 	const steps: DeployPlanStep[] = [];
-	for (const line of chain.stdout.split("\n").filter(Boolean)) {
+	// 从最新落地向前读，复核证明只归原落地，后续候选仍须检验自复核起的文件漂移。
+	const reviews = new Map<string, Array<PeerCompatibility & { reviewedAt: string }>>();
+	for (const line of chain.stdout.split("\n").filter(Boolean).reverse()) {
 		const [commitOid, parentOid] = line.split(" ");
 		if (!commitOid || !parentOid) continue;
 		const classified = await classifyDeployImpact({ repoPath: input.repoPath, fromOid: parentOid, toOid: commitOid });
 		const landed = await runGit(input.repoPath, ["rev-list", `${parentOid}..${commitOid}`]);
 		const landedCommits = landed.ok ? landed.stdout.split("\n").filter(Boolean) : [commitOid];
 		const declared = new Set<DeployImpactCategory>();
+		const evidence: Array<PeerCompatibility & { reviewedAt: string }> = reviews.get(commitOid) ?? [];
 		const otherDescriptions: string[] = [];
 		let declaredCommitCount = 0;
 		for (const landedCommit of landedCommits) {
 			const declarations = await readDeployImpactDeclarations(input.repoPath, landedCommit);
 			if (declarations.length > 0) declaredCommitCount += 1;
 			for (const declaration of declarations) {
+				const review = declaration.peerCompatibility;
+				if (
+					review?.reviewedLandingOid &&
+					landedCommit === commitOid &&
+					review.reviewedLandingOid !== commitOid &&
+					declaration.classificationPolicyVersion === CLASSIFICATION_POLICY_VERSION
+				) {
+					const prior = reviews.get(review.reviewedLandingOid) ?? [];
+					prior.push({ ...review, reviewedAt: commitOid });
+					reviews.set(review.reviewedLandingOid, prior);
+					for (const category of declaration.categories) if (category !== "peer-protocol") declared.add(category);
+					if (declaration.otherDescription) otherDescriptions.push(declaration.otherDescription);
+					continue;
+				}
 				for (const category of declaration.categories) declared.add(category);
+				if (
+					landedCommit === commitOid &&
+					declaration.classificationPolicyVersion === CLASSIFICATION_POLICY_VERSION &&
+					declaration.peerCompatibility &&
+					!declaration.peerCompatibility.reviewedLandingOid
+				)
+					evidence.push({ ...declaration.peerCompatibility, reviewedAt: commitOid });
 				if (declaration.otherDescription) otherDescriptions.push(declaration.otherDescription);
 			}
 		}
 		const declaredCategories = normalizeCategorySet(declared);
 		const effectiveCategories = normalizeCategorySet([...classified.categories, ...declaredCategories]);
 		const hasDeclaration = declaredCommitCount > 0;
+		const blocker = effectiveCategories.includes("peer-protocol")
+			? await peerCompatibilityBlocker(
+					input.repoPath,
+					commitOid,
+					input.toOid,
+					classified.evidence.some((item) => item.startsWith("peer-protocol:") && !item.endsWith("可选能力变化")),
+					evidence,
+				)
+			: null;
 		steps.push({
+			...(blocker ? { peerCompatibilityBlocker: blocker } : {}),
 			commitOid,
 			parentOid,
 			classified,
@@ -389,6 +467,7 @@ export async function planDeployBatch(input: {
 				: [],
 		});
 	}
+	steps.reverse();
 	const firstBlockingStepIndex = steps.findIndex((step) =>
 		step.effectiveCategories.some((category) => !SPLIT_CROSSABLE_DEPLOY_IMPACT_CATEGORIES.has(category)),
 	);
@@ -424,4 +503,56 @@ export async function planDeployBatch(input: {
 		required.length > 0 ? required.every((platformKey) => attested.has(platformKey)) : attested.size > 0;
 	if (plan.splitBoundaryGreen) plan.autoDeployableTargetOid = boundaryOid;
 	return plan;
+}
+
+// 协议复核的声明只在该次落地生效。证明中的护栏和兼容测试须确实随候选发布，
+// 测试结果由同一候选的完整前验提供。版本跃迁不接受「可选能力」说明。
+async function peerCompatibilityBlocker(
+	repoPath: string,
+	landing: string,
+	candidate: string,
+	versionChange: boolean,
+	evidence: Array<PeerCompatibility & { reviewedAt: string }>,
+) {
+	// 旧版话题协议没有结构化声明。只沿用仓内已验证的原始可选字段增量及完整探测实现，
+	// 同名字段、后续改动或其他协议版本不复用。覆盖见 peer-compatibility.test.ts。
+	if (!versionChange) {
+		const contract = "src/core/peer-kanban-instance-access-contract.ts";
+		const guard = "src/task-topics/peers.ts";
+		const reviewed = await runGit(repoPath, [
+			"rev-parse",
+			`${landing}^1:${contract}`,
+			`${landing}:${contract}`,
+			`${landing}:${guard}`,
+			`${candidate}:${contract}`,
+			`${candidate}:${guard}`,
+		]);
+		const before = "3e81cbf83114c71f82971330dfd479f67fda01d8";
+		const after = "20c62224e7379c77a995dee5b2dc0610146e9a58";
+		const probe = "4050c181c108c5f9720980d49902b376cc109eb9";
+		if (reviewed.ok && reviewed.stdout === [before, after, probe, after, probe].join("\n")) return null;
+	}
+	for (const proof of evidence) {
+		if (proof.reviewedLandingOid && proof.reviewedLandingOid !== landing) continue;
+		if (versionChange && proof.kind !== "isolated_incompatible") continue;
+		const paths = [proof.guardPath, proof.testPath];
+		const { reviewedAt } = proof;
+		const files = await runGit(repoPath, ["ls-tree", reviewedAt, "--", ...paths]);
+		if (!files.ok || files.stdout.split("\n").filter((line) => /^100(?:644|755) blob /u.test(line)).length !== 2)
+			continue;
+		const unchanged = await runGit(repoPath, ["diff", "--quiet", reviewedAt, candidate, "--", ...paths]);
+		if (unchanged.ok) return null;
+	}
+	return `${landing.slice(0, 12)} 缺少有效的旧端${versionChange ? "隔离" : "兼容或隔离"}证据，暂停发布`;
+}
+
+export async function assertDeployPeerCompatibility(
+	repoPath: string,
+	deployedOid: string | null,
+	candidateOid: string,
+): Promise<void> {
+	if (!deployedOid || deployedOid === candidateOid || !(await readCrossDeviceSyncConfig(repoPath)).coordinationRemote)
+		return;
+	const plan = await planDeployBatch({ repoPath, fromOid: deployedOid, toOid: candidateOid });
+	for (const step of plan.steps) if (step.peerCompatibilityBlocker) throw new Error(step.peerCompatibilityBlocker);
 }

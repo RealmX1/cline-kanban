@@ -36,11 +36,15 @@ PTY 的空启动不进入响应回合，启动横幅和历史重播不产生新�
 
 Antigravity 协作 fork 在 PTY 启动前通过短期 `agy acp --stdio` 握手校验 `sessionCapabilities.fork`，执行原生 `session/fork` 创建独立子会话并验证子会话 `.db` 落盘，再关闭 ACP 会话并退出子进程，随后以 `--conversation <childId>` 启动 PTY 并在 spawn 时即刻写入独立子会话原生 ID（空消息停留在 `Ready`，非空消息待 `idle <childId>` 后延迟投递，极早崩溃自动重启与冷恢复均直接按 `<childId>` 续接、不重复 fork 父会话）。若本机安装的低版本 `agy` 不支持 `sessionCapabilities.fork`，则明确报错拒绝复刻，不静默降级打开父会话；By the way 仍仅限 Claude 与 Codex。
 
+如果 Antigravity 复刻子会话在就绪前退出，自动重启熔断后，终端会提示首条消息尚未投递。打开面板不会触发补发。手动续接原来的子会话，等输入框就绪后再核对投递情况。另发新消息唤醒会话不会同时送出旧消息。旧版只存在内存里的消息无法跨重启找回，终端会提示核对后手动补发。
+
+看板将待发正文、子 ID 和 Plan 起步设置保存在本机工作区状态目录的 `antigravity-pending-fork-prompts/` 下，文件权限为 0600。新进程成功装载时取走记录，若就绪前再次意外退出或进程内终端因看板关停而中断，会重新保留未投递的首发。永久删卡时清理所属记录。
+
 OMP TUI 的 `plan.defaultOnStartup` 只对空白历史生效，ACP `set_mode` 也只改内存。TUI fork 使用 `--fork <source-id>`；需要 Plan 起步时加载会话专属的托管扩展，在原生模式恢复之前为独立子身份追加 `mode_change` 并 `flush`。扩展使用已核对的原生 `SessionManager` 方法；若后续 OMP 的只读上下文不再暴露这些方法，则明确退出，避免静默投递可写首条消息。ACP fork 核对握手能力，再以返回的新 ID 重播历史并设置本次连接的 Plan 状态；重播沿用恢复守卫，不推进本轮产出时间戳。
 
 本能力复刻的是创建时 harness 可读取的已持久化上下文，不提供任意历史 turn 锚定，也不保证包含仍在生成且尚未落盘的内容。By the way 可多次复刻；人工与 Agent 入口使用相同服务和身份门禁，不再限制仅首次 fork。
 
-PTY、ACP 和既有 SDK 通路均保留宿主与当前会话两个 ID。启动返回前持久化 summary；恢复按自身原生 ID 与启动快照寻址。续跑不重投首条消息，也不重新执行 Plan 起步。OMP 协作会话切换 transport 时更新自身快照，不改宿主卡片的通道。
+PTY、ACP 和既有 SDK 通路均保留宿主与当前会话两个 ID。启动返回前持久化 summary；恢复按自身原生 ID 与启动快照寻址。除上述 Antigravity 复刻首发尚未投递的情况外，续跑不重投首条消息，也不重新执行 Plan 起步。OMP 协作会话切换 transport 时更新自身快照，不改宿主卡片的通道。
 
 首次 PTY fork 进程崩溃后，自动重启只恢复已观测到的独立子会话原生 ID，不再次 fork 主会话。带首条消息且尚未记录可靠子身份时，维持原有的拒绝自动重启和说明；无首条消息的侧会话按下述补证流程等待，不按共享目录猜测会话，也不重投首条消息。
 

@@ -28,7 +28,7 @@ export function createKanbanCliDeployFollowTaskDispatcher(
 	return async (request) => {
 		const env = deps.env ?? process.env;
 		const resolution = resolveKanbanCliInvocation({ canonicalRepositoryPath: request.repoPath, env });
-		if (!resolution.ok) return { ok: false, detail: resolution.reason };
+		if (!resolution.ok) return { ok: false, definitelyNotCreated: true, detail: resolution.reason };
 		const runCli = deps.runCli ?? defaultKanbanCliCommandRunner;
 		const sanitizedEnv = sanitizeKanbanCliChildEnvironment(env);
 		// 用主仓打包的 dist/cli.js 时，让子进程优先用同目录的已验证 Node（与测试列车派修复卡一致）。
@@ -72,12 +72,19 @@ export function createKanbanCliDeployFollowTaskDispatcher(
 				: created.timedOut
 					? `超时（${CLI_TIMEOUT_MS}ms）`
 					: `exit ${created.exitCode}：${(created.stderr || created.stdout).slice(0, 500)}`;
-			return { ok: false, detail: `task create 失败，${reason}` };
+			return { ok: false, definitelyNotCreated: !!created.spawnError, detail: `task create 失败，${reason}` };
 		}
 		// 启动失败也算已派发（卡已存在，避免下一轮再建重复的卡），但如实报告未启动，由调用方告警。
+		await request.onCreated?.(taskId);
 		const started = await run(["task", "start", "--project-path", request.repoPath, "--task-id", taskId]);
 		const startedObject = started.exitCode === 0 ? parseJsonObject(started.stdout) : null;
 		// 服务端可能 exit 0 + ok:true 却未启动（例如 Backlog 启动就绪复核拦截时 started:false）。
-		return { ok: true, taskId, started: startedObject?.ok === true && startedObject.started !== false };
+		const taskRecord = startedObject?.task as { id?: unknown; column?: unknown } | undefined;
+		// 本机 task start 成功时只带 task，启动复核拦截时明确返回 started:false。
+		const confirmed =
+			startedObject?.ok === true &&
+			(startedObject.started === true ||
+				(startedObject.started === undefined && taskRecord?.id === taskId && taskRecord.column === "in_progress"));
+		return { ok: true, taskId, started: confirmed };
 	};
 }

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, readdir, readFile, realpath, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { buildSignedPackagedBrowserAcceptanceReceipt } from "../../../src/core/packaged-browser-acceptance-receipt-contract";
 import { enablePublicFirst, publicDestination } from "../../../src/cross-device-sync/public-first";
 import {
 	readLocalDeploymentTargetStageRecoveryBudget,
@@ -32,9 +33,11 @@ import {
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "../../../src/deployment/local-redeployment-standard-execution";
 import {
+	type MainlineTrainRunRecord,
 	mainlineTrainStageNameSchema,
 	writeMainlineTrainRunRecord,
 } from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import { writePackagedBrowserAcceptanceReceipt } from "../../../src/validation-cache/packaged-browser-acceptance-receipt-store";
 import {
 	computeValidationRuntimeEnvironment,
 	findActiveOptInRootTestEnvironmentVariables,
@@ -115,6 +118,245 @@ async function createFailedDeploymentFixture(options?: { symlinkDistribution?: b
 }
 
 describe("部署修复分支接续", () => {
+	it.each(["root-tests", "typecheck", "packaged-browser-acceptance"] as const)(
+		"完整前验 %s 先于源码报告失败，绑定原件且只解锁一次修复验证",
+		async (failedStage) => {
+			const f = await createFailedDeploymentFixture();
+			const parent = await realpath(f.parent);
+			const directory = join(await realpath(f.fixture.fixtureRootDirectoryPath), "train-repair");
+			const { request, requestSha256 } = f.frozen;
+			const report = join(parent, "source-validation/source-validation-evidence-reuse-report.json");
+			await unlink(report);
+			vi.stubEnv("HOME", f.fixture.isolatedHomeDirectoryPath);
+			vi.stubEnv("KANBAN_PACKAGED_BROWSER_ACCEPTANCE_RECEIPT_STORE_DIR", join(parent, "browser-receipts"));
+			vi.stubEnv("KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR", join(parent, "receipts"));
+			vi.stubEnv("KANBAN_MAINLINE_TEST_TRAIN_STATE_DIR", join(parent, "trains"));
+			onTestFinished(() => {
+				vi.unstubAllEnvs();
+			});
+			const { worktreePath } = f.repository.createLinkedWorktree({
+				branchName: "failed-train-candidate",
+				worktreeDirectoryName: "candidate-source-checkout",
+				isolatedWorktreeParentDirectoryPath: parent,
+			});
+			const runId = "train-12345-abcdef12";
+			const stage = "candidate_bootstrap";
+			const error = `LocalRedeploymentQualityFailure: 同一候选的完整列车 ${runId} 失败，禁止发布`;
+			const originalErrorReference = join(parent, "stage-failure-originals", stage, "failure.json");
+			await mkdir(dirname(originalErrorReference), { recursive: true });
+			await writeFile(originalErrorReference, JSON.stringify({ stage, error, sourcePath: null }));
+			const result = {
+				disposition: "agent_review_ready",
+				deploymentExecutionId: request.executionId,
+				requestSha256,
+				error,
+			};
+			await writeFile(join(parent, "owned-command-business-result.json"), JSON.stringify(result));
+			const failure = {
+				classification: "unclassified_failure" as const,
+				logicalResource: stage,
+				originalErrorReference,
+				recoveryCondition: "修复后重新完整验证",
+			};
+			const attempt = { binding: request, stage, executionDirectory: parent, attemptNumber: 1 } as const;
+			await reserveLocalDeploymentTargetStageAttempt({
+				...attempt,
+				recoveryEvidenceSha256: null,
+				recoveryEvidenceReady: true,
+			});
+			await recordLocalDeploymentTargetStageFailure({ ...attempt, failure });
+			const repair = { ...request, executionId: randomUUID(), candidateSourceCommit: await f.commitRepair() };
+			const prepare = () =>
+				prepareLocalRedeploymentRepairContinuation(directory, repair, f.executor, parent, f.branch);
+			const observe = () => observeLocalRedeploymentRepairValidationEligibility(directory, failure);
+			await expect(prepare()).rejects.toThrow("列车失败证据");
+			const trainPath = join(parent, "mainline-train-validation.json");
+			const train = {
+				schemaVersion: 1,
+				requestSha256,
+				candidateSourceCommit: request.candidateSourceCommit,
+				status: "concluded",
+				trainOutcome: "failed",
+				trainRunId: runId,
+				reason: null,
+				remediation: null,
+				updatedAtEpochMs: Date.now(),
+			};
+			await writeFile(trainPath, JSON.stringify(train));
+			await expect(prepare()).rejects.toThrow("列车失败证据");
+			const { receipt, receiptPath } = await recordSharedValidationReceipt({
+				repositoryPath: worktreePath,
+				subtreeScope: "full-tree",
+				suiteScope: failedStage === "packaged-browser-acceptance" ? "root-tests" : failedStage,
+				argv: ["npm", "run", failedStage === "typecheck" ? "typecheck" : "test"],
+				status: "failed",
+				exitCode: 1,
+				producerKind: "mainline-test-train",
+				producerRunId: runId,
+				startedAtIso: new Date(1000).toISOString(),
+				concludedAtIso: new Date(2000).toISOString(),
+				stdoutContent: "failed",
+				stderrContent: "test failure",
+			});
+			const root = computeValidationRuntimeEnvironment(worktreePath);
+			const { gitCommonDirectory, treeOid, commitSha, startedAtIso, concludedAtIso } = receipt;
+			const record: MainlineTrainRunRecord = {
+				gitCommonDirectory,
+				runId,
+				schemaVersion: 1,
+				baseRef: "main",
+				platformKey: root.platformKey,
+				environmentKeySha256: root.environmentKeySha256,
+				status: "failed",
+				startedAtIso,
+				concludedAtIso,
+				targetCommitSha: commitSha,
+				targetTreeOid: treeOid,
+				previousWatermarkCommitSha: null,
+				batchedCommitShas: [commitSha],
+				stages: [
+					{
+						stage: failedStage,
+						status: "failed",
+						durationMs: 1000,
+						exitCode: 1,
+						receiptPath: failedStage === "packaged-browser-acceptance" ? null : receiptPath,
+						failingTestFiles: ["test/sample.test.ts"],
+						errorSummary:
+							failedStage === "packaged-browser-acceptance"
+								? "主线列车隔离构建生产包失败 (exitCode=1): build"
+								: "test failure",
+					},
+				],
+				failingTestFiles: ["test/sample.test.ts"],
+				receiptPaths: failedStage === "packaged-browser-acceptance" ? {} : { [failedStage]: receiptPath },
+				triageReportPath: null,
+			};
+			const storeRun = () => writeMainlineTrainRunRecord({ gitCommonDirectory, record });
+			const primary = record.stages[0];
+			const initial = { ...primary };
+			primary.receiptPath = null;
+			primary.exitCode = 143;
+			primary.errorSummary = "阶段中断";
+			const savedPaths = record.receiptPaths;
+			record.receiptPaths = {};
+			await storeRun();
+			await expect(prepare()).rejects.toThrow("列车失败阶段");
+			Object.assign(primary, initial);
+			record.receiptPaths = savedPaths;
+			if (failedStage === "root-tests") {
+				record.stages.push({ ...initial, receiptPath: null, durationMs: 0, errorSummary: "整轮列车内容指纹漂移" });
+			}
+			if (failedStage === "typecheck") {
+				const digest = "1".repeat(64);
+				const browser = buildSignedPackagedBrowserAcceptanceReceipt({
+					kind: "cline-kanban-packaged-browser-acceptance-receipt",
+					schemaVersion: 1,
+					receiptId: randomUUID(),
+					sourceIdentity: { commitSha, treeOid, contentManifestSha256: receipt.contentManifestSha256 },
+					artifactIdentity: {
+						distributionSha256: digest,
+						runtimeDistributionSha256: digest,
+						webUiRuntimeAssetsSha256: digest,
+						cliEntrypointSha256: digest,
+						appVersion: "1.0.0",
+					},
+					producer: {
+						producerKind: "mainline-test-train",
+						producerRunId: runId,
+						machineId: null,
+						osPlatform: process.platform,
+						cpuArch: process.arch,
+						nodeVersion: process.version,
+						nodeModulesAbi: process.versions.modules,
+						browserEngine: "chromium",
+						browserVersion: null,
+						playwrightVersion: "1.58.2",
+					},
+					checks: {
+						mockPackagedE2e: {
+							status: "environment_blocked",
+							specFingerprintSha256: digest,
+							passedCount: 0,
+							failedCount: 0,
+							durationMs: 1,
+							diagnosticCode: "sandbox_blocked",
+							reusedFromReceiptId: null,
+						},
+						isolatedRealRuntimeSmoke: {
+							status: "not_run",
+							specFingerprintSha256: digest,
+							durationMs: 0,
+							assertions: {
+								assetsHealthy: false,
+								zeroErrorBoundary: false,
+								zeroPageErrors: false,
+								initialSnapshotLoaded: false,
+								liveDeltaUpdated: false,
+								postReloadLiveDeltaUpdated: false,
+							},
+							diagnosticCode: null,
+							reusedFromReceiptId: null,
+						},
+					},
+					overallStatus: "environment_blocked",
+					failureSummary: "sandbox",
+					startedAtIso,
+					concludedAtIso,
+				});
+				const { storeReceiptPath } = await writePackagedBrowserAcceptanceReceipt({ receipt: browser });
+				record.receiptPaths["packaged-browser-acceptance"] = storeReceiptPath;
+				record.stages.push({
+					...initial,
+					stage: "packaged-browser-acceptance",
+					receiptPath: storeReceiptPath,
+					exitCode: 2,
+				});
+				await storeRun();
+				await writeFile(storeReceiptPath, JSON.stringify({ ...browser, receiptId: "changed" }));
+				await expect(prepare()).rejects.toThrow("列车失败阶段");
+				await writePackagedBrowserAcceptanceReceipt({ receipt: browser });
+			}
+			await storeRun();
+			await writeFile(report, "{");
+			await expect(prepare()).rejects.toThrow();
+			await unlink(report);
+			await expect(prepare()).resolves.toMatchObject({ repairContinuation: { repairAttemptNumber: 1 } });
+			record.triageReportPath = join(parent, "later-triage.json");
+			await storeRun();
+			expect((await observe())?.recoveryEvidenceReady).toBe(true);
+			await writeFile(trainPath, JSON.stringify({ ...train, trainRunId: "other" }));
+			expect(await observe()).toBeNull();
+			await writeFile(trainPath, JSON.stringify(train));
+
+			const backup = join(parent, "train-copy.json");
+			await copyFile(trainPath, backup);
+			await unlink(trainPath);
+			await symlink(backup, trainPath);
+			expect(await observe()).toBeNull();
+			await unlink(trainPath);
+			await copyFile(backup, trainPath);
+			if (failedStage !== "packaged-browser-acceptance") {
+				await writeFile(receipt.stderrPath, "changed");
+				expect(await observe()).toBeNull();
+				await writeFile(receipt.stderrPath, "test failure");
+			}
+			const proof = await observeStandardLocalRedeploymentRecoveryEvidence(directory);
+			expect(proof.recoveryEvidenceReady).toBe(true);
+			const retry = {
+				binding: repair,
+				stage,
+				executionDirectory: directory,
+				attemptNumber: 2,
+				recoveryEvidenceSha256: proof.evidenceSha256,
+				recoveryEvidenceReady: proof.recoveryEvidenceReady === true,
+			} as const;
+			expect(await reserveLocalDeploymentTargetStageAttempt(retry)).toBe(true);
+			await expect(prepare()).resolves.toMatchObject({ repairContinuation: { repairAttemptNumber: 1 } });
+			expect(await reserveLocalDeploymentTargetStageAttempt({ ...retry, attemptNumber: 3 })).toBe(false);
+			expect(await observe()).toBeNull();
+		},
+	);
 	it("快验后列车红灯只接受已绑定前序同树更新的完整绿灯，后续红灯或证据损坏继续阻断", async () => {
 		const f = await createFailedDeploymentFixture();
 		const root = await realpath(f.fixture.fixtureRootDirectoryPath);
@@ -288,6 +530,7 @@ describe("部署修复分支接续", () => {
 		const directory = join(root, "fresh");
 		const next = localRedeploymentRequestSchema.parse({
 			...request,
+			sourceValidationProfile: "full_before_publication",
 			executionId: randomUUID(),
 			candidateSourceCommit: await f.commitRepair(),
 			previousDeploymentExecution: { executionId: request.executionId, executionDirectory: parent },
@@ -418,7 +661,7 @@ describe("部署修复分支接续", () => {
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
 	}, 30000);
 
-	it("Public-first 未发布的修复不能占用尝试次数，远端接受后从首次开始", async () => {
+	it("Remote-first 未发布的修复不能占用尝试次数，远端接受后从首次开始", async () => {
 		const f = await createFailedDeploymentFixture();
 		const origin = f.fixture.createBareRepository({ repositoryDirectoryName: "public.git" });
 		f.repository.runGit(["remote", "add", "origin", origin.repositoryPath]);

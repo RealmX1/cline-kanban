@@ -840,7 +840,8 @@ export function TaskAgentSessionInitializationControl({
 					sessionIdInputRef.current?.focus();
 				}}
 				onKeyDown={(event) => event.stopPropagation()}
-				contentClassName="max-w-2xl"
+				size="reading"
+				expandable
 			>
 				<DialogHeader title="选择会话复用方式（Reuse behavior）" icon={<GitFork size={15} />} />
 				<DialogBody className="space-y-3">

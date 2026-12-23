@@ -43,7 +43,7 @@ describe("effective task baseRef 升格与 provenance 迁移净化", () => {
 		vi.unstubAllEnvs();
 	});
 
-	it("Public-first 恢复脏补丁沿用原 HEAD，本机 main 已移除也能继续", async () => {
+	it("Remote-first 恢复脏补丁沿用原 HEAD，本机 main 已移除也能继续", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
 		vi.stubEnv("USERPROFILE", fixture.isolatedHomeDirectoryPath);
@@ -80,7 +80,7 @@ describe("effective task baseRef 升格与 provenance 迁移净化", () => {
 		expect(readFileSync(join(created.path, "file"), "utf8")).toBe("dirty");
 	}, 30000);
 
-	it("Public-first 升格、回落与 Backlog 复核只认同一份远端主线证据", async () => {
+	it("Remote-first 升格、回落与 Backlog 复核只认同一份远端主线证据", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
 		vi.stubEnv(

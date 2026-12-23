@@ -15,6 +15,8 @@ import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "./
 // CLI 声明头（1a.2）与页面加载 nonce（1a.3）都已接入；会话归属登记（第 2 步的原生 id 查登记）在 1b 接入。
 
 export interface KanbanRequestOriginActorEvidence {
+	// 只在所属运行时验过主持授权后注入，绝不从来访声明推导。
+	verifiedChairOperation?: string;
 	decodedCliActorClaimsRequestHeader: DecodedKanbanCliInvocationEnvironmentActorClaimsRequestHeader;
 	// 1a.3：Web UI 页面加载 nonce 的校验结果。缺省等同 absent（进程内调用、测试）；unknown 在 tRPC 中间件就被拒绝。
 	webUiPageLoadRequestOriginNonceVerificationStatus?: KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
@@ -82,6 +84,14 @@ export async function resolveKanbanActorFromRequestOriginEvidence(
 		actorRepositoryIdentityAtEventTime: null,
 		invokingKanbanCliCodeVersion: null,
 	};
+	if (evidence.verifiedChairOperation)
+		return {
+			...emptyContext,
+			resolvedKanbanActor: {
+				kanbanActorKind: "kanban_runtime_system_component",
+				kanbanRuntimeSystemComponentName: "chief_of_staff",
+			},
+		};
 	if (evidence.peerKanbanInstanceRequestOrigin) {
 		return {
 			...emptyContext,

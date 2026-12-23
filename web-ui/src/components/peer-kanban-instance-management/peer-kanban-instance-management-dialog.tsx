@@ -14,9 +14,54 @@ import type {
 	PeerKanbanInstanceManagementTab,
 } from "@/hooks/use-peer-kanban-instance-management-panel";
 import { formatPeerTimestampRelativeZh } from "@/utils/peer-kanban-instance-access-presentation";
+import { useDeviceUsage } from "./device-account-usage";
+import { PeerStatusOverview, useOverviewPeers } from "./peer-status-overview";
 
 interface PeerKanbanInstanceManagementDialogProps {
 	controller: PeerKanbanInstanceManagementPanelController;
+}
+
+// 两个页签共用用量读取，设备、授权和可达性一致时沿用刷新周期。
+function DevicePanels({
+	data,
+	controller,
+}: PeerKanbanInstanceManagementDialogProps & { data: ReturnType<typeof usePeerKanbanInstanceAdminData> }) {
+	const displayedPeers = useOverviewPeers(data, controller);
+	const overview = controller.activeTab === "overview";
+	const usage = useDeviceUsage(
+		data.hasRefreshedSinceOpen,
+		overview ? displayedPeers : data.peers,
+		data.lastRefreshedAtEpochMs,
+	);
+	return (
+		<>
+			{data.errorMessage && (
+				<p role="alert" className="text-sm text-status-red">
+					{data.errorMessage}
+				</p>
+			)}
+			{overview ? (
+				<PeerStatusOverview
+					displayedPeers={displayedPeers}
+					usage={usage}
+					controller={controller}
+					adminData={data}
+				/>
+			) : (
+				<PairedPeersManagementPanel
+					localName={data.overview?.identity.displayName}
+					usage={usage}
+					peers={data.peers}
+					grants={data.grants}
+					focusTarget={controller.focusTarget}
+					onRefreshAll={data.refreshAll}
+					onOpenPairingWizard={controller.openPairingWizard}
+					onNavigateToGrantsTab={() => controller.setActiveTab("grants")}
+				/>
+			)}
+			{usage.dialog}
+		</>
+	);
 }
 
 export function PeerKanbanInstanceManagementDialog({
@@ -37,6 +82,7 @@ export function PeerKanbanInstanceManagementDialog({
 		icon: React.ReactNode;
 		badge?: number;
 	}> = [
+		{ id: "overview", label: "状态总览", icon: <Network size={14} /> },
 		{ id: "local", label: "本机与入口", icon: <Server size={14} /> },
 		{ id: "peers", label: "已配对设备", icon: <MonitorSmartphone size={14} />, badge: data.peers.length },
 		{ id: "grants", label: "已签发授权与来访", icon: <KeyRound size={14} />, badge: activeGrantCount },
@@ -44,13 +90,12 @@ export function PeerKanbanInstanceManagementDialog({
 
 	return (
 		<>
-			<Dialog
-				open={controller.isOpen}
-				onOpenChange={controller.setIsOpen}
-				contentClassName="w-[94vw] max-w-5xl max-h-[86vh] max-md:w-[96vw] max-md:max-h-[92vh]"
-			>
-				<DialogHeader title="跨实例连接与权限管理" icon={<Network size={15} />}>
-					<div className="ml-auto mr-2 flex items-center gap-2">
+			<Dialog open={controller.isOpen} onOpenChange={controller.setIsOpen} size="wide" expandable>
+				<DialogHeader
+					title={controller.activeTab === "overview" ? "跨实例互联" : "跨实例连接与权限管理"}
+					icon={<Network size={15} />}
+				>
+					<div className="flex shrink-0 items-center gap-1">
 						{data.lastRefreshedAtEpochMs ? (
 							<span className="hidden text-[11px] text-text-tertiary sm:inline">
 								更新于 {formatPeerTimestampRelativeZh(data.lastRefreshedAtEpochMs)}
@@ -60,7 +105,10 @@ export function PeerKanbanInstanceManagementDialog({
 							size="xs"
 							variant="default"
 							icon={<Link2 size={12} />}
-							onClick={() => controller.openPairingWizard(controller.activeTab === "grants" ? "issue" : "pair")}
+							onClick={(event) => {
+								event.currentTarget.focus({ preventScroll: true });
+								controller.openPairingWizard(controller.activeTab === "grants" ? "issue" : "pair");
+							}}
 						>
 							配对向导
 						</Button>
@@ -69,15 +117,16 @@ export function PeerKanbanInstanceManagementDialog({
 							variant="ghost"
 							icon={data.isRefreshing ? <Spinner size={12} /> : <RefreshCw size={12} />}
 							disabled={data.isRefreshing || data.isLoading}
+							className="max-sm:min-w-11"
 							aria-label="刷新跨实例管理状态"
 							onClick={() => void data.refreshAll()}
 						>
-							刷新
+							<span className="hidden sm:inline">刷新</span>
 						</Button>
 					</div>
 				</DialogHeader>
 
-				{/* 三页签导航栏 */}
+				{/* 管理页签 */}
 				<div
 					role="tablist"
 					aria-label="跨实例管理页签"
@@ -113,7 +162,9 @@ export function PeerKanbanInstanceManagementDialog({
 				</div>
 
 				<DialogBody className="p-4">
-					{data.isLoading && !data.overview ? (
+					{controller.activeTab === "overview" || (controller.activeTab === "peers" && data.overview) ? (
+						<DevicePanels data={data} controller={controller} />
+					) : data.isLoading && !data.overview ? (
 						<div className="flex flex-col items-center justify-center gap-3 py-16 text-xs text-text-secondary">
 							<Spinner size={24} />
 							<span>正在读取本机跨实例状态与授权配置…</span>
@@ -140,20 +191,6 @@ export function PeerKanbanInstanceManagementDialog({
 									overview={data.overview}
 									onOverviewUpdated={data.setOverview}
 									onOpenPairingWizard={controller.openPairingWizard}
-								/>
-							) : null}
-
-							{controller.activeTab === "peers" ? (
-								<PairedPeersManagementPanel
-									localName={data.overview.identity.displayName}
-									usageEnabled={data.hasRefreshedSinceOpen}
-									lastRefreshedAt={data.lastRefreshedAtEpochMs}
-									peers={data.peers}
-									grants={data.grants}
-									focusTarget={controller.focusTarget}
-									onRefreshAll={data.refreshAll}
-									onOpenPairingWizard={controller.openPairingWizard}
-									onNavigateToGrantsTab={() => controller.setActiveTab("grants")}
 								/>
 							) : null}
 
