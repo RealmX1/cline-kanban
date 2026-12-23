@@ -99,6 +99,7 @@ export enum LocalStorageKey {
 	ViewingSystemGroupingMode = "kanban.viewing-system-grouping-mode.v1",
 	ViewingSystemGroupingModeAllProjects = "kanban.viewing-system-grouping-mode.all-projects.v1",
 	ViewingSystemGroupingModeSingleProject = "kanban.viewing-system-grouping-mode.single-project.v1",
+	ViewingSystemCreationFilter = "kanban.viewing-system-creation-filter.v1",
 	ViewingSystemActivityWindow = "kanban.viewing-system-activity-window.v1",
 	ViewingSystemTimeOrderedSectionOrderingMode = "kanban.viewing-system-time-ordered-section-ordering-mode.v1",
 	ViewingSystemExcludedWorkspaceIds = "kanban.viewing-system-excluded-workspace-ids.v1",

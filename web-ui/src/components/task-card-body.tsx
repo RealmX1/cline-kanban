@@ -14,6 +14,8 @@ import {
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
+	resolveMainTaskConversationSessionId,
 	resolveSessionFacets,
 } from "@runtime-session-activity";
 import { buildTaskWorktreeDisplayPath } from "@runtime-task-worktree-path";
@@ -66,9 +68,9 @@ import {
 import { PostDeployVerificationEntryNavigationButton } from "@/components/post-deploy-verification/post-deploy-verification-entry-navigation-button";
 import { PrimaryActionButtonWithAdditionalActionMenu } from "@/components/primary-action-button-with-additional-action-menu";
 import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed-time-pills";
-import { formatBacklogStartupAgent } from "@/components/task-agent-selection-summary-label";
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { useTaskCardBodyVisualDensity } from "@/components/task-card-body-visual-density-context";
+import { TaskCardContextUsagePill } from "@/components/task-card-context-usage-pill";
 import { TaskCardCornerStatusIndicatorsFromRuntimeState } from "@/components/task-card-corner-status-indicators-from-runtime-state";
 import { TaskCardEstimatedCostPill } from "@/components/task-card-estimated-cost-pill";
 import { TaskCardResourceUsagePill } from "@/components/task-card-resource-usage-pill";
@@ -658,11 +660,11 @@ export const TaskCardBody = memo(function TaskCardBody(
 	);
 	const cancelAutomaticActionLabel =
 		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
-	// 始终显示任务的 effective agent，按运行期同一套优先级解析：
-	const backlogAgentLabel =
-		columnId === "backlog" ? formatBacklogStartupAgent(card.agentId ?? null, defaultAgentId) : null;
+	// 首启失败不锁定 Agent，已有对话的卡回到 Backlog 后仍显示会话 Agent。
+	const awaitingFirstLaunch =
+		columnId === "backlog" && isTaskCardMainSessionNeverSuccessfullyLaunched(card, sessionSummary);
 	const effectiveAgentId =
-		(columnId === "backlog" ? undefined : sessionSummary?.agentId) ?? card.agentId ?? defaultAgentId;
+		(awaitingFirstLaunch ? undefined : sessionSummary?.agentId) ?? card.agentId ?? defaultAgentId;
 	const agentVisual = getAgentVisual(effectiveAgentId);
 	const agentLabel = useMemo(() => {
 		if (!effectiveAgentId) {
@@ -779,6 +781,27 @@ export const TaskCardBody = memo(function TaskCardBody(
 		sessionSummary && doesConversationSessionBelongToTask(sessionSummary, card.id) ? sessionSummary : undefined;
 	const elapsedTimePills = (
 		<>
+			<TaskCardContextUsagePill
+				agentId={ownedMainSessionSummaryForTimePills?.agentId}
+				live={sessionFacets?.liveness === "live"}
+				modelId={
+					ownedMainSessionSummaryForTimePills?.lastAgentConversationPromptCacheReferenceObservation
+						?.antigravityNativeResponse?.modelId
+				}
+				usage={
+					!historicalContext &&
+					columnId !== "trash" &&
+					ownedMainSessionSummaryForTimePills?.taskId === resolveMainTaskConversationSessionId(card) &&
+					(
+						ownedMainSessionSummaryForTimePills.lastAgentConversationPromptCacheReferenceObservation ??
+						ownedMainSessionSummaryForTimePills.lastMainAgentConversationModelRequestDispatchObservation
+					)?.evidenceKind !==
+						"manual_compact_command_completed_main_conversation_prompt_cache_replaced_without_follow_up_request"
+						? ownedMainSessionSummaryForTimePills.contextUsage
+						: undefined
+				}
+				workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId}
+			/>
 			<TaskActivityElapsedTimePills
 				task={{
 					...ownedMainSessionSummaryForTimePills,
@@ -1210,16 +1233,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 								{statusMarker}
 							</div>
 						) : null}
-						{agentBadge || backlogAgentLabel ? (
-							<span className="mt-[3px] inline-flex shrink-0 items-center gap-1">
-								{agentBadge}
-								{backlogAgentLabel && (
-									<span className="text-[11px] font-medium leading-none text-text-secondary">
-										{backlogAgentLabel}
-									</span>
-								)}
-							</span>
-						) : null}
+						{agentBadge ? <span className="mt-[3px] inline-flex shrink-0">{agentBadge}</span> : null}
 						<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>
 							{isEditingTitle ? (
 								// 标题语义上仍是单串；改 textarea 只为长标题视觉 wraparound + 随内容自增高
