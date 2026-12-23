@@ -28,7 +28,9 @@ import {
 } from "../../../src/core/task-message-injection-ledger";
 import { type LockRequest, lockedFileSystem } from "../../../src/fs/locked-file-system";
 import type { QueuedTaskPromptDeliveryDispatcherDependencies } from "../../../src/server/queued-task-prompt-delivery-dispatcher";
+import { sweepQueuedTaskPromptDeliveriesAfterRuntimeRestartForAllWorkspaces } from "../../../src/server/stale-queued-task-prompt-delivery-startup-sweep";
 import * as queuedTaskPromptDeliveryStore from "../../../src/state/queued-task-prompt-delivery-store";
+import { createTaskConversationSessionOperationStore } from "../../../src/task-conversation-sessions/task-conversation-session-operation-store";
 import type {
 	TaskChatInputDeliveryOutcomeObserver,
 	TerminalSessionManager,
@@ -43,7 +45,9 @@ const testRuntimeHome = {
 	mainTaskConversationSessionId: "",
 	sessions: {} as Record<string, RuntimeTaskSessionSummary>,
 	runtimeProcessInstanceId: "isolated-runtime",
+	isShelved: false,
 };
+vi.mock("../../../src/state/runtime-home-path", () => ({ getRuntimeHomePath: () => testRuntimeHome.path }));
 vi.mock("../../../src/state/runtime-process-instance-heartbeat-registry", () => ({
 	getThisRuntimeProcessInstanceId: () => testRuntimeHome.runtimeProcessInstanceId,
 }));
@@ -54,6 +58,8 @@ function workspaceBoard() {
 				cards: [
 					{
 						id: TASK_ID,
+						createdAt: NOW - 50_000,
+						taskShelvingState: { isShelved: testRuntimeHome.isShelved, lastChangedAt: NOW },
 						mainTaskConversationSessionId: testRuntimeHome.mainTaskConversationSessionId || undefined,
 					},
 				],
@@ -228,6 +234,8 @@ function createHarness(
 		programmaticTerminalDeliveryOutcomeWaitBudgetMs?: number;
 		readNativeConversationTurns?: () => Promise<CodexNativeConversationTurn[]>;
 		validateDuringSend?: boolean;
+		ensureResumedDeliveryWorkspace?: QueuedTaskPromptDeliveryDispatcherDependencies["ensureResumedDeliveryWorkspace"];
+		isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: QueuedTaskPromptDeliveryDispatcherDependencies["isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch"];
 		runtimeProcessInstanceCustody?: QueuedTaskPromptDeliveryDispatcherDependencies["runtimeProcessInstanceCustody"];
 		onProjectedQueueChanged?: Parameters<
 			typeof createQueuedTaskPromptDeliveryDispatcher
@@ -253,6 +261,9 @@ function createHarness(
 	const dispatcher = createQueuedTaskPromptDeliveryDispatcher({
 		getTaskSessionSummary: (_workspaceId, taskId) => (taskId === currentSummary?.taskId ? currentSummary : null),
 		readNativeConversationTurns: options.readNativeConversationTurns,
+		ensureResumedDeliveryWorkspace: options.ensureResumedDeliveryWorkspace,
+		isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch:
+			options.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 		runtimeProcessInstanceCustody: options.runtimeProcessInstanceCustody,
 		hasPendingProgrammaticTaskChatInputDelivery: () => false,
 		resolveWorkspaceScope: (workspaceId) => ({ workspaceId, workspacePath: "/repo" }),
@@ -389,6 +400,7 @@ async function readStates() {
 const harnessesToStop: ReturnType<typeof createHarness>[] = [];
 
 beforeEach(async () => {
+	testRuntimeHome.isShelved = false;
 	testRuntimeHome.sessions = { [TASK_ID]: stoppedSummary(1) };
 	testRuntimeHome.mainTaskConversationSessionId = "";
 	testRuntimeHome.path = await mkdtemp(join(tmpdir(), "kanban-queued-programmatic-dispatch-"));
@@ -1599,6 +1611,187 @@ it("投递前查询一直超时仍受原 TTL 约束，并保留真实能力查�
 	expect(subject.sends).toHaveLength(0);
 });
 
+function restartCustody(instanceId: string, live = [instanceId]) {
+	return {
+		thisRuntimeProcessInstanceId: instanceId,
+		runtimeProcessStartedAtEpochMs: NOW,
+		readLiveRuntimeProcessInstanceIds: async () => new Set(live),
+	};
+}
+
+it("等空闲时重启，保留原截止和账本，交棒后只发一次", async () => {
+	const previous = harness({ runtimeProcessInstanceCustody: restartCustody("previous") });
+	previous.observe(generatingSummary(1));
+	await previous.enqueueProgrammatic();
+	const before = await readWorkspaceQueuedTaskDeliveryEntry();
+	if (!before) throw new Error("未入队");
+	previous.dispatcher.stop();
+	const current = harness({ runtimeProcessInstanceCustody: restartCustody("current"), validateDuringSend: true });
+	current.observe(generatingSummary(1));
+	let startupSnapshot: ReturnType<typeof current.dispatcher.notifyQueueRewrittenOutsideDispatcher> | undefined;
+	await sweepQueuedTaskPromptDeliveriesAfterRuntimeRestartForAllWorkspaces({
+		onWorkspaceQueueRewritten: (workspaceId, snapshot) => {
+			startupSnapshot = current.dispatcher.notifyQueueRewrittenOutsideDispatcher(workspaceId, snapshot);
+		},
+		runtimeProcessStartedAtEpochMs: NOW,
+		sweepingRuntimeProcessInstanceId: "current",
+		listWorkspaceIds: async () => [WORKSPACE_ID],
+		stampEntriesThatSurvivedRuntimeRestart: true,
+		readLiveRuntimeProcessInstanceIds: async () => new Set(["current"]),
+	});
+	await startupSnapshot;
+	current.dispatcher.start();
+	await current.dispatcher.whenIdle();
+	expect(await readWorkspaceQueuedTaskDeliveryEntry()).toMatchObject({
+		custodianRuntimeProcessInstanceId: "current",
+		deliveryState: "queued",
+		expiresAt: before?.expiresAt,
+		deliveryAttemptCount: 0,
+		survivedRuntimeRestartAtEpochMs: null,
+	});
+	expect(await readLedgerRecord()).toMatchObject({
+		terminal_delivery_status: "accepted_pending_submit_confirmation",
+		agent_idle_wait_deadline_at: new Date(before.expiresAt).toISOString(),
+	});
+	expect((await readLedgerRecord())?.agent_idle_gate_passed_at).toBeUndefined();
+	current.observe(stoppedSummary(1));
+	await current.dispatcher.whenIdle();
+	current.observe(stoppedSummary(2));
+	await current.dispatcher.runFallbackSweep();
+	await current.dispatcher.whenIdle();
+	expect(previous.sends).toHaveLength(0);
+	expect(current.sends).toHaveLength(1);
+	expect(current.sends[0].request).toMatchObject({ idempotencyKey: KEY, text: "后台工作完成通知" });
+	expect((await readLedgerRecord())?.terminal_delivery_status).toBe("delivered_and_submit_confirmed");
+});
+
+it.each(["换代", "原生对话", "搁置", "Stop", "已结束", "不存在", "切换主会话"])(
+	"重启后目标%s，未写入并给出具体原因",
+	async (change) => {
+		const previous = harness({ runtimeProcessInstanceCustody: restartCustody("previous") });
+		const identity = nativeStoppedSummary().agentNativeConversationSessionIdentity;
+		if (!identity) throw new Error("缺少原生身份");
+		previous.observe({
+			...generatingSummary(1),
+			agentId: "codex",
+			agentNativeConversationSessionIdentity: change === "换代" ? undefined : identity,
+		});
+		await previous.enqueueProgrammatic();
+		previous.dispatcher.stop();
+		const current = harness({ runtimeProcessInstanceCustody: restartCustody("current") });
+		if (change === "Stop") {
+			await createTaskConversationSessionOperationStore().recordExplicitStopMarkers(
+				{ workspaceId: WORKSPACE_ID, workspacePath: "/repo" },
+				[TASK_ID],
+			);
+		}
+		if (change === "搁置") testRuntimeHome.isShelved = true;
+		if (change === "切换主会话") testRuntimeHome.mainTaskConversationSessionId = "another-session";
+		if (change === "不存在") {
+			delete testRuntimeHome.sessions[TASK_ID];
+			current.dispatcher.requestDispatchAttempt(WORKSPACE_ID, TASK_ID);
+		} else {
+			current.observe({
+				...nativeStoppedSummary(),
+				...(change === "换代" ? { runtimeSessionIncarnationId: "replacement" } : {}),
+				...(change === "原生对话"
+					? { agentNativeConversationSessionIdentity: { ...identity, nativeSessionId: "replacement" } }
+					: {}),
+				...(change === "已结束" ? { liveness: "exited" as const } : {}),
+			});
+		}
+		await current.dispatcher.whenIdle();
+		await current.dispatcher.runFallbackSweep();
+		await current.dispatcher.whenIdle();
+		expect(current.sends).toHaveLength(0);
+		expect(await readLedgerRecord()).toMatchObject({
+			terminal_delivery_status: "delivery_failed",
+			terminal_delivery_failure_detail: expect.stringContaining(change),
+			submission_may_have_started: false,
+		});
+	},
+);
+
+it.each(["live", "unknown"] as const)("批量心跳漏掉常驻实例，锁内复核为 %s 时不能接管或判失败", async (liveness) => {
+	const previous = harness({ runtimeProcessInstanceCustody: restartCustody("owner") });
+	previous.observe(generatingSummary(1));
+	await previous.enqueueProgrammatic();
+	const current = harness({
+		runtimeProcessInstanceCustody: {
+			...restartCustody("other"),
+			readCustodianLiveness: async () => liveness,
+		},
+	});
+	current.observe(stoppedSummary(1, { runtimeSessionIncarnationId: "other-session" }));
+	await current.dispatcher.whenIdle();
+	expect(current.sends).toHaveLength(0);
+	expect(await readWorkspaceQueuedTaskDeliveryEntry()).toMatchObject({
+		deliveryState: "queued",
+		custodianRuntimeProcessInstanceId: "owner",
+	});
+	previous.observe(stoppedSummary(1));
+	await previous.dispatcher.whenIdle();
+	expect(previous.sends).toHaveLength(1);
+});
+
+it("无人打开工作区时先接回会话，暂时不可读的旧摘要不判死", async () => {
+	const previous = harness({ runtimeProcessInstanceCustody: restartCustody("previous") });
+	previous.observe(generatingSummary(1));
+	await previous.enqueueProgrammatic();
+	previous.dispatcher.stop();
+	delete testRuntimeHome.sessions[TASK_ID];
+	let ready = false;
+	const current = harness({
+		runtimeProcessInstanceCustody: restartCustody("current"),
+		ensureResumedDeliveryWorkspace: async () => {
+			if (!ready) throw new Error("暂时无法加载");
+			current.observe(stoppedSummary(1));
+		},
+	});
+	current.dispatcher.requestDispatchAttempt(WORKSPACE_ID, TASK_ID);
+	await current.dispatcher.whenIdle();
+	expect(await readStates()).toEqual(["queued"]);
+	ready = true;
+	await current.dispatcher.runFallbackSweep();
+	await current.dispatcher.whenIdle();
+	expect(current.sends).toHaveLength(1);
+});
+
+it("并存实例不能抢先用自己的阻塞原因结算常驻实例的队列", async () => {
+	const previous = harness({ runtimeProcessInstanceCustody: restartCustody("owner") });
+	previous.observe(generatingSummary(1));
+	await previous.enqueueProgrammatic(60_000);
+	const current = harness({ runtimeProcessInstanceCustody: restartCustody("other", ["owner", "other"]) });
+	current.observe(stoppedSummary(1));
+	await current.dispatcher.whenIdle();
+	current.advanceInjectedClockBy(61_000);
+	await current.dispatcher.runFallbackSweep();
+	expect(await readStates()).toEqual(["queued"]);
+	previous.advanceInjectedClockBy(61_000);
+	await previous.dispatcher.runFallbackSweep();
+	expect((await readLedgerRecord())?.terminal_delivery_failure_detail).toContain("agent_still_generating");
+});
+
+it.each(["question-reply", "dispatched_work_monitor"] as const)("重启后重新核验 %s 的投递资格", async (source) => {
+	const previous = harness({
+		runtimeProcessInstanceCustody: restartCustody("previous"),
+		checkQuestionReply: async () => true,
+		isMonitoringDeliveryAuthorized: () => true,
+	});
+	previous.observe(generatingSummary(1));
+	await previous.enqueueProgrammatic(60_000, true, KEY, undefined, "通知", source);
+	previous.dispatcher.stop();
+	const current = harness({
+		runtimeProcessInstanceCustody: restartCustody("current"),
+		checkQuestionReply: async () => false,
+		isMonitoringDeliveryAuthorized: () => false,
+	});
+	current.observe(stoppedSummary(1, { liveness: "exited" }));
+	await current.dispatcher.whenIdle();
+	expect(current.sends).toHaveLength(0);
+	expect((await readLedgerRecord())?.terminal_delivery_failure_reason).toBe("cancelled_before_delivery");
+});
+
 it("runtime 重启后同一活体 incarnation 的零投递查询等待可以自动接续", async () => {
 	const previous = harness({
 		readNativeConversationTurns: async () => {
@@ -1806,7 +1999,7 @@ describe("持久原生查询重试的定时器与门禁一致", () => {
 			currentTaskSessionSummariesByTaskId: new Map([[TASK_ID, nativeStoppedSummary()]]),
 			nowEpochMs: Date.now(),
 		});
-		expect(takeover.recoveredPreflightQueryCustodyCount).toBe(1);
+		expect(takeover.recoveredProgrammaticInjectionCount).toBe(1);
 		const readNative = vi
 			.fn()
 			.mockRejectedValueOnce(temporaryNativeQueryFailure())
@@ -2451,10 +2644,94 @@ describe("被看板空闲回收的会话：程序化队首唤醒后投递", () =
 				expect(await readLedgerRecord(key)).toMatchObject({
 					terminal_delivery_status: "delivery_failed",
 					terminal_delivery_failure_reason: "session_ended_before_delivery",
+					submission_may_have_started: false,
 				});
 			}
 		},
 	);
+
+	it("PTY 异步回执明确未写入时保留证据", async () => {
+		const subject = harness({ sendBehavior: acceptedPendingPtyConfirmation });
+		subject.observe(stoppedSummary(1));
+		await subject.enqueueProgrammatic(60_000, false);
+		await vi.waitFor(() => expect(subject.sends).toHaveLength(1));
+		subject.sends[0].settlePtyDelivery({
+			status: "delivery_failed",
+			reason: "session_ended_before_delivery",
+			submissionMayHaveStarted: false,
+		});
+		await subject.dispatcher.whenIdle();
+		expect((await readLedgerRecord())?.submission_may_have_started).toBe(false);
+	});
+
+	it("无代次且并非认领导入的已退出会话不进入首启唤醒", async () => {
+		const previous = harness({ runtimeProcessInstanceCustody: restartCustody("previous") });
+		previous.observe(generatingSummary(1));
+		await previous.enqueueProgrammatic();
+		previous.dispatcher.stop();
+		const wake = vi.fn(async () => ({ outcome: "woken" as const }));
+		const current = harness({
+			runtimeProcessInstanceCustody: restartCustody("current"),
+			wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake,
+			isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: async () => false,
+		});
+		current.observe({ ...nativeStoppedSummary(), liveness: "exited", pid: null, runtimeSessionIncarnationId: null });
+		await current.dispatcher.runFallbackSweep();
+		await current.dispatcher.whenIdle();
+		expect(wake).not.toHaveBeenCalled();
+		expect((await readLedgerRecord())?.terminal_delivery_failure_detail).toContain("已结束");
+	});
+
+	it("唤醒成功早于摘要更新时保留等待，接回同一原生会话后再发", async () => {
+		const original = nativeStoppedSummary();
+		const previous = harness({ runtimeProcessInstanceCustody: restartCustody("previous") });
+		previous.observe({
+			...generatingSummary(1),
+			agentId: original.agentId,
+			agentNativeConversationSessionIdentity: original.agentNativeConversationSessionIdentity,
+		});
+		await previous.enqueueProgrammatic();
+		previous.dispatcher.stop();
+		const current = harness({
+			runtimeProcessInstanceCustody: restartCustody("current"),
+			wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: async () => ({ outcome: "woken" }),
+		});
+		current.observe({
+			...cleanlyReclaimedSummary(),
+			agentId: original.agentId,
+			agentNativeConversationSessionIdentity: original.agentNativeConversationSessionIdentity,
+		});
+		await current.dispatcher.runFallbackSweep();
+		await current.dispatcher.whenIdle();
+		expect(await readStates()).toEqual(["queued"]);
+		current.observe({ ...original, runtimeSessionIncarnationId: "woken" });
+		await current.dispatcher.whenIdle();
+		expect(current.sends).toHaveLength(1);
+	});
+
+	it("重启时会话已被干净回收，同代队列只唤醒一次并逐轮各发一次", async () => {
+		const previous = harness({ runtimeProcessInstanceCustody: restartCustody("previous") });
+		previous.observe(generatingSummary(1));
+		await previous.enqueueProgrammatic();
+		await previous.enqueueProgrammatic(60_000, true, "second");
+		previous.dispatcher.stop();
+		const wake = vi.fn(async () => {
+			current.observe(restoredAfterWakeSummary());
+			return { outcome: "woken" as const };
+		});
+		const current = harness({
+			runtimeProcessInstanceCustody: restartCustody("current"),
+			wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake,
+		});
+		current.observe(cleanlyReclaimedSummary());
+		await current.dispatcher.runFallbackSweep();
+		await current.dispatcher.whenIdle();
+		expect(wake).toHaveBeenCalledOnce();
+		expect(current.sends).toHaveLength(1);
+		current.observe(stoppedSummary(2, { runtimeSessionIncarnationId: "incarnation-2" }));
+		await current.dispatcher.whenIdle();
+		expect(current.sends.map(({ request }) => request.idempotencyKey)).toEqual([KEY, "second"]);
+	});
 
 	it("唤醒一次，新活体恢复后不等真人开口即投递，用的是调用方的 key", async () => {
 		let subject: ReturnType<typeof harness> | null = null;

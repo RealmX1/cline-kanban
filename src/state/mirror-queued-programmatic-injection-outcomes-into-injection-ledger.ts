@@ -70,6 +70,7 @@ export async function mirrorProgrammaticInjectionQueueTransitionsIntoInjectionLe
 				taskId: update.taskId,
 				idempotencyKey: update.injectionLedgerIdempotencyKey,
 				status: update.receipt.status,
+				submissionMayHaveStarted: update.receipt.submissionMayHaveStarted,
 				...(update.receipt.reason === null ? {} : { failureReason: update.receipt.reason }),
 				...(update.receipt.failureNote ? { failureDetail: update.receipt.failureNote } : {}),
 				...(update.receipt.codexNativePromptDeliveryEvidence
@@ -98,7 +99,11 @@ export async function reconcileInjectionLedgerWithSettledProgrammaticInjections(
 		for (const entry of entries) {
 			const link = entry.programmaticInjectionLedgerReceiptLink ?? null;
 			if (link !== null && resolveInjectionLedgerReceiptForSettledProgrammaticInjection(entry) !== null) {
-				pendingReceipts.push({ taskId: entry.taskId, idempotencyKey: link.injectionLedgerIdempotencyKey, entry });
+				pendingReceipts.push({
+					taskId: link.injectionLedgerTaskId ?? entry.taskId,
+					idempotencyKey: link.injectionLedgerIdempotencyKey,
+					entry,
+				});
 				continue;
 			}
 			// 即时 task message 的迟到改判同样可能漏写账本（见下方迟到改判补写）。
@@ -157,6 +162,7 @@ export async function reconcileInjectionLedgerWithSettledProgrammaticInjections(
 			taskId: candidate.taskId,
 			idempotencyKey: candidate.idempotencyKey,
 			status: receipt.status,
+			submissionMayHaveStarted: receipt.submissionMayHaveStarted,
 			...(receipt.reason === null ? {} : { failureReason: receipt.reason }),
 			...(receipt.failureNote ? { failureDetail: receipt.failureNote } : {}),
 			...(receipt.codexNativePromptDeliveryEvidence

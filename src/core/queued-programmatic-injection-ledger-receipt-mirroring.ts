@@ -48,13 +48,22 @@ function isQueueEntryStateTerminal(state: QueuedTaskPromptDeliveryEntry["deliver
 	return state !== "queued" && state !== "claimed_for_dispatch" && state !== "handed_to_transport";
 }
 
+// 交给传输层前必先在队列中落盘。账本上的过门时间可能漏写，不能用它证明未提交。
+export function hasNoQueuedTransportAttempt(entry: QueuedTaskPromptDeliveryEntry): boolean {
+	return (
+		entry.deliveryAttemptCount === 0 &&
+		entry.lastAttemptedAt === null &&
+		entry.dispatchIdempotencyKey === null &&
+		entry.nativeIndependentUserTurnSubmissionProgress == null
+	);
+}
+
 // 条目落定之后该写进账本的回执。条目还没落定返回 null。
 //
 // 由状态推出的那几格，每一格都是「确定没送达」或「不知道有没有送达」，绝不推出一个「已送达」：
 //   expired         —— 一直没交给终端投递，截止时刻到了。
 //   cancelled       —— 人或调用方在它交出之前（或交出后终端确认拦下时）取消了。
-//   settled_failed  —— 没带终端回执的失败只有两种来源：托管实例死了（重启跨越）、在途投递被重启撂下。
-//                      两者对调用方都是「runtime 重启、记录在重启前没落定」，契约里正好有这个原因。
+//   settled_failed  —— 未交给传输层的条目可以证明未写入。其余缺少终端回执的失败按可能已写入处理。
 //   settled_delivered 不带回执 —— 实现上走不到（出队引擎落定送达必带回执）；按最保守的「已确认」镜像，
 //                      而不是编一个失败——条目自己记着送达，账本说失败会让调用方重投、把同一段话送两遍。
 export function resolveInjectionLedgerReceiptForSettledProgrammaticInjection(
@@ -65,11 +74,20 @@ export function resolveInjectionLedgerReceiptForSettledProgrammaticInjection(
 		return null;
 	}
 	if (link.settledTerminalDeliveryReceipt !== null) {
-		return link.settledTerminalDeliveryReceipt;
+		const receipt = link.settledTerminalDeliveryReceipt;
+		if (receipt.status !== "delivery_failed" || receipt.submissionMayHaveStarted !== undefined) return receipt;
+		if (
+			hasNoQueuedTransportAttempt(entry) ||
+			entry.nativeIndependentUserTurnSubmissionProgress?.submissionMayHaveStartedAtEpochMs === null
+		)
+			return { ...receipt, submissionMayHaveStarted: false };
+		if (receipt.reason === "session_ended_before_delivery") return { ...receipt, submissionMayHaveStarted: true };
+		return receipt;
 	}
 	switch (entry.deliveryState) {
 		case "expired":
 			return {
+				submissionMayHaveStarted: false,
 				...(entry.lastDeliveryFailureNote ? { failureNote: entry.lastDeliveryFailureNote } : {}),
 				status: "delivery_failed",
 				reason:
@@ -81,21 +99,28 @@ export function resolveInjectionLedgerReceiptForSettledProgrammaticInjection(
 						: "agent_never_became_idle_before_queued_delivery_deadline",
 			};
 		case "cancelled":
-			return { status: "delivery_failed", reason: "cancelled_before_delivery" };
+			return { status: "delivery_failed", reason: "cancelled_before_delivery", submissionMayHaveStarted: false };
 		case "settled_failed":
-			return { status: "delivery_failed", reason: "runtime_restarted_before_confirmation" };
+			if (
+				hasNoQueuedTransportAttempt(entry) ||
+				entry.nativeIndependentUserTurnSubmissionProgress?.submissionMayHaveStartedAtEpochMs === null
+			) {
+				return {
+					status: "delivery_failed",
+					reason: "session_ended_before_delivery",
+					submissionMayHaveStarted: false,
+					failureNote: entry.lastDeliveryFailureNote ?? "投递在交给传输层前结束，未写入会话。",
+				};
+			}
+			return {
+				status: "delivery_failed",
+				reason: "runtime_restarted_before_confirmation",
+				submissionMayHaveStarted: true,
+			};
 		default:
 			return { status: "delivered_and_submit_confirmed", reason: null };
 	}
 }
-
-// 非终态的程序化条目从队列里**消失**（不是落定）只有一条路径：任务离开看板、整条队列被丢弃。
-// 投递落定前会话就没了——契约里的 session_ended_before_delivery 说的正是这个。
-const INJECTION_LEDGER_RECEIPT_FOR_PROGRAMMATIC_INJECTION_DISCARDED_WITH_ITS_TASK: InjectionLedgerTerminalDeliveryReceipt =
-	{
-		status: "delivery_failed",
-		reason: "session_ended_before_delivery",
-	};
 
 function indexEntriesByTaskAndQueueEntryId(
 	snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot,
@@ -203,7 +228,13 @@ export function collectInjectionLedgerUpdatesForQueueSnapshotTransition(
 			kind: "record_terminal_delivery_outcome",
 			taskId: link.injectionLedgerTaskId ?? beforeEntry.taskId,
 			injectionLedgerIdempotencyKey: link.injectionLedgerIdempotencyKey,
-			receipt: INJECTION_LEDGER_RECEIPT_FOR_PROGRAMMATIC_INJECTION_DISCARDED_WITH_ITS_TASK,
+			receipt: {
+				status: "delivery_failed",
+				reason: "session_ended_before_delivery",
+				submissionMayHaveStarted:
+					!hasNoQueuedTransportAttempt(beforeEntry) &&
+					beforeEntry.nativeIndependentUserTurnSubmissionProgress?.submissionMayHaveStartedAtEpochMs !== null,
+			},
 		});
 	}
 	return updates;
