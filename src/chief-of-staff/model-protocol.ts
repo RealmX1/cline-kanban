@@ -23,7 +23,13 @@ const opening = z.strictObject({
 export const inference = z.discriminatedUnion("kind", [
 	z.strictObject({ kind: z.literal("choose"), text }),
 	z.strictObject({ kind: z.literal("seed") }),
-	z.strictObject({ kind: z.literal("interpret"), text, subject: text, cancelled: z.array(text) }),
+	z.strictObject({
+		kind: z.literal("interpret"),
+		text,
+		subject: text.nullable(),
+		cancelled: z.array(text),
+		context: text,
+	}),
 	z.strictObject({ kind: z.literal("turn"), text, threadId: id.optional(), forkFrom: id.optional(), opening }),
 	z.strictObject({ kind: z.literal("read"), text, threadId: id }),
 ]);
@@ -31,6 +37,7 @@ export const modelRequest = z.union([z.strictObject({ id, request: inference }),
 export const interpretationResult = z.union([
 	z.strictObject({ kind: z.enum(["issue", "revise", "withdraw"]), quote: text }),
 	z.strictObject({ kind: z.enum(["clarify", "unrelated", "continue"]) }),
+	z.strictObject({ kind: z.literal("lookup"), terms: z.array(z.string().min(1).max(80)).max(4) }),
 ]);
 export const modelResponse = z.union([
 	z.strictObject({ ready: z.literal(true) }),

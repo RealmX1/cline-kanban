@@ -8,6 +8,7 @@ import { LocalControl } from "../../../src/chair/local";
 import { trialStorage } from "../../../src/chief-of-staff/board-port";
 import { ConversationService, submission } from "../../../src/chief-of-staff/conversation";
 import { type HostOptions, launchHost, type TrialHost } from "../../../src/chief-of-staff/host";
+import { classify } from "../../../src/chief-of-staff/requirement";
 import { loadDecisionLedger } from "../../../src/user-intent-records/decision-ledger";
 import { createKanbanHostAccess } from "../../../src/user-intent-records/kanban-host-access";
 import { createRecordsStorage } from "../../../src/user-intent-records/records-storage";
@@ -102,6 +103,13 @@ async function send(host: TrialHost, text: string, options: Partial<Parameters<t
 	);
 	return message.inputId;
 }
+it("试用卡归属不符时先拒绝启动，无权用本机派送其他实例的改口通知", async () => {
+	const { launch, control } = await trial();
+	const foreign = { ...task, instanceId: "other" };
+	await expect(launch({ task: foreign })).rejects.toThrow("所属实例");
+	await expect(control.patrol(randomUUID(), { task: foreign, notificationId: "test" })).rejects.toThrow("所属实例");
+	expect(await readdir(root)).toEqual([]);
+});
 it("只读启动不会拉起模型、创建业务库或补写历史", async () => {
 	const { launch } = await trial();
 	const host = await launch({ readOnly: true, childEntry: "missing" });
@@ -179,7 +187,7 @@ it("模型仅在本人要求继续、确有已取消消息且决定仍有效时�
 	await send(host, "不要重派");
 	await send(host, "请继续这张卡", { draftHistory: { ...typed, pasted: true } });
 	expect(followUp).not.toHaveBeenCalled();
-	const id = await send(host, "请让执行卡继续");
+	const id = await send(host, "继续");
 	expect(followUp).toHaveBeenCalledWith(id, expect.stringContaining("只校对封面。"), ref, true);
 	const next = await send(host, "请转告：列出未完成项。");
 	expect(followUp).toHaveBeenCalledWith(next, "列出未完成项。", ref, false);
@@ -411,4 +419,188 @@ it("程序回报占用模型时本人先受理、先保存，下一条回报不�
 		finish();
 		await service.close();
 	}
+});
+it("无显式引用时按已完成的本轮判读签发，拒绝脱离上下文的同意、问句、指代和旧题", async () => {
+	const { launch } = await trial();
+	let fingerprint = "first";
+	const host = await launch({ card: async () => ({ title: "排版", prompt: "排版", fingerprint }) });
+	await send(host, "只校对封面。");
+	const first = await host.basis();
+	expect(first?.text).toBe("只校对封面。");
+	fingerprint = "second";
+	expect(await host.basis()).toBeNull();
+	for (const text of ["好的。", "可以", "改成另一个。", "如果有空，就校对。", "我以前说过校对目录吗？"]) {
+		await send(host, text);
+		expect(await host.basis()).toBeNull();
+	}
+});
+it("有独立有效引用而当前没有对话时，主聊可直接接收回报，不重录或伪造本人输入", async () => {
+	const { launch, activate, storage } = await trial();
+	const old = await launch();
+	await send(old, "仅检查配色。");
+	const { ref } = await activate(old);
+	await old.close();
+	const next = await launch({ configuredReference: ref, root: join(root, "new-chat") });
+	expect(await next.basis(ref)).toMatchObject({ text: "仅检查配色。", reference: ref, discussionId: "main" });
+	await next.ensureMainThread();
+	expect(await next.report("main", randomUUID(), "执行卡已收到原要求")).toBeTruthy();
+	const snapshot = await next.connection.snapshot();
+	expect(snapshot.messages).toHaveLength(1);
+	expect(snapshot.messages[0].program).toBe(true);
+	expect((await loadUtteranceIndex(storage)).utterances).toHaveLength(1);
+});
+it("历史问题不会写决定或清掉待澄清项。撤回后仍可查原话", async () => {
+	const { launch, activate, control, read } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const unsure = await send(host, "说不清");
+	const question = await send(host, "我以前说过撤回目录吗？");
+	expect((await read()).decisions[0].currentVersion).toBe(1);
+	expect((await control.read()).inputs.find((i) => i.id === unsure)?.result).toBe("clarify");
+	const answered = (await host.connection.snapshot()).messages.find((m) => m.inputId === question);
+	expect(answered?.lookup).toBe(true);
+	expect(answered?.reply).toContain("只核对目录。");
+	expect(answered?.reply).not.toContain("我以前说过撤回目录吗？");
+	await send(host, "撤回这条目录校对要求。");
+	expect((await read()).decisions[0].withdrawal).toBeTruthy();
+	await send(host, "我以前说的目录要求是什么？");
+	expect((await host.connection.snapshot()).messages.at(-1)?.reply).toContain("整条决定已撤回");
+});
+it("错讨论保留对话并仅按原号重核一次，截句按整条登记，旧按钮在换版后无效", async () => {
+	const { launch, activate, read, storage, followUp, control } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const first = await send(host, "改为只查封面。", { fresh: true });
+	const second = await send(host, "改为只查作者。", { fresh: true });
+	const off = (await host.connection.snapshot()).messages.find((m) => m.inputId === first);
+	expect(off).toMatchObject({ reply: "收到", topic: { id: first } });
+	const rev = off?.outsideTrial?.revision;
+	if (!rev) throw Error("缺少纠正按钮");
+	await expect(host.reconsider(first, randomUUID())).rejects.toThrow();
+	expect((await read()).decisions[0].currentVersion).toBe(1);
+	const count = (await loadUtteranceIndex(storage)).utterances.length;
+	const results = await Promise.allSettled([host.reconsider(first, rev), host.reconsider(first, rev)]);
+	expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+	expect((await host.connection.snapshot()).messages.find((m) => m.inputId === first)?.outsideTrial?.result).toContain(
+		"已按这句原话更新要求",
+	);
+	await expect(host.reconsider(second, rev)).rejects.toThrow();
+	expect((await read()).decisions[0].versions[1]).toMatchObject({ content: "改为只查封面。", status: "有效" });
+	expect((await control.read()).inputs.find((i) => i.id === first)?.result).toBe("revised");
+	expect((await loadUtteranceIndex(storage)).utterances.length).toBe(count);
+	expect(followUp).not.toHaveBeenCalled();
+});
+it("混合改口不发布未核对版本，明确重述后允许生效", async () => {
+	const { launch, activate, control, read } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const old = await send(host, "改为只查摘要。", { draftHistory: { ...typed, pasted: true } });
+	expect((await read()).decisions[0].currentVersion).toBe(1);
+	expect((await control.read()).inputs.find((i) => i.id === old)?.result).toBe("clarify");
+	await send(host, "改为只查目录。");
+	expect((await read()).decisions[0].versions[1]).toMatchObject({ content: "改为只查目录。", status: "有效" });
+	expect((await control.read()).inputs.find((i) => i.id === old)?.result).toBe("resolved");
+});
+it("引号里的控件文本、检查项和可执行条件都是正常要求。可疑改口回问，不能无声当成查证", () => {
+	for (const text of [
+		"把标题改成「每周简报」。",
+		"如果列表为空就显示「暂无记录」。",
+		"无论什么情况，先校对再提交。",
+		"这张卡改为检查状态是否一致。",
+		"报错时显示具体哪里失败以及多少条受影响。",
+	]) {
+		expect(classify(text, { kind: "issue", quote: text }, false)).toEqual({ kind: "issue", quote: text });
+		expect(classify(text, { kind: "revise", quote: text }, true)).toEqual({ kind: "revise", quote: text });
+	}
+	for (const text of [
+		"改成只看封面吧？",
+		"这张卡改成只检查登录页？",
+		"改为只看封面，其他不变。",
+		"他说「撤回要求」",
+	]) {
+		expect(classify(text, { kind: "revise", quote: text }, true)).toEqual({ kind: "clarify" });
+	}
+	expect(classify("改成只看封面。", { kind: "lookup", terms: ["封面"] }, true)).toEqual({ kind: "clarify" });
+	expect(classify("我以前说过撤回要求吗？", { kind: "withdraw", quote: "撤回要求" }, true).kind).toBe("lookup");
+	expect(classify("我以前怎么定的？现在改为横排。", { kind: "lookup", terms: [] }, true).kind).toBe("clarify");
+});
+it("查证与转告不提供无效的改口按钮，错讨论闲聊重核后不锁住跟进", async () => {
+	const { launch, activate, control, followUp } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	await send(host, "列出以前关于目录的原话。", { fresh: true });
+	expect((await host.connection.snapshot()).messages.at(-1)).toMatchObject({ lookup: true });
+	expect((await host.connection.snapshot()).messages.at(-1)?.outsideTrial).toBeUndefined();
+	await send(host, "请转告：核对清单。", { fresh: true });
+	expect((await host.connection.snapshot()).messages.at(-1)?.outsideTrial).toBeUndefined();
+	expect(followUp).not.toHaveBeenCalled();
+	const off = await send(host, "单独聊聊天。", { fresh: true });
+	const other = (await host.connection.snapshot()).messages.at(-1)?.outsideTrial;
+	if (!other) throw Error("没有错讨论提示");
+	await host.reconsider(off, other.revision);
+	expect((await control.read()).inputs.find((i) => i.id === off)?.result).toBe("unrelated");
+	await send(host, "请转告：核对清单。");
+	expect(followUp).toHaveBeenCalledTimes(1);
+});
+it("落账后通知失败只报告已记录，不让用户重新提交", async () => {
+	const { launch, activate, control, read } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	vi.spyOn(control, "patrol").mockRejectedValueOnce(new Error("模拟通知失败"));
+	await send(host, "改为核对标题。");
+	expect((await read()).decisions[0].currentVersion).toBe(2);
+	expect((await host.connection.snapshot()).messages.at(-1)?.reply).toContain("变更已记录");
+});
+it("初始化主聊期间不能并发开线程或受理输入，释放后不把程序占位收为原话", async () => {
+	const { storage } = await trial();
+	const store = await trialStorage(root, instanceId, storage.rootDirectory, false);
+	let resolve!: (value: string) => void;
+	const promise = new Promise<string>((done) => {
+		resolve = done;
+	});
+	const driver = { seed: vi.fn(() => promise), run: vi.fn() };
+	const service = new ConversationService(store.board, driver, store.state, store.save);
+	const init = service.ensureMainThread();
+	await expect(service.ensureMainThread()).rejects.toThrow();
+	await expect(
+		service.submit(submission.parse({ inputId: randomUUID(), text: "另一个输入。", draftHistory: typed }), "person"),
+	).rejects.toThrow();
+	resolve(randomUUID());
+	await init;
+	await service.ensureMainThread();
+	expect(driver.seed).toHaveBeenCalledOnce();
+	expect((await service.snapshot()).messages).toHaveLength(0);
+	await service.close();
+});
+it("查询改成了什么不锁住工作，命令与查证同句则须澄清", () => {
+	for (const q of [
+		"D-abcd 改成什么了？",
+		"这张卡改成什么了？",
+		"什么时候换成蓝色的？",
+		"查看 D-abcd 改成什么了？",
+		"查一下以前改成横排的那条原话",
+		"看一下之前调整为蓝色的决定",
+	]) {
+		expect(classify(q, { kind: "lookup", terms: ["蓝色"] }, true).kind).toBe("lookup");
+	}
+	expect(classify("以前是哪种排版？现在改为横排。", { kind: "lookup", terms: [] }, true).kind).toBe("clarify");
+});
+it("重核传输失败不消费原按钮，恢复后仍按原号处理", async () => {
+	const { launch, activate, control, read } = await trial();
+	const host = await launch();
+	await send(host, "只核对目录。");
+	await activate(host);
+	const off = await send(host, "改为只核对标题。", { fresh: true });
+	const revision = (await host.connection.snapshot()).messages.at(-1)?.outsideTrial?.revision;
+	if (!revision) throw Error("没有提示");
+	await expect(host.reconsider(off, revision)).rejects.toThrow();
+	expect((await control.read()).inputs.find((i) => i.id === off)?.result).toBe("unrelated");
+	expect((await host.connection.snapshot()).messages.at(-1)?.outsideTrial?.result).toBeUndefined();
+	await host.reconsider(off, revision);
+	expect((await read()).decisions[0].currentVersion).toBe(2);
 });

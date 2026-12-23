@@ -1,6 +1,7 @@
 import type { TaskMessageDraftOutgoingMessage } from "@runtime-contract";
 import { AlertTriangle, Clock, X } from "lucide-react";
 import { type ReactElement, useState } from "react";
+import { displayTrialNotice } from "@/chief-of-staff/trial";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
@@ -115,7 +116,9 @@ function TaskMessageOutgoingRow({
 					</Button>
 				</>
 			) : null}
-			{detail ? <span className="basis-full pl-5 text-[11px] leading-snug">{detail}</span> : null}
+			{detail ? (
+				<span className="basis-full pl-5 text-[11px] leading-snug">{displayTrialNotice(detail)}</span>
+			) : null}
 		</li>
 	);
 }
@@ -168,7 +171,7 @@ export function TaskMessageDraftStatus({
 						notice.tone === "danger" ? "text-status-red" : "text-text-secondary",
 					)}
 				>
-					<span className="min-w-0 flex-1">{notice.message}</span>
+					<span className="min-w-0 flex-1">{displayTrialNotice(notice.message)}</span>
 					<button
 						type="button"
 						aria-label="关闭提示"
