@@ -162,8 +162,8 @@
 	},
 	"src/user-intent-records/records-storage.ts#USER_INTENT_RECORDS_FORMAT_VERSION": {
 		"version": 1,
-		"shapeSha256": "ec8b7ba1ad3c8ad5b6dda498f5c4dd93ac623269f6495b4687278e41e909d23d",
-		"compatibleChangeReason": "原话投影可选标明打开设备，旧投影可省略，原有设备和去重键不变。浏览器追加记录使用独立版本，按原规则从本人证据补读。"
+		"shapeSha256": "ff1d4fc3a9b82f3a8af6058d2b6a0cd2c9a8df487de34a977022f7be44a765ea",
+		"compatibleChangeReason": "原话投影可选记录打开设备、计划选择和旧稿替换目标，收录进度可选记录分片清单和来源不明计数。旧记录可省略这些字段，原设备和去重键不变。浏览器追加记录独立版本，沿用本人证据核验。"
 	},
 	"src/validation-cache/incremental-full-suite-ledger.ts#INCREMENTAL_LEDGER_SCHEMA_VERSION": {
 		"version": 2,

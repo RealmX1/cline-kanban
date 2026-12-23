@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { scanOutboundWorkingAgentPromptForQuotaLeakage } from "../../../src/core/quota-blind-prompt-egress-firewall";
+import { buildAutomaticAgentFailureContinuationPrompt } from "../../../src/terminal/automatic-agent-failure-continuation-native-delivery";
 import {
 	classifySessionUserInputs,
 	type DeliveryRecordForClassification,
@@ -697,4 +698,81 @@ it("程序片段隔开的整句、分散在题面和回答里的额度数字都�
 	);
 	expect(result.excludedCounts.contains_quota_information).toBe(2);
 	expect(result.utterances).toEqual([]);
+});
+
+it("提升的命令、工作区、图片路径及复核修订都不属于本人题面，原文坐标保留", () => {
+	const body = "/sample-check 输出结果";
+	const revision = "\n\n## 启动前复核修订\n来源：开启复核 example\n已处理。";
+	const prefix =
+		"/plan /sample-check\n# Kanban Task Workspace\n\n新版规则\n\n# Task\nAttached reference images:\n1. /fixture/file.png\n\nTask:\n";
+	const text = (prefix + body + revision).replaceAll("\n", "\r\n");
+	const input = prompt({ text });
+	expect(matchesTaskPrompt(input, body + revision, 0)).toBe(true);
+	const result = classifySessionUserInputs(
+		[input],
+		context({ agent: "antigravity", firstInputMatchesTaskPrompt: true, taskCreatedByHumanUser: true }),
+	);
+	expect(result.utterances.map(userWrittenWholeText)).toEqual([body]);
+	expect(verifyQuoteAgainstUtterance(result.utterances[0] ?? null, "/fixture/file.png").verified).toBe(false);
+});
+
+it("不能核实的工作区包装不凭整段启动登记认作本人，程序建卡和生成表单也不收", () => {
+	const preamble = "/plan # Kanban Task Workspace\n\n指导";
+	const classify = (text: string, matches: boolean, human: boolean) =>
+		classifySessionUserInputs(
+			[prompt({ text })],
+			context({
+				agent: "antigravity",
+				firstInputMatchesTaskPrompt: matches,
+				taskCreatedByHumanUser: human,
+				deliveries: [delivery({ messageType: "session_startup", normalizedBody: text })],
+			}),
+		);
+	for (const text of [preamble, `${preamble}\n\n# Task\n`, `${preamble}\n\n# Task\n与卡不符`]) {
+		const result = classify(text, false, true);
+		expect(result.utterances).toEqual([]);
+		expect(result.excludedCounts).toEqual({ origin_unknown: 1 });
+	}
+	const text = `${preamble}\n\n# Task\n题面`;
+	expect(classify(text, true, false).utterances).toEqual([]);
+	const form = `${preamble}\n\n# Task\n## Bug 描述\n\n### 环境信息（自动采集）\n- App 版本: 测试`;
+	expect(classify(form, true, true).utterances).toEqual([]);
+});
+
+it.each(["antigravity", "codex", "claude"])("%s 未登记的看板通知按固定开头排除，讨论通知的原话照收", (agent) => {
+	const generated = [
+		"【所属执行后台事件：测试】\n结果：完成。",
+		"【所属执行后台事件：另一个任务】\n定制通知正文。",
+		"【Kanban 工作监控】以下是生成摘要时的情况，请核实。\n测试条目",
+		"【改口通知 N-0123456789】\n这是程序发的通知，不是用户亲手输入。\n变更",
+		"【跨实例消息｜来自 示例设备 · 测试任务 的 agent】\n\n消息",
+		"来自会话 sample 的 Agent 回报（程序化消息，不代表真人批准）：\n\n已完成。",
+		"<kanban-user-released-harness-notifications>\n通知\n</kanban-user-released-harness-notifications>",
+		"<kanban-restoration-deferred-harness-notifications>\n通知\n</kanban-restoration-deferred-harness-notifications>",
+		"请先核对这张卡已有的进展，按当前已确认的要求继续。不要重复已完成的工作。\n原有要求",
+		"请先按上述路径读取冻结的提取上下文包（00-condensed-context.md）了解上游背景，再等待我的具体问题或指令。",
+		"KANBAN_MAIN_SESSION_HANDOVER_REPORT:sample:report:1\n读取材料",
+		"RVF_KANBAN_FOLLOWUP_TRIGGER: sample",
+		"RVF_DISPATCH=token=fixture",
+		"REVIEW-VALIDATE-FIX 发起决策点",
+		buildAutomaticAgentFailureContinuationPrompt("connection"),
+		buildAutomaticAgentFailureContinuationPrompt("model_capacity"),
+	];
+	const ordinary = [
+		"我看到这条通知：\n【所属执行后台事件：测试】\n结果：完成。",
+		"【所属执行后台事件：测试】是什么意思？",
+		"请解释 Kanban 工作监控。",
+		"刚才模型容量暂时不足，后面怎么处理？",
+		"我来跟进这个问题。",
+	];
+	const program = generated.flatMap((text) => [text, `/plan ${text.replaceAll("\n", "\r\n")}`]);
+	const messages = [...program, ...ordinary].map((text, i) =>
+		prompt({ text, messageId: `msg-${i}`, startLine: i + 1 }),
+	);
+	const result = classifySessionUserInputs(
+		messages,
+		context({ agent, deliveries: [], harnessMarksPastedContent: agent === "claude" }),
+	);
+	expect(result.utterances.map((u) => u.text)).toEqual(ordinary);
+	expect(result.excludedCounts).toEqual({ declared_programmatic: program.length });
 });
