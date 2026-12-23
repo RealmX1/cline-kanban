@@ -2117,7 +2117,6 @@ function AgentTerminalPanelLayout({
 						<div
 							ref={containerRef}
 							className="kb-terminal-container"
-							onPointerDownCapture={revealTerminalInput}
 							onKeyDownCapture={(event) => {
 								if (!event.altKey && !event.metaKey && !["Shift", "Control"].includes(event.key))
 									revealTerminalInput();
