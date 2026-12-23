@@ -24,6 +24,15 @@ import { type TrialApi, trialAction, trialTarget } from "../chair/trial-contract
 import type { ConversationConnection } from "../chief-of-staff/connection";
 import { submission as conversationSubmission } from "../chief-of-staff/conversation";
 import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
+import {
+	cockpitDevices,
+	cockpitForward,
+	forwardCockpit,
+	isCockpitRead,
+	serveCockpit,
+	setCockpitDevice,
+	waitForCockpitSources,
+} from "../cockpit/peer";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import {
 	getNativeBaseSystemPromptUnsupportedReason,
@@ -274,17 +283,20 @@ import {
 	cockpitAnnotationsSchema,
 	cockpitConflictSchema,
 	cockpitConflictTargetSchema,
+	cockpitDeviceChangeSchema,
 	cockpitDraftSchema,
 	cockpitHandleSchema,
 	cockpitItemSchema,
 	cockpitListSchema,
 	cockpitMaterialSchema,
+	cockpitOperationSchema,
 	cockpitOriginalRequestSchema,
 	cockpitOriginalSchema,
 	cockpitReadSchema,
 	cockpitReceiptSchema,
 	cockpitRegistrationSchema,
 	cockpitResultRequestSchema,
+	cockpitSourcesWaitSchema,
 	cockpitSummarySchema,
 	cockpitTargetSchema,
 	globalMarkdownDraftCreateInputSchema,
@@ -1262,6 +1274,7 @@ export interface RuntimeTrpcContext {
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
 	peerVerifiedPublicMainBrowser?: boolean;
+	peerCockpitBrowserSession?: string;
 	peerVerifiedHandoverBrowser?: boolean;
 	// Quota-Blind 防线 L3（f5026）：仅当请求携带与运行时内存能力令牌匹配的 x-kanban-quota-observer-token（或 Bearer）时为 true。
 	// 该令牌仅授予门控只读配额投影（subscriptionQuota.getGatedForecast），不授予诊断或写权限。
@@ -2142,6 +2155,7 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 				path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH ||
 				path === "deviceUsagePeer.checkClaudeActivity" ||
 				path === "runtime.searchWorkspaceEvidence" ||
+				(path === "cockpit.serve" && isCockpitRead(rawInput)) ||
 				path === "workspace.listPublicMainConfirmations"
 			)
 				return;
@@ -2783,6 +2797,40 @@ const conversationRouter = t.router({
 });
 // 私有查询使用 POST，避免目标及证据引用进入请求 URL。
 const cockpitRouter = t.router({
+	devices: cockpitProcedure.mutation(() => cockpitDevices()),
+	setDevice: cockpitProcedure.input(cockpitDeviceChangeSchema).mutation(async ({ ctx, input }) => {
+		if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+		await setCockpitDevice(ctx.cockpit, input);
+		return cockpitDevices();
+	}),
+	waitForSources: cockpitProcedure.input(cockpitSourcesWaitSchema).mutation(({ ctx, input, signal }) => {
+		if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+		return waitForCockpitSources(ctx.cockpit, input, ctx.cockpitSessionId, signal);
+	}),
+	forward: cockpitProcedure.input(cockpitForward).mutation(({ ctx, input, signal }) => {
+		if (!ctx.cockpitSessionId) throw new TRPCError({ code: "FORBIDDEN" });
+		return forwardCockpit(input, ctx.cockpitSessionId, signal);
+	}),
+	serve: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(cockpitOperationSchema)
+		.mutation(({ ctx, input, signal }) => {
+			const peer = ctx.peerKanbanInstanceAccessorPrincipal;
+			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (
+				!peer ||
+				!ctx.peerCockpitBrowserSession ||
+				ctx.requestedWorkspaceId ||
+				ctx.browserViewingPeerKanbanInstanceProjectId ||
+				!origin ||
+				origin.originPersistentKanbanInstanceId !== peer.accessorPersistentKanbanInstanceId ||
+				origin.peerKanbanInstanceAccessGrantId !== peer.grantId ||
+				origin.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind !==
+					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation"
+			)
+				throw new TRPCError({ code: "FORBIDDEN" });
+			if (!ctx.cockpit) throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
+			return serveCockpit(ctx.cockpit, input, peer, ctx.peerCockpitBrowserSession, signal);
+		}),
 	ask: workspaceProcedure
 		.input(taskAskRequestSchema)
 		.output(taskAskResultSchema)

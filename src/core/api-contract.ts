@@ -65,6 +65,7 @@ import {
 	peerKanbanInstanceReachabilityFailureReasonCodeSchema,
 	peerKanbanInstanceStateTransportSchema,
 	peerKanbanInstanceTransportSecurityModeSchema,
+	persistentKanbanInstanceIdSchema,
 } from "./peer-kanban-instance-access-contract";
 import { runtimeTaskPeerInstanceOwnershipTransferSchema } from "./peer-task-claim-contract";
 import {
@@ -7985,6 +7986,25 @@ export const cockpitItemSchema = cockpitRowSchema.extend({
 });
 export type CockpitItem = z.infer<typeof cockpitItemSchema>;
 
+export const cockpitDeviceChangeSchema = z.strictObject({
+	owner: persistentKanbanInstanceIdSchema,
+	disabled: z.boolean(),
+});
+
+// 空串代表本机。各端只接收自己的失效号。
+export const cockpitSourcesWaitSchema = z.strictObject({
+	revision: z.number().int().nonnegative(),
+	sources: z
+		.array(
+			z.strictObject({
+				owner: z.union([z.literal(""), persistentKanbanInstanceIdSchema]),
+				generation: z.string().min(1).max(100),
+			}),
+		)
+		.min(1)
+		.refine((sources) => new Set(sources.map((s) => s.owner)).size === sources.length),
+});
+
 export interface CockpitService {
 	getInboxBadgeSummary(): Promise<Pick<CockpitList, "counts" | "complete" | "version">>;
 	listItems(request: CockpitRead): Promise<CockpitList>;
@@ -7993,7 +8013,7 @@ export interface CockpitService {
 	getEvidence(input: CockpitOriginalRequest): Promise<CockpitOriginal>;
 	listRecentHandlingRequests(): Promise<CockpitReceipt[]>;
 	listAnnotations?(input: CockpitAnnotationsQuery): Promise<CockpitAnnotations>;
-	handleItem(input: CockpitAction, sessionId: string): Promise<CockpitReceipt>;
+	handleItem(input: CockpitAction, sessionId: string, openedFromInstanceId?: string): Promise<CockpitReceipt>;
 	getHandlingResult(target: { itemId: string; requestId: string }): Promise<CockpitReceipt | null>;
 	saveDraft(input: CockpitDraft): Promise<boolean>;
 	waitForChange(version: string, signal?: AbortSignal): Promise<string>;
