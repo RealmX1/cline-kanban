@@ -1,0 +1,12 @@
+{"live":true,"task":true,"verified":true,"version":"codex-cli 0.172.0","model":"gpt-6.3-astra","effort":"xhigh","mode":"managed-remote-tui","policy":"dangerFullAccess/never","firstTool":true}
+{"observed":"seed","thread":"17bf6f2485ec4250","turn":"0da2e27557ccfc8c","policy":"never","tier":"default","effort":"xhigh","provider":"openai","model":"gpt-6.3-astra","context":"default","hasRequest":true,"input":42374,"read":0,"output":5,"matched":true,"complete":true}
+{"role":"seed","thread":"17bf6f2485ec4250","turn":"0da2e27557ccfc8c","requests":[{"inputTokens":42374,"cachedInputTokens":0,"outputTokens":5}]}
+{"observed":"before","thread":"17bf6f2485ec4250","turn":"1c7b2d9b92eae848","policy":"never","tier":"default","effort":"xhigh","provider":"openai","model":"gpt-6.3-astra","context":"default","hasRequest":true,"input":42418,"read":42371,"output":5,"matched":true,"complete":true}
+{"role":"before","thread":"17bf6f2485ec4250","turn":"1c7b2d9b92eae848","requests":[{"inputTokens":42418,"cachedInputTokens":42371,"outputTokens":5}]}
+{"snapshot":1,"parent":"17bf6f2485ec4250","child":"faab5efc21bd8c19","approval":"never","sandbox":"dangerFullAccess"}
+{"role":"first","thread":"faab5efc21bd8c19","turn":"73165855677523b7","requests":[{"inputTokens":42476,"cachedInputTokens":42415,"outputTokens":55},{"inputTokens":42575,"cachedInputTokens":42473,"outputTokens":47}]}
+{"parent":"17bf6f2485ec4250","child":"faab5efc21bd8c19","turn":"1c7b2d9b92eae848","recalled":true,"childTool":true,"extraIngests":0,"evidence":"hot-fork-codex-0.172.0-task.jsonl","waitMs":12}
+{"observed":"after","thread":"17bf6f2485ec4250","turn":"cb0b09dd772e9154","policy":"never","tier":"default","effort":"xhigh","provider":"openai","model":"gpt-6.3-astra","context":"default","hasRequest":true,"input":42465,"read":42415,"output":5,"matched":true,"complete":true}
+{"role":"after","thread":"17bf6f2485ec4250","turn":"cb0b09dd772e9154","requests":[{"inputTokens":42465,"cachedInputTokens":42415,"outputTokens":5}]}
+{"role":"continue","thread":"faab5efc21bd8c19","turn":"8c0a380987659025","requests":[{"inputTokens":42636,"cachedInputTokens":42572,"outputTokens":47}]}
+{"count":6,"spent":254944}

@@ -48,6 +48,7 @@ import {
 } from "../prompts/agent-system-prompt-launch";
 import { combineAppendSystemPrompts } from "../prompts/append-system-prompt";
 import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
+import { isReflectionEnabled } from "../self-reflection/store";
 import { resolveValidatedExtractedContextBundleDirectoryPath } from "../state/extracted-context-bundle-path-guard";
 import { getRuntimeHomePath } from "../state/workspace-state";
 import {
@@ -1942,7 +1943,11 @@ const codexAdapter: AgentSessionAdapter = {
 		if (hooks) {
 			codexAutomaticCompactionPhaseHooksConfigured = configureCodexHooks(
 				codexArgs,
-				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(resolvedBinary, codexEnvironment),
+				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(
+					resolvedBinary,
+					codexEnvironment,
+					isReflectionEnabled(hooks.workspaceId),
+				),
 			);
 			Object.assign(
 				env,

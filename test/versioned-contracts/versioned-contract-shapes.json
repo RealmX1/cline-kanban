@@ -46,6 +46,10 @@
 		"version": 1,
 		"shapeSha256": "51812f3b467d63ec8f8fced8ecd8503373805abb9e3704b18c943285c79235ee"
 	},
+	"src/core/self-reflection-contract.ts#SELF_REFLECTION_SCHEMA_VERSION": {
+		"version": 1,
+		"shapeSha256": "b627c7deb52f761dd882393db7cc2ea2c5614482d7ae00e7b9870517c55cb331"
+	},
 	"src/core/session-activity.ts#SESSION_SUMMARY_SCHEMA_VERSION": {
 		"version": 1,
 		"shapeSha256": "0073241d4bf1b3735f8006fe0086126485b47d8be383c648d5ad208707706aa8"

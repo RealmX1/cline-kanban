@@ -179,6 +179,16 @@ describe("host-test-resource-concurrency-gate", () => {
 		expect(isVitestWatchMode(["list", "--project", "precommit-safe"], { isTty: true, env: {} })).toBe(false);
 	});
 
+	it("分身保留与父任务相同的全量限制，无需冒用父 ID", () => {
+		for (const target of ["root-vitest", "web-vitest", "check-command"] as const) {
+			for (const args of [["run"], ["run", "src/a.test.ts"]]) {
+				expect(
+					evaluateFullTestSuiteExecutionGuard({ target, args, env: { KANBAN_HOT_FORK_SESSION: "1" } }),
+				).toEqual(evaluateFullTestSuiteExecutionGuard({ target, args, env: { KANBAN_TASK_ID: "parent" } }));
+			}
+		}
+	});
+
 	it("evaluateFullTestSuiteExecutionGuard 拦截审核席与看板任务 Agent 误跑全量重型套件，并准确放行定向/显式全量/CI/部署验证", () => {
 		// 1. 简化 RVF 审核席：所有无文件过滤套件一律拦截（含 precommit-safe 与显式 KANBAN_ALLOW_FULL_TEST_SUITE=1）
 		const rvfEnv = {

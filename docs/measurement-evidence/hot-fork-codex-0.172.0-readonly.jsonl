@@ -1,0 +1,21 @@
+{"version":"codex-cli 0.172.0","model":"gpt-6.3-astra","effort":"xhigh","provider":"openai","tier":null,"policy":"workspaceWrite","live":true}
+{"role":"empty","thread":"c748272355da8775","turn":"fcb3c7c345c3bf9d","requests":[{"inputTokens":14257,"cachedInputTokens":0,"outputTokens":5}],"compacted":false}
+{"role":"emptyChild","thread":"806c4f7f1bd58185","turn":"97e314bcc75097ea","requests":[{"inputTokens":13321,"cachedInputTokens":0,"outputTokens":5}],"compacted":false}
+{"role":"seed","thread":"59e699299f6f3b38","turn":"7d8c90ebcac28093","requests":[{"inputTokens":46316,"cachedInputTokens":0,"outputTokens":5}],"compacted":false}
+{"role":"before","thread":"59e699299f6f3b38","turn":"561be31c8d975d43","requests":[{"inputTokens":46363,"cachedInputTokens":46313,"outputTokens":5}],"compacted":false}
+{"role":"first","thread":"1c4c2ab9f75cf8da","turn":"b70589110a483c7a","requests":[{"inputTokens":46577,"cachedInputTokens":46360,"outputTokens":59}],"compacted":false}
+{"role":"after","thread":"59e699299f6f3b38","turn":"b9b52a9a8011615b","requests":[{"inputTokens":46409,"cachedInputTokens":46360,"outputTokens":5}],"compacted":false}
+{"recalled":true,"parent":"59e699299f6f3b38","child":"1c4c2ab9f75cf8da"}
+{"role":"tool","thread":"1c4c2ab9f75cf8da","turn":"5ffebaa3ab716ef0","requests":[{"inputTokens":46659,"cachedInputTokens":46574,"outputTokens":50},{"inputTokens":46752,"cachedInputTokens":46656,"outputTokens":24}],"compacted":false}
+{"role":"continue","thread":"1c4c2ab9f75cf8da","turn":"de8013f297cb13b3","requests":[{"inputTokens":46790,"cachedInputTokens":46749,"outputTokens":24}],"compacted":false}
+{"toolCalls":1,"continued":true}
+{"role":"seed","thread":"29c91d6596d535d0","turn":"e998c5b43d2d855e","requests":[{"inputTokens":46320,"cachedInputTokens":0,"outputTokens":5}],"compacted":false}
+{"role":"before","thread":"29c91d6596d535d0","turn":"39ae1e91e7b523e7","requests":[{"inputTokens":46368,"cachedInputTokens":46317,"outputTokens":5}],"compacted":false}
+{"role":"first","thread":"6fd39bc599f05b32","turn":"04222121fed77b4e","requests":[{"inputTokens":46585,"cachedInputTokens":46365,"outputTokens":30}],"compacted":false}
+{"role":"after","thread":"29c91d6596d535d0","turn":"b7d98675246f3f19","requests":[{"inputTokens":46412,"cachedInputTokens":46365,"outputTokens":5}],"compacted":false}
+{"recalled":true,"parent":"29c91d6596d535d0","child":"6fd39bc599f05b32"}
+{"role":"seed","thread":"056e98f724ffb0c0","turn":"62ed766e9db05b20","requests":[{"inputTokens":46317,"cachedInputTokens":0,"outputTokens":5}],"compacted":false}
+{"role":"before","thread":"056e98f724ffb0c0","turn":"30f935b8a603b08f","requests":[{"inputTokens":46362,"cachedInputTokens":46314,"outputTokens":5}],"compacted":false}
+{"role":"first","thread":"4761ca376fe5136a","turn":"edbeebc006badaf3","requests":[{"inputTokens":46576,"cachedInputTokens":46359,"outputTokens":60}],"compacted":false}
+{"role":"after","thread":"056e98f724ffb0c0","turn":"29ef5be924b980a9","requests":[{"inputTokens":46403,"cachedInputTokens":46359,"outputTokens":5}],"compacted":false}
+{"recalled":true,"parent":"056e98f724ffb0c0","child":"4761ca376fe5136a"}

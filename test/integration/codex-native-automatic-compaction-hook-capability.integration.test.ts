@@ -41,6 +41,7 @@ describe("真实 Codex 自动压缩开始/结束能力", { timeout: 100_000 }, (
 				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(
 					process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY ?? "codex",
 					fixture.createIsolatedChildProcessEnvironment(),
+					true,
 				),
 			).toBe(true);
 			const nativeHookArguments: string[] = [];
@@ -58,7 +59,7 @@ describe("真实 Codex 自动压缩开始/结束能力", { timeout: 100_000 }, (
 			);
 			const child = children.register(
 				spawn(
-					"python3",
+					process.env.KANBAN_CODEX_PROBE_PYTHON ?? "python3",
 					[
 						resolve("test/integration/fixtures/codex-native-automatic-compaction-hook-probe.py"),
 						fixture.fixtureRootDirectoryPath,
