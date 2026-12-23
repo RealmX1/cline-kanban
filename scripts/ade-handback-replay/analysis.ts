@@ -215,6 +215,7 @@ function attemptReport(row: Observation, prior: Observation | undefined, asOf: n
 		traces: row.traces,
 		issues: row.issues,
 		attributed: row.bound,
+		identified: row.identified,
 		validationLinked: row.linked,
 		status: command && /^[A-Z_]{1,50}$/.test(command.status) ? command.status : null,
 		exit: row.exit,
@@ -223,6 +224,9 @@ function attemptReport(row: Observation, prior: Observation | undefined, asOf: n
 			? {
 					context: binding.context,
 					tree: binding.treeOid,
+					base: binding.fixedBaseTip ?? null,
+					candidate: binding.candidateHeadSha ?? null,
+					planSha256: binding.planSha256 ?? null,
 					manifest: binding.contentManifestSha256,
 					environment: binding.environmentFingerprintSha256,
 					commandEnvironment: binding.commandEnvironmentFingerprintSha256,
@@ -246,7 +250,7 @@ function attemptReport(row: Observation, prior: Observation | undefined, asOf: n
 					),
 				}
 			: null,
-		capability: facts?.capability ?? "unknown",
+		capability: row.nativeCapability ?? facts?.capability ?? "unknown",
 		decision,
 		intervals,
 	};
@@ -262,6 +266,7 @@ function summarize(rows: Detail[]) {
 		Object.fromEntries([...new Set(labels)].sort().map((key) => [key, labels.filter((x) => x === key).length]));
 	return {
 		attempts: rows.length,
+		notStarted: rows.filter((row) => row.identified && row.exit === "not_started").length,
 		executions: executed.length,
 		exits: tallies(executed.map((row) => row.exit)),
 		decisions: tallies(judgments),
@@ -328,6 +333,7 @@ function reportFor(operations: ObservedOperation[], asOf: number) {
 }
 
 function provider(code: string) {
+	if (code === "completion_conflict") return "executor";
 	if (/^(?:facts|capability|decision|prior|initial|later_failure)/.test(code)) return "validator";
 	if (/^(?:receipt|reuse)/.test(code)) return "receipt";
 	if (/^(?:timing|command_time)/.test(code)) return "host";
@@ -350,11 +356,13 @@ export function replay(file: string) {
 	const handbacks = operations.filter((op) => op.role === "handback");
 	const rows = handbacks.flatMap((op) => op.attempts);
 	const capabilities = new Set(rows.map((row) => row.capability));
-	if (handbacks.some((op) => !op.attempts.length)) capabilities.add("unknown");
+	const emptyLayer = (op: Pick<ObservedOperation, "work">) =>
+		op.work?.role === "review_only" ? "task_validation_reuse_v2" : "unknown";
+	for (const op of handbacks) if (!op.attempts.length) capabilities.add(emptyLayer(op));
 	const layers = [...capabilities].sort().map((capability) => {
 		const included = handbacks.filter(
 			(op) =>
-				(capability === "unknown" && !op.attempts.length) ||
+				(!op.attempts.length && capability === emptyLayer(op)) ||
 				op.attempts.some((row) => row.capability === capability),
 		);
 		const group = included.flatMap((op) => op.attempts.filter((row) => row.capability === capability));
@@ -398,7 +406,13 @@ export function replay(file: string) {
 					operationId: op.operationId,
 					attemptId: row.id,
 					commandSha256: row.traces.find((t) => t.source === "command")?.digest,
-					snapshot: { tree: row.command.tree },
+					snapshot: {
+						tree: row.command.tree,
+						base: row.command.base ?? undefined,
+						candidate: row.command.candidate ?? undefined,
+					},
+					planSha256: row.command.planSha256 ?? undefined,
+					capability: row.capability === "unknown" ? undefined : row.capability,
 					action: "run",
 				},
 			];

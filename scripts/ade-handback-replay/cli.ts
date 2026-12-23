@@ -31,6 +31,12 @@ export function formatSummary({ report, metrics }: ReturnType<typeof replay>) {
 		interrupted: "中断",
 		unresolved: "退出待核实",
 	};
+	if (s.notStarted) lines.push(`其中 ${s.notStarted} 条有明确的未启动记录，单列在执行之外。`);
+	const summaries = report.operations.flatMap((op) => (op.upstream ? [op.upstream] : []));
+	if (summaries.length)
+		lines.push(
+			`上游汇总中 ${summaries.filter((item) => item.consistent).length}/${summaries.length} 次操作的尝试清单与原件一致。汇总不另计执行。`,
+		);
 	if (s.executions)
 		lines.push(
 			`归属执行结果 · ${Object.entries(s.exits)

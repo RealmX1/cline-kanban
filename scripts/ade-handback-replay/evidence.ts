@@ -16,6 +16,7 @@ import {
 	type Trace,
 	validationSchema,
 } from "./sources";
+import { summaryReader, workResult } from "./work-summary";
 
 function ownerMatches(binding: Binding, state: State) {
 	return (
@@ -60,7 +61,12 @@ function operationKey(entry: Operation) {
 }
 
 type Conflict = { digest: string; refs: string[] };
-function observeOperation(batch: Batch, entry: Operation, conflicts: Conflict[]) {
+function observeOperation(
+	batch: Batch,
+	entry: Operation,
+	conflicts: Conflict[],
+	compare: ReturnType<typeof summaryReader>,
+) {
 	const traces: Trace[] = [];
 	const issues: string[] = [];
 	const rawState = batch.source(traces, "state", entry.state, stateSchema);
@@ -127,16 +133,45 @@ function observeOperation(batch: Batch, entry: Operation, conflicts: Conflict[])
 	const unaccounted = state?.validationRecords ? [...indexed.keys()].filter((path) => !seen.has(path)).length : null;
 	if (unaccounted) issues.push("unlisted_validation");
 	const emptyControl = absorbed && !state.validationRecords?.length && !attempts.length && !entry.imports?.length;
-	if (!emptyControl && (!entry.complete || (!state?.validationRecords && !emptyAbandonment)))
+	if (!entry.complete || (!state?.validationRecords && !emptyAbandonment && !emptyControl))
 		issues.push("inventory_incomplete");
-	if (!attempts.length && !emptyAbandonment && !emptyControl) issues.push("no_attempts");
 	const binding = plan?.data.candidateBinding;
+	const selected = valid ? state : undefined;
+	const work = workResult(selected, plan);
+	if (!attempts.length && !emptyAbandonment && !emptyControl)
+		issues.push(work?.role === "review_only" ? "facts_missing" : "no_attempts");
+	if (selected?.handbackMode === "task_validation_reuse_v2" && selected.taskValidationResult != null && !work)
+		issues.push("work_result_unverified");
+	// 同一命令的跨操作冲突在收齐清单后才能确定。
+	const checkSummary = () =>
+		compare(
+			entry,
+			selected,
+			traces,
+			issues,
+			attempts.flatMap((row) => (row.command ? [row.command.data] : [])),
+			!unaccounted &&
+				!issues.some((code) =>
+					["import_unverified", "validation_conflict", "work_result_unverified"].includes(code),
+				) &&
+				(attempts.length > 0 || work?.role === "review_only") &&
+				attempts.every((row) =>
+					row.command
+						? row.identified &&
+							row.command.data.validationBinding.context === "task-tree" &&
+							!row.issues.includes("capability_mismatch") &&
+							(!row.traces.some((t) => t.source === "validation") || row.linked)
+						: row.facts?.action === "review_only" || row.facts?.action === "reuse",
+				),
+		);
 	return {
 		origin: entry.origin,
 		taskId: entry.taskId,
 		operationId: entry.operationId,
 		role: absorbed ? "absorb" : entry.role,
 		declaredRole: entry.role,
+		work,
+		checkSummary,
 		valid,
 		conflicts,
 		issues,
@@ -193,6 +228,25 @@ function observeAttempt(
 	const raw = validation?.data;
 	const binding = cmd?.validationBinding;
 	const facts = supplement?.data;
+	const observed = cmd?.completionObservation;
+	const code = cmd?.returncode;
+	const failed = !!(observed?.reportedFailure || observed?.failed?.length || observed?.inventoryUnknown);
+	const omitted = !!observed?.missingRequiredTests?.length;
+	const notStarted =
+		!failed &&
+		((code === 2 && observed?.notStarted === "candidate_changed_before_start") ||
+			(observed?.notStarted === "tool_unavailable" && code != null && [1, 2, 126, 127].includes(code)));
+	const interrupted =
+		!failed &&
+		observed?.interrupted?.exitCode === code &&
+		((code === 130 && observed?.interrupted?.signal === "SIGINT") ||
+			(code === 143 && observed?.interrupted?.signal === "SIGTERM"));
+	const expectedStatus =
+		notStarted || interrupted
+			? "interrupted"
+			: code === 0 && observed?.contentStable === true && !omitted
+				? "passed"
+				: "rejected";
 	const noCommand = !row.command && !row.validation && facts && facts.action !== "run";
 	const owned = !!(
 		state &&
@@ -215,10 +269,16 @@ function observeAttempt(
 		raw.operationId === binding.operationId &&
 		raw.planSha256 === binding.planSha256 &&
 		Object.entries(binding).every(([key, value]) => isDeepStrictEqual(value, raw[key as keyof Binding])) &&
-		(raw.status === "passed") === (cmd?.returncode === 0 && cmd.completionObservation?.contentStable === true)
+		raw.fixedBaseTip === binding.fixedBaseTip &&
+		raw.candidateHeadSha === binding.candidateHeadSha &&
+		raw.runtimeSha256 === binding.runtimeSha256 &&
+		raw.launcherSha256 === binding.launcherSha256 &&
+		raw.status === expectedStatus
 	);
+	if (omitted) issues.push("required_tests_missing");
+	if (failed && code === 0) issues.push("completion_conflict");
 	if (!noCommand && !linked) issues.push(raw ? "validation_mismatch" : "validation_missing");
-	// 当前安装版没有在命令里写操作号。缺回执时要求原生操作目录、UUID、命令和全部归属同时匹配。
+	// 旧版没有在命令里写操作号。缺回执时要求原生操作目录、UUID、命令和全部归属同时匹配。
 	const native = !!(
 		statePath &&
 		state &&
@@ -231,25 +291,31 @@ function observeAttempt(
 		linked && (cmd?.status === "LEADER_EXITED" || cmd?.status === "PROCESS_GROUP_VERIFICATION_PENDING");
 	const finished = (cmd?.status === "COMPLETED" || recovered) && cmd.returncode != null;
 	const aborted = cmd?.status === "SUPERSEDED_BY_BASE_DRIFT" || cmd?.status === "TIMED_OUT";
-	const exit = !cmd
-		? "absent"
-		: !finished
-			? aborted
+	const exit =
+		finished && notStarted
+			? "not_started"
+			: finished && interrupted
 				? "interrupted"
-				: "unresolved"
-			: cmd.returncode !== 0
-				? "failed"
-				: linked && raw?.status === "passed"
-					? "passed"
-					: "unconfirmed";
+				: !cmd
+					? "absent"
+					: !finished
+						? aborted
+							? "interrupted"
+							: "unresolved"
+						: cmd.returncode !== 0
+							? "failed"
+							: linked && raw?.status === "passed" && !failed
+								? "passed"
+								: "unconfirmed";
 	const ran =
 		finished ||
 		aborted ||
 		((cmd?.status === "LEADER_EXITED" || cmd?.status === "PROCESS_GROUP_VERIFICATION_PENDING") &&
 			cmd.returncode != null);
-	const bound = !!(owned && ran && (binding.operationId === state?.operationId || native || linked));
+	const identified = !!(owned && ran && (binding.operationId === state?.operationId || native || linked));
+	const bound = identified && exit !== "not_started";
 	if (owned && !ran) issues.push("execution_unconfirmed");
-	if (owned && ran && !bound) issues.push("execution_unattributed");
+	if (owned && ran && !identified) issues.push("execution_unattributed");
 	const started = cmd?.startedAtUtc ? Date.parse(cmd.startedAtUtc) : null;
 	const finish = cmd?.finishedAtUtc ?? cmd?.leaderExitedAtUtc;
 	const ended = finish ? Date.parse(finish) : null;
@@ -258,10 +324,20 @@ function observeAttempt(
 		(started !== null && started > cutoff) ||
 		(ended !== null && (ended > cutoff || (started !== null && ended < started)));
 	if (timeConflict) issues.push("command_time_invalid");
+	if (identified && !timeConflict && exit === "not_started") issues.push("validation_not_started");
 	const planBinding = plan?.data.candidateBinding;
 	const required = plan?.data.requiredExecutorCapabilities?.filter((x) => x.startsWith("task_validation_reuse_"));
 	const negotiated = plan?.data.schemaVersion === 2 && required?.length ? required : ["legacy"];
-	const protocolConflict = facts && plan && facts.planSha256 === plan.digest && !negotiated.includes(facts.capability);
+	const mode = state?.handbackMode;
+	const nativeCapability =
+		(mode === "task_validation_reuse_v1" || mode === "task_validation_reuse_v2") &&
+		((owned && binding?.planSha256 && binding.operationId === state?.operationId) || noCommand)
+			? mode
+			: undefined;
+	const protocolConflict =
+		(nativeCapability && plan && binding?.planSha256 === plan.digest && !negotiated.includes(nativeCapability)) ||
+		(facts && nativeCapability && facts.capability !== nativeCapability) ||
+		(facts && plan && facts.planSha256 === plan.digest && !negotiated.includes(facts.capability));
 	if (protocolConflict) issues.push("capability_mismatch");
 	const claimsExecution =
 		facts?.action === "run" &&
@@ -269,6 +345,8 @@ function observeAttempt(
 		!timeConflict &&
 		facts.commandSha256 === command?.digest &&
 		facts.snapshot.tree === binding?.treeOid &&
+		(!binding.fixedBaseTip || facts.snapshot.base === binding.fixedBaseTip) &&
+		(!binding.candidateHeadSha || facts.snapshot.candidate === binding.candidateHeadSha) &&
 		started !== null &&
 		facts.decidedAtMs <= started &&
 		(!binding.planSha256 || binding.planSha256 === facts.planSha256);
@@ -309,6 +387,9 @@ function observeAttempt(
 		issues,
 		traces,
 		command,
+		nativeCapability:
+			!timeConflict && !protocolConflict && (identified || usableFacts) ? nativeCapability : undefined,
+		identified: identified && !timeConflict,
 		validation,
 		receipt,
 		bound: bound && !timeConflict,
@@ -338,7 +419,8 @@ export function collect(batch: Batch) {
 		attempts: distinct(entry.attempts),
 	}));
 	const groups = variants(entries, operationKey);
-	const operations = groups.map(({ entry, conflicts }) => observeOperation(batch, entry, conflicts));
+	const compare = summaryReader(batch);
+	const operations = groups.map(({ entry, conflicts }) => observeOperation(batch, entry, conflicts, compare));
 	const repeatedOperations = entries.length - groups.reduce((n, g) => n + (g.conflicts.length || 1), 0);
 	const repeatedAttempts = batch.batch.operations.reduce(
 		(n, op, i) => n + op.attempts.length - entries[i].attempts.length,
@@ -349,7 +431,7 @@ export function collect(batch: Batch) {
 	const initial = new Map<string, Observation[]>();
 	for (const op of operations) {
 		for (const row of op.attempts) {
-			if (!row.command || !row.bound) continue;
+			if (!row.command || !row.identified) continue;
 			if (
 				row.linked &&
 				row.facts?.reason === "initial" &&
@@ -372,6 +454,8 @@ export function collect(batch: Batch) {
 		for (const row of matches) {
 			row.issues.push("execution_conflict");
 			row.facts = undefined;
+			row.nativeCapability = undefined;
+			row.identified = false;
 			row.bound = false;
 			row.linked = false;
 			if (row.exit === "passed") row.exit = "unconfirmed";
@@ -381,7 +465,11 @@ export function collect(batch: Batch) {
 		const linked = group.filter((row) => row.linked);
 		if (linked.length > 1) for (const row of linked) row.issues.push("initial_conflict");
 	}
-	return { operations, repeatedAttempts, repeatedOperations };
+	return {
+		operations: operations.map(({ checkSummary, ...op }) => ({ ...op, upstream: checkSummary() })),
+		repeatedAttempts,
+		repeatedOperations,
+	};
 }
-export type ObservedOperation = ReturnType<typeof observeOperation>;
-export type Observation = ObservedOperation["attempts"][number];
+export type ObservedOperation = ReturnType<typeof collect>["operations"][number];
+export type Observation = ReturnType<typeof observeOperation>["attempts"][number];

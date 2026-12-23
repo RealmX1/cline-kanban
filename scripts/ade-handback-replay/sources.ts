@@ -31,6 +31,7 @@ const operation = z.strictObject({
 	imports: z.array(reference).optional(),
 	state: reference.optional(),
 	plan: reference.optional(),
+	workSummary: reference.optional(),
 	attempts: z.array(attempt),
 });
 const manifest = z.strictObject({
@@ -73,6 +74,7 @@ function inventory(data: unknown, base: string) {
 			const raw = item as Record<string, unknown>;
 			observe(raw.state, `${index}.state`);
 			observe(raw.plan, `${index}.plan`);
+			observe(raw.workSummary, `${index}.workSummary`);
 			if (Array.isArray(raw.imports))
 				for (const [k, ref] of raw.imports.entries()) observe(ref, `${index}.imports[${k}]`);
 			if (Array.isArray(raw.attempts))
@@ -100,6 +102,7 @@ function inventory(data: unknown, base: string) {
 		for (const ref of [
 			op.state,
 			op.plan,
+			op.workSummary,
 			...(op.imports ?? []),
 			...rows.flatMap((r) => [r.command, r.validation, r.facts, r.receipt]),
 		]) {
@@ -124,6 +127,8 @@ export const stateSchema = owner.extend({
 	status: z.string(),
 	landingStatus: z.string().nullish(),
 	publicProtocol: z.string().nullish(),
+	handbackMode: z.string().nullish(),
+	taskValidationResult: z.unknown().optional(),
 	validationRecords: z.array(z.object({ path, sha256: sha })).optional(),
 	validationPlanPath: path.nullish(),
 });
@@ -139,9 +144,14 @@ export const planSchema = z.object({
 		})
 		.nullish(),
 	taskValidation: z
-		.object({ outcome: z.enum(["initial", "revalidate", "reuse"]).optional(), testedSnapshot: snapshot.optional() })
+		.object({
+			outcome: z.enum(["initial", "revalidate", "reuse"]).optional(),
+			testedSnapshot: snapshot.nullish(),
+			work: z.object({ version: sha }).optional(),
+		})
 		.optional(),
 	validationScope: z.string().optional(),
+	obligations: z.object({ role: z.string().optional() }).optional(),
 	commands: z.array(z.unknown()),
 });
 const binding = owner.extend({
@@ -156,6 +166,10 @@ const binding = owner.extend({
 	coverage: z.array(z.string().min(1)).min(1),
 	operationId: operationId.optional(),
 	planSha256: sha.optional(),
+	fixedBaseTip: oid.nullish(),
+	candidateHeadSha: oid.optional(),
+	runtimeSha256: sha.nullish(),
+	launcherSha256: sha.optional(),
 });
 export const commandSchema = z.object({
 	stage: z.literal("validation"),
@@ -166,14 +180,25 @@ export const commandSchema = z.object({
 	finishedAtUtc: z.iso.datetime({ offset: true }).nullish(),
 	leaderExitedAtUtc: z.iso.datetime({ offset: true }).nullish(),
 	durationSeconds: z.number().nonnegative().nullish(),
-	completionObservation: z.object({ contentStable: z.boolean().optional() }).nullish(),
+	completionObservation: z
+		.object({
+			contentStable: z.boolean().optional(),
+			notStarted: z.string().nullish(),
+			interrupted: z.object({ signal: z.string(), exitCode: z.number().int() }).nullish(),
+			missingRequiredTests: z.array(z.string()).optional(),
+			reportedFailure: z.boolean().optional(),
+			failed: z.array(z.unknown()).nullish(),
+			inventoryUnknown: z.boolean().optional(),
+		})
+		.nullish()
+		.catch({ inventoryUnknown: true }),
 	validationBinding: binding,
 });
 export const validationSchema = binding.extend({
 	sourceCommandRecordPath: path,
 	sourceCommandRecordSha256: sha,
 	exitCode: z.number().int(),
-	status: z.enum(["passed", "rejected"]),
+	status: z.enum(["passed", "rejected", "interrupted"]),
 });
 export type Binding = z.infer<typeof binding>;
 export type State = z.infer<typeof stateSchema>;
@@ -350,6 +375,7 @@ export function loadBatch(input: string) {
 		for (const ref of [
 			op.state,
 			op.plan,
+			op.workSummary,
 			...(op.imports ?? []),
 			...op.attempts.flatMap((r) => [r.command, r.validation, r.facts, r.receipt]),
 		]) {

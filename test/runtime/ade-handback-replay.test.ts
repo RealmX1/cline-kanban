@@ -106,6 +106,7 @@ function run(
 		receipt?: ReturnType<typeof strictReceipt>;
 		binding?: Record<string, unknown>;
 		command?: Record<string, unknown>;
+		validation?: Record<string, unknown>;
 	} = {},
 ): Attempt {
 	const operationId = options.operationId ?? "work";
@@ -146,6 +147,7 @@ function run(
 		sourceCommandRecordSha256: command.sha256,
 		exitCode: exit,
 		status: exit || !stable ? "rejected" : "passed",
+		...options.validation,
 	});
 	const facts: Facts = {
 		version: 1,
@@ -999,5 +1001,191 @@ describe("补证冲突与协议边界", () => {
 		expect(result.operations[0].attempts[2].issues).toEqual(["timing_invalid"]);
 		expect(result.operations[0].timing.delivery.unionMs).toBeNull();
 		expect(result.operations[0].timing.resume.unionMs).toBeNull();
+	});
+});
+
+describe("工作版本协议与单任务汇总", () => {
+	const planSha256 = hash("p");
+	const binding = {
+		planSha256,
+		fixedBaseTip: snapshot.base,
+		candidateHeadSha: snapshot.candidate,
+		runtimeSha256: hash("runtime"),
+		launcherSha256: hash("launcher"),
+	};
+	it("登记中断和漏测保持可回查，不把未启动或信号中断算作真实失败", () => {
+		const stopped = run("a", {
+			exit: 143,
+			binding,
+			command: { completionObservation: { interrupted: { signal: "SIGTERM", exitCode: 143 } } },
+			validation: { status: "interrupted" },
+		});
+		const unavailable = run("b", {
+			exit: 127,
+			start: 3000,
+			binding,
+			command: { completionObservation: { notStarted: "tool_unavailable" } },
+			validation: { status: "interrupted" },
+		});
+		const missed = run("c", {
+			start: 5000,
+			binding,
+			command: { completionObservation: { contentStable: true, missingRequiredTests: ["private-case"] } },
+			validation: { status: "rejected" },
+		});
+		const failed = run("d", {
+			start: 7000,
+			exit: 130,
+			binding,
+			command: {
+				completionObservation: { interrupted: { signal: "SIGINT", exitCode: 130 }, reportedFailure: true },
+			},
+		});
+		const result = analyze([
+			op([stopped, unavailable, missed, failed], "work", undefined, { handbackMode: capability }),
+		]);
+		const attempts = result.report.operations[0].attempts;
+		expect(attempts.map((row) => row.exit)).toEqual(["interrupted", "not_started", "unconfirmed", "failed"]);
+		expect(attempts.every((row) => row.validationLinked)).toBe(true);
+		expect(result.report.summary).toMatchObject({
+			notStarted: 1,
+			executions: 3,
+			exits: { interrupted: 1, failed: 1, unconfirmed: 1 },
+		});
+		expect(attempts[2].issues).toContain("required_tests_missing");
+		expect(JSON.stringify(result)).not.toContain("private-case");
+	});
+	it("原生候选和协议优先，摘要不能补出命令、前证或节省", () => {
+		const first = run("a", { binding });
+		delete first.facts;
+		const handback = op([first], "work", undefined, { handbackMode: capability });
+		const line = {
+			plan: planSha256,
+			tree: snapshot.tree,
+			candidate: snapshot.candidate,
+			required: ["root-tests"],
+			exitCode: 0,
+		};
+		const summary = {
+			operation: "work",
+			attempts: [line],
+			unknownAttempts: 0,
+			reviewOnly: 1,
+			queueAdmissions: 2,
+			queueTimeouts: 0,
+			queueSeconds: 10,
+		};
+		handback.workSummary = write("summary", {
+			operations: [summary, { ...summary, operation: "private-other" }],
+			incomplete: 0,
+		});
+		const result = analyze([handback]);
+		expect(result.report.operations[0].upstream).toMatchObject({ consistent: true, reviewOnly: 1, queueSeconds: 10 });
+		expect(result.report.operations[0].timing.queue.unionMs).toBeNull();
+		expect(result.report.summary).toMatchObject({
+			layers: [{ capability, executions: 1 }],
+			confirmedRepeats: null,
+			potential: { candidates: 0 },
+		});
+		expect(result.templates[0]).toMatchObject({ snapshot, capability, planSha256 });
+		expect(JSON.stringify(result)).not.toContain("private-other");
+		handback.workSummary = write("summary", { operations: [{ ...summary, attempts: [line, line] }], incomplete: 0 });
+		expect(analyze([handback]).report.operations[0].issues).toContain("summary_mismatch");
+		const aliased = analyze([{ ...handback, attempts: [first, { ...first, id: "other" }] }]).report;
+		expect(aliased.operations[0].upstream?.consistent).toBe(false);
+		expect(aliased.summary.layers[0].capability).toBe("unknown");
+		handback.workSummary = write("summary", { operations: [summary], incomplete: 0 });
+		const missing = analyze([
+			{ ...handback, attempts: [first, { id: "missing", command: { path: "absent", validity: "active" } }] },
+		]).report;
+		expect(missing.operations[0].upstream?.consistent).toBe(false);
+		handback.workSummary = write("summary", { operations: [summary, summary], incomplete: 0 });
+		expect(analyze([handback]).report.operations[0].issues).toContain("summary_unverified");
+	});
+	it("回执和尝试声明分别与候选核对，不能沿用最终计划", () => {
+		const mismatch = run("a", { binding, validation: { candidateHeadSha: "e".repeat(40) }, facts: { planSha256 } });
+		const wrongBase = run("b", {
+			binding,
+			start: 3000,
+			facts: { planSha256, snapshot: { ...snapshot, base: "f".repeat(40) } },
+		});
+		const wrongProtocol = run("c", { binding, start: 5000, facts: { planSha256, capability: "legacy" } });
+		const report = analyze([
+			op([mismatch, wrongBase, wrongProtocol], "work", undefined, { handbackMode: capability }),
+		]).report;
+		expect(report.operations[0].attempts[0].issues).toContain("validation_mismatch");
+		expect(report.operations[0].attempts[1].issues).toContain("facts_mismatch");
+		expect(report.operations[0].attempts[2].issues).toContain("capability_mismatch");
+		expect(report.summary.decisions).toEqual({ unknown: 3 });
+	});
+	it("原生工作版本复核须与计划及版本相符，零命令结果不证明本轮实跑", () => {
+		const version = hash("v");
+		const plan = write("p", {
+			schemaVersion: 2,
+			requiredExecutorCapabilities: [capability],
+			taskValidation: { outcome: "reuse", testedSnapshot: snapshot, work: { version } },
+			obligations: { role: "review_only" },
+			validationScope: "review_only",
+			commands: [],
+		});
+		const result = {
+			validationScope: "review_only",
+			role: "review_only",
+			testedSnapshot: snapshot,
+			planSha256: plan.sha256,
+			version,
+		};
+		const entry = op([], "work", plan, { handbackMode: capability, taskValidationResult: result });
+		const report = analyze([entry]).report;
+		expect(report.operations[0].work).toMatchObject({ version, role: "review_only" });
+		expect(report.summary.executions).toBe(0);
+		expect(report.summary.layers[0].capability).toBe(capability);
+		expect(report.summary.complete).toBe(false);
+		expect(report.operations[0].issues).not.toContain("no_attempts");
+		const wrong = op([], "work", plan, {
+			handbackMode: capability,
+			taskValidationResult: { ...result, version: hash("other") },
+		});
+		expect(analyze([wrong]).report.operations[0].issues).toContain("work_result_unverified");
+	});
+	it("未启动按已核实身份计数，悬而未决或冲突的尝试不增计", () => {
+		const options = {
+			exit: 127,
+			binding,
+			command: { completionObservation: { notStarted: "tool_unavailable" } },
+			validation: { status: "interrupted" },
+		};
+		const first = run("never", options);
+		const intent = run("intent", { ...options, start: 3000, status: "INTENT_PERSISTED" });
+		const report = analyze([
+			op([first, { ...first, id: "alias" }, intent], "work", undefined, { handbackMode: capability }),
+		]).report;
+		expect(report.summary).toMatchObject({ notStarted: 0, executions: 0 });
+		expect(report.summary.layers[0].capability).toBe("unknown");
+		expect(report.operations[0].attempts.find((row) => row.id === "intent")?.exit).toBe("unresolved");
+	});
+	it("辅助字段异常保留原始退出和时长，完成矛盾由执行器核对", () => {
+		const attempted = run("a", { exit: 1, command: { completionObservation: { interrupted: {}, failed: null } } });
+		const conflict = run("b", {
+			start: 3000,
+			command: { completionObservation: { reportedFailure: true, contentStable: true } },
+		});
+		const result = analyze([op([attempted, conflict])]).report;
+		expect(result.summary).toMatchObject({ actual: { commandMs: 2000 }, exits: { failed: 1, unconfirmed: 1 } });
+		expect(result.summary.needs).toContainEqual({ code: "completion_conflict", provider: "executor", count: 1 });
+	});
+	it("空对照仍标清单不完整，已绑定的旧计划不得声明 v2", () => {
+		const control = op([], "control", undefined, { mode: "public-absorb", landingStatus: "ABSORBED_ONLY" });
+		control.role = "absorb";
+		control.complete = false;
+		const plan = write("legacy", { schemaVersion: 1, commands: [] });
+		const row = run("x", { binding: { ...binding, planSha256: plan.sha256 } });
+		delete row.facts;
+		const work = op([row], "work", plan, { handbackMode: capability, taskValidationResult: false });
+		const result = analyze([control, work]).report;
+		expect(result.operations[0].issues).toContain("inventory_incomplete");
+		expect(result.operations[1].issues).toContain("work_result_unverified");
+		expect(result.operations[1].attempts[0].issues).toContain("capability_mismatch");
+		expect(result.summary.layers[0].capability).toBe("unknown");
 	});
 });
